@@ -957,15 +957,17 @@ class PleOffloadRunner:
     def _fast_lane_fp8_shards(layer) -> tuple[list[int], int, int, int] | None:
         """(shard pointers, rows per shard, row bytes, rows) of a whole-table
         FP8 disk layer whose results are raw rows in n-gram id order."""
-        pointers = list(getattr(layer, "_disk_shard_pointers", None) or [])
+        # The layer keeps its shard base addresses as an int64 array.
+        pointers = getattr(layer, "_disk_shard_pointers", None)
         if (
-            not pointers
+            pointers is None
+            or pointers.size == 0
             or getattr(layer, "_cascade", False)
             or getattr(layer, "_packed_result_layout", None) is not None
         ):
             return None
         return (
-            pointers,
+            pointers.tolist(),
             int(layer._disk_shard_size),
             int(layer.head_dim),
             int(layer.ngram_embedding.org_vocab_size),
