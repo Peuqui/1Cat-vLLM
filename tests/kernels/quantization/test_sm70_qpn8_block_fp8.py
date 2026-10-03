@@ -159,3 +159,31 @@ def test_volta_without_turbomind_copy_keeps_one_layout(default_vllm_config, m):
     y = kernel.apply_weights(layer, x)
     expected = x.float() @ reference.t()
     assert ((y.float() - expected).norm() / expected.norm()).item() < 1e-3
+
+
+@pytest.mark.parametrize("turbomind_copy", [True, False])
+def test_volta_warmup_follows_the_held_layout(default_vllm_config, turbomind_copy):
+    # The coordinated Volta warmup used to read TurboMind attributes that block
+    # QPN8 layers never carry and failed the engine start.
+    if torch.cuda.get_device_capability()[0:2] not in ((7, 0), (7, 2)):
+        pytest.skip("the coordinated dense warmup runs on Volta only")
+    from vllm.model_executor.warmup.awq_sm70_warmup import (
+        _iter_unique_fp8_dense_layers,
+        _warmup_fp8_dense_layers,
+    )
+
+    default_vllm_config.kernel_config.sm70_fp8.block_qpn8_volta_turbomind_prefill = (
+        turbomind_copy
+    )
+    layer, _ = _layer(1536, 4096)
+    QPN8Fp8BlockScaledMMLinearKernel(_config(1536, 4096)).process_weights_after_loading(
+        layer
+    )
+    model = torch.nn.Module()
+    model.proj = layer
+    layers = list(_iter_unique_fp8_dense_layers(model))
+    assert layers == ([(layer, False)] if turbomind_copy else [])
+    # Only rows beyond the native QPN8 bound use the TurboMind copy.
+    assert _warmup_fp8_dense_layers(layers, [1, 8, 9, 64]) == (
+        2 if turbomind_copy else 0
+    )
