@@ -1669,6 +1669,31 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
             read = self._read_mapped_rows(missed_ids)
             rows[missed] = read
             cache.insert(missed_ids, read)
+        # DEBUG (branch ple-disk-verify-debug, never pushed): compare every row
+        # this path serves, hits and misses, with a fresh read of the mapping.
+        expected = self._read_mapped_rows(flat_ids)
+        bad = (rows != expected).any(axis=1)
+        self._verify_calls = getattr(self, "_verify_calls", 0) + 1
+        self._verify_rows = getattr(self, "_verify_rows", 0) + flat_ids.size
+        self._verify_hits = getattr(self, "_verify_hits", 0) + int((~missed).sum())
+        self._verify_bad = getattr(self, "_verify_bad", 0) + int(bad.sum())
+        if bad.any():
+            logger.warning(
+                "PLE row cache VERIFY MISMATCH: %d of %d rows differ (%d of them "
+                "cache hits); ids %s",
+                int(bad.sum()),
+                flat_ids.size,
+                int((bad & ~missed).sum()),
+                flat_ids[bad][:8].tolist(),
+            )
+        if self._verify_calls % 200 == 0:
+            logger.info(
+                "PLE row cache VERIFY: calls=%d rows=%d hits=%d bad=%d",
+                self._verify_calls,
+                self._verify_rows,
+                self._verify_hits,
+                self._verify_bad,
+            )
         return rows
 
     def _read_mapped_rows(self, flat_ids: np.ndarray) -> np.ndarray:
