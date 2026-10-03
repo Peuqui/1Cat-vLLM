@@ -140,3 +140,22 @@ def test_volta_medium_prefill_keeps_original_turbomind_output(default_vllm_confi
         False,
     )
     torch.testing.assert_close(kernel.apply_weights(layer, x), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("m", [9, 64, 512])
+def test_volta_without_turbomind_copy_keeps_one_layout(default_vllm_config, m):
+    # A 32 GiB V100 pipeline stage of DeepSeek-V4 runs out of memory when every
+    # block FP8 weight is held twice; without the copy, rows beyond M=8 take
+    # the dense prefill operator that Turing uses.
+    default_vllm_config.kernel_config.sm70_fp8.block_qpn8_volta_turbomind_prefill = (
+        False
+    )
+    layer, reference = _layer(1536, 4096)
+    kernel = QPN8Fp8BlockScaledMMLinearKernel(_config(1536, 4096))
+    kernel.process_weights_after_loading(layer)
+    assert not hasattr(layer, "_sm70_block_fp8_turbomind_packed_weight")
+    assert not hasattr(layer, "_qpn8_fallback_k_ld")
+    x = torch.randn(m, 4096, device="cuda", dtype=torch.float16) * 0.1
+    y = kernel.apply_weights(layer, x)
+    expected = x.float() @ reference.t()
+    assert ((y.float() - expected).norm() / expected.norm()).item() < 1e-3

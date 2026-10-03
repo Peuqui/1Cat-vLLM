@@ -9,8 +9,10 @@ policy; no model identity or parallel layout limits this admission.
 
 M=0 returns an empty output. M=1..8 uses packed GEMM. Volta retains its
 TurboMind layout for larger M, avoiding a full dense reconstruction on short
-prefills. Turing uses invocation-private dense scratch for its existing FP16
-prefill operator. Native arithmetic is unchanged.
+prefills, unless kernel_config.sm70_fp8.block_qpn8_volta_turbomind_prefill is
+false. Turing, and Volta without that second layout, use invocation-private
+dense scratch for the existing FP16 prefill operator. Native arithmetic is
+unchanged.
 """
 
 from collections.abc import Sequence
@@ -195,7 +197,11 @@ class QPN8Fp8BlockScaledMMLinearKernel(TurboMindFp8LinearKernel):
             "_sm70_block_fp8_qpn8_packed_scales", group_scales, persistent=False
         )
         capability = current_platform.get_device_capability()
-        if capability is not None and capability.to_int() in (70, 72):
+        if (
+            capability is not None
+            and capability.to_int() in (70, 72)
+            and self.policy.block_qpn8_volta_turbomind_prefill
+        ):
             packed, scales, metadata = sm70_ops.fp8_sm70_prepare(
                 weight, block_scales, 128, False
             )
