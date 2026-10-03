@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Block-FP8 linears on SM70/SM75 through the native QPN8 operators."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -187,3 +189,34 @@ def test_volta_warmup_follows_the_held_layout(default_vllm_config, turbomind_cop
     assert _warmup_fp8_dense_layers(layers, [1, 8, 9, 64]) == (
         2 if turbomind_copy else 0
     )
+
+
+@pytest.mark.parametrize(
+    ("max_num_seqs", "speculative_tokens", "explicit", "copy"),
+    [
+        (1, 5, None, False),  # one request verifying six rows stays on QPN8
+        (8, 0, None, False),
+        (9, 0, None, True),
+        (2, 5, None, True),  # twelve decode rows reach the TurboMind copy
+        (1, 5, True, True),
+        (4, 5, False, False),
+    ],
+)
+def test_volta_turbomind_copy_follows_decode_rows(
+    default_vllm_config, max_num_seqs, speculative_tokens, explicit, copy
+):
+    if torch.cuda.get_device_capability()[0:2] not in ((7, 0), (7, 2)):
+        pytest.skip("only Volta holds the TurboMind copy")
+    default_vllm_config.scheduler_config.max_num_seqs = max_num_seqs
+    if speculative_tokens:
+        default_vllm_config.speculative_config = SimpleNamespace(
+            num_speculative_tokens=speculative_tokens
+        )
+    default_vllm_config.kernel_config.sm70_fp8.block_qpn8_volta_turbomind_prefill = (
+        explicit
+    )
+    layer, _ = _layer(1536, 4096)
+    QPN8Fp8BlockScaledMMLinearKernel(_config(1536, 4096)).process_weights_after_loading(
+        layer
+    )
+    assert hasattr(layer, "_sm70_block_fp8_turbomind_packed_weight") == copy
