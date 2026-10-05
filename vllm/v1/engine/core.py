@@ -1427,11 +1427,8 @@ class EngineCoreProc(EngineCore):
         # Put EngineCoreOutputs into the output queue.
         for output in outputs.items() if outputs else ():
             self.output_queue.put_nowait(output)
-        # Post-step hook. A batch-queue step that only enqueued work returns no
-        # outputs: its sampled tokens are not in the scheduler yet, so its draft
-        # tokens must not be either, or the next schedule() would send the drafts
-        # without the token they follow (sync scheduling under PP).
-        self.post_step(model_executed and outputs is not None)
+        # Post-step hook.
+        self.post_step(model_executed)
 
         # If no model execution happened but there is still scheduler work
         # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
