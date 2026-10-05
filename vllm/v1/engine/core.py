@@ -541,6 +541,11 @@ class EngineCore:
             # Take the draft token ids.
             profile_part_t0 = time.perf_counter() if profile_ddtree_engine else 0.0
             draft_token_ids = self.model_executor.take_draft_token_ids()
+            logger.warning(
+                "SYNCPPDBG post_step took drafts=%s",
+                None if draft_token_ids is None else
+                list(zip(draft_token_ids.req_ids, map(len, draft_token_ids.draft_token_ids))),
+            )
             profile_take_draft_ms = (
                 (time.perf_counter() - profile_part_t0) * 1000.0
                 if profile_ddtree_engine
@@ -675,6 +680,7 @@ class EngineCore:
                             trace_scheduled_tokens,
                             batch_queue[-1][0].done(),
                         )
+                    logger.warning("SYNCPPDBG batch_queue enqueue_return len=%d", len(batch_queue))
                     return None, True
 
         elif not batch_queue:
@@ -685,6 +691,7 @@ class EngineCore:
 
         # Block until the next result is available.
         future, scheduler_output, exec_model_fut = batch_queue.pop()
+        logger.warning("SYNCPPDBG batch_queue pop len_after=%d", len(batch_queue))
         with (
             self.log_error_detail(scheduler_output),
             self.log_iteration_details(scheduler_output),
