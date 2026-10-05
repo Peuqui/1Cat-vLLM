@@ -5275,14 +5275,6 @@ class GPUModelRunner(
                 # [cumulative_end - (draft_len + 1), cumulative_end). Fewer
                 # query rows than that would silently select the preceding
                 # request's hidden states.
-                if num_scheduled_tokens[req_idx] < draft_len + 1:
-                    logger.warning(
-                        "SYNCPPDBG runner req=%s idx=%d scheduled=%d draft_len=%d "
-                        "sched_dict=%s spec_dict=%s",
-                        req_id, req_idx, int(num_scheduled_tokens[req_idx]), draft_len,
-                        dict(scheduler_output.num_scheduled_tokens),
-                        {k: list(v) for k, v in scheduler_output.scheduled_spec_decode_tokens.items()},
-                    )
                 assert num_scheduled_tokens[req_idx] >= draft_len + 1
                 num_draft_tokens[req_idx] = draft_len
                 if (

@@ -897,13 +897,6 @@ class Scheduler(SchedulerInterface):
                             len(ddtree_tree_token_ids),
                         )
                     scheduled_spec_decode_tokens[request.request_id] = spec_token_ids
-                    logger.warning(
-                        "SYNCPPDBG schedule req=%s num_new=%d spec=%d num_tokens=%d "
-                        "computed=%d placeholders=%d step=%d",
-                        request.request_id, num_new_tokens, len(spec_token_ids),
-                        request.num_tokens, request.num_computed_tokens,
-                        request.num_output_placeholders, self.current_step,
-                    )
                     if (
                         ddtree_payload is not None
                         and ddtree_payload_fits_output_budget
@@ -1731,12 +1724,6 @@ class Scheduler(SchedulerInterface):
         logprobs = model_runner_output.logprobs
         prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
-        logger.warning(
-            "SYNCPPDBG update_from_output scheduled=%s spec=%s sampled=%s",
-            dict(num_scheduled_tokens),
-            {k: len(v) for k, v in scheduler_output.scheduled_spec_decode_tokens.items()},
-            [len(t) for t in sampled_token_ids] if sampled_token_ids is not None else None,
-        )
         pooler_outputs = model_runner_output.pooler_output
         num_nans_in_logits = model_runner_output.num_nans_in_logits
         kv_connector_output = model_runner_output.kv_connector_output
@@ -2163,11 +2150,6 @@ class Scheduler(SchedulerInterface):
                     request.spec_token_ids = []
                 continue
 
-            logger.warning(
-                "SYNCPPDBG drafts req=%s n=%d num_tokens=%d computed=%d placeholders=%d",
-                req_id, len(spec_token_ids), request.num_tokens,
-                request.num_computed_tokens, request.num_output_placeholders,
-            )
             # Add newly generated spec token ids to the request.
             if self.structured_output_manager.should_advance(request):
                 metadata = request.structured_output_request
