@@ -125,6 +125,39 @@ def _dump_prefill_inputs(
     logger.info("Dumped QSA prefill reader inputs of target layer %d.", order)
 
 
+_QSA_SPLITK_DUMPED: set[tuple[str, int]] = set()
+
+
+def _dump_splitk_selection(layer_name, indices, table, requests, positions, lengths):
+    """Debug branch only (17.10.2026, never pushed): the top-k rows of one prefill
+    chunk per layer and context bucket on TP rank 0, to measure how much
+    neighbouring rows share their selection (tensor-core QSA port)."""
+    from vllm.distributed import get_tensor_model_parallel_rank
+
+    if get_tensor_model_parallel_rank() != 0 or indices.shape[0] < 1024:
+        return
+    longest = int(lengths.max())
+    bucket = 150000 if longest >= 150000 else 24000 if longest >= 24000 else 0
+    key = (layer_name, bucket)
+    if bucket == 0 or key in _QSA_SPLITK_DUMPED:
+        return
+    _QSA_SPLITK_DUMPED.add(key)
+    tensors = {
+        "indices": indices,
+        "table": table,
+        "requests": requests,
+        "positions": positions,
+        "lengths": lengths,
+    }
+    torch.save(
+        {name: tensor.detach().cpu() for name, tensor in tensors.items()},
+        os.path.join(
+            str(_QSA_DUMP_DIR), f"qsa_splitk_{layer_name.replace('.', '_')}_{bucket}.pt"
+        ),
+    )
+    logger.info("Dumped QSA split-k selection of %s (bucket %d).", layer_name, bucket)
+
+
 def _prefetch_next_prefix(order, plan, new_tokens, capacity_tokens):
     """After target layer `order`'s attention: mark its buffer free and stage
     the next target layer's prefix pages into the other buffer."""
@@ -454,6 +487,16 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             qsa_metadata["sequence_lengths"] = sequence_lengths
         if output_gate is not None:
             qsa_metadata["output_gate"] = output_gate[:num_tokens]
+        has_positions = query_positions is not None and sequence_lengths is not None
+        if _QSA_DUMP_DIR and has_positions:
+            _dump_splitk_selection(
+                layer.layer_name,
+                logical_indices,
+                attn_metadata.block_table,
+                token_to_req,
+                query_positions[:num_tokens],
+                sequence_lengths,
+            )
         qsa_sparse_paged_attention(
             query[:num_tokens],
             key_cache,
