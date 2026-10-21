@@ -371,6 +371,7 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
         from vllm.config.sm70_runtime import capture_runtime_trace
         from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
             Nvfp4SkinnySm70Experts,
+            QpnFragmentOrder,
             skinny_w1_splitk,
             skinny_w2_splitk,
         )
@@ -404,6 +405,9 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
         )
         valid_nvfp4_weights = (
             is_nvfp4_skinny
+            # The fused decode kernels read the m8n8k4 order only; the FP8
+            # prepack (fp8_moe_qpn8_prepack_sm70) writes that order on every card.
+            and fused_experts._fragment_order == QpnFragmentOrder.M8N8K4
             and isinstance(w1, torch.Tensor)
             and isinstance(w2, torch.Tensor)
             and tuple(w1.shape) == (256, 256, 1024)
@@ -517,7 +521,7 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                     perm, gids, goff, topk_ids.view(-1)
                 )
             inter = x.new_empty((num_slots, 128))
-            w1_splitk = skinny_w1_splitk(m, 2048, scale_mode)
+            w1_splitk = skinny_w1_splitk(m, 2048, QpnFragmentOrder.M8N8K4, scale_mode)
             torch.ops._C.skinny_moe_qpn_w13_silu_sm70(
                 x,
                 w1,
@@ -586,7 +590,7 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                 )
             else:
                 y2 = x.new_empty((num_slots, 2048))
-                w2_splitk = skinny_w2_splitk(m, 128)
+                w2_splitk = skinny_w2_splitk(m, 128, QpnFragmentOrder.M8N8K4)
                 torch.ops._C.skinny_moe_qpn_sm70(
                     inter,
                     w2,
@@ -602,6 +606,7 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                     w2_splitk,
                     1,
                     scale_mode,
+                    QpnFragmentOrder.M8N8K4,
                 )
                 torch.ops._C.qwen38_shared_down_gated_sm70_out(
                     out, x, shared_act, down_w, gate_w
