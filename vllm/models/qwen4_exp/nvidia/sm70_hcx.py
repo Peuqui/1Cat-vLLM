@@ -472,7 +472,6 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
                     True,
                     m,
                     w2_splitk,
-                    1,
                     fused_experts._scale_mode,
                     fused_experts._fragment_order,
                 )
