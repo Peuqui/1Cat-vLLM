@@ -590,6 +590,7 @@ def _skinny_experts(device, order, w13, s13, w2, s2, g1, g2):
     experts._fragment_order = order
     experts._w1_block_scales = s13
     experts._w2_block_scales = s2
+    experts._csf_planes = None
     experts._scale_caches = _ScaleCaches(
         g1=g1.tolist(),
         g2=g2.tolist(),
@@ -797,6 +798,8 @@ def _qwen4_shaped_experts(order, num_tokens):
     experts._scale_mode = 0
     experts._w13_scale_mode = 0
     experts._fragment_order = order
+    experts._csf_planes = None
+    experts._csf_scale_entries = None
     experts._scale_caches = _ScaleCaches(
         g1=[1.0] * num_experts,
         g2=[1.0] * num_experts,
