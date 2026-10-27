@@ -2,8 +2,9 @@
 
 This note records how GLM-5.3-Flash (NVFP4 experts with csf_32x2_v1 scales, MXFP8 dense and attention
 projections) runs on a mixed Volta/Turing box, five pipeline stages with one request at a time, DFlash2 as the draft
-model, and what the memory accounting looked like before it did. All numbers come from the measurement files named at
-the end.
+model, and what the memory accounting looked like before it did. The numbers are single boots on the fork's tree at
+the time, not A/B series unless a line says so, and predate the last commits of this series (five-bit scale planes,
+CSF records written by the expansion kernel), whose own measurements are in their commit messages.
 
 ## Layout
 
@@ -20,13 +21,14 @@ the end.
 
 ## Memory accounting that had to change
 
-The first DFlash2 boot served 15,591 tokens of context. Four findings, each fixed in this branch:
+The first DFlash2 boot served 15,591 tokens of context. Four findings: the first two are fixed by this series, the
+other two are limits to plan around.
 
 1. The profile run reserved the up-projected context output of `kv_b_proj` (`chunked_prefill_workspace_size x heads x
    (qk_nope + v) x 2 B`) on every stage: 1.07 GB at a 16k maximum length, 4 GiB from 64k tokens. Sparse MLA
    implementations only run `forward_mqa` and never use it. The V100 graph reserve is defined as the activation peak, so
    it shrank with it. Activation peak per card: 1.16 GB to 0.57 GiB.
-2. The sparse indexer gathered keys into a buffer of `40 x max_model_len` entries of 132 B (5.5 GiB at 1M tokens). It
+2. The sparse indexer gathered keys into a buffer of `40 x max_model_len` entries of 132 B (5.16 GiB at 1M tokens). It
    now holds `min(40, max_num_seqs) x max_model_len` entries.
 3. A request needs `groups x (2 + k)` fixed pool blocks for the KDA state (six groups, k = 7: 54 blocks of 15.3 MB on the
    first stage). The group count is global and set by the stage with the fewest MLA layers.
@@ -37,14 +39,15 @@ Result: 667,683 tokens of KV cache with `--max-model-len 524288` (auto-fit to 80
 
 ## Results
 
-Chunk 512, one request, greedy, prompts of 8,687 tokens for prefill. Same code and flags except the draft model.
-Units: tok/s (higher is better), s and ms (lower is better).
+Chunk 512, one request, greedy, prompts of 8,687 tokens for prefill. One boot each, not an A/B: the run without draft
+used `VLLM_PP_LAYER_PARTITION=13,7,7,7,11` and CUDA graphs for one token, the DFlash2 run 14,7,7,7,10 and graphs for
+eight tokens. Units: tok/s (higher is better), s and ms (lower is better).
 
 | | no draft | DFlash2, k = 7 |
 |---|---|---|
 | KV cache pool as reported by the engine (tokens; `--max-model-len 524288`) | 1,167,414 | 667,683 |
 | Prefill, 8,687 tokens (s) | 4.26 | 4.54 |
-| Decode, short prompt (tok/s) | 24.02 | 32.3 |
+| Decode, 192 tokens after a 30-token prompt (tok/s) | 24.02 | 32.3 |
 | Decode after 8.7k tokens of context (tok/s) | 23.73 | 44.1 |
 | GSM8K, 60 questions, thinking on, temperature 0 (tok/s) | 23.26 | 53.35 |
 | GSM8K, correct | 59 / 60 | 59 / 60 |
@@ -66,8 +69,9 @@ acceptance this is 24.8 to 41.8 tok/s against 14.4 to 23.0 tok/s without the dra
 ## Variants that were measured and not kept
 
 - Last stage on a V100 (`CUDA_VISIBLE_DEVICES=0,1,3,2,4`, partition 14,7,7,11,6, draft attention `FLASH_ATTN_V100`):
-  equal in speed (GSM8K 54.3 tok/s, acceptance 5.614), 10 % less KV (597,105 tokens) and 0.8 GB of free memory on the
-  last card.
+  faster in one boot each against the RTX 8000 last stage (short decode 37.15 against 32.33 tok/s, GSM8K 54.3 against
+  51.6 tok/s, acceptance 5.614 against 5.461), but 10 % less KV (597,105 tokens) and 0.8 GB of free memory on the last
+  card; the RTX 8000 last stage was kept for the KV pool.
 - The GLM verifier switches that the TP8 route sets (`VLLM_SM70_GLM53_MHC_NATIVE_VERIFY`, `..._MHC_FUSED_POST_DOT_Q8`,
   `VLLM_SM70_GLM_MHC_PRE_THREADS=1024`, `VLLM_SM70_DFLASH2_VERIFY_FASTPATH`, `VLLM_SM70_DFLASH2_FUSED_GDN_METADATA`):
   A/B/A/B shows +1.8 % short decode, -2 % after 8.7k, +2.2 % GSM8K, texts differ; no consistent gain.
@@ -78,9 +82,6 @@ acceptance this is 24.8 to 41.8 tok/s against 14.4 to 23.0 tok/s without the dra
 - `--max-model-len` must stay at or below about 641k on RTX 8000 stages (finding 4).
 - The first stage keeps 2.5 GiB for KV, the last 3.4 GiB; peak `memory.used` per card (MiB, PCI order):
   47515 / 30408 / 47809 / 29712 / 30452.
-
-Measurement files (outside the repository): `ab_glm_mxfp8_dflash2j`, `ab_glm_mxfp8_dflash2m` under
-`~/.cache/bench-scripts`, scripts `run_ab_glm_dev_*.sh`, `gsm8k_api_client.py`, `longctx_decode_probe.py`.
 
 ## Prefix cache
 
