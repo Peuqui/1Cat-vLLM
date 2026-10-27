@@ -671,6 +671,7 @@ def sm70_indexer_prefill_logits(
     assert k_scales.shape[0] == k_quant.shape[0]
 
     if policy.value("indexer_relu") and _turing_fused_prefill_scores(q):
+        logger.info_once("SM70 indexer prefill: fused SM75 scorer on %s.", q.device)
         out = torch.empty(
             (q.shape[0], k_quant.shape[0]), dtype=torch.float32, device=q.device
         )
@@ -680,9 +681,13 @@ def sm70_indexer_prefill_logits(
         return out
 
     if policy.value("indexer_relu") and policy.value("indexer_prefill_cublas"):
+        logger.info_once("SM70 indexer prefill: cuBLAS route on %s.", q.device)
         return _prefill_logits_cublas(q, k_quant, k_scales, weights)
 
     if policy.value("indexer_relu"):
+        logger.info_once(
+            "SM70 indexer prefill: per-head Triton kernel on %s.", q.device
+        )
         num_q, num_heads, _ = q.shape
         num_k = k_quant.shape[0]
         out = torch.empty((num_q, num_k), dtype=torch.float32, device=q.device)
