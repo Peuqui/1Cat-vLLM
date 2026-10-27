@@ -55,6 +55,26 @@ def _reference_index_logits(
     return torch.einsum("mhn,mh->mn", torch.relu(per_head), weights.float())
 
 
+def _reference_prefill_logits(
+    q: torch.Tensor, weights: torch.Tensor, values: torch.Tensor, scales: torch.Tensor
+) -> torch.Tensor:
+    """The prefill routes' arithmetic in fp64: per-head scores of the unscaled
+    keys rounded to fp16 (as the cuBLAS route stores them), then relu, head
+    weights, head sum and the per-key scale.
+    """
+    per_head = torch.einsum("mhd,nd->mhn", q.double(), values.double())
+    per_head = per_head.float().half().double()
+    summed = torch.einsum("mhn,mh->mn", torch.relu(per_head), weights.double())
+    return summed * scales.double()
+
+
+def _assert_close_to_max(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    """Accumulation order only moves an fp16 rounding boundary now and then, so
+    the error is judged against the largest score, not element by element."""
+    error = (actual.double() - expected).abs().max() / expected.abs().max()
+    assert error < 1e-3, f"max |actual - expected| / max |expected| = {error:.2e}"
+
+
 def _reference_factored_logits(
     q: torch.Tensor, weights: torch.Tensor, k: torch.Tensor
 ) -> torch.Tensor:
@@ -143,8 +163,7 @@ def test_prefill_model_head_counts_match_the_reference(num_heads, weight_dtype):
     actual = sm70_indexer_prefill_logits(
         q, bits.view(torch.float8_e4m3fn), scales, weights
     )
-    expected = _reference_index_logits(q, weights, values * scales[:, None])
-    torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+    _assert_close_to_max(actual, _reference_prefill_logits(q, weights, values, scales))
 
 
 @pytest.mark.skipif(
@@ -164,8 +183,7 @@ def test_turing_prefill_takes_the_fused_scorer(monkeypatch):
     actual = sm70_indexer_prefill_logits(
         q, bits.view(torch.float8_e4m3fn), scales, weights
     )
-    expected = _reference_index_logits(q, weights, values * scales[:, None])
-    torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+    _assert_close_to_max(actual, _reference_prefill_logits(q, weights, values, scales))
 
 
 @requires_sm70
