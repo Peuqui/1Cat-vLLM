@@ -152,8 +152,8 @@ def test_volta_and_turing_select_triton_sparse_impl(minor):
     platform = MagicMock()
     platform.is_rocm.return_value = False
     platform.is_cuda.return_value = True
-    platform.is_device_capability_family.side_effect = lambda family: (
-        capability.to_int() // 10 == family // 10
+    platform.is_device_capability_family.side_effect = (
+        lambda family: capability.to_int() // 10 == family // 10
     )
     with patch.object(attention, "current_platform", platform):
         assert attention._select_v4_sparse_impl() is DeepseekV4SM70SparseImpl

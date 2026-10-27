@@ -53,7 +53,7 @@ class _TcTiles(NamedTuple):
 def _tc_tiles(device: torch.device) -> _TcTiles:
     """Measured per architecture on whole 1020-token chunks with 64 heads and
     640 and 1152 slots, neighbouring tokens selecting mostly the same keys as
-    DeepSeek-V4's top-k plus window does (23.10.2026).
+    DeepSeek-V4's top-k plus window does.
 
     Turing takes a chunk in one pass: 2.45 -> 2.19 ms at 640 slots and
     4.21 -> 3.86 ms at 1152, for 432 MiB of scores and probabilities, which
