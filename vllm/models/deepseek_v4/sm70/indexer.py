@@ -692,8 +692,8 @@ def _score_tile(turing: bool, num_heads: int) -> _ScoreTile:
 
     Sweep of 216 tiles per card in CUDA graphs over 512-token chunks with 4.8k
     to 76.8k keys. Turing is best at 2048 score elements per warp for 64 and
-    32 heads alike (within 0.2 %);
-    Volta has no such rule, so its two model head counts keep their own tile.
+    32 heads alike (within 0.2 %); Volta has no such rule, so its two model
+    head counts keep their own tile.
     """
     if turing:
         return _ScoreTile(2, min(128, 2048 * 4 // (2 * num_heads)), 2048, False, 4, 1)
