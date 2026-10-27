@@ -23,7 +23,10 @@ from vllm.v1.worker.ubatching import (
 def _chunk_batch() -> InputBatch:
     """Two requests of six new tokens each after 4090 computed tokens."""
     buffers = InputBuffers(max_num_reqs=4, max_num_tokens=16, device="cpu")
-    batch = InputBatch.make_dummy(2, 12, buffers, context_len=4096)
+    batch = InputBatch.make_dummy(2, 12, buffers)
+    batch.seq_lens.fill_(4096)
+    batch.seq_lens_cpu_upper_bound = torch.full((2,), 4096, dtype=torch.int32)
+    batch.num_computed_tokens_np = np.full(2, 4090, dtype=np.int32)
     batch.input_ids.copy_(torch.arange(12))
     batch.positions.copy_(torch.arange(12) + 4090)
     return batch
