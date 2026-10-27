@@ -126,9 +126,8 @@ __global__ void fp8_qpn8_row_group_scale_sm70_kernel(
   }
   const int k_group = static_cast<int>(index / n);
   const int col = static_cast<int>(index % n);
-  group_scales[index] =
-      __float2half(scales[static_cast<size_t>(col) * k_groups + k_group] *
-                   256.0f);
+  group_scales[index] = __float2half(
+      scales[static_cast<size_t>(col) * k_groups + k_group] * 256.0f);
 }
 
 __global__ void fp8_qpn8_channel_scale_sm70_kernel(
