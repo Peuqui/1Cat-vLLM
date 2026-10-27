@@ -1944,17 +1944,19 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             experts_cls=self.experts_cls,
             routing_tables=layer._expert_routing_tables(),
         )
+        csf_consumer: CsfScaleConsumer | None = None
         if self.csf_scales:
             experts = self.moe_kernel.fused_experts
             assert isinstance(experts, CsfScaleConsumer)  # checked in __init__
+            csf_consumer = experts
             experts.attach_csf_scales(
                 layer.csf_w13_scales.finish(), layer.csf_w2_scales.finish()
             )
             del layer.csf_w13_scales, layer.csf_w2_scales
         self.moe_kernel.fused_experts.process_weights_after_loading(layer)
-        if self.csf_scales:
+        if csf_consumer is not None:
             # Projections served from packed planes no longer hold the shared raster.
-            w13_done, w2_done = experts.scale_rasters_released()
+            w13_done, w2_done = csf_consumer.scale_rasters_released()
             if w13_done:
                 layer.csf_w13_raster = layer.csf_w13_raster.new_empty(0)
             if w2_done:
