@@ -249,6 +249,7 @@ def sparse_attn_indexer(
                 k_scale_cast = k_scale.view(torch.float32).squeeze(-1)
             if sm70_fp16_indexer:
                 from vllm.models.deepseek_v4.sm70.indexer import (
+                    nf_probe_prefill_logits,
                     sm70_indexer_prefill_logits,
                 )
 
@@ -258,6 +259,15 @@ def sparse_attn_indexer(
                     k_scale,
                     weights[chunk.token_start : chunk.token_end],
                     triton_tensor_cores=triton_tensor_cores,
+                )
+                nf_probe_prefill_logits(
+                    k_cache_prefix,
+                    logits,
+                    q_slice,
+                    k_quant,
+                    chunk.cu_seqlen_ks,
+                    chunk.cu_seqlen_ke,
+                    None,
                 )
             elif current_platform.is_xpu():
                 if q_scale_slice is not None:

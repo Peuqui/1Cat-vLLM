@@ -3,6 +3,7 @@
 
 """DeepSeek V4 C4 indexer fallback using FP16 HMMA on SM70."""
 
+import os
 from typing import NamedTuple
 
 import torch
@@ -673,6 +674,8 @@ def _prefill_logits_cublas(q, k_quant, k_scales, weights):
         # the top-k *set* is consumed downstream, so the 5e-4 rounding here is
         # far below the gap between neighbouring index scores.
         scores = torch.mm(q2, k_fp16[start:stop].t())
+        if _NF_PROBE:
+            _nf_probe_tile(scores)
         _relu_weight_headsum_kernel[
             (num_q, triton.cdiv(width, _PREFILL_EPILOGUE_BLOCK_K))
         ](
@@ -804,6 +807,7 @@ def sm70_indexer_prefill_logits(
     assert k_scales.shape[0] == k_quant.shape[0]
 
     if policy.value("indexer_relu") and _turing_fused_prefill_scores(q):
+        _nf_probe_route("sm75-native")
         logger.info_once(
             "SM70 indexer prefill: fused SM75 scorer on %s.", q.device, scope="process"
         )
@@ -823,6 +827,7 @@ def sm70_indexer_prefill_logits(
         logger.info_once(
             "SM70 indexer prefill: cuBLAS route on %s.", q.device, scope="process"
         )
+        _nf_probe_route("cublas-fp16-tile")
         return _prefill_logits_cublas(q, k_quant, k_scales, weights)
 
     if policy.value("indexer_relu"):
@@ -832,10 +837,12 @@ def sm70_indexer_prefill_logits(
             triton_tensor_cores,
             scope="process",
         )
+        _nf_probe_route(f"triton-tc{int(triton_tensor_cores)}")
         return _prefill_scores_triton(
             q, k_quant, k_scales, weights, tensor_cores=triton_tensor_cores
         )
 
+    _nf_probe_route("factored")
     weighted_q = _combine_index_queries(q, weights)
     k_fp16 = torch.empty(k_quant.shape, dtype=torch.float16, device=k_quant.device)
     _dequant_contiguous_index_k_kernel[(k_quant.shape[0],)](
@@ -1323,3 +1330,116 @@ def sm70_indexer_decode_logits(
         gathered_k.transpose(1, 2),
         out_dtype=torch.float32,
     ).squeeze(1)
+
+
+# NF-PROBE, debug only (branch nf-probe-2026-11-02, never pushed): count the
+# non-finite prefill index scores that reach the top-k selection.
+# VLLM_DEBUG_INDEX_NONFINITE=1 counts the logits and the cuBLAS fp16 tile;
+# =2 also scores every head in FP32 on the side and counts products above
+# fp16's 65504 (any route). Synchronizes; prefill only.
+_NF_PROBE = int(os.environ.get("VLLM_DEBUG_INDEX_NONFINITE", "0"))
+_NF_FP16_MAX = 65504.0
+_NF_TILE_BYTES = 16 << 20
+_nf_state: dict = {"route": "unset", "tile": [0, 0, 0]}
+
+
+def _nf_probe_route(route: str) -> None:
+    _nf_state["route"] = route
+    _nf_state["tile"] = [0, 0, 0]
+
+
+def _nf_probe_tile(scores: torch.Tensor) -> None:
+    # The cuBLAS route's raw fp16 [tokens * heads, keys] tile, before relu and
+    # head weights: every row and key of the tile, also outside the causal
+    # window.
+    tile = _nf_state["tile"]
+    tile[0] += int(torch.isposinf(scores).sum())
+    tile[1] += int(torch.isneginf(scores).sum())
+    tile[2] += int(torch.isnan(scores).sum())
+
+
+def nf_probe_prefill_logits(
+    layer: str,
+    logits: torch.Tensor,
+    q: torch.Tensor,
+    k_quant: torch.Tensor,
+    cu_seqlen_ks: torch.Tensor,
+    cu_seqlen_ke: torch.Tensor,
+    positions: torch.Tensor | None,
+) -> None:
+    """Log, per request of a prefill chunk, how many of the scores inside its
+    causal window [ks, ke) are NaN, +inf or -inf, which route produced them,
+    and (=2) how many FP32 head products exceed fp16's range."""
+    if not _NF_PROBE or torch.cuda.is_current_stream_capturing():
+        return
+    num_rows, num_k = logits.shape
+    device = logits.device
+    ks = cu_seqlen_ks[:num_rows].long()[:, None]
+    ke = cu_seqlen_ke[:num_rows].long()[:, None]
+    # Per row: valid, nan, +inf, -inf, head products above 65504.
+    counts = torch.zeros((5, num_rows), dtype=torch.int64, device=device)
+    head_max = torch.full((num_rows,), float("-inf"), device=device)
+    col_tile = 16384
+    for start in range(0, num_k, col_tile):
+        cols = torch.arange(start, min(start + col_tile, num_k), device=device)
+        valid = (cols[None, :] >= ks) & (cols[None, :] < ke)
+        block = logits[:, start : start + col_tile]
+        counts[0] += valid.sum(1)
+        counts[1] += (valid & torch.isnan(block)).sum(1)
+        counts[2] += (valid & torch.isposinf(block)).sum(1)
+        counts[3] += (valid & torch.isneginf(block)).sum(1)
+    if _NF_PROBE >= 2:
+        num_heads, head_dim = q.shape[1], q.shape[2]
+        q32 = q.float().reshape(num_rows * num_heads, head_dim)
+        k_tile = max(64, _NF_TILE_BYTES // (q32.shape[0] * 4))
+        for start in range(0, num_k, k_tile):
+            stop = min(start + k_tile, num_k)
+            k16 = torch.empty(
+                (stop - start, head_dim), dtype=torch.float16, device=device
+            )
+            # Unscaled e4m3 values, as the cuBLAS route and the scorers use them.
+            _dequant_index_k_unscaled_kernel[(stop - start,)](
+                k_quant[start:stop].view(torch.uint8),
+                k16,
+                k_quant.stride(0),
+                k16.stride(0),
+                head_dim=head_dim,
+                num_warps=4,
+            )
+            products = q32 @ k16.float().t()
+            products = products.view(num_rows, num_heads, stop - start)
+            cols = torch.arange(start, stop, device=device)
+            valid = ((cols[None, :] >= ks) & (cols[None, :] < ke))[:, None, :]
+            counts[4] += ((products > _NF_FP16_MAX) & valid).sum((1, 2))
+            products.masked_fill_(~valid, float("-inf"))
+            head_max = torch.maximum(head_max, products.amax((1, 2)))
+            del products
+    starts = ks[:, 0]
+    route = _nf_state["route"]
+    tile = _nf_state["tile"]
+    for request, key_start in enumerate(torch.unique(starts).tolist()):
+        rows = starts == key_start
+        valid, nan, posinf, neginf, over = counts[:, rows].sum(1).tolist()
+        keys = int((ke[rows, 0] - key_start).max())
+        ctx = int(positions[rows].max()) + 1 if positions is not None else -1
+        logger.info(
+            "NF-PROBE layer=%s dev=%s route=%s req=%d rows=%d ctx=%d keys=%d "
+            "valid=%d nan=%d posinf=%d neginf=%d tile_posinf=%d tile_neginf=%d "
+            "tile_nan=%d head_over=%s head_max=%s",
+            layer,
+            device,
+            route,
+            request,
+            int(rows.sum()),
+            ctx,
+            keys,
+            valid,
+            nan,
+            posinf,
+            neginf,
+            tile[0],
+            tile[1],
+            tile[2],
+            over if _NF_PROBE >= 2 else "-",
+            f"{float(head_max[rows].max()):.0f}" if _NF_PROBE >= 2 else "-",
+        )
