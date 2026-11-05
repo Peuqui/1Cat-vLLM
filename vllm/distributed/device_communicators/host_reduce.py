@@ -139,22 +139,27 @@ class HostReduceCommunicator:
         dist.broadcast_object_list(
             paths, src=dist.get_global_rank(self.group, 0), group=self.group
         )
-        with torch.accelerator.device_index(self.device.index):
-            try:
-                self.handle = torch.ops._C.host_reduce_open(
-                    paths[0],
-                    self.rank,
-                    self.policy.max_bytes,
-                    self.policy.copy_engine_max_bytes,
-                )
-            except RuntimeError:
-                logger.error(
-                    "host_reduce_open failed on rank %d: %s",
-                    self.rank,
-                    _channel_mapping_report(paths[0]),
-                )
-                raise
-        dist.barrier(group=self.group)
+        # One rank after the other: rank 0's pin faults in every page of the
+        # file in a single pass, rank 1 then pins pages that already exist.
+        # Pinned at the same time, the page faults of both ranks interleave.
+        for opener in range(2):
+            if self.rank == opener:
+                with torch.accelerator.device_index(self.device.index):
+                    try:
+                        self.handle = torch.ops._C.host_reduce_open(
+                            paths[0],
+                            self.rank,
+                            self.policy.max_bytes,
+                            self.policy.copy_engine_max_bytes,
+                        )
+                    except RuntimeError:
+                        logger.error(
+                            "host_reduce_open failed on rank %d: %s",
+                            self.rank,
+                            _channel_mapping_report(paths[0]),
+                        )
+                        raise
+            dist.barrier(group=self.group)
         if self.rank == 0:
             os.unlink(paths[0])
         self.status.update(dtype="float16", transport="pinned_host_memory")
