@@ -36,6 +36,17 @@ class CutlassInt8ScaledMMLinearKernel(Int8ScaledMMLinearKernel):
     ) -> tuple[bool, str | None]:
         if not current_platform.is_cuda():
             return False, "requires CUDA."
+        # The op is always registered, but a build without a CUTLASS INT8
+        # kernel for this capability rejects every call; the build answers
+        # which capabilities it covers.
+        if compute_capability is not None and not (
+            ops.cutlass_scaled_mm_supports_int8(compute_capability)
+        ):
+            return (
+                False,
+                f"this build has no CUTLASS INT8 GEMM for compute capability "
+                f"{compute_capability}.",
+            )
         return True, None
 
     @classmethod
