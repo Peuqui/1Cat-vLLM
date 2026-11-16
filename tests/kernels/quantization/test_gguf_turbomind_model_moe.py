@@ -53,6 +53,8 @@ def test_canonical_adapter_retains_q2_source_without_expansion():
 
 
 def test_load_model_retains_prepared_adapter(monkeypatch):
+    from vllm.config.load import LoadConfig
+    from vllm.model_executor.kernels.ple import gguf_packed_result, gguf_pinned
     from vllm.model_executor.layers.quantization.gguf import GGUFConfig
     from vllm.model_executor.model_loader import gguf_loader as module
     from vllm.model_executor.model_loader.gguf_adapters.qwen4exp import Qwen4ExpAdapter
@@ -70,6 +72,8 @@ def test_load_model_retains_prepared_adapter(monkeypatch):
     raw = "blk.0.ffn_down_exps.weight"
     tensor = SimpleNamespace(shape=np.array([640, 64, 2]), tensor_type=42, data=data)
     loader = object.__new__(module.GGUFModelLoader)
+    # load_model checks the loader's extra config for a V4.1 engram path.
+    loader.load_config = LoadConfig()
     calls = []
 
     def mapping(model_config):
@@ -89,6 +93,11 @@ def test_load_model_retains_prepared_adapter(monkeypatch):
     monkeypatch.setattr(loader, "_get_gguf_weight_type", lambda *args: {raw: "Q2_0"})
     monkeypatch.setattr(module, "initialize_model", lambda **kwargs: model)
     monkeypatch.setattr(module, "process_weights_after_loading", lambda *args: None)
+    # This checkpoint has no PLE tables; their route preparation is not under test.
+    monkeypatch.setattr(gguf_pinned, "prepare_pinned_gguf_ple", lambda *args: None)
+    monkeypatch.setattr(
+        gguf_packed_result, "prepare_packed_gguf_results", lambda *args: None
+    )
     monkeypatch.setattr(
         module,
         "current_platform",
@@ -198,6 +207,9 @@ def test_mixed_canonical_experts_tp4_and_graph(m):
         method.num_experts, method.hidden_size = experts, hidden
         method.small_routing = False
         method.raw_gate_up = False
+        # process_weights_after_loading admits these; keep the canonical route.
+        method.mma_planes = False
+        method.dp4a_batches = []
         layer = SimpleNamespace(
             gguf_expert_banks=banks,
             expert_map=None,

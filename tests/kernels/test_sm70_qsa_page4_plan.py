@@ -10,6 +10,8 @@ reduction order. This is not a cross-batch-shape invariance contract.
 import pytest
 import torch
 
+from tests.models.qwen4_exp.qsa_policy_utils import set_qsa_option
+
 WIDTH = 2051
 OUTPUT_WIDTH = 4160
 
@@ -289,9 +291,9 @@ def test_mixed_grouped_and_xqa_tail_is_allocation_invariant(
 ):
     from vllm.models.qwen4_exp.nvidia.ops import qsa
 
-    monkeypatch.setattr(qsa, "_SM70_QSA_XQA_PAGE4", True)
-    monkeypatch.setattr(qsa, "_SM70_QSA_XQA_PAGE4_MIN_ROWS", 64)
-    monkeypatch.setattr(qsa, "_SM70_QSA_GROUPED_PAGE4", True)
+    set_qsa_option(monkeypatch, "qsa_xqa_page4", True)
+    set_qsa_option(monkeypatch, "qsa_xqa_page4_min_rows", 64)
+    set_qsa_option(monkeypatch, "qsa_grouped_page4", True)
     calls = []
     grouped = qsa._qsa_sparse_paged_attention_sm70_grouped_page4
     tail = qsa._qsa_sparse_paged_attention_sm70_xqa_page4_batch

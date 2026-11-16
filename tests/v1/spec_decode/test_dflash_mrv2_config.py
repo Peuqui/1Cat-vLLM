@@ -7,12 +7,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.config.observability import ObservabilityConfig
 from vllm.config.scheduler import SchedulerConfig
+from vllm.config.sm70_dflash2 import Sm70DFlash2Config
 from vllm.config.speculative import (
     SpeculativeConfig,
     get_dflash_model_draft_tokens,
     uses_adaptive_dflash_lookup,
 )
+from vllm.config.speculative_sampling import SpeculativeSamplingPolicy
 from vllm.config.vllm import VllmConfig
 from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
@@ -103,7 +106,10 @@ def test_dflash_embedding_buffer_covers_expanded_query_capacity(
         "vllm.model_executor.models.qwen3_dflash.dflash_has_any_non_causal",
         lambda config: False,
     )
-    config = SimpleNamespace(speculative_config=SimpleNamespace())
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(),
+        observability_config=ObservabilityConfig(),
+    )
     speculator = module.DFlashSpeculator(config, torch.device("cpu"))
     capacity = max(target_capacity, 4 * 8)
     assert speculator.max_num_tokens == capacity
@@ -213,6 +219,9 @@ def _adaptive_lookup_config() -> SpeculativeConfig:
     config.num_speculative_tokens = 15
     config.ddtree_disable_tree_verify = False
     config.disable_padded_drafter_batch = False
+    # Per-engine policies the skipped __init__ would create.
+    config.sm70_dflash2 = Sm70DFlash2Config()
+    config.sampling_policy = SpeculativeSamplingPolicy()
     config.draft_model_config = SimpleNamespace(
         hf_config=SimpleNamespace(
             dflash_config={"block_size": 8, "selector_top_k": 16}

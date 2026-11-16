@@ -28,6 +28,11 @@ def test_mtp_target_hooks_fall_back_to_normal_sampling() -> None:
     speculator = eagle_speculator.EagleSpeculator.__new__(
         eagle_speculator.EagleSpeculator
     )
+    # Argmax drafts without the opt-in SM70 compact target sampling (011a8ce1e).
+    speculator.draft_logits = None
+    speculator.vllm_config = SimpleNamespace(
+        kernel_config=SimpleNamespace(sm70_sparse_target_sampling=False)
+    )
     input_batch = SimpleNamespace()
     hidden_states = torch.ones(1, 4)
     assert speculator.prepare_target_context(input_batch, hidden_states, None) is None

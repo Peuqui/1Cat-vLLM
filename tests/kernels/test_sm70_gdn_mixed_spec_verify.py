@@ -129,6 +129,8 @@ def test_packed_verify_beside_prefill_matches_generic_route(
         gdn_preparation=GdnPreparation(heads),
         _gdn_profiler=profiler,
         verification_update=None,
+        # Speculative replay is off by default (kernel_config.sm70_gdn_spec_replay).
+        _spec_replay=False,
         _can_use_sm70_gdn_preprocess=lambda *args: False,
         prefix="test",
         tp_size=TP,

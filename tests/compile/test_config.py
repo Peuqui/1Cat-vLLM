@@ -637,6 +637,10 @@ def test_sequence_parallelism_requires_full_graph_compilation(
     ) == expected_enable_sp
 
 
+@pytest.mark.skipif(
+    current_platform.is_cuda() and not current_platform.has_device_capability(80),
+    reason="Inductor does not compile bfloat16 below SM80",
+)
 def test_cached_compilation_config(default_vllm_config):
     import torch
     from torch._inductor.utils import run_and_get_code

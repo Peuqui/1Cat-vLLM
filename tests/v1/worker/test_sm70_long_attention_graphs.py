@@ -340,6 +340,8 @@ def test_runner_does_not_dispatch_short_prefill_as_tail(
     for method in ("finish_requests", "free_states", "add_requests", "update_requests"):
         setattr(runner, method, lambda _: None)
     runner.block_tables = SimpleNamespace(apply_staged_writes=lambda: None)
+    # GPUModelRunner.__init__ sets this; the runner here skips it.
+    runner.kv_connector = mrv2.NO_OP_KV_CONNECTOR
     runner.cudagraph_manager = SimpleNamespace(_sm70_dflash2_tail_graphs=True)
     runner.req_states = SimpleNamespace(
         req_id_to_index={"r": 0},
@@ -353,6 +355,7 @@ def test_runner_does_not_dispatch_short_prefill_as_tail(
     runner.device = torch.device("cpu")
     scheduler = SimpleNamespace(
         new_block_ids_to_zero=[],
+        kv_block_copies=[],
         total_num_scheduled_tokens=query_len,
         num_scheduled_tokens={"r": query_len},
     )

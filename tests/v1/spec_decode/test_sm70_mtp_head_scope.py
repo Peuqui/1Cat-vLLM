@@ -66,7 +66,9 @@ def test_default_head_preparation_precedes_graph_mode_guard(monkeypatch):
         _sm70_draft_head=None,
         lm_head=target_head,
         vllm_config=SimpleNamespace(
-            kernel_config=SimpleNamespace(sm70_draft_hot_vocab=True),
+            kernel_config=SimpleNamespace(
+                sm70_draft_hot_vocab=True, sm70_draft_hot_vocab_ids=""
+            ),
             compilation_config=SimpleNamespace(runtime=GraphPolicy(dual_compile=False)),
         ),
     )
@@ -75,8 +77,9 @@ def test_default_head_preparation_precedes_graph_mode_guard(monkeypatch):
     )
     seen = []
 
-    def prepare_head(head, hot_vocab):
+    def prepare_head(head, hot_vocab, ranking_path):
         assert hot_vocab
+        assert ranking_path == ""
         seen.append(head)
         return draft_view
 

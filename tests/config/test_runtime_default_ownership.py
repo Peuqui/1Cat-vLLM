@@ -59,6 +59,8 @@ def engine(*, model="qwen", tp=4, pp=1, spec=None, **graph):
     )
     architecture = "Glm5NextForCausalLM" if model == "glm" else "Qwen4ExpForCausalLM"
     model_cfg = NS(
+        # No local checkpoint: the dual-compile lane keeps the disk PLE table.
+        model="/nonexistent/checkpoint",
         architecture=architecture,
         architectures=[architecture],
         hf_text_config=text,
@@ -112,7 +114,7 @@ def apply(cfg, monkeypatch, capability=70):
             uses_host_device_handling=lambda: False,
             device_count=lambda: 8,
             get_device_capability=lambda: cap,
-            is_device_capability=lambda value, device_id=0: (value == tuple(cap)),
+            is_device_capability=lambda value, device_id=0: value == tuple(cap),
         ),
     )
     runtime_defaults.apply_runtime_policy_defaults(cfg)

@@ -1122,7 +1122,8 @@ def test_selector_alignment_shadow_is_explicit_and_keeps_full_lattice(monkeypatc
     allocated = torch.full((2, 7, 31), -float("inf"), dtype=torch.float32)
     _stub_base(monkeypatch, allocated)
     monkeypatch.setenv("VLLM_SM70_DFLASH2_SPARSE_TARGET_REJECTION", "1")
-    monkeypatch.setattr(envs, "VLLM_SPEC_DUMP_ALIGNMENT", True)
+    # The speculator reads the switch from its engine's sampling diagnostics.
+    monkeypatch.setenv("VLLM_SPEC_DUMP_ALIGNMENT", "1")
 
     speculator = DFlash2Speculator(None, torch.device("cpu"))
     shadow = speculator.get_selector_alignment_shadow()
@@ -1514,6 +1515,7 @@ def test_only_mrv2_dflash_skips_eagle_prefix_block_drop(method, expected):
         method=method,
         use_eagle=lambda: True,
         use_dflash=lambda: method == "dflash",
+        disable_eagle_block_drop=False,
     )
     assert SpeculativeConfig.use_eagle_kv_cache(config) is expected
 
@@ -1869,7 +1871,9 @@ def test_selector_tail_split_is_sm70_only(monkeypatch, capability, num_steps, ex
 
 
 def test_noncausal_draft_cannot_enter_flash_v100_small_query_fast_path():
-    impl = SimpleNamespace(
+    # The gate reads these limits from the policy the Impl's attributes form.
+    impl = object.__new__(FlashAttnV100Impl)
+    vars(impl).update(
         use_flash_v100_decode=True,
         smallq_decode_max_query_len=8,
         smallq_decode_max_model_len=4096,
@@ -2040,7 +2044,8 @@ def test_noncausal_dflash_capture_binds_paged_prefix_attention(monkeypatch):
     monkeypatch.setattr(flash_v100, "_is_cuda_graph_capturing", lambda _query: True)
     output = torch.empty(8, 1, 1)
     paged_prefix = Mock(return_value=output)
-    impl = SimpleNamespace(
+    impl = object.__new__(FlashAttnV100Impl)
+    vars(impl).update(
         _supports_flash_v100_path=lambda: True,
         _validate_dflash_attention_contract=lambda _layer, _metadata: None,
         _layer_debug_info=lambda _layer: {
