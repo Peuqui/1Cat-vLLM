@@ -2016,3 +2016,45 @@ def test_csf_experts_give_the_same_output_as_five_bit_planes(
     assert caches.w1_scales_u8.numel() == 0
     assert (caches.w2_scales_u8.numel() == 0) == fits
     assert served.quant_config._w1.scale.numel() == 0
+
+
+@pytest.mark.parametrize("limit", [None, 10.0])
+def test_moe_benchmark_split_w13_gets_the_layer_swiglu_limit(monkeypatch, limit):
+    """The split phases of the GLM micro-benchmark launch the fused W13+SiLU
+    kernel with the layer's SwiGLU limit, as _apply_grouped does, so the split
+    output stays byte-equal to the production path (check_split_equals_total)."""
+    import importlib.util
+    from pathlib import Path
+
+    path = (
+        Path(__file__).parents[3]
+        / "benchmarks/kernels/benchmark_glm_skinny_moe_routing.py"
+    )
+    spec = importlib.util.spec_from_file_location("benchmark_glm_routing", path)
+    assert spec is not None and spec.loader is not None
+    benchmark = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(benchmark)
+
+    calls = []
+    monkeypatch.setattr(
+        torch.ops._C,
+        "skinny_moe_qpn_w13_silu_sm70",
+        lambda *args: calls.append(args),
+        raising=False,
+    )
+    harness = benchmark._Harness(QpnFragmentOrder.M8N8K4, None, (None, None), limit)
+    split = object.__new__(benchmark.SplitLayer)
+    split.layer = SimpleNamespace(
+        x=None,
+        w1=None,
+        scales=SimpleNamespace(w1_scales_u8=None, g1_t=None),
+        harness=harness,
+    )
+    split.routing = (None, None, None)
+    split.fused_w13 = True
+    split.top_k = 8
+    split.inter = None
+    split.w1_splitk = 8
+    split.up()
+    assert len(calls) == 1
+    assert calls[0][-1] == harness._swiglu_limit() == (limit or 0.0)
