@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """UVA-based CPU offloading using Unified Virtual Addressing."""
 
+import mmap
 import os
 import socket
 import weakref
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 
 import torch
 import torch.distributed as dist
@@ -27,96 +28,128 @@ logger = init_logger(__name__)
 _HOST_REGISTER_FLAGS = 3
 
 
+def _parse_owner(owner: str) -> tuple[int, int, SharedHostIdentity]:
+    """Split an owner entry ``pid:fd:size:device:inode`` into its integers."""
+    pid, fd, size, device, inode = (int(field) for field in owner.split(":"))
+    return pid, fd, SharedHostIdentity(size, device, inode)
+
+
 def _open_owner_arena(owner: str) -> SharedHostArena:
-    """Open the arena another process published as ``pid:fd:size:device:inode``."""
-    pid, fd, size, device, inode = owner.split(":")
-    # The creator keeps its fd open for as long as it lives, so /proc finds it. The
-    # seals belong to the inode and survive the reopen; the arena checks them.
+    pid, fd, identity = _parse_owner(owner)
+    # The creator keeps its fd open for as long as it lives (SharedHostArena has
+    # no finalizer), so /proc finds it. The seals belong to the inode and survive
+    # the reopen; the arena checks them.
     return SharedHostArena(
-        os.open(f"/proc/{pid}/fd/{fd}", os.O_RDWR | os.O_CLOEXEC),
-        SharedHostIdentity(int(size), int(device), int(inode)),
+        os.open(f"/proc/{pid}/fd/{fd}", os.O_RDWR | os.O_CLOEXEC), identity
     )
 
 
-def _share_arena(nbytes: int, share_key: str | None) -> tuple[SharedHostArena, int]:
-    """The arena for one offloaded tensor and the pid of the process that created it.
+def _host_view(arena: SharedHostArena, like: torch.Tensor) -> torch.Tensor:
+    """The arena's bytes as a tensor of ``like``'s dtype and shape."""
+    nbytes = like.numel() * like.element_size()
+    flat = torch.frombuffer(arena.buffer, dtype=torch.uint8, count=nbytes)
+    return flat.view(like.dtype).view(like.shape)
 
-    Without a ``share_key`` the arena is private. With one, the first process to
-    claim the key in the default torch.distributed store creates the arena and
-    publishes its handle there; every other process opens that arena instead.
+
+def _shared_host_copy(
+    source: torch.Tensor, share_key: str
+) -> tuple[SharedHostArena, torch.Tensor, int]:
+    """The host copy of ``source`` that all processes using ``share_key`` map.
+
+    Returns the arena, a tensor over it and the pid of the process that created
+    it. The first process to claim the key in the default torch.distributed
+    store creates the arena and publishes its handle there; every other process
+    opens that arena instead.
+
+    A creator copies ``source`` into its arena before it publishes the handle,
+    so a process that attaches finds the creator's values and nothing of the
+    creator overwrites what the attacher or a later weight load writes. A process
+    that loses the claim drops its own arena. Processes that share a key must
+    hold the same table (see ``_share_key``) and write the same bytes into it.
     """
-    arena = SharedHostArena.create(nbytes, "vllm-uva-offload")
-    if share_key is None:
-        return arena, os.getpid()
+    if not source.is_contiguous():
+        raise ValueError(f"Cannot share a non-contiguous tensor ({share_key})")
+    arena = SharedHostArena.create(source.numel() * source.element_size(), "vllm-uva")
+    host = _host_view(arena, source)
+    host.copy_(source)
     identity = arena.identity
     mine = f"{os.getpid()}:{arena.fileno()}"
     mine += f":{identity.size}:{identity.device}:{identity.inode}"
     store = dist.distributed_c10d._get_default_store()
     owner = store.compare_set(share_key, "", mine).decode()
     if owner == mine:
-        return arena, os.getpid()
+        return arena, host, os.getpid()
+    del host
     arena.close()
-    return _open_owner_arena(owner), int(owner.split(":")[0])
+    owner_pid, _, _ = _parse_owner(owner)
+    if owner_pid == os.getpid():
+        raise RuntimeError(
+            f"{share_key} was already shared by this process; one process must "
+            "not offload the same shared table twice"
+        )
+    arena = _open_owner_arena(owner)
+    return arena, _host_view(arena, source), owner_pid
 
 
-class _HostBuffer:
-    """Exactly sized pinned host memory backed by a shared host arena.
+def _register_pinned(arena: SharedHostArena) -> None:
+    """Pin the arena's pages for CUDA, for as long as this process maps them.
 
-    ``Tensor.pin_memory()`` goes through the caching host allocator, which
-    rounds every request up to a power of two and pins all of it: a 1.18 GiB
-    embedding table held 2 GiB of locked host memory. The arena is a sealed memfd
-    rounded up to whole pages only. Processes on one host that offload the same
-    tensor (an embedding table a drafter replicates on the last pipeline stage)
-    map one arena instead of holding a copy each; the memory goes away with the
-    last process that maps it. CUDA registration stays here, per process, as
-    ``SharedHostArena`` leaves it to its consumers.
+    The registration is released when the mapping object is dropped, which
+    happens once the last tensor over the arena is gone. The device view that
+    UVA offloading builds holds the host tensor, so it holds the mapping too.
     """
+    pointer = arena.address
+    cudart = torch.cuda.cudart()
+    # Concurrent long-term pins of one shared region can make
+    # pin_user_pages fail with ENOMEM (see pin_mmap_region in
+    # vllm/v1/kv_offload/cpu/gpu_worker.py); the stages that map one
+    # embedding table register it one after another.
+    with arena.registration_guard():
+        error = cudart.cudaHostRegister(pointer, arena.size, _HOST_REGISTER_FLAGS)
+    if error != cudart.cudaError.success:
+        raise RuntimeError(f"cudaHostRegister of {arena.size} bytes failed: {error}")
+    _release_with_mapping(arena.buffer, lambda: cudart.cudaHostUnregister(pointer))
 
-    def __init__(self, nbytes: int, share_key: str | None):
-        self.arena, self.owner_pid = _share_arena(nbytes, share_key)
-        self.created = self.owner_pid == os.getpid()
-        self.tensor = torch.frombuffer(
-            self.arena.buffer, dtype=torch.uint8, count=nbytes
-        )
-        pointer = self.arena.address
-        # Concurrent long-term pins of one shared region can make
-        # pin_user_pages fail with ENOMEM (see pin_mmap_region in
-        # vllm/v1/kv_offload/cpu/gpu_worker.py); the stages that map one
-        # embedding table register it one after another.
-        with self.arena.registration_guard():
-            error = torch.cuda.cudart().cudaHostRegister(
-                pointer, self.arena.size, _HOST_REGISTER_FLAGS
-            )
-        if error != torch.cuda.cudart().cudaError.success:
-            raise RuntimeError(f"cudaHostRegister of {nbytes} bytes failed: {error}")
-        # Unregister if the buffer is dropped while the process lives on; at
-        # exit the CUDA context goes first and takes the registration along.
-        # The callback runs before the arena and its mapping are released.
-        finalizer = weakref.finalize(
-            self, torch.cuda.cudart().cudaHostUnregister, pointer
-        )
-        # ``atexit`` is a documented writable property; typeshed's __slots__
-        # declaration does not list it.
-        finalizer.atexit = False  # type: ignore[misc]
+
+def _release_with_mapping(buffer: mmap.mmap, release: Callable[[], object]) -> None:
+    """Call ``release`` when ``buffer`` is dropped, before it is unmapped."""
+    finalizer = weakref.finalize(buffer, release)
+    # At exit the CUDA context goes first and takes the registration along.
+    # ``atexit`` is a documented writable property; typeshed's __slots__
+    # declaration does not list it.
+    finalizer.atexit = False  # type: ignore[misc]
 
 
 def _share_key(module: nn.Module, qualified_name: str, p: torch.Tensor) -> str | None:
     """Key under which processes on this host share an offloaded tensor, or
-    None. Only embedding tables are shared: pipeline stages that hold the
-    same table (the first stage and a drafter's replica on the last one) load
-    it from the same checkpoint tensor and never transform it."""
+    None for a private copy.
+
+    Only non-empty embedding tables are shared: pipeline stages that hold the
+    same table (the first stage and a drafter's replica on the last one) are
+    built under the same qualified name and load it from the same checkpoint
+    tensor, and no stage transforms it afterwards, so all of them write the
+    same bytes. The checkpoint is part of the key, so another model's table of
+    the same name and shape does not match.
+    """
+    from vllm.config import get_current_vllm_config
     from vllm.distributed import get_tensor_model_parallel_rank
     from vllm.distributed.parallel_state import get_dp_group
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         VocabParallelEmbedding,
     )
 
-    if not isinstance(module, VocabParallelEmbedding) or not dist.is_initialized():
+    if (
+        not isinstance(module, VocabParallelEmbedding)
+        or not dist.is_initialized()
+        or p.numel() == 0
+    ):
         return None
+    model_config = get_current_vllm_config().model_config
     return (
-        f"vllm.uva_offload/{socket.gethostname()}/dp{get_dp_group().rank_in_group}"
-        f"/tp{get_tensor_model_parallel_rank()}/{qualified_name}"
-        f"/{tuple(p.shape)}/{p.dtype}"
+        f"vllm.uva_offload/{socket.gethostname()}"
+        f"/{model_config.model}@{model_config.revision}"
+        f"/dp{get_dp_group().rank_in_group}/tp{get_tensor_model_parallel_rank()}"
+        f"/{qualified_name}/{tuple(p.shape)}/{p.dtype}"
     )
 
 
@@ -149,7 +182,6 @@ class UVAOffloader(BaseOffloader):
         self.uva_offloading = (
             is_uva_available() and not envs.VLLM_WEIGHT_OFFLOADING_DISABLE_UVA
         )
-        self._host_buffers: list[_HostBuffer] = []
 
     def wrap_modules(
         self,
@@ -185,7 +217,7 @@ class UVAOffloader(BaseOffloader):
             f".{param}." in f".{qualified_name}." for param in self.cpu_offload_params
         )
 
-    def _pinned_host_copy(
+    def _host_copy(
         self,
         module: nn.Module,
         name: str,
@@ -193,27 +225,28 @@ class UVAOffloader(BaseOffloader):
         *,
         parameter_prefix: str,
     ) -> torch.Tensor:
-        """Pinned host tensor for one parameter, exactly as large as it is.
+        """Host tensor holding one parameter's current values.
 
-        The process that creates the buffer copies the parameter's current
-        values into it; a process attaching to a buffer another one created
-        leaves its contents alone, since that process may already be loading
-        the checkpoint into it."""
-        qualified_name = f"{parameter_prefix}.{name}" if parameter_prefix else name
-        owner_name, _, _ = name.rpartition(".")
-        owner = module.get_submodule(owner_name) if owner_name else module
-        nbytes = data.numel() * data.element_size()
-        buffer = _HostBuffer(nbytes, _share_key(owner, qualified_name, data))
-        self._host_buffers.append(buffer)
-        host = buffer.tensor.view(data.dtype).view(data.shape)
-        if buffer.created:
-            host.copy_(data)
-        else:
+        A table that processes on this host share is pinned at its exact size in
+        a shared arena (``Tensor.pin_memory()`` rounds up to a power of two and
+        locks all of it); every other parameter is a private copy."""
+        share_key = None
+        if self.pin_memory and current_platform.is_cuda_alike():
+            qualified_name = f"{parameter_prefix}.{name}" if parameter_prefix else name
+            owner_name, _, _ = name.rpartition(".")
+            owner = module.get_submodule(owner_name) if owner_name else module
+            share_key = _share_key(owner, qualified_name, data)
+        if share_key is None:
+            cpu_data = data.to(device="cpu")
+            return cpu_data.pin_memory() if self.pin_memory else cpu_data
+        arena, host, owner_pid = _shared_host_copy(data, share_key)
+        _register_pinned(arena)
+        if owner_pid != os.getpid():
             logger.info(
                 "UVA offload: %s (%s) maps the host copy of process %d.",
                 qualified_name,
-                format_gib(nbytes),
-                buffer.owner_pid,
+                format_gib(data.numel() * data.element_size()),
+                owner_pid,
             )
         return host
 
@@ -253,14 +286,9 @@ class UVAOffloader(BaseOffloader):
             if getattr(p, "_vllm_is_uva_offloaded", False):
                 continue
 
-            if self.pin_memory and current_platform.is_cuda_alike():
-                cpu_data = self._pinned_host_copy(
-                    module, name, p.data, parameter_prefix=parameter_prefix
-                )
-            else:
-                cpu_data = p.data.to(device="cpu")
-                if self.pin_memory:
-                    cpu_data = cpu_data.pin_memory()
+            cpu_data = self._host_copy(
+                module, name, p.data, parameter_prefix=parameter_prefix
+            )
 
             if not self.uva_offloading:
                 p.data = cpu_data
