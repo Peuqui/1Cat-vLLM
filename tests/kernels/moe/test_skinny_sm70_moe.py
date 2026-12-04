@@ -438,22 +438,27 @@ def _nvfp4_moe(generator, num_experts, hidden_size, intermediate):
     return torch.stack(w13), torch.stack(s13), torch.stack(w2), torch.stack(s2), g1, g2
 
 
-def _reference_moe(x, w13, s13, w2, s2, g1, g2, topk_weights, topk_ids):
+def _reference_moe(
+    x, w13, s13, w2, s2, g1, g2, topk_weights, topk_ids, swiglu_limit=None
+):
     out = torch.zeros(x.size(0), w2.size(1))
     for t in range(x.size(0)):
         for j in range(topk_ids.size(1)):
             e = int(topk_ids[t, j])
             h = x[t].float() @ _nvfp4_weight(w13[e], s13[e], float(g1[e])).T
             gate, up = h.chunk(2)
+            if swiglu_limit is not None:
+                gate = gate.clamp(max=swiglu_limit)
+                up = up.clamp(min=-swiglu_limit, max=swiglu_limit)
             h = torch.nn.functional.silu(gate) * up
             y = h @ _nvfp4_weight(w2[e], s2[e], float(g2[e])).T
             out[t] += float(topk_weights[t, j]) * y
     return out
 
 
-def _skinny_experts(device, w13, s13, w2, s2, g1, g2):
+def _skinny_experts(device, w13, s13, w2, s2, g1, g2, gemm1_clamp_limit=None):
     experts = Nvfp4SkinnySm70Experts.__new__(Nvfp4SkinnySm70Experts)
-    experts.quant_config = SimpleNamespace(gemm1_clamp_limit=None)
+    experts.quant_config = SimpleNamespace(gemm1_clamp_limit=gemm1_clamp_limit)
     experts._scale_mode = 0
     experts._w1_block_scales = s13
     experts._w2_block_scales = s2
@@ -520,6 +525,66 @@ def test_both_serving_paths_match_the_reference(device, path, num_tokens):
     # measured against this fp32 reference is about 0.1% of the output
     # scale on both cards and both paths.
     scale = reference.abs().max().item()
+    torch.testing.assert_close(
+        output.float().cpu(), reference, rtol=0, atol=3e-3 * scale
+    )
+
+
+@pytest.mark.parametrize("num_tokens", [1, 6, 40])
+def test_grouped_path_applies_the_swiglu_limit(device, num_tokens):
+    # DeepSeek-V4 sets gemm1_clamp_limit (its swiglu_limit, 10.0) in the
+    # quant config. The decode widths here are the ones the fused
+    # w13 + SiLU kernel would take (num_tokens <= 64, split-K 16 for
+    # hidden 256); that kernel has no clamp, so the limit must keep the
+    # grouped path on the unfused GEMM + activation.
+    generator = torch.Generator().manual_seed(4)
+    num_experts, hidden_size, intermediate, top_k = 8, 256, 128, 3
+    w13, s13, w2, s2, g1, g2 = _nvfp4_moe(
+        generator, num_experts, hidden_size, intermediate
+    )
+    x = torch.randn(num_tokens, hidden_size, generator=generator).to(torch.float16)
+    x = x * 0.1
+    topk_ids = torch.stack(
+        [torch.randperm(num_experts, generator=generator)[:top_k] for _ in x]
+    )
+    topk_weights = torch.rand(num_tokens, top_k, generator=generator)
+    gate_up = torch.stack(
+        [
+            x[t].float() @ _nvfp4_weight(w13[e], s13[e], float(g1[e])).T
+            for t in range(num_tokens)
+            for e in topk_ids[t].tolist()
+        ]
+    )
+    # Half the largest magnitude: the limit cuts a real share of the values.
+    limit = 0.5 * gate_up.abs().max().item()
+    reference = _reference_moe(
+        x, w13, s13, w2, s2, g1, g2, topk_weights, topk_ids, swiglu_limit=limit
+    )
+    unclamped = _reference_moe(x, w13, s13, w2, s2, g1, g2, topk_weights, topk_ids)
+    scale = reference.abs().max().item()
+    assert (unclamped - reference).abs().max().item() > 3e-2 * scale
+
+    w13_d, s13_d, w2_d, s2_d = (t.to(device) for t in (w13, s13, w2, s2))
+    for e in range(num_experts):
+        for w, s in ((w13_d, s13_d), (w2_d, s2_d)):
+            qc, qs = qpn_prepack(w[e], s[e])
+            w[e].view(-1).copy_(qc)
+            s[e].view(-1).copy_(qs)
+    experts = _skinny_experts(
+        device, w13_d, s13_d, w2_d, s2_d, g1, g2, gemm1_clamp_limit=limit
+    )
+    output = torch.empty(num_tokens, hidden_size, dtype=torch.float16, device=device)
+    experts._apply_grouped(
+        output=output,
+        hidden_states=x.to(device),
+        w1=w13_d,
+        w2=w2_d,
+        topk_weights=topk_weights.to(device),
+        topk_ids=topk_ids.to(device),
+        activation=MoEActivation.SILU,
+        expert_map=None,
+        apply_router_weight_on_input=False,
+    )
     torch.testing.assert_close(
         output.float().cpu(), reference, rtol=0, atol=3e-3 * scale
     )
