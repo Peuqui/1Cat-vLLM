@@ -1063,8 +1063,12 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             (num_slots, inter_dim), dtype=hidden_states.dtype, device=device
         )
         w1_splitk = skinny_w1_splitk(num_tokens, hidden_states.size(1))
+        # The fused w13 + SiLU kernel has no SwiGLU clamp; a quant config with
+        # gemm1_clamp_limit (DeepSeek-V4 swiglu_limit) takes the unfused
+        # GEMM, whose activation applies the limit.
         if (
             activation == MoEActivation.SILU
+            and self.quant_config.gemm1_clamp_limit is None
             and num_tokens <= 64
             and inter_dim % 32 == 0
             and w1.size(1) == inter_dim * 2
