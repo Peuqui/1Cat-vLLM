@@ -316,8 +316,10 @@ def _fused_moe_decode(x: torch.Tensor, name: str) -> torch.Tensor:
             not envs.VLLM_BATCH_INVARIANT
             and not capture_runtime_trace().qwen_mlp_internals
             and isinstance(fused_experts, Nvfp4SkinnySm70Experts)
-            # The fused decode kernels read the m8n8k4 order only.
+            # The fused decode kernels read the m8n8k4 order only, and every
+            # expert's scales from the raster as stored.
             and fused_experts._fragment_order == QpnFragmentOrder.M8N8K4
+            and fused_experts.scale_raster_stored()
             and router is not None
             and int(getattr(router, "top_k", 0)) == 8
             and bool(getattr(router, "renormalize", False))
