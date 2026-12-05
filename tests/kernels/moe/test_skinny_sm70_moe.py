@@ -438,22 +438,27 @@ def _nvfp4_moe(generator, num_experts, hidden_size, intermediate):
     return torch.stack(w13), torch.stack(s13), torch.stack(w2), torch.stack(s2), g1, g2
 
 
-def _reference_moe(x, w13, s13, w2, s2, g1, g2, topk_weights, topk_ids):
+def _reference_moe(
+    x, w13, s13, w2, s2, g1, g2, topk_weights, topk_ids, swiglu_limit=None
+):
     out = torch.zeros(x.size(0), w2.size(1))
     for t in range(x.size(0)):
         for j in range(topk_ids.size(1)):
             e = int(topk_ids[t, j])
             h = x[t].float() @ _nvfp4_weight(w13[e], s13[e], float(g1[e])).T
             gate, up = h.chunk(2)
+            if swiglu_limit is not None:
+                gate = gate.clamp(max=swiglu_limit)
+                up = up.clamp(min=-swiglu_limit, max=swiglu_limit)
             h = torch.nn.functional.silu(gate) * up
             y = h @ _nvfp4_weight(w2[e], s2[e], float(g2[e])).T
             out[t] += float(topk_weights[t, j]) * y
     return out
 
 
-def _skinny_experts(device, w13, s13, w2, s2, g1, g2):
+def _skinny_experts(device, w13, s13, w2, s2, g1, g2, gemm1_clamp_limit=None):
     experts = Nvfp4SkinnySm70Experts.__new__(Nvfp4SkinnySm70Experts)
-    experts.quant_config = SimpleNamespace(gemm1_clamp_limit=None)
+    experts.quant_config = SimpleNamespace(gemm1_clamp_limit=gemm1_clamp_limit)
     experts._scale_mode = 0
     experts._w1_block_scales = s13
     experts._w2_block_scales = s2
@@ -523,6 +528,235 @@ def test_both_serving_paths_match_the_reference(device, path, num_tokens):
     torch.testing.assert_close(
         output.float().cpu(), reference, rtol=0, atol=3e-3 * scale
     )
+
+
+def _swiglu_limit_case(device, num_tokens):
+    """A layer whose gemm1_clamp_limit cuts a real share of the gate/up values."""
+    generator = torch.Generator().manual_seed(4)
+    num_experts, hidden_size, intermediate, top_k = 8, 256, 128, 3
+    w13, s13, w2, s2, g1, g2 = _nvfp4_moe(
+        generator, num_experts, hidden_size, intermediate
+    )
+    x = torch.randn(num_tokens, hidden_size, generator=generator).to(torch.float16)
+    x = x * 0.1
+    topk_ids = torch.stack(
+        [torch.randperm(num_experts, generator=generator)[:top_k] for _ in x]
+    )
+    topk_weights = torch.rand(num_tokens, top_k, generator=generator)
+    gate_up = torch.stack(
+        [
+            x[t].float() @ _nvfp4_weight(w13[e], s13[e], float(g1[e])).T
+            for t in range(num_tokens)
+            for e in topk_ids[t].tolist()
+        ]
+    )
+    # Half the largest magnitude: the limit cuts a real share of the values.
+    limit = 0.5 * gate_up.abs().max().item()
+    reference = _reference_moe(
+        x, w13, s13, w2, s2, g1, g2, topk_weights, topk_ids, swiglu_limit=limit
+    )
+    unclamped = _reference_moe(x, w13, s13, w2, s2, g1, g2, topk_weights, topk_ids)
+    assert (unclamped - reference).abs().max().item() > 3e-2 * (
+        reference.abs().max().item()
+    )
+
+    w13_d, s13_d, w2_d, s2_d = (t.to(device) for t in (w13, s13, w2, s2))
+    for e in range(num_experts):
+        for w, s in ((w13_d, s13_d), (w2_d, s2_d)):
+            qc, qs = qpn_prepack(w[e], s[e])
+            w[e].view(-1).copy_(qc)
+            s[e].view(-1).copy_(qs)
+    experts = _skinny_experts(
+        device, w13_d, s13_d, w2_d, s2_d, g1, g2, gemm1_clamp_limit=limit
+    )
+    args = dict(
+        hidden_states=x.to(device),
+        w1=w13_d,
+        w2=w2_d,
+        topk_weights=topk_weights.to(device),
+        topk_ids=topk_ids.to(device),
+        activation=MoEActivation.SILU,
+        expert_map=None,
+        apply_router_weight_on_input=False,
+    )
+    return experts, args, reference, num_experts
+
+
+_W13_SILU = "skinny_moe_qpn_w13_silu_sm70"
+_PREFILL = "skinny_moe_qpn_prefill_sm70"
+
+
+def _record_kernel_calls(monkeypatch, *names, run=True):
+    """Replace torch.ops._C kernels by recorders; run=True still calls them."""
+    calls = []
+    for name in names:
+        real = getattr(torch.ops._C, name) if run else None
+
+        def call(*args, _name=name, _real=real):
+            calls.append((_name, args))
+            if _real is not None:
+                _real(*args)
+
+        monkeypatch.setattr(torch.ops._C, name, call, raising=False)
+    return calls
+
+
+def _swiglu_limits(calls):
+    # Both kernels take the limit as their last argument. The type keeps an
+    # older last argument (scale_mode 0, scale_0125 False) from passing as 0.0.
+    return [(name, type(args[-1]), args[-1]) for name, args in calls]
+
+
+@pytest.mark.parametrize("path", ["grouped", "dispatch"])
+@pytest.mark.parametrize("num_tokens", [1, 6, 40, 96])
+def test_skinny_paths_apply_the_swiglu_limit(monkeypatch, device, path, num_tokens):
+    # DeepSeek-V4 sets gemm1_clamp_limit (its swiglu_limit, 10.0) in the
+    # quant config. Up to 64 tokens the grouped path takes the fused
+    # w13 + SiLU kernel (split-K 16 for hidden 256), from 64 tokens on the
+    # dispatch takes the prefill kernel. Both must apply the limit themselves;
+    # the grouped path at 96 tokens runs the unfused GEMM, whose activation
+    # applies it.
+    experts, args, reference, num_experts = _swiglu_limit_case(device, num_tokens)
+    calls = _record_kernel_calls(monkeypatch, _W13_SILU, _PREFILL)
+    output = torch.empty(
+        num_tokens, reference.size(1), dtype=torch.float16, device=device
+    )
+    if path == "grouped":
+        experts._apply_grouped(output=output, **args)
+    else:
+        experts.apply(
+            output=output,
+            **args,
+            global_num_experts=num_experts,
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=None,
+            workspace2=None,
+            expert_tokens_meta=None,
+        )
+    limit = experts.quant_config.gemm1_clamp_limit
+    if num_tokens <= 64:
+        assert _swiglu_limits(calls) == [(_W13_SILU, float, limit)]
+    elif path == "dispatch":
+        assert _swiglu_limits(calls) == [(_PREFILL, float, limit)]
+    else:
+        assert calls == []
+    scale = reference.abs().max().item()
+    torch.testing.assert_close(
+        output.float().cpu(), reference, rtol=0, atol=3e-3 * scale
+    )
+
+
+def _shared_prefill_inputs(num_tokens, shared_output):
+    # A runner and shared output that let the prefill kernel take the layer
+    # (case B: routed + shared in its epilogue, no shared gate).
+    layer = torch.nn.Module()
+    layer.runner = SimpleNamespace(
+        routed_scaling_factor=1.0,
+        _fused_output_is_reduced=False,
+        routed_output_transform=None,
+    )
+    shared_experts = SimpleNamespace(_output=[shared_output], _output_idx=0)
+    return layer, shared_experts
+
+
+def test_prefill_with_shared_applies_the_swiglu_limit(monkeypatch, device):
+    # The prefill kernel with the fused shared-expert add must apply the
+    # limit to the routed experts and add the shared output unchanged.
+    num_tokens = 96
+    experts, args, reference, _ = _swiglu_limit_case(device, num_tokens)
+    generator = torch.Generator().manual_seed(5)
+    shared = torch.randn(num_tokens, reference.size(1), generator=generator)
+    shared = (shared * reference.abs().max().item()).to(torch.float16)
+    layer, shared_experts = _shared_prefill_inputs(num_tokens, shared.to(device))
+    calls = _record_kernel_calls(monkeypatch, _W13_SILU, _PREFILL)
+    result = experts.maybe_apply_prefill_with_shared(
+        layer=layer, shared_experts=shared_experts, **args
+    )
+    limit = experts.quant_config.gemm1_clamp_limit
+    assert _swiglu_limits(calls) == [(_PREFILL, float, limit)]
+    expected = reference + shared.float()
+    torch.testing.assert_close(
+        result.float().cpu(),
+        expected,
+        rtol=0,
+        atol=3e-3 * expected.abs().max().item(),
+    )
+
+
+@pytest.mark.parametrize("gemm1_clamp_limit,expected", [(None, 0.0), (7.0, 7.0)])
+@pytest.mark.parametrize(
+    "path,num_tokens,kernel",
+    [
+        ("grouped", 6, _W13_SILU),
+        ("dispatch", 96, _PREFILL),
+        ("shared", 96, _PREFILL),
+    ],
+)
+def test_swiglu_kernels_receive_the_layer_limit(
+    monkeypatch, path, num_tokens, kernel, gemm1_clamp_limit, expected
+):
+    # Without a GPU: every path hands the layer's gemm1_clamp_limit to the
+    # kernel with the built-in SwiGLU, and 0.0 (no limit) when there is none.
+    num_experts, hidden, inter, top_k = 8, 256, 128, 3
+    calls = _record_kernel_calls(
+        monkeypatch, _W13_SILU, _PREFILL, "skinny_moe_qpn_sm70", run=False
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    w13 = torch.zeros(num_experts, 2 * inter, hidden // 2, dtype=torch.uint8)
+    s13 = torch.zeros(num_experts, 2 * inter, hidden // 16, dtype=torch.uint8)
+    w2 = torch.zeros(num_experts, hidden, inter // 2, dtype=torch.uint8)
+    s2 = torch.zeros(num_experts, hidden, inter // 16, dtype=torch.uint8)
+    g = torch.ones(num_experts)
+    experts = _skinny_experts(
+        "cpu", w13, s13, w2, s2, g, g, gemm1_clamp_limit=gemm1_clamp_limit
+    )
+    args = dict(
+        hidden_states=torch.zeros(num_tokens, hidden, dtype=torch.float16),
+        w1=w13,
+        w2=w2,
+        topk_weights=torch.ones(num_tokens, top_k),
+        topk_ids=torch.arange(num_tokens * top_k).view(-1, top_k) % num_experts,
+        activation=MoEActivation.SILU,
+        expert_map=None,
+        apply_router_weight_on_input=False,
+    )
+    output = torch.empty(num_tokens, hidden, dtype=torch.float16)
+    if path == "grouped":
+        experts._apply_grouped(output=output, **args)
+    elif path == "dispatch":
+        experts.apply(
+            output=output,
+            **args,
+            global_num_experts=num_experts,
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=None,
+            workspace2=None,
+            expert_tokens_meta=None,
+        )
+    else:
+        layer, shared_experts = _shared_prefill_inputs(num_tokens, output)
+        assert (
+            experts.maybe_apply_prefill_with_shared(
+                layer=layer, shared_experts=shared_experts, **args
+            )
+            is not None
+        )
+    swiglu_calls = [call for call in calls if call[0] != "skinny_moe_qpn_sm70"]
+    assert _swiglu_limits(swiglu_calls) == [(kernel, float, expected)]
+
+
+@pytest.mark.parametrize("name", [_W13_SILU, _PREFILL])
+def test_swiglu_kernel_schemas_default_to_no_limit(name):
+    # Callers without a limit (Qwen4 HCX, the FP8 skinny MoE) keep their
+    # calls: the new argument comes last and defaults to 0.0, no limit.
+    if not hasattr(torch.ops._C, name):
+        pytest.skip(f"{name} is not built")
+    arguments = getattr(torch.ops._C, name).default._schema.arguments
+    assert arguments[-1].name == "swiglu_limit"
+    assert str(arguments[-1].type) == "float"
+    assert arguments[-1].default_value == 0.0
 
 
 def test_large_mxfp4_dispatch_matches_reference(device):
