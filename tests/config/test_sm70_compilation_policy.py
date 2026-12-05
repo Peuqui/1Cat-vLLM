@@ -14,6 +14,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from vllm.platforms.interface import DeviceCapability
+
 ROOT = Path(__file__).resolve().parents[2]
 COMPILE_POLICY = "VLLM_SM70_FLASH_V100_0DOT3_COMPILE_GRAPH"
 DECODE_POLICY = "VLLM_SM70_FLASH_V100_DECODE_GRAPH_NO_COMPILE"
@@ -107,7 +109,10 @@ def policy(policy_module, monkeypatch):
         raising=False,
     )
     monkeypatch.setattr(
-        policy_module, "_participating_cuda_device_ids", lambda cfg: (0,), raising=False
+        policy_module,
+        "participating_capabilities",
+        lambda parallel_config, device: (DeviceCapability(7, 0),),
+        raising=False,
     )
     policy_module.logger.reset_mock()
     return policy_module
@@ -128,6 +133,7 @@ def _config(**overrides: object) -> SimpleNamespace:
         model_config=None,
         speculative_config=None,
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        device_config=SimpleNamespace(device=None),
         cache_config=SimpleNamespace(cache_dtype="auto"),
         attention_config=SimpleNamespace(backend=None),
         scheduler_config=SimpleNamespace(max_num_seqs=10, max_num_batched_tokens=2048),

@@ -101,7 +101,6 @@ def test_admission_dp_local_falls_back_to_data_parallel_size():
     )
 
     hw = HardwareSnapshot(
-        is_sm70=True,
         gpu_count=2,
         visible_gpu_indices=[0, 1],
         gpus=[

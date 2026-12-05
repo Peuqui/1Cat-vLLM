@@ -206,9 +206,14 @@ def resolve_sm70_auto_profile(
         return report
 
     hw = hardware if hardware is not None else probe_hardware(include_native_ops=False)
-    if not hw.is_sm70:
+    if not hw.any_sm70:
         report.skipped_reason = "non_sm70_hardware"
         return report
+    # One V100 switches the profile on. Settings that bind every stage to the
+    # V100 stack (backend pin, KV storage, V100 kernel config, the drafter's
+    # pins) need all visible GPUs to be V100; on a mixed system the engine
+    # config applies those per drafter stage (arg_utils) instead.
+    all_sm70 = hw.all_sm70
 
     explicit_flags, explicit_kc_keys = _extract_explicit_cli_flags(argv)
     kc = getattr(engine_args, "kernel_config", None)
@@ -235,7 +240,7 @@ def resolve_sm70_auto_profile(
         report.applied_defaults[field_name] = new_val
 
     def _apply_kc(kc_field: str, new_val: Any, default_val: Any) -> None:
-        if kc is None or kc_field in explicit_kc_keys:
+        if not all_sm70 or kc is None or kc_field in explicit_kc_keys:
             return
         if getattr(kc, kc_field, None) == default_val:
             setattr(kc, kc_field, new_val)
@@ -246,7 +251,8 @@ def resolve_sm70_auto_profile(
         getattr(engine_args, "attention_config", None), "backend", None
     )
     if (
-        getattr(engine_args, "attention_backend", None) is None
+        all_sm70
+        and getattr(engine_args, "attention_backend", None) is None
         and attn_cfg_backend is None
         and "attention_backend" not in explicit_flags
     ):
@@ -337,9 +343,10 @@ def resolve_sm70_auto_profile(
                 "method": "mtp",
                 "num_speculative_tokens": 4,
                 "draft_sample_method": "greedy",
-                "attention_backend": "FLASH_ATTN_V100",
-                "use_local_argmax_reduction": True,
             }
+            if all_sm70:
+                spec_cfg["attention_backend"] = "FLASH_ATTN_V100"
+                spec_cfg["use_local_argmax_reduction"] = True
             engine_args.speculative_config = spec_cfg
             report.applied_defaults["speculative_config"] = "mtp4"
     elif (
@@ -395,7 +402,7 @@ def resolve_sm70_auto_profile(
             if "kv_cache_dtype" not in spec_cfg:
                 spec_cfg["kv_cache_dtype"] = "auto"
                 report.applied_defaults["speculative_config.kv_cache_dtype"] = "auto"
-            if "attention_backend" not in spec_cfg:
+            if all_sm70 and "attention_backend" not in spec_cfg:
                 spec_cfg["attention_backend"] = "FLASH_ATTN_V100"
                 report.applied_defaults["speculative_config.attention_backend"] = (
                     "FLASH_ATTN_V100"
@@ -424,7 +431,7 @@ def resolve_sm70_auto_profile(
                 report.applied_defaults["speculative_config.draft_sample_method"] = (
                     "greedy"
                 )
-            if "attention_backend" not in spec_cfg:
+            if all_sm70 and "attention_backend" not in spec_cfg:
                 spec_cfg["attention_backend"] = "FLASH_ATTN_V100"
                 report.applied_defaults["speculative_config.attention_backend"] = (
                     "FLASH_ATTN_V100"
@@ -432,7 +439,7 @@ def resolve_sm70_auto_profile(
 
     # 3. Family-specific release-verified optimal defaults.
     if family == "qwen38_27b":
-        if _can_set(
+        if all_sm70 and _can_set(
             "kv_cache_dtype", getattr(engine_args, "kv_cache_dtype", "auto"), "auto"
         ):
             _apply("kv_cache_dtype", "int8_per_token_head")
@@ -544,7 +551,7 @@ def resolve_sm70_auto_profile(
         # + spawn worker + tiered host-RAM/VRAM sizing, all zero-env-var!
         _set_env_default("VLLM_WORKER_MULTIPROC_METHOD", "spawn", report)
 
-        if _can_set(
+        if all_sm70 and _can_set(
             "kv_cache_dtype", getattr(engine_args, "kv_cache_dtype", "auto"), "auto"
         ):
             _apply("kv_cache_dtype", "float16")
@@ -628,7 +635,8 @@ def resolve_sm70_auto_profile(
         )
 
         if (
-            tp == 4
+            all_sm70
+            and tp == 4
             and not is_compact_qwen4_32gb
             and _can_set(
                 "decode_context_parallel_size",
@@ -686,7 +694,12 @@ def resolve_sm70_auto_profile(
             "dflash",
             "dflash2",
         )
-        if is_compact_qwen4_32gb and is_dflash_spec and isinstance(spec_cfg_cur, dict):
+        if (
+            all_sm70
+            and is_compact_qwen4_32gb
+            and is_dflash_spec
+            and isinstance(spec_cfg_cur, dict)
+        ):
             # Verified lossless + VRAM-safe defaults for Qwen4-35B-A3B + DFlash2
             # on 4x16 GiB V100: sharded selector codebook saves ~191 MiB/GPU while
             # qpn8_rerank preserves exact FP32 candidate rerank (+0.45 AL).
@@ -808,7 +821,7 @@ def resolve_sm70_auto_profile(
         # Inkling 2 Mini (Loop architecture + DSpark7): uses custom rel_attention
         # with float16 KV, bounded 2048-token prefill budget (fits comfortably in
         # 32 GiB at ~30.4 GiB peak with 942K KV), and native inkling parsers.
-        if _can_set(
+        if all_sm70 and _can_set(
             "kv_cache_dtype", getattr(engine_args, "kv_cache_dtype", "auto"), "auto"
         ):
             _apply("kv_cache_dtype", "float16")

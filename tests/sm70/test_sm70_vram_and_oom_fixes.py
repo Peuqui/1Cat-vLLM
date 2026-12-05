@@ -25,7 +25,6 @@ def test_dflash2_auto_profile_utilization_guard_fires_from_092():
     )
 
     hw_32 = HardwareSnapshot(
-        is_sm70=True,
         gpu_count=4,
         gpus=[
             GpuDeviceSnapshot(
@@ -121,7 +120,6 @@ def test_flash_next_auto_profile_bounds_draft_hot_tokens_and_unknown_ram():
     )
 
     hw_unknown_ram = HardwareSnapshot(
-        is_sm70=True,
         gpu_count=4,
         gpus=[
             GpuDeviceSnapshot(
@@ -449,7 +447,6 @@ def test_p2_tight_vram_graph_modes_hc_peer_and_auto_profile_block_size():
     assert "max_rows = min(16384, max(1024, sched_rows))" in hc_src
 
     hw16 = HardwareSnapshot(
-        is_sm70=True,
         gpu_count=2,
         gpus=[
             GpuDeviceSnapshot(

@@ -581,13 +581,16 @@ def prefer_native_mtp_runner(cfg) -> bool:
         "Qwen4MoeForCausalLM",
     }:
         return False
-    from vllm.platforms import current_platform
+    from vllm.platforms.runtime_defaults import (
+        all_devices_are,
+        drafter_stage_capabilities,
+    )
 
-    try:
-        capability = current_platform.get_device_capability()
-    except Exception:
-        return False
-    return capability is not None and (capability.major, capability.minor) == (7, 0)
+    # The drafter runs on the last pipeline stage, so that stage decides.
+    return all_devices_are(
+        drafter_stage_capabilities(cfg.parallel_config, cfg.device_config.device),
+        (7, 0),
+    )
 
 
 def default_hybrid_server_max_num_seqs(

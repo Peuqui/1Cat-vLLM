@@ -63,7 +63,6 @@ def _make_hw(
     headroom = max(4.0, min(12.0, host_total_gib * 0.08))
     usable = max(0.0, host_avail_gib - headroom)
     return HardwareSnapshot(
-        is_sm70=True,
         gpu_count=gpu_count,
         visible_gpu_indices=list(range(gpu_count)),
         gpus=gpus,

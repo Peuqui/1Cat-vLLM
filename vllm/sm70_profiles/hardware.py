@@ -132,7 +132,6 @@ class HostMemorySnapshot:
 
 @dataclass
 class HardwareSnapshot:
-    is_sm70: bool = False
     driver_version: str = ""
     gpu_count: int = 0
     visible_gpu_indices: list[int] = field(default_factory=list)
@@ -149,9 +148,22 @@ class HardwareSnapshot:
     host_memory: HostMemorySnapshot = field(default_factory=HostMemorySnapshot)
     native_ops: dict[str, bool] = field(default_factory=dict)
 
+    @property
+    def any_sm70(self) -> bool:
+        """At least one visible GPU is a V100: the SM70 profiles apply."""
+        return any(g.compute_capability == (7, 0) for g in self.gpus)
+
+    @property
+    def all_sm70(self) -> bool:
+        """Every visible GPU is a V100: engine-wide V100 settings are safe."""
+        return bool(self.gpus) and all(
+            g.compute_capability == (7, 0) for g in self.gpus
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
-            "is_sm70": self.is_sm70,
+            "any_sm70": self.any_sm70,
+            "all_sm70": self.all_sm70,
             "driver_version": self.driver_version,
             "gpu_count": self.gpu_count,
             "visible_gpu_indices": list(self.visible_gpu_indices),
@@ -640,13 +652,12 @@ def probe_hardware(
             from vllm.platforms import current_platform
 
             if current_platform.is_cuda_alike():
-                cap = current_platform.get_device_capability()
-                total_bytes = current_platform.get_device_total_memory()
-                if cap is not None:
-                    import torch
+                import torch
 
-                    count = torch.accelerator.device_count()
-                    for idx in range(count):
+                for idx in range(torch.accelerator.device_count()):
+                    cap = current_platform.get_device_capability(device_id=idx)
+                    total_bytes = current_platform.get_device_total_memory(idx)
+                    if cap is not None:
                         gpus.append(
                             GpuDeviceSnapshot(
                                 index=idx,
@@ -663,8 +674,6 @@ def probe_hardware(
     snap.gpu_count = len(gpus)
     snap.visible_gpu_indices = [g.index for g in gpus]
     if gpus:
-        caps = [g.compute_capability for g in gpus if g.compute_capability is not None]
-        snap.is_sm70 = bool(caps) and all(cc == (7, 0) for cc in caps)
         totals_gib = [g.total_mib / 1024.0 for g in gpus if g.total_mib > 0]
         frees_gib = [g.free_mib / 1024.0 for g in gpus if g.total_mib > 0]
         if totals_gib:

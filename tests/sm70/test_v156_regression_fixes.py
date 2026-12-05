@@ -86,7 +86,6 @@ def test_auto_profile_tp4_non_ring_nvlink_uses_replicated_hc():
             for i in range(4)
         ]
         return HardwareSnapshot(
-            is_sm70=True,
             gpu_count=4,
             visible_gpu_indices=[0, 1, 2, 3],
             gpus=gpus,
@@ -568,7 +567,6 @@ def test_auto_profile_cli_conflict_guards():
     )
 
     hw = HardwareSnapshot(
-        is_sm70=True,
         gpu_count=4,
         visible_gpu_indices=[0, 1, 2, 3],
         gpus=[

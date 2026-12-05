@@ -236,7 +236,7 @@ def run_sm70_preflight_admission(
         return report
 
     hw = hardware if hardware is not None else probe_hardware(include_native_ops=True)
-    if not hw.is_sm70 or hw.gpu_count == 0:
+    if not hw.any_sm70 or hw.gpu_count == 0:
         report.status = "skipped"
         return report
 
