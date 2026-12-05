@@ -226,6 +226,7 @@ def test_grouped_launch_rejects_unsupported_alignment(k):
 def test_large_batches_keep_the_scale_format_and_device_routing(scale_mode):
     experts = Nvfp4SkinnySm70Experts.__new__(Nvfp4SkinnySm70Experts)
     experts._scale_mode = scale_mode
+    experts._device_capability = (7, 0)
     calls = []
 
     def grouped(output, hidden_states, *args):
@@ -256,6 +257,189 @@ def test_large_batches_keep_the_scale_format_and_device_routing(scale_mode):
     assert len(calls) > 1
     assert sum(rows for rows, _ in calls) == 513
     assert all(rows * 128 <= 65535 and mode == scale_mode for rows, mode in calls)
+
+
+# (experts, top_k, hidden, inter) of the shapes whose crossover between the
+# grouped path and the prefill kernel was measured per card, and one that was
+# not. Qwen4-35B-A3B has hidden 2048, moe_intermediate_size 512, 256 experts,
+# top-k 8; inter 256 and 128 are its TP2 and TP4 shards.
+_QWEN4_128 = (256, 8, 2048, 128)
+_QWEN4_256 = (256, 8, 2048, 256)
+_QWEN4_512 = (256, 8, 2048, 512)
+_DEEPSEEK_SHAPE = (256, 6, 4096, 2048)
+_GLM_SHAPE = (288, 8, 4096, 2048)
+_UNMEASURED_SHAPE = (4, 2, 256, 128)
+_VOLTA = (7, 0)
+_TURING = (7, 5)
+_AMPERE = (8, 0)
+# (capability, shape, num_tokens, prefill): the token count on the threshold
+# (min rows per expert * experts / top_k) takes the prefill kernel, one token
+# less the grouped path. Cards and shapes outside the table keep main's flat
+# 64-token threshold.
+_PREFILL_ROUTING_CASES = [
+    (_VOLTA, _QWEN4_128, 127, False),  # 4 rows per expert
+    (_VOLTA, _QWEN4_128, 128, True),
+    (_VOLTA, _QWEN4_256, 415, False),  # 13
+    (_VOLTA, _QWEN4_256, 416, True),
+    (_VOLTA, _QWEN4_512, 607, False),  # 19
+    (_VOLTA, _QWEN4_512, 608, True),
+    (_VOLTA, _DEEPSEEK_SHAPE, 1279, False),  # 30
+    (_VOLTA, _DEEPSEEK_SHAPE, 1280, True),
+    (_VOLTA, _GLM_SHAPE, 1079, False),
+    (_VOLTA, _GLM_SHAPE, 1080, True),
+    (_TURING, _QWEN4_128, 159, False),  # 5
+    (_TURING, _QWEN4_128, 160, True),
+    (_TURING, _QWEN4_256, 159, False),  # 5
+    (_TURING, _QWEN4_256, 160, True),
+    (_TURING, _QWEN4_512, 383, False),  # 12
+    (_TURING, _QWEN4_512, 384, True),
+    (_TURING, _DEEPSEEK_SHAPE, 895, False),  # 21
+    (_TURING, _DEEPSEEK_SHAPE, 896, True),
+    (_TURING, _GLM_SHAPE, 755, False),
+    (_TURING, _GLM_SHAPE, 756, True),
+    # The same batch takes a different path on the two cards.
+    (_VOLTA, _QWEN4_256, 160, False),
+    (_TURING, _QWEN4_256, 416, True),
+    # Unmeasured shape, or a card outside the table: main's 64 tokens.
+    (_VOLTA, _UNMEASURED_SHAPE, 63, False),
+    (_VOLTA, _UNMEASURED_SHAPE, 64, True),
+    (_TURING, _UNMEASURED_SHAPE, 63, False),
+    (_TURING, _UNMEASURED_SHAPE, 64, True),
+    (_AMPERE, _QWEN4_128, 63, False),
+    (_AMPERE, _QWEN4_128, 64, True),
+    (_AMPERE, _DEEPSEEK_SHAPE, 63, False),
+    (_AMPERE, _DEEPSEEK_SHAPE, 64, True),
+]
+
+
+_PREFILL_ROUTING_IDS = [
+    f"sm{cap[0]}{cap[1]}-h{shape[2]}i{shape[3]}e{shape[0]}-{tokens}tok-"
+    f"{'prefill' if prefill else 'grouped'}"
+    for cap, shape, tokens, prefill in _PREFILL_ROUTING_CASES
+]
+
+
+def _routing_inputs(shape, num_tokens):
+    num_experts, top_k, hidden, inter = shape
+    # Only the shapes of the weights are read on the routing path.
+    w1 = torch.empty(
+        num_experts, 2 * inter, hidden // 2, dtype=torch.uint8, device="meta"
+    )
+    w2 = torch.empty(num_experts, hidden, inter // 2, dtype=torch.uint8, device="meta")
+    x = torch.zeros(num_tokens, hidden, dtype=torch.float16)
+    weights = torch.ones(num_tokens, top_k)
+    ids = torch.zeros(num_tokens, top_k, dtype=torch.int64)
+    return w1, w2, x, weights, ids
+
+
+def _routing_experts(monkeypatch, capability):
+    """Experts on a card of the given capability whose two kernels only record
+    which of them ran."""
+    monkeypatch.setattr(
+        torch.ops._C, "skinny_moe_qpn_prefill_sm70", object(), raising=False
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    experts = Nvfp4SkinnySm70Experts.__new__(Nvfp4SkinnySm70Experts)
+    experts._scale_mode = 0
+    experts._device_capability = capability
+    experts.calls = []
+    experts._apply_grouped = lambda output, *args: experts.calls.append("grouped")
+    experts._apply_prefill = lambda output, *args, **kwargs: experts.calls.append(
+        "prefill"
+    )
+    return experts
+
+
+@pytest.mark.parametrize(
+    "capability,shape,num_tokens,prefill",
+    _PREFILL_ROUTING_CASES,
+    ids=_PREFILL_ROUTING_IDS,
+)
+def test_apply_picks_prefill_kernel_by_rows_per_expert(
+    monkeypatch, capability, shape, num_tokens, prefill
+):
+    experts = _routing_experts(monkeypatch, capability)
+    w1, w2, x, weights, ids = _routing_inputs(shape, num_tokens)
+    experts.apply(
+        torch.empty_like(x),
+        x,
+        w1,
+        w2,
+        weights,
+        ids,
+        MoEActivation.SILU,
+        shape[0],
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        False,
+    )
+    assert set(experts.calls) == {"prefill" if prefill else "grouped"}
+
+
+def _shared_inputs(monkeypatch, experts, num_tokens, hidden):
+    """A layer whose fused shared+routed epilogue is reachable (case B)."""
+    import vllm._sm70_flashnext_prefill_ops as prefill_ops
+
+    popped = []
+    monkeypatch.setattr(
+        prefill_ops,
+        "pop_pending_shared_gate_logits",
+        lambda *args: popped.append(args),
+    )
+    monkeypatch.setattr(prefill_ops, "has_sm70_flashnext_prefill_ops", lambda: False)
+    runner = SimpleNamespace(
+        routed_scaling_factor=1.0,
+        _fused_output_is_reduced=False,
+        routed_output_transform=None,
+        output_transform=None,
+        _sm70_compiled_graph_keeps_shared_add=False,
+    )
+    shared_mlp = SimpleNamespace(
+        _fn_defer_gate_to_moe=True,
+        down_proj=SimpleNamespace(weight=torch.zeros(1)),
+    )
+    shared_experts = SimpleNamespace(
+        _layer=shared_mlp,
+        _output=[torch.zeros(num_tokens, hidden, dtype=torch.float16)],
+        _output_idx=0,
+    )
+    return SimpleNamespace(runner=runner), shared_experts, popped
+
+
+@pytest.mark.parametrize(
+    "capability,shape,num_tokens,prefill",
+    _PREFILL_ROUTING_CASES,
+    ids=_PREFILL_ROUTING_IDS,
+)
+def test_shared_prefill_picks_kernel_by_rows_per_expert(
+    monkeypatch, capability, shape, num_tokens, prefill
+):
+    experts = _routing_experts(monkeypatch, capability)
+    w1, w2, x, weights, ids = _routing_inputs(shape, num_tokens)
+    layer, shared_experts, popped = _shared_inputs(
+        monkeypatch, experts, num_tokens, shape[2]
+    )
+    out = experts.maybe_apply_prefill_with_shared(
+        layer,
+        x,
+        w1,
+        w2,
+        weights,
+        ids,
+        MoEActivation.SILU,
+        None,
+        False,
+        shared_experts,
+    )
+    # Both prefill-only steps must follow the same decision: popping the
+    # deferred shared gate (before the checks) and running the fused kernel.
+    assert bool(popped) == prefill
+    assert experts.calls == (["prefill"] if prefill else [])
+    assert (out is not None) == prefill
 
 
 @pytest.mark.parametrize(
