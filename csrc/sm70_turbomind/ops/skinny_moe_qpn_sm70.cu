@@ -676,11 +676,24 @@ __global__ void __launch_bounds__(128, 8)
   }
 }
 
+// SwiGLU limit of swiglu_limit_func (fused_moe/utils.py): gate <= limit and
+// -limit <= up <= limit, only for limit > 0. Without a limit the values pass
+// untouched, so the result stays bit-identical. Comparisons rather than
+// fminf/fmaxf keep a NaN, as torch.clamp does.
+__device__ __forceinline__ void apply_swiglu_limit(float& gate, float& up,
+                                                   float limit) {
+  if (limit > 0.f) {
+    gate = gate > limit ? limit : gate;
+    up = up > limit ? limit : (up < -limit ? -limit : up);
+  }
+}
+
 // Fused W13 (gate+up) + SiLU*mul grouped MoE QPN kernel for decode (RB=1).
 // Each CTA computes BOTH gate tile `tile` and up tile `tile + N_half/32`,
 // loading activation rows `x` ONCE instead of twice, reusing a single 16 KB
 // `cs[SPLITK][256]` smem reduction buffer (first for gate, then for up),
-// and writing SiLU(half(gate)) * half(up) directly to `inter_slots[S, N_half]`.
+// and writing SiLU(half(gate)) * half(up) directly to `inter_slots[S, N_half]`,
+// with half(gate) and half(up) first held to `swiglu_limit` when it is > 0.
 template <int SPLITK, int SCALE_MODE = SCALE_NVFP4_FP8_16>
 __global__ void __launch_bounds__(
     32 * SPLITK, (SCALE_MODE == SCALE_FP8_BLOCK_128)
@@ -691,7 +704,7 @@ __global__ void __launch_bounds__(
         const float* __restrict__ gscales, const half* __restrict__ x,
         half* __restrict__ inter_slots, const int* __restrict__ perm,
         const int* __restrict__ gids, const int* __restrict__ goff, int N_half,
-        int K, int topk) {
+        int K, int topk, float swiglu_limit) {
   constexpr int MMAX = 8;
   __shared__ const half* xrows[MMAX];
   __shared__ int slots[MMAX];
@@ -930,8 +943,9 @@ __global__ void __launch_bounds__(
           float vu = 0.f;
 #pragma unroll
           for (int w = 0; w < SPLITK; w++) vu += cs[w][tid];
-          const float gf = __half2float(__float2half_rn(gate_val[it]));
-          const float uf = __half2float(__float2half_rn(vu));
+          float gf = __half2float(__float2half_rn(gate_val[it]));
+          float uf = __half2float(__float2half_rn(vu));
+          apply_swiglu_limit(gf, uf, swiglu_limit);
           const float act = (gf / (1.0f + expf(-gf))) * uf;
           inter_slots[(size_t)slots[row] * N_half + (size_t)tile * 32 + col] =
               __float2half_rn(act);
@@ -1417,7 +1431,8 @@ void skinny_moe_qpn_w13_silu_sm70(torch::Tensor x, torch::Tensor qcodes,
                                   torch::Tensor perm, torch::Tensor gids,
                                   torch::Tensor goff, int64_t topk,
                                   torch::Tensor inter_slots, int64_t num_tokens,
-                                  int64_t splitk, int64_t scale_mode) {
+                                  int64_t splitk, int64_t scale_mode,
+                                  double swiglu_limit) {
   TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kHalf && x.is_contiguous());
   const c10::cuda::CUDAGuard device_guard(x.device());
   TORCH_CHECK(x.dim() == 2 && inter_slots.dim() == 2);
@@ -1457,7 +1472,7 @@ void skinny_moe_qpn_w13_silu_sm70(torch::Tensor x, torch::Tensor qcodes,
           reinterpret_cast<const half*>(x.data_ptr<at::Half>()),            \
           reinterpret_cast<half*>(inter_slots.data_ptr<at::Half>()),        \
           perm.data_ptr<int>(), gids.data_ptr<int>(), goff.data_ptr<int>(), \
-          (int)N_half, (int)K, (int)topk)
+          (int)N_half, (int)K, (int)topk, static_cast<float>(swiglu_limit))
 
 #define LAUNCH_W13_SILU(SPv)                       \
   do {                                             \
@@ -1611,11 +1626,12 @@ void skinny_moe_qpn_w2_reduce_f32_sm70(
 
 TORCH_LIBRARY_FRAGMENT(_C, m) {
   m.def("fp8_moe_qpn8_prepack_sm70(Tensor qweight) -> Tensor");
+  // swiglu_limit: SwiGLU limit (gemm1_clamp_limit); <= 0 means none.
   m.def(
       "skinny_moe_qpn_w13_silu_sm70(Tensor x, Tensor qcodes, Tensor qscales, "
       "Tensor gscales, Tensor perm, Tensor gids, Tensor goff, int topk, "
-      "Tensor(a!) inter_slots, int num_tokens, int splitk, int scale_mode) "
-      "-> ()");
+      "Tensor(a!) inter_slots, int num_tokens, int splitk, int scale_mode, "
+      "float swiglu_limit=0.0) -> ()");
   m.def(
       "skinny_moe_qpn_w2_reduce_shared_sm70(Tensor(a!) out, Tensor inter, "
       "Tensor qcodes, Tensor qscales, Tensor gscales, Tensor topk_weights, "
@@ -1787,7 +1803,7 @@ __global__ void __launch_bounds__(128, 3) qpn_pf_w13_swiglu_kernel(
     half* __restrict__ act_sorted, const int* __restrict__ sorted_tok,
     const int* __restrict__ tile_exp, const int* __restrict__ tile_start,
     const int* __restrict__ tile_count, const int* __restrict__ num_tiles,
-    int N, int K) {
+    int N, int K, float swiglu_limit) {
   constexpr int BM = 64;
   constexpr int BK = 64;
   constexpr int MB = 4;              // 32 rows/warp across WM=2 warps
@@ -2058,7 +2074,9 @@ __global__ void __launch_bounds__(128, 3) qpn_pf_w13_swiglu_kernel(
     const int row_a = (lane & 1) + ((lane & 16) ? 4 : 0);
     const int col_a = (lane & 2);
     const int nbase = wn * 32 + qp * 8;
-    auto sw = [](float g0, float g1, float u0, float u1) -> half2 {
+    auto sw = [swiglu_limit](float g0, float g1, float u0, float u1) -> half2 {
+      apply_swiglu_limit(g0, u0, swiglu_limit);
+      apply_swiglu_limit(g1, u1, swiglu_limit);
       return __floats2half2_rn((g0 / (1.f + __expf(-g0))) * u0,
                                (g1 / (1.f + __expf(-g1))) * u1);
     };
@@ -2796,7 +2814,8 @@ void skinny_moe_qpn_prefill_sm70(
     torch::Tensor ws_num_tiles, torch::Tensor ws_act,
     torch::Tensor ws_accum_f32, int64_t scale_mode,
     std::optional<torch::Tensor> shared_out,
-    std::optional<torch::Tensor> shared_gate_logits, bool scale_0125) {
+    std::optional<torch::Tensor> shared_gate_logits, bool scale_0125,
+    double swiglu_limit) {
   const c10::cuda::CUDAGuard guard(x.device());
   TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kHalf && x.is_contiguous() &&
               x.dim() == 2);
@@ -2971,7 +2990,7 @@ void skinny_moe_qpn_prefill_sm70(
       ws_sorted_tok.data_ptr<int>(), ws_tile_exp.data_ptr<int>(),        \
       ws_tile_start.data_ptr<int>(), ws_tile_count.data_ptr<int>(),      \
       ws_num_tiles.data_ptr<int>(), static_cast<int>(N13),               \
-      static_cast<int>(K))
+      static_cast<int>(K), static_cast<float>(swiglu_limit))
 
   if (scale_mode == SCALE_FP8_BLOCK_128) {
     LAUNCH_QPN_PF_W13(SCALE_FP8_BLOCK_128);
