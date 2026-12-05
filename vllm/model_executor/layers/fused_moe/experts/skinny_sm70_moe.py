@@ -41,6 +41,61 @@ _CUDA_GRID_Y_LIMIT = 65535
 _QPN_MAX_M = 16
 _SKINNY_PREFILL_ENABLE = True
 _SKINNY_PREFILL_MIN_M = 64
+# Smallest rows per expert (num_tokens * top_k / num_experts) from which the
+# prefill kernel beats the grouped path, keyed by (compute capability, hidden
+# dim, inter dim). The crossover depends on the card (V100 against Turing) and
+# on the shape; routing skew moves it too, so the reference is Zipf 0.8 routing
+# (a realistically skewed router). Measured per card in CUDA graphs with the
+# full expert count (200 replays, median of 3 repeats, cold cards, 3 routings):
+# the crossover in rows per expert for uniform / Zipf 0.8 / Zipf 1.2 routing.
+#   V100 (7.0)    (2048, 128)   about 10 (single run) /  3.5 /  2.6
+#                 (2048, 256)   12.3 / 12.7 /  4.4
+#                 (2048, 512)   15.8 / 19.3 / 19.6
+#                 (4096, 2048)  22.9 / 29.7 / 33.8 (DeepSeek-V4),
+#                               21.3 / 29.5 / 32.9 (GLM-5.3)
+#   Turing (7.5)  (2048, 128)   6.4 /  4.7 /  2.8
+#                 (2048, 256)   6.4 /  5.4 /  4.0
+#                 (2048, 512)   9.9 / 11.5 /  6.6
+#                 (4096, 2048)  18.0 / 21.4 / 23.2 (DeepSeek-V4),
+#                               17.7 / 20.9 / 22.8 (GLM-5.3)
+# The uniform V100 (2048, 128) value is one run outside the cold-card protocol
+# (ratio 0.994 at 10 rows, 1.052 at 12 rows); the cold runs of that cell end at
+# 7 rows with the ratio still 0.92.
+# (2048, 128), (2048, 256) and (2048, 512) are the TP4, TP2 and unsplit shapes
+# of Qwen4-35B-A3B (hidden 2048, moe_intermediate_size 512, 256 experts,
+# top-k 8). DeepSeek-V4 (256 experts, top-k 6) and GLM-5.3 (288 experts,
+# top-k 8) share hidden 4096 / inter 2048. The values are the Zipf 0.8
+# crossovers rounded to whole rows.
+# Shapes and cards not listed here keep the flat _SKINNY_PREFILL_MIN_M token
+# threshold.
+_SKINNY_PREFILL_MIN_ROWS_PER_EXPERT: dict[tuple[tuple[int, int], int, int], int] = {
+    ((7, 0), 2048, 128): 4,
+    ((7, 0), 2048, 256): 13,
+    ((7, 0), 2048, 512): 19,
+    ((7, 0), 4096, 2048): 30,
+    ((7, 5), 2048, 128): 5,
+    ((7, 5), 2048, 256): 5,
+    ((7, 5), 2048, 512): 12,
+    ((7, 5), 4096, 2048): 21,
+}
+
+
+def _volta_prefill_wins(
+    capability: tuple[int, int],
+    num_tokens: int,
+    top_k: int,
+    num_experts: int,
+    hidden_dim: int,
+    inter_dim: int,
+) -> bool:
+    min_rows = _SKINNY_PREFILL_MIN_ROWS_PER_EXPERT.get(
+        (capability, hidden_dim, inter_dim)
+    )
+    if min_rows is None:
+        return num_tokens >= _SKINNY_PREFILL_MIN_M
+    return num_tokens * top_k >= min_rows * num_experts
+
+
 _SKINNY_PREFILL_MAX_CHUNK = 8192
 _SKINNY_PREFILL_WS: dict[torch.device, dict[str, torch.Tensor]] = {}
 
@@ -381,6 +436,13 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         # rasters move out of the quant config so no base-class path
         # mistakes them for fp scales.
         TritonExperts.__init__(self, moe_config, quant_config)
+        # This worker's own card: on a node that mixes card generations,
+        # device 0 answers for another card.
+        capability = current_platform.get_device_capability(
+            torch.accelerator.current_device_index()
+        )
+        assert capability is not None
+        self._device_capability: tuple[int, int] = (capability.major, capability.minor)
         logger.info_once(
             "Using %s MoE backend: skinny QPN FP4 kernels on fragment-order "
             "expert weights, fp16 activations.",
@@ -635,7 +697,14 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         hidden_dim = hidden_states.size(1)
         if (
             _SKINNY_PREFILL_ENABLE
-            and num_tokens >= _SKINNY_PREFILL_MIN_M
+            and _volta_prefill_wins(
+                self._device_capability,
+                num_tokens,
+                topk_ids.size(1),
+                w1.size(0),
+                hidden_dim,
+                inter_dim,
+            )
             and activation == MoEActivation.SILU
             and expert_map is None
             and not apply_router_weight_on_input
@@ -698,11 +767,21 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
     ) -> torch.Tensor | None:
         """Fast SM70 prefill MoE with fused shared-expert gate+add & TP4 RS IPC."""
         num_tokens = hidden_states.size(0)
+        inter_dim = self.adjust_N_for_activation(w1.size(1), activation)
+        hidden_dim = hidden_states.size(1)
+        prefill_wins = _volta_prefill_wins(
+            self._device_capability,
+            num_tokens,
+            topk_ids.size(1),
+            w1.size(0),
+            hidden_dim,
+            inter_dim,
+        )
         pending_gl: torch.Tensor | None = None
         pending_sh: torch.Tensor | None = None
         pending_shared_mlp = None
         pending_gl_consumed = False
-        if shared_experts is not None and num_tokens >= _SKINNY_PREFILL_MIN_M:
+        if shared_experts is not None and prefill_wins:
             pending_shared_mlp = getattr(shared_experts, "_layer", None)
             if bool(getattr(pending_shared_mlp, "_fn_defer_gate_to_moe", False)):
                 from vllm._sm70_flashnext_prefill_ops import (
@@ -737,11 +816,9 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             _flush_pending_shared_gate()
             return None
 
-        inter_dim = self.adjust_N_for_activation(w1.size(1), activation)
-        hidden_dim = hidden_states.size(1)
         if not (
             _SKINNY_PREFILL_ENABLE
-            and num_tokens >= _SKINNY_PREFILL_MIN_M
+            and prefill_wins
             and activation == MoEActivation.SILU
             and expert_map is None
             and not apply_router_weight_on_input
