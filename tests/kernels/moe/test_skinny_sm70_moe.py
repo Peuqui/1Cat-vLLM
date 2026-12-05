@@ -652,6 +652,7 @@ def _reference_moe(x, w13, s13, w2, s2, g1, g2, topk_weights, topk_ids):
 
 def _skinny_experts(device, w13, s13, w2, s2, g1, g2):
     experts = Nvfp4SkinnySm70Experts.__new__(Nvfp4SkinnySm70Experts)
+    experts._device_capability = torch.cuda.get_device_capability(device)
     experts.quant_config = SimpleNamespace(gemm1_clamp_limit=None)
     experts._scale_mode = 0
     experts._w1_block_scales = s13
