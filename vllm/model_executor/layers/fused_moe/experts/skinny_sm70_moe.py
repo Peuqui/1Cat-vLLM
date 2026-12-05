@@ -637,6 +637,7 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             _SKINNY_PREFILL_ENABLE
             and num_tokens >= _SKINNY_PREFILL_MIN_M
             and activation == MoEActivation.SILU
+            and self._swiglu_kernels_allowed()
             and expert_map is None
             and not apply_router_weight_on_input
             and hidden_states.dtype == torch.float16
@@ -682,6 +683,16 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
                 expert_map,
                 apply_router_weight_on_input,
             )
+
+    def _swiglu_kernels_allowed(self) -> bool:
+        """Whether the kernels with a built-in SwiGLU may run this layer.
+
+        The fused w13 + SiLU kernel (#1701) and the prefill kernel (#1705)
+        have no clamp argument. A quant config with gemm1_clamp_limit
+        (DeepSeek-V4 swiglu_limit) keeps to the unfused GEMM, whose
+        activation applies the limit.
+        """
+        return self.quant_config.gemm1_clamp_limit is None
 
     def maybe_apply_prefill_with_shared(
         self,
@@ -743,6 +754,7 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             _SKINNY_PREFILL_ENABLE
             and num_tokens >= _SKINNY_PREFILL_MIN_M
             and activation == MoEActivation.SILU
+            and self._swiglu_kernels_allowed()
             and expert_map is None
             and not apply_router_weight_on_input
             and hidden_states.dtype == torch.float16
@@ -1069,6 +1081,7 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         )
         if (
             activation == MoEActivation.SILU
+            and self._swiglu_kernels_allowed()
             and num_tokens <= 64
             and inter_dim % 32 == 0
             and w1.size(1) == inter_dim * 2
