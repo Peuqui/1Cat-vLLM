@@ -225,6 +225,7 @@ def test_grouped_launch_rejects_unsupported_alignment(k):
 @pytest.mark.parametrize("scale_mode", [0, 1])
 def test_large_batches_keep_the_scale_format_and_device_routing(scale_mode):
     experts = Nvfp4SkinnySm70Experts.__new__(Nvfp4SkinnySm70Experts)
+    experts.quant_config = SimpleNamespace(gemm1_clamp_limit=None)
     experts._scale_mode = scale_mode
     calls = []
 
