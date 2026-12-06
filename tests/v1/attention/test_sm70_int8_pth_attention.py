@@ -12,6 +12,7 @@ import torch
 from vllm.config.kernel import KernelConfig
 from vllm.engine.arg_utils import _resolve_sm70_flash_v100_kv_cache_dtype_alias
 from vllm.platforms import current_platform
+from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.kv_codecs import INT8_PER_TOKEN_HEAD
 from vllm.v1.attention.ops import sm70_grouped as grouped
 
@@ -20,15 +21,12 @@ pytestmark = pytest.mark.cpu_test
 
 def test_sm70_default_kv_cache_dtype_resolves_to_int8_pth(monkeypatch):
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
-    monkeypatch.setattr(
-        current_platform,
-        "get_device_capability",
-        lambda *args, **kwargs: SimpleNamespace(major=7, minor=0),
-    )
+    volta = (DeviceCapability(7, 0),) * 2
     model_cfg = SimpleNamespace(
         is_attention_free=False,
         use_mla=False,
         runner_type="generate",
+        hf_text_config=SimpleNamespace(),
     )
     kernel_cfg = KernelConfig()
     assert kernel_cfg.qsa_host_kv_dtype == "int8_per_token_head"
@@ -36,6 +34,7 @@ def test_sm70_default_kv_cache_dtype_resolves_to_int8_pth(monkeypatch):
     dtype, from_ckpt = _resolve_sm70_flash_v100_kv_cache_dtype_alias(
         "auto",
         "auto",
+        engine_devices=volta,
         model_config=model_cfg,
         kernel_config=kernel_cfg,
         attention_backend=None,
@@ -43,33 +42,38 @@ def test_sm70_default_kv_cache_dtype_resolves_to_int8_pth(monkeypatch):
     assert dtype == "int8_per_token_head"
     assert not from_ckpt
 
-    # Checkpoint FP8 directives also yield to default INT8 on SM70 when auto.
+    # A checkpoint FP8 directive that reaches this resolver is kept and marked
+    # as coming from the checkpoint; on Volta and Turing it never gets here
+    # because checkpoint_kv_quant_allowed() resolves "auto" to "auto" first.
     dtype_ckpt, from_ckpt2 = _resolve_sm70_flash_v100_kv_cache_dtype_alias(
         "auto",
         "fp8",
+        engine_devices=volta,
         model_config=model_cfg,
         kernel_config=kernel_cfg,
         attention_backend="FLASH_ATTN_V100",
     )
-    assert dtype_ckpt == "int8_per_token_head"
-    assert not from_ckpt2
+    assert (dtype_ckpt, from_ckpt2) == ("fp8", True)
 
     # Explicit overrides remain untouched.
     assert _resolve_sm70_flash_v100_kv_cache_dtype_alias(
         "float16",
         "float16",
+        engine_devices=volta,
         model_config=model_cfg,
         kernel_config=kernel_cfg,
     ) == ("float16", False)
     assert _resolve_sm70_flash_v100_kv_cache_dtype_alias(
         "fp8_e4m3",
         "fp8_e4m3",
+        engine_devices=volta,
         model_config=model_cfg,
         kernel_config=kernel_cfg,
     ) == ("fp8_e4m3", False)
     assert _resolve_sm70_flash_v100_kv_cache_dtype_alias(
         "int8",
         "int8",
+        engine_devices=volta,
         model_config=model_cfg,
         kernel_config=kernel_cfg,
     ) == ("int8_per_token_head", False)
@@ -79,6 +83,7 @@ def test_sm70_default_kv_cache_dtype_resolves_to_int8_pth(monkeypatch):
     assert _resolve_sm70_flash_v100_kv_cache_dtype_alias(
         "auto",
         "auto",
+        engine_devices=volta,
         model_config=model_cfg,
         kernel_config=host_kv_cfg,
     ) == ("auto", False)
