@@ -343,13 +343,9 @@ def _switches_match(values: dict[str, Any], defaults: dict[str, str]) -> bool:
 
 
 def _is_sm70(cfg: VllmConfig) -> bool:
-    from vllm.config.vllm import _participating_cuda_device_ids
-    from vllm.platforms import current_platform
+    from vllm.platforms.runtime_defaults import profile_devices
 
-    devices = _participating_cuda_device_ids(cfg)
-    return bool(devices) and all(
-        current_platform.is_device_capability((7, 0), device_id=i) for i in devices
-    )
+    return profile_devices(cfg.parallel_config, cfg.device_config.device).all_engine
 
 
 def _flash_next_batch_report(cfg: VllmConfig) -> dict[str, Any]:
