@@ -13,6 +13,10 @@ from unittest import mock
 import pytest
 import torch
 
+from vllm.platforms.interface import DeviceCapability
+
+ENGINE_DEVICES = (DeviceCapability(7, 0),)
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -339,28 +343,31 @@ def test_sm70_flash_v100_fp8_alias_resolves_to_e4m3(monkeypatch):
     monkeypatch.delenv("VLLM_SM70_FLASH_ATTN_V100", raising=False)
     envs.disable_envs_cache()
     monkeypatch.setattr(
-        arg_utils,
-        "current_platform",
-        SimpleNamespace(
-            is_cuda=lambda: True,
-            get_device_capability=lambda: SimpleNamespace(major=7, minor=0),
-        ),
+        arg_utils, "current_platform", SimpleNamespace(is_cuda=lambda: True)
     )
 
     assert (
-        arg_utils._resolve_sm70_flash_v100_kv_cache_dtype_alias("fp8", "fp8")
+        arg_utils._resolve_sm70_flash_v100_kv_cache_dtype_alias(
+            "fp8", "fp8", engine_devices=ENGINE_DEVICES
+        )[0]
         == "fp8_e4m3"
     )
     assert (
-        arg_utils._resolve_sm70_flash_v100_kv_cache_dtype_alias("fp8_e5m2", "fp8_e5m2")
+        arg_utils._resolve_sm70_flash_v100_kv_cache_dtype_alias(
+            "fp8_e5m2", "fp8_e5m2", engine_devices=ENGINE_DEVICES
+        )[0]
         == "fp8_e5m2"
     )
     assert (
-        arg_utils._resolve_sm70_flash_v100_kv_cache_dtype_alias("fp8_e4m3", "fp8_e4m3")
+        arg_utils._resolve_sm70_flash_v100_kv_cache_dtype_alias(
+            "fp8_e4m3", "fp8_e4m3", engine_devices=ENGINE_DEVICES
+        )[0]
         == "fp8_e4m3"
     )
     assert (
-        arg_utils._resolve_sm70_flash_v100_kv_cache_dtype_alias("auto", "fp8_e4m3")
+        arg_utils._resolve_sm70_flash_v100_kv_cache_dtype_alias(
+            "auto", "fp8_e4m3", engine_devices=ENGINE_DEVICES
+        )[0]
         == "fp8_e4m3"
     )
 
@@ -374,16 +381,14 @@ def test_fp8_alias_keeps_upstream_e4m3_semantics_without_sm70_flash(
     monkeypatch.setenv("VLLM_SM70_FLASH_ATTN_V100", "0")
     envs.disable_envs_cache()
     monkeypatch.setattr(
-        arg_utils,
-        "current_platform",
-        SimpleNamespace(
-            is_cuda=lambda: True,
-            get_device_capability=lambda: SimpleNamespace(major=7, minor=0),
-        ),
+        arg_utils, "current_platform", SimpleNamespace(is_cuda=lambda: True)
     )
 
     assert (
-        arg_utils._resolve_sm70_flash_v100_kv_cache_dtype_alias("fp8", "fp8") == "fp8"
+        arg_utils._resolve_sm70_flash_v100_kv_cache_dtype_alias(
+            "fp8", "fp8", engine_devices=ENGINE_DEVICES
+        )[0]
+        == "fp8"
     )
 
 
@@ -394,18 +399,14 @@ def test_fp8_alias_is_not_rewritten_outside_nvidia_cuda(monkeypatch):
     monkeypatch.delenv("VLLM_SM70_FLASH_ATTN_V100", raising=False)
     envs.disable_envs_cache()
     monkeypatch.setattr(
-        arg_utils,
-        "current_platform",
-        SimpleNamespace(
-            is_cuda=lambda: False,
-            get_device_capability=lambda: pytest.fail(
-                "non-CUDA platforms must not query an NVIDIA capability"
-            ),
-        ),
+        arg_utils, "current_platform", SimpleNamespace(is_cuda=lambda: False)
     )
 
     assert (
-        arg_utils._resolve_sm70_flash_v100_kv_cache_dtype_alias("fp8", "fp8") == "fp8"
+        arg_utils._resolve_sm70_flash_v100_kv_cache_dtype_alias(
+            "fp8", "fp8", engine_devices=ENGINE_DEVICES
+        )[0]
+        == "fp8"
     )
 
 

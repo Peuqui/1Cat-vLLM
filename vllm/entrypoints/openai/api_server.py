@@ -311,12 +311,14 @@ def _apply_sm70_frontend_defaults(
     """Apply zero-config SM70 frontend defaults for Qwen3.5/3.8 Agent & cache UX."""
     if not envs.VLLM_SM70_AUTO_PROFILE:
         return
-    from vllm.platforms import current_platform
+    from vllm.platforms.runtime_defaults import (
+        _any_participating_device_is_capability,
+    )
 
-    if not current_platform.is_cuda():
-        return
-    cap = current_platform.get_device_capability()
-    if cap is None or (cap.major, cap.minor) != (7, 0):
+    # Cache telemetry and parser defaults belong to the API process and do not
+    # depend on which stage a V100 sits on, so one V100 among the engine
+    # devices is enough.
+    if not _any_participating_device_is_capability(vllm_config, (7, 0)):
         return
 
     cache_cfg = getattr(vllm_config, "cache_config", None)

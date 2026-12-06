@@ -93,6 +93,7 @@ from vllm.config.parallel import (
     ExpertPlacementStrategy,
 )
 from vllm.config.scheduler import SchedulerPolicy
+from vllm.config.sm70_runtime import min_participating_device_bytes
 from vllm.config.utils import get_field
 from vllm.config.vllm import (
     OptimizationLevel,
@@ -102,6 +103,13 @@ from vllm.config.vllm import (
 )
 from vllm.logger import init_logger, suppress_logging
 from vllm.platforms import CpuArchEnum, current_platform
+from vllm.platforms.interface import DeviceCapability
+from vllm.platforms.runtime_defaults import (
+    all_devices_are,
+    any_device_is,
+    drafter_stage_capabilities,
+    participating_capabilities,
+)
 from vllm.plugins import load_general_plugins
 from vllm.ray.lazy_utils import is_in_ray_actor, is_ray_initialized
 from vllm.transformers_utils.config import (
@@ -149,21 +157,23 @@ def _resolve_sm70_flash_v100_kv_cache_dtype_alias(
     requested_dtype: str,
     resolved_dtype: str,
     *,
+    engine_devices: tuple[DeviceCapability | None, ...],
     model_config: Any = None,
     kernel_config: Any = None,
     attention_backend: Any = None,
 ) -> tuple[str, bool]:
-    """Use E4M3 storage for the SM70 Flash-V100 ``fp8`` alias."""
+    """Use E4M3 storage for the SM70 Flash-V100 ``fp8`` alias.
+
+    The alias is spelling only, so one V100 among the engine devices is enough.
+    The int8 default changes the cache every stage carries and only the V100
+    kernels read it, so it needs every engine device to be a V100.
+    """
     from_checkpoint = requested_dtype == "auto" and resolved_dtype != "auto"
     if requested_dtype == "int8":
         return "int8_per_token_head", False
     if not flash_v100_policy().enabled or not current_platform.is_cuda():
         return resolved_dtype, from_checkpoint
-    try:
-        capability = current_platform.get_device_capability()
-    except Exception:
-        return resolved_dtype, from_checkpoint
-    if capability is None or (capability.major, capability.minor) != (7, 0):
+    if not any_device_is(engine_devices, (7, 0)):
         return resolved_dtype, from_checkpoint
     if requested_dtype == "fp8" and resolved_dtype == "fp8":
         logger.warning_once(
@@ -175,6 +185,7 @@ def _resolve_sm70_flash_v100_kv_cache_dtype_alias(
     if (
         requested_dtype == "auto"
         and resolved_dtype == "auto"
+        and all_devices_are(engine_devices, (7, 0))
         and model_config is not None
         and not model_config.is_attention_free
         and not getattr(model_config, "use_mla", False)
@@ -1895,16 +1906,21 @@ class EngineArgs:
         self,
         usage_context: UsageContext | None,
         model_config: ModelConfig,
+        parallel_config: ParallelConfig,
+        device_config: DeviceConfig,
+        engine_devices: tuple[DeviceCapability | None, ...],
+        drafter_devices: tuple[DeviceCapability | None, ...],
     ) -> None:
-        """Apply the 1Cat SM70 speculative serving defaults."""
-        if not current_platform.is_cuda_alike():
+        """Apply the 1Cat SM70 speculative serving defaults.
+
+        One V100 among the engine devices switches the cache and scheduler
+        defaults on: they hold for every stage. What belongs to the drafter
+        (backend pin, local argmax) needs every device of the drafter's
+        pipeline stage to be a V100.
+        """
+        if not any_device_is(engine_devices, (7, 0)):
             return
-        try:
-            cap = current_platform.get_device_capability()
-        except Exception:
-            return
-        if cap is None or (cap.major, cap.minor) != (7, 0):
-            return
+        drafter_on_sm70 = all_devices_are(drafter_devices, (7, 0))
 
         text_config = model_config.hf_text_config
         has_native_mtp = bool(getattr(text_config, "mtp_num_hidden_layers", 0))
@@ -1919,10 +1935,10 @@ class EngineArgs:
                 default_hybrid_server_max_num_seqs,
             )
 
-            try:
-                dev_bytes = current_platform.get_device_total_memory()
-            except Exception:
-                dev_bytes = 0
+            dev_bytes = (
+                min_participating_device_bytes(parallel_config, device_config.device)
+                or 0
+            )
             bounded_seqs = default_hybrid_server_max_num_seqs(text_config, dev_bytes)
             if bounded_seqs is not None:
                 self.max_num_seqs = bounded_seqs
@@ -1975,12 +1991,13 @@ class EngineArgs:
                 self.speculative_config = {
                     "method": "mtp",
                     "num_speculative_tokens": 4,
-                    "use_local_argmax_reduction": True,
                 }
                 profile_updates.append("speculative_config=mtp4")
-                profile_updates.append(
-                    "speculative_config.use_local_argmax_reduction=True"
-                )
+                if drafter_on_sm70:
+                    self.speculative_config["use_local_argmax_reduction"] = True
+                    profile_updates.append(
+                        "speculative_config.use_local_argmax_reduction=True"
+                    )
             else:
                 if profile_updates:
                     logger.info_once(
@@ -2006,7 +2023,7 @@ class EngineArgs:
                 f"speculative_config.draft_sample_method={draft_sample_method}"
             )
 
-        if "attention_backend" not in self.speculative_config:
+        if drafter_on_sm70 and "attention_backend" not in self.speculative_config:
             self.speculative_config["attention_backend"] = "FLASH_ATTN_V100"
             profile_updates.append(
                 "speculative_config.attention_backend=FLASH_ATTN_V100"
@@ -2023,7 +2040,10 @@ class EngineArgs:
                 )
             return
 
-        if "use_local_argmax_reduction" not in self.speculative_config:
+        if (
+            drafter_on_sm70
+            and "use_local_argmax_reduction" not in self.speculative_config
+        ):
             self.speculative_config["use_local_argmax_reduction"] = True
             profile_updates.append("speculative_config.use_local_argmax_reduction=True")
 
@@ -2101,164 +2121,10 @@ class EngineArgs:
                 ", ".join(profile_updates),
             )
 
-    def create_engine_config(
-        self,
-        usage_context: UsageContext | None = None,
-        headless: bool = False,
-    ) -> VllmConfig:
-        """
-        Create the VllmConfig.
-
-        NOTE: If VllmConfig is incompatible, we raise an error.
-        """
-        current_platform.pre_register_and_update()
-
-        device_config = DeviceConfig(device=cast(Device, current_platform.device_type))
-
-        envs.validate_environ(self.fail_on_environ_validation)
-
-        # Check if the model is a speculator and override model/tokenizer/config
-        # BEFORE creating ModelConfig, so the config is created with the target model
-        # Skip speculator detection for cloud storage models (eg: S3, GCS) since
-        # HuggingFace cannot load configs directly from S3 URLs. S3 models can still
-        # use speculators with explicit --speculative-config.
-        if not is_cloud_storage(self.model):
-            (self.model, self.tokenizer, self.speculative_config) = (
-                maybe_override_with_speculators(
-                    model=self.model,
-                    tokenizer=self.tokenizer,
-                    revision=self.revision,
-                    trust_remote_code=self.trust_remote_code,
-                    vllm_speculative_config=self.speculative_config,
-                    hf_token=self.hf_token,
-                )
-            )
-
-        # Zero-env-var SM70 dtype guard: V100 (compute capability 7.0) lacks
-        # native bfloat16 Tensor Cores, so when dtype is left at "auto" we
-        # resolve it to "half" before ModelConfig validates bfloat16 support.
-        from vllm.sm70_profiles.admission import run_sm70_preflight_admission
-        from vllm.sm70_profiles.auto_profile import (
-            _extract_explicit_cli_flags,
-            resolve_sm70_auto_profile,
-        )
-        from vllm.sm70_profiles.hardware import probe_hardware
-
-        sm70_hw = (
-            probe_hardware(include_native_ops=False)
-            if (envs.VLLM_SM70_AUTO_PROFILE or envs.VLLM_SM70_ADMISSION_MODE != "off")
-            else None
-        )
-        auto_sm70_dtype = False
-        if (
-            sm70_hw is not None
-            and sm70_hw.is_sm70
-            and envs.VLLM_SM70_AUTO_PROFILE
-            and self.dtype == "auto"
-        ):
-            explicit_flags, _ = _extract_explicit_cli_flags()
-            if "dtype" not in explicit_flags:
-                self.dtype = "half"
-                auto_sm70_dtype = True
-
-        model_config = self.create_model_config()
-        self.model = model_config.model
-        self.model_weights = model_config.model_weights
-        self.tokenizer = model_config.tokenizer
-
-        self._merge_cli_spec_flags()
-        self._check_feature_supported()
-        sm70_auto_report = resolve_sm70_auto_profile(
-            self,
-            model_config,
-            usage_context=usage_context,
-            hardware=sm70_hw,
-        )
-        if auto_sm70_dtype and sm70_auto_report.enabled:
-            sm70_auto_report.applied_defaults["dtype"] = "half"
-        self._maybe_apply_sm70_mtp_defaults(usage_context, model_config)
-        sm70_admission_report = run_sm70_preflight_admission(
-            self,
-            model_config,
-            hardware=sm70_hw,
-        )
-        self._set_default_chunked_prefill_and_prefix_caching_args(model_config)
-        _layer_types = getattr(model_config.hf_text_config, "layer_types", None) or []
-        if (
-            self.enable_prefix_caching
-            and self.mamba_cache_mode == "align"
-            and any(lt == "linear_attention" for lt in _layer_types)
-        ):
-            self._apply_hybrid_prefix_cache_geometry()
-        self._set_default_reasoning_config_args()
-        sliding_window: int | None = None
-        if not is_interleaved(model_config.hf_text_config):
-            # Only set CacheConfig.sliding_window if the model is all sliding
-            # window. Otherwise CacheConfig.sliding_window will override the
-            # global layers in interleaved sliding window models.
-            sliding_window = model_config.get_sliding_window()
-
-        # Resolve "auto" kv_cache_dtype to actual value from model config
-        resolved_cache_dtype = resolve_kv_cache_dtype_string(
-            self.kv_cache_dtype, model_config
-        )
-        resolved_cache_dtype, cache_dtype_from_checkpoint = (
-            _resolve_sm70_flash_v100_kv_cache_dtype_alias(
-                self.kv_cache_dtype,
-                resolved_cache_dtype,
-                model_config=model_config,
-                kernel_config=self.kernel_config,
-                attention_backend=self.attention_backend,
-            )
-        )
-
-        assert self.enable_prefix_caching is not None, (
-            "enable_prefix_caching must be set by this point"
-        )
-
-        cache_config = CacheConfig(
-            block_size=self.block_size,  # type: ignore[arg-type]
-            gpu_memory_utilization=self.gpu_memory_utilization,
-            kv_cache_memory_bytes=self.kv_cache_memory_bytes,
-            cache_dtype=resolved_cache_dtype,  # type: ignore[arg-type]
-            is_attention_free=model_config.is_attention_free,
-            num_gpu_blocks_override=self.num_gpu_blocks_override,
-            sliding_window=sliding_window,
-            enable_prefix_caching=self.enable_prefix_caching,
-            prefix_caching_hash_algo=self.prefix_caching_hash_algo,
-            prefix_cache_retention_interval=(
-                CacheConfig.prefix_cache_retention_interval
-                if self.prefix_cache_retention_interval == _UNSET_RETENTION_INTERVAL
-                else self.prefix_cache_retention_interval
-            ),
-            mamba_tail_checkpoint=self.mamba_tail_checkpoint,
-            partial_prefix_cache=bool(self.partial_prefix_cache),
-            calculate_kv_scales=self.calculate_kv_scales,
-            kv_cache_dtype_skip_layers=self.kv_cache_dtype_skip_layers,
-            kv_sharing_fast_prefill=self.kv_sharing_fast_prefill,
-            mamba_cache_dtype=self.mamba_cache_dtype,
-            mamba_ssm_cache_dtype=self.mamba_ssm_cache_dtype,
-            mamba_block_size=self.mamba_block_size,
-            mamba_cache_mode=self.mamba_cache_mode,
-            kv_offloading_size=self.kv_offloading_size,
-            kv_offloading_backend=self.kv_offloading_backend,
-        )
-
-        cache_config.cache_dtype_from_checkpoint = cache_dtype_from_checkpoint
-        if getattr(self, "_auto_hybrid_mamba_block_size", False):
-            cache_config.user_specified_mamba_block_size = False
-
-        if resolved_cache_dtype.startswith("turboquant_"):
-            from vllm.model_executor.layers.quantization.turboquant.config import (
-                TurboQuantConfig,
-            )
-
-            boundary = TurboQuantConfig.get_boundary_skip_layers(model_config)
-            existing = set(cache_config.kv_cache_dtype_skip_layers)
-            cache_config.kv_cache_dtype_skip_layers = sorted(
-                existing | set(boundary), key=int
-            )
-
+    def _create_parallel_config(
+        self, model_config: ModelConfig, headless: bool
+    ) -> ParallelConfig:
+        """Build the engine's ParallelConfig from the arguments and the model."""
         ray_runtime_env = None
         if is_ray_initialized():
             # Ray Serve LLM calls `create_engine_config` in the context
@@ -2426,11 +2292,7 @@ class EngineArgs:
             else ParallelConfig.data_parallel_rpc_port
         )
 
-        if self.tokens_only and not model_config.skip_tokenizer_init:
-            model_config.skip_tokenizer_init = True
-            logger.info("Skipping tokenizer initialization for tokens-only mode.")
-
-        parallel_config = ParallelConfig(
+        return ParallelConfig(
             pipeline_parallel_size=self.pipeline_parallel_size,
             tensor_parallel_size=self.tensor_parallel_size,
             prefill_context_parallel_size=self.prefill_context_parallel_size,
@@ -2479,6 +2341,185 @@ class EngineArgs:
             numa_bind_nodes=self.numa_bind_nodes,
             numa_bind_cpus=self.numa_bind_cpus,
         )
+
+    def create_engine_config(
+        self,
+        usage_context: UsageContext | None = None,
+        headless: bool = False,
+    ) -> VllmConfig:
+        """
+        Create the VllmConfig.
+
+        NOTE: If VllmConfig is incompatible, we raise an error.
+        """
+        current_platform.pre_register_and_update()
+
+        device_config = DeviceConfig(device=cast(Device, current_platform.device_type))
+
+        envs.validate_environ(self.fail_on_environ_validation)
+
+        # Check if the model is a speculator and override model/tokenizer/config
+        # BEFORE creating ModelConfig, so the config is created with the target model
+        # Skip speculator detection for cloud storage models (eg: S3, GCS) since
+        # HuggingFace cannot load configs directly from S3 URLs. S3 models can still
+        # use speculators with explicit --speculative-config.
+        if not is_cloud_storage(self.model):
+            (self.model, self.tokenizer, self.speculative_config) = (
+                maybe_override_with_speculators(
+                    model=self.model,
+                    tokenizer=self.tokenizer,
+                    revision=self.revision,
+                    trust_remote_code=self.trust_remote_code,
+                    vllm_speculative_config=self.speculative_config,
+                    hf_token=self.hf_token,
+                )
+            )
+
+        # Zero-env-var SM70 dtype guard: V100 (compute capability 7.0) lacks
+        # native bfloat16 Tensor Cores, so when dtype is left at "auto" we
+        # resolve it to "half" before ModelConfig validates bfloat16 support.
+        from vllm.sm70_profiles.admission import run_sm70_preflight_admission
+        from vllm.sm70_profiles.auto_profile import (
+            _extract_explicit_cli_flags,
+            resolve_sm70_auto_profile,
+        )
+        from vllm.sm70_profiles.hardware import probe_hardware
+
+        sm70_hw = (
+            probe_hardware(include_native_ops=False)
+            if (envs.VLLM_SM70_AUTO_PROFILE or envs.VLLM_SM70_ADMISSION_MODE != "off")
+            else None
+        )
+        auto_sm70_dtype = False
+        if (
+            sm70_hw is not None
+            and sm70_hw.is_sm70
+            and envs.VLLM_SM70_AUTO_PROFILE
+            and self.dtype == "auto"
+        ):
+            explicit_flags, _ = _extract_explicit_cli_flags()
+            if "dtype" not in explicit_flags:
+                self.dtype = "half"
+                auto_sm70_dtype = True
+
+        model_config = self.create_model_config()
+        self.model = model_config.model
+        self.model_weights = model_config.model_weights
+        self.tokenizer = model_config.tokenizer
+
+        self._merge_cli_spec_flags()
+        self._check_feature_supported()
+        sm70_auto_report = resolve_sm70_auto_profile(
+            self,
+            model_config,
+            usage_context=usage_context,
+            hardware=sm70_hw,
+        )
+        if auto_sm70_dtype and sm70_auto_report.enabled:
+            sm70_auto_report.applied_defaults["dtype"] = "half"
+        # The engine's devices decide the SM70 defaults, not device 0 of this
+        # process, so the placement has to exist before they are applied.
+        parallel_config = self._create_parallel_config(model_config, headless)
+        engine_devices = participating_capabilities(
+            parallel_config, device_config.device
+        )
+        drafter_devices = drafter_stage_capabilities(
+            parallel_config, device_config.device
+        )
+        self._maybe_apply_sm70_mtp_defaults(
+            usage_context,
+            model_config,
+            parallel_config,
+            device_config,
+            engine_devices,
+            drafter_devices,
+        )
+        sm70_admission_report = run_sm70_preflight_admission(
+            self,
+            model_config,
+            hardware=sm70_hw,
+        )
+        self._set_default_chunked_prefill_and_prefix_caching_args(model_config)
+        _layer_types = getattr(model_config.hf_text_config, "layer_types", None) or []
+        if (
+            self.enable_prefix_caching
+            and self.mamba_cache_mode == "align"
+            and any(lt == "linear_attention" for lt in _layer_types)
+        ):
+            self._apply_hybrid_prefix_cache_geometry()
+        self._set_default_reasoning_config_args()
+        sliding_window: int | None = None
+        if not is_interleaved(model_config.hf_text_config):
+            # Only set CacheConfig.sliding_window if the model is all sliding
+            # window. Otherwise CacheConfig.sliding_window will override the
+            # global layers in interleaved sliding window models.
+            sliding_window = model_config.get_sliding_window()
+
+        # Resolve "auto" kv_cache_dtype to actual value from model config
+        resolved_cache_dtype = resolve_kv_cache_dtype_string(
+            self.kv_cache_dtype, model_config
+        )
+        resolved_cache_dtype, cache_dtype_from_checkpoint = (
+            _resolve_sm70_flash_v100_kv_cache_dtype_alias(
+                self.kv_cache_dtype,
+                resolved_cache_dtype,
+                engine_devices=engine_devices,
+                model_config=model_config,
+                kernel_config=self.kernel_config,
+                attention_backend=self.attention_backend,
+            )
+        )
+
+        assert self.enable_prefix_caching is not None, (
+            "enable_prefix_caching must be set by this point"
+        )
+
+        cache_config = CacheConfig(
+            block_size=self.block_size,  # type: ignore[arg-type]
+            gpu_memory_utilization=self.gpu_memory_utilization,
+            kv_cache_memory_bytes=self.kv_cache_memory_bytes,
+            cache_dtype=resolved_cache_dtype,  # type: ignore[arg-type]
+            is_attention_free=model_config.is_attention_free,
+            num_gpu_blocks_override=self.num_gpu_blocks_override,
+            sliding_window=sliding_window,
+            enable_prefix_caching=self.enable_prefix_caching,
+            prefix_caching_hash_algo=self.prefix_caching_hash_algo,
+            prefix_cache_retention_interval=(
+                CacheConfig.prefix_cache_retention_interval
+                if self.prefix_cache_retention_interval == _UNSET_RETENTION_INTERVAL
+                else self.prefix_cache_retention_interval
+            ),
+            mamba_tail_checkpoint=self.mamba_tail_checkpoint,
+            partial_prefix_cache=bool(self.partial_prefix_cache),
+            calculate_kv_scales=self.calculate_kv_scales,
+            kv_cache_dtype_skip_layers=self.kv_cache_dtype_skip_layers,
+            kv_sharing_fast_prefill=self.kv_sharing_fast_prefill,
+            mamba_cache_dtype=self.mamba_cache_dtype,
+            mamba_ssm_cache_dtype=self.mamba_ssm_cache_dtype,
+            mamba_block_size=self.mamba_block_size,
+            mamba_cache_mode=self.mamba_cache_mode,
+            kv_offloading_size=self.kv_offloading_size,
+            kv_offloading_backend=self.kv_offloading_backend,
+        )
+
+        cache_config.cache_dtype_from_checkpoint = cache_dtype_from_checkpoint
+        if getattr(self, "_auto_hybrid_mamba_block_size", False):
+            cache_config.user_specified_mamba_block_size = False
+
+        if resolved_cache_dtype.startswith("turboquant_"):
+            from vllm.model_executor.layers.quantization.turboquant.config import (
+                TurboQuantConfig,
+            )
+
+            boundary = TurboQuantConfig.get_boundary_skip_layers(model_config)
+            existing = set(cache_config.kv_cache_dtype_skip_layers)
+            cache_config.kv_cache_dtype_skip_layers = sorted(
+                existing | set(boundary), key=int
+            )
+
+        if self.tokens_only and not model_config.skip_tokenizer_init:
+            model_config.skip_tokenizer_init = True
+            logger.info("Skipping tokenizer initialization for tokens-only mode.")
 
         speculative_config = self.create_speculative_config(
             target_model_config=model_config,
