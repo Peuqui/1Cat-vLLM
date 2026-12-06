@@ -105,7 +105,6 @@ _apply_sm70_batch_gemm_defaults = _platform_defaults._apply_sm70_batch_gemm_defa
 _apply_sm70_qwen38_disk_ple_defaults = (
     _platform_defaults._apply_sm70_qwen38_disk_ple_defaults
 )
-_participating_cuda_device_ids = _platform_defaults._participating_cuda_device_ids
 _ple_disk_cascade_cuda_supported = _platform_defaults._ple_disk_cascade_cuda_supported
 _qwen4exp_ple_cascade_requested = _platform_defaults._qwen4exp_ple_cascade_requested
 _sm70_max_cudagraph_capture_size = _platform_defaults._sm70_max_cudagraph_capture_size
@@ -266,13 +265,13 @@ def apply_prefix_anchored_swa_constraints(cfg: "VllmConfig") -> None:
     if window is None:
         return
 
-    from vllm.platforms import current_platform
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-    devices = _participating_cuda_device_ids(cfg)
-    if not devices or not all(
-        current_platform.is_device_capability((7, 0), device_id=device_id)
-        for device_id in devices
+    if not _platform_defaults.all_devices_are(
+        _platform_defaults.participating_capabilities(
+            cfg.parallel_config, cfg.device_config.device
+        ),
+        (7, 0),
     ):
         raise ValueError(
             "prefix_anchored_decode_window requires an NVIDIA SM70 GPU "
