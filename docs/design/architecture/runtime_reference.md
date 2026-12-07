@@ -42,7 +42,7 @@ identify initialization/hash code; they do not evaluate its semantics.
 | `vllm.config.kernel.AdaptiveVerifyConfig` | kernel_config.adaptive_verify |  | [vllm/config/kernel.py](../../../vllm/config/kernel.py#L754) |
 | `vllm.config.kernel.HostReduceConfig` | kernel_config.host_reduce | __post_init__: [vllm/config/kernel.py](../../../vllm/config/kernel.py#L743) | [vllm/config/kernel.py](../../../vllm/config/kernel.py#L724) |
 | `vllm.config.kernel.IrOpPriorityConfig` | kernel_config.ir_op_priority | compute_hash: [vllm/config/kernel.py](../../../vllm/config/kernel.py#L84) | [vllm/config/kernel.py](../../../vllm/config/kernel.py#L67) |
-| `vllm.config.kernel.KernelConfig` | kernel_config | compute_hash: [vllm/config/kernel.py](../../../vllm/config/kernel.py#L1582) | [vllm/config/kernel.py](../../../vllm/config/kernel.py#L810) |
+| `vllm.config.kernel.KernelConfig` | kernel_config | compute_hash: [vllm/config/kernel.py](../../../vllm/config/kernel.py#L1603) | [vllm/config/kernel.py](../../../vllm/config/kernel.py#L810) |
 | `vllm.config.kernel.Sm70AwqConfig` | kernel_config.sm70_awq | resolve: [vllm/config/kernel.py](../../../vllm/config/kernel.py#L373); capture_inputs: [vllm/config/kernel.py](../../../vllm/config/kernel.py#L216) | [vllm/config/kernel.py](../../../vllm/config/kernel.py#L352) |
 | `vllm.config.kernel.Sm70Fp8Config` | kernel_config.sm70_fp8 | resolve: [vllm/config/kernel.py](../../../vllm/config/kernel.py#L468); capture_inputs: [vllm/config/kernel.py](../../../vllm/config/kernel.py#L216) | [vllm/config/kernel.py](../../../vllm/config/kernel.py#L404) |
 | `vllm.config.kernel.Sm70GgufConfig` | kernel_config.sm70_gguf |  | [vllm/config/kernel.py](../../../vllm/config/kernel.py#L533) |
