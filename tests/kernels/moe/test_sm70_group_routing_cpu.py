@@ -130,13 +130,10 @@ def test_routings_beyond_one_warp_run_a_kernel(tokens, monkeypatch):
         assert torch.equal(value, reference)
 
 
-@pytest.mark.parametrize("tokens", [5, 512])
-def test_moe_benchmark_routes_with_the_current_signature(tokens):
-    """The GLM skinny MoE micro-benchmark plans its routing through the same
-    group_routing as the expert layer, expert count included."""
+def _moe_benchmark():
+    """benchmarks/kernels/benchmark_glm_skinny_moe_routing.py as a module."""
     import importlib.util
     from pathlib import Path
-    from types import SimpleNamespace
 
     path = (
         Path(__file__).parents[3]
@@ -146,10 +143,54 @@ def test_moe_benchmark_routes_with_the_current_signature(tokens):
     assert spec is not None and spec.loader is not None
     benchmark = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(benchmark)
+    return benchmark
 
+
+@pytest.mark.parametrize("tokens", [5, 512])
+def test_moe_benchmark_routes_with_the_current_signature(tokens):
+    """The GLM skinny MoE micro-benchmark plans its routing through the same
+    group_routing as the expert layer, expert count included."""
+    from types import SimpleNamespace
+
+    benchmark = _moe_benchmark()
     ids = _random_routing(tokens, 8, 288, seed=7)
     split = object.__new__(benchmark.SplitLayer)
     split.layer = SimpleNamespace(topk_ids=ids, w1=torch.empty(288, 0))
     split.route()  # CPU ids: no native plan, the Triton kernel runs
     for value, reference in zip(split.routing, ROUTING.group_routing_reference(ids)):
         assert torch.equal(value, reference)
+
+
+@pytest.mark.parametrize("limit", [None, 10.0])
+def test_moe_benchmark_split_w13_gets_the_layer_swiglu_limit(monkeypatch, limit):
+    """The split phases of the micro-benchmark launch the fused W13+SiLU kernel
+    with the layer's SwiGLU limit, as _apply_grouped does, so the split output
+    stays byte-equal to the production path (check_split_equals_total)."""
+    from types import SimpleNamespace
+
+    benchmark = _moe_benchmark()
+    calls = []
+    monkeypatch.setattr(
+        torch.ops._C,
+        "skinny_moe_qpn_w13_silu_sm70",
+        lambda *args: calls.append(args),
+        raising=False,
+    )
+    harness = benchmark._Harness(
+        benchmark.QpnFragmentOrder.M8N8K4, None, (None, None), limit
+    )
+    split = object.__new__(benchmark.SplitLayer)
+    split.layer = SimpleNamespace(
+        x=None,
+        w1=None,
+        scales=SimpleNamespace(w1_scales_u8=None, g1_t=None),
+        harness=harness,
+    )
+    split.routing = (None, None, None)
+    split.fused_w13 = True
+    split.top_k = 8
+    split.inter = None
+    split.w1_splitk = 8
+    split.up()
+    assert len(calls) == 1
+    assert calls[0][-1] == harness._swiglu_limit() == (limit or 0.0)

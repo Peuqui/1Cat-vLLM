@@ -1002,6 +1002,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.impl("indexer_prefill_scores_sm75", torch::kCUDA,
            &indexer_prefill_scores_sm75);
 
+  // swiglu_limit: SwiGLU limit (gemm1_clamp_limit); <= 0 means none.
   ops.def(
       "skinny_moe_qpn_prefill_sm70(Tensor(a!) output, Tensor x, "
       "Tensor topk_ids, Tensor topk_weights, Tensor w1_codes, "
@@ -1013,7 +1014,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "Tensor(j!) ws_num_tiles, Tensor(k!) ws_act, "
       "Tensor(l!) ws_accum_f32, int scale_mode, "
       "Tensor? shared_out=None, Tensor? shared_gate_logits=None, "
-      "bool scale_0125=False) -> ()");
+      "bool scale_0125=False, float swiglu_limit=0.0) -> ()");
   ops.impl("skinny_moe_qpn_prefill_sm70", torch::kCUDA,
            &skinny_moe_qpn_prefill_sm70);
 

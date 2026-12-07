@@ -479,6 +479,7 @@ class SplitLayer:
                 ROWS,
                 self.w1_splitk,
                 layer.harness._w13_scale_mode,
+                layer.harness._swiglu_limit(),
             )
             return
         packed = layer.packed[0]
