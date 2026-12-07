@@ -357,13 +357,21 @@ void indexer_prefill_scores_sm75(torch::Tensor out, torch::Tensor q,
                                  torch::Tensor weights, torch::Tensor keys,
                                  torch::Tensor key_scales);
 
-void skinny_moe_qpn_sm70(torch::Tensor x, torch::Tensor qcodes,
-                         torch::Tensor qscales, torch::Tensor gscales,
-                         torch::Tensor perm, torch::Tensor gids,
-                         torch::Tensor goff, int64_t topk,
-                         torch::Tensor y_slots, bool x_slot_major,
-                         int64_t num_tokens, int64_t splitk, int64_t scale_mode,
-                         int64_t fragment_order);
+void csf32_expand_sm70(torch::Tensor out, torch::Tensor bases,
+                       torch::Tensor codes, torch::Tensor page_bases,
+                       torch::Tensor offsets, torch::Tensor exceptions,
+                       torch::Tensor exception_start, torch::Tensor entries,
+                       torch::Tensor gids, torch::Tensor goff, int64_t rows,
+                       int64_t groups, int64_t projections, int64_t group_rows,
+                       int64_t pairs_per_program, int64_t runs);
+
+void skinny_moe_qpn_sm70(
+    torch::Tensor x, torch::Tensor qcodes, torch::Tensor qscales,
+    torch::Tensor gscales, torch::Tensor perm, torch::Tensor gids,
+    torch::Tensor goff, int64_t topk, torch::Tensor y_slots, bool x_slot_major,
+    int64_t num_tokens, int64_t splitk, int64_t scale_mode,
+    int64_t fragment_order, std::optional<torch::Tensor> s5_base,
+    std::optional<torch::Tensor> s5_nib, std::optional<torch::Tensor> s5_hi);
 
 void skinny_moe_qpn_prefill_sm70(
     torch::Tensor output, torch::Tensor x, torch::Tensor topk_ids,

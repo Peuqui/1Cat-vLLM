@@ -4,6 +4,7 @@
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from torch import nn
@@ -22,6 +23,7 @@ from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
     grouped_splitk,
     nvfp4_skinny_scale_reason,
     qpn_prepack,
+    qpn_scale_entries,
     rebase_e8m0_for_fp16,
     skinny_w1_splitk,
     skinny_w2_splitk,
@@ -36,9 +38,15 @@ from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
     map_nvfp4_backend,
 )
 from vllm.model_executor.layers.fused_moe.sm70.reduction import weighted_reduce_rows
+from vllm.model_executor.layers.fused_moe.sm70.routing import group_routing_reference
+from vllm.model_executor.layers.quantization.utils.csf32_expand import (
+    CsfExpertScales,
+)
+from vllm.model_executor.layers.quantization.utils.csf32_scales import encode_csf32
 from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
     break_fp4_bytes,
 )
+from vllm.model_executor.layers.quantization.utils.s5_scales import S5Scales, encode_s5
 from vllm.platforms import current_platform
 
 
@@ -236,6 +244,7 @@ def test_vec4_w13_layout_is_packed_for_m8n8k4_only(monkeypatch, order):
     w13, s13, w2, s2, _, _ = _nvfp4_moe(generator, num_experts, 128, 64)
     experts = _experts_with_rasters(Nvfp4SkinnySm70Experts, s13.clone(), s2.clone())
     experts._fragment_order = order
+    experts._csf_planes = None
     layer = SimpleNamespace(
         w13_weight=SimpleNamespace(data=w13.clone()),
         w2_weight=SimpleNamespace(data=w2.clone()),
@@ -556,6 +565,134 @@ def test_moe_qpn_takes_one_column_tile_when_n_is_not_a_multiple_of_64(
     _check_moe_qpn_mxfp4(device, order, 96, cols, tokens, splitk)
 
 
+@pytest.mark.parametrize(
+    "counts", [[300, 1, 33], [520, 0, 70, 9], [32, 32, 32], [257, 3]], ids=str
+)
+def test_moe_qpn_multi_pass_groups_cover_every_row(device, order, counts):
+    # Prefill shapes (more than 8 rows per expert on average) take several passes
+    # per expert: groups of many 32-row passes, a last pass that is not full and
+    # experts without rows must all land in place.
+    generator = torch.Generator().manual_seed(2)
+    experts, rows, cols = len(counts), 128, 256
+    tokens = sum(counts)
+    codes = torch.randint(0, 256, (experts, rows, cols // 2), generator=generator).to(
+        torch.uint8
+    )
+    scales = (
+        torch.randint(0, 8, (experts, rows, cols // 32), generator=generator) + 112
+    ).to(torch.uint8)
+    hidden = torch.randn(tokens, cols, generator=generator).to(torch.float16)
+
+    reference = torch.empty(tokens, rows)
+    start = 0
+    for e, count in enumerate(counts):
+        values = break_fp4_bytes(codes[e], torch.float32)
+        weight = values * _pow2(scales[e]).repeat_interleave(32, dim=1).float()
+        reference[start : start + count] = hidden[start : start + count].float() @ (
+            weight.T
+        )
+        start += count
+
+    rebased = scales.clone()
+    global_scale = rebase_e8m0_for_fp16(rebased)
+    w = codes.to(device)
+    s = rebased.to(device)
+    for e in range(experts):
+        qc, qs = qpn_prepack(w[e], s[e], 32, order)
+        w[e].view(-1).copy_(qc)
+        s[e].view(-1).copy_(qs)
+
+    # Compact routing: only experts with rows get a group, the rest is padding.
+    gids = torch.zeros(tokens, dtype=torch.int32)
+    goff = torch.full((tokens + 1,), tokens, dtype=torch.int32)
+    group, start = 0, 0
+    for e, count in enumerate(counts):
+        if count:
+            gids[group], goff[group] = e, start
+            group, start = group + 1, start + count
+    out = torch.empty((tokens, rows), dtype=torch.float16, device=device)
+    torch.ops._C.skinny_moe_qpn_sm70(
+        hidden.to(device),
+        w,
+        s,
+        global_scale.to(device),
+        torch.arange(tokens, dtype=torch.int32, device=device),
+        gids.to(device),
+        goff.to(device),
+        1,
+        out,
+        False,
+        tokens,
+        grouped_splitk(cols, order),
+        1,
+        order,
+    )
+    torch.testing.assert_close(out.float().cpu(), reference, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("rows", [128, 96])
+@pytest.mark.parametrize(
+    "counts", [[1, 2, 1, 0], [5, 0, 0, 3], [300, 1, 33, 9], [32, 32, 32, 32]], ids=str
+)
+def test_moe_qpn_five_bit_scales_give_the_raster_result(device, order, counts, rows):
+    # Decode shapes read the five-bit planes in place (m16n8k8), every other launch
+    # first writes the raster from them: both must equal the run on the raster the
+    # planes were encoded from, bit for bit. N = 96 takes one column tile per CTA.
+    generator = torch.Generator().manual_seed(3)
+    experts, cols = len(counts), 256
+    tokens = sum(counts)
+    codes, scales = [], []
+    for _ in range(experts):
+        c, sc = _nvfp4_expert(generator, rows, cols)
+        codes.append(c)
+        scales.append(sc)
+    w = torch.stack(codes).to(device)
+    raster = torch.empty(
+        experts, rows // 32 * (cols // 16) * 32, dtype=torch.uint8, device=device
+    )
+    for e in range(experts):
+        qc, qs = qpn_prepack(w[e], scales[e].to(device), 16, order)
+        w[e].view(-1).copy_(qc)
+        raster[e].copy_(qs.reshape(-1))
+    planes = encode_s5(raster, cols // 16)
+    gscales = (torch.rand(experts, generator=generator) * 0.2 + 0.05).to(device)
+    hidden = torch.randn(tokens, cols, generator=generator).to(torch.float16)
+
+    gids = torch.zeros(tokens, dtype=torch.int32)
+    goff = torch.full((tokens + 1,), tokens, dtype=torch.int32)
+    group, start = 0, 0
+    for e, count in enumerate(counts):
+        if count:
+            gids[group], goff[group] = e, start
+            group, start = group + 1, start + count
+
+    def run(scale_raster, five_bit):
+        out = torch.empty((tokens, rows), dtype=torch.float16, device=device)
+        extra = (planes.base, planes.nib, planes.hi) if five_bit else ()
+        torch.ops._C.skinny_moe_qpn_sm70(
+            hidden.to(device),
+            w,
+            scale_raster,
+            gscales,
+            torch.arange(tokens, dtype=torch.int32, device=device),
+            gids.to(device),
+            goff.to(device),
+            1,
+            out,
+            False,
+            tokens,
+            grouped_splitk(cols, order),
+            0,
+            order,
+            *extra,
+        )
+        return out
+
+    expected = run(raster, False)
+    scratch = torch.zeros_like(raster)  # the op writes the routed experts' rows
+    assert torch.equal(run(scratch, True), expected)
+
+
 def _nvfp4_moe(generator, num_experts, hidden_size, intermediate):
     w13, s13, w2, s2 = [], [], [], []
     for _ in range(num_experts):
@@ -585,11 +722,17 @@ def _reference_moe(x, w13, s13, w2, s2, g1, g2, topk_weights, topk_ids):
 
 def _skinny_experts(device, order, w13, s13, w2, s2, g1, g2):
     experts = Nvfp4SkinnySm70Experts.__new__(Nvfp4SkinnySm70Experts)
-    experts.quant_config = SimpleNamespace(gemm1_clamp_limit=None)
+    experts.quant_config = SimpleNamespace(
+        gemm1_clamp_limit=None,
+        _w1=SimpleNamespace(scale=s13),
+        _w2=SimpleNamespace(scale=s2),
+    )
     experts._scale_mode = 0
     experts._fragment_order = order
     experts._w1_block_scales = s13
     experts._w2_block_scales = s2
+    experts._csf_planes = None
+    experts._s5 = None
     experts._scale_caches = _ScaleCaches(
         g1=g1.tolist(),
         g2=g2.tolist(),
@@ -757,17 +900,22 @@ _VOLTA_ONLY_MOE_OPS = (
 )
 
 
-def _record_moe_ops(monkeypatch) -> list[tuple]:
+def _record_moe_ops(
+    monkeypatch, five_bit_launches: list[bool] | None = None
+) -> list[tuple]:
     """Replace the grouped MoE operators by recorders of (name, splitk, order).
 
-    The reduction of the slot rows is a Triton kernel; on the CPU it runs as its
-    torch reference.
+    The routing and reduction kernels are Triton; on the CPU they run as their
+    torch references. ``five_bit_launches`` collects whether each grouped launch
+    got five-bit scale planes.
     """
     calls: list[tuple] = []
 
     def grouped(*args):
-        # (..., num_tokens, splitk, scale_mode, fragment_order)
-        calls.append(("skinny_moe_qpn_sm70", args[-3], args[-1]))
+        # (..., num_tokens, splitk, scale_mode, fragment_order, s5 base, nib, hi)
+        calls.append(("skinny_moe_qpn_sm70", args[-6], args[-4]))
+        if five_bit_launches is not None:
+            five_bit_launches.append(args[-3] is not None)
 
     def reduce_reference(expert_rows, topk_weights, output):
         tokens, top_k = topk_weights.shape
@@ -777,6 +925,7 @@ def _record_moe_ops(monkeypatch) -> list[tuple]:
             )
         )
 
+    monkeypatch.setattr(skinny_moe_module, "group_routing", group_routing_reference)
     monkeypatch.setattr(skinny_moe_module, "_mtp_weighted_reduce", reduce_reference)
     monkeypatch.setattr(torch.ops._C, "skinny_moe_qpn_sm70", grouped, raising=False)
     for name in _VOLTA_ONLY_MOE_OPS:
@@ -797,6 +946,9 @@ def _qwen4_shaped_experts(order, num_tokens):
     experts._scale_mode = 0
     experts._w13_scale_mode = 0
     experts._fragment_order = order
+    experts._csf_planes = None
+    experts._csf_scale_entries = None
+    experts._s5 = None
     experts._scale_caches = _ScaleCaches(
         g1=[1.0] * num_experts,
         g2=[1.0] * num_experts,
@@ -879,3 +1031,180 @@ def test_volta_prefill_operator_follows_the_fragment_order(monkeypatch, order):
     )
     experts, _ = _qwen4_shaped_experts(order, 1)
     assert experts._volta_prefill_available() == (order == QpnFragmentOrder.M8N8K4)
+
+
+def _placeholder_s5(num_experts: int) -> S5Scales:
+    """Five-bit planes of the right container, for tests that only route."""
+    return S5Scales(
+        groups=4,
+        base=torch.zeros(num_experts, 1, 32, dtype=torch.uint8),
+        nib=torch.zeros(num_experts, 1, 2, 32, dtype=torch.uint8),
+        hi=torch.zeros(num_experts, 1, 4, dtype=torch.int32),
+    )
+
+
+@pytest.mark.parametrize("num_tokens", [1, 6, 24, 40, 64])
+def test_five_bit_scales_never_reach_the_raster_reading_kernels(
+    monkeypatch, num_tokens
+):
+    # Main's fused w13+SiLU and its split-K 1, 2 and 4 kernels read the scale
+    # raster; a projection on five-bit planes has none. Hidden 2048 / intermediate
+    # 128 is where main's tuned table picks exactly those kernels.
+    five_bit: list[bool] = []
+    calls = _record_moe_ops(monkeypatch, five_bit)
+    experts, args = _qwen4_shaped_experts(QpnFragmentOrder.M8N8K4, num_tokens)
+    experts._s5 = (_placeholder_s5(4), _placeholder_s5(4))
+    experts.apply(**args)
+    assert [name for name, _, _ in calls] == ["skinny_moe_qpn_sm70"] * 2
+    assert all(splitk in (8, 10, 16) for _, splitk, _ in calls)
+    assert five_bit == [True, True]
+
+
+def test_the_raster_reading_kernels_stay_for_a_projection_without_planes(monkeypatch):
+    # w13 on planes, w2 on a raster: w2 keeps main's four-tile kernel, w13 is the
+    # grouped operator at a split-K the planes can be decoded at.
+    five_bit: list[bool] = []
+    calls = _record_moe_ops(monkeypatch, five_bit)
+    experts, args = _qwen4_shaped_experts(QpnFragmentOrder.M8N8K4, 6)
+    experts._s5 = (_placeholder_s5(4), None)
+    experts.apply(**args)
+    assert calls == [
+        ("skinny_moe_qpn_sm70", 8, QpnFragmentOrder.M8N8K4),
+        ("skinny_moe_qpn_sm70", 1, QpnFragmentOrder.M8N8K4),
+    ]
+    assert five_bit == [True, False]
+
+
+@pytest.mark.parametrize("scales", ["csf", "five_bit"])
+def test_unstored_scales_keep_the_volta_prefill_operator_away(monkeypatch, scales):
+    monkeypatch.setattr(
+        torch.ops._C, "skinny_moe_qpn_prefill_sm70", object(), raising=False
+    )
+    experts, _ = _qwen4_shaped_experts(QpnFragmentOrder.M8N8K4, 1)
+    assert experts.scale_raster_stored()
+    assert experts._volta_prefill_available()
+    if scales == "csf":
+        experts._csf_planes = (None, None)
+    else:
+        experts._s5 = (_placeholder_s5(4), None)
+    assert not experts.scale_raster_stored()
+    assert not experts._volta_prefill_available()
+
+
+def _csf_planes(scales: list[np.ndarray], rows, groups, projections, device):
+    parts = [encode_csf32(m) for m in scales]
+
+    def stack(name, dtype):
+        return torch.stack(
+            [torch.from_numpy(part[name].astype(dtype)) for part in parts]
+        ).to(device)
+
+    counts = [part["exceptions"].size for part in parts]
+    return CsfExpertScales(
+        rows=rows,
+        groups=groups,
+        projections=projections,
+        bases=stack("bases", np.uint8),
+        codes=stack("codes", np.uint8),
+        page_bases=stack("page_bases", np.int32),
+        offsets=stack("offsets", np.int32),
+        exceptions=torch.from_numpy(
+            np.concatenate([part["exceptions"] for part in parts]).astype(np.int32)
+        ).to(device),
+        exception_start=torch.tensor(
+            np.concatenate(([0], np.cumsum(counts)[:-1])),
+            dtype=torch.int64,
+            device=device,
+        ),
+    )
+
+
+def _spread_scales(rng, rows, groups, spread):
+    """fp8-e4m3 scale bytes whose rows span `spread` (and leave csf's 4-bit window)."""
+    low = 100 + rng.integers(0, 6, (rows, 1))
+    scale = low + rng.integers(0, spread + 1, (rows, groups))
+    scale[:, 0] = low[:, 0]
+    scale[:, 1] = low[:, 0] + spread
+    return scale.astype(np.uint8)
+
+
+@pytest.mark.parametrize("w2_spread", [26, 40], ids=["both_fit", "w2_too_wide"])
+@pytest.mark.parametrize("num_tokens", [1, 6, 40])
+def test_csf_experts_give_the_same_output_as_five_bit_planes(
+    device, order, w2_spread, num_tokens
+):
+    # A layer whose scale rows fit five bits is served from planes, the same layer
+    # kept on csf planes expands per call; a projection that does not fit stays on
+    # csf next to a packed one. All three must produce the same bytes.
+    rng = np.random.default_rng(5)
+    generator = torch.Generator().manual_seed(6)
+    experts, hidden, inter, top_k = 8, 256, 128, 3
+    w13 = torch.randint(0, 256, (experts, 2 * inter, hidden // 2), generator=generator)
+    w2 = torch.randint(0, 256, (experts, hidden, inter // 2), generator=generator)
+    w13, w2 = w13.to(torch.uint8).to(device), w2.to(torch.uint8).to(device)
+    for e in range(experts):
+        w13[e].view(-1).copy_(qpn_prepack(w13[e], None, 16, order)[0])
+        w2[e].view(-1).copy_(qpn_prepack(w2[e], None, 16, order)[0])
+    g1 = torch.rand(experts, generator=generator) * 1e-4 + 5e-5
+    g2 = torch.rand(experts, generator=generator) * 1e-4 + 5e-5
+    planes13 = _csf_planes(
+        [_spread_scales(rng, inter, hidden // 16, 26) for _ in range(experts * 2)],
+        inter,
+        hidden // 16,
+        2,
+        device,
+    )
+    planes2 = _csf_planes(
+        [_spread_scales(rng, hidden, inter // 16, w2_spread) for _ in range(experts)],
+        hidden,
+        inter // 16,
+        1,
+        device,
+    )
+    x = (torch.randn(num_tokens, hidden, generator=generator) * 0.1).half()
+    topk_ids = torch.stack(
+        [torch.randperm(experts, generator=generator)[:top_k] for _ in x]
+    )
+    topk_weights = torch.rand(num_tokens, top_k, generator=generator)
+
+    def serve(convert: bool):
+        rasters = (
+            torch.zeros(
+                experts, 2 * inter * (hidden // 16), dtype=torch.uint8, device=device
+            ),
+            torch.zeros(
+                experts, hidden * (inter // 16), dtype=torch.uint8, device=device
+            ),
+        )
+        served = _skinny_experts(device, order, w13, rasters[0], w2, rasters[1], g1, g2)
+        served._csf_planes = (planes13, planes2)
+        served._csf_scale_entries = qpn_scale_entries(order, device)
+        if convert:
+            served._s5 = served._csf_to_s5()
+        output = torch.empty(num_tokens, hidden, dtype=torch.float16, device=device)
+        served._apply_grouped(
+            output=output,
+            hidden_states=x.to(device),
+            w1=w13,
+            w2=w2,
+            topk_weights=topk_weights.to(device),
+            topk_ids=topk_ids.to(device),
+            activation=MoEActivation.SILU,
+            expert_map=None,
+            apply_router_weight_on_input=False,
+        )
+        return output, served
+
+    expected, _ = serve(convert=False)
+    assert torch.isfinite(expected).all()
+    got, served = serve(convert=True)
+    assert torch.equal(got, expected)
+    fits = w2_spread <= 31
+    assert (served._s5[0] is not None) and (served._s5[1] is not None) == fits
+    assert (served._csf_planes is None) == fits
+    # Packed projections let go of their raster, the others keep it.
+    assert served.scale_rasters_released() == (True, fits)
+    caches = served._scale_caches
+    assert caches.w1_scales_u8.numel() == 0
+    assert (caches.w2_scales_u8.numel() == 0) == fits
+    assert served.quant_config._w1.scale.numel() == 0
