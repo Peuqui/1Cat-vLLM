@@ -15,8 +15,10 @@ codes, MXFP4 one E8M0 scale per 32; the codes, their packing and the fragment
 order are the same, so both formats share the kernels.
 """
 
+import dataclasses
 from dataclasses import dataclass
 from enum import IntEnum
+from typing import overload
 
 import torch
 
@@ -29,11 +31,22 @@ from vllm.model_executor.layers.fused_moe.experts.nvfp4_emulation_moe import (
 )
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
 from vllm.model_executor.layers.fused_moe.sm70.reduction import _mtp_weighted_reduce
+from vllm.model_executor.layers.fused_moe.sm70.routing import group_routing
+from vllm.model_executor.layers.quantization.utils.csf32_expand import (
+    CsfExpertScales,
+    expand_csf32_experts,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp4Static,
     kNvfp4Dynamic,
     kNvfp4Static,
+)
+from vllm.model_executor.layers.quantization.utils.s5_scales import (
+    S5_MAX_SPREAD,
+    S5Scales,
+    encode_s5,
+    scale_spread,
 )
 from vllm.platforms import current_platform
 
@@ -200,12 +213,42 @@ def nvfp4_skinny_scale_reason(
     return None
 
 
+def qpn_scale_entries(order: QpnFragmentOrder, device: torch.device) -> torch.Tensor:
+    """Raster position of each tile row's scale byte, int32 [32].
+
+    The inverse of the scale column table of ``_fragment_tables``; the CSF
+    expansion writes compressed expert scales through it.
+    """
+    _, _, scale_col = _fragment_tables(order, device)
+    entries = torch.empty(32, dtype=torch.int32, device=device)
+    entries[scale_col] = torch.arange(32, dtype=torch.int32, device=device)
+    return entries
+
+
+@overload
+def qpn_prepack(
+    codes: torch.Tensor,
+    scales: None,
+    scale_group: int,
+    order: QpnFragmentOrder,
+) -> tuple[torch.Tensor, None]: ...
+
+
+@overload
 def qpn_prepack(
     codes: torch.Tensor,
     scales: torch.Tensor,
     scale_group: int,
     order: QpnFragmentOrder,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+
+def qpn_prepack(
+    codes: torch.Tensor,
+    scales: torch.Tensor | None,
+    scale_group: int,
+    order: QpnFragmentOrder,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Permute one weight matrix into the fragment order the QPN kernels read.
 
     Codes become [tile N/32][group K/16][lane 32] x 8 bytes, with the nibbles
@@ -216,7 +259,8 @@ def qpn_prepack(
 
     Args:
         codes: [N, K/2] uint8, two e2m1 codes per byte, low nibble first.
-        scales: [N, K/scale_group] uint8 scale bytes.
+        scales: [N, K/scale_group] uint8 scale bytes, or None to permute only
+            the codes (compressed scales are expanded into this order later).
         scale_group: codes per scale, 16 for NVFP4 (fp8-e4m3) and 32 for
             MXFP4 (E8M0). The code layout is the same for both: a 32-code
             MXFP4 block is two adjacent 16-code groups sharing one scale.
@@ -240,7 +284,11 @@ def qpn_prepack(
     cg = torch.arange(cgroups, device=dev)
     kidx = cg.view(cgroups, 1, 1) * 16 + code_k.view(1, 32, 16)
     qc = torch.empty(tiles, cgroups, 32, 8, dtype=torch.uint8, device=dev)
-    qs = torch.empty(tiles, groups, 32, dtype=torch.uint8, device=dev)
+    qs = (
+        None
+        if scales is None
+        else torch.empty(tiles, groups, 32, dtype=torch.uint8, device=dev)
+    )
     # Chunk the gather: the int64 index intermediates are 16x the payload,
     # so cap the transients at ~300 MB.
     chunk = max(1, 36864 // max(groups, cgroups))
@@ -254,13 +302,14 @@ def qpn_prepack(
             kidx.view(1, cgroups, 32, 16).expand(tt, cgroups, 32, 16),
         ]
         qc[t0:t1] = nb[..., 0::2] | (nb[..., 1::2] << 4)
-        scol = tile_col.view(tt, 1) + scale_col.view(1, 32)
-        qs[t0:t1] = scales[
-            scol.view(tt, 1, 32).expand(tt, groups, 32),
-            g.view(1, groups, 1).expand(tt, groups, 32),
-        ]
+        if qs is not None and scales is not None:
+            scol = tile_col.view(tt, 1) + scale_col.view(1, 32)
+            qs[t0:t1] = scales[
+                scol.view(tt, 1, 32).expand(tt, groups, 32),
+                g.view(1, groups, 1).expand(tt, groups, 32),
+            ]
     del nib
-    return qc.view(-1).contiguous(), qs.view(-1).contiguous()
+    return qc.view(-1).contiguous(), None if qs is None else qs.view(-1).contiguous()
 
 
 def _expert_gemm(
@@ -419,9 +468,21 @@ class _ScaleCaches:
 
 
 def skinny_w1_splitk(
-    num_tokens: int, hidden_dim: int, order: QpnFragmentOrder, scale_mode: int = 0
+    num_tokens: int,
+    hidden_dim: int,
+    order: QpnFragmentOrder,
+    scale_mode: int = 0,
+    *,
+    raster: bool = True,
 ) -> int:
-    if order == QpnFragmentOrder.M8N8K4 and hidden_dim == 2048:
+    """Split-K of the w13 projection.
+
+    ``raster=False`` is a projection whose scales are not stored in the raster: five-bit
+    planes have none for the split-K 1, 2 and 4 kernels to read, and csf takes the same
+    kernels so a layer gives the same bytes whichever way its scales are stored. The
+    shape-driven choice (8, 10, 16 on Volta) replaces the tuned table.
+    """
+    if raster and order == QpnFragmentOrder.M8N8K4 and hidden_dim == 2048:
         # Empirically tuned on SM70 (V100) for Qwen4-35B-A3B (E=256, K=2048,
         # N_half=128, topk=8) across DFlash2-7 decode widths M=8,16,24,32,48,64.
         if scale_mode == 2:
@@ -440,8 +501,15 @@ def skinny_w1_splitk(
     return grouped_splitk(hidden_dim, order)
 
 
-def skinny_w2_splitk(num_tokens: int, inter_dim: int, order: QpnFragmentOrder) -> int:
-    if order == QpnFragmentOrder.M8N8K4 and inter_dim == 128:
+def skinny_w2_splitk(
+    num_tokens: int,
+    inter_dim: int,
+    order: QpnFragmentOrder,
+    *,
+    raster: bool = True,
+) -> int:
+    """Split-K of the w2 projection; ``raster=False`` as in `skinny_w1_splitk`."""
+    if raster and order == QpnFragmentOrder.M8N8K4 and inter_dim == 128:
         # Split 1 is the m8n8k4 four-tile kernel (skinny_nvfp4_moe_qpn_w2_nt4).
         return 1
     return grouped_splitk(inter_dim, order)
@@ -479,6 +547,23 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         self.quantization_emulation = False
         # Built on first apply (weights live on the GPU then).
         self._scale_caches: _ScaleCaches | None = None
+        # csf_32x2_v1 planes (w13, w2): the block scales above are then shared
+        # rasters that each grouped call fills for its routed experts.
+        self._csf_planes: (
+            tuple[CsfExpertScales | None, CsfExpertScales | None] | None
+        ) = None
+        self._csf_scale_entries: torch.Tensor | None = None
+        # The same scales as five-bit planes (s5_scales.py), which the kernels
+        # read in place; a projection whose rows span more than five bits carry
+        # keeps its csf planes (above) and is expanded to the raster per call.
+        self._s5: tuple[S5Scales | None, S5Scales | None] | None = None
+
+    def attach_csf_scales(self, w13: CsfExpertScales, w2: CsfExpertScales) -> None:
+        """Serve compressed expert scales; call before process_weights_after_loading."""
+        self._csf_planes = (w13, w2)
+        self._csf_scale_entries = qpn_scale_entries(
+            self._fragment_order, w13.bases.device
+        )
 
     @property
     def quant_dtype(self) -> torch.dtype | str | None:
@@ -568,6 +653,22 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
                     f"(N % 32, K % 64); got {name} N={w.size(1)} "
                     f"K={w.size(2) * 2}"
                 )
+        if self._csf_planes is not None:
+            # The shared rasters take the expanded scales in this card's order.
+            for e in range(w13.size(0)):
+                w13[e].view(-1).copy_(
+                    qpn_prepack(w13[e], None, 16, self._fragment_order)[0]
+                )
+                w2[e].view(-1).copy_(
+                    qpn_prepack(w2[e], None, 16, self._fragment_order)[0]
+                )
+            self._s5 = self._csf_to_s5()
+            logger.info_once(
+                "Skinny MoE: expert codes re-permuted to QPN fragment order; "
+                "csf_32x2_v1 scales re-encoded as five-bit planes (%d experts)",
+                w13.size(0),
+            )
+            return
         s13, s2, sg = self._scale_rasters(layer)
         order = self._fragment_order
         # The vec4 w13 layout pairs gate and up tiles for the w13+SiLU and
@@ -617,6 +718,78 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             sg,
             use_w13_vec4,
         )
+
+    def _csf_to_s5(
+        self,
+    ) -> tuple[S5Scales | None, S5Scales | None]:
+        """Re-encode the csf planes as five-bit planes where the rows fit.
+
+        Each projection set is expanded for all experts into its shared raster
+        (the expansion kernel the csf planes always went through) and measured;
+        a set whose rows span at most `S5_MAX_SPREAD` is packed and its csf
+        planes are dropped, any other keeps them.
+        """
+        assert self._csf_planes is not None and self._csf_scale_entries is not None
+        scales = self._get_scale_caches()
+        converted: list[S5Scales | None] = []
+        kept: list[CsfExpertScales | None] = []
+        spreads: list[int] = []
+        for planes, raster in zip(
+            self._csf_planes, (scales.w1_scales_u8, scales.w2_scales_u8)
+        ):
+            assert planes is not None
+            experts = raster.shape[0]
+            routed = torch.arange(experts, dtype=torch.int32, device=raster.device)
+            expand_csf32_experts(
+                raster.view(experts, -1),
+                planes,
+                routed,
+                torch.arange(experts + 1, dtype=torch.int32, device=raster.device),
+                self._csf_scale_entries,
+            )
+            spread = scale_spread(raster.view(experts, -1), planes.groups)
+            spreads.append(spread)
+            fits = spread <= S5_MAX_SPREAD
+            converted.append(
+                encode_s5(raster.view(experts, -1), planes.groups) if fits else None
+            )
+            kept.append(None if fits else planes)
+        if all(plane is None for plane in kept):
+            self._csf_planes = None
+            self._csf_scale_entries = None
+        else:
+            self._csf_planes = (kept[0], kept[1])
+        if any(plane is not None for plane in kept):
+            logger.info(
+                "Skinny MoE: csf scales stay compressed where five bits do not "
+                "carry them (row spans %d / %d, limit %d)",
+                spreads[0],
+                spreads[1],
+                S5_MAX_SPREAD,
+            )
+        self._release_rasters((converted[0], converted[1]))
+        return converted[0], converted[1]
+
+    def _release_rasters(self, packed: tuple[S5Scales | None, S5Scales | None]) -> None:
+        """Let go of the shared raster of every projection now served from five-bit
+        planes (the kernels read the planes and ignore the raster argument); the
+        last layer of a card to do so frees the raster."""
+        caches = self._get_scale_caches()
+        placeholder = caches.w1_scales_u8.new_empty(0)
+        if packed[0] is not None:
+            self._w1_block_scales = placeholder
+            self.quant_config._w1.scale = placeholder
+            caches = dataclasses.replace(caches, w1_scales_u8=placeholder)
+        if packed[1] is not None:
+            self._w2_block_scales = placeholder
+            self.quant_config._w2.scale = placeholder
+            caches = dataclasses.replace(caches, w2_scales_u8=placeholder)
+        self._scale_caches = caches
+
+    def scale_rasters_released(self) -> tuple[bool, bool]:
+        """Which projections no longer need a raster (served from five-bit planes)."""
+        s5 = self._s5 if self._s5 is not None else (None, None)
+        return s5[0] is not None, s5[1] is not None
 
     def _scale_rasters(
         self, layer: torch.nn.Module
@@ -795,12 +968,25 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
                 apply_router_weight_on_input,
             )
 
+    def scale_raster_stored(self) -> bool:
+        """Whether the shared scale raster holds every expert's scales as stored.
+
+        Compressed (csf) scales reach the raster only for the experts the grouped
+        operator routes to, and five-bit scales never do: the kernels that read
+        the raster directly (the Volta prefill operator, the Qwen4 fused decode)
+        must stay away from both.
+        """
+        return self._csf_planes is None and self._s5 is None
+
     def _volta_prefill_available(self) -> bool:
         # The prefill operator reads the m8n8k4 fragment order only; weights
         # packed for another card's MMA (m16n8k8 on SM75) go through the
-        # grouped operator, which takes the order as an argument.
-        return self._fragment_order == QpnFragmentOrder.M8N8K4 and hasattr(
-            torch.ops._C, "skinny_moe_qpn_prefill_sm70"
+        # grouped operator, which takes the order as an argument. It also reads
+        # the scale raster of every expert as stored (`scale_raster_stored`).
+        return (
+            self._fragment_order == QpnFragmentOrder.M8N8K4
+            and self.scale_raster_stored()
+            and hasattr(torch.ops._C, "skinny_moe_qpn_prefill_sm70")
         )
 
     def maybe_apply_prefill_with_shared(
@@ -1151,11 +1337,8 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         num_tokens, top_k = topk_ids.shape
         inter_dim = self.adjust_N_for_activation(w1.size(1), activation)
         device = hidden_states.device
-        # Compact device-side routing (all fixed shapes, CUDA-graph safe):
-        # slots sorted by expert; consecutive equal experts form a group.
-        # gids[g] = group's expert, goff[g]..goff[g+1] = its slot range;
-        # unused group slots stay empty (goff = S); the kernel launches
-        # min(S, experts) group rows and skips the empty ones.
+        # Compact device-side routing (all fixed shapes, CUDA-graph safe): the
+        # kernel launches min(S, experts) group rows and skips the empty ones.
         num_slots = topk_ids.numel()
         from vllm import _custom_ops as ops
 
@@ -1163,32 +1346,39 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         if planned is not None:
             perm, gids32, goff32 = planned
         else:
-            flat = topk_ids.reshape(-1).to(torch.int64)
-            perm = torch.argsort(flat, stable=True).to(torch.int32)
-            sorted_e = flat[perm.long()]
-            new_group = torch.ones(num_slots, dtype=torch.bool, device=device)
-            new_group[1:] = sorted_e[1:] != sorted_e[:-1]
-            gidx = torch.cumsum(new_group, 0) - 1
-            goff = torch.full(
-                (num_slots + 1,), num_slots, dtype=torch.int64, device=device
-            )
-            goff.scatter_reduce_(
-                0,
-                gidx,
-                torch.arange(num_slots, dtype=torch.int64, device=device),
-                reduce="amin",
-            )
-            gids = torch.zeros(num_slots, dtype=torch.int64, device=device)
-            gids.scatter_(0, gidx, sorted_e)
-            gids32, goff32 = gids.to(torch.int32), goff.to(torch.int32)
+            perm, gids32, goff32 = group_routing(topk_ids)
+        s5_w13, s5_w2 = self._s5 if self._s5 is not None else (None, None)
+        if self._csf_planes is not None:
+            # Projections without five-bit planes: csf expanded to the raster here.
+            assert self._csf_scale_entries is not None
+            for planes, raster, five_bit, projection in (
+                (self._csf_planes[0], scales.w1_scales_u8, s5_w13, w1),
+                (self._csf_planes[1], scales.w2_scales_u8, s5_w2, w2),
+            ):
+                if five_bit is None and planes is not None:
+                    expand_csf32_experts(
+                        raster.view(projection.size(0), -1),
+                        planes,
+                        gids32,
+                        goff32,
+                        self._csf_scale_entries,
+                    )
         inter = torch.empty(
             (num_slots, inter_dim), dtype=hidden_states.dtype, device=device
         )
+        # Main's raster kernels (fused w13+SiLU, split-K 1, 2 and 4) round differently
+        # from the grouped operator. Five-bit planes have no raster for them; csf, whose
+        # raster holds only the routed experts, keeps away from them as well, so a layer
+        # gives the same bytes whichever way its scales are stored.
+        csf13, csf2 = self._csf_planes or (None, None)
+        w13_raster = s5_w13 is None and csf13 is None
+        w2_raster = s5_w2 is None and csf2 is None
         w1_splitk = skinny_w1_splitk(
             num_tokens,
             hidden_states.size(1),
             self._fragment_order,
             self._scale_mode,
+            raster=w13_raster,
         )
         if (
             self._fragment_order == QpnFragmentOrder.M8N8K4
@@ -1197,6 +1387,7 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             and inter_dim % 32 == 0
             and w1.size(1) == inter_dim * 2
             and w1_splitk in (4, 8, 10, 16)
+            and w13_raster
             and hasattr(torch.ops._C, "skinny_moe_qpn_w13_silu_sm70")
         ):
             torch.ops._C.skinny_moe_qpn_w13_silu_sm70(
@@ -1232,10 +1423,15 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
                 w1_splitk,
                 self._scale_mode,
                 self._fragment_order,
+                None if s5_w13 is None else s5_w13.base,
+                None if s5_w13 is None else s5_w13.nib,
+                None if s5_w13 is None else s5_w13.hi,
             )
             self.activation(activation, inter, y13)
         y2 = torch.empty((num_slots, w2.size(1)), dtype=inter.dtype, device=device)
-        w2_splitk = skinny_w2_splitk(num_tokens, inter_dim, self._fragment_order)
+        w2_splitk = skinny_w2_splitk(
+            num_tokens, inter_dim, self._fragment_order, raster=w2_raster
+        )
         torch.ops._C.skinny_moe_qpn_sm70(
             inter,
             w2,
@@ -1251,6 +1447,9 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             w2_splitk,
             self._scale_mode,
             self._fragment_order,
+            None if s5_w2 is None else s5_w2.base,
+            None if s5_w2 is None else s5_w2.nib,
+            None if s5_w2 is None else s5_w2.hi,
         )
         y2_3d = y2.view(num_tokens, top_k, -1)
         # One pass over the slot rows straight into the output (the reduction
