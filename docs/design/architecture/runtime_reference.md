@@ -94,8 +94,8 @@ identify initialization/hash code; they do not evaluate its semantics.
 | `vllm.config.turboquant_runtime.TurboQuantDiagnostics` | observability_config.runtime_trace.turboquant | compile_ignored_aliases: [vllm/config/turboquant_runtime.py](../../../vllm/config/turboquant_runtime.py#L106); resolve: [vllm/config/execution_policy_base.py](../../../vllm/config/execution_policy_base.py#L29); compute_hash: [vllm/config/execution_policy_base.py](../../../vllm/config/execution_policy_base.py#L37) | [vllm/config/turboquant_runtime.py](../../../vllm/config/turboquant_runtime.py#L72) |
 | `vllm.config.turboquant_runtime.TurboQuantRuntimePolicy` | attention_config.flash_v100.turboquant | resolve: [vllm/config/turboquant_runtime.py](../../../vllm/config/turboquant_runtime.py#L66); compute_hash: [vllm/config/execution_policy_base.py](../../../vllm/config/execution_policy_base.py#L37) | [vllm/config/turboquant_runtime.py](../../../vllm/config/turboquant_runtime.py#L44) |
 | `vllm.config.utils.SupportsHash` | additional_config | compute_hash: [vllm/config/utils.py](../../../vllm/config/utils.py#L207) | [vllm/config/utils.py](../../../vllm/config/utils.py#L206) |
-| `vllm.config.vllm.OptimizationLevel` | optimization_level |  | [vllm/config/vllm.py](../../../vllm/config/vllm.py#L126) |
-| `vllm.config.vllm.VllmConfig` | (root) | compute_hash: [vllm/config/vllm.py](../../../vllm/config/vllm.py#L557); __post_init__: [vllm/config/vllm.py](../../../vllm/config/vllm.py#L1163) | [vllm/config/vllm.py](../../../vllm/config/vllm.py#L441) |
+| `vllm.config.vllm.OptimizationLevel` | optimization_level |  | [vllm/config/vllm.py](../../../vllm/config/vllm.py#L125) |
+| `vllm.config.vllm.VllmConfig` | (root) | compute_hash: [vllm/config/vllm.py](../../../vllm/config/vllm.py#L556); __post_init__: [vllm/config/vllm.py](../../../vllm/config/vllm.py#L1162) | [vllm/config/vllm.py](../../../vllm/config/vllm.py#L440) |
 | `vllm.config.weight_transfer.WeightTransferConfig` | weight_transfer_config |  | [vllm/config/weight_transfer.py](../../../vllm/config/weight_transfer.py#L9) |
 
 ## KV codecs
