@@ -1130,7 +1130,6 @@ __global__ void __launch_bounds__(
                   }
                   float gf = __half2float(__float2half_rn(vg));
                   float uf = __half2float(__float2half_rn(vu));
-                  apply_swiglu_limit(gf, uf, swiglu_limit);
                   inter_slots[(size_t)out_slot * N_half +
                               (size_t)blockIdx.x * 32 + lane] =
                       __float2half_rn(__fdividef(gf, 1.0f + __expf(-gf)) * uf);
@@ -1386,7 +1385,6 @@ __global__ void __launch_bounds__(
           }
           float gf = __half2float(__float2half_rn(vg));
           float uf = __half2float(__float2half_rn(vu));
-          apply_swiglu_limit(gf, uf, swiglu_limit);
           inter_slots[(size_t)out_slot * N_half + (size_t)blockIdx.x * 32 +
                       lane] =
               __float2half_rn(__fdividef(gf, 1.0f + __expf(-gf)) * uf);
@@ -1427,7 +1425,6 @@ __global__ void __launch_bounds__(
             }
             float gf = __half2float(__float2half_rn(vg));
             float uf = __half2float(__float2half_rn(vu));
-            apply_swiglu_limit(gf, uf, swiglu_limit);
             inter_slots[(size_t)out_slot * N_half + (size_t)blockIdx.x * 32 +
                         lane] =
                 __float2half_rn(__fdividef(gf, 1.0f + __expf(-gf)) * uf);
@@ -1567,7 +1564,6 @@ __global__ void __launch_bounds__(
                 }
                 float gf = __half2float(__float2half_rn(vg));
                 float uf = __half2float(__float2half_rn(vu));
-                apply_swiglu_limit(gf, uf, swiglu_limit);
                 inter_slots[(size_t)out_slot * N_half +
                             (size_t)blockIdx.x * 32 + lane] =
                     __float2half_rn(__fdividef(gf, 1.0f + __expf(-gf)) * uf);
