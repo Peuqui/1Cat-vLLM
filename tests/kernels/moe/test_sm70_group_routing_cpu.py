@@ -128,3 +128,28 @@ def test_routings_beyond_one_warp_run_a_kernel(tokens, monkeypatch):
     got = ROUTING.group_routing(ids, 288)
     for value, reference in zip(got, expected):
         assert torch.equal(value, reference)
+
+
+@pytest.mark.parametrize("tokens", [5, 512])
+def test_moe_benchmark_routes_with_the_current_signature(tokens):
+    """The GLM skinny MoE micro-benchmark plans its routing through the same
+    group_routing as the expert layer, expert count included."""
+    import importlib.util
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    path = (
+        Path(__file__).parents[3]
+        / "benchmarks/kernels/benchmark_glm_skinny_moe_routing.py"
+    )
+    spec = importlib.util.spec_from_file_location("benchmark_glm_routing", path)
+    assert spec is not None and spec.loader is not None
+    benchmark = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(benchmark)
+
+    ids = _random_routing(tokens, 8, 288, seed=7)
+    split = object.__new__(benchmark.SplitLayer)
+    split.layer = SimpleNamespace(topk_ids=ids, w1=torch.empty(288, 0))
+    split.route()  # CPU ids: no native plan, the Triton kernel runs
+    for value, reference in zip(split.routing, ROUTING.group_routing_reference(ids)):
+        assert torch.equal(value, reference)
