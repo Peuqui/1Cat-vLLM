@@ -97,6 +97,7 @@ from vllm.v1.worker.gpu.attn_utils import (
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.buffer_utils import (
     async_copy_to_gpu,
+    async_copy_to_gpu_packed,
     set_default_max_concurrency,
 )
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
@@ -2425,17 +2426,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     ]
         else:
             self.input_buffers.invalidate_packed_meta_cache()
-            idx_mapping = async_copy_to_gpu(idx_mapping_np, device=self.device)
             if not has_draft_tokens:
-                cu_num_logits = torch.arange(
-                    num_reqs + 1, device=self.device, dtype=torch.int32
+                # All per-request index arrays are host-known: one copy for all.
+                idx_mapping, cu_num_logits, expanded_local_pos = (
+                    async_copy_to_gpu_packed(
+                        [
+                            idx_mapping_np,
+                            cu_num_logits_np,
+                            np.zeros(num_reqs, dtype=np.int32),
+                        ],
+                        self.device,
+                    )
                 )
                 expanded_idx_mapping = idx_mapping
-                expanded_local_pos = torch.zeros(
-                    num_reqs, dtype=torch.int32, device=self.device
-                )
             else:
-                cu_num_logits = async_copy_to_gpu(cu_num_logits_np, device=self.device)
+                idx_mapping, cu_num_logits = async_copy_to_gpu_packed(
+                    [idx_mapping_np, cu_num_logits_np], self.device
+                )
                 max_expand_len = self.num_speculative_steps + 1
                 expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(
                     idx_mapping, total_num_logits, cu_num_logits, max_expand_len
