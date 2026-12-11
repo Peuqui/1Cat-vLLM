@@ -217,14 +217,13 @@ class SingleTypeKVCacheManager(ABC):
         new_computed_blocks: Sequence[KVCacheBlock],
         num_local_computed_tokens: int,
         num_external_computed_tokens: int,
-    ) -> None:
+    ) -> int:
         """
-        Add the new computed blocks to the request. This involves three steps:
+        Add the new computed blocks to the request without taking a block from
+        the pool. This involves two steps:
         1. Touch the computed blocks to make sure they won't be evicted.
         1.5. (Optional) For sliding window, skip blocks are padded with null blocks.
         2. Add the remaining computed blocks.
-        3. (Optional) For KV connectors, allocate new blocks for external computed
-            tokens (if any).
 
         Args:
             request_id: The request ID.
@@ -232,13 +231,17 @@ class SingleTypeKVCacheManager(ABC):
                 prefix cache.
             num_local_computed_tokens: The number of local computed tokens.
             num_external_computed_tokens: The number of external computed tokens.
+
+        Returns:
+            The number of new blocks the external computed tokens need (KV
+            connectors), for `allocate_external_computed_blocks`.
         """
 
         if request_id in self.num_cached_block:
             # Fast-path: a running request won't have any new prefix-cache hits.
             # It should not have any new computed blocks.
             assert len(new_computed_blocks) == 0
-            return
+            return 0
 
         # A new request.
         req_blocks = self.req_to_blocks[request_id]
@@ -275,23 +278,37 @@ class SingleTypeKVCacheManager(ABC):
         # have a block_hash set.
         self.num_cached_block[request_id] = len(req_blocks)
 
-        if num_external_computed_tokens > 0:
-            # Allocate new blocks for external computed tokens.
-            allocated_blocks = self.block_pool.get_new_blocks(
-                cdiv(num_total_computed_tokens, self.block_size) - len(req_blocks),
-                self.kv_cache_group_id,
-            )
-            req_blocks.extend(allocated_blocks)
-            if type(self.kv_cache_spec) in (
-                FullAttentionSpec,
-                TQFullAttentionSpec,
-                MLAAttentionSpec,
-            ) or (
-                isinstance(self.kv_cache_spec, MambaSpec)
-                and self.kv_cache_spec.mamba_type
-                in (MambaAttentionBackendEnum.SHORT_CONV, "short_conv")
-            ):
-                self.new_block_ids.extend(b.block_id for b in allocated_blocks)
+        if num_external_computed_tokens == 0:
+            return 0
+        return cdiv(num_total_computed_tokens, self.block_size) - len(req_blocks)
+
+    def allocate_external_computed_blocks(
+        self, request_id: str, num_blocks: int
+    ) -> None:
+        """Allocate the blocks for external computed tokens (KV connectors).
+
+        Args:
+            request_id: The request ID.
+            num_blocks: The count `allocate_new_computed_blocks` returned.
+        """
+        self._append_new_blocks(request_id, num_blocks)
+
+    def _append_new_blocks(
+        self, request_id: str, num_blocks: int
+    ) -> list[KVCacheBlock]:
+        new_blocks = self.block_pool.get_new_blocks(num_blocks, self.kv_cache_group_id)
+        self.req_to_blocks[request_id].extend(new_blocks)
+        if type(self.kv_cache_spec) in (
+            FullAttentionSpec,
+            TQFullAttentionSpec,
+            MLAAttentionSpec,
+        ) or (
+            isinstance(self.kv_cache_spec, MambaSpec)
+            and self.kv_cache_spec.mamba_type
+            in (MambaAttentionBackendEnum.SHORT_CONV, "short_conv")
+        ):
+            self.new_block_ids.extend(b.block_id for b in new_blocks)
+        return new_blocks
 
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int
@@ -310,27 +327,11 @@ class SingleTypeKVCacheManager(ABC):
         Returns:
             The new allocated blocks.
         """
-        req_blocks = self.req_to_blocks[request_id]
         num_required_blocks = cdiv(num_tokens, self.block_size)
-        num_new_blocks = num_required_blocks - len(req_blocks)
+        num_new_blocks = num_required_blocks - len(self.req_to_blocks[request_id])
         if num_new_blocks <= 0:
             return []
-        else:
-            new_blocks = self.block_pool.get_new_blocks(
-                num_new_blocks, self.kv_cache_group_id
-            )
-            req_blocks.extend(new_blocks)
-            if type(self.kv_cache_spec) in (
-                FullAttentionSpec,
-                TQFullAttentionSpec,
-                MLAAttentionSpec,
-            ) or (
-                isinstance(self.kv_cache_spec, MambaSpec)
-                and self.kv_cache_spec.mamba_type
-                in (MambaAttentionBackendEnum.SHORT_CONV, "short_conv")
-            ):
-                self.new_block_ids.extend(b.block_id for b in new_blocks)
-            return new_blocks
+        return self._append_new_blocks(request_id, num_new_blocks)
 
     def take_new_block_ids(self) -> list[int]:
         """Drain and return block IDs allocated since the last call."""
@@ -767,13 +768,13 @@ class CircularBufferManager(FullAttentionManager):
         new_computed_blocks: Sequence[KVCacheBlock],
         num_local_computed_tokens: int,
         num_external_computed_tokens: int,
-    ) -> None:
+    ) -> int:
         del num_local_computed_tokens, num_external_computed_tokens
         if new_computed_blocks:
             self.block_pool.touch(new_computed_blocks)
             self.req_to_blocks[request_id].extend(new_computed_blocks)
-            return
-        self._claim_ring_block(request_id)
+        # Without a hit, allocate_new_blocks claims the ring block.
+        return 0
 
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int
@@ -1138,11 +1139,12 @@ class KpoolTailManager(FullAttentionManager):
         new_computed_blocks: Sequence[KVCacheBlock],
         num_local_computed_tokens: int,
         num_external_computed_tokens: int,
-    ) -> None:
+    ) -> int:
+        del num_local_computed_tokens, num_external_computed_tokens
         if new_computed_blocks:
             raise ValueError("KPool tail blocks cannot be prefix-cache hits.")
-        if num_local_computed_tokens or num_external_computed_tokens:
-            self._allocate_tail_block(request_id)
+        # allocate_new_blocks claims the tail block.
+        return 0
 
 
 class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
@@ -1460,10 +1462,9 @@ class MambaManager(SingleTypeKVCacheManager):
             num_required_blocks = (
                 cdiv(num_tokens, self.block_size) + self.num_speculative_blocks
             )
+            req_blocks = self.req_to_blocks[request_id]
             num_new_blocks = (
-                num_required_blocks
-                - len(new_computed_blocks)
-                - len(self.req_to_blocks[request_id])
+                num_required_blocks - len(new_computed_blocks) - len(req_blocks)
             )
             if num_new_blocks > 0:
                 if request_id in self._allocated_block_reqs:
@@ -1474,11 +1475,21 @@ class MambaManager(SingleTypeKVCacheManager):
                     # First prefill. Allocate 1 block for running state and the
                     # speculative blocks.
                     num_new_blocks = 1 + self.num_speculative_blocks
+            # External tokens (KV connectors) of a new request bring their own
+            # state block (allocate_new_computed_blocks) on top of the above.
+            num_external_state_blocks = int(
+                not req_blocks
+                and total_computed_tokens > len(new_computed_blocks) * self.block_size
+            )
 
             num_evictable_computed_blocks = self._get_num_evictable_blocks(
                 new_computed_blocks
             )
-            return max(0, num_new_blocks) + num_evictable_computed_blocks
+            return (
+                max(0, num_new_blocks)
+                + num_external_state_blocks
+                + num_evictable_computed_blocks
+            )
 
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int
@@ -1706,10 +1717,11 @@ class CrossAttentionManager(SingleTypeKVCacheManager):
         new_computed_blocks: Sequence[KVCacheBlock],
         num_local_computed_tokens: int,
         num_external_computed_tokens: int,
-    ) -> None:
+    ) -> int:
         # We do not cache blocks for cross-attention to be shared between
         # requests, so  `new_computed_blocks` should always be empty.
         assert len(new_computed_blocks) == 0
+        return 0
 
     def cache_blocks(
         self,
