@@ -971,8 +971,18 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "skinny_moe_qpn_sm70(Tensor x, Tensor qcodes, Tensor qscales, "
       "Tensor gscales, Tensor perm, Tensor gids, Tensor goff, int topk, "
       "Tensor(a!) y_slots, bool x_slot_major, int num_tokens, int splitk, "
-      "int scale_mode, int fragment_order) -> ()");
+      "int scale_mode, int fragment_order, Tensor? s5_base=None, "
+      "Tensor? s5_nib=None, Tensor? s5_hi=None) -> ()");
   ops.impl("skinny_moe_qpn_sm70", torch::kCUDA, &skinny_moe_qpn_sm70);
+
+  // csf_32x2_v1 expert scales -> skinny QPN scale raster.
+  ops.def(
+      "csf32_expand_sm70(Tensor(a!) out, Tensor bases, Tensor codes, "
+      "Tensor page_bases, Tensor offsets, Tensor exceptions, "
+      "Tensor exception_start, Tensor entries, Tensor gids, Tensor goff, "
+      "int rows, int groups, int projections, int group_rows, "
+      "int pairs_per_program, int runs) -> ()");
+  ops.impl("csf32_expand_sm70", torch::kCUDA, &csf32_expand_sm70);
 
   // Causal prefill attention, head dim 256, over a paged fp16 KV cache on
   // Turing's m16n8k8 tensor cores (SM75 and later).
