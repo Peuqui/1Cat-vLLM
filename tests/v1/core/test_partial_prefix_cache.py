@@ -1738,3 +1738,89 @@ def test_sm70_vision_default_unlimited_images_and_vit_sdpa_order():
     assert mm.get_limit_per_prompt("image") == UNLIMITED_MM_ITEMS_PER_PROMPT
     backends = CudaPlatform.get_supported_vit_attn_backends()
     assert AttentionBackendEnum.TORCH_SDPA in backends
+
+
+def test_releasing_an_entry_recounts_the_hit_block_it_was_the_last_to_hold():
+    # The entry at 384 pins the first full block, and nothing else holds it. A
+    # later request hits that block through its plain prefix hit (512 tokens).
+    # The demand is counted with the block held; releasing the entry for room
+    # frees it, and touching the hit takes it out of the free queue again.
+    import torch
+
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheConfig,
+        KVCacheGroupSpec,
+        MambaSpec,
+    )
+
+    block_size = 256
+    config = KVCacheConfig(
+        32,
+        [],
+        [
+            KVCacheGroupSpec(
+                ["qsa"],
+                FullAttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=4,
+                    dtype=torch.float16,
+                ),
+            ),
+            KVCacheGroupSpec(
+                ["gdn"],
+                MambaSpec(
+                    block_size=block_size,
+                    shapes=((4,),),
+                    dtypes=(torch.float16,),
+                    mamba_cache_mode="align",
+                ),
+            ),
+        ],
+    )
+    cm = KVCacheManager(config, 2048, block_size, partial_prefix_cache=True)
+
+    def _request(request_id, tokens, boundaries):
+        return Request(
+            request_id=request_id,
+            prompt_token_ids=tokens,
+            sampling_params=SamplingParams(
+                max_tokens=4, extra_args={"prefix_cache_boundaries": boundaries}
+            ),
+            pooling_params=None,
+            block_hasher=lambda req: [
+                BlockHash(str(tuple(req.all_token_ids[: end + block_size])).encode())
+                for end in range(
+                    0, len(req.all_token_ids) // block_size * block_size, block_size
+                )
+            ],
+        )
+
+    leader = _request("leader", list(range(100, 700)), [384])
+    for num_tokens in (384, 216):
+        cm.new_step_starts()
+        assert cm.allocate_slots(leader, num_tokens) is not None
+        leader.num_computed_tokens += num_tokens
+        cm.take_block_copies_with_groups()
+    cm.free(leader)
+    for _ in range(4):
+        cm.new_step_starts()
+    assert cm.partial_cache is not None
+    ((entry_parent,),) = [e.pinned_blocks for e in cm.partial_cache.entries.values()]
+    assert entry_parent.ref_cnt == 1
+
+    pool = cm.block_pool
+    # Only the two cached blocks of the hit stay free.
+    pool.get_new_blocks(pool.get_num_free_blocks() - 2)
+    follower = _request("follower", list(range(100, 612)) + list(range(5000, 5400)), [])
+    cm.new_step_starts()
+    hit_blocks, num_hit = cm.get_computed_blocks(follower)
+    assert num_hit == 512
+    assert entry_parent in hit_blocks.blocks[0]
+    free_before = pool.get_num_free_blocks()
+
+    # The request does not fit even with the entry released: it waits.
+    assert cm.allocate_slots(follower, 400, num_hit, hit_blocks) is None
+    assert pool.get_num_free_blocks() >= free_before
