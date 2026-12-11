@@ -273,13 +273,21 @@ class KVCacheCoordinator(ABC):
             num_local_computed_tokens: The number of local computed tokens.
             num_external_computed_tokens: The number of external computed tokens.
         """
-        for i, manager in enumerate(self.single_type_managers):
+        # A hit block stays in the free queue until its group touches it, and
+        # any block taken from the pool before that can be this block: it then
+        # has two owners and is zeroed before the step. So every group takes
+        # its hit before any group takes a new block.
+        num_external_blocks = [
             manager.allocate_new_computed_blocks(
                 request_id,
                 new_computed_blocks[i],
                 num_local_computed_tokens,
                 num_external_computed_tokens,
             )
+            for i, manager in enumerate(self.single_type_managers)
+        ]
+        for manager, num_blocks in zip(self.single_type_managers, num_external_blocks):
+            manager.allocate_external_computed_blocks(request_id, num_blocks)
 
     def allocate_new_blocks(
         self,
