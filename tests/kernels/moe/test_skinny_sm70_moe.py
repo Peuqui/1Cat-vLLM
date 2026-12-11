@@ -467,6 +467,13 @@ def _routing_experts(monkeypatch, experts_class, capability):
     experts = experts_class.__new__(experts_class)
     experts._scale_mode = 0
     experts._device_capability = capability
+    # The table is read only for weights the prefill kernel can take: the
+    # m8n8k4 order with every expert's scales in the raster. Weights in the
+    # m16n8k8 order never reach it (test_volta_prefill_operator_follows_the_
+    # fragment_order), so the threshold is checked on m8n8k4 weights here.
+    experts._fragment_order = QpnFragmentOrder.M8N8K4
+    experts._csf_planes = None
+    experts._packed_scales = None
     experts.calls = []
     experts._apply_grouped = lambda output, *args: experts.calls.append("grouped")
     experts._apply_prefill = lambda output, *args, **kwargs: experts.calls.append(
@@ -1327,6 +1334,9 @@ def _swiglu_limit_case(
     experts._fragment_order = order
     experts._csf_planes = None
     experts._packed_scales = None
+    # The prefill table holds per-card values; this shape is not in it, so the
+    # dispatch takes the prefill kernel from 64 tokens on, as on main.
+    experts._device_capability = torch.cuda.get_device_capability(device)
     layer = SimpleNamespace(
         w13_weight=SimpleNamespace(data=w13_d),
         w2_weight=SimpleNamespace(data=w2_d),
@@ -1996,6 +2006,9 @@ def _qwen4_shaped_experts(order, num_tokens):
     experts._csf_planes = None
     experts._csf_scale_entries = None
     experts._packed_scales = None
+    # A CPU object has no card: its capability matches no prefill table key,
+    # so the prefill kernel is taken from 64 tokens on, as on main.
+    experts._device_capability = None
     experts._scale_caches = _ScaleCaches(
         g1=[1.0] * num_experts,
         g2=[1.0] * num_experts,
