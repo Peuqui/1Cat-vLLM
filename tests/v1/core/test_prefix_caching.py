@@ -33,7 +33,9 @@ from vllm.v1.core.kv_cache_utils import (
     make_block_hash_with_group_id,
 )
 from vllm.v1.kv_cache_interface import (
+    CircularBufferSpec,
     FullAttentionSpec,
+    KpoolTailSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
     KVCacheSpecKind,
@@ -3269,3 +3271,79 @@ def test_free_blocks_reuse_first_hands_out_dead_cached_blocks_first():
     assert all(b.block_hash is not None for b in prefix), (
         "the other request's prefix must still be intact after the allocation"
     )
+
+
+@pytest.mark.parametrize("ring_spec", [KpoolTailSpec, CircularBufferSpec])
+def test_ring_claim_on_a_prefix_hit_does_not_take_a_block_of_the_hit(ring_spec):
+    # The ring group claims its block while the hit is mounted. With no
+    # uncached block left, the next free block is the least recently used
+    # cached one, here the recurrent state of the hit itself.
+    full = FullAttentionSpec(
+        block_size=4, num_kv_heads=1, head_size=4, dtype=torch.float16
+    )
+    ring_args = {"sliding_window": 4} if ring_spec is KpoolTailSpec else {}
+    ring = ring_spec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=4,
+        head_size_v=0,
+        dtype=torch.float16,
+        **ring_args,
+    )
+    mamba = MambaSpec(
+        block_size=4,
+        shapes=((4,),),
+        dtypes=(torch.float16,),
+        mamba_cache_mode="align",
+    )
+    manager = KVCacheManager(
+        KVCacheConfig(
+            16,
+            [],
+            [
+                KVCacheGroupSpec(["mla"], full),
+                KVCacheGroupSpec(["ring"], ring),
+                KVCacheGroupSpec(["kda"], mamba),
+            ],
+        ),
+        max_model_len=64,
+        hash_block_size=4,
+    )
+
+    def request(request_id: str, first_token: int) -> Request:
+        return Request(
+            request_id=request_id,
+            prompt_token_ids=list(range(first_token, first_token + 10)),
+            sampling_params=SamplingParams(max_tokens=4),
+            pooling_params=None,
+            block_hasher=lambda req: [
+                BlockHash(bytes(req.all_token_ids[: end + 4]))
+                for end in range(0, len(req.all_token_ids) // 4 * 4, 4)
+            ],
+        )
+
+    # Two finished conversations; the first one's blocks are the older ones.
+    for finished in (request("first", 0), request("other", 100)):
+        for num_tokens in (8, 2):
+            manager.new_step_starts()
+            assert manager.allocate_slots(finished, num_tokens) is not None
+            finished.num_computed_tokens += num_tokens
+        manager.free(finished)
+    pool = manager.block_pool
+    # A running request holds every free block that has no cached content;
+    # three cached blocks per finished conversation remain.
+    pool.get_new_blocks(pool.get_num_free_blocks() - 6)
+
+    repeat = request("repeat", 0)
+    manager.new_step_starts()
+    hit_blocks, num_hit = manager.get_computed_blocks(repeat)
+    assert num_hit == 8
+    hit_ids = {b.block_id for g in hit_blocks.blocks for b in g if not b.is_null}
+    manager.take_new_block_ids()
+    assert manager.allocate_slots(repeat, 2, num_hit, hit_blocks) is not None
+
+    (ring_block,) = manager.coordinator.single_type_managers[1].req_to_blocks["repeat"]
+    assert ring_block.block_id not in hit_ids
+    assert ring_block.ref_cnt == 1
+    # New blocks are zeroed before the step runs: none of the hit may be one.
+    assert not hit_ids & set(manager.take_new_block_ids())

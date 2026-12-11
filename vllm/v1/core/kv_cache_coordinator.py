@@ -273,7 +273,14 @@ class KVCacheCoordinator(ABC):
             num_local_computed_tokens: The number of local computed tokens.
             num_external_computed_tokens: The number of external computed tokens.
         """
-        for i, manager in enumerate(self.single_type_managers):
+        # A group without hit blocks may claim a new block here (the kpool-tail
+        # and circular-buffer rings). Every group with a hit goes first: its
+        # cached blocks stay free until it takes them, and a claim made before
+        # that can be handed one of them.
+        for i, manager in sorted(
+            enumerate(self.single_type_managers),
+            key=lambda item: not new_computed_blocks[item[0]],
+        ):
             manager.allocate_new_computed_blocks(
                 request_id,
                 new_computed_blocks[i],
