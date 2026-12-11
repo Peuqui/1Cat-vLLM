@@ -945,8 +945,12 @@ class MambaHybridModelState(DefaultModelState):
                         spec_sequence_masks=self._spec_mask_table_gpu[
                             n_spec, :num_reqs
                         ],
-                        spec_token_indx=self._ensure_arange_capacity(spec_token_size),
+                        spec_token_size=spec_token_size,
                         non_spec_token_indx=self._empty_int32_gpu,
+                        # The cached arange: no allocation when the index is read.
+                        spec_token_indx_values=self._ensure_arange_capacity(
+                            spec_token_size
+                        ),
                     )
                 else:
                     common_gdn_metadata = compute_common_gdn_attn_metadata(

@@ -123,7 +123,7 @@ def test_prepare_inputs_copies_index_arrays_once(
 
     batch = GPUModelRunner.prepare_inputs(runner, scheduler_output, desc)
 
-    order = sorted(num_scheduled, key=num_scheduled.get)
+    order = sorted(num_scheduled, key=num_scheduled.__getitem__)
     expected_idx = [runner.req_states.req_id_to_index[r] for r in order]
     assert batch.req_ids == order
     torch.testing.assert_close(
