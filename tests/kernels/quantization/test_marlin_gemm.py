@@ -19,8 +19,8 @@ from vllm.model_executor.layers.quantization.utils.int8_utils import (
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     marlin_make_empty_g_idx,
     marlin_make_workspace_new,
-    marlin_permute_bias,
     query_marlin_supported_quant_types,
+    sm70_marlin_logical_bias,
 )
 from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
     rand_marlin_weight_mxfp4_like,
@@ -602,7 +602,7 @@ def test_marlin_gemm_with_bias(size_m):
     b_weight = rand_data((size_k, size_n))
     b_bias = rand_data((size_n,)) * 10
 
-    marlin_bias = marlin_permute_bias(b_bias)
+    marlin_bias = sm70_marlin_logical_bias(b_bias)
 
     w_ref, marlin_q_w, marlin_s, g_idx, sort_indices, _ = marlin_quantize(
         b_weight, quant_type, group_size, False

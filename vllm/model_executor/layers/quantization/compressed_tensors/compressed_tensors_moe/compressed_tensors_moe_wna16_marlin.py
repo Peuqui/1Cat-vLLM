@@ -41,7 +41,7 @@ from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     get_marlin_input_dtype,
     marlin_act_int8_process_scales,
     marlin_make_workspace_new,
-    marlin_moe_permute_scales,
+    sm70_marlin_moe_logical_scales,
 )
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 
@@ -427,7 +427,7 @@ class CompressedTensorsWNA16MarlinMoEMethod(CompressedTensorsMoEMethod):
             if self.group_size != -1
             else layer.hidden_size
         )
-        marlin_w13_scales = marlin_moe_permute_scales(
+        marlin_w13_scales = sm70_marlin_moe_logical_scales(
             s=layer.w13_weight_scale,
             size_k=w13_size_k,
             size_n=layer.w13_weight_scale.shape[2],
@@ -444,7 +444,7 @@ class CompressedTensorsWNA16MarlinMoEMethod(CompressedTensorsMoEMethod):
             )
         replace_parameter(layer, "w13_weight_scale", marlin_w13_scales)
 
-        marlin_w2_scales = marlin_moe_permute_scales(
+        marlin_w2_scales = sm70_marlin_moe_logical_scales(
             s=layer.w2_weight_scale,
             size_k=layer.w2_weight_scale.shape[1]
             * (self.group_size if self.group_size != -1 else self.packed_factor),

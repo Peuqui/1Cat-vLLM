@@ -10,9 +10,10 @@ from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     USE_FP32_REDUCE_DEFAULT,
     get_marlin_input_dtype,
     marlin_make_workspace_new,
-    marlin_permute_bias,
     marlin_permute_scales,
     should_use_atomic_add_reduce,
+    sm70_marlin_logical_bias,
+    sm70_marlin_logical_scales,
 )
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
@@ -182,7 +183,7 @@ def prepare_fp8_layer_for_marlin(
         # size_n may not divisible by block_size[0]
         scales = scales[:, :part_size_n]
 
-    marlin_scales = marlin_permute_scales(
+    marlin_scales = sm70_marlin_logical_scales(
         s=scales, size_k=part_size_k, size_n=part_size_n, group_size=group_size
     )
     if input_dtype != torch.float8_e4m3fn:
@@ -194,7 +195,7 @@ def prepare_fp8_layer_for_marlin(
 
     if hasattr(layer, "bias") and layer.bias is not None:
         assert layer.bias.shape == (part_size_n,)
-        bias = marlin_permute_bias(layer.bias)
+        bias = sm70_marlin_logical_bias(layer.bias)
         replace_parameter(layer, "bias", bias)
 
 
@@ -303,7 +304,7 @@ def prepare_fp8_moe_layer_for_marlin(
             scales = scales[..., :size_n].contiguous()
 
         for i in range(e):
-            marlin_scales = marlin_permute_scales(
+            marlin_scales = sm70_marlin_logical_scales(
                 s=scales[i], size_k=size_k, size_n=size_n, group_size=group_size
             )
             tensor_list.append(marlin_scales)
@@ -445,7 +446,7 @@ def prepare_mxfp8_layer_for_marlin(layer: torch.nn.Module) -> None:
     # BIAS
     if hasattr(layer, "bias") and layer.bias is not None:
         assert layer.bias.shape == (part_size_n,)
-        bias = marlin_permute_bias(layer.bias)
+        bias = sm70_marlin_logical_bias(layer.bias)
         replace_parameter(layer, "bias", bias)
 
 
@@ -562,7 +563,7 @@ def marlin_quant_fp8_torch(weight, group_size, input_dtype=None):
         is_a_8bit=is_a_8bit,
     )
 
-    marlin_scales = marlin_permute_scales(
+    marlin_scales = sm70_marlin_logical_scales(
         s=scales.T,
         size_k=size_k,
         size_n=size_n,

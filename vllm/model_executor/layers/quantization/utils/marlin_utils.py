@@ -129,17 +129,21 @@ def _check_marlin_supported(
     if quant_type not in supported_types:
         return (
             False,
-            f"Marlin does not support weight_bits = {quant_type}. "
-            f"Only types = {supported_types} "
-            f"are supported (for group_size = {group_size}, "
-            f"device_capability = {device_capability}, zp = {has_zp}).",
+            (
+                f"Marlin does not support weight_bits = {quant_type}. "
+                f"Only types = {supported_types} "
+                f"are supported (for group_size = {group_size}, "
+                f"device_capability = {device_capability}, zp = {has_zp})."
+            ),
         )
     if group_size is None or group_size not in MARLIN_SUPPORTED_GROUP_SIZES:
         return (
             False,
-            f"Marlin does not support group_size = {group_size}. "
-            f"Only group_sizes = {MARLIN_SUPPORTED_GROUP_SIZES} "
-            "are supported.",
+            (
+                f"Marlin does not support group_size = {group_size}. "
+                f"Only group_sizes = {MARLIN_SUPPORTED_GROUP_SIZES} "
+                "are supported."
+            ),
         )
 
     return True, None
@@ -325,11 +329,9 @@ def sm70_marlin_logical_scales(
     return s.reshape((-1, size_n)).contiguous()
 
 
-def marlin_permute_bias(s: torch.Tensor) -> torch.Tensor:
-    origin_shape = s.shape
-    _, scale_perm_single = get_scale_perms()
-    s = s.reshape((-1, len(scale_perm_single)))[:, scale_perm_single]
-    return s.reshape(*origin_shape).contiguous()
+def sm70_marlin_logical_bias(bias: torch.Tensor) -> torch.Tensor:
+    """Return SM70 bias in logical N-contiguous order."""
+    return bias.contiguous()
 
 
 def marlin_act_int8_process_scales(s: torch.Tensor):
@@ -337,21 +339,6 @@ def marlin_act_int8_process_scales(s: torch.Tensor):
     s = s / s.max() * 4096
     s = s.round().to(torch.int16).view(s.dtype)
     return s, a_scales_scale_factor
-
-
-def marlin_moe_permute_scales(
-    s: torch.Tensor, size_k: int, size_n: int, group_size: int, is_a_8bit: bool = False
-):
-    num_experts = s.shape[0]
-    output = torch.empty(
-        (num_experts, s.shape[1], s.shape[2]),
-        device=s.device,
-        dtype=s.dtype,
-    )
-
-    for e in range(num_experts):
-        output[e] = marlin_permute_scales(s[e], size_k, size_n, group_size, is_a_8bit)
-    return output
 
 
 def sm70_marlin_moe_logical_scales(
