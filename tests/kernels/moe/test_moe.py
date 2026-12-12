@@ -38,7 +38,7 @@ from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
     fused_marlin_moe,
 )
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
-    marlin_permute_bias,
+    sm70_marlin_logical_bias,
 )
 from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
     rand_marlin_weight_mxfp4_like,
@@ -871,7 +871,7 @@ class MarlinMoEWeightData:
                 sort_indices_l.append(sort_indices)
 
             if bias is not None:
-                bias_l.append(marlin_permute_bias(bias[i]))
+                bias_l.append(sm70_marlin_logical_bias(bias[i]))
 
         w_ref = stack_and_dev(w_ref_l)
         qweight = stack_and_dev(qweight_l).contiguous()

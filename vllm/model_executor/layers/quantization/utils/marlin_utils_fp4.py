@@ -10,9 +10,9 @@ from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     USE_FP32_REDUCE_DEFAULT,
     get_marlin_input_dtype,
     marlin_make_workspace_new,
-    marlin_permute_bias,
     marlin_quant_input,
     should_use_atomic_add_reduce,
+    sm70_marlin_logical_bias,
     sm70_marlin_logical_scales,
 )
 from vllm.platforms import current_platform
@@ -281,7 +281,7 @@ def prepare_fp4_layer_for_marlin(
 
     if hasattr(layer, "bias") and layer.bias is not None:
         assert layer.bias.shape == (part_size_n,)
-        bias = marlin_permute_bias(layer.bias)
+        bias = sm70_marlin_logical_bias(layer.bias)
         layer.bias = torch.nn.Parameter(bias, requires_grad=False)
 
     return
@@ -595,7 +595,7 @@ def prepare_moe_fp4_layer_for_marlin(
         for i in range(e):
             expert_bias = bias[i]
 
-            tensor_list.append(marlin_permute_bias(expert_bias))
+            tensor_list.append(sm70_marlin_logical_bias(expert_bias))
 
         bias = torch.cat([x.unsqueeze(0) for x in tensor_list], 0)
         bias = torch.nn.Parameter(bias, requires_grad=False)
@@ -707,7 +707,7 @@ def prepare_moe_mxfp4_layer_for_marlin(
         bias = bias.to(param_dtype)
         tensor_list = []
         for i in range(e):
-            tensor_list.append(marlin_permute_bias(bias[i]))
+            tensor_list.append(sm70_marlin_logical_bias(bias[i]))
         return torch.cat([x.unsqueeze(0) for x in tensor_list], 0)
 
     w13_bias = permute_bias(w13_bias)

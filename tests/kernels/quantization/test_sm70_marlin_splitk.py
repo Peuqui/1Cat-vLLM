@@ -9,7 +9,7 @@ import torch
 from vllm import _custom_ops as ops
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     marlin_make_workspace_new,
-    marlin_permute_scales,
+    sm70_marlin_logical_scales,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     gptq_pack,
@@ -47,7 +47,7 @@ def test_sm70_marlin_splitk_fp32_reduction(monkeypatch: pytest.MonkeyPatch) -> N
         quant_type.size_bits,
         False,
     )
-    marlin_scales = marlin_permute_scales(scales, size_k, size_n, group_size)
+    marlin_scales = sm70_marlin_logical_scales(scales, size_k, size_n, group_size)
     workspace = marlin_make_workspace_new(device)
     output = torch.empty((size_m, size_n), dtype=torch.float16, device=device)
 

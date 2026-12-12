@@ -13,11 +13,11 @@ from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     marlin_is_k_full,
     marlin_make_empty_g_idx,
     marlin_make_workspace_new,
-    marlin_permute_bias,
-    marlin_permute_scales,
     marlin_sort_g_idx,
     marlin_zero_points,
     query_marlin_supported_quant_types,
+    sm70_marlin_logical_bias,
+    sm70_marlin_logical_scales,
     unpack_cols,
 )
 from vllm.model_executor.parameter import BasevLLMParameter, permute_param_layout_
@@ -42,16 +42,20 @@ class MarlinLinearKernel(MPLinearKernel):
         if c.weight_type not in quant_types:
             return (
                 False,
-                f"Quant type ({c.weight_type}) not supported by"
-                f"  Marlin, supported types are: {quant_types}",
+                (
+                    f"Quant type ({c.weight_type}) not supported by"
+                    f"  Marlin, supported types are: {quant_types}"
+                ),
             )
 
         if c.group_size not in MARLIN_SUPPORTED_GROUP_SIZES:
             return (
                 False,
-                f"Group size ({c.group_size}) not supported by "
-                "Marlin, supported group sizes are: "
-                f"{MARLIN_SUPPORTED_GROUP_SIZES}",
+                (
+                    f"Group size ({c.group_size}) not supported by "
+                    "Marlin, supported group sizes are: "
+                    f"{MARLIN_SUPPORTED_GROUP_SIZES}"
+                ),
             )
 
         return check_marlin_supports_shape(
@@ -109,7 +113,7 @@ class MarlinLinearKernel(MPLinearKernel):
         def transform_w_s(x):
             assert isinstance(x, BasevLLMParameter)
             permute_param_layout_(x, input_dim=0, output_dim=1)
-            x.data = marlin_permute_scales(
+            x.data = sm70_marlin_logical_scales(
                 x.data.contiguous(),
                 size_k=c.partition_weight_shape[0],
                 size_n=c.partition_weight_shape[1],
@@ -168,7 +172,7 @@ class MarlinLinearKernel(MPLinearKernel):
         self._transform_param(layer, self.w_s_name, transform_w_s)
 
         if hasattr(layer, "bias") and layer.bias is not None:
-            layer.bias.data = marlin_permute_bias(layer.bias)
+            layer.bias.data = sm70_marlin_logical_bias(layer.bias)
 
     def apply_weights(
         self,

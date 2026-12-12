@@ -62,16 +62,6 @@ __global__ void sm70_unpack_moe_zp_to_half_kernel(
   out[idx] = __float2half(static_cast<float>(zp) * __half2float(scales[idx]));
 }
 
-torch::Tensor sm70_moe_scales_as_logical(torch::Tensor const& b_scales,
-                                         int64_t size_k, int64_t group_size,
-                                         bool is_a_8bit) {
-  TORCH_CHECK(b_scales.scalar_type() == at::ScalarType::Half,
-              "SM70 Marlin MoE adapter expects fp16 scales.");
-  const bool uses_group_perm =
-      group_size < size_k && group_size != -1 && !is_a_8bit;
-  return sm70_unpermute_half(b_scales, uses_group_perm ? 64 : 32);
-}
-
 torch::Tensor sm70_moe_zp_as_half(torch::Tensor const& b_zeros,
                                   torch::Tensor const& b_scales, int64_t size_n,
                                   int num_bits, bool is_a_8bit) {
@@ -452,12 +442,6 @@ torch::Tensor moe_wna16_marlin_gemm(
     }
   }
 
-  torch::Tensor b_scales_kernel = b_scales;
-  if (b_scales.scalar_type() == at::ScalarType::Half) {
-    b_scales_kernel = sm70_moe_scales_as_logical(b_scales, size_k, group_size,
-                                                 a_type.size_bits() == 8);
-  }
-
   torch::Tensor global_scale;
   if (global_scale_or_none.has_value()) {
     global_scale = global_scale_or_none.value();
@@ -505,7 +489,7 @@ torch::Tensor moe_wna16_marlin_gemm(
                 "weights when zero-points are enabled. Got = ",
                 b_type.str());
     if (!is_zp_float && b_zeros.scalar_type() == at::ScalarType::Int) {
-      b_zeros = sm70_moe_zp_as_half(b_zeros, b_scales_kernel, size_n,
+      b_zeros = sm70_moe_zp_as_half(b_zeros, b_scales, size_n,
                                     b_type == vllm::kU4 ? 4 : 8,
                                     a_type.size_bits() == 8);
       zp_is_float = true;
@@ -569,18 +553,18 @@ torch::Tensor moe_wna16_marlin_gemm(
       TORCH_CHECK(has_zp && zp_is_float,
                   "SM70 Marlin MoE uint4 path requires fp16 zero points.");
       return MARLIN_NAMESPACE_NAME::sm70_marlin_u4_gemm(
-          a, c, b_q_weight, b_scales_kernel, b_zeros, sorted_token_ids,
-          expert_ids, num_tokens_past_padded, topk_weights, moe_block_size,
-          top_k, mul_topk_weights, size_m, size_n, size_k, group_size);
+          a, c, b_q_weight, b_scales, b_zeros, sorted_token_ids, expert_ids,
+          num_tokens_past_padded, topk_weights, moe_block_size, top_k,
+          mul_topk_weights, size_m, size_n, size_k, group_size);
     }
 
     if (b_type == vllm::kU8) {
       TORCH_CHECK(has_zp && zp_is_float,
                   "SM70 Marlin MoE uint8 path requires fp16 zero points.");
       return MARLIN_NAMESPACE_NAME::sm70_marlin_u8_gemm(
-          a, c, b_q_weight, b_scales_kernel, b_zeros, sorted_token_ids,
-          expert_ids, num_tokens_past_padded, topk_weights, moe_block_size,
-          top_k, mul_topk_weights, size_m, size_n, size_k, group_size);
+          a, c, b_q_weight, b_scales, b_zeros, sorted_token_ids, expert_ids,
+          num_tokens_past_padded, topk_weights, moe_block_size, top_k,
+          mul_topk_weights, size_m, size_n, size_k, group_size);
     }
 
     if (b_type == vllm::kU4B8) {
@@ -588,7 +572,7 @@ torch::Tensor moe_wna16_marlin_gemm(
                   "SM70 Marlin MoE uint4b8 does not support zero-point "
                   "metadata.");
       return MARLIN_NAMESPACE_NAME::sm70_marlin_u4b8_gemm(
-          a, c, b_q_weight, b_scales_kernel, sorted_token_ids, expert_ids,
+          a, c, b_q_weight, b_scales, sorted_token_ids, expert_ids,
           num_tokens_past_padded, topk_weights, moe_block_size, top_k,
           mul_topk_weights, size_m, size_n, size_k, group_size);
     }
@@ -598,7 +582,7 @@ torch::Tensor moe_wna16_marlin_gemm(
                   "SM70 Marlin MoE uint8b128 does not support zero-point "
                   "metadata.");
       return MARLIN_NAMESPACE_NAME::sm70_marlin_u8b128_gemm(
-          a, c, b_q_weight, b_scales_kernel, sorted_token_ids, expert_ids,
+          a, c, b_q_weight, b_scales, sorted_token_ids, expert_ids,
           num_tokens_past_padded, topk_weights, moe_block_size, top_k,
           mul_topk_weights, size_m, size_n, size_k, group_size);
     }
@@ -611,7 +595,7 @@ torch::Tensor moe_wna16_marlin_gemm(
       TORCH_CHECK(!has_zp && !is_zp_float,
                   "SM70 Marlin MoE fp8 does not support zero-point metadata.");
       return MARLIN_NAMESPACE_NAME::sm70_marlin_fp8_gemm(
-          a, c, b_q_weight, b_scales_kernel, sorted_token_ids, expert_ids,
+          a, c, b_q_weight, b_scales, sorted_token_ids, expert_ids,
           num_tokens_past_padded, topk_weights, moe_block_size, top_k,
           mul_topk_weights, size_m, size_n, size_k, group_size);
     }
@@ -628,7 +612,7 @@ torch::Tensor moe_wna16_marlin_gemm(
                     "Got ",
                     group_size);
         return MARLIN_NAMESPACE_NAME::sm70_marlin_nvfp4_gemm(
-            a, c, b_q_weight, b_scales_kernel, global_scale, sorted_token_ids,
+            a, c, b_q_weight, b_scales, global_scale, sorted_token_ids,
             expert_ids, num_tokens_past_padded, topk_weights, moe_block_size,
             top_k, mul_topk_weights, size_m, size_n, size_k, group_size);
       }
@@ -640,7 +624,7 @@ torch::Tensor moe_wna16_marlin_gemm(
                   "Got ",
                   group_size);
       return MARLIN_NAMESPACE_NAME::sm70_marlin_mxfp4_gemm(
-          a, c, b_q_weight, b_scales_kernel, sorted_token_ids, expert_ids,
+          a, c, b_q_weight, b_scales, sorted_token_ids, expert_ids,
           num_tokens_past_padded, topk_weights, moe_block_size, top_k,
           mul_topk_weights, size_m, size_n, size_k, group_size);
     }
@@ -650,11 +634,9 @@ torch::Tensor moe_wna16_marlin_gemm(
   };
   torch::Tensor out = gemm();
   if (has_bias) {
-    // Callers pass each expert's bias in Marlin's single-scale order
-    // (marlin_permute_bias).
-    sm70_moe_add_bias(out, sm70_unpermute_half(b_bias, 32), sorted_token_ids,
-                      expert_ids, num_tokens_past_padded, topk_weights,
-                      moe_block_size, size_m * top_k, size_n, mul_topk_weights);
+    sm70_moe_add_bias(out, b_bias, sorted_token_ids, expert_ids,
+                      num_tokens_past_padded, topk_weights, moe_block_size,
+                      size_m * top_k, size_n, mul_topk_weights);
   }
   return out;
 }

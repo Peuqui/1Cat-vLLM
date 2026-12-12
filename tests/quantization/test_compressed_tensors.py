@@ -747,7 +747,7 @@ def test_qwen3_coder_awq4_moe_postload_does_not_require_sm70_hidden_size(
     )
     monkeypatch.setattr(
         compressed_tensors_moe_wna16_marlin,
-        "marlin_moe_permute_scales",
+        "sm70_marlin_moe_logical_scales",
         lambda *, s, **_kwargs: s,
     )
     monkeypatch.setattr(

@@ -20,9 +20,9 @@ from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     marlin_act_int8_process_scales,
-    marlin_moe_permute_scales,
-    marlin_permute_bias,
     moe_awq_to_marlin_zero_points,
+    sm70_marlin_logical_bias,
+    sm70_marlin_moe_logical_scales,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
@@ -354,14 +354,14 @@ def _process_weights_marlin(
 
     # --- Permute scales ---
     # w13 projects hidden_size -> 2 * intermediate_size_per_partition (#719).
-    marlin_w13_scales = marlin_moe_permute_scales(
+    marlin_w13_scales = sm70_marlin_moe_logical_scales(
         s=marlin_w13_scales,
         size_k=layer.hidden_size,
         size_n=marlin_w13_scales.shape[2],
         group_size=quant_config.group_size,
         is_a_8bit=is_a_8bit,
     )
-    marlin_w2_scales = marlin_moe_permute_scales(
+    marlin_w2_scales = sm70_marlin_moe_logical_scales(
         s=marlin_w2_scales,
         size_k=marlin_w2_scales.shape[1]
         * (
@@ -386,9 +386,9 @@ def _process_weights_marlin(
 
     # --- Permute bias ---
     if w13_bias is not None:
-        w13_bias_out = marlin_permute_bias(w13_bias)
+        w13_bias_out = sm70_marlin_logical_bias(w13_bias)
     if w2_bias is not None:
-        w2_bias_out = marlin_permute_bias(w2_bias)
+        w2_bias_out = sm70_marlin_logical_bias(w2_bias)
 
     return (
         marlin_w13_qweight,
@@ -489,7 +489,7 @@ def _process_awq_weights_marlin(
         is_a_8bit=is_a_8bit,
     )
 
-    marlin_w13_scales = marlin_moe_permute_scales(
+    marlin_w13_scales = sm70_marlin_moe_logical_scales(
         s=w13_scales,
         size_k=layer.intermediate_size_per_partition,
         size_n=w13_scales.shape[2],
@@ -501,7 +501,7 @@ def _process_awq_weights_marlin(
             marlin_w13_scales
         )
 
-    marlin_w2_scales = marlin_moe_permute_scales(
+    marlin_w2_scales = sm70_marlin_moe_logical_scales(
         s=w2_scales,
         size_k=layer.intermediate_size_per_partition,
         size_n=w2_scales.shape[2],
@@ -529,9 +529,9 @@ def _process_awq_weights_marlin(
     )
 
     if w13_bias is not None:
-        w13_bias_out = marlin_permute_bias(w13_bias)
+        w13_bias_out = sm70_marlin_logical_bias(w13_bias)
     if w2_bias is not None:
-        w2_bias_out = marlin_permute_bias(w2_bias)
+        w2_bias_out = sm70_marlin_logical_bias(w2_bias)
 
     return (
         marlin_w13_qweight,
