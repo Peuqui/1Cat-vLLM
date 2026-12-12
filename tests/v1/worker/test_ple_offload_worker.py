@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import msgspec
+import numpy as np
 import pytest
 import torch
 
@@ -1505,3 +1506,31 @@ def test_wait_for_ready_reports_start_failure(monkeypatch: pytest.MonkeyPatch) -
     with pytest.raises(RuntimeError, match="failed to start"):
         ple_offload_worker.PleOffloadWorker.wait_for_ready(handle)
     handle.close()
+
+
+def _fp8_disk_layer(pointers: object) -> SimpleNamespace:
+    return SimpleNamespace(
+        _disk_shard_pointers=pointers,
+        _disk_shard_size=1024,
+        head_dim=256,
+        ngram_embedding=SimpleNamespace(org_vocab_size=4096),
+    )
+
+
+def test_fast_lane_fp8_shards_accepts_a_numpy_pointer_array() -> None:
+    shards = ple_offload_worker.PleOffloadRunner._fast_lane_fp8_shards(
+        _fp8_disk_layer(np.array([4096, 8192, 12288], dtype=np.int64))
+    )
+
+    assert shards == ([4096, 8192, 12288], 1024, 256, 4096)
+    assert all(type(pointer) is int for pointer in shards[0])
+
+
+@pytest.mark.parametrize("pointers", [np.empty(0, dtype=np.int64), None])
+def test_fast_lane_fp8_shards_needs_disk_shards(pointers: object) -> None:
+    assert (
+        ple_offload_worker.PleOffloadRunner._fast_lane_fp8_shards(
+            _fp8_disk_layer(pointers)
+        )
+        is None
+    )

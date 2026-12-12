@@ -1008,7 +1008,9 @@ class PleOffloadRunner:
     def _fast_lane_fp8_shards(layer) -> tuple[list[int], int, int, int] | None:
         """(shard pointers, rows per shard, row bytes, rows) of a whole-table
         FP8 disk layer whose results are raw rows in n-gram id order."""
-        pointers = list(getattr(layer, "_disk_shard_pointers", None) or [])
+        raw_pointers = getattr(layer, "_disk_shard_pointers", None)
+        # The layer stores a numpy array: `array or []` raises for two or more shards.
+        pointers = [] if raw_pointers is None else [int(p) for p in raw_pointers]
         if (
             not pointers
             or getattr(layer, "_cascade", False)
