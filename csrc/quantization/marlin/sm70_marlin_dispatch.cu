@@ -44,8 +44,7 @@ __global__ void sm70_unpack_dense_zp_to_half_kernel(
   const int pack_factor = 32 / num_bits;
   const int64_t n = idx % size_n;
   const int64_t block64 = n / 64;
-  int packed_col_in_block =
-      sm70_inverse_scale_perm(static_cast<int>(n % 64), 64);
+  int packed_col_in_block = sm70_inverse_scale_perm(static_cast<int>(n % 64));
   if (!is_a_8bit) {
     packed_col_in_block =
         (packed_col_in_block / pack_factor) * pack_factor +

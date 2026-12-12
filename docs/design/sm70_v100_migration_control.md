@@ -49696,3 +49696,17 @@ syntax exit 0. No CUDA driver repair or GPU execution was attempted.
 - See [the Phase D closure](architecture/sm70_phase_d.md), its machine-readable
   counts, exact retained boundaries and operator artifacts. DDTree and full E
   documentation/workflow work remain outside this delivery.
+
+### 2026-12-12 Marlin metadata order in the SM70 build
+
+- Supersedes the "Metadata compatibility" note of entry 344 for half-precision
+  scales and bias: the SM70 dense and MoE dispatchers no longer convert them
+  on every call. `marlin_permute_scales`, `marlin_moe_permute_scales` and
+  `marlin_permute_bias` return the logical N-contiguous order when
+  `ops.marlin_metadata_logical_order()` (the SM70 Marlin build) is true and
+  Marlin's permuted order otherwise; their callers are unchanged.
+- Packed int32 zero-points still arrive in Marlin's order and are unpacked per
+  call by the zero-point adapters.
+- `_moe_C` has no query of its own: the order is chosen from `_C`, so `_C` and
+  `_moe_C` must come from the same build (both are built from the same CUDA arch
+  list, see `CMakeLists.txt`).

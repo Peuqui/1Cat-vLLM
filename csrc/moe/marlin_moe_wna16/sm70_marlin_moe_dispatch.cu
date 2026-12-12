@@ -46,8 +46,7 @@ __global__ void sm70_unpack_moe_zp_to_half_kernel(
   const int64_t group = (idx / size_n) % num_groups;
   const int64_t expert = idx / (num_groups * size_n);
   const int64_t block64 = n / 64;
-  int packed_col_in_block =
-      sm70_inverse_scale_perm(static_cast<int>(n % 64), 64);
+  int packed_col_in_block = sm70_inverse_scale_perm(static_cast<int>(n % 64));
   if (!is_a_8bit) {
     packed_col_in_block =
         (packed_col_in_block / pack_factor) * pack_factor +
