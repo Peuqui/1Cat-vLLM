@@ -5,7 +5,8 @@
 The SM70 Marlin build reads scales and bias in logical column order, the generic
 Marlin kernels in Marlin's permuted order. The helpers pick the order through
 ops.marlin_metadata_logical_order(); these tests set it by hand, so they run on
-the CPU in every build.
+the CPU in every build. The gate itself asks the dense and the MoE extension and
+rejects a pair that disagrees.
 """
 
 import pytest
@@ -76,3 +77,34 @@ def test_moe_scales_equal_the_dense_scales_per_expert(
     )
     assert moe.shape == scales.shape
     torch.testing.assert_close(moe, dense, rtol=0, atol=0)
+
+
+def _answer_gate(
+    monkeypatch: pytest.MonkeyPatch, dense: bool, moe: bool, moe_marlin_built: bool
+) -> bool:
+    answers = {
+        "sm70_marlin_metadata_logical": dense,
+        "sm70_marlin_moe_metadata_logical": moe,
+    }
+    monkeypatch.setattr(ops, "_native_flag", lambda namespace, op: answers[op])
+    monkeypatch.setattr(ops, "_moe_marlin_built", lambda: moe_marlin_built)
+    return ops.marlin_metadata_logical_order.__wrapped__()
+
+
+@pytest.mark.parametrize("logical", [True, False])
+def test_gate_follows_matching_extensions(
+    monkeypatch: pytest.MonkeyPatch, logical: bool
+) -> None:
+    assert _answer_gate(monkeypatch, logical, logical, True) is logical
+
+
+def test_gate_without_a_moe_marlin_extension(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _answer_gate(monkeypatch, True, False, False) is True
+
+
+@pytest.mark.parametrize("dense, moe", [(True, False), (False, True)])
+def test_gate_rejects_extensions_from_different_builds(
+    monkeypatch: pytest.MonkeyPatch, dense: bool, moe: bool
+) -> None:
+    with pytest.raises(RuntimeError, match="disagree"):
+        _answer_gate(monkeypatch, dense, moe, True)
