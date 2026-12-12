@@ -59,16 +59,6 @@ __global__ void sm70_unpack_dense_zp_to_half_kernel(
   out[idx] = __float2half(static_cast<float>(zp) * __half2float(scales[idx]));
 }
 
-torch::Tensor sm70_dense_scales_as_logical(torch::Tensor const& b_scales,
-                                           int64_t size_k, int64_t group_size,
-                                           bool is_a_8bit) {
-  TORCH_CHECK(b_scales.scalar_type() == at::ScalarType::Half,
-              "SM70 Marlin adapter expects fp16 scales.");
-  const bool uses_group_perm =
-      group_size < size_k && group_size != -1 && !is_a_8bit;
-  return sm70_unpermute_half(b_scales, uses_group_perm ? 64 : 32);
-}
-
 torch::Tensor sm70_dense_zp_as_half(torch::Tensor const& b_zeros,
                                     torch::Tensor const& b_scales,
                                     int64_t size_n, int num_bits,
@@ -366,12 +356,6 @@ torch::Tensor marlin_gemm(
     }
   }
 
-  torch::Tensor b_scales_kernel = b_scales;
-  if (b_scales.scalar_type() == at::ScalarType::Half) {
-    b_scales_kernel = sm70_dense_scales_as_logical(b_scales, size_k, group_size,
-                                                   a_type.size_bits() == 8);
-  }
-
   torch::Tensor global_scale;
   if (global_scale_or_none.has_value()) {
     global_scale = global_scale_or_none.value();
@@ -420,7 +404,7 @@ torch::Tensor marlin_gemm(
 
   if (has_zp) {
     if (!is_zp_float && b_zeros.scalar_type() == at::ScalarType::Int) {
-      b_zeros = sm70_dense_zp_as_half(b_zeros, b_scales_kernel, size_n,
+      b_zeros = sm70_dense_zp_as_half(b_zeros, b_scales, size_n,
                                       b_type == vllm::kU4 ? 4 : 8,
                                       a_type.size_bits() == 8);
       zp_is_float = true;
@@ -486,8 +470,8 @@ torch::Tensor marlin_gemm(
                   "SM70 Marlin uint4 dense path requires size_k % 32 == 0.");
       TORCH_CHECK(has_zp && zp_is_float,
                   "SM70 Marlin uint4 dense path requires fp16 zero points.");
-      return sm70_marlin_u4_gemm(a, c, b_q_weight, b_scales_kernel, b_zeros,
-                                 size_m, size_n, size_k, group_size);
+      return sm70_marlin_u4_gemm(a, c, b_q_weight, b_scales, b_zeros, size_m,
+                                 size_n, size_k, group_size);
     }
 
     if (b_type == vllm::kU8) {
@@ -495,8 +479,8 @@ torch::Tensor marlin_gemm(
                   "SM70 Marlin uint8 dense path requires size_k % 32 == 0.");
       TORCH_CHECK(has_zp && zp_is_float,
                   "SM70 Marlin uint8 dense path requires fp16 zero points.");
-      return sm70_marlin_u8_gemm(a, c, b_q_weight, b_scales_kernel, b_zeros,
-                                 size_m, size_n, size_k, group_size);
+      return sm70_marlin_u8_gemm(a, c, b_q_weight, b_scales, b_zeros, size_m,
+                                 size_n, size_k, group_size);
     }
 
     if (b_type == vllm::kU8B128) {
@@ -506,8 +490,8 @@ torch::Tensor marlin_gemm(
       TORCH_CHECK(!has_zp && !is_zp_float,
                   "SM70 Marlin uint8b128 does not support "
                   "zero-point metadata.");
-      return sm70_marlin_u8b128_gemm(a, c, b_q_weight, b_scales_kernel, size_m,
-                                     size_n, size_k, group_size);
+      return sm70_marlin_u8b128_gemm(a, c, b_q_weight, b_scales, size_m, size_n,
+                                     size_k, group_size);
     }
 
     if (b_type == vllm::kFE4M3fn) {
@@ -520,8 +504,8 @@ torch::Tensor marlin_gemm(
       TORCH_CHECK(!has_zp && !is_zp_float,
                   "SM70 Marlin FP8 does not support zero-point "
                   "metadata.");
-      return sm70_marlin_fp8_gemm(a, c, b_q_weight, b_scales_kernel, size_m,
-                                  size_n, size_k, group_size);
+      return sm70_marlin_fp8_gemm(a, c, b_q_weight, b_scales, size_m, size_n,
+                                  size_k, group_size);
     }
 
     if (b_type == vllm::kFE2M1f) {
@@ -538,9 +522,8 @@ torch::Tensor marlin_gemm(
                     "SM70 Marlin NVFP4 supports only group_size 16. "
                     "Got ",
                     group_size);
-        return sm70_marlin_nvfp4_gemm(a, c, b_q_weight, b_scales_kernel,
-                                      global_scale, size_m, size_n, size_k,
-                                      group_size);
+        return sm70_marlin_nvfp4_gemm(a, c, b_q_weight, b_scales, global_scale,
+                                      size_m, size_n, size_k, group_size);
       }
 
       TORCH_CHECK(s_type == vllm::kFE8M0fnu,
@@ -550,21 +533,19 @@ torch::Tensor marlin_gemm(
                   "SM70 Marlin MXFP4 supports only group_size 32 "
                   "when global_scale is not provided. Got ",
                   group_size);
-      return sm70_marlin_mxfp4_gemm(a, c, b_q_weight, b_scales_kernel, size_m,
-                                    size_n, size_k, group_size);
+      return sm70_marlin_mxfp4_gemm(a, c, b_q_weight, b_scales, size_m, size_n,
+                                    size_k, group_size);
     }
 
     TORCH_CHECK(!has_zp && !is_zp_float,
                 "SM70 Marlin uint4b8 does not support zero-point "
                 "metadata.");
-    return sm70_marlin_u4b8_gemm(a, c, b_q_weight, b_scales_kernel, size_m,
-                                 size_n, size_k, group_size);
+    return sm70_marlin_u4b8_gemm(a, c, b_q_weight, b_scales, size_m, size_n,
+                                 size_k, group_size);
   };
   torch::Tensor out = gemm();
   if (has_bias) {
-    // Callers pass the bias in Marlin's single-scale order
-    // (marlin_permute_bias).
-    out.add_(sm70_unpermute_half(b_bias, 32));
+    out.add_(b_bias);
   }
   return out;
 }

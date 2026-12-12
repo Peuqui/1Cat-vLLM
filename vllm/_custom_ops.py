@@ -1261,6 +1261,14 @@ def sm70_marlin_available() -> bool:
     )
 
 
+def marlin_metadata_logical_order() -> bool:
+    """Whether the native Marlin build reads scales and bias in logical order.
+
+    The SM70 build does; the generic Marlin kernels read Marlin's permuted order.
+    """
+    return sm70_marlin_available()
+
+
 def gptq_marlin_repack(
     b_q_weight: torch.Tensor,
     perm: torch.Tensor,
