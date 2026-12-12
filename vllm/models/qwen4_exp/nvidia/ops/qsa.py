@@ -160,6 +160,20 @@ def _flash_v100_page4_device_supported(device_index: int) -> bool:
     return False
 
 
+# Dynamic shared memory of one block of `qsa_sparse_page4_fwd_d256_bn64_kernel`
+# (`SmemQsaPage4Bn64` in flashnext_prefill_sm70.cu, 92,928 B, G=4 and G=8).
+# A Volta block may opt in to 96 KiB, a Turing block only to 64 KiB, where the
+# launch fails with "invalid argument".
+_QSA_PAGE4_BN64_SMEM_BYTES = 92928
+
+
+@functools.cache
+def _qsa_page4_bn64_smem_supported(device_index: int) -> bool:
+    """Whether a block of the BN64 page4 prefill kernel fits this device."""
+    properties = torch.cuda.get_device_properties(device_index)
+    return properties.shared_memory_per_block_optin >= _QSA_PAGE4_BN64_SMEM_BYTES
+
+
 @triton.jit(
     do_not_specialize=["num_requests"],
     do_not_specialize_on_alignment=[
@@ -2882,8 +2896,10 @@ def _qsa_sparse_paged_attention_sm70_xqa_page4(
 ) -> torch.Tensor | None:
     kv_heads = k_cache.shape[2]
     group_heads = q.shape[1] // kv_heads if kv_heads > 0 else 0
+    bn64_supported = _qsa_page4_bn64_smem_supported(q.device.index)
     if (
         group_heads in (4, 8)
+        and (group_heads == 4 or bn64_supported)
         and q.shape[1] == kv_heads * group_heads
         and q.shape[0] >= _SM70_QSA_GROUPED_PAGE4_QUERIES
         and q.shape[2] == 256
@@ -2904,7 +2920,12 @@ def _qsa_sparse_paged_attention_sm70_xqa_page4(
             has_fast_plan = hasattr(
                 torch.ops.vllm_sm70_fn_prefill, "qsa_sparse_page4_plan_sm70"
             )
-            use_q16 = has_fast_plan and group_heads == 4 and q.shape[0] >= 16
+            use_q16 = (
+                has_fast_plan
+                and group_heads == 4
+                and q.shape[0] >= 16
+                and bn64_supported
+            )
             q_group = 16 if use_q16 else _SM70_QSA_GROUPED_PAGE4_QUERIES
             grouped_rows = (q.shape[0] // q_group) * q_group
             num_groups = grouped_rows // q_group

@@ -632,7 +632,7 @@ def test_chunked_selection_allocates_scratch_only_for_generic_topk(monkeypatch, 
         qsa_ops.current_platform, "has_device_capability", lambda *a: False
     )
     monkeypatch.setattr(qsa_ops, "qsa_mqa_paged", score)
-    monkeypatch.setattr(qsa_ops.torch.ops._C, "persistent_topk", select, raising=False)
+    monkeypatch.setattr(qsa_ops.torch.ops._C, "persistent_topk", select)
     monkeypatch.setattr(qsa_ops, "expand_qsa_block_indices_cuda", expand)
     actual = qsa_ops.qsa_select_paged_tokens(
         q,
@@ -737,3 +737,67 @@ def test_qsa_cublas_tiled_scores_preserve_graph_replay(monkeypatch):
         graph.replay()
         torch.testing.assert_close(captured, reference(), rtol=0, atol=0)
         assert torch.isfinite(captured).all()
+
+
+@pytest.mark.parametrize(
+    ("shared_memory_optin", "expected"),
+    [(65536, False), (92927, False), (92928, True), (98304, True)],
+)
+def test_qsa_page4_bn64_kernel_needs_volta_sized_shared_memory(
+    monkeypatch, shared_memory_optin, expected
+):
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(
+            shared_memory_per_block_optin=shared_memory_optin
+        ),
+    )
+    qsa_ops._qsa_page4_bn64_smem_supported.cache_clear()
+    try:
+        assert qsa_ops._qsa_page4_bn64_smem_supported(0) is expected
+    finally:
+        qsa_ops._qsa_page4_bn64_smem_supported.cache_clear()
+
+
+def test_qsa_page4_native_prefill_skips_g8_when_the_block_does_not_fit(monkeypatch):
+    # One KV head with eight query heads per rank (Qwen4 TP2) takes the BN64
+    # kernel, which a Turing block cannot launch: the route must step aside
+    # for the grouped Flash-V100 route instead of launching it.
+    grouped_calls = []
+    monkeypatch.setattr(qsa_ops, "_qsa_page4_bn64_smem_supported", lambda device: False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(qsa_ops, "_qsa_grouped_page4_supported", lambda *args: True)
+    monkeypatch.setattr(
+        qsa_ops,
+        "_qsa_sparse_paged_attention_sm70_grouped_page4",
+        lambda *args: grouped_calls.append(args),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "flash_attn_v100.flash_attn_interface",
+        SimpleNamespace(
+            flash_attn_v100_cuda=SimpleNamespace(decode_paged_xqa_fwd=None)
+        ),
+    )
+    query = torch.zeros(16, 8, 256, dtype=torch.float16)
+    cache = torch.zeros(4, 16, 1, 256, dtype=torch.float16)
+    ints = torch.zeros(16, dtype=torch.int32)
+
+    result = qsa_ops._qsa_sparse_paged_attention_sm70_xqa_page4(
+        query,
+        cache,
+        cache,
+        torch.zeros(16, 4, dtype=torch.int32),
+        torch.zeros(1, 4, dtype=torch.int32),
+        ints,
+        ints,
+        ints[:1],
+        torch.zeros_like(query),
+        "auto",
+        1.0,
+        1.0,
+    )
+
+    assert result is not None
+    assert len(grouped_calls) == 1
