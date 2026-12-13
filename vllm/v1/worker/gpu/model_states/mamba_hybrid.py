@@ -217,10 +217,10 @@ class MambaHybridModelState(DefaultModelState):
             getattr(vllm_config.scheduler_config, "async_scheduling", False)
         )
         self._align_mode = self.cache_config.mamba_cache_mode == "align"
-        if (
-            vllm_config.kernel_config.tp_prefill_overlap_min_tokens
-            and self.cache_config.mamba_cache_mode == "all"
-        ):
+        self._tp_prefill_overlap = (
+            vllm_config.kernel_config.tp_prefill_overlap_min_tokens > 0
+        )
+        if self._tp_prefill_overlap and self.cache_config.mamba_cache_mode == "all":
             # Per-block states would land in different blocks for the halves.
             raise ValueError(
                 "kernel_config.tp_prefill_overlap_min_tokens supports the "
@@ -869,6 +869,10 @@ class MambaHybridModelState(DefaultModelState):
                 num_accepted_tokens = self._batch_num_accepted_gpu[:num_reqs]
             elif (
                 self.device.type == "cuda"
+                # The Triton launch slows every kernel of a worker down while
+                # the TP prefill overlap runs two micro-batches (TP2 prefill
+                # 8.5k tokens: 7.1 s instead of 5.7 s), so use the torch path.
+                and not self._tp_prefill_overlap
                 and num_reqs <= self._batch_num_accepted_gpu.shape[0]
             ):
                 block_acc = triton.next_power_of_2(max(num_reqs, 16))
