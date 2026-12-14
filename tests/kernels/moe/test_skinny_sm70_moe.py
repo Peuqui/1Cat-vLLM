@@ -142,6 +142,7 @@ def test_rebase_refuses_scales_the_kernels_cannot_represent(low, high, message):
 
 def _experts_with_rasters(cls, w1_scales, w2_scales):
     experts = cls.__new__(cls)
+    experts._triton_tensor_cores = False
     experts._w1_block_scales = w1_scales
     experts._w2_block_scales = w2_scales
     return experts
@@ -338,6 +339,7 @@ def test_grouped_launch_rejects_unsupported_alignment(k, order):
 @pytest.mark.parametrize("scale_mode", [0, 1])
 def test_large_batches_keep_the_scale_format_and_device_routing(scale_mode):
     experts = Nvfp4SkinnySm70Experts.__new__(Nvfp4SkinnySm70Experts)
+    experts._triton_tensor_cores = False
     experts._scale_mode = scale_mode
     experts._device_capability = (7, 0)
     calls = []
@@ -465,6 +467,7 @@ def _routing_experts(monkeypatch, experts_class, capability):
     )
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     experts = experts_class.__new__(experts_class)
+    experts._triton_tensor_cores = False
     experts._scale_mode = 0
     experts._device_capability = capability
     # The table is read only for weights the prefill kernel can take: the
@@ -512,7 +515,9 @@ def test_apply_picks_prefill_kernel_by_shape(
     assert set(experts.calls) == {"prefill" if prefill else "grouped"}
 
 
-def test_constructor_reads_the_capability_of_the_workers_own_device(monkeypatch):
+def test_constructor_reads_the_capability_of_the_workers_own_device(
+    monkeypatch, default_vllm_config
+):
     from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
     from vllm.platforms.interface import DeviceCapability
 
@@ -1156,6 +1161,7 @@ def _reference_moe(
 
 def _skinny_experts(device, order, w13, s13, w2, s2, g1, g2, gemm1_clamp_limit=None):
     experts = Nvfp4SkinnySm70Experts.__new__(Nvfp4SkinnySm70Experts)
+    experts._triton_tensor_cores = False
     experts.quant_config = SimpleNamespace(
         gemm1_clamp_limit=gemm1_clamp_limit,
         _w1=SimpleNamespace(scale=s13),
@@ -1999,6 +2005,7 @@ def _qwen4_shaped_experts(order, num_tokens):
     """Hidden 2048 / intermediate 128, the shape main tuned the Volta paths for."""
     num_experts, hidden, intermediate, top_k = 4, 2048, 128, 2
     experts = Nvfp4SkinnySm70Experts.__new__(Nvfp4SkinnySm70Experts)
+    experts._triton_tensor_cores = False
     experts.quant_config = SimpleNamespace(gemm1_clamp_limit=None)
     experts._scale_mode = 0
     experts._w13_scale_mode = 0
@@ -2329,3 +2336,81 @@ def test_moe_benchmark_split_w13_gets_the_layer_swiglu_limit(monkeypatch, limit)
     split.up()
     assert len(calls) == 1
     assert calls[0][-1] == harness._swiglu_limit() == (limit or 0.0)
+
+
+def _handbuilt_experts(cls, *, triton_tensor_cores, scale_mode, capability=(7, 0)):
+    experts = cls.__new__(cls)
+    experts._triton_tensor_cores = triton_tensor_cores
+    experts._scale_mode = scale_mode
+    experts._fragment_order = QpnFragmentOrder.M8N8K4
+    experts._device_capability = capability
+    return experts
+
+
+@pytest.mark.parametrize("num_tokens", [696, 1024, 4096])
+def test_deepseek_chunks_take_the_triton_projection_not_the_prefill_kernel(num_tokens):
+    # DeepSeek-V4 (4096 hidden, 2048 inter, 256 experts, top-6): from 696 tokens
+    # the table sends a chunk to the native prefill kernel, which on Volta takes
+    # 30 percent longer than the Triton grouped GEMM that serves the chunk.
+    shape = (num_tokens, 6, 256, 4096, 2048)
+    triton = _handbuilt_experts(
+        Mxfp4SkinnySm70Experts, triton_tensor_cores=True, scale_mode=1
+    )
+    native = _handbuilt_experts(
+        Mxfp4SkinnySm70Experts, triton_tensor_cores=False, scale_mode=1
+    )
+
+    assert triton._prefill_wins(*shape) is False
+    assert native._prefill_wins(*shape) is True
+
+
+def test_nvfp4_layers_keep_the_prefill_table_with_the_triton_route_on():
+    # The Triton GEMM reads E8M0 rasters only: GLM-5.3 (NVFP4) is unaffected.
+    glm = _handbuilt_experts(
+        Nvfp4SkinnySm70Experts, triton_tensor_cores=True, scale_mode=0
+    )
+
+    assert glm._prefill_wins(1024, 8, 288, 4096, 2048) is True
+    assert glm._prefill_wins(64, 8, 288, 4096, 2048) is False
+
+
+@pytest.mark.parametrize(
+    ("num_slots", "triton_tensor_cores", "scale_mode", "expect_triton"),
+    [
+        (13 * 256 + 1, True, 1, True),
+        (13 * 256, True, 1, False),
+        (4092, False, 1, False),
+        (4092, True, 0, False),
+    ],
+)
+def test_grouped_projection_picks_triton_by_rows_per_expert(
+    monkeypatch, num_slots, triton_tensor_cores, scale_mode, expect_triton
+):
+    from vllm.model_executor.layers.fused_moe.experts import skinny_sm70_moe
+
+    served = []
+    monkeypatch.setattr(
+        skinny_sm70_moe,
+        "skinny_moe_e8m0_m8n8k4_triton",
+        lambda *args: served.append("triton"),
+    )
+    monkeypatch.setattr(
+        torch.ops._C,
+        "skinny_moe_qpn_sm70",
+        lambda *args: served.append("native"),
+        raising=False,
+    )
+    experts = _handbuilt_experts(
+        Mxfp4SkinnySm70Experts,
+        triton_tensor_cores=triton_tensor_cores,
+        scale_mode=scale_mode,
+    )
+    y = torch.empty(num_slots, 8, dtype=torch.float16)
+    w = torch.empty(256, 8, 8, dtype=torch.uint8)
+    unused = torch.empty(0)
+
+    experts._grouped_projection(
+        unused, w, unused, unused, unused, unused, unused, 6, y, False, 1, 8, None
+    )
+
+    assert served == ["triton" if expect_triton else "native"]
