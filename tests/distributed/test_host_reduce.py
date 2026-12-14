@@ -160,3 +160,10 @@ def test_copy_engine_limit_must_exceed_the_kernel_limit():
     HostReduceConfig(max_bytes=262144, copy_engine_max_bytes=262160)
     with pytest.raises(ValueError, match="copy_engine_max_bytes"):
         HostReduceConfig(max_bytes=262144, copy_engine_max_bytes=262144)
+
+
+def test_copy_engine_send_delay_must_not_be_negative():
+    assert HostReduceConfig().copy_engine_send_delay_cycles == 0
+    HostReduceConfig(copy_engine_send_delay_cycles=20000)
+    with pytest.raises(ValueError, match="copy_engine_send_delay_cycles"):
+        HostReduceConfig(copy_engine_send_delay_cycles=-1)
