@@ -1075,6 +1075,8 @@ def _swiglu_limit_case(
     experts = _experts_with_rasters(experts_cls, s13_d, s2_d)
     experts._scale_mode = 0
     experts._fragment_order = order
+    experts._csf_planes = None
+    experts._packed_scales = None
     layer = SimpleNamespace(
         w13_weight=SimpleNamespace(data=w13_d),
         w2_weight=SimpleNamespace(data=w2_d),
@@ -1102,9 +1104,29 @@ _W13_SILU = "skinny_moe_qpn_w13_silu_sm70"
 _PREFILL = "skinny_moe_qpn_prefill_sm70"
 
 
+def _triton_steps_in_torch(monkeypatch) -> None:
+    """Run the grouped path's Triton steps as their torch references (no GPU)."""
+
+    def reduce_reference(expert_rows, topk_weights, output):
+        tokens, top_k = topk_weights.shape
+        output.copy_(
+            weighted_reduce_rows(
+                expert_rows.view(tokens, top_k, -1), topk_weights, output.dtype
+            )
+        )
+
+    monkeypatch.setattr(skinny_moe_module, "group_routing", group_routing_reference)
+    monkeypatch.setattr(skinny_moe_module, "_mtp_weighted_reduce", reduce_reference)
+
+
 def _record_kernel_calls(monkeypatch, *names, run=True):
-    """Replace torch.ops._C kernels by recorders; run=True still calls them."""
+    """Replace torch.ops._C kernels by recorders; run=True still calls them.
+
+    With run=False no kernel runs, and the Triton steps run in torch.
+    """
     calls = []
+    if not run:
+        _triton_steps_in_torch(monkeypatch)
     for name in names:
         real = getattr(torch.ops._C, name) if run else None
 
@@ -1697,16 +1719,7 @@ def _record_moe_ops(
         if packed_launches is not None:
             packed_launches.append(args[-3] is not None)
 
-    def reduce_reference(expert_rows, topk_weights, output):
-        tokens, top_k = topk_weights.shape
-        output.copy_(
-            weighted_reduce_rows(
-                expert_rows.view(tokens, top_k, -1), topk_weights, output.dtype
-            )
-        )
-
-    monkeypatch.setattr(skinny_moe_module, "group_routing", group_routing_reference)
-    monkeypatch.setattr(skinny_moe_module, "_mtp_weighted_reduce", reduce_reference)
+    _triton_steps_in_torch(monkeypatch)
     monkeypatch.setattr(torch.ops._C, "skinny_moe_qpn_sm70", grouped, raising=False)
     for name in _VOLTA_ONLY_MOE_OPS:
         monkeypatch.setattr(
