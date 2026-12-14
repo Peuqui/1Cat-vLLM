@@ -23,11 +23,16 @@ from typing import overload
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.config import get_current_vllm_config
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.experts.nvfp4_emulation_moe import (
     Nvfp4QuantizationEmulationTritonExperts,
+)
+from vllm.model_executor.layers.fused_moe.experts.skinny_moe_triton import (
+    TRITON_MIN_ROWS_PER_EXPERT,
+    skinny_moe_e8m0_m8n8k4_triton,
 )
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
 from vllm.model_executor.layers.fused_moe.sm70.reduction import _mtp_weighted_reduce
@@ -557,6 +562,64 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         ((7, 5), 2048, 512, 256, 8): 352,
     }
 
+    def _triton_projection_serves(self, num_slots: int, num_experts: int) -> bool:
+        """Whether a grouped projection of ``num_slots`` rows takes the Triton GEMM.
+
+        The hand kernel decodes every weight tile again for each 8-row block;
+        past 13 rows per expert on average the Triton kernel, which decodes a
+        tile once per row block, is faster. It reads E8M0 scale rasters in the
+        m8n8k4 order only.
+        """
+        return (
+            self._triton_tensor_cores
+            and self._fragment_order == QpnFragmentOrder.M8N8K4
+            and self._scale_mode == 1
+            and num_slots > TRITON_MIN_ROWS_PER_EXPERT * num_experts
+        )
+
+    def _grouped_projection(
+        self,
+        x: torch.Tensor,
+        w: torch.Tensor,
+        scales_u8: torch.Tensor,
+        global_scales: torch.Tensor,
+        perm: torch.Tensor,
+        gids: torch.Tensor,
+        goff: torch.Tensor,
+        top_k: int,
+        y: torch.Tensor,
+        x_slot_major: bool,
+        num_tokens: int,
+        split_k: int,
+        packed: PackedScales | None,
+    ) -> None:
+        """y[slot] = x[row] @ W[expert].T over the expert groups of the slots."""
+        # Packed planes have no raster for the Triton kernel to read.
+        if packed is None and self._triton_projection_serves(y.size(0), w.size(0)):
+            skinny_moe_e8m0_m8n8k4_triton(
+                x, w, scales_u8, global_scales, perm, gids, goff, top_k, y, x_slot_major
+            )
+            return
+        torch.ops._C.skinny_moe_qpn_sm70(
+            x,
+            w,
+            scales_u8,
+            global_scales,
+            perm,
+            gids,
+            goff,
+            top_k,
+            y,
+            x_slot_major,
+            num_tokens,
+            split_k,
+            self._scale_mode,
+            self._fragment_order,
+            None if packed is None else packed.base,
+            None if packed is None else packed.nib,
+            None if packed is None else packed.hi,
+        )
+
     def _prefill_wins(
         self,
         num_tokens: int,
@@ -565,6 +628,11 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         hidden_dim: int,
         inter_dim: int,
     ) -> bool:
+        # The Triton projection of the grouped path is faster than the prefill
+        # kernel where it serves: DeepSeek-V4 prefill on V100, per card
+        # 615-625 ms of Triton MoE kernel against 796-806 ms.
+        if self._triton_projection_serves(num_tokens * top_k, num_experts):
+            return False
         min_tokens = self._PREFILL_MIN_TOKENS.get(
             (self._device_capability, hidden_dim, inter_dim, num_experts, top_k),
             _SKINNY_PREFILL_MIN_M,
@@ -599,6 +667,11 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         # 0 = NVFP4 (fp8-e4m3 per 16 codes), 1 = MXFP4 (E8M0 per 32)
         self._scale_mode: int = 0
         self._w13_scale_mode: int = 0
+        # Prefill chunks with many rows per expert can take the tensor-core
+        # Triton projection; decided once, for this worker's card.
+        self._triton_tensor_cores = (
+            get_current_vllm_config().kernel_config.use_triton_sm7x_tensor_cores()
+        )
         # From this worker's own card: a node may mix card generations.
         self._fragment_order = qpn_fragment_order(
             torch.accelerator.current_device_index()
@@ -1493,7 +1566,7 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             y13 = torch.empty(
                 (num_slots, w1.size(1)), dtype=hidden_states.dtype, device=device
             )
-            torch.ops._C.skinny_moe_qpn_sm70(
+            self._grouped_projection(
                 hidden_states,
                 w1,
                 scales.w1_scales_u8,
@@ -1506,18 +1579,14 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
                 False,
                 num_tokens,
                 w1_splitk,
-                self._scale_mode,
-                self._fragment_order,
-                None if packed_w13 is None else packed_w13.base,
-                None if packed_w13 is None else packed_w13.nib,
-                None if packed_w13 is None else packed_w13.hi,
+                packed_w13,
             )
             self.activation(activation, inter, y13)
         y2 = torch.empty((num_slots, w2.size(1)), dtype=inter.dtype, device=device)
         w2_splitk = skinny_w2_splitk(
             num_tokens, inter_dim, self._fragment_order, raster=w2_raster
         )
-        torch.ops._C.skinny_moe_qpn_sm70(
+        self._grouped_projection(
             inter,
             w2,
             scales.w2_scales_u8,
@@ -1530,11 +1599,7 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             True,
             num_tokens,
             w2_splitk,
-            self._scale_mode,
-            self._fragment_order,
-            None if packed_w2 is None else packed_w2.base,
-            None if packed_w2 is None else packed_w2.nib,
-            None if packed_w2 is None else packed_w2.hi,
+            packed_w2,
         )
         y2_3d = y2.view(num_tokens, top_k, -1)
         # One pass over the slot rows straight into the output (the reduction
