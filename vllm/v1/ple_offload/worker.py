@@ -41,7 +41,7 @@ import zmq
 from cuda.bindings import driver as cuda_driver
 
 import vllm.envs as envs
-from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
 from vllm.distributed.parallel_state import (
     ensure_model_parallel_initialized,
     init_distributed_environment,
@@ -228,46 +228,86 @@ def _prefault_module_storage(modules: Iterable[torch.nn.Module]) -> int:
     process_info = process.memory_full_info()
     resident_bytes = process_info.rss
     swap_bytes_before = int(getattr(process_info, "swap", 0))
-    memory = psutil.virtual_memory()
-    headroom_bytes = max(4 * GiB_bytes, memory.total // 10)
+
+    def _effective_host_mem() -> tuple[int, int]:
+        """Return (effective_total, effective_available) bytes honoring cgroups."""
+        try:
+            from vllm.sm70_profiles.hardware import read_host_memory
+
+            snap = read_host_memory()
+            if snap.effective_total_bytes > 0:
+                return snap.effective_total_bytes, snap.effective_available_bytes
+        except Exception:  # noqa: BLE001
+            pass
+        vm = psutil.virtual_memory()
+        return int(vm.total), int(vm.available)
+
+    eff_total, eff_avail = _effective_host_mem()
+    headroom_bytes = max(4 * GiB_bytes, eff_total // 10)
     missing_bytes = min(
         required_bytes,
         max(required_bytes - resident_bytes, swap_bytes_before, 0),
     )
-    if missing_bytes + headroom_bytes > memory.available:
+    if missing_bytes + headroom_bytes > eff_avail:
         logger.warning(
             "Skipping PLE RAM prefault: %.2f GiB may be non-resident, but "
             "only %.2f GiB host RAM is available with %.2f GiB reserved "
             "as runtime headroom.",
             missing_bytes / GiB_bytes,
-            memory.available / GiB_bytes,
+            eff_avail / GiB_bytes,
             headroom_bytes / GiB_bytes,
         )
         return 0
 
     page_bytes = int(os.sysconf("SC_PAGE_SIZE"))
-    # Small steps: this runs beside the serving loop, so return the GIL often.
+    # Small steps: this runs beside the serving loop, so return the GIL often
+    # and abort early if host/cgroup headroom tightens mid-prefault.
     chunk_bytes = 16 * 1024 * 1024
+    check_interval_bytes = 128 * 1024 * 1024
     checksum = 0
+    touched_bytes = 0
+    since_check = 0
+    aborted_early = False
     started = time.perf_counter()
     for view in storage_views:
         for start in range(0, view.numel(), chunk_bytes):
-            page_heads = view[start : start + chunk_bytes : page_bytes]
+            end = min(start + chunk_bytes, view.numel())
+            page_heads = view[start:end:page_bytes]
             checksum ^= int(page_heads.sum(dtype=torch.int64).item())
+            step_bytes = end - start
+            touched_bytes += step_bytes
+            since_check += step_bytes
+            if since_check >= check_interval_bytes:
+                since_check = 0
+                _, cur_avail = _effective_host_mem()
+                if cur_avail < headroom_bytes:
+                    aborted_early = True
+                    logger.warning(
+                        "Stopping PLE RAM prefault early after %.2f / %.2f GiB: "
+                        "available host/cgroup RAM dropped to %.2f GiB "
+                        "(reserved headroom %.2f GiB).",
+                        touched_bytes / GiB_bytes,
+                        required_bytes / GiB_bytes,
+                        cur_avail / GiB_bytes,
+                        headroom_bytes / GiB_bytes,
+                    )
+                    break
+        if aborted_early:
+            break
     elapsed = time.perf_counter() - started
     full_info = process.memory_full_info()
     swap_bytes = int(getattr(full_info, "swap", 0))
     logger.info(
         "PLE RAM prefault touched %.2f GiB in %.2f s "
         "(process RSS %.2f GiB, swap %.2f -> %.2f GiB).",
-        required_bytes / GiB_bytes,
+        touched_bytes / GiB_bytes,
         elapsed,
         full_info.rss / GiB_bytes,
         swap_bytes_before / GiB_bytes,
         swap_bytes / GiB_bytes,
     )
     del checksum
-    return required_bytes
+    return touched_bytes
 
 
 def _log_ple_host_memory_capacity(layers: Iterable[PleOffloadLayer]) -> int:
@@ -319,6 +359,7 @@ class PleOffloadInputBuffers:
     input_ids_buf: torch.Tensor  # int32 (max_num_tokens,)
     query_start_loc_buf: torch.Tensor  # int32 (max_num_reqs + 1,)
     ngram_context_buf: torch.Tensor | None  # int32 (max_num_reqs, ngram_context_len)
+    request_done_buf: torch.Tensor | None = None  # int64 (1,), last finished seq
 
 
 @dataclass
@@ -384,10 +425,13 @@ def _init_offload_distributed() -> None:
     # initialize_model_parallel reads the active VllmConfig in the current
     # vLLM version. Explicitly configure DP1/TP1/PP1 to match the isolated
     # world, regardless of any DP environment variables inherited from the GPU
-    # worker. The real DP/TP configuration is used later for model construction,
-    # registration, and request routing.
-    offload_config = VllmConfig()
-    offload_parallel_config = offload_config.parallel_config
+    # worker. ParallelConfig takes those variables at construction and
+    # VllmConfig.__post_init__ derives the participating devices from them, so
+    # the parallel config is reduced to DP1 before the VllmConfig is built: a DP
+    # rank that sees only its own GPU would otherwise look up the device at its
+    # inherited local DP rank. The real DP/TP configuration is used later for
+    # model construction, registration, and request routing.
+    offload_parallel_config = ParallelConfig()
     offload_parallel_config.data_parallel_size = 1
     offload_parallel_config.data_parallel_size_local = 1
     offload_parallel_config.data_parallel_rank = 0
@@ -400,6 +444,7 @@ def _init_offload_distributed() -> None:
     offload_parallel_config.world_size = 1
     offload_parallel_config.nnodes = 1
     offload_parallel_config.node_rank = 0
+    offload_config = VllmConfig(parallel_config=offload_parallel_config)
     with set_current_vllm_config(offload_config):
         ensure_model_parallel_initialized(
             tensor_model_parallel_size=1,
@@ -513,6 +558,12 @@ class PleOffloadWorker:
         """Load PLE weights, accept registrations, and run the request loop."""
         decorate_logs("PleOffloadWorker")
         _configure_ple_numa_locality(vllm_config)
+        with contextlib.suppress(Exception):
+            get_aff = getattr(os, "sched_getaffinity", None)
+            avail_cpus = len(get_aff(0)) if callable(get_aff) else (os.cpu_count() or 4)
+            ple_threads = max(1, min(4, avail_cpus))
+            if torch.get_num_threads() < ple_threads:
+                torch.set_num_threads(ple_threads)
         ready_reader, ready_writer = ready_pipe
         ready_reader.close()
         shutdown_event = threading.Event()
@@ -879,6 +930,7 @@ class PleOffloadRunner:
                     input_ids_buf=registration.input_ids_buf,
                     query_start_loc_buf=registration.query_start_loc_buf,
                     ngram_context_buf=registration.ngram_context_buf,
+                    request_done_buf=registration.request_done_buf,
                 )
 
         if set(self._input_bufs) != set(range(dp_size)):
@@ -901,6 +953,9 @@ class PleOffloadRunner:
                     )
                 targets.sort(key=lambda target: target.tp_rank)
                 if all(t.cpu_output_buffer is not None for t in targets):
+                    for t in targets:
+                        assert t.cpu_output_buffer is not None
+                        t.cpu_output_buffer.zero_()
                     self._pinned_bufs[dp_rank][layer_name] = targets[
                         0
                     ].cpu_output_buffer
@@ -931,11 +986,14 @@ class PleOffloadRunner:
         if set(self._worker_targets) != {0} or len(self._layers) != 1:
             return "requires_one_dp_rank_and_one_ple_layer"
         layer = next(iter(self._layers.values()))
-        reader = getattr(getattr(layer, "ngram_embedding", None), "_cpu_reader", None)
-        if reader is None or reader.source_type != 20:
-            return "requires_cpu_owned_iq4nl_rows"
-        if getattr(layer, "_packed_result_layout", None) is None:
-            return "requires_packed_results"
+        if self._fast_lane_fp8_shards(layer) is None:
+            reader = getattr(
+                getattr(layer, "ngram_embedding", None), "_cpu_reader", None
+            )
+            if reader is None or reader.source_type != 20:
+                return "requires_cpu_owned_iq4nl_rows"
+            if getattr(layer, "_packed_result_layout", None) is None:
+                return "requires_packed_results"
         if getattr(layer, "_cascade", False):
             # Packed rows split across device/host tiers merge in Python.
             return "tiered_cascade_uses_the_python_owner"
@@ -945,6 +1003,26 @@ class PleOffloadRunner:
         if any(t.cpu_output_buffer is None for t in targets):
             return "requires_mapped_result_transport"
         return None
+
+    @staticmethod
+    def _fast_lane_fp8_shards(layer) -> tuple[list[int], int, int, int] | None:
+        """(shard pointers, rows per shard, row bytes, rows) of a whole-table
+        FP8 disk layer whose results are raw rows in n-gram id order."""
+        raw_pointers = getattr(layer, "_disk_shard_pointers", None)
+        # The layer stores a numpy array: `array or []` raises for two or more shards.
+        pointers = [] if raw_pointers is None else [int(p) for p in raw_pointers]
+        if (
+            not pointers
+            or getattr(layer, "_cascade", False)
+            or getattr(layer, "_packed_result_layout", None) is not None
+        ):
+            return None
+        return (
+            pointers,
+            int(layer._disk_shard_size),
+            int(layer.head_dim),
+            int(layer.ngram_embedding.org_vocab_size),
+        )
 
     @staticmethod
     def _native_draft_ring(registrations: list[PleOffloadRegistration]):
@@ -969,17 +1047,25 @@ class PleOffloadRunner:
         assert registration.fast_lane_geometry is not None
         max_reqs, max_tokens = registration.fast_lane_geometry
         layer = next(iter(self._layers.values()))
-        reader = layer.ngram_embedding._cpu_reader
         targets = sorted(
             next(iter(self._worker_targets[0].values())), key=lambda t: t.tp_rank
         )
+        fp8 = self._fast_lane_fp8_shards(layer)
+        if fp8 is not None:
+            shard_ptrs, shard_rows, row_bytes, num_rows = fp8
+            table_ptr = shard_ptrs[0]
+        else:
+            reader = layer.ngram_embedding._cpu_reader
+            shard_ptrs, shard_rows = [], 0
+            table_ptr = reader.data.ctypes.data
+            row_bytes, num_rows = reader.data.shape[1], reader.logical_rows
         handle = torch.ops._C.ple_fast_lane_start(
             request,
             max_reqs,
             max_tokens,
-            reader.data.ctypes.data,
-            reader.data.shape[1],
-            reader.logical_rows,
+            table_ptr,
+            row_bytes,
+            num_rows,
             layer.layer_multipliers.tolist(),
             layer.ngram_heads_vocab_sizes.tolist(),
             layer.ngram_heads_offsets.tolist(),
@@ -990,10 +1076,15 @@ class PleOffloadRunner:
             50_000,
             self._clamp_input_ids,
             *self._native_draft_ring(registrations),
+            shard_ptrs,
+            shard_rows,
+            fp8 is None,
         )
         self._fast_lane = FastLaneOwner(request, handle)
         logger.info(
-            "PLE fast lane serving %d TP result buffer(s) natively.", len(targets)
+            "PLE fast lane serving %d TP result buffer(s) natively (%s rows).",
+            len(targets),
+            "IQ4_NL" if fp8 is None else f"FP8 x{len(shard_ptrs)} shards",
         )
 
     def _start_draft_prefetch(self, registrations: list[PleOffloadRegistration]):
@@ -1215,3 +1306,10 @@ class PleOffloadRunner:
                         with torch.cuda.stream(target.copy_stream):
                             destination.copy_(result, non_blocking=True)
                             target.sem.signal(target.copy_stream)
+
+        # Every layer has read this request's inputs; the connector may now
+        # stage the next request into the shared input buffers.
+        for dp_rank, request in requests_by_dp.items():
+            done = self._input_bufs[dp_rank].request_done_buf
+            if done is not None and request.seq > 0:
+                done[0] = request.seq

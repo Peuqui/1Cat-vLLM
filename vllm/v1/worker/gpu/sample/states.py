@@ -17,9 +17,12 @@ _NP_INT64_MAX = np.iinfo(np.int64).max
 
 class SamplingStates:
     def __init__(self, max_num_reqs: int, vocab_size: int):
+        # Graph-owned views retain the cheap identity-temperature kernel.
+        self.capture_mode = False
         self.max_num_reqs = max_num_reqs
         self.vocab_size = vocab_size
         self._topk_runtime = bind_topk_topp_runtime()
+        self._topk_runtime.no_host_sync = True
 
         self.temperature = UvaBackedTensor(max_num_reqs, dtype=torch.float32)
         self.top_k = UvaBackedTensor(max_num_reqs, dtype=torch.int32)
@@ -27,11 +30,14 @@ class SamplingStates:
         self.min_p = UvaBackedTensor(max_num_reqs, dtype=torch.float32)
         self.seeds = UvaBackedTensor(max_num_reqs, dtype=torch.int64)
 
-        # Initialize top_k and top_p manually because 0 is an invalid value for them.
+        # Initialize top_k and top_p across every rotating UVA pool slot
+        # because 0 is an invalid value for them.
         self.top_k.np.fill(self.vocab_size)
-        self.top_k.copy_to_uva()
+        for _ in range(self.top_k.pool.max_concurrency):
+            self.top_k.copy_to_uva()
         self.top_p.np.fill(1.0)
-        self.top_p.copy_to_uva()
+        for _ in range(self.top_p.pool.max_concurrency):
+            self.top_p.copy_to_uva()
 
         self.num_logprobs = np.empty(self.max_num_reqs, dtype=np.int32)
         # -1 means no logprobs are requested.
@@ -73,7 +79,7 @@ class SamplingStates:
         idx_mapping_np: np.ndarray,
     ) -> None:
         temp_np = self.temperature.np[idx_mapping_np]
-        if np.all((temp_np == 0.0) | (temp_np == 1.0)):
+        if not self.capture_mode and np.all((temp_np == 0.0) | (temp_np == 1.0)):
             # No request requires temperature. Skip the kernel launch.
             return
 

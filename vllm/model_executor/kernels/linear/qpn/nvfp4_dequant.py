@@ -22,9 +22,12 @@ bytes hold the 16 nibbles of the group's 16 k in the order
 Scales are one fp8-e4m3fn byte per ``(tile, group, lane)``.
 """
 
+import functools
+
 import torch
 
 from vllm._sm70.policy import register_policy_op
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -136,6 +139,16 @@ def _nvfp4_qpn2_dequant_kernel(
     tl.store(out_ptr + base_idx + 8, v1.to(tl.float16), mask=m3)
 
 
+@functools.cache
+def _groups_per_block(device_index: int) -> int:
+    # Swept with 8 warps at the Qwen3.8-27B TP2 shapes (2026-10-23): on Turing
+    # 64 groups hold 128 values per thread, past Triton's register budget
+    # there, and 16 run 2.2x faster (17408 x 5120: 1.090 -> 0.496 ms, 460
+    # GB/s); on Volta 64 stays the fastest (34816 x 5120: 1.83 ms vs 2.19 ms
+    # for 32 groups and 4 warps).
+    return 16 if current_platform.is_device_capability((7, 5), device_index) else 64
+
+
 def nvfp4_qpn2_dequant(
     codes: torch.Tensor,
     scales: torch.Tensor,
@@ -149,9 +162,7 @@ def nvfp4_qpn2_dequant(
     tiles = n // 32
     if out is None:
         out = torch.empty(n, k, dtype=torch.float16, device=codes.device)
-    # 64 groups per program with 8 warps was the fastest of the swept
-    # configurations on Volta (34816 x 5120: 1.83 ms vs 2.19 ms for 32 / 4).
-    groups_per_block = 64
+    groups_per_block = _groups_per_block(codes.device.index)
     grid = (tiles, triton.cdiv(groups, groups_per_block))
     codes32 = codes.view(torch.int32)
     # The scales are fp8-e4m3fn bytes; Triton on these devices reads them as
@@ -214,8 +225,10 @@ def nvfp4_qpn2_dense_linear(
     return torch.ops.vllm.nvfp4_qpn2_dense_linear(x, codes, scales, global_scale, n, k)
 
 
-# Mirror of ``kQpn2DispatchMaxRows`` in nvfp4_qpn2_sm70.cu.
-QPN2_DISPATCH_MAX_ROWS = 32
+# A native launch still admits at most 32 rows. Larger short batches reuse
+# that kernel in row chunks; only the Python dispatch range reaches 128.
+QPN2_NATIVE_MAX_ROWS = 32
+QPN2_DISPATCH_MAX_ROWS = 128
 
 
 def _nvfp4_qpn2_dispatch_linear(
@@ -239,17 +252,32 @@ def _nvfp4_qpn2_dispatch_linear(
         from vllm._sm70.policy import call_native
 
         out = torch.empty((x.shape[0], n), dtype=x.dtype, device=x.device)
-        call_native(
-            sm70_ops.nvfp4_qpn2_gemm_sm70_out,
-            native_policy,
-            out,
-            x,
-            codes,
-            scales,
-            global_scale,
-            split_k,
-            accumulator_chains,
-        )
+        if x.shape[0] <= QPN2_NATIVE_MAX_ROWS:
+            call_native(
+                sm70_ops.nvfp4_qpn2_gemm_sm70_out,
+                native_policy,
+                out,
+                x,
+                codes,
+                scales,
+                global_scale,
+                split_k,
+                accumulator_chains,
+            )
+            return out
+        for start in range(0, x.shape[0], QPN2_NATIVE_MAX_ROWS):
+            count = min(QPN2_NATIVE_MAX_ROWS, x.shape[0] - start)
+            call_native(
+                sm70_ops.nvfp4_qpn2_gemm_sm70_out,
+                native_policy,
+                out.narrow(0, start, count),
+                x.narrow(0, start, count),
+                codes,
+                scales,
+                global_scale,
+                split_k,
+                accumulator_chains,
+            )
         return out
     return _nvfp4_qpn2_dense_linear(x, codes, scales, global_scale, n, k)
 
@@ -288,7 +316,7 @@ def nvfp4_qpn2_dispatch_linear(
     accumulator_chains: int,
     native_policy: list[str] | None = None,
 ) -> torch.Tensor:
-    """QPN2 kernels for M <= 32, dequantization plus cuBLAS above.
+    """Chunked QPN2 for M <= 128, dequantization plus cuBLAS above.
 
     The split is decided at run time inside the op.
     """

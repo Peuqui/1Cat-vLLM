@@ -3,10 +3,12 @@
 """Qwen4Exp position-learning enhancement layers."""
 
 import ctypes
+import functools
 import math
 import os
 import resource
 import time
+import weakref
 from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -36,7 +38,10 @@ from vllm.model_executor.kernels.ple.ngram import (
     SM70_PLE_NGRAM,
     sm70_ple_ngram_ids,
 )
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.linear import (
+    ReplicatedLinear,
+    UnquantizedLinearMethod,
+)
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
@@ -103,11 +108,13 @@ from ..common.ple import (
     plan_ple_placement,
     ple_cascade_configured,
     ple_disk_mask,
+    ple_disk_row_cache_bytes,
     ple_host_budget_bytes,
     ple_host_reserve_bytes,
     ple_vram_reserve_bytes,
     total_host_bytes,
 )
+from ..common.ple_row_cache import PLERowCache
 
 _MASK64 = (1 << 64) - 1
 _SPLITMIX_GAMMA = 0x9E3779B97F4A7C15
@@ -179,21 +186,77 @@ def _advise_random_file_access(tensor: torch.Tensor) -> str:
     return mapped_path
 
 
+@functools.cache
+def _libc() -> ctypes.CDLL:
+    # Loaded once: the disk tier advises pages on every decode step.
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+    libc.madvise.restype = ctypes.c_int
+    return libc
+
+
+@functools.cache
+def _page_size() -> int:
+    return os.sysconf("SC_PAGE_SIZE")
+
+
+@functools.cache
+def _page_table_span() -> int:
+    """Bytes one page table maps: the most a single read fault maps at once.
+
+    A fault maps neighbouring cached pages along (fault-around) or a whole
+    large folio, but never beyond the page table of the faulting address.
+    """
+    page_size = _page_size()
+    return page_size * (page_size // np.dtype(np.int64).itemsize)
+
+
+def _madvise(address: int, length: int, advice: int) -> None:
+    if _libc().madvise(address, length, advice):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
 def _madvise_mapped_tensor(tensor: torch.Tensor, advice: int) -> None:
     """Apply one madvise value to the pages a mapped CPU tensor covers."""
-    page_size = os.sysconf("SC_PAGE_SIZE")
+    page_size = _page_size()
     address = tensor.data_ptr()
     byte_count = tensor.numel() * tensor.element_size()
     aligned_address = address - address % page_size
     aligned_end = (address + byte_count + page_size - 1) // page_size * page_size
-    libc = ctypes.CDLL(None, use_errno=True)
-    if libc.madvise(
-        ctypes.c_void_p(aligned_address),
-        ctypes.c_size_t(aligned_end - aligned_address),
-        advice,
-    ):
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error))
+    _madvise(aligned_address, aligned_end - aligned_address, advice)
+
+
+def _fault_spans(
+    addresses: np.ndarray,
+    row_bytes: int,
+    lower: np.ndarray,
+    upper: np.ndarray,
+) -> list[tuple[int, int]]:
+    """The (address, length) spans reading rows at these addresses can map.
+
+    Every page table a row lies in, clipped to the row's own [lower, upper)
+    so the span stays inside its mapping. Unmapping these leaves nothing the
+    reads mapped behind, while touching a few page tables instead of whole
+    shards.
+    """
+    if addresses.size == 0:
+        return []
+    table_span = _page_table_span()
+    starts = (
+        np.concatenate((addresses, addresses + (row_bytes - 1)))
+        // table_span
+        * table_span
+    )
+    low = np.maximum(starts, np.concatenate((lower, lower)))
+    high = np.minimum(starts + table_span, np.concatenate((upper, upper)))
+    spans = np.unique(np.stack((low, high), axis=1), axis=0)
+    return [(int(start), int(end - start)) for start, end in spans.tolist()]
+
+
+def _advise_spans(spans: list[tuple[int, int]], advice: int) -> None:
+    for address, length in spans:
+        _madvise(address, length, advice)
 
 
 @triton.jit
@@ -616,6 +679,49 @@ def _should_use_pinned_host_ple(config: Qwen4ExpTextConfig) -> bool:
     return capability is not None and capability.major < 8
 
 
+# cudaHostRegisterPortable | cudaHostRegisterMapped. On a UVA system this is
+# what cudaHostRegisterDefault already means; it is spelled out because the
+# UVA gather depends on the mapping (get_cuda_view_from_cpu_tensor asks
+# cudaHostGetDevicePointer for the device address of registered memory).
+_CUDA_HOST_REGISTER_PORTABLE_MAPPED = 0x01 | 0x02
+
+
+def _unregister_host_ptr(ptr: int) -> None:
+    # Runs only when the table is garbage collected; process exit releases
+    # the registration together with the CUDA context.
+    torch.cuda.cudart().cudaHostUnregister(ptr)
+
+
+def _pin_host_tensor_exact(tensor: torch.Tensor) -> None:
+    """Page-lock a CPU tensor at exactly its own size.
+
+    ``pin_memory=True`` goes through torch's CachingHostAllocator, which
+    rounds every request up to the next power of two before allocating
+    (torch 2.10 ATen/core/CachingHostAllocator.h:251,278), so an 11.92 GiB
+    per-rank PLE share pinned 16 GiB. Registering an ordinary allocation pins
+    ``nbytes`` and nothing more -- the same bypass vLLM's
+    simple_kv_offload/cuda_mem_ops.py:pin_tensor uses for its CPU KV cache.
+    """
+    ptr = tensor.data_ptr()
+    err = torch.cuda.cudart().cudaHostRegister(
+        ptr, tensor.nbytes, _CUDA_HOST_REGISTER_PORTABLE_MAPPED
+    )
+    if err.value != 0:
+        raise RuntimeError(
+            f"cudaHostRegister of the {format_gib(tensor.nbytes)} PLE host "
+            f"share failed: {err}"
+        )
+    if not tensor.is_pinned():
+        # get_cuda_view_from_cpu_tensor would otherwise take its unpinned
+        # branch and cudaHostAlloc a second full copy of the table.
+        torch.cuda.cudart().cudaHostUnregister(ptr)
+        raise RuntimeError("PLE host share is not pinned after cudaHostRegister")
+    finalizer = weakref.finalize(tensor, _unregister_host_ptr, ptr)
+    # ``atexit`` is a documented writable property; typeshed's __slots__
+    # declaration does not list it.
+    finalizer.atexit = False  # type: ignore[misc]
+
+
 class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
     """TP-sharded FP8 PLE table split between device memory and pinned host.
 
@@ -762,24 +868,27 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             parallel.data_parallel_size_local
         )
         host_reserve = ple_host_reserve_bytes(host_total)
+        row_cache = ple_disk_row_cache_bytes(get_current_vllm_config().kernel_config)
         capped = cap_host_budget_bytes(
             budget_bytes=budget,
             available_bytes=host_available,
             reserve_bytes=host_reserve,
             ranks_sharing_host=ranks,
+            row_cache_bytes=row_cache,
         )
         if capped == budget:
             return budget
         logger.warning(
             "Qwen4Exp PLE host budget cut from %s to %s: %s host memory "
-            "available, %s kept in reserve, shared by %d tensor-parallel ranks. "
-            "The rest of the table stays on the device or goes to the disk "
-            "tier; if the requested context no longer fits, the KV allocator "
-            "reports the reachable max_model_len.",
+            "available, %s kept in reserve, %s for the disk row cache, shared by "
+            "%d tensor-parallel ranks. The rest of the table stays on the device "
+            "or goes to the disk tier; if the requested context no longer fits, "
+            "the KV allocator reports the reachable max_model_len.",
             format_gib(budget),
             format_gib(capped),
             format_gib(host_available),
             format_gib(host_reserve),
+            format_gib(row_cache),
             ranks,
         )
         return capped
@@ -863,8 +972,9 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             (placement.host_rows, self.embedding_dim),
             dtype=self._meta_weight_dtype,
             device="cpu",
-            pin_memory=placement.host_rows > 0,
         )
+        if placement.host_rows > 0:
+            _pin_host_tensor_exact(host_storage)
         # Publish only a complete allocation so a host allocation failure
         # cannot leave the idempotent path pointing at a half-built table.
         self.ple_device_table = device_table
@@ -1191,7 +1301,9 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
         )
         self._disk_shards: list[torch.Tensor | None] = []
         self._disk_shard_arrays: list[np.ndarray] = []
-        self._disk_shard_pointers: list[int] = []
+        self._disk_shard_pointers = np.empty(0, dtype=np.int64)
+        self._disk_shard_page_starts = np.empty(0, dtype=np.int64)
+        self._disk_shard_page_ends = np.empty(0, dtype=np.int64)
         self._disk_mapped_paths: set[str] = set()
         self._disk_row_kernel: MappedRowGatherKernel | None = None
         runtime = get_current_vllm_config_or_none()
@@ -1205,6 +1317,11 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
         self._disk_row_gather = bool(
             getattr(self._kernel_config, "ple_disk_row_gather", True)
         )
+        self._disk_prefetch_window_bytes = (
+            getattr(self._kernel_config, "ple_disk_prefetch_window_kib", 0) << 10
+        )
+        self._profile_disk_gathers = envs.VLLM_PLE_DISK_OFFLOAD_PROFILE
+        self._disk_row_cache: PLERowCache | None = None
         self._disk_executor: ThreadPoolExecutor | None = None
         from .gguf_embedding import (
             Qwen4ExpPackedGGUFEmbedding,
@@ -1268,6 +1385,18 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
                 self.split_ngram_parts,
                 num_threads,
             )
+            row_cache_bytes = (
+                ple_disk_row_cache_bytes(runtime.kernel_config)
+                if runtime is not None
+                else 0
+            )
+            if row_cache_bytes:
+                self._disk_row_cache = PLERowCache(row_cache_bytes, self.head_dim)
+                logger.info(
+                    "Qwen4Exp PLE disk row cache: %s GiB for %d rows.",
+                    format_gib(row_cache_bytes),
+                    self._disk_row_cache.capacity_rows,
+                )
         elif _should_use_pinned_host_ple(config):
             if quant_method is None:
                 raise NotImplementedError(
@@ -1385,7 +1514,9 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
             return
         # Read from the mapped checkpoint; only the ids that belong to the
         # disk tier are touched.
-        output_rows.numpy()[on_disk] = self._gather_mapped_rows(disk_ids)
+        output_rows.numpy()[on_disk] = self._profiled_gather(
+            disk_ids, ngram_ids.shape[0]
+        )
 
     @staticmethod
     def _shift_precompute(
@@ -1676,8 +1807,31 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
             id_blocks.append(ids[request_indices, adjusted_columns])
         return torch.cat(id_blocks, dim=-1)
 
-    def _release_mapped_pages(self, shard: torch.Tensor) -> None:
-        """Unmap the pages of a file-backed shard this process has read.
+    def _retain_disk_shard_views(self) -> None:
+        """Keep byte views, base addresses and page bounds of the loaded shards.
+
+        The gathers index the views and compute row addresses from the bases,
+        so loading builds them once.
+        """
+        self._disk_shard_arrays = [
+            shard.view(torch.uint8).numpy()
+            for shard in self._disk_shards
+            if shard is not None
+        ]
+        self._disk_shard_pointers = np.array(
+            [array.ctypes.data for array in self._disk_shard_arrays], dtype=np.int64
+        )
+        page_size = _page_size()
+        ends = self._disk_shard_pointers + np.array(
+            [array.nbytes for array in self._disk_shard_arrays], dtype=np.int64
+        )
+        self._disk_shard_page_starts = (
+            self._disk_shard_pointers // page_size * page_size
+        )
+        self._disk_shard_page_ends = (ends + page_size - 1) // page_size * page_size
+
+    def _release_rows(self, shard_indices: np.ndarray, addresses: np.ndarray) -> None:
+        """Unmap the checkpoint pages reading these rows has mapped.
 
         Only with kernel_config.ple_disk_release_pages. The pages stay in the page
         cache, so reading them again is a cheap minor fault, but a mapped page
@@ -1685,23 +1839,52 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
         1.9 GiB of the checkpoint after twelve disk-tier requests while the
         kernel swapped other processes out (2026-09-23). The shards are
         private file mappings nobody writes, so the file still holds every
-        byte.
+        byte. A read fault maps cached neighbours along (fault-around) or a
+        whole large folio, but never beyond its page table, so the page tables
+        of the rows are released. Unmapping the whole shards instead walked
+        hundreds of megabytes of page tables per shard on every decode step.
 
         Only file-backed shards may be released: on anonymous memory
         MADV_DONTNEED discards the contents. Loading records the mapped file
         of every shard it accepts (_advise_random_file_access refuses others).
         """
         if self._release_disk_pages and self._disk_mapped_paths:
-            _madvise_mapped_tensor(shard, _MADV_DONTNEED)
+            spans = _fault_spans(
+                addresses,
+                self.head_dim,
+                self._disk_shard_page_starts[shard_indices],
+                self._disk_shard_page_ends[shard_indices],
+            )
+            _advise_spans(spans, _MADV_DONTNEED)
 
     def _gather_mapped_rows(self, flat_ids: np.ndarray) -> np.ndarray:
+        """Serve the given PLE rows, from the row cache where it holds them.
+
+        Shared by the whole-table disk lane and by the cascade's disk tier.
+        Without kernel_config.ple_disk_row_cache_gib every row is read from the mapped
+        checkpoint.
+        """
+        cache = self._disk_row_cache
+        if cache is None:
+            return self._read_mapped_rows(flat_ids)
+        rows = np.empty((flat_ids.size, self.head_dim), dtype=np.uint8)
+        missed = cache.lookup(flat_ids, rows)
+        if missed.any():
+            missed_ids = flat_ids[missed]
+            read = self._read_mapped_rows(missed_ids)
+            rows[missed] = read
+            cache.insert(missed_ids, read)
+        return rows
+
+    def _read_mapped_rows(self, flat_ids: np.ndarray) -> np.ndarray:
         """Read the given PLE rows from the mapped checkpoint shards.
 
-        Short requests copy their rows straight from the retained mappings;
-        longer ones read sorted unique ids per shard, which keeps the mmap
-        reads local, and read the shards in parallel where a thread pool is
-        configured. Shared by the whole-table disk lane and by the cascade's
-        disk tier.
+        The native row gather copies the rows in address order and requests
+        missing pages a bounded window ahead of the copy. Without it, short
+        requests copy their rows straight from the retained mappings; longer
+        ones read sorted unique ids per shard, which keeps the mmap reads
+        local, and read the shards in parallel where a thread pool is
+        configured.
         """
         if any(shard is None for shard in self._disk_shards):
             raise RuntimeError("PLE disk lookup started before every shard was loaded")
@@ -1710,13 +1893,14 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
                 (flat_ids.size, self.head_dim), dtype=torch.uint8, device="cpu"
             )
             self._disk_row_kernel.apply(torch.from_numpy(flat_ids), rows)
-            if self._release_disk_pages:
-                for index in np.unique(flat_ids // self._disk_shard_size):
-                    shard = self._disk_shards[int(index)]
-                    assert shard is not None
-                    self._release_mapped_pages(shard)
+            shard_indices, local_rows = np.divmod(flat_ids, self._disk_shard_size)
+            self._release_rows(
+                shard_indices,
+                self._disk_shard_pointers[shard_indices] + local_rows * self.head_dim,
+            )
             return rows.numpy()
         shard_size = self._disk_shard_size
+        row_bytes = self.head_dim
 
         # Decode moves only a few dozen rows. Per-shard NumPy dispatch and the
         # thread pool cost more than copying these FP8 rows from their retained
@@ -1730,22 +1914,15 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
                     f"[{min_id}, {max_id}] for "
                     f"{self.ngram_embedding.org_vocab_size} rows"
                 )
-            rows = np.empty((flat_ids.size, self.head_dim), dtype=np.uint8)
-            row_bytes = self.head_dim
+            shard_indices, local_rows = np.divmod(flat_ids, shard_size)
+            addresses = (
+                self._disk_shard_pointers[shard_indices] + local_rows * row_bytes
+            )
+            rows = np.empty((flat_ids.size, row_bytes), dtype=np.uint8)
             rows_ptr = rows.ctypes.data
-            touched_shards: set[int] = set()
-            for output_row, row_id in enumerate(flat_ids.tolist()):
-                shard_index, local_row = divmod(row_id, shard_size)
-                ctypes.memmove(
-                    rows_ptr + output_row * row_bytes,
-                    self._disk_shard_pointers[shard_index] + local_row * row_bytes,
-                    row_bytes,
-                )
-                touched_shards.add(shard_index)
-            for shard_index in touched_shards:
-                shard = self._disk_shards[shard_index]
-                assert shard is not None
-                self._release_mapped_pages(shard)
+            for output_row, address in enumerate(addresses.tolist()):
+                ctypes.memmove(rows_ptr + output_row * row_bytes, address, row_bytes)
+            self._release_rows(shard_indices, addresses)
             return rows
 
         sorted_ids, inverse = np.unique(flat_ids, return_inverse=True)
@@ -1769,11 +1946,10 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
 
         def gather_shard(task: tuple[int, int, int]) -> None:
             shard_index, start, end = task
-            shard = self._disk_shards[shard_index]
-            assert shard is not None
             local_ids = sorted_ids[start:end] - shard_index * shard_size
+            addresses = self._disk_shard_pointers[shard_index] + local_ids * row_bytes
             sorted_output[start:end] = self._disk_shard_arrays[shard_index][local_ids]
-            self._release_mapped_pages(shard)
+            self._release_rows(np.full(local_ids.size, shard_index), addresses)
 
         executor = getattr(self, "_disk_executor", None)
         if executor is None or len(tasks) == 1:
@@ -1784,6 +1960,31 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
                 pass
         return np.take(sorted_output, inverse, axis=0)
 
+    def _profiled_gather(self, flat_ids: np.ndarray, num_tokens: int) -> np.ndarray:
+        """_gather_mapped_rows, logged per request with
+        VLLM_PLE_DISK_OFFLOAD_PROFILE. Serves the whole-table disk lane and the
+        cascade's disk tier alike."""
+        if not self._profile_disk_gathers:
+            return self._gather_mapped_rows(flat_ids)
+        cache = self._disk_row_cache
+        hits_before = cache.hits if cache is not None else 0
+        faults_before = resource.getrusage(resource.RUSAGE_SELF)
+        started = time.perf_counter()
+        rows = self._gather_mapped_rows(flat_ids)
+        wall_ms = (time.perf_counter() - started) * 1000.0
+        faults_after = resource.getrusage(resource.RUSAGE_SELF)
+        logger.info(
+            "PLE disk mmap gather: tokens=%d rows=%d cached=%d wall=%.3f ms "
+            "major_faults=%d minor_faults=%d",
+            num_tokens,
+            flat_ids.size,
+            cache.hits - hits_before if cache is not None else 0,
+            wall_ms,
+            faults_after.ru_majflt - faults_before.ru_majflt,
+            faults_after.ru_minflt - faults_before.ru_minflt,
+        )
+        return rows
+
     def _disk_embedding_lookup(
         self,
         ngram_ids: torch.Tensor,
@@ -1792,34 +1993,11 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
         """Gather mapped FP8 shard rows in logical-ID order (whole table)."""
         if output.dtype not in (torch.uint8, torch.float8_e4m3fn):
             raise RuntimeError("PLE disk lookup currently requires FP8 output")
-        profile = envs.VLLM_PLE_DISK_OFFLOAD_PROFILE
-        if profile:
-            faults_before = resource.getrusage(resource.RUSAGE_SELF)
-            started = time.perf_counter()
         flat_ids = ngram_ids.reshape(-1).numpy()
         if flat_ids.size == 0:
             return
-        if self._disk_row_kernel is not None:
-            self._disk_row_kernel.apply(ngram_ids, output.view(torch.uint8))
-            if self._release_disk_pages:
-                for index in np.unique(flat_ids // self._disk_shard_size):
-                    shard = self._disk_shards[int(index)]
-                    assert shard is not None
-                    self._release_mapped_pages(shard)
-        else:
-            rows = self._gather_mapped_rows(flat_ids)
-            output.view(torch.uint8).reshape(-1, self.head_dim).numpy()[:] = rows
-        if profile:
-            faults_after = resource.getrusage(resource.RUSAGE_SELF)
-            logger.info(
-                "PLE disk mmap gather: tokens=%d rows=%d wall=%.3f ms "
-                "major_faults=%d minor_faults=%d",
-                ngram_ids.shape[0],
-                flat_ids.size,
-                (time.perf_counter() - started) * 1000.0,
-                faults_after.ru_majflt - faults_before.ru_majflt,
-                faults_after.ru_minflt - faults_before.ru_minflt,
-            )
+        rows = self._profiled_gather(flat_ids, ngram_ids.shape[0])
+        output.view(torch.uint8).reshape(-1, self.head_dim).numpy()[:] = rows
 
     def forward_impl(  # type: ignore[override]
         self,
@@ -2108,22 +2286,16 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
                 raise RuntimeError(
                     f"PLE disk offload did not load shards: {missing_shards}"
                 )
-            self._disk_shard_arrays = [
-                shard.view(torch.uint8).numpy()
-                for shard in self._disk_shards
-                if shard is not None
-            ]
-            self._disk_shard_pointers = [
-                array.ctypes.data for array in self._disk_shard_arrays
-            ]
+            self._retain_disk_shard_views()
             self._disk_row_kernel, row_admission = prepare_mapped_row_gather(
-                pointers=self._disk_shard_pointers,
+                pointers=self._disk_shard_pointers.tolist(),
                 shard_size=self._disk_shard_size,
                 num_rows=self.ngram_embedding.org_vocab_size,
                 row_bytes=self.head_dim,
                 file_backed=bool(self._disk_mapped_paths),
                 enabled=self._disk_row_gather,
                 cache_bytes=getattr(self._kernel_config, "ple_row_cache_mib", 0) << 20,
+                prefetch_window_bytes=self._disk_prefetch_window_bytes,
             )
             if self._kernel_config is not None:
                 self._kernel_config.ple_disk_row_readers[self.layer_name] = (
@@ -2539,7 +2711,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         if (
             getattr(self, "_prefill_short_conv", False)
             and current_platform.is_device_capability(70)
-            and hidden_size == 10240
+            and hidden_size in (8192, 10240)
             and state_len == 9
             and self.short_conv_dilation == 3
             and conv_weights.shape == (hidden_size, 4)
@@ -2676,12 +2848,19 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             existing_state = conv_state.index_select(0, state_indices)
             existing_base_state = existing_state[..., :state_len]
             update_mask = valid_state & (lengths.to(device=conv_state.device) > 0)
+            mask_3d = update_mask.view(num_prefills, 1, 1)
             safe_next_state = torch.where(
-                update_mask.view(num_prefills, 1, 1),
+                mask_3d,
                 next_state.to(conv_state.dtype),
                 existing_base_state,
             )
             existing_state[..., :state_len] = safe_next_state
+            if existing_state.size(-1) > state_len:
+                existing_state[..., state_len:] = torch.where(
+                    mask_3d,
+                    torch.zeros_like(existing_state[..., state_len:]),
+                    existing_state[..., state_len:],
+                )
             conv_state.index_copy_(0, state_indices, existing_state)
         return _ple_output_rows(output, output_start, output_rows)
 
@@ -2776,12 +2955,19 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         if have_state:
             existing_base_state = existing_state[..., :state_len]
             update_mask = valid_state & (lengths.to(device=conv_state.device) > 0)
+            mask_3d = update_mask.view(num_prefills, 1, 1)
             safe_next_state = torch.where(
-                update_mask.view(num_prefills, 1, 1),
+                mask_3d,
                 next_state.to(conv_state.dtype),
                 existing_base_state,
             )
             existing_state[..., :state_len] = safe_next_state
+            if existing_state.size(-1) > state_len:
+                existing_state[..., state_len:] = torch.where(
+                    mask_3d,
+                    torch.zeros_like(existing_state[..., state_len:]),
+                    existing_state[..., state_len:],
+                )
             conv_state.index_copy_(0, state_indices, existing_state)
         return output
 
@@ -2810,21 +2996,23 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         """
         num_reqs = spec_state_indices_tensor.numel()
         hidden_size = x_spec.size(-1)
+        cap_qlen = conv_state.shape[-1] - 8
         if (
             layer_policy().value("ple_spec_conv")
             and 1 <= num_reqs <= 8
-            and spec_query_len == 5
+            and 5 <= cap_qlen <= 8
+            and 1 <= spec_query_len <= cap_qlen
             and self.conv_state_len == 9
             and self.short_conv_dilation == 3
-            and 1 <= x_spec.shape[0] <= 40
-            and x_spec.shape[1] == 10240
+            and 1 <= x_spec.shape[0] <= 64
+            and x_spec.shape[1] in (8192, 10240)
             and x_spec.is_cuda
             and x_spec.dtype == torch.float16
             and x_spec.is_contiguous()
-            and conv_weights.shape == (10240, 4)
+            and conv_weights.shape == (x_spec.shape[1], 4)
             and conv_weights.dtype == torch.float16
             and conv_weights.is_contiguous()
-            and conv_state.shape[1:] == (10240, 13)
+            and conv_state.shape[1:] == (x_spec.shape[1], 8 + cap_qlen)
             and conv_state.dtype in (torch.float16, torch.float32)
             and all(
                 t.dtype == torch.int32 and t.is_cuda and t.is_contiguous()
@@ -2846,7 +3034,10 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
                 spec_query_start_loc,
                 num_accepted_tokens,
             )
-            logger.info_once("SM70 MTP4 PLE rollback/conv/SiLU/state fusion enabled.")
+            logger.info_once(
+                "SM70 MTP%d PLE rollback/conv/SiLU/state fusion enabled.",
+                cap_qlen - 1,
+            )
             return output
         # Use a fixed packing width instead of synchronizing on lengths.max().
         max_len = spec_query_len
@@ -3151,6 +3342,23 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         )
         return _ple_output_rows(result, output_start, output_rows)
 
+    def _supports_sm70_ple_prefetch(self) -> bool:
+        """Whether Layer-0/Layer-1 async pinned-host PLE gather can run."""
+        if self._sm70_hcx_diagnostics:
+            return False
+        ple_emb = self.ple_embedding
+        if not hasattr(ple_emb, "embedding_dim"):
+            return False
+        table = getattr(ple_emb, "ngram_embedding", None)
+        if not isinstance(table, Qwen4ExpPinnedHostEmbedding):
+            return False
+        if getattr(ple_emb, "_is_cpu_offloaded", False):
+            return bool(
+                (ple_policy().hybrid or getattr(ple_emb, "_pinned_decode", False))
+                and not getattr(ple_emb, "_cascade", False)
+            )
+        return True
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -3159,28 +3367,74 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         ngram_context: torch.Tensor,
         *,
         hc_sequence_parallel: bool = False,
+        prefetch_token: torch.Tensor | None = None,
     ) -> torch.Tensor:
         diagnostic = self._sm70_hcx_diagnostics
         input_ids = input_ids.reshape(-1)
         input_ids = snapshot_ple_diagnostic(
             input_ids, self.prefix + ":02_input_ids", diagnostic
         )
-        expected_rows = (
-            (input_ids.shape[0] + 3) // 4
-            if hc_sequence_parallel
-            else input_ids.shape[0]
-        )
+        if hc_sequence_parallel:
+            from vllm.distributed import get_tp_group
+
+            tp_size = get_tp_group().world_size
+            expected_rows = (input_ids.shape[0] + tp_size - 1) // tp_size
+        else:
+            tp_size = 1
+            expected_rows = input_ids.shape[0]
         if expected_rows != hidden_states.shape[0]:
             raise ValueError(
                 f"PLE expects {expected_rows} hidden rows for "
                 f"{input_ids.shape[0]} query tokens, got {hidden_states.shape[0]}"
             )
-        embeddings = self.ple_embedding(
-            hidden_states,
-            input_ids,
-            query_start_loc,
-            ngram_context,
-        )
+        if (
+            prefetch_token is not None
+            and not diagnostic
+            and not hc_sequence_parallel
+            and hasattr(self.ple_embedding, "embedding_dim")
+        ):
+            embeddings = torch.ops.vllm.qwen4_exp_ple_prefetch_finish(
+                prefetch_token,
+                hidden_states,
+                input_ids,
+                query_start_loc,
+                ngram_context,
+                self.prefix,
+                self.ple_embedding.embedding_dim,
+            )
+        else:
+            embeddings = self.ple_embedding(
+                hidden_states,
+                input_ids,
+                query_start_loc,
+                ngram_context,
+            )
+        if not diagnostic:
+            gated_value, normalized = torch.ops.vllm.qwen4_exp_ple_kv_gate_norm(
+                embeddings,
+                hidden_states,
+                self.prefix,
+                hc_sequence_parallel,
+            )
+            if hc_sequence_parallel:
+                from vllm.distributed import get_tp_group
+
+                from .sm70_hc_prefill_peer import hc_sequence_allgather_rows
+
+                normalized = hc_sequence_allgather_rows(normalized, input_ids.shape[0])
+                return torch.ops.vllm.qwen4_exp_ple_short_conv_rows(
+                    normalized,
+                    self.prefix,
+                    get_tp_group().rank_in_group,
+                    tp_size,
+                    gated_value,
+                )
+            torch.ops.vllm.qwen4_exp_ple_short_conv_add_inplace(
+                normalized,
+                gated_value,
+                self.prefix,
+            )
+            return gated_value
         embeddings = snapshot_ple_diagnostic(
             embeddings, self.prefix + ":02_embeddings", diagnostic
         )
@@ -3191,8 +3445,34 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             # Lookup/offload keeps its full-row ABI. Projection, gate and
             # grouped norms are row independent and need only this TP owner.
             embeddings = hc_sequence_shard_rows(embeddings)
-        key, _ = self.key_proj(embeddings)
-        value, _ = self.value_proj(embeddings)
+        if hasattr(self, "ple_shard_kv"):
+            from vllm.distributed import get_tp_group
+
+            group = get_tp_group()
+            communicator = getattr(group.device_communicator, "hc_ll_comm", None)
+            assert communicator is not None
+            order = tuple(communicator.order)
+            local_kv = _unpack_ple_shard_kv(self.ple_shard_kv)
+            if hc_sequence_parallel:
+                from .sm70_hc_prefill_peer import hc_sequence_allgather_rows
+
+                gathered_w = hc_sequence_allgather_rows(
+                    local_kv, 4 * local_kv.shape[0]
+                ).reshape(4, 3200, 1024)
+                key_w = torch.cat([gathered_w[r, :2560] for r in order], dim=0)
+                val_w = torch.cat([gathered_w[r, 2560:] for r in order], dim=0)
+                key = torch.mm(embeddings, key_w.T)
+                value = torch.mm(embeddings, val_w.T)
+            else:
+                local_out = torch.mm(embeddings, local_kv.T)
+                gathered = group.all_gather(local_out, dim=0).reshape(
+                    4, embeddings.shape[0], 3200
+                )
+                key = torch.cat([gathered[r, :, :2560] for r in order], dim=-1)
+                value = torch.cat([gathered[r, :, 2560:] for r in order], dim=-1)
+        else:
+            key, _ = self.key_proj(embeddings)
+            value, _ = self.value_proj(embeddings)
         key = snapshot_ple_diagnostic(key, self.prefix + ":03_key", diagnostic)
         value = snapshot_ple_diagnostic(value, self.prefix + ":04_value", diagnostic)
         token_count = hidden_states.shape[0]
@@ -3212,19 +3492,17 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             normalized, self.prefix + ":07_conv_input", diagnostic
         )
         if hc_sequence_parallel:
-            from vllm.distributed import get_tp_group
+            from .sm70_hc_prefill_peer import hc_sequence_allgather_rows
 
             # Convolution and its commit retain the original complete query,
             # segment metadata, causal history and state owner. Padding is not
             # committed; the returned residual is local again.
-            normalized = get_tp_group().all_gather(normalized, dim=0)[
-                : input_ids.shape[0]
-            ]
+            normalized = hc_sequence_allgather_rows(normalized, input_ids.shape[0])
         if hc_sequence_parallel:
             # Each TP owner emits only its residual rows. The existing family
             # still reads the full causal input and commits every base state.
             conv_output = torch.ops.vllm.qwen4_exp_ple_short_conv_rows(
-                normalized, self.prefix, get_tp_group().rank_in_group, 4
+                normalized, self.prefix, get_tp_group().rank_in_group, tp_size
             )
         else:
             conv_output = torch.zeros_like(normalized)
@@ -3237,6 +3515,506 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             conv_output, self.prefix + ":08_conv_output", diagnostic
         )
         return gated_value.flatten(-2) + conv_output
+
+
+def _unpack_ple_shard_kv(packed_kv: torch.Tensor) -> torch.Tensor:
+    return packed_kv.permute(0, 3, 1, 2, 4).contiguous().reshape(3200, 1024)
+
+
+def prepare_sm70_ple_storage(model: nn.Module, vllm_config: VllmConfig) -> None:
+    """Shard TP4 replicated PLE key/value projections onto the SM70 LL bus."""
+    if (
+        vllm_config.kernel_config.hc_weight_storage != "sharded"
+        or vllm_config.lora_config is not None
+        or vllm_config.kernel_config.sm70_hcx_diagnostics
+        or not hasattr(torch.ops._C, "qwen38_ple_kv_proj_tp4_sm70_out")
+        or not hasattr(torch.ops._C, "qwen38_ple_gate_norm_sm70_out")
+    ):
+        return
+    from vllm.distributed.parallel_state import get_tp_group
+
+    group = get_tp_group()
+    communicator = getattr(group.device_communicator, "hc_ll_comm", None)
+    if (
+        communicator is None
+        or not communicator.status["enabled"]
+        or getattr(communicator, "ple_pointers", None) is None
+    ):
+        return
+    rk = communicator.logical_rank
+    count = 0
+    for module in model.modules():
+        if not isinstance(module, Qwen4ExpPLELayer) or hasattr(module, "ple_shard_kv"):
+            continue
+        kw = getattr(module.key_proj, "weight", None)
+        vw = getattr(module.value_proj, "weight", None)
+        if not (
+            (module.hc_count, module.hidden_size, module.hc_hidden_size)
+            == (4, 2560, 10240)
+            and isinstance(kw, torch.Tensor)
+            and isinstance(vw, torch.Tensor)
+            and kw.is_cuda
+            and vw.is_cuda
+            and kw.dtype == vw.dtype == torch.float16
+            and kw.shape == (10240, 1024)
+            and vw.shape == (2560, 1024)
+            and getattr(module.key_proj, "bias", None) is None
+            and getattr(module.value_proj, "bias", None) is None
+            and isinstance(module.key_proj.quant_method, UnquantizedLinearMethod)
+            and isinstance(module.value_proj.quant_method, UnquantizedLinearMethod)
+        ):
+            continue
+        local_kv = torch.cat(
+            (
+                kw.detach()[rk * 2560 : (rk + 1) * 2560],
+                vw.detach()[rk * 640 : (rk + 1) * 640],
+            ),
+            dim=0,
+        )
+        packed_kv = (
+            local_kv.reshape(100, 32, 64, 2, 8)
+            .permute(0, 2, 3, 1, 4)
+            .contiguous()
+            .to(communicator.device)
+        )
+        module.register_buffer("ple_shard_kv", packed_kv, persistent=False)
+        for layer in (module.key_proj, module.value_proj):
+            layer.register_parameter(
+                "weight",
+                nn.Parameter(layer.weight.new_empty((0,)), requires_grad=False),
+            )
+            if hasattr(layer, "_sm70_dense_state"):
+                del layer._sm70_dense_state
+        count += 1
+    if count:
+        logger.info(
+            "Prepared %d lossless SM70 PLE KV shards; replicated banks released",
+            count,
+        )
+
+
+def _ple_eager_gate_norm(
+    layer: Qwen4ExpPLELayer,
+    hidden_states: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    token_count = hidden_states.shape[0]
+    key_3d = key.reshape(token_count, layer.hc_count, layer.hidden_size)
+    query_3d = hidden_states.reshape(token_count, layer.hc_count, layer.hidden_size)
+    key_norm = layer._apply_norm(layer.norm_key, key_3d)
+    query_norm = layer._apply_norm(layer.norm_query, query_3d)
+    gate = (key_norm * query_norm).sum(dim=-1, keepdim=True) / math.sqrt(
+        layer.hidden_size
+    )
+    gate = torch.sigmoid(gate.sign() * gate.abs().clamp_min(1e-6).sqrt())
+    gated_value = gate * value.unsqueeze(-2)
+    normalized = layer._apply_norm(layer.norm_conv, gated_value).flatten(-2)
+    return gated_value.flatten(-2), normalized
+
+
+def _ple_gate_norm_or_eager(
+    layer: Qwen4ExpPLELayer,
+    hidden_states: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    sm70_ok: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m = hidden_states.shape[0]
+    total_hd = int(hidden_states.shape[1]) if hidden_states.ndim == 2 else 0
+    hd = total_hd // 4
+    if (
+        sm70_ok
+        and total_hd in (8192, 10240)
+        and 1 <= m <= 64
+        and key.shape == (m, total_hd)
+        and value.shape == (m, hd)
+        and key.dtype == value.dtype == torch.float16
+        and key.is_contiguous()
+        and value.is_contiguous()
+        and key.data_ptr() % 16 == 0
+        and value.data_ptr() % 16 == 0
+    ):
+        gated_value = hidden_states.new_empty((m, total_hd))
+        normalized = hidden_states.new_empty((m, total_hd))
+        torch.ops._C.qwen38_ple_gate_norm_sm70_out(
+            gated_value,
+            normalized,
+            hidden_states,
+            key,
+            value,
+            0,
+            hidden_states,
+            layer.norm_key.weight,
+            layer.norm_query.weight,
+            layer.norm_conv.weight,
+            float(layer.norm_key.eps),
+        )
+        return gated_value, normalized
+    return _ple_eager_gate_norm(layer, hidden_states, key, value)
+
+
+def qwen4_exp_ple_kv_gate_norm(
+    embeddings: torch.Tensor,
+    hidden_states: torch.Tensor,
+    layer_name: str,
+    hc_sequence_parallel: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    layer = get_forward_context().no_compile_layers[layer_name]
+    m = hidden_states.shape[0]
+    total_hd = int(hidden_states.shape[1]) if hidden_states.ndim == 2 else 0
+    hd = total_hd // 4
+    sm70_ok = bool(
+        not envs.VLLM_BATCH_INVARIANT
+        and current_platform.is_device_capability((7, 0))
+        and hidden_states.is_cuda
+        and hidden_states.dtype == torch.float16
+        and hidden_states.ndim == 2
+        and total_hd in (8192, 10240)
+        and hidden_states.is_contiguous()
+        and hidden_states.data_ptr() % 16 == 0
+        and layer.norm_key.weight.shape == (total_hd,)
+        and layer.norm_key.weight.dtype == torch.float16
+        and layer.norm_key.weight.is_contiguous()
+        and layer.norm_query.weight.is_contiguous()
+        and layer.norm_conv.weight.is_contiguous()
+        and hasattr(torch.ops._C, "qwen38_ple_gate_norm_sm70_out")
+    )
+    if hasattr(layer, "ple_shard_kv"):
+        from vllm.distributed.parallel_state import get_tp_group
+
+        group = get_tp_group()
+        communicator = getattr(group.device_communicator, "hc_ll_comm", None)
+        assert communicator is not None
+        if (
+            not hc_sequence_parallel
+            and sm70_ok
+            and total_hd == 10240
+            and 1 <= m <= 64
+            and not torch.backends.cuda.matmul.allow_fp16_accumulation
+            and embeddings.ndim == 2
+            and embeddings.shape == (m, 1024)
+            and embeddings.is_cuda
+            and embeddings.is_contiguous()
+            and embeddings.dtype in (torch.uint8, torch.float16)
+            and embeddings.data_ptr() % (8 if embeddings.dtype == torch.uint8 else 16)
+            == 0
+            and hasattr(communicator, "apply_ple")
+        ):
+            scale = (
+                layer._get_embedding_weight_scale()
+                if embeddings.dtype == torch.uint8
+                else None
+            )
+            if embeddings.dtype != torch.uint8 or (
+                scale is not None
+                and scale.is_cuda
+                and scale.device == embeddings.device
+                and scale.numel() == 1
+                and scale.dtype in (torch.float16, torch.float32)
+            ):
+                result = communicator.apply_ple(
+                    embeddings,
+                    scale,
+                    layer.ple_shard_kv,
+                    hidden_states,
+                    layer.norm_key.weight,
+                    layer.norm_query.weight,
+                    layer.norm_conv.weight,
+                    float(layer.norm_key.eps),
+                )
+                if result is not None:
+                    logger.info_once(
+                        "SM70 Qwen3.8 sharded TP4 PLE KV+gate+norm fusion enabled."
+                    )
+                    return result
+        order = tuple(communicator.order)
+        local_kv = _unpack_ple_shard_kv(layer.ple_shard_kv)
+        if hc_sequence_parallel:
+            from .sm70_hc_prefill_peer import hc_sequence_allgather_rows
+
+            rk = group.rank_in_group
+            r0 = min(embeddings.shape[0], rk * m)
+            r1 = min(embeddings.shape[0], (rk + 1) * m)
+            local_emb = embeddings[r0:r1]
+            if local_emb.shape[0] < m:
+                local_emb = F.pad(local_emb, (0, 0, 0, m - local_emb.shape[0]))
+            emb_fp16 = layer._dequantize_embeddings(local_emb, hidden_states.dtype)
+            gathered_w = hc_sequence_allgather_rows(
+                local_kv, 4 * local_kv.shape[0]
+            ).reshape(4, 3200, 1024)
+            del local_kv
+            key_w = torch.cat([gathered_w[r, :2560] for r in order], dim=0)
+            val_w = torch.cat([gathered_w[r, 2560:] for r in order], dim=0)
+            del gathered_w
+            key = torch.mm(emb_fp16, key_w.T)
+            value = torch.mm(emb_fp16, val_w.T)
+            del key_w, val_w
+        else:
+            emb_fp16 = layer._dequantize_embeddings(embeddings, hidden_states.dtype)
+            local_out = torch.mm(emb_fp16, local_kv.T)
+            del local_kv
+            gathered = group.all_gather(local_out, dim=0).reshape(4, m, 3200)
+            del local_out
+            key = torch.cat([gathered[r, :, :2560] for r in order], dim=-1).contiguous()
+            value = torch.cat(
+                [gathered[r, :, 2560:] for r in order], dim=-1
+            ).contiguous()
+            del gathered
+        return _ple_gate_norm_or_eager(layer, hidden_states, key, value, sm70_ok)
+
+    kw = getattr(layer.key_proj, "weight", None)
+    vw = getattr(layer.value_proj, "weight", None)
+    emb_dim = int(embeddings.shape[1]) if embeddings.ndim == 2 else 0
+    if (
+        not hc_sequence_parallel
+        and sm70_ok
+        and 1 <= m <= 64
+        and not torch.backends.cuda.matmul.allow_fp16_accumulation
+        and hasattr(torch.ops._C, "qwen38_ple_kv_proj_local_sm70_out")
+        and embeddings.ndim == 2
+        and (
+            (total_hd == 10240 and emb_dim == 1024)
+            or (total_hd == 8192 and emb_dim == 1024)
+        )
+        and embeddings.is_cuda
+        and embeddings.is_contiguous()
+        and embeddings.dtype in (torch.uint8, torch.float16)
+        and embeddings.data_ptr() % (8 if embeddings.dtype == torch.uint8 else 16) == 0
+        and isinstance(kw, torch.Tensor)
+        and isinstance(vw, torch.Tensor)
+        and kw.shape == (total_hd, emb_dim)
+        and vw.shape == (hd, emb_dim)
+        and kw.dtype == vw.dtype == torch.float16
+        and kw.is_contiguous()
+        and vw.is_contiguous()
+        and kw.data_ptr() % 16 == 0
+        and vw.data_ptr() % 16 == 0
+        and getattr(layer.key_proj, "bias", None) is None
+        and getattr(layer.value_proj, "bias", None) is None
+        and isinstance(layer.key_proj.quant_method, UnquantizedLinearMethod)
+        and isinstance(layer.value_proj.quant_method, UnquantizedLinearMethod)
+    ):
+        scale = (
+            layer._get_embedding_weight_scale()
+            if embeddings.dtype == torch.uint8
+            else hidden_states
+        )
+        if embeddings.dtype != torch.uint8 or (
+            scale is not None
+            and scale.is_cuda
+            and scale.device == embeddings.device
+            and scale.numel() == 1
+            and scale.dtype in (torch.float16, torch.float32)
+        ):
+            key = hidden_states.new_empty((m, total_hd))
+            value = hidden_states.new_empty((m, hd))
+            assert scale is not None
+            torch.ops._C.qwen38_ple_kv_proj_local_sm70_out(
+                key, value, embeddings, scale, kw, vw
+            )
+            logger.info_once(
+                "SM70 Qwen4 local PLE KV+gate+norm fusion enabled (hd=%d, emb=%d).",
+                hd,
+                emb_dim,
+            )
+            return _ple_gate_norm_or_eager(layer, hidden_states, key, value, sm70_ok)
+
+    if hc_sequence_parallel:
+        from vllm.distributed import get_tp_group
+
+        rk = get_tp_group().rank_in_group
+        r0 = min(embeddings.shape[0], rk * m)
+        r1 = min(embeddings.shape[0], (rk + 1) * m)
+        local_emb = embeddings[r0:r1]
+        if local_emb.shape[0] < m:
+            local_emb = F.pad(local_emb, (0, 0, 0, m - local_emb.shape[0]))
+        emb_fp16 = layer._dequantize_embeddings(local_emb, hidden_states.dtype)
+    else:
+        emb_fp16 = layer._dequantize_embeddings(embeddings, hidden_states.dtype)
+    if (
+        not hc_sequence_parallel
+        and total_hd == 8192
+        and hd == 2048
+        and emb_dim == 2048
+        and emb_fp16.dtype == torch.float16
+        and emb_fp16.is_contiguous()
+        and isinstance(kw, torch.Tensor)
+        and isinstance(vw, torch.Tensor)
+        and kw.shape == (8192, 2048)
+        and vw.shape == (2048, 2048)
+        and getattr(layer.key_proj, "bias", None) is None
+        and getattr(layer.value_proj, "bias", None) is None
+        and hasattr(torch.ops._C, "sm70_dflash2_fp16_dispatch_out")
+    ):
+        from .sm70_hcx import current_hcx_runtime, maybe_col_allgather
+
+        rt = current_hcx_runtime()
+        if rt is not None and rt.enabled and rt.full:
+            sharded_m8 = getattr(layer, "_sm70_ple_tp4_fp16_m8", None)
+            if sharded_m8 is None and not torch.cuda.is_current_stream_capturing():
+                from vllm.model_executor.layers.quantization.sm70_dflash2_fp16 import (
+                    pack_dflash2_fp16_m8_weight,
+                )
+
+                rk = rt.logical_rank
+                kw_local = kw.detach()[rk * 2048 : (rk + 1) * 2048].contiguous()
+                vw_local = vw.detach()[rk * 512 : (rk + 1) * 512].contiguous()
+                kp = pack_dflash2_fp16_m8_weight(kw_local)
+                vp = pack_dflash2_fp16_m8_weight(vw_local)
+                if kp is not None and vp is not None:
+                    sharded_m8 = (kp[0], kp[1], kw_local, vp[0], vp[1], vw_local)
+                    layer._sm70_ple_tp4_fp16_m8 = sharded_m8
+                    logger.info_once(
+                        "SM70 Qwen4 TP4-sharded FP16 M<=64 PLE KV enabled "
+                        "(4x less HBM2 traffic, lossless FP16)."
+                    )
+            if sharded_m8 is not None and 1 <= m <= 64:
+                (
+                    k_packed,
+                    (k_tile, k_warps),
+                    kw_local,
+                    v_packed,
+                    (v_tile, v_warps),
+                    vw_local,
+                ) = sharded_m8
+                key_local = emb_fp16.new_empty((m, 2048))
+                torch.ops._C.sm70_dflash2_fp16_dispatch_out(
+                    key_local, emb_fp16, k_packed, kw_local, k_tile, k_warps
+                )
+                key = maybe_col_allgather(key_local)
+                if key is None and m > 16:
+                    chunks = [
+                        maybe_col_allgather(key_local[s : min(s + 16, m)])
+                        for s in range(0, m, 16)
+                    ]
+                    if all(c is not None for c in chunks):
+                        key = torch.cat(chunks, dim=0)
+                val_local = emb_fp16.new_empty((m, 512))
+                torch.ops._C.sm70_dflash2_fp16_dispatch_out(
+                    val_local, emb_fp16, v_packed, vw_local, v_tile, v_warps
+                )
+                value = maybe_col_allgather(val_local)
+                if key is not None and value is not None:
+                    return _ple_gate_norm_or_eager(
+                        layer, hidden_states, key, value, sm70_ok
+                    )
+    key, _ = layer.key_proj(emb_fp16)
+    value, _ = layer.value_proj(emb_fp16)
+    return _ple_gate_norm_or_eager(layer, hidden_states, key, value, sm70_ok)
+
+
+def qwen4_exp_ple_kv_gate_norm_fake(
+    embeddings: torch.Tensor,
+    hidden_states: torch.Tensor,
+    layer_name: str,
+    hc_sequence_parallel: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del embeddings, layer_name, hc_sequence_parallel
+    return torch.empty_like(hidden_states), torch.empty_like(hidden_states)
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_ple_kv_gate_norm",
+    op_func=qwen4_exp_ple_kv_gate_norm,
+    fake_impl=qwen4_exp_ple_kv_gate_norm_fake,
+)
+
+
+def qwen4_exp_ple_short_conv_add_inplace(
+    inputs: torch.Tensor,
+    residual_inout: torch.Tensor,
+    layer_name: str,
+) -> None:
+    forward_context = get_forward_context()
+    layer = forward_context.no_compile_layers[layer_name]
+    attn_metadata = forward_context.attn_metadata
+    if (
+        isinstance(attn_metadata, dict)
+        and isinstance(
+            meta := attn_metadata.get(layer.prefix), PleShortConvAttentionMetadata
+        )
+        and meta.num_prefills == 0
+        and meta.num_decodes == 0
+        and meta.spec_sequence_masks is not None
+        and meta.num_actual_tokens == inputs.shape[0]
+        and layer_policy().value("ple_spec_conv")
+        and hasattr(torch.ops._C, "qwen38_ple_spec_add_sm70_out")
+        and meta.spec_state_indices_tensor is not None
+        and meta.spec_query_start_loc is not None
+        and meta.num_accepted_tokens is not None
+    ):
+        spec_ids = meta.spec_state_indices_tensor[: meta.num_spec_decodes]
+        conv_state = layer.kv_cache[0]
+        if not is_conv_state_dim_first():
+            conv_state = conv_state.transpose(-1, -2)
+        state_capacity = layer.conv_state_len + layer.num_spec_tokens
+        if state_capacity > 0 and conv_state.size(-1) >= state_capacity:
+            conv_state = conv_state[..., -state_capacity:]
+        conv_weights = layer.conv1d.weight.squeeze(1)
+        cap_qlen = conv_state.shape[-1] - 8
+        if (
+            1 <= spec_ids.numel() <= 8
+            and 5 <= cap_qlen <= 8
+            and 1 <= meta.spec_query_len <= cap_qlen
+            and layer.conv_state_len == 9
+            and layer.short_conv_dilation == 3
+            and 1 <= inputs.shape[0] <= 64
+            and inputs.shape[1] in (8192, 10240)
+            and inputs.is_cuda
+            and inputs.dtype == torch.float16
+            and inputs.is_contiguous()
+            and residual_inout.shape == inputs.shape
+            and residual_inout.dtype == torch.float16
+            and residual_inout.is_contiguous()
+            and conv_weights.shape == (inputs.shape[1], 4)
+            and conv_weights.dtype == torch.float16
+            and conv_weights.is_contiguous()
+            and conv_state.shape[1:] == (inputs.shape[1], 8 + cap_qlen)
+            and conv_state.dtype in (torch.float16, torch.float32)
+            and all(
+                t.dtype == torch.int32 and t.is_cuda and t.is_contiguous()
+                for t in (
+                    spec_ids,
+                    meta.spec_query_start_loc,
+                    meta.num_accepted_tokens,
+                )
+            )
+            and current_platform.is_device_capability((7, 0))
+        ):
+            torch.ops._C.qwen38_ple_spec_add_sm70_out(
+                residual_inout,
+                conv_state,
+                inputs,
+                conv_weights,
+                spec_ids,
+                meta.spec_query_start_loc,
+                meta.num_accepted_tokens,
+            )
+            logger.info_once(
+                "SM70 MTP%d PLE rollback/conv/SiLU/state/residual-add fusion enabled.",
+                cap_qlen - 1,
+            )
+            return
+    result = layer._short_conv(inputs)
+    residual_inout[: result.shape[0]].add_(result)
+
+
+def qwen4_exp_ple_short_conv_add_inplace_fake(
+    inputs: torch.Tensor,
+    residual_inout: torch.Tensor,
+    layer_name: str,
+) -> None:
+    del inputs, residual_inout, layer_name
+    return
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_ple_short_conv_add_inplace",
+    op_func=qwen4_exp_ple_short_conv_add_inplace,
+    mutates_args=["residual_inout"],
+    fake_impl=qwen4_exp_ple_short_conv_add_inplace_fake,
+)
 
 
 def qwen4_exp_ple_short_conv(
@@ -3284,16 +4062,25 @@ def _ple_output_rows(result, start, rows):
 
 
 def qwen4_exp_ple_short_conv_rows(
-    inputs: torch.Tensor, layer_name: str, rank: int, parts: int
+    inputs: torch.Tensor,
+    layer_name: str,
+    rank: int,
+    parts: int,
+    gated_value: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if parts < 1 or not 0 <= rank < parts:
         raise ValueError("PLE output owner must be inside its partition range")
     rows = (inputs.shape[0] + parts - 1) // parts
     layer = get_forward_context().no_compile_layers[layer_name]
-    return layer._short_conv(inputs, output_start=rank * rows, output_rows=rows)
+    output = layer._short_conv(inputs, output_start=rank * rows, output_rows=rows)
+    # Finish the PLE residual at its model dtype before adding it to the
+    # decoder state. Inductor can otherwise fuse both additions in FP32.
+    return output if gated_value is None else gated_value + output
 
 
-def qwen4_exp_ple_short_conv_rows_fake(inputs, layer_name, rank, parts):
+def qwen4_exp_ple_short_conv_rows_fake(
+    inputs, layer_name, rank, parts, gated_value=None
+):
     if parts < 1 or not 0 <= rank < parts:
         raise ValueError("PLE output owner must be inside its partition range")
     return inputs.new_empty(((inputs.shape[0] + parts - 1) // parts, inputs.shape[1]))
@@ -3436,6 +4223,214 @@ direct_register_custom_op(
     op_func=qwen4_exp_ple_fp8_bytes_dequant,
     mutates_args=["output"],
     fake_impl=qwen4_exp_ple_fp8_bytes_dequant_fake,
+)
+
+
+_PLE_PREFETCH_MAX_TOKENS = 64
+
+
+def _ensure_ple_prefetch_state(
+    layer: Qwen4ExpPLELayer, device: torch.device, emb_dim: int, dtype: torch.dtype
+):
+    state = getattr(layer, "_sm70_ple_prefetch_state", None)
+    if state is None or state["device"] != device:
+        state = {
+            "device": device,
+            "stream": torch.cuda.Stream(device=device),
+            "ev_start": torch.cuda.Event(),
+            "ev_done": torch.cuda.Event(),
+            "buf": torch.empty(
+                (_PLE_PREFETCH_MAX_TOKENS, emb_dim), dtype=dtype, device=device
+            ),
+            "active": False,
+        }
+        layer._sm70_ple_prefetch_state = state
+    return state
+
+
+def qwen4_exp_ple_prefetch_start(
+    input_ids: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    ngram_context: torch.Tensor,
+    layer_name: str,
+) -> torch.Tensor:
+    """Overlap pinned-host PLE PCIe gather on an aux CUDA stream with Layer 0."""
+    token = input_ids.new_empty((1,), dtype=torch.uint8)
+    layer = get_forward_context().no_compile_layers[layer_name]
+    state = getattr(layer, "_sm70_ple_prefetch_state", None)
+    if state is not None:
+        state["active"] = False
+    ids_1d = input_ids.reshape(-1)
+    m = int(ids_1d.shape[0])
+    if (
+        not (1 <= m <= _PLE_PREFETCH_MAX_TOKENS)
+        or not ids_1d.is_cuda
+        or is_offload_process()
+        or layer._sm70_hcx_diagnostics
+        or not current_platform.is_device_capability((7, 0))
+    ):
+        return token
+    ple_emb = layer.ple_embedding
+    table = getattr(ple_emb, "ngram_embedding", None)
+    if (
+        not isinstance(table, Qwen4ExpPinnedHostEmbedding)
+        or table._disk_rows != 0
+        or table._host_rows == 0
+        or table._device_rows != 0
+        or table._output_dtype != torch.float16
+    ):
+        return token
+    # Skip if offload worker owns this forward (non-decode-graph prefill or cascade).
+    if getattr(ple_emb, "_is_cpu_offloaded", False):
+        from vllm.compilation.sm70_decode_graph import use_sm70_decode_graph_semantics
+
+        if not (
+            (ple_policy().hybrid or getattr(ple_emb, "_pinned_decode", False))
+            and use_sm70_decode_graph_semantics()
+            and not getattr(ple_emb, "_cascade", False)
+        ):
+            return token
+    device = ids_1d.device
+    device_index = (
+        torch.accelerator.current_device_index()
+        if device.index is None
+        else device.index
+    )
+    host_ptr = table._accelerator_weight_ptrs.get(device_index)
+    if host_ptr is None:
+        table.get_accelerator_weight(device)
+        host_ptr = table._accelerator_weight_ptrs.get(device_index)
+    if host_ptr is None:
+        return token
+
+    state = _ensure_ple_prefetch_state(
+        layer, device, ple_emb.embedding_dim, table._output_dtype
+    )
+    cur_stream = torch.cuda.current_stream(device)
+    aux_stream = state["stream"]
+    state["ev_start"].record(cur_stream)
+    out_slice = state["buf"][:m]
+    with torch.cuda.stream(aux_stream):
+        aux_stream.wait_event(state["ev_start"])
+        ngram_ids = ple_emb.compute_ngram_ids(ids_1d, query_start_loc, ngram_context)
+        input_mask = None
+        masked_input = ngram_ids
+        if table.tp_size > 1:
+            masked_input, input_mask = get_masked_input_and_mask(
+                ngram_ids,
+                table.shard_indices.org_vocab_start_index,
+                table.shard_indices.org_vocab_end_index,
+                table.shard_indices.num_org_vocab_padding,
+                table.shard_indices.added_vocab_start_index,
+                table.shard_indices.added_vocab_end_index,
+            )
+        flat_ids = masked_input.long().reshape(-1).contiguous()
+        out_flat = out_slice.view(-1, table.embedding_dim)
+        flat_mask = (
+            input_mask.reshape(-1).contiguous() if input_mask is not None else None
+        )
+        if (
+            hasattr(torch.ops._C, "qwen38_ple_gather_pinned_fp8_sm70_out")
+            and table.embedding_dim % 16 == 0
+            and 128 % (table.embedding_dim // 16) == 0
+            and int(host_ptr) % 16 == 0
+        ):
+            torch.ops._C.qwen38_ple_gather_pinned_fp8_sm70_out(
+                int(host_ptr),
+                flat_ids,
+                flat_mask,
+                table.weight_scale,
+                out_flat,
+            )
+        else:
+            block_d = triton.next_power_of_2(table.embedding_dim)
+            _gather_ple_fp8_from_pinned_kernel[(flat_ids.numel(),)](
+                host_ptr,
+                flat_ids,
+                table.weight_scale,
+                out_flat,
+                embedding_dim=table.embedding_dim,
+                BLOCK_D=block_d,
+                num_warps=4,
+            )
+            if input_mask is not None:
+                out_slice.view(
+                    m, ple_emb.ngram_heads, table.embedding_dim
+                ).masked_fill_(input_mask.unsqueeze(-1), 0)
+        state["ev_done"].record(aux_stream)
+    state["active"] = True
+    logger.info_once(
+        "SM70 Layer-0/Layer-1 async PLE pinned-host gather overlap enabled."
+    )
+    return token
+
+
+def qwen4_exp_ple_prefetch_start_fake(
+    input_ids: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    ngram_context: torch.Tensor,
+    layer_name: str,
+) -> torch.Tensor:
+    del query_start_loc, ngram_context, layer_name
+    return input_ids.new_empty((1,), dtype=torch.uint8)
+
+
+def qwen4_exp_ple_prefetch_finish(
+    prefetch_token: torch.Tensor,
+    hidden_states: torch.Tensor,
+    input_ids: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    ngram_context: torch.Tensor,
+    layer_name: str,
+    embedding_dim: int,
+) -> torch.Tensor:
+    del prefetch_token, embedding_dim
+    layer = get_forward_context().no_compile_layers[layer_name]
+    state = getattr(layer, "_sm70_ple_prefetch_state", None)
+    if state is not None and state.get("active", False):
+        state["active"] = False
+        m = int(input_ids.reshape(-1).shape[0])
+        torch.cuda.current_stream(hidden_states.device).wait_event(state["ev_done"])
+        out_slice = state["buf"][:m]
+        table = layer.ple_embedding.ngram_embedding
+        if table.tp_size > 1:
+            return tensor_model_parallel_all_reduce(out_slice)
+        return out_slice.clone()
+    return layer.ple_embedding(
+        hidden_states,
+        input_ids,
+        query_start_loc,
+        ngram_context,
+    )
+
+
+def qwen4_exp_ple_prefetch_finish_fake(
+    prefetch_token: torch.Tensor,
+    hidden_states: torch.Tensor,
+    input_ids: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    ngram_context: torch.Tensor,
+    layer_name: str,
+    embedding_dim: int,
+) -> torch.Tensor:
+    del prefetch_token, query_start_loc, ngram_context, layer_name
+    return hidden_states.new_empty(
+        (input_ids.reshape(-1).shape[0], embedding_dim),
+        dtype=hidden_states.dtype,
+    )
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_ple_prefetch_start",
+    op_func=qwen4_exp_ple_prefetch_start,
+    fake_impl=qwen4_exp_ple_prefetch_start_fake,
+)
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_ple_prefetch_finish",
+    op_func=qwen4_exp_ple_prefetch_finish,
+    fake_impl=qwen4_exp_ple_prefetch_finish_fake,
 )
 
 

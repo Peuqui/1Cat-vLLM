@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import contextlib
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -93,9 +94,12 @@ def effective_layer_policy_hash_fields(model, speculative, fields):
 
 
 def sm70_flash_next_batch_qualified(vllm_config: "VllmConfig") -> bool:
-    """Batch quality covers ordinary decode and MTP; other proposers await gates."""
+    """Batch quality covers ordinary decode, MTP, and DFlash2."""
     speculative = vllm_config.speculative_config
-    return speculative is None or getattr(speculative, "method", None) == "mtp"
+    return speculative is None or getattr(speculative, "method", None) in (
+        "mtp",
+        "dflash",
+    )
 
 
 def sm70_fp8_serialized_pipeline_qualified(vllm_config: "VllmConfig") -> bool:
@@ -146,10 +150,34 @@ def sm70_dflash2_nvfp4_qualified(vllm_config: "VllmConfig") -> bool:
     selector = (
         int(dflash.get("selector_top_k", 0) or 0) if isinstance(dflash, Mapping) else 0
     )
+    steps = int(getattr(spec, "num_speculative_tokens", 0) or 0)
+    method = getattr(spec, "method", None)
+    # Native MTP and non-speculative forward passes verify/decode through the
+    # same NVFP4 projections as DFlash2's target; local K/N and capability
+    # checks remain inside Qpn2NvFp4LinearKernel.
+    model = getattr(vllm_config, "model_config", None)
+    architectures = set(getattr(model, "architectures", ()) or ())
+    non_spec_model = bool(
+        spec is None
+        and model is not None
+        and architectures
+        & {
+            "Qwen3_5ForCausalLM",
+            "Qwen3_5ForConditionalGeneration",
+            "Qwen4ExpForCausalLM",
+            "Qwen4ExpForConditionalGeneration",
+            "Qwen4MoeForCausalLM",
+            "Qwen4MoeForConditionalGeneration",
+        }
+        and str(getattr(model, "dtype", "")) in ("torch.float16", "float16")
+    )
+    workload = (
+        (method == "dflash" and steps in (7, 15) and selector == 16)
+        or (method == "mtp" and 1 <= steps <= 7)
+        or non_spec_model
+    )
     return bool(
-        getattr(spec, "method", None) == "dflash"
-        and int(getattr(spec, "num_speculative_tokens", 0) or 0) == 7
-        and selector == 16
+        workload
         and parallel.pipeline_parallel_size == 1
         and not parallel.enable_dbo
         and int(parallel.ubatch_size or 0) <= 1
@@ -164,6 +192,7 @@ def sm70_nvfp4_projection_qualified(prefix: str) -> bool:
     """
     return prefix.rsplit(".", 1)[-1] in {
         "in_proj_qkvz",
+        "in_proj_qkvzba",
         "qkv_proj",
         "out_proj",
         "o_proj",
@@ -255,8 +284,14 @@ class Gemma4Config(VerifyAndUpdateConfig):
         with different head dimensions for prefill-decode disaggregation.
         """
         hf_text_config = vllm_config.model_config.hf_text_config
-        head_dim = getattr(hf_text_config, "head_dim", None)
-        global_head_dim = getattr(hf_text_config, "global_head_dim", None)
+        # head_dim is per-layer; __dict__ bypasses the heterogeneity guard.
+        head_dim = hf_text_config.__dict__.get("head_dim")
+        # global_head_dim only lives in per_layer_config.
+        per_layer = getattr(hf_text_config, "per_layer_config", None)
+        global_head_dim = None
+        if per_layer is not None:
+            with contextlib.suppress(ValueError, IndexError, AttributeError):
+                global_head_dim = per_layer["full_attention"].head_dim
 
         # Only force Triton when head dimensions actually differ AND the
         # larger one exceeds FlashAttention's kernel limit (head_size <= 256).
@@ -799,12 +834,13 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
         spec_config = vllm_config.speculative_config
         if spec_config is not None and spec_config.method not in {
             "mtp",
+            "dflash",
             "ngram",
             "ngram_gpu",
         }:
             raise NotImplementedError(
                 "Qwen4Exp speculative decoding supports only its native MTP "
-                "checkpoint and linear n-gram proposers"
+                "checkpoint, DFlash/DFlash2, and linear n-gram proposers"
             )
 
 
@@ -863,6 +899,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Gemma3TextModel": Gemma3TextModelConfig,
     "Gemma4ForCausalLM": Gemma4Config,
     "Gemma4ForConditionalGeneration": Gemma4Config,
+    "Gemma4UnifiedForConditionalGeneration": Gemma4Config,
     "GptOssForCausalLM": GptOssForCausalLMConfig,
     "GteModel": SnowflakeGteNewModelConfig,
     "GteNewForSequenceClassification": GteNewModelConfig,
@@ -889,6 +926,9 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Qwen4ExpForCausalLM": Qwen4ExpForCausalLMConfig,
     "Qwen4ExpForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4ExpMTP": Qwen4ExpMTPConfig,
+    "Qwen4MoeForCausalLM": Qwen4ExpForCausalLMConfig,
+    "Qwen4MoeForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
+    "Qwen4MoeMTP": Qwen4ExpMTPConfig,
     "VoyageQwen3BidirectionalEmbedModel": VoyageQwen3BidirectionalEmbedModelConfig,
     "XLMRobertaModel": JinaRobertaModelConfig,
 }
@@ -928,16 +968,86 @@ def sm70_dflash2_verifier_qualified(
     )
     hf_text_config = getattr(model_config, "hf_text_config", None)
     architectures = set(getattr(model_config, "architectures", ()) or ())
-    return bool(
+    is_qwen3_5_dflash2 = bool(
         architectures & {"Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM"}
-        and getattr(model_config, "dtype", None) == torch.float16
         and getattr(hf_text_config, "hidden_size", None) == 5120
         and getattr(hf_text_config, "num_attention_heads", None) == 24
         and getattr(hf_text_config, "num_key_value_heads", None) == 4
         and getattr(hf_text_config, "head_dim", None) == 256
+    )
+    is_qwen4_dflash2 = bool(
+        architectures
+        & {
+            "Qwen4ExpForConditionalGeneration",
+            "Qwen4ExpForCausalLM",
+            "Qwen4MoeForConditionalGeneration",
+            "Qwen4MoeForCausalLM",
+        }
+        and getattr(hf_text_config, "hidden_size", None) in (2048, 2560)
+        and getattr(hf_text_config, "num_attention_heads", None) in (16, 24)
+        and getattr(hf_text_config, "num_key_value_heads", None) in (1, 2)
+        and getattr(hf_text_config, "head_dim", None) == 256
+        and getattr(hf_text_config, "linear_key_head_dim", None) == 128
+        and getattr(hf_text_config, "linear_value_head_dim", None) == 128
+    )
+    return bool(
+        (is_qwen3_5_dflash2 or is_qwen4_dflash2)
+        and getattr(model_config, "dtype", None) == torch.float16
         and getattr(speculative_config, "method", None) == "dflash"
-        and int(getattr(speculative_config, "num_speculative_tokens", 0) or 0) == 7
+        and int(getattr(speculative_config, "num_speculative_tokens", 0) or 0)
+        in (7, 15)
         and selector_top_k == 16
+        and getattr(parallel_config, "pipeline_parallel_size", 0) == 1
+        and not getattr(parallel_config, "enable_dbo", False)
+        and int(getattr(parallel_config, "ubatch_size", 0) or 0) <= 1
+    )
+
+
+def sm70_mtp_verifier_qualified(
+    model_config: Any,
+    speculative_config: Any,
+    parallel_config: Any,
+) -> bool:
+    """Admit Qwen3.5/3.8 and Qwen4Exp native MTP targets to shared verifier routes.
+
+    Covers both the 5120-wide GQA (Qwen3.5/3.8) and 2560-wide QSA/GDN (Qwen4Exp)
+    backbones verifying one to seven drafts at a time across TP degrees; local
+    operators independently check shard shapes and capabilities.
+    """
+    import torch
+
+    if any(c is None for c in (model_config, speculative_config, parallel_config)):
+        return False
+    hf_text_config = getattr(model_config, "hf_text_config", None)
+    architectures = set(getattr(model_config, "architectures", ()) or ())
+    steps = int(getattr(speculative_config, "num_speculative_tokens", 0) or 0)
+    is_qwen3_5_mtp = bool(
+        architectures & {"Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM"}
+        and getattr(hf_text_config, "hidden_size", None) == 5120
+        and getattr(hf_text_config, "num_attention_heads", None) == 24
+        and getattr(hf_text_config, "num_key_value_heads", None) == 4
+        and getattr(hf_text_config, "head_dim", None) == 256
+    )
+    is_qwen4_exp_mtp = bool(
+        architectures
+        & {
+            "Qwen4ExpForConditionalGeneration",
+            "Qwen4ExpForCausalLM",
+            "Qwen4MoeForConditionalGeneration",
+            "Qwen4MoeForCausalLM",
+        }
+        and getattr(hf_text_config, "hidden_size", None) in (2048, 2560)
+        and getattr(hf_text_config, "num_attention_heads", None) in (16, 24)
+        and getattr(hf_text_config, "num_key_value_heads", None) in (1, 2)
+        and getattr(hf_text_config, "head_dim", None) == 256
+        and getattr(hf_text_config, "linear_key_head_dim", None) == 128
+        and getattr(hf_text_config, "linear_value_head_dim", None) == 128
+    )
+    return bool(
+        (is_qwen3_5_mtp or is_qwen4_exp_mtp)
+        and getattr(model_config, "dtype", None) == torch.float16
+        and getattr(speculative_config, "method", None) == "mtp"
+        and 1 <= steps <= 7
         and getattr(parallel_config, "pipeline_parallel_size", 0) == 1
         and not getattr(parallel_config, "enable_dbo", False)
         and int(getattr(parallel_config, "ubatch_size", 0) or 0) <= 1

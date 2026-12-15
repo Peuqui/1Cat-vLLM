@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -230,59 +231,71 @@ def build_state_contract(
     if spec_state_slot_selectors is None:
         spec_state_slot_selectors = num_accepted_tokens
 
-    all_spec_rows = False
+    # The request classification is authoritative on CPU. GPU boolean indexing
+    # invokes nonzero() to discover its dynamic output shape and synchronizes
+    # the host. Use CPU row indices + torch.index_select across ALL branches.
+    all_spec_rows = bool(spec_sequence_masks_cpu.all().item())
+    spec_rows_cpu: torch.Tensor | None = None
+    non_spec_rows_cpu: torch.Tensor | None = None
+    row_indices: dict[tuple[torch.device, bool], torch.Tensor] = {}
+
+    def _select_rows(tensor: torch.Tensor, speculative: bool) -> torch.Tensor:
+        nonlocal spec_rows_cpu, non_spec_rows_cpu
+        key = (tensor.device, speculative)
+        indices = row_indices.get(key)
+        if indices is None:
+            if spec_rows_cpu is None:
+                spec_rows_cpu = torch.nonzero(spec_sequence_masks_cpu).reshape(-1)
+                non_spec_rows_cpu = torch.nonzero(~spec_sequence_masks_cpu).reshape(-1)
+            cpu_indices = spec_rows_cpu if speculative else non_spec_rows_cpu
+            assert cpu_indices is not None
+            indices = cpu_indices.to(tensor.device, non_blocking=True)
+            row_indices[key] = indices
+        return torch.index_select(tensor, 0, indices)
+
     if current_state_block_ids is not None:
-        current_mask = _mask_for(current_state_block_ids)
-        accepted_mask = _mask_for(num_accepted_tokens)
         state_block_ids = current_state_block_ids[:, : num_spec + 1]
-        spec_state_indices_tensor = state_block_ids[current_mask]
-        non_spec_source = state_block_ids[~current_mask]
-        non_spec_state_indices_tensor = select_state_block_ids(
-            non_spec_source,
-            num_accepted_tokens[~accepted_mask],
-            num_spec,
-            legacy_slot0=legacy_slot0,
-        )
+        if all_spec_rows:
+            spec_state_indices_tensor = state_block_ids.clone()
+            non_spec_state_indices_tensor = state_block_ids.new_empty((0,))
+        else:
+            spec_state_indices_tensor = _select_rows(state_block_ids, True)
+            non_spec_source = _select_rows(state_block_ids, False)
+            non_spec_state_indices_tensor = select_state_block_ids(
+                non_spec_source,
+                _select_rows(num_accepted_tokens, False),
+                num_spec,
+                legacy_slot0=legacy_slot0,
+            )
     elif is_mamba_cache_all:
-        block_mask = _mask_for(block_table_tensor)
-        seq_mask = _mask_for(seq_lens)
-        spec_state_indices_tensor = gather_gdn_state_block_ids(
-            block_table_tensor[block_mask],
-            seq_lens[seq_mask],
-            block_size,
-            num_spec + 1,
-        )
-        non_spec_state_indices_tensor = gather_gdn_state_block_ids(
-            block_table_tensor[~block_mask],
-            seq_lens[~seq_mask],
-            block_size,
-            1,
-        ).squeeze(1)
+        if all_spec_rows:
+            spec_state_indices_tensor = gather_gdn_state_block_ids(
+                block_table_tensor,
+                seq_lens,
+                block_size,
+                num_spec + 1,
+            )
+            non_spec_state_indices_tensor = block_table_tensor.new_empty((0,))
+        else:
+            spec_state_indices_tensor = gather_gdn_state_block_ids(
+                _select_rows(block_table_tensor, True),
+                _select_rows(seq_lens, True),
+                block_size,
+                num_spec + 1,
+            )
+            non_spec_state_indices_tensor = gather_gdn_state_block_ids(
+                _select_rows(block_table_tensor, False),
+                _select_rows(seq_lens, False),
+                block_size,
+                1,
+            ).squeeze(1)
     else:
-        all_spec_rows = bool(spec_sequence_masks_cpu.all().item())
         if all_spec_rows:
             # Preserve the independent, contiguous output of boolean indexing
             # without allocating row indices for the common pure-MTP batch.
             spec_state_indices_tensor = block_table_tensor[:, : num_spec + 1].clone()
             non_spec_state_indices_tensor = block_table_tensor.new_empty((0,))
         else:
-            # The request classification is authoritative on CPU. GPU boolean
-            # indexing invokes nonzero to discover its dynamic output shape and
-            # synchronizes the host. Index selection keeps the same independently
-            # allocated result without that device-side shape query.
-            spec_rows_cpu = torch.nonzero(spec_sequence_masks_cpu).reshape(-1)
-            non_spec_rows_cpu = torch.nonzero(~spec_sequence_masks_cpu).reshape(-1)
-            row_indices: dict[tuple[torch.device, bool], torch.Tensor] = {}
-
-            def _select_rows(tensor: torch.Tensor, speculative: bool) -> torch.Tensor:
-                key = (tensor.device, speculative)
-                indices = row_indices.get(key)
-                if indices is None:
-                    cpu_indices = spec_rows_cpu if speculative else non_spec_rows_cpu
-                    indices = cpu_indices.to(tensor.device, non_blocking=True)
-                    row_indices[key] = indices
-                return torch.index_select(tensor, 0, indices)
-
             spec_state_indices_tensor = _select_rows(
                 block_table_tensor[:, : num_spec + 1], True
             )
@@ -293,18 +306,12 @@ def build_state_contract(
                 legacy_slot0=legacy_slot0,
             )
 
-    if current_state_block_ids is None and not is_mamba_cache_all:
-        if all_spec_rows:
-            spec_num_accepted_tokens = num_accepted_tokens.clone()
-            spec_state_slot_selectors = spec_state_slot_selectors.clone()
-        else:
-            spec_num_accepted_tokens = _select_rows(num_accepted_tokens, True)
-            spec_state_slot_selectors = _select_rows(spec_state_slot_selectors, True)
+    if all_spec_rows:
+        spec_num_accepted_tokens = num_accepted_tokens.clone()
+        spec_state_slot_selectors = spec_state_slot_selectors.clone()
     else:
-        accepted_mask = _mask_for(num_accepted_tokens)
-        selector_mask = _mask_for(spec_state_slot_selectors)
-        spec_num_accepted_tokens = num_accepted_tokens[accepted_mask]
-        spec_state_slot_selectors = spec_state_slot_selectors[selector_mask]
+        spec_num_accepted_tokens = _select_rows(num_accepted_tokens, True)
+        spec_state_slot_selectors = _select_rows(spec_state_slot_selectors, True)
     if assert_contract:
         if spec_num_accepted_tokens.numel() != spec_state_indices_tensor.shape[0]:
             raise AssertionError(
@@ -417,8 +424,21 @@ class CommonGDNSpecMetadata:
     non_spec_query_start_loc_cpu: torch.Tensor | None
     spec_sequence_masks_cpu: torch.Tensor
     spec_sequence_masks: torch.Tensor
-    spec_token_indx: torch.Tensor
+    spec_token_size: int
     non_spec_token_indx: torch.Tensor
+    # Index values of a mixed batch; None for a pure speculative decode, whose
+    # index is arange(spec_token_size) and is built only when read.
+    spec_token_indx_values: torch.Tensor | None = None
+
+    @cached_property
+    def spec_token_indx(self) -> torch.Tensor:
+        if self.spec_token_indx_values is not None:
+            return self.spec_token_indx_values
+        return torch.arange(
+            self.spec_token_size,
+            dtype=torch.int32,
+            device=self.non_spec_token_indx.device,
+        )
 
 
 def compute_common_gdn_attn_metadata(
@@ -444,13 +464,13 @@ def compute_common_gdn_attn_metadata(
     if num_decode_draft_tokens_cpu.numel() != num_reqs:
         raise ValueError("num_decode_draft_tokens_cpu must align with query_start_loc")
 
+    # Host tensors: numpy views avoid a torch dispatch per scalar.
     spec_sequence_masks_cpu = num_decode_draft_tokens_cpu >= 0
-    num_spec_decodes = int(spec_sequence_masks_cpu.sum().item())
+    spec_mask_np = spec_sequence_masks_cpu.numpy()
+    num_spec_decodes = int(spec_mask_np.sum())
     if num_spec_decodes == 0:
         return None
-    num_spec_draft_tokens = int(
-        num_decode_draft_tokens_cpu[spec_sequence_masks_cpu].sum().item()
-    )
+    num_spec_draft_tokens = int(num_decode_draft_tokens_cpu.numpy()[spec_mask_np].sum())
     if num_spec_draft_tokens == 0:
         return None
 
@@ -483,35 +503,32 @@ def prepare_gdn_token_metadata(
     legacy_mixed_decode_routing: bool,
 ) -> CommonGDNSpecMetadata:
     """Shared token ordering/ranges; state-index ownership stays with each group."""
-    non_spec_query_lens_cpu = query_lens_cpu[~spec_sequence_masks_cpu]
-    num_zero_len = int((non_spec_query_lens_cpu == 0).sum().item())
+    # Host tensors: the counts below are plain numpy, not torch dispatches.
+    query_lens_np = query_lens_cpu.numpy()
+    non_spec_query_lens_np = query_lens_np[~spec_sequence_masks_cpu.numpy()]
+    num_zero_len = int((non_spec_query_lens_np == 0).sum())
 
     if legacy_mixed_decode_routing:
-        num_decodes = int((non_spec_query_lens_cpu == 1).sum().item())
-        num_prefills = non_spec_query_lens_cpu.numel() - num_decodes - num_zero_len
+        num_decodes = int((non_spec_query_lens_np == 1).sum())
+        num_prefills = non_spec_query_lens_np.size - num_decodes - num_zero_len
         num_decode_tokens = num_decodes
-        num_prefill_tokens = (
-            int(non_spec_query_lens_cpu.sum().item()) - num_decode_tokens
-        )
+        num_prefill_tokens = int(non_spec_query_lens_np.sum()) - num_decode_tokens
     else:
         num_decodes = 0
-        num_prefills = non_spec_query_lens_cpu.numel() - num_zero_len
+        num_prefills = non_spec_query_lens_np.size - num_zero_len
         num_decode_tokens = 0
-        num_prefill_tokens = int(non_spec_query_lens_cpu.sum().item())
+        num_prefill_tokens = int(non_spec_query_lens_np.sum())
 
     num_spec_decode_tokens = (
-        int(query_lens_cpu.sum().item()) - num_prefill_tokens - num_decode_tokens
+        int(query_lens_np.sum()) - num_prefill_tokens - num_decode_tokens
     )
+    total_query_tokens = int(query_start_loc_cpu.numpy()[-1])
     if num_prefills == 0 and num_decodes == 0:
         spec_token_size = min(
             num_spec_decodes * (num_spec_state_tokens + 1),
-            int(query_start_loc_cpu[-1].item()),
+            total_query_tokens,
         )
-        spec_token_indx = torch.arange(
-            spec_token_size,
-            dtype=torch.int32,
-            device=query_start_loc.device,
-        )
+        spec_token_indx = None
         non_spec_token_indx = torch.empty(
             0,
             dtype=torch.int32,
@@ -526,32 +543,26 @@ def prepare_gdn_token_metadata(
         spec_token_masks = torch.repeat_interleave(
             spec_sequence_masks,
             query_lens,
-            output_size=int(query_start_loc_cpu[-1].item()),
+            output_size=total_query_tokens,
         )
         index = torch.argsort(spec_token_masks, stable=True)
         num_non_spec_tokens = num_prefill_tokens + num_decode_tokens
         non_spec_token_indx = index[:num_non_spec_tokens]
         spec_token_indx = index[num_non_spec_tokens:]
+        spec_token_size = spec_token_indx.numel()
 
-        spec_query_start_loc = torch.zeros(
+        spec_query_start_loc_cpu = torch.zeros(
             num_spec_decodes + 1,
             dtype=torch.int32,
-            device=query_start_loc.device,
+            device="cpu",
         )
         torch.cumsum(
-            query_lens[spec_sequence_masks],
+            query_lens_cpu[spec_sequence_masks_cpu],
             dim=0,
-            out=spec_query_start_loc[1:],
+            out=spec_query_start_loc_cpu[1:],
         )
-        non_spec_query_start_loc = torch.zeros(
-            query_lens.numel() - num_spec_decodes + 1,
-            dtype=torch.int32,
-            device=query_start_loc.device,
-        )
-        torch.cumsum(
-            query_lens[~spec_sequence_masks],
-            dim=0,
-            out=non_spec_query_start_loc[1:],
+        spec_query_start_loc = spec_query_start_loc_cpu.to(
+            query_start_loc.device, non_blocking=True
         )
         non_spec_query_start_loc_cpu = torch.zeros(
             query_lens_cpu.numel() - num_spec_decodes + 1,
@@ -562,6 +573,9 @@ def prepare_gdn_token_metadata(
             query_lens_cpu[~spec_sequence_masks_cpu],
             dim=0,
             out=non_spec_query_start_loc_cpu[1:],
+        )
+        non_spec_query_start_loc = non_spec_query_start_loc_cpu.to(
+            query_start_loc.device, non_blocking=True
         )
 
     return CommonGDNSpecMetadata(
@@ -576,6 +590,7 @@ def prepare_gdn_token_metadata(
         non_spec_query_start_loc_cpu=non_spec_query_start_loc_cpu,
         spec_sequence_masks_cpu=spec_sequence_masks_cpu,
         spec_sequence_masks=spec_sequence_masks,
-        spec_token_indx=spec_token_indx,
+        spec_token_size=spec_token_size,
         non_spec_token_indx=non_spec_token_indx,
+        spec_token_indx_values=spec_token_indx,
     )

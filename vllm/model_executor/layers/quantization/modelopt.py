@@ -13,10 +13,13 @@ from vllm.config import get_current_vllm_config
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     MarlinNvFp4LinearKernel,
+    Mxfp8LinearLayerConfig,
     NvFp4LinearLayerConfig,
+    Qpn2NvFp4LinearKernel,
     init_fp8_linear_kernel,
     init_mxfp8_linear_kernel,
     init_nvfp4_linear_kernel,
+    try_prepare_sm70_qpn2_linear,
 )
 from vllm.model_executor.kernels.linear.qpn.pre_ampere import (
     TuringNvFp4LinearLayerConfig,
@@ -62,6 +65,12 @@ from vllm.model_executor.layers.quantization.base_config import (
 )
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
+from vllm.model_executor.layers.quantization.utils.csf32_expand import (
+    CSF32_SCALE_ENCODING,
+    CsfExpertScaleLoader,
+    CsfScaleConsumer,
+    shared_scale_raster,
+)
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     swap_w13_to_w31,
 )
@@ -75,6 +84,7 @@ from vllm.model_executor.layers.quantization.utils.marlin_utils import (
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
     MXFP8_SCALE_DTYPE,
+    MXFP8_SCALE_ONE,
     MXFP8_VALUE_DTYPE,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -209,9 +219,11 @@ class ModelOptQuantConfigBase(QuantizationConfig):
         if isinstance(layer, (Attention, MLAAttention)):
             return self.KVCacheMethodCls(self)
 
-        # handle exclusion
+        # handle exclusion; an excluded LM head gets None and keeps its own
+        # UnquantizedEmbeddingMethod (the linear method's weight preparation
+        # expects LinearBase's per-layer policies)
         if self.is_layer_excluded(prefix):
-            if isinstance(layer, (LinearBase, ParallelLMHead)):
+            if isinstance(layer, LinearBase):
                 return UnquantizedLinearMethod()
             return None
 
@@ -831,8 +843,7 @@ class ModelOptFp8PbWoLinearMethod(LinearMethodBase):
 
         layer.weight_scale = Parameter(scale.contiguous(), requires_grad=False)
 
-        if hasattr(self, "fp8_linear"):
-            self.fp8_linear.process_weights_after_loading(layer)
+        self.w8a8_block_fp8_linear.process_weights_after_loading(layer)
 
     def apply(
         self,
@@ -1085,6 +1096,24 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
     ) -> torch.Tensor:
         assert not self.is_monolithic
         assert self.moe_kernel is not None
+        maybe_pf = getattr(
+            self.moe_kernel.fused_experts, "maybe_apply_prefill_with_shared", None
+        )
+        if maybe_pf is not None:
+            pf_out = maybe_pf(
+                layer=layer,
+                hidden_states=x,
+                w1=layer.w13_weight,
+                w2=layer.w2_weight,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=layer.activation,
+                expert_map=layer.expert_map,
+                apply_router_weight_on_input=layer.apply_router_weight_on_input,
+                shared_experts=shared_experts,
+            )
+            if pf_out is not None:
+                return pf_out
         return self.moe_kernel.apply(
             x,
             layer.w13_weight,
@@ -1123,44 +1152,75 @@ def _explicit_nvfp4_emulation_requested() -> bool:
     )
 
 
-def _try_prepare_sm70_modelopt_nvfp4(layer: torch.nn.Module) -> bool:
-    """Prepare exact-SM70 TurboMind NVFP4 weights for a ModelOpt linear.
+class _ModelOptNvFp4LinearMethodBase(LinearMethodBase):
+    def _try_prepare_weight_only(self, layer: torch.nn.Module) -> bool:
+        """Prepare Volta/Turing weight-only NVFP4 using the checkpoint scale.
 
-    ModelOpt stores ``weight_scale_2`` / ``weight_global_scale`` as
-    ``amax / (6 * 448)`` (the Marlin multiplier). TurboMind combine is
-    ``block * global``. Do not infer convention from scale magnitude.
-    """
-    if sm70_tm.is_exact_sm70_cuda(layer.weight, sm70_tm.format_enabled("nvfp4")):
-        logger.info_once(
-            "SM70 ModelOpt NVFP4 TurboMind dense path enabled "
-            "(weight-only; activations remain half)."
-        )
-        sm70_tm.prepare_nvfp4_linear(layer)
-    elif sm70_tm.is_turing_cuda_platform():
-        config = TuringNvFp4LinearLayerConfig(
-            input_dtype=get_current_vllm_config().model_config.dtype,
-            weight_shape=tuple(layer.weight.shape),
-            scale_shape=tuple(layer.weight_scale.shape),
-            weight_dtype=layer.weight.dtype,
-            scale_dtype=layer.weight_scale.dtype,
-        )
-        kernel = init_nvfp4_linear_kernel(config)
-        if not isinstance(kernel, TuringQpn2NvFp4LinearKernel):
+        ModelOpt stores ``weight_scale_2`` / ``weight_global_scale`` as
+        ``amax / (6 * 448)`` (the Marlin multiplier). TurboMind combine is
+        ``block * global``. Do not infer convention from scale magnitude.
+        """
+        if sm70_tm.is_exact_sm70_cuda(layer.weight, sm70_tm.format_enabled("nvfp4")):
+            kernel = try_prepare_sm70_qpn2_linear(layer, self.quant_config.group_size)
+            if kernel is not None:
+                self.kernel = kernel
+                return True
+            logger.info_once(
+                "SM70 ModelOpt NVFP4 TurboMind dense path enabled "
+                "(weight-only; activations remain half)."
+            )
+            sm70_tm.prepare_nvfp4_linear(layer)
+        elif sm70_tm.is_turing_cuda_platform():
+            config = TuringNvFp4LinearLayerConfig(
+                input_dtype=get_current_vllm_config().model_config.dtype,
+                weight_shape=tuple(layer.weight.shape),
+                scale_shape=tuple(layer.weight_scale.shape),
+                weight_dtype=layer.weight.dtype,
+                scale_dtype=layer.weight_scale.dtype,
+            )
+            kernel = init_nvfp4_linear_kernel(config)
+            if not isinstance(kernel, TuringQpn2NvFp4LinearKernel):
+                return False
+            kernel.process_weights_after_loading(layer)
+            layer.sm75_nvfp4_kernel = kernel
+            self.kernel = kernel
+            return True
+        else:
             return False
-        kernel.process_weights_after_loading(layer)
-        layer.sm75_nvfp4_kernel = kernel
+        layer.weight = Parameter(
+            torch.empty(0, dtype=torch.uint8, device=layer.weight.device),
+            requires_grad=False,
+        )
+        layer.weight_scale = Parameter(
+            torch.empty(0, dtype=torch.float8_e4m3fn, device=layer.weight_scale.device),
+            requires_grad=False,
+        )
         return True
-    else:
-        return False
-    layer.weight = Parameter(
-        torch.empty(0, dtype=torch.uint8, device=layer.weight.device),
-        requires_grad=False,
-    )
-    layer.weight_scale = Parameter(
-        torch.empty(0, dtype=torch.float8_e4m3fn, device=layer.weight_scale.device),
-        requires_grad=False,
-    )
-    return True
+
+    def supports_direct_output(self, layer):
+        return isinstance(
+            self.kernel, Qpn2NvFp4LinearKernel
+        ) and self.kernel.supports_direct_output(layer)
+
+    def apply_weights(self, layer, x, bias=None, output=None):
+        if output is None:
+            return self.apply(layer, x, bias)
+        if not isinstance(self.kernel, Qpn2NvFp4LinearKernel):
+            raise ValueError("Direct output requires a prepared QPN2 projection.")
+        return self.kernel.apply_weights(layer, x, bias, output=output)
+
+    def apply(self, layer, x, bias=None):
+        if isinstance(self.kernel, Qpn2NvFp4LinearKernel):
+            return self.kernel.apply_weights(layer, x, bias)
+        if sm70_tm.has_prepared_linear(layer):
+            return sm70_tm.apply_prepared_linear(layer, x, bias)
+        assert self.kernel is not None
+        return self.kernel.apply_weights(layer=layer, x=x, bias=bias)
+
+    def apply_fused_silu_and_mul(self, layer, x):
+        if isinstance(self.kernel, Qpn2NvFp4LinearKernel):
+            return self.kernel.apply_fused_silu_and_mul(layer, x)
+        return None
 
 
 class ModelOptNvFp4Config(ModelOptQuantConfigBase):
@@ -1293,7 +1353,7 @@ class ModelOptNvFp4Config(ModelOptQuantConfigBase):
         )
 
 
-class ModelOptNvFp4LinearMethod(LinearMethodBase):
+class ModelOptNvFp4LinearMethod(_ModelOptNvFp4LinearMethodBase):
     """Linear method for Model Optimizer NVFP4.
     Supports loading NVFP4 checkpoints with the following structure:
 
@@ -1425,28 +1485,15 @@ class ModelOptNvFp4LinearMethod(LinearMethodBase):
             (1.0 / layer.input_global_scale).to(torch.float32), requires_grad=False
         )
 
-        if _try_prepare_sm70_modelopt_nvfp4(layer):
-            if hasattr(layer, "sm75_nvfp4_kernel"):
-                self.kernel = layer.sm75_nvfp4_kernel
+        if self._try_prepare_weight_only(layer):
             return
 
         # Convert layer to NVFP4 linear kernel format
         assert self.kernel is not None
         self.kernel.process_weights_after_loading(layer)
 
-    def apply(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        if sm70_tm.has_prepared_linear(layer):
-            return sm70_tm.apply_prepared_linear(layer, x, bias)
-        assert self.kernel is not None
-        return self.kernel.apply_weights(layer=layer, x=x, bias=bias)
 
-
-class ModelOptNvFp4W4A16LinearMethod(LinearMethodBase):
+class ModelOptNvFp4W4A16LinearMethod(_ModelOptNvFp4LinearMethodBase):
     """Linear method for ModelOpt NVFP4 W4A16.
 
     4-bit NVFP4 weights, fp16/bf16 activations. Loads ModelOpt-style names
@@ -1581,20 +1628,10 @@ class ModelOptNvFp4W4A16LinearMethod(LinearMethodBase):
         )
         del layer.weight_scale_2
 
-        if _try_prepare_sm70_modelopt_nvfp4(layer):
+        if self._try_prepare_weight_only(layer):
             return
 
         self.kernel.process_weights_after_loading(layer)
-
-    def apply(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        if sm70_tm.has_prepared_linear(layer):
-            return sm70_tm.apply_prepared_linear(layer, x, bias)
-        return self.kernel.apply_weights(layer=layer, x=x, bias=bias)
 
 
 class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
@@ -1610,9 +1647,17 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         moe_config: FusedMoEConfig,
         *,
         allow_skinny: bool = True,
+        scale_encoding: str | None = None,
     ) -> None:
         super().__init__(moe_config)
         self.quant_config = quant_config
+        if scale_encoding not in (None, CSF32_SCALE_ENCODING):
+            raise ValueError(
+                f"Unsupported NVFP4 weight_scale_encoding {scale_encoding!r}"
+            )
+        # csf_32x2_v1: block scales stay compressed on the GPU and the skinny
+        # experts expand the routed ones before each grouped call.
+        self.csf_scales = scale_encoding == CSF32_SCALE_ENCODING
         # W4A16 mode fires for W4A16_NVFP4 on-disk checkpoints. With
         # activation_key=None every W4A4 backend's _supports_quant_scheme
         # rejects itself (they all require (kNvfp4Static, kNvfp4Dynamic)
@@ -1630,6 +1675,14 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         self.use_global_sf = is_global_sf_supported_for_nvfp4_backend(
             self.nvfp4_backend
         )
+        if self.csf_scales and not (
+            self.experts_cls is not None
+            and issubclass(self.experts_cls, CsfScaleConsumer)
+        ):
+            raise ValueError(
+                f"{CSF32_SCALE_ENCODING} expert scales need MoE experts that serve "
+                f"compressed scales; backend {self.nvfp4_backend.value} does not."
+            )
 
     def maybe_make_prepare_finalize(
         self,
@@ -1695,33 +1748,38 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         )
         layer.register_parameter("w2_weight", w2_weight)
 
-        w13_weight_scale = ModelWeightParameter(
-            data=torch.empty(
-                num_experts,
-                w13_num_shards * intermediate_size_per_partition,
-                # 2 fp4 items are packed in the input dimension
-                hidden_size // self.quant_config.group_size,
-                dtype=weight_scale_dtype,
-            ),
-            input_dim=1,
-            output_dim=2,
-            weight_loader=weight_loader,
-        )
-        layer.register_parameter("w13_weight_scale", w13_weight_scale)
+        if self.csf_scales:
+            self._create_csf_scales(
+                layer, num_experts, hidden_size, intermediate_size_per_partition
+            )
+        else:
+            w13_weight_scale = ModelWeightParameter(
+                data=torch.empty(
+                    num_experts,
+                    w13_num_shards * intermediate_size_per_partition,
+                    # 2 fp4 items are packed in the input dimension
+                    hidden_size // self.quant_config.group_size,
+                    dtype=weight_scale_dtype,
+                ),
+                input_dim=1,
+                output_dim=2,
+                weight_loader=weight_loader,
+            )
+            layer.register_parameter("w13_weight_scale", w13_weight_scale)
 
-        w2_weight_scale = ModelWeightParameter(
-            data=torch.empty(
-                num_experts,
-                hidden_size,
-                # 2 fp4 items are packed in the input dimension
-                intermediate_size_per_partition // self.quant_config.group_size,
-                dtype=weight_scale_dtype,
-            ),
-            input_dim=1,
-            output_dim=2,
-            weight_loader=weight_loader,
-        )
-        layer.register_parameter("w2_weight_scale", w2_weight_scale)
+            w2_weight_scale = ModelWeightParameter(
+                data=torch.empty(
+                    num_experts,
+                    hidden_size,
+                    # 2 fp4 items are packed in the input dimension
+                    intermediate_size_per_partition // self.quant_config.group_size,
+                    dtype=weight_scale_dtype,
+                ),
+                input_dim=1,
+                output_dim=2,
+                weight_loader=weight_loader,
+            )
+            layer.register_parameter("w2_weight_scale", w2_weight_scale)
 
         extra_weight_attrs.update(
             {"quant_method": FusedMoeWeightScaleSupported.BLOCK.value}
@@ -1762,6 +1820,66 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         )
         layer.register_parameter("w2_input_scale", w2_input_scale)
 
+    def _create_csf_scales(
+        self,
+        layer: RoutedExperts,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size: int,
+    ) -> None:
+        """Compressed-plane loaders and the shared rasters the experts expand into.
+
+        The rasters are plain attributes, not parameters: the checkpoint holds
+        no such tensors, and every layer of a shape shares one per device.
+        """
+        if not self.moe.is_act_and_mul:
+            raise ValueError(f"{CSF32_SCALE_ENCODING} expert scales need gated experts")
+        if self.moe.tp_size != 1:
+            # TP slices cut CSF blocks and pages; the checkpoint layout is
+            # read only whole.
+            raise NotImplementedError(
+                f"{CSF32_SCALE_ENCODING} expert scales support TP1 (use PP), got "
+                f"TP{self.moe.tp_size}."
+            )
+        group = self.quant_config.group_size
+        device = layer.w13_weight.device
+        layer.csf_w13_scales = CsfExpertScaleLoader(
+            num_experts, 2, intermediate_size, hidden_size // group, device
+        )
+        layer.csf_w2_scales = CsfExpertScaleLoader(
+            num_experts, 1, hidden_size, intermediate_size // group, device
+        )
+        layer.csf_w13_raster = shared_scale_raster(
+            device, num_experts, 2 * intermediate_size, hidden_size // group
+        )
+        layer.csf_w2_raster = shared_scale_raster(
+            device, num_experts, hidden_size, intermediate_size // group
+        )
+
+    def load_csf_scale_part(
+        self,
+        layer: RoutedExperts,
+        expert_id: int,
+        shard_id: str,
+        part: str,
+        tensor: torch.Tensor,
+    ) -> None:
+        """Store one csf32 part (bases, codes, page_bases, offsets, exceptions).
+
+        ``shard_id`` is the expert mapping's w1 (gate), w3 (up) or w2 (down).
+        """
+        loader, projection = {
+            "w1": (layer.csf_w13_scales, 0),
+            "w3": (layer.csf_w13_scales, 1),
+            "w2": (layer.csf_w2_scales, 0),
+        }[shard_id]
+        loader.load(expert_id, projection, part, tensor)
+
+    def _block_scales(self, layer: RoutedExperts) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.csf_scales:
+            return layer.csf_w13_raster, layer.csf_w2_raster
+        return layer.w13_weight_scale, layer.w2_weight_scale
+
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         """
         Convert NVFP4 MoE weights into kernel format and setup the kernel.
@@ -1772,11 +1890,18 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
                 nvfp4_skinny_scale_reason,
             )
 
+            # csf block scales stay compressed: the shared raster holds only the
+            # experts the grouped operator has expanded, so it is no source to
+            # check, and the global factors are checked alone.
+            w13_block: torch.Tensor | None = None
+            w2_block: torch.Tensor | None = None
+            if not self.csf_scales:
+                w13_block, w2_block = layer.w13_weight_scale, layer.w2_weight_scale
             reason = nvfp4_skinny_scale_reason(
-                layer.w13_weight_scale_2, layer.w2_weight_scale_2
+                layer.w13_weight_scale_2, layer.w2_weight_scale_2, w13_block, w2_block
             )
             if reason is not None:
-                if self.moe.moe_backend != "auto":
+                if self.moe.moe_backend != "auto" or self.csf_scales:
                     raise ValueError(reason)
                 fallback: FusedMoEMethodBase
                 if sm70_tm.is_exact_sm70_cuda_platform():
@@ -1812,6 +1937,7 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
                 "Accuracy may be affected."
             )
         w13_weight_scale_2 = layer.w13_weight_scale_2[:, 0].contiguous()
+        block_w13_scale, block_w2_scale = self._block_scales(layer)
 
         (
             w13,
@@ -1826,24 +1952,25 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             nvfp4_backend=self.nvfp4_backend,
             layer=layer,
             w13=layer.w13_weight,
-            w13_scale=layer.w13_weight_scale,
+            w13_scale=block_w13_scale,
             w13_scale_2=w13_weight_scale_2,
             a13_scale=layer.w13_input_scale,
             w2=layer.w2_weight,
-            w2_scale=layer.w2_weight_scale,
+            w2_scale=block_w2_scale,
             w2_scale_2=layer.w2_weight_scale_2,
             a2_scale=layer.w2_input_scale,
             is_act_and_mul=self.moe.is_act_and_mul,
         )
 
         replace_parameter(layer, "w13_weight", w13)
-        replace_parameter(layer, "w13_weight_scale", w13_scale)
         replace_parameter(layer, "w13_weight_scale_2", w13_scale_2)
         replace_parameter(layer, "w13_input_scale", a13_scale)
         replace_parameter(layer, "w2_weight", w2)
-        replace_parameter(layer, "w2_weight_scale", w2_scale)
         replace_parameter(layer, "w2_weight_scale_2", w2_scale_2)
         replace_parameter(layer, "w2_input_scale", a2_scale)
+        if not self.csf_scales:
+            replace_parameter(layer, "w13_weight_scale", w13_scale)
+            replace_parameter(layer, "w2_weight_scale", w2_scale)
 
         # Setup modular kernel.
         self.moe_quant_config = self.get_fused_moe_quant_config(layer)
@@ -1854,13 +1981,30 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             experts_cls=self.experts_cls,
             routing_tables=layer._expert_routing_tables(),
         )
+        csf_consumer: CsfScaleConsumer | None = None
+        if self.csf_scales:
+            experts = self.moe_kernel.fused_experts
+            assert isinstance(experts, CsfScaleConsumer)  # checked in __init__
+            csf_consumer = experts
+            experts.attach_csf_scales(
+                layer.csf_w13_scales.finish(), layer.csf_w2_scales.finish()
+            )
+            del layer.csf_w13_scales, layer.csf_w2_scales
         self.moe_kernel.fused_experts.process_weights_after_loading(layer)
+        if csf_consumer is not None:
+            # Projections served from packed planes no longer hold the shared raster.
+            w13_done, w2_done = csf_consumer.scale_rasters_released()
+            if w13_done:
+                layer.csf_w13_raster = layer.csf_w13_raster.new_empty(0)
+            if w2_done:
+                layer.csf_w2_raster = layer.csf_w2_raster.new_empty(0)
 
     def get_fused_moe_quant_config(self, layer: RoutedExperts) -> FusedMoEQuantConfig:
+        w13_scale, w2_scale = self._block_scales(layer)
         return make_nvfp4_moe_quant_config(
             backend=self.nvfp4_backend,
-            w13_scale=layer.w13_weight_scale,
-            w2_scale=layer.w2_weight_scale,
+            w13_scale=w13_scale,
+            w2_scale=w2_scale,
             w13_scale_2=layer.w13_weight_scale_2,
             w2_scale_2=layer.w2_weight_scale_2,
             a13_scale=layer.w13_input_scale,
@@ -1907,6 +2051,24 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
     ) -> torch.Tensor:
         assert not self.is_monolithic
         assert self.moe_kernel is not None
+        maybe_pf = getattr(
+            self.moe_kernel.fused_experts, "maybe_apply_prefill_with_shared", None
+        )
+        if maybe_pf is not None:
+            pf_out = maybe_pf(
+                layer=layer,
+                hidden_states=x,
+                w1=layer.w13_weight,
+                w2=layer.w2_weight,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=layer.activation,
+                expert_map=layer.expert_map,
+                apply_router_weight_on_input=layer.apply_router_weight_on_input,
+                shared_experts=shared_experts,
+            )
+            if pf_out is not None:
+                return pf_out
         return self.moe_kernel.apply(
             x,
             layer.w13_weight,
@@ -2016,8 +2178,6 @@ class ModelOptMxFp8LinearMethod(LinearMethodBase):
                 "Dynamic quantization is not supported."
             )
 
-        self.kernel = init_mxfp8_linear_kernel()
-
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -2037,6 +2197,11 @@ class ModelOptMxFp8LinearMethod(LinearMethodBase):
             )
 
         output_size_per_partition = sum(output_partition_sizes)
+        self.kernel = init_mxfp8_linear_kernel(
+            Mxfp8LinearLayerConfig(
+                (output_size_per_partition, input_size_per_partition)
+            )
+        )
         weight_loader = extra_weight_attrs.get("weight_loader")
         layer.logical_widths = output_partition_sizes
         layer.input_size_per_partition = input_size_per_partition
@@ -2072,6 +2237,7 @@ class ModelOptMxFp8LinearMethod(LinearMethodBase):
             output_dim=0,
             weight_loader=weight_loader,
         )
+        set_weight_attrs(weight_scale, {"padding_value": MXFP8_SCALE_ONE})
         layer.register_parameter("weight_scale", weight_scale)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
@@ -2420,6 +2586,24 @@ class ModelOptMxFp8FusedMoE(FusedMoEMethodBase):
     ) -> torch.Tensor:
         assert not self.is_monolithic
         assert self.moe_kernel is not None
+        maybe_pf = getattr(
+            self.moe_kernel.fused_experts, "maybe_apply_prefill_with_shared", None
+        )
+        if maybe_pf is not None:
+            pf_out = maybe_pf(
+                layer=layer,
+                hidden_states=x,
+                w1=layer.w13_weight,
+                w2=layer.w2_weight,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=layer.activation,
+                expert_map=layer.expert_map,
+                apply_router_weight_on_input=layer.apply_router_weight_on_input,
+                shared_experts=shared_experts,
+            )
+            if pf_out is not None:
+                return pf_out
         return self.moe_kernel.apply(
             x,
             layer.w13_weight,
@@ -2482,6 +2666,20 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             is_checkpoint_fp8_serialized=True,
             activation_scheme="dynamic",
             weight_block_size=[block_size, block_size],
+        )
+        # Built only for checkpoints that name MXFP8 layers: the config logs
+        # a "detected MXFP8 checkpoint" warning on construction.
+        self.mxfp8_config: ModelOptMxFp8Config | None = (
+            ModelOptMxFp8Config(
+                is_checkpoint_mxfp8_serialized=True,
+                kv_cache_quant_algo=kv_cache_quant_method,
+                exclude_modules=[],
+            )
+            if any(
+                info.get("quant_algo", "").upper() == "MXFP8"
+                for info in quantized_layers.values()
+            )
+            else None
         )
 
     def has_blocked_weights(self) -> bool:
@@ -2608,14 +2806,27 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         proj_name = prefix.rsplit(".", 1)[-1]
         if self.packed_modules_mapping and proj_name in self.packed_modules_mapping:
             algos: set[str] = set()
+            matched_shards: set[str] = set()
+            expected_shards = list(self.packed_modules_mapping[proj_name])
             base = prefix.rsplit(".", 1)[0]
             for base_candidate in self._quantized_layer_prefix_candidates(base):
-                for shard_name in self.packed_modules_mapping[proj_name]:
+                for shard_name in expected_shards:
                     shard_prefix = f"{base_candidate}.{shard_name}"
                     if shard_prefix in self.quantized_layers:
+                        matched_shards.add(shard_name)
                         algos.add(
                             self.quantized_layers[shard_prefix]["quant_algo"].upper()
                         )
+            if algos and len(matched_shards) < len(expected_shards):
+                # Some shards of this fused layer are quantized while others
+                # are absent/unquantized (#649); fail loudly rather than
+                # silently applying a quantized scheme to unquantized shards.
+                missing = [s for s in expected_shards if s not in matched_shards]
+                raise ValueError(
+                    f"Mixed quantized/unquantized shards within fused layer "
+                    f"{prefix}: quantized={sorted(matched_shards)} ({algos}), "
+                    f"unquantized={missing}. All shards must share one scheme."
+                )
             if len(algos) == 1:
                 return algos.pop()
             if len(algos) > 1:
@@ -2639,6 +2850,19 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                 if key.startswith(parent_dot):
                     return info["quant_algo"].upper()
 
+        return None
+
+    def is_quantized(self, prefix: str) -> bool:
+        """Whether ``quantized_layers`` names this module, or the shards of a
+        fused one."""
+        return self._resolve_quant_algo(prefix) is not None
+
+    def _resolve_scale_encoding(self, prefix: str) -> str | None:
+        """The `weight_scale_encoding` a layer's recipe names, e.g. csf_32x2_v1."""
+        for candidate in self._quantized_layer_prefix_candidates(prefix):
+            info = self.quantized_layers.get(candidate)
+            if info is not None:
+                return info.get("weight_scale_encoding")
         return None
 
     @staticmethod
@@ -2669,9 +2893,11 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                 return ModelOptKVCacheMethod(self)
             return None
 
-        # Excluded layers
+        # Excluded layers; an LM head keeps its own UnquantizedEmbeddingMethod
+        # (the linear method's weight preparation expects LinearBase's
+        # per-layer policies)
         if self.is_layer_excluded(prefix):
-            if isinstance(layer, (LinearBase, ParallelLMHead)):
+            if isinstance(layer, LinearBase):
                 return UnquantizedLinearMethod()
             return None
 
@@ -2680,12 +2906,27 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         if isinstance(layer, (LinearBase, ParallelLMHead)):
             if quant_algo == "FP8":
                 return ModelOptFp8LinearMethod(self.fp8_config)
+            if quant_algo == "FP8_PB_WO":
+                return ModelOptFp8PbWoLinearMethod(self.fp8_config)
             if quant_algo == "NVFP4":
                 return ModelOptNvFp4LinearMethod(self.nvfp4_config)
             if quant_algo == "W4A16_NVFP4":
                 return ModelOptNvFp4W4A16LinearMethod(self.w4a16_nvfp4_config)
-            # Layer not in quantized_layers — leave unquantized
-            return UnquantizedLinearMethod()
+            if quant_algo == "MXFP8":
+                # Built whenever quantized_layers names an MXFP8 layer. An
+                # MXFP8 LM head is served like any MXFP8 linear: the model
+                # loader keeps its weight pair packed (see
+                # dequantize_mxfp8_weight_pairs).
+                assert self.mxfp8_config is not None
+                return ModelOptMxFp8LinearMethod(self.mxfp8_config)
+            if quant_algo:
+                raise ValueError(
+                    f"Unsupported quant_algo {quant_algo!r} for layer {prefix!r} "
+                    "in ModelOpt mixed precision config."
+                )
+            # Layers not in quantized_layers stay unquantized; an LM head
+            # keeps its own UnquantizedEmbeddingMethod.
+            return UnquantizedLinearMethod() if isinstance(layer, LinearBase) else None
 
         if isinstance(layer, RoutedExperts):
             if quant_algo in _BLOCK_FP8_MOE_ALGOS:
@@ -2694,6 +2935,14 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                 return ModelOptFp8MoEMethod(
                     quant_config=self.fp8_config,
                     moe_config=layer.moe_config,
+                )
+            if quant_algo == "NVFP4" and (
+                scale_encoding := self._resolve_scale_encoding(prefix)
+            ):
+                return ModelOptNvFp4FusedMoE(
+                    quant_config=self.nvfp4_config,
+                    moe_config=layer.moe_config,
+                    scale_encoding=scale_encoding,
                 )
             if quant_algo == "NVFP4":
                 if sm70_tm.is_exact_sm70_cuda_platform() and not (

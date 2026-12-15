@@ -86,18 +86,20 @@ def test_sm70_v2_mtp_profile_composes_target_verifier(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("global_first", "pp_last", "tp_rank", "expected"),
+    ("global_first", "pp_last", "tp_rank"),
     [
-        pytest.param(False, True, 0, True, id="pp2-last-stage-leader"),
-        pytest.param(False, True, 1, False, id="pp2-last-stage-tp1"),
-        pytest.param(True, False, 0, False, id="pp2-first-stage"),
+        pytest.param(False, True, 0, id="pp2-last-stage-leader"),
+        pytest.param(False, True, 1, id="pp2-last-stage-tp1"),
+        pytest.param(True, False, 0, id="pp2-first-stage"),
     ],
 )
-def test_sm70_v2_mtp_profile_reports_from_last_pp_stage(
-    monkeypatch, global_first, pp_last, tp_rank, expected
+def test_sm70_v2_mtp_profile_reports_on_every_rank(
+    monkeypatch, global_first, pp_last, tp_rank
 ):
-    """Regression for #414: profiling is enabled on the last PP stage only,
-    so the report must not be gated on the global first rank."""
+    """Regression for #414: the report must not be gated on the global first
+    rank. Profiling is enabled on the last PP stage only (see
+    test_sm70_v2_mtp_profile_gate), and an enabled V2 profiler reports from
+    every TP rank so TP stragglers stay visible."""
 
     class FakeEvent:
         def elapsed_time(self, end: "FakeEvent") -> float:
@@ -130,7 +132,7 @@ def test_sm70_v2_mtp_profile_reports_from_last_pp_stage(
     runner._step_profiler.report(ctx)
 
     assert runner._step_profiler.totals["target_forward"] == 1.0
-    assert bool(messages) is expected
+    assert messages
 
 
 def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
@@ -153,6 +155,7 @@ def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
     runner.max_num_reqs = 1
     runner.max_num_tokens = 2
     runner.device = torch.device("cuda")
+    runner.prefill_overlap = None
 
     raw_spec = CircularBufferSpec(
         block_size=8,
@@ -189,7 +192,7 @@ def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
     monkeypatch.setattr(
         mrv2,
         "init_attn_backend",
-        lambda *args: ([], attn_cg_support, [8, 262144]),
+        lambda *args, **kwargs: ([], attn_cg_support, [8, 262144]),
     )
     captured = {}
 
@@ -221,6 +224,7 @@ def test_dcp2_replicated_mamba_keeps_full_block_table_width(monkeypatch):
     runner.max_num_reqs = 1
     runner.max_num_tokens = 4
     runner.device = torch.device("cpu")
+    runner.prefill_overlap = None
     target = FullAttentionSpec(
         block_size=1600,
         num_kv_heads=1,
@@ -254,7 +258,9 @@ def test_dcp2_replicated_mamba_keeps_full_block_table_width(monkeypatch):
         ],
     )
     monkeypatch.setattr(
-        mrv2, "init_attn_backend", lambda *args: ([], SimpleNamespace(), [1600, 1600])
+        mrv2,
+        "init_attn_backend",
+        lambda *args, **kwargs: ([], SimpleNamespace(), [1600, 1600]),
     )
     captured = {}
 

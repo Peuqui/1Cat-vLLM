@@ -42,16 +42,123 @@ _TARGET_PROBE_K = 64
 
 
 @triton.jit
+def _penalize_probe_kernel(
+    values,
+    ids,
+    floors,
+    row_stride: tl.constexpr,
+    expanded_idx_mapping,
+    token_ids,
+    expanded_local_pos,
+    repetition_penalty,
+    frequency_penalty,
+    presence_penalty,
+    prompt_bin_mask,
+    prompt_bin_mask_stride,
+    output_bin_counts,
+    output_bin_counts_stride,
+    width: tl.constexpr,
+    block: tl.constexpr,
+):
+    # The same arithmetic as _penalties_kernel, on the probe's candidates only.
+    row = tl.program_id(0)
+    col = tl.arange(0, block)
+    mask = col < width
+    logits = tl.load(values + row * row_stride + col, mask, float("inf"))
+    # Every token outside the probe ranks at or below its smallest logit before
+    # penalties, and these penalties never raise a logit.
+    tl.store(floors + row, tl.min(logits, 0))
+
+    request = tl.load(expanded_idx_mapping + row)
+    rep_penalty = tl.load(repetition_penalty + request)
+    freq_penalty = tl.load(frequency_penalty + request)
+    pres_penalty = tl.load(presence_penalty + request)
+    use_rep_penalty = rep_penalty != 1.0
+    if not (use_rep_penalty or freq_penalty != 0.0 or pres_penalty != 0.0):
+        return
+
+    tokens = tl.load(ids + row * row_stride + col, mask, 0)
+    counts = tl.load(
+        output_bin_counts + request * output_bin_counts_stride + tokens, mask, 0
+    )
+    # Earlier rows of this request verify draft tokens that count as output.
+    pos = tl.load(expanded_local_pos + row)
+    start = row - pos
+    for prev_pos in tl.range(pos):
+        prev_token = tl.load(token_ids + start + prev_pos + 1)
+        counts = counts + (tokens == prev_token).to(tl.int32)
+    output_mask = counts > 0
+
+    if use_rep_penalty:
+        packed = tl.load(
+            prompt_bin_mask + request * prompt_bin_mask_stride + tokens // 32, mask, 0
+        )
+        in_prompt = ((packed >> (tokens % 32)) & 1).to(tl.int1)
+        scale = tl.where(in_prompt | output_mask, rep_penalty, 1.0)
+        logits *= tl.where(logits > 0, 1.0 / scale, scale)
+    logits -= freq_penalty * counts
+    logits -= pres_penalty * output_mask
+    tl.store(values + row * row_stride + col, logits, mask)
+
+
+def _penalize_probe(
+    values: torch.Tensor,
+    ids: torch.Tensor,
+    penalties_state: Any,
+    expanded_idx_mapping: torch.Tensor,
+    token_ids: torch.Tensor,
+    expanded_local_pos: torch.Tensor,
+) -> torch.Tensor:
+    """Penalize probe logits in place and return each row's pre-penalty floor.
+
+    The caller re-sorts the probe and passes the floor to the cutoff guard.
+    """
+    rows, width = values.shape
+    floors = torch.empty(rows, device=values.device, dtype=torch.float32)
+    _penalize_probe_kernel[(rows,)](
+        values,
+        ids,
+        floors,
+        values.stride(0),
+        expanded_idx_mapping,
+        token_ids,
+        expanded_local_pos,
+        penalties_state.repetition_penalty.gpu,
+        penalties_state.frequency_penalty.gpu,
+        penalties_state.presence_penalty.gpu,
+        penalties_state.prompt_bin_mask,
+        penalties_state.prompt_bin_mask.stride(0),
+        penalties_state.output_bin_counts,
+        penalties_state.output_bin_counts.stride(0),
+        width,
+        triton.next_power_of_2(width),
+        num_warps=1,
+    )
+    return floors
+
+
+def _monotone_penalties(penalties_state: Any, idx: np.ndarray) -> bool:
+    """Whether every request's penalties can only lower logits."""
+    return bool(
+        np.all(penalties_state.repetition_penalty.np[idx] >= 1.0)
+        and np.all(penalties_state.frequency_penalty.np[idx] >= 0.0)
+        and np.all(penalties_state.presence_penalty.np[idx] >= 0.0)
+    )
+
+
+@triton.jit
 def _compact_target_reference_rows_kernel(
     probe,
     temperatures,
     top_ps,
     row_to_request,
     reference_rows,
+    floors,
     row_stride: tl.constexpr,
     width: tl.constexpr,
     top_k: tl.constexpr,
     block: tl.constexpr,
+    has_floor: tl.constexpr,
 ):
     row = tl.program_id(0)
     col = tl.arange(0, block)
@@ -61,7 +168,11 @@ def _compact_target_reference_rows_kernel(
     values = tl.load(probe + row * row_stride + col, col < width, -float("inf"))
     first = tl.load(probe + row * row_stride) / temperature
     cutoff = tl.load(probe + row * row_stride + top_k - 1) / temperature
-    last = tl.load(probe + row * row_stride + width - 1) / temperature
+    if has_floor:
+        # Penalized probes: unprobed tokens may reach the pre-penalty floor.
+        last = tl.load(floors + row) / temperature
+    else:
+        last = tl.load(probe + row * row_stride + width - 1) / temperature
     logits = values / temperature
     keep = (col < width) & (logits >= cutoff)
     logits = tl.where(keep, logits, -float("inf"))
@@ -74,7 +185,8 @@ def _compact_target_reference_rows_kernel(
     near_cutoff = (
         tl.sum(((tl.abs(before - top_p) <= margin) & (col < width)).to(tl.int32), 0) > 0
     )
-    underflow = tl.sum(((probabilities == 0) & keep).to(tl.int32), 0) > 0
+    in_nucleus = keep & ((top_p >= 1.0) | (before < top_p))
+    underflow = tl.sum(((probabilities == 0) & in_nucleus).to(tl.int32), 0) > 0
     has_nan = tl.sum(((values != values) & (col < width)).to(tl.int32), 0) > 0
     bad_first = (first != first) | (tl.abs(first) == float("inf"))
     reference = (
@@ -92,20 +204,28 @@ def _compact_target_reference_flags(
     temperatures: torch.Tensor,
     top_ps: torch.Tensor,
     row_to_request: torch.Tensor,
+    floors: torch.Tensor | None = None,
+    *,
+    target_top_k: int = _TARGET_TOP_K,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute graph-capturable fallback flags with the request-slot map."""
     rows, width = probe.shape
-    result = torch.empty(rows, device=probe.device, dtype=torch.bool)
+    result = (
+        torch.empty(rows, device=probe.device, dtype=torch.bool) if out is None else out
+    )
     _compact_target_reference_rows_kernel[(rows,)](
         probe,
         temperatures,
         top_ps,
         row_to_request,
         result,
+        probe if floors is None else floors,
         probe.stride(0),
         width,
-        _TARGET_TOP_K,
+        target_top_k,
         triton.next_power_of_2(width),
+        floors is not None,
         num_warps=1,
     )
     return result
@@ -116,10 +236,20 @@ def _compact_target_reference_rows_gpu(
     temperatures: torch.Tensor,
     top_ps: torch.Tensor,
     row_to_request: torch.Tensor,
+    floors: torch.Tensor | None = None,
+    *,
+    target_top_k: int = _TARGET_TOP_K,
 ) -> np.ndarray:
     """Copy only fallback decisions, preserving the request-slot parameter map."""
     return (
-        _compact_target_reference_flags(probe, temperatures, top_ps, row_to_request)
+        _compact_target_reference_flags(
+            probe,
+            temperatures,
+            top_ps,
+            row_to_request,
+            floors,
+            target_top_k=target_top_k,
+        )
         .cpu()
         .numpy()
     )
@@ -131,10 +261,11 @@ def _compact_target_reference_rows(
     top_p: float | np.ndarray,
     *,
     vocab_ordered: bool = False,
+    target_top_k: int = _TARGET_TOP_K,
 ) -> np.ndarray:
     """Keep ambiguous cutoffs on the full-vocabulary sampling contract.
 
-    The 21st candidate detects a tie crossing top-20. Ties wholly inside the
+    The (k+1)-th candidate detects a tie crossing top-k. Ties wholly inside the
     retained nucleus are harmless; ties split by top-p need the reference's
     vocabulary tie order. The small CDF guard also covers FP32 scan rounding.
     Sampling parameters are scalar or per-logit-row arrays. This is called
@@ -150,8 +281,8 @@ def _compact_target_reference_rows(
         # reaches the top-k boundary. Descending vocabulary order also
         # reproduces a split top-p tie in the reference's retained suffix.
         logits = probe / temperature
-        truncated = probe[:, -1] >= probe[:, _TARGET_TOP_K - 1]
-        keep_k = logits >= logits[:, _TARGET_TOP_K - 1 : _TARGET_TOP_K]
+        truncated = probe[:, -1] >= probe[:, target_top_k - 1]
+        keep_k = logits >= logits[:, target_top_k - 1 : target_top_k]
         logits = np.where(keep_k, logits, -np.inf)
         with np.errstate(invalid="ignore", over="ignore", divide="ignore"):
             probs = np.exp(logits - logits.max(axis=-1, keepdims=True))
@@ -159,7 +290,8 @@ def _compact_target_reference_rows(
         before = probs.cumsum(axis=-1) - probs
         margin = 8 * probe.shape[1] * np.finfo(np.float32).eps
         near_cutoff = (np.abs(before - top_p) <= margin).any(axis=-1)
-        underflow = ((probs == 0) & keep_k).any(axis=-1)
+        in_nucleus = keep_k & ((top_p >= 1.0) | (before < top_p))
+        underflow = ((probs == 0) & in_nucleus).any(axis=-1)
         return (
             truncated
             | ~np.isfinite(logits[:, 0])
@@ -167,7 +299,7 @@ def _compact_target_reference_rows(
             | underflow
             | (near_cutoff & (top_p[:, 0] < 1.0))
         )
-    logits = probe[:, :_TARGET_TOP_K] / temperature
+    logits = probe[:, :target_top_k] / temperature
     exp_logits = np.exp(logits - logits.max(axis=-1, keepdims=True))
     probs = exp_logits / exp_logits.sum(axis=-1, keepdims=True)
     before = probs.cumsum(axis=-1) - probs
@@ -206,13 +338,12 @@ def _sample_reference_requests(
     row_indices = np.concatenate([np.arange(cu[i], cu[i + 1]) for i in reference_reqs])
     sub_cu = np.zeros(len(reference_reqs) + 1, dtype=np.int32)
     np.cumsum(np.diff(cu)[reference_reqs], out=sub_cu[1:])
-    # Pack metadata into a single CPU-to-GPU transfer.
-    # The rejection kernels accept either int32 or int64 cumulative offsets.
-    packed = np.concatenate((row_indices, reference_reqs, sub_cu)).astype(np.int64)
+    # Pack row/request indices as int64 and keep cu_num_logits as contiguous int32
+    # so the rejection kernels never recompile on int64/unaligned split views.
+    packed = np.concatenate((row_indices, reference_reqs)).astype(np.int64)
     metadata = torch.from_numpy(packed).to(device=logits.device, non_blocking=True)
-    rows, reqs, cu_num_logits = metadata.split(
-        [row_indices.size, reference_reqs.size, sub_cu.size]
-    )
+    rows, reqs = metadata.split([row_indices.size, reference_reqs.size])
+    cu_num_logits = torch.from_numpy(sub_cu).to(device=logits.device, non_blocking=True)
     indices = input_batch.logits_indices[rows]
     draft_sampled = input_batch.input_ids[indices]
     pos = input_batch.positions[indices]
@@ -355,8 +486,16 @@ def _maybe_dump_selector_alignment(
 def _supports_sparse_sampling_contract(
     rejection_sampler: RejectionSampler,
     input_batch: InputBatch,
+    *,
+    allow_penalties: bool = False,
+    max_top_k: int | None = None,
 ) -> bool:
-    """Whether compact logits preserve every requested sampling transform."""
+    """Whether compact logits preserve every requested sampling transform.
+
+    With allow_penalties, the caller penalizes its wide probe and guards the
+    cutoff with the pre-penalty floor, which needs that probe: at least two
+    logit rows over a large vocabulary.
+    """
     if rejection_sampler.rejection_sample_method != "standard":
         return False
     # Every request must be in the uniform decode verifier phase. The compact
@@ -372,14 +511,25 @@ def _supports_sparse_sampling_contract(
     top_p = states.top_p.np[idx]
     if np.any(temperatures <= 0.0):
         return False
-    if np.any(top_k != _TARGET_TOP_K):
-        return False
+    if max_top_k is None:
+        if np.any(top_k != _TARGET_TOP_K):
+            return False
+    else:
+        first_k = int(top_k[0])
+        if not (1 <= first_k <= max_top_k) or np.any(top_k != first_k):
+            return False
     if np.any((top_p <= 0.0) | (top_p > 1.0)):
         return False
     if np.any(states.min_p.np[idx] != 0.0):
         return False
 
-    if np.any(sampler.penalties_state.use_penalty[idx]):
+    penalties = sampler.penalties_state
+    if np.any(penalties.use_penalty[idx]) and not (
+        allow_penalties
+        and int(input_batch.cu_num_logits_np[-1]) >= 2
+        and getattr(states, "vocab_size", 0) >= 32768
+        and _monotone_penalties(penalties, idx)
+    ):
         return False
     if np.any(sampler.logit_bias_state.use_logit_bias[idx]):
         return False
@@ -417,13 +567,26 @@ def try_dflash2_sparse_target_rejection(
         return None
     if not hasattr(model, "get_topk_tokens_and_logits"):
         return None
-    if not _supports_sparse_sampling_contract(rejection_sampler, input_batch):
+    if not _supports_sparse_sampling_contract(
+        rejection_sampler,
+        input_batch,
+        allow_penalties=True,
+        max_top_k=_TARGET_PROBE_K - 1,
+    ):
         return None
 
     sparse_draft_logits = speculator.get_sparse_draft_logits()
     if sparse_draft_logits is None:
         return None
-    if allow_graph and not speculator._trace.value("alignment"):
+    idx = input_batch.idx_mapping_np
+    states = rejection_sampler.sampler.sampling_states
+    raw_top_k = int(states.top_k.np[idx[0]])
+    req_top_k = raw_top_k if 1 <= raw_top_k < _TARGET_PROBE_K else _TARGET_TOP_K
+    if (
+        allow_graph
+        and req_top_k == _TARGET_TOP_K
+        and not speculator._trace.value("alignment")
+    ):
         from .sampler_graph import try_graph_rejection
 
         result = try_graph_rejection(
@@ -437,8 +600,6 @@ def try_dflash2_sparse_target_rejection(
         if result is not None:
             return result
     draft_topk_ids, draft_topk_logits = sparse_draft_logits
-    idx = input_batch.idx_mapping_np
-    states = rejection_sampler.sampler.sampling_states
     # The reference sampler dispatches on logit rows, not request count.
     # A single q8 verifier has eight rows and uses the same large-vocabulary
     # radix tie order as a batch. Retain every cutoff tie in that case too.
@@ -446,7 +607,20 @@ def try_dflash2_sparse_target_rejection(
         int(input_batch.cu_num_logits_np[-1]) >= 2
         and getattr(states, "vocab_size", 0) >= 32768
     )
-    probe_k = _TARGET_PROBE_K if retain_ties else _TARGET_TOP_K + 1
+    penalties = rejection_sampler.sampler.penalties_state
+    has_penalties = bool(np.any(penalties.use_penalty[idx]))
+    if retain_ties:
+        # When penalties are absent and req_top_k <= 20, probing req_top_k + 4
+        # (24) retains cutoff-tie slack while keeping MTPBoundedTargetHead's
+        # 64-candidate FP8->FP16 certification margin wide (~40 ranks).
+        _total_rows = int(input_batch.cu_num_logits_np[-1])
+        probe_k = (
+            min(_TARGET_PROBE_K, 32 if _total_rows >= 16 else req_top_k + 4)
+            if (not has_penalties and req_top_k <= 20)
+            else _TARGET_PROBE_K
+        )
+    else:
+        probe_k = req_top_k + 1
     fallback = None
     if retain_ties and hasattr(model, "get_compact_target_probe_with_fallback"):
         target_topk_ids, target_topk_logits, fallback = (
@@ -461,6 +635,17 @@ def try_dflash2_sparse_target_rejection(
     else:
         target_topk_ids, target_topk_logits = model.get_topk_tokens_and_logits(
             sample_hidden_states, probe_k
+        )
+    floors = None
+    if has_penalties:
+        # The contract admits penalties only on this wide, tie-retaining probe.
+        floors = _penalize_probe(
+            target_topk_logits,
+            target_topk_ids,
+            penalties,
+            input_batch.expanded_idx_mapping,
+            input_batch.input_ids[input_batch.logits_indices],
+            input_batch.expanded_local_pos,
         )
     if retain_ties:
         target_topk_logits, target_topk_ids = sort_topk_with_vocab_ties(
@@ -477,6 +662,8 @@ def try_dflash2_sparse_target_rejection(
             states.temperature.gpu,
             states.top_p.gpu,
             input_batch.expanded_idx_mapping,
+            floors,
+            target_top_k=req_top_k,
         )
     else:
         num_logits = np.diff(input_batch.cu_num_logits_np)
@@ -484,6 +671,7 @@ def try_dflash2_sparse_target_rejection(
             target_topk_logits,
             np.repeat(states.temperature.np[idx], num_logits),
             np.repeat(states.top_p.np[idx], num_logits),
+            target_top_k=req_top_k,
         )
     reference_reqs = np.flatnonzero(
         np.logical_or.reduceat(reference_rows, input_batch.cu_num_logits_np[:-1])
@@ -499,8 +687,8 @@ def try_dflash2_sparse_target_rejection(
         if reference_reqs.size == idx.size or reference_logits is None:
             return DFlash2LogitsFallback(reference_logits)
     if not retain_ties:
-        target_topk_ids = target_topk_ids[:, :_TARGET_TOP_K]
-        target_topk_logits = target_topk_logits[:, :_TARGET_TOP_K]
+        target_topk_ids = target_topk_ids[:, :req_top_k]
+        target_topk_logits = target_topk_logits[:, :req_top_k]
     num_rows = target_topk_ids.shape[0]
     if input_batch.num_tokens == num_rows:
         # Uniform decode logits_indices spans the entire real query.
@@ -524,7 +712,7 @@ def try_dflash2_sparse_target_rejection(
         rejection_sampler.sampler.sampling_states.seeds.gpu,
         rejection_sampler.num_speculative_steps,
         use_fp64=rejection_sampler.sampler.use_fp64_gumbel,
-        target_top_k=_TARGET_TOP_K,
+        target_top_k=req_top_k,
     )
     if reference_logits is not None:
         reqs, dense_sampled, dense_num_sampled = _sample_reference_requests(

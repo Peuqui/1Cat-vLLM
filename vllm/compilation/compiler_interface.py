@@ -425,7 +425,7 @@ class InductorStandaloneAdaptor(CompilerInterface):
         assert isinstance(handle, tuple)
         assert isinstance(handle[0], str)
         assert isinstance(handle[1], str)
-        path = handle[1]
+        path = os.path.join(self.cache_dir, handle[0])
         inductor_compiled_graph = torch._inductor.CompiledArtifact.load(
             path=path, format=self.save_format
         )
@@ -476,9 +476,10 @@ class InductorAdaptor(CompilerInterface):
         inductor_cache = os.path.join(self.base_cache_dir, "inductor_cache")
         os.makedirs(inductor_cache, exist_ok=True)
         os.environ["TORCHINDUCTOR_CACHE_DIR"] = inductor_cache
-        triton_cache = os.path.join(self.base_cache_dir, "triton_cache")
-        os.makedirs(triton_cache, exist_ok=True)
-        os.environ["TRITON_CACHE_DIR"] = triton_cache
+        if "TRITON_CACHE_DIR" not in os.environ:
+            triton_cache = os.path.join(self.base_cache_dir, "triton_cache")
+            os.makedirs(triton_cache, exist_ok=True)
+            os.environ["TRITON_CACHE_DIR"] = triton_cache
 
     def compile(
         self,

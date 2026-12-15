@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """FP16 paged-KV verification with FP32 probability and PV arithmetic."""
 
+from typing import Any
+
 import torch
 
 from vllm.config import get_current_vllm_config_or_none
@@ -13,14 +15,28 @@ from vllm.v1.attention.ops.sm70_grouped import MAX_CONTEXT as MAX_CONTEXT
 from vllm.v1.attention.ops.sm70_grouped import (
     grouped_fp16_fp32_reason as grouped_fp16_fp32_reason,
 )
+from vllm.v1.attention.ops.sm70_grouped import model_context_limit
 from vllm.v1.attention.ops.sm70_workspaces import workspace_cache
 
 OPERATOR = "sm70_grouped_fp16_fwd"
 _WORKSPACES: dict[tuple, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+_CAPTURED_WORKSPACE_IDS: set[int] = set()
+
+
+def grouped_context_limit() -> int:
+    """FP16 owns its capacity independently of the E4M3 long/scalar providers."""
+    revision = getattr(
+        torch.ops._vllm_fa2_C, "sm70_grouped_fp16_context_revision", None
+    )
+    if revision is None or revision() < 1:
+        return MAX_CONTEXT
+    capacity = workspace_cache("grouped_fp16_context", {}).get("capacity")
+    return model_context_limit(capacity, fallback=MAX_CONTEXT)
 
 
 def clear_grouped_fp16_workspaces():
     _WORKSPACES.clear()
+    _CAPTURED_WORKSPACE_IDS.clear()
 
 
 def load_grouped_fp16_fp32():
@@ -30,7 +46,25 @@ def load_grouped_fp16_fp32():
 
     ensure_fa2_library_loaded()
     operator = getattr(torch.ops._vllm_fa2_C, OPERATOR, None)
-    return _run if operator is not None else None
+    if operator is None:
+        return None
+    # Model initialization owns the config; forwards borrow its resources.
+    workspace_cache("grouped_fp16_context", {})["capacity"] = model_context_limit(
+        fallback=MAX_CONTEXT
+    )
+    kv_rev = getattr(torch.ops._vllm_fa2_C, "sm70_grouped_fp16_kv_heads_revision", None)
+    page_rev = getattr(torch.ops._vllm_fa2_C, "sm70_grouped_fp16_page_revision", None)
+    rows_rev = getattr(
+        torch.ops._vllm_fa2_C, "sm70_grouped_fp16_query_rows_revision", None
+    )
+    runner: Any = _run
+    runner.multi_kv_heads = bool(kv_rev is not None and kv_rev() >= 1)
+    runner.runtime_pages = bool(page_rev is not None and page_rev() >= 1)
+    if rows_rev is not None and rows_rev() >= 1:
+        runner.request_query_rows = (2, 3, 4, 5, 6, 7, 8)
+    elif hasattr(runner, "request_query_rows"):
+        delattr(runner, "request_query_rows")
+    return runner
 
 
 def short_split_capability():
@@ -55,20 +89,27 @@ def short_split_capability():
 
 def _run(q, k, v, table, row_lengths, *, out, softmax_scale):
     cache = workspace_cache("grouped_fp16", _WORKSPACES)
-    groups = table.shape[0]
-    key = (q.device, torch.cuda.current_stream(q.device).cuda_stream)
+    panels = table.shape[0] * k.shape[2]
+    key = (q.device,)
     bank = cache.setdefault(key, [])
+    capturing = torch.cuda.is_current_stream_capturing()
     for partial, lse in bank:
-        if partial.shape[0] >= groups:
+        if partial.shape[0] >= panels:
+            if capturing:
+                _CAPTURED_WORKSPACE_IDS.add(id(partial))
             break
     else:
+        if not capturing:
+            bank[:] = [pair for pair in bank if id(pair[0]) in _CAPTURED_WORKSPACE_IDS]
         partial = torch.empty(
-            (groups, 80, 8, 6, 256), dtype=torch.float32, device=q.device
+            (panels, 80, 8, 6, 256), dtype=torch.float32, device=q.device
         )
-        lse = torch.empty((groups, 80, 8, 6, 2), dtype=torch.float32, device=q.device)
+        lse = torch.empty((panels, 80, 8, 6, 2), dtype=torch.float32, device=q.device)
+        if capturing:
+            _CAPTURED_WORKSPACE_IDS.add(id(partial))
         bank.append((partial, lse))
     partial, lse = (
-        (partial[0], lse[0]) if groups == 1 else (partial[:groups], lse[:groups])
+        (partial[0], lse[0]) if panels == 1 else (partial[:panels], lse[:panels])
     )
     capability = short_split_capability()
     arguments = (q, k, v, out, table, row_lengths, partial, lse, softmax_scale)

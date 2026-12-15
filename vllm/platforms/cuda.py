@@ -152,7 +152,9 @@ def _get_backend_priorities_cached(
                 AttentionBackendEnum.TRITON_MLA,
                 AttentionBackendEnum.FLASHMLA_SPARSE,
             ]
-            if device_capability.major == 7 and device_capability.minor in (0, 2):
+            if device_capability.major == 7:
+                # Compute capabilities 7.0 and 7.5 share the FP16 sparse-MLA
+                # kernels.
                 backends.insert(0, AttentionBackendEnum.GLM5_SM70_SPARSE)
             return backends
     else:
@@ -347,6 +349,33 @@ class CudaPlatformBase(Platform):
         return limit
 
     @classmethod
+    def reclaim_driver_headroom_if_low(
+        cls,
+        device: torch.types.Device | None = None,
+        min_free_bytes: int = 384 * 1024 * 1024,
+        min_reclaimable_bytes: int = 512 * 1024 * 1024,
+    ) -> bool:
+        """Release idle Torch caching-allocator segments when driver-free VRAM
+        drops too low after large prefill chunks.
+
+        Unlike ``set_per_process_memory_fraction``, this adds no per-chunk
+        allocator cap thrashing while driver-free VRAM stays healthy, yet still
+        prevents fragmented post-long-prefill segments from starving subsequent
+        Triton/CUDA driver kernel launches (``CUDA_ERROR_OUT_OF_MEMORY``).
+        """
+        free, _total = torch.cuda.mem_get_info(device)
+        if free >= min_free_bytes:
+            return False
+        reclaimable = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(
+            device
+        )
+        if reclaimable < min_reclaimable_bytes:
+            return False
+        torch.cuda.synchronize(device)
+        torch.cuda.empty_cache()
+        return True
+
+    @classmethod
     def get_valid_backends(
         cls,
         device_capability: DeviceCapability,
@@ -502,6 +531,10 @@ class CudaPlatformBase(Platform):
                 AttentionBackendEnum.FLASHINFER,
             ]
         else:
+            # Keep TORCH_SDPA ahead of TRITON_ATTN on < SM80 (Volta):
+            # TRITON_ATTN ViT kernels can hang on SM70 non-power-of-2 head dims;
+            # O(S^2) SDPA memory spikes are bounded in vit_attn_wrappers.apply_sdpa
+            # via contiguous Q/K/V (enabling mem_efficient_sdp) and Q-chunking.
             return [
                 AttentionBackendEnum.FLASH_ATTN,
                 AttentionBackendEnum.TORCH_SDPA,
@@ -744,28 +777,37 @@ class NvmlCudaPlatform(CudaPlatformBase):
             return cls._torch_device_capability(device_id)
         return cls._nvml_device_capability(device_id)
 
+    _torch_cap_cache: dict = {}
+    _nvml_cap_cache: dict = {}
+
     @classmethod
-    @cache
     def _torch_device_capability(cls, device_id: int) -> DeviceCapability | None:
-        # Same contract as the NVML path: an unusable index answers None.
-        # torch raises AssertionError for an out-of-range ordinal.
+        if device_id in cls._torch_cap_cache:
+            return cls._torch_cap_cache[device_id]
         try:
             major, minor = torch.cuda.get_device_capability(device_id)
         except (RuntimeError, AssertionError):
+            cls._torch_cap_cache[device_id] = None
             return None
-        return DeviceCapability(major=major, minor=minor)
+        cap = DeviceCapability(major=major, minor=minor)
+        cls._torch_cap_cache[device_id] = cap
+        return cap
 
     @classmethod
-    @cache
     @with_nvml_context
     def _nvml_device_capability(cls, device_id: int) -> DeviceCapability | None:
+        if device_id in cls._nvml_cap_cache:
+            return cls._nvml_cap_cache[device_id]
         try:
             physical_device_id = cls.device_id_to_physical_device_id(device_id)
             handle = pynvml.nvmlDeviceGetHandleByIndex(physical_device_id)
             major, minor = pynvml.nvmlDeviceGetCudaComputeCapability(handle)
-            return DeviceCapability(major=major, minor=minor)
+            cap = DeviceCapability(major=major, minor=minor)
         except RuntimeError:
+            cls._nvml_cap_cache[device_id] = None
             return None
+        cls._nvml_cap_cache[device_id] = cap
+        return cap
 
     @classmethod
     @with_nvml_context

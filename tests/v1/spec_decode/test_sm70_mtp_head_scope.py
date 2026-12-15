@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -7,6 +8,53 @@ import torch
 from torch import nn
 
 from vllm.models.qwen4_exp.nvidia import sm70_mtp_head as head_ops
+
+
+@pytest.mark.parametrize("world", [2, 4])
+def test_flash_next_default_draft_ranking_preserves_control_tokens(world):
+    ranking = head_ops._default_flash_next_hot_ranking(world)
+    assert ranking is not None
+    hot = ranking[:65536]
+    # Flash-Next needs all 33 added tokens, including <|im_start|> and
+    # both tool-call delimiters, in the distributed draft candidate set.
+    assert set(range(248044, 248077)) <= set(hot.tolist())
+    assert hot.unique().numel() == 65536
+    asset = (
+        Path(head_ops.__file__).resolve().parents[3]
+        / "assets"
+        / f"sm70_mtp_dynamic_vocab_qwen36_27b_tp{world}.pt"
+    )
+    original = head_ops._load_hot_ranking_any(str(asset))
+    assert original is not None
+    assert torch.equal(ranking[:33], torch.arange(248044, 248077))
+    assert torch.equal(
+        ranking[33:], original[(original < 248044) | (original > 248076)]
+    )
+
+
+@pytest.mark.parametrize("world", [1, 2, 4, 8])
+def test_refined_and_bounded_heads_use_the_actual_vocab_shard(monkeypatch, world):
+    from vllm.model_executor.models import qwen3_5_mtp_sm70_head as shared
+
+    monkeypatch.setattr(
+        shared, "get_tp_group", lambda: SimpleNamespace(world_size=world)
+    )
+    rows = 248320 // world
+    shard = SimpleNamespace(
+        org_vocab_start_index=(world - 1) * rows,
+        org_vocab_end_index=world * rows,
+        num_added_elements=0,
+        num_org_vocab_padding=0,
+    )
+    head = SimpleNamespace(
+        embedding_dim=5120, org_vocab_size=248320, shard_indices=shard
+    )
+    assert shared._mtp_head_shard_rows(head) == rows
+    shard.num_org_vocab_padding = 1
+    assert shared._mtp_head_shard_rows(head) is None
+    shard.num_org_vocab_padding = 0
+    shard.org_vocab_end_index -= 1
+    assert shared._mtp_head_shard_rows(head) is None
 
 
 def test_missing_pipeline_head_skips_draft_preparation():
@@ -42,12 +90,12 @@ def test_draft_head_preserves_shared_target_and_uses_actual_probe_path(monkeypat
     assert view.weight is shared.weight
     assert shared.quant_method is method
     assert list(view.modules()) == [view, shared]  # No self-referential method child.
-    for rows in (1, 4, 8):
+    for rows in (1, 4, 8, 20, 32):
         x = torch.randn(rows, 2560, dtype=torch.float16)
         assert torch.equal(view.quant_method.apply(view, x), method.apply(shared, x))
         assert view.maybe_get_sm70_lm_head_top1(x) is None
-    assert calls == ["qpn8", "reference"] * 3
-    view.apply(view, torch.randn(9, 2560, dtype=torch.float16))
+    assert calls == ["qpn8", "reference"] * 5
+    view.apply(view, torch.randn(33, 2560, dtype=torch.float16))
     assert calls[-1] == "reference"
     assert torch.equal(shared.weight, original)
 
@@ -66,7 +114,9 @@ def test_default_head_preparation_precedes_graph_mode_guard(monkeypatch):
         _sm70_draft_head=None,
         lm_head=target_head,
         vllm_config=SimpleNamespace(
-            kernel_config=SimpleNamespace(sm70_draft_hot_vocab=True),
+            kernel_config=SimpleNamespace(
+                sm70_draft_hot_vocab=True, sm70_draft_hot_vocab_ids="test-ids.pt"
+            ),
             compilation_config=SimpleNamespace(runtime=GraphPolicy(dual_compile=False)),
         ),
     )
@@ -75,8 +125,9 @@ def test_default_head_preparation_precedes_graph_mode_guard(monkeypatch):
     )
     seen = []
 
-    def prepare_head(head, hot_vocab):
+    def prepare_head(head, hot_vocab, hot_vocab_ids):
         assert hot_vocab
+        assert hot_vocab_ids == "test-ids.pt"
         seen.append(head)
         return draft_view
 

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import msgspec
+import numpy as np
 import pytest
 import torch
 
@@ -336,6 +337,19 @@ def test_ple_prefault_touches_unique_storage_when_capacity_allows(
     assert ple_offload_worker._prefault_module_storage([module]) == required
 
 
+def test_ple_prefault_skips_tables_with_no_cpu_rows(monkeypatch) -> None:
+    layer = _WeightLoadingPleLayer()
+    monkeypatch.setattr(envs, "VLLM_PLE_OFFLOAD_PREFAULT", True)
+    monkeypatch.setattr(layer, "needs_weight_prefault", lambda: False)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Unused table must not trigger RAM prefault")
+
+    monkeypatch.setattr(layer, "parameters", forbidden)
+    monkeypatch.setattr(ple_offload_worker.psutil, "Process", forbidden)
+    assert ple_offload_worker._prefault_module_storage([layer]) == 0
+
+
 def test_ple_prefault_skips_when_host_capacity_is_insufficient(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -357,6 +371,11 @@ def test_ple_prefault_skips_when_host_capacity_is_insufficient(
         ),
     )
 
+    monkeypatch.setattr(
+        ple_offload_worker.logger,
+        "handlers",
+        [*ple_offload_worker.logger.handlers, caplog.handler],
+    )
     with caplog.at_level("WARNING", logger=ple_offload_worker.__name__):
         touched = ple_offload_worker._prefault_module_storage([module])
 
@@ -386,6 +405,11 @@ def test_ple_host_memory_pressure_warns_without_rejecting(
         lambda: SimpleNamespace(used=3 * gib),
     )
 
+    monkeypatch.setattr(
+        ple_offload_worker.logger,
+        "handlers",
+        [*ple_offload_worker.logger.handlers, caplog.handler],
+    )
     with caplog.at_level("WARNING", logger=ple_offload_worker.__name__):
         required = ple_offload_worker._log_ple_host_memory_capacity([])
 
@@ -399,7 +423,9 @@ def test_ple_offload_uses_event_per_inflight_mrv2_batch() -> None:
     connector = PleOffloadConnector.__new__(PleOffloadConnector)
     connector.tp_rank = 0
     connector.dp_rank = 0
+    connector.fast_lane = None
     connector._uses_cuda_inputs = True
+    connector._next_seq = 0
     connector._request_queue = queue.Queue(maxsize=2)
     connector._d2h_event_pool = queue.Queue(maxsize=2)
     first_event = Mock()
@@ -606,7 +632,7 @@ def test_ple_offload_requires_ple_layers(
     worker.model_config = SimpleNamespace(  # type: ignore[assignment]
         hf_text_config=SimpleNamespace(ple_layer_ids=ple_layer_ids)
     )
-    monkeypatch.setattr(envs, "VLLM_PLE_CPU_OFFLOAD", True)
+    monkeypatch.setenv("VLLM_PLE_CPU_OFFLOAD", "1")
 
     assert worker._has_ple_layers() is expected
 
@@ -776,9 +802,12 @@ def test_offload_distributed_sets_config_only_for_model_parallel(
 
     # The Offload subprocess may inherit DP environment variables from a GPU
     # worker, but its isolated model-parallel world must always remain DP1.
-    monkeypatch.setattr(envs, "VLLM_DP_SIZE", 2)
-    monkeypatch.setattr(envs, "VLLM_DP_RANK", 1)
-    monkeypatch.setattr(envs, "VLLM_DP_RANK_LOCAL", 1)
+    # Through the environment, not as envs attributes: VLLM_DP_RANK_LOCAL
+    # defaults to VLLM_DP_RANK, so restoring it as an attribute would leave
+    # local DP rank 1 behind for the rest of the process.
+    set_lazy_env(monkeypatch, "VLLM_DP_SIZE", "2")
+    set_lazy_env(monkeypatch, "VLLM_DP_RANK", "1")
+    set_lazy_env(monkeypatch, "VLLM_DP_RANK_LOCAL", "1")
 
     monkeypatch.setattr(
         ple_offload_worker.dist,
@@ -863,6 +892,7 @@ def test_ple_offload_runner_groups_registrations_by_dp_rank(
             dtype=torch.float32,
             hf_text_config=SimpleNamespace(ple_embed_dim=2),
         ),
+        kernel_config=SimpleNamespace(ple_fast_lane=False),
     )
     runner._layers = {
         "ple": SimpleNamespace(
@@ -1150,6 +1180,58 @@ def test_ple_layer_keeping_local_tables_initializes_and_merges_itself(
     assert _LocalTablesPleLayer.get_target_device() == torch.device("cpu")
 
 
+class _ConfigBoundLocalTablesPleLayer(_WeightLoadingPleLayer):
+    """Keeps local tables only while the engine config is current.
+
+    The Qwen4Exp cascade reads ``kernel_config.ple_disk_cascade_active`` from
+    the current config, which the GPU worker sets around construction and
+    loading but not around the forward.
+    """
+
+    config_current = True
+
+    @classmethod
+    def offload_keeps_local_tables(cls) -> bool:
+        return cls.config_current
+
+    def forward_impl(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor,
+        *args: object,
+        **kwargs: object,
+    ) -> torch.Tensor:
+        del args, kwargs
+        # Ids below 5 are resident; the worker serves the rest.
+        remote = self.wait_offloaded_output(hidden_states, input_ids.shape[0])
+        ids = input_ids.unsqueeze(-1)
+        return torch.where(ids < 5, ids, remote)
+
+
+def test_ple_layer_merges_local_tables_outside_the_engine_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_lazy_env(monkeypatch, "VLLM_PLE_CPU_OFFLOAD", "1")
+    set_lazy_env(monkeypatch, "VLLM_SM70_QWEN38_HYBRID_PLE", None)
+    monkeypatch.setattr(ple_offload_layer, "is_offload_process", lambda: False)
+
+    layer = _ConfigBoundLocalTablesPleLayer()
+    assert layer.weight.shape == (2,)
+
+    # The worker writes only the slots of the ids it serves (5 and 6); the
+    # resident slot keeps what the buffer held.
+    worker_buffer = torch.tensor([[0], [5], [6]])
+    monkeypatch.setattr(
+        layer, "wait_offloaded_output", lambda hidden, num_tokens: worker_buffer
+    )
+    layer._is_cpu_offloaded = True
+    # The forward has to merge the tables the constructor built, even though
+    # the classmethod answers differently once the config is gone.
+    monkeypatch.setattr(_ConfigBoundLocalTablesPleLayer, "config_current", False)
+    output = layer(torch.zeros(3), torch.tensor([4, 5, 6]))
+    assert torch.equal(output, torch.tensor([[4], [5], [6]]))
+
+
 def test_ple_offload_runner_binds_remote_placements_per_layer() -> None:
     bound: dict[str, list[object]] = {}
 
@@ -1424,3 +1506,31 @@ def test_wait_for_ready_reports_start_failure(monkeypatch: pytest.MonkeyPatch) -
     with pytest.raises(RuntimeError, match="failed to start"):
         ple_offload_worker.PleOffloadWorker.wait_for_ready(handle)
     handle.close()
+
+
+def _fp8_disk_layer(pointers: object) -> SimpleNamespace:
+    return SimpleNamespace(
+        _disk_shard_pointers=pointers,
+        _disk_shard_size=1024,
+        head_dim=256,
+        ngram_embedding=SimpleNamespace(org_vocab_size=4096),
+    )
+
+
+def test_fast_lane_fp8_shards_accepts_a_numpy_pointer_array() -> None:
+    shards = ple_offload_worker.PleOffloadRunner._fast_lane_fp8_shards(
+        _fp8_disk_layer(np.array([4096, 8192, 12288], dtype=np.int64))
+    )
+
+    assert shards == ([4096, 8192, 12288], 1024, 256, 4096)
+    assert all(type(pointer) is int for pointer in shards[0])
+
+
+@pytest.mark.parametrize("pointers", [np.empty(0, dtype=np.int64), None])
+def test_fast_lane_fp8_shards_needs_disk_shards(pointers: object) -> None:
+    assert (
+        ple_offload_worker.PleOffloadRunner._fast_lane_fp8_shards(
+            _fp8_disk_layer(pointers)
+        )
+        is None
+    )

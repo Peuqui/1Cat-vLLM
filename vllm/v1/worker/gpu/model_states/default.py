@@ -169,6 +169,7 @@ class DefaultModelState(ModelState):
         attn_groups: list[list[AttentionGroup]],
         kv_cache_config: KVCacheConfig,
         for_capture: bool = False,
+        ubatch_id: int = 0,
     ) -> dict[str, Any]:
         if cudagraph_mode == CUDAGraphMode.FULL:
             # Use padded sizes - padding is handled by model_runner.prepare_attn.
@@ -182,8 +183,9 @@ class DefaultModelState(ModelState):
         max_query_len = input_batch.num_scheduled_tokens.max().item()
         seq_lens_cpu_upper_bound = input_batch.seq_lens_cpu_upper_bound
         if for_capture:
-            # Capture with worst-case max_seq_len so the graph is valid at any replay.
-            max_seq_len = self.max_model_len
+            # Capture with worst-case max_seq_len so the graph is valid at any
+            # replay; a context-bucket graph replays only within its bound.
+            max_seq_len = input_batch.capture_context_len or self.max_model_len
         else:
             max_seq_len = int(seq_lens_cpu_upper_bound[:num_reqs].max().item())
         attn_metadata = build_attn_metadata(
@@ -203,5 +205,14 @@ class DefaultModelState(ModelState):
             positions=input_batch.positions,
             for_cudagraph_capture=for_capture,
             prefix_anchor_lens=input_batch.prefix_anchor_lens,
+            ubatch_id=ubatch_id,
+            block_tables_cpu=getattr(input_batch, "_block_tables_cpu", None),
+            is_all_prefilling=(
+                not for_capture
+                and not input_batch.is_dummy_batch
+                and input_batch.num_reqs > 0
+                and input_batch.num_draft_tokens == 0
+                and bool(input_batch.is_prefilling_np[: input_batch.num_reqs].all())
+            ),
         )
         return attn_metadata

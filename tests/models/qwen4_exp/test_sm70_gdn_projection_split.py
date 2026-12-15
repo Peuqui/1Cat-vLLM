@@ -7,6 +7,8 @@ import pytest
 import torch
 
 import vllm.envs as envs
+from vllm import _prefill_custom_ops as prefill_ops
+from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.models.qwen4_exp.nvidia import sm70_fp16_gemv as module
 
 pytestmark = pytest.mark.skip_global_cleanup
@@ -29,12 +31,43 @@ def metadata(rows, width, **overrides):
     return SimpleNamespace(**(values | overrides))
 
 
+@pytest.mark.parametrize("packed", ("qkvz", "ba", "both"))
+def test_gdn_prefill_falls_back_for_packed_projections(monkeypatch, packed):
+    def projection(name):
+        layer = MergedColumnParallelLinear.__new__(MergedColumnParallelLinear)
+        torch.nn.Module.__init__(layer)
+        if packed in (name, "both"):
+            layer.qweight = torch.empty(1, dtype=torch.uint8)
+        else:
+            layer.weight = torch.empty(1, dtype=torch.float16)
+        return layer
+
+    attn = SimpleNamespace(
+        in_proj_qkvz=projection("qkvz"),
+        in_proj_ba=projection("ba"),
+        gqa_interleaved_layout=False,
+        disable_tp_for_ba_proj=False,
+        head_k_dim=128,
+        head_v_dim=128,
+    )
+    monkeypatch.setattr(prefill_ops, "_gdn_projection_dump_requested", lambda _: False)
+    assert (
+        prefill_ops.maybe_gdn_input_prefill(attn, torch.empty(320, 1), 320, None, "")
+        is None
+    )
+
+
 @pytest.mark.parametrize("rows", (0, 1, 2, 3, 4, 8, 16, 17, 32, 64, 127, 256, 4096))
-def test_admission_has_no_max_batch_binding(monkeypatch, rows):
+@pytest.mark.parametrize("heads", [12, 24])
+def test_admission_has_no_max_batch_binding(monkeypatch, rows, heads):
     monkeypatch.setenv("VLLM_SM70_GDN_BATCH_SPLIT_COPY", "1")
-    monkeypatch.setattr(module.current_platform, "is_device_capability", lambda _: True)
+    monkeypatch.setattr(
+        module.current_platform,
+        "is_device_capability",
+        lambda capability, device_id=None: capability == 70,
+    )
     assert module._can_fuse_gdn_projection_split(
-        metadata(rows, 4096), metadata(rows, 24)
+        metadata(rows, heads * 1024 // 3), metadata(rows, heads * 2)
     ) == (rows > 1)
 
 
@@ -52,7 +85,11 @@ def test_admission_has_no_max_batch_binding(monkeypatch, rows):
 )
 def test_unsupported_input_falls_back(monkeypatch, change):
     monkeypatch.setenv("VLLM_SM70_GDN_BATCH_SPLIT_COPY", "1")
-    monkeypatch.setattr(module.current_platform, "is_device_capability", lambda _: True)
+    monkeypatch.setattr(
+        module.current_platform,
+        "is_device_capability",
+        lambda capability, device_id=None: capability == 70,
+    )
     assert not module._can_fuse_gdn_projection_split(
         metadata(4, 4096, **change), metadata(4, 24)
     )
@@ -64,7 +101,9 @@ def test_off_and_non_sm70_fall_back(monkeypatch):
     assert not module._can_fuse_gdn_projection_split(q, ba)
     monkeypatch.setenv("VLLM_SM70_GDN_BATCH_SPLIT_COPY", "1")
     monkeypatch.setattr(
-        module.current_platform, "is_device_capability", lambda _: False
+        module.current_platform,
+        "is_device_capability",
+        lambda capability, device_id=None: False,
     )
     assert not module._can_fuse_gdn_projection_split(q, ba)
 

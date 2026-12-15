@@ -711,7 +711,7 @@ def fp8_qpn8_prepare_sm70(
     scales: torch.Tensor,
     native_policy: tuple[str, ...] = (),
 ) -> list[torch.Tensor]:
-    """Pack checkpoint-native block/channel FP8 weights into QPN8 layout."""
+    """Pack checkpoint-native block/channel/row-group FP8 weights into QPN8 layout."""
     return call_native(
         _qwen38_qpn8_op("fp8_qpn8_prepare_sm70"), native_policy, qweight, scales
     )
@@ -728,7 +728,15 @@ if hasattr(torch.ops._C, "fp8_qpn8_prepare_sm70"):
         n = qweight.size(0)
         k = qweight.size(1)
         codes = torch.empty((k, n), dtype=torch.uint8, device=qweight.device)
-        scale_shape = (1, n) if scales.shape == (n, 1) else (k // 128, n // 32)
+        if qweight.dtype == torch.int8:
+            scale_shape = (k // 128, n)
+        elif scales.shape == (n, 1):
+            scale_shape = (1, n)
+        elif scales.shape == (n, k // 32):
+            # MXFP8: one scale per column and 32 K.
+            scale_shape = (k // 32, n)
+        else:
+            scale_shape = (k // 128, n // 32)
         group_scales = torch.empty(
             scale_shape, dtype=torch.float16, device=scales.device
         )
@@ -1023,6 +1031,58 @@ if hasattr(torch.ops._C, "fp8_qpn8_dispatch_ba_split_sm70_out"):
         return None
 
 
+def fp8_qpn8_dispatch_ba_masked_sm70_out(
+    qkv_out: torch.Tensor,
+    z_out: torch.Tensor,
+    b_out: torch.Tensor,
+    a_out: torch.Tensor,
+    qkvz_staging: torch.Tensor,
+    ba_staging: torch.Tensor,
+    dense_weight_ptr: int,
+    input: torch.Tensor,
+    codes: torch.Tensor,
+    group_scales: torch.Tensor,
+    ba_weight: torch.Tensor,
+    native_policy: tuple[str, ...] = (),
+) -> None:
+    """Fused QKV/Z FP8 and b/a FP16 projections for fewer than eight rows."""
+    call_native(
+        _qwen38_qpn8_op("fp8_qpn8_dispatch_ba_masked_sm70_out"),
+        native_policy,
+        qkv_out,
+        z_out,
+        b_out,
+        a_out,
+        qkvz_staging,
+        ba_staging,
+        dense_weight_ptr,
+        input,
+        codes,
+        group_scales,
+        ba_weight,
+    )
+
+
+if hasattr(torch.ops._C, "fp8_qpn8_dispatch_ba_masked_sm70_out"):
+
+    @register_fake("_C::fp8_qpn8_dispatch_ba_masked_sm70_out")
+    def _fp8_qpn8_dispatch_ba_masked_sm70_out_fake(
+        qkv_out: torch.Tensor,
+        z_out: torch.Tensor,
+        b_out: torch.Tensor,
+        a_out: torch.Tensor,
+        qkvz_staging: torch.Tensor,
+        ba_staging: torch.Tensor,
+        dense_weight_ptr: int,
+        input: torch.Tensor,
+        codes: torch.Tensor,
+        group_scales: torch.Tensor,
+        ba_weight: torch.Tensor,
+        native_policy: tuple[str, ...] = (),
+    ) -> None:
+        return None
+
+
 def fp8_qpn8_gated_pair_sm70_out(
     out: torch.Tensor,
     input: torch.Tensor,
@@ -1142,6 +1202,49 @@ if hasattr(torch.ops._C, "fp8_qpn8_gated_pair_sm70_out"):
         return None
 
 
+def fp8_qpn8_block_native_sm70_out(
+    out: torch.Tensor,
+    input: torch.Tensor,
+    codes: torch.Tensor,
+    group_scales: torch.Tensor,
+    split_k: int,
+    k_unroll: int,
+    packed_input: bool,
+    gated: bool,
+    native_policy: tuple[str, ...] = (),
+) -> None:
+    """Run two-phase native block-FP8 QPN8 GEMM (or fused gated-SiLU) for M=9..40."""
+    call_native(
+        _qwen38_qpn8_op("fp8_qpn8_block_native_sm70_out"),
+        native_policy,
+        out,
+        input,
+        codes,
+        group_scales,
+        split_k,
+        k_unroll,
+        packed_input,
+        gated,
+    )
+
+
+if hasattr(torch.ops._C, "fp8_qpn8_block_native_sm70_out"):
+
+    @register_fake("_C::fp8_qpn8_block_native_sm70_out")
+    def _fp8_qpn8_block_native_sm70_out_fake(
+        out: torch.Tensor,
+        input: torch.Tensor,
+        codes: torch.Tensor,
+        group_scales: torch.Tensor,
+        split_k: int,
+        k_unroll: int,
+        packed_input: bool,
+        gated: bool,
+        native_policy: tuple[str, ...] = (),
+    ) -> None:
+        return None
+
+
 def _register_qwen38_qpn8_out_fakes() -> None:
     """Teach Dynamo about out-variant operators from the task sidecar."""
 
@@ -1155,6 +1258,7 @@ def _register_qwen38_qpn8_out_fakes() -> None:
         "fp8_qpn8_dispatch_sm70_out",
         "fp8_qpn8_gemm_sm70_out",
         "fp8_qpn8_gemm_ba_split_sm70_out",
+        "fp8_qpn8_dispatch_ba_masked_sm70_out",
         "fp8_qpn8_dispatch_ba_split_sm70_out",
         "fp8_qpn8_gated_pair_sm70_out",
     ):
@@ -2102,6 +2206,12 @@ def sm70_gemm_export_cache(
     device_hint: torch.Tensor, path: str, native_policy: tuple[str, ...] = ()
 ) -> int:
     return call_native(_op("sm70_gemm_export_cache"), native_policy, device_hint, path)
+
+
+def sm70_gemm_freeze_tuning(
+    device_hint: torch.Tensor, native_policy: tuple[str, ...] = ()
+) -> int:
+    return call_native(_op("sm70_gemm_freeze_tuning"), native_policy, device_hint)
 
 
 if hasattr(torch.ops._C, "gguf_affine_dequantize_sm70_out"):

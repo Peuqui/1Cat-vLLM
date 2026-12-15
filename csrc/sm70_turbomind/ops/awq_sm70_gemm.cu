@@ -964,8 +964,8 @@ void validate_fp8_inputs(const torch::Tensor& qweight,
               "fp8_sm70_prepare: scales must be float32.");
   TORCH_CHECK(qweight.dim() == 2, "fp8_sm70_prepare: qweight must be 2D.");
   TORCH_CHECK(scales.dim() == 2, "fp8_sm70_prepare: scales must be 2D.");
-  TORCH_CHECK(group_size == 128,
-              "fp8_sm70_prepare: only group_size=128 is supported.");
+  TORCH_CHECK(group_size == 32 || group_size == 64 || group_size == 128,
+              "fp8_sm70_prepare: only group_size=32, 64 or 128 is supported.");
 }
 
 void validate_f16_weight(const torch::Tensor& weight, const char* op_name) {
@@ -973,6 +973,10 @@ void validate_f16_weight(const torch::Tensor& weight, const char* op_name) {
   TORCH_CHECK(weight.scalar_type() == torch::kFloat16, op_name,
               ": weight must be float16.");
   TORCH_CHECK(weight.dim() == 2, op_name, ": weight must be 2D.");
+  TORCH_CHECK(weight.size(0) % 32 == 0, op_name,
+              ": N must be divisible by 32 for SM70 HMMA-884 B packing.");
+  TORCH_CHECK(weight.size(1) % 16 == 0, op_name,
+              ": K must be divisible by 16 for SM70 dense GEMM.");
 }
 
 void validate_f16_input(const torch::Tensor& in_feats,
@@ -1126,17 +1130,16 @@ __device__ __forceinline__ float warp_reduce_sum_bfly(float val) {
   return val;
 }
 
-template <int kTileN>
+template <int kTileN, int kSplits>
 __global__ __launch_bounds__(256) void sm70_glm_mhc_post_dot_q8_kernel(
     half* __restrict__ residual_out, float* __restrict__ gemm_mul,
     float* __restrict__ gemm_sqrsum, const float* __restrict__ comb_mix,
     const half* __restrict__ residual, const float* __restrict__ post_mix,
-    const half* __restrict__ x, const float* __restrict__ weight) {
-  constexpr int kTokens = 8;
+    const half* __restrict__ x, const float* __restrict__ weight,
+    const int num_tokens) {
   constexpr int kStreams = 4;
   constexpr int kHidden = 4096;
   constexpr int kOutputs = 24;
-  constexpr int kSplits = 4;
   constexpr int kThreads = 256;
   constexpr int kWarps = kThreads / 32;
   constexpr int kHiddenPerSplit = kHidden / kSplits;
@@ -1234,7 +1237,7 @@ __global__ __launch_bounds__(256) void sm70_glm_mhc_post_dot_q8_kernel(
     for (int source_warp = 0; source_warp < kWarps; ++source_warp) {
       total += warp_shared[source_warp][lane];
     }
-    gemm_mul[(split * kTokens + token) * kOutputs + output_tile * kTileN +
+    gemm_mul[(split * num_tokens + token) * kOutputs + output_tile * kTileN +
              lane] = total;
   }
   if (output_tile == 0 && warp == 0 && lane == 0) {
@@ -1243,7 +1246,7 @@ __global__ __launch_bounds__(256) void sm70_glm_mhc_post_dot_q8_kernel(
     for (int source_warp = 0; source_warp < kWarps; ++source_warp) {
       total += warp_shared[source_warp][kTileN];
     }
-    gemm_sqrsum[split * kTokens + token] = total;
+    gemm_sqrsum[split * num_tokens + token] = total;
   }
 }
 
@@ -1346,7 +1349,7 @@ __global__ void sm70_glm_mhc_pre_norm_kernel(
   static_assert(kHiddenPairs % kThreads == 0);
   const half2* residual2 = reinterpret_cast<const half2*>(token_residual);
   half2* layer_input2 = reinterpret_cast<half2*>(token_layer_input);
-  half2 staged_values[kPairsPerThread];
+  float2 staged_values[kPairsPerThread];
   float local_sqrsum = 0.f;
 #pragma unroll
   for (int item = 0; item < kPairsPerThread; ++item) {
@@ -1360,7 +1363,7 @@ __global__ void sm70_glm_mhc_pre_norm_kernel(
       value.y += pre_shared[stream] * residual_value.y;
     }
     local_sqrsum += value.x * value.x + value.y * value.y;
-    staged_values[item] = __floats2half2_rn(value.x, value.y);
+    staged_values[item] = value;
   }
   local_sqrsum = warp_reduce_sum(local_sqrsum);
   if (lane == 0) {
@@ -1382,7 +1385,7 @@ __global__ void sm70_glm_mhc_pre_norm_kernel(
 #pragma unroll
   for (int item = 0; item < kPairsPerThread; ++item) {
     const int hidden2 = tid + item * kThreads;
-    const float2 staged = __half22float2(staged_values[item]);
+    const float2 staged = staged_values[item];
     const float2 weight = __half22float2(norm_weight2[hidden2]);
     layer_input2[hidden2] = __floats2half2_rn(staged.x * norm_scale * weight.x,
                                               staged.y * norm_scale * weight.y);
@@ -1583,15 +1586,26 @@ void sm70_glm_mhc_post_dot_q8_out(torch::Tensor residual_out,
                   residual.is_contiguous() && post_mix.is_contiguous() &&
                   x.is_contiguous() && weight.is_contiguous(),
               "sm70_glm_mhc_post_dot_q8_out: tensors must be contiguous.");
-  TORCH_CHECK(residual_out.sizes() == torch::IntArrayRef({8, 4, 4096}) &&
-                  residual.sizes() == torch::IntArrayRef({8, 4, 4096}) &&
-                  x.sizes() == torch::IntArrayRef({8, 4096}) &&
-                  comb_mix.sizes() == torch::IntArrayRef({8, 4, 4}) &&
-                  post_mix.sizes() == torch::IntArrayRef({8, 4}) &&
-                  weight.sizes() == torch::IntArrayRef({24, 4, 4096}) &&
-                  gemm_mul.sizes() == torch::IntArrayRef({4, 8, 24}) &&
-                  gemm_sqrsum.sizes() == torch::IntArrayRef({4, 8}),
-              "sm70_glm_mhc_post_dot_q8_out: invalid GLM-5.3 q8 shape.");
+  TORCH_CHECK(residual.dim() == 3 && gemm_mul.dim() == 3,
+              "sm70_glm_mhc_post_dot_q8_out: residual and gemm_mul must be "
+              "rank 3.");
+  const int64_t num_tokens = residual.size(0);
+  const int64_t num_splits = gemm_mul.size(0);
+  TORCH_CHECK(num_tokens >= 1 && num_tokens <= 8,
+              "sm70_glm_mhc_post_dot_q8_out: 1 to 8 tokens.");
+  TORCH_CHECK(num_splits == 4 || num_splits == 8,
+              "sm70_glm_mhc_post_dot_q8_out: 4 or 8 splits.");
+  TORCH_CHECK(
+      residual_out.sizes() == torch::IntArrayRef({num_tokens, 4, 4096}) &&
+          residual.sizes() == torch::IntArrayRef({num_tokens, 4, 4096}) &&
+          x.sizes() == torch::IntArrayRef({num_tokens, 4096}) &&
+          comb_mix.sizes() == torch::IntArrayRef({num_tokens, 4, 4}) &&
+          post_mix.sizes() == torch::IntArrayRef({num_tokens, 4}) &&
+          weight.sizes() == torch::IntArrayRef({24, 4, 4096}) &&
+          gemm_mul.sizes() ==
+              torch::IntArrayRef({num_splits, num_tokens, 24}) &&
+          gemm_sqrsum.sizes() == torch::IntArrayRef({num_splits, num_tokens}),
+      "sm70_glm_mhc_post_dot_q8_out: invalid GLM-5.3 q8 shape.");
   const auto device = residual.device();
   TORCH_CHECK(residual_out.device() == device && gemm_mul.device() == device &&
                   gemm_sqrsum.device() == device &&
@@ -1601,28 +1615,36 @@ void sm70_glm_mhc_post_dot_q8_out(torch::Tensor residual_out,
   TORCH_CHECK(tile_n == 6 || tile_n == 8 || tile_n == 12,
               "sm70_glm_mhc_post_dot_q8_out: tile_n must be 6, 8, or 12.");
   const at::cuda::OptionalCUDAGuard device_guard(device_of(residual));
-  const dim3 grid(8, 24 / tile_n, 4);
+  const dim3 grid(static_cast<unsigned>(num_tokens), 24 / tile_n,
+                  static_cast<unsigned>(num_splits));
   const auto stream = at::cuda::getCurrentCUDAStream();
-#define VLLM_LAUNCH_GLM_MHC_POST_DOT(tile)                          \
-  sm70_glm_mhc_post_dot_q8_kernel<tile><<<grid, 256, 0, stream>>>(  \
-      reinterpret_cast<half*>(residual_out.data_ptr<at::Half>()),   \
-      gemm_mul.data_ptr<float>(), gemm_sqrsum.data_ptr<float>(),    \
-      comb_mix.data_ptr<float>(),                                   \
-      reinterpret_cast<const half*>(residual.data_ptr<at::Half>()), \
-      post_mix.data_ptr<float>(),                                   \
-      reinterpret_cast<const half*>(x.data_ptr<at::Half>()),        \
-      weight.data_ptr<float>())
+#define VLLM_LAUNCH_GLM_MHC_POST_DOT(tile, splits)                         \
+  sm70_glm_mhc_post_dot_q8_kernel<tile, splits><<<grid, 256, 0, stream>>>( \
+      reinterpret_cast<half*>(residual_out.data_ptr<at::Half>()),          \
+      gemm_mul.data_ptr<float>(), gemm_sqrsum.data_ptr<float>(),           \
+      comb_mix.data_ptr<float>(),                                          \
+      reinterpret_cast<const half*>(residual.data_ptr<at::Half>()),        \
+      post_mix.data_ptr<float>(),                                          \
+      reinterpret_cast<const half*>(x.data_ptr<at::Half>()),               \
+      weight.data_ptr<float>(), static_cast<int>(num_tokens))
+#define VLLM_LAUNCH_GLM_MHC_POST_DOT_SPLITS(tile) \
+  if (num_splits == 8) {                          \
+    VLLM_LAUNCH_GLM_MHC_POST_DOT(tile, 8);        \
+  } else {                                        \
+    VLLM_LAUNCH_GLM_MHC_POST_DOT(tile, 4);        \
+  }
   switch (tile_n) {
     case 6:
-      VLLM_LAUNCH_GLM_MHC_POST_DOT(6);
+      VLLM_LAUNCH_GLM_MHC_POST_DOT_SPLITS(6);
       break;
     case 8:
-      VLLM_LAUNCH_GLM_MHC_POST_DOT(8);
+      VLLM_LAUNCH_GLM_MHC_POST_DOT_SPLITS(8);
       break;
     default:
-      VLLM_LAUNCH_GLM_MHC_POST_DOT(12);
+      VLLM_LAUNCH_GLM_MHC_POST_DOT_SPLITS(12);
       break;
   }
+#undef VLLM_LAUNCH_GLM_MHC_POST_DOT_SPLITS
 #undef VLLM_LAUNCH_GLM_MHC_POST_DOT
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -1707,11 +1729,10 @@ __global__ void sm70_f16_gate_mul_kernel(half* out, const half* in_feats,
   const half2* w2 = reinterpret_cast<const half2*>(gate_weight);
 
   for (int idx = tid; idx < k2; idx += THREADS) {
-    const half2 a = x2[idx];
-    const half2 b = w2[idx];
-    const half2 prod = __hmul2(a, b);
-    dot += __half2float(__low2half(prod));
-    dot += __half2float(__high2half(prod));
+    const float2 af = __half22float2(x2[idx]);
+    const float2 bf = __half22float2(w2[idx]);
+    dot = __fmaf_rn(af.x, bf.x, dot);
+    dot = __fmaf_rn(af.y, bf.y, dot);
   }
   if ((k & 1) && tid == 0) {
     dot += __half2float(x_row[k - 1]) * __half2float(gate_weight[k - 1]);
@@ -1750,6 +1771,12 @@ __global__ void sm70_f16_gate_mul_kernel(half* out, const half* in_feats,
 
 __device__ __forceinline__ bool top1_better(float val, int64_t idx,
                                             float best_val, int64_t best_idx) {
+  if (idx == INT64_MAX) return false;
+  if (best_idx == INT64_MAX) return true;
+  const bool val_nan = isnan(val);
+  const bool best_nan = isnan(best_val);
+  if (val_nan != best_nan) return !val_nan;
+  if (val_nan) return idx < best_idx;
   return val > best_val || (val == best_val && idx < best_idx);
 }
 
@@ -1778,9 +1805,10 @@ __global__ void sm70_f16_lm_head_top1_stage1_kernel(
     const half2* x2 = reinterpret_cast<const half2*>(x_row);
     const half2* w2 = reinterpret_cast<const half2*>(w_row);
     for (int idx = lane; idx < k2; idx += 32) {
-      const half2 prod = __hmul2(x2[idx], w2[idx]);
-      dot += __half2float(__low2half(prod));
-      dot += __half2float(__high2half(prod));
+      const float2 af = __half22float2(x2[idx]);
+      const float2 bf = __half22float2(w2[idx]);
+      dot = __fmaf_rn(af.x, bf.x, dot);
+      dot = __fmaf_rn(af.y, bf.y, dot);
     }
     if ((k & 1) && lane == 0) {
       dot += __half2float(x_row[k - 1]) * __half2float(w_row[k - 1]);
@@ -2385,8 +2413,10 @@ void fp8_sm70_dequantize_out(torch::Tensor output, torch::Tensor packed_weight,
   TORCH_CHECK(output.is_contiguous() && packed_weight.is_contiguous() &&
                   packed_scales.is_contiguous(),
               "SM70 FP8 prefill dequant expects contiguous tensors.");
-  TORCH_CHECK(group_size == 128,
-              "SM70 FP8 prefill dequant requires group_size=128.");
+  // The kernel indexes groups as k / group_size, so 128 x 128 and 32 x 32
+  // block scales share it.
+  TORCH_CHECK(group_size == 128 || group_size == 32,
+              "SM70 FP8 prefill dequant requires group_size 128 or 32.");
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(output));
   const int64_t k = output.size(0);
@@ -3681,6 +3711,9 @@ std::vector<torch::Tensor> fp8_sm70_prepare(torch::Tensor qweight,
                                             int64_t group_size,
                                             bool interleave_gated_silu) {
   validate_fp8_inputs(qweight, scales, group_size);
+  TORCH_CHECK(group_size == 128 || !interleave_gated_silu,
+              "fp8_sm70_prepare: the gated-SiLU interleave is only qualified "
+              "for group_size=128.");
 
   qweight = qweight.contiguous();
   scales = scales.contiguous();
@@ -3690,15 +3723,20 @@ std::vector<torch::Tensor> fp8_sm70_prepare(torch::Tensor qweight,
 
   const int64_t n = qweight.size(0);
   const int64_t k = qweight.size(1);
-  TORCH_CHECK(k % 8 == 0 && n % 8 == 0,
-              "fp8_sm70_prepare: K and N must be multiples of 8.");
+  TORCH_CHECK(k > 0 && n > 0, "fp8_sm70_prepare: K and N must be positive.");
+  // K chunks span complete quantization groups; HMMA-884 B packs N in
+  // 32-column groups (PackingImpl). Partial groups can corrupt packing or
+  // wedge split-K completion even when the CTA tile appears feasible.
+  TORCH_CHECK(k % group_size == 0 && n % 32 == 0,
+              "fp8_sm70_prepare: K must be a multiple of group_size and N a "
+              "multiple of 32.");
   const bool channelwise_scales = scales.size(0) == n && scales.size(1) == 1;
   const bool blockwise_scales =
       scales.size(0) == (n + group_size - 1) / group_size &&
       scales.size(1) == (k + group_size - 1) / group_size;
   TORCH_CHECK(channelwise_scales || blockwise_scales,
               "fp8_sm70_prepare: expected [N, 1] channel scales or "
-              "[ceil(N/128), ceil(K/128)] block scales.");
+              "[ceil(N/group_size), ceil(K/group_size)] block scales.");
 
   const auto converters = turbomind::gemm::GetConverters(
       turbomind::kHalf, turbomind::kFloat8_e4m3, turbomind::kHalf, true, 70);
@@ -4268,8 +4306,8 @@ void fp8_gemm_sm70_out(torch::Tensor out, torch::Tensor in_feats,
               "fp8_gemm_sm70: scales must be float16.");
   TORCH_CHECK(out.scalar_type() == torch::kFloat16,
               "fp8_gemm_sm70: output must be float16.");
-  TORCH_CHECK(group_size == 128,
-              "fp8_gemm_sm70: only group_size=128 is supported.");
+  TORCH_CHECK(group_size == 32 || group_size == 64 || group_size == 128,
+              "fp8_gemm_sm70: only group_size=32, 64 or 128 is supported.");
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(in_feats));
   const int device = in_feats.get_device();
@@ -4278,6 +4316,9 @@ void fp8_gemm_sm70_out(torch::Tensor out, torch::Tensor in_feats,
   const int64_t m = in_feats.size(0);
   const int64_t k = in_feats.size(1);
   const int64_t n = tm_weight.size(1);
+  TORCH_CHECK(k > 0 && n > 0 && k % group_size == 0 && n % 32 == 0,
+              "fp8_gemm_sm70: positive K must be a multiple of group_size and "
+              "N a multiple of 32.");
   TORCH_CHECK(tm_weight.size(0) == k, "fp8_gemm_sm70: weight shape mismatch.");
   TORCH_CHECK(tm_scales.size(0) == (k + group_size - 1) / group_size,
               "fp8_gemm_sm70: scale groups mismatch.");
@@ -4859,6 +4900,11 @@ void sm70_f16_gemm_out(torch::Tensor out, torch::Tensor in_feats,
   const int64_t n = tm_weight.size(0);
 
   TORCH_CHECK(tm_weight.size(1) == k, "sm70_f16_gemm: weight shape mismatch.");
+  TORCH_CHECK(
+      n % 32 == 0,
+      "sm70_f16_gemm: N must be divisible by 32 for SM70 HMMA-884 B packing.");
+  TORCH_CHECK(k % 16 == 0,
+              "sm70_f16_gemm: K must be divisible by 16 for SM70 dense GEMM.");
   TORCH_CHECK(out.size(0) == m,
               "sm70_f16_gemm: output rows must match input rows.");
   TORCH_CHECK(out.stride(1) == 1,
@@ -5009,9 +5055,11 @@ __global__ void sm70_f16_rerank_keys_kernel(int64_t* keys, const half* logits,
        index += gridDim.x * Threads) {
     const uint16_t raw =
         __ldg(reinterpret_cast<const uint16_t*>(logits) + index);
-    const uint16_t ordered = raw & 0x8000U
-                                 ? static_cast<uint16_t>(~raw)
-                                 : static_cast<uint16_t>(raw ^ 0x8000U);
+    const uint16_t ordered =
+        ((raw & 0x7fffU) > 0x7c00U)
+            ? 0U
+            : (raw & 0x8000U ? static_cast<uint16_t>(~raw)
+                             : static_cast<uint16_t>(raw ^ 0x8000U));
     // int64 top-k over this key is exactly lexicographic by FP16 value
     // descending, then original vocabulary ID ascending.  Candidate IDs are
     // unique and below 2^32, so the key is collision-free.
@@ -5046,9 +5094,11 @@ __global__ void sm70_f16_rerank_topk_kernel(half* values_out, int64_t* ids_out,
     const int position = lane + offset;
     const uint16_t raw =
         __ldg(reinterpret_cast<const uint16_t*>(logits) + base + position);
-    const uint16_t ordered = raw & 0x8000U
-                                 ? static_cast<uint16_t>(~raw)
-                                 : static_cast<uint16_t>(raw ^ 0x8000U);
+    const uint16_t ordered =
+        ((raw & 0x7fffU) > 0x7c00U)
+            ? 0U
+            : (raw & 0x8000U ? static_cast<uint16_t>(~raw)
+                             : static_cast<uint16_t>(raw ^ 0x8000U));
     const uint64_t tie =
         0xffffffffULL -
         static_cast<uint32_t>(__ldg(candidate_ids + base + position));
@@ -9539,9 +9589,18 @@ void mxfp4_moe_dense_stage_sm70_out(torch::Tensor out, torch::Tensor input,
       input.size(0) == num_experts && num_experts >= 12 && num_experts <= 48 &&
       num_experts % 6 == 0 &&
       ((k == 4096 && n == 512) || (k == 256 && n == 4096));
+  // Any small one-row-per-route batch (e.g. the V4.1 DSpark draft, M5 x
+  // top-3 = 15 rows) runs as one grouped launch instead of a launch per row.
+  static const bool grouped_any = [] {
+    const char* v = std::getenv("VLLM_SM70_MXFP4_GROUPED_ANY");
+    return v != nullptr && v[0] == '1';
+  }();
+  const bool grouped_any_shape = grouped_any && input.size(0) == num_experts &&
+                                 num_experts >= 2 && num_experts <= 48;
   if ((vllm::awq_sm70::mxfp4_moe_grouped_m8_enabled() && grouped_m8_shape) ||
       (vllm::awq_sm70::mxfp4_moe_grouped_verifier_enabled() &&
-       grouped_verifier_shape)) {
+       grouped_verifier_shape) ||
+      grouped_any_shape) {
     // Keep every routed slot as an independent one-row group. Repeated experts
     // reuse the same weight pointer row, while the scheduler retains the exact
     // arithmetic contract already accepted for compact B1 decode.

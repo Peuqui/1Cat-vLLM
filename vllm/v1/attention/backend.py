@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
     from vllm.platforms.interface import DeviceCapability
     from vllm.v1.attention.backends.utils import KVCacheLayoutType
-    from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, KVQuantMode
 
 from vllm.v1.kv_cache_interface import get_kv_quant_mode
 
@@ -69,6 +69,16 @@ class AttentionBackend(ABC):
     @staticmethod
     def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
         return [MultipleOf(1)]
+
+    @staticmethod
+    def get_hybrid_block_multiple() -> int | None:
+        """Block multiple a hybrid ``align`` prefix grid needs, if any.
+
+        A backend that later resizes attention blocks per cache group (e.g. to
+        share one physical page with a draft cache of another dtype) returns
+        the multiple that keeps every resized group on the Mamba grid.
+        """
+        return None
 
     @staticmethod
     @abstractmethod
@@ -435,6 +445,7 @@ class CommonAttentionMetadata:
     # WARNING: Deprecated fields. Will be removed in a future release (v0.15.0)
     _seq_lens_cpu: torch.Tensor | None = None
     _num_computed_tokens_cpu: torch.Tensor | None = None
+    _block_table_cpu: np.ndarray | None = None
 
     _num_computed_tokens_cache: torch.Tensor | None = None
     _token_to_req_indices_cache: torch.Tensor | None = None
@@ -502,9 +513,30 @@ class CommonAttentionMetadata:
         )
         num_mapped_tokens = token_to_req_indices.shape[0]
         assert buffer.shape[0] >= max(num_mapped_tokens, num_tokens)
-        buffer[:num_mapped_tokens].copy_(
-            np_to_pinned_tensor(token_to_req_indices), non_blocking=True
-        )
+        if num_mapped_tokens > 0:
+            if buffer.is_cuda and np.array_equal(
+                token_to_req_indices, np.arange(num_mapped_tokens, dtype=np.int32)
+            ):
+                torch.arange(
+                    num_mapped_tokens,
+                    dtype=torch.int32,
+                    device=buffer.device,
+                    out=buffer[:num_mapped_tokens],
+                )
+            elif buffer.is_cuda and torch.cuda.is_current_stream_capturing():
+                token_ids = torch.arange(
+                    num_mapped_tokens, dtype=torch.int32, device=buffer.device
+                )
+                torch.searchsorted(
+                    self.query_start_loc[1:],
+                    token_ids,
+                    right=True,
+                    out=buffer[:num_mapped_tokens],
+                )
+            else:
+                buffer[:num_mapped_tokens].copy_(
+                    np_to_pinned_tensor(token_to_req_indices), non_blocking=True
+                )
         if num_mapped_tokens < num_tokens:
             buffer[num_mapped_tokens:num_tokens].zero_()
         self._token_to_req_indices_cache = buffer[: max(num_mapped_tokens, num_tokens)]
@@ -762,6 +794,15 @@ class AttentionImplBase(ABC, Generic[T]):
     standard AttentionImpl and MLAAttentionImpl. Does not define a forward
     method - subclasses define their own forward interfaces.
     """
+
+    def configure_kv_cache_workspace(
+        self, vllm_config: "VllmConfig", kv_cache_spec: "KVCacheSpec"
+    ) -> None:
+        """Bind optional workspace bounds before profiling and KV allocation.
+
+        Backends without a page-dependent workspace need no preparation.
+        """
+        return None
 
     # Required attributes that all impls should have
     num_heads: int

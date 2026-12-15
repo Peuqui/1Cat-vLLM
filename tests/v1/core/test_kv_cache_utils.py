@@ -732,6 +732,37 @@ def test_request_block_hasher(hash_fn):
 
 
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])
+def test_request_block_hasher_incremental_append_with_multiple_mm_features(hash_fn):
+    mm_positions = [
+        PlaceholderRange(offset=4, length=2),
+        PlaceholderRange(offset=6, length=1),
+    ]
+    incremental = make_request(
+        request_id="incremental",
+        prompt_token_ids=list(range(7)),
+        block_size=4,
+        hash_fn=hash_fn,
+        mm_positions=mm_positions,
+        mm_hashes=["A", "B"],
+    )
+    incremental.append_output_token_ids(7)
+    fresh = make_request(
+        request_id="fresh",
+        prompt_token_ids=list(range(8)),
+        block_size=4,
+        hash_fn=hash_fn,
+        mm_positions=mm_positions,
+        mm_hashes=["A", "B"],
+    )
+
+    expected_second_hash = hash_fn(
+        (incremental.block_hashes[0], (4, 5, 6, 7), (("A", 0), ("B", 2)))
+    )
+    assert incremental.block_hashes[1] == expected_second_hash
+    assert incremental.block_hashes == fresh.block_hashes
+
+
+@pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])
 def test_hash_tokens_different_mm_input(hash_fn):
     request1 = make_request(
         request_id="0",
@@ -1506,6 +1537,41 @@ def test_get_max_concurrency_for_kv_cache_config():
         vllm_config, kv_cache_config_hybrid_model
     )
     assert max_concurrency_hybrid_model == 3
+
+
+@pytest.mark.parametrize("num_blocks", [1023, 1024])
+def test_pool_below_one_max_model_len_request_is_refused(num_blocks):
+    # A pool that cannot hold one request of max_model_len admits such a
+    # request that never finishes (GLM-5.3 DFlash2 at 0.94x and 0.97x).
+    max_model_len = 16384
+    model_config = ModelConfig(
+        "Qwen/Qwen1.5-7B",
+        runner="generate",
+        dtype="float16",
+        max_model_len=max_model_len,
+    )
+    vllm_config = VllmConfig(
+        model_config=model_config,
+        scheduler_config=SchedulerConfig(
+            max_num_batched_tokens=1024,
+            enable_chunked_prefill=True,
+            max_model_len=max_model_len,
+            is_encoder_decoder=model_config.is_encoder_decoder,
+        ),
+    )
+    spec = FullAttentionSpec(
+        block_size=16, num_kv_heads=32, head_size=128, dtype=torch.float16
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["layer_0"], spec)],
+    )
+    if num_blocks * 16 < max_model_len:
+        with pytest.raises(ValueError, match="fewer than one request"):
+            kv_cache_utils.check_pool_holds_max_model_len(vllm_config, kv_cache_config)
+    else:
+        kv_cache_utils.check_pool_holds_max_model_len(vllm_config, kv_cache_config)
 
 
 def test_allocate_with_lookahead():
@@ -2349,7 +2415,9 @@ def test_auto_fit_max_model_len_with_hybrid():
     _kv_cache_configs = get_kv_cache_configs(
         vllm_config, [kv_cache_specs], [available_memory]
     )
-    assert vllm_config.model_config.max_model_len == 1024
+    # The shared pool also reserves one null block. After the Mamba running
+    # state and speculative blocks, only 63 full-attention blocks remain.
+    assert vllm_config.model_config.max_model_len == 1008
 
 
 def test_auto_fit_max_model_len_not_triggered():

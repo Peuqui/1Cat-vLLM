@@ -310,10 +310,25 @@ endif()
 # _C extension
 #
 
+# CUDA activation quantization needs SM80+; use the requested Torch archs,
+# not CMake's independently detected/default architecture. Other backends
+# retain their existing source and operator registrations.
+set(VLLM_ACT_QUANT_ARCHS "")
+set(VLLM_REGISTER_DEEPGEMM_MOE_OPS ON)
+if(VLLM_GPU_LANG STREQUAL "CUDA")
+  foreach(_arch IN LISTS CUDA_ARCHS)
+    if(_arch VERSION_GREATER_EQUAL "8.0")
+      list(APPEND VLLM_ACT_QUANT_ARCHS "${_arch}")
+    endif()
+  endforeach()
+  if(NOT VLLM_ACT_QUANT_ARCHS)
+    set(VLLM_REGISTER_DEEPGEMM_MOE_OPS OFF)
+  endif()
+endif()
+
 set(VLLM_EXT_SRC
   "csrc/cuda_view.cu"
   "csrc/quantization/fused_kernels/fused_silu_mul_block_quant.cu"
-  "csrc/quantization/activation_kernels.cu"
   "csrc/cuda_utils_kernels.cu"
   "csrc/custom_all_reduce.cu"
   "csrc/torch_bindings.cpp"
@@ -321,6 +336,9 @@ set(VLLM_EXT_SRC
   "csrc/ple_fast_lane.cpp"
   "csrc/gguf_dmv13_pack.cpp"
   "csrc/fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu")
+if(NOT VLLM_GPU_LANG STREQUAL "CUDA")
+  list(APPEND VLLM_EXT_SRC "csrc/quantization/activation_kernels.cu")
+endif()
 
 if(VLLM_GPU_LANG STREQUAL "CUDA")
   list(APPEND VLLM_EXT_SRC
@@ -364,21 +382,20 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
   set_gencode_flags_for_srcs(
     SRCS "${VLLM_EXT_SRC}"
     CUDA_ARCHS "${CUDA_ARCHS}")
+  if(VLLM_ACT_QUANT_ARCHS)
+    list(APPEND VLLM_EXT_SRC "csrc/quantization/activation_kernels.cu")
+    set_gencode_flags_for_srcs(
+      SRCS "csrc/quantization/activation_kernels.cu"
+      CUDA_ARCHS "${VLLM_ACT_QUANT_ARCHS}")
+  endif()
 
   set(VLLM_SM70_TURBOMIND_INCLUDE_DIRS "")
   cuda_archs_loose_intersection(SM70_TURBOMIND_ARCHS "7.0" "${CUDA_ARCHS}")
   if (SM70_TURBOMIND_ARCHS)
-    # The SM70 family runs on Turing too. Native sm_75 code is a few percent
-    # faster there than sm_70 code through binary compatibility (skinny MoE on
-    # an RTX 8000: 1-4 %, 10 % in one decode shape), so a 7.0 build ships both.
-    # TORCH_CUDA_ARCH_LIST stays 7.0: listing 7.5 there would also replace the
-    # SM70 Marlin kernels with the generic ones (mixed Marlin build below).
-    set(SM70_FAMILY_ARCHS "7.0;7.5")
-    string(REPLACE "." "" SM70_FAMILY_CUDA_ARCHITECTURES "${SM70_FAMILY_ARCHS}")
-    list(APPEND VLLM_EXT_SRC "csrc/sm70_ring_collectives.cu")
+    list(APPEND VLLM_EXT_SRC "csrc/sm70_ring_collectives.cu" "csrc/host_reduce.cu")
     set_gencode_flags_for_srcs(
-      SRCS "csrc/sm70_ring_collectives.cu"
-      CUDA_ARCHS "${SM70_FAMILY_ARCHS}")
+      SRCS "csrc/sm70_ring_collectives.cu" "csrc/host_reduce.cu"
+      CUDA_ARCHS "${SM70_TURBOMIND_ARCHS}")
     set(VLLM_SM70_TURBOMIND_ROOT
         "${CMAKE_CURRENT_LIST_DIR}/csrc/sm70_turbomind")
     set(VLLM_SM70_TURBOMIND_LMDEPLOY_ROOT
@@ -422,11 +439,15 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
       "${VLLM_SM70_TURBOMIND_ROOT}/ops/qwen38_ple_spec_sm70.cu"
       "${VLLM_SM70_TURBOMIND_ROOT}/ops/rmsnorm_gated_exact_sm70.cu"
       "${VLLM_SM70_TURBOMIND_ROOT}/ops/mtp_moe_fp16_sm70.cu"
+      "${VLLM_SM70_TURBOMIND_ROOT}/ops/mtp_q8_moe_sm70.cu"
+      "${VLLM_SM70_TURBOMIND_ROOT}/ops/qwen38_moe_permute_sm70.cu"
       "${VLLM_SM70_TURBOMIND_ROOT}/ops/nvfp4_qpn4_sm70.cu"
       "${VLLM_SM70_TURBOMIND_ROOT}/ops/qwen38_prefill_cutlass.cu"
       "${VLLM_SM70_TURBOMIND_ROOT}/ops/nvfp4_qpn2_sm70.cu"
       "${VLLM_SM70_TURBOMIND_ROOT}/ops/skinny_moe_qpn_sm70.cu"
+      "${VLLM_SM70_TURBOMIND_ROOT}/ops/csf32_expand_sm70.cu"
       "${VLLM_SM70_TURBOMIND_ROOT}/ops/glm53_fp16_gemv_sm70.cu"
+      "${VLLM_SM70_TURBOMIND_ROOT}/ops/bf16_weight_sm70.cu"
       "${VLLM_SM70_TURBOMIND_ROOT}/ops/glm53_cublaslt_sm70.cpp"
       "${VLLM_SM70_TURBOMIND_ROOT}/ops/gemm_runtime.cpp"
       "${VLLM_SM70_TURBOMIND_ROOT}/ops/awq_sm70_gemm.cu")
@@ -455,21 +476,29 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
 
     set_gencode_flags_for_srcs(
       SRCS "${VLLM_SM70_TURBOMIND_SRCS}"
-      CUDA_ARCHS "${SM70_FAMILY_ARCHS}")
-    # Kernels built on the m16n8k8 MMA, which Volta lacks, ship sm_75 code
-    # only; the dispatch reaches them only on SM75 devices.
+      CUDA_ARCHS "${SM70_TURBOMIND_ARCHS}")
+    # Turing runs this family through binary compatibility. Kernels built on
+    # the m16n8k8 MMA, which Volta lacks, ship sm_75 code even in a 7.0-only
+    # build; the dispatch reaches them only on SM75 devices.
     set(VLLM_SM75_TURBOMIND_SRCS
-      "${VLLM_SM70_TURBOMIND_ROOT}/ops/fp8_qpn8_mma_sm75.cu")
+      "${VLLM_SM70_TURBOMIND_ROOT}/ops/fp8_qpn8_mma_sm75.cu"
+      "${VLLM_SM70_TURBOMIND_ROOT}/ops/paged_prefill_attention_sm75.cu"
+      "${VLLM_SM70_TURBOMIND_ROOT}/ops/indexer_prefill_scores_sm75.cu")
     set_gencode_flags_for_srcs(
       SRCS "${VLLM_SM75_TURBOMIND_SRCS}"
       CUDA_ARCHS "7.5")
     list(APPEND VLLM_SM70_TURBOMIND_SRCS "${VLLM_SM75_TURBOMIND_SRCS}")
+    # The grouped skinny MoE runs m16n8k8 fragments on SM75; its sm_75 image
+    # comes next to the sm_70 one (the flags append).
+    set_gencode_flags_for_srcs(
+      SRCS "${VLLM_SM70_TURBOMIND_ROOT}/ops/skinny_moe_qpn_sm70.cu"
+      CUDA_ARCHS "7.5")
     set_source_files_properties(
       csrc/torch_bindings.cpp
       PROPERTIES COMPILE_DEFINITIONS ENABLE_SM70_TURBOMIND=1)
     list(APPEND VLLM_EXT_SRC "${VLLM_SM70_TURBOMIND_SRCS}")
     list(APPEND VLLM_GPU_FLAGS "-DENABLE_SM70_TURBOMIND=1")
-    message(STATUS "Building SM70 TurboMind GEMM backend for archs: ${SM70_FAMILY_ARCHS}")
+    message(STATUS "Building SM70 TurboMind GEMM backend for archs: ${SM70_TURBOMIND_ARCHS}")
   endif()
 
   # Only build Marlin kernels if we are building for at least some compatible archs.
@@ -768,6 +797,9 @@ define_extension_target(
 # driver API. This causes problems when linking with earlier versions of CUDA.
 # Setting this variable sidesteps the issue by calling the driver directly.
 target_compile_definitions(_C PRIVATE CUTLASS_ENABLE_DIRECT_CUDA_DRIVER_CALL=1)
+if(VLLM_REGISTER_DEEPGEMM_MOE_OPS)
+  target_compile_definitions(_C PRIVATE VLLM_REGISTER_DEEPGEMM_MOE_OPS=1)
+endif()
 if(VLLM_REGISTER_BASIC_ACTIVATION_IN_C)
   target_compile_definitions(_C PRIVATE VLLM_REGISTER_BASIC_ACTIVATION_IN_C=1)
 endif()
@@ -781,7 +813,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" AND SM70_TURBOMIND_ARCHS)
     "csrc/sm70_turbomind/ops/sm70_sampler_graph_branch.cu")
   set_gencode_flags_for_srcs(
     SRCS "${VLLM_SM70_SAMPLER_FRAGMENT_SRCS}"
-    CUDA_ARCHS "${SM70_FAMILY_ARCHS}")
+    CUDA_ARCHS "${SM70_TURBOMIND_ARCHS}")
   define_extension_target(
     _sm70_sampler_C
     DESTINATION vllm
@@ -800,7 +832,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" AND SM70_TURBOMIND_ARCHS)
     CUDA_EXTENSIONS OFF)
   if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
     set_target_properties(_sm70_sampler_C PROPERTIES
-      CUDA_ARCHITECTURES "${SM70_FAMILY_CUDA_ARCHITECTURES}"
+      CUDA_ARCHITECTURES 70
       CUDA_SEPARABLE_COMPILATION ON
       CUDA_RESOLVE_DEVICE_SYMBOLS ON)
   endif()
@@ -822,7 +854,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" AND SM70_TURBOMIND_ARCHS)
     _h3_w8a16_C DESTINATION vllm LANGUAGE CUDA
     SOURCES "csrc/sm70_turbomind/ops/h3_w8a16.cu"
     COMPILE_FLAGS ${VLLM_GPU_FLAGS}
-    ARCHITECTURES ${SM70_FAMILY_CUDA_ARCHITECTURES}
+    ARCHITECTURES "70"
     LIBRARIES CUDA::cublas CUDA::cublasLt "${TORCH_INSTALL_PREFIX}/lib/libtorch_python.so"
     WITH_SOABI)
   define_extension_target(
@@ -830,7 +862,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" AND SM70_TURBOMIND_ARCHS)
     SOURCES "flashinfer-sm70/csrc/h3_noncausal_sm70.cu"
     INCLUDE_DIRECTORIES "${CMAKE_CURRENT_LIST_DIR}/flashinfer-sm70/include"
     COMPILE_FLAGS ${VLLM_GPU_FLAGS}
-    ARCHITECTURES ${SM70_FAMILY_CUDA_ARCHITECTURES}
+    ARCHITECTURES "70"
     LIBRARIES "${TORCH_INSTALL_PREFIX}/lib/libtorch_python.so"
     WITH_SOABI)
   define_extension_target(
@@ -840,29 +872,43 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" AND SM70_TURBOMIND_ARCHS)
       "${CUTLASS_INCLUDE_DIR}"
       "${cutlass_SOURCE_DIR}/examples/41_fused_multi_head_attention"
     COMPILE_FLAGS ${VLLM_GPU_FLAGS}
-    ARCHITECTURES ${SM70_FAMILY_CUDA_ARCHITECTURES}
+    ARCHITECTURES "70"
     LIBRARIES "${TORCH_INSTALL_PREFIX}/lib/libtorch_python.so"
     WITH_SOABI)
   define_extension_target(
     _sm70_qsa_indexer_C DESTINATION vllm LANGUAGE CUDA
     SOURCES "csrc/sm70_turbomind/ops/qsa_indexer_sm70.cu"
     COMPILE_FLAGS ${VLLM_GPU_FLAGS}
-    ARCHITECTURES ${SM70_FAMILY_CUDA_ARCHITECTURES}
+    ARCHITECTURES "70"
     LIBRARIES "${TORCH_INSTALL_PREFIX}/lib/libtorch_python.so"
     WITH_SOABI)
   define_extension_target(
     _sm70_router_C DESTINATION vllm LANGUAGE CUDA
     SOURCES "csrc/sm70_turbomind/ops/sm70_router.cu"
     COMPILE_FLAGS ${VLLM_GPU_FLAGS}
-    ARCHITECTURES ${SM70_FAMILY_CUDA_ARCHITECTURES}
+    ARCHITECTURES "70"
     LIBRARIES "${TORCH_INSTALL_PREFIX}/lib/libtorch_python.so"
     WITH_SOABI)
   define_extension_target(
     _sm70_qsa_device_C DESTINATION vllm LANGUAGE CUDA
     SOURCES "csrc/sm70_turbomind/ops/qsa_device_history_sm70.cu"
     COMPILE_FLAGS ${VLLM_GPU_FLAGS}
-    ARCHITECTURES ${SM70_FAMILY_CUDA_ARCHITECTURES}
+    ARCHITECTURES "70"
     LIBRARIES "${TORCH_INSTALL_PREFIX}/lib/libtorch_python.so"
+    WITH_SOABI)
+  define_extension_target(
+    _sm70_flashnext_prefill_C DESTINATION vllm LANGUAGE CUDA
+    SOURCES "csrc/sm70_turbomind/ops/flashnext_prefill_sm70.cu"
+    COMPILE_FLAGS ${VLLM_GPU_FLAGS}
+    ARCHITECTURES "70"
+    LIBRARIES "${TORCH_INSTALL_PREFIX}/lib/libtorch_python.so"
+    WITH_SOABI)
+  define_extension_target(
+    _sm70_27b_prefill_C DESTINATION vllm LANGUAGE CUDA
+    SOURCES "csrc/sm70_turbomind/ops/sm70_27b_prefill.cu"
+    COMPILE_FLAGS ${VLLM_GPU_FLAGS}
+    ARCHITECTURES "70"
+    LIBRARIES "${TORCH_INSTALL_PREFIX}/lib/libtorch_python.so" CUDA::cublas CUDA::cublasLt
     WITH_SOABI)
   # Host-side expert-cache lane (C++ with the CUDA runtime); prebuilt so
   # installed wheels do not need the source tree or a JIT toolchain.
@@ -876,7 +922,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" AND SM70_TURBOMIND_ARCHS)
     _sm70_exact_reduce_C DESTINATION vllm LANGUAGE CUDA
     SOURCES "csrc/sm70_turbomind/ops/exact_row_reduce.cu"
     COMPILE_FLAGS ${VLLM_GPU_FLAGS} "--fmad=false"
-    ARCHITECTURES ${SM70_FAMILY_CUDA_ARCHITECTURES}
+    ARCHITECTURES "70"
     LIBRARIES "${TORCH_INSTALL_PREFIX}/lib/libtorch_python.so"
     WITH_SOABI)
   define_extension_target(
@@ -886,7 +932,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" AND SM70_TURBOMIND_ARCHS)
       "${CUTLASS_INCLUDE_DIR}"
       "${cutlass_SOURCE_DIR}/examples/41_fused_multi_head_attention"
     COMPILE_FLAGS ${VLLM_GPU_FLAGS}
-    ARCHITECTURES ${SM70_FAMILY_CUDA_ARCHITECTURES}
+    ARCHITECTURES "70"
     LIBRARIES "${TORCH_INSTALL_PREFIX}/lib/libtorch_python.so"
     WITH_SOABI)
 endif()
@@ -1436,6 +1482,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
         PROPERTIES COMPILE_FLAGS "-static-global-template-stub=false")
     endif()
     list(APPEND VLLM_MOE_EXT_SRC "${MARLIN_MOE_SM70_SRC}")
+    set_property(SOURCE csrc/moe/torch_bindings.cpp APPEND PROPERTY
+      COMPILE_DEFINITIONS ENABLE_SM70_MARLIN_MOE=1)
     message(STATUS "Building SM70 Marlin MOE kernels for archs: ${MARLIN_MOE_SM70_ARCHS}")
   elseif(MARLIN_MOE_SM70_ARCHS)
     message(STATUS "Skipping SM70 Marlin MOE kernels in mixed Marlin arch build")

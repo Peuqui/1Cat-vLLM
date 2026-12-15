@@ -26,7 +26,7 @@ MAMBA_BLOCK_SIZE = 816
 def _split(
     request, num_new_tokens: int, *, interval=None, eagle=False, tail=True
 ) -> int:
-    coordinator = SimpleNamespace(eagle_group_ids={0} if eagle else set())
+    coordinator = SimpleNamespace(drop_eagle_group_ids={0} if eagle else set())
     coordinator.get_replay_boundaries = lambda request, block: (
         KVCacheCoordinator.get_replay_boundaries(coordinator, request, block)
     )
@@ -35,7 +35,7 @@ def _split(
         mamba_state_block_size=MAMBA_BLOCK_SIZE,
         max_num_scheduled_tokens=8192,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
-        use_eagle=eagle,
+        use_eagle_block_drop=eagle,
         mamba_state_retention_interval=interval,
         kv_cache_manager=SimpleNamespace(coordinator=coordinator),
     )
@@ -103,7 +103,7 @@ def test_contention_switch_keeps_single_request_sparse(running, waiting):
     scheduler = SimpleNamespace(
         cache_config=SimpleNamespace(block_size=16),
         mamba_state_block_size=8192,
-        use_eagle=True,
+        use_eagle_block_drop=True,
         mamba_state_retention_interval=0,
         mamba_dense_boundaries_on_contention=True,
         running=[request] * running,
@@ -151,7 +151,18 @@ def test_scheduler_only_batches_sparse_compatible_state_groups(mixed_alignment):
         block_size=16,
         hash_block_size=16 if mixed_alignment else MAMBA_BLOCK_SIZE,
     )
-    assert scheduler.mamba_state_retention_interval == (None if mixed_alignment else 0)
+    assert scheduler.mamba_state_retention_interval == 0
+    if mixed_alignment:
+        # The cache can reuse this mixed layout at multiples of 26,112.
+        # An 8K chunk starting at 24,480 would cross the retained state.
+        request = SimpleNamespace(
+            num_computed_tokens=24480,
+            num_prompt_tokens=33500,
+            num_tokens=33500,
+            prefix_cache_boundaries=(),
+        )
+        assert scheduler.kv_cache_manager.coordinator.lcm_block_size == 26112
+        assert scheduler._mamba_block_aligned_split(request, 8160) == 1632
 
 
 def test_chunks_stop_at_every_mamba_state_boundary() -> None:
@@ -235,7 +246,7 @@ def test_sparse_mtp_preserves_fine_resend_boundary_with_bulk_prefill():
 @pytest.mark.parametrize("length", [8160, 8161, 32768, 131040])
 def test_sparse_keeps_both_replay_boundaries(eagle, length):
     ends = _chunk_ends(length, eagle=eagle)
-    coordinator = SimpleNamespace(eagle_group_ids={0} if eagle else set())
+    coordinator = SimpleNamespace(drop_eagle_group_ids={0} if eagle else set())
     boundaries = KVCacheCoordinator.get_replay_boundaries(
         coordinator, SimpleNamespace(num_tokens=length), MAMBA_BLOCK_SIZE
     )
@@ -244,6 +255,18 @@ def test_sparse_keeps_both_replay_boundaries(eagle, length):
         if aligned:
             assert aligned in ends
     assert len(ends) <= length // 8000 + 3
+
+
+@pytest.mark.parametrize("eagle", [False, True])
+@pytest.mark.parametrize(
+    "length", [50, MAMBA_BLOCK_SIZE - 1, 2 * MAMBA_BLOCK_SIZE + 30]
+)
+def test_sparse_does_not_split_at_unaligned_last_token(eagle, length):
+    # A state ending at the unaligned position length - 1 is never cacheable;
+    # stopping there only adds a step and changes the prefill chunking.
+    ends = _chunk_ends(length, eagle=eagle)
+    assert length - 1 not in ends
+    assert all(end == length or end % MAMBA_BLOCK_SIZE == 0 for end in ends), ends
 
 
 def test_sparse_keeps_detected_shared_prefix_boundary():

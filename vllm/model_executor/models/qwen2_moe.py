@@ -35,7 +35,10 @@ from torch import nn
 from transformers import Qwen2MoeConfig
 
 from vllm.compilation.decorators import support_torch_compile
-from vllm.compilation.sm70_decode_graph import use_sm70_decode_graph_semantics
+from vllm.compilation.sm70_decode_graph import (
+    is_sm70_decode_graph_compiling,
+    use_sm70_decode_graph_semantics,
+)
 from vllm.config import CacheConfig, VllmConfig
 from vllm.config.execution_policy import layer_policy
 from vllm.config.sm70_runtime import capture_runtime_trace
@@ -53,6 +56,7 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -78,6 +82,8 @@ from .utils import (
 logger = init_logger(__name__)
 
 _SM70_FUSED_SHARED_GATE_MAX_TOKENS = 16
+# One gate block per row: concurrent MTP4 verification up to 16 requests.
+_SM70_BATCH_SHARED_GATE_MAX_TOKENS = 80
 
 
 def _sm70_dump_qwen_mlp_tensor(
@@ -110,15 +116,16 @@ def _sm70_force_shared_expert_silu_custom_op(prefix: str) -> bool:
 def _sm70_fused_shared_expert_gate_shape_supported(
     x: torch.Tensor,
     out: torch.Tensor,
+    max_tokens: int = _SM70_FUSED_SHARED_GATE_MAX_TOKENS,
 ) -> bool:
-    """Shared shape gate; the fused dot remains M1-only at its call site."""
+    """Shared shape gate for the fused gate kernels (row bound per kernel)."""
     return bool(
         x.ndim == 2
         and out.ndim == 2
-        and 0 < x.shape[0] <= _SM70_FUSED_SHARED_GATE_MAX_TOKENS
+        and 0 < x.shape[0] <= max_tokens
         and out.shape[0] == x.shape[0]
-        and x.shape[1] == 2560
-        and out.shape[1] == 2560
+        and x.shape[1] in (2048, 2560)
+        and out.shape[1] == x.shape[1]
         and x.is_contiguous()
         and out.is_contiguous()
         and x.dtype == torch.float16
@@ -131,11 +138,17 @@ def _sm70_fused_shared_expert_gate_module_supported(
     down_proj: torch.nn.Module,
 ) -> bool:
     """Match the local TP projection shape used by the native gate kernel."""
+    k_down = int(getattr(down_proj, "input_size_per_partition", 0))
+    hidden_in = int(getattr(gate_up_proj, "input_size_per_partition", 0))
+    hidden_out = int(getattr(down_proj, "output_size_per_partition", 0))
+    valid_pair = (hidden_in == 2560 and k_down in (160, 320, 640)) or (
+        hidden_in == 2048 and k_down in (128, 256, 512)
+    )
     return bool(
-        int(getattr(gate_up_proj, "input_size_per_partition", 0)) == 2560
-        and tuple(getattr(gate_up_proj, "output_partition_sizes", ())) == (160, 160)
-        and int(getattr(down_proj, "input_size_per_partition", 0)) == 160
-        and int(getattr(down_proj, "output_size_per_partition", 0)) == 2560
+        valid_pair
+        and hidden_out == hidden_in
+        and tuple(getattr(gate_up_proj, "output_partition_sizes", ()))
+        == (k_down, k_down)
     )
 
 
@@ -212,25 +225,149 @@ class Qwen2MoeMLP(nn.Module):
         x = _sm70_dump_qwen_mlp_tensor("mlp_input", self.layer_idx, x)
         fused_act = getattr(self.gate_up_proj, "forward_fused_silu_and_mul", None)
         out = fused_act(x) if fused_act is not None else None
+        if (
+            out is None
+            and not is_sm70_decode_graph_compiling()
+            and self.expert_gate is not None
+            and (
+                self._sm70_exact_shared_expert_gate
+                or (
+                    not getattr(self.down_proj, "reduce_results", False)
+                    or get_tensor_model_parallel_world_size() == 1
+                )
+            )
+            and type(getattr(self.down_proj, "quant_method", None))
+            is UnquantizedLinearMethod
+            and getattr(self.gate_up_proj, "bias", None) is None
+            and getattr(self.down_proj, "bias", None) is None
+            and getattr(self.expert_gate, "bias", None) is None
+            and not torch.backends.cuda.matmul.allow_fp16_accumulation
+            and not capture_runtime_trace().qwen_mlp_internals
+            and x.ndim == 2
+            and x.shape[0] > 64
+            and x.shape[1] in (2048, 2560)
+            and x.is_cuda
+            and x.dtype == torch.float16
+        ):
+            gu_w = getattr(self.gate_up_proj, "weight", None)
+            dn_w = getattr(self.down_proj, "weight", None)
+            gt_w = getattr(self.expert_gate, "weight", None)
+            h_dim = int(x.shape[1])
+            if (
+                isinstance(gu_w, torch.Tensor)
+                and isinstance(dn_w, torch.Tensor)
+                and isinstance(gt_w, torch.Tensor)
+                and gu_w.ndim == dn_w.ndim == gt_w.ndim == 2
+                and gu_w.shape[1] == h_dim
+                and (gu_w.shape[0] & 1) == 0
+                and dn_w.shape == (h_dim, gu_w.shape[0] // 2)
+                and gt_w.shape == (1, h_dim)
+                and gu_w.dtype == dn_w.dtype == gt_w.dtype == torch.float16
+            ):
+                from vllm._sm70_flashnext_prefill_ops import (
+                    has_sm70_flashnext_prefill_ops,
+                )
+
+                if has_sm70_flashnext_prefill_ops():
+                    return torch.ops.vllm.qwen38_fn_shared_expert_prefill(
+                        x,
+                        gu_w,
+                        dn_w,
+                        gt_w,
+                        bool(self._sm70_batch_shared_expert_gate),
+                        bool(getattr(self, "_fn_defer_gate_to_moe", False)),
+                    )
         if out is None:
             gate_up, _ = self.gate_up_proj(x)
             gate_up = _sm70_dump_qwen_mlp_tensor("mlp_gate_up", self.layer_idx, gate_up)
             out = self.act_fn(gate_up)
         out = _sm70_dump_qwen_mlp_tensor("mlp_silu_out", self.layer_idx, out)
-        out, _ = self.down_proj(out)
-        out = _sm70_dump_qwen_mlp_tensor("mlp_down_out", self.layer_idx, out)
-
         used_exact_gate = False
+        down_weight = getattr(self.down_proj, "weight", None)
+        gate_weight = (
+            getattr(self.expert_gate, "weight", None)
+            if self.expert_gate is not None
+            else None
+        )
         if (
             self._sm70_exact_shared_expert_gate
-            and x.shape[0] == 1
-            and _sm70_fused_shared_expert_gate_shape_supported(x, out)
+            and type(getattr(self.down_proj, "quant_method", None))
+            is UnquantizedLinearMethod
+            and getattr(self.down_proj, "bias", None) is None
+            and isinstance(down_weight, torch.Tensor)
+            and isinstance(gate_weight, torch.Tensor)
+            and not torch.backends.cuda.matmul.allow_fp16_accumulation
+            and not capture_runtime_trace().qwen_mlp_internals
+            and x.ndim == 2
+            and out.ndim == 2
+            and (
+                (x.shape[1] == 2560 and out.shape[1] in (160, 320, 640))
+                or (x.shape[1] == 2048 and out.shape[1] in (128, 256, 512))
+            )
+            and down_weight.shape == (x.shape[1], out.shape[1])
+            and gate_weight.shape == (1, x.shape[1])
+            and x.is_cuda
+            and out.is_cuda
+            and down_weight.is_cuda
+            and gate_weight.is_cuda
+            and x.dtype
+            == out.dtype
+            == down_weight.dtype
+            == gate_weight.dtype
+            == torch.float16
         ):
             from vllm import _sm70_ops as sm70_ops
 
-            if sm70_ops.has_qwen38_shared_gate_exact():
-                assert self.expert_gate is not None
-                gate_weight = self.expert_gate.weight
+            if sm70_ops.has_qwen38_shared_down_gated():
+                import vllm.models.qwen4_exp.nvidia.sm70_fp16_gemv  # noqa: F401
+
+                out = torch.ops.vllm.qwen38_sm70_shared_down_gated(
+                    x,
+                    out,
+                    down_weight,
+                    gate_weight,
+                    bool(
+                        self._sm70_batch_shared_expert_gate
+                        and use_sm70_decode_graph_semantics()
+                    ),
+                )
+                used_exact_gate = True
+        if not used_exact_gate:
+            out, _ = self.down_proj(out)
+            out = _sm70_dump_qwen_mlp_tensor("mlp_down_out", self.layer_idx, out)
+
+        if (
+            not used_exact_gate
+            and self._sm70_exact_shared_expert_gate
+            and (
+                x.shape[0] == 1
+                or (
+                    self._sm70_batch_shared_expert_gate
+                    and use_sm70_decode_graph_semantics()
+                    and x.shape[0] <= _SM70_BATCH_SHARED_GATE_MAX_TOKENS
+                )
+            )
+            and _sm70_fused_shared_expert_gate_shape_supported(
+                x, out, _SM70_BATCH_SHARED_GATE_MAX_TOKENS
+            )
+        ):
+            from vllm import _sm70_ops as sm70_ops
+
+            assert self.expert_gate is not None
+            gate_weight = self.expert_gate.weight
+            if (
+                x.shape[1] == 2048
+                and x.shape[0] <= 64
+                and gate_weight.dtype == torch.float16
+                and gate_weight.is_contiguous()
+                and x.data_ptr() % 16 == 0
+                and out.data_ptr() % 16 == 0
+                and gate_weight.data_ptr() % 16 == 0
+                and hasattr(torch.ops._C, "qwen38_shared_gate_dot_mul_sm70_out")
+            ):
+                torch.ops._C.qwen38_shared_gate_dot_mul_sm70_out(out, x, gate_weight)
+                used_exact_gate = True
+            elif x.shape[1] == 2560 and sm70_ops.has_qwen38_shared_gate_exact():
                 if (
                     gate_weight.dtype != torch.float16
                     or not gate_weight.is_contiguous()
@@ -241,6 +378,38 @@ class Qwen2MoeMLP(nn.Module):
                     )
                 logger.info_once("SM70 Qwen3.8 exact shared-expert gate path enabled.")
                 sm70_ops.qwen38_shared_gate_exact_out(out, x, gate_weight)
+                used_exact_gate = True
+        if (
+            self.expert_gate is not None
+            and not used_exact_gate
+            and x.shape[0] > 1
+            and not capture_runtime_trace().qwen_mlp_internals
+            and x.is_cuda
+            and out.is_cuda
+            and x.ndim == 2
+            and out.ndim == 2
+            and x.shape[1] == 2560
+            and out.shape == x.shape
+            and x.dtype == out.dtype == torch.float16
+            and getattr(self.expert_gate, "bias", None) is None
+            and isinstance(getattr(self.expert_gate, "weight", None), torch.Tensor)
+            and self.expert_gate.weight.shape == (1, 2560)
+            and self.expert_gate.weight.dtype == torch.float16
+            and self.expert_gate.weight.is_cuda
+        ):
+            from vllm._sm70_flashnext_prefill_ops import (
+                has_sm70_flashnext_prefill_ops,
+            )
+
+            if has_sm70_flashnext_prefill_ops():
+                out = torch.ops.vllm.qwen38_fn_shared_gate_dot_mul(
+                    out.contiguous(),
+                    x.contiguous(),
+                    self.expert_gate.weight.contiguous(),
+                )
+                out = _sm70_dump_qwen_mlp_tensor(
+                    "mlp_after_expert_gate", self.layer_idx, out
+                )
                 used_exact_gate = True
         if self.expert_gate is not None and not used_exact_gate:
             expert_gate = self.expert_gate(x)[0]
@@ -269,6 +438,26 @@ class Qwen2MoeMLP(nn.Module):
             ):
                 out = torch.ops.vllm.qwen38_sm70_shared_gate_mul(expert_gate, out)
                 used_batch_epilogue = True
+            if (
+                not used_batch_epilogue
+                and x.shape[0] > 1
+                and out.is_cuda
+                and out.ndim == 2
+                and out.shape[1] == 2560
+                and out.dtype == torch.float16
+                and expert_gate.ndim == 2
+                and expert_gate.shape[1] == 1
+                and expert_gate.dtype == torch.float16
+            ):
+                from vllm._sm70_flashnext_prefill_ops import (
+                    has_sm70_flashnext_prefill_ops,
+                )
+
+                if has_sm70_flashnext_prefill_ops():
+                    out = torch.ops.vllm.qwen38_fn_shared_gate_mul(
+                        out.contiguous(), expert_gate.contiguous()
+                    )
+                    used_batch_epilogue = True
             if not used_batch_epilogue:
                 expert_gate = F.sigmoid(expert_gate)
                 expert_gate = _sm70_dump_qwen_mlp_tensor(

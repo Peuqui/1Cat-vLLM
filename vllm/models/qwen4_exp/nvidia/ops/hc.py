@@ -289,7 +289,7 @@ def _hc_gate_mix_local_kernel(
     tl.store(y_ptr + row * stride_y + offs, acc, mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["rows"])
 def _hc_assemble_kernel(
     src_ptr,
     dst_ptr,
@@ -463,9 +463,10 @@ def _hc_combine_kernel(
     res = tl.load(res_ptr + row * stride_res + offs, mask, other=0.0)
 
     # Keeping HC as a broadcast dimension is faster here than four separate
-    # residual load/store sequences.
+    # residual load/store sequences. Clamp to finite FP16 range (#643).
     inj = 2.0 * tl.sigmoid(inj.to(tl.float32) / HC)
     out = res.to(tl.float32) + block.to(tl.float32)[None, :] * inj[:, None]
+    out = tl.clamp(out, -65504.0, 65504.0)
 
     if launch_pdl:
         tl.extra.cuda.gdc_launch_dependents()
@@ -557,7 +558,10 @@ def _hc_combine_norm_kernel(
     inj = tl.sum(tl.where(offs_hc == stream, inj, 0.0))
     # Round the materialized combine result before normalization. This matches
     # the unfused combine -> RMSNorm boundary.
-    out = (res.to(tl.float32) + block.to(tl.float32) * inj).to(out_ptr.dtype.element_ty)
+    out_f = res.to(tl.float32) + block.to(tl.float32) * inj
+    if out_ptr.dtype.element_ty == tl.float16:
+        out_f = tl.clamp(out_f, -65504.0, 65504.0)
+    out = out_f.to(out_ptr.dtype.element_ty)
     tl.store(out_ptr + row * stride_out + offs, out, mask=mask_inner)
 
     out = out.to(tl.float32)
@@ -599,6 +603,35 @@ def _hc_combine_norm(
 
     out = residual.new_empty(residual.shape)
     y = residual.new_empty(residual.shape)
+    if (
+        N >= 32
+        and hc_count == 4
+        and hc_dim in (2048, 2560)
+        and residual.dtype == torch.float16
+        and block_output.dtype == torch.float16
+        and injection_logits.dtype == torch.float16
+        and norm_weight.dtype == torch.float16
+        and residual.is_contiguous()
+        and block_output.is_contiguous()
+        and injection_logits.is_contiguous()
+        and current_platform.is_device_capability(70)
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        from vllm._sm70_flashnext_prefill_ops import has_sm70_flashnext_prefill_ops
+
+        if has_sm70_flashnext_prefill_ops() and hasattr(
+            torch.ops.vllm_sm70_fn_prefill, "hc_combine_norm_h2048"
+        ):
+            torch.ops.vllm_sm70_fn_prefill.hc_combine_norm_h2048(
+                out,
+                y,
+                residual,
+                block_output,
+                injection_logits,
+                norm_weight,
+                float(eps),
+            )
+            return out, y
     # The M=1 SM70 path is register-bound with the generic 512-wide tile.
     # A 1024-wide tile keeps identical reduction/rounding results and is
     # measurably faster on V100; retain the generic tile for larger batches.
@@ -624,8 +657,8 @@ def _hc_combine_norm(
         launch_pdl=current_platform.is_arch_support_pdl(),
         PREFETCH_WEIGHT=(
             current_platform.is_device_capability(70)
-            and N in (1, 5, 10)
-            and hc_dim == 2560
+            and N in (1, 5, 10, 20, 40)
+            and hc_dim in (2048, 2560)
             and hc_count == 4
             and residual.dtype == torch.float16
         ),

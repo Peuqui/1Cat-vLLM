@@ -38,6 +38,10 @@ _TOOL_PARSERS_TO_REGISTER = {
         "deepseekv4_tool_parser",
         "DeepSeekV4ToolParser",
     ),
+    "deepseek_v41": (
+        "deepseekv41_tool_parser",
+        "DeepSeekV41ToolParser",
+    ),
     "cohere_command3": (
         "cohere_command_tool_parser",
         "CohereCommand3ToolParser",
@@ -97,6 +101,10 @@ _TOOL_PARSERS_TO_REGISTER = {
     "lfm2": (
         "lfm2_tool_parser",
         "Lfm2ToolParser",
+    ),
+    "inkling": (
+        "inkling_tool_parser",
+        "InklingToolParser",
     ),
     "kimi_k2": (
         "kimi_k2_tool_parser",

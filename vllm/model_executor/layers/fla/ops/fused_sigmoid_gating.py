@@ -241,14 +241,28 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
         b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
         if PRECOMPUTED_GATING:
-            b_g = tl.load(p_a).to(tl.float32)
+            b_g = (
+                tl.load(p_a, mask=mask_k, other=0).to(tl.float32)
+                if IS_KDA
+                else tl.load(p_a).to(tl.float32)
+            )
             b_beta = tl.load(p_b).to(tl.float32)
         else:
             b_b = tl.load(p_b).to(tl.float32)
 
             # If the model is loaded in fp16, without the .float() here, A
             # might be -inf.
-            x = tl.load(p_a).to(tl.float32) + tl.load(p_dt_bias).to(tl.float32)
+            a_val = (
+                tl.load(p_a, mask=mask_k, other=0).to(tl.float32)
+                if IS_KDA
+                else tl.load(p_a).to(tl.float32)
+            )
+            dt_val = (
+                tl.load(p_dt_bias, mask=mask_k, other=0).to(tl.float32)
+                if IS_KDA
+                else tl.load(p_dt_bias).to(tl.float32)
+            )
+            x = a_val + dt_val
             softplus_x = tl.where(
                 beta * x <= threshold, (1 / beta) * tl.log(1 + tl.exp(beta * x)), x
             )
@@ -321,7 +335,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
             p_v += HV * V
         p_o += HV * V
         p_b += HV
-        p_a += HV
+        p_a += HV * K if IS_KDA else HV
 
 
 def fused_sigmoid_gating_delta_rule_update(
@@ -707,6 +721,60 @@ def fused_sigmoid_gating_delta_rule_update_mixed_qkv_out(
     else:
         stride_indices_seq, stride_indices_tok = ssm_state_indices.stride()
 
+    if (
+        K == 128
+        and V == 128
+        and HV % H == 0
+        and not quantize_state_each_step
+        and stride_indices_tok == 1
+        and initial_state.dtype == torch.float32
+        and initial_state.stride(1) == 128 * 128
+        and initial_state.stride(2) == 128
+        and initial_state.stride(3) == 1
+        and initial_state.data_ptr() % 16 == 0
+        and mixed_qkv.dtype == torch.float16
+        and out.dtype == torch.float16
+        and out.is_contiguous()
+        and qkv_stride % 4 == 0
+        and mixed_qkv.data_ptr() % 8 == 0
+        and cu_seqlens.dtype == torch.int32
+        and cu_seqlens.is_contiguous()
+        and ssm_state_indices.dtype == torch.int32
+        and (
+            num_accepted_tokens is None
+            or (
+                num_accepted_tokens.dtype == torch.int32
+                and num_accepted_tokens.is_contiguous()
+            )
+        )
+        and kernel_a.dtype == kernel_b.dtype
+        and kernel_a.dtype in (torch.float16, torch.float32)
+        and mixed_qkv.is_cuda
+        and _use_sm70_fused_sigmoid_schedule(mixed_qkv.device, schedule=schedule)
+        and hasattr(torch.ops._C, "sm70_gdn_delta_rule_mixed_qkv_out")
+    ):
+        torch.ops._C.sm70_gdn_delta_rule_mixed_qkv_out(
+            out,
+            final_state,
+            mixed_qkv,
+            kernel_a,
+            kernel_b,
+            A_log,
+            dt_bias,
+            cu_seqlens,
+            ssm_state_indices,
+            num_accepted_tokens,
+            H,
+            HV,
+            float(scale),
+            float(beta),
+            float(threshold),
+            bool(use_qk_l2norm_in_kernel),
+            bool(use_precomputed_gating),
+            bool(quantize_beta),
+        )
+        return out, final_state
+
     BK = triton.next_power_of_2(K)
     BV, num_warps, num_stages = _select_fused_sigmoid_launch(
         V,
@@ -736,7 +804,9 @@ def fused_sigmoid_gating_delta_rule_update_mixed_qkv_out(
         # Split the independent V columns across more CTAs for this q8 case.
         BV = 2
     if (
-        (N, T, H, HV, K, V) == (1, 8, 4, 12, 128, 128)
+        N == 1
+        and 1 <= T <= 16
+        and (H, HV, K, V) == (4, 12, 128, 128)
         and (BV, num_warps) == (8, 1)
         and match_recurrent_schedule
         and match_recurrent_numerics
@@ -752,13 +822,15 @@ def fused_sigmoid_gating_delta_rule_update_mixed_qkv_out(
     ):
         # Independent V tiles share the unchanged K128 reduction. Smaller
         # one-warp tiles shorten the single-request verifier's register
-        # dependency chains; output and all eight snapshots stay bitwise
+        # dependency chains; output and every snapshot stay bitwise
         # identical. Batched requests retain their qualified geometry.
         BV = 2
     if (
-        4 <= N <= 32
-        and (T, H, HV, K, V) == (N * 8, 4, 12, 128, 128)
-        and (BV, num_warps) == (32, 1)
+        2 <= N <= 32
+        and T % N == 0
+        and 1 <= T // N <= 16
+        and (H, HV, K, V) == (4, 12, 128, 128)
+        and (BV, num_warps) == ((16, 1) if N < 4 else (32, 1))
         and match_recurrent_schedule
         and match_recurrent_numerics
         and use_precomputed_gating
@@ -771,14 +843,18 @@ def fused_sigmoid_gating_delta_rule_update_mixed_qkv_out(
         and _use_sm70_fused_sigmoid_schedule(mixed_qkv.device, schedule=schedule)
         and not schedule.recurrent_override
     ):
-        # The q8 verifier writes eight FP32 state snapshots per request.
+        # The verifier writes one FP32 state snapshot per speculative row.
         # BV32 overfills each one-warp tile as batch grows. Admit the
         # operator family, including non-power-of-two batches such as N6,
         # rather than selected service concurrency counts. Larger batches
         # retain BV32, where the extra CTAs no longer help. BV8 keeps the
         # same K reduction and recurrence while exposing more independent
         # V tiles; output and every stored state remain bitwise identical.
-        BV = 8
+        BV = 4 if N < 4 else 8
+        if T // N <= 5:
+            # Shorter recurrences reach their best occupancy at smaller
+            # tiles for batches of up to five requests.
+            BV = 2 if N <= 3 else 4 if N <= 5 else 8
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
     assert NK == 1, "NK > 1 is not supported yet"
 

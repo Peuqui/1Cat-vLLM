@@ -38,6 +38,7 @@ from vllm.model_executor.models.llama_eagle3 import Eagle3LlamaForCausalLM
 from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
+from vllm.runtime_resources import share_runtime_resources
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -750,7 +751,10 @@ class SpecDecodeBaseProposer:
         if not self._enable_probabilistic_draft_probs or sampling_metadata.all_greedy:
             if logits is not None:
                 token_ids = logits.argmax(dim=-1)
-                if self._static_draft_vocab is not None:
+                if self._static_draft_vocab is not None and not (
+                    isinstance(self._static_draft_vocab, DynamicDraftVocabRuntime)
+                    and self._static_draft_vocab.full_head_active
+                ):
                     token_ids = self._static_draft_vocab.token_id_map[token_ids]
                 return token_ids, None
             return self._greedy_sample(hidden_states, spec_step_idx), None
@@ -993,7 +997,7 @@ class SpecDecodeBaseProposer:
             and top_k == 10
             and self.draft_model_config.get_hidden_size() == 2560
             and int(getattr(text_config, "moe_intermediate_size", 0)) == 640
-            and tp_size == 4
+            and tp_size in (1, 2, 4)
         )
         decode_tile_max_tokens = (
             16
@@ -1144,6 +1148,14 @@ class SpecDecodeBaseProposer:
         model_kwargs, slot_mapping_size = self.build_model_inputs_first_pass(
             num_tokens, num_input_tokens, mm_embed_inputs
         )
+        if getattr(self, "_v41_active_steps", None) == 0:
+            # Context KV has already been updated by build_model_inputs_first_pass;
+            # skip draft transformer, LM head, and Markov head completely.
+            return torch.zeros(
+                (batch_size, self.num_speculative_tokens),
+                dtype=torch.int64,
+                device=self.device,
+            )
         model_kwargs = self._add_spec_step_idx(model_kwargs, 0)
         batch_descriptor = self._batch_descriptor_for_spec_step(batch_descriptor, 0)
         if profile_events is not None:
@@ -2074,7 +2086,11 @@ class SpecDecodeBaseProposer:
         """
         from vllm.compilation.backends import set_model_tag
 
-        draft_vllm_config = self._create_draft_vllm_config()
+        # Subclasses derive the draft config further with replace(), which drops
+        # the worker-local resources; share them where the drafter is built.
+        draft_vllm_config = share_runtime_resources(
+            self._create_draft_vllm_config(), self.vllm_config
+        )
         with set_model_tag("eagle_head"):
             model = get_model(
                 vllm_config=draft_vllm_config,

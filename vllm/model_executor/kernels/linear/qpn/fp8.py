@@ -8,7 +8,12 @@ from dataclasses import dataclass, field
 import torch
 
 from vllm import _sm70_ops as sm70_ops
-from vllm._sm70.policy import NativeBindings
+from vllm._sm70.policy import NativeBindings, call_native
+from vllm._sm70_27b_prefill_ops import (
+    drain_prefill_prefetcher,
+    fast_fp8_prefill_out,
+    has_sm70_27b_prefill_ops,
+)
 from vllm.config import get_current_vllm_config
 from vllm.config.kernel import Sm70Fp8Config
 from vllm.logger import init_logger
@@ -35,6 +40,12 @@ from vllm.platforms import current_platform
 logger = init_logger(__name__)
 
 _SM70_FP8_PREFILL_DENSE_MIN_M = 3920
+# Grouped BMMs (DeepSeek-V4 wo_a) run as one TurboMind grouped GEMM up to this
+# many tokens per group, the decode and speculative verification sizes; one
+# launch per group reads each group's weights with a GEMM tile sized for
+# prefill (V100, 8 groups of 1024 x 4096 at 6 tokens: eight launches 195 µs,
+# one grouped launch 125 µs, 51 µs with the small-shape tuning).
+SM70_FP8_GROUPED_DECODE_MAX_TOKENS = 16
 _SM70_FP8_EXACT_8K_PREFILL_M = 8000
 _SM70_FP8_EXACT_8K_PREFILL_SHAPES = {
     "in_proj_qkvz": (5120, 4096),
@@ -60,6 +71,13 @@ _SM70_FP8_QPN8_CONFIGS = {
     (5120, 3584, False): (16, 2, False),
     (5120, 8704, False): (16, 1, True),
     (5120, 8704, True): (8, 2, True),
+    # TP=2 / unsharded local projection shapes for 5120-wide GDN + GQA models:
+    (5120, 7168, False): (16, 2, False),
+    (5120, 8192, False): (16, 2, False),
+    (3072, 5120, False): (16, 1, False),
+    (8704, 5120, False): (16, 1, False),
+    (5120, 17408, False): (8, 2, True),
+    (5120, 17408, True): (8, 2, True),
 }
 _SM70_FP8_QPN8_EXTRA_SHAPES = {
     "in_proj_qkvz": (5120, 4096),
@@ -102,13 +120,35 @@ _sm70_fp8_prefill_dense_workspaces: dict[tuple, torch.Tensor] = {}
 _sm70_fp8_qpn8_pp2_tp4_workspaces: dict[tuple[int, torch.dtype], torch.Tensor] = {}
 
 
+def has_block_qpn8_codes(layer: torch.nn.Module) -> bool:
+    return hasattr(layer, "_sm70_block_fp8_qpn8_packed_codes")
+
+
+def layer_supports_direct_output(layer: torch.nn.Module) -> bool:
+    return bool(
+        (
+            getattr(layer, "sm70_fp8_qpn8", False)
+            and not getattr(layer, "sm70_fp8_qpn8_bmm", False)
+        )
+        or has_block_qpn8_codes(layer)
+    )
+
+
 def clear_sm70_fp8_workspaces() -> None:
     """Release process-global SM70 FP8 prefill and QPN8 workspaces."""
+    from vllm.model_executor.kernels.linear.qpn.fp8_block import (
+        _block_qpn8_prefill_workspaces,
+    )
+
     sm70_layer_workspaces.workspace_pool(
         "_sm70_fp8_prefill_dense_workspaces", _sm70_fp8_prefill_dense_workspaces
     ).clear()
+    _sm70_fp8_prefill_dense_workspaces.clear()
     sm70_layer_workspaces.workspace_pool(
         "_sm70_fp8_qpn8_pp2_tp4_workspaces", _sm70_fp8_qpn8_pp2_tp4_workspaces
+    ).clear()
+    sm70_layer_workspaces.workspace_pool(
+        "_block_qpn8_prefill_workspaces", _block_qpn8_prefill_workspaces
     ).clear()
     sm70_layer_workspaces.clear_layer_workspaces()
 
@@ -207,7 +247,12 @@ def _is_sm70_fp8_prefill_exact_dense_layer(layer: torch.nn.Module) -> bool:
 
 def _sm70_fp8_qpn8_config(k: int, n: int, gated: bool) -> tuple[int, int, bool]:
     return _SM70_FP8_QPN8_CONFIGS.get(
-        (k, n, gated), (8 if gated or k % 256 else 16, 2, False)
+        (k, n, gated),
+        (
+            8 if (gated or k % 256 or k <= 2048 or n >= 12288) else 16,
+            2,
+            bool(n >= 8704 and k >= 4096),
+        ),
     )
 
 
@@ -315,24 +360,91 @@ def _missing_sm70_fp8_qpn8_ops() -> list[str]:
     ]
 
 
+def _engine_fp8_prefill_ceiling_elements(device_index: int | None = None) -> int:
+    from vllm.config import get_current_vllm_config_or_none
+    from vllm.distributed.parallel_state import (
+        get_tensor_model_parallel_world_size,
+        model_parallel_is_initialized,
+    )
+    from vllm.runtime_resources import get_device_prefill_ceiling_elements
+
+    cfg = get_current_vllm_config_or_none()
+    model_cfg = getattr(cfg, "model_config", None)
+    text_cfg = getattr(model_cfg, "hf_text_config", None)
+    if text_cfg is None:
+        if device_index is not None:
+            return get_device_prefill_ceiling_elements(device_index)
+        return 0
+    hidden = int(getattr(text_cfg, "hidden_size", 0) or 0)
+    inter = int(getattr(text_cfg, "intermediate_size", 0) or 0)
+    tp = (
+        get_tensor_model_parallel_world_size() if model_parallel_is_initialized() else 1
+    )
+    if hidden <= 0 or inter <= 0 or tp <= 0:
+        if device_index is not None:
+            return get_device_prefill_ceiling_elements(device_index)
+        return 0
+    return hidden * ((2 * inter + tp - 1) // tp)
+
+
 def _get_sm70_fp8_prefill_exact_dense_workspace(
     weight: torch.Tensor,
+    min_elements: int = 0,
+    *,
+    cap_to_bounded_ceiling: bool = False,
 ) -> torch.Tensor | None:
     device_index = weight.device.index
     if device_index is None:
         device_index = torch.accelerator.current_device_index()
-    elements = max(_SM70_FP8_PREFILL_DENSE_WORKSPACE_ELEMENTS, weight.numel())
+    bounded_ceiling = max(
+        _SM70_FP8_PREFILL_DENSE_WORKSPACE_ELEMENTS,
+        _engine_fp8_prefill_ceiling_elements(device_index),
+    )
+    weight_elems = (
+        min(weight.numel(), bounded_ceiling)
+        if cap_to_bounded_ceiling
+        else weight.numel()
+    )
+    elements = max(
+        bounded_ceiling,
+        weight_elems,
+        min_elements,
+    )
+    pool = sm70_layer_workspaces.workspace_pool(
+        "_sm70_fp8_prefill_dense_workspaces", _sm70_fp8_prefill_dense_workspaces
+    )
+    pools = (
+        (pool,)
+        if pool is _sm70_fp8_prefill_dense_workspaces
+        else (pool, _sm70_fp8_prefill_dense_workspaces)
+    )
+    # Reuse any existing FP16 workspace on this device that already satisfies
+    # `numel >= elements` so smaller projections (e.g. down_proj / in_proj_qkvz
+    # 85 MiB) never allocate a redundant second buffer alongside gate_up_proj
+    # (170 MiB on TP2).
+    best: torch.Tensor | None = None
+    for p in pools:
+        for key, candidate in p.items():
+            if (
+                isinstance(key, tuple)
+                and len(key) >= 2
+                and key[0] == device_index
+                and key[1] == torch.float16
+                and isinstance(candidate, torch.Tensor)
+                and candidate.device == weight.device
+                and candidate.dtype == torch.float16
+                and candidate.numel() >= elements
+                and (best is None or candidate.numel() > best.numel())
+            ):
+                best = candidate
+    if best is not None:
+        return best
     # Never replace a live allocation: prepared layers retain its raw pointer.
     cache_key = (
         (device_index, torch.float16)
         if elements == _SM70_FP8_PREFILL_DENSE_WORKSPACE_ELEMENTS
         else (device_index, torch.float16, elements)
     )
-    workspace = sm70_layer_workspaces.workspace_pool(
-        "_sm70_fp8_prefill_dense_workspaces", _sm70_fp8_prefill_dense_workspaces
-    ).get(cache_key)
-    if workspace is not None:
-        return workspace
     try:
         workspace = torch.empty(
             (elements,),
@@ -345,9 +457,9 @@ def _get_sm70_fp8_prefill_exact_dense_workspace(
             "falling back to TurboMind FP8."
         )
         return None
-    sm70_layer_workspaces.workspace_pool(
-        "_sm70_fp8_prefill_dense_workspaces", _sm70_fp8_prefill_dense_workspaces
-    )[cache_key] = workspace
+    pool[cache_key] = workspace
+    if pool is not _sm70_fp8_prefill_dense_workspaces:
+        _sm70_fp8_prefill_dense_workspaces[cache_key] = workspace
     return workspace
 
 
@@ -407,7 +519,11 @@ def _sm70_fp8_prefill_visible_dense_mm(
     device_index = input.device.index
     if device_index is None:
         device_index = torch.accelerator.current_device_index()
-    elements = max(_SM70_FP8_PREFILL_DENSE_WORKSPACE_ELEMENTS, weight.numel())
+    elements = max(
+        _SM70_FP8_PREFILL_DENSE_WORKSPACE_ELEMENTS,
+        _engine_fp8_prefill_ceiling_elements(device_index),
+        weight.numel(),
+    )
     cache_key = (
         (device_index, torch.float16)
         if elements == _SM70_FP8_PREFILL_DENSE_WORKSPACE_ELEMENTS
@@ -644,9 +760,6 @@ class TurboMindFp8LinearKernel(FP8ScaledMMLinearKernel):
             layer.sm70_fp8_q_ld = int(first_meta[1].item())
             if (
                 self.policy.legacy_grouped_bmm_decode
-                and group_count == 2
-                and rows_per_group == 1024
-                and int(layer.weight.shape[1]) == 4096
                 and hasattr(
                     torch.ops._C,
                     "fp8_moe_gemm_sm70_per_expert_dispatch_out",
@@ -666,13 +779,19 @@ class TurboMindFp8LinearKernel(FP8ScaledMMLinearKernel):
                 layer.register_buffer(
                     "sm70_fp8_bmm_grouped_ptrs_s", ptrs_s, persistent=False
                 )
+                # Row m - 1: group offsets for m tokens per group.
+                tokens = torch.arange(
+                    1,
+                    SM70_FP8_GROUPED_DECODE_MAX_TOKENS + 1,
+                    dtype=torch.int32,
+                    device=layer.weight.device,
+                )
+                groups = torch.arange(
+                    group_count + 1, dtype=torch.int32, device=layer.weight.device
+                )
                 layer.register_buffer(
                     "sm70_fp8_bmm_grouped_offsets",
-                    torch.arange(
-                        group_count + 1,
-                        dtype=torch.int32,
-                        device=layer.weight.device,
-                    ),
+                    tokens[:, None] * groups[None, :],
                     persistent=False,
                 )
                 layer.sm70_fp8_bmm_grouped_decode = True
@@ -890,14 +1009,16 @@ class TurboMindFp8LinearKernel(FP8ScaledMMLinearKernel):
             and hasattr(torch.ops._C, "fp8_gemm_sm70_prefill_prescaled_out")
             and _is_sm70_fp8_exact_8k_prefill_layer(layer)
         ):
-            layer.register_buffer(
-                "sm70_fp8_prefill_prescaled_scales",
-                tm_scales.mul(256),
-                persistent=False,
-            )
-            logger.info_once(
-                "SM70 block-FP8 exact-8K pre-scaled projection path enabled."
-            )
+            prescaled_prefill = tm_scales.mul(256)
+            if torch.isfinite(prescaled_prefill).all():
+                layer.register_buffer(
+                    "sm70_fp8_prefill_prescaled_scales",
+                    prescaled_prefill,
+                    persistent=False,
+                )
+                logger.info_once(
+                    "SM70 block-FP8 exact-8K pre-scaled projection path enabled."
+                )
         if (
             self.policy.prefill_exact_dense
             and hasattr(torch.ops._C, "fp8_gemm_sm70_prefill_dispatch_out")
@@ -919,9 +1040,21 @@ class TurboMindFp8LinearKernel(FP8ScaledMMLinearKernel):
         logger.info_once("SM70 FP8 TurboMind W8A16 dense path enabled.")
         return
 
+    def supports_direct_output(self, layer: torch.nn.Module) -> bool:
+        return bool(
+            getattr(layer, "sm70_fp8_qpn8", False)
+            and not getattr(layer, "sm70_fp8_qpn8_bmm", False)
+        )
+
     def apply_weights(
-        self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        output: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if output is not None and not self.supports_direct_output(layer):
+            raise ValueError("Output buffers require the SM70 FP8 QPN8 route")
         if getattr(layer, "sm70_fp8_qpn8", False):
             if x.dtype != torch.float16:
                 raise RuntimeError(
@@ -969,12 +1102,25 @@ class TurboMindFp8LinearKernel(FP8ScaledMMLinearKernel):
             x_2d = flatten_linear_input(x)
             if x_2d.stride(-1) != 1:
                 x_2d = x_2d.contiguous()
-            out_2d = torch.empty(
-                (x_2d.shape[0], layer.output_size_per_partition),
-                device=x.device,
-                dtype=x.dtype,
-            )
+            if output is not None:
+                expected_shape = (*x.shape[:-1], layer.output_size_per_partition)
+                if (
+                    output.shape != expected_shape
+                    or output.dtype != x.dtype
+                    or output.device != x.device
+                    or not output.is_contiguous()
+                ):
+                    raise ValueError("Invalid SM70 FP8 projection output buffer")
+                out_2d = output.reshape(x_2d.shape[0], layer.output_size_per_partition)
+            else:
+                out_2d = torch.empty(
+                    (x_2d.shape[0], layer.output_size_per_partition),
+                    device=x.device,
+                    dtype=x.dtype,
+                )
             if x_2d.shape[0] == 0:
+                if output is not None:
+                    return output
                 return restore_linear_output(out_2d, x, layer.output_size_per_partition)
             torch.ops.vllm.sm70_fp8_qpn8_dispatch(
                 out_2d,
@@ -987,10 +1133,11 @@ class TurboMindFp8LinearKernel(FP8ScaledMMLinearKernel):
                 bool(layer.sm70_fp8_qpn8_prefetch),
                 False,
             )
-            out = restore_linear_output(out_2d, x, layer.output_size_per_partition)
             if bias is not None:
-                out.add_(bias)
-            return out
+                out_2d.add_(bias)
+            if output is not None:
+                return output
+            return restore_linear_output(out_2d, x, layer.output_size_per_partition)
 
         if getattr(layer, "sm70_fp8_bmm", False):
             group_count = int(layer.sm70_fp8_bmm_groups)
@@ -1007,14 +1154,15 @@ class TurboMindFp8LinearKernel(FP8ScaledMMLinearKernel):
                 device=x.device,
                 dtype=x.dtype,
             )
+            tokens = x_grouped.shape[0]
             if (
                 getattr(layer, "sm70_fp8_bmm_grouped_decode", False)
-                and x_grouped.shape[0] == 1
+                and 0 < tokens <= SM70_FP8_GROUPED_DECODE_MAX_TOKENS
             ):
                 self.native_ops.fp8_moe_gemm_sm70_per_expert_dispatch_out(
-                    out_by_group.reshape(group_count, output_size),
-                    x_by_group.reshape(group_count, x.shape[-1]),
-                    layer.sm70_fp8_bmm_grouped_offsets,
+                    out_by_group.reshape(group_count * tokens, output_size),
+                    x_by_group.reshape(group_count * tokens, x.shape[-1]),
+                    layer.sm70_fp8_bmm_grouped_offsets[tokens - 1],
                     layer.sm70_fp8_bmm_grouped_ptrs_w,
                     layer.sm70_fp8_bmm_grouped_ptrs_s,
                     group_count,
@@ -1259,3 +1407,101 @@ class TurboMindFp8LinearKernel(FP8ScaledMMLinearKernel):
             and len(output_partition_sizes) == 2
             and output_partition_sizes[0] == output_partition_sizes[1]
         )
+
+
+_QPN8_ROW_BLOCK = 32
+_QPN8_ROW_BLOCKS_MAX = 4 * _QPN8_ROW_BLOCK
+_QPN8_NATIVE_ROWS_MAX = 40
+
+
+def dispatch_channel_rows(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    split_k: int,
+    accumulator_chains: int,
+    prefetch_codes: bool,
+    gated_silu: bool,
+    native_policy: list[str] | None = None,
+) -> None:
+    # Resolve scratch storage inside the opaque op. Passing its data_ptr as an
+    # integer from apply_weights embeds a process-local address in AOT artifacts.
+    # Weight preparation already reserves this shared, bounded workspace.
+    workspace = _get_sm70_fp8_prefill_exact_dense_workspace(
+        codes,
+        cap_to_bounded_ceiling=True,
+    )
+    if workspace is None:
+        raise RuntimeError("SM70 channel-FP8 QPN8 prefill workspace is unavailable")
+    rows = x.shape[0]
+    k_dim = x.shape[1]
+    packed_n = codes.shape[1]
+    aligned_shape = (
+        k_dim > 0 and split_k > 0 and k_dim % (16 * split_k) == 0 and packed_n > 0
+    )
+    native_m40 = (
+        aligned_shape
+        and accumulator_chains == 2
+        and not prefetch_codes
+        and "fp8_qpn8_m32_native=0" not in (native_policy or ())
+        and (
+            (not gated_silu and split_k in (12, 16) and packed_n % 32 == 0)
+            or (
+                gated_silu
+                and split_k == 8
+                and k_dim >= 4096
+                and packed_n >= 4096
+                and packed_n % 64 == 0
+            )
+        )
+    )
+    single_launch_max = _QPN8_NATIVE_ROWS_MAX if native_m40 else _QPN8_ROW_BLOCK
+    if (single_launch_max < rows <= _QPN8_ROW_BLOCKS_MAX) or (
+        rows > single_launch_max and codes.numel() > workspace.numel()
+    ):
+        # Without the batch TurboMind copy, 41..128 rows would take the dense
+        # prefill route (FP16 dequantization plus cuBLAS, about five bytes of
+        # traffic per weight). Up to four 32-row QPN8 launches read the FP8
+        # codes once each and give each row the same per-row arithmetic.
+        for begin in range(0, rows, _QPN8_ROW_BLOCK):
+            end = min(begin + _QPN8_ROW_BLOCK, rows)
+            call_native(
+                sm70_ops.fp8_qpn8_dispatch_sm70_out,
+                native_policy,
+                out[begin:end],
+                workspace.data_ptr(),
+                x[begin:end],
+                codes,
+                scales,
+                split_k,
+                accumulator_chains,
+                prefetch_codes,
+                gated_silu,
+            )
+        return
+    if (
+        rows >= 256
+        and x.dtype == torch.float16
+        and x.is_contiguous()
+        and out.is_contiguous()
+        and codes.numel() <= workspace.numel()
+        and not torch.cuda.is_current_stream_capturing()
+        and has_sm70_27b_prefill_ops()
+    ):
+        fast_fp8_prefill_out(out, workspace, x, codes, scales, gated_silu)
+        return
+    drain_prefill_prefetcher(x.device)
+    call_native(
+        sm70_ops.fp8_qpn8_dispatch_sm70_out,
+        native_policy,
+        out,
+        workspace.data_ptr(),
+        x,
+        codes,
+        scales,
+        split_k,
+        accumulator_chains,
+        prefetch_codes,
+        gated_silu,
+    )

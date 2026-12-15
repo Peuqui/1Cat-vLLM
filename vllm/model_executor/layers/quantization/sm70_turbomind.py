@@ -47,6 +47,7 @@ class SM70TurboMindLinearState:
     # QPN2 launch configuration (split-K, independent accumulator chains).
     split_k: int = 0
     accumulator_chains: int = 0
+    qpn4_lazy_dense_workspace: bool = False
     native_ops: "NativeBindings" = field(init=False, repr=False, compare=False)
     provider: "PreparedLinearProvider" = field(init=False, repr=False, compare=False)
 
@@ -153,26 +154,40 @@ def use_batched_gemm_layouts() -> bool:
     return bool(layer_policy().batch_gemm_layouts) and is_exact_sm70_cuda_platform()
 
 
-def use_native_qpn_layouts() -> bool:
-    """Use one native layout for the qualified TP4, at-most-M32 verifier.
+def use_native_qpn_layouts(*, allow_large_batches: bool = False) -> bool:
+    """Use one resident native QPN layout when native decode + bounded prefill
+    cover the configured workload across tensor-parallel degrees.
 
-    Larger batch capacities retain their existing prepared batch GEMMs until
-    the packed-only fallback is admitted at those decode shapes.
+    FP8 keeps ``allow_large_batches=False`` so >32-row batches retain their
+    prepared TurboMind batch GEMM, whereas NVFP4 native QPN2 + bounded prefill
+    is admitted across all speculative widths, TP sizes, and batch capacities.
     """
     from vllm.config import get_current_vllm_config_or_none
 
     config = get_current_vllm_config_or_none()
-    if config is None or config.speculative_config is None:
+    if config is None:
         return False
-    text = config.model_config.hf_text_config
-    return bool(
+    model_config = getattr(config, "model_config", None)
+    scheduler_config = getattr(config, "scheduler_config", None)
+    if model_config is None or scheduler_config is None:
+        return False
+    text = getattr(model_config, "hf_text_config", None)
+    hidden_size = getattr(text, "hidden_size", None)
+    if not (
         is_exact_sm70_cuda_platform()
-        and config.parallel_config.tensor_parallel_size == 4
-        and config.scheduler_config.max_num_seqs <= 4
-        and config.speculative_config.num_speculative_tokens == 7
-        and getattr(text, "hidden_size", None) == 5120
-        and getattr(text, "model_type", None) == "qwen3_5_text"
-    )
+        and isinstance(hidden_size, int)
+        and hidden_size >= 1024
+        and hidden_size % 128 == 0
+    ):
+        return False
+    if allow_large_batches:
+        return True
+    spec = getattr(config, "speculative_config", None)
+    if spec is None:
+        return False
+    steps = int(getattr(spec, "num_speculative_tokens", 0) or 0)
+    max_seqs = int(getattr(scheduler_config, "max_num_seqs", 0) or 0)
+    return 0 < max_seqs * (steps + 1) <= 32
 
 
 def fp8_backend_enabled() -> bool:
@@ -354,6 +369,7 @@ def _store_state(
     prescaled_scales: bool = False,
     split_k: int = 0,
     accumulator_chains: int = 0,
+    qpn4_lazy_dense_workspace: bool = False,
 ) -> None:
     state = SM70TurboMindLinearState(
         weight=weight,
@@ -370,6 +386,7 @@ def _store_state(
         prescaled_scales=prescaled_scales,
         split_k=split_k,
         accumulator_chains=accumulator_chains,
+        qpn4_lazy_dense_workspace=qpn4_lazy_dense_workspace,
     )
     setattr(layer, STATE_ATTR, state)
 
@@ -382,6 +399,7 @@ def prepare_gptq_linear(
     layer: torch.nn.Module,
     group_size: int,
     interleave_gated_silu: bool = False,
+    symmetric: bool = False,
 ) -> None:
     if group_size not in GPTQ_GROUP_SIZES:
         raise RuntimeError(
@@ -396,7 +414,13 @@ def prepare_gptq_linear(
 
     qweight = unpack_gptq_weight(layer.qweight.data)
     scales = layer.scales.data.to(torch.float16).contiguous()
-    zeros = unpack_gptq_zeros(layer.qzeros.data)
+    # Symmetric GPTQ/AutoRound (is_sym=True) uses implicit zero-point 8 and may
+    # leave layer.qzeros uninitialized or packed with 0x88888888 (#719).
+    zeros = (
+        symmetric_int4_zeros_like(scales)
+        if symmetric
+        else unpack_gptq_zeros(layer.qzeros.data)
+    )
     tm_weight, tm_scales, meta = sm70_ops.uint4_sm70_prepare(
         qweight, scales, zeros, group_size, interleave_gated_silu
     )
@@ -552,9 +576,9 @@ def prepare_nvfp4_linear(
     )
 
 
-# Mirror of ``kQpn2DispatchMaxRows`` in nvfp4_qpn2_sm70.cu: rows up to this
-# take the QPN2 decode kernels, larger M takes the dense prefill.
-QPN2_DISPATCH_MAX_ROWS = 32
+# Compatibility export for the Python QPN2 dispatch range. Each native
+# launch remains bounded at 32 rows; the no-copy provider chunks up to 128.
+QPN2_DISPATCH_MAX_ROWS = 128
 QPN2_GROUP_SIZE = 16
 
 # Launch configurations (split-K, accumulator chains) measured on the
@@ -563,6 +587,8 @@ _QPN2_LAUNCH_TABLE: dict[tuple[int, int], tuple[int, int]] = {
     (1536, 5120): (16, 2),
     (4352, 5120): (16, 2),
     (5120, 8704): (8, 2),
+    (5120, 8256): (16, 2),
+    (5120, 4128): (16, 2),
     (5120, 4096): (16, 2),
     (5120, 2048): (32, 2),
     (5120, 62080): (8, 1),
@@ -663,6 +689,7 @@ class FP8QPN8LinearState:
         decode_split_k: int,
         accumulator_chains: int,
         prefetch_codes: bool,
+        sm75_mma: bool = False,
     ) -> None:
         self.codes = codes
         self.group_scales = group_scales
@@ -671,12 +698,13 @@ class FP8QPN8LinearState:
         self.decode_split_k = decode_split_k
         self.accumulator_chains = accumulator_chains
         self.prefetch_codes = prefetch_codes
+        # Turing's tensor-core GEMM serves M above 8 without rebuilding the
+        # FP16 weight; it takes row-group scales on N, K multiples of 128.
+        self.sm75_mma = sm75_mma
 
-    def split_k_for(self, m: int) -> int:
-        """The occupancy-fitted split for the M <= 8 launch it was measured
-        on; the table split for the M16 and M32 bodies, whose native M=17..32
-        candidate only takes split-K 12 or 16."""
-        return self.decode_split_k if m <= QPN8_OCCUPANCY_MAX_M else self.split_k
+
+# Split-K values of the QPN8 launch table, largest first.
+_QPN8_SPLIT_K = (16, 12, 8)
 
 
 def fp8_qpn8_launch_config(k: int) -> tuple[int, int, bool]:
@@ -687,10 +715,21 @@ def fp8_qpn8_launch_config(k: int) -> tuple[int, int, bool]:
     accumulator chains.
     """
     groups = k // QPN2_GROUP_SIZE
-    for split_k in (16, 12, 8):
+    for split_k in _QPN8_SPLIT_K:
         if groups % split_k == 0:
             return split_k, 2, False
     raise RuntimeError(f"no QPN8 launch configuration for K={k}")
+
+
+def fp8_qpn8_shape_reason(n: int, k: int) -> str | None:
+    """Why QPN8 cannot pack an ``[N, K]`` weight, or None when it can: the
+    packing needs N % 32 and K % 16 to be zero, the launch table a split-K
+    that divides K's 16-element code groups."""
+    if n % 32 != 0 or k % 16 != 0:
+        return f"QPN8 needs N % 32 == 0 and K % 16 == 0, got N={n}, K={k}"
+    if all((k // QPN2_GROUP_SIZE) % split_k for split_k in _QPN8_SPLIT_K):
+        return f"no QPN8 launch configuration for K={k}"
+    return None
 
 
 # One CTA of the M <= 8 QPN8 GEMM covers this many output columns.
@@ -743,22 +782,79 @@ def prepare_fp8_qpn8_dense_linear(
     so the scale is broadcast over the rows; the dequantization is then the
     same product the reference path computes.
     """
+    n = int(weight.shape[0])
+    prepare_fp8_qpn8_channel_linear(
+        layer,
+        weight,
+        weight_scale.to(torch.float32).reshape(1, 1).expand(n, 1).contiguous(),
+    )
+
+
+def prepare_fp8_qpn8_channel_linear(
+    layer: torch.nn.Module, weight: torch.Tensor, channel_scales: torch.Tensor
+) -> None:
+    """Prepare an fp8-e4m3fn ``[N, K]`` linear with FP32 ``[N, 1]`` row scales."""
+    n = int(weight.shape[0])
+    if channel_scales.shape != (n, 1) or channel_scales.dtype != torch.float32:
+        raise RuntimeError(
+            f"QPN8 needs FP32 channel scales of shape ({n}, 1), got "
+            f"{tuple(channel_scales.shape)} {channel_scales.dtype}."
+        )
+    _prepare_fp8_qpn8_linear(layer, weight, channel_scales)
+
+
+# QPN8 stores each scale times 256 in FP16. A power of two is exact there from
+# the smallest FP16 subnormal (2^-24) to 2^15; the weight is then the exact
+# product rounded once to FP16, as the load-time dequantization produces it.
+MXFP8_QPN8_EXPONENT_RANGE = (127 - 24 - 8, 127 + 15 - 8)
+
+
+def prepare_mxfp8_qpn8_linear(
+    layer: torch.nn.Module, weight: torch.Tensor, weight_scale: torch.Tensor
+) -> None:
+    """Prepare an MXFP8 linear: fp8-e4m3fn ``[N, K]`` codes with uint8 E8M0
+    ``[N, K/32]`` scales, one per row and 32-wide K group. The codes stay 8-bit;
+    the scales become QPN8 row-group scales, exact for powers of two."""
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        _upcast_e8m0_to_fp32,
+    )
+
+    n, k = (int(dim) for dim in weight.shape)
+    if weight_scale.shape != (n, k // 32) or weight_scale.dtype != torch.uint8:
+        raise RuntimeError(
+            f"MXFP8 QPN8 needs uint8 E8M0 scales of shape ({n}, {k // 32}), got "
+            f"{tuple(weight_scale.shape)} {weight_scale.dtype}."
+        )
+    low, high = MXFP8_QPN8_EXPONENT_RANGE
+    exponents = weight_scale.view(torch.uint8)
+    smallest, largest = int(exponents.min()), int(exponents.max())
+    if smallest < low or largest > high:
+        raise RuntimeError(
+            f"MXFP8 exponents {smallest}..{largest} leave the exact QPN8 range "
+            f"{low}..{high}."
+        )
+    _prepare_fp8_qpn8_linear(
+        layer, weight, _upcast_e8m0_to_fp32(exponents).contiguous()
+    )
+
+
+def _prepare_fp8_qpn8_linear(
+    layer: torch.nn.Module, weight: torch.Tensor, scales: torch.Tensor
+) -> None:
+    """Pack ``[N, K]`` fp8-e4m3fn codes with FP32 row ``[N, 1]`` or row-group
+    ``[N, K/32]`` scales and attach the QPN8 state to ``layer``."""
     if not hasattr(torch.ops._C, "fp8_qpn8_prepare_sm70"):
         raise RuntimeError(
-            "The Turing FP8 QPN8 path requires a build with CUDA arch 7.0 and "
+            "The FP8 QPN8 path requires a build with CUDA arch 7.0 and "
             "the SM70 TurboMind FP8 extension."
         )
     from vllm import _sm70_ops as sm70_ops
 
     n, k = (int(dim) for dim in weight.shape)
-    if n % 32 != 0 or k % 16 != 0:
-        raise RuntimeError(f"QPN8 needs N % 32 == 0 and K % 16 == 0, got N={n}, K={k}.")
-    channel_scales = (
-        weight_scale.to(torch.float32).reshape(1, 1).expand(n, 1).contiguous()
-    )
-    codes, group_scales = sm70_ops.fp8_qpn8_prepare_sm70(
-        weight.contiguous(), channel_scales
-    )
+    reason = fp8_qpn8_shape_reason(n, k)
+    if reason is not None:
+        raise RuntimeError(f"{reason}.")
+    codes, group_scales = sm70_ops.fp8_qpn8_prepare_sm70(weight.contiguous(), scales)
     layer.register_buffer("_sm70_turing_fp8_packed_codes", codes, persistent=False)
     layer.register_buffer(
         "_sm70_turing_fp8_packed_scales", group_scales, persistent=False
@@ -775,6 +871,12 @@ def prepare_fp8_qpn8_dense_linear(
             fp8_qpn8_occupancy_split_k(k, n, split_k, codes.device),
             accumulator_chains,
             prefetch_codes,
+            sm75_mma=(
+                scales.shape == (n, k // 32)
+                and n % 128 == 0
+                and k % 128 == 0
+                and torch.cuda.get_device_capability(weight.device) == (7, 5)
+            ),
         ),
     )
 
@@ -801,26 +903,49 @@ def apply_prepared_fp8_qpn8_linear(
         state.codes,
         state.group_scales,
         state.output_size,
-        state.split_k_for(reshaped_x.shape[0]),
+        state.split_k,
+        state.decode_split_k,
         state.accumulator_chains,
         state.prefetch_codes,
+        state.sm75_mma,
     )
     if bias is not None:
         out.add_(bias)
     return out.reshape(x.shape[:-1] + (state.output_size,))
 
 
-def get_nvfp4_qpn4_dense_workspace(weight: torch.Tensor) -> torch.Tensor | None:
-    device_index = weight.device.index
-    if device_index is None:
-        device_index = torch.accelerator.current_device_index()
+def get_nvfp4_qpn4_dense_workspace(
+    weight: torch.Tensor, *, temporary: bool = False
+) -> torch.Tensor | None:
+    """Admit the bounded workspace, optionally without retaining an allocation.
+
+    Temporary admission uses the same bound as resident admission. The caller
+    must drop the probe before preparing weights; neither pool nor layer owns it.
+    """
     elements = max(NVFP4_QPN4_DENSE_WORKSPACE_ELEMENTS, weight.numel() * 2)
-    cache_key = (device_index, torch.float16, elements)
-    workspace = workspace_pool(
-        "_nvfp4_qpn4_dense_workspaces", _nvfp4_qpn4_dense_workspaces
-    ).get(cache_key)
-    if workspace is not None:
-        return workspace
+    if not temporary:
+        # Share the unified FP16 linear prefill dense workspace with FP8 QPN8
+        # and NVFP4 native routes instead of retaining a second 85-170 MiB
+        # buffer per device (all linear layers execute serially on the model stream).
+        from vllm.model_executor.kernels.linear.qpn.fp8 import (
+            _get_sm70_fp8_prefill_exact_dense_workspace,
+        )
+
+        shared = _get_sm70_fp8_prefill_exact_dense_workspace(
+            weight, min_elements=elements
+        )
+        if shared is not None:
+            return shared
+        device_index = weight.device.index
+        if device_index is None:
+            device_index = torch.accelerator.current_device_index()
+        cache_key = (device_index, torch.float16, elements)
+        pool = workspace_pool(
+            "_nvfp4_qpn4_dense_workspaces", _nvfp4_qpn4_dense_workspaces
+        )
+        workspace = pool.get(cache_key)
+        if workspace is not None:
+            return workspace
     try:
         workspace = torch.empty(
             (elements,),
@@ -829,15 +954,14 @@ def get_nvfp4_qpn4_dense_workspace(weight: torch.Tensor) -> torch.Tensor | None:
         )
     except torch.OutOfMemoryError:
         return None
-    workspace_pool("_nvfp4_qpn4_dense_workspaces", _nvfp4_qpn4_dense_workspaces)[
-        cache_key
-    ] = workspace
+    if not temporary:
+        pool[cache_key] = workspace
     return workspace
 
 
 def prepare_nvfp4_qpn4_linear(
     layer: torch.nn.Module,
-    workspace: torch.Tensor,
+    workspace: torch.Tensor | None,
     gated_silu: bool,
 ) -> None:
     """Replace one accepted NVFP4 dense weight with memory-neutral QPN4."""
@@ -864,7 +988,8 @@ def prepare_nvfp4_qpn4_linear(
         packed_weight, packed_scales = sm70_ops.nvfp4_qpn4_prepare_sm70(
             qweight, fp16_scales
         )
-    register_layer_workspace(layer, workspace, family="nvfp4")
+    if workspace is not None:
+        register_layer_workspace(layer, workspace, family="nvfp4")
     _store_state(
         layer,
         packed_weight,
@@ -876,6 +1001,7 @@ def prepare_nvfp4_qpn4_linear(
         gated_silu=gated_silu,
         global_scale=global_scale,
         use_scale_code=use_scale_code,
+        qpn4_lazy_dense_workspace=workspace is None,
     )
 
 
@@ -901,3 +1027,40 @@ def apply_prepared_fused_silu_and_mul(
     if state is None:
         return None
     return apply_prepared(state, x, None, getattr(layer, "prefix", ""), gated=True)
+
+
+def should_prepare_channel_qpn8_batch_tm(
+    linear_policy,
+    *,
+    platform=None,
+) -> bool:
+    active_platform = current_platform if platform is None else platform
+    batch_prescaled_explicit = bool(
+        linear_policy.batch_prescaled
+        and linear_policy.sources.get("batch_prescaled") != "default"
+    )
+    native_only = bool(
+        use_native_qpn_layouts(allow_large_batches=True)
+        and active_platform.is_device_capability(70)
+        and not batch_prescaled_explicit
+    )
+    return bool(use_batched_gemm_layouts() and not native_only)
+
+
+def attach_channel_qpn8_prefill_workspace(
+    layer: torch.nn.Module,
+    workspace: torch.Tensor,
+) -> None:
+    layer.sm70_fp8_prefill_exact_dense_workspace_ptr = workspace.data_ptr()
+    if getattr(layer, "prefix", ""):
+        from vllm.model_executor.layers.quantization.utils import (
+            sm70_layer_workspaces,
+        )
+
+        if (
+            sm70_layer_workspaces._engine_workspace_registry() is not None
+            or layer.prefix not in sm70_layer_workspaces._layer_workspaces
+        ):
+            sm70_layer_workspaces.register_layer_workspace(
+                layer, workspace, family="fp8"
+            )

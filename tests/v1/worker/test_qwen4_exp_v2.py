@@ -28,6 +28,11 @@ def test_mtp_target_hooks_fall_back_to_normal_sampling() -> None:
     speculator = eagle_speculator.EagleSpeculator.__new__(
         eagle_speculator.EagleSpeculator
     )
+    # Argmax drafts without the opt-in SM70 compact target sampling (011a8ce1e).
+    speculator.draft_logits = None
+    speculator.vllm_config = SimpleNamespace(
+        kernel_config=SimpleNamespace(sm70_sparse_target_sampling=False)
+    )
     input_batch = SimpleNamespace()
     hidden_states = torch.ones(1, 4)
     assert speculator.prepare_target_context(input_batch, hidden_states, None) is None
@@ -129,6 +134,39 @@ def test_mtp_moe_warmup_executes_each_captured_concurrency(
     ]
 
 
+@pytest.mark.parametrize("profiling", [True, False])
+def test_mtp_prefill_profiles_the_full_draft(
+    monkeypatch: pytest.MonkeyPatch, profiling: bool
+) -> None:
+    speculator = eagle_speculator.EagleSpeculator.__new__(
+        eagle_speculator.EagleSpeculator
+    )
+    rows = 128
+    speculator.last_token_indices = torch.tensor([rows - 1])
+    speculator.idx_mapping = torch.zeros(1, dtype=torch.int32)
+    speculator.input_buffers = SimpleNamespace(positions=torch.arange(rows))
+    speculator.hidden_states = torch.zeros(rows, 4)
+    speculator.draft_tokens = torch.zeros((1, 1), dtype=torch.int64)
+    speculator.current_draft_step = torch.zeros((), dtype=torch.int32)
+    speculator.draft_logits = None
+    speculator.draft_step_listener = None
+    speculator.run_model = mock.Mock(
+        return_value=(torch.ones(rows, 4), torch.ones(rows, 4))
+    )
+    speculator.run_last_rows_prefill = mock.Mock(
+        return_value=(torch.ones(1, 4), torch.ones(1, 4))
+    )
+    speculator._sample_draft = mock.Mock(return_value=torch.tensor([7]))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    metadata = None if profiling else {"draft": object()}
+    speculator.prefill(1, rows, metadata, None, None)
+
+    assert speculator.run_model.call_count == int(profiling)
+    assert speculator.run_last_rows_prefill.call_count == int(not profiling)
+    assert speculator.draft_tokens.item() == 7
+
+
 def test_qwen4_exp_mtp_v2_unpacks_logits_and_feedback_hidden_states(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -164,11 +202,20 @@ def test_qwen4_exp_mtp_v2_unpacks_logits_and_feedback_hidden_states(
     assert actual_feedback_hidden is feedback_hidden
 
 
-def test_qwen4_exp_mtp_v2_uses_local_argmax_without_full_logits() -> None:
+@pytest.mark.parametrize("reduced_vocab", [False, True])
+def test_qwen4_exp_mtp_v2_uses_local_argmax_without_full_logits(
+    reduced_vocab: bool,
+) -> None:
     speculator = eagle_speculator.EagleSpeculator.__new__(
         eagle_speculator.EagleSpeculator
     )
     speculator.use_local_argmax_reduction = True
+    # With a draft_token_map the local argmax picks a column of the reduced
+    # head, which must map back to its target token id.
+    col_to_target = torch.arange(16) * 3
+    speculator.draft_vocab = (
+        SimpleNamespace(col_to_target=col_to_target) if reduced_vocab else None
+    )
 
     class DraftModel:
         def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -187,7 +234,10 @@ def test_qwen4_exp_mtp_v2_uses_local_argmax_without_full_logits() -> None:
         draft_logits=None,
     )
 
-    torch.testing.assert_close(top_tokens, torch.tensor([7, 11]))
+    expected = torch.tensor([7, 11])
+    if reduced_vocab:
+        expected = col_to_target[expected]
+    torch.testing.assert_close(top_tokens, expected)
 
 
 def test_qwen4_exp_mtp_v2_reuses_step_zero_qsa_indices() -> None:
@@ -232,6 +282,7 @@ def test_qsa_circular_group_uses_one_block_and_custom_slot_mapping(
     runner.cp_interleave = 1
     runner.cache_config = SimpleNamespace(enable_prefix_caching=False)
     runner.vllm_config = SimpleNamespace()
+    runner.prefill_overlap = None
     runner.max_num_reqs = 1
     runner.max_num_tokens = 2
     runner.device = torch.device("cpu")
@@ -280,7 +331,7 @@ def test_qsa_circular_group_uses_one_block_and_custom_slot_mapping(
     monkeypatch.setattr(
         mrv2,
         "init_attn_backend",
-        lambda *args: ([], SimpleNamespace(), [8, 16]),
+        lambda *args, **kwargs: ([], SimpleNamespace(), [8, 16]),
     )
     captured: dict[str, object] = {}
 
@@ -398,6 +449,7 @@ def test_mtp_local_argmax_default_admission(change, expected, monkeypatch):
     from vllm.platforms import current_platform
 
     config = SimpleNamespace(
+        _drafter_stage_in_profile=lambda: change.get("sm70", True),
         use_local_argmax_reduction=None,
         method=change.get("method", "mtp"),
         draft_sample_method="greedy" if change.get("greedy", True) else "probabilistic",
@@ -411,8 +463,5 @@ def test_mtp_local_argmax_default_admission(change, expected, monkeypatch):
         draft_parallel_config=SimpleNamespace(tensor_parallel_size=change.get("tp", 4)),
     )
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
-    monkeypatch.setattr(
-        current_platform, "is_device_capability", lambda *_: change.get("sm70", True)
-    )
     SpeculativeConfig._resolve_local_argmax_reduction(config)
     assert config.use_local_argmax_reduction is expected

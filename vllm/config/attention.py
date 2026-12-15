@@ -1,15 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from pydantic import Field, field_validator
 
 from vllm.config.execution_policy import FlashV100Policy
+from vllm.config.execution_policy_base import ExecutionPolicy
 from vllm.config.sm70_triton_attention import Sm70TritonAttentionPolicy
 from vllm.config.utils import config
 from vllm.v1.attention.backends.mla.prefill.registry import MLAPrefillBackendEnum
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+
+@config
+class V41IndexTiledPolicy(ExecutionPolicy):
+    """Initialization-only selection of the exact packed V4.1 scorer."""
+
+    enabled: bool | None = None
+    """Opt in to the register-tiled packed decode scorer."""
+    library: str | None = None
+    """Library filename; empty selects the repository's v41idx build."""
+    active: bool = Field(default=False, init=False)
+    """Set only by a packed V4.1 indexer before graph compilation."""
+    aliases: ClassVar[dict[str, str]] = {
+        "enabled": "VLLM_V41_INDEX_TILED",
+        "library": "VLLM_V41_INDEX_TILED_LIB",
+    }
 
 
 @config
@@ -24,6 +41,9 @@ class AttentionConfig:
     )
     """SM70 fallback schedule; independent of the Flash-V100 backend policy."""
 
+    v41_index_tiled: V41IndexTiledPolicy = Field(default_factory=V41IndexTiledPolicy)
+    """Packed V4.1 scorer; inactive models retain their graph hash."""
+
     backend: AttentionBackendEnum | None = None
     """Attention backend to use. Use "auto" or None for automatic selection."""
 
@@ -37,6 +57,24 @@ class AttentionConfig:
 
     flash_attn_max_num_splits_for_cuda_graph: int = 32
     """Flash Attention max number splits for cuda graph decode."""
+
+    flash_attn_pack_gqa_max_query_len: int = Field(default=16, ge=0)
+    """FA2 packs the query heads that share a KV head only for one query token
+    per request, so a uniform multi-token decode batch (speculative decoding
+    verification) reads the KV cache once per query head. For such batches up
+    to this many tokens per request, split the attention into the request
+    context (query heads x tokens packed per KV head, no mask) and the new
+    tokens (causal), merged by their log-sum-exp. 0 disables the split."""
+
+    flash_attn_turing_prefill_min_query_len: int = Field(default=65, ge=0)
+    """On Turing, causal head-dim-256 attention over an fp16 paged KV cache
+    runs a dedicated m16n8k8 kernel (``paged_prefill_attention_sm75``) once a
+    request in the batch brings at least this many query tokens. FA2's Turing
+    build reaches about 23 TFLOPS on these prefills, this kernel about 61;
+    below the threshold it splits the context across CTAs and stays faster
+    (Quadro RTX 8000, 150k context: 64 tokens FA2 5.3 ms vs 19.9 ms, 96 tokens
+    24.6 ms vs 19.8 ms, 2048 tokens 165.8 ms vs 61.5 ms). 0 disables the
+    kernel."""
 
     tq_max_kv_splits_for_cuda_graph: int = 32
     """TurboQuant max NUM_KV_SPLITS for cuda graph decode.
@@ -100,10 +138,12 @@ class AttentionConfig:
         """
         from vllm.config.utils import get_hash_factors, hash_factors
 
-        ignored_factors: set[str] = set()
+        ignored_factors: set[str] = {"v41_index_tiled"}
         factors = get_hash_factors(self, ignored_factors)
         factors["flash_v100"] = self.flash_v100.compute_hash()
         factors["sm70_triton"] = self.sm70_triton.compute_hash()
+        if self.v41_index_tiled.active:
+            factors["v41_index_tiled"] = self.v41_index_tiled.compute_hash()
         return hash_factors(factors)
 
     @field_validator("backend", mode="before")

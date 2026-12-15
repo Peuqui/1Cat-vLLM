@@ -253,7 +253,7 @@ def _dflash2_gdn_group_metadata_kernel(
     if USE_SEQ_LEN_START:
         seq_len = tl.load(seq_lens + rows, mask=live_state_mask, other=0)
         state_columns = columns + tl.maximum((seq_len - 1) // MAMBA_BLOCK_SIZE, 0)
-        live_state_mask &= state_columns < block_table_stride
+    live_state_mask &= state_columns < block_table_stride
     state_ids = tl.load(
         block_table + rows * block_table_stride + state_columns,
         mask=live_state_mask,
@@ -461,6 +461,7 @@ class GDNAttentionMetadata:
     num_spec_decodes: int
     num_spec_decode_tokens: int
     num_actual_tokens: int
+    max_spec_query_len: int | None = None
 
     has_initial_state: torch.Tensor | None = None
 
@@ -1056,6 +1057,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 num_spec_decodes=1,
                 num_spec_decode_tokens=query_len,
                 num_actual_tokens=m.num_actual_tokens,
+                max_spec_query_len=query_len,
                 has_initial_state=None,
                 chunk_indices=None,
                 chunk_offsets=None,
@@ -1286,11 +1288,10 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 split_decodes_and_prefills(
                     m,
                     decode_threshold=1,
-                    # A singleton prefill must initialize speculative GDN state,
-                    # rather than consume a recycled recurrent-state slot.
-                    treat_short_extends_as_decodes=not (
-                        self.use_spec_decode and m.is_prefilling is not None
-                    ),
+                    # A singleton prefill must initialize GDN state rather than
+                    # consume a recycled recurrent-state slot (whether or not
+                    # speculative decoding is enabled).
+                    treat_short_extends_as_decodes=(m.is_prefilling is None),
                 )
             )
             num_spec_decode_tokens = 0
@@ -1538,7 +1539,8 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 spec_state_slot_selectors = state_contract.spec_state_slot_selectors
             assert spec_query_start_loc is not None
             if common_gdn_metadata is None:
-                assert spec_query_start_loc[-1].item() == num_spec_decode_tokens
+                if self.gdn_trace.sync_assert:
+                    assert spec_query_start_loc[-1].item() == num_spec_decode_tokens
             else:
                 assert (
                     common_gdn_metadata.num_spec_decode_tokens == num_spec_decode_tokens
@@ -1684,9 +1686,10 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             spec_query_start_loc_buffer[: num_spec_decodes + 1].copy_(
                 spec_query_start_loc, non_blocking=True
             )
-            spec_num_query_tokens = spec_query_start_loc[-1]  # type: ignore[index]
             spec_query_start_loc = spec_query_start_loc_buffer[: batch_size + 1]
-            spec_query_start_loc[num_spec_decodes + 1 :].fill_(spec_num_query_tokens)
+            spec_query_start_loc[num_spec_decodes + 1 :].fill_(
+                int(num_spec_decode_tokens)
+            )
 
             num_accepted_tokens_buffer[:num_spec_decodes].copy_(
                 num_accepted_tokens, non_blocking=True
@@ -1728,9 +1731,8 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             self.non_spec_query_start_loc[: num_decodes + 1].copy_(
                 non_spec_query_start_loc, non_blocking=True
             )
-            non_spec_num_query_tokens = non_spec_query_start_loc[-1]  # type: ignore[index]
             non_spec_query_start_loc = self.non_spec_query_start_loc[: batch_size + 1]
-            non_spec_query_start_loc[num_decodes + 1 :].fill_(non_spec_num_query_tokens)
+            non_spec_query_start_loc[num_decodes + 1 :].fill_(int(num_decode_tokens))
 
         attn_metadata = GDNAttentionMetadata(
             num_prefills=num_prefills,
@@ -1740,6 +1742,11 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             num_spec_decodes=num_spec_decodes,
             num_spec_decode_tokens=num_spec_decode_tokens,
             num_actual_tokens=m.num_actual_tokens,
+            max_spec_query_len=(
+                m.max_query_len
+                if num_spec_decodes > 0 and num_prefills == 0 and num_decodes == 0
+                else None
+            ),
             has_initial_state=has_initial_state,
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
@@ -2071,6 +2078,15 @@ def prepare_dflash2_gdn_group_metadata(
     ):
         return None
 
+    min_block_cols = width
+    if mamba_cache_mode == "none":
+        from vllm.model_executor.layers.mamba.gdn.spec_replay import (
+            spec_replay_enabled,
+        )
+
+        if spec_replay_enabled(first_builder.vllm_config):
+            min_block_cols = 1
+
     input_tables: list[torch.Tensor] = []
     output_states: list[torch.Tensor] = []
     builder_ids: list[int] = []
@@ -2098,7 +2114,7 @@ def prepare_dflash2_gdn_group_metadata(
             or block_table.dtype != torch.int32
             or block_table.ndim != 2
             or block_table.shape[0] < num_spec_decodes
-            or block_table.shape[1] < width
+            or block_table.shape[1] < min_block_cols
             or not block_table.is_contiguous()
             or state_output.device != num_accepted_tokens.device
             or state_output.dtype != torch.int32
@@ -2115,7 +2131,7 @@ def prepare_dflash2_gdn_group_metadata(
 
     if not input_tables:
         return None
-    spec_token_size = common_gdn_metadata.spec_token_indx.numel()
+    spec_token_size = common_gdn_metadata.spec_token_size
     if (
         spec_token_size > common_buffers.spec_token_indx.numel()
         or num_actual_tokens > common_buffers.spec_sequence_masks.numel()
@@ -2215,6 +2231,11 @@ def prepare_dflash2_gdn_group_metadata(
                 num_spec_decodes=num_spec_decodes,
                 num_spec_decode_tokens=common_gdn_metadata.num_spec_decode_tokens,
                 num_actual_tokens=num_actual_tokens,
+                max_spec_query_len=(
+                    common_gdn_metadata.num_spec_decode_tokens // num_spec_decodes
+                    if num_spec_decodes > 0
+                    else 0
+                ),
                 has_initial_state=None,
                 chunk_indices=None,
                 chunk_offsets=None,

@@ -142,6 +142,7 @@ from vllm.model_executor.kernels.linear.qpn.nvfp4 import (
     TurboMindNvFp4LinearKernel,
 )
 from vllm.model_executor.kernels.linear.qpn.pre_ampere import (
+    Qpn8Mxfp8LinearKernel,
     TuringNvFp4LinearLayerConfig,
     TuringQpn2NvFp4LinearKernel,
     TuringQpn8Fp8LinearKernel,
@@ -216,6 +217,7 @@ def _get_linear_backend() -> str:
 # an error is raised to respect the user's explicit intent.
 _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type]] = {
     "turbomind": {
+        Qpn8Mxfp8LinearKernel,
         TuringQpn2NvFp4LinearKernel,
         TuringQpn8Fp8LinearKernel,
         QPN8Fp8BlockScaledMMLinearKernel,
@@ -414,6 +416,7 @@ _POSSIBLE_KERNELS: dict[PlatformEnum, list[type[MPLinearKernel]]] = {
 # in priority/performance order (when available)
 _POSSIBLE_MXFP8_KERNELS: dict[PlatformEnum, list[type[Mxfp8LinearKernel]]] = {
     PlatformEnum.CUDA: [
+        Qpn8Mxfp8LinearKernel,
         FlashInferCutlassMxfp8LinearKernel,
         MarlinMxfp8LinearKernel,
         EmulationMxfp8LinearKernel,
@@ -873,11 +876,9 @@ def choose_mp_linear_kernel(
     )
 
 
-def init_mxfp8_linear_kernel() -> Mxfp8LinearKernel:
+def init_mxfp8_linear_kernel(config: Mxfp8LinearLayerConfig) -> Mxfp8LinearKernel:
     """Select and instantiate the best MXFP8 linear kernel for the
-    current platform."""
-    config = Mxfp8LinearLayerConfig()
-
+    current platform and the layer's shape."""
     platform = current_platform._enum
     possible = list(_POSSIBLE_MXFP8_KERNELS.get(platform, []))
 
@@ -1058,6 +1059,30 @@ def select_sm70_nvfp4_linear_kernel(
         if reason is None:
             return kernel, decisions
     return None, decisions
+
+
+def try_prepare_sm70_qpn2_linear(
+    layer: torch.nn.Module, group_size: int
+) -> Qpn2NvFp4LinearKernel | None:
+    """Bind a normalized weight-only NVFP4 layer after loader-specific scaling."""
+    from vllm.config import get_current_vllm_config_or_none
+
+    cfg = get_current_vllm_config_or_none()
+    if (
+        cfg is None
+        or not cfg.kernel_config.sm70_nvfp4.qpn2
+        or getattr(layer, "params_dtype", None) != torch.float16
+        or group_size != 16
+    ):
+        return None
+    config = Sm70NvFp4LinearLayerConfig.from_layer(layer, cfg)
+    if not config.qpn2_qualified:
+        return None
+    kernel = init_nvfp4_linear_kernel(config, skip_qpn4=True)
+    if isinstance(kernel, Qpn2NvFp4LinearKernel):
+        kernel.process_weights_after_loading(layer)
+        return kernel
+    return None
 
 
 def init_nvfp4_linear_kernel(
@@ -1303,6 +1328,7 @@ __all__ = [
     "MarlinMxFp4LinearKernel",
     "FlashInferCutlassMxfp8LinearKernel",
     "MarlinMxfp8LinearKernel",
+    "Qpn8Mxfp8LinearKernel",
     "XPUMxFp8LinearKernel",
     "EmulationMxfp8LinearKernel",
     "CutlassNvFp4LinearKernel",

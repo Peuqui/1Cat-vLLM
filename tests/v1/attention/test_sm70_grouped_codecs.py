@@ -318,6 +318,34 @@ def test_native_loading_workspace_and_scalar_long_calculations_match_parent():
                 node.module = "vllm.v1.attention.ops.sm70_e4m3_long"
             return node
 
+    # 495fb442a reads the long-attention switches from the engine policy
+    # instead of the environment.
+    policy_bound = {
+        "sm70_fp16_grouped": {
+            "load_grouped_fp16_fp32",
+            "_run",
+        },
+        "sm70_grouped_long": {
+            "long_attention_enabled",
+            "resolve_long_attention",
+            "long_attention_max_batch_size",
+            "long_attention_graph_contract",
+            # fb6320531 runs several KV heads in one grid with a workspace
+            # panel per head and request when the operator advertises it.
+            "wrap_long_attention",
+            "run_six_head_groups",
+            # 280b02436 replaced lru_cache with plain dict caches.
+            "builtin_long_attention",
+            "load_long_attention",
+            "load_attention_library",
+        },
+        "sm70_grouped_scalar": {
+            # 280b02436 replaced lru_cache with plain dict caches.
+            "builtin_scalar_tail_attention",
+            "load_scalar_tail_attention",
+            "_load_scalar_tail_attention",
+        },
+    }
     for module, expected in fixture["native_methods"].items():
         path = Path(grouped.__file__).with_name(f"{module}.py")
         actual = {
@@ -326,8 +354,13 @@ def test_native_loading_workspace_and_scalar_long_calculations_match_parent():
             ).hexdigest()
             for node in ast.parse(path.read_text()).body
             if isinstance(node, ast.FunctionDef)
+            and node.name != "_scalar_tail_cache_clear"
         }
-        assert actual == expected
+        changed = policy_bound.get(module, set())
+        assert actual.keys() == expected.keys()
+        assert {k: v for k, v in actual.items() if k not in changed} == {
+            k: v for k, v in expected.items() if k not in changed
+        }
 
 
 def test_shared_clear_reaches_the_only_fp16_workspace_owner(monkeypatch):
@@ -415,3 +448,30 @@ def test_declared_group_limits_generate_admission_cases(monkeypatch, codec, cont
                 layout="explicit_groups" if explicit else "request_rows",
             )
             assert (reason is None) == (groups <= contract.max_groups)
+
+
+@pytest.mark.parametrize("batch", [2, 3, 4, 7, 8, 16, 32])
+@pytest.mark.parametrize("width", range(2, 9))
+def test_runtime_request_rows_follow_loaded_provider(monkeypatch, batch, width):
+    monkeypatch.setattr(
+        grouped, "graph_policy", lambda: SimpleNamespace(decode_partition_size=None)
+    )
+    inputs = scenario(FP8_E4M3, batch, batch * width)
+    instance, q, k, v, table, lengths, metadata, out = inputs
+    instance.flash_attn_grouped_e4m3_fp32_paged = SimpleNamespace(
+        request_query_rows=tuple(range(2, 9)), max_batch_size=65535
+    )
+    metadata.query_start_loc_cpu = torch.arange(batch + 1) * width
+    assert (
+        grouped.grouped_fp32_reason(
+            FP8_E4M3, instance, q, k, v, table, lengths, metadata, out=out
+        )
+        is None
+    )
+    metadata.query_start_loc_cpu[1] -= 1
+    assert (
+        grouped.grouped_fp32_reason(
+            FP8_E4M3, instance, q, k, v, table, lengths, metadata, out=out
+        )
+        == "request_query_layout"
+    )

@@ -22,7 +22,7 @@ never maps the complete embedding table.
 
 import functools
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -159,6 +159,46 @@ class CpuGpuSemaphore:
         )
 
 
+class _EarlyResultRelease:
+    """Mapped semaphores armed by one connector for one eager forward."""
+
+    def __init__(self, flags: Iterable[int]) -> None:
+        self.flags = set(flags)
+        self.released: set[int] = set()
+
+
+# The custom op only receives tensors. Address lookup keeps each connector's
+# release state separate when workers/engines share a process or host thread.
+_early_result_releases: dict[int, _EarlyResultRelease] = {}
+
+
+def begin_early_result_release(
+    active: bool, flags: Iterable[int] = ()
+) -> _EarlyResultRelease | None:
+    """Arm or disarm the mapped early release for the next forward."""
+    if not active:
+        return None
+    state = _EarlyResultRelease(flags)
+    if any(flag in _early_result_releases for flag in state.flags):
+        raise RuntimeError("PLE result already armed for an unfinished forward")
+    for flag in state.flags:
+        _early_result_releases[flag] = state
+    return state
+
+
+def finish_early_result_release(state: _EarlyResultRelease | None) -> set[int]:
+    """Disarm and return the flag addresses that the forward already reset."""
+    if state is None:
+        return set()
+    released = set(state.released)
+    for flag in state.flags:
+        if _early_result_releases.get(flag) is state:
+            del _early_result_releases[flag]
+    state.flags.clear()
+    state.released.clear()
+    return released
+
+
 # ---------------------------------------------------------------------------
 # Custom op: vllm::ple_offload_wait
 # ---------------------------------------------------------------------------
@@ -176,7 +216,7 @@ def _ple_offload_wait_impl(
     cpu_output_buffer: torch.Tensor | None = None,
     num_tokens: int = 0,
 ) -> None:
-    """Wait for the CPU result without releasing its output buffer."""
+    """Wait for the CPU result; release a mapped result only when armed."""
     stream = torch.cuda.current_stream()
     cuda_stream = cuda_driver.CUstream(stream.cuda_stream)
     dev_ptr = cuda_driver.CUdeviceptr(sem_flag_tensor.data_ptr())
@@ -196,17 +236,38 @@ def _ple_offload_wait_impl(
             <= min(cpu_output_buffer.shape[0], gpu_output_buffer.shape[0])
         ):
             raise ValueError("PLE copy exceeds result buffer capacity")
-        _cuda_check(
-            cuda_driver.cuMemcpyHtoDAsync(
-                cuda_driver.CUdeviceptr(gpu_output_buffer.data_ptr()),
-                cpu_output_buffer.data_ptr(),
-                num_tokens
-                * gpu_output_buffer.shape[1]
-                * gpu_output_buffer.element_size(),
-                cuda_stream,
-            ),
-            "cuMemcpyHtoDAsync(PLE consumer result)",
+        row_bytes = gpu_output_buffer.shape[1] * gpu_output_buffer.element_size()
+        from vllm import _prefill_custom_ops as prefill_ops
+
+        copy_start, copy_rows = prefill_ops.ple_prefill_slice_range(
+            hidden_states, num_tokens
         )
+        if copy_rows > 0:
+            byte_off = copy_start * row_bytes
+            _cuda_check(
+                cuda_driver.cuMemcpyHtoDAsync(
+                    cuda_driver.CUdeviceptr(gpu_output_buffer.data_ptr() + byte_off),
+                    cpu_output_buffer.data_ptr() + byte_off,
+                    copy_rows * row_bytes,
+                    cuda_stream,
+                ),
+                "cuMemcpyHtoDAsync(PLE consumer result)",
+            )
+        release_state = _early_result_releases.get(sem_flag_tensor.data_ptr())
+        if release_state is not None and not torch.cuda.is_current_stream_capturing():
+            # The consumer copy above is the only read of the mapped result.
+            # Releasing it in stream order lets the worker gather the next
+            # chunk while this forward still runs.
+            _cuda_check(
+                cuda_driver.cuStreamWriteValue32(
+                    cuda_stream,
+                    dev_ptr,
+                    CpuGpuSemaphore.RESET_VALUE,
+                    0,
+                ),
+                "cuStreamWriteValue32(early release)",
+            )
+            release_state.released.add(sem_flag_tensor.data_ptr())
 
 
 def _ple_offload_wait_fake(
@@ -238,6 +299,11 @@ class PleOffloadLayer(nn.Module, ABC):
     """
 
     _is_cpu_offloaded = False
+    # Whether the forward gathers this instance's own rows and merges the
+    # worker's rows into them. Decided once by the guarded constructor while the
+    # engine config is current; the forward runs outside it, where
+    # offload_keeps_local_tables() can no longer tell.
+    _keeps_local_tables = False
     _gpu_output_buffer: torch.Tensor
     _sem: CpuGpuSemaphore
 
@@ -253,15 +319,17 @@ class PleOffloadLayer(nn.Module, ABC):
         def guarded_init(
             self: "PleOffloadLayer", *args: object, **kwargs: object
         ) -> None:
+            keeps_local_tables = self.offload_keeps_local_tables()
             if (
                 ple_offload_enabled()
                 and not ple_policy().hybrid
-                and not self.offload_keeps_local_tables()
+                and not keeps_local_tables
                 and not is_offload_process()
             ):
                 nn.Module.__init__(self)
                 return
             original_init(self, *args, **kwargs)
+            self._keeps_local_tables = keeps_local_tables
 
         cls.__init__ = guarded_init  # type: ignore[method-assign, assignment]
 
@@ -376,7 +444,7 @@ class PleOffloadLayer(nn.Module, ABC):
                 return self.forward_impl(hidden_states, input_ids, *args, **kwargs)
             if pinned:
                 return self.wait_offloaded_output(hidden_states, input_ids.shape[0])
-            if self.offload_keeps_local_tables():
+            if self._keeps_local_tables:
                 # The layer gathers its resident rows itself and merges the
                 # worker's rows through wait_offloaded_output.
                 return self.forward_impl(hidden_states, input_ids, *args, **kwargs)

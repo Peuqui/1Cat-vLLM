@@ -36,6 +36,8 @@ def verify_bound(
     state_indices,
     slot_selectors,
     replay=None,
+    fused_norm=None,
+    fused_conv=None,
 ):
     """Native verification over ``requests`` sequences of at most
     ``state_indices.shape[1]`` tokens each; ``replay`` commits by replay."""
@@ -46,9 +48,10 @@ def verify_bound(
         *replay, per_request = replay
     else:
         per_request = state_indices.shape[1] if state_indices.dim() == 2 else 1
+    max_per_request = 8 if replay is not None else 16
     if not (
         requests >= 1
-        and per_request <= 8
+        and per_request <= max_per_request
         and tokens <= requests * per_request
         and mixed_qkv.dtype == torch.float16
         and mixed_qkv.stride(1) == 1
@@ -70,29 +73,97 @@ def verify_bound(
     rbuf = rn = rmap = ckt = cks = None
     if replay is not None:
         rbuf, rn, rmap, ckt, cks = replay
-    torch.ops._C.sm70_gdn_verify_out(
-        mixed_qkv,
-        a,
-        b,
-        A_log,
-        dt_bias,
-        state,
-        verify_out.view(-1, heads, 128),
-        query_start[: requests + 1],
-        state_indices,
-        None if replay is not None else slot_selectors,
-        contract.local_k_heads,
-        heads,
-        contract.head_k_dim**-0.5,
-        1,
-        rbuf,
-        rn,
-        None,
-        per_request if requests > 1 or replay is not None else tokens,
-        rmap,
-        ckt,
-        cks,
-    )
+    if (
+        fused_conv is not None
+        and fused_norm is not None
+        and replay is not None
+        and hasattr(torch.ops._C, "sm70_gdn_verify_conv_gated_norm_out")
+    ):
+        z, norm_w, norm_eps = fused_norm
+        conv_state, conv_w, conv_acc = fused_conv
+        torch.ops._C.sm70_gdn_verify_conv_gated_norm_out(
+            mixed_qkv,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            state,
+            verify_out.view(-1, heads, 128),
+            query_start[: requests + 1],
+            state_indices,
+            None,
+            contract.local_k_heads,
+            heads,
+            contract.head_k_dim**-0.5,
+            1,
+            rbuf,
+            rn,
+            None,
+            per_request if requests > 1 else tokens,
+            rmap,
+            ckt,
+            cks,
+            z,
+            norm_w,
+            float(norm_eps),
+            conv_state,
+            conv_w,
+            conv_acc,
+        )
+    elif fused_norm is not None and hasattr(
+        torch.ops._C, "sm70_gdn_verify_gated_norm_out"
+    ):
+        z, norm_w, norm_eps = fused_norm
+        torch.ops._C.sm70_gdn_verify_gated_norm_out(
+            mixed_qkv,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            state,
+            verify_out.view(-1, heads, 128),
+            query_start[: requests + 1],
+            state_indices,
+            None if replay is not None else slot_selectors,
+            contract.local_k_heads,
+            heads,
+            contract.head_k_dim**-0.5,
+            1,
+            rbuf,
+            rn,
+            None,
+            per_request if requests > 1 else tokens,
+            rmap,
+            ckt,
+            cks,
+            z,
+            norm_w,
+            float(norm_eps),
+        )
+    else:
+        torch.ops._C.sm70_gdn_verify_out(
+            mixed_qkv,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            state,
+            verify_out.view(-1, heads, 128),
+            query_start[: requests + 1],
+            state_indices,
+            None if replay is not None else slot_selectors,
+            contract.local_k_heads,
+            heads,
+            contract.head_k_dim**-0.5,
+            1,
+            rbuf,
+            rn,
+            None,
+            per_request if requests > 1 else tokens,
+            rmap,
+            ckt,
+            cks,
+        )
     return verify_out, state
 
 
@@ -107,6 +178,8 @@ def commit_replayed(
     replay_counts,
     replay_map,
     stride,
+    ckpt_token=None,
+    ckpt_slot=None,
 ):
     """Commit the previous verification of rows that verify no drafts this
     step: replay their accepted tokens into the committed state (T = 0)."""
@@ -135,6 +208,6 @@ def commit_replayed(
         None,
         stride,
         replay_map,
-        None,
-        None,
+        ckpt_token,
+        ckpt_slot,
     )

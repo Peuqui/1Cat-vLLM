@@ -54,7 +54,7 @@ class GGUFModelLoader(BaseModelLoader):
     def __init__(self, load_config: LoadConfig):
         super().__init__(load_config)
         extra = load_config.model_loader_extra_config or {}
-        if set(extra) - {"multimodal_safetensors"}:
+        if set(extra) - {"multimodal_safetensors", "engram_path"}:
             raise ValueError(
                 f"Model loader extra config is not supported for "
                 f"load format {load_config.load_format}"
@@ -149,6 +149,10 @@ class GGUFModelLoader(BaseModelLoader):
             local = self._prepare_weights(model_config)
             self._native_adapter = adapter
             self._native_tensors = gguf_tensor_index(gguf_shard_paths(local))
+            if hasattr(adapter, "expand_shared_inputs"):
+                self._native_tensors = adapter.expand_shared_inputs(
+                    self._native_tensors
+                )
             return adapter.build_name_map(self._native_tensors)
         # Get text config to handle both nested (multimodal) and flat
         # (text-only) config structures. For multimodal models like
@@ -387,6 +391,13 @@ class GGUFModelLoader(BaseModelLoader):
         model_name_or_path: str,
         gguf_to_hf_name_map: dict[str, str],
     ) -> dict[str, str]:
+        if (tensors := getattr(self, "_native_tensors", None)) is not None:
+            from vllm.transformers_utils.gguf_tensor_reader import quant_type_name
+
+            return {
+                name: quant_type_name(tensors[raw].tensor_type)
+                for raw, name in gguf_to_hf_name_map.items()
+            }
         gguf_files = self._get_all_gguf_files(model_name_or_path)
         weight_type_map = {}
         for f in gguf_files:
@@ -492,6 +503,36 @@ class GGUFModelLoader(BaseModelLoader):
     def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
         model.load_weights(self.get_all_weights(model_config, model))
 
+    def _stage_weights_map(self, adapter, model, name_map):
+        """Keep only this pipeline stage's tensors, before any payload is read.
+
+        Other stages' layers are ``PPMissingLayer`` placeholders. An adapter
+        may also drop stage-owned globals (``keep_on_stage``); V4.1 keeps its
+        Engram hash tensors on the first stage only.
+        """
+        from vllm.distributed import get_pp_group
+        from vllm.model_executor.models.utils import is_pp_missing_parameter
+
+        pp = get_pp_group()
+        if pp.world_size == 1:
+            return name_map
+        keep = getattr(adapter, "keep_on_stage", None)
+        result = {
+            raw: name
+            for raw, name in name_map.items()
+            if not is_pp_missing_parameter(name, model)
+            and (keep is None or keep(raw, pp.is_first_rank, pp.is_last_rank))
+        }
+        logger.info(
+            "PP stage %d/%d loads %d of %d GGUF tensors",
+            pp.rank_in_group,
+            pp.world_size,
+            len(result),
+            len(name_map),
+        )
+        self._gguf_prepared_weights_map = result
+        return result
+
     @staticmethod
     def _start_load_sampler():
         """Diagnostic (VLLM_GGUF_LOAD_PROFILE=1): sample the loading thread's
@@ -533,6 +574,10 @@ class GGUFModelLoader(BaseModelLoader):
     def load_model(
         self, vllm_config: VllmConfig, model_config: ModelConfig, prefix: str = ""
     ) -> nn.Module:
+        if (self.load_config.model_loader_extra_config or {}).get(
+            "engram_path"
+        ) and model_config.hf_text_config.model_type != "deepseek_v41_text":
+            raise ValueError("engram_path is supported only by the V4.1 loader")
         device_config = vllm_config.device_config
         self._gguf_tp_size = vllm_config.parallel_config.tensor_parallel_size
         local_model_path = self._prepare_weights(model_config)
@@ -652,6 +697,10 @@ class GGUFModelLoader(BaseModelLoader):
             model._gguf_model_path = local_model_path
             weight_model = native_gguf_language_model(model, adapter)
             weight_model._gguf_model_path = local_model_path
+            if adapter is not None:
+                gguf_weights_map = self._stage_weights_map(
+                    adapter, weight_model, gguf_weights_map
+                )
             if (
                 adapter is not None
                 and quant_config.native_expert_storage

@@ -7,9 +7,28 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from vllm.config import CompilationConfig, CUDAGraphMode
+from vllm.config import AttentionConfig, CompilationConfig, CUDAGraphMode, KernelConfig
 from vllm.platforms.interface import DeviceCapability
-from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
+from vllm.v1.worker.gpu.cudagraph_utils import (
+    BatchExecutionDescriptor,
+    CudaGraphManager,
+)
+
+
+def test_exact_prefill_rows_preserve_decode_and_exact_graph_hits():
+    manager = object.__new__(CudaGraphManager)
+    manager._graphs_captured = True
+    piecewise = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 48, None)
+    decode = BatchExecutionDescriptor(CUDAGraphMode.FULL, 48, 6, 8)
+    manager._candidates = [[decode, piecewise] for _ in range(49)]
+    assert manager.dispatch(1, 36, None) is piecewise
+    manager.requires_exact_prefill_rows = True
+    for reqs, rows in ((1, 36), (3, 47)):
+        assert manager.dispatch(reqs, rows, None) == BatchExecutionDescriptor(
+            CUDAGraphMode.NONE, rows, reqs
+        )
+    assert manager.dispatch(3, 48, None) is piecewise
+    assert manager.dispatch(5, 40, 8) is decode
 
 
 def _make_config(max_num_seqs: int, verifier_sizes: list[int]):
@@ -17,17 +36,22 @@ def _make_config(max_num_seqs: int, verifier_sizes: list[int]):
         method="mtp",
         num_speculative_state_tokens=lambda: 4,
     )
+    compilation_config = CompilationConfig(
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        cudagraph_capture_sizes=verifier_sizes.copy(),
+        max_cudagraph_capture_size=max(verifier_sizes),
+    )
+    # The split switch is part of the engine's graph policy, not the environment.
+    compilation_config.runtime.split_draft_graphs = True
     return SimpleNamespace(
         scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=4,
             data_parallel_size=1,
         ),
-        compilation_config=CompilationConfig(
-            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
-            cudagraph_capture_sizes=verifier_sizes.copy(),
-            max_cudagraph_capture_size=max(verifier_sizes),
-        ),
+        compilation_config=compilation_config,
+        attention_config=AttentionConfig(),
+        kernel_config=KernelConfig(),
         speculative_config=speculative_config,
     )
 
@@ -48,7 +72,6 @@ def test_split_managers_keep_exact_full_graph_shapes(
     verifier_sizes: list[int],
     capability: tuple[int, int],
 ):
-    monkeypatch.setenv("VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS", "1")
     monkeypatch.setattr(
         "vllm.v1.worker.gpu.cudagraph_utils.current_platform.is_cuda",
         lambda: True,
@@ -125,6 +148,8 @@ def test_dflash_lookup_captures_b1_q8_and_q16(monkeypatch) -> None:
             cudagraph_capture_sizes=[16],
             max_cudagraph_capture_size=16,
         ),
+        attention_config=AttentionConfig(),
+        kernel_config=KernelConfig(),
         speculative_config=SimpleNamespace(
             method="dflash",
             ngram_assist=True,

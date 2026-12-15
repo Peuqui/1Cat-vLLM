@@ -949,8 +949,9 @@ class precompiled_wheel_utils:
                     r"flash_qla/ops/gated_delta_rule/chunk/sm70/[^/]+\.so"
                 )
                 sm70_ext_regex = re.compile(
-                    r"vllm/_sm70_(?:sampler|exact_reduce|sparse_attention|qsa_device)_C"
-                    r"(?:\.[^/]+)?\.so$"
+                    r"vllm/(?:_sm70_(?:sampler|exact_reduce|sparse_attention|qsa_device"
+                    r"|qsa_indexer|router|flashnext_prefill|27b_prefill)_C"
+                    r"|_gguf_expert_cache_C)(?:\.[^/]+)?\.so$"
                 )
                 h3_ext_regex = re.compile(
                     r"vllm/_h3_(?:w8a16|flashinfer|flashattn)_C(?:\.[^/]+)?\.so$"
@@ -1191,8 +1192,15 @@ def _cuda_arch_contains(major: int, minor: int = 0) -> bool:
 
 
 def _volta_cuda_arch_list() -> str:
-    """Keep the requested Volta targets, including explicit PTX, for bundles."""
-    aliases = {"70": "7.0", "7.0": "7.0", "72": "7.2", "7.2": "7.2"}
+    """Keep the requested targets Flash-V100 supports, including explicit PTX."""
+    aliases = {
+        "70": "7.0",
+        "7.0": "7.0",
+        "72": "7.2",
+        "7.2": "7.2",
+        "75": "7.5",
+        "7.5": "7.5",
+    }
     arches = []
     for raw in re.split(r"[;,\s]+", os.environ.get("TORCH_CUDA_ARCH_LIST", "")):
         lowered = raw.strip().lower()
@@ -1366,6 +1374,16 @@ if _is_cuda():
         ext_modules.append(
             CMakeExtension(name="vllm._sm70_sparse_attention_C", py_limited_api=False)
         )
+        # Qwen3.8-Flash-Next prefill kernels (CMake target of the same name);
+        # vllm/_sm70_flashnext_prefill_ops.py falls back silently without it.
+        ext_modules.append(
+            CMakeExtension(name="vllm._sm70_flashnext_prefill_C", py_limited_api=False)
+        )
+        # Qwen3.8-27B SM70 prefill kernels (CMake target of the same name);
+        # vllm/_sm70_27b_prefill_ops.py falls back silently without it.
+        ext_modules.append(
+            CMakeExtension(name="vllm._sm70_27b_prefill_C", py_limited_api=False)
+        )
     build_sm70_fa2 = (
         _cuda_arch_contains(7, 0) or _cuda_arch_contains(7, 2)
     ) and not _cuda_arch_at_least(8, 0)
@@ -1453,6 +1471,7 @@ package_data = {
         "entrypoints/serve/instrumentator/static/*.js",
         "entrypoints/serve/instrumentator/static/*.css",
         "distributed/kv_transfer/kv_connector/v1/hf3fs/utils/*.cpp",
+        "distributed/device_communicators/topology_all_reduce/*.cpp",
         # DeepGEMM JIT include headers (vendored via cmake)
         "third_party/deep_gemm/include/**/*.cuh",
         "third_party/deep_gemm/include/**/*.h",

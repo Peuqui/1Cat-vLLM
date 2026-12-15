@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """SM70 FP8 MoE method backed by TurboMind batched GEMM kernels."""
 
+import os
 from dataclasses import replace
 
 import torch
 from torch.nn import Parameter
 
+import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config.sm70_moe import Sm70MoEFormatConfig, capture_sm70_moe_config
 from vllm.logger import init_logger
@@ -233,6 +235,68 @@ class Fp8SM70MoEMethod(Sm70MoEMethodBase):
             )
 
         num_experts = int(w13.shape[0])
+        w13_n = int(w13.shape[1])
+        w13_k = int(w13.shape[2])
+        w2_n = int(w2.shape[1])
+        w2_k = int(w2.shape[2])
+        if (
+            self.block_quant
+            and os.environ.get("VLLM_SM70_FP8_SKINNY_MOE", "1") != "0"
+            and not envs.VLLM_BATCH_INVARIANT
+            and getattr(layer, "expert_map", None) is None
+            and not getattr(layer, "apply_router_weight_on_input", False)
+            and w13_n == 2 * w2_k
+            and w2_n == w13_k
+            and w2_k % 128 == 0
+            and w13_k % 128 == 0
+            and tuple(w13_scale.shape) == (num_experts, w13_n // 128, w13_k // 128)
+            and tuple(w2_scale.shape) == (num_experts, w2_n // 128, w2_k // 128)
+            and hasattr(torch.ops._C, "fp8_moe_qpn8_prepack_sm70")
+            and hasattr(torch.ops._C, "skinny_moe_qpn_prefill_sm70")
+            and bool(torch.isfinite(w13_scale).all())
+            and bool(torch.isfinite(w2_scale).all())
+            and float(w13_scale.abs().max().item()) * 256.0 < 65504.0
+            and float(w2_scale.abs().max().item()) * 256.0 < 65504.0
+        ):
+            w13_qpn8 = torch.ops._C.fp8_moe_qpn8_prepack_sm70(
+                w13.contiguous().view(torch.uint8)
+            )
+            w2_qpn8 = torch.ops._C.fp8_moe_qpn8_prepack_sm70(
+                w2.contiguous().view(torch.uint8)
+            )
+            layer.w13_qpn8_codes = Parameter(w13_qpn8, requires_grad=False)
+            layer.w2_qpn8_codes = Parameter(w2_qpn8, requires_grad=False)
+            layer.w13_qpn8_scales_h = Parameter(
+                (w13_scale * 256.0).clamp(-65504.0, 65504.0).half().contiguous(),
+                requires_grad=False,
+            )
+            layer.w2_qpn8_scales_h = Parameter(
+                (w2_scale * 256.0).clamp(-65504.0, 65504.0).half().contiguous(),
+                requires_grad=False,
+            )
+            layer.w13_qpn8_dummy_g = Parameter(
+                torch.ones((num_experts,), dtype=torch.float32, device=w13.device),
+                requires_grad=False,
+            )
+            layer.w2_qpn8_dummy_g = Parameter(
+                torch.ones((num_experts,), dtype=torch.float32, device=w2.device),
+                requires_grad=False,
+            )
+            layer.sm70_num_experts = num_experts
+            layer.sm70_hidden_logical_size = w2_n
+            layer.sm70_intermediate_size = w2_k
+            layer._sm70_fp8_skinny_ready = True
+            del layer.w13_weight, layer.w2_weight
+            del layer.w13_weight_scale_inv, layer.w2_weight_scale_inv
+            logger.info_once(
+                "SM70 FP8 Skinny QPN8 MoE path enabled "
+                "(%d experts, inter=%d, hidden=%d).",
+                num_experts,
+                w2_k,
+                w2_n,
+            )
+            return
+
         (
             (w13_tm_weights, w13_tm_scales, w13_meta),
             (w2_tm_weights, w2_tm_scales, w2_meta),
@@ -518,6 +582,269 @@ class Fp8SM70MoEMethod(Sm70MoEMethodBase):
             )
         return output
 
+    def _run_fp8_skinny_chunks(
+        self,
+        output: torch.Tensor,
+        x_c: torch.Tensor,
+        ti_c: torch.Tensor,
+        tw_c: torch.Tensor,
+        layer: RoutedExperts,
+        *,
+        padded_rows: int | None = None,
+        shared_out: torch.Tensor | None = None,
+        shared_gate_logits: torch.Tensor | None = None,
+        scale_0125: bool = False,
+    ) -> None:
+        from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
+            _SKINNY_PREFILL_MAX_CHUNK,
+            _get_skinny_prefill_ws,
+        )
+
+        num_tokens = int(x_c.shape[0])
+        hidden_dim = int(x_c.shape[1])
+        top_k = int(ti_c.shape[1])
+        num_experts = int(layer.sm70_num_experts)
+        inter_dim = int(layer.sm70_intermediate_size)
+        chunk_max = _SKINNY_PREFILL_MAX_CHUNK
+        final_rows = padded_rows if padded_rows is not None else num_tokens
+
+        for start in range(0, num_tokens, chunk_max):
+            end = min(start + chunk_max, num_tokens)
+            out_end = final_rows if end == num_tokens else end
+            m = end - start
+            s = m * top_k
+            ws = _get_skinny_prefill_ws(
+                x_c.device, m, s, num_experts, inter_dim, hidden_dim
+            )
+            torch.ops._C.skinny_moe_qpn_prefill_sm70(
+                output[start:out_end],
+                x_c[start:end],
+                ti_c[start:end],
+                tw_c[start:end],
+                layer.w13_qpn8_codes,
+                layer.w13_qpn8_scales_h,
+                layer.w13_qpn8_dummy_g,
+                layer.w2_qpn8_codes,
+                layer.w2_qpn8_scales_h,
+                layer.w2_qpn8_dummy_g,
+                ws["counts"],
+                ws["offsets"],
+                ws["cursors"],
+                ws["sorted_tok"],
+                ws["sorted_wt"],
+                ws["tile_exp"],
+                ws["tile_start"],
+                ws["tile_count"],
+                ws["num_tiles"],
+                ws["act_flat"][: s * inter_dim].view(s, inter_dim),
+                ws["accum_f32"],
+                2,
+                shared_out[start:end] if shared_out is not None else None,
+                (
+                    shared_gate_logits[start:end]
+                    if shared_gate_logits is not None
+                    else None
+                ),
+                scale_0125,
+            )
+
+    def _apply_fp8_skinny(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared_experts: SharedExperts | None = None,
+    ) -> torch.Tensor:
+        from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
+            _SKINNY_PREFILL_MIN_M,
+        )
+
+        num_tokens = int(x.shape[0])
+        hidden_dim = int(x.shape[1])
+
+        pending_gl: torch.Tensor | None = None
+        pending_sh: torch.Tensor | None = None
+        pending_shared_mlp = None
+        pending_gl_consumed = False
+        if shared_experts is not None and num_tokens >= _SKINNY_PREFILL_MIN_M:
+            pending_shared_mlp = getattr(shared_experts, "_layer", None)
+            if bool(getattr(pending_shared_mlp, "_fn_defer_gate_to_moe", False)):
+                from vllm._sm70_flashnext_prefill_ops import (
+                    pop_pending_shared_gate_logits,
+                )
+
+                down_proj = getattr(pending_shared_mlp, "down_proj", None)
+                down_w = getattr(down_proj, "weight", None)
+                if isinstance(down_w, torch.Tensor):
+                    pending_gl = pop_pending_shared_gate_logits(
+                        x.device.index or 0, int(down_w.data_ptr())
+                    )
+                    sh_out = getattr(shared_experts, "_output", None)
+                    sh_idx = getattr(shared_experts, "_output_idx", 0)
+                    if isinstance(sh_out, (list, tuple)) and sh_idx < len(sh_out):
+                        pending_sh = sh_out[sh_idx]
+
+        def _flush_pending_shared_gate() -> None:
+            nonlocal pending_gl_consumed
+            if (
+                not pending_gl_consumed
+                and pending_gl is not None
+                and isinstance(pending_sh, torch.Tensor)
+                and pending_gl.shape[0] == pending_sh.shape[0]
+            ):
+                torch.ops.vllm_sm70_fn_prefill.shared_gate_mul_inplace(
+                    pending_sh, pending_gl
+                )
+                pending_gl_consumed = True
+
+        if num_tokens == 0:
+            _flush_pending_shared_gate()
+            return x.new_empty((0, hidden_dim))
+
+        x_c = x.contiguous()
+        tw_c = topk_weights.float().contiguous()
+        ti_c = topk_ids.contiguous()
+
+        if (
+            shared_experts is not None
+            and num_tokens >= _SKINNY_PREFILL_MIN_M
+            and x_c.dtype == torch.float16
+            and not torch.cuda.is_current_stream_capturing()
+            and not torch.compiler.is_compiling()
+        ):
+            runner = getattr(layer, "runner", None)
+            sh_out = getattr(shared_experts, "_output", None)
+            sh_idx = getattr(shared_experts, "_output_idx", 0)
+            sh = (
+                sh_out[sh_idx]
+                if isinstance(sh_out, (list, tuple)) and sh_idx < len(sh_out)
+                else None
+            )
+            shared_mlp = pending_shared_mlp or getattr(shared_experts, "_layer", None)
+            if pending_gl is None and shared_mlp is not None:
+                from vllm._sm70_flashnext_prefill_ops import (
+                    pop_pending_shared_gate_logits,
+                )
+
+                down_proj = getattr(shared_mlp, "down_proj", None)
+                down_w = getattr(down_proj, "weight", None)
+                if isinstance(down_w, torch.Tensor):
+                    pending_gl = pop_pending_shared_gate_logits(
+                        x_c.device.index or 0, int(down_w.data_ptr())
+                    )
+                    pending_sh = sh
+
+            shared_ok = (
+                runner is not None
+                and getattr(runner, "routed_scaling_factor", 1.0) == 1.0
+                and not getattr(runner, "_fused_output_is_reduced", False)
+                and getattr(runner, "routed_output_transform", None) is None
+                and isinstance(sh, torch.Tensor)
+                and sh.shape == (num_tokens, hidden_dim)
+                and sh.dtype == torch.float16
+                and sh.device == x_c.device
+                and sh.is_contiguous()
+                and (
+                    pending_gl is None
+                    or (
+                        pending_gl.dtype == torch.float16
+                        and pending_gl.is_contiguous()
+                        and pending_gl.numel() >= num_tokens
+                    )
+                )
+            )
+            if shared_ok:
+                assert runner is not None and isinstance(sh, torch.Tensor)
+                # Case A: TP4 HC sequence-parallel direct-to-RS-IPC fused shared+routed
+                if num_tokens >= 320 and getattr(
+                    layer, "_hc_prefill_peer_consumer", False
+                ):
+                    from vllm._sm70_flashnext_prefill_ops import (
+                        has_sm70_flashnext_prefill_ops,
+                    )
+                    from vllm.models.qwen4_exp.nvidia.sm70_hcx import (
+                        hc_prefill_sequence_parallel_active,
+                    )
+                    from vllm.runtime_resources import current_runtime_resources
+
+                    resources = current_runtime_resources()
+                    owner = (
+                        resources.get("hc_prefill_peer")
+                        if resources is not None
+                        else None
+                    )
+                    if (
+                        has_sm70_flashnext_prefill_ops()
+                        and hc_prefill_sequence_parallel_active()
+                        and owner is not None
+                        and getattr(owner, "p2p_enabled", False)
+                    ):
+                        padded_rows = ((num_tokens + 3) // 4) * 4
+                        ipc_view = owner.get_next_rs_view(padded_rows)
+                        if ipc_view is not None:
+                            if shared_mlp is not None:
+                                shared_mlp._fn_defer_gate_to_moe = True
+                            self._run_fp8_skinny_chunks(
+                                ipc_view,
+                                x_c,
+                                ti_c,
+                                tw_c,
+                                layer,
+                                padded_rows=padded_rows,
+                                shared_out=sh,
+                                shared_gate_logits=pending_gl,
+                                scale_0125=True,
+                            )
+                            pending_gl_consumed = True
+                            out = ipc_view[:num_tokens]
+                            owner.mark_rs_prestaged(
+                                int(out.data_ptr()),
+                                int(sh.data_ptr()),
+                                True,
+                                int(ipc_view.data_ptr()),
+                                False,
+                            )
+                            logger.info_once(
+                                "SM70 skinny FP8 prefill MoE direct-to-RS-IPC "
+                                "(fused shared*sigmoid(gate)+routed*0.125f) enabled."
+                            )
+                            return out
+
+                # Case B: TP1/TP2 fused shared*sigmoid(gate)+routed in epilogue
+                if getattr(runner, "output_transform", None) is None and not getattr(
+                    runner, "_sm70_compiled_graph_keeps_shared_add", False
+                ):
+                    from vllm._sm70_flashnext_prefill_ops import (
+                        has_sm70_flashnext_prefill_ops,
+                    )
+
+                    if shared_mlp is not None and has_sm70_flashnext_prefill_ops():
+                        shared_mlp._fn_defer_gate_to_moe = True
+                    out = x_c.new_empty((num_tokens, hidden_dim))
+                    self._run_fp8_skinny_chunks(
+                        out,
+                        x_c,
+                        ti_c,
+                        tw_c,
+                        layer,
+                        shared_out=sh,
+                        shared_gate_logits=pending_gl,
+                        scale_0125=False,
+                    )
+                    pending_gl_consumed = True
+                    runner._sm70_shared_fused_in_routed_ptr = int(out.data_ptr())
+                    logger.info_once(
+                        "SM70 skinny FP8 prefill MoE fused "
+                        "shared*sigmoid(gate)+routed enabled."
+                    )
+                    return out
+
+        _flush_pending_shared_gate()
+        output = x_c.new_empty((num_tokens, hidden_dim))
+        self._run_fp8_skinny_chunks(output, x_c, ti_c, tw_c, layer)
+        return output
+
     def apply(
         self,
         layer: RoutedExperts,
@@ -527,10 +854,15 @@ class Fp8SM70MoEMethod(Sm70MoEMethodBase):
         shared_experts: SharedExperts | None,
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor:
-        del shared_experts, shared_experts_input
+        del shared_experts_input
         if layer.apply_router_weight_on_input:
             raise NotImplementedError(
                 "SM70 FP8 MoE does not support apply_router_weight_on_input yet."
+            )
+
+        if getattr(layer, "_sm70_fp8_skinny_ready", False):
+            return self._apply_fp8_skinny(
+                layer, x, topk_weights, topk_ids, shared_experts
             )
 
         num_tokens = x.shape[0]

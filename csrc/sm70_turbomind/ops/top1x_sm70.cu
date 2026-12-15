@@ -14,7 +14,7 @@
 #include <c10/cuda/CUDAException.h>
 
 namespace {
-constexpr int kRanks = 4, kRows = 32;
+constexpr int kRanks = 4, kRows = 64;
 
 __device__ __forceinline__ void st4(uint4* p, uint4 v) {
   asm volatile("st.volatile.global.v4.u32 [%0], {%1,%2,%3,%4};" ::"l"(p),
@@ -30,8 +30,10 @@ __device__ __forceinline__ uint4 ld4(const uint4* p) {
 }
 __device__ __forceinline__ bool better(float v, unsigned id, float bv,
                                        unsigned bid) {
-  if (v != v) return false;
-  if (bv != bv) return true;
+  const bool v_nan = (v != v);
+  const bool bv_nan = (bv != bv);
+  if (v_nan != bv_nan) return !v_nan;
+  if (v_nan) return id < bid;
   return v > bv || (v == bv && id < bid);
 }
 
@@ -43,7 +45,7 @@ struct Top1Args {
   int rank, M;
 };
 
-__global__ __launch_bounds__(32) void top1x_kernel(Top1Args a) {
+__global__ __launch_bounds__(64) void top1x_kernel(Top1Args a) {
   const int row = threadIdx.x;
   const unsigned tag = *reinterpret_cast<volatile unsigned*>(a.seq) + 1u;
   const unsigned par = tag & 1u;
@@ -58,19 +60,22 @@ __global__ __launch_bounds__(32) void top1x_kernel(Top1Args a) {
     const int partner = a.rank ^ (1 << hop);
     const int slot = (par * 2 + hop) * kRows + row;
     if (row < a.M) {
-      st4(a.buf[partner] + slot, make_uint4(__float_as_uint(v), id, tag, tag));
+      // Interleave tag in BOTH 64-bit halves ({v, tag, id, tag}) so a torn
+      // 16B P2P write across NVLink/PCIe can never pass the tag check with
+      // stale payload from the previous epoch.
+      st4(a.buf[partner] + slot, make_uint4(__float_as_uint(v), tag, id, tag));
       uint4 w;
       const long long t0 = clock64();
       do {
         w = ld4(a.buf[a.rank] + slot);
         if (clock64() - t0 > 4000000000LL) __trap();
-      } while (w.z != tag || w.w != tag);
+      } while (w.y != tag || w.w != tag);
       const float ov = __uint_as_float(w.x);
-      if (better(ov, w.y, v, id)) v = ov, id = w.y;
+      if (better(ov, w.z, v, id)) v = ov, id = w.z;
     }
   }
   if (row < a.M) a.out[row] = static_cast<int64_t>(id);
-  __syncwarp();
+  __syncthreads();
   if (row == 0) *reinterpret_cast<volatile unsigned*>(a.seq) = tag;
 }
 }  // namespace
@@ -93,7 +98,7 @@ void sm70_top1x_out(torch::Tensor out, torch::Tensor pairs,
   a.seq = reinterpret_cast<unsigned*>(seq.data_ptr<int>());
   a.rank = static_cast<int>(rank);
   a.M = static_cast<int>(pairs.size(0));
-  TORCH_CHECK(a.M >= 1 && a.M <= kRows, "top1x supports 1..32 rows");
-  top1x_kernel<<<1, 32, 0, at::cuda::getCurrentCUDAStream()>>>(a);
+  TORCH_CHECK(a.M >= 1 && a.M <= kRows, "top1x supports 1..64 rows");
+  top1x_kernel<<<1, 64, 0, at::cuda::getCurrentCUDAStream()>>>(a);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

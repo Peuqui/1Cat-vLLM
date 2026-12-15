@@ -4,8 +4,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, replace
+from typing import Any, NamedTuple
 
 import torch
 
@@ -18,12 +18,16 @@ from vllm.v1.attention.backends.triton_attn import (
 )
 from vllm.v1.attention.kv_codecs import (
     FP8_E5M2,
+    INT8_PER_TOKEN_HEAD,
     KVCodec,
     resolve_kv_codec,
 )
+from vllm.v1.attention.ops.sm70_e4m3_decode import wrap_e4m3_decode_attention
 from vllm.v1.attention.ops.sm70_grouped import (
     grouped_e4m3_fp32_allowed,
+    grouped_e4m3_fp32_groups_allowed,
     grouped_fp16_fp32_reason,
+    try_eager_grouped_fp32,
 )
 
 logger = init_logger("vllm.v1.attention.backends.flash_attn_v100")
@@ -88,10 +92,57 @@ class GroupedAdmission:
     _flash_v100_window_size: Any
 
 
+class KvHeadView(NamedTuple):
+    """One KV head and the query heads that read it."""
+
+    query: torch.Tensor
+    key: torch.Tensor
+    value: torch.Tensor
+    out: torch.Tensor
+    query_heads: slice
+
+
+def per_kv_head_views(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    out: torch.Tensor,
+) -> list[KvHeadView]:
+    """Split a verifier batch for the grouped kernel, one call per KV head.
+
+    The grouped kernel reads the context once for all query rows, but takes
+    exactly one KV head at a time. With several KV heads per rank (tensor
+    parallelism below the head count) each one gets its own call. The caller
+    writes `out` of a split batch back through `query_heads`.
+    """
+    num_kv_heads = key_cache.shape[2]
+    if num_kv_heads == 1:
+        return [KvHeadView(query, key_cache, value_cache, out, slice(None))]
+    heads_per_kv = query.shape[1] // num_kv_heads
+    views = []
+    for head in range(num_kv_heads):
+        query_heads = slice(head * heads_per_kv, (head + 1) * heads_per_kv)
+        head_query = query[:, query_heads].contiguous()
+        views.append(
+            KvHeadView(
+                head_query,
+                key_cache[:, :, head : head + 1],
+                value_cache[:, :, head : head + 1],
+                torch.empty_like(head_query),
+                query_heads,
+            )
+        )
+    return views
+
+
 class VerificationExecutor:
     def __init__(self, config: VerificationConfig, ops: VerificationOps):
         self.config = config
-        self.ops = ops
+        self.ops = replace(
+            ops,
+            xqa=wrap_e4m3_decode_attention(ops.xqa),
+            decode=wrap_e4m3_decode_attention(ops.decode),
+        )
         self.grouped_admission = GroupedAdmission(
             config.kv_cache_dtype,
             getattr(config.policy, "use_smallq_decode_xqa", False),
@@ -329,6 +380,86 @@ class VerificationExecutor:
             is None
         )
 
+    def dispatch_fp16_grouped(
+        self,
+        fp16_grouped,
+        query: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        seq_lens: torch.Tensor,
+        attn_metadata: TritonAttentionMetadata,
+        *,
+        out: torch.Tensor,
+        partition_size_hint: int | None,
+    ) -> bool:
+        if getattr(fp16_grouped, "multi_kv_heads", False):
+            if (
+                grouped_fp16_fp32_reason(
+                    self.grouped_admission,
+                    query,
+                    key_cache,
+                    value_cache,
+                    block_table,
+                    seq_lens,
+                    attn_metadata,
+                    out=out,
+                    partition_size_hint=partition_size_hint,
+                )
+                is not None
+            ):
+                return False
+            fp16_grouped(
+                query,
+                key_cache,
+                value_cache,
+                attn_metadata.block_table,
+                seq_lens,
+                out=out,
+                softmax_scale=self.config.scale,
+            )
+        else:
+            kv_heads = per_kv_head_views(query, key_cache, value_cache, out)
+            if (
+                not kv_heads
+                or grouped_fp16_fp32_reason(
+                    self.grouped_admission,
+                    kv_heads[0].query,
+                    kv_heads[0].key,
+                    kv_heads[0].value,
+                    block_table,
+                    seq_lens,
+                    attn_metadata,
+                    out=kv_heads[0].out,
+                    partition_size_hint=partition_size_hint,
+                )
+                is not None
+            ):
+                return False
+            for head in kv_heads:
+                fp16_grouped(
+                    head.query,
+                    head.key,
+                    head.value,
+                    attn_metadata.block_table,
+                    seq_lens,
+                    out=head.out,
+                    softmax_scale=self.config.scale,
+                )
+                if head.out is not out:
+                    out[:, head.query_heads].copy_(head.out)
+        logger.info_once(
+            "FLASH_ATTN_V100 FP16 KV grouped verifier active "
+            "(FP32 probability/PV/numerator/max/sum, page=%d, KV heads=%d).",
+            key_cache.shape[1],
+            key_cache.shape[2],
+            scope="process",
+        )
+        _routing.record_route(
+            _routing.ROUTE_SPECS["prefill_smallq_fp16_grouped_fp32"].name
+        )
+        return True
+
     def call_smallq_decode_paged(
         self,
         layer: torch.nn.Module,
@@ -345,39 +476,17 @@ class VerificationExecutor:
         partition_size_hint: int | None,
     ) -> None:
         fp16_grouped = self.ops.fp16_grouped
-        if (
-            fp16_grouped is not None
-            and grouped_fp16_fp32_reason(
-                self.grouped_admission,
-                query,
-                key_cache,
-                value_cache,
-                block_table,
-                seq_lens,
-                attn_metadata,
-                out=out,
-                partition_size_hint=partition_size_hint,
-            )
-            is None
+        if fp16_grouped is not None and self.dispatch_fp16_grouped(
+            fp16_grouped,
+            query,
+            key_cache,
+            value_cache,
+            block_table,
+            seq_lens,
+            attn_metadata,
+            out=out,
+            partition_size_hint=partition_size_hint,
         ):
-            fp16_grouped(
-                query,
-                key_cache,
-                value_cache,
-                attn_metadata.block_table,
-                seq_lens,
-                out=out,
-                softmax_scale=self.config.scale,
-            )
-            logger.info_once(
-                "FLASH_ATTN_V100 FP16 KV grouped verifier active "
-                "(FP32 probability/PV/numerator/max/sum, page=%d).",
-                key_cache.shape[1],
-                scope="process",
-            )
-            _routing.record_route(
-                _routing.ROUTE_SPECS["prefill_smallq_fp16_grouped_fp32"].name
-            )
             return
         grouped_op = self.ops.e4m3_grouped
         if grouped_op is not None and grouped_e4m3_fp32_allowed(
@@ -411,6 +520,96 @@ class VerificationExecutor:
                 key_cache.shape[1],
                 scope="process",
             )
+            _routing.log_fp8_kv_cache_route(
+                "decode", self.config.kv_cache_dtype, "grouped_fp32"
+            )
+            _routing.record_route(
+                _routing.ROUTE_SPECS["prefill_smallq_e4m3_grouped_fp32"].name
+            )
+            return
+        if grouped_op is not None and partition_size_hint is None:
+            parent_bt = getattr(attn_metadata, "block_table", None)
+            num_reqs = (
+                int(parent_bt.shape[0])
+                if parent_bt is not None and parent_bt.ndim == 2
+                else 0
+            )
+            rows = int(query.shape[0]) if query.ndim == 3 else 0
+            if (
+                parent_bt is not None
+                and 1 <= num_reqs <= 8
+                and rows == num_reqs * 16
+                and (
+                    num_reqs == 1
+                    or (
+                        (starts := getattr(attn_metadata, "query_start_loc_cpu", None))
+                        is not None
+                        and starts.device.type == "cpu"
+                        and starts.numel() >= num_reqs + 1
+                        and int(starts[0]) == 0
+                        and int(starts[num_reqs]) == rows
+                        and bool(
+                            (starts[1 : num_reqs + 1] - starts[:num_reqs] == 16).all()
+                        )
+                    )
+                )
+            ):
+                group_table = parent_bt.repeat_interleave(2, dim=0).contiguous()
+                if grouped_e4m3_fp32_groups_allowed(
+                    self.grouped_admission,
+                    query,
+                    key_cache,
+                    value_cache,
+                    group_table,
+                    seq_lens,
+                    causal=bool(getattr(attn_metadata, "causal", True)),
+                    out=out,
+                ):
+                    grouped_op(
+                        query,
+                        key_cache,
+                        value_cache,
+                        group_table,
+                        seq_lens,
+                        out=out,
+                        softmax_scale=self.config.scale,
+                        k_scale=float(layer._k_scale_float),
+                        v_scale=float(layer._v_scale_float),
+                    )
+                    logger.info_once(
+                        "FLASH_ATTN_V100 E4M3/INT8 grouped FP32 q16 split route "
+                        "selected (rows=%d, groups=%d, page=%d).",
+                        rows,
+                        num_reqs * 2,
+                        key_cache.shape[1],
+                        scope="process",
+                    )
+                    _routing.log_fp8_kv_cache_route(
+                        "decode", self.config.kv_cache_dtype, "grouped_fp32"
+                    )
+                    _routing.record_route(
+                        _routing.ROUTE_SPECS["prefill_smallq_e4m3_grouped_fp32"].name
+                    )
+                    return
+        if (
+            grouped_op is not None
+            and not _routing.is_cuda_graph_capturing(query)
+            and try_eager_grouped_fp32(
+                self.grouped_admission,
+                grouped_op,
+                self.config.scale,
+                layer,
+                query,
+                key_cache,
+                value_cache,
+                block_table,
+                seq_lens,
+                attn_metadata,
+                out=out,
+                max_seq_len_hint=max_seq_len_hint,
+                partition_size_hint=partition_size_hint,
+            )
+        ):
             _routing.log_fp8_kv_cache_route(
                 "decode", self.config.kv_cache_dtype, "grouped_fp32"
             )
@@ -484,6 +683,31 @@ class VerificationExecutor:
             )
             _routing.record_route(
                 _routing.ROUTE_SPECS["prefill_smallq_decode_xqa"].name
+            )
+            return
+
+        if resolve_kv_codec(
+            self.config.kv_cache_dtype
+        ) is INT8_PER_TOKEN_HEAD and not getattr(
+            self.ops.decode, "_handles_int8_pth", False
+        ):
+            from vllm.v1.attention.ops.sm70_e4m3_decode import (
+                triton_int8_pth_decode_fallback,
+            )
+
+            triton_int8_pth_decode_fallback(
+                query,
+                key_cache,
+                value_cache,
+                block_table,
+                seq_lens,
+                softmax_scale=self.config.scale,
+                out=out,
+                window_size=window_size,
+                max_seq_len_hint=max_seq_len_hint,
+            )
+            _routing.record_route(
+                _routing.ROUTE_SPECS["prefill_smallq_decode_scalar"].name
             )
             return
 
@@ -759,15 +983,32 @@ class VerificationExecutor:
                         slot_offsets = torch.remainder(slot_slice, key_cache.shape[1])
                         cache_k_by_slot = key_cache[slot_blocks, slot_offsets]
                         cache_v_by_slot = value_cache[slot_blocks, slot_offsets]
-                        cache_k_by_slot, cache_v_by_slot = (
-                            _kv_layout.dequantize_fp8_contiguous_kv(
-                                cache_k_by_slot,
-                                cache_v_by_slot,
-                                self.config.kv_cache_dtype,
-                                float(layer._k_scale_float),
-                                float(layer._v_scale_float),
+                        if self.config.kv_cache_dtype == "int8_per_token_head":
+                            from vllm.v1.attention.kv_codecs import (
+                                per_token_head_scales_for_kv_views,
                             )
-                        )
+
+                            k_scales, v_scales = per_token_head_scales_for_kv_views(
+                                key_cache, value_cache
+                            )
+                            cache_k_by_slot = (
+                                cache_k_by_slot.float()
+                                * k_scales[slot_blocks, slot_offsets].unsqueeze(-1)
+                            ).to(key.dtype)
+                            cache_v_by_slot = (
+                                cache_v_by_slot.float()
+                                * v_scales[slot_blocks, slot_offsets].unsqueeze(-1)
+                            ).to(value.dtype)
+                        else:
+                            cache_k_by_slot, cache_v_by_slot = (
+                                _kv_layout.dequantize_fp8_contiguous_kv(
+                                    cache_k_by_slot,
+                                    cache_v_by_slot,
+                                    self.config.kv_cache_dtype,
+                                    float(layer._k_scale_float),
+                                    float(layer._v_scale_float),
+                                )
+                            )
                         key_diff = (cache_k_by_slot - key[start:end]).abs()
                         value_diff = (cache_v_by_slot - value[start:end]).abs()
                         self.ops.tree_trace_event(

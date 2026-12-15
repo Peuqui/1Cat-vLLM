@@ -34,20 +34,26 @@ def should_share(draft_model, flag, draft, target, *, legacy=False):
     if target is None:
         return False
     if legacy:
-        target_weight = getattr(target, "weight", None)
-        draft_weight = getattr(draft, "weight", None)
+        target_weight = getattr(
+            target, "_sm70_uva_host_weight_cpu", getattr(target, "weight", None)
+        )
+        draft_weight = getattr(
+            draft, "_sm70_uva_host_weight_cpu", getattr(draft, "weight", None)
+        )
         return (
             isinstance(target_weight, torch.Tensor)
             and isinstance(draft_weight, torch.Tensor)
             and torch.equal(target_weight.cpu(), draft_weight.cpu())
         )
-    weight = draft.weight
+    weight = getattr(draft, "_sm70_uva_host_weight_cpu", draft.weight)
+    target_w = getattr(target, "_sm70_uva_host_weight_cpu", target.weight)
     if (
         weight.is_cuda
-        and torch.cuda.mem_get_info(weight.device)[0] < weight.numel() * 2
+        and target_w.is_cuda
+        and torch.cuda.mem_get_info(weight.device)[0] >= weight.numel() * 2
     ):
-        return torch.equal(weight.cpu(), target.weight.cpu())
-    return torch.equal(weight, target.weight)
+        return torch.equal(weight, target_w)
+    return torch.equal(weight.cpu(), target_w.cpu())
 
 
 def bind_shared(owner, name, value):
@@ -89,7 +95,11 @@ def _legacy_decision_log(draft, name, share, log):
 
 
 def share_embeddings(draft, target_language_model, contract, *, pp_size=1, log=logger):
-    if pp_size != 1 and not contract.embedding_on_pipeline_stage:
+    allow_pp_stage_embed = bool(
+        contract.embedding_on_pipeline_stage
+        or getattr(draft, "share_target_io_weights", False)
+    )
+    if pp_size != 1 and not allow_pp_stage_embed:
         if contract.legacy:
             log.info(
                 "The draft model's vocab embedding will be loaded separately"
@@ -111,16 +121,13 @@ def share_embeddings(draft, target_language_model, contract, *, pp_size=1, log=l
     else:
         target_inner = (
             getattr(target_language_model, "model", target_language_model)
-            if contract.embedding_on_pipeline_stage
+            if allow_pp_stage_embed
             else target_language_model.model
         )
         target_embed = getattr(target_inner, "embed_tokens", None) or getattr(
             target_inner, "embedding", None
         )
-        if target_embed is None or (
-            contract.embedding_on_pipeline_stage
-            and isinstance(target_embed, PPMissingLayer)
-        ):
+        if target_embed is None or isinstance(target_embed, PPMissingLayer):
             return False
     draft_embed = (
         draft.model.embed_tokens
@@ -192,6 +199,9 @@ def share_lm_head(draft, target_model, target_language_model, contract, *, log=l
                     "Detected MTP model with topk_indices_buffer. Sharing target model "
                     "topk_indices_buffer with the draft model."
                 )
+        adopt_buffers = getattr(draft, "adopt_target_buffers", None)
+        if callable(adopt_buffers):
+            adopt_buffers(target_language_model)
     return shared
 
 

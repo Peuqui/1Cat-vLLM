@@ -22,6 +22,9 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.mla import MLAModules, MultiHeadLatentAttentionWrapper
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.model_executor.layers.quantization.sm70_turbomind import (
+    is_pre_ampere_cuda_platform,
+)
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding, get_rope
 from vllm.model_executor.layers.sparse_attn_indexer_kpool import SparseAttnIndexerKpool
 from vllm.model_executor.models.deepseek_v2 import (
@@ -37,6 +40,7 @@ from vllm.models.glm5next.nvidia.ops.kpool_compress import (
 )
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.glm5_next import Glm5NextConfig
+from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.v1.kv_cache_interface import KpoolTailSpec, MLAAttentionSpec
 
 logger = init_logger(__name__)
@@ -160,7 +164,7 @@ class Glm5NextTailCache(DeepseekV32IndexerCache):
     """Paged circular buffer for the kpool indexer's in-progress (tail) pool.
 
     Holds the trailing incomplete pool's raw K + gate score: one block of
-    ``index_kpool`` slots per request, overwritten in place by ``pos % kpool``
+    ``ring`` slots per request, overwritten in place by ``pos % ring``
     as decode/spec-decode advances. Prefill seeds it (instead of discarding the
     tail raw K+gate); the connector transfers it across PD; decode reads it to
     compress the boundary pool correctly. ``KpoolTailSpec`` /
@@ -188,17 +192,31 @@ class Glm5NextTailCache(DeepseekV32IndexerCache):
         self._index_kpool = index_kpool
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig):
+        # Drafts are stashed before acceptance. With a one-pool ring, the
+        # drafts behind a rejected pool-completing draft overwrite the keys
+        # read by its redo, so the ring holds kpool + num_spec slots, rounded
+        # up to a power-of-two number of pools.
+        span = self._index_kpool + vllm_config.num_speculative_tokens
+        ring = self._index_kpool * next_power_of_2(cdiv(span, self._index_kpool))
+        # The scheduler block is the lcm of all group block sizes; a ring that
+        # does not divide the attention block would coarsen prefix-cache hits
+        # to that lcm.
+        assert self.cache_config.block_size % ring == 0, (
+            f"Glm5NextTailCache: cache_config.block_size "
+            f"({self.cache_config.block_size}) must be a multiple of the "
+            f"tail ring ({ring})"
+        )
         # K + gate score packed into head_size (== 2*head_dim), head_size_v=0:
         # KpoolTailBackend.get_kv_cache_shape only consumes head_size and splits
-        # it into [2, kpool, head_dim] (K | score halves), so the connectors'
+        # it into [2, ring, head_dim] (K | score halves), so the connectors'
         # non-MLA K/V half-split transfers K and score as separate halves.
         return KpoolTailSpec(
-            block_size=self._index_kpool,
+            block_size=ring,
             num_kv_heads=1,
             head_size=2 * self.head_dim,
             head_size_v=0,
             dtype=self.dtype,
-            sliding_window=self._index_kpool,
+            sliding_window=ring,
         )
 
     def get_attn_backend(self):
@@ -275,6 +293,10 @@ class Indexer(nn.Module):
 
         self.scale_fmt = "ue8m0"
         self.quant_block_size = 128  # TODO: get from config
+        # Volta and Turing have no FP8 MQA-logits kernel: the query stays FP16 and
+        # the indexer op reads it through the SM70 logits path. Producer and
+        # consumer must agree on the card, so both use the same predicate.
+        self.fp16_query = is_pre_ampere_cuda_platform()
         self.topk_indices_buffer = topk_indices_buffer
 
         # NOTE: (zyongye) we use fp8 naive cache,
@@ -368,10 +390,7 @@ class Indexer(nn.Module):
         assert self.head_dim == 128 and self.quant_block_size == 128
         assert self.scale_fmt == "ue8m0"
         q = q.view(-1, self.head_dim)
-        sm70_fp16_indexer = current_platform.is_cuda() and (
-            current_platform.is_device_capability((7, 0))
-        )
-        if sm70_fp16_indexer:
+        if self.fp16_query:
             assert q.dtype == torch.float16
             q_index = fwht128(q).view(-1, self.n_head, self.head_dim)
             weights = _fused_indexer_weight_only_scale(
@@ -431,6 +450,7 @@ class Glm5NextMLAAttention(nn.Module):
         topk_indices_buffer: torch.Tensor | None = None,
         input_size: int | None = None,
         skip_rope: bool | None = False,
+        projection_quant_config: QuantizationConfig | None = None,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -476,7 +496,7 @@ class Glm5NextMLAAttention(nn.Module):
                 self.q_lora_rank,
                 self.num_heads * self.qk_head_dim,
                 bias=False,
-                quant_config=quant_config,
+                quant_config=projection_quant_config,
                 prefix=f"{prefix}.q_b_proj",
             )
         else:
@@ -492,14 +512,14 @@ class Glm5NextMLAAttention(nn.Module):
             self.kv_lora_rank,
             self.num_heads * (self.qk_nope_head_dim + self.v_head_dim),
             bias=False,
-            quant_config=quant_config,
+            quant_config=projection_quant_config,
             prefix=f"{prefix}.kv_b_proj",
         )
         self.o_proj = RowParallelLinear(
             self.num_heads * self.v_head_dim,
             self.hidden_size,
             bias=False,
-            quant_config=quant_config,
+            quant_config=projection_quant_config,
             prefix=f"{prefix}.o_proj",
         )
 

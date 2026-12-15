@@ -156,6 +156,29 @@ def all_reduce_sum2_fake(
     return torch.empty_like(tensor_a)
 
 
+def all_reduce_gemma_rms_norm(
+    tensor: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+    group_name: str,
+    allow_shard_residual: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    assert group_name in _groups, f"Group {group_name} is not found."
+    group = _groups[group_name]()
+    if group is None:
+        raise ValueError(f"Group {group_name} is destroyed.")
+    if group.device_communicator is None:
+        raise ValueError("No device communicator found")
+    group._reject_overlapped_fused_norm()
+    fused_op = getattr(group.device_communicator, "all_reduce_gemma_rms_norm", None)
+    if fused_op is None:
+        raise RuntimeError("Device communicator lacks fused all-reduce RMSNorm")
+    if allow_shard_residual:
+        return fused_op(tensor, residual, weight, epsilon, True)
+    return fused_op(tensor, residual, weight, epsilon)
+
+
 def sm70_tp2_all_reduce_gemma_rms_norm(
     tensor: torch.Tensor,
     residual: torch.Tensor,
@@ -172,7 +195,19 @@ def sm70_tp2_all_reduce_gemma_rms_norm(
     )
 
 
-def sm70_tp2_all_reduce_gemma_rms_norm_fake(
+def all_reduce_gemma_rms_norm_fake(
+    tensor: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+    group_name: str,
+    allow_shard_residual: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del weight, epsilon, group_name, allow_shard_residual
+    return torch.empty_like(tensor), torch.empty_like(residual, dtype=torch.float32)
+
+
+def tp2_all_reduce_gemma_rms_norm_fake(
     tensor: torch.Tensor,
     residual: torch.Tensor,
     weight: torch.Tensor,
@@ -421,9 +456,15 @@ direct_register_custom_op(
 )
 
 direct_register_custom_op(
+    op_name="all_reduce_gemma_rms_norm",
+    op_func=all_reduce_gemma_rms_norm,
+    fake_impl=all_reduce_gemma_rms_norm_fake,
+)
+
+direct_register_custom_op(
     op_name="sm70_tp2_all_reduce_gemma_rms_norm",
     op_func=sm70_tp2_all_reduce_gemma_rms_norm,
-    fake_impl=sm70_tp2_all_reduce_gemma_rms_norm_fake,
+    fake_impl=tp2_all_reduce_gemma_rms_norm_fake,
 )
 
 direct_register_custom_op(
@@ -758,6 +799,16 @@ class GroupCoordinator:
     def _all_reduce_out_place(self, input_: torch.Tensor) -> torch.Tensor:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
+        # Imported here: ubatching -> forward_context -> dp_utils -> this module.
+        from vllm.v1.worker.ubatching import (
+            dbo_overlaps_collectives,
+            dbo_run_collective_overlapped,
+        )
+
+        if dbo_overlaps_collectives():
+            return dbo_run_collective_overlapped(
+                self.device_communicator.all_reduce, input_
+            )
         return self.device_communicator.all_reduce(input_)
 
     def all_reduce_sum2(
@@ -777,7 +828,29 @@ class GroupCoordinator:
     ) -> torch.Tensor:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
+        from vllm.v1.worker.ubatching import (
+            dbo_overlaps_collectives,
+            dbo_run_collective_overlapped,
+        )
+
+        if dbo_overlaps_collectives():
+            return dbo_run_collective_overlapped(
+                self.device_communicator.all_reduce_sum2, input_a, input_b
+            )
         return self.device_communicator.all_reduce_sum2(input_a, input_b)
+
+    def _reject_overlapped_fused_norm(self) -> None:
+        # The fused all-reduce + norm runs its collective on the compute stream,
+        # where it would race the other micro-batch's all-reduce on the comm
+        # stream of the same communicator.
+        from vllm.v1.worker.ubatching import dbo_overlaps_collectives
+
+        if dbo_overlaps_collectives():
+            raise RuntimeError(
+                "The fused all-reduce + RMSNorm cannot run inside overlapped "
+                "micro-batches (kernel_config.tp_prefill_overlap_min_tokens); "
+                "disable one of them."
+            )
 
     def _sm70_tp2_all_reduce_gemma_rms_norm_out_place(
         self,
@@ -788,6 +861,7 @@ class GroupCoordinator:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
+        self._reject_overlapped_fused_norm()
         fused_op = getattr(
             self.device_communicator,
             "sm70_tp2_all_reduce_gemma_rms_norm",
@@ -806,6 +880,7 @@ class GroupCoordinator:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
+        self._reject_overlapped_fused_norm()
         fused_op = getattr(
             self.device_communicator,
             "sm70_tp4_all_reduce_gemma_rms_norm",
@@ -1531,6 +1606,9 @@ class GroupCoordinator:
         if self.device_communicator is not None:
             self.device_communicator.destroy()
         if self.mq_broadcaster is not None:
+            self.mq_broadcaster.shutdown()
+            if self.mq_broadcaster.buffer is not None:
+                self.mq_broadcaster.buffer.close()
             self.mq_broadcaster = None
 
     def prepare_communication_buffer_for_model(self, model: torch.nn.Module):
@@ -2383,7 +2461,10 @@ def destroy_model_parallel():
 
 
 def destroy_distributed_environment():
-    global _WORLD, _NODE_COUNT
+    global _WORLD, _INNER_DP_WORLD, _NODE_COUNT
+    if _INNER_DP_WORLD is not None and _INNER_DP_WORLD is not _WORLD:
+        _INNER_DP_WORLD.destroy()
+    _INNER_DP_WORLD = None
     if _WORLD:
         _WORLD.destroy()
     _WORLD = None

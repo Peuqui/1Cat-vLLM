@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import copy
+
 import torch.nn as nn
 
-from vllm.config import VllmConfig, replace
+from vllm.config import CompilationConfig, VllmConfig, replace
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader import get_model
@@ -17,6 +19,8 @@ from vllm.model_executor.models.shared_weights import (
     get_target_lm_head as get_target_lm_head,
 )
 from vllm.platforms import current_platform
+from vllm.runtime_resources import share_runtime_resources
+from vllm.utils.torch_utils import is_quantized_kv_cache
 
 logger = init_logger(__name__)
 
@@ -35,7 +39,25 @@ def _validate_dflash_shared_weights(
     )
 
 
-def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
+def clone_draft_compilation_config(
+    compilation_config: CompilationConfig,
+) -> CompilationConfig:
+    """Shallow-copy CompilationConfig so static_forward_context stays shared
+    while draft cache paths and runtime hash fields stay isolated."""
+    cloned = copy.copy(compilation_config)
+    cloned.cache_dir = ""
+    cloned.local_cache_dir = ""
+    cloned.traced_files = set()
+    cloned.runtime = copy.deepcopy(compilation_config.runtime)
+    return cloned
+
+
+def get_parallel_draft_model(vllm_config: VllmConfig, model_tag: str) -> nn.Module:
+    """Build a DFlash-family (parallel query block) drafter from its own config.
+
+    Shared by DFlash and DSpark; each caller then shares target weights under
+    its own contract.
+    """
     from vllm.compilation.backends import set_model_tag
     from vllm.model_executor.models.qwen3_dflash import dflash_has_any_non_causal
 
@@ -45,7 +67,7 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
     draft_cache_dtype = speculative_config.kv_cache_dtype
     if (
         draft_cache_dtype is None
-        and str(vllm_config.cache_config.cache_dtype).startswith("fp8")
+        and is_quantized_kv_cache(str(vllm_config.cache_config.cache_dtype))
         and current_platform.is_cuda()
         and current_platform.is_device_capability(70)
     ):
@@ -56,9 +78,16 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
         )
     # Select an attention backend that supports the drafter's attention: mixing
     # a non-causal layer onto a causal-only backend would fail.
+    # Isolate mutable policy sub-configs so draft __post_init__ does not
+    # mutate the target model's offload/kernel hash policies.
     draft_vllm_config = replace(
         vllm_config,
         is_speculative_draft=True,
+        offload_config=copy.deepcopy(vllm_config.offload_config),
+        kernel_config=copy.deepcopy(vllm_config.kernel_config),
+        compilation_config=clone_draft_compilation_config(
+            vllm_config.compilation_config
+        ),
         attention_config=replace(
             vllm_config.attention_config,
             use_non_causal=dflash_has_any_non_causal(draft_model_config.hf_config),
@@ -73,10 +102,13 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
             else vllm_config.cache_config
         ),
     )
-    with set_model_tag("dflash_head"):
-        dflash_model = get_model(
-            vllm_config=draft_vllm_config, model_config=draft_model_config
-        )
+    share_runtime_resources(draft_vllm_config, vllm_config)
+    with set_model_tag(model_tag):
+        return get_model(vllm_config=draft_vllm_config, model_config=draft_model_config)
+
+
+def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
+    dflash_model = get_parallel_draft_model(vllm_config, "dflash_head")
 
     target_language_model = (
         target_model.get_language_model()

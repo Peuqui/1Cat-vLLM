@@ -93,6 +93,7 @@ from vllm.config.parallel import (
     ExpertPlacementStrategy,
 )
 from vllm.config.scheduler import SchedulerPolicy
+from vllm.config.sm70_runtime import min_participating_device_bytes
 from vllm.config.utils import get_field
 from vllm.config.vllm import (
     OptimizationLevel,
@@ -102,6 +103,7 @@ from vllm.config.vllm import (
 )
 from vllm.logger import init_logger, suppress_logging
 from vllm.platforms import CpuArchEnum, current_platform
+from vllm.platforms.runtime_defaults import ProfileDevices, profile_devices
 from vllm.plugins import load_general_plugins
 from vllm.ray.lazy_utils import is_in_ray_actor, is_ray_initialized
 from vllm.transformers_utils.config import (
@@ -138,31 +140,76 @@ else:
 
 logger = init_logger(__name__)
 
+# Verified hybrid GDN prefix-cache geometry of the release recipes: 2048-token
+# pages and recurrent checkpoints, plus periodic checkpoints every 8192 tokens.
+_HYBRID_PREFIX_BLOCK_SIZE = 2048
+_HYBRID_PREFIX_RETENTION_INTERVAL = 8192
+_UNSET_RETENTION_INTERVAL = -1
+
 
 def _resolve_sm70_flash_v100_kv_cache_dtype_alias(
     requested_dtype: str,
     resolved_dtype: str,
-) -> str:
-    """Use E4M3 storage for the SM70 Flash-V100 ``fp8`` alias."""
+    *,
+    profile: ProfileDevices,
+    model_config: Any = None,
+    kernel_config: Any = None,
+    attention_backend: Any = None,
+) -> tuple[str, bool]:
+    """Use E4M3 storage for the SM70 Flash-V100 ``fp8`` alias.
+
+    The alias is spelling only, so one profile device among the engine devices
+    is enough. The int8 default changes the cache every stage carries and only
+    the profile's kernels read it, so it needs every engine device.
+    """
+    from_checkpoint = requested_dtype == "auto" and resolved_dtype != "auto"
+    if requested_dtype == "int8":
+        return "int8_per_token_head", False
+    if not flash_v100_policy().enabled or not current_platform.is_cuda():
+        return resolved_dtype, from_checkpoint
+    if not profile.any_engine:
+        return resolved_dtype, from_checkpoint
+    if requested_dtype == "fp8" and resolved_dtype == "fp8":
+        logger.warning_once(
+            "On SM70 Flash-V100, --kv-cache-dtype fp8 resolves to fp8_e4m3. "
+            "Use explicit fp8_e5m2 to request legacy E5M2 KV storage. Model weight "
+            "quantization is configured independently."
+        )
+        return "fp8_e4m3", False
     if (
-        requested_dtype != "fp8"
-        or resolved_dtype != "fp8"
-        or not flash_v100_policy().enabled
-        or not current_platform.is_cuda()
+        requested_dtype == "auto"
+        and resolved_dtype == "auto"
+        and profile.all_engine
+        and model_config is not None
+        and not model_config.is_attention_free
+        and not getattr(model_config, "use_mla", False)
+        and getattr(model_config.hf_text_config, "indexer_n_heads", None) is None
+        and getattr(model_config, "runner_type", "generate") == "generate"
+        and not getattr(kernel_config, "qsa_host_kv", False)
     ):
-        return resolved_dtype
-    try:
-        capability = current_platform.get_device_capability()
-    except Exception:
-        return resolved_dtype
-    if capability is None or (capability.major, capability.minor) != (7, 0):
-        return resolved_dtype
-    logger.warning_once(
-        "On SM70 Flash-V100, --kv-cache-dtype fp8 resolves to fp8_e4m3. "
-        "Use explicit fp8_e5m2 to request legacy E5M2 KV storage. Model weight "
-        "quantization is configured independently."
-    )
-    return "fp8_e4m3"
+        backend_supports_int8 = True
+        if attention_backend is not None:
+            try:
+                from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+                backend_enum = (
+                    attention_backend
+                    if isinstance(attention_backend, AttentionBackendEnum)
+                    else AttentionBackendEnum[str(attention_backend)]
+                )
+                backend_cls = backend_enum.get_class()
+                backend_supports_int8 = (
+                    "int8_per_token_head" in backend_cls.supported_kv_cache_dtypes
+                )
+            except Exception:
+                backend_supports_int8 = False
+        if backend_supports_int8:
+            logger.info_once(
+                "Defaulting KV cache storage to int8_per_token_head. "
+                "Pass --kv-cache-dtype float16 or fp8_e4m3 explicitly to override."
+            )
+            return "int8_per_token_head", False
+    return resolved_dtype, from_checkpoint
 
 
 # object is used to allow for special typing forms
@@ -536,16 +583,18 @@ class EngineArgs:
     )
     block_size: int | None = None
     enable_prefix_caching: bool | None = None
-    prefix_cache_retention_interval: int | None = (
-        CacheConfig.prefix_cache_retention_interval
-    )
+    # _UNSET_RETENTION_INTERVAL marks "not given", so an explicit 0 (and the
+    # dense-admission None) survive the hybrid serving defaults.
+    prefix_cache_retention_interval: int | None = _UNSET_RETENTION_INTERVAL
     mamba_tail_checkpoint: bool = CacheConfig.mamba_tail_checkpoint
+    partial_prefix_cache: bool | None = None
     prefix_caching_hash_algo: PrefixCachingHashAlgo = (
         CacheConfig.prefix_caching_hash_algo
     )
     disable_sliding_window: bool = ModelConfig.disable_sliding_window
     disable_cascade_attn: bool = ModelConfig.disable_cascade_attn
     offload_backend: str = OffloadConfig.offload_backend
+    ple_offload: str = OffloadConfig.ple_offload
     cpu_offload_gb: float = UVAOffloadConfig.cpu_offload_gb
     cpu_offload_params: set[str] = get_field(UVAOffloadConfig, "cpu_offload_params")
     offload_group_size: int = PrefetchOffloadConfig.offload_group_size
@@ -558,8 +607,12 @@ class EngineArgs:
     max_num_partial_prefills: int = SchedulerConfig.max_num_partial_prefills
     max_long_partial_prefills: int = SchedulerConfig.max_long_partial_prefills
     long_prefill_token_threshold: int = SchedulerConfig.long_prefill_token_threshold
-    mixed_prefill_step_latency_ms: float = SchedulerConfig.mixed_prefill_step_latency_ms
+    mixed_prefill_step_latency_ms: float = 0.0
     mixed_prefill_min_tokens: int = SchedulerConfig.mixed_prefill_min_tokens
+    split_mtp_phase_pure: bool | None = SchedulerConfig.split_mtp_phase_pure
+    split_mtp_prefill_cap: int = SchedulerConfig.split_mtp_prefill_cap
+    short_prompt_chunk_tokens: int = SchedulerConfig.short_prompt_chunk_tokens
+    short_prompt_threshold: int = SchedulerConfig.short_prompt_threshold
     long_prefill_token_threshold_adaptive: bool = (
         SchedulerConfig.long_prefill_token_threshold_adaptive
     )
@@ -680,6 +733,7 @@ class EngineArgs:
     enable_mm_processor_stats: bool = ObservabilityConfig.enable_mm_processor_stats
     scheduling_policy: SchedulerPolicy = SchedulerConfig.policy
     scheduler_cls: str | type[object] | None = SchedulerConfig.scheduler_cls
+    encoder_cache_size: int | None = SchedulerConfig.encoder_cache_size
 
     pooler_config: PoolerConfig | None = ModelConfig.pooler_config
     compilation_config: CompilationConfig = get_field(VllmConfig, "compilation_config")
@@ -1187,10 +1241,17 @@ class EngineArgs:
         )
         cache_group.add_argument(
             "--prefix-cache-retention-interval",
-            **cache_kwargs["prefix_cache_retention_interval"],
+            **{
+                **cache_kwargs["prefix_cache_retention_interval"],
+                "default": _UNSET_RETENTION_INTERVAL,
+            },
         )
         cache_group.add_argument(
             "--mamba-tail-checkpoint", **cache_kwargs["mamba_tail_checkpoint"]
+        )
+        cache_group.add_argument(
+            "--partial-prefix-cache",
+            **{**cache_kwargs["partial_prefix_cache"], "default": None},
         )
         cache_group.add_argument(
             "--calculate-kv-scales", **cache_kwargs["calculate_kv_scales"]
@@ -1231,6 +1292,7 @@ class EngineArgs:
         offload_group.add_argument(
             "--offload-backend", **offload_kwargs["offload_backend"]
         )
+        offload_group.add_argument("--ple-offload", **offload_kwargs["ple_offload"])
         offload_group.add_argument("--cpu-offload-gb", **uva_kwargs["cpu_offload_gb"])
         offload_group.add_argument(
             "--cpu-offload-params", **uva_kwargs["cpu_offload_params"]
@@ -1448,11 +1510,27 @@ class EngineArgs:
         # multi-step scheduling has been removed; corresponding arguments
         scheduler_group.add_argument(
             "--mixed-prefill-step-latency-ms",
-            **scheduler_kwargs["mixed_prefill_step_latency_ms"],
+            **{**scheduler_kwargs["mixed_prefill_step_latency_ms"], "default": 0.0},
         )
         scheduler_group.add_argument(
             "--mixed-prefill-min-tokens",
             **scheduler_kwargs["mixed_prefill_min_tokens"],
+        )
+        scheduler_group.add_argument(
+            "--split-mtp-phase-pure",
+            **scheduler_kwargs["split_mtp_phase_pure"],
+        )
+        scheduler_group.add_argument(
+            "--split-mtp-prefill-cap",
+            **scheduler_kwargs["split_mtp_prefill_cap"],
+        )
+        scheduler_group.add_argument(
+            "--short-prompt-chunk-tokens",
+            **scheduler_kwargs["short_prompt_chunk_tokens"],
+        )
+        scheduler_group.add_argument(
+            "--short-prompt-threshold",
+            **scheduler_kwargs["short_prompt_threshold"],
         )
         # are no longer supported.
         scheduler_group.add_argument(
@@ -1467,6 +1545,9 @@ class EngineArgs:
         )
         scheduler_group.add_argument(
             "--disable-chunked-mm-input", **scheduler_kwargs["disable_chunked_mm_input"]
+        )
+        scheduler_group.add_argument(
+            "--encoder-cache-size", **scheduler_kwargs["encoder_cache_size"]
         )
         scheduler_group.add_argument(
             "--scheduler-cls", **scheduler_kwargs["scheduler_cls"]
@@ -1730,19 +1811,14 @@ class EngineArgs:
             pt_load_map_location=self.pt_load_map_location,
         )
 
-    def create_speculative_config(
-        self,
-        target_model_config: ModelConfig,
-        target_parallel_config: ParallelConfig,
-    ) -> SpeculativeConfig | None:
-        """Initializes and returns a SpeculativeConfig object based on
-        `speculative_config`.
-        """
-        for flag, key, value in (
-            ("--spec-method", "method", self.spec_method),
-            ("--spec-model", "model", self.spec_model),
-            ("--spec-tokens", "num_speculative_tokens", self.spec_tokens),
+    def _merge_cli_spec_flags(self) -> None:
+        """Merge --spec-method/--spec-model/--spec-tokens into speculative_config."""
+        for flag, key, attr in (
+            ("--spec-method", "method", "spec_method"),
+            ("--spec-model", "model", "spec_model"),
+            ("--spec-tokens", "num_speculative_tokens", "spec_tokens"),
         ):
+            value = getattr(self, attr, None)
             if value is None:
                 continue
             if self.speculative_config is None:
@@ -1752,6 +1828,17 @@ class EngineArgs:
                     f"{flag} and --speculative-config['{key}'] are mutually exclusive"
                 )
             self.speculative_config[key] = value
+            setattr(self, attr, None)
+
+    def create_speculative_config(
+        self,
+        target_model_config: ModelConfig,
+        target_parallel_config: ParallelConfig,
+    ) -> SpeculativeConfig | None:
+        """Initializes and returns a SpeculativeConfig object based on
+        `speculative_config`.
+        """
+        self._merge_cli_spec_flags()
 
         if self.speculative_config is None:
             return None
@@ -1775,28 +1862,58 @@ class EngineArgs:
         )
         return SpeculativeConfig(**self.speculative_config)
 
+    def _apply_hybrid_prefix_cache_geometry(self) -> list[str]:
+        """Default hybrid GDN prefix caching to the verified release geometry.
+
+        The generic defaults (16-token pages, Mamba block = page) never produce
+        a reusable recurrent checkpoint on these models (#1422). Explicit
+        values are kept; the retention interval only replaces its default.
+        """
+        updates: list[str] = []
+        if self.block_size is None and self.mamba_block_size is None:
+            self.block_size = _HYBRID_PREFIX_BLOCK_SIZE
+            self.mamba_block_size = _HYBRID_PREFIX_BLOCK_SIZE
+            self._auto_hybrid_mamba_block_size = True
+            updates.append(f"block_size={self.block_size}")
+            updates.append(f"mamba_block_size={self.mamba_block_size}")
+        if self.partial_prefix_cache is None:
+            self.partial_prefix_cache = True
+            updates.append("partial_prefix_cache=True")
+        if (
+            self.prefix_cache_retention_interval == _UNSET_RETENTION_INTERVAL
+            # With authoritative host KV the device state pool is small:
+            # periodic checkpoints evicted other sessions' tail states and
+            # forced full re-prefills (64K x4: 28.9 -> 97.9 tok/s without them).
+            and not getattr(self.kernel_config, "qsa_host_kv", False)
+            # Only the verified geometry: elsewhere the interval might not be a
+            # multiple of the resolved alignment and would reject startup.
+            and self.block_size == _HYBRID_PREFIX_BLOCK_SIZE
+            and self.mamba_block_size == _HYBRID_PREFIX_BLOCK_SIZE
+        ):
+            self.prefix_cache_retention_interval = _HYBRID_PREFIX_RETENTION_INTERVAL
+            updates.append(
+                f"prefix_cache_retention_interval={self.prefix_cache_retention_interval}"
+            )
+        return updates
+
     def _maybe_apply_sm70_mtp_defaults(
         self,
         usage_context: UsageContext | None,
         model_config: ModelConfig,
+        parallel_config: ParallelConfig,
+        device_config: DeviceConfig,
+        profile: ProfileDevices,
     ) -> None:
-        """Apply the 1Cat SM70 speculative serving defaults."""
-        mtp_defaults_disabled = (
-            envs.VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS
-            or envs.VLLM_1CAT_DISABLE_QWEN35_MTP_DEFAULTS
-        )
-        explicit_dflash = isinstance(self.speculative_config, dict) and (
-            self.speculative_config.get("method") == "dflash"
-        )
-        if mtp_defaults_disabled and not explicit_dflash:
-            return
-        if not current_platform.is_cuda_alike():
-            return
-        try:
-            cap = current_platform.get_device_capability()
-        except Exception:
-            return
-        if cap is None or (cap.major, cap.minor) != (7, 0):
+        """Apply the 1Cat SM70 speculative serving defaults.
+
+        One profile device among the engine devices switches the scheduler
+        defaults on. The mamba cache mode and block geometry apply to the
+        whole engine and change what every stage carries, so they need every
+        engine device, like the int8 KV default. What belongs to the drafter
+        (backend pin, local argmax) needs every device of the drafter's
+        pipeline stage.
+        """
+        if not profile.any_engine:
             return
 
         text_config = model_config.hf_text_config
@@ -1807,18 +1924,54 @@ class EngineArgs:
         has_linear_attention = any(
             layer_type == "linear_attention" for layer_type in layer_types
         )
+        if is_server and self.max_num_seqs is None:
+            from vllm.model_executor.models.runtime_defaults import (
+                default_hybrid_server_max_num_seqs,
+            )
+
+            dev_bytes = (
+                min_participating_device_bytes(parallel_config, device_config.device)
+                or 0
+            )
+            bounded_seqs = default_hybrid_server_max_num_seqs(text_config, dev_bytes)
+            if bounded_seqs is not None:
+                self.max_num_seqs = bounded_seqs
+                profile_updates.append(f"max_num_seqs={self.max_num_seqs}")
         if is_server and self.enable_prefix_caching is None and has_linear_attention:
             self.enable_prefix_caching = True
             profile_updates.append(
                 f"enable_prefix_caching={self.enable_prefix_caching}"
             )
         if (
-            self.enable_prefix_caching
+            profile.all_engine
+            and self.enable_prefix_caching
             and has_linear_attention
             and self.mamba_cache_mode == CacheConfig.mamba_cache_mode
         ):
             self.mamba_cache_mode = "align"
             profile_updates.append("mamba_cache_mode=align")
+        if (
+            profile.all_engine
+            and self.enable_prefix_caching
+            and has_linear_attention
+            and self.mamba_cache_mode == "align"
+        ):
+            profile_updates.extend(self._apply_hybrid_prefix_cache_geometry())
+
+        mtp_defaults_disabled = (
+            envs.VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS
+            or envs.VLLM_1CAT_DISABLE_QWEN35_MTP_DEFAULTS
+        )
+        explicit_dflash = isinstance(self.speculative_config, dict) and (
+            self.speculative_config.get("method") == "dflash"
+        )
+        if mtp_defaults_disabled and not explicit_dflash:
+            if profile_updates:
+                logger.info_once(
+                    "Applied hybrid prefix-cache serving defaults: %s.",
+                    ", ".join(profile_updates),
+                )
+            return
 
         if self.speculative_config is None:
             enable_auto_mtp = (
@@ -1834,12 +1987,13 @@ class EngineArgs:
                 self.speculative_config = {
                     "method": "mtp",
                     "num_speculative_tokens": 4,
-                    "use_local_argmax_reduction": True,
                 }
                 profile_updates.append("speculative_config=mtp4")
-                profile_updates.append(
-                    "speculative_config.use_local_argmax_reduction=True"
-                )
+                if profile.all_drafter_stage:
+                    self.speculative_config["use_local_argmax_reduction"] = True
+                    profile_updates.append(
+                        "speculative_config.use_local_argmax_reduction=True"
+                    )
             else:
                 if profile_updates:
                     logger.info_once(
@@ -1865,7 +2019,10 @@ class EngineArgs:
                 f"speculative_config.draft_sample_method={draft_sample_method}"
             )
 
-        if "attention_backend" not in self.speculative_config:
+        if (
+            profile.all_drafter_stage
+            and "attention_backend" not in self.speculative_config
+        ):
             self.speculative_config["attention_backend"] = "FLASH_ATTN_V100"
             profile_updates.append(
                 "speculative_config.attention_backend=FLASH_ATTN_V100"
@@ -1882,7 +2039,10 @@ class EngineArgs:
                 )
             return
 
-        if "use_local_argmax_reduction" not in self.speculative_config:
+        if (
+            profile.all_drafter_stage
+            and "use_local_argmax_reduction" not in self.speculative_config
+        ):
             self.speculative_config["use_local_argmax_reduction"] = True
             profile_updates.append("speculative_config.use_local_argmax_reduction=True")
 
@@ -1940,8 +2100,11 @@ class EngineArgs:
                 self.compilation_config.cudagraph_capture_sizes = (
                     cudagraph_capture_sizes
                 )
+                max_tokens = self.max_num_batched_tokens
                 self.compilation_config.max_cudagraph_capture_size = max(
-                    cudagraph_capture_sizes
+                    size
+                    for size in cudagraph_capture_sizes
+                    if max_tokens is None or size <= max_tokens
                 )
                 profile_updates.append(
                     "cudagraph_capture_sizes="
@@ -1990,14 +2153,68 @@ class EngineArgs:
                 )
             )
 
+        # Zero-env-var SM70 dtype guard: V100 (compute capability 7.0) lacks
+        # native bfloat16 Tensor Cores, so when dtype is left at "auto" we
+        # resolve it to "half" before ModelConfig validates bfloat16 support.
+        from vllm.sm70_profiles.admission import run_sm70_preflight_admission
+        from vllm.sm70_profiles.auto_profile import (
+            _extract_explicit_cli_flags,
+            resolve_sm70_auto_profile,
+        )
+        from vllm.sm70_profiles.hardware import probe_hardware
+
+        sm70_hw = (
+            probe_hardware(include_native_ops=False)
+            if (envs.VLLM_SM70_AUTO_PROFILE or envs.VLLM_SM70_ADMISSION_MODE != "off")
+            else None
+        )
+        auto_sm70_dtype = False
+        if (
+            sm70_hw is not None
+            and sm70_hw.is_sm70
+            and envs.VLLM_SM70_AUTO_PROFILE
+            and self.dtype == "auto"
+        ):
+            explicit_flags, _ = _extract_explicit_cli_flags()
+            if "dtype" not in explicit_flags:
+                self.dtype = "half"
+                auto_sm70_dtype = True
+
         model_config = self.create_model_config()
         self.model = model_config.model
         self.model_weights = model_config.model_weights
         self.tokenizer = model_config.tokenizer
 
+        self._merge_cli_spec_flags()
         self._check_feature_supported()
-        self._maybe_apply_sm70_mtp_defaults(usage_context, model_config)
+        sm70_auto_report = resolve_sm70_auto_profile(
+            self,
+            model_config,
+            usage_context=usage_context,
+            hardware=sm70_hw,
+        )
+        if auto_sm70_dtype and sm70_auto_report.enabled:
+            sm70_auto_report.applied_defaults["dtype"] = "half"
+        # The engine's devices decide the SM70 defaults, not device 0 of this
+        # process, so the placement has to exist before they are applied.
+        parallel_config = self._create_parallel_config(model_config, headless)
+        profile = profile_devices(parallel_config, device_config.device)
+        self._maybe_apply_sm70_mtp_defaults(
+            usage_context, model_config, parallel_config, device_config, profile
+        )
+        sm70_admission_report = run_sm70_preflight_admission(
+            self,
+            model_config,
+            hardware=sm70_hw,
+        )
         self._set_default_chunked_prefill_and_prefix_caching_args(model_config)
+        _layer_types = getattr(model_config.hf_text_config, "layer_types", None) or []
+        if (
+            self.enable_prefix_caching
+            and self.mamba_cache_mode == "align"
+            and any(lt == "linear_attention" for lt in _layer_types)
+        ):
+            self._apply_hybrid_prefix_cache_geometry()
         self._set_default_reasoning_config_args()
         sliding_window: int | None = None
         if not is_interleaved(model_config.hf_text_config):
@@ -2010,9 +2227,15 @@ class EngineArgs:
         resolved_cache_dtype = resolve_kv_cache_dtype_string(
             self.kv_cache_dtype, model_config
         )
-        resolved_cache_dtype = _resolve_sm70_flash_v100_kv_cache_dtype_alias(
-            self.kv_cache_dtype,
-            resolved_cache_dtype,
+        resolved_cache_dtype, cache_dtype_from_checkpoint = (
+            _resolve_sm70_flash_v100_kv_cache_dtype_alias(
+                self.kv_cache_dtype,
+                resolved_cache_dtype,
+                profile=profile,
+                model_config=model_config,
+                kernel_config=self.kernel_config,
+                attention_backend=self.attention_backend,
+            )
         )
 
         assert self.enable_prefix_caching is not None, (
@@ -2029,8 +2252,13 @@ class EngineArgs:
             sliding_window=sliding_window,
             enable_prefix_caching=self.enable_prefix_caching,
             prefix_caching_hash_algo=self.prefix_caching_hash_algo,
-            prefix_cache_retention_interval=self.prefix_cache_retention_interval,
+            prefix_cache_retention_interval=(
+                CacheConfig.prefix_cache_retention_interval
+                if self.prefix_cache_retention_interval == _UNSET_RETENTION_INTERVAL
+                else self.prefix_cache_retention_interval
+            ),
             mamba_tail_checkpoint=self.mamba_tail_checkpoint,
+            partial_prefix_cache=bool(self.partial_prefix_cache),
             calculate_kv_scales=self.calculate_kv_scales,
             kv_cache_dtype_skip_layers=self.kv_cache_dtype_skip_layers,
             kv_sharing_fast_prefill=self.kv_sharing_fast_prefill,
@@ -2042,9 +2270,9 @@ class EngineArgs:
             kv_offloading_backend=self.kv_offloading_backend,
         )
 
-        cache_config.cache_dtype_from_checkpoint = (
-            self.kv_cache_dtype == "auto" and resolved_cache_dtype != "auto"
-        )
+        cache_config.cache_dtype_from_checkpoint = cache_dtype_from_checkpoint
+        if getattr(self, "_auto_hybrid_mamba_block_size", False):
+            cache_config.user_specified_mamba_block_size = False
 
         if resolved_cache_dtype.startswith("turboquant_"):
             from vllm.model_executor.layers.quantization.turboquant.config import (
@@ -2057,226 +2285,9 @@ class EngineArgs:
                 existing | set(boundary), key=int
             )
 
-        ray_runtime_env = None
-        if is_ray_initialized():
-            # Ray Serve LLM calls `create_engine_config` in the context
-            # of a Ray task, therefore we check is_ray_initialized()
-            # as opposed to is_in_ray_actor().
-            import ray
-
-            ray_runtime_env = ray.get_runtime_context().runtime_env
-            # Avoid logging sensitive environment variables
-            sanitized_env = ray_runtime_env.to_dict() if ray_runtime_env else {}
-            if "env_vars" in sanitized_env:
-                sanitized_env["env_vars"] = {
-                    k: "***" for k in sanitized_env["env_vars"]
-                }
-            logger.info("Using ray runtime env (env vars redacted): %s", sanitized_env)
-
-        # Get the current placement group if Ray is initialized and
-        # we are in a Ray actor. If so, then the placement group will be
-        # passed to spawned processes.
-        placement_group = None
-        if is_in_ray_actor():
-            import ray
-
-            # This call initializes Ray automatically if it is not initialized,
-            # but we should not do this here.
-            placement_group = ray.util.get_current_placement_group()
-
-        assert not headless or not self.data_parallel_hybrid_lb, (
-            "data_parallel_hybrid_lb is not applicable in headless mode"
-        )
-        assert not (self.data_parallel_hybrid_lb and self.data_parallel_external_lb), (
-            "data_parallel_hybrid_lb and data_parallel_external_lb cannot both be True."
-        )
-        assert self.data_parallel_backend == "mp" or self.nnodes == 1, (
-            "nnodes > 1 is only supported with data_parallel_backend=mp"
-        )
-        inferred_data_parallel_rank = 0
-        if self.nnodes > 1:
-            world_size = (
-                self.data_parallel_size
-                * self.pipeline_parallel_size
-                * self.tensor_parallel_size
-            )
-            world_size_within_dp = (
-                self.pipeline_parallel_size * self.tensor_parallel_size
-            )
-            local_world_size = world_size // self.nnodes
-            assert world_size % self.nnodes == 0, (
-                f"world_size={world_size} must be divisible by nnodes={self.nnodes}."
-            )
-            assert self.node_rank < self.nnodes, (
-                f"node_rank={self.node_rank} must be less than nnodes={self.nnodes}."
-            )
-            inferred_data_parallel_rank = (
-                self.node_rank * local_world_size
-            ) // world_size_within_dp
-            if self.data_parallel_size > 1 and self.data_parallel_external_lb:
-                self.data_parallel_rank = inferred_data_parallel_rank
-                logger.info(
-                    "Inferred data_parallel_rank %d from node_rank %d for external lb",
-                    self.data_parallel_rank,
-                    self.node_rank,
-                )
-            elif self.data_parallel_size_local is None:
-                # Infer data parallel size local for internal dplb:
-                self.data_parallel_size_local = max(
-                    local_world_size // world_size_within_dp, 1
-                )
-        data_parallel_external_lb = (
-            self.data_parallel_external_lb or self.data_parallel_rank is not None
-        )
-        if (
-            self.data_parallel_size > 1
-            and data_parallel_external_lb
-            and not model_config.is_moe
-        ):
-            raise ValueError(
-                "Non-MoE models do not support external data parallel mode. "
-                "For external load balancing, launch independent vLLM "
-                "instances without --data-parallel-* arguments."
-            )
-        # Local DP rank = 1, use pure-external LB.
-        if data_parallel_external_lb:
-            assert self.data_parallel_rank is not None, (
-                "data_parallel_rank or node_rank must be specified if "
-                "data_parallel_external_lb is enable."
-            )
-            assert self.data_parallel_size_local in (1, None), (
-                "data_parallel_size_local must be 1 or None when data_parallel_rank "
-                "is set"
-            )
-            data_parallel_size_local = 1
-            # Use full external lb if we have local_size of 1.
-            self.data_parallel_hybrid_lb = False
-        elif self.data_parallel_size_local is not None:
-            data_parallel_size_local = self.data_parallel_size_local
-
-            if self.data_parallel_start_rank and not headless:
-                # Infer hybrid LB mode.
-                self.data_parallel_hybrid_lb = True
-
-            if self.data_parallel_hybrid_lb and data_parallel_size_local == 1:
-                # Use full external lb if we have local_size of 1.
-                logger.warning(
-                    "data_parallel_hybrid_lb is not eligible when "
-                    "data_parallel_size_local = 1, autoswitch to "
-                    "data_parallel_external_lb."
-                )
-                data_parallel_external_lb = True
-                self.data_parallel_hybrid_lb = False
-
-            if data_parallel_size_local == self.data_parallel_size:
-                # Disable hybrid LB mode if set for a single node
-                self.data_parallel_hybrid_lb = False
-
-            self.data_parallel_rank = (
-                self.data_parallel_start_rank or inferred_data_parallel_rank
-            )
-            if self.nnodes > 1:
-                logger.info(
-                    "Inferred data_parallel_rank %d from node_rank %d",
-                    self.data_parallel_rank,
-                    self.node_rank,
-                )
-        else:
-            assert not self.data_parallel_hybrid_lb, (
-                "data_parallel_size_local must be set to use data_parallel_hybrid_lb."
-            )
-
-            if self.data_parallel_backend == "ray" and (
-                envs.VLLM_RAY_DP_PACK_STRATEGY == "span"
-            ):
-                # Data parallel size defaults to 1 if DP ranks are spanning
-                # multiple nodes
-                data_parallel_size_local = 1
-            else:
-                # Otherwise local DP size defaults to global DP size if not set
-                data_parallel_size_local = self.data_parallel_size
-
-        # DP address, used in multi-node case for torch distributed group
-        # and ZMQ sockets.
-        if self.data_parallel_address is None:
-            if self.data_parallel_backend == "ray":
-                host_ip = get_ip()
-                logger.info(
-                    "Using host IP %s as ray-based data parallel address", host_ip
-                )
-                data_parallel_address = host_ip
-            else:
-                assert self.data_parallel_backend == "mp", (
-                    "data_parallel_backend can only be ray or mp, got %s",
-                    self.data_parallel_backend,
-                )
-                data_parallel_address = (
-                    self.master_addr or ParallelConfig.data_parallel_master_ip
-                )
-        else:
-            data_parallel_address = self.data_parallel_address
-
-        # This port is only used when there are remote data parallel engines,
-        # otherwise the local IPC transport is used.
-        data_parallel_rpc_port = (
-            self.data_parallel_rpc_port
-            if (self.data_parallel_rpc_port is not None)
-            else ParallelConfig.data_parallel_rpc_port
-        )
-
         if self.tokens_only and not model_config.skip_tokenizer_init:
             model_config.skip_tokenizer_init = True
             logger.info("Skipping tokenizer initialization for tokens-only mode.")
-
-        parallel_config = ParallelConfig(
-            pipeline_parallel_size=self.pipeline_parallel_size,
-            tensor_parallel_size=self.tensor_parallel_size,
-            prefill_context_parallel_size=self.prefill_context_parallel_size,
-            data_parallel_size=self.data_parallel_size,
-            data_parallel_rank=self.data_parallel_rank or 0,
-            data_parallel_external_lb=data_parallel_external_lb,
-            data_parallel_size_local=data_parallel_size_local,
-            master_addr=self.master_addr,
-            master_port=self.master_port,
-            nnodes=self.nnodes,
-            node_rank=self.node_rank,
-            distributed_timeout_seconds=self.distributed_timeout_seconds,
-            cpu_distributed_timeout_seconds=self.cpu_distributed_timeout_seconds,
-            data_parallel_master_ip=data_parallel_address,
-            data_parallel_rpc_port=data_parallel_rpc_port,
-            data_parallel_backend=self.data_parallel_backend,
-            data_parallel_hybrid_lb=self.data_parallel_hybrid_lb,
-            is_moe_model=model_config.is_moe,
-            enable_expert_parallel=self.enable_expert_parallel,
-            enable_ep_weight_filter=self.enable_ep_weight_filter,
-            all2all_backend=self.all2all_backend,
-            enable_elastic_ep=self.enable_elastic_ep,
-            enable_dbo=self.enable_dbo,
-            ubatch_size=self.ubatch_size,
-            dbo_decode_token_threshold=self.dbo_decode_token_threshold,
-            dbo_prefill_token_threshold=self.dbo_prefill_token_threshold,
-            disable_nccl_for_dp_synchronization=self.disable_nccl_for_dp_synchronization,
-            enable_eplb=self.enable_eplb,
-            eplb_config=self.eplb_config,
-            expert_placement_strategy=self.expert_placement_strategy,
-            max_parallel_loading_workers=self.max_parallel_loading_workers,
-            disable_custom_all_reduce=self.disable_custom_all_reduce,
-            ray_workers_use_nsight=self.ray_workers_use_nsight,
-            ray_runtime_env=ray_runtime_env,
-            placement_group=placement_group,
-            distributed_executor_backend=self.distributed_executor_backend,
-            worker_cls=self.worker_cls,
-            worker_extension_cls=self.worker_extension_cls,
-            decode_context_parallel_size=self.decode_context_parallel_size,
-            dcp_comm_backend=self.dcp_comm_backend,
-            dcp_kv_cache_interleave_size=self.dcp_kv_cache_interleave_size,
-            cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
-            _api_process_count=self._api_process_count,
-            _api_process_rank=self._api_process_rank,
-            numa_bind=self.numa_bind,
-            numa_bind_nodes=self.numa_bind_nodes,
-            numa_bind_cpus=self.numa_bind_cpus,
-        )
 
         speculative_config = self.create_speculative_config(
             target_model_config=model_config,
@@ -2299,6 +2310,17 @@ class EngineArgs:
         assert model_config.max_model_len is not None, (
             "max_model_len must be set by this point"
         )
+        split_mtp_phase_pure = self.split_mtp_phase_pure
+        if split_mtp_phase_pure is None:
+            if self.mixed_prefill_step_latency_ms > 0:
+                split_mtp_phase_pure = False
+            elif (
+                self.enable_chunked_prefill
+                and model_config.runner_type == "generate"
+                and not model_config.is_encoder_decoder
+                and self.pipeline_parallel_size == 1
+            ):
+                split_mtp_phase_pure = True
         scheduler_config = SchedulerConfig(
             runner_type=model_config.runner_type,
             max_num_batched_tokens=self.max_num_batched_tokens,
@@ -2306,6 +2328,7 @@ class EngineArgs:
             max_model_len=model_config.max_model_len,
             enable_chunked_prefill=self.enable_chunked_prefill,
             disable_chunked_mm_input=self.disable_chunked_mm_input,
+            encoder_cache_size=self.encoder_cache_size,
             is_multimodal_model=model_config.is_multimodal_model,
             is_encoder_decoder=model_config.is_encoder_decoder,
             policy=self.scheduling_policy,
@@ -2315,6 +2338,10 @@ class EngineArgs:
             long_prefill_token_threshold=self.long_prefill_token_threshold,
             mixed_prefill_step_latency_ms=self.mixed_prefill_step_latency_ms,
             mixed_prefill_min_tokens=self.mixed_prefill_min_tokens,
+            split_mtp_phase_pure=split_mtp_phase_pure,
+            split_mtp_prefill_cap=self.split_mtp_prefill_cap,
+            short_prompt_chunk_tokens=self.short_prompt_chunk_tokens,
+            short_prompt_threshold=self.short_prompt_threshold,
             long_prefill_token_threshold_adaptive=(
                 self.long_prefill_token_threshold_adaptive
             ),
@@ -2485,6 +2512,7 @@ class EngineArgs:
 
         offload_config = OffloadConfig(
             offload_backend=self.offload_backend,
+            ple_offload=self.ple_offload,
             uva=UVAOffloadConfig(
                 cpu_offload_gb=self.cpu_offload_gb,
                 cpu_offload_params=self.cpu_offload_params,
@@ -2531,15 +2559,243 @@ class EngineArgs:
         # Checked here, once before any worker starts, and not in
         # VllmConfig.__post_init__: model construction rebuilds the config in
         # every worker while the first stage may already pin its tables.
-        from vllm.models.qwen4_exp.common.ple import check_ple_host_share
+        from vllm.models.qwen4_exp.common.ple import (
+            check_ple_host_share,
+            ple_disk_row_cache_bytes,
+        )
 
         check_ple_host_share(
             model_config.hf_text_config,
             parallel_config.tensor_parallel_size,
+            ple_disk_row_cache_bytes(config.kernel_config),
             policy=config.offload_config.ple,
         )
 
+        config.sm70_auto_profile_report = sm70_auto_report.to_dict()
+        config.sm70_admission_report = sm70_admission_report.to_dict()
+
         return config
+
+    def _create_parallel_config(
+        self, model_config: ModelConfig, headless: bool
+    ) -> ParallelConfig:
+        """Build the engine's ParallelConfig from the arguments and the model."""
+        ray_runtime_env = None
+        if is_ray_initialized():
+            # Ray Serve LLM calls `create_engine_config` in the context
+            # of a Ray task, therefore we check is_ray_initialized()
+            # as opposed to is_in_ray_actor().
+            import ray
+
+            ray_runtime_env = ray.get_runtime_context().runtime_env
+            # Avoid logging sensitive environment variables
+            sanitized_env = ray_runtime_env.to_dict() if ray_runtime_env else {}
+            if "env_vars" in sanitized_env:
+                sanitized_env["env_vars"] = {
+                    k: "***" for k in sanitized_env["env_vars"]
+                }
+            logger.info("Using ray runtime env (env vars redacted): %s", sanitized_env)
+
+        # Get the current placement group if Ray is initialized and
+        # we are in a Ray actor. If so, then the placement group will be
+        # passed to spawned processes.
+        placement_group = None
+        if is_in_ray_actor():
+            import ray
+
+            # This call initializes Ray automatically if it is not initialized,
+            # but we should not do this here.
+            placement_group = ray.util.get_current_placement_group()
+
+        assert not headless or not self.data_parallel_hybrid_lb, (
+            "data_parallel_hybrid_lb is not applicable in headless mode"
+        )
+        assert not (self.data_parallel_hybrid_lb and self.data_parallel_external_lb), (
+            "data_parallel_hybrid_lb and data_parallel_external_lb cannot both be True."
+        )
+        assert self.data_parallel_backend == "mp" or self.nnodes == 1, (
+            "nnodes > 1 is only supported with data_parallel_backend=mp"
+        )
+        inferred_data_parallel_rank = 0
+        if self.nnodes > 1:
+            world_size = (
+                self.data_parallel_size
+                * self.pipeline_parallel_size
+                * self.tensor_parallel_size
+            )
+            world_size_within_dp = (
+                self.pipeline_parallel_size * self.tensor_parallel_size
+            )
+            local_world_size = world_size // self.nnodes
+            assert world_size % self.nnodes == 0, (
+                f"world_size={world_size} must be divisible by nnodes={self.nnodes}."
+            )
+            assert self.node_rank < self.nnodes, (
+                f"node_rank={self.node_rank} must be less than nnodes={self.nnodes}."
+            )
+            inferred_data_parallel_rank = (
+                self.node_rank * local_world_size
+            ) // world_size_within_dp
+            if self.data_parallel_size > 1 and self.data_parallel_external_lb:
+                self.data_parallel_rank = inferred_data_parallel_rank
+                logger.info(
+                    "Inferred data_parallel_rank %d from node_rank %d for external lb",
+                    self.data_parallel_rank,
+                    self.node_rank,
+                )
+            elif self.data_parallel_size_local is None:
+                # Infer data parallel size local for internal dplb:
+                self.data_parallel_size_local = max(
+                    local_world_size // world_size_within_dp, 1
+                )
+        data_parallel_external_lb = (
+            self.data_parallel_external_lb or self.data_parallel_rank is not None
+        )
+        if (
+            self.data_parallel_size > 1
+            and data_parallel_external_lb
+            and not model_config.is_moe
+        ):
+            raise ValueError(
+                "Non-MoE models do not support external data parallel mode. "
+                "For external load balancing, launch independent vLLM "
+                "instances without --data-parallel-* arguments."
+            )
+        # Local DP rank = 1, use pure-external LB.
+        if data_parallel_external_lb:
+            assert self.data_parallel_rank is not None, (
+                "data_parallel_rank or node_rank must be specified if "
+                "data_parallel_external_lb is enable."
+            )
+            assert self.data_parallel_size_local in (1, None), (
+                "data_parallel_size_local must be 1 or None when data_parallel_rank "
+                "is set"
+            )
+            data_parallel_size_local = 1
+            # Use full external lb if we have local_size of 1.
+            self.data_parallel_hybrid_lb = False
+        elif self.data_parallel_size_local is not None:
+            data_parallel_size_local = self.data_parallel_size_local
+
+            if self.data_parallel_start_rank and not headless:
+                # Infer hybrid LB mode.
+                self.data_parallel_hybrid_lb = True
+
+            if self.data_parallel_hybrid_lb and data_parallel_size_local == 1:
+                # Use full external lb if we have local_size of 1.
+                logger.warning(
+                    "data_parallel_hybrid_lb is not eligible when "
+                    "data_parallel_size_local = 1, autoswitch to "
+                    "data_parallel_external_lb."
+                )
+                data_parallel_external_lb = True
+                self.data_parallel_hybrid_lb = False
+
+            if data_parallel_size_local == self.data_parallel_size:
+                # Disable hybrid LB mode if set for a single node
+                self.data_parallel_hybrid_lb = False
+
+            self.data_parallel_rank = (
+                self.data_parallel_start_rank or inferred_data_parallel_rank
+            )
+            if self.nnodes > 1:
+                logger.info(
+                    "Inferred data_parallel_rank %d from node_rank %d",
+                    self.data_parallel_rank,
+                    self.node_rank,
+                )
+        else:
+            assert not self.data_parallel_hybrid_lb, (
+                "data_parallel_size_local must be set to use data_parallel_hybrid_lb."
+            )
+
+            if self.data_parallel_backend == "ray" and (
+                envs.VLLM_RAY_DP_PACK_STRATEGY == "span"
+            ):
+                # Data parallel size defaults to 1 if DP ranks are spanning
+                # multiple nodes
+                data_parallel_size_local = 1
+            else:
+                # Otherwise local DP size defaults to global DP size if not set
+                data_parallel_size_local = self.data_parallel_size
+
+        # DP address, used in multi-node case for torch distributed group
+        # and ZMQ sockets.
+        if self.data_parallel_address is None:
+            if self.data_parallel_backend == "ray":
+                host_ip = get_ip()
+                logger.info(
+                    "Using host IP %s as ray-based data parallel address", host_ip
+                )
+                data_parallel_address = host_ip
+            else:
+                assert self.data_parallel_backend == "mp", (
+                    "data_parallel_backend can only be ray or mp, got %s",
+                    self.data_parallel_backend,
+                )
+                data_parallel_address = (
+                    self.master_addr or ParallelConfig.data_parallel_master_ip
+                )
+        else:
+            data_parallel_address = self.data_parallel_address
+
+        # This port is only used when there are remote data parallel engines,
+        # otherwise the local IPC transport is used.
+        data_parallel_rpc_port = (
+            self.data_parallel_rpc_port
+            if (self.data_parallel_rpc_port is not None)
+            else ParallelConfig.data_parallel_rpc_port
+        )
+
+        return ParallelConfig(
+            pipeline_parallel_size=self.pipeline_parallel_size,
+            tensor_parallel_size=self.tensor_parallel_size,
+            prefill_context_parallel_size=self.prefill_context_parallel_size,
+            data_parallel_size=self.data_parallel_size,
+            data_parallel_rank=self.data_parallel_rank or 0,
+            data_parallel_external_lb=data_parallel_external_lb,
+            data_parallel_size_local=data_parallel_size_local,
+            master_addr=self.master_addr,
+            master_port=self.master_port,
+            nnodes=self.nnodes,
+            node_rank=self.node_rank,
+            distributed_timeout_seconds=self.distributed_timeout_seconds,
+            cpu_distributed_timeout_seconds=self.cpu_distributed_timeout_seconds,
+            data_parallel_master_ip=data_parallel_address,
+            data_parallel_rpc_port=data_parallel_rpc_port,
+            data_parallel_backend=self.data_parallel_backend,
+            data_parallel_hybrid_lb=self.data_parallel_hybrid_lb,
+            is_moe_model=model_config.is_moe,
+            enable_expert_parallel=self.enable_expert_parallel,
+            enable_ep_weight_filter=self.enable_ep_weight_filter,
+            all2all_backend=self.all2all_backend,
+            enable_elastic_ep=self.enable_elastic_ep,
+            enable_dbo=self.enable_dbo,
+            ubatch_size=self.ubatch_size,
+            dbo_decode_token_threshold=self.dbo_decode_token_threshold,
+            dbo_prefill_token_threshold=self.dbo_prefill_token_threshold,
+            disable_nccl_for_dp_synchronization=self.disable_nccl_for_dp_synchronization,
+            enable_eplb=self.enable_eplb,
+            eplb_config=self.eplb_config,
+            expert_placement_strategy=self.expert_placement_strategy,
+            max_parallel_loading_workers=self.max_parallel_loading_workers,
+            disable_custom_all_reduce=self.disable_custom_all_reduce,
+            ray_workers_use_nsight=self.ray_workers_use_nsight,
+            ray_runtime_env=ray_runtime_env,
+            placement_group=placement_group,
+            distributed_executor_backend=self.distributed_executor_backend,
+            worker_cls=self.worker_cls,
+            worker_extension_cls=self.worker_extension_cls,
+            decode_context_parallel_size=self.decode_context_parallel_size,
+            dcp_comm_backend=self.dcp_comm_backend,
+            dcp_kv_cache_interleave_size=self.dcp_kv_cache_interleave_size,
+            cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
+            _api_process_count=self._api_process_count,
+            _api_process_rank=self._api_process_rank,
+            numa_bind=self.numa_bind,
+            numa_bind_nodes=self.numa_bind_nodes,
+            numa_bind_cpus=self.numa_bind_cpus,
+        )
 
     def _check_feature_supported(self):
         """Raise an error if the feature is not supported."""

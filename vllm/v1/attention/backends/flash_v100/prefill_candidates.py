@@ -17,7 +17,12 @@ from vllm.v1.attention.backends.flash_v100 import ops as _ops
 from vllm.v1.attention.backends.flash_v100 import routing as _routing
 from vllm.v1.attention.backends.flash_v100.plan import routing as _plan
 from vllm.v1.attention.backends.flash_v100.workspace import V100Workspace
-from vllm.v1.attention.kv_codecs import FP8_E4M3, KVCodec, resolve_kv_codec
+from vllm.v1.attention.kv_codecs import (
+    FP8_E4M3,
+    INT8_PER_TOKEN_HEAD,
+    KVCodec,
+    resolve_kv_codec,
+)
 
 
 @dataclass(frozen=True)
@@ -143,6 +148,7 @@ class PrefillExecutor:
             value_cache=request.value_cache,
             causal=request.causal,
             window_size=request.window_size,
+            seq_len=request.seq_len,
         )
 
 
@@ -278,18 +284,20 @@ class Fa2Prefill(SequenceCandidate):
                 cu_k=cu_k,
                 q_len=request.q_len,
                 seq_len=request.seq_len,
-                out_dest=fa2_out_dest: self.executor.ops.try_fa2(
-                    request.q_seq,
-                    fa2_key,
-                    fa2_value,
-                    cu_seqlens_q=cu_q,
-                    cu_seqlens_k=cu_k,
-                    max_seqlen_q=request.q_len,
-                    max_seqlen_k=request.seq_len,
-                    softmax_scale=self.executor.config.scale,
-                    causal=request.causal,
-                    window_size=request.window_size,
-                    out=out_dest,
+                out_dest=fa2_out_dest: (
+                    self.executor.ops.try_fa2(
+                        request.q_seq,
+                        fa2_key,
+                        fa2_value,
+                        cu_seqlens_q=cu_q,
+                        cu_seqlens_k=cu_k,
+                        max_seqlen_q=request.q_len,
+                        max_seqlen_k=request.seq_len,
+                        softmax_scale=self.executor.config.scale,
+                        causal=request.causal,
+                        window_size=request.window_size,
+                        out=out_dest,
+                    )
                 ),
             )
         else:
@@ -309,22 +317,26 @@ class Fa2Prefill(SequenceCandidate):
                 q_len=request.q_len,
                 seq_len=request.seq_len,
                 out_dest=fa2_out_dest,
-                i=request.i: self.executor.ops.try_fa2(
-                    request.q_seq,
-                    request.key_cache,
-                    request.value_cache,
-                    cu_seqlens_q=cu_q,
-                    cu_seqlens_k=None,
-                    max_seqlen_q=request.q_len,
-                    max_seqlen_k=request.seq_len,
-                    softmax_scale=self.executor.config.scale,
-                    causal=request.causal,
-                    window_size=request.window_size,
-                    out=out_dest,
-                    seqused_k=request.attn_metadata.seq_lens[request.i : request.i + 1],
-                    block_table=request.attn_metadata.block_table[
-                        request.i : request.i + 1
-                    ],
+                i=request.i: (
+                    self.executor.ops.try_fa2(
+                        request.q_seq,
+                        request.key_cache,
+                        request.value_cache,
+                        cu_seqlens_q=cu_q,
+                        cu_seqlens_k=None,
+                        max_seqlen_q=request.q_len,
+                        max_seqlen_k=request.seq_len,
+                        softmax_scale=self.executor.config.scale,
+                        causal=request.causal,
+                        window_size=request.window_size,
+                        out=out_dest,
+                        seqused_k=request.attn_metadata.seq_lens[
+                            request.i : request.i + 1
+                        ],
+                        block_table=request.attn_metadata.block_table[
+                            request.i : request.i + 1
+                        ],
+                    )
                 ),
             )
         if fa2_paged_out is None:
@@ -382,15 +394,15 @@ class ContiguousBhmdPrefill(SequenceCandidate):
             heads_kv=request.num_kv_heads,
             head_dim=request.head_dim,
             block_size=request.block_size,
-            fn=lambda q_bhmd=q_bhmd,
-            k_bhmd=k_bhmd,
-            v_bhmd=v_bhmd: self.executor.ops.bhmd(
-                q_bhmd,
-                k_bhmd,
-                v_bhmd,
-                causal=request.causal,
-                softmax_scale=self.executor.config.scale,
-                window_size=request.window_size,
+            fn=lambda q_bhmd=q_bhmd, k_bhmd=k_bhmd, v_bhmd=v_bhmd: (
+                self.executor.ops.bhmd(
+                    q_bhmd,
+                    k_bhmd,
+                    v_bhmd,
+                    causal=request.causal,
+                    softmax_scale=self.executor.config.scale,
+                    window_size=request.window_size,
+                )
             ),
         )
         request.out_view[request.start : request.end].copy_(
@@ -446,18 +458,20 @@ class ContiguousDensePrefill(SequenceCandidate):
                 cu_k=cu_k,
                 q_len=request.q_len,
                 seq_len=request.seq_len,
-                out_dest=fa2_out_dest: self.executor.ops.try_fa2(
-                    request.q_seq,
-                    k_dense,
-                    v_dense,
-                    cu_seqlens_q=cu_q,
-                    cu_seqlens_k=cu_k,
-                    max_seqlen_q=request.q_len,
-                    max_seqlen_k=request.seq_len,
-                    softmax_scale=self.executor.config.scale,
-                    causal=request.causal,
-                    window_size=request.window_size,
-                    out=out_dest,
+                out_dest=fa2_out_dest: (
+                    self.executor.ops.try_fa2(
+                        request.q_seq,
+                        k_dense,
+                        v_dense,
+                        cu_seqlens_q=cu_q,
+                        cu_seqlens_k=cu_k,
+                        max_seqlen_q=request.q_len,
+                        max_seqlen_k=request.seq_len,
+                        softmax_scale=self.executor.config.scale,
+                        causal=request.causal,
+                        window_size=request.window_size,
+                        out=out_dest,
+                    )
                 ),
             )
         if fa2_out is not None:
@@ -475,15 +489,15 @@ class ContiguousDensePrefill(SequenceCandidate):
                 heads_kv=request.num_kv_heads,
                 head_dim=request.head_dim,
                 block_size=request.block_size,
-                fn=lambda q_seq=request.q_seq,
-                k_dense=k_dense,
-                v_dense=v_dense: self.executor.ops.dense(
-                    request.q_seq,
-                    k_dense,
-                    v_dense,
-                    causal=request.causal,
-                    softmax_scale=self.executor.config.scale,
-                    window_size=request.window_size,
+                fn=lambda q_seq=request.q_seq, k_dense=k_dense, v_dense=v_dense: (
+                    self.executor.ops.dense(
+                        request.q_seq,
+                        k_dense,
+                        v_dense,
+                        causal=request.causal,
+                        softmax_scale=self.executor.config.scale,
+                        window_size=request.window_size,
+                    )
                 ),
             )
         return PrefillResult(out_seq, out_is_destination, False)
@@ -515,9 +529,11 @@ class Fp8BridgePrefill(SequenceCandidate):
             self.executor.ops.log_fp8_bridge(self.executor.config)
             record(
                 "prefill_prefix_fp8_e4m3_bridge"
-                if self.executor.config.kv_codec is FP8_E4M3
+                if self.executor.config.kv_codec in (FP8_E4M3, INT8_PER_TOKEN_HEAD)
                 else "prefill_prefix_fp8_e5m2_bridge"
             )
+        elif self.executor.config.kv_codec is INT8_PER_TOKEN_HEAD:
+            return _run_int8_pth_paged_prefill_fallback(self.executor, request)
         else:
             out_seq = self.executor.ops.paged(
                 request.q_seq,
@@ -535,9 +551,49 @@ class Fp8BridgePrefill(SequenceCandidate):
         return PrefillResult(out_seq, out_is_destination, False)
 
 
+def _run_int8_pth_paged_prefill_fallback(
+    executor: PrefillExecutor, request: PrefillRequest
+) -> PrefillResult:
+    from vllm.v1.attention.kv_codecs import per_token_head_scales_for_kv_views
+    from vllm.v1.attention.ops.triton_unified_attention import unified_attention
+    from vllm.v1.kv_cache_interface import KVQuantMode
+
+    k_scales, v_scales = per_token_head_scales_for_kv_views(
+        request.key_cache, request.value_cache
+    )
+    q_flat = request.q_seq.squeeze(0)
+    out_slice = request.out_view[request.start : request.end]
+    cu_q = torch.tensor([0, request.q_len], dtype=torch.int32, device=q_flat.device)
+    unified_attention(
+        q=q_flat,
+        k=request.key_cache,
+        v=request.value_cache,
+        out=out_slice,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=request.q_len,
+        seqused_k=request.attn_metadata.seq_lens[request.i : request.i + 1],
+        max_seqlen_k=request.seq_len,
+        softmax_scale=executor.config.scale,
+        causal=request.causal,
+        window_size=request.window_size,
+        block_table=request.attn_metadata.block_table[request.i : request.i + 1],
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        kv_quant_mode=KVQuantMode.INT8_PER_TOKEN_HEAD,
+        k_scale_cache=k_scales,
+        v_scale_cache=v_scales,
+    )
+    return PrefillResult(out_slice.unsqueeze(0), True, False)
+
+
 class SplitKvPrefill(SequenceCandidate):
     def admit(self, request: PrefillRequest) -> bool:
-        return request.use_splitkv
+        return (
+            request.use_splitkv
+            and self.executor.config.kv_codec is not INT8_PER_TOKEN_HEAD
+        )
 
     def run(
         self, request: PrefillRequest, record: _plan.RecordRoute
@@ -553,22 +609,22 @@ class SplitKvPrefill(SequenceCandidate):
             heads_kv=request.num_kv_heads,
             head_dim=request.head_dim,
             block_size=request.block_size,
-            fn=lambda q_seq=request.q_seq,
-            i=request.i,
-            seq_len=request.seq_len: self.executor.ops.splitkv(
-                request.q_seq,
-                request.key_cache,
-                request.value_cache,
-                request.attn_metadata.block_table[request.i : request.i + 1],
-                request.attn_metadata.seq_lens[request.i : request.i + 1],
-                softmax_scale=self.executor.config.scale,
-                kv_cache_dtype=self.executor.config.kv_cache_dtype,
-                k_scale=float(request.layer._k_scale_float),
-                v_scale=float(request.layer._v_scale_float),
-                causal=request.causal,
-                window_size=request.window_size,
-                split_kv_tokens=self.executor.config.policy.prefill_split_kv_tokens,
-                max_seq_len_hint=request.seq_len,
+            fn=lambda q_seq=request.q_seq, i=request.i, seq_len=request.seq_len: (
+                self.executor.ops.splitkv(
+                    request.q_seq,
+                    request.key_cache,
+                    request.value_cache,
+                    request.attn_metadata.block_table[request.i : request.i + 1],
+                    request.attn_metadata.seq_lens[request.i : request.i + 1],
+                    softmax_scale=self.executor.config.scale,
+                    kv_cache_dtype=self.executor.config.kv_cache_dtype,
+                    k_scale=float(request.layer._k_scale_float),
+                    v_scale=float(request.layer._v_scale_float),
+                    causal=request.causal,
+                    window_size=request.window_size,
+                    split_kv_tokens=self.executor.config.policy.prefill_split_kv_tokens,
+                    max_seq_len_hint=request.seq_len,
+                )
             ),
         )
         return PrefillResult(out_seq, out_is_destination, False)
@@ -581,6 +637,8 @@ class PagedPrefill(SequenceCandidate):
     def run(
         self, request: PrefillRequest, record: _plan.RecordRoute
     ) -> PrefillResult | None:
+        if self.executor.config.kv_codec is INT8_PER_TOKEN_HEAD:
+            return _run_int8_pth_paged_prefill_fallback(self.executor, request)
         out_is_destination = False
         out_seq = self.executor.ops.run_paged(
             route="prefill_prefix_paged",
@@ -658,7 +716,6 @@ class NoncausalBatch(BatchCandidate):
     def admit(self, request: PrefillBatchRequest) -> bool:
         return (
             self.executor.config.policy.use_flash_v100_prefill_paged
-            and (not request.causal)
             and self.executor.ops.is_draft_layer(request.layer)
             and (request.anchor_lens is None)
             and (
@@ -667,18 +724,18 @@ class NoncausalBatch(BatchCandidate):
                     request.num_seqs == 1
                     and (
                         self.executor.ops.supports_bmhd
-                        and request.block_size in (1024, 2048)
+                        and request.block_size in (576, 640, 1024, 1152, 2048)
                         or request.block_size in self.executor.ops.split_pages
                     )
                     and (request.max_query_len == 8)
-                    and (request.query.shape[1:] == (8, 128))
+                    and (request.query.shape[1:] in ((4, 128), (8, 128)))
                     and (request.query.dtype == torch.float16)
                     and (
                         request.key_cache.dtype
                         == request.value_cache.dtype
                         == torch.float16
                     )
-                    and (request.window_size == (2047, 2047))
+                    and (request.window_size in ((2047, 2047), (2047, 0), (-1, -1)))
                 )
             )
             and (0 < request.max_query_len <= 16)

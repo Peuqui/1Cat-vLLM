@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -9,6 +11,7 @@ import torch.nn as nn
 
 from vllm.config import SpeculativeConfig, VllmConfig, get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
+from vllm.config.kernel import resolve_adaptive_verify
 from vllm.config.sm70_moe import unquantized_moe_policy
 from vllm.distributed.parallel_state import GraphCaptureContext
 from vllm.forward_context import BatchDescriptor, set_forward_context
@@ -33,11 +36,16 @@ from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+from vllm.v1.worker.gpu.spec_decode import sm70_sparse_target as _sparse_target
+from vllm.v1.worker.gpu.spec_decode.draft_vocab import DraftVocab, make_draft_vocab
 from vllm.v1.worker.gpu.spec_decode.eagle.cudagraph import (
     DecodeEagleCudaGraphManager,
     PrefillEagleCudaGraphManager,
 )
-from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
+from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
+    get_target_lm_head,
+    load_eagle_model,
+)
 from vllm.v1.worker.gpu.spec_decode.speculator import TargetSamplingHooks
 
 logger = init_logger(__name__)
@@ -134,6 +142,10 @@ class EagleSpeculator(TargetSamplingHooks):
         self.arange = torch.arange(
             self.max_num_reqs + 1, dtype=torch.int32, device="cpu"
         )
+        self._draft_seq_lens_max_cpu = torch.full(
+            (self.max_num_reqs,), self.max_model_len, dtype=torch.int32
+        )
+        self._draft_seq_lens_cpu_upper_bound: torch.Tensor | None = None
 
         self.supports_mm_inputs = MULTIMODAL_REGISTRY.supports_multimodal_inputs(
             self.draft_model_config
@@ -193,6 +205,7 @@ class EagleSpeculator(TargetSamplingHooks):
         # Optionally record every draft decode step in one graph, so the
         # per-step host work (slot mappings, metadata) leaves the critical path.
         self.multistep_cudagraph_manager: DecodeEagleCudaGraphManager | None = None
+        self.adaptive_multistep_managers: dict[int, DecodeEagleCudaGraphManager] = {}
         if (
             cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
             and self.num_speculative_steps > 2
@@ -205,6 +218,28 @@ class EagleSpeculator(TargetSamplingHooks):
                 decode_query_len=1,
             )
             self.multistep_cudagraph_manager.pool = self.prefill_cudagraph_manager.pool
+            plan = resolve_adaptive_verify(
+                self.speculative_config,
+                self.vllm_config.kernel_config,
+                self.num_speculative_steps,
+            )
+            if plan is not None and plan.rule == "mtp_bands":
+                for k in range(plan.min_tokens, self.num_speculative_steps):
+                    mgr = DecodeEagleCudaGraphManager(
+                        self.vllm_config,
+                        self.device,
+                        cudagraph_mode,
+                        decode_query_len=1,
+                    )
+                    single_descs = [
+                        d
+                        for d in mgr._capture_descs.get(CUDAGraphMode.FULL, [])
+                        if d.num_tokens == 1 and d.num_reqs == 1
+                    ]
+                    if single_descs:
+                        mgr._capture_descs = {CUDAGraphMode.FULL: single_descs}
+                        mgr.pool = self.prefill_cudagraph_manager.pool
+                        self.adaptive_multistep_managers[k] = mgr
 
         # These routines execute serially in the runner. Share the capture
         # stream's library workspaces while keeping target/draft graph pools
@@ -217,6 +252,7 @@ class EagleSpeculator(TargetSamplingHooks):
                 self.prefill_cudagraph_manager,
                 self.decode_cudagraph_manager,
                 self.multistep_cudagraph_manager,
+                *self.adaptive_multistep_managers.values(),
             ):
                 if manager is not None:
                     manager.capture_context = capture_context
@@ -228,6 +264,7 @@ class EagleSpeculator(TargetSamplingHooks):
         ).keys()
 
         self.model = load_eagle_model(target_model, self.vllm_config)
+        self.draft_vocab = self._maybe_make_draft_vocab(target_model)
         self._validate_local_argmax_reduction()
         # A target that keeps the drafter's input hidden state in a persistent
         # buffer of the same shape (e.g. HC multi-stream MTP input) is read in
@@ -262,6 +299,7 @@ class EagleSpeculator(TargetSamplingHooks):
         self.draft_attn_layer_names = set(all_attn_layers) - set(
             target_attn_layer_names
         )
+        _sparse_target.maybe_warmup_sparse_target(self)
 
     def set_attn(
         self,
@@ -294,12 +332,13 @@ class EagleSpeculator(TargetSamplingHooks):
             return ()
 
         text_config = self.draft_model_config.hf_text_config
+        tp_size = self.vllm_config.parallel_config.tensor_parallel_size
         if not (
             self.draft_model_config.get_num_experts() == 512
             and int(getattr(text_config, "num_experts_per_tok", 0)) == 10
             and self.draft_model_config.get_hidden_size() == 2560
             and int(getattr(text_config, "moe_intermediate_size", 0)) == 640
-            and self.vllm_config.parallel_config.tensor_parallel_size == 4
+            and tp_size in (1, 2, 4)
         ):
             return ()
         self._sm70_mtp_moe_warmed = True
@@ -343,6 +382,74 @@ class EagleSpeculator(TargetSamplingHooks):
         return tuple(warmed)
 
     @torch.inference_mode()
+    def run_kv_only_prefill(
+        self,
+        num_tokens: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+    ) -> bool:
+        fn = getattr(self.model, "forward_kv_only", None)
+        if fn is None:
+            return False
+        batch_descriptor = BatchDescriptor(num_tokens=num_tokens)
+        with set_forward_context(
+            attn_metadata,
+            self.vllm_config,
+            num_tokens=num_tokens,
+            cudagraph_runtime_mode=CUDAGraphMode.NONE,
+            num_tokens_across_dp=num_tokens_across_dp,
+            slot_mapping=slot_mappings,
+            batch_descriptor=batch_descriptor,
+        ):
+            draft_ctx = getattr(self.model, "draft_forward_context", None)
+            hc_ctx: AbstractContextManager[Any] = (
+                draft_ctx() if draft_ctx is not None else nullcontext()
+            )
+            with hc_ctx:
+                return bool(
+                    fn(
+                        input_ids=self.input_buffers.input_ids[:num_tokens],
+                        positions=self.input_buffers.positions[:num_tokens],
+                        hidden_states=self.hidden_states[:num_tokens],
+                    )
+                )
+
+    @torch.inference_mode()
+    def run_last_rows_prefill(
+        self,
+        num_tokens: int,
+        row_indices: torch.Tensor,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        fn = getattr(self.model, "forward_last_rows", None)
+        if fn is None:
+            return None
+        batch_descriptor = BatchDescriptor(num_tokens=num_tokens)
+        with set_forward_context(
+            attn_metadata,
+            self.vllm_config,
+            num_tokens=num_tokens,
+            cudagraph_runtime_mode=CUDAGraphMode.NONE,
+            num_tokens_across_dp=num_tokens_across_dp,
+            slot_mapping=slot_mappings,
+            batch_descriptor=batch_descriptor,
+        ):
+            draft_ctx = getattr(self.model, "draft_forward_context", None)
+            hc_ctx: AbstractContextManager[Any] = (
+                draft_ctx() if draft_ctx is not None else nullcontext()
+            )
+            with hc_ctx:
+                return fn(
+                    input_ids=self.input_buffers.input_ids[:num_tokens],
+                    positions=self.input_buffers.positions[:num_tokens],
+                    hidden_states=self.hidden_states[:num_tokens],
+                    row_indices=row_indices,
+                )
+
+    @torch.inference_mode()
     def run_model(
         self,
         num_tokens: int,
@@ -376,12 +483,20 @@ class EagleSpeculator(TargetSamplingHooks):
                 )
                 inputs_embeds = self.inputs_embeds[:num_tokens]
 
-            ret_hidden_states = self.model(
-                input_ids=self.input_buffers.input_ids[:num_tokens],
-                positions=self.input_buffers.positions[:num_tokens],
-                hidden_states=self.hidden_states[:num_tokens],
-                inputs_embeds=inputs_embeds,
+            # Models whose compiled draft forward must not enter a Python
+            # context (e.g. ContextVar.set under Dynamo) expose the context for
+            # this uncompiled caller instead.
+            draft_ctx = getattr(self.model, "draft_forward_context", None)
+            hc_ctx: AbstractContextManager[Any] = (
+                draft_ctx() if draft_ctx is not None else nullcontext()
             )
+            with hc_ctx:
+                ret_hidden_states = self.model(
+                    input_ids=self.input_buffers.input_ids[:num_tokens],
+                    positions=self.input_buffers.positions[:num_tokens],
+                    hidden_states=self.hidden_states[:num_tokens],
+                    inputs_embeds=inputs_embeds,
+                )
         # Some MTP models declare a single-tensor contract but return
         # (logits_hidden, feedback_hidden) for final-norm correctness.
         if isinstance(ret_hidden_states, tuple):
@@ -390,6 +505,12 @@ class EagleSpeculator(TargetSamplingHooks):
             last_hidden_states = ret_hidden_states
             hidden_states = ret_hidden_states
         return last_hidden_states, hidden_states
+
+    def capture_target_sampler(self, model: nn.Module, rejection_sampler) -> None:
+        if rejection_sampler is not None:
+            _sparse_target.maybe_capture_sparse_target_graphs(
+                self, model, rejection_sampler
+            )
 
     def try_sample_target(
         self,
@@ -401,22 +522,15 @@ class EagleSpeculator(TargetSamplingHooks):
         *,
         allow_graph: bool = True,
     ):
-        """Compact top-k target sampling for argmax drafts (SM70, opt-in)."""
-        if self.draft_logits is not None or not getattr(
-            self.vllm_config.kernel_config, "sm70_sparse_target_sampling", False
-        ):
-            return None
-        from vllm.v1.worker.gpu.spec_decode.sm70_sparse_target import (
-            try_greedy_draft_sparse_rejection,
-        )
-
-        return try_greedy_draft_sparse_rejection(
+        """Compact top-k target sampling for argmax drafts."""
+        return _sparse_target.maybe_sample_sparse_target(
+            self,
             model,
             rejection_sampler,
             hidden_states,
             input_batch,
             grammar_output,
-            reference_check=self.vllm_config.kernel_config.sm70_sparse_target_reference_check,
+            allow_graph=allow_graph,
         )
 
     def _validate_local_argmax_reduction(self) -> None:
@@ -438,6 +552,26 @@ class EagleSpeculator(TargetSamplingHooks):
             "(communication: O(2*tp_size) vs O(vocab_size))."
         )
 
+    def _maybe_make_draft_vocab(self, target_model: nn.Module) -> DraftVocab | None:
+        token_map = self.speculative_config.draft_token_map
+        if token_map is None:
+            return None
+        target_language_model = (
+            target_model.get_language_model()
+            if hasattr(target_model, "get_language_model")
+            else target_model
+        )
+        target_lm_head = get_target_lm_head(target_model, target_language_model)
+        if target_lm_head is None:
+            raise ValueError("draft_token_map requires the target lm_head.")
+        return make_draft_vocab(
+            token_map,
+            self.vllm_config.model_config,
+            self.model,
+            target_lm_head,
+            self.speculative_config.draft_token_map_sha256,
+        )
+
     def _sample_draft(
         self,
         hidden_states: torch.Tensor,
@@ -446,8 +580,14 @@ class EagleSpeculator(TargetSamplingHooks):
         draft_step: torch.Tensor,
         draft_logits: torch.Tensor | None,
     ) -> torch.Tensor:
+        draft_vocab = self.draft_vocab
         if draft_logits is not None:
             logits = self.model.compute_logits(hidden_states)
+            if draft_vocab is not None:
+                # Rejection sampling reads the proposal over the full vocab.
+                logits = draft_vocab.scatter(
+                    draft_vocab.restrict(logits), self.vocab_size
+                )
             # This drafter's position contract keys the proposed token at pos + 1.
             return gumbel_sample(
                 logits,
@@ -462,9 +602,12 @@ class EagleSpeculator(TargetSamplingHooks):
                 use_fp64=self.use_fp64_gumbel,
             )
         if self.use_local_argmax_reduction:
-            return self.model.get_top_tokens(hidden_states)
+            top = self.model.get_top_tokens(hidden_states)
+            return top if draft_vocab is None else draft_vocab.col_to_target[top]
         logits = self.model.compute_logits(hidden_states)
-        return logits.argmax(dim=-1)
+        if draft_vocab is None:
+            return logits.argmax(dim=-1)
+        return draft_vocab.target_ids[draft_vocab.restrict(logits).argmax(dim=-1)]
 
     def _mtp_prefill_begin(self) -> None:
         if self.share_mtp_topk_indices:
@@ -496,6 +639,43 @@ class EagleSpeculator(TargetSamplingHooks):
         pos = self.input_buffers.positions[last_token_indices]
         idx_mapping = self.idx_mapping[:num_reqs]
 
+        # Profile the full draft so its first compilation sees multiple rows.
+        # Skip the shortcut while compiling/warming FULL CUDA graphs so the
+        # pre-capture warmup executes and AOT-compiles self.run_model before
+        # entering torch.cuda.graph(...) capture.
+        from vllm.compilation.sm70_decode_graph import is_sm70_decode_graph_compiling
+
+        if (
+            cudagraph_runtime_mode == CUDAGraphMode.NONE
+            and (mm_inputs is None or not mm_inputs[0])
+            and attn_metadata is not None
+            and num_tokens > 64
+            and 0 < num_reqs <= 64
+            and not torch.cuda.is_current_stream_capturing()
+            and not is_sm70_decode_graph_compiling()
+        ):
+            shortcut = self.run_last_rows_prefill(
+                num_tokens,
+                last_token_indices,
+                attn_metadata,
+                slot_mappings,
+                num_tokens_across_dp=num_tokens_across_dp,
+            )
+            if shortcut is not None:
+                sample_hidden_states, multi_hidden_sel = shortcut
+                self.draft_tokens[:num_reqs, 0] = self._sample_draft(
+                    sample_hidden_states,
+                    idx_mapping,
+                    pos,
+                    self.current_draft_step,
+                    self.draft_logits,
+                )
+                self.hidden_states[:num_reqs] = multi_hidden_sel
+                self.input_buffers.positions[:num_reqs] = pos
+                if self.draft_step_listener is not None:
+                    self.draft_step_listener(self.draft_tokens, self.current_draft_step)
+                return
+
         last_hidden_states, hidden_states = self.run_model(
             num_tokens,
             attn_metadata,
@@ -524,8 +704,20 @@ class EagleSpeculator(TargetSamplingHooks):
         skip_attn: bool,
         batch_desc: BatchExecutionDescriptor,
         num_tokens_across_dp: torch.Tensor | None,
+        active_spec_steps: int | None = None,
     ) -> None:
-        multistep = getattr(self, "multistep_cudagraph_manager", None)
+        steps = (
+            self.num_speculative_steps
+            if active_spec_steps is None
+            else max(1, min(int(active_spec_steps), self.num_speculative_steps))
+        )
+        if steps <= 1:
+            return
+        multistep = (
+            getattr(self, "multistep_cudagraph_manager", None)
+            if steps == self.num_speculative_steps
+            else getattr(self, "adaptive_multistep_managers", {}).get(steps)
+        )
         if (
             multistep is not None
             and self.vllm_config.kernel_config.capture_all_draft_steps
@@ -539,7 +731,7 @@ class EagleSpeculator(TargetSamplingHooks):
         query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
         idx_mapping = self.idx_mapping[:num_reqs]
 
-        for step in range(1, self.num_speculative_steps):
+        for step in range(1, steps):
             attn_metadata = None
             slot_mappings_by_layer = None
             if not skip_attn:
@@ -587,13 +779,16 @@ class EagleSpeculator(TargetSamplingHooks):
         slot_mappings: dict[str, torch.Tensor] | None,
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+        *,
+        steps: int | None = None,
     ) -> None:
         """Every draft decode step with its own slot mappings and metadata."""
         del attn_metadata, slot_mappings
+        num_steps = self.num_speculative_steps if steps is None else steps
         positions = self.input_buffers.positions[:num_reqs]
         query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
         idx_mapping = self.idx_mapping[:num_reqs]
-        for step in range(1, self.num_speculative_steps):
+        for step in range(1, num_steps):
             step_slot_mappings = self.block_tables.compute_slot_mappings(
                 idx_mapping,
                 query_start_loc,
@@ -675,6 +870,19 @@ class EagleSpeculator(TargetSamplingHooks):
         query_start_loc_cpu = torch.clamp(
             self.arange[: num_reqs_padded + 1], max=num_reqs
         )
+        upper = getattr(self, "_draft_seq_lens_cpu_upper_bound", None)
+        if upper is None or upper.numel() < num_reqs:
+            # Capture and dummy runs: the longest sequence any request can reach.
+            upper = self._draft_seq_lens_max_cpu[:num_reqs_padded]
+        elif upper.numel() < num_reqs_padded:
+            upper = torch.cat(
+                [
+                    upper[:num_reqs],
+                    self._draft_seq_lens_max_cpu[num_reqs:num_reqs_padded],
+                ]
+            )
+        else:
+            upper = upper[:num_reqs_padded]
         block_tables = [
             x[:num_reqs_padded] for x in self.block_tables.input_block_tables
         ]
@@ -693,6 +901,7 @@ class EagleSpeculator(TargetSamplingHooks):
             block_tables=block_tables,
             slot_mappings=slot_mappings,
             kv_cache_config=self.kv_cache_config,
+            seq_lens_cpu_upper_bound=upper,
         )
         return attn_metadata
 
@@ -707,6 +916,7 @@ class EagleSpeculator(TargetSamplingHooks):
         # Reset indices to zeros to prevent stale values from prior
         # dummy runs to cause out-of-bounds indexing during capture.
         self.last_token_indices.zero_()
+        self._draft_seq_lens_cpu_upper_bound = None
 
         # Capture the prefill routine (model forward + compute_logits +
         # sample).
@@ -763,6 +973,29 @@ class EagleSpeculator(TargetSamplingHooks):
             finally:
                 self._mtp_decode_end()
 
+        adaptive_multistep = getattr(self, "adaptive_multistep_managers", {})
+        if adaptive_multistep:
+            self._mtp_decode_begin()
+            try:
+                for k, mgr in sorted(adaptive_multistep.items()):
+                    mgr.capture(
+                        partial(self._generate_all_draft_steps, steps=k),
+                        self.model_state,
+                        self.input_buffers,
+                        self.block_tables,
+                        self.attn_groups,
+                        self.kv_cache_config,
+                        progress_bar_desc=(
+                            f"Capturing single-graph adaptive MTP draft (k={k})"
+                        ),
+                    )
+                logger.info(
+                    "Captured single-graph adaptive MTP draft decode shapes for k=%s.",
+                    sorted(adaptive_multistep),
+                )
+            finally:
+                self._mtp_decode_end()
+
     @torch.inference_mode()
     def propose(
         self,
@@ -794,10 +1027,21 @@ class EagleSpeculator(TargetSamplingHooks):
         sampled_token_ids_cpu: np.ndarray | None = None,
         num_sampled_tokens_cpu: np.ndarray | None = None,
         all_token_ids_cpu: np.ndarray | None = None,
+        active_spec_steps: int | None = None,
     ) -> torch.Tensor:
         num_tokens = input_batch.num_tokens_after_padding
         num_reqs = input_batch.num_reqs
         max_query_len = input_batch.num_scheduled_tokens.max()
+        # Draft steps advance each request by at most num_speculative_steps
+        # positions past the target step. A CPU upper bound lets the attention
+        # builders pick their routes without a device-to-host seq_lens sync,
+        # which stalled every draft step and broke single-graph capture.
+        upper = getattr(input_batch, "seq_lens_cpu_upper_bound", None)
+        self._draft_seq_lens_cpu_upper_bound = (
+            torch.clamp(upper + self.num_speculative_steps, max=self.max_model_len)
+            if isinstance(upper, torch.Tensor)
+            else None
+        )
 
         # NOTE(woosuk): To avoid CPU-GPU synchronization without CPU knowing the
         # number of rejected tokens, we maintain the size of eagle's input_ids and
@@ -824,6 +1068,8 @@ class EagleSpeculator(TargetSamplingHooks):
         self.temperature.copy_(temperature)
         self.seeds.copy_(seeds)
         self.idx_mapping[:num_reqs].copy_(input_batch.idx_mapping)
+        if num_reqs < self.max_num_reqs:
+            self.idx_mapping[num_reqs:].fill_(-1)
 
         # Get the input ids and last token indices for the speculator.
         prepare_eagle_inputs(
@@ -858,6 +1104,28 @@ class EagleSpeculator(TargetSamplingHooks):
             need_eager=is_profile,
         )
 
+        incomplete_prefill = input_batch.is_incomplete_prefilling_np
+        is_incomplete_only = bool(
+            not dummy_run
+            and not is_profile
+            and not input_batch.is_dummy_batch
+            and input_batch.num_draft_tokens == 0
+            and mm_inputs is None
+            and prefill_batch_desc.cg_mode == CUDAGraphMode.NONE
+            and incomplete_prefill is not None
+            and incomplete_prefill.size == num_reqs
+            and np.all(incomplete_prefill)
+        )
+        if is_incomplete_only:
+            self._mtp_prefill_begin()
+            if self.run_kv_only_prefill(
+                prefill_batch_desc.num_tokens,
+                attn_metadata,
+                slot_mappings,
+                num_tokens_across_dp=num_tokens_across_dp,
+            ):
+                return self.draft_tokens[:num_reqs]
+
         self._mtp_prefill_begin()
         if prefill_batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Replay the full graph for draft prefill.
@@ -877,6 +1145,9 @@ class EagleSpeculator(TargetSamplingHooks):
                 mm_inputs=mm_inputs,
             )
         self._mtp_prefill_end(num_reqs)
+
+        if is_incomplete_only:
+            return self.draft_tokens[:num_reqs]
 
         if self.num_speculative_steps == 1:
             # Early exit.
@@ -904,7 +1175,7 @@ class EagleSpeculator(TargetSamplingHooks):
             need_eager=is_profile,
         )
 
-        # Generate the remaining num_speculative_steps - 1 draft tokens.
+        # Generate the remaining draft tokens (trimmed by active_spec_steps if set).
         self._mtp_decode_begin()
         try:
             self.multi_step_decode(
@@ -912,6 +1183,7 @@ class EagleSpeculator(TargetSamplingHooks):
                 dummy_run and skip_attn_for_dummy_run,
                 decode_batch_desc,
                 num_tokens_across_dp,
+                active_spec_steps=active_spec_steps,
             )
         finally:
             self._mtp_decode_end()
@@ -1175,7 +1447,7 @@ def _update_eagle_draft_inputs_kernel(
     tl.store(positions_ptr + req_idx, position)
 
     seq_len = tl.load(seq_lens_ptr + req_idx)
-    seq_len = tl.minimum(seq_len + 1, max_model_len)
+    seq_len = tl.where(seq_len > 0, tl.minimum(seq_len + 1, max_model_len), seq_len)
     tl.store(seq_lens_ptr + req_idx, seq_len)
 
 

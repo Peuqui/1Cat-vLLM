@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import gc
+import os
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -16,7 +18,8 @@ import vllm.model_executor.parameter as parameter_module
 import vllm.models.qwen4_exp.common.ple as ple_common
 import vllm.models.qwen4_exp.nvidia.ple_layer as ple_module
 from tests.utils import set_lazy_env
-from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
+from vllm.model_executor.kernels.ple.disk_rows import prepare_mapped_row_gather
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.model_loader.utils import device_loading_context
 from vllm.models.qwen4_exp.common.ple import (
@@ -36,6 +39,7 @@ from vllm.models.qwen4_exp.common.ple import (
     ple_disk_mask,
     total_host_bytes,
 )
+from vllm.models.qwen4_exp.common.ple_row_cache import PLERowCache
 from vllm.models.qwen4_exp.nvidia.ple_layer import (
     Qwen4ExpNGramEmbedding,
     Qwen4ExpPinnedHostEmbedding,
@@ -312,22 +316,45 @@ def test_configured_host_share_is_checked_once_before_the_ranks_start(
     monkeypatch.setattr(ple_common, "total_host_bytes", lambda: 30 * gib)
     # 30 GiB host, 7.5 GiB reserve: two ranks of 6 GiB need 19.5 GiB available.
     monkeypatch.setattr(ple_common, "available_host_bytes", lambda: int(19.5 * gib))
-    check_ple_host_share(ple_config, ranks_sharing_host=2)
+    check_ple_host_share(ple_config, ranks_sharing_host=2, row_cache_bytes=0)
     monkeypatch.setattr(ple_common, "available_host_bytes", lambda: 19 * gib)
     with pytest.raises(ValueError, match="asks for 6.0 GiB .* at most 5.75 GiB"):
-        check_ple_host_share(ple_config, ranks_sharing_host=2)
+        check_ple_host_share(ple_config, ranks_sharing_host=2, row_cache_bytes=0)
     # A smaller reserve makes room again.
     set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB", "4")
-    check_ple_host_share(ple_config, ranks_sharing_host=2)
+    check_ple_host_share(ple_config, ranks_sharing_host=2, row_cache_bytes=0)
 
     # Nothing to check: models without PLE, a derived share, an unknown host.
     set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB", None)
-    check_ple_host_share(SimpleNamespace(), ranks_sharing_host=2)
+    check_ple_host_share(SimpleNamespace(), ranks_sharing_host=2, row_cache_bytes=0)
     set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_GIB", None)
-    check_ple_host_share(ple_config, ranks_sharing_host=2)
+    check_ple_host_share(ple_config, ranks_sharing_host=2, row_cache_bytes=0)
     set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_GIB", "6")
     monkeypatch.setattr(ple_common, "available_host_bytes", lambda: None)
-    check_ple_host_share(ple_config, ranks_sharing_host=2)
+    check_ple_host_share(ple_config, ranks_sharing_host=2, row_cache_bytes=0)
+
+
+def test_disk_row_cache_counts_against_the_host_share(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gib = 1024**3
+    ple_config = SimpleNamespace(ple_layer_ids=[1])
+    set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB", None)
+    monkeypatch.setattr(ple_common, "total_host_bytes", lambda: 30 * gib)
+    monkeypatch.setattr(ple_common, "available_host_bytes", lambda: int(19.5 * gib))
+    # The cache comes on top of the ranks' shares: two ranks of 6 GiB fit in
+    # 19.5 GiB available beside a 7.5 GiB reserve, not with 1 GiB of cache.
+    set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_GIB", "6")
+    with pytest.raises(ValueError, match="at most 5.5 GiB.*1.0 GiB for the disk"):
+        check_ple_host_share(ple_config, ranks_sharing_host=2, row_cache_bytes=gib)
+    # Without a host share the cache is checked on its own, as on a cascade
+    # that keeps nothing in pinned host memory.
+    set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_GIB", "0")
+    check_ple_host_share(ple_config, ranks_sharing_host=2, row_cache_bytes=12 * gib)
+    with pytest.raises(ValueError, match="row_cache_gib asks for 12.5 GiB"):
+        check_ple_host_share(
+            ple_config, ranks_sharing_host=2, row_cache_bytes=int(12.5 * gib)
+        )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA pinned memory")
@@ -367,22 +394,82 @@ def test_ple_host_allocation_failure_keeps_materialization_retryable(monkeypatch
     _patch_tp(monkeypatch, rank=0, world_size=1)
     monkeypatch.setattr(ple_module, "ple_host_budget_bytes", lambda: 4 * 8)
     layer = _pinned_layer(num_embeddings=8)
-    empty = torch.empty
+    pin = ple_module._pin_host_tensor_exact
 
-    def failing_empty(*args, **kwargs):
-        if kwargs.get("pin_memory"):
-            raise RuntimeError("injected pinned allocation failure")
-        return empty(*args, **kwargs)
+    def failing_pin(tensor):
+        raise RuntimeError("injected pinned allocation failure")
 
-    monkeypatch.setattr(ple_module.torch, "empty", failing_empty)
+    monkeypatch.setattr(ple_module, "_pin_host_tensor_exact", failing_pin)
     with pytest.raises(RuntimeError, match="injected pinned allocation failure"):
         layer.materialize_tables()
     assert layer.ple_device_table is None
     assert layer.ple_host_storage is None
     assert layer._device_table_ptr == 0
-    monkeypatch.setattr(ple_module.torch, "empty", empty)
+    monkeypatch.setattr(ple_module, "_pin_host_tensor_exact", pin)
     layer.materialize_tables()
     assert (layer._device_rows, layer._host_rows) == (4, 4)
+    assert layer.ple_host_storage is not None
+    assert layer.ple_host_storage.is_pinned()
+
+
+class _FakeCudart:
+    """Records cudaHostRegister/Unregister calls instead of making them."""
+
+    def __init__(self, register_error: int = 0) -> None:
+        self.calls: list[tuple] = []
+        self.register_error = register_error
+
+    def cudaHostRegister(self, ptr, size, flags):
+        self.calls.append(("register", ptr, size, flags))
+        return SimpleNamespace(value=self.register_error)
+
+    def cudaHostUnregister(self, ptr):
+        self.calls.append(("unregister", ptr))
+        return SimpleNamespace(value=0)
+
+
+def _patch_cudart(
+    monkeypatch: pytest.MonkeyPatch, *, register_error: int = 0, pinned: bool
+) -> _FakeCudart:
+    cudart = _FakeCudart(register_error)
+    monkeypatch.setattr(ple_module.torch.cuda, "cudart", lambda: cudart)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: pinned)
+    return cudart
+
+
+def test_exact_pin_registers_exactly_the_tensor_bytes(monkeypatch) -> None:
+    # 3 rows x 8 bytes: pin_memory=True would round this up to 32 bytes.
+    cudart = _patch_cudart(monkeypatch, pinned=True)
+    host = torch.empty((3, 8), dtype=torch.float8_e4m3fn)
+    ptr = host.data_ptr()
+
+    ple_module._pin_host_tensor_exact(host)
+
+    assert cudart.calls == [("register", ptr, 24, 0x01 | 0x02)]
+    # The registration lives exactly as long as the table.
+    del host
+    gc.collect()
+    assert cudart.calls[-1] == ("unregister", ptr)
+
+
+def test_exact_pin_raises_when_registration_fails(monkeypatch) -> None:
+    cudart = _patch_cudart(monkeypatch, register_error=2, pinned=False)
+    host = torch.empty((3, 8), dtype=torch.float8_e4m3fn)
+
+    with pytest.raises(RuntimeError, match="cudaHostRegister"):
+        ple_module._pin_host_tensor_exact(host)
+    assert [call[0] for call in cudart.calls] == ["register"]
+
+
+def test_exact_pin_refuses_a_table_torch_does_not_see_as_pinned(monkeypatch) -> None:
+    # get_cuda_view_from_cpu_tensor would otherwise copy the whole table.
+    cudart = _patch_cudart(monkeypatch, pinned=False)
+    host = torch.empty((3, 8), dtype=torch.float8_e4m3fn)
+    ptr = host.data_ptr()
+
+    with pytest.raises(RuntimeError, match="not pinned"):
+        ple_module._pin_host_tensor_exact(host)
+    assert cudart.calls == [("register", ptr, 24, 0x01 | 0x02), ("unregister", ptr)]
 
 
 @pytest.mark.parametrize(
@@ -627,6 +714,7 @@ def test_cap_host_budget_shares_the_host_between_ranks() -> None:
         available_bytes=20 * gib,
         reserve_bytes=int(7.5 * gib),
         ranks_sharing_host=2,
+        row_cache_bytes=0,
     )
     assert share == int(12.5 * gib) // 2
     # A budget below the share passes untouched.
@@ -636,6 +724,7 @@ def test_cap_host_budget_shares_the_host_between_ranks() -> None:
             available_bytes=20 * gib,
             reserve_bytes=int(7.5 * gib),
             ranks_sharing_host=2,
+            row_cache_bytes=0,
         )
         == 2 * gib
     )
@@ -646,13 +735,26 @@ def test_cap_host_budget_shares_the_host_between_ranks() -> None:
             available_bytes=6 * gib,
             reserve_bytes=8 * gib,
             ranks_sharing_host=2,
+            row_cache_bytes=0,
         )
         == 0
     )
     with pytest.raises(ValueError):
         cap_host_budget_bytes(
-            budget_bytes=gib, available_bytes=gib, reserve_bytes=0, ranks_sharing_host=0
+            budget_bytes=gib,
+            available_bytes=gib,
+            reserve_bytes=0,
+            ranks_sharing_host=0,
+            row_cache_bytes=0,
         )
+    # The offload worker's row cache leaves the ranks that much less.
+    assert cap_host_budget_bytes(
+        budget_bytes=int(7.09 * gib),
+        available_bytes=20 * gib,
+        reserve_bytes=int(7.5 * gib),
+        ranks_sharing_host=2,
+        row_cache_bytes=int(2.5 * gib),
+    ) == (5 * gib)
 
 
 def test_ple_host_reserve_defaults_to_a_quarter_of_the_host(
@@ -734,7 +836,7 @@ def test_ngram_embedding_disk_offload_allocates_only_meta_table(
     monkeypatch.setattr(
         parameter_module, "get_tensor_model_parallel_world_size", lambda: 1
     )
-    monkeypatch.setattr(ple_module.envs, "VLLM_PLE_DISK_OFFLOAD", True)
+    monkeypatch.setenv("VLLM_PLE_DISK_OFFLOAD", "1")
     monkeypatch.setattr(ple_module.envs, "VLLM_PLE_DISK_OFFLOAD_NUM_THREADS", 0)
     monkeypatch.setattr(ple_module, "is_offload_process", lambda: True)
     config = SimpleNamespace(
@@ -823,6 +925,11 @@ def _make_disk_ngram_embedding_for_load_test() -> Qwen4ExpNGramEmbedding:
     # to record the admission in.
     module._kernel_config = None
     module._disk_row_gather = True
+    module._disk_prefetch_window_bytes = (
+        KernelConfig().ple_disk_prefetch_window_kib << 10
+    )
+    module._profile_disk_gathers = False
+    module._disk_row_cache = None
     module._disk_shard_size = 4
     module._disk_shard_boundaries = torch.tensor([4], dtype=torch.int64)
     module.head_dim = 2
@@ -1045,7 +1152,7 @@ def test_ngram_gpu_offload_retains_only_fp8_global_scale(monkeypatch) -> None:
     nn.Module.__init__(module)
     module._offload_model_dtype = torch.float16
     weight_scale = torch.tensor([0.25], dtype=torch.bfloat16)
-    monkeypatch.setattr(ple_module.envs, "VLLM_PLE_CPU_OFFLOAD", True)
+    monkeypatch.setenv("VLLM_PLE_CPU_OFFLOAD", "1")
     monkeypatch.setattr(ple_module, "is_offload_process", lambda: False)
     monkeypatch.setattr(
         torch.accelerator,
@@ -1294,6 +1401,7 @@ def test_ngram_cpu_offload_padding_does_not_overwrite_real_tokens(
     module = Qwen4ExpNGramEmbedding.__new__(Qwen4ExpNGramEmbedding)
     nn.Module.__init__(module)
     module._packed_gguf = False
+    module.layer_name = "model.layers.0.ple"
     module.embedding_dim = 1
     module.head_dim = 1
     module.ngram_size = 2
@@ -1402,6 +1510,7 @@ def test_ngram_fp8_cpu_offload_preserves_quantized_output(
     module = Qwen4ExpNGramEmbedding.__new__(Qwen4ExpNGramEmbedding)
     nn.Module.__init__(module)
     module._packed_gguf = False
+    module.layer_name = "model.layers.0.ple"
     module.embedding_dim = 2
     module.head_dim = 2
     module.ngram_size = 2
@@ -1707,6 +1816,14 @@ def test_ngram_embedding_cascade_worker_keeps_shards_file_backed(
     assert layer.get_offload_output_dtype(torch.float16) == torch.uint8
 
 
+def test_cascade_worker_prefaults_actual_disk_rows(monkeypatch) -> None:
+    layer = _make_cascade_worker_embedding(monkeypatch)
+    placement = PLERemotePlacement(tp_start=0, tp_end=100, local_rows=64)
+    layer.bind_remote_placements([placement])
+    assert layer._disk_segments
+    assert layer.needs_weight_prefault()
+
+
 def test_cascade_worker_binds_resident_placements_and_serves_no_rows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1720,10 +1837,12 @@ def test_cascade_worker_binds_resident_placements_and_serves_no_rows(
     with pytest.raises(TypeError, match="PLERemotePlacement"):
         layer.bind_remote_placements([object()])
 
+    assert layer.needs_weight_prefault()
     resident = PLERemotePlacement(tp_start=0, tp_end=100, local_rows=128)
     layer.bind_remote_placements([resident])
     assert layer._remote_placements == [resident]
     assert layer._disk_segments == []
+    assert not layer.needs_weight_prefault()
 
     input_ids = torch.tensor([5, 6, 7, 8, 9], dtype=torch.int32)
     query_start_loc = torch.tensor([0, 2, 5], dtype=torch.int32)
@@ -1752,7 +1871,7 @@ def test_one_worker_buffer_merges_into_every_rank_bit_identically(
         raw[index * shard_size : (index + 1) * shard_size].view(torch.float8_e4m3fn)
         for index in range(len(worker._disk_shards))
     ]
-    _retain_shard_views(worker)
+    worker._retain_disk_shard_views()
 
     scale = torch.tensor([0.0371], dtype=torch.float16, device="cuda")
     monkeypatch.setattr(ple_module, "tensor_model_parallel_all_reduce", lambda t: t)
@@ -1886,16 +2005,6 @@ def test_pinned_host_ple_merge_stays_bit_identical_under_inductor(
         assert torch.equal(compiled(ids, remote), table[ids])
 
 
-def _retain_shard_views(layer: Qwen4ExpNGramEmbedding) -> None:
-    """Keep the shard views load_weights retains for the gathers."""
-    layer._disk_shard_arrays = [
-        shard.view(torch.uint8).numpy() for shard in layer._disk_shards
-    ]
-    layer._disk_shard_pointers = [
-        array.ctypes.data for array in layer._disk_shard_arrays
-    ]
-
-
 def _fill_worker_shards(layer: Qwen4ExpNGramEmbedding) -> torch.Tensor:
     """Give the worker mapped-looking shards and return the whole raw table."""
     rows, dim = layer.ngram_embedding.org_vocab_size, layer.head_dim
@@ -1906,7 +2015,7 @@ def _fill_worker_shards(layer: Qwen4ExpNGramEmbedding) -> torch.Tensor:
         raw[index * shard_size : (index + 1) * shard_size].view(torch.float8_e4m3fn)
         for index in range(len(layer._disk_shards))
     ]
-    _retain_shard_views(layer)
+    layer._retain_disk_shard_views()
     return raw
 
 
@@ -1956,7 +2065,7 @@ def _map_worker_shards_from_file(
         layer._disk_shards = [
             checkpoint.get_tensor(f"shard_{index}") for index in range(shards)
         ]
-    _retain_shard_views(layer)
+    layer._retain_disk_shard_views()
     layer._disk_mapped_paths.add(path)
     return raw, path
 
@@ -1991,6 +2100,91 @@ def test_disk_gather_keeps_its_pages_mapped_by_default(monkeypatch, tmp_path) ->
     assert _mapped_rss_kib(path) > resident_before
 
 
+def _use_gather_route(layer: Qwen4ExpNGramEmbedding, native: bool) -> None:
+    """Read through the native row gather (as load_weights admits it) or the
+    Python copies."""
+    if not native:
+        return
+    kernel, admission = prepare_mapped_row_gather(
+        pointers=layer._disk_shard_pointers.tolist(),
+        shard_size=layer._disk_shard_size,
+        num_rows=layer.ngram_embedding.org_vocab_size,
+        row_bytes=layer.head_dim,
+        file_backed=bool(layer._disk_mapped_paths),
+        enabled=True,
+    )
+    if kernel is None:
+        pytest.skip(f"native PLE row gather not admitted: {admission['reason']}")
+    layer._disk_row_kernel = kernel
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_disk_gather_unmaps_what_fault_around_mapped(
+    monkeypatch, tmp_path, native: bool
+) -> None:
+    # A read fault maps the cached neighbours of its page along (fault-around).
+    # On kernel 7.0 releasing only the row's own page left 32 of 36 KiB mapped;
+    # the release covers the page tables the rows lie in.
+    runtime = VllmConfig()
+    runtime.kernel_config.ple_disk_release_pages = True
+    monkeypatch.setattr(ple_module, "get_current_vllm_config_or_none", lambda: runtime)
+    layer = _make_cascade_worker_embedding(monkeypatch)
+    raw, path = _map_worker_shards_from_file(layer, monkeypatch, tmp_path)
+    _use_gather_route(layer, native)
+    shard = layer._disk_shards[0]
+    ple_module._advise_random_file_access(shard)
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    finally:
+        os.close(fd)
+    # Read the neighbouring pages one at a time and unmap them again: they stay
+    # cached as single pages, ready to be mapped along with the target's.
+    rows_per_page = os.sysconf("SC_PAGE_SIZE") // layer.head_dim
+    target = layer._disk_shard_size // 2
+    for offset in range(-8, 9):
+        if offset:
+            int(layer._disk_shard_arrays[0][target + offset * rows_per_page, 0])
+    ple_module._madvise_mapped_tensor(shard, ple_module._MADV_DONTNEED)
+    resident_before = _mapped_rss_kib(path)
+
+    ids = np.array([target])
+    assert np.array_equal(layer._gather_mapped_rows(ids), raw.numpy()[ids])
+    assert _mapped_rss_kib(path) <= resident_before
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_disk_gather_releases_page_tables_not_whole_shards(
+    monkeypatch, tmp_path, native: bool
+) -> None:
+    # Unmapping each touched shard on every decode step walked hundreds of
+    # megabytes of page tables; the release stays within the rows' tables.
+    runtime = VllmConfig()
+    runtime.kernel_config.ple_disk_release_pages = True
+    monkeypatch.setattr(ple_module, "get_current_vllm_config_or_none", lambda: runtime)
+    layer = _make_cascade_worker_embedding(monkeypatch)
+    table_span = ple_module._page_table_span()
+    shard_size = 3 * table_span // layer.head_dim
+    raw, _ = _map_worker_shards_from_file(
+        layer, monkeypatch, tmp_path, shard_size=shard_size
+    )
+    _use_gather_route(layer, native)
+    released: list[int] = []
+    madvise = ple_module._madvise
+
+    def recording_madvise(address: int, length: int, advice: int) -> None:
+        if advice == ple_module._MADV_DONTNEED:
+            released.append(length)
+        madvise(address, length, advice)
+
+    monkeypatch.setattr(ple_module, "_madvise", recording_madvise)
+    ids = np.array([5, shard_size + 7, 2 * shard_size - 3])
+    assert np.array_equal(layer._gather_mapped_rows(ids), raw.numpy()[ids])
+    assert released
+    assert max(released) <= table_span
+    assert sum(released) <= 2 * table_span * ids.size
+
+
 def test_cascade_worker_reads_the_disk_tier_from_the_mapped_shards(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2015,3 +2209,93 @@ def test_cascade_worker_reads_the_disk_tier_from_the_mapped_shards(
     assert torch.equal(served[on_disk], raw[ids.reshape(-1)][on_disk])
     # Rows the ranks hold themselves are not read, and not written either.
     assert served[~on_disk].eq(0x7F).all()
+
+
+def test_cascade_disk_tier_profiles_each_gather(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The profile switch covers the cascade's disk tier, not only the
+    # whole-table disk lane: one line per request with what it read.
+    set_lazy_env(monkeypatch, "VLLM_PLE_DISK_OFFLOAD_PROFILE", "1")
+    layer = _make_cascade_worker_embedding(monkeypatch)
+    raw = _fill_worker_shards(layer)
+    rows, heads = raw.shape[0], layer.ngram_heads
+    resident = rows // 2
+    layer.bind_remote_placements(
+        [PLERemotePlacement(tp_start=0, tp_end=rows, local_rows=resident)]
+    )
+    logged: list[tuple[str, tuple[object, ...]]] = []
+    monkeypatch.setattr(
+        ple_module.logger, "info", lambda message, *args: logged.append((message, args))
+    )
+
+    tokens = 9
+    ids = torch.randint(0, rows, (tokens, heads))
+    output = torch.empty((tokens, layer.embedding_dim), dtype=torch.uint8)
+    layer._remote_lookup(ids, output.view(torch.float8_e4m3fn))
+
+    gathers = [args for message, args in logged if "disk mmap gather" in message]
+    assert len(gathers) == 1
+    assert gathers[0][:2] == (tokens, int((ids >= resident).sum()))
+
+
+def test_cascade_worker_keeps_a_row_cache_only_when_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = VllmConfig()
+    monkeypatch.setattr(ple_module, "get_current_vllm_config_or_none", lambda: runtime)
+    assert _make_cascade_worker_embedding(monkeypatch)._disk_row_cache is None
+    runtime.kernel_config.ple_disk_row_cache_gib = 0.001
+    layer = _make_cascade_worker_embedding(monkeypatch)
+    cache = layer._disk_row_cache
+    assert cache is not None
+    expected = PLERowCache(int(0.001 * 1024**3), layer.head_dim)
+    assert cache.capacity_rows == expected.capacity_rows > 0
+
+
+def test_disk_gather_serves_repeated_rows_from_the_row_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Cached rows are the checkpoint's bytes and never reach the disk again.
+    layer = _make_cascade_worker_embedding(monkeypatch)
+    raw = _fill_worker_shards(layer)
+    layer._disk_row_cache = PLERowCache(1 << 20, layer.head_dim)
+    read_rows: list[int] = []
+    read_mapped_rows = layer._read_mapped_rows
+
+    def counting_read(flat_ids: np.ndarray) -> np.ndarray:
+        read_rows.append(flat_ids.size)
+        return read_mapped_rows(flat_ids)
+
+    monkeypatch.setattr(layer, "_read_mapped_rows", counting_read)
+    shuffled = np.random.default_rng(0).permutation(raw.shape[0])
+    # Disjoint ids for the decode and the prefill route.
+    for ids in (shuffled[:40], shuffled[40:340]):
+        count = ids.size
+        read_rows.clear()
+        assert np.array_equal(layer._gather_mapped_rows(ids), raw.numpy()[ids])
+        assert sum(read_rows) == count
+        read_rows.clear()
+        assert np.array_equal(layer._gather_mapped_rows(ids), raw.numpy()[ids])
+        assert read_rows == []
+
+
+def test_disk_gather_profile_counts_the_cached_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_lazy_env(monkeypatch, "VLLM_PLE_DISK_OFFLOAD_PROFILE", "1")
+    layer = _make_cascade_worker_embedding(monkeypatch)
+    raw = _fill_worker_shards(layer)
+    layer._disk_row_cache = PLERowCache(1 << 20, layer.head_dim)
+    logged: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        ple_module.logger,
+        "info",
+        lambda message, *args: logged.append(args)
+        if "disk mmap gather" in message
+        else None,
+    )
+    ids = np.arange(0, raw.shape[0], 7)
+    layer._profiled_gather(ids, num_tokens=3)
+    layer._profiled_gather(ids, num_tokens=3)
+    assert [args[:3] for args in logged] == [(3, ids.size, 0), (3, ids.size, ids.size)]

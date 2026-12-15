@@ -13,7 +13,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 logger = init_logger(__name__)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["sqrsum_stride_s"])
 def _sm70_mhc_sqrsum_staging_kernel(
     x_ptr,
     sqrsum_ptr,
@@ -34,7 +34,7 @@ def _sm70_mhc_sqrsum_staging_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["out_stride_s", "sqrsum_stride_s"])
 def _sm70_mhc_prenorm_staging_kernel(
     x_ptr,
     fn_ptr,
@@ -73,6 +73,50 @@ def _sm70_mhc_prenorm_staging_kernel(
         )
 
 
+@triton.jit(do_not_specialize=["out_stride_s", "sqrsum_stride_s"])
+def _mhc_prenorm_staging_rows_kernel(
+    x_ptr,
+    fn_ptr,
+    out_ptr,
+    sqrsum_ptr,
+    x_stride_t,
+    fn_stride_n,
+    out_stride_s,
+    out_stride_t,
+    sqrsum_stride_s,
+    sqrsum_stride_t,
+    N: tl.constexpr,
+    K_PER_SPLIT: tl.constexpr,
+    SQRSUM_MULT: tl.constexpr,
+):
+    # One program per (token, split) loads x once and walks every output column.
+    # The per-column FP32 tl.sum and the split boundaries are unchanged, so the
+    # results are bitwise equal to the per-column grid.
+    token_idx = tl.program_id(0)
+    split_idx = tl.program_id(1)
+    offsets = split_idx * K_PER_SPLIT + tl.arange(0, K_PER_SPLIT)
+    x = tl.load(x_ptr + token_idx * x_stride_t + offsets).to(tl.float32)
+    sqrsum = tl.sum(x * x, axis=0) * SQRSUM_MULT
+    tl.store(
+        sqrsum_ptr + split_idx * sqrsum_stride_s + token_idx * sqrsum_stride_t,
+        sqrsum,
+    )
+    for output_idx in tl.static_range(N):
+        weight = tl.load(fn_ptr + output_idx * fn_stride_n + offsets).to(tl.float32)
+        dot = tl.sum(x * weight, axis=0)
+        tl.store(
+            out_ptr + split_idx * out_stride_s + token_idx * out_stride_t + output_idx,
+            dot,
+        )
+
+
+# Reusing x helps larger batches, but serializing columns reduces parallelism.
+# Paired measurements qualify the 16384 x 24 geometry from 256 rows. Smaller
+# batches and other geometries retain the column grid (including N=32 at T=64,
+# where row staging is slower). This changes no reduction or precision policy.
+_MHC_ROW_STAGING_MIN_TOKENS = 256
+
+
 def sm70_mhc_prenorm_staging(
     x: torch.Tensor,
     fn: torch.Tensor,
@@ -103,6 +147,30 @@ def sm70_mhc_prenorm_staging(
     k_per_split = x.shape[1] // n_splits
     if k_per_split & (k_per_split - 1):
         raise ValueError("SM70 mHC prenorm split size must be a power of two")
+
+    if (
+        x.shape[0] >= _MHC_ROW_STAGING_MIN_TOKENS
+        and x.shape[1] == 16384
+        and fn.shape[0] == 24
+        and n_splits in (1, 2, 4, 8, 16)
+    ):
+        _mhc_prenorm_staging_rows_kernel[(x.shape[0], n_splits)](
+            x,
+            fn,
+            gemm_out_mul,
+            gemm_out_sqrsum,
+            x.stride(0),
+            fn.stride(0),
+            gemm_out_mul.stride(0),
+            gemm_out_mul.stride(1),
+            gemm_out_sqrsum.stride(0),
+            gemm_out_sqrsum.stride(1),
+            N=fn.shape[0],
+            K_PER_SPLIT=k_per_split,
+            SQRSUM_MULT=sqrsum_mult,
+            num_warps=8,
+        )
+        return
 
     # Larger partials lose occupancy when x stays live for both reductions.
     # Preserve the separate norm launch for those existing split choices.
@@ -136,6 +204,165 @@ def sm70_mhc_prenorm_staging(
         WRITE_NORM=fuse_norm,
         num_warps=8,
     )
+
+
+# One tile for every card of the triton_sm7x_tensor_cores route, measured from
+# 17 to 4096 tokens. 16-wide K blocks keep each truncating tensor-core
+# accumulation chain short; four of them per step keep the loads wide.
+_TC_PRENORM_SPLITS = 32
+_TC_PRENORM_BLOCK_M = 64
+_TC_PRENORM_BLOCK_N = 16
+_TC_PRENORM_BLOCK_K = 16
+_TC_PRENORM_K_BLOCKS_PER_STEP = 4
+_TC_PRENORM_WARPS = 4
+
+
+@triton.jit
+def _mhc_prenorm_tensor_core_kernel(
+    x_ptr,
+    fn_ptr,
+    partial_ptr,
+    partial_sqrsum_ptr,
+    num_tokens,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    K_PER_SPLIT: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    K_BLOCKS_PER_STEP: tl.constexpr,
+):
+    # x is FP16, so x * w is exact on FP16 tensor cores once w is: w = hi +
+    # lo * 2^-11 with FP16 hi and lo keeps 22 of its 24 mantissa bits.
+    n_block = tl.program_id(0)
+    m_block = tl.program_id(1)
+    split = tl.program_id(2)
+    rows = m_block * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = n_block * BLOCK_N + tl.arange(0, BLOCK_N)
+    row_ok = rows < num_tokens
+    col_ok = cols < N
+    zero = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+    sqrsum = tl.zeros((BLOCK_M,), tl.float32)
+    for k_step in range(0, K_PER_SPLIT, BLOCK_K * K_BLOCKS_PER_STEP):
+        # Tensor cores truncate their FP32 accumulation: every K block starts
+        # from zero and the block sums add round-to-nearest, in two levels.
+        # fma is no addf, so Triton cannot fold `step +=` into the MMA chain.
+        step = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+        step_sqrsum = tl.zeros((BLOCK_M,), tl.float32)
+        for i in tl.static_range(K_BLOCKS_PER_STEP):
+            ks = split * K_PER_SPLIT + k_step + i * BLOCK_K + tl.arange(0, BLOCK_K)
+            w = tl.load(
+                fn_ptr + cols[None, :] * K + ks[:, None],
+                mask=col_ok[None, :],
+                other=0.0,
+            )
+            x = tl.load(
+                x_ptr + rows[:, None] * K + ks[None, :],
+                mask=row_ok[:, None],
+                other=0.0,
+            )
+            w_hi = w.to(tl.float16)
+            w_lo = ((w - w_hi.to(tl.float32)) * 2048.0).to(tl.float16)
+            step += tl.fma(tl.dot(x, w_lo, zero), 1.0 / 2048.0, tl.dot(x, w_hi, zero))
+            if n_block == 0:
+                x_fp32 = x.to(tl.float32)
+                step_sqrsum += tl.sum(x_fp32 * x_fp32, axis=1)
+        acc += step
+        sqrsum += step_sqrsum
+    tl.store(
+        partial_ptr + (split * num_tokens + rows[:, None]) * N + cols[None, :],
+        acc,
+        mask=row_ok[:, None] & col_ok[None, :],
+    )
+    if n_block == 0:
+        tl.store(partial_sqrsum_ptr + split * num_tokens + rows, sqrsum, mask=row_ok)
+
+
+@triton.jit
+def _mhc_split_sum_kernel(
+    partial_ptr, out_ptr, numel, SPLITS: tl.constexpr, BLOCK: tl.constexpr
+):
+    # Each thread holds all splits of its elements, so an FP32 sum would be one
+    # sequential chain; summing in FP64 rounds once.
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    ok = offsets < numel
+    partials = tl.load(
+        partial_ptr + tl.arange(0, SPLITS)[:, None] * numel + offsets[None, :],
+        mask=ok[None, :],
+        other=0.0,
+    )
+    total = tl.sum(partials.to(tl.float64), axis=0)
+    tl.store(out_ptr + offsets, total.to(tl.float32), mask=ok)
+
+
+def _mhc_split_sum(partials: torch.Tensor, out: torch.Tensor) -> None:
+    numel = out.numel()
+    block = 256
+    _mhc_split_sum_kernel[(triton.cdiv(numel, block),)](
+        partials, out, numel, SPLITS=partials.shape[0], BLOCK=block, num_warps=4
+    )
+
+
+def mhc_prenorm_tensor_cores(
+    x: torch.Tensor,
+    fn: torch.Tensor,
+    gemm_out_mul: torch.Tensor,
+    gemm_out_sqrsum: torch.Tensor,
+) -> None:
+    """FP32 mHC logits and square sums from FP16 tensor cores.
+
+    Serves the ``triton_sm7x_tensor_cores`` route, whose Triton lowers
+    ``tl.dot`` to MMA on its cards. Writes a single split:
+    ``gemm_out_mul`` is ``(1, tokens, n)``, ``gemm_out_sqrsum`` ``(1, tokens)``.
+    """
+    if x.dtype != torch.float16 or fn.dtype != torch.float32:
+        raise TypeError("mHC tensor-core prenorm requires FP16 input, FP32 weights")
+    if not (x.is_contiguous() and fn.is_contiguous()):
+        raise ValueError("mHC tensor-core prenorm requires contiguous inputs")
+    num_tokens, k = x.shape
+    n = fn.shape[0]
+    if fn.shape[1] != k:
+        raise ValueError("mHC tensor-core prenorm K dimensions do not match")
+    if gemm_out_mul.shape != (1, num_tokens, n) or gemm_out_sqrsum.shape != (
+        1,
+        num_tokens,
+    ):
+        raise ValueError("mHC tensor-core prenorm writes exactly one split")
+    k_per_step = _TC_PRENORM_BLOCK_K * _TC_PRENORM_K_BLOCKS_PER_STEP
+    if k % (_TC_PRENORM_SPLITS * k_per_step):
+        raise ValueError(
+            f"mHC tensor-core prenorm needs K divisible by "
+            f"{_TC_PRENORM_SPLITS * k_per_step}, got {k}"
+        )
+    partials = torch.empty(
+        _TC_PRENORM_SPLITS, num_tokens, n, dtype=torch.float32, device=x.device
+    )
+    partial_sqrsum = torch.empty(
+        _TC_PRENORM_SPLITS, num_tokens, dtype=torch.float32, device=x.device
+    )
+    grid = (
+        triton.cdiv(n, _TC_PRENORM_BLOCK_N),
+        triton.cdiv(num_tokens, _TC_PRENORM_BLOCK_M),
+        _TC_PRENORM_SPLITS,
+    )
+    _mhc_prenorm_tensor_core_kernel[grid](
+        x,
+        fn,
+        partials,
+        partial_sqrsum,
+        num_tokens,
+        N=n,
+        K=k,
+        K_PER_SPLIT=k // _TC_PRENORM_SPLITS,
+        BLOCK_M=_TC_PRENORM_BLOCK_M,
+        BLOCK_N=_TC_PRENORM_BLOCK_N,
+        BLOCK_K=_TC_PRENORM_BLOCK_K,
+        K_BLOCKS_PER_STEP=_TC_PRENORM_K_BLOCKS_PER_STEP,
+        num_warps=_TC_PRENORM_WARPS,
+    )
+    _mhc_split_sum(partials, gemm_out_mul)
+    _mhc_split_sum(partial_sqrsum, gemm_out_sqrsum)
 
 
 @triton.jit
@@ -254,7 +481,7 @@ def sm70_mhc_post(
     return out
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["gemm_mul_stride_s", "gemm_sq_stride_s"])
 def _sm70_mhc_pre_norm_kernel(
     gemm_out_mul_ptr,
     gemm_out_sqrsum_ptr,
@@ -427,7 +654,8 @@ def sm70_mhc_pre_norm_from_staging(
         raise TypeError("SM70 mHC staging kernel requires FP16 norm weights")
 
     policy = layer_policy()
-    use_native_verify = num_tokens == 8 and policy.mhc_native_verify
+    # Initialization owns defaults, explicit overrides and calculation hashes.
+    use_native_verify = 2 <= num_tokens <= 8 and policy.mhc_native_verify
     if num_tokens == 1 or use_native_verify:
         if not hasattr(torch.ops._C, "sm70_glm_mhc_pre_norm_out"):
             raise RuntimeError(
@@ -435,7 +663,9 @@ def sm70_mhc_pre_norm_from_staging(
                 "Rebuild vLLM from source with CUDA arch 7.0."
             )
         if use_native_verify:
-            logger.info_once("SM70 GLM mHC native CUDA q8 final stage enabled.")
+            logger.info_once(
+                "SM70 GLM mHC native CUDA final stage enabled for 2-8 tokens."
+            )
         else:
             logger.info_once("SM70 GLM mHC native CUDA decode final stage enabled.")
         sm70_ops.sm70_glm_mhc_pre_norm_out(
@@ -454,7 +684,7 @@ def sm70_mhc_pre_norm_from_staging(
             hc_post_mult_value,
             sinkhorn_repeat,
             norm_eps,
-            threads=policy.mhc_pre_threads,
+            threads=128 if num_tokens == 1 else policy.mhc_pre_threads,
         )
         return
 

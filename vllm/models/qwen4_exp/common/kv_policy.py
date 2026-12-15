@@ -52,6 +52,37 @@ def calibrated_qsa_checkpoint_reason(model_config) -> str | None:
     return None
 
 
+def resolve_qsa_auto_int8(cfg) -> bool:
+    """Default SM70 QSA main KV cache to per-token-head INT8 when cache_dtype='auto'.
+
+    Per-token-head INT8 retains the 1-byte/element KV capacity of E4M3 while
+    providing ~7-bit per-vector dynamic range (vs 3-bit per-tensor FP8),
+    dispatching to the native SM70 CUDA QSA INT8 kernel and remaining
+    compatible with both HostQSAKV and speculative decoding.
+    """
+    from vllm.platforms import current_platform
+
+    policy = cfg.kernel_config
+    model = cfg.model_config
+    if model is None or not getattr(model.hf_text_config, "indexer_n_heads", None):
+        return False
+    if cfg.cache_config.cache_dtype != "auto":
+        return False
+    if cfg.cache_config.calculate_kv_scales:
+        return False
+    if cfg.parallel_config.prefill_context_parallel_size != 1:
+        return False
+    if not current_platform.is_cuda() or not current_platform.is_device_capability(70):
+        return False
+    if model.dtype != torch.float16:
+        return False
+    cfg.cache_config.cache_dtype = "int8_per_token_head"
+    cfg.cache_config.cache_dtype_from_checkpoint = False
+    policy.qsa_auto_e4m3_active = False
+    policy.qsa_auto_e4m3_reason = "defaulting SM70 QSA KV cache to int8_per_token_head"
+    return True
+
+
 def resolve_qsa_auto_e4m3(cfg) -> bool:
     policy = cfg.kernel_config
     policy.qsa_auto_e4m3_active = False
@@ -108,12 +139,21 @@ def resolve_qsa_host_kv(cfg) -> bool:
         reason = "host staging requires complete four-token selector pages"
     elif model.get_num_kv_heads(cfg.parallel_config) != 1:
         reason = "host writer requires one TP-local KV head"
-    elif cfg.parallel_config.decode_context_parallel_size != 1 or (
+    elif cfg.parallel_config.decode_context_parallel_size not in (1, 2) or (
         cfg.parallel_config.prefill_context_parallel_size != 1
     ):
-        reason = "host QSA storage requires DCP1 and PCP1"
-    elif cfg.cache_config.cache_dtype not in ("auto", "float16"):
-        reason = "host E4M3 uses separate per-vector scales; keep draft KV FP16"
+        reason = "host QSA storage requires DCP1/DCP2 and PCP1"
+    elif (
+        cfg.cache_config.block_size // cfg.parallel_config.decode_context_parallel_size
+    ) % 4:
+        reason = "host QSA DCP local block size must be a multiple of 4"
+    elif cfg.cache_config.cache_dtype not in (
+        "auto",
+        "float16",
+        "int8",
+        "int8_per_token_head",
+    ):
+        reason = "host KV uses separate per-vector scales; keep draft KV FP16 or INT8"
     elif cfg.cache_config.kv_offloading_size is not None:
         reason = "active host storage cannot share a prefix-offloading connector"
     elif getattr(getattr(cfg, "kv_transfer_config", None), "kv_connector", None):

@@ -27,6 +27,8 @@ from vllm.v1.attention.kv_codecs import (
     FP8_E4M3,
     FP8_E5M2,
     FP16,
+    INT8_PER_TOKEN_HEAD,
+    per_token_head_scales_for_kv_views,
 )
 from vllm.v1.attention.ops.sm70_grouped import (
     MAX_GROUPS_PER_CALL,
@@ -70,6 +72,9 @@ def _flash_v100_prefill(
     )
 
 
+_BRIDGE_SHORT_QUERY_MIN_KV = 8192
+
+
 def _should_use_fp8_prefill_bridge(
     self: PrefillExecutor,
     *,
@@ -79,10 +84,11 @@ def _should_use_fp8_prefill_bridge(
     value_cache: torch.Tensor,
     causal: bool,
     window_size: tuple[int, int],
+    seq_len: int | None = None,
 ) -> bool:
     # Eight-byte input loads and 16-byte output stores. Keep layouts
     # outside the native bridge contract on their existing fallback.
-    if self.kv_codec is FP8_E4M3 and not all(
+    if self.kv_codec in (FP8_E4M3, INT8_PER_TOKEN_HEAD) and not all(
         tensor.ndim == 4
         and tensor.stride(-1) == 1
         and tensor.data_ptr() % 16 == 0
@@ -92,12 +98,23 @@ def _should_use_fp8_prefill_bridge(
         return False
     return (
         self.use_fp8_prefill_bridge
+        and getattr(self, "fp8_bridge_head_groups", 1) != 0
         and self.use_flash_v100_prefill_paged
-        and self.kv_codec in (FP8_E4M3, FP8_E5M2)
+        and self.kv_codec in (FP8_E4M3, FP8_E5M2, INT8_PER_TOKEN_HEAD)
         and self.kv_codec.stores(key_cache, value_cache)
         and key_cache.shape == value_cache.shape
         and head_dim == 256
-        and q_len >= 32
+        and (
+            q_len >= 32
+            or (self.kv_codec is INT8_PER_TOKEN_HEAD and q_len >= 1)
+            # Shorter chunks are padded to one query tile, which split-KV
+            # spreads over a long prefix.
+            or (
+                q_len >= 1
+                and seq_len is not None
+                and seq_len >= _BRIDGE_SHORT_QUERY_MIN_KV
+            )
+        )
         and causal
         and window_size == (-1, -1)
     )
@@ -117,9 +134,41 @@ def _run_fp8_prefill_bridge(
     causal: bool,
     window_size: tuple[int, int],
     out: torch.Tensor,
+    head_groups: int | None = None,
 ) -> tuple[torch.Tensor, bool] | None:
     if block_table.shape[0] != 1:
         return None
+    if head_groups is None:
+        head_groups = self.fp8_bridge_head_groups
+    if head_groups == 0:
+        return None
+    plan = getattr(self, "fp8_bridge_workspace_plan", None)
+    if plan is not None and (
+        int(query.shape[1]) > plan.max_query_tokens
+        or int(block_table.shape[1]) * int(key_cache.shape[1]) > plan.max_kv_tokens
+    ):
+        # Configuration envelopes are not resized on a request or graph replay.
+        return None
+    kv_heads = int(key_cache.shape[2])
+    q_heads = int(query.shape[2])
+    if kv_heads <= 0 or q_heads % kv_heads != 0:
+        return None
+    if head_groups > 1 and kv_heads % head_groups == 0:
+        return fp8_bridge_by_head_groups(
+            self,
+            query=query,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            block_table=block_table,
+            seq_lens=seq_lens,
+            seq_len=seq_len,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            causal=causal,
+            window_size=window_size,
+            out=out,
+            head_groups=head_groups,
+        )
     input_block_size = int(key_cache.shape[1])
     active_input_blocks = min(
         int(block_table.shape[1]),
@@ -131,56 +180,65 @@ def _run_fp8_prefill_bridge(
     input_capacity = active_input_blocks * input_block_size
     required_blocks = _masks.cdiv_int(
         input_capacity,
-        _dense_prefill._FP8_PREFILL_BRIDGE_PAGE_SIZE,
+        _config.FP8_PREFILL_BRIDGE_PAGE_SIZE,
     )
     workspace = _dense_prefill.get_fp8_prefill_bridge_workspace(
         key_cache,
         required_blocks,
+        max_blocks=_masks.cdiv_int(
+            int(block_table.shape[1]) * input_block_size,
+            _config.FP8_PREFILL_BRIDGE_PAGE_SIZE,
+        ),
     )
     if workspace is None:
         return None
     key_out, value_out, output_block_table = workspace
-    bridge = (
-        self.fp8_e4m3_paged_kv_to_fp16
-        if self.kv_codec is FP8_E4M3
-        else self.fp8_e5m2_paged_kv_to_fp16
-    )
-    if bridge is None:
-        return None
-    bridge(
-        key_cache,
-        value_cache,
-        active_block_table,
-        seq_lens,
-        key_out,
-        value_out,
-        k_scale,
-        v_scale,
-    )
+    if self.kv_codec is INT8_PER_TOKEN_HEAD:
+        bridge = self.int8_pth_paged_kv_to_fp16
+        if bridge is None:
+            return None
+        ks, vs = per_token_head_scales_for_kv_views(key_cache, value_cache)
+        bridge(
+            key_cache,
+            value_cache,
+            ks,
+            vs,
+            active_block_table,
+            seq_lens,
+            key_out,
+            value_out,
+        )
+    else:
+        bridge = (
+            self.fp8_e4m3_paged_kv_to_fp16
+            if self.kv_codec is FP8_E4M3
+            else self.fp8_e5m2_paged_kv_to_fp16
+        )
+        if bridge is None:
+            return None
+        bridge(
+            key_cache,
+            value_cache,
+            active_block_table,
+            seq_lens,
+            key_out,
+            value_out,
+            k_scale,
+            v_scale,
+        )
     q_len = int(query.shape[1])
-    exact_query = query
-    exact_out = out
-    tail_prefix = 0
-    if q_len % 64 != 0 and seq_len % 32 == 0:
-        padded_q_len = _masks.cdiv_int(q_len, 64) * 64
-        if padded_q_len <= seq_len:
-            tail_workspace = _dense_prefill.get_fp8_prefill_bridge_tail_workspace(
-                query,
-                padded_q_len,
-            )
-            if tail_workspace is not None:
-                exact_query, exact_out = tail_workspace
-                tail_prefix = padded_q_len - q_len
-                exact_query[:, :tail_prefix].zero_()
-                exact_query[:, tail_prefix:].copy_(query)
+    exact_query, exact_out, tail_prefix, kv_pad = pad_fp8_bridge_query(
+        query, out, key_out, value_out, seq_len=seq_len, plan=plan
+    )
+    padded_seq_len = seq_len + kv_pad
     cu_q, cu_k = _dense_prefill.uniform_cu_seqlens(
         exact_query,
         batch_size=1,
         query_len=int(exact_query.shape[1]),
-        kv_len=seq_len,
+        kv_len=padded_seq_len,
     )
-    key_dense = key_out.flatten(0, 1)[:seq_len].unsqueeze(0)
-    value_dense = value_out.flatten(0, 1)[:seq_len].unsqueeze(0)
+    key_dense = key_out.flatten(0, 1)[:padded_seq_len].unsqueeze(0)
+    value_dense = value_out.flatten(0, 1)[:padded_seq_len].unsqueeze(0)
     exact_result = _dense_prefill.try_sm70_fa2_d256_prefill(
         exact_query,
         key_dense,
@@ -188,15 +246,15 @@ def _run_fp8_prefill_bridge(
         cu_seqlens_q=cu_q,
         cu_seqlens_k=cu_k,
         max_seqlen_q=int(exact_query.shape[1]),
-        max_seqlen_k=seq_len,
+        max_seqlen_k=padded_seq_len,
         softmax_scale=self.scale,
         causal=causal,
         window_size=window_size,
         out=exact_out,
     )
     if exact_result is not None:
-        if tail_prefix:
-            out.copy_(exact_result[:, tail_prefix:])
+        if tail_prefix or kv_pad:
+            out.copy_(exact_result[:, tail_prefix : tail_prefix + q_len])
             _routing.record_route(
                 _routing.ROUTE_SPECS[
                     "prefill_prefix_fp8_bridge_exact_dense_d256_tailpad"
@@ -207,6 +265,16 @@ def _run_fp8_prefill_bridge(
             _routing.ROUTE_SPECS["prefill_prefix_fp8_bridge_exact_dense_d256"].name
         )
         return exact_result, True
+    if kv_pad:
+        # The paged kernel reads the real sequence lengths, so drop the
+        # dense-only query padding and refresh cu_q to match exact_query.
+        exact_query, exact_out, tail_prefix = query, out, 0
+        cu_q, _ = _dense_prefill.uniform_cu_seqlens(
+            exact_query,
+            batch_size=1,
+            query_len=q_len,
+            kv_len=seq_len,
+        )
     exact_result = _dense_prefill.try_sm70_fa2_d256_prefill(
         exact_query,
         key_out,
@@ -249,6 +317,140 @@ def _run_fp8_prefill_bridge(
         window_size=window_size,
     )
     return paged_result, False
+
+
+def fp8_bridge_by_head_groups(
+    self: PrefillExecutor,
+    *,
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    seq_len: int,
+    k_scale: float,
+    v_scale: float,
+    causal: bool,
+    window_size: tuple[int, int],
+    out: torch.Tensor,
+    head_groups: int,
+) -> tuple[torch.Tensor, bool] | None:
+    """Run the FP8 bridge one KV-head group at a time.
+
+    Keep whole KV heads and their contiguous GQA query-head ranges. Reuse one
+    group's FP16 KV, query and output buffers for every pass.
+    """
+    plan = getattr(self, "fp8_bridge_workspace_plan", None)
+    kv_heads = int(key_cache.shape[2])
+    kv_per_group = kv_heads // head_groups
+    q_per_kv = int(query.shape[2]) // kv_heads
+    q_per_group = kv_per_group * q_per_kv
+
+    if plan is not None:
+        scratch = _dense_prefill.get_fp8_prefill_bridge_tail_workspace(
+            query[:, :, :q_per_group],
+            int(query.shape[1]),
+            max_query_len=plan.max_query_tokens,
+            group_scratch=True,
+        )
+    else:
+
+        def allocate_group_scratch() -> tuple[torch.Tensor, ...]:
+            group_query = torch.empty(
+                (*query.shape[:2], q_per_group, query.shape[3]),
+                dtype=query.dtype,
+                device=query.device,
+            )
+            return group_query, torch.empty_like(group_query)
+
+        scratch = _workspace.allocate_growing_workspace(
+            allocate_group_scratch, on_cuda=query.is_cuda
+        )
+    if scratch is None:
+        return None
+    group_query, group_out = scratch
+    for group in range(head_groups):
+        kv_lo = group * kv_per_group
+        kv_hi = kv_lo + kv_per_group
+        q_lo = kv_lo * q_per_kv
+        q_hi = kv_hi * q_per_kv
+        group_query.copy_(query[:, :, q_lo:q_hi])
+        group_result = self._run_fp8_prefill_bridge(
+            query=group_query,
+            key_cache=key_cache[:, :, kv_lo:kv_hi],
+            value_cache=value_cache[:, :, kv_lo:kv_hi],
+            block_table=block_table,
+            seq_lens=seq_lens,
+            seq_len=seq_len,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            causal=causal,
+            window_size=window_size,
+            out=group_out,
+            head_groups=1,
+        )
+        if group_result is None:
+            return None
+        out[:, :, q_lo:q_hi].copy_(group_result[0])
+    return out, True
+
+
+def pad_fp8_bridge_query(
+    query: torch.Tensor,
+    out: torch.Tensor,
+    key_out: torch.Tensor,
+    value_out: torch.Tensor,
+    *,
+    seq_len: int,
+    plan,
+) -> tuple[torch.Tensor, torch.Tensor, int, int]:
+    """Pad the bridge query to the exact kernels' tiles.
+
+    Returns the query and output to run, the leading padding rows and the
+    trailing key padding. The exact kernels take 64-row query and 32-row key
+    tiles. Leading zero queries keep the causal offset of every real query.
+    Below the 79T range an unaligned sequence is also padded at the end: the
+    trailing zero keys lie past every real query, so causal masking hides them,
+    and the rows querying them are dropped.
+    """
+    q_len = int(query.shape[1])
+    exact_query = query
+    exact_out = out
+    tail_prefix = 0
+    kv_pad = 0
+    if (
+        q_len < _config.SM70_79T_Q4096_MIN_QUERY_LEN
+        and seq_len + 31 <= key_out.shape[0] * key_out.shape[1]
+        and key_out.is_contiguous()
+        and value_out.is_contiguous()
+    ):
+        kv_pad = -seq_len % 32
+    if (q_len + kv_pad) % 64 != 0 or kv_pad:
+        padded_q_len = _masks.cdiv_int(q_len + kv_pad, 64) * 64
+        if padded_q_len <= seq_len + kv_pad:
+            tail_workspace = _dense_prefill.get_fp8_prefill_bridge_tail_workspace(
+                query,
+                padded_q_len,
+                max_query_len=(
+                    _masks.cdiv_int(plan.max_query_tokens, 64) * 64
+                    if plan is not None
+                    else None
+                ),
+            )
+            if tail_workspace is not None:
+                exact_query, exact_out = tail_workspace
+                tail_prefix = padded_q_len - q_len - kv_pad
+                exact_query[:, :tail_prefix].zero_()
+                exact_query[:, tail_prefix : tail_prefix + q_len].copy_(query)
+                if kv_pad:
+                    exact_query[:, tail_prefix + q_len :].zero_()
+                    key_out.flatten(0, 1)[seq_len : seq_len + kv_pad].zero_()
+                    value_out.flatten(0, 1)[seq_len : seq_len + kv_pad].zero_()
+            else:
+                kv_pad = 0
+        else:
+            kv_pad = 0
+    return exact_query, exact_out, tail_prefix, kv_pad
 
 
 def _should_use_prefill_splitkv(
@@ -344,15 +546,11 @@ def _should_use_prefill_gather_dense(
     graph_capture = _routing.is_cuda_graph_capturing(key_cache)
     q8192_family = (
         not _config.options().value("prefill_d256_gqa_v37")
-        and _dense_prefill._SM70_79T_CORE_QUERY_LEN
-        <= q_len
-        <= _dense_prefill._SM70_79T_MAX_QUERY_LEN
+        and _config.SM70_79T_CORE_QUERY_LEN <= q_len <= _config.SM70_79T_MAX_QUERY_LEN
     )
-    aligned_shape = (
-        q8192_family and seq_len % _dense_prefill._SM70_79T_KV_ALIGNMENT == 0
-    ) or (
-        q_len % _dense_prefill._SM70_79T_EXACT_QUERY_ALIGNMENT == 0
-        and seq_len % _dense_prefill._SM70_SPLITD_KV_ALIGNMENT == 0
+    aligned_shape = (q8192_family and seq_len % _config.SM70_79T_KV_ALIGNMENT == 0) or (
+        q_len % _config.SM70_79T_EXACT_QUERY_ALIGNMENT == 0
+        and seq_len % _config.SM70_SPLITD_KV_ALIGNMENT == 0
     )
     eligible = (
         self.use_flash_v100_prefill_gather_dense
@@ -567,7 +765,7 @@ def _run_prefill_prefix_decode_rows(
         is not None
     )
     if (
-        self.kv_codec is FP8_E4M3
+        self.kv_codec in (FP8_E4M3, INT8_PER_TOKEN_HEAD)
         and not use_xqa
         and self._run_mixed_rows_grouped_e4m3(
             layer,
@@ -984,7 +1182,7 @@ def log_fp8_bridge(config):
             "FLASH_ATTN_V100 %s prefill bridge active (one-pass dequant, shared "
             "FP16 page-%d workspace).",
             config.kv_cache_dtype,
-            _dense_prefill._FP8_PREFILL_BRIDGE_PAGE_SIZE,
+            _config.FP8_PREFILL_BRIDGE_PAGE_SIZE,
             scope="process",
             key="flash_v100._logged_fp8_prefill_bridge",
         )
@@ -1415,6 +1613,7 @@ class PrefillDriverOps:
     splitkv: Any = None
     bridge_e4: Any = None
     bridge_e5: Any = None
+    bridge_i8: Any = None
     xqa: Any = None
     grouped_e4m3: Any = None
     window: Any = None
@@ -1445,6 +1644,7 @@ OPERATOR_FIELDS = {
     "flash_attn_prefill_paged_splitkv": "splitkv",
     "fp8_e4m3_paged_kv_to_fp16": "bridge_e4",
     "fp8_e5m2_paged_kv_to_fp16": "bridge_e5",
+    "int8_pth_paged_kv_to_fp16": "bridge_i8",
     "flash_attn_decode_paged_xqa": "xqa",
     "flash_attn_grouped_e4m3_fp32_paged": "grouped_e4m3",
     "_flash_v100_window_size": "window",

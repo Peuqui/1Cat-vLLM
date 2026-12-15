@@ -5,6 +5,7 @@
 import os
 import queue
 import threading
+import time
 from dataclasses import dataclass
 from multiprocessing.reduction import ForkingPickler
 from typing import Any
@@ -17,6 +18,9 @@ from cuda.bindings import driver as cuda_driver
 
 from vllm.config import VllmConfig
 from vllm.config.execution_policy import ple_policy
+from vllm.distributed.device_communicators.custom_all_reduce import (
+    _disable_expandable_segments_for_cuda_ipc,
+)
 from vllm.distributed.parallel_state import get_dp_group, get_tp_group
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.ple.host_result import (
@@ -26,10 +30,14 @@ from vllm.model_executor.kernels.ple.host_result import (
 from vllm.model_executor.layers.ple_offload_layer import (
     CpuGpuSemaphore,
     PleOffloadLayer,
+    _EarlyResultRelease,
+    begin_early_result_release,
+    finish_early_result_release,
 )
 from vllm.v1.ple_offload.draft_prefetch import DraftTokenRing
 from vllm.v1.ple_offload.fast_lane import FastLaneRequest
 from vllm.v1.ple_offload.protocol import (
+    PleCpuInputs,
     PleOffloadRegistration,
     PleOffloadRequest,
 )
@@ -39,10 +47,12 @@ logger = init_logger(__name__)
 
 @dataclass(frozen=True)
 class _PendingPleOffloadRequest:
-    """Bind request metadata to its MRV2 D2H completion event."""
+    """Bind request metadata to its MRV2 D2H event or its host inputs."""
 
     request: PleOffloadRequest
     d2h_done_event: torch.cuda.Event | None
+    cpu_inputs: PleCpuInputs | None = None
+    use_fast_lane: bool = False
 
 
 def _cuda_check(result: Any, operation: str) -> Any:
@@ -92,11 +102,19 @@ class PleOffloadConnector:
         query_start_loc_source: torch.Tensor,
         ngram_context_source: torch.Tensor | None,
     ) -> None:
+        self._request_shutdown = threading.Event()
+        self._early_result_release: _EarlyResultRelease | None = None
+        self._local_forward_without_offload = False
         self.device = device
         self.dp_rank = get_dp_group().rank_in_group
         self.tp_rank = get_tp_group().rank_in_group
         self._ple_policy = ple_policy(vllm_config)
-        self._layers = self._setup_layers(vllm_config, model)
+        # The legacy transport exports both the result and semaphore tensors.
+        # Allocate them before the caller's expandable allocator is restored.
+        with _disable_expandable_segments_for_cuda_ipc(
+            device.type == "cuda", purpose="PLE shared output allocation"
+        ):
+            self._layers = self._setup_layers(vllm_config, model)
         self._all_pinned_decode = bool(self._layers) and all(
             getattr(layer, "_pinned_decode", False) for layer in self._layers.values()
         )
@@ -125,6 +143,13 @@ class PleOffloadConnector:
                 device="cpu",
             ).share_memory_()
 
+        # The worker stores each finished request's seq here. Early requests
+        # stage their host inputs only after the previous request is done.
+        self._request_done_buf = torch.zeros(
+            1, dtype=torch.int64, device="cpu"
+        ).share_memory_()
+        self._next_seq = 0
+
         # Runner input allocations are address-stable, so bind them once and
         # pass only batch sizes through the per-forward request queue.
         self._input_ids_source = input_ids_source
@@ -132,10 +157,17 @@ class PleOffloadConnector:
         self._ngram_context_source = ngram_context_source
         self._uses_cuda_inputs = self._input_ids_source.is_cuda
         self._validate_input_sources()
+        self.early_prefill = bool(
+            vllm_config.kernel_config.ple_prefill_early_request
+            and self._uses_cuda_inputs
+        )
 
         self._pinned_input_buffers: list[torch.Tensor] = []
         self.draft_ring = self._create_draft_ring(vllm_config)
         self.fast_lane = self._create_fast_lane(vllm_config)
+        self._early_fast_lane_queued_seq = 0
+        self._early_fast_lane_published_seq = 0
+        self._early_fast_lane_cond = threading.Condition()
         # MRV2 may queue more than one batch under asynchronous scheduling.
         # MRV1 remains strictly serialized and retains its existing depth-one
         # CPU staging contract.
@@ -156,6 +188,8 @@ class PleOffloadConnector:
             self._registration_socket = self._zmq_ctx.socket(zmq.PUSH)
             self._registration_socket.connect(ipc_addr)
             self._register_with_offload_worker(vllm_config, ipc_addr)
+            # Registration may move CPU storage; view the final address.
+            self._request_done = self._request_done_buf.numpy()
 
             if self.tp_rank == 0:
                 # ForkingPickler may replace CPU storage while converting its
@@ -369,6 +403,7 @@ class PleOffloadConnector:
                 if self.draft_ring is None
                 else (self.draft_ring.max_reqs, self.draft_ring.num_spec)
             ),
+            request_done_buf=self._request_done_buf,
         )
 
         payload = _dump_registration(registration)
@@ -414,7 +449,7 @@ class PleOffloadConnector:
             self._request_thread_ready.set()
             while True:
                 request = self._request_queue.get()
-                if request is None:
+                if request is None or self._request_shutdown.is_set():
                     return
                 self._process_request(request, socket)
         except Exception:
@@ -432,8 +467,32 @@ class PleOffloadConnector:
     ) -> None:
         """Wait for one staged batch and publish its request."""
         request = pending.request
+        if pending.use_fast_lane:
+            assert self.fast_lane is not None
+            assert pending.cpu_inputs is not None
+            self.fast_lane.publish_cpu(
+                pending.cpu_inputs.input_ids,
+                pending.cpu_inputs.query_start_loc,
+                pending.cpu_inputs.ngram_context,
+                request.num_reqs,
+                request.num_tokens,
+                request.seq,
+                shutdown_event=self._request_shutdown,
+            )
+            with self._early_fast_lane_cond:
+                self._early_fast_lane_published_seq = request.seq
+                self._early_fast_lane_cond.notify_all()
+            return
         event = pending.d2h_done_event
-        if self._uses_cuda_inputs:
+        if pending.cpu_inputs is not None:
+            # The worker reads the shared buffers until it finishes a request.
+            with torch.cuda.nvtx.range("ple_offload.wait_previous_request"):
+                while self._request_done[0] < request.seq - 1:
+                    if self._request_shutdown.is_set():
+                        return
+                    time.sleep(20e-6)
+            self._write_cpu_inputs(request, pending.cpu_inputs)
+        elif self._uses_cuda_inputs:
             event_pool = self._d2h_event_pool
             if event_pool is None or event is None:
                 raise RuntimeError("MRV2 PLE request is missing its D2H event")
@@ -452,6 +511,35 @@ class PleOffloadConnector:
         if event is not None:
             assert self._d2h_event_pool is not None
             self._d2h_event_pool.put_nowait(event)
+
+    def _write_cpu_inputs(
+        self, request: PleOffloadRequest, inputs: PleCpuInputs
+    ) -> None:
+        """Stage an early request's host inputs into the shared buffers."""
+        num_tokens = request.num_tokens
+        num_reqs = request.num_reqs
+        if (
+            inputs.input_ids.shape != (num_tokens,)
+            or num_tokens < 0
+            or num_reqs < 0
+            or inputs.query_start_loc.shape != (num_reqs + 1,)
+            or (inputs.ngram_context is None) != (self._ngram_context_buf is None)
+            or num_tokens > self._input_ids_buf.shape[0]
+            or num_reqs + 1 > self._query_start_loc_buf.shape[0]
+            or (
+                inputs.ngram_context is not None
+                and self._ngram_context_buf is not None
+                and inputs.ngram_context.shape
+                != (num_reqs, self._ngram_context_buf.shape[1])
+            )
+        ):
+            raise ValueError("Early PLE inputs do not match the request shape")
+        with torch.cuda.nvtx.range("ple_offload.write_cpu_inputs"):
+            self._input_ids_buf.numpy()[:num_tokens] = inputs.input_ids
+            self._query_start_loc_buf.numpy()[: num_reqs + 1] = inputs.query_start_loc
+            if self._ngram_context_buf is not None:
+                assert inputs.ngram_context is not None
+                self._ngram_context_buf.numpy()[:num_reqs] = inputs.ngram_context
 
     def _copy_cpu_inputs(self, request: PleOffloadRequest) -> None:
         """Stage MRV1's existing CPU mirrors in the notifier thread."""
@@ -540,6 +628,7 @@ class PleOffloadConnector:
         self,
         num_reqs: int,
         num_tokens: int,
+        cpu_inputs: PleCpuInputs | None = None,
     ) -> None:
         """Queue one batch while keeping staging off the model thread."""
         # Inputs are replicated across TP ranks. One request per DP rank drives
@@ -548,6 +637,34 @@ class PleOffloadConnector:
             return
         fast_lane = self.fast_lane
         if fast_lane is not None and fast_lane.active:
+            if cpu_inputs is not None and num_reqs > 0 and num_tokens > 0:
+                # Overlapped prompt-only prefill through the native C++ lane:
+                # stage host inputs off the model thread without waiting for
+                # the previous chunk's GPU forward to finish.
+                seq = fast_lane.reserve_seq()
+                self._early_fast_lane_queued_seq = seq
+                self._request_queue.put_nowait(
+                    _PendingPleOffloadRequest(
+                        PleOffloadRequest(
+                            dp_rank=self.dp_rank,
+                            num_tokens=num_tokens,
+                            num_reqs=num_reqs,
+                            seq=seq,
+                        ),
+                        None,
+                        cpu_inputs,
+                        use_fast_lane=True,
+                    )
+                )
+                return
+            if self._early_fast_lane_queued_seq > self._early_fast_lane_published_seq:
+                with self._early_fast_lane_cond:
+                    while (
+                        self._early_fast_lane_published_seq
+                        < self._early_fast_lane_queued_seq
+                        and not self._request_shutdown.is_set()
+                    ):
+                        self._early_fast_lane_cond.wait(timeout=0.05)
             # The owner's native thread serves this mapped request directly.
             assert self._ngram_context_source is not None
             fast_lane.publish(
@@ -559,11 +676,20 @@ class PleOffloadConnector:
             )
             return
 
+        self._next_seq += 1
         request = PleOffloadRequest(
             dp_rank=self.dp_rank,
             num_tokens=num_tokens,
             num_reqs=num_reqs,
+            seq=self._next_seq,
         )
+        if cpu_inputs is not None:
+            # Prompt-only inputs are known on the host: no D2H wait behind the
+            # previous forward on the model stream.
+            self._request_queue.put_nowait(
+                _PendingPleOffloadRequest(request, None, cpu_inputs)
+            )
+            return
         d2h_done_event = None
         if self._uses_cuda_inputs:
             if self._d2h_event_pool is None:
@@ -585,17 +711,39 @@ class PleOffloadConnector:
         num_tokens: int,
         dummy_run: bool,
         use_local_model: bool = False,
+        cpu_inputs: PleCpuInputs | None = None,
+        eager_forward: bool = False,
     ) -> None:
-        """Submit real inputs or satisfy the PLE wait for a dummy forward."""
+        """Submit real inputs or satisfy the PLE wait for a dummy forward.
+
+        ``cpu_inputs`` and ``eager_forward`` (no CUDA graph replay) are used
+        only with ``kernel_config.ple_prefill_early_request``.
+        """
+        finish_early_result_release(getattr(self, "_early_result_release", None))
+        self._early_result_release = None
+        self._local_forward_without_offload = False
         if dummy_run:
             self.signal_dummy_outputs(num_tokens)
             return
         if use_local_model and (self._ple_policy.hybrid or self._all_pinned_decode):
+            # Local pinned/device decode reads local shards without waiting on
+            # or resetting the CPU offload semaphores (#1687).
+            self._local_forward_without_offload = True
             return
-        self._launch(num_reqs, num_tokens)
+        self._early_result_release = begin_early_result_release(
+            self.early_prefill and eager_forward and bool(self._host_result_regions),
+            (layer._sem.flag_tensor.data_ptr() for layer in self._layers.values())
+            if self.early_prefill and eager_forward
+            else (),
+        )
+        if self.early_prefill and cpu_inputs is not None:
+            self._launch(num_reqs, num_tokens, cpu_inputs)
+        else:
+            self._launch(num_reqs, num_tokens)
 
     def signal_dummy_outputs(self, num_tokens: int) -> None:
         """Locally satisfy PLE waits for dummy and capture forwards."""
+        self._local_forward_without_offload = False
         # Dummy and capture forwards do not send CPU requests, but every PLE
         # placeholder still waits for a completed output semaphore.
         stream = torch.cuda.current_stream(self.device)
@@ -607,14 +755,39 @@ class PleOffloadConnector:
 
     def release_outputs(self) -> None:
         """Mark GPU output buffers reusable after the model consumes them."""
+        if getattr(self, "_local_forward_without_offload", False):
+            # Previous step ran locally without touching the CPU offload
+            # semaphore; issuing RESET=0 here can overwrite the next early
+            # prefill request's DONE=1 and hang the engine (#1687).
+            self._local_forward_without_offload = False
+            return
         # Reset only after the consumer forward so the CPU worker cannot
-        # overwrite an output that a GPU PLE placeholder may still read.
+        # overwrite an output that a GPU PLE placeholder may still read. Mapped
+        # results released early by the wait op (eager prefill) are skipped:
+        # the worker may already have published the next chunk into them.
         stream = torch.cuda.current_stream(self.device)
+        released = finish_early_result_release(
+            getattr(self, "_early_result_release", None)
+        )
+        self._early_result_release = None
         for layer in self._layers.values():
+            if (
+                layer._is_cpu_offloaded
+                and layer._sem.flag_tensor.data_ptr() in released
+            ):
+                continue
             layer.release_offloaded_output(stream)
 
     def close(self) -> None:
         """Stop request transport and release host registrations."""
+        finish_early_result_release(getattr(self, "_early_result_release", None))
+        self._early_result_release = None
+        self._local_forward_without_offload = False
+        if (shutdown := getattr(self, "_request_shutdown", None)) is not None:
+            shutdown.set()
+        if (cond := getattr(self, "_early_fast_lane_cond", None)) is not None:
+            with cond:
+                cond.notify_all()
         request_thread = self._request_thread
         if request_thread is not None and request_thread.is_alive():
             try:

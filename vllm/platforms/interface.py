@@ -30,6 +30,16 @@ else:
 logger = init_logger(__name__)
 
 
+@torch.compiler.assume_constant_result
+def _compiled_device_capability(device_id: int | None) -> tuple[int, int] | None:
+    from vllm.platforms import current_platform
+
+    capability = current_platform.get_device_capability(
+        device_id=current_platform.resolve_device_id(device_id)
+    )
+    return None if capability is None else (capability.major, capability.minor)
+
+
 def in_wsl() -> bool:
     # Reference: https://github.com/microsoft/WSL/issues/4071
     return "microsoft" in " ".join(platform.uname()).lower()
@@ -321,6 +331,21 @@ class Platform:
         return None
 
     @classmethod
+    def _checked_device_capability(
+        cls, device_id: int | None
+    ) -> "DeviceCapability | None":
+        """The capability compared by the ``*_device_capability`` checks.
+
+        Model code calls these checks inside compiled regions, where the
+        platform's cached capability query cannot be traced. The capability
+        is static for a process, so compiled code reads it as a constant.
+        """
+        if torch.compiler.is_compiling():
+            value = _compiled_device_capability(device_id)
+            return None if value is None else DeviceCapability(*value)
+        return cls.get_device_capability(device_id=cls.resolve_device_id(device_id))
+
+    @classmethod
     def has_device_capability(
         cls,
         capability: tuple[int, int] | int,
@@ -335,9 +360,7 @@ class Platform:
         - An integer `<major><minor>`. (See
         [`DeviceCapability.to_int`][vllm.platforms.interface.DeviceCapability.to_int])
         """
-        current_capability = cls.get_device_capability(
-            device_id=cls.resolve_device_id(device_id)
-        )
+        current_capability = cls._checked_device_capability(device_id)
         if current_capability is None:
             return False
 
@@ -361,9 +384,7 @@ class Platform:
         - An integer `<major><minor>`. (See
         [`DeviceCapability.to_int`][vllm.platforms.interface.DeviceCapability.to_int])
         """
-        current_capability = cls.get_device_capability(
-            device_id=cls.resolve_device_id(device_id)
-        )
+        current_capability = cls._checked_device_capability(device_id)
         if current_capability is None:
             return False
 
@@ -382,9 +403,7 @@ class Platform:
         Returns True if the device capability is any <major>.x.
         Mirrors CUDA 13 'family' architecture semantics (e.g. 10.x, 11.x, 12.x).
         """
-        current_capability = cls.get_device_capability(
-            device_id=cls.resolve_device_id(device_id)
-        )
+        current_capability = cls._checked_device_capability(device_id)
         if current_capability is None:
             return False
         return (current_capability.to_int() // 10) == (capability // 10)
@@ -708,7 +727,7 @@ class Platform:
         if block_multiple is not None:
             kernel_block_alignment_size = lcm(
                 kernel_block_alignment_size,
-                kernel_block_alignment_size * block_multiple(vllm_config),
+                kernel_block_size * block_multiple(vllm_config),
             )
 
         if cache_config.mamba_cache_mode == "all":
@@ -734,6 +753,17 @@ class Platform:
             if indexer_align:
                 attn_block_size = indexer_align * cdiv(attn_block_size, indexer_align)
             block_step = lcm(kernel_block_alignment_size, indexer_align or 1)
+            get_multiple = getattr(backend_cls, "get_hybrid_block_multiple", None)
+            hybrid_multiple = get_multiple() if get_multiple else None
+            if (
+                hybrid_multiple
+                and cache_config.mamba_cache_mode == "align"
+                and not getattr(cache_config, "user_specified_block_size", False)
+            ):
+                # The backend may later resize attention blocks per group; start
+                # on a block that keeps all groups on the Mamba prefix grid.
+                block_step = lcm(block_step, hybrid_multiple)
+                attn_block_size = block_step * cdiv(attn_block_size, block_step)
         while attention_page_bytes(attn_block_size) < mamba_page_size:
             attn_block_size += block_step
         if cache_config.mamba_cache_mode == "all":
@@ -756,6 +786,30 @@ class Platform:
             # caching silently drops to zero hits.
             if cache_config.user_specified_mamba_block_size:
                 grid = cache_config.mamba_block_size
+                if (
+                    grid is not None
+                    and grid > 0
+                    and grid % cache_config.block_size != 0
+                    and not getattr(cache_config, "user_specified_block_size", False)
+                ):
+                    # Snap auto-derived block_size up to the smallest valid
+                    # divisor of mamba_block_size (>= block_size, multiple of
+                    # block_step) so explicit --mamba-block-size never crashes
+                    # against an auto-derived non-divisor (e.g. 704 vs 2048).
+                    candidates = [
+                        d
+                        for d in range(cache_config.block_size, grid + 1)
+                        if grid % d == 0 and d % block_step == 0
+                    ]
+                    snapped = candidates[0] if candidates else grid
+                    logger.info(
+                        "Snapping auto attention block size from %d to %d "
+                        "to divide --mamba-block-size %d in align mode.",
+                        cache_config.block_size,
+                        snapped,
+                        grid,
+                    )
+                    cache_config.block_size = snapped
                 assert grid is not None and grid % cache_config.block_size == 0, (
                     "--mamba-block-size must be a multiple of --block-size in "
                     f"align mode, got {grid} and {cache_config.block_size}"
@@ -860,6 +914,19 @@ class Platform:
         explicitly reject this requested resource limit.
         """
         raise NotImplementedError
+
+    @classmethod
+    def reclaim_driver_headroom_if_low(
+        cls,
+        device: torch.types.Device | None = None,
+        min_free_bytes: int = 384 * 1024 * 1024,
+        min_reclaimable_bytes: int = 512 * 1024 * 1024,
+    ) -> bool:
+        """Reclaim idle framework allocator cache when driver-free memory is low.
+
+        Returns True when cached segments were released back to the driver.
+        """
+        return False
 
     @classmethod
     def get_punica_wrapper(cls) -> str:

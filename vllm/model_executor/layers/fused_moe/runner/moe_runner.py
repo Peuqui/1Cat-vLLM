@@ -7,9 +7,8 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 
-from vllm.compilation.sm70_decode_graph import use_sm70_decode_graph_semantics
+from vllm import _prefill_custom_ops as prefill_ops
 from vllm.config.diagnostic_dump import parse_int_filter
-from vllm.config.execution_policy import communication_policy, graph_policy
 from vllm.config.sm70_runtime import capture_runtime_trace
 from vllm.diagnostics import (
     diagnostic_channel,
@@ -48,6 +47,9 @@ from vllm.model_executor.layers.fused_moe.runner.moe_runner_interface import (
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExperts,
     SharedExpertsOrder,
+)
+from vllm.model_executor.layers.fused_moe.sm70.communication import (
+    can_use_sum2_allreduce,
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
@@ -507,49 +509,13 @@ class MoERunner(MoERunnerInterface):
 
         return states[..., :trunc_size]
 
-    def _can_use_sm70_moe_sum2_allreduce(
-        self,
-        shared_output: torch.Tensor | None,
-        fused_output: torch.Tensor,
-    ) -> bool:
-        if shared_output is None:
-            return False
-        if graph_policy().dual_compile and not use_sm70_decode_graph_semantics():
-            return False
-        if not current_platform.is_cuda():
-            return False
-        if self.moe_config.is_sequence_parallel:
-            return False
-        if self._fused_output_is_reduced:
-            return False
-        if self.moe_config.tp_size <= 1:
-            return False
-        if self.moe_config.ep_size != 1 or self.moe_config.pcp_size != 1:
-            return False
-        if (
-            shared_output.shape != fused_output.shape
-            or shared_output.dtype != fused_output.dtype
-        ):
-            return False
-
-        tp_size = self.moe_config.tp_size
-        glm53_q8 = bool(
-            communication_policy().value("moe_sum2_q8")
-            and tp_size == 8
-            and shared_output.dtype == torch.float16
-            and tuple(shared_output.shape) == (8, 4096)
-        )
-        if not communication_policy().moe_add_allreduce and not glm53_q8:
-            return False
-        return tp_size in (2, 4, 6, 8)
-
     def _maybe_sm70_moe_sum2_allreduce(
         self,
         shared_output: torch.Tensor | None,
         fused_output: torch.Tensor,
         trunc_size: int,
     ) -> torch.Tensor | None:
-        if not self._can_use_sm70_moe_sum2_allreduce(shared_output, fused_output):
+        if not can_use_sum2_allreduce(self, shared_output, fused_output):
             return None
         assert shared_output is not None
         if capture_runtime_trace().profile_trace and not torch.compiler.is_compiling():
@@ -648,6 +614,7 @@ class MoERunner(MoERunnerInterface):
         router_logits: torch.Tensor,
         shared_experts_input: torch.Tensor | None,
         input_ids: torch.Tensor | None = None,
+        precomputed_topk: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
         """Run expert routing and the fused MoE kernel via the quant method.
 
@@ -658,55 +625,67 @@ class MoERunner(MoERunnerInterface):
         self._maybe_apply_shared_experts(
             shared_experts_input, SharedExpertsOrder.NO_OVERLAP
         )
+        try:
+            if not torch.compiler.is_compiling():
+                prefill_ops.wait_peer_prefill_if_needed(hidden_states)
 
-        if self._quant_method.is_monolithic:
-            fused_out = self._quant_method.apply_monolithic(
-                layer=layer,
-                x=hidden_states,
-                router_logits=router_logits,
-                input_ids=input_ids,
+            if self._quant_method.is_monolithic:
+                fused_out = self._quant_method.apply_monolithic(
+                    layer=layer,
+                    x=hidden_states,
+                    router_logits=router_logits,
+                    input_ids=input_ids,
+                )
+            else:
+                if precomputed_topk is not None:
+                    topk_weights, topk_ids = precomputed_topk
+                else:
+                    topk_weights, topk_ids = self.router.select_experts(
+                        hidden_states=hidden_states,
+                        router_logits=router_logits,
+                        input_ids=input_ids,
+                    )
+                topk_weights = _sm70_dump_moe_runner_tensor(
+                    topk_weights,
+                    "moe_topk_weights",
+                    self.layer_name,
+                )
+                topk_ids = _sm70_dump_moe_runner_tensor(
+                    topk_ids,
+                    "moe_topk_ids",
+                    self.layer_name,
+                )
+
+                # Passing shared_experts_input in case SharedExpertsOrder is
+                # MK_INTERNAL_OVERLAPPED.
+                fused_out = self._quant_method.apply(
+                    layer=layer,
+                    x=hidden_states,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    shared_experts=self._shared_experts,
+                    shared_experts_input=shared_experts_input,
+                )
+
+            self._maybe_apply_shared_experts(
+                shared_experts_input,
+                SharedExpertsOrder.MULTI_STREAM_OVERLAPPED,
             )
-        else:
-            topk_weights, topk_ids = self.router.select_experts(
-                hidden_states=hidden_states,
-                router_logits=router_logits,
-                input_ids=input_ids,
-            )
-            topk_weights = _sm70_dump_moe_runner_tensor(
-                topk_weights,
-                "moe_topk_weights",
+
+            fused_out = _sm70_dump_moe_runner_tensor(
+                fused_out,
+                "moe_fused_raw",
                 self.layer_name,
             )
-            topk_ids = _sm70_dump_moe_runner_tensor(
-                topk_ids,
-                "moe_topk_ids",
-                self.layer_name,
+            shared_out = (
+                self._shared_experts.output
+                if self._shared_experts is not None
+                else None
             )
-
-            # Passing shared_experts_input in case SharedExpertsOrder is
-            # MK_INTERNAL_OVERLAPPED.
-            fused_out = self._quant_method.apply(
-                layer=layer,
-                x=hidden_states,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                shared_experts=self._shared_experts,
-                shared_experts_input=shared_experts_input,
-            )
-
-        self._maybe_apply_shared_experts(
-            shared_experts_input,
-            SharedExpertsOrder.MULTI_STREAM_OVERLAPPED,
-        )
-
-        fused_out = _sm70_dump_moe_runner_tensor(
-            fused_out,
-            "moe_fused_raw",
-            self.layer_name,
-        )
-        shared_out = (
-            self._shared_experts.output if self._shared_experts is not None else None
-        )
+        except BaseException:
+            if self._shared_experts is not None:
+                self._shared_experts.clear_output()
+            raise
         if shared_out is not None:
             shared_out = _sm70_dump_moe_runner_tensor(
                 shared_out,
@@ -878,6 +857,13 @@ class MoERunner(MoERunnerInterface):
         shared, routed, hidden_dim = self._forward_outputs(
             hidden_states, router_logits, input_ids
         )
+        if torch.compiler.is_compiling():
+            self._sm70_compiled_graph_keeps_shared_add = True
+        elif shared is not None and getattr(
+            self, "_sm70_shared_fused_in_routed_ptr", 0
+        ) == int(routed.data_ptr()):
+            self._sm70_shared_fused_in_routed_ptr = 0
+            shared = None
         return routed[..., :hidden_dim], (
             None if shared is None else shared[..., :hidden_dim]
         )
@@ -891,6 +877,13 @@ class MoERunner(MoERunnerInterface):
         shared_output, fused_output, og_hidden_dim = self._forward_outputs(
             hidden_states, router_logits, input_ids
         )
+        if torch.compiler.is_compiling():
+            self._sm70_compiled_graph_keeps_shared_add = True
+        elif shared_output is not None and getattr(
+            self, "_sm70_shared_fused_in_routed_ptr", 0
+        ) == int(fused_output.data_ptr()):
+            self._sm70_shared_fused_in_routed_ptr = 0
+            shared_output = None
         output_transform = getattr(self, "output_transform", None)
         if output_transform is not None:
             result = output_transform(shared_output, fused_output, og_hidden_dim)
@@ -1017,17 +1010,24 @@ class MoERunner(MoERunnerInterface):
         # If the Runner holds the gate, apply it after the stream sync,
         # so it can run overlapped with the
         # NOTE: in future PR, MoE runner will always hold the gate.
+        precomputed_topk: tuple[torch.Tensor, torch.Tensor] | None = None
         if self.gate is not None:
-            if self._fse_fuse_gate:
-                self._maybe_fuse_gate_weights()
-                router_logits = F.linear(hidden_states, self._combined_gate_weight)
-            else:
-                router_logits, _ = self.gate(hidden_states)
-            router_logits = _sm70_dump_moe_runner_tensor(
-                router_logits,
-                "moe_router_logits",
-                self.layer_name,
+            precomputed_topk = prefill_ops.maybe_tp_sharded_router_topk(
+                self, layer, hidden_states, input_ids
             )
+            if precomputed_topk is None:
+                if not torch.compiler.is_compiling():
+                    prefill_ops.wait_peer_prefill_if_needed(hidden_states)
+                if self._fse_fuse_gate:
+                    self._maybe_fuse_gate_weights()
+                    router_logits = F.linear(hidden_states, self._combined_gate_weight)
+                else:
+                    router_logits, _ = self.gate(hidden_states)
+                router_logits = _sm70_dump_moe_runner_tensor(
+                    router_logits,
+                    "moe_router_logits",
+                    self.layer_name,
+                )
 
         with self._sequence_parallel_context():
             # TODO(bnell): parts of the dispatch/combine steps will go away once
@@ -1045,6 +1045,7 @@ class MoERunner(MoERunnerInterface):
                 router_logits=router_logits,
                 shared_experts_input=shared_experts_input,
                 input_ids=input_ids,
+                precomputed_topk=precomputed_topk,
             )
 
             return self._maybe_combine(

@@ -5,9 +5,16 @@
 import torch
 from typing_extensions import override
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.v1.sample.metadata import SamplingMetadata
+from vllm.v1.spec_decode import coupled_draw
 from vllm.v1.spec_decode.dflash import DFlashProposer
+
+# Diagnostics: every batch size takes the general Markov sampling path.
+_GENERAL_DRAFTS = envs.VLLM_V41_GENERAL_DRAFTS == "1"
+# VLLM_V41_BATCH: greedy drafts of several requests in one captured graph.
+_BATCH_DRAFTS = envs.VLLM_V41_BATCH == "1" and envs.VLLM_V41_BATCH_DRAFTS == "1"
 
 
 class DSparkProposer(DFlashProposer):
@@ -55,6 +62,24 @@ class DSparkProposer(DFlashProposer):
         self._last_confidence_logits: torch.Tensor | None = None
         self._last_verification_lengths: torch.Tensor | None = None
 
+    @override
+    def _maybe_share_embeddings(self, target_language_model: torch.nn.Module) -> None:
+        super()._maybe_share_embeddings(target_language_model)
+        # Under pipeline parallelism the legacy contract skips the embedding.
+        # V4.1 DSpark has no table of its own; it binds the target's copy on
+        # this (last) stage. Other DSpark models do not define the hook.
+        bind = getattr(self.model, "bind_pipeline_embedding", None)
+        if bind is not None:
+            bind(target_language_model)
+
+    @override
+    def load_model(self, target_model: torch.nn.Module) -> None:
+        super().load_model(target_model)
+        # V4.1 VLLM_V41_MARKOV_SHARD: checked against the head shared above.
+        prepare = getattr(self.model, "prepare_markov_shard", None)
+        if prepare is not None:
+            prepare()
+
     def take_last_confidence_logits(self) -> torch.Tensor | None:
         confidence_logits = self._last_confidence_logits
         self._last_confidence_logits = None
@@ -98,6 +123,39 @@ class DSparkProposer(DFlashProposer):
         )
         return confident_prefix.sum(dim=1).clamp_max_(cap).to(torch.int32)
 
+    def _coupled_inputs(
+        self,
+        sampling_metadata: SamplingMetadata | None,
+        batch_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """V4.1 coupled drafts: per-row (temperature, key, [B, K] positions).
+
+        Draft step s of row r is the token at query position
+        self.positions[r * K + s] + 1, the same output position the target
+        verifies it at; the key is the row's stream key (runner-filled).
+        None (regular draft sampling) when the knob is off or every row is
+        greedy.
+        """
+        if (
+            not coupled_draw.ENABLED
+            or sampling_metadata is None
+            or sampling_metadata.all_greedy
+            or sampling_metadata.temperature is None
+            or self._static_draft_vocab is not None
+            or getattr(self, "_enable_probabilistic_draft_probs", False)
+        ):
+            return None
+        k = self.num_speculative_tokens
+        temperature = sampling_metadata.temperature.to(torch.float32)
+        if temperature.shape[0] < batch_size:
+            pad = batch_size - temperature.shape[0]
+            temperature = torch.nn.functional.pad(temperature, (0, pad))
+        temperature = temperature[:batch_size].contiguous()
+        size = max(batch_size, self.max_batch_size)
+        keys = coupled_draw.keys_buffer(self.device, size)[:batch_size]
+        positions = (self.positions[: batch_size * k] + 1).view(batch_size, k)
+        return temperature, keys, positions
+
     @override
     def _sample_draft_tokens(
         self,
@@ -115,6 +173,109 @@ class DSparkProposer(DFlashProposer):
                 "DSpark sample rows must be divisible by "
                 f"num_speculative_tokens={self.num_speculative_tokens}, got {num_rows}."
             )
+        greedy_graph = getattr(self.model, "greedy_draft_tokens", None)
+        if (
+            greedy_graph is not None
+            and not _GENERAL_DRAFTS
+            and (batch_size == 1 or _BATCH_DRAFTS)
+            and logits is None
+            and sampling_metadata is not None
+            # Argmax drafts (draft_sample_method "greedy", the default) are
+            # the graph's tokens at any temperature: the rejection sampler
+            # verifies them without draft probabilities. The general path
+            # below gave the same drafts at T > 0 with a full-vocabulary head,
+            # bias and argmax per step (~1.5 ms per verify step at c8).
+            and (
+                sampling_metadata.all_greedy
+                or not self._enable_probabilistic_draft_probs
+            )
+            and not self.collect_confidence_logits
+            and self._static_draft_vocab is None
+        ):
+            c_keys = c_pos = c_temps = None
+            coupled = self._coupled_inputs(sampling_metadata, batch_size)
+            k_full = self.num_speculative_tokens
+            _act = getattr(self, "_v41_active_steps", None)
+            active_steps = k_full if _act is None else max(1, min(k_full, int(_act)))
+            if batch_size == 1:
+                if coupled is not None:
+                    t_c, k_c, p_c = coupled
+                    c_keys = k_c[:1].contiguous()
+                    c_pos = p_c[:1, 0].contiguous()
+                    c_temps = t_c[:1].contiguous()
+                h_in = (
+                    hidden_states
+                    if active_steps == k_full
+                    else hidden_states[:active_steps].contiguous()
+                )
+                tokens = greedy_graph(
+                    h_in, self.input_ids[:1], c_keys, c_pos, c_temps, steps=active_steps
+                )
+                if tokens is not None and active_steps < k_full:
+                    full_tok = tokens.new_zeros(k_full)
+                    full_tok[:active_steps].copy_(tokens)
+                    tokens = full_tok
+            else:
+                # Pad to a power-of-two request count: a few captured graphs
+                # instead of one per count (each capture stalls serving).
+                padded = 1 << (batch_size - 1).bit_length()
+                anchors = self.input_ids[self._anchor_indices[:padded]]
+                rows = padded * active_steps
+                if active_steps == k_full:
+                    if rows != num_rows:
+                        hidden = hidden_states.new_zeros(rows, hidden_states.shape[1])
+                        hidden[:num_rows].copy_(hidden_states)
+                    else:
+                        hidden = hidden_states
+                else:
+                    h_view = hidden_states.view(
+                        batch_size, k_full, hidden_states.shape[1]
+                    )
+                    hidden = hidden_states.new_zeros(
+                        padded, active_steps, hidden_states.shape[1]
+                    )
+                    hidden[:batch_size].copy_(h_view[:, :active_steps, :])
+                    hidden = hidden.reshape(rows, hidden_states.shape[1])
+                if coupled is not None:
+                    t_c, k_c, p_c = coupled
+                    if padded != batch_size:
+                        c_keys = k_c.new_zeros(padded)
+                        c_keys[:batch_size].copy_(k_c)
+                        c_pos = p_c.new_zeros(padded)
+                        c_pos[:batch_size].copy_(p_c[:, 0])
+                        c_temps = t_c.new_zeros(padded)
+                        c_temps[:batch_size].copy_(t_c)
+                    else:
+                        c_keys = k_c.contiguous()
+                        c_pos = p_c[:, 0].contiguous()
+                        c_temps = t_c.contiguous()
+                tokens = greedy_graph(
+                    hidden, anchors, c_keys, c_pos, c_temps, steps=active_steps
+                )
+                if tokens is not None:
+                    if active_steps == k_full:
+                        tokens = tokens[:num_rows]
+                    else:
+                        full_tok = tokens.new_zeros(batch_size, k_full)
+                        full_tok[:, :active_steps].copy_(
+                            tokens[: batch_size * active_steps].view(
+                                batch_size, active_steps
+                            )
+                        )
+                        tokens = full_tok.reshape(num_rows)
+            if tokens is not None:
+                self._last_confidence_logits = None
+                self._last_verification_lengths = (
+                    torch.full(
+                        (batch_size,),
+                        self._max_verification_tokens,
+                        dtype=torch.int32,
+                        device=hidden_states.device,
+                    )
+                    if self.confidence_scheduling_enabled
+                    else None
+                )
+                return tokens, None
         if logits is None:
             logits = self.model.compute_logits(hidden_states)
         base_logits = logits.view(batch_size, self.num_speculative_tokens, -1)
@@ -133,15 +294,39 @@ class DSparkProposer(DFlashProposer):
             [] if collect_confidence_logits else None
         )
         draft_probs: list[torch.Tensor] | None = None
-        for step in range(self.num_speculative_tokens):
+        coupled = self._coupled_inputs(sampling_metadata, batch_size)
+        fused = None
+        if coupled is not None and markov_embeds is None:
+            fused_draft = getattr(self.model, "coupled_draft_tokens", None)
+            if fused_draft is not None:
+                fused = fused_draft(
+                    base_logits, prev, *coupled, coupled_draw.DRAFT_TEMP_SCALE
+                )
+        if fused is not None:
+            draft_tokens = [
+                self.model.map_draft_to_target(fused[:, step])
+                for step in range(self.num_speculative_tokens)
+            ]
+        for step in range(0 if fused is not None else self.num_speculative_tokens):
             markov_embed = self.model.markov_embed(prev)
             if markov_embeds is not None:
                 markov_embeds.append(markov_embed)
             step_logits = base_logits[:, step] + self.model.markov_bias(markov_embed)
-            sampled, step_probs = self._sample_from_logits(
-                step_logits,
-                sampling_metadata,
-            )
+            if coupled is not None:
+                temperature, keys, positions = coupled
+                sampled = coupled_draw.keyed_argmax(
+                    step_logits,
+                    temperature,
+                    keys,
+                    positions[:, step],
+                    coupled_draw.DRAFT_TEMP_SCALE,
+                )
+                step_probs = None
+            else:
+                sampled, step_probs = self._sample_from_logits(
+                    step_logits,
+                    sampling_metadata,
+                )
             prev = self.model.map_draft_to_target(sampled)
             draft_tokens.append(prev)
             if step_probs is not None:

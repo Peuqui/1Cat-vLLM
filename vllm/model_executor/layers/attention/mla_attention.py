@@ -224,6 +224,13 @@ from vllm.model_executor.layers.attention.attention import (
 from vllm.model_executor.layers.attention.kv_transfer_utils import (
     maybe_transfer_kv_layer,
 )
+from vllm.model_executor.layers.attention.mla_kv_b_skinny import (
+    KV_B_SKINNY_MAX_ROWS,
+    KV_B_SKINNY_MIN_ROWS,
+    KvBTile,
+    kv_b_bmm_skinny,
+    kv_b_skinny_tile,
+)
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -241,7 +248,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer
-from vllm.utils.math_utils import cdiv, round_down
+from vllm.utils.math_utils import cdiv, round_down, round_up
 from vllm.utils.torch_utils import (
     LayerNameType,
     _encode_layer_name,
@@ -497,6 +504,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         self.v_range = torch.tensor(envs.V_SCALE_CONSTANT, dtype=torch.float32)
 
         self.is_aiter_triton_fp8_bmm_enabled = rocm_aiter_ops.is_fp8bmm_enabled()
+        # Decided once the weights sit on their card (process_weights_after_loading):
+        # the skinny kernel's tiles for W_UK_T and W_UV, or None for torch.bmm.
+        self.kv_b_skinny_tiles: tuple[KvBTile, KvBTile] | None = None
 
         # If kv_b_proj_weight is unquantized, quantize it to mxfp4 if supported
         self.is_aiter_triton_fp4_bmm_enabled = (
@@ -637,16 +647,19 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         if attn_metadata is None:
             # During the profile run try to simulate to worse case output size
             # for `self.kv_b_proj(kv_c_normed)` in `_compute_prefill_context`
-            # since this can be large
-            _ = torch.empty(
-                (
-                    self.chunked_prefill_workspace_size,
-                    self.num_heads,
-                    self.qk_nope_head_dim + self.v_head_dim,
-                ),
-                device=k_c_normed.device,
-                dtype=k_c_normed.dtype,
-            )
+            # since this can be large. Sparse impls only run forward_mqa and
+            # never up-project the cached context, so they reserve nothing
+            # (GLM-5.3-Flash: 1 GiB at 16k, 4 GiB from 64k tokens on every stage).
+            if not isinstance(self.impl, SparseMLAAttentionImpl):
+                _ = torch.empty(
+                    (
+                        self.chunked_prefill_workspace_size,
+                        self.num_heads,
+                        self.qk_nope_head_dim + self.v_head_dim,
+                    ),
+                    device=k_c_normed.device,
+                    dtype=k_c_normed.dtype,
+                )
 
             # The zero fill is required when used with DP + EP
             # to ensure all ranks within a DP group compute the
@@ -752,7 +765,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     mqa_ql_nope = mqa_q_nope.new_empty((N, B, L))
 
                 # Multiply (N, B, P) x (N, P, L) -> (N, B, L)
-                torch.bmm(mqa_q_nope, self.W_UK_T, out=mqa_ql_nope)
+                self._kv_b_bmm(mqa_q_nope, self.W_UK_T, mqa_ql_nope, 0)
 
                 # Convert from (N, B, L) to (B, N, L)
                 mqa_ql_nope = mqa_ql_nope.transpose(0, 1)
@@ -924,6 +937,15 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             self.W_UV = W_UV.transpose(0, 1)
             # Convert from (L, N, P) to (N, P, L)
             self.W_UK_T = W_UK.permute(1, 2, 0)
+            device_index = self.W_UK_T.device.index
+            if self._vllm_config.kernel_config.use_mla_kv_b_skinny(device_index):
+                # Tiles and shapes are settled at load time, not in a decode step.
+                capability = current_platform.get_device_capability(device_index)
+                assert capability is not None
+                self.kv_b_skinny_tiles = (
+                    kv_b_skinny_tile(self.W_UK_T, capability.to_int()),
+                    kv_b_skinny_tile(self.W_UV, capability.to_int()),
+                )
 
         # If we should not load quant weights, we initialize the scales to 1.0
         # as the default value. See [Note: Register q/k/v/prob scales in state dict]
@@ -980,6 +1002,20 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             model_version=model_version,
         )
 
+    def _kv_b_bmm(
+        self, x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor, which: int
+    ) -> None:
+        """The per-head kv_b product ``out = x @ weight`` ([heads, rows, K]);
+        ``which`` is 0 for W_UK_T and 1 for W_UV."""
+        tiles = self.kv_b_skinny_tiles
+        if (
+            tiles is not None
+            and KV_B_SKINNY_MIN_ROWS <= x.shape[1] <= KV_B_SKINNY_MAX_ROWS
+        ):
+            kv_b_bmm_skinny(x, weight, out, tiles[which])
+        else:
+            torch.bmm(x, weight, out=out)
+
     def _v_up_proj(self, x: torch.Tensor, out: torch.Tensor):
         # Convert from (B, N, L) to (N, B, L)
         x = x.view(-1, self.num_heads, self.kv_lora_rank).transpose(0, 1)
@@ -1002,7 +1038,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
         else:
             # Multiply + Transpose (N, B, L) x (N, L, V)->(N, B, V)->(B, N, V)
-            torch.bmm(x, self.W_UV, out=out.transpose(0, 1))
+            self._kv_b_bmm(x, self.W_UV, out.transpose(0, 1), 1)
 
 
 def unified_mla_kv_cache_update(
@@ -1396,9 +1432,13 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
         model_config = vllm_config.model_config
 
         chunked_prefill_workspace_size = min(
-            # Try for 8 full length request or at least 4 pages per-request
+            # Try for 8 full length requests, never more than the scheduler can
+            # hold at once, or at least 4 pages per request. A single-sequence
+            # engine keeps one request's context per chunk; the profile run
+            # sizes the kv_b_proj output by this (dense impls only; a sparse impl
+            # never up-projects the context, see `forward_impl`).
             max(
-                8 * model_config.max_model_len,
+                min(8, scheduler_config.max_num_seqs) * model_config.max_model_len,
                 4 * scheduler_config.max_num_seqs * cache_config.block_size,
             ),
             # For long-context models try not to over-allocate limiting
@@ -1410,6 +1450,10 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
             #   2*(192*128)*(64*1024) = 3gb
             # (assuming 192 QK head dim, 128 heads, and fp16)
             64 * 1024,
+            # No request holds more context than max_model_len; hybrid models
+            # raise the attention page to the mamba state page (GLM-5.3-Flash:
+            # 8576 tokens), so four pages alone would ask for 34k tokens.
+            scheduler_config.max_num_seqs * model_config.max_model_len,
         )
 
         # Enforce that we enough for at least 1 page per request
@@ -1418,7 +1462,12 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
             scheduler_config.max_num_seqs * cache_config.block_size,
         )
 
-        return chunked_prefill_workspace_size
+        # The DCP all-gather splits the workspace evenly across its group; fewer
+        # than 8 requests of an odd max_model_len would not divide.
+        return round_up(
+            chunked_prefill_workspace_size,
+            vllm_config.parallel_config.decode_context_parallel_size,
+        )
 
     @staticmethod
     def determine_prefill_query_data_type(

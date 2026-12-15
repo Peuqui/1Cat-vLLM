@@ -5,7 +5,9 @@ import torch
 # this import will also register the custom ops
 # import vllm.model_executor.kernels.mhc  # noqa: F401
 import vllm.model_executor.kernels.mhc as mhc_kernels
+from vllm.config import get_current_vllm_config
 from vllm.model_executor.custom_op import CustomOp
+from vllm.model_executor.kernels.mhc.tilelang import FP16_MHC_CAPABILITIES
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_tilelang
 
@@ -16,8 +18,8 @@ def _use_sm70_fp16_mhc_fallback(residual: torch.Tensor, *, prefill_only: bool) -
     del prefill_only
     if residual.dtype != torch.float16 or not current_platform.is_cuda():
         return False
-    capability = current_platform.get_device_capability()
-    if capability is None or capability.to_int() != 70:
+    capability = current_platform.get_device_capability(residual.get_device())
+    if capability is None or capability.to_int() not in FP16_MHC_CAPABILITIES:
         return False
     # GLM-5.3's exact mHC4/H4096 contract has dedicated SM70 kernels for
     # standalone pre/post, small-M fused decode, and large-M fused prefill.
@@ -35,6 +37,14 @@ class MHCPreOp(CustomOp):
     """
 
     # --8<-- [end:mhc_pre]
+    def __init__(self) -> None:
+        super().__init__()
+        # Decided once for this layer's card: with the sm7x Triton route,
+        # prefill chunks take the tensor-core projection.
+        self.tensor_cores = (
+            get_current_vllm_config().kernel_config.use_triton_sm7x_tensor_cores()
+        )
+
     @classmethod
     def enabled(cls) -> bool:
         return True
@@ -82,6 +92,7 @@ class MHCPreOp(CustomOp):
             n_splits,
             norm_weight,
             norm_eps,
+            self.tensor_cores,
         )
 
     def forward_hip(
@@ -342,6 +353,14 @@ class MHCFusedPostPreOp(CustomOp):
     """
 
     # --8<-- [end:mhc_fused_post_pre]
+    def __init__(self) -> None:
+        super().__init__()
+        # Decided once for this layer's card: with the sm7x Triton route,
+        # prefill chunks take the tensor-core projection.
+        self.tensor_cores = (
+            get_current_vllm_config().kernel_config.use_triton_sm7x_tensor_cores()
+        )
+
     @classmethod
     def enabled(cls) -> bool:
         return True
@@ -401,6 +420,7 @@ class MHCFusedPostPreOp(CustomOp):
             tile_n,
             norm_weight,
             norm_eps,
+            self.tensor_cores,
         )
 
     def forward_hip(

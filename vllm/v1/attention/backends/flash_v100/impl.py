@@ -33,12 +33,14 @@ from vllm.v1.attention.kv_codecs import (
     FP8_E4M3,
     FP8_E5M2,
     FP16,
+    INT8_PER_TOKEN_HEAD,
     KVCodec,
     resolve_kv_codec,
 )
 from vllm.v1.attention.ops.sm70_grouped import (
     load_grouped_e4m3_fp32,
     load_grouped_fp16_fp32,
+    load_grouped_int8_pth_fp32,
 )
 
 logger = init_logger("vllm.v1.attention.backends.flash_attn_v100")
@@ -115,6 +117,10 @@ class FlashAttnV100Impl(TritonAttentionImpl):
         "use_flash_v100_prefill_splitkv"
     )
     use_fp8_prefill_bridge = _config.ConfigField[bool]("use_fp8_prefill_bridge")
+    fp8_bridge_head_groups = _config.ConfigField[int]("fp8_bridge_head_groups")
+    fp8_bridge_workspace_plan = _config.ConfigField[
+        _config.Fp8BridgeWorkspacePlan | None
+    ]("fp8_bridge_workspace_plan")
     use_prefill_paged_cache = _config.ConfigField[bool]("use_prefill_paged_cache")
     use_smallq_decode_xqa = _config.ConfigField[bool]("use_smallq_decode_xqa")
     use_triton_prefill = _config.ConfigField[bool]("use_triton_prefill")
@@ -183,20 +189,29 @@ class FlashAttnV100Impl(TritonAttentionImpl):
             self.flash_attn_prefill_paged_splitkv,
         ) = _ops.get_flash_ops()
         self.flash_attn_grouped_verify_paged = _ops.get_flash_grouped_verify_op()
-        use_e4m3_fp32 = (
-            _config.options().value("e4m3_grouped_fp32")
-            and self.kv_codec is FP8_E4M3
-            and current_platform.is_device_capability(70)
+        is_sm70 = current_platform.is_device_capability(70)
+        grouped_opt = _config.options().value("e4m3_grouped_fp32")
+        use_e4m3_fp32 = grouped_opt and self.kv_codec is FP8_E4M3 and is_sm70
+        use_int8_pth_fp32 = (
+            grouped_opt and self.kv_codec is INT8_PER_TOKEN_HEAD and is_sm70
         )
         self.flash_attn_grouped_e4m3_fp32_paged = (
-            load_grouped_e4m3_fp32() if use_e4m3_fp32 else None
-        )
-        self.flash_attn_grouped_fp16_fp32_paged = (
-            load_grouped_fp16_fp32()
-            if self.kv_codec is FP16 and current_platform.is_device_capability(70)
+            load_grouped_e4m3_fp32()
+            if use_e4m3_fp32
+            else load_grouped_int8_pth_fp32()
+            if use_int8_pth_fp32
             else None
         )
-        self.spec_attention.initialize_scalar_tail(use_e4m3_fp32)
+        self.flash_attn_grouped_fp16_fp32_paged = (
+            load_grouped_fp16_fp32() if self.kv_codec is FP16 and is_sm70 else None
+        )
+        self.spec_attention.initialize_scalar_tail(
+            use_e4m3_fp32,
+            use_int8_pth=bool(
+                use_int8_pth_fp32
+                and self.flash_attn_grouped_e4m3_fp32_paged is not None
+            ),
+        )
         if use_e4m3_fp32 and self.flash_attn_grouped_e4m3_fp32_paged is None:
             logger.warning_once(
                 "E4M3 grouped FP32 requires Flash-V100 precision revision 4; "
@@ -211,6 +226,16 @@ class FlashAttnV100Impl(TritonAttentionImpl):
         self.fp8_e5m2_paged_kv_to_fp16 = _ops.get_fp8_e5m2_paged_kv_bridge_op()
         self.fp8_e4m3_paged_kv_to_fp16 = (
             _ops.get_sm70_v37_e4m3_bridge_op() if self.kv_codec is FP8_E4M3 else None
+        )
+        self.int8_pth_paged_kv_to_fp16 = (
+            _ops.get_sm70_v37_int8_pth_bridge_op()
+            if self.kv_codec is INT8_PER_TOKEN_HEAD and is_sm70
+            else None
+        )
+        self.sm70_reshape_and_cache_int8_pth = (
+            _ops.get_sm70_reshape_and_cache_int8_pth_op()
+            if self.kv_codec is INT8_PER_TOKEN_HEAD and is_sm70
+            else None
         )
         # V100 FA2 kernels consume fp16 Q. FP8 KV cache support is implemented
         # as storage compression only, with K/V dequantized inside FA2 kernels.
@@ -241,6 +266,65 @@ class FlashAttnV100Impl(TritonAttentionImpl):
             self.flash_attn_prefill_paged
         )
 
+    def configure_kv_cache_workspace(self, vllm_config, kv_cache_spec):
+        self._prefix_kv_block_size = kv_cache_spec.block_size
+        self.configure_fp8_bridge_workspace(vllm_config, kv_cache_spec.block_size)
+
+    def configure_fp8_bridge_workspace(self, engine, block_size):
+        """Bind the resolved KV-group page envelope before profiling/capture."""
+        options = engine.attention_config.flash_v100.options
+        if (
+            options.value("fp8_bridge_head_groups") is not None
+            or self.kv_codec not in (FP8_E4M3, FP8_E5M2, INT8_PER_TOKEN_HEAD)
+            or self.head_size != 256
+            or not self.use_fp8_prefill_bridge
+            or not self.use_flash_v100_prefill_paged
+            or block_size is None
+        ):
+            return
+        budget = options.value("fp8_bridge_workspace_bytes")
+        if budget is None:
+            from vllm.runtime_resources import runtime_resources_for
+
+            requested = runtime_resources_for(engine).get("gpu_memory_budget_bytes")
+            if requested is None:
+                logger.warning_once(
+                    "FP8 bridge workspace: no GPU memory snapshot at init; "
+                    "skipping automatic budgeting. Set fp8_bridge_workspace_"
+                    "bytes or fp8_bridge_head_groups to enable.",
+                    scope="process",
+                )
+                return
+            # Allocate 1/32 of the GPU memory budget (~410-461 MiB on 16 GB
+            # V100, ~850-922 MiB on 32 GB V100) for the shared FP16 prefill
+            # bridge. Never cap below 1 KV head @ 256K (~280 MiB), otherwise
+            # head_groups drops to 0 and all long-context prefills silently
+            # collapse onto slow Triton unified_attention (3x-15x slower).
+            budget = requested // 32
+        self.fp8_bridge_workspace_plan = _config.Fp8BridgeWorkspacePlan.build(
+            budget_bytes=budget,
+            max_model_len=engine.model_config.max_model_len,
+            max_query_tokens=engine.scheduler_config.max_num_batched_tokens,
+            block_size=block_size,
+            num_kv_heads=self.num_kv_heads,
+            num_heads=self.num_heads,
+            head_size=self.head_size,
+        )
+        self.fp8_bridge_head_groups = self.fp8_bridge_workspace_plan.head_groups
+        if self.fp8_bridge_head_groups == 0:
+            logger.warning_once(
+                "FLASH_ATTN_V100 %s prefill bridge disabled because "
+                "fp8_bridge_workspace_bytes=%d MiB is smaller than one KV-head "
+                "group for max_model_len=%d (will fall back to slow paged/Triton "
+                "prefill). Pass --attention-config "
+                '\'{"flash_v100":{"fp8_bridge_workspace_bytes":335544320}}\' '
+                "or reduce --max-model-len to re-enable.",
+                self.kv_cache_dtype,
+                budget >> 20,
+                engine.model_config.max_model_len,
+                scope="process",
+            )
+
     def _initialize_prefill_policy(self):
         paged_prefill_enable = _config.options().value("enable_paged_prefill")
         paged_prefill_disable = _config.options().value("disable_paged_prefill")
@@ -252,8 +336,29 @@ class FlashAttnV100Impl(TritonAttentionImpl):
         self.use_fp8_prefill_bridge = (
             self.fp8_e4m3_paged_kv_to_fp16 is not None
             if self.kv_codec is FP8_E4M3
+            else self.int8_pth_paged_kv_to_fp16 is not None
+            if self.kv_codec is INT8_PER_TOKEN_HEAD
             else self.fp8_e5m2_paged_kv_to_fp16 is not None
         ) and _config.options().value("fp8_prefill_bridge")
+        self.fp8_bridge_workspace_plan = None
+        groups = _config.options().value("fp8_bridge_head_groups")
+        if groups is None:
+            from vllm.config import get_current_vllm_config_or_none
+
+            engine = get_current_vllm_config_or_none()
+            # A cache-group hook refines this provisional page envelope before
+            # profiling and final KV initialization. A genuinely deferred page
+            # remains unsplit until that hook receives its resolved spec.
+            self.fp8_bridge_head_groups = 1
+            if engine is not None:
+                self.configure_fp8_bridge_workspace(
+                    engine, engine.cache_config.block_size
+                )
+            groups = self.fp8_bridge_head_groups
+        else:
+            # Preserve forced unsplit behavior for old zero/negative inputs.
+            groups = max(1, groups)
+        self.fp8_bridge_head_groups = groups
         self.use_flash_v100_prefill_splitkv = (
             self.flash_attn_prefill_paged_splitkv is not None
             and _config.options().value("prefill_split_kv")
@@ -381,6 +486,20 @@ class FlashAttnV100Impl(TritonAttentionImpl):
 
         self._initialize_decode_policy()
 
+        # Long-prefix prefill workspaces are sized by the engine contract, not
+        # by the profiling batch; keep it for profile_sm70_long_prefix_workspaces.
+        from vllm.config import get_current_vllm_config_or_none
+
+        cfg = get_current_vllm_config_or_none()
+        self._prefix_max_model_len = (
+            cfg.model_config.max_model_len
+            if cfg is not None and cfg.model_config is not None
+            else None
+        )
+        self._prefix_kv_block_size = (
+            cfg.cache_config.block_size if cfg is not None else None
+        )
+
         if self.prefix_anchored_decode_window is not None:
             if (
                 self.prefix_anchored_decode_window <= 0
@@ -459,9 +578,11 @@ class FlashAttnV100Impl(TritonAttentionImpl):
 
     def _supports_flash_v100_path(self) -> bool:
         """Check whether current layer/config can run Flash V100 safely."""
-        supported_kv_dtype = not _routing.uses_fp8_kv_cache(
-            self.kv_cache_dtype
-        ) or self.kv_cache_dtype in ("fp8", "fp8_e4m3", "fp8_e5m2")
+        supported_kv_dtype = (
+            self.kv_codec is INT8_PER_TOKEN_HEAD
+            or not _routing.uses_fp8_kv_cache(self.kv_cache_dtype)
+            or self.kv_cache_dtype in ("fp8", "fp8_e4m3", "fp8_e5m2")
+        )
         return (
             self.use_flash_v100
             and self.attn_type == AttentionType.DECODER
@@ -470,6 +591,43 @@ class FlashAttnV100Impl(TritonAttentionImpl):
             and self.sinks is None
             and supported_kv_dtype
         )
+
+    def _supports_int8_pth_path(self) -> bool:
+        return (
+            self.head_size == 256
+            and self.num_heads == 6 * self.num_kv_heads
+            and not self._flash_v100_has_sliding_window()
+            and self.prefix_anchored_decode_window is None
+            and self.flash_attn_grouped_e4m3_fp32_paged is not None
+            and self.int8_pth_paged_kv_to_fp16 is not None
+        )
+
+    def do_kv_cache_update(self, layer, key, value, kv_cache, slot_mapping):
+        if (
+            self.kv_codec is INT8_PER_TOKEN_HEAD
+            and self.sm70_reshape_and_cache_int8_pth is not None
+            and self.attn_type
+            not in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER)
+            and key.is_cuda
+            and key.dtype == torch.float16
+            and value.dtype == torch.float16
+            and key.shape == value.shape
+            and key.shape[-1] == self.head_size
+            and self.head_size % 8 == 0
+            and self.head_size <= 512
+        ):
+            self._ensure_scale_caches(kv_cache)
+            self.sm70_reshape_and_cache_int8_pth(
+                key,
+                value,
+                self._key_cache_view,
+                self._value_cache_view,
+                self._k_scale_cache,
+                self._v_scale_cache,
+                slot_mapping,
+            )
+            return
+        super().do_kv_cache_update(layer, key, value, kv_cache, slot_mapping)
 
     def _flash_v100_has_sliding_window(self) -> bool:
         sliding_window = self.sliding_window
@@ -744,6 +902,24 @@ class FlashAttnV100Impl(TritonAttentionImpl):
             self.use_triton_prefill,
         )
 
+    def _unsupported_layer_message(
+        self, layer_info: dict, flash_ops_available: bool
+    ) -> str:
+        return (
+            "FLASH_ATTN_V100 cannot run this layer/config because a required "
+            "Flash op is unavailable or the attention features/KV cache dtype "
+            "are unsupported. Select TRITON_ATTN for a full Triton route, or "
+            "set VLLM_FLASH_V100_ALLOW_TRITON_FALLBACK=1 for explicit "
+            "diagnostic fallback. "
+            f"Details: layer={layer_info.get('layer_name')!r}, "
+            f"flash_ops_available={flash_ops_available}, "
+            f"attn_type={self.attn_type!r}, "
+            f"has_alibi={self.alibi_slopes is not None}, "
+            f"logits_soft_cap={self.logits_soft_cap!r}, "
+            f"has_sinks={self.sinks is not None}, "
+            f"kv_cache_dtype={self.kv_cache_dtype!r}."
+        )
+
     def forward(
         self,
         layer: torch.nn.Module,
@@ -756,15 +932,7 @@ class FlashAttnV100Impl(TritonAttentionImpl):
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Forward path.
-
-        - Prefill: use Flash-V100 by default. Triton prefill is an explicit
-          diagnostic fallback only.
-        - Decode: use scalar paged Flash-V100 by default, including CUDA graph
-          capture/replay, so selecting this backend is not a no-op in
-          production decode. Mixed Triton/Flash routes are never silent.
-        """
-
+        """Flash-V100 prefill and CUDA-graph-safe paged decode forward."""
         if attn_metadata is None:
             assert output is not None
             if (
@@ -776,6 +944,14 @@ class FlashAttnV100Impl(TritonAttentionImpl):
                 and abs(self.scale - 0.0625) <= 1.0e-8
             ):
                 _dense_prefill.profile_sm70_prefill_workspace(query, self.num_kv_heads)
+                _dense_prefill.profile_sm70_long_prefix_workspaces(
+                    query,
+                    num_kv_heads=self.num_kv_heads,
+                    max_model_len=self._prefix_max_model_len,
+                    kv_block_size=self._prefix_kv_block_size,
+                    fp8_bridge=self.use_fp8_prefill_bridge,
+                    fp8_bridge_plan=self.fp8_bridge_workspace_plan,
+                )
             _routing.record_route(
                 _routing.ROUTE_SPECS["metadata_none_zero_output"].name
             )
@@ -783,24 +959,20 @@ class FlashAttnV100Impl(TritonAttentionImpl):
 
         _feature.validate_contract(self._contract_validator(), layer, attn_metadata)
 
-        if not self._supports_flash_v100_path():
-            layer_info = self._layer_debug_info(layer)
-            feature_fallback = _feature.fallback_kind(layer_info)
-            message = (
-                "FLASH_ATTN_V100 cannot run this layer/config because a required "
-                "Flash op is unavailable or the attention features/KV cache dtype "
-                "are unsupported. Select TRITON_ATTN for a full Triton route, or "
-                "set VLLM_FLASH_V100_ALLOW_TRITON_FALLBACK=1 for explicit "
-                "diagnostic fallback. "
-                f"Details: layer={layer_info.get('layer_name')!r}, "
-                f"flash_ops_available={self.use_flash_v100}, "
-                f"attn_type={self.attn_type!r}, "
-                f"has_alibi={self.alibi_slopes is not None}, "
-                f"logits_soft_cap={self.logits_soft_cap!r}, "
-                f"has_sinks={self.sinks is not None}, "
-                f"kv_cache_dtype={self.kv_cache_dtype!r}."
-            )
-            _feature.unsupported(self._policy(), layer_info, message, feature_fallback)
+        int8_fallback = (
+            self.kv_codec is INT8_PER_TOKEN_HEAD and not self._supports_int8_pth_path()
+        )
+        supports_flash = self._supports_flash_v100_path()
+        if int8_fallback or not supports_flash:
+            if not supports_flash:
+                layer_info = self._layer_debug_info(layer)
+                feature_fallback = _feature.fallback_kind(layer_info)
+                message = self._unsupported_layer_message(
+                    layer_info, self.use_flash_v100
+                )
+                _feature.unsupported(
+                    self._policy(), layer_info, message, feature_fallback
+                )
             return super().forward(
                 layer,
                 query,

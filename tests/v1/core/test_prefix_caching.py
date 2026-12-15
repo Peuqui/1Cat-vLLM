@@ -33,7 +33,9 @@ from vllm.v1.core.kv_cache_utils import (
     make_block_hash_with_group_id,
 )
 from vllm.v1.kv_cache_interface import (
+    CircularBufferSpec,
     FullAttentionSpec,
+    KpoolTailSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
     KVCacheSpecKind,
@@ -3269,3 +3271,147 @@ def test_free_blocks_reuse_first_hands_out_dead_cached_blocks_first():
     assert all(b.block_hash is not None for b in prefix), (
         "the other request's prefix must still be intact after the allocation"
     )
+
+
+def _hashed_request(request_id: str, first_token: int, num_tokens: int) -> Request:
+    return Request(
+        request_id=request_id,
+        prompt_token_ids=list(range(first_token, first_token + num_tokens)),
+        sampling_params=SamplingParams(max_tokens=4),
+        pooling_params=None,
+        block_hasher=lambda req: [
+            BlockHash(bytes(req.all_token_ids[: end + 4]))
+            for end in range(0, len(req.all_token_ids) // 4 * 4, 4)
+        ],
+    )
+
+
+def _manager_with_only_cached_blocks_free(
+    groups: list[KVCacheGroupSpec], num_cached_blocks: int
+) -> KVCacheManager:
+    """Two finished 10-token conversations, the first one's blocks are the
+    least recently used; a running request holds every other free block."""
+    manager = KVCacheManager(
+        KVCacheConfig(16, [], groups), max_model_len=64, hash_block_size=4
+    )
+    for finished in (
+        _hashed_request("first", 0, 10),
+        _hashed_request("other", 100, 10),
+    ):
+        for num_tokens in (8, 2):
+            manager.new_step_starts()
+            assert manager.allocate_slots(finished, num_tokens) is not None
+            finished.num_computed_tokens += num_tokens
+        manager.free(finished)
+    pool = manager.block_pool
+    pool.get_new_blocks(pool.get_num_free_blocks() - num_cached_blocks)
+    return manager
+
+
+def _block_spec(**kwargs) -> dict:
+    return dict(
+        block_size=4, num_kv_heads=1, head_size=4, dtype=torch.float16, **kwargs
+    )
+
+
+def _align_mamba_spec() -> MambaSpec:
+    return MambaSpec(
+        block_size=4,
+        shapes=((4,),),
+        dtypes=(torch.float16,),
+        mamba_cache_mode="align",
+    )
+
+
+@pytest.mark.parametrize("ring_spec", [KpoolTailSpec, CircularBufferSpec])
+def test_ring_claim_on_a_prefix_hit_does_not_take_a_block_of_the_hit(ring_spec):
+    # The ring group comes before the recurrent group. With no uncached block
+    # left, the next free block is the least recently used cached one, here
+    # the recurrent state of the hit itself.
+    ring_args = {"sliding_window": 4} if ring_spec is KpoolTailSpec else {}
+    manager = _manager_with_only_cached_blocks_free(
+        [
+            KVCacheGroupSpec(["mla"], FullAttentionSpec(**_block_spec())),
+            KVCacheGroupSpec(
+                ["ring"], ring_spec(**_block_spec(head_size_v=0, **ring_args))
+            ),
+            KVCacheGroupSpec(["kda"], _align_mamba_spec()),
+        ],
+        num_cached_blocks=6,
+    )
+
+    repeat = _hashed_request("repeat", 0, 10)
+    manager.new_step_starts()
+    hit_blocks, num_hit = manager.get_computed_blocks(repeat)
+    assert num_hit == 8
+    hit_ids = {b.block_id for g in hit_blocks.blocks for b in g if not b.is_null}
+    manager.take_new_block_ids()
+    assert manager.allocate_slots(repeat, 2, num_hit, hit_blocks) is not None
+
+    (ring_block,) = manager.coordinator.single_type_managers[1].req_to_blocks["repeat"]
+    assert ring_block.block_id not in hit_ids
+    assert ring_block.ref_cnt == 1
+    # New blocks are zeroed before the step runs: none of the hit may be one.
+    assert not hit_ids & set(manager.take_new_block_ids())
+
+
+def test_connector_blocks_on_a_prefix_hit_do_not_take_a_block_of_the_hit():
+    # A KV connector provides the tokens after the local hit. The first group
+    # takes the blocks for them while the hit of the second group is still in
+    # the free queue, and nothing else is free.
+    manager = _manager_with_only_cached_blocks_free(
+        [
+            KVCacheGroupSpec(["attn0"], FullAttentionSpec(**_block_spec())),
+            KVCacheGroupSpec(
+                ["attn1"], FullAttentionSpec(**_block_spec(head_size_v=8))
+            ),
+        ],
+        num_cached_blocks=8,
+    )
+    repeat = _hashed_request("repeat", 0, 14)
+    manager.new_step_starts()
+    hit_blocks, num_hit = manager.get_computed_blocks(repeat)
+    assert num_hit == 8
+    hit_ids = {b.block_id for g in hit_blocks.blocks for b in g if not b.is_null}
+    manager.take_new_block_ids()
+    assert (
+        manager.allocate_slots(
+            repeat, 2, num_hit, hit_blocks, num_external_computed_tokens=4
+        )
+        is not None
+    )
+
+    owners = [
+        block
+        for group in manager.coordinator.single_type_managers
+        for block in group.req_to_blocks["repeat"]
+    ]
+    assert len({b.block_id for b in owners}) == len(owners)
+    assert all(b.ref_cnt == 1 for b in owners)
+    assert not hit_ids & set(manager.take_new_block_ids())
+
+
+def test_external_tokens_count_the_recurrent_state_block_they_bring():
+    # Tokens from a KV connector bring a state block of their own in the
+    # recurrent group, on top of the running-state block of the first step.
+    groups = [
+        KVCacheGroupSpec(["attn"], FullAttentionSpec(**_block_spec())),
+        KVCacheGroupSpec(["kda"], _align_mamba_spec()),
+    ]
+    needed = 3 + 2  # attention: 3 blocks for 10 tokens; state: external + running
+    for free_blocks in (needed - 1, needed):
+        manager = KVCacheManager(
+            KVCacheConfig(16, [], groups), max_model_len=64, hash_block_size=4
+        )
+        pool = manager.block_pool
+        pool.get_new_blocks(pool.get_num_free_blocks() - free_blocks)
+        request = _hashed_request("remote", 0, 10)
+        manager.new_step_starts()
+        empty, num_hit = manager.get_computed_blocks(request)
+        assert num_hit == 0
+        blocks = manager.allocate_slots(
+            request, 2, 0, empty, num_external_computed_tokens=8
+        )
+        # Short by one block, the request waits instead of failing the step.
+        assert (blocks is not None) == (free_blocks == needed)
+        assert pool.get_num_free_blocks() == (0 if blocks else free_blocks)

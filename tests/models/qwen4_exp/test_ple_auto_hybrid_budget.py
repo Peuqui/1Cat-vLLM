@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from vllm import envs
+from vllm.config import KernelConfig
 from vllm.models.qwen4_exp.nvidia import ple_layer as ple
 
 Embedding = ple.Qwen4ExpPinnedHostEmbedding
@@ -45,6 +46,7 @@ def test_auto_hybrid_placement_leaves_headroom_and_caps_all_local_ranks(
         lambda: SimpleNamespace(
             model_config=SimpleNamespace(max_model_len=8192),
             cache_config=SimpleNamespace(gpu_memory_utilization=0.9),
+            kernel_config=KernelConfig(),
             parallel_config=SimpleNamespace(
                 tensor_parallel_size=4,
                 local_world_size=4,

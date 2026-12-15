@@ -13,6 +13,8 @@ from unittest import mock
 import pytest
 import torch
 
+from tests.config.sm70_device_fakes import PROFILE_ONLY
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -339,28 +341,31 @@ def test_sm70_flash_v100_fp8_alias_resolves_to_e4m3(monkeypatch):
     monkeypatch.delenv("VLLM_SM70_FLASH_ATTN_V100", raising=False)
     envs.disable_envs_cache()
     monkeypatch.setattr(
-        arg_utils,
-        "current_platform",
-        SimpleNamespace(
-            is_cuda=lambda: True,
-            get_device_capability=lambda: SimpleNamespace(major=7, minor=0),
-        ),
+        arg_utils, "current_platform", SimpleNamespace(is_cuda=lambda: True)
     )
 
     assert (
-        arg_utils._resolve_sm70_flash_v100_kv_cache_dtype_alias("fp8", "fp8")
+        arg_utils._resolve_sm70_flash_v100_kv_cache_dtype_alias(
+            "fp8", "fp8", profile=PROFILE_ONLY
+        )[0]
         == "fp8_e4m3"
     )
     assert (
-        arg_utils._resolve_sm70_flash_v100_kv_cache_dtype_alias("fp8_e5m2", "fp8_e5m2")
+        arg_utils._resolve_sm70_flash_v100_kv_cache_dtype_alias(
+            "fp8_e5m2", "fp8_e5m2", profile=PROFILE_ONLY
+        )[0]
         == "fp8_e5m2"
     )
     assert (
-        arg_utils._resolve_sm70_flash_v100_kv_cache_dtype_alias("fp8_e4m3", "fp8_e4m3")
+        arg_utils._resolve_sm70_flash_v100_kv_cache_dtype_alias(
+            "fp8_e4m3", "fp8_e4m3", profile=PROFILE_ONLY
+        )[0]
         == "fp8_e4m3"
     )
     assert (
-        arg_utils._resolve_sm70_flash_v100_kv_cache_dtype_alias("auto", "fp8_e4m3")
+        arg_utils._resolve_sm70_flash_v100_kv_cache_dtype_alias(
+            "auto", "fp8_e4m3", profile=PROFILE_ONLY
+        )[0]
         == "fp8_e4m3"
     )
 
@@ -374,38 +379,40 @@ def test_fp8_alias_keeps_upstream_e4m3_semantics_without_sm70_flash(
     monkeypatch.setenv("VLLM_SM70_FLASH_ATTN_V100", "0")
     envs.disable_envs_cache()
     monkeypatch.setattr(
-        arg_utils,
-        "current_platform",
-        SimpleNamespace(
-            is_cuda=lambda: True,
-            get_device_capability=lambda: SimpleNamespace(major=7, minor=0),
-        ),
+        arg_utils, "current_platform", SimpleNamespace(is_cuda=lambda: True)
     )
 
     assert (
-        arg_utils._resolve_sm70_flash_v100_kv_cache_dtype_alias("fp8", "fp8") == "fp8"
+        arg_utils._resolve_sm70_flash_v100_kv_cache_dtype_alias(
+            "fp8", "fp8", profile=PROFILE_ONLY
+        )[0]
+        == "fp8"
     )
 
 
 def test_fp8_alias_is_not_rewritten_outside_nvidia_cuda(monkeypatch):
     import vllm.engine.arg_utils as arg_utils
     import vllm.envs as envs
+    from tests.config.sm70_device_fakes import (
+        install_cuda_platform,
+        placement_config,
+    )
+    from vllm.platforms.runtime_defaults import profile_devices
 
     monkeypatch.delenv("VLLM_SM70_FLASH_ATTN_V100", raising=False)
     envs.disable_envs_cache()
-    monkeypatch.setattr(
-        arg_utils,
-        "current_platform",
-        SimpleNamespace(
-            is_cuda=lambda: False,
-            get_device_capability=lambda: pytest.fail(
-                "non-CUDA platforms must not query an NVIDIA capability"
-            ),
-        ),
+    platform = install_cuda_platform(monkeypatch, [(7, 0)], is_cuda=False)
+    platform.get_device_capability = lambda device_id=None: pytest.fail(
+        "non-CUDA platforms must not query an NVIDIA capability"
     )
+    cfg = placement_config()
+    profile = profile_devices(cfg.parallel_config, cfg.device_config.device)
 
     assert (
-        arg_utils._resolve_sm70_flash_v100_kv_cache_dtype_alias("fp8", "fp8") == "fp8"
+        arg_utils._resolve_sm70_flash_v100_kv_cache_dtype_alias(
+            "fp8", "fp8", profile=profile
+        )[0]
+        == "fp8"
     )
 
 
@@ -676,7 +683,7 @@ def test_fp8_prefill_bridge_growth_releases_previous_workspace(monkeypatch):
 
     cache: dict = {}
     monkeypatch.setattr(flash_v100, "_fp8_prefill_bridge_workspaces", cache)
-    monkeypatch.setattr(flash_v100, "_FP8_PREFILL_BRIDGE_PAGE_SIZE", 4)
+    monkeypatch.setattr(flash_v100, "FP8_PREFILL_BRIDGE_PAGE_SIZE", 4)
     key_cache = torch.empty((8, 4, 1, 2), dtype=torch.uint8)
 
     assert flash_v100._get_fp8_prefill_bridge_workspace(key_cache, 2) is not None
@@ -1965,8 +1972,17 @@ def test_sm70_speculative_cudagraph_shapes_are_tp_independent_and_bounded():
         15,
         18,
         20,
+        64,
+        96,
+        128,
+        160,
+        192,
+        256,
     ]
-    assert _sm70_speculative_cudagraph_capture_sizes(256, 5)[-1] == 160
+    # Verifier shapes stop at 32 requests; larger sizes are the mixed-step set.
+    assert _sm70_speculative_cudagraph_capture_sizes(256, 5)[-1] == 256
+    assert 32 * 5 in _sm70_speculative_cudagraph_capture_sizes(256, 5)
+    assert 64 * 5 not in _sm70_speculative_cudagraph_capture_sizes(256, 5)
     for concurrency in (2, 4, 8, 16, 32):
         assert concurrency * 8 in _sm70_speculative_cudagraph_capture_sizes(32, 8)
 
@@ -2810,6 +2826,7 @@ def test_flash_v100_fp8_prefill_bridge_prefers_logical_dense_exact(monkeypatch):
     impl = object.__new__(FlashAttnV100Impl)
     impl.kv_cache_dtype = "fp8_e5m2"
     impl.scale = 256**-0.5
+    impl.fp8_bridge_head_groups = 1
     bridge_calls = []
     exact_calls = []
 
@@ -2831,7 +2848,7 @@ def test_flash_v100_fp8_prefill_bridge_prefers_logical_dense_exact(monkeypatch):
     monkeypatch.setattr(
         mod,
         "_get_fp8_prefill_bridge_workspace",
-        lambda key_cache, required_blocks: (
+        lambda key_cache, required_blocks, max_blocks=None: (
             key_workspace,
             value_workspace,
             output_block_table,
