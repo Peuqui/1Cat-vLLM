@@ -25,6 +25,13 @@ namespace {
 
 int g_failures = 0;
 
+// __half_as_ushort ist nur auf dem Gerät aufrufbar; die Tests vergleichen auf dem Host.
+inline uint16_t half_bits(__half value) {
+  uint16_t bits;
+  std::memcpy(&bits, &value, sizeof(bits));
+  return bits;
+}
+
 #define CHECK_TRUE(cond, msg)                                                \
   do {                                                                       \
     if (!(cond)) {                                                           \
@@ -1953,7 +1960,7 @@ bool test_gdn_split_and_forward(OnecatSession sess, OnecatStream st) {
   CHECK_TRUE(got_cstate.size() == ref.conv_state.size(), "conv_state size");
   for (size_t i = 0; i < got_cstate.size(); ++i) {
     CHECK_TRUE(
-        __half_as_ushort(got_cstate[i]) == __half_as_ushort(ref.conv_state[i]),
+        half_bits(got_cstate[i]) == half_bits(ref.conv_state[i]),
         "conv_state bitwise exact vs CPU");
   }
 
@@ -2021,8 +2028,8 @@ bool test_gdn_split_and_forward(OnecatSession sess, OnecatStream st) {
   CHECK_TRUE(inc_cos >= 0.99999, "GDN prefill == incremental decode cos");
   CHECK_TRUE(st_diff < 1e-4, "GDN prefill == incremental decode ssm_state");
   for (size_t i = 0; i < c_slot_sz; ++i) {
-    CHECK_TRUE(__half_as_ushort(got_cstate[2 * c_slot_sz + i]) ==
-                   __half_as_ushort(dec_final_cs[3 * c_slot_sz + i]),
+    CHECK_TRUE(half_bits(got_cstate[2 * c_slot_sz + i]) ==
+                   half_bits(dec_final_cs[3 * c_slot_sz + i]),
                "GDN prefill == incremental decode conv_state");
   }
   return true;
@@ -2153,8 +2160,8 @@ bool test_gdn_spec_verify(OnecatSession sess, OnecatStream st) {
 
   // 1. Verify input slot 1 is 100% bit-for-bit untouched!
   for (size_t i = 0; i < c_slot_sz; ++i) {
-    CHECK_TRUE(__half_as_ushort(ver_cs[1 * c_slot_sz + i]) ==
-                   __half_as_ushort(h_cstate[1 * c_slot_sz + i]),
+    CHECK_TRUE(half_bits(ver_cs[1 * c_slot_sz + i]) ==
+                   half_bits(h_cstate[1 * c_slot_sz + i]),
                "spec verify input conv_state slot untouched");
   }
   for (size_t i = 0; i < s_slot_sz; ++i) {
@@ -2187,13 +2194,13 @@ bool test_gdn_spec_verify(OnecatSession sess, OnecatStream st) {
 
     const int32_t os = h_out_slots[t];
     for (int32_t i = 0; i < total_v; ++i) {
-      CHECK_TRUE(__half_as_ushort(ver_out[t * total_v + i]) ==
-                     __half_as_ushort(ref_out[i]),
+      CHECK_TRUE(half_bits(ver_out[t * total_v + i]) ==
+                     half_bits(ref_out[i]),
                  "spec verify output bit-exact vs 1-by-1 decode");
     }
     for (size_t i = 0; i < c_slot_sz; ++i) {
-      CHECK_TRUE(__half_as_ushort(ver_cs[os * c_slot_sz + i]) ==
-                     __half_as_ushort(ref_cs[9 * c_slot_sz + i]),
+      CHECK_TRUE(half_bits(ver_cs[os * c_slot_sz + i]) ==
+                     half_bits(ref_cs[9 * c_slot_sz + i]),
                  "spec verify intermediate conv_state bit-exact");
     }
     for (size_t i = 0; i < s_slot_sz; ++i) {
@@ -2525,8 +2532,8 @@ bool run_gdn_verify_3in1_case(OnecatSession sess, OnecatStream st,
   }
 
   for (size_t i = 0; i < ver_cs_h.size(); ++i) {
-    CHECK_TRUE(__half_as_ushort(ver_cs_h[i]) ==
-                   __half_as_ushort(ref_cs_committed[i]),
+    CHECK_TRUE(half_bits(ver_cs_h[i]) ==
+                   half_bits(ref_cs_committed[i]),
                "gdn_verify_3in1 committed conv_state bit-exact vs forward_vk");
   }
   std::vector<double> ver_ss_d(ver_ss_f.begin(), ver_ss_f.end());
@@ -2555,8 +2562,8 @@ bool run_gdn_verify_3in1_case(OnecatSession sess, OnecatStream st,
                 16 +
             sub;
         const size_t out_idx = static_cast<size_t>(tok) * total_v + col;
-        CHECK_TRUE(__half_as_ushort(ver_k16_h[k16_idx]) ==
-                       __half_as_ushort(ver_out_h[out_idx]),
+        CHECK_TRUE(half_bits(ver_k16_h[k16_idx]) ==
+                       half_bits(ver_out_h[out_idx]),
                    "gdn_verify_3in1 out_k16 bitwise exact vs output");
       }
     }
@@ -2839,7 +2846,7 @@ bool run_gdn_chunked_wy_case(OnecatSession sess, OnecatStream st,
   const double seq_st_mad = max_abs_diff(wy_ss, seq_ss);
 
   for (size_t i = 0; i < cs_wy.size(); ++i) {
-    CHECK_TRUE(__half_as_ushort(cs_wy[i]) == __half_as_ushort(cs_seq[i]),
+    CHECK_TRUE(half_bits(cs_wy[i]) == half_bits(cs_seq[i]),
                "Chunked WY conv_state bit-exact vs sequential");
   }
 
@@ -3114,8 +3121,8 @@ bool test_gdn_chunked_wy_schedule_invariance_and_strong_decay(
 
     int out_bit_diffs = 0;
     for (size_t i = 0; i < o1.size(); ++i) {
-      if (__half_as_ushort(o1[i]) != __half_as_ushort(o2[i]) ||
-          __half_as_ushort(o1[i]) != __half_as_ushort(o2[o1.size() + i])) {
+      if (half_bits(o1[i]) != half_bits(o2[i]) ||
+          half_bits(o1[i]) != half_bits(o2[o1.size() + i])) {
         ++out_bit_diffs;
       }
     }
@@ -3286,7 +3293,7 @@ bool test_gdn_chunk_o_f32_and_rsi0003_hot_tail(OnecatSession sess,
                  "dl gdn o_f32 outputs");
 
       for (size_t i = 0; i < cs_wy.size(); ++i) {
-        CHECK_TRUE(__half_as_ushort(cs_wy[i]) == __half_as_ushort(cs_seq[i]),
+        CHECK_TRUE(half_bits(cs_wy[i]) == half_bits(cs_seq[i]),
                    "GDN VK WY o_f32 conv_state must match exact recurrence");
       }
 
@@ -3463,14 +3470,14 @@ bool test_gdn_chunk_o_f32_and_rsi0003_hot_tail(OnecatSession sess,
 
       int32_t out_diffs = 0, cs_diffs = 0, ss_diffs = 0;
       for (size_t i = 0; i < o1.size(); ++i) {
-        if (__half_as_ushort(o1[i]) != __half_as_ushort(o2[i]) ||
-            __half_as_ushort(o1[i]) != __half_as_ushort(o2[o1.size() + i])) {
+        if (half_bits(o1[i]) != half_bits(o2[i]) ||
+            half_bits(o1[i]) != half_bits(o2[o1.size() + i])) {
           ++out_diffs;
         }
       }
       for (size_t i = 0; i < cs1.size(); ++i) {
-        if (__half_as_ushort(cs1[i]) != __half_as_ushort(cs2[i]) ||
-            __half_as_ushort(cs1[i]) != __half_as_ushort(cs2[cs1.size() + i])) {
+        if (half_bits(cs1[i]) != half_bits(cs2[i]) ||
+            half_bits(cs1[i]) != half_bits(cs2[cs1.size() + i])) {
           ++cs_diffs;
         }
       }

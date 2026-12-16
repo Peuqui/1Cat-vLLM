@@ -1423,6 +1423,15 @@ OnecatStatus try_launch_paged_prefill_d256_impl(OnecatSession sess,
     return ONECAT_OK;
   }
 
+  // Der BM=96-Kern braucht 93 KB dynamischen Shared Memory; Turing (sm_75)
+  // erlaubt höchstens 64 KB je Block. Dort übernimmt der allgemeine Prefill-Kern.
+  int max_smem_optin = 0;
+  cudaDeviceGetAttribute(&max_smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin,
+                         cur_dev);
+  if (static_cast<size_t>(max_smem_optin) < sizeof(FlashPrefillD256Bm96Smem)) {
+    return ONECAT_OK;
+  }
+
   const int32_t gqa_ratio = desc->num_q_heads / desc->num_kv_heads;
   const int64_t num_q_tiles =
       (static_cast<int64_t>(desc->max_q_len) * gqa_ratio + 95) / 96;

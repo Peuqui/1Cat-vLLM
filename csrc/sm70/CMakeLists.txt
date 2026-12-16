@@ -118,7 +118,7 @@ function(onecat_add_test_if_exists target_name base_relpath)
       $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets -Xcompiler=-fPIC --expt-relaxed-constexpr>
     )
     set_target_properties(${target_name} PROPERTIES
-      CUDA_ARCHITECTURES "70"
+      CUDA_ARCHITECTURES "70;75"
       BUILD_RPATH "\$ORIGIN"
     )
     target_link_libraries(${target_name} PRIVATE
