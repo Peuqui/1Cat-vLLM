@@ -5,6 +5,7 @@
 // STRICT HYGIENE: Zero Torch / Python / getenv. Zero local-memory spill (lmem == 0).
 
 #include "paged_attn_common.cuh"
+#include "../common/device_caps.hpp"
 
 #include <cublasLt.h>
 
@@ -1425,10 +1426,8 @@ OnecatStatus try_launch_paged_prefill_d256_impl(OnecatSession sess,
 
   // Der BM=96-Kern braucht 93 KB dynamischen Shared Memory; Turing (sm_75)
   // erlaubt höchstens 64 KB je Block. Dort übernimmt der allgemeine Prefill-Kern.
-  int max_smem_optin = 0;
-  cudaDeviceGetAttribute(&max_smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin,
-                         cur_dev);
-  if (static_cast<size_t>(max_smem_optin) < sizeof(FlashPrefillD256Bm96Smem)) {
+  if (onecat::sm70::device_caps(cur_dev).max_smem_optin <
+      sizeof(FlashPrefillD256Bm96Smem)) {
     return ONECAT_OK;
   }
 

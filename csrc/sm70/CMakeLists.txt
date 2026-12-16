@@ -53,20 +53,42 @@ file(GLOB ONECAT_COMM_SRCS CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/comm/*.cpp"
 )
 
-# L2 Capability-family AOT SM70 kernel sources
+# L2 Capability-family AOT kernel sources. Kernels with an architecture
+# suffix (`<op>_sm75.cu`) are built as their own object library for exactly that
+# architecture; every other kernel is the generic Volta implementation and is
+# built for all supported architectures (Turing runs it as HMMA.884).
 file(GLOB_RECURSE ONECAT_KERNEL_SRCS CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/kernels/*.cu"
+)
+file(GLOB_RECURSE ONECAT_KERNEL_SM75_SRCS CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/*_sm75.cu"
+)
+list(REMOVE_ITEM ONECAT_KERNEL_SRCS ${ONECAT_KERNEL_SM75_SRCS})
+
+add_library(1cat_kernels_sm75 OBJECT ${ONECAT_KERNEL_SM75_SRCS})
+set_target_properties(1cat_kernels_sm75 PROPERTIES
+  CUDA_ARCHITECTURES "75"
+  CUDA_SEPARABLE_COMPILATION OFF
+  POSITION_INDEPENDENT_CODE ON
+)
+target_include_directories(1cat_kernels_sm75 PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+target_compile_options(1cat_kernels_sm75 PRIVATE
+  $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets -Xcompiler=-fPIC --expt-relaxed-constexpr>
 )
 
 add_library(1cat_sm70 SHARED
   ${ONECAT_RUNTIME_SRCS}
   ${ONECAT_COMM_SRCS}
   ${ONECAT_KERNEL_SRCS}
+  $<TARGET_OBJECTS:1cat_kernels_sm75>
 )
 
 set_target_properties(1cat_sm70 PROPERTIES
   OUTPUT_NAME "1cat_sm70"
-  CUDA_ARCHITECTURES "70"
+  CUDA_ARCHITECTURES "70;75"
   CUDA_SEPARABLE_COMPILATION OFF
   POSITION_INDEPENDENT_CODE ON
   BUILD_RPATH "\$ORIGIN"
@@ -134,6 +156,7 @@ endfunction()
 onecat_add_test_if_exists(test_abi_layout "tests/test_abi_layout")
 onecat_add_test_if_exists(test_runtime_comm "tests/test_runtime_comm")
 onecat_add_test_if_exists(test_gemm_moe_norm "tests/test_gemm_moe_norm")
+onecat_add_test_if_exists(test_moe_fp8_prefill "tests/test_moe_fp8_prefill")
 onecat_add_test_if_exists(test_attn_ssm_spec "tests/test_attn_ssm_spec")
 onecat_add_test_if_exists(test_qwen4_v41_inkling "tests/test_qwen4_v41_inkling")
 onecat_add_test_if_exists(test_vision "tests/test_vision")

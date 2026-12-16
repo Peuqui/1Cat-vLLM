@@ -3,6 +3,7 @@
 // BN=64 16-Warp Split-D HMMA884 Forward). Zero getenv, regs <= 128, lmem == 0.
 
 #include "qsa_common.cuh"
+#include "../common/device_caps.hpp"
 
 #include <atomic>
 
@@ -766,11 +767,9 @@ OnecatStatus launch_qsa_sparse_prefill_union_d256(
 
   int dev = 0;
   cudaGetDevice(&dev);
-  int max_smem_optin = 0;
-  cudaDeviceGetAttribute(&max_smem_optin,
-                         cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
   // Volta: 64 Schlüssel je Durchlauf; Turing (64 KB je Block): 32.
-  if (static_cast<size_t>(max_smem_optin) >= sizeof(SmemQsaPage16<64>)) {
+  if (onecat::sm70::device_caps(dev).max_smem_optin >=
+      sizeof(SmemQsaPage16<64>)) {
     return launch_qsa_union_forward<64>(d, q_gate, stream, dev, num_groups,
                                         groups_per_kv, max_union_pages,
                                         group_phys, group_lp, group_qmask,

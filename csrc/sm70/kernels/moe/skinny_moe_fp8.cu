@@ -4,6 +4,9 @@
 
 #include "skinny_moe_common.cuh"
 
+#include "../common/device_caps.hpp"
+#include "skinny_moe_fp8_prefill_sm75.h"
+
 #include <mutex>
 
 namespace {
@@ -982,16 +985,29 @@ OnecatStatus onecat_moe_skinny_fp8_prefill(
   skinny_moe_pf_scatter_kernel<<<hist_ctas, 256, 0, cu_stream>>>(
       topk_ids, ws_cursors, ws_sorted_tok, ws_inv_perm, S, E, top_k);
 
-  const int w13_ny = ((inter >> 5) + 1) / 2;
-  const dim3 grid_w13(static_cast<unsigned>(max_tiles) *
-                      static_cast<unsigned>(w13_ny));
-  skinny_moe_pf_w13_swiglu_kernel<SCALE_FP8_BLOCK_128>
-      <<<grid_w13, 256, 0, cu_stream>>>(
-          static_cast<const uint8_t*>(w13_qcodes),
-          static_cast<const uint8_t*>(w13_scales_f16), nullptr,
-          static_cast<const half*>(x), ws_act, ws_sorted_tok, ws_tile_exp,
-          ws_tile_start, ws_tile_count, ws_num_tiles, N13, K, swiglu_limit);
-  st = check_kernel_launch("skinny_moe_pf_w13_swiglu_kernel");
+  const bool turing = onecat::sm70::kernel_arch(onecat::sm70::device_caps(dev_id)) ==
+                      onecat::sm70::KernelArch::kSm75;
+  const onecat::sm75::MoeFp8TileSchedule plan{ws_tile_exp, ws_tile_start,
+                                              ws_tile_count, ws_num_tiles,
+                                              max_tiles};
+  if (turing) {
+    st = onecat::sm75::moe_fp8_prefill_w13_swiglu(
+        static_cast<const uint8_t*>(w13_qcodes),
+        static_cast<const uint8_t*>(w13_scales_f16),
+        static_cast<const half*>(x), ws_act, ws_sorted_tok, plan, N13, K,
+        swiglu_limit, cu_stream);
+  } else {
+    const int w13_ny = ((inter >> 5) + 1) / 2;
+    const dim3 grid_w13(static_cast<unsigned>(max_tiles) *
+                        static_cast<unsigned>(w13_ny));
+    skinny_moe_pf_w13_swiglu_kernel<SCALE_FP8_BLOCK_128>
+        <<<grid_w13, 256, 0, cu_stream>>>(
+            static_cast<const uint8_t*>(w13_qcodes),
+            static_cast<const uint8_t*>(w13_scales_f16), nullptr,
+            static_cast<const half*>(x), ws_act, ws_sorted_tok, ws_tile_exp,
+            ws_tile_start, ws_tile_count, ws_num_tiles, N13, K, swiglu_limit);
+    st = check_kernel_launch("skinny_moe_pf_w13_swiglu_kernel");
+  }
   if (st != ONECAT_OK) return st;
 
   const int red_ctas = std::min(M, 32768);
@@ -999,15 +1015,22 @@ OnecatStatus onecat_moe_skinny_fp8_prefill(
     const int cur_slices = std::min(strip_slices, n_slices - s0);
     const int col_offset = s0 * 128;
     const int strip_cols = std::min(cur_slices * 128, K - col_offset);
-    const dim3 grid_strip(static_cast<unsigned>(max_tiles) *
-                          static_cast<unsigned>(cur_slices));
-    skinny_moe_pf_w2_noatomic_kernel<SCALE_FP8_BLOCK_128>
-        <<<grid_strip, 256, 0, cu_stream>>>(
-            static_cast<const uint8_t*>(w2_qcodes),
-            static_cast<const uint8_t*>(w2_scales_f16), nullptr, ws_act,
-            ws_y_slots, ws_tile_exp, ws_tile_start, ws_tile_count, ws_num_tiles,
-            K, inter, s0, strip_cols);
-    st = check_kernel_launch("skinny_moe_pf_w2_noatomic_kernel");
+    if (turing) {
+      st = onecat::sm75::moe_fp8_prefill_w2(
+          static_cast<const uint8_t*>(w2_qcodes),
+          static_cast<const uint8_t*>(w2_scales_f16), ws_act, ws_y_slots, plan,
+          K, inter, s0, strip_cols, cu_stream);
+    } else {
+      const dim3 grid_strip(static_cast<unsigned>(max_tiles) *
+                            static_cast<unsigned>(cur_slices));
+      skinny_moe_pf_w2_noatomic_kernel<SCALE_FP8_BLOCK_128>
+          <<<grid_strip, 256, 0, cu_stream>>>(
+              static_cast<const uint8_t*>(w2_qcodes),
+              static_cast<const uint8_t*>(w2_scales_f16), nullptr, ws_act,
+              ws_y_slots, ws_tile_exp, ws_tile_start, ws_tile_count,
+              ws_num_tiles, K, inter, s0, strip_cols);
+      st = check_kernel_launch("skinny_moe_pf_w2_noatomic_kernel");
+    }
     if (st != ONECAT_OK) return st;
 
     const int red_threads = std::min(256, std::max(32, strip_cols / 8));

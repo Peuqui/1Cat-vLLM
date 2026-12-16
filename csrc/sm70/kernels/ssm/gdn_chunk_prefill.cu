@@ -3,6 +3,7 @@
 // 100% Pure AOT SM70 CUDA — ZERO Triton JIT, ZERO getenv, LOCAL == 0.
 
 #include "gdn_common.cuh"
+#include "../common/device_caps.hpp"
 
 #include <atomic>
 #include <mutex>
@@ -1401,10 +1402,8 @@ OnecatStatus try_launch_gdn_chunk_prefill_impl(const OnecatGdnStepDesc* desc,
   if (cur_dev < 0) cudaGetDevice(&cur_dev);
   // Der Zwei-Scheiben-Plan (Modus 4) braucht mehr als 64 KB Shared Memory, das
   // Turing nicht bietet; dort übernimmt Modus 2 (bv=32, 4 CTAs je Kopf).
-  int max_smem_optin = 0;
-  cudaDeviceGetAttribute(&max_smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin,
-                         cur_dev);
-  const bool dual_slice_fits = static_cast<size_t>(max_smem_optin) >= kRecSmem2;
+  const bool dual_slice_fits =
+      onecat::sm70::device_caps(cur_dev).max_smem_optin >= kRecSmem2;
   const uint32_t dev_bit = 1u << (cur_dev & 31);
   if ((rec_smem_mask.load(std::memory_order_acquire) & dev_bit) == 0u) {
     std::lock_guard<std::mutex> lock(rec_smem_mu);
