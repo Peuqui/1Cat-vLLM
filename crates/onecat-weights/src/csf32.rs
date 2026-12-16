@@ -89,14 +89,18 @@ impl Layout {
 
 fn le_u16s(bytes: &[u8]) -> Vec<usize> {
     bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|b| usize::from(u16::from_le_bytes([b[0], b[1]])))
         .collect()
 }
 
 fn le_u32s(bytes: &[u8]) -> Vec<usize> {
     bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
         .collect()
 }
