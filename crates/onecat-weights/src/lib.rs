@@ -5,6 +5,7 @@
 
 pub mod auto_pack;
 pub mod cache;
+mod csf32;
 pub mod format;
 pub mod gguf;
 pub mod gguf_dequant;

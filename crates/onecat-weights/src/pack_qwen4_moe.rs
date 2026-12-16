@@ -44,7 +44,8 @@ pub(crate) fn detect_moe_source_fmt(
     }
     if store.has(&format!("{e0}.gate_proj.weight"))
         && store.has(&format!("{e0}.gate_proj.weight_scale_2"))
-        && store.has(&format!("{e0}.gate_proj.weight_scale"))
+        && (store.has(&format!("{e0}.gate_proj.weight_scale"))
+            || store.has(&format!("{e0}.gate_proj.weight_scale.csf32_bases")))
     {
         return Qwen4MoeSourceFmt::PerExpertNvfp4Modelopt;
     }
@@ -262,6 +263,28 @@ fn prepare_fp8_chunk(
     })
 }
 
+/// FP8-E4M3 block scales `[rows, cols / 16]` of one NVFP4 tensor: a plain `weight_scale` tensor, or
+/// the five `csf_32x2_v1` parts (`weight_scale.csf32_*`) expanded to the same bytes. `code_shape` is
+/// the shape of the packed 4-bit codes `[rows, cols / 2]`.
+pub(crate) fn read_nvfp4_block_scales(
+    store: &RawSafetensorsStore,
+    prefix: &str,
+    code_shape: &[usize],
+) -> Result<(Vec<u8>, Vec<usize>)> {
+    let key = format!("{prefix}.weight_scale");
+    if let Some(meta) = store.meta(&key) {
+        return Ok((store.read_tensor(&key)?, meta.shape.clone()));
+    }
+    let &[rows, packed_cols] = code_shape else {
+        bail!("NVFP4 codes of '{prefix}' are not 2-D: {code_shape:?}");
+    };
+    let shape = vec![rows, packed_cols / 8];
+    Ok((
+        crate::csf32::read_csf32_scales(store, &key, rows, shape[1])?,
+        shape,
+    ))
+}
+
 fn prepare_nvfp4_chunk(
     store: &RawSafetensorsStore,
     base: &str,
@@ -299,10 +322,7 @@ fn prepare_nvfp4_chunk(
 
         let gck = format!("{gp}.{code_suf}");
         let uck = format!("{up}.{code_suf}");
-        let gsk = format!("{gp}.weight_scale");
-        let usk = format!("{up}.weight_scale");
         let dck = format!("{dp}.{code_suf}");
-        let dsk = format!("{dp}.weight_scale");
 
         let gcm = store
             .meta(&gck)
@@ -310,17 +330,10 @@ fn prepare_nvfp4_chunk(
         let ucm = store
             .meta(&uck)
             .ok_or_else(|| anyhow::anyhow!("missing '{uck}'"))?;
-        let gsm = store
-            .meta(&gsk)
-            .ok_or_else(|| anyhow::anyhow!("missing '{gsk}'"))?;
-        let usm = store
-            .meta(&usk)
-            .ok_or_else(|| anyhow::anyhow!("missing '{usk}'"))?;
-
         let gc_raw = store.read_tensor(&gck)?;
         let uc_raw = store.read_tensor(&uck)?;
-        let mut gs_raw = store.read_tensor(&gsk)?;
-        let mut us_raw = store.read_tensor(&usk)?;
+        let (mut gs_raw, gs_shape) = read_nvfp4_block_scales(store, &gp, &gcm.shape)?;
+        let (mut us_raw, us_shape) = read_nvfp4_block_scales(store, &up, &ucm.shape)?;
         let sg = read_nvfp4_eff_scale(store, &gp, is_ct)?;
         let su = read_nvfp4_eff_scale(store, &up, is_ct)?;
         let common = sg.abs().max(su.abs()).max(1e-30);
@@ -350,14 +363,14 @@ fn prepare_nvfp4_chunk(
             )?);
             w13_s[r].extend_from_slice(row_slice_bytes(
                 &gs_raw,
-                &gsm.shape,
+                &gs_shape,
                 1,
                 r_inter,
                 d.inter_local,
             )?);
             w13_s[r].extend_from_slice(row_slice_bytes(
                 &us_raw,
-                &usm.shape,
+                &us_shape,
                 1,
                 r_inter,
                 d.inter_local,
@@ -365,7 +378,10 @@ fn prepare_nvfp4_chunk(
         }
 
         let dc_raw = store.read_tensor(&dck)?;
-        let ds_raw = store.read_tensor(&dsk)?;
+        let dcm = store
+            .meta(&dck)
+            .ok_or_else(|| anyhow::anyhow!("missing '{dck}'"))?;
+        let (ds_raw, _) = read_nvfp4_block_scales(store, &dp, &dcm.shape)?;
         append_col_split_tp(&dc_raw, d.hidden_size, d.moe_inter / 2, 1, &mut w2_c)?;
         append_col_split_tp(&ds_raw, d.hidden_size, d.moe_inter / 16, 1, &mut w2_s)?;
         w2_g.push(read_nvfp4_eff_scale(store, &dp, is_ct)?);
