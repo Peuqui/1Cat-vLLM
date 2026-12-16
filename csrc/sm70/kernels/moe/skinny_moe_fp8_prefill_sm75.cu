@@ -2,13 +2,16 @@
 // Turing (sm_75) FP8 block-128 MoE prefill: W13 + SwiGLU and W2 grouped GEMMs.
 //
 // Mathematically identical to skinny_moe_pf_w13_swiglu_kernel and
-// skinny_moe_pf_w2_noatomic_kernel (skinny_moe_fp8.cu): 64-row expert tiles, four
-// 32-column weight tiles per CTA, K staged in steps of 32 with a double buffer.
-// Differences:
+// skinny_moe_pf_w2_noatomic_kernel (skinny_moe_fp8.cu): 64-row expert tiles over
+// the existing QPN8 weight pre-pack. Differences:
 //   * Tensor cores: mma.sync.m16n8k8 (native on Turing) instead of m8n8k4.
-//   * Weights are dequantized from the existing QPN8 pre-pack into shared memory
-//     as a plain [n][k] matrix (the lane -> column map of the pre-pack is undone
-//     while storing), so fragments come from ldmatrix.
+//   * Weights never touch shared memory. Every warp owns one 32-column weight
+//     tile and all 64 rows; it streams the tile's QPN8 codes straight from
+//     global memory (one 16-byte load per lane and k16 group, kept in a
+//     register ring), redistributes them with warp shuffles into the m16n8k8 B
+//     fragment layout and dequantizes in registers.
+//   * Only the activations (A) are staged in shared memory, in K=64 stages
+//     with an XOR-swizzled layout (conflict-free stores and ldmatrix).
 // STRICT HYGIENE: Zero Torch / Python / getenv. lmem == 0.
 
 #include "skinny_moe_fp8_prefill_sm75.h"
@@ -21,134 +24,204 @@ namespace {
 
 using onecat::sm70::check_kernel_launch;
 using onecat::sm70::skinny_moe_detail::apply_swiglu_limit;
-using onecat::sm70::skinny_moe_detail::fp8x8_to_half2x4_scaled;
 
-constexpr int kRows = 64;          // tokens per tile
-constexpr int kStageK = 32;        // K per pipeline stage
-constexpr int kChunkHalves = 8;    // one 16-byte smem chunk
+constexpr int kRows = 64;                      // tokens per tile
+constexpr int kStageK = 64;                    // K per A stage
+constexpr int kStageGroups = kStageK / 16;     // k16 groups per A stage
 constexpr int kThreads = 256;
-constexpr int kBTiles = 4;         // 32-column weight tiles per CTA
+constexpr int kChunkHalves = 8;                // one 16-byte shared-memory chunk
+constexpr int kTilesPerCta = 4;                // 32-column weight tiles per CTA row
 
-// Staged tiles keep a dense 64-byte row (four 16-byte chunks per row, no
-// padding). Chunk c of row r is stored at position c ^ swizzle(r), which makes
-// both access patterns conflict-free:
-//   * ldmatrix: the 8 rows of one 8x8 matrix are consecutive,
-//   * weight stores: 8 lanes write rows {0..3, 8..11} (+ a multiple of 4)
-//     of the pre-pack column map.
-__device__ __forceinline__ int swizzle(int row) {
-  return ((row >> 1) & 3) ^ (((row >> 3) & 1) << 1);
-}
-__device__ __forceinline__ int chunk_offset(int row, int chunk) {
-  return (chunk ^ swizzle(row)) * kChunkHalves;
-}
-
-struct StageSmem {
-  half a[2][kRows][kStageK];         // 8,192 B
-  half b[2][kBTiles * 32][kStageK];  // 16,384 B
+// Dense 128-byte A rows (eight 16-byte chunks); chunk c of row r is stored at
+// c ^ (r & 7): ldmatrix (eight consecutive rows, one chunk) and the staging
+// stores (two rows x four chunks per quarter warp) are both conflict-free.
+struct ASmem {
+  half a[2][kRows][kStageK];  // 16,384 B
 };
 
-// Column of the 32-column weight tile that `lane` holds in the QPN8 pre-pack.
-__device__ __forceinline__ int prepack_column(int lane) {
-  return ((lane >> 2) & 3) * 8 + ((lane & 16) ? 4 : 0) + (lane & 3);
+__device__ __forceinline__ int a_offset(int row, int chunk) {
+  return (chunk ^ (row & 7)) * kChunkHalves;
 }
 
-// Dequantizes this lane's 16 weights (k = 0..15 of one 16-wide group) and
-// stores them as row (tile * 32 + column), halves [group * 16, group * 16 + 16).
-__device__ __forceinline__ void store_weight_group(
-    half (&b)[kBTiles * 32][kStageK], int tile, int group, int lane, uint4 q,
-    half scale) {
-  const half2 sc2 = __halves2half2(scale, scale);
-  half2 d0[4], d1[4];
-  fp8x8_to_half2x4_scaled(make_uint2(q.x, q.y), sc2, d0);
-  fp8x8_to_half2x4_scaled(make_uint2(q.z, q.w), sc2, d1);
-  const int row = tile * 32 + prepack_column(lane);
-  *reinterpret_cast<uint4*>(&b[row][chunk_offset(row, group * 2)]) =
-      *reinterpret_cast<const uint4*>(d0);
-  *reinterpret_cast<uint4*>(&b[row][chunk_offset(row, group * 2 + 1)]) =
-      *reinterpret_cast<const uint4*>(d1);
+// Lane `lane` of a QPN8 tile holds column
+//   ((lane >> 2) & 3) * 8 + ((lane & 16) ? 4 : 0) + (lane & 3)
+// of the 32-column tile, 16 k values in a 16-byte vector whose bytes are
+// interleaved: x = k 0,2,4,6  y = k 1,3,5,7  z = k 8,10,12,14  w = k 9,11,13,15.
+// B fragments of m16n8k8 (lane (g, t) holds k = 2t, 2t+1 of column g) are
+// therefore byte t of x/y (k block 0) and z/w (k block 1) of the lane that
+// holds column 8 * n + g.
+struct BFrag {
+  uint32_t v[4][2];  // [8-column sub-tile][k8 block] as half2 (k even, k odd)
+};
+
+// fp8 e4m3 -> half bits, scaled by 2^-8 (cancelled by the x256 pre-scaled
+// block scale), for the two fp8 values in bytes 0 and 2 of `p`.
+__device__ __forceinline__ uint32_t fp8_pair_to_half2_bits(uint32_t p) {
+  constexpr uint32_t kSign = 0x80008000u;
+  constexpr uint32_t kExponentMantissa = 0x3f803f80u;
+  return ((p << 8) & kSign) | ((p << 7) & kExponentMantissa);
 }
 
-// One K stage: acc0/acc1 += A[16 rows of this warp][32] * B^T for the warp's
-// two 32-column weight tiles (smem tiles 2 * wn and 2 * wn + 1).
-__device__ __forceinline__ void mma_stage(const half (&a)[kRows][kStageK],
-                                          const half (&b)[kBTiles * 32][kStageK],
-                                          int m_off, int wn, int lane,
-                                          float (&acc0)[4][4],
-                                          float (&acc1)[4][4]) {
-  uint32_t fa[2][4];
-  const int a_row = m_off + (lane & 7) + ((lane >> 3) & 1) * 8;
-  const int a_chunk = lane >> 4;
-  ldmatrix_x4(fa[0], &a[a_row][chunk_offset(a_row, a_chunk)]);
-  ldmatrix_x4(fa[1], &a[a_row][chunk_offset(a_row, 2 + a_chunk)]);
+__device__ __forceinline__ uint32_t scale_half2(uint32_t bits, half2 scale) {
+  const half2 h = __hmul2(*reinterpret_cast<const half2*>(&bits), scale);
+  return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+__device__ __forceinline__ void shuffle_dequant(uint4 q, half2 scale, int lane,
+                                                BFrag& b) {
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int src_base = 16 * (g >> 2) + (g & 3);
+  const uint32_t select = static_cast<uint32_t>(t | (t << 4) | ((4 + t) << 8) |
+                                                ((4 + t) << 12));
 #pragma unroll
-  for (int ct = 0; ct < 2; ++ct) {
+  for (int n = 0; n < 4; ++n) {
+    const int src = src_base + 4 * n;
+    const uint32_t sx = __shfl_sync(0xffffffffu, q.x, src);
+    const uint32_t sy = __shfl_sync(0xffffffffu, q.y, src);
+    const uint32_t sz = __shfl_sync(0xffffffffu, q.z, src);
+    const uint32_t sw = __shfl_sync(0xffffffffu, q.w, src);
+    b.v[n][0] = scale_half2(fp8_pair_to_half2_bits(__byte_perm(sx, sy, select)),
+                            scale);
+    b.v[n][1] = scale_half2(fp8_pair_to_half2_bits(__byte_perm(sz, sw, select)),
+                            scale);
+  }
+}
+
+__device__ __forceinline__ void load_a_fragment(
+    uint32_t (&fa)[4], const half (&a)[kRows][kStageK], int row0, int group,
+    int lane) {
+  const int row = row0 + (lane & 7) + ((lane >> 3) & 1) * 8;
+  ldmatrix_x4(fa, &a[row][a_offset(row, group * 2 + (lane >> 4))]);
+}
+
+// Shared K loop of both kernels. Every warp accumulates 64 rows x 32 columns
+// of one weight tile. With kSplitK = 2 the two warps sharing a tile take
+// alternate halves of every K stage (their partial sums are added afterwards).
+template <int kSplitK>
+__device__ __forceinline__ void mainloop(
+    ASmem& smem, const half* __restrict__ a_row_ptr, int a_row, int a_chunk0,
+    int K, const uint4* __restrict__ codes, const half* __restrict__ scale_row,
+    int k_blocks, int ksplit, int rows, int lane, float (&acc)[4][4][4]) {
+  constexpr int kGroupsPerWarp = kStageGroups / kSplitK;
+  const int n_groups = K >> 4;
+  const int n_stages = (K + kStageK - 1) / kStageK;
+  const bool b_active = codes != nullptr;
+
+  uint4 a_reg[2];
+  auto load_a = [&](int stage) {
 #pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
-      uint32_t fb[4];
-      const int b_row = (wn * 2 + ct) * 32 + nt * 8 + (lane & 7);
-      ldmatrix_x4(fb, &b[b_row][chunk_offset(b_row, lane >> 3)]);
-      float(&acc)[4] = ct == 0 ? acc0[nt] : acc1[nt];
-      mma_m16n8k8_f16_f32(acc, fa[0][0], fa[0][1], fb[0]);
-      mma_m16n8k8_f16_f32(acc, fa[0][2], fa[0][3], fb[1]);
-      mma_m16n8k8_f16_f32(acc, fa[1][0], fa[1][1], fb[2]);
-      mma_m16n8k8_f16_f32(acc, fa[1][2], fa[1][3], fb[3]);
+    for (int c = 0; c < 2; ++c) {
+      const int col = stage * kStageK + (a_chunk0 + c) * kChunkHalves;
+      a_reg[c] = (a_row_ptr != nullptr && col < K)
+                     ? __ldg(reinterpret_cast<const uint4*>(a_row_ptr + col))
+                     : make_uint4(0, 0, 0, 0);
+    }
+  };
+  auto store_a = [&](int buf) {
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
+      *reinterpret_cast<uint4*>(
+          &smem.a[buf][a_row][a_offset(a_row, a_chunk0 + c)]) = a_reg[c];
+    }
+  };
+  auto group_of = [&](int stage, int j) {
+    return stage * kStageGroups + ksplit * kGroupsPerWarp + j;
+  };
+  auto load_b = [&](int group) {
+    return (b_active && group < n_groups)
+               ? __ldg(codes + static_cast<size_t>(group) * 32)
+               : make_uint4(0, 0, 0, 0);
+  };
+  auto load_scale = [&](int block) {
+    return (b_active && block < k_blocks) ? __ldg(scale_row + block)
+                                          : __float2half(0.f);
+  };
+
+  uint4 ring[kGroupsPerWarp];
+  load_a(0);
+#pragma unroll
+  for (int j = 0; j < kGroupsPerWarp; ++j) ring[j] = load_b(group_of(0, j));
+  half scale_cur = load_scale(0);
+  half scale_next = load_scale(1);
+  store_a(0);
+  __syncthreads();
+
+  for (int stage = 0; stage < n_stages; ++stage) {
+    const int cur = stage & 1;
+    const bool has_next = stage + 1 < n_stages;
+    if (has_next) load_a(stage + 1);
+    if (b_active) {
+      const half2 scale = __halves2half2(scale_cur, scale_cur);
+#pragma unroll
+      for (int j = 0; j < kGroupsPerWarp; ++j) {
+        if (group_of(stage, j) < n_groups) {
+          const uint4 q = ring[j];
+          ring[j] = load_b(group_of(stage + 1, j));
+          BFrag b;
+          shuffle_dequant(q, scale, lane, b);
+          const int slot = ksplit * kGroupsPerWarp + j;
+#pragma unroll
+          for (int mblk = 0; mblk < 4; ++mblk) {
+            if (mblk * 16 < rows) {
+              uint32_t fa[4];
+              load_a_fragment(fa, smem.a[cur], mblk * 16, slot, lane);
+#pragma unroll
+              for (int n = 0; n < 4; ++n) {
+                mma_m16n8k8_f16_f32(acc[mblk][n], fa[0], fa[1], b.v[n][0]);
+                mma_m16n8k8_f16_f32(acc[mblk][n], fa[2], fa[3], b.v[n][1]);
+              }
+            }
+          }
+        }
+      }
+    }
+    if (has_next) {
+      store_a(cur ^ 1);
+      __syncthreads();
+    }
+    if (stage & 1) {
+      scale_cur = scale_next;
+      scale_next = load_scale((stage >> 1) + 2);
     }
   }
 }
 
-// Weight-staging state of one thread: tile (wid >> 1), 16-wide k group (wid & 1).
-struct WeightStager {
-  const uint4* codes;      // this lane's column, group 0 of the tile
-  const half* scale_row;   // block-128 scale row of the tile
-  int tile;
-  int group;
-  bool valid;
-  uint4 q;
-  half scale;
-
-  __device__ __forceinline__ void load(int ks) {
-    if (!valid) return;
-    q = __ldg(codes + static_cast<size_t>(ks * 2 + group) * 32);
-    if ((ks & 3) == 0) scale = __ldg(scale_row + (ks >> 2));
-  }
-  __device__ __forceinline__ void store(half (&b)[kBTiles * 32][kStageK],
-                                        int lane) const {
-    if (valid) store_weight_group(b, tile, group, lane, q, scale);
-  }
+// Weight-tile addressing shared by both kernels. `tile` is the physical
+// 32-column tile of the expert, or -1 for a warp without work.
+struct WeightTile {
+  const uint4* codes;
+  const half* scale_row;
 };
 
-// Common CTA state for both kernels.
-struct CtaTile {
-  int expert;
-  int row_start;
-  int rows;
-};
-
-__device__ __forceinline__ WeightStager make_stager(
+__device__ __forceinline__ WeightTile weight_tile(
     const uint8_t* qcodes, const uint8_t* qscales, int expert, int n_tiles,
-    int n_blocks, int k_blocks, int k, int phys_tile, bool valid, int tile,
-    int group, int lane) {
-  WeightStager s;
-  const int groups_k16 = k >> 4;
-  const int pt = valid ? phys_tile : 0;
-  s.codes = reinterpret_cast<const uint4*>(qcodes) +
-            (static_cast<size_t>(expert) * n_tiles + pt) * groups_k16 * 32 + lane;
-  s.scale_row = reinterpret_cast<const half*>(qscales) +
-                (static_cast<size_t>(expert) * n_blocks + (pt >> 2)) * k_blocks;
-  s.tile = tile;
-  s.group = group;
-  s.valid = valid;
-  s.q = make_uint4(0, 0, 0, 0);
-  s.scale = __float2half(0.f);
-  return s;
+    int n_blocks, int K, int tile, int lane) {
+  WeightTile w{nullptr, nullptr};
+  if (tile >= 0) {
+    const int k_blocks = (K + 127) >> 7;
+    w.codes = reinterpret_cast<const uint4*>(qcodes) +
+              (static_cast<size_t>(expert) * n_tiles + tile) * (K >> 4) * 32 +
+              lane;
+    w.scale_row = reinterpret_cast<const half*>(qscales) +
+                  (static_cast<size_t>(expert) * n_blocks + (tile >> 2)) *
+                      k_blocks;
+  }
+  return w;
 }
 
+// Accumulator exchange buffer: per (tile warp, 16-row block pair, n sub-tile)
+// one float4 per lane, laid out so each lane reads back what its partner warp
+// wrote at the same fragment position.
+using ExchangeBuffer = float4[4][2][4][32];  // 16,384 B
+
 // ---------------------------------------------------------------------------
-// W13 + SwiGLU
+// W13 + SwiGLU. Warps 0..3 accumulate gate, warps 4..7 up of the same four
+// 32-column tiles (128 intermediate columns per CTA).
 // ---------------------------------------------------------------------------
 union W13Smem {
-  StageSmem stage;
-  half out[kRows][72];  // 9,216 B
+  ASmem stage;
+  ExchangeBuffer exchange;
 };
 
 __global__ __launch_bounds__(kThreads, 2) void moe_fp8_prefill_w13_swiglu_kernel(
@@ -161,7 +234,7 @@ __global__ __launch_bounds__(kThreads, 2) void moe_fp8_prefill_w13_swiglu_kernel
   const int n_tiles = N >> 5;
   const int half_tiles = n_tiles >> 1;
   const int inter = N >> 1;
-  const int n_y = (half_tiles + 1) >> 1;
+  const int n_y = (half_tiles + kTilesPerCta - 1) / kTilesPerCta;
 
   const int bid = static_cast<int>(blockIdx.x);
   const int t_idx = bid / n_y;
@@ -175,106 +248,83 @@ __global__ __launch_bounds__(kThreads, 2) void moe_fp8_prefill_w13_swiglu_kernel
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int wid = tid >> 5;
-  const int wm = wid >> 1;
-  const int wn = wid & 1;
-  const int m_off = wm * 16;
-  const bool warp_active = ((ny_idx * 2 + wn) < half_tiles) && (m_off < rows);
+  const bool is_up = wid >= kTilesPerCta;
+  const int tile_in_cta = wid & (kTilesPerCta - 1);
+  const int gate_tile = ny_idx * kTilesPerCta + tile_in_cta;
+  const bool valid = gate_tile < half_tiles;
 
   __shared__ __align__(16) W13Smem smem;
 
-  const int a_r = tid >> 2;
-  const int a_c = (tid & 3) * kChunkHalves;
+  const int a_row = tid >> 2;
+  const int a_chunk0 = (tid & 3) * 2;
   const half* a_ptr =
-      (a_r < rows) ? (x + static_cast<size_t>(sorted_tok[m_start + a_r]) * K + a_c)
-                   : nullptr;
+      (a_row < rows) ? x + static_cast<size_t>(sorted_tok[m_start + a_row]) * K
+                     : nullptr;
+  const WeightTile w = weight_tile(
+      qcodes, qscales, expert, n_tiles, (N + 127) >> 7, K,
+      valid ? gate_tile + (is_up ? half_tiles : 0) : -1, lane);
 
-  // Weight tiles of this CTA: 0/2 = gate, 1/3 = up of column tiles (2 * ny + wn).
-  const int b_tile = wid >> 1;
-  const int b_wn = b_tile >> 1;
-  const int b_tg = ny_idx * 2 + b_wn;
-  const bool b_valid = b_tg < half_tiles;
-  WeightStager stage = make_stager(
-      qcodes, qscales, expert, n_tiles, (N + 127) >> 7, (K + 127) >> 7, K,
-      b_tg + (b_tile & 1) * half_tiles, b_valid, b_tile, wid & 1, lane);
+  float acc[4][4][4] = {};
+  mainloop<1>(smem.stage, a_ptr, a_row, a_chunk0, K, w.codes, w.scale_row,
+              (K + 127) >> 7, 0, rows, lane, acc);
 
-  uint4 a_reg = a_ptr ? __ldg(reinterpret_cast<const uint4*>(a_ptr))
-                      : make_uint4(0, 0, 0, 0);
-  stage.load(0);
-  *reinterpret_cast<uint4*>(&smem.stage.a[0][a_r][chunk_offset(a_r, tid & 3)]) =
-      a_reg;
-  stage.store(smem.stage.b[0], lane);
-  __syncthreads();
-
-  float acc_gate[4][4] = {};
-  float acc_up[4][4] = {};
-  const int n_ksteps = K >> 5;
-  int cur = 0;
-  for (int ks = 0; ks < n_ksteps; ++ks) {
-    const int nxt = cur ^ 1;
-    if (ks + 1 < n_ksteps) {
-      a_reg = a_ptr ? __ldg(reinterpret_cast<const uint4*>(a_ptr + (ks + 1) * kStageK))
-                    : make_uint4(0, 0, 0, 0);
-      stage.load(ks + 1);
-    }
-    if (warp_active) {
-      mma_stage(smem.stage.a[cur], smem.stage.b[cur], m_off, wn, lane, acc_gate,
-                acc_up);
-    }
-    if (ks + 1 < n_ksteps) {
-      *reinterpret_cast<uint4*>(
-          &smem.stage.a[nxt][a_r][chunk_offset(a_r, tid & 3)]) = a_reg;
-      stage.store(smem.stage.b[nxt], lane);
-      __syncthreads();
-      cur = nxt;
-    }
-  }
-
-  __syncthreads();
-  if (warp_active) {
-    const int g = lane >> 2;
-    const int t = lane & 3;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  half* const out_base = act_sorted + static_cast<size_t>(m_start) * inter +
+                         gate_tile * 32 + t * 2;
 #pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
+  for (int pass = 0; pass < 2; ++pass) {
+    __syncthreads();
+    if (!is_up) {
 #pragma unroll
-      for (int half_row = 0; half_row < 2; ++half_row) {
-        const int row = m_off + g + half_row * 8;
-        if (row < rows) {
-          float gate0 = acc_gate[nt][half_row * 2];
-          float gate1 = acc_gate[nt][half_row * 2 + 1];
-          float up0 = acc_up[nt][half_row * 2];
-          float up1 = acc_up[nt][half_row * 2 + 1];
-          apply_swiglu_limit(gate0, up0, swiglu_limit);
-          apply_swiglu_limit(gate1, up1, swiglu_limit);
-          *reinterpret_cast<half2*>(&smem.out[row][wn * 32 + nt * 8 + t * 2]) =
-              __floats2half2_rn((gate0 / (1.f + __expf(-gate0))) * up0,
-                                (gate1 / (1.f + __expf(-gate1))) * up1);
+      for (int mm = 0; mm < 2; ++mm) {
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+          const float(&c)[4] = acc[pass * 2 + mm][n];
+          smem.exchange[tile_in_cta][mm][n][lane] =
+              make_float4(c[0], c[1], c[2], c[3]);
         }
       }
     }
-  }
-  __syncthreads();
-
-  const int base_col = ny_idx * 64;
+    __syncthreads();
+    if (is_up && valid) {
 #pragma unroll
-  for (int i = 0; i < 2; ++i) {
-    const int vid = tid + i * kThreads;
-    const int orow = vid >> 3;
-    const int ocol8 = (vid & 7) * 8;
-    if (orow < rows && base_col + ocol8 < inter) {
-      *reinterpret_cast<uint4*>(act_sorted +
-                                static_cast<size_t>(m_start + orow) * inter +
-                                base_col + ocol8) =
-          *reinterpret_cast<const uint4*>(&smem.out[orow][ocol8]);
+      for (int mm = 0; mm < 2; ++mm) {
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+          const float4 gate4 = smem.exchange[tile_in_cta][mm][n][lane];
+          const float(&up)[4] = acc[pass * 2 + mm][n];
+          const float gate[4] = {gate4.x, gate4.y, gate4.z, gate4.w};
+#pragma unroll
+          for (int half_row = 0; half_row < 2; ++half_row) {
+            const int row = (pass * 2 + mm) * 16 + g + half_row * 8;
+            if (row < rows) {
+              float gate0 = gate[half_row * 2];
+              float gate1 = gate[half_row * 2 + 1];
+              float up0 = up[half_row * 2];
+              float up1 = up[half_row * 2 + 1];
+              apply_swiglu_limit(gate0, up0, swiglu_limit);
+              apply_swiglu_limit(gate1, up1, swiglu_limit);
+              *reinterpret_cast<half2*>(out_base +
+                                        static_cast<size_t>(row) * inter +
+                                        n * 8) =
+                  __floats2half2_rn((gate0 / (1.f + __expf(-gate0))) * up0,
+                                    (gate1 / (1.f + __expf(-gate1))) * up1);
+            }
+          }
+        }
+      }
     }
   }
 }
 
 // ---------------------------------------------------------------------------
-// W2 (one 128-column output strip per CTA, no atomics)
+// W2 (one 128-column output strip per CTA, no atomics). Warps w and w + 4
+// share the weight tile of column tile w and split K between them.
 // ---------------------------------------------------------------------------
 union W2Smem {
-  StageSmem stage;
-  half out[kRows][136];  // 17,408 B
+  ASmem stage;
+  ExchangeBuffer exchange;
 };
 
 __global__ __launch_bounds__(kThreads, 2) void moe_fp8_prefill_w2_kernel(
@@ -297,92 +347,67 @@ __global__ __launch_bounds__(kThreads, 2) void moe_fp8_prefill_w2_kernel(
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int wid = tid >> 5;
-  const int wm = wid >> 1;
-  const int wn = wid & 1;
   const int n_tiles = N >> 5;
-  const int m_off = wm * 16;
-  const bool active0 = ((n_blk * 4 + wn * 2) < n_tiles) && (m_off < rows);
-  const bool active1 = ((n_blk * 4 + wn * 2 + 1) < n_tiles) && (m_off < rows);
+  const int tile_in_cta = wid & (kTilesPerCta - 1);
+  const int ksplit = wid >> 2;
+  const int tile = n_blk * kTilesPerCta + tile_in_cta;
+  const bool valid = tile < n_tiles;
 
   __shared__ __align__(16) W2Smem smem;
 
-  const int a_r = tid >> 2;
-  const int a_c = (tid & 3) * kChunkHalves;
+  const int a_row = tid >> 2;
+  const int a_chunk0 = (tid & 3) * 2;
   const half* a_ptr =
-      (a_r < rows) ? (act_sorted + static_cast<size_t>(m_start + a_r) * K + a_c)
-                   : nullptr;
+      (a_row < rows) ? act_sorted + static_cast<size_t>(m_start + a_row) * K
+                     : nullptr;
+  const WeightTile w = weight_tile(qcodes, qscales, expert, n_tiles,
+                                   (N + 127) >> 7, K, valid ? tile : -1, lane);
 
-  const int b_tile = wid >> 1;
-  const int b_tn = n_blk * 4 + b_tile;
-  WeightStager stage = make_stager(
-      qcodes, qscales, expert, n_tiles, (N + 127) >> 7, (K + 127) >> 7, K, b_tn,
-      b_tn < n_tiles, b_tile, wid & 1, lane);
+  float acc[4][4][4] = {};
+  mainloop<2>(smem.stage, a_ptr, a_row, a_chunk0, K, w.codes, w.scale_row,
+              (K + 127) >> 7, ksplit, rows, lane, acc);
 
-  uint4 a_reg = a_ptr ? __ldg(reinterpret_cast<const uint4*>(a_ptr))
-                      : make_uint4(0, 0, 0, 0);
-  stage.load(0);
-  *reinterpret_cast<uint4*>(&smem.stage.a[0][a_r][chunk_offset(a_r, tid & 3)]) =
-      a_reg;
-  stage.store(smem.stage.b[0], lane);
-  __syncthreads();
-
-  float acc0[4][4] = {};
-  float acc1[4][4] = {};
-  const int n_ksteps = K >> 5;
-  int cur = 0;
-  for (int ks = 0; ks < n_ksteps; ++ks) {
-    const int nxt = cur ^ 1;
-    if (ks + 1 < n_ksteps) {
-      a_reg = a_ptr ? __ldg(reinterpret_cast<const uint4*>(a_ptr + (ks + 1) * kStageK))
-                    : make_uint4(0, 0, 0, 0);
-      stage.load(ks + 1);
-    }
-    if (active0 || active1) {
-      mma_stage(smem.stage.a[cur], smem.stage.b[cur], m_off, wn, lane, acc0, acc1);
-    }
-    if (ks + 1 < n_ksteps) {
-      *reinterpret_cast<uint4*>(
-          &smem.stage.a[nxt][a_r][chunk_offset(a_r, tid & 3)]) = a_reg;
-      stage.store(smem.stage.b[nxt], lane);
-      __syncthreads();
-      cur = nxt;
-    }
-  }
-
-  __syncthreads();
   const int g = lane >> 2;
   const int t = lane & 3;
+  half* const out_base = y_slots + static_cast<size_t>(m_start) * y_stride +
+                         local_n_blk * 128 + tile_in_cta * 32 + t * 2;
 #pragma unroll
-  for (int ct = 0; ct < 2; ++ct) {
-    if (!(ct == 0 ? active0 : active1)) continue;
+  for (int pass = 0; pass < 2; ++pass) {
+    __syncthreads();
+    if (ksplit == 1) {
 #pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
+      for (int mm = 0; mm < 2; ++mm) {
 #pragma unroll
-      for (int half_row = 0; half_row < 2; ++half_row) {
-        const int row = m_off + g + half_row * 8;
-        if (row < rows) {
-          const float(&acc)[4] = ct == 0 ? acc0[nt] : acc1[nt];
-          *reinterpret_cast<half2*>(
-              &smem.out[row][(wn * 2 + ct) * 32 + nt * 8 + t * 2]) =
-              __floats2half2_rn(acc[half_row * 2], acc[half_row * 2 + 1]);
+        for (int n = 0; n < 4; ++n) {
+          const float(&c)[4] = acc[pass * 2 + mm][n];
+          smem.exchange[tile_in_cta][mm][n][lane] =
+              make_float4(c[0], c[1], c[2], c[3]);
         }
       }
     }
-  }
-  __syncthreads();
-
-  const int base_col = n_blk * 128;
-  const int y_base_col = local_n_blk * 128;
+    __syncthreads();
+    if (ksplit == 0 && valid) {
 #pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const int vid = tid + i * kThreads;
-    const int orow = vid >> 4;
-    const int ocol8 = (vid & 15) * 8;
-    if (orow < rows && base_col + ocol8 < N) {
-      *reinterpret_cast<uint4*>(y_slots +
-                                static_cast<size_t>(m_start + orow) * y_stride +
-                                y_base_col + ocol8) =
-          *reinterpret_cast<const uint4*>(&smem.out[orow][ocol8]);
+      for (int mm = 0; mm < 2; ++mm) {
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+          const float4 other = smem.exchange[tile_in_cta][mm][n][lane];
+          const float(&c)[4] = acc[pass * 2 + mm][n];
+          const float partner[4] = {other.x, other.y, other.z, other.w};
+#pragma unroll
+          for (int half_row = 0; half_row < 2; ++half_row) {
+            const int row = (pass * 2 + mm) * 16 + g + half_row * 8;
+            if (row < rows) {
+              *reinterpret_cast<half2*>(out_base +
+                                        static_cast<size_t>(row) * y_stride +
+                                        n * 8) =
+                  __floats2half2_rn(c[half_row * 2] + partner[half_row * 2],
+                                    c[half_row * 2 + 1] +
+                                        partner[half_row * 2 + 1]);
+            }
+          }
+        }
+      }
     }
   }
 }
@@ -393,9 +418,10 @@ OnecatStatus moe_fp8_prefill_w13_swiglu(
     const uint8_t* w13_qcodes, const uint8_t* w13_scales_f16, const half* x,
     half* act_sorted, const int32_t* sorted_tok, const MoeFp8TileSchedule& plan,
     int n13, int hidden_size, float swiglu_limit, cudaStream_t stream) {
-  const int w13_ny = (((n13 >> 1) >> 5) + 1) / 2;
+  const int half_tiles = (n13 >> 1) >> 5;
+  const int n_y = (half_tiles + kTilesPerCta - 1) / kTilesPerCta;
   const dim3 grid(static_cast<unsigned>(plan.max_tiles) *
-                  static_cast<unsigned>(w13_ny));
+                  static_cast<unsigned>(n_y));
   moe_fp8_prefill_w13_swiglu_kernel<<<grid, kThreads, 0, stream>>>(
       w13_qcodes, w13_scales_f16, x, act_sorted, sorted_tok, plan.tile_exp,
       plan.tile_start, plan.tile_count, plan.num_tiles, n13, hidden_size,
