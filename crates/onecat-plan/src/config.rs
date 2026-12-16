@@ -231,7 +231,10 @@ mod tests {
         assert_eq!(cfg.prefill_chunk, 4096);
         assert!(cfg.enable_prefix_cache);
         assert_eq!(cfg.hicache_cpu_gb, 0.0);
-        assert_eq!(cfg.prefill_overlap_min_tokens, DEFAULT_PREFILL_OVERLAP_MIN_TOKENS);
+        assert_eq!(
+            cfg.prefill_overlap_min_tokens,
+            DEFAULT_PREFILL_OVERLAP_MIN_TOKENS
+        );
         assert!(cfg.spec_dynamic);
         assert_eq!(cfg.world_size(), 4);
         assert_eq!(cfg.resolved_devices(), vec![0, 1, 2, 3]);

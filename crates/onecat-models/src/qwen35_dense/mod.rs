@@ -16,6 +16,7 @@ mod mtp_layer;
 mod mtp_round;
 mod ops_helpers;
 mod prefill_lane;
+mod prefill_split;
 mod runner;
 mod types;
 mod weights;
@@ -66,6 +67,7 @@ pub struct Qwen35DenseRank {
     pub(super) last_spec_fused: bool,
     pub(super) capture_spec_k: usize,
     pub(super) has_rope_pos_delta: bool,
+    split: Option<prefill_split::PrefillSplit>,
 }
 
 impl Qwen35DenseRank {
@@ -245,11 +247,24 @@ impl Qwen35DenseRank {
         } else {
             0
         };
-        let prefill_lane_reserve_bytes = if plan.prefill_lane.enabled {
-            plan.prefill_lane.estimated_vram_reserve_bytes
+        let split_min_tokens = if tp_size > 1 && !dflash2_enabled {
+            plan.prefill_overlap_min_tokens
         } else {
             0
         };
+        // The partner scratch of half B is roughly the main scratch of half the tokens.
+        let split_reserve_bytes = if split_min_tokens > 0 {
+            plan.vram.activation_workspace_bytes as usize * crate::prefill_split::SPLIT_SCRATCH_PCT
+                / 100
+        } else {
+            0
+        };
+        let prefill_lane_reserve_bytes = split_reserve_bytes
+            + if plan.prefill_lane.enabled {
+                plan.prefill_lane.estimated_vram_reserve_bytes
+            } else {
+                0
+            };
         let (mut mtp_max_batch, mut usable_gdn_slots, mut phys_gdn_slots) =
             compute_qwen35_spec_gdn_sizing(
                 max_batch,
@@ -631,6 +646,18 @@ impl Qwen35DenseRank {
             mtp_shared,
         });
 
+        let split = if split_min_tokens > 0 {
+            Some(prefill_split::PrefillSplit::new(
+                sess,
+                Arc::clone(&shared),
+                max_step_tokens,
+                split_min_tokens,
+                stream,
+            )?)
+        } else {
+            None
+        };
+
         Ok(Self {
             lora: Default::default(),
             shared,
@@ -647,6 +674,7 @@ impl Qwen35DenseRank {
             spec_timer: crate::blocks::SpecGpuTimer::default(),
             last_spec_fused: false,
             has_rope_pos_delta: false,
+            split,
         })
     }
 }

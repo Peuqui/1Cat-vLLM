@@ -7,6 +7,7 @@ pub mod gemma4;
 pub mod inkling2;
 mod linear_weight;
 pub mod llama_qwen;
+mod prefill_split;
 pub mod qwen35_dense;
 pub mod qwen4_moe;
 

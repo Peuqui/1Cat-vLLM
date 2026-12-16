@@ -15,7 +15,7 @@ use onecat_ops::{Comm, DeviceBuffer, DevicePtr, OnecatStream, Session};
 
 use crate::blocks::dflash2::DFlash2CtxScratch;
 use crate::blocks::{StepDeviceStaging, StepStagingConfig};
-use crate::{PrefillLaneChunkInput, PrefillLaneRunner};
+use crate::{PrefillLaneChunkInput, PrefillLaneRunner, StepInput};
 
 use super::types::{
     Qwen35ExecView, Qwen35MtpCoreScratch, Qwen35Scratch, Qwen35Shared, TargetForwardPtrs,
@@ -143,7 +143,7 @@ impl Qwen35PrefillLaneRunner {
     }
 
     #[inline]
-    fn exec_view(&self) -> Qwen35ExecView<'_> {
+    pub(super) fn exec_view(&self) -> Qwen35ExecView<'_> {
         Qwen35ExecView {
             shared: &self.shared,
             scratch: &self.scratch,
@@ -154,6 +154,52 @@ impl Qwen35PrefillLaneRunner {
             df_aux_taps: self.df_scratch.as_ref().map(|s| s.d_aux_taps.as_slice()),
             allow_verify_gdn_3in1: false,
         }
+    }
+}
+
+impl Qwen35PrefillLaneRunner {
+    /// Translates the logical state slots, uploads the step metadata into this runner's private
+    /// staging and returns the device pointers of one chunk.
+    pub(super) fn prepare_chunk_inputs(
+        &mut self,
+        step: &StepInput,
+        stream: OnecatStream,
+    ) -> Result<TargetForwardPtrs> {
+        // Translate logical state slots under a single mutex lock and upload step metadata.
+        let phys_slots = self
+            .shared
+            .gdn_pool
+            .map_logical_slots_to_phys(&step.state_slots)?;
+        let mut phys_iter = phys_slots.iter().copied();
+        let gdn_pool = &self.shared.gdn_pool;
+        self.step_io.upload_step(
+            step,
+            |log_s| {
+                phys_iter
+                    .next()
+                    .unwrap_or_else(|| gdn_pool.translate_slot(log_s))
+            },
+            stream,
+        )?;
+
+        let ptrs = TargetForwardPtrs {
+            token_ids: DevicePtr::from_buf(&self.step_io.d_token_ids),
+            positions: DevicePtr::from_buf(&self.step_io.d_positions),
+            slot_mapping: DevicePtr::from_buf(&self.step_io.d_slot_mapping),
+            block_table: DevicePtr::from_buf(&self.step_io.d_block_table),
+            seq_lens: DevicePtr::from_buf(&self.step_io.d_seq_lens),
+            query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc),
+            state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots),
+            replay_lens: DevicePtr::null(),
+            rmap: DevicePtr::null(),
+            out_state_slots: DevicePtr::null(),
+        };
+        Ok(ptrs)
+    }
+
+    #[inline]
+    pub(super) fn scratch(&self) -> &Qwen35Scratch {
+        &self.scratch
     }
 }
 
@@ -202,36 +248,9 @@ impl PrefillLaneRunner for Qwen35PrefillLaneRunner {
                 .zero_logical_slots_async(&step.reset_state_slots, stream)?;
         }
 
-        // 3. Translate logical state slots under a single mutex lock and upload step metadata.
-        let phys_slots = self
-            .shared
-            .gdn_pool
-            .map_logical_slots_to_phys(&step.state_slots)?;
-        let mut phys_iter = phys_slots.iter().copied();
-        let gdn_pool = &self.shared.gdn_pool;
-        self.step_io.upload_step(
-            step,
-            |log_s| {
-                phys_iter
-                    .next()
-                    .unwrap_or_else(|| gdn_pool.translate_slot(log_s))
-            },
-            stream,
-        )?;
-
+        // 3. Translate logical state slots and upload step metadata.
+        let ptrs = self.prepare_chunk_inputs(step, stream)?;
         let dims = step.forward_dims();
-        let ptrs = TargetForwardPtrs {
-            token_ids: DevicePtr::from_buf(&self.step_io.d_token_ids),
-            positions: DevicePtr::from_buf(&self.step_io.d_positions),
-            slot_mapping: DevicePtr::from_buf(&self.step_io.d_slot_mapping),
-            block_table: DevicePtr::from_buf(&self.step_io.d_block_table),
-            seq_lens: DevicePtr::from_buf(&self.step_io.d_seq_lens),
-            query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc),
-            state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots),
-            replay_lens: DevicePtr::null(),
-            rmap: DevicePtr::null(),
-            out_state_slots: DevicePtr::null(),
-        };
 
         // 4. Execute all 64 target layers (48 GDN + 16 Full GQA + Dense MLP) on lane scratch & comm.
         //    Zero LM-head compute; DFlash2 auxiliary taps write into private `self.df_scratch`.

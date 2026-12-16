@@ -20,6 +20,33 @@ use super::types::{
     AttnBlockWeights, FullAttnQkvProj, GdnQkvzProj, Qwen35ExecView, TargetForwardPtrs,
 };
 
+/// Per-pass constants of one forward over all layers (embedding and first norm already issued).
+pub(super) struct LayerPassCtx<'a> {
+    pub(super) sess: &'a Session,
+    pub(super) comm: Option<&'a Comm>,
+    pub(super) ptrs: &'a TargetForwardPtrs,
+    pub(super) num_seqs: i32,
+    pub(super) num_tokens: i32,
+    pub(super) max_q_len: i32,
+    pub(super) max_kv_len: i32,
+    pub(super) max_blocks_per_seq: i32,
+    pub(super) stream: OnecatStream,
+    ws_ptr: DeviceMutPtr,
+    ws_bytes: usize,
+    softmax_scale: f32,
+    dp_info: Option<DirectPushMailbox>,
+    use_gdn_verify_3in1: bool,
+    /// Fused 1-kernel PUSH RS+Norm+AG for prefill chunks. Its barrier kernel sizes its grid to the
+    /// whole GPU and keeps one generation counter per comm, so two concurrent streams must not use it.
+    allow_prefill_sp: bool,
+}
+
+/// State carried from one layer to the next.
+#[derive(Default)]
+pub(super) struct LayerFlow {
+    hidden_k16_valid: bool,
+}
+
 #[inline]
 fn attn_supports_k16(attn: &AttnBlockWeights) -> bool {
     match attn {
@@ -40,6 +67,32 @@ fn mlp_supports_k16(mlp: &DenseMlpWeights) -> bool {
     match mlp {
         DenseMlpWeights::FusedGateUp { gate_up_proj, .. } => supports_k16_activation(gate_up_proj),
         DenseMlpWeights::Separate { gate_proj, .. } => supports_k16_activation(gate_proj),
+    }
+}
+
+impl Qwen35DenseRank {
+    /// Device metadata of the main path's own `step_io` (and the GDN replay slab, when present).
+    pub(super) fn target_forward_ptrs(&self, out_state_slots: DevicePtr) -> TargetForwardPtrs {
+        let (replay_lens, rmap) = if let Some(ref replay) = self.shared.gdn_pool.replay {
+            (
+                DevicePtr::from_buf(&replay.d_replay_meta),
+                DevicePtr::from_buf_offset(&replay.d_replay_meta, replay.rbuf_nmax * 4),
+            )
+        } else {
+            (DevicePtr::null(), DevicePtr::null())
+        };
+        TargetForwardPtrs {
+            token_ids: DevicePtr::from_buf(&self.step_io.d_token_ids),
+            positions: DevicePtr::from_buf(&self.step_io.d_positions),
+            slot_mapping: DevicePtr::from_buf(&self.step_io.d_slot_mapping),
+            block_table: DevicePtr::from_buf(&self.step_io.d_block_table),
+            seq_lens: DevicePtr::from_buf(&self.step_io.d_seq_lens),
+            query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc),
+            state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots),
+            replay_lens,
+            rmap,
+            out_state_slots,
+        }
     }
 }
 
@@ -86,26 +139,7 @@ impl Qwen35DenseRank {
         cancel: Option<StepCancelContext<'_>>,
         stream: OnecatStream,
     ) -> Result<bool> {
-        let (replay_lens, rmap) = if let Some(ref replay) = self.shared.gdn_pool.replay {
-            (
-                DevicePtr::from_buf(&replay.d_replay_meta),
-                DevicePtr::from_buf_offset(&replay.d_replay_meta, replay.rbuf_nmax * 4),
-            )
-        } else {
-            (DevicePtr::null(), DevicePtr::null())
-        };
-        let ptrs = TargetForwardPtrs {
-            token_ids: DevicePtr::from_buf(&self.step_io.d_token_ids),
-            positions: DevicePtr::from_buf(&self.step_io.d_positions),
-            slot_mapping: DevicePtr::from_buf(&self.step_io.d_slot_mapping),
-            block_table: DevicePtr::from_buf(&self.step_io.d_block_table),
-            seq_lens: DevicePtr::from_buf(&self.step_io.d_seq_lens),
-            query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc),
-            state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots),
-            replay_lens,
-            rmap,
-            out_state_slots,
-        };
+        let ptrs = self.target_forward_ptrs(out_state_slots);
         self.exec_view().forward_target_layers_with_ptrs_cancelable(
             sess,
             comm,
@@ -180,25 +214,26 @@ impl Qwen35ExecView<'_> {
         Ok(())
     }
 
+    /// Embedding, vision scatter and layer-0 input norm: everything before the first layer. The
+    /// returned context carries the per-pass constants `run_layer` needs.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn forward_target_layers_with_ptrs_cancelable(
+    pub(super) fn begin_layer_pass<'a>(
         &self,
-        sess: &Session,
-        comm: Option<&Comm>,
+        sess: &'a Session,
+        comm: Option<&'a Comm>,
         num_seqs: i32,
         num_tokens: i32,
         max_q_len: i32,
         max_kv_len: i32,
         max_blocks_per_seq: i32,
-        ptrs: &TargetForwardPtrs,
-        cancel: Option<StepCancelContext<'_>>,
+        ptrs: &'a TargetForwardPtrs,
+        allow_prefill_sp: bool,
         stream: OnecatStream,
-    ) -> Result<bool> {
+    ) -> Result<LayerPassCtx<'a>> {
         let sh = self.shared;
         let sc = self.scratch;
         let ws_ptr = DeviceMutPtr::from_buf(&sc.d_workspace);
         let ws_bytes = sc.d_workspace.len();
-        let mut pacer = LayerCancelPacer::new(cancel, num_tokens);
 
         // 1. Embedding -> d_residual [num_tokens, hidden_size]
         ops_tensor::embedding_lookup_fp16(
@@ -235,7 +270,6 @@ impl Qwen35ExecView<'_> {
             stream,
         )?;
 
-        let num_layers = sh.layers.len();
         let softmax_scale = 1.0f32 / (sh.head_dim as f32).sqrt();
         let dp_info = if num_tokens <= 256 && (sh.tp_size == 2 || sh.tp_size == 4) {
             comm.and_then(DirectPushMailbox::query)
@@ -248,74 +282,117 @@ impl Qwen35ExecView<'_> {
             && sh.gdn_pool.verify_replay_enabled()
             && num_seqs <= sh.gdn_pool.rbuf_nmax() as i32
             && num_tokens <= (sh.gdn_pool.rbuf_nmax() as i32) * 8;
-        let mut hidden_k16_valid = false;
+        Ok(LayerPassCtx {
+            sess,
+            comm,
+            ptrs,
+            num_seqs,
+            num_tokens,
+            max_q_len,
+            max_kv_len,
+            max_blocks_per_seq,
+            stream,
+            ws_ptr,
+            ws_bytes,
+            softmax_scale,
+            dp_info,
+            use_gdn_verify_3in1,
+            allow_prefill_sp,
+        })
+    }
 
-        // 3. Execute all hybrid decoder layers
-        for i in 0..num_layers {
-            if pacer.before_layer(i)? {
-                return Ok(false);
-            }
-            let a_hidden_k16 = if hidden_k16_valid {
-                DevicePtr::from_buf(&sc.d_hidden_k16)
-            } else {
-                DevicePtr::null()
-            };
-            let lora = self
-                .lora
-                .map_or_else(crate::blocks::lora::LayerLora::default, |p| p.layer(i));
-            let did_attn_dp = match &sh.layers[i].attn {
-                AttnBlockWeights::Gdn(gdn) => self.forward_gdn_block(
-                    sess,
-                    dp_info.as_ref(),
-                    gdn,
-                    a_hidden_k16,
-                    num_seqs,
-                    num_tokens,
-                    ptrs,
-                    use_gdn_verify_3in1,
-                    ws_ptr,
-                    ws_bytes,
-                    stream,
-                )?,
-                AttnBlockWeights::Full(attn) => self.forward_full_attn_block(
-                    sess,
-                    lora,
-                    dp_info.as_ref(),
-                    attn,
-                    a_hidden_k16,
-                    num_seqs,
-                    num_tokens,
-                    max_q_len,
-                    max_kv_len,
-                    max_blocks_per_seq,
-                    softmax_scale,
-                    ptrs,
-                    ws_ptr,
-                    ws_bytes,
-                    stream,
-                )?,
-            };
-
-            // (b) Fused TP AllReduce + Residual Add + post_attention_layernorm (Gemma 1+w)
-            hidden_k16_valid = self.all_reduce_add_rms_norm_target(
-                comm,
-                sh.layers[i].post_attention_layernorm,
+    /// Runs layer `i`. `after_attention` is called as soon as the attention block of the layer is
+    /// issued (KV cache and GDN state of this layer are written by then).
+    pub(super) fn run_layer(
+        &self,
+        ctx: &LayerPassCtx<'_>,
+        flow: &mut LayerFlow,
+        i: usize,
+        after_attention: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let sh = self.shared;
+        let sc = self.scratch;
+        let LayerPassCtx {
+            sess,
+            comm,
+            ptrs,
+            num_seqs,
+            num_tokens,
+            max_q_len,
+            max_kv_len,
+            max_blocks_per_seq,
+            stream,
+            ws_ptr,
+            ws_bytes,
+            softmax_scale,
+            ref dp_info,
+            use_gdn_verify_3in1,
+            allow_prefill_sp,
+        } = *ctx;
+        let num_layers = sh.layers.len();
+        let mut hidden_k16_valid = flow.hidden_k16_valid;
+        let a_hidden_k16 = if hidden_k16_valid {
+            DevicePtr::from_buf(&sc.d_hidden_k16)
+        } else {
+            DevicePtr::null()
+        };
+        let lora = self
+            .lora
+            .map_or_else(crate::blocks::lora::LayerLora::default, |p| p.layer(i));
+        let did_attn_dp = match &sh.layers[i].attn {
+            AttnBlockWeights::Gdn(gdn) => self.forward_gdn_block(
+                sess,
+                dp_info.as_ref(),
+                gdn,
+                a_hidden_k16,
+                num_seqs,
                 num_tokens,
-                did_attn_dp,
-                mlp_supports_k16(&sh.layers[i].mlp),
-                true,
+                ptrs,
+                use_gdn_verify_3in1,
+                ws_ptr,
+                ws_bytes,
                 stream,
-            )?;
+            )?,
+            AttnBlockWeights::Full(attn) => self.forward_full_attn_block(
+                sess,
+                lora,
+                dp_info.as_ref(),
+                attn,
+                a_hidden_k16,
+                num_seqs,
+                num_tokens,
+                max_q_len,
+                max_kv_len,
+                max_blocks_per_seq,
+                softmax_scale,
+                ptrs,
+                ws_ptr,
+                ws_bytes,
+                stream,
+            )?,
+        };
 
-            // (c) Dense SwiGLU MLP: fused NVFP4 QPN2-EX / cuBLASLt OR mixed-quant separate gate+up
-            let a_mlp_k16 = if hidden_k16_valid {
-                DevicePtr::from_buf(&sc.d_hidden_k16)
-            } else {
-                DevicePtr::null()
-            };
-            let did_mlp_dp = if lora.gate_up_active()
-                || lora.has(onecat_weights::lora::PeftLoraTarget::DownProj)
-            {
+        after_attention()?;
+
+        // (b) Fused TP AllReduce + Residual Add + post_attention_layernorm (Gemma 1+w)
+        hidden_k16_valid = self.all_reduce_add_rms_norm_target(
+            comm,
+            sh.layers[i].post_attention_layernorm,
+            num_tokens,
+            did_attn_dp,
+            mlp_supports_k16(&sh.layers[i].mlp),
+            allow_prefill_sp,
+            stream,
+        )?;
+
+        // (c) Dense SwiGLU MLP: fused NVFP4 QPN2-EX / cuBLASLt OR mixed-quant separate gate+up
+        let a_mlp_k16 = if hidden_k16_valid {
+            DevicePtr::from_buf(&sc.d_hidden_k16)
+        } else {
+            DevicePtr::null()
+        };
+        let did_mlp_dp =
+            if lora.gate_up_active() || lora.has(onecat_weights::lora::PeftLoraTarget::DownProj) {
                 let gate_up_buf = self
                     .lora
                     .map_or(&sc.d_gate_up, |p| p.gate_up(&sc.d_gate_up));
@@ -497,49 +574,85 @@ impl Qwen35ExecView<'_> {
                 }
             };
 
-            // (d) Fused TP AllReduce + Residual Add + (next input_layernorm OR final_norm)
-            //     When DFlash2 is active, capture post-layer residual into caller's `aux_taps`.
-            let next_norm = if i + 1 < num_layers {
-                sh.layers[i + 1].input_layernorm
-            } else {
-                sh.final_norm
-            };
-            let next_attn_k16 = i + 1 < num_layers && attn_supports_k16(&sh.layers[i + 1].attn);
-            if let (Some(df_sh), Some(aux_taps)) = (sh.dflash2_shared.as_deref(), self.df_aux_taps)
-            {
-                let (k16, used_prefill_sp) = self.ar_norm_target_with_sp_flag(
-                    comm,
-                    next_norm,
-                    num_tokens,
-                    did_mlp_dp,
-                    next_attn_k16,
-                    true,
-                    stream,
-                )?;
-                hidden_k16_valid = k16;
-                df_sh.capture_target_hidden_into(
-                    i,
-                    &sc.d_residual,
-                    aux_taps,
-                    num_tokens,
-                    used_prefill_sp,
-                    comm,
-                    stream,
-                )?;
-            } else {
-                hidden_k16_valid = self.all_reduce_add_rms_norm_target(
-                    comm,
-                    next_norm,
-                    num_tokens,
-                    did_mlp_dp,
-                    next_attn_k16,
-                    true,
-                    stream,
-                )?;
+        // (d) Fused TP AllReduce + Residual Add + (next input_layernorm OR final_norm)
+        //     When DFlash2 is active, capture post-layer residual into caller's `aux_taps`.
+        let next_norm = if i + 1 < num_layers {
+            sh.layers[i + 1].input_layernorm
+        } else {
+            sh.final_norm
+        };
+        let next_attn_k16 = i + 1 < num_layers && attn_supports_k16(&sh.layers[i + 1].attn);
+        if let (Some(df_sh), Some(aux_taps)) = (sh.dflash2_shared.as_deref(), self.df_aux_taps) {
+            let (k16, used_prefill_sp) = self.ar_norm_target_with_sp_flag(
+                comm,
+                next_norm,
+                num_tokens,
+                did_mlp_dp,
+                next_attn_k16,
+                allow_prefill_sp,
+                stream,
+            )?;
+            hidden_k16_valid = k16;
+            df_sh.capture_target_hidden_into(
+                i,
+                &sc.d_residual,
+                aux_taps,
+                num_tokens,
+                used_prefill_sp,
+                comm,
+                stream,
+            )?;
+        } else {
+            hidden_k16_valid = self.all_reduce_add_rms_norm_target(
+                comm,
+                next_norm,
+                num_tokens,
+                did_mlp_dp,
+                next_attn_k16,
+                allow_prefill_sp,
+                stream,
+            )?;
+        }
+        flow.hidden_k16_valid = hidden_k16_valid;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_target_layers_with_ptrs_cancelable(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        num_seqs: i32,
+        num_tokens: i32,
+        max_q_len: i32,
+        max_kv_len: i32,
+        max_blocks_per_seq: i32,
+        ptrs: &TargetForwardPtrs,
+        cancel: Option<StepCancelContext<'_>>,
+        stream: OnecatStream,
+    ) -> Result<bool> {
+        let ctx = self.begin_layer_pass(
+            sess,
+            comm,
+            num_seqs,
+            num_tokens,
+            max_q_len,
+            max_kv_len,
+            max_blocks_per_seq,
+            ptrs,
+            true,
+            stream,
+        )?;
+        let num_layers = self.shared.layers.len();
+        let mut pacer = LayerCancelPacer::new(cancel, num_tokens);
+        let mut flow = LayerFlow::default();
+        for i in 0..num_layers {
+            if pacer.before_layer(i)? {
+                return Ok(false);
             }
+            self.run_layer(&ctx, &mut flow, i, &mut || Ok(()))?;
             pacer.after_layer(i, stream)?;
         }
-
         Ok(!pacer.check_before_head(num_layers))
     }
 }

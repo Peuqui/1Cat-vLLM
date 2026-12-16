@@ -178,7 +178,11 @@ impl Qwen4MoeRank {
             0
         };
         // Private scratch of the partner is roughly the main scratch of half the tokens.
-        let split_scratch_pct = if split_min_tokens > 0 { 60 } else { 0 };
+        let split_scratch_pct = if split_min_tokens > 0 {
+            crate::prefill_split::SPLIT_SCRATCH_PCT
+        } else {
+            0
+        };
         let hidden_size = model_cfg.hidden_size as i32;
         let vocab_size = model_cfg.vocab_size as i32;
         let inter_local = (model_cfg.intermediate_size / tp_size).max(1) as i32;

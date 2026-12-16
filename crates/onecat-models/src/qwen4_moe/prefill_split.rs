@@ -1,21 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.3.0 — Qwen4-MoE micro-batch prefill overlap (PROBE).
+// 1Cat-vLLM 2.3.0 — Qwen4-MoE micro-batch prefill overlap (model side).
 //
-// Tensor-parallel prefill without peer-to-peer (host-mesh copy path) spends about half of its wall
-// time waiting for the per-layer all-reduce. One long prefill chunk is therefore split into two
-// consecutive halves A (first rows) and B (last rows). A runs on the main scratch/stream, B on a
-// private scratch/session/stream (`Qwen4PrefillLaneRunner`). The layers are issued interleaved,
-// `A(i)`, then `B(i)` once `A(i)` is done (KV cache, GDN state and QSA rings of layer `i` are written
-// by A before B reads them), so the all-reduce copies of one half overlap the kernels of the other.
-// Results are bit-identical to the sequential chunk apart from kernel scheduling order.
+// Half B runs on a `Qwen4PrefillLaneRunner` with its own session, stream and scratch; the model-
+// independent part (cutting the step, stream choreography, interleaved layer loop) lives in
+// `crate::prefill_split`. Here: Qwen4's per-half metadata and the join of B's rows into the main scratch.
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatStream, Session, Stream,
-};
+use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session};
 
 use crate::blocks::LayerCancelPacer;
+use crate::prefill_split::{SplitPlan, SplitSync, partner_capacity, plan_split};
 use crate::{PrefillLaneRunner, StepInput};
 
 use super::Qwen4MoeRank;
@@ -24,33 +19,15 @@ use super::prefill_lane::Qwen4PrefillLaneRunner;
 use super::shared::Qwen4Shared;
 use std::sync::Arc;
 
-/// Rows of the first half are rounded down to this multiple (GDN chunk and cblock alignment).
-const SPLIT_ROW_ALIGN: usize = 64;
-
-/// Host-side description of the split chunk prepared by `prepare_step`, consumed by the forward.
-struct PendingSplit {
-    step_b: StepInput,
-    tokens_a: usize,
-    tokens_b: usize,
-    /// KV length after half A (`seq_len - tokens_b`).
-    seq_len_a: i32,
-    total_max_kv_len: i32,
-    max_blocks_per_seq: i32,
-}
-
 pub(super) struct PrefillSplit {
     partner: Qwen4PrefillLaneRunner,
-    layer_done_a: Vec<Event>,
-    prep_ready: Event,
-    b_done: Event,
     d_a_seq_lens: DeviceBuffer,
     d_a_seq_lens_cb: DeviceBuffer,
     d_a_q_start: DeviceBuffer,
     min_tokens: usize,
-    pending: Option<PendingSplit>,
-    stream_b: Stream,
-    // Dropped last: every object above was created from this session.
-    sess_b: Session,
+    pending: Option<SplitPlan>,
+    // Declared after `partner`: it owns the session the partner was created from.
+    sync: SplitSync,
 }
 
 impl PrefillSplit {
@@ -61,81 +38,21 @@ impl PrefillSplit {
         min_tokens: usize,
         stream: OnecatStream,
     ) -> Result<Self> {
-        let sess_b = Session::new(sess.device_id())?;
-        let stream_b = Stream::new(&sess_b, false)?;
-        let num_layers = shared.layers.len();
-        let partner_tokens = max_step_tokens.div_ceil(2) + SPLIT_ROW_ALIGN;
-        let partner =
-            Qwen4PrefillLaneRunner::new(&sess_b, shared, partner_tokens, sess_b.compute_stream())?;
-        let layer_done_a = (0..num_layers)
-            .map(|_| Event::new(&sess_b, false))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let sync = SplitSync::new(sess, shared.layers.len())?;
+        let partner = Qwen4PrefillLaneRunner::new(
+            sync.sess_b(),
+            shared,
+            partner_capacity(max_step_tokens),
+            sync.sess_b().compute_stream(),
+        )?;
         Ok(Self {
             partner,
-            layer_done_a,
-            prep_ready: Event::new(&sess_b, false)?,
-            b_done: Event::new(&sess_b, false)?,
             d_a_seq_lens: sess.alloc_zeroed(16, stream)?,
             d_a_seq_lens_cb: sess.alloc_zeroed(16, stream)?,
             d_a_q_start: sess.alloc_zeroed(16, stream)?,
             min_tokens,
             pending: None,
-            stream_b,
-            sess_b,
-        })
-    }
-
-    /// Splits `input` into the halves `(tokens_a, step_b)` if it is a plain single-sequence prefill.
-    fn plan_split(&self, input: &StepInput) -> Option<PendingSplit> {
-        let n = input.num_tokens as usize;
-        let plain = input.num_seqs == 1
-            && !input.is_pure_decode
-            && input.max_q_len == input.num_tokens
-            && input.vision_inputs.is_empty()
-            && input.mrope_positions.is_none()
-            && input.lora_adapter_ids.is_empty()
-            && input.rope_pos_deltas.is_empty();
-        if !plain || n < self.min_tokens {
-            return None;
-        }
-        let tokens_a = (n / 2) / SPLIT_ROW_ALIGN * SPLIT_ROW_ALIGN;
-        let tokens_b = n - tokens_a;
-        if tokens_a == 0 || tokens_b > self.partner.max_chunk_tokens() {
-            return None;
-        }
-        let seq_len = *input.seq_lens.first()?;
-        let step_b = StepInput {
-            token_ids: input.token_ids[tokens_a..n].to_vec(),
-            positions: input.positions[tokens_a..n].to_vec(),
-            slot_mapping: input.slot_mapping[tokens_a..n].to_vec(),
-            block_table: input.block_table.clone(),
-            max_blocks_per_seq: input.max_blocks_per_seq,
-            seq_lens: input.seq_lens.clone(),
-            query_start_loc: vec![0, tokens_b as i32],
-            state_slots: input.state_slots.clone(),
-            reset_state_slots: Vec::new(),
-            logit_token_indices: vec![tokens_b as i32 - 1],
-            num_seqs: 1,
-            num_tokens: tokens_b as i32,
-            max_q_len: tokens_b as i32,
-            max_kv_len: input.max_kv_len,
-            is_pure_decode: false,
-            mtp_shifted_tokens: Vec::new(),
-            mtp_seq_slots: Vec::new(),
-            mtp_produces_output: Vec::new(),
-            engram_prefix_seeds: Vec::new(),
-            vision_inputs: Vec::new(),
-            mrope_positions: None,
-            rope_pos_deltas: Vec::new(),
-            lora_adapter_ids: Vec::new(),
-        };
-        Some(PendingSplit {
-            step_b,
-            tokens_a,
-            tokens_b,
-            seq_len_a: seq_len - tokens_b as i32,
-            total_max_kv_len: input.max_kv_len,
-            max_blocks_per_seq: input.max_blocks_per_seq,
+            sync,
         })
     }
 }
@@ -144,7 +61,7 @@ impl Qwen4MoeRank {
     /// Called at the end of `prepare_step`: arms the micro-batch split for this step or clears it.
     pub(super) fn prepare_prefill_split(&mut self, input: &StepInput) {
         if let Some(split) = self.split.as_mut() {
-            split.pending = split.plan_split(input);
+            split.pending = plan_split(input, split.min_tokens, split.partner.max_chunk_tokens());
         }
     }
 
@@ -189,7 +106,7 @@ impl Qwen4MoeRank {
         );
         let sh = &self.shared;
         let num_layers = sh.layers.len();
-        let stream_b = split.stream_b.raw();
+        let stream_b = split.sync.stream_b();
 
         // Half A: main scratch/step_io, per-half sequence metadata.
         let mut ptrs_a = self.resolve_target_step_ptrs(false, DevicePtr::null())?;
@@ -207,11 +124,11 @@ impl Qwen4MoeRank {
         ptrs_a.q_start = DevicePtr::from_buf(&split.d_a_q_start);
 
         // Half B: everything A's prepare queued on the main stream (slot zeroing, replays) first.
-        split.prep_ready.record(stream)?;
-        split.stream_b.wait_event(&split.prep_ready)?;
-        let ptrs_b = split
-            .partner
-            .prepare_chunk_inputs(&split.sess_b, &pend.step_b, stream_b)?;
+        split.sync.fork(stream)?;
+        let ptrs_b =
+            split
+                .partner
+                .prepare_chunk_inputs(split.sync.sess_b(), &pend.step_b, stream_b)?;
 
         let view_a = self.exec_view(self.dflash2.is_some() || self.mtp.is_some());
         let view_b = split.partner.exec_view();
@@ -232,7 +149,7 @@ impl Qwen4MoeRank {
             stream,
         )?;
         let ctx_b = view_b.begin_layer_pass(
-            &split.sess_b,
+            split.sync.sess_b(),
             comm,
             None,
             &ptrs_b,
@@ -251,32 +168,22 @@ impl Qwen4MoeRank {
         let mut pacer = LayerCancelPacer::new(cancel, pend.tokens_a as i32 + pend.tokens_b as i32);
         let mut flow_a = LayerFlow::default();
         let mut flow_b = LayerFlow::default();
-        let mut aborted = false;
-        for i in 0..num_layers {
-            if pacer.before_layer(i)? {
-                aborted = true;
-                break;
-            }
-            // B's layer `i` only needs A's attention of layer `i` (KV, GDN state, QSA rings), so it
-            // runs while A's reductions and MLP of the same layer are still in flight.
-            view_a.run_layer(&ctx_a, &mut flow_a, i, &mut || {
-                split.layer_done_a[i].record(stream)?;
-                split.stream_b.wait_event(&split.layer_done_a[i])?;
-                Ok(())
-            })?;
-            view_b.run_layer(&ctx_b, &mut flow_b, i, &mut || Ok(()))?;
-            pacer.after_layer(i, stream)?;
-        }
-        if !aborted {
+        let completed = split.sync.run_layers(
+            num_layers,
+            &mut pacer,
+            stream,
+            |i, after_attention| view_a.run_layer(&ctx_a, &mut flow_a, i, after_attention),
+            |i| view_b.run_layer(&ctx_b, &mut flow_b, i, &mut || Ok(())),
+        )?;
+        if completed {
             view_a.finish_layer_pass(&ctx_a, &flow_a)?;
             view_b.finish_layer_pass(&ctx_b, &flow_b)?;
         }
 
         // Join: the main stream continues only after B finished; B's rows become part of the main
         // scratch so LM head / MTP sync see the whole chunk exactly like a single pass.
-        split.b_done.record(stream_b)?;
-        ops_mem::stream_wait_event(stream, &split.b_done)?;
-        if aborted {
+        split.sync.join(stream)?;
+        if !completed {
             return Ok(false);
         }
         let hidden_row_bytes = (sh.hidden_size as usize) * 2;

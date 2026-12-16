@@ -93,7 +93,9 @@ impl ModelRunner for Qwen35DenseRank {
         )?;
         let gdn_pool = &self.shared.gdn_pool;
         self.step_io
-            .upload_step(input, |s| gdn_pool.translate_slot(s), stream)
+            .upload_step(input, |s| gdn_pool.translate_slot(s), stream)?;
+        self.prepare_prefill_split(input);
+        Ok(())
     }
 
     fn prepare_graph_capture(
@@ -190,18 +192,22 @@ impl ModelRunner for Qwen35DenseRank {
             max_kv_len,
             max_blocks_per_seq,
         } = dims;
-        let res = self.forward_target_layers_cancelable(
-            sess,
-            comm,
-            num_seqs,
-            num_tokens,
-            max_q_len,
-            max_kv_len,
-            max_blocks_per_seq,
-            DevicePtr::null(),
-            cancel,
-            stream,
-        );
+        let res = if self.split_armed() {
+            self.forward_split(sess, comm, cancel, stream)
+        } else {
+            self.forward_target_layers_cancelable(
+                sess,
+                comm,
+                num_seqs,
+                num_tokens,
+                max_q_len,
+                max_kv_len,
+                max_blocks_per_seq,
+                DevicePtr::null(),
+                cancel,
+                stream,
+            )
+        };
         self.lora.clear();
         self.vision.clear_pending();
         if !res? {

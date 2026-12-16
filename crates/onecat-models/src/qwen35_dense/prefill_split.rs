@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM 2.3.0 — Qwen3.5 / Qwen3.8 Dense micro-batch prefill overlap (model side).
+//
+// Half B runs on a `Qwen35PrefillLaneRunner` with its own session, stream and scratch; the model-
+// independent part (cutting the step, stream choreography, interleaved layer loop) lives in
+// `crate::prefill_split`. Here: the per-half metadata of this model and the join of B's rows into
+// the main scratch.
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use onecat_ops::mem as ops_mem;
+use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session};
+
+use crate::blocks::LayerCancelPacer;
+use crate::prefill_split::{SplitPlan, SplitSync, partner_capacity, plan_split};
+use crate::{PrefillLaneRunner, StepInput};
+
+use super::Qwen35DenseRank;
+use super::layers::LayerFlow;
+use super::prefill_lane::Qwen35PrefillLaneRunner;
+use super::types::Qwen35Shared;
+
+pub(super) struct PrefillSplit {
+    partner: Qwen35PrefillLaneRunner,
+    d_a_seq_lens: DeviceBuffer,
+    d_a_q_start: DeviceBuffer,
+    min_tokens: usize,
+    pending: Option<SplitPlan>,
+    // Declared after `partner`: it owns the session the partner was created from.
+    sync: SplitSync,
+}
+
+impl PrefillSplit {
+    pub(super) fn new(
+        sess: &Session,
+        shared: Arc<Qwen35Shared>,
+        max_step_tokens: usize,
+        min_tokens: usize,
+        stream: OnecatStream,
+    ) -> Result<Self> {
+        let sync = SplitSync::new(sess, shared.layers.len())?;
+        let partner = Qwen35PrefillLaneRunner::new(
+            shared,
+            sync.sess_b(),
+            partner_capacity(max_step_tokens),
+            sync.sess_b().compute_stream(),
+        )?;
+        Ok(Self {
+            partner,
+            d_a_seq_lens: sess.alloc_zeroed(16, stream)?,
+            d_a_q_start: sess.alloc_zeroed(16, stream)?,
+            min_tokens,
+            pending: None,
+            sync,
+        })
+    }
+}
+
+impl Qwen35DenseRank {
+    /// Called at the end of `prepare_step`: arms the micro-batch split for this step or clears it.
+    pub(super) fn prepare_prefill_split(&mut self, input: &StepInput) {
+        if let Some(split) = self.split.as_mut() {
+            split.pending = plan_split(input, split.min_tokens, split.partner.max_chunk_tokens());
+        }
+    }
+
+    /// True when `forward_prepared_cancelable` must run the armed split instead of one pass.
+    #[inline]
+    pub(super) fn split_armed(&self) -> bool {
+        self.split.as_ref().is_some_and(|s| s.pending.is_some())
+    }
+
+    /// Runs the armed split on the main stream (half A) and the partner stream (half B).
+    /// Returns `Ok(false)` when cooperatively aborted via `cancel`.
+    pub(super) fn forward_split(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        cancel: Option<crate::StepCancelContext<'_>>,
+        stream: OnecatStream,
+    ) -> Result<bool> {
+        let Some(mut split) = self.split.take() else {
+            anyhow::bail!("forward_split without prefill split state");
+        };
+        let result = self.forward_split_inner(&mut split, sess, comm, cancel, stream);
+        self.split = Some(split);
+        result
+    }
+
+    fn forward_split_inner(
+        &self,
+        split: &mut PrefillSplit,
+        sess: &Session,
+        comm: Option<&Comm>,
+        cancel: Option<crate::StepCancelContext<'_>>,
+        stream: OnecatStream,
+    ) -> Result<bool> {
+        let Some(pend) = split.pending.take() else {
+            anyhow::bail!("forward_split without armed split");
+        };
+        tracing::debug!(
+            tokens_a = pend.tokens_a,
+            tokens_b = pend.tokens_b,
+            "prefill micro-batch split"
+        );
+        let num_layers = self.shared.layers.len();
+        let stream_b = split.sync.stream_b();
+
+        // Half A: main scratch/step_io, per-half sequence metadata.
+        let mut ptrs_a = self.target_forward_ptrs(DevicePtr::null());
+        split
+            .d_a_seq_lens
+            .copy_from_host_slice(&[pend.seq_len_a], stream)?;
+        split
+            .d_a_q_start
+            .copy_from_host_slice(&[0i32, pend.tokens_a as i32], stream)?;
+        ptrs_a.seq_lens = DevicePtr::from_buf(&split.d_a_seq_lens);
+        ptrs_a.query_start_loc = DevicePtr::from_buf(&split.d_a_q_start);
+
+        // Half B: everything A's prepare queued on the main stream (slot zeroing, replays) first.
+        split.sync.fork(stream)?;
+        let ptrs_b = split.partner.prepare_chunk_inputs(&pend.step_b, stream_b)?;
+
+        let view_a = self.exec_view();
+        let view_b = split.partner.exec_view();
+        let ctx_a = view_a.begin_layer_pass(
+            sess,
+            comm,
+            1,
+            pend.tokens_a as i32,
+            pend.tokens_a as i32,
+            pend.seq_len_a,
+            pend.max_blocks_per_seq,
+            &ptrs_a,
+            false,
+            stream,
+        )?;
+        let ctx_b = view_b.begin_layer_pass(
+            split.sync.sess_b(),
+            comm,
+            1,
+            pend.tokens_b as i32,
+            pend.tokens_b as i32,
+            pend.total_max_kv_len,
+            pend.max_blocks_per_seq,
+            &ptrs_b,
+            false,
+            stream_b,
+        )?;
+
+        let mut pacer = LayerCancelPacer::new(cancel, pend.tokens_a as i32 + pend.tokens_b as i32);
+        let mut flow_a = LayerFlow::default();
+        let mut flow_b = LayerFlow::default();
+        let completed = split.sync.run_layers(
+            num_layers,
+            &mut pacer,
+            stream,
+            |i, after_attention| view_a.run_layer(&ctx_a, &mut flow_a, i, after_attention),
+            |i| view_b.run_layer(&ctx_b, &mut flow_b, i, &mut || Ok(())),
+        )?;
+
+        // Join: the main stream continues only after B finished; B's rows become part of the main
+        // scratch so LM head / MTP see the whole chunk exactly like a single pass.
+        split.sync.join(stream)?;
+        if !completed {
+            return Ok(false);
+        }
+        let row_bytes = (self.shared.hidden_size as usize) * 2;
+        ops_mem::memcpy_d2d_async(
+            DeviceMutPtr::from_buf_offset(&self.scratch.d_hidden, pend.tokens_a * row_bytes),
+            DevicePtr::from_buf(&split.partner.scratch().d_hidden),
+            pend.tokens_b * row_bytes,
+            stream,
+        )?;
+        Ok(true)
+    }
+}
