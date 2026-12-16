@@ -445,6 +445,28 @@ pub(crate) fn resolve_spec(
                 )
             }
         }
+        ModelFamily::Glm5Next => {
+            if drafter.has_dflash2 {
+                let mode = spec_mode_label(config, model_cfg, k);
+                (
+                    AccelDecision::active(
+                        SpecAccelPolicy::DFlash2Parallel,
+                        format!(
+                            "DFlash2-{k} ({mode}) parallel block draft + {n_layers}L target verify"
+                        ),
+                    ),
+                    k,
+                )
+            } else {
+                (
+                    AccelDecision::fallback(
+                        SpecAccelPolicy::None,
+                        "no DFlash2 drafter weights present in model/pack",
+                    ),
+                    0,
+                )
+            }
+        }
         ModelFamily::DeepseekV41 => {
             if drafter.has_dspark {
                 let dk = k.min(5);

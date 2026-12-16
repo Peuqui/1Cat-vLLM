@@ -86,6 +86,19 @@ impl ModelFamily {
                 uses_deepseek_prompt_format: true,
                 bos_prefix: None,
             },
+            Self::Glm5Next => ModelCapabilities {
+                supports_dynamic_k: true,
+                supports_decode_lookahead: false,
+                uses_physical_kv_positions: false,
+                // NoPE MLA and KDA: positions never enter the attention, no rope deltas exist.
+                supports_decode_graph_with_rope_deltas: false,
+                supports_pipeline_parallel: true,
+                // KDA recurrent state and the indexer's pooled keys are not GDN snapshots.
+                has_non_gdn_recurrent_prefix_state: true,
+                extra_eos_token_ids: &[],
+                uses_deepseek_prompt_format: false,
+                bos_prefix: None,
+            },
             Self::Inkling2 => ModelCapabilities {
                 supports_dynamic_k: true,
                 supports_decode_lookahead: true,

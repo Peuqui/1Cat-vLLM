@@ -17,6 +17,8 @@ pub enum ModelFamily {
     DeepseekV41,
     Inkling2,
     Gemma4,
+    /// GLM-5.3-Flash: Kimi Delta Attention + sparse MLA (NoPE) hybrid with mHC and MoE.
+    Glm5Next,
 }
 
 impl ModelFamily {
@@ -27,6 +29,7 @@ impl ModelFamily {
             Self::DeepseekV41 => "deepseek_v41",
             Self::Inkling2 => "inkling2",
             Self::Gemma4 => "gemma4",
+            Self::Glm5Next => "glm5_next",
         }
     }
 }
@@ -38,6 +41,8 @@ pub enum LayerKind {
     FullAttention,
     QsaAttention,
     MlaAttention,
+    /// Kimi Delta Attention (`linear_attention` of GLM-5.3): gated delta rule with a per-channel gate.
+    KdaAttention,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,11 +244,16 @@ impl ModelConfig {
                 });
         let num_attention_heads = get_usize(text, "num_attention_heads", 24);
         let num_key_value_heads = get_usize(text, "num_key_value_heads", 4);
-        let head_dim = get_usize(
-            text,
-            "head_dim",
-            hidden_size.checked_div(num_attention_heads).unwrap_or(256),
-        );
+        let head_dim = if family == ModelFamily::Glm5Next {
+            // MLA: `head_dim` is 0 in the checkpoint; the per-head query/key width is `qk_head_dim`.
+            get_usize(text, "qk_head_dim", 0)
+        } else {
+            get_usize(
+                text,
+                "head_dim",
+                hidden_size.checked_div(num_attention_heads).unwrap_or(256),
+            )
+        };
         let rms_norm_eps = get_f64(text, "rms_norm_eps", 1e-6) as f32;
         let max_position_embeddings = get_usize(text, "max_position_embeddings", 262144);
         let tie_word_embeddings = text
@@ -271,8 +281,13 @@ impl ModelConfig {
                 1.0
             });
 
-        let rotary_dim = ((head_dim as f64) * partial_rotary_factor).round() as usize;
-        let rotary_dim = rotary_dim.clamp(2, head_dim) & !1;
+        let rotary_dim = if family == ModelFamily::Glm5Next {
+            // NoPE: positions never enter the attention (`qk_rope_head_dim` 0).
+            get_usize(text, "qk_rope_head_dim", 0)
+        } else {
+            let rotary_dim = ((head_dim as f64) * partial_rotary_factor).round() as usize;
+            rotary_dim.clamp(2, head_dim) & !1
+        };
 
         let yarn_factor = rope_params
             .and_then(|rp| rp.get("factor"))
@@ -433,7 +448,7 @@ impl ModelConfig {
     pub fn num_full_attention_layers(&self) -> usize {
         self.layer_types
             .iter()
-            .filter(|&&k| k != LayerKind::LinearAttention)
+            .filter(|&&k| !matches!(k, LayerKind::LinearAttention | LayerKind::KdaAttention))
             .count()
     }
 
@@ -445,6 +460,13 @@ impl ModelConfig {
         self.layer_types
             .iter()
             .filter(|&&k| k == LayerKind::LinearAttention)
+            .count()
+    }
+
+    pub fn num_kda_layers(&self) -> usize {
+        self.layer_types
+            .iter()
+            .filter(|&&k| k == LayerKind::KdaAttention)
             .count()
     }
 
@@ -469,7 +491,9 @@ fn default_dcp_enabled() -> bool {
 fn detect_family(arch: &str, model_type: &str, num_experts: usize) -> ModelFamily {
     let a = arch.to_ascii_lowercase();
     let m = model_type.to_ascii_lowercase();
-    if a.contains("gemma4") || m.contains("gemma4") {
+    if a.contains("glm5") || m.contains("glm5") {
+        ModelFamily::Glm5Next
+    } else if a.contains("gemma4") || m.contains("gemma4") {
         ModelFamily::Gemma4
     } else if a.contains("qwen4")
         || m.contains("qwen4")
@@ -615,10 +639,11 @@ fn parse_layer_types(
         for item in arr {
             let s = item.as_str().unwrap_or("full_attention");
             let kind = match s {
+                "linear_attention" if family == ModelFamily::Glm5Next => LayerKind::KdaAttention,
                 "linear_attention" | "gdn" => LayerKind::LinearAttention,
                 "full_attention" | "attention" | "sliding_attention" => LayerKind::FullAttention,
                 "qsa" | "qsa_attention" | "sparse_attention" => LayerKind::QsaAttention,
-                "mla" | "mla_attention" => LayerKind::MlaAttention,
+                "mla" | "mla_attention" | "deepseek_sparse_attention" => LayerKind::MlaAttention,
                 other => bail!("unknown layer_type '{other}' in config.json"),
             };
             out.push(kind);
@@ -647,6 +672,9 @@ fn parse_layer_types(
             }
             ModelFamily::DeepseekV41 => LayerKind::MlaAttention,
             ModelFamily::Inkling2 | ModelFamily::Gemma4 => LayerKind::FullAttention,
+            ModelFamily::Glm5Next => {
+                bail!("Glm5Next config.json without layer_types (KDA / sparse MLA pattern unknown)")
+            }
         };
         out.push(kind);
     }

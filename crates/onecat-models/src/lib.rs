@@ -680,5 +680,6 @@ pub fn build_model_runner(
             let runner = Gemma4Rank::new(sess, arena, model_cfg, plan, rank)?;
             Ok(Box::new(runner))
         }
+        ModelFamily::Glm5Next => bail!("Glm5Next has no rank runner yet (port in progress)"),
     }
 }

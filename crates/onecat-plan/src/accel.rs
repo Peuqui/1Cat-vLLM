@@ -614,7 +614,7 @@ fn resolve_lm_head(
                 AccelDecision::fallback(LmHeadAccelPolicy::Fp16Sharded, "replicated FP16 LM head")
             }
         }
-        ModelFamily::DeepseekV41 => {
+        ModelFamily::DeepseekV41 | ModelFamily::Glm5Next => {
             if ctx.vocab_sharded {
                 AccelDecision::active(
                     LmHeadAccelPolicy::Fp16Sharded,
