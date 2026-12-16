@@ -3,6 +3,9 @@
 // SILICON HYGIENE: Zero local-memory spill (lmem == 0), <= 64 regs, 100% AOT sm_70.
 #include "comm/nvlink_comm_common.cuh"
 
+#include <cstdlib>
+#include <cstring>
+
 namespace onecat::comm {
 
 namespace {
@@ -971,8 +974,33 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     group->device_ids[r] = dev_ids[r];
   }
 
+  // PROBE (lokal, nicht für Upstream): Treiber meldet P2P auch dort, wo Peer-Zugriffe
+  // hängen (PCIe-V100). Mit ONECAT_PROBE_FORCE_NO_P2P=1 wird der Peer-Weg ausgelassen
+  // und all_p2p = false erzwungen, damit die Rückfallwege (Host-Barriere, Staging) laufen.
+  const char* probe_no_p2p = std::getenv("ONECAT_PROBE_FORCE_NO_P2P");
+  const bool force_no_p2p = probe_no_p2p != nullptr && probe_no_p2p[0] == '1';
+  // PROBE: ONECAT_PROBE_HOST_MESH=1 legt alle von Peers beschriebenen Puffer in gepinnten Host-Speicher
+  // (cudaHostAlloc, Portable+Mapped, UVA): die P2P-Kerne laufen unverändert, ohne Peer-Zugriff,
+  // und bleiben graph-aufnehmbar.
+  const char* probe_host_mesh = std::getenv("ONECAT_PROBE_HOST_MESH");
+  const bool host_mesh = probe_host_mesh != nullptr && probe_host_mesh[0] == '1';
+  group->host_mesh = host_mesh;
+  const char* probe_full_grid = std::getenv("ONECAT_PROBE_LL_FULL_GRID");
+  group->ll_full_grid = probe_full_grid != nullptr && probe_full_grid[0] == '1';
+  auto alloc_shared = [&](void** ptr, size_t bytes) -> cudaError_t {
+    return host_mesh ? cudaHostAlloc(ptr, bytes, cudaHostAllocPortable | cudaHostAllocMapped)
+                     : cudaMalloc(ptr, bytes);
+  };
+  auto fill_shared = [&](void* ptr, int value, size_t bytes) -> cudaError_t {
+    if (host_mesh) {
+      std::memset(ptr, value, bytes);
+      return cudaSuccess;
+    }
+    return cudaMemset(ptr, value, bytes);
+  };
+
   // Enable Full-Mesh NVLink P2P access for every (i, j) pair.
-  bool all_p2p = true;
+  bool all_p2p = !force_no_p2p || host_mesh;
   for (int32_t i = 0; i < world_size; ++i) {
     onecat::detail::ScopedDevice sd(dev_ids[i]);
     ONECAT_CUDA_CHECK(sd.err);
@@ -983,6 +1011,9 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
       int can_access = 0;
       ONECAT_CUDA_CHECK(
           cudaDeviceCanAccessPeer(&can_access, dev_ids[i], dev_ids[j]));
+      if (force_no_p2p || host_mesh) {
+        continue;
+      }
       if (can_access != 0) {
         cudaError_t perr = cudaDeviceEnablePeerAccess(dev_ids[j], 0);
         if (perr == cudaErrorPeerAccessAlreadyEnabled) {
@@ -1013,34 +1044,34 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
 
     for (int s = 0; s < 2; ++s) {
       ONECAT_CUDA_CHECK(
-          cudaMalloc(&group->stage_in[s][r], onecat::comm::kStageSlotBytes));
+          alloc_shared(reinterpret_cast<void**>(&group->stage_in[s][r]), onecat::comm::kStageSlotBytes));
       ONECAT_CUDA_CHECK(
-          cudaMalloc(&group->stage_out[s][r], onecat::comm::kStageSlotBytes));
+          alloc_shared(reinterpret_cast<void**>(&group->stage_out[s][r]), onecat::comm::kStageSlotBytes));
       ONECAT_CUDA_CHECK(
-          cudaMalloc(&group->pair_buf[s][r], onecat::comm::kPairSlotBytes));
+          alloc_shared(reinterpret_cast<void**>(&group->pair_buf[s][r]), onecat::comm::kPairSlotBytes));
       ONECAT_CUDA_CHECK(
-          cudaMemset(group->pair_buf[s][r], 0, onecat::comm::kPairSlotBytes));
+          fill_shared(group->pair_buf[s][r], 0, onecat::comm::kPairSlotBytes));
       if (world_size == 2 || world_size == 4) {
-        ONECAT_CUDA_CHECK(cudaMalloc(&group->push_buf[s][r], push_slot_bytes));
+        ONECAT_CUDA_CHECK(alloc_shared(reinterpret_cast<void**>(&group->push_buf[s][r]), push_slot_bytes));
         // Pre-fill sentinel 0x7F7F across every 16-bit half slot.
         ONECAT_CUDA_CHECK(
-            cudaMemset(group->push_buf[s][r], 0x7F, push_slot_bytes));
+            fill_shared(group->push_buf[s][r], 0x7F, push_slot_bytes));
         ONECAT_CUDA_CHECK(
-            cudaMalloc(&group->ll_ar_buf[s][r], ll_ar_slot_bytes));
+            alloc_shared(reinterpret_cast<void**>(&group->ll_ar_buf[s][r]), ll_ar_slot_bytes));
         // Pre-fill all-ones sentinel (NaN in both FP16 0xFFFF and FP32 0xFFFFFFFF).
         ONECAT_CUDA_CHECK(
-            cudaMemset(group->ll_ar_buf[s][r], 0xFF, ll_ar_slot_bytes));
+            fill_shared(group->ll_ar_buf[s][r], 0xFF, ll_ar_slot_bytes));
       }
-      ONECAT_CUDA_CHECK(cudaMalloc(&group->ready_flags[s][r], flag_bytes));
-      ONECAT_CUDA_CHECK(cudaMemset(group->ready_flags[s][r], 0, flag_bytes));
-      ONECAT_CUDA_CHECK(cudaMalloc(&group->gather_flags[s][r], flag_bytes));
-      ONECAT_CUDA_CHECK(cudaMemset(group->gather_flags[s][r], 0, flag_bytes));
+      ONECAT_CUDA_CHECK(alloc_shared(reinterpret_cast<void**>(&group->ready_flags[s][r]), flag_bytes));
+      ONECAT_CUDA_CHECK(fill_shared(group->ready_flags[s][r], 0, flag_bytes));
+      ONECAT_CUDA_CHECK(alloc_shared(reinterpret_cast<void**>(&group->gather_flags[s][r]), flag_bytes));
+      ONECAT_CUDA_CHECK(fill_shared(group->gather_flags[s][r], 0, flag_bytes));
       const size_t pair_flag_bytes =
           static_cast<size_t>(onecat::comm::kMaxBarrierBlocks) *
           sizeof(uint32_t);
-      ONECAT_CUDA_CHECK(cudaMalloc(&group->pair_flags[s][r], pair_flag_bytes));
+      ONECAT_CUDA_CHECK(alloc_shared(reinterpret_cast<void**>(&group->pair_flags[s][r]), pair_flag_bytes));
       ONECAT_CUDA_CHECK(
-          cudaMemset(group->pair_flags[s][r], 0, pair_flag_bytes));
+          fill_shared(group->pair_flags[s][r], 0, pair_flag_bytes));
 
       ONECAT_CUDA_CHECK(cudaEventCreateWithFlags(&group->bcast_ready_ev[s][r],
                                                  cudaEventDisableTiming));
@@ -1079,8 +1110,8 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
           cudaMemset(group->ll_ar_counter[r], 0, ll_ar_cnt_bytes));
       const size_t top1x_bytes =
           4u * static_cast<size_t>(onecat::comm::kTop1xMaxRows) * sizeof(uint4);
-      ONECAT_CUDA_CHECK(cudaMalloc(&group->top1x_buf[r], top1x_bytes));
-      ONECAT_CUDA_CHECK(cudaMemset(group->top1x_buf[r], 0, top1x_bytes));
+      ONECAT_CUDA_CHECK(alloc_shared(reinterpret_cast<void**>(&group->top1x_buf[r]), top1x_bytes));
+      ONECAT_CUDA_CHECK(fill_shared(group->top1x_buf[r], 0, top1x_bytes));
       ONECAT_CUDA_CHECK(cudaMalloc(&group->top1x_seq[r], sizeof(uint32_t)));
       ONECAT_CUDA_CHECK(cudaMemset(group->top1x_seq[r], 0, sizeof(uint32_t)));
     }

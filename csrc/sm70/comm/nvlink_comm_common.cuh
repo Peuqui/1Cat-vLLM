@@ -121,6 +121,10 @@ struct PairMailbox {
 struct P2PGroup {
   int32_t world_size = 0;
   bool all_p2p = false;
+  // PROBE: Peer-sichtbare Puffer liegen in gepinntem Host-Speicher (kein Peer-Zugriff nötig).
+  bool host_mesh = false;
+  // PROBE: erzwingt im Host-Mesh das volle 80-Block-Gitter (Vergleich mit dem Handschlag aller Blöcke).
+  bool ll_full_grid = false;
   int32_t device_ids[kMaxP2PRanks] = {};
 
   // Per-rank on-device NVLink P2P buffers & synchronization flags.
@@ -183,18 +187,22 @@ struct P2PGroup {
   // Point-to-point Send/Recv mailboxes.
   PairMailbox mailboxes[kMaxP2PRanks][kMaxP2PRanks];
 
+  void free_shared(void* ptr) const {
+    (void)(host_mesh ? cudaFreeHost(ptr) : cudaFree(ptr));
+  }
+
   ~P2PGroup() {
     for (int32_t r = 0; r < world_size; ++r) {
       detail::ScopedDevice sd(device_ids[r]);
       for (int s = 0; s < 2; ++s) {
-        if (stage_in[s][r]) (void)cudaFree(stage_in[s][r]);
-        if (stage_out[s][r]) (void)cudaFree(stage_out[s][r]);
-        if (push_buf[s][r]) (void)cudaFree(push_buf[s][r]);
-        if (pair_buf[s][r]) (void)cudaFree(pair_buf[s][r]);
-        if (ll_ar_buf[s][r]) (void)cudaFree(ll_ar_buf[s][r]);
-        if (ready_flags[s][r]) (void)cudaFree(ready_flags[s][r]);
-        if (gather_flags[s][r]) (void)cudaFree(gather_flags[s][r]);
-        if (pair_flags[s][r]) (void)cudaFree(pair_flags[s][r]);
+        if (stage_in[s][r]) free_shared(stage_in[s][r]);
+        if (stage_out[s][r]) free_shared(stage_out[s][r]);
+        if (push_buf[s][r]) free_shared(push_buf[s][r]);
+        if (pair_buf[s][r]) free_shared(pair_buf[s][r]);
+        if (ll_ar_buf[s][r]) free_shared(ll_ar_buf[s][r]);
+        if (ready_flags[s][r]) free_shared(ready_flags[s][r]);
+        if (gather_flags[s][r]) free_shared(gather_flags[s][r]);
+        if (pair_flags[s][r]) free_shared(pair_flags[s][r]);
         if (bcast_ready_ev[s][r]) (void)cudaEventDestroy(bcast_ready_ev[s][r]);
         if (bcast_done_ev[s][r]) (void)cudaEventDestroy(bcast_done_ev[s][r]);
         if (gather_ready_ev[s][r])
@@ -212,7 +220,7 @@ struct P2PGroup {
       if (pair_gen[r]) (void)cudaFree(pair_gen[r]);
       if (pair_done_counter[r]) (void)cudaFree(pair_done_counter[r]);
       if (ll_ar_counter[r]) (void)cudaFree(ll_ar_counter[r]);
-      if (top1x_buf[r]) (void)cudaFree(top1x_buf[r]);
+      if (top1x_buf[r]) free_shared(top1x_buf[r]);
       if (top1x_seq[r]) (void)cudaFree(top1x_seq[r]);
       if (dev_tables[r]) (void)cudaFree(dev_tables[r]);
       if (fallback_stage[r]) (void)cudaFree(fallback_stage[r]);
