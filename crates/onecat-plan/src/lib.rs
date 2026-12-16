@@ -20,7 +20,7 @@ pub use backend::{
     ArchBackend, BackendCapabilities, resolve_backend_library, resolve_backend_library_with_env,
 };
 pub use capabilities::ModelCapabilities;
-pub use config::{EngineConfig, KvCodecKind};
+pub use config::{DEFAULT_PREFILL_OVERLAP_MIN_TOKENS, EngineConfig, KvCodecKind};
 pub use lane::{PrefillLanePlan, PrefillLaneTier};
 pub use model_config::{LayerKind, ModelConfig, ModelFamily, QuantScheme};
 pub use plan::{

@@ -172,6 +172,7 @@ async fn main() -> Result<()> {
             min_sm_clock,
             mtp_steps,
             hicache_gb,
+            prefill_overlap_min_tokens,
             no_spec_dynamic,
             no_strict,
             json,
@@ -205,6 +206,7 @@ async fn main() -> Result<()> {
                 strict_plan: !no_strict,
                 min_sm_clock_mhz: min_sm_clock.unwrap_or(0),
                 hicache_cpu_gb: hicache_gb.max(0.0),
+                prefill_overlap_min_tokens,
                 spec_dynamic: !no_spec_dynamic,
                 ..defaults
             };
@@ -240,6 +242,7 @@ async fn main() -> Result<()> {
             prompt,
             mtp_steps,
             hicache_gb,
+            prefill_overlap_min_tokens,
             no_spec_dynamic,
             no_cudagraph,
             no_repack_qpn2,
@@ -290,6 +293,7 @@ async fn main() -> Result<()> {
                     enable_cudagraph: !no_cudagraph,
                     repack_qpn2_on_load: !no_repack_qpn2,
                     hicache_cpu_gb: hicache_gb.max(0.0),
+                    prefill_overlap_min_tokens,
                     spec_dynamic: !no_spec_dynamic,
                     ..defaults.clone()
                 };
@@ -326,6 +330,7 @@ async fn main() -> Result<()> {
                 enable_cudagraph: !no_cudagraph,
                 repack_qpn2_on_load: !no_repack_qpn2,
                 hicache_cpu_gb: hicache_gb.max(0.0),
+                prefill_overlap_min_tokens,
                 spec_dynamic: !no_spec_dynamic,
                 ..defaults
             };
@@ -381,6 +386,7 @@ async fn main() -> Result<()> {
             default_greedy,
             mtp_steps,
             hicache_gb,
+            prefill_overlap_min_tokens,
             no_spec_dynamic,
             no_cudagraph,
             no_repack_qpn2,
@@ -435,6 +441,7 @@ async fn main() -> Result<()> {
                     min_sm_clock_mhz: min_sm_clock.unwrap_or(0),
                     repack_qpn2_on_load: !no_repack_qpn2,
                     hicache_cpu_gb: hicache_gb.max(0.0),
+                    prefill_overlap_min_tokens,
                     spec_dynamic: !no_spec_dynamic,
                     ..defaults.clone()
                 };
@@ -475,6 +482,7 @@ async fn main() -> Result<()> {
                 port,
                 repack_qpn2_on_load: !no_repack_qpn2,
                 hicache_cpu_gb: hicache_gb.max(0.0),
+                prefill_overlap_min_tokens,
                 spec_dynamic: !no_spec_dynamic,
                 ..defaults
             };

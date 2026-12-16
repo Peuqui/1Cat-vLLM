@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use onecat_plan::DEFAULT_PREFILL_OVERLAP_MIN_TOKENS;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -101,6 +102,9 @@ pub(crate) enum Commands {
         /// L2 pinned CPU RAM HiCache capacity in GiB (0 disables L2 offload).
         #[arg(long, default_value_t = 0.0)]
         hicache_gb: f32,
+        /// Minimum prefill chunk length (tokens) that runs as two overlapped micro-batches (0 disables).
+        #[arg(long, default_value_t = DEFAULT_PREFILL_OVERLAP_MIN_TOKENS)]
+        prefill_overlap_min_tokens: usize,
         /// Disable adaptive dynamic speculative width (force fixed-K draft steps).
         #[arg(long)]
         no_spec_dynamic: bool,
@@ -270,6 +274,9 @@ pub(crate) enum Commands {
         /// L2 pinned CPU RAM HiCache capacity in GiB (0 disables L2 offload).
         #[arg(long, default_value_t = 0.0)]
         hicache_gb: f32,
+        /// Minimum prefill chunk length (tokens) that runs as two overlapped micro-batches (0 disables).
+        #[arg(long, default_value_t = DEFAULT_PREFILL_OVERLAP_MIN_TOKENS)]
+        prefill_overlap_min_tokens: usize,
         /// Disable adaptive dynamic speculative width (force fixed-K for regression benchmarks).
         #[arg(long)]
         no_spec_dynamic: bool,
@@ -354,6 +361,9 @@ pub(crate) enum Commands {
         /// L2 pinned CPU RAM HiCache capacity in GiB (0 disables L2 offload).
         #[arg(long, default_value_t = 0.0)]
         hicache_gb: f32,
+        /// Minimum prefill chunk length (tokens) that runs as two overlapped micro-batches (0 disables).
+        #[arg(long, default_value_t = DEFAULT_PREFILL_OVERLAP_MIN_TOKENS)]
+        prefill_overlap_min_tokens: usize,
         /// Disable adaptive dynamic speculative width (default: enabled for serve).
         #[arg(long)]
         no_spec_dynamic: bool,

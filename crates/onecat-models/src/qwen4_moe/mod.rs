@@ -105,7 +105,7 @@ pub struct Qwen4MoeRank {
     pub(super) h_pad_seq_lens_cb: Vec<i32>,
     pub(super) h_pad_gdn_state_slots: Vec<i32>,
 
-    /// PROBE: micro-batch prefill overlap (`ONECAT_PROBE_PREFILL_SPLIT=<min tokens>`).
+    /// Micro-batch prefill overlap (`EngineConfig::prefill_overlap_min_tokens`).
     split: Option<prefill_split::PrefillSplit>,
 }
 
@@ -173,7 +173,7 @@ impl Qwen4MoeRank {
     ) -> Result<Self> {
         let tp_size = plan.tp_size;
         let split_min_tokens = if tp_size > 1 {
-            prefill_split::min_tokens_from_env()
+            plan.prefill_overlap_min_tokens
         } else {
             0
         };

@@ -446,6 +446,7 @@ fn acceleration_paths(state: &ServeState, steps: usize) -> (Vec<&'static str>, V
                 "enabled": plan.enable_prefix_cache,
                 "hicache_gb": plan.hicache_cpu_gb,
             },
+            "prefill_overlap_min_tokens": plan.prefill_overlap_min_tokens,
             "speculative": spec_path,
             "lm_head": {
                 "enabled": plan.accel.lm_head.active,

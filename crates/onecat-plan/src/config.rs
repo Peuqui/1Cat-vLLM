@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — Strongly-typed EngineConfig (strictly <= 25 fields, zero env-var zoo).
+// 1Cat-vLLM 2.0.0 — Strongly-typed EngineConfig (zero env-var zoo).
 
 use std::path::PathBuf;
 
@@ -67,7 +67,7 @@ fn default_true() -> bool {
     true
 }
 
-/// Strongly-typed 1Cat 2.0 Engine Configuration (25 fields; strictly <= 25).
+/// Strongly-typed 1Cat 2.0 Engine Configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineConfig {
     pub model_path: PathBuf,
@@ -101,6 +101,16 @@ pub struct EngineConfig {
     /// `false` forces fixed `mtp_steps` for historical regression benchmarks).
     #[serde(default = "default_true")]
     pub spec_dynamic: bool,
+    /// Minimum prefill chunk length (tokens) that is split into two micro-batches whose layers run
+    /// interleaved, so one half's tensor-parallel reduction overlaps the other half's compute (`0` disables).
+    #[serde(default = "default_prefill_overlap_min_tokens")]
+    pub prefill_overlap_min_tokens: usize,
+}
+
+pub const DEFAULT_PREFILL_OVERLAP_MIN_TOKENS: usize = 2048;
+
+fn default_prefill_overlap_min_tokens() -> usize {
+    DEFAULT_PREFILL_OVERLAP_MIN_TOKENS
 }
 
 impl Default for EngineConfig {
@@ -131,6 +141,7 @@ impl Default for EngineConfig {
             mtp_steps: 4,
             hicache_cpu_gb: 0.0,
             spec_dynamic: true,
+            prefill_overlap_min_tokens: DEFAULT_PREFILL_OVERLAP_MIN_TOKENS,
         }
     }
 }
@@ -220,6 +231,7 @@ mod tests {
         assert_eq!(cfg.prefill_chunk, 4096);
         assert!(cfg.enable_prefix_cache);
         assert_eq!(cfg.hicache_cpu_gb, 0.0);
+        assert_eq!(cfg.prefill_overlap_min_tokens, DEFAULT_PREFILL_OVERLAP_MIN_TOKENS);
         assert!(cfg.spec_dynamic);
         assert_eq!(cfg.world_size(), 4);
         assert_eq!(cfg.resolved_devices(), vec![0, 1, 2, 3]);

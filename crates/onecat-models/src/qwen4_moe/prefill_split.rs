@@ -27,14 +27,6 @@ use std::sync::Arc;
 /// Rows of the first half are rounded down to this multiple (GDN chunk and cblock alignment).
 const SPLIT_ROW_ALIGN: usize = 64;
 
-/// Minimum chunk length (tokens) from `ONECAT_PROBE_PREFILL_SPLIT`; `0` = disabled.
-pub(super) fn min_tokens_from_env() -> usize {
-    std::env::var("ONECAT_PROBE_PREFILL_SPLIT")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0)
-}
-
 /// Host-side description of the split chunk prepared by `prepare_step`, consumed by the forward.
 struct PendingSplit {
     step_b: StepInput,
