@@ -295,6 +295,7 @@ int main() {
       {200, 8, 4, 384, 128, 7},   // three hidden slices, top-4
       {517, 16, 8, 256, 512, 16}, // Qwen4-like top-8, inter 512
       {300, 8, 2, 256, 96, 8},    // inter not a multiple of 128 (partial block)
+      {2125, 256, 8, 2048, 512, 256},  // Qwen4 prefill chunk (~66 slots/expert)
   };
   uint32_t seed = 4242;
   for (const Case& c : cases) run_case(sess, stream, c, seed++);

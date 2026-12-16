@@ -25,13 +25,26 @@ using onecat::sm70::skinny_moe_detail::fp8x8_to_half2x4_scaled;
 
 constexpr int kRows = 64;          // tokens per tile
 constexpr int kStageK = 32;        // K per pipeline stage
-constexpr int kPad = kStageK + 8;  // smem row stride in halves (16 B aligned, conflict-free ldmatrix)
+constexpr int kChunkHalves = 8;    // one 16-byte smem chunk
 constexpr int kThreads = 256;
 constexpr int kBTiles = 4;         // 32-column weight tiles per CTA
 
+// Staged tiles keep a dense 64-byte row (four 16-byte chunks per row, no
+// padding). Chunk c of row r is stored at position c ^ swizzle(r), which makes
+// both access patterns conflict-free:
+//   * ldmatrix: the 8 rows of one 8x8 matrix are consecutive,
+//   * weight stores: 8 lanes write rows {0..3, 8..11} (+ a multiple of 4)
+//     of the pre-pack column map.
+__device__ __forceinline__ int swizzle(int row) {
+  return ((row >> 1) & 3) ^ (((row >> 3) & 1) << 1);
+}
+__device__ __forceinline__ int chunk_offset(int row, int chunk) {
+  return (chunk ^ swizzle(row)) * kChunkHalves;
+}
+
 struct StageSmem {
-  half a[2][kRows][kPad];            // 10,240 B
-  half b[2][kBTiles * 32][kPad];     // 20,480 B
+  half a[2][kRows][kStageK];         // 8,192 B
+  half b[2][kBTiles * 32][kStageK];  // 16,384 B
 };
 
 // Column of the 32-column weight tile that `lane` holds in the QPN8 pre-pack.
@@ -42,36 +55,38 @@ __device__ __forceinline__ int prepack_column(int lane) {
 // Dequantizes this lane's 16 weights (k = 0..15 of one 16-wide group) and
 // stores them as row (tile * 32 + column), halves [group * 16, group * 16 + 16).
 __device__ __forceinline__ void store_weight_group(
-    half (&b)[kBTiles * 32][kPad], int tile, int group, int lane, uint4 q,
+    half (&b)[kBTiles * 32][kStageK], int tile, int group, int lane, uint4 q,
     half scale) {
   const half2 sc2 = __halves2half2(scale, scale);
   half2 d0[4], d1[4];
   fp8x8_to_half2x4_scaled(make_uint2(q.x, q.y), sc2, d0);
   fp8x8_to_half2x4_scaled(make_uint2(q.z, q.w), sc2, d1);
-  half* dst = &b[tile * 32 + prepack_column(lane)][group * 16];
-  *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(d0);
-  *reinterpret_cast<uint4*>(dst + 8) = *reinterpret_cast<const uint4*>(d1);
+  const int row = tile * 32 + prepack_column(lane);
+  *reinterpret_cast<uint4*>(&b[row][chunk_offset(row, group * 2)]) =
+      *reinterpret_cast<const uint4*>(d0);
+  *reinterpret_cast<uint4*>(&b[row][chunk_offset(row, group * 2 + 1)]) =
+      *reinterpret_cast<const uint4*>(d1);
 }
 
 // One K stage: acc0/acc1 += A[16 rows of this warp][32] * B^T for the warp's
 // two 32-column weight tiles (smem tiles 2 * wn and 2 * wn + 1).
-__device__ __forceinline__ void mma_stage(const half (&a)[kRows][kPad],
-                                          const half (&b)[kBTiles * 32][kPad],
+__device__ __forceinline__ void mma_stage(const half (&a)[kRows][kStageK],
+                                          const half (&b)[kBTiles * 32][kStageK],
                                           int m_off, int wn, int lane,
                                           float (&acc0)[4][4],
                                           float (&acc1)[4][4]) {
   uint32_t fa[2][4];
   const int a_row = m_off + (lane & 7) + ((lane >> 3) & 1) * 8;
-  const int a_col = (lane >> 4) * 8;
-  ldmatrix_x4(fa[0], &a[a_row][a_col]);
-  ldmatrix_x4(fa[1], &a[a_row][16 + a_col]);
+  const int a_chunk = lane >> 4;
+  ldmatrix_x4(fa[0], &a[a_row][chunk_offset(a_row, a_chunk)]);
+  ldmatrix_x4(fa[1], &a[a_row][chunk_offset(a_row, 2 + a_chunk)]);
 #pragma unroll
   for (int ct = 0; ct < 2; ++ct) {
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
       uint32_t fb[4];
-      ldmatrix_x4(fb, &b[(wn * 2 + ct) * 32 + nt * 8 + (lane & 7)]
-                         [(lane >> 3) * 8]);
+      const int b_row = (wn * 2 + ct) * 32 + nt * 8 + (lane & 7);
+      ldmatrix_x4(fb, &b[b_row][chunk_offset(b_row, lane >> 3)]);
       float(&acc)[4] = ct == 0 ? acc0[nt] : acc1[nt];
       mma_m16n8k8_f16_f32(acc, fa[0][0], fa[0][1], fb[0]);
       mma_m16n8k8_f16_f32(acc, fa[0][2], fa[0][3], fb[1]);
@@ -96,7 +111,7 @@ struct WeightStager {
     q = __ldg(codes + static_cast<size_t>(ks * 2 + group) * 32);
     if ((ks & 3) == 0) scale = __ldg(scale_row + (ks >> 2));
   }
-  __device__ __forceinline__ void store(half (&b)[kBTiles * 32][kPad],
+  __device__ __forceinline__ void store(half (&b)[kBTiles * 32][kStageK],
                                         int lane) const {
     if (valid) store_weight_group(b, tile, group, lane, q, scale);
   }
@@ -168,7 +183,7 @@ __global__ __launch_bounds__(kThreads, 2) void moe_fp8_prefill_w13_swiglu_kernel
   __shared__ __align__(16) W13Smem smem;
 
   const int a_r = tid >> 2;
-  const int a_c = (tid & 3) * 8;
+  const int a_c = (tid & 3) * kChunkHalves;
   const half* a_ptr =
       (a_r < rows) ? (x + static_cast<size_t>(sorted_tok[m_start + a_r]) * K + a_c)
                    : nullptr;
@@ -185,7 +200,8 @@ __global__ __launch_bounds__(kThreads, 2) void moe_fp8_prefill_w13_swiglu_kernel
   uint4 a_reg = a_ptr ? __ldg(reinterpret_cast<const uint4*>(a_ptr))
                       : make_uint4(0, 0, 0, 0);
   stage.load(0);
-  *reinterpret_cast<uint4*>(&smem.stage.a[0][a_r][a_c]) = a_reg;
+  *reinterpret_cast<uint4*>(&smem.stage.a[0][a_r][chunk_offset(a_r, tid & 3)]) =
+      a_reg;
   stage.store(smem.stage.b[0], lane);
   __syncthreads();
 
@@ -205,7 +221,8 @@ __global__ __launch_bounds__(kThreads, 2) void moe_fp8_prefill_w13_swiglu_kernel
                 acc_up);
     }
     if (ks + 1 < n_ksteps) {
-      *reinterpret_cast<uint4*>(&smem.stage.a[nxt][a_r][a_c]) = a_reg;
+      *reinterpret_cast<uint4*>(
+          &smem.stage.a[nxt][a_r][chunk_offset(a_r, tid & 3)]) = a_reg;
       stage.store(smem.stage.b[nxt], lane);
       __syncthreads();
       cur = nxt;
@@ -290,7 +307,7 @@ __global__ __launch_bounds__(kThreads, 2) void moe_fp8_prefill_w2_kernel(
   __shared__ __align__(16) W2Smem smem;
 
   const int a_r = tid >> 2;
-  const int a_c = (tid & 3) * 8;
+  const int a_c = (tid & 3) * kChunkHalves;
   const half* a_ptr =
       (a_r < rows) ? (act_sorted + static_cast<size_t>(m_start + a_r) * K + a_c)
                    : nullptr;
@@ -304,7 +321,8 @@ __global__ __launch_bounds__(kThreads, 2) void moe_fp8_prefill_w2_kernel(
   uint4 a_reg = a_ptr ? __ldg(reinterpret_cast<const uint4*>(a_ptr))
                       : make_uint4(0, 0, 0, 0);
   stage.load(0);
-  *reinterpret_cast<uint4*>(&smem.stage.a[0][a_r][a_c]) = a_reg;
+  *reinterpret_cast<uint4*>(&smem.stage.a[0][a_r][chunk_offset(a_r, tid & 3)]) =
+      a_reg;
   stage.store(smem.stage.b[0], lane);
   __syncthreads();
 
@@ -323,7 +341,8 @@ __global__ __launch_bounds__(kThreads, 2) void moe_fp8_prefill_w2_kernel(
       mma_stage(smem.stage.a[cur], smem.stage.b[cur], m_off, wn, lane, acc0, acc1);
     }
     if (ks + 1 < n_ksteps) {
-      *reinterpret_cast<uint4*>(&smem.stage.a[nxt][a_r][a_c]) = a_reg;
+      *reinterpret_cast<uint4*>(
+          &smem.stage.a[nxt][a_r][chunk_offset(a_r, tid & 3)]) = a_reg;
       stage.store(smem.stage.b[nxt], lane);
       __syncthreads();
       cur = nxt;
