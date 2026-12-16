@@ -15,7 +15,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, HcPeerPool, OnecatStream, Session};
 
 use crate::blocks::{DcpAttentionState, StepDeviceStaging, StepStagingConfig};
-use crate::{PrefillLaneChunkInput, PrefillLaneRunner};
+use crate::{PrefillLaneChunkInput, PrefillLaneRunner, StepInput};
 
 use super::mtp_weights::Qwen4LaneMtpScratch;
 use super::shared::{Qwen4ExecView, Qwen4Scratch, Qwen4Shared};
@@ -222,7 +222,7 @@ impl Qwen4PrefillLaneRunner {
     }
 
     #[inline]
-    fn exec_view(&self) -> Qwen4ExecView<'_> {
+    pub(super) fn exec_view(&self) -> Qwen4ExecView<'_> {
         Qwen4ExecView {
             shared: &self.shared,
             scratch: &self.scratch,
@@ -240,6 +240,109 @@ impl Qwen4PrefillLaneRunner {
             allow_verify_gdn_3in1: false,
             sp_hc_graph_safe: false,
         }
+    }
+}
+
+impl Qwen4PrefillLaneRunner {
+    /// Overlaps the Layer-1 PLE DMA, stages the step metadata into the private buffers and returns
+    /// the device pointers of this runner's own `step_io` for one chunk.
+    pub(super) fn prepare_chunk_inputs(
+        &mut self,
+        sess: &Session,
+        step: &StepInput,
+        stream: OnecatStream,
+    ) -> Result<TargetStepPtrs> {
+        let num_seqs = step.num_seqs as usize;
+        let num_tokens = step.num_tokens as usize;
+
+        // 3. Overlap async pinned PCIe DMA of Layer-1 PLE embeddings into private `self.ple_scratch`
+        //    on `lane_sess.copy_stream()` with Layer 0 execution on `stream`.
+        if let (Some(ple), Some(ple_scratch)) =
+            (self.shared.ple.as_deref(), self.ple_scratch.as_mut())
+        {
+            ple.prepare_batch_embeddings(
+                ple_scratch,
+                &step.token_ids,
+                &step.query_start_loc,
+                &step.state_slots,
+                None,
+                num_seqs,
+                num_tokens,
+                stream,
+                sess.copy_stream(),
+                true,
+            )?;
+        }
+
+        // 4. Translate logical GDN slots under one mutex lock and stage step metadata into private lane buffers.
+        let phys_slots = self
+            .shared
+            .gdn_pool
+            .map_logical_slots_to_phys(&step.state_slots[..num_seqs])?;
+        for ((seq_cb, gdn_slot), (&seq_len, &phys_slot)) in self
+            .h_seq_lens_cblocks
+            .iter_mut()
+            .zip(self.h_gdn_state_slots.iter_mut())
+            .zip(step.seq_lens.iter().zip(phys_slots.iter()))
+            .take(num_seqs)
+        {
+            *seq_cb = seq_len / 4;
+            *gdn_slot = phys_slot;
+        }
+        self.step_io.upload_step(step, |s| s, stream)?;
+        if !step.rope_pos_deltas.is_empty() && step.rope_pos_deltas.iter().any(|&d| d != 0) {
+            for s in 0..num_seqs {
+                let delta = step.rope_pos_deltas.get(s).copied().unwrap_or(0);
+                let beg = step.query_start_loc.get(s).copied().unwrap_or(0).max(0) as usize;
+                let end = step
+                    .query_start_loc
+                    .get(s + 1)
+                    .copied()
+                    .unwrap_or(num_tokens as i32)
+                    .max(beg as i32) as usize;
+                for t in beg..end.min(num_tokens) {
+                    self.h_rope_positions[t] = (step.positions[t] + delta).max(0);
+                }
+            }
+            self.d_rope_positions
+                .copy_from_host_slice(&self.h_rope_positions[..num_tokens], stream)?;
+            self.has_rope_pos_delta = true;
+        } else {
+            self.has_rope_pos_delta = false;
+        }
+        self.d_seq_lens_cblocks
+            .copy_from_host_slice(&self.h_seq_lens_cblocks[..num_seqs], stream)?;
+        self.d_gdn_state_slots
+            .copy_from_host_slice(&self.h_gdn_state_slots[..num_seqs], stream)?;
+
+        let pos_ptr = DevicePtr::from_buf(&self.step_io.d_positions);
+        let rope_pos_ptr = if self.has_rope_pos_delta {
+            DevicePtr::from_buf(&self.d_rope_positions)
+        } else {
+            pos_ptr
+        };
+        let ptrs = TargetStepPtrs {
+            token_ids: DevicePtr::from_buf(&self.step_io.d_token_ids),
+            positions: pos_ptr,
+            rope_positions: rope_pos_ptr,
+            slot_mapping: DevicePtr::from_buf(&self.step_io.d_slot_mapping),
+            seq_lens: DevicePtr::from_buf(&self.step_io.d_seq_lens),
+            seq_lens_cb: DevicePtr::from_buf(&self.d_seq_lens_cblocks),
+            tok_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq),
+            q_start: DevicePtr::from_buf(&self.step_io.d_query_start_loc),
+            state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots),
+            gdn_state_slots: DevicePtr::from_buf(&self.d_gdn_state_slots),
+            gdn_replay_lens: DevicePtr::null(),
+            gdn_rmap: DevicePtr::null(),
+            out_state_slots: DevicePtr::null(),
+        };
+
+        Ok(ptrs)
+    }
+
+    #[inline]
+    pub(super) fn scratch(&self) -> &Qwen4Scratch {
+        &self.scratch
     }
 }
 
@@ -311,91 +414,9 @@ impl PrefillLaneRunner for Qwen4PrefillLaneRunner {
                 .zero_recurrent_slots_shared(&step.reset_state_slots, false, stream)?;
         }
 
-        let num_seqs = step.num_seqs as usize;
         let num_tokens = step.num_tokens as usize;
-
-        // 3. Overlap async pinned PCIe DMA of Layer-1 PLE embeddings into private `self.ple_scratch`
-        //    on `lane_sess.copy_stream()` with Layer 0 execution on `stream`.
-        if let (Some(ple), Some(ple_scratch)) =
-            (self.shared.ple.as_deref(), self.ple_scratch.as_mut())
-        {
-            ple.prepare_batch_embeddings(
-                ple_scratch,
-                &step.token_ids,
-                &step.query_start_loc,
-                &step.state_slots,
-                None,
-                num_seqs,
-                num_tokens,
-                stream,
-                sess.copy_stream(),
-                true,
-            )?;
-        }
-
-        // 4. Translate logical GDN slots under one mutex lock and stage step metadata into private lane buffers.
-        let phys_slots = self
-            .shared
-            .gdn_pool
-            .map_logical_slots_to_phys(&step.state_slots[..num_seqs])?;
-        for ((seq_cb, gdn_slot), (&seq_len, &phys_slot)) in self
-            .h_seq_lens_cblocks
-            .iter_mut()
-            .zip(self.h_gdn_state_slots.iter_mut())
-            .zip(step.seq_lens.iter().zip(phys_slots.iter()))
-            .take(num_seqs)
-        {
-            *seq_cb = seq_len / 4;
-            *gdn_slot = phys_slot;
-        }
-        self.step_io.upload_step(step, |s| s, stream)?;
-        if !step.rope_pos_deltas.is_empty() && step.rope_pos_deltas.iter().any(|&d| d != 0) {
-            for s in 0..num_seqs {
-                let delta = step.rope_pos_deltas.get(s).copied().unwrap_or(0);
-                let beg = step.query_start_loc.get(s).copied().unwrap_or(0).max(0) as usize;
-                let end = step
-                    .query_start_loc
-                    .get(s + 1)
-                    .copied()
-                    .unwrap_or(num_tokens as i32)
-                    .max(beg as i32) as usize;
-                for t in beg..end.min(num_tokens) {
-                    self.h_rope_positions[t] = (step.positions[t] + delta).max(0);
-                }
-            }
-            self.d_rope_positions
-                .copy_from_host_slice(&self.h_rope_positions[..num_tokens], stream)?;
-            self.has_rope_pos_delta = true;
-        } else {
-            self.has_rope_pos_delta = false;
-        }
-        self.d_seq_lens_cblocks
-            .copy_from_host_slice(&self.h_seq_lens_cblocks[..num_seqs], stream)?;
-        self.d_gdn_state_slots
-            .copy_from_host_slice(&self.h_gdn_state_slots[..num_seqs], stream)?;
-
         let dims = step.forward_dims();
-        let pos_ptr = DevicePtr::from_buf(&self.step_io.d_positions);
-        let rope_pos_ptr = if self.has_rope_pos_delta {
-            DevicePtr::from_buf(&self.d_rope_positions)
-        } else {
-            pos_ptr
-        };
-        let ptrs = TargetStepPtrs {
-            token_ids: DevicePtr::from_buf(&self.step_io.d_token_ids),
-            positions: pos_ptr,
-            rope_positions: rope_pos_ptr,
-            slot_mapping: DevicePtr::from_buf(&self.step_io.d_slot_mapping),
-            seq_lens: DevicePtr::from_buf(&self.step_io.d_seq_lens),
-            seq_lens_cb: DevicePtr::from_buf(&self.d_seq_lens_cblocks),
-            tok_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq),
-            q_start: DevicePtr::from_buf(&self.step_io.d_query_start_loc),
-            state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots),
-            gdn_state_slots: DevicePtr::from_buf(&self.d_gdn_state_slots),
-            gdn_replay_lens: DevicePtr::null(),
-            gdn_rmap: DevicePtr::null(),
-            out_state_slots: DevicePtr::null(),
-        };
+        let ptrs = self.prepare_chunk_inputs(sess, step, stream)?;
 
         // 5. Execute all target layers (PLE + mHC + GDN + QSA + MoE) on private lane scratch & comm.
         //    Pass `p2p_ll = None` so Prefill Lane NEVER invokes the 64-CTA 1-hop decode kernel on

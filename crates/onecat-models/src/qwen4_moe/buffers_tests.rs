@@ -43,6 +43,7 @@ fn exact_qwen4_budget_credits_dcp_and_decoupled_gdn_directly_into_kv_blocks() {
         mtp_kv_layers: 1,
         min_prepack_workspace_bytes: 0,
         prefill_lane_reserve_bytes: 0,
+        split_scratch_pct: 0,
         min_kv_tokens_for_ctx: 0,
     };
     let legacy = compute_qwen4_kv_budget(&base);
@@ -104,6 +105,7 @@ fn flash_next_nvfp4_prepack_workspace_and_dynamic_gdn_prefix_decoupled_from_pref
             mtp_kv_layers: 1,
             min_prepack_workspace_bytes: need_ws,
             prefill_lane_reserve_bytes: 0,
+            split_scratch_pct: 0,
             min_kv_tokens_for_ctx: 0,
         };
         let res = compute_qwen4_kv_budget(&args);
@@ -162,6 +164,7 @@ fn flash_next_nvfp4_prepack_workspace_and_dynamic_gdn_prefix_decoupled_from_pref
         mtp_kv_layers: 1,
         min_prepack_workspace_bytes: 128 * mib,
         prefill_lane_reserve_bytes: 0,
+        split_scratch_pct: 0,
         min_kv_tokens_for_ctx: 0,
     });
     let tight_free = tight.avail_kv_bytes + tight.prefix_gdn_budget_bytes;
@@ -208,6 +211,7 @@ fn qwen4_prefill_lane_vram_reserve_reduces_kv_blocks_without_underflow() {
         mtp_kv_layers: 0,
         min_prepack_workspace_bytes: 0,
         prefill_lane_reserve_bytes: 0,
+        split_scratch_pct: 0,
         min_kv_tokens_for_ctx: 0,
     };
     let disabled = compute_qwen4_kv_budget(&disabled_args);
@@ -216,6 +220,7 @@ fn qwen4_prefill_lane_vram_reserve_reduces_kv_blocks_without_underflow() {
     let enabled_args = Qwen4KvBudgetArgs {
         phys_gdn_slots: 24,
         prefill_lane_reserve_bytes: reserve,
+        split_scratch_pct: 0,
         ..disabled_args
     };
     let enabled = compute_qwen4_kv_budget(&enabled_args);
@@ -231,6 +236,7 @@ fn qwen4_prefill_lane_vram_reserve_reduces_kv_blocks_without_underflow() {
     // Oversized reserve saturates cleanly to 0 blocks (zero underflow panic).
     let starved = compute_qwen4_kv_budget(&Qwen4KvBudgetArgs {
         prefill_lane_reserve_bytes: 64 * gib,
+        split_scratch_pct: 0,
         ..disabled_args
     });
     assert_eq!(starved.avail_kv_bytes, 0);
@@ -298,6 +304,7 @@ fn flash_next_df7_32gb_c4_int8_fits_4x128k_and_c1_fp16_fits_262k() {
         mtp_kv_layers: 0,
         min_prepack_workspace_bytes: 225 * mib,
         prefill_lane_reserve_bytes: 1270 * mib,
+        split_scratch_pct: 0,
         min_kv_tokens_for_ctx: 139_264,
     };
     let c4_int8 = compute_qwen4_kv_budget(&base);

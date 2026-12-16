@@ -29,6 +29,7 @@ mod pack;
 mod ple;
 mod ple_prefetch;
 mod prefill_lane;
+mod prefill_split;
 mod qsa;
 mod qsa_prefill;
 mod runner;
@@ -103,6 +104,9 @@ pub struct Qwen4MoeRank {
     pub(super) h_seq_lens_cblocks: Vec<i32>,
     pub(super) h_pad_seq_lens_cb: Vec<i32>,
     pub(super) h_pad_gdn_state_slots: Vec<i32>,
+
+    /// PROBE: micro-batch prefill overlap (`ONECAT_PROBE_PREFILL_SPLIT=<min tokens>`).
+    split: Option<prefill_split::PrefillSplit>,
 }
 
 impl Qwen4MoeRank {
@@ -168,6 +172,13 @@ impl Qwen4MoeRank {
         rank: usize,
     ) -> Result<Self> {
         let tp_size = plan.tp_size;
+        let split_min_tokens = if tp_size > 1 {
+            prefill_split::min_tokens_from_env()
+        } else {
+            0
+        };
+        // Private scratch of the partner is roughly the main scratch of half the tokens.
+        let split_scratch_pct = if split_min_tokens > 0 { 60 } else { 0 };
         let hidden_size = model_cfg.hidden_size as i32;
         let vocab_size = model_cfg.vocab_size as i32;
         let inter_local = (model_cfg.intermediate_size / tp_size).max(1) as i32;
@@ -349,6 +360,7 @@ impl Qwen4MoeRank {
             df_meta_early.as_deref(),
             mtp_kv_layers,
             min_prepack_workspace_bytes,
+            split_scratch_pct,
             stream,
         )?;
         let kv_arena = caches.kv_arena;
@@ -687,6 +699,18 @@ impl Qwen4MoeRank {
             mtp: mtp.as_ref().map(|m| Arc::clone(&m.shared)),
         });
 
+        let split = if split_min_tokens > 0 && use_hc && dflash2.is_none() {
+            Some(prefill_split::PrefillSplit::new(
+                sess,
+                Arc::clone(&shared),
+                max_step_tokens,
+                split_min_tokens,
+                stream,
+            )?)
+        } else {
+            None
+        };
+
         Ok(Self {
             shared,
             scratch,
@@ -709,6 +733,7 @@ impl Qwen4MoeRank {
             h_seq_lens_cblocks: vec![0; max_batch],
             h_pad_seq_lens_cb: vec![0; max_batch],
             h_pad_gdn_state_slots: vec![phys_dummy_gdn_slot; max_batch],
+            split,
         })
     }
 }

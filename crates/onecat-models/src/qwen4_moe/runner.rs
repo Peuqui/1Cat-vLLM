@@ -108,6 +108,7 @@ impl ModelRunner for Qwen4MoeRank {
             .copy_from_host_slice(&self.h_seq_lens_cblocks[..num_seqs], stream)?;
         self.d_gdn_state_slots
             .copy_from_host_slice(&self.h_pad_gdn_state_slots[..num_seqs], stream)?;
+        self.prepare_prefill_split(input);
         Ok(())
     }
 
@@ -303,28 +304,31 @@ impl ModelRunner for Qwen4MoeRank {
             max_kv_len,
             max_blocks_per_seq,
         } = dims;
-        let ptrs = self.resolve_target_step_ptrs(false, DevicePtr::null())?;
-        let p2p_ll = self.lm_head.ensure_p2p_ll_ready(comm, true)?;
-        let sp_hc_graph_safe = self.dflash2.is_some() || self.mtp.is_some();
-        let completed = self
-            .exec_view(sp_hc_graph_safe)
-            .forward_target_layers_range_with_ptrs(
-                sess,
-                comm,
-                p2p_ll,
-                &ptrs,
-                0,
-                self.shared.layers.len(),
-                true,
-                true,
-                num_seqs,
-                num_tokens,
-                max_q_len,
-                max_kv_len,
-                max_blocks_per_seq,
-                cancel,
-                stream,
-            )?;
+        let completed = if self.split_armed() {
+            self.forward_split(sess, comm, cancel, stream)?
+        } else {
+            let ptrs = self.resolve_target_step_ptrs(false, DevicePtr::null())?;
+            let p2p_ll = self.lm_head.ensure_p2p_ll_ready(comm, true)?;
+            let sp_hc_graph_safe = self.dflash2.is_some() || self.mtp.is_some();
+            self.exec_view(sp_hc_graph_safe)
+                .forward_target_layers_range_with_ptrs(
+                    sess,
+                    comm,
+                    p2p_ll,
+                    &ptrs,
+                    0,
+                    self.shared.layers.len(),
+                    true,
+                    true,
+                    num_seqs,
+                    num_tokens,
+                    max_q_len,
+                    max_kv_len,
+                    max_blocks_per_seq,
+                    cancel,
+                    stream,
+                )?
+        };
         self.vision.clear_pending();
         if !completed {
             return Ok(crate::ForwardOutcome::Aborted);

@@ -148,8 +148,25 @@ struct P2PGroup {
   P2PDevTable* dev_tables[kMaxP2PRanks] = {};
 
   // Non-P2P fallback staging buffers (allocated lazily only if !all_p2p).
-  void* fallback_stage[kMaxP2PRanks] = {};
-  size_t fallback_stage_bytes[kMaxP2PRanks] = {};
+  // One staging buffer per issuing stream (micro-batch overlap runs several in-flight reductions
+  // of one rank on different streams); a stream keeps its slot for the lifetime of the group.
+  static constexpr int32_t kMaxFallbackStreams = 4;
+  void* fallback_stage[kMaxFallbackStreams][kMaxP2PRanks] = {};
+  size_t fallback_stage_bytes[kMaxFallbackStreams][kMaxP2PRanks] = {};
+  cudaStream_t fallback_stage_stream[kMaxFallbackStreams][kMaxP2PRanks] = {};
+  // Pinned host buffers the copy path routes through (device -> host -> device). Without peer access the
+  // driver serialises all cudaMemcpyPeerAsync of a process in issue order on one internal stream, so one
+  // reduction waiting for its peer would block a later-ready reduction of another stream.
+  void* fallback_host[kMaxFallbackStreams][kMaxP2PRanks] = {};
+  size_t fallback_host_bytes[kMaxFallbackStreams][kMaxP2PRanks] = {};
+  // The copy path is cut into chunks on two helper streams per slot (device -> host and host -> device), so
+  // the host -> device copy of chunk i runs while chunk i+1 is still on its way to the host: the link is
+  // full duplex, and one whole-tensor copy per direction would leave one direction idle.
+  static constexpr int32_t kFallbackChunks = 16;
+  cudaStream_t fallback_d2h_stream[kMaxFallbackStreams][kMaxP2PRanks] = {};
+  cudaStream_t fallback_h2d_stream[kMaxFallbackStreams][kMaxP2PRanks] = {};
+  cudaEvent_t fallback_in_ev[kMaxFallbackStreams][kMaxP2PRanks] = {};
+  cudaEvent_t fallback_chunk_ev[kFallbackChunks][2][kMaxP2PRanks] = {};
   const void* fallback_src_ptrs[kMaxP2PRanks] = {};
   cudaEvent_t fallback_ready_ev[2][kMaxP2PRanks] = {};
   cudaEvent_t fallback_done_ev[2][kMaxP2PRanks] = {};
@@ -223,7 +240,21 @@ struct P2PGroup {
       if (top1x_buf[r]) free_shared(top1x_buf[r]);
       if (top1x_seq[r]) (void)cudaFree(top1x_seq[r]);
       if (dev_tables[r]) (void)cudaFree(dev_tables[r]);
-      if (fallback_stage[r]) (void)cudaFree(fallback_stage[r]);
+      for (int32_t st = 0; st < kMaxFallbackStreams; ++st) {
+        if (fallback_stage[st][r]) (void)cudaFree(fallback_stage[st][r]);
+        if (fallback_host[st][r]) (void)cudaFreeHost(fallback_host[st][r]);
+        if (fallback_d2h_stream[st][r])
+          (void)cudaStreamDestroy(fallback_d2h_stream[st][r]);
+        if (fallback_h2d_stream[st][r])
+          (void)cudaStreamDestroy(fallback_h2d_stream[st][r]);
+        if (fallback_in_ev[st][r]) (void)cudaEventDestroy(fallback_in_ev[st][r]);
+      }
+      for (int32_t c = 0; c < kFallbackChunks; ++c) {
+        for (int s = 0; s < 2; ++s) {
+          if (fallback_chunk_ev[c][s][r])
+            (void)cudaEventDestroy(fallback_chunk_ev[c][s][r]);
+        }
+      }
       for (int32_t p = 0; p < world_size; ++p) {
         if (mailboxes[r][p].ready_ev) {
           (void)cudaEventDestroy(mailboxes[r][p].ready_ev);

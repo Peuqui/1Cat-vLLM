@@ -108,7 +108,7 @@ impl Qwen4ExecView<'_> {
                 }
                 return Ok(false);
             }
-            self.run_layer(&ctx, &mut flow, i)?;
+            self.run_layer(&ctx, &mut flow, i, &mut || Ok(()))?;
             pacer.after_layer(i - layer_start, stream)?;
         }
         if pacer.check_before_head(layer_end.saturating_sub(layer_start)) {
@@ -236,11 +236,14 @@ impl Qwen4ExecView<'_> {
     }
 
     /// Runs ONE layer `i` (PLE, attention, both reductions, MLP) on `ctx.stream`.
+    /// `after_attention` is called as soon as the attention block of the layer is issued (KV cache,
+    /// GDN state and QSA rings of layer `i` are final for this pass).
     pub(super) fn run_layer(
         &self,
         ctx: &LayerPassCtx<'_>,
         flow: &mut LayerFlow,
         i: usize,
+        after_attention: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
         let LayerPassCtx {
             sess,
@@ -471,6 +474,8 @@ impl Qwen4ExecView<'_> {
                 stream,
             )?,
         };
+
+        after_attention()?;
 
         let mut mlp_in_ptr = DevicePtr::from_buf(&sc.d_hidden);
         if sh.use_hc {

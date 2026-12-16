@@ -1076,57 +1076,129 @@ OnecatStatus p2p_all_reduce_non_p2p_fallback(OnecatComm comm,
   detail::ScopedDevice sd(comm->device_id);
   ONECAT_CUDA_CHECK(sd.err);
 
-  if (g.fallback_stage_bytes[self] < stacked_bytes) {
-    if (g.fallback_stage[self] != nullptr) {
-      (void)cudaFree(g.fallback_stage[self]);
-      g.fallback_stage[self] = nullptr;
-      g.fallback_stage_bytes[self] = 0;
+  // Staging slot of the issuing stream: first free slot, or the one this stream already owns.
+  int32_t slot = 0;
+  while (slot < P2PGroup::kMaxFallbackStreams &&
+         g.fallback_stage_stream[slot][self] != cu_stream &&
+         g.fallback_stage_stream[slot][self] != nullptr) {
+    ++slot;
+  }
+  if (slot == P2PGroup::kMaxFallbackStreams) {
+    detail::set_last_error("p2p_all_reduce fallback: more than %d issuing streams",
+                           static_cast<int>(P2PGroup::kMaxFallbackStreams));
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  g.fallback_stage_stream[slot][self] = cu_stream;
+  if (g.fallback_stage_bytes[slot][self] < stacked_bytes) {
+    if (g.fallback_stage[slot][self] != nullptr) {
+      (void)cudaFree(g.fallback_stage[slot][self]);
+      g.fallback_stage[slot][self] = nullptr;
+      g.fallback_stage_bytes[slot][self] = 0;
     }
-    ONECAT_CUDA_CHECK(cudaMalloc(&g.fallback_stage[self], stacked_bytes));
-    g.fallback_stage_bytes[self] = stacked_bytes;
+    ONECAT_CUDA_CHECK(cudaMalloc(&g.fallback_stage[slot][self], stacked_bytes));
+    g.fallback_stage_bytes[slot][self] = stacked_bytes;
   }
 
   const uint64_t gen0 = g.fallback_barrier.arrive_and_wait(W);
   const int ev_slot = static_cast<int>(gen0 & 1u);
 
-  g.fallback_src_ptrs[self] = send_buf;
-  ONECAT_CUDA_CHECK(
-      cudaEventRecord(g.fallback_ready_ev[ev_slot][self], cu_stream));
+  if (g.fallback_host_bytes[slot][self] < total_bytes) {
+    // Peers read this buffer only between their ready and done events; all ranks are past their previous
+    // call here, so waiting for every rank's recorded done events guarantees no reader is left.
+    for (int32_t p = 0; p < W; ++p) {
+      for (int e = 0; e < 2; ++e) {
+        ONECAT_CUDA_CHECK(cudaEventSynchronize(g.fallback_done_ev[e][p]));
+      }
+    }
+    if (g.fallback_host[slot][self] != nullptr) {
+      ONECAT_CUDA_CHECK(cudaFreeHost(g.fallback_host[slot][self]));
+      g.fallback_host[slot][self] = nullptr;
+      g.fallback_host_bytes[slot][self] = 0;
+    }
+    ONECAT_CUDA_CHECK(cudaHostAlloc(&g.fallback_host[slot][self], total_bytes,
+                                    cudaHostAllocPortable));
+    g.fallback_host_bytes[slot][self] = total_bytes;
+  }
+
+  cudaStream_t d2h_stream = g.fallback_d2h_stream[slot][self];
+  cudaStream_t h2d_stream = g.fallback_h2d_stream[slot][self];
+  if (d2h_stream == nullptr) {
+    ONECAT_CUDA_CHECK(cudaStreamCreateWithFlags(&d2h_stream, cudaStreamNonBlocking));
+    ONECAT_CUDA_CHECK(cudaStreamCreateWithFlags(&h2d_stream, cudaStreamNonBlocking));
+    ONECAT_CUDA_CHECK(cudaEventCreateWithFlags(&g.fallback_in_ev[slot][self],
+                                               cudaEventDisableTiming));
+    g.fallback_d2h_stream[slot][self] = d2h_stream;
+    g.fallback_h2d_stream[slot][self] = h2d_stream;
+  }
+  for (int32_t c = 0; c < P2PGroup::kFallbackChunks; ++c) {
+    if (g.fallback_chunk_ev[c][ev_slot][self] == nullptr) {
+      ONECAT_CUDA_CHECK(cudaEventCreateWithFlags(
+          &g.fallback_chunk_ev[c][ev_slot][self], cudaEventDisableTiming));
+    }
+  }
+
+  // Both helper streams start behind everything the issuing stream has queued so far (the data to reduce,
+  // and the reduce of the previous call that read the staging buffers).
+  cudaEvent_t in_ev = g.fallback_in_ev[slot][self];
+  ONECAT_CUDA_CHECK(cudaEventRecord(in_ev, cu_stream));
+  ONECAT_CUDA_CHECK(cudaStreamWaitEvent(d2h_stream, in_ev, 0));
+  ONECAT_CUDA_CHECK(cudaStreamWaitEvent(h2d_stream, in_ev, 0));
+
+  const size_t chunk_bytes =
+      ((total_bytes + P2PGroup::kFallbackChunks - 1) / P2PGroup::kFallbackChunks + 15) /
+      16 * 16;
+  uint8_t* host_self = static_cast<uint8_t*>(g.fallback_host[slot][self]);
+  const uint8_t* send_bytes = static_cast<const uint8_t*>(send_buf);
+  for (int32_t c = 0; c < P2PGroup::kFallbackChunks; ++c) {
+    const size_t off = std::min(static_cast<size_t>(c) * chunk_bytes, total_bytes);
+    const size_t len = std::min(chunk_bytes, total_bytes - off);
+    if (len > 0) {
+      ONECAT_CUDA_CHECK(cudaMemcpyAsync(host_self + off, send_bytes + off, len,
+                                        cudaMemcpyDeviceToHost, d2h_stream));
+    }
+    ONECAT_CUDA_CHECK(
+        cudaEventRecord(g.fallback_chunk_ev[c][ev_slot][self], d2h_stream));
+  }
+  g.fallback_src_ptrs[self] = g.fallback_host[slot][self];
   (void)g.fallback_barrier.arrive_and_wait(W);
 
-  uint8_t* dst_stack = static_cast<uint8_t*>(g.fallback_stage[self]);
-  for (int32_t p = 0; p < W; ++p) {
-    uint8_t* slot_dst = dst_stack + static_cast<size_t>(p) * total_bytes;
-    if (p == self) {
-      ONECAT_CUDA_CHECK(cudaMemcpyAsync(slot_dst, send_buf, total_bytes,
-                                        cudaMemcpyDeviceToDevice, cu_stream));
-    } else {
-      ONECAT_CUDA_CHECK(
-          cudaStreamWaitEvent(cu_stream, g.fallback_ready_ev[ev_slot][p], 0));
-      ONECAT_CUDA_CHECK(
-          cudaMemcpyPeerAsync(slot_dst, comm->device_id, g.fallback_src_ptrs[p],
-                              g.device_ids[p], total_bytes, cu_stream));
+  uint8_t* dst_stack = static_cast<uint8_t*>(g.fallback_stage[slot][self]);
+  ONECAT_CUDA_CHECK(cudaMemcpyAsync(dst_stack + static_cast<size_t>(self) * total_bytes,
+                                    send_buf, total_bytes,
+                                    cudaMemcpyDeviceToDevice, h2d_stream));
+  for (int32_t c = 0; c < P2PGroup::kFallbackChunks; ++c) {
+    const size_t off = std::min(static_cast<size_t>(c) * chunk_bytes, total_bytes);
+    const size_t len = std::min(chunk_bytes, total_bytes - off);
+    for (int32_t p = 0; p < W; ++p) {
+      if (p == self) continue;
+      ONECAT_CUDA_CHECK(cudaStreamWaitEvent(
+          h2d_stream, g.fallback_chunk_ev[c][ev_slot][p], 0));
+      if (len > 0) {
+        ONECAT_CUDA_CHECK(cudaMemcpyAsync(
+            dst_stack + static_cast<size_t>(p) * total_bytes + off,
+            static_cast<const uint8_t*>(g.fallback_src_ptrs[p]) + off, len,
+            cudaMemcpyHostToDevice, h2d_stream));
+      }
     }
   }
   ONECAT_CUDA_CHECK(
-      cudaEventRecord(g.fallback_done_ev[ev_slot][self], cu_stream));
+      cudaEventRecord(g.fallback_done_ev[ev_slot][self], h2d_stream));
   (void)g.fallback_barrier.arrive_and_wait(W);
 
+  // The issuing stream continues once every rank has read what it needed from the host buffers.
   for (int32_t p = 0; p < W; ++p) {
-    if (p != self) {
-      ONECAT_CUDA_CHECK(
-          cudaStreamWaitEvent(cu_stream, g.fallback_done_ev[ev_slot][p], 0));
-    }
+    ONECAT_CUDA_CHECK(
+        cudaStreamWaitEvent(cu_stream, g.fallback_done_ev[ev_slot][p], 0));
   }
 
   const int32_t blocks = choose_ar_blocks(count, 4);
   if (dtype == ONECAT_DTYPE_FP16) {
     local_reduce_sum_fp16_kernel<<<blocks, kThreadsPerBlock, 0, cu_stream>>>(
-        static_cast<const __half*>(g.fallback_stage[self]),
+        static_cast<const __half*>(g.fallback_stage[slot][self]),
         static_cast<__half*>(recv_buf), count, W);
   } else {
     local_reduce_sum_fp32_kernel<<<blocks, kThreadsPerBlock, 0, cu_stream>>>(
-        static_cast<const float*>(g.fallback_stage[self]),
+        static_cast<const float*>(g.fallback_stage[slot][self]),
         static_cast<float*>(recv_buf), count, W);
   }
   ONECAT_CUDA_CHECK(cudaGetLastError());

@@ -172,6 +172,8 @@ pub(super) struct Qwen4KvBudgetArgs {
     pub mtp_kv_layers: usize,
     pub min_prepack_workspace_bytes: usize,
     pub prefill_lane_reserve_bytes: usize,
+    /// Percent of `runtime_and_scratch_bytes` reserved for the micro-batch prefill partner's private scratch (0 = off).
+    pub split_scratch_pct: usize,
     pub min_kv_tokens_for_ctx: usize,
 }
 
@@ -348,7 +350,8 @@ pub(super) fn compute_qwen4_kv_budget(a: &Qwen4KvBudgetArgs) -> Qwen4KvBudgetRes
         .usable_vram_bytes
         .saturating_sub(a.arena_bytes.saturating_add(base_gdn_phys_bytes))
         .saturating_sub(runtime_and_scratch_bytes)
-        .saturating_sub(a.prefill_lane_reserve_bytes);
+        .saturating_sub(a.prefill_lane_reserve_bytes)
+        .saturating_sub(runtime_and_scratch_bytes.saturating_mul(a.split_scratch_pct) / 100);
     let min_kv_bytes = if a.min_kv_tokens_for_ctx > 0 && a.block_size > 0 {
         a.min_kv_tokens_for_ctx
             .div_ceil(a.block_size)
@@ -417,6 +420,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
     df_meta_early: Option<&[i32]>,
     mtp_kv_layers: usize,
     min_prepack_workspace_bytes: usize,
+    split_scratch_pct: usize,
     stream: OnecatStream,
 ) -> Result<KvAndGdnCaches> {
     if !matches!(
@@ -489,6 +493,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
         mtp_kv_layers,
         min_prepack_workspace_bytes,
         prefill_lane_reserve_bytes,
+        split_scratch_pct,
         min_kv_tokens_for_ctx: plan.max_context,
     });
     let workspace_bytes = budget.workspace_bytes;
