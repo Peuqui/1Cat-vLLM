@@ -3,7 +3,8 @@
 cmake_minimum_required(VERSION 3.20)
 
 # Lock Volta SM70 AOT target before project() initializes CUDA language flags.
-set(CMAKE_CUDA_ARCHITECTURES 70 CACHE STRING "Target CUDA architectures (SM70 Volta)" FORCE)
+# Fork: zusätzlich sm_75 (Turing). mma.m8n8k4 übersetzt ptxas auch für sm_75 (HMMA.884), Turing-eigene Kerne folgen je Bedarf.
+set(CMAKE_CUDA_ARCHITECTURES "70;75" CACHE STRING "Target CUDA architectures (SM70 Volta + SM75 Turing)" FORCE)
 
 project(onecat_sm70 VERSION 2.3.0 LANGUAGES CXX CUDA)
 
