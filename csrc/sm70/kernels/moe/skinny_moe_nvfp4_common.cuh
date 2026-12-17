@@ -92,6 +92,32 @@ __device__ __forceinline__ int nvfp4_tok_from_slot(int slot, int top_k) {
   }
 }
 
+template <bool IsGeglu>
+__device__ __forceinline__ half2 nvfp4_pf_act_pair(float g0, float g1, float u0,
+                                                   float u1, float ep_sc,
+                                                   float swiglu_limit) {
+  g0 *= ep_sc;
+  g1 *= ep_sc;
+  u0 *= ep_sc;
+  u1 *= ep_sc;
+  apply_swiglu_limit(g0, u0, swiglu_limit);
+  apply_swiglu_limit(g1, u1, swiglu_limit);
+  if constexpr (IsGeglu) {
+    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+    constexpr float kCoeff = 0.044715f;
+    const float y0 =
+        0.5f * g0 * (1.0f + tanhf(kSqrt2OverPi * (g0 + kCoeff * g0 * g0 * g0))) *
+        u0;
+    const float y1 =
+        0.5f * g1 * (1.0f + tanhf(kSqrt2OverPi * (g1 + kCoeff * g1 * g1 * g1))) *
+        u1;
+    return __floats2half2_rn(y0, y1);
+  } else {
+    return __floats2half2_rn(__fdividef(g0, 1.0f + __expf(-g0)) * u0,
+                             __fdividef(g1, 1.0f + __expf(-g1)) * u1);
+  }
+}
+
 struct Nvfp4W13Smem {
   alignas(16) float cs[8][256];  // 8,192 B -> 4 CTAs/SM in 32 KiB SMEM
 };

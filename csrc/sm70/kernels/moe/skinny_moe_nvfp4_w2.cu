@@ -9,11 +9,17 @@
 //   - Unified `onecat_moe_nvfp4_grouped_forward` (decode + prefill + RAW)
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero getenv(). lmem == 0.
 
+#include "../common/device_caps.hpp"
 #include "skinny_moe_nvfp4_common.cuh"
 
 extern "C" OnecatStatus onecat_p2p_ll_get_bufs(void* handle, void* out_bufs);
 
 namespace {
+
+// Largest token count served by the single-pass skinny path (Path B) per
+// kernel architecture; larger batches take the tiled prefill path (Path C).
+constexpr int32_t kSkinnyMaxTokensSm70 = 512;
+constexpr int32_t kSkinnyMaxTokensSm75 = 384;  // measured crossover (GLM shapes, RTX 8000)
 
 using onecat::sm70::ceil_div;
 using onecat::sm70::check_kernel_launch;
@@ -962,7 +968,7 @@ OnecatStatus onecat_moe_nvfp4_grouped_forward(
     return ONECAT_ERR_INVALID_ARG;
   }
 
-  // Path B: Single-pass Skinny Decode + Mid-Batch (M <= 512)
+  // Path B: Single-pass Skinny Decode + Mid-Batch (M <= skinny_max_tokens)
   const int32_t mg = std::min(S, E);
   const size_t cnt_b = align256(static_cast<size_t>(E) * 4u);
   const size_t perm_b = align256(static_cast<size_t>(S) * 4u);
@@ -970,7 +976,12 @@ OnecatStatus onecat_moe_nvfp4_grouped_forward(
   const size_t goff_b = align256(static_cast<size_t>(mg + 1) * 4u);
   const size_t dec_fixed = cnt_b + perm_b + gids_b + goff_b + inter_b;
   const size_t min_w2_tile = align256(static_cast<size_t>(S) * 32u * 2u);
-  if (M <= 512 && d->workspace_bytes >= dec_fixed + min_w2_tile) {
+  const int32_t skinny_max_tokens =
+      onecat::sm70::kernel_arch(onecat::sm70::device_caps(dev_id)) ==
+              onecat::sm70::KernelArch::kSm75
+          ? kSkinnyMaxTokensSm75
+          : kSkinnyMaxTokensSm70;
+  if (M <= skinny_max_tokens && d->workspace_bytes >= dec_fixed + min_w2_tile) {
     size_t off = 0;
     auto* counts = reinterpret_cast<int32_t*>(ws + off);
     off += cnt_b;
