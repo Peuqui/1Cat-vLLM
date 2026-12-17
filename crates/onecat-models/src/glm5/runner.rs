@@ -14,12 +14,13 @@
 use std::ops::Range;
 
 use anyhow::{Result, bail};
-use onecat_ops::{DeviceMutPtr, DevicePtr, Session};
+use onecat_ops::{DeviceMutPtr, DevicePtr, Session, device_free_vram};
 use onecat_plan::{
     LayerKind, LmHeadAccelPolicy, LmHeadTop1Policy, MIN_KV_BLOCKS, ModelConfig, ModelFamily,
     SM70ExecutionPlan, VramBudget, indexer_ring_tokens,
 };
 use onecat_weights::WeightArena;
+use tracing::info;
 
 use super::{
     Glm5Batch, Glm5Head, Glm5HeadCapacity, Glm5LayerSpec, Glm5Stage, Glm5StageCapacity,
@@ -117,10 +118,13 @@ impl Glm5Runner {
         let stream = sess.compute_stream();
         let layers = stage_layers_of(&arena, model_cfg)?;
         let spec = Glm5LayerSpec::from_model_config(model_cfg);
+        let mut vram = VramLedger::start(sess.device_id())?;
         let stage = Glm5Stage::resolve(sess, &arena, model_cfg, &spec, layers.clone())?;
+        let stage_bytes = vram.take()?;
 
         let kda_pool =
             HybridGdnPool::alloc(sess, &stage.kda_pool_config(config.max_batch), stream)?;
+        let kda_pool_bytes = vram.take()?;
         let total_kv_blocks = kv_blocks(&layers, model_cfg, config)?;
         let block_size = config.block_size as i32;
         let capacity = Glm5StageCapacity {
@@ -131,7 +135,9 @@ impl Glm5Runner {
             indexer_ring: indexer_ring_tokens(model_cfg, config.spec_tokens) as i32,
         };
         let scratch = Glm5StageScratch::new(sess, &stage, &capacity, stream)?;
+        let scratch_bytes = vram.take()?;
         let state = Glm5StageState::new(sess, &stage, &capacity, &kda_pool, stream)?;
+        let state_bytes = vram.take()?;
         let total_layers = model_cfg.num_hidden_layers;
         let head = (layers.end == total_layers)
             .then(|| {
@@ -149,6 +155,7 @@ impl Glm5Runner {
                 )
             })
             .transpose()?;
+        let head_bytes = vram.take()?;
 
         // Without an MLA layer no block is ever read or written; the engine's minimum over the
         // stages must not be limited by this one.
@@ -171,6 +178,19 @@ impl Glm5Runner {
             },
             stream,
         )?;
+        // What each part of the stage really took, next to what the planner reserved for it.
+        info!(
+            device = sess.device_id(),
+            layers = ?layers,
+            kv_blocks = total_kv_blocks,
+            stage_bytes,
+            kda_pool_bytes,
+            scratch_bytes,
+            state_bytes,
+            head_bytes,
+            step_io_bytes = vram.take()?,
+            "GLM stage runner VRAM"
+        );
         Ok(Self {
             stage,
             scratch,
@@ -217,6 +237,29 @@ impl Glm5Runner {
 
     pub(super) fn is_last(&self) -> bool {
         self.layers.end == self.total_layers
+    }
+}
+
+/// Device memory taken between two points of the runner's construction, from the card's free
+/// memory (allocations round up to the driver's granularity).
+struct VramLedger {
+    device: i32,
+    free: u64,
+}
+
+impl VramLedger {
+    fn start(device: i32) -> Result<Self> {
+        Ok(Self {
+            device,
+            free: device_free_vram(device)?,
+        })
+    }
+
+    fn take(&mut self) -> Result<u64> {
+        let free = device_free_vram(self.device)?;
+        let taken = self.free.saturating_sub(free);
+        self.free = free;
+        Ok(taken)
     }
 }
 
