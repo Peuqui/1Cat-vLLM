@@ -282,3 +282,95 @@ fn a_pack_with_another_layer_split_than_the_plan_is_refused_with_both_ranges() {
     assert!(err.contains(&stages.layer_split()), "{err}");
     assert!(stages.check_stage_layers(5, &(0..1)).is_err());
 }
+
+/// The five Mini cards in boot order (`--devices 1,3,4,0,2`): three V100, then two RTX 8000.
+fn mini_cards() -> [DeviceInfo; 5] {
+    [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)]
+}
+
+fn mini_stage_config(cards: &[DeviceInfo], pp_stage: usize) -> EngineConfig {
+    EngineConfig {
+        pp_stage,
+        max_concurrency: 4,
+        gpu_memory_util: 0.97,
+        ..pp_config(cards)
+    }
+}
+
+#[test]
+fn each_stage_runs_on_its_own_card_of_the_full_device_list() {
+    let cards = mini_cards();
+    let expected = [[1], [3], [4], [0], [2]];
+    for (stage, own) in expected.iter().enumerate() {
+        let config = mini_stage_config(&cards, stage);
+        assert!(config.lists_all_stages());
+        assert_eq!(config.stage_devices().unwrap(), own, "stage {stage}");
+    }
+}
+
+#[test]
+fn all_stages_plan_the_same_split_and_budget_each_stage_by_its_own_card() {
+    let cards = mini_cards();
+    let model = glm_config().unwrap();
+    let plans: Vec<SM70ExecutionPlan> = (0..5)
+        .map(|stage| {
+            SM70ExecutionPlan::resolve(&mini_stage_config(&cards, stage), &cards, &model).unwrap()
+        })
+        .collect();
+
+    let first = plans[0].pp_stages.as_ref().unwrap();
+    for plan in &plans {
+        // The plan names every stage's card, whichever stage plans it ...
+        assert_eq!(plan.devices, vec![1, 3, 4, 0, 2]);
+        // ... and all stages come to one layer split and block budget.
+        let stages = plan.pp_stages.as_ref().unwrap();
+        assert_eq!(stages.layer_split(), first.layer_split());
+        assert_eq!(plan.vram.num_kv_blocks, plans[0].vram.num_kv_blocks);
+    }
+    // Stage 3 and 4 are budgeted on the 48 GiB RTX cards, not on the 32 GiB card 1 of the list.
+    for (stage, planned) in first.stages.iter().enumerate() {
+        assert_eq!(planned.device_id, cards[stage].device_id);
+    }
+    let selected: Vec<&DeviceInfo> = cards.iter().collect();
+    let budgeted = stage_cards(&mini_stage_config(&cards, 4), &selected);
+    let totals: Vec<u64> = budgeted.iter().map(|c| c.total_vram_bytes / MIB).collect();
+    assert_eq!(totals, vec![32768, 32768, 32768, 49152, 49152]);
+}
+
+#[test]
+fn stage_devices_of_tensor_parallel_stages_and_of_a_stage_per_node() {
+    // TP2 x PP2 on four listed cards: stage 1 owns the third and fourth entry.
+    let tp2 = EngineConfig {
+        tp_size: 2,
+        pp_size: 2,
+        pp_stage: 1,
+        devices: vec![5, 6, 7, 8],
+        ..EngineConfig::default()
+    };
+    assert_eq!(tp2.stage_devices().unwrap(), vec![7, 8]);
+
+    // A node that lists only its own cards plans and runs on exactly those.
+    let node = EngineConfig {
+        tp_size: 2,
+        pp_size: 3,
+        pp_stage: 2,
+        devices: vec![0, 1],
+        ..EngineConfig::default()
+    };
+    assert!(!node.lists_all_stages());
+    assert_eq!(node.stage_devices().unwrap(), vec![0, 1]);
+
+    // Without pipeline parallelism the whole list is the stage.
+    let tp_only = EngineConfig {
+        tp_size: 2,
+        devices: vec![2, 3],
+        ..EngineConfig::default()
+    };
+    assert_eq!(tp_only.stage_devices().unwrap(), vec![2, 3]);
+
+    let outside = EngineConfig {
+        pp_stage: 5,
+        ..mini_stage_config(&mini_cards(), 0)
+    };
+    assert!(outside.stage_devices().is_err());
+}

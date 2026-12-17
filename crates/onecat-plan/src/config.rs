@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use anyhow::{Result, bail};
 use onecat_ops::OnecatKvCodec;
 use serde::{Deserialize, Serialize};
 
@@ -168,6 +169,31 @@ impl EngineConfig {
         }
     }
 
+    /// Whether `--devices` names the cards of every pipeline stage (`tp_size * pp_size` entries,
+    /// stage `s` on entries `s * tp_size ..`). Otherwise a process lists only its own stage's cards
+    /// (one stage per node) and cannot know the cards of the other stages.
+    pub fn lists_all_stages(&self) -> bool {
+        self.pp_size > 1 && self.resolved_devices().len() == self.world_size()
+    }
+
+    /// The cards this process's pipeline stage runs on. When the list covers all stages, every
+    /// process plans from the whole list (so all arrive at the same layer split) and uses only
+    /// its own `tp_size` entries here; without pipeline parallelism it is the whole list.
+    pub fn stage_devices(&self) -> Result<Vec<i32>> {
+        let all = self.resolved_devices();
+        if !self.lists_all_stages() {
+            return Ok(all);
+        }
+        match all.chunks(self.tp_size).nth(self.pp_stage) {
+            Some(cards) => Ok(cards.to_vec()),
+            None => bail!(
+                "pp_stage {} is outside the {} pipeline stages",
+                self.pp_stage,
+                self.pp_size
+            ),
+        }
+    }
+
     pub fn effective_served_name(&self) -> String {
         if let Some(ref name) = self.served_name {
             return name.clone();
@@ -262,6 +288,11 @@ mod tests {
 
         cfg.devices = vec![2, 3];
         assert_eq!(cfg.resolved_devices(), vec![2, 3]);
+
+        // Without pipeline parallelism the stage runs on the whole list.
+        cfg.pp_size = 1;
+        assert!(!cfg.lists_all_stages());
+        assert_eq!(cfg.stage_devices().unwrap(), vec![2, 3]);
 
         cfg.model_path = PathBuf::from("/mnt/models/Qwen4-35B-A3B-FP8");
         assert_eq!(cfg.effective_served_name(), "Qwen4-35B-A3B-FP8");

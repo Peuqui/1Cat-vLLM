@@ -228,7 +228,8 @@ impl LocalPpStagePool {
             );
         }
 
-        let devices = plan.devices.clone();
+        // The plan lists the cards of all stages; this stage runs on its own.
+        let devices = config.stage_devices()?;
         let world_size = devices.len();
         WeightArena::validate_pack(
             &config.pack_dir,

@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Start every pipeline stage of one pipeline-parallel (PP) run on a single host.
+#
+# Every stage is its own process: stages 1..PP-1 run as workers in the background (they connect
+# to the master and retry for up to 120 s), stage 0 runs as the master that serves HTTP. The
+# script waits for the master; when the master ends, when a worker dies, or on SIGTERM/SIGINT
+# (a process manager signals only this script), it stops all stages and waits for them.
+#
+# Usage:
+#   ONECAT_PP_MODEL=<model dir> ONECAT_PP_DEVICES=<cards of all stages> \
+#     tools/v2/serve_pp_stages.sh [-- <flags for every stage>]
+#
+# Environment:
+#   ONECAT_PP_MODEL         model directory (config.json, tokenizer); required
+#   ONECAT_PP_DEVICES       comma list with the cards of ALL stages in stage order (tp entries per
+#                           stage); required. Every stage gets the same list, so all stages plan
+#                           the same layer split; stage s then runs on entries s*tp .. (s+1)*tp-1.
+#                           PP size = number of cards / tp.
+#   ONECAT_PP_TP            tensor-parallel size of each stage (default 1)
+#   ONECAT_PP_PACK_DIR      per-stage pack directory, with %s standing for the stage number
+#                           (e.g. /packs/glm-stage%s). Unset: each stage packs into the transparent
+#                           cache from ONECAT_PP_MODEL on first start; with that, pre-pack first, as
+#                           a worker waits only 120 s for the master (counted from the end of its own
+#                           preflight) and the master waits for all workers without limit.
+#   ONECAT_BIN              onecat binary (default: crates/target/release/onecat in this checkout)
+#   ONECAT_PP_COMMAND       serve (default) or bench
+#   ONECAT_PP_MASTER        master address for the stages (default 127.0.0.1:29500)
+#   ONECAT_PP_HOST/_PORT    HTTP listener of the master (serve only; defaults 127.0.0.1 and 18000)
+#   ONECAT_PP_SERVED_NAME   served model name (serve only; default: the binary's)
+#   ONECAT_PP_LOG_DIR       write each worker's output to <dir>/stage<N>.log (default: inherited)
+#   ONECAT_PP_STOP_GRACE_S  seconds a stage gets to exit after SIGTERM before SIGKILL (default 30)
+#
+# Flags after "--" go to every stage, so all stages plan with the same flags (--max-context,
+# --max-concurrency, --prefill-chunk, --kv-codec, --gpu-memory-util, --mtp-steps, ...). The
+# environment is inherited by every stage: NCCL_* variables, CUDA_DEVICE_ORDER, LD_LIBRARY_PATH
+# and ONECAT_SM70_LIB_DIR apply to all of them. Leave CUDA_VISIBLE_DEVICES unset: the card
+# numbers are those of the CUDA runtime, and one process must see the cards of its own stage.
+set -euo pipefail
+
+(( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )) ||
+  { echo "bash >= 5.1 required (wait -n -p)" >&2; exit 2; }
+case "${1:-}" in
+  -h | --help) sed -n '3,/^set -euo/p' "$0" | sed '$d;s/^# \{0,1\}//'; exit 0 ;;
+  --) shift ;;
+  "") ;;
+  *) echo "Unexpected argument '$1', see --help" >&2; exit 2 ;;
+esac
+common_args=("$@")
+
+root=$(cd "$(dirname "$0")/../.." && pwd)
+bin=${ONECAT_BIN:-$root/crates/target/release/onecat}
+model=${ONECAT_PP_MODEL:?set the model directory}
+devices=${ONECAT_PP_DEVICES:?set the cards of all stages, e.g. 1,3,4,0,2}
+tp=${ONECAT_PP_TP:-1}
+command=${ONECAT_PP_COMMAND:-serve}
+master=${ONECAT_PP_MASTER:-127.0.0.1:29500}
+pack_template=${ONECAT_PP_PACK_DIR:-}
+log_dir=${ONECAT_PP_LOG_DIR:-}
+grace=${ONECAT_PP_STOP_GRACE_S:-30}
+
+[[ -x "$bin" ]] || { echo "Binary $bin is not executable" >&2; exit 1; }
+[[ "$command" == serve || "$command" == bench ]] ||
+  { echo "ONECAT_PP_COMMAND must be serve or bench" >&2; exit 2; }
+[[ -z "$pack_template" || "$pack_template" == *%s* ]] ||
+  { echo "ONECAT_PP_PACK_DIR needs %s for the stage number" >&2; exit 2; }
+IFS=, read -ra cards <<<"$devices"
+(( tp >= 1 && ${#cards[@]} % tp == 0 )) ||
+  { echo "${#cards[@]} cards do not divide into stages of tp=$tp" >&2; exit 2; }
+pp=$(( ${#cards[@]} / tp ))
+(( pp >= 2 )) || { echo "Need at least two stages (got $pp)" >&2; exit 2; }
+[[ -z "$log_dir" ]] || mkdir -p "$log_dir"
+
+stage_args() { # <stage>
+  local stage=$1
+  printf '%s\n' "$command" --model "$model" --tp "$tp" --pp "$pp" --devices "$devices" \
+    --pp-stage "$stage" --pp-master "$master"
+  [[ -z "$pack_template" ]] || printf '%s\n' --pack-dir "${pack_template//%s/$stage}"
+}
+
+pids=()
+master_pid=
+stop_all() {
+  trap - EXIT INT TERM
+  local pid deadline=$((SECONDS + grace))
+  for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+  for pid in "${pids[@]}"; do
+    while kill -0 "$pid" 2>/dev/null; do
+      if (( SECONDS >= deadline )); then kill -KILL "$pid" 2>/dev/null || true; fi
+      sleep 0.2
+    done
+    wait "$pid" 2>/dev/null || true
+  done
+}
+trap stop_all EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+for (( stage = 1; stage < pp; stage++ )); do
+  mapfile -t args < <(stage_args "$stage")
+  if [[ -n "$log_dir" ]]; then
+    "$bin" "${args[@]}" "${common_args[@]}" >"$log_dir/stage$stage.log" 2>&1 &
+  else
+    "$bin" "${args[@]}" "${common_args[@]}" &
+  fi
+  pids+=("$!")
+done
+
+mapfile -t args < <(stage_args 0)
+if [[ "$command" == serve ]]; then
+  args+=(--host "${ONECAT_PP_HOST:-127.0.0.1}" --port "${ONECAT_PP_PORT:-18000}")
+  [[ -z "${ONECAT_PP_SERVED_NAME:-}" ]] || args+=(--served-name "$ONECAT_PP_SERVED_NAME")
+fi
+"$bin" "${args[@]}" "${common_args[@]}" &
+master_pid=$!
+pids+=("$master_pid")
+
+# The first stage to end decides: the master ends the run with its own status, a worker that
+# dies leaves the master without a stage, so the run fails.
+finished=
+status=0
+wait -n -p finished "${pids[@]}" || status=$?
+if [[ "$finished" == "$master_pid" ]]; then
+  exit "$status"
+fi
+echo "PP stage process $finished ended with status $status; stopping all stages" >&2
+exit 1

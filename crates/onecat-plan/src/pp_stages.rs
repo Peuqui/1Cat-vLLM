@@ -68,7 +68,7 @@ pub(crate) fn stage_cards(config: &EngineConfig, selected: &[&DeviceInfo]) -> Ve
     if config.pp_size <= 1 {
         return Vec::new();
     }
-    let per_stage: Vec<&[&DeviceInfo]> = if selected.len() == config.world_size() {
+    let per_stage: Vec<&[&DeviceInfo]> = if config.lists_all_stages() {
         selected.chunks(config.tp_size).collect()
     } else {
         vec![selected; config.pp_size]
