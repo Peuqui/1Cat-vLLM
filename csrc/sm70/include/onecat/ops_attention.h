@@ -502,6 +502,14 @@ OnecatStatus onecat_attn_mla_invrope_fp16(OnecatSession sess,
                                           const OnecatMlaAttnDesc* desc,
                                           OnecatStream stream);
 
+// Latent MLA without window, sink and RoPE (NoPE, K == V, head_dim 512).
+// comp_cache_fp16 is the paged latent cache, topk_indices lists the visible
+// positions per token (-1 or >= position + 1 are skipped). win_cache_fp16,
+// attn_sink_fp32 and cos_sin_cache must be null, window_size 0, ratio 1.
+OnecatStatus onecat_attn_mla_latent_fp16(OnecatSession sess,
+                                         const OnecatMlaAttnDesc* desc,
+                                         OnecatStream stream);
+
 OnecatStatus onecat_attn_mla_index_score_partial_fp16(
     OnecatSession sess, const OnecatMlaIndexPartialDesc* desc,
     OnecatStream stream);

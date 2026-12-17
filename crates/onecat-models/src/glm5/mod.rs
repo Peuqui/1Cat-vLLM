@@ -14,6 +14,8 @@ mod kda_tests;
 mod layer;
 #[cfg(test)]
 mod layer_tests;
+#[cfg(test)]
+mod mla_attn_tests;
 mod mlp;
 mod moe;
 #[cfg(test)]

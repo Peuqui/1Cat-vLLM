@@ -60,9 +60,12 @@ __global__ __launch_bounds__(256, 2) void v41_mla_attn_kernel(
     q7 = __ldg(q_u32 + lane + 224);
   }
 
-  const float sink_val = (h < num_q_heads) ? __ldg(attn_sink_fp32 + h) : -1e30f;
-  float m_val = (split_id == 0) ? sink_val : -1e30f;
-  float l_val = (split_id == 0) ? 1.0f : 0.0f;
+  // Without a sink (latent attention, e.g. GLM) the softmax starts empty.
+  const bool has_sink = (attn_sink_fp32 != nullptr) && (split_id == 0);
+  const float sink_val =
+      (has_sink && h < num_q_heads) ? __ldg(attn_sink_fp32 + h) : -1e30f;
+  float m_val = has_sink ? sink_val : -1e30f;
+  float l_val = has_sink ? 1.0f : 0.0f;
 
   float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
   float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
@@ -1081,6 +1084,80 @@ __global__ __launch_bounds__(128, 4) void v41_attn_prep_fp16_kernel(
 }
 
 
+// Generic-head launch (D == 512, any head count): 8 heads per CTA, split-K
+// for small token counts. Shared by the DSv4 fallback and the latent entry.
+static OnecatStatus v41_mla_attn_8head_launch(const OnecatMlaAttnDesc* desc,
+                                              int32_t ratio,
+                                              int32_t window_size,
+                                              cudaStream_t cu_stream) {
+  const int32_t num_tokens = desc->num_tokens;
+  const int32_t num_q_heads = desc->num_q_heads;
+  const int32_t max_blocks_per_seq = desc->max_blocks_per_seq;
+  const int32_t block_size = desc->block_size;
+  const int32_t topk = desc->topk;
+  const float softmax_scale = desc->softmax_scale;
+  const int32_t head_groups = (num_q_heads + 7) / 8;
+  int32_t num_splits = 1;
+  if (num_tokens <= 8 && desc->workspace != nullptr) {
+    const int32_t desired = (num_tokens <= 2) ? 16 : 8;
+    const size_t total_slots =
+        static_cast<size_t>(num_tokens) * num_q_heads * desired;
+    const size_t m_bytes =
+        ((total_slots * sizeof(float) + 255u) & ~size_t(255u));
+    const size_t l_bytes = m_bytes;
+    const size_t o_bytes = total_slots * 512u * sizeof(float);
+    if (m_bytes + l_bytes + o_bytes <= desc->workspace_bytes) {
+      num_splits = desired;
+    }
+  }
+
+  OnecatStatus st = ONECAT_OK;
+  if (num_splits > 1) {
+    const size_t total_slots =
+        static_cast<size_t>(num_tokens) * num_q_heads * num_splits;
+    const size_t m_bytes =
+        ((total_slots * sizeof(float) + 255u) & ~size_t(255u));
+    auto* ws = static_cast<uint8_t*>(desc->workspace);
+    auto* pm = reinterpret_cast<float*>(ws);
+    auto* pl = reinterpret_cast<float*>(ws + m_bytes);
+    auto* po = reinterpret_cast<float*>(ws + 2u * m_bytes);
+    const dim3 grid(static_cast<unsigned int>(num_tokens),
+                    static_cast<unsigned int>(head_groups),
+                    static_cast<unsigned int>(num_splits));
+    v41_mla_attn_kernel<true><<<grid, 256, 0, cu_stream>>>(
+        static_cast<const __half*>(desc->q_fp16),
+        static_cast<const __half*>(desc->win_cache_fp16),
+        static_cast<const __half*>(desc->comp_cache_fp16), desc->block_table,
+        desc->token_to_seq, desc->positions, desc->topk_indices,
+        desc->attn_sink_fp32, static_cast<__half*>(desc->out_fp16), pm, pl, po,
+        num_tokens, num_q_heads, max_blocks_per_seq, block_size, ratio,
+        window_size, topk, softmax_scale, num_splits);
+    st = onecat::detail::check_cuda(cudaGetLastError(),
+                                    "onecat_attn_mla_fp16(splitk)");
+    if (st != ONECAT_OK) return st;
+    const dim3 cgrid(static_cast<unsigned int>(num_tokens),
+                     static_cast<unsigned int>(num_q_heads));
+    v41_mla_attn_combine_kernel<<<cgrid, 256, 0, cu_stream>>>(
+        pm, pl, po, static_cast<__half*>(desc->out_fp16), num_tokens,
+        num_q_heads, num_splits);
+    st = onecat::detail::check_cuda(cudaGetLastError(),
+                                    "onecat_attn_mla_fp16(combine)");
+  } else {
+    const dim3 grid(static_cast<unsigned int>(num_tokens),
+                    static_cast<unsigned int>(head_groups));
+    v41_mla_attn_kernel<false><<<grid, 256, 0, cu_stream>>>(
+        static_cast<const __half*>(desc->q_fp16),
+        static_cast<const __half*>(desc->win_cache_fp16),
+        static_cast<const __half*>(desc->comp_cache_fp16), desc->block_table,
+        desc->token_to_seq, desc->positions, desc->topk_indices,
+        desc->attn_sink_fp32, static_cast<__half*>(desc->out_fp16), nullptr,
+        nullptr, nullptr, num_tokens, num_q_heads, max_blocks_per_seq,
+        block_size, ratio, window_size, topk, softmax_scale, 1);
+    st = onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla_fp16");
+  }
+  return st;
+}
+
 static OnecatStatus v41_mla_attn_dispatch_impl(
     OnecatSession sess, const OnecatMlaAttnDesc* desc, bool use_invrope,
     OnecatStream stream) {
@@ -1230,66 +1307,8 @@ static OnecatStatus v41_mla_attn_dispatch_impl(
                                       "v41_mla_attn_hmma_prefill_kernel");
   }
 
-  // Fallback for non-16 head counts (D == 512).
-  const int32_t head_groups = (num_q_heads + 7) / 8;
-  int32_t num_splits = 1;
-  if (num_tokens <= 8 && desc->workspace != nullptr) {
-    const int32_t desired = (num_tokens <= 2) ? 16 : 8;
-    const size_t total_slots =
-        static_cast<size_t>(num_tokens) * num_q_heads * desired;
-    const size_t m_bytes =
-        ((total_slots * sizeof(float) + 255u) & ~size_t(255u));
-    const size_t l_bytes = m_bytes;
-    const size_t o_bytes = total_slots * 512u * sizeof(float);
-    if (m_bytes + l_bytes + o_bytes <= desc->workspace_bytes) {
-      num_splits = desired;
-    }
-  }
-
-  OnecatStatus st = ONECAT_OK;
-  if (num_splits > 1) {
-    const size_t total_slots =
-        static_cast<size_t>(num_tokens) * num_q_heads * num_splits;
-    const size_t m_bytes =
-        ((total_slots * sizeof(float) + 255u) & ~size_t(255u));
-    auto* ws = static_cast<uint8_t*>(desc->workspace);
-    auto* pm = reinterpret_cast<float*>(ws);
-    auto* pl = reinterpret_cast<float*>(ws + m_bytes);
-    auto* po = reinterpret_cast<float*>(ws + 2u * m_bytes);
-    const dim3 grid(static_cast<unsigned int>(num_tokens),
-                    static_cast<unsigned int>(head_groups),
-                    static_cast<unsigned int>(num_splits));
-    v41_mla_attn_kernel<true><<<grid, 256, 0, cu_stream>>>(
-        static_cast<const __half*>(desc->q_fp16),
-        static_cast<const __half*>(desc->win_cache_fp16),
-        static_cast<const __half*>(desc->comp_cache_fp16), desc->block_table,
-        desc->token_to_seq, desc->positions, desc->topk_indices,
-        desc->attn_sink_fp32, static_cast<__half*>(desc->out_fp16), pm, pl, po,
-        num_tokens, num_q_heads, max_blocks_per_seq, block_size, ratio,
-        window_size, topk, softmax_scale, num_splits);
-    st = onecat::detail::check_cuda(cudaGetLastError(),
-                                    "onecat_attn_mla_fp16(splitk)");
-    if (st != ONECAT_OK) return st;
-    const dim3 cgrid(static_cast<unsigned int>(num_tokens),
-                     static_cast<unsigned int>(num_q_heads));
-    v41_mla_attn_combine_kernel<<<cgrid, 256, 0, cu_stream>>>(
-        pm, pl, po, static_cast<__half*>(desc->out_fp16), num_tokens,
-        num_q_heads, num_splits);
-    st = onecat::detail::check_cuda(cudaGetLastError(),
-                                    "onecat_attn_mla_fp16(combine)");
-  } else {
-    const dim3 grid(static_cast<unsigned int>(num_tokens),
-                    static_cast<unsigned int>(head_groups));
-    v41_mla_attn_kernel<false><<<grid, 256, 0, cu_stream>>>(
-        static_cast<const __half*>(desc->q_fp16),
-        static_cast<const __half*>(desc->win_cache_fp16),
-        static_cast<const __half*>(desc->comp_cache_fp16), desc->block_table,
-        desc->token_to_seq, desc->positions, desc->topk_indices,
-        desc->attn_sink_fp32, static_cast<__half*>(desc->out_fp16), nullptr,
-        nullptr, nullptr, num_tokens, num_q_heads, max_blocks_per_seq,
-        block_size, ratio, window_size, topk, softmax_scale, 1);
-    st = onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla_fp16");
-  }
+  const OnecatStatus st = v41_mla_attn_8head_launch(desc, ratio, window_size,
+                                                    cu_stream);
   if (st != ONECAT_OK) return st;
   if (cos_sin_cache != nullptr) {
     OnecatRopeTailDesc rope_desc{};
@@ -1305,6 +1324,42 @@ static OnecatStatus v41_mla_attn_dispatch_impl(
     return onecat_rope_apply_tail64_fp16(&rope_desc, stream);
   }
   return ONECAT_OK;
+}
+
+// Latent MLA (NoPE, K == V, e.g. GLM): the paged latent cache is passed as
+// comp_cache with every position visible to the top-k list. No window, sink or
+// RoPE, so the fields of those parts must stay unset.
+static OnecatStatus v41_mla_latent_dispatch_impl(
+    OnecatSession sess, const OnecatMlaAttnDesc* desc, OnecatStream stream) {
+  if (desc == nullptr) {
+    onecat::detail::set_last_error("onecat_attn_mla_latent_fp16: null desc");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->num_tokens <= 0) {
+    return ONECAT_OK;
+  }
+  const bool unused_parts_set = desc->win_cache_fp16 != nullptr ||
+                                desc->attn_sink_fp32 != nullptr ||
+                                desc->cos_sin_cache != nullptr ||
+                                desc->window_size != 0 || desc->ratio != 1;
+  if (unused_parts_set || !desc->q_fp16 || !desc->comp_cache_fp16 ||
+      !desc->topk_indices || !desc->block_table || !desc->token_to_seq ||
+      !desc->positions || !desc->out_fp16 || desc->num_q_heads <= 0 ||
+      desc->head_dim != 512 || desc->max_blocks_per_seq <= 0 ||
+      desc->block_size <= 0 || desc->topk <= 0) {
+    onecat::detail::set_last_error("onecat_attn_mla_latent_fp16: invalid args");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const int target_dev = (sess != nullptr)
+                             ? onecat::detail::unwrap_device(sess)
+                             : onecat::detail::unwrap_stream_device(stream);
+  onecat::detail::ScopedDevice dev_guard(target_dev);
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err,
+                                      "onecat_attn_mla_latent_fp16");
+  }
+  return v41_mla_attn_8head_launch(desc, 1, 0,
+                                   onecat::detail::unwrap_stream(stream));
 }
 
 }  // namespace
@@ -1325,6 +1380,12 @@ OnecatStatus onecat_attn_mla_invrope_fp16(OnecatSession sess,
                                           const OnecatMlaAttnDesc* desc,
                                           OnecatStream stream) {
   return v41_mla_attn_dispatch_impl(sess, desc, true, stream);
+}
+
+OnecatStatus onecat_attn_mla_latent_fp16(OnecatSession sess,
+                                         const OnecatMlaAttnDesc* desc,
+                                         OnecatStream stream) {
+  return v41_mla_latent_dispatch_impl(sess, desc, stream);
 }
 
 OnecatStatus onecat_attn_mla_prep_fp16(const OnecatMlaPrepDesc* desc,
