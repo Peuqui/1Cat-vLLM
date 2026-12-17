@@ -96,12 +96,12 @@ enum Glm5Mlp {
 pub struct Glm5LayerScratch {
     hc: Glm5HcScratch,
     workspace: Glm5Workspace,
-    block_in: DeviceBuffer,
+    pub(super) block_in: DeviceBuffer,
     block_out: DeviceBuffer,
     kda: Glm5KdaScratch,
     mla: Glm5MlaScratch,
     dense: Glm5MlpScratch,
-    moe: Glm5MoeScratch,
+    pub(super) moe: Glm5MoeScratch,
 }
 
 impl Glm5LayerScratch {
@@ -199,22 +199,32 @@ impl Glm5Layer {
         hidden: DeviceMutPtr,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.forward_attention(sess, scratch, state, batch, hidden, stream)?;
+        self.forward_mlp(sess, scratch, batch.num_tokens, hidden, stream)
+    }
+
+    /// First half: collapse, attention, expand.
+    fn forward_attention(
+        &self,
+        sess: &Session,
+        scratch: &Glm5LayerScratch,
+        state: &Glm5LayerState,
+        batch: &Glm5Batch,
+        hidden: DeviceMutPtr,
+        stream: OnecatStream,
+    ) -> Result<()> {
         let num_tokens = batch.num_tokens;
         let exec = Glm5Exec {
             sess,
             workspace: &scratch.workspace,
             stream,
         };
-        let hc = &self.spec.hc;
-        let block_in = DeviceMutPtr::from_buf(&scratch.block_in);
         let block_out = DeviceMutPtr::from_buf(&scratch.block_out);
-        let streams = hidden.as_const();
-
         self.hc_attn.collapse(
             &scratch.hc,
-            streams,
+            hidden.as_const(),
             self.input_norm,
-            block_in,
+            DeviceMutPtr::from_buf(&scratch.block_in),
             num_tokens,
             stream,
         )?;
@@ -227,18 +237,34 @@ impl Glm5Layer {
             block_out,
         )?;
         scratch.hc.expand(
-            hc,
+            &self.spec.hc,
             DevicePtr::from_buf(&scratch.block_out),
             hidden,
             num_tokens,
             stream,
-        )?;
+        )
+    }
 
+    /// Second half: collapse, dense MLP or MoE, expand.
+    fn forward_mlp(
+        &self,
+        sess: &Session,
+        scratch: &Glm5LayerScratch,
+        num_tokens: i32,
+        hidden: DeviceMutPtr,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let exec = Glm5Exec {
+            sess,
+            workspace: &scratch.workspace,
+            stream,
+        };
+        let block_out = DeviceMutPtr::from_buf(&scratch.block_out);
         self.hc_ffn.collapse(
             &scratch.hc,
-            streams,
+            hidden.as_const(),
             self.post_attention_norm,
-            block_in,
+            DeviceMutPtr::from_buf(&scratch.block_in),
             num_tokens,
             stream,
         )?;
@@ -263,7 +289,9 @@ impl Glm5Layer {
                 DevicePtr::from_buf(&scratch.block_out)
             }
         };
-        scratch.hc.expand(hc, mlp_out, hidden, num_tokens, stream)
+        scratch
+            .hc
+            .expand(&self.spec.hc, mlp_out, hidden, num_tokens, stream)
     }
 
     fn attend(

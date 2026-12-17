@@ -49,7 +49,7 @@ struct Expert {
     w2: Vec<f32>,
 }
 
-struct Nvfp4Experts<'a> {
+pub(super) struct Nvfp4Experts<'a> {
     gpu: &'a Gpu<'a>,
     prefix: String,
     hidden: usize,
@@ -61,7 +61,12 @@ struct Nvfp4Experts<'a> {
 }
 
 impl<'a> Nvfp4Experts<'a> {
-    fn load(gpu: &'a Gpu<'a>, prefix: &str, hidden: usize, inter: usize) -> Result<Self> {
+    pub(super) fn load(
+        gpu: &'a Gpu<'a>,
+        prefix: &str,
+        hidden: usize,
+        inter: usize,
+    ) -> Result<Self> {
         let global = |name: &str| -> Result<f32> {
             let g = gpu.arena.get(name)?.0.global_scale;
             Ok(if g != 0.0 { g } else { 1.0 })
@@ -152,7 +157,7 @@ fn route(logits: &[f32], bias: &[f32], spec: &Glm5MoeSpec) -> Vec<(usize, f32)> 
         .collect()
 }
 
-struct Reference {
+pub(super) struct Reference {
     router: Vec<f32>,
     bias: Vec<f32>,
     shared_gate_up: Fp8Linear,
@@ -160,7 +165,7 @@ struct Reference {
 }
 
 impl Reference {
-    fn load(gpu: &Gpu, mlp: &str) -> Result<Self> {
+    pub(super) fn load(gpu: &Gpu, mlp: &str) -> Result<Self> {
         Ok(Self {
             router: u16s(&gpu.whole(&format!("{mlp}.gate.weight"))?)
                 .into_iter()
@@ -181,6 +186,42 @@ impl Reference {
         let mid = mid_activation(&self.shared_gate_up.apply(x), limit);
         self.shared_down.apply(&mid)
     }
+}
+
+/// Per token: the picked experts and their weights.
+pub(super) type Routing = Vec<Vec<(usize, f32)>>;
+
+/// Routing and block output (shared experts plus the routed ones) of each token in f32.
+pub(super) fn reference_block(
+    reference: &Reference,
+    experts: &Nvfp4Experts,
+    x: &[Vec<f32>],
+    spec: &Glm5MoeSpec,
+    moe_inter: usize,
+) -> Result<(Routing, Vec<Vec<f32>>)> {
+    let hidden = spec.hidden_size as usize;
+    let routing: Routing = x.iter().map(|row| reference.routing(row, spec)).collect();
+    let mut expected: Vec<Vec<f32>> = x
+        .iter()
+        .map(|row| reference.shared(row, spec.swiglu_limit))
+        .collect();
+    let mut wanted: Vec<usize> = routing.iter().flatten().map(|&(e, _)| e).collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    for e in wanted {
+        let expert = experts.expert(e)?;
+        for (t, picks) in routing.iter().enumerate() {
+            let Some(&(_, weight)) = picks.iter().find(|&&(pe, _)| pe == e) else {
+                continue;
+            };
+            let mid = mid_activation(&dot_rows(&expert.w13, hidden, &x[t]), spec.swiglu_limit);
+            let down = dot_rows(&expert.w2, moe_inter, &mid);
+            for (acc, v) in expected[t].iter_mut().zip(down) {
+                *acc += weight * v;
+            }
+        }
+    }
+    Ok((routing, expected))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -271,29 +312,8 @@ fn moe_layer_matches_the_cpu_reference() -> Result<()> {
             .chunks(hidden)
             .map(|row| row.iter().map(|&b| f16_to_f32(b)).collect())
             .collect();
-        let routing: Vec<Vec<(usize, f32)>> =
-            x.iter().map(|row| reference.routing(row, &spec)).collect();
-        let mut expected: Vec<Vec<f32>> = x
-            .iter()
-            .map(|row| reference.shared(row, spec.swiglu_limit))
-            .collect();
-
-        let mut wanted: Vec<usize> = routing.iter().flatten().map(|&(e, _)| e).collect();
-        wanted.sort_unstable();
-        wanted.dedup();
-        for e in wanted {
-            let expert = experts.expert(e)?;
-            for (t, picks) in routing.iter().enumerate() {
-                let Some(&(_, weight)) = picks.iter().find(|&&(pe, _)| pe == e) else {
-                    continue;
-                };
-                let mid = mid_activation(&dot_rows(&expert.w13, hidden, &x[t]), spec.swiglu_limit);
-                let down = dot_rows(&expert.w2, cfg.moe_intermediate_size, &mid);
-                for (acc, v) in expected[t].iter_mut().zip(down) {
-                    *acc += weight * v;
-                }
-            }
-        }
+        let (routing, expected) =
+            reference_block(&reference, &experts, &x, &spec, cfg.moe_intermediate_size)?;
 
         // Routing: the same expert set per token (order inside a token is not defined).
         for (t, picks) in routing.iter().enumerate() {

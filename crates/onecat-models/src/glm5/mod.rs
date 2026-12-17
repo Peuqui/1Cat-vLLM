@@ -18,6 +18,8 @@ mod kda;
 mod kda_tests;
 mod layer;
 #[cfg(test)]
+mod layer_mla_tests;
+#[cfg(test)]
 mod layer_tests;
 mod mla;
 #[cfg(test)]

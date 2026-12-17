@@ -52,7 +52,7 @@ fn round_f16(values: Vec<f32>) -> Vec<f32> {
 }
 
 /// Weights of the layer in f32, applied row by row.
-struct Reference {
+pub(super) struct Reference {
     spec: Glm5MlaSpec,
     q_a: Fp8Linear,
     q_b: Fp8Linear,
@@ -67,7 +67,7 @@ struct Reference {
 }
 
 impl Reference {
-    fn load(gpu: &Gpu, spec: &Glm5MlaSpec) -> Result<Self> {
+    pub(super) fn load(gpu: &Gpu, spec: &Glm5MlaSpec) -> Result<Self> {
         let attn = format!("layers.{LAYER}.self_attn");
         let fp8 = |name: &str| Fp8Linear::load(gpu, &format!("{attn}.{name}"));
         let dense =
@@ -86,7 +86,7 @@ impl Reference {
     }
 
     /// The cached row of a token: `rms_norm(kv_a_proj(x))`, rounded like the FP16 cache.
-    fn latent_row(&self, x: &[f32]) -> Vec<f32> {
+    pub(super) fn latent_row(&self, x: &[f32]) -> Vec<f32> {
         round_f16(rms_norm(
             &self.kv_a.apply(x),
             &self.kv_a_norm,
@@ -95,7 +95,7 @@ impl Reference {
     }
 
     /// Block output of one token over the latent rows it sees (its own included).
-    fn forward(&self, x: &[f32], rows: &[Vec<f32>]) -> Vec<f32> {
+    pub(super) fn forward(&self, x: &[f32], rows: &[Vec<f32>]) -> Vec<f32> {
         let spec = &self.spec;
         let (heads, nope, latent, v) = (
             spec.num_heads as usize,

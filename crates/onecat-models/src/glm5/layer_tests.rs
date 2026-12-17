@@ -25,7 +25,7 @@ use super::{
 
 const LAYER: usize = 0;
 const SPLIT: &str = "1,1,43";
-const STREAMS: usize = 4;
+pub(super) const STREAMS: usize = 4;
 const STEPS: [usize; 3] = [7, 1, 2];
 const SLOT: i32 = 1;
 
@@ -39,21 +39,21 @@ fn rms_norm(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
 }
 
 /// `hc_{attn,ffn}` of one block in f32.
-struct HyperConn {
+pub(super) struct HyperConn {
     fn_weight: Vec<f32>,
     base: Vec<f32>,
     scale: Vec<f32>,
 }
 
 /// Mixes of one token: `pre [4]`, `post [4]`, `comb [4][4]`.
-struct Mixes {
+pub(super) struct Mixes {
     pre: Vec<f32>,
     post: Vec<f32>,
     comb: [[f32; STREAMS]; STREAMS],
 }
 
 impl HyperConn {
-    fn load(gpu: &Gpu, prefix: &str) -> Result<Self> {
+    pub(super) fn load(gpu: &Gpu, prefix: &str) -> Result<Self> {
         Ok(Self {
             fn_weight: f16s(&gpu.whole(&format!("{prefix}_fn"))?),
             base: f32s(&gpu.whole(&format!("{prefix}_base"))?),
@@ -61,7 +61,7 @@ impl HyperConn {
         })
     }
 
-    fn mixes(&self, streams: &[Vec<f32>], spec: &super::Glm5HcSpec) -> Mixes {
+    pub(super) fn mixes(&self, streams: &[Vec<f32>], spec: &super::Glm5HcSpec) -> Mixes {
         let flat: Vec<f32> = streams.iter().flatten().copied().collect();
         let rstd = 1.0
             / (flat.iter().map(|v| v * v).sum::<f32>() / flat.len() as f32 + spec.rms_eps).sqrt();
@@ -92,7 +92,13 @@ impl HyperConn {
         Mixes { pre, post, comb }
     }
 
-    fn collapse(&self, streams: &[Vec<f32>], mixes: &Mixes, norm: &[f32], eps: f32) -> Vec<f32> {
+    pub(super) fn collapse(
+        &self,
+        streams: &[Vec<f32>],
+        mixes: &Mixes,
+        norm: &[f32],
+        eps: f32,
+    ) -> Vec<f32> {
         let hidden = streams[0].len();
         let sum: Vec<f32> = (0..hidden)
             .map(|d| streams.iter().zip(&mixes.pre).map(|(s, p)| s[d] * p).sum())
@@ -123,7 +129,7 @@ fn sinkhorn(comb: &mut [[f32; STREAMS]; STREAMS], eps: f32, iters: i32) {
 }
 
 /// `h_j = post_j * block_out + Σ_i comb_ij * h_i`.
-fn expand(streams: &[Vec<f32>], mixes: &Mixes, block_out: &[f32]) -> Vec<Vec<f32>> {
+pub(super) fn expand(streams: &[Vec<f32>], mixes: &Mixes, block_out: &[f32]) -> Vec<Vec<f32>> {
     (0..STREAMS)
         .map(|j| {
             (0..block_out.len())
@@ -143,7 +149,7 @@ struct DenseMlp {
     down: Fp8Linear,
 }
 
-fn f16_round(x: f32) -> f32 {
+pub(super) fn f16_round(x: f32) -> f32 {
     // Block boundaries are FP16 on the device; mirror that so the reference sees the same inputs.
     f16_to_f32(f32_to_f16(x))
 }
