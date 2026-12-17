@@ -8,16 +8,17 @@ use std::os::unix::fs::FileExt;
 use anyhow::{Context, Result, bail};
 use onecat_ops::linear::{self as ops_linear, Wna16RepackArgs};
 use onecat_ops::mem as ops_mem;
-use onecat_ops::moe as ops_moe;
 use onecat_ops::{
-    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatError, OnecatMoeNvfp4PrepackDesc,
-    OnecatQuantLayout, OnecatStatus, Session, stream_sync,
+    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatError, OnecatQuantLayout,
+    OnecatStatus, Session, stream_sync,
 };
 use tracing::{debug, warn};
 
 use crate::format::OnecwTensorMeta;
 use crate::loader::LoadedTensor;
-use crate::nvfp4_layout::nvfp4_prepack_layout;
+use crate::nvfp4_layout::{
+    Nvfp4ExpertShape, Nvfp4ExpertStage, Nvfp4ExpertTarget, nvfp4_prepack_layout,
+};
 
 #[inline]
 fn is_unsupported(err: &anyhow::Error) -> bool {
@@ -573,51 +574,31 @@ fn repack_nvfp4_experts(
     }
 
     // Both layouts are expert-major and contiguous, so one expert at a time converts in a
-    // staging buffer of one expert (N*K/2 code bytes, N*K/16 scale bytes) instead of a whole tensor.
+    // staging buffer of one expert instead of a whole tensor.
     let max_expert_elems = items.iter().map(|i| (i.n as usize) * (i.k as usize)).max();
-    let stage_codes = sess.alloc_buffer(max_expert_elems.unwrap_or(0) / 2)?;
-    let stage_scales = sess.alloc_buffer(max_expert_elems.unwrap_or(0) / 16)?;
+    let stage = Nvfp4ExpertStage::new(sess, max_expert_elems.unwrap_or(0))?;
     let stream = sess.compute_stream();
+    let target = Nvfp4ExpertTarget {
+        layout: target,
+        vec4_interleaved: false,
+    };
     for item in &items {
-        let expert_codes = (item.n as usize) * (item.k as usize) / 2;
-        let expert_scales = (item.n as usize) * (item.k as usize) / 16;
-        for expert in 0..item.experts as usize {
-            let codes =
-                DeviceMutPtr::from_buf_offset(arena, item.codes_offset + expert * expert_codes);
-            let scales =
-                DeviceMutPtr::from_buf_offset(arena, item.scales_offset + expert * expert_scales);
-            ops_moe::moe_nvfp4_qpn_prepack(
-                &OnecatMoeNvfp4PrepackDesc {
-                    raw_codes: codes.as_const().as_ptr(),
-                    raw_scales: scales.as_const().as_ptr(),
-                    dst_qcodes: DeviceMutPtr::from_buf(&stage_codes).as_mut_ptr(),
-                    dst_qscales: DeviceMutPtr::from_buf(&stage_scales).as_mut_ptr(),
-                    num_experts: 1,
-                    n_rows: item.n,
-                    k_cols: item.k,
-                    vec4_interleaved: false,
-                    is_w13: false,
-                    layout: target,
-                    source_layout: OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2,
-                },
-                stream,
-            )?;
-            ops_mem::memcpy_d2d_async(
-                codes,
-                DevicePtr::from_buf(&stage_codes),
-                expert_codes,
-                stream,
-            )?;
-            ops_mem::memcpy_d2d_async(
-                scales,
-                DevicePtr::from_buf(&stage_scales),
-                expert_scales,
-                stream,
-            )?;
-        }
+        stage.convert_in_place(
+            DeviceMutPtr::from_buf_offset(arena, item.codes_offset),
+            DeviceMutPtr::from_buf_offset(arena, item.scales_offset),
+            Nvfp4ExpertShape {
+                experts: item.experts as usize,
+                n_rows: item.n,
+                k_cols: item.k,
+                is_w13: false,
+            },
+            OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2,
+            target,
+            stream,
+        )?;
         for name in [&item.codes_name, &item.scales_name] {
             if let Some(t) = tensors.get_mut(name) {
-                t.layout = target;
+                t.layout = target.layout;
             }
         }
     }
@@ -628,6 +609,8 @@ fn repack_nvfp4_experts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onecat_ops::OnecatMoeNvfp4PrepackDesc;
+    use onecat_ops::moe as ops_moe;
 
     /// The in-arena conversion of QPN2 experts must give the bytes of a direct RAW -> FRAG75
     /// prepack. Runs on a Turing device 0 only (a Volta card keeps QPN2).
