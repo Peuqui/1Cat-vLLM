@@ -2727,7 +2727,7 @@ bool test_nvfp4_skinny_and_grouped_moe(OnecatSession sess,
       }
 
       // Also test standalone skinny W13 + W2 WITH fused shared expert (shared_act/down/gate)!
-      if (test_standalone_shared && M <= 16) {
+      if (test_standalone_shared && M <= 96) {
         std::vector<half> h_sact(static_cast<size_t>(M) * I);
         std::vector<half> h_sdown(static_cast<size_t>(H) * I);
         std::vector<half> h_sgate(H);
@@ -2836,7 +2836,8 @@ bool test_nvfp4_skinny_and_grouped_moe(OnecatSession sess,
         double rmax = 1.0;
         for (double v : ref_fused) rmax = std::max(rmax, std::abs(v));
         char lbl[96];
-        std::snprintf(lbl, sizeof(lbl), "nvfp4_skinny_%s VEC4+sh M=%d", tag, M);
+        std::snprintf(lbl, sizeof(lbl), "nvfp4_skinny_%s %s+sh M=%d", tag,
+                      nvfp4_turing_card() ? "FRAG75" : "VEC4", M);
         check_metrics(lbl, compare_f64(ref_fused, got),
                       8e-3 * rmax + 2e-2, 0.9998);
       }
