@@ -272,7 +272,7 @@ fn evaluate_for_concurrency(
     } else {
         512
     };
-    let mut resolved_chunk = cfg.prefill_chunk.max(1);
+    let mut chunk = cfg.prefill_chunk.max(1);
     let mut cur = evaluate_single(
         &cfg,
         model_cfg,
@@ -281,13 +281,16 @@ fn evaluate_for_concurrency(
         nvlink_full_mesh,
         spec_budget,
         dcp_size,
-        resolved_chunk,
+        chunk,
         total_vram_bytes,
         free_vram_bytes,
         pack_probe,
     )?;
-    while cur.vram.num_kv_blocks < min_kv_blocks && resolved_chunk > 512 {
-        let next_chunk = (resolved_chunk / 2).max(512);
+    // Halve down to 512 until the minimum fits. A step that frees too little for one more block
+    // does not end the search: the next halving may (GLM PP5 has 0 blocks at 4096 and 2048 and
+    // fits at 1024). Of equal block counts the larger chunk is kept.
+    while cur.vram.num_kv_blocks < min_kv_blocks && chunk > 512 {
+        chunk = (chunk / 2).max(512);
         let cand = evaluate_single(
             &cfg,
             model_cfg,
@@ -296,16 +299,13 @@ fn evaluate_for_concurrency(
             nvlink_full_mesh,
             spec_budget,
             dcp_size,
-            next_chunk,
+            chunk,
             total_vram_bytes,
             free_vram_bytes,
             pack_probe,
         )?;
         if cand.vram.num_kv_blocks > cur.vram.num_kv_blocks {
-            resolved_chunk = next_chunk;
             cur = cand;
-        } else {
-            break;
         }
     }
     Ok(cur)
@@ -441,6 +441,12 @@ fn validate_pp_inputs(
     }
     if model_cfg.family == ModelFamily::Glm5Next {
         validate_glm_geometry(model_cfg, config.block_size)?;
+        if config.tp_size != 1 {
+            bail!(
+                "GLM-5.3 packs one card per pipeline stage (TP1), got --tp {}",
+                config.tp_size
+            );
+        }
     }
     Ok(())
 }

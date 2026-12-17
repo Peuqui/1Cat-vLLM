@@ -11,12 +11,14 @@ pub mod fixtures;
 mod generic_budget;
 mod glm_budget;
 mod glm_scratch;
+mod glm_weights;
 pub mod inkling2_layout;
 pub mod lane;
 mod layer_types;
 pub mod model_config;
 pub mod plan;
 mod pp_stages;
+mod quantized_layers;
 mod qwen4_budget;
 mod vram_budget;
 
@@ -35,13 +37,17 @@ pub use glm_budget::{
     indexer_score_rows, kda_slot_bytes, mla_kv_bytes_per_block, mla_slot_bytes,
 };
 pub use glm_scratch::{
-    GLM_ATTN_WORKSPACE_BYTES, GLM_HC_MIX_COLS, GLM_HC_STREAMS, GLM_KDA_GATE_RANK,
+    GLM_ATTN_WORKSPACE_BYTES, GLM_HC_MIX_COLS, GLM_HC_SCALES, GLM_HC_STREAMS, GLM_KDA_GATE_RANK,
     GLM_WORKSPACE_BYTES, GlmHeadScratchBytes, GlmScratchDims, GlmStageLayers, GlmStageScratchBytes,
     HcScratchBytes, IndexerDims, IndexerScratchBytes, KdaScratchBytes, MlaDims, MlaScratchBytes,
     MlpScratchBytes, MoeScratchBytes, glm_head_scratch_bytes, glm_stage_scratch_bytes,
     hc_scratch_bytes, indexer_row_width, indexer_scores_bytes, indexer_scratch_bytes,
     indexer_topk_pools, kda_bfg_width, kda_scratch_bytes, mla_scratch_bytes, mlp_scratch_bytes,
     moe_scratch_bytes,
+};
+pub use glm_weights::{
+    GlmPackedTensor, ONECW_TENSOR_ALIGN, glm_arena_bytes, glm_embedding_tensor, glm_head_tensors,
+    glm_layer_tensors,
 };
 pub use inkling2_layout::Inkling2CacheLayout;
 pub use lane::{PrefillLanePlan, PrefillLaneTier};
@@ -51,4 +57,5 @@ pub use plan::{
     SM70ExecutionPlan, VramBudget,
 };
 pub use pp_stages::{PpStage, PpStagePlan};
+pub use quantized_layers::{LinearFormat, QuantizedLayers};
 pub use vram_budget::{DEFAULT_AUTO_MAX_CONCURRENCY, format_tight_capacity_warning};

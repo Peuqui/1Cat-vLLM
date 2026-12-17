@@ -14,7 +14,9 @@ use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatHcCollapseExpandDesc, OnecatHcMixesDesc,
     OnecatStream, Session,
 };
-use onecat_plan::{GLM_HC_MIX_COLS as MIX_COLS, GLM_HC_STREAMS, ModelConfig, hc_scratch_bytes};
+use onecat_plan::{
+    GLM_HC_MIX_COLS as MIX_COLS, GLM_HC_SCALES, GLM_HC_STREAMS, ModelConfig, hc_scratch_bytes,
+};
 use onecat_weights::WeightArena;
 
 /// Residual streams per token.
@@ -141,7 +143,7 @@ impl Glm5HyperConn {
             spec: *spec,
             fn_weight: tensor("fn", &[MIX_COLS as i64, STREAMS as i64 * hidden])?,
             base: tensor("base", &[MIX_COLS as i64])?,
-            scale: tensor("scale", &[3])?,
+            scale: tensor("scale", &[GLM_HC_SCALES as i64])?,
         })
     }
 

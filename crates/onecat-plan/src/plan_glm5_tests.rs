@@ -21,7 +21,7 @@ fn glm5_next_cfg() -> ModelConfig {
         "architectures": ["Glm5NextForConditionalGeneration"],
         "model_type": "glm5_next",
         "quantization_config": {"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION",
-            "quantized_layers": {"model.language_model.layers.3.mlp.experts.0.gate_proj": {"quant_algo": "NVFP4"}}},
+            "quantized_layers": {"model.language_model.layers.3.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16}}},
         "text_config": {
             "model_type": "glm5_next_text",
             "vocab_size": 154880,

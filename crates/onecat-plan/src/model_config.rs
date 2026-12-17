@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::layer_types::{parse_dense_mlp_layers, parse_layer_types};
+use crate::quantized_layers::QuantizedLayers;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -96,6 +97,11 @@ pub struct ModelConfig {
     pub quant_scheme: QuantScheme,
     #[serde(default)]
     pub quant_bits_per_weight: f32,
+    /// Per-module weight formats of the checkpoint (`quantization_config.quantized_layers`).
+    /// Read for GLM-5.3 only, whose packer writes each tensor in its own format; empty for the
+    /// other families, which `quant_scheme` describes as a whole.
+    #[serde(default)]
+    pub quantized_layers: QuantizedLayers,
     pub vocab_size: usize,
     #[serde(default)]
     pub unpadded_vocab_size: usize,
@@ -466,6 +472,11 @@ impl ModelConfig {
         }
 
         let (quant_scheme, quant_bits_per_weight) = detect_quant_scheme(root, text);
+        let quantized_layers = if family == ModelFamily::Glm5Next {
+            QuantizedLayers::parse(root, text, num_hidden_layers)?
+        } else {
+            QuantizedLayers::default()
+        };
 
         let bos_token_id = text
             .get("bos_token_id")
@@ -491,6 +502,7 @@ impl ModelConfig {
             model_type,
             quant_scheme,
             quant_bits_per_weight,
+            quantized_layers,
             vocab_size,
             unpadded_vocab_size,
             hidden_size,

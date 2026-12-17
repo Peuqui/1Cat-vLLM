@@ -13,6 +13,7 @@ use crate::capacity::{MIN_KV_BLOCKS, VramBudget, loaded_kv_bytes};
 use crate::config::EngineConfig;
 use crate::generic_budget::compute_generic_vram_budget;
 use crate::glm_budget::glm_stage_budget;
+use crate::glm_weights::GlmWeightLayout;
 use crate::model_config::{LayerKind, ModelConfig, ModelFamily};
 
 /// The slice of the model one pipeline stage holds.
@@ -341,16 +342,18 @@ pub(crate) fn optimal_layer_split(
 fn stage_budget(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
+    glm_weights: Option<&GlmWeightLayout>,
     spec_budget: (SpecAccelPolicy, usize),
     dcp_size: usize,
     prefill_chunk: usize,
     share: StageShare,
     card: &StageCard,
 ) -> VramBudget {
-    if model_cfg.family == ModelFamily::Glm5Next {
+    if let Some(glm_weights) = glm_weights {
         glm_stage_budget(
             config,
             model_cfg,
+            glm_weights,
             spec_budget,
             dcp_size,
             prefill_chunk,
@@ -384,6 +387,9 @@ pub(crate) fn plan_pp_stages(
     cards: &[StageCard],
 ) -> Result<(PpStagePlan, VramBudget)> {
     let num_stages = cards.len();
+    let glm_weights = (model_cfg.family == ModelFamily::Glm5Next)
+        .then(|| GlmWeightLayout::new(model_cfg))
+        .transpose()?;
     let budget_of = |first_layer: usize, num_layers: usize, stage: usize| {
         let share = StageShare {
             first_layer,
@@ -394,6 +400,7 @@ pub(crate) fn plan_pp_stages(
         stage_budget(
             config,
             model_cfg,
+            glm_weights.as_ref(),
             spec_budget,
             dcp_size,
             prefill_chunk,

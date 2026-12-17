@@ -178,7 +178,10 @@ fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
     // The split maximises the smallest block count; the 48 GiB cards take the most layers.
     assert_eq!(pp.layer_counts(), vec![9, 7, 7, 11, 11]);
     assert_eq!(pp.bottleneck_stage, 4);
-    assert_eq!(pp.num_kv_blocks(), 13_529);
+    assert_eq!(pp.num_kv_blocks(), 6_136);
+    // From the default 4096 the planner halves the chunk until the bottleneck holds KV; with the
+    // embedding in VRAM that takes the smallest chunk.
+    assert_eq!(plan.prefill_chunk, 512);
     assert_eq!(plan.vram.num_kv_blocks, pp.num_kv_blocks());
     assert_eq!(pp.stages[4].num_kv_blocks, Some(pp.num_kv_blocks()));
     // The stage cards follow the device list order.
@@ -188,7 +191,7 @@ fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
     assert!(
         pp.stages
             .iter()
-            .all(|s| s.num_kv_blocks.is_some_and(|b| b >= 13_529))
+            .all(|s| s.num_kv_blocks.is_some_and(|b| b >= 6_136))
     );
     assert!(plan.to_string().contains("s4=GPU2 layers 34..45"));
     assert!(plan.to_string().contains("<- bottleneck"));
@@ -204,6 +207,7 @@ fn glm_stage_without_mla_layer_never_limits_the_block_pool() {
     let budget = glm_budget::glm_stage_budget(
         &config,
         &cfg,
+        &crate::glm_weights::GlmWeightLayout::new(&cfg).unwrap(),
         (crate::accel::SpecAccelPolicy::None, 0),
         1,
         4096,
@@ -231,6 +235,7 @@ fn glm_stage_budget_reserves_the_indexer_score_buffer() {
     let budget = glm_budget::glm_stage_budget(
         &config,
         &cfg,
+        &crate::glm_weights::GlmWeightLayout::new(&cfg).unwrap(),
         (crate::accel::SpecAccelPolicy::None, 0),
         1,
         4096,
@@ -383,7 +388,7 @@ fn all_stages_plan_the_same_split_and_budget_each_stage_by_its_own_card() {
     let selected: Vec<&DeviceInfo> = cards.iter().collect();
     let budgeted = stage_cards(&mini_stage_config(&cards, 4), &selected);
     let totals: Vec<u64> = budgeted.iter().map(|c| c.total_vram_bytes / MIB).collect();
-    assert_eq!(totals, vec![32768, 32768, 32768, 49152, 49152]);
+    assert_eq!(totals, vec![32495, 32495, 32495, 48404, 48404]);
 }
 
 #[test]
@@ -458,7 +463,7 @@ fn stage_processes_plan_the_same_whatever_free_vram_they_see() {
     let stages = &a.pp_stages.as_ref().unwrap().stages;
     assert_eq!(
         stages[4].usable_vram_bytes,
-        ((49152 * MIB) as f64 * f64::from(0.97_f32)) as u64
+        ((48404 * MIB) as f64 * f64::from(0.97_f32)) as u64
     );
 }
 
@@ -579,6 +584,7 @@ fn glm_stage(first_layer: usize, num_layers: usize, is_last: bool) -> (VramBudge
     let budget = glm_budget::glm_stage_budget(
         &config,
         &cfg,
+        &crate::glm_weights::GlmWeightLayout::new(&cfg).unwrap(),
         (crate::accel::SpecAccelPolicy::None, 0),
         1,
         4096,

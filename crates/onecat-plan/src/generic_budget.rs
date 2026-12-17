@@ -300,20 +300,6 @@ pub(crate) fn mlp_params_per_layer(model_cfg: &ModelConfig) -> f64 {
     }
 }
 
-/// Parameters of the feed-forward block of `layer`: dense when the config marks the layer so.
-pub(crate) fn mlp_params_of_layer(model_cfg: &ModelConfig, layer: usize) -> f64 {
-    if model_cfg
-        .dense_mlp_layers
-        .get(layer)
-        .copied()
-        .unwrap_or(false)
-    {
-        3.0 * model_cfg.hidden_size as f64 * model_cfg.intermediate_size as f64
-    } else {
-        mlp_params_per_layer(model_cfg)
-    }
-}
-
 /// Embedding and LM head VRAM bytes a stage holds. The embedding sits on the first stage and the
 /// head on the last; a tied head is the embedding matrix again, so a last stage that is not also the
 /// first pays for its own copy. With `embed_on_host` the first stage's embedding lives in host RAM

@@ -9,6 +9,7 @@ use crate::config::{EngineConfig, HostMemory};
 use crate::fixtures::{deepseek_config, glm_config, pp_config, rtx8000, v100};
 use crate::generic_budget::stage_embed_head_bytes;
 use crate::glm_budget::glm_stage_budget;
+use crate::glm_weights::GlmWeightLayout;
 use crate::plan::{EMBED_TOKENS_TENSOR, SM70ExecutionPlan};
 use crate::pp_stages::StageShare;
 
@@ -53,6 +54,7 @@ fn embedding_on_host_is_exactly_the_embedding_bytes_less_vram_on_the_first_stage
         glm_stage_budget(
             &glm_pp5_config(embed_on_host),
             &model,
+            &GlmWeightLayout::new(&model).unwrap(),
             (SpecAccelPolicy::None, 0),
             1,
             1024,
@@ -93,6 +95,28 @@ fn glm_pp5_with_the_switch_plans_more_context_and_names_the_placement() {
     let text = host.to_string();
     assert!(text.contains("[8c] Embedding  : host RAM"), "{text}");
     assert!(text.contains("1.18 GiB less VRAM"), "{text}");
+}
+
+/// From the default chunk 4096 the first V100 holds no KV at 4096 and none at 2048 either; the
+/// planner keeps halving and resolves 1024, where it fits, instead of giving up after one step.
+#[test]
+fn glm_pp5_halves_the_prefill_chunk_past_a_step_that_frees_no_block() {
+    let (cards, model) = (mini_cards(), glm_config().unwrap());
+    let config = EngineConfig {
+        prefill_chunk: 4096,
+        ..glm_pp5_config(true)
+    };
+    let at_2048 = EngineConfig {
+        prefill_chunk: 2048,
+        ..config.clone()
+    };
+    let plan = SM70ExecutionPlan::resolve(&config, &cards, &model).unwrap();
+    assert_eq!(plan.prefill_chunk, 1024);
+    assert!(plan.vram.num_kv_blocks >= 512);
+    // Started at 2048 the search lands on the same plan.
+    let from_2048 = SM70ExecutionPlan::resolve(&at_2048, &cards, &model).unwrap();
+    assert_eq!(from_2048.prefill_chunk, 1024);
+    assert_eq!(from_2048.vram.num_kv_blocks, plan.vram.num_kv_blocks);
 }
 
 #[test]

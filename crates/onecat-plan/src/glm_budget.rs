@@ -11,17 +11,13 @@ use anyhow::{Result, bail};
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::capacity::VramBudget;
 use crate::config::EngineConfig;
-use crate::generic_budget::{
-    CUDA_RUNTIME_OVERHEAD_BYTES, compute_generic_vram_budget, mlp_params_of_layer,
-    stage_embed_head_bytes,
-};
+use crate::generic_budget::{CUDA_RUNTIME_OVERHEAD_BYTES, compute_generic_vram_budget};
 use crate::glm_scratch::{
-    GLM_KDA_GATE_RANK, GlmScratchDims, GlmStageLayers, glm_head_scratch_bytes,
-    glm_stage_scratch_bytes,
+    GlmScratchDims, GlmStageLayers, glm_head_scratch_bytes, glm_stage_scratch_bytes,
 };
+use crate::glm_weights::GlmWeightLayout;
 use crate::model_config::{LayerKind, ModelConfig};
 use crate::pp_stages::StageShare;
-use crate::vram_budget::bytes_per_linear_param;
 
 /// Rejects a config the GLM formulas cannot size (missing MLA / indexer geometry, a block size
 /// that is not a multiple of the pooled-key size).
@@ -103,48 +99,14 @@ pub fn kda_slot_bytes(model_cfg: &ModelConfig) -> u64 {
     conv + heads * head_dim * head_dim * 4
 }
 
-/// Weight bytes of one layer (attention block plus feed-forward), sharded over `tp`.
-fn layer_weight_bytes(model_cfg: &ModelConfig, layer: usize, bpe: f64, tp: f64) -> f64 {
-    let h = model_cfg.hidden_size as f64;
-    let (quantized_params, fp16_params) = match model_cfg.layer_types[layer] {
-        LayerKind::MlaAttention => {
-            let heads = model_cfg.num_attention_heads as f64;
-            let (qr, latent) = (
-                model_cfg.mla_q_lora_rank as f64,
-                model_cfg.mla_kv_lora_rank as f64,
-            );
-            let (nope, v) = (
-                model_cfg.mla_qk_nope_head_dim as f64,
-                model_cfg.mla_v_head_dim as f64,
-            );
-            let (ih, id) = (
-                model_cfg.index_n_heads as f64,
-                model_cfg.index_head_dim as f64,
-            );
-            let linear = h * qr + qr * heads * nope + h * latent + heads * v * h;
-            let indexer = qr * ih * id + 2.0 * h * id + h * ih;
-            // The absorbed key / value up-projections are FP16 tensors in the pack.
-            (linear + indexer, heads * nope * latent + heads * latent * v)
-        }
-        _ => {
-            let inner = (model_cfg.linear_num_value_heads * model_cfg.linear_value_head_dim) as f64;
-            let gate = GLM_KDA_GATE_RANK as f64;
-            let heads = model_cfg.linear_num_value_heads as f64;
-            (
-                3.0 * inner * h + (heads + 2.0 * gate) * h + 2.0 * inner * gate + h * inner,
-                0.0,
-            )
-        }
-    };
-    (quantized_params + mlp_params_of_layer(model_cfg, layer)) * bpe / tp + fp16_params * 2.0 / tp
-}
-
 /// Budget of the GLM stage `share` on a card with `total` / `free` bytes. Activations and
-/// workspaces come from the generic estimate; weights, recurrent state and KV blocks are GLM's.
+/// workspaces come from the generic estimate; weights (the pack's tensor sizes in `weights`),
+/// recurrent state and KV blocks are GLM's.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn glm_stage_budget(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
+    weights: &GlmWeightLayout,
     spec_budget: (SpecAccelPolicy, usize),
     dcp_size: usize,
     prefill_chunk: usize,
@@ -165,20 +127,7 @@ pub(crate) fn glm_stage_budget(
         None::<OnecwPackProbe>,
     );
     let kinds = &model_cfg.layer_types[share.first_layer..share.first_layer + share.num_layers];
-    let bpe = bytes_per_linear_param(model_cfg);
-    let tp = config.tp_size as f64;
-    let layer_bytes: f64 = (share.first_layer..share.first_layer + share.num_layers)
-        .map(|layer| layer_weight_bytes(model_cfg, layer, bpe, tp))
-        .sum();
-    // No safety factor: the formula lands within 1% of the 164.6 GiB checkpoint (all 45 layers plus
-    // embedding and head), and memory not spent on weights is context.
-    let embed_head = stage_embed_head_bytes(
-        model_cfg,
-        config.tp_size,
-        share,
-        config.host_memory.embed_on_host,
-    );
-    let weights = (embed_head + layer_bytes).ceil() as u64;
+    let weights = weights.stage_vram_bytes(share, config.host_memory.embed_on_host);
 
     let mla_layers = kinds
         .iter()

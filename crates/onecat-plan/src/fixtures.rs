@@ -28,11 +28,11 @@ pub fn device(id: i32, sm_minor: i32, total_mib: u64, free_mib: u64, name: &str)
 }
 
 pub fn v100(id: i32) -> DeviceInfo {
-    device(id, 0, 32768, 32495, "Tesla V100-PCIE-32GB")
+    device(id, 0, 32495, 32495, "Tesla V100-PCIE-32GB")
 }
 
 pub fn rtx8000(id: i32) -> DeviceInfo {
-    device(id, 5, 49152, 48404, "Quadro RTX 8000")
+    device(id, 5, 48404, 48404, "Quadro RTX 8000")
 }
 
 pub fn pp_config(devices: &[DeviceInfo]) -> EngineConfig {
@@ -56,6 +56,54 @@ pub fn deepseek_config() -> Result<ModelConfig> {
     }))
 }
 
+/// `quantization_config.quantized_layers` of the real GLM-5.3-Flash checkpoint for layers
+/// `0..45` and the LM head, plus the entries the planner ignores (the MTP layer 45 and the
+/// vision tower). KDA layers have MXFP8 q/k/v/o, sparse-MLA layers block-128 FP8 q_a/q_b/kv_a/o,
+/// dense MLPs MXFP8, shared experts block-128 FP8, routed experts NVFP4; the indexer, `kv_b_proj`
+/// and the router are not listed (BF16).
+fn glm_quantized_layers(layer_types: &[&str], mlp_types: &[&str]) -> serde_json::Value {
+    let mxfp8 = json!({"quant_algo": "MXFP8", "weight_block_size": [1, 32]});
+    let block128 = json!({"quant_algo": "FP8_PB_WO", "weight_block_size": [128, 128]});
+    let nvfp4 =
+        json!({"quant_algo": "NVFP4", "group_size": 16, "weight_scale_encoding": "csf_32x2_v1"});
+    let mut listed = serde_json::Map::new();
+    let mut add = |module: String, format: &serde_json::Value| {
+        listed.insert(module, format.clone());
+    };
+    for (layer, (attention, mlp)) in layer_types.iter().zip(mlp_types).enumerate() {
+        let at = |module: &str| format!("model.language_model.layers.{layer}.{module}");
+        if *attention == "linear_attention" {
+            for proj in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+                add(at(&format!("self_attn.{proj}")), &mxfp8);
+            }
+        } else {
+            for proj in ["q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "o_proj"] {
+                add(at(&format!("self_attn.{proj}")), &block128);
+            }
+        }
+        if *mlp == "dense" {
+            for proj in ["gate_proj", "up_proj", "down_proj"] {
+                add(at(&format!("mlp.{proj}")), &mxfp8);
+            }
+        } else {
+            for proj in ["gate_proj", "up_proj", "down_proj"] {
+                add(at(&format!("mlp.shared_experts.{proj}")), &block128);
+            }
+            add(at("mlp.experts"), &nvfp4);
+        }
+    }
+    add("lm_head".to_string(), &mxfp8);
+    add(
+        "model.language_model.layers.45.mlp.experts".to_string(),
+        &json!({"quant_algo": "W4A16_NVFP4", "group_size": 16}),
+    );
+    add(
+        "model.visual.blocks.0.attn.qkv".to_string(),
+        &json!({"quant_algo": "MXFP8", "group_size": 32}),
+    );
+    serde_json::Value::Object(listed)
+}
+
 /// Numbers of the real GLM-5.3-Flash NVFP4 checkpoint (`config.json`).
 pub fn glm_config() -> Result<ModelConfig> {
     let layer_types: Vec<&str> = (0..45)
@@ -74,7 +122,7 @@ pub fn glm_config() -> Result<ModelConfig> {
         "architectures": ["Glm5NextForConditionalGeneration"],
         "model_type": "glm5_next",
         "quantization_config": {"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION",
-            "quantized_layers": {"model.language_model.layers.3.mlp.experts.0.gate_proj": {"quant_algo": "NVFP4"}}},
+            "quantized_layers": glm_quantized_layers(&layer_types, &mlp_types)},
         "text_config": {
             "model_type": "glm5_next_text", "vocab_size": 154880, "hidden_size": 4096,
             "intermediate_size": 12288, "num_hidden_layers": 45, "num_attention_heads": 64,

@@ -236,3 +236,109 @@ fn the_pack_entry_point_routes_glm_with_the_given_split() {
         .to_string();
     assert!(err.contains("--tp 1"), "{err}");
 }
+
+/// Tensors the planner expects in a pack that holds `layers` (plus the embedding / head).
+fn planned_tensors(
+    model: &Path,
+    layers: std::ops::Range<usize>,
+    embedding: bool,
+    head: bool,
+) -> Vec<onecat_plan::GlmPackedTensor> {
+    let cfg = onecat_plan::ModelConfig::from_model_dir(model).unwrap();
+    let mut tensors = Vec::new();
+    if embedding {
+        tensors.push(onecat_plan::glm_embedding_tensor(&cfg));
+    }
+    if head {
+        tensors.extend(onecat_plan::glm_head_tensors(&cfg).unwrap());
+    }
+    for layer in layers {
+        tensors.extend(onecat_plan::glm_layer_tensors(&cfg, layer).unwrap());
+    }
+    tensors
+}
+
+/// Every tensor of the pack has the planner's name and byte count, none is missing or extra, and
+/// the arena is the planner's aligned sum. Returns (pack arena, planned arena).
+fn assert_planner_matches(
+    file: &OnecwFile,
+    planned: &[onecat_plan::GlmPackedTensor],
+) -> (u64, u64) {
+    let mut expected: Vec<(&str, u64)> = planned
+        .iter()
+        .map(|t| (t.name.as_str(), t.nbytes))
+        .collect();
+    let mut written: Vec<(&str, u64)> = file
+        .manifest()
+        .tensors
+        .iter()
+        .map(|t| (t.name.as_str(), t.nbytes))
+        .collect();
+    expected.sort_unstable();
+    written.sort_unstable();
+    assert_eq!(written, expected, "tensor names or byte counts differ");
+    let arena = file.manifest().arena_bytes;
+    assert_eq!(arena, onecat_plan::glm_arena_bytes(planned));
+    (arena, onecat_plan::glm_arena_bytes(planned))
+}
+
+/// `1,44` stage 0: embedding and layer 0 (KDA with dense MLP, MXFP8 linears).
+#[test]
+fn planner_sizes_the_embedding_and_a_dense_kda_layer_as_packed() {
+    let Some(model) = checkpoint() else { return };
+    let (file, _dir) = pack(&model, "1,44", 0, "plan-dense");
+    assert_planner_matches(&file, &planned_tensors(&model, 0..1, true, false));
+}
+
+/// `3,1,41` stage 1: layer 3 (sparse MLA with block-128 FP8 projections, MoE).
+#[test]
+fn planner_sizes_a_sparse_mla_moe_layer_as_packed() {
+    let Some(model) = checkpoint() else { return };
+    let (file, _dir) = pack(&model, "3,1,41", 1, "plan-mla");
+    assert_planner_matches(&file, &planned_tensors(&model, 3..4, false, false));
+}
+
+/// `10,1,34` stage 1: layer 10 (KDA with MoE, NVFP4 experts).
+#[test]
+fn planner_sizes_a_kda_moe_layer_as_packed() {
+    let Some(model) = checkpoint() else { return };
+    let (file, _dir) = pack(&model, "10,1,34", 1, "plan-kda-moe");
+    assert_planner_matches(&file, &planned_tensors(&model, 10..11, false, false));
+}
+
+/// `44,1` stage 1: layer 44, final norm and the MXFP8 LM head.
+#[test]
+fn planner_sizes_the_final_norm_and_lm_head_as_packed() {
+    let Some(model) = checkpoint() else { return };
+    let (file, _dir) = pack(&model, "44,1", 1, "plan-head");
+    assert_planner_matches(&file, &planned_tensors(&model, 44..45, false, true));
+}
+
+/// Finished packs of a pipeline split (`GLM_PACKS_DIR/stage<N>/rank0.1cw`, read-only: manifests
+/// only): every stage matches the planner for the layers it holds.
+#[test]
+fn planner_sizes_every_stage_of_finished_packs_as_packed() {
+    let (Some(model), Some(packs)) = (checkpoint(), std::env::var_os("GLM_PACKS_DIR")) else {
+        return;
+    };
+    let packs = PathBuf::from(packs);
+    let stages = (0..)
+        .take_while(|stage| packs.join(format!("stage{stage}/rank0.1cw")).exists())
+        .count();
+    assert!(stages > 0, "no stage<N>/rank0.1cw in {}", packs.display());
+    for stage in 0..stages {
+        let file = OnecwFile::open(&packs.join(format!("stage{stage}/rank0.1cw"))).unwrap();
+        let names = file.tensor_names();
+        let layers = crate::layer_range::layer_range_of(names.iter().copied()).unwrap();
+        let planned = planned_tensors(
+            &model,
+            layers.clone(),
+            file.has_tensor("embed_tokens.weight"),
+            file.has_tensor("lm_head.weight"),
+        );
+        let (arena, planned_arena) = assert_planner_matches(&file, &planned);
+        eprintln!(
+            "stage {stage} layers {layers:?}: pack arena {arena} B, planner {planned_arena} B"
+        );
+    }
+}
