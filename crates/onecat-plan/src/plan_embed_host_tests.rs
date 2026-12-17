@@ -23,6 +23,9 @@ fn glm_pp5_config(embed_on_host: bool) -> EngineConfig {
         max_concurrency: 4,
         gpu_memory_util: 0.97,
         mtp_steps: 0,
+        // The chunk the real plan resolves: at the default 4096 the stage scratch (about 3 GiB) leaves
+        // the first V100 almost no KV, and the two plans would be compared at different chunks.
+        prefill_chunk: 2048,
         host_memory: HostMemory {
             embed_on_host,
             ..HostMemory::default()

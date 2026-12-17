@@ -22,7 +22,10 @@ use onecat_ops::{
     OnecatHadamard128Desc, OnecatMlaIndexPartialDesc, OnecatMlaTopkCausalDesc,
     OnecatPagedLatentWriteDesc, OnecatStream, OnecatVisionLayerNormDesc, Session,
 };
-use onecat_plan::{INDEXER_SCORES_BUDGET_BYTES, ModelConfig, indexer_score_rows};
+use onecat_plan::{
+    INDEXER_SCORES_BUDGET_BYTES, IndexerDims, IndexerScratchBytes, ModelConfig, indexer_row_width,
+    indexer_score_rows, indexer_scores_bytes, indexer_scratch_bytes, indexer_topk_pools,
+};
 use onecat_weights::WeightArena;
 
 use super::Glm5Exec;
@@ -57,12 +60,12 @@ impl Glm5IndexerSpec {
     }
 
     pub fn topk_pools(&self) -> i32 {
-        self.topk / self.pool
+        indexer_topk_pools(self.topk as usize, self.pool as usize) as i32
     }
 
     /// Width of a top-k row: the selected pools plus the tokens after the last complete pool.
     pub fn row_width(&self) -> i32 {
-        self.topk + self.pool - 1
+        indexer_row_width(self.topk as usize, self.pool as usize) as i32
     }
 
     /// Bytes of the pooled keys (FP16) of one cache block of `block_size` tokens.
@@ -73,6 +76,32 @@ impl Glm5IndexerSpec {
     /// Pools that fit `max_context` tokens.
     pub fn pools_for(&self, max_context: i32) -> i32 {
         max_context / self.pool
+    }
+
+    /// The indexer geometry the planner sizes the scratch with.
+    pub fn dims(&self) -> IndexerDims {
+        IndexerDims {
+            heads: self.num_heads as usize,
+            head_dim: self.head_dim as usize,
+            topk: self.topk as usize,
+            pool: self.pool as usize,
+        }
+    }
+
+    /// Pools of `max_context` tokens, the rows of them the score buffer holds (at most
+    /// `scores_budget_bytes`) and the sizes of all buffers: the one formula the runner and the
+    /// planner share.
+    pub fn scratch_bytes(
+        &self,
+        max_tokens: i32,
+        max_context: i32,
+        scores_budget_bytes: u64,
+    ) -> (i32, i32, IndexerScratchBytes) {
+        let max_pools = self.pools_for(max_context);
+        let rows = indexer_score_rows(max_tokens as usize, max_pools as usize, scores_budget_bytes);
+        let scores = indexer_scores_bytes(rows, max_pools as usize);
+        let bytes = indexer_scratch_bytes(max_tokens as usize, &self.dims(), scores);
+        (max_pools, rows as i32, bytes)
     }
 }
 
@@ -176,25 +205,55 @@ impl Glm5IndexerScratch {
         max_context: i32,
         scores_budget_bytes: u64,
     ) -> Result<Self> {
-        let t = max_tokens as usize;
-        let (heads, dim) = (spec.num_heads as usize, spec.head_dim as usize);
-        let max_pools = spec.pools_for(max_context);
-        let score_rows = indexer_score_rows(t, max_pools as usize, scores_budget_bytes);
+        let (max_pools, score_rows, bytes) =
+            spec.scratch_bytes(max_tokens, max_context, scores_budget_bytes);
+        Self::from_bytes(sess, max_tokens, max_pools, score_rows, &bytes)
+    }
+
+    /// Allocates the buffers with the sizes `bytes` gives (all zero, with no pools and no score
+    /// rows, for a stage without MLA layer).
+    pub fn from_bytes(
+        sess: &Session,
+        max_tokens: i32,
+        max_pools: i32,
+        score_rows: i32,
+        bytes: &IndexerScratchBytes,
+    ) -> Result<Self> {
         Ok(Self {
             max_tokens,
             max_pools,
-            score_rows: score_rows as i32,
-            q: sess.alloc_buffer(t * heads * dim * 2)?,
-            q_rotated: sess.alloc_buffer(t * heads * dim * 2)?,
-            k: sess.alloc_buffer(t * dim * 2)?,
-            k_normed: sess.alloc_buffer(t * dim * 2)?,
-            gate: sess.alloc_buffer(t * dim * 2)?,
-            weights: sess.alloc_buffer(t * heads * 4)?,
-            pooled: sess.alloc_buffer(t * dim * 2)?,
-            scores: sess.alloc_buffer(score_rows * max_pools as usize * 4)?,
-            pool_topk: sess.alloc_buffer(t * spec.topk_pools() as usize * 4)?,
-            topk: sess.alloc_buffer(t * spec.row_width() as usize * 4)?,
+            score_rows,
+            q: sess.alloc_buffer(bytes.q)?,
+            q_rotated: sess.alloc_buffer(bytes.q_rotated)?,
+            k: sess.alloc_buffer(bytes.k)?,
+            k_normed: sess.alloc_buffer(bytes.k_normed)?,
+            gate: sess.alloc_buffer(bytes.gate)?,
+            weights: sess.alloc_buffer(bytes.weights)?,
+            pooled: sess.alloc_buffer(bytes.pooled)?,
+            scores: sess.alloc_buffer(bytes.scores)?,
+            pool_topk: sess.alloc_buffer(bytes.pool_topk)?,
+            topk: sess.alloc_buffer(bytes.topk)?,
         })
+    }
+
+    /// Bytes allocated, for the comparison with the planner's formula.
+    #[cfg(test)]
+    pub(super) fn allocated_bytes(&self) -> usize {
+        [
+            &self.q,
+            &self.q_rotated,
+            &self.k,
+            &self.k_normed,
+            &self.gate,
+            &self.weights,
+            &self.pooled,
+            &self.scores,
+            &self.pool_topk,
+            &self.topk,
+        ]
+        .iter()
+        .map(|buffer| buffer.len())
+        .sum()
     }
 
     /// The selected positions of the last `select`: `[num_tokens, row_width]` `i32`, -1 where a

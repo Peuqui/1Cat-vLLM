@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceMutPtr, DevicePtr, Session};
-use onecat_plan::ModelConfig;
+use onecat_plan::{GlmStageLayers, ModelConfig};
 use onecat_weights::{LoadOptions, WeightArena};
 
 use super::kda_tests::{Reference as KdaReference, SequenceState};
@@ -217,7 +217,13 @@ fn kda_layer_with_mhc_and_dense_mlp_matches_the_cpu_reference() -> Result<()> {
     };
 
     let max_tokens = *STEPS.iter().max().unwrap_or(&1) as i32;
-    let scratch = Glm5LayerScratch::new(&sess, &spec, max_tokens, 64)?;
+    let scratch = Glm5LayerScratch::new(
+        &sess,
+        &spec,
+        max_tokens,
+        64,
+        &GlmStageLayers::from_model_config(&cfg, LAYER, 1, false),
+    )?;
     let (_pool, kda_state) = kda_state(&sess, &spec.kda, 3, stream)?;
     let state = Glm5LayerState::Kda(kda_state);
     let slots = upload(&sess, &[SLOT])?;

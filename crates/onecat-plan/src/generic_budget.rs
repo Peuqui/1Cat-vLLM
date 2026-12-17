@@ -10,6 +10,10 @@ use crate::vram_budget::{
     GIB, MIB, bytes_per_linear_param, estimate_dcp_scratch_bytes, gdn_slot_bytes_per_rank,
 };
 
+/// CUDA context, graph pools and driver bookkeeping a card spends besides weights, KV and the
+/// model's own buffers; every family's budget reserves it.
+pub(crate) const CUDA_RUNTIME_OVERHEAD_BYTES: u64 = 512 * MIB;
+
 /// Preserved deterministic VRAM budget for non-Qwen4 model families (`Qwen35Dense`,
 /// `DeepseekV41`, `Inkling2`, `Gemma4`, `Llama/Qwen2/Qwen3`).
 #[allow(clippy::too_many_arguments)]
@@ -115,7 +119,6 @@ pub(crate) fn compute_generic_vram_budget(
             .max(fp8_prepack_ws)
             .saturating_add(4 * MIB),
     );
-    let cuda_runtime_overhead: u64 = 512 * MIB;
     let local_q = (model_cfg.num_attention_heads / config.tp_size).max(1);
     let dcp_scratch_bytes = estimate_dcp_scratch_bytes(
         config.tp_size,
@@ -124,8 +127,11 @@ pub(crate) fn compute_generic_vram_budget(
         local_q,
         model_cfg.head_dim,
     );
-    let activation_workspace_bytes =
-        act_buffers + logits_bytes + dequant_workspace + cuda_runtime_overhead + dcp_scratch_bytes;
+    let activation_workspace_bytes = act_buffers
+        + logits_bytes
+        + dequant_workspace
+        + CUDA_RUNTIME_OVERHEAD_BYTES
+        + dcp_scratch_bytes;
 
     let gdn_replay = gdn_replay_enabled(model_cfg, mtp_steps);
     let gdn_slots = recurrent_slot_count(config, model_cfg, mtp_steps);

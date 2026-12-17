@@ -12,7 +12,7 @@ use onecat_ops::mhc as ops_mhc;
 use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatHcCollapseExpandDesc, OnecatStream, Session,
 };
-use onecat_plan::{LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig};
+use onecat_plan::{LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig, glm_head_scratch_bytes};
 use onecat_weights::WeightArena;
 
 use super::hc::STREAMS;
@@ -27,6 +27,32 @@ pub struct Glm5HeadCapacity {
     pub max_logit_rows: usize,
     pub lm_head_policy: LmHeadAccelPolicy,
     pub top1_policy: LmHeadTop1Policy,
+}
+
+/// The single-device `UnifiedLmHead` of the last stage; `glm_head_scratch_bytes` sizes its buffers.
+pub(super) fn lm_head_config(
+    vocab_size: i32,
+    hidden_size: i32,
+    capacity: &Glm5HeadCapacity,
+    weight: LmHeadWeight,
+) -> LmHeadConfig {
+    LmHeadConfig {
+        rank: 0,
+        tp_size: 1,
+        vocab_size,
+        hidden_size,
+        vocab_local: vocab_size,
+        vocab_offset: 0,
+        sharded: false,
+        max_logit_rows: capacity.max_logit_rows,
+        max_full_logit_rows: capacity.max_logit_rows,
+        max_last_hidden_rows: capacity.max_logit_rows,
+        alloc_packed_argmax: false,
+        alloc_verify_tokens: 0,
+        lm_head_policy: capacity.lm_head_policy,
+        top1_policy: capacity.top1_policy,
+        weight,
+    }
 }
 
 pub struct Glm5Head {
@@ -67,7 +93,12 @@ impl Glm5Head {
                 hc.hidden_size
             );
         }
-        let quarter = sess.alloc_buffer(capacity.max_logit_rows * STREAMS * 4)?;
+        let bytes = glm_head_scratch_bytes(
+            capacity.max_logit_rows,
+            hc.hidden_size as usize,
+            cfg.vocab_size,
+        );
+        let quarter = sess.alloc_buffer(bytes.quarter)?;
         ops_mem::memcpy_h2d_slice_async(
             DeviceMutPtr::from_buf(&quarter),
             &vec![1.0 / STREAMS as f32; capacity.max_logit_rows * STREAMS],
@@ -77,28 +108,17 @@ impl Glm5Head {
             norm: DevicePtr::from_raw(norm),
             hc: *hc,
             quarter,
-            picked: sess.alloc_buffer(capacity.max_logit_rows * hc.stream_row_bytes())?,
-            normed: sess.alloc_buffer(capacity.max_logit_rows * hc.hidden_size as usize * 2)?,
+            picked: sess.alloc_buffer(bytes.picked)?,
+            normed: sess.alloc_buffer(bytes.normed)?,
             max_logit_rows: capacity.max_logit_rows,
             lm_head: UnifiedLmHead::new(
                 sess,
-                LmHeadConfig {
-                    rank: 0,
-                    tp_size: 1,
+                lm_head_config(
                     vocab_size,
-                    hidden_size: hc.hidden_size,
-                    vocab_local: vocab_size,
-                    vocab_offset: 0,
-                    sharded: false,
-                    max_logit_rows: capacity.max_logit_rows,
-                    max_full_logit_rows: capacity.max_logit_rows,
-                    max_last_hidden_rows: capacity.max_logit_rows,
-                    alloc_packed_argmax: false,
-                    alloc_verify_tokens: 0,
-                    lm_head_policy: capacity.lm_head_policy,
-                    top1_policy: capacity.top1_policy,
-                    weight: LmHeadWeight::Linear(lm_head),
-                },
+                    hc.hidden_size,
+                    capacity,
+                    LmHeadWeight::Linear(lm_head),
+                ),
                 stream,
             )?,
         })

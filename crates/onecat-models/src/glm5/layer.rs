@@ -9,14 +9,17 @@
 
 use anyhow::{Result, bail};
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session};
-use onecat_plan::{LayerKind, ModelConfig};
+use onecat_plan::{
+    GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, INDEXER_SCORES_BUDGET_BYTES, LayerKind,
+    ModelConfig, glm_stage_scratch_bytes,
+};
 use onecat_weights::WeightArena;
 
 use super::{
-    Glm5Exec, Glm5GatedMlp, Glm5HcScratch, Glm5HcSpec, Glm5HyperConn, Glm5KdaBatch, Glm5KdaLayer,
-    Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState, Glm5MlaBatch, Glm5MlaCache, Glm5MlaLayer,
-    Glm5MlaScratch, Glm5MlaSpec, Glm5MlpScratch, Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec,
-    Glm5Workspace,
+    Glm5Exec, Glm5GatedMlp, Glm5HcScratch, Glm5HcSpec, Glm5HyperConn, Glm5IndexerScratch,
+    Glm5KdaBatch, Glm5KdaLayer, Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState, Glm5MlaBatch,
+    Glm5MlaCache, Glm5MlaLayer, Glm5MlaScratch, Glm5MlaSpec, Glm5MlpScratch, Glm5MoeLayer,
+    Glm5MoeScratch, Glm5MoeSpec, Glm5Workspace,
 };
 use crate::blocks::Nvfp4ExpertsPrepack;
 
@@ -41,6 +44,21 @@ impl Glm5LayerSpec {
             moe: Glm5MoeSpec::from_model_config(cfg),
             dense_inter: cfg.intermediate_size as i32,
             swiglu_limit: cfg.swiglu_limit,
+        }
+    }
+
+    /// The model numbers the planner sizes the scratch with.
+    pub fn scratch_dims(&self) -> GlmScratchDims {
+        GlmScratchDims {
+            hidden: self.hc.hidden_size as usize,
+            kda_heads: self.kda.num_heads as usize,
+            kda_head_dim: self.kda.head_dim as usize,
+            mla: self.mla.dims(),
+            indexer: self.mla.indexer.dims(),
+            num_experts: self.moe.num_experts as usize,
+            top_k: self.moe.top_k as usize,
+            shared_inter: self.moe.shared_inter as usize,
+            dense_inter: self.dense_inter as usize,
         }
     }
 }
@@ -120,18 +138,92 @@ impl Glm5LayerScratch {
         spec: &Glm5LayerSpec,
         max_tokens: i32,
         max_context: i32,
+        layers: &GlmStageLayers,
     ) -> Result<Self> {
-        let row_bytes = max_tokens as usize * spec.hc.hidden_size as usize * 2;
+        Self::from_plan(
+            sess,
+            &Glm5ScratchPlan::new(spec, layers, max_tokens, max_context),
+        )
+    }
+
+    /// Allocates the buffers of `plan`; a layer kind the stage does not hold gets none.
+    pub(super) fn from_plan(sess: &Session, plan: &Glm5ScratchPlan) -> Result<Self> {
+        let (bytes, max_tokens) = (&plan.bytes, plan.max_tokens);
         Ok(Self {
             hc: Glm5HcScratch::new(sess, max_tokens)?,
             workspace: Glm5Workspace::new(sess)?,
-            block_in: sess.alloc_buffer(row_bytes)?,
-            block_out: sess.alloc_buffer(row_bytes)?,
-            kda: Glm5KdaScratch::new(sess, &spec.kda, max_tokens)?,
-            mla: Glm5MlaScratch::new(sess, &spec.mla, max_tokens, max_context)?,
-            dense: Glm5MlpScratch::new(sess, spec.hc.hidden_size, spec.dense_inter, max_tokens)?,
-            moe: Glm5MoeScratch::new(sess, &spec.moe, max_tokens)?,
+            block_in: sess.alloc_buffer(bytes.block_row)?,
+            block_out: sess.alloc_buffer(bytes.block_row)?,
+            kda: Glm5KdaScratch::from_bytes(sess, max_tokens, &bytes.kda)?,
+            mla: Glm5MlaScratch::from_bytes(
+                sess,
+                max_tokens,
+                &bytes.mla,
+                Glm5IndexerScratch::from_bytes(
+                    sess,
+                    max_tokens,
+                    plan.max_pools,
+                    plan.score_rows,
+                    &bytes.mla.indexer,
+                )?,
+            )?,
+            dense: Glm5MlpScratch::from_bytes(sess, &bytes.dense)?,
+            moe: Glm5MoeScratch::from_bytes(sess, max_tokens, &bytes.moe)?,
         })
+    }
+
+    /// Bytes allocated, for the comparison with the planner's formula.
+    #[cfg(test)]
+    pub(super) fn allocated_bytes(&self) -> usize {
+        self.hc.allocated_bytes()
+            + self.workspace.allocated_bytes()
+            + self.block_in.len()
+            + self.block_out.len()
+            + self.kda.allocated_bytes()
+            + self.mla.allocated_bytes()
+            + self.dense.allocated_bytes()
+            + self.moe.allocated_bytes()
+    }
+}
+
+/// The sizes of a stage's scratch (`glm_stage_scratch_bytes`, the planner's formula) with the
+/// indexer's score geometry for the longest context: what `Glm5StageScratch` and its layers
+/// allocate.
+pub(super) struct Glm5ScratchPlan {
+    pub(super) bytes: GlmStageScratchBytes,
+    max_tokens: i32,
+    max_pools: i32,
+    score_rows: i32,
+}
+
+impl Glm5ScratchPlan {
+    pub(super) fn new(
+        spec: &Glm5LayerSpec,
+        layers: &GlmStageLayers,
+        max_tokens: i32,
+        max_context: i32,
+    ) -> Self {
+        let (max_pools, score_rows, scores_bytes) = if layers.has_mla {
+            let (pools, rows, indexer) = spec.mla.indexer.scratch_bytes(
+                max_tokens,
+                max_context,
+                INDEXER_SCORES_BUDGET_BYTES,
+            );
+            (pools, rows, indexer.scores)
+        } else {
+            (0, 0, 0)
+        };
+        Self {
+            bytes: glm_stage_scratch_bytes(
+                &spec.scratch_dims(),
+                layers,
+                max_tokens as usize,
+                scores_bytes,
+            ),
+            max_tokens,
+            max_pools,
+            score_rows,
+        }
     }
 }
 
@@ -200,6 +292,11 @@ impl Glm5Layer {
             },
             mlp,
         })
+    }
+
+    /// Whether the feed-forward block is the dense MLP (a MoE otherwise).
+    pub(super) fn has_dense_mlp(&self) -> bool {
+        matches!(self.mlp, Glm5Mlp::Dense(_))
     }
 
     /// Advances the streams `hidden` (`[T, 4, hidden]` FP32, in place) by this layer.

@@ -14,15 +14,14 @@ use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatKdaRecurrentDesc, OnecatSconvStepDesc,
     OnecatSliceCopyDesc, OnecatStream, Session,
 };
-use onecat_plan::ModelConfig;
+use onecat_plan::{
+    GLM_KDA_GATE_RANK as GATE_RANK, KdaScratchBytes, ModelConfig, kda_bfg_width, kda_scratch_bytes,
+};
 use onecat_weights::WeightArena;
 
 use super::{Glm5Exec, Glm5Workspace};
 use crate::LinearWeight;
 use crate::blocks::{GdnLayerStorage, GdnPoolConfig};
-
-/// Width of one low-rank gate branch (`f_a`, `g_a`).
-const GATE_RANK: usize = 128;
 
 /// Model-level numbers of one KDA layer, taken from `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -81,7 +80,7 @@ impl Glm5KdaSpec {
 
     /// Columns of the `b | f_a | g_a` projection: one beta per head, then the two gate branches.
     fn bfg_width(&self) -> i32 {
-        self.num_heads + 2 * GATE_RANK as i32
+        kda_bfg_width(self.num_heads as usize) as i32
     }
 }
 
@@ -145,20 +144,47 @@ pub struct Glm5KdaScratch {
 
 impl Glm5KdaScratch {
     pub fn new(sess: &Session, spec: &Glm5KdaSpec, max_tokens: i32) -> Result<Self> {
-        let t = max_tokens as usize;
-        let inner = spec.inner() as usize;
+        let bytes = kda_scratch_bytes(
+            max_tokens as usize,
+            spec.num_heads as usize,
+            spec.head_dim as usize,
+        );
+        Self::from_bytes(sess, max_tokens, &bytes)
+    }
+
+    /// Allocates the buffers with the sizes `bytes` gives (all zero for a stage without KDA layer).
+    pub fn from_bytes(sess: &Session, max_tokens: i32, bytes: &KdaScratchBytes) -> Result<Self> {
         Ok(Self {
             max_tokens,
-            qkv: sess.alloc_buffer(t * 3 * inner * 2)?,
-            qkv_conv: sess.alloc_buffer(t * 3 * inner * 2)?,
-            bfg: sess.alloc_buffer(t * spec.bfg_width() as usize * 2)?,
-            f_a: sess.alloc_buffer(t * GATE_RANK * 2)?,
-            g_a: sess.alloc_buffer(t * GATE_RANK * 2)?,
-            g_raw: sess.alloc_buffer(t * inner * 2)?,
-            gate: sess.alloc_buffer(t * inner * 2)?,
-            recurrent: sess.alloc_buffer(t * inner * 4)?,
-            normed: sess.alloc_buffer(t * inner * 2)?,
+            qkv: sess.alloc_buffer(bytes.qkv)?,
+            qkv_conv: sess.alloc_buffer(bytes.qkv_conv)?,
+            bfg: sess.alloc_buffer(bytes.bfg)?,
+            f_a: sess.alloc_buffer(bytes.f_a)?,
+            g_a: sess.alloc_buffer(bytes.g_a)?,
+            g_raw: sess.alloc_buffer(bytes.g_raw)?,
+            gate: sess.alloc_buffer(bytes.gate)?,
+            recurrent: sess.alloc_buffer(bytes.recurrent)?,
+            normed: sess.alloc_buffer(bytes.normed)?,
         })
+    }
+
+    /// Bytes allocated, for the comparison with the planner's formula.
+    #[cfg(test)]
+    pub(super) fn allocated_bytes(&self) -> usize {
+        [
+            &self.qkv,
+            &self.qkv_conv,
+            &self.bfg,
+            &self.f_a,
+            &self.g_a,
+            &self.g_raw,
+            &self.gate,
+            &self.recurrent,
+            &self.normed,
+        ]
+        .iter()
+        .map(|buffer| buffer.len())
+        .sum()
     }
 }
 

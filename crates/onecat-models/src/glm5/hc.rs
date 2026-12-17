@@ -14,13 +14,11 @@ use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatHcCollapseExpandDesc, OnecatHcMixesDesc,
     OnecatStream, Session,
 };
-use onecat_plan::ModelConfig;
+use onecat_plan::{GLM_HC_MIX_COLS as MIX_COLS, GLM_HC_STREAMS, ModelConfig, hc_scratch_bytes};
 use onecat_weights::WeightArena;
 
 /// Residual streams per token.
-pub(super) const STREAMS: usize = 4;
-/// Columns of the mixes: pre (4), post (4), comb (4 × 4).
-const MIX_COLS: usize = 24;
+pub(super) const STREAMS: usize = GLM_HC_STREAMS;
 
 /// Model-level numbers of the mHC blocks, taken from `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -58,14 +56,20 @@ pub struct Glm5HcScratch {
 
 impl Glm5HcScratch {
     pub fn new(sess: &Session, max_tokens: i32) -> Result<Self> {
-        let t = max_tokens as usize;
+        let bytes = hc_scratch_bytes(max_tokens as usize);
         Ok(Self {
             max_tokens,
-            mixes: sess.alloc_buffer(t * MIX_COLS * 4)?,
-            pre: sess.alloc_buffer(t * STREAMS * 4)?,
-            post: sess.alloc_buffer(t * STREAMS * 4)?,
-            comb: sess.alloc_buffer(t * STREAMS * STREAMS * 4)?,
+            mixes: sess.alloc_buffer(bytes.mixes)?,
+            pre: sess.alloc_buffer(bytes.pre)?,
+            post: sess.alloc_buffer(bytes.post)?,
+            comb: sess.alloc_buffer(bytes.comb)?,
         })
+    }
+
+    /// Bytes allocated, for the comparison with the planner's formula.
+    #[cfg(test)]
+    pub(super) fn allocated_bytes(&self) -> usize {
+        self.mixes.len() + self.pre.len() + self.post.len() + self.comb.len()
     }
 
     /// Streams `[T, 4, hidden]` FP32 with every stream set to the FP16 `embedding` row.

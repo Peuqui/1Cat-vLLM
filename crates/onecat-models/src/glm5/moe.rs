@@ -9,7 +9,7 @@ use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatGemmFp16Desc, OnecatMoeRouterDesc,
     OnecatQuantLayout, OnecatStream, Session,
 };
-use onecat_plan::ModelConfig;
+use onecat_plan::{ModelConfig, MoeScratchBytes, moe_scratch_bytes};
 use onecat_weights::WeightArena;
 
 use super::{Glm5Exec, Glm5GatedMlp, Glm5MlpScratch, Glm5Workspace};
@@ -65,15 +65,34 @@ pub struct Glm5MoeScratch {
 
 impl Glm5MoeScratch {
     pub fn new(sess: &Session, spec: &Glm5MoeSpec, max_tokens: i32) -> Result<Self> {
-        let t = max_tokens as usize;
-        let (e, k) = (spec.num_experts as usize, spec.top_k as usize);
+        let bytes = moe_scratch_bytes(
+            max_tokens as usize,
+            spec.hidden_size as usize,
+            spec.num_experts as usize,
+            spec.top_k as usize,
+            spec.shared_inter as usize,
+        );
+        Self::from_bytes(sess, max_tokens, &bytes)
+    }
+
+    /// Allocates the buffers with the sizes `bytes` gives (all zero for a stage without MoE layer).
+    pub fn from_bytes(sess: &Session, max_tokens: i32, bytes: &MoeScratchBytes) -> Result<Self> {
         Ok(Self {
             max_tokens,
-            router_logits: sess.alloc_buffer(t * e * 4)?,
-            expert_ids: sess.alloc_buffer(t * k * 4)?,
-            expert_weights: sess.alloc_buffer(t * k * 4)?,
-            shared: Glm5MlpScratch::new(sess, spec.hidden_size, spec.shared_inter, max_tokens)?,
+            router_logits: sess.alloc_buffer(bytes.router_logits)?,
+            expert_ids: sess.alloc_buffer(bytes.expert_ids)?,
+            expert_weights: sess.alloc_buffer(bytes.expert_weights)?,
+            shared: Glm5MlpScratch::from_bytes(sess, &bytes.shared)?,
         })
+    }
+
+    /// Bytes allocated, for the comparison with the planner's formula.
+    #[cfg(test)]
+    pub(super) fn allocated_bytes(&self) -> usize {
+        self.router_logits.len()
+            + self.expert_ids.len()
+            + self.expert_weights.len()
+            + self.shared.allocated_bytes()
     }
 }
 

@@ -5,6 +5,9 @@
 use super::*;
 use crate::fixtures::{deepseek_config, device, glm_config, pp_config, rtx8000, v100};
 use crate::glm_budget;
+use crate::glm_scratch::{
+    GlmScratchDims, GlmStageLayers, glm_head_scratch_bytes, glm_stage_scratch_bytes,
+};
 use crate::plan::SM70ExecutionPlan;
 
 const MIB: u64 = 1024 * 1024;
@@ -175,7 +178,7 @@ fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
     // The split maximises the smallest block count; the 48 GiB cards take the most layers.
     assert_eq!(pp.layer_counts(), vec![9, 7, 7, 11, 11]);
     assert_eq!(pp.bottleneck_stage, 4);
-    assert_eq!(pp.num_kv_blocks(), 10_886);
+    assert_eq!(pp.num_kv_blocks(), 13_529);
     assert_eq!(plan.vram.num_kv_blocks, pp.num_kv_blocks());
     assert_eq!(pp.stages[4].num_kv_blocks, Some(pp.num_kv_blocks()));
     // The stage cards follow the device list order.
@@ -185,7 +188,7 @@ fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
     assert!(
         pp.stages
             .iter()
-            .all(|s| s.num_kv_blocks.is_some_and(|b| b >= 10_886))
+            .all(|s| s.num_kv_blocks.is_some_and(|b| b >= 13_529))
     );
     assert!(plan.to_string().contains("s4=GPU2 layers 34..45"));
     assert!(plan.to_string().contains("<- bottleneck"));
@@ -558,4 +561,136 @@ fn a_stage_runs_with_its_own_block_bytes_and_the_blocks_it_carries() {
     assert_eq!(vram.kv_cache_bytes, 1000 * stage.kv_block_bytes);
     assert_eq!(vram.kv_capacity_tokens, 999 * plan.block_size);
     assert_eq!(vram.usable_vram_bytes, plan.vram.usable_vram_bytes);
+}
+
+/// The budget of GLM stage `layers` of the pp=5 config, as `glm_stage_budget` computes it.
+fn glm_stage(first_layer: usize, num_layers: usize, is_last: bool) -> (VramBudget, GlmStageLayers) {
+    let cfg = glm_config().unwrap();
+    let config = EngineConfig {
+        max_concurrency: 4,
+        ..pp_config(&[v100(0), v100(1)])
+    };
+    let share = StageShare {
+        first_layer,
+        num_layers,
+        is_first: first_layer == 0,
+        is_last,
+    };
+    let budget = glm_budget::glm_stage_budget(
+        &config,
+        &cfg,
+        (crate::accel::SpecAccelPolicy::None, 0),
+        1,
+        4096,
+        share,
+        32768 * MIB,
+        32495 * MIB,
+    );
+    let layers = GlmStageLayers::from_model_config(&cfg, first_layer, num_layers, share.is_first);
+    (budget, layers)
+}
+
+/// The workspace a GLM stage reserves is the scratch the runner allocates (the sizes
+/// `Glm5StageScratch` is built from), the LM head of the last stage and the CUDA runtime overhead:
+/// nothing from the generic estimate, which sized a different (dense-transformer) activation set.
+#[test]
+fn glm_stage_budget_reserves_the_scratch_the_runner_allocates() {
+    let cfg = glm_config().unwrap();
+    let dims = GlmScratchDims::from_model_config(&cfg);
+    let tokens = glm_budget::glm_step_tokens(4096, 4);
+    assert_eq!(tokens, 4096);
+    let cap = glm_budget::INDEXER_SCORES_BUDGET_BYTES as usize;
+    let overhead = crate::generic_budget::CUDA_RUNTIME_OVERHEAD_BYTES;
+
+    // Layers 10..17: five KDA and two MLA layers, no dense MLP.
+    let (middle, layers) = glm_stage(10, 7, false);
+    assert!(!layers.has_dense && layers.has_kda && layers.has_mla);
+    let scratch = glm_stage_scratch_bytes(&dims, &layers, tokens, cap);
+    assert_eq!(scratch.dense.total(), 0);
+    assert_eq!(
+        middle.activation_workspace_bytes,
+        scratch.total() as u64 + overhead
+    );
+
+    // Layers 0..10 hold dense layers and so pay for the dense MLP scratch; 35..45 hold the head.
+    let (first, first_layers) = glm_stage(0, 10, false);
+    assert!(first_layers.has_dense);
+    let first_scratch = glm_stage_scratch_bytes(&dims, &first_layers, tokens, cap);
+    assert!(first_scratch.dense.total() > 0);
+    assert_eq!(
+        first.activation_workspace_bytes,
+        first_scratch.total() as u64 + overhead
+    );
+    let (last, last_layers) = glm_stage(35, 10, true);
+    let head = glm_head_scratch_bytes(4, cfg.hidden_size, cfg.vocab_size).total();
+    assert_eq!(
+        last.activation_workspace_bytes,
+        (glm_stage_scratch_bytes(&dims, &last_layers, tokens, cap).total() + head) as u64
+            + overhead
+    );
+}
+
+/// The recurrent state holds the sequences in flight and the dummy slot, the slots
+/// `HybridGdnPool` allocates for `max_batch` usable slots.
+#[test]
+fn glm_stage_budget_counts_the_state_slots_the_runner_allocates() {
+    let cfg = glm_config().unwrap();
+    let (budget, _) = glm_stage(10, 7, false);
+    let slot_bytes = 2 * glm_budget::mla_slot_bytes(&cfg, 0) + 5 * glm_budget::kda_slot_bytes(&cfg);
+    assert_eq!(glm_budget::glm_state_slots(4), 5);
+    assert_eq!(budget.gdn_state_bytes, 5 * slot_bytes);
+}
+
+/// What `PpStage::for_loaded_stage` recounts after the load is the stage's reserve: the workspace
+/// (scratch sum) plus the recurrent state, as `glm_stage_budget` reserved them in the plan.
+#[test]
+fn pp_stage_reserve_carries_the_scratch_sum_into_the_post_load_recount() {
+    let cards = [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)];
+    let config = EngineConfig {
+        max_concurrency: 4,
+        gpu_memory_util: 0.97,
+        ..pp_config(&cards)
+    };
+    let cfg = glm_config().unwrap();
+    let plan = SM70ExecutionPlan::resolve(&config, &cards, &cfg).unwrap();
+    let pp = plan.pp_stages.as_ref().expect("pipeline plan");
+    let dims = GlmScratchDims::from_model_config(&cfg);
+    let tokens = glm_budget::glm_step_tokens(plan.prefill_chunk, 4);
+    for stage in &pp.stages {
+        let layers = GlmStageLayers::from_model_config(
+            &cfg,
+            stage.first_layer,
+            stage.num_layers,
+            stage.stage == 0,
+        );
+        let scratch = glm_stage_scratch_bytes(
+            &dims,
+            &layers,
+            tokens,
+            glm_budget::INDEXER_SCORES_BUDGET_BYTES as usize,
+        );
+        let head = if stage.stage + 1 == pp.stages.len() {
+            glm_head_scratch_bytes(4, cfg.hidden_size, cfg.vocab_size).total()
+        } else {
+            0
+        };
+        let state = glm_budget::glm_state_slots(4)
+            * (cfg.layer_types[stage.first_layer..stage.first_layer + stage.num_layers]
+                .iter()
+                .map(|kind| match kind {
+                    crate::model_config::LayerKind::MlaAttention => {
+                        glm_budget::mla_slot_bytes(&cfg, 0)
+                    }
+                    _ => glm_budget::kda_slot_bytes(&cfg),
+                })
+                .sum::<u64>());
+        assert_eq!(
+            stage.reserved_bytes,
+            (scratch.total() + head) as u64
+                + crate::generic_budget::CUDA_RUNTIME_OVERHEAD_BYTES
+                + state,
+            "stage {}",
+            stage.stage
+        );
+    }
 }

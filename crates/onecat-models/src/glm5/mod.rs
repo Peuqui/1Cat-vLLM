@@ -6,6 +6,7 @@
 
 use anyhow::Result;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, OnecatStream, Session};
+use onecat_plan::GLM_WORKSPACE_BYTES;
 
 #[cfg(test)]
 mod budget_tests;
@@ -44,6 +45,8 @@ mod runner_plan_tests;
 mod runner_stage;
 #[cfg(test)]
 mod runner_tests;
+#[cfg(test)]
+mod scratch_budget_tests;
 mod stage;
 #[cfg(test)]
 mod stage_tests;
@@ -56,6 +59,7 @@ pub use indexer::{
     Glm5IndexerBatch, Glm5IndexerCache, Glm5IndexerLayer, Glm5IndexerScratch, Glm5IndexerSpec,
 };
 pub use kda::{Glm5KdaBatch, Glm5KdaLayer, Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState};
+use layer::Glm5ScratchPlan;
 pub use layer::{Glm5Batch, Glm5Layer, Glm5LayerScratch, Glm5LayerSpec, Glm5LayerState};
 pub use mla::{Glm5MlaBatch, Glm5MlaCache, Glm5MlaLayer, Glm5MlaScratch, Glm5MlaSpec};
 pub use mlp::{Glm5GatedMlp, Glm5MlpScratch};
@@ -76,10 +80,16 @@ pub struct Glm5Exec<'a> {
 pub struct Glm5Workspace(DeviceBuffer);
 
 impl Glm5Workspace {
-    pub const BYTES: usize = 256 * 1024 * 1024;
+    pub const BYTES: usize = GLM_WORKSPACE_BYTES;
 
     pub fn new(sess: &Session) -> Result<Self> {
         Ok(Self(sess.alloc_buffer(Self::BYTES)?))
+    }
+
+    /// Bytes allocated, for the comparison with the planner's formula.
+    #[cfg(test)]
+    pub(super) fn allocated_bytes(&self) -> usize {
+        self.0.len()
     }
 
     pub(crate) fn ptr(&self) -> DeviceMutPtr {

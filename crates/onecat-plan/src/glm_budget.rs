@@ -12,15 +12,16 @@ use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::capacity::VramBudget;
 use crate::config::EngineConfig;
 use crate::generic_budget::{
-    compute_generic_vram_budget, mlp_params_of_layer, prefix_snapshot_slots, recurrent_slot_count,
+    CUDA_RUNTIME_OVERHEAD_BYTES, compute_generic_vram_budget, mlp_params_of_layer,
     stage_embed_head_bytes,
+};
+use crate::glm_scratch::{
+    GLM_KDA_GATE_RANK, GlmScratchDims, GlmStageLayers, glm_head_scratch_bytes,
+    glm_stage_scratch_bytes,
 };
 use crate::model_config::{LayerKind, ModelConfig};
 use crate::pp_stages::StageShare;
 use crate::vram_budget::bytes_per_linear_param;
-
-/// Low-rank width of the KDA gate branches (`GATE_RANK` in `glm5/kda.rs`).
-const KDA_GATE_RANK: u64 = 128;
 
 /// Rejects a config the GLM formulas cannot size (missing MLA / indexer geometry, a block size
 /// that is not a multiple of the pooled-key size).
@@ -75,6 +76,19 @@ pub fn indexer_score_rows(max_tokens: usize, max_pools: usize, budget_bytes: u64
     ((budget_bytes / row_bytes) as usize).clamp(1, max_tokens.max(1))
 }
 
+/// Tokens of the largest step, the one formula the planner and the runner size the scratch with:
+/// the prefill chunk, at least one token per sequence.
+pub fn glm_step_tokens(prefill_chunk: usize, max_batch: usize) -> usize {
+    prefill_chunk.max(max_batch)
+}
+
+/// Sequence slots of the recurrent state and the indexer rings: one per sequence in flight plus the
+/// dummy slot graph replay points idle rows at (`HybridGdnPool` with `max_batch` usable slots). The
+/// runner keeps no rollback copies and no prefix snapshots.
+pub fn glm_state_slots(max_batch: usize) -> u64 {
+    max_batch as u64 + 1
+}
+
 /// Per-sequence-slot bytes of one MLA layer: the key ring and the gate ring of the indexer.
 pub fn mla_slot_bytes(model_cfg: &ModelConfig, mtp_steps: usize) -> u64 {
     (2 * indexer_ring_tokens(model_cfg, mtp_steps) * model_cfg.index_head_dim * 2) as u64
@@ -114,7 +128,7 @@ fn layer_weight_bytes(model_cfg: &ModelConfig, layer: usize, bpe: f64, tp: f64) 
         }
         _ => {
             let inner = (model_cfg.linear_num_value_heads * model_cfg.linear_value_head_dim) as f64;
-            let gate = KDA_GATE_RANK as f64;
+            let gate = GLM_KDA_GATE_RANK as f64;
             let heads = model_cfg.linear_num_value_heads as f64;
             (
                 3.0 * inner * h + (heads + 2.0 * gate) * h + 2.0 * inner * gate + h * inner,
@@ -173,14 +187,36 @@ pub(crate) fn glm_stage_budget(
     let kda_layers = kinds.len() as u64 - mla_layers;
     let slot_bytes =
         mla_layers * mla_slot_bytes(model_cfg, mtp_steps) + kda_layers * kda_slot_bytes(model_cfg);
-    let slots = recurrent_slot_count(config, model_cfg, mtp_steps)
-        + prefix_snapshot_slots(config, slot_bytes);
-    let state_bytes = slots * slot_bytes;
+    let state_bytes = glm_state_slots(config.max_concurrency) * slot_bytes;
 
-    // The runner allocates one indexer score buffer per stage; its size is capped by the budget
-    // (the real size is smaller only for short contexts, which are unknown here). It is workspace,
-    // so it sits in `activation_workspace_bytes`, where every post-load recount finds it.
-    let workspace_bytes = generic.activation_workspace_bytes + INDEXER_SCORES_BUDGET_BYTES;
+    // The workspace is what the runner allocates for the stage (`glm_stage_scratch_bytes`, the
+    // sizes `Glm5StageScratch` is built from), the LM head on the last stage, and the CUDA runtime
+    // overhead every family reserves. The indexer's score buffer is capped by its budget (its real
+    // size is smaller only for short contexts, which are unknown here). It sits in
+    // `activation_workspace_bytes`, where every post-load recount finds it.
+    let layers = GlmStageLayers::from_model_config(
+        model_cfg,
+        share.first_layer,
+        share.num_layers,
+        share.is_first,
+    );
+    let scratch = glm_stage_scratch_bytes(
+        &GlmScratchDims::from_model_config(model_cfg),
+        &layers,
+        glm_step_tokens(prefill_chunk, config.max_concurrency),
+        INDEXER_SCORES_BUDGET_BYTES as usize,
+    );
+    let head_bytes = if share.is_last {
+        glm_head_scratch_bytes(
+            config.max_concurrency,
+            model_cfg.hidden_size,
+            model_cfg.vocab_size,
+        )
+        .total()
+    } else {
+        0
+    };
+    let workspace_bytes = (scratch.total() + head_bytes) as u64 + CUDA_RUNTIME_OVERHEAD_BYTES;
     let kv_available = generic
         .usable_vram_bytes
         .saturating_sub(weights)

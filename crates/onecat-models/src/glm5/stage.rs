@@ -11,13 +11,12 @@ use anyhow::{Result, anyhow, bail};
 use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session, tensor as ops_tensor,
 };
-use onecat_plan::{LayerKind, ModelConfig};
+use onecat_plan::{GlmStageLayers, LayerKind, ModelConfig};
 use onecat_weights::WeightArena;
 
-use super::hc::STREAMS;
 use super::{
     Glm5Batch, Glm5KdaState, Glm5Layer, Glm5LayerScratch, Glm5LayerSpec, Glm5LayerState,
-    Glm5MlaCache,
+    Glm5MlaCache, Glm5ScratchPlan,
 };
 use crate::blocks::{GdnPoolConfig, HybridGdnPool, Nvfp4ExpertsPrepack};
 
@@ -97,6 +96,17 @@ impl Glm5Stage {
         self.embedding.is_some()
     }
 
+    /// Which layer kinds the stage holds, and so which scratch it needs.
+    pub fn scratch_layers(&self) -> GlmStageLayers {
+        GlmStageLayers {
+            is_first: self.is_first(),
+            has_kda: self.kda_layer_count() > 0,
+            has_mla: self.kinds.contains(&LayerKind::MlaAttention),
+            has_dense: self.layer.iter().any(Glm5Layer::has_dense_mlp),
+            has_moe: self.layer.iter().any(|layer| !layer.has_dense_mlp()),
+        }
+    }
+
     /// Layers of the stage with KDA attention: the number of layers its `HybridGdnPool` holds.
     pub fn kda_layer_count(&self) -> usize {
         self.kinds
@@ -166,22 +176,30 @@ impl Glm5StageScratch {
         capacity: &Glm5StageCapacity,
         stream: OnecatStream,
     ) -> Result<Self> {
-        let hidden = stage.spec.hc.hidden_size as usize;
-        let tokens = capacity.max_tokens as usize;
+        Self::for_layers(sess, &stage.spec, &stage.scratch_layers(), capacity, stream)
+    }
+
+    /// The scratch of a stage that holds the layer kinds `layers`: the sizes are
+    /// `glm_stage_scratch_bytes`, the planner's formula.
+    pub fn for_layers(
+        sess: &Session,
+        spec: &Glm5LayerSpec,
+        layers: &GlmStageLayers,
+        capacity: &Glm5StageCapacity,
+        stream: OnecatStream,
+    ) -> Result<Self> {
+        let plan = Glm5ScratchPlan::new(spec, layers, capacity.max_tokens, capacity.max_context);
         Ok(Self {
-            layer: Glm5LayerScratch::new(
-                sess,
-                &stage.spec,
-                capacity.max_tokens,
-                capacity.max_context,
-            )?,
-            streams: sess.alloc_zeroed(tokens * STREAMS * hidden * 4, stream)?,
-            embedded: sess.alloc_buffer(if stage.is_first() {
-                tokens * hidden * 2
-            } else {
-                0
-            })?,
+            layer: Glm5LayerScratch::from_plan(sess, &plan)?,
+            streams: sess.alloc_zeroed(plan.bytes.streams, stream)?,
+            embedded: sess.alloc_buffer(plan.bytes.embedded)?,
         })
+    }
+
+    /// Bytes allocated, for the comparison with the planner's formula.
+    #[cfg(test)]
+    pub(super) fn allocated_bytes(&self) -> usize {
+        self.layer.allocated_bytes() + self.streams.len() + self.embedded.len()
     }
 
     /// The streams the stage reads (non-first stage) and leaves behind: `[T, 4, hidden]` FP32.

@@ -17,7 +17,7 @@ use anyhow::{Result, bail};
 use onecat_ops::{DeviceMutPtr, DevicePtr, Session, device_free_vram};
 use onecat_plan::{
     LayerKind, LmHeadAccelPolicy, LmHeadTop1Policy, MIN_KV_BLOCKS, ModelConfig, ModelFamily,
-    SM70ExecutionPlan, VramBudget, indexer_ring_tokens,
+    SM70ExecutionPlan, VramBudget, glm_step_tokens, indexer_ring_tokens,
 };
 use onecat_weights::WeightArena;
 use tracing::info;
@@ -63,7 +63,7 @@ impl Glm5RunnerConfig {
         }
         let max_batch = resolve_max_batch(plan);
         Ok(Self {
-            max_step_tokens: plan.prefill_chunk.max(max_batch),
+            max_step_tokens: glm_step_tokens(plan.prefill_chunk, max_batch),
             max_batch,
             max_context: plan.max_context,
             block_size: plan.block_size,

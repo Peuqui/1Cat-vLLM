@@ -10,6 +10,7 @@ pub mod config;
 pub mod fixtures;
 mod generic_budget;
 mod glm_budget;
+mod glm_scratch;
 pub mod inkling2_layout;
 pub mod lane;
 mod layer_types;
@@ -30,8 +31,17 @@ pub use capabilities::ModelCapabilities;
 pub use capacity::MIN_KV_BLOCKS;
 pub use config::{DEFAULT_PREFILL_OVERLAP_MIN_TOKENS, EngineConfig, HostMemory, KvCodecKind};
 pub use glm_budget::{
-    INDEXER_SCORES_BUDGET_BYTES, indexer_ring_tokens, indexer_score_rows, kda_slot_bytes,
-    mla_kv_bytes_per_block, mla_slot_bytes,
+    INDEXER_SCORES_BUDGET_BYTES, glm_state_slots, glm_step_tokens, indexer_ring_tokens,
+    indexer_score_rows, kda_slot_bytes, mla_kv_bytes_per_block, mla_slot_bytes,
+};
+pub use glm_scratch::{
+    GLM_ATTN_WORKSPACE_BYTES, GLM_HC_MIX_COLS, GLM_HC_STREAMS, GLM_KDA_GATE_RANK,
+    GLM_WORKSPACE_BYTES, GlmHeadScratchBytes, GlmScratchDims, GlmStageLayers, GlmStageScratchBytes,
+    HcScratchBytes, IndexerDims, IndexerScratchBytes, KdaScratchBytes, MlaDims, MlaScratchBytes,
+    MlpScratchBytes, MoeScratchBytes, glm_head_scratch_bytes, glm_stage_scratch_bytes,
+    hc_scratch_bytes, indexer_row_width, indexer_scores_bytes, indexer_scratch_bytes,
+    indexer_topk_pools, kda_bfg_width, kda_scratch_bytes, mla_scratch_bytes, mlp_scratch_bytes,
+    moe_scratch_bytes,
 };
 pub use inkling2_layout::Inkling2CacheLayout;
 pub use lane::{PrefillLanePlan, PrefillLaneTier};

@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceMutPtr, DevicePtr, Session};
-use onecat_plan::ModelConfig;
+use onecat_plan::{GlmStageLayers, ModelConfig};
 use onecat_weights::{LoadOptions, WeightArena};
 
 use super::layer_tests::{HyperConn, STREAMS, expand, f16_round};
@@ -91,7 +91,13 @@ fn mla_layer_with_mhc_and_moe_matches_the_cpu_reference() -> Result<()> {
     )?;
 
     let max_tokens = *STEPS.iter().max().unwrap_or(&1) as i32;
-    let scratch = Glm5LayerScratch::new(&sess, &spec, max_tokens, MAX_CONTEXT)?;
+    let scratch = Glm5LayerScratch::new(
+        &sess,
+        &spec,
+        max_tokens,
+        MAX_CONTEXT,
+        &GlmStageLayers::from_model_config(&cfg, LAYER, 1, false),
+    )?;
     let cache = Glm5MlaCache::new(
         &sess,
         &spec.mla,

@@ -234,12 +234,13 @@ impl PpStagePlan {
                     ""
                 };
                 format!(
-                    "s{}=GPU{} layers {}..{} weights~={:.2} GiB {blocks}{mark}",
+                    "s{}=GPU{} layers {}..{} weights~={:.2} GiB reserved~={:.2} GiB {blocks}{mark}",
                     s.stage,
                     s.device_id,
                     s.first_layer,
                     s.first_layer + s.num_layers,
                     s.estimated_weights_bytes as f64 / GIB,
+                    s.reserved_bytes as f64 / GIB,
                 )
             })
             .collect();

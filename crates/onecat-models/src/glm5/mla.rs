@@ -18,7 +18,9 @@ use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatGemmFp16HeadBatchedDesc, OnecatMlaAttnDesc,
     OnecatPagedLatentWriteDesc, OnecatRmsNormDesc, OnecatStream, Session,
 };
-use onecat_plan::ModelConfig;
+use onecat_plan::{
+    INDEXER_SCORES_BUDGET_BYTES, MlaDims, MlaScratchBytes, ModelConfig, mla_scratch_bytes,
+};
 use onecat_weights::WeightArena;
 
 use super::{
@@ -26,9 +28,6 @@ use super::{
     Glm5IndexerSpec, Glm5Workspace,
 };
 use crate::LinearWeight;
-
-/// Scratch of the split-K decode attention (at most 8 tokens: 4096 slots of m, l and a FP32 row).
-const ATTN_WORKSPACE_BYTES: usize = 4096 * (512 * 4 + 2 * 4) + 512;
 
 /// Model-level numbers of one MLA layer, taken from `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,6 +53,17 @@ impl Glm5MlaSpec {
             v_head_dim: cfg.mla_v_head_dim as i32,
             rms_eps: cfg.rms_norm_eps,
             indexer: Glm5IndexerSpec::from_model_config(cfg),
+        }
+    }
+
+    /// The MLA geometry the planner sizes the scratch with.
+    pub fn dims(&self) -> MlaDims {
+        MlaDims {
+            heads: self.num_heads as usize,
+            q_lora_rank: self.q_lora_rank as usize,
+            latent: self.latent as usize,
+            nope: self.nope as usize,
+            v_head_dim: self.v_head_dim as usize,
         }
     }
 
@@ -153,22 +163,59 @@ impl Glm5MlaScratch {
         max_tokens: i32,
         max_context: i32,
     ) -> Result<Self> {
-        let t = max_tokens as usize;
-        let heads = spec.num_heads as usize;
-        let (latent, nope) = (spec.latent as usize, spec.nope as usize);
-        let v = spec.v_head_dim as usize;
+        let (max_pools, score_rows, indexer_bytes) =
+            spec.indexer
+                .scratch_bytes(max_tokens, max_context, INDEXER_SCORES_BUDGET_BYTES);
+        let bytes = mla_scratch_bytes(max_tokens as usize, &spec.dims(), indexer_bytes);
+        let indexer = Glm5IndexerScratch::from_bytes(
+            sess,
+            max_tokens,
+            max_pools,
+            score_rows,
+            &bytes.indexer,
+        )?;
+        Self::from_bytes(sess, max_tokens, &bytes, indexer)
+    }
+
+    /// Allocates the buffers with the sizes `bytes` gives (all zero for a stage without MLA layer);
+    /// `indexer` is the layer's indexer scratch, allocated with `bytes.indexer`.
+    pub fn from_bytes(
+        sess: &Session,
+        max_tokens: i32,
+        bytes: &MlaScratchBytes,
+        indexer: Glm5IndexerScratch,
+    ) -> Result<Self> {
         Ok(Self {
             max_tokens,
-            q_a: sess.alloc_buffer(t * spec.q_lora_rank as usize * 2)?,
-            q_a_normed: sess.alloc_buffer(t * spec.q_lora_rank as usize * 2)?,
-            kv_c: sess.alloc_buffer(t * latent * 2)?,
-            q: sess.alloc_buffer(t * heads * nope * 2)?,
-            q_latent: sess.alloc_buffer(t * heads * latent * 2)?,
-            o_latent: sess.alloc_buffer(t * heads * latent * 2)?,
-            o_heads: sess.alloc_buffer(t * heads * v * 2)?,
-            attn_workspace: sess.alloc_buffer(ATTN_WORKSPACE_BYTES)?,
-            indexer: Glm5IndexerScratch::new(sess, &spec.indexer, max_tokens, max_context)?,
+            q_a: sess.alloc_buffer(bytes.q_a)?,
+            q_a_normed: sess.alloc_buffer(bytes.q_a_normed)?,
+            kv_c: sess.alloc_buffer(bytes.kv_c)?,
+            q: sess.alloc_buffer(bytes.q)?,
+            q_latent: sess.alloc_buffer(bytes.q_latent)?,
+            o_latent: sess.alloc_buffer(bytes.o_latent)?,
+            o_heads: sess.alloc_buffer(bytes.o_heads)?,
+            attn_workspace: sess.alloc_buffer(bytes.attn_workspace)?,
+            indexer,
         })
+    }
+
+    /// Bytes allocated, for the comparison with the planner's formula.
+    #[cfg(test)]
+    pub(super) fn allocated_bytes(&self) -> usize {
+        [
+            &self.q_a,
+            &self.q_a_normed,
+            &self.kv_c,
+            &self.q,
+            &self.q_latent,
+            &self.o_latent,
+            &self.o_heads,
+            &self.attn_workspace,
+        ]
+        .iter()
+        .map(|buffer| buffer.len())
+        .sum::<usize>()
+            + self.indexer.allocated_bytes()
     }
 }
 
