@@ -19,6 +19,7 @@ use onecat_ops::{
     OnecatMoeDenseDesc, OnecatMoeFusedDesc, OnecatMoeNvfp4GroupedDesc, OnecatMoeRouterDesc,
     OnecatMoeWna16Desc, OnecatSliceCopyDesc, OnecatStream, Session,
 };
+use onecat_weights::nvfp4_layout::is_nvfp4_prepacked;
 
 use crate::LinearWeight;
 
@@ -466,14 +467,12 @@ impl Gemma4MoeExperts {
                 {
                     bail!("Gemma 4 layer {layer_idx} NVFP4 MoE has null expert code/scale pointer");
                 }
-                if !matches!(
-                    layout,
-                    OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW
-                        | OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2
-                ) {
+                if layout != OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW
+                    && !is_nvfp4_prepacked(layout)
+                {
                     bail!(
                         "Gemma 4 layer {layer_idx} NVFP4 MoE unsupported layout {layout:?} \
-                         (expected NVFP4_RAW or NVFP4_QPN2)"
+                         (expected NVFP4_RAW, NVFP4_QPN2 or NVFP4_FRAG75)"
                     );
                 }
                 if w13_gscales.is_null()

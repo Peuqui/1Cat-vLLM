@@ -16,6 +16,7 @@ use crate::blocks::moe_dispatch::{
     SkinnyMoeCommonArgs, SkinnyMoeFp8Weights, SkinnyMoeNvfp4Weights, run_skinny_fp8_single_pass,
     run_skinny_nvfp4_single_pass,
 };
+use onecat_weights::nvfp4_layout::is_nvfp4_prepacked;
 
 use super::shared::{Qwen4ExecView, qwen4_allow_skinny_single_pass_moe};
 use super::types::{HcWeights, MoeExpertsWeights};
@@ -321,10 +322,6 @@ impl Qwen4ExecView<'_> {
         w2_global_scale_host: f32,
         layout: OnecatQuantLayout,
         vec4_interleaved: bool,
-        qpn_w13_codes: Option<&DeviceBuffer>,
-        qpn_w13_scales: Option<&DeviceBuffer>,
-        qpn_w2_codes: Option<&DeviceBuffer>,
-        qpn_w2_scales: Option<&DeviceBuffer>,
         rw_packed: Option<&DeviceBuffer>,
         sw_packed: Option<&DeviceBuffer>,
         next_after_mlp_hc: Option<&HcWeights>,
@@ -336,22 +333,7 @@ impl Qwen4ExecView<'_> {
     ) -> Result<(bool, bool, bool)> {
         let sh = self.shared;
         let sc = self.scratch;
-        let (eff_w13_c, eff_w13_s, eff_w2_c, eff_w2_s, eff_layout) =
-            if let (Some(qc13), Some(qs13), Some(qc2), Some(qs2)) =
-                (qpn_w13_codes, qpn_w13_scales, qpn_w2_codes, qpn_w2_scales)
-            {
-                (
-                    DevicePtr::from_buf(qc13),
-                    DevicePtr::from_buf(qs13),
-                    DevicePtr::from_buf(qc2),
-                    DevicePtr::from_buf(qs2),
-                    OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2,
-                )
-            } else {
-                (w13_codes, w13_scales, w2_codes, w2_scales, layout)
-            };
-
-        if eff_layout == OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2
+        if is_nvfp4_prepacked(layout)
             && qwen4_allow_skinny_single_pass_moe(
                 self.allow_global_bss_decode_kernels(),
                 num_tokens,
@@ -375,15 +357,16 @@ impl Qwen4ExecView<'_> {
                 ws_bytes,
             );
             let weights = SkinnyMoeNvfp4Weights {
-                w13_qcodes: eff_w13_c,
-                w13_qscales: eff_w13_s,
+                w13_qcodes: w13_codes,
+                w13_qscales: w13_scales,
                 w13_gscales,
                 w13_global_scale_host,
-                w2_qcodes: eff_w2_c,
-                w2_qscales: eff_w2_s,
+                w2_qcodes: w2_codes,
+                w2_qscales: w2_scales,
                 w2_gscales,
                 w2_global_scale_host,
                 vec4_interleaved,
+                layout,
             };
             run_skinny_nvfp4_single_pass(&weights, &args, prepushed, stream)?;
             return Ok((true, prepushed, wrote_rs_ipc));
@@ -399,12 +382,12 @@ impl Qwen4ExecView<'_> {
             sess,
             &OnecatMoeNvfp4GroupedDesc {
                 hidden_states: mlp_in_ptr.as_ptr(),
-                w13_codes: eff_w13_c.as_ptr(),
-                w13_scales: eff_w13_s.as_ptr(),
+                w13_codes: w13_codes.as_ptr(),
+                w13_scales: w13_scales.as_ptr(),
                 w13_gscales: w13_gscales.as_typed_ptr::<f32>(),
                 w13_global_scale_host,
-                w2_codes: eff_w2_c.as_ptr(),
-                w2_scales: eff_w2_s.as_ptr(),
+                w2_codes: w2_codes.as_ptr(),
+                w2_scales: w2_scales.as_ptr(),
                 w2_gscales: w2_gscales.as_typed_ptr::<f32>(),
                 w2_global_scale_host,
                 expert_ids: DevicePtr::from_buf(&sc.d_expert_ids).as_typed_ptr::<i32>(),
@@ -420,7 +403,7 @@ impl Qwen4ExecView<'_> {
                 hidden_size: sh.hidden_size,
                 intermediate_size: sh.moe_inter_local,
                 swiglu_limit: 0.0,
-                layout: eff_layout,
+                layout,
                 vec4_interleaved,
                 ..Default::default()
             },
