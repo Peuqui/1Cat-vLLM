@@ -64,6 +64,7 @@ use super::stage_step_spec::{
     record_output_tokens_tls, record_prompt_tokens_tls, reset_sparse_slots_tls,
     run_standard_sample, run_verify6_sparse_rejection,
 };
+use super::stage_transport::StageTransport;
 use super::stage_worker::{PinnedI32Buf, StageAsyncState, StageRankReply, StageSamplerBufs};
 use super::wire::{
     PpWireFrame, STEP_MODE_PREFILL_DSPARK, STEP_MODE_PREFILL_DSPARK_CTX_ONLY,
@@ -77,6 +78,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
     sess: &Session,
     tp_comm: Option<&Comm>,
     runner: &mut R,
+    transport: &StageTransport,
     graph_cache: &GraphCache,
     sb: &mut StageSamplerBufs,
     async_state: &mut StageAsyncState,
@@ -240,7 +242,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
                     let slot = (agen as usize) & 1;
                     shared.wait_recv_posted(step_seq)?;
                     shared.wait_recv_event_on_compute(slot, stream)?;
-                    runner.pp_stage_recv_slot_to_graph(slot, xfer_tokens, stream)?;
+                    transport.stage_recv_slot_to_graph(runner, slot, xfer_tokens, stream)?;
                 } else {
                     // Large/eager step receiving directly into full `d_pp_recv`: drain prior
                     // reads of `d_pp_recv` on `compute_stream`, unblock IB receiver, then wait.
@@ -268,7 +270,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
                 wait_res?;
             }
         }
-        runner.pp_broadcast_recv_tp(tp_comm, xfer_tokens, stream)?;
+        transport.broadcast_recv_tp(runner, tp_comm, xfer_tokens, stream)?;
     }
     if prof {
         let _ = stream_sync(stream);
@@ -330,10 +332,10 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
                 if wait_prev {
                     stream_wait_event(stream, &async_state.ev_send_done[slot])?;
                 }
-                if runner.pp_stage_graph_to_send_slot(slot, xfer_tokens, stream)? {
+                if transport.stage_graph_to_send_slot(runner, slot, xfer_tokens, stream)? {
                     async_state.ev_compute_done[slot].record(stream)?;
                     stream_wait_event(send_stream, &async_state.ev_compute_done[slot])?;
-                    runner.pp_send_ib_rank0_slot(slot, xfer_tokens, send_stream)?;
+                    transport.send_ring_slot(runner, slot, xfer_tokens, send_stream)?;
                     async_state.ev_send_done[slot].record(send_stream)?;
                     used_send_ring = true;
                 }
@@ -341,7 +343,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
             if !used_send_ring {
                 async_state.ev_compute_done[0].record(stream)?;
                 stream_wait_event(send_stream, &async_state.ev_compute_done[0])?;
-                runner.pp_send_after_forward(xfer_tokens, send_stream)?;
+                transport.send_graph_egress(runner, xfer_tokens, send_stream)?;
             }
         }
         // Snapshot per-batch C2 verify history into per-slot buffers so pipelined micro-batches

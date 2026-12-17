@@ -11,18 +11,17 @@ use onecat_plan::{AccelDecision, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy
 use onecat_weights::WeightArena;
 use tracing::info;
 
-use crate::LinearWeight;
 use crate::blocks::{
     LmHeadConfig, LmHeadWeight, StepDeviceStaging, StepStagingConfig, UnifiedLmHead,
     resolve_max_batch,
 };
+use crate::{LinearWeight, PP_RING_SLOTS, handover_ring_slot_bytes};
 
 use super::engram_host::{EngramDmaRing, load_shared_engram_host};
 use super::types::{
     DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K, DSV41_CAND_TOPK_BLOCKS,
     DSV41_DCP_CHUNK_ROWS, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_INDEX_TOPK,
-    DSV41_PREFIX_SNAPSHOT_SLOTS, DSV41_WIN_RING_LEN, PP_ASYNC_MAX_TOKENS, PipelineStageConfig,
-    dsv41_engram_channel,
+    DSV41_PREFIX_SNAPSHOT_SLOTS, DSV41_WIN_RING_LEN, PipelineStageConfig, dsv41_engram_channel,
 };
 use super::weights::{BoundStageLayers, StageKvTopology, bind_stage_layers, prepack_stage_weights};
 use super::{DeepseekV41Rank, EngramChannel};
@@ -50,28 +49,10 @@ impl DeepseekV41Rank {
         super::engram_peer::maybe_start_engram_peer_server();
         let dcp_size = plan.dcp_size.max(1).min(tp_size);
         let dcp_rank = plan.dcp_rank(rank);
-        let (pp_recv_comm, pp_send_comm, pp_recv_peer, pp_send_peer, pp_stage, pp_size) =
-            match pp_cfg {
-                Some(cfg) => (
-                    cfg.pp_recv_comm,
-                    cfg.pp_send_comm,
-                    cfg.pp_recv_peer,
-                    cfg.pp_send_peer,
-                    cfg.pp_stage,
-                    cfg.pp_size.max(1),
-                ),
-                None => {
-                    let st = arena.header.reserved as usize;
-                    (
-                        None,
-                        None,
-                        st.saturating_sub(1) as i32,
-                        (st + 1) as i32,
-                        st,
-                        plan.pp_size.max(1),
-                    )
-                }
-            };
+        let (pp_stage, pp_size) = match pp_cfg {
+            Some(cfg) => (cfg.pp_stage, cfg.pp_size.max(1)),
+            None => (arena.header.reserved as usize, plan.pp_size.max(1)),
+        };
 
         let cfg_total_layers = model_cfg.num_hidden_layers.max(1);
         let scan_limit = cfg_total_layers.max(40);
@@ -450,22 +431,20 @@ impl DeepseekV41Rank {
         } else {
             sess.alloc_buffer(0)?
         };
-        let async_pp_tokens = PP_ASYNC_MAX_TOKENS.min(max_step_tokens);
-        let d_pp_recv_ring = if has_recv && pp_size > 1 && rank == 0 {
-            [
-                sess.alloc_zeroed(async_pp_tokens * recv_per_tok, stream)?,
-                sess.alloc_zeroed(async_pp_tokens * recv_per_tok, stream)?,
-            ]
+        // The engine allocates the rank-0 transfer rings after this constructor; reserve their
+        // bytes here so the KV pool is sized exactly as when the model owned the rings.
+        let ring_reserve_bytes = if pp_size > 1 && rank == 0 {
+            let slot_bytes = |present: bool, per_token: usize| {
+                if present {
+                    handover_ring_slot_bytes(per_token, max_step_tokens * per_token)
+                } else {
+                    0
+                }
+            };
+            PP_RING_SLOTS
+                * (slot_bytes(has_recv, recv_per_tok) + slot_bytes(has_send, send_per_tok))
         } else {
-            [sess.alloc_buffer(0)?, sess.alloc_buffer(0)?]
-        };
-        let d_pp_send_ring = if has_send && pp_size > 1 && rank == 0 {
-            [
-                sess.alloc_zeroed(async_pp_tokens * send_per_tok, stream)?,
-                sess.alloc_zeroed(async_pp_tokens * send_per_tok, stream)?,
-            ]
-        } else {
-            [sess.alloc_buffer(0)?, sess.alloc_buffer(0)?]
+            0
         };
         let d_export_kv = if export_kv_source.is_some() {
             sess.alloc_zeroed(max_step_tokens * 512 * 2, stream)?
@@ -560,6 +539,7 @@ impl DeepseekV41Rank {
         };
         let avail_for_kv = dev_info.free_vram_bytes.saturating_sub(headroom_bytes);
         let max_safe_phys = (avail_for_kv as usize)
+            .saturating_sub(ring_reserve_bytes)
             .checked_div(bytes_per_phys_block)
             .unwrap_or(65_536);
         let max_safe_virt = max_safe_phys.saturating_sub(1).saturating_mul(dcp_size);
@@ -660,11 +640,6 @@ impl DeepseekV41Rank {
             pp_size,
             start_layer,
             end_layer,
-            pp_recv_comm,
-            pp_send_comm,
-            pp_recv_peer,
-            pp_send_peer,
-            pp_external_io: false,
             accel,
             import_kv_source,
             import_topk,
@@ -769,8 +744,6 @@ impl DeepseekV41Rank {
             d_engram_gathered,
             d_pp_recv,
             d_pp_send,
-            d_pp_recv_ring,
-            d_pp_send_ring,
             d_export_kv,
             d_export_idx_k,
             d_workspace,

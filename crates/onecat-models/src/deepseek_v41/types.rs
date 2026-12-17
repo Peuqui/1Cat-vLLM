@@ -7,7 +7,7 @@ use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatQuantLayout, OnecatStream, PinnedBuf,
+    DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatQuantLayout, OnecatStream, PinnedBuf,
     Session,
 };
 use onecat_weights::WeightArena;
@@ -37,7 +37,6 @@ pub(super) const DSV41_ENGRAM_PREAD_THREADS: usize = 32;
 
 pub const DSPARK_BLOCK_SIZE: usize = 5;
 pub const DSPARK_VERIFY_K: usize = 6;
-pub const PP_ASYNC_MAX_TOKENS: usize = 4096;
 pub(super) const DSPARK_NOISE_TOKEN_ID: i32 = 128799;
 pub(super) const DSPARK_RING_LEN: i32 = 256;
 pub(super) const DSPARK_NUM_LAYERS: usize = 3;
@@ -214,14 +213,8 @@ pub(super) fn linear_forward_fast(
 // Layer, MoE, DSpark5, and Pipeline Topology Structs (Automatically Send!)
 // ============================================================================
 
-/// Optional pipeline-parallel communicators and stage topology for multi-node PP4 x TP4.
-/// Separate `pp_recv_comm` and `pp_send_comm` allow full-duplex overlap on dedicated
-/// `pp_recv_stream` and `pp_send_stream` with zero NCCL stream-switch serialization.
+/// Pipeline stage position of one DeepSeek-V4.1 rank. The inter-stage transfer is owned by the engine.
 pub struct PipelineStageConfig {
-    pub pp_recv_comm: Option<Comm>,
-    pub pp_send_comm: Option<Comm>,
-    pub pp_recv_peer: i32,
-    pub pp_send_peer: i32,
     pub pp_stage: usize,
     pub pp_size: usize,
 }

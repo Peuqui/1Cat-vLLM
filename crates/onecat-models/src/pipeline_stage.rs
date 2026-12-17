@@ -6,14 +6,24 @@ use std::path::Path;
 use std::sync::Barrier;
 
 use anyhow::{Result, bail};
-use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, Event, OnecatStream, Session};
+use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatStream, Session};
 
 use crate::deepseek_v41::DraftTicket;
 use crate::{GraphCaptureDims, ModelRunner, StepInput};
 
-/// Double-buffered ring depth shared by the PP handover buffers, the engine's IB receive/send
-/// rings and the draft D2H rings.
+/// Double-buffered ring depth shared by the engine's IB receive/send rings and the draft D2H rings.
 pub const PP_RING_SLOTS: usize = 2;
+
+/// Largest PP micro-batch (tokens) handed over asynchronously through the transfer rings; larger
+/// steps are chunked by the prefill pipe or handed over eagerly through the fixed graph buffers.
+pub const PP_ASYNC_MAX_TOKENS: usize = 4096;
+
+/// Bytes of one transfer-ring slot: a full async micro-batch (`PP_ASYNC_MAX_TOKENS` tokens) of
+/// `bytes_per_token`, capped by the fixed graph buffer `buffer_capacity` it is copied from or into.
+/// Shared by the engine's rings and by models that reserve VRAM for them before sizing their KV pool.
+pub fn handover_ring_slot_bytes(bytes_per_token: usize, buffer_capacity: usize) -> usize {
+    (PP_ASYNC_MAX_TOKENS * bytes_per_token).min(buffer_capacity)
+}
 
 /// One pipeline-parallel stage of a model: stage role, inter-stage handover and the optional
 /// split of the stage graph. The engine drives every PP model through this trait.
@@ -31,40 +41,10 @@ pub trait PipelineStage: ModelRunner {
     /// Bytes sent to the downstream stage for `num_tokens` tokens.
     fn handover_send_nbytes(&self, num_tokens: i32) -> usize;
 
-    /// Rank-0 receive ring slots, the fixed graph-ingress buffer and the per-slot capacity in bytes.
-    fn pp_recv_ring_ptrs(&self) -> ([DeviceMutPtr; PP_RING_SLOTS], DeviceMutPtr, usize);
-    /// Copies the received activations of ring slot `slot` into the fixed graph-ingress buffer.
-    fn pp_stage_recv_slot_to_graph(
-        &self,
-        slot: usize,
-        num_tokens: i32,
-        stream: OnecatStream,
-    ) -> Result<()>;
-    /// Broadcasts the received graph-ingress buffer from TP rank 0 to the other TP ranks.
-    fn pp_broadcast_recv_tp(
-        &mut self,
-        tp_comm: Option<&Comm>,
-        num_tokens: i32,
-        stream: OnecatStream,
-    ) -> Result<()>;
-    /// Copies the fixed graph-egress buffer into send ring slot `slot`; `false` when nothing was staged.
-    fn pp_stage_graph_to_send_slot(
-        &self,
-        slot: usize,
-        num_tokens: i32,
-        stream: OnecatStream,
-    ) -> Result<bool>;
-    /// Sends send ring slot `slot` from rank 0 to the downstream stage.
-    fn pp_send_ib_rank0_slot(
-        &self,
-        slot: usize,
-        num_tokens: i32,
-        stream: OnecatStream,
-    ) -> Result<()>;
-    /// Sends the graph-egress buffer from rank 0 to the downstream stage.
-    fn pp_send_after_forward(&mut self, num_tokens: i32, stream: OnecatStream) -> Result<()>;
-    /// Hands handover send/receive over to the engine so the stage forward can run inside CUDA graphs.
-    fn set_pp_external_io(&mut self, enabled: bool);
+    /// Fixed graph-ingress buffer (pointer, capacity in bytes); empty on the first stage and without PP.
+    fn handover_ingress(&self) -> (DeviceMutPtr, usize);
+    /// Fixed graph-egress buffer (pointer, capacity in bytes); empty on the last stage and without PP.
+    fn handover_egress(&self) -> (DevicePtr, usize);
 
     /// Prepares a graph replay for a stage whose handover is pipelined with the forward.
     fn prepare_pipelined_graph_replay(

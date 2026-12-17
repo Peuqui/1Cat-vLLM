@@ -6,9 +6,9 @@ use std::path::Path;
 use std::sync::Barrier;
 
 use anyhow::Result;
-use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, Event, OnecatStream, Session};
+use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatStream, Session};
 
-use crate::{GraphCaptureDims, PP_RING_SLOTS, PipelineStage, StageSpeculator, StepInput};
+use crate::{GraphCaptureDims, PipelineStage, StageSpeculator, StepInput};
 
 use super::{DSPARK_VERIFY_K, DeepseekV41Rank, DraftTicket};
 
@@ -38,52 +38,15 @@ impl PipelineStage for DeepseekV41Rank {
         self.pp_send_nbytes(num_tokens)
     }
 
-    fn pp_recv_ring_ptrs(&self) -> ([DeviceMutPtr; PP_RING_SLOTS], DeviceMutPtr, usize) {
-        DeepseekV41Rank::pp_recv_ring_ptrs(self)
+    fn handover_ingress(&self) -> (DeviceMutPtr, usize) {
+        (
+            DeviceMutPtr::from_buf(&self.d_pp_recv),
+            self.d_pp_recv.len(),
+        )
     }
 
-    fn pp_stage_recv_slot_to_graph(
-        &self,
-        slot: usize,
-        num_tokens: i32,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        DeepseekV41Rank::pp_stage_recv_slot_to_graph(self, slot, num_tokens, stream)
-    }
-
-    fn pp_broadcast_recv_tp(
-        &mut self,
-        tp_comm: Option<&Comm>,
-        num_tokens: i32,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        DeepseekV41Rank::pp_broadcast_recv_tp(self, tp_comm, num_tokens, stream)
-    }
-
-    fn pp_stage_graph_to_send_slot(
-        &self,
-        slot: usize,
-        num_tokens: i32,
-        stream: OnecatStream,
-    ) -> Result<bool> {
-        DeepseekV41Rank::pp_stage_graph_to_send_slot(self, slot, num_tokens, stream)
-    }
-
-    fn pp_send_ib_rank0_slot(
-        &self,
-        slot: usize,
-        num_tokens: i32,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        DeepseekV41Rank::pp_send_ib_rank0_slot(self, slot, num_tokens, stream)
-    }
-
-    fn pp_send_after_forward(&mut self, num_tokens: i32, stream: OnecatStream) -> Result<()> {
-        DeepseekV41Rank::pp_send_after_forward(self, num_tokens, stream)
-    }
-
-    fn set_pp_external_io(&mut self, enabled: bool) {
-        DeepseekV41Rank::set_pp_external_io(self, enabled);
+    fn handover_egress(&self) -> (DevicePtr, usize) {
+        (DevicePtr::from_buf(&self.d_pp_send), self.d_pp_send.len())
     }
 
     // The Engram peer fetch is issued asynchronously and joined in `before_graph_launch`.

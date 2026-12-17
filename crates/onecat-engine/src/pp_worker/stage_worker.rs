@@ -590,7 +590,7 @@ fn stage_rank_worker_main<R: PipelineStage>(
         &graph_abort,
         build_runner,
     );
-    let (mut runner, graph_cache, mut sampler_bufs, report) = match init_res {
+    let (mut runner, graph_cache, mut sampler_bufs, transport, report) = match init_res {
         Ok(ok) => ok,
         Err(e) => {
             if let Some(ref shared) = ib_recv_shared {
@@ -642,6 +642,7 @@ fn stage_rank_worker_main<R: PipelineStage>(
                     &sess,
                     tp_comm.as_ref(),
                     &mut runner,
+                    &transport,
                     &graph_cache,
                     &mut sampler_bufs,
                     &mut async_state,

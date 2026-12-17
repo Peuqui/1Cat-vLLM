@@ -259,7 +259,6 @@ impl DeepseekV41Rank {
                 )?;
             } else {
                 self.unpack_pp_ingress(
-                    comm,
                     num_tokens,
                     max_blocks_per_seq,
                     hidden_fp32_bytes,

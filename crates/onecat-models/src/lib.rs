@@ -9,7 +9,9 @@ pub mod inkling2;
 mod linear_weight;
 pub mod llama_qwen;
 mod pipeline_stage;
-pub use pipeline_stage::{PP_RING_SLOTS, PipelineStage, StageSpeculator};
+pub use pipeline_stage::{
+    PP_ASYNC_MAX_TOKENS, PP_RING_SLOTS, PipelineStage, StageSpeculator, handover_ring_slot_bytes,
+};
 mod prefill_split;
 pub use prefill_split::PrefillPartner;
 pub mod qwen35_dense;
