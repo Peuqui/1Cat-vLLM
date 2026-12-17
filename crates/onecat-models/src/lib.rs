@@ -4,6 +4,7 @@
 pub mod blocks;
 pub mod deepseek_v41;
 pub mod gemma4;
+pub mod glm5;
 pub mod inkling2;
 mod linear_weight;
 pub mod llama_qwen;

@@ -123,27 +123,52 @@ fn mla_entries(store: &RawSafetensorsStore, lp: &str) -> Result<Vec<PreparedRepE
     Ok(out)
 }
 
+/// `gate_proj` and `up_proj` stacked row-wise into one `gate_up_proj` (`[gate | up]` per output
+/// row), the layout `silu_and_mul` consumes. Both halves must share shape, block size and dtype.
+fn merge_gate_up(
+    store: &RawSafetensorsStore,
+    lp: &str,
+    mlp: &str,
+) -> Result<[PreparedRepEntry; 2]> {
+    let [gate_w, gate_s] = fp8(store, lp, &format!("{mlp}.gate_proj"))?;
+    let [up_w, up_s] = fp8(store, lp, &format!("{mlp}.up_proj"))?;
+    if gate_w.shape != up_w.shape || gate_s.shape != up_s.shape || gate_w.dtype != up_w.dtype {
+        bail!("'{lp}.{mlp}': gate_proj and up_proj differ in shape or dtype");
+    }
+    let stack = |gate: PreparedRepEntry, up: PreparedRepEntry| {
+        let mut shape = gate.shape.clone();
+        shape[0] *= 2;
+        let mut bytes = gate.bytes;
+        bytes.extend_from_slice(&up.bytes);
+        PreparedRepEntry {
+            name: gate.name.replace("gate_proj", "gate_up_proj"),
+            bytes,
+            shape,
+            ..gate
+        }
+    };
+    Ok([stack(gate_w, up_w), stack(gate_s, up_s)])
+}
+
 fn mlp_entries(
     store: &RawSafetensorsStore,
     lp: &str,
     kind: Glm5MlpKind,
 ) -> Result<Vec<PreparedRepEntry>> {
-    let mut out = Vec::with_capacity(8);
-    match kind {
-        Glm5MlpKind::Dense => {
-            for proj in ["gate_proj", "up_proj", "down_proj"] {
-                out.extend(fp8(store, lp, &format!("mlp.{proj}"))?);
-            }
-        }
+    let projections = |mlp: &str| -> Result<Vec<PreparedRepEntry>> {
+        let mut entries = Vec::from(merge_gate_up(store, lp, mlp)?);
+        entries.extend(fp8(store, lp, &format!("{mlp}.down_proj"))?);
+        Ok(entries)
+    };
+    Ok(match kind {
+        Glm5MlpKind::Dense => projections("mlp")?,
         Glm5MlpKind::Moe => {
+            let mut out = projections("mlp.shared_experts")?;
             out.push(fp16(store, lp, "mlp.gate.weight")?);
             out.push(fp32(store, lp, "mlp.gate.e_score_correction_bias")?);
-            for proj in ["gate_proj", "up_proj", "down_proj"] {
-                out.extend(fp8(store, lp, &format!("mlp.shared_experts.{proj}"))?);
-            }
+            out
         }
-    }
-    Ok(out)
+    })
 }
 
 /// All non-expert tensors of decoder layer `l`, in a fixed order.

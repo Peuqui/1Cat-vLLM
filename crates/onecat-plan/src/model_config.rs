@@ -133,6 +133,12 @@ pub struct ModelConfig {
     pub moe_intermediate_size: usize,
     pub shared_expert_intermediate_size: usize,
     pub norm_topk_prob: bool,
+    /// Multiplier on the normalised routed-expert weights (`routed_scaling_factor`; 1.0 if absent).
+    #[serde(default = "default_routed_scaling_factor")]
+    pub routed_scaling_factor: f32,
+    /// SwiGLU clamp limit of routed and shared experts (`swiglu_limit`; 0.0 = no clamp).
+    #[serde(default)]
+    pub swiglu_limit: f32,
     pub decoder_sparse_step: usize,
     /// Enables default MoE Decode Context Parallelism (DCP) when `num_kv_heads < tp_size`.
     /// Defaults to `true`; can be explicitly disabled via `"dcp_enabled": false` in config.json.
@@ -347,8 +353,18 @@ impl ModelConfig {
                 512
             },
         );
-        let shared_expert_intermediate_size =
-            get_usize(text, "shared_expert_intermediate_size", 512);
+        // GLM-style checkpoints state the shared experts as a count of `moe_intermediate_size` blocks.
+        let default_shared_inter = match text.get("n_shared_experts").and_then(|v| v.as_u64()) {
+            Some(n) => moe_intermediate_size * n as usize,
+            None => 512,
+        };
+        let shared_expert_intermediate_size = get_usize(
+            text,
+            "shared_expert_intermediate_size",
+            default_shared_inter,
+        );
+        let routed_scaling_factor = get_f64(text, "routed_scaling_factor", 1.0) as f32;
+        let swiglu_limit = get_f64(text, "swiglu_limit", 0.0) as f32;
         let norm_topk_prob = text
             .get("norm_topk_prob")
             .and_then(|v| v.as_bool())
@@ -437,6 +453,8 @@ impl ModelConfig {
             moe_intermediate_size,
             shared_expert_intermediate_size,
             norm_topk_prob,
+            routed_scaling_factor,
+            swiglu_limit,
             decoder_sparse_step,
             dcp_enabled,
             mtp_num_hidden_layers,
@@ -679,6 +697,10 @@ fn parse_layer_types(
         out.push(kind);
     }
     Ok(out)
+}
+
+fn default_routed_scaling_factor() -> f32 {
+    1.0
 }
 
 fn get_usize(v: &Value, key: &str, default: usize) -> usize {

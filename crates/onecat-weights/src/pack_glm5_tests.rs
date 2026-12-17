@@ -70,8 +70,8 @@ fn spec_matches_the_real_config() {
 fn first_stage_packs_embedding_and_a_kda_dense_layer() {
     let Some(model) = checkpoint() else { return };
     let (file, _dir) = pack(&model, "1,1,43", 0, "kda");
-    // 1 embedding + 27 attention/norm/mHC tensors + 6 dense MLP tensors.
-    assert_eq!(file.tensor_names().len(), 34);
+    // 1 embedding + 27 attention/norm/mHC tensors + 4 dense MLP tensors (gate_up, down).
+    assert_eq!(file.tensor_names().len(), 32);
     assert_eq!(shape_of(&file, "embed_tokens.weight"), [154880, 4096]);
     assert_eq!(shape_of(&file, "layers.0.hc_attn_fn"), [24, 16384]);
     assert_eq!(
@@ -100,6 +100,22 @@ fn first_stage_packs_embedding_and_a_kda_dense_layer() {
         .unwrap();
     let source_scale = store.read_tensor(&format!("{src}.weight_scale")).unwrap();
     assert_eq!(scale, e8m0_to_fp32_bytes(&source_scale));
+
+    // gate_proj and up_proj are stacked row-wise into gate_up_proj.
+    assert_eq!(
+        shape_of(&file, "layers.0.mlp.gate_up_proj.weight"),
+        [24576, 4096]
+    );
+    let gate_up = file
+        .read_tensor_bytes("layers.0.mlp.gate_up_proj.weight")
+        .unwrap()
+        .unwrap();
+    let mlp = "model.language_model.layers.0.mlp";
+    let mut expected = store
+        .read_tensor(&format!("{mlp}.gate_proj.weight"))
+        .unwrap();
+    expected.extend(store.read_tensor(&format!("{mlp}.up_proj.weight")).unwrap());
+    assert_eq!(gate_up, expected);
 
     let embedding = file
         .read_tensor_bytes("embed_tokens.weight")
@@ -142,6 +158,13 @@ fn middle_stage_packs_a_sparse_mla_moe_layer() {
             "layers.3.mlp.shared_experts.down_proj.weight_scale_inv"
         ),
         [32, 16]
+    );
+    assert_eq!(
+        shape_of(
+            &file,
+            "layers.3.mlp.shared_experts.gate_up_proj.weight_scale_inv"
+        ),
+        [32, 32]
     );
     let experts = file
         .tensor_names()
