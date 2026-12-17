@@ -174,6 +174,13 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         world_size,
         build_runner,
     )?;
+    // Boot milestones of a stage: a stage that stalls during init is located by its last line.
+    info!(
+        pp_stage = config.pp_stage,
+        rank,
+        free_vram_bytes = device_free_vram(sess.device_id())?,
+        "stage runner built"
+    );
     // The handover transfer stays outside the stage forward so the forward can run inside CUDA Graphs.
     let transport = StageTransport::new(
         sess,
@@ -215,6 +222,10 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         super::stage_step_spec::preinit_sparse_state_tls(sess, world_size, model_cfg.vocab_size)?;
     }
     tp_barrier.wait();
+    info!(
+        pp_stage = config.pp_stage,
+        rank, "stage transport and comm warmup ready"
+    );
 
     let graph_cache = GraphCache::new(sess)?;
     let max_batch = plan
@@ -374,6 +385,14 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         }
     }
     let graph_s = t_graph.elapsed().as_secs_f64();
+    info!(
+        pp_stage = config.pp_stage,
+        rank,
+        graph_s = format!("{graph_s:.3}"),
+        buckets = ?captured_buckets,
+        free_vram_bytes = device_free_vram(sess.device_id())?,
+        "stage graphs captured"
+    );
 
     let recv_ring_info = if rank == 0 && !runner.is_first_stage() {
         Some(transport.recv_ring_info(&runner))

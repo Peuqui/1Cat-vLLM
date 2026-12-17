@@ -18,7 +18,7 @@ use onecat_ops::{
 };
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadTimings, WeightArena};
-use tracing::info;
+use tracing::{error, info};
 
 use crate::request::TokenLogprobInfo;
 
@@ -634,6 +634,14 @@ fn stage_rank_worker_main<R: PipelineStage>(
     let (mut runner, graph_cache, mut sampler_bufs, transport, report) = match init_res {
         Ok(ok) => ok,
         Err(e) => {
+            // Logged here, where the rank dies: tearing down the half-built stage can block
+            // before the error reaches the caller.
+            error!(
+                pp_stage = config.pp_stage,
+                rank,
+                error = format!("{e:#}"),
+                "PP stage rank init failed"
+            );
             if let Some(ref shared) = ib_recv_shared {
                 shared.abort(&e.to_string());
             }
