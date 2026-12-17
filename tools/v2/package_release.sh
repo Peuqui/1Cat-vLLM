@@ -92,6 +92,14 @@ mkdir -p "$STAGE/bundle/bin" "$STAGE/bundle/lib" "$OUT_DIR"
 install -m 0755 "$BIN_SRC" "$STAGE/bundle/bin/onecat"
 install -m 0755 "$LIB_SRC" "$STAGE/bundle/lib/lib1cat_sm70.so"
 install -m 0644 "$ROOT/LICENSE" "$ROOT/NOTICE" "$STAGE/bundle/"
+install -m 0755 "$ROOT/tools/v2/serve_pp_stages.sh" "$STAGE/bundle/bin/serve_pp_stages.sh"
+# A development build also carries the absolute build directory in its RUNPATH; the bundle must
+# resolve only its own lib/, wherever it is installed.
+command -v patchelf >/dev/null ||
+  { echo "ERROR: patchelf is required to set the bundle RUNPATH" >&2; exit 1; }
+patchelf --set-rpath '$ORIGIN/../lib' "$STAGE/bundle/bin/onecat"
+patchelf --set-rpath '$ORIGIN' "$STAGE/bundle/lib/lib1cat_sm70.so"
+git -C "$ROOT" describe --always --dirty --abbrev=12 > "$STAGE/bundle/BUILD_INFO"
 
 # Check the staged pair, even when another build is on the caller's library path.
 VERSION="$(LD_LIBRARY_PATH="$STAGE/bundle/lib:${LD_LIBRARY_PATH:-}" "$STAGE/bundle/bin/onecat" --version)"
@@ -157,7 +165,9 @@ install -m 0644 "$SCRIPT_DIR/LICENSE" "$SCRIPT_DIR/NOTICE" "$PREFIX/share/licens
 if [[ -f "$SCRIPT_DIR/CUDA_EULA_NOTICE.txt" ]]; then
   install -m 0644 "$SCRIPT_DIR/CUDA_EULA_NOTICE.txt" "$PREFIX/share/licenses/onecat/"
 fi
-install -m 0755 "$SCRIPT_DIR/bin/onecat" "$PREFIX/bin/onecat"
+install -m 0755 "$SCRIPT_DIR/bin/onecat" "$SCRIPT_DIR/bin/serve_pp_stages.sh" "$PREFIX/bin/"
+mkdir -p "$PREFIX/share/onecat"
+install -m 0644 "$SCRIPT_DIR/BUILD_INFO" "$PREFIX/share/onecat/BUILD_INFO"
 for f in "$SCRIPT_DIR"/lib/*.so*; do
   [[ -e "$f" ]] || continue
   install -m 0644 "$f" "$PREFIX/lib/$(basename "$f")"
@@ -172,10 +182,10 @@ chmod 0755 "$STAGE/$PKG_NAME/install.sh"
   cd "$STAGE/$PKG_NAME"
   if [[ "$BUNDLE_CUDA" -eq 1 ]]; then
     env -u LD_LIBRARY_PATH bin/onecat --version
-    sha256sum bin/onecat lib/*.so* install.sh LICENSE NOTICE CUDA_EULA_NOTICE.txt > SHA256SUMS
+    sha256sum bin/onecat bin/serve_pp_stages.sh BUILD_INFO lib/*.so* install.sh LICENSE NOTICE CUDA_EULA_NOTICE.txt > SHA256SUMS
   else
     bin/onecat --version
-    sha256sum bin/onecat lib/*.so* install.sh LICENSE NOTICE > SHA256SUMS
+    sha256sum bin/onecat bin/serve_pp_stages.sh BUILD_INFO lib/*.so* install.sh LICENSE NOTICE > SHA256SUMS
   fi
 )
 
