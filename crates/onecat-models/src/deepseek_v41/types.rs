@@ -213,12 +213,6 @@ pub(super) fn linear_forward_fast(
 // Layer, MoE, DSpark5, and Pipeline Topology Structs (Automatically Send!)
 // ============================================================================
 
-/// Pipeline stage position of one DeepSeek-V4.1 rank. The inter-stage transfer is owned by the engine.
-pub struct PipelineStageConfig {
-    pub pp_stage: usize,
-    pub pp_size: usize,
-}
-
 pub(super) struct MhcWeights {
     pub(super) fn_weight: DevicePtr, // [24, 4*H] FP16
     pub(super) base: DevicePtr,      // [24] FP32

@@ -74,7 +74,7 @@ fn build_doctor_report(
     for g in gpus {
         let target_backend = ArchBackend::from_compute_capability(g.sm_major, g.sm_minor);
         // Volta and Turing both run the native SM70 family library; anything else needs a plugin.
-        if !matches!(target_backend, Some(ArchBackend::Sm70 | ArchBackend::Sm75)) {
+        if !target_backend.is_some_and(ArchBackend::is_sm70_family) {
             has_unsupported_arch = true;
             if let Some(target) = target_backend {
                 let lib = target.backend_lib_name();

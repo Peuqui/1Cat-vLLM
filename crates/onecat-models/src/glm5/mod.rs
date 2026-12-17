@@ -7,7 +7,10 @@
 use anyhow::Result;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, OnecatStream, Session};
 
+#[cfg(test)]
+mod budget_tests;
 mod hc;
+mod head;
 mod indexer;
 #[cfg(test)]
 mod indexer_kernel_tests;
@@ -30,6 +33,15 @@ mod mlp;
 mod moe;
 #[cfg(test)]
 mod moe_tests;
+mod runner;
+#[cfg(test)]
+mod runner_graph_tests;
+mod runner_model;
+#[cfg(test)]
+mod runner_plan_tests;
+mod runner_stage;
+#[cfg(test)]
+mod runner_tests;
 mod stage;
 #[cfg(test)]
 mod stage_tests;
@@ -37,15 +49,17 @@ mod stage_tests;
 mod test_support;
 
 pub use hc::{Glm5HcScratch, Glm5HcSpec, Glm5HyperConn};
+pub use head::{Glm5Head, Glm5HeadCapacity};
 pub use indexer::{
     Glm5IndexerBatch, Glm5IndexerCache, Glm5IndexerLayer, Glm5IndexerScratch, Glm5IndexerSpec,
 };
-pub use kda::{Glm5KdaBatch, Glm5KdaLayer, Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState, reset_slot};
+pub use kda::{Glm5KdaBatch, Glm5KdaLayer, Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState};
 pub use layer::{Glm5Batch, Glm5Layer, Glm5LayerScratch, Glm5LayerSpec, Glm5LayerState};
 pub use mla::{Glm5MlaBatch, Glm5MlaCache, Glm5MlaLayer, Glm5MlaScratch, Glm5MlaSpec};
 pub use mlp::{Glm5GatedMlp, Glm5MlpScratch};
 pub use moe::{Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec};
-pub use stage::{Glm5Stage, Glm5StageCapacity, Glm5StageInput, Glm5StageScratch, Glm5StageState};
+pub use runner::{Glm5Runner, Glm5RunnerConfig};
+pub use stage::{Glm5Stage, Glm5StageCapacity, Glm5StageScratch, Glm5StageState};
 
 /// What a block needs to run on a stream: the session, the stage's workspace and the stream.
 #[derive(Clone, Copy)]

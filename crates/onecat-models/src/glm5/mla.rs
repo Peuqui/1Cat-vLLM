@@ -57,6 +57,10 @@ impl Glm5MlaSpec {
         }
     }
 
+    fn latent_bytes_per_block(&self, block_size: i32) -> usize {
+        block_size as usize * self.latent as usize * 2
+    }
+
     /// Without a rotary part the query width is the `nope` width.
     pub fn softmax_scale(&self) -> f32 {
         (self.nope as f32).powf(-0.5)
@@ -66,8 +70,8 @@ impl Glm5MlaSpec {
 /// Paged latent cache of one MLA layer, `[num_blocks, block_size, latent]` FP16, with the
 /// indexer's pooled-key cache over the same blocks.
 pub struct Glm5MlaCache {
-    latent: DeviceBuffer,
-    indexer: Glm5IndexerCache,
+    pub(super) latent: DeviceBuffer,
+    pub(super) indexer: Glm5IndexerCache,
     pub block_size: i32,
     pub num_blocks: i32,
 }
@@ -83,7 +87,7 @@ impl Glm5MlaCache {
         ring_size: i32,
         stream: OnecatStream,
     ) -> Result<Self> {
-        let bytes = num_blocks as usize * block_size as usize * spec.latent as usize * 2;
+        let bytes = num_blocks as usize * spec.latent_bytes_per_block(block_size);
         Ok(Self {
             latent: sess.alloc_zeroed(bytes, stream)?,
             indexer: Glm5IndexerCache::new(

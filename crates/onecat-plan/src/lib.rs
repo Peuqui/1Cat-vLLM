@@ -6,10 +6,16 @@ pub mod backend;
 pub mod capabilities;
 mod capacity;
 pub mod config;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixtures;
+mod generic_budget;
+mod glm_budget;
 pub mod inkling2_layout;
 pub mod lane;
+mod layer_types;
 pub mod model_config;
 pub mod plan;
+mod pp_stages;
 mod qwen4_budget;
 mod vram_budget;
 
@@ -22,10 +28,12 @@ pub use backend::{
 };
 pub use capabilities::ModelCapabilities;
 pub use config::{DEFAULT_PREFILL_OVERLAP_MIN_TOKENS, EngineConfig, KvCodecKind};
+pub use glm_budget::{indexer_ring_tokens, kda_slot_bytes, mla_kv_bytes_per_block, mla_slot_bytes};
 pub use inkling2_layout::Inkling2CacheLayout;
 pub use lane::{PrefillLanePlan, PrefillLaneTier};
 pub use model_config::{LayerKind, ModelConfig, ModelFamily, QuantScheme};
 pub use plan::{
     ContextCapacityBounds, DEFAULT_GRAPH_BUCKETS, KernelSelection, SM70ExecutionPlan, VramBudget,
 };
+pub use pp_stages::{PpStage, PpStagePlan};
 pub use vram_budget::{DEFAULT_AUTO_MAX_CONCURRENCY, format_tight_capacity_warning};

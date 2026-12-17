@@ -5,9 +5,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::layer_types::{parse_dense_mlp_layers, parse_layer_types};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -168,6 +170,11 @@ pub struct ModelConfig {
     #[serde(default)]
     pub swiglu_limit: f32,
     pub decoder_sparse_step: usize,
+    /// Per layer: `true` when the feed-forward block is dense (`mlp_layer_types` of GLM-5.3 lists
+    /// its first layers as dense); empty when the config has no such list (every layer follows
+    /// `num_experts`).
+    #[serde(default)]
+    pub dense_mlp_layers: Vec<bool>,
     /// Enables default MoE Decode Context Parallelism (DCP) when `num_kv_heads < tp_size`.
     /// Defaults to `true`; can be explicitly disabled via `"dcp_enabled": false` in config.json.
     #[serde(default = "default_dcp_enabled")]
@@ -431,6 +438,7 @@ impl ModelConfig {
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
         let decoder_sparse_step = get_usize(text, "decoder_sparse_step", 1);
+        let dense_mlp_layers = parse_dense_mlp_layers(text, num_hidden_layers)?;
         let dcp_enabled = text
             .get("dcp_enabled")
             .or_else(|| root.get("dcp_enabled"))
@@ -528,6 +536,7 @@ impl ModelConfig {
             routed_scaling_factor,
             swiglu_limit,
             decoder_sparse_step,
+            dense_mlp_layers,
             dcp_enabled,
             mtp_num_hidden_layers,
             bos_token_id,
@@ -711,71 +720,11 @@ fn detect_compressed_tensors_fp8(qc: &Value) -> Option<(QuantScheme, f32)> {
     None
 }
 
-fn parse_layer_types(
-    text: &Value,
-    num_layers: usize,
-    family: ModelFamily,
-    is_hybrid_qwen35: bool,
-) -> Result<Vec<LayerKind>> {
-    if let Some(arr) = text.get("layer_types").and_then(|v| v.as_array()) {
-        if arr.len() != num_layers {
-            bail!(
-                "layer_types length {} does not match num_hidden_layers {}",
-                arr.len(),
-                num_layers
-            );
-        }
-        let mut out = Vec::with_capacity(num_layers);
-        for item in arr {
-            let s = item.as_str().unwrap_or("full_attention");
-            let kind = match s {
-                "linear_attention" if family == ModelFamily::Glm5Next => LayerKind::KdaAttention,
-                "linear_attention" | "gdn" => LayerKind::LinearAttention,
-                "full_attention" | "attention" | "sliding_attention" => LayerKind::FullAttention,
-                "qsa" | "qsa_attention" | "sparse_attention" => LayerKind::QsaAttention,
-                "mla" | "mla_attention" | "deepseek_sparse_attention" => LayerKind::MlaAttention,
-                other => bail!("unknown layer_type '{other}' in config.json"),
-            };
-            out.push(kind);
-        }
-        return Ok(out);
-    }
-
-    let interval = get_usize(text, "full_attention_interval", 4).max(1);
-    let mut out = Vec::with_capacity(num_layers);
-    for i in 0..num_layers {
-        let kind = match family {
-            ModelFamily::Qwen35Dense if is_hybrid_qwen35 => {
-                if (i + 1) % interval == 0 {
-                    LayerKind::FullAttention
-                } else {
-                    LayerKind::LinearAttention
-                }
-            }
-            ModelFamily::Qwen35Dense => LayerKind::FullAttention,
-            ModelFamily::Qwen4Moe => {
-                if (i + 1) % interval == 0 {
-                    LayerKind::QsaAttention
-                } else {
-                    LayerKind::LinearAttention
-                }
-            }
-            ModelFamily::DeepseekV41 => LayerKind::MlaAttention,
-            ModelFamily::Inkling2 | ModelFamily::Gemma4 => LayerKind::FullAttention,
-            ModelFamily::Glm5Next => {
-                bail!("Glm5Next config.json without layer_types (KDA / sparse MLA pattern unknown)")
-            }
-        };
-        out.push(kind);
-    }
-    Ok(out)
-}
-
 fn default_routed_scaling_factor() -> f32 {
     1.0
 }
 
-fn get_usize(v: &Value, key: &str, default: usize) -> usize {
+pub(crate) fn get_usize(v: &Value, key: &str, default: usize) -> usize {
     v.get(key)
         .and_then(|x| x.as_u64())
         .map(|x| x as usize)

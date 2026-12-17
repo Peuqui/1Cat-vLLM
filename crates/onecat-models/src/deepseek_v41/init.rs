@@ -15,13 +15,13 @@ use crate::blocks::{
     LmHeadConfig, LmHeadWeight, StepDeviceStaging, StepStagingConfig, UnifiedLmHead,
     resolve_max_batch,
 };
-use crate::{LinearWeight, PP_RING_SLOTS, handover_ring_slot_bytes};
+use crate::{LinearWeight, PP_RING_SLOTS, PipelineStageConfig, handover_ring_slot_bytes};
 
 use super::engram_host::{EngramDmaRing, load_shared_engram_host};
 use super::types::{
     DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K, DSV41_CAND_TOPK_BLOCKS,
     DSV41_DCP_CHUNK_ROWS, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_INDEX_TOPK,
-    DSV41_PREFIX_SNAPSHOT_SLOTS, DSV41_WIN_RING_LEN, PipelineStageConfig, dsv41_engram_channel,
+    DSV41_PREFIX_SNAPSHOT_SLOTS, DSV41_WIN_RING_LEN, dsv41_engram_channel,
 };
 use super::weights::{BoundStageLayers, StageKvTopology, bind_stage_layers, prepack_stage_weights};
 use super::{DeepseekV41Rank, EngramChannel};

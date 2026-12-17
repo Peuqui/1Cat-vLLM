@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Fixtures (`fixtures`) for tests of other crates that resolve real plans.
+test-support = []
+
 [dependencies]
 anyhow.workspace = true
 thiserror.workspace = true

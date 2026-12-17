@@ -18,7 +18,7 @@ use onecat_plan::ModelConfig;
 use onecat_weights::WeightArena;
 
 /// Residual streams per token.
-const STREAMS: usize = 4;
+pub(super) const STREAMS: usize = 4;
 /// Columns of the mixes: pre (4), post (4), comb (4 × 4).
 const MIX_COLS: usize = 24;
 
@@ -32,6 +32,11 @@ pub struct Glm5HcSpec {
 }
 
 impl Glm5HcSpec {
+    /// Bytes of the streams of one token, `[4, hidden]` FP32: a row of the handover and of the head.
+    pub fn stream_row_bytes(&self) -> usize {
+        STREAMS * self.hidden_size as usize * 4
+    }
+
     pub fn from_model_config(cfg: &ModelConfig) -> Self {
         Self {
             hidden_size: cfg.hidden_size as i32,

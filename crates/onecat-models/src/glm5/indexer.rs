@@ -65,6 +65,11 @@ impl Glm5IndexerSpec {
         self.topk + self.pool - 1
     }
 
+    /// Bytes of the pooled keys (FP16) of one cache block of `block_size` tokens.
+    pub fn pool_bytes_per_block(&self, block_size: i32) -> usize {
+        (block_size / self.pool) as usize * self.head_dim as usize * 2
+    }
+
     /// Pools that fit `max_context` tokens.
     pub fn pools_for(&self, max_context: i32) -> i32 {
         max_context / self.pool
@@ -74,16 +79,16 @@ impl Glm5IndexerSpec {
 /// Pooled-key cache of one layer: the paged pool rows `[num_blocks, block_size / pool, head_dim]`
 /// and, per sequence slot, the ring of the latest keys and gates that the next pool needs.
 pub struct Glm5IndexerCache {
-    pools: DeviceBuffer,
-    ring_k: DeviceBuffer,
-    ring_gate: DeviceBuffer,
+    pub(super) pools: DeviceBuffer,
+    pub(super) ring_k: DeviceBuffer,
+    pub(super) ring_gate: DeviceBuffer,
     pub block_size: i32,
     pub ring_size: i32,
 }
 
 impl Glm5IndexerCache {
     /// `ring_size` is a multiple of `pool` that covers the pool plus the tokens a step may
-    /// speculate (4 + k tokens for k speculative tokens, rounded up to a pool multiple).
+    /// speculate (`onecat_plan::indexer_ring_tokens`).
     pub fn new(
         sess: &Session,
         spec: &Glm5IndexerSpec,
@@ -103,7 +108,7 @@ impl Glm5IndexerCache {
         let ring_bytes = num_slots as usize * ring_size as usize * dim * 2;
         Ok(Self {
             pools: sess.alloc_zeroed(
-                num_blocks as usize * (block_size / spec.pool) as usize * dim * 2,
+                num_blocks as usize * spec.pool_bytes_per_block(block_size),
                 stream,
             )?,
             ring_k: sess.alloc_zeroed(ring_bytes, stream)?,
