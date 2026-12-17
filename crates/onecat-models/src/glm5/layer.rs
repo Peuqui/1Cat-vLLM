@@ -4,7 +4,8 @@
 //   collapse(hc_attn, input_layernorm) → attention → expand
 //   collapse(hc_ffn, post_attention_layernorm) → dense MLP or MoE → expand
 //
-// The attention is KDA (the sparse-MLA variant joins with its own state and kernels).
+// The attention is KDA (recurrent state) or sparse MLA (paged latent cache and indexer), as
+// `layer_types` says.
 
 use anyhow::{Result, bail};
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session};
@@ -13,8 +14,9 @@ use onecat_weights::WeightArena;
 
 use super::{
     Glm5Exec, Glm5GatedMlp, Glm5HcScratch, Glm5HcSpec, Glm5HyperConn, Glm5KdaBatch, Glm5KdaLayer,
-    Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState, Glm5MlpScratch, Glm5MoeLayer, Glm5MoeScratch,
-    Glm5MoeSpec, Glm5Workspace,
+    Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState, Glm5MlaBatch, Glm5MlaCache, Glm5MlaLayer,
+    Glm5MlaScratch, Glm5MlaSpec, Glm5MlpScratch, Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec,
+    Glm5Workspace,
 };
 
 /// Model-level numbers of a decoder layer, taken from `config.json`.
@@ -22,6 +24,7 @@ use super::{
 pub struct Glm5LayerSpec {
     pub hc: Glm5HcSpec,
     pub kda: Glm5KdaSpec,
+    pub mla: Glm5MlaSpec,
     pub moe: Glm5MoeSpec,
     /// Intermediate size of the dense MLP of the first layers.
     pub dense_inter: i32,
@@ -33,11 +36,55 @@ impl Glm5LayerSpec {
         Self {
             hc: Glm5HcSpec::from_model_config(cfg),
             kda: Glm5KdaSpec::from_model_config(cfg),
+            mla: Glm5MlaSpec::from_model_config(cfg),
             moe: Glm5MoeSpec::from_model_config(cfg),
             dense_inter: cfg.intermediate_size as i32,
             swiglu_limit: cfg.swiglu_limit,
         }
     }
+}
+
+/// The tokens of one step, for either attention. All pointers are `i32` on the device:
+/// `block_table` `[num_seqs, max_blocks_per_seq]`, `state_slots` `[num_seqs]` (the slot of each
+/// sequence in the KDA state and in the indexer rings), `query_start_loc` `[num_seqs + 1]`
+/// (offsets of the sequences in the token list), `token_to_seq` and `positions` `[num_tokens]`.
+#[derive(Debug, Clone, Copy)]
+pub struct Glm5Batch {
+    pub block_table: DevicePtr,
+    pub state_slots: DevicePtr,
+    pub query_start_loc: DevicePtr,
+    pub token_to_seq: DevicePtr,
+    pub positions: DevicePtr,
+    pub num_seqs: i32,
+    pub num_tokens: i32,
+    pub max_blocks_per_seq: i32,
+}
+
+impl Glm5Batch {
+    fn kda(&self) -> Glm5KdaBatch {
+        Glm5KdaBatch {
+            state_slots: self.state_slots,
+            query_start_loc: self.query_start_loc,
+            num_seqs: self.num_seqs,
+            num_tokens: self.num_tokens,
+        }
+    }
+
+    fn mla(&self) -> Glm5MlaBatch {
+        Glm5MlaBatch {
+            block_table: self.block_table,
+            state_slots: self.state_slots,
+            token_to_seq: self.token_to_seq,
+            positions: self.positions,
+            num_tokens: self.num_tokens,
+            max_blocks_per_seq: self.max_blocks_per_seq,
+        }
+    }
+}
+
+enum Glm5Attention {
+    Kda(Glm5KdaLayer),
+    Mla(Glm5MlaLayer),
 }
 
 enum Glm5Mlp {
@@ -52,12 +99,19 @@ pub struct Glm5LayerScratch {
     block_in: DeviceBuffer,
     block_out: DeviceBuffer,
     kda: Glm5KdaScratch,
+    mla: Glm5MlaScratch,
     dense: Glm5MlpScratch,
     moe: Glm5MoeScratch,
 }
 
 impl Glm5LayerScratch {
-    pub fn new(sess: &Session, spec: &Glm5LayerSpec, max_tokens: i32) -> Result<Self> {
+    /// `max_context` bounds the positions the indexer of the MLA layers scores.
+    pub fn new(
+        sess: &Session,
+        spec: &Glm5LayerSpec,
+        max_tokens: i32,
+        max_context: i32,
+    ) -> Result<Self> {
         let row_bytes = max_tokens as usize * spec.hc.hidden_size as usize * 2;
         Ok(Self {
             hc: Glm5HcScratch::new(sess, max_tokens)?,
@@ -65,6 +119,7 @@ impl Glm5LayerScratch {
             block_in: sess.alloc_buffer(row_bytes)?,
             block_out: sess.alloc_buffer(row_bytes)?,
             kda: Glm5KdaScratch::new(sess, &spec.kda, max_tokens)?,
+            mla: Glm5MlaScratch::new(sess, &spec.mla, max_tokens, max_context)?,
             dense: Glm5MlpScratch::new(sess, spec.hc.hidden_size, spec.dense_inter, max_tokens)?,
             moe: Glm5MoeScratch::new(sess, &spec.moe, max_tokens)?,
         })
@@ -74,6 +129,7 @@ impl Glm5LayerScratch {
 /// Recurrent or cached state of one layer's attention.
 pub enum Glm5LayerState {
     Kda(Glm5KdaState),
+    Mla(Glm5MlaCache),
 }
 
 /// Weights of `layers.{l}` bound into the arena.
@@ -83,7 +139,7 @@ pub struct Glm5Layer {
     post_attention_norm: DevicePtr,
     hc_attn: Glm5HyperConn,
     hc_ffn: Glm5HyperConn,
-    attention: Glm5KdaLayer,
+    attention: Glm5Attention,
     mlp: Glm5Mlp,
 }
 
@@ -95,9 +151,6 @@ impl Glm5Layer {
         spec: &Glm5LayerSpec,
         layer: usize,
     ) -> Result<Self> {
-        if cfg.layer_types[layer] != LayerKind::KdaAttention {
-            bail!("layer {layer} is not a KDA layer");
-        }
         let prefix = format!("layers.{layer}");
         let norm = |name: &str| -> Result<DevicePtr> {
             let (meta, ptr) = arena.get(&format!("{prefix}.{name}.weight"))?;
@@ -123,7 +176,15 @@ impl Glm5Layer {
             post_attention_norm: norm("post_attention_layernorm")?,
             hc_attn: Glm5HyperConn::resolve(arena, &spec.hc, &format!("{prefix}.hc_attn"))?,
             hc_ffn: Glm5HyperConn::resolve(arena, &spec.hc, &format!("{prefix}.hc_ffn"))?,
-            attention: Glm5KdaLayer::resolve(arena, &spec.kda, layer)?,
+            attention: match cfg.layer_types[layer] {
+                LayerKind::KdaAttention => {
+                    Glm5Attention::Kda(Glm5KdaLayer::resolve(arena, &spec.kda, layer)?)
+                }
+                LayerKind::MlaAttention => {
+                    Glm5Attention::Mla(Glm5MlaLayer::resolve(arena, &spec.mla, layer)?)
+                }
+                kind => bail!("layer {layer} has attention {kind:?}, GLM has KDA and MLA"),
+            },
             mlp,
         })
     }
@@ -134,7 +195,7 @@ impl Glm5Layer {
         sess: &Session,
         scratch: &Glm5LayerScratch,
         state: &Glm5LayerState,
-        batch: &Glm5KdaBatch,
+        batch: &Glm5Batch,
         hidden: DeviceMutPtr,
         stream: OnecatStream,
     ) -> Result<()> {
@@ -157,11 +218,10 @@ impl Glm5Layer {
             num_tokens,
             stream,
         )?;
-        let Glm5LayerState::Kda(kda_state) = state;
-        self.attention.forward(
+        self.attend(
             &exec,
-            &scratch.kda,
-            kda_state,
+            scratch,
+            state,
             batch,
             DevicePtr::from_buf(&scratch.block_in),
             block_out,
@@ -204,5 +264,25 @@ impl Glm5Layer {
             }
         };
         scratch.hc.expand(hc, mlp_out, hidden, num_tokens, stream)
+    }
+
+    fn attend(
+        &self,
+        exec: &Glm5Exec,
+        scratch: &Glm5LayerScratch,
+        state: &Glm5LayerState,
+        batch: &Glm5Batch,
+        input: DevicePtr,
+        output: DeviceMutPtr,
+    ) -> Result<()> {
+        match (&self.attention, state) {
+            (Glm5Attention::Kda(layer), Glm5LayerState::Kda(state)) => {
+                layer.forward(exec, &scratch.kda, state, &batch.kda(), input, output)
+            }
+            (Glm5Attention::Mla(layer), Glm5LayerState::Mla(cache)) => {
+                layer.forward(exec, &scratch.mla, cache, &batch.mla(), input, output)
+            }
+            _ => bail!("the layer's state does not belong to its attention"),
+        }
     }
 }

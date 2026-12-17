@@ -19,7 +19,7 @@ use super::test_support::{
     Fp8Linear, Gpu, activations, ensure_pack, f16_to_f32, f16s, f32s, mid_activation, upload,
 };
 use super::{
-    Glm5HcScratch, Glm5HyperConn, Glm5KdaBatch, Glm5KdaState, Glm5Layer, Glm5LayerScratch,
+    Glm5Batch, Glm5HcScratch, Glm5HyperConn, Glm5KdaState, Glm5Layer, Glm5LayerScratch,
     Glm5LayerSpec, Glm5LayerState,
 };
 
@@ -208,7 +208,7 @@ fn kda_layer_with_mhc_and_dense_mlp_matches_the_cpu_reference() -> Result<()> {
     };
 
     let max_tokens = *STEPS.iter().max().unwrap_or(&1) as i32;
-    let scratch = Glm5LayerScratch::new(&sess, &spec, max_tokens)?;
+    let scratch = Glm5LayerScratch::new(&sess, &spec, max_tokens, 64)?;
     let state = Glm5LayerState::Kda(Glm5KdaState::new(&sess, &spec.kda, 3, stream)?);
     let slots = upload(&sess, &[SLOT])?;
     let total: usize = STEPS.iter().sum();
@@ -229,15 +229,24 @@ fn kda_layer_with_mhc_and_dense_mlp_matches_the_cpu_reference() -> Result<()> {
             stream,
         )?;
         let offsets = upload(&sess, &[0, tokens as i32])?;
+        let sequences = upload(&sess, &vec![0i32; tokens])?;
+        let positions = upload(
+            &sess,
+            &(consumed as i32..(consumed + tokens) as i32).collect::<Vec<_>>(),
+        )?;
         layer.forward(
             &sess,
             &scratch,
             &state,
-            &Glm5KdaBatch {
+            &Glm5Batch {
+                block_table: DevicePtr::from_buf(&slots),
                 state_slots: DevicePtr::from_buf(&slots),
                 query_start_loc: DevicePtr::from_buf(&offsets),
+                token_to_seq: DevicePtr::from_buf(&sequences),
+                positions: DevicePtr::from_buf(&positions),
                 num_seqs: 1,
                 num_tokens: tokens as i32,
+                max_blocks_per_seq: 1,
             },
             DeviceMutPtr::from_buf(&streams_buf),
             stream,
