@@ -516,23 +516,30 @@ pub(crate) fn repack_nvfp4_experts_for_card(
     ordered_metas: &[OnecwTensorMeta],
     tensors: &mut HashMap<String, LoadedTensor>,
 ) -> Result<usize> {
-    let target = nvfp4_prepack_layout(sess)?;
-    if target == OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2 {
-        return Ok(0);
-    }
+    repack_nvfp4_experts(sess, arena, ordered_metas, tensors, || {
+        nvfp4_prepack_layout(sess)
+    })
+}
+
+/// `target_layout` is asked only when the file holds QPN2 experts at all, so a card outside
+/// the SM70 family still loads every model without NVFP4 experts.
+fn repack_nvfp4_experts(
+    sess: &Session,
+    arena: &DeviceBuffer,
+    ordered_metas: &[OnecwTensorMeta],
+    tensors: &mut HashMap<String, LoadedTensor>,
+    target_layout: impl FnOnce() -> Result<OnecatQuantLayout>,
+) -> Result<usize> {
     struct Item {
         codes_name: String,
         scales_name: String,
         codes_offset: usize,
-        codes_nbytes: usize,
         scales_offset: usize,
-        scales_nbytes: usize,
         experts: i32,
         n: i32,
         k: i32,
     }
     let mut items = Vec::new();
-    let (mut max_codes, mut max_scales) = (0usize, 0usize);
     for tm in ordered_metas {
         if !tm.name.ends_with(".weight_packed") {
             continue;
@@ -547,16 +554,11 @@ pub(crate) fn repack_nvfp4_experts_for_card(
         let Some(sc) = tensors.get(&scales_name) else {
             bail!("NVFP4 experts '{}' have no '{scales_name}'", tm.name);
         };
-        let (codes_nbytes, scales_nbytes) = (lt.nbytes as usize, sc.nbytes as usize);
-        max_codes = max_codes.max(codes_nbytes);
-        max_scales = max_scales.max(scales_nbytes);
         items.push(Item {
             codes_name: tm.name.clone(),
             scales_name,
             codes_offset: lt.offset as usize,
-            codes_nbytes,
             scales_offset: sc.offset as usize,
-            scales_nbytes,
             experts: lt.shape[0] as i32,
             n: lt.shape[1] as i32,
             k: (lt.shape[2] * 2) as i32,
@@ -565,41 +567,54 @@ pub(crate) fn repack_nvfp4_experts_for_card(
     if items.is_empty() {
         return Ok(0);
     }
+    let target = target_layout()?;
+    if target == OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2 {
+        return Ok(0);
+    }
 
-    let stage_codes = sess.alloc_buffer(max_codes)?;
-    let stage_scales = sess.alloc_buffer(max_scales)?;
+    // Both layouts are expert-major and contiguous, so one expert at a time converts in a
+    // staging buffer of one expert (N*K/2 code bytes, N*K/16 scale bytes) instead of a whole tensor.
+    let max_expert_elems = items.iter().map(|i| (i.n as usize) * (i.k as usize)).max();
+    let stage_codes = sess.alloc_buffer(max_expert_elems.unwrap_or(0) / 2)?;
+    let stage_scales = sess.alloc_buffer(max_expert_elems.unwrap_or(0) / 16)?;
     let stream = sess.compute_stream();
     for item in &items {
-        let codes = DeviceMutPtr::from_buf_offset(arena, item.codes_offset);
-        let scales = DeviceMutPtr::from_buf_offset(arena, item.scales_offset);
-        ops_moe::moe_nvfp4_qpn_prepack(
-            &OnecatMoeNvfp4PrepackDesc {
-                raw_codes: codes.as_const().as_ptr(),
-                raw_scales: scales.as_const().as_ptr(),
-                dst_qcodes: DeviceMutPtr::from_buf(&stage_codes).as_mut_ptr(),
-                dst_qscales: DeviceMutPtr::from_buf(&stage_scales).as_mut_ptr(),
-                num_experts: item.experts,
-                n_rows: item.n,
-                k_cols: item.k,
-                vec4_interleaved: false,
-                is_w13: false,
-                layout: target,
-                source_layout: OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2,
-            },
-            stream,
-        )?;
-        ops_mem::memcpy_d2d_async(
-            codes,
-            DevicePtr::from_buf(&stage_codes),
-            item.codes_nbytes,
-            stream,
-        )?;
-        ops_mem::memcpy_d2d_async(
-            scales,
-            DevicePtr::from_buf(&stage_scales),
-            item.scales_nbytes,
-            stream,
-        )?;
+        let expert_codes = (item.n as usize) * (item.k as usize) / 2;
+        let expert_scales = (item.n as usize) * (item.k as usize) / 16;
+        for expert in 0..item.experts as usize {
+            let codes =
+                DeviceMutPtr::from_buf_offset(arena, item.codes_offset + expert * expert_codes);
+            let scales =
+                DeviceMutPtr::from_buf_offset(arena, item.scales_offset + expert * expert_scales);
+            ops_moe::moe_nvfp4_qpn_prepack(
+                &OnecatMoeNvfp4PrepackDesc {
+                    raw_codes: codes.as_const().as_ptr(),
+                    raw_scales: scales.as_const().as_ptr(),
+                    dst_qcodes: DeviceMutPtr::from_buf(&stage_codes).as_mut_ptr(),
+                    dst_qscales: DeviceMutPtr::from_buf(&stage_scales).as_mut_ptr(),
+                    num_experts: 1,
+                    n_rows: item.n,
+                    k_cols: item.k,
+                    vec4_interleaved: false,
+                    is_w13: false,
+                    layout: target,
+                    source_layout: OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2,
+                },
+                stream,
+            )?;
+            ops_mem::memcpy_d2d_async(
+                codes,
+                DevicePtr::from_buf(&stage_codes),
+                expert_codes,
+                stream,
+            )?;
+            ops_mem::memcpy_d2d_async(
+                scales,
+                DevicePtr::from_buf(&stage_scales),
+                expert_scales,
+                stream,
+            )?;
+        }
         for name in [&item.codes_name, &item.scales_name] {
             if let Some(t) = tensors.get_mut(name) {
                 t.layout = target;
@@ -622,7 +637,7 @@ mod tests {
         if nvfp4_prepack_layout(&sess)? != OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_FRAG75 {
             return Ok(());
         }
-        let (experts, n, k) = (2usize, 64usize, 96usize);
+        let (experts, n, k) = (3usize, 64usize, 96usize);
         let (code_bytes, scale_bytes) = (experts * n * k / 2, experts * n * k / 16);
         let pseudo = |len: usize, seed: u32| -> Vec<u8> {
             let mut state = seed;
@@ -753,6 +768,25 @@ mod tests {
                 .values()
                 .all(|t| t.layout == OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_FRAG75)
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod lazy_target_tests {
+    use super::*;
+
+    /// A file without QPN2 experts must not ask for the NVFP4 layout: on a card outside the
+    /// SM70 family that question is an error and would fail every load.
+    #[test]
+    fn no_qpn2_experts_never_ask_for_the_target_layout() -> Result<()> {
+        let sess = Session::new(0)?;
+        let arena = sess.alloc_buffer(256)?;
+        let mut tensors = HashMap::new();
+        let n = repack_nvfp4_experts(&sess, &arena, &[], &mut tensors, || {
+            bail!("target layout asked although the file holds no QPN2 experts")
+        })?;
+        assert_eq!(n, 0);
         Ok(())
     }
 }
