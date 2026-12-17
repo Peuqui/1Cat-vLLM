@@ -310,6 +310,12 @@ typedef struct OnecatMoeNvfp4PrepackDesc {
   int32_t k_cols;
   bool vec4_interleaved;   // true = gate+up VEC4 (W13) or K-pair VEC4 (W2)
   bool is_w13;             // Only used when vec4_interleaved=true
+  OnecatQuantLayout layout;  // NVFP4_FRAG75 = Turing fragment order (the other
+                             // fields of the Volta formats are then ignored);
+                             // anything else = QPN2 / VEC4 (Volta)
+  OnecatQuantLayout source_layout;  // FRAG75 only: format of raw_codes / raw_scales,
+                                     // NVFP4_RAW or NVFP4_QPN2 (non-vec4, as stored
+                                     // in .1cw files); anything else is rejected
 } OnecatMoeNvfp4PrepackDesc;
 
 OnecatStatus onecat_moe_nvfp4_qpn_prepack(
@@ -332,6 +338,7 @@ typedef struct OnecatMoeSkinnyNvfp4W13Desc {
   int32_t top_k;
   float swiglu_limit;          // <= 0 disables clamp
   bool vec4_interleaved;       // true = VEC4 gate+up interleaved layout
+  OnecatQuantLayout layout;     // NVFP4_FRAG75 = Turing fragment order, else QPN2/VEC4
 } OnecatMoeSkinnyNvfp4W13Desc;
 
 OnecatStatus onecat_moe_skinny_nvfp4_w13_swiglu(
@@ -361,6 +368,7 @@ typedef struct OnecatMoeSkinnyNvfp4W2Desc {
   int32_t top_k;
   int32_t num_experts;
   bool vec4_packed;            // true = K-pair VEC4 QPN2 layout
+  OnecatQuantLayout layout;     // NVFP4_FRAG75 = Turing fragment order, else QPN2/VEC4
 } OnecatMoeSkinnyNvfp4W2Desc;
 
 OnecatStatus onecat_moe_skinny_nvfp4_w2(

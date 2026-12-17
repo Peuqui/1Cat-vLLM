@@ -1378,8 +1378,7 @@ OnecatStatus launch_moe_nvfp4_prefill(const OnecatMoeNvfp4GroupedDesc* d,
   const int32_t H = d->hidden_size;
   const int32_t I = d->intermediate_size;
   const int32_t S = M * tk;
-  const bool turing = onecat::sm70::kernel_arch(onecat::sm70::device_caps(
-                          dev_id)) == onecat::sm70::KernelArch::kSm75;
+  const bool turing = d->layout == ONECAT_LAYOUT_NVFP4_FRAG75;
   const int32_t tile_rows =
       turing ? onecat::sm75::kPrefillTileRows : kNvfp4PfTileM;
   const int32_t max_tiles = ceil_div(S, tile_rows) + E;

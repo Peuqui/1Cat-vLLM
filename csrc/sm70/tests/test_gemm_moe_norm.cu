@@ -30,6 +30,18 @@
 #include <thread>
 #include <vector>
 
+// The Turing kernels read the FRAG75 weight format of the NVFP4 MoE, the Volta
+// kernels QPN2 / VEC4 (the launchers reject the other one).
+static bool nvfp4_turing_card() {
+  OnecatDeviceInfo info{};
+  if (onecat_device_query(0, &info) != ONECAT_OK) return false;
+  return info.sm_major * 10 + info.sm_minor >= 75;
+}
+static OnecatQuantLayout nvfp4_packed_layout() {
+  return nvfp4_turing_card() ? ONECAT_LAYOUT_NVFP4_FRAG75
+                             : ONECAT_LAYOUT_NVFP4_QPN2;
+}
+
 namespace {
 
 int g_failures = 0;
@@ -2579,7 +2591,8 @@ bool test_nvfp4_skinny_and_grouped_moe(OnecatSession sess,
 
     auto prepack = [&](void* rc, void* rs, void* dc, void* ds, int nrows,
                        int kcols, bool v4, bool is_w13) {
-      OnecatMoeNvfp4PrepackDesc pd{rc, rs, dc, ds, E, nrows, kcols, v4, is_w13};
+      OnecatMoeNvfp4PrepackDesc pd{rc, rs, dc, ds, E, nrows, kcols, v4 && !nvfp4_turing_card(), is_w13,
+                                  nvfp4_packed_layout(), ONECAT_LAYOUT_NVFP4_RAW};
       return onecat_moe_nvfp4_qpn_prepack(&pd, stream);
     };
     CHECK_OK(prepack(d_w13_raw.ptr, d_s13_raw.ptr, d_w13_qpn.ptr, d_s13_qpn.ptr,
@@ -2696,8 +2709,8 @@ bool test_nvfp4_skinny_and_grouped_moe(OnecatSession sess,
         gd.intermediate_size = I;
         gd.swiglu_limit = lim;
         gd.layout =
-            (mode == 0) ? ONECAT_LAYOUT_NVFP4_RAW : ONECAT_LAYOUT_NVFP4_QPN2;
-        gd.vec4_interleaved = (mode == 2);
+            (mode == 0) ? ONECAT_LAYOUT_NVFP4_RAW : nvfp4_packed_layout();
+        gd.vec4_interleaved = (mode == 2 && !nvfp4_turing_card());
         CHECK_OK(onecat_moe_nvfp4_grouped_forward(sess, &gd, stream));
 
         std::vector<half> h_out(ref_with_sh.size());
@@ -2771,7 +2784,8 @@ bool test_nvfp4_skinny_and_grouped_moe(OnecatSession sess,
         w13.inter_size = I;
         w13.top_k = top_k;
         w13.swiglu_limit = lim;
-        w13.vec4_interleaved = true;
+        w13.vec4_interleaved = !nvfp4_turing_card();
+        w13.layout = nvfp4_packed_layout();
         CHECK_OK(onecat_moe_skinny_nvfp4_w13_swiglu(&w13, stream));
 
         OnecatMoeSkinnyNvfp4W2Desc w2{};
@@ -2796,7 +2810,8 @@ bool test_nvfp4_skinny_and_grouped_moe(OnecatSession sess,
         w2.inter_size = I;
         w2.top_k = top_k;
         w2.num_experts = E;
-        w2.vec4_packed = true;
+        w2.vec4_packed = !nvfp4_turing_card();
+        w2.layout = nvfp4_packed_layout();
         CHECK_OK(onecat_moe_skinny_nvfp4_w2(&w2, stream));
 
         std::vector<double> ref_fused = ref_routed;
@@ -3393,10 +3408,12 @@ bool test_qwen4_and_flashnext_singlepass_moe_m512(OnecatSession sess,
 
       OnecatMoeNvfp4PrepackDesc p13{d_w13_raw.ptr, d_s13_raw.ptr, d_w13_v4.ptr,
                                     d_s13_v4.ptr,  E,             2 * I,
-                                    H,             true,          true};
+                                    H,             !nvfp4_turing_card(), true,
+                                    nvfp4_packed_layout(), ONECAT_LAYOUT_NVFP4_RAW};
       OnecatMoeNvfp4PrepackDesc p2{d_w2_raw.ptr, d_s2_raw.ptr, d_w2_v4.ptr,
                                    d_s2_v4.ptr,  E,            H,
-                                   I,            true,         false};
+                                   I,            !nvfp4_turing_card(), false,
+                                   nvfp4_packed_layout(), ONECAT_LAYOUT_NVFP4_RAW};
       CHECK_OK(onecat_moe_nvfp4_qpn_prepack(&p13, stream));
       CHECK_OK(onecat_moe_nvfp4_qpn_prepack(&p2, stream));
 
@@ -3436,7 +3453,8 @@ bool test_qwen4_and_flashnext_singlepass_moe_m512(OnecatSession sess,
         w13.inter_size = I;
         w13.top_k = K;
         w13.swiglu_limit = 0.0f;
-        w13.vec4_interleaved = true;
+        w13.vec4_interleaved = !nvfp4_turing_card();
+        w13.layout = nvfp4_packed_layout();
         CHECK_OK(onecat_moe_skinny_nvfp4_w13_swiglu(&w13, stream));
 
         OnecatMoeSkinnyNvfp4W2Desc w2{};
@@ -3461,7 +3479,8 @@ bool test_qwen4_and_flashnext_singlepass_moe_m512(OnecatSession sess,
         w2.inter_size = I;
         w2.top_k = K;
         w2.num_experts = E;
-        w2.vec4_packed = true;
+        w2.vec4_packed = !nvfp4_turing_card();
+        w2.layout = nvfp4_packed_layout();
         CHECK_OK(onecat_moe_skinny_nvfp4_w2(&w2, stream));
 
         // Download outputs & verify full CSR plan + exact FP64 sampled rows
@@ -4534,9 +4553,11 @@ bool test_moe_geglu_and_lora_bgmv(OnecatSession sess, OnecatStream stream) {
     CHECK_OK(copy_h2d(d_exp_scale.ptr, h_exp_scale, stream));
 
     OnecatMoeNvfp4PrepackDesc pd13{d_w13_raw.ptr, d_s13_raw.ptr, d_w13_qpn.ptr,
-                                   d_s13_qpn.ptr, E, 2 * I, H, false, true};
+                                   d_s13_qpn.ptr, E, 2 * I, H, false, true,
+                                   nvfp4_packed_layout(), ONECAT_LAYOUT_NVFP4_RAW};
     OnecatMoeNvfp4PrepackDesc pd2{d_w2_raw.ptr, d_s2_raw.ptr, d_w2_qpn.ptr,
-                                  d_s2_qpn.ptr, E, H, I, false, false};
+                                  d_s2_qpn.ptr, E, H, I, false, false,
+                                  nvfp4_packed_layout(), ONECAT_LAYOUT_NVFP4_RAW};
     CHECK_OK(onecat_moe_nvfp4_qpn_prepack(&pd13, stream));
     CHECK_OK(onecat_moe_nvfp4_qpn_prepack(&pd2, stream));
 
@@ -4607,7 +4628,7 @@ bool test_moe_geglu_and_lora_bgmv(OnecatSession sess, OnecatStream stream) {
         gd.hidden_size = H;
         gd.intermediate_size = I;
         gd.layout =
-            (mode == 0) ? ONECAT_LAYOUT_NVFP4_RAW : ONECAT_LAYOUT_NVFP4_QPN2;
+            (mode == 0) ? ONECAT_LAYOUT_NVFP4_RAW : nvfp4_packed_layout();
         gd.per_expert_scale = static_cast<const float*>(d_exp_scale.ptr);
         gd.activation = ONECAT_MOE_ACT_GEGLU;
 

@@ -19,7 +19,7 @@
 int main() {
   static_assert(ONECAT_ABI_VERSION == 20302u, "expected v2.3.0 ABI 20302");
   static_assert(sizeof(OnecatMoeSkinnyW2Desc) == 144);
-  static_assert(sizeof(OnecatMoeSkinnyNvfp4W2Desc) == 160);
+  static_assert(sizeof(OnecatMoeSkinnyNvfp4W2Desc) == 168);
   if (onecat_abi_version() != ONECAT_ABI_VERSION) {
     std::fprintf(stderr,
                  "[FAIL] onecat_abi_version() returned %u, expected %u\n",

@@ -13,6 +13,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero getenv(). lmem == 0.
 
 #include "skinny_moe_nvfp4_common.cuh"
+#include "skinny_moe_nvfp4_skinny_sm75.h"
 
 namespace {
 
@@ -22,6 +23,7 @@ using onecat::sm70::nvfp4_moe_detail::decode_fp8_scale_pair_pow7;
 using onecat::sm70::nvfp4_moe_detail::mma_k16_nvfp4_qpn2;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_load_gscale;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_load_u2_safe;
+using onecat::sm70::nvfp4_moe_detail::nvfp4_use_turing_kernels;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_pack_qpn2_word;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_tok_from_slot;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_w13_flush_8rows;
@@ -55,6 +57,59 @@ __global__ __launch_bounds__(256, 4) void moe_nvfp4_prepack_qpn2_kernel(
     dst_codes[idx] =
         make_uint2(nvfp4_pack_qpn2_word(r8.x), nvfp4_pack_qpn2_word(r8.y));
     dst_scales[idx] = __ldg(raw_scales + off);
+  }
+}
+
+// RAW -> Turing fragment order (ONECAT_LAYOUT_NVFP4_FRAG75). Per 32-column tile
+// and k16 group, lane (g = lane >> 2, t = lane & 3) of the mma.m16n8k8
+// fragment holds the codes of columns 8n + g (n = 0..3) at k = 2t, 2t + 1 of
+// each k8 half: word kb has nibble n = k 2t and nibble n + 4 = k 2t + 1 of
+// column 8n + g. The four FP8 scales of the lane (columns 8n + g, byte n) are
+// shared by its four t lanes and stored once per g. The input is the RAW layout
+// or the non-vec4 QPN2 layout of the Volta kernels (same bytes, other order).
+// Dispatch and layout validation: onecat_moe_nvfp4_qpn_prepack.
+template <bool FromQpn2>
+__global__ __launch_bounds__(256, 4) void moe_nvfp4_prepack_frag75_kernel(
+    const uint8_t* __restrict__ raw_codes,
+    const uint8_t* __restrict__ raw_scales, uint2* __restrict__ dst_codes,
+    uint32_t* __restrict__ dst_scales, int E, int N, int K) {
+  const int n_tiles = N >> 5, G = K >> 4;
+  const size_t total = static_cast<size_t>(E) * n_tiles * G * 32u;
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < total; idx += stride) {
+    const int lane = static_cast<int>(idx & 31u);
+    const int g = lane >> 2, t = lane & 3;
+    const size_t t0 = idx >> 5, t1 = t0 / static_cast<size_t>(G);
+    const int group = static_cast<int>(t0 % static_cast<size_t>(G));
+    const int tile = static_cast<int>(t1 % static_cast<size_t>(n_tiles));
+    const int e = static_cast<int>(t1 / static_cast<size_t>(n_tiles));
+    uint32_t word[2] = {0u, 0u};
+    uint32_t scales = 0u;
+#pragma unroll
+    for (int n = 0; n < 4; ++n) {
+      // Source element of column 8n + g: row-major RAW (8 code bytes per group,
+      // nibble j = k j) or QPN2 (lane of the column, nibble order 0,2,4,6,1,3,5,7).
+      const int col = 8 * n + g;
+      const size_t off =
+          FromQpn2 ? ((static_cast<size_t>(e) * n_tiles + tile) * G + group) * 32u +
+                         onecat::sm70::qpn2_lane_from_col(col)
+                   : (static_cast<size_t>(e) * N + tile * 32 + col) * G + group;
+      const uint2 r8 = FromQpn2 ? reinterpret_cast<const uint2*>(raw_codes)[off]
+                                : nvfp4_load_u2_safe(raw_codes + off * 8u);
+      const uint32_t raw[2] = {r8.x, r8.y};
+      constexpr int kLoShift = FromQpn2 ? 4 : 8;      // k = 2t
+      constexpr int kHiShift = FromQpn2 ? 16 : 4;     // k = 2t + 1, relative to k = 2t
+#pragma unroll
+      for (int kb = 0; kb < 2; ++kb) {
+        const int lo = kLoShift * t;
+        word[kb] |= ((raw[kb] >> lo) & 0xFu) << (4 * n);
+        word[kb] |= ((raw[kb] >> (lo + kHiShift)) & 0xFu) << (4 * n + 16);
+      }
+      scales |= static_cast<uint32_t>(__ldg(raw_scales + off)) << (8 * n);
+    }
+    dst_codes[idx] = make_uint2(word[0], word[1]);
+    if (t == 0) dst_scales[t0 * 8u + static_cast<size_t>(g)] = scales;
   }
 }
 
@@ -523,6 +578,16 @@ OnecatStatus launch_skinny_nvfp4_w13_ex(const OnecatMoeSkinnyNvfp4W13Desc* d,
   if (dg.err != cudaSuccess)
     return onecat::detail::check_cuda(dg.err, "nvfp4_w13");
   const cudaStream_t cs = onecat::detail::unwrap_stream(stream);
+  const bool turing_card =
+      nvfp4_use_turing_kernels(onecat::detail::unwrap_stream_device(stream));
+  if ((d->layout == ONECAT_LAYOUT_NVFP4_FRAG75) != turing_card) {
+    onecat::detail::set_last_error(
+        "nvfp4_w13: Turing cards read FRAG75 only, Volta cards QPN2 / VEC4 only");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (turing_card) {
+    return onecat::sm75::moe_nvfp4_skinny_w13_act(*d, activation, cs);
+  }
   const dim3 grid(static_cast<unsigned>(I >> 5),
                   static_cast<unsigned>(std::min(d->num_tokens * tk, d->num_experts)),
                   1u);
@@ -572,6 +637,10 @@ OnecatStatus onecat_moe_nvfp4_qpn_prepack(
   if (!d || !d->raw_codes || !d->raw_scales || !d->dst_qcodes ||
       !d->dst_qscales || d->num_experts <= 0 || d->n_rows <= 0 ||
       d->k_cols <= 0 || (d->n_rows % 32) != 0 || (d->k_cols % 16) != 0 ||
+      (d->layout == ONECAT_LAYOUT_NVFP4_FRAG75 &&
+       (!nvfp4_use_turing_kernels(onecat::detail::unwrap_stream_device(stream)) ||
+        (d->source_layout != ONECAT_LAYOUT_NVFP4_RAW &&
+         d->source_layout != ONECAT_LAYOUT_NVFP4_QPN2))) ||
       (d->vec4_interleaved &&
        ((d->is_w13 && ((d->n_rows % 64) != 0 || (d->k_cols % 32) != 0)) ||
         (!d->is_w13 && (d->k_cols % 32) != 0)))) {
@@ -589,6 +658,20 @@ OnecatStatus onecat_moe_nvfp4_qpn_prepack(
     return static_cast<unsigned>(
         std::min<size_t>(ceil_div<size_t>(n, 256u), 65535u));
   };
+  if (d->layout == ONECAT_LAYOUT_NVFP4_FRAG75) {
+    const unsigned blocks =
+        gblk(static_cast<size_t>(d->num_experts) * d->n_rows * G);
+    auto* dst_codes = static_cast<uint2*>(d->dst_qcodes);
+    auto* dst_scales = static_cast<uint32_t*>(d->dst_qscales);
+    if (d->source_layout == ONECAT_LAYOUT_NVFP4_QPN2) {
+      moe_nvfp4_prepack_frag75_kernel<true><<<blocks, 256, 0, cs>>>(
+          rc, rs, dst_codes, dst_scales, d->num_experts, d->n_rows, d->k_cols);
+    } else {
+      moe_nvfp4_prepack_frag75_kernel<false><<<blocks, 256, 0, cs>>>(
+          rc, rs, dst_codes, dst_scales, d->num_experts, d->n_rows, d->k_cols);
+    }
+    return check_kernel_launch("moe_nvfp4_prepack_frag75_kernel");
+  }
   if (!d->vec4_interleaved) {
     moe_nvfp4_prepack_qpn2_kernel<<<gblk(static_cast<size_t>(d->num_experts) *
                                          d->n_rows * G),

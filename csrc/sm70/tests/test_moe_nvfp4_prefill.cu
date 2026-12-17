@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // NVFP4 grouped MoE prefill (`onecat_moe_nvfp4_grouped_forward`, tiled prefill
-// path) against a strict FP64 host reference, for QPN2 and VEC4 layouts. The
+// path) against a strict FP64 host reference, for the weight format of the device (FRAG75 on Turing, QPN2 and VEC4 on Volta). The
 // launcher picks the kernel family for the device it runs on (Volta generic or
 // Turing sm75), so running this test on each architecture covers that
 // architecture's kernels with the same reference. Token counts are above the
@@ -35,6 +35,14 @@
 namespace {
 
 int g_failures = 0;
+
+// Weight formats under test: the native Turing kernels read only FRAG75, the
+// Volta kernels QPN2 and VEC4.
+enum class Format { kQpn2, kVec4, kFrag75 };
+std::vector<Format> g_formats;
+const char* format_name(Format f) {
+  return f == Format::kQpn2 ? "QPN2" : (f == Format::kVec4 ? "VEC4" : "FRAG75");
+}
 std::vector<half> g_dump;
 
 #define CHECK_OK(expr)                                                       \
@@ -222,13 +230,17 @@ bool run_case(OnecatSession sess, OnecatStream stream, const Case& c,
   }
 
   bool all_ok = true;
-  for (int vec4 = 0; vec4 < 2; ++vec4) {
+  for (const Format format : g_formats) {
+    const bool vec4 = format == Format::kVec4;
+    const OnecatQuantLayout layout = format == Format::kFrag75
+                                         ? ONECAT_LAYOUT_NVFP4_FRAG75
+                                         : ONECAT_LAYOUT_NVFP4_QPN2;
     DevBuf q13(sess, w13.size()), qs13(sess, s13.size());
     DevBuf q2(sess, w2.size()), qs2(sess, s2.size());
     OnecatMoeNvfp4PrepackDesc p13{d_w13.ptr, d_s13.ptr, q13.ptr, qs13.ptr, E,
-                                  2 * I,     H,         vec4 != 0, true};
+                                  2 * I,     H,         vec4, true, layout, ONECAT_LAYOUT_NVFP4_RAW};
     OnecatMoeNvfp4PrepackDesc p2{d_w2.ptr, d_s2.ptr, q2.ptr, qs2.ptr, E,
-                                 H,        I,        vec4 != 0, false};
+                                 H,        I,        vec4, false, layout, ONECAT_LAYOUT_NVFP4_RAW};
     CHECK_OK(onecat_moe_nvfp4_qpn_prepack(&p13, stream));
     CHECK_OK(onecat_moe_nvfp4_qpn_prepack(&p2, stream));
 
@@ -253,8 +265,8 @@ bool run_case(OnecatSession sess, OnecatStream stream, const Case& c,
     gd.hidden_size = H;
     gd.intermediate_size = I;
     gd.swiglu_limit = c.swiglu_limit;
-    gd.layout = ONECAT_LAYOUT_NVFP4_QPN2;
-    gd.vec4_interleaved = vec4 != 0;
+    gd.layout = layout;
+    gd.vec4_interleaved = vec4;
     gd.per_expert_scale =
         c.per_expert_scale ? static_cast<const float*>(d_pes.ptr) : nullptr;
     gd.activation = c.geglu ? ONECAT_MOE_ACT_GEGLU : ONECAT_MOE_ACT_SWIGLU;
@@ -287,7 +299,7 @@ bool run_case(OnecatSession sess, OnecatStream stream, const Case& c,
     const bool ok = nans == 0 && max_abs <= tol && cosine >= 0.9998;
     std::printf("[%s] nvfp4_prefill %-12s %s M=%d E=%d(active %d) K=%d H=%d I=%d "
                 "max_abs=%.5f (tol %.5f) rms=%.6f cos=%.7f nans=%d\n",
-                ok ? "PASS" : "FAIL", c.name, vec4 ? "VEC4" : "QPN2", M, E,
+                ok ? "PASS" : "FAIL", c.name, format_name(format), M, E,
                 c.active_experts, K, H, I, max_abs, tol,
                 std::sqrt(sq / static_cast<double>(count)), cosine, nans);
     if (!ok) {
@@ -296,6 +308,51 @@ bool run_case(OnecatSession sess, OnecatStream stream, const Case& c,
     }
   }
   return all_ok;
+}
+
+// FRAG75 packed from the QPN2 layout of a .1cw file must equal FRAG75 packed from
+// the RAW checkpoint bytes (0 differing bytes in codes and scales).
+bool check_frag75_from_qpn2(OnecatSession sess, OnecatStream stream,
+                            int E, int N, int K, uint32_t seed) {
+  std::mt19937 rng(seed);
+  std::vector<uint8_t> raw(static_cast<size_t>(E) * N * (K / 2));
+  std::vector<uint8_t> raw_scales(static_cast<size_t>(E) * N * (K / 16));
+  for (auto& b : raw) b = static_cast<uint8_t>(rng());
+  for (auto& b : raw_scales) b = static_cast<uint8_t>(rng());
+  DevBuf d_raw(sess, raw.size()), d_raw_s(sess, raw_scales.size());
+  DevBuf d_qpn(sess, raw.size()), d_qpn_s(sess, raw_scales.size());
+  DevBuf d_a(sess, raw.size()), d_a_s(sess, raw_scales.size());
+  DevBuf d_b(sess, raw.size()), d_b_s(sess, raw_scales.size());
+  CHECK_OK(upload(d_raw.ptr, raw, stream));
+  CHECK_OK(upload(d_raw_s.ptr, raw_scales, stream));
+  OnecatMoeNvfp4PrepackDesc to_qpn{d_raw.ptr, d_raw_s.ptr, d_qpn.ptr, d_qpn_s.ptr,
+                                   E,         N,           K,         false,
+                                   false,     ONECAT_LAYOUT_NVFP4_QPN2,
+                                   ONECAT_LAYOUT_NVFP4_RAW};
+  OnecatMoeNvfp4PrepackDesc from_raw{d_raw.ptr, d_raw_s.ptr, d_a.ptr, d_a_s.ptr,
+                                     E,         N,           K,        false,
+                                     false,     ONECAT_LAYOUT_NVFP4_FRAG75,
+                                     ONECAT_LAYOUT_NVFP4_RAW};
+  OnecatMoeNvfp4PrepackDesc from_qpn{d_qpn.ptr, d_qpn_s.ptr, d_b.ptr, d_b_s.ptr,
+                                     E,         N,           K,         false,
+                                     false,     ONECAT_LAYOUT_NVFP4_FRAG75,
+                                     ONECAT_LAYOUT_NVFP4_QPN2};
+  CHECK_OK(onecat_moe_nvfp4_qpn_prepack(&to_qpn, stream));
+  CHECK_OK(onecat_moe_nvfp4_qpn_prepack(&from_raw, stream));
+  CHECK_OK(onecat_moe_nvfp4_qpn_prepack(&from_qpn, stream));
+  std::vector<uint8_t> a(raw.size()), b(raw.size());
+  std::vector<uint8_t> as(raw_scales.size()), bs(raw_scales.size());
+  CHECK_OK(download(a, d_a.ptr, stream));
+  CHECK_OK(download(b, d_b.ptr, stream));
+  CHECK_OK(download(as, d_a_s.ptr, stream));
+  CHECK_OK(download(bs, d_b_s.ptr, stream));
+  size_t diff = 0;
+  for (size_t i = 0; i < a.size(); ++i) diff += a[i] != b[i];
+  for (size_t i = 0; i < as.size(); ++i) diff += as[i] != bs[i];
+  std::printf("[%s] frag75_from_qpn2 E=%d N=%d K=%d differing bytes=%zu\n",
+              diff == 0 ? "PASS" : "FAIL", E, N, K, diff);
+  if (diff != 0) ++g_failures;
+  return diff == 0;
 }
 
 int compare_dumps(const char* a, const char* b) {
@@ -343,6 +400,9 @@ int main(int argc, char** argv) {
   if (onecat_device_query(0, &info) == ONECAT_OK)
     std::printf("Device 0: %s (sm_%d%d)\n", info.name, info.sm_major,
                 info.sm_minor);
+  g_formats = info.sm_major * 10 + info.sm_minor >= 75
+                   ? std::vector<Format>{Format::kFrag75}
+                   : std::vector<Format>{Format::kQpn2, Format::kVec4};
   OnecatSession sess = nullptr;
   if (onecat_session_create(0, &sess) != ONECAT_OK) {
     std::fprintf(stderr, "onecat_session_create failed: %s\n",
@@ -358,8 +418,26 @@ int main(int argc, char** argv) {
       {"geglu_i160", 520, 16, 8, 128, 160, 16, true, 0.0f, false, true},
       {"empty_exp", 900, 5, 2, 96, 64, 3, false, 0.0f, true, true},
       {"wide", 1200, 32, 4, 512, 256, 32, false, 10.0f, false, false},
+      // Skinny route (M <= 384 on Volta 512 / Turing 416, a few tokens per expert group): decode sizes,
+      // one and two token blocks per pass, several chunks per group, empty
+      // experts, GLM-like (k 8) and a Qwen4-like shape (H 2048, I 512, k 8).
+      {"skinny_m1", 1, 16, 8, 256, 128, 16, false, 0.0f, false, false},
+      {"skinny_m4_limit", 4, 16, 8, 256, 128, 16, false, 10.0f, true, true},
+      {"skinny_m8_geglu_i160", 8, 16, 8, 128, 160, 16, true, 0.0f, false, true},
+      {"skinny_m16_empty", 16, 12, 6, 96, 64, 6, false, 10.0f, true, false},
+      {"skinny_m64_k10", 64, 24, 10, 160, 96, 12, false, 0.0f, false, false},
+      {"skinny_m256_chunks", 256, 16, 8, 256, 128, 16, false, 0.0f, true, false},
+      {"skinny_m384_empty", 384, 24, 8, 128, 64, 10, true, 0.0f, false, true},
+      {"skinny_m416_limit", 416, 24, 8, 128, 64, 10, false, 10.0f, true, false},
+      {"prefill_m432", 432, 24, 8, 128, 64, 10, false, 0.0f, true, true},
+      {"skinny_qwen4_m4", 4, 64, 8, 2048, 512, 64, false, 0.0f, false, false},
+      {"skinny_qwen4_m64", 64, 64, 8, 2048, 512, 64, false, 0.0f, true, true},
   };
   uint32_t seed = 9090;
+  if (g_formats[0] == Format::kFrag75) {
+    check_frag75_from_qpn2(sess, stream, 3, 96, 48, 77);
+    check_frag75_from_qpn2(sess, stream, 4, 1024, 2048, 78);
+  }
   for (const Case& c : cases) run_case(sess, stream, c, seed++);
 
   if (dump_path) {
