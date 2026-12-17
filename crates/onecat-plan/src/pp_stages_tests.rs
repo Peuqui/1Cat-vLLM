@@ -175,7 +175,7 @@ fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
     // The split maximises the smallest block count; the 48 GiB cards take the most layers.
     assert_eq!(pp.layer_counts(), vec![9, 7, 7, 11, 11]);
     assert_eq!(pp.bottleneck_stage, 4);
-    assert_eq!(pp.num_kv_blocks(), 7_031);
+    assert_eq!(pp.num_kv_blocks(), 10_886);
     assert_eq!(plan.vram.num_kv_blocks, pp.num_kv_blocks());
     assert_eq!(pp.stages[4].num_kv_blocks, Some(pp.num_kv_blocks()));
     // The stage cards follow the device list order.
@@ -185,7 +185,7 @@ fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
     assert!(
         pp.stages
             .iter()
-            .all(|s| s.num_kv_blocks.is_some_and(|b| b >= 7_031))
+            .all(|s| s.num_kv_blocks.is_some_and(|b| b >= 10_886))
     );
     assert!(plan.to_string().contains("s4=GPU2 layers 34..45"));
     assert!(plan.to_string().contains("<- bottleneck"));
@@ -258,9 +258,9 @@ fn glm_stage_budget_reserves_the_indexer_score_buffer() {
 #[test]
 fn indexer_score_rows_follow_the_budget() {
     let budget = glm_budget::INDEXER_SCORES_BUDGET_BYTES;
-    // 511088 / 4 pools of 4 B per row: 525 rows of 4096 fit 256 MiB.
+    // 511088 / 4 pools of 4 B per row: 131 rows of 4096 fit 64 MiB.
     let rows = glm_budget::indexer_score_rows(4096, 511088 / 4, budget);
-    assert_eq!(rows, 525);
+    assert_eq!(rows, 131);
     assert!(rows as u64 * (511088 / 4) as u64 * 4 <= budget);
     // Short contexts score all rows at once; a row wider than the budget still gets one.
     assert_eq!(glm_budget::indexer_score_rows(4096, 2048, budget), 4096);
