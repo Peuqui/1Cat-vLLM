@@ -6,8 +6,7 @@ use std::ptr;
 use std::sync::Barrier;
 
 use anyhow::Result;
-use onecat_models::deepseek_v41::DSPARK_VERIFY_K;
-use onecat_models::{DeepseekV41Rank, ModelRunner};
+use onecat_models::{ModelRunner, PipelineStage};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::spec::{self as ops_spec, OnecatSpecRejectionTopkDesc, OnecatTpMergeSampleDesc};
 use onecat_ops::{Comm, DeviceMutPtr, OnecatSampleDesc, Session, stream_sync};
@@ -22,6 +21,7 @@ pub(super) use super::stage_sparse_state::{
     preinit_sparse_state_tls, record_output_tokens_tls, record_prompt_tokens_tls,
     reset_sparse_slots_tls,
 };
+use super::stage_spec_access::max_verify_k;
 use super::stage_step_pack::{
     build_standard_logprobs, build_verify_accepted_logprobs, clamp_masked_verify_counts,
     expand_row_temperatures, pack_pp_bias_csr, pack_pp_bitmask_batch,
@@ -32,20 +32,20 @@ use super::wire::{PpStepWire, pad_slice};
 pub(super) type VerifySampleOut = (Vec<i32>, Vec<i32>, Vec<Option<TokenLogprobInfo>>);
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_verify6_sparse_rejection(
+pub(super) fn run_verify6_sparse_rejection<R: PipelineStage>(
     rank: usize,
     world_size: usize,
     sess: &Session,
     tp_comm: Option<&Comm>,
     tp_barrier: &Barrier,
-    runner: &DeepseekV41Rank,
+    runner: &R,
     step: &PpStepWire,
     verify_k: usize,
     vocab_size: i32,
     stream: onecat_ops::OnecatStream,
 ) -> Result<VerifySampleOut> {
     let b = step.input.num_seqs as usize;
-    let vk = verify_k.clamp(1, DSPARK_VERIFY_K);
+    let vk = verify_k.clamp(1, max_verify_k(runner));
     let sharded = runner.lm_head_is_sharded();
     let has_pen = step.has_penalties();
     let want_lp = step.requests_logprobs();
@@ -242,13 +242,13 @@ pub(super) fn run_verify6_sparse_rejection(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_standard_sample(
+pub(super) fn run_standard_sample<R: ModelRunner>(
     rank: usize,
     world_size: usize,
     sess: &Session,
     tp_comm: Option<&Comm>,
     tp_barrier: &Barrier,
-    runner: &mut DeepseekV41Rank,
+    runner: &mut R,
     sb: &StageSamplerBufs,
     step: &PpStepWire,
     vocab_size: i32,

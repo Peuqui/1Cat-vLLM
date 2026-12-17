@@ -8,10 +8,11 @@ use onecat_ops::mla as ops_mla;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatPagedLatentInt8WriteDesc, OnecatStream};
 
+use crate::PP_RING_SLOTS;
 use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
-use super::types::{DSV41_CAND_TOPK_BLOCKS, PP_RING_SLOTS};
+use super::types::DSV41_CAND_TOPK_BLOCKS;
 
 impl DeepseekV41Rank {
     #[inline]

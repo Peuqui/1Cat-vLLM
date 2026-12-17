@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM 2.0.0 — Pipeline-parallel stage and stage-local speculation traits used by the PP engine.
+
+use std::ops::Range;
+use std::path::Path;
+use std::sync::Barrier;
+
+use anyhow::{Result, bail};
+use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, Event, OnecatStream, Session};
+
+use crate::deepseek_v41::DraftTicket;
+use crate::{GraphCaptureDims, ModelRunner, StepInput};
+
+/// Double-buffered ring depth shared by the PP handover buffers, the engine's IB receive/send
+/// rings and the draft D2H rings.
+pub const PP_RING_SLOTS: usize = 2;
+
+/// One pipeline-parallel stage of a model: stage role, inter-stage handover and the optional
+/// split of the stage graph. The engine drives every PP model through this trait.
+pub trait PipelineStage: ModelRunner {
+    /// Whether this stage embeds tokens (no upstream handover to receive).
+    fn is_first_stage(&self) -> bool;
+    /// Whether this stage owns the LM head (no downstream handover to send).
+    fn is_last_stage(&self) -> bool;
+    /// Global layer range `[start, end)` executed by this stage.
+    fn stage_layers(&self) -> Range<usize>;
+    /// Bytes of upstream handover per token (0 on the first stage or without PP).
+    fn handover_recv_bytes_per_token(&self) -> usize;
+    /// Bytes received from the upstream stage for `num_tokens` tokens.
+    fn handover_recv_nbytes(&self, num_tokens: i32) -> usize;
+    /// Bytes sent to the downstream stage for `num_tokens` tokens.
+    fn handover_send_nbytes(&self, num_tokens: i32) -> usize;
+
+    /// Rank-0 receive ring slots, the fixed graph-ingress buffer and the per-slot capacity in bytes.
+    fn pp_recv_ring_ptrs(&self) -> ([DeviceMutPtr; PP_RING_SLOTS], DeviceMutPtr, usize);
+    /// Copies the received activations of ring slot `slot` into the fixed graph-ingress buffer.
+    fn pp_stage_recv_slot_to_graph(
+        &self,
+        slot: usize,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()>;
+    /// Broadcasts the received graph-ingress buffer from TP rank 0 to the other TP ranks.
+    fn pp_broadcast_recv_tp(
+        &mut self,
+        tp_comm: Option<&Comm>,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()>;
+    /// Copies the fixed graph-egress buffer into send ring slot `slot`; `false` when nothing was staged.
+    fn pp_stage_graph_to_send_slot(
+        &self,
+        slot: usize,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<bool>;
+    /// Sends send ring slot `slot` from rank 0 to the downstream stage.
+    fn pp_send_ib_rank0_slot(
+        &self,
+        slot: usize,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()>;
+    /// Sends the graph-egress buffer from rank 0 to the downstream stage.
+    fn pp_send_after_forward(&mut self, num_tokens: i32, stream: OnecatStream) -> Result<()>;
+    /// Hands handover send/receive over to the engine so the stage forward can run inside CUDA graphs.
+    fn set_pp_external_io(&mut self, enabled: bool);
+
+    /// Prepares a graph replay for a stage whose handover is pipelined with the forward.
+    fn prepare_pipelined_graph_replay(
+        &mut self,
+        sess: &Session,
+        input: &StepInput,
+        bucket_size: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.prepare_graph_replay(sess, input, bucket_size, stream)
+    }
+
+    /// Local layer index at which the stage graph is captured in two segments, if any.
+    fn graph_split_layer(&self) -> Option<usize> {
+        None
+    }
+
+    /// Runs the local layer slice `layers` (relative to the stage) for split graph capture.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_graph_segment(
+        &mut self,
+        _sess: &Session,
+        _comm: Option<&Comm>,
+        _dims: GraphCaptureDims,
+        _layers: Range<usize>,
+        _run_ingress: bool,
+        _run_egress: bool,
+        _stream: OnecatStream,
+    ) -> Result<()> {
+        bail!("forward_graph_segment called on a stage without a graph split layer")
+    }
+
+    /// Completes asynchronous host work that must be on the stream before the graph launches.
+    fn before_graph_launch(&self, _stream: OnecatStream) -> Result<()> {
+        Ok(())
+    }
+
+    /// Whether the TP ranks must synchronize after a verify commit (shared host state rolled back by rank 0).
+    fn barrier_after_commit(&self) -> bool {
+        false
+    }
+
+    /// Copies KV blocks `src[i] -> dst[i]` (speculative verify crossing a page boundary).
+    fn copy_kv_blocks(
+        &mut self,
+        _comm: Option<&Comm>,
+        src_blocks: &[i32],
+        dst_blocks: &[i32],
+        _stream: OnecatStream,
+    ) -> Result<()> {
+        if src_blocks.is_empty() && dst_blocks.is_empty() {
+            return Ok(());
+        }
+        bail!("copy_kv_blocks is not implemented for this pipeline stage")
+    }
+
+    /// Stage-local speculation (draft + verify), `None` when the model has none.
+    fn speculator(&mut self) -> Option<&mut dyn StageSpeculator> {
+        None
+    }
+
+    /// Shared-borrow variant of [`PipelineStage::speculator`].
+    fn speculator_ref(&self) -> Option<&dyn StageSpeculator> {
+        None
+    }
+}
+
+/// Draft and verify calls the PP engine makes on the speculating (final) stage.
+pub trait StageSpeculator {
+    /// Whether a draft model is loaded on this stage.
+    fn has_draft(&self) -> bool;
+    /// Maximum verify query length per sequence (target token plus drafted tokens).
+    fn verify_k(&self) -> usize;
+    /// Largest sequence batch the verify graphs and draft buffers support.
+    fn verify_max_batch(&self) -> usize;
+    /// Whether the stage keeps per-slot rollback state that verify must snapshot and commit.
+    fn has_verify_rollback_state(&self) -> bool;
+    /// Enables saving rollback state during an eager verify forward.
+    fn set_verify_save_rollback_state(&mut self, enabled: bool);
+    /// Snapshots the verify rollback state per state slot so pipelined micro-batches never overwrite it.
+    fn snapshot_verify_rollback_by_slot(
+        &self,
+        state_slots: &[i32],
+        verify_k: usize,
+        stream: OnecatStream,
+    ) -> Result<()>;
+    /// Commits rollback state after `accept_idx[s]` drafted tokens were accepted per slot.
+    fn verify_commit_accept(
+        &mut self,
+        state_slots: &[i32],
+        accept_idx: &[i32],
+        verify_k: i32,
+        stream: OnecatStream,
+    ) -> Result<()>;
+    /// Prepares a verify graph replay for `batch_bucket` sequences of `verify_k` query tokens.
+    fn prepare_verify_replay(
+        &mut self,
+        sess: &Session,
+        input: &StepInput,
+        batch_bucket: usize,
+        verify_k: usize,
+        stream: OnecatStream,
+    ) -> Result<()>;
+    /// Prepares the dummy metadata for capturing a verify graph.
+    fn prepare_verify_capture(
+        &mut self,
+        sess: &Session,
+        batch_size: usize,
+        verify_k: usize,
+        stream: OnecatStream,
+    ) -> Result<GraphCaptureDims>;
+    /// Ends a verify graph capture started by `prepare_verify_capture`.
+    fn end_verify_capture(&mut self);
+    /// Verify token IDs produced inside the verify graph, when the graph fuses the argmax.
+    fn verify_tokens_buf(&self) -> Option<&DeviceBuffer>;
+    /// Materializes FP16 verify logits for non-greedy sampling.
+    fn materialize_verify_logits_fp16(
+        &self,
+        sess: &Session,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()>;
+
+    /// Loads the draft model from `dir`; `false` when the stage has no draft weights.
+    fn load_draft(
+        &mut self,
+        sess: &Session,
+        tp_comm: Option<&Comm>,
+        dir: &Path,
+        loader_threads: usize,
+    ) -> Result<bool>;
+    /// Captures the draft graphs for `buckets`; returns the buckets captured.
+    fn capture_draft_graphs(
+        &mut self,
+        sess: &Session,
+        tp_comm: Option<&Comm>,
+        buckets: &[usize],
+        tp_barrier: Option<&Barrier>,
+        stream: OnecatStream,
+    ) -> Result<Vec<usize>>;
+    /// Enables direct capture of target features for the first `num_tokens` tokens (eager verify).
+    fn draft_set_direct_aux_capture(&mut self, num_tokens: i32);
+    /// Disables target feature capture for non-speculative steps.
+    fn draft_clear_aux_capture(&mut self);
+    /// Stages the draft context metadata for a verify step; returns the staged token count.
+    fn draft_stage_verify_ctx_meta(
+        &mut self,
+        input: &StepInput,
+        verify_k: usize,
+        stream: OnecatStream,
+    ) -> Result<usize>;
+    /// Configures feature capture for a prefill chunk; returns `(ctx_slots, ctx_positions)` to commit after forward.
+    fn draft_prepare_prefill_aux(
+        &mut self,
+        input: &StepInput,
+        stream: OnecatStream,
+    ) -> Result<(Vec<i32>, Vec<i32>)>;
+    /// Waits for the previous step's verify-token device-to-host copy.
+    fn draft_wait_prev_verify_tokens(&self, stream: OnecatStream) -> Result<()>;
+    /// Records that the verify tokens are ready on `stream`.
+    fn draft_record_verify_done(&self, stream: OnecatStream) -> Result<()>;
+    /// Launches the context commit staged by `draft_stage_verify_ctx_meta` without host sync.
+    fn draft_launch_staged_ctx_commit(
+        &self,
+        sess: &Session,
+        count: usize,
+        stream: OnecatStream,
+    ) -> Result<()>;
+    /// Commits target context into the draft model for the given slots and positions.
+    fn draft_commit_context(
+        &mut self,
+        sess: &Session,
+        state_slots: &[i32],
+        positions: &[i32],
+        stream: OnecatStream,
+    ) -> Result<()>;
+    /// Enqueues a draft round whose anchor tokens come from the verify forward on the GPU (greedy).
+    #[allow(clippy::too_many_arguments)]
+    fn draft_enqueue_greedy(
+        &mut self,
+        sess: &Session,
+        tp_comm: Option<&Comm>,
+        vtoks_external: Option<&DeviceBuffer>,
+        actual_b: usize,
+        verify_k: usize,
+        draft_steps: usize,
+        stream: OnecatStream,
+    ) -> Result<Option<DraftTicket>>;
+    /// Enqueues a draft round from host-provided anchors; the ticket completes the device-to-host copy.
+    #[allow(clippy::too_many_arguments)]
+    fn draft_enqueue(
+        &mut self,
+        sess: &Session,
+        tp_comm: Option<&Comm>,
+        anchor_tokens: &[i32],
+        anchor_positions: &[i32],
+        state_slots: &[i32],
+        draft_steps: usize,
+        stream: OnecatStream,
+        ev_meta_done: Option<&Event>,
+    ) -> Result<Option<DraftTicket>>;
+    /// Runs a blocking draft round; returns the drafted tokens on rank 0 (empty on other TP ranks).
+    fn draft_block(
+        &mut self,
+        sess: &Session,
+        tp_comm: Option<&Comm>,
+        anchor_tokens: &[i32],
+        anchor_positions: &[i32],
+        state_slots: &[i32],
+        stream: OnecatStream,
+    ) -> Result<Vec<i32>>;
+}

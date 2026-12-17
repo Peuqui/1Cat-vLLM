@@ -12,8 +12,8 @@ use onecat_ops::{
 };
 use onecat_weights::WeightArena;
 
-use crate::LinearWeight;
 use crate::blocks::BucketedGraphRunner;
+use crate::{LinearWeight, PP_RING_SLOTS};
 
 use super::engram::EngramGpuWeights;
 
@@ -37,7 +37,6 @@ pub(super) const DSV41_ENGRAM_PREAD_THREADS: usize = 32;
 
 pub const DSPARK_BLOCK_SIZE: usize = 5;
 pub const DSPARK_VERIFY_K: usize = 6;
-pub const PP_RING_SLOTS: usize = 2;
 pub const PP_ASYNC_MAX_TOKENS: usize = 4096;
 pub(super) const DSPARK_NOISE_TOKEN_ID: i32 = 128799;
 pub(super) const DSPARK_RING_LEN: i32 = 256;
@@ -321,7 +320,7 @@ pub(super) struct DraftD2hRing {
 /// Async rank-0 handle returned by `dspark_enqueue_draft_5` / `dspark_enqueue_draft_5_gpu_greedy`
 /// so Stage 3's reply thread waits for `copy_stream` D2H while Rank 0 immediately submits the
 /// next micro-batch onto `compute_stream`.
-pub struct DsparkDraftTicket {
+pub struct DraftTicket {
     pub(super) slot: usize,
     pub(super) actual_b: usize,
     pub(super) eff_steps: usize,
@@ -329,7 +328,7 @@ pub struct DsparkDraftTicket {
     pub(super) ring: Arc<DraftD2hRing>,
 }
 
-impl DsparkDraftTicket {
+impl DraftTicket {
     /// Blocks until the queued `copy_stream` D2H completes and returns `(vtoks, [actual_b * 5] drafts)`.
     pub fn finish_with_vtoks(self) -> Result<(Vec<i32>, Vec<i32>)> {
         if self.actual_b == 0 || self.eff_steps == 0 {
@@ -337,7 +336,7 @@ impl DsparkDraftTicket {
         }
         let guard = self.ring.slots[self.slot & 1]
             .lock()
-            .map_err(|_| anyhow::anyhow!("DsparkDraftTicket slot mutex poisoned"))?;
+            .map_err(|_| anyhow::anyhow!("DraftTicket slot mutex poisoned"))?;
         guard.ev_d2h_done.sync()?;
         let vtoks = if self.vtoks_len > 0 {
             guard.h_vtoks[..self.vtoks_len].to_vec()
