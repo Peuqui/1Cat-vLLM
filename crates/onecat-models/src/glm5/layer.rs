@@ -105,6 +105,14 @@ pub struct Glm5LayerScratch {
 }
 
 impl Glm5LayerScratch {
+    pub(super) fn hc(&self) -> &Glm5HcScratch {
+        &self.hc
+    }
+
+    pub(super) fn workspace(&self) -> &Glm5Workspace {
+        &self.workspace
+    }
+
     /// `max_context` bounds the positions the indexer of the MLA layers scores.
     pub fn new(
         sess: &Session,

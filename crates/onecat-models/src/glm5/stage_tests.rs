@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: Apache-2.0
+// GPU tests of the GLM-5.3-Flash pipeline stage with real weights.
+//
+// `GLM_CHECKPOINT_DIR` and `GLM5_TEST_PACK_DIR` as in the other tests (the packs of these tests
+// are made next to it); `GLM5_TEST_GPU` picks the device. Skipped when `GLM_CHECKPOINT_DIR` is
+// unset.
+//
+// * chain: layers 0..4 as one stage against the same layers as two stages with the streams copied
+//   between them, over three steps (20, 1, 3 tokens) so the states of both stages carry on.
+// * head: the last stage (layer 44, final norm, LM head) against a CPU computation of the layer,
+//   the stream average, the norm and the logits of two selected rows.
+
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use onecat_ops::mem as ops_mem;
+use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatStream, Session};
+use onecat_plan::ModelConfig;
+use onecat_weights::{LoadOptions, WeightArena};
+
+use super::kda_tests::{Reference as KdaReference, SequenceState};
+use super::layer_tests::{HyperConn, STREAMS, expand, f16_round};
+use super::moe_tests::{Nvfp4Experts, Reference as MoeReference, reference_block};
+use super::test_support::{
+    Fp8Linear, Gpu, activations, ensure_pack, f16_to_f32, f16s, f32s, rel_rms, upload,
+};
+use super::{
+    Glm5Batch, Glm5LayerSpec, Glm5Stage, Glm5StageCapacity, Glm5StageInput, Glm5StageScratch,
+    Glm5StageState,
+};
+
+const SLOT: i32 = 1;
+const BLOCK_TABLE: [i32; 4] = [3, 1, 2, 0];
+
+fn capacity(max_tokens: i32, max_logit_rows: i32) -> Glm5StageCapacity {
+    Glm5StageCapacity {
+        max_tokens,
+        max_context: 64,
+        max_logit_rows,
+        block_size: 16,
+        num_blocks: BLOCK_TABLE.len() as i32,
+        num_slots: SLOT + 1,
+        indexer_ring: 16,
+    }
+}
+
+fn checkpoint() -> Option<PathBuf> {
+    std::env::var_os("GLM_CHECKPOINT_DIR").map(PathBuf::from)
+}
+
+/// `{base}/../stage{stage}-{split}` with commas as dashes, next to `GLM5_TEST_PACK_DIR`.
+fn pack_dir(split: &str, stage: usize) -> PathBuf {
+    let base = PathBuf::from(
+        std::env::var_os("GLM5_TEST_PACK_DIR").expect("GLM5_TEST_PACK_DIR must be set"),
+    );
+    base.parent()
+        .expect("GLM5_TEST_PACK_DIR has a parent")
+        .join(format!("stage{stage}-{}", split.replace(',', "-")))
+}
+
+fn load_arena(sess: &Session, checkpoint: &Path, split: &str, stage: usize) -> Result<WeightArena> {
+    let dir = pack_dir(split, stage);
+    ensure_pack(checkpoint, &dir, split, stage)?;
+    let load = LoadOptions {
+        strict_plan: false,
+        ..LoadOptions::default()
+    };
+    WeightArena::load_rank(sess, None, &dir, 0, 1, &load)
+}
+
+fn session() -> Result<Session> {
+    let device = std::env::var("GLM5_TEST_GPU").map_or(0, |v| v.parse().expect("GLM5_TEST_GPU"));
+    let sess = Session::new(device)?;
+    sess.bind_thread()?;
+    Ok(sess)
+}
+
+/// Token ids spread over the vocabulary.
+fn token_ids(count: usize, vocab: usize) -> Vec<i32> {
+    (0..count)
+        .map(|i| ((i * 7919 + 13) % vocab) as i32)
+        .collect()
+}
+
+struct StepBuffers {
+    tokens: onecat_ops::DeviceBuffer,
+    block_table: onecat_ops::DeviceBuffer,
+    slots: onecat_ops::DeviceBuffer,
+    offsets: onecat_ops::DeviceBuffer,
+    sequences: onecat_ops::DeviceBuffer,
+    positions: onecat_ops::DeviceBuffer,
+    rows: onecat_ops::DeviceBuffer,
+}
+
+impl StepBuffers {
+    fn new(sess: &Session, ids: &[i32], start: usize, rows: &[i32]) -> Result<Self> {
+        let tokens = ids.len();
+        Ok(Self {
+            tokens: upload(sess, ids)?,
+            block_table: upload(sess, &BLOCK_TABLE)?,
+            slots: upload(sess, &[SLOT])?,
+            offsets: upload(sess, &[0, tokens as i32])?,
+            sequences: upload(sess, &vec![0i32; tokens])?,
+            positions: upload(
+                sess,
+                &(start as i32..(start + tokens) as i32).collect::<Vec<_>>(),
+            )?,
+            rows: upload(sess, rows)?,
+        })
+    }
+
+    fn batch(&self, tokens: usize) -> Glm5Batch {
+        Glm5Batch {
+            block_table: DevicePtr::from_buf(&self.block_table),
+            state_slots: DevicePtr::from_buf(&self.slots),
+            query_start_loc: DevicePtr::from_buf(&self.offsets),
+            token_to_seq: DevicePtr::from_buf(&self.sequences),
+            positions: DevicePtr::from_buf(&self.positions),
+            num_seqs: 1,
+            num_tokens: tokens as i32,
+            max_blocks_per_seq: BLOCK_TABLE.len() as i32,
+        }
+    }
+
+    fn input(&self, num_logit_rows: i32) -> Glm5StageInput {
+        Glm5StageInput {
+            token_ids: DevicePtr::from_buf(&self.tokens),
+            logit_rows: DevicePtr::from_buf(&self.rows),
+            num_logit_rows,
+        }
+    }
+}
+
+fn read_streams(
+    gpu: &Gpu,
+    scratch: &Glm5StageScratch,
+    tokens: usize,
+    hidden: usize,
+) -> Result<Vec<f32>> {
+    Ok(f32s(&gpu.copy_out(
+        DevicePtr::from_buf(scratch.streams()),
+        tokens * STREAMS * hidden * 4,
+    )?))
+}
+
+fn stage_of(
+    sess: &Session,
+    arena: &WeightArena,
+    cfg: &ModelConfig,
+    spec: &Glm5LayerSpec,
+    layers: Range<usize>,
+    cap: &Glm5StageCapacity,
+    stream: OnecatStream,
+) -> Result<(Glm5Stage, Glm5StageScratch, Glm5StageState)> {
+    let stage = Glm5Stage::resolve(arena, cfg, spec, layers)?;
+    let scratch = Glm5StageScratch::new(sess, &stage, cap, stream)?;
+    let state = Glm5StageState::new(sess, &stage, cap, stream)?;
+    Ok((stage, scratch, state))
+}
+
+#[test]
+fn two_stages_match_one_stage_over_the_same_layers() -> Result<()> {
+    let Some(checkpoint) = checkpoint() else {
+        return Ok(());
+    };
+    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let spec = Glm5LayerSpec::from_model_config(&cfg);
+    let hidden = spec.hc.hidden_size as usize;
+    let sess = session()?;
+    let stream = sess.compute_stream();
+    let gpu_arena = |split: &str, stage: usize| load_arena(&sess, &checkpoint, split, stage);
+    let (arena_all, arena_a, arena_b) = (
+        gpu_arena("4,41", 0)?,
+        gpu_arena("2,2,41", 0)?,
+        gpu_arena("2,2,41", 1)?,
+    );
+    let steps = [20usize, 1, 3];
+    let cap = capacity(*steps.iter().max().unwrap_or(&1) as i32, 1);
+    let (all, all_scratch, all_state) =
+        stage_of(&sess, &arena_all, &cfg, &spec, 0..4, &cap, stream)?;
+    let (first, first_scratch, first_state) =
+        stage_of(&sess, &arena_a, &cfg, &spec, 0..2, &cap, stream)?;
+    let (second, second_scratch, second_state) =
+        stage_of(&sess, &arena_b, &cfg, &spec, 2..4, &cap, stream)?;
+    assert!(all.is_first() && first.is_first() && !second.is_first() && !second.is_last());
+    let gpu = Gpu {
+        sess: &sess,
+        arena: &arena_all,
+    };
+
+    let ids = token_ids(steps.iter().sum(), cfg.vocab_size);
+    let mut consumed = 0usize;
+    for (step, &tokens) in steps.iter().enumerate() {
+        let buffers = StepBuffers::new(&sess, &ids[consumed..consumed + tokens], consumed, &[0])?;
+        let (batch, input) = (buffers.batch(tokens), buffers.input(1));
+        all.forward(&sess, &all_scratch, &all_state, &batch, &input, stream)?;
+        first.forward(&sess, &first_scratch, &first_state, &batch, &input, stream)?;
+        ops_mem::memcpy_d2d_async(
+            DeviceMutPtr::from_buf(second_scratch.streams()),
+            DevicePtr::from_buf(first_scratch.streams()),
+            tokens * STREAMS * hidden * 4,
+            stream,
+        )?;
+        second.forward(
+            &sess,
+            &second_scratch,
+            &second_state,
+            &batch,
+            &input,
+            stream,
+        )?;
+        ops_mem::stream_sync(stream)?;
+        let (one, two) = (
+            read_streams(&gpu, &all_scratch, tokens, hidden)?,
+            read_streams(&gpu, &second_scratch, tokens, hidden)?,
+        );
+        let rms = (one.iter().map(|v| v * v).sum::<f32>() / one.len() as f32).sqrt();
+        let diff = one
+            .iter()
+            .zip(&two)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        eprintln!(
+            "step {step} ({tokens} tokens): streams rms {rms:.4}, largest difference {diff:e}"
+        );
+        assert!(rms > 1e-2, "the streams are degenerate");
+        assert!(diff < 1e-4 * rms, "step {step}: stages differ by {diff}");
+        consumed += tokens;
+    }
+    Ok(())
+}
+
+#[test]
+fn last_stage_matches_the_cpu_logits() -> Result<()> {
+    let Some(checkpoint) = checkpoint() else {
+        return Ok(());
+    };
+    const LAYER: usize = 44;
+    const TOKENS: usize = 3;
+    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let spec = Glm5LayerSpec::from_model_config(&cfg);
+    let hidden = spec.hc.hidden_size as usize;
+    let sess = session()?;
+    let stream = sess.compute_stream();
+    let arena = load_arena(&sess, &checkpoint, "44,1", 1)?;
+    let gpu = Gpu {
+        sess: &sess,
+        arena: &arena,
+    };
+    let cap = capacity(TOKENS as i32, 2);
+    let (stage, scratch, state) =
+        stage_of(&sess, &arena, &cfg, &spec, LAYER..LAYER + 1, &cap, stream)?;
+    assert!(stage.is_last() && !stage.is_first());
+
+    // Four different streams per token as the previous stage would hand over.
+    let host: Vec<f32> = activations(TOKENS * STREAMS, hidden)
+        .into_iter()
+        .map(f16_to_f32)
+        .collect();
+    ops_mem::memcpy_h2d_slice_async(DeviceMutPtr::from_buf(scratch.streams()), &host, stream)?;
+    let rows = [0i32, 2];
+    let buffers = StepBuffers::new(&sess, &[0; TOKENS], 0, &rows)?;
+    stage.forward(
+        &sess,
+        &scratch,
+        &state,
+        &buffers.batch(TOKENS),
+        &buffers.input(2),
+        stream,
+    )?;
+    ops_mem::stream_sync(stream)?;
+    let vocab = cfg.vocab_size;
+    let got = f16s(&gpu.copy_out(DevicePtr::from_buf(scratch.logits()), 2 * vocab * 2)?);
+
+    // CPU: layer 44 (KDA + mHC + MoE), stream average, final norm, LM head.
+    let prefix = format!("layers.{LAYER}");
+    let attention = KdaReference::load(&gpu, &spec.kda, &format!("{prefix}.self_attn"))?;
+    let hc_attn = HyperConn::load(&gpu, &format!("{prefix}.hc_attn"))?;
+    let hc_ffn = HyperConn::load(&gpu, &format!("{prefix}.hc_ffn"))?;
+    let input_norm = f16s(&gpu.whole(&format!("{prefix}.input_layernorm.weight"))?);
+    let post_norm = f16s(&gpu.whole(&format!("{prefix}.post_attention_layernorm.weight"))?);
+    let moe = MoeReference::load(&gpu, &format!("{prefix}.mlp"))?;
+    let experts = Nvfp4Experts::load(
+        &gpu,
+        &format!("{prefix}.mlp.experts"),
+        hidden,
+        cfg.moe_intermediate_size,
+    )?;
+    let rounded = |v: Vec<f32>| -> Vec<f32> { v.into_iter().map(f16_round).collect() };
+
+    let mut sequence = SequenceState::new(&spec.kda);
+    let mut after_attention = Vec::new();
+    for t in 0..TOKENS {
+        let streams: Vec<Vec<f32>> = (0..STREAMS)
+            .map(|s| host[(t * STREAMS + s) * hidden..][..hidden].to_vec())
+            .collect();
+        let mixes = hc_attn.mixes(&streams, &spec.hc);
+        let block_in = rounded(hc_attn.collapse(&streams, &mixes, &input_norm, spec.hc.rms_eps));
+        let block_out = rounded(attention.token(&block_in, &mut sequence));
+        after_attention.push(expand(&streams, &mixes, &block_out));
+    }
+    let mut block_ins = Vec::new();
+    let mut mixes_ffn = Vec::new();
+    for streams in &after_attention {
+        let mixes = hc_ffn.mixes(streams, &spec.hc);
+        block_ins.push(rounded(hc_ffn.collapse(
+            streams,
+            &mixes,
+            &post_norm,
+            spec.hc.rms_eps,
+        )));
+        mixes_ffn.push(mixes);
+    }
+    let (_, moe_out) = reference_block(
+        &moe,
+        &experts,
+        &block_ins,
+        &spec.moe,
+        cfg.moe_intermediate_size,
+    )?;
+    let final_norm = f16s(&gpu.whole("norm.weight")?);
+    let lm_head = Fp8Linear::load(&gpu, "lm_head")?;
+    assert_eq!((lm_head.n, lm_head.k), (vocab, hidden));
+    let mut want = Vec::new();
+    for &row in &rows {
+        let t = row as usize;
+        let streams = expand(
+            &after_attention[t],
+            &mixes_ffn[t],
+            &rounded(moe_out[t].clone()),
+        );
+        let mean: Vec<f32> = (0..hidden)
+            .map(|d| streams.iter().map(|s| s[d]).sum::<f32>() / STREAMS as f32)
+            .collect();
+        let rms =
+            (mean.iter().map(|v| v * v).sum::<f32>() / hidden as f32 + cfg.rms_norm_eps).sqrt();
+        let normed: Vec<f32> = mean
+            .iter()
+            .zip(&final_norm)
+            .map(|(v, w)| f16_round(v / rms * w))
+            .collect();
+        want.extend(lm_head.apply(&normed));
+    }
+
+    for (r, (got, want)) in got.chunks(vocab).zip(want.chunks(vocab)).enumerate() {
+        let argmax = |v: &[f32]| {
+            v.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i)
+        };
+        let err = rel_rms(got, want);
+        eprintln!(
+            "row {r}: logits rel rms err {err:.5}, argmax device {:?} reference {:?}",
+            argmax(got),
+            argmax(want)
+        );
+        assert!(err < 3e-3, "row {r}: logits error {err}");
+        assert_eq!(argmax(got), argmax(want), "row {r}: argmax differs");
+    }
+    Ok(())
+}
