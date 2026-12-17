@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — Studio-compatible /v1/1cat/status, /v1/sm70/acceleration & shared context budgeting.
 
+use crate::json_extract::ApiJson;
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -428,13 +429,13 @@ fn acceleration_paths(state: &ServeState, steps: usize) -> (Vec<&'static str>, V
                 "kernel": plan.kernels.ssm,
             },
             "comm": {
-                "enabled": has_tp && plan.nvlink_full_mesh,
+                "enabled": has_tp,
                 "reason": if !has_tp {
                     "not_applicable"
                 } else if plan.nvlink_full_mesh {
                     "nvlink_p2p"
                 } else {
-                    "nccl_fallback"
+                    "pcie_host_mapped_ll"
                 },
                 "kernel": plan.kernels.comm,
             },
@@ -540,7 +541,7 @@ impl From<AnthropicCountTokensRequest> for AnthropicPromptInput {
 /// `POST /v1/messages/count_tokens` — Anthropic-compatible prompt token counting (used by Claude Code).
 pub async fn anthropic_count_tokens_handler(
     State(state): State<ServeState>,
-    Json(req): Json<AnthropicCountTokensRequest>,
+    ApiJson(req): ApiJson<AnthropicCountTokensRequest>,
 ) -> Response {
     let prepared = match prepare_anthropic_prompt(
         &state.chat_renderer,

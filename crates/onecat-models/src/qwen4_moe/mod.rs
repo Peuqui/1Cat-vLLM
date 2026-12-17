@@ -12,6 +12,7 @@ mod buffers;
 mod dflash2_capture;
 mod dflash2_ctx_kv;
 mod dflash2_forward;
+mod dflash2_ring;
 mod dflash2_round;
 mod dflash2_weights;
 mod gdn;
@@ -411,6 +412,7 @@ impl Qwen4MoeRank {
                 plan.kv_codec,
                 max_pos,
                 kv_arena.total_blocks,
+                caches.df_ring,
                 max_step_tokens,
                 max_batch,
                 max_blocks_per_seq_cap,
@@ -564,6 +566,7 @@ impl Qwen4MoeRank {
             &mut final_hc,
             use_hc,
             tp_size,
+            plan.nvlink_full_mesh,
             rank,
             hidden_size,
             hc_count,

@@ -14,15 +14,6 @@ namespace {
 // CUDA-Graph safe via per-block parity counter, strictly lmem == 0.
 // Single-pass push+poll loop avoids double HBM reads and overlaps NVLink flight
 // across waves (all kLlArBlocks = 80 CTAs are simultaneously resident on V100).
-// PROBE host_mesh: Über Host-Speicher kostet der Sentinel-Handschlag der ungenutzten Blöcke je Aufruf einen
-// zusätzlichen PCIe-Roundtrip. Im Host-Mesh werden deshalb nur die gebrauchten Blöcke gestartet; die Parität
-// zählt dann je Block nur dessen eigene Nutzungen (beide Ränge starten dieselbe Gittergröße).
-static inline int ll_grid_blocks(const P2PGroup& g, int npack) {
-  if (!g.host_mesh || g.ll_full_grid) return kLlArBlocks;
-  const int need = (npack + kLlArThreads - 1) / kLlArThreads;
-  return need < 1 ? 1 : (need < kLlArBlocks ? need : kLlArBlocks);
-}
-
 template <int WORLD_SIZE, bool HALF>
 __global__ __launch_bounds__(kLlArThreads) void p2p_ll_allreduce_kernel(
     const P2PDevTable* __restrict__ tbl, const uint4* __restrict__ in_v,
@@ -792,13 +783,6 @@ void p2p_allreduce_rs_ag_fp32_kernel(
 
 // ---- Kernel 5b: Host-Free On-Device NVLink P2P AllGather (1-RTT LL + Push Chunked) ----
 
-// PROBE host_mesh: gleiche Überlegung wie ll_grid_blocks für den Allgather-Kernel (n8 = 8-Byte-Pakete je Rang).
-static inline int ag_grid_blocks(const P2PGroup& g, size_t slice_bytes) {
-  if (!g.host_mesh || g.ll_full_grid) return kAgLlBlocks;
-  const size_t need = ((slice_bytes >> 3) + kAgLlThreads - 1) / kAgLlThreads;
-  return need < 1 ? 1 : (need < static_cast<size_t>(kAgLlBlocks) ? static_cast<int>(need) : kAgLlBlocks);
-}
-
 template <int W>
 __global__ __launch_bounds__(kAgLlThreads, 4) void p2p_allgather_ll_kernel(
     const P2PDevTable* __restrict__ tbl, const uint8_t* __restrict__ send_buf,
@@ -1221,16 +1205,7 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
   }
 
   auto& g = *comm->p2p_group;
-  // PROBE host_mesh: Kleine Allreduces (Decode, graph-aufgenommen) laufen über die Host-Speicher-Kerne;
-  // große außerhalb der Aufnahme (Prefill) über den Kopierweg (DMA), weil Peer-Kerne auf Host-Speicher dort langsamer sind.
-  bool use_copy_path = !g.all_p2p;
-  if (g.host_mesh) {
-    const size_t bytes = count * ((dtype == ONECAT_DTYPE_FP16) ? sizeof(__half) : sizeof(float));
-    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-    (void)cudaStreamIsCapturing(detail::unwrap_stream(stream), &capture);
-    use_copy_path = bytes > kLlArMaxBytes && capture == cudaStreamCaptureStatusNone;
-  }
-  if (use_copy_path) {
+  if (!g.has_device_comm()) {
     return p2p_all_reduce_non_p2p_fallback(comm, send_buf, recv_buf, count,
                                            dtype, stream);
   }
@@ -1250,9 +1225,10 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
       count * ((dtype == ONECAT_DTYPE_FP16) ? sizeof(__half) : sizeof(float));
 
   // 1-RTT zero-barrier sentinel-push LL AllReduce for small/medium TP2/TP4
-  // tensors (<= 1,920 KiB, 16B aligned): cuts NVLink latency in half on all
-  // decode/verify FP16 & FP32 AllReduces with zero __threadfence_system().
-  if ((W == 2 || W == 4) && ptrs_vec16 && (total_bytes & 15u) == 0u &&
+  // tensors (<= 1,920 KiB, 16B aligned): tuned for full-mesh NVLink (80 CTAs).
+  // Host-mapped PCIe skips the fixed 80-CTA spin grid to avoid PCIe Root
+  // Complex contention and uses compact 1-shot / RS+AG instead (3x-9x faster).
+  if (g.all_p2p && (W == 2 || W == 4) && ptrs_vec16 && (total_bytes & 15u) == 0u &&
       (total_bytes >> 4) <= kLlArMaxPayloadU4) {
     const int npack = static_cast<int>(total_bytes >> 4);
     const uint4* in_v = static_cast<const uint4*>(send_buf);
@@ -1260,21 +1236,21 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
     if (W == 4) {
       if (dtype == ONECAT_DTYPE_FP16) {
         p2p_ll_allreduce_kernel<4, true>
-            <<<ll_grid_blocks(g, npack), kLlArThreads, 0, cu_stream>>>(tbl, in_v, out_v,
+            <<<kLlArBlocks, kLlArThreads, 0, cu_stream>>>(tbl, in_v, out_v,
                                                           npack, self);
       } else {
         p2p_ll_allreduce_kernel<4, false>
-            <<<ll_grid_blocks(g, npack), kLlArThreads, 0, cu_stream>>>(tbl, in_v, out_v,
+            <<<kLlArBlocks, kLlArThreads, 0, cu_stream>>>(tbl, in_v, out_v,
                                                           npack, self);
       }
     } else {
       if (dtype == ONECAT_DTYPE_FP16) {
         p2p_ll_allreduce_kernel<2, true>
-            <<<ll_grid_blocks(g, npack), kLlArThreads, 0, cu_stream>>>(tbl, in_v, out_v,
+            <<<kLlArBlocks, kLlArThreads, 0, cu_stream>>>(tbl, in_v, out_v,
                                                           npack, self);
       } else {
         p2p_ll_allreduce_kernel<2, false>
-            <<<ll_grid_blocks(g, npack), kLlArThreads, 0, cu_stream>>>(tbl, in_v, out_v,
+            <<<kLlArBlocks, kLlArThreads, 0, cu_stream>>>(tbl, in_v, out_v,
                                                           npack, self);
       }
     }
@@ -1372,30 +1348,30 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
       (((reinterpret_cast<uintptr_t>(send_buf) |
          reinterpret_cast<uintptr_t>(recv_buf)) &
         15u) == 0u);
-  if (g.all_p2p &&
+  if (g.has_device_comm() &&
       (slice_bytes <= kStageSlotBytes ||
        ((slice_bytes & 15u) == 0u && ptrs_a16))) {
     const P2PDevTable* tbl = g.dev_tables[self];
     const auto* sb = static_cast<const uint8_t*>(send_buf);
     auto* rb = static_cast<uint8_t*>(recv_buf);
-    if ((W == 2 || W == 4) &&
+    if (g.all_p2p && (W == 2 || W == 4) &&
         (dtype == ONECAT_DTYPE_FP16 || dtype == ONECAT_DTYPE_FP32) &&
         ptrs_a16 && (slice_bytes & 15u) == 0u &&
         (slice_bytes >> 4) <= kLlArMaxPayloadU4) {
       const int npack = static_cast<int>(slice_bytes >> 4);
       const auto* iv = static_cast<const uint4*>(send_buf);
       auto* ov = static_cast<uint4*>(recv_buf);
-      if (W == 4 && dtype == ONECAT_DTYPE_FP16) p2p_ll_allgather_fp_kernel<4, true><<<ll_grid_blocks(g, npack), kLlArThreads, 0, cu_stream>>>(tbl, iv, ov, npack, self);
-      else if (W == 4) p2p_ll_allgather_fp_kernel<4, false><<<ll_grid_blocks(g, npack), kLlArThreads, 0, cu_stream>>>(tbl, iv, ov, npack, self);
-      else if (dtype == ONECAT_DTYPE_FP16) p2p_ll_allgather_fp_kernel<2, true><<<ll_grid_blocks(g, npack), kLlArThreads, 0, cu_stream>>>(tbl, iv, ov, npack, self);
-      else p2p_ll_allgather_fp_kernel<2, false><<<ll_grid_blocks(g, npack), kLlArThreads, 0, cu_stream>>>(tbl, iv, ov, npack, self);
+      if (W == 4 && dtype == ONECAT_DTYPE_FP16) p2p_ll_allgather_fp_kernel<4, true><<<kLlArBlocks, kLlArThreads, 0, cu_stream>>>(tbl, iv, ov, npack, self);
+      else if (W == 4) p2p_ll_allgather_fp_kernel<4, false><<<kLlArBlocks, kLlArThreads, 0, cu_stream>>>(tbl, iv, ov, npack, self);
+      else if (dtype == ONECAT_DTYPE_FP16) p2p_ll_allgather_fp_kernel<2, true><<<kLlArBlocks, kLlArThreads, 0, cu_stream>>>(tbl, iv, ov, npack, self);
+      else p2p_ll_allgather_fp_kernel<2, false><<<kLlArBlocks, kLlArThreads, 0, cu_stream>>>(tbl, iv, ov, npack, self);
       ONECAT_CUDA_CHECK(cudaGetLastError());
       return ONECAT_OK;
     }
     if ((W == 2 || W == 4) && slice_bytes >= 8u && (slice_bytes & 7u) == 0u &&
         (slice_bytes >> 3) <= kAgLlChanU4) {
-      if (W == 4) p2p_allgather_ll_kernel<4><<<ag_grid_blocks(g, slice_bytes), kAgLlThreads, 0, cu_stream>>>(tbl, sb, rb, slice_bytes, self);
-      else p2p_allgather_ll_kernel<2><<<ag_grid_blocks(g, slice_bytes), kAgLlThreads, 0, cu_stream>>>(tbl, sb, rb, slice_bytes, self);
+      if (W == 4) p2p_allgather_ll_kernel<4><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(tbl, sb, rb, slice_bytes, self);
+      else p2p_allgather_ll_kernel<2><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(tbl, sb, rb, slice_bytes, self);
       ONECAT_CUDA_CHECK(cudaGetLastError());
       return ONECAT_OK;
     }

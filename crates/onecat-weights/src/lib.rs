@@ -23,6 +23,7 @@ pub mod pack_dflash2;
 pub mod pack_dsv41;
 mod pack_dsv41_dspark;
 mod pack_dsv41_layers;
+pub mod pack_engram;
 pub mod pack_gemma4;
 pub mod pack_glm5;
 mod pack_glm5_layers;
@@ -83,6 +84,9 @@ pub use pack_dflash2::{
 pub use pack_dsv41::{
     DsparkPackOptions, Dsv41PackOptions, compute_stage_layer_range, pack_deepseek_v41_dspark,
     pack_deepseek_v41_stage, resolve_pp_partition,
+};
+pub use pack_engram::{
+    ENGRAM_ROW_BYTES, EngramLayerStats, EngramPackOptions, EngramPackStats, pack_engram_sidecars,
 };
 pub use pack_gemma4::{Gemma4PackMeta, Gemma4PackOptions, pack_gemma4_to_onecw};
 pub use pack_glm5::{Glm5PackOptions, pack_glm5_stage};

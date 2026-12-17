@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::json_extract::ApiJson;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -38,7 +39,7 @@ use crate::parsers::{
     OutputStreamParser, ParserFamily, ToolParamSchemaIndex,
     parse_complete_with_finish_stop_and_tools,
 };
-use crate::sampling_defaults::ThinkingBudgetMask;
+use crate::sampling_defaults::wrap_thinking_budget;
 use crate::status::{finalize_structured_content, resolve_context_budget};
 use crate::vision_input;
 
@@ -68,7 +69,11 @@ pub(crate) fn resolve_anthropic_thinking(
     (None, None)
 }
 
-fn anthropic_error(status: StatusCode, err_type: &str, msg: impl Into<String>) -> Response {
+pub(crate) fn anthropic_error(
+    status: StatusCode,
+    err_type: &str,
+    msg: impl Into<String>,
+) -> Response {
     (
         status,
         Json(json!({
@@ -209,7 +214,7 @@ pub(crate) fn prepare_anthropic_prompt(
 pub async fn anthropic_messages_handler(
     State(state): State<ServeState>,
     ext_span: Option<Extension<ActiveRequestSpan>>,
-    Json(req): Json<AnthropicMessagesRequest>,
+    ApiJson(req): ApiJson<AnthropicMessagesRequest>,
 ) -> Response {
     let span = ext_span.map_or_else(ActiveRequestSpan::disabled, |Extension(s)| s);
     let guard = state.metrics.start_request(EndpointKind::AnthropicMessages);
@@ -369,17 +374,13 @@ pub async fn anthropic_messages_handler(
             return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", err);
         }
     };
-    let token_mask: Option<Arc<dyn TokenMaskProvider>> =
-        if let (Some(budget), Some((close_id, close_tag))) =
-            (thinking_budget, state.close_think_token)
-        {
-            Some(Arc::new(
-                ThinkingBudgetMask::new(budget, close_id, close_tag, implicit_thinking, base_mask)
-                    .with_open_think_token(state.open_think_token),
-            ))
-        } else {
-            base_mask
-        };
+    let token_mask: Option<Arc<dyn TokenMaskProvider>> = wrap_thinking_budget(
+        base_mask,
+        thinking_budget,
+        state.close_think_token,
+        state.open_think_token,
+        implicit_thinking,
+    );
 
     let t_submit = Instant::now();
     let req_timeout = state.ops.request_timeout();
