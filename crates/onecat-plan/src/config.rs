@@ -189,6 +189,14 @@ impl EngineConfig {
         self.pp_size > 1 && self.resolved_devices().len() == self.world_size()
     }
 
+    /// True when the plan is computed from the cards' total VRAM only (`total * gpu_memory_util`).
+    /// Every pipeline stage is its own process that plans the whole pipeline; a plan built on the
+    /// free VRAM each process measures would differ between them (layer split, KV blocks, context).
+    /// Each stage instead checks before loading that its own cards have the planned memory free.
+    pub fn plans_from_total_vram(&self) -> bool {
+        self.pp_size > 1
+    }
+
     /// The cards this process's pipeline stage runs on. When the list covers all stages, every
     /// process plans from the whole list (so all arrive at the same layer split) and uses only
     /// its own `tp_size` entries here; without pipeline parallelism it is the whole list.

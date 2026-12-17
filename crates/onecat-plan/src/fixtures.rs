@@ -20,7 +20,7 @@ pub fn device(id: i32, sm_minor: i32, total_mib: u64, free_mib: u64, name: &str)
         sm_clock_mhz: 1530,
         mem_clock_mhz: 877,
         total_vram_bytes: total_mib * MIB,
-        free_vram_bytes: free_mib * MIB,
+        free_vram_bytes: Some(free_mib * MIB),
         nvlink_peers_mask: 0,
         ecc_uncorrected: 0,
         name: name.to_string(),

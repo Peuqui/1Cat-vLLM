@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mla as ops_mla;
-use onecat_ops::{DeviceMutPtr, DevicePtr, Event, PinnedBuf, Session, Stream, device_query};
+use onecat_ops::{DeviceMutPtr, DevicePtr, Event, PinnedBuf, Session, Stream, device_free_vram};
 use onecat_plan::{AccelDecision, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy};
 use onecat_weights::WeightArena;
 use tracing::info;
@@ -530,14 +530,14 @@ impl DeepseekV41Rank {
             let comp_bs = (block_size / r.max(1)) as usize;
             bytes_per_phys_block += comp_bs * (512 + 8 * 4 + 128 + 2 * 4);
         }
-        let dev_info = device_query(sess.device_id())?;
+        let free_vram_bytes = device_free_vram(sess.device_id())?;
         // Reserve >=5.0 GiB on the final stage for DSpark5 sidecar weights + context rings + graphs.
         let headroom_bytes: u64 = if has_lm_head {
             5_368_709_120u64 // 5.0 GiB
         } else {
             2_147_483_648u64 // 2.0 GiB
         };
-        let avail_for_kv = dev_info.free_vram_bytes.saturating_sub(headroom_bytes);
+        let avail_for_kv = free_vram_bytes.saturating_sub(headroom_bytes);
         let max_safe_phys = (avail_for_kv as usize)
             .saturating_sub(ring_reserve_bytes)
             .checked_div(bytes_per_phys_block)

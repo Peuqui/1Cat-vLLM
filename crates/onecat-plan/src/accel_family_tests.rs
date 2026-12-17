@@ -19,7 +19,7 @@ fn device(id: i32, sm_minor: i32, nvlink_peers_mask: u32) -> DeviceInfo {
         sm_clock_mhz: 1530,
         mem_clock_mhz: 877,
         total_vram_bytes: if turing { 48 } else { 32 } * GIB,
-        free_vram_bytes: if turing { 47 } else { 31 } * GIB,
+        free_vram_bytes: Some(if turing { 47 } else { 31 } * GIB),
         nvlink_peers_mask,
         ecc_uncorrected: 0,
         name: if turing {

@@ -20,7 +20,7 @@ fn full_mesh_v100s(n: usize) -> Vec<DeviceInfo> {
             sm_clock_mhz: 1530,
             mem_clock_mhz: 877,
             total_vram_bytes: 32 * GIB,
-            free_vram_bytes: 31 * GIB,
+            free_vram_bytes: Some(31 * GIB),
             nvlink_peers_mask: all_bits & !(1u32 << id),
             ecc_uncorrected: 0,
             name: "Tesla V100-SXM2-32GB".to_string(),
@@ -318,7 +318,7 @@ fn make_rtx8000(id: i32) -> DeviceInfo {
         sm_count: 72,
         name: "Quadro RTX 8000".to_string(),
         total_vram_bytes: 48 * GIB,
-        free_vram_bytes: 47 * GIB,
+        free_vram_bytes: Some(47 * GIB),
         nvlink_peers_mask: 0,
         ..full_mesh_v100s(1).remove(0)
     }

@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use onecat_kv::{PagedKvPool, SparseCheckpointPolicy};
 use onecat_models::PoolingStrategy;
-use onecat_ops::{Comm, SmPartition, probe_all_devices, verify_abi_version};
+use onecat_ops::{Comm, SmPartition, verify_abi_version};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy};
 use tokenizers::Tokenizer;
 use tokio::sync::mpsc as tokio_mpsc;
@@ -108,7 +108,7 @@ impl OnecatEngine {
         if config.pp_size <= 1 {
             onecat_ops::ensure_eager_cuda_module_loading();
         }
-        let hw_infos = probe_all_devices()?;
+        let hw_infos = SM70ExecutionPlan::probe_devices(&config)?;
         let model_cfg = ModelConfig::from_engine_config(&config)?;
         let mut plan = SM70ExecutionPlan::resolve(&config, &hw_infos, &model_cfg)?;
         if plan.prefill_lane.enabled {

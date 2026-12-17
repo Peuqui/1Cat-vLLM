@@ -423,3 +423,78 @@ fn stage_devices_of_tensor_parallel_stages_and_of_a_stage_per_node() {
     };
     assert!(outside.stage_devices().is_err());
 }
+
+/// The Mini cards as one stage process sees them: foreign contexts leave different memory free.
+fn mini_cards_with_free(free_mib: [u64; 5]) -> [DeviceInfo; 5] {
+    let mut cards = mini_cards();
+    for (card, free) in cards.iter_mut().zip(free_mib) {
+        card.free_vram_bytes = Some(free * MIB);
+    }
+    cards
+}
+
+#[test]
+fn stage_processes_plan_the_same_whatever_free_vram_they_see() {
+    let model = glm_config().unwrap();
+    // The first run saw foreign contexts on cards 3 and 4 (stage processes started one after the
+    // other); the second saw empty cards.
+    let seen = [
+        mini_cards_with_free([20000, 10000, 32000, 40000, 45000]),
+        mini_cards_with_free([32495, 32495, 32495, 48404, 48404]),
+    ];
+    let plans: Vec<SM70ExecutionPlan> = seen
+        .iter()
+        .enumerate()
+        .map(|(run, cards)| {
+            SM70ExecutionPlan::resolve(&mini_stage_config(cards, run * 3), cards, &model).unwrap()
+        })
+        .collect();
+    let (a, b) = (&plans[0], &plans[1]);
+    assert_eq!(a.to_string(), b.to_string());
+    assert_eq!(a.vram.num_kv_blocks, b.vram.num_kv_blocks);
+    assert_eq!(a.max_context, b.max_context);
+    assert_eq!(a.pp_stages.as_ref().unwrap().layer_split(), "9,7,7,11,11");
+    // The usable memory of a stage is its card's total times the utilisation, nothing measured.
+    let stages = &a.pp_stages.as_ref().unwrap().stages;
+    assert_eq!(
+        stages[4].usable_vram_bytes,
+        ((49152 * MIB) as f64 * f64::from(0.97_f32)) as u64
+    );
+}
+
+#[test]
+fn a_single_process_refuses_a_card_whose_free_vram_was_not_measured() {
+    let model = glm_config().unwrap();
+    let config = EngineConfig {
+        pp_size: 1,
+        tp_size: 1,
+        devices: vec![0],
+        max_concurrency: 4,
+        ..Default::default()
+    };
+    let mut card = [rtx8000(0)];
+    card[0].free_vram_bytes = None;
+    let err = SM70ExecutionPlan::resolve(&config, &card, &model)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("free VRAM of GPU 0 was not measured"), "{err}");
+}
+
+#[test]
+fn a_stage_card_must_have_the_planned_vram_free() {
+    let cards = mini_cards();
+    let model = glm_config().unwrap();
+    let plan = SM70ExecutionPlan::resolve(&mini_stage_config(&cards, 4), &cards, &model).unwrap();
+    let stages = plan.pp_stages.as_ref().unwrap();
+    let usable = stages.stages[4].usable_vram_bytes;
+    stages.check_card_free(4, 2, usable).unwrap();
+    let err = stages
+        .check_card_free(4, 2, usable - 1)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("stage 4") && err.contains("GPU 2") && err.contains("--gpu-memory-util"),
+        "{err}"
+    );
+    assert!(stages.check_card_free(5, 2, usable).is_err());
+}

@@ -55,7 +55,7 @@ fn embedding_on_host_is_exactly_the_embedding_bytes_less_vram_on_the_first_stage
             1024,
             first_stage_share(),
             card.total_vram_bytes,
-            card.free_vram_bytes,
+            card.total_vram_bytes,
         )
     };
     let (vram, host) = (budget(false), budget(true));

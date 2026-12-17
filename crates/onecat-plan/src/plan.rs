@@ -80,6 +80,20 @@ pub struct SM70ExecutionPlan {
 }
 
 impl SM70ExecutionPlan {
+    /// Probes the cards for `resolve`. Static properties come from every card without a CUDA
+    /// context; free VRAM is measured (which creates a context) only on the cards this process
+    /// runs on, and only when the plan uses it (`EngineConfig::plans_from_total_vram`).
+    pub fn probe_devices(config: &EngineConfig) -> Result<Vec<DeviceInfo>> {
+        let mut hw = onecat_ops::probe_all_devices()?;
+        if !config.plans_from_total_vram() {
+            let own = config.resolved_devices();
+            for info in hw.iter_mut().filter(|i| own.contains(&i.device_id)) {
+                info.measure_free()?;
+            }
+        }
+        Ok(hw)
+    }
+
     /// Resolves default Decode Context Parallelism (`dcp_size`) for MoE/MLA models whose
     /// `num_key_value_heads < tp_size` (e.g. Qwen4-35B with 2 KV heads on TP=4 -> `dcp_size = 2`;
     /// DeepSeek-V4.1 MLA with 1 shared compressed KV latent on TP=4 -> `dcp_size = 4`).
@@ -248,7 +262,16 @@ impl SM70ExecutionPlan {
                 )?;
             }
             min_total_vram = min_total_vram.min(info.total_vram_bytes);
-            min_free_vram = min_free_vram.min(info.free_vram_bytes);
+            min_free_vram = min_free_vram.min(if config.plans_from_total_vram() {
+                info.total_vram_bytes
+            } else {
+                info.free_vram_bytes.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "free VRAM of GPU {} was not measured (DeviceInfo::measure_free)",
+                        info.device_id
+                    )
+                })?
+            });
         }
         if min_clock == i32::MAX {
             min_clock = 0;

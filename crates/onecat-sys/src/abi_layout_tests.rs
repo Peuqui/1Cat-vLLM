@@ -7647,11 +7647,6 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
     ),
     (
         "OnecatDeviceInfo",
-        Some("free_vram_bytes"),
-        offset_of!(ffi::OnecatDeviceInfo, free_vram_bytes),
-    ),
-    (
-        "OnecatDeviceInfo",
         Some("nvlink_peers_mask"),
         offset_of!(ffi::OnecatDeviceInfo, nvlink_peers_mask),
     ),

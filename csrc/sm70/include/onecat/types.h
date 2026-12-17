@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define ONECAT_ABI_VERSION 20302u
+#define ONECAT_ABI_VERSION 20303u
 
 typedef enum OnecatStatus {
   ONECAT_OK = 0,
@@ -103,7 +103,6 @@ typedef struct OnecatDeviceInfo {
   int32_t sm_clock_mhz;
   int32_t mem_clock_mhz;
   uint64_t total_vram_bytes;
-  uint64_t free_vram_bytes;
   uint32_t nvlink_peers_mask;
   uint64_t ecc_uncorrected;
   char name[64];

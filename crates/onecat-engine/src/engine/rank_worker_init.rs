@@ -15,7 +15,8 @@ use onecat_models::{
 };
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{
-    Comm, Event, GraphCache, OnecatStream, PinnedBuf, Session, Stream, device_query, stream_sync,
+    Comm, Event, GraphCache, OnecatStream, PinnedBuf, Session, Stream, device_free_vram,
+    device_query, stream_sync,
 };
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadOptions, WeightArena};
@@ -279,9 +280,8 @@ pub(super) fn resolve_spec_capture_widths(
 }
 
 pub(super) fn query_used_vram(device_id: i32) -> u64 {
-    device_query(device_id)
-        .ok()
-        .map_or(0, |i| i.total_vram_bytes.saturating_sub(i.free_vram_bytes))
+    let total = device_query(device_id).map_or(0, |info| info.total_vram_bytes);
+    total.saturating_sub(device_free_vram(device_id).unwrap_or(total))
 }
 
 /// Captures one decode bucket `bucket` in TP lockstep (warmup -> barrier -> capture -> barrier).
@@ -521,6 +521,15 @@ pub(super) fn rank_worker_init(
                 .collect(),
         };
 
+        // The stages plan from total VRAM alone, so each one proves here that its card really has
+        // what the plan gave it.
+        let device = ctx.sess.device_id();
+        if let Some(stages) = &ctx.plan.pp_stages
+            && ctx.config.plans_from_total_vram()
+        {
+            stages.check_card_free(ctx.config.pp_stage, device, device_free_vram(device)?)?;
+        }
+
         let arena = WeightArena::load_rank(
             &ctx.sess,
             ctx.comm.as_ref(),
@@ -532,10 +541,10 @@ pub(super) fn rank_worker_init(
         let timings = arena.timings.clone();
 
         let mut rank_plan = ctx.plan.clone();
-        let after_load = device_query(ctx.sess.device_id())?;
+        let free_after_load = device_free_vram(ctx.sess.device_id())?;
         rank_plan.vram = ctx.plan.vram.for_loaded_rank(
             arena.manifest.arena_bytes,
-            after_load.free_vram_bytes,
+            free_after_load,
             ctx.plan.block_size,
         );
         let runner = build_model_runner(
@@ -735,15 +744,14 @@ pub(super) fn rank_worker_init(
     };
 
     let graph_s = t_graph.elapsed().as_secs_f64();
-    let after_graph = device_query(ctx.sess.device_id())?;
-    let used = after_graph
-        .total_vram_bytes
-        .saturating_sub(after_graph.free_vram_bytes);
+    let total_vram_bytes = device_query(ctx.sess.device_id())?.total_vram_bytes;
+    let free_after_graph = device_free_vram(ctx.sess.device_id())?;
+    let used = total_vram_bytes.saturating_sub(free_after_graph);
     info!(
         rank = ctx.rank,
         usable_blocks = runner.usable_kv_blocks(),
         graph_growth_bytes = used.saturating_sub(before_graph),
-        free_bytes = after_graph.free_vram_bytes,
+        free_bytes = free_after_graph,
         spec_batch_limit = mtp_max_b,
         "measured resident capacity after eager graph capture"
     );

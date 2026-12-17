@@ -52,12 +52,13 @@ impl StageShare {
     }
 }
 
-/// VRAM of the card behind one stage (the smallest card when the stage is tensor-parallel).
+/// The card behind one stage (the smallest card when the stage is tensor-parallel). Only its total
+/// VRAM counts: every stage process plans the whole pipeline, so the plan may not depend on the
+/// free VRAM each process happens to see (see `EngineConfig::plans_from_total_vram`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct StageCard {
     pub device_id: i32,
     pub total_vram_bytes: u64,
-    pub free_vram_bytes: u64,
 }
 
 /// The card of each pipeline stage, in stage order: stage `s` runs on devices `s * tp ..
@@ -80,7 +81,6 @@ pub(crate) fn stage_cards(config: &EngineConfig, selected: &[&DeviceInfo]) -> Ve
             Some(StageCard {
                 device_id: first.device_id,
                 total_vram_bytes: cards.iter().map(|c| c.total_vram_bytes).min()?,
-                free_vram_bytes: cards.iter().map(|c| c.free_vram_bytes).min()?,
             })
         })
         .collect()
@@ -96,6 +96,8 @@ pub struct PpStage {
     /// Layers of this stage that store a KV cache.
     pub kv_layers: usize,
     pub estimated_weights_bytes: u64,
+    /// VRAM the plan lets this stage use (`total * gpu_memory_util` of its smallest card).
+    pub usable_vram_bytes: u64,
     /// KV blocks this stage can hold; `None` when it has no KV layer.
     pub num_kv_blocks: Option<usize>,
 }
@@ -139,6 +141,33 @@ impl PpStagePlan {
                 planned.end,
                 self.layer_split(),
                 self.layer_split()
+            );
+        }
+        Ok(())
+    }
+
+    /// Fails unless card `device_id` of `stage` has the planned VRAM free. The stages plan from
+    /// total VRAM only, so a card that foreign processes already fill would otherwise run out of
+    /// memory in the middle of loading, with no hint at the cause.
+    pub fn check_card_free(
+        &self,
+        stage: usize,
+        device_id: i32,
+        free_vram_bytes: u64,
+    ) -> Result<()> {
+        const GIB: f64 = (1u64 << 30) as f64;
+        let Some(planned) = self.stages.get(stage) else {
+            bail!(
+                "pipeline stage {stage} is not in the plan, which has {} stages",
+                self.stages.len()
+            );
+        };
+        if free_vram_bytes < planned.usable_vram_bytes {
+            bail!(
+                "stage {stage}: GPU {device_id} has {:.2} GiB free but the plan needs {:.2} GiB; \
+                 free the card (another process holds memory on it) or lower --gpu-memory-util",
+                free_vram_bytes as f64 / GIB,
+                planned.usable_vram_bytes as f64 / GIB
             );
         }
         Ok(())
@@ -281,7 +310,7 @@ fn stage_budget(
             prefill_chunk,
             share,
             card.total_vram_bytes,
-            card.free_vram_bytes,
+            card.total_vram_bytes,
         )
     } else {
         compute_generic_vram_budget(
@@ -292,7 +321,7 @@ fn stage_budget(
             prefill_chunk,
             share,
             card.total_vram_bytes,
-            card.free_vram_bytes,
+            card.total_vram_bytes,
             None,
         )
     }
@@ -357,6 +386,7 @@ pub(crate) fn plan_pp_stages(
             num_layers,
             kv_layers,
             estimated_weights_bytes: budget.estimated_weights_bytes,
+            usable_vram_bytes: budget.usable_vram_bytes,
             num_kv_blocks: (kv_layers > 0).then_some(budget.num_kv_blocks),
         });
         budgets.push(budget);

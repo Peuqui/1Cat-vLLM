@@ -9,8 +9,8 @@ pub use onecat_sys::{
     AbortCoord, BackendInfo, Comm, DeviceBuffer, DeviceInfo, Event, GraphCache, MappedHostBuffer,
     ONECAT_ABI_VERSION, OnecatBackendCaps, OnecatBackendInfo, OnecatError, OnecatSmPartitionInfo,
     OnecatVramPoolStats, PinnedRing, Session, SmPartition, SmPartitionSupport, Stream, Tracer,
-    VramPool, abi_version, device_count, device_query, last_error_message, probe_all_devices,
-    stream_sync, stream_wait_event, verify_abi_version,
+    VramPool, abi_version, device_count, device_free_vram, device_query, last_error_message,
+    probe_all_devices, stream_sync, stream_wait_event, verify_abi_version,
 };
 
 /// Query the loaded native backend library's architecture range and capability bitmask.
