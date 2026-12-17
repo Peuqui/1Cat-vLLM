@@ -114,9 +114,9 @@ int main() {
     return 1;
   }
 
-  if (num_structs != 129u) {
+  if (num_structs != 131u) {
     std::fprintf(stderr,
-                 "[FAIL] expected 129 guarded ABI structs, got %zu\n",
+                 "[FAIL] expected 131 guarded ABI structs, got %zu\n",
                  num_structs);
     return 1;
   }

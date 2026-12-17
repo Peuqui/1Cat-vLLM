@@ -1141,6 +1141,11 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, head_dim), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, qkv_row_stride),
     ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, beta_row_stride), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, lower_bound),
     ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, scale),
+    ONECAT_ABI_SIZE(OnecatGemmFp16HeadBatchedDesc),
+    ONECAT_ABI_FIELD(OnecatGemmFp16HeadBatchedDesc, x), ONECAT_ABI_FIELD(OnecatGemmFp16HeadBatchedDesc, w),
+    ONECAT_ABI_FIELD(OnecatGemmFp16HeadBatchedDesc, out), ONECAT_ABI_FIELD(OnecatGemmFp16HeadBatchedDesc, m),
+    ONECAT_ABI_FIELD(OnecatGemmFp16HeadBatchedDesc, heads), ONECAT_ABI_FIELD(OnecatGemmFp16HeadBatchedDesc, k),
+    ONECAT_ABI_FIELD(OnecatGemmFp16HeadBatchedDesc, n),
 };
 
 }  // namespace

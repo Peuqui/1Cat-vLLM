@@ -32,6 +32,22 @@ OnecatStatus onecat_gemm_fp16(OnecatSession sess,
                               const OnecatGemmFp16Desc* desc,
                               OnecatStream stream);
 
+// Head-batched GEMM: out[t, h, :n] = x[t, h, :k] @ w[h] for every token t and
+// head h, with w[h] a row-major [k, n] matrix (FP32 accumulation).
+typedef struct OnecatGemmFp16HeadBatchedDesc {
+  const void* x;  // [M, H, K] FP16
+  const void* w;  // [H, K, N] FP16
+  void* out;      // [M, H, N] FP16
+  int32_t m;
+  int32_t heads;
+  int32_t k;
+  int32_t n;
+} OnecatGemmFp16HeadBatchedDesc;
+
+OnecatStatus onecat_gemm_fp16_head_batched(
+    OnecatSession sess, const OnecatGemmFp16HeadBatchedDesc* desc,
+    OnecatStream stream);
+
 typedef struct OnecatGemmNvfp4Desc {
   const void* input;         // [M, K] FP16
   const void* weight_codes;  // Packed NVFP4 (layout specified below)

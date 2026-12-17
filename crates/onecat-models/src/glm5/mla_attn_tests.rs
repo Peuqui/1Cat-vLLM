@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// GPU test of the latent MLA attention entry (`onecat_attn_mla_latent_fp16`: NoPE, K == V, no
+// GPU tests of the latent MLA attention entry (`onecat_attn_mla_latent_fp16`: NoPE, K == V, no
 // window, no sink) against an independent CPU reference.
 //
 // Runs only when `GLM5_TEST_GPU` names a device. Geometry follows GLM-5.3-Flash (latent 512,
@@ -8,9 +8,13 @@
 // shuffled physical blocks and top-k lists that hold skipped entries (-1 and future positions).
 
 use anyhow::Result;
+use onecat_ops::linear::gemm_fp16_head_batched;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mla::attn_mla_latent_fp16;
-use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatMlaAttnDesc, Session};
+use onecat_ops::{
+    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatGemmFp16HeadBatchedDesc, OnecatMlaAttnDesc,
+    Session,
+};
 use onecat_weights::f32_to_f16;
 
 use super::test_support::f16_to_f32;
@@ -241,6 +245,82 @@ fn latent_attention_matches_the_cpu_reference() -> Result<()> {
             assert!(
                 err < 2e-3,
                 "{name} with {heads} heads: relative RMS error {err}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `out[t, h, :n] = x[t, h, :k] @ w[h]` in f32 on the host.
+fn head_batched_reference(
+    x: &[f32],
+    w: &[f32],
+    m: usize,
+    heads: usize,
+    k: usize,
+    n: usize,
+) -> Vec<f32> {
+    let mut out = vec![0f32; m * heads * n];
+    for t in 0..m {
+        for h in 0..heads {
+            let xv = &x[(t * heads + h) * k..][..k];
+            let wh = &w[h * k * n..][..k * n];
+            let dst = &mut out[(t * heads + h) * n..][..n];
+            for (i, &xi) in xv.iter().enumerate() {
+                for (d, &wv) in dst.iter_mut().zip(&wh[i * n..][..n]) {
+                    *d += xi * wv;
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn head_batched_gemm_matches_the_cpu_reference() -> Result<()> {
+    let Some(device) = std::env::var("GLM5_TEST_GPU")
+        .ok()
+        .map(|v| v.parse::<i32>().expect("GLM5_TEST_GPU"))
+    else {
+        return Ok(());
+    };
+    let sess = Session::new(device)?;
+    sess.bind_thread()?;
+    let mut rng = Lcg(0x2545_f491_4f6c_dd1d);
+    // The two absorbed MLA projections of GLM-5.3-Flash (64 heads), decode and prefill rows, and
+    // a head count that is no power of two.
+    for (heads, k, n) in [(64, 256, 512), (64, 512, 256), (12, 256, 512)] {
+        for m in [1, 7, 90] {
+            let x_host = random_f16(&mut rng, m * heads * k);
+            let w_host = random_f16(&mut rng, heads * k * n);
+            let (x, w) = (upload(&sess, &x_host)?, upload(&sess, &w_host)?);
+            let out_len = m * heads * n;
+            let out = sess.alloc_buffer(out_len * 2)?;
+            let desc = OnecatGemmFp16HeadBatchedDesc {
+                x: DevicePtr::from_buf(&x).as_ptr(),
+                w: DevicePtr::from_buf(&w).as_ptr(),
+                out: DeviceMutPtr::from_buf(&out).as_mut_ptr(),
+                m: m as i32,
+                heads: heads as i32,
+                k: k as i32,
+                n: n as i32,
+            };
+            gemm_fp16_head_batched(&sess, &desc, sess.compute_stream())?;
+            let mut got_bits = vec![0u16; out_len];
+            ops_mem::memcpy_d2h_slice_async(
+                &mut got_bits,
+                DevicePtr::from_buf(&out),
+                sess.compute_stream(),
+            )?;
+            ops_mem::stream_sync(sess.compute_stream())?;
+            let want = head_batched_reference(&halves(&x_host), &halves(&w_host), m, heads, k, n);
+            let err = rel_rms(&halves(&got_bits), &want);
+            println!(
+                "head-batched GEMM m={m} heads={heads} k={k} n={n}: relative RMS error {err:.2e}"
+            );
+            assert!(
+                err < 1e-3,
+                "m={m} heads={heads} k={k} n={n}: relative RMS error {err}"
             );
         }
     }

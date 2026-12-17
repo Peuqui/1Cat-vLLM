@@ -7005,6 +7005,46 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatKdaRecurrentDesc, scale),
     ),
     (
+        "OnecatGemmFp16HeadBatchedDesc",
+        None,
+        size_of::<ffi::OnecatGemmFp16HeadBatchedDesc>(),
+    ),
+    (
+        "OnecatGemmFp16HeadBatchedDesc",
+        Some("x"),
+        offset_of!(ffi::OnecatGemmFp16HeadBatchedDesc, x),
+    ),
+    (
+        "OnecatGemmFp16HeadBatchedDesc",
+        Some("w"),
+        offset_of!(ffi::OnecatGemmFp16HeadBatchedDesc, w),
+    ),
+    (
+        "OnecatGemmFp16HeadBatchedDesc",
+        Some("out"),
+        offset_of!(ffi::OnecatGemmFp16HeadBatchedDesc, out),
+    ),
+    (
+        "OnecatGemmFp16HeadBatchedDesc",
+        Some("m"),
+        offset_of!(ffi::OnecatGemmFp16HeadBatchedDesc, m),
+    ),
+    (
+        "OnecatGemmFp16HeadBatchedDesc",
+        Some("heads"),
+        offset_of!(ffi::OnecatGemmFp16HeadBatchedDesc, heads),
+    ),
+    (
+        "OnecatGemmFp16HeadBatchedDesc",
+        Some("k"),
+        offset_of!(ffi::OnecatGemmFp16HeadBatchedDesc, k),
+    ),
+    (
+        "OnecatGemmFp16HeadBatchedDesc",
+        Some("n"),
+        offset_of!(ffi::OnecatGemmFp16HeadBatchedDesc, n),
+    ),
+    (
         "OnecatGdnVerify3In1Desc",
         None,
         size_of::<ffi::OnecatGdnVerify3In1Desc>(),

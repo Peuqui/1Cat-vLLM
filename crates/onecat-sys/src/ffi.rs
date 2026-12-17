@@ -3842,6 +3842,32 @@ impl Default for OnecatKdaRecurrentDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatGemmFp16HeadBatchedDesc {
+    pub x: *const c_void,
+    pub w: *const c_void,
+    pub out: *mut c_void,
+    pub m: i32,
+    pub heads: i32,
+    pub k: i32,
+    pub n: i32,
+}
+
+impl Default for OnecatGemmFp16HeadBatchedDesc {
+    fn default() -> Self {
+        Self {
+            x: std::ptr::null(),
+            w: std::ptr::null(),
+            out: std::ptr::null_mut(),
+            m: 0,
+            heads: 0,
+            k: 0,
+            n: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatGdnVerify3In1Desc {
     pub qkv_ptr: *const c_void,
     pub z_ptr: *const c_void,
@@ -5894,6 +5920,11 @@ unsafe extern "C" {
     pub fn onecat_gemm_fp16(
         sess: OnecatSession,
         desc: *const OnecatGemmFp16Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_gemm_fp16_head_batched(
+        sess: OnecatSession,
+        desc: *const OnecatGemmFp16HeadBatchedDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_gemm_nvfp4(
