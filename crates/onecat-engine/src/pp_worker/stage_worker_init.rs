@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use onecat_models::{PipelineStage, PipelineStageConfig, StageBuilder};
-use onecat_ops::{Comm, GraphCache, Session, stream_sync};
+use onecat_ops::{Comm, GraphCache, Session, device_free_vram, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadOptions, LoadTimings, WeightArena};
 use tracing::{info, warn};
@@ -66,6 +66,13 @@ fn load_stage_runner<R: PipelineStage>(
             .map(String::from)
             .collect(),
     };
+    // The stages plan from total VRAM alone, so each one proves here, before its weights fill the
+    // card, that its own card really has what the plan gave it. Pipeline stages never run through
+    // `rank_worker_init`, so this is the only place the check can sit.
+    if let Some(stages) = &plan.pp_stages {
+        let device = sess.device_id();
+        stages.check_card_free(config.pp_stage, device, device_free_vram(device)?)?;
+    }
     let _evictor = RankCacheEvictor::maybe_start(&config.pack_dir, rank, world_size);
     let arena = WeightArena::load_rank(
         sess,
@@ -346,3 +353,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     };
     Ok((runner, graph_cache, sampler_bufs, transport, report))
 }
+
+#[cfg(test)]
+#[path = "stage_worker_init_tests.rs"]
+mod tests;

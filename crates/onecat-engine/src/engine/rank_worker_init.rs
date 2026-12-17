@@ -521,15 +521,6 @@ pub(super) fn rank_worker_init(
                 .collect(),
         };
 
-        // The stages plan from total VRAM alone, so each one proves here that its card really has
-        // what the plan gave it.
-        let device = ctx.sess.device_id();
-        if let Some(stages) = &ctx.plan.pp_stages
-            && ctx.config.plans_from_total_vram()
-        {
-            stages.check_card_free(ctx.config.pp_stage, device, device_free_vram(device)?)?;
-        }
-
         let arena = WeightArena::load_rank(
             &ctx.sess,
             ctx.comm.as_ref(),
