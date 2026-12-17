@@ -6,6 +6,8 @@ pub mod backend;
 pub mod capabilities;
 mod capacity;
 pub mod config;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixtures;
 mod generic_budget;
 mod glm_budget;
 pub mod inkling2_layout;

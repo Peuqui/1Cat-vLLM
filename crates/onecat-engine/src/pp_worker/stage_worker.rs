@@ -8,7 +8,10 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use onecat_models::deepseek_v41::DSPARK_VERIFY_K;
-use onecat_models::{DraftTicket, PP_RING_SLOTS, PipelineStage};
+use onecat_models::{
+    DraftTicket, PP_RING_SLOTS, PipelineStage, PipelineStageVisitor, StageBuilder,
+    visit_pipeline_stage,
+};
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, Event, ONECAT_NCCL_ID_BYTES, PinnedBuf, Session, Stream,
     stream_sync,
@@ -23,9 +26,7 @@ use super::adaptive_verify::resolve_step_graph_and_xfer;
 use super::ib_ring::{PpIbRecvShared, PpIbRecvWorker, PpRingSlotTracker, create_pp_link_comms};
 use super::radix_sync::StageRadixReplica;
 use super::stage_step::execute_pp_rank_step;
-use super::stage_worker_init::{
-    RunnerBuilder, build_deepseek_runner, locate_dspark_dir, stage_rank_init,
-};
+use super::stage_worker_init::{locate_dspark_dir, stage_rank_init};
 use super::wire::{PpWireFrame, StageReadyReport, StageStepReply};
 
 pub(super) type RecvRingInfo = ([DeviceMutPtr; PP_RING_SLOTS], DeviceMutPtr, usize, usize);
@@ -318,40 +319,26 @@ impl LocalPpStagePool {
             let (done_tx, done_rx) = std_mpsc::channel::<Result<StageRankReply>>();
             txs.push(cmd_tx);
             done_rxs.push(done_rx);
-
-            let cfg_c = config.clone();
-            let dspark_dir = dspark_dir.clone();
-            let mcfg_c = model_cfg.clone();
-            let plan_c = plan.clone();
-            let barrier_c = Arc::clone(&tp_barrier);
-            let abort_c = Arc::clone(&graph_abort);
-            let recv_ok_c = Arc::clone(&recv_ok);
-            let init_tx_c = init_tx.clone();
-
-            let h = thread::Builder::new()
-                .name(format!("onecat-pp{}-r{rank}", config.pp_stage))
-                .spawn(move || {
-                    stage_rank_worker_main(
-                        rank,
-                        world_size,
-                        sess,
-                        tp_comm,
-                        send_comm,
-                        send_stream,
-                        recv_shared,
-                        cfg_c,
-                        dspark_dir,
-                        mcfg_c,
-                        plan_c,
-                        barrier_c,
-                        abort_c,
-                        recv_ok_c,
-                        init_tx_c,
-                        cmd_rx,
-                        done_tx,
-                        build_deepseek_runner,
-                    );
-                })
+            let visitor = SpawnRank {
+                rank,
+                world_size,
+                sess,
+                tp_comm,
+                send_comm,
+                send_stream,
+                recv_shared,
+                config: config.clone(),
+                dspark_dir: dspark_dir.clone(),
+                model_cfg: model_cfg.clone(),
+                plan: plan.clone(),
+                tp_barrier: Arc::clone(&tp_barrier),
+                graph_abort: Arc::clone(&graph_abort),
+                recv_ok: Arc::clone(&recv_ok),
+                init_tx: init_tx.clone(),
+                cmd_rx,
+                done_tx,
+            };
+            let h = visit_pipeline_stage(model_cfg, visitor)?
                 .with_context(|| format!("failed to spawn PP stage rank {rank} thread"))?;
             threads.push(h);
         }
@@ -555,6 +542,59 @@ impl Drop for LocalPpStagePool {
     }
 }
 
+/// Everything one rank thread needs; the model family's runner type is learned from the visitor
+/// call, so the engine names neither a family nor a runner.
+struct SpawnRank {
+    rank: usize,
+    world_size: usize,
+    sess: Session,
+    tp_comm: Option<Comm>,
+    send_comm: Option<Comm>,
+    send_stream: Option<Stream>,
+    recv_shared: Option<Arc<PpIbRecvShared>>,
+    config: EngineConfig,
+    dspark_dir: Option<std::path::PathBuf>,
+    model_cfg: ModelConfig,
+    plan: SM70ExecutionPlan,
+    tp_barrier: Arc<Barrier>,
+    graph_abort: Arc<AtomicBool>,
+    recv_ok: Arc<AtomicBool>,
+    init_tx: std_mpsc::Sender<Result<StageRankInit>>,
+    cmd_rx: std_mpsc::Receiver<StageRankCmd>,
+    done_tx: std_mpsc::Sender<Result<StageRankReply>>,
+}
+
+impl PipelineStageVisitor for SpawnRank {
+    type Output = std::io::Result<JoinHandle<()>>;
+
+    fn visit<R: PipelineStage + 'static>(self, build: StageBuilder<R>) -> Self::Output {
+        thread::Builder::new()
+            .name(format!("onecat-pp{}-r{}", self.config.pp_stage, self.rank))
+            .spawn(move || {
+                stage_rank_worker_main::<R>(
+                    self.rank,
+                    self.world_size,
+                    self.sess,
+                    self.tp_comm,
+                    self.send_comm,
+                    self.send_stream,
+                    self.recv_shared,
+                    self.config,
+                    self.dspark_dir,
+                    self.model_cfg,
+                    self.plan,
+                    self.tp_barrier,
+                    self.graph_abort,
+                    self.recv_ok,
+                    self.init_tx,
+                    self.cmd_rx,
+                    self.done_tx,
+                    build,
+                );
+            })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stage_rank_worker_main<R: PipelineStage>(
     rank: usize,
@@ -574,7 +614,7 @@ fn stage_rank_worker_main<R: PipelineStage>(
     init_tx: std_mpsc::Sender<Result<StageRankInit>>,
     cmd_rx: std_mpsc::Receiver<StageRankCmd>,
     done_tx: std_mpsc::Sender<Result<StageRankReply>>,
-    build_runner: RunnerBuilder<R>,
+    build_runner: StageBuilder<R>,
 ) {
     let init_res = stage_rank_init(
         rank,

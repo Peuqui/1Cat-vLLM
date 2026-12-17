@@ -44,7 +44,7 @@ use onecat_weights::WeightArena;
 
 use crate::blocks::{StepDeviceStaging, UnifiedLmHead};
 
-pub use types::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, DraftTicket, PipelineStageConfig};
+pub use types::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, DraftTicket};
 
 use engram_host::{EngramDmaRing, EngramTicket, SharedEngramHost};
 use types::{DeepseekV41Layer, DsparkDrafter};
