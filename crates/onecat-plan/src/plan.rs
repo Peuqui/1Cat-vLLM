@@ -544,3 +544,7 @@ mod tests;
 #[cfg(test)]
 #[path = "plan_flags_tests.rs"]
 mod flag_tests;
+
+#[cfg(test)]
+#[path = "plan_glm5_tests.rs"]
+mod glm5_tests;

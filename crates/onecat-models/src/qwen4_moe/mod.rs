@@ -19,6 +19,7 @@ mod gdn;
 mod hc;
 mod hicache;
 mod layers;
+mod layers_rank;
 mod linear;
 mod moe;
 mod moe_fp8;
@@ -35,6 +36,7 @@ mod qsa;
 mod qsa_prefill;
 mod runner;
 mod shared;
+mod tp4_sp_hc;
 mod types;
 mod weights;
 
