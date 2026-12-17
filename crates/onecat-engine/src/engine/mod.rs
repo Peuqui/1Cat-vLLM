@@ -6,6 +6,7 @@ mod lane_boot;
 mod lane_worker;
 mod lora;
 mod pp_loop;
+mod prefill_partner;
 mod rank_worker;
 mod rank_worker_init;
 pub(crate) mod sampler;
@@ -40,6 +41,7 @@ use crate::scheduler::ContinuousScheduler;
 use crate::scheduler::hybrid_checkpoint::DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS;
 
 use self::pp_loop::pp_coordinator_loop;
+use self::prefill_partner::create_prefill_partners;
 use self::rank_worker::rank_worker_main;
 use self::single_node::coordinator_loop;
 pub use self::telemetry::{
@@ -280,6 +282,11 @@ impl OnecatEngine {
         } else {
             vec![None]
         };
+        let mut partners = create_prefill_partners(
+            &devices,
+            onecat_models::uses_prefill_partner(&model_cfg),
+            plan.prefill_overlap_min_tokens,
+        )?;
         let boot_s = t_boot.elapsed().as_secs_f64();
 
         let graph_barrier = Arc::new(Barrier::new(world_size));
@@ -299,6 +306,7 @@ impl OnecatEngine {
         for rank in 0..world_size {
             let sess = sessions.remove(0);
             let comm = comms.remove(0);
+            let partner = partners.remove(0);
             let (cmd_tx, cmd_rx) = std_mpsc::channel::<WorkerCmd>();
             let (done_tx, done_rx) = std_mpsc::channel::<Result<WorkerResult>>();
             starting.txs.push(cmd_tx);
@@ -326,6 +334,7 @@ impl OnecatEngine {
                         world_size,
                         sess,
                         comm,
+                        partner,
                         cfg_clone,
                         model_cfg_clone,
                         plan_clone,

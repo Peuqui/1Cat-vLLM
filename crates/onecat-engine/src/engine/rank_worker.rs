@@ -9,7 +9,7 @@ use onecat_kv::HiCacheEvictOp;
 use onecat_models::blocks::step_io;
 use onecat_models::{
     ForwardOutcome, MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE,
-    StepCancelContext, StepInput, spec_graph_key,
+    PrefillPartner, StepCancelContext, StepInput, spec_graph_key,
 };
 use onecat_ops::comm as ops_comm;
 use onecat_ops::{Comm, DeviceMutPtr, OnecatStream, Session, SmPartition, stream_sync};
@@ -39,6 +39,7 @@ pub(super) fn rank_worker_main(
     world_size: usize,
     sess: Session,
     comm: Option<Comm>,
+    partner: Option<PrefillPartner>,
     config: EngineConfig,
     model_cfg: ModelConfig,
     plan: SM70ExecutionPlan,
@@ -66,7 +67,10 @@ pub(super) fn rank_worker_main(
         mtp_graph_abort,
     };
 
-    let (mut active, report) = match rank_worker_init(&ctx) {
+    // Holds the prefill-overlap partner while no runner exists (sleep). Declared before `active`, so
+    // it is dropped after the runner whose buffers were created from the partner session.
+    let mut partner_slot = partner;
+    let (mut active, report) = match rank_worker_init(&ctx, partner_slot.take()) {
         Ok((state, rep)) => (Some(state), rep),
         Err(e) => {
             let _ = init_tx.send(Err(e));
@@ -189,6 +193,9 @@ pub(super) fn rank_worker_main(
                     let _ = p.sync();
                 }
                 let _ = ctx.sess.sync();
+                partner_slot = active
+                    .as_mut()
+                    .and_then(|st| st.runner.release_prefill_partner());
                 active = None;
                 let _ = ctx.sess.sync();
                 ctx.graph_barrier.wait();
@@ -219,7 +226,7 @@ pub(super) fn rank_worker_main(
                     ctx.mtp_graph_abort.store(false, Ordering::Release);
                 }
                 ctx.graph_barrier.wait();
-                let res = rank_worker_init(&ctx).map(|(state, rep)| {
+                let res = rank_worker_init(&ctx, partner_slot.take()).map(|(state, rep)| {
                     active = Some(state);
                     WorkerResult::Woken(Box::new(rep))
                 });

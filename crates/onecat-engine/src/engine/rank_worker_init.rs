@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use onecat_kv::{HICACHE_SKIP_KV_EVICT_L1_BLOCK, HiCacheEvictOp, HiCachePrefetchOp};
 use onecat_models::blocks::{GraphBucketPolicy, PagedKvArena};
 use onecat_models::{
-    MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, ModelRunner,
+    MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, ModelRunner, PrefillPartner,
     build_model_runner, spec_graph_key, start_rank_sidecar_prefetch,
 };
 use onecat_ops::mem as ops_mem;
@@ -496,7 +496,10 @@ pub(super) fn capture_mtp_bucket_lockstep(
 /// Barrier-safe rank initialization & eager CUDA Graph capture shared by boot and `Wake`.
 /// If any rank fails during weight load or buffer allocation, it sets `ctx.init_failed` and
 /// still participates in the post-init barrier so peer ranks abort cleanly without deadlocking.
-pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankInitReport)> {
+pub(super) fn rank_worker_init(
+    ctx: &RankCtx,
+    partner: Option<PrefillPartner>,
+) -> Result<(ActiveRankState, RankInitReport)> {
     let init_res = (|| -> Result<_> {
         ctx.sess.bind_thread()?;
 
@@ -529,7 +532,14 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             after_load.free_vram_bytes,
             ctx.plan.block_size,
         );
-        let runner = build_model_runner(&ctx.sess, arena, &ctx.model_cfg, &rank_plan, ctx.rank)?;
+        let runner = build_model_runner(
+            &ctx.sess,
+            arena,
+            &ctx.model_cfg,
+            &rank_plan,
+            ctx.rank,
+            partner,
+        )?;
         // Different ranks may downsize the draft batch differently. Capture exactly the same
         // set of graphs on every rank or a larger rank can deadlock at its next barrier.
         ctx.spec_batch_limit.fetch_min(

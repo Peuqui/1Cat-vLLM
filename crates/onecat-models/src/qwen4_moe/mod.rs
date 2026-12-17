@@ -40,7 +40,8 @@ mod weights;
 
 use std::sync::{Arc, OnceLock};
 
-use anyhow::Result;
+use crate::prefill_split::PrefillPartner;
+use anyhow::{Context, Result};
 use onecat_ops::attention as ops_attn;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, HcPeerPool, Session};
@@ -171,6 +172,7 @@ impl Qwen4MoeRank {
         model_cfg: &ModelConfig,
         plan: &SM70ExecutionPlan,
         rank: usize,
+        partner: Option<PrefillPartner>,
     ) -> Result<Self> {
         let tp_size = plan.tp_size;
         let split_min_tokens = if tp_size > 1 {
@@ -707,8 +709,11 @@ impl Qwen4MoeRank {
         });
 
         let split = if split_min_tokens > 0 && use_hc && dflash2.is_none() {
+            let partner =
+                partner.context("prefill overlap enabled but the engine passed no partner")?;
             Some(prefill_split::PrefillSplit::new(
                 sess,
+                partner,
                 Arc::clone(&shared),
                 max_step_tokens,
                 split_min_tokens,

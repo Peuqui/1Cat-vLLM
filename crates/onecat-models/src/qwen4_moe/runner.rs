@@ -22,6 +22,12 @@ use super::Qwen4MoeRank;
 use super::prefill_lane::Qwen4PrefillLaneRunner;
 
 impl ModelRunner for Qwen4MoeRank {
+    fn release_prefill_partner(&mut self) -> Option<crate::PrefillPartner> {
+        self.split
+            .take()
+            .map(super::prefill_split::PrefillSplit::into_partner)
+    }
+
     fn prepare_step(
         &mut self,
         sess: &Session,

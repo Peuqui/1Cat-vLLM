@@ -23,7 +23,8 @@ mod weights;
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use crate::prefill_split::PrefillPartner;
+use anyhow::{Context, Result};
 use onecat_ops::attention as ops_attention;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatStream, Session};
@@ -165,6 +166,7 @@ impl Qwen35DenseRank {
         model_cfg: &ModelConfig,
         plan: &SM70ExecutionPlan,
         rank: usize,
+        partner: Option<PrefillPartner>,
     ) -> Result<Self> {
         let tp_size = plan.tp_size;
         let hidden_size = model_cfg.hidden_size as i32;
@@ -647,8 +649,11 @@ impl Qwen35DenseRank {
         });
 
         let split = if split_min_tokens > 0 {
+            let partner =
+                partner.context("prefill overlap enabled but the engine passed no partner")?;
             Some(prefill_split::PrefillSplit::new(
                 sess,
+                partner,
                 Arc::clone(&shared),
                 max_step_tokens,
                 split_min_tokens,

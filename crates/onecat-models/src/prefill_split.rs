@@ -14,7 +14,7 @@
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{Event, OnecatStream, Session, Stream};
+use onecat_ops::{Comm, Event, OnecatStream, Session, Stream};
 
 use crate::StepInput;
 use crate::blocks::LayerCancelPacer;
@@ -102,36 +102,70 @@ pub(crate) fn plan_split(
     })
 }
 
-/// Session, stream and events of half B. Every runner and buffer of half B is created from
-/// `sess_b`, so a model struct must declare this field after them (fields drop in order).
+/// Session and communicator of half B of one rank, created for all ranks together by the engine
+/// (`Comm::create_local_p2p` needs every rank's session). Half B reduces through its own
+/// communicator: the device-side channels of a communicator hold one collective in flight, so two
+/// halves sharing one would hang. The engine keeps the partner across sleep/wake
+/// (`ModelRunner::release_prefill_partner`).
+pub struct PrefillPartner {
+    // Declared first: the communicator is dropped before the session it was created from.
+    comm: Option<Comm>,
+    sess: Session,
+}
+
+impl PrefillPartner {
+    pub fn new(sess: Session, comm: Option<Comm>) -> Self {
+        Self { comm, sess }
+    }
+}
+
+/// Stream and events of half B. Every runner and buffer of half B is created from the partner
+/// session, so a model struct must declare this field after them (fields drop in order).
 pub(crate) struct SplitSync {
     layer_done_a: Vec<Event>,
     prep_ready: Event,
     b_done: Event,
     stream_b: Stream,
     // Dropped last: every object above was created from this session.
-    sess_b: Session,
+    partner: PrefillPartner,
 }
 
 impl SplitSync {
-    pub(crate) fn new(sess: &Session, num_layers: usize) -> Result<Self> {
-        let sess_b = Session::new(sess.device_id())?;
-        let stream_b = Stream::new(&sess_b, false)?;
+    pub(crate) fn new(partner: PrefillPartner, num_layers: usize) -> Result<Self> {
+        let stream_b = Stream::new(&partner.sess, false)?;
         let layer_done_a = (0..num_layers)
-            .map(|_| Event::new(&sess_b, false))
+            .map(|_| Event::new(&partner.sess, false))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(Self {
             layer_done_a,
-            prep_ready: Event::new(&sess_b, false)?,
-            b_done: Event::new(&sess_b, false)?,
+            prep_ready: Event::new(&partner.sess, false)?,
+            b_done: Event::new(&partner.sess, false)?,
             stream_b,
-            sess_b,
+            partner,
         })
+    }
+
+    /// Frees the stream and events and hands the session and communicator back.
+    pub(crate) fn into_partner(self) -> PrefillPartner {
+        let Self {
+            layer_done_a,
+            prep_ready,
+            b_done,
+            stream_b,
+            partner,
+        } = self;
+        drop((layer_done_a, prep_ready, b_done, stream_b));
+        partner
     }
 
     #[inline]
     pub(crate) fn sess_b(&self) -> &Session {
-        &self.sess_b
+        &self.partner.sess
+    }
+
+    #[inline]
+    pub(crate) fn comm_b(&self) -> Option<&Comm> {
+        self.partner.comm.as_ref()
     }
 
     #[inline]

@@ -22,6 +22,12 @@ use super::Qwen35DenseRank;
 use super::prefill_lane::Qwen35PrefillLaneRunner;
 
 impl ModelRunner for Qwen35DenseRank {
+    fn release_prefill_partner(&mut self) -> Option<crate::PrefillPartner> {
+        self.split
+            .take()
+            .map(super::prefill_split::PrefillSplit::into_partner)
+    }
+
     fn supports_lora(&self) -> bool {
         true
     }

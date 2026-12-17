@@ -113,10 +113,9 @@ pub struct EngineConfig {
     pub prefill_overlap_min_tokens: usize,
 }
 
-/// Off by default: both halves reduce through the one communicator of the rank, whose device-side
-/// channels hold a single collective in flight, so two concurrent reductions hang (Qwen4 TP2 on
-/// 2x RTX 8000, prompts >= 2048 tokens). It needs a second communicator for half B first.
-pub const DEFAULT_PREFILL_OVERLAP_MIN_TOKENS: usize = 0;
+/// Prefill chunks of at least this many tokens run as two interleaved halves (0 = off). Half B reduces
+/// through its own communicator, because one communicator carries a single collective at a time.
+pub const DEFAULT_PREFILL_OVERLAP_MIN_TOKENS: usize = 2048;
 
 fn default_prefill_overlap_min_tokens() -> usize {
     DEFAULT_PREFILL_OVERLAP_MIN_TOKENS

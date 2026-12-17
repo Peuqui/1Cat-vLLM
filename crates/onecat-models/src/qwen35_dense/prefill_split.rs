@@ -13,7 +13,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session};
 
 use crate::blocks::LayerCancelPacer;
-use crate::prefill_split::{SplitPlan, SplitSync, partner_capacity, plan_split};
+use crate::prefill_split::{PrefillPartner, SplitPlan, SplitSync, partner_capacity, plan_split};
 use crate::{PrefillLaneRunner, StepInput};
 
 use super::Qwen35DenseRank;
@@ -34,12 +34,13 @@ pub(super) struct PrefillSplit {
 impl PrefillSplit {
     pub(super) fn new(
         sess: &Session,
+        partner_ctx: PrefillPartner,
         shared: Arc<Qwen35Shared>,
         max_step_tokens: usize,
         min_tokens: usize,
         stream: OnecatStream,
     ) -> Result<Self> {
-        let sync = SplitSync::new(sess, shared.layers.len())?;
+        let sync = SplitSync::new(partner_ctx, shared.layers.len())?;
         let partner = Qwen35PrefillLaneRunner::new(
             shared,
             sync.sess_b(),
@@ -54,6 +55,21 @@ impl PrefillSplit {
             pending: None,
             sync,
         })
+    }
+}
+
+impl PrefillSplit {
+    /// Frees everything created from the partner session and returns session and communicator.
+    pub(super) fn into_partner(self) -> PrefillPartner {
+        let Self {
+            partner,
+            d_a_seq_lens,
+            d_a_q_start,
+            sync,
+            ..
+        } = self;
+        drop((partner, d_a_seq_lens, d_a_q_start));
+        sync.into_partner()
     }
 }
 
@@ -138,7 +154,7 @@ impl Qwen35DenseRank {
         )?;
         let ctx_b = view_b.begin_layer_pass(
             split.sync.sess_b(),
-            comm,
+            split.sync.comm_b(),
             1,
             pend.tokens_b as i32,
             pend.tokens_b as i32,

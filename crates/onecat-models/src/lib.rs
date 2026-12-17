@@ -9,6 +9,7 @@ pub mod inkling2;
 mod linear_weight;
 pub mod llama_qwen;
 mod prefill_split;
+pub use prefill_split::PrefillPartner;
 pub mod qwen35_dense;
 pub mod qwen4_moe;
 
@@ -622,6 +623,13 @@ pub trait ModelRunner: Send {
         Ok(())
     }
 
+    /// Hands back the session and communicator of the prefill micro-batch partner (half B) after
+    /// freeing everything created from them, so the engine can pass them to the next runner after
+    /// sleep/wake. `None` when this runner does not use a partner.
+    fn release_prefill_partner(&mut self) -> Option<PrefillPartner> {
+        None
+    }
+
     /// Creates a concurrent Same-GPU Mini-PD `PrefillLaneRunner` sharing this rank's read-only
     /// weights and disjoint-slot KV/GDN arenas while allocating private scratch sized for
     /// `max_chunk_tokens` (`<= plan.prefill_lane.chunk_full`).
@@ -663,6 +671,19 @@ pub fn start_rank_sidecar_prefetch(model_cfg: &ModelConfig, pack_dir: &Path, ran
     }
 }
 
+/// Whether the family's rank runner can run the prefill micro-batch overlap, i.e. needs a
+/// `PrefillPartner` (session and communicator of half B) from the engine.
+pub fn uses_prefill_partner(model_cfg: &ModelConfig) -> bool {
+    match model_cfg.family {
+        ModelFamily::Qwen4Moe => true,
+        ModelFamily::Qwen35Dense => model_cfg.num_gdn_layers() > 0,
+        ModelFamily::Inkling2
+        | ModelFamily::DeepseekV41
+        | ModelFamily::Gemma4
+        | ModelFamily::Glm5Next => false,
+    }
+}
+
 /// Instantiates the right rank model runner for the resolved `SM70ExecutionPlan`.
 pub fn build_model_runner(
     sess: &Session,
@@ -670,6 +691,7 @@ pub fn build_model_runner(
     model_cfg: &ModelConfig,
     plan: &SM70ExecutionPlan,
     rank: usize,
+    partner: Option<PrefillPartner>,
 ) -> Result<Box<dyn ModelRunner>> {
     match model_cfg.family {
         ModelFamily::Qwen35Dense => {
@@ -677,7 +699,7 @@ pub fn build_model_runner(
                 let runner = LlamaQwenRank::new(sess, arena, model_cfg, plan, rank)?;
                 Ok(Box::new(runner))
             } else {
-                let runner = Qwen35DenseRank::new(sess, arena, model_cfg, plan, rank)?;
+                let runner = Qwen35DenseRank::new(sess, arena, model_cfg, plan, rank, partner)?;
                 Ok(Box::new(runner))
             }
         }
@@ -686,7 +708,7 @@ pub fn build_model_runner(
             Ok(Box::new(runner))
         }
         ModelFamily::Qwen4Moe => {
-            let runner = Qwen4MoeRank::new(sess, arena, model_cfg, plan, rank)?;
+            let runner = Qwen4MoeRank::new(sess, arena, model_cfg, plan, rank, partner)?;
             Ok(Box::new(runner))
         }
         ModelFamily::DeepseekV41 => {
