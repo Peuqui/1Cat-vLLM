@@ -16,7 +16,9 @@
 //   - 4-deep rolling-load TopK reduction (specialized K=8 & K=10 + generic K<=32)
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero getenv(). lmem == 0.
 
+#include "../common/device_caps.hpp"
 #include "skinny_moe_nvfp4_common.cuh"
+#include "skinny_moe_nvfp4_prefill_sm75.h"
 
 #include <array>
 #include <atomic>
@@ -30,6 +32,7 @@ using onecat::sm70::nvfp4_moe_detail::apply_swiglu_limit;
 using onecat::sm70::nvfp4_moe_detail::fp8_e4m3_to_half2_pow7_dup;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_load_expert_scale;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_load_gscale;
+using onecat::sm70::nvfp4_moe_detail::nvfp4_pf_act_pair;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_shared_gate;
 using onecat::sm70::skinny_moe_detail::align256;
 using onecat::sm70::wload::dequant_nvfp4_qpn2_x8;
@@ -150,7 +153,8 @@ __device__ __forceinline__ void nvfp4_pf_mma_k32_bands(
 }
 
 // ============================================================================
-// 1. Parallel Histogram, 256-Thread Warp-Scan Schedule & Scatter (BM=96)
+// 1. Parallel Histogram, 256-Thread Warp-Scan Schedule & Scatter
+//    (tile rows: 96 for the Volta kernels, kPrefillTileRows for Turing)
 // ============================================================================
 
 __global__ __launch_bounds__(256) void nvfp4_pf_hist_kernel(
@@ -187,7 +191,7 @@ __global__ __launch_bounds__(256) void nvfp4_pf_scan_schedule_kernel(
     const int32_t* __restrict__ counts, int32_t* __restrict__ offsets,
     int32_t* __restrict__ cursors, int32_t* __restrict__ tile_exp,
     int32_t* __restrict__ tile_start, int32_t* __restrict__ tile_count,
-    int32_t* __restrict__ num_tiles, int E) {
+    int32_t* __restrict__ num_tiles, int E, int tile_rows) {
   __shared__ int s_wc[8];
   __shared__ int s_wt[8];
   const int tx = static_cast<int>(threadIdx.x);
@@ -199,7 +203,7 @@ __global__ __launch_bounds__(256) void nvfp4_pf_scan_schedule_kernel(
   for (int base = 0; base < E; base += 256) {
     const int e = base + tx;
     const int c = (e < E) ? counts[e] : 0;
-    const int nt = (c + kNvfp4PfTileM - 1) / kNvfp4PfTileM;
+    const int nt = (c + tile_rows - 1) / tile_rows;
 
     int vc = c;
     int vt = nt;
@@ -247,9 +251,9 @@ __global__ __launch_bounds__(256) void nvfp4_pf_scan_schedule_kernel(
       cursors[e] = off_e;
       for (int i = 0; i < nt; ++i) {
         tile_exp[toff_e + i] = e;
-        tile_start[toff_e + i] = off_e + i * kNvfp4PfTileM;
-        const int rem = c - i * kNvfp4PfTileM;
-        tile_count[toff_e + i] = (rem < kNvfp4PfTileM) ? rem : kNvfp4PfTileM;
+        tile_start[toff_e + i] = off_e + i * tile_rows;
+        const int rem = c - i * tile_rows;
+        tile_count[toff_e + i] = (rem < tile_rows) ? rem : tile_rows;
       }
     }
     run_off += s_wc[7];
@@ -283,32 +287,6 @@ __global__ __launch_bounds__(256) void nvfp4_pf_scatter_kernel(
 // ============================================================================
 // 2. Double-Buffered SMEM HMMA884 W13 + SwiGLU/GeGLU (BM=96, BN=64x2, BK=32)
 // ============================================================================
-
-template <bool IsGeglu>
-__device__ __forceinline__ half2 nvfp4_pf_act_pair(float g0, float g1, float u0,
-                                                   float u1, float ep_sc,
-                                                   float swiglu_limit) {
-  g0 *= ep_sc;
-  g1 *= ep_sc;
-  u0 *= ep_sc;
-  u1 *= ep_sc;
-  apply_swiglu_limit(g0, u0, swiglu_limit);
-  apply_swiglu_limit(g1, u1, swiglu_limit);
-  if constexpr (IsGeglu) {
-    constexpr float kSqrt2OverPi = 0.7978845608028654f;
-    constexpr float kCoeff = 0.044715f;
-    const float y0 =
-        0.5f * g0 * (1.0f + tanhf(kSqrt2OverPi * (g0 + kCoeff * g0 * g0 * g0))) *
-        u0;
-    const float y1 =
-        0.5f * g1 * (1.0f + tanhf(kSqrt2OverPi * (g1 + kCoeff * g1 * g1 * g1))) *
-        u1;
-    return __floats2half2_rn(y0, y1);
-  } else {
-    return __floats2half2_rn(__fdividef(g0, 1.0f + __expf(-g0)) * u0,
-                             __fdividef(g1, 1.0f + __expf(-g1)) * u1);
-  }
-}
 
 #include "skinny_moe_nvfp4_prefill_w13.cuh"
 
@@ -1324,6 +1302,38 @@ static void launch_w13_k(int32_t max_tiles, dim3 gw13, cudaStream_t cs,
       d->intermediate_size, d->hidden_size, d->swiglu_limit);
 }
 
+static OnecatStatus launch_w13_volta(
+    const OnecatMoeNvfp4GroupedDesc* d, int32_t max_tiles, half* inter_sorted,
+    const int32_t* sorted_tok, const int32_t* tile_exp,
+    const int32_t* tile_start, const int32_t* tile_count,
+    const int32_t* num_tiles_p, cudaStream_t cs) {
+  const int32_t w13_ny = ((d->intermediate_size >> 5) + 1) >> 1;
+  const dim3 gw13(static_cast<unsigned>(max_tiles) *
+                  static_cast<unsigned>(w13_ny));
+  const bool is_geglu = (d->activation == ONECAT_MOE_ACT_GEGLU);
+  if (d->vec4_interleaved) {
+    if (is_geglu) {
+      launch_w13_k<true, true>(max_tiles, gw13, cs, d, inter_sorted, sorted_tok,
+                               tile_exp, tile_start, tile_count, num_tiles_p);
+    } else {
+      launch_w13_k<true, false>(max_tiles, gw13, cs, d, inter_sorted,
+                                sorted_tok, tile_exp, tile_start, tile_count,
+                                num_tiles_p);
+    }
+  } else {
+    if (is_geglu) {
+      launch_w13_k<false, true>(max_tiles, gw13, cs, d, inter_sorted,
+                                sorted_tok, tile_exp, tile_start, tile_count,
+                                num_tiles_p);
+    } else {
+      launch_w13_k<false, false>(max_tiles, gw13, cs, d, inter_sorted,
+                                 sorted_tok, tile_exp, tile_start, tile_count,
+                                 num_tiles_p);
+    }
+  }
+  return check_kernel_launch("nvfp4_pf_w13_smem_kernel");
+}
+
 template <bool Vec4>
 static OnecatStatus launch_w2_slice(
     const OnecatMoeNvfp4GroupedDesc* d, int32_t max_tiles, int32_t s0,
@@ -1368,7 +1378,11 @@ OnecatStatus launch_moe_nvfp4_prefill(const OnecatMoeNvfp4GroupedDesc* d,
   const int32_t H = d->hidden_size;
   const int32_t I = d->intermediate_size;
   const int32_t S = M * tk;
-  const int32_t max_tiles = ceil_div(S, kNvfp4PfTileM) + E;
+  const bool turing = onecat::sm70::kernel_arch(onecat::sm70::device_caps(
+                          dev_id)) == onecat::sm70::KernelArch::kSm75;
+  const int32_t tile_rows =
+      turing ? onecat::sm75::kPrefillTileRows : kNvfp4PfTileM;
+  const int32_t max_tiles = ceil_div(S, tile_rows) + E;
   const int32_t n_slices = ceil_div(H, 128);
 
   const size_t cnt_b = align256(static_cast<size_t>(E) * sizeof(int32_t));
@@ -1433,35 +1447,19 @@ OnecatStatus launch_moe_nvfp4_prefill(const OnecatMoeNvfp4GroupedDesc* d,
                                                      E);
   nvfp4_pf_scan_schedule_kernel<<<1, 256, 0, cs>>>(
       counts, offsets, cursors, tile_exp, tile_start, tile_count, num_tiles_p,
-      E);
+      E, tile_rows);
   nvfp4_pf_scatter_kernel<<<hblk, 256, 0, cs>>>(
       d->expert_ids, cursors, sorted_tok, inv_perm, S, E, tk);
 
-  const int32_t w13_ny = ((I >> 5) + 1) >> 1;
-  const dim3 gw13(static_cast<unsigned>(max_tiles) *
-                  static_cast<unsigned>(w13_ny));
-  const bool is_geglu = (d->activation == ONECAT_MOE_ACT_GEGLU);
-  if (d->vec4_interleaved) {
-    if (is_geglu) {
-      launch_w13_k<true, true>(max_tiles, gw13, cs, d, inter_sorted, sorted_tok,
-                               tile_exp, tile_start, tile_count, num_tiles_p);
-    } else {
-      launch_w13_k<true, false>(max_tiles, gw13, cs, d, inter_sorted,
-                                sorted_tok, tile_exp, tile_start, tile_count,
-                                num_tiles_p);
-    }
+  const onecat::sm75::MoeTileSchedule plan{tile_exp, tile_start, tile_count,
+                                           num_tiles_p, max_tiles};
+  if (turing) {
+    st = onecat::sm75::moe_nvfp4_prefill_w13_act(*d, inter_sorted, sorted_tok,
+                                                 plan, cs);
   } else {
-    if (is_geglu) {
-      launch_w13_k<false, true>(max_tiles, gw13, cs, d, inter_sorted,
-                                sorted_tok, tile_exp, tile_start, tile_count,
-                                num_tiles_p);
-    } else {
-      launch_w13_k<false, false>(max_tiles, gw13, cs, d, inter_sorted,
-                                 sorted_tok, tile_exp, tile_start, tile_count,
-                                 num_tiles_p);
-    }
+    st = launch_w13_volta(d, max_tiles, inter_sorted, sorted_tok, tile_exp,
+                          tile_start, tile_count, num_tiles_p, cs);
   }
-  st = check_kernel_launch("nvfp4_pf_w13_smem_kernel");
   if (st != ONECAT_OK) return st;
 
   const int rctas = std::min(M, 32768);
@@ -1469,7 +1467,10 @@ OnecatStatus launch_moe_nvfp4_prefill(const OnecatMoeNvfp4GroupedDesc* d,
     const int32_t cur_slices = std::min(strip_slices, n_slices - s0);
     const int32_t col_offset = s0 * 128;
     const int32_t strip_cols = std::min(cur_slices * 128, H - col_offset);
-    st = d->vec4_interleaved
+    st = turing
+             ? onecat::sm75::moe_nvfp4_prefill_w2(*d, inter_sorted, y_slots,
+                                                  plan, s0, strip_cols, cs)
+         : d->vec4_interleaved
              ? launch_w2_slice<true>(d, max_tiles, s0, cur_slices, strip_cols,
                                      inter_sorted, y_slots, tile_exp,
                                      tile_start, tile_count, num_tiles_p, cs)

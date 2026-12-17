@@ -987,7 +987,7 @@ OnecatStatus onecat_moe_skinny_fp8_prefill(
 
   const bool turing = onecat::sm70::kernel_arch(onecat::sm70::device_caps(dev_id)) ==
                       onecat::sm70::KernelArch::kSm75;
-  const onecat::sm75::MoeFp8TileSchedule plan{ws_tile_exp, ws_tile_start,
+  const onecat::sm75::MoeTileSchedule plan{ws_tile_exp, ws_tile_start,
                                               ws_tile_count, ws_num_tiles,
                                               max_tiles};
   if (turing) {
