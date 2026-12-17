@@ -506,8 +506,19 @@ impl SM70ExecutionPlan {
         let prefill_lane = budget.prefill_lane;
         let pp_stages = budget.pp_stages;
         if vram.num_kv_blocks < 16 {
+            // With pipeline stages the budget is the bottleneck stage's, not the whole model's.
+            let scope = pp_stages
+                .as_ref()
+                .and_then(|plan| plan.stages.get(plan.bottleneck_stage))
+                .map(|stage| {
+                    format!(
+                        " on pipeline stage {} (GPU {})",
+                        stage.stage, stage.device_id
+                    )
+                })
+                .unwrap_or_default();
             bail!(
-                "insufficient VRAM for KV cache: only {} blocks ({} tokens) available after {:.2} GiB weights",
+                "insufficient VRAM for KV cache{scope}: only {} blocks ({} tokens) available after {:.2} GiB weights",
                 vram.num_kv_blocks,
                 vram.kv_capacity_tokens,
                 vram.estimated_weights_bytes as f64 / (1024.0 * 1024.0 * 1024.0)

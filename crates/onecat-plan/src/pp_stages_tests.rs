@@ -700,3 +700,22 @@ fn pp_stage_reserve_carries_the_scratch_sum_into_the_post_load_recount() {
         );
     }
 }
+
+#[test]
+fn a_plan_without_room_for_kv_names_its_bottleneck_stage() {
+    // The budget of a pipeline plan is its bottleneck stage's; the error has to say which one,
+    // or its weight figure reads like the whole model's.
+    let cards = mini_cards();
+    let model = glm_config().unwrap();
+    let config = EngineConfig {
+        gpu_memory_util: 0.85,
+        ..mini_stage_config(&cards, 0)
+    };
+    let err = SM70ExecutionPlan::resolve(&config, &cards, &model)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("insufficient VRAM for KV cache on pipeline stage"),
+        "{err}"
+    );
+}
