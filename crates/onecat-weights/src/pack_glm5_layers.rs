@@ -135,7 +135,11 @@ fn kda_entries(store: &RawSafetensorsStore, lp: &str) -> Result<Vec<PreparedRepE
     Ok(out)
 }
 
-fn mla_entries(store: &RawSafetensorsStore, lp: &str) -> Result<Vec<PreparedRepEntry>> {
+fn mla_entries(
+    store: &RawSafetensorsStore,
+    spec: &Glm5Spec,
+    lp: &str,
+) -> Result<Vec<PreparedRepEntry>> {
     let mut out = Vec::with_capacity(24);
     for proj in ["q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "o_proj"] {
         out.extend(fp8(store, lp, &format!("self_attn.{proj}"))?);
@@ -143,7 +147,6 @@ fn mla_entries(store: &RawSafetensorsStore, lp: &str) -> Result<Vec<PreparedRepE
     for name in [
         "q_a_layernorm.weight",
         "kv_a_layernorm.weight",
-        "kv_b_proj.weight",
         "indexer.index_kpool_compress_ape",
         "indexer.index_kpool_compress_gate",
         "indexer.k_norm.weight",
@@ -154,7 +157,59 @@ fn mla_entries(store: &RawSafetensorsStore, lp: &str) -> Result<Vec<PreparedRepE
     ] {
         out.push(fp16(store, lp, &format!("self_attn.{name}"))?);
     }
+    out.extend(split_kv_b(
+        fp16(store, lp, "self_attn.kv_b_proj.weight")?,
+        spec,
+    )?);
     Ok(out)
+}
+
+/// Splits `kv_b_proj` (`[heads * (nope + v), latent]`, per head the `nope` rows then the `v` rows)
+/// into the two per-head matrices of absorbed latent attention: `kv_b_proj_uk` `[heads, nope,
+/// latent]` (the `nope` rows as they are, `q_latent = q_nope @ uk[h]`) and `kv_b_proj_uv`
+/// `[heads, latent, v]` (the `v` rows transposed, `out = o_latent @ uv[h]`).
+fn split_kv_b(kv_b: PreparedRepEntry, spec: &Glm5Spec) -> Result<[PreparedRepEntry; 2]> {
+    const ELEM: usize = 2;
+    let (heads, nope, v) = (spec.num_heads, spec.qk_nope_head_dim, spec.v_head_dim);
+    let latent = match kv_b.shape[..] {
+        [rows, latent] if rows as usize == heads * (nope + v) => latent as usize,
+        _ => bail!(
+            "'{}': shape {:?} does not match {heads} heads of {nope} + {v} rows",
+            kv_b.name,
+            kv_b.shape
+        ),
+    };
+    let head_rows = nope + v;
+    let (mut uk, mut uv) = (
+        Vec::with_capacity(heads * nope * latent * ELEM),
+        vec![0u8; heads * latent * v * ELEM],
+    );
+    for h in 0..heads {
+        let block = &kv_b.bytes[h * head_rows * latent * ELEM..][..head_rows * latent * ELEM];
+        let (nope_rows, v_rows) = block.split_at(nope * latent * ELEM);
+        uk.extend_from_slice(nope_rows);
+        let uv_head = &mut uv[h * latent * v * ELEM..][..latent * v * ELEM];
+        for row in 0..v {
+            for col in 0..latent {
+                let src = (row * latent + col) * ELEM;
+                let dst = (col * v + row) * ELEM;
+                uv_head[dst..dst + ELEM].copy_from_slice(&v_rows[src..src + ELEM]);
+            }
+        }
+    }
+    let part = |suffix: &str, bytes: Vec<u8>, shape: [usize; 3]| PreparedRepEntry {
+        name: kv_b
+            .name
+            .replace("kv_b_proj", &format!("kv_b_proj_{suffix}")),
+        bytes,
+        dtype: kv_b.dtype,
+        layout: kv_b.layout,
+        shape: shape.map(|d| d as i64).to_vec(),
+    };
+    Ok([
+        part("uk", uk, [heads, nope, latent]),
+        part("uv", uv, [heads, latent, v]),
+    ])
 }
 
 /// Stacks entries row-wise (`[part0 | part1 | …]` along dim 0) under `name`. All parts must share
@@ -263,8 +318,73 @@ pub(crate) fn prepare_glm5_layer_entries(
     }
     out.extend(match spec.attention_kinds[l] {
         Glm5AttentionKind::Kda => kda_entries(store, &lp)?,
-        Glm5AttentionKind::SparseMla => mla_entries(store, &lp)?,
+        Glm5AttentionKind::SparseMla => mla_entries(store, spec, &lp)?,
     });
     out.extend(mlp_entries(store, &lp, spec.mlp_kinds[l])?);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(heads: usize, nope: usize, v: usize) -> Glm5Spec {
+        Glm5Spec {
+            arch: String::new(),
+            prefix: String::new(),
+            num_layers: 0,
+            hidden_size: 0,
+            num_experts: 0,
+            moe_inter: 0,
+            num_heads: heads,
+            qk_nope_head_dim: nope,
+            v_head_dim: v,
+            attention_kinds: Vec::new(),
+            mlp_kinds: Vec::new(),
+        }
+    }
+
+    /// Element `(row, col)` of the source is `row * 1000 + col`, so every place is distinct.
+    #[test]
+    fn kv_b_split_keeps_the_nope_rows_and_transposes_the_value_rows() -> Result<()> {
+        let (heads, nope, v, latent) = (3, 2, 4, 5);
+        let rows = heads * (nope + v);
+        let bytes: Vec<u8> = (0..rows)
+            .flat_map(|r| (0..latent).map(move |c| (r * 1000 + c) as u16))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let kv_b = PreparedRepEntry {
+            name: "layers.3.self_attn.kv_b_proj.weight".to_string(),
+            bytes,
+            dtype: "fp16",
+            layout: "row_major",
+            shape: vec![rows as i64, latent as i64],
+        };
+        let [uk, uv] = split_kv_b(kv_b, &spec(heads, nope, v))?;
+        assert_eq!(uk.name, "layers.3.self_attn.kv_b_proj_uk.weight");
+        assert_eq!(uv.name, "layers.3.self_attn.kv_b_proj_uv.weight");
+        assert_eq!(uk.shape, [heads as i64, nope as i64, latent as i64]);
+        assert_eq!(uv.shape, [heads as i64, latent as i64, v as i64]);
+        let value = |entry: &PreparedRepEntry, index: usize| {
+            u16::from_le_bytes([entry.bytes[index * 2], entry.bytes[index * 2 + 1]]) as usize
+        };
+        for h in 0..heads {
+            for r in 0..nope {
+                for c in 0..latent {
+                    let source_row = h * (nope + v) + r;
+                    assert_eq!(
+                        value(&uk, (h * nope + r) * latent + c),
+                        source_row * 1000 + c
+                    );
+                }
+            }
+            for l in 0..latent {
+                for vv in 0..v {
+                    let source_row = h * (nope + v) + nope + vv;
+                    assert_eq!(value(&uv, (h * latent + l) * v + vv), source_row * 1000 + l);
+                }
+            }
+        }
+        Ok(())
+    }
 }

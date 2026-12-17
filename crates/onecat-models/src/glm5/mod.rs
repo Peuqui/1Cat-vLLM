@@ -14,8 +14,11 @@ mod kda_tests;
 mod layer;
 #[cfg(test)]
 mod layer_tests;
+mod mla;
 #[cfg(test)]
 mod mla_attn_tests;
+#[cfg(test)]
+mod mla_tests;
 mod mlp;
 mod moe;
 #[cfg(test)]
@@ -26,6 +29,7 @@ mod test_support;
 pub use hc::{Glm5HcScratch, Glm5HcSpec, Glm5HyperConn};
 pub use kda::{Glm5KdaBatch, Glm5KdaLayer, Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState, reset_slot};
 pub use layer::{Glm5Layer, Glm5LayerScratch, Glm5LayerSpec, Glm5LayerState};
+pub use mla::{Glm5MlaBatch, Glm5MlaCache, Glm5MlaLayer, Glm5MlaScratch, Glm5MlaSpec};
 pub use mlp::{Glm5GatedMlp, Glm5MlpScratch};
 pub use moe::{Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec};
 

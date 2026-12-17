@@ -134,6 +134,16 @@ pub struct ModelConfig {
     /// Floor of the KDA decay gate (`linear_attn_config.gate_lower_bound`; 0.0 for other families).
     #[serde(default)]
     pub kda_gate_lower_bound: f32,
+    /// MLA geometry (`q_lora_rank`, `kv_lora_rank`, `qk_nope_head_dim`, `v_head_dim`; 0 for
+    /// families without MLA).
+    #[serde(default)]
+    pub mla_q_lora_rank: usize,
+    #[serde(default)]
+    pub mla_kv_lora_rank: usize,
+    #[serde(default)]
+    pub mla_qk_nope_head_dim: usize,
+    #[serde(default)]
+    pub mla_v_head_dim: usize,
 
     // MoE parameters
     pub num_experts: usize,
@@ -372,6 +382,10 @@ impl ModelConfig {
         let linear_value_head_dim = get_usize(linear_source, dim_value, 128);
         let linear_conv_kernel_dim = get_usize(linear_source, conv_key, 4);
         let kda_gate_lower_bound = get_f64(linear_source, "gate_lower_bound", 0.0) as f32;
+        let mla_q_lora_rank = get_usize(text, "q_lora_rank", 0);
+        let mla_kv_lora_rank = get_usize(text, "kv_lora_rank", 0);
+        let mla_qk_nope_head_dim = get_usize(text, "qk_nope_head_dim", 0);
+        let mla_v_head_dim = get_usize(text, "v_head_dim", 0);
         let hc_eps = get_f64(text, "hc_eps", 0.0) as f32;
         let hc_sinkhorn_iters = get_usize(text, "hc_sinkhorn_iters", 0);
 
@@ -484,6 +498,10 @@ impl ModelConfig {
             hc_eps,
             hc_sinkhorn_iters,
             kda_gate_lower_bound,
+            mla_q_lora_rank,
+            mla_kv_lora_rank,
+            mla_qk_nope_head_dim,
+            mla_v_head_dim,
             num_experts,
             num_experts_per_tok,
             moe_intermediate_size,

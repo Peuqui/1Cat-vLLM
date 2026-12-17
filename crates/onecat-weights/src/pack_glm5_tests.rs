@@ -63,6 +63,10 @@ fn spec_matches_the_real_config() {
         (spec.num_experts, spec.moe_inter, spec.hidden_size),
         (288, 2048, 4096)
     );
+    assert_eq!(
+        (spec.num_heads, spec.qk_nope_head_dim, spec.v_head_dim),
+        (64, 256, 256)
+    );
 }
 
 /// Stage 0 of `1,1,43`: embedding + layer 0 (KDA + dense MLP, MXFP8 linears).
@@ -161,9 +165,14 @@ fn middle_stage_packs_a_sparse_mla_moe_layer() {
         [32, 128]
     );
     assert_eq!(
-        shape_of(&file, "layers.3.self_attn.kv_b_proj.weight"),
-        [32768, 512]
+        shape_of(&file, "layers.3.self_attn.kv_b_proj_uk.weight"),
+        [64, 256, 512]
     );
+    assert_eq!(
+        shape_of(&file, "layers.3.self_attn.kv_b_proj_uv.weight"),
+        [64, 512, 256]
+    );
+    assert!(!file.has_tensor("layers.3.self_attn.kv_b_proj.weight"));
     assert_eq!(
         shape_of(&file, "layers.3.self_attn.indexer.wq_b.weight"),
         [4096, 1536]
