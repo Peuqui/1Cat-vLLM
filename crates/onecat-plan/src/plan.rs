@@ -10,11 +10,15 @@ use crate::accel::{
     AccelerationProfile, AccelerationRegistry, SpecAccelPolicy, spec_dynamic_active,
 };
 use crate::backend::ArchBackend;
-use crate::config::{EngineConfig, KvCodecKind};
+use crate::config::{EngineConfig, HostMemory, KvCodecKind};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::pp_stages::{PpStagePlan, stage_cards};
 use crate::vram_budget::{format_tight_capacity_warning, resolve_budget_and_concurrency};
+
+/// Name of the token embedding tensor in a `.1cw` pack (every packer writes this name). The plan
+/// names it as the tensor to hold in host RAM, so the loader never hardcodes it.
+pub const EMBED_TOKENS_TENSOR: &str = "embed_tokens.weight";
 
 pub const DEFAULT_GRAPH_BUCKETS: [usize; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
 
@@ -56,6 +60,13 @@ pub struct SM70ExecutionPlan {
     /// Why a requested prefix cache is off (`None` when it is on or was not requested).
     pub prefix_cache_unavailable: Option<String>,
     pub hicache_cpu_gb: f32,
+    /// Resolved: the first pipeline stage's token embedding lives in host RAM (mapped, read over
+    /// UVA), not in VRAM. The VRAM budget and the layer split already exclude it.
+    pub embed_on_host: bool,
+    /// Bytes of that embedding table (`vocab * hidden * 2`), `0` when it stays in VRAM.
+    pub embed_host_bytes: u64,
+    /// Why a requested `--embed-on-host` stays off (`None` when it is on or was not requested).
+    pub embed_on_host_note: Option<String>,
     pub spec_dynamic: bool,
     pub prefill_overlap_min_tokens: usize,
     pub mtp_steps: usize,
@@ -92,6 +103,16 @@ impl SM70ExecutionPlan {
             }
         }
         1
+    }
+
+    /// Tensors the weight loader keeps in host RAM for pipeline stage `pp_stage` (stage 0 without
+    /// pipeline parallelism). Only the first stage holds the embedding.
+    pub fn host_resident_tensors(&self, pp_stage: usize) -> Vec<&'static str> {
+        if self.embed_on_host && pp_stage == 0 {
+            vec![EMBED_TOKENS_TENSOR]
+        } else {
+            Vec::new()
+        }
     }
 
     /// Returns this rank's DCP shard index (`rank % dcp_size`, or `0` when DCP is disabled).
@@ -147,10 +168,12 @@ impl SM70ExecutionPlan {
         if config.mtp_steps > 7 {
             bail!("mtp_steps must be in 0..=7 (got {})", config.mtp_steps);
         }
-        if !(config.hicache_cpu_gb >= 0.0 && config.hicache_cpu_gb.is_finite()) {
+        if !(config.host_memory.hicache_cpu_gb >= 0.0
+            && config.host_memory.hicache_cpu_gb.is_finite())
+        {
             bail!(
                 "hicache_cpu_gb must be finite and >= 0.0 (got {})",
-                config.hicache_cpu_gb
+                config.host_memory.hicache_cpu_gb
             );
         }
 
@@ -347,14 +370,22 @@ impl SM70ExecutionPlan {
         // surface that here and plan with the budget that can actually be used.
         let (hicache_cpu_gb, hicache_note) = model_cfg
             .family
-            .resolve_hicache_cpu_gb(config.hicache_cpu_gb);
+            .resolve_hicache_cpu_gb(config.host_memory.hicache_cpu_gb);
         if let Some(note) = hicache_note {
+            warn!("{note}");
+        }
+        let (embed_on_host, embed_on_host_note) =
+            model_cfg.resolve_embed_on_host(config.host_memory.embed_on_host, config.pp_size)?;
+        if let Some(note) = &embed_on_host_note {
             warn!("{note}");
         }
         // VRAM sizing and the remaining diagnostics must see the effective flags, not the raw ones.
         let effective = EngineConfig {
             kv_codec,
-            hicache_cpu_gb,
+            host_memory: HostMemory {
+                hicache_cpu_gb,
+                embed_on_host,
+            },
             ..config.clone()
         };
         let attn_kernel = match model_cfg.family {
@@ -531,6 +562,13 @@ impl SM70ExecutionPlan {
             enable_prefix_cache: config.enable_prefix_cache && prefix_cache_unavailable.is_none(),
             prefix_cache_unavailable,
             hicache_cpu_gb,
+            embed_on_host,
+            embed_host_bytes: if embed_on_host {
+                model_cfg.embedding_bytes()
+            } else {
+                0
+            },
+            embed_on_host_note,
             spec_dynamic,
             prefill_overlap_min_tokens: config.prefill_overlap_min_tokens,
             mtp_steps,
@@ -566,3 +604,7 @@ mod flag_tests;
 #[cfg(test)]
 #[path = "plan_glm5_tests.rs"]
 mod glm5_tests;
+
+#[cfg(test)]
+#[path = "plan_embed_host_tests.rs"]
+mod embed_host_tests;

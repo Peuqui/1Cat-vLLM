@@ -273,6 +273,14 @@ impl SM70ExecutionPlan {
             .as_ref()
             .map(|stages| format!("{}\n", stages.summary()))
             .unwrap_or_default();
+        let embed_line = match (&self.embed_on_host_note, self.embed_on_host) {
+            (_, true) => format!(
+                "[8c] Embedding  : host RAM (first stage, mapped, gathered over UVA; {:.2} GiB less VRAM)\n",
+                self.embed_host_bytes as f64 / gib
+            ),
+            (Some(reason), false) => format!("[8c] Embedding  : VRAM ({reason})\n"),
+            (None, false) => String::new(),
+        };
         let (kv_gib, tot_gib, use_gib, w_gib, sc_gib, gdn_gib) = (
             v.kv_cache_bytes as f64 / gib,
             v.total_vram_bytes as f64 / gib,
@@ -292,7 +300,7 @@ impl SM70ExecutionPlan {
              [6] MoE        : {} | Comm: {}\n\
              [7] KV Codec   : {} (block={}, pre-load est {} blocks = {} tokens, {kv_gib:.2} GiB)\n\
              [8] VRAM/Rank  : total={tot_gib:.2} GiB usable={use_gib:.2} GiB weights~={w_gib:.2} GiB scratch={sc_gib:.2} GiB gdn={gdn_gib:.2} GiB\n\
-             {pp_stage_lines}[9] Runtime    : max_ctx={} max_conc={} prefill_chunk={} prefix_cache={prefix_cache_str}\n\
+             {pp_stage_lines}{embed_line}[9] Runtime    : max_ctx={} max_conc={} prefill_chunk={} prefix_cache={prefix_cache_str}\n\
              [10] Graphs    : buckets=[{buckets_str}] | Spec: {spec_str} | Sampler: {}\n\
              [11] Mini-PD   : {}\n\
              {}",

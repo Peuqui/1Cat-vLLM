@@ -513,6 +513,12 @@ pub(super) fn rank_worker_init(
             chunk_bytes: 16 * 1024 * 1024,
             repack_qpn2: ctx.config.repack_qpn2_on_load,
             strict_plan: ctx.config.strict_plan,
+            host_resident: ctx
+                .plan
+                .host_resident_tensors(ctx.config.pp_stage)
+                .into_iter()
+                .map(String::from)
+                .collect(),
         };
 
         let arena = WeightArena::load_rank(

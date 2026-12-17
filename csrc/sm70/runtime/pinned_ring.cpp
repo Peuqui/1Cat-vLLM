@@ -86,6 +86,32 @@ OnecatStatus onecat_pinned_ring_create(OnecatSession sess, uint32_t num_slots,
 
 void onecat_pinned_ring_destroy(OnecatPinnedRing ring) { delete ring; }
 
+OnecatStatus onecat_host_mapped_alloc(OnecatSession sess, size_t nbytes,
+                                      void** out_host, void** out_dev) {
+  if (!sess || !out_host || !out_dev || nbytes == 0) {
+    onecat::detail::set_last_error(
+        "onecat_host_mapped_alloc: invalid arg (sess=%p, nbytes=%zu)",
+        static_cast<void*>(sess), nbytes);
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  *out_host = nullptr;
+  *out_dev = nullptr;
+  onecat::detail::ScopedDevice sd(onecat::detail::unwrap_device(sess));
+  ONECAT_CUDA_CHECK(sd.err);
+  void* host = nullptr;
+  ONECAT_CUDA_CHECK(
+      cudaHostAlloc(&host, nbytes, cudaHostAllocMapped | cudaHostAllocPortable));
+  void* dev = nullptr;
+  const cudaError_t err = cudaHostGetDevicePointer(&dev, host, 0);
+  if (err != cudaSuccess) {
+    (void)cudaFreeHost(host);
+    ONECAT_CUDA_CHECK(err);
+  }
+  *out_host = host;
+  *out_dev = dev;
+  return ONECAT_OK;
+}
+
 OnecatStatus onecat_pinned_ring_acquire(OnecatPinnedRing ring,
                                         uint32_t* out_slot_idx,
                                         void** out_host_ptr) {

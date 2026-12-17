@@ -143,8 +143,13 @@ pub(crate) fn glm_stage_budget(
         .sum();
     // No safety factor: the formula lands within 1% of the 164.6 GiB checkpoint (all 45 layers plus
     // embedding and head), and memory not spent on weights is context.
-    let weights =
-        (stage_embed_head_bytes(model_cfg, config.tp_size, share) + layer_bytes).ceil() as u64;
+    let embed_head = stage_embed_head_bytes(
+        model_cfg,
+        config.tp_size,
+        share,
+        config.host_memory.embed_on_host,
+    );
+    let weights = (embed_head + layer_bytes).ceil() as u64;
 
     let mla_layers = kinds
         .iter()
