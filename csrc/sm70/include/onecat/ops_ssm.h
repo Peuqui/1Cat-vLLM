@@ -293,11 +293,15 @@ OnecatStatus onecat_kda_gated_rmsnorm(const void* x_fp32, const void* gate,
 //   k_gate  FP16 [H, T, 128]  k * 2^(G_last - G), G_last = G of the last token of the chunk
 //                             (rows of a_bar / p_mat / the tiles at or beyond the length of a partial
 //                             chunk are not written)
-// onecat_kda_chunk_workspace_bytes() is the single source of this formula; later stages append
-// their sections. Rows of a sequence with a negative slot are not written (as in the recurrent kernel).
+// onecat_kda_chunk_workspace_bytes() is the single source of this formula. Rows of a sequence with a
+// negative slot are not written (as in the recurrent kernel).
 //
-// STATUS: only the prep stages (P1: g_cum/beta/q_norm/k_norm, P2a: a_mat/aqk_mat, P2b: a_bar/p_mat and
-// the tiles) exist. The forward runs them and then returns ONECAT_ERR_UNSUPPORTED; `output` and `ssm_state` stay untouched.
+// The forward runs the prep stages above and the HMMA recurrence over the chunks: `output` receives the
+// same FP32 [num_tokens, num_heads, head_dim] values as onecat_kda_recurrent_forward (rows of a skipped
+// sequence stay untouched), `ssm_state` of every used slot is updated in place. `qkv` and `workspace` must be
+// 16-byte aligned and `qkv_row_stride` a multiple of 8 (V is read as 16-byte vectors). The recurrence needs
+// 61056 bytes of dynamic shared memory per block, below the 64 KiB of Turing; a device that offers less
+// answers ONECAT_ERR_UNSUPPORTED.
 typedef struct OnecatKdaChunkDesc {
   const void* qkv;       // [num_tokens, 3 * num_heads * head_dim] FP16 after the short conv: q | k | v
   const void* g_raw;     // [num_tokens, num_heads * head_dim] FP16 raw gate input

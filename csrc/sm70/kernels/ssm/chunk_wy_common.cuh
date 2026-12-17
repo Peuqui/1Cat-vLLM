@@ -121,6 +121,19 @@ struct GdnMma8x32 {
     v7 *= s;
   }
 
+  // Per-row scale of the accumulator in the state layout of the recurrence kernels: v0,v1,v4,v5 sit
+  // in one K row, v2,v3,v6,v7 in another (the KDA channel gate decays the K rows of the state).
+  __device__ __forceinline__ void scale_rows(float s_lo, float s_hi) {
+    v0 *= s_lo;
+    v1 *= s_lo;
+    v4 *= s_lo;
+    v5 *= s_lo;
+    v2 *= s_hi;
+    v3 *= s_hi;
+    v6 *= s_hi;
+    v7 *= s_hi;
+  }
+
   __device__ __forceinline__ float max_abs() const {
     const float a01 = fmaxf(fabsf(v0), fabsf(v1));
     const float a23 = fmaxf(fabsf(v2), fabsf(v3));

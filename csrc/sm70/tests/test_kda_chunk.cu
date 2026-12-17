@@ -14,11 +14,12 @@
 // 3b. Prep stage P2b (A_bar, P, K~, Q~, Kg in FP16) against the FP64 intermediates of kda_chunk_ref.h for the
 //    same cases.
 // 4. Launcher contract: a gate floor below -5.4 and a short workspace are rejected.
-// 5. PENDING: the chunk kernel does not produce `output` / `ssm_state` yet; the forward must say
-//    ONECAT_ERR_UNSUPPORTED. This test fails the day it stops saying so, which forces the
-//    oracle comparison of steps 7/8 to be added here.
+// 5. Chunk forward end to end: output and final state of every used slot against the recurrent CPU FP64
+//    model AND against the GPU recurrent kernel (the oracle), for M1..M6 (M3 with a skipped slot, M4
+//    continuation with state, M5 random state, M6 gate extremes). Slots no sequence uses stay bit-identical,
+//    the output rows of a skipped sequence stay untouched.
 //
-// `--bench` adds the micro-benchmark of the recurrent kernel and of the chunk forward (1 sequence, 64 heads).
+// `--bench` adds the micro-benchmark of the recurrent kernel against the chunk forward (1 sequence, 64 heads).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups.
 
 #include <cuda_fp16.h>
@@ -31,6 +32,7 @@
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -806,9 +808,7 @@ void run_p1_case(OnecatStream st, const char* label, const Inputs& in, const Gpu
         onecat_kda_chunk_workspace_bytes(call.tokens, kHeads), L.total);
   if (onecat_kda_chunk_workspace_bytes(call.tokens, kHeads) != L.total) return;  // the section offsets below would be wrong
   const OnecatStatus status = onecat_kda_chunk_prefill_forward(&call.d, st);
-  // PENDING: output/state stages are not implemented; see the header comment of this file.
-  CHECK(status == ONECAT_ERR_UNSUPPORTED, "%s: forward returned %d, expected UNSUPPORTED (%s)", label,
-        static_cast<int>(status), onecat_last_error());
+  CHECK(status == ONECAT_OK, "%s: forward returned %d (%s)", label, static_cast<int>(status), onecat_last_error());
   CHECK(onecat_stream_sync(st) == ONECAT_OK, "%s: sync", label);
 
   const auto ws = call.ws.get();
@@ -884,19 +884,12 @@ void run_p1_case(OnecatStream st, const char* label, const Inputs& in, const Gpu
   check_intra(label, ws, L, b, call.tokens);
   check_p2b(label, ws, L, b, call.tokens);
 
-  // Output and state belong to later stages: they must not have been touched.
-  const auto out = call.out.get();
-  const auto st_host = call.state.get();
-  const bool clean = std::all_of(out.begin(), out.end(), [](float v) { return v == 0.0f; }) &&
-                     std::all_of(st_host.begin(), st_host.end(), [](float v) { return v == 0.0f; });
-  CHECK(clean, "%s: output/state were written by the prep-only forward", label);
   std::printf("  %-26s tokens=%4d g_cum max_rel=%.2e beta max_rel=%.2e q/k max_err/halfulp=%.2f skipped_tokens=%zu (rows=%zu)\n",
               label, call.tokens, g_rel_max, beta_rel_max, qk_ratio_max, skipped_tokens, checked);
 }
 
 void test_p1(OnecatStream st) {
-  std::printf("[P1, P2a, P2b] g_cum / beta / normalised q,k, A / Aqk and A_bar / P / tiles vs CPU FP64 (chunk forward currently ends UNSUPPORTED)\n");
-  std::printf("  PENDING: chunk output and state stages (plan steps 7-8) are not implemented\n");
+  std::printf("[P1, P2a, P2b] g_cum / beta / normalised q,k, A / Aqk and A_bar / P / tiles vs CPU FP64\n");
   const Inputs in = make_inputs(1024, 7);
   const GpuInputs g(in);
   run_p1_case(st, "M1 1x1024", in, g, 0, Batch{{1024}, {0}});
@@ -930,6 +923,185 @@ void test_p1(OnecatStream st) {
   }
 }
 
+// ---- 2b. chunk forward end to end ----
+// Limits calibrated on the measured errors (V100 and RTX 8000, printed below). Every operand of the HMMA
+// recurrence is FP16 (q/k of P1, A_bar, P, the three tiles, vd, the state copy), and the FP64 emulation
+// of that rounding (see the report of this change) puts the error of ordinary inputs at 3e-4..6e-4
+// relative RMS; the limit is 2e-3, about 3.5x above the worst ordinary case.
+// Near-parallel keys (M6e..g: keys equal up to 1e-3, beta ~ 1, hardly any decay) are ill-conditioned: the
+// delta rule then works on the DIFFERENCES of keys, which are as small as the FP16 rounding of q/k that
+// stage P1 stores (as V1 does). Rounding q and k alone, with everything else in FP64, already gives
+// 3.0e-3 / 1.5e-3 for M6e / M6f; their limit 5e-3 sits 1.5x above the measured 3.4e-3. The rounding of the
+// state copy (8-column scale versus per-row scale) is not the cause, see the report.
+constexpr double kOutRmsMax = 2e-3, kOutCosMin = 0.99999;
+constexpr double kNearParallelRmsMax = 5e-3, kNearParallelCosMin = 0.99998;
+
+struct CallSpec {
+  int first;
+  Batch batch;
+};
+
+struct OutputCase {
+  std::string label;
+  Inputs in;
+  std::vector<CallSpec> calls;
+  int slot_count;
+  float state_sigma;  // 0: zero initial state, else N(0, sigma) per element (M5)
+  double rms_max = kOutRmsMax;  // output and state limit
+  double cos_min = kOutCosMin;
+};
+
+std::vector<double> to_double(const std::vector<float>& v) { return std::vector<double>(v.begin(), v.end()); }
+
+void run_output_case(OnecatStream st, const OutputCase& c) {
+  std::printf("  %s\n", c.label.c_str());
+  const GpuInputs g(c.in);
+  const size_t slot_elems = state_elems_per_slot();
+  std::vector<float> init(slot_elems * c.slot_count, 0.0f);
+  if (c.state_sigma > 0.0f) {
+    std::mt19937 rng(1234);
+    std::normal_distribution<float> n(0.0f, c.state_sigma);
+    for (auto& v : init) v = n(rng);
+  }
+  Dev<float> state_chunk(init), state_rec(init);
+  Dev<float> out_chunk(static_cast<size_t>(c.in.tokens) * kInner), out_rec(out_chunk.n);
+  CUDA_OK(cudaMemset(out_chunk.p, 0, out_chunk.n * sizeof(float)));
+  CUDA_OK(cudaMemset(out_rec.p, 0, out_rec.n * sizeof(float)));
+
+  std::vector<std::vector<double>> ref_state(c.slot_count);
+  for (int s = 0; s < c.slot_count; ++s) {
+    ref_state[s].assign(init.begin() + s * slot_elems, init.begin() + (s + 1) * slot_elems);
+  }
+  std::vector<double> ref_out(out_chunk.n, 0.0);
+  std::vector<bool> touched(c.slot_count, false);
+  std::vector<bool> skipped_row(c.in.tokens, false);
+
+  for (const CallSpec& call : c.calls) {
+    const int tokens = std::accumulate(call.batch.lens.begin(), call.batch.lens.end(), 0);
+    const Dev<int32_t> slots(call.batch.slots), qsl(query_start(call.batch));
+    const Dev<uint8_t> ws(onecat_kda_chunk_workspace_bytes(tokens, kHeads));
+    settle();
+    OnecatKdaChunkDesc d{};
+    bind_inputs(d, g, call.first);
+    d.ssm_state = state_chunk.p;
+    d.state_slots = slots.p;
+    d.query_start_loc = qsl.p;
+    d.output = out_chunk.p + static_cast<size_t>(call.first) * kInner;
+    d.workspace = ws.p;
+    d.workspace_bytes = ws.n;
+    d.num_seqs = static_cast<int32_t>(call.batch.lens.size());
+    d.num_tokens = tokens;
+    CHECK(onecat_kda_chunk_prefill_forward(&d, st) == ONECAT_OK, "%s: chunk forward: %s", c.label.c_str(),
+          onecat_last_error());
+    auto r = recurrent_desc(g, call.first, call.batch, tokens, state_rec.p, slots.p, qsl.p,
+                            out_rec.p + static_cast<size_t>(call.first) * kInner);
+    CHECK(onecat_kda_recurrent_forward(&r, st) == ONECAT_OK, "%s: recurrent forward: %s", c.label.c_str(),
+          onecat_last_error());
+    CHECK(onecat_stream_sync(st) == ONECAT_OK, "%s: sync", c.label.c_str());
+    int offset = 0;
+    for (size_t sq = 0; sq < call.batch.lens.size(); ++sq) {
+      const int len = call.batch.lens[sq], slot = call.batch.slots[sq];
+      if (slot >= 0) {
+        touched[slot] = true;
+        cpu_recurrent(c.in, call.first + offset, call.first + offset + len, ref_state[slot], ref_out);
+      } else {
+        for (int i = 0; i < len; ++i) skipped_row[call.first + offset + i] = true;
+      }
+      offset += len;
+    }
+  }
+
+  const auto got_out = out_chunk.get(), rec_out = out_rec.get();
+  const auto got_state = state_chunk.get(), rec_state = state_rec.get();
+  const auto rec_out_d = to_double(rec_out);
+  const auto rec_state_d = to_double(rec_state);
+  report("output  chunk vs CPU", compare(got_out, ref_out, 0, got_out.size()));
+  report("output  chunk vs GPU rec", compare(got_out, rec_out_d, 0, got_out.size()));
+  report("output  GPU rec vs CPU", compare(rec_out, ref_out, 0, rec_out.size()));
+  const Errors out_cpu = compare(got_out, ref_out, 0, got_out.size());
+  const Errors out_rec_err = compare(got_out, rec_out_d, 0, got_out.size());
+  CHECK(std::isfinite(out_cpu.rel_rms) && out_cpu.rel_rms <= c.rms_max && out_cpu.cosine >= c.cos_min,
+        "%s: output vs CPU rel_rms %.3e cosine %.9f", c.label.c_str(), out_cpu.rel_rms, out_cpu.cosine);
+  CHECK(std::isfinite(out_rec_err.rel_rms) && out_rec_err.rel_rms <= c.rms_max && out_rec_err.cosine >= c.cos_min,
+        "%s: output vs recurrent rel_rms %.3e cosine %.9f", c.label.c_str(), out_rec_err.rel_rms, out_rec_err.cosine);
+
+  for (int sl = 0; sl < c.slot_count; ++sl) {
+    const size_t lo = sl * slot_elems, hi = lo + slot_elems;
+    if (!touched[sl]) {
+      CHECK(std::memcmp(got_state.data() + lo, init.data() + lo, slot_elems * sizeof(float)) == 0,
+            "%s: unused slot %d was modified", c.label.c_str(), sl);
+      continue;
+    }
+    std::vector<double> ref(ref_state[sl]);
+    char what[48];
+    std::snprintf(what, sizeof(what), "state slot %d chunk vs CPU", sl);
+    const Errors e_cpu = compare(got_state, [&] {
+      std::vector<double> full(got_state.size(), 0.0);
+      std::copy(ref.begin(), ref.end(), full.begin() + lo);
+      return full;
+    }(), lo, hi);
+    report(what, e_cpu);
+    std::snprintf(what, sizeof(what), "state slot %d chunk vs GPU rec", sl);
+    const Errors e_rec = compare(got_state, rec_state_d, lo, hi);
+    report(what, e_rec);
+    CHECK(std::isfinite(e_cpu.rel_rms) && e_cpu.rel_rms <= c.rms_max, "%s: slot %d state vs CPU rel_rms %.3e",
+          c.label.c_str(), sl, e_cpu.rel_rms);
+    CHECK(std::isfinite(e_rec.rel_rms) && e_rec.rel_rms <= c.rms_max, "%s: slot %d state vs recurrent rel_rms %.3e",
+          c.label.c_str(), sl, e_rec.rel_rms);
+  }
+  for (int t = 0; t < c.in.tokens; ++t) {
+    if (!skipped_row[t]) continue;
+    for (int i = 0; i < kInner; ++i) {
+      if (got_out[static_cast<size_t>(t) * kInner + i] != 0.0f) {
+        CHECK(false, "%s: output row %d of a skipped sequence was written", c.label.c_str(), t);
+        break;
+      }
+    }
+  }
+}
+
+void test_chunk_output(OnecatStream st) {
+  std::printf("[chunk forward] output and final state vs CPU FP64 and vs the GPU recurrent kernel\n");
+  const Inputs main_in = make_inputs(1024, 7);
+  auto one = [](int len, int slot) { return CallSpec{0, Batch{{len}, {slot}}}; };
+  run_output_case(st, {"M1 1x1024, state 0", main_in, {one(1024, 0)}, 1, 0.0f});
+  for (int len : {63, 64, 65, 127, 1000}) {
+    run_output_case(st, {"M2 1x" + std::to_string(len) + ", state 0", main_in, {one(len, 0)}, 1, 0.0f});
+  }
+  run_output_case(st, {"M3 [200,64,333,70] slots 5,0,2,-1, random state", main_in,
+                       {CallSpec{0, Batch{{200, 64, 333, 70}, {5, 0, 2, -1}}}}, 6, 0.1f});
+  const Inputs m4_in = make_inputs(450, 44);
+  run_output_case(st, {"M4 300 + 150 continuing", m4_in, {one(300, 0), CallSpec{300, Batch{{150}, {0}}}}, 1, 0.0f});
+  run_output_case(st, {"M5 1x300, random state 0.1", make_inputs(300, 55), {one(300, 0)}, 1, 0.1f});
+  run_output_case(st, {"M5b 1x200, random state 1.0", make_inputs(200, 56), {one(200, 0)}, 1, 1.0f});
+
+  struct M6 {
+    const char* label;
+    GateKind gate;
+    bool similar_keys;
+  };
+  const M6 m6[] = {{"M6a gates all -5", GateKind::kAllFloor, false},
+                   {"M6b gates all ~0", GateKind::kAllZero, false},
+                   {"M6c gates half -5/half 0", GateKind::kHalfHalf, false},
+                   {"M6d keys equal, gates -5", GateKind::kAllFloor, true},
+                   {"M6e keys equal, gates ~0", GateKind::kAllZero, true},
+                   {"M6f keys equal, half/half", GateKind::kHalfHalf, true},
+                   {"M6g keys equal, mixed", GateKind::kMixedRandom, true},
+                   {"M6h random keys, mixed", GateKind::kMixedRandom, false}};
+  uint32_t seed = 600;
+  for (const M6& c : m6) {
+    const bool near_parallel = c.similar_keys && c.gate != GateKind::kAllFloor;  // M6e, M6f, M6g
+    run_output_case(st, {c.label, make_m6_inputs(200, seed++, c.gate, c.similar_keys),
+                         {CallSpec{0, Batch{{130, 70}, {0, 1}}}}, 2, 0.0f,
+                         near_parallel ? kNearParallelRmsMax : kOutRmsMax,
+                         near_parallel ? kNearParallelCosMin : kOutCosMin});
+  }
+  run_output_case(st, {"M6i half/half 1x1024 (long run)", make_m6_inputs(1024, 700, GateKind::kHalfHalf, false),
+                       {one(1024, 0)}, 1, 0.0f});
+  run_output_case(st, {"M6j half/half 1x300, random state 1.0", make_m6_inputs(300, 701, GateKind::kHalfHalf, false),
+                       {one(300, 0)}, 1, 1.0f});
+}
+
 // ---- 3. launcher contract ----
 void test_launcher_contract(OnecatStream st) {
   std::printf("[contract] launcher rejections\n");
@@ -950,13 +1122,37 @@ void test_launcher_contract(OnecatStream st) {
         "workspace_bytes of an empty call is not 0");
   OnecatKdaChunkDesc edge = call.d;
   edge.lower_bound = -5.4f;
-  CHECK(onecat_kda_chunk_prefill_forward(&edge, st) == ONECAT_ERR_UNSUPPORTED, "lower_bound -5.4 must pass admission");
+  CHECK(onecat_kda_chunk_prefill_forward(&edge, st) == ONECAT_OK, "lower_bound -5.4 must pass admission");
   CHECK(onecat_stream_sync(st) == ONECAT_OK, "sync");
 }
 
-// ---- 4. micro-benchmark of the recurrent kernel ----
-void bench_recurrent(OnecatSession sess, OnecatStream st) {
-  std::printf("[bench] recurrent kernel, 1 sequence, %d heads (median of 100 after 20 warm-up runs)\n", kHeads);
+// ---- 4. micro-benchmark: recurrent kernel against the whole chunk forward ----
+float median_ms(std::vector<float>& ms) {
+  std::sort(ms.begin(), ms.end());
+  return ms[ms.size() / 2];
+}
+
+template <typename Launch>
+float time_median_ms(OnecatEvent e0, OnecatEvent e1, OnecatStream st, Launch&& launch, float* min_ms, float* max_ms) {
+  std::vector<float> ms;
+  for (int run = 0; run < 120; ++run) {
+    CHECK(onecat_event_record(e0, st) == ONECAT_OK, "record");
+    launch();
+    CHECK(onecat_event_record(e1, st) == ONECAT_OK, "record");
+    CHECK(onecat_event_sync(e1) == ONECAT_OK, "event sync");
+    float us = 0;
+    CHECK(onecat_event_elapsed_us(e0, e1, &us) == ONECAT_OK, "elapsed");
+    if (run >= 20) ms.push_back(us / 1000.0f);
+  }
+  const float med = median_ms(ms);
+  *min_ms = ms.front();
+  *max_ms = ms.back();
+  return med;
+}
+
+void bench_forwards(OnecatSession sess, OnecatStream st) {
+  std::printf("[bench] recurrent kernel (old) vs chunk forward (new, all stages), 1 sequence, %d heads, median of 100 after 20 warm-up\n",
+              kHeads);
   const int kMax = 8687;
   const Inputs in = make_inputs(kMax, 99);
   const GpuInputs g(in);
@@ -966,55 +1162,20 @@ void bench_recurrent(OnecatSession sess, OnecatStream st) {
   OnecatEvent e0 = nullptr, e1 = nullptr;
   CHECK(onecat_event_create(sess, true, &e0) == ONECAT_OK && onecat_event_create(sess, true, &e1) == ONECAT_OK,
         "event create");
-  for (int tokens : {1024, 4096, kMax}) {
+  for (int tokens : {100, 1024, 4096, kMax}) {
     const Batch b{{tokens}, {0}};
     const Dev<int32_t> slots(b.slots), qsl(query_start(b));
-    auto d = recurrent_desc(g, 0, b, tokens, state.p, slots.p, qsl.p, out.p);
-    settle();
-    std::vector<float> ms;
-    for (int run = 0; run < 120; ++run) {
-      CHECK(onecat_event_record(e0, st) == ONECAT_OK, "record");
-      CHECK(onecat_kda_recurrent_forward(&d, st) == ONECAT_OK, "bench launch");
-      CHECK(onecat_event_record(e1, st) == ONECAT_OK, "record");
-      CHECK(onecat_event_sync(e1) == ONECAT_OK, "event sync");
-      float us = 0;
-      CHECK(onecat_event_elapsed_us(e0, e1, &us) == ONECAT_OK, "elapsed");
-      if (run >= 20) ms.push_back(us / 1000.0f);
-    }
-    std::sort(ms.begin(), ms.end());
-    std::printf("  tokens=%5d  median=%.3f ms  min=%.3f ms  max=%.3f ms\n", tokens, ms[ms.size() / 2], ms.front(),
-                ms.back());
-  }
-  onecat_event_destroy(e0);
-  onecat_event_destroy(e1);
-}
-
-// The chunk forward launches P1 and P2a (and later stages) back to back and still returns UNSUPPORTED:
-// the status is ignored here, the time is that of everything launched so far.
-void bench_chunk_forward(OnecatSession sess, OnecatStream st) {
-  std::printf("[bench] chunk forward (all stages launched so far), 1 sequence, %d heads (median of 100 after 20 warm-up)\n",
-              kHeads);
-  const int kMax = 8687;
-  const Inputs in = make_inputs(kMax, 99);
-  const GpuInputs g(in);
-  OnecatEvent e0 = nullptr, e1 = nullptr;
-  CHECK(onecat_event_create(sess, true, &e0) == ONECAT_OK && onecat_event_create(sess, true, &e1) == ONECAT_OK,
-        "event create");
-  for (int tokens : {1024, kMax}) {
-    ChunkCall call(g, 0, Batch{{tokens}, {0}});
-    std::vector<float> ms;
-    for (int run = 0; run < 120; ++run) {
-      CHECK(onecat_event_record(e0, st) == ONECAT_OK, "record");
-      (void)onecat_kda_chunk_prefill_forward(&call.d, st);
-      CHECK(onecat_event_record(e1, st) == ONECAT_OK, "record");
-      CHECK(onecat_event_sync(e1) == ONECAT_OK, "event sync");
-      float us = 0;
-      CHECK(onecat_event_elapsed_us(e0, e1, &us) == ONECAT_OK, "elapsed");
-      if (run >= 20) ms.push_back(us / 1000.0f);
-    }
-    std::sort(ms.begin(), ms.end());
-    std::printf("  tokens=%5d  median=%.3f ms  min=%.3f ms  max=%.3f ms\n", tokens, ms[ms.size() / 2], ms.front(),
-                ms.back());
+    auto rec = recurrent_desc(g, 0, b, tokens, state.p, slots.p, qsl.p, out.p);
+    ChunkCall call(g, 0, b);
+    float rec_min = 0, rec_max = 0, new_min = 0, new_max = 0;
+    const float rec_ms = time_median_ms(e0, e1, st, [&] {
+      CHECK(onecat_kda_recurrent_forward(&rec, st) == ONECAT_OK, "bench recurrent launch");
+    }, &rec_min, &rec_max);
+    const float new_ms = time_median_ms(e0, e1, st, [&] {
+      CHECK(onecat_kda_chunk_prefill_forward(&call.d, st) == ONECAT_OK, "bench chunk launch");
+    }, &new_min, &new_max);
+    std::printf("  tokens=%5d  old=%8.3f ms (min %.3f max %.3f)  new=%8.3f ms (min %.3f max %.3f)  old/new=%.2fx\n",
+                tokens, rec_ms, rec_min, rec_max, new_ms, new_min, new_max, rec_ms / new_ms);
   }
   onecat_event_destroy(e0);
   onecat_event_destroy(e1);
@@ -1036,12 +1197,12 @@ int main(int argc, char** argv) {
   }
   OnecatStream st = onecat_session_compute_stream(sess);
   if (bench) {
-    bench_recurrent(sess, st);
-    bench_chunk_forward(sess, st);
+    bench_forwards(sess, st);
   } else {
     test_chunk_algebra();
     test_oracle(st);
     test_p1(st);
+    test_chunk_output(st);
     test_launcher_contract(st);
   }
   onecat_session_destroy(sess);
@@ -1049,6 +1210,6 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "[FAIL] test_kda_chunk: %d failed checks\n", g_failures);
     return 1;
   }
-  std::printf("[PASS] test_kda_chunk%s (chunk output/state stages still PENDING)\n", bench ? " --bench" : "");
+  std::printf("[PASS] test_kda_chunk%s\n", bench ? " --bench" : "");
   return 0;
 }
