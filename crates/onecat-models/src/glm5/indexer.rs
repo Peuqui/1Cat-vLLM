@@ -65,6 +65,11 @@ impl Glm5IndexerSpec {
         self.topk + self.pool - 1
     }
 
+    /// Bytes of the pooled keys (FP16) of one cache block of `block_size` tokens.
+    pub fn pool_bytes_per_block(&self, block_size: i32) -> usize {
+        (block_size / self.pool) as usize * self.head_dim as usize * 2
+    }
+
     /// Pools that fit `max_context` tokens.
     pub fn pools_for(&self, max_context: i32) -> i32 {
         max_context / self.pool
@@ -103,7 +108,7 @@ impl Glm5IndexerCache {
         let ring_bytes = num_slots as usize * ring_size as usize * dim * 2;
         Ok(Self {
             pools: sess.alloc_zeroed(
-                num_blocks as usize * (block_size / spec.pool) as usize * dim * 2,
+                num_blocks as usize * spec.pool_bytes_per_block(block_size),
                 stream,
             )?,
             ring_k: sess.alloc_zeroed(ring_bytes, stream)?,

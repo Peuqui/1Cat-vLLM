@@ -10,6 +10,9 @@ use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Session};
 use onecat_weights::{Glm5PackOptions, WeightArena, f32_to_f16, pack_glm5_stage};
 use rayon::prelude::*;
 
+use super::{Glm5KdaSpec, Glm5KdaState};
+use crate::blocks::HybridGdnPool;
+
 pub(super) fn f16_to_f32(bits: u16) -> f32 {
     let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
     let exp = i32::from((bits >> 10) & 0x1f);
@@ -163,6 +166,19 @@ pub(super) fn ensure_pack(
     };
     pack_glm5_stage(checkpoint, pack_dir, &opts)?;
     Ok(())
+}
+
+/// The pool of one KDA layer with `usable_slots` sequence slots and the state viewing it; the pool
+/// must outlive the state.
+pub(super) fn kda_state(
+    sess: &Session,
+    spec: &Glm5KdaSpec,
+    usable_slots: usize,
+    stream: onecat_ops::OnecatStream,
+) -> Result<(HybridGdnPool, Glm5KdaState)> {
+    let pool = HybridGdnPool::alloc(sess, &spec.pool_config(1, usable_slots), stream)?;
+    let state = Glm5KdaState::from_pool_layer(spec, &pool.layers[0], pool.phys_total_slots)?;
+    Ok((pool, state))
 }
 
 pub(super) fn upload<T: Copy>(sess: &Session, host: &[T]) -> Result<DeviceBuffer> {

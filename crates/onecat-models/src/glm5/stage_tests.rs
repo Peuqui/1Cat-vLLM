@@ -7,8 +7,8 @@
 //
 // * chain: layers 0..4 as one stage against the same layers as two stages with the streams copied
 //   between them, over three steps (20, 1, 3 tokens) so the states of both stages carry on.
-// * head: the last stage (layer 44, final norm, LM head) against a CPU computation of the layer,
-//   the stream average, the norm and the logits of two selected rows.
+// * head: the last stage (layer 44) and the LM head against a CPU computation of the layer, the
+//   stream average, the norm and the logits of two selected rows.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatStream, Session};
-use onecat_plan::ModelConfig;
+use onecat_plan::{LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig};
 use onecat_weights::{LoadOptions, WeightArena};
 
 use super::kda_tests::{Reference as KdaReference, SequenceState};
@@ -26,26 +26,25 @@ use super::test_support::{
     Fp8Linear, Gpu, activations, ensure_pack, f16_to_f32, f16s, f32s, rel_rms, upload,
 };
 use super::{
-    Glm5Batch, Glm5LayerSpec, Glm5Stage, Glm5StageCapacity, Glm5StageInput, Glm5StageScratch,
-    Glm5StageState,
+    Glm5Batch, Glm5Head, Glm5HeadCapacity, Glm5LayerSpec, Glm5Stage, Glm5StageCapacity,
+    Glm5StageScratch, Glm5StageState,
 };
+use crate::blocks::HybridGdnPool;
 
 const SLOT: i32 = 1;
 const BLOCK_TABLE: [i32; 4] = [3, 1, 2, 0];
 
-fn capacity(max_tokens: i32, max_logit_rows: i32) -> Glm5StageCapacity {
+fn capacity(max_tokens: i32) -> Glm5StageCapacity {
     Glm5StageCapacity {
         max_tokens,
         max_context: 64,
-        max_logit_rows,
         block_size: 16,
         num_blocks: BLOCK_TABLE.len() as i32,
-        num_slots: SLOT + 1,
         indexer_ring: 16,
     }
 }
 
-fn checkpoint() -> Option<PathBuf> {
+pub(super) fn checkpoint() -> Option<PathBuf> {
     std::env::var_os("GLM_CHECKPOINT_DIR").map(PathBuf::from)
 }
 
@@ -59,7 +58,12 @@ fn pack_dir(split: &str, stage: usize) -> PathBuf {
         .join(format!("stage{stage}-{}", split.replace(',', "-")))
 }
 
-fn load_arena(sess: &Session, checkpoint: &Path, split: &str, stage: usize) -> Result<WeightArena> {
+pub(super) fn load_arena(
+    sess: &Session,
+    checkpoint: &Path,
+    split: &str,
+    stage: usize,
+) -> Result<WeightArena> {
     let dir = pack_dir(split, stage);
     ensure_pack(checkpoint, &dir, split, stage)?;
     let load = LoadOptions {
@@ -69,7 +73,7 @@ fn load_arena(sess: &Session, checkpoint: &Path, split: &str, stage: usize) -> R
     WeightArena::load_rank(sess, None, &dir, 0, 1, &load)
 }
 
-fn session() -> Result<Session> {
+pub(super) fn session() -> Result<Session> {
     let device = std::env::var("GLM5_TEST_GPU").map_or(0, |v| v.parse().expect("GLM5_TEST_GPU"));
     let sess = Session::new(device)?;
     sess.bind_thread()?;
@@ -77,7 +81,7 @@ fn session() -> Result<Session> {
 }
 
 /// Token ids spread over the vocabulary.
-fn token_ids(count: usize, vocab: usize) -> Vec<i32> {
+pub(super) fn token_ids(count: usize, vocab: usize) -> Vec<i32> {
     (0..count)
         .map(|i| ((i * 7919 + 13) % vocab) as i32)
         .collect()
@@ -90,11 +94,10 @@ struct StepBuffers {
     offsets: onecat_ops::DeviceBuffer,
     sequences: onecat_ops::DeviceBuffer,
     positions: onecat_ops::DeviceBuffer,
-    rows: onecat_ops::DeviceBuffer,
 }
 
 impl StepBuffers {
-    fn new(sess: &Session, ids: &[i32], start: usize, rows: &[i32]) -> Result<Self> {
+    fn new(sess: &Session, ids: &[i32], start: usize) -> Result<Self> {
         let tokens = ids.len();
         Ok(Self {
             tokens: upload(sess, ids)?,
@@ -106,7 +109,6 @@ impl StepBuffers {
                 sess,
                 &(start as i32..(start + tokens) as i32).collect::<Vec<_>>(),
             )?,
-            rows: upload(sess, rows)?,
         })
     }
 
@@ -123,12 +125,8 @@ impl StepBuffers {
         }
     }
 
-    fn input(&self, num_logit_rows: i32) -> Glm5StageInput {
-        Glm5StageInput {
-            token_ids: DevicePtr::from_buf(&self.tokens),
-            logit_rows: DevicePtr::from_buf(&self.rows),
-            num_logit_rows,
-        }
+    fn token_ids(&self) -> DevicePtr {
+        DevicePtr::from_buf(&self.tokens)
     }
 }
 
@@ -144,6 +142,15 @@ fn read_streams(
     )?))
 }
 
+/// A stage with its scratch and state; `SLOT` is the highest sequence slot the tests use. The pool
+/// holds the KDA state the stage views, so it stays with the stage.
+struct TestStage {
+    stage: Glm5Stage,
+    scratch: Glm5StageScratch,
+    state: Glm5StageState,
+    _pool: HybridGdnPool,
+}
+
 fn stage_of(
     sess: &Session,
     arena: &WeightArena,
@@ -152,11 +159,17 @@ fn stage_of(
     layers: Range<usize>,
     cap: &Glm5StageCapacity,
     stream: OnecatStream,
-) -> Result<(Glm5Stage, Glm5StageScratch, Glm5StageState)> {
+) -> Result<TestStage> {
     let stage = Glm5Stage::resolve(arena, cfg, spec, layers)?;
+    let pool = HybridGdnPool::alloc(sess, &stage.kda_pool_config(SLOT as usize + 1), stream)?;
     let scratch = Glm5StageScratch::new(sess, &stage, cap, stream)?;
-    let state = Glm5StageState::new(sess, &stage, cap, stream)?;
-    Ok((stage, scratch, state))
+    let state = Glm5StageState::new(sess, &stage, cap, &pool, stream)?;
+    Ok(TestStage {
+        stage,
+        scratch,
+        state,
+        _pool: pool,
+    })
 }
 
 #[test]
@@ -176,14 +189,11 @@ fn two_stages_match_one_stage_over_the_same_layers() -> Result<()> {
         gpu_arena("2,2,41", 1)?,
     );
     let steps = [20usize, 1, 3];
-    let cap = capacity(*steps.iter().max().unwrap_or(&1) as i32, 1);
-    let (all, all_scratch, all_state) =
-        stage_of(&sess, &arena_all, &cfg, &spec, 0..4, &cap, stream)?;
-    let (first, first_scratch, first_state) =
-        stage_of(&sess, &arena_a, &cfg, &spec, 0..2, &cap, stream)?;
-    let (second, second_scratch, second_state) =
-        stage_of(&sess, &arena_b, &cfg, &spec, 2..4, &cap, stream)?;
-    assert!(all.is_first() && first.is_first() && !second.is_first() && !second.is_last());
+    let cap = capacity(*steps.iter().max().unwrap_or(&1) as i32);
+    let all = stage_of(&sess, &arena_all, &cfg, &spec, 0..4, &cap, stream)?;
+    let first = stage_of(&sess, &arena_a, &cfg, &spec, 0..2, &cap, stream)?;
+    let second = stage_of(&sess, &arena_b, &cfg, &spec, 2..4, &cap, stream)?;
+    assert!(all.stage.is_first() && first.stage.is_first() && !second.stage.is_first());
     let gpu = Gpu {
         sess: &sess,
         arena: &arena_all,
@@ -192,28 +202,36 @@ fn two_stages_match_one_stage_over_the_same_layers() -> Result<()> {
     let ids = token_ids(steps.iter().sum(), cfg.vocab_size);
     let mut consumed = 0usize;
     for (step, &tokens) in steps.iter().enumerate() {
-        let buffers = StepBuffers::new(&sess, &ids[consumed..consumed + tokens], consumed, &[0])?;
-        let (batch, input) = (buffers.batch(tokens), buffers.input(1));
-        all.forward(&sess, &all_scratch, &all_state, &batch, &input, stream)?;
-        first.forward(&sess, &first_scratch, &first_state, &batch, &input, stream)?;
+        let buffers = StepBuffers::new(&sess, &ids[consumed..consumed + tokens], consumed)?;
+        let (batch, token_ids) = (buffers.batch(tokens), buffers.token_ids());
+        for stage in [&all, &first] {
+            stage.stage.forward(
+                &sess,
+                &stage.scratch,
+                &stage.state,
+                &batch,
+                token_ids,
+                stream,
+            )?;
+        }
         ops_mem::memcpy_d2d_async(
-            DeviceMutPtr::from_buf(second_scratch.streams()),
-            DevicePtr::from_buf(first_scratch.streams()),
+            DeviceMutPtr::from_buf(second.scratch.streams()),
+            DevicePtr::from_buf(first.scratch.streams()),
             tokens * STREAMS * hidden * 4,
             stream,
         )?;
-        second.forward(
+        second.stage.forward(
             &sess,
-            &second_scratch,
-            &second_state,
+            &second.scratch,
+            &second.state,
             &batch,
-            &input,
+            token_ids,
             stream,
         )?;
         ops_mem::stream_sync(stream)?;
         let (one, two) = (
-            read_streams(&gpu, &all_scratch, tokens, hidden)?,
-            read_streams(&gpu, &second_scratch, tokens, hidden)?,
+            read_streams(&gpu, &all.scratch, tokens, hidden)?,
+            read_streams(&gpu, &second.scratch, tokens, hidden)?,
         );
         let rms = (one.iter().map(|v| v * v).sum::<f32>() / one.len() as f32).sqrt();
         let diff = one
@@ -248,30 +266,55 @@ fn last_stage_matches_the_cpu_logits() -> Result<()> {
         sess: &sess,
         arena: &arena,
     };
-    let cap = capacity(TOKENS as i32, 2);
-    let (stage, scratch, state) =
-        stage_of(&sess, &arena, &cfg, &spec, LAYER..LAYER + 1, &cap, stream)?;
-    assert!(stage.is_last() && !stage.is_first());
+    let cap = capacity(TOKENS as i32);
+    let last = stage_of(&sess, &arena, &cfg, &spec, LAYER..LAYER + 1, &cap, stream)?;
+    assert!(!last.stage.is_first());
+    let head = Glm5Head::new(
+        &sess,
+        &arena,
+        &cfg,
+        &spec.hc,
+        &Glm5HeadCapacity {
+            max_tokens: TOKENS,
+            max_logit_rows: 2,
+            lm_head_policy: LmHeadAccelPolicy::Fp8LmHead,
+            top1_policy: LmHeadTop1Policy::DeviceArgmax,
+        },
+        stream,
+    )?;
 
     // Four different streams per token as the previous stage would hand over.
     let host: Vec<f32> = activations(TOKENS * STREAMS, hidden)
         .into_iter()
         .map(f16_to_f32)
         .collect();
-    ops_mem::memcpy_h2d_slice_async(DeviceMutPtr::from_buf(scratch.streams()), &host, stream)?;
+    ops_mem::memcpy_h2d_slice_async(
+        DeviceMutPtr::from_buf(last.scratch.streams()),
+        &host,
+        stream,
+    )?;
     let rows = [0i32, 2];
-    let buffers = StepBuffers::new(&sess, &[0; TOKENS], 0, &rows)?;
-    stage.forward(
+    let buffers = StepBuffers::new(&sess, &[0; TOKENS], 0)?;
+    last.stage.forward(
         &sess,
-        &scratch,
-        &state,
+        &last.scratch,
+        &last.state,
         &buffers.batch(TOKENS),
-        &buffers.input(2),
+        buffers.token_ids(),
+        stream,
+    )?;
+    head.run(
+        &sess,
+        last.scratch.workspace(),
+        DevicePtr::from_buf(last.scratch.streams()),
+        rows.len() as i32,
+        TOKENS as i32,
+        Some(&rows),
         stream,
     )?;
     ops_mem::stream_sync(stream)?;
     let vocab = cfg.vocab_size;
-    let got = f16s(&gpu.copy_out(DevicePtr::from_buf(scratch.logits()), 2 * vocab * 2)?);
+    let got = f16s(&gpu.copy_out(DevicePtr::from_buf(&head.lm_head.d_logits), 2 * vocab * 2)?);
 
     // CPU: layer 44 (KDA + mHC + MoE), stream average, final norm, LM head.
     let prefix = format!("layers.{LAYER}");

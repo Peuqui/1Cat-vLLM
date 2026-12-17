@@ -8,7 +8,6 @@
 //   out  = o_proj(rms_norm(o) * w * sigmoid(gate))
 
 use anyhow::{Result, bail};
-use onecat_ops::mem as ops_mem;
 use onecat_ops::ssm as ops_ssm;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
@@ -20,6 +19,7 @@ use onecat_weights::WeightArena;
 
 use super::{Glm5Exec, Glm5Workspace};
 use crate::LinearWeight;
+use crate::blocks::{GdnLayerStorage, GdnPoolConfig};
 
 /// Width of one low-rank gate branch (`f_a`, `g_a`).
 const GATE_RANK: usize = 128;
@@ -52,6 +52,33 @@ impl Glm5KdaSpec {
         self.num_heads * self.head_dim
     }
 
+    /// Bytes of the short-convolution history of one sequence slot (FP16, `width - 1` columns).
+    fn conv_slot_bytes(&self) -> usize {
+        3 * self.inner() as usize * (self.conv_width as usize - 1) * 2
+    }
+
+    /// Bytes of the delta-rule matrices of one sequence slot (FP32).
+    fn ssm_slot_bytes(&self) -> usize {
+        self.num_heads as usize * (self.head_dim as usize).pow(2) * 4
+    }
+
+    /// Geometry of a `HybridGdnPool` holding the state of `num_layers` KDA layers. q, k and v share
+    /// one width, so the pool's `2 * K + V` convolution channels are the KDA's `3 * inner`.
+    pub fn pool_config(&self, num_layers: usize, usable_slots: usize) -> GdnPoolConfig {
+        GdnPoolConfig {
+            num_layers,
+            k_heads_local: self.num_heads,
+            v_heads_local: self.num_heads,
+            k_head_dim: self.head_dim,
+            v_head_dim: self.head_dim,
+            conv_kernel: self.conv_width,
+            usable_slots,
+            phys_usable_slots: 0,
+            enable_prefix_cache: false,
+            prefix_budget_bytes: 0,
+        }
+    }
+
     /// Columns of the `b | f_a | g_a` projection: one beta per head, then the two gate branches.
     fn bfg_width(&self) -> i32 {
         self.num_heads + 2 * GATE_RANK as i32
@@ -59,27 +86,35 @@ impl Glm5KdaSpec {
 }
 
 /// Recurrent state of the sequences of one KDA layer: short-convolution history and the delta-rule
-/// matrices (`[slot, head, V, K]` FP32).
+/// matrices (`[slot, head, V, K]` FP32). It views one layer of a `HybridGdnPool`, which owns the
+/// memory and must outlive the view: the pool's per-slot layout is the KDA layout, so the runner
+/// keeps no second allocation.
 pub struct Glm5KdaState {
-    pub(super) conv: DeviceBuffer,
-    pub(super) ssm: DeviceBuffer,
-    pub max_slots: i32,
+    pub(super) conv: DeviceMutPtr,
+    pub(super) ssm: DeviceMutPtr,
 }
 
 impl Glm5KdaState {
-    pub fn new(
-        sess: &Session,
+    /// Views `layer` of a pool with `phys_slots` physical slots. The slot sizes are checked
+    /// because a pool shaped for another recurrence would be read at the wrong offsets.
+    pub fn from_pool_layer(
         spec: &Glm5KdaSpec,
-        max_slots: i32,
-        stream: OnecatStream,
+        layer: &GdnLayerStorage,
+        phys_slots: usize,
     ) -> Result<Self> {
-        let slots = max_slots as usize;
-        let conv_bytes = slots * 3 * spec.inner() as usize * (spec.conv_width as usize - 1) * 2;
-        let ssm_bytes = slots * spec.num_heads as usize * (spec.head_dim as usize).pow(2) * 4;
+        let (conv_bytes, ssm_bytes) = (spec.conv_slot_bytes(), spec.ssm_slot_bytes());
+        if layer.conv_state.len() != phys_slots * conv_bytes
+            || layer.ssm_state.len() != phys_slots * ssm_bytes
+        {
+            bail!(
+                "GDN pool layer holds {} + {} bytes for {phys_slots} slots, the KDA state needs {conv_bytes} + {ssm_bytes} per slot",
+                layer.conv_state.len(),
+                layer.ssm_state.len()
+            );
+        }
         Ok(Self {
-            conv: sess.alloc_zeroed(conv_bytes, stream)?,
-            ssm: sess.alloc_zeroed(ssm_bytes, stream)?,
-            max_slots,
+            conv: DeviceMutPtr::from_buf(&layer.conv_state),
+            ssm: DeviceMutPtr::from_buf(&layer.ssm_state),
         })
     }
 }
@@ -363,28 +398,4 @@ impl Glm5KdaLayer {
             stream,
         )
     }
-}
-
-/// Zeroes the state of one slot, e.g. before a new sequence starts in it.
-pub fn reset_slot(
-    spec: &Glm5KdaSpec,
-    state: &Glm5KdaState,
-    slot: i32,
-    stream: OnecatStream,
-) -> Result<()> {
-    let conv_bytes = 3 * spec.inner() as usize * (spec.conv_width as usize - 1) * 2;
-    let ssm_bytes = spec.num_heads as usize * (spec.head_dim as usize).pow(2) * 4;
-    let slot = slot as usize;
-    ops_mem::memset_async(
-        DeviceMutPtr::from_buf(&state.conv).byte_add(slot * conv_bytes),
-        0,
-        conv_bytes,
-        stream,
-    )?;
-    ops_mem::memset_async(
-        DeviceMutPtr::from_buf(&state.ssm).byte_add(slot * ssm_bytes),
-        0,
-        ssm_bytes,
-        stream,
-    )
 }

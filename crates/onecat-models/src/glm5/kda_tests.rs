@@ -19,11 +19,9 @@ use onecat_weights::{LoadOptions, WeightArena};
 use rayon::prelude::*;
 
 use super::test_support::{
-    Fp8Linear, Gpu, activations, ensure_pack, f16_to_f32, f16s, f32s, silu, upload,
+    Fp8Linear, Gpu, activations, ensure_pack, f16_to_f32, f16s, f32s, kda_state, silu, upload,
 };
-use super::{
-    Glm5Exec, Glm5KdaBatch, Glm5KdaLayer, Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState, Glm5Workspace,
-};
+use super::{Glm5Exec, Glm5KdaBatch, Glm5KdaLayer, Glm5KdaScratch, Glm5KdaSpec, Glm5Workspace};
 
 const LAYER: usize = 0;
 const SPLIT: &str = "1,1,43";
@@ -226,7 +224,7 @@ fn kda_layer_matches_the_cpu_reference() -> Result<()> {
     let max_tokens = 23;
     let scratch = Glm5KdaScratch::new(&sess, &spec, max_tokens)?;
     let workspace = Glm5Workspace::new(&sess)?;
-    let state = Glm5KdaState::new(&sess, &spec, 3, stream)?;
+    let (_pool, state) = kda_state(&sess, &spec, 3, stream)?;
     let hidden = spec.hidden_size as usize;
 
     // (sequence, state slot, token counts per step); sequence B starts after A's rows.

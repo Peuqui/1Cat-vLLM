@@ -18,7 +18,7 @@ use onecat_plan::ModelConfig;
 use onecat_weights::WeightArena;
 
 /// Residual streams per token.
-const STREAMS: usize = 4;
+pub(super) const STREAMS: usize = 4;
 /// Columns of the mixes: pre (4), post (4), comb (4 × 4).
 const MIX_COLS: usize = 24;
 

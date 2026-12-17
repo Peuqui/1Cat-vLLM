@@ -16,11 +16,12 @@ use onecat_weights::{LoadOptions, WeightArena};
 
 use super::kda_tests::{Reference as KdaReference, SequenceState};
 use super::test_support::{
-    Fp8Linear, Gpu, activations, ensure_pack, f16_to_f32, f16s, f32s, mid_activation, upload,
+    Fp8Linear, Gpu, activations, ensure_pack, f16_to_f32, f16s, f32s, kda_state, mid_activation,
+    upload,
 };
 use super::{
-    Glm5Batch, Glm5HcScratch, Glm5HyperConn, Glm5KdaState, Glm5Layer, Glm5LayerScratch,
-    Glm5LayerSpec, Glm5LayerState,
+    Glm5Batch, Glm5HcScratch, Glm5HyperConn, Glm5Layer, Glm5LayerScratch, Glm5LayerSpec,
+    Glm5LayerState,
 };
 
 const LAYER: usize = 0;
@@ -215,7 +216,8 @@ fn kda_layer_with_mhc_and_dense_mlp_matches_the_cpu_reference() -> Result<()> {
 
     let max_tokens = *STEPS.iter().max().unwrap_or(&1) as i32;
     let scratch = Glm5LayerScratch::new(&sess, &spec, max_tokens, 64)?;
-    let state = Glm5LayerState::Kda(Glm5KdaState::new(&sess, &spec.kda, 3, stream)?);
+    let (_pool, kda_state) = kda_state(&sess, &spec.kda, 3, stream)?;
+    let state = Glm5LayerState::Kda(kda_state);
     let slots = upload(&sess, &[SLOT])?;
     let total: usize = STEPS.iter().sum();
     let embeddings = activations(total, hidden);
