@@ -3,9 +3,9 @@
 //
 // Same maths as kda_recurrent.cu, evaluated per chunk of 64 tokens instead of token by token. The
 // stages are built one after the other; this file holds the prep stage P1 (gate cumsum, beta, L2
-// normalisation), P2a (intra-chunk matrices A and Aqk) and the launcher. The remaining stages are not
-// there yet, so the forward reports ONECAT_ERR_UNSUPPORTED after P2a instead of pretending to have
-// computed the output.
+// normalisation), P2a (intra-chunk matrices A and Aqk), P2b (inversion, A_bar, P and the FP16 tiles of
+// the recurrence) and the launcher. The recurrence is not there yet, so the forward reports
+// ONECAT_ERR_UNSUPPORTED after P2b instead of pretending to have computed the output.
 //
 // Chunks restart at the first token of every sequence of the call. A continuation (a sequence that
 // already has state) therefore does not align to multiples of 64 of its absolute position; the
@@ -19,6 +19,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python headers. Zero env lookups. lmem == 0.
 
 #include "../common/sm70_common.cuh"
+#include "chunk_wy_common.cuh"
 
 #include <cstddef>
 #include <cstdint>
@@ -50,6 +51,11 @@ struct WorkspaceLayout {
   size_t k_norm;
   size_t a_mat;
   size_t aqk_mat;
+  size_t a_bar;
+  size_t p_mat;
+  size_t k_tilde;
+  size_t q_tilde;
+  size_t k_gate;
   size_t total;
 };
 
@@ -62,7 +68,12 @@ WorkspaceLayout workspace_layout(int64_t tokens, int64_t heads) {
   l.k_norm = l.q_norm + align_up(rows * kHeadDim * sizeof(__half));
   l.a_mat = l.k_norm + align_up(rows * kHeadDim * sizeof(__half));
   l.aqk_mat = l.a_mat + align_up(rows * kChunk * sizeof(float));
-  l.total = l.aqk_mat + align_up(rows * kChunk * sizeof(float));
+  l.a_bar = l.aqk_mat + align_up(rows * kChunk * sizeof(float));
+  l.p_mat = l.a_bar + align_up(rows * kChunk * sizeof(__half));
+  l.k_tilde = l.p_mat + align_up(rows * kChunk * sizeof(__half));
+  l.q_tilde = l.k_tilde + align_up(rows * kHeadDim * sizeof(__half));
+  l.k_gate = l.q_tilde + align_up(rows * kHeadDim * sizeof(__half));
+  l.total = l.k_gate + align_up(rows * kHeadDim * sizeof(__half));
   return l;
 }
 
@@ -342,6 +353,137 @@ __global__ __launch_bounds__(kIntraThreads) void kda_chunk_intra_kernel(
   }
 }
 
+// ---- P2b: inversion, A_bar, P and the FP16 tiles of the recurrence ----
+//
+// One block per (chunk, head), 256 threads. It turns the FP32 matrices of P2a into the operands of the
+// HMMA recurrence kernel, in the layouts that kernel reads without a transpose (the GDN recurrence,
+// gdn_chunk_recurrent_sm70_kernel, loads the same shapes):
+//   a_bar, p_mat   FP16 [H][T][64]: row-major 64-wide rows, loaded as 8-half vectors with
+//                  (vh * T + token) * 64 + c0 (GDN a_bar / p_mat loads; store_a_bar writes this layout).
+//   k_tilde, q_tilde, k_gate   FP16 [H][T][128], head-major: one (head, chunk) is a contiguous 16 KiB
+//                  block that the recurrence stages with row = idx >> 4, column = (idx & 15) * 8
+//                  (GDN load_qk_slot) into 136-half padded shared-memory rows, fully coalesced. The
+//                  token-major q_norm / k_norm of P1 would need a 24 KiB stride between the rows of a head.
+// A_bar = (I + A)^-1 diag(beta) reuses the GDN inversion: invert_unit_lower_64 inverts (I - X) for the
+// strictly lower X in the tile, so the tile holds X = -A (beta is already part of A) and 1 on the
+// diagonal; rows and columns past the chunk length stay the identity.
+// K~ = k 2^G, Q~ = q 2^G and Kg = k 2^(G_last - G): the exponents are never positive, the products
+// only underflow, and the FP16 values never exceed |k| and |q|, so no clamp is needed there. P (= Aqk)
+// is clamped to the FP16 range like A_bar.
+constexpr int kInverseThreads = 256;
+constexpr int kTileVec = 8;  // halves per vector access
+
+struct InverseSmem {
+  float tile[kChunk][onecat::chunk_wy::kInvStride];
+  float scratch[32][onecat::chunk_wy::kInvStride];
+  float beta[kChunk];
+};
+
+__device__ __forceinline__ float2 clamp_pair(float a, float b) {
+  return make_float2(fminf(fmaxf(a, -65504.0f), 65504.0f), fminf(fmaxf(b, -65504.0f), 65504.0f));
+}
+
+// Packs eight floats into one 16-byte vector of FP16.
+__device__ __forceinline__ uint4 pack_half8(const float (&v)[kTileVec]) {
+  uint4 out;
+  uint32_t* words = reinterpret_cast<uint32_t*>(&out);
+#pragma unroll
+  for (int i = 0; i < kTileVec / 2; ++i) {
+    const __half2 h = __floats2half2_rn(v[2 * i], v[2 * i + 1]);
+    words[i] = *reinterpret_cast<const uint32_t*>(&h);
+  }
+  return out;
+}
+
+__device__ __forceinline__ void unpack_half8(uint4 raw, float (&v)[kTileVec]) {
+  const uint32_t* words = reinterpret_cast<const uint32_t*>(&raw);
+#pragma unroll
+  for (int i = 0; i < kTileVec / 2; ++i) {
+    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&words[i]));
+    v[2 * i] = f.x;
+    v[2 * i + 1] = f.y;
+  }
+}
+
+__global__ __launch_bounds__(kInverseThreads, 2) void kda_chunk_inverse_kernel(
+    const float* __restrict__ g_cum, const float* __restrict__ beta,
+    const __half* __restrict__ q_norm, const __half* __restrict__ k_norm,
+    const float* __restrict__ a_mat, const float* __restrict__ aqk_mat,
+    __half* __restrict__ a_bar_out, __half* __restrict__ p_out,
+    __half* __restrict__ k_tilde, __half* __restrict__ q_tilde,
+    __half* __restrict__ k_gate, const int32_t* __restrict__ state_slots,
+    const int32_t* __restrict__ query_start_loc, int32_t num_seqs,
+    int32_t num_heads, int32_t num_tokens) {
+  __shared__ InverseSmem sm;
+  const int head = blockIdx.y;
+  int32_t seq = 0;
+  int64_t t_begin = 0;
+  int32_t len = 0;
+  if (!find_chunk(query_start_loc, num_seqs, blockIdx.x, seq, t_begin, len) ||
+      state_slots[seq] < 0) {
+    return;
+  }
+  const int tid = threadIdx.x;
+  const int64_t head_tok = static_cast<int64_t>(head) * num_tokens + t_begin;
+
+  // Tiles: one thread per 8 channels of a row.
+  const float* g_last_row = g_cum + ((t_begin + len - 1) * num_heads + head) * kHeadDim;
+  for (int e = tid; e < len * (kHeadDim / kTileVec); e += kInverseThreads) {
+    const int r = e / (kHeadDim / kTileVec);
+    const int c8 = (e % (kHeadDim / kTileVec)) * kTileVec;
+    const int64_t at = ((t_begin + r) * num_heads + head) * kHeadDim + c8;
+    const float4* g_vec = reinterpret_cast<const float4*>(g_cum + at);
+    const float4* last_vec = reinterpret_cast<const float4*>(g_last_row + c8);
+    const float4 g_lo = g_vec[0], g_hi = g_vec[1], l_lo = last_vec[0], l_hi = last_vec[1];
+    const float g[kTileVec] = {g_lo.x, g_lo.y, g_lo.z, g_lo.w, g_hi.x, g_hi.y, g_hi.z, g_hi.w};
+    const float g_last[kTileVec] = {l_lo.x, l_lo.y, l_lo.z, l_lo.w, l_hi.x, l_hi.y, l_hi.z, l_hi.w};
+    float q[kTileVec], k[kTileVec];
+    unpack_half8(*reinterpret_cast<const uint4*>(q_norm + at), q);
+    unpack_half8(*reinterpret_cast<const uint4*>(k_norm + at), k);
+    float kt[kTileVec], qt[kTileVec], kg[kTileVec];
+#pragma unroll
+    for (int i = 0; i < kTileVec; ++i) {
+      const float decay = exp2f(g[i]);
+      kt[i] = k[i] * decay;
+      qt[i] = q[i] * decay;
+      kg[i] = k[i] * exp2f(g_last[i] - g[i]);
+    }
+    const int64_t out = (head_tok + r) * kHeadDim + c8;
+    *reinterpret_cast<uint4*>(k_tilde + out) = pack_half8(kt);
+    *reinterpret_cast<uint4*>(q_tilde + out) = pack_half8(qt);
+    *reinterpret_cast<uint4*>(k_gate + out) = pack_half8(kg);
+  }
+
+  // P = Aqk as FP16 with the clamp.
+  for (int e = tid; e < len * (kChunk / kTileVec); e += kInverseThreads) {
+    const int r = e / (kChunk / kTileVec);
+    const int c0 = (e % (kChunk / kTileVec)) * kTileVec;
+    const float4* src = reinterpret_cast<const float4*>(aqk_mat + (head_tok + r) * kChunk + c0);
+    const float4 lo = src[0], hi = src[1];
+    const float2 p01 = clamp_pair(lo.x, lo.y), p23 = clamp_pair(lo.z, lo.w);
+    const float2 p45 = clamp_pair(hi.x, hi.y), p67 = clamp_pair(hi.z, hi.w);
+    const float v[kTileVec] = {p01.x, p01.y, p23.x, p23.y, p45.x, p45.y, p67.x, p67.y};
+    *reinterpret_cast<uint4*>(p_out + (head_tok + r) * kChunk + c0) = pack_half8(v);
+  }
+
+  // A_bar: load X = -A with a unit diagonal, invert, write beta-scaled FP16.
+  for (int e = tid; e < kChunk * kChunk; e += kInverseThreads) {
+    const int r = e / kChunk;
+    const int c = e % kChunk;
+    float x = (r == c) ? 1.0f : 0.0f;
+    if (r > c && r < len) {  // c < r < len; columns of A past len are 0 anyway
+      x = -a_mat[(head_tok + r) * kChunk + c];
+    }
+    sm.tile[r][c] = x;
+  }
+  if (tid < kChunk) {
+    sm.beta[tid] = tid < len ? beta[(t_begin + tid) * num_heads + head] : 0.0f;
+  }
+  __syncthreads();
+  onecat::chunk_wy::invert_unit_lower_64(sm.tile, sm.scratch, tid);
+  onecat::chunk_wy::store_a_bar(sm.tile, sm.beta, a_bar_out, head_tok, len, tid);
+}
+
 }  // namespace
 
 extern "C" {
@@ -435,8 +577,27 @@ OnecatStatus onecat_kda_chunk_prefill_forward(const OnecatKdaChunkDesc* desc,
   if (launched != ONECAT_OK) {
     return launched;
   }
+  kda_chunk_inverse_kernel<<<grid, kInverseThreads, 0, cu_stream>>>(
+      reinterpret_cast<const float*>(ws + layout.g_cum),
+      reinterpret_cast<const float*>(ws + layout.beta),
+      reinterpret_cast<const __half*>(ws + layout.q_norm),
+      reinterpret_cast<const __half*>(ws + layout.k_norm),
+      reinterpret_cast<const float*>(ws + layout.a_mat),
+      reinterpret_cast<const float*>(ws + layout.aqk_mat),
+      reinterpret_cast<__half*>(ws + layout.a_bar),
+      reinterpret_cast<__half*>(ws + layout.p_mat),
+      reinterpret_cast<__half*>(ws + layout.k_tilde),
+      reinterpret_cast<__half*>(ws + layout.q_tilde),
+      reinterpret_cast<__half*>(ws + layout.k_gate), desc->state_slots,
+      desc->query_start_loc, desc->num_seqs, desc->num_heads,
+      desc->num_tokens);
+  launched = onecat::detail::check_cuda(cudaGetLastError(),
+                                        "onecat_kda_chunk_prefill_forward");
+  if (launched != ONECAT_OK) {
+    return launched;
+  }
   onecat::detail::set_last_error(
-      "onecat_kda_chunk_prefill_forward: stages after the intra-chunk matrices are not implemented");
+      "onecat_kda_chunk_prefill_forward: the recurrence after the prep stages is not implemented");
   return ONECAT_ERR_UNSUPPORTED;
 }
 

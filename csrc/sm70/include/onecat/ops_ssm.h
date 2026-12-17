@@ -285,11 +285,19 @@ OnecatStatus onecat_kda_gated_rmsnorm(const void* x_fp32, const void* gate,
 //   aqk_mat FP32 [H, T, 64]   intra-chunk Aqk_ij = sum_c q_i[c] k_j[c] 2^(G_i[c]-G_j[c]), i >= j, else 0
 //                             (row = token of a chunk, column = token within the chunk; columns at or
 //                             beyond the length of a partial chunk are 0)
+//   a_bar   FP16 [H, T, 64]   A_bar = (I + A)^-1 diag(beta) per chunk (lower triangle incl. diagonal, else 0),
+//                             clamped to the FP16 range
+//   p_mat   FP16 [H, T, 64]   Aqk as FP16, clamped
+//   k_tilde FP16 [H, T, 128]  k * 2^G
+//   q_tilde FP16 [H, T, 128]  q * 2^G
+//   k_gate  FP16 [H, T, 128]  k * 2^(G_last - G), G_last = G of the last token of the chunk
+//                             (rows of a_bar / p_mat / the tiles at or beyond the length of a partial
+//                             chunk are not written)
 // onecat_kda_chunk_workspace_bytes() is the single source of this formula; later stages append
 // their sections. Rows of a sequence with a negative slot are not written (as in the recurrent kernel).
 //
-// STATUS: only the prep stages (P1: g_cum/beta/q_norm/k_norm, P2a: a_mat/aqk_mat) exist. The forward
-// runs them and then returns ONECAT_ERR_UNSUPPORTED; `output` and `ssm_state` stay untouched.
+// STATUS: only the prep stages (P1: g_cum/beta/q_norm/k_norm, P2a: a_mat/aqk_mat, P2b: a_bar/p_mat and
+// the tiles) exist. The forward runs them and then returns ONECAT_ERR_UNSUPPORTED; `output` and `ssm_state` stay untouched.
 typedef struct OnecatKdaChunkDesc {
   const void* qkv;       // [num_tokens, 3 * num_heads * head_dim] FP16 after the short conv: q | k | v
   const void* g_raw;     // [num_tokens, num_heads * head_dim] FP16 raw gate input

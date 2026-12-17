@@ -484,7 +484,7 @@ size_t align256(size_t b) { return (b + 255) / 256 * 256; }
 
 // The documented layout of ops_ssm.h, recomputed independently of the kernel source.
 struct Layout {
-  size_t g_cum, beta, q_norm, k_norm, a_mat, aqk_mat, total;
+  size_t g_cum, beta, q_norm, k_norm, a_mat, aqk_mat, a_bar, p_mat, k_tilde, q_tilde, k_gate, total;
 };
 Layout expected_layout(int tokens) {
   const size_t rows = static_cast<size_t>(tokens) * kHeads;
@@ -495,7 +495,12 @@ Layout expected_layout(int tokens) {
   l.k_norm = l.q_norm + align256(rows * kDim * 2);
   l.a_mat = l.k_norm + align256(rows * kDim * 2);
   l.aqk_mat = l.a_mat + align256(rows * kChunk * 4);
-  l.total = l.aqk_mat + align256(rows * kChunk * 4);
+  l.a_bar = l.aqk_mat + align256(rows * kChunk * 4);
+  l.p_mat = l.a_bar + align256(rows * kChunk * 2);
+  l.k_tilde = l.p_mat + align256(rows * kChunk * 2);
+  l.q_tilde = l.k_tilde + align256(rows * kDim * 2);
+  l.k_gate = l.q_tilde + align256(rows * kDim * 2);
+  l.total = l.k_gate + align256(rows * kDim * 2);
   return l;
 }
 
@@ -537,11 +542,20 @@ bool all_bytes_ff(const std::vector<uint8_t>& ws, size_t offset, size_t bytes) {
   return true;
 }
 
-// Row `token` of a_mat and aqk_mat of every head still carries the poison pattern.
+// Row `token` of every [H][T][*] section of every head still carries the poison pattern.
 bool matrices_untouched(const std::vector<uint8_t>& ws, const Layout& L, int tokens, int token) {
+  struct Section {
+    size_t offset;
+    size_t row_bytes;
+  };
+  const Section sections[] = {{L.a_mat, kChunk * 4}, {L.aqk_mat, kChunk * 4},  {L.a_bar, kChunk * 2},
+                              {L.p_mat, kChunk * 2}, {L.k_tilde, kDim * 2},    {L.q_tilde, kDim * 2},
+                              {L.k_gate, kDim * 2}};
   for (int head = 0; head < kHeads; ++head) {
-    const size_t at = (static_cast<size_t>(head) * tokens + token) * kChunk * 4;
-    if (!all_bytes_ff(ws, L.a_mat + at, kChunk * 4) || !all_bytes_ff(ws, L.aqk_mat + at, kChunk * 4)) return false;
+    for (const Section& sec : sections) {
+      const size_t at = (static_cast<size_t>(head) * tokens + token) * sec.row_bytes;
+      if (!all_bytes_ff(ws, sec.offset + at, sec.row_bytes)) return false;
+    }
   }
   return true;
 }
@@ -664,6 +678,124 @@ IntraErrors check_intra(const char* label, const std::vector<uint8_t>& ws, const
   return worst_a;
 }
 
+// P2b against the FP64 intermediates of kda_chunk_ref.h, computed from the q_norm / k_norm / g_cum / beta
+// that P1 left in the workspace (so P2b is judged alone). Error measures:
+//   A_bar   per row: max_j |got - ref| / max_j |ref|            (limit 1e-3; FP16 rounding alone is <= 4.9e-4)
+//   P       per row: max_j |got - ref| / max_j S_j, S_j = sum of the absolute terms of the dot product
+//                    (limit 1e-3; the FP32 matrix error scales with S, FP16 rounding adds <= 4.9e-4 of |ref|)
+//   tiles   per element: |got - ref| / (4.9e-4 |ref| + 3e-8), i.e. in half FP16 ulps (limit 1.05; 3e-8 is half the
+//           FP16 subnormal spacing)
+// Everything the kernel must write as zero (A_bar above the diagonal and beyond the chunk length) must be 0.
+struct P2bErrors {
+  double abar_row = 0, p_row = 0, tile_ulps = 0;
+  size_t non_finite = 0, wrong_zero = 0, rows = 0;
+  size_t worst_token = 0;
+  int worst_head = 0;
+};
+
+void check_p2b(const char* label, const std::vector<uint8_t>& ws, const Layout& L, const Batch& b, int tokens) {
+  const __half* q = reinterpret_cast<const __half*>(ws.data() + L.q_norm);
+  const __half* k = reinterpret_cast<const __half*>(ws.data() + L.k_norm);
+  const float* g = reinterpret_cast<const float*>(ws.data() + L.g_cum);
+  const float* beta = reinterpret_cast<const float*>(ws.data() + L.beta);
+  const __half* a_bar = reinterpret_cast<const __half*>(ws.data() + L.a_bar);
+  const __half* p_mat = reinterpret_cast<const __half*>(ws.data() + L.p_mat);
+  const __half* tiles[3] = {reinterpret_cast<const __half*>(ws.data() + L.k_tilde),
+                            reinterpret_cast<const __half*>(ws.data() + L.q_tilde),
+                            reinterpret_cast<const __half*>(ws.data() + L.k_gate)};
+  std::vector<P2bErrors> per_head(kHeads);
+  auto worker = [&](int head_lo, int head_hi) {
+    for (int head = head_lo; head < head_hi; ++head) {
+      P2bErrors& e = per_head[head];
+      int seq_begin = 0;
+      for (size_t s = 0; s < b.lens.size(); ++s) {
+        const int seq_len = b.lens[s];
+        if (b.slots[s] >= 0) {
+          for (int c0 = 0; c0 < seq_len; c0 += kChunk) {
+            const int len = std::min(kChunk, seq_len - c0);
+            kda_ref::ChunkOperands op;
+            op.len = len;
+            op.q.resize(static_cast<size_t>(len) * kDim);
+            op.k = op.g = op.q;
+            op.beta.resize(len);
+            for (int i = 0; i < len; ++i) {
+              const size_t ti = static_cast<size_t>(seq_begin + c0 + i);
+              op.beta[i] = beta[ti * kHeads + head];
+              for (int c = 0; c < kDim; ++c) {
+                const size_t src = (ti * kHeads + head) * kDim + c, dst = static_cast<size_t>(i) * kDim + c;
+                op.q[dst] = h2d(q[src]);
+                op.k[dst] = h2d(k[src]);
+                op.g[dst] = static_cast<double>(g[src]);
+              }
+            }
+            const kda_ref::ChunkTerms terms = kda_ref::chunk_terms(op);
+            for (int i = 0; i < len; ++i) {
+              const size_t ti = static_cast<size_t>(seq_begin + c0 + i);
+              const size_t row = (static_cast<size_t>(head) * tokens + ti) * kChunk;
+              double ref_max = 0, mag_max = 0, abar_diff = 0, p_diff = 0;
+              for (int j = 0; j < kChunk; ++j) {
+                const bool inside = j <= i;
+                const double ref_ab = inside ? terms.a_bar[static_cast<size_t>(i) * len + j] : 0.0;
+                const double ref_p = inside ? terms.aqk[static_cast<size_t>(i) * len + j] : 0.0;
+                const double got_ab = h2d(a_bar[row + j]), got_p = h2d(p_mat[row + j]);
+                if (!std::isfinite(got_ab) || !std::isfinite(got_p)) ++e.non_finite;
+                if (!inside && (got_ab != 0.0 || got_p != 0.0)) ++e.wrong_zero;
+                ref_max = std::max(ref_max, std::fabs(ref_ab));
+                mag_max = std::max(mag_max, inside ? terms.aqk_abs[static_cast<size_t>(i) * len + j] : 0.0);
+                abar_diff = std::max(abar_diff, std::fabs(got_ab - ref_ab));
+                p_diff = std::max(p_diff, std::fabs(got_p - ref_p));
+              }
+              const double abar_err = abar_diff / ref_max, p_err = mag_max > 0 ? p_diff / mag_max : p_diff;
+              if (abar_err > e.abar_row) {
+                e.worst_token = ti;
+                e.worst_head = head;
+              }
+              e.abar_row = std::max(e.abar_row, abar_err);
+              e.p_row = std::max(e.p_row, p_err);
+              ++e.rows;
+              const std::vector<double>* refs[3] = {&terms.k_tilde, &terms.q_tilde, &terms.k_gate};
+              for (int t = 0; t < 3; ++t) {
+                const __half* got_row = tiles[t] + row / kChunk * kDim;
+                for (int c = 0; c < kDim; ++c) {
+                  const double ref = (*refs[t])[static_cast<size_t>(i) * kDim + c], got = h2d(got_row[c]);
+                  if (!std::isfinite(got)) ++e.non_finite;
+                  e.tile_ulps = std::max(e.tile_ulps, std::fabs(got - ref) / (4.9e-4 * std::fabs(ref) + 3e-8));
+                }
+              }
+            }
+          }
+        }
+        seq_begin += seq_len;
+      }
+    }
+  };
+  const int n_threads = 8;
+  std::vector<std::thread> pool;
+  for (int i = 0; i < n_threads; ++i) pool.emplace_back(worker, i * kHeads / n_threads, (i + 1) * kHeads / n_threads);
+  for (auto& th : pool) th.join();
+  P2bErrors all;
+  for (const P2bErrors& e : per_head) {
+    all.non_finite += e.non_finite;
+    all.wrong_zero += e.wrong_zero;
+    all.rows += e.rows;
+    all.tile_ulps = std::max(all.tile_ulps, e.tile_ulps);
+    all.p_row = std::max(all.p_row, e.p_row);
+    if (e.abar_row > all.abar_row) {
+      all.abar_row = e.abar_row;
+      all.worst_token = e.worst_token;
+      all.worst_head = e.worst_head;
+    }
+  }
+  std::printf("    %-26s A_bar: err=%.2e | P: err=%.2e | tiles: %.2f half-ulps | nan/inf=%zu nonzero_outside=%zu (rows=%zu)\n",
+              label, all.abar_row, all.p_row, all.tile_ulps, all.non_finite, all.wrong_zero, all.rows);
+  CHECK(all.non_finite == 0, "%s: non-finite entries in A_bar / P / tiles", label);
+  CHECK(all.wrong_zero == 0, "%s: A_bar / P not zero above the diagonal", label);
+  CHECK(all.abar_row <= 1e-3, "%s: A_bar row error %.3e > 1e-3 (token %zu head %d)", label, all.abar_row,
+        all.worst_token, all.worst_head);
+  CHECK(all.p_row <= 1e-3, "%s: P row error %.3e > 1e-3", label, all.p_row);
+  CHECK(all.tile_ulps <= 1.05, "%s: tile error %.2f half-ulps > 1.05", label, all.tile_ulps);
+}
+
 // P1 against FP64 for tokens [first, first + sum(lens)) of `in`, laid out as the call sees them.
 void run_p1_case(OnecatStream st, const char* label, const Inputs& in, const GpuInputs& g, int first,
                  const Batch& b) {
@@ -750,6 +882,7 @@ void run_p1_case(OnecatStream st, const char* label, const Inputs& in, const Gpu
     rel_begin += len;
   }
   check_intra(label, ws, L, b, call.tokens);
+  check_p2b(label, ws, L, b, call.tokens);
 
   // Output and state belong to later stages: they must not have been touched.
   const auto out = call.out.get();
@@ -762,8 +895,8 @@ void run_p1_case(OnecatStream st, const char* label, const Inputs& in, const Gpu
 }
 
 void test_p1(OnecatStream st) {
-  std::printf("[P1, P2a] g_cum / beta / normalised q,k and A / Aqk vs CPU FP64 (chunk forward currently ends UNSUPPORTED)\n");
-  std::printf("  PENDING: chunk output and state stages (plan steps 6-8) are not implemented\n");
+  std::printf("[P1, P2a, P2b] g_cum / beta / normalised q,k, A / Aqk and A_bar / P / tiles vs CPU FP64 (chunk forward currently ends UNSUPPORTED)\n");
+  std::printf("  PENDING: chunk output and state stages (plan steps 7-8) are not implemented\n");
   const Inputs in = make_inputs(1024, 7);
   const GpuInputs g(in);
   run_p1_case(st, "M1 1x1024", in, g, 0, Batch{{1024}, {0}});
