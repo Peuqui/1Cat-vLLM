@@ -274,6 +274,7 @@ pub async fn onecat_status_handler(State(state): State<ServeState>) -> Json<Valu
         "devices": plan.devices,
         "gpu_name": plan.gpu_name,
         "sm_version": plan.sm_version,
+        "pp_stages": plan.pp_stages,
         "nvlink_full_mesh": plan.nvlink_full_mesh,
         "inference": {
             "prefill_tps": st.last_prefill_tps,

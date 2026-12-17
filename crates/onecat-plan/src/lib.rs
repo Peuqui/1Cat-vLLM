@@ -6,10 +6,14 @@ pub mod backend;
 pub mod capabilities;
 mod capacity;
 pub mod config;
+mod generic_budget;
+mod glm_budget;
 pub mod inkling2_layout;
 pub mod lane;
+mod layer_types;
 pub mod model_config;
 pub mod plan;
+mod pp_stages;
 mod qwen4_budget;
 mod vram_budget;
 
@@ -28,4 +32,5 @@ pub use model_config::{LayerKind, ModelConfig, ModelFamily, QuantScheme};
 pub use plan::{
     ContextCapacityBounds, DEFAULT_GRAPH_BUCKETS, KernelSelection, SM70ExecutionPlan, VramBudget,
 };
+pub use pp_stages::{PpStage, PpStagePlan};
 pub use vram_budget::{DEFAULT_AUTO_MAX_CONCURRENCY, format_tight_capacity_warning};

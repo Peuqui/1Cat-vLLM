@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM 2.3.0 — Per-rank VRAM budget of the non-Qwen4 model families (pure Rust).
+
+use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
+use crate::capacity::VramBudget;
+use crate::config::EngineConfig;
+use crate::model_config::{ModelConfig, ModelFamily};
+use crate::pp_stages::StageShare;
+use crate::vram_budget::{
+    GIB, MIB, bytes_per_linear_param, estimate_dcp_scratch_bytes, gdn_slot_bytes_per_rank,
+};
+
+/// Preserved deterministic VRAM budget for non-Qwen4 model families (`Qwen35Dense`,
+/// `DeepseekV41`, `Inkling2`, `Gemma4`, `Llama/Qwen2/Qwen3`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_generic_vram_budget(
+    config: &EngineConfig,
+    model_cfg: &ModelConfig,
+    spec_budget: (SpecAccelPolicy, usize),
+    dcp_size: usize,
+    prefill_chunk: usize,
+    share: StageShare,
+    total_vram_bytes: u64,
+    free_vram_bytes: u64,
+    pack_probe: Option<OnecwPackProbe>,
+) -> VramBudget {
+    let (_spec_policy, mtp_steps) = spec_budget;
+    let requested_bytes = ((total_vram_bytes as f64) * f64::from(config.gpu_memory_util)) as u64;
+    let usable_vram_bytes = requested_bytes.min(free_vram_bytes);
+    let bpe = bytes_per_linear_param(model_cfg);
+
+    let tp = config.tp_size as f64;
+    let h = model_cfg.hidden_size as f64;
+    let embed_and_lm_bytes = stage_embed_head_bytes(model_cfg, config.tp_size, share);
+
+    let n_gdn = model_cfg.num_gdn_layers() as f64;
+    let n_full = model_cfg.num_full_attention_layers() as f64;
+    let gdn_params_per_layer = h
+        * ((model_cfg.gdn_qkv_dim()
+            + model_cfg.gdn_v_dim()
+            + 2 * model_cfg.linear_num_value_heads
+            + model_cfg.gdn_v_dim()) as f64);
+    let q_mult = if model_cfg.attn_output_gate { 2.0 } else { 1.0 };
+    let full_q_dim = (model_cfg.num_attention_heads * model_cfg.head_dim) as f64;
+    let full_kv_dim = (model_cfg.num_key_value_heads * model_cfg.head_dim) as f64;
+    let full_params_per_layer = h * (q_mult * full_q_dim + 2.0 * full_kv_dim + full_q_dim);
+    let mlp_params_per_layer = mlp_params_per_layer(model_cfg);
+    let total_linear_params = n_gdn * gdn_params_per_layer
+        + n_full * full_params_per_layer
+        + (model_cfg.num_hidden_layers as f64) * mlp_params_per_layer;
+    let layer_fraction = share.num_layers as f64 / model_cfg.num_hidden_layers as f64;
+    let sharded_linear_bytes = (total_linear_params * layer_fraction / tp) * bpe;
+
+    let mtp_weight_bytes = if mtp_steps > 0 {
+        if model_cfg.family == ModelFamily::DeepseekV41 {
+            2.0 * (GIB as f64)
+        } else if model_cfg.family == ModelFamily::Inkling2 {
+            let n_mtp = model_cfg.mtp_num_hidden_layers.max(1) as f64;
+            let dense_mlp =
+                3.0 * h * (model_cfg.intermediate_size.max(model_cfg.hidden_size * 4) as f64);
+            ((n_mtp * (full_params_per_layer + dense_mlp) / tp) * 2.0) + (0.6 * (GIB as f64))
+        } else {
+            let mtp_fc_params = 2.0 * h * h;
+            ((mtp_fc_params + full_params_per_layer + mlp_params_per_layer) / tp) * 2.0
+        }
+    } else {
+        0.0
+    };
+    let aux_vision_ple_bytes = if model_cfg.family == ModelFamily::Gemma4 {
+        let ple_bytes = if model_cfg.num_experts == 0 && model_cfg.hidden_size <= 2560 {
+            (model_cfg.vocab_size as f64) * (model_cfg.num_hidden_layers as f64) * 256.0 * 2.0
+        } else {
+            0.0
+        };
+        ple_bytes + (1.5 * (GIB as f64))
+    } else if model_cfg.family == ModelFamily::Inkling2 && model_cfg.loop_extra_kv_layers > 0 {
+        1.5 * (GIB as f64)
+    } else {
+        0.0
+    };
+    let formula_weights_bytes =
+        ((embed_and_lm_bytes + sharded_linear_bytes + mtp_weight_bytes + aux_vision_ple_bytes)
+            * 1.03)
+            .ceil() as u64;
+    let estimated_weights_bytes =
+        match pack_probe.filter(|p| p.arena_bytes > 0 && config.pp_size <= 1) {
+            Some(p) => p.arena_bytes,
+            None => formula_weights_bytes,
+        };
+
+    let max_tokens = prefill_chunk.max(config.max_concurrency).max(256) as u64;
+    let inter_local = (model_cfg.intermediate_size / config.tp_size).max(1024) as u64;
+    let h_u64 = model_cfg.hidden_size as u64;
+    let act_buffers = max_tokens * (8 * h_u64 + 4 * inter_local) * 2;
+    let logits_bytes = (config.max_concurrency.max(16) as u64) * (model_cfg.vocab_size as u64) * 4;
+    let largest_w_fp16 = (2 * inter_local).max(h_u64) * h_u64 * 2;
+    let fused_gu_extra = max_tokens * (2 * inter_local) * 2;
+    let prefill_fused_gu_ws = largest_w_fp16.saturating_add(fused_gu_extra).min(256 * MIB);
+    let gdn_wy_ws = if model_cfg.num_gdn_layers() > 0 {
+        let k_h = (model_cfg.linear_num_key_heads / config.tp_size).max(1) as u64;
+        let v_h = (model_cfg.linear_num_value_heads / config.tp_size).max(1) as u64;
+        max_tokens.saturating_mul(k_h * 512 + v_h * 1160)
+    } else {
+        0
+    };
+    let fp8_prepack_ws = largest_w_fp16 / 2;
+    let dequant_workspace: u64 = (256 * MIB).max(
+        prefill_fused_gu_ws
+            .max(gdn_wy_ws)
+            .max(fp8_prepack_ws)
+            .saturating_add(4 * MIB),
+    );
+    let cuda_runtime_overhead: u64 = 512 * MIB;
+    let local_q = (model_cfg.num_attention_heads / config.tp_size).max(1);
+    let dcp_scratch_bytes = estimate_dcp_scratch_bytes(
+        config.tp_size,
+        dcp_size,
+        max_tokens as usize,
+        local_q,
+        model_cfg.head_dim,
+    );
+    let activation_workspace_bytes =
+        act_buffers + logits_bytes + dequant_workspace + cuda_runtime_overhead + dcp_scratch_bytes;
+
+    let gdn_replay = gdn_replay_enabled(model_cfg, mtp_steps);
+    let gdn_slots = recurrent_slot_count(config, model_cfg, mtp_steps);
+    let local_qkv = (model_cfg.gdn_qkv_dim() / config.tp_size) as u64;
+    let local_k_heads = (model_cfg.linear_num_key_heads / config.tp_size) as u64;
+    let local_v_heads = (model_cfg.linear_num_value_heads / config.tp_size) as u64;
+    let gdn_slot_bytes = gdn_slot_bytes_per_rank(model_cfg, config.tp_size);
+    let gdn_prefix_slots = prefix_snapshot_slots(config, gdn_slot_bytes);
+    let gdn_replay_bytes = if gdn_replay && model_cfg.num_gdn_layers() > 0 {
+        let spec_b = config.max_concurrency.clamp(1, 16) as u64;
+        let per_layer =
+            2 * spec_b * 8 * (local_k_heads * 512 + local_v_heads * 520 + local_qkv * 2);
+        (model_cfg.num_gdn_layers() as u64) * per_layer
+    } else {
+        0
+    };
+    let gdn_state_bytes = (gdn_slots + gdn_prefix_slots) * gdn_slot_bytes + gdn_replay_bytes;
+
+    let reserved = estimated_weights_bytes
+        .saturating_add(activation_workspace_bytes)
+        .saturating_add(gdn_state_bytes);
+    let kv_cache_bytes = usable_vram_bytes.saturating_sub(reserved);
+
+    let mtp_kv_layers = match (mtp_steps > 0, model_cfg.family) {
+        (true, ModelFamily::Inkling2) => model_cfg.mtp_num_hidden_layers.max(1) as u64,
+        (true, _) => 1u64,
+        (false, _) => 0u64,
+    };
+    let local_full_layers = share.kv_layers(model_cfg);
+    let full_layers = (local_full_layers as u64 + mtp_kv_layers).max(1);
+    let local_kv_heads = (model_cfg.num_key_value_heads / config.tp_size).max(1) as u64;
+    let head_dim = model_cfg.head_dim as u64;
+    let block_size = config.block_size as u64;
+    let kv_bpe_x2 = config.kv_codec.bytes_per_elem_x2() as u64;
+    let data_per_kv = (block_size * local_kv_heads * head_dim * kv_bpe_x2) / 2;
+    let scale_per_kv = if config.kv_codec.has_scales() {
+        block_size * local_kv_heads * 4
+    } else {
+        0
+    };
+    let dcp_div = dcp_size.max(1) as u64;
+    let (eff_kv_bytes, swa_fixed_bytes, kv_block_bytes) =
+        if model_cfg.family == ModelFamily::DeepseekV41 {
+            // Per-64-group symmetric INT8 compressed KV (512B + 32B scales = 544B/row) +
+            // INT8 indexer K (128B + 8B scales = 136B/row) = 680B/comp_row, sharded across DCP.
+            // The 128-token FP16 sliding window lives in a fixed ~185 MiB ring (0 bytes/KV-block).
+            // On PP=4 (10,10,10,10), every stage owns 1.0 comp_row/token (2x ratio-2 or 1x ratio-1);
+            // single-stage PP=1 owns 2.5 comp_rows/token (3x ratio-2 + 1x ratio-1).
+            let comp_rows_per_block = if config.pp_size >= 4 && model_cfg.num_hidden_layers == 40 {
+                block_size
+            } else {
+                (block_size * 5) / 2
+            };
+            (
+                kv_cache_bytes,
+                0u64,
+                (comp_rows_per_block * 680).div_ceil(dcp_div),
+            )
+        } else if model_cfg.family == ModelFamily::Inkling2 && local_full_layers > 8 {
+            let global_main = (local_full_layers / 6).max(1);
+            let swa_main = local_full_layers.saturating_sub(global_main);
+            let global_mtp = usize::from(mtp_steps > 0);
+            let swa_mtp = if mtp_steps > 0 {
+                (mtp_kv_layers as usize).saturating_sub(1)
+            } else {
+                0
+            };
+            let max_swa_window = if mtp_steps > 0 { 1032 } else { 1024 };
+            let num_prefix_slots = if config.enable_prefix_cache { 16 } else { 0 };
+            let layout = crate::Inkling2CacheLayout::resolve(
+                global_main,
+                swa_main,
+                global_mtp,
+                swa_mtp,
+                config.kv_codec,
+                config.block_size,
+                local_kv_heads as usize,
+                head_dim as usize,
+                max_swa_window,
+                prefill_chunk.max(mtp_steps + 1),
+                config.max_concurrency.clamp(1, 64),
+                num_prefix_slots,
+            );
+            let swa_fixed = layout.total_swa_fixed_bytes as u64;
+            let extra_scratch = (if mtp_steps > 0 { 640 } else { 256 }
+                + if model_cfg.loop_extra_kv_layers > 0 {
+                    192
+                } else {
+                    0
+                })
+                * MIB;
+            let fixed_reserve = swa_fixed.saturating_add(extra_scratch);
+            (
+                kv_cache_bytes.saturating_sub(fixed_reserve),
+                fixed_reserve,
+                (layout.total_global_bytes_per_block as u64).max(1),
+            )
+        } else {
+            (
+                kv_cache_bytes,
+                0u64,
+                full_layers * 2 * (data_per_kv + scale_per_kv),
+            )
+        };
+    let num_kv_blocks = eff_kv_bytes.checked_div(kv_block_bytes).unwrap_or(0) as usize;
+    let kv_capacity_tokens = num_kv_blocks
+        .saturating_sub(1)
+        .saturating_mul(config.block_size);
+
+    VramBudget {
+        total_vram_bytes,
+        usable_vram_bytes,
+        estimated_weights_bytes,
+        activation_workspace_bytes,
+        gdn_state_bytes,
+        kv_cache_bytes: (num_kv_blocks as u64)
+            .saturating_mul(kv_block_bytes)
+            .saturating_add(swa_fixed_bytes),
+        kv_block_bytes,
+        num_kv_blocks,
+        kv_capacity_tokens,
+    }
+}
+
+/// Whether MTP verify replays the GDN state from a per-step buffer instead of extra state slots.
+pub(crate) fn gdn_replay_enabled(model_cfg: &ModelConfig, mtp_steps: usize) -> bool {
+    mtp_steps > 0
+        && mtp_steps < 8
+        && model_cfg.linear_key_head_dim == 128
+        && model_cfg.linear_value_head_dim == 128
+        && model_cfg.linear_conv_kernel_dim == 4
+}
+
+/// Sequence slots of the recurrent state (live sequences, MTP rollback copies, one scratch slot).
+pub(crate) fn recurrent_slot_count(
+    config: &EngineConfig,
+    model_cfg: &ModelConfig,
+    mtp_steps: usize,
+) -> u64 {
+    let mtp_slots = if mtp_steps > 0 && !gdn_replay_enabled(model_cfg, mtp_steps) {
+        (config.max_concurrency.clamp(1, 16) * (mtp_steps + 2) + 4) as u64
+    } else {
+        0
+    };
+    ((config.max_concurrency + 4) as u64).max(mtp_slots) + 1
+}
+
+/// Prefix-cache snapshot slots of the recurrent state: a 384 MiB budget, at most 16 slots.
+pub(crate) fn prefix_snapshot_slots(config: &EngineConfig, slot_bytes: u64) -> u64 {
+    if config.enable_prefix_cache && slot_bytes > 0 {
+        ((384 * MIB) / slot_bytes).min(16)
+    } else {
+        0
+    }
+}
+
+/// Parameters of a feed-forward block of the model's usual kind (routed plus shared experts, or
+/// dense when the model has no experts).
+pub(crate) fn mlp_params_per_layer(model_cfg: &ModelConfig) -> f64 {
+    let h = model_cfg.hidden_size as f64;
+    if model_cfg.num_experts > 0 {
+        (model_cfg.num_experts as f64) * 3.0 * h * (model_cfg.moe_intermediate_size as f64)
+            + 3.0 * h * (model_cfg.shared_expert_intermediate_size as f64)
+    } else {
+        3.0 * h * (model_cfg.intermediate_size as f64)
+    }
+}
+
+/// Parameters of the feed-forward block of `layer`: dense when the config marks the layer so.
+pub(crate) fn mlp_params_of_layer(model_cfg: &ModelConfig, layer: usize) -> f64 {
+    if model_cfg
+        .dense_mlp_layers
+        .get(layer)
+        .copied()
+        .unwrap_or(false)
+    {
+        3.0 * model_cfg.hidden_size as f64 * model_cfg.intermediate_size as f64
+    } else {
+        mlp_params_per_layer(model_cfg)
+    }
+}
+
+/// Embedding and LM head bytes a stage holds. The embedding sits on the first stage and the head on
+/// the last; a tied head is the embedding matrix again, so a last stage that is not also the first
+/// pays for its own copy.
+pub(crate) fn stage_embed_head_bytes(
+    model_cfg: &ModelConfig,
+    tp_size: usize,
+    share: StageShare,
+) -> f64 {
+    let vocab_bytes = (model_cfg.vocab_size as f64) * (model_cfg.hidden_size as f64) * 2.0;
+    let lm_head_bytes = if model_cfg.tie_word_embeddings {
+        0.0
+    } else if tp_size > 1 && model_cfg.vocab_size.is_multiple_of(tp_size) {
+        vocab_bytes / tp_size as f64
+    } else {
+        vocab_bytes
+    };
+    let embed = if share.is_first { vocab_bytes } else { 0.0 };
+    let head = match (model_cfg.tie_word_embeddings, share.is_first, share.is_last) {
+        (_, _, false) | (true, true, true) => 0.0,
+        (true, false, true) => vocab_bytes,
+        (false, _, true) => lm_head_bytes,
+    };
+    embed + head
+}
