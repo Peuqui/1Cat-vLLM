@@ -56,12 +56,6 @@ impl Glm5IndexerSpec {
         }
     }
 
-    /// Tokens of an indexer ring: the unfinished pool before a step (at most `pool - 1` tokens)
-    /// plus the step's own decode tokens (`1 + spec_tokens`), rounded up to a pool multiple.
-    pub fn ring_tokens(&self, spec_tokens: usize) -> i32 {
-        (self.pool as usize + spec_tokens).next_multiple_of(self.pool as usize) as i32
-    }
-
     pub fn topk_pools(&self) -> i32 {
         self.topk / self.pool
     }
@@ -94,7 +88,7 @@ pub struct Glm5IndexerCache {
 
 impl Glm5IndexerCache {
     /// `ring_size` is a multiple of `pool` that covers the pool plus the tokens a step may
-    /// speculate (`ring_tokens`).
+    /// speculate (`onecat_plan::indexer_ring_tokens`).
     pub fn new(
         sess: &Session,
         spec: &Glm5IndexerSpec,

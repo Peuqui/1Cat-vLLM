@@ -6,7 +6,9 @@
 // `stage_tests.rs`; skipped when `GLM_CHECKPOINT_DIR` is unset.
 
 use anyhow::Result;
-use onecat_plan::{ModelConfig, kda_slot_bytes, mla_kv_bytes_per_block, mla_slot_bytes};
+use onecat_plan::{
+    ModelConfig, indexer_ring_tokens, kda_slot_bytes, mla_kv_bytes_per_block, mla_slot_bytes,
+};
 
 use super::stage_tests::{checkpoint, session};
 use super::{Glm5LayerSpec, Glm5MlaCache};
@@ -17,7 +19,7 @@ const NUM_BLOCKS: i32 = 3;
 const NUM_SLOTS: i32 = 5;
 
 /// Bytes per KV block and per indexer slot of one MLA layer as `Glm5MlaCache` allocates them, with
-/// the ring the runner derives for `mtp_steps` speculative tokens.
+/// the ring of `mtp_steps` speculative tokens (one formula for planner and runner).
 #[test]
 fn mla_budget_formulas_match_the_allocation() -> Result<()> {
     let Some(checkpoint) = checkpoint() else {
@@ -34,7 +36,7 @@ fn mla_budget_formulas_match_the_allocation() -> Result<()> {
             BLOCK_SIZE,
             NUM_BLOCKS,
             NUM_SLOTS,
-            spec.mla.indexer.ring_tokens(mtp_steps),
+            indexer_ring_tokens(&cfg, mtp_steps) as i32,
             stream,
         )?;
         let per_block = (cache.latent.len() + cache.indexer.pools.len()) / NUM_BLOCKS as usize;

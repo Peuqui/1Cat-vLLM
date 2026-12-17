@@ -26,7 +26,7 @@ pub use backend::{
 };
 pub use capabilities::ModelCapabilities;
 pub use config::{DEFAULT_PREFILL_OVERLAP_MIN_TOKENS, EngineConfig, KvCodecKind};
-pub use glm_budget::{kda_slot_bytes, mla_kv_bytes_per_block, mla_slot_bytes};
+pub use glm_budget::{indexer_ring_tokens, kda_slot_bytes, mla_kv_bytes_per_block, mla_slot_bytes};
 pub use inkling2_layout::Inkling2CacheLayout;
 pub use lane::{PrefillLanePlan, PrefillLaneTier};
 pub use model_config::{LayerKind, ModelConfig, ModelFamily, QuantScheme};

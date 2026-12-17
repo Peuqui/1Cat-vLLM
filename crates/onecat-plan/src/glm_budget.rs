@@ -53,10 +53,10 @@ pub fn mla_kv_bytes_per_block(model_cfg: &ModelConfig, block_size: usize) -> u64
     latent + pools
 }
 
-/// Tokens per indexer ring, as `Glm5Runner` sizes it: the unfinished pool before a step (at most
+/// Tokens per indexer ring, the one formula the planner and `Glm5Runner` size it with: the unfinished pool before a step (at most
 /// `index_kpool - 1` tokens) plus the step's own decode tokens (`1 + mtp_steps`), rounded up to a
 /// pool multiple.
-fn indexer_ring_tokens(model_cfg: &ModelConfig, mtp_steps: usize) -> usize {
+pub fn indexer_ring_tokens(model_cfg: &ModelConfig, mtp_steps: usize) -> usize {
     (model_cfg.index_kpool + mtp_steps).next_multiple_of(model_cfg.index_kpool)
 }
 

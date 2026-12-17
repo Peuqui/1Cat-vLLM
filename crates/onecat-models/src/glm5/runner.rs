@@ -17,7 +17,7 @@ use anyhow::{Result, bail};
 use onecat_ops::{DeviceMutPtr, DevicePtr, Session};
 use onecat_plan::{
     LayerKind, LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig, ModelFamily, SM70ExecutionPlan,
-    VramBudget,
+    VramBudget, indexer_ring_tokens,
 };
 use onecat_weights::WeightArena;
 
@@ -133,7 +133,7 @@ impl Glm5Runner {
             max_context: config.max_context as i32,
             block_size,
             num_blocks: total_kv_blocks as i32,
-            indexer_ring: spec.mla.indexer.ring_tokens(config.spec_tokens),
+            indexer_ring: indexer_ring_tokens(model_cfg, config.spec_tokens) as i32,
         };
         let scratch = Glm5StageScratch::new(sess, &stage, &capacity, stream)?;
         let state = Glm5StageState::new(sess, &stage, &capacity, &kda_pool, stream)?;
