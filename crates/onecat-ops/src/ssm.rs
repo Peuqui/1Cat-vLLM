@@ -4,7 +4,7 @@
 use anyhow::Result;
 use onecat_sys::ffi::{
     OnecatAttnResStackDesc, OnecatGdnSplitDesc, OnecatGdnStepDesc, OnecatGdnVerify3In1Desc,
-    OnecatKdaRecurrentDesc, OnecatLoopControllerDesc, OnecatSconvDynamicDesc,
+    OnecatKdaChunkDesc, OnecatKdaRecurrentDesc, OnecatLoopControllerDesc, OnecatSconvDynamicDesc,
     OnecatSconvResidualDesc, OnecatSconvStepDesc, OnecatStream,
 };
 use onecat_sys::{Session, check, ffi};
@@ -70,6 +70,20 @@ pub fn sconv_forward(
 pub fn kda_recurrent_forward(desc: &OnecatKdaRecurrentDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_kda_recurrent_forward(desc, stream) })?;
     Ok(())
+}
+
+/// Chunked KDA prefill. Not implemented yet: the call runs the prep stage and then reports
+/// `Unsupported`; nothing in the model uses it.
+#[inline]
+pub fn kda_chunk_prefill_forward(desc: &OnecatKdaChunkDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_kda_chunk_prefill_forward(desc, stream) })?;
+    Ok(())
+}
+
+/// Workspace bytes `kda_chunk_prefill_forward` needs for `num_tokens` tokens over all sequences.
+#[inline]
+pub fn kda_chunk_workspace_bytes(num_tokens: i32, num_heads: i32) -> usize {
+    unsafe { ffi::onecat_kda_chunk_workspace_bytes(num_tokens, num_heads) }
 }
 
 /// `out = rms_norm(x) * weight * sigmoid(gate)` per row of 128 values (the KDA head size).

@@ -1,0 +1,560 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM 2.3.0 — KDA chunked prefill: oracle, stage tests and micro-benchmark.
+//
+// 1. Oracle: the recurrent kernel against a CPU FP64 model (cases M1, M4). The chunk kernel is later
+//    judged against the same model.
+// 2. Prep stage P1 of onecat_kda_chunk_prefill_forward (g_cum, beta, normalised q/k) against FP64
+//    for M1..M4. The workspace is filled with 0xFF (NaN) first, so a kernel that writes nothing fails.
+// 3. Launcher contract: a gate floor below -5.4 and a short workspace are rejected.
+// 4. PENDING: the chunk kernel does not produce `output` / `ssm_state` yet; the forward must say
+//    ONECAT_ERR_UNSUPPORTED. This test fails the day it stops saying so, which forces the
+//    oracle comparison of steps 7/8 to be added here.
+//
+// `--bench` adds the micro-benchmark of the recurrent kernel (1 sequence, 64 heads).
+// STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups.
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <numeric>
+#include <random>
+#include <thread>
+#include <vector>
+
+#include "onecat/ops_ssm.h"
+#include "onecat/runtime.h"
+
+namespace {
+
+constexpr int kHeads = 64;
+constexpr int kDim = 128;
+constexpr int kInner = kHeads * kDim;
+constexpr int kQkvStride = 3 * kInner;  // glm5/kda.rs: qkv_row_stride = 3 * inner
+constexpr int kBetaStride = kHeads + 2 * kDim;  // glm5 bfg_width: beta | f_a | g_a
+constexpr float kLowerBound = -5.0f;
+constexpr int kChunk = 64;
+
+int g_failures = 0;
+
+#define CHECK(cond, ...)                                      \
+  do {                                                        \
+    if (!(cond)) {                                            \
+      std::fprintf(stderr, "[FAIL] %s:%d: ", __FILE__, __LINE__); \
+      std::fprintf(stderr, __VA_ARGS__);                      \
+      std::fprintf(stderr, "\n");                             \
+      ++g_failures;                                           \
+    }                                                         \
+  } while (0)
+
+#define CUDA_OK(expr)                                                         \
+  do {                                                                        \
+    cudaError_t _e = (expr);                                                  \
+    if (_e != cudaSuccess) {                                                  \
+      std::fprintf(stderr, "[FAIL] %s:%d: %s -> %s\n", __FILE__, __LINE__,    \
+                   #expr, cudaGetErrorString(_e));                            \
+      std::exit(1);                                                           \
+    }                                                                         \
+  } while (0)
+
+template <typename T>
+struct Dev {
+  T* p = nullptr;
+  size_t n = 0;
+  explicit Dev(size_t count) : n(count) { CUDA_OK(cudaMalloc(&p, count * sizeof(T))); }
+  explicit Dev(const std::vector<T>& h) : Dev(h.size()) {
+    CUDA_OK(cudaMemcpy(p, h.data(), n * sizeof(T), cudaMemcpyHostToDevice));
+  }
+  Dev(const Dev&) = delete;
+  Dev& operator=(const Dev&) = delete;
+  ~Dev() { cudaFree(p); }
+  std::vector<T> get() const {
+    std::vector<T> h(n);
+    CUDA_OK(cudaMemcpy(h.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
+    return h;
+  }
+};
+
+// ---- inputs of a whole test sequence of tokens, shared by GPU and CPU ----
+struct Inputs {
+  int tokens = 0;
+  std::vector<__half> qkv;       // [T, kQkvStride]
+  std::vector<__half> g_raw;     // [T, kInner]
+  std::vector<__half> beta_raw;  // [T, kBetaStride]
+  std::vector<float> a_log;      // [H]
+  std::vector<float> dt_bias;    // [kInner]
+};
+
+Inputs make_inputs(int tokens, uint32_t seed) {
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> u(-1.5f, 1.5f);
+  std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+  Inputs in;
+  in.tokens = tokens;
+  in.qkv.resize(static_cast<size_t>(tokens) * kQkvStride);
+  in.g_raw.resize(static_cast<size_t>(tokens) * kInner);
+  in.beta_raw.resize(static_cast<size_t>(tokens) * kBetaStride);
+  for (auto& v : in.qkv) v = __float2half(u(rng));
+  for (auto& v : in.g_raw) v = __float2half(u(rng));
+  for (auto& v : in.beta_raw) v = __float2half(u(rng));
+  in.a_log.resize(kHeads);
+  for (auto& v : in.a_log) v = std::log(1.0f + 15.0f * unit(rng));  // KDA init: log U(1, 16)
+  in.dt_bias.resize(kInner);
+  for (auto& v : in.dt_bias) v = u(rng) * 0.5f;
+  return in;
+}
+
+double h2d(__half h) { return static_cast<double>(__half2float(h)); }
+double sigmoid64(double x) { return 1.0 / (1.0 + std::exp(-x)); }
+
+// ---- CPU FP64 model of the recurrent kernel (and of the P1 stage) ----
+// state: [H][V = 128][K = 128]; tokens [t0, t1) form one sequence.
+void cpu_recurrent(const Inputs& in, int t0, int t1, std::vector<double>& state,
+                   std::vector<double>& out) {
+  const double scale = std::pow(static_cast<double>(kDim), -0.5);
+  auto worker = [&](int head_lo, int head_hi) {
+    for (int head = head_lo; head < head_hi; ++head) {
+      double* h = state.data() + static_cast<size_t>(head) * kDim * kDim;
+      const double gate_scale = std::exp(static_cast<double>(in.a_log[head]));
+      for (int t = t0; t < t1; ++t) {
+        const __half* row = in.qkv.data() + static_cast<size_t>(t) * kQkvStride;
+        double q[kDim], k[kDim], decay[kDim];
+        double q_sq = 0, k_sq = 0;
+        for (int c = 0; c < kDim; ++c) {
+          q[c] = h2d(row[head * kDim + c]);
+          k[c] = h2d(row[kInner + head * kDim + c]);
+          q_sq += q[c] * q[c];
+          k_sq += k[c] * k[c];
+        }
+        const double qn = scale / std::sqrt(q_sq + 1e-6);
+        const double kn = 1.0 / std::sqrt(k_sq + 1e-6);
+        for (int c = 0; c < kDim; ++c) {
+          q[c] *= qn;
+          k[c] *= kn;
+          const double g = h2d(in.g_raw[static_cast<size_t>(t) * kInner + head * kDim + c]);
+          decay[c] = std::exp(kLowerBound * sigmoid64(gate_scale * (g + in.dt_bias[head * kDim + c])));
+        }
+        const double beta = sigmoid64(h2d(in.beta_raw[static_cast<size_t>(t) * kBetaStride + head]));
+        for (int r = 0; r < kDim; ++r) {
+          double hk = 0;
+          for (int c = 0; c < kDim; ++c) {
+            h[r * kDim + c] *= decay[c];
+            hk += h[r * kDim + c] * k[c];
+          }
+          const double v = h2d(row[2 * kInner + head * kDim + r]);
+          const double v_new = beta * (v - hk);
+          double o = 0;
+          for (int c = 0; c < kDim; ++c) {
+            h[r * kDim + c] += v_new * k[c];
+            o += h[r * kDim + c] * q[c];
+          }
+          out[(static_cast<size_t>(t) * kHeads + head) * kDim + r] = o;
+        }
+      }
+    }
+  };
+  const int n_threads = 8;
+  std::vector<std::thread> pool;
+  for (int i = 0; i < n_threads; ++i) {
+    pool.emplace_back(worker, i * kHeads / n_threads, (i + 1) * kHeads / n_threads);
+  }
+  for (auto& th : pool) th.join();
+}
+
+struct Errors {
+  double rel_rms = 0, cosine = 1, max_over_rms = 0;
+};
+
+Errors compare(const std::vector<float>& got, const std::vector<double>& ref, size_t lo, size_t hi) {
+  double e2 = 0, r2 = 0, dot = 0, g2 = 0, emax = 0;
+  for (size_t i = lo; i < hi; ++i) {
+    const double g = got[i], r = ref[i], d = g - r;
+    e2 += d * d;
+    r2 += r * r;
+    g2 += g * g;
+    dot += g * r;
+    emax = std::max(emax, std::fabs(d));
+  }
+  const double n = static_cast<double>(hi - lo);
+  const double rms = std::sqrt(r2 / n);
+  Errors e;
+  e.rel_rms = std::sqrt(e2 / n) / rms;
+  e.cosine = dot / (std::sqrt(g2) * std::sqrt(r2));
+  e.max_over_rms = emax / rms;
+  return e;
+}
+
+// ---- GPU side ----
+struct Batch {
+  std::vector<int32_t> lens;
+  std::vector<int32_t> slots;
+};
+
+std::vector<int32_t> query_start(const Batch& b) {
+  std::vector<int32_t> q{0};
+  for (int32_t l : b.lens) q.push_back(q.back() + l);
+  return q;
+}
+
+struct GpuInputs {
+  Dev<__half> qkv, g_raw, beta_raw;
+  Dev<float> a_log, dt_bias;
+  explicit GpuInputs(const Inputs& in)
+      : qkv(in.qkv), g_raw(in.g_raw), beta_raw(in.beta_raw), a_log(in.a_log), dt_bias(in.dt_bias) {}
+};
+
+// Pointers to token `first` of the inputs, as a caller continuing a sequence would pass them.
+template <typename Desc>
+void bind_inputs(Desc& d, const GpuInputs& g, int first) {
+  d.qkv = g.qkv.p + static_cast<size_t>(first) * kQkvStride;
+  d.g_raw = g.g_raw.p + static_cast<size_t>(first) * kInner;
+  d.beta_raw = g.beta_raw.p + static_cast<size_t>(first) * kBetaStride;
+  d.a_log = g.a_log.p;
+  d.dt_bias = g.dt_bias.p;
+  d.head_dim = kDim;
+  d.num_heads = kHeads;
+  d.qkv_row_stride = kQkvStride;
+  d.beta_row_stride = kBetaStride;
+  d.lower_bound = kLowerBound;
+  d.scale = static_cast<float>(std::pow(static_cast<double>(kDim), -0.5));
+}
+
+OnecatKdaRecurrentDesc recurrent_desc(const GpuInputs& g, int first, const Batch& b, int tokens,
+                                      float* state, const int32_t* slots, const int32_t* qsl,
+                                      float* out) {
+  OnecatKdaRecurrentDesc d{};
+  bind_inputs(d, g, first);
+  d.ssm_state = state;
+  d.state_slots = slots;
+  d.query_start_loc = qsl;
+  d.output = out;
+  d.num_seqs = static_cast<int32_t>(b.lens.size());
+  d.num_tokens = tokens;
+  return d;
+}
+
+// Setup copies run on the legacy stream; the session stream must not start before they are done.
+void settle() { CUDA_OK(cudaDeviceSynchronize()); }
+
+size_t state_elems_per_slot() { return static_cast<size_t>(kHeads) * kDim * kDim; }
+
+void report(const char* what, const Errors& e) {
+  std::printf("    %-28s rel_rms=%.3e cosine=%.9f max_err/rms=%.3e\n", what, e.rel_rms, e.cosine,
+              e.max_over_rms);
+}
+
+void expect_close(const char* what, const Errors& e, double rel_rms_max, double cosine_min) {
+  report(what, e);
+  CHECK(std::isfinite(e.rel_rms) && e.rel_rms <= rel_rms_max, "%s: rel_rms %.3e > %.1e", what,
+        e.rel_rms, rel_rms_max);
+  CHECK(e.cosine >= cosine_min, "%s: cosine %.9f < %.6f", what, e.cosine, cosine_min);
+}
+
+// ---- 1. oracle: recurrent kernel against CPU FP64 ----
+void test_oracle(OnecatStream st) {
+  std::printf("[oracle] recurrent kernel vs CPU FP64\n");
+  const double kRms = 1e-4, kCos = 0.99999;
+  {  // M1: one sequence, 1024 tokens, zero state
+    std::printf("  M1: 1 x 1024, state 0\n");
+    const Inputs in = make_inputs(1024, 11);
+    const GpuInputs g(in);
+    Dev<float> state(state_elems_per_slot());
+    CUDA_OK(cudaMemset(state.p, 0, state.n * sizeof(float)));
+    Dev<float> out(static_cast<size_t>(1024) * kInner);
+    const Batch b{{1024}, {0}};
+    const Dev<int32_t> slots(b.slots), qsl(query_start(b));
+    auto d = recurrent_desc(g, 0, b, 1024, state.p, slots.p, qsl.p, out.p);
+    settle();
+    CHECK(onecat_kda_recurrent_forward(&d, st) == ONECAT_OK, "recurrent M1: %s", onecat_last_error());
+    CHECK(onecat_stream_sync(st) == ONECAT_OK, "sync");
+    std::vector<double> ref_state(state_elems_per_slot(), 0.0), ref_out(out.n, 0.0);
+    cpu_recurrent(in, 0, 1024, ref_state, ref_out);
+    const auto got_out = out.get();
+    const auto got_state = state.get();
+    expect_close("M1 output", compare(got_out, ref_out, 0, got_out.size()), kRms, kCos);
+    expect_close("M1 final state", compare(got_state, ref_state, 0, got_state.size()), kRms, kCos);
+  }
+  {  // M4: 300 tokens, then 150 more continuing from the slot state
+    std::printf("  M4: 300 + 150 continuing\n");
+    const Inputs in = make_inputs(450, 44);
+    const GpuInputs g(in);
+    Dev<float> state(state_elems_per_slot());
+    CUDA_OK(cudaMemset(state.p, 0, state.n * sizeof(float)));
+    Dev<float> out(static_cast<size_t>(450) * kInner);
+    const Batch b1{{300}, {0}}, b2{{150}, {0}};
+    const Dev<int32_t> slots(b1.slots), qsl1(query_start(b1)), qsl2(query_start(b2));
+    auto d1 = recurrent_desc(g, 0, b1, 300, state.p, slots.p, qsl1.p, out.p);
+    auto d2 = recurrent_desc(g, 300, b2, 150, state.p, slots.p, qsl2.p,
+                             out.p + static_cast<size_t>(300) * kInner);
+    settle();
+    CHECK(onecat_kda_recurrent_forward(&d1, st) == ONECAT_OK, "recurrent M4a");
+    CHECK(onecat_kda_recurrent_forward(&d2, st) == ONECAT_OK, "recurrent M4b");
+    CHECK(onecat_stream_sync(st) == ONECAT_OK, "sync");
+    std::vector<double> ref_state(state_elems_per_slot(), 0.0), ref_out(out.n, 0.0);
+    cpu_recurrent(in, 0, 450, ref_state, ref_out);
+    const auto got_out = out.get();
+    const auto got_state = state.get();
+    expect_close("M4 output (all 450)", compare(got_out, ref_out, 0, got_out.size()), kRms, kCos);
+    expect_close("M4 output (last 150)",
+                 compare(got_out, ref_out, static_cast<size_t>(300) * kInner, got_out.size()), kRms, kCos);
+    expect_close("M4 final state", compare(got_state, ref_state, 0, got_state.size()), kRms, kCos);
+  }
+}
+
+// ---- 2. P1 stage of the chunk kernel ----
+size_t align256(size_t b) { return (b + 255) / 256 * 256; }
+
+// The documented layout of ops_ssm.h, recomputed independently of the kernel source.
+struct Layout {
+  size_t g_cum, beta, q_norm, k_norm, total;
+};
+Layout expected_layout(int tokens) {
+  const size_t rows = static_cast<size_t>(tokens) * kHeads;
+  Layout l{};
+  l.g_cum = 0;
+  l.beta = l.g_cum + align256(rows * kDim * 4);
+  l.q_norm = l.beta + align256(rows * 4);
+  l.k_norm = l.q_norm + align256(rows * kDim * 2);
+  l.total = l.k_norm + align256(rows * kDim * 2);
+  return l;
+}
+
+struct ChunkCall {
+  Batch b;
+  int tokens = 0;
+  Dev<int32_t> slots, qsl;
+  Dev<float> state, out;
+  Dev<uint8_t> ws;
+  OnecatKdaChunkDesc d{};
+  ChunkCall(const GpuInputs& g, int first, const Batch& batch)
+      : b(batch),
+        tokens(std::accumulate(batch.lens.begin(), batch.lens.end(), 0)),
+        slots(batch.slots),
+        qsl(query_start(batch)),
+        state(state_elems_per_slot() * (std::max(*std::max_element(batch.slots.begin(), batch.slots.end()), 0) + 1)),
+        out(static_cast<size_t>(tokens) * kInner),
+        ws(onecat_kda_chunk_workspace_bytes(tokens, kHeads)) {
+    CUDA_OK(cudaMemset(state.p, 0, state.n * sizeof(float)));
+    CUDA_OK(cudaMemset(out.p, 0, out.n * sizeof(float)));
+    CUDA_OK(cudaMemset(ws.p, 0xFF, ws.n));  // 0xFF bytes are NaN as FP32 and as FP16
+    bind_inputs(d, g, first);
+    d.ssm_state = state.p;
+    d.state_slots = slots.p;
+    d.query_start_loc = qsl.p;
+    d.output = out.p;
+    d.workspace = ws.p;
+    d.workspace_bytes = ws.n;
+    d.num_seqs = static_cast<int32_t>(batch.lens.size());
+    d.num_tokens = tokens;
+    settle();
+  }
+};
+
+bool all_bytes_ff(const std::vector<uint8_t>& ws, size_t offset, size_t bytes) {
+  for (size_t i = 0; i < bytes; ++i) {
+    if (ws[offset + i] != 0xFF) return false;
+  }
+  return true;
+}
+
+// P1 against FP64 for tokens [first, first + sum(lens)) of `in`, laid out as the call sees them.
+void run_p1_case(OnecatStream st, const char* label, const Inputs& in, const GpuInputs& g, int first,
+                 const Batch& b) {
+  ChunkCall call(g, first, b);
+  const Layout L = expected_layout(call.tokens);
+  CHECK(onecat_kda_chunk_workspace_bytes(call.tokens, kHeads) == L.total,
+        "%s: workspace_bytes %zu, documented formula %zu", label,
+        onecat_kda_chunk_workspace_bytes(call.tokens, kHeads), L.total);
+  const OnecatStatus status = onecat_kda_chunk_prefill_forward(&call.d, st);
+  // PENDING: output/state stages are not implemented; see the header comment of this file.
+  CHECK(status == ONECAT_ERR_UNSUPPORTED, "%s: forward returned %d, expected UNSUPPORTED (%s)", label,
+        static_cast<int>(status), onecat_last_error());
+  CHECK(onecat_stream_sync(st) == ONECAT_OK, "%s: sync", label);
+
+  const auto ws = call.ws.get();
+  std::vector<float> g_cum(call.tokens * static_cast<size_t>(kHeads) * kDim),
+      beta(call.tokens * static_cast<size_t>(kHeads));
+  std::memcpy(g_cum.data(), ws.data() + L.g_cum, g_cum.size() * 4);
+  std::memcpy(beta.data(), ws.data() + L.beta, beta.size() * 4);
+  const __half* q_got = reinterpret_cast<const __half*>(ws.data() + L.q_norm);
+  const __half* k_got = reinterpret_cast<const __half*>(ws.data() + L.k_norm);
+
+  const double scale = std::pow(static_cast<double>(kDim), -0.5);
+  double g_rel_max = 0, beta_rel_max = 0, qk_ratio_max = 0;
+  size_t checked = 0, skipped_tokens = 0;
+  int rel_begin = 0;
+  for (size_t s = 0; s < b.lens.size(); ++s) {
+    const int len = b.lens[s];
+    if (b.slots[s] < 0) {
+      for (int i = 0; i < len; ++i) {
+        const size_t row = static_cast<size_t>(rel_begin + i) * kHeads;
+        const bool untouched = all_bytes_ff(ws, L.g_cum + row * kDim * 4, kHeads * kDim * 4) &&
+                               all_bytes_ff(ws, L.beta + row * 4, kHeads * 4) &&
+                               all_bytes_ff(ws, L.q_norm + row * kDim * 2, kHeads * kDim * 2) &&
+                               all_bytes_ff(ws, L.k_norm + row * kDim * 2, kHeads * kDim * 2);
+        CHECK(untouched, "%s: skipped sequence %zu token %d was written", label, s, i);
+        ++skipped_tokens;
+      }
+      rel_begin += len;
+      continue;
+    }
+    for (int head = 0; head < kHeads; ++head) {
+      const double gate_scale = std::exp(static_cast<double>(in.a_log[head]));
+      std::vector<double> run(kDim, 0.0);
+      for (int i = 0; i < len; ++i) {
+        if (i % kChunk == 0) std::fill(run.begin(), run.end(), 0.0);
+        const size_t t_in = static_cast<size_t>(first + rel_begin + i);
+        const size_t row = (static_cast<size_t>(rel_begin + i) * kHeads + head);
+        for (int c = 0; c < kDim; ++c) {
+          const double gr = h2d(in.g_raw[t_in * kInner + head * kDim + c]);
+          run[c] += kLowerBound * sigmoid64(gate_scale * (gr + in.dt_bias[head * kDim + c]));
+          const double ref = run[c] / std::log(2.0);
+          const double got = g_cum[row * kDim + c];
+          g_rel_max = std::max(g_rel_max, std::fabs(got - ref) / std::fabs(ref));
+          CHECK(std::isfinite(got) && std::fabs(got - ref) <= 1e-5 * std::fabs(ref),
+                "%s: g_cum seq %zu tok %d head %d ch %d got %.9e ref %.9e", label, s, i, head, c, got, ref);
+        }
+        const double beta_ref = sigmoid64(h2d(in.beta_raw[t_in * kBetaStride + head]));
+        beta_rel_max = std::max(beta_rel_max, std::fabs(beta[row] - beta_ref) / beta_ref);
+        CHECK(std::fabs(beta[row] - beta_ref) <= 1e-5 * beta_ref, "%s: beta seq %zu tok %d head %d", label, s, i, head);
+        const __half* qkv_row = in.qkv.data() + t_in * kQkvStride;
+        double q_sq = 0, k_sq = 0;
+        for (int c = 0; c < kDim; ++c) {
+          q_sq += h2d(qkv_row[head * kDim + c]) * h2d(qkv_row[head * kDim + c]);
+          k_sq += h2d(qkv_row[kInner + head * kDim + c]) * h2d(qkv_row[kInner + head * kDim + c]);
+        }
+        const double qn = scale / std::sqrt(q_sq + 1e-6), kn = 1.0 / std::sqrt(k_sq + 1e-6);
+        for (int c = 0; c < kDim; ++c) {
+          const double q_ref = h2d(qkv_row[head * kDim + c]) * qn;
+          const double k_ref = h2d(qkv_row[kInner + head * kDim + c]) * kn;
+          // FP16 output: error budget is half an ulp plus the FP32 rounding that can flip it
+          const double dq = std::fabs(h2d(q_got[row * kDim + c]) - q_ref) / (4.9e-4 * std::fabs(q_ref) + 3e-8);
+          const double dk = std::fabs(h2d(k_got[row * kDim + c]) - k_ref) / (4.9e-4 * std::fabs(k_ref) + 3e-8);
+          qk_ratio_max = std::max({qk_ratio_max, dq, dk});
+          CHECK(dq <= 2.1 && dk <= 2.1, "%s: q/k seq %zu tok %d head %d ch %d (ratios %.2f %.2f)", label, s, i,
+                head, c, dq, dk);
+        }
+        ++checked;
+      }
+    }
+    rel_begin += len;
+  }
+  // Output and state belong to later stages: they must not have been touched.
+  const auto out = call.out.get();
+  const auto st_host = call.state.get();
+  const bool clean = std::all_of(out.begin(), out.end(), [](float v) { return v == 0.0f; }) &&
+                     std::all_of(st_host.begin(), st_host.end(), [](float v) { return v == 0.0f; });
+  CHECK(clean, "%s: output/state were written by the prep-only forward", label);
+  std::printf("  %-26s tokens=%4d g_cum max_rel=%.2e beta max_rel=%.2e q/k max_err/halfulp=%.2f skipped_tokens=%zu (rows=%zu)\n",
+              label, call.tokens, g_rel_max, beta_rel_max, qk_ratio_max, skipped_tokens, checked);
+}
+
+void test_p1(OnecatStream st) {
+  std::printf("[P1] g_cum / beta / normalised q,k vs CPU FP64 (chunk forward currently ends UNSUPPORTED)\n");
+  std::printf("  PENDING: chunk output and state stages (plan steps 4-8) are not implemented\n");
+  const Inputs in = make_inputs(1024, 7);
+  const GpuInputs g(in);
+  run_p1_case(st, "M1 1x1024", in, g, 0, Batch{{1024}, {0}});
+  for (int len : {63, 64, 65, 127, 1000}) {
+    char label[32];
+    std::snprintf(label, sizeof(label), "M2 1x%d", len);
+    run_p1_case(st, label, in, g, 0, Batch{{len}, {0}});
+  }
+  run_p1_case(st, "M3 [200,64,333,70] s5,0,2,-1", in, g, 0, Batch{{200, 64, 333, 70}, {5, 0, 2, -1}});
+  run_p1_case(st, "M4a first 300", in, g, 0, Batch{{300}, {0}});
+  run_p1_case(st, "M4b continuation 150", in, g, 300, Batch{{150}, {0}});
+}
+
+// ---- 3. launcher contract ----
+void test_launcher_contract(OnecatStream st) {
+  std::printf("[contract] launcher rejections\n");
+  const Inputs in = make_inputs(70, 3);
+  const GpuInputs g(in);
+  ChunkCall call(g, 0, Batch{{70}, {0}});
+  for (float lb : {-6.0f, -5.41f, 0.5f, std::nanf("")}) {
+    OnecatKdaChunkDesc d = call.d;
+    d.lower_bound = lb;
+    const OnecatStatus s = onecat_kda_chunk_prefill_forward(&d, st);
+    CHECK(s == ONECAT_ERR_INVALID_ARG, "lower_bound %g: status %d, expected INVALID_ARG", lb, static_cast<int>(s));
+    if (lb == -6.0f) std::printf("  lower_bound -6 -> \"%s\"\n", onecat_last_error());
+  }
+  OnecatKdaChunkDesc small = call.d;
+  small.workspace_bytes = call.ws.n - 1;
+  CHECK(onecat_kda_chunk_prefill_forward(&small, st) == ONECAT_ERR_INVALID_ARG, "short workspace accepted");
+  CHECK(onecat_kda_chunk_workspace_bytes(0, kHeads) == 0 && onecat_kda_chunk_workspace_bytes(10, 0) == 0,
+        "workspace_bytes of an empty call is not 0");
+  OnecatKdaChunkDesc edge = call.d;
+  edge.lower_bound = -5.4f;
+  CHECK(onecat_kda_chunk_prefill_forward(&edge, st) == ONECAT_ERR_UNSUPPORTED, "lower_bound -5.4 must pass admission");
+  CHECK(onecat_stream_sync(st) == ONECAT_OK, "sync");
+}
+
+// ---- 4. micro-benchmark of the recurrent kernel ----
+void bench_recurrent(OnecatSession sess, OnecatStream st) {
+  std::printf("[bench] recurrent kernel, 1 sequence, %d heads (median of 100 after 20 warm-up runs)\n", kHeads);
+  const int kMax = 8687;
+  const Inputs in = make_inputs(kMax, 99);
+  const GpuInputs g(in);
+  Dev<float> state(state_elems_per_slot());
+  CUDA_OK(cudaMemset(state.p, 0, state.n * sizeof(float)));
+  Dev<float> out(static_cast<size_t>(kMax) * kInner);
+  OnecatEvent e0 = nullptr, e1 = nullptr;
+  CHECK(onecat_event_create(sess, true, &e0) == ONECAT_OK && onecat_event_create(sess, true, &e1) == ONECAT_OK,
+        "event create");
+  for (int tokens : {1024, 4096, kMax}) {
+    const Batch b{{tokens}, {0}};
+    const Dev<int32_t> slots(b.slots), qsl(query_start(b));
+    auto d = recurrent_desc(g, 0, b, tokens, state.p, slots.p, qsl.p, out.p);
+    settle();
+    std::vector<float> ms;
+    for (int run = 0; run < 120; ++run) {
+      CHECK(onecat_event_record(e0, st) == ONECAT_OK, "record");
+      CHECK(onecat_kda_recurrent_forward(&d, st) == ONECAT_OK, "bench launch");
+      CHECK(onecat_event_record(e1, st) == ONECAT_OK, "record");
+      CHECK(onecat_event_sync(e1) == ONECAT_OK, "event sync");
+      float us = 0;
+      CHECK(onecat_event_elapsed_us(e0, e1, &us) == ONECAT_OK, "elapsed");
+      if (run >= 20) ms.push_back(us / 1000.0f);
+    }
+    std::sort(ms.begin(), ms.end());
+    std::printf("  tokens=%5d  median=%.3f ms  min=%.3f ms  max=%.3f ms\n", tokens, ms[ms.size() / 2], ms.front(),
+                ms.back());
+  }
+  onecat_event_destroy(e0);
+  onecat_event_destroy(e1);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
+  int32_t dev_count = 0;
+  if (onecat_device_count(&dev_count) != ONECAT_OK || dev_count <= 0) {
+    std::printf("[SKIP] No CUDA GPU detected; skipping test_kda_chunk.\n");
+    return 0;
+  }
+  OnecatSession sess = nullptr;
+  if (onecat_session_create(0, &sess) != ONECAT_OK) {
+    std::fprintf(stderr, "[FAIL] onecat_session_create failed: %s\n", onecat_last_error());
+    return 1;
+  }
+  OnecatStream st = onecat_session_compute_stream(sess);
+  if (bench) {
+    bench_recurrent(sess, st);
+  } else {
+    test_oracle(st);
+    test_p1(st);
+    test_launcher_contract(st);
+  }
+  onecat_session_destroy(sess);
+  if (g_failures != 0) {
+    std::fprintf(stderr, "[FAIL] test_kda_chunk: %d failed checks\n", g_failures);
+    return 1;
+  }
+  std::printf("[PASS] test_kda_chunk%s (chunk output/state stages still PENDING)\n", bench ? " --bench" : "");
+  return 0;
+}

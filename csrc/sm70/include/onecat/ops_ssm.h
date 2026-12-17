@@ -271,6 +271,50 @@ OnecatStatus onecat_kda_gated_rmsnorm(const void* x_fp32, const void* gate,
                                       int32_t num_rows, float eps,
                                       OnecatStream stream);
 
+// ---- KDA chunked prefill (WY form, chunk 64): same maths as the recurrent kernel ----
+// Chunks start at the first token of every sequence in this call (a continuation resumes from the
+// slot's state, the history lives there). The gate floor must be >= -5.4 so that the exponent of a
+// 16-row sub-block stays inside FP32; a lower floor is rejected, there is no silent fallback.
+//
+// Workspace (bytes, every section starts on a 256-byte boundary, T = num_tokens, H = num_heads):
+//   g_cum   FP32 [T, H, 128]  chunk-local inclusive sum per channel of the gates, in log2 units
+//   beta    FP32 [T, H]       sigmoid(beta_raw)
+//   q_norm  FP16 [T, H, 128]  L2-normalised q, multiplied by `scale`
+//   k_norm  FP16 [T, H, 128]  L2-normalised k
+// onecat_kda_chunk_workspace_bytes() is the single source of this formula; later stages append
+// their sections. Rows of a sequence with a negative slot are not written (as in the recurrent kernel).
+//
+// STATUS: only the prep stage g_cum/beta/q_norm/k_norm exists. The forward runs it and then
+// returns ONECAT_ERR_UNSUPPORTED; `output` and `ssm_state` stay untouched.
+typedef struct OnecatKdaChunkDesc {
+  const void* qkv;       // [num_tokens, 3 * num_heads * head_dim] FP16 after the short conv: q | k | v
+  const void* g_raw;     // [num_tokens, num_heads * head_dim] FP16 raw gate input
+  const void* beta_raw;  // [num_tokens, num_heads] FP16 pre-sigmoid beta
+  const void* a_log;     // [num_heads] FP32
+  const void* dt_bias;   // [num_heads * head_dim] FP32
+  void* ssm_state;       // [max_slots, num_heads, head_dim (V), head_dim (K)] FP32, updated in place
+  const int32_t* state_slots;      // [num_seqs] (negative slot: sequence skipped)
+  const int32_t* query_start_loc;  // [num_seqs + 1]
+  void* output;          // [num_tokens, num_heads, head_dim] FP32
+  void* workspace;       // device scratch, layout above
+  size_t workspace_bytes;  // must be >= onecat_kda_chunk_workspace_bytes()
+  int32_t num_seqs;
+  int32_t num_tokens;
+  int32_t num_heads;
+  int32_t head_dim;         // must be 128
+  int32_t qkv_row_stride;   // elements between two tokens of `qkv`
+  int32_t beta_row_stride;  // elements between two tokens of `beta_raw`
+  float lower_bound;        // gate floor, e.g. -5.0; must be >= -5.4
+  float scale;              // query scale, head_dim^-0.5
+} OnecatKdaChunkDesc;
+
+OnecatStatus onecat_kda_chunk_prefill_forward(const OnecatKdaChunkDesc* desc,
+                                              OnecatStream stream);
+
+// Bytes of `workspace` for a call over `num_tokens` tokens in total (all sequences); 0 for
+// non-positive arguments.
+size_t onecat_kda_chunk_workspace_bytes(int32_t num_tokens, int32_t num_heads);
+
 #ifdef __cplusplus
 }
 #endif

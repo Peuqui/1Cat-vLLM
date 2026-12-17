@@ -3849,6 +3849,56 @@ impl Default for OnecatKdaRecurrentDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatKdaChunkDesc {
+    pub qkv: *const c_void,
+    pub g_raw: *const c_void,
+    pub beta_raw: *const c_void,
+    pub a_log: *const c_void,
+    pub dt_bias: *const c_void,
+    pub ssm_state: *mut c_void,
+    pub state_slots: *const i32,
+    pub query_start_loc: *const i32,
+    pub output: *mut c_void,
+    pub workspace: *mut c_void,
+    pub workspace_bytes: usize,
+    pub num_seqs: i32,
+    pub num_tokens: i32,
+    pub num_heads: i32,
+    pub head_dim: i32,
+    pub qkv_row_stride: i32,
+    pub beta_row_stride: i32,
+    pub lower_bound: f32,
+    pub scale: f32,
+}
+
+impl Default for OnecatKdaChunkDesc {
+    fn default() -> Self {
+        Self {
+            qkv: std::ptr::null(),
+            g_raw: std::ptr::null(),
+            beta_raw: std::ptr::null(),
+            a_log: std::ptr::null(),
+            dt_bias: std::ptr::null(),
+            ssm_state: std::ptr::null_mut(),
+            state_slots: std::ptr::null(),
+            query_start_loc: std::ptr::null(),
+            output: std::ptr::null_mut(),
+            workspace: std::ptr::null_mut(),
+            workspace_bytes: 0,
+            num_seqs: 0,
+            num_tokens: 0,
+            num_heads: 0,
+            head_dim: 0,
+            qkv_row_stride: 0,
+            beta_row_stride: 0,
+            lower_bound: 0.0,
+            scale: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatGemmFp16HeadBatchedDesc {
     pub x: *const c_void,
     pub w: *const c_void,
@@ -7083,6 +7133,11 @@ unsafe extern "C" {
         desc: *const OnecatKdaRecurrentDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_kda_chunk_prefill_forward(
+        desc: *const OnecatKdaChunkDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_kda_chunk_workspace_bytes(num_tokens: i32, num_heads: i32) -> usize;
     pub fn onecat_kda_gated_rmsnorm(
         x_fp32: *const c_void,
         gate: *const c_void,
