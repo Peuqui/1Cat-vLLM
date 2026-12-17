@@ -97,7 +97,9 @@ install -m 0755 "$ROOT/tools/v2/serve_pp_stages.sh" "$STAGE/bundle/bin/serve_pp_
 # resolve only its own lib/, wherever it is installed.
 command -v patchelf >/dev/null ||
   { echo "ERROR: patchelf is required to set the bundle RUNPATH" >&2; exit 1; }
+# shellcheck disable=SC2016 # $ORIGIN is for the dynamic linker, not the shell
 patchelf --set-rpath '$ORIGIN/../lib' "$STAGE/bundle/bin/onecat"
+# shellcheck disable=SC2016
 patchelf --set-rpath '$ORIGIN' "$STAGE/bundle/lib/lib1cat_sm70.so"
 git -C "$ROOT" describe --always --dirty --abbrev=12 > "$STAGE/bundle/BUILD_INFO"
 
