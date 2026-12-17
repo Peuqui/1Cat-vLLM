@@ -61,17 +61,20 @@ fn plan_for_loaded_stage(
     }
     let carriable = stage.for_loaded_stage(arena_bytes, free_after_load)?;
     let blocks = plan.vram.num_kv_blocks.min(carriable);
-    if blocks < plan.vram.num_kv_blocks {
-        info!(
-            pp_stage,
-            plan_blocks = plan.vram.num_kv_blocks,
-            carriable_blocks = carriable,
-            arena_bytes,
-            estimated_weights_bytes = stage.estimated_weights_bytes,
-            free_after_load,
-            "stage lowers its KV blocks: its loaded weights and free memory carry fewer than the plan"
-        );
-    }
+    // Logged for every stage, not only when it lowers: the numbers locate an allocation the
+    // stage budget misses (the plan held, yet the runner ran out of memory).
+    info!(
+        pp_stage,
+        plan_blocks = plan.vram.num_kv_blocks,
+        carriable_blocks = carriable,
+        blocks,
+        arena_bytes,
+        estimated_weights_bytes = stage.estimated_weights_bytes,
+        reserved_bytes = stage.reserved_bytes,
+        kv_block_bytes = stage.kv_block_bytes,
+        free_after_load,
+        "stage KV blocks after its weights load"
+    );
     stage_plan.vram = stage.vram_with_blocks(&plan.vram, blocks, plan.block_size);
     Ok(stage_plan)
 }

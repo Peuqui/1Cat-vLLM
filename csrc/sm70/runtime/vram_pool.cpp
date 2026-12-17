@@ -83,9 +83,24 @@ OnecatStatus onecat_vram_alloc(OnecatSession sess, size_t nbytes,
   if (nbytes == 0) {
     return ONECAT_OK;
   }
-  onecat::detail::ScopedDevice sd(onecat::detail::unwrap_device(sess));
+  const int device = onecat::detail::unwrap_device(sess);
+  onecat::detail::ScopedDevice sd(device);
   ONECAT_CUDA_CHECK(sd.err);
-  ONECAT_CUDA_CHECK(cudaMalloc(out_ptr, nbytes));
+  const cudaError_t err = cudaMalloc(out_ptr, nbytes);
+  if (err == cudaErrorMemoryAllocation) {
+    // Name the request and what the card had left: a budget that misses an allocation shows up
+    // here, and the numbers say by how much.
+    (void)cudaGetLastError();
+    size_t free_bytes = 0;
+    size_t total_bytes = 0;
+    (void)cudaMemGetInfo(&free_bytes, &total_bytes);
+    onecat::detail::set_last_error(
+        "onecat_vram_alloc: out of memory on GPU %d: requested %zu B, %zu B "
+        "free of %zu B",
+        device, nbytes, free_bytes, total_bytes);
+    return ONECAT_ERR_OOM;
+  }
+  ONECAT_CUDA_CHECK(err);
   return ONECAT_OK;
 }
 
