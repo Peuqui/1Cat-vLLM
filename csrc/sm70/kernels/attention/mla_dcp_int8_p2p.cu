@@ -331,6 +331,10 @@ __global__ __launch_bounds__(512, 1) void mla_dcp_int8_fused64_hmma_kernel(
         }
       }
       const int k_lim = (count + 3) & ~3;
+      // Unrolled four-fold, the <true, true> instance needed more than the 128
+      // registers its 512-thread block can have and spilled to an 8-byte stack
+      // frame; two-fold fits with the output bit-identical.
+#pragma unroll 2
       for (int ks_sub = 0; ks_sub < k_lim; ks_sub += 4) {
         const int vr = ks_sub + v_k_sub, v_swz = (vr & 7) << 3;
         const uint2 vv0 = *reinterpret_cast<const uint2*>(
