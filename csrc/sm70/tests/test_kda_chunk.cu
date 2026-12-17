@@ -5,12 +5,14 @@
 //    judged against the same model.
 // 2. Prep stage P1 of onecat_kda_chunk_prefill_forward (g_cum, beta, normalised q/k) against FP64
 //    for M1..M4. The workspace is filled with 0xFF (NaN) first, so a kernel that writes nothing fails.
-// 3. Launcher contract: a gate floor below -5.4 and a short workspace are rejected.
-// 4. PENDING: the chunk kernel does not produce `output` / `ssm_state` yet; the forward must say
+// 3. Prep stage P2a (A and Aqk, FP32) against CPU FP64 for M1..M4 and the gate extremes of M6. The
+//    reference takes q_norm/k_norm/g_cum/beta as P1 left them in the workspace, so it judges P2a alone.
+// 4. Launcher contract: a gate floor below -5.4 and a short workspace are rejected.
+// 5. PENDING: the chunk kernel does not produce `output` / `ssm_state` yet; the forward must say
 //    ONECAT_ERR_UNSUPPORTED. This test fails the day it stops saying so, which forces the
 //    oracle comparison of steps 7/8 to be added here.
 //
-// `--bench` adds the micro-benchmark of the recurrent kernel (1 sequence, 64 heads).
+// `--bench` adds the micro-benchmark of the recurrent kernel and of the chunk forward (1 sequence, 64 heads).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups.
 
 #include <cuda_fp16.h>
@@ -105,6 +107,43 @@ Inputs make_inputs(int tokens, uint32_t seed) {
   for (auto& v : in.a_log) v = std::log(1.0f + 15.0f * unit(rng));  // KDA init: log U(1, 16)
   in.dt_bias.resize(kInner);
   for (auto& v : in.dt_bias) v = u(rng) * 0.5f;
+  return in;
+}
+
+// M6 inputs: extreme gates and near-identical keys. The gate of channel c is
+// lower_bound * sigmoid(exp(a_log) * (g_raw + dt_bias)); g_raw = 0 and dt_bias = +-30 saturate it at the
+// floor (-5) or at ~0, for every a_log >= 0.
+enum class GateKind { kAllFloor, kAllZero, kHalfHalf, kMixedRandom };
+
+Inputs make_m6_inputs(int tokens, uint32_t seed, GateKind gate, bool similar_keys) {
+  Inputs in = make_inputs(tokens, seed);
+  std::mt19937 rng(seed + 1);
+  std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+  std::fill(in.g_raw.begin(), in.g_raw.end(), __float2half(0.0f));
+  for (int h = 0; h < kHeads; ++h) {
+    for (int c = 0; c < kDim; ++c) {
+      float bias = 0.0f;
+      switch (gate) {
+        case GateKind::kAllFloor: bias = 30.0f; break;
+        case GateKind::kAllZero: bias = -30.0f; break;
+        case GateKind::kHalfHalf: bias = c < kDim / 2 ? 30.0f : -30.0f; break;
+        case GateKind::kMixedRandom: bias = 30.0f * u(rng); break;
+      }
+      in.dt_bias[h * kDim + c] = bias;
+    }
+  }
+  if (similar_keys) {
+    // k_i ~ k_j for every pair: one base vector per head, 1e-3 noise; beta ~ 1 (raw +10)
+    std::vector<float> base(static_cast<size_t>(kHeads) * kDim);
+    for (auto& v : base) v = u(rng);
+    for (int t = 0; t < tokens; ++t) {
+      __half* row = in.qkv.data() + static_cast<size_t>(t) * kQkvStride;
+      for (int i = 0; i < kInner; ++i) row[kInner + i] = __float2half(base[i] + 1e-3f * u(rng));
+      for (int h = 0; h < kHeads; ++h) {
+        in.beta_raw[static_cast<size_t>(t) * kBetaStride + h] = __float2half(10.0f);
+      }
+    }
+  }
   return in;
 }
 
@@ -310,7 +349,7 @@ size_t align256(size_t b) { return (b + 255) / 256 * 256; }
 
 // The documented layout of ops_ssm.h, recomputed independently of the kernel source.
 struct Layout {
-  size_t g_cum, beta, q_norm, k_norm, total;
+  size_t g_cum, beta, q_norm, k_norm, a_mat, aqk_mat, total;
 };
 Layout expected_layout(int tokens) {
   const size_t rows = static_cast<size_t>(tokens) * kHeads;
@@ -319,7 +358,9 @@ Layout expected_layout(int tokens) {
   l.beta = l.g_cum + align256(rows * kDim * 4);
   l.q_norm = l.beta + align256(rows * 4);
   l.k_norm = l.q_norm + align256(rows * kDim * 2);
-  l.total = l.k_norm + align256(rows * kDim * 2);
+  l.a_mat = l.k_norm + align256(rows * kDim * 2);
+  l.aqk_mat = l.a_mat + align256(rows * kChunk * 4);
+  l.total = l.aqk_mat + align256(rows * kChunk * 4);
   return l;
 }
 
@@ -361,6 +402,133 @@ bool all_bytes_ff(const std::vector<uint8_t>& ws, size_t offset, size_t bytes) {
   return true;
 }
 
+// Row `token` of a_mat and aqk_mat of every head still carries the poison pattern.
+bool matrices_untouched(const std::vector<uint8_t>& ws, const Layout& L, int tokens, int token) {
+  for (int head = 0; head < kHeads; ++head) {
+    const size_t at = (static_cast<size_t>(head) * tokens + token) * kChunk * 4;
+    if (!all_bytes_ff(ws, L.a_mat + at, kChunk * 4) || !all_bytes_ff(ws, L.aqk_mat + at, kChunk * 4)) return false;
+  }
+  return true;
+}
+
+// P2a against FP64: for every chunk and head, A and Aqk recomputed from the q_norm / k_norm / g_cum /
+// beta that P1 left in the workspace.
+// Error measure per matrix row (the one the 1e-4 limit applies to): max_j |got - ref| / max_j S_j, where
+// S_j = sum_c |x_i[c]| |k_j[c]| 2^(G_i[c] - G_j[c]) (times beta_i for A) is the sum of the absolute values of
+// the terms of the dot product, i.e. the magnitude that FP32 rounding scales with. A dot product that
+// cancels to 1e-6 of its terms (e.g. the single entry of row 0 of Aqk) is not resolvable to 1e-4 of its own
+// value in FP32 and says nothing about the kernel. The plain max_j |got - ref| / max_j |ref| is printed as
+// well ("vs_row_max"); a row whose reference is all zero must be exactly zero in both measures.
+struct IntraErrors {
+  double max_row_rel = 0, max_vs_row_max = 0;
+  size_t non_finite = 0, rows = 0, worst_row_token = 0;
+  int worst_head = 0;
+  bool is_aqk = false;
+};
+
+IntraErrors check_intra(const char* label, const std::vector<uint8_t>& ws, const Layout& L, const Batch& b,
+                        int tokens) {
+  const __half* q = reinterpret_cast<const __half*>(ws.data() + L.q_norm);
+  const __half* k = reinterpret_cast<const __half*>(ws.data() + L.k_norm);
+  const float* g = reinterpret_cast<const float*>(ws.data() + L.g_cum);
+  const float* beta = reinterpret_cast<const float*>(ws.data() + L.beta);
+  const float* a_got = reinterpret_cast<const float*>(ws.data() + L.a_mat);
+  const float* aqk_got = reinterpret_cast<const float*>(ws.data() + L.aqk_mat);
+  IntraErrors worst_a, worst_q;
+  worst_q.is_aqk = true;
+  std::vector<IntraErrors> per_head_a(kHeads), per_head_q(kHeads);
+  auto worker = [&](int head_lo, int head_hi) {
+    for (int head = head_lo; head < head_hi; ++head) {
+      IntraErrors& ea = per_head_a[head];
+      IntraErrors& eq = per_head_q[head];
+      int seq_begin = 0;
+      for (size_t s = 0; s < b.lens.size(); ++s) {
+        const int len = b.lens[s];
+        if (b.slots[s] >= 0) {
+          for (int c0 = 0; c0 < len; c0 += kChunk) {
+            const int clen = std::min(kChunk, len - c0);
+            for (int i = 0; i < clen; ++i) {
+              const size_t ti = static_cast<size_t>(seq_begin + c0 + i);
+              const size_t row_out = (static_cast<size_t>(head) * tokens + ti) * kChunk;
+              double ref_a[kChunk] = {}, ref_q[kChunk] = {}, abs_a[kChunk] = {}, abs_q[kChunk] = {};
+              for (int j = 0; j <= i; ++j) {
+                const size_t tj = static_cast<size_t>(seq_begin + c0 + j);
+                double dot_a = 0, dot_q = 0, abs_dot_a = 0, abs_dot_q = 0;
+                for (int c = 0; c < kDim; ++c) {
+                  const double decay = std::exp2(static_cast<double>(g[(ti * kHeads + head) * kDim + c]) -
+                                                 static_cast<double>(g[(tj * kHeads + head) * kDim + c]));
+                  const double kj = h2d(k[(tj * kHeads + head) * kDim + c]);
+                  const double term_a = h2d(k[(ti * kHeads + head) * kDim + c]) * kj * decay;
+                  const double term_q = h2d(q[(ti * kHeads + head) * kDim + c]) * kj * decay;
+                  dot_a += term_a;
+                  dot_q += term_q;
+                  abs_dot_a += std::fabs(term_a);
+                  abs_dot_q += std::fabs(term_q);
+                }
+                const double beta_i = static_cast<double>(beta[ti * kHeads + head]);
+                ref_a[j] = (j < i) ? beta_i * dot_a : 0.0;
+                abs_a[j] = (j < i) ? beta_i * abs_dot_a : 0.0;
+                ref_q[j] = dot_q;
+                abs_q[j] = abs_dot_q;
+              }
+              for (int pass = 0; pass < 2; ++pass) {
+                const double* ref = pass == 0 ? ref_a : ref_q;
+                const double* magnitude = pass == 0 ? abs_a : abs_q;
+                const float* got = (pass == 0 ? a_got : aqk_got) + row_out;
+                IntraErrors& e = pass == 0 ? ea : eq;
+                double row_max = 0, diff_max = 0, mag_max = 0;
+                for (int j = 0; j < kChunk; ++j) {
+                  row_max = std::max(row_max, std::fabs(ref[j]));
+                  mag_max = std::max(mag_max, magnitude[j]);
+                  diff_max = std::max(diff_max, std::fabs(got[j] - ref[j]));
+                  if (!std::isfinite(got[j])) ++e.non_finite;
+                }
+                const double rel = mag_max > 0 ? diff_max / mag_max : diff_max;
+                e.max_vs_row_max = std::max(e.max_vs_row_max, row_max > 0 ? diff_max / row_max : diff_max);
+                ++e.rows;
+                if (rel > e.max_row_rel) {
+                  e.max_row_rel = rel;
+                  e.worst_row_token = ti;
+                  e.worst_head = head;
+                }
+              }
+            }
+          }
+        }
+        seq_begin += len;
+      }
+    }
+  };
+  const int n_threads = 8;
+  std::vector<std::thread> pool;
+  for (int i = 0; i < n_threads; ++i) pool.emplace_back(worker, i * kHeads / n_threads, (i + 1) * kHeads / n_threads);
+  for (auto& th : pool) th.join();
+  auto merge = [](IntraErrors& into, const IntraErrors& e) {
+    into.non_finite += e.non_finite;
+    into.rows += e.rows;
+    into.max_vs_row_max = std::max(into.max_vs_row_max, e.max_vs_row_max);
+    if (e.max_row_rel > into.max_row_rel) {
+      into.max_row_rel = e.max_row_rel;
+      into.worst_row_token = e.worst_row_token;
+      into.worst_head = e.worst_head;
+    }
+  };
+  for (int head = 0; head < kHeads; ++head) {
+    merge(worst_a, per_head_a[head]);
+    merge(worst_q, per_head_q[head]);
+  }
+  std::printf("    %-26s A: err=%.2e (vs_row_max %.2e) nan/inf=%zu | Aqk: err=%.2e (vs_row_max %.2e) nan/inf=%zu (rows=%zu)\n",
+              label, worst_a.max_row_rel, worst_a.max_vs_row_max, worst_a.non_finite, worst_q.max_row_rel,
+              worst_q.max_vs_row_max, worst_q.non_finite, worst_a.rows);
+  constexpr double kIntraTol = 1e-4;
+  CHECK(worst_a.non_finite == 0 && worst_q.non_finite == 0, "%s: non-finite entries in A/Aqk", label);
+  CHECK(worst_a.max_row_rel <= kIntraTol, "%s: A row error %.3e > %.0e (token %zu head %d)", label,
+        worst_a.max_row_rel, kIntraTol, worst_a.worst_row_token, worst_a.worst_head);
+  CHECK(worst_q.max_row_rel <= kIntraTol, "%s: Aqk row error %.3e > %.0e (token %zu head %d)", label,
+        worst_q.max_row_rel, kIntraTol, worst_q.worst_row_token, worst_q.worst_head);
+  return worst_a;
+}
+
 // P1 against FP64 for tokens [first, first + sum(lens)) of `in`, laid out as the call sees them.
 void run_p1_case(OnecatStream st, const char* label, const Inputs& in, const GpuInputs& g, int first,
                  const Batch& b) {
@@ -369,6 +537,7 @@ void run_p1_case(OnecatStream st, const char* label, const Inputs& in, const Gpu
   CHECK(onecat_kda_chunk_workspace_bytes(call.tokens, kHeads) == L.total,
         "%s: workspace_bytes %zu, documented formula %zu", label,
         onecat_kda_chunk_workspace_bytes(call.tokens, kHeads), L.total);
+  if (onecat_kda_chunk_workspace_bytes(call.tokens, kHeads) != L.total) return;  // the section offsets below would be wrong
   const OnecatStatus status = onecat_kda_chunk_prefill_forward(&call.d, st);
   // PENDING: output/state stages are not implemented; see the header comment of this file.
   CHECK(status == ONECAT_ERR_UNSUPPORTED, "%s: forward returned %d, expected UNSUPPORTED (%s)", label,
@@ -395,7 +564,8 @@ void run_p1_case(OnecatStream st, const char* label, const Inputs& in, const Gpu
         const bool untouched = all_bytes_ff(ws, L.g_cum + row * kDim * 4, kHeads * kDim * 4) &&
                                all_bytes_ff(ws, L.beta + row * 4, kHeads * 4) &&
                                all_bytes_ff(ws, L.q_norm + row * kDim * 2, kHeads * kDim * 2) &&
-                               all_bytes_ff(ws, L.k_norm + row * kDim * 2, kHeads * kDim * 2);
+                               all_bytes_ff(ws, L.k_norm + row * kDim * 2, kHeads * kDim * 2) &&
+                               matrices_untouched(ws, L, call.tokens, rel_begin + i);
         CHECK(untouched, "%s: skipped sequence %zu token %d was written", label, s, i);
         ++skipped_tokens;
       }
@@ -414,8 +584,9 @@ void run_p1_case(OnecatStream st, const char* label, const Inputs& in, const Gpu
           run[c] += kLowerBound * sigmoid64(gate_scale * (gr + in.dt_bias[head * kDim + c]));
           const double ref = run[c] / std::log(2.0);
           const double got = g_cum[row * kDim + c];
-          g_rel_max = std::max(g_rel_max, std::fabs(got - ref) / std::fabs(ref));
-          CHECK(std::isfinite(got) && std::fabs(got - ref) <= 1e-5 * std::fabs(ref),
+          g_rel_max = std::max(g_rel_max, std::fabs(got - ref) / (std::fabs(ref) + 1e-30));
+          // The absolute floor covers gates so close to 0 that the sum is an FP32 denormal (flushed to 0).
+          CHECK(std::isfinite(got) && std::fabs(got - ref) <= 1e-5 * std::fabs(ref) + 1e-30,
                 "%s: g_cum seq %zu tok %d head %d ch %d got %.9e ref %.9e", label, s, i, head, c, got, ref);
         }
         const double beta_ref = sigmoid64(h2d(in.beta_raw[t_in * kBetaStride + head]));
@@ -443,6 +614,8 @@ void run_p1_case(OnecatStream st, const char* label, const Inputs& in, const Gpu
     }
     rel_begin += len;
   }
+  check_intra(label, ws, L, b, call.tokens);
+
   // Output and state belong to later stages: they must not have been touched.
   const auto out = call.out.get();
   const auto st_host = call.state.get();
@@ -454,8 +627,8 @@ void run_p1_case(OnecatStream st, const char* label, const Inputs& in, const Gpu
 }
 
 void test_p1(OnecatStream st) {
-  std::printf("[P1] g_cum / beta / normalised q,k vs CPU FP64 (chunk forward currently ends UNSUPPORTED)\n");
-  std::printf("  PENDING: chunk output and state stages (plan steps 4-8) are not implemented\n");
+  std::printf("[P1, P2a] g_cum / beta / normalised q,k and A / Aqk vs CPU FP64 (chunk forward currently ends UNSUPPORTED)\n");
+  std::printf("  PENDING: chunk output and state stages (plan steps 6-8) are not implemented\n");
   const Inputs in = make_inputs(1024, 7);
   const GpuInputs g(in);
   run_p1_case(st, "M1 1x1024", in, g, 0, Batch{{1024}, {0}});
@@ -467,6 +640,26 @@ void test_p1(OnecatStream st) {
   run_p1_case(st, "M3 [200,64,333,70] s5,0,2,-1", in, g, 0, Batch{{200, 64, 333, 70}, {5, 0, 2, -1}});
   run_p1_case(st, "M4a first 300", in, g, 0, Batch{{300}, {0}});
   run_p1_case(st, "M4b continuation 150", in, g, 300, Batch{{150}, {0}});
+
+  struct M6 {
+    const char* label;
+    GateKind gate;
+    bool similar_keys;
+  };
+  const M6 m6[] = {{"M6a gates all -5", GateKind::kAllFloor, false},
+                   {"M6b gates all ~0", GateKind::kAllZero, false},
+                   {"M6c gates half -5/half 0", GateKind::kHalfHalf, false},
+                   {"M6d keys equal, gates -5", GateKind::kAllFloor, true},
+                   {"M6e keys equal, gates ~0", GateKind::kAllZero, true},
+                   {"M6f keys equal, half/half", GateKind::kHalfHalf, true},
+                   {"M6g keys equal, mixed", GateKind::kMixedRandom, true},
+                   {"M6h random keys, mixed", GateKind::kMixedRandom, false}};
+  uint32_t seed = 600;
+  for (const M6& c : m6) {
+    const Inputs m6_in = make_m6_inputs(200, seed++, c.gate, c.similar_keys);
+    const GpuInputs m6_g(m6_in);
+    run_p1_case(st, c.label, m6_in, m6_g, 0, Batch{{130, 70}, {0, 1}});
+  }
 }
 
 // ---- 3. launcher contract ----
@@ -528,6 +721,37 @@ void bench_recurrent(OnecatSession sess, OnecatStream st) {
   onecat_event_destroy(e1);
 }
 
+// The chunk forward launches P1 and P2a (and later stages) back to back and still returns UNSUPPORTED:
+// the status is ignored here, the time is that of everything launched so far.
+void bench_chunk_forward(OnecatSession sess, OnecatStream st) {
+  std::printf("[bench] chunk forward (all stages launched so far), 1 sequence, %d heads (median of 100 after 20 warm-up)\n",
+              kHeads);
+  const int kMax = 8687;
+  const Inputs in = make_inputs(kMax, 99);
+  const GpuInputs g(in);
+  OnecatEvent e0 = nullptr, e1 = nullptr;
+  CHECK(onecat_event_create(sess, true, &e0) == ONECAT_OK && onecat_event_create(sess, true, &e1) == ONECAT_OK,
+        "event create");
+  for (int tokens : {1024, kMax}) {
+    ChunkCall call(g, 0, Batch{{tokens}, {0}});
+    std::vector<float> ms;
+    for (int run = 0; run < 120; ++run) {
+      CHECK(onecat_event_record(e0, st) == ONECAT_OK, "record");
+      (void)onecat_kda_chunk_prefill_forward(&call.d, st);
+      CHECK(onecat_event_record(e1, st) == ONECAT_OK, "record");
+      CHECK(onecat_event_sync(e1) == ONECAT_OK, "event sync");
+      float us = 0;
+      CHECK(onecat_event_elapsed_us(e0, e1, &us) == ONECAT_OK, "elapsed");
+      if (run >= 20) ms.push_back(us / 1000.0f);
+    }
+    std::sort(ms.begin(), ms.end());
+    std::printf("  tokens=%5d  median=%.3f ms  min=%.3f ms  max=%.3f ms\n", tokens, ms[ms.size() / 2], ms.front(),
+                ms.back());
+  }
+  onecat_event_destroy(e0);
+  onecat_event_destroy(e1);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -545,6 +769,7 @@ int main(int argc, char** argv) {
   OnecatStream st = onecat_session_compute_stream(sess);
   if (bench) {
     bench_recurrent(sess, st);
+    bench_chunk_forward(sess, st);
   } else {
     test_oracle(st);
     test_p1(st);

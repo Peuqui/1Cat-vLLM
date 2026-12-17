@@ -281,11 +281,15 @@ OnecatStatus onecat_kda_gated_rmsnorm(const void* x_fp32, const void* gate,
 //   beta    FP32 [T, H]       sigmoid(beta_raw)
 //   q_norm  FP16 [T, H, 128]  L2-normalised q, multiplied by `scale`
 //   k_norm  FP16 [T, H, 128]  L2-normalised k
+//   a_mat   FP32 [H, T, 64]   intra-chunk A_ij = beta_i * sum_c k_i[c] k_j[c] 2^(G_i[c]-G_j[c]), i > j, else 0
+//   aqk_mat FP32 [H, T, 64]   intra-chunk Aqk_ij = sum_c q_i[c] k_j[c] 2^(G_i[c]-G_j[c]), i >= j, else 0
+//                             (row = token of a chunk, column = token within the chunk; columns at or
+//                             beyond the length of a partial chunk are 0)
 // onecat_kda_chunk_workspace_bytes() is the single source of this formula; later stages append
 // their sections. Rows of a sequence with a negative slot are not written (as in the recurrent kernel).
 //
-// STATUS: only the prep stage g_cum/beta/q_norm/k_norm exists. The forward runs it and then
-// returns ONECAT_ERR_UNSUPPORTED; `output` and `ssm_state` stay untouched.
+// STATUS: only the prep stages (P1: g_cum/beta/q_norm/k_norm, P2a: a_mat/aqk_mat) exist. The forward
+// runs them and then returns ONECAT_ERR_UNSUPPORTED; `output` and `ssm_state` stay untouched.
 typedef struct OnecatKdaChunkDesc {
   const void* qkv;       // [num_tokens, 3 * num_heads * head_dim] FP16 after the short conv: q | k | v
   const void* g_raw;     // [num_tokens, num_heads * head_dim] FP16 raw gate input
