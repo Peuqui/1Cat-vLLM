@@ -31,7 +31,7 @@ fn control_test_sched_cfg() -> SchedulerRebuildConfig {
         vocab_size: 64,
         hidden_size: 4,
         allow_prefix_reuse_base: true,
-        has_gdn: false,
+        has_recurrent_state: false,
         model_family: ModelFamily::Qwen35Dense,
         hicache_cpu_gb: 0.0,
         spec_dynamic: false,
@@ -339,13 +339,13 @@ fn p0_4_scheduler_rebuild_requires_gdn_host_offload_before_enabling_hicache() {
     cfg.hicache_cpu_gb = 1.0;
     cfg.tp_size = 1;
 
-    // 1. Pure-attention model (has_gdn = false) with kv_host > 0, gdn_host = 0 -> HiCache ON.
-    cfg.has_gdn = false;
+    // 1. Pure-attention model (has_recurrent_state = false) with kv_host > 0, gdn_host = 0 -> HiCache ON.
+    cfg.has_recurrent_state = false;
     let sched_attn = cfg.build(16, 8, 0, 9, 0, 0, 4096, 0);
     assert!(sched_attn.hicache_metrics().l2_max_bytes > 0);
 
     // 2. Hybrid GDN model WITHOUT GDN host offload (gdn_host == 0) -> HiCache MUST stay OFF!
-    cfg.has_gdn = true;
+    cfg.has_recurrent_state = true;
     let sched_hybrid_no_gdn = cfg.build(16, 8, 4, 9, 0, 0, 4096, 0);
     assert_eq!(sched_hybrid_no_gdn.hicache_metrics().l2_max_bytes, 0);
 

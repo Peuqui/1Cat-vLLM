@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 pub enum ArchBackend {
     /// NVIDIA Volta (`sm_70`, e.g., V100).
     Sm70,
+    /// NVIDIA Turing (`sm_75`, e.g., Quadro RTX 8000).
+    Sm75,
     /// NVIDIA Ampere (`sm_80` / `sm_86`, e.g., A100 / A10 / RTX 3090).
     Sm80,
     /// NVIDIA Ada Lovelace (`sm_89`, e.g., L40S / RTX 4090).
@@ -29,6 +31,7 @@ impl ArchBackend {
     pub const fn from_compute_capability(major: i32, minor: i32) -> Option<Self> {
         match (major, minor) {
             (7, 0) => Some(Self::Sm70),
+            (7, 5) => Some(Self::Sm75),
             (8, 0) | (8, 6) => Some(Self::Sm80),
             (8, 9) => Some(Self::Sm89),
             (9, 0) => Some(Self::Sm90),
@@ -41,6 +44,7 @@ impl ArchBackend {
     pub const fn arch_name(self) -> &'static str {
         match self {
             Self::Sm70 => "sm70",
+            Self::Sm75 => "sm75",
             Self::Sm80 => "sm80",
             Self::Sm89 => "sm89",
             Self::Sm90 => "sm90",
@@ -52,6 +56,8 @@ impl ArchBackend {
     pub const fn backend_lib_name(self) -> &'static str {
         match self {
             Self::Sm70 => "lib1cat_sm70.so",
+            // The SM70 family library is built for sm_70 and sm_75 (`csrc/sm70/CMakeLists.txt`).
+            Self::Sm75 => "lib1cat_sm70.so",
             Self::Sm80 => "lib1cat_sm80.so",
             Self::Sm89 => "lib1cat_sm89.so",
             Self::Sm90 => "lib1cat_sm90.so",
@@ -63,6 +69,7 @@ impl ArchBackend {
     pub const fn min_sm(self) -> u32 {
         match self {
             Self::Sm70 => 70,
+            Self::Sm75 => 75,
             Self::Sm80 => 80,
             Self::Sm89 => 89,
             Self::Sm90 => 90,
@@ -74,6 +81,7 @@ impl ArchBackend {
     pub const fn max_sm(self) -> u32 {
         match self {
             Self::Sm70 => 70,
+            Self::Sm75 => 75,
             Self::Sm80 => 86,
             Self::Sm89 => 89,
             Self::Sm90 => 90,
@@ -137,6 +145,11 @@ impl BackendCapabilities {
                     | Self::FP8_EMULATED
                     | Self::LORA_BGMV
                     | Self::MOE_GEGLU
+            }
+            // Turing has FP16 tensor cores but no BF16 and no native FP8; the NVLink LL path is
+            // not claimed because RTX 8000 boards only pair over a bridge.
+            ArchBackend::Sm75 => {
+                Self::WMMA_FP16 | Self::FP8_EMULATED | Self::LORA_BGMV | Self::MOE_GEGLU
             }
             ArchBackend::Sm80 => {
                 Self::WMMA_FP16
@@ -297,7 +310,17 @@ mod tests {
             Some(ArchBackend::Sm90)
         );
         assert_eq!(ArchBackend::from_compute_capability(6, 1), None);
-        assert_eq!(ArchBackend::from_compute_capability(7, 5), None);
+        assert_eq!(
+            ArchBackend::from_compute_capability(7, 5),
+            Some(ArchBackend::Sm75)
+        );
+        assert_eq!(ArchBackend::from_compute_capability(7, 2), None);
+        assert_eq!(ArchBackend::Sm75.arch_name(), "sm75");
+        assert_eq!(ArchBackend::Sm75.backend_lib_name(), "lib1cat_sm70.so");
+        assert_eq!(
+            (ArchBackend::Sm75.min_sm(), ArchBackend::Sm75.max_sm()),
+            (75, 75)
+        );
     }
 
     #[test]

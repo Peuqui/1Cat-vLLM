@@ -184,9 +184,8 @@ impl OnecatEngine {
             // Enable bit-exact RadixAttention prefix caching with dedicated Window-Ring + C2
             // prefix tail snapshot slots (`[usable_gdn_slots + 1 .. + num_prefix_slots)`).
             let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state(num_prefix_slots);
-            let allow_prefix_reuse = plan.enable_prefix_cache
-                && (model_cfg.num_gdn_layers() == 0
-                    || (has_recurrent_prefix_state && num_prefix_slots > 0));
+            let allow_prefix_reuse =
+                plan.enable_prefix_cache && model_cfg.supports_prefix_reuse(num_prefix_slots);
             plan.enable_prefix_cache = allow_prefix_reuse;
             let kv_pool = PagedKvPool::new(usable_kv_blocks, plan.block_size, allow_prefix_reuse)
                 .with_dcp_size(plan.dcp_size);
@@ -420,7 +419,6 @@ impl OnecatEngine {
         // Enable bit-exact RadixAttention prefix caching for pure-attention, DeepSeek-V4.1
         // (KV + C2/Engram), and hybrid GDN/SConv models (Qwen3.5/3.8 Dense, Qwen4-MoE, Inkling-2)
         // when dedicated recurrent prefix-snapshot slots are available.
-        let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state(num_gdn_prefix_slots);
         let uses_ngram_drafter =
             plan.accel.spec.policy == SpecAccelPolicy::NgramLookup && plan.accel.spec.active;
         let sched_cfg = SchedulerRebuildConfig {
@@ -431,7 +429,7 @@ impl OnecatEngine {
             vocab_size: model_cfg.vocab_size,
             hidden_size: model_cfg.hidden_size,
             allow_prefix_reuse_base: plan.enable_prefix_cache,
-            has_gdn: has_recurrent_prefix_state,
+            has_recurrent_state: model_cfg.carries_recurrent_state(),
             model_family: model_cfg.family,
             hicache_cpu_gb: plan.hicache_cpu_gb,
             spec_dynamic: plan.spec_dynamic,

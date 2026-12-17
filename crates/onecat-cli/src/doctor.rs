@@ -68,25 +68,26 @@ fn build_doctor_report(
     let mut hints = Vec::new();
     let mut gpu_items = Vec::with_capacity(gpus.len());
     let mut has_idle_clock = false;
-    let mut has_non_sm70 = false;
+    let mut has_unsupported_arch = false;
     let mut v3_plugin_targets: Vec<&'static str> = Vec::new();
 
     for g in gpus {
         let target_backend = ArchBackend::from_compute_capability(g.sm_major, g.sm_minor);
-        if g.sm_major != 7 || g.sm_minor != 0 {
-            has_non_sm70 = true;
+        // Volta and Turing both run the native SM70 family library; anything else needs a plugin.
+        if !matches!(target_backend, Some(ArchBackend::Sm70 | ArchBackend::Sm75)) {
+            has_unsupported_arch = true;
             if let Some(target) = target_backend {
                 let lib = target.backend_lib_name();
                 if !v3_plugin_targets.contains(&lib) {
                     v3_plugin_targets.push(lib);
                 }
                 warnings.push(format!(
-                    "GPU {} ({}) is SM{}.{}, expected SM70 (Tesla V100); matching v3.0 backend plugin target: {}",
+                    "GPU {} ({}) is SM{}.{}, expected SM70 (Tesla V100) or SM75 (Quadro RTX); matching v3.0 backend plugin target: {}",
                     g.device_id, g.name, g.sm_major, g.sm_minor, lib
                 ));
             } else {
                 warnings.push(format!(
-                    "GPU {} ({}) is SM{}.{}, expected SM70 (Tesla V100); no v3.0 backend plugin target defined",
+                    "GPU {} ({}) is SM{}.{}, expected SM70 (Tesla V100) or SM75 (Quadro RTX); no v3.0 backend plugin target defined",
                     g.device_id, g.name, g.sm_major, g.sm_minor
                 ));
             }
@@ -132,14 +133,14 @@ fn build_doctor_report(
             "Idle V100 GPUs drop to 135 MHz (P8). For peak low-latency serving, enable persistence and lock boost clocks: sudo nvidia-smi -pm 1 && sudo nvidia-smi -lgc 1380,1530".to_string()
         );
     }
-    if has_non_sm70 {
+    if has_unsupported_arch {
         if v3_plugin_targets.is_empty() {
             hints.push(
-                "1Cat-vLLM V2 native AOT kernels target SM70 (Tesla V100). Use CUDA_VISIBLE_DEVICES to select only V100 GPUs on mixed-GPU hosts.".to_string()
+                "1Cat-vLLM V2 native AOT kernels target SM70 (Tesla V100) and SM75 (Quadro RTX). Use CUDA_VISIBLE_DEVICES to select only V100/RTX GPUs on mixed-GPU hosts.".to_string()
             );
         } else {
             hints.push(format!(
-                "1Cat-vLLM V2 ships native SM70 ({}) kernels; non-SM70 GPU(s) map to v3.0 backend plugin target(s): {}. Use CUDA_VISIBLE_DEVICES to select only V100 GPUs on mixed-GPU hosts.",
+                "1Cat-vLLM V2 ships native SM70/SM75 ({}) kernels; other GPU(s) map to v3.0 backend plugin target(s): {}. Use CUDA_VISIBLE_DEVICES to select only V100/RTX GPUs on mixed-GPU hosts.",
                 backend.backend_lib,
                 v3_plugin_targets.join(", ")
             ));
@@ -161,7 +162,7 @@ fn build_doctor_report(
             "capabilities": cap_flags,
             "resolved_library_path": resolved_path_str,
         },
-        "healthy": !has_non_sm70 && gpus.iter().all(|g| g.ecc_uncorrected == 0),
+        "healthy": !has_unsupported_arch && gpus.iter().all(|g| g.ecc_uncorrected == 0),
         "warnings": warnings,
         "hints": hints,
         "gpu_count": gpus.len(),

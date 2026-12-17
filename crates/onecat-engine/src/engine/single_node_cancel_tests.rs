@@ -31,7 +31,7 @@ fn large_prefill_cfg(tp_size: usize) -> SchedulerRebuildConfig {
         vocab_size: 64,
         hidden_size: 4,
         allow_prefix_reuse_base: true,
-        has_gdn: false,
+        has_recurrent_state: false,
         model_family: ModelFamily::Qwen35Dense,
         hicache_cpu_gb: 0.0,
         spec_dynamic: false,
@@ -625,7 +625,7 @@ fn rsi_0028_unrelated_short_with_shared_header_abandon_and_double_cancel_all_abo
 #[test]
 fn rsi_0028_hybrid_gdn_adoption_requires_planned_checkpoint() {
     let mut cfg = large_prefill_cfg(1);
-    cfg.has_gdn = true;
+    cfg.has_recurrent_state = true;
     let mut sched = cfg.build(256, 8, 4, 9, 0, 0, 0, 0);
 
     let prompt: Vec<i32> = (0..1400).map(|i| (i % 50) + 1).collect();

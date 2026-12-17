@@ -240,6 +240,21 @@ impl ModelFamily {
 }
 
 impl ModelConfig {
+    /// Returns `true` when a reused prefix would need recurrent state that the KV blocks do not
+    /// carry (GDN layers or a family-declared non-GDN state such as KDA or SConv). Such a model
+    /// may only reuse prefixes when snapshot slots exist to restore that state.
+    #[inline]
+    pub fn carries_recurrent_state(&self) -> bool {
+        self.num_gdn_layers() > 0 || self.family.has_non_gdn_recurrent_prefix_state()
+    }
+
+    /// Returns `true` when prefix reuse is safe: either no recurrent state has to be restored,
+    /// or snapshot slots exist to restore it.
+    #[inline]
+    pub fn supports_prefix_reuse(&self, num_prefix_slots: usize) -> bool {
+        !self.carries_recurrent_state() || num_prefix_slots > 0
+    }
+
     /// Returns `true` when this model maintains recurrent prefix-cache snapshot state
     /// (GDN linear-attention layers or family-declared non-GDN recurrent state such as SConv).
     #[inline]
