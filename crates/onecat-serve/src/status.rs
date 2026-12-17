@@ -314,6 +314,7 @@ pub async fn onecat_status_handler(State(state): State<ServeState>) -> Json<Valu
         },
         "prefix_cache": {
             "enabled": plan.enable_prefix_cache,
+            "unavailable_reason": plan.prefix_cache_unavailable,
             "hit_tokens": st.prefix_cache_hit_tokens,
             "total_prompt_tokens": st.prefix_cache_total_prompt_tokens,
             "hit_rate": prefix_hit_rate,

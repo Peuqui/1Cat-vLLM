@@ -50,7 +50,11 @@ pub struct SM70ExecutionPlan {
     pub max_concurrency: usize,
     pub prefill_chunk: usize,
     pub enable_cudagraph: bool,
+    /// Resolved: requested by the config AND carried by the model's runner. The engine reads this
+    /// value; nothing downstream decides it again except the runtime slot count.
     pub enable_prefix_cache: bool,
+    /// Why a requested prefix cache is off (`None` when it is on or was not requested).
+    pub prefix_cache_unavailable: Option<String>,
     pub hicache_cpu_gb: f32,
     pub spec_dynamic: bool,
     pub prefill_overlap_min_tokens: usize,
@@ -493,6 +497,13 @@ impl SM70ExecutionPlan {
             warn!("{msg}");
         }
 
+        let prefix_cache_unavailable =
+            (config.enable_prefix_cache && !model_cfg.runner_supports_prefix_cache()).then(|| {
+                format!(
+                    "the {} runner cannot restore recurrent state from prefix snapshots yet",
+                    model_cfg.family.as_str()
+                )
+            });
         let spec_dynamic =
             accel.spec.active && spec_dynamic_active(config, model_cfg, accel.spec_draft_steps);
         Ok(Self {
@@ -517,7 +528,8 @@ impl SM70ExecutionPlan {
             max_concurrency: resolved_max_concurrency,
             prefill_chunk: resolved_prefill_chunk,
             enable_cudagraph: config.enable_cudagraph,
-            enable_prefix_cache: config.enable_prefix_cache,
+            enable_prefix_cache: config.enable_prefix_cache && prefix_cache_unavailable.is_none(),
+            prefix_cache_unavailable,
             hicache_cpu_gb,
             spec_dynamic,
             prefill_overlap_min_tokens: config.prefill_overlap_min_tokens,

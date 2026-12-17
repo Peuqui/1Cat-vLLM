@@ -61,9 +61,7 @@ impl Glm5RunnerConfig {
             );
         }
         if plan.enable_prefix_cache {
-            bail!(
-                "the GLM runner has no prefix cache yet (state snapshots of KDA and indexer rings)"
-            );
+            bail!("the plan enables the prefix cache, which the GLM runner cannot serve yet");
         }
         let max_batch = resolve_max_batch(plan);
         Ok(Self {

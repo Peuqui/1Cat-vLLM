@@ -232,6 +232,10 @@ impl SM70ExecutionPlan {
     /// Crisp 11-line deterministic execution plan manifest + audited Acceleration Matrix.
     pub fn manifest_string(&self) -> String {
         let gib = 1024.0 * 1024.0 * 1024.0;
+        let prefix_cache_str = match &self.prefix_cache_unavailable {
+            Some(reason) => format!("false (unavailable: {reason})"),
+            None => self.enable_prefix_cache.to_string(),
+        };
         let buckets_str = if self.graph_buckets.is_empty() {
             "disabled".to_string()
         } else {
@@ -288,7 +292,7 @@ impl SM70ExecutionPlan {
              [6] MoE        : {} | Comm: {}\n\
              [7] KV Codec   : {} (block={}, pre-load est {} blocks = {} tokens, {kv_gib:.2} GiB)\n\
              [8] VRAM/Rank  : total={tot_gib:.2} GiB usable={use_gib:.2} GiB weights~={w_gib:.2} GiB scratch={sc_gib:.2} GiB gdn={gdn_gib:.2} GiB\n\
-             {pp_stage_lines}[9] Runtime    : max_ctx={} max_conc={} prefill_chunk={} prefix_cache={}\n\
+             {pp_stage_lines}[9] Runtime    : max_ctx={} max_conc={} prefill_chunk={} prefix_cache={prefix_cache_str}\n\
              [10] Graphs    : buckets=[{buckets_str}] | Spec: {spec_str} | Sampler: {}\n\
              [11] Mini-PD   : {}\n\
              {}",
@@ -315,7 +319,6 @@ impl SM70ExecutionPlan {
             self.max_context,
             self.max_concurrency,
             self.prefill_chunk,
-            self.enable_prefix_cache,
             k.sampler,
             self.prefill_lane.summary_line(),
             self.accel.format_matrix(),

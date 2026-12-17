@@ -30,6 +30,10 @@ pub struct ModelCapabilities {
     /// Whether this family maintains non-GDN recurrent prefix state (e.g. SConv) when
     /// `num_gdn_prefix_slots > 0`.
     pub has_non_gdn_recurrent_prefix_state: bool,
+    /// Whether the family's rank runner can restore recurrent state (KDA, GDN, SConv, indexer
+    /// rings) from prefix snapshot slots. Without it a reused prefix would be computed wrongly,
+    /// so the planner switches the prefix cache off for such a family.
+    pub restores_recurrent_prefix_state: bool,
     /// Additional EOS token IDs required beyond `config.json` / `generation_config.json`.
     pub extra_eos_token_ids: &'static [i32],
     /// Whether raw/ChatML prompt text passed to `OnecatEngine::encode` must be translated
@@ -58,6 +62,7 @@ impl ModelFamily {
                 supports_decode_graph_with_rope_deltas: true,
                 supports_pipeline_parallel: false,
                 has_non_gdn_recurrent_prefix_state: false,
+                restores_recurrent_prefix_state: true,
                 extra_eos_token_ids: &[],
                 uses_deepseek_prompt_format: false,
                 bos_prefix: None,
@@ -71,6 +76,7 @@ impl ModelFamily {
                 supports_decode_graph_with_rope_deltas: true,
                 supports_pipeline_parallel: false,
                 has_non_gdn_recurrent_prefix_state: false,
+                restores_recurrent_prefix_state: true,
                 extra_eos_token_ids: &[],
                 uses_deepseek_prompt_format: false,
                 bos_prefix: Some("<bos>"),
@@ -84,6 +90,7 @@ impl ModelFamily {
                 supports_decode_graph_with_rope_deltas: false,
                 supports_pipeline_parallel: false,
                 has_non_gdn_recurrent_prefix_state: false,
+                restores_recurrent_prefix_state: true,
                 extra_eos_token_ids: &[],
                 uses_deepseek_prompt_format: false,
                 bos_prefix: None,
@@ -97,6 +104,7 @@ impl ModelFamily {
                 supports_decode_graph_with_rope_deltas: true,
                 supports_pipeline_parallel: true,
                 has_non_gdn_recurrent_prefix_state: true,
+                restores_recurrent_prefix_state: true,
                 extra_eos_token_ids: DEEPSEEK_EXTRA_EOS,
                 uses_deepseek_prompt_format: true,
                 bos_prefix: None,
@@ -113,6 +121,7 @@ impl ModelFamily {
                 supports_pipeline_parallel: true,
                 // KDA recurrent state and the indexer's pooled keys are not GDN snapshots.
                 has_non_gdn_recurrent_prefix_state: true,
+                restores_recurrent_prefix_state: false,
                 extra_eos_token_ids: &[],
                 uses_deepseek_prompt_format: false,
                 bos_prefix: None,
@@ -127,6 +136,7 @@ impl ModelFamily {
                 supports_decode_graph_with_rope_deltas: true,
                 supports_pipeline_parallel: false,
                 has_non_gdn_recurrent_prefix_state: true,
+                restores_recurrent_prefix_state: true,
                 extra_eos_token_ids: &[],
                 uses_deepseek_prompt_format: false,
                 bos_prefix: None,
@@ -164,6 +174,11 @@ impl ModelFamily {
     #[inline]
     pub const fn has_non_gdn_recurrent_prefix_state(self) -> bool {
         self.capabilities().has_non_gdn_recurrent_prefix_state
+    }
+
+    #[inline]
+    pub const fn restores_recurrent_prefix_state(self) -> bool {
+        self.capabilities().restores_recurrent_prefix_state
     }
 
     #[inline]
@@ -246,6 +261,14 @@ impl ModelConfig {
     #[inline]
     pub fn carries_recurrent_state(&self) -> bool {
         self.num_gdn_layers() > 0 || self.family.has_non_gdn_recurrent_prefix_state()
+    }
+
+    /// Returns `true` when the family's runner can carry this model's prefix cache at all: no
+    /// recurrent state to restore, or a runner that restores it from snapshot slots. This is the
+    /// plan-time half of [`Self::supports_prefix_reuse`], which adds the slots actually allocated.
+    #[inline]
+    pub fn runner_supports_prefix_cache(&self) -> bool {
+        !self.carries_recurrent_state() || self.family.restores_recurrent_prefix_state()
     }
 
     /// Returns `true` when prefix reuse is safe: either no recurrent state has to be restored,

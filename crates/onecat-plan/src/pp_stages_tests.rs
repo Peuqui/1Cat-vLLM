@@ -217,3 +217,39 @@ fn glm_stage_without_mla_layer_never_limits_the_block_pool() {
     assert_eq!(budget.kv_block_bytes, 0);
     assert_eq!(budget.num_kv_blocks, usize::MAX);
 }
+
+#[test]
+fn prefix_cache_is_resolved_against_what_the_runner_can_carry() {
+    let cards = [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)];
+    let config = EngineConfig {
+        max_concurrency: 4,
+        gpu_memory_util: 0.97,
+        ..pp_config(&cards)
+    };
+    assert!(config.enable_prefix_cache);
+
+    let glm = SM70ExecutionPlan::resolve(&config, &cards, &glm_config().unwrap()).unwrap();
+    assert!(!glm.enable_prefix_cache);
+    let reason = glm.prefix_cache_unavailable.as_deref().unwrap();
+    assert!(reason.contains("snapshot"), "{reason}");
+    assert!(glm.to_string().contains("unavailable"));
+
+    let off = EngineConfig {
+        enable_prefix_cache: false,
+        ..config.clone()
+    };
+    let glm_off = SM70ExecutionPlan::resolve(&off, &cards, &glm_config().unwrap()).unwrap();
+    assert!(glm_off.prefix_cache_unavailable.is_none());
+
+    let big_cards: Vec<DeviceInfo> = (0..4)
+        .map(|id| device(id, 0, 81920, 80896, "80 GiB card"))
+        .collect();
+    let deepseek = SM70ExecutionPlan::resolve(
+        &pp_config(&big_cards),
+        &big_cards,
+        &deepseek_config().unwrap(),
+    )
+    .unwrap();
+    assert!(deepseek.enable_prefix_cache);
+    assert!(deepseek.prefix_cache_unavailable.is_none());
+}

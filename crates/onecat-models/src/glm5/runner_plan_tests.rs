@@ -15,12 +15,14 @@ fn runner_config_follows_the_pp5_plan_of_the_mini() -> Result<()> {
     let config = EngineConfig {
         max_concurrency: 4,
         gpu_memory_util: 0.97,
-        enable_prefix_cache: false,
         ..pp_config(&cards)
     };
     let plan = SM70ExecutionPlan::resolve(&config, &cards, &glm_config()?)?;
     let stages = plan.pp_stages.as_ref().expect("pipeline plan");
 
+    // The default config asks for the prefix cache; the plan switches it off for GLM, so a boot
+    // needs no `--no-prefix-cache`.
+    assert!(config.enable_prefix_cache);
     let runner = Glm5RunnerConfig::from_plan(&plan)?;
     // Every stage allocates the bottleneck stage's block count, stage 4 (the last RTX) included.
     assert_eq!(runner.kv_blocks, plan.vram.num_kv_blocks);
