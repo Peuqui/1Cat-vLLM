@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — KDA chunked prefill: oracle, stage tests and micro-benchmark.
 //
+// 0. Chunk algebra: kda_chunk_ref.h (CPU FP64, chunk 64, WY form) against the recurrent CPU FP64 model for
+//    M1..M6 (output and final state). It proves signs, indices, masks and chunk boundaries of the algebra
+//    before a GPU kernel implements it; its intermediates (A, Aqk, A_bar, tiles) are the reference of the
+//    prep stages below.
 // 1. Oracle: the recurrent kernel against a CPU FP64 model (cases M1, M4). The chunk kernel is later
 //    judged against the same model.
 // 2. Prep stage P1 of onecat_kda_chunk_prefill_forward (g_cum, beta, normalised q/k) against FP64
 //    for M1..M4. The workspace is filled with 0xFF (NaN) first, so a kernel that writes nothing fails.
 // 3. Prep stage P2a (A and Aqk, FP32) against CPU FP64 for M1..M4 and the gate extremes of M6. The
 //    reference takes q_norm/k_norm/g_cum/beta as P1 left them in the workspace, so it judges P2a alone.
+// 3b. Prep stage P2b (A_bar, P, K~, Q~, Kg in FP16) against the FP64 intermediates of kda_chunk_ref.h for the
+//    same cases.
 // 4. Launcher contract: a gate floor below -5.4 and a short workspace are rejected.
 // 5. PENDING: the chunk kernel does not produce `output` / `ssm_state` yet; the forward must say
 //    ONECAT_ERR_UNSUPPORTED. This test fails the day it stops saying so, which forces the
@@ -28,6 +34,7 @@
 #include <thread>
 #include <vector>
 
+#include "kda_chunk_ref.h"
 #include "onecat/ops_ssm.h"
 #include "onecat/runtime.h"
 
@@ -280,6 +287,134 @@ OnecatKdaRecurrentDesc recurrent_desc(const GpuInputs& g, int first, const Batch
 void settle() { CUDA_OK(cudaDeviceSynchronize()); }
 
 size_t state_elems_per_slot() { return static_cast<size_t>(kHeads) * kDim * kDim; }
+
+// ---- CPU FP64 model of the chunked WY form (kda_chunk_ref.h), used per sequence segment ----
+// Tokens [t0, t1) form one sequence; chunks restart at t0. state/out layouts as cpu_recurrent.
+void cpu_chunked(const Inputs& in, int t0, int t1, std::vector<double>& state, std::vector<double>& out) {
+  const double scale = std::pow(static_cast<double>(kDim), -0.5);
+  auto worker = [&](int head_lo, int head_hi) {
+    for (int head = head_lo; head < head_hi; ++head) {
+      const double gate_scale = std::exp(static_cast<double>(in.a_log[head]));
+      for (int c0 = t0; c0 < t1; c0 += kChunk) {
+        const int len = std::min(kChunk, t1 - c0);
+        kda_ref::ChunkOperands op;
+        op.len = len;
+        op.q.resize(static_cast<size_t>(len) * kDim);
+        op.k = op.g = op.q;
+        op.beta.resize(len);
+        std::vector<double> v(static_cast<size_t>(len) * kDim), running(kDim, 0.0);
+        for (int i = 0; i < len; ++i) {
+          const int t = c0 + i;
+          const __half* row = in.qkv.data() + static_cast<size_t>(t) * kQkvStride;
+          double q_sq = 0, k_sq = 0;
+          for (int c = 0; c < kDim; ++c) {
+            q_sq += h2d(row[head * kDim + c]) * h2d(row[head * kDim + c]);
+            k_sq += h2d(row[kInner + head * kDim + c]) * h2d(row[kInner + head * kDim + c]);
+          }
+          const double qn = scale / std::sqrt(q_sq + 1e-6), kn = 1.0 / std::sqrt(k_sq + 1e-6);
+          for (int c = 0; c < kDim; ++c) {
+            const size_t at = static_cast<size_t>(i) * kDim + c;
+            op.q[at] = h2d(row[head * kDim + c]) * qn;
+            op.k[at] = h2d(row[kInner + head * kDim + c]) * kn;
+            v[at] = h2d(row[2 * kInner + head * kDim + c]);
+            const double g = h2d(in.g_raw[static_cast<size_t>(t) * kInner + head * kDim + c]);
+            running[c] += kLowerBound * sigmoid64(gate_scale * (g + in.dt_bias[head * kDim + c]));
+            op.g[at] = running[c] / std::log(2.0);
+          }
+          op.beta[i] = sigmoid64(h2d(in.beta_raw[static_cast<size_t>(t) * kBetaStride + head]));
+        }
+        const kda_ref::ChunkTerms terms = kda_ref::chunk_terms(op);
+        kda_ref::chunk_apply(terms, v.data(), state.data() + static_cast<size_t>(head) * kDim * kDim,
+                             out.data() + (static_cast<size_t>(c0) * kHeads + head) * kDim,
+                             static_cast<size_t>(kHeads) * kDim);
+      }
+    }
+  };
+  const int n_threads = 8;
+  std::vector<std::thread> pool;
+  for (int i = 0; i < n_threads; ++i) pool.emplace_back(worker, i * kHeads / n_threads, (i + 1) * kHeads / n_threads);
+  for (auto& th : pool) th.join();
+}
+
+double rel_rms_of(const std::vector<double>& got, const std::vector<double>& ref) {
+  double e2 = 0, r2 = 0;
+  for (size_t i = 0; i < ref.size(); ++i) {
+    e2 += (got[i] - ref[i]) * (got[i] - ref[i]);
+    r2 += ref[i] * ref[i];
+  }
+  return std::sqrt(e2 / r2);
+}
+
+// One case: `chains` are runs of consecutive segments that share a state (a continuation); the
+// recurrent model walks the whole chain in one go, the chunked model segment by segment (chunks restart
+// at every segment start). `random_state` seeds every chain with a state of realistic size.
+struct Segment {
+  int t0, t1;
+};
+void run_algebra_case(const char* label, const Inputs& in, const std::vector<std::vector<Segment>>& chains,
+                      bool random_state) {
+  std::mt19937 rng(5);
+  std::uniform_real_distribution<double> u(-0.3, 0.3);
+  std::vector<double> out_rec(static_cast<size_t>(in.tokens) * kInner, 0.0), out_chunk = out_rec;
+  double worst_out = 0, worst_state = 0;
+  size_t chunks = 0;
+  for (const auto& chain : chains) {
+    std::vector<double> state_rec(state_elems_per_slot(), 0.0);
+    if (random_state) {
+      for (auto& x : state_rec) x = u(rng);
+    }
+    std::vector<double> state_chunk = state_rec;
+    cpu_recurrent(in, chain.front().t0, chain.back().t1, state_rec, out_rec);
+    for (const Segment& seg : chain) {
+      cpu_chunked(in, seg.t0, seg.t1, state_chunk, out_chunk);
+      chunks += static_cast<size_t>((seg.t1 - seg.t0 + kChunk - 1) / kChunk);
+    }
+    worst_state = std::max(worst_state, rel_rms_of(state_chunk, state_rec));
+  }
+  worst_out = rel_rms_of(out_chunk, out_rec);
+  std::printf("  %-28s chunks=%4zu output rel_rms=%.3e  final state rel_rms=%.3e\n", label, chunks, worst_out,
+              worst_state);
+  constexpr double kAlgebraTol = 1e-10;  // FP64 rounding only
+  CHECK(std::isfinite(worst_out) && worst_out <= kAlgebraTol, "%s: chunk algebra output %.3e > %.0e", label,
+        worst_out, kAlgebraTol);
+  CHECK(std::isfinite(worst_state) && worst_state <= kAlgebraTol, "%s: chunk algebra state %.3e > %.0e", label,
+        worst_state, kAlgebraTol);
+}
+
+void test_chunk_algebra() {
+  std::printf("[algebra] CPU FP64 chunk form (kda_chunk_ref.h) vs CPU FP64 recurrence\n");
+  const Inputs in = make_inputs(1024, 7);
+  run_algebra_case("M1 1x1024", in, {{{0, 1024}}}, false);
+  for (int len : {63, 64, 65, 127, 1000}) {
+    char label[32];
+    std::snprintf(label, sizeof(label), "M2 1x%d", len);
+    run_algebra_case(label, in, {{{0, len}}}, false);
+  }
+  run_algebra_case("M3 [200,64,333]", in, {{{0, 200}}, {{200, 264}}, {{264, 597}}}, false);
+  const Inputs cont = make_inputs(450, 44);
+  run_algebra_case("M4 300 + 150 continuing", cont, {{{0, 300}, {300, 450}}}, false);
+  run_algebra_case("M5 random state 1x300", in, {{{0, 300}}}, true);
+  run_algebra_case("M5 random state 300+150", cont, {{{0, 300}, {300, 450}}}, true);
+  struct M6 {
+    const char* label;
+    GateKind gate;
+    bool similar_keys;
+  };
+  const M6 m6[] = {{"M6a gates all -5", GateKind::kAllFloor, false},
+                   {"M6b gates all ~0", GateKind::kAllZero, false},
+                   {"M6c gates half -5/half 0", GateKind::kHalfHalf, false},
+                   {"M6d keys equal, gates -5", GateKind::kAllFloor, true},
+                   {"M6e keys equal, gates ~0", GateKind::kAllZero, true},
+                   {"M6f keys equal, half/half", GateKind::kHalfHalf, true},
+                   {"M6g keys equal, mixed", GateKind::kMixedRandom, true},
+                   {"M6h random keys, mixed", GateKind::kMixedRandom, false}};
+  uint32_t seed = 600;
+  for (const M6& c : m6) {
+    const Inputs m6_in = make_m6_inputs(200, seed++, c.gate, c.similar_keys);
+    run_algebra_case(c.label, m6_in, {{{0, 130}}, {{130, 200}}}, false);
+  }
+}
+
 
 void report(const char* what, const Errors& e) {
   std::printf("    %-28s rel_rms=%.3e cosine=%.9f max_err/rms=%.3e\n", what, e.rel_rms, e.cosine,
@@ -771,6 +906,7 @@ int main(int argc, char** argv) {
     bench_recurrent(sess, st);
     bench_chunk_forward(sess, st);
   } else {
+    test_chunk_algebra();
     test_oracle(st);
     test_p1(st);
     test_launcher_contract(st);
