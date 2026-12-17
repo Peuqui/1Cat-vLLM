@@ -6,12 +6,36 @@ use std::path::Path;
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Session};
+use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session};
+use onecat_plan::ModelConfig;
 use onecat_weights::{Glm5PackOptions, WeightArena, f32_to_f16, pack_glm5_stage};
 use rayon::prelude::*;
 
 use super::{Glm5KdaSpec, Glm5KdaState};
-use crate::blocks::HybridGdnPool;
+use crate::blocks::{HybridGdnPool, Nvfp4ExpertsPrepack};
+
+/// Runs `bind` (a `resolve` of layers) with the expert prepack of `sess`'s card and waits for it.
+/// The arena it binds is rewritten in place: read CPU references from a second, unbound arena.
+pub(super) fn bind_prepacked<T>(
+    sess: &Session,
+    cfg: &ModelConfig,
+    bind: impl FnOnce(&mut Nvfp4ExpertsPrepack, OnecatStream) -> Result<T>,
+) -> Result<T> {
+    let stream = sess.compute_stream();
+    let mut prepack = Nvfp4ExpertsPrepack::new(
+        sess,
+        cfg.hidden_size as i32,
+        cfg.moe_intermediate_size as i32,
+    )?;
+    let started = std::time::Instant::now();
+    let bound = bind(&mut prepack, stream)?;
+    let layers = prepack.finish(stream)?;
+    eprintln!(
+        "expert prepack: {layers} MoE layer(s) in {:.3} s",
+        started.elapsed().as_secs_f64()
+    );
+    Ok(bound)
+}
 
 pub(super) fn f16_to_f32(bits: u16) -> f32 {
     let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };

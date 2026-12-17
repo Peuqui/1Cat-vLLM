@@ -160,7 +160,7 @@ fn stage_of(
     cap: &Glm5StageCapacity,
     stream: OnecatStream,
 ) -> Result<TestStage> {
-    let stage = Glm5Stage::resolve(arena, cfg, spec, layers)?;
+    let stage = Glm5Stage::resolve(sess, arena, cfg, spec, layers)?;
     let pool = HybridGdnPool::alloc(sess, &stage.kda_pool_config(SLOT as usize + 1), stream)?;
     let scratch = Glm5StageScratch::new(sess, &stage, cap, stream)?;
     let state = Glm5StageState::new(sess, &stage, cap, &pool, stream)?;
@@ -262,9 +262,11 @@ fn last_stage_matches_the_cpu_logits() -> Result<()> {
     let sess = session()?;
     let stream = sess.compute_stream();
     let arena = load_arena(&sess, &checkpoint, "44,1", 1)?;
+    // The reference reads the RAW experts; `arena` is rewritten in place by `stage_of`.
+    let reference_arena = load_arena(&sess, &checkpoint, "44,1", 1)?;
     let gpu = Gpu {
         sess: &sess,
-        arena: &arena,
+        arena: &reference_arena,
     };
     let cap = capacity(TOKENS as i32);
     let last = stage_of(&sess, &arena, &cfg, &spec, LAYER..LAYER + 1, &cap, stream)?;

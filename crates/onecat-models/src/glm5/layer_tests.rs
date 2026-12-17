@@ -16,8 +16,8 @@ use onecat_weights::{LoadOptions, WeightArena};
 
 use super::kda_tests::{Reference as KdaReference, SequenceState};
 use super::test_support::{
-    Fp8Linear, Gpu, activations, ensure_pack, f16_to_f32, f16s, f32s, kda_state, mid_activation,
-    upload,
+    Fp8Linear, Gpu, activations, bind_prepacked, ensure_pack, f16_to_f32, f16s, f32s, kda_state,
+    mid_activation, upload,
 };
 use super::{
     Glm5Batch, Glm5HcScratch, Glm5HyperConn, Glm5Layer, Glm5LayerScratch, Glm5LayerSpec,
@@ -202,7 +202,9 @@ fn kda_layer_with_mhc_and_dense_mlp_matches_the_cpu_reference() -> Result<()> {
         arena: &arena,
     };
 
-    let layer = Glm5Layer::resolve(&arena, &cfg, &spec, LAYER)?;
+    let layer = bind_prepacked(&sess, &cfg, |prepack, stream| {
+        Glm5Layer::resolve(&arena, &cfg, &spec, LAYER, prepack, stream)
+    })?;
     let prefix = format!("layers.{LAYER}");
     let attention = KdaReference::load(&gpu, &spec.kda, &format!("{prefix}.self_attn"))?;
     let hc_attn = HyperConn::load(&gpu, &format!("{prefix}.hc_attn"))?;

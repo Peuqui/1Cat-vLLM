@@ -243,7 +243,7 @@ fn first_stage_runner_matches_the_stage() -> Result<()> {
     let stream = sess.compute_stream();
     let layers = 0..4;
     let reference_arena = load_arena(&sess, &checkpoint, "4,41", 0)?;
-    let reference = Glm5Stage::resolve(&reference_arena, &cfg, &spec, layers.clone())?;
+    let reference = Glm5Stage::resolve(&sess, &reference_arena, &cfg, &spec, layers.clone())?;
     let cap = Glm5StageCapacity {
         max_tokens: MAX_STEP_TOKENS as i32,
         max_context: MAX_CONTEXT as i32,
@@ -352,7 +352,7 @@ fn last_stage_runner_matches_stage_and_head() -> Result<()> {
     let runner_config = config();
 
     let reference_arena = load_arena(&sess, &checkpoint, "43,2", 1)?;
-    let reference = Glm5Stage::resolve(&reference_arena, &cfg, &spec, layers.clone())?;
+    let reference = Glm5Stage::resolve(&sess, &reference_arena, &cfg, &spec, layers.clone())?;
     let cap = Glm5StageCapacity {
         max_tokens: MAX_STEP_TOKENS as i32,
         max_context: MAX_CONTEXT as i32,
