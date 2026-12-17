@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Messung (kein Korrektheitstest): MoE-Expertenpfad mit GLM-5.3-Flash-Formen auf
 // einer Karte. Vergleicht
-//   (a) onecat_moe_nvfp4_grouped_forward (Turing: FRAG75; Volta: QPN2 vec4 und ohne),
+//   (a) onecat_moe_nvfp4_grouped_forward (RAW-Rueckfallpfad; Turing: FRAG75;
+//       Volta: QPN2 vec4 und ohne),
 //   (b) onecat_moe_skinny_fp8_prefill (auf Turing: sm75-Kern, m16n8k8),
 //   (c) cuBLAS FP16 Strided-Batched (W13- und W2-GEMM gleicher Rechenmenge,
 //       ohne Routing und SwiGLU: Obergrenze).
@@ -271,11 +272,15 @@ struct Nvfp4Arm {
 void bench_nvfp4(OnecatSession sess, OnecatStream stream, int warmup, int reps) {
   OnecatDeviceInfo info{};
   CHECK_OK(onecat_device_query(0, &info));
+  const Nvfp4Arm raw_arm{ONECAT_LAYOUT_NVFP4_RAW, false, "nvfp4_grouped RAW",
+                         "nvfp4_raw"};
   const std::vector<Nvfp4Arm> arms =
       info.sm_major * 10 + info.sm_minor >= 75
-          ? std::vector<Nvfp4Arm>{{ONECAT_LAYOUT_NVFP4_FRAG75, false,
+          ? std::vector<Nvfp4Arm>{raw_arm,
+                                  {ONECAT_LAYOUT_NVFP4_FRAG75, false,
                                    "nvfp4_grouped FRAG75", "nvfp4_frag75"}}
-          : std::vector<Nvfp4Arm>{{ONECAT_LAYOUT_NVFP4_QPN2, true,
+          : std::vector<Nvfp4Arm>{raw_arm,
+                                  {ONECAT_LAYOUT_NVFP4_QPN2, true,
                                    "nvfp4_grouped QPN2 vec4", "nvfp4_vec4"},
                                   {ONECAT_LAYOUT_NVFP4_QPN2, false,
                                    "nvfp4_grouped QPN2", "nvfp4_qpn2"}};
