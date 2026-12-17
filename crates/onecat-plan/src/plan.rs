@@ -13,6 +13,7 @@ use crate::backend::ArchBackend;
 use crate::config::{EngineConfig, KvCodecKind};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
+use crate::pp_stages::{PpStagePlan, stage_cards};
 use crate::vram_budget::{format_tight_capacity_warning, resolve_budget_and_concurrency};
 
 pub const DEFAULT_GRAPH_BUCKETS: [usize; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
@@ -59,6 +60,8 @@ pub struct SM70ExecutionPlan {
     pub vram: VramBudget,
     pub accel: AccelerationProfile,
     pub prefill_lane: PrefillLanePlan,
+    /// Layer split and per-stage KV capacity; `None` without pipeline parallelism.
+    pub pp_stages: Option<PpStagePlan>,
 }
 
 impl SM70ExecutionPlan {
@@ -432,6 +435,7 @@ impl SM70ExecutionPlan {
             &effective,
             model_cfg,
             lane_gpu,
+            &stage_cards(&effective, &selected_hw),
             nvlink_full_mesh,
             spec_budget,
             dcp_size,
@@ -442,6 +446,7 @@ impl SM70ExecutionPlan {
         let resolved_prefill_chunk = budget.prefill_chunk;
         let vram = budget.vram;
         let prefill_lane = budget.prefill_lane;
+        let pp_stages = budget.pp_stages;
         if vram.num_kv_blocks < 16 {
             bail!(
                 "insufficient VRAM for KV cache: only {} blocks ({} tokens) available after {:.2} GiB weights",
@@ -522,6 +527,7 @@ impl SM70ExecutionPlan {
             vram,
             accel,
             prefill_lane,
+            pp_stages,
         })
     }
 }

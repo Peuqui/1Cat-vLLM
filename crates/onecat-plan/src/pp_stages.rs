@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM 2.3.0 — Pipeline-parallel stage planning: which layers each stage holds and how many
+// KV blocks every stage can afford, so the shared block pool is as large as the cards allow.
+
+use anyhow::{Result, bail};
+use onecat_ops::DeviceInfo;
+use serde::{Deserialize, Serialize};
+
+use crate::accel::SpecAccelPolicy;
+use crate::capacity::VramBudget;
+use crate::config::EngineConfig;
+use crate::generic_budget::compute_generic_vram_budget;
+use crate::glm_budget::glm_stage_budget;
+use crate::model_config::{LayerKind, ModelConfig, ModelFamily};
+
+/// The slice of the model one pipeline stage holds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StageShare {
+    pub first_layer: usize,
+    pub num_layers: usize,
+    /// Holds the embedding.
+    pub is_first: bool,
+    /// Holds the final norm and the LM head.
+    pub is_last: bool,
+}
+
+impl StageShare {
+    /// A single-stage run holds the whole model.
+    pub(crate) fn whole(model_cfg: &ModelConfig) -> Self {
+        Self {
+            first_layer: 0,
+            num_layers: model_cfg.num_hidden_layers,
+            is_first: true,
+            is_last: true,
+        }
+    }
+
+    /// Layers of this stage that store a KV cache. Extra KV layers of looped models belong to the
+    /// whole-model share only: no looped family supports pipeline parallelism.
+    pub(crate) fn kv_layers(&self, model_cfg: &ModelConfig) -> usize {
+        let held = model_cfg.layer_types[self.first_layer..self.first_layer + self.num_layers]
+            .iter()
+            .filter(|&&kind| !matches!(kind, LayerKind::LinearAttention | LayerKind::KdaAttention))
+            .count();
+        if self.num_layers == model_cfg.num_hidden_layers {
+            held + model_cfg.loop_extra_kv_layers
+        } else {
+            held
+        }
+    }
+}
+
+/// VRAM of the card behind one stage (the smallest card when the stage is tensor-parallel).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StageCard {
+    pub device_id: i32,
+    pub total_vram_bytes: u64,
+    pub free_vram_bytes: u64,
+}
+
+/// The card of each pipeline stage, in stage order: stage `s` runs on devices `s * tp ..
+/// (s + 1) * tp` of the selected list and is limited by the smallest of them. A process that sees
+/// only its own `tp` cards (one stage per node) cannot know the other stages' cards and plans every
+/// stage on the cards it has. Empty without pipeline parallelism.
+pub(crate) fn stage_cards(config: &EngineConfig, selected: &[&DeviceInfo]) -> Vec<StageCard> {
+    if config.pp_size <= 1 {
+        return Vec::new();
+    }
+    let per_stage: Vec<&[&DeviceInfo]> = if selected.len() == config.world_size() {
+        selected.chunks(config.tp_size).collect()
+    } else {
+        vec![selected; config.pp_size]
+    };
+    per_stage
+        .into_iter()
+        .filter_map(|cards| {
+            let first = cards.first()?;
+            Some(StageCard {
+                device_id: first.device_id,
+                total_vram_bytes: cards.iter().map(|c| c.total_vram_bytes).min()?,
+                free_vram_bytes: cards.iter().map(|c| c.free_vram_bytes).min()?,
+            })
+        })
+        .collect()
+}
+
+/// One planned pipeline stage.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PpStage {
+    pub stage: usize,
+    pub device_id: i32,
+    pub first_layer: usize,
+    pub num_layers: usize,
+    /// Layers of this stage that store a KV cache.
+    pub kv_layers: usize,
+    pub estimated_weights_bytes: u64,
+    /// KV blocks this stage can hold; `None` when it has no KV layer.
+    pub num_kv_blocks: Option<usize>,
+}
+
+/// Layer split and per-stage capacity of a pipeline-parallel plan.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PpStagePlan {
+    pub stages: Vec<PpStage>,
+    /// The stage with the fewest KV blocks; its count is the shared block count.
+    pub bottleneck_stage: usize,
+}
+
+impl PpStagePlan {
+    pub fn layer_counts(&self) -> Vec<usize> {
+        self.stages.iter().map(|s| s.num_layers).collect()
+    }
+
+    /// One manifest line: layers, weights and KV blocks per stage, with the bottleneck marked.
+    pub fn summary(&self) -> String {
+        const GIB: f64 = (1u64 << 30) as f64;
+        let stages: Vec<String> = self
+            .stages
+            .iter()
+            .map(|s| {
+                let blocks = s
+                    .num_kv_blocks
+                    .map_or_else(|| "no KV".to_string(), |b| format!("{b} blocks"));
+                let mark = if s.stage == self.bottleneck_stage {
+                    " <- bottleneck"
+                } else {
+                    ""
+                };
+                format!(
+                    "s{}=GPU{} layers {}..{} weights~={:.2} GiB {blocks}{mark}",
+                    s.stage,
+                    s.device_id,
+                    s.first_layer,
+                    s.first_layer + s.num_layers,
+                    s.estimated_weights_bytes as f64 / GIB,
+                )
+            })
+            .collect();
+        format!("[8b] PP stages  : {}", stages.join(" | "))
+    }
+
+    pub fn num_kv_blocks(&self) -> usize {
+        self.stages
+            .iter()
+            .filter_map(|s| s.num_kv_blocks)
+            .min()
+            .unwrap_or(0)
+    }
+}
+
+/// Splits `num_layers` into `num_stages` contiguous, non-empty groups so that the smallest
+/// per-stage value of `blocks(first_layer, layer_count, stage)` is as large as possible.
+///
+/// Layers differ (KDA vs MLA, dense vs sparse feed-forward) and so do cards, so no greedy rule is
+/// exact: giving a stage more layers can hand the next stage a heavier first layer. Dynamic
+/// programming over (stage, layers placed) is exact for the bottleneck objective: the best value
+/// for the first `i` layers on the first `s` stages is the best over the last stage's start `j` of
+/// `min(best(s - 1, j), blocks(j, i - j, s - 1))`. Among the splits that reach that optimum a second
+/// pass picks the one with the most even layer counts (least sum of squares), because pipeline
+/// throughput wants even stages and blocks beyond the minimum are worth nothing: the pool is the
+/// minimum over the stages.
+pub(crate) fn optimal_layer_split(
+    num_layers: usize,
+    num_stages: usize,
+    blocks: &impl Fn(usize, usize, usize) -> usize,
+) -> Option<Vec<usize>> {
+    if num_stages == 0 || num_layers < num_stages {
+        return None;
+    }
+    // table[stage][first][count - 1]: every candidate is priced once and used by both passes.
+    let table: Vec<Vec<Vec<usize>>> = (0..num_stages)
+        .map(|stage| {
+            (0..num_layers)
+                .map(|first| {
+                    (1..=num_layers - first)
+                        .map(|count| blocks(first, count, stage))
+                        .collect()
+                })
+                .collect()
+        })
+        .collect();
+    let price = |stage: usize, first: usize, end: usize| table[stage][first][end - first - 1];
+    // Layers `[0, end)` must leave a layer for each of the other stages.
+    let ends = |stage: usize| (stage + 1)..=(num_layers - (num_stages - 1 - stage));
+
+    // Pass 1: best bottleneck. `best[stage][end]` is None where no split exists.
+    let mut best: Vec<Vec<Option<usize>>> = vec![vec![None; num_layers + 1]; num_stages];
+    for end in ends(0) {
+        best[0][end] = Some(price(0, 0, end));
+    }
+    for stage in 1..num_stages {
+        for end in ends(stage) {
+            best[stage][end] = (stage..end)
+                .filter_map(|first| best[stage - 1][first].map(|b| b.min(price(stage, first, end))))
+                .max();
+        }
+    }
+    let optimum = best[num_stages - 1][num_layers]?;
+
+    // Pass 2: among stages that all keep `optimum` blocks, the most even layer counts.
+    let mut evenness: Vec<Vec<Option<(usize, usize)>>> =
+        vec![vec![None; num_layers + 1]; num_stages];
+    for end in ends(0) {
+        if price(0, 0, end) >= optimum {
+            evenness[0][end] = Some((end * end, 0));
+        }
+    }
+    for stage in 1..num_stages {
+        for end in ends(stage) {
+            evenness[stage][end] = (stage..end)
+                .filter(|&first| price(stage, first, end) >= optimum)
+                .filter_map(|first| {
+                    evenness[stage - 1][first].map(|(cost, _)| {
+                        let count = end - first;
+                        (cost + count * count, first)
+                    })
+                })
+                .min();
+        }
+    }
+    let mut counts = vec![0; num_stages];
+    let mut end = num_layers;
+    for stage in (0..num_stages).rev() {
+        let (_, first) = evenness[stage][end]?;
+        counts[stage] = end - first;
+        end = first;
+    }
+    Some(counts)
+}
+
+/// Budget of one stage on its card, with the estimator of the model family.
+#[allow(clippy::too_many_arguments)]
+fn stage_budget(
+    config: &EngineConfig,
+    model_cfg: &ModelConfig,
+    spec_budget: (SpecAccelPolicy, usize),
+    dcp_size: usize,
+    prefill_chunk: usize,
+    share: StageShare,
+    card: &StageCard,
+) -> VramBudget {
+    if model_cfg.family == ModelFamily::Glm5Next {
+        glm_stage_budget(
+            config,
+            model_cfg,
+            spec_budget,
+            dcp_size,
+            prefill_chunk,
+            share,
+            card.total_vram_bytes,
+            card.free_vram_bytes,
+        )
+    } else {
+        compute_generic_vram_budget(
+            config,
+            model_cfg,
+            spec_budget,
+            dcp_size,
+            prefill_chunk,
+            share,
+            card.total_vram_bytes,
+            card.free_vram_bytes,
+            None,
+        )
+    }
+}
+
+/// Plans the layer split of a pipeline-parallel run on `cards` (one per stage, in stage order) and
+/// returns it with the budget of the bottleneck stage, whose block count the whole pipeline shares.
+pub(crate) fn plan_pp_stages(
+    config: &EngineConfig,
+    model_cfg: &ModelConfig,
+    spec_budget: (SpecAccelPolicy, usize),
+    dcp_size: usize,
+    prefill_chunk: usize,
+    cards: &[StageCard],
+) -> Result<(PpStagePlan, VramBudget)> {
+    let num_stages = cards.len();
+    let budget_of = |first_layer: usize, num_layers: usize, stage: usize| {
+        let share = StageShare {
+            first_layer,
+            num_layers,
+            is_first: stage == 0,
+            is_last: stage + 1 == num_stages,
+        };
+        stage_budget(
+            config,
+            model_cfg,
+            spec_budget,
+            dcp_size,
+            prefill_chunk,
+            share,
+            &cards[stage],
+        )
+    };
+    let counts = optimal_layer_split(
+        model_cfg.num_hidden_layers,
+        num_stages,
+        &|first, n, stage| budget_of(first, n, stage).num_kv_blocks,
+    );
+    let Some(counts) = counts else {
+        bail!(
+            "cannot split {} layers over {num_stages} pipeline stages",
+            model_cfg.num_hidden_layers
+        );
+    };
+
+    let mut first_layer = 0;
+    let mut stages = Vec::with_capacity(num_stages);
+    let mut budgets = Vec::with_capacity(num_stages);
+    for (stage, &num_layers) in counts.iter().enumerate() {
+        let budget = budget_of(first_layer, num_layers, stage);
+        let share = StageShare {
+            first_layer,
+            num_layers,
+            is_first: stage == 0,
+            is_last: stage + 1 == num_stages,
+        };
+        let kv_layers = share.kv_layers(model_cfg);
+        stages.push(PpStage {
+            stage,
+            device_id: cards[stage].device_id,
+            first_layer,
+            num_layers,
+            kv_layers,
+            estimated_weights_bytes: budget.estimated_weights_bytes,
+            num_kv_blocks: (kv_layers > 0).then_some(budget.num_kv_blocks),
+        });
+        budgets.push(budget);
+        first_layer += num_layers;
+    }
+    let bottleneck_stage = (0..num_stages)
+        .min_by_key(|&s| stages[s].num_kv_blocks.unwrap_or(usize::MAX))
+        .unwrap_or(0);
+    let bottleneck_budget = budgets.swap_remove(bottleneck_stage);
+    Ok((
+        PpStagePlan {
+            stages,
+            bottleneck_stage,
+        },
+        bottleneck_budget,
+    ))
+}
+
+#[cfg(test)]
+#[path = "pp_stages_tests.rs"]
+mod tests;
