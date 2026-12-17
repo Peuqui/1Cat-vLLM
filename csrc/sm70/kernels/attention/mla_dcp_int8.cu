@@ -817,13 +817,22 @@ std::atomic<uint32_t> g_smem_mask_hmma_p2p{0u};
 
 namespace onecat::mla_detail {
 
-void preload_mla_dcp_hmma_p2p_smem(int target_dev) {
+OnecatStatus preload_mla_dcp_hmma_p2p_smem(int target_dev) {
   const uint32_t dev_bit =
       (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
-  mla_ensure_max_smem(mla_dcp_int8_hmma_kernel<true, false>, g_smem_mask_hmma1,
-                      dev_bit, kDynSmemHmma16);
-  mla_ensure_max_smem(mla_dcp_int8_hmma_kernel<false, true>,
-                      g_smem_mask_hmma_p2p, dev_bit, kDynSmemHmma16);
+  if (const OnecatStatus ensure_st =
+          mla_ensure_max_smem(mla_dcp_int8_hmma_kernel<true, false>,
+              g_smem_mask_hmma1, dev_bit, kDynSmemHmma16);
+      ensure_st != ONECAT_OK) {
+    return ensure_st;
+  }
+  if (const OnecatStatus ensure_st =
+          mla_ensure_max_smem(mla_dcp_int8_hmma_kernel<false, true>,
+              g_smem_mask_hmma_p2p, dev_bit, kDynSmemHmma16);
+      ensure_st != ONECAT_OK) {
+    return ensure_st;
+  }
+  return ONECAT_OK;
 }
 
 OnecatStatus launch_mla_dcp_hmma_p2p_out(
@@ -844,8 +853,12 @@ OnecatStatus launch_mla_dcp_hmma_p2p_out(
     }
   }
   if (num_splits > 1) {
-    mla_ensure_max_smem(mla_dcp_int8_hmma_kernel<true, false>,
-                        g_smem_mask_hmma1, dev_bit, kDynSmemHmma16);
+    if (const OnecatStatus ensure_st =
+            mla_ensure_max_smem(mla_dcp_int8_hmma_kernel<true, false>,
+                g_smem_mask_hmma1, dev_bit, kDynSmemHmma16);
+        ensure_st != ONECAT_OK) {
+      return ensure_st;
+    }
     const size_t total_slots = static_cast<size_t>(base_ctas) * num_splits;
     const size_t lse_bytes =
         ((total_slots * 16u * sizeof(float) + 255u) & ~size_t(255u));
@@ -878,8 +891,12 @@ OnecatStatus launch_mla_dcp_hmma_p2p_out(
     return onecat::detail::check_cuda(
         cudaGetLastError(), "onecat_attn_mla_dcp_int8_p2p(hmma_reduce)");
   }
-  mla_ensure_max_smem(mla_dcp_int8_hmma_kernel<false, true>,
-                      g_smem_mask_hmma_p2p, dev_bit, kDynSmemHmma16);
+  if (const OnecatStatus ensure_st =
+          mla_ensure_max_smem(mla_dcp_int8_hmma_kernel<false, true>,
+              g_smem_mask_hmma_p2p, dev_bit, kDynSmemHmma16);
+      ensure_st != ONECAT_OK) {
+    return ensure_st;
+  }
   const dim3 grid(static_cast<unsigned int>(desc->num_tokens), 4u);
   mla_dcp_int8_hmma_kernel<false, true>
       <<<grid, 256, kDynSmemHmma16, cu_stream>>>(
@@ -1039,13 +1056,21 @@ OnecatStatus onecat_attn_mla_dcp_int8(OnecatSession sess,
       num_splits = desired;
   }
   const uint32_t dev_bit = (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
-  if (num_splits == 1 && dcp_size == 4 && desc->num_tokens >= 16) {
+  // The 64-head kernel needs more dynamic shared memory than Turing offers; there
+  // the 16-head kernel below (also used for fewer than 16 tokens) takes over.
+  if (num_splits == 1 && dcp_size == 4 && desc->num_tokens >= 16 &&
+      mla_fused64_fits_smem(target_dev)) {
     return launch_mla_dcp_fused64_local(desc, target_dev, dcp_size, dcp_mask,
                                         dcp_shift, cu_stream);
   }
   const MlaP2pPeers4 empty_peers{};
   if (num_splits > 1) {
-    mla_ensure_max_smem(mla_dcp_int8_hmma_kernel<true, false>, g_smem_mask_hmma1, dev_bit, kDynSmemHmma16);
+    if (const OnecatStatus ensure_st =
+            mla_ensure_max_smem(mla_dcp_int8_hmma_kernel<true, false>,
+                g_smem_mask_hmma1, dev_bit, kDynSmemHmma16);
+        ensure_st != ONECAT_OK) {
+      return ensure_st;
+    }
     const size_t total_slots = static_cast<size_t>(base_ctas) * num_splits;
     const size_t lse_bytes = ((total_slots * 16u * sizeof(float) + 255u) & ~size_t(255u));
     auto* ws = static_cast<uint8_t*>(desc->workspace);
@@ -1070,7 +1095,12 @@ OnecatStatus onecat_attn_mla_dcp_int8(OnecatSession sess,
         desc->peer_stride_bytes, desc->num_tokens, dcp_size, desc->dcp_rank, num_splits);
     return onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla_dcp_int8(reduce)");
   }
-  mla_ensure_max_smem(mla_dcp_int8_hmma_kernel<false, false>, g_smem_mask_hmma0, dev_bit, kDynSmemHmma16);
+  if (const OnecatStatus ensure_st =
+          mla_ensure_max_smem(mla_dcp_int8_hmma_kernel<false, false>,
+              g_smem_mask_hmma0, dev_bit, kDynSmemHmma16);
+      ensure_st != ONECAT_OK) {
+    return ensure_st;
+  }
   const dim3 grid(static_cast<unsigned int>(desc->num_tokens), static_cast<unsigned int>(dcp_size));
   mla_dcp_int8_hmma_kernel<false, false><<<grid, 256, kDynSmemHmma16, cu_stream>>>(
       static_cast<const __half*>(desc->q_fp16), static_cast<const __half*>(desc->win_ring_fp16),

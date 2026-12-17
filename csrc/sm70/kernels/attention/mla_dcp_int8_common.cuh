@@ -164,22 +164,38 @@ static __device__ __forceinline__ void mla_st_cg_f32(float* p, float v) {
   asm volatile("st.global.cg.f32 [%0], %1;" : : "l"(p), "f"(v) : "memory");
 }
 
+// Raises the dynamic-shared-memory limit of `fn` once per device. The error of
+// cudaFuncSetAttribute is returned (and the device is not marked as done), so a
+// request above the device's opt-in limit surfaces here instead of at the next
+// launch check.
 template <typename KernelFn>
-static inline void mla_ensure_max_smem(KernelFn fn, std::atomic<uint32_t>& mask,
-                                       uint32_t bit, int bytes) {
-  if (bit == 0u || (mask.load(std::memory_order_relaxed) & bit) == 0u) {
-    cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
-    cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
-                         cudaSharedmemCarveoutMaxShared);
-    if (bit != 0u) mask.fetch_or(bit, std::memory_order_relaxed);
+[[nodiscard]] static inline OnecatStatus mla_ensure_max_smem(
+    KernelFn fn, std::atomic<uint32_t>& mask, uint32_t bit, int bytes) {
+  if (bit != 0u && (mask.load(std::memory_order_relaxed) & bit) != 0u) {
+    return ONECAT_OK;
   }
+  OnecatStatus st = onecat::detail::check_cuda(
+      cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes),
+      "mla_ensure_max_smem(max dynamic smem)");
+  if (st != ONECAT_OK) return st;
+  st = onecat::detail::check_cuda(
+      cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                           cudaSharedmemCarveoutMaxShared),
+      "mla_ensure_max_smem(carveout)");
+  if (st != ONECAT_OK) return st;
+  if (bit != 0u) mask.fetch_or(bit, std::memory_order_relaxed);
+  return ONECAT_OK;
 }
+
+// True when `dev` can give the 64-head fused kernel its dynamic shared memory
+// (Volta 96 KiB opt-in yes, Turing 64 KiB no).
+bool mla_fused64_fits_smem(int dev);
 
 OnecatStatus launch_mla_dcp_fused64_local(
     const OnecatMlaDcpInt8AttnDesc* desc, int target_dev, int32_t dcp_size,
     int32_t dcp_mask, int32_t dcp_shift, cudaStream_t cu_stream);
 
-void preload_mla_dcp_hmma_p2p_smem(int target_dev);
+OnecatStatus preload_mla_dcp_hmma_p2p_smem(int target_dev);
 
 OnecatStatus launch_mla_dcp_hmma_p2p_out(
     const OnecatMlaDcpInt8AttnDesc* desc, const __half* q_ag_fp16,
