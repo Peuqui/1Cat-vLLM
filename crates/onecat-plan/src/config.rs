@@ -74,6 +74,19 @@ fn default_true() -> bool {
     true
 }
 
+/// Which parts of the engine's state live in host RAM instead of VRAM.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct HostMemory {
+    /// L2 pinned CPU RAM HiCache capacity in GiB (`0.0` disables L2 offload).
+    #[serde(default)]
+    pub hicache_cpu_gb: f32,
+    /// Keep the token embedding of the pipeline stage that holds it in host RAM (mapped, read over
+    /// UVA by the gather kernel) instead of VRAM. The plan resolves whether it applies; see
+    /// `SM70ExecutionPlan::embed_on_host`.
+    #[serde(default)]
+    pub embed_on_host: bool,
+}
+
 /// Strongly-typed 1Cat 2.0 Engine Configuration (26 fields; strictly <= 26).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineConfig {
@@ -101,9 +114,9 @@ pub struct EngineConfig {
     pub repack_qpn2_on_load: bool,
     /// Speculative draft steps (0 disables; 1..=7 supports MTP4, DSpark5, DFlash2-7).
     pub mtp_steps: usize,
-    /// L2 pinned CPU RAM HiCache capacity in GiB (`0.0` disables L2 offload).
+    /// State kept in host RAM instead of VRAM (HiCache KV offload, token embedding).
     #[serde(default)]
-    pub hicache_cpu_gb: f32,
+    pub host_memory: HostMemory,
     /// Adaptive Speculative Decoding (dynamically adjusts active draft width `k` in `2..=mtp_steps`;
     /// `false` forces fixed `mtp_steps` for historical regression benchmarks).
     #[serde(default = "default_true")]
@@ -148,7 +161,7 @@ impl Default for EngineConfig {
             loader_threads: 2,
             repack_qpn2_on_load: true,
             mtp_steps: 4,
-            hicache_cpu_gb: 0.0,
+            host_memory: HostMemory::default(),
             spec_dynamic: true,
             prefill_overlap_min_tokens: DEFAULT_PREFILL_OVERLAP_MIN_TOKENS,
         }
@@ -272,7 +285,9 @@ mod tests {
         assert_eq!(cfg.pp_size, 1);
         assert_eq!(cfg.prefill_chunk, 4096);
         assert!(cfg.enable_prefix_cache);
-        assert_eq!(cfg.hicache_cpu_gb, 0.0);
+        assert_eq!(cfg.host_memory, HostMemory::default());
+        assert_eq!(cfg.host_memory.hicache_cpu_gb, 0.0);
+        assert!(!cfg.host_memory.embed_on_host);
         assert_eq!(
             cfg.prefill_overlap_min_tokens,
             DEFAULT_PREFILL_OVERLAP_MIN_TOKENS

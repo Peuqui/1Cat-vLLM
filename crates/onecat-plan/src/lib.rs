@@ -27,13 +27,14 @@ pub use backend::{
     ArchBackend, BackendCapabilities, resolve_backend_library, resolve_backend_library_with_env,
 };
 pub use capabilities::ModelCapabilities;
-pub use config::{DEFAULT_PREFILL_OVERLAP_MIN_TOKENS, EngineConfig, KvCodecKind};
+pub use config::{DEFAULT_PREFILL_OVERLAP_MIN_TOKENS, EngineConfig, HostMemory, KvCodecKind};
 pub use glm_budget::{indexer_ring_tokens, kda_slot_bytes, mla_kv_bytes_per_block, mla_slot_bytes};
 pub use inkling2_layout::Inkling2CacheLayout;
 pub use lane::{PrefillLanePlan, PrefillLaneTier};
 pub use model_config::{LayerKind, ModelConfig, ModelFamily, QuantScheme};
 pub use plan::{
-    ContextCapacityBounds, DEFAULT_GRAPH_BUCKETS, KernelSelection, SM70ExecutionPlan, VramBudget,
+    ContextCapacityBounds, DEFAULT_GRAPH_BUCKETS, EMBED_TOKENS_TENSOR, KernelSelection,
+    SM70ExecutionPlan, VramBudget,
 };
 pub use pp_stages::{PpStage, PpStagePlan};
 pub use vram_budget::{DEFAULT_AUTO_MAX_CONCURRENCY, format_tight_capacity_warning};

@@ -60,6 +60,11 @@ fn load_stage_runner<R: PipelineStage>(
         chunk_bytes: 16 * 1024 * 1024,
         repack_qpn2: config.repack_qpn2_on_load,
         strict_plan: config.strict_plan,
+        host_resident: plan
+            .host_resident_tensors(config.pp_stage)
+            .into_iter()
+            .map(String::from)
+            .collect(),
     };
     let _evictor = RankCacheEvictor::maybe_start(&config.pack_dir, rank, world_size);
     let arena = WeightArena::load_rank(

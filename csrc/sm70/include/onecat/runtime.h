@@ -91,6 +91,12 @@ OnecatStatus onecat_pinned_ring_sync_all(OnecatPinnedRing ring);
 OnecatStatus onecat_pinned_alloc(void** out_ptr, size_t bytes);
 OnecatStatus onecat_pinned_free(void* ptr);
 
+// Page-locked host allocation that kernels of every context read in place over
+// UVA (`cudaHostAllocMapped | cudaHostAllocPortable`). `out_dev` is the
+// device-visible address of the same bytes; release with onecat_pinned_free.
+OnecatStatus onecat_host_mapped_alloc(OnecatSession sess, size_t nbytes,
+                                      void** out_host, void** out_dev);
+
 // ---- Fixed-Bucket CUDA Graph Cache (<2s capture, zero TorchDynamo) ----
 OnecatStatus onecat_graph_cache_create(OnecatSession sess,
                                        OnecatGraphCache* out_cache);

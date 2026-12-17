@@ -48,6 +48,9 @@ pub struct ModelCapabilities {
     /// Whether the family's rank runner implements the L2 pinned-host HiCache KV block (and
     /// recurrent-state) DMA paths that `--hicache-gb` budgets.
     pub supports_l2_hicache: bool,
+    /// Whether the rank runner only gathers rows from the token embedding (no GEMM, copy or tied
+    /// LM head reads it), so the table may sit in host RAM and be read over UVA (`--embed-on-host`).
+    pub supports_host_embedding: bool,
 }
 
 impl ModelFamily {
@@ -68,6 +71,7 @@ impl ModelFamily {
                 bos_prefix: None,
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
+                supports_host_embedding: false,
             },
             Self::Gemma4 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -82,6 +86,7 @@ impl ModelFamily {
                 bos_prefix: Some("<bos>"),
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
+                supports_host_embedding: false,
             },
             Self::Qwen4Moe => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -96,6 +101,7 @@ impl ModelFamily {
                 bos_prefix: None,
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
+                supports_host_embedding: false,
             },
             Self::DeepseekV41 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -111,6 +117,7 @@ impl ModelFamily {
                 // MLA compressed KV is always stored INT8 (`flash_v100_mla_dcp_int8_sm70`).
                 fixed_kv_codec: Some(KvCodecKind::Int8PerTokenHead),
                 supports_l2_hicache: false,
+                supports_host_embedding: false,
             },
             Self::Glm5Next => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -128,6 +135,8 @@ impl ModelFamily {
                 // The latent KV layout is decided with the MLA block (P6); no rank runner exists yet.
                 fixed_kv_codec: None,
                 supports_l2_hicache: false,
+                // The first stage only gathers rows (`embedding_lookup_fp16`); no GEMM or head reads it.
+                supports_host_embedding: true,
             },
             Self::Inkling2 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -142,6 +151,7 @@ impl ModelFamily {
                 bos_prefix: None,
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
+                supports_host_embedding: false,
             },
         }
     }
@@ -219,6 +229,11 @@ impl ModelFamily {
         }
     }
 
+    #[inline]
+    pub const fn supports_host_embedding(self) -> bool {
+        self.capabilities().supports_host_embedding
+    }
+
     /// Resolves the L2 pinned-host HiCache budget (`--hicache-gb`) this family can actually use.
     ///
     /// Returns the effective budget plus the diagnostic to surface when a positive request is
@@ -255,6 +270,38 @@ impl ModelFamily {
 }
 
 impl ModelConfig {
+    /// Resolves `--embed-on-host` for this model on a `pp_size`-stage pipeline.
+    ///
+    /// Returns whether the first stage's token embedding sits in host RAM, plus the reason when a
+    /// request cannot take effect. A family whose runner reads the table in ways other than a row
+    /// gather is an error (the request cannot be honored). A tied head on a single stage needs the
+    /// table in VRAM every step, so it stays there and the reason is reported.
+    pub fn resolve_embed_on_host(
+        &self,
+        requested: bool,
+        pp_size: usize,
+    ) -> Result<(bool, Option<String>)> {
+        if !requested {
+            return Ok((false, None));
+        }
+        if !self.family.supports_host_embedding() {
+            bail!(
+                "--embed-on-host is not supported by {} (its runner reads the embedding other than by row gather)",
+                self.family.as_str()
+            );
+        }
+        if self.tie_word_embeddings && pp_size <= 1 {
+            return Ok((
+                false,
+                Some(
+                    "the embedding stays in VRAM: the LM head is tied to it and reads it every step"
+                        .to_string(),
+                ),
+            ));
+        }
+        Ok((true, None))
+    }
+
     /// Returns `true` when a reused prefix would need recurrent state that the KV blocks do not
     /// carry (GDN layers or a family-declared non-GDN state such as KDA or SConv). Such a model
     /// may only reuse prefixes when snapshot slots exist to restore that state.

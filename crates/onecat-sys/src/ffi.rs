@@ -5818,6 +5818,12 @@ unsafe extern "C" {
     pub fn onecat_pinned_ring_sync_all(ring: OnecatPinnedRing) -> OnecatStatus;
     pub fn onecat_pinned_alloc(out_ptr: *mut *mut c_void, bytes: usize) -> OnecatStatus;
     pub fn onecat_pinned_free(ptr: *mut c_void) -> OnecatStatus;
+    pub fn onecat_host_mapped_alloc(
+        sess: OnecatSession,
+        nbytes: usize,
+        out_host: *mut *mut c_void,
+        out_dev: *mut *mut c_void,
+    ) -> OnecatStatus;
     pub fn onecat_graph_cache_create(
         sess: OnecatSession,
         out_cache: *mut OnecatGraphCache,

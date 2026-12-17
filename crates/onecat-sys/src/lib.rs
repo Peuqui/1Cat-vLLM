@@ -257,6 +257,10 @@ impl Session {
         DeviceBuffer::alloc(self, nbytes)
     }
 
+    pub fn alloc_host_mapped(&self, nbytes: usize) -> Result<MappedHostBuffer> {
+        MappedHostBuffer::alloc(self, nbytes)
+    }
+
     pub fn alloc_zeroed(&self, nbytes: usize, stream: ffi::OnecatStream) -> Result<DeviceBuffer> {
         let buf = DeviceBuffer::alloc(self, nbytes)?;
         if nbytes > 0 {
@@ -395,6 +399,62 @@ impl Drop for DeviceBuffer {
         if !self.ptr.is_null() {
             unsafe { ffi::onecat_vram_free(self.sess_raw, self.ptr) };
             self.ptr = ptr::null_mut();
+        }
+    }
+}
+
+/// Page-locked host memory mapped into the device address space: kernels read it in place over
+/// UVA, so a table in it costs host RAM and PCIe reads instead of VRAM. Allocated portable, so
+/// every context sees the same bytes. Dropping the buffer frees the allocation.
+pub struct MappedHostBuffer {
+    host: *mut c_void,
+    dev: *mut c_void,
+    nbytes: usize,
+}
+
+unsafe impl Send for MappedHostBuffer {}
+// SAFETY: the buffer is written once while it is being filled (single owner, before it is shared)
+// and only read by kernels afterwards; it has no interior mutability.
+unsafe impl Sync for MappedHostBuffer {}
+
+impl MappedHostBuffer {
+    /// Fails (never falls back to VRAM or plain host memory) when the allocation does not succeed.
+    pub fn alloc(sess: &Session, nbytes: usize) -> Result<Self> {
+        let mut host: *mut c_void = ptr::null_mut();
+        let mut dev: *mut c_void = ptr::null_mut();
+        check(unsafe { ffi::onecat_host_mapped_alloc(sess.raw(), nbytes, &mut host, &mut dev) })?;
+        Ok(Self { host, dev, nbytes })
+    }
+
+    /// Host address, for filling the buffer (for example by `pread`).
+    #[inline]
+    pub fn host_mut_ptr(&self) -> *mut u8 {
+        self.host as *mut u8
+    }
+
+    /// Device-visible address of the same bytes, the pointer kernels take.
+    #[inline]
+    pub fn device_ptr(&self) -> *const c_void {
+        self.dev as *const c_void
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.nbytes
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.nbytes == 0
+    }
+}
+
+impl Drop for MappedHostBuffer {
+    fn drop(&mut self) {
+        if !self.host.is_null() {
+            unsafe { ffi::onecat_pinned_free(self.host) };
+            self.host = ptr::null_mut();
+            self.dev = ptr::null_mut();
         }
     }
 }

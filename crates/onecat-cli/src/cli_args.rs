@@ -102,6 +102,9 @@ pub(crate) enum Commands {
         /// L2 pinned CPU RAM HiCache capacity in GiB (0 disables L2 offload).
         #[arg(long, default_value_t = 0.0)]
         hicache_gb: f32,
+        /// Keep the first pipeline stage's token embedding in host RAM (read over UVA) instead of VRAM.
+        #[arg(long)]
+        embed_on_host: bool,
         /// Minimum prefill chunk length (tokens) that runs as two overlapped micro-batches (0 disables).
         #[arg(long, default_value_t = DEFAULT_PREFILL_OVERLAP_MIN_TOKENS)]
         prefill_overlap_min_tokens: usize,
@@ -289,6 +292,9 @@ pub(crate) enum Commands {
         /// L2 pinned CPU RAM HiCache capacity in GiB (0 disables L2 offload).
         #[arg(long, default_value_t = 0.0)]
         hicache_gb: f32,
+        /// Keep the first pipeline stage's token embedding in host RAM (read over UVA) instead of VRAM.
+        #[arg(long)]
+        embed_on_host: bool,
         /// Minimum prefill chunk length (tokens) that runs as two overlapped micro-batches (0 disables).
         #[arg(long, default_value_t = DEFAULT_PREFILL_OVERLAP_MIN_TOKENS)]
         prefill_overlap_min_tokens: usize,
@@ -376,6 +382,9 @@ pub(crate) enum Commands {
         /// L2 pinned CPU RAM HiCache capacity in GiB (0 disables L2 offload).
         #[arg(long, default_value_t = 0.0)]
         hicache_gb: f32,
+        /// Keep the first pipeline stage's token embedding in host RAM (read over UVA) instead of VRAM.
+        #[arg(long)]
+        embed_on_host: bool,
         /// Minimum prefill chunk length (tokens) that runs as two overlapped micro-batches (0 disables).
         #[arg(long, default_value_t = DEFAULT_PREFILL_OVERLAP_MIN_TOKENS)]
         prefill_overlap_min_tokens: usize,

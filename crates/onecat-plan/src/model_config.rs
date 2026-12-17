@@ -551,6 +551,11 @@ impl ModelConfig {
             .count()
     }
 
+    /// Bytes of the FP16 token embedding table, `[vocab_size, hidden_size]`.
+    pub fn embedding_bytes(&self) -> u64 {
+        (self.vocab_size * self.hidden_size * 2) as u64
+    }
+
     pub fn num_kv_layers(&self) -> usize {
         self.num_full_attention_layers() + self.loop_extra_kv_layers
     }
