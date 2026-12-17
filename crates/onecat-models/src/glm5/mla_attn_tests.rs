@@ -19,11 +19,15 @@ use super::test_support::{Lcg, download, halves, random_f16, rel_rms, upload};
 
 const LATENT: usize = 512;
 const BLOCK_SIZE: usize = 16;
-const MAX_BLOCKS: usize = 4;
-const TOPK: usize = 24;
 const SOFTMAX_SCALE: f32 = 1.0 / 16.0;
-/// Sequence lengths in the cache; sequence `s` owns physical blocks `s * MAX_BLOCKS ..`, shuffled.
-const SEQ_LEN: [usize; 2] = [57, 33];
+
+/// Cache geometry of a case: sequence `s` holds `seq_len[s]` rows in the physical blocks
+/// `s * max_blocks ..` (shuffled), and every token has a top-k list of `topk` entries.
+struct Shape {
+    seq_len: Vec<usize>,
+    max_blocks: usize,
+    topk: usize,
+}
 
 /// One token of the batch: its sequence, its position and its top-k list.
 struct Token {
@@ -33,14 +37,14 @@ struct Token {
 }
 
 /// Top-k list of a token: visible positions in a scrambled order, then -1 and future positions.
-fn topk_list(rng: &mut Lcg, pos: usize) -> Vec<i32> {
+fn topk_list(rng: &mut Lcg, pos: usize, topk: usize) -> Vec<i32> {
     let mut list: Vec<i32> = (0..=pos as i32).collect();
     for i in (1..list.len()).rev() {
         list.swap(i, (rng.next() as usize) % (i + 1));
     }
-    list.truncate(TOPK - 4);
+    list.truncate(topk - 4);
     list.extend([-1, pos as i32 + 1, pos as i32 + 5, -1]);
-    list.resize(TOPK, -1);
+    list.resize(topk, -1);
     list
 }
 
@@ -84,16 +88,16 @@ struct Cache {
     rows: Vec<Vec<f32>>,
 }
 
-fn build_cache(sess: &Session, rng: &mut Lcg) -> Result<Cache> {
-    let blocks = SEQ_LEN.len() * MAX_BLOCKS;
+fn build_cache(sess: &Session, rng: &mut Lcg, shape: &Shape) -> Result<Cache> {
+    let (blocks, max_blocks) = (shape.seq_len.len() * shape.max_blocks, shape.max_blocks);
     // Physical block of logical block `b` of sequence `s`: reversed inside the sequence's range.
-    let physical = |s: usize, b: usize| (s * MAX_BLOCKS + (MAX_BLOCKS - 1 - b)) as i32;
-    let table: Vec<i32> = (0..SEQ_LEN.len())
-        .flat_map(|s| (0..MAX_BLOCKS).map(move |b| physical(s, b)))
+    let physical = |s: usize, b: usize| (s * max_blocks + (max_blocks - 1 - b)) as i32;
+    let table: Vec<i32> = (0..shape.seq_len.len())
+        .flat_map(|s| (0..max_blocks).map(move |b| physical(s, b)))
         .collect();
     let mut cache = vec![0u16; blocks * BLOCK_SIZE * LATENT];
     let mut rows = Vec::new();
-    for (s, &len) in SEQ_LEN.iter().enumerate() {
+    for (s, &len) in shape.seq_len.iter().enumerate() {
         let seq_rows = random_f16(rng, len * LATENT);
         for pos in 0..len {
             let slot = physical(s, pos / BLOCK_SIZE) as usize * BLOCK_SIZE + pos % BLOCK_SIZE;
@@ -112,6 +116,7 @@ fn run_case(
     sess: &Session,
     heads: usize,
     tokens: &[Token],
+    shape: &Shape,
     cache: &Cache,
     rng: &mut Lcg,
 ) -> Result<f32> {
@@ -143,11 +148,11 @@ fn run_case(
         num_tokens: tokens.len() as i32,
         num_q_heads: heads as i32,
         head_dim: LATENT as i32,
-        max_blocks_per_seq: MAX_BLOCKS as i32,
+        max_blocks_per_seq: shape.max_blocks as i32,
         block_size: BLOCK_SIZE as i32,
         ratio: 1,
         window_size: 0,
-        topk: TOPK as i32,
+        topk: shape.topk as i32,
         softmax_scale: SOFTMAX_SCALE,
         ..OnecatMlaAttnDesc::default()
     };
@@ -159,50 +164,81 @@ fn run_case(
     ))
 }
 
-#[test]
-fn latent_attention_matches_the_cpu_reference() -> Result<()> {
-    let Some(device) = std::env::var("GLM5_TEST_GPU")
-        .ok()
-        .map(|v| v.parse::<i32>().expect("GLM5_TEST_GPU"))
-    else {
-        return Ok(());
-    };
-    let sess = Session::new(device)?;
-    sess.bind_thread()?;
+/// Runs a decode step (the last token of every sequence) and a prefill step (the last
+/// `prefill_tail` tokens of every sequence) for 64 and for 12 heads.
+fn check_shape(sess: &Session, shape: &Shape, prefill_tail: usize, label: &str) -> Result<()> {
     let mut rng = Lcg(0x9e37_79b9_7f4a_7c15);
-    let cache = build_cache(&sess, &mut rng)?;
-
-    let decode: Vec<Token> = SEQ_LEN
+    let cache = build_cache(sess, &mut rng, shape)?;
+    let token = |rng: &mut Lcg, seq: usize, pos: usize| Token {
+        seq,
+        pos,
+        topk: topk_list(rng, pos, shape.topk),
+    };
+    let decode: Vec<Token> = shape
+        .seq_len
         .iter()
         .enumerate()
-        .map(|(seq, &len)| Token {
-            seq,
-            pos: len - 1,
-            topk: topk_list(&mut rng, len - 1),
-        })
+        .map(|(seq, &len)| token(&mut rng, seq, len - 1))
         .collect();
     let mut prefill = Vec::new();
-    for (seq, &len) in SEQ_LEN.iter().enumerate() {
-        for pos in 0..len {
-            prefill.push(Token {
-                seq,
-                pos,
-                topk: topk_list(&mut rng, pos),
-            });
+    for (seq, &len) in shape.seq_len.iter().enumerate() {
+        for pos in len.saturating_sub(prefill_tail)..len {
+            prefill.push(token(&mut rng, seq, pos));
         }
     }
-
     for heads in [64, 12] {
         for (name, tokens) in [("decode", &decode), ("prefill", &prefill)] {
-            let err = run_case(&sess, heads, tokens, &cache, &mut rng)?;
-            println!("latent attention {name}, {heads} heads: relative RMS error {err:.2e}");
+            let err = run_case(sess, heads, tokens, shape, &cache, &mut rng)?;
+            println!(
+                "latent attention {label} {name}, {heads} heads: relative RMS error {err:.2e}"
+            );
             assert!(
                 err < 2e-3,
-                "{name} with {heads} heads: relative RMS error {err}"
+                "{label} {name} with {heads} heads: relative RMS error {err}"
             );
         }
     }
     Ok(())
+}
+
+fn test_session() -> Result<Option<Session>> {
+    let Some(device) = std::env::var("GLM5_TEST_GPU")
+        .ok()
+        .map(|v| v.parse::<i32>().expect("GLM5_TEST_GPU"))
+    else {
+        return Ok(None);
+    };
+    let sess = Session::new(device)?;
+    sess.bind_thread()?;
+    Ok(Some(sess))
+}
+
+#[test]
+fn latent_attention_matches_the_cpu_reference() -> Result<()> {
+    let Some(sess) = test_session()? else {
+        return Ok(());
+    };
+    let shape = Shape {
+        seq_len: vec![57, 33],
+        max_blocks: 4,
+        topk: 24,
+    };
+    check_shape(&sess, &shape, usize::MAX, "short")
+}
+
+/// The width the indexer produces (`index_topk` plus the tail of a pool) over contexts that
+/// need the split-K path with many partial results.
+#[test]
+fn latent_attention_matches_the_cpu_reference_with_a_full_width_top_k() -> Result<()> {
+    let Some(sess) = test_session()? else {
+        return Ok(());
+    };
+    let shape = Shape {
+        seq_len: vec![2615, 2301],
+        max_blocks: 164,
+        topk: 2051,
+    };
+    check_shape(&sess, &shape, 24, "long")
 }
 
 /// `out[t, h, :n] = x[t, h, :k] @ w[h]` in f32 on the host.

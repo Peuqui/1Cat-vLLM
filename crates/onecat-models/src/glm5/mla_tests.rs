@@ -8,8 +8,8 @@
 //
 // Two sequences run through three steps (prefill of 20 and 3 tokens, one decode token each, then
 // 3 and 2 tokens again) over a latent cache of shuffled physical blocks, so the cache carries
-// rows across calls. The top-k lists name every visible position (the context stays below
-// `index_topk`), in scrambled order and padded with -1.
+// rows across calls. The context stays below `index_topk`, so the indexer selects every visible
+// position and the reference attends to the whole context.
 
 use std::path::PathBuf;
 
@@ -30,7 +30,10 @@ const LAYER: usize = 3;
 const SPLIT: &str = "3,1,41";
 const BLOCK_SIZE: i32 = 16;
 const MAX_BLOCKS: i32 = 4;
-const TOPK: usize = 32;
+/// Indexer ring slot of each sequence (not the sequence numbers).
+const STATE_SLOTS: [i32; 2] = [1, 0];
+const RING: i32 = 16;
+const MAX_CONTEXT: i32 = 64;
 /// Physical blocks of sequence A then B: shuffled and disjoint.
 const BLOCK_TABLE: [i32; 8] = [3, 1, 6, 0, 2, 5, 4, 7];
 
@@ -144,20 +147,6 @@ impl Reference {
     }
 }
 
-/// Visible positions `0..=pos` in scrambled order, padded with -1 to `TOPK`.
-fn topk_list(pos: usize) -> Vec<i32> {
-    let mut list: Vec<i32> = (0..=pos as i32).collect();
-    let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ pos as u64;
-    for i in (1..list.len()).rev() {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        list.swap(i, ((state >> 33) as usize) % (i + 1));
-    }
-    list.resize(TOPK, -1);
-    list
-}
-
 #[test]
 fn mla_layer_matches_the_cpu_reference() -> Result<()> {
     let Some(checkpoint) = std::env::var_os("GLM_CHECKPOINT_DIR").map(PathBuf::from) else {
@@ -197,11 +186,20 @@ fn mla_layer_matches_the_cpu_reference() -> Result<()> {
     let layer = Glm5MlaLayer::resolve(&arena, &spec, LAYER)?;
     let reference = Reference::load(&gpu, &spec)?;
     let max_tokens = 23;
-    let scratch = Glm5MlaScratch::new(&sess, &spec, max_tokens)?;
+    let scratch = Glm5MlaScratch::new(&sess, &spec, max_tokens, MAX_CONTEXT)?;
     let workspace = Glm5Workspace::new(&sess)?;
-    let cache = Glm5MlaCache::new(&sess, &spec, BLOCK_SIZE, BLOCK_TABLE.len() as i32, stream)?;
+    let cache = Glm5MlaCache::new(
+        &sess,
+        &spec,
+        BLOCK_SIZE,
+        BLOCK_TABLE.len() as i32,
+        STATE_SLOTS.len() as i32,
+        RING,
+        stream,
+    )?;
     let hidden = spec.hidden_size as usize;
     let block_table = upload(&sess, &BLOCK_TABLE)?;
+    let state_slots = upload(&sess, &STATE_SLOTS)?;
 
     // (sequence, token counts per step); sequence B starts after A's rows.
     const STEPS: [[usize; 2]; 3] = [[20, 3], [1, 1], [3, 2]];
@@ -211,8 +209,7 @@ fn mla_layer_matches_the_cpu_reference() -> Result<()> {
     let mut latent_rows: [Vec<Vec<f32>>; 2] = [Vec::new(), Vec::new()];
 
     for (step, counts) in STEPS.iter().enumerate() {
-        let (mut host_x, mut sequences, mut positions, mut topk) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut host_x, mut sequences, mut positions) = (Vec::new(), Vec::new(), Vec::new());
         for (sequence, &count) in counts.iter().enumerate() {
             let base = if sequence == 0 { 0 } else { total[0] };
             for i in 0..count {
@@ -220,19 +217,17 @@ fn mla_layer_matches_the_cpu_reference() -> Result<()> {
                 host_x.extend_from_slice(&all[(base + pos) * hidden..][..hidden]);
                 sequences.push(sequence as i32);
                 positions.push(pos as i32);
-                topk.extend(topk_list(pos));
             }
         }
         let tokens = sequences.len();
         let x_buf = upload(&sess, &host_x)?;
         let batch = Glm5MlaBatch {
             block_table: DevicePtr::from_buf(&block_table),
+            state_slots: DevicePtr::from_buf(&state_slots),
             token_to_seq: DevicePtr::from_buf(&upload(&sess, &sequences)?),
             positions: DevicePtr::from_buf(&upload(&sess, &positions)?),
-            topk_indices: DevicePtr::from_buf(&upload(&sess, &topk)?),
             num_tokens: tokens as i32,
             max_blocks_per_seq: MAX_BLOCKS,
-            topk: TOPK as i32,
         };
         let out_buf = sess.alloc_buffer(tokens * hidden * 2)?;
         let exec = Glm5Exec {

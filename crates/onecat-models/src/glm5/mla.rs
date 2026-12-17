@@ -8,7 +8,7 @@
 //   o_latent = softmax(q_latent . kv_c[topk] * scale) @ kv_c[topk]
 //   out      = o_proj(o_latent[t, h] @ uv[h])                     [T, hidden]
 //
-// The top-k lists come from the indexer; this block takes them as input.
+// The top-k lists come from the layer's indexer (`indexer.rs`), which runs on the same input.
 
 use anyhow::{Result, bail};
 use onecat_ops::linear as ops_linear;
@@ -21,7 +21,10 @@ use onecat_ops::{
 use onecat_plan::ModelConfig;
 use onecat_weights::WeightArena;
 
-use super::{Glm5Exec, Glm5Workspace};
+use super::{
+    Glm5Exec, Glm5IndexerBatch, Glm5IndexerCache, Glm5IndexerLayer, Glm5IndexerScratch,
+    Glm5IndexerSpec, Glm5Workspace,
+};
 use crate::LinearWeight;
 
 /// Scratch of the split-K decode attention (at most 8 tokens: 4096 slots of m, l and a FP32 row).
@@ -37,6 +40,7 @@ pub struct Glm5MlaSpec {
     pub nope: i32,
     pub v_head_dim: i32,
     pub rms_eps: f32,
+    pub indexer: Glm5IndexerSpec,
 }
 
 impl Glm5MlaSpec {
@@ -49,6 +53,7 @@ impl Glm5MlaSpec {
             nope: cfg.mla_qk_nope_head_dim as i32,
             v_head_dim: cfg.mla_v_head_dim as i32,
             rms_eps: cfg.rms_norm_eps,
+            indexer: Glm5IndexerSpec::from_model_config(cfg),
         }
     }
 
@@ -58,24 +63,38 @@ impl Glm5MlaSpec {
     }
 }
 
-/// Paged latent cache of one MLA layer: `[num_blocks, block_size, latent]` FP16.
+/// Paged latent cache of one MLA layer, `[num_blocks, block_size, latent]` FP16, with the
+/// indexer's pooled-key cache over the same blocks.
 pub struct Glm5MlaCache {
     latent: DeviceBuffer,
+    indexer: Glm5IndexerCache,
     pub block_size: i32,
     pub num_blocks: i32,
 }
 
 impl Glm5MlaCache {
+    /// `num_slots` sequence slots keep an indexer ring of `ring_size` tokens each.
     pub fn new(
         sess: &Session,
         spec: &Glm5MlaSpec,
         block_size: i32,
         num_blocks: i32,
+        num_slots: i32,
+        ring_size: i32,
         stream: OnecatStream,
     ) -> Result<Self> {
         let bytes = num_blocks as usize * block_size as usize * spec.latent as usize * 2;
         Ok(Self {
             latent: sess.alloc_zeroed(bytes, stream)?,
+            indexer: Glm5IndexerCache::new(
+                sess,
+                &spec.indexer,
+                block_size,
+                num_blocks,
+                num_slots,
+                ring_size,
+                stream,
+            )?,
             block_size,
             num_blocks,
         })
@@ -83,18 +102,29 @@ impl Glm5MlaCache {
 }
 
 /// The tokens of one step. All pointers are `i32` on the device: `block_table`
-/// `[num_seqs, max_blocks_per_seq]`, `token_to_seq` and `positions` `[num_tokens]`, and
-/// `topk_indices` `[num_tokens, topk]` (visible positions; entries below 0 or beyond the token's
-/// position are skipped).
+/// `[num_seqs, max_blocks_per_seq]`, `state_slots` `[num_seqs]` (the indexer ring slot of each
+/// sequence), `token_to_seq` and `positions` `[num_tokens]`.
 #[derive(Debug, Clone, Copy)]
 pub struct Glm5MlaBatch {
     pub block_table: DevicePtr,
+    pub state_slots: DevicePtr,
     pub token_to_seq: DevicePtr,
     pub positions: DevicePtr,
-    pub topk_indices: DevicePtr,
     pub num_tokens: i32,
     pub max_blocks_per_seq: i32,
-    pub topk: i32,
+}
+
+impl Glm5MlaBatch {
+    fn indexer(&self) -> Glm5IndexerBatch {
+        Glm5IndexerBatch {
+            block_table: self.block_table,
+            state_slots: self.state_slots,
+            token_to_seq: self.token_to_seq,
+            positions: self.positions,
+            num_tokens: self.num_tokens,
+            max_blocks_per_seq: self.max_blocks_per_seq,
+        }
+    }
 }
 
 /// Per-step activations of the MLA block, sized for `max_tokens`.
@@ -108,10 +138,17 @@ pub struct Glm5MlaScratch {
     o_latent: DeviceBuffer,
     o_heads: DeviceBuffer,
     attn_workspace: DeviceBuffer,
+    indexer: Glm5IndexerScratch,
 }
 
 impl Glm5MlaScratch {
-    pub fn new(sess: &Session, spec: &Glm5MlaSpec, max_tokens: i32) -> Result<Self> {
+    /// `max_context` bounds the positions the indexer scores.
+    pub fn new(
+        sess: &Session,
+        spec: &Glm5MlaSpec,
+        max_tokens: i32,
+        max_context: i32,
+    ) -> Result<Self> {
         let t = max_tokens as usize;
         let heads = spec.num_heads as usize;
         let (latent, nope) = (spec.latent as usize, spec.nope as usize);
@@ -126,14 +163,15 @@ impl Glm5MlaScratch {
             o_latent: sess.alloc_buffer(t * heads * latent * 2)?,
             o_heads: sess.alloc_buffer(t * heads * v * 2)?,
             attn_workspace: sess.alloc_buffer(ATTN_WORKSPACE_BYTES)?,
+            indexer: Glm5IndexerScratch::new(sess, &spec.indexer, max_tokens, max_context)?,
         })
     }
 }
 
-/// Weights of `layers.{l}.self_attn` (a sparse-MLA layer) bound into the arena. The indexer
-/// tensors of the same prefix belong to the indexer block.
+/// Weights of `layers.{l}.self_attn` (a sparse-MLA layer) bound into the arena, indexer included.
 pub struct Glm5MlaLayer {
     spec: Glm5MlaSpec,
+    indexer: Glm5IndexerLayer,
     q_a_proj: LinearWeight,
     q_b_proj: LinearWeight,
     kv_a_proj: LinearWeight,
@@ -179,6 +217,7 @@ impl Glm5MlaLayer {
         );
         Ok(Self {
             spec: *spec,
+            indexer: Glm5IndexerLayer::resolve(arena, &spec.indexer, layer)?,
             q_a_proj: linear("q_a_proj", spec.q_lora_rank, spec.hidden_size)?,
             q_b_proj: linear("q_b_proj", spec.num_heads * spec.nope, spec.q_lora_rank)?,
             kv_a_proj: linear("kv_a_proj_with_mqa", spec.latent, spec.hidden_size)?,
@@ -214,6 +253,14 @@ impl Glm5MlaLayer {
             );
         }
         self.project(exec, scratch, x, num_tokens)?;
+        self.indexer.select(
+            exec,
+            &scratch.indexer,
+            &cache.indexer,
+            &batch.indexer(),
+            x,
+            DevicePtr::from_buf(&scratch.q_a_normed),
+        )?;
         self.write_latent(scratch, cache, batch, stream)?;
         self.attend(sess, scratch, cache, batch, stream)?;
         self.o_proj.forward(
@@ -348,7 +395,7 @@ impl Glm5MlaLayer {
                 block_table: batch.block_table.as_ptr().cast(),
                 token_to_seq: batch.token_to_seq.as_ptr().cast(),
                 positions: batch.positions.as_ptr().cast(),
-                topk_indices: batch.topk_indices.as_ptr().cast(),
+                topk_indices: scratch.indexer.topk_indices().as_ptr().cast(),
                 out_fp16: scratch.o_latent.as_mut_ptr(),
                 workspace: scratch.attn_workspace.as_mut_ptr(),
                 workspace_bytes: scratch.attn_workspace.len(),
@@ -359,7 +406,7 @@ impl Glm5MlaLayer {
                 block_size: cache.block_size,
                 ratio: 1,
                 window_size: 0,
-                topk: batch.topk,
+                topk: spec.indexer.row_width(),
                 softmax_scale: spec.softmax_scale(),
                 ..Default::default()
             },
