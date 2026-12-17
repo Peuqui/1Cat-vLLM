@@ -645,3 +645,35 @@ fn test_rsi0042_tokenize_chat_parity_and_stable_prefix_across_tool_choices() {
         .is_err()
     );
 }
+
+fn rendered_prompt(text: &str) -> crate::chat_template::RenderedPrompt {
+    crate::chat_template::RenderedPrompt {
+        text: text.to_string(),
+        implicit_thinking: false,
+        image_count: 0,
+        message_order: None,
+    }
+}
+
+#[test]
+fn a_prompt_that_opens_the_think_block_splits_reasoning_even_with_thinking_off() {
+    // GLM-5.3's template ends the generation prompt in `<think>` and ignores enable_thinking:
+    // the model reasons anyway, and without the split its thinking and `</think>` became the
+    // answer (V2 control run 17.12.2026).
+    let glm = rendered_prompt("[gMASK]<sop><|user|>Sage nur das Wort Hallo.<|assistant|><think>");
+    let parse = openai_prompt::resolve_reasoning_parse(Some(false), ParserFamily::Generic, &glm);
+    assert!(parse.parse_reasoning);
+    assert!(parse.implicit_thinking);
+}
+
+#[test]
+fn a_template_that_honours_thinking_off_leaves_the_output_unsplit() {
+    let closed = rendered_prompt("<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    let parse = openai_prompt::resolve_reasoning_parse(Some(false), ParserFamily::Qwen, &closed);
+    assert!(!parse.parse_reasoning);
+    assert!(!parse.implicit_thinking);
+    // Thinking on keeps splitting, without an opened block in the prompt.
+    let on = openai_prompt::resolve_reasoning_parse(None, ParserFamily::Qwen, &closed);
+    assert!(on.parse_reasoning);
+    assert!(!on.implicit_thinking);
+}

@@ -142,8 +142,6 @@ pub(crate) fn prepare_chat_prompt(
         input.reasoning_effort.as_deref(),
         input.chat_template_kwargs.as_ref(),
     );
-    let parse_reasoning = enable_thinking != Some(false)
-        || matches!(parser_family, ParserFamily::Gemma4 | ParserFamily::Inkling2);
     let rendered = chat_renderer.render(
         &tmpl_msgs,
         &RenderOptions {
@@ -154,8 +152,10 @@ pub(crate) fn prepare_chat_prompt(
             extra_kwargs: input.chat_template_kwargs.as_ref(),
         },
     );
-    let implicit_thinking = enable_thinking != Some(false)
-        && (rendered.implicit_thinking || rendered.text.trim_end().ends_with("<think>"));
+    let ReasoningParse {
+        parse_reasoning,
+        implicit_thinking,
+    } = resolve_reasoning_parse(enable_thinking, parser_family, &rendered);
     let constraint = constraint.map(|c| {
         if parse_reasoning && !implicit_thinking && c.kind.is_json() {
             c.with_optional_thinking(parser_family)
@@ -323,4 +323,30 @@ fn resolve_enable_thinking(
     kwargs
         .and_then(|m| m.get("enable_thinking"))
         .and_then(Value::as_bool)
+}
+
+/// How a request's output carries reasoning, shared by the chat, Anthropic and Responses paths.
+pub(crate) struct ReasoningParse {
+    /// Split reasoning from the answer.
+    pub parse_reasoning: bool,
+    /// The prompt already opened the reasoning block, so the output starts inside it.
+    pub implicit_thinking: bool,
+}
+
+/// A template whose generation prompt ends in `<think>` (GLM-5.3 ignores `enable_thinking`)
+/// makes the model reason whatever the request asked, so its output is split even with
+/// thinking turned off; otherwise the thinking text and `</think>` would land in the answer.
+pub(crate) fn resolve_reasoning_parse(
+    enable_thinking: Option<bool>,
+    family: ParserFamily,
+    rendered: &RenderedPrompt,
+) -> ReasoningParse {
+    let opened_by_prompt = rendered.text.trim_end().ends_with("<think>");
+    let requested = enable_thinking != Some(false);
+    ReasoningParse {
+        parse_reasoning: requested
+            || opened_by_prompt
+            || matches!(family, ParserFamily::Gemma4 | ParserFamily::Inkling2),
+        implicit_thinking: opened_by_prompt || (requested && rendered.implicit_thinking),
+    }
 }
