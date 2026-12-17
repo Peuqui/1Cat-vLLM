@@ -4,8 +4,8 @@
 use anyhow::Result;
 use onecat_sys::ffi::{
     OnecatAttnResStackDesc, OnecatGdnSplitDesc, OnecatGdnStepDesc, OnecatGdnVerify3In1Desc,
-    OnecatLoopControllerDesc, OnecatSconvDynamicDesc, OnecatSconvResidualDesc, OnecatSconvStepDesc,
-    OnecatStream,
+    OnecatKdaRecurrentDesc, OnecatLoopControllerDesc, OnecatSconvDynamicDesc,
+    OnecatSconvResidualDesc, OnecatSconvStepDesc, OnecatStream,
 };
 use onecat_sys::{Session, check, ffi};
 
@@ -63,6 +63,37 @@ pub fn sconv_forward(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_sconv_forward(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn kda_recurrent_forward(desc: &OnecatKdaRecurrentDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_kda_recurrent_forward(desc, stream) })?;
+    Ok(())
+}
+
+/// `out = rms_norm(x) * weight * sigmoid(gate)` per row of 128 values (the KDA head size).
+#[inline]
+pub fn kda_gated_rmsnorm(
+    x_fp32: DevicePtr,
+    gate: DevicePtr,
+    weight: DevicePtr,
+    out: DeviceMutPtr,
+    num_rows: i32,
+    eps: f32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_kda_gated_rmsnorm(
+            x_fp32.as_ptr(),
+            gate.as_ptr(),
+            weight.as_ptr(),
+            out.as_mut_ptr(),
+            num_rows,
+            eps,
+            stream,
+        )
+    })?;
     Ok(())
 }
 

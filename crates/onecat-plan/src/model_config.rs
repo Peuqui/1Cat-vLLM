@@ -126,6 +126,9 @@ pub struct ModelConfig {
     pub linear_key_head_dim: usize,
     pub linear_value_head_dim: usize,
     pub linear_conv_kernel_dim: usize,
+    /// Floor of the KDA decay gate (`linear_attn_config.gate_lower_bound`; 0.0 for other families).
+    #[serde(default)]
+    pub kda_gate_lower_bound: f32,
 
     // MoE parameters
     pub num_experts: usize,
@@ -336,11 +339,34 @@ impl ModelConfig {
 
         let layer_types = parse_layer_types(text, num_hidden_layers, family, is_hybrid_qwen35)?;
 
-        let linear_num_key_heads = get_usize(text, "linear_num_key_heads", 16);
-        let linear_num_value_heads = get_usize(text, "linear_num_value_heads", 48);
-        let linear_key_head_dim = get_usize(text, "linear_key_head_dim", 128);
-        let linear_value_head_dim = get_usize(text, "linear_value_head_dim", 128);
-        let linear_conv_kernel_dim = get_usize(text, "linear_conv_kernel_dim", 4);
+        // GLM-5.3 keeps its KDA numbers in `linear_attn_config`: key and value heads are the same.
+        let kda = text
+            .get("linear_attn_config")
+            .filter(|_| family == ModelFamily::Glm5Next);
+        let linear_source = kda.unwrap_or(text);
+        let (heads_key, heads_value, dim_key, dim_value, conv_key) = if kda.is_some() {
+            (
+                "num_heads",
+                "num_heads",
+                "head_dim",
+                "head_dim",
+                "short_conv_kernel_size",
+            )
+        } else {
+            (
+                "linear_num_key_heads",
+                "linear_num_value_heads",
+                "linear_key_head_dim",
+                "linear_value_head_dim",
+                "linear_conv_kernel_dim",
+            )
+        };
+        let linear_num_key_heads = get_usize(linear_source, heads_key, 16);
+        let linear_num_value_heads = get_usize(linear_source, heads_value, 48);
+        let linear_key_head_dim = get_usize(linear_source, dim_key, 128);
+        let linear_value_head_dim = get_usize(linear_source, dim_value, 128);
+        let linear_conv_kernel_dim = get_usize(linear_source, conv_key, 4);
+        let kda_gate_lower_bound = get_f64(linear_source, "gate_lower_bound", 0.0) as f32;
 
         let num_experts_per_tok =
             get_usize(text, "num_experts_per_tok", get_usize(text, "top_k", 8));
@@ -448,6 +474,7 @@ impl ModelConfig {
             linear_key_head_dim,
             linear_value_head_dim,
             linear_conv_kernel_dim,
+            kda_gate_lower_bound,
             num_experts,
             num_experts_per_tok,
             moe_intermediate_size,

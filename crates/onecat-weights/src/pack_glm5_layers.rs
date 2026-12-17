@@ -84,15 +84,49 @@ fn fp8(store: &RawSafetensorsStore, lp: &str, suffix: &str) -> Result<[PreparedR
     prepare_fp8_linear(store, &format!("{lp}.{suffix}"), &canon(lp, suffix))
 }
 
+/// KDA: q, k and v projections stacked into `in_proj_qkv` (FP8), b, f_a and g_a into
+/// `in_proj_bfg_a` (FP16), the three short convolutions into `qkv_conv1d` (`[3 * 8192, 4]`).
 fn kda_entries(store: &RawSafetensorsStore, lp: &str) -> Result<Vec<PreparedRepEntry>> {
-    let mut out = Vec::with_capacity(24);
-    for proj in ["q_proj", "k_proj", "v_proj", "o_proj"] {
-        out.extend(fp8(store, lp, &format!("self_attn.{proj}"))?);
+    let mut out = Vec::with_capacity(16);
+    out.extend(merge_fp8_rows(
+        store,
+        lp,
+        &["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"],
+        "self_attn.in_proj_qkv",
+    )?);
+    out.extend(fp8(store, lp, "self_attn.o_proj")?);
+    out.push(merge_fp16_rows(
+        store,
+        lp,
+        &[
+            "self_attn.b_proj",
+            "self_attn.f_a_proj",
+            "self_attn.g_a_proj",
+        ],
+        "self_attn.in_proj_bfg_a",
+    )?);
+    let mut conv = merge_fp16_rows(
+        store,
+        lp,
+        &[
+            "self_attn.q_conv1d",
+            "self_attn.k_conv1d",
+            "self_attn.v_conv1d",
+        ],
+        "self_attn.qkv_conv1d",
+    )?;
+    // Each source is `[channels, 1, width]`; the convolution kernel reads `[channels, width]`.
+    if let [channels, 1, width] = conv.shape[..] {
+        conv.shape = vec![channels, width];
+    } else {
+        bail!(
+            "'{}': unexpected convolution shape {:?}",
+            conv.name,
+            conv.shape
+        );
     }
-    for name in [
-        "b_proj", "f_a_proj", "f_b_proj", "g_a_proj", "g_b_proj", "q_conv1d", "k_conv1d",
-        "v_conv1d",
-    ] {
+    out.push(conv);
+    for name in ["f_b_proj", "g_b_proj"] {
         out.push(fp16(store, lp, &format!("self_attn.{name}.weight"))?);
     }
     out.push(fp16(store, lp, "self_attn.o_norm.weight")?);
@@ -123,31 +157,66 @@ fn mla_entries(store: &RawSafetensorsStore, lp: &str) -> Result<Vec<PreparedRepE
     Ok(out)
 }
 
-/// `gate_proj` and `up_proj` stacked row-wise into one `gate_up_proj` (`[gate | up]` per output
-/// row), the layout `silu_and_mul` consumes. Both halves must share shape, block size and dtype.
-fn merge_gate_up(
+/// Stacks entries row-wise (`[part0 | part1 | …]` along dim 0) under `name`. All parts must share
+/// dtype, layout and every dimension but the first.
+fn stack_rows(parts: Vec<PreparedRepEntry>, name: String) -> Result<PreparedRepEntry> {
+    let mut parts = parts.into_iter();
+    let Some(first) = parts.next() else {
+        bail!("'{name}': nothing to stack");
+    };
+    let mut merged = PreparedRepEntry { name, ..first };
+    for part in parts {
+        if part.shape[1..] != merged.shape[1..]
+            || part.dtype != merged.dtype
+            || part.layout != merged.layout
+        {
+            bail!(
+                "'{}': cannot stack '{}' ({:?}) onto {:?}",
+                merged.name,
+                part.name,
+                part.shape,
+                merged.shape
+            );
+        }
+        merged.shape[0] += part.shape[0];
+        merged.bytes.extend_from_slice(&part.bytes);
+    }
+    Ok(merged)
+}
+
+/// FP8 projections stacked row-wise into one weight and one scale tensor (`[parts…]` per output
+/// row), e.g. `gate_proj` + `up_proj` → `gate_up_proj`, the layout `silu_and_mul` consumes.
+fn merge_fp8_rows(
     store: &RawSafetensorsStore,
     lp: &str,
-    mlp: &str,
+    parts: &[&str],
+    merged: &str,
 ) -> Result<[PreparedRepEntry; 2]> {
-    let [gate_w, gate_s] = fp8(store, lp, &format!("{mlp}.gate_proj"))?;
-    let [up_w, up_s] = fp8(store, lp, &format!("{mlp}.up_proj"))?;
-    if gate_w.shape != up_w.shape || gate_s.shape != up_s.shape || gate_w.dtype != up_w.dtype {
-        bail!("'{lp}.{mlp}': gate_proj and up_proj differ in shape or dtype");
+    let (mut weights, mut scales) = (Vec::new(), Vec::new());
+    for part in parts {
+        let [weight, scale] = fp8(store, lp, part)?;
+        weights.push(weight);
+        scales.push(scale);
     }
-    let stack = |gate: PreparedRepEntry, up: PreparedRepEntry| {
-        let mut shape = gate.shape.clone();
-        shape[0] *= 2;
-        let mut bytes = gate.bytes;
-        bytes.extend_from_slice(&up.bytes);
-        PreparedRepEntry {
-            name: gate.name.replace("gate_proj", "gate_up_proj"),
-            bytes,
-            shape,
-            ..gate
-        }
-    };
-    Ok([stack(gate_w, up_w), stack(gate_s, up_s)])
+    let merged = canon(lp, merged);
+    Ok([
+        stack_rows(weights, format!("{merged}.weight"))?,
+        stack_rows(scales, format!("{merged}.weight_scale_inv"))?,
+    ])
+}
+
+/// FP16 tensors (`<name>.weight`) stacked row-wise into `<merged>.weight`.
+fn merge_fp16_rows(
+    store: &RawSafetensorsStore,
+    lp: &str,
+    parts: &[&str],
+    merged: &str,
+) -> Result<PreparedRepEntry> {
+    let entries = parts
+        .iter()
+        .map(|part| fp16(store, lp, &format!("{part}.weight")))
+        .collect::<Result<Vec<_>>>()?;
+    stack_rows(entries, canon(lp, &format!("{merged}.weight")))
 }
 
 fn mlp_entries(
@@ -156,7 +225,12 @@ fn mlp_entries(
     kind: Glm5MlpKind,
 ) -> Result<Vec<PreparedRepEntry>> {
     let projections = |mlp: &str| -> Result<Vec<PreparedRepEntry>> {
-        let mut entries = Vec::from(merge_gate_up(store, lp, mlp)?);
+        let mut entries = Vec::from(merge_fp8_rows(
+            store,
+            lp,
+            &[&format!("{mlp}.gate_proj"), &format!("{mlp}.up_proj")],
+            &format!("{mlp}.gate_up_proj"),
+        )?);
         entries.extend(fp8(store, lp, &format!("{mlp}.down_proj"))?);
         Ok(entries)
     };

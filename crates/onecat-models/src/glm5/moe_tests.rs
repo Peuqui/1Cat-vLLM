@@ -5,21 +5,22 @@
 // directory that holds, or receives, the `3,1,41` stage-1 pack with layer 3); `GLM5_TEST_GPU`
 // picks the device (default 0). Skipped when `GLM_CHECKPOINT_DIR` is unset.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Session};
+use onecat_ops::{DeviceMutPtr, DevicePtr, Session};
 use onecat_plan::ModelConfig;
-use onecat_weights::{Glm5PackOptions, LoadOptions, WeightArena, pack_glm5_stage};
+use onecat_weights::{LoadOptions, WeightArena};
 use rayon::prelude::*;
 
+use super::test_support::{
+    Fp8Linear, Gpu, activations, e4m3_to_f32, ensure_pack, f16_to_f32, f32s, silu, u16s, upload,
+};
 use super::{Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec};
 
 const LAYER: usize = 3;
 const SPLIT: &str = "3,1,41";
-/// Block edge of the FP8 shared-expert scales.
-const FP8_BLOCK: usize = 128;
 /// Values per NVFP4 block scale.
 const FP4_BLOCK: usize = 16;
 
@@ -27,36 +28,10 @@ const FP4_BLOCK: usize = 16;
 // Number formats
 // ---------------------------------------------------------------------------------------------
 
-fn f16_to_f32(bits: u16) -> f32 {
-    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let exp = i32::from((bits >> 10) & 0x1f);
-    let man = f32::from(bits & 0x3ff);
-    match exp {
-        0 => sign * man * 2f32.powi(-24),
-        31 => sign * f32::INFINITY,
-        _ => sign * (1.0 + man / 1024.0) * 2f32.powi(exp - 15),
-    }
-}
-
-fn e4m3_to_f32(byte: u8) -> f32 {
-    let sign = if byte & 0x80 != 0 { -1.0 } else { 1.0 };
-    let exp = i32::from((byte >> 3) & 0xf);
-    let man = f32::from(byte & 7);
-    if exp == 0 {
-        sign * man / 8.0 * 2f32.powi(-6)
-    } else {
-        sign * (1.0 + man / 8.0) * 2f32.powi(exp - 7)
-    }
-}
-
 fn e2m1_to_f32(nibble: u8) -> f32 {
     const MAGNITUDE: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
     let value = MAGNITUDE[usize::from(nibble & 7)];
     if nibble & 8 != 0 { -value } else { value }
-}
-
-fn silu(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
 }
 
 /// `silu(min(gate, limit)) * clamp(up, -limit, limit)`, the SwiGLU of the checkpoint.
@@ -64,94 +39,13 @@ fn swiglu(gate: f32, up: f32, limit: f32) -> f32 {
     silu(gate.min(limit)) * up.clamp(-limit, limit)
 }
 
-fn u16s(bytes: &[u8]) -> Vec<u16> {
-    bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|c| u16::from_le_bytes(*c))
-        .collect()
-}
-
-fn f32s(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect()
-}
-
 // ---------------------------------------------------------------------------------------------
 // Device access
 // ---------------------------------------------------------------------------------------------
 
-struct Gpu<'a> {
-    sess: &'a Session,
-    arena: &'a WeightArena,
-}
-
-impl Gpu<'_> {
-    fn copy_out(&self, src: DevicePtr, len: usize) -> Result<Vec<u8>> {
-        let mut out = vec![0u8; len];
-        ops_mem::memcpy_d2h_slice_async(&mut out, src, self.sess.compute_stream())?;
-        ops_mem::stream_sync(self.sess.compute_stream())?;
-        Ok(out)
-    }
-
-    /// `len` bytes of arena tensor `name`, starting at `offset`.
-    fn tensor(&self, name: &str, offset: usize, len: usize) -> Result<Vec<u8>> {
-        let (_, ptr) = self.arena.get(name)?;
-        self.copy_out(DevicePtr::from_raw(ptr).byte_add(offset), len)
-    }
-
-    fn whole(&self, name: &str) -> Result<Vec<u8>> {
-        let (meta, _) = self.arena.get(name)?;
-        self.tensor(name, 0, meta.nbytes as usize)
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // CPU reference
 // ---------------------------------------------------------------------------------------------
-
-/// FP8 block-128 linear `[n, k]`, dequantised row by row.
-struct Fp8Linear {
-    codes: Vec<u8>,
-    scales: Vec<f32>,
-    n: usize,
-    k: usize,
-}
-
-impl Fp8Linear {
-    fn load(gpu: &Gpu, prefix: &str) -> Result<Self> {
-        let (meta, _) = gpu.arena.get(&format!("{prefix}.weight"))?;
-        let (n, k) = (meta.shape[0] as usize, meta.shape[1] as usize);
-        Ok(Self {
-            codes: gpu.whole(&format!("{prefix}.weight"))?,
-            scales: f32s(&gpu.whole(&format!("{prefix}.weight_scale_inv"))?),
-            n,
-            k,
-        })
-    }
-
-    fn apply(&self, x: &[f32]) -> Vec<f32> {
-        let blocks_k = self.k / FP8_BLOCK;
-        (0..self.n)
-            .into_par_iter()
-            .map(|row| {
-                let scale_row = &self.scales[(row / FP8_BLOCK) * blocks_k..][..blocks_k];
-                let codes = &self.codes[row * self.k..][..self.k];
-                codes
-                    .iter()
-                    .zip(x)
-                    .enumerate()
-                    .map(|(col, (&c, &xv))| e4m3_to_f32(c) * scale_row[col / FP8_BLOCK] * xv)
-                    .sum()
-            })
-            .collect()
-    }
-}
 
 /// One routed expert, dequantised to f32 (`w13` is `[2 * inter, hidden]`, `w2` is `[hidden, inter]`).
 struct Expert {
@@ -304,41 +198,6 @@ impl Reference {
 // Test
 // ---------------------------------------------------------------------------------------------
 
-/// Deterministic FP16 activations of magnitude ~0.1 to 2, like normalised hidden states.
-fn activations(tokens: usize, hidden: usize) -> Vec<u16> {
-    let mut state = 0x2545_f491_4f6c_dd1du64;
-    (0..tokens * hidden)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            let sign = ((state >> 63) as u16) << 15;
-            let exp = 11 + ((state >> 20) % 6) as u16;
-            sign | (exp << 10) | ((state >> 40) & 0x3ff) as u16
-        })
-        .collect()
-}
-
-fn ensure_pack(checkpoint: &Path, pack_dir: &Path) -> Result<()> {
-    if pack_dir.join("rank0.1cw").is_file() {
-        return Ok(());
-    }
-    let opts = Glm5PackOptions {
-        pp_size: SPLIT.split(',').count(),
-        pp_stage: 1,
-        layer_split: Some(SPLIT.to_string()),
-        ..Glm5PackOptions::default()
-    };
-    pack_glm5_stage(checkpoint, pack_dir, &opts)?;
-    Ok(())
-}
-
-fn upload(sess: &Session, host: &[u16]) -> Result<DeviceBuffer> {
-    let buf = sess.alloc_buffer(host.len() * 2)?;
-    ops_mem::memcpy_h2d_slice_async(DeviceMutPtr::from_buf(&buf), host, sess.compute_stream())?;
-    Ok(buf)
-}
-
 #[test]
 fn moe_layer_matches_the_cpu_reference() -> Result<()> {
     let Some(checkpoint) = std::env::var_os("GLM_CHECKPOINT_DIR").map(PathBuf::from) else {
@@ -347,7 +206,7 @@ fn moe_layer_matches_the_cpu_reference() -> Result<()> {
     let pack_dir = PathBuf::from(
         std::env::var_os("GLM5_TEST_PACK_DIR").expect("GLM5_TEST_PACK_DIR must be set"),
     );
-    ensure_pack(&checkpoint, &pack_dir)?;
+    ensure_pack(&checkpoint, &pack_dir, SPLIT, 1)?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
     let spec = Glm5MoeSpec::from_model_config(&cfg);
     assert_eq!(

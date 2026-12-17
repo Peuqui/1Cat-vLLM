@@ -70,36 +70,53 @@ fn spec_matches_the_real_config() {
 fn first_stage_packs_embedding_and_a_kda_dense_layer() {
     let Some(model) = checkpoint() else { return };
     let (file, _dir) = pack(&model, "1,1,43", 0, "kda");
-    // 1 embedding + 27 attention/norm/mHC tensors + 4 dense MLP tensors (gate_up, down).
-    assert_eq!(file.tensor_names().len(), 32);
+    // 1 embedding + 19 attention/norm/mHC tensors + 4 dense MLP tensors (gate_up, down).
+    assert_eq!(file.tensor_names().len(), 24);
     assert_eq!(shape_of(&file, "embed_tokens.weight"), [154880, 4096]);
     assert_eq!(shape_of(&file, "layers.0.hc_attn_fn"), [24, 16384]);
     assert_eq!(
-        shape_of(&file, "layers.0.self_attn.q_proj.weight_scale_inv"),
-        [8192, 128]
+        shape_of(&file, "layers.0.self_attn.in_proj_qkv.weight_scale_inv"),
+        [3 * 8192, 128]
+    );
+    assert_eq!(
+        shape_of(&file, "layers.0.self_attn.in_proj_qkv.weight"),
+        [3 * 8192, 4096]
+    );
+    assert_eq!(
+        shape_of(&file, "layers.0.self_attn.in_proj_bfg_a.weight"),
+        [64 + 128 + 128, 4096]
     );
     assert_eq!(
         shape_of(&file, "layers.0.mlp.down_proj.weight_scale_inv"),
         [4096, 384]
     );
     assert_eq!(
-        shape_of(&file, "layers.0.self_attn.q_conv1d.weight"),
-        [8192, 1, 4]
+        shape_of(&file, "layers.0.self_attn.qkv_conv1d.weight"),
+        [3 * 8192, 4]
     );
 
     let store = RawSafetensorsStore::open(&model).unwrap();
-    let src = "model.language_model.layers.0.self_attn.q_proj";
+    // q, k and v are stacked row-wise into in_proj_qkv, weights verbatim, scales as FP32.
+    let attn = "model.language_model.layers.0.self_attn";
+    let (mut expected_weight, mut expected_scale) = (Vec::new(), Vec::new());
+    for proj in ["q_proj", "k_proj", "v_proj"] {
+        expected_weight.extend(store.read_tensor(&format!("{attn}.{proj}.weight")).unwrap());
+        expected_scale.extend(
+            store
+                .read_tensor(&format!("{attn}.{proj}.weight_scale"))
+                .unwrap(),
+        );
+    }
     let weight = file
-        .read_tensor_bytes("layers.0.self_attn.q_proj.weight")
+        .read_tensor_bytes("layers.0.self_attn.in_proj_qkv.weight")
         .unwrap()
         .unwrap();
-    assert_eq!(weight, store.read_tensor(&format!("{src}.weight")).unwrap());
+    assert_eq!(weight, expected_weight);
     let scale = file
-        .read_tensor_bytes("layers.0.self_attn.q_proj.weight_scale_inv")
+        .read_tensor_bytes("layers.0.self_attn.in_proj_qkv.weight_scale_inv")
         .unwrap()
         .unwrap();
-    let source_scale = store.read_tensor(&format!("{src}.weight_scale")).unwrap();
-    assert_eq!(scale, e8m0_to_fp32_bytes(&source_scale));
+    assert_eq!(scale, e8m0_to_fp32_bytes(&expected_scale));
 
     // gate_proj and up_proj are stacked row-wise into gate_up_proj.
     assert_eq!(

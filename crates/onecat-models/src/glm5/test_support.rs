@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: Apache-2.0
+// Shared helpers of the GLM-5.3-Flash GPU tests: number formats, arena readback, an FP8 CPU
+// reference linear, deterministic activations and the stage pack.
+
+use std::path::Path;
+
+use anyhow::Result;
+use onecat_ops::mem as ops_mem;
+use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Session};
+use onecat_weights::{Glm5PackOptions, WeightArena, pack_glm5_stage};
+use rayon::prelude::*;
+
+pub(super) fn f16_to_f32(bits: u16) -> f32 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = i32::from((bits >> 10) & 0x1f);
+    let man = f32::from(bits & 0x3ff);
+    match exp {
+        0 => sign * man * 2f32.powi(-24),
+        31 => sign * f32::INFINITY,
+        _ => sign * (1.0 + man / 1024.0) * 2f32.powi(exp - 15),
+    }
+}
+
+pub(super) fn e4m3_to_f32(byte: u8) -> f32 {
+    let sign = if byte & 0x80 != 0 { -1.0 } else { 1.0 };
+    let exp = i32::from((byte >> 3) & 0xf);
+    let man = f32::from(byte & 7);
+    if exp == 0 {
+        sign * man / 8.0 * 2f32.powi(-6)
+    } else {
+        sign * (1.0 + man / 8.0) * 2f32.powi(exp - 7)
+    }
+}
+
+pub(super) fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+pub(super) fn u16s(bytes: &[u8]) -> Vec<u16> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect()
+}
+
+pub(super) fn f32s(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect()
+}
+
+/// FP16 tensor bytes as f32 values.
+pub(super) fn f16s(bytes: &[u8]) -> Vec<f32> {
+    u16s(bytes).into_iter().map(f16_to_f32).collect()
+}
+
+/// Reads tensors of a loaded arena back to the host.
+pub(super) struct Gpu<'a> {
+    pub(super) sess: &'a Session,
+    pub(super) arena: &'a WeightArena,
+}
+
+impl Gpu<'_> {
+    pub(super) fn copy_out(&self, src: DevicePtr, len: usize) -> Result<Vec<u8>> {
+        let mut out = vec![0u8; len];
+        ops_mem::memcpy_d2h_slice_async(&mut out, src, self.sess.compute_stream())?;
+        ops_mem::stream_sync(self.sess.compute_stream())?;
+        Ok(out)
+    }
+
+    /// `len` bytes of arena tensor `name`, starting at `offset`.
+    pub(super) fn tensor(&self, name: &str, offset: usize, len: usize) -> Result<Vec<u8>> {
+        let (_, ptr) = self.arena.get(name)?;
+        self.copy_out(DevicePtr::from_raw(ptr).byte_add(offset), len)
+    }
+
+    pub(super) fn whole(&self, name: &str) -> Result<Vec<u8>> {
+        let (meta, _) = self.arena.get(name)?;
+        self.tensor(name, 0, meta.nbytes as usize)
+    }
+}
+
+/// FP8 linear `[n, k]` with block-128 or MXFP8 (`[n, k/32]`) scales, dequantised row by row. The
+/// block shape follows from the scale shape, like the loader derives it.
+pub(super) struct Fp8Linear {
+    codes: Vec<u8>,
+    scales: Vec<f32>,
+    pub(super) n: usize,
+    pub(super) k: usize,
+    block_n: usize,
+    block_k: usize,
+}
+
+impl Fp8Linear {
+    pub(super) fn load(gpu: &Gpu, prefix: &str) -> Result<Self> {
+        let (meta, _) = gpu.arena.get(&format!("{prefix}.weight"))?;
+        let (scale_meta, _) = gpu.arena.get(&format!("{prefix}.weight_scale_inv"))?;
+        let (n, k) = (meta.shape[0] as usize, meta.shape[1] as usize);
+        let (scale_rows, scale_cols) = (scale_meta.shape[0] as usize, scale_meta.shape[1] as usize);
+        Ok(Self {
+            codes: gpu.whole(&format!("{prefix}.weight"))?,
+            scales: f32s(&gpu.whole(&format!("{prefix}.weight_scale_inv"))?),
+            n,
+            k,
+            block_n: n / scale_rows,
+            block_k: k / scale_cols,
+        })
+    }
+
+    pub(super) fn apply(&self, x: &[f32]) -> Vec<f32> {
+        let blocks_k = self.k / self.block_k;
+        (0..self.n)
+            .into_par_iter()
+            .map(|row| {
+                let scale_row = &self.scales[(row / self.block_n) * blocks_k..][..blocks_k];
+                let codes = &self.codes[row * self.k..][..self.k];
+                codes
+                    .iter()
+                    .zip(x)
+                    .enumerate()
+                    .map(|(col, (&c, &xv))| e4m3_to_f32(c) * scale_row[col / self.block_k] * xv)
+                    .sum()
+            })
+            .collect()
+    }
+}
+
+/// Deterministic FP16 activations of magnitude ~0.1 to 2, like normalised hidden states.
+pub(super) fn activations(tokens: usize, hidden: usize) -> Vec<u16> {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    (0..tokens * hidden)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let sign = ((state >> 63) as u16) << 15;
+            let exp = 11 + ((state >> 20) % 6) as u16;
+            sign | (exp << 10) | ((state >> 40) & 0x3ff) as u16
+        })
+        .collect()
+}
+
+/// Packs `layer_split` stage `stage` of `checkpoint` into `pack_dir` unless a pack is already there.
+pub(super) fn ensure_pack(
+    checkpoint: &Path,
+    pack_dir: &Path,
+    layer_split: &str,
+    stage: usize,
+) -> Result<()> {
+    if pack_dir.join("rank0.1cw").is_file() {
+        return Ok(());
+    }
+    let opts = Glm5PackOptions {
+        pp_size: layer_split.split(',').count(),
+        pp_stage: stage,
+        layer_split: Some(layer_split.to_string()),
+        ..Glm5PackOptions::default()
+    };
+    pack_glm5_stage(checkpoint, pack_dir, &opts)?;
+    Ok(())
+}
+
+pub(super) fn upload(sess: &Session, host: &[u16]) -> Result<DeviceBuffer> {
+    let buf = sess.alloc_buffer(host.len() * 2)?;
+    ops_mem::memcpy_h2d_slice_async(DeviceMutPtr::from_buf(&buf), host, sess.compute_stream())?;
+    Ok(buf)
+}

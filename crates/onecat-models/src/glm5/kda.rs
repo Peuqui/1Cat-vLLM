@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM 2.0.0 — GLM-5.3-Flash KDA (Kimi Delta Attention) block: fused q|k|v projection, short
+// convolution, gated delta-rule recurrence with a per-channel decay, gated RMSNorm, o_proj.
+//
+//   qkv  = silu(causal_conv(in_proj_qkv(x)))                     [T, 3 * H * D]
+//   g    = f_b(f_a(x)),  gate = g_b(g_a(x)),  beta_raw = b(x)
+//   o    = delta_rule(q, k, v; decay(g), beta)                   [T, H, D] FP32
+//   out  = o_proj(rms_norm(o) * w * sigmoid(gate))
+
+use anyhow::{Result, bail};
+use onecat_ops::mem as ops_mem;
+use onecat_ops::ssm as ops_ssm;
+use onecat_ops::tensor as ops_tensor;
+use onecat_ops::{
+    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatKdaRecurrentDesc, OnecatSconvStepDesc,
+    OnecatSliceCopyDesc, OnecatStream, Session,
+};
+use onecat_plan::ModelConfig;
+use onecat_weights::WeightArena;
+
+use crate::LinearWeight;
+
+/// Workspace of the FP8 projections.
+const WORKSPACE_BYTES: usize = 256 * 1024 * 1024;
+/// Width of one low-rank gate branch (`f_a`, `g_a`).
+const GATE_RANK: usize = 128;
+
+/// Model-level numbers of one KDA layer, taken from `config.json`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Glm5KdaSpec {
+    pub hidden_size: i32,
+    pub num_heads: i32,
+    pub head_dim: i32,
+    pub conv_width: i32,
+    pub gate_lower_bound: f32,
+    pub rms_eps: f32,
+}
+
+impl Glm5KdaSpec {
+    pub fn from_model_config(cfg: &ModelConfig) -> Self {
+        Self {
+            hidden_size: cfg.hidden_size as i32,
+            num_heads: cfg.linear_num_value_heads as i32,
+            head_dim: cfg.linear_value_head_dim as i32,
+            conv_width: cfg.linear_conv_kernel_dim as i32,
+            gate_lower_bound: cfg.kda_gate_lower_bound,
+            rms_eps: cfg.rms_norm_eps,
+        }
+    }
+
+    /// Width of one of q, k, v (and of the gate).
+    fn inner(&self) -> i32 {
+        self.num_heads * self.head_dim
+    }
+
+    /// Columns of the `b | f_a | g_a` projection: one beta per head, then the two gate branches.
+    fn bfg_width(&self) -> i32 {
+        self.num_heads + 2 * GATE_RANK as i32
+    }
+}
+
+/// Recurrent state of the sequences of one KDA layer: short-convolution history and the delta-rule
+/// matrices (`[slot, head, V, K]` FP32).
+pub struct Glm5KdaState {
+    pub(super) conv: DeviceBuffer,
+    pub(super) ssm: DeviceBuffer,
+    pub max_slots: i32,
+}
+
+impl Glm5KdaState {
+    pub fn new(
+        sess: &Session,
+        spec: &Glm5KdaSpec,
+        max_slots: i32,
+        stream: OnecatStream,
+    ) -> Result<Self> {
+        let slots = max_slots as usize;
+        let conv_bytes = slots * 3 * spec.inner() as usize * (spec.conv_width as usize - 1) * 2;
+        let ssm_bytes = slots * spec.num_heads as usize * (spec.head_dim as usize).pow(2) * 4;
+        Ok(Self {
+            conv: sess.alloc_zeroed(conv_bytes, stream)?,
+            ssm: sess.alloc_zeroed(ssm_bytes, stream)?,
+            max_slots,
+        })
+    }
+}
+
+/// The sequences of one step: the state slot of each and the token offsets (`[num_seqs + 1]`),
+/// both `i32` on the device.
+#[derive(Debug, Clone, Copy)]
+pub struct Glm5KdaBatch {
+    pub state_slots: DevicePtr,
+    pub query_start_loc: DevicePtr,
+    pub num_seqs: i32,
+}
+
+/// Per-step activations of the KDA block, sized for `max_tokens`.
+pub struct Glm5KdaScratch {
+    max_tokens: i32,
+    qkv: DeviceBuffer,
+    qkv_conv: DeviceBuffer,
+    bfg: DeviceBuffer,
+    f_a: DeviceBuffer,
+    g_a: DeviceBuffer,
+    g_raw: DeviceBuffer,
+    gate: DeviceBuffer,
+    pub(super) recurrent: DeviceBuffer,
+    normed: DeviceBuffer,
+    workspace: DeviceBuffer,
+}
+
+impl Glm5KdaScratch {
+    pub fn new(sess: &Session, spec: &Glm5KdaSpec, max_tokens: i32) -> Result<Self> {
+        let t = max_tokens as usize;
+        let inner = spec.inner() as usize;
+        Ok(Self {
+            max_tokens,
+            qkv: sess.alloc_buffer(t * 3 * inner * 2)?,
+            qkv_conv: sess.alloc_buffer(t * 3 * inner * 2)?,
+            bfg: sess.alloc_buffer(t * spec.bfg_width() as usize * 2)?,
+            f_a: sess.alloc_buffer(t * GATE_RANK * 2)?,
+            g_a: sess.alloc_buffer(t * GATE_RANK * 2)?,
+            g_raw: sess.alloc_buffer(t * inner * 2)?,
+            gate: sess.alloc_buffer(t * inner * 2)?,
+            recurrent: sess.alloc_buffer(t * inner * 4)?,
+            normed: sess.alloc_buffer(t * inner * 2)?,
+            workspace: sess.alloc_buffer(WORKSPACE_BYTES)?,
+        })
+    }
+}
+
+/// Weights of `layers.{l}.self_attn` (a KDA layer) bound into the arena.
+pub struct Glm5KdaLayer {
+    spec: Glm5KdaSpec,
+    in_proj_qkv: LinearWeight,
+    in_proj_bfg_a: LinearWeight,
+    f_b: LinearWeight,
+    g_b: LinearWeight,
+    o_proj: LinearWeight,
+    qkv_conv_weight: DevicePtr,
+    o_norm_weight: DevicePtr,
+    a_log: DevicePtr,
+    dt_bias: DevicePtr,
+}
+
+impl Glm5KdaLayer {
+    /// Binds layer `layer` from `arena`; the tensors are those `pack_glm5_stage` writes.
+    pub fn resolve(arena: &WeightArena, spec: &Glm5KdaSpec, layer: usize) -> Result<Self> {
+        let attn = format!("layers.{layer}.self_attn");
+        let inner = spec.inner();
+        let linear = |name: &str, n: i32, k: i32| -> Result<LinearWeight> {
+            let weight = LinearWeight::resolve(arena, &format!("{attn}.{name}"))?;
+            if (weight.out_features(), weight.in_features()) != (n, k) {
+                bail!(
+                    "'{attn}.{name}' is [{}, {}], expected [{n}, {k}]",
+                    weight.out_features(),
+                    weight.in_features()
+                );
+            }
+            Ok(weight)
+        };
+        let tensor = |name: &str, shape: &[i64]| -> Result<DevicePtr> {
+            let (meta, ptr) = arena.get(&format!("{attn}.{name}"))?;
+            if meta.shape != shape {
+                bail!(
+                    "'{attn}.{name}' has shape {:?}, expected {shape:?}",
+                    meta.shape
+                );
+            }
+            Ok(DevicePtr::from_raw(ptr))
+        };
+        Ok(Self {
+            spec: *spec,
+            in_proj_qkv: linear("in_proj_qkv", 3 * inner, spec.hidden_size)?,
+            in_proj_bfg_a: linear("in_proj_bfg_a", spec.bfg_width(), spec.hidden_size)?,
+            f_b: linear("f_b_proj", inner, GATE_RANK as i32)?,
+            g_b: linear("g_b_proj", inner, GATE_RANK as i32)?,
+            o_proj: linear("o_proj", spec.hidden_size, inner)?,
+            qkv_conv_weight: tensor(
+                "qkv_conv1d.weight",
+                &[i64::from(3 * inner), i64::from(spec.conv_width)],
+            )?,
+            o_norm_weight: tensor("o_norm.weight", &[i64::from(spec.head_dim)])?,
+            a_log: tensor("A_log", &[i64::from(spec.num_heads)])?,
+            dt_bias: tensor("dt_bias", &[i64::from(inner)])?,
+        })
+    }
+
+    /// `out = o_proj(gated_rms_norm(delta_rule(...)))` for `x`, `out` of `[num_tokens, hidden]`
+    /// FP16. Advances the convolution history and the delta-rule matrices of the batch's slots.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward(
+        &self,
+        sess: &Session,
+        scratch: &Glm5KdaScratch,
+        state: &Glm5KdaState,
+        batch: &Glm5KdaBatch,
+        x: DevicePtr,
+        out: DeviceMutPtr,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if num_tokens > scratch.max_tokens {
+            bail!(
+                "{num_tokens} tokens exceed the KDA scratch of {}",
+                scratch.max_tokens
+            );
+        }
+        let ws = DeviceMutPtr::from_buf(&scratch.workspace);
+        self.project(sess, scratch, x, num_tokens, ws, stream)?;
+        self.convolve(sess, scratch, state, batch, num_tokens, stream)?;
+        self.recur(scratch, state, batch, num_tokens, stream)?;
+        let spec = &self.spec;
+        ops_ssm::kda_gated_rmsnorm(
+            DevicePtr::from_buf(&scratch.recurrent),
+            DevicePtr::from_buf(&scratch.gate),
+            self.o_norm_weight,
+            DeviceMutPtr::from_buf(&scratch.normed),
+            num_tokens * spec.num_heads,
+            spec.rms_eps,
+            stream,
+        )?;
+        self.o_proj.forward(
+            sess,
+            scratch.normed.as_ptr(),
+            out.as_mut_ptr(),
+            num_tokens,
+            ws.as_mut_ptr(),
+            WORKSPACE_BYTES,
+            stream,
+        )
+    }
+
+    /// q|k|v, the beta logits and both gate branches from the layer input.
+    fn project(
+        &self,
+        sess: &Session,
+        scratch: &Glm5KdaScratch,
+        x: DevicePtr,
+        num_tokens: i32,
+        ws: DeviceMutPtr,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let spec = &self.spec;
+        self.in_proj_qkv.forward(
+            sess,
+            x.as_ptr(),
+            scratch.qkv.as_mut_ptr(),
+            num_tokens,
+            ws.as_mut_ptr(),
+            WORKSPACE_BYTES,
+            stream,
+        )?;
+        self.in_proj_bfg_a.forward(
+            sess,
+            x.as_ptr(),
+            scratch.bfg.as_mut_ptr(),
+            num_tokens,
+            ws.as_mut_ptr(),
+            WORKSPACE_BYTES,
+            stream,
+        )?;
+        // The two low-rank branches feed GEMMs, so they need contiguous rows.
+        for (branch, column) in [
+            (&scratch.f_a, spec.num_heads),
+            (&scratch.g_a, spec.num_heads + GATE_RANK as i32),
+        ] {
+            ops_tensor::tensor_slice_copy_fp16(
+                &OnecatSliceCopyDesc {
+                    src: scratch.bfg.as_ptr(),
+                    dst: branch.as_mut_ptr(),
+                    num_rows: num_tokens,
+                    copy_cols: GATE_RANK as i32,
+                    src_stride: spec.bfg_width(),
+                    src_col_off: column,
+                    dst_stride: GATE_RANK as i32,
+                    dst_col_off: 0,
+                },
+                stream,
+            )?;
+        }
+        self.f_b.forward(
+            sess,
+            scratch.f_a.as_ptr(),
+            scratch.g_raw.as_mut_ptr(),
+            num_tokens,
+            ws.as_mut_ptr(),
+            WORKSPACE_BYTES,
+            stream,
+        )?;
+        self.g_b.forward(
+            sess,
+            scratch.g_a.as_ptr(),
+            scratch.gate.as_mut_ptr(),
+            num_tokens,
+            ws.as_mut_ptr(),
+            WORKSPACE_BYTES,
+            stream,
+        )
+    }
+
+    /// Causal width-4 convolution with SiLU over all of q|k|v, continuing from the slot's history.
+    fn convolve(
+        &self,
+        sess: &Session,
+        scratch: &Glm5KdaScratch,
+        state: &Glm5KdaState,
+        batch: &Glm5KdaBatch,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let spec = &self.spec;
+        ops_ssm::sconv_forward(
+            sess,
+            &OnecatSconvStepDesc {
+                input: scratch.qkv.as_ptr(),
+                weight: self.qkv_conv_weight.as_ptr(),
+                conv_state: state.conv.as_mut_ptr(),
+                state_slots: batch.state_slots.as_ptr().cast(),
+                query_start_loc: batch.query_start_loc.as_ptr().cast(),
+                output: scratch.qkv_conv.as_mut_ptr(),
+                num_seqs: batch.num_seqs,
+                num_tokens,
+                channels: 3 * spec.inner(),
+                kernel_size: spec.conv_width,
+                apply_silu: true,
+                ..Default::default()
+            },
+            stream,
+        )
+    }
+
+    fn recur(
+        &self,
+        scratch: &Glm5KdaScratch,
+        state: &Glm5KdaState,
+        batch: &Glm5KdaBatch,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let spec = &self.spec;
+        ops_ssm::kda_recurrent_forward(
+            &OnecatKdaRecurrentDesc {
+                qkv: scratch.qkv_conv.as_ptr(),
+                g_raw: scratch.g_raw.as_ptr(),
+                beta_raw: scratch.bfg.as_ptr(),
+                a_log: self.a_log.as_ptr(),
+                dt_bias: self.dt_bias.as_ptr(),
+                ssm_state: state.ssm.as_mut_ptr(),
+                state_slots: batch.state_slots.as_ptr().cast(),
+                query_start_loc: batch.query_start_loc.as_ptr().cast(),
+                output: scratch.recurrent.as_mut_ptr(),
+                num_seqs: batch.num_seqs,
+                num_tokens,
+                num_heads: spec.num_heads,
+                head_dim: spec.head_dim,
+                qkv_row_stride: 3 * spec.inner(),
+                beta_row_stride: spec.bfg_width(),
+                lower_bound: spec.gate_lower_bound,
+                scale: (spec.head_dim as f32).powf(-0.5),
+            },
+            stream,
+        )
+    }
+}
+
+/// Zeroes the state of one slot, e.g. before a new sequence starts in it.
+pub fn reset_slot(
+    spec: &Glm5KdaSpec,
+    state: &Glm5KdaState,
+    slot: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    let conv_bytes = 3 * spec.inner() as usize * (spec.conv_width as usize - 1) * 2;
+    let ssm_bytes = spec.num_heads as usize * (spec.head_dim as usize).pow(2) * 4;
+    let slot = slot as usize;
+    ops_mem::memset_async(
+        DeviceMutPtr::from_buf(&state.conv).byte_add(slot * conv_bytes),
+        0,
+        conv_bytes,
+        stream,
+    )?;
+    ops_mem::memset_async(
+        DeviceMutPtr::from_buf(&state.ssm).byte_add(slot * ssm_bytes),
+        0,
+        ssm_bytes,
+        stream,
+    )
+}
