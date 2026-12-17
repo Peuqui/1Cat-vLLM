@@ -5,7 +5,6 @@
 use anyhow::{Context, Result, bail};
 use onecat_ops::linear as ops_linear;
 use onecat_ops::moe as ops_moe;
-use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatGemmFp16Desc, OnecatMoeRouterDesc, OnecatStream,
     Session,
@@ -13,13 +12,11 @@ use onecat_ops::{
 use onecat_plan::ModelConfig;
 use onecat_weights::WeightArena;
 
-use crate::LinearWeight;
+use super::{Glm5Exec, Glm5GatedMlp, Glm5MlpScratch, Glm5Workspace};
 use crate::blocks::moe_dispatch::{MoeExperts, MoeForwardArgs};
 
 /// `scoring_func` value of `OnecatMoeRouterDesc` for sigmoid scores.
 const SCORING_SIGMOID: i32 = 1;
-/// Workspace of the grouped NVFP4 kernel and the shared-expert GEMMs.
-const WORKSPACE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Model-level numbers of one MoE layer, taken from `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -52,8 +49,7 @@ pub struct Glm5MoeLayer {
     spec: Glm5MoeSpec,
     router_weight: DevicePtr,
     router_bias: DevicePtr,
-    shared_gate_up: LinearWeight,
-    shared_down: LinearWeight,
+    shared: Glm5GatedMlp,
     experts: MoeExperts,
 }
 
@@ -63,30 +59,19 @@ pub struct Glm5MoeScratch {
     pub(super) router_logits: DeviceBuffer,
     pub(super) expert_ids: DeviceBuffer,
     pub(super) expert_weights: DeviceBuffer,
-    shared_gate_up: DeviceBuffer,
-    shared_mid: DeviceBuffer,
-    shared_out: DeviceBuffer,
-    workspace: DeviceBuffer,
+    shared: Glm5MlpScratch,
 }
 
 impl Glm5MoeScratch {
     pub fn new(sess: &Session, spec: &Glm5MoeSpec, max_tokens: i32) -> Result<Self> {
         let t = max_tokens as usize;
-        let (h, e, k, s) = (
-            spec.hidden_size as usize,
-            spec.num_experts as usize,
-            spec.top_k as usize,
-            spec.shared_inter as usize,
-        );
+        let (e, k) = (spec.num_experts as usize, spec.top_k as usize);
         Ok(Self {
             max_tokens,
             router_logits: sess.alloc_buffer(t * e * 4)?,
             expert_ids: sess.alloc_buffer(t * k * 4)?,
             expert_weights: sess.alloc_buffer(t * k * 4)?,
-            shared_gate_up: sess.alloc_buffer(t * 2 * s * 2)?,
-            shared_mid: sess.alloc_buffer(t * s * 2)?,
-            shared_out: sess.alloc_buffer(t * h * 2)?,
-            workspace: sess.alloc_buffer(WORKSPACE_BYTES)?,
+            shared: Glm5MlpScratch::new(sess, spec.hidden_size, spec.shared_inter, max_tokens)?,
         })
     }
 }
@@ -100,9 +85,13 @@ impl Glm5MoeLayer {
             bail!("'{mlp}.gate.weight' has shape {:?}", router_meta.shape);
         }
         let (_, router_bias) = arena.get(&format!("{mlp}.gate.e_score_correction_bias"))?;
-        let shared_gate_up =
-            LinearWeight::resolve(arena, &format!("{mlp}.shared_experts.gate_up_proj"))?;
-        let shared_down = LinearWeight::resolve(arena, &format!("{mlp}.shared_experts.down_proj"))?;
+        let shared = Glm5GatedMlp::resolve(
+            arena,
+            &format!("{mlp}.shared_experts"),
+            spec.hidden_size,
+            spec.shared_inter,
+            spec.swiglu_limit,
+        )?;
         let experts = MoeExperts::resolve(arena, &format!("{mlp}.experts"))
             .with_context(|| format!("layer {layer} routed experts"))?;
         if !matches!(experts, MoeExperts::Nvfp4 { .. }) {
@@ -112,8 +101,7 @@ impl Glm5MoeLayer {
             spec: *spec,
             router_weight: DevicePtr::from_raw(router_weight),
             router_bias: DevicePtr::from_raw(router_bias),
-            shared_gate_up,
-            shared_down,
+            shared,
             experts,
         })
     }
@@ -121,13 +109,17 @@ impl Glm5MoeLayer {
     /// `out = shared(x) + scale * sum_k w_k * expert_k(x)` for `x`, `out` of `[num_tokens, hidden]` FP16.
     pub fn forward(
         &self,
-        sess: &Session,
+        exec: &Glm5Exec,
         scratch: &Glm5MoeScratch,
         x: DevicePtr,
         out: DeviceMutPtr,
         num_tokens: i32,
-        stream: OnecatStream,
     ) -> Result<()> {
+        let Glm5Exec {
+            sess,
+            workspace,
+            stream,
+        } = *exec;
         if num_tokens > scratch.max_tokens {
             bail!(
                 "{num_tokens} tokens exceed the MoE scratch of {}",
@@ -135,9 +127,8 @@ impl Glm5MoeLayer {
             );
         }
         let spec = &self.spec;
-        let ws = DeviceMutPtr::from_buf(&scratch.workspace);
         self.route(sess, scratch, x, num_tokens, stream)?;
-        self.shared_expert(sess, scratch, x, num_tokens, ws, stream)?;
+        self.shared.forward(exec, &scratch.shared, x, num_tokens)?;
         self.experts.forward(
             sess,
             &MoeForwardArgs {
@@ -145,12 +136,12 @@ impl Glm5MoeLayer {
                 expert_ids: DevicePtr::from_buf(&scratch.expert_ids),
                 expert_weights: DevicePtr::from_buf(&scratch.expert_weights),
                 output: out,
-                workspace: ws,
-                workspace_bytes: WORKSPACE_BYTES,
+                workspace: workspace.ptr(),
+                workspace_bytes: Glm5Workspace::BYTES,
                 num_tokens,
                 top_k: spec.top_k,
                 swiglu_limit: spec.swiglu_limit,
-                shared_out: DevicePtr::from_buf(&scratch.shared_out),
+                shared_out: DevicePtr::from_buf(&scratch.shared.out),
                 ..Default::default()
             },
             stream,
@@ -199,44 +190,6 @@ impl Glm5MoeLayer {
                 routed_scaling_factor: spec.routed_scaling_factor,
                 logits_fp32: true,
             },
-            stream,
-        )
-    }
-
-    fn shared_expert(
-        &self,
-        sess: &Session,
-        scratch: &Glm5MoeScratch,
-        x: DevicePtr,
-        num_tokens: i32,
-        ws: DeviceMutPtr,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        let spec = &self.spec;
-        self.shared_gate_up.forward(
-            sess,
-            x.as_ptr(),
-            scratch.shared_gate_up.as_mut_ptr(),
-            num_tokens,
-            ws.as_mut_ptr(),
-            WORKSPACE_BYTES,
-            stream,
-        )?;
-        ops_norm::silu_and_mul_fp16(
-            DevicePtr::from_buf(&scratch.shared_gate_up),
-            DeviceMutPtr::from_buf(&scratch.shared_mid),
-            num_tokens,
-            spec.shared_inter,
-            spec.swiglu_limit,
-            stream,
-        )?;
-        self.shared_down.forward(
-            sess,
-            scratch.shared_mid.as_ptr(),
-            scratch.shared_out.as_mut_ptr(),
-            num_tokens,
-            ws.as_mut_ptr(),
-            WORKSPACE_BYTES,
             stream,
         )
     }

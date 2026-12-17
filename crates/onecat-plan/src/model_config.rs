@@ -126,6 +126,11 @@ pub struct ModelConfig {
     pub linear_key_head_dim: usize,
     pub linear_value_head_dim: usize,
     pub linear_conv_kernel_dim: usize,
+    /// mHC (`hc_eps`) epsilon and Sinkhorn iterations (`hc_sinkhorn_iters`); 0 without mHC.
+    #[serde(default)]
+    pub hc_eps: f32,
+    #[serde(default)]
+    pub hc_sinkhorn_iters: usize,
     /// Floor of the KDA decay gate (`linear_attn_config.gate_lower_bound`; 0.0 for other families).
     #[serde(default)]
     pub kda_gate_lower_bound: f32,
@@ -367,6 +372,8 @@ impl ModelConfig {
         let linear_value_head_dim = get_usize(linear_source, dim_value, 128);
         let linear_conv_kernel_dim = get_usize(linear_source, conv_key, 4);
         let kda_gate_lower_bound = get_f64(linear_source, "gate_lower_bound", 0.0) as f32;
+        let hc_eps = get_f64(text, "hc_eps", 0.0) as f32;
+        let hc_sinkhorn_iters = get_usize(text, "hc_sinkhorn_iters", 0);
 
         let num_experts_per_tok =
             get_usize(text, "num_experts_per_tok", get_usize(text, "top_k", 8));
@@ -474,6 +481,8 @@ impl ModelConfig {
             linear_key_head_dim,
             linear_value_head_dim,
             linear_conv_kernel_dim,
+            hc_eps,
+            hc_sinkhorn_iters,
             kda_gate_lower_bound,
             num_experts,
             num_experts_per_tok,

@@ -18,10 +18,9 @@ use onecat_ops::{
 use onecat_plan::ModelConfig;
 use onecat_weights::WeightArena;
 
+use super::{Glm5Exec, Glm5Workspace};
 use crate::LinearWeight;
 
-/// Workspace of the FP8 projections.
-const WORKSPACE_BYTES: usize = 256 * 1024 * 1024;
 /// Width of one low-rank gate branch (`f_a`, `g_a`).
 const GATE_RANK: usize = 128;
 
@@ -92,6 +91,7 @@ pub struct Glm5KdaBatch {
     pub state_slots: DevicePtr,
     pub query_start_loc: DevicePtr,
     pub num_seqs: i32,
+    pub num_tokens: i32,
 }
 
 /// Per-step activations of the KDA block, sized for `max_tokens`.
@@ -106,7 +106,6 @@ pub struct Glm5KdaScratch {
     gate: DeviceBuffer,
     pub(super) recurrent: DeviceBuffer,
     normed: DeviceBuffer,
-    workspace: DeviceBuffer,
 }
 
 impl Glm5KdaScratch {
@@ -124,7 +123,6 @@ impl Glm5KdaScratch {
             gate: sess.alloc_buffer(t * inner * 2)?,
             recurrent: sess.alloc_buffer(t * inner * 4)?,
             normed: sess.alloc_buffer(t * inner * 2)?,
-            workspace: sess.alloc_buffer(WORKSPACE_BYTES)?,
         })
     }
 }
@@ -188,25 +186,28 @@ impl Glm5KdaLayer {
 
     /// `out = o_proj(gated_rms_norm(delta_rule(...)))` for `x`, `out` of `[num_tokens, hidden]`
     /// FP16. Advances the convolution history and the delta-rule matrices of the batch's slots.
-    #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
-        sess: &Session,
+        exec: &Glm5Exec,
         scratch: &Glm5KdaScratch,
         state: &Glm5KdaState,
         batch: &Glm5KdaBatch,
         x: DevicePtr,
         out: DeviceMutPtr,
-        num_tokens: i32,
-        stream: OnecatStream,
     ) -> Result<()> {
+        let Glm5Exec {
+            sess,
+            workspace,
+            stream,
+        } = *exec;
+        let num_tokens = batch.num_tokens;
         if num_tokens > scratch.max_tokens {
             bail!(
                 "{num_tokens} tokens exceed the KDA scratch of {}",
                 scratch.max_tokens
             );
         }
-        let ws = DeviceMutPtr::from_buf(&scratch.workspace);
+        let ws = workspace.ptr();
         self.project(sess, scratch, x, num_tokens, ws, stream)?;
         self.convolve(sess, scratch, state, batch, num_tokens, stream)?;
         self.recur(scratch, state, batch, num_tokens, stream)?;
@@ -226,7 +227,7 @@ impl Glm5KdaLayer {
             out.as_mut_ptr(),
             num_tokens,
             ws.as_mut_ptr(),
-            WORKSPACE_BYTES,
+            Glm5Workspace::BYTES,
             stream,
         )
     }
@@ -248,7 +249,7 @@ impl Glm5KdaLayer {
             scratch.qkv.as_mut_ptr(),
             num_tokens,
             ws.as_mut_ptr(),
-            WORKSPACE_BYTES,
+            Glm5Workspace::BYTES,
             stream,
         )?;
         self.in_proj_bfg_a.forward(
@@ -257,7 +258,7 @@ impl Glm5KdaLayer {
             scratch.bfg.as_mut_ptr(),
             num_tokens,
             ws.as_mut_ptr(),
-            WORKSPACE_BYTES,
+            Glm5Workspace::BYTES,
             stream,
         )?;
         // The two low-rank branches feed GEMMs, so they need contiguous rows.
@@ -285,7 +286,7 @@ impl Glm5KdaLayer {
             scratch.g_raw.as_mut_ptr(),
             num_tokens,
             ws.as_mut_ptr(),
-            WORKSPACE_BYTES,
+            Glm5Workspace::BYTES,
             stream,
         )?;
         self.g_b.forward(
@@ -294,7 +295,7 @@ impl Glm5KdaLayer {
             scratch.gate.as_mut_ptr(),
             num_tokens,
             ws.as_mut_ptr(),
-            WORKSPACE_BYTES,
+            Glm5Workspace::BYTES,
             stream,
         )
     }

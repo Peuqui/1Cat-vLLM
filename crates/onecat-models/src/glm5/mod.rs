@@ -4,14 +4,49 @@
 // Built layer by layer on the shared blocks; every part is checked against an independent
 // reference before the next is added.
 
+use anyhow::Result;
+use onecat_ops::{DeviceBuffer, DeviceMutPtr, OnecatStream, Session};
+
+mod hc;
 mod kda;
 #[cfg(test)]
 mod kda_tests;
+mod layer;
+#[cfg(test)]
+mod layer_tests;
+mod mlp;
 mod moe;
 #[cfg(test)]
 mod moe_tests;
 #[cfg(test)]
 mod test_support;
 
+pub use hc::{Glm5HcScratch, Glm5HcSpec, Glm5HyperConn};
 pub use kda::{Glm5KdaBatch, Glm5KdaLayer, Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState, reset_slot};
+pub use layer::{Glm5Layer, Glm5LayerScratch, Glm5LayerSpec, Glm5LayerState};
+pub use mlp::{Glm5GatedMlp, Glm5MlpScratch};
 pub use moe::{Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec};
+
+/// What a block needs to run on a stream: the session, the stage's workspace and the stream.
+#[derive(Clone, Copy)]
+pub struct Glm5Exec<'a> {
+    pub sess: &'a Session,
+    pub workspace: &'a Glm5Workspace,
+    pub stream: OnecatStream,
+}
+
+/// Scratch memory of the FP8 / NVFP4 GEMMs and the grouped expert kernel. The blocks of a layer run
+/// one after another, so a stage owns one workspace and hands it to each block.
+pub struct Glm5Workspace(DeviceBuffer);
+
+impl Glm5Workspace {
+    pub const BYTES: usize = 256 * 1024 * 1024;
+
+    pub fn new(sess: &Session) -> Result<Self> {
+        Ok(Self(sess.alloc_buffer(Self::BYTES)?))
+    }
+
+    pub(crate) fn ptr(&self) -> DeviceMutPtr {
+        DeviceMutPtr::from_buf(&self.0)
+    }
+}

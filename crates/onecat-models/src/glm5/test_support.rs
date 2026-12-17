@@ -170,3 +170,15 @@ pub(super) fn upload(sess: &Session, host: &[u16]) -> Result<DeviceBuffer> {
     ops_mem::memcpy_h2d_slice_async(DeviceMutPtr::from_buf(&buf), host, sess.compute_stream())?;
     Ok(buf)
 }
+
+/// `silu(min(gate, limit)) * clamp(up, -limit, limit)`, the SwiGLU of the checkpoint.
+pub(super) fn swiglu(gate: f32, up: f32, limit: f32) -> f32 {
+    silu(gate.min(limit)) * up.clamp(-limit, limit)
+}
+
+pub(super) fn mid_activation(gate_up: &[f32], limit: f32) -> Vec<f32> {
+    let inter = gate_up.len() / 2;
+    (0..inter)
+        .map(|i| swiglu(gate_up[i], gate_up[inter + i], limit))
+        .collect()
+}

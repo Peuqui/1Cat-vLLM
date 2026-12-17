@@ -21,7 +21,9 @@ use rayon::prelude::*;
 use super::test_support::{
     Fp8Linear, Gpu, activations, ensure_pack, f16_to_f32, f16s, f32s, silu, upload,
 };
-use super::{Glm5KdaBatch, Glm5KdaLayer, Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState};
+use super::{
+    Glm5Exec, Glm5KdaBatch, Glm5KdaLayer, Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState, Glm5Workspace,
+};
 
 const LAYER: usize = 0;
 const SPLIT: &str = "1,1,43";
@@ -55,7 +57,7 @@ impl Dense {
 }
 
 /// Weights and the running state of one sequence, all in f32.
-struct Reference {
+pub(super) struct Reference {
     spec: Glm5KdaSpec,
     in_qkv: Fp8Linear,
     in_bfg: Dense,
@@ -68,7 +70,7 @@ struct Reference {
     dt_bias: Vec<f32>,
 }
 
-struct SequenceState {
+pub(super) struct SequenceState {
     /// The last `conv_width - 1` pre-convolution inputs, oldest first, `[3, channels]`.
     history: Vec<Vec<f32>>,
     /// `[head][V][K]`.
@@ -76,7 +78,7 @@ struct SequenceState {
 }
 
 impl SequenceState {
-    fn new(spec: &Glm5KdaSpec) -> Self {
+    pub(super) fn new(spec: &Glm5KdaSpec) -> Self {
         let channels = 3 * (spec.num_heads * spec.head_dim) as usize;
         Self {
             history: vec![vec![0.0; channels]; spec.conv_width as usize - 1],
@@ -86,7 +88,7 @@ impl SequenceState {
 }
 
 impl Reference {
-    fn load(gpu: &Gpu, spec: &Glm5KdaSpec, attn: &str) -> Result<Self> {
+    pub(super) fn load(gpu: &Gpu, spec: &Glm5KdaSpec, attn: &str) -> Result<Self> {
         let inner = (spec.num_heads * spec.head_dim) as usize;
         Ok(Self {
             spec: *spec,
@@ -111,7 +113,7 @@ impl Reference {
     }
 
     /// One token through the whole block; advances `state`.
-    fn token(&self, x: &[f32], state: &mut SequenceState) -> Vec<f32> {
+    pub(super) fn token(&self, x: &[f32], state: &mut SequenceState) -> Vec<f32> {
         let spec = &self.spec;
         let (heads, dim) = (spec.num_heads as usize, spec.head_dim as usize);
         let inner = heads * dim;
@@ -183,7 +185,7 @@ impl Reference {
     }
 }
 
-fn upload_i32(sess: &Session, host: &[i32]) -> Result<DeviceBuffer> {
+pub(super) fn upload_i32(sess: &Session, host: &[i32]) -> Result<DeviceBuffer> {
     let buf = sess.alloc_buffer(host.len() * 4)?;
     ops_mem::memcpy_h2d_slice_async(DeviceMutPtr::from_buf(&buf), host, sess.compute_stream())?;
     Ok(buf)
@@ -229,6 +231,7 @@ fn kda_layer_matches_the_cpu_reference() -> Result<()> {
     let reference = Reference::load(&gpu, &spec, &format!("layers.{LAYER}.self_attn"))?;
     let max_tokens = 23;
     let scratch = Glm5KdaScratch::new(&sess, &spec, max_tokens)?;
+    let workspace = Glm5Workspace::new(&sess)?;
     let state = Glm5KdaState::new(&sess, &spec, 3, stream)?;
     let hidden = spec.hidden_size as usize;
 
@@ -257,18 +260,21 @@ fn kda_layer_matches_the_cpu_reference() -> Result<()> {
         let offsets_buf = upload_i32(&sess, &offsets)?;
         let out_buf = sess.alloc_buffer(tokens * hidden * 2)?;
         layer.forward(
-            &sess,
+            &Glm5Exec {
+                sess: &sess,
+                workspace: &workspace,
+                stream,
+            },
             &scratch,
             &state,
             &Glm5KdaBatch {
                 state_slots: DevicePtr::from_buf(&slots),
                 query_start_loc: DevicePtr::from_buf(&offsets_buf),
                 num_seqs: 2,
+                num_tokens: tokens as i32,
             },
             DevicePtr::from_buf(&x_buf),
             DeviceMutPtr::from_buf(&out_buf),
-            tokens as i32,
-            stream,
         )?;
         ops_mem::stream_sync(stream)?;
         let gpu_out = f16s(&gpu.copy_out(DevicePtr::from_buf(&out_buf), tokens * hidden * 2)?);

@@ -15,9 +15,10 @@ use onecat_weights::{LoadOptions, WeightArena};
 use rayon::prelude::*;
 
 use super::test_support::{
-    Fp8Linear, Gpu, activations, e4m3_to_f32, ensure_pack, f16_to_f32, f32s, silu, u16s, upload,
+    Fp8Linear, Gpu, activations, e4m3_to_f32, ensure_pack, f16_to_f32, f32s, mid_activation, u16s,
+    upload,
 };
-use super::{Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec};
+use super::{Glm5Exec, Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec, Glm5Workspace};
 
 const LAYER: usize = 3;
 const SPLIT: &str = "3,1,41";
@@ -32,11 +33,6 @@ fn e2m1_to_f32(nibble: u8) -> f32 {
     const MAGNITUDE: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
     let value = MAGNITUDE[usize::from(nibble & 7)];
     if nibble & 8 != 0 { -value } else { value }
-}
-
-/// `silu(min(gate, limit)) * clamp(up, -limit, limit)`, the SwiGLU of the checkpoint.
-fn swiglu(gate: f32, up: f32, limit: f32) -> f32 {
-    silu(gate.min(limit)) * up.clamp(-limit, limit)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -142,13 +138,6 @@ fn dot_rows(matrix: &[f32], cols: usize, x: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-fn mid_activation(gate_up: &[f32], limit: f32) -> Vec<f32> {
-    let inter = gate_up.len() / 2;
-    (0..inter)
-        .map(|i| swiglu(gate_up[i], gate_up[inter + i], limit))
-        .collect()
-}
-
 /// Top-k experts of one token by `sigmoid(logit) + bias`; weights are the unbiased sigmoid scores,
 /// renormalised and scaled.
 fn route(logits: &[f32], bias: &[f32], spec: &Glm5MoeSpec) -> Vec<(usize, f32)> {
@@ -237,6 +226,7 @@ fn moe_layer_matches_the_cpu_reference() -> Result<()> {
     let layer = Glm5MoeLayer::resolve(&arena, &spec, LAYER)?;
     let max_tokens = 24;
     let scratch = Glm5MoeScratch::new(&sess, &spec, max_tokens)?;
+    let workspace = Glm5Workspace::new(&sess)?;
     let mlp = format!("layers.{LAYER}.mlp");
     let reference = Reference::load(&gpu, &mlp)?;
     let experts = Nvfp4Experts::load(
@@ -253,12 +243,15 @@ fn moe_layer_matches_the_cpu_reference() -> Result<()> {
         let x_buf = upload(&sess, &host_x)?;
         let out_buf = sess.alloc_buffer(tokens * hidden * 2)?;
         layer.forward(
-            &sess,
+            &Glm5Exec {
+                sess: &sess,
+                workspace: &workspace,
+                stream,
+            },
             &scratch,
             DevicePtr::from_buf(&x_buf),
             DeviceMutPtr::from_buf(&out_buf),
             tokens as i32,
-            stream,
         )?;
         ops_mem::stream_sync(stream)?;
         let gpu_out: Vec<f32> =
