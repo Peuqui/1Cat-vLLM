@@ -241,18 +241,15 @@ fn glm_stage_budget_reserves_the_indexer_score_buffer() {
         32495 * MIB,
     );
     assert!(budget.kv_block_bytes > 0);
-    // KV blocks are a few MiB at most, so what the stage leaves unspent is the block remainder;
-    // without the reservation it would be that remainder only, not the score buffer's budget.
+    // The score buffer is part of the workspace, so every post-load recount finds it; what the
+    // stage leaves unspent is only the block remainder.
+    assert!(budget.activation_workspace_bytes >= glm_budget::INDEXER_SCORES_BUDGET_BYTES);
     let spent = budget.estimated_weights_bytes
         + budget.activation_workspace_bytes
         + budget.gdn_state_bytes
         + budget.kv_cache_bytes;
     let unspent = budget.usable_vram_bytes - spent;
-    assert!(
-        unspent >= glm_budget::INDEXER_SCORES_BUDGET_BYTES,
-        "unspent {unspent} B leaves no room for the indexer score buffer"
-    );
-    assert!(unspent < glm_budget::INDEXER_SCORES_BUDGET_BYTES + budget.kv_block_bytes);
+    assert!(unspent < budget.kv_block_bytes, "unspent {unspent} B");
 }
 
 #[test]
@@ -497,4 +494,68 @@ fn a_stage_card_must_have_the_planned_vram_free() {
         "{err}"
     );
     assert!(stages.check_card_free(5, 2, usable).is_err());
+}
+
+fn mini_glm_stage(index: usize) -> (PpStagePlan, SM70ExecutionPlan) {
+    let cards = mini_cards();
+    let model = glm_config().unwrap();
+    let plan =
+        SM70ExecutionPlan::resolve(&mini_stage_config(&cards, index), &cards, &model).unwrap();
+    (plan.pp_stages.clone().unwrap(), plan)
+}
+
+#[test]
+fn a_loaded_stage_recounts_its_blocks_from_the_real_arena() {
+    let (stages, plan) = mini_glm_stage(2);
+    let stage = &stages.stages[2];
+    // The stage plan's own count is what its estimate leaves; the shared plan is the bottleneck's.
+    assert!(stage.num_kv_blocks.unwrap() > plan.vram.num_kv_blocks);
+    let free_est = stage.usable_vram_bytes - stage.estimated_weights_bytes;
+    let at_estimate = stage
+        .for_loaded_stage(stage.estimated_weights_bytes, free_est)
+        .unwrap();
+    assert_eq!(at_estimate, stage.num_kv_blocks.unwrap());
+
+    // A larger arena than estimated costs blocks (the boot at 19:28 loaded 29.83 against an
+    // estimated 27.21 GiB). Take a quarter of the stage's KV bytes.
+    let quarter = stage.num_kv_blocks.unwrap() as u64 * stage.kv_block_bytes / 4;
+    let arena = stage.estimated_weights_bytes + quarter;
+    let loaded = stage.for_loaded_stage(arena, free_est - quarter).unwrap();
+    assert!(loaded < at_estimate);
+    let lost = (at_estimate - loaded) as u64 * stage.kv_block_bytes;
+    assert!(lost + stage.kv_block_bytes > quarter && lost < quarter + stage.kv_block_bytes);
+    // The plan's blocks (bottleneck) are not carried when the card cannot hold them.
+    assert!(loaded < plan.vram.num_kv_blocks.max(at_estimate));
+
+    // Memory taken by another process after planning lowers the count further.
+    let squeezed = stage
+        .for_loaded_stage(arena, free_est - 2 * quarter)
+        .unwrap();
+    assert!(squeezed < loaded);
+}
+
+#[test]
+fn a_loaded_stage_without_room_for_the_minimum_fails_loudly() {
+    let (stages, _) = mini_glm_stage(2);
+    let stage = &stages.stages[2];
+    let err = stage
+        .for_loaded_stage(stage.usable_vram_bytes, 0)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("stage 2") && err.contains("insufficient VRAM"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_stage_runs_with_its_own_block_bytes_and_the_blocks_it_carries() {
+    let (stages, plan) = mini_glm_stage(2);
+    let stage = &stages.stages[2];
+    let vram = stage.vram_with_blocks(&plan.vram, 1000, plan.block_size);
+    assert_eq!(vram.num_kv_blocks, 1000);
+    assert_eq!(vram.kv_block_bytes, stage.kv_block_bytes);
+    assert_eq!(vram.kv_cache_bytes, 1000 * stage.kv_block_bytes);
+    assert_eq!(vram.kv_capacity_tokens, 999 * plan.block_size);
+    assert_eq!(vram.usable_vram_bytes, plan.vram.usable_vram_bytes);
 }

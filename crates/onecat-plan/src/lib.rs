@@ -27,6 +27,7 @@ pub use backend::{
     ArchBackend, BackendCapabilities, resolve_backend_library, resolve_backend_library_with_env,
 };
 pub use capabilities::ModelCapabilities;
+pub use capacity::MIN_KV_BLOCKS;
 pub use config::{DEFAULT_PREFILL_OVERLAP_MIN_TOKENS, EngineConfig, HostMemory, KvCodecKind};
 pub use glm_budget::{
     INDEXER_SCORES_BUDGET_BYTES, indexer_ring_tokens, indexer_score_rows, kda_slot_bytes,

@@ -41,6 +41,41 @@ pub(super) fn locate_dspark_dir(pack_dir: &std::path::Path) -> Option<PathBuf> {
     dirs.into_iter().find(|d| d.join("rank0.1cw").is_file())
 }
 
+/// The plan with the KV blocks this stage can carry on its own card after loading. The plan's
+/// `vram` is the budget of the bottleneck stage and only an estimate; the real arena is larger
+/// than estimated, so the stage recounts from its own budget and the memory free now, and never
+/// takes more blocks than the plan. The master takes the minimum over all stages (`usable_kv_blocks`).
+fn plan_for_loaded_stage(
+    plan: &SM70ExecutionPlan,
+    pp_stage: usize,
+    arena_bytes: u64,
+    free_after_load: u64,
+) -> Result<SM70ExecutionPlan> {
+    let mut stage_plan = plan.clone();
+    let Some(stage) = plan.pp_stages.as_ref().and_then(|s| s.stages.get(pp_stage)) else {
+        return Ok(stage_plan);
+    };
+    // A stage without KV layer allocates no blocks, whatever the plan says.
+    if stage.num_kv_blocks.is_none() {
+        return Ok(stage_plan);
+    }
+    let carriable = stage.for_loaded_stage(arena_bytes, free_after_load)?;
+    let blocks = plan.vram.num_kv_blocks.min(carriable);
+    if blocks < plan.vram.num_kv_blocks {
+        info!(
+            pp_stage,
+            plan_blocks = plan.vram.num_kv_blocks,
+            carriable_blocks = carriable,
+            arena_bytes,
+            estimated_weights_bytes = stage.estimated_weights_bytes,
+            free_after_load,
+            "stage lowers its KV blocks: its loaded weights and free memory carry fewer than the plan"
+        );
+    }
+    stage_plan.vram = stage.vram_with_blocks(&plan.vram, blocks, plan.block_size);
+    Ok(stage_plan)
+}
+
 /// Loads one rank's weights and builds its stage runner with `build`; returns the runner and the
 /// load timings.
 #[allow(clippy::too_many_arguments)]
@@ -89,11 +124,18 @@ fn load_stage_runner<R: PipelineStage>(
     }
     let timings = arena.timings.clone();
 
+    let stage_plan = plan_for_loaded_stage(
+        plan,
+        config.pp_stage,
+        arena.manifest.arena_bytes,
+        device_free_vram(sess.device_id())?,
+    )?;
+
     let stage = PipelineStageConfig {
         pp_stage: config.pp_stage,
         pp_size: config.pp_size,
     };
-    let runner = build(sess, arena, model_cfg, plan, rank, stage)?;
+    let runner = build(sess, arena, model_cfg, &stage_plan, rank, stage)?;
     Ok((runner, timings))
 }
 

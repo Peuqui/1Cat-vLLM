@@ -20,6 +20,28 @@ pub struct ContextCapacityBounds {
     pub hard_max_tokens: usize,
 }
 
+/// One usable block and the reserved padding block that graph replay points idle rows at.
+pub const MIN_KV_BLOCKS: usize = 2;
+
+/// The one formula for the KV bytes a card can still spend once its weight arena is loaded, shared
+/// by the single-process rank budget and every pipeline stage's own budget. Returns the usable
+/// limit (the pre-load limit, lowered to what is really free), the weights counted (the real arena
+/// or the estimate, whichever is larger) and the bytes left after `reserved` (workspace, state).
+pub(crate) fn loaded_kv_bytes(
+    usable_vram_bytes: u64,
+    estimated_weights_bytes: u64,
+    reserved_bytes: u64,
+    arena: u64,
+    free_after_load: u64,
+) -> (u64, u64, u64) {
+    let usable = usable_vram_bytes.min(free_after_load.saturating_add(arena));
+    let weights = arena.max(estimated_weights_bytes);
+    let available = usable
+        .saturating_sub(weights)
+        .saturating_sub(reserved_bytes);
+    (usable, weights, available)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VramBudget {
     pub total_vram_bytes: u64,
@@ -37,14 +59,13 @@ impl VramBudget {
     /// After loading the arena, count its bytes exactly once. Keep the pre-load limit even
     /// if other processes released memory, and never spend bytes a concurrent user took.
     pub fn for_loaded_rank(&self, arena: u64, free_after_load: u64, block_size: usize) -> Self {
-        let usable = self
-            .usable_vram_bytes
-            .min(free_after_load.saturating_add(arena));
-        let weights = arena.max(self.estimated_weights_bytes);
-        let available = usable
-            .saturating_sub(weights)
-            .saturating_sub(self.activation_workspace_bytes)
-            .saturating_sub(self.gdn_state_bytes);
+        let (usable, weights, available) = loaded_kv_bytes(
+            self.usable_vram_bytes,
+            self.estimated_weights_bytes,
+            self.activation_workspace_bytes + self.gdn_state_bytes,
+            arena,
+            free_after_load,
+        );
         let bytes = available.min(self.kv_cache_bytes);
         let blocks = bytes.checked_div(self.kv_block_bytes).unwrap_or(0) as usize;
         Self {

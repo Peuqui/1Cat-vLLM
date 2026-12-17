@@ -178,12 +178,13 @@ pub(crate) fn glm_stage_budget(
     let state_bytes = slots * slot_bytes;
 
     // The runner allocates one indexer score buffer per stage; its size is capped by the budget
-    // (the real size is smaller only for short contexts, which are unknown here).
+    // (the real size is smaller only for short contexts, which are unknown here). It is workspace,
+    // so it sits in `activation_workspace_bytes`, where every post-load recount finds it.
+    let workspace_bytes = generic.activation_workspace_bytes + INDEXER_SCORES_BUDGET_BYTES;
     let kv_available = generic
         .usable_vram_bytes
         .saturating_sub(weights)
-        .saturating_sub(generic.activation_workspace_bytes)
-        .saturating_sub(INDEXER_SCORES_BUDGET_BYTES)
+        .saturating_sub(workspace_bytes)
         .saturating_sub(state_bytes);
     let kv_block_bytes = mla_layers * mla_kv_bytes_per_block(model_cfg, config.block_size);
     // A stage without MLA layers holds no KV and never limits the shared block count.
@@ -192,6 +193,7 @@ pub(crate) fn glm_stage_budget(
         .map_or(usize::MAX, |blocks| blocks as usize);
     VramBudget {
         estimated_weights_bytes: weights,
+        activation_workspace_bytes: workspace_bytes,
         gdn_state_bytes: state_bytes,
         kv_cache_bytes: kv_available.min((num_kv_blocks as u64).saturating_mul(kv_block_bytes)),
         kv_block_bytes,

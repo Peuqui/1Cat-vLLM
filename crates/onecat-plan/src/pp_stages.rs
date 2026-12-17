@@ -9,7 +9,7 @@ use onecat_ops::DeviceInfo;
 use serde::{Deserialize, Serialize};
 
 use crate::accel::SpecAccelPolicy;
-use crate::capacity::VramBudget;
+use crate::capacity::{MIN_KV_BLOCKS, VramBudget, loaded_kv_bytes};
 use crate::config::EngineConfig;
 use crate::generic_budget::compute_generic_vram_budget;
 use crate::glm_budget::glm_stage_budget;
@@ -100,6 +100,51 @@ pub struct PpStage {
     pub usable_vram_bytes: u64,
     /// KV blocks this stage can hold; `None` when it has no KV layer.
     pub num_kv_blocks: Option<usize>,
+    /// KV bytes of one block over all KV layers of this stage.
+    pub kv_block_bytes: u64,
+    /// Bytes the stage spends besides weights and KV: activation workspace (the indexer score
+    /// buffer included) and recurrent state.
+    pub reserved_bytes: u64,
+}
+
+impl PpStage {
+    /// KV blocks this stage can carry once its weight arena is loaded, from the real arena bytes
+    /// and the memory the card has free then (the plan only estimated the weights). Includes the
+    /// graph-padding block. Fails loudly when not even the minimum fits.
+    pub fn for_loaded_stage(&self, arena_bytes: u64, free_after_load: u64) -> Result<usize> {
+        let (_, _, available) = loaded_kv_bytes(
+            self.usable_vram_bytes,
+            self.estimated_weights_bytes,
+            self.reserved_bytes,
+            arena_bytes,
+            free_after_load,
+        );
+        let blocks = available.checked_div(self.kv_block_bytes).unwrap_or(0) as usize;
+        VramBudget::require_blocks(blocks, MIN_KV_BLOCKS).map_err(|e| {
+            anyhow::anyhow!(
+                "stage {} (GPU {}): {e}; arena {arena_bytes} B, {free_after_load} B free after load",
+                self.stage,
+                self.device_id
+            )
+        })
+    }
+
+    /// The execution plan's budget as this stage runs it: `blocks` KV blocks of this stage's own
+    /// block size. `shared` is the plan's budget, which describes the bottleneck stage.
+    pub fn vram_with_blocks(
+        &self,
+        shared: &VramBudget,
+        blocks: usize,
+        block_size: usize,
+    ) -> VramBudget {
+        VramBudget {
+            kv_block_bytes: self.kv_block_bytes,
+            kv_cache_bytes: blocks as u64 * self.kv_block_bytes,
+            num_kv_blocks: blocks,
+            kv_capacity_tokens: blocks.saturating_sub(1).saturating_mul(block_size),
+            ..shared.clone()
+        }
+    }
 }
 
 /// Layer split and per-stage capacity of a pipeline-parallel plan.
@@ -388,6 +433,8 @@ pub(crate) fn plan_pp_stages(
             estimated_weights_bytes: budget.estimated_weights_bytes,
             usable_vram_bytes: budget.usable_vram_bytes,
             num_kv_blocks: (kv_layers > 0).then_some(budget.num_kv_blocks),
+            kv_block_bytes: budget.kv_block_bytes,
+            reserved_bytes: budget.activation_workspace_bytes + budget.gdn_state_bytes,
         });
         budgets.push(budget);
         first_layer += num_layers;

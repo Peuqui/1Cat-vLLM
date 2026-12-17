@@ -16,8 +16,8 @@ use std::ops::Range;
 use anyhow::{Result, bail};
 use onecat_ops::{DeviceMutPtr, DevicePtr, Session};
 use onecat_plan::{
-    LayerKind, LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig, ModelFamily, SM70ExecutionPlan,
-    VramBudget, indexer_ring_tokens,
+    LayerKind, LmHeadAccelPolicy, LmHeadTop1Policy, MIN_KV_BLOCKS, ModelConfig, ModelFamily,
+    SM70ExecutionPlan, VramBudget, indexer_ring_tokens,
 };
 use onecat_weights::WeightArena;
 
@@ -27,9 +27,6 @@ use super::{
 };
 use crate::GraphCaptureDims;
 use crate::blocks::{HybridGdnPool, StepDeviceStaging, StepStagingConfig, resolve_max_batch};
-
-/// One usable block and the reserved padding block that graph replay points idle rows at.
-const MIN_KV_BLOCKS: usize = 2;
 
 /// Sizes and policies of a runner, from the execution plan.
 #[derive(Debug, Clone, Copy)]
