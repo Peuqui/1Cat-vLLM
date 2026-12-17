@@ -282,3 +282,78 @@ fn max_context_error_only_suggests_a_kv_codec_switch_while_fp16() {
         "got: {int8_err}"
     );
 }
+
+#[test]
+fn prefix_reuse_needs_snapshot_slots_for_every_recurrent_state_kind() {
+    // DeepSeek declares non-GDN recurrent state (the capability GLM's KDA state also uses).
+    let non_gdn_state = deepseek_v41_cfg();
+    assert_eq!(non_gdn_state.num_gdn_layers(), 0);
+    assert!(non_gdn_state.carries_recurrent_state());
+    assert!(!non_gdn_state.supports_prefix_reuse(0));
+    assert!(non_gdn_state.supports_prefix_reuse(4));
+
+    // GDN hybrids keep their behavior.
+    let gdn = qwen4_moe_cfg();
+    assert!(gdn.num_gdn_layers() > 0);
+    assert!(!gdn.supports_prefix_reuse(0));
+    assert!(gdn.supports_prefix_reuse(4));
+
+    // A pure-attention model reuses prefixes without snapshot slots.
+    let pure = qwen25_fp16_cfg();
+    assert!(!pure.carries_recurrent_state());
+    assert!(pure.supports_prefix_reuse(0));
+}
+
+fn make_rtx8000(id: i32) -> DeviceInfo {
+    DeviceInfo {
+        device_id: id,
+        sm_major: 7,
+        sm_minor: 5,
+        sm_count: 72,
+        name: "Quadro RTX 8000".to_string(),
+        total_vram_bytes: 48 * GIB,
+        free_vram_bytes: 47 * GIB,
+        nvlink_peers_mask: 0,
+        ..full_mesh_v100s(1).remove(0)
+    }
+}
+
+#[test]
+fn strict_plan_checks_every_selected_device_and_accepts_mixed_volta_turing() {
+    let cfg = EngineConfig {
+        tp_size: 1,
+        pp_size: 2,
+        devices: vec![0, 1],
+        strict_plan: true,
+        ..EngineConfig::default()
+    };
+    let model = qwen25_fp16_cfg();
+    let v100 = full_mesh_v100s(1).remove(0);
+
+    for devices in [
+        vec![v100.clone(), make_rtx8000(1)],
+        vec![
+            make_rtx8000(0),
+            DeviceInfo {
+                device_id: 1,
+                ..v100.clone()
+            },
+        ],
+    ] {
+        let plan = SM70ExecutionPlan::resolve(&cfg, &devices, &model).unwrap();
+        assert!(plan.sm_version.contains("SM70") && plan.sm_version.contains("SM75"));
+        assert!(plan.gpu_name.contains("Quadro RTX 8000") && plan.gpu_name.contains("V100"));
+    }
+
+    // An unsupported architecture is rejected whichever position it has in the list.
+    for unsupported in [(8, 0), (6, 1)] {
+        let odd = DeviceInfo {
+            device_id: 1,
+            sm_major: unsupported.0,
+            sm_minor: unsupported.1,
+            ..v100.clone()
+        };
+        let err = SM70ExecutionPlan::resolve(&cfg, &[make_rtx8000(0), odd], &model).unwrap_err();
+        assert!(err.to_string().contains("GPU 1"), "{err}");
+    }
+}

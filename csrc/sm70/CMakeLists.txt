@@ -157,12 +157,25 @@ onecat_add_test_if_exists(test_abi_layout "tests/test_abi_layout")
 onecat_add_test_if_exists(test_runtime_comm "tests/test_runtime_comm")
 onecat_add_test_if_exists(test_gemm_moe_norm "tests/test_gemm_moe_norm")
 onecat_add_test_if_exists(test_moe_fp8_prefill "tests/test_moe_fp8_prefill")
+onecat_add_test_if_exists(test_moe_nvfp4_prefill "tests/test_moe_nvfp4_prefill")
 onecat_add_test_if_exists(test_attn_ssm_spec "tests/test_attn_ssm_spec")
 onecat_add_test_if_exists(test_qwen4_v41_inkling "tests/test_qwen4_v41_inkling")
 onecat_add_test_if_exists(test_vision "tests/test_vision")
 onecat_add_test_if_exists(test_wna16 "tests/test_wna16")
 onecat_add_test_if_exists(test_gguf "tests/test_gguf")
 onecat_add_test_if_exists(test_prefix_numerics "tests/test_prefix_numerics")
+
+# Benchmark (not a CTest): sm75 MoE prefill NVFP4 vs FP8 vs cuBLAS, with --dump for byte-wise A/B.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_moe_sm75_gap.cu")
+  add_executable(bench_moe_sm75_gap tests/bench_moe_sm75_gap.cu)
+  target_include_directories(bench_moe_sm75_gap PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(bench_moe_sm75_gap PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
+  set_target_properties(bench_moe_sm75_gap PROPERTIES
+    CUDA_ARCHITECTURES "70;75" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_moe_sm75_gap PRIVATE 1cat_sm70 CUDA::cudart CUDA::cublas pthread)
+endif()
 
 # ---- Build-Time Hygiene & SM70 Silicon Audit Target ----
 get_filename_component(ONECAT_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)

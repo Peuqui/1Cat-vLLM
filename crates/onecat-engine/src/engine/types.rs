@@ -128,7 +128,7 @@ pub(super) struct SchedulerRebuildConfig {
     pub(super) vocab_size: usize,
     pub(super) hidden_size: usize,
     pub(super) allow_prefix_reuse_base: bool,
-    pub(super) has_gdn: bool,
+    pub(super) has_recurrent_state: bool,
     pub(super) model_family: ModelFamily,
     pub(super) hicache_cpu_gb: f32,
     pub(super) spec_dynamic: bool,
@@ -153,7 +153,7 @@ impl SchedulerRebuildConfig {
         gdn_host_bytes_per_slot: usize,
     ) -> ContinuousScheduler {
         let allow_prefix_reuse =
-            self.allow_prefix_reuse_base && (!self.has_gdn || num_gdn_prefix_slots > 0);
+            self.allow_prefix_reuse_base && (!self.has_recurrent_state || num_gdn_prefix_slots > 0);
         let kv_pool = PagedKvPool::new(usable_kv_blocks, self.block_size, allow_prefix_reuse)
             .with_dcp_size(self.dcp_size);
         let mut scheduler = ContinuousScheduler::new(
@@ -171,7 +171,7 @@ impl SchedulerRebuildConfig {
         .with_model_family(self.model_family)
         .with_spec_dynamic(self.spec_dynamic)
         .with_ngram_prefix_seed(self.uses_ngram_drafter && active_mtp_steps > 0);
-        if allow_prefix_reuse && self.has_gdn && num_gdn_prefix_slots > 0 {
+        if allow_prefix_reuse && self.has_recurrent_state && num_gdn_prefix_slots > 0 {
             let policy = SparseCheckpointPolicy::sparse_default()
                 .with_retention_interval(DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS);
             scheduler = scheduler
@@ -181,7 +181,7 @@ impl SchedulerRebuildConfig {
         let per_rank_bytes = hicache_per_rank_bytes(self.hicache_cpu_gb, self.tp_size);
         let eff_bpb =
             hicache_effective_block_bytes(kv_host_bytes_per_block, gdn_host_bytes_per_slot);
-        let supports_hicache = !self.has_gdn || gdn_host_bytes_per_slot > 0;
+        let supports_hicache = !self.has_recurrent_state || gdn_host_bytes_per_slot > 0;
         if allow_prefix_reuse
             && supports_hicache
             && per_rank_bytes > 0

@@ -9,6 +9,7 @@ use tracing::warn;
 use crate::accel::{
     AccelerationProfile, AccelerationRegistry, SpecAccelPolicy, spec_dynamic_active,
 };
+use crate::backend::ArchBackend;
 use crate::config::{EngineConfig, KvCodecKind};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
@@ -183,13 +184,16 @@ impl SM70ExecutionPlan {
         let mut min_total_vram = u64::MAX;
         let mut min_free_vram = u64::MAX;
         for info in &selected_hw {
-            if info.sm_major != 7 || info.sm_minor != 0 {
+            if !matches!(
+                ArchBackend::from_compute_capability(info.sm_major, info.sm_minor),
+                Some(ArchBackend::Sm70 | ArchBackend::Sm75)
+            ) {
                 strict_check(
                     format!(
-                        "GPU {} ({}) is SM{}{}, expected SM70 (Tesla V100)",
+                        "GPU {} ({}) is SM{}{}, expected SM70 (Tesla V100) or SM75 (Quadro RTX)",
                         info.device_id, info.name, info.sm_major, info.sm_minor
                     ),
-                    "strict_plan=true forbids non-SM70 fallback",
+                    "strict_plan=true forbids unsupported architectures",
                 )?;
             }
             if info.sm_clock_mhz > 0 {
@@ -416,12 +420,18 @@ impl SM70ExecutionPlan {
         // 5. Exact per-rank VRAM budget, Mini-PD Prefill Lane, and VRAM-aware default concurrency
         //    (`config.max_concurrency == 0` auto-sizes down from 64 only when tight VRAM would
         //    starve context or GDN prefix snapshots; explicit `--max-concurrency N` is honored).
-        let first = selected_hw[0];
+        // The prefill lane partitions SMs of every stage's card with one plan, so size it for
+        // the card with the fewest SMs instead of whichever card happens to be listed first.
+        let lane_gpu = selected_hw
+            .iter()
+            .copied()
+            .min_by_key(|info| info.sm_count)
+            .ok_or_else(|| anyhow::anyhow!("no GPU selected"))?;
         let spec_budget = (accel.spec.policy, mtp_steps);
         let budget = resolve_budget_and_concurrency(
             &effective,
             model_cfg,
-            first,
+            lane_gpu,
             nvlink_full_mesh,
             spec_budget,
             dcp_size,
@@ -488,8 +498,12 @@ impl SM70ExecutionPlan {
             pp_size: config.pp_size,
             dcp_size,
             devices: selected_ids,
-            gpu_name: first.name.clone(),
-            sm_version: format!("SM{}{}", first.sm_major, first.sm_minor),
+            gpu_name: distinct_in_order(selected_hw.iter().map(|info| info.name.clone())),
+            sm_version: distinct_in_order(
+                selected_hw
+                    .iter()
+                    .map(|info| format!("SM{}{}", info.sm_major, info.sm_minor)),
+            ),
             min_observed_sm_clock_mhz: min_clock,
             nvlink_full_mesh,
             kv_codec,
@@ -512,6 +526,17 @@ impl SM70ExecutionPlan {
     }
 }
 
+/// Joins the distinct values in first-seen order, so a mixed V100 + RTX list reports both cards.
+fn distinct_in_order(values: impl Iterator<Item = String>) -> String {
+    let mut seen: Vec<String> = Vec::new();
+    for value in values {
+        if !seen.contains(&value) {
+            seen.push(value);
+        }
+    }
+    seen.join(" + ")
+}
+
 #[cfg(test)]
 #[path = "plan_tests.rs"]
 mod tests;
@@ -519,3 +544,7 @@ mod tests;
 #[cfg(test)]
 #[path = "plan_flags_tests.rs"]
 mod flag_tests;
+
+#[cfg(test)]
+#[path = "plan_glm5_tests.rs"]
+mod glm5_tests;

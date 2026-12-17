@@ -34,7 +34,7 @@ fn lifecycle_sched_cfg(tp_size: usize, max_concurrency: usize) -> SchedulerRebui
         vocab_size: 64,
         hidden_size: 4,
         allow_prefix_reuse_base: true,
-        has_gdn: false,
+        has_recurrent_state: false,
         model_family: ModelFamily::Qwen35Dense,
         hicache_cpu_gb: 0.0,
         spec_dynamic: false,
