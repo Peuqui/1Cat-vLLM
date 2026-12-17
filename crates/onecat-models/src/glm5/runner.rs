@@ -20,7 +20,6 @@ use onecat_plan::{
 };
 use onecat_weights::WeightArena;
 
-use super::hc::STREAMS;
 use super::{
     Glm5Batch, Glm5Head, Glm5HeadCapacity, Glm5LayerSpec, Glm5Stage, Glm5StageCapacity,
     Glm5StageScratch, Glm5StageState,
@@ -146,7 +145,6 @@ impl Glm5Runner {
                     model_cfg,
                     &spec.hc,
                     &Glm5HeadCapacity {
-                        max_tokens: config.max_step_tokens,
                         max_logit_rows: config.max_batch,
                         lm_head_policy: config.lm_head_policy,
                         top1_policy: config.top1_policy,
@@ -190,7 +188,7 @@ impl Glm5Runner {
             dummy_kv_block,
             dummy_state_slot,
             graph_max_kv_len: config.max_context as i32,
-            stream_bytes_per_token: STREAMS * spec.hc.hidden_size as usize * 4,
+            stream_bytes_per_token: spec.hc.stream_row_bytes(),
         })
     }
 

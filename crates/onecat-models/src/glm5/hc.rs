@@ -32,6 +32,11 @@ pub struct Glm5HcSpec {
 }
 
 impl Glm5HcSpec {
+    /// Bytes of the streams of one token, `[4, hidden]` FP32: a row of the handover and of the head.
+    pub fn stream_row_bytes(&self) -> usize {
+        STREAMS * self.hidden_size as usize * 4
+    }
+
     pub fn from_model_config(cfg: &ModelConfig) -> Self {
         Self {
             hidden_size: cfg.hidden_size as i32,

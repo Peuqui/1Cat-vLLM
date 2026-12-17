@@ -32,6 +32,8 @@ mod moe;
 #[cfg(test)]
 mod moe_tests;
 mod runner;
+#[cfg(test)]
+mod runner_graph_tests;
 mod runner_model;
 mod runner_stage;
 #[cfg(test)]

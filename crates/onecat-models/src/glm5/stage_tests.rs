@@ -275,7 +275,6 @@ fn last_stage_matches_the_cpu_logits() -> Result<()> {
         &cfg,
         &spec.hc,
         &Glm5HeadCapacity {
-            max_tokens: TOKENS,
             max_logit_rows: 2,
             lm_head_policy: LmHeadAccelPolicy::Fp8LmHead,
             top1_policy: LmHeadTop1Policy::DeviceArgmax,

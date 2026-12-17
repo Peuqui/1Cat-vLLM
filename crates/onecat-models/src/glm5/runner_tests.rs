@@ -25,15 +25,15 @@ use crate::{ModelRunner, PipelineStage, StepInput};
 
 const SLOT: i32 = 1;
 const BLOCK_TABLE: [i32; 4] = [3, 1, 2, 0];
-const BLOCK_SIZE: usize = 16;
-const MAX_CONTEXT: usize = 64;
-const MAX_BATCH: usize = 4;
-const MAX_STEP_TOKENS: usize = 24;
-const STREAMS: usize = 4;
+pub(super) const BLOCK_SIZE: usize = 16;
+pub(super) const MAX_CONTEXT: usize = 64;
+pub(super) const MAX_BATCH: usize = 4;
+pub(super) const MAX_STEP_TOKENS: usize = 24;
+pub(super) const STREAMS: usize = 4;
 
 /// A config whose KV budget is exactly the four table blocks plus the padding block of the stage's
 /// MLA layers.
-fn config(
+pub(super) fn config(
     cfg: &ModelConfig,
     spec: &Glm5LayerSpec,
     layers: std::ops::Range<usize>,
@@ -56,7 +56,7 @@ fn config(
     }
 }
 
-fn empty_step() -> StepInput {
+pub(super) fn empty_step() -> StepInput {
     StepInput {
         token_ids: Vec::new(),
         positions: Vec::new(),
@@ -104,7 +104,7 @@ fn single_sequence_step(tokens: &[i32], start: usize, reset: bool) -> StepInput 
     }
 }
 
-fn device_ints(sess: &Session, buf: &DeviceBuffer, len: usize) -> Result<Vec<i32>> {
+pub(super) fn device_ints(sess: &Session, buf: &DeviceBuffer, len: usize) -> Result<Vec<i32>> {
     download::<i32>(sess, buf, len)
 }
 
@@ -382,7 +382,6 @@ fn last_stage_runner_matches_stage_and_head() -> Result<()> {
         &cfg,
         &spec.hc,
         &Glm5HeadCapacity {
-            max_tokens: MAX_STEP_TOKENS,
             max_logit_rows: MAX_BATCH,
             lm_head_policy: runner_config.lm_head_policy,
             top1_policy: runner_config.top1_policy,
