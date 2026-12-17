@@ -18,6 +18,7 @@ use super::{
     Glm5MlaScratch, Glm5MlaSpec, Glm5MlpScratch, Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec,
     Glm5Workspace,
 };
+use crate::blocks::Nvfp4ExpertsPrepack;
 
 /// Model-level numbers of a decoder layer, taken from `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -158,6 +159,8 @@ impl Glm5Layer {
         cfg: &ModelConfig,
         spec: &Glm5LayerSpec,
         layer: usize,
+        prepack: &mut Nvfp4ExpertsPrepack,
+        stream: OnecatStream,
     ) -> Result<Self> {
         let prefix = format!("layers.{layer}");
         let norm = |name: &str| -> Result<DevicePtr> {
@@ -176,7 +179,9 @@ impl Glm5Layer {
                 spec.swiglu_limit,
             )?)
         } else {
-            Glm5Mlp::Moe(Glm5MoeLayer::resolve(arena, &spec.moe, layer)?)
+            Glm5Mlp::Moe(Glm5MoeLayer::resolve(
+                arena, &spec.moe, layer, prepack, stream,
+            )?)
         };
         Ok(Self {
             spec: *spec,

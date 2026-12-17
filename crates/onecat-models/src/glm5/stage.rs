@@ -19,7 +19,7 @@ use super::{
     Glm5Batch, Glm5KdaState, Glm5Layer, Glm5LayerScratch, Glm5LayerSpec, Glm5LayerState,
     Glm5MlaCache,
 };
-use crate::blocks::{GdnPoolConfig, HybridGdnPool};
+use crate::blocks::{GdnPoolConfig, HybridGdnPool, Nvfp4ExpertsPrepack};
 
 /// Sizes of the caches and scratch of a stage.
 #[derive(Debug, Clone, Copy)]
@@ -46,8 +46,10 @@ pub struct Glm5Stage {
 }
 
 impl Glm5Stage {
-    /// Binds `layers` (global indices) from `arena`; the first stage also holds the embedding.
+    /// Binds `layers` (global indices) from `arena`; the first stage also holds the embedding. The
+    /// routed experts are prepacked for the card of `sess` on the way (see `Glm5MoeLayer::resolve`).
     pub fn resolve(
+        sess: &Session,
         arena: &WeightArena,
         cfg: &ModelConfig,
         spec: &Glm5LayerSpec,
@@ -69,10 +71,14 @@ impl Glm5Stage {
         } else {
             None
         };
+        let stream = sess.compute_stream();
+        let mut prepack =
+            Nvfp4ExpertsPrepack::new(sess, spec.hc.hidden_size, cfg.moe_intermediate_size as i32)?;
         let layer = layers
             .clone()
-            .map(|index| Glm5Layer::resolve(arena, cfg, spec, index))
+            .map(|index| Glm5Layer::resolve(arena, cfg, spec, index, &mut prepack, stream))
             .collect::<Result<Vec<_>>>()?;
+        prepack.finish(stream)?;
         Ok(Self {
             kinds: cfg.layer_types[layers.clone()].to_vec(),
             layers,

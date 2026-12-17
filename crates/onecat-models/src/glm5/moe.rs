@@ -6,14 +6,15 @@ use anyhow::{Context, Result, bail};
 use onecat_ops::linear as ops_linear;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{
-    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatGemmFp16Desc, OnecatMoeRouterDesc, OnecatStream,
-    Session,
+    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatGemmFp16Desc, OnecatMoeRouterDesc,
+    OnecatQuantLayout, OnecatStream, Session,
 };
 use onecat_plan::ModelConfig;
 use onecat_weights::WeightArena;
 
 use super::{Glm5Exec, Glm5GatedMlp, Glm5MlpScratch, Glm5Workspace};
 use crate::blocks::moe_dispatch::{MoeExperts, MoeForwardArgs};
+use crate::blocks::{Nvfp4ExpertPtrs, Nvfp4ExpertsPrepack};
 
 /// `scoring_func` value of `OnecatMoeRouterDesc` for sigmoid scores.
 const SCORING_SIGMOID: i32 = 1;
@@ -77,8 +78,16 @@ impl Glm5MoeScratch {
 }
 
 impl Glm5MoeLayer {
-    /// Binds layer `layer` from `arena`; the tensors are those `pack_glm5_stage` writes.
-    pub fn resolve(arena: &WeightArena, spec: &Glm5MoeSpec, layer: usize) -> Result<Self> {
+    /// Binds layer `layer` from `arena`; the tensors are those `pack_glm5_stage` writes. The RAW
+    /// experts of the pack are rewritten in place into the layout of the card by `prepack`
+    /// (queued on `stream`); no RAW experts are left behind.
+    pub fn resolve(
+        arena: &WeightArena,
+        spec: &Glm5MoeSpec,
+        layer: usize,
+        prepack: &mut Nvfp4ExpertsPrepack,
+        stream: OnecatStream,
+    ) -> Result<Self> {
         let mlp = format!("layers.{layer}.mlp");
         let (router_meta, router_weight) = arena.get(&format!("{mlp}.gate.weight"))?;
         if router_meta.shape != [spec.num_experts as i64, spec.hidden_size as i64] {
@@ -92,11 +101,10 @@ impl Glm5MoeLayer {
             spec.shared_inter,
             spec.swiglu_limit,
         )?;
-        let experts = MoeExperts::resolve(arena, &format!("{mlp}.experts"))
+        let mut experts = MoeExperts::resolve(arena, &format!("{mlp}.experts"))
             .with_context(|| format!("layer {layer} routed experts"))?;
-        if !matches!(experts, MoeExperts::Nvfp4 { .. }) {
-            bail!("layer {layer}: routed experts are not NVFP4");
-        }
+        prepack_experts(&mut experts, prepack, stream)
+            .with_context(|| format!("layer {layer} routed experts"))?;
         Ok(Self {
             spec: *spec,
             router_weight: DevicePtr::from_raw(router_weight),
@@ -104,6 +112,14 @@ impl Glm5MoeLayer {
             shared,
             experts,
         })
+    }
+
+    /// Layout of the routed experts the forward reads.
+    pub fn expert_layout(&self) -> Option<OnecatQuantLayout> {
+        match self.experts {
+            MoeExperts::Nvfp4 { layout, .. } => Some(layout),
+            _ => None,
+        }
     }
 
     /// `out = shared(x) + scale * sum_k w_k * expert_k(x)` for `x`, `out` of `[num_tokens, hidden]` FP16.
@@ -193,4 +209,52 @@ impl Glm5MoeLayer {
             stream,
         )
     }
+}
+
+/// Brings NVFP4 `experts` into the layout of the card: RAW experts are prepacked, experts the
+/// loader already converted for the card stay. Anything else is an error, never a silent fallback
+/// to the slow RAW kernel.
+fn prepack_experts(
+    experts: &mut MoeExperts,
+    prepack: &mut Nvfp4ExpertsPrepack,
+    stream: OnecatStream,
+) -> Result<()> {
+    let MoeExperts::Nvfp4 {
+        w13_codes,
+        w13_scales,
+        w2_codes,
+        w2_scales,
+        ref mut layout,
+        ref mut vec4_interleaved,
+        num_experts,
+        hidden_size,
+        inter_size,
+        ..
+    } = *experts
+    else {
+        bail!("routed experts are {}, not NVFP4", experts.format_name());
+    };
+    let target = prepack.target();
+    if *layout == OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW {
+        prepack.prepack_layer(
+            &Nvfp4ExpertPtrs {
+                w13_codes,
+                w13_scales,
+                w2_codes,
+                w2_scales,
+            },
+            num_experts,
+            hidden_size,
+            inter_size,
+            stream,
+        )?;
+        *layout = target.layout;
+        *vec4_interleaved = target.vec4_interleaved;
+    } else if *layout != target.layout {
+        bail!(
+            "experts have layout {layout:?}, the card reads {:?}",
+            target.layout
+        );
+    }
+    Ok(())
 }

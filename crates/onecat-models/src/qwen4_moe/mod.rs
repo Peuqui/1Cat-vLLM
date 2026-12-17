@@ -555,7 +555,6 @@ impl Qwen4MoeRank {
         let _nvfp4_moe_layers = prepack_moe_nvfp4(
             sess,
             &mut layers,
-            &scratch.d_workspace,
             model_cfg,
             hidden_size,
             moe_inter_local,

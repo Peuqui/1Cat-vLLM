@@ -11,12 +11,13 @@ use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceMutPtr, DevicePtr, Session};
 use onecat_plan::ModelConfig;
+use onecat_weights::nvfp4_layout::nvfp4_prepack_layout;
 use onecat_weights::{LoadOptions, WeightArena};
 use rayon::prelude::*;
 
 use super::test_support::{
-    Fp8Linear, Gpu, activations, e4m3_to_f32, ensure_pack, f16_to_f32, f32s, mid_activation, u16s,
-    upload,
+    Fp8Linear, Gpu, activations, bind_prepacked, e4m3_to_f32, ensure_pack, f16_to_f32, f32s,
+    mid_activation, u16s, upload,
 };
 use super::{Glm5Exec, Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec, Glm5Workspace};
 
@@ -259,12 +260,22 @@ fn moe_layer_matches_the_cpu_reference() -> Result<()> {
         ..LoadOptions::default()
     };
     let arena = WeightArena::load_rank(&sess, None, &pack_dir, 0, 1, &load)?;
+    // The reference reads the RAW experts; `arena` is rewritten in place by `resolve`.
+    let reference_arena = WeightArena::load_rank(&sess, None, &pack_dir, 0, 1, &load)?;
     let gpu = Gpu {
         sess: &sess,
-        arena: &arena,
+        arena: &reference_arena,
     };
 
-    let layer = Glm5MoeLayer::resolve(&arena, &spec, LAYER)?;
+    let layer = bind_prepacked(&sess, &cfg, |prepack, stream| {
+        Glm5MoeLayer::resolve(&arena, &spec, LAYER, prepack, stream)
+    })?;
+    // The routed experts of GLM are not read by the RAW fallback kernel any more.
+    assert_eq!(
+        layer.expert_layout(),
+        Some(nvfp4_prepack_layout(&sess)?),
+        "experts are not in the layout of the card"
+    );
     let max_tokens = 24;
     let scratch = Glm5MoeScratch::new(&sess, &spec, max_tokens)?;
     let workspace = Glm5Workspace::new(&sess)?;

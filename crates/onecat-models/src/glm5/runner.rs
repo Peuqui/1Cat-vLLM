@@ -120,7 +120,7 @@ impl Glm5Runner {
         let stream = sess.compute_stream();
         let layers = stage_layers_of(&arena, model_cfg)?;
         let spec = Glm5LayerSpec::from_model_config(model_cfg);
-        let stage = Glm5Stage::resolve(&arena, model_cfg, &spec, layers.clone())?;
+        let stage = Glm5Stage::resolve(sess, &arena, model_cfg, &spec, layers.clone())?;
 
         let kda_pool =
             HybridGdnPool::alloc(sess, &stage.kda_pool_config(config.max_batch), stream)?;

@@ -18,7 +18,9 @@ use onecat_weights::{LoadOptions, WeightArena};
 use super::layer_tests::{HyperConn, STREAMS, expand, f16_round};
 use super::mla_tests::Reference as MlaReference;
 use super::moe_tests::{Nvfp4Experts, Reference as MoeReference, reference_block};
-use super::test_support::{Gpu, activations, ensure_pack, f16_to_f32, f16s, f32s, rel_rms, upload};
+use super::test_support::{
+    Gpu, activations, bind_prepacked, ensure_pack, f16_to_f32, f16s, f32s, rel_rms, upload,
+};
 use super::{
     Glm5Batch, Glm5HcScratch, Glm5Layer, Glm5LayerScratch, Glm5LayerSpec, Glm5LayerState,
     Glm5MlaCache,
@@ -64,12 +66,16 @@ fn mla_layer_with_mhc_and_moe_matches_the_cpu_reference() -> Result<()> {
         ..LoadOptions::default()
     };
     let arena = WeightArena::load_rank(&sess, None, &pack_dir, 0, 1, &load)?;
+    // The reference reads the RAW experts; `arena` is rewritten in place by `resolve`.
+    let reference_arena = WeightArena::load_rank(&sess, None, &pack_dir, 0, 1, &load)?;
     let gpu = Gpu {
         sess: &sess,
-        arena: &arena,
+        arena: &reference_arena,
     };
 
-    let layer = Glm5Layer::resolve(&arena, &cfg, &spec, LAYER)?;
+    let layer = bind_prepacked(&sess, &cfg, |prepack, stream| {
+        Glm5Layer::resolve(&arena, &cfg, &spec, LAYER, prepack, stream)
+    })?;
     let prefix = format!("layers.{LAYER}");
     let attention = MlaReference::load(&gpu, &spec.mla)?;
     let hc_attn = HyperConn::load(&gpu, &format!("{prefix}.hc_attn"))?;
