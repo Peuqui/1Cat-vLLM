@@ -7045,6 +7045,131 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatGemmFp16HeadBatchedDesc, n),
     ),
     (
+        "OnecatHadamard128Desc",
+        None,
+        size_of::<ffi::OnecatHadamard128Desc>(),
+    ),
+    (
+        "OnecatHadamard128Desc",
+        Some("input_fp16"),
+        offset_of!(ffi::OnecatHadamard128Desc, input_fp16),
+    ),
+    (
+        "OnecatHadamard128Desc",
+        Some("output_fp16"),
+        offset_of!(ffi::OnecatHadamard128Desc, output_fp16),
+    ),
+    (
+        "OnecatHadamard128Desc",
+        Some("num_rows"),
+        offset_of!(ffi::OnecatHadamard128Desc, num_rows),
+    ),
+    (
+        "OnecatHadamard128Desc",
+        Some("scale"),
+        offset_of!(ffi::OnecatHadamard128Desc, scale),
+    ),
+    (
+        "OnecatGlmKpoolDesc",
+        None,
+        size_of::<ffi::OnecatGlmKpoolDesc>(),
+    ),
+    (
+        "OnecatGlmKpoolDesc",
+        Some("k_fp16"),
+        offset_of!(ffi::OnecatGlmKpoolDesc, k_fp16),
+    ),
+    (
+        "OnecatGlmKpoolDesc",
+        Some("gate_fp16"),
+        offset_of!(ffi::OnecatGlmKpoolDesc, gate_fp16),
+    ),
+    (
+        "OnecatGlmKpoolDesc",
+        Some("ape_fp16"),
+        offset_of!(ffi::OnecatGlmKpoolDesc, ape_fp16),
+    ),
+    (
+        "OnecatGlmKpoolDesc",
+        Some("positions"),
+        offset_of!(ffi::OnecatGlmKpoolDesc, positions),
+    ),
+    (
+        "OnecatGlmKpoolDesc",
+        Some("token_to_seq"),
+        offset_of!(ffi::OnecatGlmKpoolDesc, token_to_seq),
+    ),
+    (
+        "OnecatGlmKpoolDesc",
+        Some("state_slots"),
+        offset_of!(ffi::OnecatGlmKpoolDesc, state_slots),
+    ),
+    (
+        "OnecatGlmKpoolDesc",
+        Some("ring_k_fp16"),
+        offset_of!(ffi::OnecatGlmKpoolDesc, ring_k_fp16),
+    ),
+    (
+        "OnecatGlmKpoolDesc",
+        Some("ring_gate_fp16"),
+        offset_of!(ffi::OnecatGlmKpoolDesc, ring_gate_fp16),
+    ),
+    (
+        "OnecatGlmKpoolDesc",
+        Some("pooled_fp16"),
+        offset_of!(ffi::OnecatGlmKpoolDesc, pooled_fp16),
+    ),
+    (
+        "OnecatGlmKpoolDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatGlmKpoolDesc, num_tokens),
+    ),
+    (
+        "OnecatGlmKpoolDesc",
+        Some("pool_size"),
+        offset_of!(ffi::OnecatGlmKpoolDesc, pool_size),
+    ),
+    (
+        "OnecatGlmKpoolDesc",
+        Some("ring_size"),
+        offset_of!(ffi::OnecatGlmKpoolDesc, ring_size),
+    ),
+    (
+        "OnecatGlmKpoolExpandDesc",
+        None,
+        size_of::<ffi::OnecatGlmKpoolExpandDesc>(),
+    ),
+    (
+        "OnecatGlmKpoolExpandDesc",
+        Some("pool_topk"),
+        offset_of!(ffi::OnecatGlmKpoolExpandDesc, pool_topk),
+    ),
+    (
+        "OnecatGlmKpoolExpandDesc",
+        Some("positions"),
+        offset_of!(ffi::OnecatGlmKpoolExpandDesc, positions),
+    ),
+    (
+        "OnecatGlmKpoolExpandDesc",
+        Some("out_topk"),
+        offset_of!(ffi::OnecatGlmKpoolExpandDesc, out_topk),
+    ),
+    (
+        "OnecatGlmKpoolExpandDesc",
+        Some("num_rows"),
+        offset_of!(ffi::OnecatGlmKpoolExpandDesc, num_rows),
+    ),
+    (
+        "OnecatGlmKpoolExpandDesc",
+        Some("topk_pools"),
+        offset_of!(ffi::OnecatGlmKpoolExpandDesc, topk_pools),
+    ),
+    (
+        "OnecatGlmKpoolExpandDesc",
+        Some("pool_size"),
+        offset_of!(ffi::OnecatGlmKpoolExpandDesc, pool_size),
+    ),
+    (
         "OnecatGdnVerify3In1Desc",
         None,
         size_of::<ffi::OnecatGdnVerify3In1Desc>(),

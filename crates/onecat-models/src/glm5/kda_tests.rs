@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Session};
+use onecat_ops::{DeviceMutPtr, DevicePtr, Session};
 use onecat_plan::ModelConfig;
 use onecat_weights::{LoadOptions, WeightArena};
 use rayon::prelude::*;
@@ -185,12 +185,6 @@ impl Reference {
     }
 }
 
-pub(super) fn upload_i32(sess: &Session, host: &[i32]) -> Result<DeviceBuffer> {
-    let buf = sess.alloc_buffer(host.len() * 4)?;
-    ops_mem::memcpy_h2d_slice_async(DeviceMutPtr::from_buf(&buf), host, sess.compute_stream())?;
-    Ok(buf)
-}
-
 #[test]
 fn kda_layer_matches_the_cpu_reference() -> Result<()> {
     let Some(checkpoint) = std::env::var_os("GLM_CHECKPOINT_DIR").map(PathBuf::from) else {
@@ -246,7 +240,7 @@ fn kda_layer_matches_the_cpu_reference() -> Result<()> {
     };
     let mut states = [SequenceState::new(&spec), SequenceState::new(&spec)];
     let mut consumed = [0usize; 2];
-    let slots = upload_i32(&sess, &SLOTS)?;
+    let slots = upload(&sess, &SLOTS)?;
 
     for (step, counts) in STEPS.iter().enumerate() {
         let mut host_x = Vec::new();
@@ -257,7 +251,7 @@ fn kda_layer_matches_the_cpu_reference() -> Result<()> {
         }
         let tokens = host_x.len() / hidden;
         let x_buf = upload(&sess, &host_x)?;
-        let offsets_buf = upload_i32(&sess, &offsets)?;
+        let offsets_buf = upload(&sess, &offsets)?;
         let out_buf = sess.alloc_buffer(tokens * hidden * 2)?;
         layer.forward(
             &Glm5Exec {

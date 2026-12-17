@@ -14,7 +14,7 @@ use onecat_ops::{DeviceMutPtr, DevicePtr, Session};
 use onecat_plan::ModelConfig;
 use onecat_weights::{LoadOptions, WeightArena};
 
-use super::kda_tests::{Reference as KdaReference, SequenceState, upload_i32};
+use super::kda_tests::{Reference as KdaReference, SequenceState};
 use super::test_support::{
     Fp8Linear, Gpu, activations, ensure_pack, f16_to_f32, f16s, f32s, mid_activation, upload,
 };
@@ -210,7 +210,7 @@ fn kda_layer_with_mhc_and_dense_mlp_matches_the_cpu_reference() -> Result<()> {
     let max_tokens = *STEPS.iter().max().unwrap_or(&1) as i32;
     let scratch = Glm5LayerScratch::new(&sess, &spec, max_tokens)?;
     let state = Glm5LayerState::Kda(Glm5KdaState::new(&sess, &spec.kda, 3, stream)?);
-    let slots = upload_i32(&sess, &[SLOT])?;
+    let slots = upload(&sess, &[SLOT])?;
     let total: usize = STEPS.iter().sum();
     let embeddings = activations(total, hidden);
     let hc_scratch = Glm5HcScratch::new(&sess, max_tokens)?;
@@ -228,7 +228,7 @@ fn kda_layer_with_mhc_and_dense_mlp_matches_the_cpu_reference() -> Result<()> {
             tokens as i32,
             stream,
         )?;
-        let offsets = upload_i32(&sess, &[0, tokens as i32])?;
+        let offsets = upload(&sess, &[0, tokens as i32])?;
         layer.forward(
             &sess,
             &scratch,

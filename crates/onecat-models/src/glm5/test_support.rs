@@ -7,7 +7,7 @@ use std::path::Path;
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Session};
-use onecat_weights::{Glm5PackOptions, WeightArena, pack_glm5_stage};
+use onecat_weights::{Glm5PackOptions, WeightArena, f32_to_f16, pack_glm5_stage};
 use rayon::prelude::*;
 
 pub(super) fn f16_to_f32(bits: u16) -> f32 {
@@ -165,8 +165,8 @@ pub(super) fn ensure_pack(
     Ok(())
 }
 
-pub(super) fn upload(sess: &Session, host: &[u16]) -> Result<DeviceBuffer> {
-    let buf = sess.alloc_buffer(host.len() * 2)?;
+pub(super) fn upload<T: Copy>(sess: &Session, host: &[T]) -> Result<DeviceBuffer> {
+    let buf = sess.alloc_buffer(std::mem::size_of_val(host))?;
     ops_mem::memcpy_h2d_slice_async(DeviceMutPtr::from_buf(&buf), host, sess.compute_stream())?;
     Ok(buf)
 }
@@ -181,4 +181,48 @@ pub(super) fn mid_activation(gate_up: &[f32], limit: f32) -> Vec<f32> {
     (0..inter)
         .map(|i| swiglu(gate_up[i], gate_up[inter + i], limit))
         .collect()
+}
+
+/// Deterministic pseudo-random numbers for test inputs.
+pub(super) struct Lcg(pub(super) u64);
+
+impl Lcg {
+    pub(super) fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0 >> 33
+    }
+
+    /// Uniform in `[-0.5, 0.5)`.
+    pub(super) fn unit(&mut self) -> f32 {
+        (self.next() % 1_000_000) as f32 / 1_000_000.0 - 0.5
+    }
+}
+
+pub(super) fn random_f16(rng: &mut Lcg, count: usize) -> Vec<u16> {
+    (0..count).map(|_| f32_to_f16(rng.unit())).collect()
+}
+
+pub(super) fn halves(bits: &[u16]) -> Vec<f32> {
+    bits.iter().map(|&b| f16_to_f32(b)).collect()
+}
+
+pub(super) fn rel_rms(got: &[f32], want: &[f32]) -> f32 {
+    let err: f32 = got.iter().zip(want).map(|(a, b)| (a - b) * (a - b)).sum();
+    let norm: f32 = want.iter().map(|b| b * b).sum();
+    (err / norm).sqrt()
+}
+
+/// Reads `len` elements of a device buffer back to the host.
+pub(super) fn download<T: Copy + Default>(
+    sess: &Session,
+    buf: &DeviceBuffer,
+    len: usize,
+) -> Result<Vec<T>> {
+    let mut host = vec![T::default(); len];
+    ops_mem::memcpy_d2h_slice_async(&mut host, DevicePtr::from_buf(buf), sess.compute_stream())?;
+    ops_mem::stream_sync(sess.compute_stream())?;
+    Ok(host)
 }

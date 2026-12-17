@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM 2.3.0 — L2 Capability-Family SM70 C ABI: sparse indexer helpers of
+// pooled-key models (Hadamard-128 rotation, pooled-key compression with a tail
+// ring, top-k expansion from pool ids to token positions).
+#ifndef ONECAT_OPS_ATTENTION_INDEXER_H
+#define ONECAT_OPS_ATTENTION_INDEXER_H
+
+#include "onecat/types.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// FP16 Walsh-Hadamard transform over rows of 128: out = fp16(H128(in) * scale),
+// H128 being the unnormalized Sylvester matrix.
+typedef struct OnecatHadamard128Desc {
+  const void* input_fp16;
+  void* output_fp16;
+  int32_t num_rows;
+  float scale;
+} OnecatHadamard128Desc;
+
+OnecatStatus onecat_hadamard128_fp16(const OnecatHadamard128Desc* desc,
+                                     OnecatStream stream);
+
+// GLM pooled indexer keys. For every token with (position + 1) % pool_size == 0
+// the pool of the last pool_size tokens is compressed into pooled_fp16 row
+// [token]: per dimension softmax over (gate + ape[slot]) weights the keys,
+// round to FP16, Hadamard-128 (1/sqrt(128)), round to FP16. Other rows stay
+// untouched. Earlier tokens of a pool that are not contiguous in the batch
+// come from the sequence's ring ([state_slots[seq], position % ring_size]),
+// afterwards the last ring_size tokens of each sequence in the batch are
+// stored there. Write the rows to the pool cache with
+// onecat_attn_paged_latent_write_fp16 (ratio = pool_size, dim 128).
+typedef struct OnecatGlmKpoolDesc {
+  const void* k_fp16;     // [num_tokens, 128]
+  const void* gate_fp16;  // [num_tokens, 128]
+  const void* ape_fp16;   // [pool_size, 128]
+  const int32_t* positions;
+  const int32_t* token_to_seq;
+  const int32_t* state_slots;  // ring slot per sequence
+  void* ring_k_fp16;           // [slots, ring_size, 128]
+  void* ring_gate_fp16;        // [slots, ring_size, 128]
+  void* pooled_fp16;           // [num_tokens, 128]
+  int32_t num_tokens;
+  int32_t pool_size;  // 2, 4 or 8
+  int32_t ring_size;  // multiple of pool_size, >= pool_size
+} OnecatGlmKpoolDesc;
+
+OnecatStatus onecat_glm_kpool_update_fp16(const OnecatGlmKpoolDesc* desc,
+                                          OnecatStream stream);
+
+// Expands top-k pool ids to token positions. out_topk row width is
+// (topk_pools + 1) * pool_size - 1: pool j contributes pool * pool_size + o in
+// slots [j * pool_size, (j + 1) * pool_size) (-1 for a -1 pool), the last
+// pool_size - 1 slots list the tokens after the last complete pool (-1 where
+// the position is not yet reached).
+typedef struct OnecatGlmKpoolExpandDesc {
+  const int32_t* pool_topk;  // [num_rows, topk_pools]
+  const int32_t* positions;
+  int32_t* out_topk;
+  int32_t num_rows;
+  int32_t topk_pools;
+  int32_t pool_size;
+} OnecatGlmKpoolExpandDesc;
+
+OnecatStatus onecat_glm_kpool_expand_topk(const OnecatGlmKpoolExpandDesc* desc,
+                                          OnecatStream stream);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif  // ONECAT_OPS_ATTENTION_INDEXER_H

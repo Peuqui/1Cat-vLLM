@@ -13,6 +13,7 @@
 #include "onecat/ops_gemm.h"
 #include "onecat/ops_norm_quant.h"
 #include "onecat/ops_attention.h"
+#include "onecat/ops_attention_indexer.h"
 #include "onecat/ops_attention_mla.h"
 #include "onecat/ops_moe.h"
 #include "onecat/ops_ssm.h"

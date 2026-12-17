@@ -1146,6 +1146,12 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatGemmFp16HeadBatchedDesc, out), ONECAT_ABI_FIELD(OnecatGemmFp16HeadBatchedDesc, m),
     ONECAT_ABI_FIELD(OnecatGemmFp16HeadBatchedDesc, heads), ONECAT_ABI_FIELD(OnecatGemmFp16HeadBatchedDesc, k),
     ONECAT_ABI_FIELD(OnecatGemmFp16HeadBatchedDesc, n),
+    ONECAT_ABI_SIZE(OnecatHadamard128Desc),
+    ONECAT_ABI_FIELD(OnecatHadamard128Desc, input_fp16), ONECAT_ABI_FIELD(OnecatHadamard128Desc, output_fp16), ONECAT_ABI_FIELD(OnecatHadamard128Desc, num_rows), ONECAT_ABI_FIELD(OnecatHadamard128Desc, scale),
+    ONECAT_ABI_SIZE(OnecatGlmKpoolDesc),
+    ONECAT_ABI_FIELD(OnecatGlmKpoolDesc, k_fp16), ONECAT_ABI_FIELD(OnecatGlmKpoolDesc, gate_fp16), ONECAT_ABI_FIELD(OnecatGlmKpoolDesc, ape_fp16), ONECAT_ABI_FIELD(OnecatGlmKpoolDesc, positions), ONECAT_ABI_FIELD(OnecatGlmKpoolDesc, token_to_seq), ONECAT_ABI_FIELD(OnecatGlmKpoolDesc, state_slots), ONECAT_ABI_FIELD(OnecatGlmKpoolDesc, ring_k_fp16), ONECAT_ABI_FIELD(OnecatGlmKpoolDesc, ring_gate_fp16), ONECAT_ABI_FIELD(OnecatGlmKpoolDesc, pooled_fp16), ONECAT_ABI_FIELD(OnecatGlmKpoolDesc, num_tokens), ONECAT_ABI_FIELD(OnecatGlmKpoolDesc, pool_size), ONECAT_ABI_FIELD(OnecatGlmKpoolDesc, ring_size),
+    ONECAT_ABI_SIZE(OnecatGlmKpoolExpandDesc),
+    ONECAT_ABI_FIELD(OnecatGlmKpoolExpandDesc, pool_topk), ONECAT_ABI_FIELD(OnecatGlmKpoolExpandDesc, positions), ONECAT_ABI_FIELD(OnecatGlmKpoolExpandDesc, out_topk), ONECAT_ABI_FIELD(OnecatGlmKpoolExpandDesc, num_rows), ONECAT_ABI_FIELD(OnecatGlmKpoolExpandDesc, topk_pools), ONECAT_ABI_FIELD(OnecatGlmKpoolExpandDesc, pool_size),
 };
 
 }  // namespace

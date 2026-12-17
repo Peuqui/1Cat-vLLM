@@ -3,11 +3,11 @@
 
 use anyhow::Result;
 use onecat_sys::ffi::{
-    OnecatC2PoolNormDesc, OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc,
-    OnecatMlaIndexInt8Desc, OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaPrepDesc,
-    OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc,
-    OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc, OnecatPagedLatentInt8WriteDesc,
-    OnecatPagedLatentWriteDesc, OnecatRopeTailDesc, OnecatStream,
+    OnecatC2PoolNormDesc, OnecatGlmKpoolDesc, OnecatGlmKpoolExpandDesc, OnecatHadamard128Desc,
+    OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc, OnecatMlaIndexInt8Desc,
+    OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaPrepDesc, OnecatMlaRingCommitDesc,
+    OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc, OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc,
+    OnecatPagedLatentInt8WriteDesc, OnecatPagedLatentWriteDesc, OnecatRopeTailDesc, OnecatStream,
 };
 use onecat_sys::{Comm, Session, check, ffi};
 
@@ -309,5 +309,23 @@ pub fn attn_mla_dcp_combine_invrope(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_attn_mla_dcp_combine_invrope(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn hadamard128_fp16(desc: &OnecatHadamard128Desc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_hadamard128_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn glm_kpool_update_fp16(desc: &OnecatGlmKpoolDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_glm_kpool_update_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn glm_kpool_expand_topk(desc: &OnecatGlmKpoolExpandDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_glm_kpool_expand_topk(desc, stream) })?;
     Ok(())
 }

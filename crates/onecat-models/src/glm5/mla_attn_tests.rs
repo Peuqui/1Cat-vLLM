@@ -9,15 +9,13 @@
 
 use anyhow::Result;
 use onecat_ops::linear::gemm_fp16_head_batched;
-use onecat_ops::mem as ops_mem;
 use onecat_ops::mla::attn_mla_latent_fp16;
 use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatGemmFp16HeadBatchedDesc, OnecatMlaAttnDesc,
     Session,
 };
-use onecat_weights::f32_to_f16;
 
-use super::test_support::f16_to_f32;
+use super::test_support::{Lcg, download, halves, random_f16, rel_rms, upload};
 
 const LATENT: usize = 512;
 const BLOCK_SIZE: usize = 16;
@@ -26,37 +24,6 @@ const TOPK: usize = 24;
 const SOFTMAX_SCALE: f32 = 1.0 / 16.0;
 /// Sequence lengths in the cache; sequence `s` owns physical blocks `s * MAX_BLOCKS ..`, shuffled.
 const SEQ_LEN: [usize; 2] = [57, 33];
-
-struct Lcg(u64);
-
-impl Lcg {
-    fn next(&mut self) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        self.0 >> 33
-    }
-
-    /// Uniform in `[-0.5, 0.5)`.
-    fn unit(&mut self) -> f32 {
-        (self.next() % 1_000_000) as f32 / 1_000_000.0 - 0.5
-    }
-}
-
-fn random_f16(rng: &mut Lcg, count: usize) -> Vec<u16> {
-    (0..count).map(|_| f32_to_f16(rng.unit())).collect()
-}
-
-fn halves(bits: &[u16]) -> Vec<f32> {
-    bits.iter().map(|&b| f16_to_f32(b)).collect()
-}
-
-fn upload<T: Copy>(sess: &Session, host: &[T]) -> Result<DeviceBuffer> {
-    let buf = sess.alloc_buffer(std::mem::size_of_val(host))?;
-    ops_mem::memcpy_h2d_slice_async(DeviceMutPtr::from_buf(&buf), host, sess.compute_stream())?;
-    Ok(buf)
-}
 
 /// One token of the batch: its sequence, its position and its top-k list.
 struct Token {
@@ -108,12 +75,6 @@ fn reference(q: &[f32], latent: &[Vec<f32>], tokens: &[Token], heads: usize) -> 
         }
     }
     out
-}
-
-fn rel_rms(got: &[f32], want: &[f32]) -> f32 {
-    let err: f32 = got.iter().zip(want).map(|(a, b)| (a - b) * (a - b)).sum();
-    let norm: f32 = want.iter().map(|b| b * b).sum();
-    (err / norm).sqrt()
 }
 
 struct Cache {
@@ -191,14 +152,7 @@ fn run_case(
         ..OnecatMlaAttnDesc::default()
     };
     attn_mla_latent_fp16(sess, &desc, sess.compute_stream())?;
-    let mut got_bits = vec![0u16; out_len];
-    ops_mem::memcpy_d2h_slice_async(
-        &mut got_bits,
-        DevicePtr::from_buf(&out),
-        sess.compute_stream(),
-    )?;
-    ops_mem::stream_sync(sess.compute_stream())?;
-    let got = halves(&got_bits);
+    let got = halves(&download::<u16>(sess, &out, out_len)?);
     Ok(rel_rms(
         &got,
         &reference(&q_f32, &cache.rows, tokens, heads),
@@ -306,13 +260,7 @@ fn head_batched_gemm_matches_the_cpu_reference() -> Result<()> {
                 n: n as i32,
             };
             gemm_fp16_head_batched(&sess, &desc, sess.compute_stream())?;
-            let mut got_bits = vec![0u16; out_len];
-            ops_mem::memcpy_d2h_slice_async(
-                &mut got_bits,
-                DevicePtr::from_buf(&out),
-                sess.compute_stream(),
-            )?;
-            ops_mem::stream_sync(sess.compute_stream())?;
+            let got_bits = download::<u16>(&sess, &out, out_len)?;
             let want = head_batched_reference(&halves(&x_host), &halves(&w_host), m, heads, k, n);
             let err = rel_rms(&halves(&got_bits), &want);
             println!(

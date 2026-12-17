@@ -19,8 +19,9 @@ use onecat_plan::ModelConfig;
 use onecat_weights::{LoadOptions, WeightArena, f32_to_f16};
 use rayon::prelude::*;
 
-use super::kda_tests::upload_i32;
-use super::test_support::{Fp8Linear, Gpu, activations, ensure_pack, f16_to_f32, f16s, upload};
+use super::test_support::{
+    Fp8Linear, Gpu, activations, ensure_pack, f16_to_f32, f16s, rel_rms, upload,
+};
 use super::{
     Glm5Exec, Glm5MlaBatch, Glm5MlaCache, Glm5MlaLayer, Glm5MlaScratch, Glm5MlaSpec, Glm5Workspace,
 };
@@ -157,12 +158,6 @@ fn topk_list(pos: usize) -> Vec<i32> {
     list
 }
 
-fn rel_rms(got: &[f32], want: &[f32]) -> f32 {
-    let err: f32 = got.iter().zip(want).map(|(a, b)| (a - b) * (a - b)).sum();
-    let norm: f32 = want.iter().map(|b| b * b).sum();
-    (err / norm).sqrt()
-}
-
 #[test]
 fn mla_layer_matches_the_cpu_reference() -> Result<()> {
     let Some(checkpoint) = std::env::var_os("GLM_CHECKPOINT_DIR").map(PathBuf::from) else {
@@ -206,7 +201,7 @@ fn mla_layer_matches_the_cpu_reference() -> Result<()> {
     let workspace = Glm5Workspace::new(&sess)?;
     let cache = Glm5MlaCache::new(&sess, &spec, BLOCK_SIZE, BLOCK_TABLE.len() as i32, stream)?;
     let hidden = spec.hidden_size as usize;
-    let block_table = upload_i32(&sess, &BLOCK_TABLE)?;
+    let block_table = upload(&sess, &BLOCK_TABLE)?;
 
     // (sequence, token counts per step); sequence B starts after A's rows.
     const STEPS: [[usize; 2]; 3] = [[20, 3], [1, 1], [3, 2]];
@@ -232,9 +227,9 @@ fn mla_layer_matches_the_cpu_reference() -> Result<()> {
         let x_buf = upload(&sess, &host_x)?;
         let batch = Glm5MlaBatch {
             block_table: DevicePtr::from_buf(&block_table),
-            token_to_seq: DevicePtr::from_buf(&upload_i32(&sess, &sequences)?),
-            positions: DevicePtr::from_buf(&upload_i32(&sess, &positions)?),
-            topk_indices: DevicePtr::from_buf(&upload_i32(&sess, &topk)?),
+            token_to_seq: DevicePtr::from_buf(&upload(&sess, &sequences)?),
+            positions: DevicePtr::from_buf(&upload(&sess, &positions)?),
+            topk_indices: DevicePtr::from_buf(&upload(&sess, &topk)?),
             num_tokens: tokens as i32,
             max_blocks_per_seq: MAX_BLOCKS,
             topk: TOPK as i32,

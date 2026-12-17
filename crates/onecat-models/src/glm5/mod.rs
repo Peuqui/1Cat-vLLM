@@ -8,6 +8,11 @@ use anyhow::Result;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, OnecatStream, Session};
 
 mod hc;
+mod indexer;
+#[cfg(test)]
+mod indexer_kernel_tests;
+#[cfg(test)]
+mod indexer_tests;
 mod kda;
 #[cfg(test)]
 mod kda_tests;
@@ -27,6 +32,9 @@ mod moe_tests;
 mod test_support;
 
 pub use hc::{Glm5HcScratch, Glm5HcSpec, Glm5HyperConn};
+pub use indexer::{
+    Glm5IndexerBatch, Glm5IndexerCache, Glm5IndexerLayer, Glm5IndexerScratch, Glm5IndexerSpec,
+};
 pub use kda::{Glm5KdaBatch, Glm5KdaLayer, Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState, reset_slot};
 pub use layer::{Glm5Layer, Glm5LayerScratch, Glm5LayerSpec, Glm5LayerState};
 pub use mla::{Glm5MlaBatch, Glm5MlaCache, Glm5MlaLayer, Glm5MlaScratch, Glm5MlaSpec};
