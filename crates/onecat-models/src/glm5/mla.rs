@@ -57,12 +57,6 @@ impl Glm5MlaSpec {
         }
     }
 
-    /// Bytes one cache block of `block_size` tokens takes in one MLA layer: the latent rows and the
-    /// indexer's pooled keys.
-    pub fn cache_bytes_per_block(&self, block_size: i32) -> usize {
-        self.latent_bytes_per_block(block_size) + self.indexer.pool_bytes_per_block(block_size)
-    }
-
     fn latent_bytes_per_block(&self, block_size: i32) -> usize {
         block_size as usize * self.latent as usize * 2
     }
@@ -76,8 +70,8 @@ impl Glm5MlaSpec {
 /// Paged latent cache of one MLA layer, `[num_blocks, block_size, latent]` FP16, with the
 /// indexer's pooled-key cache over the same blocks.
 pub struct Glm5MlaCache {
-    latent: DeviceBuffer,
-    indexer: Glm5IndexerCache,
+    pub(super) latent: DeviceBuffer,
+    pub(super) indexer: Glm5IndexerCache,
     pub block_size: i32,
     pub num_blocks: i32,
 }

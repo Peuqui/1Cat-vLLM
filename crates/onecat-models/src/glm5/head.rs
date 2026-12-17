@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — LM head of the last GLM-5.3-Flash pipeline stage: the four mHC streams are
-// averaged and normalised with the final norm, the rows that need logits are picked and projected
-// by the shared `UnifiedLmHead`.
+// of the rows that need logits are averaged and normalised with the final norm and projected by
+// the shared `UnifiedLmHead`. The rows are picked from the streams first, so a prefill chunk pays
+// the norm for one row per sequence instead of one per token.
 
 use std::ffi::c_void;
 
@@ -22,8 +23,6 @@ use crate::blocks::{LmHeadConfig, LmHeadWeight, UnifiedLmHead};
 /// Sizes and policies of the head.
 #[derive(Debug, Clone, Copy)]
 pub struct Glm5HeadCapacity {
-    /// Most tokens of one step.
-    pub max_tokens: usize,
     /// Most rows of one step that need logits (one per sequence).
     pub max_logit_rows: usize,
     pub lm_head_policy: LmHeadAccelPolicy,
@@ -33,10 +32,13 @@ pub struct Glm5HeadCapacity {
 pub struct Glm5Head {
     norm: DevicePtr,
     hc: Glm5HcSpec,
-    /// `[max_tokens, 4]` FP32, all 1/4: the `pre` weights of the stream average.
+    /// `[max_logit_rows, 4]` FP32, all 1/4: the `pre` weights of the stream average.
     quarter: DeviceBuffer,
-    /// `[max_tokens, hidden]` FP16 normalised average of the streams.
+    /// `[max_logit_rows, 4, hidden]` FP32: the streams of the rows a prefill step picked.
+    picked: DeviceBuffer,
+    /// `[max_logit_rows, hidden]` FP16 normalised average of the streams.
     normed: DeviceBuffer,
+    max_logit_rows: usize,
     pub lm_head: UnifiedLmHead,
 }
 
@@ -65,17 +67,19 @@ impl Glm5Head {
                 hc.hidden_size
             );
         }
-        let quarter = sess.alloc_buffer(capacity.max_tokens * STREAMS * 4)?;
+        let quarter = sess.alloc_buffer(capacity.max_logit_rows * STREAMS * 4)?;
         ops_mem::memcpy_h2d_slice_async(
             DeviceMutPtr::from_buf(&quarter),
-            &vec![1.0 / STREAMS as f32; capacity.max_tokens * STREAMS],
+            &vec![1.0 / STREAMS as f32; capacity.max_logit_rows * STREAMS],
             stream,
         )?;
         Ok(Self {
             norm: DevicePtr::from_raw(norm),
             hc: *hc,
             quarter,
-            normed: sess.alloc_buffer(capacity.max_tokens * hc.hidden_size as usize * 2)?,
+            picked: sess.alloc_buffer(capacity.max_logit_rows * hc.stream_row_bytes())?,
+            normed: sess.alloc_buffer(capacity.max_logit_rows * hc.hidden_size as usize * 2)?,
+            max_logit_rows: capacity.max_logit_rows,
             lm_head: UnifiedLmHead::new(
                 sess,
                 LmHeadConfig {
@@ -102,8 +106,8 @@ impl Glm5Head {
 
     /// Logits (FP16 `[rows, vocab]`, in `lm_head.d_logits`) and the greedy argmax of the rows
     /// `logit_token_indices` selects from the `num_tokens` streams `[T, 4, hidden]` FP32 at
-    /// `streams`. Without indices every token is a row (`num_seqs == num_tokens`). Returns null
-    /// when no row is wanted.
+    /// `streams`. Without indices every token is a row (`num_seqs == num_tokens`), which is the
+    /// decode step and the only shape a CUDA graph captures. Returns null when no row is wanted.
     #[allow(clippy::too_many_arguments)]
     pub fn run(
         &self,
@@ -118,31 +122,25 @@ impl Glm5Head {
         if logit_token_indices.is_some_and(<[i32]>::is_empty) {
             return Ok(std::ptr::null());
         }
+        let (rows, num_rows) =
+            self.pick_rows(streams, num_seqs, num_tokens, logit_token_indices, stream)?;
         // The collapse with every `pre` weight 1/4 is the stream average; its norm is the final one.
         ops_mhc::hc_collapse_norm_fp16(
             &OnecatHcCollapseExpandDesc {
-                hidden_fp32: streams.as_ptr().cast(),
+                hidden_fp32: rows.as_ptr().cast(),
                 pre_fp32: self.quarter.as_ptr().cast(),
                 norm_w_fp16: self.norm.as_ptr(),
                 out_fp16: self.normed.as_mut_ptr(),
-                num_tokens,
+                num_tokens: num_rows,
                 hidden_size: self.hc.hidden_size,
                 eps: self.hc.rms_eps,
                 ..Default::default()
             },
             stream,
         )?;
-        let (rows, num_rows) = self.lm_head.select_lm_input(
-            &self.normed,
-            num_seqs,
-            num_tokens,
-            logit_token_indices,
-            true,
-            stream,
-        )?;
         self.lm_head.project_and_local_argmax(
             sess,
-            rows,
+            DevicePtr::from_buf(&self.normed),
             num_rows,
             workspace.ptr(),
             Glm5Workspace::BYTES,
@@ -151,5 +149,43 @@ impl Glm5Head {
             stream,
         )?;
         Ok(self.lm_head.logits_ptr())
+    }
+
+    /// The streams of the rows that need logits and their number: all tokens when each is a row,
+    /// otherwise the rows `indices` names, copied next to each other.
+    fn pick_rows(
+        &self,
+        streams: DevicePtr,
+        num_seqs: i32,
+        num_tokens: i32,
+        indices: Option<&[i32]>,
+        stream: OnecatStream,
+    ) -> Result<(DevicePtr, i32)> {
+        let num_rows = indices.map_or(num_tokens, |rows| rows.len() as i32);
+        if num_rows != num_seqs {
+            bail!("{num_rows} logit rows for {num_seqs} sequences ({num_tokens} tokens)");
+        }
+        if num_rows as usize > self.max_logit_rows {
+            bail!(
+                "{num_rows} logit rows exceed the head's {} rows",
+                self.max_logit_rows
+            );
+        }
+        let Some(indices) = indices else {
+            return Ok((streams, num_rows));
+        };
+        let row_bytes = self.hc.stream_row_bytes();
+        for (dst_row, &token) in indices.iter().enumerate() {
+            if !(0..num_tokens).contains(&token) {
+                bail!("logit_token_indices[{dst_row}]={token} out of 0..{num_tokens}");
+            }
+            ops_mem::memcpy_d2d_async(
+                DeviceMutPtr::from_buf_offset(&self.picked, dst_row * row_bytes),
+                streams.byte_add(token as usize * row_bytes),
+                row_bytes,
+                stream,
+            )?;
+        }
+        Ok((DevicePtr::from_buf(&self.picked), num_rows))
     }
 }

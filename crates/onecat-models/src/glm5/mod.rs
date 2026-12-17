@@ -7,6 +7,8 @@
 use anyhow::Result;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, OnecatStream, Session};
 
+#[cfg(test)]
+mod budget_tests;
 mod hc;
 mod head;
 mod indexer;
@@ -32,6 +34,8 @@ mod moe;
 #[cfg(test)]
 mod moe_tests;
 mod runner;
+#[cfg(test)]
+mod runner_graph_tests;
 mod runner_model;
 mod runner_stage;
 #[cfg(test)]
