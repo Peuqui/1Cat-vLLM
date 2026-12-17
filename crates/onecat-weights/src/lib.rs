@@ -19,6 +19,7 @@ mod layer_range;
 pub mod loader;
 mod loader_io;
 pub mod lora;
+pub mod nvfp4_layout;
 pub mod onecw_writer;
 pub mod pack_dflash2;
 pub mod pack_dsv41;

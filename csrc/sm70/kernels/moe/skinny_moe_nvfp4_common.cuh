@@ -7,6 +7,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero getenv(). lmem == 0.
 #pragma once
 
+#include "../common/device_caps.hpp"
 #include "../common/sm70_weight_loaders.cuh"
 #include "skinny_moe_w2_ws.cuh"
 
@@ -374,6 +375,11 @@ __device__ __forceinline__ void nvfp4_w2_store_hmma(half (&s_y)[4][8][32],
         __floats2half2_rn(c[6] * ep_sc, c[7] * ep_sc);
   }
   __syncwarp();
+}
+
+// True when the device runs the native Turing (sm_75) kernels.
+inline bool nvfp4_use_turing_kernels(int dev_id) {
+  return kernel_arch(device_caps(dev_id)) == KernelArch::kSm75;
 }
 
 OnecatStatus launch_skinny_nvfp4_w13_ex(const OnecatMoeSkinnyNvfp4W13Desc* d,

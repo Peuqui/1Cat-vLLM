@@ -21,7 +21,8 @@ use tracing::info;
 use crate::format::{ONECW_FLAG_REPLICATED_OMITTED, OnecwHeader, OnecwManifest};
 use crate::loader_io::{
     advise_dontneed, advise_sequential, infer_wna16_group_sizes, pread_parallel,
-    repack_nvfp4_in_arena, repack_wna16_in_arena, should_evict_page_cache,
+    repack_nvfp4_experts_for_card, repack_nvfp4_in_arena, repack_wna16_in_arena,
+    should_evict_page_cache,
 };
 use crate::onecw_writer::OnecwFile;
 
@@ -309,6 +310,8 @@ impl WeightArena {
                 &mut tensors,
                 opts.strict_plan,
             )?;
+            repacked_tensors +=
+                repack_nvfp4_experts_for_card(sess, &arena, &manifest.tensors, &mut tensors)?;
         }
         let repack_s = t_repack.elapsed().as_secs_f64();
 

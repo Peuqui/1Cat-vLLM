@@ -91,6 +91,7 @@ pub enum OnecatQuantLayout {
     ONECAT_LAYOUT_AWQ_QPN = 7,
     ONECAT_LAYOUT_MARLIN = 8,
     ONECAT_LAYOUT_GGUF_NATIVE = 9,
+    ONECAT_LAYOUT_NVFP4_FRAG75 = 10,
 }
 
 #[repr(C)]
@@ -3428,6 +3429,8 @@ pub struct OnecatMoeNvfp4PrepackDesc {
     pub k_cols: i32,
     pub vec4_interleaved: bool,
     pub is_w13: bool,
+    pub layout: OnecatQuantLayout,
+    pub source_layout: OnecatQuantLayout,
 }
 
 impl Default for OnecatMoeNvfp4PrepackDesc {
@@ -3442,6 +3445,8 @@ impl Default for OnecatMoeNvfp4PrepackDesc {
             k_cols: 0,
             vec4_interleaved: false,
             is_w13: false,
+            layout: OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR,
+            source_layout: OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR,
         }
     }
 }
@@ -3465,6 +3470,7 @@ pub struct OnecatMoeSkinnyNvfp4W13Desc {
     pub top_k: i32,
     pub swiglu_limit: f32,
     pub vec4_interleaved: bool,
+    pub layout: OnecatQuantLayout,
 }
 
 impl Default for OnecatMoeSkinnyNvfp4W13Desc {
@@ -3486,6 +3492,7 @@ impl Default for OnecatMoeSkinnyNvfp4W13Desc {
             top_k: 0,
             swiglu_limit: 0.0,
             vec4_interleaved: false,
+            layout: OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR,
         }
     }
 }
@@ -3516,6 +3523,7 @@ pub struct OnecatMoeSkinnyNvfp4W2Desc {
     pub top_k: i32,
     pub num_experts: i32,
     pub vec4_packed: bool,
+    pub layout: OnecatQuantLayout,
 }
 
 impl Default for OnecatMoeSkinnyNvfp4W2Desc {
@@ -3544,6 +3552,7 @@ impl Default for OnecatMoeSkinnyNvfp4W2Desc {
             top_k: 0,
             num_experts: 0,
             vec4_packed: false,
+            layout: OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR,
         }
     }
 }

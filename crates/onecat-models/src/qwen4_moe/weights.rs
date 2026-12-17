@@ -283,10 +283,6 @@ pub(super) fn resolve_mlp_block(arena: &WeightArena, mlp_prefix: &str) -> Result
             },
             layout,
             vec4_interleaved: false,
-            qpn_w13_codes: None,
-            qpn_w13_scales: None,
-            qpn_w2_codes: None,
-            qpn_w2_scales: None,
             rw_packed: None,
             sw_packed: None,
         }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Messung (kein Korrektheitstest): MoE-Expertenpfad mit GLM-5.3-Flash-Formen auf
 // einer Karte. Vergleicht
-//   (a) onecat_moe_nvfp4_grouped_forward (QPN2, vec4 wie in Produktion und ohne),
+//   (a) onecat_moe_nvfp4_grouped_forward (Turing: FRAG75; Volta: QPN2 vec4 und ohne),
 //   (b) onecat_moe_skinny_fp8_prefill (auf Turing: sm75-Kern, m16n8k8),
 //   (c) cuBLAS FP16 Strided-Batched (W13- und W2-GEMM gleicher Rechenmenge,
 //       ohne Routing und SwiGLU: Obergrenze).
@@ -259,7 +259,26 @@ struct Routing {
 std::vector<int> g_tokens = {1, 4, 8, 256, 1024, 4096};
 constexpr size_t kWorkspaceBytes = 3ull << 30;
 
+struct Nvfp4Arm {
+  OnecatQuantLayout layout;
+  bool vec4;
+  const char* label;
+  const char* dump;
+};
+
+// The weight bytes are random, so every format is a valid input; the device
+// decides which formats its kernels read (FRAG75 on Turing, QPN2 on Volta).
 void bench_nvfp4(OnecatSession sess, OnecatStream stream, int warmup, int reps) {
+  OnecatDeviceInfo info{};
+  CHECK_OK(onecat_device_query(0, &info));
+  const std::vector<Nvfp4Arm> arms =
+      info.sm_major * 10 + info.sm_minor >= 75
+          ? std::vector<Nvfp4Arm>{{ONECAT_LAYOUT_NVFP4_FRAG75, false,
+                                   "nvfp4_grouped FRAG75", "nvfp4_frag75"}}
+          : std::vector<Nvfp4Arm>{{ONECAT_LAYOUT_NVFP4_QPN2, true,
+                                   "nvfp4_grouped QPN2 vec4", "nvfp4_vec4"},
+                                  {ONECAT_LAYOUT_NVFP4_QPN2, false,
+                                   "nvfp4_grouped QPN2", "nvfp4_qpn2"}};
   const size_t w13_codes = static_cast<size_t>(kExperts) * 2 * kInter * kHidden / 2;
   const size_t w13_scales = static_cast<size_t>(kExperts) * 2 * kInter * kHidden / 16;
   const size_t w2_codes = static_cast<size_t>(kExperts) * kHidden * kInter / 2;
@@ -282,7 +301,7 @@ void bench_nvfp4(OnecatSession sess, OnecatStream stream, int warmup, int reps) 
     fill_uniform<__half>(d_x.ptr, static_cast<size_t>(M) * kHidden, -1.0f, 1.0f);
     CHECK_CU(cudaDeviceSynchronize());
     Routing r(sess, stream, M);
-    for (int vec4 = 1; vec4 >= 0; --vec4) {
+    for (const Nvfp4Arm& arm : arms) {
       OnecatMoeNvfp4GroupedDesc gd{};
       gd.hidden_states = d_x.ptr;
       gd.w13_codes = d_w13.ptr;
@@ -304,13 +323,13 @@ void bench_nvfp4(OnecatSession sess, OnecatStream stream, int warmup, int reps) 
       gd.hidden_size = kHidden;
       gd.intermediate_size = kInter;
       gd.swiglu_limit = 0.0f;
-      gd.layout = ONECAT_LAYOUT_NVFP4_QPN2;
-      gd.vec4_interleaved = (vec4 != 0);
+      gd.layout = arm.layout;
+      gd.vec4_interleaved = arm.vec4;
       const Measure m = time_graph(sess, stream, 1, warmup, reps, [&] {
         CHECK_OK(onecat_moe_nvfp4_grouped_forward(sess, &gd, stream));
       });
-      record(vec4 ? "nvfp4_grouped QPN2 vec4" : "nvfp4_grouped QPN2", M, m);
-      dump_output(vec4 ? "nvfp4_vec4" : "nvfp4_qpn2", M, d_out.ptr);
+      record(arm.label, M, m);
+      dump_output(arm.dump, M, d_out.ptr);
     }
   }
 }

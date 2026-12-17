@@ -10,7 +10,8 @@ use anyhow::Result;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{
     DeviceMutPtr, DevicePtr, OnecatMoeRouterPlanDesc, OnecatMoeSkinnyNvfp4W2Desc,
-    OnecatMoeSkinnyNvfp4W13Desc, OnecatMoeSkinnyW2Desc, OnecatMoeSkinnyW13Desc, OnecatStream,
+    OnecatMoeSkinnyNvfp4W13Desc, OnecatMoeSkinnyW2Desc, OnecatMoeSkinnyW13Desc, OnecatQuantLayout,
+    OnecatStream,
 };
 
 /// Shared single-pass (`M = 1..=512`) Skinny MoE execution buffers and dimensions.
@@ -76,6 +77,8 @@ pub struct SkinnyMoeNvfp4Weights {
     pub w2_gscales: DevicePtr,
     pub w2_global_scale_host: f32,
     pub vec4_interleaved: bool,
+    /// Prepacked layout of the codes and scales (`QPN2` or `FRAG75`).
+    pub layout: OnecatQuantLayout,
 }
 
 #[inline]
@@ -203,6 +206,7 @@ pub fn run_skinny_nvfp4_single_pass(
             top_k: args.top_k,
             swiglu_limit: args.swiglu_limit,
             vec4_interleaved: w.vec4_interleaved,
+            layout: w.layout,
         },
         stream,
     )?;
@@ -235,6 +239,7 @@ pub fn run_skinny_nvfp4_single_pass(
             top_k: args.top_k,
             num_experts: args.num_experts,
             vec4_packed: w.vec4_interleaved,
+            layout: w.layout,
         },
         stream,
     )

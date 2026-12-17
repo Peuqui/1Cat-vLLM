@@ -11,6 +11,8 @@ use onecat_ops::{
 };
 use onecat_plan::ModelConfig;
 
+use onecat_weights::nvfp4_layout::{is_nvfp4_prepacked, nvfp4_prepack_layout};
+
 use crate::LinearWeight;
 
 use super::linear::{pack_m8_concat, pack_m8_single};
@@ -241,7 +243,8 @@ pub(super) fn prepack_moe_nvfp4(
     {
         return Ok(0);
     }
-    let use_vec4 = (moe_inter_local % 32) == 0;
+    let target_layout = nvfp4_prepack_layout(sess)?;
+    let use_vec4 = target_layout == OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2;
     let e = num_experts as usize;
     let h = hidden_size as usize;
     let inter = moe_inter_local as usize;
@@ -282,7 +285,6 @@ pub(super) fn prepack_moe_nvfp4(
                 w2_scales,
                 ref mut layout,
                 ref mut vec4_interleaved,
-                ref qpn_w13_codes,
                 ref mut rw_packed,
                 ref mut sw_packed,
                 ..
@@ -302,6 +304,8 @@ pub(super) fn prepack_moe_nvfp4(
                         k_cols: hidden_size,
                         vec4_interleaved: use_vec4,
                         is_w13: true,
+                        layout: target_layout,
+                        source_layout: OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW,
                     },
                     stream,
                 )?;
@@ -330,6 +334,8 @@ pub(super) fn prepack_moe_nvfp4(
                         k_cols: moe_inter_local,
                         vec4_interleaved: use_vec4,
                         is_w13: false,
+                        layout: target_layout,
+                        source_layout: OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW,
                     },
                     stream,
                 )?;
@@ -345,11 +351,11 @@ pub(super) fn prepack_moe_nvfp4(
                     w2_scale_bytes,
                     stream,
                 )?;
-                *layout = OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2;
+                *layout = target_layout;
                 *vec4_interleaved = use_vec4;
             }
 
-            if (*layout == OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2 || qpn_w13_codes.is_some())
+            if is_nvfp4_prepacked(*layout)
                 && hidden_size == 2048
                 && matches!(moe_inter_local, 128 | 256 | 512)
                 && num_experts == 256

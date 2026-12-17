@@ -1391,6 +1391,7 @@ dependencies = [
  "anyhow",
  "libc",
  "onecat-ops",
+ "onecat-plan",
  "serde",
  "serde_json",
  "tracing",

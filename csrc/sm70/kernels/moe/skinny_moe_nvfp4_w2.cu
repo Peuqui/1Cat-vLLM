@@ -11,6 +11,7 @@
 
 #include "../common/device_caps.hpp"
 #include "skinny_moe_nvfp4_common.cuh"
+#include "skinny_moe_nvfp4_skinny_sm75.h"
 
 extern "C" OnecatStatus onecat_p2p_ll_get_bufs(void* handle, void* out_bufs);
 
@@ -19,7 +20,14 @@ namespace {
 // Largest token count served by the single-pass skinny path (Path B) per
 // kernel architecture; larger batches take the tiled prefill path (Path C).
 constexpr int32_t kSkinnyMaxTokensSm70 = 512;
-constexpr int32_t kSkinnyMaxTokensSm75 = 384;  // measured crossover (GLM shapes, RTX 8000)
+// Turing (FRAG75): native skinny kernels (skinny_moe_nvfp4_skinny_sm75.cu) against
+// the native 64-row prefill kernels on an RTX 8000 (results/phase-d/crossover*):
+// GLM-5.3 shapes (H 4096, I 2048, E288, top-k 8) skinny 8.32 vs prefill 8.91 ms at
+// M = 384, 8.64 vs 9.01 ms at M = 416, 9.02 vs 9.06 ms at M = 432, 9.10 vs 9.06 ms
+// at M = 448; Qwen4-35B-A3B shapes (H 2048, I 512, E256, top-k 8) 1.126 vs 1.174 ms
+// at M = 384, 1.195 vs 1.192 ms at M = 416, 1.243 vs 1.194 ms at M = 432. Skinny
+// wins up to M = 416, prefill from M = 432.
+constexpr int32_t kSkinnyMaxTokensSm75 = 416;
 
 using onecat::sm70::ceil_div;
 using onecat::sm70::check_kernel_launch;
@@ -35,6 +43,7 @@ using onecat::sm70::nvfp4_moe_detail::nvfp4_dot16_raw_f32;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_load_expert_scale;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_load_gscale;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_load_u2_safe;
+using onecat::sm70::nvfp4_moe_detail::nvfp4_use_turing_kernels;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_shared_gate;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_w2_kloop;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_w2_store_hmma;
@@ -777,6 +786,18 @@ OnecatStatus skinny_nvfp4_w2_impl(const OnecatMoeSkinnyNvfp4W2Desc* d,
   const auto* sd = static_cast<const half*>(d->shared_down_w);
   const auto* sg = static_cast<const half*>(d->shared_gate_w);
   auto* out = static_cast<half*>(d->output);
+  const bool has_shared = (sa != nullptr && sd != nullptr);
+  // FRAG75 weights are read by the native Turing kernel (routed experts); the
+  // FP16 shared-expert blocks use the shared-block path of the Volta kernel.
+  const bool native_turing = nvfp4_use_turing_kernels(
+      dp ? bufs.device_id : onecat::detail::unwrap_stream_device(stream));
+  if ((d->layout == ONECAT_LAYOUT_NVFP4_FRAG75) != native_turing ||
+      (native_turing && d->workspace == nullptr)) {
+    onecat::detail::set_last_error(
+        "nvfp4_w2: Turing cards read FRAG75 only (and need a workspace), "
+        "Volta cards QPN2 / VEC4 only");
+    return ONECAT_ERR_INVALID_ARG;
+  }
 
   uint4* p1 = dp ? bufs.ar[bufs.rank ^ 1] : nullptr;
   uint4* p2 = dp ? bufs.ar[bufs.rank ^ 2] : nullptr;
@@ -785,7 +806,8 @@ OnecatStatus skinny_nvfp4_w2_impl(const OnecatMoeSkinnyNvfp4W2Desc* d,
 
   // Fast 1-kernel path for M <= 8 flagship (H=2048, I=128, K=8) & Flash-Next
   // (H=2560, I=160, K=10): 450 KiB static scratch, single kernel launch.
-  if (M <= 8 && (flagship_hcx || (flashnext_hcx && I == 160))) {
+  if (!native_turing && M <= 8 &&
+      (flagship_hcx || (flashnext_hcx && I == 160))) {
     const uint32_t* seq = dp ? bufs.seq : nullptr;
     if (flagship_hcx) {
       return launch_skinny_nvfp4_w2_fused_m8<2048, 128, 8>(
@@ -802,7 +824,6 @@ OnecatStatus skinny_nvfp4_w2_impl(const OnecatMoeSkinnyNvfp4W2Desc* d,
   // Workspace-backed ZERO-ATOMIC single-pass W2 + parallel multi-warp reduce
   // covering M = 1..512 and BOTH Qwen4 (H=2048, I=128) & Flash-Next (H=2560,
   // I=160) with optional DirectHcxPush for M <= 64 (H=2048/K=8 & H=2560/K=10).
-  const bool has_shared = (sa != nullptr && sd != nullptr);
   const int32_t total_tiles = H >> 5;
   const size_t tile_bytes =
       align256(static_cast<size_t>(S) * 32u * sizeof(half)) +
@@ -847,7 +868,19 @@ OnecatStatus skinny_nvfp4_w2_impl(const OnecatMoeSkinnyNvfp4W2Desc* d,
       const dim3 grid_w2(
           static_cast<unsigned>(sh_blocks + std::max(1, mg) * z_split),
           static_cast<unsigned>(ceil_div(cur_tiles, 4)), 1u);
-      if (d->vec4_packed) {
+      OnecatStatus st = ONECAT_OK;
+      if (native_turing) {
+        st = onecat::sm75::moe_nvfp4_skinny_w2(*d, per_expert_scale, ws_y, mg,
+                                               t0, cur_tiles, cs);
+        if (st == ONECAT_OK && has_shared) {
+          // Grid without routed blocks: only the shared-expert blocks run.
+          skinny_moe_nvfp4_w2_ws_kernel<false><<<dim3(sh_blocks, grid_w2.y), 128, 0, cs>>>(
+              qc, qs, d->w2_gscales, d->w2_global_scale_host, per_expert_scale,
+              inter, d->perm, d->gids, d->goff, hx, sa, sd, sg, ws_y, ws_sh, M,
+              H, I, mg, sh_blocks, t0, cur_tiles, strip_cols, z_split);
+          st = check_kernel_launch("skinny_moe_nvfp4_w2_ws_kernel(shared)");
+        }
+      } else if (d->vec4_packed) {
         skinny_moe_nvfp4_w2_ws_kernel<true><<<grid_w2, 128, 0, cs>>>(
             qc, qs, d->w2_gscales, d->w2_global_scale_host, per_expert_scale,
             inter, d->perm, d->gids, d->goff, hx, sa, sd, sg, ws_y, ws_sh, M, H,
@@ -858,7 +891,9 @@ OnecatStatus skinny_nvfp4_w2_impl(const OnecatMoeSkinnyNvfp4W2Desc* d,
             inter, d->perm, d->gids, d->goff, hx, sa, sd, sg, ws_y, ws_sh, M, H,
             I, mg, sh_blocks, t0, cur_tiles, strip_cols, z_split);
       }
-      OnecatStatus st = check_kernel_launch("skinny_moe_nvfp4_w2_ws_kernel");
+      if (!native_turing) {
+        st = check_kernel_launch("skinny_moe_nvfp4_w2_ws_kernel");
+      }
       if (st != ONECAT_OK) return st;
 
       st = launch_skinny_moe_w2_ws_reduce(
@@ -916,7 +951,8 @@ OnecatStatus onecat_moe_nvfp4_grouped_forward(
       !d->workspace || M < 0 || E <= 0 || tk <= 0 || tk > 32 || H <= 0 ||
       I <= 0 || (H % 16) != 0 || (I % 16) != 0 ||
       (d->layout != ONECAT_LAYOUT_NVFP4_RAW &&
-       d->layout != ONECAT_LAYOUT_NVFP4_QPN2) ||
+       d->layout != ONECAT_LAYOUT_NVFP4_QPN2 &&
+       d->layout != ONECAT_LAYOUT_NVFP4_FRAG75) ||
       (d->activation != ONECAT_MOE_ACT_SWIGLU &&
        d->activation != ONECAT_MOE_ACT_GEGLU)) {
     onecat::detail::set_last_error("nvfp4_grouped: invalid args");
@@ -927,6 +963,13 @@ OnecatStatus onecat_moe_nvfp4_grouped_forward(
   onecat::detail::ScopedDevice dg(dev_id);
   if (dg.err != cudaSuccess)
     return onecat::detail::check_cuda(dg.err, "nvfp4_grouped");
+  const bool frag75 = d->layout == ONECAT_LAYOUT_NVFP4_FRAG75;
+  if (d->layout != ONECAT_LAYOUT_NVFP4_RAW &&
+      frag75 != nvfp4_use_turing_kernels(dev_id)) {
+    onecat::detail::set_last_error(
+        "nvfp4_grouped: Turing cards read FRAG75 only, Volta cards QPN2 / VEC4 only");
+    return ONECAT_ERR_INVALID_ARG;
+  }
   const cudaStream_t cs = onecat::detail::unwrap_stream(stream);
   const int32_t S = M * tk;
   auto* ws = static_cast<uint8_t*>(d->workspace);
@@ -977,10 +1020,7 @@ OnecatStatus onecat_moe_nvfp4_grouped_forward(
   const size_t dec_fixed = cnt_b + perm_b + gids_b + goff_b + inter_b;
   const size_t min_w2_tile = align256(static_cast<size_t>(S) * 32u * 2u);
   const int32_t skinny_max_tokens =
-      onecat::sm70::kernel_arch(onecat::sm70::device_caps(dev_id)) ==
-              onecat::sm70::KernelArch::kSm75
-          ? kSkinnyMaxTokensSm75
-          : kSkinnyMaxTokensSm70;
+      frag75 ? kSkinnyMaxTokensSm75 : kSkinnyMaxTokensSm70;
   if (M <= skinny_max_tokens && d->workspace_bytes >= dec_fixed + min_w2_tile) {
     size_t off = 0;
     auto* counts = reinterpret_cast<int32_t*>(ws + off);
@@ -1018,6 +1058,7 @@ OnecatStatus onecat_moe_nvfp4_grouped_forward(
     w13.top_k = tk;
     w13.swiglu_limit = d->swiglu_limit;
     w13.vec4_interleaved = d->vec4_interleaved;
+    w13.layout = d->layout;
     st = launch_skinny_nvfp4_w13_ex(&w13, act_mode, stream);
     if (st != ONECAT_OK) return st;
 
@@ -1040,6 +1081,7 @@ OnecatStatus onecat_moe_nvfp4_grouped_forward(
     w2.top_k = tk;
     w2.num_experts = E;
     w2.vec4_packed = d->vec4_interleaved;
+    w2.layout = d->layout;
     st = skinny_nvfp4_w2_impl(&w2, d->per_expert_scale, stream);
     if (st != ONECAT_OK) return st;
 
