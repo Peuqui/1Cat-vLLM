@@ -76,8 +76,8 @@ impl Glm5MlaSpec {
 /// Paged latent cache of one MLA layer, `[num_blocks, block_size, latent]` FP16, with the
 /// indexer's pooled-key cache over the same blocks.
 pub struct Glm5MlaCache {
-    latent: DeviceBuffer,
-    indexer: Glm5IndexerCache,
+    pub(super) latent: DeviceBuffer,
+    pub(super) indexer: Glm5IndexerCache,
     pub block_size: i32,
     pub num_blocks: i32,
 }

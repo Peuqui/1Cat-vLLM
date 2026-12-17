@@ -31,25 +31,14 @@ pub(super) const MAX_BATCH: usize = 4;
 pub(super) const MAX_STEP_TOKENS: usize = 24;
 pub(super) const STREAMS: usize = 4;
 
-/// A config whose KV budget is exactly the four table blocks plus the padding block of the stage's
-/// MLA layers.
-pub(super) fn config(
-    cfg: &ModelConfig,
-    spec: &Glm5LayerSpec,
-    layers: std::ops::Range<usize>,
-) -> Glm5RunnerConfig {
-    let mla_layers = cfg.layer_types[layers]
-        .iter()
-        .filter(|kind| **kind == onecat_plan::LayerKind::MlaAttention)
-        .count();
+/// A config whose KV budget is exactly the four table blocks plus the padding block.
+pub(super) fn config() -> Glm5RunnerConfig {
     Glm5RunnerConfig {
         max_step_tokens: MAX_STEP_TOKENS,
         max_batch: MAX_BATCH,
         max_context: MAX_CONTEXT,
         block_size: BLOCK_SIZE,
-        kv_cache_bytes: (BLOCK_TABLE.len() + 1)
-            * mla_layers
-            * spec.mla.cache_bytes_per_block(BLOCK_SIZE as i32),
+        kv_blocks: BLOCK_TABLE.len() + 1,
         spec_tokens: 0,
         lm_head_policy: LmHeadAccelPolicy::Fp8LmHead,
         top1_policy: LmHeadTop1Policy::DeviceArgmax,
@@ -114,12 +103,10 @@ fn step_metadata_lands_on_the_device() -> Result<()> {
         return Ok(());
     };
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
-    let spec = Glm5LayerSpec::from_model_config(&cfg);
     let sess = session()?;
     let stream = sess.compute_stream();
     let arena = load_arena(&sess, &checkpoint, "43,2", 1)?;
-    let layers = 43..45;
-    let mut runner = Glm5Runner::new(&sess, arena, &cfg, &config(&cfg, &spec, layers))?;
+    let mut runner = Glm5Runner::new(&sess, arena, &cfg, &config())?;
     assert_eq!(runner.usable_kv_blocks(), BLOCK_TABLE.len());
     assert_eq!(runner.usable_gdn_slots(), MAX_BATCH);
 
@@ -272,7 +259,7 @@ fn first_stage_runner_matches_the_stage() -> Result<()> {
         &sess,
         load_arena(&sess, &checkpoint, "4,41", 0)?,
         &cfg,
-        &config(&cfg, &spec, layers.clone()),
+        &config(),
     )?;
     assert!(runner.is_first_stage() && !runner.is_last_stage());
     assert_eq!(runner.stage_layers(), layers);
@@ -362,7 +349,7 @@ fn last_stage_runner_matches_stage_and_head() -> Result<()> {
     let sess = session()?;
     let stream = sess.compute_stream();
     let layers = 43..45;
-    let runner_config = config(&cfg, &spec, layers.clone());
+    let runner_config = config();
 
     let reference_arena = load_arena(&sess, &checkpoint, "43,2", 1)?;
     let reference = Glm5Stage::resolve(&reference_arena, &cfg, &spec, layers.clone())?;
@@ -517,13 +504,12 @@ fn a_stage_without_the_head_refuses_logit_calls() -> Result<()> {
         return Ok(());
     };
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
-    let spec = Glm5LayerSpec::from_model_config(&cfg);
     let sess = session()?;
     let mut runner = Glm5Runner::new(
         &sess,
         load_arena(&sess, &checkpoint, "4,41", 0)?,
         &cfg,
-        &config(&cfg, &spec, 0..4),
+        &config(),
     )?;
     let stream = sess.compute_stream();
     assert!(runner.logits_ptr().is_null());
@@ -535,5 +521,38 @@ fn a_stage_without_the_head_refuses_logit_calls() -> Result<()> {
         .prepare_mtp_draft_capture(&sess, 1, stream)
         .unwrap_err();
     assert!(err.to_string().contains("not supported"), "{err}");
+    Ok(())
+}
+
+/// Layer 44 alone is a KDA layer: the stage has no MLA cache, so it allocates no KV block and does
+/// not limit the shared block count of the engine.
+#[test]
+fn a_stage_without_mla_allocates_no_kv_blocks() -> Result<()> {
+    let Some(checkpoint) = checkpoint() else {
+        return Ok(());
+    };
+    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let hidden = Glm5LayerSpec::from_model_config(&cfg).hc.hidden_size as usize;
+    let sess = session()?;
+    let stream = sess.compute_stream();
+    let mut runner = Glm5Runner::new(
+        &sess,
+        load_arena(&sess, &checkpoint, "44,1", 1)?,
+        &cfg,
+        &config(),
+    )?;
+    assert_eq!(runner.usable_kv_blocks(), usize::MAX);
+    assert!(runner.is_last_stage());
+
+    let streams: Vec<f32> = activations(STREAMS, hidden)
+        .into_iter()
+        .map(f16_to_f32)
+        .collect();
+    ops_mem::memcpy_h2d_slice_async(runner.handover_ingress().0, &streams, stream)?;
+    let step = single_sequence_step(&[0], 0, true);
+    runner.prepare_step(&sess, &step, stream)?;
+    let logits = runner.forward_prepared(&sess, None, step.forward_dims(), None, stream)?;
+    ops_mem::stream_sync(stream)?;
+    assert!(!logits.is_null());
     Ok(())
 }

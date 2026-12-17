@@ -47,7 +47,7 @@ pub(crate) fn validate_glm_geometry(model_cfg: &ModelConfig, block_size: usize) 
 
 /// KV bytes of one block of `block_size` tokens in one MLA layer: the FP16 latent rows plus the
 /// pooled indexer keys (one FP16 row of `index_head_dim` per `index_kpool` tokens).
-pub(crate) fn mla_kv_bytes_per_block(model_cfg: &ModelConfig, block_size: usize) -> u64 {
+pub fn mla_kv_bytes_per_block(model_cfg: &ModelConfig, block_size: usize) -> u64 {
     let latent = (block_size * model_cfg.mla_kv_lora_rank * 2) as u64;
     let pools = (block_size / model_cfg.index_kpool * model_cfg.index_head_dim * 2) as u64;
     latent + pools
@@ -61,13 +61,13 @@ fn indexer_ring_tokens(model_cfg: &ModelConfig, mtp_steps: usize) -> usize {
 }
 
 /// Per-sequence-slot bytes of one MLA layer: the key ring and the gate ring of the indexer.
-pub(crate) fn mla_slot_bytes(model_cfg: &ModelConfig, mtp_steps: usize) -> u64 {
+pub fn mla_slot_bytes(model_cfg: &ModelConfig, mtp_steps: usize) -> u64 {
     (2 * indexer_ring_tokens(model_cfg, mtp_steps) * model_cfg.index_head_dim * 2) as u64
 }
 
 /// Per-sequence-slot bytes of one KDA layer: short-convolution history (FP16) and the delta-rule
 /// matrices (FP32), `[heads, head_dim, head_dim]`.
-pub(crate) fn kda_slot_bytes(model_cfg: &ModelConfig) -> u64 {
+pub fn kda_slot_bytes(model_cfg: &ModelConfig) -> u64 {
     let heads = model_cfg.linear_num_value_heads as u64;
     let head_dim = model_cfg.linear_value_head_dim as u64;
     let conv = 3 * heads * head_dim * (model_cfg.linear_conv_kernel_dim as u64 - 1) * 2;

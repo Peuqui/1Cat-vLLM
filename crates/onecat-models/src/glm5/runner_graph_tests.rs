@@ -20,7 +20,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{DevicePtr, GraphCache, Session};
 use onecat_plan::ModelConfig;
 
-use super::runner_tests::{BLOCK_SIZE, MAX_BATCH, STREAMS, config, device_ints, empty_step};
+use super::runner_tests::{MAX_BATCH, STREAMS, config, device_ints, empty_step};
 use super::stage_tests::{checkpoint, load_arena, session, token_ids};
 use super::test_support::{activations, f16_to_f32};
 use super::{Glm5LayerSpec, Glm5Runner};
@@ -47,13 +47,6 @@ enum Stage {
 }
 
 impl Stage {
-    fn layers(self) -> std::ops::Range<usize> {
-        match self {
-            Self::First => 0..4,
-            Self::Last => 43..45,
-        }
-    }
-
     /// The weight pack of the stage: split and stage index.
     fn pack(self) -> (&'static str, usize) {
         match self {
@@ -140,15 +133,13 @@ fn run(stage_kind: Stage, mode: Mode, checkpoint: &std::path::Path) -> Result<Ve
     let sess: Session = session()?;
     let stream = sess.compute_stream();
     let blocks = PROMPTS.len() * BLOCKS_PER_SEQ;
-    // Both stages hold exactly one MLA layer (3 and 43).
-    let block_bytes = spec.mla.cache_bytes_per_block(BLOCK_SIZE as i32);
     let mut runner = Glm5Runner::new(
         &sess,
         load_arena(&sess, checkpoint, stage_kind.pack().0, stage_kind.pack().1)?,
         &cfg,
         &super::Glm5RunnerConfig {
-            kv_cache_bytes: (blocks + 1) * block_bytes,
-            ..config(&cfg, &spec, stage_kind.layers())
+            kv_blocks: blocks + 1,
+            ..config()
         },
     )?;
     let (ingress, ingress_bytes) = runner.handover_ingress();

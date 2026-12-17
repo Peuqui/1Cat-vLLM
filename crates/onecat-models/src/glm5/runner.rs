@@ -3,7 +3,8 @@
 // `PipelineStage` face (`runner_model.rs`, `runner_stage.rs`) of `Glm5Stage`. It owns the pools
 // the stage runs on and the staging of the step metadata:
 //
-// * the latent and pooled-key caches of the MLA layers, `kv_cache_bytes` worth of blocks;
+// * the latent and pooled-key caches of the MLA layers, `kv_blocks` blocks each (the planner's
+//   block count, the same for every stage);
 // * the recurrent state of the KDA layers, in the shared `HybridGdnPool`;
 // * the fixed device buffers of the step metadata (`StepDeviceStaging`);
 // * on the last stage the LM head (`Glm5Head` over `UnifiedLmHead`).
@@ -40,8 +41,9 @@ pub struct Glm5RunnerConfig {
     pub max_context: usize,
     /// Tokens per latent-cache block.
     pub block_size: usize,
-    /// Bytes the MLA caches of the stage may take.
-    pub kv_cache_bytes: usize,
+    /// Blocks of every MLA layer, the padding block included: the planner's `num_kv_blocks`, the
+    /// bottleneck stage's count, so no stage allocates more than the plan budgeted for it.
+    pub kv_blocks: usize,
     /// Speculative tokens a step may add to the indexer ring.
     pub spec_tokens: usize,
     pub lm_head_policy: LmHeadAccelPolicy,
@@ -69,7 +71,7 @@ impl Glm5RunnerConfig {
             max_batch,
             max_context: plan.max_context,
             block_size: plan.block_size,
-            kv_cache_bytes: plan.vram.kv_cache_bytes as usize,
+            kv_blocks: plan.vram.num_kv_blocks,
             spec_tokens: plan.mtp_steps,
             lm_head_policy: plan.accel.lm_head.policy,
             top1_policy: plan.accel.lm_head_top1.policy,
@@ -124,15 +126,14 @@ impl Glm5Runner {
 
         let kda_pool =
             HybridGdnPool::alloc(sess, &stage.kda_pool_config(config.max_batch), stream)?;
-        let total_kv_blocks = kv_blocks(&spec, &layers, model_cfg, config)?;
+        let total_kv_blocks = kv_blocks(&layers, model_cfg, config)?;
         let block_size = config.block_size as i32;
         let capacity = Glm5StageCapacity {
             max_tokens: config.max_step_tokens as i32,
             max_context: config.max_context as i32,
             block_size,
             num_blocks: total_kv_blocks as i32,
-            indexer_ring: (spec.mla.indexer.pool as usize + config.spec_tokens)
-                .next_multiple_of(spec.mla.indexer.pool as usize) as i32,
+            indexer_ring: spec.mla.indexer.ring_tokens(config.spec_tokens),
         };
         let scratch = Glm5StageScratch::new(sess, &stage, &capacity, stream)?;
         let state = Glm5StageState::new(sess, &stage, &capacity, &kda_pool, stream)?;
@@ -154,8 +155,10 @@ impl Glm5Runner {
             })
             .transpose()?;
 
-        let usable_kv_blocks = total_kv_blocks - 1;
-        let dummy_kv_block = usable_kv_blocks as i32;
+        // Without an MLA layer no block is ever read or written; the engine's minimum over the
+        // stages must not be limited by this one.
+        let usable_kv_blocks = total_kv_blocks.checked_sub(1).unwrap_or(usize::MAX);
+        let dummy_kv_block = total_kv_blocks.saturating_sub(1) as i32;
         let dummy_state_slot = kda_pool.dummy_slot;
         let step_io = StepDeviceStaging::alloc(
             sess,
@@ -236,22 +239,12 @@ fn stage_layers_of(arena: &WeightArena, cfg: &ModelConfig) -> Result<Range<usize
     Ok(first..last + 1)
 }
 
-/// Blocks (including the padding block) the MLA caches of `layers` get from `kv_cache_bytes`.
-fn kv_blocks(
-    spec: &Glm5LayerSpec,
-    layers: &Range<usize>,
-    cfg: &ModelConfig,
-    config: &Glm5RunnerConfig,
-) -> Result<usize> {
-    let mla_layers = cfg.layer_types[layers.clone()]
-        .iter()
-        .filter(|kind| **kind == LayerKind::MlaAttention)
-        .count();
-    if mla_layers == 0 {
-        bail!(
-            "stage {layers:?} has no MLA layer, its KV pool would be unbounded; GLM has MLA in every fourth layer, so the planner must not produce such a layer split"
-        );
+/// Blocks (including the padding block) every MLA layer of `layers` gets; none for a stage
+/// without MLA layer.
+fn kv_blocks(layers: &Range<usize>, cfg: &ModelConfig, config: &Glm5RunnerConfig) -> Result<usize> {
+    let has_mla = cfg.layer_types[layers.clone()].contains(&LayerKind::MlaAttention);
+    if !has_mla {
+        return Ok(0);
     }
-    let block_bytes = mla_layers * spec.mla.cache_bytes_per_block(config.block_size as i32);
-    VramBudget::require_blocks(config.kv_cache_bytes / block_bytes, MIN_KV_BLOCKS)
+    VramBudget::require_blocks(config.kv_blocks, MIN_KV_BLOCKS)
 }

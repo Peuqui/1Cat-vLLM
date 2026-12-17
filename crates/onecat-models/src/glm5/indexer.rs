@@ -56,6 +56,12 @@ impl Glm5IndexerSpec {
         }
     }
 
+    /// Tokens of an indexer ring: the unfinished pool before a step (at most `pool - 1` tokens)
+    /// plus the step's own decode tokens (`1 + spec_tokens`), rounded up to a pool multiple.
+    pub fn ring_tokens(&self, spec_tokens: usize) -> i32 {
+        (self.pool as usize + spec_tokens).next_multiple_of(self.pool as usize) as i32
+    }
+
     pub fn topk_pools(&self) -> i32 {
         self.topk / self.pool
     }
@@ -79,16 +85,16 @@ impl Glm5IndexerSpec {
 /// Pooled-key cache of one layer: the paged pool rows `[num_blocks, block_size / pool, head_dim]`
 /// and, per sequence slot, the ring of the latest keys and gates that the next pool needs.
 pub struct Glm5IndexerCache {
-    pools: DeviceBuffer,
-    ring_k: DeviceBuffer,
-    ring_gate: DeviceBuffer,
+    pub(super) pools: DeviceBuffer,
+    pub(super) ring_k: DeviceBuffer,
+    pub(super) ring_gate: DeviceBuffer,
     pub block_size: i32,
     pub ring_size: i32,
 }
 
 impl Glm5IndexerCache {
     /// `ring_size` is a multiple of `pool` that covers the pool plus the tokens a step may
-    /// speculate (4 + k tokens for k speculative tokens, rounded up to a pool multiple).
+    /// speculate (`ring_tokens`).
     pub fn new(
         sess: &Session,
         spec: &Glm5IndexerSpec,
