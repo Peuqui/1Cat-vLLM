@@ -71,13 +71,19 @@ __global__ __launch_bounds__(kHalfTiles * 128, 1) void nvfp4_pf_w13_all_n_kernel
     const int32_t* __restrict__ tile_start,
     const int32_t* __restrict__ tile_count,
     const int32_t* __restrict__ num_tiles, int K, float swiglu_limit) {
-  constexpr int BK = 32;
-  constexpr int kNTiles = kHalfTiles * 2;
+  [[maybe_unused]] constexpr int BK = 32;
+  [[maybe_unused]] constexpr int kNTiles = kHalfTiles * 2;
   constexpr int kInter = kHalfTiles * 32;
   constexpr int kVecsPerRow = kInter / 8;  // 20 (I=160) / 16 (I=128)
   static_assert(kHalfTiles == 4 || kHalfTiles == 5, "kHalfTiles must be 4 or 5");
   static_assert(32 * kVecsPerRow == kHalfTiles * 128, "exact 1:1 epilogue");
 
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 750)
+  // Volta-layout kernel: Turing cards only accept NVFP4_FRAG75 weights and run
+  // the native kernels of skinny_moe_nvfp4_prefill_sm75.cu, so the sm_75 cubin
+  // carries this kernel only as a trap (its 640-thread form would spill): a
+  // launch on Turing is a dispatch bug and must fail loudly, not leave the
+  // output unwritten.
   const int t_idx = static_cast<int>(blockIdx.x);
   if (t_idx >= __ldg(num_tiles)) return;
   const int e = __ldg(tile_exp + t_idx);
@@ -286,6 +292,9 @@ __global__ __launch_bounds__(kHalfTiles * 128, 1) void nvfp4_pf_w13_all_n_kernel
   if (rows_ep > 64) {
     flush_band(cg[2], cu[2], 2, false);
   }
+#else
+  __trap();
+#endif
 }
 
 template <typename Fn>

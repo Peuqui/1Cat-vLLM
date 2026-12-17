@@ -994,8 +994,20 @@ __global__ __launch_bounds__(256, 2) void lm_head_int4_qpn4_tiled_stage1_kernel(
 
 // Direct-register zero-K-barrier QPN4 INT4 GEMM -> FP16 [M, N] for M <= 16
 // (RG=1, Ntiles=1 -> BN32 SK8 ~119us @ M=5; RG=2, Ntiles=2 -> BN64 SK4 ~160us @ M=10).
+// Resident blocks per SM the register budget is sized for: 4 (64 registers)
+// everywhere, except the two-row-group instance on Turing, whose backend needs
+// a few more registers than that and spilled to an 8-byte stack frame.
+constexpr int qpn4_direct_min_blocks(int row_groups) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+  return row_groups == 2 ? 3 : 4;
+#else
+  (void)row_groups;
+  return 4;
+#endif
+}
+
 template <int RG, int Ntiles>
-__global__ __launch_bounds__(256, 4) void gemm_int4_qpn4_direct_kernel(
+__global__ __launch_bounds__(256, qpn4_direct_min_blocks(RG)) void gemm_int4_qpn4_direct_kernel(
     const uint8_t* __restrict__ codes, const half* __restrict__ group_scales,
     const half* __restrict__ input, half* __restrict__ out_fp16, int n, int m,
     int k, float alpha) {
