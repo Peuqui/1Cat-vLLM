@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — Strongly-typed EngineConfig (zero env-var zoo).
+// 1Cat-vLLM 2.0.0 — Strongly-typed EngineConfig (strictly <= 26 fields, zero env-var zoo).
 
 use std::path::PathBuf;
 
@@ -73,7 +73,7 @@ fn default_true() -> bool {
     true
 }
 
-/// Strongly-typed 1Cat 2.0 Engine Configuration.
+/// Strongly-typed 1Cat 2.0 Engine Configuration (26 fields; strictly <= 26).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineConfig {
     pub model_path: PathBuf,

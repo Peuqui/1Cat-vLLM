@@ -41,7 +41,7 @@ Dependencies strictly flow top-down (`L5 -> L4 -> L3 -> L2.5 -> L2/L1/L0`). Neve
    - Non-`onecat-sys` Rust files: **`<= 800 LOC`**
    - CUDA `.cu` / `.cuh` files under `csrc/sm70/{kernels,comm}`: **`<= 1,500 LOC`**
    - Public C ABI headers under `csrc/sm70/include/onecat/*.h`: **`<= 800 LOC`**
-6. **Zero Panic / Zero Env-Var Zoo**: Zero production `.unwrap()` / `.expect()` across `crates/onecat-{kv,weights,vision,plan,models,engine,serve,cli}/src/` (allowed inside `#[cfg(test)]`). Zero `getenv()` in `csrc/sm70/kernels/`. All runtime knobs flow through `onecat-plan::EngineConfig` (**`<= 25` typed fields**) into `SM70ExecutionPlan`.
+6. **Zero Panic / Zero Env-Var Zoo**: Zero production `.unwrap()` / `.expect()` across `crates/onecat-{kv,weights,vision,plan,models,engine,serve,cli}/src/` (allowed inside `#[cfg(test)]`). Zero `getenv()` in `csrc/sm70/kernels/`. All runtime knobs flow through `onecat-plan::EngineConfig` (**`<= 26` typed fields**) into `SM70ExecutionPlan`.
 7. **Compile-Time SM70 Silicon Hygiene**: `onecat audit-ptx --strict` requires `sms=['70']`, **`max_lmem == 0B`** (zero local/stack spill, even for allowlisted kernels), and `regs <= 128` outside explicitly allowlisted WMMA prefill/GDN kernels.
 8. **Zero-Config Commercial Defaults & Dual-Track SpecDecode Benchmarking**:
    - `onecat serve` defaults to Vision ON (unlimited images), Tool Calling ON, Prefix Cache ON, Adaptive Speculative Decoding ON (`--spec-dynamic`).

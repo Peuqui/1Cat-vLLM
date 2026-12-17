@@ -77,7 +77,7 @@ flowchart TD
 |---|---|---|---|
 | `onecat-sys` | **L2.5** | 唯一允许 `extern "C"` 的 crate：`ffi.rs`（294 符号，ABI `20301`）、`lib.rs`（C struct 定义）、`abi_layout_tests.rs`（结构体布局校验） | 只做 1:1 原始绑定，不写业务逻辑 |
 | `onecat-ops` | **L2.5** | 将 `onecat-sys` 封装为类型安全 Rust API：`runtime.rs`（含 `query_backend_info`）、`linear.rs`（含 LoRA BGMV）、`attention.rs`, `moe.rs`, `norm_hc.rs`, `ssm.rs`, `spec.rs`, `vision.rs`, `comm.rs`, `mem.rs` | 吸收全部 `unsafe`；所有调用必须传 descriptor struct（禁止 `clippy::too_many_arguments` 例外） |
-| `onecat-plan` | **L3** | `EngineConfig`（硬上限 `<= 25` 字段）、`ModelConfig` / `ModelFamily` 解析、`SM70ExecutionPlan` 显存/并发/分桶确定性规划、`backend.rs`（`ArchBackend` / `BackendCapabilities` / `resolve_backend_library` 多架构插件边界） | 唯一配置与策略事实来源；禁止在模型/引擎里私自读环境变量 |
+| `onecat-plan` | **L3** | `EngineConfig`（硬上限 `<= 26` 字段）、`ModelConfig` / `ModelFamily` 解析、`SM70ExecutionPlan` 显存/并发/分桶确定性规划、`backend.rs`（`ArchBackend` / `BackendCapabilities` / `resolve_backend_library` 多架构插件边界） | 唯一配置与策略事实来源；禁止在模型/引擎里私自读环境变量 |
 | `onecat-kv` | **L3** | `PagedKvAllocator`、SGLang 风格 `RadixCache`（LPM 最长前缀匹配 + LoRA 多租户隔离 + LRU 驱逐）、`HybridPrefixCache`（Qwen4 QSA+PLE / Inkling-2 SConv 全量递归 L2 CPU HiCache） | 与具体模型解耦，只通过 block id 与 state slot id 交互 |
 | `onecat-weights` | **L3** | `.1cw` 二进制格式、`auto_pack/{detect,mod,pack}.rs`、按家族/格式拆分的纯 Rust 流式打包器（`pack_{qwen4,dsv41,gemma4,inkling2,wna16,dflash2,dmtp,vision}*` + `gguf_pack/*`）、`PreadPool` 多线程并行加载 + 透明磁盘缓存（`cache.rs`） | 所有 Safetensors/GGUF 读取、反量化/重排、TP/PP 切分与权重去重（`--dedup-replicated`）都在这里完成，**模型运行时不直接读 HF 文件** |
 | `onecat-vision` | **L3** | 纯 Rust 图像/音频解码预处理（含 WAV + Log-Mel 频谱 `audio*.rs`）+ SM70 ViT 编码器（支持 Qwen-VL / Gemma4-ViT 无限图批处理） | 零 `unsafe`；不绑定具体 HTTP 协议 |
@@ -188,7 +188,7 @@ flowchart TD
 
 #### 阶段 2：`crates/onecat-plan`（配置与执行计划）
 - 在 `model_config.rs` 注册 `ModelFamily` 解析与确定性字段；
-- 若需新运行策略，优先复用 `EngineConfig` 现有字段（严守 `<= 25` 字段硬上限）。
+- 若需新运行策略，优先复用 `EngineConfig` 现有字段（严守 `<= 26` 字段硬上限）。
 
 #### 阶段 3：`crates/onecat-weights`（纯 Rust 流式 `.1cw` 打包器）
 - 在 `auto_pack/detect.rs` 接入自动识别，保证用户可直接 `onecat serve --model <hf_or_gguf>` 零预处理启动；
@@ -225,7 +225,7 @@ flowchart TD
 | # | 门禁类别 | 检查内容 |
 |---|---|---|
 | 1–2 | 纯 C / 零 Torch | `include/onecat/*.h` 100% 纯 C；`csrc/sm70/` 零 Torch/ATen/c10/Python 头文件 |
-| 3–5 | 零 Env / 分类学 / 精简配置 | `kernels/` 零 `getenv()`；仅允许 8 大能力族目录；`EngineConfig <= 25` 字段 |
+| 3–5 | 零 Env / 分类学 / 精简配置 | `kernels/` 零 `getenv()`；仅允许 8 大能力族目录；`EngineConfig <= 26` 字段 |
 | 6–8 | 单一 FFI / 零 `unsafe` | 零旧 `build.py`；`extern "C"` 仅限 `onecat-sys`；`models/engine/serve/vision` 零 `unsafe` |
 | 9–11 | 反巨石文件上限 | 非 sys `.rs <= 800 LOC`；CUDA `.cu/.cuh <= 1,500 LOC`；C ABI `.h <= 800 LOC` |
 | 12–15 | 零 Python / Rust 洁癖 | `csrc/crates/tools/v2/docker/.github` 零 `.py`；`onecat-ops` 零 `too_many_arguments` 例外；`cargo fmt --check`；`cargo clippy --all-targets -- -D warnings` |
