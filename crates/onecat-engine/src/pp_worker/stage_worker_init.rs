@@ -148,7 +148,6 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     world_size: usize,
     sess: &Session,
     tp_comm: Option<&Comm>,
-    pp_send_comm: Option<Comm>,
     config: &EngineConfig,
     dspark_dir: Option<&std::path::Path>,
     model_cfg: &ModelConfig,
@@ -185,7 +184,6 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     let transport = StageTransport::new(
         sess,
         &runner,
-        pp_send_comm,
         rank,
         world_size,
         config.pp_stage,

@@ -33,12 +33,11 @@ pub(super) struct StageTransport {
 
 impl StageTransport {
     /// Allocates the rank-0 rings (zeroed on the compute stream) sized from the runner's handover
-    /// buffers; every other rank gets empty rings.
-    #[allow(clippy::too_many_arguments)]
+    /// buffers; every other rank gets empty rings. The send communicator comes later, with
+    /// `attach_send_comm`.
     pub(super) fn new<R: PipelineStage>(
         sess: &Session,
         runner: &R,
-        send_comm: Option<Comm>,
         rank: usize,
         tp_size: usize,
         pp_stage: usize,
@@ -69,7 +68,7 @@ impl StageTransport {
         )?;
         let send_ring = alloc_ring(egress.1 > 0, runner.handover_send_nbytes(1), egress.1)?;
         Ok(Self {
-            send_comm,
+            send_comm: None,
             recv_ring,
             send_ring,
             ingress,
@@ -79,6 +78,13 @@ impl StageTransport {
             pp_stage,
             pp_size,
         })
+    }
+
+    /// Hands the transport the communicator to the next stage once the stage's init succeeded: a
+    /// failed init then never owns it, and destroying a link communicator blocks until the peer
+    /// stage destroys its end too, which would swallow the init error.
+    pub(super) fn attach_send_comm(&mut self, send_comm: Option<Comm>) {
+        self.send_comm = send_comm;
     }
 
     /// Rank-0 receive ring slots, the fixed graph-ingress buffer, the per-slot capacity in bytes and

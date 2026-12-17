@@ -596,6 +596,19 @@ impl PipelineStageVisitor for SpawnRank {
     }
 }
 
+fn new_stage_async_state(sess: &Session) -> Result<StageAsyncState> {
+    Ok(StageAsyncState {
+        ev_prep_done: Event::new(sess, false)?,
+        ev_verify_done: Event::new(sess, false)?,
+        ev_vtoks_ready: Event::new(sess, false)?,
+        ev_compute_done: [Event::new(sess, false)?, Event::new(sess, false)?],
+        ev_send_done: [Event::new(sess, false)?, Event::new(sess, false)?],
+        ring_tracker: PpRingSlotTracker::default(),
+        prep_pending: false,
+        radix_replica: StageRadixReplica::default(),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stage_rank_worker_main<R: PipelineStage>(
     rank: usize,
@@ -622,7 +635,6 @@ fn stage_rank_worker_main<R: PipelineStage>(
         world_size,
         &sess,
         tp_comm.as_ref(),
-        pp_send_comm,
         &config,
         dspark_dir.as_deref(),
         &model_cfg,
@@ -630,46 +642,28 @@ fn stage_rank_worker_main<R: PipelineStage>(
         &tp_barrier,
         &graph_abort,
         build_runner,
-    );
-    let (mut runner, graph_cache, mut sampler_bufs, transport, report) = match init_res {
-        Ok(ok) => ok,
-        Err(e) => {
-            // Logged here, where the rank dies: tearing down the half-built stage can block
-            // before the error reaches the caller.
-            error!(
-                pp_stage = config.pp_stage,
-                rank,
-                error = format!("{e:#}"),
-                "PP stage rank init failed"
-            );
-            if let Some(ref shared) = ib_recv_shared {
-                shared.abort(&e.to_string());
+    )
+    .and_then(|init| Ok((init, new_stage_async_state(&sess)?)));
+    let ((mut runner, graph_cache, mut sampler_bufs, mut transport, report), mut async_state) =
+        match init_res {
+            Ok(ok) => ok,
+            Err(e) => {
+                // Logged here, before anything of the stage is torn down: destroying a link
+                // communicator blocks until the peer stage destroys its end too.
+                error!(
+                    pp_stage = config.pp_stage,
+                    rank,
+                    error = format!("{e:#}"),
+                    "PP stage rank init failed"
+                );
+                if let Some(ref shared) = ib_recv_shared {
+                    shared.abort(&e.to_string());
+                }
+                let _ = init_tx.send(Err(e));
+                return;
             }
-            let _ = init_tx.send(Err(e));
-            return;
-        }
-    };
-    let mut async_state = match (|| -> Result<StageAsyncState> {
-        Ok(StageAsyncState {
-            ev_prep_done: Event::new(&sess, false)?,
-            ev_verify_done: Event::new(&sess, false)?,
-            ev_vtoks_ready: Event::new(&sess, false)?,
-            ev_compute_done: [Event::new(&sess, false)?, Event::new(&sess, false)?],
-            ev_send_done: [Event::new(&sess, false)?, Event::new(&sess, false)?],
-            ring_tracker: PpRingSlotTracker::default(),
-            prep_pending: false,
-            radix_replica: StageRadixReplica::default(),
-        })
-    })() {
-        Ok(st) => st,
-        Err(e) => {
-            if let Some(ref shared) = ib_recv_shared {
-                shared.abort(&e.to_string());
-            }
-            let _ = init_tx.send(Err(e));
-            return;
-        }
-    };
+        };
+    transport.attach_send_comm(pp_send_comm);
     if init_tx.send(Ok(report)).is_err() {
         return;
     }
