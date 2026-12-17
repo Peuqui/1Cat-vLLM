@@ -60,6 +60,19 @@ pub fn indexer_ring_tokens(model_cfg: &ModelConfig, mtp_steps: usize) -> usize {
     (model_cfg.index_kpool + mtp_steps).next_multiple_of(model_cfg.index_kpool)
 }
 
+/// Bytes the indexer may spend on pool scores in one pass. The scores are `rows x max_pools` FP32;
+/// unbounded they grow with `max_tokens x max_context` (1.95 GiB at 4096 tokens and 511k context),
+/// which the planner never saw. 256 MiB keeps a 4096-row chunk at 511k context in 8 passes of 512
+/// rows (each still saturates the GPU) while costing well under 1% of a 32 GiB card.
+pub const INDEXER_SCORES_BUDGET_BYTES: u64 = 256 << 20;
+
+/// Rows the indexer scores per pass, the one formula the planner and `Glm5IndexerScratch` size the
+/// score buffer with: as many as fit `budget_bytes`, at least one, at most `max_tokens`.
+pub fn indexer_score_rows(max_tokens: usize, max_pools: usize, budget_bytes: u64) -> usize {
+    let row_bytes = (max_pools * 4).max(1) as u64;
+    ((budget_bytes / row_bytes) as usize).clamp(1, max_tokens.max(1))
+}
+
 /// Per-sequence-slot bytes of one MLA layer: the key ring and the gate ring of the indexer.
 pub fn mla_slot_bytes(model_cfg: &ModelConfig, mtp_steps: usize) -> u64 {
     (2 * indexer_ring_tokens(model_cfg, mtp_steps) * model_cfg.index_head_dim * 2) as u64
@@ -162,10 +175,13 @@ pub(crate) fn glm_stage_budget(
         + prefix_snapshot_slots(config, slot_bytes);
     let state_bytes = slots * slot_bytes;
 
+    // The runner allocates one indexer score buffer per stage; its size is capped by the budget
+    // (the real size is smaller only for short contexts, which are unknown here).
     let kv_available = generic
         .usable_vram_bytes
         .saturating_sub(weights)
         .saturating_sub(generic.activation_workspace_bytes)
+        .saturating_sub(INDEXER_SCORES_BUDGET_BYTES)
         .saturating_sub(state_bytes);
     let kv_block_bytes = mla_layers * mla_kv_bytes_per_block(model_cfg, config.block_size);
     // A stage without MLA layers holds no KV and never limits the shared block count.

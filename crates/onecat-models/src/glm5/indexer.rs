@@ -22,7 +22,7 @@ use onecat_ops::{
     OnecatHadamard128Desc, OnecatMlaIndexPartialDesc, OnecatMlaTopkCausalDesc,
     OnecatPagedLatentWriteDesc, OnecatStream, OnecatVisionLayerNormDesc, Session,
 };
-use onecat_plan::ModelConfig;
+use onecat_plan::{INDEXER_SCORES_BUDGET_BYTES, ModelConfig, indexer_score_rows};
 use onecat_weights::WeightArena;
 
 use super::Glm5Exec;
@@ -136,31 +136,54 @@ pub struct Glm5IndexerBatch {
 pub struct Glm5IndexerScratch {
     max_tokens: i32,
     max_pools: i32,
+    /// Rows the score buffer holds, i.e. the rows `pick` scores per pass.
+    pub(super) score_rows: i32,
     q: DeviceBuffer,
-    q_rotated: DeviceBuffer,
+    pub(super) q_rotated: DeviceBuffer,
     k: DeviceBuffer,
     k_normed: DeviceBuffer,
     gate: DeviceBuffer,
-    weights: DeviceBuffer,
+    pub(super) weights: DeviceBuffer,
     pooled: DeviceBuffer,
     scores: DeviceBuffer,
     pool_topk: DeviceBuffer,
-    topk: DeviceBuffer,
+    pub(super) topk: DeviceBuffer,
 }
 
 impl Glm5IndexerScratch {
+    /// The score buffer takes `INDEXER_SCORES_BUDGET_BYTES`, the share the planner reserved.
     pub fn new(
         sess: &Session,
         spec: &Glm5IndexerSpec,
         max_tokens: i32,
         max_context: i32,
     ) -> Result<Self> {
+        Self::with_scores_budget(
+            sess,
+            spec,
+            max_tokens,
+            max_context,
+            INDEXER_SCORES_BUDGET_BYTES,
+        )
+    }
+
+    /// Like `new` with an explicit byte budget for the pool scores; `pick` scores that many rows
+    /// per pass.
+    pub fn with_scores_budget(
+        sess: &Session,
+        spec: &Glm5IndexerSpec,
+        max_tokens: i32,
+        max_context: i32,
+        scores_budget_bytes: u64,
+    ) -> Result<Self> {
         let t = max_tokens as usize;
         let (heads, dim) = (spec.num_heads as usize, spec.head_dim as usize);
         let max_pools = spec.pools_for(max_context);
+        let score_rows = indexer_score_rows(t, max_pools as usize, scores_budget_bytes);
         Ok(Self {
             max_tokens,
             max_pools,
+            score_rows: score_rows as i32,
             q: sess.alloc_buffer(t * heads * dim * 2)?,
             q_rotated: sess.alloc_buffer(t * heads * dim * 2)?,
             k: sess.alloc_buffer(t * dim * 2)?,
@@ -168,7 +191,7 @@ impl Glm5IndexerScratch {
             gate: sess.alloc_buffer(t * dim * 2)?,
             weights: sess.alloc_buffer(t * heads * 4)?,
             pooled: sess.alloc_buffer(t * dim * 2)?,
-            scores: sess.alloc_buffer(t * max_pools as usize * 4)?,
+            scores: sess.alloc_buffer(score_rows * max_pools as usize * 4)?,
             pool_topk: sess.alloc_buffer(t * spec.topk_pools() as usize * 4)?,
             topk: sess.alloc_buffer(t * spec.row_width() as usize * 4)?,
         })
@@ -243,7 +266,7 @@ impl Glm5IndexerLayer {
         }
         self.project(exec, scratch, x, q_a_normed, num_tokens)?;
         self.store_pools(exec.stream, scratch, cache, batch)?;
-        self.pick(exec, scratch, cache, batch)
+        pick_topk(exec, &self.spec, scratch, cache, batch)
     }
 
     fn gemm(&self, sess: &Session, stream: OnecatStream, desc: OnecatGemmFp16Desc) -> Result<()> {
@@ -385,29 +408,49 @@ impl Glm5IndexerLayer {
             stream,
         )
     }
+}
 
-    /// Scores every complete pool, keeps the best ones and expands them to token positions.
-    fn pick(
-        &self,
-        exec: &Glm5Exec,
-        scratch: &Glm5IndexerScratch,
-        cache: &Glm5IndexerCache,
-        batch: &Glm5IndexerBatch,
-    ) -> Result<()> {
-        let Glm5Exec { sess, stream, .. } = *exec;
-        let spec = &self.spec;
-        let page_size_comp = cache.block_size / spec.pool;
+/// Scores every complete pool, keeps the best ones and expands them to token positions.
+///
+/// The rows are independent, so they are scored in passes of `scratch.score_rows` through the
+/// one score buffer; only the expansion runs once over all rows. This bounds the buffer by the
+/// planner's budget instead of `max_tokens x max_context`.
+pub(super) fn pick_topk(
+    exec: &Glm5Exec,
+    spec: &Glm5IndexerSpec,
+    scratch: &Glm5IndexerScratch,
+    cache: &Glm5IndexerCache,
+    batch: &Glm5IndexerBatch,
+) -> Result<()> {
+    let Glm5Exec { sess, stream, .. } = *exec;
+    let page_size_comp = cache.block_size / spec.pool;
+    let q_row_bytes = (spec.num_heads * spec.head_dim) as usize * 2;
+    let weights_row_bytes = spec.num_heads as usize * 4;
+    let pool_topk_row_bytes = spec.topk_pools() as usize * 4;
+    let q_rotated = DevicePtr::from_buf(&scratch.q_rotated);
+    let weights = DevicePtr::from_buf(&scratch.weights);
+    let pool_topk = DevicePtr::from_buf(&scratch.pool_topk);
+    let mut first = 0;
+    while first < batch.num_tokens {
+        let rows = scratch.score_rows.min(batch.num_tokens - first);
+        let first_row = first as usize;
+        let row_ints = |ptr: DevicePtr| ptr.elem_add::<i32>(first_row).as_ptr().cast();
+        let token_to_seq = row_ints(batch.token_to_seq);
+        let positions = row_ints(batch.positions);
         ops_mla::attn_mla_index_score_partial(
             sess,
             &OnecatMlaIndexPartialDesc {
-                q_idx_fp16: scratch.q_rotated.as_ptr(),
+                q_idx_fp16: q_rotated.byte_add(first_row * q_row_bytes).as_ptr(),
                 k_idx_cache_fp16: cache.pools.as_ptr(),
-                q_weights_fp32: scratch.weights.as_ptr().cast(),
+                q_weights_fp32: weights
+                    .byte_add(first_row * weights_row_bytes)
+                    .as_ptr()
+                    .cast(),
                 block_table: batch.block_table.as_ptr().cast(),
-                token_to_seq: batch.token_to_seq.as_ptr().cast(),
-                positions: batch.positions.as_ptr().cast(),
+                token_to_seq,
+                positions,
                 out_scores: scratch.scores.as_mut_ptr(),
-                num_rows: batch.num_tokens,
+                num_rows: rows,
                 idx_heads: spec.num_heads,
                 page_size_comp,
                 max_blocks_per_seq: batch.max_blocks_per_seq,
@@ -419,9 +462,13 @@ impl Glm5IndexerLayer {
         ops_mla::attn_mla_index_topk_causal(
             &OnecatMlaTopkCausalDesc {
                 scores: scratch.scores.as_ptr(),
-                positions: batch.positions.as_ptr().cast(),
-                out_topk_i32: scratch.pool_topk.as_mut_ptr().cast(),
-                num_rows: batch.num_tokens,
+                positions,
+                out_topk_i32: pool_topk
+                    .byte_add(first_row * pool_topk_row_bytes)
+                    .as_ptr()
+                    .cast_mut()
+                    .cast(),
+                num_rows: rows,
                 ratio: spec.pool,
                 max_comp_len: scratch.max_pools,
                 max_pages_cap: batch.max_blocks_per_seq * page_size_comp,
@@ -429,16 +476,17 @@ impl Glm5IndexerLayer {
             },
             stream,
         )?;
-        ops_mla::glm_kpool_expand_topk(
-            &OnecatGlmKpoolExpandDesc {
-                pool_topk: scratch.pool_topk.as_ptr().cast(),
-                positions: batch.positions.as_ptr().cast(),
-                out_topk: scratch.topk.as_mut_ptr().cast(),
-                num_rows: batch.num_tokens,
-                topk_pools: spec.topk_pools(),
-                pool_size: spec.pool,
-            },
-            stream,
-        )
+        first += rows;
     }
+    ops_mla::glm_kpool_expand_topk(
+        &OnecatGlmKpoolExpandDesc {
+            pool_topk: scratch.pool_topk.as_ptr().cast(),
+            positions: batch.positions.as_ptr().cast(),
+            out_topk: scratch.topk.as_mut_ptr().cast(),
+            num_rows: batch.num_tokens,
+            topk_pools: spec.topk_pools(),
+            pool_size: spec.pool,
+        },
+        stream,
+    )
 }

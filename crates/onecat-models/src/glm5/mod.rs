@@ -13,6 +13,8 @@ mod hc;
 mod head;
 mod indexer;
 #[cfg(test)]
+mod indexer_chunk_tests;
+#[cfg(test)]
 mod indexer_kernel_tests;
 #[cfg(test)]
 mod indexer_tests;

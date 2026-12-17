@@ -175,7 +175,7 @@ fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
     // The split maximises the smallest block count; the 48 GiB cards take the most layers.
     assert_eq!(pp.layer_counts(), vec![9, 7, 7, 11, 11]);
     assert_eq!(pp.bottleneck_stage, 4);
-    assert_eq!(pp.num_kv_blocks(), 12_172);
+    assert_eq!(pp.num_kv_blocks(), 7_031);
     assert_eq!(plan.vram.num_kv_blocks, pp.num_kv_blocks());
     assert_eq!(pp.stages[4].num_kv_blocks, Some(pp.num_kv_blocks()));
     // The stage cards follow the device list order.
@@ -185,7 +185,7 @@ fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
     assert!(
         pp.stages
             .iter()
-            .all(|s| s.num_kv_blocks.is_some_and(|b| b >= 12_172))
+            .all(|s| s.num_kv_blocks.is_some_and(|b| b >= 7_031))
     );
     assert!(plan.to_string().contains("s4=GPU2 layers 34..45"));
     assert!(plan.to_string().contains("<- bottleneck"));
@@ -216,6 +216,55 @@ fn glm_stage_without_mla_layer_never_limits_the_block_pool() {
     // Layers 0..3 are KDA only.
     assert_eq!(budget.kv_block_bytes, 0);
     assert_eq!(budget.num_kv_blocks, usize::MAX);
+}
+
+#[test]
+fn glm_stage_budget_reserves_the_indexer_score_buffer() {
+    let cfg = glm_config().unwrap();
+    let config = EngineConfig {
+        max_concurrency: 4,
+        ..pp_config(&[v100(0), v100(1)])
+    };
+    let budget = glm_budget::glm_stage_budget(
+        &config,
+        &cfg,
+        (crate::accel::SpecAccelPolicy::None, 0),
+        1,
+        4096,
+        StageShare {
+            first_layer: 3,
+            num_layers: 4,
+            is_first: false,
+            is_last: false,
+        },
+        32768 * MIB,
+        32495 * MIB,
+    );
+    assert!(budget.kv_block_bytes > 0);
+    // KV blocks are a few MiB at most, so what the stage leaves unspent is the block remainder;
+    // without the reservation it would be that remainder only, not the score buffer's budget.
+    let spent = budget.estimated_weights_bytes
+        + budget.activation_workspace_bytes
+        + budget.gdn_state_bytes
+        + budget.kv_cache_bytes;
+    let unspent = budget.usable_vram_bytes - spent;
+    assert!(
+        unspent >= glm_budget::INDEXER_SCORES_BUDGET_BYTES,
+        "unspent {unspent} B leaves no room for the indexer score buffer"
+    );
+    assert!(unspent < glm_budget::INDEXER_SCORES_BUDGET_BYTES + budget.kv_block_bytes);
+}
+
+#[test]
+fn indexer_score_rows_follow_the_budget() {
+    let budget = glm_budget::INDEXER_SCORES_BUDGET_BYTES;
+    // 511088 / 4 pools of 4 B per row: 525 rows of 4096 fit 256 MiB.
+    let rows = glm_budget::indexer_score_rows(4096, 511088 / 4, budget);
+    assert_eq!(rows, 525);
+    assert!(rows as u64 * (511088 / 4) as u64 * 4 <= budget);
+    // Short contexts score all rows at once; a row wider than the budget still gets one.
+    assert_eq!(glm_budget::indexer_score_rows(4096, 2048, budget), 4096);
+    assert_eq!(glm_budget::indexer_score_rows(4096, 1 << 30, budget), 1);
 }
 
 #[test]
