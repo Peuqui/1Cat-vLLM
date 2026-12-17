@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Session and communicator of half B of the prefill micro-batch overlap, one pair per rank.
+// Sessions per device and the session/communicator pair of half B of the prefill micro-batch overlap.
 
 use std::thread;
 
@@ -19,7 +19,25 @@ pub(super) fn create_prefill_partners(
     if devices.len() < 2 || min_tokens == 0 || !family_uses_partner {
         return Ok(devices.iter().map(|_| None).collect());
     }
-    let sessions: Vec<Session> = thread::scope(|s| {
+    let sessions = create_sessions(devices)?;
+    let comms = Comm::create_local_p2p(&sessions)?;
+    Ok(sessions
+        .into_iter()
+        .zip(comms)
+        .map(|(sess, comm)| Some(PrefillPartner::new(sess, Some(comm))))
+        .collect())
+}
+
+/// One session per device; created in parallel when there are several, because the context setup of
+/// each device is slow and independent.
+pub(super) fn create_sessions(devices: &[i32]) -> Result<Vec<Session>> {
+    if devices.len() < 2 {
+        return devices
+            .iter()
+            .map(|&dev_id| Ok(Session::new(dev_id)?))
+            .collect();
+    }
+    thread::scope(|s| {
         let handles: Vec<_> = devices
             .iter()
             .copied()
@@ -28,16 +46,9 @@ pub(super) fn create_prefill_partners(
         handles
             .into_iter()
             .map(|h| {
-                h.join().unwrap_or_else(|_| {
-                    Err(anyhow::anyhow!("partner Session::new thread panicked"))
-                })
+                h.join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("Session::new thread panicked")))
             })
-            .collect::<Result<Vec<Session>>>()
-    })?;
-    let comms = Comm::create_local_p2p(&sessions)?;
-    Ok(sessions
-        .into_iter()
-        .zip(comms)
-        .map(|(sess, comm)| Some(PrefillPartner::new(sess, Some(comm))))
-        .collect())
+            .collect()
+    })
 }

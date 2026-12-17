@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use onecat_kv::{PagedKvPool, SparseCheckpointPolicy};
 use onecat_models::PoolingStrategy;
-use onecat_ops::{Comm, Session, SmPartition, probe_all_devices, verify_abi_version};
+use onecat_ops::{Comm, SmPartition, probe_all_devices, verify_abi_version};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy};
 use tokenizers::Tokenizer;
 use tokio::sync::mpsc as tokio_mpsc;
@@ -41,7 +41,7 @@ use crate::scheduler::ContinuousScheduler;
 use crate::scheduler::hybrid_checkpoint::DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS;
 
 use self::pp_loop::pp_coordinator_loop;
-use self::prefill_partner::create_prefill_partners;
+use self::prefill_partner::{create_prefill_partners, create_sessions};
 use self::rank_worker::rank_worker_main;
 use self::single_node::coordinator_loop;
 pub use self::telemetry::{
@@ -250,29 +250,7 @@ impl OnecatEngine {
         let devices = plan.devices.clone();
         let world_size = devices.len();
         onecat_weights::WeightArena::validate_pack(&config.pack_dir, world_size, 1, 0)?;
-        let mut sessions: Vec<Session> = if world_size > 1 {
-            let results: Vec<Result<Session>> = thread::scope(|s| {
-                let handles: Vec<_> = devices
-                    .iter()
-                    .copied()
-                    .map(|dev_id| s.spawn(move || Ok(Session::new(dev_id)?)))
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join().unwrap_or_else(|_| {
-                            Err(anyhow::anyhow!("Session::new thread panicked"))
-                        })
-                    })
-                    .collect()
-            });
-            results.into_iter().collect::<Result<Vec<_>>>()?
-        } else {
-            devices
-                .iter()
-                .map(|&dev_id| Ok(Session::new(dev_id)?))
-                .collect::<Result<Vec<_>>>()?
-        };
+        let mut sessions = create_sessions(&devices)?;
 
         let mut comms: Vec<Option<Comm>> = if world_size > 1 {
             Comm::create_local_p2p(&sessions)?
