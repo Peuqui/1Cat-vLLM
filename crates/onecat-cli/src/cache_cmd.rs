@@ -104,13 +104,14 @@ pub(crate) fn resolve_model_and_pack(
     tp: usize,
     pp: usize,
     pp_stage: usize,
+    layer_split: Option<String>,
     overlays: PackOverlayArgs,
 ) -> Result<(PathBuf, PathBuf, Option<String>)> {
     let opts = HfPackOptions {
         tp_size: tp,
         pp_size: pp,
         pp_stage,
-        layer_split: None,
+        layer_split,
         dflash2_dir: overlays.dflash2_dir,
         dspark_dir: overlays.dspark_dir,
         embed_from: overlays.embed_from,

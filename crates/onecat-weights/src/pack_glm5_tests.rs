@@ -210,3 +210,29 @@ fn last_stage_packs_norm_and_lm_head() {
     assert_eq!(shape_of(&file, "lm_head.weight"), [154880, 4096]);
     assert_eq!(shape_of(&file, "lm_head.weight_scale_inv"), [154880, 128]);
 }
+
+/// The `pack` entry point (CLI and auto-pack) reaches the GLM packer and hands it the split.
+#[test]
+fn the_pack_entry_point_routes_glm_with_the_given_split() {
+    let Some(model) = checkpoint() else { return };
+    let out = std::env::temp_dir().join(format!("glm5-pack-test-{}-entry", std::process::id()));
+    let _guard = PackDir(out.clone());
+    let opts = crate::auto_pack::HfPackOptions {
+        tp_size: 1,
+        pp_size: 2,
+        pp_stage: 1,
+        layer_split: Some("44,1".to_string()),
+        ..crate::auto_pack::HfPackOptions::default()
+    };
+    crate::auto_pack::pack_hf_safetensors_with_options(&model, &out, &opts).unwrap();
+    let file = OnecwFile::open(&out.join("rank0.1cw")).unwrap();
+    let names = file.tensor_names();
+    let layers = crate::layer_range::layer_range_of(names.iter().copied()).unwrap();
+    assert_eq!(layers, 44..45);
+
+    let tp4 = crate::auto_pack::HfPackOptions { tp_size: 4, ..opts };
+    let err = crate::auto_pack::pack_hf_safetensors_with_options(&model, &out, &tp4)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("--tp 1"), "{err}");
+}

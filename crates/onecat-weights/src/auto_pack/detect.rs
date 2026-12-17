@@ -12,6 +12,7 @@ use crate::pack_dsv41::{
     DsparkPackOptions, Dsv41PackOptions, pack_deepseek_v41_dspark, pack_deepseek_v41_stage,
 };
 use crate::pack_gemma4::{Gemma4PackOptions, pack_gemma4_to_onecw};
+use crate::pack_glm5::{Glm5PackOptions, pack_glm5_stage};
 use crate::pack_inkling2::{Inkling2PackOptions, pack_inkling2_to_onecw};
 use crate::pack_qwen4::{Qwen4PackOptions, pack_qwen4_to_onecw};
 use crate::safetensors::SafetensorsSource;
@@ -307,6 +308,21 @@ pub(super) fn dispatch_specialized_family(
             ..Dsv41PackOptions::default()
         };
         return Ok(Some(pack_deepseek_v41_stage(cfg_dir, out_dir, &v41_opts)?));
+    }
+    if arch.contains("glm5") || mt.contains("glm5") {
+        if opts.tp_size != 1 {
+            bail!(
+                "the GLM packer makes one device per pipeline stage (--tp 1), got tp={}",
+                opts.tp_size
+            );
+        }
+        let glm_opts = Glm5PackOptions {
+            pp_size: opts.pp_size,
+            pp_stage: opts.pp_stage,
+            layer_split: opts.layer_split.clone(),
+            ..Glm5PackOptions::default()
+        };
+        return Ok(Some(pack_glm5_stage(cfg_dir, out_dir, &glm_opts)?));
     }
     if arch.contains("gemma4") || mt.contains("gemma4") {
         if opts.pp_size != 1 {

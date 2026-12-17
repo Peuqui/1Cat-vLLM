@@ -225,16 +225,16 @@ impl Glm5Runner {
 
 /// The contiguous layers of the stage, from the tensors its arena holds.
 fn stage_layers_of(arena: &WeightArena, cfg: &ModelConfig) -> Result<Range<usize>> {
-    let present: Vec<usize> = (0..cfg.num_hidden_layers)
-        .filter(|i| arena.has(&format!("layers.{i}.input_layernorm.weight")))
-        .collect();
-    let (Some(&first), Some(&last)) = (present.first(), present.last()) else {
-        bail!("the weight arena holds no `layers.*.input_layernorm.weight`");
-    };
-    if last + 1 - first != present.len() {
-        bail!("the weight arena's layers are not contiguous: {present:?}");
+    let layers = arena.layer_range()?;
+    if layers.end > cfg.num_hidden_layers {
+        bail!(
+            "the weight arena holds layers {}..{} but the model has {}",
+            layers.start,
+            layers.end,
+            cfg.num_hidden_layers
+        );
     }
-    Ok(first..last + 1)
+    Ok(layers)
 }
 
 /// Blocks (including the padding block) every MLA layer of `layers` gets; none for a stage

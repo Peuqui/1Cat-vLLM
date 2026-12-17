@@ -370,6 +370,12 @@ impl WeightArena {
             .map(|meta| (meta, self.arena.offset_ptr(meta.offset as usize)))
     }
 
+    /// The decoder layers this arena holds, from its `layers.<n>.*` tensors. This is what a
+    /// pipeline stage's pack contains, whichever packer made it.
+    pub fn layer_range(&self) -> Result<std::ops::Range<usize>> {
+        crate::layer_range::layer_range_of(self.tensors.keys().map(String::as_str))
+    }
+
     pub fn has(&self, name: &str) -> bool {
         self.tensors.contains_key(name)
     }

@@ -71,6 +71,10 @@ fn load_stage_runner<R: PipelineStage>(
         &load_opts,
     )?;
     drop(_evictor);
+    // Plan, pack and runner must agree on which layers this stage runs.
+    if let Some(stages) = &plan.pp_stages {
+        stages.check_stage_layers(config.pp_stage, &arena.layer_range()?)?;
+    }
     let timings = arena.timings.clone();
 
     let stage = PipelineStageConfig {

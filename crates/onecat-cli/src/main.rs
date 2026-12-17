@@ -286,7 +286,7 @@ async fn main() -> Result<()> {
                 overlays: &overlays,
             })?;
             let defaults = EngineConfig::default();
-            if pre.existing_pack_dir.as_os_str().is_empty() && (pp <= 1 || pp_stage == 0) {
+            let layer_split = if pre.existing_pack_dir.as_os_str().is_empty() {
                 let pre_cfg = EngineConfig {
                     tp_size: tp,
                     pp_size: pp,
@@ -306,8 +306,14 @@ async fn main() -> Result<()> {
                     ..defaults.clone()
                 };
                 let hw = probe_all_devices()?;
-                resolve_preflight_plan(&pre, pre_cfg, mtp_steps, &hw)?;
-            }
+                // A pack made now takes the layer split of the plan, the one the stages are
+                // checked against at load.
+                resolve_preflight_plan(&pre, pre_cfg, mtp_steps, &hw)?
+                    .pp_stages
+                    .map(|stages| stages.layer_split())
+            } else {
+                None
+            };
             let (effective_model_dir, resolved_pack, effective_served_name) =
                 resolve_model_and_pack(
                     &model,
@@ -317,6 +323,7 @@ async fn main() -> Result<()> {
                     tp,
                     pp,
                     pp_stage,
+                    layer_split,
                     overlays,
                 )?;
             let cfg = EngineConfig {
@@ -433,7 +440,7 @@ async fn main() -> Result<()> {
             })?;
             let resolved_max_concurrency = resolve_explicit_or_auto_concurrency(max_concurrency)?;
             let defaults = EngineConfig::default();
-            if pre.existing_pack_dir.as_os_str().is_empty() && (pp <= 1 || pp_stage == 0) {
+            let layer_split = if pre.existing_pack_dir.as_os_str().is_empty() {
                 let pre_cfg = EngineConfig {
                     tp_size: resolved_tp,
                     pp_size: pp,
@@ -454,8 +461,14 @@ async fn main() -> Result<()> {
                     ..defaults.clone()
                 };
                 let hw = probe_all_devices()?;
-                resolve_preflight_plan(&pre, pre_cfg, mtp_steps, &hw)?;
-            }
+                // A pack made now takes the layer split of the plan, the one the stages are
+                // checked against at load.
+                resolve_preflight_plan(&pre, pre_cfg, mtp_steps, &hw)?
+                    .pp_stages
+                    .map(|stages| stages.layer_split())
+            } else {
+                None
+            };
             let (effective_model_dir, resolved_pack, effective_served_name) =
                 resolve_model_and_pack(
                     &model,
@@ -465,6 +478,7 @@ async fn main() -> Result<()> {
                     resolved_tp,
                     pp,
                     pp_stage,
+                    layer_split,
                     overlays,
                 )?;
             let cfg = EngineConfig {

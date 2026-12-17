@@ -253,3 +253,32 @@ fn prefix_cache_is_resolved_against_what_the_runner_can_carry() {
     assert!(deepseek.enable_prefix_cache);
     assert!(deepseek.prefix_cache_unavailable.is_none());
 }
+
+#[test]
+fn a_pack_with_another_layer_split_than_the_plan_is_refused_with_both_ranges() {
+    let cards = [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)];
+    let config = EngineConfig {
+        max_concurrency: 4,
+        gpu_memory_util: 0.97,
+        ..pp_config(&cards)
+    };
+    let plan = SM70ExecutionPlan::resolve(&config, &cards, &glm_config().unwrap()).unwrap();
+    let stages = plan.pp_stages.expect("pipeline plan");
+    let counts = stages.layer_counts();
+    assert_eq!(stages.layer_split().split(',').count(), 5);
+
+    let first = counts[..4].iter().sum::<usize>();
+    stages.check_stage_layers(4, &(first..45)).unwrap();
+
+    // The even split a hand-made pack would have: 9 layers per stage.
+    let err = stages
+        .check_stage_layers(4, &(36..45))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("36..45") && err.contains(&format!("{first}..45")),
+        "{err}"
+    );
+    assert!(err.contains(&stages.layer_split()), "{err}");
+    assert!(stages.check_stage_layers(5, &(0..1)).is_err());
+}

@@ -2,6 +2,8 @@
 // 1Cat-vLLM 2.3.0 — Pipeline-parallel stage planning: which layers each stage holds and how many
 // KV blocks every stage can afford, so the shared block pool is as large as the cards allow.
 
+use std::ops::Range;
+
 use anyhow::{Result, bail};
 use onecat_ops::DeviceInfo;
 use serde::{Deserialize, Serialize};
@@ -109,6 +111,37 @@ pub struct PpStagePlan {
 impl PpStagePlan {
     pub fn layer_counts(&self) -> Vec<usize> {
         self.stages.iter().map(|s| s.num_layers).collect()
+    }
+
+    /// The layer counts as the comma list the packers take as `--layer-split`.
+    pub fn layer_split(&self) -> String {
+        let counts: Vec<String> = self.layer_counts().iter().map(usize::to_string).collect();
+        counts.join(",")
+    }
+
+    /// Fails unless the layers a stage's weights hold are exactly the layers the plan gave it.
+    /// A pack made with another split would run the wrong layers on this card.
+    pub fn check_stage_layers(&self, stage: usize, held: &Range<usize>) -> Result<()> {
+        let Some(planned) = self.stages.get(stage) else {
+            bail!(
+                "pipeline stage {stage} is not in the plan, which has {} stages",
+                self.stages.len()
+            );
+        };
+        let planned = planned.first_layer..planned.first_layer + planned.num_layers;
+        if &planned != held {
+            bail!(
+                "stage {stage}: the weight pack holds layers {}..{} but the plan assigns layers {}..{} (plan split {}); \
+                 repack with --layer-split {}",
+                held.start,
+                held.end,
+                planned.start,
+                planned.end,
+                self.layer_split(),
+                self.layer_split()
+            );
+        }
+        Ok(())
     }
 
     /// One manifest line: layers, weights and KV blocks per stage, with the bottleneck marked.
