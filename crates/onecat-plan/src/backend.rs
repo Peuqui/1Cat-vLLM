@@ -39,6 +39,19 @@ impl ArchBackend {
         }
     }
 
+    /// True when this backend is served by the SM70 family library (`lib1cat_sm70.so`:
+    /// Volta and Turing); every other architecture needs its own plugin.
+    #[inline]
+    pub const fn is_sm70_family(self) -> bool {
+        matches!(self, Self::Sm70 | Self::Sm75)
+    }
+
+    /// Backend for `(major, minor)` if the SM70 family library serves that compute capability.
+    #[inline]
+    pub fn sm70_family_from_compute_capability(major: i32, minor: i32) -> Option<Self> {
+        Self::from_compute_capability(major, minor).filter(|backend| backend.is_sm70_family())
+    }
+
     /// Canonical lowercase architecture identifier (e.g., `"sm70"`).
     #[inline]
     pub const fn arch_name(self) -> &'static str {
@@ -285,6 +298,26 @@ mod tests {
         let dir = std::env::temp_dir().join(name);
         fs::create_dir_all(&dir).expect("create temp test dir");
         dir
+    }
+
+    #[test]
+    fn sm70_family_matches_shared_library() {
+        for (major, minor) in [
+            (7, 0),
+            (7, 5),
+            (8, 0),
+            (8, 6),
+            (8, 9),
+            (9, 0),
+            (6, 1),
+            (7, 2),
+        ] {
+            let family = ArchBackend::sm70_family_from_compute_capability(major, minor);
+            let shares_lib = ArchBackend::from_compute_capability(major, minor)
+                .is_some_and(|b| b.backend_lib_name() == ArchBackend::Sm70.backend_lib_name());
+            assert_eq!(family.is_some(), shares_lib, "({major}, {minor})");
+        }
+        assert!(!BackendCapabilities::baseline_for_arch(ArchBackend::Sm75).has_nvlink_p2p_ll());
     }
 
     #[test]
