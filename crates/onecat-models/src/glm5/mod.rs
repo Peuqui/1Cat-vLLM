@@ -37,6 +37,8 @@ mod runner;
 #[cfg(test)]
 mod runner_graph_tests;
 mod runner_model;
+#[cfg(test)]
+mod runner_plan_tests;
 mod runner_stage;
 #[cfg(test)]
 mod runner_tests;
