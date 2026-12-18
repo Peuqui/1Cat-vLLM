@@ -17,7 +17,7 @@ use tracing::{debug, warn};
 use crate::format::OnecwTensorMeta;
 use crate::loader::LoadedTensor;
 use crate::nvfp4_layout::{
-    Nvfp4ExpertShape, Nvfp4ExpertStage, Nvfp4ExpertTarget, nvfp4_prepack_layout,
+    Nvfp4ExpertShape, Nvfp4ExpertStage, Nvfp4ExpertTarget, Nvfp4Scales, nvfp4_prepack_layout,
 };
 
 #[inline]
@@ -591,6 +591,7 @@ fn repack_nvfp4_experts(
                 n_rows: item.n,
                 k_cols: item.k,
                 is_w13: false,
+                scales: Nvfp4Scales::Fp8,
             },
             OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2,
             target,
@@ -653,6 +654,7 @@ mod tests {
                     is_w13: false,
                     layout,
                     source_layout: OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW,
+                    scale_format: onecat_ops::ONECAT_NVFP4_SCALES_FP8,
                 },
                 stream,
             )

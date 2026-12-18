@@ -6,29 +6,32 @@
 //     (Qwen4-35B `H=2048, I=128, K=8` AND Flash-Next 123B `H=2560, I=160, K=10`).
 //   - High-ILP double-buffered W13 + SwiGLU for `M = 1..512`:
 //     * `M <= 8` (`C=1`): 3-CTA/SM single-pass 8-row `__ldcs` prefetched
-//     * `9 <= M <= 128` (`C=2..16`): 3-CTA/SM pipelined 8-row loop with
-//       double-buffered software prefetch (ZERO occupancy drop on `cnt <= 8`!)
-//     * `129 <= M <= 512` (`C=32, 64`): pipelined 16-row weight-reuse loop
-//       with double-buffered software prefetch AND fast `cnt <= 8` path.
+//     * `9 <= M <= 512`: 2-CTA/SM pipelined 16-row weight-reuse loop with
+//       double-buffered software prefetch AND fast `cnt <= 8` path.
+//     Both read the scales as FP8 raster or six-bit planes (`scale_format`),
+//     the loops live in skinny_moe_nvfp4_w13_vec4_loop.cuh.
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero getenv(). lmem == 0.
 
 #include "skinny_moe_nvfp4_common.cuh"
 #include "skinny_moe_nvfp4_s6.cuh"
+#include "skinny_moe_nvfp4_s6_prepack.h"
 #include "skinny_moe_nvfp4_skinny_sm75.h"
 
 namespace {
 
 using onecat::sm70::ceil_div;
 using onecat::sm70::check_kernel_launch;
-using onecat::sm70::nvfp4_moe_detail::decode_fp8_scale_pair_pow7;
-using onecat::sm70::nvfp4_moe_detail::mma_k16_nvfp4_qpn2;
+using onecat::sm70::nvfp4_moe_detail::nvfp4_check_scale_format;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_load_gscale;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_load_u2_safe;
-using onecat::sm70::nvfp4_moe_detail::nvfp4_mma_dual_k16;
+using onecat::sm70::nvfp4_moe_detail::s6_frag75_k_supported;
 using onecat::sm70::nvfp4_moe_detail::s6_w13_hidden_supported;
 using onecat::sm70::nvfp4_moe_detail::s6_w13_tile_bytes;
-using onecat::sm70::nvfp4_moe_detail::w13_vec4_s6_dual_pass;
-using onecat::sm70::nvfp4_moe_detail::w13_vec4_s6_single_pass;
+using onecat::sm70::nvfp4_moe_detail::S6W13Feed;
+using onecat::sm70::nvfp4_moe_detail::W13Fp8Feed;
+using onecat::sm70::nvfp4_moe_detail::W13ScaleSrc;
+using onecat::sm70::nvfp4_moe_detail::w13_vec4_dual_pass;
+using onecat::sm70::nvfp4_moe_detail::w13_vec4_single_pass;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_use_turing_kernels;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_pack_qpn2_word;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_tok_from_slot;
@@ -74,7 +77,7 @@ __global__ __launch_bounds__(256, 4) void moe_nvfp4_prepack_qpn2_kernel(
 // shared by its four t lanes and stored once per g. The input is the RAW layout
 // or the non-vec4 QPN2 layout of the Volta kernels (same bytes, other order).
 // Dispatch and layout validation: onecat_moe_nvfp4_qpn_prepack.
-template <bool FromQpn2>
+template <bool FromQpn2, bool WithScales>
 __global__ __launch_bounds__(256, 4) void moe_nvfp4_prepack_frag75_kernel(
     const uint8_t* __restrict__ raw_codes,
     const uint8_t* __restrict__ raw_scales, uint2* __restrict__ dst_codes,
@@ -112,13 +115,16 @@ __global__ __launch_bounds__(256, 4) void moe_nvfp4_prepack_frag75_kernel(
         word[kb] |= ((raw[kb] >> lo) & 0xFu) << (4 * n);
         word[kb] |= ((raw[kb] >> (lo + kHiShift)) & 0xFu) << (4 * n + 16);
       }
-      scales |= static_cast<uint32_t>(__ldg(raw_scales + off)) << (8 * n);
+      if constexpr (WithScales)
+        scales |= static_cast<uint32_t>(__ldg(raw_scales + off)) << (8 * n);
     }
     dst_codes[idx] = make_uint2(word[0], word[1]);
-    if (t == 0) dst_scales[t0 * 8u + static_cast<size_t>(g)] = scales;
+    if constexpr (WithScales)
+      if (t == 0) dst_scales[t0 * 8u + static_cast<size_t>(g)] = scales;
   }
 }
 
+template <bool WithScales>
 __global__ __launch_bounds__(256, 4) void moe_nvfp4_prepack_vec4_w13_kernel(
     const uint8_t* __restrict__ raw_codes,
     const uint8_t* __restrict__ raw_scales, uint4* __restrict__ dst_codes,
@@ -142,7 +148,7 @@ __global__ __launch_bounds__(256, 4) void moe_nvfp4_prepack_vec4_w13_kernel(
     dst_codes[idx] = make_uint4(
         nvfp4_pack_qpn2_word(rg.x), nvfp4_pack_qpn2_word(rg.y),
         nvfp4_pack_qpn2_word(ru.x), nvfp4_pack_qpn2_word(ru.y));
-    if ((g & 1) == 0) {
+    if (WithScales && (g & 1) == 0) {
       const size_t si =
           (((static_cast<size_t>(e) * half_tiles + tile) * (G >> 1)) +
            (g >> 1)) *
@@ -159,6 +165,7 @@ __global__ __launch_bounds__(256, 4) void moe_nvfp4_prepack_vec4_w13_kernel(
 
 // VEC4 W2 prepack: packs 2 K-groups (32 cols) into 1 uint4 code + 1 uint16_t
 // scale pair -> exact E * N * (K/16) scale bytes for ALL (K % 32) == 0!
+template <bool WithScales>
 __global__ __launch_bounds__(256, 4) void moe_nvfp4_prepack_vec4_w2_kernel(
     const uint8_t* __restrict__ raw_codes,
     const uint8_t* __restrict__ raw_scales, uint4* __restrict__ dst_codes,
@@ -182,9 +189,10 @@ __global__ __launch_bounds__(256, 4) void moe_nvfp4_prepack_vec4_w2_kernel(
     dst_codes[idx] = make_uint4(
         nvfp4_pack_qpn2_word(r0.x), nvfp4_pack_qpn2_word(r0.y),
         nvfp4_pack_qpn2_word(r1.x), nvfp4_pack_qpn2_word(r1.y));
-    dst_scales[idx] =
-        static_cast<uint16_t>(__ldg(raw_scales + o0)) |
-        (static_cast<uint16_t>(__ldg(raw_scales + o0 + 1u)) << 8);
+    if constexpr (WithScales)
+      dst_scales[idx] =
+          static_cast<uint16_t>(__ldg(raw_scales + o0)) |
+          (static_cast<uint16_t>(__ldg(raw_scales + o0 + 1u)) << 8);
   }
 }
 
@@ -235,7 +243,9 @@ void skinny_moe_nvfp4_w13_vec4_kernel(
       (tb * static_cast<size_t>(G >> 1) + static_cast<size_t>(warp) * iters) *
           32u +
       lane;
-  const uint8_t* s6_tile = qscales + tb * s6_w13_tile_bytes(G);
+  const W13ScaleSrc scale_src{sb_v4, qscales + tb * s6_w13_tile_bytes(G), warp,
+                              lane, iters};
+  using Feed = std::conditional_t<SCALE_FMT == 1, S6W13Feed, W13Fp8Feed>;
   const int warp_k_off = warp * (iters * 32);
 
   auto flush_cur = [&](const float cg[8], const float cu[8], int slot_base,
@@ -259,37 +269,7 @@ void skinny_moe_nvfp4_w13_vec4_kernel(
         x + static_cast<size_t>(tok) * H + warp_k_off);
     float cg[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     float cu[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    if constexpr (SCALE_FMT == 1) {
-      w13_vec4_s6_single_pass(cg, cu, cb_v4, s6_tile, xr4, warp, lane, iters);
-    } else {
-      uint4 q0_cur = __ldcs(cb_v4);
-      uint4 q1_cur = __ldcs(cb_v4 + 32);
-      uint32_t s4_cur = __ldcs(sb_v4);
-#pragma unroll
-      for (int it = 0; it < iters; ++it) {
-        uint4 q0_nxt = make_uint4(0u, 0u, 0u, 0u), q1_nxt = q0_nxt;
-        uint32_t s4_nxt = 0u;
-        if (it + 1 < iters) {
-          q0_nxt = __ldcs(cb_v4 + (2 * it + 2) * 32);
-          q1_nxt = __ldcs(cb_v4 + (2 * it + 3) * 32);
-          s4_nxt = __ldcs(sb_v4 + (it + 1) * 32);
-        }
-        half2 scg0, scu0, scg1, scu1;
-        decode_fp8_scale_pair_pow7(s4_cur, 0, scg0, scu0);
-        decode_fp8_scale_pair_pow7(s4_cur, 1, scg1, scu1);
-        const uint4 ae0 = __ldg(xr4 + it * 4 + 0);
-        const uint4 ae1 = __ldg(xr4 + it * 4 + 1);
-        mma_k16_nvfp4_qpn2(cg, q0_cur.x, q0_cur.y, scg0, ae0, ae1);
-        mma_k16_nvfp4_qpn2(cu, q0_cur.z, q0_cur.w, scu0, ae0, ae1);
-        const uint4 ao0 = __ldg(xr4 + it * 4 + 2);
-        const uint4 ao1 = __ldg(xr4 + it * 4 + 3);
-        mma_k16_nvfp4_qpn2(cg, q1_cur.x, q1_cur.y, scg1, ao0, ao1);
-        mma_k16_nvfp4_qpn2(cu, q1_cur.z, q1_cur.w, scu1, ao0, ao1);
-        q0_cur = q0_nxt;
-        q1_cur = q1_nxt;
-        s4_cur = s4_nxt;
-      }
-    }
+    w13_vec4_single_pass<true, Feed>(cg, cu, cb_v4, scale_src, xr4);
     flush_cur(cg, cu, beg, cnt);
     return;
   } else {
@@ -304,36 +284,7 @@ void skinny_moe_nvfp4_w13_vec4_kernel(
           x + static_cast<size_t>(tok) * H + warp_k_off);
       float cg[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
       float cu[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-      if constexpr (SCALE_FMT == 1) {
-        w13_vec4_s6_single_pass(cg, cu, cb_v4, s6_tile, xr4, warp, lane, iters);
-      } else {
-        uint4 q0_cur = __ldcs(cb_v4);
-        uint4 q1_cur = __ldcs(cb_v4 + 32);
-        uint32_t s4_cur = __ldcs(sb_v4);
-        for (int it = 0; it < iters; ++it) {
-          uint4 q0_nxt = make_uint4(0u, 0u, 0u, 0u), q1_nxt = q0_nxt;
-          uint32_t s4_nxt = 0u;
-          if (it + 1 < iters) {
-            q0_nxt = __ldcs(cb_v4 + (2 * it + 2) * 32);
-            q1_nxt = __ldcs(cb_v4 + (2 * it + 3) * 32);
-            s4_nxt = __ldcs(sb_v4 + (it + 1) * 32);
-          }
-          half2 scg0, scu0, scg1, scu1;
-          decode_fp8_scale_pair_pow7(s4_cur, 0, scg0, scu0);
-          decode_fp8_scale_pair_pow7(s4_cur, 1, scg1, scu1);
-          const uint4 ae0 = __ldg(xr4 + it * 4 + 0);
-          const uint4 ae1 = __ldg(xr4 + it * 4 + 1);
-          mma_k16_nvfp4_qpn2(cg, q0_cur.x, q0_cur.y, scg0, ae0, ae1);
-          mma_k16_nvfp4_qpn2(cu, q0_cur.z, q0_cur.w, scu0, ae0, ae1);
-          const uint4 ao0 = __ldg(xr4 + it * 4 + 2);
-          const uint4 ao1 = __ldg(xr4 + it * 4 + 3);
-          mma_k16_nvfp4_qpn2(cg, q1_cur.x, q1_cur.y, scg1, ao0, ao1);
-          mma_k16_nvfp4_qpn2(cu, q1_cur.z, q1_cur.w, scu1, ao0, ao1);
-          q0_cur = q0_nxt;
-          q1_cur = q1_nxt;
-          s4_cur = s4_nxt;
-        }
-      }
+      w13_vec4_single_pass<false, Feed>(cg, cu, cb_v4, scale_src, xr4);
       flush_cur(cg, cu, beg, cnt);
       return;
     }
@@ -372,52 +323,8 @@ void skinny_moe_nvfp4_w13_vec4_kernel(
       float cg1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
       float cu1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-      if constexpr (SCALE_FMT == 1) {
-        w13_vec4_s6_dual_pass(cg0, cu0, cg1, cu1, cb_v4, s6_tile, xr0, xr1, has_r1,
-                              cache_w, warp, lane, iters);
-      } else {
-        uint4 q0_cur = cache_w ? __ldg(cb_v4) : __ldcs(cb_v4);
-        uint4 q1_cur = cache_w ? __ldg(cb_v4 + 32) : __ldcs(cb_v4 + 32);
-        uint32_t s4_cur = cache_w ? __ldg(sb_v4) : __ldcs(sb_v4);
-        for (int it = 0; it < iters; ++it) {
-          uint4 q0_nxt = make_uint4(0u, 0u, 0u, 0u), q1_nxt = q0_nxt;
-          uint32_t s4_nxt = 0u;
-          if (it + 1 < iters) {
-            q0_nxt = cache_w ? __ldg(cb_v4 + (2 * it + 2) * 32)
-                             : __ldcs(cb_v4 + (2 * it + 2) * 32);
-            q1_nxt = cache_w ? __ldg(cb_v4 + (2 * it + 3) * 32)
-                             : __ldcs(cb_v4 + (2 * it + 3) * 32);
-            s4_nxt = cache_w ? __ldg(sb_v4 + (it + 1) * 32)
-                             : __ldcs(sb_v4 + (it + 1) * 32);
-          }
-          half2 scg0, scu0, scg1, scu1;
-          decode_fp8_scale_pair_pow7(s4_cur, 0, scg0, scu0);
-          decode_fp8_scale_pair_pow7(s4_cur, 1, scg1, scu1);
-          const uint4 ae0 = __ldg(xr0 + it * 4 + 0);
-          const uint4 ae1 = __ldg(xr0 + it * 4 + 1);
-          const uint4 be0 = has_r1 ? __ldg(xr1 + it * 4 + 0)
-                                   : make_uint4(0u, 0u, 0u, 0u);
-          const uint4 be1 = has_r1 ? __ldg(xr1 + it * 4 + 1)
-                                   : make_uint4(0u, 0u, 0u, 0u);
-          nvfp4_mma_dual_k16(cg0, cg1, q0_cur.x, q0_cur.y, scg0, ae0, ae1, be0, be1,
-                       has_r1);
-          nvfp4_mma_dual_k16(cu0, cu1, q0_cur.z, q0_cur.w, scu0, ae0, ae1, be0, be1,
-                       has_r1);
-          const uint4 ao0 = __ldg(xr0 + it * 4 + 2);
-          const uint4 ao1 = __ldg(xr0 + it * 4 + 3);
-          const uint4 bo0 = has_r1 ? __ldg(xr1 + it * 4 + 2)
-                                   : make_uint4(0u, 0u, 0u, 0u);
-          const uint4 bo1 = has_r1 ? __ldg(xr1 + it * 4 + 3)
-                                   : make_uint4(0u, 0u, 0u, 0u);
-          nvfp4_mma_dual_k16(cg0, cg1, q1_cur.x, q1_cur.y, scg1, ao0, ao1, bo0, bo1,
-                       has_r1);
-          nvfp4_mma_dual_k16(cu0, cu1, q1_cur.z, q1_cur.w, scu1, ao0, ao1, bo0, bo1,
-                       has_r1);
-          q0_cur = q0_nxt;
-          q1_cur = q1_nxt;
-          s4_cur = s4_nxt;
-        }
-      }
+      w13_vec4_dual_pass<Feed>(cg0, cu0, cg1, cu1, cb_v4, scale_src, xr0, xr1,
+                               has_r1, cache_w);
       flush_cur(cg0, cu0, beg + base, rows0);
       if (has_r1) {
         __syncthreads();
@@ -517,10 +424,14 @@ OnecatStatus launch_skinny_nvfp4_w13_ex(const OnecatMoeSkinnyNvfp4W13Desc* d,
     onecat::detail::set_last_error("nvfp4_w13: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
-  // Planes are read only by the V100 VEC4 decode kernel (M <= 512, whole 8-group
-  // chunks per warp); every other W13 kernel rejects them.
-  const bool reads_planes = d->vec4_interleaved && d->layout != ONECAT_LAYOUT_NVFP4_FRAG75 &&
-                            d->num_tokens <= 512 && s6_w13_hidden_supported(H);
+  // Planes are read by the V100 VEC4 decode kernel (M <= 512, whole 8-group
+  // chunks per warp) and by the Turing FRAG75 kernels (whole 4-group chunks);
+  // every other W13 kernel rejects them.
+  const bool reads_planes =
+      d->layout == ONECAT_LAYOUT_NVFP4_FRAG75
+          ? s6_frag75_k_supported(H)
+          : d->vec4_interleaved && d->num_tokens <= 512 &&
+                s6_w13_hidden_supported(H);
   const OnecatStatus fmt =
       onecat::sm70::nvfp4_moe_detail::nvfp4_check_scale_format(
           d->scale_format, reads_planes, "nvfp4_w13");
@@ -606,6 +517,20 @@ OnecatStatus onecat_moe_nvfp4_qpn_prepack(
     onecat::detail::set_last_error("onecat_moe_nvfp4_qpn_prepack: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
+  // Planes exist for the VEC4 and FRAG75 layouts only; the codes are repacked as
+  // for the raster, the scales by their own kernels afterwards.
+  const bool s6 = d->scale_format == ONECAT_NVFP4_SCALES_S6_PLANES;
+  if (OnecatStatus st = nvfp4_check_scale_format(
+          d->scale_format,
+          d->layout == ONECAT_LAYOUT_NVFP4_FRAG75 || d->vec4_interleaved,
+          "onecat_moe_nvfp4_qpn_prepack");
+      st != ONECAT_OK)
+    return st;
+  if (s6) {
+    if (OnecatStatus st = onecat::sm70::nvfp4_moe_detail::nvfp4_s6_prepack_check(d);
+        st != ONECAT_OK)
+      return st;
+  }
   onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
   if (dg.err != cudaSuccess)
     return onecat::detail::check_cuda(dg.err, "onecat_moe_nvfp4_qpn_prepack");
@@ -617,21 +542,25 @@ OnecatStatus onecat_moe_nvfp4_qpn_prepack(
     return static_cast<unsigned>(
         std::min<size_t>(ceil_div<size_t>(n, 256u), 65535u));
   };
+  OnecatStatus st = ONECAT_OK;
   if (d->layout == ONECAT_LAYOUT_NVFP4_FRAG75) {
     const unsigned blocks =
         gblk(static_cast<size_t>(d->num_experts) * d->n_rows * G);
     auto* dst_codes = static_cast<uint2*>(d->dst_qcodes);
     auto* dst_scales = static_cast<uint32_t*>(d->dst_qscales);
-    if (d->source_layout == ONECAT_LAYOUT_NVFP4_QPN2) {
-      moe_nvfp4_prepack_frag75_kernel<true><<<blocks, 256, 0, cs>>>(
+    const bool from_qpn2 = d->source_layout == ONECAT_LAYOUT_NVFP4_QPN2;
+    if (from_qpn2) {
+      moe_nvfp4_prepack_frag75_kernel<true, true><<<blocks, 256, 0, cs>>>(
+          rc, rs, dst_codes, dst_scales, d->num_experts, d->n_rows, d->k_cols);
+    } else if (s6) {
+      moe_nvfp4_prepack_frag75_kernel<false, false><<<blocks, 256, 0, cs>>>(
           rc, rs, dst_codes, dst_scales, d->num_experts, d->n_rows, d->k_cols);
     } else {
-      moe_nvfp4_prepack_frag75_kernel<false><<<blocks, 256, 0, cs>>>(
+      moe_nvfp4_prepack_frag75_kernel<false, true><<<blocks, 256, 0, cs>>>(
           rc, rs, dst_codes, dst_scales, d->num_experts, d->n_rows, d->k_cols);
     }
-    return check_kernel_launch("moe_nvfp4_prepack_frag75_kernel");
-  }
-  if (!d->vec4_interleaved) {
+    st = check_kernel_launch("moe_nvfp4_prepack_frag75_kernel");
+  } else if (!d->vec4_interleaved) {
     moe_nvfp4_prepack_qpn2_kernel<<<gblk(static_cast<size_t>(d->num_experts) *
                                          d->n_rows * G),
                                     256, 0, cs>>>(
@@ -639,21 +568,35 @@ OnecatStatus onecat_moe_nvfp4_qpn_prepack(
         static_cast<uint8_t*>(d->dst_qscales), d->num_experts, d->n_rows,
         d->k_cols);
     return check_kernel_launch("moe_nvfp4_prepack_qpn2_kernel");
-  }
-  if (d->is_w13) {
+  } else if (d->is_w13) {
     const int32_t nh = d->n_rows >> 1;
-    moe_nvfp4_prepack_vec4_w13_kernel<<<
-        gblk(static_cast<size_t>(d->num_experts) * nh * G), 256, 0, cs>>>(
-        rc, rs, static_cast<uint4*>(d->dst_qcodes),
-        static_cast<uint32_t*>(d->dst_qscales), d->num_experts, nh, d->k_cols);
-    return check_kernel_launch("moe_nvfp4_prepack_vec4_w13_kernel");
+    const unsigned blocks = gblk(static_cast<size_t>(d->num_experts) * nh * G);
+    auto* dst_codes = static_cast<uint4*>(d->dst_qcodes);
+    auto* dst_scales = static_cast<uint32_t*>(d->dst_qscales);
+    if (s6) {
+      moe_nvfp4_prepack_vec4_w13_kernel<false><<<blocks, 256, 0, cs>>>(
+          rc, rs, dst_codes, dst_scales, d->num_experts, nh, d->k_cols);
+    } else {
+      moe_nvfp4_prepack_vec4_w13_kernel<true><<<blocks, 256, 0, cs>>>(
+          rc, rs, dst_codes, dst_scales, d->num_experts, nh, d->k_cols);
+    }
+    st = check_kernel_launch("moe_nvfp4_prepack_vec4_w13_kernel");
+  } else {
+    const unsigned blocks =
+        gblk(static_cast<size_t>(d->num_experts) * d->n_rows * (G >> 1));
+    auto* dst_codes = static_cast<uint4*>(d->dst_qcodes);
+    auto* dst_scales = static_cast<uint16_t*>(d->dst_qscales);
+    if (s6) {
+      moe_nvfp4_prepack_vec4_w2_kernel<false><<<blocks, 256, 0, cs>>>(
+          rc, rs, dst_codes, dst_scales, d->num_experts, d->n_rows, d->k_cols);
+    } else {
+      moe_nvfp4_prepack_vec4_w2_kernel<true><<<blocks, 256, 0, cs>>>(
+          rc, rs, dst_codes, dst_scales, d->num_experts, d->n_rows, d->k_cols);
+    }
+    st = check_kernel_launch("moe_nvfp4_prepack_vec4_w2_kernel");
   }
-  moe_nvfp4_prepack_vec4_w2_kernel<<<
-      gblk(static_cast<size_t>(d->num_experts) * d->n_rows * (G >> 1)), 256, 0,
-      cs>>>(rc, rs, static_cast<uint4*>(d->dst_qcodes),
-            static_cast<uint16_t*>(d->dst_qscales), d->num_experts, d->n_rows,
-            d->k_cols);
-  return check_kernel_launch("moe_nvfp4_prepack_vec4_w2_kernel");
+  if (st != ONECAT_OK || !s6) return st;
+  return onecat::sm70::nvfp4_moe_detail::nvfp4_s6_prepack_scales(d, cs);
 }
 
 OnecatStatus onecat_moe_skinny_nvfp4_w13_swiglu(

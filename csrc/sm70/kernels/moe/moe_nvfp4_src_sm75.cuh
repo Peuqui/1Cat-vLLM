@@ -17,6 +17,7 @@
 
 #include "moe_prefill_sm75_core.cuh"
 #include "skinny_moe_nvfp4_common.cuh"
+#include "skinny_moe_nvfp4_s6.cuh"
 
 namespace onecat::sm75::pf {
 
@@ -33,6 +34,20 @@ __device__ __forceinline__ uint32_t e2m1_pair_scaled(uint32_t word, int shift,
   const uint32_t v = (u & 0x80008000u) | ((u >> 3) & 0x0E000E00u);
   const half2 r = __hmul2(*reinterpret_cast<const half2*>(&v), sc7);
   return *reinterpret_cast<const uint32_t*>(&r);
+}
+
+// Decodes the E2M1 codes of one k16 group with their four FP8 scale bytes
+// (byte n = column 8n + g) into the mma B fragment.
+__device__ __forceinline__ void dequant_scaled(const uint2& q, uint32_t scale,
+                                               BFrag& b) {
+  half2 sc7[4];
+  decode_fp8_scale_pair_pow7(scale, 0, sc7[0], sc7[1]);
+  decode_fp8_scale_pair_pow7(scale, 1, sc7[2], sc7[3]);
+#pragma unroll
+  for (int n = 0; n < 4; ++n) {
+    b.v[n][0] = e2m1_pair_scaled(q.x, 12 - 4 * n, sc7[n]);
+    b.v[n][1] = e2m1_pair_scaled(q.y, 12 - 4 * n, sc7[n]);
+  }
 }
 
 struct Nvfp4Src {
@@ -64,15 +79,61 @@ struct Nvfp4Src {
             __ldg(scales + static_cast<size_t>(group) * 8)};
   }
 
-  __device__ void dequant(const Raw& raw, int, BFrag& b) const {
-    half2 sc7[4];
-    decode_fp8_scale_pair_pow7(raw.scale, 0, sc7[0], sc7[1]);
-    decode_fp8_scale_pair_pow7(raw.scale, 1, sc7[2], sc7[3]);
-#pragma unroll
-    for (int n = 0; n < 4; ++n) {
-      b.v[n][0] = e2m1_pair_scaled(raw.q.x, 12 - 4 * n, sc7[n]);
-      b.v[n][1] = e2m1_pair_scaled(raw.q.y, 12 - 4 * n, sc7[n]);
-    }
+  __device__ void dequant(const Raw& raw, int, int, BFrag& b) const {
+    dequant_scaled(raw.q, raw.scale, b);
+  }
+
+  __device__ void end_stage(int) {}
+};
+
+// Same weights with the scales as six-bit planes (scale_format 1, FRAG75 layout of
+// skinny_moe_nvfp4_s6.cuh): the four FP8 bytes of a group are rebuilt as
+// `row base + delta`, so the result is bit-identical to `Nvfp4Src`. A tile of 32
+// rows holds the bases of its 8 lane groups and then, per chunk of 4 groups, the
+// words L0 (groups 0, 1), L1 (groups 2, 3) and H (all four, bit pair 2j).
+struct Nvfp4PlanesSrc {
+  struct Raw {
+    uint2 q;
+    uint32_t lo;  // L0 or L1 of the chunk: the nibbles of this group and its pair
+    uint32_t hi;  // H of the chunk
+  };
+
+  const uint2* codes = nullptr;
+  const uint32_t* words = nullptr;  // chunk 0, word L0, lane group g
+  uint32_t bases = 0;               // byte n = base of column 8n + g
+
+  __device__ Nvfp4PlanesSrc(const WeightArgs& w, int expert, int n_tiles,
+                            int tile, int up, int half_tiles, int K, int lane,
+                            bool valid) {
+    if (!valid) return;
+    const size_t groups = static_cast<size_t>(K >> 4);
+    const size_t tb =
+        static_cast<size_t>(expert) * n_tiles + tile + up * half_tiles;
+    codes = reinterpret_cast<const uint2*>(w.qcodes) + tb * groups * 32 + lane;
+    const uint32_t* tile_base = reinterpret_cast<const uint32_t*>(
+        w.qscales + tb * onecat::sm70::nvfp4_moe_detail::s6_frag75_tile_bytes(
+                              static_cast<int>(groups)));
+    bases = __ldg(tile_base + (lane >> 2));
+    words = tile_base + onecat::sm70::nvfp4_moe_detail::kS6Frag75BaseWords +
+            (lane >> 2);
+  }
+
+  __device__ bool active() const { return codes != nullptr; }
+
+  __device__ Raw load(int group) const {
+    const int chunk = group >> 2;
+    const uint32_t j = static_cast<uint32_t>(group) & 3u;
+    const uint32_t* chunk_words = words + static_cast<size_t>(chunk) * 24;
+    return {__ldg(codes + static_cast<size_t>(group) * 32),
+            __ldg(chunk_words + (j >> 1) * 8), __ldg(chunk_words + 16)};
+  }
+
+  // `group` selects the nibble half of `lo` and the bit pair of `hi`.
+  __device__ void dequant(const Raw& raw, int, int group, BFrag& b) const {
+    const uint32_t j = static_cast<uint32_t>(group) & 3u;
+    const uint32_t nibbles = (raw.lo >> (4 * (j & 1))) & 0x0F0F0F0Fu;
+    const uint32_t high = ((raw.hi >> (2 * j)) & 0x03030303u) << 4;
+    dequant_scaled(raw.q, bases + nibbles + high, b);
   }
 
   __device__ void end_stage(int) {}

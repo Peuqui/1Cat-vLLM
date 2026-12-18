@@ -300,6 +300,15 @@ OnecatStatus onecat_moe_gguf_forward(OnecatSession sess,
                                      OnecatStream stream);
 
 // ---- Wave-2.2.1 Native NVFP4 Skinny & Grouped MoE (Decode + Prefill) ----
+// Scale format of the NVFP4 expert block scales (`scale_format` field of the
+// descriptors below). 0 = FP8 E4M3 raster, one byte per 16 weights (default).
+// 1 = six-bit planes in the card order (base + 6-bit delta per row; as many
+// bytes per expert as the raw planes, about a quarter fewer than the FP8 raster,
+// see kernels/moe/skinny_moe_nvfp4_s6.cuh). A kernel that cannot read
+// a format returns ONECAT_ERR_INVALID_ARG.
+#define ONECAT_NVFP4_SCALES_FP8 0
+#define ONECAT_NVFP4_SCALES_S6_PLANES 1
+
 typedef struct OnecatMoeNvfp4PrepackDesc {
   const void* raw_codes;   // [num_experts, n_rows, k_cols/2] uint8 RAW E2M1
   const void* raw_scales;  // [num_experts, n_rows, k_cols/16] uint8 FP8 E4M3FN
@@ -316,18 +325,15 @@ typedef struct OnecatMoeNvfp4PrepackDesc {
   OnecatQuantLayout source_layout;  // FRAG75 only: format of raw_codes / raw_scales,
                                      // NVFP4_RAW or NVFP4_QPN2 (non-vec4, as stored
                                      // in .1cw files); anything else is rejected
+  int32_t scale_format;  // ONECAT_NVFP4_SCALES_*: format of raw_scales AND of dst_qscales.
+                         // 0 = FP8 raster; 1 = raw six-bit planes (crates/onecat-weights/
+                         // src/scale_planes.rs) in, card-order planes out (same size per
+                         // expert as the raw planes); needs source_layout NVFP4_RAW and the VEC4 or FRAG75
+                         // layout
 } OnecatMoeNvfp4PrepackDesc;
 
 OnecatStatus onecat_moe_nvfp4_qpn_prepack(
     const OnecatMoeNvfp4PrepackDesc* desc, OnecatStream stream);
-
-// Scale format of the NVFP4 expert block scales (`scale_format` field of the
-// descriptors below). 0 = FP8 E4M3 raster, one byte per 16 weights (default).
-// 1 = six-bit planes in the card order (base + 6-bit delta per row, same bytes
-// per expert, see kernels/moe/skinny_moe_nvfp4_s6.cuh). A kernel that cannot read
-// a format returns ONECAT_ERR_INVALID_ARG.
-#define ONECAT_NVFP4_SCALES_FP8 0
-#define ONECAT_NVFP4_SCALES_S6_PLANES 1
 
 typedef struct OnecatMoeSkinnyNvfp4W13Desc {
   const void* x;               // [num_tokens, hidden_size] FP16

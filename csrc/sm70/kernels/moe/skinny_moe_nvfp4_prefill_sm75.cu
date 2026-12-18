@@ -16,7 +16,7 @@ namespace {
 using onecat::sm70::check_kernel_launch;
 using namespace pf;
 
-template <bool IsGeglu>
+template <bool IsGeglu, class Src>
 OnecatStatus launch_w13(const OnecatMoeNvfp4GroupedDesc& d, half* act_sorted,
                         const int32_t* sorted_tok, const MoeTileSchedule& plan,
                         cudaStream_t stream) {
@@ -24,7 +24,7 @@ OnecatStatus launch_w13(const OnecatMoeNvfp4GroupedDesc& d, half* act_sorted,
   const int n_y = (half_tiles + kTilesPerCta - 1) / kTilesPerCta;
   const dim3 grid(static_cast<unsigned>(plan.max_tiles) *
                   static_cast<unsigned>(n_y));
-  w13_act_kernel<Nvfp4Src, Nvfp4Act<IsGeglu>>
+  w13_act_kernel<Src, Nvfp4Act<IsGeglu>>
       <<<grid, kThreads, 0, stream>>>(
           WeightArgs{static_cast<const uint8_t*>(d.w13_codes),
                      static_cast<const uint8_t*>(d.w13_scales)},
@@ -36,13 +36,14 @@ OnecatStatus launch_w13(const OnecatMoeNvfp4GroupedDesc& d, half* act_sorted,
   return check_kernel_launch("nvfp4_prefill_w13_act_kernel(sm75)");
 }
 
+template <class Src>
 OnecatStatus launch_w2(const OnecatMoeNvfp4GroupedDesc& d, const half* act_sorted,
                        half* y_slots, const MoeTileSchedule& plan,
                        int n_blk_base, int y_stride, cudaStream_t stream) {
   const int slices = (y_stride + 127) >> 7;
   const dim3 grid(static_cast<unsigned>(plan.max_tiles) *
                   static_cast<unsigned>(slices));
-  w2_kernel<Nvfp4Src, Nvfp4Epi><<<grid, kThreads, 0, stream>>>(
+  w2_kernel<Src, Nvfp4Epi><<<grid, kThreads, 0, stream>>>(
       WeightArgs{static_cast<const uint8_t*>(d.w2_codes),
                  static_cast<const uint8_t*>(d.w2_scales)},
       Nvfp4Epi{d.w2_gscales, d.w2_global_scale_host, d.per_expert_scale},
@@ -59,15 +60,27 @@ OnecatStatus moe_nvfp4_prefill_w13_act(const OnecatMoeNvfp4GroupedDesc& d,
                                        const MoeTileSchedule& plan,
                                        cudaStream_t stream) {
   const bool geglu = d.activation == ONECAT_MOE_ACT_GEGLU;
-  return geglu ? launch_w13<true>(d, act_sorted, sorted_tok, plan, stream)
-               : launch_w13<false>(d, act_sorted, sorted_tok, plan, stream);
+  if (d.scale_format == ONECAT_NVFP4_SCALES_S6_PLANES) {
+    return geglu ? launch_w13<true, Nvfp4PlanesSrc>(d, act_sorted, sorted_tok,
+                                                    plan, stream)
+                 : launch_w13<false, Nvfp4PlanesSrc>(d, act_sorted, sorted_tok,
+                                                     plan, stream);
+  }
+  return geglu ? launch_w13<true, Nvfp4Src>(d, act_sorted, sorted_tok, plan,
+                                            stream)
+               : launch_w13<false, Nvfp4Src>(d, act_sorted, sorted_tok, plan,
+                                             stream);
 }
 
 OnecatStatus moe_nvfp4_prefill_w2(const OnecatMoeNvfp4GroupedDesc& d,
                                   const half* act_sorted, half* y_slots,
                                   const MoeTileSchedule& plan, int n_blk_base,
                                   int y_stride, cudaStream_t stream) {
-  return launch_w2(d, act_sorted, y_slots, plan, n_blk_base, y_stride, stream);
+  return d.scale_format == ONECAT_NVFP4_SCALES_S6_PLANES
+             ? launch_w2<Nvfp4PlanesSrc>(d, act_sorted, y_slots, plan,
+                                         n_blk_base, y_stride, stream)
+             : launch_w2<Nvfp4Src>(d, act_sorted, y_slots, plan, n_blk_base,
+                                   y_stride, stream);
 }
 
 }  // namespace onecat::sm75

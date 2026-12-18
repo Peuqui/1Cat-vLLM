@@ -3429,6 +3429,7 @@ pub struct OnecatMoeNvfp4PrepackDesc {
     pub is_w13: bool,
     pub layout: OnecatQuantLayout,
     pub source_layout: OnecatQuantLayout,
+    pub scale_format: i32,
 }
 
 impl Default for OnecatMoeNvfp4PrepackDesc {
@@ -3445,6 +3446,7 @@ impl Default for OnecatMoeNvfp4PrepackDesc {
             is_w13: false,
             layout: OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR,
             source_layout: OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR,
+            scale_format: ONECAT_NVFP4_SCALES_FP8,
         }
     }
 }

@@ -7,14 +7,16 @@
 //! mma fragment order `FRAG75`. A pipeline-parallel group of V100 and RTX cards
 //! therefore prepacks each stage with the layout of its own card.
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{
-    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatMoeNvfp4PrepackDesc, OnecatQuantLayout,
-    OnecatStream, Session, device_query,
+    DeviceBuffer, DeviceMutPtr, DevicePtr, ONECAT_NVFP4_SCALES_FP8, ONECAT_NVFP4_SCALES_S6_PLANES,
+    OnecatMoeNvfp4PrepackDesc, OnecatQuantLayout, OnecatStream, Session, device_query,
 };
 use onecat_plan::backend::ArchBackend;
+
+use crate::scale_planes::plane_bytes_per_expert;
 
 /// Prepacked layout read by the NVFP4 MoE kernels of `arch`.
 pub fn nvfp4_prepack_layout_for(arch: Option<ArchBackend>) -> Result<OnecatQuantLayout> {
@@ -61,8 +63,35 @@ impl Nvfp4ExpertTarget {
     }
 }
 
+/// Format of the block scales of an expert tensor (`scale_format` of the kernel descriptors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nvfp4Scales {
+    /// FP8 e4m3 raster, one byte per 16 weights.
+    Fp8,
+    /// Six-bit planes (`scale_planes.rs` as RAW input, the card order as output).
+    S6Planes,
+}
+
+impl Nvfp4Scales {
+    fn ffi(self) -> i32 {
+        match self {
+            Self::Fp8 => ONECAT_NVFP4_SCALES_FP8,
+            Self::S6Planes => ONECAT_NVFP4_SCALES_S6_PLANES,
+        }
+    }
+
+    /// Scale bytes of one expert; the same before and after the repack.
+    pub fn bytes_per_expert(self, n_rows: i32, k_cols: i32) -> Result<usize> {
+        let (rows, groups) = rows_and_groups(n_rows, k_cols)?;
+        match self {
+            Self::Fp8 => Ok(rows * groups),
+            Self::S6Planes => plane_bytes_per_expert(rows, groups),
+        }
+    }
+}
+
 /// `[experts, n_rows, k_cols]` expert tensor pair: `n_rows * k_cols / 2` code bytes and
-/// `n_rows * k_cols / 16` scale bytes per expert.
+/// `scales.bytes_per_expert()` scale bytes per expert.
 #[derive(Debug, Clone, Copy)]
 pub struct Nvfp4ExpertShape {
     pub experts: usize,
@@ -70,11 +99,22 @@ pub struct Nvfp4ExpertShape {
     pub k_cols: i32,
     /// The `[gate; up]` tensor of an MoE layer (VEC4 interleaves its halves).
     pub is_w13: bool,
+    pub scales: Nvfp4Scales,
+}
+
+/// Rows and 16-weight scale groups per row of an `n_rows x k_cols` expert tensor.
+fn rows_and_groups(n_rows: i32, k_cols: i32) -> Result<(usize, usize)> {
+    ensure!(
+        n_rows > 0 && k_cols > 0 && k_cols % 16 == 0,
+        "NVFP4 expert tensor {n_rows} x {k_cols}: rows must be positive and k_cols a positive multiple of 16"
+    );
+    Ok((usize::try_from(n_rows)?, usize::try_from(k_cols / 16)?))
 }
 
 impl Nvfp4ExpertShape {
-    fn expert_elems(&self) -> usize {
-        self.n_rows as usize * self.k_cols as usize
+    fn expert_elems(&self) -> Result<usize> {
+        let (rows, groups) = rows_and_groups(self.n_rows, self.k_cols)?;
+        Ok(rows * groups * 16)
     }
 }
 
@@ -105,7 +145,8 @@ impl Nvfp4ExpertStage {
         target: Nvfp4ExpertTarget,
         stream: OnecatStream,
     ) -> Result<()> {
-        let (code_bytes, scale_bytes) = (shape.expert_elems() / 2, shape.expert_elems() / 16);
+        let code_bytes = shape.expert_elems()? / 2;
+        let scale_bytes = shape.scales.bytes_per_expert(shape.n_rows, shape.k_cols)?;
         for expert in 0..shape.experts {
             let expert_codes = codes.byte_add(expert * code_bytes);
             let expert_scales = scales.byte_add(expert * scale_bytes);
@@ -122,6 +163,7 @@ impl Nvfp4ExpertStage {
                     is_w13: shape.is_w13,
                     layout: target.layout,
                     source_layout,
+                    scale_format: shape.scales.ffi(),
                 },
                 stream,
             )?;
@@ -145,6 +187,22 @@ impl Nvfp4ExpertStage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scale_bytes_per_expert_reject_shapes_the_kernels_cannot_read() {
+        assert_eq!(Nvfp4Scales::Fp8.bytes_per_expert(64, 256).unwrap(), 64 * 16);
+        assert!(Nvfp4Scales::Fp8.bytes_per_expert(-32, 256).is_err());
+        assert!(Nvfp4Scales::Fp8.bytes_per_expert(64, 250).is_err());
+        assert!(Nvfp4Scales::S6Planes.bytes_per_expert(64, 0).is_err());
+        let shape = Nvfp4ExpertShape {
+            experts: 1,
+            n_rows: 64,
+            k_cols: 250,
+            is_w13: false,
+            scales: Nvfp4Scales::Fp8,
+        };
+        assert!(shape.expert_elems().is_err());
+    }
 
     #[test]
     fn prepack_layout_follows_the_card_architecture() {

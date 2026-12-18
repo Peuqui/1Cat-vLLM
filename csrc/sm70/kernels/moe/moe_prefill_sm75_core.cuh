@@ -20,7 +20,7 @@
 //         int half_tiles, int K, int lane, bool valid);
 //     bool active() const;                 // false: warp without weight tile
 //     Raw load(int group) const;           // group = k16 index, in range
-//     void dequant(const Raw&, int lane, BFrag&) const;
+//     void dequant(const Raw&, int lane, int group, BFrag&) const;
 //     void end_stage(int stage);           // after every K=64 stage
 //   };
 //   struct Act { float scale(int expert) const;
@@ -140,7 +140,7 @@ __device__ __forceinline__ void mainloop(
           const Raw q = ring[j];
           ring[j] = load_b(group_of(stage + 1, j));
           BFrag b;
-          src.dequant(q, lane, b);
+          src.dequant(q, lane, group_of(stage, j), b);
           const int slot = ksplit * kGroupsPerWarp + j;
 #pragma unroll
           for (int mblk = 0; mblk < 4; ++mblk) {

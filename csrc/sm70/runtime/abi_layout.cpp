@@ -492,6 +492,7 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatMoeNvfp4PrepackDesc, is_w13),
     ONECAT_ABI_FIELD(OnecatMoeNvfp4PrepackDesc, layout),
     ONECAT_ABI_FIELD(OnecatMoeNvfp4PrepackDesc, source_layout),
+    ONECAT_ABI_FIELD(OnecatMoeNvfp4PrepackDesc, scale_format),
     ONECAT_ABI_SIZE(OnecatMoeSkinnyNvfp4W13Desc),
     ONECAT_ABI_FIELD(OnecatMoeSkinnyNvfp4W13Desc, x), ONECAT_ABI_FIELD(OnecatMoeSkinnyNvfp4W13Desc, w13_qcodes),
     ONECAT_ABI_FIELD(OnecatMoeSkinnyNvfp4W13Desc, w13_qscales), ONECAT_ABI_FIELD(OnecatMoeSkinnyNvfp4W13Desc, w13_gscales),

@@ -7,6 +7,8 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero getenv(). lmem == 0.
 #pragma once
 
+#include <type_traits>
+
 #include "../common/device_caps.hpp"
 #include "../common/sm70_weight_loaders.cuh"
 #include "skinny_moe_w2_ws.cuh"
@@ -240,32 +242,90 @@ __device__ __forceinline__ void nvfp4_w13_kloop(
   }
 }
 
+// Where the scales of one W2 tile (32 rows of one expert) live; each feeder
+// reads its own layout. `tile_idx` = expert * n_tiles + tile.
+struct W2ScaleSrc {
+  const uint8_t* qscales;
+  size_t tile_idx;
+  int G;
+  int lane;
+  bool cached;
+};
+
+// Feeder of the W2 VEC4 K loop for the FP8 raster: one u16 per iteration (two K
+// groups), double buffered. The S6 counterpart lives in skinny_moe_nvfp4_s6.cuh.
+// Interface (`qc` = std::integral_constant<int, Q>, Q = iteration index modulo
+// the chunk length of the feeder; 0 for loops over all iterations): open, run,
+// begin_iter, prefetch(qc, it), decode, advance(qc, it, has_next).
+struct W2Fp8Feed {
+  const uint16_t* sb;
+  bool cached;
+  uint16_t cur, nxt;
+
+  __device__ __forceinline__ uint16_t load(size_t off) const {
+    return cached ? __ldg(sb + off) : __ldcs(sb + off);
+  }
+
+  static __device__ __forceinline__ W2Fp8Feed open(const W2ScaleSrc& src) {
+    W2Fp8Feed f;
+    f.sb = reinterpret_cast<const uint16_t*>(src.qscales) +
+           src.tile_idx * (src.G >> 1) * 32u + src.lane;
+    f.cached = src.cached;
+    f.nxt = 0u;
+    f.cur = f.load(0);
+    return f;
+  }
+
+  template <class Step>
+  __device__ __forceinline__ void run(int iters, Step&& step) {
+    for (int it = 0; it < iters; ++it)
+      step(it, std::integral_constant<int, 0>{}, it + 1 < iters);
+  }
+
+  template <class Q>
+  __device__ __forceinline__ void begin_iter(Q) {
+    nxt = 0u;
+  }
+  template <class Q>
+  __device__ __forceinline__ void prefetch(Q, int it) {
+    nxt = load(static_cast<size_t>(it + 1) * 32u);
+  }
+  template <class Q>
+  __device__ __forceinline__ void decode(Q, half2& sc0, half2& sc1) {
+    decode_fp8_scale_pair_pow7(static_cast<uint32_t>(cur), 0, sc0, sc1);
+  }
+  template <class Q>
+  __device__ __forceinline__ void advance(Q, int, bool) {
+    cur = nxt;
+  }
+};
+
 // Double-buffered W2 K-loop for both VEC4 (uint16_t scale pair per K-pair,
 // supports ALL I%32==0!) and QPN2. Supports 1-row-group (8 rows) AND 2-row-group
-// (16 rows) register weight reuse.
-template <bool Vec4, bool TwoRowGroups>
+// (16 rows) register weight reuse. The VEC4 scales come from `Feed`
+// (raster by default, six-bit planes for the V100 decode kernel).
+template <bool Vec4, bool TwoRowGroups, class Feed = W2Fp8Feed>
 __device__ __forceinline__ void nvfp4_w2_kloop(
     float c0[8], float c1[8], const uint8_t* __restrict__ qcodes,
     const uint8_t* __restrict__ qscales, const uint4* xr0, const uint4* xr1,
     int e, int tile, int n_tiles, int G, int lane, bool cache_l1) {
   if constexpr (Vec4) {
     const int G2 = G >> 1;
-    const size_t base_off =
-        (static_cast<size_t>(e) * n_tiles + tile) * G2 * 32u + lane;
-    const uint4* cb = reinterpret_cast<const uint4*>(qcodes) + base_off;
-    const uint16_t* sb = reinterpret_cast<const uint16_t*>(qscales) + base_off;
+    const size_t tile_idx = static_cast<size_t>(e) * n_tiles + tile;
+    const uint4* cb = reinterpret_cast<const uint4*>(qcodes) +
+                      tile_idx * G2 * 32u + lane;
     uint4 q_cur = cache_l1 ? __ldg(cb) : __ldcs(cb);
-    uint16_t s_cur = cache_l1 ? __ldg(sb) : __ldcs(sb);
-    for (int gp = 0; gp < G2; ++gp) {
+    Feed feed = Feed::open(W2ScaleSrc{qscales, tile_idx, G, lane, cache_l1});
+    feed.run(G2, [&](int gp, auto qc, bool has_next) {
       uint4 q_nxt = make_uint4(0u, 0u, 0u, 0u);
-      uint16_t s_nxt = 0u;
-      if (gp + 1 < G2) {
+      feed.begin_iter(qc);
+      if (has_next) {
         const size_t noff = static_cast<size_t>(gp + 1) * 32u;
         q_nxt = cache_l1 ? __ldg(cb + noff) : __ldcs(cb + noff);
-        s_nxt = cache_l1 ? __ldg(sb + noff) : __ldcs(sb + noff);
+        feed.prefetch(qc, gp);
       }
       half2 sc0, sc1;
-      decode_fp8_scale_pair_pow7(static_cast<uint32_t>(s_cur), 0, sc0, sc1);
+      feed.decode(qc, sc0, sc1);
       const int g = gp << 1;
       if constexpr (TwoRowGroups) {
         auto dual_k16 = [&](uint32_t qx, uint32_t qy, half2 sc, uint4 a0,
@@ -303,8 +363,8 @@ __device__ __forceinline__ void nvfp4_w2_kloop(
                            __ldg(xr0 + (g + 1) * 2 + 1));
       }
       q_cur = q_nxt;
-      s_cur = s_nxt;
-    }
+      feed.advance(qc, gp, has_next);
+    });
   } else {
     const size_t base_off =
         (static_cast<size_t>(e) * n_tiles + tile) * G * 32u + lane;

@@ -4322,6 +4322,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatMoeNvfp4PrepackDesc, source_layout),
     ),
     (
+        "OnecatMoeNvfp4PrepackDesc",
+        Some("scale_format"),
+        offset_of!(ffi::OnecatMoeNvfp4PrepackDesc, scale_format),
+    ),
+    (
         "OnecatMoeSkinnyNvfp4W13Desc",
         None,
         size_of::<ffi::OnecatMoeSkinnyNvfp4W13Desc>(),

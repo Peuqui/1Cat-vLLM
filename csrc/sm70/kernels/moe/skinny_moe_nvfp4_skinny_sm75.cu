@@ -181,12 +181,12 @@ __global__ __launch_bounds__(kW2Warps * 32, 4) void skinny_w2_kernel(
   }
 }
 
-template <int kTokenBlocks, bool IsGeglu>
+template <int kTokenBlocks, bool IsGeglu, class Src>
 OnecatStatus launch_w13(const OnecatMoeSkinnyNvfp4W13Desc& d, float swiglu_limit,
                         cudaStream_t stream) {
   const int half_tiles = d.inter_size >> 5;
   const int groups = min(d.num_tokens * d.top_k, d.num_experts);
-  skinny_w13_act_kernel<kTokenBlocks, Nvfp4Src, Nvfp4Act<IsGeglu>>
+  skinny_w13_act_kernel<kTokenBlocks, Src, Nvfp4Act<IsGeglu>>
       <<<dim3(half_tiles, groups), kW13Threads, 0, stream>>>(
           WeightArgs{static_cast<const uint8_t*>(d.w13_qcodes),
                      static_cast<const uint8_t*>(d.w13_qscales)},
@@ -197,12 +197,12 @@ OnecatStatus launch_w13(const OnecatMoeSkinnyNvfp4W13Desc& d, float swiglu_limit
   return check_kernel_launch("skinny_w13_act_kernel(sm75)");
 }
 
-template <int kTokenBlocks>
+template <int kTokenBlocks, class Src>
 OnecatStatus launch_w2(const OnecatMoeSkinnyNvfp4W2Desc& d,
                        const float* per_expert_scale, half* ws_y,
                        int max_groups, int tile_offset, int strip_tiles,
                        cudaStream_t stream) {
-  skinny_w2_kernel<kTokenBlocks, Nvfp4Src, Nvfp4Epi>
+  skinny_w2_kernel<kTokenBlocks, Src, Nvfp4Epi>
       <<<dim3(max_groups, (strip_tiles + kW2Warps - 1) / kW2Warps),
          kW2Warps * 32, 0, stream>>>(
           WeightArgs{static_cast<const uint8_t*>(d.w2_qcodes),
@@ -221,10 +221,15 @@ OnecatStatus moe_nvfp4_skinny_w13_act(const OnecatMoeSkinnyNvfp4W13Desc& d,
   const bool geglu = activation == ONECAT_MOE_ACT_GEGLU;
   const bool single = single_token_block(d.num_tokens, d.top_k, d.num_experts);
   const float limit = d.swiglu_limit;
+  const bool planes = d.scale_format == ONECAT_NVFP4_SCALES_S6_PLANES;
   auto launch = [&](auto blocks) {
     constexpr int kBlocks = decltype(blocks)::value;
-    return geglu ? launch_w13<kBlocks, true>(d, limit, stream)
-                 : launch_w13<kBlocks, false>(d, limit, stream);
+    if (planes) {
+      return geglu ? launch_w13<kBlocks, true, Nvfp4PlanesSrc>(d, limit, stream)
+                   : launch_w13<kBlocks, false, Nvfp4PlanesSrc>(d, limit, stream);
+    }
+    return geglu ? launch_w13<kBlocks, true, Nvfp4Src>(d, limit, stream)
+                 : launch_w13<kBlocks, false, Nvfp4Src>(d, limit, stream);
   };
   return single ? launch(std::integral_constant<int, 1>{})
                 : launch(std::integral_constant<int, kMaxTokenBlocks>{});
@@ -235,10 +240,15 @@ OnecatStatus moe_nvfp4_skinny_w2(const OnecatMoeSkinnyNvfp4W2Desc& d,
                                  int max_groups, int tile_offset,
                                  int strip_tiles, cudaStream_t stream) {
   const bool single = single_token_block(d.num_tokens, d.top_k, d.num_experts);
+  const bool planes = d.scale_format == ONECAT_NVFP4_SCALES_S6_PLANES;
   auto launch = [&](auto blocks) {
     constexpr int kBlocks = decltype(blocks)::value;
-    return launch_w2<kBlocks>(d, per_expert_scale, ws_y, max_groups,
-                              tile_offset, strip_tiles, stream);
+    return planes ? launch_w2<kBlocks, Nvfp4PlanesSrc>(
+                        d, per_expert_scale, ws_y, max_groups, tile_offset,
+                        strip_tiles, stream)
+                  : launch_w2<kBlocks, Nvfp4Src>(d, per_expert_scale, ws_y,
+                                                 max_groups, tile_offset,
+                                                 strip_tiles, stream);
   };
   return single ? launch(std::integral_constant<int, 1>{})
                 : launch(std::integral_constant<int, kMaxTokenBlocks>{});
