@@ -6117,6 +6117,16 @@ unsafe extern "C" {
         desc: *const OnecatGemmFp16HeadBatchedDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_gemm_fp16_head_batched_skinny_supported(
+        sess: OnecatSession,
+        desc: *const OnecatGemmFp16HeadBatchedDesc,
+        out_supported: *mut bool,
+    ) -> OnecatStatus;
+    pub fn onecat_gemm_fp16_head_batched_skinny(
+        sess: OnecatSession,
+        desc: *const OnecatGemmFp16HeadBatchedDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_hadamard128_fp16(
         desc: *const OnecatHadamard128Desc,
         stream: OnecatStream,
