@@ -8,7 +8,7 @@
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceMutPtr, DevicePtr};
-use onecat_plan::Nvfp4Scales;
+use onecat_plan::GLM_EXPERT_SCALES;
 use onecat_plan::{ModelConfig, test_env};
 use onecat_weights::nvfp4_layout::{expert_scales_of, nvfp4_prepack_layout};
 use onecat_weights::scale_planes::decode_scale_planes;
@@ -105,12 +105,13 @@ impl<'a> Nvfp4Experts<'a> {
         let experts = scale_meta.shape[0] as usize;
         let groups = cols / FP4_BLOCK;
         let format = expert_scales_of(scale_meta, experts, rows as i32, cols as i32)?;
+        anyhow::ensure!(
+            format == GLM_EXPERT_SCALES,
+            "'{scale_name}' holds {format:?} scales, the GLM packer writes {GLM_EXPERT_SCALES:?}"
+        );
         let per_expert = format.bytes_per_expert(rows, groups)?;
         let stored = self.gpu.tensor(&scale_name, e * per_expert, per_expert)?;
-        let scales = match format {
-            Nvfp4Scales::Fp8 => stored,
-            Nvfp4Scales::S6Planes => decode_scale_planes(&stored, 1, rows, groups)?,
-        };
+        let scales = decode_scale_planes(&stored, 1, rows, groups)?;
         let mut out = vec![0f32; rows * cols];
         out.par_chunks_mut(cols).enumerate().for_each(|(row, dst)| {
             for (col, value) in dst.iter_mut().enumerate() {

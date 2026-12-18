@@ -265,8 +265,8 @@ impl<'a> Tensors<'a> {
                 "NVFP4 experts need hidden size ({h}) and expert width ({inter}) divisible by {NVFP4_GROUP}"
             );
         }
-        // w13 stacks gate and up (`2 * inter` rows of `h` values), w2 is `h` rows of `inter`.
-        for (name, rows, cols) in [("w13", 2 * inter, h), ("w2", h, inter)] {
+        for name in EXPERT_MATRICES {
+            let (rows, cols) = expert_matrix(cfg, name);
             self.push(
                 &format!("mlp.experts.{name}.weight_packed"),
                 experts * rows * (cols / 2),
@@ -279,6 +279,29 @@ impl<'a> Tensors<'a> {
         }
         Ok(())
     }
+}
+
+/// The two routed-expert matrices of an MoE layer, in the order the pack lists them.
+const EXPERT_MATRICES: [&str; 2] = ["w13", "w2"];
+
+/// `(rows, cols)` of the expert matrix `name`: w13 stacks gate and up (`2 * inter` rows of `h`
+/// values), w2 is `h` rows of `inter`.
+fn expert_matrix(cfg: &ModelConfig, name: &str) -> (usize, usize) {
+    let (h, inter) = (cfg.hidden_size, cfg.moe_intermediate_size);
+    match name {
+        "w13" => (2 * inter, h),
+        _ => (h, inter),
+    }
+}
+
+/// `(experts, rows, groups)` of the scale tensor of expert matrix `name` (`"w13"` or `"w2"`): the
+/// `[E][N][G]` raster the planes encode, so a pack tensor can be checked against it.
+pub fn glm_expert_scale_shape(cfg: &ModelConfig, name: &str) -> Result<(usize, usize, usize)> {
+    if !EXPERT_MATRICES.contains(&name) {
+        bail!("GLM expert matrices are w13 and w2, not '{name}'");
+    }
+    let (rows, cols) = expert_matrix(cfg, name);
+    Ok((cfg.num_experts, rows, cols / NVFP4_GROUP))
 }
 
 /// The tensors `pack_glm5` writes for decoder layer `layer`, routed experts included.
