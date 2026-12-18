@@ -8,6 +8,8 @@
 // supplies a policy `P` with exactly the parts that touch the MMA fragment layouts:
 //   P::Smem    shared-memory layout (s_a, s_b, s_ap, s_v, s_decay, warp_max are read here; the tiles of
 //              the products have the padding their ldmatrix / fragment loads need)
+//   P::kStaggerPrefetch  whether the prefetch of the next chunk is issued in two groups (see the chunk loop)
+//   P::stage_v  stores V of the CTA's 32 columns (token row tid >> 2, 8 halves at (tid & 3) * 8) into s_v
 //   P::Lane    per-thread fragment coordinates
 //   P::Scales  dynamic FP16 scales of the state, P::State the register state and its transfers,
 //   P::u_step / vd_step / o_step / update the four products, P::emit_output the FP32 output.
@@ -127,11 +129,13 @@ struct ChunkPrefetch {
   uint4 vv = make_uint4(0u, 0u, 0u, 0u);  // V of this CTA's 32 columns
   float glast = 0.0f;         // g_cum of the last row of the chunk, one channel per thread < 128
 
-  __device__ __forceinline__ void load(const RecurrentArgs& a, int32_t head, int32_t col_start, int32_t seq,
-                                       int32_t chunk_tok, int32_t chunk_valid) {
+  // The 16 loads of a chunk come in two groups so that a loop can issue them apart from each other: a
+  // burst of all of them at once fills the load queue of the SM (lg_throttle) before the first of them has
+  // returned. The groups must be issued in order; together they are the whole prefetch.
+  __device__ __forceinline__ void load_gate_and_k_tilde_q_tilde(const RecurrentArgs& a, int32_t head, int32_t seq,
+                                                                int32_t chunk_tok, int32_t chunk_valid) {
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
     const int64_t head_base = static_cast<int64_t>(head) * a.num_tokens + chunk_tok;
-    const int64_t hd = static_cast<int64_t>(a.num_heads) * kHeadDim;
     const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
     if (tid < kHeadDim) {
       glast = __ldg(a.g_cum + (chunk_index(chunk_tok, seq) * a.num_heads + head) * kHeadDim + tid);
@@ -144,10 +148,24 @@ struct ChunkPrefetch {
         const int64_t off = (head_base + r) * kHeadDim + c8;
         kt[slot_i] = __ldg(reinterpret_cast<const uint4*>(a.k_tilde + off));
         qt[slot_i] = __ldg(reinterpret_cast<const uint4*>(a.q_tilde + off));
-        kg[slot_i] = __ldg(reinterpret_cast<const uint4*>(a.k_gate + off));
       } else {
-        kt[slot_i] = qt[slot_i] = kg[slot_i] = zero4;
+        kt[slot_i] = qt[slot_i] = zero4;
       }
+    }
+  }
+
+  __device__ __forceinline__ void load_k_gate_a_bar_v(const RecurrentArgs& a, int32_t head, int32_t col_start,
+                                                      int32_t chunk_tok, int32_t chunk_valid) {
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int64_t head_base = static_cast<int64_t>(head) * a.num_tokens + chunk_tok;
+    const int64_t hd = static_cast<int64_t>(a.num_heads) * kHeadDim;
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+    for (int32_t slot_i = 0; slot_i < 4; ++slot_i) {
+      const int32_t idx = tid + slot_i * kRecThreads;
+      const int32_t r = idx >> 4, c8 = (idx & 15) * 8;
+      kg[slot_i] = (r < chunk_valid) ? __ldg(reinterpret_cast<const uint4*>(a.k_gate + (head_base + r) * kHeadDim + c8))
+                                     : zero4;
     }
 #pragma unroll
     for (int32_t i = 0; i < 2; ++i) {
@@ -160,6 +178,12 @@ struct ChunkPrefetch {
              ? __ldg(reinterpret_cast<const uint4*>(a.qkv + (chunk_tok + vr) * a.qkv_row_stride + 2 * hd +
                                                     head * kHeadDim + col_start + vc8))
              : zero4;
+  }
+
+  __device__ __forceinline__ void load(const RecurrentArgs& a, int32_t head, int32_t col_start, int32_t seq,
+                                       int32_t chunk_tok, int32_t chunk_valid) {
+    load_gate_and_k_tilde_q_tilde(a, head, seq, chunk_tok, chunk_valid);
+    load_k_gate_a_bar_v(a, head, col_start, chunk_tok, chunk_valid);
   }
 };
 
@@ -229,7 +253,7 @@ __device__ __forceinline__ void run_recurrence(const RecurrentArgs& a, typename 
     stage_tile(sm.s_a, pre.kt);
     stage_tile(sm.s_b, pre.kg);
     stage_square(sm.s_ap, pre.av);
-    *reinterpret_cast<uint4*>(&sm.s_v[tid >> 2][(tid & 3) * 8]) = pre.vv;
+    P::stage_v(sm, tid, pre.vv);
     if (scales.has_h) {
       state.stage_half(sm, scales, lane_ids);
     }
@@ -257,14 +281,25 @@ __device__ __forceinline__ void run_recurrence(const RecurrentArgs& a, typename 
     stage_tile(sm.s_a, pre.qt);
     __syncthreads();  // barrier 3
 
-    // The global loads of chunk i + 1 overlap the tensor-core work of step 4.
-    if (i_s + 1 < num_iters) {
-      const int32_t next_left = left + kChunk;
-      pre.load(a, head, col_start, seq, next_left, min(kChunk, eos - next_left));
+    // The global loads of chunk i + 1 overlap the tensor-core work of step 4. A policy whose output product
+    // is long (Volta m8n8k4) issues them in two groups, the second one behind that product, so that the load
+    // queue is not filled by all 16 loads at once; a policy with a short product (Turing) issues them all
+    // before it, because a delayed second group has less time to land.
+    const bool has_next = i_s + 1 < num_iters;
+    const int32_t next_left = left + kChunk;
+    const int32_t next_valid = min(kChunk, eos - next_left);
+    if (has_next) {
+      pre.load_gate_and_k_tilde_q_tilde(a, head, seq, next_left, next_valid);
+      if (!P::kStaggerPrefetch) {
+        pre.load_k_gate_a_bar_v(a, head, col_start, next_left, next_valid);
+      }
     }
 
     // 4. O -> FP32 output [token][head][128], then H = diag(2^G_last) H_old + Kg^T vd.
     const typename P::OAcc o = P::o_step(sm, scales, lane_ids);
+    if (has_next && P::kStaggerPrefetch) {
+      pre.load_k_gate_a_bar_v(a, head, col_start, next_left, next_valid);
+    }
     P::emit_output(o, a.output, a.num_heads, head, col_start, left, valid_len, lane_ids);
     state.decay_rows(sm, lane_ids);
     P::update_state(sm, state, lane_ids);

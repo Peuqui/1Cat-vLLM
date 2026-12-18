@@ -162,16 +162,42 @@ constexpr int kTile = 4;
 constexpr int kTilesPerChunk = kChunk / kTile;
 constexpr int kLowerTiles = kTilesPerChunk * (kTilesPerChunk - 1) / 2;
 constexpr int kSliceChannels = 16;
-constexpr int kSliceStride = kSliceChannels + 1;  // odd: the column walks hit different banks
+constexpr int kSliceRowStride = kChunk + 4;  // floats per channel plane; a multiple of 4 for the float4 reads
 constexpr int kSliceQuads = kSliceChannels / 4;
-constexpr int kDiagonalThreads = 32;  // warp 0
+// Warps 6 and 7: the 16 diagonal tiles, each cut into two row sets (rows 0 and 3: 5 of the 10 products, rows 1
+// and 2: 5) and two channel halves of every slice. One element keeps one chain over the channels of its half,
+// so cutting by rows changes no sum.
+constexpr int kDiagonalThreads = 64;
+constexpr int kDiagonalFirstThread = kWyThreads - kDiagonalThreads;
 
-struct SliceBuffers {
-  float g[kChunk][kSliceStride];
-  float q[kChunk][kSliceStride];
-  float k[kChunk][kSliceStride];
-  float kh[kChunk][kSliceStride];  // k 2^(gn - G) with gn = G of the last row of the tile of the row
+// The slice is stored channel-major: plane [channel][row]. The intra-chunk tiles read the four consecutive
+// rows 4 t .. 4 t + 3 of one channel, which are one 16-byte vector here (a [row][channel] layout needs four
+// scalar loads whose addresses sit 4 x stride apart and meet in 2- to 4-way bank conflicts). The staging
+// writes and the gate scan walk the rows of a channel, which are consecutive words. In the planes of the
+// channels 8..15 the rows are exchanged in groups of 8 (slice_row): the staging threads hold 8 rows of 4
+// channel quads, and without the exchange the quads 0 and 2 (and 1 and 3), 8 channels = 544 words apart,
+// share their banks.
+struct alignas(16) SliceBuffers {
+  float g[kSliceChannels][kSliceRowStride];
+  float q[kSliceChannels][kSliceRowStride];
+  float k[kSliceChannels][kSliceRowStride];
+  float kh[kSliceChannels][kSliceRowStride];  // k 2^(gn - G) with gn = G of the last row of the tile of the row
+  float gn[kSliceChannels][kTilesPerChunk + 1];   // gn of every column tile: the G of its (clamped) last row
 };
+
+__device__ __forceinline__ int slice_row(int channel, int row) {
+  return row ^ (((channel >> 3) & 1) << 3);
+}
+
+// The four rows 4 t .. 4 t + 3 of a channel plane; `row0` is a multiple of 4, which slice_row keeps.
+__device__ __forceinline__ void load_rows4(const float (*plane)[kSliceRowStride], int channel, int row0,
+                                           float (&out)[4]) {
+  const float4 v = *reinterpret_cast<const float4*>(&plane[channel][slice_row(channel, row0)]);
+  out[0] = v.x;
+  out[1] = v.y;
+  out[2] = v.z;
+  out[3] = v.w;
+}
 
 // The inversion tile alone. Its scratch (32 x kInvStride, the s_tmp of invert_unit_lower_64) lives in the upper
 // right 32 x 32 block of the tile itself: the inversion never reads or writes strictly above the diagonal,
@@ -183,7 +209,7 @@ struct InverseBuffers {
 };
 
 // The slices are dead when the inversion starts, so both share the memory.
-union WyBuffers {
+union alignas(16) WyBuffers {
   SliceBuffers slice;
   InverseBuffers inverse;
 };
@@ -293,9 +319,10 @@ __device__ __forceinline__ void stage_raw(SliceBuffers& sm, const PrepArgs& a, c
     }
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      sm.g[r][c4 + i] = step[i];
-      sm.q[r][c4 + i] = qv[i];
-      sm.k[r][c4 + i] = kv[i];
+      const int c = c4 + i;
+      sm.g[c][slice_row(c, r)] = step[i];
+      sm.q[c][slice_row(c, r)] = qv[i];
+      sm.k[c][slice_row(c, r)] = kv[i];
     }
   }
 }
@@ -311,13 +338,18 @@ __device__ __forceinline__ void stage_tiles(SliceBuffers& sm, const PrepArgs& a,
     float g[4], kt[4], qt[4], kg[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      g[i] = sm.g[r][c4 + i];
-      const float k = sm.k[r][c4 + i], q = sm.q[r][c4 + i];
-      sm.kh[r][c4 + i] = k * exp2f(sm.g[ref][c4 + i] - g[i]);
+      const int c = c4 + i;
+      g[i] = sm.g[c][slice_row(c, r)];
+      const float k = sm.k[c][slice_row(c, r)], q = sm.q[c][slice_row(c, r)];
+      const float gn = sm.g[c][slice_row(c, ref)];
+      sm.kh[c][slice_row(c, r)] = k * exp2f(gn - g[i]);
+      if (r % kTile == 0) {
+        sm.gn[c][r / kTile] = gn;  // read once per channel by the lower tiles instead of a scalar row walk
+      }
       const float decay = exp2f(g[i]);
       kt[i] = k * decay;
       qt[i] = q * decay;
-      kg[i] = k * exp2f(sm.g[len - 1][c4 + i] - g[i]);
+      kg[i] = k * exp2f(sm.g[c][slice_row(c, len - 1)] - g[i]);
     }
     if (r < len) {
       const int64_t col = slice * kSliceChannels + c4;
@@ -338,7 +370,7 @@ __device__ __forceinline__ void stage_tiles(SliceBuffers& sm, const PrepArgs& a,
 __device__ __forceinline__ void scan_gate(SliceBuffers& sm) {
   const int warp = threadIdx.x / kLanes, lane = threadIdx.x % kLanes;
   for (int c = warp; c < kSliceChannels; c += kWyThreads / kLanes) {
-    float lo = sm.g[lane][c], hi = sm.g[lane + kLanes][c];
+    float lo = sm.g[c][slice_row(c, lane)], hi = sm.g[c][slice_row(c, lane + kLanes)];
 #pragma unroll
     for (int offset = 1; offset < kLanes; offset <<= 1) {
       const float from_lo = __shfl_up_sync(0xffffffffu, lo, offset);
@@ -349,8 +381,32 @@ __device__ __forceinline__ void scan_gate(SliceBuffers& sm) {
       }
     }
     hi += __shfl_sync(0xffffffffu, lo, kLanes - 1);
-    sm.g[lane][c] = lo * kRcpLn2;
-    sm.g[lane + kLanes][c] = hi * kRcpLn2;
+    sm.g[c][slice_row(c, lane)] = lo * kRcpLn2;
+    sm.g[c][slice_row(c, lane + kLanes)] = hi * kRcpLn2;
+  }
+}
+
+// The 8 channels of a slice from c_begin on, for the rows kRowA and kRowB of a diagonal tile (row tile ==
+// column tile). The decay is evaluated element by element: the exponent is masked by never forming the
+// discarded half.
+template <int kRowA, int kRowB>
+__device__ __forceinline__ void diagonal_channels(const SliceBuffers& sm, int row0, int c_begin,
+                                                  float (&acc_a)[kTile][kTile], float (&acc_q)[kTile][kTile]) {
+#pragma unroll 2
+  for (int c = c_begin; c < c_begin + kSliceChannels / 2; ++c) {
+    float gi[kTile], qi[kTile], ki[kTile];
+    load_rows4(sm.g, c, row0, gi);
+    load_rows4(sm.q, c, row0, qi);
+    load_rows4(sm.k, c, row0, ki);
+#pragma unroll
+    for (int r : {kRowA, kRowB}) {
+#pragma unroll
+      for (int s = 0; s <= r; ++s) {
+        const float kj_decayed = ki[s] * exp2f(gi[r] - gi[s]);
+        acc_a[r][s] = fmaf(ki[r], kj_decayed, acc_a[r][s]);
+        acc_q[r][s] = fmaf(qi[r], kj_decayed, acc_q[r][s]);
+      }
+    }
   }
 }
 
@@ -372,23 +428,23 @@ __global__ __launch_bounds__(kWyThreads, 3) void kda_chunk_prep_kernel(const Pre
   const float gate_scale = expf(a.a_log[head]);
   prepare_rows(a, t_begin, len, head, s_q_scale, s_k_scale, s_beta);
 
-  const bool diagonal = tid < kDiagonalThreads;
+  const bool diagonal = tid >= kDiagonalFirstThread;
   int ti = 0, tj = 0;
-  int c_begin = 0, c_end = kSliceChannels;
+  int c_begin = 0;
+  bool inner_rows = false;
   bool active = true;
   if (diagonal) {
     ti = tj = lane & (kTilesPerChunk - 1);
     c_begin = (lane >> 4) * (kSliceChannels / 2);
-    c_end = c_begin + kSliceChannels / 2;
+    inner_rows = tid >= kDiagonalFirstThread + kLanes;
   } else {
-    active = tid - kDiagonalThreads < kLowerTiles;
+    active = tid < kLowerTiles;
     if (active) {
-      lower_tile_of(tid - kDiagonalThreads, ti, tj);
+      lower_tile_of(tid, ti, tj);
     }
   }
   const int row0 = ti * kTile;
   const int col0 = tj * kTile;
-  const int gn_row = min(col0 + kTile - 1, len - 1);
 
   float acc_a[kTile][kTile], acc_q[kTile][kTile];
 #pragma unroll
@@ -413,38 +469,27 @@ __global__ __launch_bounds__(kWyThreads, 3) void kda_chunk_prep_kernel(const Pre
       continue;
     }
     if (diagonal) {
-#pragma unroll 2
-      for (int c = c_begin; c < c_end; ++c) {
-        float gi[kTile], qi[kTile], ki[kTile], gj[kTile], kj[kTile];
-#pragma unroll
-        for (int r = 0; r < kTile; ++r) {
-          gi[r] = sm.g[row0 + r][c];
-          qi[r] = sm.q[row0 + r][c];
-          ki[r] = sm.k[row0 + r][c];
-          gj[r] = sm.g[col0 + r][c];
-          kj[r] = sm.k[col0 + r][c];
-        }
-#pragma unroll
-        for (int r = 0; r < kTile; ++r) {
-#pragma unroll
-          for (int s = 0; s <= r; ++s) {  // the exponent is masked by never forming the discarded half
-            const float kj_decayed = kj[s] * exp2f(gi[r] - gj[s]);
-            acc_a[r][s] = fmaf(ki[r], kj_decayed, acc_a[r][s]);
-            acc_q[r][s] = fmaf(qi[r], kj_decayed, acc_q[r][s]);
-          }
-        }
+      // The row set is warp-uniform; each set is its own code path so that the accumulators of the rows
+      // the warp does not hold are never live.
+      if (inner_rows) {
+        diagonal_channels<1, 2>(sm, row0, c_begin, acc_a, acc_q);
+      } else {
+        diagonal_channels<0, 3>(sm, row0, c_begin, acc_a, acc_q);
       }
     } else {
 #pragma unroll 2
       for (int c = 0; c < kSliceChannels; ++c) {
-        const float gn = sm.g[gn_row][c];
-        float qt[kTile], kt[kTile], kh[kTile];
+        const float gn = sm.gn[c][tj];
+        float gi[kTile], qi[kTile], ki[kTile], qt[kTile], kt[kTile], kh[kTile];
+        load_rows4(sm.g, c, row0, gi);
+        load_rows4(sm.q, c, row0, qi);
+        load_rows4(sm.k, c, row0, ki);
+        load_rows4(sm.kh, c, col0, kh);
 #pragma unroll
         for (int r = 0; r < kTile; ++r) {
-          const float to_ref = exp2f(sm.g[row0 + r][c] - gn);
-          qt[r] = sm.q[row0 + r][c] * to_ref;
-          kt[r] = sm.k[row0 + r][c] * to_ref;
-          kh[r] = sm.kh[col0 + r][c];
+          const float to_ref = exp2f(gi[r] - gn);
+          qt[r] = qi[r] * to_ref;
+          kt[r] = ki[r] * to_ref;
         }
 #pragma unroll
         for (int r = 0; r < kTile; ++r) {
@@ -473,6 +518,9 @@ __global__ __launch_bounds__(kWyThreads, 3) void kda_chunk_prep_kernel(const Pre
   if (active && !(diagonal && lane >= kTilesPerChunk)) {
 #pragma unroll
     for (int r = 0; r < kTile; ++r) {
+      if (diagonal && (inner_rows ? (r == 0 || r == 3) : (r == 1 || r == 2))) {  // the rows of the other warp
+        continue;
+      }
       const int i = row0 + r;
       float p_vals[kTile];
 #pragma unroll
@@ -518,16 +566,40 @@ __global__ __launch_bounds__(kWyThreads, 3) void kda_chunk_prep_kernel(const Pre
 // the u product and is overwritten by Q~ after it, `s_b` holds Kg. Three tiles would need 78 KiB.
 // This kernel also runs on Turing when the Turing kernel is not selected (see kda_chunk_dispatch.hpp).
 struct VoltaMma {
+  static constexpr bool kStaggerPrefetch = true;
+
   struct __align__(16) Smem {
     __half s_a[64][136];  // K~, then Q~ (136 = 128 + 8 halves of padding against bank conflicts)
     __half s_b[64][136];  // Kg
     __half s_ap[64][72];  // A_bar, then P
-    __half s_h[128][32];  // H_old scaled to FP16, [K][V slice]
+    __half s_h[128][32];  // H_old scaled to FP16, [K][V slice]; the three 32-column tiles are swizzled, see swz()
     __half s_v[64][32];   // V, then u
     __half s_vd[64][32];  // vd
     float s_decay[128];   // 2^G_last of the chunk per K channel
     float warp_max[8][4]; // max |H| per warp and 8-column quad, input of slice_q_scale
   };
+
+  // Bank swizzle of the 32-column tiles (s_h, s_v, s_vd): the column index of row `row` is XORed with
+  // swz(row). A row is 64 bytes, so rows two apart share their banks; the B fragments read four consecutive
+  // rows (vk = 0..3) with the same columns and met in a 2-way conflict. Toggling the 8-byte slot of bit 1 of
+  // the row index separates rows 0 and 2 (and 1 and 3) inside a half warp. Bit 2 of the row index (constant
+  // inside one B-fragment load) separates the rows 0 and 4 that the half2 stores of the accumulators (r_off 0
+  // and 4) put on the same banks. Every access of these tiles goes through it; only the position of a column
+  // changes, never a value or the order of a sum.
+  __device__ __forceinline__ static int32_t swz(int32_t row) { return (((row >> 1) ^ (row >> 2)) & 1) << 2; }
+
+  // V of the CTA's 32 columns for token row tid >> 2: two 8-byte halves, because the swizzle can swap them.
+  __device__ __forceinline__ static void stage_v(Smem& sm, int32_t tid, const uint4& v) {
+    const int32_t row = tid >> 2, col = (tid & 3) * 8, s = swz(row);
+    *reinterpret_cast<uint2*>(&sm.s_v[row][col ^ s]) = make_uint2(v.x, v.y);
+    *reinterpret_cast<uint2*>(&sm.s_v[row][(col + 4) ^ s]) = make_uint2(v.z, v.w);
+  }
+
+  // Element (row, col) of a swizzled 32-column tile.
+  template <class Half>
+  __device__ __forceinline__ static Half* tile_at(Half (*tile)[32], int32_t row, int32_t col) {
+    return &tile[row][col ^ swz(row)];
+  }
 
   struct Lane {
     int32_t warp, lane, quad, mma_row, r_off, c_b, vn_col, vk, am, kb0, kb1, sb, sr0, sr2;
@@ -602,8 +674,16 @@ struct VoltaMma {
     }
 
     __device__ __forceinline__ void stage_half(Smem& sm, const Scales& sc, const Lane& l) const {
-      h0.store_scaled_half_smem(&sm.s_h[0][0], kRecBv, l.warp * 16 + 0, l.r_off, l.r_off + 2, l.c_b, sc.inv_s_scale);
-      h1.store_scaled_half_smem(&sm.s_h[0][0], kRecBv, l.warp * 16 + 8, l.r_off, l.r_off + 2, l.c_b, sc.inv_s_scale);
+      auto store_tile = [&](const GdnMma8x32& acc, int32_t k0) {
+        const int32_t r_e = k0 + l.r_off, r_o = r_e + 2;
+        const float inv = sc.inv_s_scale;
+        *reinterpret_cast<half2*>(tile_at(sm.s_h, r_e, l.c_b + 0)) = __floats2half2_rn(acc.v0 * inv, acc.v1 * inv);
+        *reinterpret_cast<half2*>(tile_at(sm.s_h, r_e, l.c_b + 4)) = __floats2half2_rn(acc.v4 * inv, acc.v5 * inv);
+        *reinterpret_cast<half2*>(tile_at(sm.s_h, r_o, l.c_b + 0)) = __floats2half2_rn(acc.v2 * inv, acc.v3 * inv);
+        *reinterpret_cast<half2*>(tile_at(sm.s_h, r_o, l.c_b + 4)) = __floats2half2_rn(acc.v6 * inv, acc.v7 * inv);
+      };
+      store_tile(h0, l.warp * 16 + 0);
+      store_tile(h1, l.warp * 16 + 8);
     }
 
     __device__ __forceinline__ void decay_rows(const Smem& sm, const Lane& l) {
@@ -621,8 +701,8 @@ struct VoltaMma {
 #pragma unroll
     for (int32_t k_off = 0; k_off < kHeadDim; k_off += 8) {
       const uint4 ka = *reinterpret_cast<const uint4*>(&a_tile[l.sb + l.mma_row][k_off]);
-      const uint2 hb0 = *reinterpret_cast<const uint2*>(&sm.s_h[k_off + l.vk][l.vn_col]);
-      const uint2 hb1 = *reinterpret_cast<const uint2*>(&sm.s_h[k_off + 4 + l.vk][l.vn_col]);
+      const uint2 hb0 = *reinterpret_cast<const uint2*>(tile_at(sm.s_h, k_off + l.vk, l.vn_col));
+      const uint2 hb1 = *reinterpret_cast<const uint2*>(tile_at(sm.s_h, k_off + 4 + l.vk, l.vn_col));
       acc.mma_rr(ka.x, ka.y, hb0.x, hb0.y);
       acc1.mma_rr(ka.z, ka.w, hb1.x, hb1.y);
     }
@@ -635,14 +715,18 @@ struct VoltaMma {
     GdnMma8x32 u_acc;
     u_acc.zero();
     times_state(sm, l, u_acc, sm.s_a);
-    const float2 v01 = __half22float2(*reinterpret_cast<const half2*>(&sm.s_v[l.sr0][l.c_b + 0]));
-    const float2 v23 = __half22float2(*reinterpret_cast<const half2*>(&sm.s_v[l.sr2][l.c_b + 0]));
-    const float2 v45 = __half22float2(*reinterpret_cast<const half2*>(&sm.s_v[l.sr0][l.c_b + 4]));
-    const float2 v67 = __half22float2(*reinterpret_cast<const half2*>(&sm.s_v[l.sr2][l.c_b + 4]));
-    *reinterpret_cast<half2*>(&sm.s_v[l.sr0][l.c_b + 0]) = clamp_to_half2(v01.x - sc.s_scale * u_acc.v0, v01.y - sc.s_scale * u_acc.v1);
-    *reinterpret_cast<half2*>(&sm.s_v[l.sr2][l.c_b + 0]) = clamp_to_half2(v23.x - sc.s_scale * u_acc.v2, v23.y - sc.s_scale * u_acc.v3);
-    *reinterpret_cast<half2*>(&sm.s_v[l.sr0][l.c_b + 4]) = clamp_to_half2(v45.x - sc.s_scale * u_acc.v4, v45.y - sc.s_scale * u_acc.v5);
-    *reinterpret_cast<half2*>(&sm.s_v[l.sr2][l.c_b + 4]) = clamp_to_half2(v67.x - sc.s_scale * u_acc.v6, v67.y - sc.s_scale * u_acc.v7);
+    half2* const p01 = reinterpret_cast<half2*>(tile_at(sm.s_v, l.sr0, l.c_b + 0));
+    half2* const p23 = reinterpret_cast<half2*>(tile_at(sm.s_v, l.sr2, l.c_b + 0));
+    half2* const p45 = reinterpret_cast<half2*>(tile_at(sm.s_v, l.sr0, l.c_b + 4));
+    half2* const p67 = reinterpret_cast<half2*>(tile_at(sm.s_v, l.sr2, l.c_b + 4));
+    const float2 v01 = __half22float2(*p01);
+    const float2 v23 = __half22float2(*p23);
+    const float2 v45 = __half22float2(*p45);
+    const float2 v67 = __half22float2(*p67);
+    *p01 = clamp_to_half2(v01.x - sc.s_scale * u_acc.v0, v01.y - sc.s_scale * u_acc.v1);
+    *p23 = clamp_to_half2(v23.x - sc.s_scale * u_acc.v2, v23.y - sc.s_scale * u_acc.v3);
+    *p45 = clamp_to_half2(v45.x - sc.s_scale * u_acc.v4, v45.y - sc.s_scale * u_acc.v5);
+    *p67 = clamp_to_half2(v67.x - sc.s_scale * u_acc.v6, v67.y - sc.s_scale * u_acc.v7);
   }
 
   // acc += sum over the 64 tokens of P_or_Abar[rows of this warp][k] * rhs[k][cols].
@@ -653,8 +737,8 @@ struct VoltaMma {
 #pragma unroll
     for (int32_t k_off = 0; k_off < kChunk; k_off += 8) {
       const uint4 pa = *reinterpret_cast<const uint4*>(&sm.s_ap[l.sb + l.mma_row][k_off]);
-      const uint2 b0 = *reinterpret_cast<const uint2*>(&rhs[k_off + l.vk][l.vn_col]);
-      const uint2 b1 = *reinterpret_cast<const uint2*>(&rhs[k_off + 4 + l.vk][l.vn_col]);
+      const uint2 b0 = *reinterpret_cast<const uint2*>(tile_at(rhs, k_off + l.vk, l.vn_col));
+      const uint2 b1 = *reinterpret_cast<const uint2*>(tile_at(rhs, k_off + 4 + l.vk, l.vn_col));
       acc.mma_rr(pa.x, pa.y, b0.x, b0.y);
       acc1.mma_rr(pa.z, pa.w, b1.x, b1.y);
     }
@@ -672,10 +756,10 @@ struct VoltaMma {
   }
 
   __device__ __forceinline__ static void vd_store(Smem& sm, const VdAcc& vd, const Lane& l) {
-    *reinterpret_cast<half2*>(&sm.s_vd[l.sr0][l.c_b + 0]) = clamp_to_half2(vd.v0, vd.v1);
-    *reinterpret_cast<half2*>(&sm.s_vd[l.sr2][l.c_b + 0]) = clamp_to_half2(vd.v2, vd.v3);
-    *reinterpret_cast<half2*>(&sm.s_vd[l.sr0][l.c_b + 4]) = clamp_to_half2(vd.v4, vd.v5);
-    *reinterpret_cast<half2*>(&sm.s_vd[l.sr2][l.c_b + 4]) = clamp_to_half2(vd.v6, vd.v7);
+    *reinterpret_cast<half2*>(tile_at(sm.s_vd, l.sr0, l.c_b + 0)) = clamp_to_half2(vd.v0, vd.v1);
+    *reinterpret_cast<half2*>(tile_at(sm.s_vd, l.sr2, l.c_b + 0)) = clamp_to_half2(vd.v2, vd.v3);
+    *reinterpret_cast<half2*>(tile_at(sm.s_vd, l.sr0, l.c_b + 4)) = clamp_to_half2(vd.v4, vd.v5);
+    *reinterpret_cast<half2*>(tile_at(sm.s_vd, l.sr2, l.c_b + 4)) = clamp_to_half2(vd.v6, vd.v7);
   }
 
   using OAcc = GdnMma8x32;
@@ -712,7 +796,7 @@ struct VoltaMma {
   __device__ __forceinline__ static void update_state(const Smem& sm, State& state, const Lane& l) {
 #pragma unroll
     for (int32_t k_off = 0; k_off < kChunk; k_off += 4) {
-      const uint2 vnb = *reinterpret_cast<const uint2*>(&sm.s_vd[k_off + l.vk][l.vn_col]);
+      const uint2 vnb = *reinterpret_cast<const uint2*>(tile_at(sm.s_vd, k_off + l.vk, l.vn_col));
       const uint2 ka0 = *reinterpret_cast<const uint2*>(&sm.s_b[k_off + l.vk][l.kb0]);
       const uint2 ka1 = *reinterpret_cast<const uint2*>(&sm.s_b[k_off + l.vk][l.kb1]);
       state.h0.mma_cr(ka0.x, ka0.y, vnb.x, vnb.y);
