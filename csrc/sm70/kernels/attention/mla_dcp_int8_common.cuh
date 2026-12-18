@@ -24,24 +24,6 @@ static __device__ __forceinline__ int32_t mla_dcp_filter_block(
   return ((vb & dcp_mask) == dcp_rank) ? (vb >> dcp_shift) : -1;
 }
 
-static __device__ __forceinline__ uint4 dequant_i8x8_to_h2x4(uint2 raw8,
-                                                             float sc) {
-  const int32_t w0 = static_cast<int32_t>(raw8.x),
-                w1 = static_cast<int32_t>(raw8.y);
-  const half2 h0 = __floats2half2_rn(float(int8_t(w0 & 0xFF)) * sc,
-                                     float(int8_t((w0 >> 8) & 0xFF)) * sc);
-  const half2 h1 = __floats2half2_rn(float(int8_t((w0 >> 16) & 0xFF)) * sc,
-                                     float(int8_t((w0 >> 24) & 0xFF)) * sc);
-  const half2 h2 = __floats2half2_rn(float(int8_t(w1 & 0xFF)) * sc,
-                                     float(int8_t((w1 >> 8) & 0xFF)) * sc);
-  const half2 h3 = __floats2half2_rn(float(int8_t((w1 >> 16) & 0xFF)) * sc,
-                                     float(int8_t((w1 >> 24) & 0xFF)) * sc);
-  return make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
-                    *reinterpret_cast<const uint32_t*>(&h1),
-                    *reinterpret_cast<const uint32_t*>(&h2),
-                    *reinterpret_cast<const uint32_t*>(&h3));
-}
-
 static __device__ __forceinline__ void mla_dcp_compact_keys(
     int lane, int32_t seq, int32_t pos, int32_t slot, int32_t tok,
     int32_t window_size, int32_t ratio, int32_t block_size,

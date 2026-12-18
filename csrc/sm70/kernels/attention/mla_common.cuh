@@ -50,6 +50,27 @@ static __device__ __forceinline__ float v41_attn_fp8_round(float value) {
 
 namespace onecat::mla_detail {
 
+// Per-64-group INT8 latent/pool rows (`onecat_attn_paged_latent_write_int8`)
+// dequantised to FP16 pairs: one place for the DCP attention, the INT8
+// indexer and the GLM latent attention, so all three read the format alike.
+static __device__ __forceinline__ uint4 dequant_i8x8_to_h2x4(uint2 raw8,
+                                                             float sc) {
+  const int32_t w0 = static_cast<int32_t>(raw8.x),
+                w1 = static_cast<int32_t>(raw8.y);
+  const half2 h0 = __floats2half2_rn(float(int8_t(w0 & 0xFF)) * sc,
+                                     float(int8_t((w0 >> 8) & 0xFF)) * sc);
+  const half2 h1 = __floats2half2_rn(float(int8_t((w0 >> 16) & 0xFF)) * sc,
+                                     float(int8_t((w0 >> 24) & 0xFF)) * sc);
+  const half2 h2 = __floats2half2_rn(float(int8_t(w1 & 0xFF)) * sc,
+                                     float(int8_t((w1 >> 8) & 0xFF)) * sc);
+  const half2 h3 = __floats2half2_rn(float(int8_t((w1 >> 16) & 0xFF)) * sc,
+                                     float(int8_t((w1 >> 24) & 0xFF)) * sc);
+  return make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
+                    *reinterpret_cast<const uint32_t*>(&h1),
+                    *reinterpret_cast<const uint32_t*>(&h2),
+                    *reinterpret_cast<const uint32_t*>(&h3));
+}
+
 OnecatStatus launch_v41_mhc_transition_sh5(
     const void* prev_block_out, float* hidden_inout_fp32,
     const float* prev_post_fp32, const float* prev_comb_fp32,

@@ -27,28 +27,6 @@ __device__ __forceinline__ int32_t idx_dcp_filter_block(
   return -1;
 }
 
-__device__ __forceinline__ uint4 idx_dequant_i8x8_to_h2x4(uint2 raw8,
-                                                          float scale) {
-  const int32_t w0 = static_cast<int32_t>(raw8.x);
-  const int32_t w1 = static_cast<int32_t>(raw8.y);
-  const half2 h0 = __floats2half2_rn(
-      static_cast<float>(static_cast<int8_t>(w0 & 0xFF)) * scale,
-      static_cast<float>(static_cast<int8_t>((w0 >> 8) & 0xFF)) * scale);
-  const half2 h1 = __floats2half2_rn(
-      static_cast<float>(static_cast<int8_t>((w0 >> 16) & 0xFF)) * scale,
-      static_cast<float>(static_cast<int8_t>((w0 >> 24) & 0xFF)) * scale);
-  const half2 h2 = __floats2half2_rn(
-      static_cast<float>(static_cast<int8_t>(w1 & 0xFF)) * scale,
-      static_cast<float>(static_cast<int8_t>((w1 >> 8) & 0xFF)) * scale);
-  const half2 h3 = __floats2half2_rn(
-      static_cast<float>(static_cast<int8_t>((w1 >> 16) & 0xFF)) * scale,
-      static_cast<float>(static_cast<int8_t>((w1 >> 24) & 0xFF)) * scale);
-  return make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
-                    *reinterpret_cast<const uint32_t*>(&h1),
-                    *reinterpret_cast<const uint32_t*>(&h2),
-                    *reinterpret_cast<const uint32_t*>(&h3));
-}
-
 // Fast zero-I2F PRMT + FP16 HADD2/HMUL2 dequant of 8 signed int8s -> 4x half2.
 // Exact for all int8 in [-128, 127]: (u8 ^ 0x80) placed into FP16 1024.0 mantissa,
 // minus 1152.0 (0xE480), times FP16 scale. Extreme scales fall back to FP32 path.
@@ -79,7 +57,7 @@ __device__ __forceinline__ uint4 idx_dequant_i8x8_fast(uint2 raw8,
                       *reinterpret_cast<const uint32_t*>(&h2),
                       *reinterpret_cast<const uint32_t*>(&h3));
   }
-  return idx_dequant_i8x8_to_h2x4(raw8, scale);
+  return onecat::mla_detail::dequant_i8x8_to_h2x4(raw8, scale);
 }
 
 __device__ __forceinline__ __half idx_neg_inf_half() {
