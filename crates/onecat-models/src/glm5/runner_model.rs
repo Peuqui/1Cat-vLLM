@@ -154,4 +154,16 @@ impl ModelRunner for Glm5Runner {
     fn usable_gdn_slots(&self) -> usize {
         self.kda_pool.usable_slots
     }
+
+    fn num_gdn_prefix_slots(&self) -> usize {
+        self.kda_pool.prefix_slots
+    }
+
+    fn restore_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
+        self.kda_pool.restore_prefix_states_main(copies, stream)
+    }
+
+    fn save_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
+        self.kda_pool.save_prefix_states(copies, stream)
+    }
 }

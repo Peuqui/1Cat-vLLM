@@ -9,6 +9,7 @@ impl RadixCache {
     pub(crate) fn assert_invariants(&self) {
         let (mut scanned_blocks, mut scanned_evict, mut scanned_nodes) = (0, 0, 0);
         let (mut expected_hashes, mut expected_leaves) = (HashMap::new(), BTreeSet::new());
+        let mut expected_wasteful = BTreeSet::new();
         for (id, slot) in self.nodes.iter().enumerate() {
             let Some(node) = slot else {
                 continue;
@@ -32,6 +33,9 @@ impl RadixCache {
                 scanned_evict += node.blocks.len();
                 if node.children.is_empty() {
                     expected_leaves.insert((node.last_access_tick, id));
+                    if node.keys.len() > node.last_anchor_len {
+                        expected_wasteful.insert((node.last_access_tick, id));
+                    }
                 }
                 for &cid in node.children.values() {
                     assert_eq!(
@@ -44,6 +48,11 @@ impl RadixCache {
             for &k in &node.keys {
                 assert!(expected_hashes.insert(k, id).is_none(), "duplicate key {k}");
             }
+            assert_eq!(
+                node.last_anchor_len,
+                self.last_anchor_in(&node.keys),
+                "node {id}: stale last_anchor_len"
+            );
         }
         assert_eq!(
             (scanned_nodes, scanned_blocks, scanned_evict),
@@ -51,6 +60,12 @@ impl RadixCache {
         );
         assert_eq!(expected_hashes, self.hash_to_node);
         assert_eq!(expected_leaves, self.evictable_leaves);
+        assert_eq!(expected_wasteful, self.evictable_wasteful);
+        assert!(
+            self.anchors
+                .iter()
+                .all(|h| self.hash_to_node.contains_key(h))
+        );
     }
 }
 
@@ -254,4 +269,96 @@ fn hot_entries_top_k_matches_full_hot_entries_prefix() {
         full2.iter().copied().take(64).collect::<Vec<_>>()
     );
     tree.assert_invariants();
+}
+
+fn chain(seed: u64, len: u64) -> Vec<u64> {
+    (1..=len)
+        .map(|i| (seed * 1000 + i).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .collect()
+}
+
+/// Inserts `keys` as an unpinned chain; block ids are `first_block..`.
+fn insert_unpinned(tree: &mut RadixCache, keys: &[u64], first_block: i32) {
+    let blocks: Vec<i32> = (first_block..first_block + keys.len() as i32).collect();
+    let (leaf, _) = tree.insert_from(None, keys, &blocks, true);
+    if let Some(id) = leaf {
+        tree.dec_lock_ref(id);
+    }
+}
+
+#[test]
+fn chains_without_state_anchor_are_evicted_before_older_anchored_chains() {
+    let mut tree = RadixCache::new();
+    let anchored = chain(1, 8);
+    let unanchored = chain(2, 8);
+    insert_unpinned(&mut tree, &anchored, 0);
+    insert_unpinned(&mut tree, &unanchored, 100);
+    assert!(tree.set_state_anchor(anchored[7]));
+    tree.assert_invariants();
+
+    // Plain LRU would take the older (anchored) chain; its blocks are the only ones a hybrid
+    // model can resume from, so the newer chain without any checkpoint goes first.
+    let evicted = tree.evict_blocks(8);
+    assert_eq!(evicted.hashes.len(), 8);
+    assert!(evicted.hashes.iter().all(|h| unanchored.contains(h)));
+    assert!(anchored.iter().all(|&h| tree.contains_hash(h)));
+    tree.assert_invariants();
+
+    let evicted = tree.evict_blocks(1);
+    assert_eq!(evicted.hashes, vec![anchored[7]]);
+    assert!(!tree.is_state_anchor(anchored[7]));
+    tree.assert_invariants();
+}
+
+#[test]
+fn blocks_behind_the_last_anchor_of_a_chain_go_first() {
+    let mut tree = RadixCache::new();
+    let session = chain(3, 10);
+    let other = chain(4, 6);
+    insert_unpinned(&mut tree, &other, 100);
+    insert_unpinned(&mut tree, &session, 0);
+    assert!(tree.set_state_anchor(session[5]));
+    assert!(tree.set_state_anchor(other[5]));
+    tree.assert_invariants();
+
+    // `other` is older, but `session` has 4 blocks behind its anchor (the generated tail): they go
+    // first, and the anchored blocks of both chains stay.
+    let evicted = tree.evict_blocks(4);
+    let mut lost = evicted.hashes.clone();
+    lost.sort_unstable();
+    let mut tail = session[6..].to_vec();
+    tail.sort_unstable();
+    assert_eq!(lost, tail);
+    assert!(session[..6].iter().all(|&h| tree.contains_hash(h)));
+    tree.assert_invariants();
+
+    // Without worthless blocks left, the oldest anchored chain loses blocks from its end.
+    let evicted = tree.evict_blocks(1);
+    assert_eq!(evicted.hashes, vec![other[5]]);
+    tree.assert_invariants();
+}
+
+#[test]
+fn anchor_bookkeeping_survives_splits_clears_and_missing_hashes() {
+    let mut tree = RadixCache::new();
+    let long = chain(5, 12);
+    insert_unpinned(&mut tree, &long, 0);
+    assert!(
+        !tree.set_state_anchor(0xDEAD_BEEF),
+        "unknown hash is no anchor"
+    );
+    assert!(tree.set_state_anchor(long[3]));
+    assert!(tree.set_state_anchor(long[9]));
+    tree.assert_invariants();
+
+    // A diverging chain splits the node at block 6 between the two anchors.
+    let mut diverging = long[..6].to_vec();
+    diverging.extend(chain(6, 4));
+    insert_unpinned(&mut tree, &diverging, 200);
+    tree.assert_invariants();
+
+    assert!(tree.clear_state_anchor(long[9]));
+    assert!(!tree.clear_state_anchor(long[9]));
+    tree.assert_invariants();
+    assert!(tree.is_state_anchor(long[3]));
 }

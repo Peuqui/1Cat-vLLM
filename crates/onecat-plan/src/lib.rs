@@ -34,7 +34,10 @@ pub use backend::{
 };
 pub use capabilities::ModelCapabilities;
 pub use capacity::MIN_KV_BLOCKS;
-pub use config::{DEFAULT_PREFILL_OVERLAP_MIN_TOKENS, EngineConfig, HostMemory, KvCodecKind};
+pub use config::{
+    DEFAULT_PREFILL_OVERLAP_MIN_TOKENS, DEFAULT_PREFIX_SNAPSHOT_SLOTS, EngineConfig, HostMemory,
+    KvCodecKind,
+};
 pub use glm_budget::{
     INDEXER_SCORES_BUDGET_BYTES, glm_state_slots, glm_step_tokens, indexer_ring_tokens,
     indexer_score_rows, kda_slot_bytes, mla_kv_bytes_per_block, mla_slot_bytes,

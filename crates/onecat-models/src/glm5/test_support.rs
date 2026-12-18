@@ -200,7 +200,7 @@ pub(super) fn kda_state(
     usable_slots: usize,
     stream: onecat_ops::OnecatStream,
 ) -> Result<(HybridGdnPool, Glm5KdaState)> {
-    let pool = HybridGdnPool::alloc(sess, &spec.pool_config(1, usable_slots), stream)?;
+    let pool = HybridGdnPool::alloc(sess, &spec.pool_config(1, usable_slots, 0), stream)?;
     let state = Glm5KdaState::from_pool_layer(spec, &pool.layers[0], pool.phys_total_slots)?;
     Ok((pool, state))
 }

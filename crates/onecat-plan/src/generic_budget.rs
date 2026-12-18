@@ -200,7 +200,11 @@ pub(crate) fn compute_generic_vram_budget(
                 0
             };
             let max_swa_window = if mtp_steps > 0 { 1032 } else { 1024 };
-            let num_prefix_slots = if config.enable_prefix_cache { 16 } else { 0 };
+            let num_prefix_slots = if config.enable_prefix_cache {
+                MAX_PREFIX_SNAPSHOT_SLOTS
+            } else {
+                0
+            };
             let layout = crate::Inkling2CacheLayout::resolve(
                 global_main,
                 swa_main,
@@ -279,10 +283,18 @@ pub(crate) fn recurrent_slot_count(
     ((config.max_concurrency + 4) as u64).max(mtp_slots) + 1
 }
 
-/// Prefix-cache snapshot slots of the recurrent state: a 384 MiB budget, at most 16 slots.
+/// Most snapshot slots of the recurrent state any family's prefix cache is given. Each slot anchors
+/// one conversation's replay point or one shared prefix (system prompt) in the scheduler's LRU, so
+/// the useful count follows the conversations that alternate, a handful, not the memory left
+/// over; the GDN families, Inkling2 and GLM (up to its floor of one slot per sequence) share the
+/// cap.
+pub(crate) const MAX_PREFIX_SNAPSHOT_SLOTS: usize = 16;
+
+/// Prefix-cache snapshot slots of the recurrent state: a 384 MiB budget, at most
+/// `MAX_PREFIX_SNAPSHOT_SLOTS` slots.
 pub(crate) fn prefix_snapshot_slots(config: &EngineConfig, slot_bytes: u64) -> u64 {
     if config.enable_prefix_cache && slot_bytes > 0 {
-        ((384 * MIB) / slot_bytes).min(16)
+        ((384 * MIB) / slot_bytes).min(MAX_PREFIX_SNAPSHOT_SLOTS as u64)
     } else {
         0
     }

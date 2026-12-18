@@ -28,12 +28,43 @@ pub enum CheckpointTier {
     Periodic,
 }
 
+/// Eviction class of a cached GDN checkpoint; lower classes are reclaimed first.
+///
+/// Slots are scarce (GLM: a handful), so which checkpoint a new one replaces decides how many
+/// alternating conversations resume without recomputation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum EvictionClass {
+    /// Mid-prompt checkpoint (`CheckpointTier::Periodic`).
+    Periodic,
+    /// Resume point of a conversation that has since cached a longer resume point on the same
+    /// chain: the next turn starts from the newer one, so this one only serves a rewind.
+    Superseded,
+    /// Everything else: the newest resume point of a conversation or a prefix shared by several
+    /// conversations (system prompt).
+    Live,
+}
+
+/// The sequence a new checkpoint slot is for, so its own earlier resume point can make room.
+#[derive(Debug, Clone, Copy)]
+pub struct SlotOwner<'a> {
+    /// Sequence (as registered in the [`PagedKvPool`]) whose checkpoint the slot will hold.
+    pub seq_id: u64,
+    /// Checkpoints whose restore copies are queued in the step that also queues this save. The
+    /// step restores before it saves, so such a checkpoint may be replaced in place.
+    pub restore_pins: &'a [u64],
+}
+
 /// Metadata and payload for one cached hybrid prefix checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HybridPrefixEntry {
     pub state: HybridStateKind,
     pub token_count: usize,
     pub lru_tick: u64,
+    /// Inflation clock of the cache when the checkpoint was last used (aging of its credit).
+    pub credit_base: u64,
+    /// Admissions that resumed from this checkpoint (weights shared prefixes only), counted by
+    /// [`HybridPrefixCache::pin_for_restore`] once the admission holds the checkpoint.
+    pub uses: u64,
     pub ref_count: u32,
     pub tier: CheckpointTier,
 }
@@ -153,6 +184,12 @@ pub struct HybridPrefixCache {
     max_boundary_bytes: usize,
     boundary_bytes_used: usize,
     entries: HashMap<u64, HybridPrefixEntry>,
+    /// `(block_hash, true)` when a checkpoint appeared at `block_hash`, `(block_hash, false)` when
+    /// it went; drained by [`Self::take_anchor_events`] so the KV pool knows which chains matter.
+    anchor_events: Vec<(u64, bool)>,
+    /// Greedy-dual clock: rises to the credit of each evicted live checkpoint, so credit earned
+    /// long ago decays against newer checkpoints.
+    inflation: u64,
     policy: SparseCheckpointPolicy,
     tick: u64,
     hits: AtomicU64,
@@ -187,6 +224,8 @@ impl HybridPrefixCache {
             max_boundary_bytes,
             boundary_bytes_used: 0,
             entries: HashMap::new(),
+            anchor_events: Vec::new(),
+            inflation: 0,
             policy: SparseCheckpointPolicy::default(),
             tick: 0,
             hits: AtomicU64::new(0),
@@ -260,34 +299,86 @@ impl HybridPrefixCache {
             .count()
     }
 
-    /// Allocates a free GDN checkpoint slot for an `Endpoint` checkpoint, evicting LRU
-    /// `Periodic` checkpoints first before falling back to LRU `Endpoint` eviction.
-    pub fn alloc_checkpoint_slot(&mut self) -> Option<i32> {
-        self.alloc_checkpoint_slot_with_tier(CheckpointTier::Endpoint)
+    /// Allocates a free GDN checkpoint slot for an `Endpoint` checkpoint (see
+    /// [`Self::alloc_checkpoint_slot_with_tier`]).
+    pub fn alloc_checkpoint_slot(&mut self, kv_pool: &PagedKvPool) -> Option<i32> {
+        self.alloc_checkpoint_slot_with_tier(CheckpointTier::Endpoint, None, kv_pool)
     }
 
     /// Allocates a free GDN checkpoint slot with tier-aware eviction priority:
-    /// - `Endpoint`: uses free slots, then evicts LRU unpinned `Periodic` GDN slots, then LRU
-    ///   unpinned `Endpoint` GDN slots.
+    /// - `Endpoint`: uses free slots, else reclaims the lowest [`EvictionClass`] among unpinned
+    ///   GDN checkpoints (periodic, then superseded resume points, then the live checkpoint with
+    ///   the least credit, see [`Self::eviction_rank`]).
     /// - `Periodic`: uses free slots, or evicts an older unpinned `Periodic` GDN slot, and
     ///   never evicts an `Endpoint` slot.
-    pub fn alloc_checkpoint_slot_with_tier(&mut self, tier: CheckpointTier) -> Option<i32> {
+    ///
+    /// `owner` is the sequence whose checkpoint the slot is for: the resume point it started from
+    /// is about to be superseded by the new one and is reclaimed first, even while its restore is
+    /// still pinned in the same step.
+    pub fn alloc_checkpoint_slot_with_tier(
+        &mut self,
+        tier: CheckpointTier,
+        owner: Option<SlotOwner<'_>>,
+        kv_pool: &PagedKvPool,
+    ) -> Option<i32> {
         if let Some(slot) = self.free_gdn_slots.pop_front() {
             return Some(slot);
         }
-        if self
-            .evict_one_lru(|_, e| {
-                e.tier == CheckpointTier::Periodic && matches!(e.state, HybridStateKind::GdnSlot(_))
+        let (victim, (class, credit, _)) = self
+            .entries
+            .iter()
+            .filter(|&(&hash, e)| {
+                matches!(e.state, HybridStateKind::GdnSlot(_))
+                    && (tier == CheckpointTier::Endpoint || e.tier == CheckpointTier::Periodic)
+                    && usize::try_from(e.ref_count)
+                        == Ok(owner.map_or(0, |o| restore_pin_count(o.restore_pins, hash)))
             })
-            .is_some()
-        {
-            return self.free_gdn_slots.pop_front();
+            .map(|(&hash, e)| (hash, self.eviction_rank(hash, e, owner, kv_pool)))
+            .min_by_key(|&(_, rank)| rank)?;
+        if class == EvictionClass::Live {
+            self.inflation = self.inflation.max(credit);
         }
-        if tier == CheckpointTier::Periodic {
-            return None;
-        }
-        self.evict_one_lru(|_, e| matches!(e.state, HybridStateKind::GdnSlot(_)))?;
+        self.invalidate_hash(victim)?;
         self.free_gdn_slots.pop_front()
+    }
+
+    /// Orders checkpoints for eviction: class, then credit, then LRU.
+    ///
+    /// Live checkpoints are ranked by greedy-dual credit: the tokens a hit saves, times the number
+    /// of lookups it served if it is a prefix shared by several conversations (a system prompt that
+    /// every new conversation starts from), on top of the cache's inflation clock at its last use.
+    /// The clock rises to the credit of every live victim, so an entry that stops being used loses
+    /// its lead over newer ones. Private resume points are not weighted by uses: each is used once
+    /// and then superseded, so newer ones must not lose against a long-lived one (plain LRU).
+    fn eviction_rank(
+        &self,
+        block_hash: u64,
+        entry: &HybridPrefixEntry,
+        owner: Option<SlotOwner<'_>>,
+        kv_pool: &PagedKvPool,
+    ) -> (EvictionClass, u64, u64) {
+        if entry.tier == CheckpointTier::Periodic {
+            return (EvictionClass::Periodic, 0, entry.lru_tick);
+        }
+        let shared = kv_pool.is_shared_prefix(block_hash);
+        let superseded = !shared
+            && (self.entries.iter().any(|(&other, o)| {
+                o.tier == CheckpointTier::Endpoint
+                    && kv_pool.is_proper_prefix_ancestor(block_hash, other)
+            }) || owner.is_some_and(|o| kv_pool.sequence_extends_block(o.seq_id, block_hash)));
+        if superseded {
+            return (EvictionClass::Superseded, 0, entry.lru_tick);
+        }
+        let uses = 1 + if shared { entry.uses } else { 0 };
+        let credit = entry
+            .credit_base
+            .saturating_add(uses.saturating_mul(entry.token_count as u64));
+        (EvictionClass::Live, credit, entry.lru_tick)
+    }
+
+    /// Drains the checkpoint appearances (`true`) and disappearances (`false`) since the last call.
+    pub fn take_anchor_events(&mut self) -> Vec<(u64, bool)> {
+        std::mem::take(&mut self.anchor_events)
     }
 
     /// Returns an unused GDN checkpoint slot back to the checkpoint free-list.
@@ -298,21 +389,34 @@ impl HybridPrefixCache {
     /// Pins a cached checkpoint so LRU eviction will not reclaim it while in flight.
     pub fn pin(&mut self, block_hash: u64) -> bool {
         let t = self.next_tick();
+        let base = self.inflation;
         if let Some(e) = self.entries.get_mut(&block_hash) {
             e.ref_count = e.ref_count.saturating_add(1);
             e.lru_tick = t;
+            e.credit_base = base;
             true
         } else {
             false
         }
     }
 
+    /// Pins a checkpoint for the restore of an admitted sequence and counts the admission as a use.
+    /// A lookup whose hit is discarded, or whose admission fails and is retried, is not a use.
+    pub fn pin_for_restore(&mut self, block_hash: u64) -> bool {
+        if let Some(e) = self.entries.get_mut(&block_hash) {
+            e.uses += 1;
+        }
+        self.pin(block_hash)
+    }
+
     /// Releases one pin reference on a cached checkpoint.
     pub fn unpin(&mut self, block_hash: u64) -> bool {
         let t = self.next_tick();
+        let base = self.inflation;
         if let Some(e) = self.entries.get_mut(&block_hash) {
             e.ref_count = e.ref_count.saturating_sub(1);
             e.lru_tick = t;
+            e.credit_base = base;
             true
         } else {
             false
@@ -322,8 +426,10 @@ impl HybridPrefixCache {
     /// Refreshes LRU recency for `block_hash` without modifying `ref_count`.
     pub fn touch(&mut self, block_hash: u64) -> bool {
         let t = self.next_tick();
+        let base = self.inflation;
         if let Some(e) = self.entries.get_mut(&block_hash) {
             e.lru_tick = t;
+            e.credit_base = base;
             true
         } else {
             false
@@ -382,9 +488,11 @@ impl HybridPrefixCache {
             return None;
         };
         let t = self.next_tick();
+        let base = self.inflation;
         let tok_count = {
             let e = self.entries.get_mut(&h)?;
             e.lru_tick = t;
+            e.credit_base = base;
             e.token_count as u64
         };
         self.hits.fetch_add(1, Ordering::Relaxed);
@@ -440,6 +548,7 @@ impl HybridPrefixCache {
                 return evicted;
             }
             let t = self.next_tick();
+            let base = self.inflation;
             let replaced = if let Some(e) = self.entries.get_mut(&block_hash) {
                 let new_slot = match &state {
                     HybridStateKind::GdnSlot(s) => Some(*s),
@@ -448,6 +557,7 @@ impl HybridPrefixCache {
                 let old = std::mem::replace(&mut e.state, state);
                 e.token_count = token_count;
                 e.lru_tick = t;
+                e.credit_base = base;
                 if tier == CheckpointTier::Endpoint {
                     e.tier = CheckpointTier::Endpoint;
                 }
@@ -497,13 +607,17 @@ impl HybridPrefixCache {
         }
 
         let t = self.next_tick();
+        let base = self.inflation;
         self.boundary_bytes_used += new_bytes;
+        self.anchor_events.push((block_hash, true));
         self.entries.insert(
             block_hash,
             HybridPrefixEntry {
                 state,
                 token_count,
                 lru_tick: t,
+                credit_base: base,
+                uses: 0,
                 ref_count: 0,
                 tier,
             },
@@ -514,6 +628,7 @@ impl HybridPrefixCache {
     /// Invalidates a checkpoint when `PagedKvPool` evicts its physical block, recycling any `GdnSlot`.
     pub fn invalidate_hash(&mut self, block_hash: u64) -> Option<HybridPrefixEntry> {
         let removed = self.entries.remove(&block_hash)?;
+        self.anchor_events.push((block_hash, false));
         match &removed.state {
             HybridStateKind::GdnSlot(slot) => self.push_free_gdn_slot(*slot),
             HybridStateKind::CompactBoundary(bytes) => {
@@ -609,6 +724,11 @@ impl HybridPrefixCache {
     }
 }
 
+/// Pins on `block_hash` held by restores of the step being planned.
+fn restore_pin_count(restore_pins: &[u64], block_hash: u64) -> usize {
+    restore_pins.iter().filter(|&&h| h == block_hash).count()
+}
+
 #[inline]
 fn boundary_len(state: &HybridStateKind) -> usize {
     match state {
@@ -620,3 +740,7 @@ fn boundary_len(state: &HybridStateKind) -> usize {
 #[cfg(test)]
 #[path = "prefix_state_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "prefix_state_eviction_tests.rs"]
+mod eviction_tests;

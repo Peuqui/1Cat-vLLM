@@ -131,6 +131,11 @@ pub struct EngineConfig {
 /// through its own communicator, because one communicator carries a single collective at a time.
 pub const DEFAULT_PREFILL_OVERLAP_MIN_TOKENS: usize = 2048;
 
+/// Snapshot slots of the recurrent state the planner tries to keep for the prefix cache of GLM-5.3
+/// (the floor is one per sequence). A long coding session runs next to scheduled jobs and
+/// sub-agents on one engine, and each of them needs its replay point warm.
+pub const DEFAULT_PREFIX_SNAPSHOT_SLOTS: usize = 3;
+
 fn default_prefill_overlap_min_tokens() -> usize {
     DEFAULT_PREFILL_OVERLAP_MIN_TOKENS
 }

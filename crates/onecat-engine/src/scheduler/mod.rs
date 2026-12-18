@@ -709,3 +709,7 @@ mod ngram_seed_tests;
 #[cfg(test)]
 #[path = "hybrid_checkpoint_tests.rs"]
 mod hybrid_checkpoint_tests;
+
+#[cfg(test)]
+#[path = "eviction_scenario_tests.rs"]
+mod eviction_scenario_tests;

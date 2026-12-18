@@ -12,6 +12,9 @@ use crate::plan::SM70ExecutionPlan;
 
 const MIB: u64 = 1024 * 1024;
 
+/// Snapshot slots the stage-budget tests give a stage.
+const SNAPSHOT_SLOTS: usize = 6;
+
 /// Deterministic pseudo-random numbers (LCG), so failures reproduce.
 struct Lcg(u64);
 impl Lcg {
@@ -168,9 +171,12 @@ fn glm_kv_and_state_bytes_follow_the_cache_layouts() {
 fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
     // Peuqui's order: the three 32 GiB V100 are stages 0..3, the two 48 GiB RTX stages 3 and 4.
     let cards = [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)];
+    // Without prefix cache: the numbers below are the layer split and the scratch arena's; what
+    // the snapshot slots take from them is `glm_snapshot_slots_cost_the_stages_exactly_...`.
     let config = EngineConfig {
         max_concurrency: 4,
         gpu_memory_util: 0.97,
+        enable_prefix_cache: false,
         ..pp_config(&cards)
     };
     let plan = SM70ExecutionPlan::resolve(&config, &cards, &glm_config().unwrap()).unwrap();
@@ -224,6 +230,7 @@ fn glm_stage_without_mla_layer_never_limits_the_block_pool() {
         (crate::accel::SpecAccelPolicy::None, 0),
         1,
         4096,
+        0,
         StageShare {
             first_layer: 0,
             num_layers: 3,
@@ -252,6 +259,7 @@ fn glm_stage_budget_reserves_the_indexer_score_buffer() {
         (crate::accel::SpecAccelPolicy::None, 0),
         1,
         4096,
+        0,
         StageShare {
             first_layer: 3,
             num_layers: 4,
@@ -283,42 +291,6 @@ fn indexer_score_rows_follow_the_budget() {
     // Short contexts score all rows at once; a row wider than the budget still gets one.
     assert_eq!(glm_budget::indexer_score_rows(4096, 2048, budget), 4096);
     assert_eq!(glm_budget::indexer_score_rows(4096, 1 << 30, budget), 1);
-}
-
-#[test]
-fn prefix_cache_is_resolved_against_what_the_runner_can_carry() {
-    let cards = [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)];
-    let config = EngineConfig {
-        max_concurrency: 4,
-        gpu_memory_util: 0.97,
-        ..pp_config(&cards)
-    };
-    assert!(config.enable_prefix_cache);
-
-    let glm = SM70ExecutionPlan::resolve(&config, &cards, &glm_config().unwrap()).unwrap();
-    assert!(!glm.enable_prefix_cache);
-    let reason = glm.prefix_cache_unavailable.as_deref().unwrap();
-    assert!(reason.contains("snapshot"), "{reason}");
-    assert!(glm.to_string().contains("unavailable"));
-
-    let off = EngineConfig {
-        enable_prefix_cache: false,
-        ..config.clone()
-    };
-    let glm_off = SM70ExecutionPlan::resolve(&off, &cards, &glm_config().unwrap()).unwrap();
-    assert!(glm_off.prefix_cache_unavailable.is_none());
-
-    let big_cards: Vec<DeviceInfo> = (0..4)
-        .map(|id| device(id, 0, 81920, 80896, "80 GiB card"))
-        .collect();
-    let deepseek = SM70ExecutionPlan::resolve(
-        &pp_config(&big_cards),
-        &big_cards,
-        &deepseek_config().unwrap(),
-    )
-    .unwrap();
-    assert!(deepseek.enable_prefix_cache);
-    assert!(deepseek.prefix_cache_unavailable.is_none());
 }
 
 #[test]
@@ -601,6 +573,7 @@ fn glm_stage(first_layer: usize, num_layers: usize, is_last: bool) -> (VramBudge
         (crate::accel::SpecAccelPolicy::None, 0),
         1,
         4096,
+        SNAPSHOT_SLOTS,
         share,
         32768 * MIB,
         32495 * MIB,
@@ -657,7 +630,11 @@ fn glm_stage_budget_counts_the_state_slots_the_runner_allocates() {
     let (budget, _) = glm_stage(10, 7, false);
     let slot_bytes = 2 * glm_budget::mla_slot_bytes(&cfg, 0) + 5 * glm_budget::kda_slot_bytes(&cfg);
     assert_eq!(glm_budget::glm_state_slots(4), 5);
-    assert_eq!(budget.gdn_state_bytes, 5 * slot_bytes);
+    // Snapshots are KDA state alone: `SNAPSHOT_SLOTS` of the stage's five KDA layers.
+    assert_eq!(
+        budget.gdn_state_bytes,
+        5 * slot_bytes + SNAPSHOT_SLOTS as u64 * 5 * glm_budget::kda_slot_bytes(&cfg)
+    );
 }
 
 /// What `PpStage::for_loaded_stage` recounts after the load is the stage's reserve: the workspace
@@ -693,8 +670,13 @@ fn pp_stage_reserve_carries_the_scratch_sum_into_the_post_load_recount() {
         } else {
             0
         };
+        let kinds = &cfg.layer_types[stage.first_layer..stage.first_layer + stage.num_layers];
+        let kda_layers = kinds
+            .iter()
+            .filter(|kind| **kind != crate::model_config::LayerKind::MlaAttention)
+            .count() as u64;
         let state = glm_budget::glm_state_slots(4)
-            * (cfg.layer_types[stage.first_layer..stage.first_layer + stage.num_layers]
+            * kinds
                 .iter()
                 .map(|kind| match kind {
                     crate::model_config::LayerKind::MlaAttention => {
@@ -702,7 +684,8 @@ fn pp_stage_reserve_carries_the_scratch_sum_into_the_post_load_recount() {
                     }
                     _ => glm_budget::kda_slot_bytes(&cfg),
                 })
-                .sum::<u64>());
+                .sum::<u64>()
+            + pp.prefix_slots as u64 * kda_layers * glm_budget::kda_slot_bytes(&cfg);
         assert_eq!(
             stage.reserved_bytes,
             (scratch.total() + head) as u64

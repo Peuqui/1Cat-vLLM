@@ -7,6 +7,7 @@ use onecat_ops::DeviceInfo;
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::capacity::VramBudget;
 use crate::config::{EngineConfig, KvCodecKind};
+use crate::generic_budget::MAX_PREFIX_SNAPSHOT_SLOTS;
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, QuantScheme};
 
@@ -168,7 +169,7 @@ pub(crate) fn evaluate_qwen4_single(
     let charged_prefix_bytes = if free_after_base < TIGHT_POST_BASE_BYTES {
         prefix_gdn_budget_bytes
     } else {
-        (prefix_gdn_slots.min(16) as u64).saturating_mul(gdn_slot_bytes)
+        (prefix_gdn_slots.min(MAX_PREFIX_SNAPSHOT_SLOTS) as u64).saturating_mul(gdn_slot_bytes)
     };
     let gdn_state_bytes = base_gdn_bytes.saturating_add(charged_prefix_bytes);
     let mut activation_workspace_bytes =

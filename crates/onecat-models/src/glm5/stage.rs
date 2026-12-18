@@ -114,11 +114,12 @@ impl Glm5Stage {
             .count()
     }
 
-    /// Geometry of the pool that holds the recurrent state of this stage's KDA layers.
-    pub fn kda_pool_config(&self, usable_slots: usize) -> GdnPoolConfig {
+    /// Geometry of the pool that holds the recurrent state of this stage's KDA layers: `usable_slots`
+    /// sequence slots and `prefix_slots` snapshot slots.
+    pub fn kda_pool_config(&self, usable_slots: usize, prefix_slots: usize) -> GdnPoolConfig {
         self.spec
             .kda
-            .pool_config(self.kda_layer_count(), usable_slots)
+            .pool_config(self.kda_layer_count(), usable_slots, prefix_slots)
     }
 
     /// Advances the streams in `scratch` by this stage's layers; the first stage starts from the
@@ -252,13 +253,15 @@ impl Glm5StageScratch {
 
 /// Recurrent state and caches of every layer of a stage.
 pub struct Glm5StageState {
-    layers: Vec<Glm5LayerState>,
+    pub(super) layers: Vec<Glm5LayerState>,
 }
 
 impl Glm5StageState {
     /// The KDA layers view `kda_pool` (one pool layer per KDA layer of the stage, in order); the
-    /// indexer rings of the MLA layers get one slot per physical pool slot, because the same slot
-    /// numbers address both.
+    /// indexer rings of the MLA layers get one slot per sequence slot of the pool (the dummy slot
+    /// included), because the same slot numbers address both. The pool's snapshot slots hold no
+    /// ring: the pooled keys of a cached prefix are in its KV blocks and its tail ring is empty at
+    /// the block boundary a snapshot is taken at.
     pub fn new(
         sess: &Session,
         stage: &Glm5Stage,
@@ -294,7 +297,7 @@ impl Glm5StageState {
                     &stage.spec.mla,
                     capacity.block_size,
                     capacity.num_blocks,
-                    kda_pool.phys_total_slots as i32,
+                    kda_pool.phys_dummy_slot + 1,
                     capacity.indexer_ring,
                     stream,
                 )?)),

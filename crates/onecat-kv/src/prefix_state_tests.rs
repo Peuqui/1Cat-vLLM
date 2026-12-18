@@ -5,11 +5,12 @@ use super::*;
 
 #[test]
 fn gdn_snapshot_slot_alloc_reuse_pin_and_lru_eviction() {
+    let pool = PagedKvPool::new(1, 4, true);
     let mut cache = HybridPrefixCache::new_gdn(16, 3);
     let (s0, s1, s2) = (
-        cache.alloc_checkpoint_slot().unwrap(),
-        cache.alloc_checkpoint_slot().unwrap(),
-        cache.alloc_checkpoint_slot().unwrap(),
+        cache.alloc_checkpoint_slot(&pool).unwrap(),
+        cache.alloc_checkpoint_slot(&pool).unwrap(),
+        cache.alloc_checkpoint_slot(&pool).unwrap(),
     );
     assert_eq!((s0, s1, s2, cache.free_gdn_slots()), (16, 17, 18, 0));
     assert!(
@@ -19,29 +20,29 @@ fn gdn_snapshot_slot_alloc_reuse_pin_and_lru_eviction() {
     );
     assert!(
         cache
-            .insert_checkpoint(0xA2, 32, HybridStateKind::GdnSlot(s1))
+            .insert_checkpoint(0xA2, 16, HybridStateKind::GdnSlot(s1))
             .is_empty()
     );
     assert!(
         cache
-            .insert_checkpoint(0xA3, 48, HybridStateKind::GdnSlot(s2))
+            .insert_checkpoint(0xA3, 16, HybridStateKind::GdnSlot(s2))
             .is_empty()
     );
 
-    // Touch 0xA1 so 0xA2 becomes LRU; alloc reclaims slot 17 cleanly.
+    // All checkpoints save the same number of tokens, so recency decides: touch 0xA1 so 0xA2 becomes LRU; alloc reclaims slot 17 cleanly.
     assert!(cache.touch(0xA1));
-    let reused = cache.alloc_checkpoint_slot().unwrap();
+    let reused = cache.alloc_checkpoint_slot(&pool).unwrap();
     assert_eq!(reused, 17);
     assert!(!cache.contains(0xA2));
     assert!(
         cache
-            .insert_checkpoint(0xA4, 64, HybridStateKind::GdnSlot(reused))
+            .insert_checkpoint(0xA4, 16, HybridStateKind::GdnSlot(reused))
             .is_empty()
     );
 
     // Pin 0xA3 (LRU) -> inserting 0xA5 must evict unpinned 0xA1 (slot 16) instead.
     assert!(cache.pin(0xA3) && cache.touch(0xA4));
-    let evicted = cache.insert_checkpoint(0xA5, 80, HybridStateKind::GdnSlot(19));
+    let evicted = cache.insert_checkpoint(0xA5, 16, HybridStateKind::GdnSlot(19));
     assert_eq!(evicted, vec![HybridStateKind::GdnSlot(16)]);
     assert!(cache.contains(0xA3) && !cache.contains(0xA1) && cache.free_gdn_slots() == 1);
     assert!(cache.unpin(0xA3));
@@ -49,9 +50,10 @@ fn gdn_snapshot_slot_alloc_reuse_pin_and_lru_eviction() {
 
 #[test]
 fn rsi0076_checkpoint_tier_evicts_periodic_before_endpoint_and_protects_endpoints() {
+    let pool = PagedKvPool::new(1, 4, true);
     let mut cache = HybridPrefixCache::new_gdn(10, 3);
     let s0 = cache
-        .alloc_checkpoint_slot_with_tier(CheckpointTier::Endpoint)
+        .alloc_checkpoint_slot_with_tier(CheckpointTier::Endpoint, None, &pool)
         .unwrap();
     cache.insert_checkpoint_with_tier(
         0xE1,
@@ -60,7 +62,7 @@ fn rsi0076_checkpoint_tier_evicts_periodic_before_endpoint_and_protects_endpoint
         CheckpointTier::Endpoint,
     );
     let s1 = cache
-        .alloc_checkpoint_slot_with_tier(CheckpointTier::Periodic)
+        .alloc_checkpoint_slot_with_tier(CheckpointTier::Periodic, None, &pool)
         .unwrap();
     cache.insert_checkpoint_with_tier(
         0xA1,
@@ -69,7 +71,7 @@ fn rsi0076_checkpoint_tier_evicts_periodic_before_endpoint_and_protects_endpoint
         CheckpointTier::Periodic,
     );
     let s2 = cache
-        .alloc_checkpoint_slot_with_tier(CheckpointTier::Endpoint)
+        .alloc_checkpoint_slot_with_tier(CheckpointTier::Endpoint, None, &pool)
         .unwrap();
     cache.insert_checkpoint_with_tier(
         0xE2,
@@ -81,7 +83,7 @@ fn rsi0076_checkpoint_tier_evicts_periodic_before_endpoint_and_protects_endpoint
 
     // Even though 0xE1 is strictly older than 0xA1, a new Endpoint must evict 0xA1 first!
     let s3 = cache
-        .alloc_checkpoint_slot_with_tier(CheckpointTier::Endpoint)
+        .alloc_checkpoint_slot_with_tier(CheckpointTier::Endpoint, None, &pool)
         .unwrap();
     assert_eq!(s3, s1);
     assert!(cache.contains(0xE1) && cache.contains(0xE2) && !cache.contains(0xA1));
@@ -95,7 +97,7 @@ fn rsi0076_checkpoint_tier_evicts_periodic_before_endpoint_and_protects_endpoint
 
     // Pool is now full of Endpoints: Periodic allocation MUST return None (never displace an Endpoint).
     assert_eq!(
-        cache.alloc_checkpoint_slot_with_tier(CheckpointTier::Periodic),
+        cache.alloc_checkpoint_slot_with_tier(CheckpointTier::Periodic, None, &pool),
         None
     );
     assert!(cache.contains(0xE1) && cache.contains(0xE2) && cache.contains(0xE3));
@@ -103,7 +105,7 @@ fn rsi0076_checkpoint_tier_evicts_periodic_before_endpoint_and_protects_endpoint
     // Endpoint insertion on an existing Periodic hash upgrades its tier to Endpoint.
     let mut cache2 = HybridPrefixCache::new_gdn(20, 2);
     let a = cache2
-        .alloc_checkpoint_slot_with_tier(CheckpointTier::Periodic)
+        .alloc_checkpoint_slot_with_tier(CheckpointTier::Periodic, None, &pool)
         .unwrap();
     cache2.insert_checkpoint_with_tier(
         0x55,
@@ -172,8 +174,8 @@ fn synchronized_eviction_and_prefix_limit_with_paged_kv_pool() {
     assert_eq!(kv.sequence_last_block_hash(1), Some((2, hashes[1])));
 
     let (s0, s1) = (
-        hybrid.alloc_checkpoint_slot().unwrap(),
-        hybrid.alloc_checkpoint_slot().unwrap(),
+        hybrid.alloc_checkpoint_slot(&kv).unwrap(),
+        hybrid.alloc_checkpoint_slot(&kv).unwrap(),
     );
     hybrid.insert_checkpoint(hashes[0], 4, HybridStateKind::GdnSlot(s0));
     hybrid.insert_checkpoint(hashes[1], 8, HybridStateKind::GdnSlot(s1));

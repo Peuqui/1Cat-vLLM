@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.1 — Multi-Scale Pool-Bounded Hybrid GDN Checkpoint Planning & Ancestor LRU Refresh.
 
-use onecat_kv::{CheckpointTier, HybridPrefixCache, HybridStateKind, SparseCheckpointPolicy};
+use onecat_kv::{
+    CheckpointTier, HybridPrefixCache, HybridStateKind, SlotOwner, SparseCheckpointPolicy,
+};
 
 use super::ContinuousScheduler;
 use super::vision_prefix::last_block_hash_for_prefix;
@@ -278,6 +280,7 @@ impl ContinuousScheduler {
         end_len: usize,
         save_gdn_copies: &mut Vec<(i32, i32)>,
         pending_gdn_saves: &mut Vec<(u64, usize, i32, u64, CheckpointTier)>,
+        restore_pins: &[u64],
     ) {
         let bs = self.kv_pool.block_size();
         if end_len == 0 || !end_len.is_multiple_of(bs) || self.hybrid_cache.is_none() {
@@ -322,10 +325,18 @@ impl ContinuousScheduler {
             hc.touch(boundary_hash);
             return;
         }
-        if let Some(dst_prefix_slot) = hc.alloc_checkpoint_slot_with_tier(tier) {
+        if let Some(dst_prefix_slot) = hc.alloc_checkpoint_slot_with_tier(
+            tier,
+            Some(SlotOwner {
+                seq_id,
+                restore_pins,
+            }),
+            &self.kv_pool,
+        ) {
             save_gdn_copies.push((src_gdn_slot, dst_prefix_slot));
             pending_gdn_saves.push((seq_id, end_len, dst_prefix_slot, boundary_hash, tier));
         }
+        self.flush_state_anchors();
     }
 
     /// Commits materialized post-forward GDN snapshots into `HybridPrefixCache` once their KV
@@ -356,6 +367,7 @@ impl ContinuousScheduler {
                 }
             }
         }
+        self.flush_state_anchors();
     }
 }
 

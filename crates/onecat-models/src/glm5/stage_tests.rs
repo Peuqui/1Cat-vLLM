@@ -162,7 +162,7 @@ pub(super) fn stage_of(
     stream: OnecatStream,
 ) -> Result<TestStage> {
     let stage = Glm5Stage::resolve(sess, arena, cfg, spec, layers)?;
-    let pool = HybridGdnPool::alloc(sess, &stage.kda_pool_config(SLOT as usize + 1), stream)?;
+    let pool = HybridGdnPool::alloc(sess, &stage.kda_pool_config(SLOT as usize + 1, 0), stream)?;
     let scratch = Glm5StageScratch::new(sess, &stage, cap, stream)?;
     let state = Glm5StageState::new(sess, &stage, cap, &pool, stream)?;
     Ok(TestStage {

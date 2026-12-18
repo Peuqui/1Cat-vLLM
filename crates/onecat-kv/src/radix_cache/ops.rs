@@ -149,7 +149,7 @@ impl RadixCache {
                             .then_some(cur_node.last_access_tick)
                     });
                     if let Some(old_tick) = remove_tick {
-                        self.evictable_leaves.remove(&(old_tick, cur));
+                        self.remove_evictable_leaf(old_tick, cur);
                     }
                 }
                 let leaf_id = self.alloc_node(RadixNode {
@@ -160,6 +160,7 @@ impl RadixCache {
                     lock_ref: 0,
                     last_access_tick: tick,
                     hit_count: 1,
+                    last_anchor_len: 0,
                 });
                 if let Some(cur_node) = self.node_mut(cur) {
                     cur_node.children.insert(new_keys[pos], leaf_id);
@@ -169,7 +170,7 @@ impl RadixCache {
                 }
                 self.total_blocks += added;
                 self.evictable_blocks += added;
-                self.evictable_leaves.insert((tick, leaf_id));
+                self.add_evictable_leaf(tick, leaf_id);
                 adopted[pos..n].fill(true);
                 cur = leaf_id;
                 break;
@@ -212,7 +213,7 @@ impl RadixCache {
             if was_zero {
                 self.evictable_blocks -= n_blocks;
                 if was_leaf {
-                    self.evictable_leaves.remove(&(old_tick, cur));
+                    self.remove_evictable_leaf(old_tick, cur);
                 }
             }
             cur = parent.unwrap_or(ROOT_ID);
@@ -239,7 +240,7 @@ impl RadixCache {
             if became_zero {
                 self.evictable_blocks += n_blocks;
                 if is_leaf {
-                    self.evictable_leaves.insert((tick, cur));
+                    self.add_evictable_leaf(tick, cur);
                 }
             }
             cur = parent.unwrap_or(ROOT_ID);
@@ -247,21 +248,38 @@ impl RadixCache {
     }
 
     /// Evicts up to `num_blocks` physical KV blocks strictly **leaf-first** in LRU order.
+    ///
+    /// Blocks behind the last state anchor of a leaf (see [`Self::set_state_anchor`]) go first,
+    /// because a hybrid model can never resume from them; only when none are left do anchored
+    /// chains lose their tail.
     pub fn evict_blocks(&mut self, num_blocks: usize) -> EvictedBlocks {
         let mut block_ids = Vec::with_capacity(num_blocks);
         let mut hashes = Vec::with_capacity(num_blocks);
         let mut remaining = num_blocks;
 
         while remaining > 0 {
-            let Some(&(tick, leaf_id)) = self.evictable_leaves.first() else {
+            let Some(&(tick, leaf_id)) = self
+                .evictable_wasteful
+                .first()
+                .or_else(|| self.evictable_leaves.first())
+            else {
                 break;
             };
-            self.evictable_leaves.remove(&(tick, leaf_id));
+            self.remove_evictable_leaf(tick, leaf_id);
 
-            let Some(leaf_len) = self.node(leaf_id).map(|n| n.blocks.len()) else {
+            let Some((leaf_len, worthless_tail)) = self
+                .node(leaf_id)
+                .map(|n| (n.keys.len(), n.keys.len() - n.last_anchor_len))
+            else {
                 continue;
             };
-            if leaf_len <= remaining {
+            let evictable_len = if worthless_tail > 0 {
+                worthless_tail
+            } else {
+                leaf_len
+            };
+            let take = evictable_len.min(remaining);
+            if take == leaf_len {
                 let Some(node) = self.nodes.get_mut(leaf_id).and_then(Option::take) else {
                     continue;
                 };
@@ -272,6 +290,7 @@ impl RadixCache {
                 let parent_id = node.parent;
                 for (&k, &bid) in node.keys.iter().rev().zip(node.blocks.iter().rev()) {
                     self.hash_to_node.remove(&k);
+                    self.anchors.remove(&k);
                     hashes.push(k);
                     block_ids.push(bid);
                 }
@@ -286,23 +305,33 @@ impl RadixCache {
                             .then_some(p.last_access_tick)
                     });
                     if let Some(ptick) = promote_parent {
-                        self.evictable_leaves.insert((ptick, parent_id));
+                        self.add_evictable_leaf(ptick, parent_id);
                     }
                 }
             } else {
+                let mut popped_anchor = false;
                 if let Some(node) = self.nodes.get_mut(leaf_id).and_then(Option::as_mut) {
-                    for _ in 0..remaining {
+                    for _ in 0..take {
                         if let (Some(k), Some(bid)) = (node.keys.pop(), node.blocks.pop()) {
                             self.hash_to_node.remove(&k);
+                            popped_anchor |= self.anchors.remove(&k);
                             hashes.push(k);
                             block_ids.push(bid);
                         }
                     }
                 }
-                self.total_blocks -= remaining;
-                self.evictable_blocks -= remaining;
-                remaining = 0;
-                self.evictable_leaves.insert((tick, leaf_id));
+                if popped_anchor {
+                    let len = self
+                        .node(leaf_id)
+                        .map_or(0, |n| self.last_anchor_in(&n.keys));
+                    if let Some(node) = self.node_mut(leaf_id) {
+                        node.last_anchor_len = len;
+                    }
+                }
+                self.total_blocks -= take;
+                self.evictable_blocks -= take;
+                remaining -= take;
+                self.add_evictable_leaf(tick, leaf_id);
             }
         }
         EvictedBlocks { block_ids, hashes }
@@ -312,7 +341,7 @@ impl RadixCache {
     /// while preserving `node_id` as the suffix so all active `radix_leaf` handles remain valid.
     fn split_node(&mut self, node_id: NodeId, split_at: usize) -> Option<NodeId> {
         debug_assert!(node_id != ROOT_ID);
-        let (parent_id, lock_ref, last_access_tick, hit_count, p_keys, p_blocks, fk_p, fk_s) = {
+        let (parent_id, lock_ref, last_access_tick, hit_count, p_keys, p_blocks, fk_p, fk_s, whole) = {
             let node = self.node_mut(node_id)?;
             debug_assert!(split_at > 0 && split_at < node.keys.len());
             let parent_id = node.parent?;
@@ -322,6 +351,8 @@ impl RadixCache {
             let p_blocks = std::mem::replace(&mut node.blocks, s_blocks);
             let fk_p = *p_keys.first()?;
             let fk_s = *node.keys.first()?;
+            let whole = node.last_anchor_len;
+            node.last_anchor_len = whole.saturating_sub(split_at);
             (
                 parent_id,
                 node.lock_ref,
@@ -331,7 +362,13 @@ impl RadixCache {
                 p_blocks,
                 fk_p,
                 fk_s,
+                whole,
             )
+        };
+        let mid_anchor_len = if whole <= split_at {
+            whole
+        } else {
+            self.last_anchor_in(&p_keys)
         };
 
         let mut mid_children = HashMap::with_capacity(2);
@@ -344,10 +381,12 @@ impl RadixCache {
             lock_ref,
             last_access_tick,
             hit_count,
+            last_anchor_len: mid_anchor_len,
         });
         if let Some(n) = self.node_mut(node_id) {
             n.parent = Some(mid_id);
         }
+        self.reindex_leaf(node_id);
         if let Some(p) = self.node_mut(parent_id) {
             p.children.insert(fk_p, mid_id);
         }
@@ -374,15 +413,20 @@ impl RadixCache {
         if nid == ROOT_ID {
             return;
         }
-        if let Some(node) = self.nodes.get_mut(nid).and_then(Option::as_mut) {
-            let eligible = node.lock_ref == 0 && node.children.is_empty();
-            if eligible {
-                self.evictable_leaves.remove(&(node.last_access_tick, nid));
-            }
+        let Some((eligible, old_tick)) = self
+            .node(nid)
+            .map(|n| (n.lock_ref == 0 && n.children.is_empty(), n.last_access_tick))
+        else {
+            return;
+        };
+        if eligible {
+            self.remove_evictable_leaf(old_tick, nid);
+        }
+        if let Some(node) = self.node_mut(nid) {
             node.last_access_tick = tick;
-            if eligible {
-                self.evictable_leaves.insert((tick, nid));
-            }
+        }
+        if eligible {
+            self.add_evictable_leaf(tick, nid);
         }
     }
 

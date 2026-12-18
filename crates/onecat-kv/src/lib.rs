@@ -15,7 +15,7 @@ pub use hicache::{
 };
 pub use prefix_state::{
     CheckpointTier, HybridPrefixCache, HybridPrefixEntry, HybridStateKind, PrefixCacheStats,
-    SparseCheckpointPolicy,
+    SlotOwner, SparseCheckpointPolicy,
 };
 pub use radix_cache::{
     EvictedBlocks, NodeId, PrefixKey, PrefixToken, RadixCache, RadixMatch, lora_adapter_hash,

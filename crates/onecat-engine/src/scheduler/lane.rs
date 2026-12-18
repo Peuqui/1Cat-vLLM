@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use onecat_kv::{CheckpointTier, HybridStateKind};
+use onecat_kv::{CheckpointTier, HybridStateKind, SlotOwner};
 use onecat_models::{PrefillLaneChunkInput, StepInput};
 use onecat_plan::{PrefillLanePlan, PrefillLaneTier};
 use tracing::warn;
@@ -575,7 +575,7 @@ impl ContinuousScheduler {
         let mut save_gdn_copies = Vec::new();
         let mut planned_gdn_save = None;
         if end > 0 && end.is_multiple_of(bs) && self.hybrid_cache.is_some() {
-            let (should_save, src_gdn_slot, boundary_hash, tier) = {
+            let (should_save, src_gdn_slot, boundary_hash, tier, restore_pins) = {
                 let j = &self.lane.jobs[chosen_idx];
                 let hit_target = j.checkpoint_targets.binary_search(&end).is_ok();
                 let tier = if j.periodic_checkpoints.binary_search(&end).is_ok() {
@@ -593,7 +593,10 @@ impl ContinuousScheduler {
                 } else {
                     None
                 };
-                (hit_target, j.gdn_slot, hash, tier)
+                // The restore copy of this very chunk runs before its save (see `SlotOwner`).
+                let restore_pins: Vec<u64> =
+                    j.pending_gdn_restore.map(|(_, h)| h).into_iter().collect();
+                (hit_target, j.gdn_slot, hash, tier, restore_pins)
             };
             if should_save && let Some(bh) = boundary_hash {
                 let already_in_flight = self
@@ -604,11 +607,19 @@ impl ContinuousScheduler {
                 if !already_in_flight && let Some(ref mut hc) = self.hybrid_cache {
                     if hc.contains(bh) {
                         hc.touch(bh);
-                    } else if let Some(dst_prefix_slot) = hc.alloc_checkpoint_slot_with_tier(tier) {
+                    } else if let Some(dst_prefix_slot) = hc.alloc_checkpoint_slot_with_tier(
+                        tier,
+                        Some(SlotOwner {
+                            seq_id,
+                            restore_pins: &restore_pins,
+                        }),
+                        &self.kv_pool,
+                    ) {
                         save_gdn_copies.push((src_gdn_slot, dst_prefix_slot));
                         planned_gdn_save = Some((end, dst_prefix_slot, bh, tier));
                     }
                 }
+                self.flush_state_anchors();
             }
         }
 
@@ -727,6 +738,7 @@ impl ContinuousScheduler {
                     hc.recycle_gdn_slot(dst_prefix_slot);
                 }
             }
+            self.flush_state_anchors();
         }
 
         let reached_target =
