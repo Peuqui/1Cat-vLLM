@@ -8,7 +8,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use onecat_models::deepseek_v41::DSPARK_VERIFY_K;
 
 pub(crate) use super::wire_codec::{PpStepWire, PrefixControlDelta};
 pub(super) use super::wire_codec::{PpWireFrame, StageStepReply, WireReader, WireWriter};
@@ -24,17 +23,16 @@ pub(super) const TAG_TOKENS: u8 = 6;
 pub(super) const TAG_SHUTDOWN: u8 = 7;
 
 pub(super) const STEP_MODE_STANDARD: u8 = 0;
-pub(super) const STEP_MODE_PREFILL_DSPARK: u8 = 1;
-pub(super) const STEP_MODE_VERIFY6_DSPARK: u8 = 2;
-pub(super) const STEP_MODE_PREFILL_DSPARK_CTX_ONLY: u8 = 3;
+pub(super) const STEP_MODE_PREFILL_SPEC: u8 = 1;
+pub(super) const STEP_MODE_VERIFY_SPEC: u8 = 2;
+pub(super) const STEP_MODE_PREFILL_CTX_ONLY: u8 = 3;
 
 pub(super) const REPLY_STATUS_OK: u8 = 0;
 pub(super) const REPLY_STATUS_ERR: u8 = 1;
-pub(super) const REPLY_STATUS_PREFILL_DSPARK: u8 = 2;
-pub(super) const REPLY_STATUS_VERIFY6_DSPARK: u8 = 3;
+pub(super) const REPLY_STATUS_PREFILL_SPEC: u8 = 2;
+pub(super) const REPLY_STATUS_VERIFY_SPEC: u8 = 3;
 
 pub(super) const VERIFY_GRAPH_KEY_BASE: u64 = 10_000;
-pub(super) const VERIFY_BATCH_BUCKETS: [usize; 5] = [1, 2, 4, 8, 16];
 /// Hard upper bound on a single PP TCP frame payload (256 MiB) so malformed peers fail closed
 /// instead of triggering an unbounded OOM allocation.
 pub(super) const MAX_PP_FRAME_BYTES: usize = 256 * 1024 * 1024;
@@ -229,7 +227,7 @@ pub(super) fn pack_verify_accepts(
     Vec<i32>,
     Vec<i32>,
 ) {
-    let vk = verify_k.clamp(1, DSPARK_VERIFY_K);
+    let vk = verify_k.max(1);
     let total_verify = b * vk;
     let mut acc_counts = Vec::with_capacity(b);
     let mut acc_tokens = Vec::with_capacity(total_verify);
@@ -317,7 +315,7 @@ mod tests {
                 seeds: vec![99],
                 step_offset: 7,
             },
-            mode: STEP_MODE_VERIFY6_DSPARK,
+            mode: STEP_MODE_VERIFY_SPEC,
             micro_batch_id: 2,
             commit_slots: Vec::new(),
             commit_accept_idx: Vec::new(),
@@ -326,7 +324,7 @@ mod tests {
             prefix_deltas: Vec::new(),
         };
         let dec = PpWireFrame::decode(&frame.encode()).unwrap();
-        assert_eq!(dec.mode, STEP_MODE_VERIFY6_DSPARK);
+        assert_eq!(dec.mode, STEP_MODE_VERIFY_SPEC);
         assert_eq!(dec.micro_batch_id, 2);
         assert!(dec.prefix_deltas.is_empty());
         assert_eq!(dec.step.temperatures, vec![0.8]);
@@ -485,7 +483,7 @@ mod tests {
             (1, std_empty)
         );
 
-        let prefill_empty = StageStepReply::PrefillDspark {
+        let prefill_empty = StageStepReply::PrefillSpec {
             tokens: vec![10],
             drafts: vec![1, 2],
             logprobs: Vec::new(),
@@ -497,7 +495,7 @@ mod tests {
             (2, prefill_empty)
         );
 
-        let verify_empty = StageStepReply::Verify6Dspark {
+        let verify_empty = StageStepReply::VerifySpec {
             accepted_counts: vec![2],
             accepted_tokens: vec![1, 2],
             new_drafts: vec![3],
@@ -531,7 +529,7 @@ mod tests {
             ),
             (
                 2u32,
-                StageStepReply::PrefillDspark {
+                StageStepReply::PrefillSpec {
                     tokens: vec![101, 202],
                     drafts: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
                     logprobs: vec![Some(lp_a.clone()), Some(lp_b.clone())],
@@ -539,7 +537,7 @@ mod tests {
             ),
             (
                 3u32,
-                StageStepReply::Verify6Dspark {
+                StageStepReply::VerifySpec {
                     accepted_counts: vec![2, 1],
                     accepted_tokens: vec![11, 12, 21],
                     new_drafts: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],

@@ -16,6 +16,10 @@ pub use pipeline_stage::{
 #[cfg(test)]
 mod pipeline_stage_tests;
 mod prefill_split;
+mod spec_profile;
+pub use spec_profile::{SpecProfile, VerifyWidths};
+#[cfg(test)]
+mod spec_profile_tests;
 pub use prefill_split::PrefillPartner;
 pub mod qwen35_dense;
 pub mod qwen4_moe;
@@ -31,10 +35,11 @@ use onecat_vision::RgbImage;
 use onecat_weights::WeightArena;
 
 pub use blocks::{
-    CANCEL_PACER_MIN_TOKENS, ForwardOutcome, LayerCancelPacer, PoolingStrategy, SpecGpuTiming,
-    StepCancelContext, StepCancelGate, decode_f32_base64, encode_f32_base64, pool_and_normalize,
+    CANCEL_PACER_MIN_TOKENS, DraftTicket, ForwardOutcome, LayerCancelPacer, PoolingStrategy,
+    SpecGpuTiming, StepCancelContext, StepCancelGate, decode_f32_base64, encode_f32_base64,
+    pool_and_normalize,
 };
-pub use deepseek_v41::{DeepseekV41Rank, DraftTicket};
+pub use deepseek_v41::DeepseekV41Rank;
 pub use gemma4::Gemma4Rank;
 pub use inkling2::Inkling2Rank;
 pub use linear_weight::LinearWeight;

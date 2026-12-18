@@ -18,6 +18,7 @@ use crate::blocks::{
 use crate::{LinearWeight, PP_RING_SLOTS, PipelineStageConfig, handover_ring_slot_bytes};
 
 use super::engram_host::{EngramDmaRing, load_shared_engram_host};
+use super::stage_impl::dspark_spec_profile;
 use super::types::{
     DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K, DSV41_CAND_TOPK_BLOCKS,
     DSV41_DCP_CHUNK_ROWS, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_INDEX_TOPK,
@@ -697,6 +698,7 @@ impl DeepseekV41Rank {
             d_kv_copy_dst,
             h_kv_copy_src,
             h_kv_copy_dst,
+            spec_profile: dspark_spec_profile()?,
             verify_save_c2: false,
             dspark: None,
             d_hidden_fp32,

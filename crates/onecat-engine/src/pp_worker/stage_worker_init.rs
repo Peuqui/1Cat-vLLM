@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — PP Stage Rank Initialization, Weight Loading & CUDA Graph Capture.
 
-use std::path::PathBuf;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -14,32 +13,10 @@ use onecat_weights::{LoadOptions, LoadTimings, WeightArena};
 use tracing::{info, warn};
 
 use super::RankCacheEvictor;
-use super::adaptive_verify::{engram_pre_graph_key, verify_capture_shapes, verify_graph_key};
+use super::adaptive_verify::{engram_pre_graph_key, verify_graph_key};
 use super::stage_spec_access::{has_draft, max_verify_k, require_speculator};
 use super::stage_transport::StageTransport;
 use super::stage_worker::{PinnedI32Buf, StageRankInit, StageSamplerBufs};
-use super::wire::VERIFY_BATCH_BUCKETS;
-
-pub(super) fn locate_dspark_dir(pack_dir: &std::path::Path) -> Option<PathBuf> {
-    let explicit = std::env::var_os("ONECAT_DSPARK_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    if let Some(dir) = explicit {
-        if dir.join("rank0.1cw").is_file() {
-            return Some(dir);
-        }
-        warn!(
-            dir = %dir.display(),
-            "ONECAT_DSPARK_DIR does not contain rank0.1cw; falling back to relative DSpark paths"
-        );
-    }
-    let mut dirs = vec![pack_dir.join("dspark"), pack_dir.join("dsv41_dspark")];
-    if let Some(parent) = pack_dir.parent() {
-        dirs.push(parent.join("dspark"));
-        dirs.push(parent.join("dsv41_dspark"));
-    }
-    dirs.into_iter().find(|d| d.join("rank0.1cw").is_file())
-}
 
 /// The plan with the KV blocks this stage can carry on its own card after loading. The plan's
 /// `vram` is the budget of the bottleneck stage and only an estimate; the real arena is larger
@@ -149,7 +126,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     sess: &Session,
     tp_comm: Option<&Comm>,
     config: &EngineConfig,
-    dspark_dir: Option<&std::path::Path>,
+    draft_dir: Option<&std::path::Path>,
     model_cfg: &ModelConfig,
     plan: &SM70ExecutionPlan,
     tp_barrier: &Barrier,
@@ -191,24 +168,20 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     )?;
 
     let stream = sess.compute_stream();
-    let enable_dspark_cfg = config.mtp_steps > 0;
-    if let Some(dspark_dir) = dspark_dir
+    let enable_spec_cfg = config.mtp_steps > 0;
+    if let Some(draft_dir) = draft_dir
         && let Some(spec) = runner.speculator()
-        && spec.load_draft(sess, tp_comm, dspark_dir, config.loader_threads)?
+        && spec.load_draft(sess, tp_comm, draft_dir, config.loader_threads)?
     {
-        let draft_buckets = spec.capture_draft_graphs(
-            sess,
-            tp_comm,
-            &VERIFY_BATCH_BUCKETS,
-            Some(tp_barrier),
-            stream,
-        )?;
+        let verify_buckets = spec.spec_profile().verify_batch_buckets().to_vec();
+        let draft_buckets =
+            spec.capture_draft_graphs(sess, tp_comm, &verify_buckets, Some(tp_barrier), stream)?;
         if rank == 0 {
             info!(
                 pp_stage = config.pp_stage,
-                dir = %dspark_dir.display(),
+                dir = %draft_dir.display(),
                 draft_buckets = ?draft_buckets,
-                "DSpark5 speculative drafter ready on final PP stage"
+                "speculative drafter ready on final PP stage"
             );
         }
     }
@@ -307,14 +280,17 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         }
     }
 
-    // Capture DSpark5 verify CUDA Graphs across all Track A Fixed-K (vk=6) and Track B #1690
-    // adaptive shapes (`C=1,2,4,8,16`, micro-batch sizes `1,2,4,8`) in lockstep across all stages.
+    // Capture the verify CUDA Graphs of the speculator's profile in lockstep across all stages:
+    // the full verify length (Track A) and, with dynamic widths, the shorter ones (Track B).
     let mut captured_verify_buckets = Vec::new();
     let mut captured_verify_shapes = Vec::new();
-    if plan.enable_cudagraph && enable_dspark_cfg {
+    if plan.enable_cudagraph && enable_spec_cfg {
         graph_abort.store(false, Ordering::Release);
         tp_barrier.wait();
-        for &(vb, vk) in &verify_capture_shapes(config.spec_dynamic) {
+        let verify_shapes = require_speculator(&mut runner)?
+            .spec_profile()
+            .capture_shapes(config.spec_dynamic);
+        for &(vb, vk) in &verify_shapes {
             if vb > require_speculator(&mut runner)?.verify_max_batch() {
                 continue;
             }
@@ -369,7 +345,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
                     verify_batch = vb,
                     verify_k = vk,
                     error = %e,
-                    "DSpark5 verify CUDA Graph capture failed; using eager verify"
+                    "speculative verify CUDA Graph capture failed; using eager verify"
                 );
                 break;
             }
@@ -405,7 +381,8 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         captured_buckets,
         captured_verify_buckets,
         captured_verify_shapes,
-        has_dspark: has_draft(&runner),
+        has_draft: has_draft(&runner),
+        spec_profile: runner.speculator_ref().map(|s| s.spec_profile().clone()),
         has_vision_tower: runner.has_vision_tower(),
         usable_kv_blocks: runner.usable_kv_blocks(),
         usable_gdn_slots: runner.usable_gdn_slots(),

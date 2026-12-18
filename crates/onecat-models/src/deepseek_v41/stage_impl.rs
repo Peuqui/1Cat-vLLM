@@ -8,9 +8,56 @@ use std::sync::Barrier;
 use anyhow::Result;
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatStream, Session};
 
-use crate::{GraphCaptureDims, PipelineStage, StageSpeculator, StepInput};
+use crate::{
+    DraftTicket, GraphCaptureDims, PipelineStage, SpecProfile, StageSpeculator, StepInput,
+    VerifyWidths,
+};
 
-use super::{DSPARK_VERIFY_K, DeepseekV41Rank, DraftTicket};
+use super::DeepseekV41Rank;
+use super::types::{DSPARK_MAX_PP_CONCURRENCY, DSPARK_VERIFY_K};
+
+/// Verify graph batch sizes of the DSpark verify rounds.
+const DSPARK_VERIFY_BATCH_BUCKETS: [usize; 5] = [1, 2, 4, 8, 16];
+
+/// End-of-sequence tokens: no round is verified ahead of a sequence that accepted one.
+const DSV41_STOP_TOKEN_IDS: [i32; 2] = [1, 128805];
+
+/// `#1690` batch-adaptive draft widths `(min_total_batch, draft_width)`:
+/// `B=1: 5, B=2: 5, B=4: 4, B=8: 3, B=16: 2, B=32: 2, B=64: 1` (verify length = 1 + width).
+const DSPARK_BATCH_WIDTHS: [(usize, usize); 7] =
+    [(1, 5), (2, 5), (4, 4), (8, 3), (16, 2), (32, 2), (64, 1)];
+
+/// `(verify_batch, verify_k)` graphs the adaptive widths replay beyond the full-length ones; they
+/// cover `C=1..64` over the PP4 micro-batch sizes `1, 2, 4, 8, 16`.
+const DSPARK_DYNAMIC_VERIFY_SHAPES: [(usize, usize); 13] = [
+    (1, 5),
+    (1, 4),
+    (1, 3),
+    (2, 5),
+    (2, 4),
+    (2, 3),
+    (4, 5),
+    (4, 4),
+    (4, 3),
+    (8, 4),
+    (8, 3),
+    (16, 3),
+    (16, 2),
+];
+
+/// What the PP speculation machine needs to know about the DSpark5 speculator.
+pub fn dspark_spec_profile() -> Result<SpecProfile> {
+    SpecProfile::new(
+        DSPARK_VERIFY_K,
+        DSPARK_MAX_PP_CONCURRENCY,
+        DSPARK_VERIFY_BATCH_BUCKETS.to_vec(),
+        DSV41_STOP_TOKEN_IDS.to_vec(),
+        VerifyWidths::BatchBreakpoints {
+            widths: DSPARK_BATCH_WIDTHS.to_vec(),
+            capture_shapes: DSPARK_DYNAMIC_VERIFY_SHAPES.to_vec(),
+        },
+    )
+}
 
 impl PipelineStage for DeepseekV41Rank {
     fn is_first_stage(&self) -> bool {
@@ -121,8 +168,8 @@ impl StageSpeculator for DeepseekV41Rank {
         self.has_dspark()
     }
 
-    fn verify_k(&self) -> usize {
-        DSPARK_VERIFY_K
+    fn spec_profile(&self) -> &SpecProfile {
+        &self.spec_profile
     }
 
     fn verify_max_batch(&self) -> usize {

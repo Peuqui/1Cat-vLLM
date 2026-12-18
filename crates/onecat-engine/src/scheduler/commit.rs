@@ -626,15 +626,15 @@ impl ContinuousScheduler {
         stats
     }
 
-    /// Commits synchronized multi-token speculative outputs (e.g. PP4 DSpark5 returning 1..=6
-    /// accepted tokens per sequence in one batched round), allocating KV blocks for extra
+    /// Commits synchronized multi-token speculative outputs (a PP speculator returning up to
+    /// `verify_k` accepted tokens per sequence in one batched round), allocating KV blocks for extra
     /// accepted tokens and emitting every token in exact order.
     pub fn commit_pp_spec_step(
         &mut self,
         scheduled: &ScheduledStep,
         accepted_per_seq: &[Vec<i32>],
         logprobs: Option<&[Option<TokenLogprobInfo>]>,
-        is_dspark_round: bool,
+        is_spec_round: bool,
         tokenizer: &Tokenizer,
     ) -> StepCommitStats {
         let mut stats = StepCommitStats::default();
@@ -656,7 +656,7 @@ impl ContinuousScheduler {
             }
             let k_pp = self.mtp_steps;
             let j_pp = toks.len().saturating_sub(1).min(k_pp);
-            if is_dspark_round {
+            if is_spec_round {
                 stats.mtp_rounds += 1;
                 stats.mtp_draft_proposed += k_pp;
                 stats.mtp_draft_accepted += j_pp;
@@ -680,7 +680,7 @@ impl ContinuousScheduler {
                     }
                 }
             }
-            if is_dspark_round {
+            if is_spec_round {
                 stats.mtp_accepted_tokens += emitted;
                 stats.mtp_draft_delivered += emitted.min(j_pp);
             }

@@ -14,6 +14,10 @@ mod lane_demote;
 mod policy;
 mod prefix;
 mod spec_cost;
+mod throughput_controller;
+#[cfg(test)]
+mod throughput_controller_tests;
+mod verify_policy;
 mod vision_prefix;
 
 use std::collections::{HashMap, VecDeque};
@@ -37,6 +41,8 @@ pub use self::adaptive_spec::AdaptiveSpecController;
 use self::detokenizer::SeqDetokState;
 pub use self::detokenizer::{DeferredToken, decode_token_with_raw_bytes};
 pub use self::lane::LaneChunkTask;
+pub use self::throughput_controller::ThroughputController;
+pub use self::verify_policy::VerifyWidthPolicy;
 
 /// `(temp_seq_id, gdn_slot, kv_slots, block_table, hicache_evicts)` for an isolated embed step.
 pub type TempEmbedAlloc = (u64, i32, Vec<i32>, Vec<i32>, Vec<HiCacheEvictOp>);

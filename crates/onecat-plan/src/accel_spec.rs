@@ -3,10 +3,11 @@
 
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::Value;
+use tracing::warn;
 
 use crate::config::EngineConfig;
 use crate::model_config::{ModelConfig, ModelFamily};
@@ -281,7 +282,7 @@ pub(crate) fn resolve_drafter_presence(
                     && (pack_dir.join("rank0.1cw").is_file()
                         || pack_dir.join("stage_info.json").is_file()))
             {
-                onecw.is_some_and(|p| p.has_dspark) || has_dspark_sidecar(pack_dir)
+                onecw.is_some_and(|p| p.has_dspark) || locate_draft_dir(pack_dir).is_some()
             } else {
                 true
             }
@@ -326,21 +327,33 @@ fn config_has_num_mtp_layers(config: &EngineConfig, model_cfg: &ModelConfig) -> 
         .is_some_and(|n| n > 0)
 }
 
-fn has_dspark_sidecar(pack_dir: &Path) -> bool {
+/// Directory of the sidecar drafter pack next to a target pack: `ONECAT_DSPARK_DIR` when it holds a
+/// `rank0.1cw`, else `dspark` or `dsv41_dspark` beside or inside `pack_dir`. The one place that
+/// knows where drafter packs live; the plan and the PP stage loader both ask it.
+pub fn locate_draft_dir(pack_dir: &Path) -> Option<PathBuf> {
     let explicit = std::env::var_os("ONECAT_DSPARK_DIR")
         .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from);
-    let candidates = [
-        explicit,
-        Some(pack_dir.join("dspark")),
-        Some(pack_dir.join("dsv41_dspark")),
-        pack_dir.parent().map(|p| p.join("dspark")),
-        pack_dir.parent().map(|p| p.join("dsv41_dspark")),
-    ];
-    candidates
-        .into_iter()
-        .flatten()
-        .any(|d| d.join("rank0.1cw").is_file())
+        .map(PathBuf::from);
+    locate_draft_dir_with(pack_dir, explicit)
+}
+
+/// [`locate_draft_dir`] with the explicit directory given instead of read from the environment.
+pub(super) fn locate_draft_dir_with(pack_dir: &Path, explicit: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(dir) = explicit {
+        if dir.join("rank0.1cw").is_file() {
+            return Some(dir);
+        }
+        warn!(
+            dir = %dir.display(),
+            "ONECAT_DSPARK_DIR does not contain rank0.1cw; falling back to relative drafter paths"
+        );
+    }
+    let mut dirs = vec![pack_dir.join("dspark"), pack_dir.join("dsv41_dspark")];
+    if let Some(parent) = pack_dir.parent() {
+        dirs.push(parent.join("dspark"));
+        dirs.push(parent.join("dsv41_dspark"));
+    }
+    dirs.into_iter().find(|d| d.join("rank0.1cw").is_file())
 }
 
 /// Returns true iff adaptive dynamic-K speculative scheduling is active for width `k`.
