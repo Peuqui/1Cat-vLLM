@@ -3027,6 +3027,81 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatLmHeadQpnDesc, vocab_offset),
     ),
     (
+        "OnecatLmHeadFp8TopkDesc",
+        None,
+        size_of::<ffi::OnecatLmHeadFp8TopkDesc>(),
+    ),
+    (
+        "OnecatLmHeadFp8TopkDesc",
+        Some("input"),
+        offset_of!(ffi::OnecatLmHeadFp8TopkDesc, input),
+    ),
+    (
+        "OnecatLmHeadFp8TopkDesc",
+        Some("weight_codes"),
+        offset_of!(ffi::OnecatLmHeadFp8TopkDesc, weight_codes),
+    ),
+    (
+        "OnecatLmHeadFp8TopkDesc",
+        Some("weight_scales"),
+        offset_of!(ffi::OnecatLmHeadFp8TopkDesc, weight_scales),
+    ),
+    (
+        "OnecatLmHeadFp8TopkDesc",
+        Some("out_vals"),
+        offset_of!(ffi::OnecatLmHeadFp8TopkDesc, out_vals),
+    ),
+    (
+        "OnecatLmHeadFp8TopkDesc",
+        Some("out_ids"),
+        offset_of!(ffi::OnecatLmHeadFp8TopkDesc, out_ids),
+    ),
+    (
+        "OnecatLmHeadFp8TopkDesc",
+        Some("workspace"),
+        offset_of!(ffi::OnecatLmHeadFp8TopkDesc, workspace),
+    ),
+    (
+        "OnecatLmHeadFp8TopkDesc",
+        Some("workspace_bytes"),
+        offset_of!(ffi::OnecatLmHeadFp8TopkDesc, workspace_bytes),
+    ),
+    (
+        "OnecatLmHeadFp8TopkDesc",
+        Some("m"),
+        offset_of!(ffi::OnecatLmHeadFp8TopkDesc, m),
+    ),
+    (
+        "OnecatLmHeadFp8TopkDesc",
+        Some("n"),
+        offset_of!(ffi::OnecatLmHeadFp8TopkDesc, n),
+    ),
+    (
+        "OnecatLmHeadFp8TopkDesc",
+        Some("k"),
+        offset_of!(ffi::OnecatLmHeadFp8TopkDesc, k),
+    ),
+    (
+        "OnecatLmHeadFp8TopkDesc",
+        Some("block_n"),
+        offset_of!(ffi::OnecatLmHeadFp8TopkDesc, block_n),
+    ),
+    (
+        "OnecatLmHeadFp8TopkDesc",
+        Some("block_k"),
+        offset_of!(ffi::OnecatLmHeadFp8TopkDesc, block_k),
+    ),
+    (
+        "OnecatLmHeadFp8TopkDesc",
+        Some("vocab_offset"),
+        offset_of!(ffi::OnecatLmHeadFp8TopkDesc, vocab_offset),
+    ),
+    (
+        "OnecatLmHeadFp8TopkDesc",
+        Some("top_k"),
+        offset_of!(ffi::OnecatLmHeadFp8TopkDesc, top_k),
+    ),
+    (
         "OnecatGemmWna16Desc",
         None,
         size_of::<ffi::OnecatGemmWna16Desc>(),

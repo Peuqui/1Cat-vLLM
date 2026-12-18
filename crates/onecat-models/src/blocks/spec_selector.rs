@@ -11,11 +11,10 @@ use std::ptr;
 
 use anyhow::{Result, bail};
 use onecat_ops::comm as ops_comm;
-use onecat_ops::lm_head as ops_lm_head;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatLmHeadQpnDesc,
-    OnecatLocalTopkDesc, OnecatSpecSelectorDesc, OnecatStream, Session,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatSpecSelectorDesc, OnecatStream,
+    Session,
 };
 use onecat_weights::WeightArena;
 use tracing::info;
@@ -211,146 +210,22 @@ impl SpecCandidateSelector {
         }
         let total_rows = eff_b * active_k;
         let top_k = self.top_k as usize;
-        let h_bytes = (lm_head.hidden_size as usize) * 2;
         if !lm_head.vocab_owned() {
             bail!("SpecCandidateSelector requires vocab-owned (sharded or TP1) LM head");
         }
-        let use_qpn4_topk = lm_head.qpn4_draft().is_some()
-            && lm_head.weight.as_fp16_ptr().is_some()
-            && matches!(lm_head.hidden_size, 2048 | 2560)
-            && (lm_head.vocab_local % 32) == 0
-            && lm_head.vocab_local >= 10_240;
-        let use_qpn8_topk = !use_qpn4_topk
-            && lm_head.qpn8_target().is_some()
-            && (lm_head.vocab_local % 32) == 0
-            && (lm_head.hidden_size % 128) == 0
-            && lm_head.vocab_local >= self.top_k;
 
-        // 1. Local full-vocabulary Top-K unary logits (FP16-exact via QPN4/QPN8 Stage-2 certify).
-        if use_qpn4_topk
-            && let (Some(pw4), Some(fp16_ptr)) =
-                (lm_head.qpn4_draft(), lm_head.weight.as_fp16_ptr())
-        {
-            let mut row_off = 0usize;
-            while row_off < total_rows {
-                let chunk = (total_rows - row_off).min(64);
-                ops_lm_head::lm_head_int4_qpn4_topk_sm70(
-                    &OnecatLmHeadQpnDesc {
-                        input: mask_hidden.byte_add(row_off * h_bytes).as_ptr(),
-                        codes: pw4.codes.as_ptr(),
-                        scales_f16: pw4.scales_f16.as_ptr(),
-                        fp16_weight: fp16_ptr.as_ptr(),
-                        out_vals: DeviceMutPtr::from_buf_offset(
-                            &self.d_local_vals,
-                            row_off * top_k * 4,
-                        )
-                        .as_typed_mut_ptr::<f32>(),
-                        out_ids: DeviceMutPtr::from_buf_offset(
-                            &self.d_local_ids,
-                            row_off * top_k * 4,
-                        )
-                        .as_typed_mut_ptr::<i32>(),
-                        m: chunk as i32,
-                        n: lm_head.vocab_local,
-                        k: lm_head.hidden_size,
-                        vocab_offset: lm_head.vocab_offset,
-                        ..Default::default()
-                    },
-                    self.top_k,
-                    stream,
-                )?;
-                row_off += chunk;
-            }
-        } else if use_qpn8_topk && let Some(pw8) = lm_head.qpn8_target() {
-            let fp16_w = lm_head
-                .weight
-                .as_fp16_ptr()
-                .map_or(ptr::null(), |p| p.as_ptr());
-            let mut row_off = 0usize;
-            while row_off < total_rows {
-                let chunk = (total_rows - row_off).min(64);
-                ops_lm_head::lm_head_int8_qpn8_topk_sm70(
-                    &OnecatLmHeadQpnDesc {
-                        input: mask_hidden.byte_add(row_off * h_bytes).as_ptr(),
-                        codes: pw8.codes.as_ptr(),
-                        scales_f16: pw8.scales_f16.as_ptr(),
-                        fp16_weight: fp16_w,
-                        out_vals: DeviceMutPtr::from_buf_offset(
-                            &self.d_local_vals,
-                            row_off * top_k * 4,
-                        )
-                        .as_typed_mut_ptr::<f32>(),
-                        out_ids: DeviceMutPtr::from_buf_offset(
-                            &self.d_local_ids,
-                            row_off * top_k * 4,
-                        )
-                        .as_typed_mut_ptr::<i32>(),
-                        m: chunk as i32,
-                        n: lm_head.vocab_local,
-                        k: lm_head.hidden_size,
-                        vocab_offset: lm_head.vocab_offset,
-                        ..Default::default()
-                    },
-                    self.top_k,
-                    stream,
-                )?;
-                row_off += chunk;
-            }
-        } else {
-            let chunk_cap = lm_head.max_logit_rows_cap().max(1);
-            let mut row_off = 0usize;
-            while row_off < total_rows {
-                let chunk = (total_rows - row_off).min(chunk_cap);
-                lm_head.project_logits_only(
-                    sess,
-                    mask_hidden.byte_add(row_off * h_bytes),
-                    chunk as i32,
-                    ws_ptr,
-                    ws_bytes,
-                    8,
-                    0,
-                    stream,
-                )?;
-                let local_vocab = if lm_head.is_sharded() {
-                    lm_head.vocab_local
-                } else {
-                    lm_head.vocab_size
-                };
-                let vocab_off = if lm_head.is_sharded() {
-                    lm_head.vocab_offset
-                } else {
-                    0
-                };
-                ops_spec::local_topk_fp16(
-                    &OnecatLocalTopkDesc {
-                        logits: lm_head.logits_ptr(),
-                        temperatures: ptr::null(),
-                        probe_token_ids: ptr::null(),
-                        out_topk_vals: DeviceMutPtr::from_buf_offset(
-                            &self.d_local_vals,
-                            row_off * top_k * 4,
-                        )
-                        .as_typed_mut_ptr::<f32>(),
-                        out_topk_ids: DeviceMutPtr::from_buf_offset(
-                            &self.d_local_ids,
-                            row_off * top_k * 4,
-                        )
-                        .as_typed_mut_ptr::<i32>(),
-                        out_local_lse: ptr::null_mut(),
-                        out_probe_vals: ptr::null_mut(),
-                        out_packed: ptr::null_mut(),
-                        num_rows: chunk as i32,
-                        local_vocab_size: local_vocab,
-                        vocab_offset: vocab_off,
-                        k: self.top_k,
-                        rows_per_seq: 1,
-                        logits_fp32: false,
-                    },
-                    stream,
-                )?;
-                row_off += chunk;
-            }
-        }
+        // 1. Local full-vocabulary Top-K unary logits.
+        lm_head.topk_rows(
+            sess,
+            mask_hidden,
+            total_rows,
+            self.top_k,
+            DeviceMutPtr::from_buf(&self.d_local_vals),
+            DeviceMutPtr::from_buf(&self.d_local_ids),
+            ws_ptr,
+            ws_bytes,
+            stream,
+        )?;
 
         // 2. TP Top-K AllGather (1 packed u64 collective) + deterministic Top-K merge.
         let (cand_vals_ptr, cand_ids_ptr) = if lm_head.is_sharded() && self.tp_size > 1 {
