@@ -73,7 +73,7 @@ fn e4m3_roundtrip(row: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-struct Caches {
+pub(super) struct Caches {
     fp16: DeviceBuffer,
     int8: DeviceBuffer,
     scales: DeviceBuffer,
@@ -81,11 +81,25 @@ struct Caches {
     /// Per sequence, the source rows (FP16 values as f32).
     exact: Vec<Vec<f32>>,
     /// The rows the INT8 cache holds, dequantised to FP16 as the kernel does.
-    int8_rows: Vec<Vec<f32>>,
+    pub(super) int8_rows: Vec<Vec<f32>>,
     e4m3_rows: Vec<Vec<f32>>,
 }
 
 fn build_caches(sess: &Session, rng: &mut Lcg, shape: &Shape) -> Result<Caches> {
+    let rows: Vec<Vec<u16>> = shape
+        .seq_len
+        .iter()
+        .map(|&len| latent_rows(rng, len))
+        .collect();
+    build_caches_from_rows(sess, shape, &rows)
+}
+
+/// Caches over the given FP16 source rows of each sequence (`shape.seq_len[s]` rows each).
+pub(super) fn build_caches_from_rows(
+    sess: &Session,
+    shape: &Shape,
+    source: &[Vec<u16>],
+) -> Result<Caches> {
     let seqs = shape.seq_len.len();
     let (blocks, max_blocks) = (seqs * shape.max_blocks, shape.max_blocks);
     // Physical block of logical block `b` of sequence `s`: reversed inside the sequence's range.
@@ -100,16 +114,15 @@ fn build_caches(sess: &Session, rng: &mut Lcg, shape: &Shape) -> Result<Caches> 
     let mut fp16 = vec![0u16; blocks * BLOCK_SIZE * LATENT];
     let (mut src, mut token_to_seq, mut positions) = (Vec::new(), Vec::new(), Vec::new());
     let mut exact = Vec::new();
-    for (s, &len) in shape.seq_len.iter().enumerate() {
-        let rows = latent_rows(rng, len);
+    for (s, (&len, rows)) in shape.seq_len.iter().zip(source).enumerate() {
         for pos in 0..len {
             fp16[slot(s, pos) * LATENT..][..LATENT]
                 .copy_from_slice(&rows[pos * LATENT..][..LATENT]);
             token_to_seq.push(s as i32);
             positions.push(pos as i32);
         }
-        exact.push(halves(&rows));
-        src.extend_from_slice(&rows);
+        exact.push(halves(rows));
+        src.extend_from_slice(rows);
     }
 
     let total_tokens = positions.len() as i32;
@@ -170,7 +183,7 @@ fn build_caches(sess: &Session, rng: &mut Lcg, shape: &Shape) -> Result<Caches> 
 }
 
 /// Inputs of one attention call; both entries read the same query, top-k lists and block table.
-struct Batch {
+pub(super) struct Batch {
     heads: usize,
     tokens: Vec<Token>,
     q_f32: Vec<f32>,
@@ -185,12 +198,22 @@ struct Batch {
 impl Batch {
     fn new(sess: &Session, rng: &mut Lcg, heads: usize, tokens: Vec<Token>) -> Result<Self> {
         let q_host = gauss_f16(rng, tokens.len() * heads * LATENT, 2.0);
+        Self::with_query(sess, heads, tokens, &q_host)
+    }
+
+    /// A batch over the given FP16 query `[tokens, heads, LATENT]`.
+    pub(super) fn with_query(
+        sess: &Session,
+        heads: usize,
+        tokens: Vec<Token>,
+        q_host: &[u16],
+    ) -> Result<Self> {
         let ids = |f: fn(&Token) -> i32| tokens.iter().map(f).collect::<Vec<_>>();
         let topk: Vec<i32> = tokens.iter().flat_map(|t| t.topk.iter().copied()).collect();
         Ok(Self {
             heads,
-            q_f32: halves(&q_host),
-            q: upload(sess, &q_host)?,
+            q_f32: halves(q_host),
+            q: upload(sess, q_host)?,
             token_to_seq: upload(sess, &ids(|t| t.seq as i32))?,
             positions: upload(sess, &ids(|t| t.pos as i32))?,
             topk: upload(sess, &topk)?,
@@ -228,7 +251,7 @@ impl Batch {
         }
     }
 
-    fn int8_desc(&self, shape: &Shape, caches: &Caches) -> OnecatMlaLatentInt8Desc {
+    pub(super) fn int8_desc(&self, shape: &Shape, caches: &Caches) -> OnecatMlaLatentInt8Desc {
         OnecatMlaLatentInt8Desc {
             q_fp16: DevicePtr::from_buf(&self.q).as_ptr(),
             comp_cache_i8: DevicePtr::from_buf(&caches.int8).as_ptr(),
@@ -250,7 +273,7 @@ impl Batch {
         }
     }
 
-    fn read_out(&self, sess: &Session) -> Result<Vec<f32>> {
+    pub(super) fn read_out(&self, sess: &Session) -> Result<Vec<f32>> {
         Ok(halves(&download::<u16>(sess, &self.out, self.out_len())?))
     }
 }

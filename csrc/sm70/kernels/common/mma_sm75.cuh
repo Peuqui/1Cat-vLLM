@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Turing (sm_75) tensor-core and shared-memory primitives shared by all
 // `*_sm75.cu` kernels: mma.sync.m16n8k8 (FP16 inputs, FP32 accumulate) and
-// ldmatrix. Fragment layouts follow the PTX ISA:
+// ldmatrix / movmatrix. Fragment layouts follow the PTX ISA:
 //   A (16x8, row):  a0 = {A[g][2t], A[g][2t+1]}, a1 = {A[g+8][2t], A[g+8][2t+1]}
 //   B (8x8, col):   b0 = {B[2t][g], B[2t+1][g]}
 //   C (16x8):       c0,c1 = C[g][2t..2t+1], c2,c3 = C[g+8][2t..2t+1]
@@ -63,6 +63,20 @@ __device__ __forceinline__ void ldmatrix_x4_trans(uint32_t (&r)[4],
   (void)r;
   (void)smem_row_ptr;
 #endif
+}
+
+// Transpose of an 8x8 b16 matrix that each lane holds as one fragment register (lane l: row l / 4,
+// columns 2 * (l % 4), +1): lane l receives (row 2 * (l % 4), +1, column l / 4).
+__device__ __forceinline__ uint32_t movmatrix_trans(uint32_t x) {
+  uint32_t r = 0u;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+  asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;\n"
+               : "=r"(r)
+               : "r"(x));
+#else
+  (void)x;
+#endif
+  return r;
 }
 
 }  // namespace onecat::sm75

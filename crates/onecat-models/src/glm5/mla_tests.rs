@@ -95,20 +95,16 @@ impl Reference {
         ))
     }
 
-    /// Block output of one token over the latent rows it sees (its own included).
-    pub(super) fn forward(&self, x: &[f32], rows: &[Vec<f32>]) -> Vec<f32> {
+    /// The attention query of one token in latent space, `[heads, latent]`, rounded like the
+    /// device's FP16 `q_latent`.
+    pub(super) fn q_latent(&self, x: &[f32]) -> Vec<f32> {
         let spec = &self.spec;
-        let (heads, nope, latent, v) = (
-            spec.num_heads as usize,
-            spec.nope as usize,
-            spec.latent as usize,
-            spec.v_head_dim as usize,
-        );
+        let (nope, latent) = (spec.nope as usize, spec.latent as usize);
         let q_a = round_f16(rms_norm(&self.q_a.apply(x), &self.q_a_norm, spec.rms_eps));
         let q = round_f16(self.q_b.apply(&q_a));
-        let heads_out: Vec<Vec<f32>> = (0..heads)
+        (0..spec.num_heads as usize)
             .into_par_iter()
-            .map(|h| {
+            .flat_map_iter(|h| {
                 let uk = &self.uk[h * nope * latent..][..nope * latent];
                 let mut q_latent = vec![0f32; latent];
                 for (n, &qn) in q[h * nope..][..nope].iter().enumerate() {
@@ -116,7 +112,24 @@ impl Reference {
                         *d += qn * w;
                     }
                 }
-                let q_latent = round_f16(q_latent);
+                round_f16(q_latent)
+            })
+            .collect()
+    }
+
+    /// Block output of one token over the latent rows it sees (its own included).
+    pub(super) fn forward(&self, x: &[f32], rows: &[Vec<f32>]) -> Vec<f32> {
+        let spec = &self.spec;
+        let (heads, latent, v) = (
+            spec.num_heads as usize,
+            spec.latent as usize,
+            spec.v_head_dim as usize,
+        );
+        let q_latent_all = self.q_latent(x);
+        let heads_out: Vec<Vec<f32>> = (0..heads)
+            .into_par_iter()
+            .map(|h| {
+                let q_latent = &q_latent_all[h * latent..][..latent];
                 let scores: Vec<f32> = rows
                     .iter()
                     .map(|row| {
@@ -148,38 +161,63 @@ impl Reference {
     }
 }
 
+/// The stage-1 pack with MLA layer 3, its spec, and a session on `GLM5_TEST_GPU` (default 0).
+pub(super) struct LayerEnv {
+    pub(super) spec: Glm5MlaSpec,
+    pub(super) sess: Session,
+    pub(super) arena: WeightArena,
+}
+
+impl LayerEnv {
+    /// `None` when `GLM_CHECKPOINT_DIR` is unset (the test is skipped).
+    pub(super) fn load() -> Result<Option<Self>> {
+        let Some(checkpoint) = std::env::var_os("GLM_CHECKPOINT_DIR").map(PathBuf::from) else {
+            return Ok(None);
+        };
+        let pack_dir = PathBuf::from(
+            std::env::var_os("GLM5_TEST_PACK_DIR").expect("GLM5_TEST_PACK_DIR must be set"),
+        );
+        ensure_pack(&checkpoint, &pack_dir, SPLIT, 1)?;
+        let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+        let spec = Glm5MlaSpec::from_model_config(&cfg);
+        assert_eq!(
+            (
+                spec.hidden_size,
+                spec.num_heads,
+                spec.q_lora_rank,
+                spec.latent,
+                spec.nope,
+                spec.v_head_dim
+            ),
+            (4096, 64, 1536, 512, 256, 256)
+        );
+        let device =
+            std::env::var("GLM5_TEST_GPU").map_or(0, |v| v.parse().expect("GLM5_TEST_GPU"));
+        let sess = Session::new(device)?;
+        sess.bind_thread()?;
+        let load = LoadOptions {
+            strict_plan: false,
+            ..LoadOptions::default()
+        };
+        let arena = WeightArena::load_rank(&sess, None, &pack_dir, 0, 1, &load)?;
+        Ok(Some(Self { spec, sess, arena }))
+    }
+
+    pub(super) fn gpu(&self) -> Gpu<'_> {
+        Gpu {
+            sess: &self.sess,
+            arena: &self.arena,
+        }
+    }
+}
+
 #[test]
 fn mla_layer_matches_the_cpu_reference() -> Result<()> {
-    let Some(checkpoint) = std::env::var_os("GLM_CHECKPOINT_DIR").map(PathBuf::from) else {
+    let Some(env) = LayerEnv::load()? else {
         return Ok(());
     };
-    let pack_dir = PathBuf::from(
-        std::env::var_os("GLM5_TEST_PACK_DIR").expect("GLM5_TEST_PACK_DIR must be set"),
-    );
-    ensure_pack(&checkpoint, &pack_dir, SPLIT, 1)?;
-    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
-    let spec = Glm5MlaSpec::from_model_config(&cfg);
-    assert_eq!(
-        (
-            spec.hidden_size,
-            spec.num_heads,
-            spec.q_lora_rank,
-            spec.latent,
-            spec.nope,
-            spec.v_head_dim
-        ),
-        (4096, 64, 1536, 512, 256, 256)
-    );
-
-    let device = std::env::var("GLM5_TEST_GPU").map_or(0, |v| v.parse().expect("GLM5_TEST_GPU"));
-    let sess = Session::new(device)?;
-    sess.bind_thread()?;
+    let LayerEnv { spec, sess, arena } = env;
     let stream = sess.compute_stream();
-    let load = LoadOptions {
-        strict_plan: false,
-        ..LoadOptions::default()
-    };
-    let arena = WeightArena::load_rank(&sess, None, &pack_dir, 0, 1, &load)?;
     let gpu = Gpu {
         sess: &sess,
         arena: &arena,

@@ -31,6 +31,8 @@ mod mla;
 #[cfg(test)]
 mod mla_attn_int8_tests;
 #[cfg(test)]
+mod mla_attn_tc_tests;
+#[cfg(test)]
 mod mla_attn_tests;
 #[cfg(test)]
 mod mla_tests;
