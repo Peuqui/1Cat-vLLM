@@ -12,15 +12,12 @@ namespace sm70 {
 namespace nvfp4_moe_detail {
 
 // The prefill kernels step K two groups at a time (`ks`); the group of a thread inside
-// the pair is `b_g`. A thread decodes the scale bytes of a whole chunk at once and
-// then takes one byte per step: four loads and about 4 ALU operations per step,
-// the same loads as the raster. All four SWAR sums stay below 0x7F per byte.
-
-// The prefill kernels step K two groups at a time (`ks`) and decode the scales of
-// a whole chunk at its first step: four steps in W13 (8 groups), eight in W2 (16
-// groups). The raw words are loaded together with the codes (`..._load`) and only
-// decoded (`..._decode`) after the MMA of the step, where the raster kernel also
-// first uses its scale: the load latency hides behind the MMA.
+// the pair is `b_g`. At the first step of a chunk (four steps in W13 = 8 groups, eight
+// in W2 = 16 groups) a thread loads the raw words of the chunk (`..._load`, four loads)
+// and decodes the scale bytes of the whole chunk at once (`..._decode`); each step then
+// takes one byte from registers. The kernels do this in the loader of the next step
+// (`load_b_raw` / `load_b`), ahead of the MMA of the current step. All four SWAR sums
+// stay below 0x7F per byte.
 
 // W13 tile (64 + 48 * G bytes): the words of chunk `chunk` of `lane` and the pair
 // of row bases (byte 0 gate, byte 1 up).
