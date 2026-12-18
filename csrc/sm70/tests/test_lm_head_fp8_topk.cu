@@ -18,6 +18,7 @@
 #include "onecat/ops.h"
 #include "onecat/runtime.h"
 #include "onecat/types.h"
+#include "host_fp8.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -56,22 +57,8 @@ int g_failures = 0;
     }                                                                  \
   } while (0)
 
-// OCP E8M0: 2^(b - 127), 0 is the subnormal 2^-127 and 255 is NaN.
-double e8m0(uint8_t b) {
-  if (b == 255) return std::nan("");
-  return b == 0 ? std::ldexp(1.0, -127) : std::ldexp(1.0, static_cast<int>(b) - 127);
-}
-
 constexpr int kScaleBlock = 32;  // K per E8M0 scale byte
 constexpr uint8_t kE8m0Nan = 255;
-
-double e4m3(uint8_t b) {
-  const double sign = (b & 0x80) ? -1.0 : 1.0;
-  const int exp = (b >> 3) & 15;
-  const int man = b & 7;
-  if (exp == 0) return sign * man / 8.0 * std::ldexp(1.0, -6);
-  return sign * (1.0 + man / 8.0) * std::ldexp(1.0, exp - 7);
-}
 
 // A finite E4M3 code (never the NaN codes 0x7f / 0xff).
 uint8_t random_code(std::mt19937& rng) {
@@ -116,8 +103,8 @@ std::vector<Scored> reference(const Problem& p, const std::vector<uint8_t>& scal
   for (int v = 0; v < p.n; ++v) {
     double acc = 0.0, a = 0.0;
     for (int c = 0; c < p.k; ++c) {
-      const double w = e4m3(p.codes[static_cast<size_t>(v) * p.k + c]) *
-                       e8m0(scales[static_cast<size_t>(v) * scale_cols + c / kScaleBlock]);
+      const double w = host_fp8::e4m3_to_f64(p.codes[static_cast<size_t>(v) * p.k + c]) *
+                       host_fp8::e8m0_to_f64(scales[static_cast<size_t>(v) * scale_cols + c / kScaleBlock]);
       const double x = __half2float(p.input[static_cast<size_t>(r) * p.k + c]);
       acc += x * w;
       a += std::fabs(x * w);
