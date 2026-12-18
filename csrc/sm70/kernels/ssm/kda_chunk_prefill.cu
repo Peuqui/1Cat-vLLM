@@ -522,12 +522,34 @@ struct VoltaMma {
     __half s_a[64][136];  // K~, then Q~ (136 = 128 + 8 halves of padding against bank conflicts)
     __half s_b[64][136];  // Kg
     __half s_ap[64][72];  // A_bar, then P
-    __half s_h[128][32];  // H_old scaled to FP16, [K][V slice]
+    __half s_h[128][32];  // H_old scaled to FP16, [K][V slice]; the three 32-column tiles are swizzled, see swz()
     __half s_v[64][32];   // V, then u
     __half s_vd[64][32];  // vd
     float s_decay[128];   // 2^G_last of the chunk per K channel
     float warp_max[8][4]; // max |H| per warp and 8-column quad, input of slice_q_scale
   };
+
+  // Bank swizzle of the 32-column tiles (s_h, s_v, s_vd): the column index of row `row` is XORed with
+  // swz(row). A row is 64 bytes, so rows two apart share their banks; the B fragments read four consecutive
+  // rows (vk = 0..3) with the same columns and met in a 2-way conflict. Toggling the 8-byte slot of bit 1 of
+  // the row index separates rows 0 and 2 (and 1 and 3) inside a half warp. Bit 2 of the row index (constant
+  // inside one B-fragment load) separates the rows 0 and 4 that the half2 stores of the accumulators (r_off 0
+  // and 4) put on the same banks. Every access of these tiles goes through it; only the position of a column
+  // changes, never a value or the order of a sum.
+  __device__ __forceinline__ static int32_t swz(int32_t row) { return (((row >> 1) ^ (row >> 2)) & 1) << 2; }
+
+  // V of the CTA's 32 columns for token row tid >> 2: two 8-byte halves, because the swizzle can swap them.
+  __device__ __forceinline__ static void stage_v(Smem& sm, int32_t tid, const uint4& v) {
+    const int32_t row = tid >> 2, col = (tid & 3) * 8, s = swz(row);
+    *reinterpret_cast<uint2*>(&sm.s_v[row][col ^ s]) = make_uint2(v.x, v.y);
+    *reinterpret_cast<uint2*>(&sm.s_v[row][(col + 4) ^ s]) = make_uint2(v.z, v.w);
+  }
+
+  // Element (row, col) of a swizzled 32-column tile.
+  template <class Half>
+  __device__ __forceinline__ static Half* tile_at(Half (*tile)[32], int32_t row, int32_t col) {
+    return &tile[row][col ^ swz(row)];
+  }
 
   struct Lane {
     int32_t warp, lane, quad, mma_row, r_off, c_b, vn_col, vk, am, kb0, kb1, sb, sr0, sr2;
@@ -602,8 +624,16 @@ struct VoltaMma {
     }
 
     __device__ __forceinline__ void stage_half(Smem& sm, const Scales& sc, const Lane& l) const {
-      h0.store_scaled_half_smem(&sm.s_h[0][0], kRecBv, l.warp * 16 + 0, l.r_off, l.r_off + 2, l.c_b, sc.inv_s_scale);
-      h1.store_scaled_half_smem(&sm.s_h[0][0], kRecBv, l.warp * 16 + 8, l.r_off, l.r_off + 2, l.c_b, sc.inv_s_scale);
+      auto store_tile = [&](const GdnMma8x32& acc, int32_t k0) {
+        const int32_t r_e = k0 + l.r_off, r_o = r_e + 2;
+        const float inv = sc.inv_s_scale;
+        *reinterpret_cast<half2*>(tile_at(sm.s_h, r_e, l.c_b + 0)) = __floats2half2_rn(acc.v0 * inv, acc.v1 * inv);
+        *reinterpret_cast<half2*>(tile_at(sm.s_h, r_e, l.c_b + 4)) = __floats2half2_rn(acc.v4 * inv, acc.v5 * inv);
+        *reinterpret_cast<half2*>(tile_at(sm.s_h, r_o, l.c_b + 0)) = __floats2half2_rn(acc.v2 * inv, acc.v3 * inv);
+        *reinterpret_cast<half2*>(tile_at(sm.s_h, r_o, l.c_b + 4)) = __floats2half2_rn(acc.v6 * inv, acc.v7 * inv);
+      };
+      store_tile(h0, l.warp * 16 + 0);
+      store_tile(h1, l.warp * 16 + 8);
     }
 
     __device__ __forceinline__ void decay_rows(const Smem& sm, const Lane& l) {
@@ -621,8 +651,8 @@ struct VoltaMma {
 #pragma unroll
     for (int32_t k_off = 0; k_off < kHeadDim; k_off += 8) {
       const uint4 ka = *reinterpret_cast<const uint4*>(&a_tile[l.sb + l.mma_row][k_off]);
-      const uint2 hb0 = *reinterpret_cast<const uint2*>(&sm.s_h[k_off + l.vk][l.vn_col]);
-      const uint2 hb1 = *reinterpret_cast<const uint2*>(&sm.s_h[k_off + 4 + l.vk][l.vn_col]);
+      const uint2 hb0 = *reinterpret_cast<const uint2*>(tile_at(sm.s_h, k_off + l.vk, l.vn_col));
+      const uint2 hb1 = *reinterpret_cast<const uint2*>(tile_at(sm.s_h, k_off + 4 + l.vk, l.vn_col));
       acc.mma_rr(ka.x, ka.y, hb0.x, hb0.y);
       acc1.mma_rr(ka.z, ka.w, hb1.x, hb1.y);
     }
@@ -635,14 +665,18 @@ struct VoltaMma {
     GdnMma8x32 u_acc;
     u_acc.zero();
     times_state(sm, l, u_acc, sm.s_a);
-    const float2 v01 = __half22float2(*reinterpret_cast<const half2*>(&sm.s_v[l.sr0][l.c_b + 0]));
-    const float2 v23 = __half22float2(*reinterpret_cast<const half2*>(&sm.s_v[l.sr2][l.c_b + 0]));
-    const float2 v45 = __half22float2(*reinterpret_cast<const half2*>(&sm.s_v[l.sr0][l.c_b + 4]));
-    const float2 v67 = __half22float2(*reinterpret_cast<const half2*>(&sm.s_v[l.sr2][l.c_b + 4]));
-    *reinterpret_cast<half2*>(&sm.s_v[l.sr0][l.c_b + 0]) = clamp_to_half2(v01.x - sc.s_scale * u_acc.v0, v01.y - sc.s_scale * u_acc.v1);
-    *reinterpret_cast<half2*>(&sm.s_v[l.sr2][l.c_b + 0]) = clamp_to_half2(v23.x - sc.s_scale * u_acc.v2, v23.y - sc.s_scale * u_acc.v3);
-    *reinterpret_cast<half2*>(&sm.s_v[l.sr0][l.c_b + 4]) = clamp_to_half2(v45.x - sc.s_scale * u_acc.v4, v45.y - sc.s_scale * u_acc.v5);
-    *reinterpret_cast<half2*>(&sm.s_v[l.sr2][l.c_b + 4]) = clamp_to_half2(v67.x - sc.s_scale * u_acc.v6, v67.y - sc.s_scale * u_acc.v7);
+    half2* const p01 = reinterpret_cast<half2*>(tile_at(sm.s_v, l.sr0, l.c_b + 0));
+    half2* const p23 = reinterpret_cast<half2*>(tile_at(sm.s_v, l.sr2, l.c_b + 0));
+    half2* const p45 = reinterpret_cast<half2*>(tile_at(sm.s_v, l.sr0, l.c_b + 4));
+    half2* const p67 = reinterpret_cast<half2*>(tile_at(sm.s_v, l.sr2, l.c_b + 4));
+    const float2 v01 = __half22float2(*p01);
+    const float2 v23 = __half22float2(*p23);
+    const float2 v45 = __half22float2(*p45);
+    const float2 v67 = __half22float2(*p67);
+    *p01 = clamp_to_half2(v01.x - sc.s_scale * u_acc.v0, v01.y - sc.s_scale * u_acc.v1);
+    *p23 = clamp_to_half2(v23.x - sc.s_scale * u_acc.v2, v23.y - sc.s_scale * u_acc.v3);
+    *p45 = clamp_to_half2(v45.x - sc.s_scale * u_acc.v4, v45.y - sc.s_scale * u_acc.v5);
+    *p67 = clamp_to_half2(v67.x - sc.s_scale * u_acc.v6, v67.y - sc.s_scale * u_acc.v7);
   }
 
   // acc += sum over the 64 tokens of P_or_Abar[rows of this warp][k] * rhs[k][cols].
@@ -653,8 +687,8 @@ struct VoltaMma {
 #pragma unroll
     for (int32_t k_off = 0; k_off < kChunk; k_off += 8) {
       const uint4 pa = *reinterpret_cast<const uint4*>(&sm.s_ap[l.sb + l.mma_row][k_off]);
-      const uint2 b0 = *reinterpret_cast<const uint2*>(&rhs[k_off + l.vk][l.vn_col]);
-      const uint2 b1 = *reinterpret_cast<const uint2*>(&rhs[k_off + 4 + l.vk][l.vn_col]);
+      const uint2 b0 = *reinterpret_cast<const uint2*>(tile_at(rhs, k_off + l.vk, l.vn_col));
+      const uint2 b1 = *reinterpret_cast<const uint2*>(tile_at(rhs, k_off + 4 + l.vk, l.vn_col));
       acc.mma_rr(pa.x, pa.y, b0.x, b0.y);
       acc1.mma_rr(pa.z, pa.w, b1.x, b1.y);
     }
@@ -672,10 +706,10 @@ struct VoltaMma {
   }
 
   __device__ __forceinline__ static void vd_store(Smem& sm, const VdAcc& vd, const Lane& l) {
-    *reinterpret_cast<half2*>(&sm.s_vd[l.sr0][l.c_b + 0]) = clamp_to_half2(vd.v0, vd.v1);
-    *reinterpret_cast<half2*>(&sm.s_vd[l.sr2][l.c_b + 0]) = clamp_to_half2(vd.v2, vd.v3);
-    *reinterpret_cast<half2*>(&sm.s_vd[l.sr0][l.c_b + 4]) = clamp_to_half2(vd.v4, vd.v5);
-    *reinterpret_cast<half2*>(&sm.s_vd[l.sr2][l.c_b + 4]) = clamp_to_half2(vd.v6, vd.v7);
+    *reinterpret_cast<half2*>(tile_at(sm.s_vd, l.sr0, l.c_b + 0)) = clamp_to_half2(vd.v0, vd.v1);
+    *reinterpret_cast<half2*>(tile_at(sm.s_vd, l.sr2, l.c_b + 0)) = clamp_to_half2(vd.v2, vd.v3);
+    *reinterpret_cast<half2*>(tile_at(sm.s_vd, l.sr0, l.c_b + 4)) = clamp_to_half2(vd.v4, vd.v5);
+    *reinterpret_cast<half2*>(tile_at(sm.s_vd, l.sr2, l.c_b + 4)) = clamp_to_half2(vd.v6, vd.v7);
   }
 
   using OAcc = GdnMma8x32;
@@ -712,7 +746,7 @@ struct VoltaMma {
   __device__ __forceinline__ static void update_state(const Smem& sm, State& state, const Lane& l) {
 #pragma unroll
     for (int32_t k_off = 0; k_off < kChunk; k_off += 4) {
-      const uint2 vnb = *reinterpret_cast<const uint2*>(&sm.s_vd[k_off + l.vk][l.vn_col]);
+      const uint2 vnb = *reinterpret_cast<const uint2*>(tile_at(sm.s_vd, k_off + l.vk, l.vn_col));
       const uint2 ka0 = *reinterpret_cast<const uint2*>(&sm.s_b[k_off + l.vk][l.kb0]);
       const uint2 ka1 = *reinterpret_cast<const uint2*>(&sm.s_b[k_off + l.vk][l.kb1]);
       state.h0.mma_cr(ka0.x, ka0.y, vnb.x, vnb.y);

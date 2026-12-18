@@ -8,6 +8,7 @@
 // supplies a policy `P` with exactly the parts that touch the MMA fragment layouts:
 //   P::Smem    shared-memory layout (s_a, s_b, s_ap, s_v, s_decay, warp_max are read here; the tiles of
 //              the products have the padding their ldmatrix / fragment loads need)
+//   P::stage_v  stores V of the CTA's 32 columns (token row tid >> 2, 8 halves at (tid & 3) * 8) into s_v
 //   P::Lane    per-thread fragment coordinates
 //   P::Scales  dynamic FP16 scales of the state, P::State the register state and its transfers,
 //   P::u_step / vd_step / o_step / update the four products, P::emit_output the FP32 output.
@@ -229,7 +230,7 @@ __device__ __forceinline__ void run_recurrence(const RecurrentArgs& a, typename 
     stage_tile(sm.s_a, pre.kt);
     stage_tile(sm.s_b, pre.kg);
     stage_square(sm.s_ap, pre.av);
-    *reinterpret_cast<uint4*>(&sm.s_v[tid >> 2][(tid & 3) * 8]) = pre.vv;
+    P::stage_v(sm, tid, pre.vv);
     if (scales.has_h) {
       state.stage_half(sm, scales, lane_ids);
     }

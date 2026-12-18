@@ -61,6 +61,10 @@ struct TuringMma {
     float warp_max[8][4]; // max |H| per warp and 8-column n-tile, input of slice_q_scale
   };
 
+  __device__ __forceinline__ static void stage_v(Smem& sm, int32_t tid, const uint4& v) {
+    *reinterpret_cast<uint4*>(&sm.s_v[tid >> 2][(tid & 3) * 8]) = v;
+  }
+
   struct Lane {
     int32_t warp, lane, g, t, token_tile, col_pair;
     __device__ Lane() {
