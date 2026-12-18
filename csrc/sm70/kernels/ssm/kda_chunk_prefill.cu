@@ -53,11 +53,12 @@ struct WorkspaceLayout {
   size_t total;
 };
 
-WorkspaceLayout workspace_layout(int64_t tokens, int64_t heads) {
+WorkspaceLayout workspace_layout(int64_t tokens, int64_t seqs, int64_t heads) {
   const size_t rows = static_cast<size_t>(tokens * heads);
+  const size_t chunk_rows = static_cast<size_t>(chunk_capacity(tokens, seqs) * heads);
   WorkspaceLayout l;
   l.g_cum = 0;
-  l.a_bar = l.g_cum + align_up(rows * kHeadDim * sizeof(float));
+  l.a_bar = l.g_cum + align_up(chunk_rows * kHeadDim * sizeof(float));
   l.p_mat = l.a_bar + align_up(rows * kChunk * sizeof(__half));
   l.k_tilde = l.p_mat + align_up(rows * kChunk * sizeof(__half));
   l.q_tilde = l.k_tilde + align_up(rows * kHeadDim * sizeof(__half));
@@ -119,8 +120,9 @@ __device__ __forceinline__ bool find_chunk(const int32_t* query_start_loc,
 //   k_tilde, q_tilde, k_gate   FP16 [H][T][128], head-major: one (head, chunk) is a contiguous 16 KiB
 //                  block that the recurrence stages with row = idx >> 4, column = (idx & 15) * 8
 //                  (GDN load_qk_slot) into 136-half padded shared-memory rows, fully coalesced.
-//   g_cum          FP32 [T][H][128]: only the row of the last token of every chunk, the one value of the
-//                  gate the recurrence still needs (the state decays by 2^G_last).
+//   g_cum          FP32 [chunks][H][128], chunk = chunk_index(first token, sequence): the G of the last token
+//                  of every chunk, the one value of the gate the recurrence still needs (the state decays
+//                  by 2^G_last).
 // Everything else stays in shared memory: nothing the kernel computes between the raw inputs and these
 // outputs touches global memory, which is what bounds the stage (about 1 GB per call at 8687 tokens).
 //
@@ -205,7 +207,7 @@ struct PrepArgs {
   const float* dt_bias;    // [H * 128]
   const int32_t* state_slots;
   const int32_t* query_start_loc;
-  float* g_cum;            // [T, H, 128]: only the last row of every chunk is written
+  float* g_cum;            // [chunk_capacity][H][128]: the G of the last row of every chunk
   __half* a_bar;
   __half* p_mat;
   __half* k_tilde;
@@ -293,7 +295,7 @@ __device__ __forceinline__ void stage_raw(SliceBuffers& sm, const PrepArgs& a, c
 
 // Slice, second pass (after the scan): the column factor kh, the three FP16 tiles of the recurrence and,
 // for the last row of the chunk, the G of the slice that the recurrence reads.
-__device__ __forceinline__ void stage_tiles(SliceBuffers& sm, const PrepArgs& a, int64_t t_begin,
+__device__ __forceinline__ void stage_tiles(SliceBuffers& sm, const PrepArgs& a, int64_t chunk,
                                             int64_t head_tok, int len, int head, int slice) {
   for (int e = threadIdx.x; e < kChunk * kSliceQuads; e += kWyThreads) {
     const int r = e / kSliceQuads;
@@ -317,7 +319,7 @@ __device__ __forceinline__ void stage_tiles(SliceBuffers& sm, const PrepArgs& a,
       store_half4(a.q_tilde + out, qt);
       store_half4(a.k_gate + out, kg);
       if (r == len - 1) {
-        *reinterpret_cast<float4*>(a.g_cum + ((t_begin + r) * a.num_heads + head) * kHeadDim + col) =
+        *reinterpret_cast<float4*>(a.g_cum + (chunk * a.num_heads + head) * kHeadDim + col) =
             make_float4(g[0], g[1], g[2], g[3]);
       }
     }
@@ -397,7 +399,7 @@ __global__ __launch_bounds__(kWyThreads, 3) void kda_chunk_prep_kernel(const Pre
     __syncthreads();
     scan_gate(sm);
     __syncthreads();
-    stage_tiles(sm, a, t_begin, head_tok, len, head, slice);
+    stage_tiles(sm, a, chunk_index(t_begin, seq), head_tok, len, head, slice);
     __syncthreads();
     if (!active) {
       continue;
@@ -745,11 +747,11 @@ OnecatStatus launch_volta_recurrence(const RecurrentArgs& args, cudaStream_t str
 
 extern "C" {
 
-size_t onecat_kda_chunk_workspace_bytes(int32_t num_tokens, int32_t num_heads) {
-  if (num_tokens <= 0 || num_heads <= 0) {
+size_t onecat_kda_chunk_workspace_bytes(int32_t num_tokens, int32_t num_seqs, int32_t num_heads) {
+  if (num_tokens <= 0 || num_seqs <= 0 || num_heads <= 0) {
     return 0;
   }
-  return workspace_layout(num_tokens, num_heads).total;
+  return workspace_layout(num_tokens, num_seqs, num_heads).total;
 }
 
 OnecatStatus onecat_kda_chunk_prefill_forward(const OnecatKdaChunkDesc* desc,
@@ -789,7 +791,7 @@ OnecatStatus onecat_kda_chunk_prefill_forward(const OnecatKdaChunkDesc* desc,
         "onecat_kda_chunk_prefill_forward: qkv and workspace must be 16-byte aligned (V is read as 16-byte vectors)");
     return ONECAT_ERR_INVALID_ARG;
   }
-  const WorkspaceLayout layout = workspace_layout(desc->num_tokens, desc->num_heads);
+  const WorkspaceLayout layout = workspace_layout(desc->num_tokens, desc->num_seqs, desc->num_heads);
   if (desc->workspace_bytes < layout.total) {
     onecat::detail::set_last_error(
         "onecat_kda_chunk_prefill_forward: workspace_bytes below "
@@ -804,10 +806,7 @@ OnecatStatus onecat_kda_chunk_prefill_forward(const OnecatKdaChunkDesc* desc,
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   char* ws = static_cast<char*>(desc->workspace);
-  const unsigned int max_chunks =
-      static_cast<unsigned int>((desc->num_tokens + kChunk - 1) / kChunk +
-                                desc->num_seqs);
-  const dim3 grid(max_chunks, static_cast<unsigned int>(desc->num_heads));
+  const dim3 grid(static_cast<unsigned int>(chunk_capacity(desc->num_tokens, desc->num_seqs)), static_cast<unsigned int>(desc->num_heads));
   const PrepArgs prep{static_cast<const __half*>(desc->qkv),
                       static_cast<const __half*>(desc->g_raw),
                       static_cast<const __half*>(desc->beta_raw),

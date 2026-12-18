@@ -489,11 +489,14 @@ size_t align256(size_t b) { return (b + 255) / 256 * 256; }
 struct Layout {
   size_t g_cum, a_bar, p_mat, k_tilde, q_tilde, k_gate, total;
 };
-Layout expected_layout(int tokens) {
+// Entries of g_cum: one per chunk, indexed floor(first token / 64) + sequence index, at most ceil(T / 64) + num_seqs.
+size_t chunk_entries(int tokens, int seqs) { return static_cast<size_t>((tokens + kChunk - 1) / kChunk + seqs); }
+
+Layout expected_layout(int tokens, int seqs) {
   const size_t rows = static_cast<size_t>(tokens) * kHeads;
   Layout l{};
   l.g_cum = 0;
-  l.a_bar = l.g_cum + align256(rows * kDim * 4);
+  l.a_bar = l.g_cum + align256(chunk_entries(tokens, seqs) * kHeads * kDim * 4);
   l.p_mat = l.a_bar + align256(rows * kChunk * 2);
   l.k_tilde = l.p_mat + align256(rows * kChunk * 2);
   l.q_tilde = l.k_tilde + align256(rows * kDim * 2);
@@ -516,7 +519,7 @@ struct ChunkCall {
         qsl(query_start(batch)),
         state(state_elems_per_slot() * (std::max(*std::max_element(batch.slots.begin(), batch.slots.end()), 0) + 1)),
         out(static_cast<size_t>(tokens) * kInner),
-        ws(onecat_kda_chunk_workspace_bytes(tokens, kHeads)) {
+        ws(onecat_kda_chunk_workspace_bytes(tokens, static_cast<int>(batch.lens.size()), kHeads)) {
     CUDA_OK(cudaMemset(state.p, 0, state.n * sizeof(float)));
     CUDA_OK(cudaMemset(out.p, 0, out.n * sizeof(float)));
     CUDA_OK(cudaMemset(ws.p, 0xFF, ws.n));  // 0xFF bytes are NaN as FP32 and as FP16
@@ -689,11 +692,11 @@ void check_p2b(const char* label, const std::vector<uint8_t>& ws, const Layout& 
 void run_p1_case(OnecatStream st, const char* label, const Inputs& in, const GpuInputs& g, int first,
                  const Batch& b) {
   ChunkCall call(g, first, b);
-  const Layout L = expected_layout(call.tokens);
-  CHECK(onecat_kda_chunk_workspace_bytes(call.tokens, kHeads) == L.total,
-        "%s: workspace_bytes %zu, documented formula %zu", label,
-        onecat_kda_chunk_workspace_bytes(call.tokens, kHeads), L.total);
-  if (onecat_kda_chunk_workspace_bytes(call.tokens, kHeads) != L.total) return;  // the section offsets below would be wrong
+  const int num_seqs = static_cast<int>(b.lens.size());
+  const Layout L = expected_layout(call.tokens, num_seqs);
+  const size_t ws_bytes = onecat_kda_chunk_workspace_bytes(call.tokens, num_seqs, kHeads);
+  CHECK(ws_bytes == L.total, "%s: workspace_bytes %zu, documented formula %zu", label, ws_bytes, L.total);
+  if (ws_bytes != L.total) return;  // the section offsets below would be wrong
   const OnecatStatus status = onecat_kda_chunk_prefill_forward(&call.d, st);
   CHECK(status == ONECAT_OK, "%s: forward returned %d (%s)", label, static_cast<int>(status), onecat_last_error());
   CHECK(onecat_stream_sync(st) == ONECAT_OK, "%s: sync", label);
@@ -710,18 +713,32 @@ void run_p1_case(OnecatStream st, const char* label, const Inputs& in, const Gpu
   double g_rel_max = 0;
   size_t checked = 0, skipped_tokens = 0;
   int rel_begin = 0;
+  // g_cum entry bytes of one chunk (all heads); a chunk is written iff its sequence is not skipped.
+  const size_t entry_bytes = static_cast<size_t>(kHeads) * kDim * 4;
+  const size_t entries = chunk_entries(call.tokens, num_seqs);
+  std::vector<int> entry_owner(entries, -1);  // sequence whose chunk uses the entry; -1: nobody
+  auto entry_of = [](int first_token, size_t seq) { return static_cast<size_t>(first_token / kChunk) + seq; };
   for (size_t s = 0; s < b.lens.size(); ++s) {
     const int len = b.lens[s];
     if (b.slots[s] < 0) {
       for (int i = 0; i < len; ++i) {
-        const size_t row = static_cast<size_t>(rel_begin + i) * kHeads;
-        const bool untouched = all_bytes_ff(ws, L.g_cum + row * kDim * 4, kHeads * kDim * 4) &&
-                               matrices_untouched(ws, L, call.tokens, rel_begin + i);
+        const bool untouched = matrices_untouched(ws, L, call.tokens, rel_begin + i);
         CHECK(untouched, "%s: skipped sequence %zu token %d was written", label, s, i);
         ++skipped_tokens;
       }
+      for (int first = rel_begin; first < rel_begin + len; first += kChunk) {
+        const size_t e = entry_of(first, s);
+        CHECK(e < entries && all_bytes_ff(ws, L.g_cum + e * entry_bytes, entry_bytes),
+              "%s: skipped sequence %zu chunk at token %d wrote g_cum entry %zu", label, s, first, e);
+      }
       rel_begin += len;
       continue;
+    }
+    for (int first = rel_begin; first < rel_begin + len; first += kChunk) {
+      const size_t e = entry_of(first, s);
+      CHECK(e < entries && entry_owner[e] < 0, "%s: seq %zu chunk at token %d: g_cum entry %zu out of range or taken by seq %d",
+            label, s, first, e, e < entries ? entry_owner[e] : -2);
+      if (e < entries) entry_owner[e] = static_cast<int>(s);
     }
     for (int head = 0; head < kHeads; ++head) {
       const double gate_scale = std::exp(static_cast<double>(in.a_log[head]));
@@ -739,7 +756,8 @@ void run_p1_case(OnecatStream st, const char* label, const Inputs& in, const Gpu
           ref.g_cum[row * kDim + c] = static_cast<float>(expected);
           if (chunk_end) {
             float got = 0;
-            std::memcpy(&got, ws.data() + L.g_cum + (row * kDim + c) * 4, 4);
+            const size_t entry = entry_of(rel_begin + i - i % kChunk, s);
+            std::memcpy(&got, ws.data() + L.g_cum + ((entry * kHeads + head) * kDim + c) * 4, 4);
             g_rel_max = std::max(g_rel_max, std::fabs(got - expected) / (std::fabs(expected) + 1e-30));
             // The absolute floor covers gates so close to 0 that the sum is an FP32 denormal (flushed to 0).
             CHECK(std::isfinite(got) && std::fabs(got - expected) <= 1e-5 * std::fabs(expected) + 1e-30,
@@ -763,6 +781,11 @@ void run_p1_case(OnecatStream st, const char* label, const Inputs& in, const Gpu
     }
     rel_begin += len;
   }
+  for (size_t e = 0; e < entries; ++e) {
+    if (entry_owner[e] < 0) {
+      CHECK(all_bytes_ff(ws, L.g_cum + e * entry_bytes, entry_bytes), "%s: unused g_cum entry %zu was written", label, e);
+    }
+  }
   check_p2b(label, ws, L, ref, b, call.tokens);
 
   std::printf("  %-26s tokens=%4d g_cum(last rows) max_rel=%.2e skipped_tokens=%zu (rows=%zu)\n", label, call.tokens,
@@ -780,6 +803,12 @@ void test_p1(OnecatStream st) {
     run_p1_case(st, label, in, g, 0, Batch{{len}, {0}});
   }
   run_p1_case(st, "M3 [200,64,333,70] s5,0,2,-1", in, g, 0, Batch{{200, 64, 333, 70}, {5, 0, 2, -1}});
+  // Short sequences, where floor(first token / 64) alone collides (100 and 30 both have a chunk in block 1).
+  const Inputs m7_in = make_inputs(300, 77);
+  const GpuInputs m7_g(m7_in);
+  run_p1_case(st, "M7a [100,30,1,64,65]", m7_in, m7_g, 0, Batch{{100, 30, 1, 64, 65}, {0, 1, 2, 3, 4}});
+  run_p1_case(st, "M7b [100,0,30,1,64,65,0]", m7_in, m7_g, 0, Batch{{100, 0, 30, 1, 64, 65, 0}, {0, 1, 2, 3, 4, 5, 6}});
+  run_p1_case(st, "M7c [100,30,1,64,65] skip 1,3", m7_in, m7_g, 0, Batch{{100, 30, 1, 64, 65}, {0, -1, 2, -1, 4}});
   run_p1_case(st, "M4a first 300", in, g, 0, Batch{{300}, {0}});
   run_p1_case(st, "M4b continuation 150", in, g, 300, Batch{{150}, {0}});
 
@@ -868,7 +897,7 @@ void run_output_case(OnecatStream st, const OutputCase& c) {
   for (const CallSpec& call : c.calls) {
     const int tokens = std::accumulate(call.batch.lens.begin(), call.batch.lens.end(), 0);
     const Dev<int32_t> slots(call.batch.slots), qsl(query_start(call.batch));
-    const Dev<uint8_t> ws(onecat_kda_chunk_workspace_bytes(tokens, kHeads));
+    const Dev<uint8_t> ws(onecat_kda_chunk_workspace_bytes(tokens, static_cast<int>(call.batch.lens.size()), kHeads));
     settle();
     OnecatKdaChunkDesc d{};
     bind_inputs(d, g, call.first);
@@ -963,6 +992,10 @@ void test_chunk_output(OnecatStream st) {
                        {CallSpec{0, Batch{{200, 64, 333, 70}, {5, 0, 2, -1}}}}, 6, 0.1f});
   const Inputs m4_in = make_inputs(450, 44);
   run_output_case(st, {"M4 300 + 150 continuing", m4_in, {one(300, 0), CallSpec{300, Batch{{150}, {0}}}}, 1, 0.0f});
+  const Inputs m7_in = make_inputs(300, 77);
+  run_output_case(st, {"M7a [100,30,1,64,65]", m7_in, {CallSpec{0, Batch{{100, 30, 1, 64, 65}, {0, 1, 2, 3, 4}}}}, 5, 0.1f});
+  run_output_case(st, {"M7b [100,0,30,1,64,65,0] skip 3", m7_in,
+                       {CallSpec{0, Batch{{100, 0, 30, 1, 64, 65, 0}, {0, 1, 2, -1, 4, 5, 6}}}}, 7, 0.1f});
   run_output_case(st, {"M5 1x300, random state 0.1", make_inputs(300, 55), {one(300, 0)}, 1, 0.1f});
   run_output_case(st, {"M5b 1x200, random state 1.0", make_inputs(200, 56), {one(200, 0)}, 1, 1.0f});
 
@@ -1009,7 +1042,8 @@ void test_launcher_contract(OnecatStream st) {
   OnecatKdaChunkDesc small = call.d;
   small.workspace_bytes = call.ws.n - 1;
   CHECK(onecat_kda_chunk_prefill_forward(&small, st) == ONECAT_ERR_INVALID_ARG, "short workspace accepted");
-  CHECK(onecat_kda_chunk_workspace_bytes(0, kHeads) == 0 && onecat_kda_chunk_workspace_bytes(10, 0) == 0,
+  CHECK(onecat_kda_chunk_workspace_bytes(0, 1, kHeads) == 0 && onecat_kda_chunk_workspace_bytes(10, 0, kHeads) == 0 &&
+            onecat_kda_chunk_workspace_bytes(10, 1, 0) == 0,
         "workspace_bytes of an empty call is not 0");
   OnecatKdaChunkDesc edge = call.d;
   edge.lower_bound = -5.4f;

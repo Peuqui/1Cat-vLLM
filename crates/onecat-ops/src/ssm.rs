@@ -80,10 +80,10 @@ pub fn kda_chunk_prefill_forward(desc: &OnecatKdaChunkDesc, stream: OnecatStream
     Ok(())
 }
 
-/// Workspace bytes `kda_chunk_prefill_forward` needs for `num_tokens` tokens over all sequences.
+/// Workspace bytes `kda_chunk_prefill_forward` needs for `num_tokens` tokens over `num_seqs` sequences.
 #[inline]
-pub fn kda_chunk_workspace_bytes(num_tokens: i32, num_heads: i32) -> usize {
-    unsafe { ffi::onecat_kda_chunk_workspace_bytes(num_tokens, num_heads) }
+pub fn kda_chunk_workspace_bytes(num_tokens: i32, num_seqs: i32, num_heads: i32) -> usize {
+    unsafe { ffi::onecat_kda_chunk_workspace_bytes(num_tokens, num_seqs, num_heads) }
 }
 
 /// `out = rms_norm(x) * weight * sigmoid(gate)` per row of 128 values (the KDA head size).

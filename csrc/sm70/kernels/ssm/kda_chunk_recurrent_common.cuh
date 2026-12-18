@@ -38,6 +38,23 @@ namespace onecat::kda_chunk {
 constexpr int kHeadDim = 128;
 constexpr int kChunk = 64;
 
+// Index of a chunk in the per-chunk sections of the workspace (g_cum), formed by the prep kernel and by the
+// recurrence without a search: `left` is the first token of the chunk (global, within the call) and `seq` its
+// sequence. floor(left / 64) + seq is injective over all chunks of a call:
+//   - inside a sequence the chunks start 64 tokens apart, so floor(left / 64) rises by exactly 1;
+//   - from the last chunk of a sequence (first token left_last) to a chunk of a later sequence s' > s, whose
+//     first token is at least left_last + 1, floor(left / 64) does not fall and seq rises by at least 1.
+// So the index rises strictly in chunk order. The largest one is below ceil(T / 64) + num_seqs (the last
+// chunk starts at most at T - 1 and its sequence at most at num_seqs - 1), which is chunk_capacity(); empty
+// sequences only leave holes. Skipped sequences keep their entries unwritten.
+__host__ __device__ constexpr int64_t chunk_index(int64_t left, int64_t seq) {
+  return left / kChunk + seq;
+}
+
+__host__ __device__ constexpr int64_t chunk_capacity(int64_t num_tokens, int64_t num_seqs) {
+  return (num_tokens + kChunk - 1) / kChunk + num_seqs;
+}
+
 constexpr int kRecThreads = 256;
 constexpr int kRecBv = 32;  // V columns of one CTA
 constexpr int kRecCtasPerHead = kHeadDim / kRecBv;
@@ -51,7 +68,7 @@ struct RecurrentArgs {
   const __half* k_tilde;
   const __half* q_tilde;
   const __half* k_gate;
-  const float* g_cum;
+  const float* g_cum;  // [chunk_capacity][H][128], see chunk_index
   float* ssm_state;
   float* output;
   const int32_t* state_slots;
@@ -108,15 +125,14 @@ struct ChunkPrefetch {
   uint4 vv = make_uint4(0u, 0u, 0u, 0u);  // V of this CTA's 32 columns
   float glast = 0.0f;         // g_cum of the last row of the chunk, one channel per thread < 128
 
-  __device__ __forceinline__ void load(const RecurrentArgs& a, int32_t head, int32_t col_start,
+  __device__ __forceinline__ void load(const RecurrentArgs& a, int32_t head, int32_t col_start, int32_t seq,
                                        int32_t chunk_tok, int32_t chunk_valid) {
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
     const int64_t head_base = static_cast<int64_t>(head) * a.num_tokens + chunk_tok;
     const int64_t hd = static_cast<int64_t>(a.num_heads) * kHeadDim;
     const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
     if (tid < kHeadDim) {
-      glast = __ldg(a.g_cum + (static_cast<int64_t>(chunk_tok + chunk_valid - 1) * a.num_heads + head) *
-                                  kHeadDim + tid);
+      glast = __ldg(a.g_cum + (chunk_index(chunk_tok, seq) * a.num_heads + head) * kHeadDim + tid);
     }
 #pragma unroll
     for (int32_t slot_i = 0; slot_i < 4; ++slot_i) {
@@ -192,7 +208,7 @@ __device__ __forceinline__ void run_recurrence(const RecurrentArgs& a, typename 
 
   ChunkPrefetch pre;
   const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
-  pre.load(a, head, col_start, bos, min(kChunk, seq_len));
+  pre.load(a, head, col_start, seq, bos, min(kChunk, seq_len));
   __syncthreads();  // warp_max of chunk 0 is visible
 
   const int32_t num_iters = (seq_len + kChunk - 1) / kChunk;
@@ -242,7 +258,7 @@ __device__ __forceinline__ void run_recurrence(const RecurrentArgs& a, typename 
     // The global loads of chunk i + 1 overlap the tensor-core work of step 4.
     if (i_s + 1 < num_iters) {
       const int32_t next_left = left + kChunk;
-      pre.load(a, head, col_start, next_left, min(kChunk, eos - next_left));
+      pre.load(a, head, col_start, seq, next_left, min(kChunk, eos - next_left));
     }
 
     // 4. O -> FP32 output [token][head][128], then H = diag(2^G_last) H_old + Kg^T vd.
