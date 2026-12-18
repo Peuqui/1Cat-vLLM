@@ -263,7 +263,7 @@ fn rsi_0019_eos_stop_token_stop_string_max_context_and_bonus_only_counts_are_exa
 fn rsi_0019_pp_spec_commit_and_non_spec_decode_counts_are_exact() {
     let tok = mtp_test_tokenizer();
 
-    // 1. PP DSpark speculative commit truncated by max_tokens=3 (5 verified, 2 delivered).
+    // 1. PP speculative commit truncated by max_tokens=3 (5 verified, 2 delivered).
     let mut sched_pp = ContinuousScheduler::new(
         PagedKvPool::new(32, 16, false),
         8,
