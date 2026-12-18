@@ -132,14 +132,36 @@ impl Mat {
     }
 }
 
+/// Eight partial sums, so the FP32 accumulation of a long row does not drift like one running sum;
+/// the elements past the last full chunk go into the first partial sums.
 fn dot(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len(), "dot of rows of different length");
     let mut acc = [0f32; 8];
-    for (ca, cb) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+    let (chunks_a, tail_a) = a.as_chunks::<8>();
+    let (chunks_b, tail_b) = b.as_chunks::<8>();
+    for (ca, cb) in chunks_a.iter().zip(chunks_b) {
         for i in 0..8 {
             acc[i] += ca[i] * cb[i];
         }
     }
+    for (i, (x, y)) in tail_a.iter().zip(tail_b).enumerate() {
+        acc[i] += x * y;
+    }
     acc.iter().sum()
+}
+
+#[cfg(test)]
+mod dot_tests {
+    use super::dot;
+
+    /// A row whose length is no multiple of eight loses nothing: 11 ones times 3 is 33, not the 24
+    /// of its first chunk.
+    #[test]
+    fn dot_keeps_the_remainder_of_a_row() {
+        assert_eq!(dot(&[1.0; 11], &[3.0; 11]), 33.0);
+        assert_eq!(dot(&[1.0; 3], &[2.0; 3]), 6.0);
+        assert_eq!(dot(&[1.0; 16], &[1.0; 16]), 16.0);
+    }
 }
 
 /// Rows of `x` normalised and scaled by `weight`; with BF16 numerics the result is rounded.
