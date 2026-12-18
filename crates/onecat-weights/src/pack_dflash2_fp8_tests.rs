@@ -10,8 +10,9 @@ use serde_json::json;
 
 use super::tests::{TmpGuard, bf16, write_st};
 use super::*;
-use crate::fp8_block128::{FP8_BLOCK, Fp8Block128Weight};
+use crate::fp8_block128::Fp8Block128Weight;
 use crate::onecw_writer::{OnecwFile, OnecwWriter};
+use onecat_plan::FP8_BLOCK;
 
 const NAN_CODE_MASK: u8 = 0x7F;
 

@@ -19,6 +19,11 @@ pub(crate) const TEXT_MODEL_PREFIX: &str = "model.language_model";
 /// Source name of the LM head module.
 pub(crate) const LM_HEAD_MODULE: &str = "lm_head";
 
+/// Values along K per MXFP8 scale (`weight_block_size` `[1, 32]`).
+pub const MXFP8_BLOCK_K: usize = 32;
+/// Edge of a block-128 FP8 scale block (`weight_block_size` `[128, 128]`), rows and columns.
+pub const FP8_BLOCK: usize = 128;
+
 /// Weight format of one linear module (or of the routed experts of a layer) in the packed model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

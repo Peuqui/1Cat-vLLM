@@ -7,12 +7,10 @@
 
 use anyhow::{Result, bail};
 
-use crate::gguf_dequant::f32_to_f16;
-use crate::pack_ops::fp8_e4m3_to_f32;
-use crate::st_reader::{RawSafetensorsStore, RawStDtype};
+use onecat_plan::FP8_BLOCK;
 
-/// Edge length of one scale block (rows and columns).
-pub(crate) const FP8_BLOCK: usize = 128;
+use crate::pack_ops::dequant_fp8_block_f32_to_fp16;
+use crate::st_reader::{RawSafetensorsStore, RawStDtype};
 
 /// FP16 exponent field (all ones = Inf/NaN).
 const F16_EXP_MASK: u16 = 0x7C00;
@@ -83,16 +81,15 @@ impl Fp8Block128Weight {
     /// Dequantizes to row-major FP16 bytes: `f16(f32(code) * scale)`, product in FP32, one RNE
     /// rounding to FP16. NaN codes and values beyond the FP16 range are errors, never clamped.
     pub(crate) fn dequant_fp16(&self, name: &str) -> Result<Vec<u8>> {
-        let grid_cols = self.cols.div_ceil(FP8_BLOCK);
-        let mut out = Vec::with_capacity(self.codes.len() * 2);
-        for (r, row) in self.codes.chunks_exact(self.cols).enumerate() {
-            let scale_row = &self.scales[(r / FP8_BLOCK) * grid_cols..][..grid_cols];
-            for (block, &scale) in row.chunks(FP8_BLOCK).zip(scale_row) {
-                for &code in block {
-                    out.extend_from_slice(&f32_to_f16(fp8_e4m3_to_f32(code) * scale).to_le_bytes());
-                }
-            }
-        }
+        let rows = self.codes.len() / self.cols;
+        let out = dequant_fp8_block_f32_to_fp16(
+            &self.codes,
+            &self.scales,
+            rows,
+            self.cols,
+            rows.div_ceil(FP8_BLOCK),
+            self.cols.div_ceil(FP8_BLOCK),
+        )?;
         ensure_fp16_finite(name, &out)?;
         Ok(out)
     }

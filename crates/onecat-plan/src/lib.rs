@@ -76,7 +76,7 @@ pub use plan::{
     SM70ExecutionPlan, VramBudget,
 };
 pub use pp_stages::{PpStage, PpStagePlan};
-pub use quantized_layers::{LinearFormat, QuantizedLayers};
+pub use quantized_layers::{FP8_BLOCK, LinearFormat, MXFP8_BLOCK_K, QuantizedLayers};
 pub use scratch_layout::{
     PersistentScratch, PhasedScratch, SCRATCH_ALIGN, ScratchLayout, ScratchLife, ScratchPhase,
     ScratchPlacement, ScratchSlot, scratch_aligned,

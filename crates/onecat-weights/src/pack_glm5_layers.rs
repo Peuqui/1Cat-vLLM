@@ -6,6 +6,7 @@
 // `Glm5Spec::prefix`), e.g. `layers.3.self_attn.q_a_proj.weight`.
 
 use anyhow::{Result, bail};
+use onecat_plan::{FP8_BLOCK, MXFP8_BLOCK_K};
 
 use crate::pack_dsv41_layers::{PreparedRepEntry, prepare_rep_fp16_entry, prepare_rep_fp32_entry};
 use crate::pack_glm5::{Glm5AttentionKind, Glm5MlpKind, Glm5Spec};
@@ -39,15 +40,17 @@ pub(crate) fn prepare_fp8_linear(
         _ => bail!("unexpected scale shape of '{sk}': {:?}", sm.shape),
     };
     let (block_n, block_k) = (n / scale_shape[0].max(1), k / scale_shape[1].max(1));
-    if !matches!((block_n, block_k), (1, 32) | (128, 128))
-        || block_n * scale_shape[0] != n
+    if !matches!(
+        (block_n, block_k),
+        (1, MXFP8_BLOCK_K) | (FP8_BLOCK, FP8_BLOCK)
+    ) || block_n * scale_shape[0] != n
         || block_k * scale_shape[1] != k
     {
         bail!(
             "'{hf_prefix}': weight [{n}, {k}] with scales {scale_shape:?} is neither MXFP8 (1x32) nor block-128"
         );
     }
-    let (scale_bytes, scale_dtype, layout) = if (block_n, block_k) == (1, 32) {
+    let (scale_bytes, scale_dtype, layout) = if (block_n, block_k) == (1, MXFP8_BLOCK_K) {
         if !matches!(sm.dtype, RawStDtype::Fp8E8m0 | RawStDtype::U8) {
             bail!(
                 "'{sk}': MXFP8 scales must be E8M0 exponent bytes, got {:?}",
