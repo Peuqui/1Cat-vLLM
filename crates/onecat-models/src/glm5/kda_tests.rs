@@ -5,9 +5,10 @@
 // directory that holds, or receives, the `1,1,43` stage-0 pack with KDA layer 0); `GLM5_TEST_GPU`
 // picks the device (default 0). Skipped when `GLM_CHECKPOINT_DIR` is unset.
 //
-// Two sequences run through three steps (prefill of 20 and 3 tokens, one decode token each, then
-// 3 and 2 tokens again), so the convolution history and the delta-rule state are carried across
-// calls, and the slots are not the first ones.
+// Two sequences run through several steps, so the convolution history and the delta-rule state are
+// carried across calls, and the slots are not the first ones. `kda_layer_matches_the_cpu_reference`
+// stays below 64 tokens per sequence (the recurrent kernel); `kda_layer_chunked_prefill_matches_the_cpu_reference`
+// mixes steps of both kernels, and pins which kernel each step takes.
 
 use std::path::PathBuf;
 
@@ -18,6 +19,7 @@ use onecat_plan::ModelConfig;
 use onecat_weights::{LoadOptions, WeightArena};
 use rayon::prelude::*;
 
+use super::kda::KdaRecurrence;
 use super::test_support::{
     Fp8Linear, Gpu, activations, ensure_pack, f16_to_f32, f16s, f32s, kda_state, silu, upload,
 };
@@ -183,8 +185,68 @@ impl Reference {
     }
 }
 
+/// One step of two sequences: tokens of each, and the kernel the step must take.
+type Step = ([usize; 2], KdaRecurrence);
+
 #[test]
 fn kda_layer_matches_the_cpu_reference() -> Result<()> {
+    use KdaRecurrence::Recurrent;
+    check_against_reference(&[
+        ([20, 3], Recurrent),
+        ([1, 1], Recurrent),
+        ([3, 2], Recurrent),
+    ])
+}
+
+/// Prefill of 150 and 70 tokens (the chunk kernel, with a partial last chunk each), a decode token
+/// each, 65 and 3 tokens (68 < 2 * 64: recurrent), then 70 and 64 tokens (the chunk kernel resumes
+/// from the state the other kernel left).
+#[test]
+fn kda_layer_chunked_prefill_matches_the_cpu_reference() -> Result<()> {
+    use KdaRecurrence::{Chunked, Recurrent};
+    check_against_reference(&[
+        ([150, 70], Chunked),
+        ([1, 1], Recurrent),
+        ([65, 3], Recurrent),
+        ([70, 64], Chunked),
+    ])
+}
+
+/// Which kernel a step takes: the chunk kernel from 64 tokens per sequence on, counted over the
+/// whole step; decode, verify and short tails stay on the recurrent one.
+#[test]
+fn kda_recurrence_follows_the_tokens_per_sequence() {
+    use KdaRecurrence::{Chunked, Recurrent};
+    let step = |num_tokens: i32, num_seqs: i32| {
+        KdaRecurrence::for_step(&Glm5KdaBatch {
+            state_slots: DevicePtr::null(),
+            query_start_loc: DevicePtr::null(),
+            num_seqs,
+            num_tokens,
+        })
+    };
+    for (num_tokens, num_seqs, expected) in [
+        (1, 1, Recurrent),
+        (8, 1, Recurrent),
+        (63, 1, Recurrent),
+        (64, 1, Chunked),
+        (4096, 1, Chunked),
+        (127, 2, Recurrent),
+        (128, 2, Chunked),
+        (220, 2, Chunked),
+        (8687, 4, Chunked),
+        (255, 4, Recurrent),
+        (0, 0, Recurrent),
+    ] {
+        assert_eq!(
+            step(num_tokens, num_seqs),
+            expected,
+            "{num_tokens} tokens, {num_seqs} sequences"
+        );
+    }
+}
+
+fn check_against_reference(steps: &[Step]) -> Result<()> {
     let Some(checkpoint) = std::env::var_os("GLM_CHECKPOINT_DIR").map(PathBuf::from) else {
         return Ok(());
     };
@@ -221,7 +283,11 @@ fn kda_layer_matches_the_cpu_reference() -> Result<()> {
 
     let layer = Glm5KdaLayer::resolve(&arena, &spec, LAYER)?;
     let reference = Reference::load(&gpu, &spec, &format!("layers.{LAYER}.self_attn"))?;
-    let max_tokens = 23;
+    let max_tokens = steps
+        .iter()
+        .map(|(counts, _)| counts.iter().sum::<usize>())
+        .max()
+        .unwrap_or(0) as i32;
     let scratch = Glm5KdaScratch::new(&sess, &spec, max_tokens)?;
     let workspace = Glm5Workspace::new(&sess)?;
     let (_pool, state) = kda_state(&sess, &spec, 3, stream)?;
@@ -229,8 +295,7 @@ fn kda_layer_matches_the_cpu_reference() -> Result<()> {
 
     // (sequence, state slot, token counts per step); sequence B starts after A's rows.
     const SLOTS: [i32; 2] = [0, 2];
-    const STEPS: [[usize; 2]; 3] = [[20, 3], [1, 1], [3, 2]];
-    let total: [usize; 2] = [0, 1].map(|s| STEPS.iter().map(|step| step[s]).sum());
+    let total: [usize; 2] = [0, 1].map(|s| steps.iter().map(|(counts, _)| counts[s]).sum());
     let all = activations(total[0] + total[1], hidden);
     let rows = |sequence: usize, from: usize, count: usize| -> Vec<u16> {
         let base = if sequence == 0 { 0 } else { total[0] };
@@ -240,7 +305,16 @@ fn kda_layer_matches_the_cpu_reference() -> Result<()> {
     let mut consumed = [0usize; 2];
     let slots = upload(&sess, &SLOTS)?;
 
-    for (step, counts) in STEPS.iter().enumerate() {
+    // The chunk kernel's workspace starts zeroed: its first value (a gate sum, never 0) shows that
+    // a step ran the chunk kernel, and a recurrent step leaves it alone.
+    ops_mem::memset_async(
+        DeviceMutPtr::from_buf(&scratch.chunk),
+        0,
+        scratch.chunk.len(),
+        stream,
+    )?;
+    let mut chunk_ran = false;
+    for (step, (counts, expected_kernel)) in steps.iter().enumerate() {
         let mut host_x = Vec::new();
         let mut offsets = vec![0i32];
         for (sequence, &count) in counts.iter().enumerate() {
@@ -251,6 +325,17 @@ fn kda_layer_matches_the_cpu_reference() -> Result<()> {
         let x_buf = upload(&sess, &host_x)?;
         let offsets_buf = upload(&sess, &offsets)?;
         let out_buf = sess.alloc_buffer(tokens * hidden * 2)?;
+        let batch = Glm5KdaBatch {
+            state_slots: DevicePtr::from_buf(&slots),
+            query_start_loc: DevicePtr::from_buf(&offsets_buf),
+            num_seqs: 2,
+            num_tokens: tokens as i32,
+        };
+        assert_eq!(
+            KdaRecurrence::for_step(&batch),
+            *expected_kernel,
+            "step {step}"
+        );
         layer.forward(
             &Glm5Exec {
                 sess: &sess,
@@ -259,16 +344,18 @@ fn kda_layer_matches_the_cpu_reference() -> Result<()> {
             },
             &scratch,
             &state,
-            &Glm5KdaBatch {
-                state_slots: DevicePtr::from_buf(&slots),
-                query_start_loc: DevicePtr::from_buf(&offsets_buf),
-                num_seqs: 2,
-                num_tokens: tokens as i32,
-            },
+            &batch,
             DevicePtr::from_buf(&x_buf),
             DeviceMutPtr::from_buf(&out_buf),
         )?;
         ops_mem::stream_sync(stream)?;
+        chunk_ran |= *expected_kernel == KdaRecurrence::Chunked;
+        let first_gate_sums = gpu.copy_out(DevicePtr::from_buf(&scratch.chunk), 512)?;
+        assert_eq!(
+            first_gate_sums.iter().any(|&byte| byte != 0),
+            chunk_ran,
+            "step {step}: the chunk workspace shows the wrong kernel ran"
+        );
         let gpu_out = f16s(&gpu.copy_out(DevicePtr::from_buf(&out_buf), tokens * hidden * 2)?);
 
         let mut expected = Vec::with_capacity(tokens * hidden);

@@ -72,8 +72,21 @@ pub fn kda_recurrent_forward(desc: &OnecatKdaRecurrentDesc, stream: OnecatStream
     Ok(())
 }
 
-/// Chunked KDA prefill. Not implemented yet: the call runs the prep stage and then reports
-/// `Unsupported`; nothing in the model uses it.
+/// Tokens of one chunk of the chunked KDA prefill (the kernel's chunk length). A sequence shorter
+/// than this fills no chunk, which is why the chunked kernel only pays off from this many tokens
+/// per sequence (the same rule as the GDN chunk prefill in `gdn_decode.cu`).
+pub const KDA_CHUNK_TOKENS: i32 = 64;
+
+/// Whether `num_tokens` tokens over `num_seqs` sequences are worth the chunked KDA prefill: every
+/// sequence fills a chunk on average. Fewer tokens per sequence (decode, verify, short tails) stay
+/// on the recurrent kernel. The only place that decides this.
+pub fn kda_chunk_prefill_applies(num_tokens: i32, num_seqs: i32) -> bool {
+    num_seqs > 0 && i64::from(num_tokens) >= i64::from(KDA_CHUNK_TOKENS) * i64::from(num_seqs)
+}
+
+/// Chunked KDA prefill: the same maths and the same state update as `kda_recurrent_forward`, on the
+/// tensor cores. `desc.workspace` must hold `kda_chunk_workspace_bytes` and the gate floor must be
+/// at least -5.4; otherwise the call fails (there is no fallback to the recurrent kernel).
 #[inline]
 pub fn kda_chunk_prefill_forward(desc: &OnecatKdaChunkDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_kda_chunk_prefill_forward(desc, stream) })?;

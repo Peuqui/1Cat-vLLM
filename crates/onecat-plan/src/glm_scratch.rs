@@ -8,6 +8,8 @@
 // runner allocated. A scratch of a layer kind the stage does not hold has size zero (all fields
 // `Default`), like the embedding buffer of a stage that is not the first.
 
+use onecat_ops::ssm as ops_ssm;
+
 use crate::model_config::{LayerKind, ModelConfig};
 
 /// Residual streams per token (mHC).
@@ -59,6 +61,8 @@ pub struct KdaScratchBytes {
     pub gate: usize,
     pub recurrent: usize,
     pub normed: usize,
+    /// Workspace of the chunked prefill kernel, sized for all `tokens` of one step.
+    pub chunk: usize,
 }
 
 impl KdaScratchBytes {
@@ -72,6 +76,7 @@ impl KdaScratchBytes {
             + self.gate
             + self.recurrent
             + self.normed
+            + self.chunk
     }
 }
 
@@ -92,6 +97,12 @@ pub fn kda_scratch_bytes(tokens: usize, heads: usize, head_dim: usize) -> KdaScr
         gate: tokens * inner * 2,
         recurrent: tokens * inner * 4,
         normed: tokens * inner * 2,
+        // The kernel owns the layout; a count beyond `i32` is far past any device's memory, so the
+        // saturated size makes the allocation fail instead of sizing a smaller buffer.
+        chunk: ops_ssm::kda_chunk_workspace_bytes(
+            i32::try_from(tokens).unwrap_or(i32::MAX),
+            i32::try_from(heads).unwrap_or(i32::MAX),
+        ),
     }
 }
 

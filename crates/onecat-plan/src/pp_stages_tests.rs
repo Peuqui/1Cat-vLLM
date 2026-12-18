@@ -178,7 +178,7 @@ fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
     // The split maximises the smallest block count; the 48 GiB cards take the most layers.
     assert_eq!(pp.layer_counts(), vec![9, 7, 7, 11, 11]);
     assert_eq!(pp.bottleneck_stage, 4);
-    assert_eq!(pp.num_kv_blocks(), 6_136);
+    assert_eq!(pp.num_kv_blocks(), 4_527);
     // From the default 4096 the planner halves the chunk until the bottleneck holds KV; with the
     // embedding in VRAM that takes the smallest chunk.
     assert_eq!(plan.prefill_chunk, 512);
@@ -191,7 +191,7 @@ fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
     assert!(
         pp.stages
             .iter()
-            .all(|s| s.num_kv_blocks.is_some_and(|b| b >= 6_136))
+            .all(|s| s.num_kv_blocks.is_some_and(|b| b >= 4_527))
     );
     assert!(plan.to_string().contains("s4=GPU2 layers 34..45"));
     assert!(plan.to_string().contains("<- bottleneck"));

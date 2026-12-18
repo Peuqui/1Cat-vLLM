@@ -187,3 +187,32 @@ fn state_slots_match_the_planner() -> Result<()> {
     );
     Ok(())
 }
+
+/// The chunked KDA prefill's workspace is part of the KDA scratch and so of the stage budget: it is
+/// what the kernel asks for the step's tokens (the kernel owns the formula), it grows with the
+/// prefill chunk, and the stage total counts it. No GPU needed.
+#[test]
+fn kda_chunk_workspace_is_in_the_planned_budget() {
+    let cfg = glm_config().expect("glm config");
+    let dims = GlmScratchDims::from_model_config(&cfg);
+    let layers = stage(&cfg, 10..17);
+    let mut previous = 0;
+    for tokens in [1024usize, 4096] {
+        let kda = glm_stage_scratch_bytes(&dims, &layers, tokens, 0).kda;
+        let kernel_bytes = onecat_ops::ssm::kda_chunk_workspace_bytes(
+            tokens as i32,
+            cfg.linear_num_value_heads as i32,
+        );
+        eprintln!(
+            "prefill_chunk {tokens}: KDA chunk workspace {} MiB",
+            kda.chunk >> 20
+        );
+        assert_eq!(kda.chunk, kernel_bytes);
+        assert!(kda.chunk > previous);
+        assert!(kda.total() > kda.chunk);
+        previous = kda.chunk;
+    }
+    // A stage without KDA layer reserves nothing for it.
+    let no_kda = glm_stage_scratch_bytes(&dims, &stage(&cfg, 3..4), 4096, 0).kda;
+    assert_eq!(no_kda.total(), 0);
+}
