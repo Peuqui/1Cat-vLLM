@@ -2,6 +2,14 @@
 // 1Cat-vLLM 2.3.0 — L2 Capability-Family SM70 C ABI: MLA Window Ring,
 // Per-64-Group INT8 Paged Latent KV, DCP-Sharded HMMA884 Indexer & Candidate
 // Pruning, and DCP-Sharded INT8 MLA Attention + LSE/InvRoPE Combine.
+//
+// Compression ratio (`ratio`, the block_size / comp_bs of the compressed cache) per entry point:
+//   1, 2 or 4   onecat_attn_paged_latent_write_int8, onecat_attn_mla_index_topk_causal(_fp16)
+//   1, 2 or 4   onecat_attn_mla_index_score_int8_dcp, ratio 4 in Mode A (no candidate blocks) only
+//   1 or 2      onecat_attn_mla_index_topk_local, onecat_attn_mla_index_score_partial_fp16,
+//               onecat_attn_mla_dcp_int8, onecat_attn_mla_dcp_int8_p2p (0 also: no compressed keys)
+// A ratio of 4 with dcp_size > 1 therefore works for the Mode A indexer only; every other entry
+// point answers it with ONECAT_ERR_INVALID_ARG.
 #ifndef ONECAT_OPS_ATTENTION_MLA_H
 #define ONECAT_OPS_ATTENTION_MLA_H
 
