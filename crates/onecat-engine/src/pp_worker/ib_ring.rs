@@ -4,7 +4,7 @@
 use std::sync::{Arc, Condvar, Mutex, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use onecat_models::PP_RING_SLOTS;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::{
@@ -432,7 +432,7 @@ fn ib_recv_worker_main(
                         // The sender sends the runs one by one; `nbytes` is the whole message.
                         let bytes_per_token: usize =
                             full_lanes.iter().map(|(_, bytes)| bytes).sum();
-                        let num_tokens = nbytes / bytes_per_token.max(1);
+                        let num_tokens = direct_recv_tokens(nbytes, bytes_per_token)?;
                         for (ptr, lane_bytes) in &full_lanes {
                             ops_comm::recv(
                                 &pp_recv_comm,
@@ -457,4 +457,14 @@ fn ib_recv_worker_main(
         }
     }
     let _ = stream_sync(raw_stream);
+}
+
+/// Tokens in a direct (ring-less) message of `nbytes`: the runs of every lane, `bytes_per_token`
+/// bytes together per token, so the size must be a whole number of tokens.
+pub(super) fn direct_recv_tokens(nbytes: usize, bytes_per_token: usize) -> Result<usize> {
+    ensure!(
+        bytes_per_token > 0 && nbytes.is_multiple_of(bytes_per_token),
+        "PP IB direct recv of {nbytes} bytes is not a whole number of tokens of {bytes_per_token} bytes"
+    );
+    Ok(nbytes / bytes_per_token)
 }
