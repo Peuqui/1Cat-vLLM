@@ -59,6 +59,7 @@ pub(super) struct StageRankInit {
     pub(super) usable_kv_blocks: usize,
     pub(super) usable_gdn_slots: usize,
     pub(super) num_prefix_slots: usize,
+    pub(super) gdn_prefix_slot_start: i32,
     pub(super) graph_max_kv_len: i32,
     pub(super) recv_ring_info: Option<RecvRingInfo>,
 }
@@ -429,6 +430,8 @@ impl LocalPpStagePool {
             .map(|r| r.num_prefix_slots)
             .min()
             .unwrap_or(0);
+        // Rank 0 decides where the snapshot slots start, as in the single-node engine.
+        let gdn_prefix_slot_start = reports[0].gdn_prefix_slot_start;
         let graph_max_kv_len = reports
             .iter()
             .map(|r| r.graph_max_kv_len)
@@ -457,6 +460,7 @@ impl LocalPpStagePool {
                 usable_kv_blocks,
                 usable_gdn_slots,
                 num_prefix_slots,
+                gdn_prefix_slot_start,
                 graph_max_kv_len,
                 captured_buckets,
                 captured_verify_buckets,
