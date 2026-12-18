@@ -13,8 +13,8 @@ use onecat_plan::{GlmStageLayers, LayerKind, ModelConfig};
 use onecat_weights::WeightArena;
 
 use super::{
-    Glm5Batch, Glm5KdaState, Glm5Layer, Glm5LayerScratch, Glm5LayerSpec, Glm5LayerState,
-    Glm5MlaCache, Glm5ScratchPlan,
+    Glm5Batch, Glm5KdaBatch, Glm5KdaReplay, Glm5KdaState, Glm5Layer, Glm5LayerScratch,
+    Glm5LayerSpec, Glm5LayerState, Glm5MlaCache, Glm5ScratchPlan,
 };
 use crate::blocks::scratch_arena::ScratchArena;
 use crate::blocks::{GdnPoolConfig, HybridGdnPool, Nvfp4ExpertsPrepack};
@@ -120,6 +120,22 @@ impl Glm5Stage {
         self.spec
             .kda
             .pool_config(self.kda_layer_count(), usable_slots, prefix_slots)
+    }
+
+    /// Applies the tokens the last verify accepted on the slots of `batch` to every KDA layer:
+    /// before a step that is no verify (`Glm5KdaReplay::begin_flush` gives the rows).
+    pub fn flush_kda_replay(
+        &self,
+        sess: &Session,
+        scratch: &Glm5StageScratch,
+        state: &Glm5StageState,
+        batch: &Glm5KdaBatch,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        for (layer, state) in self.layer.iter().zip(&state.layers) {
+            layer.flush_kda_replay(sess, &scratch.layer, state, batch, stream)?;
+        }
+        Ok(())
     }
 
     /// Advances the streams in `scratch` by this stage's layers; the first stage starts from the
@@ -308,5 +324,24 @@ impl Glm5StageState {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self { layers })
+    }
+
+    /// Lets the KDA layers record their verify steps into `replay` (one replay layer per KDA layer,
+    /// in order). `replay` must outlive the state.
+    pub fn attach_kda_replay(&mut self, replay: &Glm5KdaReplay) -> Result<()> {
+        let mut index = 0;
+        for layer in &mut self.layers {
+            if let Glm5LayerState::Kda(state) = layer {
+                state.set_replay(replay.layer(index)?);
+                index += 1;
+            }
+        }
+        if index != replay.num_layers() {
+            bail!(
+                "the stage has {index} KDA layers, the replay {}",
+                replay.num_layers()
+            );
+        }
+        Ok(())
     }
 }

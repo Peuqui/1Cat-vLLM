@@ -294,6 +294,7 @@ fn first_stage_runner_matches_the_stage() -> Result<()> {
             num_seqs: 1,
             num_tokens: tokens as i32,
             max_blocks_per_seq: BLOCK_TABLE.len() as i32,
+            kda_replay: None,
         };
         reference.forward(
             &sess,
@@ -418,6 +419,7 @@ fn last_stage_runner_matches_stage_and_head() -> Result<()> {
         num_seqs: 1,
         num_tokens: TOKENS as i32,
         max_blocks_per_seq: BLOCK_TABLE.len() as i32,
+        kda_replay: None,
     };
     reference.forward(
         &sess,

@@ -19,6 +19,7 @@ use onecat_plan::{
 };
 use onecat_weights::WeightArena;
 
+use super::spec_state::{KdaReplayLayer, KdaReplayRows};
 use super::{Glm5Exec, Glm5Workspace};
 use crate::LinearWeight;
 use crate::blocks::scratch_arena::ScratchArena;
@@ -96,10 +97,12 @@ impl Glm5KdaSpec {
 /// Recurrent state of the sequences of one KDA layer: short-convolution history and the delta-rule
 /// matrices (`[slot, head, V, K]` FP32). It views one layer of a `HybridGdnPool`, which owns the
 /// memory and must outlive the view: the pool's per-slot layout is the KDA layout, so the runner
-/// keeps no second allocation.
+/// keeps no second allocation. With speculative decoding it also views the layer's verify
+/// recordings (`Glm5KdaReplay`), which must outlive it as well.
 pub struct Glm5KdaState {
     pub(super) conv: DeviceMutPtr,
     pub(super) ssm: DeviceMutPtr,
+    pub(super) replay: Option<KdaReplayLayer>,
 }
 
 impl Glm5KdaState {
@@ -123,18 +126,26 @@ impl Glm5KdaState {
         Ok(Self {
             conv: DeviceMutPtr::from_buf(&layer.conv_state),
             ssm: DeviceMutPtr::from_buf(&layer.ssm_state),
+            replay: None,
         })
+    }
+
+    /// Lets verify steps record into `replay` (one layer of a `Glm5KdaReplay`).
+    pub fn set_replay(&mut self, replay: KdaReplayLayer) {
+        self.replay = Some(replay);
     }
 }
 
 /// The sequences of one step: the state slot of each and the token offsets (`[num_seqs + 1]`),
-/// both `i32` on the device.
+/// both `i32` on the device. `replay` makes the step a speculative verify (or, without tokens, the
+/// flush of the last one): see `spec_state.rs`.
 #[derive(Debug, Clone, Copy)]
 pub struct Glm5KdaBatch {
     pub state_slots: DevicePtr,
     pub query_start_loc: DevicePtr,
     pub num_seqs: i32,
     pub num_tokens: i32,
+    pub replay: Option<KdaReplayRows>,
 }
 
 /// How a step runs the delta rule: sequences long enough to fill chunks take the tensor-core chunk
@@ -287,8 +298,8 @@ impl Glm5KdaLayer {
         }
         let ws = workspace.ptr();
         self.project(sess, scratch, x, num_tokens, ws, stream)?;
-        self.convolve(sess, scratch, state, batch, num_tokens, stream)?;
-        self.recur(scratch, state, batch, num_tokens, stream)?;
+        self.convolve(sess, scratch, state, batch, stream)?;
+        self.recur(scratch, state, batch, stream)?;
         let spec = &self.spec;
         ops_ssm::kda_gated_rmsnorm(
             scratch.recurrent.ptr(),
@@ -308,6 +319,47 @@ impl Glm5KdaLayer {
             Glm5Workspace::BYTES,
             stream,
         )
+    }
+
+    /// Applies the tokens the last verify accepted to the state of the batch's slots: the step
+    /// before one that is no verify (`batch` without tokens, with the replay rows).
+    pub fn flush_replay(
+        &self,
+        sess: &Session,
+        scratch: &Glm5KdaScratch,
+        state: &Glm5KdaState,
+        batch: &Glm5KdaBatch,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if batch.num_tokens != 0 || batch.replay.is_none() {
+            bail!("a KDA replay flush takes replay rows and no tokens");
+        }
+        self.convolve(sess, scratch, state, batch, stream)?;
+        self.recur(scratch, state, batch, stream)
+    }
+
+    /// The recording buffers and rows of a verify step, `None` for a plain step.
+    fn replay<'a>(
+        state: &'a Glm5KdaState,
+        batch: &Glm5KdaBatch,
+    ) -> Result<Option<(&'a KdaReplayLayer, KdaReplayRows)>> {
+        match (batch.replay, &state.replay) {
+            (None, _) => Ok(None),
+            (Some(rows), Some(layer)) => {
+                if i64::from(batch.num_tokens) != i64::from(batch.num_seqs) * i64::from(rows.tokens)
+                {
+                    bail!(
+                        "a KDA step of {} tokens over {} sequences does not match the {} tokens \
+                         per sequence its replay rows were made for",
+                        batch.num_tokens,
+                        batch.num_seqs,
+                        rows.tokens
+                    );
+                }
+                Ok(Some((layer, rows)))
+            }
+            (Some(_), None) => bail!("a KDA verify step on a layer without replay buffers"),
+        }
     }
 
     /// q|k|v, the beta logits and both gate branches from the layer input.
@@ -385,10 +437,10 @@ impl Glm5KdaLayer {
         scratch: &Glm5KdaScratch,
         state: &Glm5KdaState,
         batch: &Glm5KdaBatch,
-        num_tokens: i32,
         stream: OnecatStream,
     ) -> Result<()> {
         let spec = &self.spec;
+        let replay = Self::replay(state, batch)?;
         ops_ssm::sconv_forward(
             sess,
             &OnecatSconvStepDesc {
@@ -398,10 +450,14 @@ impl Glm5KdaLayer {
                 state_slots: batch.state_slots.as_ptr().cast(),
                 query_start_loc: batch.query_start_loc.as_ptr().cast(),
                 output: scratch.qkv_conv.as_mut_ptr(),
+                replay_inputs: replay
+                    .map_or(std::ptr::null_mut(), |(layer, _)| layer.conv.as_mut_ptr()),
+                replay_lens: replay.map_or(std::ptr::null(), |(_, rows)| rows.lens.as_ptr().cast()),
                 num_seqs: batch.num_seqs,
-                num_tokens,
+                num_tokens: batch.num_tokens,
                 channels: 3 * spec.inner(),
                 kernel_size: spec.conv_width,
+                replay_capacity: replay.map_or(0, |(layer, _)| layer.capacity),
                 apply_silu: true,
                 ..Default::default()
             },
@@ -410,18 +466,27 @@ impl Glm5KdaLayer {
     }
 
     /// The delta rule over the step. An error of the chunk kernel (workspace, gate floor) is the
-    /// step's error: the recurrent kernel is not a stand-in for it.
+    /// step's error: the recurrent kernel is not a stand-in for it. A verify step always takes
+    /// the recurrent kernel, which records and replays its inputs.
     fn recur(
         &self,
         scratch: &Glm5KdaScratch,
         state: &Glm5KdaState,
         batch: &Glm5KdaBatch,
-        num_tokens: i32,
         stream: OnecatStream,
     ) -> Result<()> {
         let spec = &self.spec;
+        let num_tokens = batch.num_tokens;
         let scale = (spec.head_dim as f32).powf(-0.5);
-        match KdaRecurrence::for_step(batch) {
+        let replay = Self::replay(state, batch)?;
+        let recurrence = KdaRecurrence::for_step(batch);
+        if replay.is_some() && recurrence == KdaRecurrence::Chunked {
+            bail!(
+                "a KDA verify step of {num_tokens} tokens over {} sequences would take the chunk kernel",
+                batch.num_seqs
+            );
+        }
+        match recurrence {
             KdaRecurrence::Recurrent => ops_ssm::kda_recurrent_forward(
                 &OnecatKdaRecurrentDesc {
                     qkv: scratch.qkv_conv.as_ptr(),
@@ -433,12 +498,20 @@ impl Glm5KdaLayer {
                     state_slots: batch.state_slots.as_ptr().cast(),
                     query_start_loc: batch.query_start_loc.as_ptr().cast(),
                     output: scratch.recurrent.as_mut_ptr(),
+                    replay_inputs: replay.map_or(std::ptr::null_mut(), |(layer, _)| {
+                        layer.recurrent.as_mut_ptr()
+                    }),
+                    replay_lens: replay
+                        .map_or(std::ptr::null(), |(_, rows)| rows.lens.as_ptr().cast()),
+                    replay_sides: replay
+                        .map_or(std::ptr::null(), |(_, rows)| rows.sides.as_ptr().cast()),
                     num_seqs: batch.num_seqs,
                     num_tokens,
                     num_heads: spec.num_heads,
                     head_dim: spec.head_dim,
                     qkv_row_stride: 3 * spec.inner(),
                     beta_row_stride: spec.bfg_width(),
+                    replay_capacity: replay.map_or(0, |(layer, _)| layer.capacity),
                     lower_bound: spec.gate_lower_bound,
                     scale,
                 },

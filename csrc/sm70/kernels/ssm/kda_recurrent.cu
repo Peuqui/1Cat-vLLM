@@ -11,6 +11,13 @@
 // `o = h_decayed q + v' (k . q)` needs the same two reductions as `h_decayed k`, so one pass over
 // the rows suffices.
 //
+// Speculative verify (replay_inputs set): the state in memory stays the committed one. A verify
+// step first replays the tokens the previous verify had accepted (their raw inputs were recorded
+// then), writes that state back, then runs its own tokens without writing the state and records
+// their inputs. Accepting tokens therefore costs no state copy: the next step's replay advances the
+// state by exactly the accepted tokens, with the same token step as here, so the result has the
+// bits of a run that saw only those tokens. A step without tokens only replays (a flush).
+//
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python headers. Zero env lookups. lmem == 0.
 
 #include "../common/sm70_common.cuh"
@@ -28,7 +35,30 @@ constexpr int kKeysPerLane = kHeadDim / kLanes;  // 4
 constexpr int kWarpsPerBlock = 4;
 constexpr int kRowsPerWarp = 8;
 constexpr int kRowsPerBlock = kWarpsPerBlock * kRowsPerWarp;  // 32 -> 4 blocks per head
+constexpr int kBlocksPerHead = kHeadDim / kRowsPerBlock;
+constexpr int kLanesPerBlockSlice = kLanes / kBlocksPerHead;  // lanes covering one block's channels
 constexpr float kL2Eps = 1e-6f;
+
+// Recorded verify inputs of one state slot, FP16 as the step read them (`replay_slot_layout`):
+//   two sides of `capacity` tokens `[k | g | beta (padded to 8)]`: every row block of a head reads
+//   all key channels, so a step writes the side the next step does not replay from;
+//   then `capacity` tokens of v: a row block reads only its own rows, so one copy suffices.
+struct ReplayLayout {
+  int64_t token_elems;  // halves of one token on a side
+  int64_t side_elems;   // halves of one side
+  int64_t slot_bytes;   // bytes of one slot, 256-byte aligned
+};
+
+inline ReplayLayout replay_slot_layout(int32_t num_heads, int32_t capacity) {
+  using onecat::sm70::align_up_size;
+  const int64_t hd = static_cast<int64_t>(num_heads) * kHeadDim;
+  ReplayLayout layout;
+  layout.token_elems = 2 * hd + static_cast<int64_t>(align_up_size(num_heads, 8));
+  layout.side_elems = capacity * layout.token_elems;
+  layout.slot_bytes = static_cast<int64_t>(
+      align_up_size(static_cast<size_t>((2 * layout.side_elems + capacity * hd) * 2), 256));
+  return layout;
+}
 
 __device__ __forceinline__ void load_half4(const __half* p, float (&out)[4]) {
   const uint2 raw = *reinterpret_cast<const uint2*>(p);
@@ -40,14 +70,128 @@ __device__ __forceinline__ void load_half4(const __half* p, float (&out)[4]) {
   out[3] = hi.y;
 }
 
-__global__ __launch_bounds__(kWarpsPerBlock* kLanes) void kda_recurrent_kernel(
+struct KdaHeadGate {
+  float rate;                // exp(a_log[head])
+  float bias[kKeysPerLane];  // dt_bias of this lane's key channels
+  float lower_bound;
+};
+
+// One token on the 8 state rows of this warp. `k`, `g` point at the head's 128 channels, `v` at
+// the warp's first row; `q` and `out` only with kWithQuery (a replayed token has no output). Every
+// path of the kernel advances the state through this one function, so a replayed token produces
+// the bits of the step that first computed it.
+template <bool kWithQuery>
+__device__ __forceinline__ void kda_token(float (&h)[kRowsPerWarp][kKeysPerLane], const __half* q,
+                                          const __half* k_src, const __half* g_src, const __half* v,
+                                          float beta, const KdaHeadGate& gate, float query_scale,
+                                          int lane, float* out) {
+  float q_lane[kKeysPerLane], k[kKeysPerLane], g[kKeysPerLane];
+  if (kWithQuery) {
+    load_half4(q + lane * kKeysPerLane, q_lane);
+  }
+  load_half4(k_src + lane * kKeysPerLane, k);
+  load_half4(g_src + lane * kKeysPerLane, g);
+
+  float q_sq = 0.0f, k_sq = 0.0f;
+#pragma unroll
+  for (int j = 0; j < kKeysPerLane; ++j) {
+    if (kWithQuery) {
+      q_sq += q_lane[j] * q_lane[j];
+    }
+    k_sq += k[j] * k[j];
+  }
+  float q_norm = 0.0f;
+  if (kWithQuery) {
+    q_sq = warp_reduce_sum(q_sq);
+  }
+  k_sq = warp_reduce_sum(k_sq);
+  if (kWithQuery) {
+    q_norm = query_scale / sqrtf(q_sq + kL2Eps);
+  }
+  const float k_norm = 1.0f / sqrtf(k_sq + kL2Eps);
+  float decay[kKeysPerLane];
+  float kq = 0.0f;
+#pragma unroll
+  for (int j = 0; j < kKeysPerLane; ++j) {
+    if (kWithQuery) {
+      q_lane[j] *= q_norm;
+    }
+    k[j] *= k_norm;
+    if (kWithQuery) {
+      kq += k[j] * q_lane[j];
+    }
+    decay[j] = expf(gate.lower_bound * sigmoid_f32(gate.rate * (g[j] + gate.bias[j])));
+  }
+  if (kWithQuery) {
+    kq = warp_reduce_sum(kq);
+  }
+
+  // h_decayed . k and h_decayed . q for every row of this warp.
+  float hk[kRowsPerWarp], hq[kRowsPerWarp];
+#pragma unroll
+  for (int r = 0; r < kRowsPerWarp; ++r) {
+    float a = 0.0f, b = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kKeysPerLane; ++j) {
+      h[r][j] *= decay[j];
+      a = fmaf(h[r][j], k[j], a);
+      if (kWithQuery) {
+        b = fmaf(h[r][j], q_lane[j], b);
+      }
+    }
+    hk[r] = a;
+    hq[r] = b;
+  }
+#pragma unroll
+  for (int r = 0; r < kRowsPerWarp; ++r) {
+    hk[r] = warp_reduce_sum(hk[r]);
+    if (kWithQuery) {
+      hq[r] = warp_reduce_sum(hq[r]);
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < kRowsPerWarp; ++r) {
+    const float v_new = beta * (__half2float(v[r]) - hk[r]);
+#pragma unroll
+    for (int j = 0; j < kKeysPerLane; ++j) {
+      h[r][j] = fmaf(v_new, k[j], h[r][j]);
+    }
+    if (kWithQuery && lane == 0) {
+      out[r] = fmaf(v_new, kq, hq[r]);
+    }
+  }
+}
+
+__device__ __forceinline__ void store_state(float* state, int row0, int lane,
+                                            const float (&h)[kRowsPerWarp][kKeysPerLane]) {
+#pragma unroll
+  for (int r = 0; r < kRowsPerWarp; ++r) {
+    *reinterpret_cast<float4*>(state + static_cast<int64_t>(row0 + r) * kHeadDim +
+                               lane * kKeysPerLane) =
+        make_float4(h[r][0], h[r][1], h[r][2], h[r][3]);
+  }
+}
+
+struct KdaReplayArgs {
+  __half* inputs;          // [max_slots] slots of replay_slot_layout(num_heads, capacity)
+  const int32_t* lens;     // [num_seqs] tokens of the last verify to replay first
+  const int32_t* sides;    // [num_seqs] side holding them; this step records into the other
+  int32_t capacity;
+  ReplayLayout layout;
+};
+
+// The verify instance (recording and replay) is held to the 128-register budget of the audit by
+// asking for four resident blocks per SM; the plain instance (0: no request) keeps its natural
+// allocation of 96 registers.
+template <bool kVerify>
+__global__ __launch_bounds__(kWarpsPerBlock* kLanes, kVerify ? 4 : 0) void kda_recurrent_kernel(
     const __half* __restrict__ qkv, const __half* __restrict__ g_raw,
     const __half* __restrict__ beta_raw, const float* __restrict__ a_log,
     const float* __restrict__ dt_bias, float* __restrict__ ssm_state,
     const int32_t* __restrict__ state_slots,
     const int32_t* __restrict__ query_start_loc, float* __restrict__ output,
     int32_t num_heads, int64_t qkv_row_stride, int64_t beta_row_stride,
-    float lower_bound, float scale) {
+    float lower_bound, float scale, KdaReplayArgs replay) {
   const int seq = blockIdx.z;
   const int head = blockIdx.y;
   const int lane = threadIdx.x & (kLanes - 1);
@@ -58,6 +202,20 @@ __global__ __launch_bounds__(kWarpsPerBlock* kLanes) void kda_recurrent_kernel(
   }
   const int64_t t_begin = query_start_loc[seq];
   const int64_t t_end = query_start_loc[seq + 1];
+  int replay_len = 0;
+  int side = 0;
+  if (kVerify) {
+    replay_len = replay.lens[seq];
+    side = replay.sides[seq];
+    // Out of the contract of `OnecatKdaRecurrentDesc`: trap instead of dropping tokens.
+    if (replay_len < 0 || replay_len > replay.capacity || t_end - t_begin > replay.capacity ||
+        (side != 0 && side != 1)) {
+      __trap();
+    }
+    if (replay_len == 0 && t_end == t_begin) {
+      return;
+    }
+  }
   const int64_t hd = static_cast<int64_t>(num_heads) * kHeadDim;
   const int row0 = blockIdx.x * kRowsPerBlock + warp * kRowsPerWarp;
 
@@ -74,83 +232,61 @@ __global__ __launch_bounds__(kWarpsPerBlock* kLanes) void kda_recurrent_kernel(
     h[r][3] = s.w;
   }
 
-  const float gate_scale = expf(a_log[head]);
-  float bias[kKeysPerLane];
+  KdaHeadGate gate;
+  gate.rate = expf(a_log[head]);
+  gate.lower_bound = lower_bound;
 #pragma unroll
   for (int j = 0; j < kKeysPerLane; ++j) {
-    bias[j] = dt_bias[head * kHeadDim + lane * kKeysPerLane + j];
+    gate.bias[j] = dt_bias[head * kHeadDim + lane * kKeysPerLane + j];
   }
 
+  const int64_t head_off = static_cast<int64_t>(head) * kHeadDim;
+  __half* slot_inputs = nullptr;
+  __half* values = nullptr;
+  if (kVerify) {
+    slot_inputs = replay.inputs + static_cast<int64_t>(slot) * (replay.layout.slot_bytes / 2);
+    values = slot_inputs + 2 * replay.layout.side_elems;
+  }
+  if (kVerify && replay_len > 0) {
+    const __half* replayed = slot_inputs + side * replay.layout.side_elems;
+    for (int t = 0; t < replay_len; ++t) {
+      const __half* token = replayed + t * replay.layout.token_elems;
+      const float beta = sigmoid_f32(__half2float(token[2 * hd + head]));
+      kda_token<false>(h, nullptr, token + head_off, token + hd + head_off,
+                       values + t * hd + head_off + row0, beta, gate, scale, lane, nullptr);
+    }
+    store_state(state, row0, lane, h);
+  }
+
+  __half* recorded = kVerify ? slot_inputs + (side ^ 1) * replay.layout.side_elems : nullptr;
   for (int64_t t = t_begin; t < t_end; ++t) {
-    const __half* row = qkv + t * qkv_row_stride + head * kHeadDim;
-    float q[kKeysPerLane], k[kKeysPerLane], g[kKeysPerLane];
-    load_half4(row + lane * kKeysPerLane, q);
-    load_half4(row + hd + lane * kKeysPerLane, k);
-    load_half4(g_raw + t * hd + head * kHeadDim + lane * kKeysPerLane, g);
-
-    float q_sq = 0.0f, k_sq = 0.0f;
-#pragma unroll
-    for (int j = 0; j < kKeysPerLane; ++j) {
-      q_sq += q[j] * q[j];
-      k_sq += k[j] * k[j];
-    }
-    q_sq = warp_reduce_sum(q_sq);
-    k_sq = warp_reduce_sum(k_sq);
-    const float q_norm = scale / sqrtf(q_sq + kL2Eps);
-    const float k_norm = 1.0f / sqrtf(k_sq + kL2Eps);
-    float decay[kKeysPerLane];
-    float kq = 0.0f;
-#pragma unroll
-    for (int j = 0; j < kKeysPerLane; ++j) {
-      q[j] *= q_norm;
-      k[j] *= k_norm;
-      kq += k[j] * q[j];
-      decay[j] = expf(lower_bound * sigmoid_f32(gate_scale * (g[j] + bias[j])));
-    }
-    kq = warp_reduce_sum(kq);
-    const float beta = sigmoid_f32(
-        __half2float(beta_raw[t * beta_row_stride + head]));
-
-    // h_decayed . k and h_decayed . q for every row of this warp.
-    float hk[kRowsPerWarp], hq[kRowsPerWarp];
-#pragma unroll
-    for (int r = 0; r < kRowsPerWarp; ++r) {
-      float a = 0.0f, b = 0.0f;
-#pragma unroll
-      for (int j = 0; j < kKeysPerLane; ++j) {
-        h[r][j] *= decay[j];
-        a = fmaf(h[r][j], k[j], a);
-        b = fmaf(h[r][j], q[j], b);
+    const __half* row = qkv + t * qkv_row_stride + head_off;
+    const __half* g_row = g_raw + t * hd + head_off;
+    const __half beta_h = beta_raw[t * beta_row_stride + head];
+    kda_token<true>(h, row, row + hd, g_row, row + 2 * hd + row0, sigmoid_f32(__half2float(beta_h)),
+                    gate, scale, lane, output + (t * num_heads + head) * kHeadDim + row0);
+    const int64_t local = t - t_begin;
+    if (kVerify) {
+      // Each row block records its slice of the key channels; v rows by the warp that owns them.
+      __half* token = recorded + local * replay.layout.token_elems;
+      if (warp == 0 && lane / kLanesPerBlockSlice == static_cast<int>(blockIdx.x)) {
+        const int64_t c = head_off + lane * kKeysPerLane;
+        *reinterpret_cast<uint2*>(token + c) =
+            *reinterpret_cast<const uint2*>(row + hd + lane * kKeysPerLane);
+        *reinterpret_cast<uint2*>(token + hd + c) =
+            *reinterpret_cast<const uint2*>(g_row + lane * kKeysPerLane);
       }
-      hk[r] = a;
-      hq[r] = b;
-    }
-#pragma unroll
-    for (int r = 0; r < kRowsPerWarp; ++r) {
-      hk[r] = warp_reduce_sum(hk[r]);
-      hq[r] = warp_reduce_sum(hq[r]);
-    }
-    const __half* v_row = row + 2 * hd;
-#pragma unroll
-    for (int r = 0; r < kRowsPerWarp; ++r) {
-      const float v = __half2float(v_row[row0 + r]);
-      const float v_new = beta * (v - hk[r]);
-#pragma unroll
-      for (int j = 0; j < kKeysPerLane; ++j) {
-        h[r][j] = fmaf(v_new, k[j], h[r][j]);
+      if (lane < kRowsPerWarp) {
+        values[local * hd + head_off + row0 + lane] = row[2 * hd + row0 + lane];
       }
-      if (lane == 0) {
-        output[(t * num_heads + head) * kHeadDim + row0 + r] =
-            fmaf(v_new, kq, hq[r]);
+      if (blockIdx.x == 0 && threadIdx.x == 0) {
+        token[2 * hd + head] = beta_h;
       }
     }
   }
 
-#pragma unroll
-  for (int r = 0; r < kRowsPerWarp; ++r) {
-    *reinterpret_cast<float4*>(state + static_cast<int64_t>(row0 + r) * kHeadDim +
-                               lane * kKeysPerLane) =
-        make_float4(h[r][0], h[r][1], h[r][2], h[r][3]);
+  if (!kVerify) {
+    store_state(state, row0, lane, h);
   }
 }
 
@@ -194,6 +330,13 @@ __global__ __launch_bounds__(256) void kda_gated_rmsnorm_kernel(
 
 extern "C" {
 
+size_t onecat_kda_replay_slot_bytes(int32_t num_heads, int32_t capacity) {
+  if (num_heads <= 0 || capacity <= 0) {
+    return 0;
+  }
+  return static_cast<size_t>(replay_slot_layout(num_heads, capacity).slot_bytes);
+}
+
 OnecatStatus onecat_kda_recurrent_forward(const OnecatKdaRecurrentDesc* desc,
                                           OnecatStream stream) {
   if (desc == nullptr) {
@@ -208,14 +351,23 @@ OnecatStatus onecat_kda_recurrent_forward(const OnecatKdaRecurrentDesc* desc,
         "onecat_kda_recurrent_forward: invalid dimensions (head_dim must be 128)");
     return ONECAT_ERR_INVALID_ARG;
   }
-  if (desc->num_seqs == 0 || desc->num_tokens == 0) {
+  const bool verify = desc->replay_inputs != nullptr;
+  if (verify && (desc->replay_lens == nullptr || desc->replay_sides == nullptr ||
+                 desc->replay_capacity <= 0)) {
+    onecat::detail::set_last_error(
+        "onecat_kda_recurrent_forward: a verify step needs replay_lens, replay_sides and a "
+        "positive replay_capacity");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  // A verify step without tokens still replays (the flush before a non-verify step).
+  if (desc->num_seqs == 0 || (desc->num_tokens == 0 && !verify)) {
     return ONECAT_OK;
   }
-  if (desc->qkv == nullptr || desc->g_raw == nullptr ||
-      desc->beta_raw == nullptr || desc->a_log == nullptr ||
-      desc->dt_bias == nullptr || desc->ssm_state == nullptr ||
-      desc->state_slots == nullptr || desc->query_start_loc == nullptr ||
-      desc->output == nullptr) {
+  const bool has_tokens = desc->num_tokens > 0;
+  if ((has_tokens && (desc->qkv == nullptr || desc->g_raw == nullptr ||
+                      desc->beta_raw == nullptr || desc->output == nullptr)) ||
+      desc->a_log == nullptr || desc->dt_bias == nullptr || desc->ssm_state == nullptr ||
+      desc->state_slots == nullptr || desc->query_start_loc == nullptr) {
     onecat::detail::set_last_error(
         "onecat_kda_recurrent_forward: null required buffer");
     return ONECAT_ERR_INVALID_ARG;
@@ -227,10 +379,18 @@ OnecatStatus onecat_kda_recurrent_forward(const OnecatKdaRecurrentDesc* desc,
                                       "onecat_kda_recurrent_forward");
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
-  const dim3 grid(kHeadDim / kRowsPerBlock,
-                  static_cast<unsigned int>(desc->num_heads),
+  const dim3 grid(kBlocksPerHead, static_cast<unsigned int>(desc->num_heads),
                   static_cast<unsigned int>(desc->num_seqs));
-  kda_recurrent_kernel<<<grid, kWarpsPerBlock * kLanes, 0, cu_stream>>>(
+  KdaReplayArgs replay{};
+  if (verify) {
+    replay.inputs = static_cast<__half*>(desc->replay_inputs);
+    replay.lens = desc->replay_lens;
+    replay.sides = desc->replay_sides;
+    replay.capacity = desc->replay_capacity;
+    replay.layout = replay_slot_layout(desc->num_heads, desc->replay_capacity);
+  }
+  const auto launch = verify ? kda_recurrent_kernel<true> : kda_recurrent_kernel<false>;
+  launch<<<grid, kWarpsPerBlock * kLanes, 0, cu_stream>>>(
       static_cast<const __half*>(desc->qkv),
       static_cast<const __half*>(desc->g_raw),
       static_cast<const __half*>(desc->beta_raw),
@@ -239,7 +399,7 @@ OnecatStatus onecat_kda_recurrent_forward(const OnecatKdaRecurrentDesc* desc,
       static_cast<float*>(desc->ssm_state), desc->state_slots,
       desc->query_start_loc, static_cast<float*>(desc->output),
       desc->num_heads, desc->qkv_row_stride, desc->beta_row_stride,
-      desc->lower_bound, desc->scale);
+      desc->lower_bound, desc->scale, replay);
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_kda_recurrent_forward");
 }

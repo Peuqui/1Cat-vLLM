@@ -3829,10 +3829,13 @@ pub struct OnecatSconvStepDesc {
     pub state_slots: *const i32,
     pub query_start_loc: *const i32,
     pub output: *mut c_void,
+    pub replay_inputs: *mut c_void,
+    pub replay_lens: *const i32,
     pub num_seqs: i32,
     pub num_tokens: i32,
     pub channels: i32,
     pub kernel_size: i32,
+    pub replay_capacity: i32,
     pub apply_silu: bool,
 }
 
@@ -3846,10 +3849,13 @@ impl Default for OnecatSconvStepDesc {
             state_slots: std::ptr::null(),
             query_start_loc: std::ptr::null(),
             output: std::ptr::null_mut(),
+            replay_inputs: std::ptr::null_mut(),
+            replay_lens: std::ptr::null(),
             num_seqs: 0,
             num_tokens: 0,
             channels: 0,
             kernel_size: 0,
+            replay_capacity: 0,
             apply_silu: false,
         }
     }
@@ -3867,12 +3873,16 @@ pub struct OnecatKdaRecurrentDesc {
     pub state_slots: *const i32,
     pub query_start_loc: *const i32,
     pub output: *mut c_void,
+    pub replay_inputs: *mut c_void,
+    pub replay_lens: *const i32,
+    pub replay_sides: *const i32,
     pub num_seqs: i32,
     pub num_tokens: i32,
     pub num_heads: i32,
     pub head_dim: i32,
     pub qkv_row_stride: i32,
     pub beta_row_stride: i32,
+    pub replay_capacity: i32,
     pub lower_bound: f32,
     pub scale: f32,
 }
@@ -3889,12 +3899,16 @@ impl Default for OnecatKdaRecurrentDesc {
             state_slots: std::ptr::null(),
             query_start_loc: std::ptr::null(),
             output: std::ptr::null_mut(),
+            replay_inputs: std::ptr::null_mut(),
+            replay_lens: std::ptr::null(),
+            replay_sides: std::ptr::null(),
             num_seqs: 0,
             num_tokens: 0,
             num_heads: 0,
             head_dim: 0,
             qkv_row_stride: 0,
             beta_row_stride: 0,
+            replay_capacity: 0,
             lower_bound: 0.0,
             scale: 0.0,
         }
@@ -7249,10 +7263,12 @@ unsafe extern "C" {
         desc: *const OnecatSconvStepDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_sconv_replay_slot_bytes(channels: i32, capacity: i32) -> usize;
     pub fn onecat_kda_recurrent_forward(
         desc: *const OnecatKdaRecurrentDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_kda_replay_slot_bytes(num_heads: i32, capacity: i32) -> usize;
     pub fn onecat_kda_chunk_prefill_forward(
         desc: *const OnecatKdaChunkDesc,
         stream: OnecatStream,

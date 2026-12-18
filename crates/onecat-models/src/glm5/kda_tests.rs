@@ -223,6 +223,7 @@ fn kda_recurrence_follows_the_tokens_per_sequence() {
             query_start_loc: DevicePtr::null(),
             num_seqs,
             num_tokens,
+            replay: None,
         })
     };
     for (num_tokens, num_seqs, expected) in [
@@ -325,6 +326,7 @@ fn check_against_reference(steps: &[Step]) -> Result<()> {
             query_start_loc: DevicePtr::from_buf(&offsets_buf),
             num_seqs: 2,
             num_tokens: tokens as i32,
+            replay: None,
         };
         assert_eq!(
             KdaRecurrence::for_step(&batch),

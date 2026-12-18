@@ -173,6 +173,7 @@ onecat_add_test_if_exists(test_kda_chunk "tests/test_kda_chunk")
 onecat_add_test_if_exists(test_gemm_head_batched_skinny "tests/test_gemm_head_batched_skinny")
 onecat_add_test_if_exists(test_fp8_mx32 "tests/test_fp8_mx32")
 onecat_add_test_if_exists(test_lm_head_fp8_topk "tests/test_lm_head_fp8_topk")
+onecat_add_test_if_exists(test_kda_spec "tests/test_kda_spec")
 
 # Benchmark (not a CTest): sm75 MoE prefill NVFP4 vs FP8 vs cuBLAS, with --dump for byte-wise A/B.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_moe_sm75_gap.cu")

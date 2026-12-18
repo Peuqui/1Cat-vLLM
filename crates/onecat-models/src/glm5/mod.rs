@@ -23,6 +23,8 @@ mod indexer_kernel_tests;
 mod indexer_tests;
 mod kda;
 #[cfg(test)]
+mod kda_spec_tests;
+#[cfg(test)]
 mod kda_tests;
 mod layer;
 #[cfg(test)]
@@ -57,6 +59,9 @@ mod scratch_budget_tests;
 mod scratch_overlap_tests;
 #[cfg(test)]
 mod single_stream_tests;
+#[cfg(test)]
+mod spec_rollback_tests;
+mod spec_state;
 mod stage;
 #[cfg(test)]
 mod stage_tests;
@@ -75,6 +80,9 @@ pub use mla::{Glm5MlaBatch, Glm5MlaCache, Glm5MlaLayer, Glm5MlaScratch, Glm5MlaS
 pub use mlp::{Glm5GatedMlp, Glm5MlpScratch};
 pub use moe::{Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec};
 pub use runner::{Glm5Runner, Glm5RunnerConfig};
+pub use spec_state::{
+    Glm5KdaReplay, KdaReplayLayer, KdaReplayPlan, KdaReplayRows, KdaReplayTracker,
+};
 pub use stage::{Glm5Stage, Glm5StageCapacity, Glm5StageScratch, Glm5StageState};
 
 /// What a block needs to run on a stream: the session, the stage's workspace and the stream.

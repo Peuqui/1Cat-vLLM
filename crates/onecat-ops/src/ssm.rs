@@ -66,10 +66,27 @@ pub fn sconv_forward(
     Ok(())
 }
 
+/// Bytes of one state slot of `OnecatSconvStepDesc::replay_inputs`: the inputs of up to
+/// `capacity` verify tokens over `channels` channels, which the next verify step replays.
+#[inline]
+pub fn sconv_replay_slot_bytes(channels: i32, capacity: i32) -> usize {
+    unsafe { ffi::onecat_sconv_replay_slot_bytes(channels, capacity) }
+}
+
+/// The delta rule token by token. With `desc.replay_inputs` set it is a verify step: it replays the
+/// accepted tokens of the previous verify into the state first and leaves its own tokens recorded
+/// instead of applied (see `ops_ssm.h`).
 #[inline]
 pub fn kda_recurrent_forward(desc: &OnecatKdaRecurrentDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_kda_recurrent_forward(desc, stream) })?;
     Ok(())
+}
+
+/// Bytes of one state slot of `OnecatKdaRecurrentDesc::replay_inputs` for `num_heads` heads and up
+/// to `capacity` verify tokens.
+#[inline]
+pub fn kda_replay_slot_bytes(num_heads: i32, capacity: i32) -> usize {
+    unsafe { ffi::onecat_kda_replay_slot_bytes(num_heads, capacity) }
 }
 
 /// Tokens of one chunk of the chunked KDA prefill (the kernel's chunk length). A sequence shorter

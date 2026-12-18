@@ -165,6 +165,13 @@ fn glm_kv_and_state_bytes_follow_the_cache_layouts() {
         glm_budget::kda_slot_bytes(&cfg),
         3 * 64 * 128 * 3 * 2 + 64 * 128 * 128 * 4
     );
+    // Verify recordings of 1 + 6 tokens: two sides of k | g | beta and one of v for the delta
+    // rule, the pre-convolution inputs of all 3 x 8192 channels; nothing without speculation.
+    assert_eq!(glm_budget::kda_replay_slot_bytes(&cfg, 0), 0);
+    assert_eq!(
+        glm_budget::kda_replay_slot_bytes(&cfg, 6),
+        (2 * 7 * (2 * 8192 + 64) + 7 * 8192) * 2 + 7 * 3 * 8192 * 2
+    );
 }
 
 #[test]
@@ -634,6 +641,37 @@ fn glm_stage_budget_counts_the_state_slots_the_runner_allocates() {
         budget.gdn_state_bytes,
         5 * slot_bytes + SNAPSHOT_SLOTS as u64 * 5 * glm_budget::kda_slot_bytes(&cfg)
     );
+}
+
+/// With speculative verify every KDA layer also holds the recordings of the verify tokens per slot,
+/// and the indexer rings grow by the drafted tokens.
+#[test]
+fn glm_stage_budget_counts_the_kda_verify_recordings() {
+    let cfg = glm_config().unwrap();
+    let config = EngineConfig {
+        max_concurrency: 4,
+        ..pp_config(&[v100(0), v100(1)])
+    };
+    let share = StageShare {
+        first_layer: 10,
+        num_layers: 7,
+        is_first: false,
+        is_last: false,
+    };
+    let budget = glm_budget::glm_stage_budget(
+        &config,
+        &cfg,
+        &crate::glm_weights::GlmWeightLayout::new(&cfg).unwrap(),
+        (crate::accel::SpecAccelPolicy::DFlash2Parallel, 6),
+        1,
+        4096,
+        share,
+        32768 * MIB,
+        32495 * MIB,
+    );
+    let kda = glm_budget::kda_slot_bytes(&cfg) + glm_budget::kda_replay_slot_bytes(&cfg, 6);
+    let slot_bytes = 2 * glm_budget::mla_slot_bytes(&cfg, 6) + 5 * kda;
+    assert_eq!(budget.gdn_state_bytes, 5 * slot_bytes);
 }
 
 /// What `PpStage::for_loaded_stage` recounts after the load is the stage's reserve: the workspace

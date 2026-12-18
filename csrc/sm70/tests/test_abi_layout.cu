@@ -168,6 +168,12 @@ int main() {
                     offsetof(OnecatGdnVerify3In1Desc, out_k16),
                 "OnecatGdnVerify3In1Desc::o_f32_scratch must follow out_k16");
   static_assert(sizeof(OnecatVisionSdpaDesc) > 0, "empty desc");
+  static_assert(offsetof(OnecatKdaRecurrentDesc, replay_sides) >
+                    offsetof(OnecatKdaRecurrentDesc, replay_lens),
+                "OnecatKdaRecurrentDesc::replay_sides must follow replay_lens");
+  static_assert(offsetof(OnecatSconvStepDesc, replay_capacity) >
+                    offsetof(OnecatSconvStepDesc, kernel_size),
+                "OnecatSconvStepDesc::replay_capacity must follow kernel_size");
 
   std::printf("[PASS] test_abi_layout: verified %zu ABI structs "
               "(%zu fields, %zu total table entries, abi_ver=%u)\n",

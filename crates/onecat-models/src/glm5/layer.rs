@@ -15,6 +15,7 @@ use onecat_plan::{
 };
 use onecat_weights::WeightArena;
 
+use super::spec_state::KdaReplayRows;
 use super::{
     Glm5Exec, Glm5GatedMlp, Glm5HcScratch, Glm5HcSpec, Glm5HyperConn, Glm5KdaBatch, Glm5KdaLayer,
     Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState, Glm5MlaBatch, Glm5MlaCache, Glm5MlaLayer,
@@ -68,6 +69,7 @@ impl Glm5LayerSpec {
 /// `block_table` `[num_seqs, max_blocks_per_seq]`, `state_slots` `[num_seqs]` (the slot of each
 /// sequence in the KDA state and in the indexer rings), `query_start_loc` `[num_seqs + 1]`
 /// (offsets of the sequences in the token list), `token_to_seq` and `positions` `[num_tokens]`.
+/// `kda_replay` makes the step a speculative verify for the KDA layers (`spec_state.rs`).
 #[derive(Debug, Clone, Copy)]
 pub struct Glm5Batch {
     pub block_table: DevicePtr,
@@ -78,6 +80,7 @@ pub struct Glm5Batch {
     pub num_seqs: i32,
     pub num_tokens: i32,
     pub max_blocks_per_seq: i32,
+    pub kda_replay: Option<KdaReplayRows>,
 }
 
 impl Glm5Batch {
@@ -87,6 +90,7 @@ impl Glm5Batch {
             query_start_loc: self.query_start_loc,
             num_seqs: self.num_seqs,
             num_tokens: self.num_tokens,
+            replay: self.kda_replay,
         }
     }
 
@@ -287,6 +291,25 @@ impl Glm5Layer {
             },
             mlp,
         })
+    }
+
+    /// Applies the tokens the last verify accepted to a KDA layer's state (nothing for MLA, whose
+    /// caches are addressed by position); `batch` carries the replay rows and no tokens.
+    pub(super) fn flush_kda_replay(
+        &self,
+        sess: &Session,
+        scratch: &Glm5LayerScratch,
+        state: &Glm5LayerState,
+        batch: &Glm5KdaBatch,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        match (&self.attention, state) {
+            (Glm5Attention::Kda(layer), Glm5LayerState::Kda(state)) => {
+                layer.flush_replay(sess, &scratch.kda, state, batch, stream)
+            }
+            (Glm5Attention::Mla(_), Glm5LayerState::Mla(_)) => Ok(()),
+            _ => bail!("the layer's state does not belong to its attention"),
+        }
     }
 
     /// Whether the feed-forward block is the dense MLP (a MoE otherwise).
