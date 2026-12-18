@@ -221,6 +221,37 @@ typedef struct OnecatMlaDcpCombineDesc {
 OnecatStatus onecat_attn_mla_dcp_combine_invrope(
     const OnecatMlaDcpCombineDesc* desc, OnecatStream stream);
 
+// ---- GLM Latent MLA Attention over the Per-64-Group INT8 Latent Cache ----
+// NoPE latent attention (K == V) with 8 q heads per CTA, the INT8 counterpart of
+// `onecat_attn_mla_latent_fp16`: same math, split-K and workspace, only the key
+// rows come from the cache written by `onecat_attn_paged_latent_write_int8`
+// (ratio 1, dim 512). No window, sink or RoPE; the top-k list may hold -1 and
+// positions beyond the token, which are skipped.
+
+typedef struct OnecatMlaLatentInt8Desc {
+  const void* q_fp16;              // [num_tokens, num_q_heads, 512] FP16
+  const void* comp_cache_i8;       // [phys_blocks, block_size, 512] INT8
+  const float* comp_scales_fp32;   // [phys_blocks, block_size, 8] FP32
+  const int32_t* block_table;      // [num_seqs, max_blocks_per_seq] physical block IDs
+  const int32_t* token_to_seq;     // [num_tokens]
+  const int32_t* positions;        // [num_tokens]
+  const int32_t* topk_indices;     // [num_tokens, topk] latent positions, -1 = skip
+  void* out_fp16;                  // [num_tokens, num_q_heads, 512] FP16
+  void* workspace;                 // Split-K scratch (same sizing as the FP16 entry)
+  size_t workspace_bytes;
+  int32_t num_tokens;
+  int32_t num_q_heads;
+  int32_t head_dim;                // 512
+  int32_t max_blocks_per_seq;
+  int32_t block_size;
+  int32_t topk;
+  float softmax_scale;
+} OnecatMlaLatentInt8Desc;
+
+OnecatStatus onecat_attn_mla_latent_int8(OnecatSession sess,
+                                         const OnecatMlaLatentInt8Desc* desc,
+                                         OnecatStream stream);
+
 #ifdef __cplusplus
 }
 #endif

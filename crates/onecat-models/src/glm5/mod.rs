@@ -29,6 +29,8 @@ mod layer_mla_tests;
 mod layer_tests;
 mod mla;
 #[cfg(test)]
+mod mla_attn_int8_tests;
+#[cfg(test)]
 mod mla_attn_tests;
 #[cfg(test)]
 mod mla_tests;

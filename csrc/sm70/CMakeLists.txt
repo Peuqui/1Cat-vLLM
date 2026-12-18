@@ -154,6 +154,7 @@ function(onecat_add_test_if_exists target_name base_relpath)
 endfunction()
 
 onecat_add_test_if_exists(test_abi_layout "tests/test_abi_layout")
+onecat_add_test_if_exists(test_mla_latent_int8 "tests/test_mla_latent_int8")
 onecat_add_test_if_exists(test_runtime_comm "tests/test_runtime_comm")
 onecat_add_test_if_exists(test_gemm_moe_norm "tests/test_gemm_moe_norm")
 onecat_add_test_if_exists(test_moe_fp8_prefill "tests/test_moe_fp8_prefill")

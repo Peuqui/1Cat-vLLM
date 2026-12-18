@@ -5,9 +5,10 @@ use anyhow::Result;
 use onecat_sys::ffi::{
     OnecatC2PoolNormDesc, OnecatGlmKpoolDesc, OnecatGlmKpoolExpandDesc, OnecatHadamard128Desc,
     OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc, OnecatMlaIndexInt8Desc,
-    OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaPrepDesc, OnecatMlaRingCommitDesc,
-    OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc, OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc,
-    OnecatPagedLatentInt8WriteDesc, OnecatPagedLatentWriteDesc, OnecatRopeTailDesc, OnecatStream,
+    OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaLatentInt8Desc, OnecatMlaPrepDesc,
+    OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc,
+    OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc, OnecatPagedLatentInt8WriteDesc,
+    OnecatPagedLatentWriteDesc, OnecatRopeTailDesc, OnecatStream,
 };
 use onecat_sys::{Comm, Session, check, ffi};
 
@@ -167,6 +168,16 @@ pub fn attn_mla_latent_fp16(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_attn_mla_latent_fp16(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_mla_latent_int8(
+    sess: &Session,
+    desc: &OnecatMlaLatentInt8Desc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_latent_int8(sess.raw(), desc, stream) })?;
     Ok(())
 }
 

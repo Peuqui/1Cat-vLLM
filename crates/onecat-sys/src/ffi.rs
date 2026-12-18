@@ -5197,6 +5197,52 @@ impl Default for OnecatMlaRingCommitDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatMlaLatentInt8Desc {
+    pub q_fp16: *const c_void,
+    pub comp_cache_i8: *const c_void,
+    pub comp_scales_fp32: *const f32,
+    pub block_table: *const i32,
+    pub token_to_seq: *const i32,
+    pub positions: *const i32,
+    pub topk_indices: *const i32,
+    pub out_fp16: *mut c_void,
+    pub workspace: *mut c_void,
+    pub workspace_bytes: usize,
+    pub num_tokens: i32,
+    pub num_q_heads: i32,
+    pub head_dim: i32,
+    pub max_blocks_per_seq: i32,
+    pub block_size: i32,
+    pub topk: i32,
+    pub softmax_scale: f32,
+}
+
+impl Default for OnecatMlaLatentInt8Desc {
+    fn default() -> Self {
+        Self {
+            q_fp16: std::ptr::null(),
+            comp_cache_i8: std::ptr::null(),
+            comp_scales_fp32: std::ptr::null(),
+            block_table: std::ptr::null(),
+            token_to_seq: std::ptr::null(),
+            positions: std::ptr::null(),
+            topk_indices: std::ptr::null(),
+            out_fp16: std::ptr::null_mut(),
+            workspace: std::ptr::null_mut(),
+            workspace_bytes: 0,
+            num_tokens: 0,
+            num_q_heads: 0,
+            head_dim: 512,
+            max_blocks_per_seq: 0,
+            block_size: 16,
+            topk: 0,
+            softmax_scale: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatPagedLatentInt8WriteDesc {
     pub src_fp16: *const c_void,
     pub kv_cache_i8: *mut c_void,
@@ -6888,6 +6934,11 @@ unsafe extern "C" {
     ) -> OnecatStatus;
     pub fn onecat_attn_paged_latent_write_int8(
         desc: *const OnecatPagedLatentInt8WriteDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_mla_latent_int8(
+        sess: OnecatSession,
+        desc: *const OnecatMlaLatentInt8Desc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_kv_block_copy_bytes(

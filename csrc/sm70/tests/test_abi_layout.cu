@@ -114,9 +114,9 @@ int main() {
     return 1;
   }
 
-  if (num_structs != 134u) {
+  if (num_structs != 135u) {
     std::fprintf(stderr,
-                 "[FAIL] expected 134 guarded ABI structs, got %zu\n",
+                 "[FAIL] expected 135 guarded ABI structs, got %zu\n",
                  num_structs);
     return 1;
   }
@@ -137,6 +137,7 @@ int main() {
       "OnecatPagedLatentInt8WriteDesc", "OnecatMlaIndexInt8Desc",
       "OnecatMlaTopkLocalDesc",   "OnecatMlaTopkMergeDesc",
       "OnecatMlaDcpInt8AttnDesc", "OnecatMlaDcpCombineDesc",
+      "OnecatMlaLatentInt8Desc",
   };
   for (const char* req : kRequiredStructs) {
     if (seen_structs.find(req) == seen_structs.end()) {

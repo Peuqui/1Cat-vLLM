@@ -14,30 +14,31 @@ use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatGemmFp16HeadBatchedDesc, OnecatMlaAttnDesc,
     Session,
 };
+use rayon::prelude::*;
 
 use super::test_support::{Lcg, download, halves, random_f16, rel_rms, upload};
 
-const LATENT: usize = 512;
-const BLOCK_SIZE: usize = 16;
-const SOFTMAX_SCALE: f32 = 1.0 / 16.0;
+pub(super) const LATENT: usize = 512;
+pub(super) const BLOCK_SIZE: usize = 16;
+pub(super) const SOFTMAX_SCALE: f32 = 1.0 / 16.0;
 
 /// Cache geometry of a case: sequence `s` holds `seq_len[s]` rows in the physical blocks
 /// `s * max_blocks ..` (shuffled), and every token has a top-k list of `topk` entries.
-struct Shape {
-    seq_len: Vec<usize>,
-    max_blocks: usize,
-    topk: usize,
+pub(super) struct Shape {
+    pub(super) seq_len: Vec<usize>,
+    pub(super) max_blocks: usize,
+    pub(super) topk: usize,
 }
 
 /// One token of the batch: its sequence, its position and its top-k list.
-struct Token {
-    seq: usize,
-    pos: usize,
-    topk: Vec<i32>,
+pub(super) struct Token {
+    pub(super) seq: usize,
+    pub(super) pos: usize,
+    pub(super) topk: Vec<i32>,
 }
 
 /// Top-k list of a token: visible positions in a scrambled order, then -1 and future positions.
-fn topk_list(rng: &mut Lcg, pos: usize, topk: usize) -> Vec<i32> {
+pub(super) fn topk_list(rng: &mut Lcg, pos: usize, topk: usize) -> Vec<i32> {
     let mut list: Vec<i32> = (0..=pos as i32).collect();
     for i in (1..list.len()).rev() {
         list.swap(i, (rng.next() as usize) % (i + 1));
@@ -48,36 +49,39 @@ fn topk_list(rng: &mut Lcg, pos: usize, topk: usize) -> Vec<i32> {
     list
 }
 
-fn reference(q: &[f32], latent: &[Vec<f32>], tokens: &[Token], heads: usize) -> Vec<f32> {
+pub(super) fn reference(
+    q: &[f32],
+    latent: &[Vec<f32>],
+    tokens: &[Token],
+    heads: usize,
+) -> Vec<f32> {
     let mut out = vec![0f32; tokens.len() * heads * LATENT];
-    for (t, token) in tokens.iter().enumerate() {
+    out.par_chunks_mut(LATENT).enumerate().for_each(|(i, dst)| {
+        let token = &tokens[i / heads];
         let visible: Vec<usize> = token
             .topk
             .iter()
             .filter(|&&k| k >= 0 && (k as usize) <= token.pos)
             .map(|&k| k as usize)
             .collect();
-        for h in 0..heads {
-            let qh = &q[(t * heads + h) * LATENT..][..LATENT];
-            let scores: Vec<f32> = visible
-                .iter()
-                .map(|&k| {
-                    let key = &latent[token.seq][k * LATENT..][..LATENT];
-                    qh.iter().zip(key).map(|(a, b)| a * b).sum::<f32>() * SOFTMAX_SCALE
-                })
-                .collect();
-            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let weights: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
-            let norm: f32 = weights.iter().sum();
-            let dst = &mut out[(t * heads + h) * LATENT..][..LATENT];
-            for (&k, w) in visible.iter().zip(&weights) {
+        let qh = &q[i * LATENT..][..LATENT];
+        let scores: Vec<f32> = visible
+            .iter()
+            .map(|&k| {
                 let key = &latent[token.seq][k * LATENT..][..LATENT];
-                for (d, v) in dst.iter_mut().zip(key) {
-                    *d += w / norm * v;
-                }
+                qh.iter().zip(key).map(|(a, b)| a * b).sum::<f32>() * SOFTMAX_SCALE
+            })
+            .collect();
+        let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let weights: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
+        let norm: f32 = weights.iter().sum();
+        for (&k, w) in visible.iter().zip(&weights) {
+            let key = &latent[token.seq][k * LATENT..][..LATENT];
+            for (d, v) in dst.iter_mut().zip(key) {
+                *d += w / norm * v;
             }
         }
-    }
+    });
     out
 }
 
@@ -201,7 +205,7 @@ fn check_shape(sess: &Session, shape: &Shape, prefill_tail: usize, label: &str) 
     Ok(())
 }
 
-fn test_session() -> Result<Option<Session>> {
+pub(super) fn test_session() -> Result<Option<Session>> {
     let Some(device) = std::env::var("GLM5_TEST_GPU")
         .ok()
         .map(|v| v.parse::<i32>().expect("GLM5_TEST_GPU"))
