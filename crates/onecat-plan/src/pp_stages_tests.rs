@@ -644,9 +644,10 @@ fn glm_stage_budget_counts_the_state_slots_the_runner_allocates() {
 }
 
 /// With speculative verify every KDA layer also holds the recordings of the verify tokens per slot,
-/// and the indexer rings grow by the drafted tokens.
+/// and the indexer rings grow by the drafted tokens; the prefix snapshots stay plain KDA state.
 #[test]
 fn glm_stage_budget_counts_the_kda_verify_recordings() {
+    const PREFIX_SLOTS: usize = 2;
     let cfg = glm_config().unwrap();
     let config = EngineConfig {
         max_concurrency: 4,
@@ -665,13 +666,16 @@ fn glm_stage_budget_counts_the_kda_verify_recordings() {
         (crate::accel::SpecAccelPolicy::DFlash2Parallel, 6),
         1,
         4096,
+        PREFIX_SLOTS,
         share,
         32768 * MIB,
         32495 * MIB,
     );
     let kda = glm_budget::kda_slot_bytes(&cfg) + glm_budget::kda_replay_slot_bytes(&cfg, 6);
     let slot_bytes = 2 * glm_budget::mla_slot_bytes(&cfg, 6) + 5 * kda;
-    assert_eq!(budget.gdn_state_bytes, 5 * slot_bytes);
+    // Prefix snapshots hold the KDA state alone: they never verify, so no recordings.
+    let snapshot_bytes = PREFIX_SLOTS as u64 * 5 * glm_budget::kda_slot_bytes(&cfg);
+    assert_eq!(budget.gdn_state_bytes, 5 * slot_bytes + snapshot_bytes);
 }
 
 /// What `PpStage::for_loaded_stage` recounts after the load is the stage's reserve: the workspace
