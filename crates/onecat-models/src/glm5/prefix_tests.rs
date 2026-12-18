@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // GPU tests of the prefix cache of the GLM-5.3-Flash runner with real weights: a sequence that
 // resumes from a snapshot of the KDA state (A tokens cached, B tokens to compute) must continue
-// exactly like the sequence that computed A and went on. Environment as in `stage_tests.rs`;
-// skipped when `GLM_CHECKPOINT_DIR` is unset.
+// exactly like the sequence that computed A and went on. Environment as in `stage_tests.rs`; the
+// tests are `#[ignore]`d: they need the checkpoint.
 //
 // Per case three runs on the same runner, through the `ModelRunner` calls the engine makes:
 //
@@ -36,8 +36,10 @@ use onecat_plan::{
 
 use super::moe::route_trace;
 use super::runner_tests::{BLOCK_SIZE, STREAMS, empty_step};
-use super::stage_tests::{checkpoint, load_arena, session, token_ids};
-use super::test_support::{activations, download, f16_to_f32, rel_rms};
+use super::stage_tests::{load_arena, token_ids};
+use super::test_support::{
+    activations, checkpoint, download, f16_to_f32, f16s, f32s, rel_rms, session,
+};
 use super::{Glm5LayerSpec, Glm5LayerState, Glm5Runner, Glm5RunnerConfig};
 use crate::{ModelRunner, PipelineStage, StepInput};
 
@@ -270,24 +272,6 @@ fn assert_same(what: &str, got: &[u8], want: &[u8]) {
     );
 }
 
-fn f32_values(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect()
-}
-
-fn f16_values(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|c| f16_to_f32(u16::from_le_bytes(*c)))
-        .collect()
-}
-
 /// What a stage hands on for B in the one-piece run, as the rows after the first `a` tokens.
 fn rows_after(out: &Output, a: usize, row_bytes: usize) -> Vec<u8> {
     if out.streams.is_empty() {
@@ -393,12 +377,9 @@ fn compare_runs(
     let r_all = execute(runner, sess, prompt, 0..total, &r, true)?;
     let flips = routing_flips(&routes_a, &routes_b, &route_trace::take(), a);
     let (got, want) = if r_all.streams.is_empty() {
-        (f16_values(&r_all.logits), f16_values(&p_b.logits))
+        (f16s(&r_all.logits), f16s(&p_b.logits))
     } else {
-        (
-            f32_values(&rows_after(&r_all, a, row_bytes)),
-            f32_values(&p_b.streams),
-        )
+        (f32s(&rows_after(&r_all, a, row_bytes)), f32s(&p_b.streams))
     };
     let rel = rel_rms(&got, &want);
     eprintln!(
@@ -481,9 +462,7 @@ fn prompt_of(runner: &Glm5Runner, cfg: &ModelConfig, rows: usize) -> Prompt {
 }
 
 fn run_stage(split: &str, stage: usize) -> Result<()> {
-    let Some(checkpoint) = checkpoint() else {
-        return Ok(());
-    };
+    let checkpoint = checkpoint()?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
     let sess = session()?;
     let mut runner = Glm5Runner::new(
@@ -527,11 +506,13 @@ fn run_stage(split: &str, stage: usize) -> Result<()> {
 }
 
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
 fn first_stage_resumes_from_a_snapshot_like_the_uninterrupted_sequence() -> Result<()> {
     run_stage("4,41", 0)
 }
 
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
 fn last_stage_resumes_from_a_snapshot_like_the_uninterrupted_sequence() -> Result<()> {
     run_stage("43,2", 1)
 }
@@ -540,10 +521,9 @@ fn last_stage_resumes_from_a_snapshot_like_the_uninterrupted_sequence() -> Resul
 /// keys in the ring of the sequence that took it, so the restored sequence closes a different
 /// pool. The engine takes snapshots on block boundaries only, which are pool edges.
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
 fn a_snapshot_inside_a_pool_would_need_the_ring() -> Result<()> {
-    let Some(checkpoint) = checkpoint() else {
-        return Ok(());
-    };
+    let checkpoint = checkpoint()?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
     let sess = session()?;
     let mut runner = Glm5Runner::new(

@@ -143,24 +143,6 @@ impl Glm5LayerScratch {
         &self.workspace
     }
 
-    /// A scratch with an allocation of its own (without the stage's streams and embedded rows);
-    /// `max_context` bounds the positions the indexer of the MLA layers scores.
-    pub fn new(
-        sess: &Session,
-        spec: &Glm5LayerSpec,
-        max_tokens: i32,
-        max_context: i32,
-        layers: &GlmStageLayers,
-        owned: IndexerOwned,
-    ) -> Result<Self> {
-        let mut plan = Glm5ScratchPlan::new(spec, layers, max_tokens, max_context, owned);
-        plan.bytes.streams = 0;
-        plan.bytes.embedded = 0;
-        let layout = plan.bytes.layout();
-        let arena = ScratchArena::alloc(sess, &layout.layout)?;
-        Self::from_slots(&arena, &plan, &layout.slots)
-    }
-
     /// Cuts the buffers at `slots`; a layer kind the stage does not hold gets none.
     pub(super) fn from_slots(
         arena: &ScratchArena,

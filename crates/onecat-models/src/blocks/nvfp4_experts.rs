@@ -117,6 +117,7 @@ impl Nvfp4ExpertsPrepack {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::glm5::test_support::session;
     use onecat_ops::moe as ops_moe;
     use onecat_ops::{DeviceBuffer, OnecatMoeNvfp4PrepackDesc};
 
@@ -124,8 +125,7 @@ mod tests {
     /// the same RAW experts, for the layout of the card (VEC4 on Volta, FRAG75 on Turing).
     #[test]
     fn in_place_prepack_equals_the_whole_tensor_prepack() -> Result<()> {
-        let sess = Session::new(0)?;
-        sess.bind_thread()?;
+        let sess = session()?;
         let stream = sess.compute_stream();
         let (experts, hidden, inter) = (3i32, 128i32, 64i32);
         let pseudo = |len: usize, seed: u32| -> Vec<u8> {

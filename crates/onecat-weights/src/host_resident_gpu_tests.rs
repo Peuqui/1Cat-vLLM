@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.3.0 — GPU tests of host-resident tensors (device 0; pick the card with
-// CUDA_VISIBLE_DEVICES):
+// 1Cat-vLLM 2.3.0 — GPU tests of host-resident tensors (the card `GLM5_TEST_GPU` names, device 0
+// when unset; pick the card with CUDA_VISIBLE_DEVICES):
 //
 // * mapped_host_buffer_is_read_by_the_gather_kernel: a mapped buffer filled on the host is read
 //   correctly through its device address.
@@ -14,6 +14,8 @@ use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Session, stream_sync};
+
+use onecat_plan::test_env;
 
 use crate::format::{ONECW_TENSOR_ALIGN, align_up};
 use crate::loader::{LoadOptions, WeightArena};
@@ -60,7 +62,7 @@ fn download(buf: &DeviceBuffer, stream: onecat_ops::OnecatStream) -> Result<Vec<
 
 #[test]
 fn mapped_host_buffer_is_read_by_the_gather_kernel() -> Result<()> {
-    let sess = Session::new(0)?;
+    let sess = Session::new(test_env::gpu_device()?)?;
     sess.bind_thread()?;
     let table = pseudo_bytes(VOCAB * HIDDEN * 2, 7);
     let host = sess.alloc_host_mapped(table.len())?;
@@ -128,7 +130,7 @@ impl Drop for Pack {
 
 #[test]
 fn loader_keeps_the_marked_tensor_in_host_ram_and_the_rest_in_vram() -> Result<()> {
-    let sess = Session::new(0)?;
+    let sess = Session::new(test_env::gpu_device()?)?;
     sess.bind_thread()?;
     let pack = Pack::write()?;
     let embed_name = onecat_plan::EMBED_TOKENS_TENSOR;

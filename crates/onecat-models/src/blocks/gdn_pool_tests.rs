@@ -5,26 +5,13 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use crate::glm5::test_support::Lcg;
+
 use super::{
     GdnReplayTracker, GdnSlotMapper, compute_dynamic_prefix_gdn_slots,
     compute_dynamic_prefix_gdn_slots_with_kv_floor, compute_prefix_gdn_slots,
     verify_replay_dims_eligible,
 };
-
-/// Deterministic LCG so stress tests are 100% reproducible without external RNG crates.
-struct Lcg(u64);
-impl Lcg {
-    fn next_u32(&mut self) -> u32 {
-        self.0 = self
-            .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        (self.0 >> 32) as u32
-    }
-    fn gen_range(&mut self, bound: usize) -> usize {
-        (self.next_u32() as usize) % bound
-    }
-}
 
 #[test]
 fn decoupled_slot_mapper_preserves_invariants_across_1000_c64_rounds_preemption_and_prefix() {
@@ -71,7 +58,7 @@ fn decoupled_slot_mapper_preserves_invariants_across_1000_c64_rounds_preemption_
         // 1. Admit new requests (either fresh zero_slots or prefix-cache restore) up to C=64.
         let target_add = if running.len() < max_batch {
             let room = max_batch - running.len();
-            1 + rng.gen_range(room.min(12))
+            1 + rng.below(room.min(12))
         } else {
             0
         };
@@ -86,10 +73,10 @@ fn decoupled_slot_mapper_preserves_invariants_across_1000_c64_rounds_preemption_
                 phys >= 0 && (phys as usize) < phys_usable,
                 "round {round}: invalid phys {phys}"
             );
-            if !prefix_saved_tag.is_empty() && rng.gen_range(4) == 0 {
+            if !prefix_saved_tag.is_empty() && rng.below(4) == 0 {
                 // Prefix-cache restore path
                 let keys: Vec<i32> = prefix_saved_tag.keys().copied().collect();
-                let pfx_log = keys[rng.gen_range(keys.len())];
+                let pfx_log = keys[rng.below(keys.len())];
                 let pfx_phys = mapper.translate(pfx_log);
                 assert!(
                     pfx_phys >= mapper.phys_prefix_start()
@@ -115,10 +102,10 @@ fn decoupled_slot_mapper_preserves_invariants_across_1000_c64_rounds_preemption_
         mapper.assert_invariants().unwrap();
 
         // 2. Periodically snapshot a live sequence into a prefix slot.
-        if !running.is_empty() && rng.gen_range(5) == 0 {
-            let idx = rng.gen_range(running.len());
+        if !running.is_empty() && rng.below(5) == 0 {
+            let idx = rng.below(running.len());
             let (seq_id, log_s, _) = running[idx];
-            let pfx_log = mapper.logical_prefix_start() + (rng.gen_range(prefix_slots) as i32);
+            let pfx_log = mapper.logical_prefix_start() + (rng.below(prefix_slots) as i32);
             let src_p = mapper.translate(log_s);
             let dst_p = mapper.translate(pfx_log);
             phys_mem_tag[dst_p as usize] = phys_mem_tag[src_p as usize];
@@ -129,7 +116,7 @@ fn decoupled_slot_mapper_preserves_invariants_across_1000_c64_rounds_preemption_
         //    (a) MTP/DFlash2 speculative verify round (when B <= 16 or every 3rd round)
         //    (b) Pure-decode step with random finishes & preemption
         //    (c) All-finished abandoned MTP wave (simulating commit_mtp.rs `any_alive == false`)
-        let mode = rng.gen_range(10);
+        let mode = rng.below(10);
         if mode < 5 && !running.is_empty() && free_logical.len() >= running.len() * spec_k1 {
             // Speculative verify round: pop K+1 logical candidates per seq, pick winner, drop losers.
             let mut candidates: Vec<Vec<i32>> = Vec::with_capacity(running.len());
@@ -164,9 +151,9 @@ fn decoupled_slot_mapper_preserves_invariants_across_1000_c64_rounds_preemption_
                 let mut surviving_logs = Vec::with_capacity(running.len());
                 for (idx, (seq_id, old_log, expected_phys)) in running.drain(..).enumerate() {
                     let cands = &candidates[idx];
-                    let surviving = rng.gen_range(4) != 0;
+                    let surviving = rng.below(4) != 0;
                     if surviving {
-                        let j = rng.gen_range(spec_k1);
+                        let j = rng.below(spec_k1);
                         let winner = cands[j];
                         let (phys_s, _evicted) = mapper.transfer_verify_winner(old_log, winner);
                         assert_eq!(phys_s, expected_phys);
@@ -197,10 +184,10 @@ fn decoupled_slot_mapper_preserves_invariants_across_1000_c64_rounds_preemption_
             let drop_count = if running.is_empty() {
                 0
             } else {
-                rng.gen_range((running.len() / 2).max(1) + 1)
+                rng.below((running.len() / 2).max(1) + 1)
             };
             for _ in 0..drop_count {
-                let idx = rng.gen_range(running.len());
+                let idx = rng.below(running.len());
                 let (_, log_s, _) = running.swap_remove(idx);
                 free_logical.push_back(log_s);
             }

@@ -7,14 +7,14 @@
 //
 // Needs one card per stage, as in production: `PP_TAPS_TEST_DEVICES` lists their device ids (after
 // `CUDA_VISIBLE_DEVICES`), stage `i` runs on the `i`-th. Two stages sharing a card would block each
-// other in NCCL's spinning kernels. Skipped when unset.
+// other in NCCL's spinning kernels. The tests are `#[ignore]`d for that reason.
 
 use std::ffi::c_void;
 use std::ops::Range;
 use std::sync::{Arc, mpsc};
 use std::thread;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use onecat_models::blocks::AuxTapPlan;
 use onecat_models::blocks::AuxTaps;
 use onecat_models::{
@@ -26,6 +26,7 @@ use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, ONECAT_NCCL_ID_BYTES, OnecatStream, Session,
     Stream, stream_sync,
 };
+use onecat_plan::test_env;
 use onecat_weights::gguf_dequant::f32_to_f16;
 
 use super::ib_ring::{PpIbRecvShared, PpIbRecvWorker, create_pp_link_comms};
@@ -394,13 +395,13 @@ fn check_all_taps(stage: &TapStage, tokens: usize, stream: OnecatStream) -> Resu
 }
 
 fn run_pipeline(geometry: Geometry) -> Result<()> {
-    let Ok(devices) = std::env::var("PP_TAPS_TEST_DEVICES") else {
-        return Ok(());
-    };
-    let devices: Vec<i32> = devices
+    let devices: Vec<i32> = test_env::require("PP_TAPS_TEST_DEVICES")?
         .split(',')
-        .map(|d| d.parse().expect("PP_TAPS_TEST_DEVICES"))
-        .collect();
+        .map(|d| {
+            d.parse()
+                .context("PP_TAPS_TEST_DEVICES is a list of device ids")
+        })
+        .collect::<Result<_>>()?;
     let pp_size = geometry.partition.len();
     assert_eq!(devices.len(), pp_size, "one card per stage");
     let link_uids = (0..pp_size - 1)
@@ -434,6 +435,7 @@ fn run_pipeline(geometry: Geometry) -> Result<()> {
 }
 
 #[test]
+#[ignore = "needs PP_TAPS_TEST_DEVICES: five device ids, one card per PP stage (e.g. 0,1,2,3,4)"]
 fn taps_arrive_byte_exact_on_the_production_partition() -> Result<()> {
     run_pipeline(Geometry {
         partition: vec![14, 7, 7, 7, 10],
@@ -444,6 +446,7 @@ fn taps_arrive_byte_exact_on_the_production_partition() -> Result<()> {
 }
 
 #[test]
+#[ignore = "needs PP_TAPS_TEST_DEVICES: five device ids, one card per PP stage (e.g. 0,1,2,3,4)"]
 fn taps_arrive_byte_exact_when_a_stage_runs_no_tap_layer() -> Result<()> {
     run_pipeline(Geometry {
         partition: vec![10, 7, 7, 11, 10],
@@ -454,6 +457,7 @@ fn taps_arrive_byte_exact_when_a_stage_runs_no_tap_layer() -> Result<()> {
 }
 
 #[test]
+#[ignore = "needs PP_TAPS_TEST_DEVICES: five device ids, one card per PP stage (e.g. 0,1,2,3,4)"]
 fn taps_arrive_byte_exact_on_an_even_partition() -> Result<()> {
     run_pipeline(Geometry {
         partition: vec![9, 9, 9, 9, 9],
@@ -464,6 +468,7 @@ fn taps_arrive_byte_exact_on_an_even_partition() -> Result<()> {
 }
 
 #[test]
+#[ignore = "needs PP_TAPS_TEST_DEVICES: five device ids, one card per PP stage (e.g. 0,1,2,3,4)"]
 fn taps_arrive_byte_exact_on_the_ring_and_the_direct_path() -> Result<()> {
     // Narrow hidden size so that messages above the ring limit stay small; 4150 and 4200 tokens go
     // straight between the lane buffers, 3 tokens in between go through a ring slot.

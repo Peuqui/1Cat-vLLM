@@ -8,15 +8,14 @@
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DevicePtr, Event, GraphCache, Session};
-use onecat_plan::KvCodecKind;
+use onecat_plan::{KvCodecKind, ModelFamily};
 
 use super::SharedDFlash2Engine;
 use super::glm_tests::{
-    CASES, Case, Rig, env_paths, fill_context, host_config, load_pack, open_session, setup_rig,
-    slot_of, synthetic_taps, with_round,
+    CASES, Case, Rig, env_paths, fill_context, host_config, load_pack, setup_rig, slot_of,
+    synthetic_taps, with_round,
 };
-use crate::glm5::DFLASH2_MLP_DOWN_ROW_SCALE_FLOOR;
-use crate::glm5::test_support::upload;
+use crate::glm5::test_support::{session, upload};
 
 const WARMUP: usize = 20;
 const RUNS: usize = 200;
@@ -102,10 +101,10 @@ fn context_fill_us(rig: &Rig<'_>, engine: &SharedDFlash2Engine, rows: usize) -> 
 }
 
 #[test]
-#[ignore = "benchmark; needs GLM_DFLASH2_PACK_DIR and GLM_CHECKPOINT_DIR; run with --ignored --nocapture"]
+#[ignore = "benchmark; needs GLM_DFLASH2_PACK_DIR and GLM_CHECKPOINT_DIR"]
 fn glm_drafter_micro_benchmark() -> Result<()> {
     let (pack, checkpoint) = env_paths()?;
-    let sess = open_session()?;
+    let sess = session()?;
     let (arena, meta) = load_pack(&sess, &pack)?;
     let rig = setup_rig(&sess, &arena, &meta, &checkpoint)?;
     for index in [0, 1, 2] {
@@ -117,7 +116,11 @@ fn glm_drafter_micro_benchmark() -> Result<()> {
             &sess,
             &arena,
             &meta,
-            host_config(case.k1, KvCodecKind::Fp16, DFLASH2_MLP_DOWN_ROW_SCALE_FLOOR),
+            host_config(
+                case.k1,
+                KvCodecKind::Fp16,
+                ModelFamily::Glm5Next.dflash2_mlp_down_row_scale_floor(),
+            ),
             sess.compute_stream(),
         )?;
         fill_context(&rig, &engine, &taps, case.ctx_len)?;

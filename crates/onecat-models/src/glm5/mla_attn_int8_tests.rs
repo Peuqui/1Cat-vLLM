@@ -2,10 +2,11 @@
 // GPU tests of the INT8 latent MLA attention entry (`onecat_attn_mla_latent_int8`) over a latent
 // cache written by `onecat_attn_paged_latent_write_int8` (512 INT8 per row, one FP32 scale per 64).
 //
-// Runs only when `GLM5_TEST_GPU` names a device. Shapes follow `mla_attn_tests.rs` (GLM-5.3-Flash:
-// latent 512, 64 and 12 heads, top-k width 2051 with -1 and future entries, shuffled physical
-// blocks). The source rows are Gaussian with every fourth 64-group holding one outlier (x20), the
-// case where a per-group format loses most. Two questions are answered per case:
+// Runs on the device `GLM5_TEST_GPU` names (device 0 when unset); no external data. Shapes follow
+// `mla_attn_tests.rs` (GLM-5.3-Flash: latent 512, 64 and 12 heads, top-k width 2051 with -1 and
+// future entries, shuffled physical blocks). The source rows are Gaussian with every fourth
+// 64-group holding one outlier (x20), the case where a per-group format loses most. Two questions
+// are answered per case:
 //   (a) does the kernel match a CPU attention over the rows it should read (kernel error only),
 //   (b) is INT8 at least as accurate as the V1 cache format (FP8 e4m3, power-of-two scale per 64),
 //       measured against the exact attention over the FP16 source rows.
@@ -19,9 +20,9 @@ use onecat_ops::{
 use onecat_weights::f32_to_f16;
 
 use super::mla_attn_tests::{
-    BLOCK_SIZE, LATENT, SOFTMAX_SCALE, Shape, Token, reference, test_session, topk_list,
+    BLOCK_SIZE, LATENT, SOFTMAX_SCALE, Shape, Token, reference, topk_list,
 };
-use super::test_support::{Lcg, download, f16_to_f32, halves, rel_rms, upload};
+use super::test_support::{Lcg, download, f16_to_f32, halves, rel_rms, session, upload};
 
 const GROUP: usize = 64;
 const GROUPS: usize = LATENT / GROUP;
@@ -317,9 +318,7 @@ fn check_shape(sess: &Session, shape: &Shape, label: &str) -> Result<()> {
 
 #[test]
 fn int8_latent_attention_matches_the_cpu_reference() -> Result<()> {
-    let Some(sess) = test_session()? else {
-        return Ok(());
-    };
+    let sess = session()?;
     let shape = Shape {
         seq_len: vec![57, 33],
         max_blocks: 4,
@@ -331,9 +330,7 @@ fn int8_latent_attention_matches_the_cpu_reference() -> Result<()> {
 /// The top-k width the indexer produces (`index_topk` plus the tail of a pool).
 #[test]
 fn int8_latent_attention_matches_the_cpu_reference_with_a_full_width_top_k() -> Result<()> {
-    let Some(sess) = test_session()? else {
-        return Ok(());
-    };
+    let sess = session()?;
     let shape = Shape {
         seq_len: vec![2615, 2301],
         max_blocks: 164,

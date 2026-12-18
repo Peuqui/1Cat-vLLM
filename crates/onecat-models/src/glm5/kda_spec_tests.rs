@@ -4,15 +4,16 @@
 // saw only the accepted tokens, one token per step through the plain kernels.
 //
 // GLM shapes (64 heads of 128, convolution width 4, 7 verify tokens), random inputs and states, no
-// checkpoint. Runs only when `GLM5_TEST_GPU` names a device.
+// checkpoint. Runs on the device `GLM5_TEST_GPU` names (device 0 when unset).
 
 use anyhow::Result;
 use onecat_ops::ssm as ops_ssm;
 use onecat_ops::{DeviceBuffer, DevicePtr, OnecatKdaRecurrentDesc, OnecatSconvStepDesc, Session};
+use onecat_plan::fixtures::glm_config;
+use onecat_plan::kda_replay_slot_bytes;
 use onecat_weights::f32_to_f16;
 
-use super::mla_attn_tests::test_session;
-use super::test_support::{Lcg, download, random_f16, upload};
+use super::test_support::{Lcg, download, random_f16, session, upload};
 use super::{Glm5KdaReplay, Glm5KdaSpec, KdaReplayPlan, KdaReplayTracker};
 
 const HEADS: usize = 64;
@@ -375,9 +376,7 @@ fn check_cell(
 /// between and one at the end.
 #[test]
 fn kda_verify_replay_matches_a_run_of_the_accepted_tokens() -> Result<()> {
-    let Some(sess) = test_session()? else {
-        return Ok(());
-    };
+    let sess = session()?;
     let mut rng = Lcg(0x5eed_1234_abcd_0007);
     let weights = Weights::new(&sess, &mut rng)?;
     let mut cells = 0;
@@ -404,9 +403,7 @@ fn kda_verify_replay_matches_a_run_of_the_accepted_tokens() -> Result<()> {
 /// host plan) that loses a token would do, so the matrix above can fail.
 #[test]
 fn replaying_one_token_too_few_is_caught() -> Result<()> {
-    let Some(sess) = test_session()? else {
-        return Ok(());
-    };
+    let sess = session()?;
     let mut rng = Lcg(0x0bad_5eed_0000_0003);
     let weights = Weights::new(&sess, &mut rng)?;
     for (verify, accept) in [([CAPACITY as usize; 2], [2, 3]), ([4, 5], [0, 4])] {
@@ -419,12 +416,12 @@ fn replaying_one_token_too_few_is_caught() -> Result<()> {
     Ok(())
 }
 
-/// The replay buffers of a layer hold exactly what the planner reserves per slot.
+/// The replay buffers of a layer hold exactly what the planner reserves per slot
+/// (`onecat_plan::kda_replay_slot_bytes`, which sizes the budget of a stage), for the GLM config
+/// the test shapes stand for.
 #[test]
 fn kda_replay_bytes_match_the_planner() -> Result<()> {
-    let Some(sess) = test_session()? else {
-        return Ok(());
-    };
+    let sess = session()?;
     let replay = Glm5KdaReplay::new(
         &sess,
         &spec(),
@@ -436,6 +433,12 @@ fn kda_replay_bytes_match_the_planner() -> Result<()> {
     )?;
     let (conv, recurrent) = Glm5KdaReplay::slot_bytes(&spec(), CAPACITY);
     assert_eq!(replay.allocated_bytes(), 2 * NUM_SLOTS * (conv + recurrent));
+    let planned = kda_replay_slot_bytes(&glm_config()?, CAPACITY as usize - 1);
+    assert_eq!(
+        (conv + recurrent) as u64,
+        planned,
+        "the planner reserves another size per slot than the replay buffers hold"
+    );
     // The kernels' layout: two sides of k | g | beta and one copy of v per token, then the
     // convolution inputs, each slot on 256 bytes.
     let (capacity, token) = (CAPACITY as usize, 2 * INNER + HEADS);

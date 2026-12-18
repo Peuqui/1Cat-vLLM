@@ -31,6 +31,8 @@ mod scratch_layout_tests;
 mod spec_policy;
 #[cfg(test)]
 mod spec_policy_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_env;
 mod vram_budget;
 
 pub use accel::{
@@ -67,13 +69,16 @@ pub use glm_scratch::{
     mlp_scratch_bytes, moe_scratch_bytes,
 };
 pub use glm_weights::{
-    GlmPackedTensor, ONECW_TENSOR_ALIGN, glm_arena_bytes, glm_embedding_tensor, glm_head_tensors,
-    glm_layer_tensors,
+    GlmPackedTensor, ONECW_TENSOR_ALIGN, glm_arena_bytes, glm_embedding_tensor,
+    glm_expert_scale_shape, glm_head_tensors, glm_layer_tensors,
 };
 pub use inkling2_layout::Inkling2CacheLayout;
 pub use lane::{PrefillLanePlan, PrefillLaneTier};
 pub use model_config::{LayerKind, ModelConfig, ModelFamily, QuantScheme};
-pub use nvfp4_scales::{GLM_EXPERT_SCALES, Nvfp4Scales, QWEN4_EXPERT_SCALES};
+pub use nvfp4_scales::{
+    GEMMA4_EXPERT_SCALES, GLM_EXPERT_SCALES, INKLING2_EXPERT_SCALES, Nvfp4Scales,
+    QPN2_EXPERT_SCALES, QWEN4_EXPERT_SCALES,
+};
 pub use plan::{
     ContextCapacityBounds, DEFAULT_GRAPH_BUCKETS, EMBED_TOKENS_TENSOR, KernelSelection,
     SM70ExecutionPlan, VramBudget,

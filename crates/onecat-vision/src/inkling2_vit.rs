@@ -685,13 +685,19 @@ fn bind_lin(arena: &WeightArena, prefix: &str, out_f: usize, in_f: usize) -> Res
 mod parity_tests {
     use super::*;
     use crate::preprocess::decode_image_bytes;
+    use onecat_plan::test_env;
 
+    /// Writes the encoder outputs of two images (alone and batched in both orders) next to the V1
+    /// dumps for the parity comparison, and checks that batching changes the values by at most
+    /// 1e-2.
     #[test]
-    #[ignore]
+    #[ignore = "needs INKLING2_TP2_PACK_DIR, INKLING2_VIS_IMAGE_A, INKLING2_VIS_IMAGE_B, INKLING2_VIS_OUT_DIR and two cards: the Inkling2 TP2 pack, two PNG images and a folder for the dumps"]
     fn inkling2_vit_full_tensor_parity_dump() -> Result<()> {
-        let pack_dir = std::path::Path::new(
-            "/mnt/shared/v100-llm-models/1cat-v2-packs/inkling2-mini-nvfp4-tp2",
-        );
+        let pack_dir = test_env::require_path("INKLING2_TP2_PACK_DIR")?;
+        let pack_dir = pack_dir.as_path();
+        let image_a = test_env::require_path("INKLING2_VIS_IMAGE_A")?;
+        let image_b = test_env::require_path("INKLING2_VIS_IMAGE_B")?;
+        let out_dir = test_env::require_path("INKLING2_VIS_OUT_DIR")?;
         let sessions = vec![Session::new(0)?, Session::new(1)?];
         let comms = onecat_ops::Comm::create_local_p2p(&sessions)?;
         let opts = onecat_weights::LoadOptions::default();
@@ -719,26 +725,26 @@ mod parity_tests {
         let tower = Inkling2VisionTower::from_arena(&arena0, stream)?
             .ok_or_else(|| anyhow::anyhow!("missing Inkling2VisionTower in rank0.1cw"))?;
 
-        let img_a = decode_image_bytes(&std::fs::read("/tmp/inkling2_vis_a.png")?, None)?;
-        let img_b = decode_image_bytes(&std::fs::read("/tmp/inkling2_vis_b.png")?, None)?;
+        let img_a = decode_image_bytes(&std::fs::read(image_a)?, None)?;
+        let img_b = decode_image_bytes(&std::fs::read(image_b)?, None)?;
         let (pa, ga, na) = prepare_inkling2_image(&img_a, INKLING2_MAX_IMAGE_TOKENS)?;
         let (pb, gb, nb) = prepare_inkling2_image(&img_b, INKLING2_MAX_IMAGE_TOKENS)?;
         let h = tower.text_hidden_size;
 
-        let dump = |imgs: &[&RgbImage], path: &str| -> Result<Vec<u16>> {
+        let dump = |imgs: &[&RgbImage], file: &str| -> Result<Vec<u16>> {
             let (buf, ntok) = tower.encode_images(&sess, imgs, stream)?;
             let mut host = vec![0u16; ntok * h];
             buf.copy_to_host_slice(&mut host, stream)?;
             ops_mem::stream_sync(stream)?;
             let bytes: Vec<u8> = host.iter().flat_map(|x| x.to_le_bytes()).collect();
-            std::fs::write(path, &bytes)?;
+            std::fs::write(out_dir.join(file), &bytes)?;
             Ok(host)
         };
 
-        let out_a = dump(&[&pa], "/tmp/inkling2_vis_a_v2.f16")?;
-        let out_b = dump(&[&pb], "/tmp/inkling2_vis_b_v2.f16")?;
-        let out_ab = dump(&[&pa, &pb], "/tmp/inkling2_vis_ab_v2.f16")?;
-        let out_ba = dump(&[&pb, &pa], "/tmp/inkling2_vis_ba_v2.f16")?;
+        let out_a = dump(&[&pa], "inkling2_vis_a_v2.f16")?;
+        let out_b = dump(&[&pb], "inkling2_vis_b_v2.f16")?;
+        let out_ab = dump(&[&pa, &pb], "inkling2_vis_ab_v2.f16")?;
+        let out_ba = dump(&[&pb, &pa], "inkling2_vis_ba_v2.f16")?;
 
         assert_eq!(out_a.len(), na * h);
         assert_eq!(out_b.len(), nb * h);

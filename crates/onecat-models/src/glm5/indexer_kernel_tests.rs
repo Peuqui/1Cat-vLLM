@@ -3,32 +3,19 @@
 // the Hadamard-128 rotation, the pooled-key compression with its tail ring, and the expansion of
 // top-k pool ids to token positions.
 //
-// Runs only when `GLM5_TEST_GPU` names a device.
+// Runs on the device `GLM5_TEST_GPU` names (device 0 when unset); no external data.
 
 use anyhow::Result;
 use onecat_ops::mla::{glm_kpool_expand_topk, glm_kpool_update_fp16, hadamard128_fp16};
 use onecat_ops::{
     DeviceMutPtr, DevicePtr, OnecatGlmKpoolDesc, OnecatGlmKpoolExpandDesc, OnecatHadamard128Desc,
-    Session,
 };
 
-use super::test_support::{Lcg, download, halves, random_f16, rel_rms, upload};
+use super::test_support::{Lcg, download, halves, random_f16, rel_rms, session, upload};
 
 pub(super) const DIM: usize = 128;
 pub(super) const POOL: usize = 4;
 const RING: usize = 16;
-
-fn test_session() -> Result<Option<Session>> {
-    let Some(device) = std::env::var("GLM5_TEST_GPU")
-        .ok()
-        .map(|v| v.parse::<i32>().expect("GLM5_TEST_GPU"))
-    else {
-        return Ok(None);
-    };
-    let sess = Session::new(device)?;
-    sess.bind_thread()?;
-    Ok(Some(sess))
-}
 
 /// Unnormalized Sylvester Hadamard transform in f64: `H[i][j] = (-1)^popcount(i & j)`.
 pub(super) fn hadamard(x: &[f64]) -> Vec<f64> {
@@ -50,9 +37,7 @@ pub(super) fn hadamard(x: &[f64]) -> Vec<f64> {
 
 #[test]
 fn hadamard_matches_the_cpu_reference() -> Result<()> {
-    let Some(sess) = test_session()? else {
-        return Ok(());
-    };
+    let sess = session()?;
     let mut rng = Lcg(0x1234_5678_9abc_def1);
     let rows = 37;
     let scale = (DIM as f32).powf(-0.5);
@@ -123,9 +108,7 @@ pub(super) fn pooled_reference(history: &History, ape: &[f32], pos: usize) -> Ve
 
 #[test]
 fn pooled_keys_match_the_cpu_reference_across_chunks() -> Result<()> {
-    let Some(sess) = test_session()? else {
-        return Ok(());
-    };
+    let sess = session()?;
     let mut rng = Lcg(0x0bad_cafe_f00d_1234);
     let total = [61usize, 40];
     let key_bits: Vec<Vec<u16>> = total
@@ -279,9 +262,7 @@ fn pooled_keys_match_the_cpu_reference_across_chunks() -> Result<()> {
 
 #[test]
 fn expansion_lists_pool_tokens_and_the_tail() -> Result<()> {
-    let Some(sess) = test_session()? else {
-        return Ok(());
-    };
+    let sess = session()?;
     let topk_pools = 5;
     let width = (topk_pools + 1) * POOL - 1;
     // Position 14: pools 0..=2 are complete, tokens 12..=14 are the tail. Position 15: pool 3

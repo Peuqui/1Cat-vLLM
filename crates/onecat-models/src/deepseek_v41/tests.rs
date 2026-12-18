@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 Stage Verify6 + DSpark5 hardware benchmark tests.
+// 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 Stage Verify6 + DSpark5 hardware benchmark tests. They are
+// `#[ignore]`d (they need the DeepSeek stage packs and the cards of the stage) and fail loudly
+// when run (`--ignored`) without `ONECAT_TEST_PACK_DIR`.
 
-use std::path::PathBuf;
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, GraphCache, Session};
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
+use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, test_env};
 use onecat_weights::{LoadOptions, WeightArena};
 
 use crate::{ModelRunner, StepInput};
@@ -16,14 +17,8 @@ use crate::{ModelRunner, StepInput};
 use super::DeepseekV41Rank;
 
 fn run_stage_verify6_and_dspark_bench(stage_name: &str, stage: usize, dspark: bool) -> Result<()> {
-    let pack_root = std::env::var("ONECAT_TEST_PACK_DIR")
-        .ok()
-        .filter(|v| !v.is_empty());
-    let Some(pack_root) = pack_root else {
-        eprintln!("[{stage_name}] skipping benchmark: ONECAT_TEST_PACK_DIR is not set");
-        return Ok(());
-    };
-    let pack_path = PathBuf::from(pack_root).join(format!("dsv41_stage{stage}"));
+    let pack_path =
+        test_env::require_path("ONECAT_TEST_PACK_DIR")?.join(format!("dsv41_stage{stage}"));
     if !pack_path.join("rank0.1cw").is_file() {
         anyhow::bail!(
             "missing DeepSeek stage {stage} pack at {}",
@@ -311,13 +306,13 @@ fn engram_pack_paths_and_parallel_rows_are_isolated() -> Result<()> {
 }
 
 #[test]
-#[ignore]
+#[ignore = "needs ONECAT_TEST_PACK_DIR and the cards of the stage: a folder with dsv41_stage3 and dsv41_dspark packs"]
 fn bench_stage3_dspark5_and_verify6() -> Result<()> {
     run_stage_verify6_and_dspark_bench("Stage3+DSpark5", 3, true)
 }
 
 #[test]
-#[ignore]
+#[ignore = "needs ONECAT_TEST_PACK_DIR and the cards of the stage: a folder with the dsv41_stage0 pack"]
 fn bench_stage0_verify6() -> Result<()> {
     run_stage_verify6_and_dspark_bench("Stage0", 0, false)
 }

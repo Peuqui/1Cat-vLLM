@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // GPU test of the CUDA graph of a GLM-5.3-Flash runner with real weights. Environment as in
-// `stage_tests.rs`; skipped when `GLM_CHECKPOINT_DIR` is unset.
+// `stage_tests.rs`; the tests are `#[ignore]`d: they need the checkpoint.
 //
 // The first stage (layers 0..4: embedding, dense MLP, KDA, MoE, MLA; output: the streams it hands
 // over) and the last stage (layers 43..45: MLA, KDA, LM head; output: the logits) each prefill three
@@ -21,8 +21,8 @@ use onecat_ops::{DevicePtr, GraphCache, Session};
 use onecat_plan::ModelConfig;
 
 use super::runner_tests::{MAX_BATCH, STREAMS, config, device_ints, empty_step};
-use super::stage_tests::{checkpoint, load_arena, session, token_ids};
-use super::test_support::{activations, f16_to_f32};
+use super::stage_tests::{load_arena, token_ids};
+use super::test_support::{activations, checkpoint, f16_to_f32, session};
 use super::{Glm5LayerSpec, Glm5Runner};
 use crate::{ModelRunner, PipelineStage, StepInput};
 
@@ -281,11 +281,13 @@ fn check(stage: Stage, checkpoint: &std::path::Path) -> Result<()> {
 }
 
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
 fn first_stage_decode_graph_matches_eager_with_padding() -> Result<()> {
-    checkpoint().map_or(Ok(()), |dir| check(Stage::First, &dir))
+    check(Stage::First, &checkpoint()?)
 }
 
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
 fn last_stage_decode_graph_matches_eager_with_padding() -> Result<()> {
-    checkpoint().map_or(Ok(()), |dir| check(Stage::Last, &dir))
+    check(Stage::Last, &checkpoint()?)
 }

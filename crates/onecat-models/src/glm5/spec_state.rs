@@ -223,6 +223,7 @@ impl Glm5KdaReplay {
     }
 
     /// Bytes all layers hold, for the comparison with the planner.
+    #[cfg(test)]
     pub fn allocated_bytes(&self) -> usize {
         self.conv
             .iter()

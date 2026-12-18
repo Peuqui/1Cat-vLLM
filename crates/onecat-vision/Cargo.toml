@@ -13,3 +13,6 @@ tracing.workspace = true
 onecat-ops.workspace = true
 onecat-plan.workspace = true
 onecat-weights.workspace = true
+
+[dev-dependencies]
+onecat-plan = { workspace = true, features = ["test-support"] }

@@ -2,16 +2,17 @@
 // The planner (`onecat-plan`, `glm_budget.rs`) sizes the GLM stages from formulas; this module
 // allocates the real caches and compares their bytes with those formulas, so a change on either
 // side that is not made on the other turns the test red. `onecat-models` depends on
-// `onecat-plan`, which is why the comparison lives here and not in the planner. Environment as in
-// `stage_tests.rs`; skipped when `GLM_CHECKPOINT_DIR` is unset.
+// `onecat-plan`, which is why the comparison lives here and not in the planner. The model config is
+// the planner fixture of the real checkpoint; the tests need a card (`GLM5_TEST_GPU`, default 0).
 
 use anyhow::Result;
+use onecat_plan::fixtures::glm_config;
 use onecat_plan::{
-    ModelConfig, glm_state_slots, indexer_ring_tokens, kda_replay_slot_bytes, kda_slot_bytes,
+    glm_state_slots, indexer_ring_tokens, kda_replay_slot_bytes, kda_slot_bytes,
     mla_kv_bytes_per_block, mla_slot_bytes,
 };
 
-use super::stage_tests::{checkpoint, session};
+use super::test_support::session;
 use super::{Glm5KdaReplay, Glm5LayerSpec, Glm5MlaCache};
 use crate::blocks::HybridGdnPool;
 
@@ -23,10 +24,7 @@ const NUM_SLOTS: i32 = 5;
 /// the ring of `mtp_steps` speculative tokens (one formula for planner and runner).
 #[test]
 fn mla_budget_formulas_match_the_allocation() -> Result<()> {
-    let Some(checkpoint) = checkpoint() else {
-        return Ok(());
-    };
-    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let cfg = glm_config()?;
     let spec = Glm5LayerSpec::from_model_config(&cfg);
     let sess = session()?;
     let stream = sess.compute_stream();
@@ -64,10 +62,7 @@ fn mla_budget_formulas_match_the_allocation() -> Result<()> {
 /// Bytes per sequence slot of one KDA layer as the `HybridGdnPool` of the runner allocates them.
 #[test]
 fn kda_budget_formula_matches_the_allocation() -> Result<()> {
-    let Some(checkpoint) = checkpoint() else {
-        return Ok(());
-    };
-    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let cfg = glm_config()?;
     let spec = Glm5LayerSpec::from_model_config(&cfg);
     let sess = session()?;
     let pool = HybridGdnPool::alloc(&sess, &spec.kda.pool_config(1, 4, 0), sess.compute_stream())?;
@@ -83,10 +78,7 @@ fn kda_budget_formula_matches_the_allocation() -> Result<()> {
 /// planner counts them per KDA layer at `kda_slot_bytes` each.
 #[test]
 fn kda_snapshot_slots_match_the_planner() -> Result<()> {
-    let Some(checkpoint) = checkpoint() else {
-        return Ok(());
-    };
-    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let cfg = glm_config()?;
     let spec = Glm5LayerSpec::from_model_config(&cfg);
     let sess = session()?;
     let (max_batch, prefix) = (4, 6);
@@ -121,10 +113,7 @@ fn kda_snapshot_slots_match_the_planner() -> Result<()> {
 /// them for `1 + mtp_steps` verify tokens.
 #[test]
 fn kda_replay_formula_matches_the_allocation() -> Result<()> {
-    let Some(checkpoint) = checkpoint() else {
-        return Ok(());
-    };
-    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let cfg = glm_config()?;
     let spec = Glm5LayerSpec::from_model_config(&cfg);
     let sess = session()?;
     for mtp_steps in [1, 6] {

@@ -5,7 +5,8 @@
 // in the GLM-5.3 model code. Whoever adds one must first give the buffers of the phases that now
 // overlap in time different phases, or make them persistent, in `GlmStageScratchBytes::layout`
 // (`onecat-plan/src/glm_scratch.rs`); the same goes for a prefill CUDA graph that overlaps two
-// layers. Only then extend or relax this list.
+// layers. Only then extend or relax this list. The tap capture and the scratch arena are scanned
+// with the model code (`SHARED_WITH_THE_STAGE`).
 
 use std::fs;
 use std::path::Path;
@@ -24,34 +25,67 @@ const FORBIDDEN: [&str; 8] = [
     "stream_wait",
 ];
 
+/// Code outside `src/glm5` that runs on the layer stream of a GLM stage or hands out its scratch:
+/// the tap capture takes its input from the streams right after a layer, on the stage stream, and
+/// the scratch arena is what the phases share. The DFlash2 round (`blocks/dflash2/round.rs`) is
+/// left out on purpose: it runs on its own events and copy stream after the layers, and touches no
+/// stage scratch.
+const SHARED_WITH_THE_STAGE: [&str; 3] = [
+    "blocks/aux_taps.rs",
+    "blocks/scratch_arena.rs",
+    "blocks/dflash2/capture.rs",
+];
+
+/// The forbidden tokens in the code lines of `source` (comment lines are skipped), with line numbers.
+fn forbidden_in(source: &str) -> Vec<(usize, &'static str)> {
+    let mut hits = Vec::new();
+    for (number, line) in source.lines().enumerate() {
+        if line.trim_start().starts_with("//") {
+            continue;
+        }
+        for token in FORBIDDEN {
+            if line.contains(token) {
+                hits.push((number + 1, token));
+            }
+        }
+    }
+    hits
+}
+
+#[test]
+fn the_guard_finds_what_it_forbids() {
+    let source = "let a = 1;\n// an Event in a comment\nlet e = Event::new(sess, false)?;\n";
+    assert_eq!(forbidden_in(source), [(3, "Event")]);
+}
+
 #[test]
 fn glm5_model_code_runs_every_layer_on_one_stream() -> Result<()> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/glm5");
-    let mut hits = Vec::new();
-    let mut scanned = 0;
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let dir = src.join("glm5");
+    let mut files = Vec::new();
     for entry in fs::read_dir(&dir)? {
         let path = entry?.path();
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default();
-        if !name.ends_with(".rs") || name.ends_with("_tests.rs") {
-            continue;
-        }
-        scanned += 1;
-        for (number, line) in fs::read_to_string(&path)?.lines().enumerate() {
-            let code = line.trim_start();
-            if code.starts_with("//") {
-                continue;
-            }
-            for token in FORBIDDEN {
-                if code.contains(token) {
-                    hits.push(format!("{name}:{}: `{token}`", number + 1));
-                }
-            }
+        if name.ends_with(".rs") && !name.ends_with("_tests.rs") {
+            files.push(path);
         }
     }
-    assert!(scanned > 10, "scanned only {scanned} files of {dir:?}");
+    assert!(
+        files.len() > 10,
+        "scanned only {} files of {dir:?}",
+        files.len()
+    );
+    files.extend(SHARED_WITH_THE_STAGE.map(|name| src.join(name)));
+    let mut hits = Vec::new();
+    for path in &files {
+        let name = path.strip_prefix(&src)?.display();
+        for (number, token) in forbidden_in(&fs::read_to_string(path)?) {
+            hits.push(format!("{name}:{number}: `{token}`"));
+        }
+    }
     assert!(
         hits.is_empty(),
         "second stream or event in the GLM-5.3 model code, but the stage scratch arena shares \

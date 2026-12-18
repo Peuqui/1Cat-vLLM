@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // GPU tests of the GLM-5.3-Flash pipeline-stage runner with real weights. Environment as in
-// `stage_tests.rs`; skipped when `GLM_CHECKPOINT_DIR` is unset.
+// `stage_tests.rs`; the tests are `#[ignore]`d: they need the checkpoint.
 //
 // * metadata: what `prepare_step`, `prepare_graph_capture` and `prepare_graph_replay` leave on the
 //   device (tokens, positions, block table, slots, token-to-sequence map) and the slot reset.
@@ -14,8 +14,10 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Session};
 use onecat_plan::{LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig};
 
-use super::stage_tests::{checkpoint, load_arena, session, token_ids};
-use super::test_support::{activations, download, f16_to_f32, upload};
+use super::stage_tests::{load_arena, token_ids};
+use super::test_support::{
+    activations, checkpoint, download, f16_to_f32, f32s, read_streams, session, upload,
+};
 use super::{
     Glm5Head, Glm5HeadCapacity, Glm5LayerSpec, Glm5Runner, Glm5RunnerConfig, Glm5Stage,
     Glm5StageCapacity, Glm5StageScratch, Glm5StageState,
@@ -100,10 +102,9 @@ pub(super) fn device_ints(sess: &Session, buf: &DeviceBuffer, len: usize) -> Res
 }
 
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
 fn step_metadata_lands_on_the_device() -> Result<()> {
-    let Some(checkpoint) = checkpoint() else {
-        return Ok(());
-    };
+    let checkpoint = checkpoint()?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
     let sess = session()?;
     let stream = sess.compute_stream();
@@ -216,33 +217,10 @@ fn step_metadata_lands_on_the_device() -> Result<()> {
     Ok(())
 }
 
-/// The streams `[tokens, 4, hidden]` FP32 at `src`.
-pub(super) fn read_streams(
-    sess: &Session,
-    src: DevicePtr,
-    tokens: usize,
-    hidden: usize,
-) -> Result<Vec<u8>> {
-    let mut out = vec![0u8; tokens * STREAMS * hidden * 4];
-    ops_mem::memcpy_d2h_slice_async(&mut out, src, sess.compute_stream())?;
-    ops_mem::stream_sync(sess.compute_stream())?;
-    Ok(out)
-}
-
-pub(super) fn f32_values(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect()
-}
-
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
 fn first_stage_runner_matches_the_stage() -> Result<()> {
-    let Some(checkpoint) = checkpoint() else {
-        return Ok(());
-    };
+    let checkpoint = checkpoint()?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
     let spec = Glm5LayerSpec::from_model_config(&cfg);
     let hidden = spec.hc.hidden_size as usize;
@@ -319,7 +297,7 @@ fn first_stage_runner_matches_the_stage() -> Result<()> {
 
         let want = read_streams(&sess, scratch.streams().ptr(), tokens, hidden)?;
         let got = read_streams(&sess, egress, tokens, hidden)?;
-        let (want_f, got_f) = (f32_values(&want), f32_values(&got));
+        let (want_f, got_f) = (f32s(&want), f32s(&got));
         let rms = (want_f.iter().map(|v| v * v).sum::<f32>() / want_f.len() as f32).sqrt();
         let diff = want_f
             .iter()
@@ -331,9 +309,11 @@ fn first_stage_runner_matches_the_stage() -> Result<()> {
             want == got
         );
         assert!(rms > 1e-2, "the streams are degenerate");
+        // Runner and stage launch the same kernels on the same weights, state and metadata: the
+        // streams are the same bits, not merely close.
         assert!(
-            diff < 1e-4 * rms,
-            "step {n}: runner and stage differ by {diff}"
+            want == got,
+            "step {n}: runner and stage streams differ, largest difference {diff:e}"
         );
         consumed += tokens;
     }
@@ -341,10 +321,9 @@ fn first_stage_runner_matches_the_stage() -> Result<()> {
 }
 
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
 fn last_stage_runner_matches_stage_and_head() -> Result<()> {
-    let Some(checkpoint) = checkpoint() else {
-        return Ok(());
-    };
+    let checkpoint = checkpoint()?;
     const TOKENS: usize = 3;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
     let spec = Glm5LayerSpec::from_model_config(&cfg);
@@ -496,19 +475,19 @@ fn last_stage_runner_matches_stage_and_head() -> Result<()> {
         want == got
     );
     assert!(largest > 1.0, "the logits are degenerate");
+    // The head of the runner and the reference head run the same kernels on the same streams.
     assert!(
-        diff < 1e-3 * largest,
-        "runner and reference logits differ by {diff}"
+        want == got,
+        "runner and reference logits differ, largest difference {diff:e}"
     );
     assert_eq!(argmax, Some(device_argmax));
     Ok(())
 }
 
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
 fn a_stage_without_the_head_refuses_logit_calls() -> Result<()> {
-    let Some(checkpoint) = checkpoint() else {
-        return Ok(());
-    };
+    let checkpoint = checkpoint()?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
     let sess = session()?;
     let mut runner = Glm5Runner::new(
@@ -533,10 +512,9 @@ fn a_stage_without_the_head_refuses_logit_calls() -> Result<()> {
 /// Layer 44 alone is a KDA layer: the stage has no MLA cache, so it allocates no KV block and does
 /// not limit the shared block count of the engine.
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
 fn a_stage_without_mla_allocates_no_kv_blocks() -> Result<()> {
-    let Some(checkpoint) = checkpoint() else {
-        return Ok(());
-    };
+    let checkpoint = checkpoint()?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
     let hidden = Glm5LayerSpec::from_model_config(&cfg).hc.hidden_size as usize;
     let sess = session()?;

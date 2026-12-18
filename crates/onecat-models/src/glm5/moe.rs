@@ -9,7 +9,7 @@ use onecat_ops::{
     DeviceMutPtr, DevicePtr, DeviceView, OnecatGemmFp16Desc, OnecatMoeRouterDesc,
     OnecatQuantLayout, OnecatStream, Session,
 };
-use onecat_plan::{ModelConfig, MoeScratchSlots, moe_scratch_bytes};
+use onecat_plan::{ModelConfig, MoeScratchSlots};
 use onecat_weights::WeightArena;
 
 use super::{Glm5Exec, Glm5GatedMlp, Glm5MlpScratch, Glm5Workspace};
@@ -65,19 +65,6 @@ pub struct Glm5MoeScratch {
 }
 
 impl Glm5MoeScratch {
-    /// A scratch with an allocation of its own.
-    pub fn new(sess: &Session, spec: &Glm5MoeSpec, max_tokens: i32) -> Result<Self> {
-        let bytes = moe_scratch_bytes(
-            max_tokens as usize,
-            spec.hidden_size as usize,
-            spec.num_experts as usize,
-            spec.top_k as usize,
-            spec.shared_inter as usize,
-        );
-        let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
-        Self::from_slots(&arena, max_tokens, &slots)
-    }
-
     /// Cuts the buffers at `slots` (all zero-sized for a stage without MoE layer).
     pub fn from_slots(
         arena: &ScratchArena,

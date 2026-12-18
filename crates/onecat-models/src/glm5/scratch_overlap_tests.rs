@@ -9,17 +9,15 @@
 // themselves are checked against CPU references by their own tests (`kda_tests`, `moe_tests`,
 // `layer_tests`, `layer_mla_tests`), which run through the same views.
 //
-// `GLM_CHECKPOINT_DIR`, `GLM5_TEST_PACK_DIR` and `GLM5_TEST_GPU` as in `stage_tests`; skipped when
-// `GLM_CHECKPOINT_DIR` is unset.
+// `GLM_CHECKPOINT_DIR`, `GLM5_TEST_PACK_DIR` and `GLM5_TEST_GPU` as in `stage_tests`; the test is
+// `#[ignore]`d: it needs the checkpoint.
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_plan::ModelConfig;
 
-use super::stage_tests::{
-    StepBuffers, capacity, checkpoint, load_arena, read_streams, session, stage_of, token_ids,
-};
-use super::test_support::Gpu;
+use super::stage_tests::{StepBuffers, capacity, load_arena, stage_of, token_ids};
+use super::test_support::{Gpu, checkpoint, read_streams_f32, session};
 use super::{Glm5LayerSpec, Glm5StageScratch};
 
 const STEPS: [usize; 4] = [66, 1, 3, 64];
@@ -27,9 +25,7 @@ const STEPS: [usize; 4] = [66, 1, 3, 64];
 /// The streams after each step, as raw bits, with the scratch overwritten by `poison` before every
 /// layer (`None` leaves it alone).
 fn run_steps(poison: Option<i32>) -> Result<Vec<Vec<u32>>> {
-    let Some(checkpoint) = checkpoint() else {
-        return Ok(Vec::new());
-    };
+    let checkpoint = checkpoint()?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
     let spec = Glm5LayerSpec::from_model_config(&cfg);
     let hidden = spec.hc.hidden_size as usize;
@@ -64,7 +60,7 @@ fn run_steps(poison: Option<i32>) -> Result<Vec<Vec<u32>>> {
             },
         )?;
         ops_mem::stream_sync(stream)?;
-        let streams = read_streams(&gpu, scratch, tokens, hidden)?;
+        let streams = read_streams_f32(gpu.sess, scratch.streams().ptr(), tokens, hidden)?;
         assert!(streams.iter().all(|v| v.is_finite()), "non-finite streams");
         streams_per_step.push(streams.iter().map(|v| v.to_bits()).collect());
         consumed += tokens;
@@ -73,8 +69,15 @@ fn run_steps(poison: Option<i32>) -> Result<Vec<Vec<u32>>> {
 }
 
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
 fn poisoned_scratch_gives_the_same_streams_as_untouched_scratch() -> Result<()> {
     let untouched = run_steps(None)?;
+    // A run without streams would make the comparison below pass with nothing to compare.
+    assert_eq!(untouched.len(), STEPS.len());
+    assert!(
+        untouched.iter().all(|step| !step.is_empty()),
+        "empty streams"
+    );
     for (poison, what) in [(0xFF, "NaN"), (0x7F, "huge finite")] {
         let poisoned = run_steps(Some(poison))?;
         assert_eq!(poisoned.len(), untouched.len());

@@ -2,8 +2,8 @@
 // GPU tests of the GLM-5.3-Flash pipeline stage with real weights.
 //
 // `GLM_CHECKPOINT_DIR` and `GLM5_TEST_PACK_DIR` as in the other tests (the packs of these tests
-// are made next to it); `GLM5_TEST_GPU` picks the device. Skipped when `GLM_CHECKPOINT_DIR` is
-// unset.
+// are made next to it); `GLM5_TEST_GPU` picks the device. The tests are `#[ignore]`d: they need
+// the checkpoint.
 //
 // * chain: layers 0..4 as one stage against the same layers as two stages with the streams copied
 //   between them, over three steps (20, 1, 3 tokens) so the states of both stages carry on.
@@ -20,10 +20,11 @@ use onecat_plan::{LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig};
 use onecat_weights::{LoadOptions, WeightArena};
 
 use super::kda_tests::{Reference as KdaReference, SequenceState};
-use super::layer_tests::{HyperConn, STREAMS, expand, f16_round};
+use super::layer_tests::{HyperConn, STREAMS, expand};
 use super::moe_tests::{Nvfp4Experts, Reference as MoeReference, reference_block};
 use super::test_support::{
-    Fp8Linear, Gpu, activations, ensure_pack, f16_to_f32, f16s, f32s, rel_rms, upload,
+    Fp8Linear, Gpu, activations, checkpoint, ensure_pack, f16_round, f16_to_f32, f16s,
+    pack_dir_beside, read_streams_f32, rel_rms, session, upload,
 };
 use super::{
     Glm5Batch, Glm5Head, Glm5HeadCapacity, Glm5LayerSpec, Glm5Stage, Glm5StageCapacity,
@@ -46,20 +47,7 @@ pub(super) fn capacity(max_tokens: i32) -> Glm5StageCapacity {
     }
 }
 
-pub(super) fn checkpoint() -> Option<PathBuf> {
-    std::env::var_os("GLM_CHECKPOINT_DIR").map(PathBuf::from)
-}
-
-/// `{base}/../stage{stage}-{split}` with commas as dashes, next to the pack directory that the
-/// environment variable `var` names.
-pub(super) fn pack_dir_beside(var: &str, split: &str, stage: usize) -> PathBuf {
-    let base = PathBuf::from(std::env::var_os(var).unwrap_or_else(|| panic!("{var} must be set")));
-    base.parent()
-        .unwrap_or_else(|| panic!("{var} has a parent"))
-        .join(format!("stage{stage}-{}", split.replace(',', "-")))
-}
-
-fn pack_dir(split: &str, stage: usize) -> PathBuf {
+fn pack_dir(split: &str, stage: usize) -> Result<PathBuf> {
     pack_dir_beside("GLM5_TEST_PACK_DIR", split, stage)
 }
 
@@ -77,16 +65,9 @@ pub(super) fn load_arena(
     split: &str,
     stage: usize,
 ) -> Result<WeightArena> {
-    let dir = pack_dir(split, stage);
+    let dir = pack_dir(split, stage)?;
     ensure_pack(checkpoint, &dir, split, stage)?;
     load_pack(sess, &dir)
-}
-
-pub(super) fn session() -> Result<Session> {
-    let device = std::env::var("GLM5_TEST_GPU").map_or(0, |v| v.parse().expect("GLM5_TEST_GPU"));
-    let sess = Session::new(device)?;
-    sess.bind_thread()?;
-    Ok(sess)
 }
 
 /// Token ids spread over the vocabulary.
@@ -140,18 +121,6 @@ impl StepBuffers {
     }
 }
 
-pub(super) fn read_streams(
-    gpu: &Gpu,
-    scratch: &Glm5StageScratch,
-    tokens: usize,
-    hidden: usize,
-) -> Result<Vec<f32>> {
-    Ok(f32s(&gpu.copy_out(
-        scratch.streams().ptr(),
-        tokens * STREAMS * hidden * 4,
-    )?))
-}
-
 /// A stage with its scratch and state; `SLOT` is the highest sequence slot the tests use. The pool
 /// holds the KDA state the stage views, so it stays with the stage.
 pub(super) struct TestStage {
@@ -183,10 +152,9 @@ pub(super) fn stage_of(
 }
 
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
 fn two_stages_match_one_stage_over_the_same_layers() -> Result<()> {
-    let Some(checkpoint) = checkpoint() else {
-        return Ok(());
-    };
+    let checkpoint = checkpoint()?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
     let spec = Glm5LayerSpec::from_model_config(&cfg);
     let hidden = spec.hc.hidden_size as usize;
@@ -240,8 +208,8 @@ fn two_stages_match_one_stage_over_the_same_layers() -> Result<()> {
         )?;
         ops_mem::stream_sync(stream)?;
         let (one, two) = (
-            read_streams(&gpu, &all.scratch, tokens, hidden)?,
-            read_streams(&gpu, &second.scratch, tokens, hidden)?,
+            read_streams_f32(gpu.sess, all.scratch.streams().ptr(), tokens, hidden)?,
+            read_streams_f32(gpu.sess, second.scratch.streams().ptr(), tokens, hidden)?,
         );
         let rms = (one.iter().map(|v| v * v).sum::<f32>() / one.len() as f32).sqrt();
         let diff = one
@@ -260,10 +228,9 @@ fn two_stages_match_one_stage_over_the_same_layers() -> Result<()> {
 }
 
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
 fn last_stage_matches_the_cpu_logits() -> Result<()> {
-    let Some(checkpoint) = checkpoint() else {
-        return Ok(());
-    };
+    let checkpoint = checkpoint()?;
     const LAYER: usize = 44;
     const TOKENS: usize = 3;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;

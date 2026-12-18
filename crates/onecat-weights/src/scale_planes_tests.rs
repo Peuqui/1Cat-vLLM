@@ -1,8 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
-// Round trips and rejections of the six-bit scale planes; the real-pack test needs `GLM_PACKS_DIR`.
+// Round trips and rejections of the six-bit scale planes; the real-pack test is `#[ignore]`d and
+// needs `GLM_PACKS_DIR` and `GLM_CHECKPOINT_DIR`.
+
+use onecat_plan::fixtures::glm_config;
+use onecat_plan::{GLM_EXPERT_SCALES, glm_expert_scale_shape, test_env};
 
 use super::*;
+use crate::format::OnecwTensorMeta;
+use crate::loader::LoadedTensor;
+use crate::nvfp4_layout::{expert_scale_tag, expert_scales_of};
 use crate::onecw_writer::OnecwFile;
+use crate::pack_qwen4::pack_qwen4_moe::read_nvfp4_block_scales;
+use crate::st_reader::RawSafetensorsStore;
 
 /// Deterministic xorshift so the tests need no random-number crate.
 struct Rng(u64);
@@ -117,38 +126,107 @@ fn shapes_and_lengths_are_checked() {
     assert!(decode_scale_planes(&[0u8; 7], 1, 2, 4).is_err());
 }
 
-/// Layer 43 `w2` of the finished stage-4 pack (`GLM_PACKS_DIR/stage4/rank0.1cw`, read-only; skipped
-/// when unset) holds the widest row span of all 84 GLM-5.3 expert scale tensors (56); it survives
-/// the round trip byte for byte.
+/// `OnecwTensorMeta` the way the loader's tensor table holds it.
+fn loaded_tensor(meta: &OnecwTensorMeta) -> LoadedTensor {
+    LoadedTensor {
+        name: meta.name.clone(),
+        offset: meta.offset,
+        nbytes: meta.nbytes,
+        dtype: meta.parse_dtype().unwrap(),
+        ggml_type: meta.parse_ggml_type(),
+        layout: meta.parse_layout().unwrap(),
+        shape: meta.shape.clone(),
+        replicated: meta.replicated,
+        global_scale: meta.global_scale,
+        quant_group_size: 0,
+    }
+}
+
+/// FP8 block scales `[experts][rows][groups]` of the routed experts of `layer` as the checkpoint
+/// holds them (per expert, `gate_proj` rows before `up_proj` rows for `w13`).
+fn checkpoint_scales(
+    store: &RawSafetensorsStore,
+    layer: usize,
+    name: &str,
+    experts: usize,
+) -> Vec<u8> {
+    let parts: &[&str] = if name == "w13" {
+        &["gate_proj", "up_proj"]
+    } else {
+        &["down_proj"]
+    };
+    let mut out = Vec::new();
+    for expert in 0..experts {
+        for part in parts {
+            let prefix = format!("model.language_model.layers.{layer}.mlp.experts.{expert}.{part}");
+            let codes = store.meta(&format!("{prefix}.weight")).unwrap();
+            out.extend(
+                read_nvfp4_block_scales(store, &prefix, &codes.shape)
+                    .unwrap()
+                    .0,
+            );
+        }
+    }
+    out
+}
+
+/// The expert scales of the finished PP5 packs (`GLM_PACKS_DIR`, read-only) are six-bit planes the
+/// loader accepts by tag and size, and decoding them gives exactly the scales of the checkpoint for
+/// every expert of the layer (layer 43 of stage 4 holds the widest row span of all, 56; layer 3 of
+/// stage 0 the narrow ones); encoding them again gives the pack bytes.
 #[test]
-fn real_pack_widest_scales_round_trip() {
-    let Some(packs) = std::env::var_os("GLM_PACKS_DIR") else {
-        return;
-    };
-    let file = OnecwFile::open(&std::path::Path::new(&packs).join("stage4/rank0.1cw")).unwrap();
-    let name = "layers.43.mlp.experts.w2.weight_scale";
-    let shape: Vec<usize> = file
-        .tensor(name)
-        .unwrap_or_else(|| panic!("missing '{name}'"))
-        .shape
-        .iter()
-        .map(|&d| usize::try_from(d).unwrap())
-        .collect();
-    let [experts, rows, groups] = shape[..] else {
-        panic!("{name} has shape {shape:?}, expected [E, N, G]");
-    };
-    let scales = file.read_tensor_bytes(name).unwrap().unwrap();
-    let widest = scales
-        .chunks_exact(groups)
-        .map(|r| r.iter().max().unwrap() - r.iter().min().unwrap())
-        .max()
-        .unwrap();
-    eprintln!("{name}: {experts} x {rows} x {groups}, widest row span {widest}");
-    assert!(widest == 56, "unexpected widest span {widest}");
-    let planes = encode_scale_planes(&scales, experts, rows, groups).unwrap();
-    assert_eq!(
-        planes.len(),
-        experts * plane_bytes_per_expert(rows, groups).unwrap()
-    );
-    assert!(decode_scale_planes(&planes, experts, rows, groups).unwrap() == scales);
+#[ignore = "needs GLM_PACKS_DIR, GLM_CHECKPOINT_DIR: the finished six-bit GLM-5.3 PP5 packs (stage<N>/rank0.1cw) and the checkpoint they were made from"]
+fn real_pack_planes_are_the_checkpoint_scales_and_the_loader_accepts_them() {
+    let packs = test_env::require_path("GLM_PACKS_DIR").unwrap();
+    let store =
+        RawSafetensorsStore::open(&test_env::require_path("GLM_CHECKPOINT_DIR").unwrap()).unwrap();
+    let cfg = glm_config().unwrap();
+    let mut widest = 0;
+    for (stage, layer) in [(4, 43), (0, 3)] {
+        let file = OnecwFile::open(&packs.join(format!("stage{stage}/rank0.1cw"))).unwrap();
+        for name in ["w13", "w2"] {
+            let tensor = format!("layers.{layer}.mlp.experts.{name}.weight_scale");
+            let meta = file
+                .tensor(&tensor)
+                .unwrap_or_else(|| panic!("missing '{tensor}'"));
+            let (experts, rows, groups) = glm_expert_scale_shape(&cfg, name).unwrap();
+            assert_eq!(
+                expert_scales_of(
+                    &loaded_tensor(meta),
+                    experts,
+                    rows as i32,
+                    (groups * 16) as i32
+                )
+                .unwrap(),
+                GLM_EXPERT_SCALES,
+                "{tensor}: the loader reads another scale format"
+            );
+            let (dtype, shape) =
+                expert_scale_tag(GLM_EXPERT_SCALES, experts, rows, groups).unwrap();
+            assert_eq!(
+                (meta.dtype.as_str(), &meta.shape),
+                (dtype, &shape),
+                "{tensor}"
+            );
+
+            let planes = file.read_tensor_bytes(&tensor).unwrap().unwrap();
+            let decoded = decode_scale_planes(&planes, experts, rows, groups).unwrap();
+            assert!(
+                encode_scale_planes(&decoded, experts, rows, groups).unwrap() == planes,
+                "{tensor}: encoding the decoded scales gives other bytes"
+            );
+            assert!(
+                decoded == checkpoint_scales(&store, layer, name, experts),
+                "{tensor}: the planes decode to other scales than the checkpoint holds"
+            );
+            let span = decoded
+                .chunks_exact(groups)
+                .map(|r| r.iter().max().unwrap() - r.iter().min().unwrap())
+                .max()
+                .unwrap();
+            eprintln!("{tensor}: {experts} x {rows} x {groups}, widest row span {span}");
+            widest = widest.max(span);
+        }
+    }
+    assert_eq!(widest, 56, "the widest row span of the real scales");
 }

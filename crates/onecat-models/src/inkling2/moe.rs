@@ -11,7 +11,7 @@ use onecat_ops::{
     OnecatMoeNvfp4SoftcapDesc, OnecatMoeRouterDesc, OnecatMoeWna16Desc, OnecatQuantLayout,
     OnecatStream, Session,
 };
-use onecat_plan::Nvfp4Scales;
+use onecat_plan::INKLING2_EXPERT_SCALES;
 use onecat_weights::WeightArena;
 use onecat_weights::nvfp4_layout::require_expert_scales;
 
@@ -68,8 +68,8 @@ pub(super) fn resolve_inkling2_moe_opt(
         arena.get_opt(&format!("{w2_p}.weight_packed")),
         arena.get_opt(&format!("{w2_p}.weight_scale")),
     ) {
-        require_expert_scales(s13_meta, Nvfp4Scales::Fp8)?;
-        require_expert_scales(s2_meta, Nvfp4Scales::Fp8)?;
+        require_expert_scales(s13_meta, INKLING2_EXPERT_SCALES)?;
+        require_expert_scales(s2_meta, INKLING2_EXPERT_SCALES)?;
         if m13.shape.len() < 3 {
             bail!(
                 "Inkling2 layer {layer_idx} NVFP4 w13 invalid shape {:?}",

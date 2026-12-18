@@ -3,8 +3,8 @@
 // window, no sink): the independent CPU reference, the top-k lists and the cache geometry. Also the
 // GPU tests of the head-batched GEMM.
 //
-// Runs only when `GLM5_TEST_GPU` names a device. Geometry follows GLM-5.3-Flash (latent 512,
-// 64 heads).
+// Runs on the device `GLM5_TEST_GPU` names (device 0 when unset); no external data. Geometry
+// follows GLM-5.3-Flash (latent 512, 64 heads).
 
 use anyhow::Result;
 use onecat_ops::linear::{
@@ -12,9 +12,10 @@ use onecat_ops::linear::{
     gemm_fp16_head_batched_skinny_supported,
 };
 use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatGemmFp16HeadBatchedDesc, OnecatStream, Session};
+use onecat_plan::test_env;
 use rayon::prelude::*;
 
-use super::test_support::{Lcg, download, halves, random_f16, rel_rms, upload};
+use super::test_support::{Lcg, download, halves, random_f16, rel_rms, session, upload};
 
 pub(super) const LATENT: usize = 512;
 pub(super) const BLOCK_SIZE: usize = 16;
@@ -83,18 +84,6 @@ pub(super) fn reference(
     out
 }
 
-pub(super) fn test_session() -> Result<Option<Session>> {
-    let Some(device) = std::env::var("GLM5_TEST_GPU")
-        .ok()
-        .map(|v| v.parse::<i32>().expect("GLM5_TEST_GPU"))
-    else {
-        return Ok(None);
-    };
-    let sess = Session::new(device)?;
-    sess.bind_thread()?;
-    Ok(Some(sess))
-}
-
 /// `out[t, h, :n] = x[t, h, :k] @ w[h]` in f32 on the host.
 fn head_batched_reference(
     x: &[f32],
@@ -122,14 +111,7 @@ fn head_batched_reference(
 
 #[test]
 fn head_batched_gemm_matches_the_cpu_reference() -> Result<()> {
-    let Some(device) = std::env::var("GLM5_TEST_GPU")
-        .ok()
-        .map(|v| v.parse::<i32>().expect("GLM5_TEST_GPU"))
-    else {
-        return Ok(());
-    };
-    let sess = Session::new(device)?;
-    sess.bind_thread()?;
+    let sess = session()?;
     let mut rng = Lcg(0x2545_f491_4f6c_dd1d);
     // The two absorbed MLA projections of GLM-5.3-Flash (64 heads), decode and prefill rows, and
     // a head count that is no power of two.
@@ -165,19 +147,27 @@ fn head_batched_gemm_matches_the_cpu_reference() -> Result<()> {
     Ok(())
 }
 
+/// The rule that sends a shape to the skinny kernels, as `fp16_head_batched_skinny.h` documents it
+/// (`kSkinnySm70`, `kSkinnySm75`), written down here once more so that the test does not ask the
+/// code under test what the code under test decides: rows up to the rows of A of the tensor-core
+/// instruction (8 on Volta, 16 on Turing), `n` and `k` multiples of what one CTA covers.
+fn skinny_rule_of_the_device(sm: (i32, i32), m: usize, k: usize, n: usize) -> bool {
+    let (max_rows, n_multiple, k_multiple) = if sm == (7, 5) {
+        (16, 64, 128)
+    } else {
+        (8, 256, 32)
+    };
+    (1..=max_rows).contains(&m) && n.is_multiple_of(n_multiple) && k.is_multiple_of(k_multiple)
+}
+
 /// The dispatcher takes the skinny kernel exactly where the device's rule covers the shape and
 /// cuBLAS elsewhere (same bytes as the explicit path), and both agree within the rounding of
 /// their different summation orders, for the two absorbed projections of GLM-5.3-Flash.
 #[test]
 fn head_batched_dispatch_follows_the_skinny_rule() -> Result<()> {
-    let Some(device) = std::env::var("GLM5_TEST_GPU")
-        .ok()
-        .map(|v| v.parse::<i32>().expect("GLM5_TEST_GPU"))
-    else {
-        return Ok(());
-    };
-    let sess = Session::new(device)?;
-    sess.bind_thread()?;
+    let sess = session()?;
+    let device = onecat_ops::device_query(test_env::gpu_device()?)?;
+    let sm = (device.sm_major, device.sm_minor);
     let mut rng = Lcg(0x9e37_79b9_7f4a_7c15);
     let mut skinny_rows = 0;
     for (heads, k, n) in [(64, 256, 512), (64, 512, 256)] {
@@ -209,6 +199,13 @@ fn head_batched_dispatch_follows_the_skinny_rule() -> Result<()> {
                 ..Default::default()
             };
             let skinny = gemm_fp16_head_batched_skinny_supported(&sess, &probe)?;
+            assert_eq!(
+                skinny,
+                skinny_rule_of_the_device(sm, m, k, n),
+                "m={m} k={k} n={n} on sm_{}{}: the probe disagrees with the documented rule",
+                sm.0,
+                sm.1
+            );
             let dispatched = run(gemm_fp16_head_batched)?;
             let cublas = run(gemm_fp16_head_batched_cublas)?;
             let chosen = if skinny {

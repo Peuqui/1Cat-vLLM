@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
-// Real-data tests of the GLM-5.3-Flash packer: set `GLM_CHECKPOINT_DIR` (skipped otherwise).
+// Real-data tests of the GLM-5.3-Flash packer. They are `#[ignore]`d; run them with
+// `GLM_CHECKPOINT_DIR` (and `GLM_PACKS_DIR` for the finished packs) set and `--include-ignored`.
 
 use std::path::{Path, PathBuf};
+
+use onecat_plan::test_env;
 
 use super::*;
 use crate::onecw_writer::OnecwFile;
 use crate::safetensors::bf16_to_fp16_vec;
 
-fn checkpoint() -> Option<PathBuf> {
-    std::env::var_os("GLM_CHECKPOINT_DIR").map(PathBuf::from)
+fn checkpoint() -> PathBuf {
+    test_env::require_path("GLM_CHECKPOINT_DIR").unwrap()
 }
 
 /// Removes the pack directory when the test ends.
@@ -41,8 +44,9 @@ fn shape_of(file: &OnecwFile, name: &str) -> Vec<i64> {
 }
 
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR: the GLM-5.3-Flash NVFP4 checkpoint"]
 fn spec_matches_the_real_config() {
-    let Some(model) = checkpoint() else { return };
+    let model = checkpoint();
     let spec = parse_glm5_spec(&model).unwrap();
     assert_eq!(spec.num_layers, 45);
     let kda = spec
@@ -70,8 +74,9 @@ fn spec_matches_the_real_config() {
 
 /// Stage 0 of `1,1,43`: embedding + layer 0 (KDA + dense MLP, MXFP8 linears).
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR: the GLM-5.3-Flash NVFP4 checkpoint"]
 fn first_stage_packs_embedding_and_a_kda_dense_layer() {
-    let Some(model) = checkpoint() else { return };
+    let model = checkpoint();
     let (file, _dir) = pack(&model, "1,1,43", 0, "kda");
     // 1 embedding + 19 attention/norm/mHC tensors + 4 dense MLP tensors (gate_up, down).
     assert_eq!(file.tensor_names().len(), 24);
@@ -167,8 +172,9 @@ fn first_stage_packs_embedding_and_a_kda_dense_layer() {
 
 /// Stage 1 of `3,1,41`: layer 3 (sparse MLA + indexer + MoE with shared expert).
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR: the GLM-5.3-Flash NVFP4 checkpoint"]
 fn middle_stage_packs_a_sparse_mla_moe_layer() {
-    let Some(model) = checkpoint() else { return };
+    let model = checkpoint();
     let (file, _dir) = pack(&model, "3,1,41", 1, "mla");
     assert_eq!(
         shape_of(&file, "layers.3.self_attn.o_proj.weight_scale_inv"),
@@ -220,8 +226,9 @@ fn middle_stage_packs_a_sparse_mla_moe_layer() {
 
 /// Last stage of `44,1`: layer 44, final norm and the MXFP8 LM head.
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR: the GLM-5.3-Flash NVFP4 checkpoint"]
 fn last_stage_packs_norm_and_lm_head() {
-    let Some(model) = checkpoint() else { return };
+    let model = checkpoint();
     let (file, _dir) = pack(&model, "44,1", 1, "last");
     assert_eq!(shape_of(&file, "norm.weight"), [4096]);
     assert_eq!(shape_of(&file, "lm_head.weight"), [154880, 4096]);
@@ -235,8 +242,9 @@ fn last_stage_packs_norm_and_lm_head() {
 
 /// The `pack` entry point (CLI and auto-pack) reaches the GLM packer and hands it the split.
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR: the GLM-5.3-Flash NVFP4 checkpoint"]
 fn the_pack_entry_point_routes_glm_with_the_given_split() {
-    let Some(model) = checkpoint() else { return };
+    let model = checkpoint();
     let out = std::env::temp_dir().join(format!("glm5-pack-test-{}-entry", std::process::id()));
     let _guard = PackDir(out.clone());
     let opts = crate::auto_pack::HfPackOptions {
@@ -306,32 +314,36 @@ fn assert_planner_matches(
 
 /// `1,44` stage 0: embedding and layer 0 (KDA with dense MLP, MXFP8 linears).
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR: the GLM-5.3-Flash NVFP4 checkpoint"]
 fn planner_sizes_the_embedding_and_a_dense_kda_layer_as_packed() {
-    let Some(model) = checkpoint() else { return };
+    let model = checkpoint();
     let (file, _dir) = pack(&model, "1,44", 0, "plan-dense");
     assert_planner_matches(&file, &planned_tensors(&model, 0..1, true, false));
 }
 
 /// `3,1,41` stage 1: layer 3 (sparse MLA with block-128 FP8 projections, MoE).
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR: the GLM-5.3-Flash NVFP4 checkpoint"]
 fn planner_sizes_a_sparse_mla_moe_layer_as_packed() {
-    let Some(model) = checkpoint() else { return };
+    let model = checkpoint();
     let (file, _dir) = pack(&model, "3,1,41", 1, "plan-mla");
     assert_planner_matches(&file, &planned_tensors(&model, 3..4, false, false));
 }
 
 /// `10,1,34` stage 1: layer 10 (KDA with MoE, NVFP4 experts).
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR: the GLM-5.3-Flash NVFP4 checkpoint"]
 fn planner_sizes_a_kda_moe_layer_as_packed() {
-    let Some(model) = checkpoint() else { return };
+    let model = checkpoint();
     let (file, _dir) = pack(&model, "10,1,34", 1, "plan-kda-moe");
     assert_planner_matches(&file, &planned_tensors(&model, 10..11, false, false));
 }
 
 /// `44,1` stage 1: layer 44, final norm and the MXFP8 LM head.
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR: the GLM-5.3-Flash NVFP4 checkpoint"]
 fn planner_sizes_the_final_norm_and_lm_head_as_packed() {
-    let Some(model) = checkpoint() else { return };
+    let model = checkpoint();
     let (file, _dir) = pack(&model, "44,1", 1, "plan-head");
     assert_planner_matches(&file, &planned_tensors(&model, 44..45, false, true));
 }
@@ -339,11 +351,10 @@ fn planner_sizes_the_final_norm_and_lm_head_as_packed() {
 /// Finished packs of a pipeline split (`GLM_PACKS_DIR/stage<N>/rank0.1cw`, read-only: manifests
 /// only): every stage matches the planner for the layers it holds.
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM_PACKS_DIR: the checkpoint and its finished PP5 packs (stage<N>/rank0.1cw)"]
 fn planner_sizes_every_stage_of_finished_packs_as_packed() {
-    let (Some(model), Some(packs)) = (checkpoint(), std::env::var_os("GLM_PACKS_DIR")) else {
-        return;
-    };
-    let packs = PathBuf::from(packs);
+    let model = checkpoint();
+    let packs = test_env::require_path("GLM_PACKS_DIR").unwrap();
     let stages = (0..)
         .take_while(|stage| packs.join(format!("stage{stage}/rank0.1cw")).exists())
         .count();

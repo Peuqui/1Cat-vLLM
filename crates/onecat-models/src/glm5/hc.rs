@@ -12,11 +12,10 @@ use anyhow::{Result, bail};
 use onecat_ops::mhc as ops_mhc;
 use onecat_ops::{
     DeviceMutPtr, DevicePtr, DeviceView, OnecatHcCollapseExpandDesc, OnecatHcMixesDesc,
-    OnecatStream, Session,
+    OnecatStream,
 };
 use onecat_plan::{
     GLM_HC_MIX_COLS as MIX_COLS, GLM_HC_SCALES, GLM_HC_STREAMS, HcScratchSlots, ModelConfig,
-    hc_scratch_bytes,
 };
 use onecat_weights::WeightArena;
 
@@ -60,13 +59,6 @@ pub struct Glm5HcScratch {
 }
 
 impl Glm5HcScratch {
-    /// A scratch with an allocation of its own.
-    pub fn new(sess: &Session, max_tokens: i32) -> Result<Self> {
-        let bytes = hc_scratch_bytes(max_tokens as usize);
-        let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
-        Self::from_slots(&arena, max_tokens, &slots)
-    }
-
     pub fn from_slots(
         arena: &ScratchArena,
         max_tokens: i32,
