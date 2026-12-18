@@ -244,6 +244,13 @@ fn mla_layer_with_mhc_and_moe_matches_the_cpu_reference() -> Result<()> {
             rms(&expected),
             rms(&contribution),
         );
+        // INT8 with one scale per 64 values rounds each value by at most half a step of max / 127; for
+        // a row whose largest value is about three times its rms that is 3 / (127 * sqrt(12)) = 6.8e-3
+        // relative rms. Measured on the V100: 5.9e-3 to 6.6e-3 over the three steps.
+        assert!(
+            projection < 1e-2,
+            "step {step}: cached latent rows differ from the reference by {projection}"
+        );
         assert!(rms(&contribution) > 1e-3, "MoE block output is degenerate");
         assert!(input_err < 2e-3, "step {step}: FFN input error {input_err}");
         assert!(other_experts.is_empty(), "step {step}: routing differs");
