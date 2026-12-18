@@ -162,16 +162,38 @@ constexpr int kTile = 4;
 constexpr int kTilesPerChunk = kChunk / kTile;
 constexpr int kLowerTiles = kTilesPerChunk * (kTilesPerChunk - 1) / 2;
 constexpr int kSliceChannels = 16;
-constexpr int kSliceStride = kSliceChannels + 1;  // odd: the column walks hit different banks
+constexpr int kSliceRowStride = kChunk + 4;  // floats per channel plane; a multiple of 4 for the float4 reads
 constexpr int kSliceQuads = kSliceChannels / 4;
 constexpr int kDiagonalThreads = 32;  // warp 0
 
-struct SliceBuffers {
-  float g[kChunk][kSliceStride];
-  float q[kChunk][kSliceStride];
-  float k[kChunk][kSliceStride];
-  float kh[kChunk][kSliceStride];  // k 2^(gn - G) with gn = G of the last row of the tile of the row
+// The slice is stored channel-major: plane [channel][row]. The intra-chunk tiles read the four consecutive
+// rows 4 t .. 4 t + 3 of one channel, which are one 16-byte vector here (a [row][channel] layout needs four
+// scalar loads whose addresses sit 4 x stride apart and meet in 2- to 4-way bank conflicts). The staging
+// writes and the gate scan walk the rows of a channel, which are consecutive words. In the planes of the
+// channels 8..15 the rows are exchanged in groups of 8 (slice_row): the staging threads hold 8 rows of 4
+// channel quads, and without the exchange the quads 0 and 2 (and 1 and 3), 8 channels = 544 words apart,
+// share their banks.
+struct alignas(16) SliceBuffers {
+  float g[kSliceChannels][kSliceRowStride];
+  float q[kSliceChannels][kSliceRowStride];
+  float k[kSliceChannels][kSliceRowStride];
+  float kh[kSliceChannels][kSliceRowStride];  // k 2^(gn - G) with gn = G of the last row of the tile of the row
+  float gn[kSliceChannels][kTilesPerChunk];   // gn of every column tile: the G of its (clamped) last row
 };
+
+__device__ __forceinline__ int slice_row(int channel, int row) {
+  return row ^ (((channel >> 3) & 1) << 3);
+}
+
+// The four rows 4 t .. 4 t + 3 of a channel plane; `row0` is a multiple of 4, which slice_row keeps.
+__device__ __forceinline__ void load_rows4(const float (*plane)[kSliceRowStride], int channel, int row0,
+                                           float (&out)[4]) {
+  const float4 v = *reinterpret_cast<const float4*>(&plane[channel][slice_row(channel, row0)]);
+  out[0] = v.x;
+  out[1] = v.y;
+  out[2] = v.z;
+  out[3] = v.w;
+}
 
 // The inversion tile alone. Its scratch (32 x kInvStride, the s_tmp of invert_unit_lower_64) lives in the upper
 // right 32 x 32 block of the tile itself: the inversion never reads or writes strictly above the diagonal,
@@ -183,7 +205,7 @@ struct InverseBuffers {
 };
 
 // The slices are dead when the inversion starts, so both share the memory.
-union WyBuffers {
+union alignas(16) WyBuffers {
   SliceBuffers slice;
   InverseBuffers inverse;
 };
@@ -293,9 +315,10 @@ __device__ __forceinline__ void stage_raw(SliceBuffers& sm, const PrepArgs& a, c
     }
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      sm.g[r][c4 + i] = step[i];
-      sm.q[r][c4 + i] = qv[i];
-      sm.k[r][c4 + i] = kv[i];
+      const int c = c4 + i;
+      sm.g[c][slice_row(c, r)] = step[i];
+      sm.q[c][slice_row(c, r)] = qv[i];
+      sm.k[c][slice_row(c, r)] = kv[i];
     }
   }
 }
@@ -311,13 +334,18 @@ __device__ __forceinline__ void stage_tiles(SliceBuffers& sm, const PrepArgs& a,
     float g[4], kt[4], qt[4], kg[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      g[i] = sm.g[r][c4 + i];
-      const float k = sm.k[r][c4 + i], q = sm.q[r][c4 + i];
-      sm.kh[r][c4 + i] = k * exp2f(sm.g[ref][c4 + i] - g[i]);
+      const int c = c4 + i;
+      g[i] = sm.g[c][slice_row(c, r)];
+      const float k = sm.k[c][slice_row(c, r)], q = sm.q[c][slice_row(c, r)];
+      const float gn = sm.g[c][slice_row(c, ref)];
+      sm.kh[c][slice_row(c, r)] = k * exp2f(gn - g[i]);
+      if (r % kTile == 0) {
+        sm.gn[c][r / kTile] = gn;  // read once per channel by the lower tiles instead of a scalar row walk
+      }
       const float decay = exp2f(g[i]);
       kt[i] = k * decay;
       qt[i] = q * decay;
-      kg[i] = k * exp2f(sm.g[len - 1][c4 + i] - g[i]);
+      kg[i] = k * exp2f(sm.g[c][slice_row(c, len - 1)] - g[i]);
     }
     if (r < len) {
       const int64_t col = slice * kSliceChannels + c4;
@@ -338,7 +366,7 @@ __device__ __forceinline__ void stage_tiles(SliceBuffers& sm, const PrepArgs& a,
 __device__ __forceinline__ void scan_gate(SliceBuffers& sm) {
   const int warp = threadIdx.x / kLanes, lane = threadIdx.x % kLanes;
   for (int c = warp; c < kSliceChannels; c += kWyThreads / kLanes) {
-    float lo = sm.g[lane][c], hi = sm.g[lane + kLanes][c];
+    float lo = sm.g[c][slice_row(c, lane)], hi = sm.g[c][slice_row(c, lane + kLanes)];
 #pragma unroll
     for (int offset = 1; offset < kLanes; offset <<= 1) {
       const float from_lo = __shfl_up_sync(0xffffffffu, lo, offset);
@@ -349,8 +377,8 @@ __device__ __forceinline__ void scan_gate(SliceBuffers& sm) {
       }
     }
     hi += __shfl_sync(0xffffffffu, lo, kLanes - 1);
-    sm.g[lane][c] = lo * kRcpLn2;
-    sm.g[lane + kLanes][c] = hi * kRcpLn2;
+    sm.g[c][slice_row(c, lane)] = lo * kRcpLn2;
+    sm.g[c][slice_row(c, lane + kLanes)] = hi * kRcpLn2;
   }
 }
 
@@ -388,7 +416,6 @@ __global__ __launch_bounds__(kWyThreads, 3) void kda_chunk_prep_kernel(const Pre
   }
   const int row0 = ti * kTile;
   const int col0 = tj * kTile;
-  const int gn_row = min(col0 + kTile - 1, len - 1);
 
   float acc_a[kTile][kTile], acc_q[kTile][kTile];
 #pragma unroll
@@ -415,15 +442,12 @@ __global__ __launch_bounds__(kWyThreads, 3) void kda_chunk_prep_kernel(const Pre
     if (diagonal) {
 #pragma unroll 2
       for (int c = c_begin; c < c_end; ++c) {
-        float gi[kTile], qi[kTile], ki[kTile], gj[kTile], kj[kTile];
-#pragma unroll
-        for (int r = 0; r < kTile; ++r) {
-          gi[r] = sm.g[row0 + r][c];
-          qi[r] = sm.q[row0 + r][c];
-          ki[r] = sm.k[row0 + r][c];
-          gj[r] = sm.g[col0 + r][c];
-          kj[r] = sm.k[col0 + r][c];
-        }
+        float gi[kTile], qi[kTile], ki[kTile];
+        load_rows4(sm.g, c, row0, gi);
+        load_rows4(sm.q, c, row0, qi);
+        load_rows4(sm.k, c, row0, ki);
+        const float (&gj)[kTile] = gi;  // a diagonal tile: row tile == column tile
+        const float (&kj)[kTile] = ki;
 #pragma unroll
         for (int r = 0; r < kTile; ++r) {
 #pragma unroll
@@ -437,14 +461,17 @@ __global__ __launch_bounds__(kWyThreads, 3) void kda_chunk_prep_kernel(const Pre
     } else {
 #pragma unroll 2
       for (int c = 0; c < kSliceChannels; ++c) {
-        const float gn = sm.g[gn_row][c];
-        float qt[kTile], kt[kTile], kh[kTile];
+        const float gn = sm.gn[c][tj];
+        float gi[kTile], qi[kTile], ki[kTile], qt[kTile], kt[kTile], kh[kTile];
+        load_rows4(sm.g, c, row0, gi);
+        load_rows4(sm.q, c, row0, qi);
+        load_rows4(sm.k, c, row0, ki);
+        load_rows4(sm.kh, c, col0, kh);
 #pragma unroll
         for (int r = 0; r < kTile; ++r) {
-          const float to_ref = exp2f(sm.g[row0 + r][c] - gn);
-          qt[r] = sm.q[row0 + r][c] * to_ref;
-          kt[r] = sm.k[row0 + r][c] * to_ref;
-          kh[r] = sm.kh[col0 + r][c];
+          const float to_ref = exp2f(gi[r] - gn);
+          qt[r] = qi[r] * to_ref;
+          kt[r] = ki[r] * to_ref;
         }
 #pragma unroll
         for (int r = 0; r < kTile; ++r) {
