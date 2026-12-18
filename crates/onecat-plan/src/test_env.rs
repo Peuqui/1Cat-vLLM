@@ -32,11 +32,45 @@ pub fn require_path(variable: &str) -> Result<PathBuf> {
 
 /// The device of a single-card test: `GLM5_TEST_GPU`, device 0 when it is unset.
 pub fn gpu_device() -> Result<i32> {
-    match std::env::var(GPU_VARIABLE) {
+    device_from(std::env::var(GPU_VARIABLE))
+}
+
+fn device_from(value: Result<String, std::env::VarError>) -> Result<i32> {
+    match value {
         Ok(value) => value
             .parse()
             .with_context(|| format!("{GPU_VARIABLE}={value:?} is not a device index")),
         Err(std::env::VarError::NotPresent) => Ok(0),
         Err(err) => Err(err).context(GPU_VARIABLE),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env::VarError;
+
+    use super::*;
+
+    const UNSET: &str = "ONECAT_TEST_ENV_NEVER_SET_PROBE";
+
+    /// A missing variable is an error that names it, for the string and the path form.
+    #[test]
+    fn a_missing_variable_fails_and_names_itself() {
+        for err in [
+            require(UNSET).unwrap_err(),
+            require_path(UNSET).unwrap_err(),
+        ] {
+            assert!(err.to_string().contains(UNSET), "{err}");
+        }
+    }
+
+    /// An unset device variable is device 0 (never "skip"), a set one is parsed, garbage fails.
+    #[test]
+    fn the_gpu_variable_means_the_device() -> Result<()> {
+        assert_eq!(device_from(Err(VarError::NotPresent))?, 0);
+        assert_eq!(device_from(Ok("2".into()))?, 2);
+        let err = device_from(Ok("two".into())).unwrap_err();
+        assert!(err.to_string().contains(GPU_VARIABLE), "{err}");
+        Ok(())
     }
 }
