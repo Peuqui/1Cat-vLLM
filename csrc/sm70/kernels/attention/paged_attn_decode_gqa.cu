@@ -3,6 +3,7 @@
 // (head_dim = 64, 128; FP16 / INT8 / FP8 KV). Zero getenv, lmem == 0.
 
 #include "paged_attn_common.cuh"
+#include "paged_attn_decode_gqa_sm75.h"
 
 namespace {
 
@@ -513,7 +514,8 @@ template <int kHeadDim, OnecatKvCodec kCodec>
 OnecatStatus launch_paged_gqa_decode_impl(const OnecatPagedAttnDesc* desc,
                                           const __half* gate,
                                           bool& gate_applied,
-                                          cudaStream_t cu_stream) {
+                                          cudaStream_t cu_stream,
+                                          onecat::sm70::KernelArch arch) {
   const int32_t gqa_ratio = desc->num_q_heads / desc->num_kv_heads;
   const int32_t max_group_queries = desc->max_q_len * gqa_ratio;
 
@@ -522,7 +524,11 @@ OnecatStatus launch_paged_gqa_decode_impl(const OnecatPagedAttnDesc* desc,
   if constexpr (kHeadDim >= 128) {
     static std::atomic<uint32_t> carveout_dev_mask{0u};
     int cur_dev = 0;
-    cudaGetDevice(&cur_dev);
+    const cudaError_t dev_err = cudaGetDevice(&cur_dev);
+    if (dev_err != cudaSuccess) {
+      return onecat::detail::check_cuda(
+          dev_err, "onecat_paged_attention(gqa_decode, cudaGetDevice)");
+    }
     const uint32_t dev_bit = 1u << (cur_dev & 31);
     if ((carveout_dev_mask.load(std::memory_order_relaxed) & dev_bit) == 0u) {
       cudaFuncSetAttribute(flash_v100_paged_gqa_decode_kernel<kHeadDim, kCodec>,
@@ -583,16 +589,34 @@ OnecatStatus launch_paged_gqa_decode_impl(const OnecatPagedAttnDesc* desc,
       static_cast<unsigned int>(desc->num_seqs * desc->num_kv_heads),
       static_cast<unsigned int>(num_q_tiles),
       static_cast<unsigned int>(num_splits));
-  flash_v100_paged_gqa_decode_kernel<kHeadDim, kCodec>
-      <<<grid, 128, 0, cu_stream>>>(
-          static_cast<const __half*>(desc->q), desc->k_cache, desc->v_cache,
-          static_cast<const float*>(desc->k_scales),
-          static_cast<const float*>(desc->v_scales), desc->block_table,
-          desc->seq_lens, desc->query_start_loc,
-          static_cast<__half*>(desc->output), partial_o, partial_lse,
-          desc->max_blocks_per_seq, desc->num_q_heads, desc->num_kv_heads,
-          desc->block_size, desc->sliding_window, desc->softmax_scale,
-          desc->is_causal, num_splits);
+  if (arch == onecat::sm70::KernelArch::kSm75) {
+    const onecat::sm75::PagedGqaDecodeArgs args{
+        static_cast<const __half*>(desc->q), desc->k_cache, desc->v_cache,
+        static_cast<const float*>(desc->k_scales),
+        static_cast<const float*>(desc->v_scales), desc->block_table,
+        desc->seq_lens, desc->query_start_loc,
+        static_cast<__half*>(desc->output), partial_o, partial_lse,
+        desc->max_blocks_per_seq, desc->num_q_heads, desc->num_kv_heads,
+        desc->block_size, desc->sliding_window, desc->softmax_scale,
+        desc->is_causal, num_splits};
+    const OnecatStatus st75 =
+        onecat::sm75::launch_paged_gqa_decode(kHeadDim, kCodec, grid, args,
+                                              cu_stream);
+    if (st75 != ONECAT_OK) {
+      return st75;
+    }
+  } else {
+    flash_v100_paged_gqa_decode_kernel<kHeadDim, kCodec>
+        <<<grid, 128, 0, cu_stream>>>(
+            static_cast<const __half*>(desc->q), desc->k_cache, desc->v_cache,
+            static_cast<const float*>(desc->k_scales),
+            static_cast<const float*>(desc->v_scales), desc->block_table,
+            desc->seq_lens, desc->query_start_loc,
+            static_cast<__half*>(desc->output), partial_o, partial_lse,
+            desc->max_blocks_per_seq, desc->num_q_heads, desc->num_kv_heads,
+            desc->block_size, desc->sliding_window, desc->softmax_scale,
+            desc->is_causal, num_splits);
+  }
 
   OnecatStatus st = onecat::detail::check_cuda(
       cudaGetLastError(), "onecat_paged_attention(gqa_decode)");
@@ -614,14 +638,15 @@ template <OnecatKvCodec kCodec>
 OnecatStatus launch_paged_gqa_decode_codec(const OnecatPagedAttnDesc* desc,
                                            const __half* gate,
                                            bool& gate_applied,
-                                           cudaStream_t cu_stream) {
+                                           cudaStream_t cu_stream,
+                                           onecat::sm70::KernelArch arch) {
   switch (desc->head_dim) {
     case 64:
       return launch_paged_gqa_decode_impl<64, kCodec>(desc, gate, gate_applied,
-                                                      cu_stream);
+                                                      cu_stream, arch);
     case 128:
       return launch_paged_gqa_decode_impl<128, kCodec>(desc, gate, gate_applied,
-                                                       cu_stream);
+                                                       cu_stream, arch);
     default:
       onecat::detail::set_last_error(
           "onecat_paged_attention(gqa_decode): unsupported head_dim");
@@ -633,24 +658,38 @@ OnecatStatus launch_paged_gqa_decode_codec(const OnecatPagedAttnDesc* desc,
 
 namespace onecat::paged_attn_detail {
 
-OnecatStatus launch_paged_gqa_decode(const OnecatPagedAttnDesc* desc,
-                                     const __half* gate, bool& gate_applied,
-                                     cudaStream_t cu_stream) {
+OnecatStatus launch_paged_gqa_decode_arch(const OnecatPagedAttnDesc* desc,
+                                          const __half* gate,
+                                          bool& gate_applied,
+                                          cudaStream_t cu_stream,
+                                          onecat::sm70::KernelArch arch) {
   switch (desc->kv_codec) {
     case ONECAT_KV_FP16:
       return launch_paged_gqa_decode_codec<ONECAT_KV_FP16>(
-          desc, gate, gate_applied, cu_stream);
+          desc, gate, gate_applied, cu_stream, arch);
     case ONECAT_KV_INT8_PER_TOKEN_HEAD:
       return launch_paged_gqa_decode_codec<ONECAT_KV_INT8_PER_TOKEN_HEAD>(
-          desc, gate, gate_applied, cu_stream);
+          desc, gate, gate_applied, cu_stream, arch);
     case ONECAT_KV_FP8_E4M3:
       return launch_paged_gqa_decode_codec<ONECAT_KV_FP8_E4M3>(
-          desc, gate, gate_applied, cu_stream);
+          desc, gate, gate_applied, cu_stream, arch);
     default:
       onecat::detail::set_last_error(
           "onecat_paged_attention: unsupported kv_codec");
       return ONECAT_ERR_UNSUPPORTED;
   }
+}
+
+OnecatStatus launch_paged_gqa_decode(const OnecatPagedAttnDesc* desc,
+                                     const __half* gate, bool& gate_applied,
+                                     cudaStream_t cu_stream) {
+  onecat::sm70::KernelArch arch = onecat::sm70::KernelArch::kSm70;
+  const cudaError_t arch_err = onecat::sm70::current_kernel_arch(&arch);
+  if (arch_err != cudaSuccess) {
+    return onecat::detail::check_cuda(arch_err,
+                                      "onecat_paged_attention(gqa_decode, cudaGetDevice)");
+  }
+  return launch_paged_gqa_decode_arch(desc, gate, gate_applied, cu_stream, arch);
 }
 
 }  // namespace onecat::paged_attn_detail

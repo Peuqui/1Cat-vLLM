@@ -16,7 +16,7 @@ use crate::blocks::{HybridGdnPool, Nvfp4ExpertsPrepack};
 
 /// Runs `bind` (a `resolve` of layers) with the expert prepack of `sess`'s card and waits for it.
 /// The arena it binds is rewritten in place: read CPU references from a second, unbound arena.
-pub(super) fn bind_prepacked<T>(
+pub(crate) fn bind_prepacked<T>(
     sess: &Session,
     cfg: &ModelConfig,
     bind: impl FnOnce(&mut Nvfp4ExpertsPrepack, OnecatStream) -> Result<T>,
@@ -37,7 +37,7 @@ pub(super) fn bind_prepacked<T>(
     Ok(bound)
 }
 
-pub(super) fn f16_to_f32(bits: u16) -> f32 {
+pub(crate) fn f16_to_f32(bits: u16) -> f32 {
     let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
     let exp = i32::from((bits >> 10) & 0x1f);
     let man = f32::from(bits & 0x3ff);
@@ -48,7 +48,7 @@ pub(super) fn f16_to_f32(bits: u16) -> f32 {
     }
 }
 
-pub(super) fn e4m3_to_f32(byte: u8) -> f32 {
+pub(crate) fn e4m3_to_f32(byte: u8) -> f32 {
     let sign = if byte & 0x80 != 0 { -1.0 } else { 1.0 };
     let exp = i32::from((byte >> 3) & 0xf);
     let man = f32::from(byte & 7);
@@ -59,11 +59,11 @@ pub(super) fn e4m3_to_f32(byte: u8) -> f32 {
     }
 }
 
-pub(super) fn silu(x: f32) -> f32 {
+pub(crate) fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
-pub(super) fn u16s(bytes: &[u8]) -> Vec<u16> {
+pub(crate) fn u16s(bytes: &[u8]) -> Vec<u16> {
     bytes
         .as_chunks::<2>()
         .0
@@ -85,7 +85,7 @@ pub(super) fn e8m0_to_f32s(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-pub(super) fn f32s(bytes: &[u8]) -> Vec<f32> {
+pub(crate) fn f32s(bytes: &[u8]) -> Vec<f32> {
     bytes
         .as_chunks::<4>()
         .0
@@ -95,18 +95,18 @@ pub(super) fn f32s(bytes: &[u8]) -> Vec<f32> {
 }
 
 /// FP16 tensor bytes as f32 values.
-pub(super) fn f16s(bytes: &[u8]) -> Vec<f32> {
+pub(crate) fn f16s(bytes: &[u8]) -> Vec<f32> {
     u16s(bytes).into_iter().map(f16_to_f32).collect()
 }
 
 /// Reads tensors of a loaded arena back to the host.
-pub(super) struct Gpu<'a> {
-    pub(super) sess: &'a Session,
-    pub(super) arena: &'a WeightArena,
+pub(crate) struct Gpu<'a> {
+    pub(crate) sess: &'a Session,
+    pub(crate) arena: &'a WeightArena,
 }
 
 impl Gpu<'_> {
-    pub(super) fn copy_out(&self, src: DevicePtr, len: usize) -> Result<Vec<u8>> {
+    pub(crate) fn copy_out(&self, src: DevicePtr, len: usize) -> Result<Vec<u8>> {
         let mut out = vec![0u8; len];
         ops_mem::memcpy_d2h_slice_async(&mut out, src, self.sess.compute_stream())?;
         ops_mem::stream_sync(self.sess.compute_stream())?;
@@ -114,12 +114,12 @@ impl Gpu<'_> {
     }
 
     /// `len` bytes of arena tensor `name`, starting at `offset`.
-    pub(super) fn tensor(&self, name: &str, offset: usize, len: usize) -> Result<Vec<u8>> {
+    pub(crate) fn tensor(&self, name: &str, offset: usize, len: usize) -> Result<Vec<u8>> {
         let (_, ptr) = self.arena.get(name)?;
         self.copy_out(DevicePtr::from_raw(ptr).byte_add(offset), len)
     }
 
-    pub(super) fn whole(&self, name: &str) -> Result<Vec<u8>> {
+    pub(crate) fn whole(&self, name: &str) -> Result<Vec<u8>> {
         let (meta, _) = self.arena.get(name)?;
         self.tensor(name, 0, meta.nbytes as usize)
     }
@@ -127,17 +127,17 @@ impl Gpu<'_> {
 
 /// FP8 linear `[n, k]` with block-128 (FP32) or MXFP8 (`[n, k/32]`, E8M0 bytes) scales, dequantised
 /// row by row. The block shape follows from the scale shape, like the loader derives it.
-pub(super) struct Fp8Linear {
+pub(crate) struct Fp8Linear {
     codes: Vec<u8>,
     scales: Vec<f32>,
-    pub(super) n: usize,
-    pub(super) k: usize,
+    pub(crate) n: usize,
+    pub(crate) k: usize,
     block_n: usize,
     block_k: usize,
 }
 
 impl Fp8Linear {
-    pub(super) fn load(gpu: &Gpu, prefix: &str) -> Result<Self> {
+    pub(crate) fn load(gpu: &Gpu, prefix: &str) -> Result<Self> {
         let (meta, _) = gpu.arena.get(&format!("{prefix}.weight"))?;
         let (scale_meta, _) = gpu.arena.get(&format!("{prefix}.weight_scale_inv"))?;
         let (n, k) = (meta.shape[0] as usize, meta.shape[1] as usize);
@@ -156,7 +156,7 @@ impl Fp8Linear {
         })
     }
 
-    pub(super) fn apply(&self, x: &[f32]) -> Vec<f32> {
+    pub(crate) fn apply(&self, x: &[f32]) -> Vec<f32> {
         let blocks_k = self.k / self.block_k;
         (0..self.n)
             .into_par_iter()
@@ -175,7 +175,7 @@ impl Fp8Linear {
 }
 
 /// Deterministic FP16 activations of magnitude ~0.1 to 2, like normalised hidden states.
-pub(super) fn activations(tokens: usize, hidden: usize) -> Vec<u16> {
+pub(crate) fn activations(tokens: usize, hidden: usize) -> Vec<u16> {
     let mut state = 0x2545_f491_4f6c_dd1du64;
     (0..tokens * hidden)
         .map(|_| {
@@ -190,7 +190,7 @@ pub(super) fn activations(tokens: usize, hidden: usize) -> Vec<u16> {
 }
 
 /// Packs `layer_split` stage `stage` of `checkpoint` into `pack_dir` unless a pack is already there.
-pub(super) fn ensure_pack(
+pub(crate) fn ensure_pack(
     checkpoint: &Path,
     pack_dir: &Path,
     layer_split: &str,
@@ -211,7 +211,7 @@ pub(super) fn ensure_pack(
 
 /// The pool of one KDA layer with `usable_slots` sequence slots and the state viewing it; the pool
 /// must outlive the state.
-pub(super) fn kda_state(
+pub(crate) fn kda_state(
     sess: &Session,
     spec: &Glm5KdaSpec,
     usable_slots: usize,
@@ -222,18 +222,18 @@ pub(super) fn kda_state(
     Ok((pool, state))
 }
 
-pub(super) fn upload<T: Copy>(sess: &Session, host: &[T]) -> Result<DeviceBuffer> {
+pub(crate) fn upload<T: Copy>(sess: &Session, host: &[T]) -> Result<DeviceBuffer> {
     let buf = sess.alloc_buffer(std::mem::size_of_val(host))?;
     ops_mem::memcpy_h2d_slice_async(DeviceMutPtr::from_buf(&buf), host, sess.compute_stream())?;
     Ok(buf)
 }
 
 /// `silu(min(gate, limit)) * clamp(up, -limit, limit)`, the SwiGLU of the checkpoint.
-pub(super) fn swiglu(gate: f32, up: f32, limit: f32) -> f32 {
+pub(crate) fn swiglu(gate: f32, up: f32, limit: f32) -> f32 {
     silu(gate.min(limit)) * up.clamp(-limit, limit)
 }
 
-pub(super) fn mid_activation(gate_up: &[f32], limit: f32) -> Vec<f32> {
+pub(crate) fn mid_activation(gate_up: &[f32], limit: f32) -> Vec<f32> {
     let inter = gate_up.len() / 2;
     (0..inter)
         .map(|i| swiglu(gate_up[i], gate_up[inter + i], limit))
@@ -241,10 +241,10 @@ pub(super) fn mid_activation(gate_up: &[f32], limit: f32) -> Vec<f32> {
 }
 
 /// Deterministic pseudo-random numbers for test inputs.
-pub(super) struct Lcg(pub(super) u64);
+pub(crate) struct Lcg(pub(crate) u64);
 
 impl Lcg {
-    pub(super) fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 = self
             .0
             .wrapping_mul(6364136223846793005)
@@ -253,27 +253,27 @@ impl Lcg {
     }
 
     /// Uniform in `[-0.5, 0.5)`.
-    pub(super) fn unit(&mut self) -> f32 {
+    pub(crate) fn unit(&mut self) -> f32 {
         (self.next() % 1_000_000) as f32 / 1_000_000.0 - 0.5
     }
 }
 
-pub(super) fn random_f16(rng: &mut Lcg, count: usize) -> Vec<u16> {
+pub(crate) fn random_f16(rng: &mut Lcg, count: usize) -> Vec<u16> {
     (0..count).map(|_| f32_to_f16(rng.unit())).collect()
 }
 
-pub(super) fn halves(bits: &[u16]) -> Vec<f32> {
+pub(crate) fn halves(bits: &[u16]) -> Vec<f32> {
     bits.iter().map(|&b| f16_to_f32(b)).collect()
 }
 
-pub(super) fn rel_rms(got: &[f32], want: &[f32]) -> f32 {
+pub(crate) fn rel_rms(got: &[f32], want: &[f32]) -> f32 {
     let err: f32 = got.iter().zip(want).map(|(a, b)| (a - b) * (a - b)).sum();
     let norm: f32 = want.iter().map(|b| b * b).sum();
     (err / norm).sqrt()
 }
 
 /// Reads `len` elements of a device buffer back to the host.
-pub(super) fn download<T: Copy + Default>(
+pub(crate) fn download<T: Copy + Default>(
     sess: &Session,
     buf: impl Into<DevicePtr>,
     len: usize,

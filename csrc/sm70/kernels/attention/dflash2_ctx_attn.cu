@@ -3,7 +3,11 @@
 // Fused 5-Layer Context K-Norm + NeoX RoPE + KV Cache Write.
 // Zero getenv, regs <= 128, LOCAL == 0 on SM70.
 
-#include "qsa_common.cuh"
+#include "dflash2_ctx_attn_common.cuh"
+#include "dflash2_ctx_attn_sm75.h"
+#include "../common/device_caps.hpp"
+
+#include <atomic>
 
 namespace {
 
@@ -15,173 +19,7 @@ namespace {
 //       - Single-launch in-CTA L2 merge, regs <= 128, LOCAL == 0!
 // ============================================================================
 
-constexpr int kDfGqaDim = 128;
-constexpr int kDfGqaTileK = 16;
-constexpr int kDfGqaSmemLd = 136;
-constexpr int kDfGqaMaxGroups = 1024;
-constexpr int kDfGqaMaxSplits = 80;
-
-__device__ unsigned g_dflash2_gqa_done[kDfGqaMaxGroups];
-__device__ unsigned g_dflash2_gqa_h1_done[kDfGqaMaxGroups];
-
-__device__ __forceinline__ void df_bar_sync_wp64(int wp) {
-  switch (wp) {
-    case 0:
-      asm volatile("bar.sync 1, 64;" ::: "memory");
-      break;
-    case 1:
-      asm volatile("bar.sync 2, 64;" ::: "memory");
-      break;
-    case 2:
-      asm volatile("bar.sync 3, 64;" ::: "memory");
-      break;
-    default:
-      asm volatile("bar.sync 4, 64;" ::: "memory");
-      break;
-  }
-}
-
-__device__ __forceinline__ void df_stcg_u2(uint2* p, uint2 v) {
-  asm volatile("st.global.cg.v2.u32 [%0], {%1,%2};"
-               :
-               : "l"(p), "r"(v.x), "r"(v.y)
-               : "memory");
-}
-
-__device__ __forceinline__ uint2 df_ldcg_u2(const uint2* p) {
-  uint2 v;
-  asm volatile("ld.global.cg.v2.u32 {%0,%1}, [%2];"
-               : "=r"(v.x), "=r"(v.y)
-               : "l"(p));
-  return v;
-}
-
-__device__ __forceinline__ unsigned df_atomic_add_acq_rel_gpu(unsigned* addr,
-                                                              unsigned val) {
-  unsigned prev;
-  asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;"
-               : "=r"(prev)
-               : "l"(addr), "r"(val)
-               : "memory");
-  return prev;
-}
-
-struct DfPagedGqaM8Args {
-  const __half* q;
-  const __half* kc;
-  const __half* vc;
-  const int32_t* block_table;
-  const int32_t* seq_lens;
-  __half* out;
-  __half* ws_o;
-  float2* ws_ml;
-  int64_t sq_tok, sq_head, so_tok, so_head;
-  int64_t sk_block, sk_tok, sk_head, sv_block, sv_tok, sv_head;
-  int32_t bt_stride, bt_cols;
-  int32_t page_size, page_shift, page_mask;
-  int32_t Hq, G, S;
-  int32_t window_left;
-  bool is_causal;
-  float scale;
-};
-
-__device__ __forceinline__ void df_merge_splits_row(const DfPagedGqaM8Args& a,
-                                                    int32_t req, int32_t qh,
-                                                    int32_t group_idx,
-                                                    int32_t row,
-                                                    int32_t active_splits,
-                                                    int32_t lane) {
-  constexpr int32_t D = kDfGqaDim;
-  const int32_t c4 = lane << 2;
-  const float2* bml =
-      a.ws_ml + (static_cast<int64_t>(group_idx) * 8 + row) * a.S;
-  const __half* base_ho =
-      a.ws_o + (static_cast<int64_t>(group_idx) * 8 + row) * a.S * D + c4;
-
-  const float2 ml0 = (lane < active_splits) ? qd_ldcg_f2(bml + lane)
-                                            : make_float2(-1.0e30f, 0.0f);
-  float2 ml1 = make_float2(-1.0e30f, 0.0f);
-  float2 ml2 = make_float2(-1.0e30f, 0.0f);
-  if (active_splits > 32) {
-    if (32 + lane < active_splits) ml1 = qd_ldcg_f2(bml + 32 + lane);
-    if (64 + lane < active_splits) ml2 = qd_ldcg_f2(bml + 64 + lane);
-  }
-
-  float M = (ml0.y > 0.0f) ? ml0.x : -1.0e30f;
-  if (active_splits > 32) {
-    if (ml1.y > 0.0f) M = fmaxf(M, ml1.x);
-    if (ml2.y > 0.0f) M = fmaxf(M, ml2.x);
-  }
-#pragma unroll
-  for (int32_t mo = 16; mo > 0; mo >>= 1) {
-    M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, mo));
-  }
-
-  float w0 = (ml0.y > 0.0f) ? (qsa_fast_exp2(ml0.x - M) * ml0.y) : 0.0f;
-  float w1 = 0.0f, w2 = 0.0f;
-  if (active_splits > 32) {
-    if (ml1.y > 0.0f) w1 = qsa_fast_exp2(ml1.x - M) * ml1.y;
-    if (ml2.y > 0.0f) w2 = qsa_fast_exp2(ml2.x - M) * ml2.y;
-  }
-  float den = w0 + w1 + w2;
-#pragma unroll
-  for (int32_t mo = 16; mo > 0; mo >>= 1) {
-    den += __shfl_xor_sync(0xffffffffu, den, mo);
-  }
-  const float inv_den = (den > 0.0f) ? (1.0f / fmaxf(den, 1.0e-24f)) : 0.0f;
-  w0 *= inv_den;
-  w1 *= inv_den;
-  w2 *= inv_den;
-
-  float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-  auto accum_u2 = [&](uint2 u, float w) {
-    const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&u.x));
-    const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&u.y));
-    acc.x = fmaf(w, f0.x, acc.x);
-    acc.y = fmaf(w, f0.y, acc.y);
-    acc.z = fmaf(w, f1.x, acc.z);
-    acc.w = fmaf(w, f1.y, acc.w);
-  };
-  auto accum_chunk32 = [&](int32_t s_base, int32_t chunk_len, float my_w) {
-    int32_t s = 0;
-    for (; s + 3 < chunk_len; s += 4) {
-      const int32_t sb = s_base + s;
-      const uint2 u0 =
-          df_ldcg_u2(reinterpret_cast<const uint2*>(base_ho + (sb + 0) * D));
-      const uint2 u1 =
-          df_ldcg_u2(reinterpret_cast<const uint2*>(base_ho + (sb + 1) * D));
-      const uint2 u2 =
-          df_ldcg_u2(reinterpret_cast<const uint2*>(base_ho + (sb + 2) * D));
-      const uint2 u3 =
-          df_ldcg_u2(reinterpret_cast<const uint2*>(base_ho + (sb + 3) * D));
-      accum_u2(u0, __shfl_sync(0xffffffffu, my_w, s + 0));
-      accum_u2(u1, __shfl_sync(0xffffffffu, my_w, s + 1));
-      accum_u2(u2, __shfl_sync(0xffffffffu, my_w, s + 2));
-      accum_u2(u3, __shfl_sync(0xffffffffu, my_w, s + 3));
-    }
-    for (; s < chunk_len; ++s) {
-      const uint2 u0 =
-          df_ldcg_u2(reinterpret_cast<const uint2*>(base_ho + (s_base + s) * D));
-      accum_u2(u0, __shfl_sync(0xffffffffu, my_w, s));
-    }
-  };
-
-  accum_chunk32(0, min(active_splits, 32), w0);
-  if (active_splits > 32) {
-    accum_chunk32(32, min(active_splits - 32, 32), w1);
-    if (active_splits > 64) {
-      accum_chunk32(64, active_splits - 64, w2);
-    }
-  }
-
-  const half2 h01 = __floats2half2_rn(acc.x, acc.y);
-  const half2 h23 = __floats2half2_rn(acc.z, acc.w);
-  uint2 u;
-  u.x = *reinterpret_cast<const uint32_t*>(&h01);
-  u.y = *reinterpret_cast<const uint32_t*>(&h23);
-  *reinterpret_cast<uint2*>(a.out + static_cast<int64_t>(req * 8 + row) * a.so_tok +
-                            static_cast<int64_t>(qh) * a.so_head + c4) = u;
-}
+using namespace onecat::dflash2_detail;
 
 // 1-Q-head-per-CTA 4-warp (128-thread, 20.6 KiB SMEM -> 4 CTAs/SM!) kernel for
 // C=1..2 DFlash2 paged GQA: each warp independently processes its own 16-key
@@ -258,9 +96,6 @@ __global__ __launch_bounds__(128, 4) void dflash2_paged_gqa_m8_h1_kt16_w4_kernel
   const __half* kc_h = a.kc + static_cast<int64_t>(kvh) * a.sk_head;
   const __half* vc_h = a.vc + static_cast<int64_t>(kvh) * a.sv_head;
 
-  const int32_t ld_r0 = lane >> 4;        // 0..1
-  const int32_t ld_c8 = (lane & 15) << 3;  // 0..120
-
   const int32_t quad = (lane >> 2) & 3;
   const int32_t in_quad = (lane & 3) | ((lane & 16) >> 2);
   const int32_t r_even = ((lane & 16) >> 2) + (lane & 1);
@@ -271,49 +106,6 @@ __global__ __launch_bounds__(128, 4) void dflash2_paged_gqa_m8_h1_kt16_w4_kernel
   const int32_t v_col_sub = quad * 8 + ((lane & 16) >> 2);
   const float scale_log2e = a.scale * 1.4426950408889634074f;
   const int32_t c_base = (quad & 1) * 8 + (lane & 2);
-
-  auto load_kv_tile_warp = [&](const __half* cache_h, int64_t s_blk,
-                               int64_t s_tok, int32_t kb, int32_t k_tile_end,
-                               int32_t page_fast, int32_t off_fast) {
-    if (fast_p16plus) {
-      const __half* base =
-          (page_fast >= 0)
-              ? (cache_h + static_cast<int64_t>(page_fast) * s_blk +
-                 static_cast<int64_t>(off_fast + ld_r0) * s_tok + ld_c8)
-              : nullptr;
-#pragma unroll
-      for (int32_t i = 0; i < 8; ++i) {
-        uint4 v = make_uint4(0u, 0u, 0u, 0u);
-        if (base != nullptr && kb + i * 2 + ld_r0 < k_tile_end) {
-          v = __ldg(reinterpret_cast<const uint4*>(base + (i * 2) * s_tok));
-        }
-        *reinterpret_cast<uint4*>(&smem.loop.kvs[warp][i * 2 + ld_r0][ld_c8]) =
-            v;
-      }
-    } else {
-#pragma unroll
-      for (int32_t i = 0; i < 8; ++i) {
-        uint4 v = make_uint4(0u, 0u, 0u, 0u);
-        const int32_t key = kb + i * 2 + ld_r0;
-        if (key < k_tile_end) {
-          const int32_t blk =
-              (a.page_shift >= 0) ? (key >> a.page_shift) : (key / a.page_size);
-          const int32_t off = (a.page_shift >= 0) ? (key & a.page_mask)
-                                                  : (key - blk * a.page_size);
-          if (blk >= 0 && blk < a.bt_cols) {
-            const int32_t p = __ldg(bt + blk);
-            if (p >= 0) {
-              v = __ldg(reinterpret_cast<const uint4*>(
-                  cache_h + static_cast<int64_t>(p) * s_blk + off * s_tok +
-                  ld_c8));
-            }
-          }
-        }
-        *reinterpret_cast<uint4*>(&smem.loop.kvs[warp][i * 2 + ld_r0][ld_c8]) =
-            v;
-      }
-    }
-  };
 
   float m_e = -1.0e30f, l_e = 0.0f, m_o = -1.0e30f, l_o = 0.0f;
   float o_acc[4][8] = {};
@@ -334,8 +126,8 @@ __global__ __launch_bounds__(128, 4) void dflash2_paged_gqa_m8_h1_kt16_w4_kernel
       }
     }
 
-    load_kv_tile_warp(kc_h, a.sk_block, a.sk_tok, kb, k_tile_end, page_fast,
-                      off_fast);
+    df_load_kv_tile<2>(a, bt, kc_h, a.sk_block, a.sk_tok, kb, k_tile_end,
+                       page_fast, off_fast, lane, smem.loop.kvs[warp]);
     __syncwarp();
 
     uint32_t ok_mask = 0u;
@@ -444,8 +236,8 @@ __global__ __launch_bounds__(128, 4) void dflash2_paged_gqa_m8_h1_kt16_w4_kernel
     first_tile = false;
 
     __syncwarp();
-    load_kv_tile_warp(vc_h, a.sv_block, a.sv_tok, kb, k_tile_end, page_fast,
-                      off_fast);
+    df_load_kv_tile<2>(a, bt, vc_h, a.sv_block, a.sv_tok, kb, k_tile_end,
+                       page_fast, off_fast, lane, smem.loop.kvs[warp]);
     __syncwarp();
 
 #pragma unroll 1
@@ -554,13 +346,13 @@ __global__ __launch_bounds__(128, 4) void dflash2_paged_gqa_m8_h1_kt16_w4_kernel
 
   if (tid == 0) {
     const unsigned prev =
-        df_atomic_add_acq_rel_gpu(&g_dflash2_gqa_h1_done[group_idx], 1u);
+        df_atomic_add_acq_rel_gpu(&a.done[group_idx], 1u);
     const bool last = (prev == static_cast<unsigned>(active_splits - 1));
     s_is_last = last;
     if (last) {
       asm volatile("st.global.cg.u32 [%0], 0;"
                    :
-                   : "l"(&g_dflash2_gqa_h1_done[group_idx])
+                   : "l"(&a.done[group_idx])
                    : "memory");
     }
   }
@@ -660,8 +452,6 @@ __global__ __launch_bounds__(256, 2) void dflash2_paged_gqa_m8_g4_kt16_w8_kernel
   const int32_t h_pair = warp & 1;
   const int32_t qh_lo = h_pair << 1;
   const int32_t pair_tid = tid & 63;
-  const int32_t ld_r0 = pair_tid >> 4;
-  const int32_t ld_c8 = (pair_tid & 15) << 3;
 
   const int32_t quad = (lane >> 2) & 3;
   const int32_t in_quad = (lane & 3) | ((lane & 16) >> 2);
@@ -674,47 +464,6 @@ __global__ __launch_bounds__(256, 2) void dflash2_paged_gqa_m8_g4_kt16_w8_kernel
   const float scale_log2e = a.scale * 1.4426950408889634074f;
 
   const int32_t c_base = (quad & 1) * 8 + (lane & 2);
-
-  auto load_kv_tile_to_smem = [&](const __half* cache_h, int64_t s_blk,
-                                  int64_t s_tok, int32_t kb, int32_t k_tile_end,
-                                  int32_t page_fast, int32_t off_fast) {
-    if (fast_p16plus) {
-      const __half* base =
-          (page_fast >= 0)
-              ? (cache_h + static_cast<int64_t>(page_fast) * s_blk +
-                 static_cast<int64_t>(off_fast + ld_r0) * s_tok + ld_c8)
-              : nullptr;
-#pragma unroll
-      for (int32_t i = 0; i < 4; ++i) {
-        uint4 v = make_uint4(0u, 0u, 0u, 0u);
-        if (base != nullptr && kb + i * 4 + ld_r0 < k_tile_end) {
-          v = __ldg(reinterpret_cast<const uint4*>(base + (i * 4) * s_tok));
-        }
-        *reinterpret_cast<uint4*>(&smem.loop.kvs[wp][i * 4 + ld_r0][ld_c8]) = v;
-      }
-    } else {
-#pragma unroll
-      for (int32_t i = 0; i < 4; ++i) {
-        uint4 v = make_uint4(0u, 0u, 0u, 0u);
-        const int32_t key = kb + i * 4 + ld_r0;
-        if (key < k_tile_end) {
-          const int32_t blk =
-              (a.page_shift >= 0) ? (key >> a.page_shift) : (key / a.page_size);
-          const int32_t off = (a.page_shift >= 0) ? (key & a.page_mask)
-                                                  : (key - blk * a.page_size);
-          if (blk >= 0 && blk < a.bt_cols) {
-            const int32_t p = __ldg(bt + blk);
-            if (p >= 0) {
-              v = __ldg(reinterpret_cast<const uint4*>(
-                  cache_h + static_cast<int64_t>(p) * s_blk + off * s_tok +
-                  ld_c8));
-            }
-          }
-        }
-        *reinterpret_cast<uint4*>(&smem.loop.kvs[wp][i * 4 + ld_r0][ld_c8]) = v;
-      }
-    }
-  };
 
   float m_e0 = -1.0e30f, l_e0 = 0.0f, m_o0 = -1.0e30f, l_o0 = 0.0f;
   float m_e1 = -1.0e30f, l_e1 = 0.0f, m_o1 = -1.0e30f, l_o1 = 0.0f;
@@ -736,8 +485,8 @@ __global__ __launch_bounds__(256, 2) void dflash2_paged_gqa_m8_g4_kt16_w8_kernel
       }
     }
 
-    load_kv_tile_to_smem(kc_h, a.sk_block, a.sk_tok, kb, k_tile_end, page_fast,
-                         off_fast);
+    df_load_kv_tile<4>(a, bt, kc_h, a.sk_block, a.sk_tok, kb, k_tile_end,
+                       page_fast, off_fast, pair_tid, smem.loop.kvs[wp]);
     df_bar_sync_wp64(wp);
 
     uint32_t ok_mask = 0u;
@@ -853,8 +602,8 @@ __global__ __launch_bounds__(256, 2) void dflash2_paged_gqa_m8_g4_kt16_w8_kernel
     first_tile = false;
 
     df_bar_sync_wp64(wp);
-    load_kv_tile_to_smem(vc_h, a.sv_block, a.sv_tok, kb, k_tile_end, page_fast,
-                         off_fast);
+    df_load_kv_tile<4>(a, bt, vc_h, a.sv_block, a.sv_tok, kb, k_tile_end,
+                       page_fast, off_fast, pair_tid, smem.loop.kvs[wp]);
     df_bar_sync_wp64(wp);
 
 #pragma unroll 1
@@ -988,12 +737,12 @@ __global__ __launch_bounds__(256, 2) void dflash2_paged_gqa_m8_g4_kt16_w8_kernel
   const int32_t kv_group_idx = req * (a.Hq >> 2) + qgrp;
   if (tid == 0) {
     const unsigned prev =
-        df_atomic_add_acq_rel_gpu(&g_dflash2_gqa_done[kv_group_idx], 1u);
+        df_atomic_add_acq_rel_gpu(&a.done[kv_group_idx], 1u);
     s_is_last = (prev == static_cast<unsigned>(active_splits - 1));
     if (s_is_last) {
       asm volatile("st.global.cg.u32 [%0], 0;"
                    :
-                   : "l"(&g_dflash2_gqa_done[kv_group_idx])
+                   : "l"(&a.done[kv_group_idx])
                    : "memory");
     }
   }
@@ -1188,10 +937,23 @@ dflash2_ctx_kv_norm_rope_write_layer_d128_kernel(
 // Public C ABI Exports
 // ============================================================================
 
-extern "C" {
+namespace onecat::dflash2_detail {
 
-OnecatStatus onecat_spec_paged_gqa_fp16(const OnecatSpecPagedGqaDesc* desc,
-                                        OnecatStream stream) {
+// Sets the preferred shared-memory carveout of `kernel` once per device; `done_mask` holds one bit
+// per device (thread-safe, like the carveout of the grouped GQA decode kernel).
+template <typename Kernel>
+static void set_carveout_once(std::atomic<uint32_t>& done_mask, Kernel kernel, int device,
+                       int percent) {
+  if (device < 0 || device >= 32) return;
+  const uint32_t bit = 1u << device;
+  if ((done_mask.load(std::memory_order_relaxed) & bit) != 0u) return;
+  cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, percent);
+  done_mask.fetch_or(bit, std::memory_order_relaxed);
+}
+
+OnecatStatus spec_paged_gqa_fp16_arch(const OnecatSpecPagedGqaDesc* desc,
+                                      int target_dev, cudaStream_t cu_stream,
+                                      onecat::sm70::KernelArch arch) {
   if (desc == nullptr) {
     onecat::detail::set_last_error("onecat_spec_paged_gqa_fp16: null desc");
     return ONECAT_ERR_INVALID_ARG;
@@ -1207,22 +969,22 @@ OnecatStatus onecat_spec_paged_gqa_fp16(const OnecatSpecPagedGqaDesc* desc,
   if (desc->q == nullptr || desc->k_cache == nullptr ||
       desc->v_cache == nullptr || desc->block_table == nullptr ||
       desc->seq_lens == nullptr || desc->output == nullptr ||
-      desc->workspace == nullptr || num_seqs < 0 || num_q_heads <= 0 ||
-      num_kv_heads <= 0 || (num_q_heads % num_kv_heads) != 0 ||
-      (num_q_heads & 3) != 0 || ((num_q_heads / num_kv_heads) & 3) != 0 ||
-      block_size <= 0 || num_seqs * (num_q_heads >> 2) > kDfGqaMaxGroups) {
+      desc->workspace == nullptr || desc->split_counters == nullptr ||
+      num_seqs < 0 || num_q_heads <= 0 || num_kv_heads <= 0 ||
+      (num_q_heads % num_kv_heads) != 0 || (num_q_heads & 3) != 0 ||
+      ((num_q_heads / num_kv_heads) & 3) != 0 || block_size <= 0 ||
+      static_cast<int64_t>(desc->split_counter_slots) <
+          static_cast<int64_t>(num_seqs) * num_q_heads) {
     onecat::detail::set_last_error(
         "onecat_spec_paged_gqa_fp16: invalid arguments");
     return ONECAT_ERR_INVALID_ARG;
   }
 
-  const int target_dev = onecat::detail::unwrap_stream_device(stream);
   onecat::detail::ScopedDevice dev_guard(target_dev);
   if (dev_guard.err != cudaSuccess) {
     return onecat::detail::check_cuda(dev_guard.err,
                                       "onecat_spec_paged_gqa_fp16");
   }
-  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
 
   const int32_t max_kv_cap = max_blocks_per_seq * block_size;
   const int32_t eff_kv_span =
@@ -1231,26 +993,7 @@ OnecatStatus onecat_spec_paged_gqa_fp16(const OnecatSpecPagedGqaDesc* desc,
           : max_kv_cap;
   // Switch to G=4 when effective KV span > 16384 (4x less KV traffic at long
   // context) or when num_seqs > 2.
-  const bool use_h1 =
-      (num_seqs <= 2 && num_seqs * num_q_heads <= kDfGqaMaxGroups &&
-       eff_kv_span <= 16384);
-  {
-    static bool s_df_h1_carveout_init[16] = {};
-    static bool s_df_carveout_init[16] = {};
-    if (target_dev >= 0 && target_dev < 16) {
-      if (use_h1 && !s_df_h1_carveout_init[target_dev]) {
-        cudaFuncSetAttribute(dflash2_paged_gqa_m8_h1_kt16_w4_kernel,
-                             cudaFuncAttributePreferredSharedMemoryCarveout,
-                             100);
-        s_df_h1_carveout_init[target_dev] = true;
-      } else if (!use_h1 && !s_df_carveout_init[target_dev]) {
-        cudaFuncSetAttribute(dflash2_paged_gqa_m8_g4_kt16_w8_kernel,
-                             cudaFuncAttributePreferredSharedMemoryCarveout, 66);
-        s_df_carveout_init[target_dev] = true;
-      }
-    }
-  }
-
+  const bool use_h1 = (num_seqs <= 2 && eff_kv_span <= 16384);
   const int32_t cta_groups =
       use_h1 ? (num_seqs * num_q_heads) : (num_seqs * (num_q_heads >> 2));
   int32_t eff_splits = (use_h1 ? 240 : 160) / cta_groups;
@@ -1297,6 +1040,7 @@ OnecatStatus onecat_spec_paged_gqa_fp16(const OnecatSpecPagedGqaDesc* desc,
   a.out = static_cast<__half*>(desc->output);
   a.ws_o = reinterpret_cast<__half*>(ws_base);
   a.ws_ml = reinterpret_cast<float2*>(ws_base + ws_o_bytes);
+  a.done = desc->split_counters;
   a.sq_head = kDfGqaDim;
   a.sq_tok = static_cast<int64_t>(num_q_heads) * kDfGqaDim;
   a.so_head = kDfGqaDim;
@@ -1321,10 +1065,20 @@ OnecatStatus onecat_spec_paged_gqa_fp16(const OnecatSpecPagedGqaDesc* desc,
   a.is_causal = desc->is_causal;
   a.scale = desc->softmax_scale;
 
+  const bool turing = (arch == onecat::sm70::KernelArch::kSm75);
   if (use_h1) {
     const dim3 grid(static_cast<unsigned int>(num_q_heads),
                     static_cast<unsigned int>(eff_splits),
                     static_cast<unsigned int>(num_seqs));
+    if (turing) {
+      return onecat::detail::check_cuda(
+          onecat::sm75::launch_dflash2_paged_gqa_m8(a, true, grid, cu_stream),
+          "onecat_spec_paged_gqa_fp16(h1,sm75)");
+    }
+    // The shared-memory carveout is a Volta setting; the Turing kernels above do not use it.
+    static std::atomic<uint32_t> h1_carveout_devices{0u};
+    set_carveout_once(h1_carveout_devices, dflash2_paged_gqa_m8_h1_kt16_w4_kernel,
+                      target_dev, 100);
     dflash2_paged_gqa_m8_h1_kt16_w4_kernel<<<grid, 128, 0, cu_stream>>>(a);
     return onecat::detail::check_cuda(cudaGetLastError(),
                                       "onecat_spec_paged_gqa_fp16(h1)");
@@ -1332,9 +1086,29 @@ OnecatStatus onecat_spec_paged_gqa_fp16(const OnecatSpecPagedGqaDesc* desc,
   const dim3 grid(static_cast<unsigned int>(num_q_heads >> 2),
                   static_cast<unsigned int>(eff_splits),
                   static_cast<unsigned int>(num_seqs));
+  if (turing) {
+    return onecat::detail::check_cuda(
+        onecat::sm75::launch_dflash2_paged_gqa_m8(a, false, grid, cu_stream),
+        "onecat_spec_paged_gqa_fp16(sm75)");
+  }
+  static std::atomic<uint32_t> g4_carveout_devices{0u};
+  set_carveout_once(g4_carveout_devices, dflash2_paged_gqa_m8_g4_kt16_w8_kernel, target_dev,
+                    66);
   dflash2_paged_gqa_m8_g4_kt16_w8_kernel<<<grid, 256, 0, cu_stream>>>(a);
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_spec_paged_gqa_fp16");
+}
+
+}  // namespace onecat::dflash2_detail
+
+extern "C" {
+
+OnecatStatus onecat_spec_paged_gqa_fp16(const OnecatSpecPagedGqaDesc* desc,
+                                        OnecatStream stream) {
+  const int device = onecat::detail::unwrap_stream_device(stream);
+  return onecat::dflash2_detail::spec_paged_gqa_fp16_arch(
+      desc, device, onecat::detail::unwrap_stream(stream),
+      onecat::sm70::kernel_arch(onecat::sm70::device_caps(device)));
 }
 
 OnecatStatus onecat_spec_ctx_kv_norm_rope_write(

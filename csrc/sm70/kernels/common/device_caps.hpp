@@ -61,9 +61,22 @@ enum class KernelArch {
   kSm75,  // Turing-specific implementation (mma.m16n8k8, ldmatrix)
 };
 
-// Newest kernel architecture with implementations that `caps` can execute.
+// Newest kernel architecture with implementations that `caps` can execute. Devices newer than
+// Turing run the Turing implementations from the compute_75 PTX that the library embeds; whether a
+// device is admitted at all is decided by the engine's backend table (`ArchBackend::min_sm/max_sm`).
 inline KernelArch kernel_arch(const DeviceCaps& caps) {
   return caps.sm >= 75 ? KernelArch::kSm75 : KernelArch::kSm70;
+}
+
+// Kernel architecture of the calling thread's current device (the caller's `ScopedDevice`); the
+// error of `cudaGetDevice` is returned, not swallowed.
+inline cudaError_t current_kernel_arch(KernelArch* arch) {
+  int device = 0;
+  const cudaError_t err = cudaGetDevice(&device);
+  if (err == cudaSuccess) {
+    *arch = kernel_arch(device_caps(device));
+  }
+  return err;
 }
 
 }  // namespace onecat::sm70

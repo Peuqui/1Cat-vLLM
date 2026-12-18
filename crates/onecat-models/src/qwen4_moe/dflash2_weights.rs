@@ -218,6 +218,8 @@ pub(super) fn init_dflash2_state(
 
     let k1 = df_steps + 1;
     let max_df_toks = df_max_batch * k1;
+    // One counter per query head of the largest batch (`OnecatSpecPagedGqaDesc::split_counter_slots`).
+    let attn_split_counter_slots = i32::try_from(df_max_batch)? * df_local_q;
     let ctx_chunk_cap = max_step_tokens.min(1024).max(max_df_toks).max(1);
     let mut d_aux_taps = Vec::with_capacity(target_layer_ids.len());
     for _ in 0..target_layer_ids.len() {
@@ -348,6 +350,7 @@ pub(super) fn init_dflash2_state(
         local_q_heads: df_local_q,
         local_kv_heads: df_local_kv,
         head_dim: df_head_dim,
+        mlp_down_row_scale_floor: 1.0,
         mask_token_id: df_mask_tok,
         conv_taps: df_conv_taps,
         conv_group_size: df_conv_group_size,
@@ -439,6 +442,15 @@ pub(super) fn init_dflash2_state(
         d_draft_residual: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 4)?,
         d_draft_embed_fp16: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 2)?,
         d_draft_row_scales: sess.alloc_zeroed(max_df_toks * 4, stream)?,
+        d_draft_silu_scratch: sess.alloc_buffer(ops_spec::silu_mul_scratch_bytes(
+            max_df_toks as i32,
+            df_inter_local,
+        ))?,
+        d_draft_attn_split_counters: sess.alloc_zeroed(
+            attn_split_counter_slots as usize * std::mem::size_of::<u32>(),
+            stream,
+        )?,
+        attn_split_counter_slots,
         d_draft_hidden: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 2)?,
         d_draft_conv_delta: sess.alloc_buffer(max_df_toks * df_conv_delta_cols * 2)?,
         d_draft_conv_out: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 2)?,

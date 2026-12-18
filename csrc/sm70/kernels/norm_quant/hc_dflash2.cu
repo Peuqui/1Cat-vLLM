@@ -4,6 +4,8 @@
 
 #include "hc_common.cuh"
 
+#include <cfloat>
+
 namespace {
 
 using onecat::sm70::hc_detail::ceil_div;
@@ -314,7 +316,7 @@ __global__
 __launch_bounds__(256, 4) void qwen4_dflash2_silu_mul_vec8_sm70_kernel(
     const __half* __restrict__ gate_up, __half* __restrict__ out,
     float* __restrict__ out_row_scales, int32_t num_tokens, int32_t n_cols,
-    float gate_up_scale) {
+    float gate_up_scale, float min_row_scale) {
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   if (row >= num_tokens) return;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
@@ -373,7 +375,7 @@ __launch_bounds__(256, 4) void qwen4_dflash2_silu_mul_vec8_sm70_kernel(
       mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, offset));
     }
     if (lane == 0) {
-      const float ratio = fmaxf(mx * (1.0f / 32752.0f), 1.0f);
+      const float ratio = fmaxf(mx * (1.0f / 32752.0f), min_row_scale);
       const uint32_t pow2_bits =
           (__float_as_uint(ratio) + 0x007fffffu) & 0xff800000u;
       out_row_scales[row] = __uint_as_float(pow2_bits);
@@ -390,121 +392,102 @@ __launch_bounds__(256, 4) void qwen4_dflash2_silu_mul_vec8_sm70_kernel(
   }
 }
 
-// General fallback BF16-RNE SwiGLU with per-row power-of-2 transport scale
-// (handles unaligned buffers and n_cols > 2048).
-__global__ __launch_bounds__(256, 4) void qwen4_dflash2_silu_mul_sm70_kernel(
-    const __half* __restrict__ gate_up, __half* __restrict__ out,
-    float* __restrict__ out_row_scales, int32_t num_tokens, int32_t n_cols,
-    float gate_up_scale) {
-  const int32_t row = static_cast<int32_t>(blockIdx.x);
-  if (row >= num_tokens) {
-    return;
-  }
-  const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  const int32_t lane = tid & 31;
-  const int32_t warp = tid >> 5;
-  __shared__ float s_warp[8];
-  __shared__ float s_inv_scale;
+// General BF16-RNE SwiGLU with per-row power-of-2 transport scale (unaligned buffers and
+// n_cols > 2048). A row is split over ceil(n_cols / kSiluChunk) CTAs in two launches: the first
+// writes the abs-max of every chunk into the caller's scratch (`[row][chunk]`, so every stream
+// and session owns its scratch), the second reduces the chunk maxima of its row (max is order
+// independent, so the scale equals that of a single-CTA row), recomputes y and writes the scaled
+// output. One CTA per row left the GPU idle for 12288-wide GLM rows (7 CTAs, latency bound).
+constexpr int kSiluChunk = 1024;             // columns per CTA
+constexpr int kSiluThreads = 256;
+constexpr int kSiluPerThread = kSiluChunk / kSiluThreads;
 
+__host__ __device__ constexpr int32_t silu_num_chunks(int32_t n_cols) {
+  return (n_cols + kSiluChunk - 1) / kSiluChunk;
+}
+
+__device__ __forceinline__ float silu_mul_y(const __half* g_row, const __half* u_row,
+                                            int32_t c, float gate_up_scale) {
+  const float g =
+      round_f32_to_bf16_rne(__half2float(__ldg(g_row + c)) * gate_up_scale);
+  const float u =
+      round_f32_to_bf16_rne(__half2float(__ldg(u_row + c)) * gate_up_scale);
+  const float act = round_f32_to_bf16_rne(silu_f32(g));
+  return round_f32_to_bf16_rne(act * u);
+}
+
+__global__ __launch_bounds__(kSiluThreads, 4) void qwen4_dflash2_silu_mul_chunk_max_kernel(
+    const __half* __restrict__ gate_up, float* __restrict__ chunk_max, int32_t n_cols,
+    float gate_up_scale) {
+  const int32_t row = static_cast<int32_t>(blockIdx.x);  // x: rows (no 65535 grid limit)
+  const int32_t chunk = static_cast<int32_t>(blockIdx.y);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  __shared__ float s_warp[kSiluThreads / 32];
   const __half* g_row = gate_up + static_cast<int64_t>(row) * (2 * n_cols);
   const __half* u_row = g_row + n_cols;
-  __half* o_row = out + static_cast<int64_t>(row) * n_cols;
-
-  if (n_cols <= 2048) {
-    float y_reg[8];
-    float local_max = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const int32_t c = tid + i * 256;
-      float y = 0.0f;
-      if (c < n_cols) {
-        const float g = round_f32_to_bf16_rne(__half2float(__ldg(g_row + c)) *
-                                              gate_up_scale);
-        const float u = round_f32_to_bf16_rne(__half2float(__ldg(u_row + c)) *
-                                              gate_up_scale);
-        const float act = round_f32_to_bf16_rne(silu_f32(g));
-        y = round_f32_to_bf16_rne(act * u);
-        local_max = fmaxf(local_max, fabsf(y));
-      }
-      y_reg[i] = y;
-    }
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-      local_max =
-          fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, offset));
-    }
-    if (lane == 0) {
-      s_warp[warp] = local_max;
-    }
-    __syncthreads();
-    if (warp == 0) {
-      float mx = (lane < 8) ? s_warp[lane] : 0.0f;
-#pragma unroll
-      for (int offset = 4; offset > 0; offset >>= 1) {
-        mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, offset));
-      }
-      if (lane == 0) {
-        const float ratio = fmaxf(mx / 32752.0f, 1.0f);
-        const float rscale = exp2f(ceilf(log2f(ratio)));
-        out_row_scales[row] = rscale;
-        s_inv_scale = 1.0f / rscale;
-      }
-    }
-    __syncthreads();
-    const float inv_scale = s_inv_scale;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const int32_t c = tid + i * 256;
-      if (c < n_cols) {
-        o_row[c] = __float2half_rn(y_reg[i] * inv_scale);
-      }
-    }
-    return;
-  }
 
   float local_max = 0.0f;
-  for (int32_t c = tid; c < n_cols; c += 256) {
-    const float g =
-        round_f32_to_bf16_rne(__half2float(__ldg(g_row + c)) * gate_up_scale);
-    const float u =
-        round_f32_to_bf16_rne(__half2float(__ldg(u_row + c)) * gate_up_scale);
-    const float act = round_f32_to_bf16_rne(silu_f32(g));
-    const float y = round_f32_to_bf16_rne(act * u);
-    local_max = fmaxf(local_max, fabsf(y));
+#pragma unroll
+  for (int i = 0; i < kSiluPerThread; ++i) {
+    const int32_t c = chunk * kSiluChunk + tid + i * kSiluThreads;
+    if (c < n_cols) {
+      local_max = fmaxf(local_max, fabsf(silu_mul_y(g_row, u_row, c, gate_up_scale)));
+    }
   }
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) {
-    local_max =
-        fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, offset));
+    local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, offset));
   }
-  if (lane == 0) {
-    s_warp[warp] = local_max;
-  }
+  if ((tid & 31) == 0) s_warp[tid >> 5] = local_max;
   __syncthreads();
-  if (warp == 0) {
-    float mx = (lane < 8) ? s_warp[lane] : 0.0f;
+  if (tid < 32) {
+    float mx = (tid < kSiluThreads / 32) ? s_warp[tid] : 0.0f;
 #pragma unroll
     for (int offset = 4; offset > 0; offset >>= 1) {
       mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, offset));
     }
-    if (lane == 0) {
-      const float ratio = fmaxf(mx / 32752.0f, 1.0f);
+    if (tid == 0) chunk_max[static_cast<int64_t>(row) * gridDim.y + chunk] = mx;
+  }
+}
+
+__global__ __launch_bounds__(kSiluThreads, 4) void qwen4_dflash2_silu_mul_scale_kernel(
+    const __half* __restrict__ gate_up, const float* __restrict__ chunk_max,
+    __half* __restrict__ out, float* __restrict__ out_row_scales, int32_t n_cols,
+    float gate_up_scale, float min_row_scale) {
+  const int32_t row = static_cast<int32_t>(blockIdx.x);  // x: rows (no 65535 grid limit)
+  const int32_t chunk = static_cast<int32_t>(blockIdx.y);
+  const int32_t num_chunks = static_cast<int32_t>(gridDim.y);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  __shared__ float s_inv_scale;
+  const __half* g_row = gate_up + static_cast<int64_t>(row) * (2 * n_cols);
+  const __half* u_row = g_row + n_cols;
+  __half* o_row = out + static_cast<int64_t>(row) * n_cols;
+
+  if (tid < 32) {
+    // One warp strides over the chunks of the row (any n_cols); max is order independent.
+    float mx = 0.0f;
+    for (int32_t c = tid; c < num_chunks; c += 32) {
+      mx = fmaxf(mx, chunk_max[static_cast<int64_t>(row) * num_chunks + c]);
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, offset));
+    }
+    if (tid == 0) {
+      const float ratio = fmaxf(mx / 32752.0f, min_row_scale);
       const float rscale = exp2f(ceilf(log2f(ratio)));
-      out_row_scales[row] = rscale;
+      if (chunk == 0) out_row_scales[row] = rscale;
       s_inv_scale = 1.0f / rscale;
     }
   }
   __syncthreads();
   const float inv_scale = s_inv_scale;
-
-  for (int32_t c = tid; c < n_cols; c += 256) {
-    const float g =
-        round_f32_to_bf16_rne(__half2float(__ldg(g_row + c)) * gate_up_scale);
-    const float u =
-        round_f32_to_bf16_rne(__half2float(__ldg(u_row + c)) * gate_up_scale);
-    const float act = round_f32_to_bf16_rne(silu_f32(g));
-    const float y = round_f32_to_bf16_rne(act * u);
-    o_row[c] = __float2half_rn(y * inv_scale);
+#pragma unroll
+  for (int i = 0; i < kSiluPerThread; ++i) {
+    const int32_t c = chunk * kSiluChunk + tid + i * kSiluThreads;
+    if (c < n_cols) {
+      o_row[c] = __float2half_rn(silu_mul_y(g_row, u_row, c, gate_up_scale) * inv_scale);
+    }
   }
 }
 
@@ -712,20 +695,35 @@ OnecatStatus onecat_spec_rmsnorm_f32_res(const OnecatSpecRmsNormResDesc* desc,
                                     "onecat_spec_rmsnorm_f32_res");
 }
 
+size_t onecat_spec_silu_mul_scratch_bytes(int32_t num_tokens, int32_t n_cols) {
+  if (num_tokens <= 0 || n_cols <= 0) return 0;
+  return static_cast<size_t>(num_tokens) * static_cast<size_t>(silu_num_chunks(n_cols)) *
+         sizeof(float);
+}
+
 OnecatStatus onecat_spec_silu_mul_sm70(const void* gate_up, void* out,
-                                       void* out_row_scales, int32_t num_tokens,
+                                       void* out_row_scales, void* scratch,
+                                       size_t scratch_bytes, int32_t num_tokens,
                                        int32_t n_cols, float gate_up_scale,
+                                       float min_row_scale,
                                        OnecatStream stream) {
-  if (num_tokens < 0 || n_cols <= 0) {
+  if (num_tokens < 0 || n_cols <= 0 ||
+      !(min_row_scale >= 1.0f && min_row_scale <= FLT_MAX)) {
     onecat::detail::set_last_error(
-        "onecat_spec_silu_mul_sm70: invalid dimensions");
+        "onecat_spec_silu_mul_sm70: invalid dimensions or min_row_scale not in [1, FLT_MAX]");
     return ONECAT_ERR_INVALID_ARG;
   }
   if (num_tokens == 0) {
     return ONECAT_OK;
   }
-  if (gate_up == nullptr || out == nullptr || out_row_scales == nullptr) {
+  if (gate_up == nullptr || out == nullptr || out_row_scales == nullptr ||
+      scratch == nullptr) {
     onecat::detail::set_last_error("onecat_spec_silu_mul_sm70: null pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (scratch_bytes < onecat_spec_silu_mul_scratch_bytes(num_tokens, n_cols)) {
+    onecat::detail::set_last_error(
+        "onecat_spec_silu_mul_sm70: scratch smaller than onecat_spec_silu_mul_scratch_bytes");
     return ONECAT_ERR_INVALID_ARG;
   }
   onecat::detail::ScopedDevice dev_guard(
@@ -741,14 +739,20 @@ OnecatStatus onecat_spec_silu_mul_sm70(const void* gate_up, void* out,
     qwen4_dflash2_silu_mul_vec8_sm70_kernel<<<
         static_cast<unsigned int>(num_tokens), 256, 0, cu_stream>>>(
         static_cast<const __half*>(gate_up), static_cast<__half*>(out),
-        static_cast<float*>(out_row_scales), num_tokens, n_cols, gate_up_scale);
+        static_cast<float*>(out_row_scales), num_tokens, n_cols, gate_up_scale,
+        min_row_scale);
     return onecat::detail::check_cuda(cudaGetLastError(),
                                       "onecat_spec_silu_mul_sm70(vec8)");
   }
-  qwen4_dflash2_silu_mul_sm70_kernel<<<static_cast<unsigned int>(num_tokens),
-                                       256, 0, cu_stream>>>(
-      static_cast<const __half*>(gate_up), static_cast<__half*>(out),
-      static_cast<float*>(out_row_scales), num_tokens, n_cols, gate_up_scale);
+  const dim3 grid(static_cast<unsigned int>(num_tokens),
+                  static_cast<unsigned int>(silu_num_chunks(n_cols)), 1u);
+  qwen4_dflash2_silu_mul_chunk_max_kernel<<<grid, kSiluThreads, 0, cu_stream>>>(
+      static_cast<const __half*>(gate_up), static_cast<float*>(scratch), n_cols,
+      gate_up_scale);
+  qwen4_dflash2_silu_mul_scale_kernel<<<grid, kSiluThreads, 0, cu_stream>>>(
+      static_cast<const __half*>(gate_up), static_cast<const float*>(scratch),
+      static_cast<__half*>(out), static_cast<float*>(out_row_scales), n_cols,
+      gate_up_scale, min_row_scale);
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_spec_silu_mul_sm70");
 }

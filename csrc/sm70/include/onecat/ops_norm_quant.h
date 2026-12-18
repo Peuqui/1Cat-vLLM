@@ -183,10 +183,25 @@ typedef struct OnecatSpecRmsNormResDesc {
 OnecatStatus onecat_spec_rmsnorm_f32_res(const OnecatSpecRmsNormResDesc* desc,
                                          OnecatStream stream);
 
+// BF16-RNE SwiGLU of `gate_up` ([num_tokens][2 * n_cols] FP16, gate then up) into `out`
+// ([num_tokens][n_cols] FP16) with one power-of-2 transport scale per row in `out_row_scales`
+// (FP32): out = y / scale, scale = 2^ceil(log2(max(max|y| / 32752, min_row_scale))).
+//   min_row_scale: smallest row scale, finite and >= 1 (a power of 2 keeps the scales exact, any
+//                  other value is rounded up to one); a larger floor gives the following GEMM
+//                  that much more FP16 output headroom at the price of resolution below
+//                  6e-5 * min_row_scale. 1.0 is the plain scale.
+//   scratch:       caller-owned device memory of at least
+//                  onecat_spec_silu_mul_scratch_bytes(num_tokens, n_cols) bytes, written by the
+//                  call. Every stream/session that can run this op concurrently on a card needs
+//                  its own scratch; the op keeps no global state.
 OnecatStatus onecat_spec_silu_mul_sm70(const void* gate_up, void* out,
-                                       void* out_row_scales, int32_t num_tokens,
+                                       void* out_row_scales, void* scratch,
+                                       size_t scratch_bytes, int32_t num_tokens,
                                        int32_t n_cols, float gate_up_scale,
+                                       float min_row_scale,
                                        OnecatStream stream);
+// Single source of the scratch size of onecat_spec_silu_mul_sm70 (0 for an empty problem).
+size_t onecat_spec_silu_mul_scratch_bytes(int32_t num_tokens, int32_t n_cols);
 OnecatStatus onecat_spec_scale_rows_fp16(void* x_inout, const void* row_scales,
                                          int32_t num_tokens,
                                          int32_t hidden_size,

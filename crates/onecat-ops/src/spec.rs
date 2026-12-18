@@ -147,28 +147,52 @@ pub fn spec_rmsnorm_f32_res(desc: &OnecatSpecRmsNormResDesc, stream: OnecatStrea
     Ok(())
 }
 
+/// Arguments of the BF16-RNE SwiGLU with a per-row power-of-2 transport scale.
+///
+/// The row scale is at least `min_row_scale` (a power of 2, `>= 1`): a larger floor leaves the
+/// following GEMM `min_row_scale` times more FP16 headroom on its output at the price of resolution
+/// below `6e-5 * min_row_scale`.
+///
+/// `scratch` is the caller's own device memory of at least `silu_mul_scratch_bytes(num_tokens, n_cols)`
+/// bytes; the op keeps no global state, so every stream or session that can run it concurrently on a
+/// card passes its own.
+#[derive(Debug, Copy, Clone)]
+pub struct SiluMulArgs {
+    pub gate_up: DevicePtr,
+    pub out: DeviceMutPtr,
+    pub out_row_scales: DeviceMutPtr,
+    pub scratch: DeviceMutPtr,
+    pub scratch_bytes: usize,
+    pub num_tokens: i32,
+    pub n_cols: i32,
+    pub gate_up_scale: f32,
+    pub min_row_scale: f32,
+}
+
 #[inline]
-pub fn spec_silu_mul_sm70(
-    gate_up: DevicePtr,
-    out: DeviceMutPtr,
-    out_row_scales: DeviceMutPtr,
-    num_tokens: i32,
-    n_cols: i32,
-    gate_up_scale: f32,
-    stream: OnecatStream,
-) -> Result<()> {
+pub fn spec_silu_mul_sm70(args: &SiluMulArgs, stream: OnecatStream) -> Result<()> {
     check(unsafe {
         ffi::onecat_spec_silu_mul_sm70(
-            gate_up.as_ptr(),
-            out.as_mut_ptr(),
-            out_row_scales.as_mut_ptr(),
-            num_tokens,
-            n_cols,
-            gate_up_scale,
+            args.gate_up.as_ptr(),
+            args.out.as_mut_ptr(),
+            args.out_row_scales.as_mut_ptr(),
+            args.scratch.as_mut_ptr(),
+            args.scratch_bytes,
+            args.num_tokens,
+            args.n_cols,
+            args.gate_up_scale,
+            args.min_row_scale,
             stream,
         )
     })?;
     Ok(())
+}
+
+/// Scratch bytes `spec_silu_mul_sm70` needs for `num_tokens` rows of `n_cols` columns (the one
+/// formula, owned by the kernel; size buffers with the largest shape they will see).
+#[inline]
+pub fn silu_mul_scratch_bytes(num_tokens: i32, n_cols: i32) -> usize {
+    unsafe { ffi::onecat_spec_silu_mul_scratch_bytes(num_tokens, n_cols) }
 }
 
 #[inline]

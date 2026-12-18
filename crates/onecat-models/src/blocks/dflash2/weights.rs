@@ -8,6 +8,7 @@ use anyhow::{Result, bail};
 use onecat_ops::attention as ops_attn;
 use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
+use onecat_ops::spec as ops_spec;
 use onecat_ops::{
     DeviceMutPtr, DevicePtr, Event, OnecatGemmFp16Desc, OnecatGemmFp16HmmaDesc,
     OnecatGemmInt8Qpn8Desc, OnecatStream, PinnedBuf, Session,
@@ -316,6 +317,8 @@ impl SharedDFlash2Engine {
 
         let k1 = df_steps + 1;
         let max_df_toks = df_max_batch * k1;
+        // One counter per query head of the largest batch (`OnecatSpecPagedGqaDesc::split_counter_slots`).
+        let attn_split_counter_slots = i32::try_from(df_max_batch)? * df_local_q;
         let df_q_dim = (df_local_q * df_head_dim) as usize;
         let df_kv_dim = (df_local_kv * df_head_dim) as usize;
         let df_conv_delta_cols = (2 * meta.conv_taps * df_conv_num_groups) as usize;
@@ -463,6 +466,15 @@ impl SharedDFlash2Engine {
             d_draft_residual: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 4)?,
             d_draft_embed_fp16: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 2)?,
             d_draft_row_scales: sess.alloc_zeroed(max_df_toks * 4, stream)?,
+            d_draft_silu_scratch: sess.alloc_buffer(ops_spec::silu_mul_scratch_bytes(
+                max_df_toks as i32,
+                df_inter_local,
+            ))?,
+            d_draft_attn_split_counters: sess.alloc_zeroed(
+                attn_split_counter_slots as usize * std::mem::size_of::<u32>(),
+                stream,
+            )?,
+            attn_split_counter_slots,
             d_draft_hidden: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 2)?,
             d_draft_conv_delta: sess.alloc_buffer(max_df_toks * df_conv_delta_cols * 2)?,
             d_draft_conv_out: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 2)?,

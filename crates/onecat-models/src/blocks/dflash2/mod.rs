@@ -11,7 +11,16 @@
 
 pub mod capture;
 pub mod ctx_kv;
+mod draft_pass;
 pub mod forward;
+#[cfg(test)]
+mod glm_bench;
+#[cfg(test)]
+mod glm_compare;
+#[cfg(test)]
+mod glm_reference;
+#[cfg(test)]
+mod glm_tests;
 pub mod round;
 pub mod weights;
 
@@ -214,6 +223,10 @@ pub struct DFlash2HostConfig {
     /// Optional override for DFlash2 mask token ID (`None` uses `meta.mask_token_id`).
     pub mask_token_id: Option<i32>,
     pub draft_head_mode: DFlash2DraftHeadMode,
+    /// Smallest per-row transport scale of the SwiGLU output (a power of 2, `>= 1`). The `down_proj`
+    /// output is carried in FP16 as `actual / scale`, so the floor is the extra range (65504 times it)
+    /// the MLP may reach before the FP16 transport overflows; `1.0` keeps the resolution of small values.
+    pub mlp_down_row_scale_floor: f32,
 }
 
 /// SM70 Per-Row K=128 Signed-INT8 QPN8 decode weight (2x lower HBM2 traffic than FP16 for `1 <= M <= 128`).
@@ -400,6 +413,13 @@ pub struct SharedDFlash2Engine {
     pub d_draft_residual: DeviceBuffer,
     pub d_draft_embed_fp16: DeviceBuffer,
     pub d_draft_row_scales: DeviceBuffer,
+    /// Chunk maxima of the SwiGLU row scales (`ops_spec::silu_mul_scratch_bytes`), owned by this
+    /// engine so no other stream or session shares it.
+    pub d_draft_silu_scratch: DeviceBuffer,
+    /// Split-K arrival counters of the draft attention (zero at allocation, restored to zero by every
+    /// launch), one per query head of the largest batch.
+    pub d_draft_attn_split_counters: DeviceBuffer,
+    pub attn_split_counter_slots: i32,
     pub d_draft_hidden: DeviceBuffer,
     pub d_draft_conv_delta: DeviceBuffer,
     pub d_draft_conv_out: DeviceBuffer,

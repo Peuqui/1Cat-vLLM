@@ -13,6 +13,7 @@ use onecat_ops::{
 };
 
 use crate::LinearWeight;
+use crate::blocks::dflash2::forward::SiluBuffers;
 use crate::blocks::{BucketedGraphRunner, SpecCandidateSelector};
 
 /// SM70 Per-Row K=128 Signed-INT8 QPN8 decode weight (47 dB SQNR, cos > 0.99998 vs FP16).
@@ -332,6 +333,9 @@ pub(super) struct Qwen4DFlash2Shared {
     pub(super) local_q_heads: i32,
     pub(super) local_kv_heads: i32,
     pub(super) head_dim: i32,
+    /// Smallest per-row transport scale of the SwiGLU output (`onecat_spec_silu_mul_sm70`); 1.0 is
+    /// the plain scale, the Qwen4 drafter has no massive activations that need headroom.
+    pub(super) mlp_down_row_scale_floor: f32,
     pub(super) mask_token_id: i32,
     pub(super) conv_taps: i32,
     pub(super) conv_group_size: i32,
@@ -447,6 +451,13 @@ pub(super) struct DFlash2State {
     pub(super) d_draft_residual: DeviceBuffer, // FP32 range-preserving BF16 residual stream!
     pub(super) d_draft_embed_fp16: DeviceBuffer, // FP16 input embeddings [max_df_toks, H]
     pub(super) d_draft_row_scales: DeviceBuffer, // FP32 per-row MLP power-of-2 scales [max_df_toks]
+    /// Chunk maxima of the SwiGLU row scales (`ops_spec::silu_mul_scratch_bytes`), owned by this
+    /// state so no other stream or session shares it.
+    pub(super) d_draft_silu_scratch: DeviceBuffer,
+    /// Split-K arrival counters of the draft attention (zero at allocation, restored to zero by
+    /// every launch), one per query head of the largest batch.
+    pub(super) d_draft_attn_split_counters: DeviceBuffer,
+    pub(super) attn_split_counter_slots: i32,
     pub(super) d_draft_hidden: DeviceBuffer,
     pub(super) d_draft_conv_delta: DeviceBuffer,
     pub(super) d_draft_conv_out: DeviceBuffer,
@@ -478,6 +489,16 @@ pub(super) struct DFlash2State {
 }
 
 impl DFlash2State {
+    /// The buffers of the draft SwiGLU (`silu_mul_with_row_scales`).
+    pub(super) fn silu_buffers(&self) -> SiluBuffers<'_> {
+        SiluBuffers {
+            gate_up: &self.d_draft_gate_up,
+            out: &self.d_draft_mlp_mid,
+            row_scales: &self.d_draft_row_scales,
+            scratch: &self.d_draft_silu_scratch,
+        }
+    }
+
     // Slot 13 is private to draft sync. The next draft DMA can overwrite its own
     // metadata while the previous round is still committing target features.
     pub(super) fn sync_slots(&self) -> DevicePtr {
