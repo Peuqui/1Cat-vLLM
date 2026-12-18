@@ -10,7 +10,7 @@ use anyhow::{Result, bail};
 use onecat_ops::ssm as ops_ssm;
 
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
-use crate::capacity::{VramBudget, blocks_for_context};
+use crate::capacity::{VramBudget, blocks_for_context, requested_or_native_context};
 use crate::config::EngineConfig;
 use crate::generic_budget::{CUDA_RUNTIME_OVERHEAD_BYTES, compute_generic_vram_budget};
 use crate::glm_scratch::{
@@ -228,7 +228,13 @@ pub(crate) fn glm_stage_budget(
         &layers,
         glm_step_tokens(prefill_chunk, max_batch),
         INDEXER_SCORES_BUDGET_BYTES as usize,
-        glm_indexer_owned(max_batch, config.max_context, config.block_size),
+        // An auto context (`max_context == 0`) resolves to at most the model's own, which bounds the
+        // block lists the runner sizes for the resolved one.
+        glm_indexer_owned(
+            max_batch,
+            requested_or_native_context(config.max_context, model_cfg),
+            config.block_size,
+        ),
     );
     let head_bytes = if share.is_last {
         glm_head_scratch_bytes(max_batch, model_cfg.hidden_size, model_cfg.vocab_size).total()

@@ -180,11 +180,11 @@ fn glm_snapshot_slots_are_what_the_requested_context_leaves() {
     // The fixture's model holds 262 144 tokens: the three default slots are reserved first, the
     // rest of the memory beyond that context becomes slots up to the cap.
     let auto = five_card_plan(0, 1, true).unwrap();
-    assert_eq!(slots_blocks_context(&auto), (16, 71_148, 262_144));
+    assert_eq!(slots_blocks_context(&auto), (16, 71_144, 262_144));
     assert!(auto.pp_stages.as_ref().unwrap().prefix_slots >= crate::DEFAULT_PREFIX_SNAPSHOT_SLOTS);
     // Without prefix cache the stages keep all the memory as blocks and have no slots.
     let off = five_card_plan(0, 1, false).unwrap();
-    assert_eq!(slots_blocks_context(&off), (0, 101_194, 262_144));
+    assert_eq!(slots_blocks_context(&off), (0, 101_191, 262_144));
 }
 
 /// A context the pool cannot hold even with one snapshot slot per sequence fails at planning. With

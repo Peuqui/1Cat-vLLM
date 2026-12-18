@@ -13,6 +13,8 @@ mod glm_budget;
 #[cfg(test)]
 mod glm_int8_budget_tests;
 mod glm_scratch;
+#[cfg(test)]
+mod glm_step_budget_tests;
 mod glm_weights;
 pub mod inkling2_layout;
 pub mod lane;
