@@ -19,8 +19,8 @@ use onecat_ops::{
     OnecatMlaLatentInt8Desc, OnecatRmsNormDesc, OnecatStream, Session,
 };
 use onecat_plan::{
-    INDEXER_SCORES_BUDGET_BYTES, IndexerOwned, MlaDims, MlaScratchSlots, ModelConfig,
-    check_kv_scale_width, glm_kv_scale_bytes, glm_kv_value_bytes, mla_scratch_bytes,
+    IndexerOwned, MlaDims, MlaScratchSlots, ModelConfig, check_kv_scale_width, glm_kv_scale_bytes,
+    glm_kv_value_bytes,
 };
 use onecat_weights::WeightArena;
 
@@ -162,23 +162,6 @@ pub struct Glm5MlaScratch {
 }
 
 impl Glm5MlaScratch {
-    /// `max_context` bounds the positions the indexer scores, `owned` sizes its owned-block lists.
-    /// The scratch has an allocation of its own, the indexer's buffers included.
-    pub fn new(
-        sess: &Session,
-        spec: &Glm5MlaSpec,
-        max_tokens: i32,
-        max_context: i32,
-        owned: IndexerOwned,
-    ) -> Result<Self> {
-        let (max_pools, score_rows, indexer_bytes) =
-            spec.indexer
-                .scratch_bytes(max_tokens, max_context, INDEXER_SCORES_BUDGET_BYTES, owned);
-        let bytes = mla_scratch_bytes(max_tokens as usize, &spec.dims(), indexer_bytes);
-        let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
-        Self::from_slots(&arena, max_tokens, max_pools, score_rows, owned, &slots)
-    }
-
     /// Cuts the buffers at `slots` (all zero-sized for a stage without MLA layer); `owned` is what
     /// the indexer's owned-block lists were sized for.
     pub fn from_slots(

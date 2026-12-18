@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use onecat_ops::{DeviceBuffer, DeviceView, Session};
-use onecat_plan::{PersistentScratch, ScratchLayout, ScratchSlot};
+use onecat_plan::{ScratchLayout, ScratchSlot};
 
 /// A scratch allocation and its layout.
 pub struct ScratchArena {
@@ -26,18 +26,6 @@ impl ScratchArena {
     /// share memory; they keep the allocation alive after the arena is dropped.
     pub fn view(&self, slot: ScratchSlot) -> Result<DeviceView> {
         self.whole.sub(slot.offset, slot.bytes)
-    }
-
-    /// An arena for one block on its own (tests, tools): `declare` places the block's buffers,
-    /// all persistent, and returns what the block cuts its views from.
-    pub fn standalone<S>(
-        sess: &Session,
-        declare: impl FnOnce(&mut dyn FnMut(&'static str, usize) -> ScratchSlot) -> S,
-    ) -> Result<(Self, S)> {
-        let mut persistent = PersistentScratch::new();
-        let slots = declare(&mut |name, bytes| persistent.place(name, bytes));
-        let arena = Self::alloc(sess, &persistent.into_phases().finish())?;
-        Ok((arena, slots))
     }
 
     /// Sets every byte of the allocation to `value` except the range of `keep` (a view of this

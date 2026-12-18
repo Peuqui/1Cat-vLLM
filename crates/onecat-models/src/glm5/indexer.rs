@@ -25,10 +25,9 @@ use onecat_ops::{
     OnecatVisionLayerNormDesc, Session,
 };
 use onecat_plan::{
-    INDEXER_SCORES_BUDGET_BYTES, IndexerDims, IndexerOwned, IndexerScratchBytes,
-    IndexerScratchSlots, ModelConfig, check_kv_scale_width, glm_kv_scale_bytes, glm_kv_value_bytes,
-    indexer_row_width, indexer_score_rows, indexer_scores_bytes, indexer_scratch_bytes,
-    indexer_topk_pools,
+    IndexerDims, IndexerOwned, IndexerScratchBytes, IndexerScratchSlots, ModelConfig,
+    check_kv_scale_width, glm_kv_scale_bytes, glm_kv_value_bytes, indexer_row_width,
+    indexer_score_rows, indexer_scores_bytes, indexer_scratch_bytes, indexer_topk_pools,
 };
 use onecat_weights::WeightArena;
 
@@ -194,41 +193,6 @@ pub struct Glm5IndexerScratch {
 }
 
 impl Glm5IndexerScratch {
-    /// The score buffer takes `INDEXER_SCORES_BUDGET_BYTES`, the share the planner reserved;
-    /// `owned` sizes the owned-block lists for the sequences and context the scratch serves.
-    pub fn new(
-        sess: &Session,
-        spec: &Glm5IndexerSpec,
-        max_tokens: i32,
-        max_context: i32,
-        owned: IndexerOwned,
-    ) -> Result<Self> {
-        Self::with_scores_budget(
-            sess,
-            spec,
-            max_tokens,
-            max_context,
-            INDEXER_SCORES_BUDGET_BYTES,
-            owned,
-        )
-    }
-
-    /// Like `new` with an explicit byte budget for the pool scores; `pick` scores that many rows
-    /// per pass. The scratch has an allocation of its own.
-    pub fn with_scores_budget(
-        sess: &Session,
-        spec: &Glm5IndexerSpec,
-        max_tokens: i32,
-        max_context: i32,
-        scores_budget_bytes: u64,
-        owned: IndexerOwned,
-    ) -> Result<Self> {
-        let (max_pools, score_rows, bytes) =
-            spec.scratch_bytes(max_tokens, max_context, scores_budget_bytes, owned);
-        let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
-        Self::from_slots(&arena, max_tokens, max_pools, score_rows, owned, &slots)
-    }
-
     /// Refuses a batch the buffers were not sized for: more tokens, more sequences or a wider block
     /// table would write past the end of the scratch (the kernel strides the owned-block lists by
     /// the table width).

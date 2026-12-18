@@ -14,9 +14,7 @@ use onecat_ops::{
     DeviceMutPtr, DevicePtr, DeviceView, OnecatKdaChunkDesc, OnecatKdaRecurrentDesc,
     OnecatSconvStepDesc, OnecatSliceCopyDesc, OnecatStream, Session,
 };
-use onecat_plan::{
-    GLM_KDA_GATE_RANK as GATE_RANK, KdaScratchSlots, ModelConfig, kda_bfg_width, kda_scratch_bytes,
-};
+use onecat_plan::{GLM_KDA_GATE_RANK as GATE_RANK, KdaScratchSlots, ModelConfig, kda_bfg_width};
 use onecat_weights::WeightArena;
 
 use super::spec_state::{KdaReplayLayer, KdaReplayRows};
@@ -183,17 +181,6 @@ pub struct Glm5KdaScratch {
 }
 
 impl Glm5KdaScratch {
-    /// A scratch with an allocation of its own.
-    pub fn new(sess: &Session, spec: &Glm5KdaSpec, max_tokens: i32) -> Result<Self> {
-        let bytes = kda_scratch_bytes(
-            max_tokens as usize,
-            spec.num_heads as usize,
-            spec.head_dim as usize,
-        );
-        let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
-        Self::from_slots(&arena, max_tokens, &slots)
-    }
-
     /// Cuts the buffers at `slots` (all zero-sized for a stage without KDA layer).
     pub fn from_slots(
         arena: &ScratchArena,

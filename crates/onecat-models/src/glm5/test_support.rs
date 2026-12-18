@@ -270,6 +270,142 @@ pub(crate) fn ensure_pack(
     Ok(())
 }
 
+// Scratches that own an allocation. The stage and the runner cut theirs from the stage's scratch
+// arena; only the tests of one block at a time need a scratch of its own.
+
+impl ScratchArena {
+    /// An arena for one block on its own: `declare` places the block's buffers, all persistent, and
+    /// returns what the block cuts its views from.
+    pub(crate) fn standalone<S>(
+        sess: &Session,
+        declare: impl FnOnce(&mut dyn FnMut(&'static str, usize) -> ScratchSlot) -> S,
+    ) -> Result<(Self, S)> {
+        let mut persistent = PersistentScratch::new();
+        let slots = declare(&mut |name, bytes| persistent.place(name, bytes));
+        let arena = Self::alloc(sess, &persistent.into_phases().finish())?;
+        Ok((arena, slots))
+    }
+}
+
+impl Glm5Workspace {
+    /// A workspace with an allocation of its own.
+    pub(crate) fn new(sess: &Session) -> Result<Self> {
+        Ok(Self(DeviceView::of(std::sync::Arc::new(
+            sess.alloc_buffer(Self::BYTES)?,
+        ))))
+    }
+}
+
+impl Glm5HcScratch {
+    pub(crate) fn new(sess: &Session, max_tokens: i32) -> Result<Self> {
+        let bytes = hc_scratch_bytes(max_tokens as usize);
+        let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
+        Self::from_slots(&arena, max_tokens, &slots)
+    }
+}
+
+impl Glm5MoeScratch {
+    pub(crate) fn new(sess: &Session, spec: &Glm5MoeSpec, max_tokens: i32) -> Result<Self> {
+        let bytes = moe_scratch_bytes(
+            max_tokens as usize,
+            spec.hidden_size as usize,
+            spec.num_experts as usize,
+            spec.top_k as usize,
+            spec.shared_inter as usize,
+        );
+        let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
+        Self::from_slots(&arena, max_tokens, &slots)
+    }
+}
+
+impl Glm5KdaScratch {
+    pub(crate) fn new(sess: &Session, spec: &Glm5KdaSpec, max_tokens: i32) -> Result<Self> {
+        let bytes = kda_scratch_bytes(
+            max_tokens as usize,
+            spec.num_heads as usize,
+            spec.head_dim as usize,
+        );
+        let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
+        Self::from_slots(&arena, max_tokens, &slots)
+    }
+}
+
+impl Glm5MlaScratch {
+    /// `max_context` bounds the positions the indexer scores, `owned` sizes its owned-block lists;
+    /// the indexer's buffers are included.
+    pub(crate) fn new(
+        sess: &Session,
+        spec: &Glm5MlaSpec,
+        max_tokens: i32,
+        max_context: i32,
+        owned: IndexerOwned,
+    ) -> Result<Self> {
+        let (max_pools, score_rows, indexer_bytes) =
+            spec.indexer
+                .scratch_bytes(max_tokens, max_context, INDEXER_SCORES_BUDGET_BYTES, owned);
+        let bytes = mla_scratch_bytes(max_tokens as usize, &spec.dims(), indexer_bytes);
+        let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
+        Self::from_slots(&arena, max_tokens, max_pools, score_rows, owned, &slots)
+    }
+}
+
+impl Glm5IndexerScratch {
+    /// The score buffer takes `INDEXER_SCORES_BUDGET_BYTES`, the share the planner reserved;
+    /// `owned` sizes the owned-block lists for the sequences and context the scratch serves.
+    pub(crate) fn new(
+        sess: &Session,
+        spec: &Glm5IndexerSpec,
+        max_tokens: i32,
+        max_context: i32,
+        owned: IndexerOwned,
+    ) -> Result<Self> {
+        Self::with_scores_budget(
+            sess,
+            spec,
+            max_tokens,
+            max_context,
+            INDEXER_SCORES_BUDGET_BYTES,
+            owned,
+        )
+    }
+
+    /// Like `new` with an explicit byte budget for the pool scores; `pick` scores that many rows
+    /// per pass.
+    pub(crate) fn with_scores_budget(
+        sess: &Session,
+        spec: &Glm5IndexerSpec,
+        max_tokens: i32,
+        max_context: i32,
+        scores_budget_bytes: u64,
+        owned: IndexerOwned,
+    ) -> Result<Self> {
+        let (max_pools, score_rows, bytes) =
+            spec.scratch_bytes(max_tokens, max_context, scores_budget_bytes, owned);
+        let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
+        Self::from_slots(&arena, max_tokens, max_pools, score_rows, owned, &slots)
+    }
+}
+
+impl Glm5LayerScratch {
+    /// Without the stage's streams and embedded rows. `max_context` bounds the positions the
+    /// indexer of the MLA layers scores.
+    pub(crate) fn new(
+        sess: &Session,
+        spec: &Glm5LayerSpec,
+        max_tokens: i32,
+        max_context: i32,
+        layers: &GlmStageLayers,
+        owned: IndexerOwned,
+    ) -> Result<Self> {
+        let mut plan = Glm5ScratchPlan::new(spec, layers, max_tokens, max_context, owned);
+        plan.bytes.streams = 0;
+        plan.bytes.embedded = 0;
+        let layout = plan.bytes.layout();
+        let arena = ScratchArena::alloc(sess, &layout.layout)?;
+        Self::from_slots(&arena, &plan, &layout.slots)
+    }
+}
+
 /// The pool of one KDA layer with `usable_slots` sequence slots and the state viewing it; the pool
 /// must outlive the state.
 pub(crate) fn kda_state(
@@ -317,6 +453,18 @@ impl Lcg {
     pub(crate) fn unit(&mut self) -> f32 {
         (self.next() % 1_000_000) as f32 / 1_000_000.0 - 0.5
     }
+
+    /// Uniform in `0..bound`.
+    pub(crate) fn below(&mut self, bound: usize) -> usize {
+        (self.next() as usize) % bound
+    }
+
+    /// Fisher-Yates shuffle.
+    pub(crate) fn shuffle<T>(&mut self, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            items.swap(i, self.below(i + 1));
+        }
+    }
 }
 
 pub(crate) fn random_f16(rng: &mut Lcg, count: usize) -> Vec<u16> {
@@ -355,41 +503,6 @@ fn e8m0_scales_match_the_kernel_at_the_edges() {
     assert!(v[4].is_nan());
 }
 
-/// The rows the INT8 cache holds for `row` (FP16 values as f32), read back as the attention
-/// reads them: per 64 values one scale `amax / 127` (1 for an all-zero group), codes rounded to
-/// nearest even, dequantised to FP16. The host mirror of `attn_paged_latent_write_int8` and of
-/// `dequant_i8x8_fast`.
-pub(super) fn int8_group64_roundtrip(row: &[f32]) -> Vec<f32> {
-    row.chunks(onecat_plan::GLM_KV_SCALE_GROUP)
-        .flat_map(|group| {
-            let amax = group.iter().fold(0f32, |m, v| m.max(v.abs()));
-            let (scale, inv_scale) = if amax > 1e-8 {
-                (amax * (1.0 / 127.0), 127.0 / amax)
-            } else {
-                (1.0, 0.0)
-            };
-            group
-                .iter()
-                .map(move |v| {
-                    let code = (v * inv_scale).round_ties_even().clamp(-127.0, 127.0);
-                    dequantised(code, scale)
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-
-    /// Uniform in `0..bound`.
-    pub(crate) fn below(&mut self, bound: usize) -> usize {
-        (self.next() as usize) % bound
-    }
-
-    /// Fisher-Yates shuffle.
-    pub(crate) fn shuffle<T>(&mut self, items: &mut [T]) {
-        for i in (1..items.len()).rev() {
-            items.swap(i, self.below(i + 1));
-        }
-    }
 /// A value as the device holds it after the FP16 rounding of a block boundary.
 pub(crate) fn f16_round(x: f32) -> f32 {
     f16_to_f32(f32_to_f16(x))
@@ -432,6 +545,29 @@ fn dequantised(code: f32, scale: f32) -> f32 {
     f16_to_f32(onecat_weights::f32_to_f16(code * kernel_scale(scale)))
 }
 
+/// The rows the INT8 cache holds for `row` (FP16 values as f32), read back as the attention
+/// reads them: per 64 values one scale `amax / 127` (1 for an all-zero group), codes rounded to
+/// nearest even, dequantised to FP16. The host mirror of `attn_paged_latent_write_int8` and of
+/// `dequant_i8x8_fast`.
+pub(super) fn int8_group64_roundtrip(row: &[f32]) -> Vec<f32> {
+    row.chunks(onecat_plan::GLM_KV_SCALE_GROUP)
+        .flat_map(|group| {
+            let amax = group.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let (scale, inv_scale) = if amax > 1e-8 {
+                (amax * (1.0 / 127.0), 127.0 / amax)
+            } else {
+                (1.0, 0.0)
+            };
+            group
+                .iter()
+                .map(move |v| {
+                    let code = (v * inv_scale).round_ties_even().clamp(-127.0, 127.0);
+                    dequantised(code, scale)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
 
 /// The latent rows of positions `positions` of one sequence as the device cache holds them
 /// (dequantised the way the attention reads them): the device's own rows, not a host rounding of

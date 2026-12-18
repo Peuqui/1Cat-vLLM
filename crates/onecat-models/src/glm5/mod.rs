@@ -4,7 +4,6 @@
 // Built layer by layer on the shared blocks; every part is checked against an independent
 // reference before the next is added.
 
-use anyhow::Result;
 use onecat_ops::{DeviceMutPtr, DeviceView, OnecatStream, Session};
 use onecat_plan::GLM_WORKSPACE_BYTES;
 
@@ -105,13 +104,6 @@ pub struct Glm5Workspace(DeviceView);
 
 impl Glm5Workspace {
     pub const BYTES: usize = GLM_WORKSPACE_BYTES;
-
-    /// A workspace with an allocation of its own.
-    pub fn new(sess: &Session) -> Result<Self> {
-        Ok(Self(DeviceView::of(std::sync::Arc::new(
-            sess.alloc_buffer(Self::BYTES)?,
-        ))))
-    }
 
     /// The workspace at its place in the stage's scratch allocation (`Self::BYTES` long).
     pub(super) fn from_view(view: DeviceView) -> Self {
