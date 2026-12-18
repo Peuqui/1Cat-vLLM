@@ -634,6 +634,12 @@ void test_attention_contracts(OnecatStream stream) {
   CHECK(run_attention(b, 0, stream) == ONECAT_OK, "valid call again: %s", onecat_last_error());
   ONECAT_OK_OR_EXIT(onecat_stream_sync(stream));
   free_attention(b);
+
+  // A stream without a device (null stream: device -1, like a device past kMaxCapsDevices) has no
+  // capabilities to pick the kernel by; it is rejected, not run as Volta.
+  const OnecatSpecPagedGqaDesc no_work{};
+  CHECK(onecat_spec_paged_gqa_fp16(&no_work, nullptr) == ONECAT_ERR_INVALID_ARG,
+        "a stream without a valid device must be rejected");
 }
 
 }  // namespace

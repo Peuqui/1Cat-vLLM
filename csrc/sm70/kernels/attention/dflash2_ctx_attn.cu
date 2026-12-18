@@ -5,9 +5,8 @@
 
 #include "dflash2_ctx_attn_common.cuh"
 #include "dflash2_ctx_attn_sm75.h"
-#include "../common/device_caps.hpp"
+#include "../common/func_attr_once.hpp"
 
-#include <atomic>
 
 namespace {
 
@@ -939,18 +938,6 @@ dflash2_ctx_kv_norm_rope_write_layer_d128_kernel(
 
 namespace onecat::dflash2_detail {
 
-// Sets the preferred shared-memory carveout of `kernel` once per device; `done_mask` holds one bit
-// per device (thread-safe, like the carveout of the grouped GQA decode kernel).
-template <typename Kernel>
-static void set_carveout_once(std::atomic<uint32_t>& done_mask, Kernel kernel, int device,
-                       int percent) {
-  if (device < 0 || device >= 32) return;
-  const uint32_t bit = 1u << device;
-  if ((done_mask.load(std::memory_order_relaxed) & bit) != 0u) return;
-  cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, percent);
-  done_mask.fetch_or(bit, std::memory_order_relaxed);
-}
-
 OnecatStatus spec_paged_gqa_fp16_arch(const OnecatSpecPagedGqaDesc* desc,
                                       int target_dev, cudaStream_t cu_stream,
                                       onecat::sm70::KernelArch arch) {
@@ -1076,9 +1063,13 @@ OnecatStatus spec_paged_gqa_fp16_arch(const OnecatSpecPagedGqaDesc* desc,
           "onecat_spec_paged_gqa_fp16(h1,sm75)");
     }
     // The shared-memory carveout is a Volta setting; the Turing kernels above do not use it.
-    static std::atomic<uint32_t> h1_carveout_devices{0u};
-    set_carveout_once(h1_carveout_devices, dflash2_paged_gqa_m8_h1_kt16_w4_kernel,
-                      target_dev, 100);
+    static onecat::sm70::FuncAttrOnce h1_carveout;
+    const OnecatStatus carveout_status = h1_carveout.ensure(
+        reinterpret_cast<const void*>(dflash2_paged_gqa_m8_h1_kt16_w4_kernel), target_dev, 0, 100,
+        "onecat_spec_paged_gqa_fp16(h1)");
+    if (carveout_status != ONECAT_OK) {
+      return carveout_status;
+    }
     dflash2_paged_gqa_m8_h1_kt16_w4_kernel<<<grid, 128, 0, cu_stream>>>(a);
     return onecat::detail::check_cuda(cudaGetLastError(),
                                       "onecat_spec_paged_gqa_fp16(h1)");
@@ -1091,9 +1082,13 @@ OnecatStatus spec_paged_gqa_fp16_arch(const OnecatSpecPagedGqaDesc* desc,
         onecat::sm75::launch_dflash2_paged_gqa_m8(a, false, grid, cu_stream),
         "onecat_spec_paged_gqa_fp16(sm75)");
   }
-  static std::atomic<uint32_t> g4_carveout_devices{0u};
-  set_carveout_once(g4_carveout_devices, dflash2_paged_gqa_m8_g4_kt16_w8_kernel, target_dev,
-                    66);
+  static onecat::sm70::FuncAttrOnce g4_carveout;
+  const OnecatStatus carveout_status = g4_carveout.ensure(
+      reinterpret_cast<const void*>(dflash2_paged_gqa_m8_g4_kt16_w8_kernel), target_dev, 0, 66,
+      "onecat_spec_paged_gqa_fp16");
+  if (carveout_status != ONECAT_OK) {
+    return carveout_status;
+  }
   dflash2_paged_gqa_m8_g4_kt16_w8_kernel<<<grid, 256, 0, cu_stream>>>(a);
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_spec_paged_gqa_fp16");
@@ -1106,6 +1101,11 @@ extern "C" {
 OnecatStatus onecat_spec_paged_gqa_fp16(const OnecatSpecPagedGqaDesc* desc,
                                         OnecatStream stream) {
   const int device = onecat::detail::unwrap_stream_device(stream);
+  if (!onecat::sm70::device_caps(device).valid) {
+    onecat::detail::set_last_error(
+        "onecat_spec_paged_gqa_fp16: capabilities of device %d unavailable", device);
+    return ONECAT_ERR_INVALID_ARG;
+  }
   return onecat::dflash2_detail::spec_paged_gqa_fp16_arch(
       desc, device, onecat::detail::unwrap_stream(stream),
       onecat::sm70::kernel_arch(onecat::sm70::device_caps(device)));
