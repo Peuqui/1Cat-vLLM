@@ -7,7 +7,7 @@ use onecat_ops::DeviceInfo;
 use tracing::info;
 
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy, probe_onecw_pack};
-use crate::capacity::VramBudget;
+use crate::capacity::{VramBudget, blocks_for_context};
 use crate::config::{EngineConfig, KvCodecKind};
 use crate::generic_budget::compute_generic_vram_budget;
 use crate::glm_budget::validate_glm_geometry;
@@ -268,7 +268,7 @@ fn evaluate_for_concurrency(
     let mut cfg = config.clone();
     cfg.max_concurrency = max_concurrency.max(1);
     let min_kv_blocks = if cfg.max_context > 0 {
-        cfg.max_context.div_ceil(cfg.block_size).saturating_add(1)
+        blocks_for_context(cfg.max_context, cfg.block_size)
     } else {
         512
     };

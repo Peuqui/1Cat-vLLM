@@ -233,7 +233,13 @@ impl ContinuousScheduler {
                 });
             }
 
-            self.maybe_plan_gdn_save(idx, end, &mut save_gdn_copies, &mut pending_gdn_saves);
+            self.maybe_plan_gdn_save(
+                idx,
+                end,
+                &mut save_gdn_copies,
+                &mut pending_gdn_saves,
+                &pinned_restore_hashes,
+            );
             let bt = self.kv_pool.block_table(seq_id).unwrap_or(&[]).to_vec();
             max_blocks = max_blocks.max(bt.len());
             block_tables_tmp.push(bt);

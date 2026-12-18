@@ -720,3 +720,29 @@ fn rsi0060_and_rsi0012_suppress_single_block_split_stub_and_dangling_hybrid_kv_b
     );
     assert_eq!(sched_cancel.kv_blocks_free(), 512);
 }
+
+/// Periodic mid-prompt checkpoints are planned at every slot count: they take only free slots or
+/// other periodic slots, never an endpoint's, so scarce slots lose nothing, and they let an edit in
+/// the middle of a long document resume from the checkpoint before the edit.
+#[test]
+fn periodic_checkpoints_are_planned_for_every_snapshot_slot_count() {
+    let long_prompt = 30_000;
+    let replay = ((long_prompt - 1) / 16) * 16;
+    for slots in [3, 7, 8, 16] {
+        let sched = ContinuousScheduler::new(
+            PagedKvPool::new(8192, 16, true),
+            ACTIVE_GDN_SLOTS,
+            1,
+            1024,
+            33_280,
+            true,
+            0,
+            0,
+            vec![63],
+        )
+        .with_default_hybrid_prefix_cache(PREFIX_GDN_START, slots);
+        let (targets, periodic) = sched.plan_hybrid_checkpoints(long_prompt, 16, 0, &[]);
+        assert!(!periodic.is_empty(), "{slots} slots: targets={targets:?}");
+        assert!(targets.contains(&replay), "{slots} slots");
+    }
+}

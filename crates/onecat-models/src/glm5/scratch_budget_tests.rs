@@ -175,7 +175,7 @@ fn state_slots_match_the_planner() -> Result<()> {
     let max_batch = 4;
     let pool = HybridGdnPool::alloc(
         &sess,
-        &spec.kda.pool_config(1, max_batch),
+        &spec.kda.pool_config(1, max_batch, 0),
         sess.compute_stream(),
     )?;
     assert_eq!(pool.phys_total_slots as u64, glm_state_slots(max_batch));

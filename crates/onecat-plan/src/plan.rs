@@ -4,12 +4,13 @@
 use anyhow::{Result, bail};
 use onecat_ops::DeviceInfo;
 use serde::{Deserialize, Serialize};
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::accel::{
     AccelerationProfile, AccelerationRegistry, SpecAccelPolicy, spec_dynamic_active,
 };
 use crate::backend::ArchBackend;
+use crate::capacity::native_context_tokens;
 use crate::config::{EngineConfig, HostMemory, KvCodecKind};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
@@ -535,11 +536,7 @@ impl SM70ExecutionPlan {
             Vec::new()
         };
 
-        let native_ctx = if model_cfg.max_position_embeddings > 0 {
-            model_cfg.max_position_embeddings
-        } else {
-            32_768
-        };
+        let native_ctx = native_context_tokens(model_cfg);
         let resolved_max_context = if config.max_context > 0 {
             config.max_context
         } else {
@@ -560,6 +557,15 @@ impl SM70ExecutionPlan {
             effective.kv_codec,
         ) {
             warn!("{msg}");
+        }
+        if let Some(pp) = pp_stages.as_ref().filter(|pp| pp.prefix_slots > 0) {
+            info!(
+                max_context = resolved_max_context,
+                requested_max_context = config.max_context,
+                snapshot_slots = pp.prefix_slots,
+                kv_blocks = vram.num_kv_blocks,
+                "prefix cache: snapshot slots planned after the requested context"
+            );
         }
 
         let prefix_cache_unavailable =

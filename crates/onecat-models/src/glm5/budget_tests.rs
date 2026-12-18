@@ -7,7 +7,8 @@
 
 use anyhow::Result;
 use onecat_plan::{
-    ModelConfig, indexer_ring_tokens, kda_slot_bytes, mla_kv_bytes_per_block, mla_slot_bytes,
+    ModelConfig, glm_state_slots, indexer_ring_tokens, kda_slot_bytes, mla_kv_bytes_per_block,
+    mla_slot_bytes,
 };
 
 use super::stage_tests::{checkpoint, session};
@@ -65,11 +66,49 @@ fn kda_budget_formula_matches_the_allocation() -> Result<()> {
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
     let spec = Glm5LayerSpec::from_model_config(&cfg);
     let sess = session()?;
-    let pool = HybridGdnPool::alloc(&sess, &spec.kda.pool_config(1, 4), sess.compute_stream())?;
+    let pool = HybridGdnPool::alloc(&sess, &spec.kda.pool_config(1, 4, 0), sess.compute_stream())?;
     let layer = &pool.layers[0];
     assert_eq!(
         ((layer.conv_state.len() + layer.ssm_state.len()) / pool.phys_total_slots) as u64,
         kda_slot_bytes(&cfg)
     );
+    Ok(())
+}
+
+/// The snapshot slots of the prefix cache are more slots of the KDA state; the
+/// planner counts them per KDA layer at `kda_slot_bytes` each.
+#[test]
+fn kda_snapshot_slots_match_the_planner() -> Result<()> {
+    let Some(checkpoint) = checkpoint() else {
+        return Ok(());
+    };
+    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let spec = Glm5LayerSpec::from_model_config(&cfg);
+    let sess = session()?;
+    let (max_batch, prefix) = (4, 6);
+    let pool = HybridGdnPool::alloc(
+        &sess,
+        &spec.kda.pool_config(3, max_batch, prefix),
+        sess.compute_stream(),
+    )?;
+    assert_eq!(pool.prefix_slots, prefix);
+    assert_eq!(
+        pool.phys_total_slots as u64,
+        glm_state_slots(max_batch) + prefix as u64
+    );
+    for layer in &pool.layers {
+        assert_eq!(
+            (layer.conv_state.len() + layer.ssm_state.len()) as u64,
+            (glm_state_slots(max_batch) + prefix as u64) * kda_slot_bytes(&cfg)
+        );
+    }
+    // No snapshot slots without prefix cache.
+    let plain = HybridGdnPool::alloc(
+        &sess,
+        &spec.kda.pool_config(3, max_batch, 0),
+        sess.compute_stream(),
+    )?;
+    assert_eq!(plain.prefix_slots, 0);
+    assert_eq!(plain.phys_total_slots as u64, glm_state_slots(max_batch));
     Ok(())
 }

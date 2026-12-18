@@ -126,9 +126,11 @@ impl ModelFamily {
                 // NoPE MLA and KDA: positions never enter the attention, no rope deltas exist.
                 supports_decode_graph_with_rope_deltas: false,
                 supports_pipeline_parallel: true,
-                // KDA recurrent state and the indexer's pooled keys are not GDN snapshots.
+                // The KDA state is saved and restored with the shared `HybridGdnPool` snapshots.
+                // The indexer's pooled keys live in the KV blocks and its tail ring is empty at
+                // every block boundary (a multiple of the pool), so it needs no snapshot.
                 has_non_gdn_recurrent_prefix_state: true,
-                restores_recurrent_prefix_state: false,
+                restores_recurrent_prefix_state: true,
                 extra_eos_token_ids: &[],
                 uses_deepseek_prompt_format: false,
                 bos_prefix: None,

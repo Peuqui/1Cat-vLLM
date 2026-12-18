@@ -38,6 +38,8 @@ mod mlp;
 mod moe;
 #[cfg(test)]
 mod moe_tests;
+#[cfg(test)]
+mod prefix_tests;
 mod runner;
 #[cfg(test)]
 mod runner_graph_tests;

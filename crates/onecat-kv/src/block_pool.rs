@@ -789,6 +789,8 @@ fn div_ceil(a: usize, b: usize) -> usize {
     if a == 0 { 0 } else { a.div_ceil(b) }
 }
 
+#[path = "block_pool_lineage.rs"]
+mod lineage;
 #[cfg(test)]
 #[path = "block_pool_tests.rs"]
 mod tests;

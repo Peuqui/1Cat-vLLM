@@ -10,7 +10,9 @@ use onecat_kv::{
 use crate::request::{GenerateRequest, VisionImageInput};
 
 use super::ContinuousScheduler;
-use super::hybrid_checkpoint::touch_resident_ancestors;
+use super::hybrid_checkpoint::{
+    DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS, touch_resident_ancestors,
+};
 use super::vision_prefix::{common_multimodal_prefix_len, image_spans};
 
 pub(super) struct AdmittedPrefixPlan {
@@ -42,6 +44,20 @@ impl ContinuousScheduler {
             self.hybrid_cache = Some(HybridPrefixCache::new_gdn(slot_start, num_prefix_slots));
         }
         self
+    }
+
+    /// Attaches the hybrid prefix cache with the default checkpoint retention policy (periodic
+    /// checkpoints every `DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS`): the single construction path
+    /// of the engine.
+    pub fn with_default_hybrid_prefix_cache(
+        self,
+        slot_start: i32,
+        num_prefix_slots: usize,
+    ) -> Self {
+        let policy = SparseCheckpointPolicy::sparse_default()
+            .with_retention_interval(DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS);
+        self.with_hybrid_prefix_cache(slot_start, num_prefix_slots)
+            .with_sparse_checkpoint_policy(policy)
     }
 
     /// Configures the anti-starvation aging threshold (in bypass/wait steps) for LPM admission.
@@ -78,6 +94,21 @@ impl ContinuousScheduler {
         self.prefix_cache_lookups
     }
 
+    /// Tells the KV pool which blocks carry a hybrid checkpoint, so that under memory pressure it
+    /// drops chains no checkpoint can resume from before chains one can (`RadixCache::evict_blocks`).
+    pub(super) fn flush_state_anchors(&mut self) {
+        let Some(ref mut hc) = self.hybrid_cache else {
+            return;
+        };
+        for (block_hash, anchored) in hc.take_anchor_events() {
+            if anchored {
+                self.kv_pool.mark_state_anchor(block_hash);
+            } else {
+                self.kv_pool.clear_state_anchor(block_hash);
+            }
+        }
+    }
+
     pub(super) fn sync_hybrid_evictions(&mut self) {
         let evicted = self.kv_pool.take_evicted_hashes();
         if evicted.is_empty() {
@@ -102,6 +133,7 @@ impl ContinuousScheduler {
                 }
             }
         }
+        self.flush_state_anchors();
     }
 
     pub(super) fn unpin_hybrid_hash(&mut self, block_hash: u64) {
@@ -534,7 +566,7 @@ impl ContinuousScheduler {
                     && let Some(dst_slot) = self
                         .hybrid_cache
                         .as_mut()
-                        .and_then(HybridPrefixCache::alloc_checkpoint_slot)
+                        .and_then(|hc| hc.alloc_checkpoint_slot(&self.kv_pool))
                 {
                     l2_attempted = true;
                     let (m, mut prefetch_ops) = self.register_kv_prefix_with_l2(
@@ -562,8 +594,9 @@ impl ContinuousScheduler {
                                 m.cached_tokens,
                                 HybridStateKind::GdnSlot(dst_slot),
                             );
-                            hc.pin(boundary_hash);
+                            hc.pin_for_restore(boundary_hash);
                         }
+                        self.flush_state_anchors();
                         self.prefix_cache_hits += 1;
                         self.prefix_cache_hit_tokens += m.cached_tokens as u64;
                         return Ok(AdmittedPrefixPlan {
@@ -616,7 +649,7 @@ impl ContinuousScheduler {
                     );
                     if let Some(ref mut hc) = self.hybrid_cache {
                         touch_resident_ancestors(hc, resident, matched_blocks, bs);
-                        hc.pin(boundary_hash);
+                        hc.pin_for_restore(boundary_hash);
                     }
                     self.prefix_cache_hits += 1;
                     self.prefix_cache_hit_tokens += m.cached_tokens as u64;
@@ -661,7 +694,7 @@ impl ContinuousScheduler {
                         );
                         if let Some(ref mut hc) = self.hybrid_cache {
                             touch_resident_ancestors(hc, resident, shorter_blocks, bs);
-                            hc.pin(shorter_hash);
+                            hc.pin_for_restore(shorter_hash);
                         }
                         self.prefix_cache_hits += 1;
                         self.prefix_cache_hit_tokens += m2.cached_tokens as u64;

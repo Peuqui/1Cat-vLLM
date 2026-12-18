@@ -36,6 +36,7 @@ pub(super) fn config() -> Glm5RunnerConfig {
     Glm5RunnerConfig {
         max_step_tokens: MAX_STEP_TOKENS,
         max_batch: MAX_BATCH,
+        prefix_slots: 0,
         max_context: MAX_CONTEXT,
         block_size: BLOCK_SIZE,
         kv_blocks: BLOCK_TABLE.len() + 1,
@@ -251,7 +252,7 @@ fn first_stage_runner_matches_the_stage() -> Result<()> {
         num_blocks: BLOCK_TABLE.len() as i32,
         indexer_ring: 16,
     };
-    let pool = HybridGdnPool::alloc(&sess, &reference.kda_pool_config(MAX_BATCH), stream)?;
+    let pool = HybridGdnPool::alloc(&sess, &reference.kda_pool_config(MAX_BATCH, 0), stream)?;
     let scratch = Glm5StageScratch::new(&sess, &reference, &cap, stream)?;
     let state = Glm5StageState::new(&sess, &reference, &cap, &pool, stream)?;
 
@@ -355,7 +356,7 @@ fn last_stage_runner_matches_stage_and_head() -> Result<()> {
         num_blocks: BLOCK_TABLE.len() as i32,
         indexer_ring: 16,
     };
-    let pool = HybridGdnPool::alloc(&sess, &reference.kda_pool_config(MAX_BATCH), stream)?;
+    let pool = HybridGdnPool::alloc(&sess, &reference.kda_pool_config(MAX_BATCH, 0), stream)?;
     let scratch = Glm5StageScratch::new(&sess, &reference, &cap, stream)?;
     let state = Glm5StageState::new(&sess, &reference, &cap, &pool, stream)?;
     let head = Glm5Head::new(

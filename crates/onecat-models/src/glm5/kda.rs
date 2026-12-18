@@ -62,9 +62,16 @@ impl Glm5KdaSpec {
         self.num_heads as usize * (self.head_dim as usize).pow(2) * 4
     }
 
-    /// Geometry of a `HybridGdnPool` holding the state of `num_layers` KDA layers. q, k and v share
-    /// one width, so the pool's `2 * K + V` convolution channels are the KDA's `3 * inner`.
-    pub fn pool_config(&self, num_layers: usize, usable_slots: usize) -> GdnPoolConfig {
+    /// Geometry of a `HybridGdnPool` holding the state of `num_layers` KDA layers, with `usable_slots`
+    /// sequence slots and `prefix_slots` snapshot slots for the prefix cache. q, k and v share one
+    /// width, so the pool's `2 * K + V` convolution channels are the KDA's `3 * inner`.
+    pub fn pool_config(
+        &self,
+        num_layers: usize,
+        usable_slots: usize,
+        prefix_slots: usize,
+    ) -> GdnPoolConfig {
+        let snapshot_bytes = num_layers * (self.conv_slot_bytes() + self.ssm_slot_bytes());
         GdnPoolConfig {
             num_layers,
             k_heads_local: self.num_heads,
@@ -74,8 +81,9 @@ impl Glm5KdaSpec {
             conv_kernel: self.conv_width,
             usable_slots,
             phys_usable_slots: 0,
-            enable_prefix_cache: false,
-            prefix_budget_bytes: 0,
+            enable_prefix_cache: prefix_slots > 0,
+            // The pool turns a byte budget into whole snapshots; this one holds exactly `prefix_slots`.
+            prefix_budget_bytes: prefix_slots * snapshot_bytes,
         }
     }
 

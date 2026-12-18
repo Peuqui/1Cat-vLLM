@@ -8,8 +8,10 @@
 // - O(matched_blocks) read-only `match_prefix_len` for LPM scheduler admission
 // - Shared-prefix split boundary detection for sparse recurrent-state checkpointing
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
+mod anchors;
+mod lineage;
 mod ops;
 #[cfg(test)]
 mod tests;
@@ -307,6 +309,9 @@ pub(super) struct RadixNode {
     pub(super) lock_ref: u32,
     pub(super) last_access_tick: u64,
     pub(super) hit_count: u64,
+    /// Blocks `keys[..last_anchor_len]` end at the node's last state anchor (`0` = none): a hybrid
+    /// model can only resume at an anchored block, so `keys[last_anchor_len..]` is worthless.
+    pub(super) last_anchor_len: usize,
 }
 
 /// Pure-Rust compressed RadixTree for paged KV block prefix sharing & leaf-first Tree-LRU
@@ -318,6 +323,10 @@ pub struct RadixCache {
     pub(super) hash_to_node: HashMap<u64, NodeId>,
     /// Exact set of evictable zero-ref leaf nodes ordered by `(last_access_tick, node_id)`.
     pub(super) evictable_leaves: BTreeSet<(u64, NodeId)>,
+    /// Subset of `evictable_leaves` with blocks behind their last state anchor (worthless tail).
+    pub(super) evictable_wasteful: BTreeSet<(u64, NodeId)>,
+    /// Block hashes that carry a recurrent-state checkpoint (see [`RadixCache::set_state_anchor`]).
+    pub(super) anchors: HashSet<u64>,
     pub(super) total_blocks: usize,
     pub(super) evictable_blocks: usize,
     pub(super) live_nodes: usize,
@@ -340,12 +349,15 @@ impl RadixCache {
             lock_ref: 0,
             last_access_tick: 0,
             hit_count: 0,
+            last_anchor_len: 0,
         };
         Self {
             nodes: vec![Some(root)],
             free_ids: Vec::new(),
             hash_to_node: HashMap::new(),
             evictable_leaves: BTreeSet::new(),
+            evictable_wasteful: BTreeSet::new(),
+            anchors: HashSet::new(),
             total_blocks: 0,
             evictable_blocks: 0,
             live_nodes: 0,

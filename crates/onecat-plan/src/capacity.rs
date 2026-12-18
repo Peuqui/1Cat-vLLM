@@ -23,6 +23,22 @@ pub struct ContextCapacityBounds {
 /// One usable block and the reserved padding block that graph replay points idle rows at.
 pub const MIN_KV_BLOCKS: usize = 2;
 
+/// KV blocks a context of `tokens` needs: its blocks plus the reserved graph-padding block. The one
+/// formula for "does this context fit", shared by the concurrency search and the GLM snapshot
+/// planner; `kv_capacity_tokens` is the inverse (`(blocks - 1) * block_size`).
+pub(crate) fn blocks_for_context(tokens: usize, block_size: usize) -> usize {
+    tokens.div_ceil(block_size).saturating_add(1)
+}
+
+/// The context the model itself supports; 32 768 when its config does not say.
+pub(crate) fn native_context_tokens(model_cfg: &ModelConfig) -> usize {
+    if model_cfg.max_position_embeddings > 0 {
+        model_cfg.max_position_embeddings
+    } else {
+        32_768
+    }
+}
+
 /// The one formula for the KV bytes a card can still spend once its weight arena is loaded, shared
 /// by the single-process rank budget and every pipeline stage's own budget. Returns the usable
 /// limit (the pre-load limit, lowered to what is really free), the weights counted (the real arena
@@ -255,7 +271,12 @@ impl SM70ExecutionPlan {
         let gib = 1024.0 * 1024.0 * 1024.0;
         let prefix_cache_str = match &self.prefix_cache_unavailable {
             Some(reason) => format!("false (unavailable: {reason})"),
-            None => self.enable_prefix_cache.to_string(),
+            None => match self.pp_stages.as_ref().map(|pp| pp.prefix_slots) {
+                Some(slots) if self.enable_prefix_cache && slots > 0 => {
+                    format!("true ({slots} snapshot slots)")
+                }
+                _ => self.enable_prefix_cache.to_string(),
+            },
         };
         let buckets_str = if self.graph_buckets.is_empty() {
             "disabled".to_string()

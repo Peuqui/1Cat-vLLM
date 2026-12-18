@@ -160,7 +160,7 @@ fn hicache_hybrid_gdn_snapshot_eviction_and_bit_exact_restore() {
     pool.append_slots(1, prompt_a.len()).unwrap();
     pool.commit_prefix_blocks(1, &prompt_a);
     let hashes_a = pool.compute_block_hashes(&prompt_a);
-    let gdn_slot_a = hybrid.alloc_checkpoint_slot().unwrap();
+    let gdn_slot_a = hybrid.alloc_checkpoint_slot(&pool).unwrap();
     let expected_gdn_bytes = vec![0x5Au8, 0xC3, 0x7E, 0x11, 0x42, 0x99, 0x01, 0xFF];
     hybrid.insert_checkpoint(hashes_a[1], 8, HybridStateKind::GdnSlot(gdn_slot_a));
     pool.free_sequence(1);
@@ -199,7 +199,7 @@ fn hicache_hybrid_gdn_snapshot_eviction_and_bit_exact_restore() {
     assert_eq!((peek.l1_blocks, peek.l2_blocks), (0, 2));
     assert!(pool.hicache().unwrap().has_gdn_snapshot(hashes_a[1]));
 
-    let dst_gdn_slot = hybrid.alloc_checkpoint_slot().unwrap();
+    let dst_gdn_slot = hybrid.alloc_checkpoint_slot(&pool).unwrap();
     let key = PrefixKey::from_tokens(&prompt_a2[..8], 4);
     let (pm, prefetch_ops) = pool
         .register_sequence_with_l2_key(3, &key, prompt_a2.len(), 2, |h| {

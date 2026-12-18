@@ -7,7 +7,7 @@ use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use onecat_kv::{HiCacheEvictOp, HiCachePrefetchOp, PagedKvPool, SparseCheckpointPolicy};
+use onecat_kv::{HiCacheEvictOp, HiCachePrefetchOp, PagedKvPool};
 use onecat_models::blocks::{PoolingStrategy, step_io};
 use onecat_models::{
     ModelRunner, MtpRoundInput, MtpSyncInput, PrefillLaneRunner, StepCancelGate, StepInput,
@@ -24,7 +24,6 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::request::{GenerateRequest, SamplingParams, TokenLogprobInfo, TokenMaskProvider};
-use crate::scheduler::hybrid_checkpoint::DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS;
 use crate::scheduler::{ContinuousScheduler, PenaltyHistoryCsr};
 
 use super::telemetry::{
@@ -172,11 +171,8 @@ impl SchedulerRebuildConfig {
         .with_spec_dynamic(self.spec_dynamic)
         .with_ngram_prefix_seed(self.uses_ngram_drafter && active_mtp_steps > 0);
         if allow_prefix_reuse && self.has_recurrent_state && num_gdn_prefix_slots > 0 {
-            let policy = SparseCheckpointPolicy::sparse_default()
-                .with_retention_interval(DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS);
             scheduler = scheduler
-                .with_hybrid_prefix_cache(gdn_prefix_slot_start, num_gdn_prefix_slots)
-                .with_sparse_checkpoint_policy(policy);
+                .with_default_hybrid_prefix_cache(gdn_prefix_slot_start, num_gdn_prefix_slots);
         }
         let per_rank_bytes = hicache_per_rank_bytes(self.hicache_cpu_gb, self.tp_size);
         let eff_bpb =
