@@ -13,6 +13,7 @@
 #include "onecat/types.h"
 #include "kernels/common/sm70_common.cuh"
 #include "kernels/norm_quant/hc_common.cuh"
+#include "kernels/gemm/fp8_qpn8_gen_k_sm75.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -2485,6 +2486,25 @@ bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
 
     if (!check_mat(h_w0, d_o0.ptr, tc.n0, tc.alpha, tc.label, 0.03, 0.9995))
       return false;
+// The Turing generic-K kernel covers 8 token rows per launch: other M must be rejected before any
+// launch (so this runs on every card, no kernel image is needed).
+bool test_int8_qpn8_gen_k_sm75_rejects_other_m() {
+  const onecat::sm70::fp8_detail::SplitOutPod pod{};
+  for (const int32_t m : {-1, 0, 9, 16, 64}) {
+    const OnecatStatus st =
+        onecat::sm75::launch_int8_qpn8_gen_k(nullptr, nullptr, nullptr, nullptr, pod, 1024, m, 4096,
+                                             1.0f, false, nullptr);
+    if (st != ONECAT_ERR_INVALID_ARG) {
+      std::fprintf(stderr, "[FAIL] int8_qpn8_gen_k_sm75 m=%d: status %d, expected INVALID_ARG\n",
+                   static_cast<int>(m), static_cast<int>(st));
+      ++g_failures;
+      return false;
+    }
+  }
+  std::printf("[PASS] int8_qpn8_gen_k_sm75 rejects m outside 1..8\n");
+  return true;
+}
+
     if (tc.n1 > 0) {
       if (!check_mat(h_w1, d_o1.ptr, tc.n1, tc.alpha,
                      "int8_qpn8_wmma M=64 split out1", 0.03, 0.9995))
@@ -6315,6 +6335,7 @@ int main() {
   if (onecat_device_query(0, &info) == ONECAT_OK) {
     std::printf("Device 0: %s (sm_%d%d, %d SMs, %.1f GiB VRAM)\n", info.name,
                 info.sm_major, info.sm_minor, info.sm_count,
+  test_int8_qpn8_gen_k_sm75_rejects_other_m();
                 static_cast<double>(info.total_vram_bytes) /
                     (1024.0 * 1024.0 * 1024.0));
   }

@@ -9,8 +9,8 @@
 
 namespace onecat::sm75 {
 
-// Same arguments as the Volta launch of int8_qpn8_tile16_gen_k_kernel with RowGroups 1:
-// `total_n / 16` CTAs, one warp group per 128-K block.
+// Same arguments as the Volta launch of int8_qpn8_tile16_gen_k_kernel: `total_n / 16` CTAs, one
+// warp group per 128-K block. `m` must be in 1..8 (ONECAT_ERR_INVALID_ARG otherwise).
 OnecatStatus launch_int8_qpn8_gen_k(
     const half* input, const uint8_t* codes, const half* group_scales,
     half* output, const onecat::sm70::fp8_detail::SplitOutPod& split_pod,
