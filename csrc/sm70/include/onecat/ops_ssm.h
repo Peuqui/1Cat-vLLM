@@ -300,8 +300,9 @@ OnecatStatus onecat_kda_gated_rmsnorm(const void* x_fp32, const void* gate,
 // same FP32 [num_tokens, num_heads, head_dim] values as onecat_kda_recurrent_forward (rows of a skipped
 // sequence stay untouched), `ssm_state` of every used slot is updated in place. `qkv` and `workspace` must be
 // 16-byte aligned and `qkv_row_stride` a multiple of 8 (V is read as 16-byte vectors). The recurrence needs
-// 61056 bytes of dynamic shared memory per block, below the 64 KiB of Turing; a device that offers less
-// answers ONECAT_ERR_UNSUPPORTED.
+// 61056 bytes (Volta kernel, mma.m8n8k4) or 65152 bytes (Turing kernel, mma.m16n8k8) of dynamic shared
+// memory per block, both within the 64 KiB of Turing; the kernel follows the architecture of the device of
+// the stream, and a device that offers less answers ONECAT_ERR_UNSUPPORTED.
 typedef struct OnecatKdaChunkDesc {
   const void* qkv;       // [num_tokens, 3 * num_heads * head_dim] FP16 after the short conv: q | k | v
   const void* g_raw;     // [num_tokens, num_heads * head_dim] FP16 raw gate input

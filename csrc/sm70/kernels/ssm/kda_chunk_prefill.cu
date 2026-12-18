@@ -17,25 +17,22 @@
 //
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python headers. Zero env lookups. lmem == 0.
 
-#include "../common/device_caps.hpp"
-#include "../common/sm70_common.cuh"
-#include "chunk_wy_common.cuh"
+#include "kda_chunk_dispatch.hpp"
+#include "kda_chunk_recurrent_common.cuh"
+#include "kda_chunk_recurrent_sm75.h"
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <mutex>
 
 namespace {
 
 using namespace onecat::chunk_wy;
+using namespace onecat::kda_chunk;
 using onecat::sm70::sigmoid_f32;
 using onecat::sm70::warp_reduce_sum;
 
-constexpr int kHeadDim = 128;
 constexpr int kLanes = 32;
 constexpr int kKeysPerLane = kHeadDim / kLanes;  // 4
-constexpr int kChunk = 64;
 constexpr int kPrepThreads = kHeadDim;  // one thread per channel, four warps
 constexpr float kL2Eps = 1e-6f;          // as kda_recurrent.cu
 constexpr float kRcpLn2 = 1.4426950408889634f;
@@ -487,38 +484,221 @@ __global__ __launch_bounds__(kInverseThreads, 2) void kda_chunk_inverse_kernel(
   onecat::chunk_wy::store_a_bar(sm.tile, sm.beta, a_bar_out, head_tok, len, tid);
 }
 
-// ---- Recurrence over the chunks of one (head, V slice) ----
+// ---- Recurrence over the chunks of one (head, V slice): Volta fragments (mma.m8n8k4) ----
 //
-// The algebra of one chunk with the state H [K = 128][V] (K rows live in the registers, as in the GDN
-// recurrence kernel gdn_chunk_recurrent_sm70_kernel, whose software pipeline this follows):
-//   u  = V - K~ H_old                (K~ = k 2^G: the decay of every channel up to the token)
-//   vd = A_bar u
-//   O  = Q~ H_old + P vd             (Q~ = q 2^G, P = Aqk)
-//   H  = diag_K(2^G_last) H_old + Kg^T vd      (Kg = k 2^(G_last - G))
-// The GDN kernel scales the whole state with one scalar and the rows of K / Q with 2^G of the token;
-// here the channel gate is already inside the three FP16 tiles, so the only gate work left is the
-// scale of the K rows of the register state by 2^G_last (GdnMma8x32::scale_rows) and there is no
-// vn = vd * grev pass. H_old goes to the tensor cores as FP16 with the dynamic scale of 8 V columns
-// (slice_q_scale, as GDN).
+// The chunk loop, the operand prefetch and the staging are shared with the Turing kernel
+// (kda_chunk_recurrent_common.cuh); this policy holds what depends on the m8n8k4 fragment layouts. The
+// channel gate is already inside the three FP16 tiles, so the only gate work left is the scale of the K
+// rows of the register state by 2^G_last (GdnMma8x32::scale_rows) and there is no vn = vd * grev pass
+// (unlike the GDN recurrence kernel, gdn_chunk_recurrent_sm70_kernel, whose software pipeline this follows).
 //
-// Schedule (GDN ScheduleMode 2): 4 CTAs per head, 32 V columns each, 256 threads, one CTA per SM.
 // Shared memory: two tile buffers shared in time (Turing allows 64 KiB per block): `s_a` holds K~ for
 // the u product and is overwritten by Q~ after it, `s_b` holds Kg. Three tiles would need 78 KiB.
-constexpr int kRecThreads = 256;
-constexpr int kRecBv = 32;  // V columns of one CTA
-constexpr int kRecCtasPerHead = kHeadDim / kRecBv;
+// This kernel also runs on Turing when the Turing kernel is not selected (see kda_chunk_dispatch.hpp).
+struct VoltaMma {
+  struct __align__(16) Smem {
+    __half s_a[64][136];  // K~, then Q~ (136 = 128 + 8 halves of padding against bank conflicts)
+    __half s_b[64][136];  // Kg
+    __half s_ap[64][72];  // A_bar, then P
+    __half s_h[128][32];  // H_old scaled to FP16, [K][V slice]
+    __half s_v[64][32];   // V, then u
+    __half s_vd[64][32];  // vd
+    float s_decay[128];   // 2^G_last of the chunk per K channel
+    float warp_max[8][4]; // max |H| per warp and 8-column quad, input of slice_q_scale
+  };
 
-struct __align__(16) RecurrentSmem {
-  __half s_a[64][136];  // K~, then Q~ (136 = 128 + 8 halves of padding against bank conflicts)
-  __half s_b[64][136];  // Kg
-  __half s_ap[64][72];  // A_bar, then P
-  __half s_h[128][32];  // H_old scaled to FP16, [K][V slice]
-  __half s_v[64][32];   // V, then u
-  __half s_vd[64][32];  // vd
-  float s_decay[128];   // 2^G_last of the chunk per K channel
-  float warp_max[8][4]; // max |H| per warp and 8-column quad, input of slice_q_scale
+  struct Lane {
+    int32_t warp, lane, quad, mma_row, r_off, c_b, vn_col, vk, am, kb0, kb1, sb, sr0, sr2;
+    __device__ Lane() {
+      const int32_t tid = static_cast<int32_t>(threadIdx.x);
+      warp = tid >> 5;
+      lane = tid & 31;
+      quad = (lane >> 2) & 3;
+      mma_row = (lane & 3) + ((lane & 16) ? 4 : 0);
+      r_off = ((lane & 16) ? 4 : 0) | (lane & 1);
+      c_b = quad * 8 + (lane & 2);
+      vn_col = quad * 8 + ((lane & 16) ? 4 : 0);
+      vk = lane & 3;
+      am = (lane & 16) ? 4 : 0;
+      kb0 = warp * 16 + am;
+      kb1 = warp * 16 + 8 + am;
+      sb = warp * 8;
+      sr0 = sb + r_off;
+      sr2 = sr0 + 2;
+    }
+  };
+
+  // The 8 V columns of a quad share one dynamic scale; has_h: any quad of the CTA holds a non-zero state.
+  struct Scales {
+    float s_scale = 0.0f, inv_s_scale = 0.0f;
+    bool has_h = false;
+    __device__ __forceinline__ void compute(const float (*warp_max)[4], const Lane& l) {
+      slice_q_scale(warp_max, l.quad, s_scale, inv_s_scale, has_h);
+    }
+  };
+
+  // State [V][K] of the slot: this thread holds K rows kr0 / kr2 of two 8-row tiles (h0, h1).
+  struct State {
+    GdnMma8x32 h0, h1;
+
+    __device__ __forceinline__ void load(const float* st_head, int32_t col_start, const Lane& l) {
+      auto load_h_tile = [&](GdnMma8x32& acc, int32_t kb) {
+        const int32_t kr0 = kb + l.r_off, kr2 = kr0 + 2;
+        auto rd = [&](int32_t kr, int32_t vc) -> float {
+          return __ldg(st_head + static_cast<int64_t>(col_start + vc) * kHeadDim + kr);
+        };
+        acc.v0 = rd(kr0, l.c_b + 0); acc.v1 = rd(kr0, l.c_b + 1);
+        acc.v2 = rd(kr2, l.c_b + 0); acc.v3 = rd(kr2, l.c_b + 1);
+        acc.v4 = rd(kr0, l.c_b + 4); acc.v5 = rd(kr0, l.c_b + 5);
+        acc.v6 = rd(kr2, l.c_b + 4); acc.v7 = rd(kr2, l.c_b + 5);
+      };
+      load_h_tile(h0, l.warp * 16);
+      load_h_tile(h1, l.warp * 16 + 8);
+    }
+
+    __device__ __forceinline__ void store(float* st_head, int32_t col_start, const Lane& l) const {
+      auto store_h_tile = [&](const GdnMma8x32& acc, int32_t kb) {
+        const int32_t kr0 = kb + l.r_off, kr2 = kr0 + 2;
+        auto wr = [&](int32_t kr, int32_t vc, float val) {
+          st_head[static_cast<int64_t>(col_start + vc) * kHeadDim + kr] = val;
+        };
+        wr(kr0, l.c_b + 0, acc.v0); wr(kr0, l.c_b + 1, acc.v1);
+        wr(kr2, l.c_b + 0, acc.v2); wr(kr2, l.c_b + 1, acc.v3);
+        wr(kr0, l.c_b + 4, acc.v4); wr(kr0, l.c_b + 5, acc.v5);
+        wr(kr2, l.c_b + 4, acc.v6); wr(kr2, l.c_b + 5, acc.v7);
+      };
+      store_h_tile(h0, l.warp * 16);
+      store_h_tile(h1, l.warp * 16 + 8);
+    }
+
+    // Input of slice_q_scale for the next chunk.
+    __device__ __forceinline__ void publish_max(Smem& sm, const Lane& l) const {
+      const float qm = quad_reduce_max_abs(fmaxf(h0.max_abs(), h1.max_abs()));
+      if ((l.lane & 19) == 0) {
+        sm.warp_max[l.warp][l.quad] = qm;
+      }
+    }
+
+    __device__ __forceinline__ void stage_half(Smem& sm, const Scales& sc, const Lane& l) const {
+      h0.store_scaled_half_smem(&sm.s_h[0][0], kRecBv, l.warp * 16 + 0, l.r_off, l.r_off + 2, l.c_b, sc.inv_s_scale);
+      h1.store_scaled_half_smem(&sm.s_h[0][0], kRecBv, l.warp * 16 + 8, l.r_off, l.r_off + 2, l.c_b, sc.inv_s_scale);
+    }
+
+    __device__ __forceinline__ void decay_rows(const Smem& sm, const Lane& l) {
+      const int32_t kr0 = l.warp * 16 + l.r_off;
+      h0.scale_rows(sm.s_decay[kr0], sm.s_decay[kr0 + 2]);
+      h1.scale_rows(sm.s_decay[kr0 + 8], sm.s_decay[kr0 + 10]);
+    }
+  };
+
+  // acc += sum over 128 K channels of A[rows of this warp][k] * s_h[k][cols], two independent chains.
+  __device__ __forceinline__ static void times_state(const Smem& sm, const Lane& l, GdnMma8x32& acc,
+                                                     const __half (*a_tile)[136]) {
+    GdnMma8x32 acc1;
+    acc1.zero();
+#pragma unroll
+    for (int32_t k_off = 0; k_off < kHeadDim; k_off += 8) {
+      const uint4 ka = *reinterpret_cast<const uint4*>(&a_tile[l.sb + l.mma_row][k_off]);
+      const uint2 hb0 = *reinterpret_cast<const uint2*>(&sm.s_h[k_off + l.vk][l.vn_col]);
+      const uint2 hb1 = *reinterpret_cast<const uint2*>(&sm.s_h[k_off + 4 + l.vk][l.vn_col]);
+      acc.mma_rr(ka.x, ka.y, hb0.x, hb0.y);
+      acc1.mma_rr(ka.z, ka.w, hb1.x, hb1.y);
+    }
+    acc.v0 += acc1.v0; acc.v1 += acc1.v1; acc.v2 += acc1.v2; acc.v3 += acc1.v3;
+    acc.v4 += acc1.v4; acc.v5 += acc1.v5; acc.v6 += acc1.v6; acc.v7 += acc1.v7;
+  }
+
+  // u = V - K~ H_old, in place in s_v.
+  __device__ __forceinline__ static void u_step(Smem& sm, const Scales& sc, const Lane& l) {
+    GdnMma8x32 u_acc;
+    u_acc.zero();
+    times_state(sm, l, u_acc, sm.s_a);
+    const float2 v01 = __half22float2(*reinterpret_cast<const half2*>(&sm.s_v[l.sr0][l.c_b + 0]));
+    const float2 v23 = __half22float2(*reinterpret_cast<const half2*>(&sm.s_v[l.sr2][l.c_b + 0]));
+    const float2 v45 = __half22float2(*reinterpret_cast<const half2*>(&sm.s_v[l.sr0][l.c_b + 4]));
+    const float2 v67 = __half22float2(*reinterpret_cast<const half2*>(&sm.s_v[l.sr2][l.c_b + 4]));
+    *reinterpret_cast<half2*>(&sm.s_v[l.sr0][l.c_b + 0]) = clamp_to_half2(v01.x - sc.s_scale * u_acc.v0, v01.y - sc.s_scale * u_acc.v1);
+    *reinterpret_cast<half2*>(&sm.s_v[l.sr2][l.c_b + 0]) = clamp_to_half2(v23.x - sc.s_scale * u_acc.v2, v23.y - sc.s_scale * u_acc.v3);
+    *reinterpret_cast<half2*>(&sm.s_v[l.sr0][l.c_b + 4]) = clamp_to_half2(v45.x - sc.s_scale * u_acc.v4, v45.y - sc.s_scale * u_acc.v5);
+    *reinterpret_cast<half2*>(&sm.s_v[l.sr2][l.c_b + 4]) = clamp_to_half2(v67.x - sc.s_scale * u_acc.v6, v67.y - sc.s_scale * u_acc.v7);
+  }
+
+  // acc += sum over the 64 tokens of P_or_Abar[rows of this warp][k] * rhs[k][cols].
+  __device__ __forceinline__ static void times_chunk(const Smem& sm, const Lane& l, GdnMma8x32& acc,
+                                                     const __half (*rhs)[32]) {
+    GdnMma8x32 acc1;
+    acc1.zero();
+#pragma unroll
+    for (int32_t k_off = 0; k_off < kChunk; k_off += 8) {
+      const uint4 pa = *reinterpret_cast<const uint4*>(&sm.s_ap[l.sb + l.mma_row][k_off]);
+      const uint2 b0 = *reinterpret_cast<const uint2*>(&rhs[k_off + l.vk][l.vn_col]);
+      const uint2 b1 = *reinterpret_cast<const uint2*>(&rhs[k_off + 4 + l.vk][l.vn_col]);
+      acc.mma_rr(pa.x, pa.y, b0.x, b0.y);
+      acc1.mma_rr(pa.z, pa.w, b1.x, b1.y);
+    }
+    acc.v0 += acc1.v0; acc.v1 += acc1.v1; acc.v2 += acc1.v2; acc.v3 += acc1.v3;
+    acc.v4 += acc1.v4; acc.v5 += acc1.v5; acc.v6 += acc1.v6; acc.v7 += acc1.v7;
+  }
+
+  using VdAcc = GdnMma8x32;
+
+  __device__ __forceinline__ static VdAcc vd_step(const Smem& sm, const Lane& l) {
+    VdAcc vd;
+    vd.zero();
+    times_chunk(sm, l, vd, sm.s_v);
+    return vd;
+  }
+
+  __device__ __forceinline__ static void vd_store(Smem& sm, const VdAcc& vd, const Lane& l) {
+    *reinterpret_cast<half2*>(&sm.s_vd[l.sr0][l.c_b + 0]) = clamp_to_half2(vd.v0, vd.v1);
+    *reinterpret_cast<half2*>(&sm.s_vd[l.sr2][l.c_b + 0]) = clamp_to_half2(vd.v2, vd.v3);
+    *reinterpret_cast<half2*>(&sm.s_vd[l.sr0][l.c_b + 4]) = clamp_to_half2(vd.v4, vd.v5);
+    *reinterpret_cast<half2*>(&sm.s_vd[l.sr2][l.c_b + 4]) = clamp_to_half2(vd.v6, vd.v7);
+  }
+
+  using OAcc = GdnMma8x32;
+
+  // O = s_scale (Q~ H_old) + P vd.
+  __device__ __forceinline__ static OAcc o_step(const Smem& sm, const Scales& sc, const Lane& l) {
+    OAcc o;
+    o.zero();
+    if (sc.has_h) {
+      times_state(sm, l, o, sm.s_a);
+      o.scale(sc.s_scale);
+    }
+    times_chunk(sm, l, o, sm.s_vd);
+    return o;
+  }
+
+  __device__ __forceinline__ static void emit_output(const OAcc& o, float* output, int32_t num_heads, int32_t head,
+                                                     int32_t col_start, int32_t left, int32_t valid_len,
+                                                     const Lane& l) {
+    auto emit_o2 = [&](int32_t sr, int32_t cb_off, float v0, float v1) {
+      if (sr < valid_len) {
+        __stcs(reinterpret_cast<float2*>(output + (static_cast<int64_t>(left + sr) * num_heads + head) * kHeadDim +
+                                         col_start + cb_off),
+               make_float2(v0, v1));
+      }
+    };
+    emit_o2(l.sr0, l.c_b + 0, o.v0, o.v1);
+    emit_o2(l.sr2, l.c_b + 0, o.v2, o.v3);
+    emit_o2(l.sr0, l.c_b + 4, o.v4, o.v5);
+    emit_o2(l.sr2, l.c_b + 4, o.v6, o.v7);
+  }
+
+  // H += Kg^T vd (MMA_884_CR: Kg is read without a transpose).
+  __device__ __forceinline__ static void update_state(const Smem& sm, State& state, const Lane& l) {
+#pragma unroll
+    for (int32_t k_off = 0; k_off < kChunk; k_off += 4) {
+      const uint2 vnb = *reinterpret_cast<const uint2*>(&sm.s_vd[k_off + l.vk][l.vn_col]);
+      const uint2 ka0 = *reinterpret_cast<const uint2*>(&sm.s_b[k_off + l.vk][l.kb0]);
+      const uint2 ka1 = *reinterpret_cast<const uint2*>(&sm.s_b[k_off + l.vk][l.kb1]);
+      state.h0.mma_cr(ka0.x, ka0.y, vnb.x, vnb.y);
+      state.h1.mma_cr(ka1.x, ka1.y, vnb.x, vnb.y);
+    }
+  }
 };
-static_assert(sizeof(RecurrentSmem) <= 65536u, "the recurrence must fit the 64 KiB of a Turing block");
+static_assert(sizeof(VoltaMma::Smem) <= 65536u, "the recurrence must fit the 64 KiB of a Turing block");
 
 __global__ __launch_bounds__(kRecThreads, 1) void kda_chunk_recurrent_kernel(
     const __half* __restrict__ qkv, const __half* __restrict__ a_bar,
@@ -529,318 +709,21 @@ __global__ __launch_bounds__(kRecThreads, 1) void kda_chunk_recurrent_kernel(
     const int32_t* __restrict__ query_start_loc, int32_t num_tokens,
     int32_t num_heads, int64_t qkv_row_stride) {
   extern __shared__ __align__(16) char raw_smem[];
-  auto& sm = *reinterpret_cast<RecurrentSmem*>(raw_smem);
-
-  const int32_t head = blockIdx.x / kRecCtasPerHead;
-  const int32_t col_start = (blockIdx.x % kRecCtasPerHead) * kRecBv;
-  const int32_t seq = blockIdx.y;
-  const int32_t bos = __ldg(query_start_loc + seq);
-  const int32_t eos = __ldg(query_start_loc + seq + 1);
-  const int32_t seq_len = eos - bos;
-  const int32_t slot = __ldg(state_slots + seq);
-  if (seq_len <= 0 || slot < 0) {
-    return;  // a skipped sequence leaves output and state untouched (as kda_recurrent.cu)
-  }
-
-  const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  const int32_t warp = tid >> 5;
-  const int32_t lane = tid & 31;
-  const int32_t quad = (lane >> 2) & 3;
-  const int32_t mma_row = (lane & 3) + ((lane & 16) ? 4 : 0);
-  const int32_t r_off = ((lane & 16) ? 4 : 0) | (lane & 1);
-  const int32_t c_b = quad * 8 + (lane & 2);
-  const int32_t vn_col = quad * 8 + ((lane & 16) ? 4 : 0);
-  const int32_t vk = lane & 3;
-  const int32_t am = (lane & 16) ? 4 : 0;
-  const int32_t kb0 = warp * 16 + am;
-  const int32_t kb1 = warp * 16 + 8 + am;
-  const int32_t sb = warp * 8;
-  const int32_t sr0 = sb + r_off;
-  const int32_t sr2 = sr0 + 2;
-  const int64_t hd = static_cast<int64_t>(num_heads) * kHeadDim;
-
-  // State [V][K] of the slot: this thread holds K rows kr0 / kr2 of two 8-row tiles (h0, h1).
-  float* st_head = ssm_state + (static_cast<int64_t>(slot) * num_heads + head) *
-                                   (static_cast<int64_t>(kHeadDim) * kHeadDim);
-  GdnMma8x32 h0, h1;
-  {
-    auto load_h_tile = [&](GdnMma8x32& acc, int32_t kb) {
-      const int32_t kr0 = kb + r_off, kr2 = kr0 + 2;
-      auto rd = [&](int32_t kr, int32_t vc) -> float {
-        return __ldg(st_head + static_cast<int64_t>(col_start + vc) * kHeadDim + kr);
-      };
-      acc.v0 = rd(kr0, c_b + 0); acc.v1 = rd(kr0, c_b + 1);
-      acc.v2 = rd(kr2, c_b + 0); acc.v3 = rd(kr2, c_b + 1);
-      acc.v4 = rd(kr0, c_b + 4); acc.v5 = rd(kr0, c_b + 5);
-      acc.v6 = rd(kr2, c_b + 4); acc.v7 = rd(kr2, c_b + 5);
-    };
-    load_h_tile(h0, warp * 16);
-    load_h_tile(h1, warp * 16 + 8);
-    const float qm = quad_reduce_max_abs(fmaxf(h0.max_abs(), h1.max_abs()));
-    if ((lane & 19) == 0) {
-      sm.warp_max[warp][quad] = qm;
-    }
-  }
-
-  // Register prefetch of the next chunk (explicit scalars, no arrays: lmem == 0).
-  uint4 kt_pre0, kt_pre1, kt_pre2, kt_pre3;
-  uint4 qt_pre0, qt_pre1, qt_pre2, qt_pre3;
-  uint4 kg_pre0, kg_pre1, kg_pre2, kg_pre3;
-  uint4 av_pre0, av_pre1;
-  uint4 vv_pre = make_uint4(0u, 0u, 0u, 0u);
-  float glast_pre = 0.0f;
-  const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
-
-  auto prefetch_chunk = [&](int32_t chunk_tok, int32_t chunk_valid) {
-    const int64_t head_base = static_cast<int64_t>(head) * num_tokens + chunk_tok;
-    if (tid < kHeadDim) {
-      glast_pre = __ldg(g_cum + (static_cast<int64_t>(chunk_tok + chunk_valid - 1) * num_heads + head) *
-                                    kHeadDim + tid);
-    }
-    // Rows past the chunk are zero, never the NaN pattern of an unwritten workspace.
-    auto load_tiles = [&](int32_t slot_i, uint4& k_dst, uint4& q_dst, uint4& g_dst) {
-      const int32_t idx = tid + slot_i * kRecThreads;
-      const int32_t r = idx >> 4, c8 = (idx & 15) * 8;
-      if (r < chunk_valid) {
-        const int64_t off = (head_base + r) * kHeadDim + c8;
-        k_dst = __ldg(reinterpret_cast<const uint4*>(k_tilde + off));
-        q_dst = __ldg(reinterpret_cast<const uint4*>(q_tilde + off));
-        g_dst = __ldg(reinterpret_cast<const uint4*>(k_gate + off));
-      } else {
-        k_dst = q_dst = g_dst = zero4;
-      }
-    };
-    load_tiles(0, kt_pre0, qt_pre0, kg_pre0);
-    load_tiles(1, kt_pre1, qt_pre1, kg_pre1);
-    load_tiles(2, kt_pre2, qt_pre2, kg_pre2);
-    load_tiles(3, kt_pre3, qt_pre3, kg_pre3);
-    const int32_t r0 = tid >> 3, c0 = (tid & 7) * 8;
-    const int32_t r1 = (tid + kRecThreads) >> 3, c1 = ((tid + kRecThreads) & 7) * 8;
-    av_pre0 = (r0 < chunk_valid) ? __ldg(reinterpret_cast<const uint4*>(a_bar + (head_base + r0) * kChunk + c0)) : zero4;
-    av_pre1 = (r1 < chunk_valid) ? __ldg(reinterpret_cast<const uint4*>(a_bar + (head_base + r1) * kChunk + c1)) : zero4;
-    const int32_t vr = tid >> 2, vc8 = (tid & 3) * 8;
-    vv_pre = (vr < chunk_valid)
-                 ? __ldg(reinterpret_cast<const uint4*>(qkv + (chunk_tok + vr) * qkv_row_stride + 2 * hd +
-                                                        head * kHeadDim + col_start + vc8))
-                 : zero4;
-  };
-
-  prefetch_chunk(bos, min(kChunk, seq_len));
-  __syncthreads();  // warp_max of chunk 0 is visible
-
-  const int32_t num_iters = (seq_len + kChunk - 1) / kChunk;
-  auto clamp_f2h2 = [](float a, float b) -> half2 {
-    return __floats2half2_rn(fminf(fmaxf(a, -65504.0f), 65504.0f), fminf(fmaxf(b, -65504.0f), 65504.0f));
-  };
-
-  for (int32_t i_s = 0; i_s < num_iters; ++i_s) {
-    const int32_t left = bos + i_s * kChunk;
-    const int32_t valid_len = min(kChunk, eos - left);
-    const int64_t head_tok_base = static_cast<int64_t>(head) * num_tokens + left;
-
-    float s_scale = 0.0f, inv_s_scale = 0.0f;
-    bool cta_has_h = false;
-    slice_q_scale(sm.warp_max, quad, s_scale, inv_s_scale, cta_has_h);
-
-    // 1. Stage K~, Kg, A_bar, V, 2^G_last and the scaled H_old behind ONE barrier.
-    if (tid < kHeadDim) {
-      sm.s_decay[tid] = exp2f(glast_pre);
-    }
-    auto stage_tile = [&](__half (*dst)[136], int32_t slot_i, uint4 v) {
-      const int32_t idx = tid + slot_i * kRecThreads;
-      *reinterpret_cast<uint4*>(&dst[idx >> 4][(idx & 15) * 8]) = v;
-    };
-    stage_tile(sm.s_a, 0, kt_pre0);
-    stage_tile(sm.s_a, 1, kt_pre1);
-    stage_tile(sm.s_a, 2, kt_pre2);
-    stage_tile(sm.s_a, 3, kt_pre3);
-    stage_tile(sm.s_b, 0, kg_pre0);
-    stage_tile(sm.s_b, 1, kg_pre1);
-    stage_tile(sm.s_b, 2, kg_pre2);
-    stage_tile(sm.s_b, 3, kg_pre3);
-    *reinterpret_cast<uint4*>(&sm.s_ap[tid >> 3][(tid & 7) * 8]) = av_pre0;
-    *reinterpret_cast<uint4*>(&sm.s_ap[(tid + kRecThreads) >> 3][((tid + kRecThreads) & 7) * 8]) = av_pre1;
-    *reinterpret_cast<uint4*>(&sm.s_v[tid >> 2][(tid & 3) * 8]) = vv_pre;
-    if (cta_has_h) {
-      h0.store_scaled_half_smem(&sm.s_h[0][0], kRecBv, warp * 16 + 0, r_off, r_off + 2, c_b, inv_s_scale);
-      h1.store_scaled_half_smem(&sm.s_h[0][0], kRecBv, warp * 16 + 8, r_off, r_off + 2, c_b, inv_s_scale);
-    }
-    __syncthreads();  // barrier 1
-
-    // 2. u = V - K~ H_old (the 8 V columns of a quad share one dynamic scale s_scale), while P is fetched.
-    uint4 p_pre0 = zero4, p_pre1 = zero4;
-    {
-      const int32_t pr0 = tid >> 3, pc0 = (tid & 7) * 8;
-      const int32_t pr1 = (tid + kRecThreads) >> 3, pc1 = ((tid + kRecThreads) & 7) * 8;
-      if (pr0 < valid_len) p_pre0 = __ldg(reinterpret_cast<const uint4*>(p_mat + (head_tok_base + pr0) * kChunk + pc0));
-      if (pr1 < valid_len) p_pre1 = __ldg(reinterpret_cast<const uint4*>(p_mat + (head_tok_base + pr1) * kChunk + pc1));
-    }
-    if (cta_has_h) {
-      GdnMma8x32 u_acc, u_acc1;
-      u_acc.zero();
-      u_acc1.zero();
-#pragma unroll
-      for (int32_t k_off = 0; k_off < kHeadDim; k_off += 8) {
-        const uint4 ka = *reinterpret_cast<const uint4*>(&sm.s_a[sb + mma_row][k_off]);
-        const uint2 hb0 = *reinterpret_cast<const uint2*>(&sm.s_h[k_off + vk][vn_col]);
-        const uint2 hb1 = *reinterpret_cast<const uint2*>(&sm.s_h[k_off + 4 + vk][vn_col]);
-        u_acc.mma_rr(ka.x, ka.y, hb0.x, hb0.y);
-        u_acc1.mma_rr(ka.z, ka.w, hb1.x, hb1.y);
-      }
-      u_acc.v0 += u_acc1.v0; u_acc.v1 += u_acc1.v1; u_acc.v2 += u_acc1.v2; u_acc.v3 += u_acc1.v3;
-      u_acc.v4 += u_acc1.v4; u_acc.v5 += u_acc1.v5; u_acc.v6 += u_acc1.v6; u_acc.v7 += u_acc1.v7;
-      const float2 v01 = __half22float2(*reinterpret_cast<const half2*>(&sm.s_v[sr0][c_b + 0]));
-      const float2 v23 = __half22float2(*reinterpret_cast<const half2*>(&sm.s_v[sr2][c_b + 0]));
-      const float2 v45 = __half22float2(*reinterpret_cast<const half2*>(&sm.s_v[sr0][c_b + 4]));
-      const float2 v67 = __half22float2(*reinterpret_cast<const half2*>(&sm.s_v[sr2][c_b + 4]));
-      *reinterpret_cast<half2*>(&sm.s_v[sr0][c_b + 0]) = clamp_f2h2(v01.x - s_scale * u_acc.v0, v01.y - s_scale * u_acc.v1);
-      *reinterpret_cast<half2*>(&sm.s_v[sr2][c_b + 0]) = clamp_f2h2(v23.x - s_scale * u_acc.v2, v23.y - s_scale * u_acc.v3);
-      *reinterpret_cast<half2*>(&sm.s_v[sr0][c_b + 4]) = clamp_f2h2(v45.x - s_scale * u_acc.v4, v45.y - s_scale * u_acc.v5);
-      *reinterpret_cast<half2*>(&sm.s_v[sr2][c_b + 4]) = clamp_f2h2(v67.x - s_scale * u_acc.v6, v67.y - s_scale * u_acc.v7);
-      __syncthreads();  // barrier 2 (CTA-uniform): every warp is done with K~ and u is complete
-    }
-
-    // 3. vd = A_bar u, then vd -> s_vd, P -> s_ap and Q~ -> s_a (K~ is dead).
-    GdnMma8x32 vd_acc, vd_acc1;
-    vd_acc.zero();
-    vd_acc1.zero();
-#pragma unroll
-    for (int32_t k_off = 0; k_off < kChunk; k_off += 8) {
-      const uint4 aa = *reinterpret_cast<const uint4*>(&sm.s_ap[sb + mma_row][k_off]);
-      const uint2 ub0 = *reinterpret_cast<const uint2*>(&sm.s_v[k_off + vk][vn_col]);
-      const uint2 ub1 = *reinterpret_cast<const uint2*>(&sm.s_v[k_off + 4 + vk][vn_col]);
-      vd_acc.mma_rr(aa.x, aa.y, ub0.x, ub0.y);
-      vd_acc1.mma_rr(aa.z, aa.w, ub1.x, ub1.y);
-    }
-    vd_acc.v0 += vd_acc1.v0; vd_acc.v1 += vd_acc1.v1; vd_acc.v2 += vd_acc1.v2; vd_acc.v3 += vd_acc1.v3;
-    vd_acc.v4 += vd_acc1.v4; vd_acc.v5 += vd_acc1.v5; vd_acc.v6 += vd_acc1.v6; vd_acc.v7 += vd_acc1.v7;
-    __syncthreads();  // A_bar and u are consumed before P overwrites s_ap
-    *reinterpret_cast<half2*>(&sm.s_vd[sr0][c_b + 0]) = clamp_f2h2(vd_acc.v0, vd_acc.v1);
-    *reinterpret_cast<half2*>(&sm.s_vd[sr2][c_b + 0]) = clamp_f2h2(vd_acc.v2, vd_acc.v3);
-    *reinterpret_cast<half2*>(&sm.s_vd[sr0][c_b + 4]) = clamp_f2h2(vd_acc.v4, vd_acc.v5);
-    *reinterpret_cast<half2*>(&sm.s_vd[sr2][c_b + 4]) = clamp_f2h2(vd_acc.v6, vd_acc.v7);
-    *reinterpret_cast<uint4*>(&sm.s_ap[tid >> 3][(tid & 7) * 8]) = p_pre0;
-    *reinterpret_cast<uint4*>(&sm.s_ap[(tid + kRecThreads) >> 3][((tid + kRecThreads) & 7) * 8]) = p_pre1;
-    stage_tile(sm.s_a, 0, qt_pre0);
-    stage_tile(sm.s_a, 1, qt_pre1);
-    stage_tile(sm.s_a, 2, qt_pre2);
-    stage_tile(sm.s_a, 3, qt_pre3);
-    __syncthreads();  // barrier 3
-
-    // The global loads of chunk i + 1 overlap the tensor-core work of step 4.
-    if (i_s + 1 < num_iters) {
-      const int32_t next_left = left + kChunk;
-      prefetch_chunk(next_left, min(kChunk, eos - next_left));
-    }
-
-    // 4. O = s_scale (Q~ H_old) + P vd  ->  FP32 output [token][head][128],
-    //    H = diag(2^G_last) H_old + Kg^T vd  (MMA_884_CR: Kg is read without a transpose).
-    GdnMma8x32 o_acc;
-    o_acc.zero();
-    if (cta_has_h) {
-      GdnMma8x32 o_acc1;
-      o_acc1.zero();
-#pragma unroll
-      for (int32_t k_off = 0; k_off < kHeadDim; k_off += 8) {
-        const uint4 qa = *reinterpret_cast<const uint4*>(&sm.s_a[sb + mma_row][k_off]);
-        const uint2 hb0 = *reinterpret_cast<const uint2*>(&sm.s_h[k_off + vk][vn_col]);
-        const uint2 hb1 = *reinterpret_cast<const uint2*>(&sm.s_h[k_off + 4 + vk][vn_col]);
-        o_acc.mma_rr(qa.x, qa.y, hb0.x, hb0.y);
-        o_acc1.mma_rr(qa.z, qa.w, hb1.x, hb1.y);
-      }
-      o_acc.v0 += o_acc1.v0; o_acc.v1 += o_acc1.v1; o_acc.v2 += o_acc1.v2; o_acc.v3 += o_acc1.v3;
-      o_acc.v4 += o_acc1.v4; o_acc.v5 += o_acc1.v5; o_acc.v6 += o_acc1.v6; o_acc.v7 += o_acc1.v7;
-      o_acc.scale(s_scale);
-    }
-    {
-      GdnMma8x32 o_p1;
-      o_p1.zero();
-#pragma unroll
-      for (int32_t k_off = 0; k_off < kChunk; k_off += 8) {
-        const uint4 pa = *reinterpret_cast<const uint4*>(&sm.s_ap[sb + mma_row][k_off]);
-        const uint2 vdb0 = *reinterpret_cast<const uint2*>(&sm.s_vd[k_off + vk][vn_col]);
-        const uint2 vdb1 = *reinterpret_cast<const uint2*>(&sm.s_vd[k_off + 4 + vk][vn_col]);
-        o_acc.mma_rr(pa.x, pa.y, vdb0.x, vdb0.y);
-        o_p1.mma_rr(pa.z, pa.w, vdb1.x, vdb1.y);
-      }
-      o_acc.v0 += o_p1.v0; o_acc.v1 += o_p1.v1; o_acc.v2 += o_p1.v2; o_acc.v3 += o_p1.v3;
-      o_acc.v4 += o_p1.v4; o_acc.v5 += o_p1.v5; o_acc.v6 += o_p1.v6; o_acc.v7 += o_p1.v7;
-    }
-    auto emit_o2 = [&](int32_t sr, int32_t cb_off, float v0, float v1) {
-      if (sr < valid_len) {
-        __stcs(reinterpret_cast<float2*>(output + (static_cast<int64_t>(left + sr) * num_heads + head) * kHeadDim +
-                                         col_start + cb_off),
-               make_float2(v0, v1));
-      }
-    };
-    emit_o2(sr0, c_b + 0, o_acc.v0, o_acc.v1);
-    emit_o2(sr2, c_b + 0, o_acc.v2, o_acc.v3);
-    emit_o2(sr0, c_b + 4, o_acc.v4, o_acc.v5);
-    emit_o2(sr2, c_b + 4, o_acc.v6, o_acc.v7);
-
-    const int32_t kr0 = warp * 16 + r_off;
-    h0.scale_rows(sm.s_decay[kr0], sm.s_decay[kr0 + 2]);
-    h1.scale_rows(sm.s_decay[kr0 + 8], sm.s_decay[kr0 + 10]);
-#pragma unroll
-    for (int32_t k_off = 0; k_off < kChunk; k_off += 4) {
-      const uint2 vnb = *reinterpret_cast<const uint2*>(&sm.s_vd[k_off + vk][vn_col]);
-      const uint2 ka0 = *reinterpret_cast<const uint2*>(&sm.s_b[k_off + vk][kb0]);
-      const uint2 ka1 = *reinterpret_cast<const uint2*>(&sm.s_b[k_off + vk][kb1]);
-      h0.mma_cr(ka0.x, ka0.y, vnb.x, vnb.y);
-      h1.mma_cr(ka1.x, ka1.y, vnb.x, vnb.y);
-    }
-    if (i_s + 1 < num_iters) {
-      const float qm = quad_reduce_max_abs(fmaxf(h0.max_abs(), h1.max_abs()));
-      if ((lane & 19) == 0) {
-        sm.warp_max[warp][quad] = qm;
-      }
-      __syncthreads();  // barrier 4: the next chunk overwrites the tiles
-    }
-  }
-
-  // The final FP32 state goes back to HBM once.
-  auto store_h_tile = [&](const GdnMma8x32& acc, int32_t kb) {
-    const int32_t kr0 = kb + r_off, kr2 = kr0 + 2;
-    auto wr = [&](int32_t kr, int32_t vc, float val) {
-      st_head[static_cast<int64_t>(col_start + vc) * kHeadDim + kr] = val;
-    };
-    wr(kr0, c_b + 0, acc.v0); wr(kr0, c_b + 1, acc.v1);
-    wr(kr2, c_b + 0, acc.v2); wr(kr2, c_b + 1, acc.v3);
-    wr(kr0, c_b + 4, acc.v4); wr(kr0, c_b + 5, acc.v5);
-    wr(kr2, c_b + 4, acc.v6); wr(kr2, c_b + 5, acc.v7);
-  };
-  store_h_tile(h0, warp * 16);
-  store_h_tile(h1, warp * 16 + 8);
+  const RecurrentArgs args{qkv, a_bar, p_mat, k_tilde, q_tilde, k_gate, g_cum, ssm_state, output,
+                           state_slots, query_start_loc, 0, num_tokens, num_heads, qkv_row_stride};
+  run_recurrence<VoltaMma>(args, *reinterpret_cast<VoltaMma::Smem*>(raw_smem));
 }
 
-// Opts the recurrence into its dynamic shared memory once per device. The limit is that of the device the
-// stream runs on: Turing offers 64 KiB per block, Volta 96 KiB.
-OnecatStatus prepare_recurrent_smem(int device) {
-  constexpr size_t kBytes = sizeof(RecurrentSmem);
-  static std::mutex mutex;
-  static std::atomic<uint32_t> done_mask{0u};
-  // Devices past 31 have no bit and set the attribute on every call.
-  const uint32_t bit = (device >= 0 && device < 32) ? (1u << device) : 0u;
-  if (bit != 0u && (done_mask.load(std::memory_order_acquire) & bit) != 0u) {
-    return ONECAT_OK;
+OnecatStatus launch_volta_recurrence(const RecurrentArgs& args, cudaStream_t stream, int device) {
+  static DynamicSmemOptIn opt_in;
+  OnecatStatus st = opt_in.ensure(reinterpret_cast<const void*>(kda_chunk_recurrent_kernel), sizeof(VoltaMma::Smem), device);
+  if (st != ONECAT_OK) {
+    return st;
   }
-  if (onecat::sm70::device_caps(device).max_smem_optin < kBytes) {
-    onecat::detail::set_last_error(
-        "onecat_kda_chunk_prefill_forward: the device offers less dynamic shared memory per block than the recurrence needs");
-    return ONECAT_ERR_UNSUPPORTED;
-  }
-  std::lock_guard<std::mutex> lock(mutex);
-  if (bit == 0u || (done_mask.load(std::memory_order_relaxed) & bit) == 0u) {
-    const void* fn = reinterpret_cast<const void*>(kda_chunk_recurrent_kernel);
-    OnecatStatus st = onecat::detail::check_cuda(
-        cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kBytes)),
-        "onecat_kda_chunk_prefill_forward");
-    if (st != ONECAT_OK) {
-      return st;
-    }
-    done_mask.fetch_or(bit, std::memory_order_release);
-  }
-  return ONECAT_OK;
+  kda_chunk_recurrent_kernel<<<recurrent_grid(args), kRecThreads, sizeof(VoltaMma::Smem), stream>>>(
+      args.qkv, args.a_bar, args.p_mat, args.k_tilde, args.q_tilde, args.k_gate, args.g_cum, args.ssm_state,
+      args.output, args.state_slots, args.query_start_loc, args.num_tokens, args.num_heads, args.qkv_row_stride);
+  return onecat::detail::check_cuda(cudaGetLastError(), "onecat_kda_chunk_prefill_forward");
 }
 
 }  // namespace
@@ -965,22 +848,26 @@ OnecatStatus onecat_kda_chunk_prefill_forward(const OnecatKdaChunkDesc* desc,
   if (launched != ONECAT_OK) {
     return launched;
   }
-  launched = prepare_recurrent_smem(device);
-  if (launched != ONECAT_OK) {
-    return launched;
+  const RecurrentArgs recurrent{static_cast<const __half*>(desc->qkv),
+                                reinterpret_cast<const __half*>(ws + layout.a_bar),
+                                reinterpret_cast<const __half*>(ws + layout.p_mat),
+                                reinterpret_cast<const __half*>(ws + layout.k_tilde),
+                                reinterpret_cast<const __half*>(ws + layout.q_tilde),
+                                reinterpret_cast<const __half*>(ws + layout.k_gate),
+                                reinterpret_cast<const float*>(ws + layout.g_cum),
+                                static_cast<float*>(desc->ssm_state),
+                                static_cast<float*>(desc->output),
+                                desc->state_slots,
+                                desc->query_start_loc,
+                                desc->num_seqs,
+                                desc->num_tokens,
+                                desc->num_heads,
+                                desc->qkv_row_stride};
+  // The kernel follows the architecture of the device the stream runs on (never device 0).
+  if (onecat::kda_chunk::recurrence_arch(device) == onecat::sm70::KernelArch::kSm75) {
+    return onecat::sm75::kda_chunk_recurrence_launch(recurrent, cu_stream, device);
   }
-  const dim3 rec_grid(static_cast<unsigned int>(desc->num_heads * kRecCtasPerHead),
-                      static_cast<unsigned int>(desc->num_seqs));
-  kda_chunk_recurrent_kernel<<<rec_grid, kRecThreads, sizeof(RecurrentSmem), cu_stream>>>(
-      static_cast<const __half*>(desc->qkv), reinterpret_cast<const __half*>(ws + layout.a_bar),
-      reinterpret_cast<const __half*>(ws + layout.p_mat),
-      reinterpret_cast<const __half*>(ws + layout.k_tilde),
-      reinterpret_cast<const __half*>(ws + layout.q_tilde),
-      reinterpret_cast<const __half*>(ws + layout.k_gate),
-      reinterpret_cast<const float*>(ws + layout.g_cum), static_cast<float*>(desc->ssm_state),
-      static_cast<float*>(desc->output), desc->state_slots, desc->query_start_loc, desc->num_tokens,
-      desc->num_heads, desc->qkv_row_stride);
-  return onecat::detail::check_cuda(cudaGetLastError(), "onecat_kda_chunk_prefill_forward");
+  return launch_volta_recurrence(recurrent, cu_stream, device);
 }
 
 }  // extern "C"

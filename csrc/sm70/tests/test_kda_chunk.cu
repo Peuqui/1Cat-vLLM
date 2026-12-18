@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "kda_chunk_ref.h"
+#include "kernels/ssm/kda_chunk_dispatch.hpp"
 #include "onecat/ops_ssm.h"
 #include "onecat/runtime.h"
 
@@ -953,6 +954,14 @@ struct OutputCase {
 
 std::vector<double> to_double(const std::vector<float>& v) { return std::vector<double>(v.begin(), v.end()); }
 
+// FNV-1a over the bytes: the before / after proof that a change leaves the outputs of a kernel bit-identical.
+uint64_t fnv1a(const std::vector<float>& v) {
+  uint64_t h = 1469598103934665603ull;
+  const auto* bytes = reinterpret_cast<const uint8_t*>(v.data());
+  for (size_t i = 0; i < v.size() * sizeof(float); ++i) h = (h ^ bytes[i]) * 1099511628211ull;
+  return h;
+}
+
 void run_output_case(OnecatStream st, const OutputCase& c) {
   std::printf("  %s\n", c.label.c_str());
   const GpuInputs g(c.in);
@@ -1013,6 +1022,8 @@ void run_output_case(OnecatStream st, const OutputCase& c) {
 
   const auto got_out = out_chunk.get(), rec_out = out_rec.get();
   const auto got_state = state_chunk.get(), rec_state = state_rec.get();
+  std::printf("    hash chunk output %016llx state %016llx\n", static_cast<unsigned long long>(fnv1a(got_out)),
+              static_cast<unsigned long long>(fnv1a(got_state)));
   const auto rec_out_d = to_double(rec_out);
   const auto rec_state_d = to_double(rec_state);
   report("output  chunk vs CPU", compare(got_out, ref_out, 0, got_out.size()));
@@ -1196,6 +1207,12 @@ int main(int argc, char** argv) {
     return 1;
   }
   OnecatStream st = onecat_session_compute_stream(sess);
+  cudaDeviceProp prop{};
+  CUDA_OK(cudaGetDeviceProperties(&prop, 0));
+  std::printf("[device] %s sm_%d%d: chunk recurrence kernel = %s\n", prop.name, prop.major, prop.minor,
+              onecat::kda_chunk::recurrence_arch(0) == onecat::sm70::KernelArch::kSm75
+                  ? "Turing m16n8k8 (kda_chunk_recurrent_sm75_kernel)"
+                  : "Volta m8n8k4 (kda_chunk_recurrent_kernel)");
   if (bench) {
     bench_forwards(sess, st);
   } else {
