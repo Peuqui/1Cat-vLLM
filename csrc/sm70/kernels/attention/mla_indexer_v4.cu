@@ -817,12 +817,16 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
   if (desc->num_rows <= 0 || desc->score_stride <= 0) return ONECAT_OK;
   const int32_t dcp_size = (desc->dcp_size > 0) ? desc->dcp_size : 1;
   const bool mode_b = (desc->cand_blocks != nullptr);
+  // Ratio 4 (GLM pool of 4 tokens) is only qualified for Mode A: Mode B needs
+  // page_size_comp % 8 == 0 and has no ratio-4 test.
+  const bool ratio_supported = desc->ratio == 1 || desc->ratio == 2 ||
+                               (desc->ratio == 4 && !mode_b);
   if (!desc->q_idx_fp16 || !desc->k_idx_cache_i8 || !desc->k_idx_scales_fp32 ||
       !desc->q_weights_fp32 || !desc->block_table || !desc->token_to_seq ||
       !desc->positions || !desc->out_scores_fp16 ||
       (desc->idx_heads != 8 && desc->idx_heads != 32) ||
       desc->page_size_comp <= 0 || desc->max_blocks_per_seq <= 0 ||
-      (desc->ratio != 1 && desc->ratio != 2) ||
+      !ratio_supported ||
       (dcp_size & (dcp_size - 1)) != 0 || desc->dcp_rank < 0 ||
       desc->dcp_rank >= dcp_size) {
     onecat::detail::set_last_error(

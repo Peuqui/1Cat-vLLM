@@ -1249,7 +1249,7 @@ OnecatStatus onecat_attn_mla_index_topk_causal_fp16(
   }
   if (desc->num_rows <= 0 || desc->topk <= 0) return ONECAT_OK;
   if (!desc->scores || !desc->positions || !desc->out_topk_i32 ||
-      (desc->ratio != 1 && desc->ratio != 2) || desc->max_comp_len <= 0 ||
+      (desc->ratio != 1 && desc->ratio != 2 && desc->ratio != 4) || desc->max_comp_len <= 0 ||
       desc->max_pages_cap <= 0) {
     onecat::detail::set_last_error(
         "onecat_attn_mla_index_topk_causal_fp16: invalid args");
