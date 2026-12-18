@@ -1122,9 +1122,10 @@ int main(int argc, char** argv) {
   }
   OnecatStream st = onecat_session_compute_stream(sess);
   cudaDeviceProp prop{};
-  CUDA_OK(cudaGetDeviceProperties(&prop, 0));
+  const int32_t device = onecat_session_device_id(sess);
+  CUDA_OK(cudaGetDeviceProperties(&prop, device));
   std::printf("[device] %s sm_%d%d: chunk recurrence kernel = %s\n", prop.name, prop.major, prop.minor,
-              onecat::kda_chunk::recurrence_arch(0) == onecat::sm70::KernelArch::kSm75
+              onecat::kda_chunk::recurrence_arch(device) == onecat::sm70::KernelArch::kSm75
                   ? "Turing m16n8k8 (kda_chunk_recurrent_sm75_kernel)"
                   : "Volta m8n8k4 (kda_chunk_recurrent_kernel)");
   if (bench) {

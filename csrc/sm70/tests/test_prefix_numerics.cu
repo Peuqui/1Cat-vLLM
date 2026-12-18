@@ -330,7 +330,7 @@ bool test_paged_attn_v37_vs_bm96_for_heads(OnecatSession sess,
   float *d_ks = nullptr, *d_vs = nullptr;
   int32_t *d_bt = nullptr, *d_sl = nullptr, *d_qsl_b = nullptr, *d_qsl_s = nullptr;
   void* d_ws = nullptr;
-  EXPECT_CUDA(cudaSetDevice(0));
+  EXPECT_CUDA(cudaSetDevice(onecat_session_device_id(sess)));
   EXPECT_CUDA(cudaMalloc(&d_q, q.size() * 2));
   EXPECT_CUDA(cudaMalloc(&d_ob, q.size() * 2));
   EXPECT_CUDA(cudaMalloc(&d_os, static_cast<size_t>(kQSm) * kNqh * kHd * 2));
@@ -613,10 +613,10 @@ bool test_nvfp4_qpn2_cublaslt_vs_tiled_bounds(OnecatSession sess,
   // both paths stay equally far from the FP64 reference on both chips (about
   // 2.8e-4, the FP16 rounding of weights and output). The FP16 split-K
   // regression this bound guards against measures 3.3e-4.
-  const onecat::sm70::DeviceCaps& caps = onecat::sm70::device_caps(0);
+  const onecat::sm70::DeviceCaps& caps = onecat::sm70::device_caps(onecat_session_device_id(sess));
   const double max_path_rel_l2 = (caps.sm >= 75) ? 1e-4 : 5e-5;
   void* d_ws = nullptr;
-  EXPECT_CUDA(cudaSetDevice(0));
+  EXPECT_CUDA(cudaSetDevice(onecat_session_device_id(sess)));
   EXPECT_CUDA(cudaMalloc(&d_ws, 128u << 20));
 
   bool ok = true;
@@ -779,7 +779,7 @@ bool test_fp16_gemm_batch_invariance_bounds(OnecatSession sess,
     for (auto& x : hb) x = __float2half_rn(dist(rng));
 
     __half *da = nullptr, *db = nullptr, *dc = nullptr;
-    EXPECT_CUDA(cudaSetDevice(0));
+    EXPECT_CUDA(cudaSetDevice(onecat_session_device_id(sess)));
     EXPECT_CUDA(cudaMalloc(&da, ha.size() * 2));
     EXPECT_CUDA(cudaMalloc(&db, hb.size() * 2));
     EXPECT_CUDA(cudaMalloc(&dc, static_cast<size_t>(kMaxM) * sh.n * 2));
