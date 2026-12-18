@@ -50,6 +50,8 @@ struct TokenTiles {
 };
 
 struct TuringMma {
+  static constexpr bool kStaggerPrefetch = false;
+
   struct __align__(16) Smem {
     __half s_a[64][136];  // K~, then Q~ (136 = 128 + 8 halves of padding against bank conflicts)
     __half s_b[64][136];  // Kg
