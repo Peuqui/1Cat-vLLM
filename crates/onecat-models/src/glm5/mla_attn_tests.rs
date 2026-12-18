@@ -1,22 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
-// GPU tests of the latent MLA attention entry (`onecat_attn_mla_latent_fp16`: NoPE, K == V, no
-// window, no sink) against an independent CPU reference.
+// Shared helpers of the latent MLA attention tests (`mla_attn_int8_tests.rs`: NoPE, K == V, no
+// window, no sink): the independent CPU reference, the top-k lists and the cache geometry. Also the
+// GPU tests of the head-batched GEMM.
 //
 // Runs only when `GLM5_TEST_GPU` names a device. Geometry follows GLM-5.3-Flash (latent 512,
-// 64 heads); a second case with 12 heads covers a partial head group. Each case runs a decode
-// step (two tokens, split-K path) and a prefill step (many tokens), with a paged latent cache over
-// shuffled physical blocks and top-k lists that hold skipped entries (-1 and future positions).
+// 64 heads).
 
 use anyhow::Result;
 use onecat_ops::linear::{
     gemm_fp16_head_batched, gemm_fp16_head_batched_cublas, gemm_fp16_head_batched_skinny,
     gemm_fp16_head_batched_skinny_supported,
 };
-use onecat_ops::mla::attn_mla_latent_fp16;
-use onecat_ops::{
-    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatGemmFp16HeadBatchedDesc, OnecatMlaAttnDesc,
-    OnecatStream, Session,
-};
+use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatGemmFp16HeadBatchedDesc, OnecatStream, Session};
 use rayon::prelude::*;
 
 use super::test_support::{Lcg, download, halves, random_f16, rel_rms, upload};
@@ -88,126 +83,6 @@ pub(super) fn reference(
     out
 }
 
-struct Cache {
-    device: DeviceBuffer,
-    block_table: DeviceBuffer,
-    /// Per sequence, the latent rows as f32 (what the device holds after FP16 rounding).
-    rows: Vec<Vec<f32>>,
-}
-
-fn build_cache(sess: &Session, rng: &mut Lcg, shape: &Shape) -> Result<Cache> {
-    let (blocks, max_blocks) = (shape.seq_len.len() * shape.max_blocks, shape.max_blocks);
-    // Physical block of logical block `b` of sequence `s`: reversed inside the sequence's range.
-    let physical = |s: usize, b: usize| (s * max_blocks + (max_blocks - 1 - b)) as i32;
-    let table: Vec<i32> = (0..shape.seq_len.len())
-        .flat_map(|s| (0..max_blocks).map(move |b| physical(s, b)))
-        .collect();
-    let mut cache = vec![0u16; blocks * BLOCK_SIZE * LATENT];
-    let mut rows = Vec::new();
-    for (s, &len) in shape.seq_len.iter().enumerate() {
-        let seq_rows = random_f16(rng, len * LATENT);
-        for pos in 0..len {
-            let slot = physical(s, pos / BLOCK_SIZE) as usize * BLOCK_SIZE + pos % BLOCK_SIZE;
-            cache[slot * LATENT..][..LATENT].copy_from_slice(&seq_rows[pos * LATENT..][..LATENT]);
-        }
-        rows.push(halves(&seq_rows));
-    }
-    Ok(Cache {
-        device: upload(sess, &cache)?,
-        block_table: upload(sess, &table)?,
-        rows,
-    })
-}
-
-fn run_case(
-    sess: &Session,
-    heads: usize,
-    tokens: &[Token],
-    shape: &Shape,
-    cache: &Cache,
-    rng: &mut Lcg,
-) -> Result<f32> {
-    let q_host = random_f16(rng, tokens.len() * heads * LATENT);
-    let q_f32 = halves(&q_host);
-    let q = upload(sess, &q_host)?;
-    let token_to_seq: Vec<i32> = tokens.iter().map(|t| t.seq as i32).collect();
-    let positions: Vec<i32> = tokens.iter().map(|t| t.pos as i32).collect();
-    let topk: Vec<i32> = tokens.iter().flat_map(|t| t.topk.iter().copied()).collect();
-    let (token_to_seq, positions, topk) = (
-        upload(sess, &token_to_seq)?,
-        upload(sess, &positions)?,
-        upload(sess, &topk)?,
-    );
-    let out_len = tokens.len() * heads * LATENT;
-    let out = sess.alloc_buffer(out_len * 2)?;
-    let workspace = sess.alloc_buffer(64 << 20)?;
-
-    let desc = OnecatMlaAttnDesc {
-        q_fp16: DevicePtr::from_buf(&q).as_ptr(),
-        comp_cache_fp16: DevicePtr::from_buf(&cache.device).as_ptr(),
-        block_table: DevicePtr::from_buf(&cache.block_table).as_ptr().cast(),
-        token_to_seq: DevicePtr::from_buf(&token_to_seq).as_ptr().cast(),
-        positions: DevicePtr::from_buf(&positions).as_ptr().cast(),
-        topk_indices: DevicePtr::from_buf(&topk).as_ptr().cast(),
-        out_fp16: DeviceMutPtr::from_buf(&out).as_mut_ptr(),
-        workspace: DeviceMutPtr::from_buf(&workspace).as_mut_ptr(),
-        workspace_bytes: workspace.len(),
-        num_tokens: tokens.len() as i32,
-        num_q_heads: heads as i32,
-        head_dim: LATENT as i32,
-        max_blocks_per_seq: shape.max_blocks as i32,
-        block_size: BLOCK_SIZE as i32,
-        ratio: 1,
-        window_size: 0,
-        topk: shape.topk as i32,
-        softmax_scale: SOFTMAX_SCALE,
-        ..OnecatMlaAttnDesc::default()
-    };
-    attn_mla_latent_fp16(sess, &desc, sess.compute_stream())?;
-    let got = halves(&download::<u16>(sess, &out, out_len)?);
-    Ok(rel_rms(
-        &got,
-        &reference(&q_f32, &cache.rows, tokens, heads),
-    ))
-}
-
-/// Runs a decode step (the last token of every sequence) and a prefill step (the last
-/// `prefill_tail` tokens of every sequence) for 64 and for 12 heads.
-fn check_shape(sess: &Session, shape: &Shape, prefill_tail: usize, label: &str) -> Result<()> {
-    let mut rng = Lcg(0x9e37_79b9_7f4a_7c15);
-    let cache = build_cache(sess, &mut rng, shape)?;
-    let token = |rng: &mut Lcg, seq: usize, pos: usize| Token {
-        seq,
-        pos,
-        topk: topk_list(rng, pos, shape.topk),
-    };
-    let decode: Vec<Token> = shape
-        .seq_len
-        .iter()
-        .enumerate()
-        .map(|(seq, &len)| token(&mut rng, seq, len - 1))
-        .collect();
-    let mut prefill = Vec::new();
-    for (seq, &len) in shape.seq_len.iter().enumerate() {
-        for pos in len.saturating_sub(prefill_tail)..len {
-            prefill.push(token(&mut rng, seq, pos));
-        }
-    }
-    for heads in [64, 12] {
-        for (name, tokens) in [("decode", &decode), ("prefill", &prefill)] {
-            let err = run_case(sess, heads, tokens, shape, &cache, &mut rng)?;
-            println!(
-                "latent attention {label} {name}, {heads} heads: relative RMS error {err:.2e}"
-            );
-            assert!(
-                err < 2e-3,
-                "{label} {name} with {heads} heads: relative RMS error {err}"
-            );
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn test_session() -> Result<Option<Session>> {
     let Some(device) = std::env::var("GLM5_TEST_GPU")
         .ok()
@@ -218,34 +93,6 @@ pub(super) fn test_session() -> Result<Option<Session>> {
     let sess = Session::new(device)?;
     sess.bind_thread()?;
     Ok(Some(sess))
-}
-
-#[test]
-fn latent_attention_matches_the_cpu_reference() -> Result<()> {
-    let Some(sess) = test_session()? else {
-        return Ok(());
-    };
-    let shape = Shape {
-        seq_len: vec![57, 33],
-        max_blocks: 4,
-        topk: 24,
-    };
-    check_shape(&sess, &shape, usize::MAX, "short")
-}
-
-/// The width the indexer produces (`index_topk` plus the tail of a pool) over contexts that
-/// need the split-K path with many partial results.
-#[test]
-fn latent_attention_matches_the_cpu_reference_with_a_full_width_top_k() -> Result<()> {
-    let Some(sess) = test_session()? else {
-        return Ok(());
-    };
-    let shape = Shape {
-        seq_len: vec![2615, 2301],
-        max_blocks: 164,
-        topk: 2051,
-    };
-    check_shape(&sess, &shape, 24, "long")
 }
 
 /// `out[t, h, :n] = x[t, h, :k] @ w[h]` in f32 on the host.

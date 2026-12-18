@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Standalone test of `onecat_attn_mla_latent_int8` (GLM latent
 // attention over the per-64-group INT8 cache) against a CPU attention over the
-// dequantised rows it reads, against the FP16 latent entry on the same rows and
-// against the scalar kernel, run token by token.
+// dequantised rows it reads and against the scalar kernel, run token by token.
 // Scenes: 64 and 12 heads, top-k list with -1 and future positions, shuffled
 // physical blocks, decode (split-K) and prefill (tensor-core kernels from
 // two tokens on), one list and one longer than a compaction segment. A masked
@@ -39,10 +38,9 @@ constexpr int kGroups = kLatent / 64;
 constexpr int kBlock = 16;
 constexpr float kScale = 1.0f / 16.0f;
 // Relative RMS error against the CPU attention over the rows the cache holds (FP16 level), per
-// scene and per token; the INT8 format itself costs a few percent against the FP16 entry.
+// scene and per token.
 constexpr double kCpuLimit = 2e-3;
 constexpr double kScalarLimit = 5e-4;
-constexpr double kFp16Limit = 8e-2;
 constexpr uint16_t kPoison = 0x7e7e;  // an FP16 NaN: an element no kernel wrote stays one
 
 #define REQUIRE_OK(expr)                                                      \
@@ -261,7 +259,6 @@ bool run(OnecatSession sess, const Scene& scene) {
   std::vector<int32_t> write_seq, write_pos;
   std::vector<__half> written;
   const int rows = scene.seqs() * scene.max_blocks * kBlock;
-  std::vector<__half> fp16_cache(static_cast<size_t>(rows) * kLatent);
   for (int seq = 0; seq < scene.seqs(); ++seq) {
     source[seq].resize(static_cast<size_t>(scene.seq_len[seq]) * kLatent);
     for (auto& v : source[seq]) v = __float2half_rn(gauss(rng));
@@ -276,8 +273,6 @@ bool run(OnecatSession sess, const Scene& scene) {
       write_seq.push_back(seq);
       write_pos.push_back(pos);
       written.insert(written.end(), src, src + kLatent);
-      std::memcpy(&fp16_cache[static_cast<size_t>(row) * kLatent], src,
-                  kLatent * sizeof(__half));
     }
   }
   const int num_written = static_cast<int>(write_pos.size());
@@ -294,7 +289,7 @@ bool run(OnecatSession sess, const Scene& scene) {
   const size_t cache_rows = static_cast<size_t>(rows) + 2 * kGuardRows;
   Dev d_src(sess, written.size() * 2), d_i8_all(sess, cache_rows * kLatent),
       d_scales_all(sess, cache_rows * kGroups * 4),
-      d_fp16(sess, fp16_cache.size() * 2), d_table(sess, padded_table.size() * 4),
+      d_table(sess, padded_table.size() * 4),
       d_wseq(sess, num_written * 4), d_wpos(sess, num_written * 4);
   const int32_t* const table_ptr = static_cast<const int32_t*>(d_table.ptr) + scene.max_blocks;
   upload(d_i8_all, std::vector<int8_t>(cache_rows * kLatent, 0x37), stream);
@@ -302,7 +297,6 @@ bool run(OnecatSession sess, const Scene& scene) {
   void* const i8_base = static_cast<int8_t*>(d_i8_all.ptr) + kGuardRows * kLatent;
   void* const scales_base = static_cast<float*>(d_scales_all.ptr) + kGuardRows * kGroups;
   upload(d_src, written, stream);
-  upload(d_fp16, fp16_cache, stream);
   upload(d_table, padded_table, stream);
   upload(d_wseq, write_seq, stream);
   upload(d_wpos, write_pos, stream);
@@ -324,7 +318,7 @@ bool run(OnecatSession sess, const Scene& scene) {
   REQUIRE_OK(onecat_attn_paged_latent_write_int8(&write, stream));
 
   // The rows the kernel reads: INT8 code times scale, rounded to FP16.
-  const auto codes = download_at<int8_t>(i8_base, fp16_cache.size(), stream);
+  const auto codes = download_at<int8_t>(i8_base, static_cast<size_t>(rows) * kLatent, stream);
   const auto scales = download_at<float>(scales_base, static_cast<size_t>(rows) * kGroups, stream);
   const auto dequantised = [&](int seq, int pos, int d) {
     const size_t row = static_cast<size_t>(scene.row_of(seq, pos));
@@ -409,28 +403,6 @@ bool run(OnecatSession sess, const Scene& scene) {
     got_scalar = halves(download<__half>(d_out, q.size(), stream));
   }
 
-  OnecatMlaAttnDesc ref{};
-  ref.q_fp16 = d_q.ptr;
-  ref.comp_cache_fp16 = d_fp16.ptr;
-  ref.block_table = desc.block_table;
-  ref.token_to_seq = desc.token_to_seq;
-  ref.positions = desc.positions;
-  ref.topk_indices = desc.topk_indices;
-  ref.out_fp16 = d_out.ptr;
-  ref.workspace = d_ws.ptr;
-  ref.workspace_bytes = 16u << 20;
-  ref.num_tokens = num_tokens;
-  ref.num_q_heads = heads;
-  ref.head_dim = kLatent;
-  ref.max_blocks_per_seq = scene.max_blocks;
-  ref.block_size = kBlock;
-  ref.ratio = 1;
-  ref.topk = scene.topk;
-  ref.softmax_scale = kScale;
-  clear_out();
-  REQUIRE_OK(onecat_attn_mla_latent_fp16(sess, &ref, stream));
-  const auto got_fp16 = halves(download<__half>(d_out, q.size(), stream));
-
   if (!got_scalar.empty()) {
     const TokenErrors scalar = token_errors(scene, got_scalar, want);
     if (!(scalar.worst < kCpuLimit) || !scalar.zero_ok) {
@@ -456,18 +428,17 @@ bool run(OnecatSession sess, const Scene& scene) {
     const double aggregate = rel_rms(got.data(), want.data(), got.size());
     const double vs_scalar =
         got_scalar.empty() ? 0.0 : rel_rms(got.data(), got_scalar.data(), got.size());
-    const double vs_fp16 = rel_rms(got.data(), got_fp16.data(), got.size());
     std::printf("%s, top-k %d, %d heads, T=%d, %s: vs CPU on read rows %.2e (worst token %.2e), "
-                "vs scalar per token %.2e, vs FP16 kernel %.2e\n",
+                "vs scalar per token %.2e\n",
                 scene.name.c_str(), scene.topk, heads, num_tokens, arm.name, aggregate,
-                cpu.worst, vs_scalar, vs_fp16);
+                cpu.worst, vs_scalar);
     if (!(aggregate < kCpuLimit) || !(cpu.worst < kCpuLimit) || !cpu.zero_ok ||
-        !(vs_scalar < kScalarLimit) || !(vs_fp16 < kFp16Limit)) {
+        !(vs_scalar < kScalarLimit)) {
       std::fprintf(stderr,
-                   "[FAIL] %s, T=%d, %s: limits vs CPU %.0e, vs scalar %.0e, vs FP16 %.0e "
+                   "[FAIL] %s, T=%d, %s: limits vs CPU %.0e, vs scalar %.0e "
                    "(empty tokens must be exactly zero: %d)\n",
                    scene.name.c_str(), num_tokens, arm.name, kCpuLimit, kScalarLimit,
-                   kFp16Limit, cpu.zero_ok);
+                   cpu.zero_ok);
       return false;
     }
   }

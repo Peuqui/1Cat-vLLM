@@ -222,11 +222,10 @@ OnecatStatus onecat_attn_mla_dcp_combine_invrope(
     const OnecatMlaDcpCombineDesc* desc, OnecatStream stream);
 
 // ---- GLM Latent MLA Attention over the Per-64-Group INT8 Latent Cache ----
-// NoPE latent attention (K == V) with 8 q heads per CTA, the INT8 counterpart of
-// `onecat_attn_mla_latent_fp16`: same math, split-K and workspace, only the key
-// rows come from the cache written by `onecat_attn_paged_latent_write_int8`
-// (ratio 1, dim 512). No window, sink or RoPE; the top-k list may hold -1 and
-// positions beyond the token, which are skipped.
+// NoPE latent attention (K == V) with 8 q heads per CTA. The key rows come from
+// the cache written by `onecat_attn_paged_latent_write_int8` (ratio 1, dim 512).
+// No window, sink or RoPE; the top-k list may hold -1 and positions beyond the
+// token, which are skipped.
 
 typedef struct OnecatMlaLatentInt8Desc {
   const void* q_fp16;              // [num_tokens, num_q_heads, 512] FP16
@@ -237,7 +236,7 @@ typedef struct OnecatMlaLatentInt8Desc {
   const int32_t* positions;        // [num_tokens]
   const int32_t* topk_indices;     // [num_tokens, topk] latent positions, -1 = skip
   void* out_fp16;                  // [num_tokens, num_q_heads, 512] FP16
-  void* workspace;                 // Split-K scratch (same sizing as the FP16 entry)
+  void* workspace;                 // Split-K scratch
   size_t workspace_bytes;
   int32_t num_tokens;
   int32_t num_q_heads;

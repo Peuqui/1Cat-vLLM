@@ -6993,11 +6993,6 @@ unsafe extern "C" {
         desc: *const OnecatMlaAttnDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
-    pub fn onecat_attn_mla_latent_fp16(
-        sess: OnecatSession,
-        desc: *const OnecatMlaAttnDesc,
-        stream: OnecatStream,
-    ) -> OnecatStatus;
     pub fn onecat_attn_mla_index_score_partial_fp16(
         sess: OnecatSession,
         desc: *const OnecatMlaIndexPartialDesc,
