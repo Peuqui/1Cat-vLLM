@@ -12,7 +12,7 @@ use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatError, OnecatQuantLayout,
     OnecatStatus, Session, stream_sync,
 };
-use onecat_plan::Nvfp4Scales;
+use onecat_plan::QPN2_EXPERT_SCALES;
 use tracing::{debug, warn};
 
 use crate::format::OnecwTensorMeta;
@@ -558,7 +558,7 @@ fn repack_nvfp4_experts(
             bail!("NVFP4 experts '{}' have no '{scales_name}'", tm.name);
         };
         // The QPN2 conversion reads the FP8 raster; six-bit planes come only as RAW (GLM).
-        require_expert_scales(sc, Nvfp4Scales::Fp8)?;
+        require_expert_scales(sc, QPN2_EXPERT_SCALES)?;
         items.push(Item {
             codes_name: tm.name.clone(),
             scales_name,
@@ -595,7 +595,7 @@ fn repack_nvfp4_experts(
                 n_rows: item.n,
                 k_cols: item.k,
                 is_w13: false,
-                scales: Nvfp4Scales::Fp8,
+                scales: QPN2_EXPERT_SCALES,
             },
             OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2,
             target,

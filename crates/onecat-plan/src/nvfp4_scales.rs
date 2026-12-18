@@ -18,6 +18,12 @@ pub enum Nvfp4Scales {
 pub const GLM_EXPERT_SCALES: Nvfp4Scales = Nvfp4Scales::S6Planes;
 /// Scale format of the routed experts of the Qwen4 family, written by its packer.
 pub const QWEN4_EXPERT_SCALES: Nvfp4Scales = Nvfp4Scales::Fp8;
+/// Scale format of the routed experts of Gemma 4, which the loader requires as the FP8 raster.
+pub const GEMMA4_EXPERT_SCALES: Nvfp4Scales = Nvfp4Scales::Fp8;
+/// Scale format of the routed experts of Inkling 2, which the loader requires as the FP8 raster.
+pub const INKLING2_EXPERT_SCALES: Nvfp4Scales = Nvfp4Scales::Fp8;
+/// Scale format the QPN2 expert layout and its conversion to another layout read: the FP8 raster.
+pub const QPN2_EXPERT_SCALES: Nvfp4Scales = Nvfp4Scales::Fp8;
 
 impl Nvfp4Scales {
     /// Scale bytes of one expert with `rows` output rows of `groups` scale groups each.
@@ -70,5 +76,8 @@ mod tests {
     fn the_models_name_their_scale_format_here() {
         assert_eq!(GLM_EXPERT_SCALES, Nvfp4Scales::S6Planes);
         assert_eq!(QWEN4_EXPERT_SCALES, Nvfp4Scales::Fp8);
+        assert_eq!(GEMMA4_EXPERT_SCALES, Nvfp4Scales::Fp8);
+        assert_eq!(INKLING2_EXPERT_SCALES, Nvfp4Scales::Fp8);
+        assert_eq!(QPN2_EXPERT_SCALES, Nvfp4Scales::Fp8);
     }
 }

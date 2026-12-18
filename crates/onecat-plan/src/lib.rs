@@ -70,7 +70,10 @@ pub use glm_weights::{
 pub use inkling2_layout::Inkling2CacheLayout;
 pub use lane::{PrefillLanePlan, PrefillLaneTier};
 pub use model_config::{LayerKind, ModelConfig, ModelFamily, QuantScheme};
-pub use nvfp4_scales::{GLM_EXPERT_SCALES, Nvfp4Scales, QWEN4_EXPERT_SCALES};
+pub use nvfp4_scales::{
+    GEMMA4_EXPERT_SCALES, GLM_EXPERT_SCALES, INKLING2_EXPERT_SCALES, Nvfp4Scales,
+    QPN2_EXPERT_SCALES, QWEN4_EXPERT_SCALES,
+};
 pub use plan::{
     ContextCapacityBounds, DEFAULT_GRAPH_BUCKETS, EMBED_TOKENS_TENSOR, KernelSelection,
     SM70ExecutionPlan, VramBudget,
