@@ -413,6 +413,13 @@ pub struct SharedDFlash2Engine {
     pub d_draft_residual: DeviceBuffer,
     pub d_draft_embed_fp16: DeviceBuffer,
     pub d_draft_row_scales: DeviceBuffer,
+    /// Chunk maxima of the SwiGLU row scales (`ops_spec::silu_mul_scratch_bytes`), owned by this
+    /// engine so no other stream or session shares it.
+    pub d_draft_silu_scratch: DeviceBuffer,
+    /// Split-K arrival counters of the draft attention (zero at allocation, restored to zero by every
+    /// launch), one per query head of the largest batch.
+    pub d_draft_attn_split_counters: DeviceBuffer,
+    pub attn_split_counter_slots: i32,
     pub d_draft_hidden: DeviceBuffer,
     pub d_draft_conv_delta: DeviceBuffer,
     pub d_draft_conv_out: DeviceBuffer,

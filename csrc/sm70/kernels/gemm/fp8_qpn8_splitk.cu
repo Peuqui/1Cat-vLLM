@@ -3,6 +3,8 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
 #include "fp8_gemm_common.cuh"
+#include "fp8_qpn8_gen_k_sm75.h"
+#include "../common/device_caps.hpp"
 
 namespace {
 
@@ -465,11 +467,11 @@ void int8_qpn8_splitk_cta_sm70_kernel(
   }
 }
 
-// General K%128==0 M=1..64 kernel (handles K=1536, K=3072, K=10240, etc.)
-// Uses grid.y = ceil(M / (RowGroups * 8)) with RowGroups in {1, 2, 4} so
-// registers stay <= 128 and local memory == 0B for any K!
-template <int RowGroups, int Warps, bool kSplitOut>
-__global__ __launch_bounds__(Warps * 32, RowGroups <= 1 ? 4 : 2)
+// General K%128==0 kernel for M <= 8 (K=1536, K=3072, K=10240, etc.): grid.y = ceil(M / 8), registers
+// <= 128 and local memory == 0B for any K. The only caller (launch_int8_qpn8_non2048) is reached with
+// M <= 8; larger M take the WMMA path before it.
+template <int Warps, bool kSplitOut>
+__global__ __launch_bounds__(Warps * 32, 4)
 void int8_qpn8_tile16_gen_k_kernel(
     const uint8_t* __restrict__ codes, const half* __restrict__ group_scales,
     const half* __restrict__ input, half* __restrict__ output,
@@ -485,7 +487,7 @@ void int8_qpn8_tile16_gen_k_kernel(
 
   const int tile32 = static_cast<int>(blockIdx.x) >> 1;
   const int half_out = static_cast<int>(blockIdx.x) & 1;
-  const int row_tile_base = static_cast<int>(blockIdx.y) * (RowGroups * 8);
+  const int row_tile_base = static_cast<int>(blockIdx.y) * 8;
   const int split = warp * 2 + (quad >> 1);
   const int local_qp = quad & 1;
   const int qp_code = half_out * 2 + local_qp;
@@ -495,12 +497,9 @@ void int8_qpn8_tile16_gen_k_kernel(
   const int col_base = tile32 * 32 + half_out * 16;
   const int c_base = col_base + local_qp * 8 + (((lane >> 1) & 1) << 1);
 
-  float tot[RowGroups][8];
+  float tot[8];
 #pragma unroll
-  for (int mg = 0; mg < RowGroups; ++mg) {
-#pragma unroll
-    for (int i = 0; i < 8; ++i) tot[mg][i] = 0.0f;
-  }
+  for (int i = 0; i < 8; ++i) tot[i] = 0.0f;
 
   const int safe_row =
       (row_tile_base + row < m) ? (row_tile_base + row) : (m - 1);
@@ -526,104 +525,65 @@ void int8_qpn8_tile16_gen_k_kernel(
       sc5 = __half2float(__ldg(sc_row + 5));
     }
 
-    float sub[RowGroups][8];
+    float sub[8];
 #pragma unroll
-    for (int mg = 0; mg < RowGroups; ++mg) {
-#pragma unroll
-      for (int i = 0; i < 8; ++i) sub[mg][i] = 0.0f;
-    }
+    for (int i = 0; i < 8; ++i) sub[i] = 0.0f;
 
-    if constexpr (RowGroups <= 2) {
-      uint4 p0 = __ldcs(cp);
-      uint4 p1 = __ldcs(cp + 32);
+    uint4 p0 = __ldcs(cp);
+    uint4 p1 = __ldcs(cp + 32);
 #pragma unroll 1
-      for (int step = 0; step < 8; ++step) {
-        const uint4 cur_p = p0;
-        p0 = p1;
-        if (step + 2 < 8) p1 = __ldcs(cp + (step + 2) * 32);
-        unsigned b0, b1, b2, b3, b4, b5, b6, b7;
-        int8x8_to_u32x4_fast(make_uint2(cur_p.x, cur_p.y), b0, b1, b2, b3);
-        int8x8_to_u32x4_fast(make_uint2(cur_p.z, cur_p.w), b4, b5, b6, b7);
-        const int k_off = (group_begin + step) * 16;
-#pragma unroll
-        for (int mg = 0; mg < RowGroups; ++mg) {
-          const int r_glob = row_tile_base + mg * 8 + row;
-          const int r_eff = (r_glob < m) ? r_glob : safe_row;
-          const half* xp = input + static_cast<size_t>(r_eff) * k + k_off;
-          const uint4 in01 = __ldg(reinterpret_cast<const uint4*>(xp));
-          const uint4 in23 = __ldg(reinterpret_cast<const uint4*>(xp + 8));
-          FP16_MMA_8N8K4(sub[mg], in01.x, in01.y, b0, b1);
-          FP16_MMA_8N8K4(sub[mg], in01.z, in01.w, b2, b3);
-          FP16_MMA_8N8K4(sub[mg], in23.x, in23.y, b4, b5);
-          FP16_MMA_8N8K4(sub[mg], in23.z, in23.w, b6, b7);
-        }
-      }
-    } else {
-      uint4 cur_p = __ldcs(cp);
-#pragma unroll 1
-      for (int step = 0; step < 8; ++step) {
-        uint4 nxt_p = make_uint4(0u, 0u, 0u, 0u);
-        if (step + 1 < 8) nxt_p = __ldcs(cp + (step + 1) * 32);
-        unsigned b0, b1, b2, b3, b4, b5, b6, b7;
-        int8x8_to_u32x4_fast(make_uint2(cur_p.x, cur_p.y), b0, b1, b2, b3);
-        int8x8_to_u32x4_fast(make_uint2(cur_p.z, cur_p.w), b4, b5, b6, b7);
-        const int k_off = (group_begin + step) * 16;
-#pragma unroll
-        for (int mg = 0; mg < RowGroups; ++mg) {
-          const int r_glob = row_tile_base + mg * 8 + row;
-          const int r_eff = (r_glob < m) ? r_glob : safe_row;
-          const half* xp = input + static_cast<size_t>(r_eff) * k + k_off;
-          const uint4 in01 = __ldg(reinterpret_cast<const uint4*>(xp));
-          const uint4 in23 = __ldg(reinterpret_cast<const uint4*>(xp + 8));
-          FP16_MMA_8N8K4(sub[mg], in01.x, in01.y, b0, b1);
-          FP16_MMA_8N8K4(sub[mg], in01.z, in01.w, b2, b3);
-          FP16_MMA_8N8K4(sub[mg], in23.x, in23.y, b4, b5);
-          FP16_MMA_8N8K4(sub[mg], in23.z, in23.w, b6, b7);
-        }
-        cur_p = nxt_p;
-      }
+    for (int step = 0; step < 8; ++step) {
+      const uint4 cur_p = p0;
+      p0 = p1;
+      if (step + 2 < 8) p1 = __ldcs(cp + (step + 2) * 32);
+      unsigned b0, b1, b2, b3, b4, b5, b6, b7;
+      int8x8_to_u32x4_fast(make_uint2(cur_p.x, cur_p.y), b0, b1, b2, b3);
+      int8x8_to_u32x4_fast(make_uint2(cur_p.z, cur_p.w), b4, b5, b6, b7);
+      const int k_off = (group_begin + step) * 16;
+      const int r_glob = row_tile_base + row;
+      const int r_eff = (r_glob < m) ? r_glob : safe_row;
+      const half* xp = input + static_cast<size_t>(r_eff) * k + k_off;
+      const uint4 in01 = __ldg(reinterpret_cast<const uint4*>(xp));
+      const uint4 in23 = __ldg(reinterpret_cast<const uint4*>(xp + 8));
+      FP16_MMA_8N8K4(sub, in01.x, in01.y, b0, b1);
+      FP16_MMA_8N8K4(sub, in01.z, in01.w, b2, b3);
+      FP16_MMA_8N8K4(sub, in23.x, in23.y, b4, b5);
+      FP16_MMA_8N8K4(sub, in23.z, in23.w, b6, b7);
     }
 
     if (active) {
-#pragma unroll
-      for (int mg = 0; mg < RowGroups; ++mg) {
-        tot[mg][0] = fmaf(sub[mg][0], sc0, tot[mg][0]);
-        tot[mg][1] = fmaf(sub[mg][1], sc1, tot[mg][1]);
-        tot[mg][2] = fmaf(sub[mg][2], sc0, tot[mg][2]);
-        tot[mg][3] = fmaf(sub[mg][3], sc1, tot[mg][3]);
-        tot[mg][4] = fmaf(sub[mg][4], sc4, tot[mg][4]);
-        tot[mg][5] = fmaf(sub[mg][5], sc5, tot[mg][5]);
-        tot[mg][6] = fmaf(sub[mg][6], sc4, tot[mg][6]);
-        tot[mg][7] = fmaf(sub[mg][7], sc5, tot[mg][7]);
-      }
+      tot[0] = fmaf(sub[0], sc0, tot[0]);
+      tot[1] = fmaf(sub[1], sc1, tot[1]);
+      tot[2] = fmaf(sub[2], sc0, tot[2]);
+      tot[3] = fmaf(sub[3], sc1, tot[3]);
+      tot[4] = fmaf(sub[4], sc4, tot[4]);
+      tot[5] = fmaf(sub[5], sc5, tot[5]);
+      tot[6] = fmaf(sub[6], sc4, tot[6]);
+      tot[7] = fmaf(sub[7], sc5, tot[7]);
     }
   }
 
 #pragma unroll
-  for (int mg = 0; mg < RowGroups; ++mg) {
+  for (int i = 0; i < 8; ++i) {
+    const int out_r = (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
+    const int out_c =
+        local_qp * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
+    partials[split][out_r][out_c] = tot[i];
+  }
+  __syncthreads();
+  if (tid < 128) {
+    const int r_loc = tid >> 4;
+    const int c_loc = tid & 15;
+    const int out_row = row_tile_base + r_loc;
+    if (out_row < m) {
+      float val = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const int out_r = (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
-      const int out_c =
-          local_qp * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
-      partials[split][out_r][out_c] = tot[mg][i];
-    }
-    __syncthreads();
-    if (tid < 128) {
-      const int r_loc = tid >> 4;
-      const int c_loc = tid & 15;
-      const int out_row = row_tile_base + mg * 8 + r_loc;
-      if (out_row < m) {
-        float val = 0.0f;
-#pragma unroll
-        for (int s = 0; s < kSplits; ++s) {
-          val += partials[s][r_loc][c_loc];
-        }
-        qpn8_store_elem<kSplitOut>(output, split_pod, out_row, col_base + c_loc,
-                                   n, val, alpha);
+      for (int s = 0; s < kSplits; ++s) {
+        val += partials[s][r_loc][c_loc];
       }
+      qpn8_store_elem<kSplitOut>(output, split_pod, out_row, col_base + c_loc,
+                                 n, val, alpha);
     }
-    if (mg + 1 < RowGroups) __syncthreads();
   }
 }
 
@@ -1267,39 +1227,46 @@ OnecatStatus launch_int8_qpn8_non2048(const half* ah, const uint8_t* cw,
     return check_kernel_launch("int8_qpn8_splitk_cta_sm70_kernel(fc)");
   }
 
+  KernelArch arch = KernelArch::kSm70;
+  const cudaError_t arch_err = current_kernel_arch(&arch);
+  if (arch_err != cudaSuccess) {
+    return onecat::detail::check_cuda(arch_err, "int8_qpn8_gen_k dispatch (cudaGetDevice)");
+  }
+  if (arch == KernelArch::kSm75) {
+    return onecat::sm75::launch_int8_qpn8_gen_k(ah, cw, sc, out0, pod, total_n,
+                                                m, k, alpha, split_out,
+                                                cu_stream);
+  }
+  return launch_int8_qpn8_gen_k_sm70(ah, cw, sc, out0, pod, total_n, m, k,
+                                     alpha, split_out, cu_stream);
+}
+
+OnecatStatus launch_int8_qpn8_gen_k_sm70(const half* ah, const uint8_t* cw,
+                                         const half* sc, half* out0,
+                                         const SplitOutPod& pod,
+                                         int32_t total_n, int32_t m, int32_t k,
+                                         float alpha, bool split_out,
+                                         cudaStream_t cu_stream) {
+  const unsigned int qpn_ctas = static_cast<unsigned int>(total_n >> 4);
   const int k_blocks = k >> 7;
   const bool use_w8 = (k_blocks >= 16);
-#define LAUNCH_QPN8_GEN(RG, W)                                                \
+  const dim3 grid(qpn_ctas, static_cast<unsigned int>((m + 7) / 8), 1u);
+#define LAUNCH_QPN8_GEN(W)                                                    \
   do {                                                                        \
-    const unsigned int gy =                                                   \
-        static_cast<unsigned int>((m + (RG * 8) - 1) / (RG * 8));             \
-    const dim3 grid(qpn_ctas, gy, 1u);                                        \
     if (split_out) {                                                          \
-      int8_qpn8_tile16_gen_k_kernel<RG, W, true>                              \
+      int8_qpn8_tile16_gen_k_kernel<W, true>                                  \
           <<<grid, static_cast<unsigned int>(W * 32), 0, cu_stream>>>(        \
               cw, sc, ah, out0, pod, total_n, k, m, alpha);                   \
     } else {                                                                  \
-      int8_qpn8_tile16_gen_k_kernel<RG, W, false>                             \
+      int8_qpn8_tile16_gen_k_kernel<W, false>                                 \
           <<<grid, static_cast<unsigned int>(W * 32), 0, cu_stream>>>(        \
               cw, sc, ah, out0, pod, total_n, k, m, alpha);                   \
     }                                                                         \
   } while (0)
   if (use_w8) {
-    if (m <= 8) {
-      LAUNCH_QPN8_GEN(1, 8);
-    } else if (m <= 16) {
-      LAUNCH_QPN8_GEN(2, 8);
-    } else {
-      LAUNCH_QPN8_GEN(4, 8);
-    }
+    LAUNCH_QPN8_GEN(8);
   } else {
-    if (m <= 8) {
-      LAUNCH_QPN8_GEN(1, 4);
-    } else if (m <= 16) {
-      LAUNCH_QPN8_GEN(2, 4);
-    } else {
-      LAUNCH_QPN8_GEN(4, 4);
-    }
+    LAUNCH_QPN8_GEN(4);
   }
 #undef LAUNCH_QPN8_GEN
   return check_kernel_launch("int8_qpn8_tile16_gen_k_kernel");

@@ -167,6 +167,7 @@ onecat_add_test_if_exists(test_gguf "tests/test_gguf")
 onecat_add_test_if_exists(test_prefix_numerics "tests/test_prefix_numerics")
 onecat_add_test_if_exists(test_glm_kv_int8 "tests/test_glm_kv_int8")
 onecat_add_test_if_exists(test_kda_chunk "tests/test_kda_chunk")
+onecat_add_test_if_exists(test_dflash2_concurrency "tests/test_dflash2_concurrency")
 
 # Benchmark (not a CTest): sm75 MoE prefill NVFP4 vs FP8 vs cuBLAS, with --dump for byte-wise A/B.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_moe_sm75_gap.cu")
@@ -178,6 +179,66 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_moe_sm75_gap.cu")
   set_target_properties(bench_moe_sm75_gap PROPERTIES
     CUDA_ARCHITECTURES "70;75" BUILD_RPATH "\$ORIGIN")
   target_link_libraries(bench_moe_sm75_gap PRIVATE 1cat_sm70 CUDA::cudart CUDA::cublas pthread)
+endif()
+
+# Benchmark (not a CTest): Turing m16n8k8 against the Volta m8n8k4 kernel of the INT8-QPN8 drafter GEMMs, error table + timing.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_int8_qpn8_gen_k_sm75.cu")
+  add_executable(bench_int8_qpn8_gen_k_sm75 tests/bench_int8_qpn8_gen_k_sm75.cu)
+  target_include_directories(bench_int8_qpn8_gen_k_sm75 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(bench_int8_qpn8_gen_k_sm75 PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
+  set_target_properties(bench_int8_qpn8_gen_k_sm75 PROPERTIES
+    CUDA_ARCHITECTURES "70;75" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_int8_qpn8_gen_k_sm75 PRIVATE 1cat_sm70 CUDA::cudart pthread)
+endif()
+
+# Benchmark (not a CTest): Turing m16n8k8 against the Volta m8n8k4 grouped-GQA decode attention, error table + timing.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_paged_gqa_decode_sm75.cu")
+  add_executable(bench_paged_gqa_decode_sm75 tests/bench_paged_gqa_decode_sm75.cu)
+  target_include_directories(bench_paged_gqa_decode_sm75 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(bench_paged_gqa_decode_sm75 PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
+  set_target_properties(bench_paged_gqa_decode_sm75 PROPERTIES
+    CUDA_ARCHITECTURES "70;75" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_paged_gqa_decode_sm75 PRIVATE 1cat_sm70 CUDA::cudart pthread)
+endif()
+
+# Benchmark (not a CTest): Turing m16n8k8 against the Volta m8n8k4 DFlash2 paged GQA M=8 attention (h1 and g4 kernels), error table + timing.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_dflash2_paged_gqa_sm75.cu")
+  add_executable(bench_dflash2_paged_gqa_sm75 tests/bench_dflash2_paged_gqa_sm75.cu)
+  target_include_directories(bench_dflash2_paged_gqa_sm75 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(bench_dflash2_paged_gqa_sm75 PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
+  set_target_properties(bench_dflash2_paged_gqa_sm75 PROPERTIES
+    CUDA_ARCHITECTURES "70;75" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_dflash2_paged_gqa_sm75 PRIVATE 1cat_sm70 CUDA::cudart pthread)
+endif()
+
+# Benchmark (not a CTest): Turing m16n8k8 against the Volta m8n8k4 tiled dense INT8-QPN8 GEMM (M = 17..512), error table + timing.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_int8_qpn8_tiled_sm75.cu")
+  add_executable(bench_int8_qpn8_tiled_sm75 tests/bench_int8_qpn8_tiled_sm75.cu)
+  target_include_directories(bench_int8_qpn8_tiled_sm75 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(bench_int8_qpn8_tiled_sm75 PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
+  set_target_properties(bench_int8_qpn8_tiled_sm75 PROPERTIES
+    CUDA_ARCHITECTURES "70;75" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_int8_qpn8_tiled_sm75 PRIVATE 1cat_sm70 CUDA::cudart pthread)
+endif()
+
+# Benchmark (not a CTest): DFlash2 SwiGLU of this tree against the previous one-CTA-per-row kernel, bit comparison + timing.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_dflash2_silu_mul.cu")
+  add_executable(bench_dflash2_silu_mul tests/bench_dflash2_silu_mul.cu)
+  target_include_directories(bench_dflash2_silu_mul PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(bench_dflash2_silu_mul PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
+  set_target_properties(bench_dflash2_silu_mul PROPERTIES
+    CUDA_ARCHITECTURES "70;75" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_dflash2_silu_mul PRIVATE 1cat_sm70 CUDA::cudart pthread)
 endif()
 
 # ---- Build-Time Hygiene & SM70 Silicon Audit Target ----

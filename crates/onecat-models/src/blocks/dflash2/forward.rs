@@ -36,12 +36,20 @@ pub const DFLASH2_G4_LONG_CTX_THRESHOLD: i32 = 16_384;
 const DFLASH_SM70_GATE_UP_INPUT_SCALE: f32 = 32.0;
 const DFLASH_SM70_WIDE_OUTPUT_SCALE: f32 = 256.0;
 
+/// The device buffers of one SwiGLU launch.
+pub(crate) struct SiluBuffers<'a> {
+    pub gate_up: &'a DeviceBuffer,
+    pub out: &'a DeviceBuffer,
+    pub row_scales: &'a DeviceBuffer,
+    /// Chunk-maximum scratch (`ops_spec::silu_mul_scratch_bytes`), never shared between streams.
+    pub scratch: &'a DeviceBuffer,
+}
+
 /// BF16-RNE SwiGLU of `gate_up` into `out` with one power-of-2 transport scale per row in
-/// `row_scales` (at least `min_row_scale`); shared by every DFlash2 forward.
+/// `row_scales` (at least `min_row_scale`); shared by every DFlash2 forward. `scratch` is the
+/// caller's own buffer of `ops_spec::silu_mul_scratch_bytes` (never shared between streams).
 pub(crate) fn silu_mul_with_row_scales(
-    gate_up: &DeviceBuffer,
-    out: &DeviceBuffer,
-    row_scales: &DeviceBuffer,
+    buffers: &SiluBuffers<'_>,
     num_tokens: i32,
     n_cols: i32,
     min_row_scale: f32,
@@ -49,9 +57,11 @@ pub(crate) fn silu_mul_with_row_scales(
 ) -> Result<()> {
     ops_spec::spec_silu_mul_sm70(
         &ops_spec::SiluMulArgs {
-            gate_up: DevicePtr::from_buf(gate_up),
-            out: DeviceMutPtr::from_buf(out),
-            out_row_scales: DeviceMutPtr::from_buf(row_scales),
+            gate_up: DevicePtr::from_buf(buffers.gate_up),
+            out: DeviceMutPtr::from_buf(buffers.out),
+            out_row_scales: DeviceMutPtr::from_buf(buffers.row_scales),
+            scratch: DeviceMutPtr::from_buf(buffers.scratch),
+            scratch_bytes: buffers.scratch.len(),
             num_tokens,
             n_cols,
             gate_up_scale: DFLASH_SM70_GATE_UP_INPUT_SCALE,
@@ -224,6 +234,8 @@ impl SharedDFlash2Engine {
                     output: self.d_draft_attn_out.as_mut_ptr(),
                     workspace: ws_ptr.as_mut_ptr(),
                     workspace_bytes: ws_bytes,
+                    split_counters: self.d_draft_attn_split_counters.as_mut_ptr().cast(),
+                    split_counter_slots: self.attn_split_counter_slots,
                     num_seqs,
                     max_blocks_per_seq,
                     num_q_heads: sh.local_q_heads,
@@ -413,9 +425,12 @@ impl SharedDFlash2Engine {
             stream,
         )?;
         silu_mul_with_row_scales(
-            &self.d_draft_gate_up,
-            &self.d_draft_mlp_mid,
-            &self.d_draft_row_scales,
+            &SiluBuffers {
+                gate_up: &self.d_draft_gate_up,
+                out: &self.d_draft_mlp_mid,
+                row_scales: &self.d_draft_row_scales,
+                scratch: &self.d_draft_silu_scratch,
+            },
             num_tokens,
             sh.inter_local,
             sh.host.mlp_down_row_scale_floor,

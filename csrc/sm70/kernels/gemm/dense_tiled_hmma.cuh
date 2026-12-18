@@ -1467,6 +1467,13 @@ OnecatStatus launch_int8_qpn8_tiled_hmma(
     const MultiOutPod& mo, int32_t m, int32_t total_n, int32_t k, float alpha,
     cudaStream_t cu_stream);
 
+// The generic Volta kernel launch of the same GEMM (A/B benchmarks and tests); the launcher above
+// picks the Turing kernel on sm_75.
+OnecatStatus launch_int8_qpn8_tiled_hmma_sm70(
+    const half* a_fp16, const void* codes, const void* scales_f16,
+    const MultiOutPod& mo, int32_t m, int32_t total_n, int32_t k, float alpha,
+    cudaStream_t cu_stream);
+
 OnecatStatus launch_fp8_qpn8_small_m(
     const half* a_fp16, const half* a_k16, const MultiWeightPod& mw,
     const MultiOutPod& mo, half* out_k16, const half* ba_fp16_weight,

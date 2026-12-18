@@ -347,6 +347,8 @@ impl Qwen4MoeRank {
                         output: df.d_draft_attn_out.as_mut_ptr(),
                         workspace: ws_ptr.as_mut_ptr(),
                         workspace_bytes: ws_bytes,
+                        split_counters: df.d_draft_attn_split_counters.as_mut_ptr().cast(),
+                        split_counter_slots: df.attn_split_counter_slots,
                         num_seqs,
                         max_blocks_per_seq,
                         num_q_heads: s.local_q_heads,
@@ -603,9 +605,7 @@ impl Qwen4MoeRank {
                     stream,
                 )?;
                 silu_mul_with_row_scales(
-                    &df.d_draft_gate_up,
-                    &df.d_draft_mlp_mid,
-                    &df.d_draft_row_scales,
+                    &df.silu_buffers(),
                     num_tokens,
                     s.inter_local,
                     s.mlp_down_row_scale_floor,

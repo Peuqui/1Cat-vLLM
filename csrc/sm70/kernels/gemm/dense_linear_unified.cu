@@ -13,6 +13,8 @@
 
 #include <type_traits>
 
+#include "../common/device_caps.hpp"
+#include "dense_int8_qpn8_tiled_sm75.h"
 #include "dense_tiled_hmma.cuh"
 #include "onecat/ops_gemm.h"
 
@@ -304,6 +306,24 @@ OnecatStatus launch_nvfp4_tiled_hmma(
 }
 
 OnecatStatus launch_int8_qpn8_tiled_hmma(
+    const half* a_fp16, const void* codes, const void* scales_f16,
+    const MultiOutPod& mo, int32_t m, int32_t total_n, int32_t k, float alpha,
+    cudaStream_t cu_stream) {
+  KernelArch arch = KernelArch::kSm70;
+  const cudaError_t arch_err = current_kernel_arch(&arch);
+  if (arch_err != cudaSuccess) {
+    return onecat::detail::check_cuda(arch_err, "int8_qpn8_tiled dispatch (cudaGetDevice)");
+  }
+  if (arch == KernelArch::kSm75) {
+    return onecat::sm75::launch_int8_qpn8_tiled(a_fp16, codes, scales_f16, mo,
+                                                m, total_n, k, alpha,
+                                                cu_stream);
+  }
+  return launch_int8_qpn8_tiled_hmma_sm70(a_fp16, codes, scales_f16, mo, m,
+                                          total_n, k, alpha, cu_stream);
+}
+
+OnecatStatus launch_int8_qpn8_tiled_hmma_sm70(
     const half* a_fp16, const void* codes, const void* scales_f16,
     const MultiOutPod& mo, int32_t m, int32_t total_n, int32_t k, float alpha,
     cudaStream_t cu_stream) {

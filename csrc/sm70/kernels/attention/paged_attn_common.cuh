@@ -4,6 +4,7 @@
 // lookups. Zero local-memory stack spills (LOCAL == 0, STACK == 0) on SM70.
 #pragma once
 
+#include "../common/device_caps.hpp"
 #include "../common/sm70_common.cuh"
 #include "tq4_nc_common.cuh"
 
@@ -879,6 +880,13 @@ OnecatStatus launch_paged_gqa_decode_2cta(const OnecatPagedAttnDesc* desc,
 OnecatStatus launch_paged_gqa_decode(const OnecatPagedAttnDesc* desc,
                                      const __half* gate, bool& gate_applied,
                                      cudaStream_t cu_stream);
+
+// Same launch with the kernel architecture chosen by the caller (A/B benchmarks and tests).
+OnecatStatus launch_paged_gqa_decode_arch(const OnecatPagedAttnDesc* desc,
+                                          const __half* gate,
+                                          bool& gate_applied,
+                                          cudaStream_t cu_stream,
+                                          onecat::sm70::KernelArch arch);
 
 OnecatStatus try_launch_paged_prefill_d256(OnecatSession sess,
                                            const OnecatPagedAttnDesc* desc,

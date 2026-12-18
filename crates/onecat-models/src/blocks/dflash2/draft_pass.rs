@@ -93,7 +93,6 @@ impl SharedDFlash2Engine {
             && sh.local_kv_heads > 0
             && (sh.local_q_heads % sh.local_kv_heads) == 0
             && ((sh.local_q_heads / sh.local_kv_heads) & 3) == 0
-            && num_seqs * (sh.local_q_heads >> 2) <= 1024
             && !prefer_g4_long_ctx;
         Ok(DraftPass {
             sess,

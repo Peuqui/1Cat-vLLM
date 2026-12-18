@@ -108,6 +108,15 @@ OnecatStatus launch_int8_qpn8_non2048(const half* ah, const uint8_t* cw,
                                       int32_t m, int32_t k, float alpha,
                                       bool split_out, cudaStream_t cu_stream);
 
+// Volta (m8n8k4) launch of int8_qpn8_tile16_gen_k_kernel (M <= 8); the dispatcher
+// above runs the Turing kernel (fp8_qpn8_gen_k_sm75.cu) on sm_75 and this one elsewhere.
+OnecatStatus launch_int8_qpn8_gen_k_sm70(const half* ah, const uint8_t* cw,
+                                         const half* sc, half* out0,
+                                         const SplitOutPod& pod,
+                                         int32_t total_n, int32_t m, int32_t k,
+                                         float alpha, bool split_out,
+                                         cudaStream_t cu_stream);
+
 OnecatStatus launch_int8_qpn8_k2560(
     const half* ah, const uint8_t* cw, const half* sc, half* out0,
     const SplitOutPod& pod, const half* baw, half* bo, half* ao, int32_t ba_n,

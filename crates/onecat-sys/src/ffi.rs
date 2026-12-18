@@ -2398,6 +2398,8 @@ pub struct OnecatSpecPagedGqaDesc {
     pub output: *mut c_void,
     pub workspace: *mut c_void,
     pub workspace_bytes: usize,
+    pub split_counters: *mut u32,
+    pub split_counter_slots: i32,
     pub num_seqs: i32,
     pub max_blocks_per_seq: i32,
     pub num_q_heads: i32,
@@ -2419,6 +2421,8 @@ impl Default for OnecatSpecPagedGqaDesc {
             output: std::ptr::null_mut(),
             workspace: std::ptr::null_mut(),
             workspace_bytes: 0,
+            split_counters: std::ptr::null_mut(),
+            split_counter_slots: 0,
             num_seqs: 0,
             max_blocks_per_seq: 0,
             num_q_heads: 0,
@@ -6468,12 +6472,15 @@ unsafe extern "C" {
         gate_up: *const c_void,
         out: *mut c_void,
         out_row_scales: *mut c_void,
+        scratch: *mut c_void,
+        scratch_bytes: usize,
         num_tokens: i32,
         n_cols: i32,
         gate_up_scale: f32,
         min_row_scale: f32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_spec_silu_mul_scratch_bytes(num_tokens: i32, n_cols: i32) -> usize;
     pub fn onecat_spec_scale_rows_fp16(
         x_inout: *mut c_void,
         row_scales: *const c_void,
