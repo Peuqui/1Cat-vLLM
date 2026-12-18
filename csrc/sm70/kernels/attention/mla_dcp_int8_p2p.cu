@@ -5,6 +5,8 @@
 
 #include "mla_dcp_int8_common.cuh"
 
+#include "../common/device_caps.hpp"
+
 namespace {
 
 using namespace onecat::mla_detail;
@@ -329,6 +331,10 @@ __global__ __launch_bounds__(512, 1) void mla_dcp_int8_fused64_hmma_kernel(
         }
       }
       const int k_lim = (count + 3) & ~3;
+      // Unrolled four-fold, the <true, true> instance needed more than the 128
+      // registers its 512-thread block can have and spilled to an 8-byte stack
+      // frame; two-fold fits with the output bit-identical.
+#pragma unroll 2
       for (int ks_sub = 0; ks_sub < k_lim; ks_sub += 4) {
         const int vr = ks_sub + v_k_sub, v_swz = (vr & 7) << 3;
         const uint2 vv0 = *reinterpret_cast<const uint2*>(
@@ -552,14 +558,23 @@ __global__ __launch_bounds__(64, 8) void mla_dcp_splitk_reduce_p2p_kernel(
 
 namespace onecat::mla_detail {
 
+bool mla_fused64_fits_smem(int dev) {
+  return onecat::sm70::device_caps(dev).max_smem_optin >=
+         static_cast<size_t>(kDynSmem64);
+}
+
 OnecatStatus launch_mla_dcp_fused64_local(
     const OnecatMlaDcpInt8AttnDesc* desc, int target_dev, int32_t dcp_size,
     int32_t dcp_mask, int32_t dcp_shift, cudaStream_t cu_stream) {
   static std::atomic<uint32_t> smem_mask_f64{0u};
   const uint32_t dev_bit =
       (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
-  mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<false, false>,
-                      smem_mask_f64, dev_bit, kDynSmem64);
+  if (const OnecatStatus ensure_st =
+          mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<false, false>,
+              smem_mask_f64, dev_bit, kDynSmem64);
+      ensure_st != ONECAT_OK) {
+    return ensure_st;
+  }
   const MlaP2pPeers4 empty_peers{};
   mla_dcp_int8_fused64_hmma_kernel<false, false>
       <<<static_cast<unsigned int>(desc->num_tokens), 512, kDynSmem64,
@@ -600,6 +615,14 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
     return onecat::detail::check_cuda(dev_guard.err,
                                       "onecat_attn_mla_dcp_int8_p2p");
   }
+  // The direct-P2P path is the 64-head fused kernel only (4-GPU NVLink Volta);
+  // a device below its shared-memory need cannot run it.
+  if (!onecat::mla_detail::mla_fused64_fits_smem(target_dev)) {
+    onecat::detail::set_last_error(
+        "onecat_attn_mla_dcp_int8_p2p: needs the 64-head fused kernel's dynamic "
+        "shared memory (not available on this device)");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   static std::atomic<uint32_t> smem_mask_p2p{0u};
   static std::atomic<uint32_t> smem_mask_p2p_sk{0u};
   const uint32_t dev_bit =
@@ -610,11 +633,23 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
   if (desc->num_tokens <= 0) {
     if (comm != nullptr && desc->q_fp16 != nullptr &&
         desc->out_local_fp16 != nullptr) {
-      mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, false>,
-                          smem_mask_p2p, dev_bit, kDynSmem64);
-      mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, true>,
-                          smem_mask_p2p_sk, dev_bit, kDynSmem64);
-      onecat::mla_detail::preload_mla_dcp_hmma_p2p_smem(target_dev);
+      if (const OnecatStatus ensure_st =
+              mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, false>,
+                  smem_mask_p2p, dev_bit, kDynSmem64);
+          ensure_st != ONECAT_OK) {
+        return ensure_st;
+      }
+      if (const OnecatStatus ensure_st =
+              mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, true>,
+                  smem_mask_p2p_sk, dev_bit, kDynSmem64);
+          ensure_st != ONECAT_OK) {
+        return ensure_st;
+      }
+      if (const OnecatStatus preload_st =
+              onecat::mla_detail::preload_mla_dcp_hmma_p2p_smem(target_dev);
+          preload_st != ONECAT_OK) {
+        return preload_st;
+      }
       const void* q_arr[onecat::comm::kMaxP2PRanks] = {};
       void* o_arr[onecat::comm::kMaxP2PRanks] = {};
       void* l_arr[onecat::comm::kMaxP2PRanks] = {};
@@ -652,10 +687,18 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
        cap_st != cudaStreamCaptureStatusNone);
 
   // Set SMEM attributes BEFORE any cross-GPU barrier (no-op if pre-registered).
-  mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, false>,
-                      smem_mask_p2p, dev_bit, kDynSmem64);
-  mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, true>,
-                      smem_mask_p2p_sk, dev_bit, kDynSmem64);
+  if (const OnecatStatus ensure_st =
+          mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, false>,
+              smem_mask_p2p, dev_bit, kDynSmem64);
+      ensure_st != ONECAT_OK) {
+    return ensure_st;
+  }
+  if (const OnecatStatus ensure_st =
+          mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, true>,
+              smem_mask_p2p_sk, dev_bit, kDynSmem64);
+      ensure_st != ONECAT_OK) {
+    return ensure_st;
+  }
 
   const void* q_arr[onecat::comm::kMaxP2PRanks] = {};
   void* o_arr[onecat::comm::kMaxP2PRanks] = {};

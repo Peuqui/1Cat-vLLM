@@ -16,6 +16,8 @@
 
 #include "dcp_hmma_common.cuh"
 
+#include "../common/device_caps.hpp"
+
 namespace onecat::dcp_detail {
 namespace {
 
@@ -1150,38 +1152,49 @@ __global__ __launch_bounds__(256, 2) void dcp_sparse_splitk_reduce_f16_d256_kern
       __float2half_rn(sum * s_inv_sum);
 }
 
+// Raises the dynamic-shared-memory limits of the sparse prefill kernels once per
+// device. Errors are returned so a failed attribute change is reported here and
+// does not linger until the next launch check.
 template <OnecatKvCodec kCodec>
-inline void dcp_sparse_ensure_smem(int dev_id) {
+[[nodiscard]] OnecatStatus dcp_sparse_ensure_smem(int dev_id) {
   static std::atomic<uint32_t> s_done{0u};
   const uint32_t bit = (dev_id >= 0 && dev_id < 32) ? (1u << dev_id) : 0u;
-  if (bit != 0u && (s_done.load(std::memory_order_acquire) & bit) != 0u) return;
+  if (bit != 0u && (s_done.load(std::memory_order_acquire) & bit) != 0u) {
+    return ONECAT_OK;
+  }
 
   constexpr int kSmemBn64 =
       static_cast<int>(sizeof(DcpSparsePrefillD256Bm64Bn64Smem));
-  const cudaError_t eu0 = cudaFuncSetAttribute(
-      dcp_sparse_union_pages_u8_kernel,
-      cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-  const cudaError_t e0a = cudaFuncSetAttribute(
-      dcp_sparse_hmma_d256_prefill_bn64_kernel<kCodec, false>,
-      cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-  const cudaError_t e0 = cudaFuncSetAttribute(
-      dcp_sparse_hmma_d256_prefill_bn64_kernel<kCodec, false>,
-      cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBn64);
-  const cudaError_t e1a = cudaFuncSetAttribute(
-      dcp_sparse_hmma_d256_prefill_bn64_kernel<kCodec, true>,
-      cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-  const cudaError_t e1 = cudaFuncSetAttribute(
-      dcp_sparse_hmma_d256_prefill_bn64_kernel<kCodec, true>,
-      cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBn64);
-  if (bit != 0u && eu0 == cudaSuccess && e0a == cudaSuccess &&
-      e0 == cudaSuccess && e1a == cudaSuccess && e1 == cudaSuccess) {
-    s_done.fetch_or(bit, std::memory_order_release);
+  const cudaError_t errs[] = {
+      cudaFuncSetAttribute(dcp_sparse_union_pages_u8_kernel,
+                           cudaFuncAttributePreferredSharedMemoryCarveout, 100),
+      cudaFuncSetAttribute(dcp_sparse_hmma_d256_prefill_bn64_kernel<kCodec, false>,
+                           cudaFuncAttributePreferredSharedMemoryCarveout, 100),
+      cudaFuncSetAttribute(dcp_sparse_hmma_d256_prefill_bn64_kernel<kCodec, false>,
+                           cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBn64),
+      cudaFuncSetAttribute(dcp_sparse_hmma_d256_prefill_bn64_kernel<kCodec, true>,
+                           cudaFuncAttributePreferredSharedMemoryCarveout, 100),
+      cudaFuncSetAttribute(dcp_sparse_hmma_d256_prefill_bn64_kernel<kCodec, true>,
+                           cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBn64),
+  };
+  for (const cudaError_t err : errs) {
+    const OnecatStatus st =
+        onecat::detail::check_cuda(err, "dcp_sparse_ensure_smem");
+    if (st != ONECAT_OK) return st;
   }
+  if (bit != 0u) s_done.fetch_or(bit, std::memory_order_release);
+  return ONECAT_OK;
 }
 
 template <OnecatKvCodec kCodec>
 OnecatStatus launch_dcp_sparse_hmma_typed(const OnecatDcpPagedLseDesc* d,
                                           int dev_id, cudaStream_t cu_stream) {
+  // The BM=64 BN=64 tile needs more dynamic shared memory than Turing offers;
+  // UNSUPPORTED makes the dispatcher use the split-K decode kernel instead.
+  if (onecat::sm70::device_caps(dev_id).max_smem_optin <
+      sizeof(DcpSparsePrefillD256Bm64Bn64Smem)) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   const int32_t dcp_mask = d->dcp_size - 1;
   const int32_t dcp_shift = dcp_pow2_shift(d->dcp_size);
   const int32_t q_per_kv_local = d->local_q_heads / d->num_kv_heads;
@@ -1222,7 +1235,10 @@ OnecatStatus launch_dcp_sparse_hmma_typed(const OnecatDcpPagedLseDesc* d,
     int32_t* u_cnt =
         reinterpret_cast<int32_t*>(ws + u_pages_bytes + u_pblks_bytes + u_mask_bytes);
 
-    dcp_sparse_ensure_smem<kCodec>(dev_id);
+    if (const OnecatStatus ensure_st = dcp_sparse_ensure_smem<kCodec>(dev_id);
+        ensure_st != ONECAT_OK) {
+      return ensure_st;
+    }
     dcp_sparse_union_pages_u8_kernel<<<
         static_cast<unsigned int>(total_tiles), 512, 0, cu_stream>>>(
         d->topk_pages, d->block_table, d->seq_lens, d->query_start_loc,

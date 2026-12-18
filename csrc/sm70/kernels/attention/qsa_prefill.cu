@@ -360,7 +360,8 @@ __global__ __launch_bounds__(512, 1) void qsa_sparse_page16_union_d256_kernel(
   float O[4][8] = {};
 
   for (int32_t page_base = 0; page_base < num_pages; page_base += kPages) {
-    const int32_t cur = (page_base >> 2) & 1;
+    // Double-buffer index: one flip per pass, which is kPages pages wide.
+    const int32_t cur = (page_base / kPages) & 1;
     const int32_t nxt = cur ^ 1;
     const int32_t next_pb = page_base + kPages;
 

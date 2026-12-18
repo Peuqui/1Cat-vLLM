@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <random>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "onecat/comm.h"
@@ -24,6 +25,7 @@
 #include "onecat/ops_gemm.h"
 #include "onecat/ops_norm_quant.h"
 #include "onecat/ops_ssm.h"
+#include "kernels/common/device_caps.hpp"
 #include "onecat/runtime.h"
 
 namespace {
@@ -98,6 +100,18 @@ DiffStats compare_f32(const float* a, const float* b, size_t n) {
   }
   s.rel_l2 = std::sqrt(d2 / (r2 + 1e-12));
   return s;
+}
+
+// Relative L2 distance of an FP16 result to an FP64 reference.
+double rel_l2_vs_reference(const __half* out, const double* ref, size_t n) {
+  double d2 = 0.0;
+  double r2 = 0.0;
+  for (size_t i = 0; i < n; ++i) {
+    const double d = static_cast<double>(__half2float(out[i])) - ref[i];
+    d2 += d * d;
+    r2 += ref[i] * ref[i];
+  }
+  return std::sqrt(d2 / (r2 + 1e-12));
 }
 
 bool check_bound(const char* name, const DiffStats& s, double max_rel_l2,
@@ -469,11 +483,16 @@ bool test_gdn_wy_cross_chunk_for_heads(OnecatSession sess, OnecatStream stream,
     EXPECT_CUDA(cudaMemcpy(ddtb, dtb.data(), dtb.size() * 4, cudaMemcpyHostToDevice));
     const int32_t zero = 0;
     EXPECT_CUDA(cudaMemcpy(dslot, &zero, 4, cudaMemcpyHostToDevice));
+    // The session stream is non-blocking: it does not wait for the legacy-stream
+    // memsets and copies above, so the kernels could start on half-initialised
+    // state, slots and offsets (state garbage, illegal addresses under load).
+    EXPECT_CUDA(cudaDeviceSynchronize());
 
     int32_t off = 0;
     for (int32_t len : lens) {
       const int32_t qsl[2] = {0, len};
       EXPECT_CUDA(cudaMemcpy(dqsl, qsl, 8, cudaMemcpyHostToDevice));
+      EXPECT_CUDA(cudaDeviceSynchronize());  // same reason as above
       OnecatGdnStepDesc gd{};
       gd.qkv = dqkv + static_cast<size_t>(off) * kQkvDim;
       gd.z = dz + static_cast<size_t>(off) * kNvh * kVd;
@@ -587,6 +606,15 @@ bool test_nvfp4_qpn2_cublaslt_vs_tiled_bounds(OnecatSession sess,
       {5120, 4352, "nvfp4 QPN2 TP4 down_proj 5120x4352"},
   };
   constexpr int32_t kMaxM = 1072, kM1024 = 1024, kM1008 = 1008, kMSm = 64;
+  constexpr int32_t kRefRows = 16;
+  // Turing sums the FP16 tensor-core products differently from Volta: about
+  // 1.2 % instead of 0.27 % of the outputs land one FP16 ULP apart between the
+  // two FP32-accumulating paths (max measured relL2 5.2e-5 vs 1.9e-5), while
+  // both paths stay equally far from the FP64 reference on both chips (about
+  // 2.8e-4, the FP16 rounding of weights and output). The FP16 split-K
+  // regression this bound guards against measures 3.3e-4.
+  const onecat::sm70::DeviceCaps& caps = onecat::sm70::device_caps(0);
+  const double max_path_rel_l2 = (caps.sm >= 75) ? 1e-4 : 5e-5;
   void* d_ws = nullptr;
   EXPECT_CUDA(cudaSetDevice(0));
   EXPECT_CUDA(cudaMalloc(&d_ws, 128u << 20));
@@ -619,6 +647,43 @@ bool test_nvfp4_qpn2_cublaslt_vs_tiled_bounds(OnecatSession sess,
     EXPECT_CUDA(cudaMemcpy(d_a, a_all.data(), a_all.size() * 2, cudaMemcpyHostToDevice));
     EXPECT_CUDA(cudaDeviceSynchronize());
     EXPECT_OK(onecat_repack_nvfp4_to_qpn2(sess, d_rc, d_rs, d_qc, d_qs, sh.n, sh.k, stream));
+
+    // FP64 reference of the first kRefRows rows from the dequantized FP16
+    // weights: it separates "both paths agree" from "both paths are right".
+    std::vector<double> ref(static_cast<size_t>(kRefRows) * sh.n);
+    {
+      __half* d_w = nullptr;
+      EXPECT_CUDA(cudaMalloc(&d_w, static_cast<size_t>(sh.n) * sh.k * 2));
+      OnecatDequantNvfp4Desc dq{};
+      dq.weight_codes = d_qc;
+      dq.weight_scales = d_qs;
+      dq.out_fp16 = d_w;
+      dq.global_scale = 0.01f;
+      dq.n = sh.n;
+      dq.k = sh.k;
+      dq.layout = ONECAT_LAYOUT_NVFP4_QPN2;
+      EXPECT_OK(onecat_dequant_nvfp4_to_fp16(sess, &dq, stream));
+      EXPECT_OK(onecat_stream_sync(stream));
+      std::vector<__half> w(static_cast<size_t>(sh.n) * sh.k);
+      EXPECT_CUDA(cudaMemcpy(w.data(), d_w, w.size() * 2, cudaMemcpyDeviceToHost));
+      cudaFree(d_w);
+      std::vector<float> wf(w.size());
+      for (size_t i = 0; i < w.size(); ++i) wf[i] = __half2float(w[i]);
+      for (int32_t r = 0; r < kRefRows; ++r) {
+        std::vector<float> af(sh.k);
+        for (int32_t c = 0; c < sh.k; ++c) {
+          af[c] = __half2float(a_all[static_cast<size_t>(r) * sh.k + c]);
+        }
+        for (int32_t j = 0; j < sh.n; ++j) {
+          double acc = 0.0;
+          const float* wr = &wf[static_cast<size_t>(j) * sh.k];
+          for (int32_t c = 0; c < sh.k; ++c) {
+            acc += static_cast<double>(af[c]) * static_cast<double>(wr[c]);
+          }
+          ref[static_cast<size_t>(r) * sh.n + j] = acc;
+        }
+      }
+    }
 
     auto run_head64 = [&](int32_t m, std::vector<__half>& dst) -> bool {
       OnecatGemmNvfp4Desc d{};
@@ -653,11 +718,27 @@ bool test_nvfp4_qpn2_cublaslt_vs_tiled_bounds(OnecatSession sess,
     ok &= check_bound(label, compare_fp16(o1024.data(), o1008.data(), o64.size()), 0.0, 0.0);
     std::snprintf(label, sizeof(label), "%s 1024 vs 1072", sh.tag);
     ok &= check_bound(label, compare_fp16(o1024.data(), o1072.data(), o64.size()), 0.0, 0.0);
-    // Strict FP32-accum bound: catches any CUBLASLT_REDUCTION_SCHEME_INPLACE
-    // FP16 split-K regression (~3.3e-4 relL2) with >6x safety margin while
-    // permitting normal 1-ULP FP16 rounding (0.0078125 at |x| in [8, 16)).
+    // FP32-accumulation bound: catches any CUBLASLT_REDUCTION_SCHEME_INPLACE
+    // FP16 split-K regression (~3.3e-4 relL2) while permitting normal 1-ULP FP16
+    // rounding (0.0078125 at |x| in [8, 16)). Limit per architecture, see above.
     std::snprintf(label, sizeof(label), "%s 1024 vs tiled(64)", sh.tag);
-    ok &= check_bound(label, compare_fp16(o1024.data(), o64.data(), o64.size()), 5e-5, 1e-2);
+    ok &= check_bound(label, compare_fp16(o1024.data(), o64.data(), o64.size()),
+                      max_path_rel_l2, 1e-2);
+    // Each path against FP64: the FP16 rounding of weights and output alone
+    // gives 2.8e-4 on both chips (measured 2.79e-4 to 2.83e-4 for both paths,
+    // all five shapes); an independent error of the 3.3e-4 split-K size lifts
+    // that to 4.3e-4, so 3.5e-4 separates the two.
+    constexpr double kMaxRefRelL2 = 3.5e-4;
+    const std::pair<const char*, const std::vector<__half>*> paths[] = {
+        {"tiled(64)", &o64}, {"cublasLt(1024)", &o1024}};
+    for (const auto& [path_name, out] : paths) {
+      const double l2 = rel_l2_vs_reference(out->data(), ref.data(), ref.size());
+      const bool path_ok = l2 <= kMaxRefRelL2;
+      std::printf("  [%s] %s %-14s vs FP64 reference relL2=%.3e (<=%.3e)\n",
+                  path_ok ? "PASS" : "FAIL", sh.tag, path_name, l2, kMaxRefRelL2);
+      if (!path_ok) ++g_failures;
+      ok &= path_ok;
+    }
 
     cudaFree(d_rc); cudaFree(d_rs); cudaFree(d_qc); cudaFree(d_qs);
     cudaFree(d_a); cudaFree(d_out);
