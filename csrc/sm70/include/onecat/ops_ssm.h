@@ -83,16 +83,29 @@ typedef struct OnecatSconvStepDesc {
   const int32_t* state_slots;  // [num_seqs]
   const int32_t* query_start_loc;  // [num_seqs + 1]
   void* output;                    // [num_tokens, channels] FP16
+  // Speculative verify (kernel_size 4 only; NULL = plain step that advances conv_state):
+  // `[max_slots]` slots of `onecat_sconv_replay_slot_bytes` holding the inputs of the last verify.
+  // The step first shifts `replay_lens[seq]` of them into conv_state, then convolves its own
+  // tokens without touching conv_state and records them for the next step. A step without tokens
+  // only replays. Contract: 0 <= replay_lens[seq] <= replay_capacity and at most replay_capacity
+  // tokens per sequence; the kernel traps otherwise (a verify cannot report an error from the
+  // device, and recording fewer tokens than the caller will replay would lose them silently).
+  void* replay_inputs;
+  const int32_t* replay_lens;  // [num_seqs], at most replay_capacity
   int32_t num_seqs;
   int32_t num_tokens;
   int32_t channels;
   int32_t kernel_size;
+  int32_t replay_capacity;  // tokens a sequence may verify in one step
   bool apply_silu;
 } OnecatSconvStepDesc;
 
 OnecatStatus onecat_sconv_forward(OnecatSession sess,
                                   const OnecatSconvStepDesc* desc,
                                   OnecatStream stream);
+
+// Bytes of one slot of OnecatSconvStepDesc::replay_inputs (0 for non-positive arguments).
+size_t onecat_sconv_replay_slot_bytes(int32_t channels, int32_t capacity);
 
 OnecatStatus onecat_attn_res_blend_fp16(const void* prev, const void* cur,
                                         const void* alpha, void* out,
@@ -251,18 +264,32 @@ typedef struct OnecatKdaRecurrentDesc {
   const int32_t* state_slots;      // [num_seqs] (negative slot: sequence skipped)
   const int32_t* query_start_loc;  // [num_seqs + 1]
   void* output;          // [num_tokens, num_heads, head_dim] FP32
+  // Speculative verify (NULL = plain step that writes the state back): `[max_slots]` slots of
+  // `onecat_kda_replay_slot_bytes` holding the inputs of the last verify in two sides. The step
+  // first replays `replay_lens[seq]` tokens from side `replay_sides[seq]` and writes that state
+  // back, then runs its own tokens without writing the state and records their inputs into the
+  // other side. A step without tokens only replays (qkv, g_raw, beta_raw and output may be NULL).
+  // Contract: 0 <= replay_lens[seq] <= replay_capacity and at most replay_capacity tokens per
+  // sequence; the kernel traps otherwise (see OnecatSconvStepDesc).
+  void* replay_inputs;
+  const int32_t* replay_lens;   // [num_seqs], at most replay_capacity
+  const int32_t* replay_sides;  // [num_seqs], 0 or 1
   int32_t num_seqs;
   int32_t num_tokens;
   int32_t num_heads;
   int32_t head_dim;         // must be 128
   int32_t qkv_row_stride;   // elements between two tokens of `qkv`
   int32_t beta_row_stride;  // elements between two tokens of `beta_raw`
+  int32_t replay_capacity;  // tokens a sequence may verify in one step
   float lower_bound;        // gate floor, e.g. -5.0
   float scale;              // query scale, head_dim^-0.5
 } OnecatKdaRecurrentDesc;
 
 OnecatStatus onecat_kda_recurrent_forward(const OnecatKdaRecurrentDesc* desc,
                                           OnecatStream stream);
+
+// Bytes of one slot of OnecatKdaRecurrentDesc::replay_inputs (0 for non-positive arguments).
+size_t onecat_kda_replay_slot_bytes(int32_t num_heads, int32_t capacity);
 
 // out = rms_norm(x) * weight * sigmoid(gate) per row of 128 values (the KDA head size):
 // x FP32 [num_rows, 128], gate FP16 [num_rows, 128], weight FP16 [128], out FP16 [num_rows, 128].

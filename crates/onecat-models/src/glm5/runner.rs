@@ -221,6 +221,7 @@ impl Glm5Runner {
             num_seqs: dims.num_seqs,
             num_tokens: dims.num_tokens,
             max_blocks_per_seq: dims.max_blocks_per_seq,
+            kda_replay: None,
         }
     }
 

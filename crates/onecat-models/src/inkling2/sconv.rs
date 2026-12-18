@@ -347,6 +347,7 @@ impl Inkling2Rank {
                     channels: op.channels,
                     kernel_size: op.kernel_size,
                     apply_silu: op.apply_silu,
+                    ..Default::default()
                 },
                 stream,
             ),

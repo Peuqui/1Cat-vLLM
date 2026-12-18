@@ -263,6 +263,7 @@ fn kda_layer_with_mhc_and_dense_mlp_matches_the_cpu_reference() -> Result<()> {
                 num_seqs: 1,
                 num_tokens: tokens as i32,
                 max_blocks_per_seq: 1,
+                kda_replay: None,
             },
             DeviceMutPtr::from_buf(&streams_buf),
             stream,

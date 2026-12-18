@@ -142,6 +142,7 @@ fn mla_layer_with_mhc_and_moe_matches_the_cpu_reference() -> Result<()> {
             num_seqs: 1,
             num_tokens: tokens as i32,
             max_blocks_per_seq: BLOCK_TABLE.len() as i32,
+            kda_replay: None,
         };
         layer.forward(
             &sess,

@@ -7,11 +7,12 @@
 
 use anyhow::Result;
 use onecat_plan::{
-    ModelConfig, indexer_ring_tokens, kda_slot_bytes, mla_kv_bytes_per_block, mla_slot_bytes,
+    ModelConfig, indexer_ring_tokens, kda_replay_slot_bytes, kda_slot_bytes,
+    mla_kv_bytes_per_block, mla_slot_bytes,
 };
 
 use super::stage_tests::{checkpoint, session};
-use super::{Glm5LayerSpec, Glm5MlaCache};
+use super::{Glm5KdaReplay, Glm5LayerSpec, Glm5MlaCache};
 use crate::blocks::HybridGdnPool;
 
 const BLOCK_SIZE: i32 = 16;
@@ -71,5 +72,34 @@ fn kda_budget_formula_matches_the_allocation() -> Result<()> {
         ((layer.conv_state.len() + layer.ssm_state.len()) / pool.phys_total_slots) as u64,
         kda_slot_bytes(&cfg)
     );
+    Ok(())
+}
+
+/// Bytes per sequence slot of the verify recordings of one KDA layer as `Glm5KdaReplay` allocates
+/// them for `1 + mtp_steps` verify tokens.
+#[test]
+fn kda_replay_formula_matches_the_allocation() -> Result<()> {
+    let Some(checkpoint) = checkpoint() else {
+        return Ok(());
+    };
+    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let spec = Glm5LayerSpec::from_model_config(&cfg);
+    let sess = session()?;
+    for mtp_steps in [1, 6] {
+        let replay = Glm5KdaReplay::new(
+            &sess,
+            &spec.kda,
+            3,
+            NUM_SLOTS as usize,
+            1 + mtp_steps as i32,
+            4,
+            sess.compute_stream(),
+        )?;
+        assert_eq!(
+            (replay.allocated_bytes() / (3 * NUM_SLOTS as usize)) as u64,
+            kda_replay_slot_bytes(&cfg, mtp_steps),
+            "{mtp_steps} speculative tokens"
+        );
+    }
     Ok(())
 }

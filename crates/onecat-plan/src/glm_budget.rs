@@ -7,6 +7,7 @@
 // formulas live here and a cross-crate test compares them with the allocations.
 
 use anyhow::{Result, bail};
+use onecat_ops::ssm as ops_ssm;
 
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::capacity::VramBudget;
@@ -80,7 +81,8 @@ pub fn glm_step_tokens(prefill_chunk: usize, max_batch: usize) -> usize {
 
 /// Sequence slots of the recurrent state and the indexer rings: one per sequence in flight plus the
 /// dummy slot graph replay points idle rows at (`HybridGdnPool` with `max_batch` usable slots). The
-/// runner keeps no rollback copies and no prefix snapshots.
+/// runner keeps no rollback copies and no prefix snapshots: speculative verify records its inputs
+/// per slot instead (`kda_replay_slot_bytes`).
 pub fn glm_state_slots(max_batch: usize) -> u64 {
     max_batch as u64 + 1
 }
@@ -97,6 +99,21 @@ pub fn kda_slot_bytes(model_cfg: &ModelConfig) -> u64 {
     let head_dim = model_cfg.linear_value_head_dim as u64;
     let conv = 3 * heads * head_dim * (model_cfg.linear_conv_kernel_dim as u64 - 1) * 2;
     conv + heads * head_dim * head_dim * 4
+}
+
+/// Per-sequence-slot bytes one KDA layer records in a speculative verify step: the raw inputs of the
+/// `1 + mtp_steps` verify tokens for the short convolution and for the delta rule, which the next
+/// step replays for the accepted ones (`Glm5KdaReplay` in `onecat-models`). Zero without
+/// speculation. The kernels own the layout, so the bytes come from them.
+pub fn kda_replay_slot_bytes(model_cfg: &ModelConfig, mtp_steps: usize) -> u64 {
+    if mtp_steps == 0 {
+        return 0;
+    }
+    let heads = model_cfg.linear_num_value_heads as i32;
+    let channels = 3 * heads * model_cfg.linear_value_head_dim as i32;
+    let capacity = (1 + mtp_steps) as i32;
+    (ops_ssm::kda_replay_slot_bytes(heads, capacity)
+        + ops_ssm::sconv_replay_slot_bytes(channels, capacity)) as u64
 }
 
 /// Budget of the GLM stage `share` on a card with `total` / `free` bytes. Activations and
@@ -134,8 +151,8 @@ pub(crate) fn glm_stage_budget(
         .filter(|&&k| k == LayerKind::MlaAttention)
         .count() as u64;
     let kda_layers = kinds.len() as u64 - mla_layers;
-    let slot_bytes =
-        mla_layers * mla_slot_bytes(model_cfg, mtp_steps) + kda_layers * kda_slot_bytes(model_cfg);
+    let slot_bytes = mla_layers * mla_slot_bytes(model_cfg, mtp_steps)
+        + kda_layers * (kda_slot_bytes(model_cfg) + kda_replay_slot_bytes(model_cfg, mtp_steps));
     let state_bytes = glm_state_slots(config.max_concurrency) * slot_bytes;
 
     // The workspace is what the runner allocates for the stage (`glm_stage_scratch_bytes`, the
