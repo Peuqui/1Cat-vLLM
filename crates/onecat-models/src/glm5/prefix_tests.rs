@@ -104,6 +104,7 @@ fn runner_config() -> Glm5RunnerConfig {
         block_size: BLOCK_SIZE,
         kv_blocks: SEQUENCES * TABLE_BLOCKS + 1,
         spec_tokens: 0,
+        tap_layers: Vec::new(),
         lm_head_policy: LmHeadAccelPolicy::Fp8LmHead,
         top1_policy: LmHeadTop1Policy::DeviceArgmax,
     }

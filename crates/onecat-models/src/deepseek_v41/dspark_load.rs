@@ -21,12 +21,12 @@ use crate::{LinearWeight, StepInput};
 
 use super::DeepseekV41Rank;
 use super::types::{
-    DSPARK_AUX_MAX_TOKS, DSPARK_BLOCK_SIZE, DSPARK_CTX_GRAPH_KEY_BASE, DSPARK_CTX_TOKEN_BUCKETS,
-    DSPARK_MAX_DRAFT_BATCH, DSPARK_META_I32_LEN, DSPARK_META_MAX_DT, DSPARK_META_OFF_ANCHORS,
-    DSPARK_META_OFF_MARKOV_PREV, DSPARK_META_OFF_POSITIONS, DSPARK_META_OFF_SLOTS,
-    DSPARK_META_OFF_TOKENS, DSPARK_NOISE_TOKEN_ID, DSPARK_NUM_EXPERTS, DSPARK_NUM_LAYERS,
-    DSPARK_RING_LEN, DSPARK_TOP_K, DSPARK_VERIFY_K, DSV41_SLIDING_WINDOW, DsparkDrafter,
-    DsparkLayer, MhcWeights, MoeWeights, prepack_fp8_qpn8_in_place,
+    DSPARK_AUX_MAX_TOKS, DSPARK_AUX_TAPS, DSPARK_BLOCK_SIZE, DSPARK_CTX_GRAPH_KEY_BASE,
+    DSPARK_CTX_TOKEN_BUCKETS, DSPARK_MAX_DRAFT_BATCH, DSPARK_META_I32_LEN, DSPARK_META_MAX_DT,
+    DSPARK_META_OFF_ANCHORS, DSPARK_META_OFF_MARKOV_PREV, DSPARK_META_OFF_POSITIONS,
+    DSPARK_META_OFF_SLOTS, DSPARK_META_OFF_TOKENS, DSPARK_NOISE_TOKEN_ID, DSPARK_NUM_EXPERTS,
+    DSPARK_NUM_LAYERS, DSPARK_RING_LEN, DSPARK_TOP_K, DSPARK_VERIFY_K, DSV41_SLIDING_WINDOW,
+    DsparkDrafter, DsparkLayer, MhcWeights, MoeWeights, prepack_fp8_qpn8_in_place,
 };
 
 impl DeepseekV41Rank {
@@ -390,7 +390,7 @@ impl DeepseekV41Rank {
         let max_db = DSPARK_MAX_DRAFT_BATCH;
         let max_dt = max_db * DSPARK_BLOCK_SIZE;
         let d_aux_cat = sess.alloc_zeroed(
-            DSPARK_AUX_MAX_TOKS * 3 * (self.hidden_size as usize) * 2,
+            DSPARK_AUX_MAX_TOKS * DSPARK_AUX_TAPS * (self.hidden_size as usize) * 2,
             stream,
         )?;
         let d_aux_src_idx = sess.alloc_zeroed(DSPARK_AUX_MAX_TOKS * 4, stream)?;

@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — `PipelineStage` of `Glm5Runner`: stage role and the handover of the mHC
 // streams. The handover buffers are the stage's own streams buffer (FP32, verbatim), so a received
-// message is the stage's input as it lies and the stage's output is the message to send.
+// message is the stage's input as it lies and the stage's output is the message to send. With a
+// drafter the message carries the taps so far as aux lanes after the streams (`AuxTaps`).
 
 use std::ops::Range;
 
 use onecat_ops::{DeviceMutPtr, DevicePtr};
 
 use super::Glm5Runner;
-use crate::PipelineStage;
+use crate::blocks::AuxTaps;
+use crate::{HandoverLane, PipelineStage};
 
 impl PipelineStage for Glm5Runner {
     fn is_first_stage(&self) -> bool {
@@ -58,5 +60,20 @@ impl PipelineStage for Glm5Runner {
             let (ptr, len) = self.streams();
             (ptr.as_const(), len)
         }
+    }
+
+    fn handover_aux_ingress(&self) -> Vec<HandoverLane<DeviceMutPtr>> {
+        self.scratch
+            .aux_taps()
+            .map_or_else(Vec::new, AuxTaps::ingress_lanes)
+    }
+
+    fn handover_aux_egress(&self) -> Vec<HandoverLane<DevicePtr>> {
+        if self.is_last() {
+            return Vec::new();
+        }
+        self.scratch
+            .aux_taps()
+            .map_or_else(Vec::new, AuxTaps::egress_lanes)
     }
 }

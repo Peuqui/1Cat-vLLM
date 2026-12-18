@@ -11,13 +11,14 @@ namespace {
 // 5C. DSpark5 Drafter & Speculative Rollback Kernels
 // ----------------------------------------------------------------------------
 
-// Captures Stage-3 aux target hidden state before layers 37, 38, 39:
-// out_aux[(i * 3 + slot_idx) * H + d] = (mean(h0..h3) * 2^-6).half().
-// If `src_tok_indices != nullptr`, gathers from `src_tok_indices[i]`; else `i`.
+// Captures the mean of the four mHC residual streams of a token row as an FP16 aux row:
+// out[i * out_row_stride + out_col_offset + d] = (mean(h0..h3)[d] * scale).half().
+// If `src_tok_indices != nullptr`, gathers from `src_tok_indices[i]`; else row `i`.
 __global__ __launch_bounds__(256, 4) void v41_aux_capture_fp16_kernel(
     const float* __restrict__ hidden_fp32,
     const int32_t* __restrict__ src_tok_indices, __half* __restrict__ out_aux,
-    int32_t count, int32_t slot_idx, int32_t hidden_size) {
+    int32_t count, int32_t out_row_stride, int32_t out_col_offset,
+    int32_t hidden_size, float scale) {
   const int32_t out_i = static_cast<int32_t>(blockIdx.x);
   const int32_t d4 = static_cast<int32_t>(blockIdx.y) * 256 +
                      static_cast<int32_t>(threadIdx.x);
@@ -36,13 +37,13 @@ __global__ __launch_bounds__(256, 4) void v41_aux_capture_fp16_kernel(
       __ldg(reinterpret_cast<const float4*>(base + 2 * hidden_size) + d4);
   const float4 x3 =
       __ldg(reinterpret_cast<const float4*>(base + 3 * hidden_size) + d4);
-  constexpr float kScale = 0.25f * 0.015625f;  // mean(4) * 2^-6
-  const half2 h0 = __floats2half2_rn((x0.x + x1.x + x2.x + x3.x) * kScale,
-                                     (x0.y + x1.y + x2.y + x3.y) * kScale);
-  const half2 h1 = __floats2half2_rn((x0.z + x1.z + x2.z + x3.z) * kScale,
-                                     (x0.w + x1.w + x2.w + x3.w) * kScale);
-  __half* dst =
-      out_aux + (static_cast<int64_t>(out_i) * 3 + slot_idx) * hidden_size;
+  const float mean_scale = 0.25f * scale;
+  const half2 h0 = __floats2half2_rn((x0.x + x1.x + x2.x + x3.x) * mean_scale,
+                                     (x0.y + x1.y + x2.y + x3.y) * mean_scale);
+  const half2 h1 = __floats2half2_rn((x0.z + x1.z + x2.z + x3.z) * mean_scale,
+                                     (x0.w + x1.w + x2.w + x3.w) * mean_scale);
+  __half* dst = out_aux + static_cast<int64_t>(out_i) * out_row_stride +
+                out_col_offset;
   reinterpret_cast<uint2*>(dst)[d4] =
       make_uint2(*reinterpret_cast<const uint32_t*>(&h0),
                  *reinterpret_cast<const uint32_t*>(&h1));
@@ -935,15 +936,20 @@ OnecatStatus onecat_tensor_concat2_fp16(const void* src0, const void* src1,
                                     "onecat_tensor_concat2_fp16");
 }
 
-OnecatStatus onecat_tensor_aux_capture_fp16(const float* hidden_fp32,
-                                            const int32_t* src_tok_indices,
-                                            void* out_aux_fp16, int32_t count,
-                                            int32_t slot_idx,
-                                            int32_t hidden_size,
+OnecatStatus onecat_tensor_aux_capture_fp16(const OnecatAuxCaptureDesc* desc,
                                             OnecatStream stream) {
-  if (count <= 0) return ONECAT_OK;
-  if (!hidden_fp32 || !out_aux_fp16 || slot_idx < 0 || slot_idx > 2 ||
-      hidden_size <= 0 || (hidden_size & 3) != 0) {
+  if (desc == nullptr) {
+    onecat::detail::set_last_error("onecat_tensor_aux_capture_fp16: null desc");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->count <= 0) return ONECAT_OK;
+  // The kernel writes 8 bytes (four FP16) per thread, so the row start must be
+  // 8-byte aligned: stride and offset are multiples of four elements.
+  if (!desc->hidden_fp32 || !desc->out_fp16 || desc->hidden_size <= 0 ||
+      (desc->hidden_size & 3) != 0 || desc->out_row_stride < desc->hidden_size ||
+      (desc->out_row_stride & 3) != 0 || desc->out_col_offset < 0 ||
+      (desc->out_col_offset & 3) != 0 ||
+      desc->out_col_offset + desc->hidden_size > desc->out_row_stride) {
     onecat::detail::set_last_error(
         "onecat_tensor_aux_capture_fp16: invalid args");
     return ONECAT_ERR_INVALID_ARG;
@@ -954,13 +960,14 @@ OnecatStatus onecat_tensor_aux_capture_fp16(const float* hidden_fp32,
     return onecat::detail::check_cuda(dev_guard.err,
                                       "onecat_tensor_aux_capture_fp16");
   }
-  const int32_t h4 = hidden_size >> 2;
-  const dim3 grid(static_cast<unsigned int>(count),
+  const int32_t h4 = desc->hidden_size >> 2;
+  const dim3 grid(static_cast<unsigned int>(desc->count),
                   static_cast<unsigned int>((h4 + 255) / 256));
   v41_aux_capture_fp16_kernel<<<grid, 256, 0,
                                 onecat::detail::unwrap_stream(stream)>>>(
-      hidden_fp32, src_tok_indices, static_cast<__half*>(out_aux_fp16), count,
-      slot_idx, hidden_size);
+      desc->hidden_fp32, desc->src_tok_indices,
+      static_cast<__half*>(desc->out_fp16), desc->count, desc->out_row_stride,
+      desc->out_col_offset, desc->hidden_size, desc->scale);
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_tensor_aux_capture_fp16");
 }

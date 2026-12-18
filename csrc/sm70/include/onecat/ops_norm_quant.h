@@ -425,11 +425,23 @@ OnecatStatus onecat_hc_transition_fp32(const OnecatHcTransitionDesc* desc,
 OnecatStatus onecat_comm_ll_ar_mhc_transition_fp32(
     OnecatComm comm, const OnecatHcTransitionDesc* desc, OnecatStream stream);
 
-OnecatStatus onecat_tensor_aux_capture_fp16(const float* hidden_fp32,
-                                            const int32_t* src_tok_indices,
-                                            void* out_aux_fp16, int32_t count,
-                                            int32_t slot_idx,
-                                            int32_t hidden_size,
+// Mean of the four mHC streams of each captured token row, scaled and written
+// as one FP16 aux row: out[i * out_row_stride + out_col_offset + d]. Rows are
+// token i, or src_tok_indices[i] when that is non-null (negative entries are
+// skipped). out_row_stride and out_col_offset are multiples of 4 elements and
+// out_col_offset + hidden_size <= out_row_stride.
+typedef struct OnecatAuxCaptureDesc {
+  const float* hidden_fp32;            // [tokens, 4, hidden_size]
+  const int32_t* src_tok_indices;      // nullptr: row i
+  void* out_fp16;
+  int32_t count;
+  int32_t hidden_size;
+  int32_t out_row_stride;              // FP16 elements between output rows
+  int32_t out_col_offset;              // FP16 elements into each output row
+  float scale;                         // applied to the mean
+} OnecatAuxCaptureDesc;
+
+OnecatStatus onecat_tensor_aux_capture_fp16(const OnecatAuxCaptureDesc* desc,
                                             OnecatStream stream);
 
 OnecatStatus onecat_tensor_pack_fp32_to_fp16_scaled(

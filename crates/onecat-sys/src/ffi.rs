@@ -1700,6 +1700,34 @@ impl Default for OnecatHcCollapseExpandDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatAuxCaptureDesc {
+    pub hidden_fp32: *const f32,
+    pub src_tok_indices: *const i32,
+    pub out_fp16: *mut c_void,
+    pub count: i32,
+    pub hidden_size: i32,
+    pub out_row_stride: i32,
+    pub out_col_offset: i32,
+    pub scale: f32,
+}
+
+impl Default for OnecatAuxCaptureDesc {
+    fn default() -> Self {
+        Self {
+            hidden_fp32: std::ptr::null(),
+            src_tok_indices: std::ptr::null(),
+            out_fp16: std::ptr::null_mut(),
+            count: 0,
+            hidden_size: 0,
+            out_row_stride: 0,
+            out_col_offset: 0,
+            scale: 1.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatSliceCopyDesc {
     pub src: *const c_void,
     pub dst: *mut c_void,
@@ -6714,12 +6742,7 @@ unsafe extern "C" {
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_tensor_aux_capture_fp16(
-        hidden_fp32: *const f32,
-        src_tok_indices: *const i32,
-        out_aux_fp16: *mut c_void,
-        count: i32,
-        slot_idx: i32,
-        hidden_size: i32,
+        desc: *const OnecatAuxCaptureDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_tensor_pack_fp32_to_fp16_scaled(

@@ -41,6 +41,7 @@ pub(super) fn config() -> Glm5RunnerConfig {
         block_size: BLOCK_SIZE,
         kv_blocks: BLOCK_TABLE.len() + 1,
         spec_tokens: 0,
+        tap_layers: Vec::new(),
         lm_head_policy: LmHeadAccelPolicy::Fp8LmHead,
         top1_policy: LmHeadTop1Policy::DeviceArgmax,
     }
@@ -75,7 +76,7 @@ pub(super) fn empty_step() -> StepInput {
 }
 
 /// One sequence in `SLOT` continuing at `start` with `tokens`.
-fn single_sequence_step(tokens: &[i32], start: usize, reset: bool) -> StepInput {
+pub(super) fn single_sequence_step(tokens: &[i32], start: usize, reset: bool) -> StepInput {
     StepInput {
         token_ids: tokens.to_vec(),
         positions: (start as i32..(start + tokens.len()) as i32).collect(),
@@ -216,14 +217,19 @@ fn step_metadata_lands_on_the_device() -> Result<()> {
 }
 
 /// The streams `[tokens, 4, hidden]` FP32 at `src`.
-fn read_streams(sess: &Session, src: DevicePtr, tokens: usize, hidden: usize) -> Result<Vec<u8>> {
+pub(super) fn read_streams(
+    sess: &Session,
+    src: DevicePtr,
+    tokens: usize,
+    hidden: usize,
+) -> Result<Vec<u8>> {
     let mut out = vec![0u8; tokens * STREAMS * hidden * 4];
     ops_mem::memcpy_d2h_slice_async(&mut out, src, sess.compute_stream())?;
     ops_mem::stream_sync(sess.compute_stream())?;
     Ok(out)
 }
 
-fn f32_values(bytes: &[u8]) -> Vec<f32> {
+pub(super) fn f32_values(bytes: &[u8]) -> Vec<f32> {
     bytes
         .as_chunks::<4>()
         .0

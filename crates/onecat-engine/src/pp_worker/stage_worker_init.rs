@@ -369,7 +369,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     );
 
     let recv_ring_info = if rank == 0 && !runner.is_first_stage() {
-        Some(transport.recv_ring_info(&runner))
+        Some(transport.recv_ring_info())
     } else {
         None
     };

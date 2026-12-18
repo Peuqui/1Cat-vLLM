@@ -5704,6 +5704,51 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatSliceCopyDesc, dst_col_off),
     ),
     (
+        "OnecatAuxCaptureDesc",
+        None,
+        size_of::<ffi::OnecatAuxCaptureDesc>(),
+    ),
+    (
+        "OnecatAuxCaptureDesc",
+        Some("hidden_fp32"),
+        offset_of!(ffi::OnecatAuxCaptureDesc, hidden_fp32),
+    ),
+    (
+        "OnecatAuxCaptureDesc",
+        Some("src_tok_indices"),
+        offset_of!(ffi::OnecatAuxCaptureDesc, src_tok_indices),
+    ),
+    (
+        "OnecatAuxCaptureDesc",
+        Some("out_fp16"),
+        offset_of!(ffi::OnecatAuxCaptureDesc, out_fp16),
+    ),
+    (
+        "OnecatAuxCaptureDesc",
+        Some("count"),
+        offset_of!(ffi::OnecatAuxCaptureDesc, count),
+    ),
+    (
+        "OnecatAuxCaptureDesc",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatAuxCaptureDesc, hidden_size),
+    ),
+    (
+        "OnecatAuxCaptureDesc",
+        Some("out_row_stride"),
+        offset_of!(ffi::OnecatAuxCaptureDesc, out_row_stride),
+    ),
+    (
+        "OnecatAuxCaptureDesc",
+        Some("out_col_offset"),
+        offset_of!(ffi::OnecatAuxCaptureDesc, out_col_offset),
+    ),
+    (
+        "OnecatAuxCaptureDesc",
+        Some("scale"),
+        offset_of!(ffi::OnecatAuxCaptureDesc, scale),
+    ),
+    (
         "OnecatHcTransitionDesc",
         None,
         size_of::<ffi::OnecatHcTransitionDesc>(),
