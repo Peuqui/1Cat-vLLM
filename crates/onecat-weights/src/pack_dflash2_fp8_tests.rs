@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 
+use onecat_plan::test_env;
 use serde_json::json;
 
 use super::tests::{TmpGuard, bf16, write_st};
@@ -444,11 +445,9 @@ fn drafter_pack_with_missing_scale_fails_and_names_the_tensor() {
     );
 }
 
-/// Real GLM-5.3 drafter checkpoint directory (`GLM_DFLASH2_DRAFTER_DIR`).
+/// Real GLM-5.3 drafter checkpoint directory (`GLM_DFLASH2_DRAFTER_DIR`: the GLM DFlash2 FP8-Block128 drafter).
 fn real_drafter_dir() -> PathBuf {
-    std::env::var_os("GLM_DFLASH2_DRAFTER_DIR")
-        .map(PathBuf::from)
-        .expect("GLM_DFLASH2_DRAFTER_DIR must point at the GLM DFlash2 FP8-Block128 drafter")
+    test_env::require_path("GLM_DFLASH2_DRAFTER_DIR").unwrap()
 }
 
 fn fp8_weight_keys(store: &RawSafetensorsStore) -> Vec<String> {
@@ -463,7 +462,7 @@ fn fp8_weight_keys(store: &RawSafetensorsStore) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "needs GLM_DFLASH2_DRAFTER_DIR (real 1.3 GB drafter); run with --ignored --release"]
+#[ignore = "needs GLM_DFLASH2_DRAFTER_DIR: the real 1.3 GB GLM DFlash2 FP8-Block128 drafter"]
 fn real_drafter_all_36_fp8_weights_dequantize_bit_identically() {
     let store = RawSafetensorsStore::open(&real_drafter_dir()).unwrap();
     let keys = fp8_weight_keys(&store);
@@ -497,13 +496,10 @@ fn real_drafter_all_36_fp8_weights_dequantize_bit_identically() {
 }
 
 #[test]
-#[ignore = "needs GLM_DFLASH2_DRAFTER_DIR and GLM_DFLASH2_PACK_TEST_OUT; run with --ignored --release"]
+#[ignore = "needs GLM_DFLASH2_DRAFTER_DIR, GLM_DFLASH2_PACK_TEST_OUT: the real drafter and an output folder for its pack"]
 fn real_drafter_full_pack_matches_reference_for_every_tensor() {
     let src = real_drafter_dir();
-    let out_dir = PathBuf::from(
-        std::env::var_os("GLM_DFLASH2_PACK_TEST_OUT")
-            .expect("GLM_DFLASH2_PACK_TEST_OUT must name the test output folder"),
-    );
+    let out_dir = test_env::require_path("GLM_DFLASH2_PACK_TEST_OUT").unwrap();
     fs::create_dir_all(&out_dir).unwrap();
     let out = out_dir.join("glm53-dflash2-drafter.1cw");
     let f = pack_tp1(&src, out.clone()).unwrap();

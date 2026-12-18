@@ -8,6 +8,7 @@ use onecat_ops::{Event, PinnedBuf, Session};
 
 use super::{DraftD2hRing, DraftD2hSlot, DraftTicket};
 use crate::PP_RING_SLOTS;
+use crate::glm5::test_support::session;
 
 fn ticket_over(
     sess: &Session,
@@ -42,8 +43,7 @@ fn ticket_over(
 #[test]
 #[ignore = "needs a GPU: run with --ignored"]
 fn short_round_is_zero_padded_to_the_block_of_the_speculator() -> Result<()> {
-    let sess = Session::new(0)?;
-    sess.bind_thread()?;
+    let sess = session()?;
     // Block of 6 (a wider speculator than DSpark's 5); two sequences drafted 3 tokens each.
     let drafts = ticket_over(&sess, &[11, 12, 13, 21, 22, 23], 6, 3, 2)?.finish()?;
     assert_eq!(drafts, [11, 12, 13, 0, 0, 0, 21, 22, 23, 0, 0, 0]);
@@ -53,8 +53,7 @@ fn short_round_is_zero_padded_to_the_block_of_the_speculator() -> Result<()> {
 #[test]
 #[ignore = "needs a GPU: run with --ignored"]
 fn full_round_is_returned_unpadded() -> Result<()> {
-    let sess = Session::new(0)?;
-    sess.bind_thread()?;
+    let sess = session()?;
     let drafts = ticket_over(&sess, &[1, 2, 3, 4, 5, 6, 7, 8], 4, 4, 2)?.finish()?;
     assert_eq!(drafts, [1, 2, 3, 4, 5, 6, 7, 8]);
     Ok(())

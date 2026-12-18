@@ -8,7 +8,7 @@
 // `GLM_CHECKPOINT_DIR` and `GLM5_TEST_PACK_DIR` name the checkpoint and the six-bit packs (made on
 // demand next to it), `GLM5_TEST_FP8_PACK_DIR` a directory of the FP8 reference packs with the same
 // names (`stage<N>-<split>`, made by the packer of an older revision, never made here); `GLM5_TEST_GPU`
-// picks the card. Skipped when `GLM_CHECKPOINT_DIR` or `GLM5_TEST_FP8_PACK_DIR` is unset.
+// picks the card. The tests are `#[ignore]`d: they need the checkpoint and the FP8 packs.
 
 use std::path::PathBuf;
 
@@ -19,10 +19,10 @@ use onecat_plan::{LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig};
 use onecat_weights::WeightArena;
 
 use super::layer_tests::STREAMS;
-use super::stage_tests::{
-    StepBuffers, capacity, checkpoint, load_arena, load_pack, pack_dir_beside, session, stage_of,
+use super::stage_tests::{StepBuffers, capacity, load_arena, load_pack, stage_of};
+use super::test_support::{
+    Gpu, activations, bind_prepacked, checkpoint, f16_to_f32, pack_dir_beside, session, upload,
 };
-use super::test_support::{Gpu, activations, bind_prepacked, f16_to_f32, upload};
 use super::{
     Glm5Exec, Glm5Head, Glm5HeadCapacity, Glm5LayerSpec, Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec,
     Glm5Workspace,
@@ -30,12 +30,11 @@ use super::{
 
 const FP8_PACKS: &str = "GLM5_TEST_FP8_PACK_DIR";
 
-/// The checkpoint and the FP8 reference location, or `None` to skip the test.
-fn environment() -> Option<(PathBuf, ModelConfig)> {
-    std::env::var_os(FP8_PACKS)?;
+/// The checkpoint and its config; the FP8 reference location is asked for when the packs load.
+fn environment() -> Result<(PathBuf, ModelConfig)> {
     let checkpoint = checkpoint()?;
-    let cfg = ModelConfig::from_model_dir(&checkpoint).ok()?;
-    Some((checkpoint, cfg))
+    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    Ok((checkpoint, cfg))
 }
 
 /// dtype of the scale tensor of the experts of `layer`.
@@ -56,7 +55,7 @@ fn arena_pair(
     layer: usize,
 ) -> Result<(WeightArena, WeightArena)> {
     let six_bit = load_arena(sess, checkpoint, split, stage)?;
-    let fp8_dir = pack_dir_beside(FP8_PACKS, split, stage);
+    let fp8_dir = pack_dir_beside(FP8_PACKS, split, stage)?;
     ensure!(
         fp8_dir.join("rank0.1cw").is_file(),
         "no FP8 reference pack at {}",
@@ -111,10 +110,9 @@ fn run_moe(
 /// Layer 3 (sparse MLA with MoE) from the six-bit pack and from the FP8 pack: 1 and 6 tokens take the
 /// decode kernels, 512 the grouped prefill path; outputs and routing are equal byte for byte.
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR, GLM5_TEST_FP8_PACK_DIR: the checkpoint, the six-bit stage packs (made on demand) and the FP8 reference packs of the same names"]
 fn moe_layer_of_the_six_bit_pack_is_byte_identical_to_the_fp8_pack() -> Result<()> {
-    let Some((checkpoint, cfg)) = environment() else {
-        return Ok(());
-    };
+    let (checkpoint, cfg) = environment()?;
     const LAYER: usize = 3;
     let spec = Glm5MoeSpec::from_model_config(&cfg);
     let sess = session()?;
@@ -220,10 +218,9 @@ fn run_last_stage(
 /// The last pipeline stage (layer 44, final norm, LM head) from the six-bit pack gives the logits
 /// and streams of the FP8 pack byte for byte, so the greedy token cannot differ.
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR, GLM5_TEST_FP8_PACK_DIR: the checkpoint, the six-bit stage packs (made on demand) and the FP8 reference packs of the same names"]
 fn last_stage_logits_of_the_six_bit_pack_are_byte_identical_to_the_fp8_pack() -> Result<()> {
-    let Some((checkpoint, cfg)) = environment() else {
-        return Ok(());
-    };
+    let (checkpoint, cfg) = environment()?;
     let sess = session()?;
     let (six_bit, fp8) = arena_pair(&sess, &checkpoint, "44,1", 1, 44)?;
     // The stage resolves the arena in place: each run owns its arena.

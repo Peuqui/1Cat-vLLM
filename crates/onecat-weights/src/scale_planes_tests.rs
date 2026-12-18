@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Round trips and rejections of the six-bit scale planes; the real-pack test needs `GLM_PACKS_DIR`.
+// Round trips and rejections of the six-bit scale planes; the real-pack test is `#[ignore]`d and
+// needs `GLM_PACKS_DIR`.
+
+use onecat_plan::test_env;
 
 use super::*;
 use crate::onecw_writer::OnecwFile;
@@ -117,14 +120,12 @@ fn shapes_and_lengths_are_checked() {
     assert!(decode_scale_planes(&[0u8; 7], 1, 2, 4).is_err());
 }
 
-/// Layer 43 `w2` of the finished stage-4 pack (`GLM_PACKS_DIR/stage4/rank0.1cw`, read-only; skipped
-/// when unset) holds the widest row span of all 84 GLM-5.3 expert scale tensors (56); it survives
+/// Layer 43 `w2` of the finished stage-4 pack (`GLM_PACKS_DIR/stage4/rank0.1cw`, read-only) holds the widest row span of all 84 GLM-5.3 expert scale tensors (56); it survives
 /// the round trip byte for byte.
 #[test]
+#[ignore = "needs GLM_PACKS_DIR: the finished GLM-5.3 PP5 packs (stage4/rank0.1cw)"]
 fn real_pack_widest_scales_round_trip() {
-    let Some(packs) = std::env::var_os("GLM_PACKS_DIR") else {
-        return;
-    };
+    let packs = test_env::require_path("GLM_PACKS_DIR").unwrap();
     let file = OnecwFile::open(&std::path::Path::new(&packs).join("stage4/rank0.1cw")).unwrap();
     let name = "layers.43.mlp.experts.w2.weight_scale";
     let shape: Vec<usize> = file

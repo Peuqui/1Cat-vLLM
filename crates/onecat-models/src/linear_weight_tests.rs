@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.3.0 — GPU test of the MXFP8 byte-scale linear (device 0; pick the card with
-// CUDA_VISIBLE_DEVICES): a pack with E8M0 scale bytes in `fp8_mx32` resolves and multiplies, a pack
-// that still holds MXFP8 scales as FP32 (made before the byte format) is refused, block-128
-// weights keep their FP32 scales.
+// 1Cat-vLLM 2.3.0 — GPU test of the MXFP8 byte-scale linear (the card `GLM5_TEST_GPU` names, device 0
+// when unset; pick the card with CUDA_VISIBLE_DEVICES): a pack with E8M0 scale bytes in `fp8_mx32`
+// resolves and multiplies, a pack that still holds MXFP8 scales as FP32 (made before the byte
+// format) is refused, block-128 weights keep their FP32 scales. The MXFP8 weight carries different
+// codes in every element and a different scale per 32-column block, so a kernel that mixes up
+// rows, blocks or the scale byte of a block cannot hit the host product by accident.
 
 use std::path::PathBuf;
 use std::ptr;
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatQuantLayout, Session, stream_sync};
+use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatQuantLayout, stream_sync};
 use onecat_weights::{LoadOptions, OnecwWriter, WeightArena};
 
 use crate::LinearWeight;
+use crate::glm5::test_support::{e4m3_to_f32, f16_to_f32, session};
 
 const N: usize = 8;
 const K: usize = 64;
@@ -20,7 +23,34 @@ const K: usize = 64;
 const ONE_E4M3: u8 = 0x38;
 /// E8M0 exponent byte of 2^0.
 const ONE_E8M0: u8 = 127;
-const ONE_F16: u16 = 0x3c00;
+/// Columns that share one scale byte of an MXFP8 row.
+const BLOCK: usize = 32;
+/// Placeholder until measured.
+const TOLERANCE: f64 = 1.0;
+
+/// The E4M3 code of element `(row, col)` of the MXFP8 weight: finite, 0.25 up to 7.5 in magnitude,
+/// with the sign flipping along both axes.
+fn mx_code(row: usize, col: usize) -> u8 {
+    let magnitude = 0x28 + ((row * 5 + col * 3) % 0x20) as u8;
+    if (row + col).is_multiple_of(3) {
+        magnitude | 0x80
+    } else {
+        magnitude
+    }
+}
+
+/// The E8M0 byte of block `block` of row `row`: 2^(i mod 3) for the running block index `i`, so
+/// the exponent differs from block to block and from row to row.
+fn mx_scale(row: usize, block: usize) -> u8 {
+    ONE_E8M0 + ((row * (K / BLOCK) + block) % 3) as u8
+}
+
+/// One activation of the test row as FP16 bits: sixteenths from -1.0 to 1.0 in an order no
+/// block-wise symmetry survives.
+fn input_bits(col: usize) -> u16 {
+    let sixteenths = (col * 7 % 33) as f32 - 16.0;
+    onecat_weights::f32_to_f16(sixteenths / 16.0)
+}
 
 struct Tensor {
     name: String,
@@ -62,8 +92,16 @@ impl Pack {
             data: one.repeat(shape[0] * shape[1]),
         };
         let tensors = [
-            fp8("mx", "fp8_mx32", [N, K]),
-            scale("mx", "uint8", "fp8_mx32", [N, K / 32], &[ONE_E8M0]),
+            Tensor {
+                data: (0..N * K).map(|i| mx_code(i / K, i % K)).collect(),
+                ..fp8("mx", "fp8_mx32", [N, K])
+            },
+            Tensor {
+                data: (0..N * K / BLOCK)
+                    .map(|i| mx_scale(i / (K / BLOCK), i % (K / BLOCK)))
+                    .collect(),
+                ..scale("mx", "uint8", "fp8_mx32", [N, K / BLOCK], &[ONE_E8M0])
+            },
             fp8("old", "fp8_block32", [N, K]),
             scale("old", "fp32", "fp8_block32", [N, K / 32], &one_f32),
             fp8("b128", "fp8_block32", [128, 128]),
@@ -95,8 +133,7 @@ impl Drop for Pack {
 
 #[test]
 fn mxfp8_scale_bytes_resolve_and_old_fp32_mxfp8_packs_are_refused() -> Result<()> {
-    let sess = Session::new(0)?;
-    sess.bind_thread()?;
+    let sess = session()?;
     let pack = Pack::write()?;
     let load = LoadOptions {
         strict_plan: false,
@@ -137,10 +174,10 @@ fn mxfp8_scale_bytes_resolve_and_old_fp32_mxfp8_packs_are_refused() -> Result<()
     assert_eq!(layout, OnecatQuantLayout::ONECAT_LAYOUT_FP8_MX32);
     assert_eq!((block_n, block_k), (1, 32));
 
-    // All codes 1.0, all scales 2^0, all inputs 1.0: every output is the sum of K ones.
     let stream = sess.compute_stream();
+    let input_host: Vec<u16> = (0..K).map(input_bits).collect();
     let input = sess.alloc_buffer(K * 2)?;
-    ops_mem::memcpy_h2d_slice_async(DeviceMutPtr::from_buf(&input), &[ONE_F16; K], stream)?;
+    ops_mem::memcpy_h2d_slice_async(DeviceMutPtr::from_buf(&input), &input_host, stream)?;
     let output = sess.alloc_buffer(N * 2)?;
     weight.forward(
         &sess,
@@ -154,7 +191,26 @@ fn mxfp8_scale_bytes_resolve_and_old_fp32_mxfp8_packs_are_refused() -> Result<()
     let mut out = [0u16; N];
     ops_mem::memcpy_d2h_slice_async(&mut out, DevicePtr::from_buf(&output), stream)?;
     stream_sync(stream)?;
-    // FP16 64.0
-    assert_eq!(out, [0x5400; N]);
+    // The product on the host in double precision: code * 2^(scale byte - 127) * input, summed
+    // over the row.
+    let mut worst = 0.0f64;
+    for (row, bits) in out.iter().enumerate() {
+        let want: f64 = (0..K)
+            .map(|col| {
+                let scale = 2f64.powi(i32::from(mx_scale(row, col / BLOCK)) - i32::from(ONE_E8M0));
+                f64::from(e4m3_to_f32(mx_code(row, col)))
+                    * scale
+                    * f64::from(f16_to_f32(input_host[col]))
+            })
+            .sum();
+        let got = f64::from(f16_to_f32(*bits));
+        let error = (got - want).abs() / want.abs().max(1.0);
+        assert!(
+            error <= TOLERANCE,
+            "row {row}: got {got}, want {want} (relative error {error:e})"
+        );
+        worst = worst.max(error);
+    }
+    eprintln!("mxfp8 linear: worst relative error {worst:e}");
     Ok(())
 }

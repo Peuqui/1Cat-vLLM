@@ -8,11 +8,12 @@
 // `GLM_PACKS_DIR` (finished GLM-5.3 packs) and is run with `--ignored`; `GLM5_TEST_GPU` picks the card.
 
 use super::*;
+use crate::glm5::test_support::{Lcg, session};
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{
     DeviceBuffer, ONECAT_NVFP4_SCALES_FP8, ONECAT_NVFP4_SCALES_S6_PLANES, OnecatMoeNvfp4PrepackDesc,
 };
-use onecat_plan::Nvfp4Scales;
+use onecat_plan::{Nvfp4Scales, test_env};
 use onecat_weights::nvfp4_layout::{Nvfp4ExpertShape, Nvfp4ExpertStage, Nvfp4ExpertTarget};
 use onecat_weights::onecw_writer::OnecwFile;
 use onecat_weights::scale_planes::{encode_scale_planes, plane_bytes_per_expert};
@@ -215,49 +216,33 @@ impl Harness<'_> {
 
 /// Deterministic pseudo-random bytes (the codes: any arrangement error must show).
 fn pseudo_bytes(len: usize, seed: u64) -> Vec<u8> {
-    let mut state = seed | 1;
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state >> 24) as u8
-        })
-        .collect()
+    let mut rng = Lcg(seed);
+    (0..len).map(|_| rng.next() as u8).collect()
 }
 
 /// Scales whose rows span 0..=63 (a quarter exactly 63), bytes 49..=126.
 fn pseudo_scales(len_rows: usize, groups: usize, seed: u64) -> Vec<u8> {
-    let mut state = seed | 1;
-    let mut next = move || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        state
-    };
+    let mut rng = Lcg(seed);
     let mut out = Vec::with_capacity(len_rows * groups);
     for _ in 0..len_rows {
-        let base = 49 + (next() % 15) as u8;
-        let span = if next() % 4 == 0 {
+        let base = 49 + rng.below(15) as u8;
+        let span = if rng.below(4) == 0 {
             63
         } else {
-            1 + (next() % 62) as u8
+            1 + rng.below(62) as u8
         };
         let mut row: Vec<u8> = (0..groups)
-            .map(|_| base + (next() % (u64::from(span) + 1)) as u8)
+            .map(|_| base + rng.below(usize::from(span) + 1) as u8)
             .collect();
-        let pick = |n: u64| (n % groups as u64) as usize;
-        row[pick(next())] = base;
-        row[pick(next())] = base + span;
+        row[rng.below(groups)] = base;
+        row[rng.below(groups)] = base + span;
         out.extend(row);
     }
     out
 }
 
 fn with_card(f: impl FnOnce(&Harness, Nvfp4ExpertTarget) -> Result<()>) -> Result<()> {
-    let device = std::env::var("GLM5_TEST_GPU").map_or(0, |v| v.parse().expect("GLM5_TEST_GPU"));
-    let sess = Session::new(device)?;
-    sess.bind_thread()?;
+    let sess = session()?;
     let target = Nvfp4ExpertTarget::for_card(&sess)?;
     f(
         &Harness {
@@ -295,14 +280,12 @@ fn plane_prepack_decodes_to_the_raster_prepack() -> Result<()> {
 }
 
 /// Real scales of the finished stage-4 GLM pack (`GLM_PACKS_DIR`, read-only): layer 43 holds the
-/// widest spans (56 in `w2`), layer 3 the narrow ones. Ignored without the packs, so that a green
-/// run never means "nothing was checked": `cargo test -- --ignored` with `GLM_PACKS_DIR` set.
+/// widest spans (56 in `w2`), layer 3 the narrow ones. `#[ignore]`d: run it
+/// with `--include-ignored` and `GLM_PACKS_DIR` set.
 #[test]
-#[ignore = "needs GLM_PACKS_DIR (finished GLM-5.3 packs)"]
+#[ignore = "needs GLM_PACKS_DIR: the finished GLM-5.3 PP5 packs (stage<N>/rank0.1cw)"]
 fn real_pack_scales_survive_the_plane_prepack() -> Result<()> {
-    let packs = std::path::PathBuf::from(
-        std::env::var_os("GLM_PACKS_DIR").expect("GLM_PACKS_DIR must be set"),
-    );
+    let packs = test_env::require_path("GLM_PACKS_DIR")?;
     with_card(|h, target| {
         for (stage, layer, proj) in [(4, 43, "w2"), (4, 43, "w13"), (0, 3, "w2"), (0, 3, "w13")] {
             let file = OnecwFile::open(&packs.join(format!("stage{stage}/rank0.1cw")))?;

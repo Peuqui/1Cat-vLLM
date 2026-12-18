@@ -3,24 +3,22 @@
 // MoE → expand) against an independent CPU reference. Layer 3 of the `3,1,41` stage-1 pack.
 //
 // Set `GLM_CHECKPOINT_DIR` and `GLM5_TEST_PACK_DIR` like the MLA test; `GLM5_TEST_GPU` picks the
-// device (default 0). Skipped when `GLM_CHECKPOINT_DIR` is unset. One sequence runs through three
+// device (default 0). The test is `#[ignore]`d: it needs the checkpoint. One sequence runs through three
 // steps (20 tokens, 1 token, 3 tokens) over shuffled cache blocks, so the latent cache carries rows
 // across calls. The context stays below `index_topk`, so the reference attends to all of it.
 
-use std::path::PathBuf;
-
-use anyhow::Result;
+use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DeviceMutPtr, DevicePtr, Session};
-use onecat_plan::{GlmStageLayers, ModelConfig, glm_indexer_owned};
+use onecat_ops::{DeviceMutPtr, DevicePtr};
+use onecat_plan::{GlmStageLayers, ModelConfig, glm_indexer_owned, test_env};
 use onecat_weights::{LoadOptions, WeightArena};
 
-use super::layer_tests::{HyperConn, STREAMS, expand, f16_round};
+use super::layer_tests::{HyperConn, STREAMS, expand};
 use super::mla_tests::Reference as MlaReference;
 use super::moe_tests::{Nvfp4Experts, Reference as MoeReference, reference_block};
 use super::test_support::{
-    Gpu, activations, bind_prepacked, ensure_pack, f16_to_f32, f16s, f32s, int8_group64_roundtrip,
-    rel_rms, upload,
+    Gpu, activations, bind_prepacked, cached_latent_rows, checkpoint, ensure_pack, f16_rounded,
+    f16_to_f32, f16s, f32s, rel_rms, session, upload,
 };
 use super::{
     Glm5Batch, Glm5HcScratch, Glm5Layer, Glm5LayerScratch, Glm5LayerSpec, Glm5LayerState,
@@ -37,30 +35,21 @@ const RING: i32 = 16;
 const MAX_CONTEXT: i32 = 64;
 const TOP_K: usize = 8;
 
-fn rounded(values: Vec<f32>) -> Vec<f32> {
-    values.into_iter().map(f16_round).collect()
-}
-
 fn rms(values: &[f32]) -> f32 {
     (values.iter().map(|v| v * v).sum::<f32>() / values.len() as f32).sqrt()
 }
 
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and its stage 1 pack (3,1,41, made on demand)"]
 fn mla_layer_with_mhc_and_moe_matches_the_cpu_reference() -> Result<()> {
-    let Some(checkpoint) = std::env::var_os("GLM_CHECKPOINT_DIR").map(PathBuf::from) else {
-        return Ok(());
-    };
-    let pack_dir = PathBuf::from(
-        std::env::var_os("GLM5_TEST_PACK_DIR").expect("GLM5_TEST_PACK_DIR must be set"),
-    );
+    let checkpoint = checkpoint()?;
+    let pack_dir = test_env::require_path("GLM5_TEST_PACK_DIR")?;
     ensure_pack(&checkpoint, &pack_dir, SPLIT, 1)?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
     let spec = Glm5LayerSpec::from_model_config(&cfg);
     let hidden = spec.hc.hidden_size as usize;
 
-    let device = std::env::var("GLM5_TEST_GPU").map_or(0, |v| v.parse().expect("GLM5_TEST_GPU"));
-    let sess = Session::new(device)?;
-    sess.bind_thread()?;
+    let sess = session()?;
     let stream = sess.compute_stream();
     let load = LoadOptions {
         strict_plan: false,
@@ -161,16 +150,34 @@ fn mla_layer_with_mhc_and_moe_matches_the_cpu_reference() -> Result<()> {
         )?);
 
         // The cache rows of this step exist before any token attends; each token sees its prefix.
+        let mut projection = 0f32;
         let mut streams_in = Vec::with_capacity(tokens);
         let mut mixes_attn = Vec::with_capacity(tokens);
         let first = latent_rows.len();
-        for row in host.chunks(hidden) {
+        // The cache holds the INT8 rows of the device's own `kv_a` projection: a code flips where an
+        // FP16 ulp of the projection crosses a rounding boundary, so quantising the reference's
+        // independently rounded rows would measure that flip noise, not the layer. The scratch
+        // `kv_c` is gone after the layer (the MoE reuses its memory), so the rows are read from the
+        // cache; the rows are checked against the unquantised reference row, which bounds the projection and
+        // the INT8 error together.
+        let Glm5LayerState::Mla(cache) = &state else {
+            bail!("layer {LAYER} is not an MLA layer");
+        };
+        let device_rows = cached_latent_rows(
+            &sess,
+            cache,
+            &BLOCK_TABLE,
+            BLOCK_SIZE as usize,
+            first..first + tokens,
+        )?;
+        for (t, row) in host.chunks(hidden).enumerate() {
             let embed: Vec<f32> = row.iter().map(|&b| f16_to_f32(b)).collect();
             let streams = vec![embed; STREAMS];
             let mixes = hc_attn.mixes(&streams, &spec.hc);
             let block_in =
-                rounded(hc_attn.collapse(&streams, &mixes, &input_norm, spec.hc.rms_eps));
-            latent_rows.push(int8_group64_roundtrip(&attention.latent_row(&block_in)));
+                f16_rounded(hc_attn.collapse(&streams, &mixes, &input_norm, spec.hc.rms_eps));
+            projection = projection.max(rel_rms(&device_rows[t], &attention.latent_row(&block_in)));
+            latent_rows.push(device_rows[t].clone());
             streams_in.push((streams, block_in));
             mixes_attn.push(mixes);
         }
@@ -178,12 +185,12 @@ fn mla_layer_with_mhc_and_moe_matches_the_cpu_reference() -> Result<()> {
         let mut block_ins = Vec::with_capacity(tokens);
         let mut mixes_ffn = Vec::with_capacity(tokens);
         for (t, ((streams, block_in), mixes)) in streams_in.iter().zip(&mixes_attn).enumerate() {
-            let block_out = rounded(attention.forward(block_in, &latent_rows[..=first + t]));
+            let block_out = f16_rounded(attention.forward(block_in, &latent_rows[..=first + t]));
             after_attention.push(expand(streams, mixes, &block_out));
         }
         for streams in &after_attention {
             let mixes = hc_ffn.mixes(streams, &spec.hc);
-            block_ins.push(rounded(hc_ffn.collapse(
+            block_ins.push(f16_rounded(hc_ffn.collapse(
                 streams,
                 &mixes,
                 &post_norm,
@@ -201,7 +208,7 @@ fn mla_layer_with_mhc_and_moe_matches_the_cpu_reference() -> Result<()> {
         let mut expected = Vec::with_capacity(tokens * STREAMS * hidden);
         let mut contribution = Vec::new();
         for ((streams, mixes), out) in after_attention.iter().zip(&mixes_ffn).zip(moe_out) {
-            let block_out = rounded(out);
+            let block_out = f16_rounded(out);
             contribution.extend_from_slice(&block_out);
             expected.extend(expand(streams, mixes, &block_out).into_iter().flatten());
         }
@@ -233,7 +240,7 @@ fn mla_layer_with_mhc_and_moe_matches_the_cpu_reference() -> Result<()> {
             .map(|(a, b)| a - b)
             .collect::<Vec<_>>());
         eprintln!(
-            "step {step} ({tokens} tokens): streams rms {:.4}, MoE block rms {:.4}, FFN input rel err {input_err:.5}, tokens with other experts {other_experts:?}, error rms {err:.5}",
+            "step {step} ({tokens} tokens): streams rms {:.4}, MoE block rms {:.4}, FFN input rel err {input_err:.5}, cached latent rows against the reference {projection:.2e}, tokens with other experts {other_experts:?}, error rms {err:.5}",
             rms(&expected),
             rms(&contribution),
         );

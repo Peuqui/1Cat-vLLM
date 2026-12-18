@@ -2,7 +2,7 @@
 // GPU test of the chunked pool selection of the GLM-5.3-Flash indexer: scoring the rows in
 // several passes through a small score buffer selects exactly what one pass over all rows does.
 //
-// Runs only when `GLM5_TEST_GPU` names a device. The second test checks the capacity of the owned-block
+// Runs on the device `GLM5_TEST_GPU` names (device 0 when unset); no external data. The second test checks the capacity of the owned-block
 // lists against the batch.
 
 use anyhow::Result;
@@ -10,7 +10,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceMutPtr, DevicePtr, Session};
 
 use super::indexer::pick_topk;
-use super::test_support::{Lcg, download, random_f16, upload};
+use super::test_support::{Lcg, download, random_f16, session, upload};
 use super::{
     Glm5Exec, Glm5IndexerBatch, Glm5IndexerCache, Glm5IndexerScratch, Glm5IndexerSpec,
     Glm5Workspace,
@@ -105,14 +105,7 @@ fn select_rows(sess: &Session, budget_bytes: u64) -> Result<(i32, Vec<i32>)> {
 
 #[test]
 fn chunked_selection_equals_one_pass() -> Result<()> {
-    let Some(device) = std::env::var("GLM5_TEST_GPU")
-        .ok()
-        .map(|v| v.parse::<i32>().expect("GLM5_TEST_GPU"))
-    else {
-        return Ok(());
-    };
-    let sess = Session::new(device)?;
-    sess.bind_thread()?;
+    let sess = session()?;
     let max_pools = (MAX_CONTEXT / SPEC.pool) as u64;
     let (whole_rows, whole) = select_rows(&sess, u64::MAX / 2)?;
     // Five rows per pass: 37 tokens take eight passes, the last one with two rows.
@@ -132,14 +125,7 @@ fn chunked_selection_equals_one_pass() -> Result<()> {
 /// so `select` refuses it before any kernel runs. The pointers are never read.
 #[test]
 fn scratch_refuses_a_batch_beyond_its_owned_block_lists() -> Result<()> {
-    let Some(device) = std::env::var("GLM5_TEST_GPU")
-        .ok()
-        .map(|v| v.parse::<i32>().expect("GLM5_TEST_GPU"))
-    else {
-        return Ok(());
-    };
-    let sess = Session::new(device)?;
-    sess.bind_thread()?;
+    let sess = session()?;
     let (max_tokens, max_seqs) = (8, 2);
     let owned = glm_indexer_owned(max_seqs, MAX_CONTEXT as usize, BLOCK_SIZE as usize);
     let scratch = Glm5IndexerScratch::new(&sess, &SPEC, max_tokens, MAX_CONTEXT, owned)?;

@@ -2,7 +2,7 @@
 // GPU tests of the latent MLA attention entry (`onecat_attn_mla_latent_fp16`: NoPE, K == V, no
 // window, no sink) against an independent CPU reference.
 //
-// Runs only when `GLM5_TEST_GPU` names a device. Geometry follows GLM-5.3-Flash (latent 512,
+// Runs on the device `GLM5_TEST_GPU` names (device 0 when unset); no external data. Geometry follows GLM-5.3-Flash (latent 512,
 // 64 heads); a second case with 12 heads covers a partial head group. Each case runs a decode
 // step (two tokens, split-K path) and a prefill step (many tokens), with a paged latent cache over
 // shuffled physical blocks and top-k lists that hold skipped entries (-1 and future positions).
@@ -17,9 +17,10 @@ use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatGemmFp16HeadBatchedDesc, OnecatMlaAttnDesc,
     OnecatStream, Session,
 };
+use onecat_plan::test_env;
 use rayon::prelude::*;
 
-use super::test_support::{Lcg, download, halves, random_f16, rel_rms, upload};
+use super::test_support::{Lcg, download, halves, random_f16, rel_rms, session, upload};
 
 pub(super) const LATENT: usize = 512;
 pub(super) const BLOCK_SIZE: usize = 16;
@@ -43,9 +44,7 @@ pub(super) struct Token {
 /// Top-k list of a token: visible positions in a scrambled order, then -1 and future positions.
 pub(super) fn topk_list(rng: &mut Lcg, pos: usize, topk: usize) -> Vec<i32> {
     let mut list: Vec<i32> = (0..=pos as i32).collect();
-    for i in (1..list.len()).rev() {
-        list.swap(i, (rng.next() as usize) % (i + 1));
-    }
+    rng.shuffle(&mut list);
     list.truncate(topk - 4);
     list.extend([-1, pos as i32 + 1, pos as i32 + 5, -1]);
     list.resize(topk, -1);
@@ -88,35 +87,55 @@ pub(super) fn reference(
     out
 }
 
-struct Cache {
-    device: DeviceBuffer,
-    block_table: DeviceBuffer,
-    /// Per sequence, the latent rows as f32 (what the device holds after FP16 rounding).
-    rows: Vec<Vec<f32>>,
+/// Physical block of logical block `b` of sequence `s`: reversed inside the sequence's range.
+pub(super) fn physical_block(shape: &Shape, s: usize, b: usize) -> i32 {
+    (s * shape.max_blocks + (shape.max_blocks - 1 - b)) as i32
 }
 
-fn build_cache(sess: &Session, rng: &mut Lcg, shape: &Shape) -> Result<Cache> {
-    let (blocks, max_blocks) = (shape.seq_len.len() * shape.max_blocks, shape.max_blocks);
-    // Physical block of logical block `b` of sequence `s`: reversed inside the sequence's range.
-    let physical = |s: usize, b: usize| (s * max_blocks + (max_blocks - 1 - b)) as i32;
+/// Cache row of position `pos` of sequence `s`.
+pub(super) fn cache_row(shape: &Shape, s: usize, pos: usize) -> usize {
+    physical_block(shape, s, pos / BLOCK_SIZE) as usize * BLOCK_SIZE + pos % BLOCK_SIZE
+}
+
+pub(super) struct Cache {
+    pub(super) device: DeviceBuffer,
+    pub(super) block_table: DeviceBuffer,
+    /// Per sequence, the latent rows as f32 (what the device holds after FP16 rounding).
+    pub(super) rows: Vec<Vec<f32>>,
+}
+
+/// The FP16 latent cache over `source` (`shape.seq_len[s]` rows of `LATENT` values per sequence)
+/// with the block table that maps it.
+pub(super) fn build_paged_fp16(
+    sess: &Session,
+    shape: &Shape,
+    source: &[Vec<u16>],
+) -> Result<Cache> {
+    let blocks = shape.seq_len.len() * shape.max_blocks;
     let table: Vec<i32> = (0..shape.seq_len.len())
-        .flat_map(|s| (0..max_blocks).map(move |b| physical(s, b)))
+        .flat_map(|s| (0..shape.max_blocks).map(move |b| physical_block(shape, s, b)))
         .collect();
     let mut cache = vec![0u16; blocks * BLOCK_SIZE * LATENT];
-    let mut rows = Vec::new();
-    for (s, &len) in shape.seq_len.iter().enumerate() {
-        let seq_rows = random_f16(rng, len * LATENT);
+    for (s, (&len, rows)) in shape.seq_len.iter().zip(source).enumerate() {
         for pos in 0..len {
-            let slot = physical(s, pos / BLOCK_SIZE) as usize * BLOCK_SIZE + pos % BLOCK_SIZE;
-            cache[slot * LATENT..][..LATENT].copy_from_slice(&seq_rows[pos * LATENT..][..LATENT]);
+            cache[cache_row(shape, s, pos) * LATENT..][..LATENT]
+                .copy_from_slice(&rows[pos * LATENT..][..LATENT]);
         }
-        rows.push(halves(&seq_rows));
     }
     Ok(Cache {
         device: upload(sess, &cache)?,
         block_table: upload(sess, &table)?,
-        rows,
+        rows: source.iter().map(|rows| halves(rows)).collect(),
     })
+}
+
+fn build_cache(sess: &Session, rng: &mut Lcg, shape: &Shape) -> Result<Cache> {
+    let source: Vec<Vec<u16>> = shape
+        .seq_len
+        .iter()
+        .map(|&len| random_f16(rng, len * LATENT))
+        .collect();
+    build_paged_fp16(sess, shape, &source)
 }
 
 fn run_case(
@@ -208,23 +227,9 @@ fn check_shape(sess: &Session, shape: &Shape, prefill_tail: usize, label: &str) 
     Ok(())
 }
 
-pub(super) fn test_session() -> Result<Option<Session>> {
-    let Some(device) = std::env::var("GLM5_TEST_GPU")
-        .ok()
-        .map(|v| v.parse::<i32>().expect("GLM5_TEST_GPU"))
-    else {
-        return Ok(None);
-    };
-    let sess = Session::new(device)?;
-    sess.bind_thread()?;
-    Ok(Some(sess))
-}
-
 #[test]
 fn latent_attention_matches_the_cpu_reference() -> Result<()> {
-    let Some(sess) = test_session()? else {
-        return Ok(());
-    };
+    let sess = session()?;
     let shape = Shape {
         seq_len: vec![57, 33],
         max_blocks: 4,
@@ -237,9 +242,7 @@ fn latent_attention_matches_the_cpu_reference() -> Result<()> {
 /// need the split-K path with many partial results.
 #[test]
 fn latent_attention_matches_the_cpu_reference_with_a_full_width_top_k() -> Result<()> {
-    let Some(sess) = test_session()? else {
-        return Ok(());
-    };
+    let sess = session()?;
     let shape = Shape {
         seq_len: vec![2615, 2301],
         max_blocks: 164,
@@ -275,14 +278,7 @@ fn head_batched_reference(
 
 #[test]
 fn head_batched_gemm_matches_the_cpu_reference() -> Result<()> {
-    let Some(device) = std::env::var("GLM5_TEST_GPU")
-        .ok()
-        .map(|v| v.parse::<i32>().expect("GLM5_TEST_GPU"))
-    else {
-        return Ok(());
-    };
-    let sess = Session::new(device)?;
-    sess.bind_thread()?;
+    let sess = session()?;
     let mut rng = Lcg(0x2545_f491_4f6c_dd1d);
     // The two absorbed MLA projections of GLM-5.3-Flash (64 heads), decode and prefill rows, and
     // a head count that is no power of two.
@@ -318,19 +314,27 @@ fn head_batched_gemm_matches_the_cpu_reference() -> Result<()> {
     Ok(())
 }
 
+/// The rule that sends a shape to the skinny kernels, as `fp16_head_batched_skinny.h` documents it
+/// (`kSkinnySm70`, `kSkinnySm75`), written down here once more so that the test does not ask the
+/// code under test what the code under test decides: rows up to the rows of A of the tensor-core
+/// instruction (8 on Volta, 16 on Turing), `n` and `k` multiples of what one CTA covers.
+fn skinny_rule_of_the_device(sm: (i32, i32), m: usize, k: usize, n: usize) -> bool {
+    let (max_rows, n_multiple, k_multiple) = if sm == (7, 5) {
+        (16, 64, 128)
+    } else {
+        (8, 256, 32)
+    };
+    (1..=max_rows).contains(&m) && n.is_multiple_of(n_multiple) && k.is_multiple_of(k_multiple)
+}
+
 /// The dispatcher takes the skinny kernel exactly where the device's rule covers the shape and
 /// cuBLAS elsewhere (same bytes as the explicit path), and both agree within the rounding of
 /// their different summation orders, for the two absorbed projections of GLM-5.3-Flash.
 #[test]
 fn head_batched_dispatch_follows_the_skinny_rule() -> Result<()> {
-    let Some(device) = std::env::var("GLM5_TEST_GPU")
-        .ok()
-        .map(|v| v.parse::<i32>().expect("GLM5_TEST_GPU"))
-    else {
-        return Ok(());
-    };
-    let sess = Session::new(device)?;
-    sess.bind_thread()?;
+    let sess = session()?;
+    let device = onecat_ops::device_query(test_env::gpu_device()?)?;
+    let sm = (device.sm_major, device.sm_minor);
     let mut rng = Lcg(0x9e37_79b9_7f4a_7c15);
     let mut skinny_rows = 0;
     for (heads, k, n) in [(64, 256, 512), (64, 512, 256)] {
@@ -362,6 +366,13 @@ fn head_batched_dispatch_follows_the_skinny_rule() -> Result<()> {
                 ..Default::default()
             };
             let skinny = gemm_fp16_head_batched_skinny_supported(&sess, &probe)?;
+            assert_eq!(
+                skinny,
+                skinny_rule_of_the_device(sm, m, k, n),
+                "m={m} k={k} n={n} on sm_{}{}: the probe disagrees with the documented rule",
+                sm.0,
+                sm.1
+            );
             let dispatched = run(gemm_fp16_head_batched)?;
             let cublas = run(gemm_fp16_head_batched_cublas)?;
             let chosen = if skinny {

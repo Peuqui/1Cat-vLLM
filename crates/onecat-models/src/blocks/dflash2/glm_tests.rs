@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, GraphCache, Session};
-use onecat_plan::{KvCodecKind, ModelFamily};
+use onecat_plan::{KvCodecKind, ModelFamily, test_env};
 use onecat_weights::{LoadOptions, WeightArena, f32_to_f16};
 
 use super::draft_pass::DraftPass;
@@ -28,7 +28,7 @@ use super::{
     DFlash2DraftHeadMode, DFlash2HostConfig, DFlash2Meta, SharedDFlash2Engine, detect_dflash2_meta,
 };
 use crate::MtpRoundInput;
-use crate::glm5::test_support::{Gpu, Lcg, download, f16_to_f32};
+use crate::glm5::test_support::{Gpu, Lcg, download, f16_to_f32, session};
 
 pub(super) const HIDDEN: usize = 4096;
 const VOCAB: usize = 154_880;
@@ -424,13 +424,6 @@ pub(super) fn setup_rig<'a>(
     })
 }
 
-pub(super) fn open_session() -> Result<Session> {
-    let device = std::env::var("GLM5_TEST_GPU").map_or(0, |v| v.parse().expect("GLM5_TEST_GPU"));
-    let sess = Session::new(device)?;
-    sess.bind_thread()?;
-    Ok(sess)
-}
-
 pub(super) fn load_pack(sess: &Session, dir: &Path) -> Result<(WeightArena, DFlash2Meta)> {
     let load = LoadOptions {
         strict_plan: false,
@@ -445,18 +438,17 @@ pub(super) fn load_pack(sess: &Session, dir: &Path) -> Result<(WeightArena, DFla
 /// The packed drafter and the target checkpoint of the environment; these tests are `#[ignore]`d
 /// and fail loudly when run (`--ignored`) without them.
 pub(super) fn env_paths() -> Result<(PathBuf, PathBuf)> {
-    let pack =
-        std::env::var_os("GLM_DFLASH2_PACK_DIR").context("GLM_DFLASH2_PACK_DIR must be set")?;
-    let checkpoint =
-        std::env::var_os("GLM_CHECKPOINT_DIR").context("GLM_CHECKPOINT_DIR must be set")?;
-    Ok((pack.into(), checkpoint.into()))
+    Ok((
+        test_env::require_path("GLM_DFLASH2_PACK_DIR")?,
+        test_env::require_path("GLM_CHECKPOINT_DIR")?,
+    ))
 }
 
 #[test]
-#[ignore = "needs GLM_DFLASH2_PACK_DIR and GLM_CHECKPOINT_DIR (packed GLM drafter and target checkpoint); run with --ignored"]
+#[ignore = "needs GLM_DFLASH2_PACK_DIR and GLM_CHECKPOINT_DIR : the packed GLM drafter and the target checkpoint"]
 fn pack_carries_the_glm_drafter_shapes() -> Result<()> {
     let (pack, _) = env_paths()?;
-    let sess = open_session()?;
+    let sess = session()?;
     let (arena, meta) = load_pack(&sess, &pack)?;
     assert_eq!(
         (
@@ -490,7 +482,7 @@ fn pack_carries_the_glm_drafter_shapes() -> Result<()> {
 fn check_case(index: usize) -> Result<()> {
     let (pack, checkpoint) = env_paths()?;
     let case = &CASES[index];
-    let sess = open_session()?;
+    let sess = session()?;
     let (arena, meta) = load_pack(&sess, &pack)?;
     let rig = setup_rig(&sess, &arena, &meta, &checkpoint)?;
     let taps: Vec<Vec<u16>> = (0..meta.target_layer_ids.len())
@@ -519,11 +511,11 @@ fn check_case(index: usize) -> Result<()> {
 /// Negative control of the GLM `dflash2_mlp_down_row_scale_floor` capability: at a floor of 1 (the Qwen setting) the `down_proj`
 /// output of layer 0 overflows FP16 on the window-cut case.
 #[test]
-#[ignore = "needs GLM_DFLASH2_PACK_DIR and GLM_CHECKPOINT_DIR (packed GLM drafter and target checkpoint); run with --ignored"]
+#[ignore = "needs GLM_DFLASH2_PACK_DIR and GLM_CHECKPOINT_DIR : the packed GLM drafter and the target checkpoint"]
 fn down_output_overflows_without_headroom() -> Result<()> {
     let (pack, checkpoint) = env_paths()?;
     let case = &CASES[1];
-    let sess = open_session()?;
+    let sess = session()?;
     let (arena, meta) = load_pack(&sess, &pack)?;
     let rig = setup_rig(&sess, &arena, &meta, &checkpoint)?;
     let taps: Vec<Vec<u16>> = (0..meta.target_layer_ids.len())
@@ -546,25 +538,25 @@ fn down_output_overflows_without_headroom() -> Result<()> {
 }
 
 #[test]
-#[ignore = "needs GLM_DFLASH2_PACK_DIR and GLM_CHECKPOINT_DIR (packed GLM drafter and target checkpoint); run with --ignored"]
+#[ignore = "needs GLM_DFLASH2_PACK_DIR and GLM_CHECKPOINT_DIR : the packed GLM drafter and the target checkpoint"]
 fn engine_block_7_context_300() -> Result<()> {
     check_case(0)
 }
 
 #[test]
-#[ignore = "needs GLM_DFLASH2_PACK_DIR and GLM_CHECKPOINT_DIR (packed GLM drafter and target checkpoint); run with --ignored"]
+#[ignore = "needs GLM_DFLASH2_PACK_DIR and GLM_CHECKPOINT_DIR : the packed GLM drafter and the target checkpoint"]
 fn engine_block_7_window_cuts_context() -> Result<()> {
     check_case(1)
 }
 
 #[test]
-#[ignore = "needs GLM_DFLASH2_PACK_DIR and GLM_CHECKPOINT_DIR (packed GLM drafter and target checkpoint); run with --ignored"]
+#[ignore = "needs GLM_DFLASH2_PACK_DIR and GLM_CHECKPOINT_DIR : the packed GLM drafter and the target checkpoint"]
 fn engine_block_8_spec_paged_gqa() -> Result<()> {
     check_case(2)
 }
 
 #[test]
-#[ignore = "needs GLM_DFLASH2_PACK_DIR and GLM_CHECKPOINT_DIR (packed GLM drafter and target checkpoint); run with --ignored"]
+#[ignore = "needs GLM_DFLASH2_PACK_DIR and GLM_CHECKPOINT_DIR : the packed GLM drafter and the target checkpoint"]
 fn engine_block_7_range_stress() -> Result<()> {
     check_case(3)
 }

@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Tests of the aux tap plan and of the tap capture. The plan tests need no GPU. The capture test
-// runs on the device `GLM5_TEST_GPU` names and is skipped when it is unset.
+// runs on the device `GLM5_TEST_GPU` names (device 0 when unset).
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DeviceMutPtr, DevicePtr, Session};
+use onecat_ops::{DeviceMutPtr, DevicePtr};
 use onecat_weights::gguf_dequant::f32_to_f16;
 
 use super::aux_taps::{AuxTapPlan, AuxTaps};
+use crate::glm5::test_support::session;
 
 /// The drafter's tap layers of GLM-5.3-Flash and its 45 layers.
 const TAP_LAYERS: [usize; 5] = [5, 14, 24, 33, 42];
@@ -115,15 +116,8 @@ pub(crate) fn pattern(count: usize, salt: u32) -> Vec<f32> {
 
 #[test]
 fn capture_writes_the_mean_of_the_streams_into_the_slot_of_the_layer() -> Result<()> {
-    let Some(device) = std::env::var("GLM5_TEST_GPU")
-        .ok()
-        .map(|v| v.parse::<i32>().expect("GLM5_TEST_GPU"))
-    else {
-        return Ok(());
-    };
     let (hidden, max_tokens, tokens) = (4096usize, 64usize, 37usize);
-    let sess = Session::new(device)?;
-    sess.bind_thread()?;
+    let sess = session()?;
     let stream = sess.compute_stream();
     // Stage 1 of the partition 10,7,7,11,10: layers 10..17, received tap 5, own tap 14.
     let plan = AuxTapPlan::new(&TAP_LAYERS, 10..17, TOTAL_LAYERS)?;

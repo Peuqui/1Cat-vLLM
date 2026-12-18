@@ -3,23 +3,21 @@
 //
 // Set `GLM_CHECKPOINT_DIR` (the HF checkpoint, for `config.json`) and `GLM5_TEST_PACK_DIR` (a
 // directory that holds, or receives, the `3,1,41` stage-1 pack with layer 3); `GLM5_TEST_GPU`
-// picks the device (default 0). Skipped when `GLM_CHECKPOINT_DIR` is unset.
-
-use std::path::PathBuf;
+// picks the device (default 0). The test is `#[ignore]`d: it needs the checkpoint.
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DeviceMutPtr, DevicePtr, Session};
-use onecat_plan::ModelConfig;
+use onecat_ops::{DeviceMutPtr, DevicePtr};
 use onecat_plan::Nvfp4Scales;
+use onecat_plan::{ModelConfig, test_env};
 use onecat_weights::nvfp4_layout::{expert_scales_of, nvfp4_prepack_layout};
 use onecat_weights::scale_planes::decode_scale_planes;
 use onecat_weights::{LoadOptions, WeightArena};
 use rayon::prelude::*;
 
 use super::test_support::{
-    Fp8Linear, Gpu, activations, bind_prepacked, e4m3_to_f32, ensure_pack, f16_to_f32, f32s,
-    mid_activation, u16s, upload,
+    Fp8Linear, Gpu, activations, bind_prepacked, checkpoint, e4m3_to_f32, ensure_pack, f16_to_f32,
+    f32s, mid_activation, session, u16s, upload,
 };
 use super::{Glm5Exec, Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec, Glm5Workspace};
 
@@ -238,13 +236,10 @@ pub(super) fn reference_block(
 // ---------------------------------------------------------------------------------------------
 
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and its stage 1 pack (3,1,41, made on demand)"]
 fn moe_layer_matches_the_cpu_reference() -> Result<()> {
-    let Some(checkpoint) = std::env::var_os("GLM_CHECKPOINT_DIR").map(PathBuf::from) else {
-        return Ok(());
-    };
-    let pack_dir = PathBuf::from(
-        std::env::var_os("GLM5_TEST_PACK_DIR").expect("GLM5_TEST_PACK_DIR must be set"),
-    );
+    let checkpoint = checkpoint()?;
+    let pack_dir = test_env::require_path("GLM5_TEST_PACK_DIR")?;
     ensure_pack(&checkpoint, &pack_dir, SPLIT, 1)?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
     let spec = Glm5MoeSpec::from_model_config(&cfg);
@@ -259,9 +254,7 @@ fn moe_layer_matches_the_cpu_reference() -> Result<()> {
     );
     assert_eq!((spec.routed_scaling_factor, spec.swiglu_limit), (2.5, 10.0));
 
-    let device = std::env::var("GLM5_TEST_GPU").map_or(0, |v| v.parse().expect("GLM5_TEST_GPU"));
-    let sess = Session::new(device)?;
-    sess.bind_thread()?;
+    let sess = session()?;
     let stream = sess.compute_stream();
     let load = LoadOptions {
         strict_plan: false,

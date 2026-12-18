@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Round trip against a port of the reference encoder (`csf32_scales.py::encode_csf32`).
+// Round trip against a port of the reference encoder (`csf32_scales.py::encode_csf32`). The tests
+// against the real checkpoint are `#[ignore]`d and need `CSF32_GOLDEN_DIR` (and `GLM_CHECKPOINT_DIR`).
+
+use onecat_plan::test_env;
 
 use super::*;
 use crate::st_reader::RawSafetensorsStore;
@@ -170,12 +173,11 @@ fn rejects_row_count_not_multiple_of_32() {
 }
 
 /// Real checkpoint tensors decoded by the Python reference (`CSF32_GOLDEN_DIR` holds, per tensor,
-/// `<tag>_<rows>x<cols>.{bases,codes,page_bases,offsets,exceptions,out}`); skipped without the variable.
+/// `<tag>_<rows>x<cols>.{bases,codes,page_bases,offsets,exceptions,out}`).
 #[test]
+#[ignore = "needs CSF32_GOLDEN_DIR: real checkpoint tensors decoded by the Python reference"]
 fn decodes_real_checkpoint_tensors_like_the_reference() {
-    let Some(dir) = std::env::var_os("CSF32_GOLDEN_DIR") else {
-        return;
-    };
+    let dir = test_env::require_path("CSF32_GOLDEN_DIR").unwrap();
     let mut checked = 0;
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -213,13 +215,10 @@ fn decodes_real_checkpoint_tensors_like_the_reference() {
 /// The MoE packer's scale reader on the real GLM checkpoint (`GLM_CHECKPOINT_DIR`) reproduces the
 /// reference decode of expert 0, layer 3 (`CSF32_GOLDEN_DIR`).
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, CSF32_GOLDEN_DIR: the GLM checkpoint and the reference decode of its scales"]
 fn moe_packer_reads_csf_scales_of_the_real_checkpoint() {
-    let (Some(checkpoint), Some(golden)) = (
-        std::env::var_os("GLM_CHECKPOINT_DIR"),
-        std::env::var_os("CSF32_GOLDEN_DIR"),
-    ) else {
-        return;
-    };
+    let checkpoint = test_env::require_path("GLM_CHECKPOINT_DIR").unwrap();
+    let golden = test_env::require_path("CSF32_GOLDEN_DIR").unwrap();
     use crate::pack_qwen4::pack_qwen4_moe::{
         Qwen4MoeSourceFmt, detect_moe_source_fmt, read_nvfp4_block_scales,
     };

@@ -15,7 +15,7 @@ use onecat_plan::{
 };
 
 use super::head::lm_head_config;
-use super::stage_tests::session;
+use super::test_support::session;
 use super::{Glm5HeadCapacity, Glm5LayerSpec, Glm5StageCapacity, Glm5StageScratch};
 use crate::blocks::{HybridGdnPool, LmHeadWeight, UnifiedLmHead};
 

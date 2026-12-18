@@ -11,18 +11,19 @@
 // rows within one call.
 //
 // Environment as in `kda_tests.rs` (KDA, `GLM5_TEST_KDA_PACK_DIR`) and `mla_tests.rs` (MLA,
-// `GLM5_TEST_PACK_DIR`); skipped when `GLM_CHECKPOINT_DIR` is unset.
+// `GLM5_TEST_PACK_DIR`); the tests are `#[ignore]`d: they need the checkpoint.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Session};
-use onecat_plan::{ModelConfig, glm_indexer_owned, indexer_ring_tokens};
+use onecat_plan::{ModelConfig, glm_indexer_owned, indexer_ring_tokens, test_env};
 use onecat_weights::{LoadOptions, WeightArena};
 
-use super::stage_tests::session;
-use super::test_support::{Lcg, activations, download, ensure_pack, kda_state, random_f16, upload};
+use super::test_support::{
+    Lcg, activations, checkpoint, download, ensure_pack, kda_state, random_f16, session, upload,
+};
 use super::{
     Glm5Exec, Glm5KdaBatch, Glm5KdaLayer, Glm5KdaReplay, Glm5KdaScratch, Glm5KdaSpec, Glm5MlaBatch,
     Glm5MlaCache, Glm5MlaLayer, Glm5MlaScratch, Glm5MlaSpec, Glm5Workspace, KdaReplayRows,
@@ -91,8 +92,7 @@ fn load_arena(
     split: &str,
     stage: usize,
 ) -> Result<WeightArena> {
-    let pack_dir =
-        PathBuf::from(std::env::var_os(env).unwrap_or_else(|| panic!("{env} must be set")));
+    let pack_dir = test_env::require_path(env)?;
     ensure_pack(checkpoint, &pack_dir, split, stage)?;
     let load = LoadOptions {
         strict_plan: false,
@@ -138,10 +138,8 @@ type KdaRun = (Vec<Vec<u16>>, [Vec<u8>; 2]);
 /// Runs the context and the verify rounds through the KDA block of layer 0; `replay` false runs the
 /// verify steps as plain steps (the old behaviour). Returns the outputs per round and the final
 /// state of both slots.
-fn run_kda(replay: bool) -> Result<Option<KdaRun>> {
-    let Some(checkpoint) = std::env::var_os("GLM_CHECKPOINT_DIR").map(PathBuf::from) else {
-        return Ok(None);
-    };
+fn run_kda(replay: bool) -> Result<KdaRun> {
+    let checkpoint = checkpoint()?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
     let spec = Glm5KdaSpec::from_model_config(&cfg);
     let sess = session()?;
@@ -241,14 +239,13 @@ fn run_kda(replay: bool) -> Result<Option<KdaRun>> {
         Ok(bytes)
     });
     let [a, b] = states;
-    Ok(Some((outputs, [a?, b?])))
+    Ok((outputs, [a?, b?]))
 }
 
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_KDA_PACK_DIR: the GLM-5.3-Flash checkpoint and its stage 0 pack (1,1,43, made on demand)"]
 fn kda_block_verify_leaves_no_trace_of_rejected_drafts() -> Result<()> {
-    let Some((outputs, [state_a, state_b])) = run_kda(true)? else {
-        return Ok(());
-    };
+    let (outputs, [state_a, state_b]) = run_kda(true)?;
     let hidden = outputs[0].len() / (2 * VERIFY);
     for (round, (out, &accept)) in outputs.iter().zip(&ACCEPT).enumerate() {
         check_round(out, hidden, accept, &format!("KDA round {round}"));
@@ -262,10 +259,9 @@ fn kda_block_verify_leaves_no_trace_of_rejected_drafts() -> Result<()> {
 
 /// The check fails without the replay: plain verify steps keep the rejected drafts in the state.
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_KDA_PACK_DIR: the GLM-5.3-Flash checkpoint and its stage 0 pack (1,1,43, made on demand)"]
 fn kda_block_without_replay_keeps_rejected_drafts() -> Result<()> {
-    let Some((outputs, [state_a, state_b])) = run_kda(false)? else {
-        return Ok(());
-    };
+    let (outputs, [state_a, state_b]) = run_kda(false)?;
     let hidden = outputs[0].len() / (2 * VERIFY);
     let [a, b] = split_rows(&outputs[1], hidden, VERIFY);
     assert_ne!(
@@ -281,10 +277,9 @@ fn kda_block_without_replay_keeps_rejected_drafts() -> Result<()> {
 /// entries of rejected drafts before any query reads them. The indexer keeps 4 pools (16 tokens)
 /// so that the selection depends on the pooled keys.
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and its stage 1 pack (3,1,41, made on demand)"]
 fn mla_block_verify_leaves_no_trace_of_rejected_drafts() -> Result<()> {
-    let Some(checkpoint) = std::env::var_os("GLM_CHECKPOINT_DIR").map(PathBuf::from) else {
-        return Ok(());
-    };
+    let checkpoint = checkpoint()?;
     const BLOCK_SIZE: i32 = 16;
     const BLOCKS_PER_SEQ: i32 = 4;
     /// Sequence 0 on blocks 5, 2, 7, 0; sequence 1 on 3, 6, 1, 4.

@@ -29,6 +29,8 @@ mod scratch_layout_tests;
 mod spec_policy;
 #[cfg(test)]
 mod spec_policy_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_env;
 mod vram_budget;
 
 pub use accel::{

@@ -2,6 +2,7 @@
 // Unit tests for Inkling-2 bounded SWA modulo-ring tail coverage and snapshot generations.
 
 use super::*;
+use crate::glm5::test_support::session;
 use onecat_ops::mem as ops_mem;
 
 #[test]
@@ -139,12 +140,12 @@ fn undersized_tail_arena_fails_explicitly_instead_of_clamping() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "needs a GPU (GLM5_TEST_GPU, device 0 when unset)"]
 fn real_swa_ring_save_cancel_rebind_flush_restore_lifecycle_gpu() -> Result<()> {
     // Drives the REAL SwaRingManager methods on GPU0:
     //   save(defer_dspark=true) -> release/cancel active slot -> flush_dspark_prefix_saves
     //   -> validate_prefix_restores MUST fail closed -> fresh save + flush -> restore succeeds!
-    let sess = Session::new(0)?;
+    let sess = session()?;
     let stream = sess.compute_stream();
     let ring_blocks = 193usize;
     let tail_blocks = 66usize;
@@ -219,12 +220,12 @@ fn real_swa_ring_save_cancel_rebind_flush_restore_lifecycle_gpu() -> Result<()> 
 }
 
 #[test]
-#[ignore]
+#[ignore = "needs a GPU (GLM5_TEST_GPU, device 0 when unset)"]
 fn commit_mtp_sync_reconciles_partial_acceptance_seq_len_across_wrap_gpu() -> Result<()> {
     // Regression for partial MTP/DSpark acceptance across a 16-token block boundary and 1024-token
     // SWA wrap (`base = 1020`, `k = 7` -> proposed `1028`, committed `1020 + acc + 1`).
     // Verifies both `chosen != old_slot` and `chosen == old_slot` for every `acc in 0..=7`.
-    let sess = Session::new(0)?;
+    let sess = session()?;
     let stream = sess.compute_stream();
     let mut mgr = SwaRingManager::alloc(
         &sess,

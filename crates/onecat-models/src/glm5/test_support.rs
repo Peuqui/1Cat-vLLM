@@ -1,18 +1,54 @@
 // SPDX-License-Identifier: Apache-2.0
-// Shared helpers of the GLM-5.3-Flash GPU tests: number formats, arena readback, an FP8 CPU
-// reference linear, deterministic activations and the stage pack.
+// Shared helpers of the GLM-5.3-Flash GPU tests: the test environment (checkpoint, packs, card),
+// number formats, arena readback, an FP8 CPU reference linear, deterministic activations and the
+// stage pack.
 
-use std::path::Path;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use onecat_ops::DeviceView;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatStream, Session};
-use onecat_plan::ModelConfig;
+use onecat_plan::{
+    GlmStageLayers, INDEXER_SCORES_BUDGET_BYTES, IndexerOwned, ModelConfig, PersistentScratch,
+    ScratchSlot, hc_scratch_bytes, kda_scratch_bytes, mla_scratch_bytes, moe_scratch_bytes,
+    test_env,
+};
 use onecat_weights::{Glm5PackOptions, WeightArena, f32_to_f16, pack_glm5_stage};
 use rayon::prelude::*;
 
-use super::{Glm5KdaSpec, Glm5KdaState};
+use super::layer::Glm5ScratchPlan;
+use super::layer_tests::STREAMS;
+use super::{
+    Glm5HcScratch, Glm5IndexerScratch, Glm5IndexerSpec, Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState,
+    Glm5LayerScratch, Glm5LayerSpec, Glm5MlaCache, Glm5MlaScratch, Glm5MlaSpec, Glm5MoeScratch,
+    Glm5MoeSpec, Glm5Workspace,
+};
+use crate::blocks::scratch_arena::ScratchArena;
 use crate::blocks::{HybridGdnPool, Nvfp4ExpertsPrepack};
+
+/// The GLM-5.3-Flash checkpoint (`GLM_CHECKPOINT_DIR`); a test that calls it is `#[ignore]`d.
+pub(crate) fn checkpoint() -> Result<PathBuf> {
+    test_env::require_path("GLM_CHECKPOINT_DIR")
+}
+
+/// `{base}/../stage{stage}-{split}` with commas as dashes, next to the pack directory that the
+/// environment variable `var` names.
+pub(crate) fn pack_dir_beside(var: &str, split: &str, stage: usize) -> Result<PathBuf> {
+    let base = test_env::require_path(var)?;
+    let parent = base
+        .parent()
+        .with_context(|| format!("{var} has no parent directory"))?;
+    Ok(parent.join(format!("stage{stage}-{}", split.replace(',', "-"))))
+}
+
+/// A session on the test card (`GLM5_TEST_GPU`, device 0 when unset), bound to this thread.
+pub(crate) fn session() -> Result<Session> {
+    let sess = Session::new(test_env::gpu_device()?)?;
+    sess.bind_thread()?;
+    Ok(sess)
+}
 
 /// Runs `bind` (a `resolve` of layers) with the expert prepack of `sess`'s card and waits for it.
 /// The arena it binds is rewritten in place: read CPU references from a second, unbound arena.
@@ -105,12 +141,37 @@ pub(crate) struct Gpu<'a> {
     pub(crate) arena: &'a WeightArena,
 }
 
+/// `len` bytes at `src` on the device, read back on the compute stream.
+pub(crate) fn copy_out(sess: &Session, src: DevicePtr, len: usize) -> Result<Vec<u8>> {
+    let mut out = vec![0u8; len];
+    ops_mem::memcpy_d2h_slice_async(&mut out, src, sess.compute_stream())?;
+    ops_mem::stream_sync(sess.compute_stream())?;
+    Ok(out)
+}
+
+/// The streams `[tokens, 4, hidden]` FP32 at `src`, as bytes.
+pub(crate) fn read_streams(
+    sess: &Session,
+    src: DevicePtr,
+    tokens: usize,
+    hidden: usize,
+) -> Result<Vec<u8>> {
+    copy_out(sess, src, tokens * STREAMS * hidden * 4)
+}
+
+/// The streams `[tokens, 4, hidden]` FP32 at `src`, as values.
+pub(crate) fn read_streams_f32(
+    sess: &Session,
+    src: DevicePtr,
+    tokens: usize,
+    hidden: usize,
+) -> Result<Vec<f32>> {
+    Ok(f32s(&read_streams(sess, src, tokens, hidden)?))
+}
+
 impl Gpu<'_> {
     pub(crate) fn copy_out(&self, src: DevicePtr, len: usize) -> Result<Vec<u8>> {
-        let mut out = vec![0u8; len];
-        ops_mem::memcpy_d2h_slice_async(&mut out, src, self.sess.compute_stream())?;
-        ops_mem::stream_sync(self.sess.compute_stream())?;
-        Ok(out)
+        copy_out(self.sess, src, len)
     }
 
     /// `len` bytes of arena tensor `name`, starting at `offset`.
@@ -297,8 +358,7 @@ fn e8m0_scales_match_the_kernel_at_the_edges() {
 /// The rows the INT8 cache holds for `row` (FP16 values as f32), read back as the attention
 /// reads them: per 64 values one scale `amax / 127` (1 for an all-zero group), codes rounded to
 /// nearest even, dequantised to FP16. The host mirror of `attn_paged_latent_write_int8` and of
-/// `dequant_i8x8_fast`, which multiplies the code by the scale rounded to FP16 while the scale is
-/// within 1e-4 to 32768.
+/// `dequant_i8x8_fast`.
 pub(super) fn int8_group64_roundtrip(row: &[f32]) -> Vec<f32> {
     row.chunks(onecat_plan::GLM_KV_SCALE_GROUP)
         .flat_map(|group| {
@@ -308,19 +368,103 @@ pub(super) fn int8_group64_roundtrip(row: &[f32]) -> Vec<f32> {
             } else {
                 (1.0, 0.0)
             };
-            let fast = (1e-4..=32768.0).contains(&scale);
-            let scale = if fast {
-                f16_to_f32(onecat_weights::f32_to_f16(scale))
-            } else {
-                scale
-            };
             group
                 .iter()
                 .map(move |v| {
                     let code = (v * inv_scale).round_ties_even().clamp(-127.0, 127.0);
-                    f16_to_f32(onecat_weights::f32_to_f16(code * scale))
+                    dequantised(code, scale)
                 })
                 .collect::<Vec<_>>()
         })
         .collect()
+}
+
+    /// Uniform in `0..bound`.
+    pub(crate) fn below(&mut self, bound: usize) -> usize {
+        (self.next() as usize) % bound
+    }
+
+    /// Fisher-Yates shuffle.
+    pub(crate) fn shuffle<T>(&mut self, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            items.swap(i, self.below(i + 1));
+        }
+    }
+/// A value as the device holds it after the FP16 rounding of a block boundary.
+pub(crate) fn f16_round(x: f32) -> f32 {
+    f16_to_f32(f32_to_f16(x))
+}
+
+/// `f16_round` of every value.
+pub(crate) fn f16_rounded(values: Vec<f32>) -> Vec<f32> {
+    values.into_iter().map(f16_round).collect()
+}
+
+pub(crate) fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// `x * rsqrt(mean(x^2) + eps) * weight` in f32.
+pub(crate) fn rms_norm(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
+    let rstd = 1.0 / (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32 + eps).sqrt();
+    x.iter().zip(weight).map(|(v, w)| v * rstd * w).collect()
+}
+
+/// `y = W x` for `W` of `[n, k]` row-major, a row per rayon task.
+pub(crate) fn matvec(w: &[f32], x: &[f32], k: usize) -> Vec<f32> {
+    w.par_chunks(k)
+        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+        .collect()
+}
+
+/// The scale the attention multiplies a code with: `dequant_i8x8_fast` rounds it to FP16 while it
+/// is within 1e-4 to 32768.
+fn kernel_scale(scale: f32) -> f32 {
+    if (1e-4..=32768.0).contains(&scale) {
+        f16_to_f32(onecat_weights::f32_to_f16(scale))
+    } else {
+        scale
+    }
+}
+
+/// One cached value as the attention reads it: the code times the scale, rounded to FP16.
+fn dequantised(code: f32, scale: f32) -> f32 {
+    f16_to_f32(onecat_weights::f32_to_f16(code * kernel_scale(scale)))
+}
+
+
+/// The latent rows of positions `positions` of one sequence as the device cache holds them
+/// (dequantised the way the attention reads them): the device's own rows, not a host rounding of
+/// the reference. `block_table` maps a position's block of `block_size` rows to its cache block.
+pub(super) fn cached_latent_rows(
+    sess: &Session,
+    cache: &Glm5MlaCache,
+    block_table: &[i32],
+    block_size: usize,
+    positions: Range<usize>,
+) -> Result<Vec<Vec<f32>>> {
+    let width = onecat_plan::GLM_KV_SCALE_GROUP;
+    let total_rows = cache.num_blocks as usize * block_size;
+    let latent_width = cache.latent.len() / total_rows;
+    let codes: Vec<i8> = download(sess, DevicePtr::from_buf(&cache.latent), cache.latent.len())?;
+    let scales: Vec<f32> = download(
+        sess,
+        DevicePtr::from_buf(&cache.latent_scales),
+        cache.latent_scales.len() / 4,
+    )?;
+    let groups = latent_width / width;
+    Ok(positions
+        .map(|position| {
+            let row =
+                block_table[position / block_size] as usize * block_size + position % block_size;
+            (0..latent_width)
+                .map(|i| {
+                    dequantised(
+                        f32::from(codes[row * latent_width + i]),
+                        scales[row * groups + i / width],
+                    )
+                })
+                .collect()
+        })
+        .collect())
 }

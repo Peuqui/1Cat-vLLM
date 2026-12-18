@@ -2,8 +2,8 @@
 // 1Cat-vLLM 2.3.0 — GPU test of the DFlash2 unary candidates over GLM-5.3's real MXFP8 LM head:
 // `UnifiedLmHead::topk_rows` against a CPU reference in double precision: up to `FP8_TOPK_MAX_ROWS`
 // rows the exact FP8 Top-K kernel, one row more the logits path (FP16 logits + local Top-K).
-// Needs GLM_CHECKPOINT_DIR and GLM5_TEST_PACK_DIR (packs the last stage, layer 44 + head); without
-// them the test is skipped like the other GLM-5 GPU tests.
+// Needs GLM_CHECKPOINT_DIR and GLM5_TEST_PACK_DIR (packs the last stage, layer 44 + head); the
+// test is `#[ignore]`d for that reason.
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
@@ -11,9 +11,11 @@ use onecat_ops::{DeviceMutPtr, DevicePtr};
 use onecat_plan::{LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig};
 use rayon::prelude::*;
 
-use super::layer_tests::f16_round;
-use super::stage_tests::{checkpoint, load_arena, session};
-use super::test_support::{Gpu, activations, e4m3_to_f32, e8m0_to_f32s, f16_to_f32, f32s, upload};
+use super::stage_tests::load_arena;
+use super::test_support::{
+    Gpu, activations, checkpoint, e4m3_to_f32, e8m0_to_f32s, f16_round, f16_to_f32, f32s, session,
+    upload,
+};
 use super::{Glm5Head, Glm5HeadCapacity, Glm5LayerSpec};
 use crate::blocks::FP8_TOPK_MAX_ROWS;
 
@@ -90,10 +92,9 @@ fn row_as_f64(input: &[u16], hidden: usize, row: usize) -> Vec<f64> {
 }
 
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
 fn fp8_head_topk_matches_the_exact_scores() -> Result<()> {
-    let Some(checkpoint) = checkpoint() else {
-        return Ok(());
-    };
+    let checkpoint = checkpoint()?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
     let spec = Glm5LayerSpec::from_model_config(&cfg);
     let hidden = spec.hc.hidden_size as usize;

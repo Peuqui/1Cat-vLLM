@@ -5,7 +5,7 @@
 // tokens one by one (scalar kernel) are held against the CPU attention over the rows the INT8
 // cache holds, and against each other.
 //
-// Needs `GLM_CHECKPOINT_DIR` and `GLM5_TEST_PACK_DIR` like `mla_tests.rs`; skipped without them.
+// Needs `GLM_CHECKPOINT_DIR` and `GLM5_TEST_PACK_DIR` like `mla_tests.rs`; the test is `#[ignore]`d for that reason.
 
 use anyhow::Result;
 use onecat_ops::OnecatMlaLatentInt8Desc;
@@ -52,10 +52,9 @@ fn copy(t: &Token) -> Token {
 }
 
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and its stage 1 pack (3,1,41, made on demand)"]
 fn int8_latent_attention_on_layer3_data_matches_cpu_and_scalar() -> Result<()> {
-    let Some(env) = LayerEnv::load()? else {
-        return Ok(());
-    };
+    let env = LayerEnv::load()?;
     let layer = Reference::load(&env.gpu(), &env.spec)?;
     let (sess, spec) = (&env.sess, env.spec);
     assert_eq!(spec.softmax_scale(), SOFTMAX_SCALE);

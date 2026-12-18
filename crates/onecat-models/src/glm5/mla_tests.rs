@@ -4,24 +4,22 @@
 //
 // Set `GLM_CHECKPOINT_DIR` (the HF checkpoint, for `config.json`) and `GLM5_TEST_PACK_DIR` (a
 // directory that holds, or receives, the `3,1,41` stage-1 pack with MLA layer 3); `GLM5_TEST_GPU`
-// picks the device (default 0). Skipped when `GLM_CHECKPOINT_DIR` is unset.
+// picks the device (default 0). The tests on the checkpoint are `#[ignore]`d.
 //
 // Two sequences run through three steps (prefill of 20 and 3 tokens, one decode token each, then
 // 3 and 2 tokens again) over a latent cache of shuffled physical blocks, so the cache carries
 // rows across calls. The context stays below `index_topk`, so the indexer selects every visible
 // position and the reference attends to the whole context.
 
-use std::path::PathBuf;
-
 use anyhow::Result;
 use onecat_ops::{DeviceMutPtr, DevicePtr, Session};
-use onecat_plan::{ModelConfig, glm_indexer_owned};
-use onecat_weights::{LoadOptions, WeightArena, f32_to_f16};
+use onecat_plan::{ModelConfig, glm_indexer_owned, test_env};
+use onecat_weights::{LoadOptions, WeightArena};
 use rayon::prelude::*;
 
 use super::test_support::{
-    Fp8Linear, Gpu, activations, ensure_pack, f16_to_f32, f16s, int8_group64_roundtrip, rel_rms,
-    upload,
+    Fp8Linear, Gpu, activations, checkpoint, ensure_pack, f16_rounded, f16_to_f32, f16s,
+    int8_group64_roundtrip, rel_rms, rms_norm, session, upload,
 };
 use super::{
     Glm5Exec, Glm5MlaBatch, Glm5MlaCache, Glm5MlaLayer, Glm5MlaScratch, Glm5MlaSpec, Glm5Workspace,
@@ -37,20 +35,6 @@ const RING: i32 = 16;
 const MAX_CONTEXT: i32 = 64;
 /// Physical blocks of sequence A then B: shuffled and disjoint.
 const BLOCK_TABLE: [i32; 8] = [3, 1, 6, 0, 2, 5, 4, 7];
-
-fn rms_norm(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
-    let mean = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
-    let scale = (mean + eps).sqrt().recip();
-    x.iter().zip(weight).map(|(v, w)| v * scale * w).collect()
-}
-
-/// What the device holds after FP16 rounding.
-fn round_f16(values: Vec<f32>) -> Vec<f32> {
-    values
-        .into_iter()
-        .map(|v| f16_to_f32(f32_to_f16(v)))
-        .collect()
-}
 
 /// Weights of the layer in f32, applied row by row.
 pub(super) struct Reference {
@@ -88,7 +72,7 @@ impl Reference {
 
     /// The cached row of a token: `rms_norm(kv_a_proj(x))`, rounded like the FP16 cache.
     pub(super) fn latent_row(&self, x: &[f32]) -> Vec<f32> {
-        round_f16(rms_norm(
+        f16_rounded(rms_norm(
             &self.kv_a.apply(x),
             &self.kv_a_norm,
             self.spec.rms_eps,
@@ -100,8 +84,8 @@ impl Reference {
     pub(super) fn q_latent(&self, x: &[f32]) -> Vec<f32> {
         let spec = &self.spec;
         let (nope, latent) = (spec.nope as usize, spec.latent as usize);
-        let q_a = round_f16(rms_norm(&self.q_a.apply(x), &self.q_a_norm, spec.rms_eps));
-        let q = round_f16(self.q_b.apply(&q_a));
+        let q_a = f16_rounded(rms_norm(&self.q_a.apply(x), &self.q_a_norm, spec.rms_eps));
+        let q = f16_rounded(self.q_b.apply(&q_a));
         (0..spec.num_heads as usize)
             .into_par_iter()
             .flat_map_iter(|h| {
@@ -112,7 +96,7 @@ impl Reference {
                         *d += qn * w;
                     }
                 }
-                round_f16(q_latent)
+                f16_rounded(q_latent)
             })
             .collect()
     }
@@ -146,7 +130,7 @@ impl Reference {
                         *d += w / norm * r;
                     }
                 }
-                let o_latent = round_f16(o_latent);
+                let o_latent = f16_rounded(o_latent);
                 let uv = &self.uv[h * latent * v..][..latent * v];
                 let mut out = vec![0f32; v];
                 for (l, &ol) in o_latent.iter().enumerate() {
@@ -154,7 +138,7 @@ impl Reference {
                         *d += ol * w;
                     }
                 }
-                round_f16(out)
+                f16_rounded(out)
             })
             .collect();
         self.o_proj.apply(&heads_out.concat())
@@ -169,14 +153,10 @@ pub(super) struct LayerEnv {
 }
 
 impl LayerEnv {
-    /// `None` when `GLM_CHECKPOINT_DIR` is unset (the test is skipped).
-    pub(super) fn load() -> Result<Option<Self>> {
-        let Some(checkpoint) = std::env::var_os("GLM_CHECKPOINT_DIR").map(PathBuf::from) else {
-            return Ok(None);
-        };
-        let pack_dir = PathBuf::from(
-            std::env::var_os("GLM5_TEST_PACK_DIR").expect("GLM5_TEST_PACK_DIR must be set"),
-        );
+    /// Needs `GLM_CHECKPOINT_DIR` and `GLM5_TEST_PACK_DIR`: the tests that call it are `#[ignore]`d.
+    pub(super) fn load() -> Result<Self> {
+        let checkpoint = checkpoint()?;
+        let pack_dir = test_env::require_path("GLM5_TEST_PACK_DIR")?;
         ensure_pack(&checkpoint, &pack_dir, SPLIT, 1)?;
         let cfg = ModelConfig::from_model_dir(&checkpoint)?;
         let spec = Glm5MlaSpec::from_model_config(&cfg);
@@ -191,16 +171,13 @@ impl LayerEnv {
             ),
             (4096, 64, 1536, 512, 256, 256)
         );
-        let device =
-            std::env::var("GLM5_TEST_GPU").map_or(0, |v| v.parse().expect("GLM5_TEST_GPU"));
-        let sess = Session::new(device)?;
-        sess.bind_thread()?;
+        let sess = session()?;
         let load = LoadOptions {
             strict_plan: false,
             ..LoadOptions::default()
         };
         let arena = WeightArena::load_rank(&sess, None, &pack_dir, 0, 1, &load)?;
-        Ok(Some(Self { spec, sess, arena }))
+        Ok(Self { spec, sess, arena })
     }
 
     pub(super) fn gpu(&self) -> Gpu<'_> {
@@ -212,10 +189,9 @@ impl LayerEnv {
 }
 
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and its stage 1 pack (3,1,41, made on demand)"]
 fn mla_layer_matches_the_cpu_reference() -> Result<()> {
-    let Some(env) = LayerEnv::load()? else {
-        return Ok(());
-    };
+    let env = LayerEnv::load()?;
     let LayerEnv { spec, sess, arena } = env;
     let stream = sess.compute_stream();
     let gpu = Gpu {

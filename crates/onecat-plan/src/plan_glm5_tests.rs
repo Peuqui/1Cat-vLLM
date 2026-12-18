@@ -5,6 +5,7 @@ use serde_json::json;
 
 use super::*;
 use crate::model_config::LayerKind;
+use crate::test_env;
 
 fn glm5_next_cfg() -> ModelConfig {
     let full_attn: Vec<usize> = (3..45).step_by(4).collect();
@@ -58,11 +59,10 @@ fn glm5_next_family_and_layer_pattern() {
 
 /// The real checkpoint config (`GLM_CHECKPOINT_DIR`) parses to the same family and layer pattern.
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR: the GLM-5.3-Flash NVFP4 checkpoint (its config.json)"]
 fn glm5_next_real_config() {
-    let Some(dir) = std::env::var_os("GLM_CHECKPOINT_DIR") else {
-        return;
-    };
-    let cfg = ModelConfig::from_model_dir(std::path::Path::new(&dir)).unwrap();
+    let dir = test_env::require_path("GLM_CHECKPOINT_DIR").unwrap();
+    let cfg = ModelConfig::from_model_dir(&dir).unwrap();
     assert_eq!(cfg.family, ModelFamily::Glm5Next);
     assert_eq!(cfg.num_hidden_layers, 45);
     assert_eq!(cfg.num_kda_layers(), 34);

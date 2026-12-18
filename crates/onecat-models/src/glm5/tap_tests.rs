@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // GPU tests of the drafter taps of a GLM-5.3-Flash stage with real weights. Environment as in
-// `stage_tests.rs`; skipped when `GLM_CHECKPOINT_DIR` is unset.
+// `stage_tests.rs`; the tests are `#[ignore]`d: they need the checkpoint.
 //
 // * the taps a first stage of four layers takes after layers 1 and 3 against the mean of the four
 //   streams on the host, read between the layers (layer 1) and after the stage (layer 3), through
@@ -15,11 +15,12 @@ use std::ops::Range;
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
-use onecat_plan::ModelConfig;
+use onecat_plan::{ModelConfig, test_env};
 use onecat_weights::gguf_dequant::f32_to_f16;
 
-use super::runner_tests::{config, f32_values, read_streams, single_sequence_step};
-use super::stage_tests::{StepBuffers, capacity, checkpoint, load_arena, session, token_ids};
+use super::runner_tests::{config, single_sequence_step};
+use super::stage_tests::{StepBuffers, capacity, load_arena, token_ids};
+use super::test_support::{checkpoint, f32s, read_streams, session};
 use super::{Glm5LayerSpec, Glm5Runner, Glm5RunnerConfig, Glm5Stage, Glm5StageScratch};
 use crate::blocks::{AuxTapPlan, AuxTaps, HybridGdnPool};
 use crate::{ModelRunner, PipelineStage};
@@ -58,10 +59,9 @@ fn read_slot(
 }
 
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
 fn stage_taps_equal_the_mean_of_the_streams_after_their_layers() -> Result<()> {
-    let Some(checkpoint) = checkpoint() else {
-        return Ok(());
-    };
+    let checkpoint = checkpoint()?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
     let spec = Glm5LayerSpec::from_model_config(&cfg);
     let hidden = spec.hc.hidden_size as usize;
@@ -96,13 +96,13 @@ fn stage_taps_equal_the_mean_of_the_streams_after_their_layers() -> Result<()> {
             // Before layer 2: the streams after layer 1.
             if index == 2 {
                 let streams = read_streams(&sess, scratch.streams().ptr(), tokens, hidden)?;
-                after_layer_1 = f32_values(&streams);
+                after_layer_1 = f32s(&streams);
             }
             Ok(())
         },
     )?;
     ops_mem::stream_sync(stream)?;
-    let after_layer_3 = f32_values(&read_streams(
+    let after_layer_3 = f32s(&read_streams(
         &sess,
         scratch.streams().ptr(),
         tokens,
@@ -123,10 +123,9 @@ fn stage_taps_equal_the_mean_of_the_streams_after_their_layers() -> Result<()> {
 }
 
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
 fn runner_declares_the_taps_as_aux_egress_and_takes_them() -> Result<()> {
-    let Some(checkpoint) = checkpoint() else {
-        return Ok(());
-    };
+    let checkpoint = checkpoint()?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
     let spec = Glm5LayerSpec::from_model_config(&cfg);
     let hidden = spec.hc.hidden_size as usize;
@@ -155,7 +154,7 @@ fn runner_declares_the_taps_as_aux_egress_and_takes_them() -> Result<()> {
     runner.forward_prepared(&sess, None, step.forward_dims(), None, stream)?;
     ops_mem::stream_sync(stream)?;
     let (egress, _) = runner.handover_egress();
-    let streams = f32_values(&read_streams(&sess, egress, tokens, hidden)?);
+    let streams = f32s(&read_streams(&sess, egress, tokens, hidden)?);
     let taps = runner.aux_taps().expect("the runner holds taps");
     // Tap 1 is taken after layer 3, the stage's last: the streams it hands on.
     assert_eq!(
@@ -172,10 +171,10 @@ fn runner_declares_the_taps_as_aux_egress_and_takes_them() -> Result<()> {
 }
 
 #[test]
-#[ignore = "needs a V1 boot of the checkpoint to write GLM_V1_TAP_DUMP (P0 reference); format in the header"]
+#[ignore = "needs GLM_V1_TAP_DUMP, GLM_V1_TAP_PROMPT: a V1 boot of the checkpoint writes them (P0 reference); format in the header"]
 fn taps_match_the_v1_dump() -> Result<()> {
-    let dump = std::env::var("GLM_V1_TAP_DUMP")?;
-    let prompt = std::env::var("GLM_V1_TAP_PROMPT")?;
+    let dump = test_env::require_path("GLM_V1_TAP_DUMP")?;
+    let prompt = test_env::require_path("GLM_V1_TAP_PROMPT")?;
     let expected = std::fs::read(dump)?;
     let ids: Vec<i32> = std::fs::read_to_string(prompt)?
         .lines()

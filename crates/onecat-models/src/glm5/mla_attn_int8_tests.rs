@@ -2,7 +2,7 @@
 // GPU tests of the INT8 latent MLA attention entry (`onecat_attn_mla_latent_int8`) over a latent
 // cache written by `onecat_attn_paged_latent_write_int8` (512 INT8 per row, one FP32 scale per 64).
 //
-// Runs only when `GLM5_TEST_GPU` names a device. Shapes follow `mla_attn_tests.rs` (GLM-5.3-Flash:
+// Runs on the device `GLM5_TEST_GPU` names (device 0 when unset); no external data. Shapes follow `mla_attn_tests.rs` (GLM-5.3-Flash:
 // latent 512, 64 and 12 heads, top-k width 2051 with -1 and future entries, shuffled physical
 // blocks). The source rows are Gaussian with every fourth 64-group holding one outlier (x20), the
 // case where a per-group format loses most. Three questions are answered per case:
@@ -19,9 +19,10 @@ use onecat_ops::{
 use onecat_weights::f32_to_f16;
 
 use super::mla_attn_tests::{
-    BLOCK_SIZE, LATENT, SOFTMAX_SCALE, Shape, Token, reference, test_session, topk_list,
+    BLOCK_SIZE, LATENT, SOFTMAX_SCALE, Shape, Token, build_paged_fp16, cache_row, reference,
+    topk_list,
 };
-use super::test_support::{Lcg, download, f16_to_f32, halves, rel_rms, upload};
+use super::test_support::{Lcg, download, f16_to_f32, halves, rel_rms, session, upload};
 
 const GROUP: usize = 64;
 const GROUPS: usize = LATENT / GROUP;
@@ -100,35 +101,21 @@ pub(super) fn build_caches_from_rows(
     shape: &Shape,
     source: &[Vec<u16>],
 ) -> Result<Caches> {
-    let seqs = shape.seq_len.len();
-    let (blocks, max_blocks) = (seqs * shape.max_blocks, shape.max_blocks);
-    // Physical block of logical block `b` of sequence `s`: reversed inside the sequence's range.
-    let physical = |s: usize, b: usize| (s * max_blocks + (max_blocks - 1 - b)) as i32;
-    let table: Vec<i32> = (0..seqs)
-        .flat_map(|s| (0..max_blocks).map(move |b| physical(s, b)))
-        .collect();
-    let slot = |s: usize, pos: usize| {
-        physical(s, pos / BLOCK_SIZE) as usize * BLOCK_SIZE + pos % BLOCK_SIZE
-    };
-
-    let mut fp16 = vec![0u16; blocks * BLOCK_SIZE * LATENT];
+    let blocks = shape.seq_len.len() * shape.max_blocks;
+    let paged = build_paged_fp16(sess, shape, source)?;
+    let slot = |s: usize, pos: usize| cache_row(shape, s, pos);
     let (mut src, mut token_to_seq, mut positions) = (Vec::new(), Vec::new(), Vec::new());
-    let mut exact = Vec::new();
     for (s, (&len, rows)) in shape.seq_len.iter().zip(source).enumerate() {
         for pos in 0..len {
-            fp16[slot(s, pos) * LATENT..][..LATENT]
-                .copy_from_slice(&rows[pos * LATENT..][..LATENT]);
             token_to_seq.push(s as i32);
             positions.push(pos as i32);
         }
-        exact.push(halves(rows));
         src.extend_from_slice(rows);
     }
 
     let total_tokens = positions.len() as i32;
     let int8 = sess.alloc_buffer(blocks * BLOCK_SIZE * LATENT)?;
     let scales = sess.alloc_buffer(blocks * BLOCK_SIZE * GROUPS * 4)?;
-    let block_table = upload(sess, &table)?;
     let (src_dev, token_to_seq, positions) = (
         upload(sess, &src)?,
         upload(sess, &token_to_seq)?,
@@ -139,11 +126,11 @@ pub(super) fn build_caches_from_rows(
             src_fp16: DevicePtr::from_buf(&src_dev).as_ptr(),
             kv_cache_i8: DeviceMutPtr::from_buf(&int8).as_mut_ptr(),
             kv_scales_fp32: DeviceMutPtr::from_buf(&scales).as_mut_ptr().cast(),
-            block_table: DevicePtr::from_buf(&block_table).as_ptr().cast(),
+            block_table: DevicePtr::from_buf(&paged.block_table).as_ptr().cast(),
             token_to_seq: DevicePtr::from_buf(&token_to_seq).as_ptr().cast(),
             positions: DevicePtr::from_buf(&positions).as_ptr().cast(),
             num_tokens: total_tokens,
-            max_blocks_per_seq: max_blocks as i32,
+            max_blocks_per_seq: shape.max_blocks as i32,
             block_size: BLOCK_SIZE as i32,
             ..OnecatPagedLatentInt8WriteDesc::default()
         },
@@ -170,12 +157,13 @@ pub(super) fn build_caches_from_rows(
                 .collect()
         })
         .collect();
+    let exact = paged.rows;
     let e4m3_rows = exact.iter().map(|rows| e4m3_roundtrip(rows)).collect();
     Ok(Caches {
-        fp16: upload(sess, &fp16)?,
+        fp16: paged.device,
         int8,
         scales,
-        block_table,
+        block_table: paged.block_table,
         exact,
         int8_rows,
         e4m3_rows,
@@ -349,9 +337,7 @@ fn check_shape(sess: &Session, shape: &Shape, label: &str) -> Result<()> {
 
 #[test]
 fn int8_latent_attention_matches_the_cpu_reference() -> Result<()> {
-    let Some(sess) = test_session()? else {
-        return Ok(());
-    };
+    let sess = session()?;
     let shape = Shape {
         seq_len: vec![57, 33],
         max_blocks: 4,
@@ -363,9 +349,7 @@ fn int8_latent_attention_matches_the_cpu_reference() -> Result<()> {
 /// The top-k width the indexer produces (`index_topk` plus the tail of a pool).
 #[test]
 fn int8_latent_attention_matches_the_cpu_reference_with_a_full_width_top_k() -> Result<()> {
-    let Some(sess) = test_session()? else {
-        return Ok(());
-    };
+    let sess = session()?;
     let shape = Shape {
         seq_len: vec![2615, 2301],
         max_blocks: 164,
@@ -396,9 +380,7 @@ fn time_us(sess: &Session, mut run: impl FnMut() -> Result<()>) -> Result<f32> {
 #[test]
 #[ignore = "timing measurement, run on request"]
 fn int8_latent_attention_timing_against_fp16() -> Result<()> {
-    let Some(sess) = test_session()? else {
-        return Ok(());
-    };
+    let sess = session()?;
     let shape = Shape {
         seq_len: vec![2615, 2301],
         max_blocks: 164,

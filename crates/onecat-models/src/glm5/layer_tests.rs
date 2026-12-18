@@ -3,21 +3,19 @@
 // MLP → expand) against an independent CPU reference. Layer 0 of the `1,1,43` stage-0 pack.
 //
 // Set `GLM_CHECKPOINT_DIR` and `GLM5_TEST_KDA_PACK_DIR` like the KDA test; `GLM5_TEST_GPU` picks
-// the device (default 0). Skipped when `GLM_CHECKPOINT_DIR` is unset. One sequence runs through
+// the device (default 0). The tests are `#[ignore]`d: they need the checkpoint. One sequence runs through
 // three steps (7 tokens, 1 token, 2 tokens) so the KDA state is carried across calls.
-
-use std::path::PathBuf;
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DeviceMutPtr, DevicePtr, Session};
-use onecat_plan::{GlmStageLayers, ModelConfig, glm_indexer_owned};
+use onecat_ops::{DeviceMutPtr, DevicePtr};
+use onecat_plan::{GlmStageLayers, ModelConfig, glm_indexer_owned, test_env};
 use onecat_weights::{LoadOptions, WeightArena};
 
 use super::kda_tests::{Reference as KdaReference, SequenceState};
 use super::test_support::{
-    Fp8Linear, Gpu, activations, bind_prepacked, ensure_pack, f16_to_f32, f16s, f32s, kda_state,
-    mid_activation, upload,
+    Fp8Linear, Gpu, activations, bind_prepacked, checkpoint, ensure_pack, f16_round, f16_to_f32,
+    f16s, f32s, kda_state, mid_activation, rms_norm, session, sigmoid, upload,
 };
 use super::{
     Glm5Batch, Glm5HcScratch, Glm5HyperConn, Glm5Layer, Glm5LayerScratch, Glm5LayerSpec,
@@ -29,15 +27,6 @@ const SPLIT: &str = "1,1,43";
 pub(super) const STREAMS: usize = 4;
 const STEPS: [usize; 3] = [7, 1, 2];
 const SLOT: i32 = 1;
-
-fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
-}
-
-fn rms_norm(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
-    let rstd = 1.0 / (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32 + eps).sqrt();
-    x.iter().zip(weight).map(|(v, w)| v * rstd * w).collect()
-}
 
 /// `hc_{attn,ffn}` of one block in f32.
 pub(super) struct HyperConn {
@@ -150,47 +139,18 @@ struct DenseMlp {
     down: Fp8Linear,
 }
 
-pub(super) fn f16_round(x: f32) -> f32 {
-    // Block boundaries are FP16 on the device; mirror that so the reference sees the same inputs.
-    f16_to_f32(f32_to_f16(x))
-}
-
-fn f32_to_f16(x: f32) -> u16 {
-    let bits = x.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-    let man = bits & 0x007f_ffff;
-    if exp >= 31 {
-        return sign | 0x7c00;
-    }
-    if exp <= 0 {
-        if exp < -10 {
-            return sign;
-        }
-        let m = (man | 0x0080_0000) >> (1 - exp);
-        return sign | ((m + 0x1000) >> 13) as u16;
-    }
-    let rounded = ((exp as u32) << 10) + ((man + 0x1000) >> 13);
-    sign | rounded as u16
-}
-
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_KDA_PACK_DIR: the GLM-5.3-Flash checkpoint and its stage 0 pack (1,1,43, made on demand)"]
 fn kda_layer_with_mhc_and_dense_mlp_matches_the_cpu_reference() -> Result<()> {
-    let Some(checkpoint) = std::env::var_os("GLM_CHECKPOINT_DIR").map(PathBuf::from) else {
-        return Ok(());
-    };
-    let pack_dir = PathBuf::from(
-        std::env::var_os("GLM5_TEST_KDA_PACK_DIR").expect("GLM5_TEST_KDA_PACK_DIR must be set"),
-    );
+    let checkpoint = checkpoint()?;
+    let pack_dir = test_env::require_path("GLM5_TEST_KDA_PACK_DIR")?;
     ensure_pack(&checkpoint, &pack_dir, SPLIT, 0)?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
     let spec = Glm5LayerSpec::from_model_config(&cfg);
     let hidden = spec.hc.hidden_size as usize;
     assert_eq!((spec.hc.hc_eps, spec.hc.sinkhorn_iters), (1e-6, 20));
 
-    let device = std::env::var("GLM5_TEST_GPU").map_or(0, |v| v.parse().expect("GLM5_TEST_GPU"));
-    let sess = Session::new(device)?;
-    sess.bind_thread()?;
+    let sess = session()?;
     let stream = sess.compute_stream();
     let load = LoadOptions {
         strict_plan: false,
@@ -337,22 +297,17 @@ fn kda_layer_with_mhc_and_dense_mlp_matches_the_cpu_reference() -> Result<()> {
 /// mHC alone with four different streams (the layer test starts from four equal ones, which hides
 /// a wrong `comb` orientation): collapse and expand against the reference.
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_KDA_PACK_DIR: the GLM-5.3-Flash checkpoint and its stage 0 pack (1,1,43, made on demand)"]
 fn mhc_collapse_and_expand_match_the_cpu_reference() -> Result<()> {
-    let Some(checkpoint) = std::env::var_os("GLM_CHECKPOINT_DIR").map(PathBuf::from) else {
-        return Ok(());
-    };
-    let pack_dir = PathBuf::from(
-        std::env::var_os("GLM5_TEST_KDA_PACK_DIR").expect("GLM5_TEST_KDA_PACK_DIR must be set"),
-    );
+    let checkpoint = checkpoint()?;
+    let pack_dir = test_env::require_path("GLM5_TEST_KDA_PACK_DIR")?;
     ensure_pack(&checkpoint, &pack_dir, SPLIT, 0)?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
     let spec = Glm5LayerSpec::from_model_config(&cfg);
     let hidden = spec.hc.hidden_size as usize;
     let tokens = 5usize;
 
-    let device = std::env::var("GLM5_TEST_GPU").map_or(0, |v| v.parse().expect("GLM5_TEST_GPU"));
-    let sess = Session::new(device)?;
-    sess.bind_thread()?;
+    let sess = session()?;
     let stream = sess.compute_stream();
     let load = LoadOptions {
         strict_plan: false,

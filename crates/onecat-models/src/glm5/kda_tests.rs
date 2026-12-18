@@ -3,25 +3,24 @@
 //
 // Set `GLM_CHECKPOINT_DIR` (the HF checkpoint, for `config.json`) and `GLM5_TEST_KDA_PACK_DIR` (a
 // directory that holds, or receives, the `1,1,43` stage-0 pack with KDA layer 0); `GLM5_TEST_GPU`
-// picks the device (default 0). Skipped when `GLM_CHECKPOINT_DIR` is unset.
+// picks the device (default 0). The tests against the checkpoint are `#[ignore]`d.
 //
 // Two sequences run through several steps, so the convolution history and the delta-rule state are
 // carried across calls, and the slots are not the first ones. `kda_layer_matches_the_cpu_reference`
 // stays below 64 tokens per sequence (the recurrent kernel); `kda_layer_chunked_prefill_matches_the_cpu_reference`
 // mixes steps of both kernels, and pins which kernel each step takes.
 
-use std::path::PathBuf;
-
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DeviceMutPtr, DevicePtr, Session};
-use onecat_plan::ModelConfig;
+use onecat_ops::{DeviceMutPtr, DevicePtr};
+use onecat_plan::{ModelConfig, test_env};
 use onecat_weights::{LoadOptions, WeightArena};
 use rayon::prelude::*;
 
 use super::kda::KdaRecurrence;
 use super::test_support::{
-    Fp8Linear, Gpu, activations, ensure_pack, f16_to_f32, f16s, f32s, kda_state, silu, upload,
+    Fp8Linear, Gpu, activations, checkpoint, ensure_pack, f16_to_f32, f16s, f32s, kda_state,
+    session, sigmoid, silu, upload,
 };
 use super::{Glm5Exec, Glm5KdaBatch, Glm5KdaLayer, Glm5KdaScratch, Glm5KdaSpec, Glm5Workspace};
 
@@ -29,10 +28,6 @@ const LAYER: usize = 0;
 const SPLIT: &str = "1,1,43";
 /// Width of one low-rank gate branch.
 const RANK: usize = 128;
-
-fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
-}
 
 /// Row-major FP16 matrix `[rows, cols]` as f32.
 struct Dense {
@@ -189,6 +184,7 @@ impl Reference {
 type Step = ([usize; 2], KdaRecurrence);
 
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_KDA_PACK_DIR: the GLM-5.3-Flash checkpoint and its stage 0 pack (1,1,43, made on demand)"]
 fn kda_layer_matches_the_cpu_reference() -> Result<()> {
     use KdaRecurrence::Recurrent;
     check_against_reference(&[
@@ -202,6 +198,7 @@ fn kda_layer_matches_the_cpu_reference() -> Result<()> {
 /// each, 65 and 3 tokens (68 < 2 * 64: recurrent), then 70 and 64 tokens (the chunk kernel resumes
 /// from the state the other kernel left).
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_KDA_PACK_DIR: the GLM-5.3-Flash checkpoint and its stage 0 pack (1,1,43, made on demand)"]
 fn kda_layer_chunked_prefill_matches_the_cpu_reference() -> Result<()> {
     use KdaRecurrence::{Chunked, Recurrent};
     check_against_reference(&[
@@ -248,12 +245,8 @@ fn kda_recurrence_follows_the_tokens_per_sequence() {
 }
 
 fn check_against_reference(steps: &[Step]) -> Result<()> {
-    let Some(checkpoint) = std::env::var_os("GLM_CHECKPOINT_DIR").map(PathBuf::from) else {
-        return Ok(());
-    };
-    let pack_dir = PathBuf::from(
-        std::env::var_os("GLM5_TEST_KDA_PACK_DIR").expect("GLM5_TEST_KDA_PACK_DIR must be set"),
-    );
+    let checkpoint = checkpoint()?;
+    let pack_dir = test_env::require_path("GLM5_TEST_KDA_PACK_DIR")?;
     ensure_pack(&checkpoint, &pack_dir, SPLIT, 0)?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
     let spec = Glm5KdaSpec::from_model_config(&cfg);
@@ -268,9 +261,7 @@ fn check_against_reference(steps: &[Step]) -> Result<()> {
     );
     assert_eq!(spec.gate_lower_bound, -5.0);
 
-    let device = std::env::var("GLM5_TEST_GPU").map_or(0, |v| v.parse().expect("GLM5_TEST_GPU"));
-    let sess = Session::new(device)?;
-    sess.bind_thread()?;
+    let sess = session()?;
     let stream = sess.compute_stream();
     let load = LoadOptions {
         strict_plan: false,

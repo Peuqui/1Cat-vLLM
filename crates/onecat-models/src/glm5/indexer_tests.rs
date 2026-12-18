@@ -3,8 +3,8 @@
 // reference.
 //
 // Set `GLM_CHECKPOINT_DIR` (for `config.json`) and `GLM5_TEST_PACK_DIR` (a directory that holds, or
-// receives, the `3,1,41` stage-1 pack); `GLM5_TEST_GPU` picks the device (default 0). Skipped when
-// `GLM_CHECKPOINT_DIR` is unset.
+// receives, the `3,1,41` stage-1 pack); `GLM5_TEST_GPU` picks the device (default 0). The test is
+// `#[ignore]`d: it needs the checkpoint.
 //
 // Two sequences run through four steps over a pooled-key cache of shuffled physical blocks.
 // Sequence A grows beyond `index_topk` tokens, so the selection has to drop pools; sequence B stays
@@ -12,17 +12,16 @@
 // tail ring. A token's row must list the tokens of its best pools (up to ties between nearly equal
 // scores) followed by the tokens after its last complete pool.
 
-use std::path::PathBuf;
-
 use anyhow::Result;
-use onecat_ops::{DevicePtr, Session};
-use onecat_plan::{ModelConfig, glm_indexer_owned};
-use onecat_weights::{LoadOptions, WeightArena, f32_to_f16};
+use onecat_ops::DevicePtr;
+use onecat_plan::{ModelConfig, glm_indexer_owned, test_env};
+use onecat_weights::{LoadOptions, WeightArena};
 use rayon::prelude::*;
 
 use super::indexer_kernel_tests::{DIM, History, POOL, hadamard, pooled_reference};
 use super::test_support::{
-    Gpu, activations, ensure_pack, f16_to_f32, f16s, int8_group64_roundtrip, upload,
+    Gpu, Lcg, activations, checkpoint, ensure_pack, f16_round, f16_to_f32, f16s,
+    int8_group64_roundtrip, matvec, session, upload,
 };
 use super::{
     Glm5Exec, Glm5IndexerBatch, Glm5IndexerCache, Glm5IndexerLayer, Glm5IndexerScratch,
@@ -39,17 +38,6 @@ const MAX_CONTEXT: i32 = 3000;
 const STEPS: [[usize; 2]; 4] = [[1499, 300], [1101, 400], [1, 1], [3, 2]];
 /// Every n-th token of a step is checked, plus its last token.
 const CHECK_STRIDE: usize = 97;
-
-fn round_f16(v: f32) -> f32 {
-    f16_to_f32(f32_to_f16(v))
-}
-
-/// `y = W x` for `W` of `[n, k]` row-major.
-fn matvec(w: &[f32], x: &[f32], k: usize) -> Vec<f32> {
-    w.par_chunks(k)
-        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
-        .collect()
-}
 
 /// The layer's indexer tensors in f32 (the FP16 values the device holds).
 struct Reference {
@@ -87,7 +75,7 @@ impl Reference {
         let hidden = self.spec.hidden_size as usize;
         let k: Vec<f32> = matvec(&self.wk, x, hidden)
             .into_iter()
-            .map(round_f16)
+            .map(f16_round)
             .collect();
         let mean = k.iter().sum::<f32>() / DIM as f32;
         let var = k.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / DIM as f32;
@@ -95,11 +83,11 @@ impl Reference {
         let normed = k
             .iter()
             .zip(self.k_norm_weight.iter().zip(&self.k_norm_bias))
-            .map(|(v, (g, b))| round_f16((v - mean) * inv * g + b))
+            .map(|(v, (g, b))| f16_round((v - mean) * inv * g + b))
             .collect();
         let gate = matvec(&self.compress_gate, x, hidden)
             .into_iter()
-            .map(round_f16)
+            .map(f16_round)
             .collect();
         (normed, gate)
     }
@@ -111,10 +99,10 @@ impl Reference {
         let rotated = q
             .chunks(DIM)
             .flat_map(|head| {
-                let head: Vec<f64> = head.iter().map(|&v| f64::from(round_f16(v))).collect();
+                let head: Vec<f64> = head.iter().map(|&v| f64::from(f16_round(v))).collect();
                 hadamard(&head)
                     .into_iter()
-                    .map(|v| round_f16((v / (DIM as f64).sqrt()) as f32))
+                    .map(|v| f16_round((v / (DIM as f64).sqrt()) as f32))
             })
             .collect();
         let scale = ((DIM * heads) as f32).powf(-0.5);
@@ -203,13 +191,10 @@ fn check_row(row: &[i32], pos: usize, scores: &[f32], topk_pools: usize, what: &
 }
 
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and its stage 1 pack (3,1,41, made on demand)"]
 fn indexer_matches_the_cpu_reference() -> Result<()> {
-    let Some(checkpoint) = std::env::var_os("GLM_CHECKPOINT_DIR").map(PathBuf::from) else {
-        return Ok(());
-    };
-    let pack_dir = PathBuf::from(
-        std::env::var_os("GLM5_TEST_PACK_DIR").expect("GLM5_TEST_PACK_DIR must be set"),
-    );
+    let checkpoint = checkpoint()?;
+    let pack_dir = test_env::require_path("GLM5_TEST_PACK_DIR")?;
     ensure_pack(&checkpoint, &pack_dir, SPLIT, 1)?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
     let spec = Glm5IndexerSpec::from_model_config(&cfg);
@@ -225,9 +210,7 @@ fn indexer_matches_the_cpu_reference() -> Result<()> {
         (4096, 1536, 32, 128, 2048, 4)
     );
 
-    let device = std::env::var("GLM5_TEST_GPU").map_or(0, |v| v.parse().expect("GLM5_TEST_GPU"));
-    let sess = Session::new(device)?;
-    sess.bind_thread()?;
+    let sess = session()?;
     let stream = sess.compute_stream();
     let load = LoadOptions {
         strict_plan: false,
@@ -255,13 +238,7 @@ fn indexer_matches_the_cpu_reference() -> Result<()> {
 
     // Shuffled physical blocks: sequence A takes the first half of the table, B the second.
     let mut table: Vec<i32> = (0..blocks).collect();
-    let mut state = 0x9e37_79b9_7f4a_7c15u64;
-    for i in (1..table.len()).rev() {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        table.swap(i, ((state >> 33) as usize) % (i + 1));
-    }
+    Lcg(0x9e37_79b9_7f4a_7c15).shuffle(&mut table);
     let block_table = upload(&sess, &table)?;
     // The ring slots are not the sequence numbers.
     let state_slots = upload(&sess, &[1i32, 0])?;
@@ -353,7 +330,7 @@ fn indexer_matches_the_cpu_reference() -> Result<()> {
                         int8_group64_roundtrip(
                             &pooled_reference(&histories[seq], &reference.ape, p * POOL + POOL - 1)
                                 .into_iter()
-                                .map(round_f16)
+                                .map(f16_round)
                                 .collect::<Vec<_>>(),
                         )
                     })
