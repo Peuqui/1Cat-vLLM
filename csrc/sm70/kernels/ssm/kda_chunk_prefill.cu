@@ -882,11 +882,18 @@ OnecatStatus onecat_kda_chunk_prefill_forward(const OnecatKdaChunkDesc* desc,
         "onecat_kda_chunk_prefill_forward: qkv and workspace must be 16-byte aligned (V is read as 16-byte vectors)");
     return ONECAT_ERR_INVALID_ARG;
   }
+  // The prep kernel reads dt_bias as float4 and g_raw as 4 halves (uint2).
+  if (reinterpret_cast<uintptr_t>(desc->dt_bias) % 16 != 0 || reinterpret_cast<uintptr_t>(desc->g_raw) % 8 != 0) {
+    onecat::detail::set_last_error(
+        "onecat_kda_chunk_prefill_forward: dt_bias must be 16-byte and g_raw 8-byte aligned (read as float4 and "
+        "4-half vectors)");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+        "onecat_kda_chunk_prefill_forward: workspace_bytes below "
+        "onecat_kda_chunk_workspace_bytes()");
   const WorkspaceLayout layout = workspace_layout(desc->num_tokens, desc->num_seqs, desc->num_heads);
   if (desc->workspace_bytes < layout.total) {
     onecat::detail::set_last_error(
-        "onecat_kda_chunk_prefill_forward: workspace_bytes below "
-        "onecat_kda_chunk_workspace_bytes()");
     return ONECAT_ERR_INVALID_ARG;
   }
   onecat::detail::ScopedDevice dev_guard(

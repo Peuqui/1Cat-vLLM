@@ -13,7 +13,7 @@
 // 3. Its other outputs (A_bar, P, K~, Q~, Kg in FP16; the gate cumsum, the normalised q and k and the FP32
 //    matrices A and Aqk stay in shared memory) against the FP64 intermediates of kda_chunk_ref.h for M1..M4
 //    and the gate extremes of M6, computed from an FP64 model of the raw inputs.
-// 4. Launcher contract: a gate floor below -5.4 and a short workspace are rejected.
+// 4. Launcher contract: a gate floor below -5.4, a short workspace and misaligned dt_bias / g_raw are rejected.
 // 5. Chunk forward end to end: output and final state of every used slot against the recurrent CPU FP64
 //    model AND against the GPU recurrent kernel (the oracle), for M1..M6 (M3 with a skipped slot, M4
 //    continuation with state, M5 random state, M6 gate extremes). Slots no sequence uses stay bit-identical,
@@ -1042,6 +1042,15 @@ void test_launcher_contract(OnecatStream st) {
   OnecatKdaChunkDesc small = call.d;
   small.workspace_bytes = call.ws.n - 1;
   CHECK(onecat_kda_chunk_prefill_forward(&small, st) == ONECAT_ERR_INVALID_ARG, "short workspace accepted");
+  // dt_bias is read as float4 and g_raw as 4 halves: a misaligned pointer would fault in the kernel.
+  OnecatKdaChunkDesc bias_shifted = call.d;
+  bias_shifted.dt_bias = static_cast<const float*>(call.d.dt_bias) + 1;
+  CHECK(onecat_kda_chunk_prefill_forward(&bias_shifted, st) == ONECAT_ERR_INVALID_ARG,
+        "dt_bias + 1 float accepted");
+  OnecatKdaChunkDesc gate_shifted = call.d;
+  gate_shifted.g_raw = static_cast<const __half*>(call.d.g_raw) + 1;
+  CHECK(onecat_kda_chunk_prefill_forward(&gate_shifted, st) == ONECAT_ERR_INVALID_ARG,
+        "g_raw + 1 half accepted");
   CHECK(onecat_kda_chunk_workspace_bytes(0, 1, kHeads) == 0 && onecat_kda_chunk_workspace_bytes(10, 0, kHeads) == 0 &&
             onecat_kda_chunk_workspace_bytes(10, 1, 0) == 0,
         "workspace_bytes of an empty call is not 0");
