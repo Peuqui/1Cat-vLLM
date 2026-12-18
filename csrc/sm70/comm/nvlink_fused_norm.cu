@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — L1 Fused NVLink P2P AllReduce + Residual + RMSNorm Kernels (SM70).
 // SILICON HYGIENE: Zero local-memory spill (lmem == 0), <= 64 regs, 100% AOT sm_70.
+#include "../kernels/common/device_caps.hpp"
 #include "comm/nvlink_comm_common.cuh"
 
 #include <cuda.h>
@@ -14,27 +15,18 @@ namespace {
 
 // Query the exact hardware SM count visible to `cu_stream` (supports CUDA 12.5+
 // Green Context SM partitions via dlopen("libcuda.so.1"), zero link-time
-// dependency on libcuda.so, fail-closed to 16 SMs on unexpected errors).
-int32_t query_stream_sm_count(int32_t device_id, cudaStream_t cu_stream) {
-  static std::atomic<int32_t> dev_sm_cache[16];
-  int32_t dev_sms = 0;
-  if (device_id >= 0 && device_id < 16) {
-    dev_sms = dev_sm_cache[device_id].load(std::memory_order_relaxed);
+// dependency on libcuda.so). The device's full SM count comes from `device_caps`;
+// an unavailable device is an error, not a guessed count.
+OnecatStatus query_stream_sm_count(int32_t device_id, cudaStream_t cu_stream,
+                                   int32_t* out_sms) {
+  const onecat::sm70::DeviceCaps& caps = onecat::sm70::device_caps(device_id);
+  if (!caps.valid) {
+    onecat::detail::set_last_error(
+        "query_stream_sm_count: capabilities of device %d unavailable",
+        device_id);
+    return ONECAT_ERR_CUDA;
   }
-  if (dev_sms <= 0) {
-    int attr_sms = 0;
-    if (cudaDeviceGetAttribute(&attr_sms, cudaDevAttrMultiProcessorCount,
-                               device_id) == cudaSuccess &&
-        attr_sms > 0) {
-      dev_sms = static_cast<int32_t>(attr_sms);
-    } else {
-      (void)cudaGetLastError();
-      dev_sms = 16;
-    }
-    if (device_id >= 0 && device_id < 16) {
-      dev_sm_cache[device_id].store(dev_sms, std::memory_order_relaxed);
-    }
-  }
+  const int32_t dev_sms = caps.sm_count;
 #if defined(CUDA_VERSION) && CUDA_VERSION >= 12050
   using StreamGetGreenCtxFn = CUresult (*)(CUstream, CUgreenCtx*);
   using GreenCtxGetDevResourceFn =
@@ -69,18 +61,23 @@ int32_t query_stream_sm_count(int32_t device_id, cudaStream_t cu_stream) {
                                            CU_DEV_RESOURCE_TYPE_SM) ==
                 CUDA_SUCCESS &&
             res.sm.smCount > 0u) {
-          return static_cast<int32_t>(res.sm.smCount);
+          *out_sms = static_cast<int32_t>(res.sm.smCount);
+          return ONECAT_OK;
         }
-        return std::min<int32_t>(dev_sms, 16);
+        *out_sms = std::min<int32_t>(dev_sms, 16);
+        return ONECAT_OK;
       }
-      return dev_sms;
+      *out_sms = dev_sms;
+      return ONECAT_OK;
     }
-    return std::min<int32_t>(dev_sms, 16);
+    *out_sms = std::min<int32_t>(dev_sms, 16);
+    return ONECAT_OK;
   }
 #else
   (void)cu_stream;
 #endif
-  return dev_sms;
+  *out_sms = dev_sms;
+  return ONECAT_OK;
 }
 
 template <typename KernelFn>
@@ -975,8 +972,12 @@ OnecatStatus onecat_comm_prefill_push_rs_rms_norm_ag_fp16(
   const onecat::comm::P2PDevTable* tbl = g.dev_tables[comm->rank];
   const int self = comm->rank;
   const int total_tpr = num_tokens / W;
-  const int32_t stream_sms =
-      onecat::comm::query_stream_sm_count(comm->device_id, cu_stream);
+  int32_t stream_sms = 0;
+  {
+    const OnecatStatus sms_status = onecat::comm::query_stream_sm_count(
+        comm->device_id, cu_stream, &stream_sms);
+    if (sms_status != ONECAT_OK) return sms_status;
+  }
   if (hidden_size == 5120) {
     // Size grid to the exact co-resident CTA capacity of `cu_stream` (supports
     // 80-SM full GPU, 48/32-SM Dense Green Contexts, and 16-SM partitions) so
