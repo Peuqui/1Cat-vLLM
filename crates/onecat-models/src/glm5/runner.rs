@@ -18,7 +18,8 @@ use anyhow::{Context, Result, bail};
 use onecat_ops::{DeviceMutPtr, DevicePtr, Session, device_free_vram};
 use onecat_plan::{
     LayerKind, LmHeadAccelPolicy, LmHeadTop1Policy, MIN_KV_BLOCKS, ModelConfig, ModelFamily,
-    SM70ExecutionPlan, VramBudget, glm_step_tokens, indexer_ring_tokens,
+    SM70ExecutionPlan, VramBudget, glm_max_batch, glm_max_blocks_per_seq, glm_step_tokens,
+    indexer_ring_tokens,
 };
 use onecat_weights::WeightArena;
 use tracing::info;
@@ -28,7 +29,7 @@ use super::{
     Glm5StageScratch, Glm5StageState,
 };
 use crate::GraphCaptureDims;
-use crate::blocks::{HybridGdnPool, StepDeviceStaging, StepStagingConfig, resolve_max_batch};
+use crate::blocks::{HybridGdnPool, StepDeviceStaging, StepStagingConfig};
 
 /// Sizes and policies of a runner, from the execution plan.
 #[derive(Debug, Clone, Copy)]
@@ -62,7 +63,7 @@ impl Glm5RunnerConfig {
                 plan.tp_size
             );
         }
-        let max_batch = resolve_max_batch(plan);
+        let max_batch = glm_max_batch(plan.max_concurrency);
         let prefix_slots = if plan.enable_prefix_cache {
             plan.pp_stages
                 .as_ref()
@@ -145,6 +146,7 @@ impl Glm5Runner {
         let capacity = Glm5StageCapacity {
             max_tokens: config.max_step_tokens as i32,
             max_context: config.max_context as i32,
+            max_seqs: config.max_batch as i32,
             block_size,
             num_blocks: total_kv_blocks as i32,
             indexer_ring: indexer_ring_tokens(model_cfg, config.spec_tokens) as i32,
@@ -183,7 +185,10 @@ impl Glm5Runner {
                 max_step_tokens: config.max_step_tokens,
                 max_batch: config.max_batch,
                 max_pad_tokens: config.max_batch,
-                max_blocks_per_seq_cap: config.max_context.div_ceil(config.block_size) + 1,
+                max_blocks_per_seq_cap: glm_max_blocks_per_seq(
+                    config.max_context,
+                    config.block_size,
+                ),
                 dummy_kv_block,
                 dummy_state_slot,
                 has_slot_mapping: false,

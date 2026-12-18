@@ -248,6 +248,7 @@ fn first_stage_runner_matches_the_stage() -> Result<()> {
     let cap = Glm5StageCapacity {
         max_tokens: MAX_STEP_TOKENS as i32,
         max_context: MAX_CONTEXT as i32,
+        max_seqs: MAX_BATCH as i32,
         block_size: BLOCK_SIZE as i32,
         num_blocks: BLOCK_TABLE.len() as i32,
         indexer_ring: 16,
@@ -353,6 +354,7 @@ fn last_stage_runner_matches_stage_and_head() -> Result<()> {
     let cap = Glm5StageCapacity {
         max_tokens: MAX_STEP_TOKENS as i32,
         max_context: MAX_CONTEXT as i32,
+        max_seqs: MAX_BATCH as i32,
         block_size: BLOCK_SIZE as i32,
         num_blocks: BLOCK_TABLE.len() as i32,
         indexer_ring: 16,

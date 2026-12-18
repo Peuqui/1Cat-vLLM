@@ -11,7 +11,7 @@ use anyhow::{Result, bail};
 use onecat_ops::{DeviceMutPtr, DevicePtr, DeviceView, OnecatStream, Session};
 use onecat_plan::{
     GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, GlmStageScratchSlots,
-    INDEXER_SCORES_BUDGET_BYTES, LayerKind, ModelConfig, glm_stage_scratch_bytes,
+    INDEXER_SCORES_BUDGET_BYTES, IndexerOwned, LayerKind, ModelConfig, glm_stage_scratch_bytes,
 };
 use onecat_weights::WeightArena;
 
@@ -100,6 +100,7 @@ impl Glm5Batch {
             state_slots: self.state_slots,
             token_to_seq: self.token_to_seq,
             positions: self.positions,
+            num_seqs: self.num_seqs,
             num_tokens: self.num_tokens,
             max_blocks_per_seq: self.max_blocks_per_seq,
         }
@@ -150,8 +151,9 @@ impl Glm5LayerScratch {
         max_tokens: i32,
         max_context: i32,
         layers: &GlmStageLayers,
+        owned: IndexerOwned,
     ) -> Result<Self> {
-        let mut plan = Glm5ScratchPlan::new(spec, layers, max_tokens, max_context);
+        let mut plan = Glm5ScratchPlan::new(spec, layers, max_tokens, max_context, owned);
         plan.bytes.streams = 0;
         plan.bytes.embedded = 0;
         let layout = plan.bytes.layout();
@@ -177,6 +179,7 @@ impl Glm5LayerScratch {
                 max_tokens,
                 plan.max_pools,
                 plan.score_rows,
+                plan.owned,
                 &slots.mla,
             )?,
             dense: Glm5MlpScratch::from_slots(arena, &slots.dense)?,
@@ -193,6 +196,7 @@ pub(super) struct Glm5ScratchPlan {
     max_tokens: i32,
     max_pools: i32,
     score_rows: i32,
+    owned: IndexerOwned,
 }
 
 impl Glm5ScratchPlan {
@@ -201,12 +205,14 @@ impl Glm5ScratchPlan {
         layers: &GlmStageLayers,
         max_tokens: i32,
         max_context: i32,
+        owned: IndexerOwned,
     ) -> Self {
         let (max_pools, score_rows, scores_bytes) = if layers.has_mla {
             let (pools, rows, indexer) = spec.mla.indexer.scratch_bytes(
                 max_tokens,
                 max_context,
                 INDEXER_SCORES_BUDGET_BYTES,
+                owned,
             );
             (pools, rows, indexer.scores)
         } else {
@@ -218,10 +224,12 @@ impl Glm5ScratchPlan {
                 layers,
                 max_tokens as usize,
                 scores_bytes,
+                owned,
             ),
             max_tokens,
             max_pools,
             score_rows,
+            owned,
         }
     }
 }

@@ -293,3 +293,34 @@ fn e8m0_scales_match_the_kernel_at_the_edges() {
     assert_eq!(v[3], 2f32.powi(127));
     assert!(v[4].is_nan());
 }
+
+/// The rows the INT8 cache holds for `row` (FP16 values as f32), read back as the attention
+/// reads them: per 64 values one scale `amax / 127` (1 for an all-zero group), codes rounded to
+/// nearest even, dequantised to FP16. The host mirror of `attn_paged_latent_write_int8` and of
+/// `dequant_i8x8_fast`, which multiplies the code by the scale rounded to FP16 while the scale is
+/// within 1e-4 to 32768.
+pub(super) fn int8_group64_roundtrip(row: &[f32]) -> Vec<f32> {
+    row.chunks(onecat_plan::GLM_KV_SCALE_GROUP)
+        .flat_map(|group| {
+            let amax = group.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let (scale, inv_scale) = if amax > 1e-8 {
+                (amax * (1.0 / 127.0), 127.0 / amax)
+            } else {
+                (1.0, 0.0)
+            };
+            let fast = (1e-4..=32768.0).contains(&scale);
+            let scale = if fast {
+                f16_to_f32(onecat_weights::f32_to_f16(scale))
+            } else {
+                scale
+            };
+            group
+                .iter()
+                .map(move |v| {
+                    let code = (v * inv_scale).round_ties_even().clamp(-127.0, 127.0);
+                    f16_to_f32(onecat_weights::f32_to_f16(code * scale))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}

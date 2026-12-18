@@ -162,7 +162,7 @@ __global__ __launch_bounds__(256, 2) void v41_mla_attn_kernel(
                                     static_cast<const int8_t*>(comp_cache) +
                                     row * 512) +
                                 load_u4);
-        kv = onecat::mla_detail::dequant_i8x8_to_h2x4(
+        kv = onecat::mla_detail::dequant_i8x8_fast(
             raw, __ldg(comp_scales_fp32 + row * 8 + (load_u4 >> 3)));
       } else {
         kv = __ldg(reinterpret_cast<const uint4*>(s_ptrs[load_ki]) + load_u4);

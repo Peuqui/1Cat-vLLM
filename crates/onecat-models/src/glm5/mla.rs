@@ -16,13 +16,15 @@ use onecat_ops::mla as ops_mla;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, DeviceView, OnecatGemmFp16HeadBatchedDesc,
-    OnecatMlaAttnDesc, OnecatPagedLatentWriteDesc, OnecatRmsNormDesc, OnecatStream, Session,
+    OnecatMlaLatentInt8Desc, OnecatRmsNormDesc, OnecatStream, Session,
 };
 use onecat_plan::{
-    INDEXER_SCORES_BUDGET_BYTES, MlaDims, MlaScratchSlots, ModelConfig, mla_scratch_bytes,
+    INDEXER_SCORES_BUDGET_BYTES, IndexerOwned, MlaDims, MlaScratchSlots, ModelConfig,
+    check_kv_scale_width, glm_kv_scale_bytes, glm_kv_value_bytes, mla_scratch_bytes,
 };
 use onecat_weights::WeightArena;
 
+use super::indexer::{Int8Rows, store_int8_rows};
 use super::{
     Glm5Exec, Glm5IndexerBatch, Glm5IndexerCache, Glm5IndexerLayer, Glm5IndexerScratch,
     Glm5IndexerSpec, Glm5Workspace,
@@ -68,20 +70,18 @@ impl Glm5MlaSpec {
         }
     }
 
-    fn latent_bytes_per_block(&self, block_size: i32) -> usize {
-        block_size as usize * self.latent as usize * 2
-    }
-
     /// Without a rotary part the query width is the `nope` width.
     pub fn softmax_scale(&self) -> f32 {
         (self.nope as f32).powf(-0.5)
     }
 }
 
-/// Paged latent cache of one MLA layer, `[num_blocks, block_size, latent]` FP16, with the
-/// indexer's pooled-key cache over the same blocks.
+/// Paged latent cache of one MLA layer, `[num_blocks, block_size, latent]` INT8 with one FP32
+/// scale per 64 values (`[num_blocks, block_size, latent / 64]`), and the indexer's pooled-key
+/// cache over the same blocks.
 pub struct Glm5MlaCache {
     pub(super) latent: DeviceBuffer,
+    pub(super) latent_scales: DeviceBuffer,
     pub(super) indexer: Glm5IndexerCache,
     pub block_size: i32,
     pub num_blocks: i32,
@@ -98,9 +98,12 @@ impl Glm5MlaCache {
         ring_size: i32,
         stream: OnecatStream,
     ) -> Result<Self> {
-        let bytes = num_blocks as usize * spec.latent_bytes_per_block(block_size);
+        let rows = num_blocks as usize * block_size as usize;
+        let width = spec.latent as usize;
+        check_kv_scale_width("latent", width)?;
         Ok(Self {
-            latent: sess.alloc_zeroed(bytes, stream)?,
+            latent: sess.alloc_zeroed(glm_kv_value_bytes(rows, width), stream)?,
+            latent_scales: sess.alloc_zeroed(glm_kv_scale_bytes(rows, width), stream)?,
             indexer: Glm5IndexerCache::new(
                 sess,
                 &spec.indexer,
@@ -125,6 +128,7 @@ pub struct Glm5MlaBatch {
     pub state_slots: DevicePtr,
     pub token_to_seq: DevicePtr,
     pub positions: DevicePtr,
+    pub num_seqs: i32,
     pub num_tokens: i32,
     pub max_blocks_per_seq: i32,
 }
@@ -136,6 +140,7 @@ impl Glm5MlaBatch {
             state_slots: self.state_slots,
             token_to_seq: self.token_to_seq,
             positions: self.positions,
+            num_seqs: self.num_seqs,
             num_tokens: self.num_tokens,
             max_blocks_per_seq: self.max_blocks_per_seq,
         }
@@ -147,7 +152,7 @@ pub struct Glm5MlaScratch {
     max_tokens: i32,
     q_a: DeviceView,
     q_a_normed: DeviceView,
-    kv_c: DeviceView,
+    pub(super) kv_c: DeviceView,
     q: DeviceView,
     q_latent: DeviceView,
     o_latent: DeviceView,
@@ -157,28 +162,31 @@ pub struct Glm5MlaScratch {
 }
 
 impl Glm5MlaScratch {
-    /// `max_context` bounds the positions the indexer scores. The scratch has an allocation of
-    /// its own, the indexer's buffers included.
+    /// `max_context` bounds the positions the indexer scores, `owned` sizes its owned-block lists.
+    /// The scratch has an allocation of its own, the indexer's buffers included.
     pub fn new(
         sess: &Session,
         spec: &Glm5MlaSpec,
         max_tokens: i32,
         max_context: i32,
+        owned: IndexerOwned,
     ) -> Result<Self> {
         let (max_pools, score_rows, indexer_bytes) =
             spec.indexer
-                .scratch_bytes(max_tokens, max_context, INDEXER_SCORES_BUDGET_BYTES);
+                .scratch_bytes(max_tokens, max_context, INDEXER_SCORES_BUDGET_BYTES, owned);
         let bytes = mla_scratch_bytes(max_tokens as usize, &spec.dims(), indexer_bytes);
         let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
-        Self::from_slots(&arena, max_tokens, max_pools, score_rows, &slots)
+        Self::from_slots(&arena, max_tokens, max_pools, score_rows, owned, &slots)
     }
 
-    /// Cuts the buffers at `slots` (all zero-sized for a stage without MLA layer).
+    /// Cuts the buffers at `slots` (all zero-sized for a stage without MLA layer); `owned` is what
+    /// the indexer's owned-block lists were sized for.
     pub fn from_slots(
         arena: &ScratchArena,
         max_tokens: i32,
         max_pools: i32,
         score_rows: i32,
+        owned: IndexerOwned,
         slots: &MlaScratchSlots,
     ) -> Result<Self> {
         Ok(Self {
@@ -196,6 +204,7 @@ impl Glm5MlaScratch {
                 max_tokens,
                 max_pools,
                 score_rows,
+                owned,
                 &slots.indexer,
             )?,
         })
@@ -394,15 +403,12 @@ impl Glm5MlaLayer {
         batch: &Glm5MlaBatch,
         stream: OnecatStream,
     ) -> Result<()> {
-        ops_mla::attn_paged_latent_write_fp16(
-            &OnecatPagedLatentWriteDesc {
-                src_fp16: scratch.kv_c.as_ptr(),
-                kv_cache_fp16: cache.latent.as_mut_ptr(),
-                block_table: batch.block_table.as_ptr().cast(),
-                token_to_seq: batch.token_to_seq.as_ptr().cast(),
-                positions: batch.positions.as_ptr().cast(),
-                num_tokens: batch.num_tokens,
-                max_blocks_per_seq: batch.max_blocks_per_seq,
+        store_int8_rows(
+            scratch.kv_c.ptr(),
+            &cache.latent,
+            &cache.latent_scales,
+            &batch.indexer(),
+            Int8Rows {
                 block_size: cache.block_size,
                 ratio: 1,
                 dim: self.spec.latent,
@@ -421,11 +427,12 @@ impl Glm5MlaLayer {
         stream: OnecatStream,
     ) -> Result<()> {
         let spec = &self.spec;
-        ops_mla::attn_mla_latent_fp16(
+        ops_mla::attn_mla_latent_int8(
             sess,
-            &OnecatMlaAttnDesc {
+            &OnecatMlaLatentInt8Desc {
                 q_fp16: scratch.q_latent.as_ptr(),
-                comp_cache_fp16: cache.latent.as_ptr(),
+                comp_cache_i8: cache.latent.as_ptr(),
+                comp_scales_fp32: cache.latent_scales.as_ptr().cast(),
                 block_table: batch.block_table.as_ptr().cast(),
                 token_to_seq: batch.token_to_seq.as_ptr().cast(),
                 positions: batch.positions.as_ptr().cast(),
@@ -438,11 +445,8 @@ impl Glm5MlaLayer {
                 head_dim: spec.latent,
                 max_blocks_per_seq: batch.max_blocks_per_seq,
                 block_size: cache.block_size,
-                ratio: 1,
-                window_size: 0,
                 topk: spec.indexer.row_width(),
                 softmax_scale: spec.softmax_scale(),
-                ..Default::default()
             },
             stream,
         )?;

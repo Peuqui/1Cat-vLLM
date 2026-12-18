@@ -14,14 +14,20 @@ use crate::capacity::VramBudget;
 use crate::config::EngineConfig;
 use crate::generic_budget::{CUDA_RUNTIME_OVERHEAD_BYTES, compute_generic_vram_budget};
 use crate::glm_scratch::{
-    GlmScratchDims, GlmStageLayers, glm_head_scratch_bytes, glm_stage_scratch_bytes,
+    GLM_INDEXER_SCORE_BYTES, GlmScratchDims, GlmStageLayers, IndexerOwned, glm_head_scratch_bytes,
+    glm_stage_scratch_bytes,
 };
 use crate::glm_weights::GlmWeightLayout;
 use crate::model_config::{LayerKind, ModelConfig};
 use crate::pp_stages::StageShare;
 
-/// Rejects a config the GLM formulas cannot size (missing MLA / indexer geometry, a block size
-/// that is not a multiple of the pooled-key size).
+/// Values per scale of the INT8 GLM cache (latent rows and pooled indexer keys): 64 INT8 values
+/// share one FP32 scale, so the 512-wide latent has 8 and the 128-wide pooled key 2.
+pub const GLM_KV_SCALE_GROUP: usize = 64;
+
+/// Rejects a config the GLM formulas cannot size (missing MLA / indexer geometry, a latent or
+/// pooled-key width that is no multiple of `GLM_KV_SCALE_GROUP`, a block size that is not a
+/// multiple of the pooled-key size).
 pub(crate) fn validate_glm_geometry(model_cfg: &ModelConfig, block_size: usize) -> Result<()> {
     if model_cfg.mla_kv_lora_rank == 0
         || model_cfg.index_kpool == 0
@@ -34,6 +40,11 @@ pub(crate) fn validate_glm_geometry(model_cfg: &ModelConfig, block_size: usize) 
             model_cfg.index_head_dim
         );
     }
+    check_kv_scale_width("latent (kv_lora_rank)", model_cfg.mla_kv_lora_rank)?;
+    check_kv_scale_width(
+        "pooled indexer key (index_head_dim)",
+        model_cfg.index_head_dim,
+    )?;
     if !block_size.is_multiple_of(model_cfg.index_kpool) {
         bail!(
             "block size {block_size} must be a multiple of the indexer pool {}",
@@ -43,12 +54,41 @@ pub(crate) fn validate_glm_geometry(model_cfg: &ModelConfig, block_size: usize) 
     Ok(())
 }
 
-/// KV bytes of one block of `block_size` tokens in one MLA layer: the FP16 latent rows plus the
-/// pooled indexer keys (one FP16 row of `index_head_dim` per `index_kpool` tokens).
+/// Rejects a cache row width the INT8 scale groups do not tile: `glm_kv_scale_bytes` would drop
+/// the partial group instead of sizing it.
+pub fn check_kv_scale_width(what: &str, width: usize) -> Result<()> {
+    if !width.is_multiple_of(GLM_KV_SCALE_GROUP) {
+        bail!(
+            "the {what} width {width} must be a multiple of {GLM_KV_SCALE_GROUP} (INT8 scale group)"
+        );
+    }
+    Ok(())
+}
+
+/// Bytes of the INT8 values of `rows` rows of `width` values (the cache stores one byte each).
+pub fn glm_kv_value_bytes(rows: usize, width: usize) -> usize {
+    rows * width
+}
+
+/// Bytes of the FP32 scales of `rows` rows of `width` values, one per `GLM_KV_SCALE_GROUP`; the
+/// width must pass `check_kv_scale_width`.
+pub fn glm_kv_scale_bytes(rows: usize, width: usize) -> usize {
+    rows * (width / GLM_KV_SCALE_GROUP) * 4
+}
+
+/// KV bytes of one block of `block_size` tokens in one MLA layer: the INT8 latent rows with their
+/// scales plus the pooled indexer keys (one row of `index_head_dim` per `index_kpool` tokens).
+/// 16 tokens: 8 704 B of latent and 544 B of pools, 9 248 B.
 pub fn mla_kv_bytes_per_block(model_cfg: &ModelConfig, block_size: usize) -> u64 {
-    let latent = (block_size * model_cfg.mla_kv_lora_rank * 2) as u64;
-    let pools = (block_size / model_cfg.index_kpool * model_cfg.index_head_dim * 2) as u64;
-    latent + pools
+    let rows = |rows, width| glm_kv_value_bytes(rows, width) + glm_kv_scale_bytes(rows, width);
+    (rows(block_size, model_cfg.mla_kv_lora_rank)
+        + rows(block_size / model_cfg.index_kpool, model_cfg.index_head_dim)) as u64
+}
+
+/// Block-table entries per sequence, the one formula the planner and `Glm5Runner` size the
+/// per-sequence tables with: the blocks of the longest context plus one.
+pub fn glm_max_blocks_per_seq(max_context: usize, block_size: usize) -> usize {
+    max_context.div_ceil(block_size) + 1
 }
 
 /// Tokens per indexer ring, the one formula the planner and `Glm5Runner` size it with: the unfinished pool before a step (at most
@@ -69,8 +109,15 @@ pub const INDEXER_SCORES_BUDGET_BYTES: u64 = 64 << 20;
 /// Rows the indexer scores per pass, the one formula the planner and `Glm5IndexerScratch` size the
 /// score buffer with: as many as fit `budget_bytes`, at least one, at most `max_tokens`.
 pub fn indexer_score_rows(max_tokens: usize, max_pools: usize, budget_bytes: u64) -> usize {
-    let row_bytes = (max_pools * 4).max(1) as u64;
+    let row_bytes = (max_pools * GLM_INDEXER_SCORE_BYTES).max(1) as u64;
     ((budget_bytes / row_bytes) as usize).clamp(1, max_tokens.max(1))
+}
+
+/// Sequences of the largest step, the one source of the parallelism the planner and the runner size
+/// the state slots, the scratch (step tokens, owned-block lists) and the LM-head rows with. The
+/// plan's graph buckets never exceed its concurrency, so they add nothing to it.
+pub fn glm_max_batch(max_concurrency: usize) -> usize {
+    max_concurrency.max(1)
 }
 
 /// Tokens of the largest step, the one formula the planner and the runner size the scratch with:
@@ -117,6 +164,15 @@ pub fn kda_replay_slot_bytes(model_cfg: &ModelConfig, mtp_steps: usize) -> u64 {
         + ops_ssm::sconv_replay_slot_bytes(channels, capacity)) as u64
 }
 
+/// The owned-block lists of the indexer for `max_seqs` sequences of up to `max_context` tokens, the
+/// one formula the planner and the runner size them with.
+pub fn glm_indexer_owned(max_seqs: usize, max_context: usize, block_size: usize) -> IndexerOwned {
+    IndexerOwned {
+        seqs: max_seqs,
+        blocks_per_seq: glm_max_blocks_per_seq(max_context, block_size),
+    }
+}
+
 /// Budget of the GLM stage `share` on a card with `total` / `free` bytes, with `prefix_slots`
 /// snapshot slots of the KDA state. Activations and workspaces come from the generic estimate;
 /// weights (the pack's tensor sizes in `weights`), recurrent state and KV blocks are GLM's.
@@ -134,6 +190,7 @@ pub(crate) fn glm_stage_budget(
     free_vram_bytes: u64,
 ) -> VramBudget {
     let mtp_steps = spec_budget.1;
+    let max_batch = glm_max_batch(config.max_concurrency);
     let generic = compute_generic_vram_budget(
         config,
         model_cfg,
@@ -159,7 +216,7 @@ pub(crate) fn glm_stage_budget(
     // `Glm5IndexerCache`: its tail is empty at every block boundary). Snapshots never verify, so
     // they carry no replay recordings.
     let prefix_bytes = prefix_slots as u64 * kda_layers * kda_slot_bytes(model_cfg);
-    let state_bytes = glm_state_slots(config.max_concurrency) * slot_bytes + prefix_bytes;
+    let state_bytes = glm_state_slots(max_batch) * slot_bytes + prefix_bytes;
 
     // The workspace is what the runner allocates for the stage (`glm_stage_scratch_bytes`, the
     // sizes `Glm5StageScratch` is built from), the LM head on the last stage, and the CUDA runtime
@@ -175,16 +232,12 @@ pub(crate) fn glm_stage_budget(
     let scratch = glm_stage_scratch_bytes(
         &GlmScratchDims::from_model_config(model_cfg),
         &layers,
-        glm_step_tokens(prefill_chunk, config.max_concurrency),
+        glm_step_tokens(prefill_chunk, max_batch),
         INDEXER_SCORES_BUDGET_BYTES as usize,
+        glm_indexer_owned(max_batch, config.max_context, config.block_size),
     );
     let head_bytes = if share.is_last {
-        glm_head_scratch_bytes(
-            config.max_concurrency,
-            model_cfg.hidden_size,
-            model_cfg.vocab_size,
-        )
-        .total()
+        glm_head_scratch_bytes(max_batch, model_cfg.hidden_size, model_cfg.vocab_size).total()
     } else {
         0
     };

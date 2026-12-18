@@ -134,8 +134,9 @@ impl ModelFamily {
                 extra_eos_token_ids: &[],
                 uses_deepseek_prompt_format: false,
                 bos_prefix: None,
-                // The latent KV layout is decided with the MLA block (P6); no rank runner exists yet.
-                fixed_kv_codec: None,
+                // The latent rows and the indexer's pooled keys are stored INT8, one FP32 scale per
+                // 64 values (`attn_mla_latent_int8`, the INT8 indexer scorer).
+                fixed_kv_codec: Some(KvCodecKind::Int8PerTokenHead),
                 supports_l2_hicache: false,
                 // The first stage only gathers rows (`embedding_lookup_fp16`); no GEMM or head reads it.
                 supports_host_embedding: true,
@@ -438,6 +439,10 @@ mod tests {
         assert!(dsv.uses_deepseek_prompt_format);
         assert_eq!(dsv.fixed_kv_codec, Some(KvCodecKind::Int8PerTokenHead));
         assert!(!dsv.supports_l2_hicache);
+        assert_eq!(
+            ModelFamily::Glm5Next.fixed_kv_codec(),
+            Some(KvCodecKind::Int8PerTokenHead)
+        );
 
         let ink = ModelFamily::Inkling2.capabilities();
         assert!(ink.supports_decode_lookahead);

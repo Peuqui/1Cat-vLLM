@@ -5,9 +5,10 @@
 
 use anyhow::Result;
 use onecat_plan::fixtures::{glm_config, pp_config, rtx8000, v100};
-use onecat_plan::{DEFAULT_PREFIX_SNAPSHOT_SLOTS, EngineConfig, SM70ExecutionPlan};
+use onecat_plan::{DEFAULT_PREFIX_SNAPSHOT_SLOTS, EngineConfig, SM70ExecutionPlan, glm_max_batch};
 
 use super::Glm5RunnerConfig;
+use crate::blocks::resolve_max_batch;
 
 #[test]
 fn runner_config_follows_the_pp5_plan_of_the_mini() -> Result<()> {
@@ -78,5 +79,27 @@ fn runner_config_needs_the_pipeline_plan_only_for_the_prefix_cache() -> Result<(
     assert!(error.contains("pipeline plan"), "{error}");
     plan.enable_prefix_cache = false;
     assert_eq!(Glm5RunnerConfig::from_plan(&plan)?.prefix_slots, 0);
+    Ok(())
+}
+
+/// The planner sizes the stages with `glm_max_batch(config.max_concurrency)`, the runner with the
+/// same function of the plan's concurrency: the two agree for every concurrency, with the graph
+/// buckets (which the shared `resolve_max_batch` of the other families reads) on and off.
+#[test]
+fn planner_and_runner_share_one_max_batch() -> Result<()> {
+    let cards = [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)];
+    for (max_concurrency, enable_cudagraph) in [(1, true), (3, true), (4, false), (8, true)] {
+        let config = EngineConfig {
+            max_concurrency,
+            enable_cudagraph,
+            gpu_memory_util: 0.97,
+            ..pp_config(&cards)
+        };
+        let plan = SM70ExecutionPlan::resolve(&config, &cards, &glm_config()?)?;
+        assert_eq!(plan.max_concurrency, max_concurrency);
+        let runner = Glm5RunnerConfig::from_plan(&plan)?;
+        assert_eq!(runner.max_batch, resolve_max_batch(&plan));
+        assert_eq!(runner.max_batch, glm_max_batch(max_concurrency));
+    }
     Ok(())
 }

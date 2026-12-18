@@ -225,7 +225,7 @@ extern "C" OnecatStatus onecat_lm_head_fp8_topk(const OnecatLmHeadFp8TopkDesc* d
     return ONECAT_ERR_CUDA;
   }
   const int num_tiles = (d.n + kTileN - 1) / kTileN;
-  const int num_ctas = std::min({caps.num_sms * per_sm, num_tiles, kMaxCtas});
+  const int num_ctas = std::min({caps.sm_count * per_sm, num_tiles, kMaxCtas});
   const size_t list_entries = static_cast<size_t>(d.m) * num_ctas * d.top_k;
   auto* part_vals = static_cast<float*>(d.workspace);
   auto* part_ids = reinterpret_cast<int32_t*>(part_vals + list_entries);

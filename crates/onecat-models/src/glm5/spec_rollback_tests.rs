@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Session};
-use onecat_plan::{ModelConfig, indexer_ring_tokens};
+use onecat_plan::{ModelConfig, glm_indexer_owned, indexer_ring_tokens};
 use onecat_weights::{LoadOptions, WeightArena};
 
 use super::stage_tests::session;
@@ -297,7 +297,13 @@ fn mla_block_verify_leaves_no_trace_of_rejected_drafts() -> Result<()> {
     let arena = load_arena(&sess, &checkpoint, "GLM5_TEST_PACK_DIR", "3,1,41", 1)?;
     let layer = Glm5MlaLayer::resolve(&arena, &spec, 3)?;
     let max_context = (CONTEXT + ACCEPT.len() * VERIFY) as i32;
-    let scratch = Glm5MlaScratch::new(&sess, &spec, MAX_TOKENS as i32, max_context)?;
+    let scratch = Glm5MlaScratch::new(
+        &sess,
+        &spec,
+        MAX_TOKENS as i32,
+        max_context,
+        glm_indexer_owned(SLOTS.len(), max_context as usize, BLOCK_SIZE as usize),
+    )?;
     let workspace = Glm5Workspace::new(&sess)?;
     let ring = indexer_ring_tokens(&cfg, VERIFY - 1) as i32;
     assert_eq!(ring, 12);
@@ -334,6 +340,7 @@ fn mla_block_verify_leaves_no_trace_of_rejected_drafts() -> Result<()> {
                 token_to_seq: DevicePtr::from_buf(&d_sequences),
                 positions: DevicePtr::from_buf(&d_positions),
                 num_tokens: 2 * count as i32,
+                num_seqs: SLOTS.len() as i32,
                 max_blocks_per_seq: BLOCKS_PER_SEQ,
             },
             DevicePtr::from_buf(&x),

@@ -180,9 +180,20 @@ pub fn indexer_row_width(topk: usize, pool: usize) -> usize {
     topk + pool - 1
 }
 
-/// Bytes of the pool-score buffer of `rows` rows over `max_pools` pools (FP32).
+/// Bytes of one pool score: the INT8 indexer kernel writes FP16.
+pub const GLM_INDEXER_SCORE_BYTES: usize = 2;
+
+/// Bytes of the pool-score buffer of `rows` rows over `max_pools` pools.
 pub fn indexer_scores_bytes(rows: usize, max_pools: usize) -> usize {
-    rows * max_pools * 4
+    rows * max_pools * GLM_INDEXER_SCORE_BYTES
+}
+
+/// What the indexer's owned-block compaction (Mode A of the INT8 scorer) keeps per sequence: the
+/// logical blocks of the sequence it owns and their count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexerOwned {
+    pub seqs: usize,
+    pub blocks_per_seq: usize,
 }
 
 /// Activations of the sparse indexer.
@@ -196,6 +207,8 @@ pub struct IndexerScratch<T> {
     pub weights: T,
     pub pooled: T,
     pub scores: T,
+    pub owned_lb: T,
+    pub owned_counts: T,
     pub pool_topk: T,
     pub topk: T,
 }
@@ -217,6 +230,8 @@ impl IndexerScratchBytes {
             weights: place("idx.weights", self.weights),
             pooled: place("idx.pooled", self.pooled),
             scores: place("idx.scores", self.scores),
+            owned_lb: place("idx.owned_lb", self.owned_lb),
+            owned_counts: place("idx.owned_counts", self.owned_counts),
             pool_topk: place("idx.pool_topk", self.pool_topk),
             topk: place("idx.topk", self.topk),
         }
@@ -232,11 +247,13 @@ pub struct IndexerDims {
     pub pool: usize,
 }
 
-/// `scores_bytes` is the size of the pool-score buffer (`indexer_scores_bytes`).
+/// `scores_bytes` is the size of the pool-score buffer (`indexer_scores_bytes`). Both live in the
+/// MLA phase: the owned-block lists are written and read by the indexer of one layer.
 pub fn indexer_scratch_bytes(
     tokens: usize,
     dims: &IndexerDims,
     scores_bytes: usize,
+    owned: IndexerOwned,
 ) -> IndexerScratchBytes {
     let (heads, dim) = (dims.heads, dims.head_dim);
     IndexerScratch {
@@ -248,6 +265,8 @@ pub fn indexer_scratch_bytes(
         weights: tokens * heads * 4,
         pooled: tokens * dim * 2,
         scores: scores_bytes,
+        owned_lb: owned.seqs * owned.blocks_per_seq * 4,
+        owned_counts: owned.seqs * 4,
         pool_topk: tokens * indexer_topk_pools(dims.topk, dims.pool) * 4,
         topk: tokens * indexer_row_width(dims.topk, dims.pool) * 4,
     }
@@ -543,6 +562,7 @@ pub fn glm_stage_scratch_bytes(
     layers: &GlmStageLayers,
     tokens: usize,
     scores_bytes: usize,
+    owned: IndexerOwned,
 ) -> GlmStageScratchBytes {
     let hidden = dims.hidden;
     GlmStageScratchBytes {
@@ -558,7 +578,7 @@ pub fn glm_stage_scratch_bytes(
             mla_scratch_bytes(
                 tokens,
                 &dims.mla,
-                indexer_scratch_bytes(tokens, &dims.indexer, scores_bytes),
+                indexer_scratch_bytes(tokens, &dims.indexer, scores_bytes, owned),
             )
         } else {
             MlaScratchBytes::default()

@@ -6,7 +6,7 @@ use super::*;
 use crate::fixtures::{deepseek_config, device, glm_config, pp_config, rtx8000, v100};
 use crate::glm_budget;
 use crate::glm_scratch::{
-    GlmScratchDims, GlmStageLayers, glm_head_scratch_bytes, glm_stage_scratch_bytes,
+    GlmScratchDims, GlmStageLayers, IndexerOwned, glm_head_scratch_bytes, glm_stage_scratch_bytes,
 };
 use crate::plan::SM70ExecutionPlan;
 
@@ -14,6 +14,13 @@ const MIB: u64 = 1024 * 1024;
 
 /// Snapshot slots the stage-budget tests give a stage.
 const SNAPSHOT_SLOTS: usize = 6;
+
+/// The owned-block lists the GLM tests size the stage scratch with: four sequences of the default
+/// context, like `glm_stage` and the pp=5 config.
+fn test_owned() -> IndexerOwned {
+    let config = EngineConfig::default();
+    glm_budget::glm_indexer_owned(4, config.max_context, config.block_size)
+}
 
 /// Deterministic pseudo-random numbers (LCG), so failures reproduce.
 struct Lcg(u64);
@@ -152,10 +159,11 @@ fn deepseek_on_equal_cards_keeps_todays_even_split_and_block_count() {
 #[test]
 fn glm_kv_and_state_bytes_follow_the_cache_layouts() {
     let cfg = glm_config().unwrap();
-    // Latent 512 x FP16 per token, plus one 128-wide FP16 pooled key per 4 tokens (64 B / token).
+    // Latent 512 x INT8 and 8 FP32 scales per token, plus one 128-wide INT8 pooled key with 2
+    // scales per 4 tokens (544 B per block of 4 tokens).
     assert_eq!(
         glm_budget::mla_kv_bytes_per_block(&cfg, 16),
-        16 * 512 * 2 + 4 * 128 * 2
+        16 * (512 + 8 * 4) + 4 * (128 + 2 * 4)
     );
     // Key and gate ring of the indexer: (pool 4 + k) rounded up to a multiple of 4 tokens.
     assert_eq!(glm_budget::mla_slot_bytes(&cfg, 0), 2 * 4 * 128 * 2);
@@ -192,10 +200,10 @@ fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
     assert_eq!(pp.layer_counts(), vec![9, 7, 7, 11, 11]);
     assert_eq!(pp.bottleneck_stage, 4);
     // The scratch arena (buffers of different phases share memory) frees enough for the planner
-    // to keep a chunk of 1024 tokens (8 118 blocks; 5 052 while the MXFP8 scales were FP32 instead
-    // of E8M0 bytes); started at 512, the same plan holds 11 193 blocks (8 127 with FP32 scales).
+    // to keep a chunk of 1024 tokens (9 508 blocks); started at 512 the same plan holds 15 297. The
+    // FP16 cache held 5 052 and 8 127 blocks (52 224 B per block on the bottleneck stage).
     assert_eq!(plan.prefill_chunk, 1024);
-    assert_eq!(pp.num_kv_blocks(), 8_118);
+    assert_eq!(pp.num_kv_blocks(), 9_508);
     let at_512 = SM70ExecutionPlan::resolve(
         &EngineConfig {
             prefill_chunk: 512,
@@ -206,7 +214,7 @@ fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
     )
     .unwrap();
     assert_eq!(at_512.prefill_chunk, 512);
-    assert_eq!(at_512.pp_stages.as_ref().unwrap().num_kv_blocks(), 11_193);
+    assert_eq!(at_512.pp_stages.as_ref().unwrap().num_kv_blocks(), 15_297);
     assert_eq!(plan.vram.num_kv_blocks, pp.num_kv_blocks());
     assert_eq!(pp.stages[4].num_kv_blocks, Some(pp.num_kv_blocks()));
     // The stage cards follow the device list order.
@@ -216,7 +224,7 @@ fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
     assert!(
         pp.stages
             .iter()
-            .all(|s| s.num_kv_blocks.is_some_and(|b| b >= 8_118))
+            .all(|s| s.num_kv_blocks.is_some_and(|b| b >= 9_508))
     );
     assert!(plan.to_string().contains("s4=GPU2 layers 34..45"));
     assert!(plan.to_string().contains("<- bottleneck"));
@@ -290,10 +298,10 @@ fn glm_stage_budget_reserves_the_indexer_score_buffer() {
 #[test]
 fn indexer_score_rows_follow_the_budget() {
     let budget = glm_budget::INDEXER_SCORES_BUDGET_BYTES;
-    // 511088 / 4 pools of 4 B per row: 131 rows of 4096 fit 64 MiB.
+    // 511088 / 4 pools of 2 B (FP16) per row: 262 rows of 4096 fit 64 MiB.
     let rows = glm_budget::indexer_score_rows(4096, 511088 / 4, budget);
-    assert_eq!(rows, 131);
-    assert!(rows as u64 * (511088 / 4) as u64 * 4 <= budget);
+    assert_eq!(rows, 262);
+    assert!(rows as u64 * (511088 / 4) as u64 * 2 <= budget);
     // Short contexts score all rows at once; a row wider than the budget still gets one.
     assert_eq!(glm_budget::indexer_score_rows(4096, 2048, budget), 4096);
     assert_eq!(glm_budget::indexer_score_rows(4096, 1 << 30, budget), 1);
@@ -603,7 +611,7 @@ fn glm_stage_budget_reserves_the_scratch_the_runner_allocates() {
     // Layers 10..17: five KDA and two MLA layers, no dense MLP.
     let (middle, layers) = glm_stage(10, 7, false);
     assert!(!layers.has_dense && layers.has_kda && layers.has_mla);
-    let scratch = glm_stage_scratch_bytes(&dims, &layers, tokens, cap);
+    let scratch = glm_stage_scratch_bytes(&dims, &layers, tokens, cap, test_owned());
     assert_eq!(scratch.dense, Default::default());
     assert_eq!(
         middle.activation_workspace_bytes,
@@ -613,7 +621,7 @@ fn glm_stage_budget_reserves_the_scratch_the_runner_allocates() {
     // Layers 0..10 hold dense layers and so pay for the dense MLP scratch; 35..45 hold the head.
     let (first, first_layers) = glm_stage(0, 10, false);
     assert!(first_layers.has_dense);
-    let first_scratch = glm_stage_scratch_bytes(&dims, &first_layers, tokens, cap);
+    let first_scratch = glm_stage_scratch_bytes(&dims, &first_layers, tokens, cap, test_owned());
     assert!(first_scratch.dense.gate_up > 0);
     assert_eq!(
         first.activation_workspace_bytes,
@@ -623,7 +631,8 @@ fn glm_stage_budget_reserves_the_scratch_the_runner_allocates() {
     let head = glm_head_scratch_bytes(4, cfg.hidden_size, cfg.vocab_size).total();
     assert_eq!(
         last.activation_workspace_bytes,
-        (glm_stage_scratch_bytes(&dims, &last_layers, tokens, cap).total() + head) as u64
+        (glm_stage_scratch_bytes(&dims, &last_layers, tokens, cap, test_owned()).total() + head)
+            as u64
             + overhead
     );
 }
@@ -705,6 +714,7 @@ fn pp_stage_reserve_carries_the_scratch_sum_into_the_post_load_recount() {
             &layers,
             tokens,
             glm_budget::INDEXER_SCORES_BUDGET_BYTES as usize,
+            test_owned(),
         );
         let head = if stage.stage + 1 == pp.stages.len() {
             glm_head_scratch_bytes(4, cfg.hidden_size, cfg.vocab_size).total()

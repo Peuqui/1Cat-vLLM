@@ -10,6 +10,8 @@ pub mod config;
 pub mod fixtures;
 mod generic_budget;
 mod glm_budget;
+#[cfg(test)]
+mod glm_int8_budget_tests;
 mod glm_scratch;
 mod glm_weights;
 pub mod inkling2_layout;
@@ -43,20 +45,22 @@ pub use config::{
     KvCodecKind,
 };
 pub use glm_budget::{
-    INDEXER_SCORES_BUDGET_BYTES, glm_state_slots, glm_step_tokens, indexer_ring_tokens,
-    indexer_score_rows, kda_replay_slot_bytes, kda_slot_bytes, mla_kv_bytes_per_block,
-    mla_slot_bytes,
+    GLM_KV_SCALE_GROUP, INDEXER_SCORES_BUDGET_BYTES, check_kv_scale_width, glm_indexer_owned,
+    glm_kv_scale_bytes, glm_kv_value_bytes, glm_max_batch, glm_max_blocks_per_seq, glm_state_slots,
+    glm_step_tokens, indexer_ring_tokens, indexer_score_rows, kda_replay_slot_bytes,
+    kda_slot_bytes, mla_kv_bytes_per_block, mla_slot_bytes,
 };
 pub use glm_scratch::{
-    GLM_ATTN_WORKSPACE_BYTES, GLM_HC_MIX_COLS, GLM_HC_SCALES, GLM_HC_STREAMS, GLM_KDA_GATE_RANK,
-    GLM_PHASE_DENSE, GLM_PHASE_KDA, GLM_PHASE_MLA, GLM_PHASE_MOE, GLM_WORKSPACE_BYTES,
-    GlmHeadScratchBytes, GlmScratchDims, GlmStageLayers, GlmStageScratchBytes,
-    GlmStageScratchLayout, GlmStageScratchSlots, HcScratchBytes, HcScratchSlots, IndexerDims,
-    IndexerScratchBytes, IndexerScratchSlots, KdaScratchBytes, KdaScratchSlots, MlaDims,
-    MlaScratchBytes, MlaScratchSlots, MlpScratchBytes, MlpScratchSlots, MoeScratchBytes,
-    MoeScratchSlots, glm_head_scratch_bytes, glm_stage_scratch_bytes, hc_scratch_bytes,
-    indexer_row_width, indexer_scores_bytes, indexer_scratch_bytes, indexer_topk_pools,
-    kda_bfg_width, kda_scratch_bytes, mla_scratch_bytes, mlp_scratch_bytes, moe_scratch_bytes,
+    GLM_ATTN_WORKSPACE_BYTES, GLM_HC_MIX_COLS, GLM_HC_SCALES, GLM_HC_STREAMS,
+    GLM_INDEXER_SCORE_BYTES, GLM_KDA_GATE_RANK, GLM_PHASE_DENSE, GLM_PHASE_KDA, GLM_PHASE_MLA,
+    GLM_PHASE_MOE, GLM_WORKSPACE_BYTES, GlmHeadScratchBytes, GlmScratchDims, GlmStageLayers,
+    GlmStageScratchBytes, GlmStageScratchLayout, GlmStageScratchSlots, HcScratchBytes,
+    HcScratchSlots, IndexerDims, IndexerOwned, IndexerScratchBytes, IndexerScratchSlots,
+    KdaScratchBytes, KdaScratchSlots, MlaDims, MlaScratchBytes, MlaScratchSlots, MlpScratchBytes,
+    MlpScratchSlots, MoeScratchBytes, MoeScratchSlots, glm_head_scratch_bytes,
+    glm_stage_scratch_bytes, hc_scratch_bytes, indexer_row_width, indexer_scores_bytes,
+    indexer_scratch_bytes, indexer_topk_pools, kda_bfg_width, kda_scratch_bytes, mla_scratch_bytes,
+    mlp_scratch_bytes, moe_scratch_bytes,
 };
 pub use glm_weights::{
     GlmPackedTensor, ONECW_TENSOR_ALIGN, glm_arena_bytes, glm_embedding_tensor, glm_head_tensors,
