@@ -148,7 +148,7 @@ pub(super) fn build_standard_logprobs(
 }
 
 /// Assembles accepted-token `Option<TokenLogprobInfo>` entries aligned 1:1 with the packed
-/// `accepted_tokens` vector returned by `StageStepReply::Verify6Dspark`.
+/// `accepted_tokens` vector returned by `StageStepReply::VerifySpec`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_verify_accepted_logprobs(
     step: &PpStepWire,

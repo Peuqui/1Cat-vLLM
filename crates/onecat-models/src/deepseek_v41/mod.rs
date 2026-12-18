@@ -42,9 +42,10 @@ use onecat_ops::{DeviceBuffer, DevicePtr, Event, PinnedBuf, Stream};
 use onecat_plan::AccelerationProfile;
 use onecat_weights::WeightArena;
 
+use crate::SpecProfile;
 use crate::blocks::{StepDeviceStaging, UnifiedLmHead};
 
-pub use types::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, DraftTicket};
+pub use stage_impl::dspark_spec_profile;
 
 use engram_host::{EngramDmaRing, EngramTicket, SharedEngramHost};
 use types::{DeepseekV41Layer, DsparkDrafter};
@@ -137,6 +138,7 @@ pub struct DeepseekV41Rank {
     d_kv_copy_dst: DeviceBuffer,      // [max_batch * 2] i32
     h_kv_copy_src: PinnedBuf<i32>,    // [max_batch * 2] pinned i32
     h_kv_copy_dst: PinnedBuf<i32>,    // [max_batch * 2] pinned i32
+    spec_profile: SpecProfile,
     verify_save_c2: bool,
     dspark: Option<DsparkDrafter>,
 

@@ -19,8 +19,8 @@ mod accel_context;
 mod accel_spec;
 
 use accel_context::AccelContext;
-pub use accel_spec::pack_has_dflash2;
 pub(crate) use accel_spec::{OnecwPackProbe, probe_onecw_pack, spec_dynamic_active};
+pub use accel_spec::{locate_draft_dir, pack_has_dflash2};
 
 macro_rules! impl_display_from_as_str {
     ($($ty:ty),+ $(,)?) => {

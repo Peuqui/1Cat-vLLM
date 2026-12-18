@@ -16,7 +16,7 @@ use onecat_plan::{AccelDecision, SpecAccelPolicy};
 use onecat_weights::{LoadOptions, WeightArena};
 use tracing::{info, warn};
 
-use crate::blocks::{BucketedGraphRunner, GraphBucketPolicy};
+use crate::blocks::{BucketedGraphRunner, DraftD2hRing, DraftD2hSlot, GraphBucketPolicy};
 use crate::{LinearWeight, StepInput};
 
 use super::DeepseekV41Rank;
@@ -25,8 +25,8 @@ use super::types::{
     DSPARK_MAX_DRAFT_BATCH, DSPARK_META_I32_LEN, DSPARK_META_MAX_DT, DSPARK_META_OFF_ANCHORS,
     DSPARK_META_OFF_MARKOV_PREV, DSPARK_META_OFF_POSITIONS, DSPARK_META_OFF_SLOTS,
     DSPARK_META_OFF_TOKENS, DSPARK_NOISE_TOKEN_ID, DSPARK_NUM_EXPERTS, DSPARK_NUM_LAYERS,
-    DSPARK_RING_LEN, DSPARK_TOP_K, DSPARK_VERIFY_K, DSV41_SLIDING_WINDOW, DraftD2hRing,
-    DraftD2hSlot, DsparkDrafter, DsparkLayer, MhcWeights, MoeWeights, prepack_fp8_qpn8_in_place,
+    DSPARK_RING_LEN, DSPARK_TOP_K, DSPARK_VERIFY_K, DSV41_SLIDING_WINDOW, DsparkDrafter,
+    DsparkLayer, MhcWeights, MoeWeights, prepack_fp8_qpn8_in_place,
 };
 
 impl DeepseekV41Rank {

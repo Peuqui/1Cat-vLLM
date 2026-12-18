@@ -181,9 +181,9 @@ pub(super) fn pp_coordinator_loop(
             (Vec::new(), Vec::new())
         };
 
-        // Always allow DSpark5 at step granularity; `PpCoordinator::execute_step_multi` isolates
+        // Always allow speculation at step granularity; `PpCoordinator::execute_step_multi` isolates
         // individual masked / logprobs / top_k>64 sequences per-seq without stalling other seqs.
-        let allow_dspark = true;
+        let allow_spec = true;
         let step_offset = step_counter;
         step_counter = step_counter.wrapping_add(1);
 
@@ -242,8 +242,8 @@ pub(super) fn pp_coordinator_loop(
         let PpStepResult {
             accepted_per_seq,
             logprobs,
-            is_dspark_round,
-        } = match pp_coord.execute_step_multi(wire, allow_dspark) {
+            is_spec_round,
+        } = match pp_coord.execute_step_multi(wire, allow_spec) {
             Ok(res) => res,
             Err(e) => {
                 error!(error = %e, "PP multi-node step failed");
@@ -252,16 +252,16 @@ pub(super) fn pp_coordinator_loop(
         };
         let step_s = t_step.elapsed().as_secs_f64();
 
-        let has_multi_token = is_dspark_round || accepted_per_seq.iter().any(|v| v.len() > 1);
+        let has_multi_token = is_spec_round || accepted_per_seq.iter().any(|v| v.len() > 1);
         let commit_stats = if scheduled.input.is_pure_decode && has_multi_token {
             let cs = scheduler.commit_pp_spec_step(
                 &scheduled,
                 &accepted_per_seq,
                 logprobs.as_deref(),
-                is_dspark_round,
+                is_spec_round,
                 &tokenizer,
             );
-            if is_dspark_round {
+            if is_spec_round {
                 mtp_rounds += cs.mtp_rounds as u64;
                 mtp_accepted_tokens += cs.mtp_accepted_tokens as u64;
                 spec_telemetry.record_spec_batch(

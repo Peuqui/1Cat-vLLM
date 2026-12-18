@@ -5,10 +5,9 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use onecat_models::StepInput;
-use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K};
 
-use super::adaptive_verify::{DSPARK_MAX_CONCURRENCY, PrefetchedVerifyResult};
-use super::coordinator::{PpCoordinator, is_dsv41_eos};
+use super::adaptive_verify::{PrefetchedVerifyResult, draft_block_of};
+use super::coordinator::PpCoordinator;
 use super::radix_sync::{
     StandardReassembled, plan_micro_batches, reassemble_standard_with_logprobs,
 };
@@ -266,23 +265,24 @@ impl PpCoordinator {
             .last_mut()
             .ok_or_else(|| anyhow::anyhow!("PP coordinator has no downstream stage"))?;
         let (tag, reply) = read_frame(last_sock)
-            .context("failed reading DSpark5 verify reply from final stage")?;
+            .context("failed reading speculative verify reply from final stage")?;
         if tag != TAG_TOKENS {
             bail!("expected TAG_TOKENS from final PP stage, got tag {tag}");
         }
         let (mb_id, decoded) = StageStepReply::decode_tagged(&reply)?;
         match decoded {
-            StageStepReply::Verify6Dspark {
+            StageStepReply::VerifySpec {
                 accepted_counts,
                 accepted_tokens,
                 new_drafts,
                 ..
             } => Ok((mb_id, accepted_counts, accepted_tokens, new_drafts)),
-            other => bail!("unexpected reply {other:?} for DSpark5 verify step"),
+            other => bail!("unexpected reply {other:?} for speculative verify step"),
         }
     }
 
     pub(super) fn drain_in_flight(&mut self) -> Result<()> {
+        let verify_k_cap = self.spec_verify_k();
         while let Some(mb) = self.in_flight.pop_front() {
             let (reply_mb_id, accepted_counts, accepted_tokens, new_drafts) =
                 self.read_verify_reply()?;
@@ -293,22 +293,16 @@ impl PpCoordinator {
                 );
             }
             let vb = mb.seqs.len();
-            let verify_k = mb.verify_k.clamp(1, DSPARK_VERIFY_K);
+            let verify_k = mb.verify_k.clamp(1, verify_k_cap);
             let mut tok_off = 0usize;
             for (s_idx, seq) in mb.seqs.iter().enumerate() {
                 let acc_cnt = (accepted_counts[s_idx] as usize).clamp(1, verify_k);
                 let acc_slice = &accepted_tokens[tok_off..tok_off + acc_cnt];
                 tok_off += acc_cnt;
+                self.observe_verify_round(seq.slot, acc_cnt, verify_k);
 
-                let drafts_arr = if new_drafts.len() == vb * DSPARK_BLOCK_SIZE {
-                    let mut d = [0i32; DSPARK_BLOCK_SIZE];
-                    d.copy_from_slice(
-                        &new_drafts[s_idx * DSPARK_BLOCK_SIZE..(s_idx + 1) * DSPARK_BLOCK_SIZE],
-                    );
-                    Some(d)
-                } else {
-                    None
-                };
+                let drafts_arr =
+                    draft_block_of(&new_drafts, vb, verify_k_cap - 1, s_idx).map(<[i32]>::to_vec);
 
                 if seq.slot >= 0 && (seq.slot as usize) < self.spec_slots.len() {
                     let st = &mut self.spec_slots[seq.slot as usize];
@@ -330,9 +324,9 @@ impl PpCoordinator {
 
     pub(super) fn in_flight_matches_step(&self, step: &PpStepWire) -> bool {
         let b = step.input.num_seqs as usize;
-        if !self.dspark_enabled
+        if self.spec.is_none()
             || !step.input.is_pure_decode
-            || b > DSPARK_MAX_CONCURRENCY
+            || b > self.spec_max_concurrency()
             || !step.input.reset_state_slots.is_empty()
         {
             return false;
@@ -378,10 +372,12 @@ impl PpCoordinator {
         if slot < 0 || (slot as usize) >= self.spec_slots.len() {
             return false;
         }
-        if acc_slice.iter().any(|&t| is_dsv41_eos(t)) {
+        if let Some(spec) = &self.spec
+            && acc_slice.iter().any(|&t| spec.profile().is_stop_token(t))
+        {
             return false;
         }
-        let draft_k = verify_k.clamp(1, DSPARK_VERIFY_K).saturating_sub(1);
+        let draft_k = verify_k.clamp(1, self.spec_verify_k()).saturating_sub(1);
         if next_pos + (draft_k as i32) >= self.graph_max_kv_len {
             return false;
         }
@@ -407,7 +403,7 @@ impl PpCoordinator {
         step_offset: u64,
     ) -> Result<PpStepWire> {
         let vb = specs.len();
-        let vk = verify_k.clamp(1, DSPARK_VERIFY_K);
+        let vk = verify_k.clamp(1, self.spec_verify_k());
         let draft_k = vk - 1;
         let total_toks = vb * vk;
         let pure_greedy = base.is_pure_greedy();

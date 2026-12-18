@@ -16,12 +16,12 @@ const EXT_BLOCK_TABLE_DELTA: u8 = 1 << 4;
 const EXT_KNOWN_MASK: u8 =
     EXT_LOGIT_BIAS | EXT_TOKEN_MASK | EXT_LOGPROBS | EXT_STATE_COPIES | EXT_BLOCK_TABLE_DELTA;
 
-/// Result of one coordinated PP step (standard prefill/decode, Jump-Forward, or DSpark5 verify).
+/// Result of one coordinated PP step (standard prefill/decode, Jump-Forward, or speculative verify).
 #[derive(Debug, Clone)]
 pub(crate) struct PpStepResult {
     pub accepted_per_seq: Vec<Vec<i32>>,
     pub logprobs: Option<Vec<Option<TokenLogprobInfo>>>,
-    pub is_dspark_round: bool,
+    pub is_spec_round: bool,
 }
 
 #[derive(Debug, Default)]
@@ -396,7 +396,7 @@ pub(super) struct StageReadyReport {
     pub(super) captured_buckets: Vec<usize>,
     pub(super) captured_verify_buckets: Vec<usize>,
     pub(super) captured_verify_shapes: Vec<(usize, usize)>,
-    pub(super) has_dspark: bool,
+    pub(super) has_draft: bool,
     pub(super) boot_s: f64,
     pub(super) pread_h2d_s: f64,
     pub(super) broadcast_s: f64,
@@ -424,7 +424,7 @@ impl StageReadyReport {
             w.u32(vb as u32);
             w.u32(vk as u32);
         }
-        w.u8(u8::from(self.has_dspark));
+        w.u8(u8::from(self.has_draft));
         w.f64(self.boot_s);
         w.f64(self.pread_h2d_s);
         w.f64(self.broadcast_s);
@@ -457,7 +457,7 @@ impl StageReadyReport {
             let vk = r.u32()? as usize;
             captured_verify_shapes.push((vb, vk));
         }
-        let has_dspark = r.u8()? != 0;
+        let has_draft = r.u8()? != 0;
         let boot_s = r.f64()?;
         let pread_h2d_s = r.f64()?;
         let broadcast_s = r.f64()?;
@@ -477,7 +477,7 @@ impl StageReadyReport {
             captured_buckets,
             captured_verify_buckets,
             captured_verify_shapes,
-            has_dspark,
+            has_draft,
             boot_s,
             pread_h2d_s,
             broadcast_s,

@@ -23,11 +23,15 @@ mod qwen4_budget;
 mod scratch_layout;
 #[cfg(test)]
 mod scratch_layout_tests;
+mod spec_policy;
+#[cfg(test)]
+mod spec_policy_tests;
 mod vram_budget;
 
 pub use accel::{
     AccelDecision, AccelerationProfile, AccelerationRegistry, CommAccelPolicy, GemmAccelPolicy,
-    LmHeadAccelPolicy, LmHeadTop1Policy, MoeAccelPolicy, SpecAccelPolicy, pack_has_dflash2,
+    LmHeadAccelPolicy, LmHeadTop1Policy, MoeAccelPolicy, SpecAccelPolicy, locate_draft_dir,
+    pack_has_dflash2,
 };
 pub use backend::{
     ArchBackend, BackendCapabilities, resolve_backend_library, resolve_backend_library_with_env,
@@ -70,4 +74,5 @@ pub use scratch_layout::{
     PersistentScratch, PhasedScratch, SCRATCH_ALIGN, ScratchLayout, ScratchLife, ScratchPhase,
     ScratchPlacement, ScratchSlot, scratch_aligned,
 };
+pub use spec_policy::{ThroughputRule, VerifyLengthConfig, VerifyLengthParams, VerifyLengthRule};
 pub use vram_budget::{DEFAULT_AUTO_MAX_CONCURRENCY, format_tight_capacity_warning};

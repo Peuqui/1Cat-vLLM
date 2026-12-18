@@ -6,14 +6,13 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use onecat_models::PP_ASYNC_MAX_TOKENS;
-use onecat_models::deepseek_v41::DSPARK_BLOCK_SIZE;
 use onecat_models::{StepInput, VisionStepInput};
 
 use crate::request::TokenLogprobInfo;
 
 use super::coordinator::PpCoordinator;
 use super::wire::{
-    PpStepWire, PpWireFrame, STEP_MODE_PREFILL_DSPARK, STEP_MODE_PREFILL_DSPARK_CTX_ONLY,
+    PpStepWire, PpWireFrame, STEP_MODE_PREFILL_CTX_ONLY, STEP_MODE_PREFILL_SPEC,
     STEP_MODE_STANDARD, StageStepReply, TAG_STEP, TAG_TOKENS, read_frame, write_frame,
 };
 
@@ -26,7 +25,7 @@ struct PrefillSubChunk {
 }
 
 impl PpCoordinator {
-    /// Drains all outstanding intermediate `STEP_MODE_PREFILL_DSPARK_CTX_ONLY` replies from
+    /// Drains all outstanding intermediate `STEP_MODE_PREFILL_CTX_ONLY` replies from
     /// the final PP stage so TCP framing, KV slots, and GPU streams stay 100% synchronized
     /// across prefill -> decode / reset / slot-release / shutdown transitions.
     pub(super) fn drain_in_flight_prefill(&mut self) -> Result<()> {
@@ -59,11 +58,11 @@ impl PpCoordinator {
     /// - Standalone short prompts (`num_seqs == 1`, `is_output_step`, `2048..=4096` tok, no prior
     ///   in-flight stream) split across `pp_size` stages (`512..1024` tok) for low single-req TTFT.
     /// - Output-producing chunks drain all in-flight replies and reassemble exact per-sequence
-    ///   tokens, DSpark drafts, and logprobs.
+    ///   tokens, drafts, and logprobs.
     pub(super) fn run_pipelined_prefill(
         &mut self,
         step: &PpStepWire,
-        use_dspark: bool,
+        use_spec: bool,
     ) -> Result<StageStepReply> {
         let num_seqs = step.input.num_seqs as usize;
         let total_tokens = step.input.num_tokens as usize;
@@ -99,9 +98,9 @@ impl PpCoordinator {
                 self.take_maintenance();
             let prefix_deltas = self.take_prefix_deltas();
             let mode = if !is_output_step {
-                STEP_MODE_PREFILL_DSPARK_CTX_ONLY
-            } else if use_dspark {
-                STEP_MODE_PREFILL_DSPARK
+                STEP_MODE_PREFILL_CTX_ONLY
+            } else if use_spec {
+                STEP_MODE_PREFILL_SPEC
             } else {
                 STEP_MODE_STANDARD
             };
@@ -189,8 +188,9 @@ impl PpCoordinator {
         self.in_flight_prefill_replies = 0;
 
         let mut out_tokens = vec![0i32; num_seqs];
-        let mut out_drafts = if use_dspark && is_output_step {
-            vec![0i32; num_seqs * DSPARK_BLOCK_SIZE]
+        let draft_block = self.spec_verify_k().saturating_sub(1);
+        let mut out_drafts = if use_spec && is_output_step {
+            vec![0i32; num_seqs * draft_block]
         } else {
             Vec::new()
         };
@@ -229,7 +229,7 @@ impl PpCoordinator {
                             out_logprobs[si] = Some(lp);
                         }
                     }
-                    StageStepReply::PrefillDspark {
+                    StageStepReply::PrefillSpec {
                         tokens,
                         drafts,
                         logprobs,
@@ -237,10 +237,9 @@ impl PpCoordinator {
                         if let Some(&tok) = tokens.first() {
                             out_tokens[si] = tok;
                         }
-                        if drafts.len() == DSPARK_BLOCK_SIZE
-                            && (si + 1) * DSPARK_BLOCK_SIZE <= out_drafts.len()
+                        if drafts.len() == draft_block && (si + 1) * draft_block <= out_drafts.len()
                         {
-                            out_drafts[si * DSPARK_BLOCK_SIZE..(si + 1) * DSPARK_BLOCK_SIZE]
+                            out_drafts[si * draft_block..(si + 1) * draft_block]
                                 .copy_from_slice(&drafts);
                             *has_any_drafts = true;
                         }
@@ -282,9 +281,9 @@ impl PpCoordinator {
                     (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
                 };
             let mode = if !item.emits_output {
-                STEP_MODE_PREFILL_DSPARK_CTX_ONLY
-            } else if use_dspark {
-                STEP_MODE_PREFILL_DSPARK
+                STEP_MODE_PREFILL_CTX_ONLY
+            } else if use_spec {
+                STEP_MODE_PREFILL_SPEC
             } else {
                 STEP_MODE_STANDARD
             };
@@ -338,8 +337,8 @@ impl PpCoordinator {
         }
         self.in_flight_prefill_slots.clear();
 
-        if use_dspark && has_any_drafts {
-            Ok(StageStepReply::PrefillDspark {
+        if use_spec && has_any_drafts {
+            Ok(StageStepReply::PrefillSpec {
                 tokens: out_tokens,
                 drafts: out_drafts,
                 logprobs: out_logprobs,

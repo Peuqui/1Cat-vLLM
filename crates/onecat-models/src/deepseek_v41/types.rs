@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 constants, layer schedule, weight descriptors, and FP8 QPN8 helpers.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
@@ -12,7 +12,7 @@ use onecat_ops::{
 };
 use onecat_weights::WeightArena;
 
-use crate::blocks::BucketedGraphRunner;
+use crate::blocks::{BucketedGraphRunner, DraftD2hRing};
 use crate::{LinearWeight, PP_RING_SLOTS};
 
 use super::engram::EngramGpuWeights;
@@ -35,8 +35,11 @@ pub(super) const DSV41_ENGRAM_PAD_TOKEN_ID: usize = 2;
 pub(super) const DSV41_IMAGE_TOKEN_ID: i32 = 129_264;
 pub(super) const DSV41_ENGRAM_PREAD_THREADS: usize = 32;
 
-pub const DSPARK_BLOCK_SIZE: usize = 5;
-pub const DSPARK_VERIFY_K: usize = 6;
+pub(super) const DSPARK_BLOCK_SIZE: usize = 5;
+pub(super) const DSPARK_VERIFY_K: usize = 6;
+const _: () = assert!(DSPARK_VERIFY_K == DSPARK_BLOCK_SIZE + 1);
+/// Largest decode batch that speculates over PP (`C=1..64`).
+pub(super) const DSPARK_MAX_PP_CONCURRENCY: usize = 64;
 pub(super) const DSPARK_NOISE_TOKEN_ID: i32 = 128799;
 pub(super) const DSPARK_RING_LEN: i32 = 256;
 pub(super) const DSPARK_NUM_LAYERS: usize = 3;
@@ -292,62 +295,6 @@ pub(super) struct DsparkLayer {
     pub(super) wo_b: LinearWeight,
     pub(super) attn_sink: DevicePtr,
     pub(super) moe: MoeWeights,
-}
-
-pub(super) struct DraftD2hSlot {
-    pub(super) ev_d2h_done: Event,
-    pub(super) h_buf: PinnedBuf<i32>,
-    pub(super) h_vtoks: PinnedBuf<i32>,
-}
-
-pub(super) struct DraftD2hRing {
-    pub(super) slots: [Mutex<DraftD2hSlot>; PP_RING_SLOTS],
-}
-
-/// Async rank-0 handle returned by `dspark_enqueue_draft_5` / `dspark_enqueue_draft_5_gpu_greedy`
-/// so Stage 3's reply thread waits for `copy_stream` D2H while Rank 0 immediately submits the
-/// next micro-batch onto `compute_stream`.
-pub struct DraftTicket {
-    pub(super) slot: usize,
-    pub(super) actual_b: usize,
-    pub(super) eff_steps: usize,
-    pub(super) vtoks_len: usize,
-    pub(super) ring: Arc<DraftD2hRing>,
-}
-
-impl DraftTicket {
-    /// Blocks until the queued `copy_stream` D2H completes and returns `(vtoks, [actual_b * 5] drafts)`.
-    pub fn finish_with_vtoks(self) -> Result<(Vec<i32>, Vec<i32>)> {
-        if self.actual_b == 0 || self.eff_steps == 0 {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        let guard = self.ring.slots[self.slot & 1]
-            .lock()
-            .map_err(|_| anyhow::anyhow!("DraftTicket slot mutex poisoned"))?;
-        guard.ev_d2h_done.sync()?;
-        let vtoks = if self.vtoks_len > 0 {
-            guard.h_vtoks[..self.vtoks_len].to_vec()
-        } else {
-            Vec::new()
-        };
-        let h = &guard.h_buf;
-        let drafts = if self.eff_steps >= DSPARK_BLOCK_SIZE {
-            h[..self.actual_b * DSPARK_BLOCK_SIZE].to_vec()
-        } else {
-            let mut out = vec![0i32; self.actual_b * DSPARK_BLOCK_SIZE];
-            for s in 0..self.actual_b {
-                out[s * DSPARK_BLOCK_SIZE..s * DSPARK_BLOCK_SIZE + self.eff_steps]
-                    .copy_from_slice(&h[s * self.eff_steps..(s + 1) * self.eff_steps]);
-            }
-            out
-        };
-        Ok((vtoks, drafts))
-    }
-
-    /// Blocks until the queued `copy_stream` D2H completes and returns `[actual_b * 5]` draft IDs.
-    pub fn finish(self) -> Result<Vec<i32>> {
-        Ok(self.finish_with_vtoks()?.1)
-    }
 }
 
 pub(super) struct DsparkDrafter {
