@@ -100,11 +100,20 @@ fn owned_block_lists_live_in_the_mla_phase() {
 /// their share of the blocks, see `pp_stages_prefix_tests.rs`) at the chunks 1024 and 512, requested
 /// explicitly (the chunk the planner keeps by itself is `pp_stages_tests.rs`). The layer split of the
 /// FP16 cache stays; the bottleneck stage (three MLA layers) holds 27 744 B per block instead of
-/// 52 224 B. It keeps 404.4 MiB for KV at chunk 1024 (46 951.9 MiB usable, 45 234.0 MiB of MXFP8
+/// 52 224 B. It kept 404.4 MiB for KV at chunk 1024 (46 951.9 MiB usable, 45 234.0 MiB of MXFP8
 /// weights, 1 313.5 MiB of scratch and state) and 557.5 MiB at chunk 512: 15 280 blocks against
 /// 8 118 of the FP16 cache at chunk 1024, 21 069 against 11 193 at chunk 512. The FP16 cache had 5 052
 /// and 8 127 blocks with the float block scales (weights 45 386.8 MiB), which the MXFP8 byte scales
 /// shrank by 152.8 MiB.
+///
+/// The six-bit expert scales (`GLM_EXPERT_SCALES`) take 105.75 MiB less per MoE layer: 342 097 920 B
+/// of scale planes against 452 984 832 B of FP8 raster (288 experts x 4096 rows x (1 + 3 x 256 / 4) B
+/// for w13 and x (1 + 3 x 128 / 4) B for w2, against 1 B per 16 values). The split 9,7,7,11,11 holds
+/// 6, 7, 7, 11 and 11 MoE layers, so the stages lose 634.5, 740.25, 740.25, 1 163.25 and 1 163.25
+/// MiB of weights. The bottleneck stage 4 (27 744 B per block) gains 1 163.25 MiB / 27 744 B =
+/// 43 965.2 blocks: 15 280 + 43 965 = 59 245 at chunk 1024 and 65 033 at chunk 512 (21 069 + 43 965
+/// is one more: the counts are floors of different remainders). Stage 0 (18 496 B per block) gains
+/// 634.5 MiB / 18 496 B = 35 971 blocks.
 #[test]
 fn glm_pp5_holds_about_twice_the_blocks_of_the_fp16_cache() {
     let cards = [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)];
@@ -128,14 +137,14 @@ fn glm_pp5_holds_about_twice_the_blocks_of_the_fp16_cache() {
     let block_bytes: Vec<u64> = pp.stages.iter().map(|s| s.kv_block_bytes).collect();
     assert_eq!(block_bytes, vec![18_496, 18_496, 9_248, 27_744, 27_744]);
     assert_eq!(plan.prefill_chunk, 1024);
-    assert_eq!(pp.num_kv_blocks(), 15_280);
+    assert_eq!(pp.num_kv_blocks(), 59_245);
     assert_eq!(plan.vram.num_kv_blocks, pp.num_kv_blocks());
     assert_eq!(
         resolve(512).pp_stages.as_ref().unwrap().num_kv_blocks(),
-        21_069
+        65_033
     );
     // The first stage has the room: 18 496 B blocks in the bytes 34 816 B blocks had.
-    assert_eq!(pp.stages[0].num_kv_blocks, Some(216_026));
+    assert_eq!(pp.stages[0].num_kv_blocks, Some(216_026 + 35_971));
 }
 
 /// A latent or pooled-key width the 64-value scale groups do not tile is refused, not sized with

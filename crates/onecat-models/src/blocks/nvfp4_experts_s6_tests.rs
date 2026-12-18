@@ -12,9 +12,8 @@ use onecat_ops::moe as ops_moe;
 use onecat_ops::{
     DeviceBuffer, ONECAT_NVFP4_SCALES_FP8, ONECAT_NVFP4_SCALES_S6_PLANES, OnecatMoeNvfp4PrepackDesc,
 };
-use onecat_weights::nvfp4_layout::{
-    Nvfp4ExpertShape, Nvfp4ExpertStage, Nvfp4ExpertTarget, Nvfp4Scales,
-};
+use onecat_plan::Nvfp4Scales;
+use onecat_weights::nvfp4_layout::{Nvfp4ExpertShape, Nvfp4ExpertStage, Nvfp4ExpertTarget};
 use onecat_weights::onecw_writer::OnecwFile;
 use onecat_weights::scale_planes::{encode_scale_planes, plane_bytes_per_expert};
 

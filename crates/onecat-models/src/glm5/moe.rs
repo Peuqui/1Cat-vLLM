@@ -11,7 +11,6 @@ use onecat_ops::{
 };
 use onecat_plan::{ModelConfig, MoeScratchSlots, moe_scratch_bytes};
 use onecat_weights::WeightArena;
-use onecat_weights::nvfp4_layout::Nvfp4Scales;
 
 use super::{Glm5Exec, Glm5GatedMlp, Glm5MlpScratch, Glm5Workspace};
 use crate::blocks::moe_dispatch::{MoeExperts, MoeForwardArgs};
@@ -231,9 +230,9 @@ impl Glm5MoeLayer {
     }
 }
 
-/// Brings NVFP4 `experts` into the layout of the card: RAW experts are prepacked, experts the
-/// loader already converted for the card stay. Anything else is an error, never a silent fallback
-/// to the slow RAW kernel.
+/// Brings NVFP4 `experts` into the layout of the card: RAW experts are prepacked (their scales in
+/// the format the pack tags them with), experts the loader already converted for the card stay.
+/// Anything else is an error, never a silent fallback to the slow RAW kernel.
 fn prepack_experts(
     experts: &mut MoeExperts,
     prepack: &mut Nvfp4ExpertsPrepack,
@@ -246,6 +245,7 @@ fn prepack_experts(
         w2_scales,
         ref mut layout,
         ref mut vec4_interleaved,
+        scales,
         num_experts,
         hidden_size,
         inter_size,
@@ -266,7 +266,7 @@ fn prepack_experts(
             num_experts,
             hidden_size,
             inter_size,
-            Nvfp4Scales::Fp8,
+            scales,
             stream,
         )?;
         *layout = target.layout;

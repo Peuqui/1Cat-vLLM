@@ -56,6 +56,8 @@ mod runner_stage;
 #[cfg(test)]
 mod runner_tests;
 #[cfg(test)]
+mod s6_identity_tests;
+#[cfg(test)]
 mod scratch_budget_tests;
 #[cfg(test)]
 mod scratch_overlap_tests;

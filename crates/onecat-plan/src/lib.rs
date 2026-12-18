@@ -18,6 +18,7 @@ pub mod inkling2_layout;
 pub mod lane;
 mod layer_types;
 pub mod model_config;
+mod nvfp4_scales;
 pub mod plan;
 mod pp_stages;
 mod quantized_layers;
@@ -69,6 +70,7 @@ pub use glm_weights::{
 pub use inkling2_layout::Inkling2CacheLayout;
 pub use lane::{PrefillLanePlan, PrefillLaneTier};
 pub use model_config::{LayerKind, ModelConfig, ModelFamily, QuantScheme};
+pub use nvfp4_scales::{GLM_EXPERT_SCALES, Nvfp4Scales, QWEN4_EXPERT_SCALES};
 pub use plan::{
     ContextCapacityBounds, DEFAULT_GRAPH_BUCKETS, EMBED_TOKENS_TENSOR, KernelSelection,
     SM70ExecutionPlan, VramBudget,

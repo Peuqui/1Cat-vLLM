@@ -25,25 +25,16 @@
 // depend on the data.
 
 use anyhow::{Result, bail, ensure};
+use onecat_plan::Nvfp4Scales;
 
 /// Largest span `max - min` of one row that six bits carry.
 pub const MAX_ROW_SPAN: u8 = 63;
 /// Scale bytes from this value on are not finite positive e4m3 values.
 pub const FIRST_INVALID_BYTE: u8 = 0x7F;
 
-fn check_shape(rows: usize, groups: usize) -> Result<()> {
-    ensure!(
-        groups > 0 && groups.is_multiple_of(4),
-        "scale planes need a group count divisible by 4, got {groups}"
-    );
-    ensure!(rows > 0, "scale planes need at least one row");
-    Ok(())
-}
-
 /// Bytes of one expert in the raw layout: `rows * (1 + 3 * groups / 4)`.
 pub fn plane_bytes_per_expert(rows: usize, groups: usize) -> Result<usize> {
-    check_shape(rows, groups)?;
-    Ok(rows * (1 + 3 * groups / 4))
+    Nvfp4Scales::S6Planes.bytes_per_expert(rows, groups)
 }
 
 /// Encodes `scales` (`[experts][rows][groups]` e4m3 bytes) into the raw layout, expert after expert.

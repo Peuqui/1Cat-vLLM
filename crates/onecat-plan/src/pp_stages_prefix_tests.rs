@@ -149,65 +149,74 @@ fn blocks_with_slots(slots: usize) -> usize {
 /// Each snapshot slot costs the bottleneck stage (stage 0: eight KDA layers of 4 341 760 B state each,
 /// 34 734 080 B) about 1 878 blocks of its 18 496 B (two INT8 MLA layers), 30 000 tokens of the pool:
 /// the numbers the planner trades context against. The FP16 cache (34 816 B blocks, 998 blocks per
-/// slot) held 27 354 blocks without slots.
+/// slot) held 27 354 blocks without slots. The six-bit expert scales took 105.75 MiB off each of the
+/// 7 MoE layers of stage 0 (740.25 MiB, 41 966 blocks of 18 496 B): 59 228 + 41 966 = 101 194 blocks
+/// without slots, the cost of a slot is unchanged.
 #[test]
 fn glm_snapshot_slots_cost_about_nineteen_hundred_blocks_each_on_five_cards() {
     let blocks: Vec<usize> = (0..=4).map(blocks_with_slots).collect();
-    assert_eq!(blocks, vec![59_228, 57_350, 55_472, 53_594, 51_716]);
+    assert_eq!(blocks, vec![101_194, 99_316, 97_438, 95_560, 93_682]);
 }
 
 /// The context request comes first; the memory it leaves becomes snapshot slots (at most the
 /// shared cap of 16), and without a request the model's own context is kept and the rest is slots.
-/// The INT8 cache doubled the blocks, so the cap is reached up to about 420 000 tokens; the
-/// requests below it are the ones the slots are not capped at.
+/// The INT8 cache doubled the blocks, and the six-bit expert scales gave the stages back 740 MiB
+/// (stage 0 holds 101 194 blocks without slots, 59 228 before), so the cap is reached up to about
+/// 1 150 000 tokens; the requests below it are the ones the slots are not capped at. Each slot costs
+/// 1 878 blocks (`glm_snapshot_slots_cost_about_nineteen_hundred_blocks_each_on_five_cards`).
 #[test]
 fn glm_snapshot_slots_are_what_the_requested_context_leaves() {
-    // 900 000 tokens need 56 251 blocks: one slot fits (57 338), the second (55 460) would not.
-    let at_900k = five_card_plan(900_000, 1, true).unwrap();
-    assert_eq!(slots_blocks_context(&at_900k), (1, 57_338, 900_000));
-    // 800 000 tokens need 50 001 blocks: four slots fit (51 706), the fifth would not.
-    let at_800k = five_card_plan(800_000, 1, true).unwrap();
-    assert_eq!(slots_blocks_context(&at_800k), (4, 51_706, 800_000));
-    // 500 000 tokens need 31 251 blocks: fourteen slots fit (32 930), the fifteenth would not.
-    let at_500k = five_card_plan(500_000, 1, true).unwrap();
-    assert_eq!(slots_blocks_context(&at_500k), (14, 32_930, 500_000));
-    // 400 000 tokens need 25 001 blocks: the memory beyond them would hold more than the cap of
-    // sixteen slots, which are reserved (29 176 blocks).
-    let at_400k = five_card_plan(400_000, 1, true).unwrap();
-    assert_eq!(slots_blocks_context(&at_400k), (16, 29_176, 400_000));
+    // 1 500 000 tokens need 93 751 blocks: three slots fit (95 540), the fourth (93 662) would not.
+    let at_1500k = five_card_plan(1_500_000, 1, true).unwrap();
+    assert_eq!(slots_blocks_context(&at_1500k), (3, 95_540, 1_500_000));
+    // 1 400 000 tokens need 87 501 blocks: seven slots fit (88 030), the eighth (86 152) would not.
+    let at_1400k = five_card_plan(1_400_000, 1, true).unwrap();
+    assert_eq!(slots_blocks_context(&at_1400k), (7, 88_030, 1_400_000));
+    // 1 200 000 tokens need 75 001 blocks: thirteen slots fit (76 765), the fourteenth (74 887)
+    // would not.
+    let at_1200k = five_card_plan(1_200_000, 1, true).unwrap();
+    assert_eq!(slots_blocks_context(&at_1200k), (13, 76_765, 1_200_000));
+    // 1 100 000 tokens need 68 751 blocks: the memory beyond them (2 382 blocks) would hold more
+    // than one slot, but the cap of sixteen slots is reached, which are reserved (71 133 blocks).
+    let at_1100k = five_card_plan(1_100_000, 1, true).unwrap();
+    assert_eq!(slots_blocks_context(&at_1100k), (16, 71_133, 1_100_000));
     // The fixture's model holds 262 144 tokens: the three default slots are reserved first, the
     // rest of the memory beyond that context becomes slots up to the cap.
     let auto = five_card_plan(0, 1, true).unwrap();
-    assert_eq!(slots_blocks_context(&auto), (16, 29_181, 262_144));
+    assert_eq!(slots_blocks_context(&auto), (16, 71_148, 262_144));
     assert!(auto.pp_stages.as_ref().unwrap().prefix_slots >= crate::DEFAULT_PREFIX_SNAPSHOT_SLOTS);
     // Without prefix cache the stages keep all the memory as blocks and have no slots.
     let off = five_card_plan(0, 1, false).unwrap();
-    assert_eq!(slots_blocks_context(&off), (0, 59_228, 262_144));
+    assert_eq!(slots_blocks_context(&off), (0, 101_194, 262_144));
 }
 
 /// A context the pool cannot hold even with one snapshot slot per sequence fails at planning. With
-/// one slot the pool holds up to 1 059 904 tokens (the plan then halves the chunk to 512), so
-/// 1 080 000 tokens fail, while the cache-less plan keeps 68 123 blocks for them. Four sequences
-/// need four slots: the ceiling is 879 072 tokens, and 900 000 fit without the cache (62 455 blocks).
+/// one slot the pool holds up to 1 731 232 tokens (108 202 blocks; the plan then halves the chunk to
+/// 512), so 1 750 000 tokens fail, while the cache-less plan keeps 110 081 blocks for them (its own
+/// ceiling is 1 761 264 tokens). Four sequences need four slots: the ceiling is 1 549 936 tokens, and
+/// 1 600 000 fit without the cache (104 383 blocks). Before the six-bit expert scales the ceilings
+/// were 1 059 904 and 879 072 tokens.
 #[test]
 fn glm_context_beyond_the_floor_of_one_slot_per_sequence_fails_loudly() {
-    let error = five_card_plan(1_080_000, 1, true).unwrap_err().to_string();
+    let error = five_card_plan(1_750_000, 1, true).unwrap_err().to_string();
     assert!(
-        error.contains("requested max_context=1080000 exceeds maximum possible GPU KV capacity"),
+        error.contains("requested max_context=1750000 exceeds maximum possible GPU KV capacity"),
         "{error}"
     );
-    assert!(five_card_plan(1_080_000, 1, false).is_ok());
+    assert!(error.contains("1731232 tokens"), "{error}");
+    assert!(five_card_plan(1_750_000, 1, false).is_ok());
     // Four sequences need four slots; the same request fits without the cache's slots.
-    assert!(five_card_plan(900_000, 4, true).is_err());
-    assert!(five_card_plan(900_000, 4, false).is_ok());
+    assert!(five_card_plan(1_600_000, 4, true).is_err());
+    assert!(five_card_plan(1_600_000, 4, false).is_ok());
 }
 
 /// Every stage reserves exactly its KDA layers' snapshots; nothing else changes.
 #[test]
 fn glm_snapshot_slots_cost_the_stages_exactly_their_kda_state() {
     let cfg = glm_config().unwrap();
-    let on = five_card_plan(850_000, 1, true).unwrap();
-    let off = five_card_plan(850_000, 1, false).unwrap();
+    // 1 500 000 tokens leave room for exactly the three default slots (see above).
+    let on = five_card_plan(1_500_000, 1, true).unwrap();
+    let off = five_card_plan(1_500_000, 1, false).unwrap();
     let (pp_on, pp_off) = (
         on.pp_stages.as_ref().unwrap(),
         off.pp_stages.as_ref().unwrap(),

@@ -8,8 +8,9 @@
 // tensor to `ONECW_TENSOR_ALIGN` bytes in the arena.
 //
 // Packed formats of one layer:
-//   - experts (NVFP4): `weight_packed` 0.5 B per value, `weight_scale` FP8 1 B per 16 values,
-//     `weight_scale_2` FP32 per expert;
+//   - experts (NVFP4): `weight_packed` 0.5 B per value, `weight_scale` in `GLM_EXPERT_SCALES`
+//     (six-bit planes: `rows * (1 + 3 * groups / 4)` B per expert, a quarter below the FP8 raster
+//     of 1 B per 16 values), `weight_scale_2` FP32 per expert;
 //   - MXFP8 linears: FP8 weight 1 B per value, E8M0 scale byte per 1 x 32 values;
 //   - block-128 FP8 linears: FP8 weight 1 B per value, FP32 scale per 128 x 128 values;
 //   - everything else (indexer projections, `kv_b_proj` halves, `mlp.gate`, `in_proj_bfg_a`,
@@ -20,6 +21,7 @@ use anyhow::{Result, bail};
 
 use crate::glm_scratch::{GLM_HC_MIX_COLS, GLM_HC_SCALES, GLM_HC_STREAMS, GLM_KDA_GATE_RANK};
 use crate::model_config::{LayerKind, ModelConfig};
+use crate::nvfp4_scales::GLM_EXPERT_SCALES;
 use crate::plan::EMBED_TOKENS_TENSOR;
 use crate::pp_stages::StageShare;
 use crate::quantized_layers::{LM_HEAD_MODULE, LinearFormat, TEXT_MODEL_PREFIX};
@@ -271,7 +273,7 @@ impl<'a> Tensors<'a> {
             );
             self.push(
                 &format!("mlp.experts.{name}.weight_scale"),
-                experts * rows * (cols / NVFP4_GROUP),
+                experts * GLM_EXPERT_SCALES.bytes_per_expert(rows, cols / NVFP4_GROUP)?,
             );
             self.fp32(&format!("mlp.experts.{name}.weight_scale_2"), experts);
         }
@@ -416,14 +418,19 @@ mod tests {
         );
         assert_eq!(size_of(&t, "layers.10.hc_attn_fn"), 24 * 16384 * 2);
         assert_eq!(size_of(&t, "layers.10.self_attn.dt_bias"), 8192 * 4);
-        // NVFP4 experts: 0.5 B per value, FP8 scale per 16, FP32 global scale per expert.
+        // NVFP4 experts: 0.5 B per value, six-bit scale planes of `rows * (1 + 3 * groups / 4)` B
+        // per expert, FP32 global scale per expert.
         assert_eq!(
             size_of(&t, "layers.10.mlp.experts.w13.weight_packed"),
             288 * 4096 * 2048
         );
         assert_eq!(
             size_of(&t, "layers.10.mlp.experts.w13.weight_scale"),
-            288 * 4096 * 256
+            288 * 4096 * (1 + 3 * 256 / 4)
+        );
+        assert_eq!(
+            size_of(&t, "layers.10.mlp.experts.w2.weight_scale"),
+            288 * 4096 * (1 + 3 * 128 / 4)
         );
         assert_eq!(
             size_of(&t, "layers.10.mlp.experts.w2.weight_scale_2"),

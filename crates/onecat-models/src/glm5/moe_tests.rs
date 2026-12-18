@@ -11,7 +11,9 @@ use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceMutPtr, DevicePtr, Session};
 use onecat_plan::ModelConfig;
-use onecat_weights::nvfp4_layout::nvfp4_prepack_layout;
+use onecat_plan::Nvfp4Scales;
+use onecat_weights::nvfp4_layout::{expert_scales_of, nvfp4_prepack_layout};
+use onecat_weights::scale_planes::decode_scale_planes;
 use onecat_weights::{LoadOptions, WeightArena};
 use rayon::prelude::*;
 
@@ -94,17 +96,23 @@ impl<'a> Nvfp4Experts<'a> {
         gscale: f32,
     ) -> Result<Vec<f32>> {
         let codes_len = rows * cols / 2;
-        let scales_len = rows * cols / FP4_BLOCK;
+        let scale_name = format!("{}.{part}.weight_scale", self.prefix);
         let codes = self.gpu.tensor(
             &format!("{}.{part}.weight_packed", self.prefix),
             e * codes_len,
             codes_len,
         )?;
-        let scales = self.gpu.tensor(
-            &format!("{}.{part}.weight_scale", self.prefix),
-            e * scales_len,
-            scales_len,
-        )?;
+        // The pack's dtype tag says whether the scales are an FP8 raster or six-bit planes.
+        let (scale_meta, _) = self.gpu.arena.get(&scale_name)?;
+        let experts = scale_meta.shape[0] as usize;
+        let groups = cols / FP4_BLOCK;
+        let format = expert_scales_of(scale_meta, experts, rows as i32, cols as i32)?;
+        let per_expert = format.bytes_per_expert(rows, groups)?;
+        let stored = self.gpu.tensor(&scale_name, e * per_expert, per_expert)?;
+        let scales = match format {
+            Nvfp4Scales::Fp8 => stored,
+            Nvfp4Scales::S6Planes => decode_scale_planes(&stored, 1, rows, groups)?,
+        };
         let mut out = vec![0f32; rows * cols];
         out.par_chunks_mut(cols).enumerate().for_each(|(row, dst)| {
             for (col, value) in dst.iter_mut().enumerate() {
