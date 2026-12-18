@@ -522,7 +522,7 @@ fn locate_draft_dir_finds_the_sidecar_beside_and_inside_the_target_pack() {
     let pack = root.join("pack");
     fs::create_dir_all(&pack).unwrap();
     assert_eq!(
-        super::accel_spec::locate_draft_dir_with(&pack, None),
+        super::accel_spec::locate_draft_dir(&pack),
         None,
         "no sidecar yet"
     );
@@ -530,49 +530,38 @@ fn locate_draft_dir_finds_the_sidecar_beside_and_inside_the_target_pack() {
     let beside = root.join("dsv41_dspark");
     fs::create_dir_all(&beside).unwrap();
     assert_eq!(
-        super::accel_spec::locate_draft_dir_with(&pack, None),
+        super::accel_spec::locate_draft_dir(&pack),
         None,
         "a directory without rank0.1cw is no pack"
     );
     fs::write(beside.join("rank0.1cw"), b"x").unwrap();
-    assert_eq!(
-        super::accel_spec::locate_draft_dir_with(&pack, None),
-        Some(beside)
-    );
+    assert_eq!(super::accel_spec::locate_draft_dir(&pack), Some(beside));
 
     let inside = pack.join("dspark");
     fs::create_dir_all(&inside).unwrap();
     fs::write(inside.join("rank0.1cw"), b"x").unwrap();
     assert_eq!(
-        super::accel_spec::locate_draft_dir_with(&pack, None),
+        super::accel_spec::locate_draft_dir(&pack),
         Some(inside),
         "the pack's own sidecar wins"
     );
     let _ = fs::remove_dir_all(&root);
 }
 
+/// The drafter location comes from the pack alone. Run with `ONECAT_DSPARK_DIR` pointing at a
+/// directory that holds a `rank0.1cw` to prove the environment no longer decides it.
 #[test]
-fn locate_draft_dir_prefers_a_valid_explicit_directory() {
+fn locate_draft_dir_ignores_the_environment() {
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let root = std::env::temp_dir().join(format!(
-        "onecat_locate_explicit_{}_{}",
+    let pack = std::env::temp_dir().join(format!(
+        "onecat_locate_env_{}_{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    let pack = root.join("pack");
-    let explicit = root.join("elsewhere");
-    fs::create_dir_all(pack.join("dspark")).unwrap();
-    fs::create_dir_all(&explicit).unwrap();
-    fs::write(pack.join("dspark").join("rank0.1cw"), b"x").unwrap();
+    fs::create_dir_all(pack.join("empty")).unwrap();
     assert_eq!(
-        super::accel_spec::locate_draft_dir_with(&pack, Some(explicit.clone())),
-        Some(pack.join("dspark")),
-        "an explicit directory without rank0.1cw is skipped"
+        super::accel_spec::locate_draft_dir(&pack.join("empty")),
+        None
     );
-    fs::write(explicit.join("rank0.1cw"), b"x").unwrap();
-    assert_eq!(
-        super::accel_spec::locate_draft_dir_with(&pack, Some(explicit.clone())),
-        Some(explicit)
-    );
-    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&pack);
 }

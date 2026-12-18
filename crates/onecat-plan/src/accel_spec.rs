@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::Value;
-use tracing::warn;
 
 use crate::config::EngineConfig;
 use crate::model_config::{ModelConfig, ModelFamily};
@@ -327,27 +326,11 @@ fn config_has_num_mtp_layers(config: &EngineConfig, model_cfg: &ModelConfig) -> 
         .is_some_and(|n| n > 0)
 }
 
-/// Directory of the sidecar drafter pack next to a target pack: `ONECAT_DSPARK_DIR` when it holds a
-/// `rank0.1cw`, else `dspark` or `dsv41_dspark` beside or inside `pack_dir`. The one place that
-/// knows where drafter packs live; the plan and the PP stage loader both ask it.
+/// Directory of the sidecar drafter pack next to a target pack: `dspark` or `dsv41_dspark` inside
+/// `pack_dir` or beside it, whichever holds a `rank0.1cw`. The one place that knows where drafter
+/// packs live; the plan and the PP stage loader both ask it. Nothing outside the pack's own
+/// location decides it: a drafter elsewhere is linked into one of these places.
 pub fn locate_draft_dir(pack_dir: &Path) -> Option<PathBuf> {
-    let explicit = std::env::var_os("ONECAT_DSPARK_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    locate_draft_dir_with(pack_dir, explicit)
-}
-
-/// [`locate_draft_dir`] with the explicit directory given instead of read from the environment.
-pub(super) fn locate_draft_dir_with(pack_dir: &Path, explicit: Option<PathBuf>) -> Option<PathBuf> {
-    if let Some(dir) = explicit {
-        if dir.join("rank0.1cw").is_file() {
-            return Some(dir);
-        }
-        warn!(
-            dir = %dir.display(),
-            "ONECAT_DSPARK_DIR does not contain rank0.1cw; falling back to relative drafter paths"
-        );
-    }
     let mut dirs = vec![pack_dir.join("dspark"), pack_dir.join("dsv41_dspark")];
     if let Some(parent) = pack_dir.parent() {
         dirs.push(parent.join("dspark"));

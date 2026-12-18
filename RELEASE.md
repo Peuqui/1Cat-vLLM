@@ -50,7 +50,7 @@
 | `VLLM_SM70_*` env vars | Typed CLI flags (`onecat plan --model ... --json`) | Zero env-var zoo (`EngineConfig <= 25` fields) |
 | `--kv-cache-dtype fp8_e5m2` | `--kv-codec fp16\|int8\|fp8\|nvfp4` | Inspect effective plan with `onecat plan --json` |
 | Python pre-check / `nvidia-smi` | `onecat doctor --json` | Checks ABI `20300`, SM70 clocks, ECC, NVLink topology |
-| DeepSeek Engram / DSpark paths | Local `<pack>/engram`, `<pack>/dspark`, or `ONECAT_ENGRAM_DIR` / `ONECAT_DSPARK_DIR` | Zero hardcoded cluster NAS/NVMe paths |
+| DeepSeek Engram / DSpark paths | Local `<pack>/engram`, `<pack>/dspark`, or `ONECAT_ENGRAM_DIR` | Zero hardcoded cluster NAS/NVMe paths |
 
 ---
 
