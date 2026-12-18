@@ -8,16 +8,16 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use onecat_models::deepseek_v41::{DSPARK_VERIFY_K, PdStageKvView};
+use onecat_models::deepseek_v41::PdStageKvView;
 use onecat_models::{
-    DraftTicket, PP_RING_SLOTS, PipelineStage, PipelineStageVisitor, StageBuilder,
+    DraftTicket, PP_RING_SLOTS, PipelineStage, PipelineStageVisitor, SpecProfile, StageBuilder,
     visit_pipeline_stage,
 };
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, Event, ONECAT_NCCL_ID_BYTES, PinnedBuf, Session, Stream,
     stream_sync,
 };
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
+use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, locate_draft_dir};
 use onecat_weights::{LoadTimings, SharedHostTensors, WeightArena};
 use tracing::{error, info};
 
@@ -29,7 +29,7 @@ use super::pd_xfer::PdStageXferPool;
 use super::radix_sync::StageRadixReplica;
 use super::stage_cmd_bus::{StageCmdBus, StageRankCmd};
 use super::stage_step::execute_pp_rank_step;
-use super::stage_worker_init::{locate_dspark_dir, stage_rank_init};
+use super::stage_worker_init::stage_rank_init;
 use super::wire::{PpWireFrame, StageReadyReport, StageStepReply};
 
 pub(super) type RecvRingInfo = ([DeviceMutPtr; PP_RING_SLOTS], DeviceMutPtr, usize, usize);
@@ -41,7 +41,8 @@ pub(super) struct StageRankInit {
     pub(super) captured_buckets: Vec<usize>,
     pub(super) captured_verify_buckets: Vec<usize>,
     pub(super) captured_verify_shapes: Vec<(usize, usize)>,
-    pub(super) has_dspark: bool,
+    pub(super) has_draft: bool,
+    pub(super) spec_profile: Option<SpecProfile>,
     pub(super) has_vision_tower: bool,
     pub(super) usable_kv_blocks: usize,
     pub(super) usable_gdn_slots: usize,
@@ -98,17 +99,17 @@ pub(super) struct StageAsyncState {
 }
 
 /// Per-rank execution result sent to `StageReplyCollector`; Stage 3 Rank 0 returns
-/// `PendingVerifyDspark` immediately after enqueueing `copy_stream` D2H so Rank 0 can submit the
+/// `PendingVerifySpec` immediately after enqueueing `copy_stream` D2H so Rank 0 can submit the
 /// next micro-batch onto `compute_stream` with zero CPU wait while the reply thread syncs D2H.
 pub(super) enum StageRankReply {
     Ready(StageStepReply),
-    PendingVerifyDspark {
+    PendingVerifySpec {
         accepted_counts: Vec<i32>,
         accepted_tokens: Vec<i32>,
         logprobs: Vec<Option<TokenLogprobInfo>>,
         ticket: DraftTicket,
     },
-    PendingVerifyDsparkGreedy {
+    PendingVerifySpecGreedy {
         verify_k: usize,
         input_token_ids: Vec<i32>,
         ticket: DraftTicket,
@@ -149,27 +150,27 @@ impl StageReplyCollector {
         }
         match rank0_reply {
             Some(StageRankReply::Ready(reply)) => Ok(reply),
-            Some(StageRankReply::PendingVerifyDspark {
+            Some(StageRankReply::PendingVerifySpec {
                 accepted_counts,
                 accepted_tokens,
                 logprobs,
                 ticket,
             }) => {
                 let new_drafts = ticket.finish()?;
-                Ok(StageStepReply::Verify6Dspark {
+                Ok(StageStepReply::VerifySpec {
                     accepted_counts,
                     accepted_tokens,
                     new_drafts,
                     logprobs,
                 })
             }
-            Some(StageRankReply::PendingVerifyDsparkGreedy {
+            Some(StageRankReply::PendingVerifySpecGreedy {
                 verify_k,
                 input_token_ids,
                 ticket,
             }) => {
                 let (vtoks, new_drafts) = ticket.finish_with_vtoks()?;
-                let vk = verify_k.clamp(1, DSPARK_VERIFY_K);
+                let vk = verify_k.max(1);
                 let b = vtoks.len() / vk;
                 let mut accepted_counts = Vec::with_capacity(b);
                 let mut accepted_tokens = Vec::with_capacity(vtoks.len());
@@ -182,7 +183,7 @@ impl StageReplyCollector {
                     accepted_counts.push(acc as i32);
                     accepted_tokens.extend_from_slice(&vtoks[base..base + acc]);
                 }
-                Ok(StageStepReply::Verify6Dspark {
+                Ok(StageStepReply::VerifySpec {
                     accepted_counts,
                     accepted_tokens,
                     new_drafts,
@@ -206,6 +207,8 @@ pub(super) struct LocalPpStagePool {
     next_async_recv_gen: u64,
     threads: Vec<JoinHandle<()>>,
     pub(super) has_vision_tower: bool,
+    /// Speculator description of this stage; `None` when its runner has no speculator.
+    pub(super) spec_profile: Option<SpecProfile>,
     pub(super) report: StageReadyReport,
 }
 
@@ -234,12 +237,12 @@ impl LocalPpStagePool {
             config.pp_stage,
         )?;
         // All TP ranks must agree on the same sidecar before entering collectives.
-        let dspark_dir = if config.mtp_steps > 0 && config.pp_stage + 1 == config.pp_size {
-            locate_dspark_dir(&config.pack_dir)
+        let draft_dir = if config.mtp_steps > 0 && config.pp_stage + 1 == config.pp_size {
+            locate_draft_dir(&config.pack_dir)
         } else {
             None
         };
-        if let Some(dir) = &dspark_dir {
+        if let Some(dir) = &draft_dir {
             WeightArena::validate_pack(dir, world_size, 1, 0)?;
         }
         let mut sessions = Vec::with_capacity(world_size);
@@ -336,7 +339,7 @@ impl LocalPpStagePool {
                 send_stream,
                 recv_shared,
                 config: config.clone(),
-                dspark_dir: dspark_dir.clone(),
+                draft_dir: draft_dir.clone(),
                 model_cfg: model_cfg.clone(),
                 plan: plan.clone(),
                 tp_barrier: Arc::clone(&tp_barrier),
@@ -436,8 +439,9 @@ impl LocalPpStagePool {
         let captured_buckets = reports[0].captured_buckets.clone();
         let captured_verify_buckets = reports[0].captured_verify_buckets.clone();
         let captured_verify_shapes = reports[0].captured_verify_shapes.clone();
-        let has_dspark = reports.iter().all(|r| r.has_dspark);
+        let has_draft = reports.iter().all(|r| r.has_draft);
         let has_vision_tower = reports.iter().all(|r| r.has_vision_tower);
+        let spec_profile = reports[0].spec_profile.clone();
 
         let pd_xfer_pool = if plan.scheduler.pd_role.is_disaggregated() {
             let mut kv_views = Vec::with_capacity(world_size);
@@ -468,6 +472,7 @@ impl LocalPpStagePool {
             next_async_recv_gen: 0,
             threads,
             has_vision_tower,
+            spec_profile,
             report: StageReadyReport {
                 usable_kv_blocks,
                 usable_gdn_slots,
@@ -476,7 +481,7 @@ impl LocalPpStagePool {
                 captured_buckets,
                 captured_verify_buckets,
                 captured_verify_shapes,
-                has_dspark,
+                has_draft,
                 boot_s,
                 pread_h2d_s,
                 broadcast_s,
@@ -514,8 +519,10 @@ impl LocalPpStagePool {
         let step_seq = self.next_step_seq;
         self.next_step_seq = self.next_step_seq.wrapping_add(1);
         let async_recv_gen = if let Some(ref recv_w) = self.ib_recv_worker {
+            let verify_k_cap = self.spec_profile.as_ref().map_or(1, SpecProfile::verify_k);
             let (_, xfer_tokens, is_async) = resolve_step_graph_and_xfer(
                 &frame,
+                verify_k_cap,
                 |b| self.report.captured_buckets.contains(&b),
                 |vb, vk| self.report.captured_verify_shapes.contains(&(vb, vk)),
             );
@@ -587,7 +594,7 @@ struct SpawnRank {
     send_stream: Option<Stream>,
     recv_shared: Option<Arc<PpIbRecvShared>>,
     config: EngineConfig,
-    dspark_dir: Option<std::path::PathBuf>,
+    draft_dir: Option<std::path::PathBuf>,
     model_cfg: ModelConfig,
     plan: SM70ExecutionPlan,
     tp_barrier: Arc<Barrier>,
@@ -616,7 +623,7 @@ impl PipelineStageVisitor for SpawnRank {
                     self.send_stream,
                     self.recv_shared,
                     self.config,
-                    self.dspark_dir,
+                    self.draft_dir,
                     self.model_cfg,
                     self.plan,
                     self.tp_barrier,
@@ -656,7 +663,7 @@ fn stage_rank_worker_main<R: PipelineStage>(
     pp_send_stream: Option<Stream>,
     ib_recv_shared: Option<Arc<PpIbRecvShared>>,
     config: EngineConfig,
-    dspark_dir: Option<std::path::PathBuf>,
+    draft_dir: Option<std::path::PathBuf>,
     model_cfg: ModelConfig,
     plan: SM70ExecutionPlan,
     tp_barrier: Arc<Barrier>,
@@ -675,7 +682,7 @@ fn stage_rank_worker_main<R: PipelineStage>(
         tp_comm.as_ref(),
         dcp_comm,
         &config,
-        dspark_dir.as_deref(),
+        draft_dir.as_deref(),
         &model_cfg,
         &plan,
         &tp_barrier,

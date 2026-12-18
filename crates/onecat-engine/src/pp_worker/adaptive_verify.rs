@@ -1,120 +1,51 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 #1690 Batch-Adaptive Verify Widths & Multi-Block Staging Ring.
+// 1Cat-vLLM 2.0.0 — Speculative verify widths by decode batch regime, verify graph keys, multi-block staging ring.
 
-use onecat_models::PP_ASYNC_MAX_TOKENS;
-use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K};
+use onecat_models::{PP_ASYNC_MAX_TOKENS, SpecProfile};
 
-use super::wire::{PpWireFrame, STEP_MODE_VERIFY6_DSPARK, VERIFY_GRAPH_KEY_BASE};
+use crate::scheduler::VerifyWidthPolicy;
 
-/// Maximum decode concurrency eligible for DSpark5 PP4 pipelined speculative verify (`C=1..64`).
-pub(super) const DSPARK_MAX_CONCURRENCY: usize = 64;
+use super::wire::{PpWireFrame, STEP_MODE_VERIFY_SPEC, VERIFY_GRAPH_KEY_BASE};
 
 /// Number of reserved physical staging blocks per sequence slot (multiple of DCP=4 so each slot
 /// owns 2 staging blocks per DCP shard for zero-broadcast local copy on 16-token boundary crossings).
 pub(super) const STAGING_BLOCKS_PER_SLOT: usize = 8;
 
-/// `#1690` batch-adaptive draft-width breakpoints `(min_total_batch, draft_k)`:
-/// `B=1: 5, B=2: 5, B=4: 4, B=8: 3, B=16: 2, B=32: 2, B=64: 1` (`verify_k = 1 + draft_k`).
-pub(super) const ADAPTIVE_DSPARK_WIDTHS: [(usize, usize); 7] =
-    [(1, 5), (2, 5), (4, 4), (8, 3), (16, 2), (32, 2), (64, 1)];
-
-/// Resolves the active speculative draft width `k_draft` in `1..=DSPARK_BLOCK_SIZE`:
-/// - Track A (`spec_dynamic == false`, `--no-spec-dynamic`): exact Fixed-K (`5`).
-/// - Track B (`spec_dynamic == true`): `#1690` breakpoints `1:5, 2:5, 4:4, 8:3, 16:2, 32:2, 64:1`.
-#[inline]
-pub(super) fn resolve_dspark_draft_width(total_batch: usize, spec_dynamic: bool) -> usize {
-    if !spec_dynamic {
-        return DSPARK_BLOCK_SIZE;
-    }
-    let b = total_batch.max(1);
-    let mut chosen = ADAPTIVE_DSPARK_WIDTHS[0].1;
-    for &(min_b, width) in &ADAPTIVE_DSPARK_WIDTHS {
-        if b >= min_b {
-            chosen = width;
-        } else {
-            break;
-        }
-    }
-    chosen.clamp(1, DSPARK_BLOCK_SIZE)
+/// The draft block of sequence `seq` out of the `batch * block` drafts a reply carries, or `None`
+/// when the reply carries no full block per sequence.
+pub(super) fn draft_block_of(
+    drafts: &[i32],
+    batch: usize,
+    block: usize,
+    seq: usize,
+) -> Option<&[i32]> {
+    (drafts.len() == batch * block).then(|| &drafts[seq * block..(seq + 1) * block])
 }
 
-/// Resolves the baseline target verify query length `verify_k = 1 + draft_width` (`2..=DSPARK_VERIFY_K`).
-#[cfg(test)]
-#[inline]
-pub(super) fn resolve_dspark_verify_k(total_batch: usize, spec_dynamic: bool) -> usize {
-    resolve_dspark_draft_width(total_batch, spec_dynamic) + 1
-}
-
-/// Returns all `(verify_batch, verify_k)` CUDA Graph shapes to capture across PP stages.
-/// Covers `C=1..64` including exact non-power-of-two commercial micro-batch sizes (`3, 5, 6` for
-/// `C=5..6, 9..12`) and Track B 2D acceptance-adaptive widths (`verify_k = 2..6`).
-pub(super) fn verify_capture_shapes(spec_dynamic: bool) -> Vec<(usize, usize)> {
-    let mut shapes = vec![
-        (1, DSPARK_VERIFY_K),
-        (2, DSPARK_VERIFY_K),
-        (3, DSPARK_VERIFY_K),
-        (4, DSPARK_VERIFY_K),
-        (5, DSPARK_VERIFY_K),
-        (6, DSPARK_VERIFY_K),
-        (8, DSPARK_VERIFY_K),
-        (16, DSPARK_VERIFY_K),
-    ];
-    if spec_dynamic {
-        shapes.extend_from_slice(&[
-            (1, 5),
-            (1, 4),
-            (1, 3),
-            (2, 5),
-            (2, 4),
-            (2, 3),
-            (3, 5),
-            (3, 4),
-            (3, 3),
-            (4, 5),
-            (4, 4),
-            (4, 3),
-            (5, 5),
-            (5, 4),
-            (5, 3),
-            (5, 2),
-            (6, 5),
-            (6, 4),
-            (6, 3),
-            (6, 2),
-            (8, 5),
-            (8, 4),
-            (8, 3),
-            (8, 2),
-            (16, 3),
-            (16, 2),
-        ]);
-    }
-    shapes
-}
-
-/// Per-regime EMA controller for Track B (`spec_dynamic == true`) acceptance-aware DSpark5
-/// draft-width promotion/demotion (`±1` around `#1690` base width with cooldown hysteresis).
+/// Per-regime EMA controller for Track B (`spec_dynamic == true`) acceptance-aware draft-width
+/// promotion/demotion (`±1` around the profile's batch-breakpoint width with cooldown
+/// hysteresis). It is the verify-width policy of every profile with `BatchBreakpoints` widths.
 #[derive(Debug, Clone)]
 pub(super) struct AdaptiveVerifyController {
+    profile: SpecProfile,
     fill_ema: [f32; 4],
     delta: [i8; 4],
     cooldown: [u8; 4],
 }
 
-impl Default for AdaptiveVerifyController {
-    fn default() -> Self {
+impl AdaptiveVerifyController {
+    const EMA_ALPHA: f32 = 0.20;
+    const COOLDOWN_ROUNDS: u8 = 6;
+
+    pub(super) fn new(profile: SpecProfile) -> Self {
         Self {
+            profile,
             fill_ema: [0.55; 4],
             delta: [0; 4],
             cooldown: [0; 4],
         }
     }
-}
-
-impl AdaptiveVerifyController {
-    const EMA_ALPHA: f32 = 0.20;
-    const COOLDOWN_ROUNDS: u8 = 6;
 
     #[inline]
     fn regime(total_batch: usize) -> usize {
@@ -126,43 +57,40 @@ impl AdaptiveVerifyController {
         }
     }
 
-    /// Resolves the active verify width `verify_k = 1 + draft_k`.
-    /// Track A (`spec_dynamic == false`) always returns exact `DSPARK_VERIFY_K`.
+    /// Resolves the active draft width `1..=draft_block` of a decode step over `total_batch`
+    /// sequences.
     #[inline]
-    pub(super) fn resolve_verify_k(&self, total_batch: usize, spec_dynamic: bool) -> usize {
-        if !spec_dynamic {
-            return DSPARK_VERIFY_K;
-        }
-        let base_draft = resolve_dspark_draft_width(total_batch, true) as i32;
+    fn draft_width(&self, total_batch: usize) -> usize {
+        let block = self.profile.draft_block();
+        let base_draft = self.profile.draft_width(total_batch, true) as i32;
         let r = Self::regime(total_batch);
         let d = i32::from(self.delta[r]);
         let mb_vb = total_batch.div_ceil(2);
         let allow_promote =
             (4..=8).contains(&total_batch) && mb_vb * ((base_draft as usize) + 2) <= 24;
         let max_d = if allow_promote {
-            (base_draft + 1).min(DSPARK_BLOCK_SIZE as i32)
+            (base_draft + 1).min(block as i32)
         } else {
             base_draft
         };
         let min_d = (base_draft - 1).max(1);
-        let eff_draft = (base_draft + d).clamp(min_d, max_d) as usize;
-        eff_draft + 1
+        (base_draft + d).clamp(min_d, max_d) as usize
     }
 
     /// Updates per-regime acceptance-fill EMA from one completed verify micro-batch and applies
     /// hysteresis-gated `±1` draft-width adaptation for high-acceptance code/JSON or low-acceptance
-    /// high-temperature traffic.
-    pub(super) fn observe(&mut self, total_batch: usize, verify_k: usize, accepted_counts: &[i32]) {
-        let draft_k = verify_k.saturating_sub(1);
-        if draft_k == 0 || accepted_counts.is_empty() {
+    /// high-temperature traffic. `accepted_drafts` holds the drafts each sequence of the
+    /// micro-batch accepted out of the `draft_k` it verified.
+    fn observe(&mut self, total_batch: usize, draft_k: usize, accepted_drafts: &[(u64, usize)]) {
+        if draft_k == 0 || accepted_drafts.is_empty() {
             return;
         }
         let r = Self::regime(total_batch);
-        let sum_draft_acc: f32 = accepted_counts
+        let sum_draft_acc: f32 = accepted_drafts
             .iter()
-            .map(|&c| ((c.max(1) as usize).min(verify_k) - 1) as f32)
+            .map(|&(_, accepted)| accepted.min(draft_k) as f32)
             .sum();
-        let batch_fill = sum_draft_acc / ((accepted_counts.len() * draft_k) as f32);
+        let batch_fill = sum_draft_acc / ((accepted_drafts.len() * draft_k) as f32);
         self.fill_ema[r] =
             self.fill_ema[r] * (1.0 - Self::EMA_ALPHA) + batch_fill * Self::EMA_ALPHA;
         if self.cooldown[r] > 0 {
@@ -170,11 +98,11 @@ impl AdaptiveVerifyController {
             return;
         }
         let ema = self.fill_ema[r];
-        let base_draft = resolve_dspark_draft_width(total_batch, true);
+        let base_draft = self.profile.draft_width(total_batch, true);
         // Never promote a micro-batch across the M <= 24 W2-SG4 fused-MoE cliff (`vb * vk <= 24`).
         let mb_vb = total_batch.div_ceil(2);
         let can_promote = (4..=8).contains(&total_batch)
-            && base_draft < DSPARK_BLOCK_SIZE
+            && base_draft < self.profile.draft_block()
             && mb_vb * (base_draft + 2) <= 24;
         let can_demote = total_batch >= 4 && base_draft >= 2;
         match self.delta[r] {
@@ -206,6 +134,26 @@ impl AdaptiveVerifyController {
     }
 }
 
+impl VerifyWidthPolicy for AdaptiveVerifyController {
+    fn width_for_batch(&self, seq_ids: &[u64]) -> usize {
+        self.draft_width(seq_ids.len())
+    }
+
+    /// The regime estimate folds whole micro-batches (`observe_micro_batch`), not single rounds.
+    fn observe_round(&mut self, _seq_id: u64, _accepted_drafts: usize, _verified_drafts: usize) {}
+
+    fn observe_micro_batch(
+        &mut self,
+        total_batch: usize,
+        verified_drafts: usize,
+        accepted_drafts: &[(u64, usize)],
+    ) {
+        self.observe(total_batch, verified_drafts, accepted_drafts);
+    }
+
+    fn remove_seq(&mut self, _seq_id: u64) {}
+}
+
 /// Deterministic `GraphCache` key for `(verify_batch, verify_k)` verify CUDA Graphs.
 #[inline]
 pub(super) const fn verify_graph_key(vb: usize, verify_k: usize) -> u64 {
@@ -225,6 +173,7 @@ pub(super) const fn engram_pre_graph_key(main_key: u64) -> u64 {
 /// workers so both sides agree 100% on `(graph_key, xfer_tokens, is_async_ring)`.
 pub(super) fn resolve_step_graph_and_xfer<FD, FV>(
     frame: &PpWireFrame,
+    verify_k_cap: usize,
     has_decode: FD,
     has_verify: FV,
 ) -> (Option<(u64, usize)>, i32, bool)
@@ -233,8 +182,8 @@ where
     FV: Fn(usize, usize) -> bool,
 {
     let step = &frame.step;
-    if frame.mode == STEP_MODE_VERIFY6_DSPARK {
-        let verify_k = (step.input.max_q_len as usize).clamp(1, DSPARK_VERIFY_K);
+    if frame.mode == STEP_MODE_VERIFY_SPEC {
+        let verify_k = (step.input.max_q_len as usize).clamp(1, verify_k_cap);
         if let Some(vb) = step.graph_bucket
             && has_verify(vb, verify_k)
         {
@@ -264,15 +213,15 @@ pub(super) struct PrefetchedVerifyResult {
     pub(super) expected_pos: i32,
     pub(super) expected_tok: i32,
     pub(super) accepted_tokens: Vec<i32>,
-    pub(super) new_drafts: Option<[i32; DSPARK_BLOCK_SIZE]>,
+    pub(super) new_drafts: Option<Vec<i32>>,
     /// Positions the verify round that produced this result checked.
     pub(super) verify_len: usize,
 }
 
 #[derive(Debug, Default, Clone)]
 pub(super) struct SpecSlotState {
-    /// Next 5 drafted tokens `[d1..d5]` anchored at `(expected_anchor_pos, expected_anchor_tok)`.
-    pub(super) pending_drafts: Option<(i32, i32, [i32; DSPARK_BLOCK_SIZE])>,
+    /// Next drafted block `[d1..d_block]` anchored at `(expected_anchor_pos, expected_anchor_tok)`.
+    pub(super) pending_drafts: Option<(i32, i32, Vec<i32>)>,
     /// Live `(logical_blk, phys_staging_blk)` mappings holding speculative KV for logical blocks
     /// crossed ahead of scheduler allocation (up to `staging_per_slot` concurrent blocks).
     pub(super) staged_blocks: Vec<(usize, i32)>,
@@ -287,6 +236,20 @@ impl SpecSlotState {
         self.pending_drafts = None;
         self.staged_blocks.clear();
         self.prefetched_result = None;
+    }
+
+    /// The pending draft block as the fixed-width array the PD wire carries; `None` when the slot
+    /// has no drafts or its block is not `N` tokens wide.
+    pub(super) fn pending_wire_drafts<const N: usize>(&self) -> Option<[i32; N]> {
+        let (_, _, block) = self.pending_drafts.as_ref()?;
+        <[i32; N]>::try_from(block.as_slice()).ok()
+    }
+
+    /// Restarts the slot from drafts a remote prefill cluster generated: the sequence's next
+    /// round verifies `drafts` anchored at `(pos, first_token)`.
+    pub(super) fn start_from_remote_drafts(&mut self, pos: i32, first_token: i32, drafts: &[i32]) {
+        self.clear();
+        self.pending_drafts = Some((pos, first_token, drafts.to_vec()));
     }
 
     #[inline]
