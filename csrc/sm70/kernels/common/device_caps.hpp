@@ -22,6 +22,7 @@ struct DeviceCaps {
   bool valid = false;
   int sm = 0;                     // major * 10 + minor, e.g. 70, 75
   size_t max_smem_optin = 0;      // max dynamic shared memory per block (opt-in)
+  int sm_count = 0;               // streaming multiprocessors
 };
 
 inline constexpr int kMaxCapsDevices = 16;
@@ -36,17 +37,19 @@ inline const DeviceCaps& device_caps(int device) {
   std::lock_guard<std::mutex> lock(mu);
   DeviceCaps& caps = table[static_cast<size_t>(device)];
   if (!caps.valid) {
-    int major = 0, minor = 0, smem = 0;
+    int major = 0, minor = 0, smem = 0, sms = 0;
     if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
                                device) != cudaSuccess ||
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor,
                                device) != cudaSuccess ||
         cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin,
-                               device) != cudaSuccess) {
+                               device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) {
       return invalid;
     }
     caps.sm = major * 10 + minor;
     caps.max_smem_optin = static_cast<size_t>(smem);
+    caps.sm_count = sms;
     caps.valid = true;
   }
   return caps;

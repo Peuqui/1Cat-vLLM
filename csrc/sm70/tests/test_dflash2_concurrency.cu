@@ -6,6 +6,11 @@
 //
 // 1. SwiGLU beyond the limits of the former global scratch (more than 1024 rows, more than 16384
 //    columns, more than 32 chunks per row) is bit-identical to the one-CTA-per-row reference.
+// 1b. The SwiGLU picks one of five variants by shape and SM count of the device
+//    (dflash2_silu_dispatch.hpp). Shapes directly at and beside every threshold (the last row
+//    count the chunked variant takes and the next one, the widths of the register, shared memory
+//    and vec8 limits, aligned and unaligned buffers) select the expected variant, every variant
+//    that can run the shape is bit-identical to the reference, and all five variants are hit.
 // 2. Two streams run the SwiGLU concurrently with different data (different row scales): every
 //    launch matches the solo run bit for bit. A scratch shared by both streams (the former global
 //    buffer) corrupts the row scales; the shared run is reported as the sensitivity of this check.
@@ -17,6 +22,8 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups.
 
 #include "dflash2_silu_reference.cuh"
+#include "kernels/common/device_caps.hpp"
+#include "kernels/norm_quant/dflash2_silu_dispatch.hpp"
 #include "onecat/ops_attention.h"
 #include "onecat/ops_norm_quant.h"
 #include "onecat/runtime.h"
@@ -36,6 +43,8 @@
 #include <vector>
 
 namespace {
+
+using onecat::sm70::SiluMulVariant;
 
 int g_failures = 0;
 
@@ -92,15 +101,20 @@ std::vector<T> download(const T* dev, size_t count) {
 struct SiluBuffers {
   int rows = 0;
   int n_cols = 0;
-  half* gate_up = nullptr;
-  half* out = nullptr;
+  half* gate_up = nullptr;  // `misalign_halves` past gate_up_base
+  half* out = nullptr;      // `misalign_halves` past out_base
+  half* gate_up_base = nullptr;
+  half* out_base = nullptr;
   float* scales = nullptr;
   void* scratch = nullptr;
   size_t scratch_bytes = 0;
 };
 
 // `magnitude` scales the data so that the row scales of two buffers differ.
-SiluBuffers make_silu(int rows, int n_cols, int slots, float magnitude, uint32_t seed) {
+// `misalign_halves` > 0 moves gate_up and out off the 16 byte alignment (no vec8 variants).
+// `specials` puts infinities, a NaN and the largest half into the first row.
+SiluBuffers make_silu(int rows, int n_cols, int slots, float magnitude, uint32_t seed,
+                      int misalign_halves = 0, bool specials = false) {
   SiluBuffers b;
   b.rows = rows;
   b.n_cols = n_cols;
@@ -112,9 +126,17 @@ SiluBuffers make_silu(int rows, int n_cols, int slots, float magnitude, uint32_t
     const size_t row = i / (2 * static_cast<size_t>(n_cols));
     host[i] = __float2half(dist(rng) * magnitude * static_cast<float>(1 + row % 5));
   }
-  b.gate_up = device_alloc<half>(gu);
+  if (specials) {
+    host[3] = __float2half(std::numeric_limits<float>::infinity());
+    host[n_cols - 1] = __float2half(-std::numeric_limits<float>::infinity());
+    host[n_cols + 2] = __float2half(std::numeric_limits<float>::quiet_NaN());
+    host[n_cols + 5] = __float2half(65504.0f);
+  }
+  b.gate_up_base = device_alloc<half>(gu + 8);
+  b.gate_up = b.gate_up_base + misalign_halves;
   CUDA_OK(cudaMemcpy(b.gate_up, host.data(), gu * sizeof(half), cudaMemcpyHostToDevice));
-  b.out = device_alloc<half>(static_cast<size_t>(rows) * n_cols * slots);
+  b.out_base = device_alloc<half>(static_cast<size_t>(rows) * n_cols * slots + 8);
+  b.out = b.out_base + misalign_halves;
   b.scales = device_alloc<float>(static_cast<size_t>(rows) * slots);
   b.scratch_bytes = onecat_spec_silu_mul_scratch_bytes(rows, n_cols);
   b.scratch = device_alloc<uint8_t>(b.scratch_bytes);
@@ -124,8 +146,8 @@ SiluBuffers make_silu(int rows, int n_cols, int slots, float magnitude, uint32_t
 }
 
 void free_silu(SiluBuffers& b) {
-  CUDA_OK(cudaFree(b.gate_up));
-  CUDA_OK(cudaFree(b.out));
+  CUDA_OK(cudaFree(b.gate_up_base));
+  CUDA_OK(cudaFree(b.out_base));
   CUDA_OK(cudaFree(b.scales));
   CUDA_OK(cudaFree(b.scratch));
 }
@@ -192,10 +214,174 @@ void test_silu_beyond_former_limits(OnecatStream stream) {
   }
 }
 
+// ---- variant switches -------------------------------------------------------------------------
+
+const char* variant_name(SiluMulVariant v) {
+  switch (v) {
+    case SiluMulVariant::kVec8: return "vec8";
+    case SiluMulVariant::kRowRegisters: return "row-registers";
+    case SiluMulVariant::kRowSharedVec8: return "row-shared-vec8";
+    case SiluMulVariant::kRowReread: return "row-reread";
+    case SiluMulVariant::kChunked: return "chunked";
+  }
+  return "?";
+}
+
+constexpr SiluMulVariant kAllVariants[] = {
+    SiluMulVariant::kVec8, SiluMulVariant::kRowRegisters, SiluMulVariant::kRowSharedVec8,
+    SiluMulVariant::kRowReread, SiluMulVariant::kChunked};
+
+// Runs the library entry and every variant that can run the shape and compares each with the
+// reference. Returns the variant the library entry picked (the selector's answer for the device).
+SiluMulVariant check_silu_variants(const char* name, int rows, int n_cols, bool aligned,
+                                   int sm_count, OnecatStream stream, bool specials = false) {
+  constexpr int kMaxVariants = 5;
+  // Slot 0: reference, slot 1: library entry, slots 2..: forced variants.
+  SiluBuffers b =
+      make_silu(rows, n_cols, 2 + kMaxVariants, 3.0f, 19u, aligned ? 0 : 1, specials);
+  const size_t out_stride = static_cast<size_t>(b.rows) * b.n_cols;
+  CHECK(dflash2_silu_reference::launch(b.gate_up, b.out, b.scales, b.scratch, b.scratch_bytes,
+                                       rows, n_cols, kGateUpScale, 1.0f, stream) == ONECAT_OK,
+        "silu reference %s", name);
+  CHECK(run_silu(b, 1, b.scratch, b.scratch_bytes, 1.0f, stream) == ONECAT_OK, "silu %s: %s",
+        name, onecat_last_error());
+  const bool vec8_aligned = onecat::sm70::silu_vec8_aligned(b.gate_up, b.out, n_cols);
+  CHECK(vec8_aligned == aligned, "silu %s: test buffers have the wrong alignment", name);
+  const SiluMulVariant picked =
+      onecat::sm70::select_silu_mul_variant(rows, n_cols, sm_count, vec8_aligned);
+  std::vector<SiluMulVariant> forced;
+  for (const SiluMulVariant v : kAllVariants) {
+    if (!onecat::sm70::silu_variant_applies(v, n_cols, vec8_aligned)) continue;
+    const int slot = 2 + static_cast<int>(forced.size());
+    CHECK(onecat::sm70::dflash2_silu_mul_launch(
+              v, b.gate_up, b.out + slot * out_stride, b.scales + static_cast<size_t>(slot) * rows,
+              b.scratch, rows, n_cols, kGateUpScale, 1.0f, stream) == ONECAT_OK,
+          "silu %s %s: %s", name, variant_name(v), onecat_last_error());
+    forced.push_back(v);
+  }
+  ONECAT_OK_OR_EXIT(onecat_stream_sync(stream));
+  const SiluBits reference = silu_bits(b, 0);
+  const size_t bad_entry = count_differences(reference, silu_bits(b, 1));
+  CHECK(bad_entry == 0, "silu %s (entry picks %s): %zu bits differ from the reference", name,
+        variant_name(picked), bad_entry);
+  for (size_t i = 0; i < forced.size(); ++i) {
+    const size_t bad = count_differences(reference, silu_bits(b, 2 + static_cast<int>(i)));
+    CHECK(bad == 0, "silu %s variant %s: %zu bits differ from the reference", name,
+          variant_name(forced[i]), bad);
+  }
+  std::printf("[silu] %-44s %-15s %zu differing bits (%zu variants checked)\n", name,
+              variant_name(picked), bad_entry, forced.size());
+  free_silu(b);
+  return picked;
+}
+
+// Largest row count for which the selector picks the chunked variant (0: none up to the limit).
+int last_chunked_rows(int n_cols, bool aligned, int sm_count) {
+  int last = 0;
+  for (int rows = 1; rows <= 4 * sm_count * 8; ++rows) {
+    if (onecat::sm70::select_silu_mul_variant(rows, n_cols, sm_count, aligned) ==
+        SiluMulVariant::kChunked) {
+      last = rows;
+    }
+  }
+  return last;
+}
+
+void test_silu_variant_thresholds(OnecatStream stream) {
+  int device = 0;
+  CUDA_OK(cudaGetDevice(&device));
+  const onecat::sm70::DeviceCaps& caps = onecat::sm70::device_caps(device);
+  CHECK(caps.valid && caps.sm_count > 0, "device caps of device %d", device);
+  const int sm_count = caps.sm_count;
+  std::printf("[silu] device %d: %d SMs\n", device, sm_count);
+  bool hit[5] = {false, false, false, false, false};
+  auto run = [&](const char* label, int rows, int n_cols, bool aligned) {
+    char name[96];
+    std::snprintf(name, sizeof(name), "%s %dx%d%s", label, rows, n_cols, aligned ? "" : " unaligned");
+    const SiluMulVariant v = check_silu_variants(name, rows, n_cols, aligned, sm_count, stream);
+    hit[static_cast<int>(v)] = true;
+    return v;
+  };
+  // Width limits: the register limit, the vec8 alignment, the shared memory limit.
+  struct Width {
+    int n_cols;
+    bool aligned;
+  };
+  const Width widths[] = {
+      {onecat::sm70::kSiluRegisterCols, true},       // vec8 limit
+      {onecat::sm70::kSiluRegisterCols, false},      // register limit
+      {onecat::sm70::kSiluRegisterCols + 8, true},   // above both
+      {onecat::sm70::kSiluRegisterCols + 1, false},
+      {onecat::sm70::kSiluChunk * 8, true},          // whole chunks
+      {onecat::sm70::kSiluSharedMaxCols, true},      // shared memory limit
+      {onecat::sm70::kSiluSharedMaxCols + 8, true},  // above it
+      {12288, true},                                 // GLM
+      {40000, true},
+  };
+  for (const Width& w : widths) {
+    run("width", 8, w.n_cols, w.aligned);
+  }
+  // Row-count switch of the chunked variant, per rule: the last row count it takes and the next.
+  const int rule_cols[] = {onecat::sm70::kSiluChunkedVsSharedVec8.min_cols - 8,
+                           onecat::sm70::kSiluChunkedVsSharedVec8.min_cols, 12288,
+                           onecat::sm70::kSiluSharedMaxCols,
+                           onecat::sm70::kSiluSharedMaxCols + 8, 40000};
+  for (const int n_cols : rule_cols) {
+    const int last = last_chunked_rows(n_cols, true, sm_count);
+    if (last > 0) {
+      CHECK(run("last chunked", last, n_cols, true) == SiluMulVariant::kChunked,
+            "%d columns: selector disagrees with its own last chunked row count", n_cols);
+    }
+    CHECK(run("first row variant", last + 1, n_cols, true) != SiluMulVariant::kChunked,
+          "%d columns, %d rows: still chunked", n_cols, last + 1);
+  }
+  const int unaligned_cols[] = {onecat::sm70::kSiluChunkedVsReread.min_cols - 8,
+                                onecat::sm70::kSiluChunkedVsReread.min_cols, 4096, 12288, 40000};
+  for (const int n_cols : unaligned_cols) {
+    const int last = last_chunked_rows(n_cols, false, sm_count);
+    if (last > 0) {
+      CHECK(run("last chunked", last, n_cols, false) == SiluMulVariant::kChunked,
+            "%d columns unaligned: selector disagrees with its own last chunked row count", n_cols);
+    }
+    CHECK(run("first row variant", last + 1, n_cols, false) != SiluMulVariant::kChunked,
+          "%d columns unaligned, %d rows: still chunked", n_cols, last + 1);
+  }
+  // Rows around the SM count (waves of the row variants).
+  for (const int rows : {sm_count - 1, sm_count, sm_count + 1, 2 * sm_count + 1}) {
+    run("waves", rows, 12288, true);
+    run("waves", rows, 4096, false);
+  }
+  // Infinities, NaN and the largest half in a row travel the same way through every variant that
+  // has the one-CTA-per-row reference. Not for the vec8 variant: it derives the scale from the
+  // exponent bits and disagrees with the reference for rows with infinities (unchanged).
+  for (const int n_cols : {2000, 12288, 40000}) {
+    for (const bool aligned : {true, false}) {
+      if (aligned && n_cols <= onecat::sm70::kSiluRegisterCols) continue;
+      for (const int rows : {2, 200}) {
+        char name[64];
+        std::snprintf(name, sizeof(name), "specials %dx%d%s", rows, n_cols,
+                      aligned ? "" : " unaligned");
+        check_silu_variants(name, rows, n_cols, aligned, sm_count, stream, true);
+      }
+    }
+  }
+  run("narrow vec8", 8, 512, true);
+  run("narrow regs", 8, 2000, false);
+  for (const SiluMulVariant v : kAllVariants) {
+    CHECK(hit[static_cast<int>(v)], "variant %s never selected by the threshold shapes",
+          variant_name(v));
+  }
+}
+
 void test_silu_two_streams(OnecatSession sess, OnecatStream stream) {
-  constexpr int kRows = 32;
+  constexpr int kRows = 8;  // few rows: the chunked variant, the only one that uses the scratch
   constexpr int kCols = 12288;
   constexpr int kBursts = 8;
+  int device = 0;
+  CUDA_OK(cudaGetDevice(&device));
+  CHECK(onecat::sm70::select_silu_mul_variant(kRows, kCols, onecat::sm70::device_caps(device).sm_count,
+                                              true) == SiluMulVariant::kChunked,
+        "the two-stream shape must take the chunked variant, or the scratch is not exercised");
   constexpr int kLaunches = 24;  // per stream and burst, no sync in between
   OnecatStream other = nullptr;
   ONECAT_OK_OR_EXIT(onecat_stream_create(sess, 0, &other));
@@ -471,6 +657,7 @@ int main() {
   std::printf("[device] %s sm_%d%d\n", prop.name, prop.major, prop.minor);
   OnecatStream stream = onecat_session_compute_stream(sess);
   test_silu_beyond_former_limits(stream);
+  test_silu_variant_thresholds(stream);
   test_silu_two_streams(sess, stream);
   test_silu_contracts(stream);
   test_attention_two_streams(sess, stream);
