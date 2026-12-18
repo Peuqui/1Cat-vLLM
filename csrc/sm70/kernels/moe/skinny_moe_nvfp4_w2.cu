@@ -755,6 +755,9 @@ OnecatStatus skinny_nvfp4_w2_impl(const OnecatMoeSkinnyNvfp4W2Desc* d,
     onecat::detail::set_last_error("nvfp4_w2: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
+  const OnecatStatus fmt = onecat::sm70::nvfp4_moe_detail::nvfp4_check_scale_format(
+      d->scale_format, false, "nvfp4_w2");
+  if (fmt != ONECAT_OK) return fmt;
   const bool flagship_hcx = (H == 2048 && I == 128 && tk == 8 && M <= 64);
   const bool flashnext_hcx = (H == 2560 && tk == 10 && M <= 64);
   if (!flagship_hcx && !flashnext_hcx && d->p2p_ll_handle != nullptr) {
@@ -958,6 +961,11 @@ OnecatStatus onecat_moe_nvfp4_grouped_forward(
     onecat::detail::set_last_error("nvfp4_grouped: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
+  // The W2 and prefill kernels cannot read scale planes yet, so the whole call is
+  // rejected instead of running W13 on planes and W2 on bytes.
+  const OnecatStatus fmt = onecat::sm70::nvfp4_moe_detail::nvfp4_check_scale_format(
+      d->scale_format, false, "nvfp4_grouped");
+  if (fmt != ONECAT_OK) return fmt;
   const int32_t act_mode = static_cast<int32_t>(d->activation);
   const int dev_id = resolve_device(sess, stream);
   onecat::detail::ScopedDevice dg(dev_id);

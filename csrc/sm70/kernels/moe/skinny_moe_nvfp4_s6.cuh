@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM 2.1.0 — Six-bit scale planes (scale_format 1) for the V100 VEC4 W13
+// decode kernel.
+//
+// A scale byte is reconstructed as `row_base + delta` with `delta` in 0..63
+// (`crates/onecat-weights/src/scale_planes.rs`); every kernel that reads the
+// planes rebuilds exactly the FP8 byte it read from the raster, so the result
+// is bit-identical to the FP8 kernel and `decode_fp8_scale_pair_pow7` is shared.
+//
+// Card layout "W13 VEC4" (little endian), per expert `N_half / 32` tiles, one
+// tile = 32 gate rows + 32 up rows (the rows a VEC4 lane `l` owns are
+// `tile*32 + qpn2_col_from_lane(l)` in the gate and the up half):
+//
+//   tile (12352 B at G = 256, always 64 + 48 * G bytes)
+//     bases : u16 [32 lanes]         byte 0 of lane l = gate base, byte 1 = up base
+//     words : u32 [G/8 chunks][3][32 lanes]   `[chunk][word][lane]`, one warp load
+//             reads 128 contiguous bytes
+//
+//   A chunk holds 8 consecutive K groups g0..g0+7 (delta = byte - base):
+//     word 0  L0  groups g0+0..g0+3 : gate nibble (delta & 15) of group g0+j at
+//                                     bit 4j, up nibble at bit 4j+16
+//     word 1  L1  groups g0+4..g0+7 : same, j = group - (g0+4)
+//     word 2  H   groups g0+0..g0+7 : gate high bits (delta >> 4, two bits) of
+//                                     group g0+j at bit 2j, up high bits at 2j+16
+//
+// The byte count of a tile equals the raw FP8 raster of the same rows
+// (64 * (1 + 3G/4) = 64 + 48G per tile), so an expert keeps its size.
+// A warp of the kernel owns `iters * 2` consecutive groups, so `iters` must be a
+// multiple of 4 (whole chunks): H % 1024 == 0.
+#pragma once
+
+#include <type_traits>
+
+#include "skinny_moe_nvfp4_common.cuh"
+
+namespace onecat {
+namespace sm70 {
+namespace nvfp4_moe_detail {
+
+constexpr int kS6GroupsPerChunk = 8;
+constexpr int kS6WordsPerChunk = 3;
+constexpr int kS6W13BaseBytes = 64;
+
+// Bytes of one W13 tile for `groups` K groups.
+__host__ __device__ constexpr size_t s6_w13_tile_bytes(int groups) {
+  return kS6W13BaseBytes +
+         static_cast<size_t>(groups / kS6GroupsPerChunk) * kS6WordsPerChunk *
+             32u * sizeof(uint32_t);
+}
+
+// Hidden sizes the W13 decode kernel can read planes for (whole chunks per warp).
+__host__ __device__ constexpr bool s6_w13_hidden_supported(int hidden) {
+  return hidden > 0 && (hidden % 1024) == 0;
+}
+
+// `(v << sh)` for sh >= 0, `(v >> -sh)` otherwise; sh is a compile-time constant.
+template <int SH>
+__device__ __forceinline__ uint32_t s6_shift(uint32_t v) {
+  if constexpr (SH >= 0) {
+    return v << SH;
+  } else {
+    return v >> -SH;
+  }
+}
+
+// FP8 bytes (gate in the low half, up in the high half) of group `2*Q` and
+// `2*Q + 1` of a chunk, then the shared decode to the `fp8 * 2^7` half2 pairs.
+template <int Q>
+__device__ __forceinline__ void s6_w13_decode_iter(uint32_t base2, uint32_t lo,
+                                                   uint32_t hi, half2& scg0,
+                                                   half2& scu0, half2& scg1,
+                                                   half2& scu1) {
+  constexpr int kLoShift = 8 * (Q & 1);
+  constexpr uint32_t kNibbles = 0x000F000Fu;
+  constexpr uint32_t kHighBits = 0x00300030u;
+  // High bits of group 2Q sit at bit 4Q, of group 2Q+1 at bit 4Q+2; both move to
+  // bit 4 (value * 16).
+  const uint32_t p0 = base2 + ((lo >> kLoShift) & kNibbles) +
+                      (s6_shift<4 - 4 * Q>(hi) & kHighBits);
+  const uint32_t p1 = base2 + ((lo >> (kLoShift + 4)) & kNibbles) +
+                      (s6_shift<2 - 4 * Q>(hi) & kHighBits);
+  onecat::sm70::wload::decode_fp8_scale_halves_pow7(p0, scg0, scu0);
+  onecat::sm70::wload::decode_fp8_scale_halves_pow7(p1, scg1, scu1);
+}
+
+// Scale words of one lane of one warp in flight: the chunk being decoded
+// (`lo`/`lo_alt` = L0/L1, `hi` = H) and the prefetch of the next chunk.
+struct S6W13Feed {
+  const uint32_t* words;  // L0 of the chunk being decoded, this lane
+  uint32_t base2;         // gate base | up base << 16
+  uint32_t lo, lo_alt, hi, hi_next;
+  bool cached;            // L1-cached loads (weights reused by later row blocks)
+
+  __device__ __forceinline__ uint32_t load(const uint32_t* p) const {
+    return cached ? __ldg(p) : __ldcs(p);
+  }
+
+  __device__ __forceinline__ void prime() {
+    lo = load(words);
+    hi = load(words + 2 * 32);
+  }
+
+  // Decodes the two groups of iteration `Q` of the chunk. The loads of the words
+  // needed one iteration later are issued first, as the FP8 kernel does with its
+  // double buffer.
+  template <int Q>
+  __device__ __forceinline__ void decode(bool more_chunks, half2& scg0,
+                                         half2& scu0, half2& scg1,
+                                         half2& scu1) {
+    if constexpr (Q == 1) lo_alt = load(words + 32);
+    if constexpr (Q == 3) {
+      if (more_chunks) {
+        lo = load(words + 3 * 32);
+        hi_next = load(words + 5 * 32);
+      }
+    }
+    s6_w13_decode_iter<Q>(base2, (Q < 2) ? lo : lo_alt, hi, scg0, scu0, scg1,
+                          scu1);
+    if constexpr (Q == 3) {
+      if (more_chunks) {
+        words += 3 * 32;
+        hi = hi_next;
+      }
+    }
+  }
+};
+
+__device__ __forceinline__ S6W13Feed s6_w13_feed(const uint8_t* tile, int warp,
+                                                 int lane, int iters,
+                                                 bool cached) {
+  S6W13Feed f;
+  const uint32_t bases = __ldg(reinterpret_cast<const uint16_t*>(tile) + lane);
+  f.base2 = __byte_perm(bases, 0u, 0x4140u);
+  f.words = reinterpret_cast<const uint32_t*>(tile + kS6W13BaseBytes) +
+            static_cast<size_t>(warp) * (iters >> 2) * kS6WordsPerChunk * 32u +
+            lane;
+  f.lo = f.lo_alt = f.hi = f.hi_next = 0u;
+  f.cached = cached;
+  f.prime();
+  return f;
+}
+
+// One chunk step: `code(q)` loads happen in the caller-visible order of the FP8
+// kernel (next iteration's codes before the decode).
+template <int Q>
+__device__ __forceinline__ void s6_w13_single_step(
+    float (&cg)[8], float (&cu)[8], const uint4* __restrict__ cb_v4,
+    const uint4* __restrict__ xr4, S6W13Feed& feed, uint4& q0_cur,
+    uint4& q1_cur, int chunk, bool more_chunks) {
+  const int it = chunk * 4 + Q;
+  uint4 q0_nxt = make_uint4(0u, 0u, 0u, 0u), q1_nxt = q0_nxt;
+  if (Q < 3 || more_chunks) {
+    q0_nxt = __ldcs(cb_v4 + (2 * it + 2) * 32);
+    q1_nxt = __ldcs(cb_v4 + (2 * it + 3) * 32);
+  }
+  half2 scg0, scu0, scg1, scu1;
+  feed.decode<Q>(more_chunks, scg0, scu0, scg1, scu1);
+  const uint4 ae0 = __ldg(xr4 + it * 4 + 0);
+  const uint4 ae1 = __ldg(xr4 + it * 4 + 1);
+  mma_k16_nvfp4_qpn2(cg, q0_cur.x, q0_cur.y, scg0, ae0, ae1);
+  mma_k16_nvfp4_qpn2(cu, q0_cur.z, q0_cur.w, scu0, ae0, ae1);
+  const uint4 ao0 = __ldg(xr4 + it * 4 + 2);
+  const uint4 ao1 = __ldg(xr4 + it * 4 + 3);
+  mma_k16_nvfp4_qpn2(cg, q1_cur.x, q1_cur.y, scg1, ao0, ao1);
+  mma_k16_nvfp4_qpn2(cu, q1_cur.z, q1_cur.w, scu1, ao0, ao1);
+  q0_cur = q0_nxt;
+  q1_cur = q1_nxt;
+}
+
+// Single row block (<= 8 rows): the S6 twin of the FP8 loop of MODE 0 and of the
+// `cnt <= 8` path of MODE 1; codes and scales are streamed (`ldcs`).
+__device__ __forceinline__ void w13_vec4_s6_single_pass(
+    float (&cg)[8], float (&cu)[8], const uint4* __restrict__ cb_v4,
+    const uint8_t* __restrict__ scale_tile, const uint4* __restrict__ xr4,
+    int warp, int lane, int iters) {
+  S6W13Feed feed = s6_w13_feed(scale_tile, warp, lane, iters, false);
+  uint4 q0_cur = __ldcs(cb_v4);
+  uint4 q1_cur = __ldcs(cb_v4 + 32);
+  const int chunks = iters >> 2;
+  for (int chunk = 0; chunk < chunks; ++chunk) {
+    const bool more = chunk + 1 < chunks;
+    s6_w13_single_step<0>(cg, cu, cb_v4, xr4, feed, q0_cur, q1_cur, chunk, more);
+    s6_w13_single_step<1>(cg, cu, cb_v4, xr4, feed, q0_cur, q1_cur, chunk, more);
+    s6_w13_single_step<2>(cg, cu, cb_v4, xr4, feed, q0_cur, q1_cur, chunk, more);
+    s6_w13_single_step<3>(cg, cu, cb_v4, xr4, feed, q0_cur, q1_cur, chunk, more);
+  }
+}
+
+// Two row blocks (9..16 rows) sharing one dequantisation, as the FP8 loop of
+// MODE 1 (`mma_dual_k16`); `cache_w` selects L1-cached loads for the weights.
+template <int Q>
+__device__ __forceinline__ void s6_w13_dual_step(
+    float (&cg0)[8], float (&cu0)[8], float (&cg1)[8], float (&cu1)[8],
+    const uint4* __restrict__ cb_v4, const uint4* __restrict__ xr0,
+    const uint4* __restrict__ xr1, bool has_r1, bool cache_w, S6W13Feed& feed,
+    uint4& q0_cur, uint4& q1_cur, int chunk, bool more_chunks) {
+  const int it = chunk * 4 + Q;
+  uint4 q0_nxt = make_uint4(0u, 0u, 0u, 0u), q1_nxt = q0_nxt;
+  if (Q < 3 || more_chunks) {
+    q0_nxt = cache_w ? __ldg(cb_v4 + (2 * it + 2) * 32)
+                     : __ldcs(cb_v4 + (2 * it + 2) * 32);
+    q1_nxt = cache_w ? __ldg(cb_v4 + (2 * it + 3) * 32)
+                     : __ldcs(cb_v4 + (2 * it + 3) * 32);
+  }
+  half2 scg0, scu0, scg1, scu1;
+  feed.decode<Q>(more_chunks, scg0, scu0, scg1, scu1);
+  const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+  const uint4 ae0 = __ldg(xr0 + it * 4 + 0);
+  const uint4 ae1 = __ldg(xr0 + it * 4 + 1);
+  const uint4 be0 = has_r1 ? __ldg(xr1 + it * 4 + 0) : zero;
+  const uint4 be1 = has_r1 ? __ldg(xr1 + it * 4 + 1) : zero;
+  nvfp4_mma_dual_k16(cg0, cg1, q0_cur.x, q0_cur.y, scg0, ae0, ae1, be0, be1,
+                     has_r1);
+  nvfp4_mma_dual_k16(cu0, cu1, q0_cur.z, q0_cur.w, scu0, ae0, ae1, be0, be1,
+                     has_r1);
+  const uint4 ao0 = __ldg(xr0 + it * 4 + 2);
+  const uint4 ao1 = __ldg(xr0 + it * 4 + 3);
+  const uint4 bo0 = has_r1 ? __ldg(xr1 + it * 4 + 2) : zero;
+  const uint4 bo1 = has_r1 ? __ldg(xr1 + it * 4 + 3) : zero;
+  nvfp4_mma_dual_k16(cg0, cg1, q1_cur.x, q1_cur.y, scg1, ao0, ao1, bo0, bo1,
+                     has_r1);
+  nvfp4_mma_dual_k16(cu0, cu1, q1_cur.z, q1_cur.w, scu1, ao0, ao1, bo0, bo1,
+                     has_r1);
+  q0_cur = q0_nxt;
+  q1_cur = q1_nxt;
+}
+
+__device__ __forceinline__ void w13_vec4_s6_dual_pass(
+    float (&cg0)[8], float (&cu0)[8], float (&cg1)[8], float (&cu1)[8],
+    const uint4* __restrict__ cb_v4, const uint8_t* __restrict__ scale_tile,
+    const uint4* __restrict__ xr0, const uint4* __restrict__ xr1, bool has_r1,
+    bool cache_w, int warp, int lane, int iters) {
+  S6W13Feed feed = s6_w13_feed(scale_tile, warp, lane, iters, cache_w);
+  uint4 q0_cur = cache_w ? __ldg(cb_v4) : __ldcs(cb_v4);
+  uint4 q1_cur = cache_w ? __ldg(cb_v4 + 32) : __ldcs(cb_v4 + 32);
+  const int chunks = iters >> 2;
+  for (int chunk = 0; chunk < chunks; ++chunk) {
+    const bool more = chunk + 1 < chunks;
+    s6_w13_dual_step<0>(cg0, cu0, cg1, cu1, cb_v4, xr0, xr1, has_r1, cache_w,
+                        feed, q0_cur, q1_cur, chunk, more);
+    s6_w13_dual_step<1>(cg0, cu0, cg1, cu1, cb_v4, xr0, xr1, has_r1, cache_w,
+                        feed, q0_cur, q1_cur, chunk, more);
+    s6_w13_dual_step<2>(cg0, cu0, cg1, cu1, cb_v4, xr0, xr1, has_r1, cache_w,
+                        feed, q0_cur, q1_cur, chunk, more);
+    s6_w13_dual_step<3>(cg0, cu0, cg1, cu1, cb_v4, xr0, xr1, has_r1, cache_w,
+                        feed, q0_cur, q1_cur, chunk, more);
+  }
+}
+
+}  // namespace nvfp4_moe_detail
+}  // namespace sm70
+}  // namespace onecat
