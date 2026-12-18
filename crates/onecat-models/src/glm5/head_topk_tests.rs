@@ -13,7 +13,7 @@ use rayon::prelude::*;
 
 use super::layer_tests::f16_round;
 use super::stage_tests::{checkpoint, load_arena, session};
-use super::test_support::{Gpu, activations, e4m3_to_f32, f16_to_f32, f32s, upload};
+use super::test_support::{Gpu, activations, e4m3_to_f32, e8m0_to_f32s, f16_to_f32, f32s, upload};
 use super::{Glm5Head, Glm5HeadCapacity, Glm5LayerSpec};
 use crate::blocks::FP8_TOPK_MAX_ROWS;
 
@@ -117,7 +117,7 @@ fn fp8_head_topk_matches_the_exact_scores() -> Result<()> {
         arena: &arena,
     };
     let codes = gpu.whole("lm_head.weight")?;
-    let scales = f32s(&gpu.whole("lm_head.weight_scale_inv")?);
+    let scales = e8m0_to_f32s(&gpu.whole("lm_head.weight_scale_inv")?);
     assert_eq!(codes.len(), cfg.vocab_size * hidden);
 
     // Up to FP8_TOPK_MAX_ROWS rows the exact kernel serves the call.

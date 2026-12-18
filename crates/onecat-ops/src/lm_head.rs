@@ -270,7 +270,7 @@ pub fn lm_head_fp8_topk_workspace_bytes(m: i32, top_k: i32) -> usize {
     unsafe { ffi::onecat_lm_head_fp8_topk_workspace_bytes(m, top_k) }
 }
 
-/// Exact full-vocabulary Top-K straight from a block-scaled FP8 LM head.
+/// Exact full-vocabulary Top-K straight from an MXFP8 (`fp8_mx32`) LM head.
 #[inline]
 pub fn lm_head_fp8_topk(desc: &OnecatLmHeadFp8TopkDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_lm_head_fp8_topk(desc, stream) })?;

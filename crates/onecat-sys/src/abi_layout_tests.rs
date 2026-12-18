@@ -3093,16 +3093,6 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
     ),
     (
         "OnecatLmHeadFp8TopkDesc",
-        Some("block_n"),
-        offset_of!(ffi::OnecatLmHeadFp8TopkDesc, block_n),
-    ),
-    (
-        "OnecatLmHeadFp8TopkDesc",
-        Some("block_k"),
-        offset_of!(ffi::OnecatLmHeadFp8TopkDesc, block_k),
-    ),
-    (
-        "OnecatLmHeadFp8TopkDesc",
         Some("vocab_offset"),
         offset_of!(ffi::OnecatLmHeadFp8TopkDesc, vocab_offset),
     ),

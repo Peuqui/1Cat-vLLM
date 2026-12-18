@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.3.0 — Shared pieces of the exact Top-K FP8 LM head (onecat_lm_head_fp8_topk):
-// launch arguments, the warp-held sorted candidate list and the per-tile epilogue. The Volta
+// 1Cat-vLLM 2.3.0 — Shared pieces of the exact Top-K MXFP8 LM head (onecat_lm_head_fp8_topk):
+// launch arguments, the E8M0 slice scale, the warp-held sorted candidate list and the per-tile
+// epilogue. The weight is the MX32 layout: row-major E4M3 codes [n, k] with one E8M0 scale byte
+// per 32 K of a row, so every K slice of a split-K step has exactly one scale. The Volta
 // stage (fp8_lm_head_topk.cu, mma.m8n8k4) and the Turing stage (fp8_lm_head_topk_sm75.cu,
 // mma.m16n8k8) differ only in how they fill the per-warp partial scores of a tile.
 //
@@ -26,7 +28,7 @@ constexpr int kThreads = kWarps * 32;
 constexpr int kRows = 8;        // input rows per CTA (grid.y covers the rest)
 constexpr int kTileN = 64;      // vocabulary rows per CTA tile
 constexpr int kTilePad = 1;     // shared-memory padding of a partial-score row
-constexpr int kKSlice = 32;     // K per scale lookup and per split-K step
+constexpr int kKSlice = 32;     // K per E8M0 scale byte and per split-K step
 constexpr int kMaxTopK = 32;    // one list entry per lane
 constexpr int kMaxM = 64;
 constexpr int kMaxCtas = 1024;  // bound of the persistent grid, sizes the workspace
@@ -35,14 +37,12 @@ constexpr uint32_t kFull = 0xffffffffu;
 struct Stage1Args {
   const half* input;
   const uint8_t* codes;
-  const float* scales;
+  const uint8_t* scales;  // E8M0 [n][k / kKSlice]
   float* part_vals;  // [m][num_ctas][top_k]
   int32_t* part_ids;
   int32_t m;
   int32_t n;
   int32_t k;
-  int32_t block_n;
-  int32_t block_k;
   int32_t vocab_offset;
   int32_t top_k;
   int32_t num_ctas;  // gridDim.x; the list slot of CTA x is x
@@ -53,6 +53,13 @@ using PartialTile = float[kWarps][kRows][kTileN + kTilePad];
 // Word `i` (0..3, a compile-time constant after unrolling) of a 16-byte vector.
 __device__ __forceinline__ uint32_t word(const uint4& v, int i) {
   return i == 0 ? v.x : (i == 1 ? v.y : (i == 2 ? v.z : v.w));
+}
+
+// Scale of one K slice for the unscaled FP8 -> FP16 conversion, which divides by 256. The E8M0
+// decode is the one the MXFP8 GEMMs use (onecat::sm70::e8m0_to_f32); byte 255 is NaN, which
+// reaches the epilogue as a NaN score and is read as -inf there.
+__device__ __forceinline__ float slice_scale(uint8_t e8m0) {
+  return onecat::sm70::e8m0_to_f32(e8m0) * 256.0f;
 }
 
 __device__ __forceinline__ bool better(float va, int32_t ia, float vb, int32_t ib) {

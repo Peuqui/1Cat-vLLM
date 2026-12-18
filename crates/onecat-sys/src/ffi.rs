@@ -943,7 +943,7 @@ impl Default for OnecatLmHeadQpnDesc {
 pub struct OnecatLmHeadFp8TopkDesc {
     pub input: *const c_void,
     pub weight_codes: *const c_void,
-    pub weight_scales: *const f32,
+    pub weight_scales: *const u8,
     pub out_vals: *mut f32,
     pub out_ids: *mut i32,
     pub workspace: *mut c_void,
@@ -951,8 +951,6 @@ pub struct OnecatLmHeadFp8TopkDesc {
     pub m: i32,
     pub n: i32,
     pub k: i32,
-    pub block_n: i32,
-    pub block_k: i32,
     pub vocab_offset: i32,
     pub top_k: i32,
 }
@@ -970,8 +968,6 @@ impl Default for OnecatLmHeadFp8TopkDesc {
             m: 0,
             n: 0,
             k: 0,
-            block_n: 0,
-            block_k: 0,
             vocab_offset: 0,
             top_k: 0,
         }

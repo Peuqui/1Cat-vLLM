@@ -2,8 +2,8 @@
 // 1Cat-vLLM 2.3.0 — Full-vocabulary Top-K of `UnifiedLmHead` rows: the unary candidates of the
 // DFlash2 candidate selector. One dispatch by the head's weight: the INT4-QPN4 / INT8-QPN8 copies
 // with FP16 certification (FP16 heads that built them), the exact FP8 Top-K straight on a
-// block-scaled FP8 head (MXFP8, block-128; no copy, no logits row) for up to `FP8_TOPK_MAX_ROWS`
-// rows, or the logits through the head followed by a local Top-K.
+// MXFP8 head (layout `fp8_mx32`; no copy, no logits row) for up to `FP8_TOPK_MAX_ROWS` rows, or
+// the logits through the head followed by a local Top-K.
 
 use std::ptr;
 
@@ -22,13 +22,14 @@ use super::{LmHeadWeight, UnifiedLmHead};
 /// Most rows the QPN Top-K kernels take per launch.
 const TOPK_KERNEL_ROWS: usize = 64;
 
-/// Most input rows for which the exact FP8 Top-K kernel serves a block-scaled FP8 head. The kernel
+/// Most input rows for which the exact FP8 Top-K kernel serves an MXFP8 head. The kernel
 /// reads the head's codes ceil(rows / 8) times, the logits GEMM plus local Top-K reads them once,
 /// so above this row count the logits path wins. Crossover measured with `bench_lm_head_topk` on
 /// the real GLM-5.3 head (MXFP8 [154 880, 4096], top-16, CUDA graph, 5 pairs of rounds; one
 /// logits GEMM for all rows, the faster of the two paths a head can take): the kernel is faster
-/// up to 48 rows on a V100 (5719 against 6336 us) and up to 40 rows on an RTX 8000 (6252 against
-/// 6382 us), and slower from 49 / 41 rows on (V100 6625 against 6338 us, RTX 7435 against 6380 us).
+/// up to 48 rows on a V100 (5843 against 6270 us) and up to 40 rows on an RTX 8000 (5839 against
+/// 6425 us), and slower from 49 / 41 rows on (V100 6749 against 6278 us, RTX 6974 against 6397 us;
+/// the logits GEMM of that bench reads FP32 block-32 scales, the kernel the head's E8M0 bytes).
 /// The smaller of the two crossovers holds on both architectures.
 pub(crate) const FP8_TOPK_MAX_ROWS: usize = 40;
 
@@ -78,18 +79,13 @@ impl UnifiedLmHead {
                 codes,
                 scales,
                 layout,
-                block_n,
-                block_k,
                 n,
                 k: hidden,
+                ..
             }) = self.weight
         {
-            if !matches!(
-                layout,
-                OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32
-                    | OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR
-            ) {
-                bail!("FP8 LM head Top-K needs row-major codes, the head has layout {layout:?}");
+            if layout != OnecatQuantLayout::ONECAT_LAYOUT_FP8_MX32 {
+                bail!("FP8 LM head Top-K needs the MXFP8 layout, the head has layout {layout:?}");
             }
             check_fp8_head_shape(n, hidden, self.vocab_local, self.hidden_size)?;
             let (x, vals, ids) = at(0);
@@ -97,7 +93,7 @@ impl UnifiedLmHead {
                 &OnecatLmHeadFp8TopkDesc {
                     input: x.as_ptr(),
                     weight_codes: codes.as_ptr(),
-                    weight_scales: scales.as_typed_ptr::<f32>(),
+                    weight_scales: scales.as_typed_ptr::<u8>(),
                     out_vals: vals,
                     out_ids: ids,
                     workspace: ws_ptr.as_mut_ptr(),
@@ -105,8 +101,6 @@ impl UnifiedLmHead {
                     m: rows as i32,
                     n,
                     k: hidden,
-                    block_n,
-                    block_k,
                     vocab_offset: self.vocab_offset,
                     top_k,
                 },
