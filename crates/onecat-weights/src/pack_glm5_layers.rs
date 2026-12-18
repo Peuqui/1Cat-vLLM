@@ -9,11 +9,12 @@ use anyhow::{Result, bail};
 
 use crate::pack_dsv41_layers::{PreparedRepEntry, prepare_rep_fp16_entry, prepare_rep_fp32_entry};
 use crate::pack_glm5::{Glm5AttentionKind, Glm5MlpKind, Glm5Spec};
-use crate::st_reader::RawSafetensorsStore;
+use crate::st_reader::{RawSafetensorsStore, RawStDtype};
 use crate::stream_writer::bytes_to_f32_raw;
 
-/// FP8 weight plus FP32 scales, in the `fp8_block32` layout that `LinearWeight::Fp8` reads: the
-/// block size is derived from the scale shape (`[N, K/32]` MXFP8, `[N/128, K/128]` block-128).
+/// FP8 weight plus its scales. MXFP8 (`[N, K/32]` scales, block 1 x 32) keeps the checkpoint's
+/// E8M0 exponent bytes in layout `fp8_mx32`; block-128 (`[N/128, K/128]`) scales become FP32 in
+/// layout `fp8_block32`. `LinearWeight::Fp8` derives the block size from the scale shape.
 pub(crate) fn prepare_fp8_linear(
     store: &RawSafetensorsStore,
     hf_prefix: &str,
@@ -46,19 +47,34 @@ pub(crate) fn prepare_fp8_linear(
             "'{hf_prefix}': weight [{n}, {k}] with scales {scale_shape:?} is neither MXFP8 (1x32) nor block-128"
         );
     }
+    let (scale_bytes, scale_dtype, layout) = if (block_n, block_k) == (1, 32) {
+        if !matches!(sm.dtype, RawStDtype::Fp8E8m0 | RawStDtype::U8) {
+            bail!(
+                "'{sk}': MXFP8 scales must be E8M0 exponent bytes, got {:?}",
+                sm.dtype
+            );
+        }
+        (store.read_tensor(&sk)?, "uint8", "fp8_mx32")
+    } else {
+        (
+            bytes_to_f32_raw(sm.dtype, &store.read_tensor(&sk)?)?,
+            "fp32",
+            "fp8_block32",
+        )
+    };
     Ok([
         PreparedRepEntry {
             name: format!("{canon_prefix}.weight"),
             bytes: store.read_tensor(&wk)?,
             dtype: wm.dtype.onecw_name(),
-            layout: "fp8_block32",
+            layout,
             shape: vec![n as i64, k as i64],
         },
         PreparedRepEntry {
             name: format!("{canon_prefix}.weight_scale_inv"),
-            bytes: bytes_to_f32_raw(sm.dtype, &store.read_tensor(&sk)?)?,
-            dtype: "fp32",
-            layout: "fp8_block32",
+            bytes: scale_bytes,
+            dtype: scale_dtype,
+            layout,
             shape: scale_shape.map(|d| d as i64).to_vec(),
         },
     ])
@@ -342,6 +358,95 @@ mod tests {
             attention_kinds: Vec::new(),
             mlp_kinds: Vec::new(),
         }
+    }
+
+    /// A one-shard checkpoint in a fresh temporary directory; removed when the guard drops.
+    struct Checkpoint(std::path::PathBuf);
+
+    impl Checkpoint {
+        fn new(tag: &str, tensors: &[(&str, &str, Vec<usize>, Vec<u8>)]) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("glm5-layers-test-{}-{tag}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut header = serde_json::Map::new();
+            let mut payload = Vec::new();
+            for (name, dtype, shape, bytes) in tensors {
+                let start = payload.len();
+                payload.extend_from_slice(bytes);
+                header.insert(
+                    (*name).to_string(),
+                    serde_json::json!({"dtype": dtype, "shape": shape,
+                        "data_offsets": [start, payload.len()]}),
+                );
+            }
+            let header = serde_json::to_vec(&header).unwrap();
+            let mut file = (header.len() as u64).to_le_bytes().to_vec();
+            file.extend_from_slice(&header);
+            file.extend_from_slice(&payload);
+            std::fs::write(dir.join("model.safetensors"), file).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Checkpoint {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// MXFP8 scales stay the checkpoint's E8M0 bytes, in every value from 0 to 255; block-128
+    /// scales become FP32.
+    #[test]
+    fn mxfp8_scales_stay_bytes_and_block128_scales_become_fp32() -> Result<()> {
+        let e8m0: Vec<u8> = (0..=255u8).collect();
+        let block128 = [1.5f32, 2.0, 0.25, 8.0];
+        let dir = Checkpoint::new(
+            "mx",
+            &[
+                ("mx.weight", "F8_E4M3", vec![4, 2048], vec![0x38; 4 * 2048]),
+                ("mx.weight_scale", "F8_E8M0", vec![4, 64], e8m0.clone()),
+                ("b.weight", "F8_E4M3", vec![256, 256], vec![0x38; 256 * 256]),
+                (
+                    "b.weight_scale",
+                    "F32",
+                    vec![2, 2],
+                    block128.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                ),
+            ],
+        );
+        let store = RawSafetensorsStore::open(&dir.0)?;
+        let [weight, scale] = prepare_fp8_linear(&store, "mx", "layers.0.mx")?;
+        assert_eq!((weight.layout, weight.dtype), ("fp8_mx32", "fp8_e4m3"));
+        assert_eq!((scale.layout, scale.dtype), ("fp8_mx32", "uint8"));
+        assert_eq!(scale.shape, [4, 64]);
+        assert_eq!(scale.bytes, e8m0);
+
+        let [weight, scale] = prepare_fp8_linear(&store, "b", "layers.0.b")?;
+        assert_eq!(
+            (weight.layout, scale.layout),
+            ("fp8_block32", "fp8_block32")
+        );
+        assert_eq!(scale.dtype, "fp32");
+        assert_eq!(scale.bytes.len(), 4 * 4);
+        Ok(())
+    }
+
+    /// FP32 scales on an MXFP8 weight are refused instead of being read as exponents.
+    #[test]
+    fn mxfp8_scales_that_are_not_e8m0_are_refused() {
+        let dir = Checkpoint::new(
+            "mx-f32",
+            &[
+                ("mx.weight", "F8_E4M3", vec![2, 64], vec![0x38; 2 * 64]),
+                ("mx.weight_scale", "F32", vec![2, 2], vec![0; 16]),
+            ],
+        );
+        let store = RawSafetensorsStore::open(&dir.0).unwrap();
+        let err = prepare_fp8_linear(&store, "mx", "mx")
+            .err()
+            .expect("FP32 scales on an MXFP8 weight")
+            .to_string();
+        assert!(err.contains("E8M0"), "{err}");
     }
 
     /// Element `(row, col)` of the source is `row * 1000 + col`, so every place is distinct.

@@ -185,11 +185,10 @@ fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
     assert_eq!(pp.layer_counts(), vec![9, 7, 7, 11, 11]);
     assert_eq!(pp.bottleneck_stage, 4);
     // The scratch arena (buffers of different phases share memory) frees enough for the planner
-    // to keep a chunk of 1024 tokens (5 052 blocks; 4 264 while the KDA gate took a row per token
-    // instead of per chunk); started at 512 as before the arena, the same plan holds 8 127 blocks,
-    // against 4 527 with the scratch summed up (6 136 before the chunked KDA prefill).
+    // to keep a chunk of 1024 tokens (8 118 blocks; 5 052 while the MXFP8 scales were FP32 instead
+    // of E8M0 bytes); started at 512, the same plan holds 11 193 blocks (8 127 with FP32 scales).
     assert_eq!(plan.prefill_chunk, 1024);
-    assert_eq!(pp.num_kv_blocks(), 5_052);
+    assert_eq!(pp.num_kv_blocks(), 8_118);
     let at_512 = SM70ExecutionPlan::resolve(
         &EngineConfig {
             prefill_chunk: 512,
@@ -200,7 +199,7 @@ fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
     )
     .unwrap();
     assert_eq!(at_512.prefill_chunk, 512);
-    assert_eq!(at_512.pp_stages.as_ref().unwrap().num_kv_blocks(), 8_127);
+    assert_eq!(at_512.pp_stages.as_ref().unwrap().num_kv_blocks(), 11_193);
     assert_eq!(plan.vram.num_kv_blocks, pp.num_kv_blocks());
     assert_eq!(pp.stages[4].num_kv_blocks, Some(pp.num_kv_blocks()));
     // The stage cards follow the device list order.
@@ -210,7 +209,7 @@ fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
     assert!(
         pp.stages
             .iter()
-            .all(|s| s.num_kv_blocks.is_some_and(|b| b >= 5_052))
+            .all(|s| s.num_kv_blocks.is_some_and(|b| b >= 8_118))
     );
     assert!(plan.to_string().contains("s4=GPU2 layers 34..45"));
     assert!(plan.to_string().contains("<- bottleneck"));

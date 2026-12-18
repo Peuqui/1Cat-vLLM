@@ -6,7 +6,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session};
+use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatStream, Session};
 use onecat_plan::ModelConfig;
 use onecat_weights::{Glm5PackOptions, WeightArena, f32_to_f16, pack_glm5_stage};
 use rayon::prelude::*;
@@ -72,6 +72,19 @@ pub(super) fn u16s(bytes: &[u8]) -> Vec<u16> {
         .collect()
 }
 
+/// MXFP8 scales: E8M0 exponent bytes `e` are exactly `2^(e - 127)`, `0` is the subnormal
+/// `2^-127` and `255` is NaN (bit-identical to the kernel's `e8m0_to_f32`).
+pub(super) fn e8m0_to_f32s(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .iter()
+        .map(|&e| match e {
+            0 => f32::from_bits(1 << 22),
+            255 => f32::NAN,
+            e => f32::from_bits(u32::from(e) << 23),
+        })
+        .collect()
+}
+
 pub(super) fn f32s(bytes: &[u8]) -> Vec<f32> {
     bytes
         .as_chunks::<4>()
@@ -112,8 +125,8 @@ impl Gpu<'_> {
     }
 }
 
-/// FP8 linear `[n, k]` with block-128 or MXFP8 (`[n, k/32]`) scales, dequantised row by row. The
-/// block shape follows from the scale shape, like the loader derives it.
+/// FP8 linear `[n, k]` with block-128 (FP32) or MXFP8 (`[n, k/32]`, E8M0 bytes) scales, dequantised
+/// row by row. The block shape follows from the scale shape, like the loader derives it.
 pub(super) struct Fp8Linear {
     codes: Vec<u8>,
     scales: Vec<f32>,
@@ -131,7 +144,11 @@ impl Fp8Linear {
         let (scale_rows, scale_cols) = (scale_meta.shape[0] as usize, scale_meta.shape[1] as usize);
         Ok(Self {
             codes: gpu.whole(&format!("{prefix}.weight"))?,
-            scales: f32s(&gpu.whole(&format!("{prefix}.weight_scale_inv"))?),
+            scales: if scale_meta.dtype == OnecatDtype::ONECAT_DTYPE_UINT8 {
+                e8m0_to_f32s(&gpu.whole(&format!("{prefix}.weight_scale_inv"))?)
+            } else {
+                f32s(&gpu.whole(&format!("{prefix}.weight_scale_inv"))?)
+            },
             n,
             k,
             block_n: n / scale_rows,
@@ -265,4 +282,14 @@ pub(super) fn download<T: Copy + Default>(
     ops_mem::memcpy_d2h_slice_async(&mut host, buf.into(), sess.compute_stream())?;
     ops_mem::stream_sync(sess.compute_stream())?;
     Ok(host)
+}
+
+#[test]
+fn e8m0_scales_match_the_kernel_at_the_edges() {
+    let v = e8m0_to_f32s(&[0, 1, 127, 254, 255]);
+    assert_eq!(v[0], 2f32.powi(-127));
+    assert_eq!(v[1], 2f32.powi(-126));
+    assert_eq!(v[2], 1.0);
+    assert_eq!(v[3], 2f32.powi(127));
+    assert!(v[4].is_nan());
 }

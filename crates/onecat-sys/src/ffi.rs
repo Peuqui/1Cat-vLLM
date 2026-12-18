@@ -92,6 +92,7 @@ pub enum OnecatQuantLayout {
     ONECAT_LAYOUT_MARLIN = 8,
     ONECAT_LAYOUT_GGUF_NATIVE = 9,
     ONECAT_LAYOUT_NVFP4_FRAG75 = 10,
+    ONECAT_LAYOUT_FP8_MX32 = 11,
 }
 
 #[repr(C)]

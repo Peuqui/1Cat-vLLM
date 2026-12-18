@@ -1,0 +1,587 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM 2.3.0 — MXFP8 byte-scale GEMM tests (SM70/SM75 real silicon).
+//
+// `ONECAT_LAYOUT_FP8_MX32` keeps the E8M0 scale of every 1 x 32 block as one
+// exponent byte (scale = 2^(e - 127)); `ONECAT_LAYOUT_FP8_BLOCK32` with block 1
+// x 32 reads the same scales as FP32. Both layouts go through `onecat_gemm_fp8`
+// and must give identical FP16 output bytes:
+//
+//   T1  every E8M0 value 0..255 (2^-127 subnormal, 2^127, NaN) at M = 1 and M =
+//   64 T2  the GLM-5.3-Flash MXFP8 shapes (lm_head, KDA qkv / o, dense MLP) at
+//   decode, verify and
+//       prefill row counts, with and without bias, direct and dequant + cuBLAS
+//       paths, plus a misaligned weight pointer (scalar kernels); sampled
+//       columns against an f64 reference
+//   T3  argument checks (block shape, k % 32)
+//
+// `test_fp8_mx32 --bench` prints the per-call microbenchmark FP32 scales
+// against byte scales (CUDA graph, 10 rounds = 5 pairs alternating forward /
+// backward, median of 20 launches). STRICT HYGIENE: Zero Torch / ATen / c10 /
+// Python. Zero env lookups.
+
+#include "onecat/ops.h"
+#include "onecat/runtime.h"
+#include "onecat/types.h"
+
+#include <cuda_fp16.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+#define EXPECT(cond, ...)                                         \
+  do {                                                            \
+    if (!(cond)) {                                                \
+      std::fprintf(stderr, "[FAIL] %s:%d: ", __FILE__, __LINE__); \
+      std::fprintf(stderr, __VA_ARGS__);                          \
+      std::fprintf(stderr, "\n");                                 \
+      ++g_failures;                                               \
+    }                                                             \
+  } while (0)
+
+#define MUST_OK(expr)                                                  \
+  do {                                                                 \
+    const OnecatStatus _st = (expr);                                   \
+    if (_st != ONECAT_OK) {                                            \
+      std::fprintf(stderr, "[FAIL] %s:%d: %s -> status=%d err='%s'\n", \
+                   __FILE__, __LINE__, #expr, static_cast<int>(_st),   \
+                   onecat_last_error());                               \
+      std::exit(1);                                                    \
+    }                                                                  \
+  } while (0)
+
+constexpr int kBlockK = 32;
+
+struct Ctx {
+  OnecatSession sess = nullptr;
+  OnecatStream stream = nullptr;
+};
+
+struct DevBuf {
+  OnecatSession sess = nullptr;
+  void* ptr = nullptr;
+  size_t bytes = 0;
+  DevBuf() = default;
+  DevBuf(OnecatSession s, size_t nbytes) : sess(s), bytes(nbytes) {
+    if (onecat_vram_alloc(sess, nbytes, &ptr) != ONECAT_OK) {
+      std::fprintf(stderr, "vram_alloc(%zu) failed: %s\n", nbytes,
+                   onecat_last_error());
+      std::exit(2);
+    }
+  }
+  ~DevBuf() {
+    if (ptr != nullptr) onecat_vram_free(sess, ptr);
+  }
+  DevBuf(DevBuf&& o) noexcept : sess(o.sess), ptr(o.ptr), bytes(o.bytes) {
+    o.ptr = nullptr;
+  }
+  DevBuf& operator=(DevBuf&& o) noexcept {
+    if (this != &o) {
+      if (ptr != nullptr) onecat_vram_free(sess, ptr);
+      sess = o.sess;
+      ptr = o.ptr;
+      bytes = o.bytes;
+      o.ptr = nullptr;
+    }
+    return *this;
+  }
+  DevBuf(const DevBuf&) = delete;
+  DevBuf& operator=(const DevBuf&) = delete;
+};
+
+template <typename T>
+void upload(const Ctx& c, DevBuf& dst, const std::vector<T>& src) {
+  MUST_OK(onecat_memcpy_h2d_async(dst.ptr, src.data(), src.size() * sizeof(T),
+                                  c.stream));
+  MUST_OK(onecat_stream_sync(c.stream));
+}
+
+template <typename T>
+std::vector<T> download(const Ctx& c, const DevBuf& src, size_t count) {
+  std::vector<T> out(count);
+  MUST_OK(onecat_memcpy_d2h_async(out.data(), src.ptr, count * sizeof(T),
+                                  c.stream));
+  MUST_OK(onecat_stream_sync(c.stream));
+  return out;
+}
+
+template <typename T>
+DevBuf make_dev(const Ctx& c, const std::vector<T>& v) {
+  DevBuf b(c.sess, v.size() * sizeof(T));
+  upload(c, b, v);
+  return b;
+}
+
+// ---------------------------------------------------------------------------
+// Host references
+// ---------------------------------------------------------------------------
+
+struct Rng {
+  uint64_t s;
+  uint64_t next() {
+    s ^= s << 13;
+    s ^= s >> 7;
+    s ^= s << 17;
+    return s;
+  }
+  float uniform() {
+    return static_cast<float>(next() >> 40) / 8388608.0f - 1.0f;
+  }
+};
+
+// Exact E8M0 -> FP32 as the packer wrote it before the byte format:
+// 2^(e - 127), the subnormal 2^-127 for e == 0, NaN for e == 255.
+float e8m0_to_f32_host(uint8_t e) {
+  const uint32_t bits =
+      (e == 255) ? 0x7FC00000u
+                 : (e == 0 ? (1u << 22) : (static_cast<uint32_t>(e) << 23));
+  float out;
+  std::memcpy(&out, &bits, sizeof(out));
+  return out;
+}
+
+double e4m3_to_f64(uint8_t b) {
+  const double sign = (b & 0x80) ? -1.0 : 1.0;
+  const int exp = (b >> 3) & 0xF;
+  const int man = b & 7;
+  return sign * (exp == 0 ? man / 8.0 * std::ldexp(1.0, -6)
+                          : (1.0 + man / 8.0) * std::ldexp(1.0, exp - 7));
+}
+
+// E4M3FN codes without the NaN encodings 0x7F / 0xFF.
+void fill_codes(std::vector<uint8_t>& codes, uint64_t seed) {
+  Rng rng{seed};
+  size_t i = 0;
+  for (; i + 8 <= codes.size(); i += 8) {
+    const uint64_t r = rng.next();
+    std::memcpy(&codes[i], &r, 8);
+  }
+  for (; i < codes.size(); ++i) codes[i] = static_cast<uint8_t>(rng.next());
+  for (auto& b : codes) {
+    if ((b & 0x7F) == 0x7F) b ^= 0x01;
+  }
+}
+
+// Realistic window around 2^-15 .. 2^-7 plus the edge exponents at fixed
+// positions.
+void fill_scales(std::vector<uint8_t>& scales, uint64_t seed) {
+  Rng rng{seed};
+  for (auto& e : scales) e = static_cast<uint8_t>(112 + rng.next() % 9);
+  constexpr uint8_t kEdges[] = {0, 1, 2, 127, 253, 254, 255};
+  for (size_t i = 0; i < std::size(kEdges) && i * 97 + 5 < scales.size(); ++i) {
+    scales[i * 97 + 5] = kEdges[i];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// One GEMM through both scale layouts
+// ---------------------------------------------------------------------------
+
+struct Weight {
+  int n = 0, k = 0;
+  std::vector<uint8_t> codes, e8m0;
+  std::vector<float> fp32;
+  DevBuf d_codes, d_e8m0, d_fp32;
+};
+
+Weight make_weight(const Ctx& c, int n, int k, uint64_t seed,
+                   size_t code_pad = 0) {
+  Weight w;
+  w.n = n;
+  w.k = k;
+  w.codes.resize(static_cast<size_t>(n) * k);
+  w.e8m0.resize(static_cast<size_t>(n) * (k / kBlockK));
+  fill_codes(w.codes, seed);
+  fill_scales(w.e8m0, seed + 1);
+  w.fp32.resize(w.e8m0.size());
+  for (size_t i = 0; i < w.e8m0.size(); ++i)
+    w.fp32[i] = e8m0_to_f32_host(w.e8m0[i]);
+  // `code_pad` shifts the codes inside the allocation to misalign the pointer
+  // on purpose.
+  std::vector<uint8_t> padded(code_pad + w.codes.size() + 16, 0);
+  std::copy(w.codes.begin(), w.codes.end(), padded.begin() + code_pad);
+  w.d_codes = make_dev(c, padded);
+  w.d_e8m0 = make_dev(c, w.e8m0);
+  w.d_fp32 = make_dev(c, w.fp32);
+  return w;
+}
+
+struct GemmArgs {
+  int m = 1;
+  const DevBuf* input = nullptr;
+  const DevBuf* bias = nullptr;
+  DevBuf* workspace =
+      nullptr;  // nullptr: no prefill workspace (direct kernel only)
+  size_t code_pad = 0;
+};
+
+OnecatStatus run_gemm(const Ctx& c, const Weight& w, bool byte_scales,
+                      const GemmArgs& a, DevBuf& out) {
+  OnecatGemmFp8Desc d{};
+  d.input = a.input->ptr;
+  d.weight_codes = static_cast<const uint8_t*>(w.d_codes.ptr) + a.code_pad;
+  d.weight_scales = byte_scales ? w.d_e8m0.ptr : w.d_fp32.ptr;
+  d.bias = (a.bias != nullptr) ? a.bias->ptr : nullptr;
+  d.output = out.ptr;
+  d.workspace = (a.workspace != nullptr) ? a.workspace->ptr : nullptr;
+  d.workspace_bytes = (a.workspace != nullptr) ? a.workspace->bytes : 0;
+  d.m = a.m;
+  d.n = w.n;
+  d.k = w.k;
+  d.block_n = 1;
+  d.block_k = kBlockK;
+  d.layout = byte_scales ? ONECAT_LAYOUT_FP8_MX32 : ONECAT_LAYOUT_FP8_BLOCK32;
+  return onecat_gemm_fp8(c.sess, &d, c.stream);
+}
+
+std::vector<__half> random_half(size_t count, uint64_t seed) {
+  Rng rng{seed};
+  std::vector<__half> v(count);
+  for (auto& h : v) h = __float2half_rn(rng.uniform());
+  return v;
+}
+
+// Byte-for-byte equality of the two layouts; returns the byte-scale output.
+std::vector<__half> check_equal(const Ctx& c, const Weight& w,
+                                const GemmArgs& a, const char* label) {
+  const size_t count = static_cast<size_t>(a.m) * w.n;
+  DevBuf out_fp32(c.sess, count * sizeof(__half));
+  DevBuf out_byte(c.sess, count * sizeof(__half));
+  MUST_OK(run_gemm(c, w, false, a, out_fp32));
+  MUST_OK(run_gemm(c, w, true, a, out_byte));
+  MUST_OK(onecat_stream_sync(c.stream));
+  const auto fp32 = download<__half>(c, out_fp32, count);
+  const auto byte = download<__half>(c, out_byte, count);
+  size_t diff = 0;
+  for (size_t i = 0; i < count; ++i) {
+    uint16_t x, y;
+    std::memcpy(&x, &fp32[i], 2);
+    std::memcpy(&y, &byte[i], 2);
+    diff += (x != y);
+  }
+  EXPECT(diff == 0,
+         "%s: %zu of %zu outputs differ between FP32 and byte scales", label,
+         diff, count);
+  std::printf("[%s] %-46s %zu outputs byte-identical\n",
+              diff == 0 ? " OK " : "FAIL", label, count);
+  return byte;
+}
+
+// Sampled columns of the byte-scale output against an f64 reference.
+void check_reference(const Weight& w, int m, const std::vector<__half>& input,
+                     const std::vector<__half>* bias,
+                     const std::vector<__half>& out, const char* label) {
+  std::vector<int> cols;
+  for (int j = 0; j < std::min(w.n, 48); ++j) cols.push_back(j);
+  for (int j = std::max(0, w.n - 48); j < w.n; ++j) cols.push_back(j);
+  Rng rng{99};
+  for (int i = 0; i < 96; ++i)
+    cols.push_back(static_cast<int>(rng.next() % w.n));
+  double mean_abs = 0.0;
+  std::vector<double> ref(static_cast<size_t>(m) * cols.size());
+  for (int r = 0; r < m; ++r) {
+    for (size_t ci = 0; ci < cols.size(); ++ci) {
+      const int j = cols[ci];
+      double acc = 0.0;
+      for (int p = 0; p < w.k; ++p) {
+        const double e =
+            w.e8m0[static_cast<size_t>(j) * (w.k / kBlockK) + p / kBlockK];
+        const double scale =
+            (e == 255) ? NAN : std::ldexp(1.0, static_cast<int>(e) - 127);
+        acc += static_cast<double>(
+                   __half2float(input[static_cast<size_t>(r) * w.k + p])) *
+               e4m3_to_f64(w.codes[static_cast<size_t>(j) * w.k + p]) * scale;
+      }
+      if (bias != nullptr) acc += static_cast<double>(__half2float((*bias)[j]));
+      ref[static_cast<size_t>(r) * cols.size() + ci] = acc;
+      if (std::isfinite(acc)) mean_abs += std::fabs(acc);
+    }
+  }
+  mean_abs /= static_cast<double>(ref.size());
+  size_t bad = 0, nan_cols = 0;
+  for (int r = 0; r < m; ++r) {
+    for (size_t ci = 0; ci < cols.size(); ++ci) {
+      const double want = ref[static_cast<size_t>(r) * cols.size() + ci];
+      const double got = static_cast<double>(
+          __half2float(out[static_cast<size_t>(r) * w.n + cols[ci]]));
+      if (!std::isfinite(want) || std::fabs(want) > 6.0e4) {
+        ++nan_cols;  // edge scales (NaN, 2^127): not comparable, covered by
+                     // byte equality
+        continue;
+      }
+      if (std::fabs(got - want) > 3e-3 * std::max(std::fabs(want), mean_abs))
+        ++bad;
+    }
+  }
+  EXPECT(bad == 0,
+         "%s: %zu sampled outputs off the f64 reference (mean |ref| %.3e)",
+         label, bad, mean_abs);
+  std::printf(
+      "[%s] %-46s %zu sampled outputs vs f64 (%zu edge-scale skipped)\n",
+      bad == 0 ? " OK " : "FAIL", label, ref.size(), nan_cols);
+}
+
+// ---------------------------------------------------------------------------
+// T1: every E8M0 value
+// ---------------------------------------------------------------------------
+
+void test_all_exponents(const Ctx& c) {
+  constexpr int kN = 256, kK = 64;
+  Weight w;
+  w.n = kN;
+  w.k = kK;
+  w.codes.resize(static_cast<size_t>(kN) * kK);
+  fill_codes(w.codes, 5);
+  w.e8m0.resize(static_cast<size_t>(kN) * (kK / kBlockK));
+  for (int j = 0; j < kN; ++j) {
+    w.e8m0[static_cast<size_t>(j) * 2] = static_cast<uint8_t>(j);
+    w.e8m0[static_cast<size_t>(j) * 2 + 1] = static_cast<uint8_t>(255 - j);
+  }
+  w.fp32.resize(w.e8m0.size());
+  for (size_t i = 0; i < w.e8m0.size(); ++i)
+    w.fp32[i] = e8m0_to_f32_host(w.e8m0[i]);
+  w.d_codes = make_dev(c, w.codes);
+  w.d_e8m0 = make_dev(c, w.e8m0);
+  w.d_fp32 = make_dev(c, w.fp32);
+  DevBuf ws(c.sess, 8u << 20);
+  for (int m : {1, 64}) {
+    const auto input = random_half(static_cast<size_t>(m) * kK, 17 + m);
+    DevBuf d_in = make_dev(c, input);
+    GemmArgs a;
+    a.m = m;
+    a.input = &d_in;
+    a.workspace = (m > 16) ? &ws : nullptr;
+    const std::string label = "all 256 exponents M=" + std::to_string(m);
+    check_equal(c, w, a, label.c_str());
+  }
+}
+
+// ---------------------------------------------------------------------------
+// T2: GLM-5.3-Flash shapes
+// ---------------------------------------------------------------------------
+
+struct Shape {
+  const char* name;
+  int n, k;
+};
+
+void test_glm_shapes(const Ctx& c) {
+  // lm_head [154880, 4096]; KDA in_proj_qkv [3 * 8192, 4096], o_proj [4096,
+  // 8192]; dense MLP gate_up [2 * 12288, 4096], down [4096, 12288].
+  const Shape shapes[] = {{"lm_head", 154880, 4096},
+                          {"kda_qkv", 3 * 8192, 4096},
+                          {"kda_o", 4096, 8192},
+                          {"mlp_gate_up", 24576, 4096},
+                          {"mlp_down", 4096, 12288}};
+  DevBuf ws(c.sess, 64u << 20);
+  uint64_t seed = 1000;
+  for (const Shape& s : shapes) {
+    const Weight w = make_weight(c, s.n, s.k, seed += 7);
+    const auto bias = random_half(s.n, seed + 3);
+    DevBuf d_bias = make_dev(c, bias);
+    for (int m : {1, 6, 7, 8, 9, 16, 17, 64, 256}) {
+      const auto input =
+          random_half(static_cast<size_t>(m) * s.k, seed + 11 + m);
+      DevBuf d_in = make_dev(c, input);
+      for (int with_ws = 0; with_ws < 2; ++with_ws) {
+        if (m > 16 && !with_ws && s.n > 30000)
+          continue;  // direct M>16 is slow, one shape suffices
+        for (int with_bias = 0; with_bias < 2; ++with_bias) {
+          GemmArgs a;
+          a.m = m;
+          a.input = &d_in;
+          a.bias = with_bias ? &d_bias : nullptr;
+          a.workspace = with_ws ? &ws : nullptr;
+          const std::string label =
+              std::string(s.name) + " M=" + std::to_string(m) +
+              (with_ws ? " ws" : " direct") + (with_bias ? " bias" : "");
+          const auto out = check_equal(c, w, a, label.c_str());
+          if (with_ws == 0 && with_bias == 1 && (m == 1 || m == 7)) {
+            check_reference(w, m, input, &bias, out, label.c_str());
+          }
+          if (with_ws == 1 && with_bias == 0 && (m == 17 || m == 64)) {
+            check_reference(w, m, input, nullptr, out, label.c_str());
+          }
+        }
+      }
+    }
+  }
+  // Misaligned weight pointer: the scalar GEMV and scalar dequant kernels.
+  const Weight w = make_weight(c, 4096, 4096, 77, /*code_pad=*/1);
+  for (int m : {1, 7, 64}) {
+    const auto input = random_half(static_cast<size_t>(m) * w.k, 31 + m);
+    DevBuf d_in = make_dev(c, input);
+    GemmArgs a;
+    a.m = m;
+    a.input = &d_in;
+    a.code_pad = 1;
+    a.workspace = (m > 16) ? &ws : nullptr;
+    const std::string label = "misaligned codes M=" + std::to_string(m);
+    const auto out = check_equal(c, w, a, label.c_str());
+    check_reference(w, m, input, nullptr, out, label.c_str());
+  }
+}
+
+// ---------------------------------------------------------------------------
+// T3: argument checks
+// ---------------------------------------------------------------------------
+
+void test_arguments(const Ctx& c) {
+  const Weight w = make_weight(c, 64, 64, 3);
+  const auto input = random_half(64, 4);
+  DevBuf d_in = make_dev(c, input);
+  DevBuf out(c.sess, 64 * sizeof(__half));
+  OnecatGemmFp8Desc d{};
+  d.input = d_in.ptr;
+  d.weight_codes = w.d_codes.ptr;
+  d.weight_scales = w.d_e8m0.ptr;
+  d.output = out.ptr;
+  d.m = 1;
+  d.n = 64;
+  d.k = 64;
+  d.block_n = 1;
+  d.block_k = kBlockK;
+  d.layout = ONECAT_LAYOUT_FP8_MX32;
+  EXPECT(onecat_gemm_fp8(c.sess, &d, c.stream) == ONECAT_OK,
+         "valid MX32 call rejected");
+  onecat_stream_sync(c.stream);
+  for (int variant = 0; variant < 3; ++variant) {
+    OnecatGemmFp8Desc bad = d;
+    if (variant == 0) bad.block_n = 32;
+    if (variant == 1) bad.block_k = 128;
+    if (variant == 2) bad.k = 48;
+    EXPECT(onecat_gemm_fp8(c.sess, &bad, c.stream) == ONECAT_ERR_INVALID_ARG,
+           "invalid MX32 call %d accepted", variant);
+  }
+  std::printf("[ OK ] argument checks\n");
+}
+
+// ---------------------------------------------------------------------------
+// Microbenchmark
+// ---------------------------------------------------------------------------
+
+double median(std::vector<double> v) {
+  std::sort(v.begin(), v.end());
+  return v[v.size() / 2];
+}
+
+struct Variant {
+  const char* name;
+  bool byte_scales;
+  OnecatGraphCache cache = nullptr;
+  std::vector<double> round_us;
+};
+
+void bench_shape(const Ctx& c, const Shape& s, int m) {
+  constexpr int kPairs = 5, kIters = 20;
+  const Weight w = make_weight(c, s.n, s.k, 4242);
+  const auto input = random_half(static_cast<size_t>(m) * s.k, 5);
+  DevBuf d_in = make_dev(c, input);
+  DevBuf out(c.sess, static_cast<size_t>(m) * s.n * sizeof(__half));
+  DevBuf ws(c.sess, 64u << 20);
+  GemmArgs a;
+  a.m = m;
+  a.input = &d_in;
+  a.workspace = (m > 16) ? &ws : nullptr;
+  Variant vars[2] = {{"FP32 scales", false}, {"E8M0 bytes", true}};
+  for (auto& v : vars) {
+    MUST_OK(run_gemm(c, w, v.byte_scales, a, out));
+    MUST_OK(onecat_stream_sync(c.stream));
+    MUST_OK(onecat_graph_cache_create(c.sess, &v.cache));
+    MUST_OK(onecat_graph_begin_capture(v.cache, c.stream));
+    MUST_OK(run_gemm(c, w, v.byte_scales, a, out));
+    MUST_OK(onecat_graph_end_capture(v.cache, 1, c.stream));
+    for (int i = 0; i < 5; ++i)
+      MUST_OK(onecat_graph_launch(v.cache, 1, c.stream));
+  }
+  MUST_OK(onecat_stream_sync(c.stream));
+  OnecatEvent ea = nullptr, eb = nullptr;
+  MUST_OK(onecat_event_create(c.sess, true, &ea));
+  MUST_OK(onecat_event_create(c.sess, true, &eb));
+  for (int round = 0; round < 2 * kPairs; ++round) {
+    for (int vi = 0; vi < 2; ++vi) {
+      Variant& v = vars[(round & 1) ? 1 - vi : vi];
+      std::vector<double> us;
+      for (int it = 0; it < kIters; ++it) {
+        MUST_OK(onecat_event_record(ea, c.stream));
+        MUST_OK(onecat_graph_launch(v.cache, 1, c.stream));
+        MUST_OK(onecat_event_record(eb, c.stream));
+        MUST_OK(onecat_event_sync(eb));
+        float t = 0.0f;
+        MUST_OK(onecat_event_elapsed_us(ea, eb, &t));
+        us.push_back(t);
+      }
+      v.round_us.push_back(median(us));
+    }
+  }
+  const double fp32_bytes =
+      static_cast<double>(w.codes.size()) + 4.0 * w.fp32.size();
+  const double byte_bytes = static_cast<double>(w.codes.size()) + w.e8m0.size();
+  const double t0 = median(vars[0].round_us), t1 = median(vars[1].round_us);
+  std::printf(
+      "[BENCH] %-12s M=%-3d | FP32 scales %9.1f us (%9.1f .. %9.1f) | E8M0 "
+      "bytes %9.1f us "
+      "(%9.1f .. %9.1f) | %+6.2f %% | read %7.1f -> %7.1f MB\n",
+      s.name, m, t0,
+      *std::min_element(vars[0].round_us.begin(), vars[0].round_us.end()),
+      *std::max_element(vars[0].round_us.begin(), vars[0].round_us.end()), t1,
+      *std::min_element(vars[1].round_us.begin(), vars[1].round_us.end()),
+      *std::max_element(vars[1].round_us.begin(), vars[1].round_us.end()),
+      100.0 * (t1 - t0) / t0, fp32_bytes / 1e6, byte_bytes / 1e6);
+  for (auto& v : vars) onecat_graph_cache_destroy(v.cache);
+  onecat_event_destroy(ea);
+  onecat_event_destroy(eb);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const bool bench = (argc > 1 && std::strcmp(argv[1], "--bench") == 0);
+  OnecatDeviceInfo info{};
+  if (onecat_device_query(0, &info) != ONECAT_OK) {
+    std::fprintf(stderr, "no CUDA device: %s\n", onecat_last_error());
+    return 1;
+  }
+  std::printf("Device 0: %s (SM%d%d)\n", info.name, info.sm_major,
+              info.sm_minor);
+  Ctx c;
+  if (onecat_session_create(0, &c.sess) != ONECAT_OK) {
+    std::fprintf(stderr, "session_create failed: %s\n", onecat_last_error());
+    return 1;
+  }
+  c.stream = onecat_session_compute_stream(c.sess);
+
+  if (bench) {
+    const Shape heads[] = {{"lm_head", 154880, 4096},
+                           {"kda_qkv", 3 * 8192, 4096},
+                           {"mlp_gate_up", 24576, 4096},
+                           {"mlp_down", 4096, 12288}};
+    for (const Shape& s : heads) {
+      for (int m : {1, 6, 7}) bench_shape(c, s, m);
+    }
+    bench_shape(c, heads[0], 256);
+    bench_shape(c, heads[1], 256);
+  } else {
+    test_all_exponents(c);
+    test_glm_shapes(c);
+    test_arguments(c);
+  }
+  onecat_session_sync(c.sess);
+  onecat_session_destroy(c.sess);
+  if (g_failures != 0) {
+    std::fprintf(stderr, "test_fp8_mx32: %d failure(s)\n", g_failures);
+    return 1;
+  }
+  std::printf("test_fp8_mx32: all passed\n");
+  return 0;
+}
