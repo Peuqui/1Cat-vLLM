@@ -55,11 +55,9 @@ pub struct SM70ExecutionPlan {
     pub max_concurrency: usize,
     pub prefill_chunk: usize,
     pub enable_cudagraph: bool,
-    /// Resolved: requested by the config AND carried by the model's runner. The engine reads this
-    /// value; nothing downstream decides it again except the runtime slot count.
+    /// Resolved from the config; the engine reads this value, nothing downstream decides it again
+    /// except the runtime slot count.
     pub enable_prefix_cache: bool,
-    /// Why a requested prefix cache is off (`None` when it is on or was not requested).
-    pub prefix_cache_unavailable: Option<String>,
     pub hicache_cpu_gb: f32,
     /// Resolved: the first pipeline stage's token embedding lives in host RAM (mapped, read over
     /// UVA), not in VRAM. The VRAM budget and the layer split already exclude it.
@@ -568,13 +566,6 @@ impl SM70ExecutionPlan {
             );
         }
 
-        let prefix_cache_unavailable =
-            (config.enable_prefix_cache && !model_cfg.runner_supports_prefix_cache()).then(|| {
-                format!(
-                    "the {} runner cannot restore recurrent state from prefix snapshots yet",
-                    model_cfg.family.as_str()
-                )
-            });
         let spec_dynamic =
             accel.spec.active && spec_dynamic_active(config, model_cfg, accel.spec_draft_steps);
         Ok(Self {
@@ -599,8 +590,7 @@ impl SM70ExecutionPlan {
             max_concurrency: resolved_max_concurrency,
             prefill_chunk: resolved_prefill_chunk,
             enable_cudagraph: config.enable_cudagraph,
-            enable_prefix_cache: config.enable_prefix_cache && prefix_cache_unavailable.is_none(),
-            prefix_cache_unavailable,
+            enable_prefix_cache: config.enable_prefix_cache,
             hicache_cpu_gb,
             embed_on_host,
             embed_host_bytes: if embed_on_host {

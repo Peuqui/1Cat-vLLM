@@ -13,7 +13,7 @@ use crate::plan::SM70ExecutionPlan;
 const MIB: u64 = 1024 * 1024;
 
 #[test]
-fn prefix_cache_is_resolved_against_what_the_runner_can_carry() {
+fn the_requested_prefix_cache_stays_on_for_every_family_with_a_runner() {
     let cards = [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)];
     let config = EngineConfig {
         max_concurrency: 4,
@@ -22,10 +22,9 @@ fn prefix_cache_is_resolved_against_what_the_runner_can_carry() {
     };
     assert!(config.enable_prefix_cache);
 
-    // The GLM runner restores the KDA state from snapshot slots, so the planner keeps the cache.
+    // Every runner restores its recurrent state from snapshot slots, so the plan keeps the request.
     let glm = SM70ExecutionPlan::resolve(&config, &cards, &glm_config().unwrap()).unwrap();
     assert!(glm.enable_prefix_cache);
-    assert!(glm.prefix_cache_unavailable.is_none());
 
     let off = EngineConfig {
         enable_prefix_cache: false,
@@ -33,7 +32,6 @@ fn prefix_cache_is_resolved_against_what_the_runner_can_carry() {
     };
     let glm_off = SM70ExecutionPlan::resolve(&off, &cards, &glm_config().unwrap()).unwrap();
     assert!(!glm_off.enable_prefix_cache);
-    assert!(glm_off.prefix_cache_unavailable.is_none());
     // The snapshots cost the stages memory, which the cache-less plan keeps as KV blocks.
     assert!(
         glm_off.pp_stages.as_ref().unwrap().num_kv_blocks()
@@ -50,7 +48,6 @@ fn prefix_cache_is_resolved_against_what_the_runner_can_carry() {
     )
     .unwrap();
     assert!(deepseek.enable_prefix_cache);
-    assert!(deepseek.prefix_cache_unavailable.is_none());
 }
 
 /// Without prefix cache there are no snapshot slots and the stage budgets only the sequences.

@@ -280,14 +280,11 @@ impl SM70ExecutionPlan {
     /// Crisp 11-line deterministic execution plan manifest + audited Acceleration Matrix.
     pub fn manifest_string(&self) -> String {
         let gib = 1024.0 * 1024.0 * 1024.0;
-        let prefix_cache_str = match &self.prefix_cache_unavailable {
-            Some(reason) => format!("false (unavailable: {reason})"),
-            None => match self.pp_stages.as_ref().map(|pp| pp.prefix_slots) {
-                Some(slots) if self.enable_prefix_cache && slots > 0 => {
-                    format!("true ({slots} snapshot slots)")
-                }
-                _ => self.enable_prefix_cache.to_string(),
-            },
+        let prefix_cache_str = match self.pp_stages.as_ref().map(|pp| pp.prefix_slots) {
+            Some(slots) if self.enable_prefix_cache && slots > 0 => {
+                format!("true ({slots} snapshot slots)")
+            }
+            _ => self.enable_prefix_cache.to_string(),
         };
         let buckets_str = if self.graph_buckets.is_empty() {
             "disabled".to_string()
