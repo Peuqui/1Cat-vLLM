@@ -373,7 +373,7 @@ impl ContinuousScheduler {
 
 #[cfg(test)]
 mod budget_tests {
-    use onecat_kv::{PagedKvPool, SparseCheckpointPolicy};
+    use onecat_kv::PagedKvPool;
     use tokenizers::Tokenizer;
     use tokio::sync::mpsc;
 
@@ -428,11 +428,7 @@ mod budget_tests {
     fn make_sched(max_concurrency: usize, prefix_gdn_slots: usize) -> ContinuousScheduler {
         let kv = PagedKvPool::new(8192, 16, true);
         ContinuousScheduler::new(kv, 16, max_concurrency, 1024, 33_280, true, 0, 0, vec![63])
-            .with_hybrid_prefix_cache(16, prefix_gdn_slots)
-            .with_sparse_checkpoint_policy(
-                SparseCheckpointPolicy::sparse_default()
-                    .with_retention_interval(DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS),
-            )
+            .with_default_hybrid_prefix_cache(16, prefix_gdn_slots)
     }
 
     fn make_doc(seed: usize, len: usize) -> Vec<i32> {

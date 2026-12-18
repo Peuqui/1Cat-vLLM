@@ -173,11 +173,7 @@ fn new_hybrid_sched(
         0,
         vec![63],
     )
-    .with_hybrid_prefix_cache(PREFIX_GDN_START, prefix_gdn_slots)
-    .with_sparse_checkpoint_policy(
-        SparseCheckpointPolicy::sparse_default()
-            .with_retention_interval(DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS),
-    );
+    .with_default_hybrid_prefix_cache(PREFIX_GDN_START, prefix_gdn_slots);
     if use_lane {
         sched = sched.with_prefill_lane(lane_plan());
     }
