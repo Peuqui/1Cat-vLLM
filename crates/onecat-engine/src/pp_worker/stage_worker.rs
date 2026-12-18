@@ -26,7 +26,7 @@ use super::ib_ring::{PpIbRecvShared, PpIbRecvWorker, PpRingSlotTracker, create_p
 use super::radix_sync::StageRadixReplica;
 use super::stage_step::execute_pp_rank_step;
 use super::stage_worker_init::stage_rank_init;
-use super::wire::{PpWireFrame, StageReadyReport, StageStepReply};
+use super::wire::{PpWireFrame, StageReadyReport, StageStepReply, agreed_prefix_slot_start};
 
 /// What the IB receiver needs of rank 0's receive side: the ring slots, the graph-ingress buffer and
 /// bytes per token of every run of the message, the ring slot size and the message bytes per token.
@@ -430,8 +430,8 @@ impl LocalPpStagePool {
             .map(|r| r.num_prefix_slots)
             .min()
             .unwrap_or(0);
-        // Rank 0 decides where the snapshot slots start, as in the single-node engine.
-        let gdn_prefix_slot_start = reports[0].gdn_prefix_slot_start;
+        let gdn_prefix_slot_start =
+            agreed_prefix_slot_start(reports.iter().map(|r| r.gdn_prefix_slot_start))?;
         let graph_max_kv_len = reports
             .iter()
             .map(|r| r.graph_max_kv_len)

@@ -23,7 +23,8 @@ use super::verify_policy::{SpecRuntime, cluster_spec_profile};
 use super::wire::{
     PpStepWire, PpWireFrame, PrefixControlDelta, StageReadyReport, StageStepReply,
     TAG_CLUSTER_READY, TAG_HELLO, TAG_NCCL_INIT, TAG_SHUTDOWN, TAG_STAGE_READY, TAG_STEP,
-    TAG_TOKENS, WireReader, WireWriter, parse_master_port, read_frame, write_frame,
+    TAG_TOKENS, WireReader, WireWriter, agreed_prefix_slot_start, parse_master_port, read_frame,
+    write_frame,
 };
 
 #[derive(Debug, Clone)]
@@ -209,7 +210,8 @@ impl PpCoordinator {
             .map(|r| r.num_prefix_slots)
             .min()
             .unwrap_or(0);
-        let gdn_prefix_slot_start = all_reports[0].gdn_prefix_slot_start;
+        let gdn_prefix_slot_start =
+            agreed_prefix_slot_start(all_reports.iter().map(|r| r.gdn_prefix_slot_start))?;
         let graph_max_kv_len = all_reports
             .iter()
             .map(|r| r.graph_max_kv_len)

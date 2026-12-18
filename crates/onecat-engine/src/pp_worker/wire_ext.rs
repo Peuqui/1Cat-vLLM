@@ -407,6 +407,23 @@ pub(super) struct StageReadyReport {
     pub(super) total_file_bytes: u64,
 }
 
+/// The first prefix-snapshot slot every stage agrees on. The scheduler hands one slot index to all
+/// stages, so a stage whose runner starts its snapshot slots elsewhere would restore an active
+/// sequence's state instead: the stages must report the same start.
+pub(super) fn agreed_prefix_slot_start(starts: impl IntoIterator<Item = i32>) -> Result<i32> {
+    let mut starts = starts.into_iter();
+    let Some(first) = starts.next() else {
+        bail!("no PP stage reported its prefix-snapshot slot start");
+    };
+    if let Some(other) = starts.find(|&s| s != first) {
+        bail!(
+            "PP stages start their prefix-snapshot slots at different indices ({first} and {other}); \
+             every stage must use the same slot layout"
+        );
+    }
+    Ok(first)
+}
+
 impl StageReadyReport {
     pub(super) fn encode(&self) -> Vec<u8> {
         let mut w = WireWriter::with_capacity(232);

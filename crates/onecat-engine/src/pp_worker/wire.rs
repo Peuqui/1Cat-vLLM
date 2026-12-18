@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 pub(crate) use super::wire_codec::{PpStepWire, PrefixControlDelta};
 pub(super) use super::wire_codec::{PpWireFrame, StageStepReply, WireReader, WireWriter};
 pub(crate) use super::wire_ext::PpStepResult;
-pub(super) use super::wire_ext::StageReadyReport;
+pub(super) use super::wire_ext::{StageReadyReport, agreed_prefix_slot_start};
 
 pub(super) const TAG_HELLO: u8 = 1;
 pub(super) const TAG_NCCL_INIT: u8 = 2;
