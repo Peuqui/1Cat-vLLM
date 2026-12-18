@@ -50,6 +50,22 @@ static __device__ __forceinline__ float v41_attn_fp8_round(float value) {
 
 namespace onecat::mla_detail {
 
+// Cache row (physical block * comp_bs + offset in the block) of the compressed (latent) entry
+// `entry` of a top-k list, or -1 when the token must skip it: `entry` outside [0, comp_limit)
+// (-1 and future positions), a logical block past the table width or an unmapped block. The one
+// rule of the scalar and the tensor-core latent kernels; `Row` is the row index width each of them
+// needs (the scalar kernel multiplies the row by the 512-wide latent, the tensor-core one packs it).
+template <typename Row>
+static __device__ __forceinline__ Row mla_comp_row(const int32_t* seq_bt, int32_t entry,
+                                                   int32_t comp_limit, int32_t comp_bs,
+                                                   int32_t max_blocks_per_seq) {
+  if (entry < 0 || entry >= comp_limit) return -1;
+  const int32_t lb = entry / comp_bs;
+  if (lb >= max_blocks_per_seq) return -1;
+  const int32_t pb = __ldg(seq_bt + lb);
+  return (pb >= 0) ? static_cast<Row>(pb) * comp_bs + (entry - lb * comp_bs) : static_cast<Row>(-1);
+}
+
 // Per-64-group INT8 latent/pool rows (`onecat_attn_paged_latent_write_int8`)
 // dequantised to FP16 pairs, in two variants. This one is exact: FP32 product
 // of code and scale, one rounding step to FP16. The DCP attention

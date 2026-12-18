@@ -79,4 +79,18 @@ __device__ __forceinline__ uint32_t movmatrix_trans(uint32_t x) {
   return r;
 }
 
+// Warp-wide max / sum over the eight lanes that share t = lane & 3 (lane bits 2..4), the lanes
+// that hold the rows g = 0..7 of one column pair of a C fragment.
+__device__ __forceinline__ float max_over_g(float v) {
+  v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 4));
+  v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 8));
+  return fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 16));
+}
+
+__device__ __forceinline__ float sum_over_g(float v) {
+  v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+  v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
+  return v + __shfl_xor_sync(0xFFFFFFFFu, v, 16);
+}
+
 }  // namespace onecat::sm75

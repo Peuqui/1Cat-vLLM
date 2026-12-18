@@ -25,19 +25,6 @@ constexpr int kBm = 32;   // grouped query rows per CTA
 constexpr int kBn = 32;   // keys per tile
 constexpr int kPLd = 40;  // P tile row stride (halves), conflict-free u32 reads
 
-// Warp-wide max / sum over the eight lanes that share t (lane bits 2..4).
-__device__ __forceinline__ float max_over_g(float v) {
-  v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 4));
-  v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 8));
-  return fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 16));
-}
-
-__device__ __forceinline__ float sum_over_g(float v) {
-  v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
-  v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
-  return v + __shfl_xor_sync(0xFFFFFFFFu, v, 16);
-}
-
 // 32 keys x kHeadDim of K or V into the padded shared tile (FP16 values; INT8 / FP8 are
 // converted exactly like the Volta loader: /128 and /256 are folded into the scales).
 template <int kHeadDim, OnecatKvCodec kCodec>

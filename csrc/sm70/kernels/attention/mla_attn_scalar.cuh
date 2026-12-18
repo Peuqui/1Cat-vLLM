@@ -128,20 +128,14 @@ __global__ __launch_bounds__(256, 2) void v41_mla_attn_kernel(
             }
           }
         } else {
-          const int32_t tk = __ldg(tok_topk + (k_idx - win_count));
-          if (tk >= 0 && tk < comp_limit) {
-            const int32_t lb = tk / comp_bs;
-            const int32_t off = tk - lb * comp_bs;
-            if (lb >= 0 && lb < max_blocks_per_seq) {
-              const int32_t pb = __ldg(seq_bt + lb);
-              if (pb >= 0) {
-                row = static_cast<int64_t>(pb) * comp_bs + off;
-                if constexpr (!Int8) {
-                  ptr = static_cast<const __half*>(comp_cache) + row * 512;
-                }
-                valid = 1u;
-              }
+          row = onecat::mla_detail::mla_comp_row<int64_t>(
+              seq_bt, __ldg(tok_topk + (k_idx - win_count)), comp_limit, comp_bs,
+              max_blocks_per_seq);
+          if (row >= 0) {
+            if constexpr (!Int8) {
+              ptr = static_cast<const __half*>(comp_cache) + row * 512;
             }
+            valid = 1u;
           }
         }
       }
