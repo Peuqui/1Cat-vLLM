@@ -9,7 +9,6 @@
 mod adaptive_verify;
 mod block_table_sync;
 mod coordinator;
-mod dspark;
 mod ib_ring;
 pub(crate) mod pd_ctrl;
 mod pd_xfer;
@@ -18,6 +17,8 @@ mod pipeline;
 mod pipeline_tests;
 mod prefill_pipe;
 mod radix_sync;
+#[cfg(test)]
+mod spec_profile_tests;
 mod stage_cmd_bus;
 mod stage_sparse_state;
 mod stage_spec_access;
@@ -28,6 +29,8 @@ mod stage_step_spec;
 mod stage_transport;
 mod stage_worker;
 mod stage_worker_init;
+mod step_multi;
+mod verify_policy;
 mod wire;
 mod wire_codec;
 mod wire_ext;

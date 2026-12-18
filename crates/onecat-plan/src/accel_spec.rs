@@ -5,10 +5,11 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::Value;
+use tracing::{info, warn};
 
 use crate::config::EngineConfig;
 use crate::model_config::{ModelConfig, ModelFamily};
@@ -345,13 +346,13 @@ pub(crate) fn resolve_drafter_presence(
     let has_dspark = match model_cfg.family {
         ModelFamily::DeepseekV41 => {
             if let Some(v) = meta_has_dspark {
-                v || has_dspark_sidecar(pack_dir)
+                v || locate_draft_dir(pack_dir).is_some()
             } else if onecw.is_some()
                 || (!pack_dir.as_os_str().is_empty()
                     && (pack_dir.join("rank0.1cw").is_file()
                         || pack_dir.join("stage_info.json").is_file()))
             {
-                onecw.is_some_and(|p| p.has_dspark) || has_dspark_sidecar(pack_dir)
+                onecw.is_some_and(|p| p.has_dspark) || locate_draft_dir(pack_dir).is_some()
             } else {
                 true
             }
@@ -396,27 +397,57 @@ fn config_has_num_mtp_layers(config: &EngineConfig, model_cfg: &ModelConfig) -> 
         .is_some_and(|n| n > 0)
 }
 
-fn dspark_candidate_has_rank0(dir: &Path) -> bool {
-    dir.join("rank0.1cw").is_file()
-        || dir.join("stage0").join("rank0.1cw").is_file()
-        || dir.join("dsv41_dspark").join("rank0.1cw").is_file()
+/// Resolves a DSpark5 sidecar pack directory, accepting flat (`dir/rank0.1cw`) as well as
+/// nested `stage0/` (`dir/stage0/rank0.1cw`) and paired `dsv41_dspark/` layouts (#2016).
+fn resolve_dspark_candidate(dir: &std::path::Path) -> Option<PathBuf> {
+    [
+        dir.to_path_buf(),
+        dir.join("stage0"),
+        dir.join("dsv41_dspark"),
+    ]
+    .into_iter()
+    .find(|cand| cand.join("rank0.1cw").is_file())
 }
 
-fn has_dspark_sidecar(pack_dir: &Path) -> bool {
+/// Directory of the sidecar drafter pack next to a target pack: `ONECAT_DSPARK_DIR` when it holds a
+/// `rank0.1cw`, else `dspark` or `dsv41_dspark` beside or inside `pack_dir`. The one place that
+/// knows where drafter packs live; the plan and the PP stage loader both ask it.
+pub fn locate_draft_dir(pack_dir: &Path) -> Option<PathBuf> {
     let explicit = std::env::var_os("ONECAT_DSPARK_DIR")
         .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from);
-    let candidates = [
-        explicit,
-        Some(pack_dir.join("dspark")),
-        Some(pack_dir.join("dsv41_dspark")),
-        pack_dir.parent().map(|p| p.join("dspark")),
-        pack_dir.parent().map(|p| p.join("dsv41_dspark")),
-    ];
-    candidates
-        .into_iter()
-        .flatten()
-        .any(|d| dspark_candidate_has_rank0(&d))
+        .map(PathBuf::from);
+    locate_draft_dir_with(pack_dir, explicit)
+}
+
+/// [`locate_draft_dir`] with the explicit directory given instead of read from the environment.
+pub(super) fn locate_draft_dir_with(pack_dir: &Path, explicit: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(dir) = explicit {
+        if let Some(resolved) = resolve_dspark_candidate(&dir) {
+            if resolved != dir {
+                info!(
+                    configured = %dir.display(),
+                    resolved = %resolved.display(),
+                    "auto-resolved nested drafter sidecar layout"
+                );
+            }
+            return Some(resolved);
+        }
+        warn!(
+            dir = %dir.display(),
+            checked_flat = %dir.join("rank0.1cw").display(),
+            checked_stage0 = %dir.join("stage0").join("rank0.1cw").display(),
+            checked_sidecar = %dir.join("dsv41_dspark").join("rank0.1cw").display(),
+            "ONECAT_DSPARK_DIR contains no rank0.1cw (checked root, stage0/, and dsv41_dspark/); \
+             pack standalone with `onecat pack --model <dspark_src> --embed-from <main_model> --out <dspark_out> --tp <N>` \
+             or point ONECAT_DSPARK_DIR at the packed directory — falling back to relative drafter paths"
+        );
+    }
+    let mut dirs = vec![pack_dir.join("dspark"), pack_dir.join("dsv41_dspark")];
+    if let Some(parent) = pack_dir.parent() {
+        dirs.push(parent.join("dspark"));
+        dirs.push(parent.join("dsv41_dspark"));
+    }
+    dirs.into_iter().find_map(|d| resolve_dspark_candidate(&d))
 }
 
 /// Returns true iff adaptive dynamic-K speculative scheduling is active for width `k`.
@@ -651,17 +682,38 @@ pub(crate) fn resolve_spec(
 
 #[cfg(test)]
 mod tests {
-    use super::dspark_candidate_has_rank0;
+    use super::resolve_dspark_candidate;
 
     #[test]
-    fn dspark_candidate_detects_flat_stage0_and_sidecar_layouts() {
-        let base = std::env::temp_dir().join(format!("onecat_plan_dspark_{}", std::process::id()));
+    fn resolve_dspark_candidate_accepts_flat_stage0_and_sidecar_layouts() {
+        let base =
+            std::env::temp_dir().join(format!("onecat_dspark_resolve_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let stage0 = base.join("nested").join("stage0");
         std::fs::create_dir_all(&stage0).expect("mkdir stage0");
         std::fs::write(stage0.join("rank0.1cw"), b"ok").expect("write rank0");
-        assert!(dspark_candidate_has_rank0(&base.join("nested")));
-        assert!(!dspark_candidate_has_rank0(&base.join("missing")));
+        assert_eq!(
+            resolve_dspark_candidate(&base.join("nested")).as_deref(),
+            Some(stage0.as_path())
+        );
+
+        let sidecar = base.join("paired").join("dsv41_dspark");
+        std::fs::create_dir_all(&sidecar).expect("mkdir sidecar");
+        std::fs::write(sidecar.join("rank0.1cw"), b"ok").expect("write rank0");
+        assert_eq!(
+            resolve_dspark_candidate(&base.join("paired")).as_deref(),
+            Some(sidecar.as_path())
+        );
+
+        let flat = base.join("flat");
+        std::fs::create_dir_all(&flat).expect("mkdir flat");
+        std::fs::write(flat.join("rank0.1cw"), b"ok").expect("write rank0");
+        assert_eq!(
+            resolve_dspark_candidate(&flat).as_deref(),
+            Some(flat.as_path())
+        );
+
+        assert!(resolve_dspark_candidate(&base.join("missing")).is_none());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

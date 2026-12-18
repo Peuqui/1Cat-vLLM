@@ -270,7 +270,7 @@ pub(super) fn handle_pp_control_cmd(
             PdControlCmd::ActivateDecode { spec, reply_tx } => {
                 let res = scheduler.pd_activate_decode(spec, tokenizer).map(|inj| {
                     if let Some((slot, pos, first_tok, drafts)) = inj {
-                        pp_coord.inject_pd_initial_drafts(slot, pos, first_tok, drafts);
+                        pp_coord.inject_pd_initial_drafts(slot, pos, first_tok, &drafts);
                     }
                 });
                 let _ = reply_tx.send(res);

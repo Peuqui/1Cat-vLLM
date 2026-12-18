@@ -2,7 +2,6 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — PP Stage Rank Initialization, Weight Loading & CUDA Graph Capture.
 
-use std::path::PathBuf;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -15,56 +14,10 @@ use onecat_weights::{LoadOptions, LoadTimings, WeightArena};
 use tracing::{info, warn};
 
 use super::RankCacheEvictor;
-use super::adaptive_verify::{engram_pre_graph_key, verify_capture_shapes, verify_graph_key};
+use super::adaptive_verify::{engram_pre_graph_key, verify_graph_key};
 use super::stage_spec_access::{has_draft, max_verify_k, require_speculator};
 use super::stage_transport::StageTransport;
 use super::stage_worker::{PinnedI32Buf, StageRankInit, StageSamplerBufs};
-use super::wire::VERIFY_BATCH_BUCKETS;
-
-/// Resolves a DSpark5 sidecar pack directory, accepting flat (`dir/rank0.1cw`) as well as
-/// nested `stage0/` (`dir/stage0/rank0.1cw`) and paired `dsv41_dspark/` layouts (#2016).
-pub(super) fn resolve_dspark_candidate(dir: &std::path::Path) -> Option<PathBuf> {
-    [
-        dir.to_path_buf(),
-        dir.join("stage0"),
-        dir.join("dsv41_dspark"),
-    ]
-    .into_iter()
-    .find(|cand| cand.join("rank0.1cw").is_file())
-}
-
-pub(super) fn locate_dspark_dir(pack_dir: &std::path::Path) -> Option<PathBuf> {
-    let explicit = std::env::var_os("ONECAT_DSPARK_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    if let Some(dir) = explicit {
-        if let Some(resolved) = resolve_dspark_candidate(&dir) {
-            if resolved != dir {
-                info!(
-                    configured = %dir.display(),
-                    resolved = %resolved.display(),
-                    "auto-resolved nested DSpark5 sidecar layout"
-                );
-            }
-            return Some(resolved);
-        }
-        warn!(
-            dir = %dir.display(),
-            checked_flat = %dir.join("rank0.1cw").display(),
-            checked_stage0 = %dir.join("stage0").join("rank0.1cw").display(),
-            checked_sidecar = %dir.join("dsv41_dspark").join("rank0.1cw").display(),
-            "ONECAT_DSPARK_DIR contains no rank0.1cw (checked root, stage0/, and dsv41_dspark/); \
-             pack standalone with `onecat pack --model <dspark_src> --embed-from <main_model> --out <dspark_out> --tp <N>` \
-             or point ONECAT_DSPARK_DIR at the packed directory — falling back to relative DSpark paths"
-        );
-    }
-    let mut dirs = vec![pack_dir.join("dspark"), pack_dir.join("dsv41_dspark")];
-    if let Some(parent) = pack_dir.parent() {
-        dirs.push(parent.join("dspark"));
-        dirs.push(parent.join("dsv41_dspark"));
-    }
-    dirs.into_iter().find_map(|d| resolve_dspark_candidate(&d))
-}
 
 /// Loads one rank's weights and builds its stage runner with `build`; returns the runner and the
 /// load timings.
@@ -117,7 +70,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     dcp_comm: Option<Comm>,
     pp_send_comm: Option<Comm>,
     config: &EngineConfig,
-    dspark_dir: Option<&std::path::Path>,
+    draft_dir: Option<&std::path::Path>,
     model_cfg: &ModelConfig,
     plan: &SM70ExecutionPlan,
     tp_barrier: &Barrier,
@@ -156,7 +109,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
 
         let stream = sess.compute_stream();
         // Pre-warm NVLink P2P-LL handles, preload fused LL AR+mHC module, & pin Direct-P2P MLA
-        // peer pointers in lockstep BEFORE any DSpark or stage graph capture (prevents CUDA 12
+        // peer pointers in lockstep BEFORE any drafter or stage graph capture (prevents CUDA 12
         // lazy module loading deadlock under concurrent cross-GPU spin-wait).
         runner.warmup_comm(sess, tp_comm, stream)?;
         if runner.is_last_stage() {
@@ -182,24 +135,20 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     }
     let (mut runner, timings, transport, stream) = prep_res?;
 
-    let enable_dspark_cfg = config.mtp_steps > 0;
-    if let Some(dspark_dir) = dspark_dir
+    let enable_spec_cfg = config.mtp_steps > 0;
+    if let Some(draft_dir) = draft_dir
         && let Some(spec) = runner.speculator()
-        && spec.load_draft(sess, tp_comm, dspark_dir, config.loader_threads)?
+        && spec.load_draft(sess, tp_comm, draft_dir, config.loader_threads)?
     {
-        let draft_buckets = spec.capture_draft_graphs(
-            sess,
-            tp_comm,
-            &VERIFY_BATCH_BUCKETS,
-            Some(tp_barrier),
-            stream,
-        )?;
+        let verify_buckets = spec.spec_profile().verify_batch_buckets().to_vec();
+        let draft_buckets =
+            spec.capture_draft_graphs(sess, tp_comm, &verify_buckets, Some(tp_barrier), stream)?;
         if rank == 0 {
             info!(
                 pp_stage = config.pp_stage,
-                dir = %dspark_dir.display(),
+                dir = %draft_dir.display(),
                 draft_buckets = ?draft_buckets,
-                "DSpark5 speculative drafter ready on final PP stage"
+                "speculative drafter ready on final PP stage"
             );
         }
     }
@@ -293,17 +242,20 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         }
     }
 
-    // Capture DSpark5 verify CUDA Graphs across all Track A Fixed-K (vk=6) and Track B #1690
-    // adaptive shapes (`C=1,2,4,8,16`, micro-batch sizes `1,2,4,8`) in lockstep across all stages.
+    // Capture the verify CUDA Graphs of the speculator's profile in lockstep across all stages:
+    // the full verify length (Track A) and, with dynamic widths, the shorter ones (Track B).
     let mut captured_verify_buckets = Vec::new();
     let mut captured_verify_shapes = Vec::new();
-    if plan.enable_cudagraph && !is_pd_prefill && enable_dspark_cfg {
+    if plan.enable_cudagraph && !is_pd_prefill && enable_spec_cfg {
         // Checked once before the lockstep barriers: every rank of the stage fails the same way
         // here, none is left waiting on a barrier that another rank never reaches.
         require_speculator(&mut runner)?;
         graph_abort.store(false, Ordering::Release);
         tp_barrier.wait();
-        for &(vb, vk) in &verify_capture_shapes(config.spec_dynamic) {
+        let verify_shapes = require_speculator(&mut runner)?
+            .spec_profile()
+            .capture_shapes(config.spec_dynamic);
+        for &(vb, vk) in &verify_shapes {
             if vb > require_speculator(&mut runner)?.verify_max_batch() {
                 continue;
             }
@@ -364,7 +316,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
                     verify_batch = vb,
                     verify_k = vk,
                     error = %e,
-                    "DSpark5 verify CUDA Graph capture failed; using eager verify"
+                    "speculative verify CUDA Graph capture failed; using eager verify"
                 );
                 break;
             }
@@ -398,7 +350,8 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         captured_buckets,
         captured_verify_buckets,
         captured_verify_shapes,
-        has_dspark: has_draft(&runner),
+        has_draft: has_draft(&runner),
+        spec_profile: runner.speculator_ref().map(|s| s.spec_profile().clone()),
         has_vision_tower: runner.has_vision_tower(),
         usable_kv_blocks: runner.usable_kv_blocks(),
         usable_gdn_slots: runner.usable_gdn_slots(),
@@ -408,42 +361,4 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         pd_kv_view,
     };
     Ok((runner, graph_cache, sampler_bufs, transport, report))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::resolve_dspark_candidate;
-
-    #[test]
-    fn resolve_dspark_candidate_accepts_flat_stage0_and_sidecar_layouts() {
-        let base =
-            std::env::temp_dir().join(format!("onecat_dspark_resolve_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let stage0 = base.join("nested").join("stage0");
-        std::fs::create_dir_all(&stage0).expect("mkdir stage0");
-        std::fs::write(stage0.join("rank0.1cw"), b"ok").expect("write rank0");
-        assert_eq!(
-            resolve_dspark_candidate(&base.join("nested")).as_deref(),
-            Some(stage0.as_path())
-        );
-
-        let sidecar = base.join("paired").join("dsv41_dspark");
-        std::fs::create_dir_all(&sidecar).expect("mkdir sidecar");
-        std::fs::write(sidecar.join("rank0.1cw"), b"ok").expect("write rank0");
-        assert_eq!(
-            resolve_dspark_candidate(&base.join("paired")).as_deref(),
-            Some(sidecar.as_path())
-        );
-
-        let flat = base.join("flat");
-        std::fs::create_dir_all(&flat).expect("mkdir flat");
-        std::fs::write(flat.join("rank0.1cw"), b"ok").expect("write rank0");
-        assert_eq!(
-            resolve_dspark_candidate(&flat).as_deref(),
-            Some(flat.as_path())
-        );
-
-        assert!(resolve_dspark_candidate(&base.join("missing")).is_none());
-        let _ = std::fs::remove_dir_all(&base);
-    }
 }

@@ -22,6 +22,7 @@ mod prefix_boundaries;
 mod prompt_keys;
 mod spec_cost;
 mod tail_snapshot;
+mod verify_policy;
 mod vision_prefix;
 
 use std::collections::{HashMap, VecDeque};
@@ -63,6 +64,7 @@ pub use self::policy::{
     AdmissionWatermark, SchedulePolicy, SchedulerMetricsSnapshot, SchedulerPhase,
 };
 pub(crate) use self::prefix::DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS;
+pub use self::verify_policy::VerifyWidthPolicy;
 
 /// `(temp_seq_id, gdn_slot, kv_slots, block_table, hicache_evicts)` for an isolated embed step.
 pub type TempEmbedAlloc = (u64, i32, Vec<i32>, Vec<i32>, Vec<HiCacheEvictOp>);

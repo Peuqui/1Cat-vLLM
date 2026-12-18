@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use onecat_models::deepseek_v41::DSPARK_BLOCK_SIZE;
 use onecat_ops::ONECAT_NCCL_ID_BYTES;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::host::{CpuDmaLatencyGuard, set_tcp_busy_poll};
@@ -17,11 +16,12 @@ use tracing::info;
 
 use crate::engine::StartupBreakdown;
 
-use super::adaptive_verify::{AdaptiveVerifyController, STAGING_BLOCKS_PER_SLOT, SpecSlotState};
+use super::adaptive_verify::{STAGING_BLOCKS_PER_SLOT, SpecSlotState};
 use super::block_table_sync::SlotBlockTableSync;
 use super::pd_ctrl::PdClusterTransport;
 use super::radix_sync::DistributedRadixTracker;
 use super::stage_worker::LocalPpStagePool;
+use super::verify_policy::{SpecRuntime, cluster_spec_profile, spec_mtp_steps};
 use super::wire::{
     PpStepWire, PpWireFrame, PrefixControlDelta, StageReadyReport, StageStepReply,
     TAG_CLUSTER_READY, TAG_HELLO, TAG_NCCL_INIT, TAG_SHUTDOWN, TAG_STAGE_READY, TAG_STEP,
@@ -40,11 +40,6 @@ pub(super) struct InFlightMb {
     pub(super) micro_batch_id: u32,
     pub(super) verify_k: usize,
     pub(super) seqs: Vec<InFlightSeq>,
-}
-
-#[inline]
-pub(super) fn is_dsv41_eos(tok: i32) -> bool {
-    tok == 1 || tok == 128805
 }
 
 pub(crate) struct PpClusterGeometry {
@@ -67,9 +62,8 @@ pub(crate) struct PpCoordinator {
     pub(super) graph_max_kv_len: i32,
     pub(super) captured_buckets: Vec<usize>,
     pub(super) captured_verify_shapes: Vec<(usize, usize)>,
-    pub(super) dspark_enabled: bool,
-    pub(super) spec_dynamic: bool,
-    pub(super) adaptive_verify: AdaptiveVerifyController,
+    /// Speculation of the cluster; `Some` exactly when PP speculation is enabled.
+    pub(super) spec: Option<SpecRuntime>,
     pub(super) staging_base: i32,
     pub(super) staging_per_slot: usize,
     pub(super) spec_slots: Vec<SpecSlotState>,
@@ -83,8 +77,8 @@ pub(crate) struct PpCoordinator {
     pub(super) radix_tracker: DistributedRadixTracker,
     pub(super) pending_prefix_deltas: Vec<PrefixControlDelta>,
     pub(super) bt_tx_sync: SlotBlockTableSync,
-    pub(super) dspark_rounds: u64,
-    pub(super) dspark_accepted_tokens: u64,
+    pub(super) spec_rounds: u64,
+    pub(super) spec_accepted_tokens: u64,
     _dma_latency_guard: CpuDmaLatencyGuard,
     shutdown_sent: bool,
 }
@@ -243,10 +237,13 @@ impl PpCoordinator {
         }
 
         let dcp_size = plan.dcp_size.max(1);
-        let dspark_enabled =
-            config.mtp_steps > 0 && all_reports.last().is_some_and(|r| r.has_dspark);
+        let spec_profile = cluster_spec_profile(
+            config.mtp_steps,
+            all_reports.last().is_some_and(|r| r.has_draft),
+            stage0_pool.spec_profile.as_ref(),
+        )?;
         let num_spec_slots = usable_gdn_slots.max(plan.max_concurrency).max(16) + 2;
-        let (staging_per_slot, staging_reserve) = if dspark_enabled {
+        let (staging_per_slot, staging_reserve) = if spec_profile.is_some() {
             let ideal = num_spec_slots * STAGING_BLOCKS_PER_SLOT;
             let fallback = num_spec_slots * dcp_size.max(2);
             if raw_usable_kv_blocks > ideal + 16 {
@@ -262,10 +259,11 @@ impl PpCoordinator {
         let usable_kv_blocks =
             (raw_usable_kv_blocks.saturating_sub(staging_reserve) / dcp_size) * dcp_size;
         let staging_base = usable_kv_blocks as i32;
-        let dspark_enabled = dspark_enabled && staging_per_slot >= 2;
+        let spec_profile = spec_profile.filter(|_| staging_per_slot >= 2);
 
-        let spec_dynamic = config.spec_dynamic && dspark_enabled;
-        if dspark_enabled {
+        let spec_dynamic = config.spec_dynamic && spec_profile.is_some();
+        let mtp_steps = spec_mtp_steps(spec_profile.as_ref());
+        if spec_profile.is_some() {
             info!(
                 pp_size,
                 spec_dynamic,
@@ -274,7 +272,7 @@ impl PpCoordinator {
                 staging_base,
                 staging_per_slot,
                 staging_reserve,
-                "DSpark5 PP speculative verification ENABLED"
+                "PP speculative verification ENABLED"
             );
         }
 
@@ -306,7 +304,7 @@ impl PpCoordinator {
                 config.tp_size,
                 dcp_size,
                 plan.block_size.max(1),
-                dspark_enabled,
+                spec_profile.is_some(),
             )?)
         } else {
             None
@@ -337,7 +335,7 @@ impl PpCoordinator {
         };
         let total_ready_s = t_total.elapsed().as_secs_f64();
 
-        let mut mtp_captured_buckets = if dspark_enabled {
+        let mut mtp_captured_buckets = if spec_profile.is_some() {
             captured_verify_shapes
                 .iter()
                 .map(|&(vb, vk)| vb * vk)
@@ -358,7 +356,7 @@ impl PpCoordinator {
             total_file_bytes,
             aggregate_gb_per_s,
             captured_buckets: captured_buckets.clone(),
-            mtp_steps: if dspark_enabled { DSPARK_BLOCK_SIZE } else { 0 },
+            mtp_steps,
             mtp_captured_buckets,
             kv_resident: Default::default(),
             l2_state_slots: 0,
@@ -378,9 +376,7 @@ impl PpCoordinator {
                 graph_max_kv_len,
                 captured_buckets: captured_buckets.clone(),
                 captured_verify_shapes,
-                dspark_enabled,
-                spec_dynamic,
-                adaptive_verify: AdaptiveVerifyController::default(),
+                spec: spec_profile.map(|profile| SpecRuntime::new(profile, spec_dynamic)),
                 staging_base,
                 staging_per_slot,
                 spec_slots: vec![SpecSlotState::default(); num_spec_slots],
@@ -394,8 +390,8 @@ impl PpCoordinator {
                 radix_tracker: DistributedRadixTracker::new(plan.block_size.max(1)),
                 pending_prefix_deltas: Vec::new(),
                 bt_tx_sync: SlotBlockTableSync::default(),
-                dspark_rounds: 0,
-                dspark_accepted_tokens: 0,
+                spec_rounds: 0,
+                spec_accepted_tokens: 0,
                 _dma_latency_guard: dma_latency_guard,
                 shutdown_sent: false,
             },
@@ -412,38 +408,93 @@ impl PpCoordinator {
         ))
     }
 
+    /// Longest verify query per sequence of the cluster's speculator (1 without speculation).
+    pub(super) fn spec_verify_k(&self) -> usize {
+        self.spec
+            .as_ref()
+            .map_or(1, |spec| spec.profile().verify_k())
+    }
+
+    /// Largest decode batch that speculates (0 without speculation).
+    pub(super) fn spec_max_concurrency(&self) -> usize {
+        self.spec
+            .as_ref()
+            .map_or(0, |spec| spec.profile().max_concurrency())
+    }
+
+    /// Verify query length of the next speculative round over the sequences `seq_ids` (1 without
+    /// speculation).
+    pub(super) fn resolve_verify_k(&self, seq_ids: &[u64]) -> usize {
+        self.spec
+            .as_ref()
+            .map_or(1, |spec| spec.verify_k_for(seq_ids))
+    }
+
+    /// Folds a finished verify round of the sequence in `slot` into the width policy.
+    pub(super) fn observe_verify_round(
+        &mut self,
+        slot: i32,
+        accepted_tokens: usize,
+        verify_k: usize,
+    ) {
+        if let Some(spec) = &mut self.spec {
+            spec.observe(slot, accepted_tokens, verify_k);
+        }
+    }
+
+    /// Folds a finished verify micro-batch of a decode step over `total_batch` sequences into the
+    /// width policy; `rounds` are `(sequence id, accepted tokens)` per sequence of the micro-batch.
+    pub(super) fn observe_verify_micro_batch(
+        &mut self,
+        total_batch: usize,
+        verify_k: usize,
+        rounds: &[(u64, usize)],
+    ) {
+        if let Some(spec) = &mut self.spec {
+            spec.observe_micro_batch(total_batch, verify_k, rounds);
+        }
+    }
+
+    /// A state slot starts a new sequence: drops its drafts, staged blocks and acceptance history.
+    pub(super) fn reset_spec_slot(&mut self, slot: i32) {
+        if slot >= 0 && (slot as usize) < self.spec_slots.len() {
+            self.spec_slots[slot as usize].clear();
+        }
+        if let Some(spec) = &mut self.spec {
+            spec.reset_slot(slot);
+        }
+    }
+
     #[inline]
     pub(crate) fn vocab_size(&self) -> usize {
         self.vocab_size
     }
 
-    /// Reads the pending DSpark-5 initial draft tokens generated for `slot` at the end of prefill
-    /// (used by disaggregated Prefill clusters to ship initial drafts alongside the first token).
-    pub(crate) fn slot_pending_drafts(&self, slot: i32) -> Option<[i32; DSPARK_BLOCK_SIZE]> {
+    /// Reads the pending initial draft block generated for `slot` at the end of prefill (used by
+    /// disaggregated Prefill clusters to ship initial drafts alongside the first token). `None`
+    /// when the slot has no drafts or its block is not `N` tokens wide, the width the PD wire
+    /// carries.
+    pub(crate) fn slot_pending_drafts<const N: usize>(&self, slot: i32) -> Option<[i32; N]> {
         if slot < 0 || (slot as usize) >= self.spec_slots.len() {
             return None;
         }
-        self.spec_slots[slot as usize]
-            .pending_drafts
-            .map(|(_, _, d)| d)
+        self.spec_slots[slot as usize].pending_wire_drafts()
     }
 
-    /// Injects DSpark-5 initial drafts received from a remote Prefill cluster into Decode `slot`
-    /// so Decode immediately enters Step-1 6-token CUDA-Graph verify with zero warmup step.
+    /// Injects initial drafts received from a remote Prefill cluster into Decode `slot` so Decode
+    /// immediately enters the first full-length CUDA-Graph verify with zero warmup step.
     pub(crate) fn inject_pd_initial_drafts(
         &mut self,
         slot: i32,
         pos: i32,
         first_token: i32,
-        drafts: [i32; DSPARK_BLOCK_SIZE],
+        drafts: &[i32],
     ) {
-        if !self.dspark_enabled || slot < 0 || (slot as usize) >= self.spec_slots.len() {
+        if self.spec.is_none() || slot < 0 || (slot as usize) >= self.spec_slots.len() {
             return;
         }
         self.bt_tx_sync.release_slot(slot);
-        let st = &mut self.spec_slots[slot as usize];
-        st.clear();
-        st.pending_drafts = Some((pos, first_token, drafts));
+        self.spec_slots[slot as usize].start_from_remote_drafts(pos, first_token, drafts);
     }
 
     pub(super) fn record_radix_step(&mut self, step: &PpStepWire) {
@@ -543,13 +594,13 @@ impl PpCoordinator {
             let _ = self.drain_in_flight();
         }
         let _ = self.drain_in_flight_prefill();
-        if self.dspark_rounds > 0 {
-            let avg = self.dspark_accepted_tokens as f64 / self.dspark_rounds as f64;
+        if self.spec_rounds > 0 {
+            let avg = self.spec_accepted_tokens as f64 / self.spec_rounds as f64;
             info!(
-                rounds = self.dspark_rounds,
-                accepted_tokens = self.dspark_accepted_tokens,
+                rounds = self.spec_rounds,
+                accepted_tokens = self.spec_accepted_tokens,
                 avg_accept_len = format!("{avg:.2}"),
-                "DSpark5 PP speculative summary"
+                "PP speculative summary"
             );
         }
         for sock in &mut self.peer_streams {
