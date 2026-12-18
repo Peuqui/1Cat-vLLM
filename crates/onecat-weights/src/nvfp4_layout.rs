@@ -12,11 +12,12 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, ONECAT_NVFP4_SCALES_FP8, ONECAT_NVFP4_SCALES_S6_PLANES,
-    OnecatMoeNvfp4PrepackDesc, OnecatQuantLayout, OnecatStream, Session, device_query,
+    OnecatDtype, OnecatMoeNvfp4PrepackDesc, OnecatQuantLayout, OnecatStream, Session, device_query,
 };
+use onecat_plan::Nvfp4Scales;
 use onecat_plan::backend::ArchBackend;
 
-use crate::scale_planes::plane_bytes_per_expert;
+use crate::loader::LoadedTensor;
 
 /// Prepacked layout read by the NVFP4 MoE kernels of `arch`.
 pub fn nvfp4_prepack_layout_for(arch: Option<ArchBackend>) -> Result<OnecatQuantLayout> {
@@ -63,35 +64,81 @@ impl Nvfp4ExpertTarget {
     }
 }
 
-/// Format of the block scales of an expert tensor (`scale_format` of the kernel descriptors).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Nvfp4Scales {
-    /// FP8 e4m3 raster, one byte per 16 weights.
-    Fp8,
-    /// Six-bit planes (`scale_planes.rs` as RAW input, the card order as output).
-    S6Planes,
-}
-
-impl Nvfp4Scales {
-    fn ffi(self) -> i32 {
-        match self {
-            Self::Fp8 => ONECAT_NVFP4_SCALES_FP8,
-            Self::S6Planes => ONECAT_NVFP4_SCALES_S6_PLANES,
-        }
-    }
-
-    /// Scale bytes of one expert; the same before and after the repack.
-    pub fn bytes_per_expert(self, n_rows: i32, k_cols: i32) -> Result<usize> {
-        let (rows, groups) = rows_and_groups(n_rows, k_cols)?;
-        match self {
-            Self::Fp8 => Ok(rows * groups),
-            Self::S6Planes => plane_bytes_per_expert(rows, groups),
-        }
+/// `scale_format` of the kernel descriptors for `scales`.
+pub fn nvfp4_scale_format(scales: Nvfp4Scales) -> i32 {
+    match scales {
+        Nvfp4Scales::Fp8 => ONECAT_NVFP4_SCALES_FP8,
+        Nvfp4Scales::S6Planes => ONECAT_NVFP4_SCALES_S6_PLANES,
     }
 }
 
-/// `[experts, n_rows, k_cols]` expert tensor pair: `n_rows * k_cols / 2` code bytes and
-/// `scales.bytes_per_expert()` scale bytes per expert.
+/// Manifest dtype and shape of the scale tensor `[experts, rows, groups]` of an NVFP4 expert
+/// tensor in the format `scales`; the packer writes them, [`expert_scales_of`] reads the dtype
+/// back as the format tag. The planes are raw bytes (`uint8`), one row per expert; the FP8 raster
+/// keeps its `[E, rows, groups]` e4m3 shape.
+pub fn expert_scale_tag(
+    scales: Nvfp4Scales,
+    experts: usize,
+    rows: usize,
+    groups: usize,
+) -> Result<(&'static str, Vec<i64>)> {
+    let per_expert = scales.bytes_per_expert(rows, groups)?;
+    Ok(match scales {
+        Nvfp4Scales::Fp8 => ("fp8_e4m3", vec![experts as i64, rows as i64, groups as i64]),
+        Nvfp4Scales::S6Planes => ("uint8", vec![experts as i64, per_expert as i64]),
+    })
+}
+
+fn scales_of_dtype(meta: &LoadedTensor) -> Result<Nvfp4Scales> {
+    match meta.dtype {
+        OnecatDtype::ONECAT_DTYPE_FP8_E4M3 => Ok(Nvfp4Scales::Fp8),
+        OnecatDtype::ONECAT_DTYPE_UINT8 => Ok(Nvfp4Scales::S6Planes),
+        other => bail!(
+            "'{}' has dtype {other:?}: NVFP4 expert scales are FP8 e4m3 (raster) or uint8 (six-bit planes)",
+            meta.name
+        ),
+    }
+}
+
+/// Format of the scale tensor `meta` of `[experts, n_rows, k_cols]` NVFP4 experts, from its dtype
+/// tag; the tensor must hold exactly the bytes of that format.
+pub fn expert_scales_of(
+    meta: &LoadedTensor,
+    experts: usize,
+    n_rows: i32,
+    k_cols: i32,
+) -> Result<Nvfp4Scales> {
+    let scales = scales_of_dtype(meta)?;
+    let expected = experts * expert_scale_bytes(scales, n_rows, k_cols)?;
+    ensure!(
+        meta.nbytes == expected as u64,
+        "'{}' ({scales:?}) has {} bytes, {experts} experts of {n_rows} x {k_cols} need {expected}",
+        meta.name,
+        meta.nbytes
+    );
+    Ok(scales)
+}
+
+/// For kernels that read only `expected`: a scale tensor in another format is an error, never read
+/// as the raster of `expected`.
+pub fn require_expert_scales(meta: &LoadedTensor, expected: Nvfp4Scales) -> Result<()> {
+    let found = scales_of_dtype(meta)?;
+    ensure!(
+        found == expected,
+        "'{}' holds {found:?} scales, this model reads only {expected:?}: repack the model",
+        meta.name
+    );
+    Ok(())
+}
+
+/// Scale bytes of one expert of `n_rows x k_cols`; the same before and after the repack.
+fn expert_scale_bytes(scales: Nvfp4Scales, n_rows: i32, k_cols: i32) -> Result<usize> {
+    let (rows, groups) = rows_and_groups(n_rows, k_cols)?;
+    scales.bytes_per_expert(rows, groups)
+}
+
+/// `[experts, n_rows, k_cols]` expert tensor pair: `n_rows * k_cols / 2` code bytes and the bytes
+/// of `scales` per expert.
 #[derive(Debug, Clone, Copy)]
 pub struct Nvfp4ExpertShape {
     pub experts: usize,
@@ -146,7 +193,7 @@ impl Nvfp4ExpertStage {
         stream: OnecatStream,
     ) -> Result<()> {
         let code_bytes = shape.expert_elems()? / 2;
-        let scale_bytes = shape.scales.bytes_per_expert(shape.n_rows, shape.k_cols)?;
+        let scale_bytes = expert_scale_bytes(shape.scales, shape.n_rows, shape.k_cols)?;
         for expert in 0..shape.experts {
             let expert_codes = codes.byte_add(expert * code_bytes);
             let expert_scales = scales.byte_add(expert * scale_bytes);
@@ -163,7 +210,7 @@ impl Nvfp4ExpertStage {
                     is_w13: shape.is_w13,
                     layout: target.layout,
                     source_layout,
-                    scale_format: shape.scales.ffi(),
+                    scale_format: nvfp4_scale_format(shape.scales),
                 },
                 stream,
             )?;
@@ -190,10 +237,19 @@ mod tests {
 
     #[test]
     fn scale_bytes_per_expert_reject_shapes_the_kernels_cannot_read() {
-        assert_eq!(Nvfp4Scales::Fp8.bytes_per_expert(64, 256).unwrap(), 64 * 16);
-        assert!(Nvfp4Scales::Fp8.bytes_per_expert(-32, 256).is_err());
-        assert!(Nvfp4Scales::Fp8.bytes_per_expert(64, 250).is_err());
-        assert!(Nvfp4Scales::S6Planes.bytes_per_expert(64, 0).is_err());
+        assert_eq!(
+            expert_scale_bytes(Nvfp4Scales::Fp8, 64, 256).unwrap(),
+            64 * 16
+        );
+        assert_eq!(
+            expert_scale_bytes(Nvfp4Scales::S6Planes, 64, 256).unwrap(),
+            64 * (1 + 3 * 16 / 4)
+        );
+        assert!(expert_scale_bytes(Nvfp4Scales::Fp8, -32, 256).is_err());
+        assert!(expert_scale_bytes(Nvfp4Scales::Fp8, 64, 250).is_err());
+        assert!(expert_scale_bytes(Nvfp4Scales::S6Planes, 64, 0).is_err());
+        // Six-bit planes need a group count divisible by 4: 96 values are 6 groups.
+        assert!(expert_scale_bytes(Nvfp4Scales::S6Planes, 64, 96).is_err());
         let shape = Nvfp4ExpertShape {
             experts: 1,
             n_rows: 64,
@@ -202,6 +258,96 @@ mod tests {
             scales: Nvfp4Scales::Fp8,
         };
         assert!(shape.expert_elems().is_err());
+    }
+
+    fn scale_tensor(name: &str, dtype: OnecatDtype, nbytes: usize) -> LoadedTensor {
+        LoadedTensor {
+            name: name.to_string(),
+            offset: 0,
+            nbytes: nbytes as u64,
+            dtype,
+            ggml_type: None,
+            layout: OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW,
+            shape: Vec::new(),
+            replicated: false,
+            global_scale: 1.0,
+            quant_group_size: 0,
+        }
+    }
+
+    /// The manifest tag the packer writes is the dtype the loader reads the format from.
+    #[test]
+    fn the_packed_tag_reads_back_as_the_same_format() {
+        for scales in [Nvfp4Scales::Fp8, Nvfp4Scales::S6Planes] {
+            let (dtype, shape) = expert_scale_tag(scales, 3, 64, 16).unwrap();
+            let meta = crate::format::OnecwTensorMeta {
+                name: "t".to_string(),
+                offset: 0,
+                nbytes: 0,
+                dtype: dtype.to_string(),
+                layout: "nvfp4_raw".to_string(),
+                shape: shape.clone(),
+                replicated: false,
+                fnv64: 0,
+                global_scale: 1.0,
+            };
+            let nbytes = shape.iter().product::<i64>() as usize;
+            let loaded = scale_tensor("t", meta.parse_dtype().unwrap(), nbytes);
+            // 16 scale groups per row are `k_cols` 256.
+            assert_eq!(expert_scales_of(&loaded, 3, 64, 256).unwrap(), scales);
+        }
+        assert_eq!(
+            expert_scale_tag(Nvfp4Scales::S6Planes, 288, 4096, 256).unwrap(),
+            ("uint8", vec![288, 790_528])
+        );
+        assert_eq!(
+            expert_scale_tag(Nvfp4Scales::Fp8, 288, 4096, 256).unwrap(),
+            ("fp8_e4m3", vec![288, 4096, 256])
+        );
+    }
+
+    #[test]
+    fn a_scale_tensor_of_the_wrong_size_or_dtype_is_refused() {
+        let planes = scale_tensor(
+            "w.weight_scale",
+            OnecatDtype::ONECAT_DTYPE_UINT8,
+            3 * 64 * 13,
+        );
+        assert_eq!(
+            expert_scales_of(&planes, 3, 64, 256).unwrap(),
+            Nvfp4Scales::S6Planes
+        );
+        // The same bytes are no FP8 raster of 3 x 64 x 16.
+        let fp8 = scale_tensor(
+            "w.weight_scale",
+            OnecatDtype::ONECAT_DTYPE_FP8_E4M3,
+            3 * 64 * 13,
+        );
+        assert!(expert_scales_of(&fp8, 3, 64, 256).is_err());
+        let fp16 = scale_tensor(
+            "w.weight_scale",
+            OnecatDtype::ONECAT_DTYPE_FP16,
+            3 * 64 * 16,
+        );
+        assert!(
+            expert_scales_of(&fp16, 3, 64, 256)
+                .unwrap_err()
+                .to_string()
+                .contains("dtype")
+        );
+    }
+
+    #[test]
+    fn a_model_that_reads_one_format_refuses_the_other() {
+        let planes = scale_tensor("w.weight_scale", OnecatDtype::ONECAT_DTYPE_UINT8, 10);
+        let fp8 = scale_tensor("w.weight_scale", OnecatDtype::ONECAT_DTYPE_FP8_E4M3, 10);
+        assert!(require_expert_scales(&fp8, Nvfp4Scales::Fp8).is_ok());
+        assert!(require_expert_scales(&planes, Nvfp4Scales::S6Planes).is_ok());
+        let err = require_expert_scales(&planes, Nvfp4Scales::Fp8)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("S6Planes") && err.contains("repack"), "{err}");
+        assert!(require_expert_scales(&fp8, Nvfp4Scales::S6Planes).is_err());
     }
 
     #[test]

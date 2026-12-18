@@ -50,14 +50,25 @@ pub(super) fn checkpoint() -> Option<PathBuf> {
     std::env::var_os("GLM_CHECKPOINT_DIR").map(PathBuf::from)
 }
 
-/// `{base}/../stage{stage}-{split}` with commas as dashes, next to `GLM5_TEST_PACK_DIR`.
-fn pack_dir(split: &str, stage: usize) -> PathBuf {
-    let base = PathBuf::from(
-        std::env::var_os("GLM5_TEST_PACK_DIR").expect("GLM5_TEST_PACK_DIR must be set"),
-    );
+/// `{base}/../stage{stage}-{split}` with commas as dashes, next to the pack directory that the
+/// environment variable `var` names.
+pub(super) fn pack_dir_beside(var: &str, split: &str, stage: usize) -> PathBuf {
+    let base = PathBuf::from(std::env::var_os(var).unwrap_or_else(|| panic!("{var} must be set")));
     base.parent()
-        .expect("GLM5_TEST_PACK_DIR has a parent")
+        .unwrap_or_else(|| panic!("{var} has a parent"))
         .join(format!("stage{stage}-{}", split.replace(',', "-")))
+}
+
+fn pack_dir(split: &str, stage: usize) -> PathBuf {
+    pack_dir_beside("GLM5_TEST_PACK_DIR", split, stage)
+}
+
+pub(super) fn load_pack(sess: &Session, dir: &Path) -> Result<WeightArena> {
+    let load = LoadOptions {
+        strict_plan: false,
+        ..LoadOptions::default()
+    };
+    WeightArena::load_rank(sess, None, dir, 0, 1, &load)
 }
 
 pub(super) fn load_arena(
@@ -68,11 +79,7 @@ pub(super) fn load_arena(
 ) -> Result<WeightArena> {
     let dir = pack_dir(split, stage);
     ensure_pack(checkpoint, &dir, split, stage)?;
-    let load = LoadOptions {
-        strict_plan: false,
-        ..LoadOptions::default()
-    };
-    WeightArena::load_rank(sess, None, &dir, 0, 1, &load)
+    load_pack(sess, &dir)
 }
 
 pub(super) fn session() -> Result<Session> {

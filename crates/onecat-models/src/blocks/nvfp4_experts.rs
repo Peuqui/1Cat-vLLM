@@ -11,9 +11,8 @@ use std::time::Instant;
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatQuantLayout, OnecatStream, Session};
-use onecat_weights::nvfp4_layout::{
-    Nvfp4ExpertShape, Nvfp4ExpertStage, Nvfp4ExpertTarget, Nvfp4Scales,
-};
+use onecat_plan::Nvfp4Scales;
+use onecat_weights::nvfp4_layout::{Nvfp4ExpertShape, Nvfp4ExpertStage, Nvfp4ExpertTarget};
 use tracing::info;
 
 /// The four expert tensors of one MoE layer as the weight arena holds them.

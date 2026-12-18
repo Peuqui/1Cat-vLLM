@@ -9,9 +9,9 @@ use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatHcPack1HopDesc, OnecatQuantLayout, OnecatStream,
     Session,
 };
-use onecat_plan::ModelConfig;
+use onecat_plan::{ModelConfig, QWEN4_EXPERT_SCALES};
 
-use onecat_weights::nvfp4_layout::{Nvfp4Scales, is_nvfp4_prepacked};
+use onecat_weights::nvfp4_layout::is_nvfp4_prepacked;
 
 use crate::LinearWeight;
 use crate::blocks::{Nvfp4ExpertPtrs, Nvfp4ExpertsPrepack};
@@ -271,7 +271,7 @@ pub(super) fn prepack_moe_nvfp4(
                     num_experts,
                     hidden_size,
                     moe_inter_local,
-                    Nvfp4Scales::Fp8,
+                    QWEN4_EXPERT_SCALES,
                     stream,
                 )?;
                 *layout = target.layout;

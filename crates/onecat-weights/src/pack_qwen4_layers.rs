@@ -3,6 +3,7 @@
 // emission helpers (FP16 / BF16 / FP8 / NVFP4 linear + polymorphic MoE + DFlash2 + MTP).
 
 use anyhow::{Result, bail};
+use onecat_plan::QWEN4_EXPERT_SCALES;
 use serde_json::Value;
 
 use crate::pack_ops::{concat_rows, deinterleave_q_and_gate};
@@ -350,6 +351,7 @@ fn prepare_qwen4_layer(
         spec.moe_inter,
         tp,
         expert_threads,
+        QWEN4_EXPERT_SCALES,
     )?;
 
     let mut post_moe_tensors = Vec::new();

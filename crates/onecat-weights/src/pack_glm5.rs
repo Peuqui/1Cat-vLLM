@@ -8,6 +8,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use onecat_plan::GLM_EXPERT_SCALES;
 use serde_json::{Value, json};
 use tracing::info;
 
@@ -243,6 +244,7 @@ pub fn pack_glm5_stage(
                 spec.moe_inter,
                 1,
                 packer_threads(),
+                GLM_EXPERT_SCALES,
             )
         },
         |_, payload| {
