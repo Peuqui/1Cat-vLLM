@@ -385,7 +385,7 @@ fn rsi0036_long_prompt_over_16k_window_clamps_seed_and_matches_cold() {
 fn rsi0036_non_ngram_drafters_emit_zero_prefix_seeds() {
     let tok = ngram_test_tokenizer();
     let kv = PagedKvPool::new(512, 16, true);
-    // Default `uses_ngram_prefix_seed == false` (DFlash2 / MTP / DSpark path).
+    // Default `uses_ngram_prefix_seed == false` (every drafter but the n-gram one).
     let mut sched = ContinuousScheduler::new(kv, 16, 4, 4096, 16384, true, 4, 4, vec![EOS_TOK]);
     let (prompt, _) = build_structured_prompt(2049);
 

@@ -704,7 +704,7 @@ fn p1_13_and_p1_16_jump_forward_skipped_on_logprobs_and_when_disabled_for_pp() {
 #[test]
 fn p1_15_commit_pp_spec_step_handles_kv_oom_cleanly_for_sole_and_concurrent_seqs() {
     let tok = dummy_tokenizer();
-    // Case A: Sole running seq fills entire 2-block (8-token) KV pool, then DSpark accepts 5 tokens
+    // Case A: Sole running seq fills entire 2-block (8-token) KV pool, then a speculative round accepts 5 tokens
     // needing a 3rd block -> must finish cleanly with FinishReason::Length (no kv_len desync!).
     let kv = PagedKvPool::new(2, 4, false);
     let mut sched = ContinuousScheduler::new(kv, 4, 2, 32, 64, false, 0, 0, vec![127]);
