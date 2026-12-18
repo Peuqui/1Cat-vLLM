@@ -5,7 +5,7 @@
 use crate::fixtures::glm_config;
 use crate::glm_scratch::{
     GLM_PHASE_DENSE, GLM_PHASE_KDA, GLM_PHASE_MLA, GLM_PHASE_MOE, GlmScratchDims, GlmStageLayers,
-    glm_stage_scratch_bytes,
+    IndexerOwned, glm_stage_scratch_bytes,
 };
 use crate::scratch_layout::{
     PersistentScratch, SCRATCH_ALIGN, ScratchLayout, ScratchLife, ScratchPhase, scratch_aligned,
@@ -70,7 +70,16 @@ fn glm_stage_scratch_shares_memory_only_between_phases() {
     for (name, layers) in stage_kinds() {
         for tokens in TOKENS {
             let what = format!("{name}, {tokens} tokens");
-            let bytes = glm_stage_scratch_bytes(&dims, &layers, tokens, 64 * MIB);
+            let bytes = glm_stage_scratch_bytes(
+                &dims,
+                &layers,
+                tokens,
+                64 * MIB,
+                IndexerOwned {
+                    seqs: 4,
+                    blocks_per_seq: 1025,
+                },
+            );
             let layout = bytes.layout().layout;
             assert_sound(&layout, &what);
 
@@ -116,7 +125,16 @@ fn glm_stage_scratch_is_smaller_than_the_sum_of_its_buffers() {
         .count()
             >= 2;
         for tokens in TOKENS {
-            let bytes = glm_stage_scratch_bytes(&dims, &layers, tokens, 64 * MIB);
+            let bytes = glm_stage_scratch_bytes(
+                &dims,
+                &layers,
+                tokens,
+                64 * MIB,
+                IndexerOwned {
+                    seqs: 4,
+                    blocks_per_seq: 1025,
+                },
+            );
             let layout = bytes.layout().layout;
             let old_sum: usize = layout
                 .placements()
@@ -145,7 +163,17 @@ fn kda_chunk_workspace_shares_memory_with_the_other_phases() {
     let cfg = glm_config().unwrap();
     let dims = GlmScratchDims::from_model_config(&cfg);
     let layers = stage_kinds().remove(3).1;
-    let layout = glm_stage_scratch_bytes(&dims, &layers, 1024, 64 * MIB).layout();
+    let layout = glm_stage_scratch_bytes(
+        &dims,
+        &layers,
+        1024,
+        64 * MIB,
+        IndexerOwned {
+            seqs: 4,
+            blocks_per_seq: 1025,
+        },
+    )
+    .layout();
     let chunk = layout.slots.kda.chunk;
     assert!(chunk.bytes > 0);
     let sharing = |prefix: &str| {

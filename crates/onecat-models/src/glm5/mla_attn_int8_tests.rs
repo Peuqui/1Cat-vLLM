@@ -401,11 +401,14 @@ fn int8_latent_attention_timing_against_fp16() -> Result<()> {
             batch.int8_desc(&shape, &caches),
         );
         let stream = sess.compute_stream();
-        let fp16 = time_us(&sess, || attn_mla_latent_fp16(&sess, &fp16_desc, stream))?;
-        let int8 = time_us(&sess, || attn_mla_latent_int8(&sess, &int8_desc, stream))?;
-        println!(
-            "TIMING {name}, 64 heads, top-k 2051: FP16 {fp16:.1} us, INT8 {int8:.1} us per call"
-        );
+        // Alternating pairs, so drift of clocks or foreign load hits both entries alike.
+        for pair in 1..=5 {
+            let fp16 = time_us(&sess, || attn_mla_latent_fp16(&sess, &fp16_desc, stream))?;
+            let int8 = time_us(&sess, || attn_mla_latent_int8(&sess, &int8_desc, stream))?;
+            println!(
+                "TIMING {name}, 64 heads, top-k 2051, pair {pair}: FP16 {fp16:.1} us, INT8 {int8:.1} us per call"
+            );
+        }
     }
     Ok(())
 }

@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use anyhow::{Result, anyhow, bail};
 use onecat_ops::{DevicePtr, DeviceView, OnecatStream, Session, tensor as ops_tensor};
-use onecat_plan::{GlmStageLayers, LayerKind, ModelConfig};
+use onecat_plan::{GlmStageLayers, IndexerOwned, LayerKind, ModelConfig, glm_indexer_owned};
 use onecat_weights::WeightArena;
 
 use super::{
@@ -26,11 +26,24 @@ pub struct Glm5StageCapacity {
     pub max_tokens: i32,
     /// Longest context of a sequence (bounds the indexer scores).
     pub max_context: i32,
+    /// Most sequences of one step (sizes the indexer's owned-block lists).
+    pub max_seqs: i32,
     /// Tokens per latent-cache block and number of blocks (MLA layers).
     pub block_size: i32,
     pub num_blocks: i32,
     /// Tokens per indexer ring: a multiple of the pool size, at least pool + speculative length.
     pub indexer_ring: i32,
+}
+
+impl Glm5StageCapacity {
+    /// The owned-block lists of the indexer for these sizes (the planner's formula).
+    pub fn owned(&self) -> IndexerOwned {
+        glm_indexer_owned(
+            self.max_seqs as usize,
+            self.max_context as usize,
+            self.block_size as usize,
+        )
+    }
 }
 
 /// Weights of one stage bound into its arena.
@@ -208,7 +221,13 @@ impl Glm5StageScratch {
         capacity: &Glm5StageCapacity,
         stream: OnecatStream,
     ) -> Result<Self> {
-        let plan = Glm5ScratchPlan::new(spec, layers, capacity.max_tokens, capacity.max_context);
+        let plan = Glm5ScratchPlan::new(
+            spec,
+            layers,
+            capacity.max_tokens,
+            capacity.max_context,
+            capacity.owned(),
+        );
         let layout = plan.bytes.layout();
         let arena = ScratchArena::alloc(sess, &layout.layout)?;
         let streams = arena.view(layout.slots.streams)?;

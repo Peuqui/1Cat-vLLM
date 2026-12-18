@@ -12,14 +12,15 @@ use std::path::PathBuf;
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceMutPtr, DevicePtr, Session};
-use onecat_plan::{GlmStageLayers, ModelConfig};
+use onecat_plan::{GlmStageLayers, ModelConfig, glm_indexer_owned};
 use onecat_weights::{LoadOptions, WeightArena};
 
 use super::layer_tests::{HyperConn, STREAMS, expand, f16_round};
 use super::mla_tests::Reference as MlaReference;
 use super::moe_tests::{Nvfp4Experts, Reference as MoeReference, reference_block};
 use super::test_support::{
-    Gpu, activations, bind_prepacked, ensure_pack, f16_to_f32, f16s, f32s, rel_rms, upload,
+    Gpu, activations, bind_prepacked, ensure_pack, f16_to_f32, f16s, f32s, int8_group64_roundtrip,
+    rel_rms, upload,
 };
 use super::{
     Glm5Batch, Glm5HcScratch, Glm5Layer, Glm5LayerScratch, Glm5LayerSpec, Glm5LayerState,
@@ -97,6 +98,7 @@ fn mla_layer_with_mhc_and_moe_matches_the_cpu_reference() -> Result<()> {
         max_tokens,
         MAX_CONTEXT,
         &GlmStageLayers::from_model_config(&cfg, LAYER, 1, false),
+        glm_indexer_owned(1, MAX_CONTEXT as usize, BLOCK_SIZE as usize),
     )?;
     let cache = Glm5MlaCache::new(
         &sess,
@@ -167,7 +169,7 @@ fn mla_layer_with_mhc_and_moe_matches_the_cpu_reference() -> Result<()> {
             let mixes = hc_attn.mixes(&streams, &spec.hc);
             let block_in =
                 rounded(hc_attn.collapse(&streams, &mixes, &input_norm, spec.hc.rms_eps));
-            latent_rows.push(attention.latent_row(&block_in));
+            latent_rows.push(int8_group64_roundtrip(&attention.latent_row(&block_in)));
             streams_in.push((streams, block_in));
             mixes_attn.push(mixes);
         }

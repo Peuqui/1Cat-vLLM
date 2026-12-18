@@ -16,12 +16,14 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use onecat_ops::{DevicePtr, Session};
-use onecat_plan::ModelConfig;
+use onecat_plan::{ModelConfig, glm_indexer_owned};
 use onecat_weights::{LoadOptions, WeightArena, f32_to_f16};
 use rayon::prelude::*;
 
 use super::indexer_kernel_tests::{DIM, History, POOL, hadamard, pooled_reference};
-use super::test_support::{Gpu, activations, ensure_pack, f16_to_f32, f16s, upload};
+use super::test_support::{
+    Gpu, activations, ensure_pack, f16_to_f32, f16s, int8_group64_roundtrip, upload,
+};
 use super::{
     Glm5Exec, Glm5IndexerBatch, Glm5IndexerCache, Glm5IndexerLayer, Glm5IndexerScratch,
     Glm5IndexerSpec, Glm5Workspace,
@@ -240,7 +242,13 @@ fn indexer_matches_the_cpu_reference() -> Result<()> {
     let reference = Reference::load(&gpu, &spec)?;
     let (hidden, q_rank) = (spec.hidden_size as usize, spec.q_lora_rank as usize);
     let max_tokens = 1800;
-    let scratch = Glm5IndexerScratch::new(&sess, &spec, max_tokens, MAX_CONTEXT)?;
+    let scratch = Glm5IndexerScratch::new(
+        &sess,
+        &spec,
+        max_tokens,
+        MAX_CONTEXT,
+        glm_indexer_owned(2, MAX_CONTEXT as usize, BLOCK_SIZE as usize),
+    )?;
     let workspace = Glm5Workspace::new(&sess)?;
     let blocks = 2 * MAX_BLOCKS;
     let cache = Glm5IndexerCache::new(&sess, &spec, BLOCK_SIZE, blocks, 2, RING, stream)?;
@@ -291,6 +299,7 @@ fn indexer_matches_the_cpu_reference() -> Result<()> {
             state_slots: DevicePtr::from_buf(&state_slots),
             token_to_seq: DevicePtr::from_buf(&d_token_to_seq),
             positions: DevicePtr::from_buf(&d_positions),
+            num_seqs: 2,
             num_tokens: tokens as i32,
             max_blocks_per_seq: MAX_BLOCKS,
         };
@@ -340,10 +349,13 @@ fn indexer_matches_the_cpu_reference() -> Result<()> {
                 let pos = positions[t] as usize;
                 let pools: Vec<Vec<f32>> = (0..(pos + 1) / POOL)
                     .map(|p| {
-                        pooled_reference(&histories[seq], &reference.ape, p * POOL + POOL - 1)
-                            .into_iter()
-                            .map(round_f16)
-                            .collect()
+                        // The cache holds the pooled key INT8; the scorer reads it back.
+                        int8_group64_roundtrip(
+                            &pooled_reference(&histories[seq], &reference.ape, p * POOL + POOL - 1)
+                                .into_iter()
+                                .map(round_f16)
+                                .collect::<Vec<_>>(),
+                        )
                     })
                     .collect();
                 let (q, weights) = reference.query_and_weights(

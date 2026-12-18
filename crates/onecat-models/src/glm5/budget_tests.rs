@@ -39,7 +39,11 @@ fn mla_budget_formulas_match_the_allocation() -> Result<()> {
             indexer_ring_tokens(&cfg, mtp_steps) as i32,
             stream,
         )?;
-        let per_block = (cache.latent.len() + cache.indexer.pools.len()) / NUM_BLOCKS as usize;
+        let per_block = (cache.latent.len()
+            + cache.latent_scales.len()
+            + cache.indexer.pools.len()
+            + cache.indexer.pool_scales.len())
+            / NUM_BLOCKS as usize;
         let per_slot =
             (cache.indexer.ring_k.len() + cache.indexer.ring_gate.len()) / NUM_SLOTS as usize;
         assert_eq!(

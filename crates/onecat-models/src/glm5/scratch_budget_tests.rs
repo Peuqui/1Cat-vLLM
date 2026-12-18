@@ -21,11 +21,13 @@ use crate::blocks::{HybridGdnPool, LmHeadWeight, UnifiedLmHead};
 
 const MAX_TOKENS: i32 = 64;
 const MAX_CONTEXT: i32 = 8192;
+const MAX_SEQS: i32 = 4;
 
 fn capacity() -> Glm5StageCapacity {
     Glm5StageCapacity {
         max_tokens: MAX_TOKENS,
         max_context: MAX_CONTEXT,
+        max_seqs: MAX_SEQS,
         block_size: 16,
         num_blocks: 2,
         indexer_ring: 4,
@@ -42,6 +44,7 @@ fn planned_bytes(cfg: &ModelConfig, layers: &GlmStageLayers) -> usize {
         layers,
         MAX_TOKENS as usize,
         indexer_scores_bytes(rows, max_pools),
+        capacity().owned(),
     )
     .total()
 }
@@ -197,7 +200,7 @@ fn kda_chunk_workspace_is_in_the_planned_budget() {
     let layers = stage(&cfg, 10..17);
     let mut previous = 0;
     for tokens in [1024usize, 4096] {
-        let kda = glm_stage_scratch_bytes(&dims, &layers, tokens, 0).kda;
+        let kda = glm_stage_scratch_bytes(&dims, &layers, tokens, 0, capacity().owned()).kda;
         let kernel_bytes = onecat_ops::ssm::kda_chunk_workspace_bytes(
             tokens as i32,
             onecat_ops::ssm::kda_chunk_max_seqs(tokens as i32),
@@ -223,6 +226,7 @@ fn kda_chunk_workspace_is_in_the_planned_budget() {
         previous = kda.chunk;
     }
     // A stage without KDA layer reserves nothing for it.
-    let no_kda = glm_stage_scratch_bytes(&dims, &stage(&cfg, 3..4), 4096, 0).kda;
+    let no_kda =
+        glm_stage_scratch_bytes(&dims, &stage(&cfg, 3..4), 4096, 0, capacity().owned()).kda;
     assert_eq!(no_kda, Default::default());
 }
