@@ -48,6 +48,18 @@ OnecatStatus onecat_gemm_fp16_head_batched(
     OnecatSession sess, const OnecatGemmFp16HeadBatchedDesc* desc,
     OnecatStream stream);
 
+// Skinny variant of the same product for a few rows m: tensor-core kernels that read every
+// weight element once for all rows (Volta m8n8k4, Turing m16n8k8). `*out_supported` tells
+// whether the shape of `desc` (m, k, n; heads is free) lies in the range of the device's
+// kernel (false for m <= 0, where the cuBLAS op is a no-op); the product itself fails with ONECAT_ERR_INVALID_ARG outside it, and when an operand
+// is not 16-byte aligned. The caller picks the path, there is no silent reroute.
+OnecatStatus onecat_gemm_fp16_head_batched_skinny_supported(
+    OnecatSession sess, const OnecatGemmFp16HeadBatchedDesc* desc,
+    bool* out_supported);
+OnecatStatus onecat_gemm_fp16_head_batched_skinny(
+    OnecatSession sess, const OnecatGemmFp16HeadBatchedDesc* desc,
+    OnecatStream stream);
+
 typedef struct OnecatGemmNvfp4Desc {
   const void* input;         // [M, K] FP16
   const void* weight_codes;  // Packed NVFP4 (layout specified below)

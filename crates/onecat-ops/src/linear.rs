@@ -46,13 +46,56 @@ pub fn gemm_fp16(sess: &Session, desc: &OnecatGemmFp16Desc, stream: OnecatStream
     Ok(())
 }
 
+/// `out[t, h, :n] = x[t, h, :k] @ w[h]`. The one place that picks the path: the skinny
+/// tensor-core kernels where the device's kernel covers the shape (a few rows, weight-bound),
+/// cuBLAS strided batched everywhere else. The skinny kernels need `x`, `w` and `out` 16-byte
+/// aligned and fail for an operand that is not, where cuBLAS would run: the caller guarantees
+/// the alignment (the GLM scratch and weights are 256-byte aligned).
 #[inline]
 pub fn gemm_fp16_head_batched(
     sess: &Session,
     desc: &OnecatGemmFp16HeadBatchedDesc,
     stream: OnecatStream,
 ) -> Result<()> {
+    if gemm_fp16_head_batched_skinny_supported(sess, desc)? {
+        gemm_fp16_head_batched_skinny(sess, desc, stream)
+    } else {
+        gemm_fp16_head_batched_cublas(sess, desc, stream)
+    }
+}
+
+/// The cuBLAS path for any shape.
+#[inline]
+pub fn gemm_fp16_head_batched_cublas(
+    sess: &Session,
+    desc: &OnecatGemmFp16HeadBatchedDesc,
+    stream: OnecatStream,
+) -> Result<()> {
     check(unsafe { ffi::onecat_gemm_fp16_head_batched(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+/// Whether the skinny kernel of `sess`'s device covers `desc`'s shape (rows, k, n).
+#[inline]
+pub fn gemm_fp16_head_batched_skinny_supported(
+    sess: &Session,
+    desc: &OnecatGemmFp16HeadBatchedDesc,
+) -> Result<bool> {
+    let mut supported = false;
+    check(unsafe {
+        ffi::onecat_gemm_fp16_head_batched_skinny_supported(sess.raw(), desc, &mut supported)
+    })?;
+    Ok(supported)
+}
+
+/// The skinny path; an error for a shape it does not cover.
+#[inline]
+pub fn gemm_fp16_head_batched_skinny(
+    sess: &Session,
+    desc: &OnecatGemmFp16HeadBatchedDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_gemm_fp16_head_batched_skinny(sess.raw(), desc, stream) })?;
     Ok(())
 }
 

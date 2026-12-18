@@ -8,11 +8,14 @@
 // shuffled physical blocks and top-k lists that hold skipped entries (-1 and future positions).
 
 use anyhow::Result;
-use onecat_ops::linear::gemm_fp16_head_batched;
+use onecat_ops::linear::{
+    gemm_fp16_head_batched, gemm_fp16_head_batched_cublas, gemm_fp16_head_batched_skinny,
+    gemm_fp16_head_batched_skinny_supported,
+};
 use onecat_ops::mla::attn_mla_latent_fp16;
 use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatGemmFp16HeadBatchedDesc, OnecatMlaAttnDesc,
-    Session,
+    OnecatStream, Session,
 };
 use rayon::prelude::*;
 
@@ -312,5 +315,75 @@ fn head_batched_gemm_matches_the_cpu_reference() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// The dispatcher takes the skinny kernel exactly where the device's rule covers the shape and
+/// cuBLAS elsewhere (same bytes as the explicit path), and both agree within the rounding of
+/// their different summation orders, for the two absorbed projections of GLM-5.3-Flash.
+#[test]
+fn head_batched_dispatch_follows_the_skinny_rule() -> Result<()> {
+    let Some(device) = std::env::var("GLM5_TEST_GPU")
+        .ok()
+        .map(|v| v.parse::<i32>().expect("GLM5_TEST_GPU"))
+    else {
+        return Ok(());
+    };
+    let sess = Session::new(device)?;
+    sess.bind_thread()?;
+    let mut rng = Lcg(0x9e37_79b9_7f4a_7c15);
+    let mut skinny_rows = 0;
+    for (heads, k, n) in [(64, 256, 512), (64, 512, 256)] {
+        let w_host = random_f16(&mut rng, heads * k * n);
+        let w = upload(&sess, &w_host)?;
+        for m in [1, 2, 5, 7, 8, 9, 12, 16, 17, 40] {
+            let x = upload(&sess, &random_f16(&mut rng, m * heads * k))?;
+            let out_len = m * heads * n;
+            let run =
+                |path: fn(&Session, &OnecatGemmFp16HeadBatchedDesc, OnecatStream) -> Result<()>| {
+                    let out = sess.alloc_buffer(out_len * 2)?;
+                    let desc = OnecatGemmFp16HeadBatchedDesc {
+                        x: DevicePtr::from_buf(&x).as_ptr(),
+                        w: DevicePtr::from_buf(&w).as_ptr(),
+                        out: DeviceMutPtr::from_buf(&out).as_mut_ptr(),
+                        m: m as i32,
+                        heads: heads as i32,
+                        k: k as i32,
+                        n: n as i32,
+                    };
+                    path(&sess, &desc, sess.compute_stream())?;
+                    download::<u16>(&sess, &out, out_len)
+                };
+            let probe = OnecatGemmFp16HeadBatchedDesc {
+                m: m as i32,
+                heads: heads as i32,
+                k: k as i32,
+                n: n as i32,
+                ..Default::default()
+            };
+            let skinny = gemm_fp16_head_batched_skinny_supported(&sess, &probe)?;
+            let dispatched = run(gemm_fp16_head_batched)?;
+            let cublas = run(gemm_fp16_head_batched_cublas)?;
+            let chosen = if skinny {
+                skinny_rows += 1;
+                run(gemm_fp16_head_batched_skinny)?
+            } else {
+                cublas.clone()
+            };
+            assert_eq!(
+                dispatched, chosen,
+                "m={m} k={k} n={n}: dispatcher took another path"
+            );
+            let err = rel_rms(&halves(&dispatched), &halves(&cublas));
+            println!(
+                "head-batched dispatch m={m} k={k} n={n} skinny={skinny}: rel RMS to cuBLAS {err:.2e}"
+            );
+            assert!(err < 1e-3, "m={m} k={k} n={n}: relative RMS error {err}");
+        }
+    }
+    assert!(
+        skinny_rows > 0,
+        "no row count of the test lies in the skinny range"
+    );
     Ok(())
 }
