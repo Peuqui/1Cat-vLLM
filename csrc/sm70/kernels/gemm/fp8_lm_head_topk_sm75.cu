@@ -11,9 +11,6 @@
 #include "../common/device_caps.hpp"
 #include "../common/mma_sm75.cuh"
 
-#include <array>
-#include <mutex>
-
 namespace onecat::sm75 {
 namespace {
 
@@ -113,16 +110,7 @@ __global__ __launch_bounds__(kThreads, 2) void lm_head_fp8_topk_stage1_sm75_kern
 }  // namespace
 
 int lm_head_fp8_topk_ctas_per_sm(int device) {
-  static std::mutex mu;
-  static std::array<int, onecat::sm70::kMaxCapsDevices> table{};
-  std::lock_guard<std::mutex> lock(mu);
-  int& per_sm = table[static_cast<size_t>(device)];
-  if (per_sm == 0 && cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                         &per_sm, lm_head_fp8_topk_stage1_sm75_kernel, kThreads, 0) !=
-                         cudaSuccess) {
-    per_sm = 0;
-  }
-  return per_sm;
+  return onecat::lm_topk::stage1_ctas_per_sm<lm_head_fp8_topk_stage1_sm75_kernel>(device);
 }
 
 OnecatStatus lm_head_fp8_topk_stage1(const Stage1Args& args, dim3 grid, cudaStream_t stream) {
