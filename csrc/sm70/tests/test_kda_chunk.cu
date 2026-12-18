@@ -7,12 +7,12 @@
 //    prep stages below.
 // 1. Oracle: the recurrent kernel against a CPU FP64 model (cases M1, M4). The chunk kernel is later
 //    judged against the same model.
-// 2. Prep stage P1 of onecat_kda_chunk_prefill_forward (g_cum, beta, normalised q/k) against FP64
-//    for M1..M4. The workspace is filled with 0xFF (NaN) first, so a kernel that writes nothing fails.
-// 3. Prep stage P2a (A and Aqk, FP32) against CPU FP64 for M1..M4 and the gate extremes of M6. The
-//    reference takes q_norm/k_norm/g_cum/beta as P1 left them in the workspace, so it judges P2a alone.
-// 3b. Prep stage P2b (A_bar, P, K~, Q~, Kg in FP16) against the FP64 intermediates of kda_chunk_ref.h for the
-//    same cases.
+// 2. The prep kernel of onecat_kda_chunk_prefill_forward: the g_cum rows of the chunk ends (the only ones it
+//    stores) against FP64 for M1..M4. The workspace is filled with 0xFF (NaN) first, so a kernel that
+//    writes nothing fails.
+// 3. Its other outputs (A_bar, P, K~, Q~, Kg in FP16; the gate cumsum, the normalised q and k and the FP32
+//    matrices A and Aqk stay in shared memory) against the FP64 intermediates of kda_chunk_ref.h for M1..M4
+//    and the gate extremes of M6, computed from an FP64 model of the raw inputs.
 // 4. Launcher contract: a gate floor below -5.4 and a short workspace are rejected.
 // 5. Chunk forward end to end: output and final state of every used slot against the recurrent CPU FP64
 //    model AND against the GPU recurrent kernel (the oracle), for M1..M6 (M3 with a skipped slot, M4
@@ -160,7 +160,7 @@ Inputs make_m6_inputs(int tokens, uint32_t seed, GateKind gate, bool similar_key
 double h2d(__half h) { return static_cast<double>(__half2float(h)); }
 double sigmoid64(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 
-// ---- CPU FP64 model of the recurrent kernel (and of the P1 stage) ----
+// ---- CPU FP64 model of the recurrent kernel ----
 // state: [H][V = 128][K = 128]; tokens [t0, t1) form one sequence.
 void cpu_recurrent(const Inputs& in, int t0, int t1, std::vector<double>& state,
                    std::vector<double>& out) {
@@ -482,23 +482,18 @@ void test_oracle(OnecatStream st) {
   }
 }
 
-// ---- 2. P1 stage of the chunk kernel ----
+// ---- 2. Prep kernel of the chunk forward ----
 size_t align256(size_t b) { return (b + 255) / 256 * 256; }
 
 // The documented layout of ops_ssm.h, recomputed independently of the kernel source.
 struct Layout {
-  size_t g_cum, beta, q_norm, k_norm, a_mat, aqk_mat, a_bar, p_mat, k_tilde, q_tilde, k_gate, total;
+  size_t g_cum, a_bar, p_mat, k_tilde, q_tilde, k_gate, total;
 };
 Layout expected_layout(int tokens) {
   const size_t rows = static_cast<size_t>(tokens) * kHeads;
   Layout l{};
   l.g_cum = 0;
-  l.beta = l.g_cum + align256(rows * kDim * 4);
-  l.q_norm = l.beta + align256(rows * 4);
-  l.k_norm = l.q_norm + align256(rows * kDim * 2);
-  l.a_mat = l.k_norm + align256(rows * kDim * 2);
-  l.aqk_mat = l.a_mat + align256(rows * kChunk * 4);
-  l.a_bar = l.aqk_mat + align256(rows * kChunk * 4);
+  l.a_bar = l.g_cum + align256(rows * kDim * 4);
   l.p_mat = l.a_bar + align256(rows * kChunk * 2);
   l.k_tilde = l.p_mat + align256(rows * kChunk * 2);
   l.q_tilde = l.k_tilde + align256(rows * kDim * 2);
@@ -551,9 +546,8 @@ bool matrices_untouched(const std::vector<uint8_t>& ws, const Layout& L, int tok
     size_t offset;
     size_t row_bytes;
   };
-  const Section sections[] = {{L.a_mat, kChunk * 4}, {L.aqk_mat, kChunk * 4},  {L.a_bar, kChunk * 2},
-                              {L.p_mat, kChunk * 2}, {L.k_tilde, kDim * 2},    {L.q_tilde, kDim * 2},
-                              {L.k_gate, kDim * 2}};
+  const Section sections[] = {{L.a_bar, kChunk * 2}, {L.p_mat, kChunk * 2},   {L.k_tilde, kDim * 2},
+                              {L.q_tilde, kDim * 2}, {L.k_gate, kDim * 2}};
   for (int head = 0; head < kHeads; ++head) {
     for (const Section& sec : sections) {
       const size_t at = (static_cast<size_t>(head) * tokens + token) * sec.row_bytes;
@@ -563,131 +557,22 @@ bool matrices_untouched(const std::vector<uint8_t>& ws, const Layout& L, int tok
   return true;
 }
 
-// P2a against FP64: for every chunk and head, A and Aqk recomputed from the q_norm / k_norm / g_cum /
-// beta that P1 left in the workspace.
-// Error measure per matrix row (the one the 1e-4 limit applies to): max_j |got - ref| / max_j S_j, where
-// S_j = sum_c |x_i[c]| |k_j[c]| 2^(G_i[c] - G_j[c]) (times beta_i for A) is the sum of the absolute values of
-// the terms of the dot product, i.e. the magnitude that FP32 rounding scales with. A dot product that
-// cancels to 1e-6 of its terms (e.g. the single entry of row 0 of Aqk) is not resolvable to 1e-4 of its own
-// value in FP32 and says nothing about the kernel. The plain max_j |got - ref| / max_j |ref| is printed as
-// well ("vs_row_max"); a row whose reference is all zero must be exactly zero in both measures.
-struct IntraErrors {
-  double max_row_rel = 0, max_vs_row_max = 0;
-  size_t non_finite = 0, rows = 0, worst_row_token = 0;
-  int worst_head = 0;
-  bool is_aqk = false;
+// The FP64 model of the prep inputs, laid out [row = token * H + head]: g_cum (log2 units, chunk-local), the
+// normalised q and k (not rounded to FP16: the kernel rounds them, and that rounding is part of what is judged),
+// sigmoid(beta_raw).
+struct PrepReference {
+  std::vector<float> g_cum, beta;
+  std::vector<double> q, k;
 };
 
-IntraErrors check_intra(const char* label, const std::vector<uint8_t>& ws, const Layout& L, const Batch& b,
-                        int tokens) {
-  const __half* q = reinterpret_cast<const __half*>(ws.data() + L.q_norm);
-  const __half* k = reinterpret_cast<const __half*>(ws.data() + L.k_norm);
-  const float* g = reinterpret_cast<const float*>(ws.data() + L.g_cum);
-  const float* beta = reinterpret_cast<const float*>(ws.data() + L.beta);
-  const float* a_got = reinterpret_cast<const float*>(ws.data() + L.a_mat);
-  const float* aqk_got = reinterpret_cast<const float*>(ws.data() + L.aqk_mat);
-  IntraErrors worst_a, worst_q;
-  worst_q.is_aqk = true;
-  std::vector<IntraErrors> per_head_a(kHeads), per_head_q(kHeads);
-  auto worker = [&](int head_lo, int head_hi) {
-    for (int head = head_lo; head < head_hi; ++head) {
-      IntraErrors& ea = per_head_a[head];
-      IntraErrors& eq = per_head_q[head];
-      int seq_begin = 0;
-      for (size_t s = 0; s < b.lens.size(); ++s) {
-        const int len = b.lens[s];
-        if (b.slots[s] >= 0) {
-          for (int c0 = 0; c0 < len; c0 += kChunk) {
-            const int clen = std::min(kChunk, len - c0);
-            for (int i = 0; i < clen; ++i) {
-              const size_t ti = static_cast<size_t>(seq_begin + c0 + i);
-              const size_t row_out = (static_cast<size_t>(head) * tokens + ti) * kChunk;
-              double ref_a[kChunk] = {}, ref_q[kChunk] = {}, abs_a[kChunk] = {}, abs_q[kChunk] = {};
-              for (int j = 0; j <= i; ++j) {
-                const size_t tj = static_cast<size_t>(seq_begin + c0 + j);
-                double dot_a = 0, dot_q = 0, abs_dot_a = 0, abs_dot_q = 0;
-                for (int c = 0; c < kDim; ++c) {
-                  const double decay = std::exp2(static_cast<double>(g[(ti * kHeads + head) * kDim + c]) -
-                                                 static_cast<double>(g[(tj * kHeads + head) * kDim + c]));
-                  const double kj = h2d(k[(tj * kHeads + head) * kDim + c]);
-                  const double term_a = h2d(k[(ti * kHeads + head) * kDim + c]) * kj * decay;
-                  const double term_q = h2d(q[(ti * kHeads + head) * kDim + c]) * kj * decay;
-                  dot_a += term_a;
-                  dot_q += term_q;
-                  abs_dot_a += std::fabs(term_a);
-                  abs_dot_q += std::fabs(term_q);
-                }
-                const double beta_i = static_cast<double>(beta[ti * kHeads + head]);
-                ref_a[j] = (j < i) ? beta_i * dot_a : 0.0;
-                abs_a[j] = (j < i) ? beta_i * abs_dot_a : 0.0;
-                ref_q[j] = dot_q;
-                abs_q[j] = abs_dot_q;
-              }
-              for (int pass = 0; pass < 2; ++pass) {
-                const double* ref = pass == 0 ? ref_a : ref_q;
-                const double* magnitude = pass == 0 ? abs_a : abs_q;
-                const float* got = (pass == 0 ? a_got : aqk_got) + row_out;
-                IntraErrors& e = pass == 0 ? ea : eq;
-                double row_max = 0, diff_max = 0, mag_max = 0;
-                for (int j = 0; j < kChunk; ++j) {
-                  row_max = std::max(row_max, std::fabs(ref[j]));
-                  mag_max = std::max(mag_max, magnitude[j]);
-                  diff_max = std::max(diff_max, std::fabs(got[j] - ref[j]));
-                  if (!std::isfinite(got[j])) ++e.non_finite;
-                }
-                const double rel = mag_max > 0 ? diff_max / mag_max : diff_max;
-                e.max_vs_row_max = std::max(e.max_vs_row_max, row_max > 0 ? diff_max / row_max : diff_max);
-                ++e.rows;
-                if (rel > e.max_row_rel) {
-                  e.max_row_rel = rel;
-                  e.worst_row_token = ti;
-                  e.worst_head = head;
-                }
-              }
-            }
-          }
-        }
-        seq_begin += len;
-      }
-    }
-  };
-  const int n_threads = 8;
-  std::vector<std::thread> pool;
-  for (int i = 0; i < n_threads; ++i) pool.emplace_back(worker, i * kHeads / n_threads, (i + 1) * kHeads / n_threads);
-  for (auto& th : pool) th.join();
-  auto merge = [](IntraErrors& into, const IntraErrors& e) {
-    into.non_finite += e.non_finite;
-    into.rows += e.rows;
-    into.max_vs_row_max = std::max(into.max_vs_row_max, e.max_vs_row_max);
-    if (e.max_row_rel > into.max_row_rel) {
-      into.max_row_rel = e.max_row_rel;
-      into.worst_row_token = e.worst_row_token;
-      into.worst_head = e.worst_head;
-    }
-  };
-  for (int head = 0; head < kHeads; ++head) {
-    merge(worst_a, per_head_a[head]);
-    merge(worst_q, per_head_q[head]);
-  }
-  std::printf("    %-26s A: err=%.2e (vs_row_max %.2e) nan/inf=%zu | Aqk: err=%.2e (vs_row_max %.2e) nan/inf=%zu (rows=%zu)\n",
-              label, worst_a.max_row_rel, worst_a.max_vs_row_max, worst_a.non_finite, worst_q.max_row_rel,
-              worst_q.max_vs_row_max, worst_q.non_finite, worst_a.rows);
-  constexpr double kIntraTol = 1e-4;
-  CHECK(worst_a.non_finite == 0 && worst_q.non_finite == 0, "%s: non-finite entries in A/Aqk", label);
-  CHECK(worst_a.max_row_rel <= kIntraTol, "%s: A row error %.3e > %.0e (token %zu head %d)", label,
-        worst_a.max_row_rel, kIntraTol, worst_a.worst_row_token, worst_a.worst_head);
-  CHECK(worst_q.max_row_rel <= kIntraTol, "%s: Aqk row error %.3e > %.0e (token %zu head %d)", label,
-        worst_q.max_row_rel, kIntraTol, worst_q.worst_row_token, worst_q.worst_head);
-  return worst_a;
-}
-
-// P2b against the FP64 intermediates of kda_chunk_ref.h, computed from the q_norm / k_norm / g_cum / beta
-// that P1 left in the workspace (so P2b is judged alone). Error measures:
+// P2 against the FP64 intermediates of kda_chunk_ref.h, computed from the PrepReference (the kernel keeps its
+// own copy of these values in shared memory only). Error measures:
 //   A_bar   per row: max_j |got - ref| / max_j |ref|            (limit 1e-3; FP16 rounding alone is <= 4.9e-4)
 //   P       per row: max_j |got - ref| / max_j S_j, S_j = sum of the absolute terms of the dot product
 //                    (limit 1e-3; the FP32 matrix error scales with S, FP16 rounding adds <= 4.9e-4 of |ref|)
-//   tiles   per element: |got - ref| / (4.9e-4 |ref| + 3e-8), i.e. in half FP16 ulps (limit 1.05; 3e-8 is half the
-//           FP16 subnormal spacing)
+//   tiles   per element: |got - ref| / (4.9e-4 |ref| + 3e-8), i.e. in half FP16 ulps (limit 2.1: the kernel rounds q
+//           and k to FP16 (<= 1 unit) and the tile once more (<= 1 unit), the reference rounds neither; the former
+//           P1 stage test allowed the same 2.1 for q and k; 3e-8 is half the FP16 subnormal spacing)
 // Everything the kernel must write as zero (A_bar above the diagonal and beyond the chunk length) must be 0.
 struct P2bErrors {
   double abar_row = 0, p_row = 0, tile_ulps = 0;
@@ -696,11 +581,12 @@ struct P2bErrors {
   int worst_head = 0;
 };
 
-void check_p2b(const char* label, const std::vector<uint8_t>& ws, const Layout& L, const Batch& b, int tokens) {
-  const __half* q = reinterpret_cast<const __half*>(ws.data() + L.q_norm);
-  const __half* k = reinterpret_cast<const __half*>(ws.data() + L.k_norm);
-  const float* g = reinterpret_cast<const float*>(ws.data() + L.g_cum);
-  const float* beta = reinterpret_cast<const float*>(ws.data() + L.beta);
+void check_p2b(const char* label, const std::vector<uint8_t>& ws, const Layout& L, const PrepReference& ref_in,
+               const Batch& b, int tokens) {
+  const double* q = ref_in.q.data();
+  const double* k = ref_in.k.data();
+  const float* g = ref_in.g_cum.data();
+  const float* beta = ref_in.beta.data();
   const __half* a_bar = reinterpret_cast<const __half*>(ws.data() + L.a_bar);
   const __half* p_mat = reinterpret_cast<const __half*>(ws.data() + L.p_mat);
   const __half* tiles[3] = {reinterpret_cast<const __half*>(ws.data() + L.k_tilde),
@@ -726,8 +612,8 @@ void check_p2b(const char* label, const std::vector<uint8_t>& ws, const Layout& 
               op.beta[i] = beta[ti * kHeads + head];
               for (int c = 0; c < kDim; ++c) {
                 const size_t src = (ti * kHeads + head) * kDim + c, dst = static_cast<size_t>(i) * kDim + c;
-                op.q[dst] = h2d(q[src]);
-                op.k[dst] = h2d(k[src]);
+                op.q[dst] = q[src];
+                op.k[dst] = k[src];
                 op.g[dst] = static_cast<double>(g[src]);
               }
             }
@@ -796,10 +682,10 @@ void check_p2b(const char* label, const std::vector<uint8_t>& ws, const Layout& 
   CHECK(all.abar_row <= 1e-3, "%s: A_bar row error %.3e > 1e-3 (token %zu head %d)", label, all.abar_row,
         all.worst_token, all.worst_head);
   CHECK(all.p_row <= 1e-3, "%s: P row error %.3e > 1e-3", label, all.p_row);
-  CHECK(all.tile_ulps <= 1.05, "%s: tile error %.2f half-ulps > 1.05", label, all.tile_ulps);
+  CHECK(all.tile_ulps <= 2.1, "%s: tile error %.2f half-ulps > 2.1", label, all.tile_ulps);
 }
 
-// P1 against FP64 for tokens [first, first + sum(lens)) of `in`, laid out as the call sees them.
+// The prep outputs against FP64 for tokens [first, first + sum(lens)) of `in`, laid out as the call sees them.
 void run_p1_case(OnecatStream st, const char* label, const Inputs& in, const GpuInputs& g, int first,
                  const Batch& b) {
   ChunkCall call(g, first, b);
@@ -813,15 +699,15 @@ void run_p1_case(OnecatStream st, const char* label, const Inputs& in, const Gpu
   CHECK(onecat_stream_sync(st) == ONECAT_OK, "%s: sync", label);
 
   const auto ws = call.ws.get();
-  std::vector<float> g_cum(call.tokens * static_cast<size_t>(kHeads) * kDim),
-      beta(call.tokens * static_cast<size_t>(kHeads));
-  std::memcpy(g_cum.data(), ws.data() + L.g_cum, g_cum.size() * 4);
-  std::memcpy(beta.data(), ws.data() + L.beta, beta.size() * 4);
-  const __half* q_got = reinterpret_cast<const __half*>(ws.data() + L.q_norm);
-  const __half* k_got = reinterpret_cast<const __half*>(ws.data() + L.k_norm);
+  const size_t rows = call.tokens * static_cast<size_t>(kHeads);
+  PrepReference ref;
+  ref.g_cum.assign(rows * kDim, 0.0f);
+  ref.beta.assign(rows, 0.0f);
+  ref.q.assign(rows * kDim, 0.0);
+  ref.k = ref.q;
 
   const double scale = std::pow(static_cast<double>(kDim), -0.5);
-  double g_rel_max = 0, beta_rel_max = 0, qk_ratio_max = 0;
+  double g_rel_max = 0;
   size_t checked = 0, skipped_tokens = 0;
   int rel_begin = 0;
   for (size_t s = 0; s < b.lens.size(); ++s) {
@@ -830,9 +716,6 @@ void run_p1_case(OnecatStream st, const char* label, const Inputs& in, const Gpu
       for (int i = 0; i < len; ++i) {
         const size_t row = static_cast<size_t>(rel_begin + i) * kHeads;
         const bool untouched = all_bytes_ff(ws, L.g_cum + row * kDim * 4, kHeads * kDim * 4) &&
-                               all_bytes_ff(ws, L.beta + row * 4, kHeads * 4) &&
-                               all_bytes_ff(ws, L.q_norm + row * kDim * 2, kHeads * kDim * 2) &&
-                               all_bytes_ff(ws, L.k_norm + row * kDim * 2, kHeads * kDim * 2) &&
                                matrices_untouched(ws, L, call.tokens, rel_begin + i);
         CHECK(untouched, "%s: skipped sequence %zu token %d was written", label, s, i);
         ++skipped_tokens;
@@ -847,19 +730,23 @@ void run_p1_case(OnecatStream st, const char* label, const Inputs& in, const Gpu
         if (i % kChunk == 0) std::fill(run.begin(), run.end(), 0.0);
         const size_t t_in = static_cast<size_t>(first + rel_begin + i);
         const size_t row = (static_cast<size_t>(rel_begin + i) * kHeads + head);
+        // The kernel stores g_cum only for the last token of a chunk; the rest is covered by the tiles.
+        const bool chunk_end = i % kChunk == kChunk - 1 || i == len - 1;
         for (int c = 0; c < kDim; ++c) {
           const double gr = h2d(in.g_raw[t_in * kInner + head * kDim + c]);
           run[c] += kLowerBound * sigmoid64(gate_scale * (gr + in.dt_bias[head * kDim + c]));
-          const double ref = run[c] / std::log(2.0);
-          const double got = g_cum[row * kDim + c];
-          g_rel_max = std::max(g_rel_max, std::fabs(got - ref) / (std::fabs(ref) + 1e-30));
-          // The absolute floor covers gates so close to 0 that the sum is an FP32 denormal (flushed to 0).
-          CHECK(std::isfinite(got) && std::fabs(got - ref) <= 1e-5 * std::fabs(ref) + 1e-30,
-                "%s: g_cum seq %zu tok %d head %d ch %d got %.9e ref %.9e", label, s, i, head, c, got, ref);
+          const double expected = run[c] / std::log(2.0);
+          ref.g_cum[row * kDim + c] = static_cast<float>(expected);
+          if (chunk_end) {
+            float got = 0;
+            std::memcpy(&got, ws.data() + L.g_cum + (row * kDim + c) * 4, 4);
+            g_rel_max = std::max(g_rel_max, std::fabs(got - expected) / (std::fabs(expected) + 1e-30));
+            // The absolute floor covers gates so close to 0 that the sum is an FP32 denormal (flushed to 0).
+            CHECK(std::isfinite(got) && std::fabs(got - expected) <= 1e-5 * std::fabs(expected) + 1e-30,
+                  "%s: g_cum seq %zu tok %d head %d ch %d got %.9e ref %.9e", label, s, i, head, c, got, expected);
+          }
         }
-        const double beta_ref = sigmoid64(h2d(in.beta_raw[t_in * kBetaStride + head]));
-        beta_rel_max = std::max(beta_rel_max, std::fabs(beta[row] - beta_ref) / beta_ref);
-        CHECK(std::fabs(beta[row] - beta_ref) <= 1e-5 * beta_ref, "%s: beta seq %zu tok %d head %d", label, s, i, head);
+        ref.beta[row] = static_cast<float>(sigmoid64(h2d(in.beta_raw[t_in * kBetaStride + head])));
         const __half* qkv_row = in.qkv.data() + t_in * kQkvStride;
         double q_sq = 0, k_sq = 0;
         for (int c = 0; c < kDim; ++c) {
@@ -868,29 +755,22 @@ void run_p1_case(OnecatStream st, const char* label, const Inputs& in, const Gpu
         }
         const double qn = scale / std::sqrt(q_sq + 1e-6), kn = 1.0 / std::sqrt(k_sq + 1e-6);
         for (int c = 0; c < kDim; ++c) {
-          const double q_ref = h2d(qkv_row[head * kDim + c]) * qn;
-          const double k_ref = h2d(qkv_row[kInner + head * kDim + c]) * kn;
-          // FP16 output: error budget is half an ulp plus the FP32 rounding that can flip it
-          const double dq = std::fabs(h2d(q_got[row * kDim + c]) - q_ref) / (4.9e-4 * std::fabs(q_ref) + 3e-8);
-          const double dk = std::fabs(h2d(k_got[row * kDim + c]) - k_ref) / (4.9e-4 * std::fabs(k_ref) + 3e-8);
-          qk_ratio_max = std::max({qk_ratio_max, dq, dk});
-          CHECK(dq <= 2.1 && dk <= 2.1, "%s: q/k seq %zu tok %d head %d ch %d (ratios %.2f %.2f)", label, s, i,
-                head, c, dq, dk);
+          ref.q[row * kDim + c] = h2d(qkv_row[head * kDim + c]) * qn;
+          ref.k[row * kDim + c] = h2d(qkv_row[kInner + head * kDim + c]) * kn;
         }
         ++checked;
       }
     }
     rel_begin += len;
   }
-  check_intra(label, ws, L, b, call.tokens);
-  check_p2b(label, ws, L, b, call.tokens);
+  check_p2b(label, ws, L, ref, b, call.tokens);
 
-  std::printf("  %-26s tokens=%4d g_cum max_rel=%.2e beta max_rel=%.2e q/k max_err/halfulp=%.2f skipped_tokens=%zu (rows=%zu)\n",
-              label, call.tokens, g_rel_max, beta_rel_max, qk_ratio_max, skipped_tokens, checked);
+  std::printf("  %-26s tokens=%4d g_cum(last rows) max_rel=%.2e skipped_tokens=%zu (rows=%zu)\n", label, call.tokens,
+              g_rel_max, skipped_tokens, checked);
 }
 
 void test_p1(OnecatStream st) {
-  std::printf("[P1, P2a, P2b] g_cum / beta / normalised q,k, A / Aqk and A_bar / P / tiles vs CPU FP64\n");
+  std::printf("[prep kernel] g_cum (last rows) and A_bar / P / tiles vs CPU FP64\n");
   const Inputs in = make_inputs(1024, 7);
   const GpuInputs g(in);
   run_p1_case(st, "M1 1x1024", in, g, 0, Batch{{1024}, {0}});
@@ -926,12 +806,12 @@ void test_p1(OnecatStream st) {
 
 // ---- 2b. chunk forward end to end ----
 // Limits calibrated on the measured errors (V100 and RTX 8000, printed below). Every operand of the HMMA
-// recurrence is FP16 (q/k of P1, A_bar, P, the three tiles, vd, the state copy), and the FP64 emulation
+// recurrence is FP16 (q/k, A_bar, P, the three tiles, vd, the state copy), and the FP64 emulation
 // of that rounding (see the report of this change) puts the error of ordinary inputs at 3e-4..6e-4
 // relative RMS; the limit is 2e-3, about 3.5x above the worst ordinary case.
 // Near-parallel keys (M6e..g: keys equal up to 1e-3, beta ~ 1, hardly any decay) are ill-conditioned: the
 // delta rule then works on the DIFFERENCES of keys, which are as small as the FP16 rounding of q/k that
-// stage P1 stores (as V1 does). Rounding q and k alone, with everything else in FP64, already gives
+// prep kernel stores (as V1 does). Rounding q and k alone, with everything else in FP64, already gives
 // 3.0e-3 / 1.5e-3 for M6e / M6f; their limit 5e-3 sits 1.5x above the measured 3.4e-3. The rounding of the
 // state copy (8-column scale versus per-row scale) is not the cause, see the report.
 constexpr double kOutRmsMax = 2e-3, kOutCosMin = 0.99999;

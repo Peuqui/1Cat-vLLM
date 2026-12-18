@@ -273,21 +273,19 @@ OnecatStatus onecat_kda_gated_rmsnorm(const void* x_fp32, const void* gate,
 
 // ---- KDA chunked prefill (WY form, chunk 64): same maths as the recurrent kernel ----
 // Chunks start at the first token of every sequence in this call (a continuation resumes from the
-// slot's state, the history lives there). The gate floor must be >= -5.4 so that the exponent of a
-// 16-row sub-block stays inside FP32; a lower floor is rejected, there is no silent fallback.
+// slot's state, the history lives there). The gate floor must lie in [-5.4, 0], the range the chunk
+// kernel is specified and tested for; a lower floor is rejected, there is no silent fallback.
 //
 // Workspace (bytes, every section starts on a 256-byte boundary, T = num_tokens, H = num_heads):
-//   g_cum   FP32 [T, H, 128]  chunk-local inclusive sum per channel of the gates, in log2 units
-//   beta    FP32 [T, H]       sigmoid(beta_raw)
-//   q_norm  FP16 [T, H, 128]  L2-normalised q, multiplied by `scale`
-//   k_norm  FP16 [T, H, 128]  L2-normalised k
-//   a_mat   FP32 [H, T, 64]   intra-chunk A_ij = beta_i * sum_c k_i[c] k_j[c] 2^(G_i[c]-G_j[c]), i > j, else 0
-//   aqk_mat FP32 [H, T, 64]   intra-chunk Aqk_ij = sum_c q_i[c] k_j[c] 2^(G_i[c]-G_j[c]), i >= j, else 0
-//                             (row = token of a chunk, column = token within the chunk; columns at or
-//                             beyond the length of a partial chunk are 0)
+//   g_cum   FP32 [T, H, 128]  chunk-local inclusive sum per channel of the gates, in log2 units; only the
+//                             row of the LAST token of every chunk is written (the one row the recurrence
+//                             reads), every other row is left as it was. The gate cumsum, beta and the
+//                             L2-normalised q and k stay in shared memory of the prep kernel
 //   a_bar   FP16 [H, T, 64]   A_bar = (I + A)^-1 diag(beta) per chunk (lower triangle incl. diagonal, else 0),
-//                             clamped to the FP16 range
-//   p_mat   FP16 [H, T, 64]   Aqk as FP16, clamped
+//                             clamped to the FP16 range; A_ij = beta_i * sum_c k_i[c] k_j[c] 2^(G_i[c]-G_j[c]),
+//                             i > j (row = token of a chunk, column = token within the chunk; A is formed in
+//                             FP32 in shared memory and not stored)
+//   p_mat   FP16 [H, T, 64]   Aqk_ij = sum_c q_i[c] k_j[c] 2^(G_i[c]-G_j[c]), i >= j, else 0, as FP16, clamped
 //   k_tilde FP16 [H, T, 128]  k * 2^G
 //   q_tilde FP16 [H, T, 128]  q * 2^G
 //   k_gate  FP16 [H, T, 128]  k * 2^(G_last - G), G_last = G of the last token of the chunk
@@ -296,7 +294,7 @@ OnecatStatus onecat_kda_gated_rmsnorm(const void* x_fp32, const void* gate,
 // onecat_kda_chunk_workspace_bytes() is the single source of this formula. Rows of a sequence with a
 // negative slot are not written (as in the recurrent kernel).
 //
-// The forward runs the prep stages above and the HMMA recurrence over the chunks: `output` receives the
+// The forward runs one prep kernel (gate, normalisation, intra-chunk matrices, inversion) and the HMMA recurrence over the chunks: `output` receives the
 // same FP32 [num_tokens, num_heads, head_dim] values as onecat_kda_recurrent_forward (rows of a skipped
 // sequence stay untouched), `ssm_state` of every used slot is updated in place. `qkv` and `workspace` must be
 // 16-byte aligned and `qkv_row_stride` a multiple of 8 (V is read as 16-byte vectors). The recurrence needs
