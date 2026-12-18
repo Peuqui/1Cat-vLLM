@@ -18,7 +18,9 @@ use onecat_ops::{
 };
 
 use crate::LinearWeight;
-use crate::blocks::dflash2::forward::silu_mul_with_row_scales;
+use crate::blocks::dflash2::forward::{
+    DFLASH_SM70_GATE_UP_INPUT_SCALE, DFLASH_SM70_WIDE_OUTPUT_SCALE, silu_mul_with_row_scales,
+};
 use crate::blocks::require_comm;
 
 use super::Qwen4MoeRank;
@@ -63,9 +65,6 @@ impl Qwen4MoeRank {
             && s.conv_group_size == 16
             && (num_tokens % 8) == 0
             && p2p_ll.is_some();
-
-        const DFLASH_SM70_GATE_UP_INPUT_SCALE: f32 = 32.0;
-        const DFLASH_SM70_WIDE_OUTPUT_SCALE: f32 = 256.0;
 
         // 1. Embed query block [anchor, mask, ..., mask] with target embed_tokens -> FP32 residual + layer 0 input_layernorm
         sh.vocab_embed.lookup(

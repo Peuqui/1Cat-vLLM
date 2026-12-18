@@ -8,14 +8,13 @@
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DevicePtr, Event, GraphCache, Session};
-use onecat_plan::KvCodecKind;
+use onecat_plan::{KvCodecKind, ModelFamily};
 
 use super::SharedDFlash2Engine;
 use super::glm_tests::{
     CASES, Case, Rig, env_paths, fill_context, host_config, load_pack, open_session, setup_rig,
     slot_of, synthetic_taps, with_round,
 };
-use crate::glm5::DFLASH2_MLP_DOWN_ROW_SCALE_FLOOR;
 use crate::glm5::test_support::upload;
 
 const WARMUP: usize = 20;
@@ -117,7 +116,11 @@ fn glm_drafter_micro_benchmark() -> Result<()> {
             &sess,
             &arena,
             &meta,
-            host_config(case.k1, KvCodecKind::Fp16, DFLASH2_MLP_DOWN_ROW_SCALE_FLOOR),
+            host_config(
+                case.k1,
+                KvCodecKind::Fp16,
+                ModelFamily::Glm5Next.dflash2_mlp_down_row_scale_floor(),
+            ),
             sess.compute_stream(),
         )?;
         fill_context(&rig, &engine, &taps, case.ctx_len)?;
