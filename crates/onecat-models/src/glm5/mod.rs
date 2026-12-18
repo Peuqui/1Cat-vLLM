@@ -57,7 +57,7 @@ mod stage;
 #[cfg(test)]
 mod stage_tests;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 
 pub use hc::{Glm5HcScratch, Glm5HcSpec, Glm5HyperConn};
 pub use head::{Glm5Head, Glm5HeadCapacity};
@@ -72,6 +72,12 @@ pub use mlp::{Glm5GatedMlp, Glm5MlpScratch};
 pub use moe::{Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec};
 pub use runner::{Glm5Runner, Glm5RunnerConfig};
 pub use stage::{Glm5Stage, Glm5StageCapacity, Glm5StageScratch, Glm5StageState};
+
+/// Smallest per-row transport scale of the SwiGLU output of the GLM-5.3 DFlash2 drafter (the
+/// `mlp_down_row_scale_floor` of its `DFlash2HostConfig`). The `down_proj` output is carried in FP16
+/// as `actual / scale`; layer 0 writes massive activations, so that output reaches 5e4 at a row scale
+/// of 1 (and 2.3e5 with a window cut) while FP16 ends at 65504. 16 leaves that headroom; Qwen takes 1.
+pub const DFLASH2_MLP_DOWN_ROW_SCALE_FLOOR: f32 = 16.0;
 
 /// What a block needs to run on a stream: the session, the stage's workspace and the stream.
 #[derive(Clone, Copy)]

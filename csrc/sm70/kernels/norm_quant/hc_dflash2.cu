@@ -4,6 +4,8 @@
 
 #include "hc_common.cuh"
 
+#include <cfloat>
+
 namespace {
 
 using onecat::sm70::hc_detail::ceil_div;
@@ -314,7 +316,7 @@ __global__
 __launch_bounds__(256, 4) void qwen4_dflash2_silu_mul_vec8_sm70_kernel(
     const __half* __restrict__ gate_up, __half* __restrict__ out,
     float* __restrict__ out_row_scales, int32_t num_tokens, int32_t n_cols,
-    float gate_up_scale) {
+    float gate_up_scale, float min_row_scale) {
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   if (row >= num_tokens) return;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
@@ -373,7 +375,7 @@ __launch_bounds__(256, 4) void qwen4_dflash2_silu_mul_vec8_sm70_kernel(
       mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, offset));
     }
     if (lane == 0) {
-      const float ratio = fmaxf(mx * (1.0f / 32752.0f), 1.0f);
+      const float ratio = fmaxf(mx * (1.0f / 32752.0f), min_row_scale);
       const uint32_t pow2_bits =
           (__float_as_uint(ratio) + 0x007fffffu) & 0xff800000u;
       out_row_scales[row] = __uint_as_float(pow2_bits);
@@ -395,7 +397,7 @@ __launch_bounds__(256, 4) void qwen4_dflash2_silu_mul_vec8_sm70_kernel(
 __global__ __launch_bounds__(256, 4) void qwen4_dflash2_silu_mul_sm70_kernel(
     const __half* __restrict__ gate_up, __half* __restrict__ out,
     float* __restrict__ out_row_scales, int32_t num_tokens, int32_t n_cols,
-    float gate_up_scale) {
+    float gate_up_scale, float min_row_scale) {
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   if (row >= num_tokens) {
     return;
@@ -444,7 +446,7 @@ __global__ __launch_bounds__(256, 4) void qwen4_dflash2_silu_mul_sm70_kernel(
         mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, offset));
       }
       if (lane == 0) {
-        const float ratio = fmaxf(mx / 32752.0f, 1.0f);
+        const float ratio = fmaxf(mx / 32752.0f, min_row_scale);
         const float rscale = exp2f(ceilf(log2f(ratio)));
         out_row_scales[row] = rscale;
         s_inv_scale = 1.0f / rscale;
@@ -488,7 +490,7 @@ __global__ __launch_bounds__(256, 4) void qwen4_dflash2_silu_mul_sm70_kernel(
       mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, offset));
     }
     if (lane == 0) {
-      const float ratio = fmaxf(mx / 32752.0f, 1.0f);
+      const float ratio = fmaxf(mx / 32752.0f, min_row_scale);
       const float rscale = exp2f(ceilf(log2f(ratio)));
       out_row_scales[row] = rscale;
       s_inv_scale = 1.0f / rscale;
@@ -715,10 +717,12 @@ OnecatStatus onecat_spec_rmsnorm_f32_res(const OnecatSpecRmsNormResDesc* desc,
 OnecatStatus onecat_spec_silu_mul_sm70(const void* gate_up, void* out,
                                        void* out_row_scales, int32_t num_tokens,
                                        int32_t n_cols, float gate_up_scale,
+                                       float min_row_scale,
                                        OnecatStream stream) {
-  if (num_tokens < 0 || n_cols <= 0) {
+  if (num_tokens < 0 || n_cols <= 0 ||
+      !(min_row_scale >= 1.0f && min_row_scale <= FLT_MAX)) {
     onecat::detail::set_last_error(
-        "onecat_spec_silu_mul_sm70: invalid dimensions");
+        "onecat_spec_silu_mul_sm70: invalid dimensions or min_row_scale not in [1, FLT_MAX]");
     return ONECAT_ERR_INVALID_ARG;
   }
   if (num_tokens == 0) {
@@ -741,14 +745,16 @@ OnecatStatus onecat_spec_silu_mul_sm70(const void* gate_up, void* out,
     qwen4_dflash2_silu_mul_vec8_sm70_kernel<<<
         static_cast<unsigned int>(num_tokens), 256, 0, cu_stream>>>(
         static_cast<const __half*>(gate_up), static_cast<__half*>(out),
-        static_cast<float*>(out_row_scales), num_tokens, n_cols, gate_up_scale);
+        static_cast<float*>(out_row_scales), num_tokens, n_cols, gate_up_scale,
+        min_row_scale);
     return onecat::detail::check_cuda(cudaGetLastError(),
                                       "onecat_spec_silu_mul_sm70(vec8)");
   }
   qwen4_dflash2_silu_mul_sm70_kernel<<<static_cast<unsigned int>(num_tokens),
                                        256, 0, cu_stream>>>(
       static_cast<const __half*>(gate_up), static_cast<__half*>(out),
-      static_cast<float*>(out_row_scales), num_tokens, n_cols, gate_up_scale);
+      static_cast<float*>(out_row_scales), num_tokens, n_cols, gate_up_scale,
+        min_row_scale);
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_spec_silu_mul_sm70");
 }

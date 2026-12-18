@@ -348,6 +348,7 @@ pub(super) fn init_dflash2_state(
         local_q_heads: df_local_q,
         local_kv_heads: df_local_kv,
         head_dim: df_head_dim,
+        mlp_down_row_scale_floor: 1.0,
         mask_token_id: df_mask_tok,
         conv_taps: df_conv_taps,
         conv_group_size: df_conv_group_size,

@@ -6471,6 +6471,7 @@ unsafe extern "C" {
         num_tokens: i32,
         n_cols: i32,
         gate_up_scale: f32,
+        min_row_scale: f32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_spec_scale_rows_fp16(

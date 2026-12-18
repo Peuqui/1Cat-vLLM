@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM 2.3.0 — Shared DFlash2 draft forward: round-wide values, embedding and head stages.
+
+use anyhow::{Result, bail};
+use onecat_ops::spec as ops_spec;
+use onecat_ops::tensor as ops_tensor;
+use onecat_ops::{
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatKvCodec, OnecatSpecRmsNormResDesc,
+    OnecatStream, P2pLlHandle, Session,
+};
+
+use crate::blocks::UnifiedLmHead;
+
+use super::forward::DFLASH2_G4_LONG_CTX_THRESHOLD;
+use super::{DFlash2DraftHeadMode, SharedDFlash2Engine};
+
+/// Values one draft forward shares between the embedding, every layer and the head.
+pub(super) struct DraftPass<'a> {
+    pub(super) sess: &'a Session,
+    pub(super) comm: Option<&'a Comm>,
+    pub(super) d_block_table: &'a DeviceBuffer,
+    pub(super) ws_ptr: DeviceMutPtr,
+    pub(super) ws_bytes: usize,
+    pub(super) num_seqs: i32,
+    pub(super) num_tokens: i32,
+    /// Query rows per sequence (`active_k + 1`).
+    pub(super) k1: usize,
+    pub(super) max_kv_len: i32,
+    pub(super) max_blocks_per_seq: i32,
+    pub(super) p2p_ll: Option<&'a P2pLlHandle>,
+    pub(super) can_fused_df_ar: bool,
+    pub(super) use_spec_paged_gqa: bool,
+    pub(super) stream: OnecatStream,
+}
+
+impl SharedDFlash2Engine {
+    /// Rejects a round shape the engine was not sized for.
+    pub(super) fn check_round_shape(&self, eff_b: usize, active_k: usize) -> Result<()> {
+        let sh = &self.shared;
+        if eff_b == 0 || eff_b > sh.max_batch {
+            bail!(
+                "DFlash2 forward_draft: eff_b {eff_b} out of 1..={}",
+                sh.max_batch
+            );
+        }
+        if active_k == 0 || active_k > sh.steps {
+            bail!(
+                "DFlash2 forward_draft: active_k {active_k} out of 1..={}",
+                sh.steps
+            );
+        }
+        Ok(())
+    }
+
+    /// Validates the round shape and derives the values every stage of the forward shares.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draft_pass<'a>(
+        &self,
+        sess: &'a Session,
+        comm: Option<&'a Comm>,
+        p2p_ll: Option<&'a P2pLlHandle>,
+        d_block_table: &'a DeviceBuffer,
+        d_workspace: &DeviceBuffer,
+        eff_b: usize,
+        active_k: usize,
+        max_kv_len: i32,
+        max_blocks_per_seq: i32,
+        stream: OnecatStream,
+    ) -> Result<DraftPass<'a>> {
+        self.check_round_shape(eff_b, active_k)?;
+        let sh = &self.shared;
+        let k1 = active_k + 1;
+        let num_seqs = eff_b as i32;
+        let num_tokens = (eff_b * k1) as i32;
+        let h = sh.hidden_size;
+        let can_fused_df_ar = sh.host.tp_size == 4
+            && h == 2048
+            && (8 % k1) == 0
+            && sh.conv_taps == 2
+            && sh.conv_group_size == 16
+            && (num_tokens % 8) == 0
+            && p2p_ll.is_some();
+        let effective_ctx_len = if sh.sliding_window > 0 {
+            max_kv_len.min(sh.sliding_window + k1 as i32)
+        } else {
+            max_kv_len
+        };
+        let prefer_g4_long_ctx = num_seqs <= 2 && effective_ctx_len > DFLASH2_G4_LONG_CTX_THRESHOLD;
+        let use_spec_paged_gqa = sh.kv_codec == OnecatKvCodec::ONECAT_KV_FP16
+            && k1 == 8
+            && sh.head_dim == 128
+            && (sh.local_q_heads & 3) == 0
+            && sh.local_kv_heads > 0
+            && (sh.local_q_heads % sh.local_kv_heads) == 0
+            && ((sh.local_q_heads / sh.local_kv_heads) & 3) == 0
+            && num_seqs * (sh.local_q_heads >> 2) <= 1024
+            && !prefer_g4_long_ctx;
+        Ok(DraftPass {
+            sess,
+            comm,
+            d_block_table,
+            ws_ptr: DeviceMutPtr::from_buf(d_workspace),
+            ws_bytes: d_workspace.len(),
+            num_seqs,
+            num_tokens,
+            k1,
+            max_kv_len,
+            max_blocks_per_seq,
+            p2p_ll,
+            can_fused_df_ar,
+            use_spec_paged_gqa,
+            stream,
+        })
+    }
+
+    /// Embeds the query block `[anchor, mask_1..mask_{active_k}]` -> FP32 residual + layer 0 norm.
+    pub(super) fn draft_embed(&self, p: &DraftPass<'_>, embed_tokens: DevicePtr) -> Result<()> {
+        let sh = &self.shared;
+        let h = sh.hidden_size;
+        ops_tensor::embedding_lookup_fp16(
+            self.df_slot_ptr(0),
+            embed_tokens,
+            DeviceMutPtr::from_buf(&self.d_draft_embed_fp16),
+            p.num_tokens,
+            h,
+            sh.host.vocab_size,
+            p.stream,
+        )?;
+        ops_spec::spec_rmsnorm_f32_res(
+            &OnecatSpecRmsNormResDesc {
+                x: self.d_draft_embed_fp16.as_ptr(),
+                residual_f32: self.d_draft_residual.as_mut_ptr(),
+                weight: sh.layers[0].input_layernorm.as_ptr(),
+                out: self.d_draft_hidden.as_mut_ptr(),
+                num_tokens: p.num_tokens,
+                hidden_size: h,
+                eps: sh.host.rms_eps,
+                residual_scale: 1.0,
+                has_residual: false,
+            },
+            p.stream,
+        )
+    }
+
+    /// Gathers mask rows `[1..=active_k]` per seq -> Draft LM Head + greedy argmax.
+    /// When `eff_b == 1`, rows `[1..=active_k]` are already contiguous at offset +1 row.
+    pub(super) fn draft_head(&self, p: &DraftPass<'_>, lm_head: &UnifiedLmHead) -> Result<()> {
+        let sh = &self.shared;
+        let h = sh.hidden_size;
+        let &DraftPass {
+            sess,
+            comm,
+            ws_ptr,
+            ws_bytes,
+            num_seqs,
+            k1,
+            stream,
+            ..
+        } = p;
+        let eff_b = num_seqs as usize;
+        let active_k = k1 - 1;
+        let row_bytes = (h as usize) * 2;
+        let num_draft_rows = (eff_b * active_k) as i32;
+        let mask_hidden_ptr = if eff_b == 1 {
+            DevicePtr::from_buf_offset(&self.d_draft_hidden, row_bytes)
+        } else {
+            let row_ids_ptr = DevicePtr::from_buf_offset(
+                &self.d_draft_mask_row_ids,
+                active_k * self.draft_mask_stride * 4,
+            );
+            ops_tensor::qpn_gather_rows_fp16(
+                DevicePtr::from_buf(&self.d_draft_hidden),
+                row_ids_ptr,
+                DeviceMutPtr::from_buf(&self.d_draft_mask_hidden),
+                num_draft_rows,
+                h,
+                stream,
+            )?;
+            DevicePtr::from_buf(&self.d_draft_mask_hidden)
+        };
+
+        let out_draft_ptr = DeviceMutPtr::from_buf(&self.d_draft_out_ids);
+        if let Some(ref selector) = self.candidate_selector
+            && lm_head.vocab_owned()
+        {
+            return selector.select_greedy(
+                sess,
+                comm,
+                lm_head,
+                mask_hidden_ptr,
+                self.df_slot_ptr(0),
+                k1 as i32,
+                eff_b,
+                active_k,
+                out_draft_ptr,
+                ws_ptr,
+                ws_bytes,
+                stream,
+            );
+        }
+        match sh.host.draft_head_mode {
+            DFlash2DraftHeadMode::QpnOrCertify => {
+                lm_head.run_qpn_draft_argmax(
+                    sess,
+                    comm,
+                    mask_hidden_ptr,
+                    num_draft_rows,
+                    out_draft_ptr,
+                    ws_ptr,
+                    ws_bytes,
+                    stream,
+                )?;
+            }
+            DFlash2DraftHeadMode::HotNvfp4OrFp16 => {
+                lm_head.run_hot_nvfp4_draft_and_local_argmax(
+                    sess,
+                    mask_hidden_ptr,
+                    num_draft_rows,
+                    ws_ptr,
+                    ws_bytes,
+                    stream,
+                )?;
+                lm_head.finish_hot_nvfp4_draft_argmax(
+                    comm,
+                    num_draft_rows,
+                    out_draft_ptr,
+                    stream,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}

@@ -11,7 +11,16 @@
 
 pub mod capture;
 pub mod ctx_kv;
+mod draft_pass;
 pub mod forward;
+#[cfg(test)]
+mod glm_bench;
+#[cfg(test)]
+mod glm_compare;
+#[cfg(test)]
+mod glm_reference;
+#[cfg(test)]
+mod glm_tests;
 pub mod round;
 pub mod weights;
 
@@ -214,6 +223,10 @@ pub struct DFlash2HostConfig {
     /// Optional override for DFlash2 mask token ID (`None` uses `meta.mask_token_id`).
     pub mask_token_id: Option<i32>,
     pub draft_head_mode: DFlash2DraftHeadMode,
+    /// Smallest per-row transport scale of the SwiGLU output (a power of 2, `>= 1`). The `down_proj`
+    /// output is carried in FP16 as `actual / scale`, so the floor is the extra range (65504 times it)
+    /// the MLP may reach before the FP16 transport overflows; `1.0` keeps the resolution of small values.
+    pub mlp_down_row_scale_floor: f32,
 }
 
 /// SM70 Per-Row K=128 Signed-INT8 QPN8 decode weight (2x lower HBM2 traffic than FP16 for `1 <= M <= 128`).

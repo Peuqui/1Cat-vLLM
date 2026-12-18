@@ -332,6 +332,9 @@ pub(super) struct Qwen4DFlash2Shared {
     pub(super) local_q_heads: i32,
     pub(super) local_kv_heads: i32,
     pub(super) head_dim: i32,
+    /// Smallest per-row transport scale of the SwiGLU output (`onecat_spec_silu_mul_sm70`); 1.0 is
+    /// the plain scale, the Qwen4 drafter has no massive activations that need headroom.
+    pub(super) mlp_down_row_scale_floor: f32,
     pub(super) mask_token_id: i32,
     pub(super) conv_taps: i32,
     pub(super) conv_group_size: i32,
