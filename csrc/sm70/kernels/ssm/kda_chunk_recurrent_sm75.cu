@@ -307,9 +307,11 @@ __global__ __launch_bounds__(kRecThreads, 1) void kda_chunk_recurrent_sm75_kerne
 }  // namespace
 
 OnecatStatus kda_chunk_recurrence_launch(const RecurrentArgs& args, cudaStream_t stream, int device) {
-  static DynamicSmemOptIn opt_in;
-  OnecatStatus st = opt_in.ensure(reinterpret_cast<const void*>(kda_chunk_recurrent_sm75_kernel),
-                                  sizeof(TuringMma::Smem), device);
+  // The limit is that of the device the stream runs on: Turing offers 64 KiB per block.
+  static onecat::sm70::FuncAttrOnce opt_in;
+  OnecatStatus st = opt_in.ensure(reinterpret_cast<const void*>(kda_chunk_recurrent_sm75_kernel), device,
+                                  sizeof(TuringMma::Smem), onecat::sm70::FuncAttrOnce::kNoCarveout,
+                                  "onecat_kda_chunk_prefill_forward");
   if (st != ONECAT_OK) {
     return st;
   }

@@ -821,8 +821,10 @@ __global__ __launch_bounds__(kRecThreads, 1) void kda_chunk_recurrent_kernel(
 }
 
 OnecatStatus launch_volta_recurrence(const RecurrentArgs& args, cudaStream_t stream, int device) {
-  static DynamicSmemOptIn opt_in;
-  OnecatStatus st = opt_in.ensure(reinterpret_cast<const void*>(kda_chunk_recurrent_kernel), sizeof(VoltaMma::Smem), device);
+  static onecat::sm70::FuncAttrOnce opt_in;
+  OnecatStatus st = opt_in.ensure(reinterpret_cast<const void*>(kda_chunk_recurrent_kernel), device,
+                                  sizeof(VoltaMma::Smem), onecat::sm70::FuncAttrOnce::kNoCarveout,
+                                  "onecat_kda_chunk_prefill_forward");
   if (st != ONECAT_OK) {
     return st;
   }
