@@ -326,7 +326,8 @@ OnecatStatus onecat_kda_gated_rmsnorm(const void* x_fp32, const void* gate,
 // The forward runs one prep kernel (gate, normalisation, intra-chunk matrices, inversion) and the HMMA recurrence over the chunks: `output` receives the
 // same FP32 [num_tokens, num_heads, head_dim] values as onecat_kda_recurrent_forward (rows of a skipped
 // sequence stay untouched), `ssm_state` of every used slot is updated in place. `qkv` and `workspace` must be
-// 16-byte aligned and `qkv_row_stride` a multiple of 8 (V is read as 16-byte vectors). The recurrence needs
+// 16-byte aligned and `qkv_row_stride` a multiple of 8 (V is read as 16-byte vectors), `dt_bias` 16-byte
+// and `g_raw` 8-byte aligned (read as float4 and as four halves). The recurrence needs
 // 61056 bytes (Volta kernel, mma.m8n8k4) or 65152 bytes (Turing kernel, mma.m16n8k8) of dynamic shared
 // memory per block, both within the 64 KiB of Turing; the kernel follows the architecture of the device of
 // the stream, and a device that offers less answers ONECAT_ERR_UNSUPPORTED.

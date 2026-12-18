@@ -3,17 +3,17 @@
 //
 // 0. Chunk algebra: kda_chunk_ref.h (CPU FP64, chunk 64, WY form) against the recurrent CPU FP64 model for
 //    M1..M6 (output and final state). It proves signs, indices, masks and chunk boundaries of the algebra
-//    before a GPU kernel implements it; its intermediates (A, Aqk, A_bar, tiles) are the reference of the
+//    the GPU kernels implement; its intermediates (A, Aqk, A_bar, tiles) are the reference of the
 //    prep stages below.
-// 1. Oracle: the recurrent kernel against a CPU FP64 model (cases M1, M4). The chunk kernel is later
-//    judged against the same model.
+// 1. Oracle: the recurrent kernel against a CPU FP64 model (cases M1, M4). The chunk kernel is judged
+//    against the same model.
 // 2. The prep kernel of onecat_kda_chunk_prefill_forward: the g_cum rows of the chunk ends (the only ones it
 //    stores) against FP64 for M1..M4. The workspace is filled with 0xFF (NaN) first, so a kernel that
 //    writes nothing fails.
 // 3. Its other outputs (A_bar, P, K~, Q~, Kg in FP16; the gate cumsum, the normalised q and k and the FP32
 //    matrices A and Aqk stay in shared memory) against the FP64 intermediates of kda_chunk_ref.h for M1..M4
 //    and the gate extremes of M6, computed from an FP64 model of the raw inputs.
-// 4. Launcher contract: a gate floor below -5.4 and a short workspace are rejected.
+// 4. Launcher contract: a gate floor below -5.4, a short workspace and misaligned dt_bias / g_raw are rejected.
 // 5. Chunk forward end to end: output and final state of every used slot against the recurrent CPU FP64
 //    model AND against the GPU recurrent kernel (the oracle), for M1..M6 (M3 with a skipped slot, M4
 //    continuation with state, M5 random state, M6 gate extremes). Slots no sequence uses stay bit-identical,
@@ -1042,6 +1042,15 @@ void test_launcher_contract(OnecatStream st) {
   OnecatKdaChunkDesc small = call.d;
   small.workspace_bytes = call.ws.n - 1;
   CHECK(onecat_kda_chunk_prefill_forward(&small, st) == ONECAT_ERR_INVALID_ARG, "short workspace accepted");
+  // dt_bias is read as float4 and g_raw as 4 halves: a misaligned pointer would fault in the kernel.
+  OnecatKdaChunkDesc bias_shifted = call.d;
+  bias_shifted.dt_bias = static_cast<const float*>(call.d.dt_bias) + 1;
+  CHECK(onecat_kda_chunk_prefill_forward(&bias_shifted, st) == ONECAT_ERR_INVALID_ARG,
+        "dt_bias + 1 float accepted");
+  OnecatKdaChunkDesc gate_shifted = call.d;
+  gate_shifted.g_raw = static_cast<const __half*>(call.d.g_raw) + 1;
+  CHECK(onecat_kda_chunk_prefill_forward(&gate_shifted, st) == ONECAT_ERR_INVALID_ARG,
+        "g_raw + 1 half accepted");
   CHECK(onecat_kda_chunk_workspace_bytes(0, 1, kHeads) == 0 && onecat_kda_chunk_workspace_bytes(10, 0, kHeads) == 0 &&
             onecat_kda_chunk_workspace_bytes(10, 1, 0) == 0,
         "workspace_bytes of an empty call is not 0");
@@ -1122,9 +1131,10 @@ int main(int argc, char** argv) {
   }
   OnecatStream st = onecat_session_compute_stream(sess);
   cudaDeviceProp prop{};
-  CUDA_OK(cudaGetDeviceProperties(&prop, 0));
+  const int32_t device = onecat_session_device_id(sess);
+  CUDA_OK(cudaGetDeviceProperties(&prop, device));
   std::printf("[device] %s sm_%d%d: chunk recurrence kernel = %s\n", prop.name, prop.major, prop.minor,
-              onecat::kda_chunk::recurrence_arch(0) == onecat::sm70::KernelArch::kSm75
+              onecat::kda_chunk::recurrence_arch(device) == onecat::sm70::KernelArch::kSm75
                   ? "Turing m16n8k8 (kda_chunk_recurrent_sm75_kernel)"
                   : "Volta m8n8k4 (kda_chunk_recurrent_kernel)");
   if (bench) {

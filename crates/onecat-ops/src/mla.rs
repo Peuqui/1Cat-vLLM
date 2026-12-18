@@ -162,16 +162,6 @@ pub fn attn_mla_invrope_fp16(
 }
 
 #[inline]
-pub fn attn_mla_latent_fp16(
-    sess: &Session,
-    desc: &OnecatMlaAttnDesc,
-    stream: OnecatStream,
-) -> Result<()> {
-    check(unsafe { ffi::onecat_attn_mla_latent_fp16(sess.raw(), desc, stream) })?;
-    Ok(())
-}
-
-#[inline]
 pub fn attn_mla_latent_int8(
     sess: &Session,
     desc: &OnecatMlaLatentInt8Desc,

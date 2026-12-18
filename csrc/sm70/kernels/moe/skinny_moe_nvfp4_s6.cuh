@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.1.0 — Six-bit scale planes (scale_format 1) for the V100 VEC4 W13
-// and W2 decode kernels.
+// 1Cat-vLLM 2.3.0 — Six-bit scale planes (scale_format 1) of the NVFP4 MoE: the card layouts of
+// the V100 VEC4 W13 and W2 kernels (decode and prefill, the prefill reads them through
+// skinny_moe_nvfp4_prefill_s6.cuh) and of the Turing FRAG75 kernels, with their support rules.
 //
 // A scale byte is reconstructed as `row_base + delta` with `delta` in 0..63
 // (`crates/onecat-weights/src/scale_planes.rs`); every kernel that reads the

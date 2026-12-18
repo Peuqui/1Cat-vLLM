@@ -4,6 +4,7 @@
 // SILICON HYGIENE: Zero libtorch, zero getenv(), lmem == 0, <= 128 regs, AOT sm_70.
 
 #include "comm/comm_internal.hpp"
+#include "../common/device_caps.hpp"
 #include "onecat/comm.h"
 #include "onecat/ops_spec_decode.h"
 #include "runtime/internal.hpp"
@@ -11,6 +12,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstddef>
@@ -671,19 +673,23 @@ extern "C" OnecatStatus onecat_spec_markov_multi_step_bf16(
     peers.has_p2p = 1;
   }
 
-  int sm_count = 80;
-  int dev_id = onecat::detail::unwrap_stream_device(stream);
-  if (dev_id < 0) (void)cudaGetDevice(&dev_id);
-  if (dev_id >= 0) {
-    (void)cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount,
-                                 dev_id);
+  int dev_id = 0;
+  const cudaError_t dev_err = cudaGetDevice(&dev_id);
+  if (dev_err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_err,
+                                      "onecat_spec_markov_multi_step_bf16");
+  }
+  const onecat::sm70::DeviceCaps& caps = onecat::sm70::device_caps(dev_id);
+  if (!caps.valid) {
+    onecat::detail::set_last_error(
+        "onecat_spec_markov_multi_step_bf16: capabilities of device %d "
+        "unavailable",
+        dev_id);
+    return ONECAT_ERR_CUDA;
   }
   // Zero inter-CTA grid barrier: launch full sm_count CTAs (capped by kMkMaxCtas)
   // for each step's vocab scan followed by a 1-CTA reducer + P2P-LL top-1 kernel.
-  const int32_t num_ctas =
-      (sm_count > 0 && sm_count <= kMkMaxCtas)
-          ? sm_count
-          : ((sm_count > kMkMaxCtas) ? kMkMaxCtas : 80);
+  const int32_t num_ctas = std::min<int32_t>(caps.sm_count, kMkMaxCtas);
 
   int32_t* base_i32 = static_cast<int32_t*>(desc->workspace);
   int32_t* prev_tok = base_i32 + 2;

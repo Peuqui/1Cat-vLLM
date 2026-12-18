@@ -154,6 +154,11 @@ OnecatStatus launch_int8_qpn8_gen_k(const half* input, const uint8_t* codes,
                                     int32_t total_n, int32_t m, int32_t k,
                                     float alpha, bool split_out,
                                     cudaStream_t stream) {
+  // The grid covers 8 token rows; the Volta twin walks any M over grid.y, this kernel does not.
+  if (m < 1 || m > 8) {
+    onecat::detail::set_last_error("launch_int8_qpn8_gen_k: m must be in 1..8");
+    return ONECAT_ERR_INVALID_ARG;
+  }
   const unsigned int qpn_ctas = static_cast<unsigned int>(total_n >> 4);
   const bool wide = (k >> 7) >= 16;
 #define ONECAT_LAUNCH_GEN_K_SM75(W)                                           \

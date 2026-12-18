@@ -101,17 +101,13 @@ static __device__ __forceinline__ TcToken tc_token(const MlaLatentTcArgs& a,
 }
 
 // Cache row of top-k entry `e`, or -1 when the entry is skipped (out of the
-// list, -1, a future position, an unmapped block) — the scalar kernel's rule.
+// list, -1, a future position, an unmapped block), by `mla_comp_row` like the scalar kernel.
 static __device__ __forceinline__ int32_t tc_resolve(const MlaLatentTcArgs& a,
                                                      const TcToken& t,
                                                      int32_t e) {
   if (t.seq_bt == nullptr || e >= a.topk) return -1;
-  const int32_t tk = __ldg(t.topk + e);
-  if (tk < 0 || tk >= t.comp_limit) return -1;
-  const int32_t lb = tk / t.comp_bs;
-  if (lb >= a.max_blocks_per_seq) return -1;
-  const int32_t pb = __ldg(t.seq_bt + lb);
-  return (pb >= 0) ? pb * t.comp_bs + (tk - lb * t.comp_bs) : -1;
+  return mla_comp_row<int32_t>(t.seq_bt, __ldg(t.topk + e), t.comp_limit, t.comp_bs,
+                               a.max_blocks_per_seq);
 }
 
 // Compacts entries [base, base + kTcSeg) into s_rows (list order kept, so the

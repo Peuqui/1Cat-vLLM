@@ -17,9 +17,12 @@
 // kernel extracts.
 #pragma once
 
+#include "../common/device_caps.hpp"
 #include "../common/sm70_common.cuh"
 
+#include <array>
 #include <cstdint>
+#include <mutex>
 
 namespace onecat::lm_topk {
 
@@ -156,6 +159,22 @@ __device__ __forceinline__ void run_stage1(const Stage1Args& a, PartialTile& par
     a.part_vals[slot] = list.v;
     a.part_ids[slot] = list.id;
   }
+}
+
+// Resident CTAs per SM of a stage-1 kernel on `device`, queried once per device. Every
+// instantiation owns its table, so the Volta and the Turing stage do not share entries. The
+// caller bounds `device` by `device_caps(device).valid`. 0 when the query fails.
+template <void (*kKernel)(Stage1Args)>
+int stage1_ctas_per_sm(int device) {
+  static std::mutex mu;
+  static std::array<int, onecat::sm70::kMaxCapsDevices> table{};
+  std::lock_guard<std::mutex> lock(mu);
+  int& per_sm = table[static_cast<size_t>(device)];
+  if (per_sm == 0 && cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kKernel, kThreads,
+                                                                   0) != cudaSuccess) {
+    per_sm = 0;
+  }
+  return per_sm;
 }
 
 }  // namespace onecat::lm_topk

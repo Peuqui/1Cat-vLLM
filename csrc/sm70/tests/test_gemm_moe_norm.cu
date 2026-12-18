@@ -11,7 +11,9 @@
 #include "onecat/ops.h"
 #include "onecat/runtime.h"
 #include "onecat/types.h"
+#include "host_fp8.hpp"
 #include "kernels/common/sm70_common.cuh"
+#include "kernels/gemm/fp8_qpn8_gen_k_sm75.h"
 #include "kernels/norm_quant/hc_common.cuh"
 
 #include <cuda_fp16.h>
@@ -84,28 +86,6 @@ static constexpr double kE2M1Host[16] = {
     0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
     -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 };
-
-double fp8_e4m3_host_to_f64(uint8_t b) {
-  const uint32_t s = (static_cast<uint32_t>(b) >> 7) & 1u;
-  const uint32_t e = (static_cast<uint32_t>(b) >> 3) & 0x0Fu;
-  const uint32_t m = static_cast<uint32_t>(b) & 0x07u;
-  if (e == 0x0Fu && m == 0x07u) {
-    return std::numeric_limits<double>::quiet_NaN();
-  }
-  double val = 0.0;
-  if (e == 0u) {
-    val = static_cast<double>(m) * std::ldexp(1.0, -9);
-  } else {
-    val = (1.0 + static_cast<double>(m) / 8.0) *
-          std::ldexp(1.0, static_cast<int>(e) - 7);
-  }
-  return s ? -val : val;
-}
-
-double e8m0_host_to_f64(uint8_t b) {
-  if (b == 255u) return std::numeric_limits<double>::quiet_NaN();
-  return std::ldexp(1.0, static_cast<int>(b) - 127);
-}
 
 // Generate clean positive finite FP8 E4M3 scale byte in realistic range
 // [0.125, 4.0].
@@ -403,7 +383,7 @@ bool test_nvfp4(OnecatSession sess, OnecatStream stream) {
   for (int r = 0; r < N; ++r) {
     for (int g = 0; g < K / 16; ++g) {
       const double sc =
-          fp8_e4m3_host_to_f64(
+          host_fp8::e4m3_to_f64(
               h_raw_scales[static_cast<size_t>(r) * (K / 16) + g]) *
           static_cast<double>(gscale);
       for (int i = 0; i < 8; ++i) {
@@ -762,7 +742,7 @@ bool test_fp8_gemm(OnecatSession sess, OnecatStream stream) {
         const double sc =
             h_scales[static_cast<size_t>(r / bn) * num_kb + (p / bk)];
         w_ref[static_cast<size_t>(r) * K + p] =
-            fp8_e4m3_host_to_f64(h_codes[static_cast<size_t>(r) * K + p]) * sc;
+            host_fp8::e4m3_to_f64(h_codes[static_cast<size_t>(r) * K + p]) * sc;
       }
     }
 
@@ -861,7 +841,7 @@ bool test_fp8_gemm(OnecatSession sess, OnecatStream stream) {
           const double sc =
               h_scales2[static_cast<size_t>(j / bn2) * num_kb2 + (p / bk2)];
           acc += h_to_f64(h_in2[static_cast<size_t>(i) * K2 + p]) *
-                 fp8_e4m3_host_to_f64(
+                 host_fp8::e4m3_to_f64(
                      h_codes2[static_cast<size_t>(j) * K2 + p]) *
                  sc;
         }
@@ -1755,14 +1735,14 @@ bool test_moe_fused(OnecatSession sess, OnecatStream stream) {
           const float sc =
               h_s13[(static_cast<size_t>(e) * w13_nb + r / bn) * w13_kb +
                     p / bk];
-          w13_ref[idx] = fp8_e4m3_host_to_f64(h_w13[idx]) * sc;
+          w13_ref[idx] = host_fp8::e4m3_to_f64(h_w13[idx]) * sc;
         }
       for (int r = 0; r < H; ++r)
         for (int p = 0; p < I; ++p) {
           const size_t idx = (static_cast<size_t>(e) * H + r) * I + p;
           const float sc =
               h_s2[(static_cast<size_t>(e) * w2_nb + r / bn) * w2_kb + p / bk];
-          w2_ref[idx] = fp8_e4m3_host_to_f64(h_w2[idx]) * sc;
+          w2_ref[idx] = host_fp8::e4m3_to_f64(h_w2[idx]) * sc;
         }
     }
 
@@ -1841,7 +1821,7 @@ bool test_moe_fused(OnecatSession sess, OnecatStream stream) {
     for (int e = 0; e < E; ++e) {
       for (int r = 0; r < 2 * I; ++r)
         for (int g = 0; g < H / 16; ++g) {
-          const double sc = fp8_e4m3_host_to_f64(
+          const double sc = host_fp8::e4m3_to_f64(
               h_s13[(static_cast<size_t>(e) * 2 * I + r) * (H / 16) + g]);
           for (int i = 0; i < 8; ++i) {
             const uint8_t byte =
@@ -1855,7 +1835,7 @@ bool test_moe_fused(OnecatSession sess, OnecatStream stream) {
         }
       for (int r = 0; r < H; ++r)
         for (int g = 0; g < I / 16; ++g) {
-          const double sc = fp8_e4m3_host_to_f64(
+          const double sc = host_fp8::e4m3_to_f64(
               h_s2[(static_cast<size_t>(e) * H + r) * (I / 16) + g]);
           for (int i = 0; i < 8; ++i) {
             const uint8_t byte =
@@ -1970,7 +1950,7 @@ bool test_moe_fused(OnecatSession sess, OnecatStream stream) {
     for (int e = 0; e < E; ++e) {
       for (int r = 0; r < 2 * I; ++r)
         for (int g = 0; g < H / 32; ++g) {
-          const double sc = e8m0_host_to_f64(
+          const double sc = host_fp8::e8m0_to_f64(
               h_s13[(static_cast<size_t>(e) * 2 * I + r) * (H / 32) + g]);
           for (int i = 0; i < 16; ++i) {
             const uint8_t byte =
@@ -1984,7 +1964,7 @@ bool test_moe_fused(OnecatSession sess, OnecatStream stream) {
         }
       for (int r = 0; r < H; ++r)
         for (int g = 0; g < I / 32; ++g) {
-          const double sc = e8m0_host_to_f64(
+          const double sc = host_fp8::e8m0_to_f64(
               h_s2[(static_cast<size_t>(e) * H + r) * (I / 32) + g]);
           for (int i = 0; i < 16; ++i) {
             const uint8_t byte =
@@ -2506,6 +2486,25 @@ bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
   return true;
 }
 
+// The Turing generic-K kernel covers 8 token rows per launch: other M must be rejected before any
+// launch (so this runs on every card, no kernel image is needed).
+bool test_int8_qpn8_gen_k_sm75_rejects_other_m() {
+  const onecat::sm70::fp8_detail::SplitOutPod pod{};
+  for (const int32_t m : {-1, 0, 9, 16, 64}) {
+    const OnecatStatus st =
+        onecat::sm75::launch_int8_qpn8_gen_k(nullptr, nullptr, nullptr, nullptr, pod, 1024, m, 4096,
+                                             1.0f, false, nullptr);
+    if (st != ONECAT_ERR_INVALID_ARG) {
+      std::fprintf(stderr, "[FAIL] int8_qpn8_gen_k_sm75 m=%d: status %d, expected INVALID_ARG\n",
+                   static_cast<int>(m), static_cast<int>(st));
+      ++g_failures;
+      return false;
+    }
+  }
+  std::printf("[PASS] int8_qpn8_gen_k_sm75 rejects m outside 1..8\n");
+  return true;
+}
+
 // ============================================================================
 // Test 10: NVFP4 Skinny & Grouped MoE (Prepack, W13, W2, Decode + BM64 Prefill)
 // ============================================================================
@@ -2540,7 +2539,7 @@ bool test_nvfp4_skinny_and_grouped_moe(OnecatSession sess,
       for (int r = 0; r < 2 * I; ++r) {
         for (int g = 0; g < H / 16; ++g) {
           const double sc =
-              fp8_e4m3_host_to_f64(
+              host_fp8::e4m3_to_f64(
                   h_s13[(static_cast<size_t>(e) * 2 * I + r) * (H / 16) + g]) *
               h_gs13[e];
           for (int i = 0; i < 8; ++i) {
@@ -2557,7 +2556,7 @@ bool test_nvfp4_skinny_and_grouped_moe(OnecatSession sess,
       for (int r = 0; r < H; ++r) {
         for (int g = 0; g < I / 16; ++g) {
           const double sc =
-              fp8_e4m3_host_to_f64(
+              host_fp8::e4m3_to_f64(
                   h_s2[(static_cast<size_t>(e) * H + r) * (I / 16) + g]) *
               h_gs2[e];
           for (int i = 0; i < 8; ++i) {
@@ -3554,12 +3553,12 @@ bool test_qwen4_and_flashnext_singlepass_moe_m512(OnecatSession sess,
               double g = 0.0, u = 0.0;
               for (int g16 = 0; g16 < H / 16; ++g16) {
                 const double scg =
-                    fp8_e4m3_host_to_f64(
+                    host_fp8::e4m3_to_f64(
                         h_s13[(static_cast<size_t>(e) * (2 * I) + j) * (H / 16) +
                               g16]) *
                     h_gs13[e];
                 const double scu =
-                    fp8_e4m3_host_to_f64(
+                    host_fp8::e4m3_to_f64(
                         h_s13[(static_cast<size_t>(e) * (2 * I) + I + j) *
                                   (H / 16) +
                               g16]) *
@@ -3591,7 +3590,7 @@ bool test_qwen4_and_flashnext_singlepass_moe_m512(OnecatSession sess,
               double y = 0.0;
               for (int g16 = 0; g16 < I / 16; ++g16) {
                 const double sc =
-                    fp8_e4m3_host_to_f64(
+                    host_fp8::e4m3_to_f64(
                         h_s2[(static_cast<size_t>(e) * H + o) * (I / 16) +
                              g16]) *
                     h_gs2[e];
@@ -3791,11 +3790,11 @@ bool test_qwen4_and_flashnext_singlepass_moe_m512(OnecatSession sess,
                 for (int p = p0; p < p1; ++p) {
                   const double x =
                       h_to_f64(h_in[static_cast<size_t>(t) * H + p]);
-                  sg_k += x * fp8_e4m3_host_to_f64(
+                  sg_k += x * host_fp8::e4m3_to_f64(
                                   h_w13[(static_cast<size_t>(e) * (2 * I) + j) *
                                             H +
                                         p]);
-                  su_k += x * fp8_e4m3_host_to_f64(
+                  su_k += x * host_fp8::e4m3_to_f64(
                                   h_w13[(static_cast<size_t>(e) * (2 * I) + I +
                                          j) *
                                             H +
@@ -3816,7 +3815,7 @@ bool test_qwen4_and_flashnext_singlepass_moe_m512(OnecatSession sess,
                 const int j0 = kb * 128, j1 = std::min(I, j0 + 128);
                 for (int j = j0; j < j1; ++j)
                   yk += inter[j] *
-                        fp8_e4m3_host_to_f64(
+                        host_fp8::e4m3_to_f64(
                             h_w2[(static_cast<size_t>(e) * H + o) * I + j]);
                 y += yk * sc;
               }
@@ -3875,7 +3874,7 @@ bool test_dense_linear_ex_unified(OnecatSession sess, OnecatStream stream) {
       for (int c = 0; c < kK; ++c) {
         const float sc = h_sc[(r / 128) * num_bk + (c / 128)];
         h_wf[static_cast<size_t>(r) * kK + c] =
-            fp8_e4m3_host_to_f64(h_raw[static_cast<size_t>(r) * kK + c]) * sc;
+            host_fp8::e4m3_to_f64(h_raw[static_cast<size_t>(r) * kK + c]) * sc;
       }
     }
 
@@ -4373,7 +4372,7 @@ bool test_moe_geglu_and_lora_bgmv(OnecatSession sess, OnecatStream stream) {
             const size_t wi = (static_cast<size_t>(e) * (2 * I) + n) * H + k;
             const size_t si =
                 (static_cast<size_t>(e) * n13_blks + (n / bn)) * k13_blks + (k / bk);
-            w13_ref[wi] = fp8_e4m3_host_to_f64(h_w13[wi]) * h_s13[si];
+            w13_ref[wi] = host_fp8::e4m3_to_f64(h_w13[wi]) * h_s13[si];
           }
         }
         for (int n = 0; n < H; ++n) {
@@ -4381,7 +4380,7 @@ bool test_moe_geglu_and_lora_bgmv(OnecatSession sess, OnecatStream stream) {
             const size_t wi = (static_cast<size_t>(e) * H + n) * I + k;
             const size_t si =
                 (static_cast<size_t>(e) * n2_blks + (n / bn)) * k2_blks + (k / bk);
-            w2_ref[wi] = fp8_e4m3_host_to_f64(h_w2[wi]) * h_s2[si];
+            w2_ref[wi] = host_fp8::e4m3_to_f64(h_w2[wi]) * h_s2[si];
           }
         }
       }
@@ -4521,7 +4520,7 @@ bool test_moe_geglu_and_lora_bgmv(OnecatSession sess, OnecatStream stream) {
           const uint8_t sb =
               h_s13[(static_cast<size_t>(e) * (2 * I) + n) * (H / 16) + (k / 16)];
           w13_ref[(static_cast<size_t>(e) * (2 * I) + n) * H + k] =
-              kE2M1Host[nib] * fp8_e4m3_host_to_f64(sb) * h_gs13[e];
+              kE2M1Host[nib] * host_fp8::e4m3_to_f64(sb) * h_gs13[e];
         }
       }
       for (int n = 0; n < H; ++n) {
@@ -4532,7 +4531,7 @@ bool test_moe_geglu_and_lora_bgmv(OnecatSession sess, OnecatStream stream) {
           const uint8_t sb =
               h_s2[(static_cast<size_t>(e) * H + n) * (I / 16) + (k / 16)];
           w2_ref[(static_cast<size_t>(e) * H + n) * I + k] =
-              kE2M1Host[nib] * fp8_e4m3_host_to_f64(sb) * h_gs2[e];
+              kE2M1Host[nib] * host_fp8::e4m3_to_f64(sb) * h_gs2[e];
         }
       }
     }
@@ -6336,6 +6335,7 @@ int main() {
   test_moe_fused(sess, stream);
   test_bf16_linear_and_dense_moe(sess, stream);
   test_int8_qpn8_wmma(sess, stream);
+  test_int8_qpn8_gen_k_sm75_rejects_other_m();
   test_nvfp4_skinny_and_grouped_moe(sess, stream);
   test_dflash_fused_and_hc_prefill_peer(sess, stream, dev_count);
   test_qwen4_and_flashnext_singlepass_moe_m512(sess, stream);

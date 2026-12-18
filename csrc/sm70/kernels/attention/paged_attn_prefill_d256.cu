@@ -596,11 +596,10 @@ struct AttnLtPlan {
 
 struct AttnLtDevState {
   std::mutex mu;
-  int32_t sm_count = 0;
   std::unordered_map<AttnLtKey, AttnLtPlan, AttnLtKeyHash> plans;
 };
 
-static AttnLtDevState g_attn_lt_devs[16];
+static AttnLtDevState g_attn_lt_devs[onecat::sm70::kMaxCapsDevices];
 
 static bool decode_lt_tile(int tile_id, int32_t& tm, int32_t& tn, float& perf) {
   switch (tile_id) {
@@ -653,7 +652,7 @@ static void select_attn_lt_algo(cublasLtHandle_t lt, size_t ws_bytes,
   cublasLtMatmulPreferenceDestroy(pref);
   if (hst != CUBLAS_STATUS_SUCCESS || n_found <= 0) return;
 
-  const int64_t sms = (sm_count > 0) ? static_cast<int64_t>(sm_count) : 80LL;
+  const int64_t sms = sm_count;
   struct Cand { cublasLtMatmulAlgo_t algo; size_t req_ws; float score; };
   Cand cands[32];
   int n_cands = 0;
@@ -789,20 +788,19 @@ static OnecatStatus attn_cublaslt_gemm_f16_f32acc(
   const size_t ws_bytes =
       (ws != nullptr) ? std::min<size_t>(raw_ws_bytes, 16ULL * 1024ULL * 1024ULL) : 0u;
 
-  auto& st = g_attn_lt_devs[dev & 15];
+  const onecat::sm70::DeviceCaps& caps = onecat::sm70::device_caps(dev);
+  if (!caps.valid) {
+    onecat::detail::set_last_error("paged_attention: capabilities of device %d unavailable", dev);
+    return ONECAT_ERR_CUDA;
+  }
+  const int32_t sm_count = caps.sm_count;
+  auto& st = g_attn_lt_devs[dev];
   AttnLtPlan plan{};
   bool found = false, transient = false;
-  int32_t sm_count = 80;
   const AttnLtKey key{static_cast<int32_t>(op_a), static_cast<int32_t>(op_b),
                       m_lt, n_lt, k_lt, lda, ldb, ldc};
   {
     std::lock_guard<std::mutex> lk(st.mu);
-    if (st.sm_count <= 0) {
-      int attr = 0;
-      st.sm_count = (cudaDeviceGetAttribute(&attr, cudaDevAttrMultiProcessorCount, dev) ==
-                         cudaSuccess && attr > 0) ? attr : 80;
-    }
-    sm_count = st.sm_count;
     auto it = st.plans.find(key);
     if (it != st.plans.end()) { plan = it->second; found = true; }
   }

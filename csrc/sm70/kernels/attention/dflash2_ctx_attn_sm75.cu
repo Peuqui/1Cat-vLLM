@@ -23,7 +23,9 @@ namespace {
 using namespace onecat::dflash2_detail;
 using onecat::sm75::ldmatrix_x4;
 using onecat::sm75::ldmatrix_x4_trans;
+using onecat::sm75::max_over_g;
 using onecat::sm75::mma_m16n8k8_f16_f32;
+using onecat::sm75::sum_over_g;
 
 constexpr int32_t kD = kDfGqaDim;
 constexpr int32_t kKT = kDfGqaTileK;
@@ -47,18 +49,6 @@ __device__ __forceinline__ void init_state(HeadState& st) {
   for (int32_t db = 0; db < kDBlocks; ++db) {
     st.o[db][0] = st.o[db][1] = st.o[db][2] = st.o[db][3] = 0.0f;
   }
-}
-
-__device__ __forceinline__ float max_over_g(float v) {
-  v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 4));
-  v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 8));
-  return fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 16));
-}
-
-__device__ __forceinline__ float sum_over_g(float v) {
-  v += __shfl_xor_sync(0xffffffffu, v, 4);
-  v += __shfl_xor_sync(0xffffffffu, v, 8);
-  return v + __shfl_xor_sync(0xffffffffu, v, 16);
 }
 
 // Bit i set: score element i of this lane is a valid (key, query) pair.

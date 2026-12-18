@@ -37,7 +37,7 @@ cargo clippy --manifest-path crates/Cargo.toml --workspace --locked --all-target
 cargo test --manifest-path crates/Cargo.toml --workspace --locked
 cargo build --manifest-path crates/Cargo.toml --release --locked
 
-# 3. Run SM70 PTX/SASS zero-spill audit (lmem == 0B) & 20/20 hygiene gate
+# 3. Run SM70 PTX/SASS zero-spill audit (lmem == 0B), 20/20 source hygiene & the build gates (ELF, sm_75 objects)
 export LD_LIBRARY_PATH="$PWD/build/cpp:${LD_LIBRARY_PATH:-}"
 crates/target/release/onecat audit-ptx build/cpp/lib1cat_sm70.so --strict
 bash tools/v2/check_v2_hygiene.sh --all --strict-fmt . build/cpp
@@ -49,6 +49,7 @@ bash tools/v2/check_v2_hygiene.sh --check-elf crates/target/release
 Every pull request must pass `.github/workflows/v2-ci.yml`:
 
 - **20/20 Source & Leak Hygiene**: `bash tools/v2/check_v2_hygiene.sh --check-source .` (pure C ABI headers, zero Torch/Python, zero hot-path `getenv()`, strict 8-family kernel taxonomy, `EngineConfig <= 25` fields, `extern "C"` confined to `onecat-sys`, zero `unsafe` in `models/engine/serve/vision`, file LOC caps, 1:1 C ABI ↔ Rust FFI symbol parity, zero production `.unwrap()/.expect()`, zero internal cluster/NAS leaks, zero `ModelFamily::` branches in `onecat-engine`, and strict `onecat-ops -> onecat-sys` crate DAG).
+- **Turing kernels without Volta HMMA**: with `--all` (source gates plus the build directory), `check_v2_hygiene.sh` fails when an sm_75 kernel object (`*_sm75.cu`) contains an `HMMA.884` (Volta m8n8k4) instruction, e.g. pulled in through a shared header.
 - **Zero Tracked Python**: `git ls-files '*.py'` must be empty.
 - **Shellcheck**: `shellcheck -s bash --severity=error tools/v2/*.sh`.
 - **Rust Quality**: `cargo fmt --all -- --check` and `cargo clippy --workspace --locked --all-targets -- -D warnings`.

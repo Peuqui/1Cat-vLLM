@@ -3,11 +3,10 @@
 // 100% Pure AOT SM70 CUDA — ZERO Triton JIT, ZERO getenv, LOCAL == 0.
 
 #include "gdn_common.cuh"
-#include "../common/device_caps.hpp"
+#include "../common/func_attr_once.hpp"
 #include "chunk_wy_common.cuh"
+#include "chunk_wy_volta.cuh"
 
-#include <atomic>
-#include <mutex>
 
 namespace {
 
@@ -1119,31 +1118,35 @@ OnecatStatus try_launch_gdn_chunk_prefill_impl(const OnecatGdnStepDesc* desc,
 
   constexpr size_t kRecSmem1 = sizeof(GdnRecurrentSmem<1>);
   constexpr size_t kRecSmem2 = sizeof(GdnRecurrentSmem<2>);
-  static std::mutex rec_smem_mu;
-  static std::atomic<uint32_t> rec_smem_mask{0u};
   int cur_dev = target_dev;
-  if (cur_dev < 0) cudaGetDevice(&cur_dev);
+  if (cur_dev < 0) {
+    const cudaError_t dev_err = cudaGetDevice(&cur_dev);
+    if (dev_err != cudaSuccess) {
+      return onecat::detail::check_cuda(dev_err, "onecat_gdn_forward(chunk_recurrent)");
+    }
+  }
   // Der Zwei-Scheiben-Plan (Modus 4) braucht mehr als 64 KB Shared Memory, das
   // Turing nicht bietet; dort übernimmt Modus 2 (bv=32, 4 CTAs je Kopf).
   const bool dual_slice_fits =
       onecat::sm70::device_caps(cur_dev).max_smem_optin >= kRecSmem2;
-  const uint32_t dev_bit = 1u << (cur_dev & 31);
-  if ((rec_smem_mask.load(std::memory_order_acquire) & dev_bit) == 0u) {
-    std::lock_guard<std::mutex> lock(rec_smem_mu);
-    if ((rec_smem_mask.load(std::memory_order_relaxed) & dev_bit) == 0u) {
-      auto set_smem = [](const void* fn, size_t bytes) {
-        cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             static_cast<int>(bytes));
-      };
-      set_smem(reinterpret_cast<const void*>(gdn_chunk_recurrent_sm70_kernel<StateVK, 0>), kRecSmem1);
-      set_smem(reinterpret_cast<const void*>(gdn_chunk_recurrent_sm70_kernel<StateVK, 1>), kRecSmem1);
-      set_smem(reinterpret_cast<const void*>(gdn_chunk_recurrent_sm70_kernel<StateVK, 2>), kRecSmem1);
-      set_smem(reinterpret_cast<const void*>(gdn_chunk_recurrent_sm70_kernel<StateVK, 3>), kRecSmem1);
-      if (dual_slice_fits) {
-        set_smem(reinterpret_cast<const void*>(gdn_chunk_recurrent_sm70_kernel<StateVK, 4>), kRecSmem2);
-      }
-      rec_smem_mask.fetch_or(dev_bit, std::memory_order_release);
+  static onecat::sm70::FuncAttrOnce rec_attrs[5];
+  const auto set_smem = [&](int mode, const void* fn, size_t bytes) {
+    return rec_attrs[mode].ensure(fn, cur_dev, bytes, 100, "onecat_gdn_forward(chunk_recurrent)");
+  };
+  for (const OnecatStatus st :
+       {set_smem(0, reinterpret_cast<const void*>(gdn_chunk_recurrent_sm70_kernel<StateVK, 0>), kRecSmem1),
+        set_smem(1, reinterpret_cast<const void*>(gdn_chunk_recurrent_sm70_kernel<StateVK, 1>), kRecSmem1),
+        set_smem(2, reinterpret_cast<const void*>(gdn_chunk_recurrent_sm70_kernel<StateVK, 2>), kRecSmem1),
+        set_smem(3, reinterpret_cast<const void*>(gdn_chunk_recurrent_sm70_kernel<StateVK, 3>), kRecSmem1)}) {
+    if (st != ONECAT_OK) {
+      return st;
+    }
+  }
+  if (dual_slice_fits) {
+    const OnecatStatus st =
+        set_smem(4, reinterpret_cast<const void*>(gdn_chunk_recurrent_sm70_kernel<StateVK, 4>), kRecSmem2);
+    if (st != ONECAT_OK) {
+      return st;
     }
   }
 

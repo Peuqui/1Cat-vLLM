@@ -24,16 +24,14 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python headers. Zero env lookups. lmem == 0.
 #pragma once
 
-#include "../common/device_caps.hpp"
+#include "../common/func_attr_once.hpp"
 #include "../common/sm70_common.cuh"
 #include "chunk_wy_common.cuh"
 
 #include <cuda_fp16.h>
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <mutex>
 
 namespace onecat::kda_chunk {
 
@@ -87,39 +85,6 @@ inline dim3 recurrent_grid(const RecurrentArgs& args) {
   return dim3(static_cast<unsigned int>(args.num_heads * kRecCtasPerHead),
               static_cast<unsigned int>(args.num_seqs));
 }
-
-// Opts a recurrence kernel into its dynamic shared memory once per device. The limit is that of the
-// device the stream runs on: Turing offers 64 KiB per block, Volta 96 KiB. One instance per kernel.
-class DynamicSmemOptIn {
- public:
-  OnecatStatus ensure(const void* kernel, size_t bytes, int device) {
-    // Devices past 31 have no bit and set the attribute on every call.
-    const uint32_t bit = (device >= 0 && device < 32) ? (1u << device) : 0u;
-    if (bit != 0u && (done_mask_.load(std::memory_order_acquire) & bit) != 0u) {
-      return ONECAT_OK;
-    }
-    if (onecat::sm70::device_caps(device).max_smem_optin < bytes) {
-      onecat::detail::set_last_error(
-          "onecat_kda_chunk_prefill_forward: the device offers less dynamic shared memory per block than the recurrence needs");
-      return ONECAT_ERR_UNSUPPORTED;
-    }
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (bit == 0u || (done_mask_.load(std::memory_order_relaxed) & bit) == 0u) {
-      OnecatStatus st = onecat::detail::check_cuda(
-          cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)),
-          "onecat_kda_chunk_prefill_forward");
-      if (st != ONECAT_OK) {
-        return st;
-      }
-      done_mask_.fetch_or(bit, std::memory_order_release);
-    }
-    return ONECAT_OK;
-  }
-
- private:
-  std::mutex mutex_;
-  std::atomic<uint32_t> done_mask_{0u};
-};
 
 // Register prefetch of the next chunk (explicit members, no dynamic indexing: lmem == 0). Rows past the
 // chunk are zero, never the NaN pattern of an unwritten workspace.

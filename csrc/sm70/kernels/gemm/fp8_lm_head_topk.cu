@@ -12,8 +12,6 @@
 #include "runtime/internal.hpp"
 
 #include <algorithm>
-#include <array>
-#include <mutex>
 
 namespace {
 
@@ -161,20 +159,6 @@ __global__ __launch_bounds__(kThreads) void lm_head_fp8_topk_merge_kernel(
   }
 }
 
-// Resident CTAs of the Volta stage per SM, queried once per device.
-int volta_ctas_per_sm(int device) {
-  static std::mutex mu;
-  static std::array<int, onecat::sm70::kMaxCapsDevices> table{};
-  std::lock_guard<std::mutex> lock(mu);
-  int& per_sm = table[static_cast<size_t>(device)];
-  if (per_sm == 0 && cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                         &per_sm, lm_head_fp8_topk_stage1_sm70_kernel, kThreads, 0) !=
-                         cudaSuccess) {
-    per_sm = 0;
-  }
-  return per_sm;
-}
-
 bool desc_valid(const OnecatLmHeadFp8TopkDesc& d) {
   return d.input != nullptr && d.weight_codes != nullptr && d.weight_scales != nullptr &&
          d.out_vals != nullptr && d.out_ids != nullptr && d.workspace != nullptr &&
@@ -214,7 +198,7 @@ extern "C" OnecatStatus onecat_lm_head_fp8_topk(const OnecatLmHeadFp8TopkDesc* d
   const bool turing =
       onecat::sm70::kernel_arch(caps) == onecat::sm70::KernelArch::kSm75;
   const int per_sm = turing ? onecat::sm75::lm_head_fp8_topk_ctas_per_sm(device)
-                            : volta_ctas_per_sm(device);
+                            : onecat::lm_topk::stage1_ctas_per_sm<lm_head_fp8_topk_stage1_sm70_kernel>(device);
   if (per_sm <= 0) {
     onecat::detail::set_last_error("onecat_lm_head_fp8_topk: device query failed");
     return ONECAT_ERR_CUDA;

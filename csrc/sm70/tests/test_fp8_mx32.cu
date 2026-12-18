@@ -22,6 +22,7 @@
 #include "onecat/ops.h"
 #include "onecat/runtime.h"
 #include "onecat/types.h"
+#include "host_fp8.hpp"
 
 #include <cuda_fp16.h>
 
@@ -139,24 +140,8 @@ struct Rng {
   }
 };
 
-// Exact E8M0 -> FP32 as the packer wrote it before the byte format:
-// 2^(e - 127), the subnormal 2^-127 for e == 0, NaN for e == 255.
-float e8m0_to_f32_host(uint8_t e) {
-  const uint32_t bits =
-      (e == 255) ? 0x7FC00000u
-                 : (e == 0 ? (1u << 22) : (static_cast<uint32_t>(e) << 23));
-  float out;
-  std::memcpy(&out, &bits, sizeof(out));
-  return out;
-}
-
-double e4m3_to_f64(uint8_t b) {
-  const double sign = (b & 0x80) ? -1.0 : 1.0;
-  const int exp = (b >> 3) & 0xF;
-  const int man = b & 7;
-  return sign * (exp == 0 ? man / 8.0 * std::ldexp(1.0, -6)
-                          : (1.0 + man / 8.0) * std::ldexp(1.0, exp - 7));
-}
+using host_fp8::e4m3_to_f64;
+using host_fp8::e8m0_to_f32;
 
 // E4M3FN codes without the NaN encodings 0x7F / 0xFF.
 void fill_codes(std::vector<uint8_t>& codes, uint64_t seed) {
@@ -205,7 +190,7 @@ Weight make_weight(const Ctx& c, int n, int k, uint64_t seed,
   fill_scales(w.e8m0, seed + 1);
   w.fp32.resize(w.e8m0.size());
   for (size_t i = 0; i < w.e8m0.size(); ++i)
-    w.fp32[i] = e8m0_to_f32_host(w.e8m0[i]);
+    w.fp32[i] = e8m0_to_f32(w.e8m0[i]);
   // `code_pad` shifts the codes inside the allocation to misalign the pointer
   // on purpose.
   std::vector<uint8_t> padded(code_pad + w.codes.size() + 16, 0);
@@ -349,7 +334,7 @@ void test_all_exponents(const Ctx& c) {
   }
   w.fp32.resize(w.e8m0.size());
   for (size_t i = 0; i < w.e8m0.size(); ++i)
-    w.fp32[i] = e8m0_to_f32_host(w.e8m0[i]);
+    w.fp32[i] = e8m0_to_f32(w.e8m0[i]);
   w.d_codes = make_dev(c, w.codes);
   w.d_e8m0 = make_dev(c, w.e8m0);
   w.d_fp32 = make_dev(c, w.fp32);

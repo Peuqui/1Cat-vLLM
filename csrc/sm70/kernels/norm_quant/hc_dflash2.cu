@@ -312,88 +312,6 @@ __global__ __launch_bounds__(256, 4) void qwen4_dflash2_rmsnorm_f32_res_kernel(
   }
 }
 
-// Compact dedicated vec8 BF16-RNE SwiGLU + IEEE-754 pow2 row-scale fast path
-// (fits inside Volta 12 KB L1I: ~5.6 KB SASS vs 33 KB monolithic fallback).
-__global__
-__launch_bounds__(256, 4) void qwen4_dflash2_silu_mul_vec8_sm70_kernel(
-    const __half* __restrict__ gate_up, __half* __restrict__ out,
-    float* __restrict__ out_row_scales, int32_t num_tokens, int32_t n_cols,
-    float gate_up_scale, float min_row_scale) {
-  const int32_t row = static_cast<int32_t>(blockIdx.x);
-  if (row >= num_tokens) return;
-  const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  const int32_t lane = tid & 31, warp = tid >> 5;
-  __shared__ float s_warp[8];
-  __shared__ float s_inv_scale;
-
-  const int32_t c8 = tid * 8;
-  float y0 = 0.0f, y1 = 0.0f, y2 = 0.0f, y3 = 0.0f;
-  float y4 = 0.0f, y5 = 0.0f, y6 = 0.0f, y7 = 0.0f;
-  float local_max = 0.0f;
-  const __half* g_row = gate_up + static_cast<int64_t>(row) * (2 * n_cols);
-  if (c8 < n_cols) {
-    const uint4 g_u4 = __ldg(reinterpret_cast<const uint4*>(g_row + c8));
-    const uint4 u_u4 =
-        __ldg(reinterpret_cast<const uint4*>(g_row + n_cols + c8));
-#pragma unroll 1
-    for (int p = 0; p < 4; ++p) {
-      const uint32_t gwp =
-          (p == 0) ? g_u4.x : ((p == 1) ? g_u4.y : ((p == 2) ? g_u4.z : g_u4.w));
-      const uint32_t uwp =
-          (p == 0) ? u_u4.x : ((p == 1) ? u_u4.y : ((p == 2) ? u_u4.z : u_u4.w));
-      const float2 gf = __half22float2(*reinterpret_cast<const half2*>(&gwp));
-      const float2 uf = __half22float2(*reinterpret_cast<const half2*>(&uwp));
-      const float gs0 = round_f32_to_bf16_rne(gf.x * gate_up_scale);
-      const float us0 = round_f32_to_bf16_rne(uf.x * gate_up_scale);
-      const float a0 =
-          round_f32_to_bf16_rne(round_f32_to_bf16_rne(silu_f32(gs0)) * us0);
-      const float gs1 = round_f32_to_bf16_rne(gf.y * gate_up_scale);
-      const float us1 = round_f32_to_bf16_rne(uf.y * gate_up_scale);
-      const float a1 =
-          round_f32_to_bf16_rne(round_f32_to_bf16_rne(silu_f32(gs1)) * us1);
-      if (p == 0) {
-        y0 = a0; y1 = a1;
-      } else if (p == 1) {
-        y2 = a0; y3 = a1;
-      } else if (p == 2) {
-        y4 = a0; y5 = a1;
-      } else {
-        y6 = a0; y7 = a1;
-      }
-      local_max = fmaxf(local_max, fmaxf(fabsf(a0), fabsf(a1)));
-    }
-  }
-#pragma unroll 1
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    local_max =
-        fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, offset));
-  }
-  if (lane == 0) s_warp[warp] = local_max;
-  __syncthreads();
-  if (warp == 0) {
-    float mx = (lane < 8) ? s_warp[lane] : 0.0f;
-#pragma unroll 1
-    for (int offset = 4; offset > 0; offset >>= 1) {
-      mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, offset));
-    }
-    if (lane == 0) {
-      const float ratio = fmaxf(mx * (1.0f / 32752.0f), min_row_scale);
-      const uint32_t pow2_bits =
-          (__float_as_uint(ratio) + 0x007fffffu) & 0xff800000u;
-      out_row_scales[row] = __uint_as_float(pow2_bits);
-      s_inv_scale = __uint_as_float(0x7f000000u - pow2_bits);
-    }
-  }
-  __syncthreads();
-  if (c8 < n_cols) {
-    const float inv_scale = s_inv_scale;
-    *reinterpret_cast<uint4*>(out + static_cast<int64_t>(row) * n_cols + c8) =
-        pack_f32x8_to_u4(y0 * inv_scale, y1 * inv_scale, y2 * inv_scale,
-                         y3 * inv_scale, y4 * inv_scale, y5 * inv_scale,
-                         y6 * inv_scale, y7 * inv_scale);
-  }
-}
-
 // General BF16-RNE SwiGLU with per-row power-of-2 transport scale (unaligned buffers and
 // n_cols > 2048). Every variant computes the same y per element and reduces the row maximum with
 // the order independent fmaxf, so all of them produce the same bits; `dflash2_silu_dispatch.hpp`
@@ -458,24 +376,74 @@ __device__ __forceinline__ float silu_block_max(float local_max, float* s_warp) 
 __device__ __forceinline__ float silu_row_inv_scale(float local_max, float min_row_scale,
                                                     float* s_warp, float* s_inv_scale,
                                                     float* out_row_scale) {
-  const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  local_max = onecat::sm70::warp_reduce_max(local_max);
-  if ((tid & 31) == 0) s_warp[tid >> 5] = local_max;
-  __syncthreads();
-  if (tid < 32) {
-    float mx = (tid < kSiluWarps) ? s_warp[tid] : 0.0f;
-#pragma unroll
-    for (int offset = kSiluWarps / 2; offset > 0; offset >>= 1) {
-      mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, offset));
-    }
-    if (tid == 0) {
-      const float scale = silu_row_scale(mx, min_row_scale);
-      *out_row_scale = scale;
-      *s_inv_scale = 1.0f / scale;
-    }
+  const float row_max = silu_block_max(local_max, s_warp);
+  if (threadIdx.x == 0) {
+    const float scale = silu_row_scale(row_max, min_row_scale);
+    *out_row_scale = scale;
+    *s_inv_scale = 1.0f / scale;
   }
   __syncthreads();
   return *s_inv_scale;
+}
+
+// Compact dedicated vec8 BF16-RNE SwiGLU (fits inside Volta 12 KB L1I: ~5.6 KB SASS vs 33 KB
+// monolithic fallback). The row scale is the one of every other variant (`silu_row_inv_scale`).
+__global__
+__launch_bounds__(kSiluThreads, 4) void qwen4_dflash2_silu_mul_vec8_sm70_kernel(
+    const __half* __restrict__ gate_up, __half* __restrict__ out,
+    float* __restrict__ out_row_scales, int32_t num_tokens, int32_t n_cols,
+    float gate_up_scale, float min_row_scale) {
+  const int32_t row = static_cast<int32_t>(blockIdx.x);
+  if (row >= num_tokens) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  __shared__ float s_warp[kSiluWarps];
+  __shared__ float s_inv_scale;
+
+  const int32_t c8 = tid * 8;
+  float y0 = 0.0f, y1 = 0.0f, y2 = 0.0f, y3 = 0.0f;
+  float y4 = 0.0f, y5 = 0.0f, y6 = 0.0f, y7 = 0.0f;
+  float local_max = 0.0f;
+  const __half* g_row = gate_up + static_cast<int64_t>(row) * (2 * n_cols);
+  if (c8 < n_cols) {
+    const uint4 g_u4 = __ldg(reinterpret_cast<const uint4*>(g_row + c8));
+    const uint4 u_u4 =
+        __ldg(reinterpret_cast<const uint4*>(g_row + n_cols + c8));
+#pragma unroll 1
+    for (int p = 0; p < 4; ++p) {
+      const uint32_t gwp =
+          (p == 0) ? g_u4.x : ((p == 1) ? g_u4.y : ((p == 2) ? g_u4.z : g_u4.w));
+      const uint32_t uwp =
+          (p == 0) ? u_u4.x : ((p == 1) ? u_u4.y : ((p == 2) ? u_u4.z : u_u4.w));
+      const float2 gf = __half22float2(*reinterpret_cast<const half2*>(&gwp));
+      const float2 uf = __half22float2(*reinterpret_cast<const half2*>(&uwp));
+      const float gs0 = round_f32_to_bf16_rne(gf.x * gate_up_scale);
+      const float us0 = round_f32_to_bf16_rne(uf.x * gate_up_scale);
+      const float a0 =
+          round_f32_to_bf16_rne(round_f32_to_bf16_rne(silu_f32(gs0)) * us0);
+      const float gs1 = round_f32_to_bf16_rne(gf.y * gate_up_scale);
+      const float us1 = round_f32_to_bf16_rne(uf.y * gate_up_scale);
+      const float a1 =
+          round_f32_to_bf16_rne(round_f32_to_bf16_rne(silu_f32(gs1)) * us1);
+      if (p == 0) {
+        y0 = a0; y1 = a1;
+      } else if (p == 1) {
+        y2 = a0; y3 = a1;
+      } else if (p == 2) {
+        y4 = a0; y5 = a1;
+      } else {
+        y6 = a0; y7 = a1;
+      }
+      local_max = fmaxf(local_max, fmaxf(fabsf(a0), fabsf(a1)));
+    }
+  }
+  const float inv_scale = silu_row_inv_scale(local_max, min_row_scale, s_warp, &s_inv_scale,
+                                             out_row_scales + row);
+  if (c8 < n_cols) {
+    *reinterpret_cast<uint4*>(out + static_cast<int64_t>(row) * n_cols + c8) =
+        pack_f32x8_to_u4(y0 * inv_scale, y1 * inv_scale, y2 * inv_scale,
+                         y3 * inv_scale, y4 * inv_scale, y5 * inv_scale,
+                         y6 * inv_scale, y7 * inv_scale);
+  }
 }
 
 enum class SiluRowMode { kRegisters, kReread };

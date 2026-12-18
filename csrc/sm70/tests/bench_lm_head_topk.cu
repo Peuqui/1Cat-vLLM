@@ -18,6 +18,7 @@
 #include "onecat/ops.h"
 #include "onecat/runtime.h"
 #include "onecat/types.h"
+#include "host_fp8.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -107,13 +108,6 @@ std::vector<uint8_t> read_range(const TensorLoc& loc, size_t offset, size_t len)
 }
 
 // ---- number formats ----
-double e4m3(uint8_t b) {
-  const double sign = (b & 0x80) ? -1.0 : 1.0;
-  const int exp = (b >> 3) & 15, man = b & 7;
-  if (exp == 0) return sign * man / 8.0 * std::ldexp(1.0, -6);
-  return sign * (1.0 + man / 8.0) * std::ldexp(1.0, exp - 7);
-}
-
 uint16_t to_half(float v) { return static_cast<__half_raw>(__float2half_rn(v)).x; }
 float from_half(uint16_t h) {
   __half_raw r;
@@ -134,7 +128,7 @@ struct Head {
   std::vector<float> scales;  // [n, k / 32] the same scales as FP32 (reference, (b), (c))
   std::vector<float> norm;
   double deq(int row, int col) const {
-    return e4m3(codes[static_cast<size_t>(row) * k + col]) * scales[row * (k / 32) + col / 32];
+    return host_fp8::e4m3_to_f64(codes[static_cast<size_t>(row) * k + col]) * scales[row * (k / 32) + col / 32];
   }
 };
 
@@ -195,7 +189,7 @@ struct Cand {
 std::vector<std::vector<Cand>> reference(const Head& h, const std::vector<uint16_t>& x, int rows) {
   std::vector<std::vector<Cand>> out(rows);
   std::vector<double> lut(256);
-  for (int b = 0; b < 256; ++b) lut[b] = e4m3(static_cast<uint8_t>(b));
+  for (int b = 0; b < 256; ++b) lut[b] = host_fp8::e4m3_to_f64(static_cast<uint8_t>(b));
   for (int r = 0; r < rows; ++r) {
     std::vector<double> xr(h.k);
     for (int c = 0; c < h.k; ++c) xr[c] = from_half(x[static_cast<size_t>(r) * h.k + c]);
@@ -277,7 +271,7 @@ int main(int argc, char** argv) {
     h.e8m0 = read_range(s, 0, s.end - s.begin);
     h.scales.resize(h.e8m0.size());
     for (size_t i = 0; i < h.e8m0.size(); ++i) {
-      h.scales[i] = std::ldexp(1.0f, static_cast<int>(h.e8m0[i]) - 127);
+      h.scales[i] = host_fp8::e8m0_to_f32(h.e8m0[i]);
     }
     const auto nb = read_range(nm, 0, nm.end - nm.begin);
     h.norm.resize(h.k);

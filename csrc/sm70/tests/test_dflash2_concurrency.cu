@@ -351,12 +351,10 @@ void test_silu_variant_thresholds(OnecatStream stream) {
     run("waves", rows, 12288, true);
     run("waves", rows, 4096, false);
   }
-  // Infinities, NaN and the largest half in a row travel the same way through every variant that
-  // has the one-CTA-per-row reference. Not for the vec8 variant: it derives the scale from the
-  // exponent bits and disagrees with the reference for rows with infinities (unchanged).
+  // Infinities, NaN and the largest half in a row travel the same way through every variant,
+  // vec8 included (it takes the row scale from the same function as the others).
   for (const int n_cols : {2000, 12288, 40000}) {
     for (const bool aligned : {true, false}) {
-      if (aligned && n_cols <= onecat::sm70::kSiluRegisterCols) continue;
       for (const int rows : {2, 200}) {
         char name[64];
         std::snprintf(name, sizeof(name), "specials %dx%d%s", rows, n_cols,
@@ -636,6 +634,12 @@ void test_attention_contracts(OnecatStream stream) {
   CHECK(run_attention(b, 0, stream) == ONECAT_OK, "valid call again: %s", onecat_last_error());
   ONECAT_OK_OR_EXIT(onecat_stream_sync(stream));
   free_attention(b);
+
+  // A stream without a device (null stream: device -1, like a device past kMaxCapsDevices) has no
+  // capabilities to pick the kernel by; it is rejected, not run as Volta.
+  const OnecatSpecPagedGqaDesc no_work{};
+  CHECK(onecat_spec_paged_gqa_fp16(&no_work, nullptr) == ONECAT_ERR_INVALID_ARG,
+        "a stream without a valid device must be rejected");
 }
 
 }  // namespace

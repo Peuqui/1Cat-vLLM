@@ -954,42 +954,6 @@ static OnecatStatus v41_mla_attn_dispatch_impl(
   return ONECAT_OK;
 }
 
-// Latent MLA (NoPE, K == V, e.g. GLM): the paged latent cache is passed as
-// comp_cache with every position visible to the top-k list. No window, sink or
-// RoPE, so the fields of those parts must stay unset.
-static OnecatStatus v41_mla_latent_dispatch_impl(
-    OnecatSession sess, const OnecatMlaAttnDesc* desc, OnecatStream stream) {
-  if (desc == nullptr) {
-    onecat::detail::set_last_error("onecat_attn_mla_latent_fp16: null desc");
-    return ONECAT_ERR_INVALID_ARG;
-  }
-  if (desc->num_tokens <= 0) {
-    return ONECAT_OK;
-  }
-  const bool unused_parts_set = desc->win_cache_fp16 != nullptr ||
-                                desc->attn_sink_fp32 != nullptr ||
-                                desc->cos_sin_cache != nullptr ||
-                                desc->window_size != 0 || desc->ratio != 1;
-  if (unused_parts_set || !desc->q_fp16 || !desc->comp_cache_fp16 ||
-      !desc->topk_indices || !desc->block_table || !desc->token_to_seq ||
-      !desc->positions || !desc->out_fp16 || desc->num_q_heads <= 0 ||
-      desc->head_dim != 512 || desc->max_blocks_per_seq <= 0 ||
-      desc->block_size <= 0 || desc->topk <= 0) {
-    onecat::detail::set_last_error("onecat_attn_mla_latent_fp16: invalid args");
-    return ONECAT_ERR_INVALID_ARG;
-  }
-  const int target_dev = (sess != nullptr)
-                             ? onecat::detail::unwrap_device(sess)
-                             : onecat::detail::unwrap_stream_device(stream);
-  onecat::detail::ScopedDevice dev_guard(target_dev);
-  if (dev_guard.err != cudaSuccess) {
-    return onecat::detail::check_cuda(dev_guard.err,
-                                      "onecat_attn_mla_latent_fp16");
-  }
-  return v41_mla_attn_8head_launch(desc, 1, 0,
-                                   onecat::detail::unwrap_stream(stream));
-}
-
 }  // namespace
 
 // ============================================================================
@@ -1008,12 +972,6 @@ OnecatStatus onecat_attn_mla_invrope_fp16(OnecatSession sess,
                                           const OnecatMlaAttnDesc* desc,
                                           OnecatStream stream) {
   return v41_mla_attn_dispatch_impl(sess, desc, true, stream);
-}
-
-OnecatStatus onecat_attn_mla_latent_fp16(OnecatSession sess,
-                                         const OnecatMlaAttnDesc* desc,
-                                         OnecatStream stream) {
-  return v41_mla_latent_dispatch_impl(sess, desc, stream);
 }
 
 OnecatStatus onecat_attn_mla_prep_fp16(const OnecatMlaPrepDesc* desc,

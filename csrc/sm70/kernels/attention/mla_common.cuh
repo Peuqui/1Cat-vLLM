@@ -50,9 +50,30 @@ static __device__ __forceinline__ float v41_attn_fp8_round(float value) {
 
 namespace onecat::mla_detail {
 
+// Cache row (physical block * comp_bs + offset in the block) of the compressed (latent) entry
+// `entry` of a top-k list, or -1 when the token must skip it: `entry` outside [0, comp_limit)
+// (-1 and future positions), a logical block past the table width or an unmapped block. The one
+// rule of the scalar and the tensor-core latent kernels; `Row` is the row index width each of them
+// needs (the scalar kernel multiplies the row by the 512-wide latent, the tensor-core one packs it).
+template <typename Row>
+static __device__ __forceinline__ Row mla_comp_row(const int32_t* seq_bt, int32_t entry,
+                                                   int32_t comp_limit, int32_t comp_bs,
+                                                   int32_t max_blocks_per_seq) {
+  if (entry < 0 || entry >= comp_limit) return -1;
+  const int32_t lb = entry / comp_bs;
+  if (lb >= max_blocks_per_seq) return -1;
+  const int32_t pb = __ldg(seq_bt + lb);
+  return (pb >= 0) ? static_cast<Row>(pb) * comp_bs + (entry - lb * comp_bs) : static_cast<Row>(-1);
+}
+
 // Per-64-group INT8 latent/pool rows (`onecat_attn_paged_latent_write_int8`)
-// dequantised to FP16 pairs: one place for the DCP attention, the INT8
-// indexer and the GLM latent attention, so all three read the format alike.
+// dequantised to FP16 pairs, in two variants. This one is exact: FP32 product
+// of code and scale, one rounding step to FP16. The DCP attention
+// (mla_dcp_int8.cu, mla_dcp_int8_p2p.cu) reads the cache with it.
+// `dequant_i8x8_fast` below is the one of the INT8 indexer and the GLM latent
+// attention (scalar and tensor-core kernels): it rounds the scale to FP16
+// first, so a row can differ from this variant in the last FP16 bit, and it
+// falls back to this variant for scales outside [1e-4, 32768].
 static __device__ __forceinline__ uint4 dequant_i8x8_to_h2x4(uint2 raw8,
                                                              float sc) {
   const int32_t w0 = static_cast<int32_t>(raw8.x),
@@ -95,8 +116,9 @@ OnecatStatus launch_v41_mhc_transition_proj80(
 
 // Fast zero-I2F PRMT + FP16 HADD2/HMUL2 dequant of 8 signed int8s -> 4x half2.
 // Exact for all int8 in [-128, 127]: (u8 ^ 0x80) placed into FP16 1024.0 mantissa,
-// minus 1152.0 (0xE480), times FP16 scale. Extreme scales fall back to FP32 path.
-// Shared by the INT8 indexer and the GLM INT8 latent attention.
+// minus 1152.0 (0xE480), times FP16 scale (the scale is rounded to FP16 first).
+// Scales with |scale| outside [1e-4, 32768] take the exact variant above.
+// Used by the INT8 indexer and the GLM INT8 latent attention, not by the DCP attention.
 static __device__ __forceinline__ uint4 dequant_i8x8_fast(uint2 raw8,
                                                          float scale) {
   const float asc = fabsf(scale);

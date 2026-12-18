@@ -2,6 +2,14 @@
 // 1Cat-vLLM 2.3.0 — L2 Capability-Family SM70 C ABI: MLA Window Ring,
 // Per-64-Group INT8 Paged Latent KV, DCP-Sharded HMMA884 Indexer & Candidate
 // Pruning, and DCP-Sharded INT8 MLA Attention + LSE/InvRoPE Combine.
+//
+// Compression ratio (`ratio`, the block_size / comp_bs of the compressed cache) per entry point:
+//   1, 2 or 4   onecat_attn_paged_latent_write_int8, onecat_attn_mla_index_topk_causal(_fp16)
+//   1, 2 or 4   onecat_attn_mla_index_score_int8_dcp, ratio 4 in Mode A (no candidate blocks) only
+//   1 or 2      onecat_attn_mla_index_topk_local, onecat_attn_mla_index_score_partial_fp16,
+//               onecat_attn_mla_dcp_int8, onecat_attn_mla_dcp_int8_p2p (0 also: no compressed keys)
+// A ratio of 4 with dcp_size > 1 therefore works for the Mode A indexer only; every other entry
+// point answers it with ONECAT_ERR_INVALID_ARG.
 #ifndef ONECAT_OPS_ATTENTION_MLA_H
 #define ONECAT_OPS_ATTENTION_MLA_H
 
@@ -222,11 +230,10 @@ OnecatStatus onecat_attn_mla_dcp_combine_invrope(
     const OnecatMlaDcpCombineDesc* desc, OnecatStream stream);
 
 // ---- GLM Latent MLA Attention over the Per-64-Group INT8 Latent Cache ----
-// NoPE latent attention (K == V) with 8 q heads per CTA, the INT8 counterpart of
-// `onecat_attn_mla_latent_fp16`: same math, split-K and workspace, only the key
-// rows come from the cache written by `onecat_attn_paged_latent_write_int8`
-// (ratio 1, dim 512). No window, sink or RoPE; the top-k list may hold -1 and
-// positions beyond the token, which are skipped.
+// NoPE latent attention (K == V) with 8 q heads per CTA. The key rows come from
+// the cache written by `onecat_attn_paged_latent_write_int8` (ratio 1, dim 512).
+// No window, sink or RoPE; the top-k list may hold -1 and positions beyond the
+// token, which are skipped.
 
 typedef struct OnecatMlaLatentInt8Desc {
   const void* q_fp16;              // [num_tokens, num_q_heads, 512] FP16
@@ -237,7 +244,7 @@ typedef struct OnecatMlaLatentInt8Desc {
   const int32_t* positions;        // [num_tokens]
   const int32_t* topk_indices;     // [num_tokens, topk] latent positions, -1 = skip
   void* out_fp16;                  // [num_tokens, num_q_heads, 512] FP16
-  void* workspace;                 // Split-K scratch (same sizing as the FP16 entry)
+  void* workspace;                 // Split-K scratch
   size_t workspace_bytes;
   int32_t num_tokens;
   int32_t num_q_heads;

@@ -5,16 +5,16 @@
 // Runs only when `GLM5_TEST_GPU` names a device. Shapes follow `mla_attn_tests.rs` (GLM-5.3-Flash:
 // latent 512, 64 and 12 heads, top-k width 2051 with -1 and future entries, shuffled physical
 // blocks). The source rows are Gaussian with every fourth 64-group holding one outlier (x20), the
-// case where a per-group format loses most. Three questions are answered per case:
+// case where a per-group format loses most. Two questions are answered per case:
 //   (a) does the kernel match a CPU attention over the rows it should read (kernel error only),
-//   (b) how far is the INT8 result from the exact FP16 attention, next to the FP16 kernel's own error,
-//   (c) is INT8 at least as accurate as the V1 cache format (FP8 e4m3, power-of-two scale per 64).
+//   (b) is INT8 at least as accurate as the V1 cache format (FP8 e4m3, power-of-two scale per 64),
+//       measured against the exact attention over the FP16 source rows.
 
 use anyhow::Result;
-use onecat_ops::mla::{attn_mla_latent_fp16, attn_mla_latent_int8, attn_paged_latent_write_int8};
+use onecat_ops::mla::{attn_mla_latent_int8, attn_paged_latent_write_int8};
 use onecat_ops::{
-    DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatMlaAttnDesc, OnecatMlaLatentInt8Desc,
-    OnecatPagedLatentInt8WriteDesc, Session,
+    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatMlaLatentInt8Desc, OnecatPagedLatentInt8WriteDesc,
+    Session,
 };
 use onecat_weights::f32_to_f16;
 
@@ -74,7 +74,6 @@ fn e4m3_roundtrip(row: &[f32]) -> Vec<f32> {
 }
 
 pub(super) struct Caches {
-    fp16: DeviceBuffer,
     int8: DeviceBuffer,
     scales: DeviceBuffer,
     block_table: DeviceBuffer,
@@ -111,13 +110,10 @@ pub(super) fn build_caches_from_rows(
         physical(s, pos / BLOCK_SIZE) as usize * BLOCK_SIZE + pos % BLOCK_SIZE
     };
 
-    let mut fp16 = vec![0u16; blocks * BLOCK_SIZE * LATENT];
     let (mut src, mut token_to_seq, mut positions) = (Vec::new(), Vec::new(), Vec::new());
     let mut exact = Vec::new();
     for (s, (&len, rows)) in shape.seq_len.iter().zip(source).enumerate() {
         for pos in 0..len {
-            fp16[slot(s, pos) * LATENT..][..LATENT]
-                .copy_from_slice(&rows[pos * LATENT..][..LATENT]);
             token_to_seq.push(s as i32);
             positions.push(pos as i32);
         }
@@ -172,7 +168,6 @@ pub(super) fn build_caches_from_rows(
         .collect();
     let e4m3_rows = exact.iter().map(|rows| e4m3_roundtrip(rows)).collect();
     Ok(Caches {
-        fp16: upload(sess, &fp16)?,
         int8,
         scales,
         block_table,
@@ -182,7 +177,7 @@ pub(super) fn build_caches_from_rows(
     })
 }
 
-/// Inputs of one attention call; both entries read the same query, top-k lists and block table.
+/// Inputs of one attention call: query, top-k lists and block table.
 pub(super) struct Batch {
     heads: usize,
     tokens: Vec<Token>,
@@ -227,30 +222,6 @@ impl Batch {
         self.tokens.len() * self.heads * LATENT
     }
 
-    fn fp16_desc(&self, shape: &Shape, caches: &Caches) -> OnecatMlaAttnDesc {
-        OnecatMlaAttnDesc {
-            q_fp16: DevicePtr::from_buf(&self.q).as_ptr(),
-            comp_cache_fp16: DevicePtr::from_buf(&caches.fp16).as_ptr(),
-            block_table: DevicePtr::from_buf(&caches.block_table).as_ptr().cast(),
-            token_to_seq: DevicePtr::from_buf(&self.token_to_seq).as_ptr().cast(),
-            positions: DevicePtr::from_buf(&self.positions).as_ptr().cast(),
-            topk_indices: DevicePtr::from_buf(&self.topk).as_ptr().cast(),
-            out_fp16: DeviceMutPtr::from_buf(&self.out).as_mut_ptr(),
-            workspace: DeviceMutPtr::from_buf(&self.workspace).as_mut_ptr(),
-            workspace_bytes: self.workspace.len(),
-            num_tokens: self.tokens.len() as i32,
-            num_q_heads: self.heads as i32,
-            head_dim: LATENT as i32,
-            max_blocks_per_seq: shape.max_blocks as i32,
-            block_size: BLOCK_SIZE as i32,
-            ratio: 1,
-            window_size: 0,
-            topk: shape.topk as i32,
-            softmax_scale: SOFTMAX_SCALE,
-            ..OnecatMlaAttnDesc::default()
-        }
-    }
-
     pub(super) fn int8_desc(&self, shape: &Shape, caches: &Caches) -> OnecatMlaLatentInt8Desc {
         OnecatMlaLatentInt8Desc {
             q_fp16: DevicePtr::from_buf(&self.q).as_ptr(),
@@ -285,8 +256,6 @@ fn check_case(
     batch: &Batch,
     label: &str,
 ) -> Result<()> {
-    attn_mla_latent_fp16(sess, &batch.fp16_desc(shape, caches), sess.compute_stream())?;
-    let fp16_out = batch.read_out(sess)?;
     attn_mla_latent_int8(sess, &batch.int8_desc(shape, caches), sess.compute_stream())?;
     let int8_out = batch.read_out(sess)?;
 
@@ -297,13 +266,12 @@ fn check_case(
         cpu(&caches.e4m3_rows),
     );
     let kernel_error = rel_rms(&int8_out, &deq);
-    let int8_vs_fp16 = rel_rms(&int8_out, &fp16_out);
-    let (int8_error, fp16_error) = (rel_rms(&int8_out, &exact), rel_rms(&fp16_out, &exact));
+    let int8_error = rel_rms(&int8_out, &exact);
     let (int8_cpu_error, e4m3_error) = (rel_rms(&deq, &exact), rel_rms(&e4m3, &exact));
     println!(
         "INT8 latent attention {label}, {} heads, {} tokens: kernel vs CPU on read rows {kernel_error:.2e}; \
-         INT8 vs FP16 kernel {int8_vs_fp16:.2e}; vs exact: INT8 kernel {int8_error:.2e}, \
-         INT8 CPU {int8_cpu_error:.2e}, e4m3 CPU {e4m3_error:.2e}, FP16 kernel {fp16_error:.2e}",
+         vs exact: INT8 kernel {int8_error:.2e}, INT8 CPU {int8_cpu_error:.2e}, \
+         e4m3 CPU {e4m3_error:.2e}",
         batch.heads,
         batch.tokens.len()
     );
@@ -372,66 +340,4 @@ fn int8_latent_attention_matches_the_cpu_reference_with_a_full_width_top_k() -> 
         topk: 2051,
     };
     check_shape(&sess, &shape, "long")
-}
-
-/// Mean time of `run` in microseconds over `REPS` calls after `WARMUP` calls, CUDA events.
-fn time_us(sess: &Session, mut run: impl FnMut() -> Result<()>) -> Result<f32> {
-    const WARMUP: usize = 10;
-    const REPS: usize = 100;
-    let stream = sess.compute_stream();
-    for _ in 0..WARMUP {
-        run()?;
-    }
-    let (start, end) = (Event::new(sess, true)?, Event::new(sess, true)?);
-    start.record(stream)?;
-    for _ in 0..REPS {
-        run()?;
-    }
-    end.record(stream)?;
-    end.sync()?;
-    Ok(Event::elapsed_us(&start, &end)? / REPS as f32)
-}
-
-/// Measurement only (no assertion): `cargo test ... -- --ignored --nocapture`.
-#[test]
-#[ignore = "timing measurement, run on request"]
-fn int8_latent_attention_timing_against_fp16() -> Result<()> {
-    let Some(sess) = test_session()? else {
-        return Ok(());
-    };
-    let shape = Shape {
-        seq_len: vec![2615, 2301],
-        max_blocks: 164,
-        topk: 2051,
-    };
-    let mut rng = Lcg(0x2545_f491_4f6c_dd1d);
-    let caches = build_caches(&sess, &mut rng, &shape)?;
-    for (name, per_seq, seqs) in [("decode T=1", 1, 1), ("prefill T=1024", 512, 2)] {
-        let tokens: Vec<Token> = (0..seqs)
-            .flat_map(|seq| {
-                let len = shape.seq_len[seq];
-                (len - per_seq..len).map(move |pos| (seq, pos))
-            })
-            .map(|(seq, pos)| Token {
-                seq,
-                pos,
-                topk: topk_list(&mut rng, pos, shape.topk),
-            })
-            .collect();
-        let batch = Batch::new(&sess, &mut rng, 64, tokens)?;
-        let (fp16_desc, int8_desc) = (
-            batch.fp16_desc(&shape, &caches),
-            batch.int8_desc(&shape, &caches),
-        );
-        let stream = sess.compute_stream();
-        // Alternating pairs, so drift of clocks or foreign load hits both entries alike.
-        for pair in 1..=5 {
-            let fp16 = time_us(&sess, || attn_mla_latent_fp16(&sess, &fp16_desc, stream))?;
-            let int8 = time_us(&sess, || attn_mla_latent_int8(&sess, &int8_desc, stream))?;
-            println!(
-                "TIMING {name}, 64 heads, top-k 2051, pair {pair}: FP16 {fp16:.1} us, INT8 {int8:.1} us per call"
-            );
-        }
-    }
-    Ok(())
 }
