@@ -164,7 +164,11 @@ constexpr int kLowerTiles = kTilesPerChunk * (kTilesPerChunk - 1) / 2;
 constexpr int kSliceChannels = 16;
 constexpr int kSliceRowStride = kChunk + 4;  // floats per channel plane; a multiple of 4 for the float4 reads
 constexpr int kSliceQuads = kSliceChannels / 4;
-constexpr int kDiagonalThreads = 32;  // warp 0
+// Warps 6 and 7: the 16 diagonal tiles, each cut into two row sets (rows 0 and 3: 5 of the 10 products, rows 1
+// and 2: 5) and two channel halves of every slice. One element keeps one chain over the channels of its half,
+// so cutting by rows changes no sum.
+constexpr int kDiagonalThreads = 64;
+constexpr int kDiagonalFirstThread = kWyThreads - kDiagonalThreads;
 
 // The slice is stored channel-major: plane [channel][row]. The intra-chunk tiles read the four consecutive
 // rows 4 t .. 4 t + 3 of one channel, which are one 16-byte vector here (a [row][channel] layout needs four
@@ -178,7 +182,7 @@ struct alignas(16) SliceBuffers {
   float q[kSliceChannels][kSliceRowStride];
   float k[kSliceChannels][kSliceRowStride];
   float kh[kSliceChannels][kSliceRowStride];  // k 2^(gn - G) with gn = G of the last row of the tile of the row
-  float gn[kSliceChannels][kTilesPerChunk];   // gn of every column tile: the G of its (clamped) last row
+  float gn[kSliceChannels][kTilesPerChunk + 1];   // gn of every column tile: the G of its (clamped) last row
 };
 
 __device__ __forceinline__ int slice_row(int channel, int row) {
@@ -382,6 +386,30 @@ __device__ __forceinline__ void scan_gate(SliceBuffers& sm) {
   }
 }
 
+// The 8 channels of a slice from c_begin on, for the rows kRowA and kRowB of a diagonal tile (row tile ==
+// column tile). The decay is evaluated element by element: the exponent is masked by never forming the
+// discarded half.
+template <int kRowA, int kRowB>
+__device__ __forceinline__ void diagonal_channels(const SliceBuffers& sm, int row0, int c_begin,
+                                                  float (&acc_a)[kTile][kTile], float (&acc_q)[kTile][kTile]) {
+#pragma unroll 2
+  for (int c = c_begin; c < c_begin + kSliceChannels / 2; ++c) {
+    float gi[kTile], qi[kTile], ki[kTile];
+    load_rows4(sm.g, c, row0, gi);
+    load_rows4(sm.q, c, row0, qi);
+    load_rows4(sm.k, c, row0, ki);
+#pragma unroll
+    for (int r : {kRowA, kRowB}) {
+#pragma unroll
+      for (int s = 0; s <= r; ++s) {
+        const float kj_decayed = ki[s] * exp2f(gi[r] - gi[s]);
+        acc_a[r][s] = fmaf(ki[r], kj_decayed, acc_a[r][s]);
+        acc_q[r][s] = fmaf(qi[r], kj_decayed, acc_q[r][s]);
+      }
+    }
+  }
+}
+
 __global__ __launch_bounds__(kWyThreads, 3) void kda_chunk_prep_kernel(const PrepArgs a) {
   __shared__ WyBuffers buf;
   __shared__ float s_beta[kChunk], s_q_scale[kChunk], s_k_scale[kChunk];
@@ -400,18 +428,19 @@ __global__ __launch_bounds__(kWyThreads, 3) void kda_chunk_prep_kernel(const Pre
   const float gate_scale = expf(a.a_log[head]);
   prepare_rows(a, t_begin, len, head, s_q_scale, s_k_scale, s_beta);
 
-  const bool diagonal = tid < kDiagonalThreads;
+  const bool diagonal = tid >= kDiagonalFirstThread;
   int ti = 0, tj = 0;
-  int c_begin = 0, c_end = kSliceChannels;
+  int c_begin = 0;
+  bool inner_rows = false;
   bool active = true;
   if (diagonal) {
     ti = tj = lane & (kTilesPerChunk - 1);
     c_begin = (lane >> 4) * (kSliceChannels / 2);
-    c_end = c_begin + kSliceChannels / 2;
+    inner_rows = tid >= kDiagonalFirstThread + kLanes;
   } else {
-    active = tid - kDiagonalThreads < kLowerTiles;
+    active = tid < kLowerTiles;
     if (active) {
-      lower_tile_of(tid - kDiagonalThreads, ti, tj);
+      lower_tile_of(tid, ti, tj);
     }
   }
   const int row0 = ti * kTile;
@@ -440,23 +469,12 @@ __global__ __launch_bounds__(kWyThreads, 3) void kda_chunk_prep_kernel(const Pre
       continue;
     }
     if (diagonal) {
-#pragma unroll 2
-      for (int c = c_begin; c < c_end; ++c) {
-        float gi[kTile], qi[kTile], ki[kTile];
-        load_rows4(sm.g, c, row0, gi);
-        load_rows4(sm.q, c, row0, qi);
-        load_rows4(sm.k, c, row0, ki);
-        const float (&gj)[kTile] = gi;  // a diagonal tile: row tile == column tile
-        const float (&kj)[kTile] = ki;
-#pragma unroll
-        for (int r = 0; r < kTile; ++r) {
-#pragma unroll
-          for (int s = 0; s <= r; ++s) {  // the exponent is masked by never forming the discarded half
-            const float kj_decayed = kj[s] * exp2f(gi[r] - gj[s]);
-            acc_a[r][s] = fmaf(ki[r], kj_decayed, acc_a[r][s]);
-            acc_q[r][s] = fmaf(qi[r], kj_decayed, acc_q[r][s]);
-          }
-        }
+      // The row set is warp-uniform; each set is its own code path so that the accumulators of the rows
+      // the warp does not hold are never live.
+      if (inner_rows) {
+        diagonal_channels<1, 2>(sm, row0, c_begin, acc_a, acc_q);
+      } else {
+        diagonal_channels<0, 3>(sm, row0, c_begin, acc_a, acc_q);
       }
     } else {
 #pragma unroll 2
@@ -500,6 +518,9 @@ __global__ __launch_bounds__(kWyThreads, 3) void kda_chunk_prep_kernel(const Pre
   if (active && !(diagonal && lane >= kTilesPerChunk)) {
 #pragma unroll
     for (int r = 0; r < kTile; ++r) {
+      if (diagonal && (inner_rows ? (r == 0 || r == 3) : (r == 1 || r == 2))) {  // the rows of the other warp
+        continue;
+      }
       const int i = row0 + r;
       float p_vals[kTile];
 #pragma unroll
