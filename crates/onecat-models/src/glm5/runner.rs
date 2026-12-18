@@ -29,10 +29,10 @@ use super::{
     Glm5StageScratch, Glm5StageState,
 };
 use crate::GraphCaptureDims;
-use crate::blocks::{HybridGdnPool, StepDeviceStaging, StepStagingConfig};
+use crate::blocks::{AuxTapPlan, AuxTaps, HybridGdnPool, StepDeviceStaging, StepStagingConfig};
 
 /// Sizes and policies of a runner, from the execution plan.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Glm5RunnerConfig {
     /// Most tokens of one step (the prefill chunk, at least one token per sequence).
     pub max_step_tokens: usize,
@@ -49,6 +49,9 @@ pub struct Glm5RunnerConfig {
     pub kv_blocks: usize,
     /// Speculative tokens a step may add to the indexer ring.
     pub spec_tokens: usize,
+    /// Layers after whose block a drafter tap is taken (its `target_layer_ids`); empty without a
+    /// drafter. Each stage captures the taps of its own layers and hands every tap on.
+    pub tap_layers: Vec<usize>,
     pub lm_head_policy: LmHeadAccelPolicy,
     pub top1_policy: LmHeadTop1Policy,
 }
@@ -82,6 +85,7 @@ impl Glm5RunnerConfig {
             block_size: plan.block_size,
             kv_blocks: plan.vram.num_kv_blocks,
             spec_tokens: plan.mtp_steps,
+            tap_layers: Vec::new(),
             lm_head_policy: plan.accel.lm_head.policy,
             top1_policy: plan.accel.lm_head_top1.policy,
         })
@@ -151,8 +155,20 @@ impl Glm5Runner {
             num_blocks: total_kv_blocks as i32,
             indexer_ring: indexer_ring_tokens(model_cfg, config.spec_tokens) as i32,
         };
-        let scratch = Glm5StageScratch::new(sess, &stage, &capacity, stream)?;
+        let mut scratch = Glm5StageScratch::new(sess, &stage, &capacity, stream)?;
         let scratch_bytes = vram.take()?;
+        scratch.attach_aux_taps(AuxTaps::alloc(
+            sess,
+            AuxTapPlan::new(
+                &config.tap_layers,
+                layers.clone(),
+                model_cfg.num_hidden_layers,
+            )?,
+            spec.hc.hidden_size,
+            config.max_step_tokens,
+            stream,
+        )?);
+        let aux_tap_bytes = vram.take()?;
         let state = Glm5StageState::new(sess, &stage, &capacity, &kda_pool, stream)?;
         let state_bytes = vram.take()?;
         let total_layers = model_cfg.num_hidden_layers;
@@ -208,6 +224,7 @@ impl Glm5Runner {
             stage_bytes,
             kda_pool_bytes,
             scratch_bytes,
+            aux_tap_bytes,
             state_bytes,
             head_bytes,
             step_io_bytes = vram.take()?,
@@ -252,6 +269,12 @@ impl Glm5Runner {
     pub(super) fn streams(&self) -> (DeviceMutPtr, usize) {
         let streams = self.scratch.streams();
         (streams.mut_ptr(), streams.len())
+    }
+
+    /// The drafter taps the stage holds after its layers, tap `k` in slot `k` as FP16
+    /// `[tokens, hidden]`; `None` when it holds none. On the last stage these are all taps.
+    pub fn aux_taps(&self) -> Option<&AuxTaps> {
+        self.scratch.aux_taps()
     }
 
     pub(super) fn is_first(&self) -> bool {

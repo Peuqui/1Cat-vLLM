@@ -57,7 +57,7 @@ pub use glm_scratch::{
     GlmStageScratchBytes, GlmStageScratchLayout, GlmStageScratchSlots, HcScratchBytes,
     HcScratchSlots, IndexerDims, IndexerOwned, IndexerScratchBytes, IndexerScratchSlots,
     KdaScratchBytes, KdaScratchSlots, MlaDims, MlaScratchBytes, MlaScratchSlots, MlpScratchBytes,
-    MlpScratchSlots, MoeScratchBytes, MoeScratchSlots, glm_head_scratch_bytes,
+    MlpScratchSlots, MoeScratchBytes, MoeScratchSlots, aux_taps_bytes, glm_head_scratch_bytes,
     glm_stage_scratch_bytes, hc_scratch_bytes, indexer_row_width, indexer_scores_bytes,
     indexer_scratch_bytes, indexer_topk_pools, kda_bfg_width, kda_scratch_bytes, mla_scratch_bytes,
     mlp_scratch_bytes, moe_scratch_bytes,

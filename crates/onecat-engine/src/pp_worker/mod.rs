@@ -22,6 +22,8 @@ mod stage_step;
 mod stage_step_pack;
 mod stage_step_spec;
 mod stage_transport;
+#[cfg(test)]
+mod stage_transport_tests;
 mod stage_worker;
 mod stage_worker_init;
 mod step_multi;

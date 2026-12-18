@@ -28,7 +28,14 @@ use super::stage_step::execute_pp_rank_step;
 use super::stage_worker_init::stage_rank_init;
 use super::wire::{PpWireFrame, StageReadyReport, StageStepReply};
 
-pub(super) type RecvRingInfo = ([DeviceMutPtr; PP_RING_SLOTS], DeviceMutPtr, usize, usize);
+/// What the IB receiver needs of rank 0's receive side: the ring slots, the graph-ingress buffer and
+/// bytes per token of every run of the message, the ring slot size and the message bytes per token.
+pub(super) type RecvRingInfo = (
+    [DeviceMutPtr; PP_RING_SLOTS],
+    Vec<(DeviceMutPtr, usize)>,
+    usize,
+    usize,
+);
 
 enum StageRankCmd {
     Step {
@@ -359,7 +366,7 @@ impl LocalPpStagePool {
         let mut recv_bytes_per_tok = 0usize;
         let mut recv_async_slot_bytes = 0usize;
         let ib_recv_worker = if config.pp_stage > 0 {
-            let (ring_ptrs, full_ptr, slot_bytes, bpt) = reports[0]
+            let (ring_ptrs, full_lanes, slot_bytes, bpt) = reports[0]
                 .recv_ring_info
                 .take()
                 .ok_or_else(|| anyhow::anyhow!("rank 0 missing PP recv ring info"))?;
@@ -382,7 +389,7 @@ impl LocalPpStagePool {
                 recv_comm,
                 pp_recv_stream,
                 ring_ptrs,
-                full_ptr,
+                full_lanes,
                 slot_bytes,
                 0,
                 Arc::clone(shared),

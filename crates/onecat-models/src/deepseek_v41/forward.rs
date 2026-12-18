@@ -11,8 +11,8 @@ use onecat_ops::mla as ops_mla;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, OnecatHcCollapseExpandDesc, OnecatMlaDcpInt8AttnDesc,
-    OnecatStream, Session,
+    Comm, DeviceMutPtr, DevicePtr, OnecatAuxCaptureDesc, OnecatHcCollapseExpandDesc,
+    OnecatMlaDcpInt8AttnDesc, OnecatStream, Session,
 };
 use onecat_plan::AccelerationProfile;
 
@@ -22,7 +22,8 @@ use crate::{
 
 use super::DeepseekV41Rank;
 use super::types::{
-    DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_IMAGE_TOKEN_ID, DSV41_RMS_EPS,
+    DSPARK_AUX_SCALE, DSPARK_AUX_TAPS, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES,
+    DSV41_IMAGE_TOKEN_ID, DSV41_RMS_EPS,
 };
 
 impl DeepseekV41Rank {
@@ -300,13 +301,18 @@ impl DeepseekV41Rank {
                 } else {
                     DevicePtr::from_buf(&dspark.d_aux_src_idx)
                 };
+                let hidden = self.hidden_size;
                 ops_spec::tensor_aux_capture_fp16(
-                    DevicePtr::from_buf(&self.d_hidden_fp32),
-                    src_idx,
-                    DeviceMutPtr::from_buf(&dspark.d_aux_cat),
-                    dspark.aux_capture_count,
-                    (layer.global_id - 37) as i32,
-                    self.hidden_size,
+                    &OnecatAuxCaptureDesc {
+                        hidden_fp32: DevicePtr::from_buf(&self.d_hidden_fp32).as_typed_ptr::<f32>(),
+                        src_tok_indices: src_idx.as_typed_ptr::<i32>(),
+                        out_fp16: DeviceMutPtr::from_buf(&dspark.d_aux_cat).as_mut_ptr(),
+                        count: dspark.aux_capture_count,
+                        hidden_size: hidden,
+                        out_row_stride: DSPARK_AUX_TAPS as i32 * hidden,
+                        out_col_offset: (layer.global_id - 37) as i32 * hidden,
+                        scale: DSPARK_AUX_SCALE,
+                    },
                     stream,
                 )?;
             }

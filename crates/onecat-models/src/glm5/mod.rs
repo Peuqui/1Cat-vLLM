@@ -68,6 +68,8 @@ mod stage;
 #[cfg(test)]
 mod stage_tests;
 #[cfg(test)]
+mod tap_tests;
+#[cfg(test)]
 pub(crate) mod test_support;
 
 pub use hc::{Glm5HcScratch, Glm5HcSpec, Glm5HyperConn};

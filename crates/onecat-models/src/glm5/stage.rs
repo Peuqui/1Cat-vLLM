@@ -17,7 +17,7 @@ use super::{
     Glm5LayerSpec, Glm5LayerState, Glm5MlaCache, Glm5ScratchPlan,
 };
 use crate::blocks::scratch_arena::ScratchArena;
-use crate::blocks::{GdnPoolConfig, HybridGdnPool, Nvfp4ExpertsPrepack};
+use crate::blocks::{AuxTaps, GdnPoolConfig, HybridGdnPool, Nvfp4ExpertsPrepack};
 
 /// Sizes of the caches and scratch of a stage.
 #[derive(Debug, Clone, Copy)]
@@ -202,6 +202,14 @@ impl Glm5Stage {
         for (index, (layer, state)) in self.layer.iter().zip(&state.layers).enumerate() {
             before_layer(index)?;
             layer.forward(sess, &scratch.layer, state, batch, streams, stream)?;
+            if let Some(taps) = &scratch.taps {
+                taps.capture_after_layer(
+                    self.layers.start + index,
+                    scratch.streams.ptr(),
+                    batch.num_tokens,
+                    stream,
+                )?;
+            }
         }
         Ok(())
     }
@@ -214,6 +222,9 @@ pub struct Glm5StageScratch {
     /// output. The PP handover reads and writes this buffer directly.
     streams: DeviceView,
     embedded: DeviceView,
+    /// The drafter's taps of the stage, taken from the streams after the layers they name; they
+    /// are the aux lanes of the PP handover. `None` without speculation or before the first tap.
+    taps: Option<AuxTaps>,
     allocated_bytes: usize,
     #[cfg(test)]
     arena: ScratchArena,
@@ -253,10 +264,22 @@ impl Glm5StageScratch {
             layer: Glm5LayerScratch::from_slots(&arena, &plan, &layout.slots)?,
             streams,
             embedded: arena.view(layout.slots.embedded)?,
+            taps: None,
             allocated_bytes: layout.layout.total(),
             #[cfg(test)]
             arena,
         })
+    }
+
+    /// Makes the stage capture the taps of `taps` in its forward. Its slots are not part of the
+    /// scratch allocation (`aux_taps_bytes` is the planner's formula for them).
+    pub fn attach_aux_taps(&mut self, taps: Option<AuxTaps>) {
+        self.taps = taps;
+    }
+
+    /// The taps the stage holds after its layers (`None` when it holds none).
+    pub fn aux_taps(&self) -> Option<&AuxTaps> {
+        self.taps.as_ref()
     }
 
     /// Bytes of the one allocation, for the comparison with the planner's formula.

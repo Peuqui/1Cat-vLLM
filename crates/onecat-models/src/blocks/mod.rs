@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Shared Zero-Unsafe Runtime Building Blocks & `ModelContext` Helpers.
 
+pub mod aux_taps;
+#[cfg(test)]
+mod aux_taps_tests;
 pub mod cancel_gate;
 pub mod dcp;
 pub mod dense_ops;
@@ -27,6 +30,7 @@ pub mod step_io;
 mod step_io_ring;
 pub mod vision_bridge;
 
+pub use aux_taps::{AuxTapPlan, AuxTaps};
 pub use cancel_gate::{
     CANCEL_PACER_MIN_TOKENS, ForwardOutcome, LayerCancelPacer, StepCancelContext, StepCancelGate,
 };

@@ -636,3 +636,10 @@ pub fn glm_head_scratch_bytes(rows: usize, hidden: usize, vocab: usize) -> GlmHe
         lm_head: rows * hidden * 2 + rows * vocab * 2 + 4 * rows * 4,
     }
 }
+
+/// Bytes of the aux tap buffer of a stage that holds `slots` taps (its own and the ones the
+/// handover brought): `[slots][tokens, hidden]` FP16. The one formula of `AuxTaps` in
+/// `onecat-models` and of a planner that budgets it.
+pub fn aux_taps_bytes(slots: usize, tokens: usize, hidden: usize) -> usize {
+    slots * tokens * hidden * 2
+}

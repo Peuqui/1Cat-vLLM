@@ -317,7 +317,7 @@ impl PpIbRecvWorker {
         pp_recv_comm: Comm,
         pp_recv_stream: Stream,
         ring_ptrs: [DeviceMutPtr; PP_RING_SLOTS],
-        full_ptr: DeviceMutPtr,
+        full_lanes: Vec<(DeviceMutPtr, usize)>,
         async_slot_bytes: usize,
         recv_peer: i32,
         shared: Arc<PpIbRecvShared>,
@@ -332,7 +332,7 @@ impl PpIbRecvWorker {
                     pp_recv_comm,
                     pp_recv_stream,
                     ring_ptrs,
-                    full_ptr,
+                    full_lanes,
                     async_slot_bytes,
                     recv_peer,
                     shared_c,
@@ -383,7 +383,7 @@ fn ib_recv_worker_main(
     pp_recv_comm: Comm,
     pp_recv_stream: Stream,
     ring_ptrs: [DeviceMutPtr; PP_RING_SLOTS],
-    full_ptr: DeviceMutPtr,
+    full_lanes: Vec<(DeviceMutPtr, usize)>,
     async_slot_bytes: usize,
     recv_peer: i32,
     shared: Arc<PpIbRecvShared>,
@@ -429,7 +429,19 @@ fn ib_recv_worker_main(
                         ev.record(raw_stream)?;
                     } else {
                         shared.wait_full_buf_free(step_seq)?;
-                        ops_comm::recv(&pp_recv_comm, full_ptr, nbytes, recv_peer, raw_stream)?;
+                        // The sender sends the runs one by one; `nbytes` is the whole message.
+                        let bytes_per_token: usize =
+                            full_lanes.iter().map(|(_, bytes)| bytes).sum();
+                        let num_tokens = nbytes / bytes_per_token.max(1);
+                        for (ptr, lane_bytes) in &full_lanes {
+                            ops_comm::recv(
+                                &pp_recv_comm,
+                                *ptr,
+                                num_tokens * lane_bytes,
+                                recv_peer,
+                                raw_stream,
+                            )?;
+                        }
                         stream_sync(raw_stream)?;
                     }
                     Ok(())

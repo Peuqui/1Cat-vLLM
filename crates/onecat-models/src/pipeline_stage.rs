@@ -29,6 +29,18 @@ pub fn handover_ring_slot_bytes(bytes_per_token: usize, buffer_capacity: usize) 
     (PP_ASYNC_MAX_TOKENS * bytes_per_token).min(buffer_capacity)
 }
 
+/// One run of the handover message: `bytes_per_token` bytes for each token, kept in a fixed device
+/// buffer of `capacity` bytes. A message of `n` tokens is the stage's main run (`handover_ingress`
+/// / `handover_egress`) followed by its aux lanes in order, each run `n * bytes_per_token` long.
+/// The lanes of one stage's egress are, in number, size and order, the lanes of the next stage's
+/// ingress; every lane of a stage holds the same number of tokens.
+#[derive(Debug, Clone, Copy)]
+pub struct HandoverLane<P> {
+    pub bytes_per_token: usize,
+    pub buffer: P,
+    pub capacity: usize,
+}
+
 /// One pipeline-parallel stage of a model: stage role, inter-stage handover and the optional
 /// split of the stage graph. The engine drives every PP model through this trait.
 pub trait PipelineStage: ModelRunner {
@@ -49,6 +61,17 @@ pub trait PipelineStage: ModelRunner {
     fn handover_ingress(&self) -> (DeviceMutPtr, usize);
     /// Fixed graph-egress buffer (pointer, capacity in bytes); empty on the last stage and without PP.
     fn handover_egress(&self) -> (DevicePtr, usize);
+
+    /// Aux runs of the message received from the upstream stage, after the main run (none by
+    /// default). The stage reads them in place.
+    fn handover_aux_ingress(&self) -> Vec<HandoverLane<DeviceMutPtr>> {
+        Vec::new()
+    }
+    /// Aux runs of the message sent to the downstream stage, after the main run (none by default).
+    /// The stage writes them in place, so what it received and what it captured go on together.
+    fn handover_aux_egress(&self) -> Vec<HandoverLane<DevicePtr>> {
+        Vec::new()
+    }
 
     /// Prepares a graph replay for a stage whose handover is pipelined with the forward.
     fn prepare_pipelined_graph_replay(

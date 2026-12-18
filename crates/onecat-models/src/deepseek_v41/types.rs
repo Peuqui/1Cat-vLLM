@@ -46,6 +46,10 @@ pub(super) const DSPARK_NUM_LAYERS: usize = 3;
 pub(super) const DSPARK_NUM_EXPERTS: i32 = 128;
 pub(super) const DSPARK_TOP_K: i32 = 3;
 pub(super) const DSPARK_AUX_MAX_TOKS: usize = 512;
+/// Layers whose input the DSpark drafter taps (37, 38, 39): one FP16 row of the aux concat each.
+pub(super) const DSPARK_AUX_TAPS: usize = 3;
+/// 2^-6: keeps the tapped stream means inside FP16.
+pub(super) const DSPARK_AUX_SCALE: f32 = 0.015625;
 pub(super) const DSPARK_MAX_DRAFT_BATCH: usize = 16;
 pub(super) const DSPARK_CTX_GRAPH_KEY_BASE: u64 = 1_000;
 pub(super) const DSPARK_CTX_TOKEN_BUCKETS: [usize; 10] = [5, 6, 8, 12, 16, 24, 32, 48, 64, 96];
