@@ -3,10 +3,10 @@
 //
 // 0. Chunk algebra: kda_chunk_ref.h (CPU FP64, chunk 64, WY form) against the recurrent CPU FP64 model for
 //    M1..M6 (output and final state). It proves signs, indices, masks and chunk boundaries of the algebra
-//    before a GPU kernel implements it; its intermediates (A, Aqk, A_bar, tiles) are the reference of the
+//    the GPU kernels implement; its intermediates (A, Aqk, A_bar, tiles) are the reference of the
 //    prep stages below.
-// 1. Oracle: the recurrent kernel against a CPU FP64 model (cases M1, M4). The chunk kernel is later
-//    judged against the same model.
+// 1. Oracle: the recurrent kernel against a CPU FP64 model (cases M1, M4). The chunk kernel is judged
+//    against the same model.
 // 2. The prep kernel of onecat_kda_chunk_prefill_forward: the g_cum rows of the chunk ends (the only ones it
 //    stores) against FP64 for M1..M4. The workspace is filled with 0xFF (NaN) first, so a kernel that
 //    writes nothing fails.

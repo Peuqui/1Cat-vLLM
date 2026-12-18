@@ -149,10 +149,11 @@ __device__ __forceinline__ bool find_chunk(const int32_t* query_start_loc,
 //                    factor depends on the column tile alone and is formed once per row while staging
 //                    (`kh`); the row factor costs four exp2 per channel and thread.
 // The exponent of the larger distances reaches 63 rows * 7.2 bit and underflows; the true product is then
-// below its other factor, so the underflow only drops terms that are already negligible. Warp 0 holds the
-// 16 diagonal tiles, each split into two channel halves (one exp2 per product, the SFU is its limit),
-// warps 1..4 hold the 120 lower tiles over all channels of the slice; both carry the same number of exp2
-// per thread. The sum over the 128 channels runs in slices staged in shared memory. Rows of a partial chunk
+// below its other factor, so the underflow only drops terms that are already negligible. Warps 6 and 7 (the
+// last kDiagonalThreads threads) hold the 16 diagonal tiles, each split into two row sets and two channel
+// halves (one exp2 per product, the SFU is its limit); threads 0..kLowerTiles - 1 (120, warps 0..3) hold the
+// lower tiles over all channels of the slice. The sum over the 128 channels runs in slices staged in shared
+// memory. Rows of a partial chunk
 // past `len` repeat the gate of the last real row (exponents stay <= 0) and have q = k = 0.
 //
 // A_bar = (I + A)^-1 diag(beta) reuses the GDN inversion: invert_unit_lower_64 inverts (I - X) for the
@@ -565,7 +566,8 @@ __global__ __launch_bounds__(kWyThreads, 3) void kda_chunk_prep_kernel(const Pre
 //
 // Shared memory: two tile buffers shared in time (Turing allows 64 KiB per block): `s_a` holds K~ for
 // the u product and is overwritten by Q~ after it, `s_b` holds Kg. Three tiles would need 78 KiB.
-// This kernel also runs on Turing when the Turing kernel is not selected (see kda_chunk_dispatch.hpp).
+// This kernel runs on Volta only; Turing and newer devices run the m16n8k8 kernel
+// (kda_chunk_recurrent_sm75.cu, chosen by kda_chunk_dispatch.hpp).
 struct VoltaMma {
   static constexpr bool kStaggerPrefetch = true;
 
@@ -890,11 +892,11 @@ OnecatStatus onecat_kda_chunk_prefill_forward(const OnecatKdaChunkDesc* desc,
         "4-half vectors)");
     return ONECAT_ERR_INVALID_ARG;
   }
-        "onecat_kda_chunk_prefill_forward: workspace_bytes below "
-        "onecat_kda_chunk_workspace_bytes()");
   const WorkspaceLayout layout = workspace_layout(desc->num_tokens, desc->num_seqs, desc->num_heads);
   if (desc->workspace_bytes < layout.total) {
     onecat::detail::set_last_error(
+        "onecat_kda_chunk_prefill_forward: workspace_bytes below "
+        "onecat_kda_chunk_workspace_bytes()");
     return ONECAT_ERR_INVALID_ARG;
   }
   onecat::detail::ScopedDevice dev_guard(
