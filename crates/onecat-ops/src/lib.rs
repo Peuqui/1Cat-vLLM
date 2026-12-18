@@ -19,12 +19,14 @@ pub mod runtime;
 pub mod spec;
 pub mod ssm;
 pub mod tensor;
+pub mod view;
 pub mod vision;
 
 pub use comm::{DirectPushMailbox, P2pLlHandle};
 pub use host::{HostMutPtr, HostPtr, MmapReadOnly};
 pub use mem::{DeviceMutPtr, DevicePtr, PinnedBuf};
 pub use norm_hc::HcPeerPool;
+pub use view::DeviceView;
 
 pub use runtime::{
     AbortCoord, BackendInfo, Comm, DeviceBuffer, DeviceInfo, Event, GraphCache, MappedHostBuffer,
@@ -65,23 +67,23 @@ pub use onecat_sys::ffi::{
     OnecatGlmKpoolDesc, OnecatGlmKpoolExpandDesc, OnecatHadamard128Desc, OnecatHc1HopDesc,
     OnecatHcCollapseExpandDesc, OnecatHcCombineDesc, OnecatHcMixesDesc, OnecatHcNormDesc,
     OnecatHcPack1HopDesc, OnecatHcPeerReduceDesc, OnecatHcPeerUpMixDesc, OnecatHcTransitionDesc,
-    OnecatKdaRecurrentDesc, OnecatKvClipNormWriteDesc, OnecatKvCodec, OnecatLmHeadQpnDesc,
-    OnecatLocalTopkDesc, OnecatLogitSoftcapDesc, OnecatLoopControllerDesc, OnecatLoraBgmvDesc,
-    OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc, OnecatMlaIndexInt8Desc,
-    OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaLatentInt8Desc, OnecatMlaPrepDesc,
-    OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc,
-    OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc, OnecatMoeActivation, OnecatMoeDenseDesc,
-    OnecatMoeDenseSoftcapDesc, OnecatMoeFusedDesc, OnecatMoeGgufDesc, OnecatMoeMxfp4ForwardDesc,
-    OnecatMoeMxfp4PrepackDesc, OnecatMoeNvfp4GroupedDesc, OnecatMoeNvfp4PrepackDesc,
-    OnecatMoeNvfp4SoftcapDesc, OnecatMoeRouterDesc, OnecatMoeRouterPlanDesc,
-    OnecatMoeRouterSqrtSpDesc, OnecatMoeSkinnyNvfp4W2Desc, OnecatMoeSkinnyNvfp4W13Desc,
-    OnecatMoeSkinnyPrefillDesc, OnecatMoeSkinnyW2Desc, OnecatMoeSkinnyW13Desc, OnecatMoeWna16Desc,
-    OnecatMtpAdvanceDesc, OnecatMtpCommitSyncDesc, OnecatMtpPrepRoundDesc,
-    OnecatNgramDilatedConvDesc, OnecatNgramGateDesc, OnecatNvfp4ArgmaxRemapDesc,
-    OnecatNvfp4DirectPushDesc, OnecatNvfp4QkvzBaDesc, OnecatNvfp4Qpn2ExDesc,
-    OnecatNvfp4Qpn2Split4Desc, OnecatP2pArConvRmsNormDesc, OnecatPagedAttnDesc,
-    OnecatPagedLatentInt8WriteDesc, OnecatPagedLatentWriteDesc, OnecatPenaltyMaskDesc,
-    OnecatQkNormMropeKvDesc, OnecatQkNormRopeKvDesc, OnecatQrClipScaleDesc,
+    OnecatKdaChunkDesc, OnecatKdaRecurrentDesc, OnecatKvClipNormWriteDesc, OnecatKvCodec,
+    OnecatLmHeadQpnDesc, OnecatLocalTopkDesc, OnecatLogitSoftcapDesc, OnecatLoopControllerDesc,
+    OnecatLoraBgmvDesc, OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc,
+    OnecatMlaIndexInt8Desc, OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc,
+    OnecatMlaLatentInt8Desc, OnecatMlaPrepDesc, OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc,
+    OnecatMlaTopkCausalDesc, OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc, OnecatMoeActivation,
+    OnecatMoeDenseDesc, OnecatMoeDenseSoftcapDesc, OnecatMoeFusedDesc, OnecatMoeGgufDesc,
+    OnecatMoeMxfp4ForwardDesc, OnecatMoeMxfp4PrepackDesc, OnecatMoeNvfp4GroupedDesc,
+    OnecatMoeNvfp4PrepackDesc, OnecatMoeNvfp4SoftcapDesc, OnecatMoeRouterDesc,
+    OnecatMoeRouterPlanDesc, OnecatMoeRouterSqrtSpDesc, OnecatMoeSkinnyNvfp4W2Desc,
+    OnecatMoeSkinnyNvfp4W13Desc, OnecatMoeSkinnyPrefillDesc, OnecatMoeSkinnyW2Desc,
+    OnecatMoeSkinnyW13Desc, OnecatMoeWna16Desc, OnecatMtpAdvanceDesc, OnecatMtpCommitSyncDesc,
+    OnecatMtpPrepRoundDesc, OnecatNgramDilatedConvDesc, OnecatNgramGateDesc,
+    OnecatNvfp4ArgmaxRemapDesc, OnecatNvfp4DirectPushDesc, OnecatNvfp4QkvzBaDesc,
+    OnecatNvfp4Qpn2ExDesc, OnecatNvfp4Qpn2Split4Desc, OnecatP2pArConvRmsNormDesc,
+    OnecatPagedAttnDesc, OnecatPagedLatentInt8WriteDesc, OnecatPagedLatentWriteDesc,
+    OnecatPenaltyMaskDesc, OnecatQkNormMropeKvDesc, OnecatQkNormRopeKvDesc, OnecatQrClipScaleDesc,
     OnecatQsaDenseDecodeDesc, OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc, OnecatQsaScorerDesc,
     OnecatQsaSparseAttnDesc, OnecatQsaTopkPagesDesc, OnecatQuantLayout, OnecatQuantizeNvfp4Desc,
     OnecatRelPagedAttnDesc, OnecatRmsNormDesc, OnecatRopeTailDesc, OnecatSampleDesc,

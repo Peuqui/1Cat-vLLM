@@ -8,20 +8,21 @@
 // `layer_types` says.
 
 use anyhow::{Result, bail};
-use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session};
+use onecat_ops::{DeviceMutPtr, DevicePtr, DeviceView, OnecatStream, Session};
 use onecat_plan::{
-    GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, INDEXER_SCORES_BUDGET_BYTES, LayerKind,
-    ModelConfig, glm_stage_scratch_bytes,
+    GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, GlmStageScratchSlots,
+    INDEXER_SCORES_BUDGET_BYTES, LayerKind, ModelConfig, glm_stage_scratch_bytes,
 };
 use onecat_weights::WeightArena;
 
 use super::{
-    Glm5Exec, Glm5GatedMlp, Glm5HcScratch, Glm5HcSpec, Glm5HyperConn, Glm5IndexerScratch,
-    Glm5KdaBatch, Glm5KdaLayer, Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState, Glm5MlaBatch,
-    Glm5MlaCache, Glm5MlaLayer, Glm5MlaScratch, Glm5MlaSpec, Glm5MlpScratch, Glm5MoeLayer,
-    Glm5MoeScratch, Glm5MoeSpec, Glm5Workspace,
+    Glm5Exec, Glm5GatedMlp, Glm5HcScratch, Glm5HcSpec, Glm5HyperConn, Glm5KdaBatch, Glm5KdaLayer,
+    Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState, Glm5MlaBatch, Glm5MlaCache, Glm5MlaLayer,
+    Glm5MlaScratch, Glm5MlaSpec, Glm5MlpScratch, Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec,
+    Glm5Workspace,
 };
 use crate::blocks::Nvfp4ExpertsPrepack;
+use crate::blocks::scratch_arena::ScratchArena;
 
 /// Model-level numbers of a decoder layer, taken from `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -111,12 +112,17 @@ enum Glm5Mlp {
     Moe(Glm5MoeLayer),
 }
 
-/// Activations of the layers of a stage, reused by every layer one after another.
+/// Activations of the layers of a stage, reused by every layer one after another. The buffers are
+/// views into the stage's one scratch allocation (`GlmStageScratchLayout`): those of different
+/// phases (KDA, MLA, dense MLP, MoE) share memory, which is sound because the layers run
+/// strictly one after another on ONE stream. Giving a block its own stream or an event, or
+/// capturing a prefill graph that overlaps two layers, breaks that and needs the buffers of the
+/// overlapping phases to be persistent (`onecat-plan/src/scratch_layout.rs`).
 pub struct Glm5LayerScratch {
     hc: Glm5HcScratch,
     workspace: Glm5Workspace,
-    pub(super) block_in: DeviceBuffer,
-    block_out: DeviceBuffer,
+    pub(super) block_in: DeviceView,
+    block_out: DeviceView,
     kda: Glm5KdaScratch,
     mla: Glm5MlaScratch,
     dense: Glm5MlpScratch,
@@ -132,6 +138,7 @@ impl Glm5LayerScratch {
         &self.workspace
     }
 
+    /// A scratch with an allocation of its own (without the stage's streams and embedded rows);
     /// `max_context` bounds the positions the indexer of the MLA layers scores.
     pub fn new(
         sess: &Session,
@@ -140,55 +147,43 @@ impl Glm5LayerScratch {
         max_context: i32,
         layers: &GlmStageLayers,
     ) -> Result<Self> {
-        Self::from_plan(
-            sess,
-            &Glm5ScratchPlan::new(spec, layers, max_tokens, max_context),
-        )
+        let mut plan = Glm5ScratchPlan::new(spec, layers, max_tokens, max_context);
+        plan.bytes.streams = 0;
+        plan.bytes.embedded = 0;
+        let layout = plan.bytes.layout();
+        let arena = ScratchArena::alloc(sess, &layout.layout)?;
+        Self::from_slots(&arena, &plan, &layout.slots)
     }
 
-    /// Allocates the buffers of `plan`; a layer kind the stage does not hold gets none.
-    pub(super) fn from_plan(sess: &Session, plan: &Glm5ScratchPlan) -> Result<Self> {
-        let (bytes, max_tokens) = (&plan.bytes, plan.max_tokens);
+    /// Cuts the buffers at `slots`; a layer kind the stage does not hold gets none.
+    pub(super) fn from_slots(
+        arena: &ScratchArena,
+        plan: &Glm5ScratchPlan,
+        slots: &GlmStageScratchSlots,
+    ) -> Result<Self> {
+        let max_tokens = plan.max_tokens;
         Ok(Self {
-            hc: Glm5HcScratch::new(sess, max_tokens)?,
-            workspace: Glm5Workspace::new(sess)?,
-            block_in: sess.alloc_buffer(bytes.block_row)?,
-            block_out: sess.alloc_buffer(bytes.block_row)?,
-            kda: Glm5KdaScratch::from_bytes(sess, max_tokens, &bytes.kda)?,
-            mla: Glm5MlaScratch::from_bytes(
-                sess,
+            hc: Glm5HcScratch::from_slots(arena, max_tokens, &slots.hc)?,
+            workspace: Glm5Workspace::from_view(arena.view(slots.workspace)?),
+            block_in: arena.view(slots.block_in)?,
+            block_out: arena.view(slots.block_out)?,
+            kda: Glm5KdaScratch::from_slots(arena, max_tokens, &slots.kda)?,
+            mla: Glm5MlaScratch::from_slots(
+                arena,
                 max_tokens,
-                &bytes.mla,
-                Glm5IndexerScratch::from_bytes(
-                    sess,
-                    max_tokens,
-                    plan.max_pools,
-                    plan.score_rows,
-                    &bytes.mla.indexer,
-                )?,
+                plan.max_pools,
+                plan.score_rows,
+                &slots.mla,
             )?,
-            dense: Glm5MlpScratch::from_bytes(sess, &bytes.dense)?,
-            moe: Glm5MoeScratch::from_bytes(sess, max_tokens, &bytes.moe)?,
+            dense: Glm5MlpScratch::from_slots(arena, &slots.dense)?,
+            moe: Glm5MoeScratch::from_slots(arena, max_tokens, &slots.moe)?,
         })
-    }
-
-    /// Bytes allocated, for the comparison with the planner's formula.
-    #[cfg(test)]
-    pub(super) fn allocated_bytes(&self) -> usize {
-        self.hc.allocated_bytes()
-            + self.workspace.allocated_bytes()
-            + self.block_in.len()
-            + self.block_out.len()
-            + self.kda.allocated_bytes()
-            + self.mla.allocated_bytes()
-            + self.dense.allocated_bytes()
-            + self.moe.allocated_bytes()
     }
 }
 
 /// The sizes of a stage's scratch (`glm_stage_scratch_bytes`, the planner's formula) with the
 /// indexer's score geometry for the longest context: what `Glm5StageScratch` and its layers
-/// allocate.
+/// allocate, and where (`layout`).
 pub(super) struct Glm5ScratchPlan {
     pub(super) bytes: GlmStageScratchBytes,
     max_tokens: i32,
@@ -329,12 +324,12 @@ impl Glm5Layer {
             workspace: &scratch.workspace,
             stream,
         };
-        let block_out = DeviceMutPtr::from_buf(&scratch.block_out);
+        let block_out = scratch.block_out.mut_ptr();
         self.hc_attn.collapse(
             &scratch.hc,
             hidden.as_const(),
             self.input_norm,
-            DeviceMutPtr::from_buf(&scratch.block_in),
+            scratch.block_in.mut_ptr(),
             num_tokens,
             stream,
         )?;
@@ -343,12 +338,12 @@ impl Glm5Layer {
             scratch,
             state,
             batch,
-            DevicePtr::from_buf(&scratch.block_in),
+            scratch.block_in.ptr(),
             block_out,
         )?;
         scratch.hc.expand(
             &self.spec.hc,
-            DevicePtr::from_buf(&scratch.block_out),
+            scratch.block_out.ptr(),
             hidden,
             num_tokens,
             stream,
@@ -369,34 +364,29 @@ impl Glm5Layer {
             workspace: &scratch.workspace,
             stream,
         };
-        let block_out = DeviceMutPtr::from_buf(&scratch.block_out);
+        let block_out = scratch.block_out.mut_ptr();
         self.hc_ffn.collapse(
             &scratch.hc,
             hidden.as_const(),
             self.post_attention_norm,
-            DeviceMutPtr::from_buf(&scratch.block_in),
+            scratch.block_in.mut_ptr(),
             num_tokens,
             stream,
         )?;
         let mlp_out = match &self.mlp {
             Glm5Mlp::Dense(mlp) => {
-                mlp.forward(
-                    &exec,
-                    &scratch.dense,
-                    DevicePtr::from_buf(&scratch.block_in),
-                    num_tokens,
-                )?;
-                DevicePtr::from_buf(&scratch.dense.out)
+                mlp.forward(&exec, &scratch.dense, scratch.block_in.ptr(), num_tokens)?;
+                scratch.dense.out.ptr()
             }
             Glm5Mlp::Moe(moe) => {
                 moe.forward(
                     &exec,
                     &scratch.moe,
-                    DevicePtr::from_buf(&scratch.block_in),
+                    scratch.block_in.ptr(),
                     block_out,
                     num_tokens,
                 )?;
-                DevicePtr::from_buf(&scratch.block_out)
+                scratch.block_out.ptr()
             }
         };
         scratch

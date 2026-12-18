@@ -2,7 +2,7 @@
 // The planner (`onecat-plan`, `glm_scratch.rs`) sizes the activation scratch of a GLM stage from
 // formulas and the runner allocates it from the same ones; this module allocates the real scratch
 // for the numbers of the real GLM-5.3-Flash `config.json` and compares the bytes with the planner's
-// sum, for a stage with and without a dense layer and for stages missing the other layer kinds.
+// layout total, for a stage with and without a dense layer and for stages missing the other layer kinds.
 // A buffer that is added or resized on one side only turns the test red. Needs one GPU
 // (`GLM5_TEST_GPU`, default 0); no checkpoint.
 
@@ -83,16 +83,15 @@ fn scratch_of_a_stage_with_dense_layers_matches_the_planner() -> Result<()> {
         planned_bytes(&cfg, &layers)
     );
 
-    // The dense MLP scratch is the difference to the same stage without a dense layer.
+    // The dense MLP scratch shares memory with the KDA, MLA and MoE phases: it costs nothing
+    // while one of them is larger, as the KDA and MoE scratch is here.
     let without_dense = GlmStageLayers {
         has_dense: false,
         ..layers
     };
-    let tokens = MAX_TOKENS as usize;
-    let dense_bytes = 6 * tokens * cfg.intermediate_size + 2 * tokens * cfg.hidden_size;
     assert_eq!(
-        allocated_bytes(&cfg, &layers)? - allocated_bytes(&cfg, &without_dense)?,
-        dense_bytes
+        allocated_bytes(&cfg, &layers)?,
+        allocated_bytes(&cfg, &without_dense)?
     );
     Ok(())
 }
@@ -186,4 +185,44 @@ fn state_slots_match_the_planner() -> Result<()> {
         glm_state_slots(max_batch) * kda_slot_bytes(&cfg)
     );
     Ok(())
+}
+
+/// The chunked KDA prefill's workspace is part of the KDA scratch and so of the stage budget: it is
+/// what the kernel asks for the step's tokens (the kernel owns the formula), it grows with the
+/// prefill chunk, and the stage total counts it. No GPU needed.
+#[test]
+fn kda_chunk_workspace_is_in_the_planned_budget() {
+    let cfg = glm_config().expect("glm config");
+    let dims = GlmScratchDims::from_model_config(&cfg);
+    let layers = stage(&cfg, 10..17);
+    let mut previous = 0;
+    for tokens in [1024usize, 4096] {
+        let kda = glm_stage_scratch_bytes(&dims, &layers, tokens, 0).kda;
+        let kernel_bytes = onecat_ops::ssm::kda_chunk_workspace_bytes(
+            tokens as i32,
+            onecat_ops::ssm::kda_chunk_max_seqs(tokens as i32),
+            cfg.linear_num_value_heads as i32,
+        );
+        // The bound is exact: one more sequence would leave the chunked path.
+        let max_seqs = onecat_ops::ssm::kda_chunk_max_seqs(tokens as i32);
+        assert!(onecat_ops::ssm::kda_chunk_prefill_applies(
+            tokens as i32,
+            max_seqs
+        ));
+        assert!(!onecat_ops::ssm::kda_chunk_prefill_applies(
+            tokens as i32,
+            max_seqs + 1
+        ));
+        eprintln!(
+            "prefill_chunk {tokens}: KDA chunk workspace {} MiB",
+            kda.chunk >> 20
+        );
+        assert_eq!(kda.chunk, kernel_bytes);
+        assert!(kda.chunk > previous);
+        assert!(kda.qkv > 0);
+        previous = kda.chunk;
+    }
+    // A stage without KDA layer reserves nothing for it.
+    let no_kda = glm_stage_scratch_bytes(&dims, &stage(&cfg, 3..4), 4096, 0).kda;
+    assert_eq!(no_kda, Default::default());
 }

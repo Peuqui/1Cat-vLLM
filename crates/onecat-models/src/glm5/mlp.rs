@@ -4,41 +4,29 @@
 
 use anyhow::{Result, bail};
 use onecat_ops::norm_hc as ops_norm;
-use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Session};
-use onecat_plan::{MlpScratchBytes, mlp_scratch_bytes};
+use onecat_ops::{DevicePtr, DeviceView};
+use onecat_plan::MlpScratchSlots;
 use onecat_weights::WeightArena;
 
 use super::{Glm5Exec, Glm5Workspace};
 use crate::LinearWeight;
+use crate::blocks::scratch_arena::ScratchArena;
 
 /// Per-step activations of a gated MLP, sized for `max_tokens`.
 pub struct Glm5MlpScratch {
-    gate_up: DeviceBuffer,
-    mid: DeviceBuffer,
-    pub(super) out: DeviceBuffer,
+    gate_up: DeviceView,
+    mid: DeviceView,
+    pub(super) out: DeviceView,
 }
 
 impl Glm5MlpScratch {
-    pub fn new(sess: &Session, hidden: i32, inter: i32, max_tokens: i32) -> Result<Self> {
-        Self::from_bytes(
-            sess,
-            &mlp_scratch_bytes(max_tokens as usize, hidden as usize, inter as usize),
-        )
-    }
-
-    /// Allocates the buffers with the sizes `bytes` gives (all zero for a stage without such MLP).
-    pub fn from_bytes(sess: &Session, bytes: &MlpScratchBytes) -> Result<Self> {
+    /// Cuts the buffers at `slots` (all zero-sized for a stage without such MLP).
+    pub fn from_slots(arena: &ScratchArena, slots: &MlpScratchSlots) -> Result<Self> {
         Ok(Self {
-            gate_up: sess.alloc_buffer(bytes.gate_up)?,
-            mid: sess.alloc_buffer(bytes.mid)?,
-            out: sess.alloc_buffer(bytes.out)?,
+            gate_up: arena.view(slots.gate_up)?,
+            mid: arena.view(slots.mid)?,
+            out: arena.view(slots.out)?,
         })
-    }
-
-    /// Bytes allocated, for the comparison with the planner's formula.
-    #[cfg(test)]
-    pub(super) fn allocated_bytes(&self) -> usize {
-        self.gate_up.len() + self.mid.len() + self.out.len()
     }
 }
 
@@ -97,8 +85,8 @@ impl Glm5GatedMlp {
             stream,
         )?;
         ops_norm::silu_and_mul_fp16(
-            DevicePtr::from_buf(&scratch.gate_up),
-            DeviceMutPtr::from_buf(&scratch.mid),
+            scratch.gate_up.ptr(),
+            scratch.mid.mut_ptr(),
             num_tokens,
             self.inter,
             self.swiglu_limit,

@@ -63,25 +63,24 @@ fn select_rows(sess: &Session, budget_bytes: u64) -> Result<(i32, Vec<i32>)> {
         ),
     )?;
     fill(
-        DeviceMutPtr::from_buf(&scratch.q_rotated),
+        scratch.q_rotated.mut_ptr(),
         &random_f16(&mut rng, tokens * heads * dim),
     )?;
     let head_weights: Vec<f32> = (0..tokens * heads).map(|_| rng.unit() + 0.6).collect();
-    ops_mem::memcpy_h2d_slice_async(
-        DeviceMutPtr::from_buf(&scratch.weights),
-        &head_weights,
-        stream,
-    )?;
+    ops_mem::memcpy_h2d_slice_async(scratch.weights.mut_ptr(), &head_weights, stream)?;
 
     // Physical blocks of the second sequence in reverse order.
     let table: Vec<i32> = (0..MAX_BLOCKS).chain((MAX_BLOCKS..blocks).rev()).collect();
     let block_table = upload(sess, &table)?;
     let state_slots = upload(sess, &[0i32, 1])?;
+    // The uploads must outlive the asynchronous kernels (a temporary would free them under them).
+    let d_token_to_seq = upload(sess, &sequences)?;
+    let d_positions = upload(sess, &positions)?;
     let batch = Glm5IndexerBatch {
         block_table: DevicePtr::from_buf(&block_table),
         state_slots: DevicePtr::from_buf(&state_slots),
-        token_to_seq: DevicePtr::from_buf(&upload(sess, &sequences)?),
-        positions: DevicePtr::from_buf(&upload(sess, &positions)?),
+        token_to_seq: DevicePtr::from_buf(&d_token_to_seq),
+        positions: DevicePtr::from_buf(&d_positions),
         num_tokens: tokens as i32,
         max_blocks_per_seq: MAX_BLOCKS,
     };

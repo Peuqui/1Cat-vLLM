@@ -30,6 +30,9 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "skinny_moe",
     "v41",
     "gdn_chunk",
+    // The KDA chunk recurrence (Volta and Turing kernel) keeps the 128 x 32 state slice in registers like
+    // gdn_chunk; the prep kernels of the same file (kda_chunk_prep/intra/inverse) stay under the default ceiling.
+    "kda_chunk_recurrent",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -387,6 +390,24 @@ Resource usage:
         assert_eq!(rows[3].regs, 144);
         assert_eq!(rows[3].status, "FAIL");
         assert!(rows[3].reason.contains("regs 144 > 128"));
+    }
+
+    #[test]
+    fn allowlists_only_the_kda_chunk_recurrence() {
+        let dump = "\
+ Function _ZN12_GLOBAL__N_126kda_chunk_recurrent_kernelEv:
+  REG:210 STACK:0 SHARED:0 LOCAL:0
+ Function _ZN6onecat4sm7525kda_chunk_recurrent_sm75_kernelEv:
+  REG:198 STACK:0 SHARED:0 LOCAL:0
+ Function _ZN12_GLOBAL__N_121kda_chunk_inverse_kernelEv:
+  REG:144 STACK:0 SHARED:0 LOCAL:0
+";
+        let rows = parse_resource_usage(dump, 128, 0);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].status, "ALLOW");
+        assert_eq!(rows[1].status, "ALLOW");
+        assert_eq!(rows[2].status, "FAIL");
+        assert!(rows[2].reason.contains("regs 144 > 128"));
     }
 
     #[test]

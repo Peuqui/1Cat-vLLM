@@ -11,16 +11,17 @@ use anyhow::{Result, bail};
 use onecat_ops::ssm as ops_ssm;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatKdaRecurrentDesc, OnecatSconvStepDesc,
-    OnecatSliceCopyDesc, OnecatStream, Session,
+    DeviceMutPtr, DevicePtr, DeviceView, OnecatKdaChunkDesc, OnecatKdaRecurrentDesc,
+    OnecatSconvStepDesc, OnecatSliceCopyDesc, OnecatStream, Session,
 };
 use onecat_plan::{
-    GLM_KDA_GATE_RANK as GATE_RANK, KdaScratchBytes, ModelConfig, kda_bfg_width, kda_scratch_bytes,
+    GLM_KDA_GATE_RANK as GATE_RANK, KdaScratchSlots, ModelConfig, kda_bfg_width, kda_scratch_bytes,
 };
 use onecat_weights::WeightArena;
 
 use super::{Glm5Exec, Glm5Workspace};
 use crate::LinearWeight;
+use crate::blocks::scratch_arena::ScratchArena;
 use crate::blocks::{GdnLayerStorage, GdnPoolConfig};
 
 /// Model-level numbers of one KDA layer, taken from `config.json`.
@@ -128,63 +129,71 @@ pub struct Glm5KdaBatch {
     pub num_tokens: i32,
 }
 
+/// How a step runs the delta rule: sequences long enough to fill chunks take the tensor-core chunk
+/// kernel, short ones (decode, verify, tails) the recurrent kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum KdaRecurrence {
+    Recurrent,
+    Chunked,
+}
+
+impl KdaRecurrence {
+    pub(super) fn for_step(batch: &Glm5KdaBatch) -> Self {
+        if ops_ssm::kda_chunk_prefill_applies(batch.num_tokens, batch.num_seqs) {
+            Self::Chunked
+        } else {
+            Self::Recurrent
+        }
+    }
+}
+
 /// Per-step activations of the KDA block, sized for `max_tokens`.
 pub struct Glm5KdaScratch {
     max_tokens: i32,
-    qkv: DeviceBuffer,
-    qkv_conv: DeviceBuffer,
-    bfg: DeviceBuffer,
-    f_a: DeviceBuffer,
-    g_a: DeviceBuffer,
-    g_raw: DeviceBuffer,
-    gate: DeviceBuffer,
-    pub(super) recurrent: DeviceBuffer,
-    normed: DeviceBuffer,
+    qkv: DeviceView,
+    qkv_conv: DeviceView,
+    bfg: DeviceView,
+    f_a: DeviceView,
+    g_a: DeviceView,
+    g_raw: DeviceView,
+    gate: DeviceView,
+    pub(super) recurrent: DeviceView,
+    normed: DeviceView,
+    /// Workspace of the chunked prefill kernel; idle in decode and verify steps.
+    pub(super) chunk: DeviceView,
 }
 
 impl Glm5KdaScratch {
+    /// A scratch with an allocation of its own.
     pub fn new(sess: &Session, spec: &Glm5KdaSpec, max_tokens: i32) -> Result<Self> {
         let bytes = kda_scratch_bytes(
             max_tokens as usize,
             spec.num_heads as usize,
             spec.head_dim as usize,
         );
-        Self::from_bytes(sess, max_tokens, &bytes)
+        let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
+        Self::from_slots(&arena, max_tokens, &slots)
     }
 
-    /// Allocates the buffers with the sizes `bytes` gives (all zero for a stage without KDA layer).
-    pub fn from_bytes(sess: &Session, max_tokens: i32, bytes: &KdaScratchBytes) -> Result<Self> {
+    /// Cuts the buffers at `slots` (all zero-sized for a stage without KDA layer).
+    pub fn from_slots(
+        arena: &ScratchArena,
+        max_tokens: i32,
+        slots: &KdaScratchSlots,
+    ) -> Result<Self> {
         Ok(Self {
             max_tokens,
-            qkv: sess.alloc_buffer(bytes.qkv)?,
-            qkv_conv: sess.alloc_buffer(bytes.qkv_conv)?,
-            bfg: sess.alloc_buffer(bytes.bfg)?,
-            f_a: sess.alloc_buffer(bytes.f_a)?,
-            g_a: sess.alloc_buffer(bytes.g_a)?,
-            g_raw: sess.alloc_buffer(bytes.g_raw)?,
-            gate: sess.alloc_buffer(bytes.gate)?,
-            recurrent: sess.alloc_buffer(bytes.recurrent)?,
-            normed: sess.alloc_buffer(bytes.normed)?,
+            qkv: arena.view(slots.qkv)?,
+            qkv_conv: arena.view(slots.qkv_conv)?,
+            bfg: arena.view(slots.bfg)?,
+            f_a: arena.view(slots.f_a)?,
+            g_a: arena.view(slots.g_a)?,
+            g_raw: arena.view(slots.g_raw)?,
+            gate: arena.view(slots.gate)?,
+            recurrent: arena.view(slots.recurrent)?,
+            normed: arena.view(slots.normed)?,
+            chunk: arena.view(slots.chunk)?,
         })
-    }
-
-    /// Bytes allocated, for the comparison with the planner's formula.
-    #[cfg(test)]
-    pub(super) fn allocated_bytes(&self) -> usize {
-        [
-            &self.qkv,
-            &self.qkv_conv,
-            &self.bfg,
-            &self.f_a,
-            &self.g_a,
-            &self.g_raw,
-            &self.gate,
-            &self.recurrent,
-            &self.normed,
-        ]
-        .iter()
-        .map(|buffer| buffer.len())
-        .sum()
     }
 }
 
@@ -274,10 +283,10 @@ impl Glm5KdaLayer {
         self.recur(scratch, state, batch, num_tokens, stream)?;
         let spec = &self.spec;
         ops_ssm::kda_gated_rmsnorm(
-            DevicePtr::from_buf(&scratch.recurrent),
-            DevicePtr::from_buf(&scratch.gate),
+            scratch.recurrent.ptr(),
+            scratch.gate.ptr(),
             self.o_norm_weight,
-            DeviceMutPtr::from_buf(&scratch.normed),
+            scratch.normed.mut_ptr(),
             num_tokens * spec.num_heads,
             spec.rms_eps,
             stream,
@@ -392,6 +401,8 @@ impl Glm5KdaLayer {
         )
     }
 
+    /// The delta rule over the step. An error of the chunk kernel (workspace, gate floor) is the
+    /// step's error: the recurrent kernel is not a stand-in for it.
     fn recur(
         &self,
         scratch: &Glm5KdaScratch,
@@ -401,27 +412,54 @@ impl Glm5KdaLayer {
         stream: OnecatStream,
     ) -> Result<()> {
         let spec = &self.spec;
-        ops_ssm::kda_recurrent_forward(
-            &OnecatKdaRecurrentDesc {
-                qkv: scratch.qkv_conv.as_ptr(),
-                g_raw: scratch.g_raw.as_ptr(),
-                beta_raw: scratch.bfg.as_ptr(),
-                a_log: self.a_log.as_ptr(),
-                dt_bias: self.dt_bias.as_ptr(),
-                ssm_state: state.ssm.as_mut_ptr(),
-                state_slots: batch.state_slots.as_ptr().cast(),
-                query_start_loc: batch.query_start_loc.as_ptr().cast(),
-                output: scratch.recurrent.as_mut_ptr(),
-                num_seqs: batch.num_seqs,
-                num_tokens,
-                num_heads: spec.num_heads,
-                head_dim: spec.head_dim,
-                qkv_row_stride: 3 * spec.inner(),
-                beta_row_stride: spec.bfg_width(),
-                lower_bound: spec.gate_lower_bound,
-                scale: (spec.head_dim as f32).powf(-0.5),
-            },
-            stream,
-        )
+        let scale = (spec.head_dim as f32).powf(-0.5);
+        match KdaRecurrence::for_step(batch) {
+            KdaRecurrence::Recurrent => ops_ssm::kda_recurrent_forward(
+                &OnecatKdaRecurrentDesc {
+                    qkv: scratch.qkv_conv.as_ptr(),
+                    g_raw: scratch.g_raw.as_ptr(),
+                    beta_raw: scratch.bfg.as_ptr(),
+                    a_log: self.a_log.as_ptr(),
+                    dt_bias: self.dt_bias.as_ptr(),
+                    ssm_state: state.ssm.as_mut_ptr(),
+                    state_slots: batch.state_slots.as_ptr().cast(),
+                    query_start_loc: batch.query_start_loc.as_ptr().cast(),
+                    output: scratch.recurrent.as_mut_ptr(),
+                    num_seqs: batch.num_seqs,
+                    num_tokens,
+                    num_heads: spec.num_heads,
+                    head_dim: spec.head_dim,
+                    qkv_row_stride: 3 * spec.inner(),
+                    beta_row_stride: spec.bfg_width(),
+                    lower_bound: spec.gate_lower_bound,
+                    scale,
+                },
+                stream,
+            ),
+            KdaRecurrence::Chunked => ops_ssm::kda_chunk_prefill_forward(
+                &OnecatKdaChunkDesc {
+                    qkv: scratch.qkv_conv.as_ptr(),
+                    g_raw: scratch.g_raw.as_ptr(),
+                    beta_raw: scratch.bfg.as_ptr(),
+                    a_log: self.a_log.as_ptr(),
+                    dt_bias: self.dt_bias.as_ptr(),
+                    ssm_state: state.ssm.as_mut_ptr(),
+                    state_slots: batch.state_slots.as_ptr().cast(),
+                    query_start_loc: batch.query_start_loc.as_ptr().cast(),
+                    output: scratch.recurrent.as_mut_ptr(),
+                    workspace: scratch.chunk.as_mut_ptr(),
+                    workspace_bytes: scratch.chunk.len(),
+                    num_seqs: batch.num_seqs,
+                    num_tokens,
+                    num_heads: spec.num_heads,
+                    head_dim: spec.head_dim,
+                    qkv_row_stride: 3 * spec.inner(),
+                    beta_row_stride: spec.bfg_width(),
+                    lower_bound: spec.gate_lower_bound,
+                    scale,
+                },
+                stream,
+            ),
+        }
     }
 }

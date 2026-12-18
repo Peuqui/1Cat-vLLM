@@ -15,6 +15,7 @@ pub mod lm_head_quant;
 pub mod lora;
 pub mod moe_dispatch;
 pub mod nvfp4_experts;
+pub mod scratch_arena;
 pub mod spec_driver;
 pub mod spec_selector;
 pub mod spec_timing;

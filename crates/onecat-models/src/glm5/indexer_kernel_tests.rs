@@ -237,16 +237,17 @@ fn pooled_keys_match_the_cpu_reference_across_chunks() -> Result<()> {
         }
         let tokens = positions.len();
         let pooled = sess.alloc_buffer(tokens * DIM * 2)?;
+        // The uploads must outlive the asynchronous kernel (a temporary would free them under it).
+        let d_keys = upload(&sess, &key_rows)?;
+        let d_gates = upload(&sess, &gate_rows)?;
+        let d_positions = upload(&sess, &positions)?;
+        let d_token_to_seq = upload(&sess, &token_to_seq)?;
         let desc = OnecatGlmKpoolDesc {
-            k_fp16: DevicePtr::from_buf(&upload(&sess, &key_rows)?).as_ptr(),
-            gate_fp16: DevicePtr::from_buf(&upload(&sess, &gate_rows)?).as_ptr(),
+            k_fp16: DevicePtr::from_buf(&d_keys).as_ptr(),
+            gate_fp16: DevicePtr::from_buf(&d_gates).as_ptr(),
             ape_fp16: DevicePtr::from_buf(&ape_buf).as_ptr(),
-            positions: DevicePtr::from_buf(&upload(&sess, &positions)?)
-                .as_ptr()
-                .cast(),
-            token_to_seq: DevicePtr::from_buf(&upload(&sess, &token_to_seq)?)
-                .as_ptr()
-                .cast(),
+            positions: DevicePtr::from_buf(&d_positions).as_ptr().cast(),
+            token_to_seq: DevicePtr::from_buf(&d_token_to_seq).as_ptr().cast(),
             state_slots: DevicePtr::from_buf(&state_slots).as_ptr().cast(),
             ring_k_fp16: DeviceMutPtr::from_buf(&ring_k).as_mut_ptr(),
             ring_gate_fp16: DeviceMutPtr::from_buf(&ring_gate).as_mut_ptr(),
@@ -293,13 +294,11 @@ fn expansion_lists_pool_tokens_and_the_tail() -> Result<()> {
         0, 1, 2, 3, 4,
     ];
     let out = sess.alloc_buffer(positions.len() * width * 4)?;
+    // The uploads must outlive the asynchronous kernel (a temporary would free them under it).
+    let (d_pool_topk, d_positions) = (upload(&sess, &pool_topk)?, upload(&sess, &positions)?);
     let desc = OnecatGlmKpoolExpandDesc {
-        pool_topk: DevicePtr::from_buf(&upload(&sess, &pool_topk)?)
-            .as_ptr()
-            .cast(),
-        positions: DevicePtr::from_buf(&upload(&sess, &positions)?)
-            .as_ptr()
-            .cast(),
+        pool_topk: DevicePtr::from_buf(&d_pool_topk).as_ptr().cast(),
+        positions: DevicePtr::from_buf(&d_positions).as_ptr().cast(),
         out_topk: DeviceMutPtr::from_buf(&out).as_mut_ptr().cast(),
         num_rows: positions.len() as i32,
         topk_pools: topk_pools as i32,

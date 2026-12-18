@@ -15,11 +15,11 @@ use onecat_ops::linear as ops_linear;
 use onecat_ops::mla as ops_mla;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::{
-    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatGemmFp16HeadBatchedDesc, OnecatMlaAttnDesc,
-    OnecatPagedLatentWriteDesc, OnecatRmsNormDesc, OnecatStream, Session,
+    DeviceBuffer, DeviceMutPtr, DevicePtr, DeviceView, OnecatGemmFp16HeadBatchedDesc,
+    OnecatMlaAttnDesc, OnecatPagedLatentWriteDesc, OnecatRmsNormDesc, OnecatStream, Session,
 };
 use onecat_plan::{
-    INDEXER_SCORES_BUDGET_BYTES, MlaDims, MlaScratchBytes, ModelConfig, mla_scratch_bytes,
+    INDEXER_SCORES_BUDGET_BYTES, MlaDims, MlaScratchSlots, ModelConfig, mla_scratch_bytes,
 };
 use onecat_weights::WeightArena;
 
@@ -28,6 +28,7 @@ use super::{
     Glm5IndexerSpec, Glm5Workspace,
 };
 use crate::LinearWeight;
+use crate::blocks::scratch_arena::ScratchArena;
 
 /// Model-level numbers of one MLA layer, taken from `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -144,19 +145,20 @@ impl Glm5MlaBatch {
 /// Per-step activations of the MLA block, sized for `max_tokens`.
 pub struct Glm5MlaScratch {
     max_tokens: i32,
-    q_a: DeviceBuffer,
-    q_a_normed: DeviceBuffer,
-    kv_c: DeviceBuffer,
-    q: DeviceBuffer,
-    q_latent: DeviceBuffer,
-    o_latent: DeviceBuffer,
-    o_heads: DeviceBuffer,
-    attn_workspace: DeviceBuffer,
+    q_a: DeviceView,
+    q_a_normed: DeviceView,
+    kv_c: DeviceView,
+    q: DeviceView,
+    q_latent: DeviceView,
+    o_latent: DeviceView,
+    o_heads: DeviceView,
+    attn_workspace: DeviceView,
     indexer: Glm5IndexerScratch,
 }
 
 impl Glm5MlaScratch {
-    /// `max_context` bounds the positions the indexer scores.
+    /// `max_context` bounds the positions the indexer scores. The scratch has an allocation of
+    /// its own, the indexer's buffers included.
     pub fn new(
         sess: &Session,
         spec: &Glm5MlaSpec,
@@ -167,55 +169,36 @@ impl Glm5MlaScratch {
             spec.indexer
                 .scratch_bytes(max_tokens, max_context, INDEXER_SCORES_BUDGET_BYTES);
         let bytes = mla_scratch_bytes(max_tokens as usize, &spec.dims(), indexer_bytes);
-        let indexer = Glm5IndexerScratch::from_bytes(
-            sess,
-            max_tokens,
-            max_pools,
-            score_rows,
-            &bytes.indexer,
-        )?;
-        Self::from_bytes(sess, max_tokens, &bytes, indexer)
+        let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
+        Self::from_slots(&arena, max_tokens, max_pools, score_rows, &slots)
     }
 
-    /// Allocates the buffers with the sizes `bytes` gives (all zero for a stage without MLA layer);
-    /// `indexer` is the layer's indexer scratch, allocated with `bytes.indexer`.
-    pub fn from_bytes(
-        sess: &Session,
+    /// Cuts the buffers at `slots` (all zero-sized for a stage without MLA layer).
+    pub fn from_slots(
+        arena: &ScratchArena,
         max_tokens: i32,
-        bytes: &MlaScratchBytes,
-        indexer: Glm5IndexerScratch,
+        max_pools: i32,
+        score_rows: i32,
+        slots: &MlaScratchSlots,
     ) -> Result<Self> {
         Ok(Self {
             max_tokens,
-            q_a: sess.alloc_buffer(bytes.q_a)?,
-            q_a_normed: sess.alloc_buffer(bytes.q_a_normed)?,
-            kv_c: sess.alloc_buffer(bytes.kv_c)?,
-            q: sess.alloc_buffer(bytes.q)?,
-            q_latent: sess.alloc_buffer(bytes.q_latent)?,
-            o_latent: sess.alloc_buffer(bytes.o_latent)?,
-            o_heads: sess.alloc_buffer(bytes.o_heads)?,
-            attn_workspace: sess.alloc_buffer(bytes.attn_workspace)?,
-            indexer,
+            q_a: arena.view(slots.q_a)?,
+            q_a_normed: arena.view(slots.q_a_normed)?,
+            kv_c: arena.view(slots.kv_c)?,
+            q: arena.view(slots.q)?,
+            q_latent: arena.view(slots.q_latent)?,
+            o_latent: arena.view(slots.o_latent)?,
+            o_heads: arena.view(slots.o_heads)?,
+            attn_workspace: arena.view(slots.attn_workspace)?,
+            indexer: Glm5IndexerScratch::from_slots(
+                arena,
+                max_tokens,
+                max_pools,
+                score_rows,
+                &slots.indexer,
+            )?,
         })
-    }
-
-    /// Bytes allocated, for the comparison with the planner's formula.
-    #[cfg(test)]
-    pub(super) fn allocated_bytes(&self) -> usize {
-        [
-            &self.q_a,
-            &self.q_a_normed,
-            &self.kv_c,
-            &self.q,
-            &self.q_latent,
-            &self.o_latent,
-            &self.o_heads,
-            &self.attn_workspace,
-        ]
-        .iter()
-        .map(|buffer| buffer.len())
-        .sum::<usize>()
-            + self.indexer.allocated_bytes()
     }
 }
 
@@ -310,7 +293,7 @@ impl Glm5MlaLayer {
             &cache.indexer,
             &batch.indexer(),
             x,
-            DevicePtr::from_buf(&scratch.q_a_normed),
+            scratch.q_a_normed.ptr(),
         )?;
         self.write_latent(scratch, cache, batch, stream)?;
         self.attend(sess, scratch, cache, batch, stream)?;
@@ -340,7 +323,7 @@ impl Glm5MlaLayer {
         } = *exec;
         let spec = &self.spec;
         let ws = workspace.ptr();
-        let rms = |input: &DeviceBuffer, weight: DevicePtr, output: &DeviceBuffer, width: i32| {
+        let rms = |input: &DeviceView, weight: DevicePtr, output: &DeviceView, width: i32| {
             ops_norm::rms_norm_fp16(
                 &OnecatRmsNormDesc {
                     input: input.as_ptr(),

@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: Apache-2.0
+// GPU test of the stage scratch arena (`onecat-plan/src/scratch_layout.rs`): buffers of different
+// phases (KDA, MLA, dense MLP, MoE) share memory, so a layer must not read what an earlier layer
+// left there. Layers 0..4 of the real checkpoint (three KDA layers with a dense MLP, one MLA layer
+// with a MoE) run as one stage over steps of 66, 1, 3 and 64 tokens (the chunked KDA prefill and
+// the recurrence step both run), and the whole scratch except the streams is overwritten with
+// NaN (0xFF bytes) or with huge finite values (0x7F bytes) before every layer. The streams after
+// every step must equal those of the run that left the scratch alone, bit for bit. The blocks
+// themselves are checked against CPU references by their own tests (`kda_tests`, `moe_tests`,
+// `layer_tests`, `layer_mla_tests`), which run through the same views.
+//
+// `GLM_CHECKPOINT_DIR`, `GLM5_TEST_PACK_DIR` and `GLM5_TEST_GPU` as in `stage_tests`; skipped when
+// `GLM_CHECKPOINT_DIR` is unset.
+
+use anyhow::Result;
+use onecat_ops::mem as ops_mem;
+use onecat_plan::ModelConfig;
+
+use super::stage_tests::{
+    StepBuffers, capacity, checkpoint, load_arena, read_streams, session, stage_of, token_ids,
+};
+use super::test_support::Gpu;
+use super::{Glm5LayerSpec, Glm5StageScratch};
+
+const STEPS: [usize; 4] = [66, 1, 3, 64];
+
+/// The streams after each step, as raw bits, with the scratch overwritten by `poison` before every
+/// layer (`None` leaves it alone).
+fn run_steps(poison: Option<i32>) -> Result<Vec<Vec<u32>>> {
+    let Some(checkpoint) = checkpoint() else {
+        return Ok(Vec::new());
+    };
+    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let spec = Glm5LayerSpec::from_model_config(&cfg);
+    let hidden = spec.hc.hidden_size as usize;
+    let sess = session()?;
+    let stream = sess.compute_stream();
+    let arena = load_arena(&sess, &checkpoint, "4,41", 0)?;
+    let cap = capacity(*STEPS.iter().max().unwrap_or(&1) as i32);
+    let stage = stage_of(&sess, &arena, &cfg, &spec, 0..4, &cap, stream)?;
+    let layers = stage.stage.scratch_layers();
+    assert!(layers.has_kda && layers.has_mla && layers.has_dense && layers.has_moe);
+    let gpu = Gpu {
+        sess: &sess,
+        arena: &arena,
+    };
+
+    let ids = token_ids(STEPS.iter().sum(), cfg.vocab_size);
+    let mut consumed = 0usize;
+    let mut streams_per_step = Vec::new();
+    for &tokens in &STEPS {
+        let buffers = StepBuffers::new(&sess, &ids[consumed..consumed + tokens], consumed)?;
+        let scratch: &Glm5StageScratch = &stage.scratch;
+        stage.stage.forward_with(
+            &sess,
+            scratch,
+            &stage.state,
+            &buffers.batch(tokens),
+            buffers.token_ids(),
+            stream,
+            |_layer| match poison {
+                Some(value) => scratch.poison_except_streams(value, stream),
+                None => Ok(()),
+            },
+        )?;
+        ops_mem::stream_sync(stream)?;
+        let streams = read_streams(&gpu, scratch, tokens, hidden)?;
+        assert!(streams.iter().all(|v| v.is_finite()), "non-finite streams");
+        streams_per_step.push(streams.iter().map(|v| v.to_bits()).collect());
+        consumed += tokens;
+    }
+    Ok(streams_per_step)
+}
+
+#[test]
+fn poisoned_scratch_gives_the_same_streams_as_untouched_scratch() -> Result<()> {
+    let untouched = run_steps(None)?;
+    for (poison, what) in [(0xFF, "NaN"), (0x7F, "huge finite")] {
+        let poisoned = run_steps(Some(poison))?;
+        assert_eq!(poisoned.len(), untouched.len());
+        for (step, (a, b)) in untouched.iter().zip(&poisoned).enumerate() {
+            let differing = a.iter().zip(b).filter(|(x, y)| x != y).count();
+            eprintln!(
+                "step {step} ({} tokens), scratch overwritten with {what}: {differing} of {} values differ",
+                STEPS[step],
+                a.len()
+            );
+            assert_eq!(differing, 0, "step {step}, {what}");
+        }
+    }
+    Ok(())
+}
