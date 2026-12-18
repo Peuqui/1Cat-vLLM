@@ -297,6 +297,13 @@ pub fn verify_step_tokens(sequences: usize, mtp_steps: usize) -> usize {
 /// cap.
 pub(crate) const MAX_PREFIX_SNAPSHOT_SLOTS: usize = 16;
 
+/// Most snapshot slots a `HybridGdnPool` holds, the hard limit of its slot count whatever budget it
+/// is given. The planner's own cap above is a default and only the GLM floor of one slot per
+/// sequence may exceed it, so that floor has to stay within this limit.
+pub const MAX_PREFIX_POOL_SLOTS: usize = 256;
+
+const _: () = assert!(MAX_PREFIX_SNAPSHOT_SLOTS <= MAX_PREFIX_POOL_SLOTS);
+
 /// Prefix-cache snapshot slots of the recurrent state: a 384 MiB budget, at most
 /// `MAX_PREFIX_SNAPSHOT_SLOTS` slots.
 pub(crate) fn prefix_snapshot_slots(config: &EngineConfig, slot_bytes: u64) -> u64 {

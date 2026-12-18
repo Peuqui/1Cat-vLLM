@@ -13,7 +13,9 @@ use crate::capacity::{
     MIN_KV_BLOCKS, VramBudget, blocks_for_context, loaded_kv_bytes, native_context_tokens,
 };
 use crate::config::{DEFAULT_PREFIX_SNAPSHOT_SLOTS, EngineConfig};
-use crate::generic_budget::{MAX_PREFIX_SNAPSHOT_SLOTS, compute_generic_vram_budget};
+use crate::generic_budget::{
+    MAX_PREFIX_POOL_SLOTS, MAX_PREFIX_SNAPSHOT_SLOTS, compute_generic_vram_budget,
+};
 use crate::glm_budget::glm_stage_budget;
 use crate::glm_weights::GlmWeightLayout;
 use crate::model_config::{LayerKind, ModelConfig, ModelFamily};
@@ -429,6 +431,13 @@ pub(crate) fn plan_pp_stages(
         return plan_with(0);
     }
     let floor = config.max_concurrency;
+    if floor > MAX_PREFIX_POOL_SLOTS {
+        bail!(
+            "the prefix cache needs one snapshot slot per sequence, but max_concurrency {floor} \
+             exceeds the {MAX_PREFIX_POOL_SLOTS} slots a pool holds; lower the concurrency or \
+             disable the prefix cache"
+        );
+    }
     let wanted = floor.max(DEFAULT_PREFIX_SNAPSHOT_SLOTS);
     let ceiling = wanted.max(MAX_PREFIX_SNAPSHOT_SLOTS);
     let mut best = plan_with(floor)?;

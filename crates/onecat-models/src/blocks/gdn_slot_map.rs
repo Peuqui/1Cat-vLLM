@@ -6,6 +6,7 @@
 // scheduler protocol changes.
 
 use anyhow::{Result, bail};
+use onecat_plan::MAX_PREFIX_POOL_SLOTS;
 use tracing::warn;
 
 /// Computes dedicated GDN prefix-cache snapshot slot count within `budget_bytes`.
@@ -22,7 +23,7 @@ pub fn compute_prefix_gdn_slots(
     let per_slot = num_gdn_layers.saturating_mul(conv_slot_bytes.saturating_add(ssm_slot_bytes));
     budget_bytes
         .checked_div(per_slot)
-        .map_or(16, |slots| slots.min(256))
+        .map_or(16, |slots| slots.min(MAX_PREFIX_POOL_SLOTS))
 }
 
 /// Dynamically sizes the dedicated GDN prefix-cache snapshot pool from available post-base VRAM.
@@ -67,9 +68,9 @@ pub fn compute_dynamic_prefix_gdn_slots_with_kv_floor(
     // MiB on unused GDN snapshots while KV cache falls short of `max_batch * 128K` / `max_context`.
     const TIGHT_POST_BASE_BYTES: usize = 6 * 1024 * 1024 * 1024;
     let max_slots = if free_vram_after_base_bytes < TIGHT_POST_BASE_BYTES {
-        max_batch.saturating_mul(2).clamp(8, 256)
+        max_batch.saturating_mul(2).clamp(8, MAX_PREFIX_POOL_SLOTS)
     } else {
-        max_batch.saturating_mul(6).clamp(64, 256)
+        max_batch.saturating_mul(6).clamp(64, MAX_PREFIX_POOL_SLOTS)
     };
     let base_slots = (base_budget / per_slot).min(max_slots);
     let desired_warm = max_batch.saturating_add(2).min(max_slots);

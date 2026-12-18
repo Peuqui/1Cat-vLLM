@@ -47,7 +47,7 @@ pub use config::{
     DEFAULT_PREFILL_OVERLAP_MIN_TOKENS, DEFAULT_PREFIX_SNAPSHOT_SLOTS, EngineConfig, HostMemory,
     KvCodecKind,
 };
-pub use generic_budget::verify_step_tokens;
+pub use generic_budget::{MAX_PREFIX_POOL_SLOTS, verify_step_tokens};
 pub use glm_budget::{
     GLM_KV_SCALE_GROUP, INDEXER_SCORES_BUDGET_BYTES, check_kv_scale_width, glm_indexer_owned,
     glm_kv_scale_bytes, glm_kv_value_bytes, glm_max_batch, glm_state_slots, glm_step_tokens,

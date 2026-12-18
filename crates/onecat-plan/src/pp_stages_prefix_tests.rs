@@ -266,3 +266,22 @@ fn glm_stage_without_a_kda_layer_fails_loudly_with_the_prefix_cache() {
     assert!(error.contains("holds no KDA layer"), "{error}");
     plan_with(0).unwrap();
 }
+
+/// The floor of one snapshot slot per sequence cannot exceed what a pool holds: the planner refuses
+/// the request instead of planning slots the pool then cuts back to its limit.
+#[test]
+fn glm_floor_of_one_slot_per_sequence_must_fit_the_pool_limit() {
+    let error = five_card_plan(0, crate::MAX_PREFIX_POOL_SLOTS + 1, true)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("slots a pool holds"), "{error}");
+    // Without the prefix cache no snapshot slot is asked for.
+    let cacheless = five_card_plan(0, crate::MAX_PREFIX_POOL_SLOTS + 1, false);
+    assert!(
+        cacheless.is_ok()
+            || !cacheless
+                .unwrap_err()
+                .to_string()
+                .contains("slots a pool holds")
+    );
+}
