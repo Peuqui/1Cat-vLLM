@@ -162,6 +162,8 @@ impl Glm5MoeLayer {
         }
         let spec = &self.spec;
         self.route(sess, scratch, x, num_tokens, stream)?;
+        #[cfg(test)]
+        route_trace::record(scratch, num_tokens, spec.top_k, stream)?;
         self.shared.forward(exec, &scratch.shared, x, num_tokens)?;
         self.experts.forward(
             sess,
@@ -276,4 +278,54 @@ fn prepack_experts(
         );
     }
     Ok(())
+}
+
+/// What the router of every MoE layer picked, for tests that compare two runs of the same tokens:
+/// a top-8 choice is a discrete decision, so a score gap below the noise of the two runs sends a
+/// token to other experts and its row, with everything that reads it later, differs by far more
+/// than the noise.
+#[cfg(test)]
+pub(super) mod route_trace {
+    use std::cell::RefCell;
+
+    use anyhow::Result;
+    use onecat_ops::OnecatStream;
+    use onecat_ops::mem as ops_mem;
+
+    use super::Glm5MoeScratch;
+
+    thread_local! {
+        static TRACE: RefCell<Option<Vec<Vec<i32>>>> = const { RefCell::new(None) };
+    }
+
+    /// Starts recording; the lists of an earlier recording are dropped.
+    pub(in crate::glm5) fn start() {
+        TRACE.with(|trace| *trace.borrow_mut() = Some(Vec::new()));
+    }
+
+    /// The recorded `[tokens, top_k]` expert ids, one list per MoE layer call in call order;
+    /// recording stops.
+    pub(in crate::glm5) fn take() -> Vec<Vec<i32>> {
+        TRACE.with(|trace| trace.borrow_mut().take().unwrap_or_default())
+    }
+
+    pub(super) fn record(
+        scratch: &Glm5MoeScratch,
+        tokens: i32,
+        top_k: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if TRACE.with(|trace| trace.borrow().is_none()) {
+            return Ok(());
+        }
+        let mut ids = vec![0i32; (tokens * top_k) as usize];
+        ops_mem::memcpy_d2h_slice_async(&mut ids, scratch.expert_ids.ptr(), stream)?;
+        ops_mem::stream_sync(stream)?;
+        TRACE.with(|trace| {
+            if let Some(lists) = trace.borrow_mut().as_mut() {
+                lists.push(ids);
+            }
+        });
+        Ok(())
+    }
 }

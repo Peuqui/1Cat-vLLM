@@ -13,9 +13,14 @@
 //
 // P and Q run the same kernels on the same shapes, so everything after A must be bit-identical:
 // the streams or logits, the KDA state, the latent and pooled-key blocks of B. R takes another
-// chunking of the same tokens, so it is compared within `ONE_PIECE_REL_RMS`. A boundary inside a
-// pool shows why the snapshot needs no ring: the control run restores at one and the pooled key of
-// the pool it splits comes out different.
+// chunking of the same tokens, so it is compared within `ONE_PIECE_REL_RMS` as long as the router
+// of every MoE layer picks the same experts for every token in P and in R. The two chunkings round
+// differently (and the INT8 latent cache turns a changed rounding of a cached row into one INT8
+// step now and then); a top-8 choice whose score gap is below that noise goes to other experts,
+// and the token's row and everything that reads it later differs by several percent. Such a case
+// says nothing about the chunking and is not compared; `MIN_CLEAN_CASES` of the cases must be
+// free of it. A boundary inside a pool shows why the snapshot needs no ring: the control run
+// restores at one and the pooled key of the pool it splits comes out different.
 //
 // * first stage: layers 0..4 (KDA x3, sparse MLA), streams compared;
 // * last stage: layers 43..45 (sparse MLA, KDA) and the LM head, logits compared.
@@ -29,6 +34,7 @@ use onecat_plan::{
     LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig, glm_state_slots, mla_slot_bytes,
 };
 
+use super::moe::route_trace;
 use super::runner_tests::{BLOCK_SIZE, STREAMS, empty_step};
 use super::stage_tests::{checkpoint, load_arena, session, token_ids};
 use super::test_support::{activations, download, f16_to_f32, rel_rms};
@@ -44,8 +50,19 @@ const TABLE_BLOCKS: usize = 10;
 const SEQUENCES: usize = 3;
 const DECODE_STEPS: usize = 2;
 /// Largest relative RMS difference between prefilling A + B in one step and in two (the chunk
-/// kernel splits the same tokens into other tiles); largest measured 6.7e-4 on V100 and on RTX 8000, three times below the bound.
+/// kernel splits the same tokens into other tiles) in a case with the same experts everywhere.
+/// With the FP16 latent cache the largest measured was 6.7e-4 on V100 and on RTX 8000, three times
+/// below the bound. The INT8 latent cache lifts the noise of the router logits between the two
+/// chunkings from 4.2e-4 to 1.0e-3 (mean relative difference over the tokens of the last stage on
+/// V100 at A 64 + B 80), and the largest difference of a case of `ONE_PIECE_CASES` without other
+/// experts is 1.4e-3 (RTX 8000, last stage, A 64 + B 17).
 const ONE_PIECE_REL_RMS: f32 = 2e-3;
+/// Cases of one stage (A tokens cached, B tokens after them); A is a multiple of the block size.
+/// Chunked prefill resuming from chunked, from the recurrent kernel, and the other way round.
+const ONE_PIECE_CASES: [(usize, usize); 6] =
+    [(64, 80), (16, 100), (64, 17), (32, 96), (48, 32), (16, 128)];
+/// Cases that must show no router flip, or the stage compared nothing.
+const MIN_CLEAN_CASES: usize = 3;
 
 /// A prompt's tokens and, for a stage without embedding, the streams the previous stage hands
 /// over for each token.
@@ -69,6 +86,13 @@ struct Output {
 struct Place {
     slot: i32,
     table: Vec<i32>,
+}
+
+/// What the one-piece run R showed against the two-step run P in one case.
+struct OnePiece {
+    rel: f32,
+    /// `(MoE layer of the stage, token)` where R and P picked other experts.
+    flips: Vec<(usize, usize)>,
 }
 
 fn runner_config() -> Glm5RunnerConfig {
@@ -198,6 +222,40 @@ fn pooled_key(runner: &Glm5Runner, sess: &Session, block: i32, pool: usize) -> R
     unreachable!("the stage has no MLA layer");
 }
 
+/// Where the router picked other experts in R than in P: `(MoE layer, token)`. `routes_a` and
+/// `routes_b` are the lists P's two steps recorded (A and B tokens), `routes_r` those of R, one list
+/// of `top_k` expert ids per token for every MoE layer of the stage.
+fn routing_flips(
+    routes_a: &[Vec<i32>],
+    routes_b: &[Vec<i32>],
+    routes_r: &[Vec<i32>],
+    a: usize,
+) -> Vec<(usize, usize)> {
+    assert!(!routes_r.is_empty(), "the stage ran no MoE layer");
+    assert_eq!(routes_a.len(), routes_r.len(), "MoE layers in A");
+    assert_eq!(routes_b.len(), routes_r.len(), "MoE layers in B");
+    let sorted = |ids: &[i32]| {
+        let mut ids = ids.to_vec();
+        ids.sort_unstable();
+        ids
+    };
+    let mut flips = Vec::new();
+    for (layer, r) in routes_r.iter().enumerate() {
+        let top_k = routes_a[layer].len() / a;
+        for (token, picked) in r.chunks_exact(top_k).enumerate() {
+            let p = if token < a {
+                &routes_a[layer][token * top_k..][..top_k]
+            } else {
+                &routes_b[layer][(token - a) * top_k..][..top_k]
+            };
+            if sorted(p) != sorted(picked) {
+                flips.push((layer, token));
+            }
+        }
+    }
+    flips
+}
+
 fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
     a.iter().zip(b).position(|(x, y)| x != y)
 }
@@ -246,7 +304,7 @@ fn compare_runs(
     prompt: &Prompt,
     a: usize,
     b: usize,
-) -> Result<()> {
+) -> Result<OnePiece> {
     let total = a + b;
     let blocks_of_a = a / BLOCK_SIZE;
     let p = Place {
@@ -287,9 +345,13 @@ fn compare_runs(
     )?;
 
     // P.
+    route_trace::start();
     execute(runner, sess, prompt, 0..a, &p, true)?;
+    let routes_a = route_trace::take();
     runner.save_gdn_states(&[(p.slot, snapshot)], stream)?;
+    route_trace::start();
     let p_b = execute(runner, sess, prompt, a..total, &p, false)?;
+    let routes_b = route_trace::take();
     let p_state = kda_state(runner, sess, p.slot)?;
     // The blocks B fills completely; the last block is partly stale in every run.
     let full_blocks = blocks_of_a..total / BLOCK_SIZE;
@@ -326,7 +388,9 @@ fn compare_runs(
     }
 
     // R.
+    route_trace::start();
     let r_all = execute(runner, sess, prompt, 0..total, &r, true)?;
+    let flips = routing_flips(&routes_a, &routes_b, &route_trace::take(), a);
     let (got, want) = if r_all.streams.is_empty() {
         (f16_values(&r_all.logits), f16_values(&p_b.logits))
     } else {
@@ -337,13 +401,10 @@ fn compare_runs(
     };
     let rel = rel_rms(&got, &want);
     eprintln!(
-        "A {a} + B {b}: P and Q bit-identical (B output, KDA state, KV blocks of B, {DECODE_STEPS} decode steps); one piece differs by {rel:e} relative RMS"
+        "A {a} + B {b}: P and Q bit-identical (B output, KDA state, KV blocks of B, {DECODE_STEPS} decode steps); one piece differs by {rel:e} relative RMS, other experts at {} (MoE layer, token): {flips:?}",
+        flips.len()
     );
-    assert!(
-        rel < ONE_PIECE_REL_RMS,
-        "A + B in one step differs from A then B by {rel}"
-    );
-    Ok(())
+    Ok(OnePiece { rel, flips })
 }
 
 /// The pooled key of the pool that holds the first position after a snapshot (position `a`), in Q
@@ -442,10 +503,23 @@ fn run_stage(split: &str, stage: usize) -> Result<()> {
     }
     assert_eq!(runner.gdn_prefix_slot_start(), MAX_BATCH as i32 + 1);
     let prompt = prompt_of(&runner, &cfg, MAX_STEP_TOKENS);
-    // Chunked prefill resuming from chunked, from the recurrent kernel, and the other way round.
-    for (a, b) in [(64, 80), (16, 100), (64, 17)] {
-        compare_runs(&mut runner, &sess, &prompt, a, b)?;
+    let mut clean = 0;
+    for (a, b) in ONE_PIECE_CASES {
+        let one_piece = compare_runs(&mut runner, &sess, &prompt, a, b)?;
+        if one_piece.flips.is_empty() {
+            assert!(
+                one_piece.rel < ONE_PIECE_REL_RMS,
+                "A {a} + B {b} in one step differs from A then B by {} with the same experts everywhere",
+                one_piece.rel
+            );
+            clean += 1;
+        }
     }
+    assert!(
+        clean >= MIN_CLEAN_CASES,
+        "only {clean} of {} cases kept the router's experts between the chunkings",
+        ONE_PIECE_CASES.len()
+    );
     let (aligned_p, aligned_q) = pool_key_after_snapshot(&mut runner, &sess, &prompt, 64)?;
     assert_same("pooled key at a pool edge", &aligned_q, &aligned_p);
     Ok(())
