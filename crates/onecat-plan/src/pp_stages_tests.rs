@@ -178,10 +178,23 @@ fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
     // The split maximises the smallest block count; the 48 GiB cards take the most layers.
     assert_eq!(pp.layer_counts(), vec![9, 7, 7, 11, 11]);
     assert_eq!(pp.bottleneck_stage, 4);
-    assert_eq!(pp.num_kv_blocks(), 4_527);
-    // From the default 4096 the planner halves the chunk until the bottleneck holds KV; with the
-    // embedding in VRAM that takes the smallest chunk.
-    assert_eq!(plan.prefill_chunk, 512);
+    // The scratch arena (buffers of different phases share memory) frees enough for the planner
+    // to keep a chunk of 1024 tokens (4 264 blocks); started at 512 as before the arena, the same
+    // plan holds 8 127 blocks, against 4 527 with the scratch summed up (6 136 before the chunked
+    // KDA prefill).
+    assert_eq!(plan.prefill_chunk, 1024);
+    assert_eq!(pp.num_kv_blocks(), 4_264);
+    let at_512 = SM70ExecutionPlan::resolve(
+        &EngineConfig {
+            prefill_chunk: 512,
+            ..config.clone()
+        },
+        &cards,
+        &glm_config().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(at_512.prefill_chunk, 512);
+    assert_eq!(at_512.pp_stages.as_ref().unwrap().num_kv_blocks(), 8_127);
     assert_eq!(plan.vram.num_kv_blocks, pp.num_kv_blocks());
     assert_eq!(pp.stages[4].num_kv_blocks, Some(pp.num_kv_blocks()));
     // The stage cards follow the device list order.
@@ -191,7 +204,7 @@ fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
     assert!(
         pp.stages
             .iter()
-            .all(|s| s.num_kv_blocks.is_some_and(|b| b >= 4_527))
+            .all(|s| s.num_kv_blocks.is_some_and(|b| b >= 4_264))
     );
     assert!(plan.to_string().contains("s4=GPU2 layers 34..45"));
     assert!(plan.to_string().contains("<- bottleneck"));
@@ -612,7 +625,7 @@ fn glm_stage_budget_reserves_the_scratch_the_runner_allocates() {
     let (middle, layers) = glm_stage(10, 7, false);
     assert!(!layers.has_dense && layers.has_kda && layers.has_mla);
     let scratch = glm_stage_scratch_bytes(&dims, &layers, tokens, cap);
-    assert_eq!(scratch.dense.total(), 0);
+    assert_eq!(scratch.dense, Default::default());
     assert_eq!(
         middle.activation_workspace_bytes,
         scratch.total() as u64 + overhead
@@ -622,7 +635,7 @@ fn glm_stage_budget_reserves_the_scratch_the_runner_allocates() {
     let (first, first_layers) = glm_stage(0, 10, false);
     assert!(first_layers.has_dense);
     let first_scratch = glm_stage_scratch_bytes(&dims, &first_layers, tokens, cap);
-    assert!(first_scratch.dense.total() > 0);
+    assert!(first_scratch.dense.gate_up > 0);
     assert_eq!(
         first.activation_workspace_bytes,
         first_scratch.total() as u64 + overhead

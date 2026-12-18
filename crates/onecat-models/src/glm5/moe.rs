@@ -6,14 +6,15 @@ use anyhow::{Context, Result, bail};
 use onecat_ops::linear as ops_linear;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{
-    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatGemmFp16Desc, OnecatMoeRouterDesc,
+    DeviceMutPtr, DevicePtr, DeviceView, OnecatGemmFp16Desc, OnecatMoeRouterDesc,
     OnecatQuantLayout, OnecatStream, Session,
 };
-use onecat_plan::{ModelConfig, MoeScratchBytes, moe_scratch_bytes};
+use onecat_plan::{ModelConfig, MoeScratchSlots, moe_scratch_bytes};
 use onecat_weights::WeightArena;
 
 use super::{Glm5Exec, Glm5GatedMlp, Glm5MlpScratch, Glm5Workspace};
 use crate::blocks::moe_dispatch::{MoeExperts, MoeForwardArgs};
+use crate::blocks::scratch_arena::ScratchArena;
 use crate::blocks::{Nvfp4ExpertPtrs, Nvfp4ExpertsPrepack};
 
 /// `scoring_func` value of `OnecatMoeRouterDesc` for sigmoid scores.
@@ -57,13 +58,14 @@ pub struct Glm5MoeLayer {
 /// Per-step activations of the MoE block, sized for `max_tokens`.
 pub struct Glm5MoeScratch {
     max_tokens: i32,
-    pub(super) router_logits: DeviceBuffer,
-    pub(super) expert_ids: DeviceBuffer,
-    pub(super) expert_weights: DeviceBuffer,
+    pub(super) router_logits: DeviceView,
+    pub(super) expert_ids: DeviceView,
+    pub(super) expert_weights: DeviceView,
     shared: Glm5MlpScratch,
 }
 
 impl Glm5MoeScratch {
+    /// A scratch with an allocation of its own.
     pub fn new(sess: &Session, spec: &Glm5MoeSpec, max_tokens: i32) -> Result<Self> {
         let bytes = moe_scratch_bytes(
             max_tokens as usize,
@@ -72,27 +74,23 @@ impl Glm5MoeScratch {
             spec.top_k as usize,
             spec.shared_inter as usize,
         );
-        Self::from_bytes(sess, max_tokens, &bytes)
+        let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
+        Self::from_slots(&arena, max_tokens, &slots)
     }
 
-    /// Allocates the buffers with the sizes `bytes` gives (all zero for a stage without MoE layer).
-    pub fn from_bytes(sess: &Session, max_tokens: i32, bytes: &MoeScratchBytes) -> Result<Self> {
+    /// Cuts the buffers at `slots` (all zero-sized for a stage without MoE layer).
+    pub fn from_slots(
+        arena: &ScratchArena,
+        max_tokens: i32,
+        slots: &MoeScratchSlots,
+    ) -> Result<Self> {
         Ok(Self {
             max_tokens,
-            router_logits: sess.alloc_buffer(bytes.router_logits)?,
-            expert_ids: sess.alloc_buffer(bytes.expert_ids)?,
-            expert_weights: sess.alloc_buffer(bytes.expert_weights)?,
-            shared: Glm5MlpScratch::from_bytes(sess, &bytes.shared)?,
+            router_logits: arena.view(slots.router_logits)?,
+            expert_ids: arena.view(slots.expert_ids)?,
+            expert_weights: arena.view(slots.expert_weights)?,
+            shared: Glm5MlpScratch::from_slots(arena, &slots.shared)?,
         })
-    }
-
-    /// Bytes allocated, for the comparison with the planner's formula.
-    #[cfg(test)]
-    pub(super) fn allocated_bytes(&self) -> usize {
-        self.router_logits.len()
-            + self.expert_ids.len()
-            + self.expert_weights.len()
-            + self.shared.allocated_bytes()
     }
 }
 
@@ -168,15 +166,15 @@ impl Glm5MoeLayer {
             sess,
             &MoeForwardArgs {
                 hidden_states: x,
-                expert_ids: DevicePtr::from_buf(&scratch.expert_ids),
-                expert_weights: DevicePtr::from_buf(&scratch.expert_weights),
+                expert_ids: scratch.expert_ids.ptr(),
+                expert_weights: scratch.expert_weights.ptr(),
                 output: out,
                 workspace: workspace.ptr(),
                 workspace_bytes: Glm5Workspace::BYTES,
                 num_tokens,
                 top_k: spec.top_k,
                 swiglu_limit: spec.swiglu_limit,
-                shared_out: DevicePtr::from_buf(&scratch.shared.out),
+                shared_out: scratch.shared.out.ptr(),
                 ..Default::default()
             },
             stream,

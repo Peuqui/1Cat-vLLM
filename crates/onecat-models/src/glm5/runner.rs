@@ -228,7 +228,7 @@ impl Glm5Runner {
     /// next: one buffer, so the handover needs no copy in or out of the stage.
     pub(super) fn streams(&self) -> (DeviceMutPtr, usize) {
         let streams = self.scratch.streams();
-        (DeviceMutPtr::from_buf(streams), streams.len())
+        (streams.mut_ptr(), streams.len())
     }
 
     pub(super) fn is_first(&self) -> bool {

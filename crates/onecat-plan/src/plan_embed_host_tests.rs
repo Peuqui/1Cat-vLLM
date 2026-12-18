@@ -97,8 +97,9 @@ fn glm_pp5_with_the_switch_plans_more_context_and_names_the_placement() {
     assert!(text.contains("1.18 GiB less VRAM"), "{text}");
 }
 
-/// From the default chunk 4096 the first V100 holds no KV at 4096 and none at 2048 either; the
-/// planner keeps halving and resolves 1024, where it fits, instead of giving up after one step.
+/// From the default chunk 4096 the first V100 holds no KV at 4096; the planner keeps halving and
+/// resolves 2048, where it fits, instead of giving up after one step (the scratch arena frees the
+/// memory that made 2048 fail before it).
 #[test]
 fn glm_pp5_halves_the_prefill_chunk_past_a_step_that_frees_no_block() {
     let (cards, model) = (mini_cards(), glm_config().unwrap());
@@ -111,11 +112,11 @@ fn glm_pp5_halves_the_prefill_chunk_past_a_step_that_frees_no_block() {
         ..config.clone()
     };
     let plan = SM70ExecutionPlan::resolve(&config, &cards, &model).unwrap();
-    assert_eq!(plan.prefill_chunk, 1024);
+    assert_eq!(plan.prefill_chunk, 2048);
     assert!(plan.vram.num_kv_blocks >= 512);
     // Started at 2048 the search lands on the same plan.
     let from_2048 = SM70ExecutionPlan::resolve(&at_2048, &cards, &model).unwrap();
-    assert_eq!(from_2048.prefill_chunk, 1024);
+    assert_eq!(from_2048.prefill_chunk, 2048);
     assert_eq!(from_2048.vram.num_kv_blocks, plan.vram.num_kv_blocks);
 }
 

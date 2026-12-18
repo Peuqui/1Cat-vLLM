@@ -2,7 +2,7 @@
 // The planner (`onecat-plan`, `glm_scratch.rs`) sizes the activation scratch of a GLM stage from
 // formulas and the runner allocates it from the same ones; this module allocates the real scratch
 // for the numbers of the real GLM-5.3-Flash `config.json` and compares the bytes with the planner's
-// sum, for a stage with and without a dense layer and for stages missing the other layer kinds.
+// layout total, for a stage with and without a dense layer and for stages missing the other layer kinds.
 // A buffer that is added or resized on one side only turns the test red. Needs one GPU
 // (`GLM5_TEST_GPU`, default 0); no checkpoint.
 
@@ -83,16 +83,15 @@ fn scratch_of_a_stage_with_dense_layers_matches_the_planner() -> Result<()> {
         planned_bytes(&cfg, &layers)
     );
 
-    // The dense MLP scratch is the difference to the same stage without a dense layer.
+    // The dense MLP scratch shares memory with the KDA, MLA and MoE phases: it costs nothing
+    // while one of them is larger, as the KDA and MoE scratch is here.
     let without_dense = GlmStageLayers {
         has_dense: false,
         ..layers
     };
-    let tokens = MAX_TOKENS as usize;
-    let dense_bytes = 6 * tokens * cfg.intermediate_size + 2 * tokens * cfg.hidden_size;
     assert_eq!(
-        allocated_bytes(&cfg, &layers)? - allocated_bytes(&cfg, &without_dense)?,
-        dense_bytes
+        allocated_bytes(&cfg, &layers)?,
+        allocated_bytes(&cfg, &without_dense)?
     );
     Ok(())
 }
@@ -209,10 +208,10 @@ fn kda_chunk_workspace_is_in_the_planned_budget() {
         );
         assert_eq!(kda.chunk, kernel_bytes);
         assert!(kda.chunk > previous);
-        assert!(kda.total() > kda.chunk);
+        assert!(kda.qkv > 0);
         previous = kda.chunk;
     }
     // A stage without KDA layer reserves nothing for it.
     let no_kda = glm_stage_scratch_bytes(&dims, &stage(&cfg, 3..4), 4096, 0).kda;
-    assert_eq!(no_kda.total(), 0);
+    assert_eq!(no_kda, Default::default());
 }

@@ -221,11 +221,14 @@ fn mla_layer_matches_the_cpu_reference() -> Result<()> {
         }
         let tokens = sequences.len();
         let x_buf = upload(&sess, &host_x)?;
+        // The uploads must outlive the asynchronous kernels (a temporary would free them under them).
+        let d_token_to_seq = upload(&sess, &sequences)?;
+        let d_positions = upload(&sess, &positions)?;
         let batch = Glm5MlaBatch {
             block_table: DevicePtr::from_buf(&block_table),
             state_slots: DevicePtr::from_buf(&state_slots),
-            token_to_seq: DevicePtr::from_buf(&upload(&sess, &sequences)?),
-            positions: DevicePtr::from_buf(&upload(&sess, &positions)?),
+            token_to_seq: DevicePtr::from_buf(&d_token_to_seq),
+            positions: DevicePtr::from_buf(&d_positions),
             num_tokens: tokens as i32,
             max_blocks_per_seq: MAX_BLOCKS,
         };

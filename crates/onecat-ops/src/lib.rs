@@ -19,12 +19,14 @@ pub mod runtime;
 pub mod spec;
 pub mod ssm;
 pub mod tensor;
+pub mod view;
 pub mod vision;
 
 pub use comm::{DirectPushMailbox, P2pLlHandle};
 pub use host::{HostMutPtr, HostPtr, MmapReadOnly};
 pub use mem::{DeviceMutPtr, DevicePtr, PinnedBuf};
 pub use norm_hc::HcPeerPool;
+pub use view::DeviceView;
 
 pub use runtime::{
     AbortCoord, BackendInfo, Comm, DeviceBuffer, DeviceInfo, Event, GraphCache, MappedHostBuffer,

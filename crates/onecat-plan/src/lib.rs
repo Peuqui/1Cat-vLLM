@@ -20,6 +20,9 @@ pub mod plan;
 mod pp_stages;
 mod quantized_layers;
 mod qwen4_budget;
+mod scratch_layout;
+#[cfg(test)]
+mod scratch_layout_tests;
 mod vram_budget;
 
 pub use accel::{
@@ -38,12 +41,14 @@ pub use glm_budget::{
 };
 pub use glm_scratch::{
     GLM_ATTN_WORKSPACE_BYTES, GLM_HC_MIX_COLS, GLM_HC_SCALES, GLM_HC_STREAMS, GLM_KDA_GATE_RANK,
-    GLM_WORKSPACE_BYTES, GlmHeadScratchBytes, GlmScratchDims, GlmStageLayers, GlmStageScratchBytes,
-    HcScratchBytes, IndexerDims, IndexerScratchBytes, KdaScratchBytes, MlaDims, MlaScratchBytes,
-    MlpScratchBytes, MoeScratchBytes, glm_head_scratch_bytes, glm_stage_scratch_bytes,
-    hc_scratch_bytes, indexer_row_width, indexer_scores_bytes, indexer_scratch_bytes,
-    indexer_topk_pools, kda_bfg_width, kda_scratch_bytes, mla_scratch_bytes, mlp_scratch_bytes,
-    moe_scratch_bytes,
+    GLM_PHASE_DENSE, GLM_PHASE_KDA, GLM_PHASE_MLA, GLM_PHASE_MOE, GLM_WORKSPACE_BYTES,
+    GlmHeadScratchBytes, GlmScratchDims, GlmStageLayers, GlmStageScratchBytes,
+    GlmStageScratchLayout, GlmStageScratchSlots, HcScratchBytes, HcScratchSlots, IndexerDims,
+    IndexerScratchBytes, IndexerScratchSlots, KdaScratchBytes, KdaScratchSlots, MlaDims,
+    MlaScratchBytes, MlaScratchSlots, MlpScratchBytes, MlpScratchSlots, MoeScratchBytes,
+    MoeScratchSlots, glm_head_scratch_bytes, glm_stage_scratch_bytes, hc_scratch_bytes,
+    indexer_row_width, indexer_scores_bytes, indexer_scratch_bytes, indexer_topk_pools,
+    kda_bfg_width, kda_scratch_bytes, mla_scratch_bytes, mlp_scratch_bytes, moe_scratch_bytes,
 };
 pub use glm_weights::{
     GlmPackedTensor, ONECW_TENSOR_ALIGN, glm_arena_bytes, glm_embedding_tensor, glm_head_tensors,
@@ -58,4 +63,8 @@ pub use plan::{
 };
 pub use pp_stages::{PpStage, PpStagePlan};
 pub use quantized_layers::{LinearFormat, QuantizedLayers};
+pub use scratch_layout::{
+    PersistentScratch, PhasedScratch, SCRATCH_ALIGN, ScratchLayout, ScratchLife, ScratchPhase,
+    ScratchPlacement, ScratchSlot, scratch_aligned,
+};
 pub use vram_budget::{DEFAULT_AUTO_MAX_CONCURRENCY, format_tight_capacity_warning};

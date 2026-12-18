@@ -308,12 +308,7 @@ fn first_stage_runner_matches_the_stage() -> Result<()> {
         assert!(logits.is_null(), "a first stage has no logits");
         ops_mem::stream_sync(stream)?;
 
-        let want = read_streams(
-            &sess,
-            DevicePtr::from_buf(scratch.streams()),
-            tokens,
-            hidden,
-        )?;
+        let want = read_streams(&sess, scratch.streams().ptr(), tokens, hidden)?;
         let got = read_streams(&sess, egress, tokens, hidden)?;
         let (want_f, got_f) = (f32_values(&want), f32_values(&got));
         let rms = (want_f.iter().map(|v| v * v).sum::<f32>() / want_f.len() as f32).sqrt();
@@ -398,7 +393,7 @@ fn last_stage_runner_matches_stage_and_head() -> Result<()> {
         .into_iter()
         .map(f16_to_f32)
         .collect();
-    ops_mem::memcpy_h2d_slice_async(DeviceMutPtr::from_buf(scratch.streams()), &streams, stream)?;
+    ops_mem::memcpy_h2d_slice_async(scratch.streams().mut_ptr(), &streams, stream)?;
     ops_mem::memcpy_h2d_slice_async(ingress, &streams, stream)?;
 
     let step = StepInput {
@@ -434,7 +429,7 @@ fn last_stage_runner_matches_stage_and_head() -> Result<()> {
     head.run(
         &sess,
         scratch.workspace(),
-        DevicePtr::from_buf(scratch.streams()),
+        scratch.streams().ptr(),
         1,
         TOKENS as i32,
         Some(&[2]),

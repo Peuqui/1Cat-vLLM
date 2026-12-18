@@ -206,13 +206,9 @@ fn mla_layer_with_mhc_and_moe_matches_the_cpu_reference() -> Result<()> {
 
         // The FFN input of the device (`block_in` still holds it after the layer) checks mHC and the
         // attention; the MoE then runs on that same input in the reference.
-        let device_in =
-            f16s(&gpu.copy_out(DevicePtr::from_buf(&scratch.block_in), tokens * hidden * 2)?);
+        let device_in = f16s(&gpu.copy_out(scratch.block_in.ptr(), tokens * hidden * 2)?);
         let input_err = rel_rms(&device_in, &block_ins.concat());
-        let ids = gpu.copy_out(
-            DevicePtr::from_buf(&scratch.moe.expert_ids),
-            tokens * TOP_K * 4,
-        )?;
+        let ids = gpu.copy_out(scratch.moe.expert_ids.ptr(), tokens * TOP_K * 4)?;
         let ids: Vec<i32> = ids
             .as_chunks::<4>()
             .0

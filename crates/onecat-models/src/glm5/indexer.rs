@@ -18,17 +18,20 @@ use onecat_ops::linear as ops_linear;
 use onecat_ops::mla as ops_mla;
 use onecat_ops::vision as ops_vision;
 use onecat_ops::{
-    DeviceBuffer, DevicePtr, OnecatGemmFp16Desc, OnecatGlmKpoolDesc, OnecatGlmKpoolExpandDesc,
-    OnecatHadamard128Desc, OnecatMlaIndexPartialDesc, OnecatMlaTopkCausalDesc,
-    OnecatPagedLatentWriteDesc, OnecatStream, OnecatVisionLayerNormDesc, Session,
+    DeviceBuffer, DevicePtr, DeviceView, OnecatGemmFp16Desc, OnecatGlmKpoolDesc,
+    OnecatGlmKpoolExpandDesc, OnecatHadamard128Desc, OnecatMlaIndexPartialDesc,
+    OnecatMlaTopkCausalDesc, OnecatPagedLatentWriteDesc, OnecatStream, OnecatVisionLayerNormDesc,
+    Session,
 };
 use onecat_plan::{
-    INDEXER_SCORES_BUDGET_BYTES, IndexerDims, IndexerScratchBytes, ModelConfig, indexer_row_width,
-    indexer_score_rows, indexer_scores_bytes, indexer_scratch_bytes, indexer_topk_pools,
+    INDEXER_SCORES_BUDGET_BYTES, IndexerDims, IndexerScratchBytes, IndexerScratchSlots,
+    ModelConfig, indexer_row_width, indexer_score_rows, indexer_scores_bytes,
+    indexer_scratch_bytes, indexer_topk_pools,
 };
 use onecat_weights::WeightArena;
 
 use super::Glm5Exec;
+use crate::blocks::scratch_arena::ScratchArena;
 
 /// The checkpoint's `k_norm` is a plain `nn.LayerNorm` with PyTorch's default epsilon; the
 /// config carries no key for it.
@@ -167,16 +170,16 @@ pub struct Glm5IndexerScratch {
     max_pools: i32,
     /// Rows the score buffer holds, i.e. the rows `pick` scores per pass.
     pub(super) score_rows: i32,
-    q: DeviceBuffer,
-    pub(super) q_rotated: DeviceBuffer,
-    k: DeviceBuffer,
-    k_normed: DeviceBuffer,
-    gate: DeviceBuffer,
-    pub(super) weights: DeviceBuffer,
-    pooled: DeviceBuffer,
-    scores: DeviceBuffer,
-    pool_topk: DeviceBuffer,
-    pub(super) topk: DeviceBuffer,
+    q: DeviceView,
+    pub(super) q_rotated: DeviceView,
+    k: DeviceView,
+    k_normed: DeviceView,
+    gate: DeviceView,
+    pub(super) weights: DeviceView,
+    pooled: DeviceView,
+    scores: DeviceView,
+    pool_topk: DeviceView,
+    pub(super) topk: DeviceView,
 }
 
 impl Glm5IndexerScratch {
@@ -197,7 +200,7 @@ impl Glm5IndexerScratch {
     }
 
     /// Like `new` with an explicit byte budget for the pool scores; `pick` scores that many rows
-    /// per pass.
+    /// per pass. The scratch has an allocation of its own.
     pub fn with_scores_budget(
         sess: &Session,
         spec: &Glm5IndexerSpec,
@@ -207,59 +210,40 @@ impl Glm5IndexerScratch {
     ) -> Result<Self> {
         let (max_pools, score_rows, bytes) =
             spec.scratch_bytes(max_tokens, max_context, scores_budget_bytes);
-        Self::from_bytes(sess, max_tokens, max_pools, score_rows, &bytes)
+        let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
+        Self::from_slots(&arena, max_tokens, max_pools, score_rows, &slots)
     }
 
-    /// Allocates the buffers with the sizes `bytes` gives (all zero, with no pools and no score
-    /// rows, for a stage without MLA layer).
-    pub fn from_bytes(
-        sess: &Session,
+    /// Cuts the buffers at `slots` (all zero-sized, with no pools and no score rows, for a stage
+    /// without MLA layer).
+    pub fn from_slots(
+        arena: &ScratchArena,
         max_tokens: i32,
         max_pools: i32,
         score_rows: i32,
-        bytes: &IndexerScratchBytes,
+        slots: &IndexerScratchSlots,
     ) -> Result<Self> {
         Ok(Self {
             max_tokens,
             max_pools,
             score_rows,
-            q: sess.alloc_buffer(bytes.q)?,
-            q_rotated: sess.alloc_buffer(bytes.q_rotated)?,
-            k: sess.alloc_buffer(bytes.k)?,
-            k_normed: sess.alloc_buffer(bytes.k_normed)?,
-            gate: sess.alloc_buffer(bytes.gate)?,
-            weights: sess.alloc_buffer(bytes.weights)?,
-            pooled: sess.alloc_buffer(bytes.pooled)?,
-            scores: sess.alloc_buffer(bytes.scores)?,
-            pool_topk: sess.alloc_buffer(bytes.pool_topk)?,
-            topk: sess.alloc_buffer(bytes.topk)?,
+            q: arena.view(slots.q)?,
+            q_rotated: arena.view(slots.q_rotated)?,
+            k: arena.view(slots.k)?,
+            k_normed: arena.view(slots.k_normed)?,
+            gate: arena.view(slots.gate)?,
+            weights: arena.view(slots.weights)?,
+            pooled: arena.view(slots.pooled)?,
+            scores: arena.view(slots.scores)?,
+            pool_topk: arena.view(slots.pool_topk)?,
+            topk: arena.view(slots.topk)?,
         })
-    }
-
-    /// Bytes allocated, for the comparison with the planner's formula.
-    #[cfg(test)]
-    pub(super) fn allocated_bytes(&self) -> usize {
-        [
-            &self.q,
-            &self.q_rotated,
-            &self.k,
-            &self.k_normed,
-            &self.gate,
-            &self.weights,
-            &self.pooled,
-            &self.scores,
-            &self.pool_topk,
-            &self.topk,
-        ]
-        .iter()
-        .map(|buffer| buffer.len())
-        .sum()
     }
 
     /// The selected positions of the last `select`: `[num_tokens, row_width]` `i32`, -1 where a
     /// slot is empty.
     pub fn topk_indices(&self) -> DevicePtr {
-        DevicePtr::from_buf(&self.topk)
+        self.topk.ptr()
     }
 }
 
@@ -352,7 +336,7 @@ impl Glm5IndexerLayer {
         let spec = &self.spec;
         let (heads, dim) = (spec.num_heads, spec.head_dim);
         let linear =
-            |a: DevicePtr, b: DevicePtr, c: &DeviceBuffer, n: i32, k: i32| OnecatGemmFp16Desc {
+            |a: DevicePtr, b: DevicePtr, c: &DeviceView, n: i32, k: i32| OnecatGemmFp16Desc {
                 a: a.as_ptr(),
                 b: b.as_ptr(),
                 c: c.as_mut_ptr(),
@@ -486,9 +470,9 @@ pub(super) fn pick_topk(
     let q_row_bytes = (spec.num_heads * spec.head_dim) as usize * 2;
     let weights_row_bytes = spec.num_heads as usize * 4;
     let pool_topk_row_bytes = spec.topk_pools() as usize * 4;
-    let q_rotated = DevicePtr::from_buf(&scratch.q_rotated);
-    let weights = DevicePtr::from_buf(&scratch.weights);
-    let pool_topk = DevicePtr::from_buf(&scratch.pool_topk);
+    let q_rotated = scratch.q_rotated.ptr();
+    let weights = scratch.weights.ptr();
+    let pool_topk = scratch.pool_topk.ptr();
     let mut first = 0;
     while first < batch.num_tokens {
         let rows = scratch.score_rows.min(batch.num_tokens - first);

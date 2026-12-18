@@ -5,7 +5,7 @@
 // reference before the next is added.
 
 use anyhow::Result;
-use onecat_ops::{DeviceBuffer, DeviceMutPtr, OnecatStream, Session};
+use onecat_ops::{DeviceMutPtr, DeviceView, OnecatStream, Session};
 use onecat_plan::GLM_WORKSPACE_BYTES;
 
 #[cfg(test)]
@@ -47,6 +47,10 @@ mod runner_stage;
 mod runner_tests;
 #[cfg(test)]
 mod scratch_budget_tests;
+#[cfg(test)]
+mod scratch_overlap_tests;
+#[cfg(test)]
+mod single_stream_tests;
 mod stage;
 #[cfg(test)]
 mod stage_tests;
@@ -77,22 +81,24 @@ pub struct Glm5Exec<'a> {
 
 /// Scratch memory of the FP8 / NVFP4 GEMMs and the grouped expert kernel. The blocks of a layer run
 /// one after another, so a stage owns one workspace and hands it to each block.
-pub struct Glm5Workspace(DeviceBuffer);
+pub struct Glm5Workspace(DeviceView);
 
 impl Glm5Workspace {
     pub const BYTES: usize = GLM_WORKSPACE_BYTES;
 
+    /// A workspace with an allocation of its own.
     pub fn new(sess: &Session) -> Result<Self> {
-        Ok(Self(sess.alloc_buffer(Self::BYTES)?))
+        Ok(Self(DeviceView::of(std::sync::Arc::new(
+            sess.alloc_buffer(Self::BYTES)?,
+        ))))
     }
 
-    /// Bytes allocated, for the comparison with the planner's formula.
-    #[cfg(test)]
-    pub(super) fn allocated_bytes(&self) -> usize {
-        self.0.len()
+    /// The workspace at its place in the stage's scratch allocation (`Self::BYTES` long).
+    pub(super) fn from_view(view: DeviceView) -> Self {
+        Self(view)
     }
 
     pub(crate) fn ptr(&self) -> DeviceMutPtr {
-        DeviceMutPtr::from_buf(&self.0)
+        self.0.mut_ptr()
     }
 }

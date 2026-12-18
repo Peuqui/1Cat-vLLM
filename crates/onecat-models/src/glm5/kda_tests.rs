@@ -307,12 +307,7 @@ fn check_against_reference(steps: &[Step]) -> Result<()> {
 
     // The chunk kernel's workspace starts zeroed: its first value (a gate sum, never 0) shows that
     // a step ran the chunk kernel, and a recurrent step leaves it alone.
-    ops_mem::memset_async(
-        DeviceMutPtr::from_buf(&scratch.chunk),
-        0,
-        scratch.chunk.len(),
-        stream,
-    )?;
+    ops_mem::memset_async(scratch.chunk.mut_ptr(), 0, scratch.chunk.len(), stream)?;
     let mut chunk_ran = false;
     for (step, (counts, expected_kernel)) in steps.iter().enumerate() {
         let mut host_x = Vec::new();
@@ -350,7 +345,7 @@ fn check_against_reference(steps: &[Step]) -> Result<()> {
         )?;
         ops_mem::stream_sync(stream)?;
         chunk_ran |= *expected_kernel == KdaRecurrence::Chunked;
-        let first_gate_sums = gpu.copy_out(DevicePtr::from_buf(&scratch.chunk), 512)?;
+        let first_gate_sums = gpu.copy_out(scratch.chunk.ptr(), 512)?;
         assert_eq!(
             first_gate_sums.iter().any(|&byte| byte != 0),
             chunk_ran,

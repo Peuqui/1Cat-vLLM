@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — Byte sizes of the activation scratch of one GLM-5.3 (Glm5Next) pipeline stage.
 //
-// The one formula of every scratch buffer: `onecat-models/src/glm5` allocates each buffer with the
-// size computed here (`Glm5StageScratch::new` and the block scratches below it), and
-// `glm_stage_budget` reserves their sum. `onecat-models` depends on this crate, so a change of a
-// buffer is a change of one function here, and a cross-crate test compares the sum with what the
-// runner allocated. A scratch of a layer kind the stage does not hold has size zero (all fields
+// The one formula of every scratch buffer: `onecat-models/src/glm5` cuts each buffer out of the
+// stage's one scratch allocation at the offset `GlmStageScratchBytes::layout` computes here
+// (`scratch_layout.rs`: buffers of different phases share memory), and `glm_stage_budget` reserves
+// `GlmStageScratchBytes::total`. `onecat-models` depends on this crate, so a change of a buffer is
+// a change of one function here, and a cross-crate test compares the total with what the runner
+// allocated. A scratch of a layer kind the stage does not hold has size zero (all fields
 // `Default`), like the embedding buffer of a stage that is not the first.
 
 use onecat_ops::ssm as ops_ssm;
 
 use crate::model_config::{LayerKind, ModelConfig};
+use crate::scratch_layout::{PersistentScratch, ScratchLayout, ScratchPhase, ScratchSlot};
 
 /// Residual streams per token (mHC).
 pub const GLM_HC_STREAMS: usize = 4;
@@ -27,21 +29,35 @@ pub const GLM_ATTN_WORKSPACE_BYTES: usize = 4096 * (512 * 4 + 2 * 4) + 512;
 
 /// Bytes of the mHC mixes of the block that is currently open.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct HcScratchBytes {
-    pub mixes: usize,
-    pub pre: usize,
-    pub post: usize,
-    pub comb: usize,
+pub struct HcScratch<T> {
+    pub mixes: T,
+    pub pre: T,
+    pub post: T,
+    pub comb: T,
 }
 
+/// Sizes of the mHC scratch; `HcScratchSlots` is where each buffer sits in the stage allocation.
+pub type HcScratchBytes = HcScratch<usize>;
+pub type HcScratchSlots = HcScratch<ScratchSlot>;
+
 impl HcScratchBytes {
-    pub fn total(&self) -> usize {
-        self.mixes + self.pre + self.post + self.comb
+    /// All persistent: `post` and `comb` carry the mixes of a collapse into its expand, and the
+    /// small rest stays out of the phase bookkeeping.
+    pub fn place(
+        &self,
+        mut place: impl FnMut(&'static str, usize) -> ScratchSlot,
+    ) -> HcScratchSlots {
+        HcScratchSlots {
+            mixes: place("hc.mixes", self.mixes),
+            pre: place("hc.pre", self.pre),
+            post: place("hc.post", self.post),
+            comb: place("hc.comb", self.comb),
+        }
     }
 }
 
 pub fn hc_scratch_bytes(tokens: usize) -> HcScratchBytes {
-    HcScratchBytes {
+    HcScratch {
         mixes: tokens * GLM_HC_MIX_COLS * 4,
         pre: tokens * GLM_HC_STREAMS * 4,
         post: tokens * GLM_HC_STREAMS * 4,
@@ -51,32 +67,41 @@ pub fn hc_scratch_bytes(tokens: usize) -> HcScratchBytes {
 
 /// Activations of the KDA block.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct KdaScratchBytes {
-    pub qkv: usize,
-    pub qkv_conv: usize,
-    pub bfg: usize,
-    pub f_a: usize,
-    pub g_a: usize,
-    pub g_raw: usize,
-    pub gate: usize,
-    pub recurrent: usize,
-    pub normed: usize,
+pub struct KdaScratch<T> {
+    pub qkv: T,
+    pub qkv_conv: T,
+    pub bfg: T,
+    pub f_a: T,
+    pub g_a: T,
+    pub g_raw: T,
+    pub gate: T,
+    pub recurrent: T,
+    pub normed: T,
     /// Workspace of the chunked prefill kernel, sized for all `tokens` of one step.
-    pub chunk: usize,
+    pub chunk: T,
 }
 
+pub type KdaScratchBytes = KdaScratch<usize>;
+pub type KdaScratchSlots = KdaScratch<ScratchSlot>;
+
 impl KdaScratchBytes {
-    pub fn total(&self) -> usize {
-        self.qkv
-            + self.qkv_conv
-            + self.bfg
-            + self.f_a
-            + self.g_a
-            + self.g_raw
-            + self.gate
-            + self.recurrent
-            + self.normed
-            + self.chunk
+    /// Nothing of the KDA block outlives its attention: the output goes to `block_out`.
+    pub fn place(
+        &self,
+        mut place: impl FnMut(&'static str, usize) -> ScratchSlot,
+    ) -> KdaScratchSlots {
+        KdaScratchSlots {
+            qkv: place("kda.qkv", self.qkv),
+            qkv_conv: place("kda.qkv_conv", self.qkv_conv),
+            bfg: place("kda.bfg", self.bfg),
+            f_a: place("kda.f_a", self.f_a),
+            g_a: place("kda.g_a", self.g_a),
+            g_raw: place("kda.g_raw", self.g_raw),
+            gate: place("kda.gate", self.gate),
+            recurrent: place("kda.recurrent", self.recurrent),
+            normed: place("kda.normed", self.normed),
+            chunk: place("kda.chunk", self.chunk),
+        }
     }
 }
 
@@ -87,7 +112,7 @@ pub fn kda_bfg_width(heads: usize) -> usize {
 
 pub fn kda_scratch_bytes(tokens: usize, heads: usize, head_dim: usize) -> KdaScratchBytes {
     let inner = heads * head_dim;
-    KdaScratchBytes {
+    KdaScratch {
         qkv: tokens * 3 * inner * 2,
         qkv_conv: tokens * 3 * inner * 2,
         bfg: tokens * kda_bfg_width(heads) * 2,
@@ -108,20 +133,32 @@ pub fn kda_scratch_bytes(tokens: usize, heads: usize, head_dim: usize) -> KdaScr
 
 /// Activations of a gated MLP (the dense MLP and the shared expert).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct MlpScratchBytes {
-    pub gate_up: usize,
-    pub mid: usize,
-    pub out: usize,
+pub struct MlpScratch<T> {
+    pub gate_up: T,
+    pub mid: T,
+    pub out: T,
 }
 
+pub type MlpScratchBytes = MlpScratch<usize>;
+pub type MlpScratchSlots = MlpScratch<ScratchSlot>;
+
 impl MlpScratchBytes {
-    pub fn total(&self) -> usize {
-        self.gate_up + self.mid + self.out
+    /// `what` names the owner (`dense` or `shared`) in the placement list.
+    pub fn place(
+        &self,
+        what: [&'static str; 3],
+        mut place: impl FnMut(&'static str, usize) -> ScratchSlot,
+    ) -> MlpScratchSlots {
+        MlpScratchSlots {
+            gate_up: place(what[0], self.gate_up),
+            mid: place(what[1], self.mid),
+            out: place(what[2], self.out),
+        }
     }
 }
 
 pub fn mlp_scratch_bytes(tokens: usize, hidden: usize, inter: usize) -> MlpScratchBytes {
-    MlpScratchBytes {
+    MlpScratch {
         gate_up: tokens * 2 * inter * 2,
         mid: tokens * inter * 2,
         out: tokens * hidden * 2,
@@ -145,31 +182,39 @@ pub fn indexer_scores_bytes(rows: usize, max_pools: usize) -> usize {
 
 /// Activations of the sparse indexer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct IndexerScratchBytes {
-    pub q: usize,
-    pub q_rotated: usize,
-    pub k: usize,
-    pub k_normed: usize,
-    pub gate: usize,
-    pub weights: usize,
-    pub pooled: usize,
-    pub scores: usize,
-    pub pool_topk: usize,
-    pub topk: usize,
+pub struct IndexerScratch<T> {
+    pub q: T,
+    pub q_rotated: T,
+    pub k: T,
+    pub k_normed: T,
+    pub gate: T,
+    pub weights: T,
+    pub pooled: T,
+    pub scores: T,
+    pub pool_topk: T,
+    pub topk: T,
 }
 
+pub type IndexerScratchBytes = IndexerScratch<usize>;
+pub type IndexerScratchSlots = IndexerScratch<ScratchSlot>;
+
 impl IndexerScratchBytes {
-    pub fn total(&self) -> usize {
-        self.q
-            + self.q_rotated
-            + self.k
-            + self.k_normed
-            + self.gate
-            + self.weights
-            + self.pooled
-            + self.scores
-            + self.pool_topk
-            + self.topk
+    pub fn place(
+        &self,
+        mut place: impl FnMut(&'static str, usize) -> ScratchSlot,
+    ) -> IndexerScratchSlots {
+        IndexerScratchSlots {
+            q: place("idx.q", self.q),
+            q_rotated: place("idx.q_rotated", self.q_rotated),
+            k: place("idx.k", self.k),
+            k_normed: place("idx.k_normed", self.k_normed),
+            gate: place("idx.gate", self.gate),
+            weights: place("idx.weights", self.weights),
+            pooled: place("idx.pooled", self.pooled),
+            scores: place("idx.scores", self.scores),
+            pool_topk: place("idx.pool_topk", self.pool_topk),
+            topk: place("idx.topk", self.topk),
+        }
     }
 }
 
@@ -189,7 +234,7 @@ pub fn indexer_scratch_bytes(
     scores_bytes: usize,
 ) -> IndexerScratchBytes {
     let (heads, dim) = (dims.heads, dims.head_dim);
-    IndexerScratchBytes {
+    IndexerScratch {
         q: tokens * heads * dim * 2,
         q_rotated: tokens * heads * dim * 2,
         k: tokens * dim * 2,
@@ -205,29 +250,38 @@ pub fn indexer_scratch_bytes(
 
 /// Activations of the sparse-MLA block, its indexer included.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct MlaScratchBytes {
-    pub q_a: usize,
-    pub q_a_normed: usize,
-    pub kv_c: usize,
-    pub q: usize,
-    pub q_latent: usize,
-    pub o_latent: usize,
-    pub o_heads: usize,
-    pub attn_workspace: usize,
-    pub indexer: IndexerScratchBytes,
+pub struct MlaScratch<T> {
+    pub q_a: T,
+    pub q_a_normed: T,
+    pub kv_c: T,
+    pub q: T,
+    pub q_latent: T,
+    pub o_latent: T,
+    pub o_heads: T,
+    pub attn_workspace: T,
+    pub indexer: IndexerScratch<T>,
 }
 
+pub type MlaScratchBytes = MlaScratch<usize>;
+pub type MlaScratchSlots = MlaScratch<ScratchSlot>;
+
 impl MlaScratchBytes {
-    pub fn total(&self) -> usize {
-        self.q_a
-            + self.q_a_normed
-            + self.kv_c
-            + self.q
-            + self.q_latent
-            + self.o_latent
-            + self.o_heads
-            + self.attn_workspace
-            + self.indexer.total()
+    /// Nothing of the MLA block outlives its attention: the output goes to `block_out`.
+    pub fn place(
+        &self,
+        mut place: impl FnMut(&'static str, usize) -> ScratchSlot,
+    ) -> MlaScratchSlots {
+        MlaScratchSlots {
+            q_a: place("mla.q_a", self.q_a),
+            q_a_normed: place("mla.q_a_normed", self.q_a_normed),
+            kv_c: place("mla.kv_c", self.kv_c),
+            q: place("mla.q", self.q),
+            q_latent: place("mla.q_latent", self.q_latent),
+            o_latent: place("mla.o_latent", self.o_latent),
+            o_heads: place("mla.o_heads", self.o_heads),
+            attn_workspace: place("mla.attn_workspace", self.attn_workspace),
+            indexer: self.indexer.place(&mut place),
+        }
     }
 }
 
@@ -247,7 +301,7 @@ pub fn mla_scratch_bytes(
     indexer: IndexerScratchBytes,
 ) -> MlaScratchBytes {
     let t = tokens;
-    MlaScratchBytes {
+    MlaScratch {
         q_a: t * dims.q_lora_rank * 2,
         q_a_normed: t * dims.q_lora_rank * 2,
         kv_c: t * dims.latent * 2,
@@ -262,16 +316,31 @@ pub fn mla_scratch_bytes(
 
 /// Activations of the MoE block: the router and the shared expert's MLP.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct MoeScratchBytes {
-    pub router_logits: usize,
-    pub expert_ids: usize,
-    pub expert_weights: usize,
-    pub shared: MlpScratchBytes,
+pub struct MoeScratch<T> {
+    pub router_logits: T,
+    pub expert_ids: T,
+    pub expert_weights: T,
+    pub shared: MlpScratch<T>,
 }
 
+pub type MoeScratchBytes = MoeScratch<usize>;
+pub type MoeScratchSlots = MoeScratch<ScratchSlot>;
+
 impl MoeScratchBytes {
-    pub fn total(&self) -> usize {
-        self.router_logits + self.expert_ids + self.expert_weights + self.shared.total()
+    /// The routed output goes to `block_out`; the shared expert's own output is consumed inside
+    /// the MoE forward.
+    pub fn place(
+        &self,
+        mut place: impl FnMut(&'static str, usize) -> ScratchSlot,
+    ) -> MoeScratchSlots {
+        MoeScratchSlots {
+            router_logits: place("moe.router_logits", self.router_logits),
+            expert_ids: place("moe.expert_ids", self.expert_ids),
+            expert_weights: place("moe.expert_weights", self.expert_weights),
+            shared: self
+                .shared
+                .place(["shared.gate_up", "shared.mid", "shared.out"], &mut place),
+        }
     }
 }
 
@@ -282,7 +351,7 @@ pub fn moe_scratch_bytes(
     top_k: usize,
     shared_inter: usize,
 ) -> MoeScratchBytes {
-    MoeScratchBytes {
+    MoeScratch {
         router_logits: tokens * num_experts * 4,
         expert_ids: tokens * top_k * 4,
         expert_weights: tokens * top_k * 4,
@@ -381,17 +450,83 @@ pub struct GlmStageScratchBytes {
     pub embedded: usize,
 }
 
+/// Phases of a stage's scratch: the groups of buffers that are alive one at a time. The layers
+/// of a stage run one after another on ONE stream (no second stream or event exists in
+/// `onecat-models/src/glm5`; a test keeps it that way), so the KDA attention of a layer is over
+/// before the next MLA attention starts and vice versa, and a layer has a dense MLP or a MoE,
+/// never both, and its FFN is over before the next layer's attention starts. What crosses a
+/// phase (`block_in`, `block_out`, the mHC mixes, the streams) is persistent.
+pub const GLM_PHASE_KDA: ScratchPhase = ScratchPhase(0);
+pub const GLM_PHASE_MLA: ScratchPhase = ScratchPhase(1);
+pub const GLM_PHASE_DENSE: ScratchPhase = ScratchPhase(2);
+pub const GLM_PHASE_MOE: ScratchPhase = ScratchPhase(3);
+
+/// Where every scratch buffer of a stage sits in its one allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlmStageScratchSlots {
+    pub hc: HcScratchSlots,
+    pub workspace: ScratchSlot,
+    pub block_in: ScratchSlot,
+    pub block_out: ScratchSlot,
+    pub streams: ScratchSlot,
+    pub embedded: ScratchSlot,
+    pub kda: KdaScratchSlots,
+    pub mla: MlaScratchSlots,
+    pub dense: MlpScratchSlots,
+    pub moe: MoeScratchSlots,
+}
+
+/// The layout of a stage's scratch: the planner sums `layout.total()` and the runner allocates
+/// that size and cuts its buffers at `slots`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlmStageScratchLayout {
+    pub slots: GlmStageScratchSlots,
+    pub layout: ScratchLayout,
+}
+
 impl GlmStageScratchBytes {
+    /// Bytes of the stage's scratch allocation.
     pub fn total(&self) -> usize {
-        self.hc.total()
-            + self.workspace
-            + 2 * self.block_row
-            + self.kda.total()
-            + self.mla.total()
-            + self.dense.total()
-            + self.moe.total()
-            + self.streams
-            + self.embedded
+        self.layout().layout.total()
+    }
+
+    pub fn layout(&self) -> GlmStageScratchLayout {
+        let mut persistent = PersistentScratch::new();
+        let hc = self.hc.place(|name, bytes| persistent.place(name, bytes));
+        let workspace = persistent.place("workspace", self.workspace);
+        let block_in = persistent.place("block_in", self.block_row);
+        let block_out = persistent.place("block_out", self.block_row);
+        let streams = persistent.place("streams", self.streams);
+        let embedded = persistent.place("embedded", self.embedded);
+        let mut phased = persistent.into_phases();
+        let kda = self
+            .kda
+            .place(|name, bytes| phased.place(GLM_PHASE_KDA, name, bytes));
+        let mla = self
+            .mla
+            .place(|name, bytes| phased.place(GLM_PHASE_MLA, name, bytes));
+        let dense = self.dense.place(
+            ["dense.gate_up", "dense.mid", "dense.out"],
+            |name, bytes| phased.place(GLM_PHASE_DENSE, name, bytes),
+        );
+        let moe = self
+            .moe
+            .place(|name, bytes| phased.place(GLM_PHASE_MOE, name, bytes));
+        GlmStageScratchLayout {
+            slots: GlmStageScratchSlots {
+                hc,
+                workspace,
+                block_in,
+                block_out,
+                streams,
+                embedded,
+                kda,
+                mla,
+                dense,
+                moe,
+            },
+            layout: phased.finish(),
+        }
     }
 }
 

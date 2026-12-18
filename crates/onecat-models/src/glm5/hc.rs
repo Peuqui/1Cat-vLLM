@@ -11,13 +11,16 @@
 use anyhow::{Result, bail};
 use onecat_ops::mhc as ops_mhc;
 use onecat_ops::{
-    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatHcCollapseExpandDesc, OnecatHcMixesDesc,
+    DeviceMutPtr, DevicePtr, DeviceView, OnecatHcCollapseExpandDesc, OnecatHcMixesDesc,
     OnecatStream, Session,
 };
 use onecat_plan::{
-    GLM_HC_MIX_COLS as MIX_COLS, GLM_HC_SCALES, GLM_HC_STREAMS, ModelConfig, hc_scratch_bytes,
+    GLM_HC_MIX_COLS as MIX_COLS, GLM_HC_SCALES, GLM_HC_STREAMS, HcScratchSlots, ModelConfig,
+    hc_scratch_bytes,
 };
 use onecat_weights::WeightArena;
+
+use crate::blocks::scratch_arena::ScratchArena;
 
 /// Residual streams per token.
 pub(super) const STREAMS: usize = GLM_HC_STREAMS;
@@ -50,28 +53,32 @@ impl Glm5HcSpec {
 /// Per-step mixes of the mHC block that is currently open, sized for `max_tokens`.
 pub struct Glm5HcScratch {
     max_tokens: i32,
-    mixes: DeviceBuffer,
-    pre: DeviceBuffer,
-    post: DeviceBuffer,
-    comb: DeviceBuffer,
+    mixes: DeviceView,
+    pre: DeviceView,
+    post: DeviceView,
+    comb: DeviceView,
 }
 
 impl Glm5HcScratch {
+    /// A scratch with an allocation of its own.
     pub fn new(sess: &Session, max_tokens: i32) -> Result<Self> {
         let bytes = hc_scratch_bytes(max_tokens as usize);
-        Ok(Self {
-            max_tokens,
-            mixes: sess.alloc_buffer(bytes.mixes)?,
-            pre: sess.alloc_buffer(bytes.pre)?,
-            post: sess.alloc_buffer(bytes.post)?,
-            comb: sess.alloc_buffer(bytes.comb)?,
-        })
+        let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
+        Self::from_slots(&arena, max_tokens, &slots)
     }
 
-    /// Bytes allocated, for the comparison with the planner's formula.
-    #[cfg(test)]
-    pub(super) fn allocated_bytes(&self) -> usize {
-        self.mixes.len() + self.pre.len() + self.post.len() + self.comb.len()
+    pub fn from_slots(
+        arena: &ScratchArena,
+        max_tokens: i32,
+        slots: &HcScratchSlots,
+    ) -> Result<Self> {
+        Ok(Self {
+            max_tokens,
+            mixes: arena.view(slots.mixes)?,
+            pre: arena.view(slots.pre)?,
+            post: arena.view(slots.post)?,
+            comb: arena.view(slots.comb)?,
+        })
     }
 
     /// Streams `[T, 4, hidden]` FP32 with every stream set to the FP16 `embedding` row.
@@ -86,7 +93,7 @@ impl Glm5HcScratch {
         ops_mhc::hc_init_fp32(
             embedding,
             hidden,
-            DeviceMutPtr::from_buf(&self.pre),
+            self.pre.mut_ptr(),
             num_tokens,
             spec.hidden_size,
             stream,

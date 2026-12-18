@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatStream, Session};
+use onecat_ops::{DevicePtr, OnecatStream, Session};
 use onecat_plan::{LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig};
 use onecat_weights::{LoadOptions, WeightArena};
 
@@ -31,13 +31,14 @@ use super::{
 };
 use crate::blocks::HybridGdnPool;
 
-const SLOT: i32 = 1;
-const BLOCK_TABLE: [i32; 4] = [3, 1, 2, 0];
+pub(super) const SLOT: i32 = 1;
+/// Twelve blocks of 16 tokens: room for a chunked KDA step (64 tokens or more) and the steps after.
+pub(super) const BLOCK_TABLE: [i32; 12] = [3, 1, 2, 0, 5, 4, 7, 6, 9, 8, 11, 10];
 
-fn capacity(max_tokens: i32) -> Glm5StageCapacity {
+pub(super) fn capacity(max_tokens: i32) -> Glm5StageCapacity {
     Glm5StageCapacity {
         max_tokens,
-        max_context: 64,
+        max_context: BLOCK_TABLE.len() as i32 * 16,
         block_size: 16,
         num_blocks: BLOCK_TABLE.len() as i32,
         indexer_ring: 16,
@@ -87,7 +88,7 @@ pub(super) fn token_ids(count: usize, vocab: usize) -> Vec<i32> {
         .collect()
 }
 
-struct StepBuffers {
+pub(super) struct StepBuffers {
     tokens: onecat_ops::DeviceBuffer,
     block_table: onecat_ops::DeviceBuffer,
     slots: onecat_ops::DeviceBuffer,
@@ -97,7 +98,7 @@ struct StepBuffers {
 }
 
 impl StepBuffers {
-    fn new(sess: &Session, ids: &[i32], start: usize) -> Result<Self> {
+    pub(super) fn new(sess: &Session, ids: &[i32], start: usize) -> Result<Self> {
         let tokens = ids.len();
         Ok(Self {
             tokens: upload(sess, ids)?,
@@ -112,7 +113,7 @@ impl StepBuffers {
         })
     }
 
-    fn batch(&self, tokens: usize) -> Glm5Batch {
+    pub(super) fn batch(&self, tokens: usize) -> Glm5Batch {
         Glm5Batch {
             block_table: DevicePtr::from_buf(&self.block_table),
             state_slots: DevicePtr::from_buf(&self.slots),
@@ -125,33 +126,33 @@ impl StepBuffers {
         }
     }
 
-    fn token_ids(&self) -> DevicePtr {
+    pub(super) fn token_ids(&self) -> DevicePtr {
         DevicePtr::from_buf(&self.tokens)
     }
 }
 
-fn read_streams(
+pub(super) fn read_streams(
     gpu: &Gpu,
     scratch: &Glm5StageScratch,
     tokens: usize,
     hidden: usize,
 ) -> Result<Vec<f32>> {
     Ok(f32s(&gpu.copy_out(
-        DevicePtr::from_buf(scratch.streams()),
+        scratch.streams().ptr(),
         tokens * STREAMS * hidden * 4,
     )?))
 }
 
 /// A stage with its scratch and state; `SLOT` is the highest sequence slot the tests use. The pool
 /// holds the KDA state the stage views, so it stays with the stage.
-struct TestStage {
-    stage: Glm5Stage,
-    scratch: Glm5StageScratch,
-    state: Glm5StageState,
+pub(super) struct TestStage {
+    pub(super) stage: Glm5Stage,
+    pub(super) scratch: Glm5StageScratch,
+    pub(super) state: Glm5StageState,
     _pool: HybridGdnPool,
 }
 
-fn stage_of(
+pub(super) fn stage_of(
     sess: &Session,
     arena: &WeightArena,
     cfg: &ModelConfig,
@@ -215,8 +216,8 @@ fn two_stages_match_one_stage_over_the_same_layers() -> Result<()> {
             )?;
         }
         ops_mem::memcpy_d2d_async(
-            DeviceMutPtr::from_buf(second.scratch.streams()),
-            DevicePtr::from_buf(first.scratch.streams()),
+            second.scratch.streams().mut_ptr(),
+            first.scratch.streams().ptr(),
             tokens * STREAMS * hidden * 4,
             stream,
         )?;
@@ -289,11 +290,7 @@ fn last_stage_matches_the_cpu_logits() -> Result<()> {
         .into_iter()
         .map(f16_to_f32)
         .collect();
-    ops_mem::memcpy_h2d_slice_async(
-        DeviceMutPtr::from_buf(last.scratch.streams()),
-        &host,
-        stream,
-    )?;
+    ops_mem::memcpy_h2d_slice_async(last.scratch.streams().mut_ptr(), &host, stream)?;
     let rows = [0i32, 2];
     let buffers = StepBuffers::new(&sess, &[0; TOKENS], 0)?;
     last.stage.forward(
@@ -307,7 +304,7 @@ fn last_stage_matches_the_cpu_logits() -> Result<()> {
     head.run(
         &sess,
         last.scratch.workspace(),
-        DevicePtr::from_buf(last.scratch.streams()),
+        last.scratch.streams().ptr(),
         rows.len() as i32,
         TOKENS as i32,
         Some(&rows),

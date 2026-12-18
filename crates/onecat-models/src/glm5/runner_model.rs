@@ -96,7 +96,7 @@ impl ModelRunner for Glm5Runner {
             Some(head) => head.run(
                 sess,
                 self.scratch.workspace(),
-                DevicePtr::from_buf(self.scratch.streams()),
+                self.scratch.streams().ptr(),
                 dims.num_seqs,
                 dims.num_tokens,
                 logit_token_indices,

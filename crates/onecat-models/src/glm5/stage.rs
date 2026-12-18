@@ -8,9 +8,7 @@
 use std::ops::Range;
 
 use anyhow::{Result, anyhow, bail};
-use onecat_ops::{
-    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session, tensor as ops_tensor,
-};
+use onecat_ops::{DevicePtr, DeviceView, OnecatStream, Session, tensor as ops_tensor};
 use onecat_plan::{GlmStageLayers, LayerKind, ModelConfig};
 use onecat_weights::WeightArena;
 
@@ -18,6 +16,7 @@ use super::{
     Glm5Batch, Glm5KdaState, Glm5Layer, Glm5LayerScratch, Glm5LayerSpec, Glm5LayerState,
     Glm5MlaCache, Glm5ScratchPlan,
 };
+use crate::blocks::scratch_arena::ScratchArena;
 use crate::blocks::{GdnPoolConfig, HybridGdnPool, Nvfp4ExpertsPrepack};
 
 /// Sizes of the caches and scratch of a stage.
@@ -133,13 +132,30 @@ impl Glm5Stage {
         token_ids: DevicePtr,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.forward_with(sess, scratch, state, batch, token_ids, stream, |_| Ok(()))
+    }
+
+    /// `forward` that calls `before_layer` with the stage-local index of each layer before it is
+    /// launched; the scratch tests poison the scratch there to show no layer reads what an earlier
+    /// layer left in memory the layout shares.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_with(
+        &self,
+        sess: &Session,
+        scratch: &Glm5StageScratch,
+        state: &Glm5StageState,
+        batch: &Glm5Batch,
+        token_ids: DevicePtr,
+        stream: OnecatStream,
+        mut before_layer: impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
         let hidden = self.spec.hc.hidden_size;
-        let streams = DeviceMutPtr::from_buf(&scratch.streams);
+        let streams = scratch.streams.mut_ptr();
         if let Some(table) = self.embedding {
             ops_tensor::embedding_lookup_fp16(
                 token_ids,
                 table,
-                DeviceMutPtr::from_buf(&scratch.embedded),
+                scratch.embedded.mut_ptr(),
                 batch.num_tokens,
                 hidden,
                 self.vocab_size,
@@ -147,26 +163,30 @@ impl Glm5Stage {
             )?;
             scratch.layer_hc().init_streams(
                 &self.spec.hc,
-                DevicePtr::from_buf(&scratch.embedded),
+                scratch.embedded.ptr(),
                 streams,
                 batch.num_tokens,
                 stream,
             )?;
         }
-        for (layer, state) in self.layer.iter().zip(&state.layers) {
+        for (index, (layer, state)) in self.layer.iter().zip(&state.layers).enumerate() {
+            before_layer(index)?;
             layer.forward(sess, &scratch.layer, state, batch, streams, stream)?;
         }
         Ok(())
     }
 }
 
-/// Activations of a stage.
+/// Activations of a stage: views into its one scratch allocation.
 pub struct Glm5StageScratch {
     layer: Glm5LayerScratch,
     /// The mHC streams `[T, 4, hidden]` FP32: the stage's input from the previous one and its
     /// output. The PP handover reads and writes this buffer directly.
-    streams: DeviceBuffer,
-    embedded: DeviceBuffer,
+    streams: DeviceView,
+    embedded: DeviceView,
+    allocated_bytes: usize,
+    #[cfg(test)]
+    arena: ScratchArena,
 }
 
 impl Glm5StageScratch {
@@ -179,8 +199,8 @@ impl Glm5StageScratch {
         Self::for_layers(sess, &stage.spec, &stage.scratch_layers(), capacity, stream)
     }
 
-    /// The scratch of a stage that holds the layer kinds `layers`: the sizes are
-    /// `glm_stage_scratch_bytes`, the planner's formula.
+    /// The scratch of a stage that holds the layer kinds `layers`: the sizes and offsets are
+    /// `GlmStageScratchBytes::layout`, the planner's formula.
     pub fn for_layers(
         sess: &Session,
         spec: &Glm5LayerSpec,
@@ -189,21 +209,34 @@ impl Glm5StageScratch {
         stream: OnecatStream,
     ) -> Result<Self> {
         let plan = Glm5ScratchPlan::new(spec, layers, capacity.max_tokens, capacity.max_context);
+        let layout = plan.bytes.layout();
+        let arena = ScratchArena::alloc(sess, &layout.layout)?;
+        let streams = arena.view(layout.slots.streams)?;
+        streams.memset(0, stream)?;
         Ok(Self {
-            layer: Glm5LayerScratch::from_plan(sess, &plan)?,
-            streams: sess.alloc_zeroed(plan.bytes.streams, stream)?,
-            embedded: sess.alloc_buffer(plan.bytes.embedded)?,
+            layer: Glm5LayerScratch::from_slots(&arena, &plan, &layout.slots)?,
+            streams,
+            embedded: arena.view(layout.slots.embedded)?,
+            allocated_bytes: layout.layout.total(),
+            #[cfg(test)]
+            arena,
         })
     }
 
-    /// Bytes allocated, for the comparison with the planner's formula.
+    /// Bytes of the one allocation, for the comparison with the planner's formula.
+    pub fn allocated_bytes(&self) -> usize {
+        self.allocated_bytes
+    }
+
+    /// Sets every byte of the scratch to `value` except the streams, which carry the stage's
+    /// state from layer to layer.
     #[cfg(test)]
-    pub(super) fn allocated_bytes(&self) -> usize {
-        self.layer.allocated_bytes() + self.streams.len() + self.embedded.len()
+    pub(super) fn poison_except_streams(&self, value: i32, stream: OnecatStream) -> Result<()> {
+        self.arena.fill_except(&self.streams, value, stream)
     }
 
     /// The streams the stage reads (non-first stage) and leaves behind: `[T, 4, hidden]` FP32.
-    pub fn streams(&self) -> &DeviceBuffer {
+    pub fn streams(&self) -> &DeviceView {
         &self.streams
     }
 

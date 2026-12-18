@@ -311,7 +311,7 @@ fn moe_layer_matches_the_cpu_reference() -> Result<()> {
                 .into_iter()
                 .map(f16_to_f32)
                 .collect();
-        let gpu_ids = gpu.copy_out(DevicePtr::from_buf(&scratch.expert_ids), tokens * 8 * 4)?;
+        let gpu_ids = gpu.copy_out(scratch.expert_ids.ptr(), tokens * 8 * 4)?;
         let gpu_ids: Vec<i32> = gpu_ids
             .as_chunks::<4>()
             .0

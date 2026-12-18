@@ -258,11 +258,11 @@ pub(super) fn rel_rms(got: &[f32], want: &[f32]) -> f32 {
 /// Reads `len` elements of a device buffer back to the host.
 pub(super) fn download<T: Copy + Default>(
     sess: &Session,
-    buf: &DeviceBuffer,
+    buf: impl Into<DevicePtr>,
     len: usize,
 ) -> Result<Vec<T>> {
     let mut host = vec![T::default(); len];
-    ops_mem::memcpy_d2h_slice_async(&mut host, DevicePtr::from_buf(buf), sess.compute_stream())?;
+    ops_mem::memcpy_d2h_slice_async(&mut host, buf.into(), sess.compute_stream())?;
     ops_mem::stream_sync(sess.compute_stream())?;
     Ok(host)
 }
