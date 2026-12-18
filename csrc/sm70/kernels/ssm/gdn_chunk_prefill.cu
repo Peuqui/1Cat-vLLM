@@ -5,6 +5,7 @@
 #include "gdn_common.cuh"
 #include "../common/func_attr_once.hpp"
 #include "chunk_wy_common.cuh"
+#include "chunk_wy_volta.cuh"
 
 
 namespace {

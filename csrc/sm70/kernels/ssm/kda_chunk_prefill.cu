@@ -18,6 +18,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python headers. Zero env lookups. lmem == 0.
 
 #include "kda_chunk_dispatch.hpp"
+#include "chunk_wy_volta.cuh"
 #include "kda_chunk_recurrent_common.cuh"
 #include "kda_chunk_recurrent_sm75.h"
 
