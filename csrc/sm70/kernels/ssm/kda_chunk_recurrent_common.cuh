@@ -44,15 +44,17 @@ constexpr int kChunk = 64;
 //   - inside a sequence the chunks start 64 tokens apart, so floor(left / 64) rises by exactly 1;
 //   - from the last chunk of a sequence (first token left_last) to a chunk of a later sequence s' > s, whose
 //     first token is at least left_last + 1, floor(left / 64) does not fall and seq rises by at least 1.
-// So the index rises strictly in chunk order. The largest one is below ceil(T / 64) + num_seqs (the last
-// chunk starts at most at T - 1 and its sequence at most at num_seqs - 1), which is chunk_capacity(); empty
-// sequences only leave holes. Skipped sequences keep their entries unwritten.
+// So the index rises strictly in chunk order. The largest one is floor((T - 1) / 64) + num_seqs - 1 (the last
+// chunk starts at most at token T - 1, its sequence is at most num_seqs - 1), so chunk_capacity() entries
+// hold them all and also bound the number of chunks; empty sequences only leave holes. Skipped sequences
+// keep their entries unwritten. A call of a single sequence has exactly ceil(T / 64) chunks and no surplus.
 __host__ __device__ constexpr int64_t chunk_index(int64_t left, int64_t seq) {
   return left / kChunk + seq;
 }
 
+// Requires num_tokens >= 1 and num_seqs >= 1.
 __host__ __device__ constexpr int64_t chunk_capacity(int64_t num_tokens, int64_t num_seqs) {
-  return (num_tokens + kChunk - 1) / kChunk + num_seqs;
+  return (num_tokens + kChunk - 1) / kChunk + num_seqs - 1;
 }
 
 constexpr int kRecThreads = 256;

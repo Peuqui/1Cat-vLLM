@@ -279,7 +279,7 @@ OnecatStatus onecat_kda_gated_rmsnorm(const void* x_fp32, const void* gate,
 // Workspace (bytes, every section starts on a 256-byte boundary, T = num_tokens, H = num_heads):
 //   g_cum   FP32 [C, H, 128]  chunk-local inclusive sum per channel of the gates, in log2 units, of the
 //                             LAST token of every chunk (the one row the recurrence reads); C = ceil(T / 64)
-//                             + num_seqs entries, the entry of a chunk is floor(first token / 64) + sequence
+//                             + num_seqs - 1 entries, the entry of a chunk is floor(first token / 64) + sequence
 //                             index (injective, derivation at chunk_index() in kda_chunk_recurrent_common.cuh),
 //                             unused entries are left as they were. The gate cumsum, beta and the
 //                             L2-normalised q and k stay in shared memory of the prep kernel

@@ -85,9 +85,9 @@ __device__ __forceinline__ void store_half4(__half* p, const float (&v)[4]) {
                  *reinterpret_cast<const uint32_t*>(&hi));
 }
 
-// Block x of the grid is one chunk of one sequence. The grid holds ceil(T / 64) + num_seqs chunks,
-// an upper bound of the real count (every sequence adds at most one partial chunk); surplus blocks
-// find no chunk and leave. Resolving chunk -> sequence by walking query_start_loc costs num_seqs
+// Block x of the grid is one chunk of one sequence. The grid holds chunk_capacity() = ceil(T / 64) +
+// num_seqs - 1 chunks, an upper bound of the real count (every further sequence adds at most one partial
+// chunk, see chunk_index); surplus blocks find no chunk and leave. Resolving chunk -> sequence by walking query_start_loc costs num_seqs
 // reads, negligible next to the 64 x 128 work of the block.
 __device__ __forceinline__ bool find_chunk(const int32_t* query_start_loc,
                                            int32_t num_seqs, int32_t chunk_id,
@@ -173,9 +173,13 @@ struct SliceBuffers {
   float kh[kChunk][kSliceStride];  // k 2^(gn - G) with gn = G of the last row of the tile of the row
 };
 
+// The inversion tile alone. Its scratch (32 x kInvStride, the s_tmp of invert_unit_lower_64) lives in the upper
+// right 32 x 32 block of the tile itself: the inversion never reads or writes strictly above the diagonal,
+// and rows 0..31 x columns 32..63 lie wholly above it. s_tmp[i][j] is tile[i][32 + j] at the same row stride,
+// so the bank pattern of the scratch is unchanged. That saves 8320 B of shared memory per block, which is
+// what lets three blocks (768 threads) share the 64 KiB of a Turing SM (2 + 1 KiB of reserved memory each).
 struct InverseBuffers {
   float tile[kChunk][onecat::chunk_wy::kInvStride];
-  float scratch[32][onecat::chunk_wy::kInvStride];
 };
 
 // The slices are dead when the inversion starts, so both share the memory.
@@ -183,6 +187,9 @@ union WyBuffers {
   SliceBuffers slice;
   InverseBuffers inverse;
 };
+// The block also holds s_beta, s_q_scale and s_k_scale (3 x 64 floats). Three blocks per Turing SM need
+// 3 x (static + 1 KiB reserved) <= 64 KiB, i.e. at most 20 KiB of static shared memory each.
+static_assert(sizeof(WyBuffers) + 3 * kChunk * sizeof(float) <= 20 * 1024, "the prep kernel must fit three blocks per Turing SM");
 
 // Strictly lower tile number idx (0 .. 119) -> tile row ti > tile column tj.
 __device__ __forceinline__ void lower_tile_of(int idx, int& ti, int& tj) {
@@ -351,10 +358,11 @@ __global__ __launch_bounds__(kWyThreads, 3) void kda_chunk_prep_kernel(const Pre
   __shared__ WyBuffers buf;
   __shared__ float s_beta[kChunk], s_q_scale[kChunk], s_k_scale[kChunk];
   const int head = blockIdx.y;
+  const int chunk_id = blockIdx.x;
   int32_t seq = 0;
   int64_t t_begin = 0;
   int32_t len = 0;
-  if (!find_chunk(a.query_start_loc, a.num_seqs, blockIdx.x, seq, t_begin, len) ||
+  if (!find_chunk(a.query_start_loc, a.num_seqs, chunk_id, seq, t_begin, len) ||
       a.state_slots[seq] < 0) {
     return;
   }
@@ -482,22 +490,19 @@ __global__ __launch_bounds__(kWyThreads, 3) void kda_chunk_prep_kernel(const Pre
       }
     }
   }
-  // Tiles above the diagonal: identity-free zeros in the inversion tile, zeros in P.
+  // Tiles above the diagonal: zeros in P. The inversion tile needs no zeros there: the inversion reads only
+  // the lower triangle and the diagonal 4 x 4 tiles written above (its scratch lives in the part above).
   for (int e = tid; e < kChunk * kTilesPerChunk; e += kWyThreads) {
     const int i = e / kTilesPerChunk;
     const int tile_col = e % kTilesPerChunk;
-    if (tile_col > i / kTile) {
-#pragma unroll
-      for (int s = 0; s < kTile; ++s) {
-        tile[i][tile_col * kTile + s] = 0.0f;
-      }
-      if (i < len) {
-        *reinterpret_cast<uint2*>(a.p_mat + (head_tok + i) * kChunk + tile_col * kTile) = make_uint2(0u, 0u);
-      }
+    if (tile_col > i / kTile && i < len) {
+      *reinterpret_cast<uint2*>(a.p_mat + (head_tok + i) * kChunk + tile_col * kTile) = make_uint2(0u, 0u);
     }
   }
   __syncthreads();
-  onecat::chunk_wy::invert_unit_lower_64(tile, buf.inverse.scratch, tid);
+  float (*scratch)[onecat::chunk_wy::kInvStride] =
+      reinterpret_cast<float (*)[onecat::chunk_wy::kInvStride]>(&tile[0][kChunk / 2]);
+  onecat::chunk_wy::invert_unit_lower_64(tile, scratch, tid);
   onecat::chunk_wy::store_a_bar(tile, s_beta, a.a_bar, head_tok, len, tid);
 }
 
@@ -806,7 +811,8 @@ OnecatStatus onecat_kda_chunk_prefill_forward(const OnecatKdaChunkDesc* desc,
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   char* ws = static_cast<char*>(desc->workspace);
-  const dim3 grid(static_cast<unsigned int>(chunk_capacity(desc->num_tokens, desc->num_seqs)), static_cast<unsigned int>(desc->num_heads));
+  const dim3 grid(static_cast<unsigned int>(chunk_capacity(desc->num_tokens, desc->num_seqs)),
+                  static_cast<unsigned int>(desc->num_heads));
   const PrepArgs prep{static_cast<const __half*>(desc->qkv),
                       static_cast<const __half*>(desc->g_raw),
                       static_cast<const __half*>(desc->beta_raw),

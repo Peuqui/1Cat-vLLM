@@ -489,8 +489,8 @@ size_t align256(size_t b) { return (b + 255) / 256 * 256; }
 struct Layout {
   size_t g_cum, a_bar, p_mat, k_tilde, q_tilde, k_gate, total;
 };
-// Entries of g_cum: one per chunk, indexed floor(first token / 64) + sequence index, at most ceil(T / 64) + num_seqs.
-size_t chunk_entries(int tokens, int seqs) { return static_cast<size_t>((tokens + kChunk - 1) / kChunk + seqs); }
+// Entries of g_cum: one per chunk, indexed floor(first token / 64) + sequence index, ceil(T / 64) + num_seqs - 1 in all.
+size_t chunk_entries(int tokens, int seqs) { return static_cast<size_t>((tokens + kChunk - 1) / kChunk + seqs - 1); }
 
 Layout expected_layout(int tokens, int seqs) {
   const size_t rows = static_cast<size_t>(tokens) * kHeads;
