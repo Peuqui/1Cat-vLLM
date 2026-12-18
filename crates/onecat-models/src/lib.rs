@@ -7,6 +7,8 @@ pub mod gemma4;
 pub mod glm5;
 pub mod inkling2;
 mod linear_weight;
+#[cfg(test)]
+mod linear_weight_tests;
 pub mod llama_qwen;
 mod pipeline_stage;
 pub use pipeline_stage::{

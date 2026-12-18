@@ -186,6 +186,19 @@ impl LinearWeight {
             } else {
                 128
             };
+            // 1 x 32 scales exist only as E8M0 bytes in layout `fp8_mx32` (MXFP8), every other
+            // FP8 scale grid is FP32; the pairing of block shape and layout is therefore strict.
+            if ((block_n, block_k) == (1, 32))
+                != (w_meta.layout == OnecatQuantLayout::ONECAT_LAYOUT_FP8_MX32)
+            {
+                bail!(
+                    "FP8 weight '{weight_name}': scales of block {block_n} x {block_k} do not match \
+                     layout {:?}; 1 x 32 scales must be E8M0 bytes in layout fp8_mx32 and \
+                     fp8_mx32 holds nothing else (a GLM pack that stores its MXFP8 scales as FP32 \
+                     was written before the byte format and has to be packed again)",
+                    w_meta.layout
+                );
+            }
             return Ok(Self::Fp8 {
                 codes: DevicePtr::from_raw(w_ptr),
                 scales: DevicePtr::from_raw(s_ptr),

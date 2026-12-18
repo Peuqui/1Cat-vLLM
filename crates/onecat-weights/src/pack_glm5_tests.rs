@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use super::*;
 use crate::onecw_writer::OnecwFile;
 use crate::safetensors::bf16_to_fp16_vec;
-use crate::stream_writer::e8m0_to_fp32_bytes;
 
 fn checkpoint() -> Option<PathBuf> {
     std::env::var_os("GLM_CHECKPOINT_DIR").map(PathBuf::from)
@@ -100,7 +99,7 @@ fn first_stage_packs_embedding_and_a_kda_dense_layer() {
     );
 
     let store = RawSafetensorsStore::open(&model).unwrap();
-    // q, k and v are stacked row-wise into in_proj_qkv, weights verbatim, scales as FP32.
+    // q, k and v are stacked row-wise into in_proj_qkv, weights and E8M0 scale bytes verbatim.
     let attn = "model.language_model.layers.0.self_attn";
     let (mut expected_weight, mut expected_scale) = (Vec::new(), Vec::new());
     for proj in ["q_proj", "k_proj", "v_proj"] {
@@ -120,7 +119,18 @@ fn first_stage_packs_embedding_and_a_kda_dense_layer() {
         .read_tensor_bytes("layers.0.self_attn.in_proj_qkv.weight_scale_inv")
         .unwrap()
         .unwrap();
-    assert_eq!(scale, e8m0_to_fp32_bytes(&expected_scale));
+    assert_eq!(scale, expected_scale);
+    let meta = file
+        .tensor("layers.0.self_attn.in_proj_qkv.weight_scale_inv")
+        .unwrap();
+    assert_eq!(
+        (meta.dtype.as_str(), meta.layout.as_str()),
+        ("uint8", "fp8_mx32")
+    );
+    let meta = file
+        .tensor("layers.0.self_attn.in_proj_qkv.weight")
+        .unwrap();
+    assert_eq!(meta.layout, "fp8_mx32");
 
     // gate_proj and up_proj are stacked row-wise into gate_up_proj.
     assert_eq!(
@@ -163,6 +173,13 @@ fn middle_stage_packs_a_sparse_mla_moe_layer() {
     assert_eq!(
         shape_of(&file, "layers.3.self_attn.o_proj.weight_scale_inv"),
         [32, 128]
+    );
+    let meta = file
+        .tensor("layers.3.self_attn.o_proj.weight_scale_inv")
+        .unwrap();
+    assert_eq!(
+        (meta.dtype.as_str(), meta.layout.as_str()),
+        ("fp32", "fp8_block32")
     );
     assert_eq!(
         shape_of(&file, "layers.3.self_attn.kv_b_proj_uk.weight"),
@@ -209,6 +226,11 @@ fn last_stage_packs_norm_and_lm_head() {
     assert_eq!(shape_of(&file, "norm.weight"), [4096]);
     assert_eq!(shape_of(&file, "lm_head.weight"), [154880, 4096]);
     assert_eq!(shape_of(&file, "lm_head.weight_scale_inv"), [154880, 128]);
+    let meta = file.tensor("lm_head.weight_scale_inv").unwrap();
+    assert_eq!(
+        (meta.dtype.as_str(), meta.layout.as_str()),
+        ("uint8", "fp8_mx32")
+    );
 }
 
 /// The `pack` entry point (CLI and auto-pack) reaches the GLM packer and hands it the split.

@@ -7,6 +7,8 @@
 
 #include <mma.h>
 
+#include <type_traits>
+
 #define FP16_MMA_8N8K4(C, A0, A1, B0, B1)                           \
   asm volatile(                                                     \
       "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "            \
@@ -17,6 +19,35 @@
       : "r"(A0), "r"(A1), "r"(B0), "r"(B1))
 
 namespace onecat::sm70::fp8_detail {
+
+// One block scale as FP32. FP32 scales (block-32 / block-128 checkpoints) are
+// used as stored; MX32 scales are E8M0 bytes, exactly 2^(e - 127), rebuilt from
+// the byte without a table.
+__device__ __forceinline__ float block_scale_f32(float scale) { return scale; }
+__device__ __forceinline__ float block_scale_f32(uint8_t e8m0) {
+  return onecat::sm70::e8m0_to_f32(e8m0);
+}
+
+// Scale block of weight row `row` / K element `k_index`. MX32 (byte scales) has
+// the fixed 1 x 32 block, so no integer division by the runtime block size is
+// needed.
+template <typename ScaleT>
+__device__ __forceinline__ int scale_row_block(int row, int block_n) {
+  if constexpr (std::is_same_v<ScaleT, uint8_t>) {
+    return row;
+  } else {
+    return row / block_n;
+  }
+}
+
+template <typename ScaleT>
+__device__ __forceinline__ int scale_k_block(int k_index, int block_k) {
+  if constexpr (std::is_same_v<ScaleT, uint8_t>) {
+    return k_index >> 5;
+  } else {
+    return k_index / block_k;
+  }
+}
 
 struct PackConcatPod {
   const half* s0;

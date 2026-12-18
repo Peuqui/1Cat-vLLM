@@ -10,7 +10,7 @@
 // Packed formats of one layer:
 //   - experts (NVFP4): `weight_packed` 0.5 B per value, `weight_scale` FP8 1 B per 16 values,
 //     `weight_scale_2` FP32 per expert;
-//   - MXFP8 linears: FP8 weight 1 B per value, FP32 scale per 1 x 32 values;
+//   - MXFP8 linears: FP8 weight 1 B per value, E8M0 scale byte per 1 x 32 values;
 //   - block-128 FP8 linears: FP8 weight 1 B per value, FP32 scale per 128 x 128 values;
 //   - everything else (indexer projections, `kv_b_proj` halves, `mlp.gate`, `in_proj_bfg_a`,
 //     `f_b` / `g_b`, mHC `*_fn`, norms, convolutions, embedding): FP16, 2 B per value;
@@ -119,7 +119,8 @@ impl<'a> Tensors<'a> {
     }
 
     /// An FP8 linear `[n, k]` named `name`, stacked from the checkpoint modules `parts` (all in
-    /// the same format, as the packer requires): weight and `weight_scale_inv`.
+    /// the same format, as the packer requires): weight and `weight_scale_inv` (an E8M0 byte per
+    /// MXFP8 block, an FP32 per block-128 block).
     fn fp8_linear(&mut self, name: &str, parts: &[&str], n: usize, k: usize) -> Result<()> {
         let format = self.format_of(parts[0]);
         if let Some(other) = parts.iter().find(|part| self.format_of(part) != format) {
@@ -129,12 +130,12 @@ impl<'a> Tensors<'a> {
                 self.canon
             );
         }
-        let scales = match format {
+        let scale_bytes = match format {
             LinearFormat::Mxfp8 if k.is_multiple_of(MXFP8_BLOCK_K) => n * (k / MXFP8_BLOCK_K),
             LinearFormat::Fp8Block128
                 if n.is_multiple_of(FP8_BLOCK) && k.is_multiple_of(FP8_BLOCK) =>
             {
-                (n / FP8_BLOCK) * (k / FP8_BLOCK)
+                (n / FP8_BLOCK) * (k / FP8_BLOCK) * 4
             }
             _ => bail!(
                 "'{}' of {}: {format:?} cannot hold a [{n}, {k}] FP8 weight (needs MXFP8 with K a \
@@ -144,7 +145,7 @@ impl<'a> Tensors<'a> {
             ),
         };
         self.push(&format!("{name}.weight"), n * k);
-        self.push(&format!("{name}.weight_scale_inv"), scales * 4);
+        self.push(&format!("{name}.weight_scale_inv"), scale_bytes);
         Ok(())
     }
 
@@ -391,14 +392,14 @@ mod tests {
     fn a_kda_moe_layer_sizes_each_tensor_in_its_own_format() {
         let cfg = glm_config().unwrap();
         let t = glm_layer_tensors(&cfg, 10).unwrap();
-        // MXFP8: 1 B per value, FP32 scale per 1 x 32.
+        // MXFP8: 1 B per value, E8M0 scale byte per 1 x 32.
         assert_eq!(
             size_of(&t, "layers.10.self_attn.in_proj_qkv.weight"),
             3 * 8192 * 4096
         );
         assert_eq!(
             size_of(&t, "layers.10.self_attn.in_proj_qkv.weight_scale_inv"),
-            3 * 8192 * 128 * 4
+            3 * 8192 * 128
         );
         // Block-128 FP8 shared expert: FP32 scale per 128 x 128.
         assert_eq!(
@@ -453,10 +454,7 @@ mod tests {
         let cfg = glm_config().unwrap();
         let head = glm_head_tensors(&cfg).unwrap();
         assert_eq!(size_of(&head, "lm_head.weight"), 154_880 * 4096);
-        assert_eq!(
-            size_of(&head, "lm_head.weight_scale_inv"),
-            154_880 * 128 * 4
-        );
+        assert_eq!(size_of(&head, "lm_head.weight_scale_inv"), 154_880 * 128);
         // The router bias is 288 FP32 values = 1152 B, padded to 1280.
         let bias = GlmPackedTensor {
             name: "bias".to_string(),
