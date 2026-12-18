@@ -138,6 +138,7 @@ int main() {
       "OnecatMlaTopkLocalDesc",   "OnecatMlaTopkMergeDesc",
       "OnecatMlaDcpInt8AttnDesc", "OnecatMlaDcpCombineDesc",
       "OnecatMlaLatentInt8Desc",  "OnecatLmHeadFp8TopkDesc",
+      "OnecatAuxCaptureDesc",
   };
   for (const char* req : kRequiredStructs) {
     if (seen_structs.find(req) == seen_structs.end()) {
