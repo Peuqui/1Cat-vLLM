@@ -3430,6 +3430,7 @@ pub struct OnecatMoeNvfp4PrepackDesc {
     pub is_w13: bool,
     pub layout: OnecatQuantLayout,
     pub source_layout: OnecatQuantLayout,
+    pub scale_format: i32,
 }
 
 impl Default for OnecatMoeNvfp4PrepackDesc {
@@ -3446,9 +3447,15 @@ impl Default for OnecatMoeNvfp4PrepackDesc {
             is_w13: false,
             layout: OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR,
             source_layout: OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR,
+            scale_format: ONECAT_NVFP4_SCALES_FP8,
         }
     }
 }
+
+/// `scale_format` of the NVFP4 MoE descriptors: FP8 E4M3 raster (default).
+pub const ONECAT_NVFP4_SCALES_FP8: i32 = 0;
+/// `scale_format`: six-bit scale planes in the card order.
+pub const ONECAT_NVFP4_SCALES_S6_PLANES: i32 = 1;
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -3470,6 +3477,7 @@ pub struct OnecatMoeSkinnyNvfp4W13Desc {
     pub swiglu_limit: f32,
     pub vec4_interleaved: bool,
     pub layout: OnecatQuantLayout,
+    pub scale_format: i32,
 }
 
 impl Default for OnecatMoeSkinnyNvfp4W13Desc {
@@ -3492,6 +3500,7 @@ impl Default for OnecatMoeSkinnyNvfp4W13Desc {
             swiglu_limit: 0.0,
             vec4_interleaved: false,
             layout: OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR,
+            scale_format: ONECAT_NVFP4_SCALES_FP8,
         }
     }
 }
@@ -3523,6 +3532,7 @@ pub struct OnecatMoeSkinnyNvfp4W2Desc {
     pub num_experts: i32,
     pub vec4_packed: bool,
     pub layout: OnecatQuantLayout,
+    pub scale_format: i32,
 }
 
 impl Default for OnecatMoeSkinnyNvfp4W2Desc {
@@ -3552,6 +3562,7 @@ impl Default for OnecatMoeSkinnyNvfp4W2Desc {
             num_experts: 0,
             vec4_packed: false,
             layout: OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR,
+            scale_format: ONECAT_NVFP4_SCALES_FP8,
         }
     }
 }
@@ -3585,6 +3596,7 @@ pub struct OnecatMoeNvfp4GroupedDesc {
     pub vec4_interleaved: bool,
     pub per_expert_scale: *const f32,
     pub activation: OnecatMoeActivation,
+    pub scale_format: i32,
 }
 
 impl Default for OnecatMoeNvfp4GroupedDesc {
@@ -3616,6 +3628,7 @@ impl Default for OnecatMoeNvfp4GroupedDesc {
             vec4_interleaved: false,
             per_expert_scale: std::ptr::null(),
             activation: OnecatMoeActivation::ONECAT_MOE_ACT_SWIGLU,
+            scale_format: ONECAT_NVFP4_SCALES_FP8,
         }
     }
 }

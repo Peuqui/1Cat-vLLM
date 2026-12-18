@@ -11,6 +11,7 @@ use onecat_ops::{
 };
 use onecat_plan::{ModelConfig, MoeScratchSlots, moe_scratch_bytes};
 use onecat_weights::WeightArena;
+use onecat_weights::nvfp4_layout::Nvfp4Scales;
 
 use super::{Glm5Exec, Glm5GatedMlp, Glm5MlpScratch, Glm5Workspace};
 use crate::blocks::moe_dispatch::{MoeExperts, MoeForwardArgs};
@@ -263,6 +264,7 @@ fn prepack_experts(
             num_experts,
             hidden_size,
             inter_size,
+            Nvfp4Scales::Fp8,
             stream,
         )?;
         *layout = target.layout;

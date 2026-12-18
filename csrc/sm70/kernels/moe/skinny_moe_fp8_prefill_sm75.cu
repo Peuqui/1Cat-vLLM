@@ -75,7 +75,7 @@ struct Fp8Src {
     return __ldg(codes + static_cast<size_t>(group) * 32);
   }
 
-  __device__ void dequant(const Raw& q, int lane, BFrag& b) const {
+  __device__ void dequant(const Raw& q, int lane, int, BFrag& b) const {
     const half2 scale = __halves2half2(scale_cur, scale_cur);
     const int t = lane & 3;
     const int src_base = qpn_source_lane(lane);

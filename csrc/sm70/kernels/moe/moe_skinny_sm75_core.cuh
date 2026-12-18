@@ -56,10 +56,12 @@ __device__ __forceinline__ void mainloop(
   struct Entry {
     Raw q[kStreams];
     uint32_t x[kTokenBlocks][2];
+    int group;
   };
   auto load_entry = [&](int step) {
     const int group = min(first_group + step * kSplit, last_group);
     Entry e;
+    e.group = group;
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) e.q[s] = src[s].load(group);
 #pragma unroll
@@ -74,7 +76,7 @@ __device__ __forceinline__ void mainloop(
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) {
       BFrag w;
-      src[s].dequant(cur.q[s], lane, w);
+      src[s].dequant(cur.q[s], lane, cur.group, w);
 #pragma unroll
       for (int b = 0; b < kTokenBlocks; ++b) {
         if (b < blocks) {
