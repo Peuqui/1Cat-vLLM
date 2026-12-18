@@ -7137,7 +7137,11 @@ unsafe extern "C" {
         desc: *const OnecatKdaChunkDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
-    pub fn onecat_kda_chunk_workspace_bytes(num_tokens: i32, num_heads: i32) -> usize;
+    pub fn onecat_kda_chunk_workspace_bytes(
+        num_tokens: i32,
+        num_seqs: i32,
+        num_heads: i32,
+    ) -> usize;
     pub fn onecat_kda_gated_rmsnorm(
         x_fp32: *const c_void,
         gate: *const c_void,

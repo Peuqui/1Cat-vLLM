@@ -84,6 +84,13 @@ pub fn kda_chunk_prefill_applies(num_tokens: i32, num_seqs: i32) -> bool {
     num_seqs > 0 && i64::from(num_tokens) >= i64::from(KDA_CHUNK_TOKENS) * i64::from(num_seqs)
 }
 
+/// The most sequences a step of `num_tokens` tokens can have when it takes the chunked prefill
+/// (`kda_chunk_prefill_applies`), at least 1: what the workspace of such a step is sized for,
+/// since `kda_chunk_workspace_bytes` grows with the sequence count.
+pub fn kda_chunk_max_seqs(num_tokens: i32) -> i32 {
+    (num_tokens / KDA_CHUNK_TOKENS).max(1)
+}
+
 /// Chunked KDA prefill: the same maths and the same state update as `kda_recurrent_forward`, on the
 /// tensor cores. `desc.workspace` must hold `kda_chunk_workspace_bytes` and the gate floor must be
 /// at least -5.4; otherwise the call fails (there is no fallback to the recurrent kernel).
@@ -93,10 +100,10 @@ pub fn kda_chunk_prefill_forward(desc: &OnecatKdaChunkDesc, stream: OnecatStream
     Ok(())
 }
 
-/// Workspace bytes `kda_chunk_prefill_forward` needs for `num_tokens` tokens over all sequences.
+/// Workspace bytes `kda_chunk_prefill_forward` needs for `num_tokens` tokens over `num_seqs` sequences.
 #[inline]
-pub fn kda_chunk_workspace_bytes(num_tokens: i32, num_heads: i32) -> usize {
-    unsafe { ffi::onecat_kda_chunk_workspace_bytes(num_tokens, num_heads) }
+pub fn kda_chunk_workspace_bytes(num_tokens: i32, num_seqs: i32, num_heads: i32) -> usize {
+    unsafe { ffi::onecat_kda_chunk_workspace_bytes(num_tokens, num_seqs, num_heads) }
 }
 
 /// `out = rms_norm(x) * weight * sigmoid(gate)` per row of 128 values (the KDA head size).

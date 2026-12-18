@@ -273,21 +273,21 @@ OnecatStatus onecat_kda_gated_rmsnorm(const void* x_fp32, const void* gate,
 
 // ---- KDA chunked prefill (WY form, chunk 64): same maths as the recurrent kernel ----
 // Chunks start at the first token of every sequence in this call (a continuation resumes from the
-// slot's state, the history lives there). The gate floor must be >= -5.4 so that the exponent of a
-// 16-row sub-block stays inside FP32; a lower floor is rejected, there is no silent fallback.
+// slot's state, the history lives there). The gate floor must lie in [-5.4, 0], the range the chunk
+// kernel is specified and tested for; a lower floor is rejected, there is no silent fallback.
 //
 // Workspace (bytes, every section starts on a 256-byte boundary, T = num_tokens, H = num_heads):
-//   g_cum   FP32 [T, H, 128]  chunk-local inclusive sum per channel of the gates, in log2 units
-//   beta    FP32 [T, H]       sigmoid(beta_raw)
-//   q_norm  FP16 [T, H, 128]  L2-normalised q, multiplied by `scale`
-//   k_norm  FP16 [T, H, 128]  L2-normalised k
-//   a_mat   FP32 [H, T, 64]   intra-chunk A_ij = beta_i * sum_c k_i[c] k_j[c] 2^(G_i[c]-G_j[c]), i > j, else 0
-//   aqk_mat FP32 [H, T, 64]   intra-chunk Aqk_ij = sum_c q_i[c] k_j[c] 2^(G_i[c]-G_j[c]), i >= j, else 0
-//                             (row = token of a chunk, column = token within the chunk; columns at or
-//                             beyond the length of a partial chunk are 0)
+//   g_cum   FP32 [C, H, 128]  chunk-local inclusive sum per channel of the gates, in log2 units, of the
+//                             LAST token of every chunk (the one row the recurrence reads); C = ceil(T / 64)
+//                             + num_seqs - 1 entries, the entry of a chunk is floor(first token / 64) + sequence
+//                             index (injective, derivation at chunk_index() in kda_chunk_recurrent_common.cuh),
+//                             unused entries are left as they were. The gate cumsum, beta and the
+//                             L2-normalised q and k stay in shared memory of the prep kernel
 //   a_bar   FP16 [H, T, 64]   A_bar = (I + A)^-1 diag(beta) per chunk (lower triangle incl. diagonal, else 0),
-//                             clamped to the FP16 range
-//   p_mat   FP16 [H, T, 64]   Aqk as FP16, clamped
+//                             clamped to the FP16 range; A_ij = beta_i * sum_c k_i[c] k_j[c] 2^(G_i[c]-G_j[c]),
+//                             i > j (row = token of a chunk, column = token within the chunk; A is formed in
+//                             FP32 in shared memory and not stored)
+//   p_mat   FP16 [H, T, 64]   Aqk_ij = sum_c q_i[c] k_j[c] 2^(G_i[c]-G_j[c]), i >= j, else 0, as FP16, clamped
 //   k_tilde FP16 [H, T, 128]  k * 2^G
 //   q_tilde FP16 [H, T, 128]  q * 2^G
 //   k_gate  FP16 [H, T, 128]  k * 2^(G_last - G), G_last = G of the last token of the chunk
@@ -296,12 +296,13 @@ OnecatStatus onecat_kda_gated_rmsnorm(const void* x_fp32, const void* gate,
 // onecat_kda_chunk_workspace_bytes() is the single source of this formula. Rows of a sequence with a
 // negative slot are not written (as in the recurrent kernel).
 //
-// The forward runs the prep stages above and the HMMA recurrence over the chunks: `output` receives the
+// The forward runs one prep kernel (gate, normalisation, intra-chunk matrices, inversion) and the HMMA recurrence over the chunks: `output` receives the
 // same FP32 [num_tokens, num_heads, head_dim] values as onecat_kda_recurrent_forward (rows of a skipped
 // sequence stay untouched), `ssm_state` of every used slot is updated in place. `qkv` and `workspace` must be
 // 16-byte aligned and `qkv_row_stride` a multiple of 8 (V is read as 16-byte vectors). The recurrence needs
-// 61056 bytes of dynamic shared memory per block, below the 64 KiB of Turing; a device that offers less
-// answers ONECAT_ERR_UNSUPPORTED.
+// 61056 bytes (Volta kernel, mma.m8n8k4) or 65152 bytes (Turing kernel, mma.m16n8k8) of dynamic shared
+// memory per block, both within the 64 KiB of Turing; the kernel follows the architecture of the device of
+// the stream, and a device that offers less answers ONECAT_ERR_UNSUPPORTED.
 typedef struct OnecatKdaChunkDesc {
   const void* qkv;       // [num_tokens, 3 * num_heads * head_dim] FP16 after the short conv: q | k | v
   const void* g_raw;     // [num_tokens, num_heads * head_dim] FP16 raw gate input
@@ -327,9 +328,9 @@ typedef struct OnecatKdaChunkDesc {
 OnecatStatus onecat_kda_chunk_prefill_forward(const OnecatKdaChunkDesc* desc,
                                               OnecatStream stream);
 
-// Bytes of `workspace` for a call over `num_tokens` tokens in total (all sequences); 0 for
+// Bytes of `workspace` for a call over `num_tokens` tokens in total (all `num_seqs` sequences); 0 for
 // non-positive arguments.
-size_t onecat_kda_chunk_workspace_bytes(int32_t num_tokens, int32_t num_heads);
+size_t onecat_kda_chunk_workspace_bytes(int32_t num_tokens, int32_t num_seqs, int32_t num_heads);
 
 #ifdef __cplusplus
 }

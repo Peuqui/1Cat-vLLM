@@ -122,12 +122,17 @@ pub fn kda_scratch_bytes(tokens: usize, heads: usize, head_dim: usize) -> KdaScr
         gate: tokens * inner * 2,
         recurrent: tokens * inner * 4,
         normed: tokens * inner * 2,
-        // The kernel owns the layout; a count beyond `i32` is far past any device's memory, so the
-        // saturated size makes the allocation fail instead of sizing a smaller buffer.
-        chunk: ops_ssm::kda_chunk_workspace_bytes(
-            i32::try_from(tokens).unwrap_or(i32::MAX),
-            i32::try_from(heads).unwrap_or(i32::MAX),
-        ),
+        // The kernel owns the layout, sized for the most sequences a chunked step of `tokens` can
+        // have; a count beyond `i32` is far past any device's memory, so the saturated size makes
+        // the allocation fail instead of sizing a smaller buffer.
+        chunk: {
+            let tokens = i32::try_from(tokens).unwrap_or(i32::MAX);
+            ops_ssm::kda_chunk_workspace_bytes(
+                tokens,
+                ops_ssm::kda_chunk_max_seqs(tokens),
+                i32::try_from(heads).unwrap_or(i32::MAX),
+            )
+        },
     }
 }
 

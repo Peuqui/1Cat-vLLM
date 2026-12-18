@@ -200,8 +200,19 @@ fn kda_chunk_workspace_is_in_the_planned_budget() {
         let kda = glm_stage_scratch_bytes(&dims, &layers, tokens, 0).kda;
         let kernel_bytes = onecat_ops::ssm::kda_chunk_workspace_bytes(
             tokens as i32,
+            onecat_ops::ssm::kda_chunk_max_seqs(tokens as i32),
             cfg.linear_num_value_heads as i32,
         );
+        // The bound is exact: one more sequence would leave the chunked path.
+        let max_seqs = onecat_ops::ssm::kda_chunk_max_seqs(tokens as i32);
+        assert!(onecat_ops::ssm::kda_chunk_prefill_applies(
+            tokens as i32,
+            max_seqs
+        ));
+        assert!(!onecat_ops::ssm::kda_chunk_prefill_applies(
+            tokens as i32,
+            max_seqs + 1
+        ));
         eprintln!(
             "prefill_chunk {tokens}: KDA chunk workspace {} MiB",
             kda.chunk >> 20

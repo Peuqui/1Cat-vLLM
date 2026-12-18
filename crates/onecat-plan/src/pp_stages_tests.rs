@@ -179,11 +179,11 @@ fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
     assert_eq!(pp.layer_counts(), vec![9, 7, 7, 11, 11]);
     assert_eq!(pp.bottleneck_stage, 4);
     // The scratch arena (buffers of different phases share memory) frees enough for the planner
-    // to keep a chunk of 1024 tokens (4 264 blocks); started at 512 as before the arena, the same
-    // plan holds 8 127 blocks, against 4 527 with the scratch summed up (6 136 before the chunked
-    // KDA prefill).
+    // to keep a chunk of 1024 tokens (5 052 blocks; 4 264 while the KDA gate took a row per token
+    // instead of per chunk); started at 512 as before the arena, the same plan holds 8 127 blocks,
+    // against 4 527 with the scratch summed up (6 136 before the chunked KDA prefill).
     assert_eq!(plan.prefill_chunk, 1024);
-    assert_eq!(pp.num_kv_blocks(), 4_264);
+    assert_eq!(pp.num_kv_blocks(), 5_052);
     let at_512 = SM70ExecutionPlan::resolve(
         &EngineConfig {
             prefill_chunk: 512,
@@ -204,7 +204,7 @@ fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
     assert!(
         pp.stages
             .iter()
-            .all(|s| s.num_kv_blocks.is_some_and(|b| b >= 4_264))
+            .all(|s| s.num_kv_blocks.is_some_and(|b| b >= 5_052))
     );
     assert!(plan.to_string().contains("s4=GPU2 layers 34..45"));
     assert!(plan.to_string().contains("<- bottleneck"));
