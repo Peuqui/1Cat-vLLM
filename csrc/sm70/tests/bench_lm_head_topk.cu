@@ -130,7 +130,8 @@ float bf16(uint16_t b) {
 struct Head {
   int n = 154880, k = 4096;
   std::vector<uint8_t> codes;
-  std::vector<float> scales;  // [n, k / 32]
+  std::vector<uint8_t> e8m0;  // [n, k / 32] as stored in the checkpoint (what (a) reads)
+  std::vector<float> scales;  // [n, k / 32] the same scales as FP32 (reference, (b), (c))
   std::vector<float> norm;
   double deq(int row, int col) const {
     return e4m3(codes[static_cast<size_t>(row) * k + col]) * scales[row * (k / 32) + col / 32];
@@ -273,9 +274,11 @@ int main(int argc, char** argv) {
     const TensorLoc s = locate(dir, "lm_head.weight_scale");
     const TensorLoc nm = locate(dir, "model.language_model.norm.weight");
     h.codes = read_range(w, 0, w.end - w.begin);
-    const auto e8 = read_range(s, 0, s.end - s.begin);
-    h.scales.resize(e8.size());
-    for (size_t i = 0; i < e8.size(); ++i) h.scales[i] = std::ldexp(1.0f, static_cast<int>(e8[i]) - 127);
+    h.e8m0 = read_range(s, 0, s.end - s.begin);
+    h.scales.resize(h.e8m0.size());
+    for (size_t i = 0; i < h.e8m0.size(); ++i) {
+      h.scales[i] = std::ldexp(1.0f, static_cast<int>(h.e8m0[i]) - 127);
+    }
     const auto nb = read_range(nm, 0, nm.end - nm.begin);
     h.norm.resize(h.k);
     std::memcpy(h.norm.data(), nb.data(), nb.size());
@@ -304,9 +307,11 @@ int main(int argc, char** argv) {
   const size_t nk = static_cast<size_t>(h.n) * h.k;
   void* d_codes = dev_alloc(nk);
   void* d_scales = dev_alloc(h.scales.size() * 4);
+  void* d_e8m0 = dev_alloc(h.e8m0.size());
   void* d_x = dev_alloc(x_all.size() * 2);
   CHECK_CU(cudaMemcpy(d_codes, h.codes.data(), nk, cudaMemcpyHostToDevice));
   CHECK_CU(cudaMemcpy(d_scales, h.scales.data(), h.scales.size() * 4, cudaMemcpyHostToDevice));
+  CHECK_CU(cudaMemcpy(d_e8m0, h.e8m0.data(), h.e8m0.size(), cudaMemcpyHostToDevice));
   CHECK_CU(cudaMemcpy(d_x, x_all.data(), x_all.size() * 2, cudaMemcpyHostToDevice));
   auto* d_fp16 = static_cast<__half*>(dev_alloc(nk * 2));
   dequant_fp16_kernel<<<4096, 256>>>(static_cast<uint8_t*>(d_codes), static_cast<float*>(d_scales), d_fp16, nk, h.k);
@@ -335,7 +340,7 @@ int main(int argc, char** argv) {
                       OnecatLmHeadFp8TopkDesc d{};
                       d.input = x_ptr();
                       d.weight_codes = d_codes;
-                      d.weight_scales = static_cast<const float*>(d_scales);
+                      d.weight_scales = static_cast<const uint8_t*>(d_e8m0);
                       d.out_vals = v;
                       d.out_ids = i;
                       d.workspace = d_ws;
@@ -343,8 +348,6 @@ int main(int argc, char** argv) {
                       d.m = rows;
                       d.n = h.n;
                       d.k = h.k;
-                      d.block_n = 1;
-                      d.block_k = 32;
                       d.top_k = kTopK;
                       CHECK_OK(onecat_lm_head_fp8_topk(&d, stream));
                     }, v, i});

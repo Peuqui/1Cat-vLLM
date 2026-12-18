@@ -427,27 +427,25 @@ OnecatStatus onecat_lm_head_int4_qpn4_topk_sm70(
 OnecatStatus onecat_lm_head_int8_qpn8_topk_sm70(
     const OnecatLmHeadQpnDesc* desc, int32_t top_k, OnecatStream stream);
 
-// Exact full-vocabulary Top-K straight from a block-scaled FP8 LM head (MXFP8 1 x 32,
-// block-128): FP16 inputs times E4M3 codes on the tensor cores, each 32-wide K slice
-// accumulated in FP32 and scaled in FP32, so no logits row is materialised. Returns the
-// `top_k` best rows per input row, best first; equal scores order by the smaller id.
-// Needs 1 <= m <= 64, 1 <= top_k <= min(32, n), k >= 32, k % block_k == 0, block_k % 32 == 0,
-// n % block_n == 0, 16-byte aligned `input` and `weight_codes`, and workspace_bytes >=
+// Exact full-vocabulary Top-K straight from an MXFP8 LM head (layout FP8_MX32: row-major E4M3
+// codes [n, k], one E8M0 scale byte per 32 K of a row): FP16 inputs times E4M3 codes on the
+// tensor cores, each 32-wide K slice accumulated in FP32 and scaled in FP32, so no logits row is
+// materialised. Returns the `top_k` best rows per input row, best first; equal scores order by
+// the smaller id. Needs 1 <= m <= 64, 1 <= top_k <= min(32, n), k >= 32, k % 32 == 0, 16-byte
+// aligned `input` and `weight_codes`, and workspace_bytes >=
 // onecat_lm_head_fp8_topk_workspace_bytes(m, top_k). The codes are read ceil(m / 8) times
 // (one grid row per 8 input rows), so the kernel pays off for small m only.
 typedef struct OnecatLmHeadFp8TopkDesc {
-  const void* input;           // [m, k] FP16
-  const void* weight_codes;    // [n, k] FP8 E4M3, row-major
-  const float* weight_scales;  // [n / block_n, k / block_k] FP32
-  float* out_vals;             // [m, top_k] FP32 scores, descending
-  int32_t* out_ids;            // [m, top_k] row id + vocab_offset
-  void* workspace;             // per-CTA candidate lists
-  size_t workspace_bytes;      // >= onecat_lm_head_fp8_topk_workspace_bytes(m, top_k)
+  const void* input;             // [m, k] FP16
+  const void* weight_codes;      // [n, k] FP8 E4M3, row-major
+  const uint8_t* weight_scales;  // [n, k / 32] E8M0
+  float* out_vals;               // [m, top_k] FP32 scores, descending
+  int32_t* out_ids;              // [m, top_k] row id + vocab_offset
+  void* workspace;               // per-CTA candidate lists
+  size_t workspace_bytes;        // >= onecat_lm_head_fp8_topk_workspace_bytes(m, top_k)
   int32_t m;
   int32_t n;
   int32_t k;
-  int32_t block_n;
-  int32_t block_k;
   int32_t vocab_offset;
   int32_t top_k;
 } OnecatLmHeadFp8TopkDesc;

@@ -356,7 +356,6 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatLmHeadFp8TopkDesc, out_ids), ONECAT_ABI_FIELD(OnecatLmHeadFp8TopkDesc, workspace),
     ONECAT_ABI_FIELD(OnecatLmHeadFp8TopkDesc, workspace_bytes), ONECAT_ABI_FIELD(OnecatLmHeadFp8TopkDesc, m),
     ONECAT_ABI_FIELD(OnecatLmHeadFp8TopkDesc, n), ONECAT_ABI_FIELD(OnecatLmHeadFp8TopkDesc, k),
-    ONECAT_ABI_FIELD(OnecatLmHeadFp8TopkDesc, block_n), ONECAT_ABI_FIELD(OnecatLmHeadFp8TopkDesc, block_k),
     ONECAT_ABI_FIELD(OnecatLmHeadFp8TopkDesc, vocab_offset), ONECAT_ABI_FIELD(OnecatLmHeadFp8TopkDesc, top_k),
     ONECAT_ABI_SIZE(OnecatGemmWna16Desc),
     ONECAT_ABI_FIELD(OnecatGemmWna16Desc, input), ONECAT_ABI_FIELD(OnecatGemmWna16Desc, qweight),

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.3.0 — L2 Turing (sm_75) stage of the exact Top-K FP8 LM head: mma.m16n8k8 with
+// 1Cat-vLLM 2.3.0 — L2 Turing (sm_75) stage of the exact Top-K MXFP8 LM head: mma.m16n8k8 with
 // 16 code rows as A and up to 8 input rows as B, four 16-row blocks per 64-row tile. Per 32-wide
 // K slice lane (g, t) holds bytes 8t..8t+7 of code rows g and g + 8 and halves 8t..8t+7 of input
 // row g; step s multiplies their pairs s, which is the same dot product with K permuted inside
@@ -42,8 +42,6 @@ __global__ __launch_bounds__(kThreads, 2) void lm_head_fp8_topk_stage1_sm75_kern
   const int t = lane & 3;
   const int row_base = static_cast<int>(blockIdx.y) * kRows;
   const int num_slices = a.k / kKSlice;
-  const int scale_cols = a.k / a.block_k;
-  const int slices_per_scale = a.block_k / kKSlice;
   const half* x_row =
       (row_base + g < a.m) ? a.input + static_cast<size_t>(row_base + g) * a.k + 8 * t
                            : nullptr;
@@ -62,7 +60,7 @@ __global__ __launch_bounds__(kThreads, 2) void lm_head_fp8_topk_stage1_sm75_kern
       for (int h = 0; h < 2; ++h) {
         const int vocab_row = tile_base + 16 * b + 8 * h + g;
         valid[b][h] = vocab_row < a.n;
-        s_off[b][h] = (vocab_row / a.block_n) * scale_cols;
+        s_off[b][h] = vocab_row * num_slices;
       }
     }
     // Two slices per pass keep twice the code bytes in flight; with two CTAs per SM this
@@ -70,7 +68,6 @@ __global__ __launch_bounds__(kThreads, 2) void lm_head_fp8_topk_stage1_sm75_kern
 #pragma unroll 2
     for (int slice = warp; slice < num_slices; slice += kWarps) {
       const int k0 = slice * kKSlice;
-      const int s_col = slice / slices_per_scale;
       const uint4 xq =
           (x_row != nullptr) ? __ldg(reinterpret_cast<const uint4*>(x_row + k0)) : uint4{};
 #pragma unroll
@@ -81,7 +78,7 @@ __global__ __launch_bounds__(kThreads, 2) void lm_head_fp8_topk_stage1_sm75_kern
         for (int h = 0; h < 2; ++h) {
           if (valid[b][h]) {
             wc[h] = __ldg(reinterpret_cast<const uint2*>(w_base + (2 * b + h) * w_step + k0));
-            sc[h] = __ldg(a.scales + s_off[b][h] + s_col) * 256.0f;
+            sc[h] = onecat::lm_topk::slice_scale(__ldg(a.scales + s_off[b][h] + slice));
           }
         }
         half2 lo[2][4];

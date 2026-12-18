@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.3.0 — L2 exact full-vocabulary Top-K over a block-scaled FP8 LM head
+// 1Cat-vLLM 2.3.0 — L2 exact full-vocabulary Top-K over an MXFP8 (MX32) LM head
 // (onecat_lm_head_fp8_topk). Volta stage (mma.m8n8k4: input rows as A, code rows as B), the
 // list merge and the C ABI entry; Turing runs its own stage (fp8_lm_head_topk_sm75.cu), chosen
 // by the kernel_arch of the stream's device. Shared work split: fp8_lm_head_topk_common.cuh.
@@ -34,8 +34,8 @@ using onecat::sm70::MmaAcc8;
 
 // Volta: per 32-wide K slice a lane holds 32 consecutive input halves of row `j` (A) and the
 // 32 code bytes of vocabulary row `j` of its quad pair (B) for both 32-row halves of the tile.
-// The FP32 accumulator of the slice is scaled by the row's FP32 scale (times 256, the
-// unscaled FP8 -> FP16 conversion divides by 256) before it joins the total.
+// The FP32 accumulator of the slice is scaled by the row's E8M0 scale of that slice (times 256,
+// the unscaled FP8 -> FP16 conversion divides by 256) before it joins the total.
 __global__ __launch_bounds__(kThreads, 2) void lm_head_fp8_topk_stage1_sm70_kernel(
     Stage1Args a) {
   __shared__ PartialTile part;
@@ -45,8 +45,6 @@ __global__ __launch_bounds__(kThreads, 2) void lm_head_fp8_topk_stage1_sm70_kern
   const int j = (lane & 3) + ((lane & 16) ? 4 : 0);
   const int row_base = static_cast<int>(blockIdx.y) * kRows;
   const int num_slices = a.k / kKSlice;
-  const int scale_cols = a.k / a.block_k;
-  const int slices_per_scale = a.block_k / kKSlice;
   const half* x_row =
       (row_base + j < a.m) ? a.input + static_cast<size_t>(row_base + j) * a.k : nullptr;
   // Columns of this lane's C fragment within its quad pair: c, c + 1, c + 4, c + 5.
@@ -61,14 +59,13 @@ __global__ __launch_bounds__(kThreads, 2) void lm_head_fp8_topk_stage1_sm70_kern
     total[0].zero();
     total[1].zero();
     const uint8_t* w_row[2];
-    const float* s_row[2];
+    const uint8_t* s_row[2];
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
       const int vocab_row = tile_base + h * 32 + quad_pair * 8 + j;
       const bool valid = vocab_row < a.n;
       w_row[h] = valid ? a.codes + static_cast<size_t>(vocab_row) * a.k : nullptr;
-      s_row[h] = valid ? a.scales + static_cast<size_t>(vocab_row / a.block_n) * scale_cols
-                       : nullptr;
+      s_row[h] = valid ? a.scales + static_cast<size_t>(vocab_row) * num_slices : nullptr;
     }
     // Two slices per pass keep twice the code bytes in flight; with two CTAs per SM this
     // measured faster than three CTAs and one slice (the stage is DRAM-bound).
@@ -91,7 +88,7 @@ __global__ __launch_bounds__(kThreads, 2) void lm_head_fp8_topk_stage1_sm70_kern
           // streaming (__ldcs) loads fetched them twice from DRAM (ncu: +29 % bytes).
           wc[0] = __ldg(reinterpret_cast<const uint4*>(w_row[h] + k0));
           wc[1] = __ldg(reinterpret_cast<const uint4*>(w_row[h] + k0) + 1);
-          sc = __ldg(s_row[h] + slice / slices_per_scale) * 256.0f;
+          sc = onecat::lm_topk::slice_scale(__ldg(s_row[h] + slice));
         }
         MmaAcc8 blk;
         blk.zero();
@@ -182,9 +179,7 @@ bool desc_valid(const OnecatLmHeadFp8TopkDesc& d) {
   return d.input != nullptr && d.weight_codes != nullptr && d.weight_scales != nullptr &&
          d.out_vals != nullptr && d.out_ids != nullptr && d.workspace != nullptr &&
          d.m >= 1 && d.m <= kMaxM && d.n >= 1 && d.top_k >= 1 && d.top_k <= kMaxTopK &&
-         d.top_k <= d.n && d.k >= kKSlice && d.k % kKSlice == 0 && d.block_n >= 1 &&
-         d.block_k >= kKSlice && d.block_k % kKSlice == 0 && d.k % d.block_k == 0 &&
-         d.n % d.block_n == 0 &&
+         d.top_k <= d.n && d.k >= kKSlice && d.k % kKSlice == 0 &&
          (reinterpret_cast<uintptr_t>(d.input) & 15u) == 0u &&
          (reinterpret_cast<uintptr_t>(d.weight_codes) & 15u) == 0u &&
          d.workspace_bytes >= onecat_lm_head_fp8_topk_workspace_bytes(d.m, d.top_k);
@@ -237,8 +232,6 @@ extern "C" OnecatStatus onecat_lm_head_fp8_topk(const OnecatLmHeadFp8TopkDesc* d
                         d.m,
                         d.n,
                         d.k,
-                        d.block_n,
-                        d.block_k,
                         d.vocab_offset,
                         d.top_k,
                         num_ctas};
