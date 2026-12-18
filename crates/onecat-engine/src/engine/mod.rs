@@ -156,6 +156,7 @@ impl OnecatEngine {
                     usable_kv_blocks,
                     usable_gdn_slots,
                     num_prefix_slots,
+                    gdn_prefix_slot_start,
                     captured_buckets,
                     graph_max_kv_len,
                     has_vision_tower,
@@ -181,7 +182,7 @@ impl OnecatEngine {
             }));
 
             // Enable bit-exact RadixAttention prefix caching with dedicated Window-Ring + C2
-            // prefix tail snapshot slots (`[usable_gdn_slots + 1 .. + num_prefix_slots)`).
+            // prefix tail snapshot slots (`[gdn_prefix_slot_start .. + num_prefix_slots)`).
             let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state(num_prefix_slots);
             let allow_prefix_reuse =
                 plan.enable_prefix_cache && model_cfg.supports_prefix_reuse(num_prefix_slots);
@@ -204,10 +205,8 @@ impl OnecatEngine {
             .with_pp_stages(plan.pp_size)
             .with_spec_dynamic(plan.spec_dynamic);
             if allow_prefix_reuse && has_recurrent_prefix_state && num_prefix_slots > 0 {
-                scheduler = scheduler.with_default_hybrid_prefix_cache(
-                    (usable_gdn_slots + 1) as i32,
-                    num_prefix_slots,
-                );
+                scheduler = scheduler
+                    .with_default_hybrid_prefix_cache(gdn_prefix_slot_start, num_prefix_slots);
             }
 
             let coord_shared = Arc::clone(&shared);
@@ -370,9 +369,7 @@ impl OnecatEngine {
             .map(|r| r.num_gdn_prefix_slots)
             .min()
             .unwrap_or(0);
-        let gdn_prefix_slot_start = reports
-            .first()
-            .map_or((usable_gdn_slots + 1) as i32, |r| r.gdn_prefix_slot_start);
+        let gdn_prefix_slot_start = reports[0].gdn_prefix_slot_start;
         let graph_max_kv_len = reports
             .iter()
             .map(|r| r.graph_max_kv_len)

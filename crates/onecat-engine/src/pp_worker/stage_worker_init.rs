@@ -387,6 +387,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         usable_kv_blocks: runner.usable_kv_blocks(),
         usable_gdn_slots: runner.usable_gdn_slots(),
         num_prefix_slots: runner.num_gdn_prefix_slots(),
+        gdn_prefix_slot_start: runner.gdn_prefix_slot_start(),
         graph_max_kv_len: runner.graph_max_kv_len(),
         recv_ring_info,
     };

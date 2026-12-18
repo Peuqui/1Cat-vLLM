@@ -49,6 +49,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, HcPeerPool, Session};
 use onecat_plan::{
     AccelDecision, AccelerationProfile, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy,
+    blocks_for_context, verify_step_tokens,
 };
 use onecat_vision::resolve_mrope_config;
 use onecat_weights::WeightArena;
@@ -304,9 +305,9 @@ impl Qwen4MoeRank {
         let max_step_tokens = plan
             .prefill_chunk
             .max(max_batch)
-            .max(spec_max_batch * (spec_steps + 1))
+            .max(verify_step_tokens(spec_max_batch, spec_steps))
             .max(256);
-        let max_blocks_per_seq_cap = plan.max_context.div_ceil(plan.block_size) + 1;
+        let max_blocks_per_seq_cap = blocks_for_context(plan.max_context, plan.block_size);
         let graph_max_kv_len = plan.max_context.min(1_048_576) as i32;
         let spec_rbuf_nmax = spec_max_batch.max(1);
         let gdn_replay_eligible = spec_steps > 0
@@ -459,7 +460,9 @@ impl Qwen4MoeRank {
             None
         };
 
-        let max_logit_rows = max_batch.max(spec_max_batch * (spec_steps + 1)).max(1);
+        let max_logit_rows = max_batch
+            .max(verify_step_tokens(spec_max_batch, spec_steps))
+            .max(1);
         let step_io = StepDeviceStaging::alloc(
             sess,
             &StepStagingConfig {
@@ -508,7 +511,7 @@ impl Qwen4MoeRank {
 
         let gdn_sigmoid_output_gate = use_hc;
         let moe_decode_slots =
-            512usize.max(spec_max_batch * (spec_steps + 1)) * (top_k as usize).max(8);
+            512usize.max(verify_step_tokens(spec_max_batch, spec_steps)) * (top_k as usize).max(8);
         let scratch = Qwen4Scratch::alloc(
             sess,
             &Qwen4ScratchConfig {

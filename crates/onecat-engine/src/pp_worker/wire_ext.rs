@@ -392,6 +392,8 @@ pub(super) struct StageReadyReport {
     pub(super) usable_kv_blocks: usize,
     pub(super) usable_gdn_slots: usize,
     pub(super) num_prefix_slots: usize,
+    /// First prefix-snapshot slot of the stage's recurrent state (the runner decides it).
+    pub(super) gdn_prefix_slot_start: i32,
     pub(super) graph_max_kv_len: i32,
     pub(super) captured_buckets: Vec<usize>,
     pub(super) captured_verify_buckets: Vec<usize>,
@@ -432,6 +434,7 @@ impl StageReadyReport {
         w.f64(self.graph_s);
         w.u64(self.total_file_bytes);
         w.u32(self.num_prefix_slots as u32);
+        w.i32(self.gdn_prefix_slot_start);
         w.buf
     }
 
@@ -464,15 +467,13 @@ impl StageReadyReport {
         let repack_s = r.f64()?;
         let graph_s = r.f64()?;
         let total_file_bytes = r.u64()?;
-        let num_prefix_slots = if r.remaining() >= 4 {
-            r.u32()? as usize
-        } else {
-            0
-        };
+        let num_prefix_slots = r.u32()? as usize;
+        let gdn_prefix_slot_start = r.i32()?;
         Ok(Self {
             usable_kv_blocks,
             usable_gdn_slots,
             num_prefix_slots,
+            gdn_prefix_slot_start,
             graph_max_kv_len,
             captured_buckets,
             captured_verify_buckets,

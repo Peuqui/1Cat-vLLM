@@ -5,9 +5,12 @@
 // The message of `n` tokens is a sequence of runs, the model's main run first and its aux lanes
 // (`PipelineStage::handover_aux_*`, e.g. drafter taps) after it; run `j` is `n * bytes_per_token_j`
 // bytes. Through a ring slot the runs sit back to back; a message too large for the ring goes run by
-// run straight between the lane buffers. Both ends decide by the same size test.
+// run straight between the lane buffers. The sender takes the ring when the whole message fits it
+// and every run fits its lane, the receiver by the step's token count. The two agree because every
+// lane of a stage holds the same number of tokens (`ensure_equal_lane_tokens`) and the ring holds
+// `PP_ASYNC_MAX_TOKENS` of them, or the whole lane if that is less.
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use onecat_models::blocks::require_comm;
 use onecat_models::{HandoverLane, PP_RING_SLOTS, PipelineStage, handover_ring_slot_bytes};
 use onecat_ops::comm as ops_comm;
@@ -40,6 +43,31 @@ fn total_bytes_per_token<P>(lanes: &[HandoverLane<P>]) -> usize {
 
 fn total_capacity<P>(lanes: &[HandoverLane<P>]) -> usize {
     lanes.iter().map(|lane| lane.capacity).sum()
+}
+
+/// Checks that every lane of one side holds the same number of tokens. A lane that holds fewer would
+/// make the sender send the message run by run while the receiver takes it as one ring message: the
+/// NCCL calls no longer pair up and the stages hang.
+pub(super) fn ensure_equal_lane_tokens<P>(side: &str, lanes: &[HandoverLane<P>]) -> Result<()> {
+    let mut tokens = lanes.iter().map(|lane| {
+        ensure!(
+            lane.bytes_per_token > 0,
+            "PP {side} handover lane has no bytes per token"
+        );
+        Ok(lane.capacity / lane.bytes_per_token)
+    });
+    let Some(first) = tokens.next().transpose()? else {
+        return Ok(());
+    };
+    for other in tokens {
+        let other = other?;
+        ensure!(
+            other == first,
+            "PP {side} handover lanes hold different token counts ({first} and {other}); every lane \
+             of a stage must hold the same number"
+        );
+    }
+    Ok(())
 }
 
 /// The lanes a stage receives: the main run (absent on the first stage) and the aux runs.
@@ -99,6 +127,8 @@ impl StageTransport {
         let stream = sess.compute_stream();
         let ingress = ingress_lanes(runner);
         let egress = egress_lanes(runner);
+        ensure_equal_lane_tokens("ingress", &ingress)?;
+        ensure_equal_lane_tokens("egress", &egress)?;
         let rings_here = rank == 0 && pp_size > 1;
         let alloc_ring = |present: bool,
                           bytes_per_token: usize,

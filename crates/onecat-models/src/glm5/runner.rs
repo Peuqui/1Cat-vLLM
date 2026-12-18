@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use onecat_ops::{DeviceMutPtr, DevicePtr, Session, device_free_vram};
 use onecat_plan::{
     LayerKind, LmHeadAccelPolicy, LmHeadTop1Policy, MIN_KV_BLOCKS, ModelConfig, ModelFamily,
-    SM70ExecutionPlan, VramBudget, glm_max_batch, glm_max_blocks_per_seq, glm_step_tokens,
+    SM70ExecutionPlan, VramBudget, blocks_for_context, glm_max_batch, glm_step_tokens,
     indexer_ring_tokens,
 };
 use onecat_weights::WeightArena;
@@ -78,7 +78,7 @@ impl Glm5RunnerConfig {
             0
         };
         Ok(Self {
-            max_step_tokens: glm_step_tokens(plan.prefill_chunk, max_batch),
+            max_step_tokens: glm_step_tokens(plan.prefill_chunk, max_batch, plan.mtp_steps),
             max_batch,
             prefix_slots,
             max_context: plan.max_context,
@@ -201,10 +201,7 @@ impl Glm5Runner {
                 max_step_tokens: config.max_step_tokens,
                 max_batch: config.max_batch,
                 max_pad_tokens: config.max_batch,
-                max_blocks_per_seq_cap: glm_max_blocks_per_seq(
-                    config.max_context,
-                    config.block_size,
-                ),
+                max_blocks_per_seq_cap: blocks_for_context(config.max_context, config.block_size),
                 dummy_kv_block,
                 dummy_state_slot,
                 has_slot_mapping: false,

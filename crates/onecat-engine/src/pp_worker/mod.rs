@@ -8,6 +8,8 @@
 mod adaptive_verify;
 mod block_table_sync;
 mod coordinator;
+#[cfg(test)]
+mod handover_invariant_tests;
 mod ib_ring;
 mod pipeline;
 #[cfg(test)]

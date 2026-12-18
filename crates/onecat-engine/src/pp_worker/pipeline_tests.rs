@@ -630,6 +630,8 @@ fn stage_ready_report_and_variable_verify_k_accept_packing_roundtrip() {
         usable_kv_blocks: 4096,
         usable_gdn_slots: 64,
         num_prefix_slots: 64,
+        // A runner may start its snapshot slots anywhere (not at `usable_gdn_slots + 1`).
+        gdn_prefix_slot_start: 70,
         graph_max_kv_len: 16384,
         captured_buckets: vec![1, 2, 4, 8, 16],
         captured_verify_buckets: vec![1, 2, 4, 8],
@@ -647,6 +649,7 @@ fn stage_ready_report_and_variable_verify_k_accept_packing_roundtrip() {
     assert_eq!(dec.captured_verify_buckets, rep.captured_verify_buckets);
     assert_eq!(dec.usable_kv_blocks, rep.usable_kv_blocks);
     assert_eq!(dec.num_prefix_slots, 64);
+    assert_eq!(dec.gdn_prefix_slot_start, 70);
 
     // Variable verify_k=3 (C=16 Track B) accept packing with b=2 sequences.
     let mut step = make_test_step(

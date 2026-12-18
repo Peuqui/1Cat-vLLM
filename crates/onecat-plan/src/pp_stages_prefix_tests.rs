@@ -13,7 +13,7 @@ use crate::plan::SM70ExecutionPlan;
 const MIB: u64 = 1024 * 1024;
 
 #[test]
-fn prefix_cache_is_resolved_against_what_the_runner_can_carry() {
+fn the_requested_prefix_cache_stays_on_for_every_family_with_a_runner() {
     let cards = [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)];
     let config = EngineConfig {
         max_concurrency: 4,
@@ -22,10 +22,9 @@ fn prefix_cache_is_resolved_against_what_the_runner_can_carry() {
     };
     assert!(config.enable_prefix_cache);
 
-    // The GLM runner restores the KDA state from snapshot slots, so the planner keeps the cache.
+    // Every runner restores its recurrent state from snapshot slots, so the plan keeps the request.
     let glm = SM70ExecutionPlan::resolve(&config, &cards, &glm_config().unwrap()).unwrap();
     assert!(glm.enable_prefix_cache);
-    assert!(glm.prefix_cache_unavailable.is_none());
 
     let off = EngineConfig {
         enable_prefix_cache: false,
@@ -33,7 +32,6 @@ fn prefix_cache_is_resolved_against_what_the_runner_can_carry() {
     };
     let glm_off = SM70ExecutionPlan::resolve(&off, &cards, &glm_config().unwrap()).unwrap();
     assert!(!glm_off.enable_prefix_cache);
-    assert!(glm_off.prefix_cache_unavailable.is_none());
     // The snapshots cost the stages memory, which the cache-less plan keeps as KV blocks.
     assert!(
         glm_off.pp_stages.as_ref().unwrap().num_kv_blocks()
@@ -50,7 +48,6 @@ fn prefix_cache_is_resolved_against_what_the_runner_can_carry() {
     )
     .unwrap();
     assert!(deepseek.enable_prefix_cache);
-    assert!(deepseek.prefix_cache_unavailable.is_none());
 }
 
 /// Without prefix cache there are no snapshot slots and the stage budgets only the sequences.
@@ -183,11 +180,11 @@ fn glm_snapshot_slots_are_what_the_requested_context_leaves() {
     // The fixture's model holds 262 144 tokens: the three default slots are reserved first, the
     // rest of the memory beyond that context becomes slots up to the cap.
     let auto = five_card_plan(0, 1, true).unwrap();
-    assert_eq!(slots_blocks_context(&auto), (16, 71_148, 262_144));
+    assert_eq!(slots_blocks_context(&auto), (16, 71_144, 262_144));
     assert!(auto.pp_stages.as_ref().unwrap().prefix_slots >= crate::DEFAULT_PREFIX_SNAPSHOT_SLOTS);
     // Without prefix cache the stages keep all the memory as blocks and have no slots.
     let off = five_card_plan(0, 1, false).unwrap();
-    assert_eq!(slots_blocks_context(&off), (0, 101_194, 262_144));
+    assert_eq!(slots_blocks_context(&off), (0, 101_191, 262_144));
 }
 
 /// A context the pool cannot hold even with one snapshot slot per sequence fails at planning. With
@@ -268,4 +265,23 @@ fn glm_stage_without_a_kda_layer_fails_loudly_with_the_prefix_cache() {
     let error = plan_with(1).unwrap_err().to_string();
     assert!(error.contains("holds no KDA layer"), "{error}");
     plan_with(0).unwrap();
+}
+
+/// The floor of one snapshot slot per sequence cannot exceed what a pool holds: the planner refuses
+/// the request instead of planning slots the pool then cuts back to its limit.
+#[test]
+fn glm_floor_of_one_slot_per_sequence_must_fit_the_pool_limit() {
+    let error = five_card_plan(0, crate::MAX_PREFIX_POOL_SLOTS + 1, true)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("slots a pool holds"), "{error}");
+    // Without the prefix cache no snapshot slot is asked for.
+    let cacheless = five_card_plan(0, crate::MAX_PREFIX_POOL_SLOTS + 1, false);
+    assert!(
+        cacheless.is_ok()
+            || !cacheless
+                .unwrap_err()
+                .to_string()
+                .contains("slots a pool holds")
+    );
 }

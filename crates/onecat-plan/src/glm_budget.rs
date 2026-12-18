@@ -10,9 +10,11 @@ use anyhow::{Result, bail};
 use onecat_ops::ssm as ops_ssm;
 
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
-use crate::capacity::VramBudget;
+use crate::capacity::{VramBudget, blocks_for_context, requested_or_native_context};
 use crate::config::EngineConfig;
-use crate::generic_budget::{CUDA_RUNTIME_OVERHEAD_BYTES, compute_generic_vram_budget};
+use crate::generic_budget::{
+    CUDA_RUNTIME_OVERHEAD_BYTES, compute_generic_vram_budget, verify_step_tokens,
+};
 use crate::glm_scratch::{
     GLM_INDEXER_SCORE_BYTES, GlmScratchDims, GlmStageLayers, IndexerOwned, glm_head_scratch_bytes,
     glm_stage_scratch_bytes,
@@ -85,12 +87,6 @@ pub fn mla_kv_bytes_per_block(model_cfg: &ModelConfig, block_size: usize) -> u64
         + rows(block_size / model_cfg.index_kpool, model_cfg.index_head_dim)) as u64
 }
 
-/// Block-table entries per sequence, the one formula the planner and `Glm5Runner` size the
-/// per-sequence tables with: the blocks of the longest context plus one.
-pub fn glm_max_blocks_per_seq(max_context: usize, block_size: usize) -> usize {
-    max_context.div_ceil(block_size) + 1
-}
-
 /// Tokens per indexer ring, the one formula the planner and `Glm5Runner` size it with: the unfinished pool before a step (at most
 /// `index_kpool - 1` tokens) plus the step's own decode tokens (`1 + mtp_steps`), rounded up to a
 /// pool multiple.
@@ -98,12 +94,12 @@ pub fn indexer_ring_tokens(model_cfg: &ModelConfig, mtp_steps: usize) -> usize {
     (model_cfg.index_kpool + mtp_steps).next_multiple_of(model_cfg.index_kpool)
 }
 
-/// Bytes the indexer may spend on pool scores in one pass. The scores are `rows x max_pools` FP32;
-/// unbounded they grow with `max_tokens x max_context` (1.95 GiB at 4096 tokens and 511k context),
-/// which the planner never saw. The planner takes this budget off every stage's KV memory, so each
-/// MiB here is context on the bottleneck stage (256 MiB cost about 120k tokens on GLM PP5). 64 MiB
-/// is the logits cap V1 ran its sparse indexers with on the same cards; at 511k context it scores
-/// 131 rows per pass, and short contexts still take a whole chunk in one pass.
+/// Bytes the indexer may spend on pool scores in one pass. The scores are `rows x max_pools` values
+/// of `GLM_INDEXER_SCORE_BYTES` (FP16); unbounded they grow with `max_tokens x max_context` (about
+/// 0.97 GiB at 4096 tokens and 511k context with 4-token pools), which the planner never saw. The
+/// planner takes this budget off every stage's KV memory, so each MiB here is context on the
+/// bottleneck stage. 64 MiB is the logits cap V1 ran its sparse indexers with on the same cards; at
+/// 511k context it scores 262 rows per pass, and short contexts still take a whole chunk in one pass.
 pub const INDEXER_SCORES_BUDGET_BYTES: u64 = 64 << 20;
 
 /// Rows the indexer scores per pass, the one formula the planner and `Glm5IndexerScratch` size the
@@ -121,9 +117,10 @@ pub fn glm_max_batch(max_concurrency: usize) -> usize {
 }
 
 /// Tokens of the largest step, the one formula the planner and the runner size the scratch with:
-/// the prefill chunk, at least one token per sequence.
-pub fn glm_step_tokens(prefill_chunk: usize, max_batch: usize) -> usize {
-    prefill_chunk.max(max_batch)
+/// the prefill chunk, or the verify step of every sequence (the anchor and `mtp_steps` drafts each;
+/// one token per sequence without speculation), whichever is larger.
+pub fn glm_step_tokens(prefill_chunk: usize, max_batch: usize, mtp_steps: usize) -> usize {
+    prefill_chunk.max(verify_step_tokens(max_batch, mtp_steps))
 }
 
 /// Sequence slots of the recurrent state and the indexer rings: one per sequence in flight plus the
@@ -169,7 +166,7 @@ pub fn kda_replay_slot_bytes(model_cfg: &ModelConfig, mtp_steps: usize) -> u64 {
 pub fn glm_indexer_owned(max_seqs: usize, max_context: usize, block_size: usize) -> IndexerOwned {
     IndexerOwned {
         seqs: max_seqs,
-        blocks_per_seq: glm_max_blocks_per_seq(max_context, block_size),
+        blocks_per_seq: blocks_for_context(max_context, block_size),
     }
 }
 
@@ -232,9 +229,15 @@ pub(crate) fn glm_stage_budget(
     let scratch = glm_stage_scratch_bytes(
         &GlmScratchDims::from_model_config(model_cfg),
         &layers,
-        glm_step_tokens(prefill_chunk, max_batch),
+        glm_step_tokens(prefill_chunk, max_batch, mtp_steps),
         INDEXER_SCORES_BUDGET_BYTES as usize,
-        glm_indexer_owned(max_batch, config.max_context, config.block_size),
+        // An auto context (`max_context == 0`) resolves to at most the model's own, which bounds the
+        // block lists the runner sizes for the resolved one.
+        glm_indexer_owned(
+            max_batch,
+            requested_or_native_context(config.max_context, model_cfg),
+            config.block_size,
+        ),
     );
     let head_bytes = if share.is_last {
         glm_head_scratch_bytes(max_batch, model_cfg.hidden_size, model_cfg.vocab_size).total()

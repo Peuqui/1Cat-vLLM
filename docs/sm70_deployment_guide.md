@@ -114,7 +114,7 @@ onecat cache clear
    - **生成方法**：侧车集可以直接从 HuggingFace checkpoint 生成（无需 GPU）——
      `onecat engram --model /path/to/DeepSeek-V4.1-Flash --out /path/to/engram`。
      该命令会原样抽取 `engram_hash.safetensors`（`model.engram_token_map` / `engram_primes` / `engram_offsets` / `engram_multipliers` 四张量）与 `engram_small.safetensors`（各 Engram 层的 `q_weight` / `k_weight` / `wkv.weight` / `wkv.scale`），并按层把 `layers.<L>.engram.embed.weight` + `.scale` 重排为 264 字节/行的 `engram-<L>.rows`（E4M3 码 + E8M0 scale，逐行交错）与 `.json` 元数据；层号默认读 `config.json` 的 `engram_layer_ids`，亦可用 `--layers 1,14` 覆盖。写入完成后默认会把 `.rows` 文件完整读回并校验 CRC32（曾在 C4140 节点上出现 SATA 链路错位页导致 NaN 嵌入），加 `--no-verify` 可跳过。若 checkpoint 缺少上述张量，命令会逐一列出缺失项。
-2. **DSpark5 草稿侧车**：将 DSpark `.1cw` 权重放在 `<pack_dir>/dspark`、`<pack_dir>/dsv41_dspark` 或同级 `../dspark` / `../dsv41_dspark` 目录，或在末级 stage 节点通过 `ONECAT_DSPARK_DIR=/path/to/dspark_pack` 显式指定。
+2. **DSpark5 草稿侧车**：将 DSpark `.1cw` 权重放在 `<pack_dir>/dspark`、`<pack_dir>/dsv41_dspark` 或同级 `../dspark` / `../dsv41_dspark` 目录（其他位置请用符号链接指向这些位置）。
 3. **启动 Stage 0（Master）与 Stage 1..3（Workers）**：
 
 ```bash
@@ -126,8 +126,7 @@ onecat serve \
   --pp-master 0.0.0.0:29500 \
   --host 0.0.0.0 --port 18000
 
-# 节点 1..3 (Stage 1..3 / Workers；在 Stage 3 上可设置 ONECAT_DSPARK_DIR)
-ONECAT_DSPARK_DIR=/path/to/packs/dsv41_dspark \
+# 节点 1..3 (Stage 1..3 / Workers；Stage 3 的 DSpark 侧车位于 /path/to/packs/dsv41_dspark，即 pack 目录的同级目录)
 onecat serve \
   --model /path/to/models/DeepSeek-V4.1-Flash \
   --pack-dir /path/to/packs/dsv41_stage3 \

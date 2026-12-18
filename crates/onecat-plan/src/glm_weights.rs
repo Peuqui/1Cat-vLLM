@@ -24,17 +24,15 @@ use crate::model_config::{LayerKind, ModelConfig};
 use crate::nvfp4_scales::GLM_EXPERT_SCALES;
 use crate::plan::EMBED_TOKENS_TENSOR;
 use crate::pp_stages::StageShare;
-use crate::quantized_layers::{LM_HEAD_MODULE, LinearFormat, TEXT_MODEL_PREFIX};
+use crate::quantized_layers::{
+    FP8_BLOCK, LM_HEAD_MODULE, LinearFormat, MXFP8_BLOCK_K, TEXT_MODEL_PREFIX,
+};
 
 /// Alignment of every tensor in the `.1cw` arena, in bytes (the writer pads each tensor to it).
 pub const ONECW_TENSOR_ALIGN: u64 = 256;
 
 /// Values per NVFP4 scale (`group_size` 16).
 const NVFP4_GROUP: usize = 16;
-/// Values along K per MXFP8 scale (`weight_block_size` `[1, 32]`).
-const MXFP8_BLOCK_K: usize = 32;
-/// Edge of a block-128 FP8 scale block.
-const FP8_BLOCK: usize = 128;
 
 /// One tensor of the pack: its canonical name and its bytes before alignment.
 #[derive(Debug, Clone, PartialEq, Eq)]
