@@ -5,7 +5,7 @@
 use onecat_ops::DeviceInfo;
 
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
-use crate::capacity::VramBudget;
+use crate::capacity::{VramBudget, blocks_for_context, requested_or_native_context};
 use crate::config::{EngineConfig, KvCodecKind};
 use crate::generic_budget::MAX_PREFIX_SNAPSHOT_SLOTS;
 use crate::lane::PrefillLanePlan;
@@ -201,15 +201,9 @@ pub(crate) fn evaluate_qwen4_single(
             .and_then(|b| b.checked_add(1))
             .filter(|&b| b < exact_blocks)
         {
-            let ctx_for_tbl = if config.max_context > 0 {
-                config.max_context
-            } else if model_cfg.max_position_embeddings > 0 {
-                model_cfg.max_position_embeddings
-            } else {
-                32_768
-            };
+            let ctx_for_tbl = requested_or_native_context(config.max_context, model_cfg);
             let table_bytes = (spec_rbuf_nmax
-                .saturating_mul(ctx_for_tbl.div_ceil(config.block_size) + 1)
+                .saturating_mul(blocks_for_context(ctx_for_tbl, config.block_size))
                 .saturating_mul(4)) as u64;
             let ring_reserved = (ring_blocks as u64)
                 .saturating_mul(df_kv_bytes)

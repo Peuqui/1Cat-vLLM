@@ -18,7 +18,9 @@ use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, GraphCache, HostMutPtr, HostPtr,
     OnecatStream, Session,
 };
-use onecat_plan::{AccelerationProfile, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy};
+use onecat_plan::{
+    AccelerationProfile, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy, blocks_for_context,
+};
 use onecat_vision::resolve_mrope_config;
 use onecat_weights::WeightArena;
 use tracing::info;
@@ -168,7 +170,7 @@ impl LlamaQwenRank {
             .max(max_verify_tokens)
             .max(256);
         let max_logit_rows = max_batch.max(max_verify_tokens);
-        let max_blocks_per_seq_cap = plan.max_context.div_ceil(plan.block_size) + 1;
+        let max_blocks_per_seq_cap = blocks_for_context(plan.max_context, plan.block_size);
         let graph_max_kv_len = plan.max_context.min(262_144) as i32;
 
         let step_io = StepDeviceStaging::alloc(

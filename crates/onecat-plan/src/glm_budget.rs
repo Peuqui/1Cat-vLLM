@@ -10,7 +10,7 @@ use anyhow::{Result, bail};
 use onecat_ops::ssm as ops_ssm;
 
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
-use crate::capacity::VramBudget;
+use crate::capacity::{VramBudget, blocks_for_context};
 use crate::config::EngineConfig;
 use crate::generic_budget::{CUDA_RUNTIME_OVERHEAD_BYTES, compute_generic_vram_budget};
 use crate::glm_scratch::{
@@ -83,12 +83,6 @@ pub fn mla_kv_bytes_per_block(model_cfg: &ModelConfig, block_size: usize) -> u64
     let rows = |rows, width| glm_kv_value_bytes(rows, width) + glm_kv_scale_bytes(rows, width);
     (rows(block_size, model_cfg.mla_kv_lora_rank)
         + rows(block_size / model_cfg.index_kpool, model_cfg.index_head_dim)) as u64
-}
-
-/// Block-table entries per sequence, the one formula the planner and `Glm5Runner` size the
-/// per-sequence tables with: the blocks of the longest context plus one.
-pub fn glm_max_blocks_per_seq(max_context: usize, block_size: usize) -> usize {
-    max_context.div_ceil(block_size) + 1
 }
 
 /// Tokens per indexer ring, the one formula the planner and `Glm5Runner` size it with: the unfinished pool before a step (at most
@@ -169,7 +163,7 @@ pub fn kda_replay_slot_bytes(model_cfg: &ModelConfig, mtp_steps: usize) -> u64 {
 pub fn glm_indexer_owned(max_seqs: usize, max_context: usize, block_size: usize) -> IndexerOwned {
     IndexerOwned {
         seqs: max_seqs,
-        blocks_per_seq: glm_max_blocks_per_seq(max_context, block_size),
+        blocks_per_seq: blocks_for_context(max_context, block_size),
     }
 }
 

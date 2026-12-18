@@ -49,6 +49,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, HcPeerPool, Session};
 use onecat_plan::{
     AccelDecision, AccelerationProfile, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy,
+    blocks_for_context,
 };
 use onecat_vision::resolve_mrope_config;
 use onecat_weights::WeightArena;
@@ -306,7 +307,7 @@ impl Qwen4MoeRank {
             .max(max_batch)
             .max(spec_max_batch * (spec_steps + 1))
             .max(256);
-        let max_blocks_per_seq_cap = plan.max_context.div_ceil(plan.block_size) + 1;
+        let max_blocks_per_seq_cap = blocks_for_context(plan.max_context, plan.block_size);
         let graph_max_kv_len = plan.max_context.min(1_048_576) as i32;
         let spec_rbuf_nmax = spec_max_batch.max(1);
         let gdn_replay_eligible = spec_steps > 0

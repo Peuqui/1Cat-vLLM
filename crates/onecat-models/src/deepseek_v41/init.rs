@@ -7,7 +7,9 @@ use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mla as ops_mla;
 use onecat_ops::{DeviceMutPtr, DevicePtr, Event, PinnedBuf, Session, Stream, device_free_vram};
-use onecat_plan::{AccelDecision, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy};
+use onecat_plan::{
+    AccelDecision, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy, blocks_for_context,
+};
 use onecat_weights::WeightArena;
 use tracing::info;
 
@@ -157,7 +159,7 @@ impl DeepseekV41Rank {
         let prefix_slot_start = dummy_state_slot + 1;
         let total_state_slots = max_batch + 1 + num_prefix_slots;
         let max_step_tokens = plan.prefill_chunk.max(max_batch).max(256);
-        let max_blocks_per_seq_cap = plan.max_context.div_ceil(plan.block_size) + 1;
+        let max_blocks_per_seq_cap = blocks_for_context(plan.max_context, plan.block_size);
         let graph_max_kv_len = plan.max_context as i32;
         let max_comp_cap = plan.max_context.max(32768);
         let idx_score_stride = ((max_comp_cap / dcp_size) + (max_comp_cap / 16) + 1024)

@@ -25,6 +25,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Session};
 use onecat_plan::{
     AccelDecision, AccelerationProfile, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy,
+    blocks_for_context,
 };
 use onecat_vision::resolve_mrope_config;
 use onecat_weights::WeightArena;
@@ -192,7 +193,7 @@ impl Inkling2Rank {
         };
 
         let max_batch = resolve_max_batch(plan);
-        let max_blocks_per_seq_cap = plan.max_context.div_ceil(plan.block_size) + 1;
+        let max_blocks_per_seq_cap = blocks_for_context(plan.max_context, plan.block_size);
         let prelim_step_tokens = plan.prefill_chunk.max(max_batch).max(256);
 
         let dspark_kv_budget = if plan.mtp_steps > 0 {

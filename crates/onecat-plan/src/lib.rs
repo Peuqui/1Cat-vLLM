@@ -40,16 +40,16 @@ pub use backend::{
     ArchBackend, BackendCapabilities, resolve_backend_library, resolve_backend_library_with_env,
 };
 pub use capabilities::ModelCapabilities;
-pub use capacity::MIN_KV_BLOCKS;
+pub use capacity::{MIN_KV_BLOCKS, blocks_for_context, native_context_tokens};
 pub use config::{
     DEFAULT_PREFILL_OVERLAP_MIN_TOKENS, DEFAULT_PREFIX_SNAPSHOT_SLOTS, EngineConfig, HostMemory,
     KvCodecKind,
 };
 pub use glm_budget::{
     GLM_KV_SCALE_GROUP, INDEXER_SCORES_BUDGET_BYTES, check_kv_scale_width, glm_indexer_owned,
-    glm_kv_scale_bytes, glm_kv_value_bytes, glm_max_batch, glm_max_blocks_per_seq, glm_state_slots,
-    glm_step_tokens, indexer_ring_tokens, indexer_score_rows, kda_replay_slot_bytes,
-    kda_slot_bytes, mla_kv_bytes_per_block, mla_slot_bytes,
+    glm_kv_scale_bytes, glm_kv_value_bytes, glm_max_batch, glm_state_slots, glm_step_tokens,
+    indexer_ring_tokens, indexer_score_rows, kda_replay_slot_bytes, kda_slot_bytes,
+    mla_kv_bytes_per_block, mla_slot_bytes,
 };
 pub use glm_scratch::{
     GLM_ATTN_WORKSPACE_BYTES, GLM_HC_MIX_COLS, GLM_HC_SCALES, GLM_HC_STREAMS,
