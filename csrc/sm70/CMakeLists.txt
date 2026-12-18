@@ -167,6 +167,7 @@ onecat_add_test_if_exists(test_gguf "tests/test_gguf")
 onecat_add_test_if_exists(test_prefix_numerics "tests/test_prefix_numerics")
 onecat_add_test_if_exists(test_glm_kv_int8 "tests/test_glm_kv_int8")
 onecat_add_test_if_exists(test_kda_chunk "tests/test_kda_chunk")
+onecat_add_test_if_exists(test_lm_head_fp8_topk "tests/test_lm_head_fp8_topk")
 
 # Benchmark (not a CTest): sm75 MoE prefill NVFP4 vs FP8 vs cuBLAS, with --dump for byte-wise A/B.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_moe_sm75_gap.cu")
@@ -178,6 +179,18 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_moe_sm75_gap.cu")
   set_target_properties(bench_moe_sm75_gap PROPERTIES
     CUDA_ARCHITECTURES "70;75" BUILD_RPATH "\$ORIGIN")
   target_link_libraries(bench_moe_sm75_gap PRIVATE 1cat_sm70 CUDA::cudart CUDA::cublas pthread)
+endif()
+
+# Benchmark (not a CTest): draft-head Top-K over a real FP8 LM head, time and coverage per path.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_lm_head_topk.cu")
+  add_executable(bench_lm_head_topk tests/bench_lm_head_topk.cu)
+  target_include_directories(bench_lm_head_topk PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(bench_lm_head_topk PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
+  set_target_properties(bench_lm_head_topk PROPERTIES
+    CUDA_ARCHITECTURES "70;75" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_lm_head_topk PRIVATE 1cat_sm70 CUDA::cudart pthread)
 endif()
 
 # ---- Build-Time Hygiene & SM70 Silicon Audit Target ----

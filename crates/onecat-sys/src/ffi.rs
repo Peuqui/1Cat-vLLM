@@ -939,6 +939,46 @@ impl Default for OnecatLmHeadQpnDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatLmHeadFp8TopkDesc {
+    pub input: *const c_void,
+    pub weight_codes: *const c_void,
+    pub weight_scales: *const f32,
+    pub out_vals: *mut f32,
+    pub out_ids: *mut i32,
+    pub workspace: *mut c_void,
+    pub workspace_bytes: usize,
+    pub m: i32,
+    pub n: i32,
+    pub k: i32,
+    pub block_n: i32,
+    pub block_k: i32,
+    pub vocab_offset: i32,
+    pub top_k: i32,
+}
+
+impl Default for OnecatLmHeadFp8TopkDesc {
+    fn default() -> Self {
+        Self {
+            input: std::ptr::null(),
+            weight_codes: std::ptr::null(),
+            weight_scales: std::ptr::null(),
+            out_vals: std::ptr::null_mut(),
+            out_ids: std::ptr::null_mut(),
+            workspace: std::ptr::null_mut(),
+            workspace_bytes: 0,
+            m: 0,
+            n: 0,
+            k: 0,
+            block_n: 0,
+            block_k: 0,
+            vocab_offset: 0,
+            top_k: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatGemmWna16Desc {
     pub input: *const c_void,
     pub qweight: *const c_void,
@@ -6317,6 +6357,11 @@ unsafe extern "C" {
     pub fn onecat_lm_head_int8_qpn8_topk_sm70(
         desc: *const OnecatLmHeadQpnDesc,
         top_k: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_lm_head_fp8_topk_workspace_bytes(m: i32, top_k: i32) -> usize;
+    pub fn onecat_lm_head_fp8_topk(
+        desc: *const OnecatLmHeadFp8TopkDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_gemm_wna16(

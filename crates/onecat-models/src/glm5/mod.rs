@@ -12,6 +12,8 @@ use onecat_plan::GLM_WORKSPACE_BYTES;
 mod budget_tests;
 mod hc;
 mod head;
+#[cfg(test)]
+mod head_topk_tests;
 mod indexer;
 #[cfg(test)]
 mod indexer_chunk_tests;

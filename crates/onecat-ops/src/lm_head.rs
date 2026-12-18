@@ -3,7 +3,8 @@
 
 use anyhow::Result;
 use onecat_sys::ffi::{
-    OnecatBoundedLmHeadDesc, OnecatLmHeadQpnDesc, OnecatNvfp4ArgmaxRemapDesc, OnecatStream,
+    OnecatBoundedLmHeadDesc, OnecatLmHeadFp8TopkDesc, OnecatLmHeadQpnDesc,
+    OnecatNvfp4ArgmaxRemapDesc, OnecatStream,
 };
 use onecat_sys::{Session, check, ffi};
 
@@ -260,5 +261,18 @@ pub fn lm_head_int8_qpn8_topk_sm70(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_lm_head_int8_qpn8_topk_sm70(desc, top_k, stream) })?;
+    Ok(())
+}
+
+/// Workspace bytes `lm_head_fp8_topk` needs for `m` input rows and `top_k` candidates.
+#[inline]
+pub fn lm_head_fp8_topk_workspace_bytes(m: i32, top_k: i32) -> usize {
+    unsafe { ffi::onecat_lm_head_fp8_topk_workspace_bytes(m, top_k) }
+}
+
+/// Exact full-vocabulary Top-K straight from a block-scaled FP8 LM head.
+#[inline]
+pub fn lm_head_fp8_topk(desc: &OnecatLmHeadFp8TopkDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_lm_head_fp8_topk(desc, stream) })?;
     Ok(())
 }
