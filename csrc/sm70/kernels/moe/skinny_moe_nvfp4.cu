@@ -187,9 +187,7 @@ __global__ __launch_bounds__(256, 4) void moe_nvfp4_prepack_vec4_w2_kernel(
 // ============================================================================
 
 // Mode 0 (SingleChunk8): M <= 8, 1 pass of <=8 rows, __ldcs, MIN_BLOCKS=3
-// Mode 1 (Pipe8)       : 9 <= M <= 128, double-buffered 8-row loop, MIN_BLOCKS=3
-//                        (>90% experts have cnt <= 8 -> ZERO occupancy drop!)
-// Mode 2 (Reuse16)     : 129 <= M <= 512, double-buffered 16-row weight reuse
+// Mode 1 (Reuse16)     : 9 <= M <= 512, double-buffered 16-row weight reuse
 //                        + fast cnt <= 8 path, MIN_BLOCKS=2
 template <int MIN_BLOCKS, int MODE, int K_ITERS, int TOPK_STATIC>
 __global__ __launch_bounds__(256, MIN_BLOCKS)
@@ -208,8 +206,6 @@ void skinny_moe_nvfp4_w13_vec4_kernel(
   const int cnt = __ldg(goff + grp + 1) - beg;
   if (cnt <= 0) return;
   if constexpr (MODE == 1) {
-    if ((z << 3) >= cnt) return;
-  } else if constexpr (MODE == 2) {
     if ((z << 4) >= cnt) return;
   }
   const int e = __ldg(gids + grp);
@@ -283,55 +279,8 @@ void skinny_moe_nvfp4_w13_vec4_kernel(
     }
     flush_cur(cg, cu, beg, cnt);
     return;
-  } else if constexpr (MODE == 1) {
-    const bool reuse_l1 = (cnt > 8);
-    const int step_rows = 8 << z_shift;
-    for (int base = z << 3; base < cnt; base += step_rows) {
-      if (base >= step_rows) __syncthreads();
-      const int rows = min(8, cnt - base);
-      const int si = (lane < rows) ? __ldg(perm + beg + base + lane) : 0;
-      const int sl = (r < rows) ? __shfl_sync(0xFFFFFFFFu, si, r)
-                                : __shfl_sync(0xFFFFFFFFu, si, 0);
-      const int tok = nvfp4_tok_from_slot<TOPK_STATIC>(sl, top_k);
-      const uint4* xr4 = reinterpret_cast<const uint4*>(
-          x + static_cast<size_t>(tok) * H + warp_k_off);
-      float cg[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-      float cu[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-      uint4 q0_cur = reuse_l1 ? __ldg(cb_v4) : __ldcs(cb_v4);
-      uint4 q1_cur = reuse_l1 ? __ldg(cb_v4 + 32) : __ldcs(cb_v4 + 32);
-      uint32_t s4_cur = reuse_l1 ? __ldg(sb_v4) : __ldcs(sb_v4);
-#pragma unroll
-      for (int it = 0; it < iters; ++it) {
-        uint4 q0_nxt = make_uint4(0u, 0u, 0u, 0u), q1_nxt = q0_nxt;
-        uint32_t s4_nxt = 0u;
-        if (it + 1 < iters) {
-          q0_nxt = reuse_l1 ? __ldg(cb_v4 + (2 * it + 2) * 32)
-                            : __ldcs(cb_v4 + (2 * it + 2) * 32);
-          q1_nxt = reuse_l1 ? __ldg(cb_v4 + (2 * it + 3) * 32)
-                            : __ldcs(cb_v4 + (2 * it + 3) * 32);
-          s4_nxt = reuse_l1 ? __ldg(sb_v4 + (it + 1) * 32)
-                            : __ldcs(sb_v4 + (it + 1) * 32);
-        }
-        half2 scg0, scu0, scg1, scu1;
-        decode_fp8_scale_pair_pow7(s4_cur, 0, scg0, scu0);
-        decode_fp8_scale_pair_pow7(s4_cur, 1, scg1, scu1);
-        const uint4 ae0 = __ldg(xr4 + it * 4 + 0);
-        const uint4 ae1 = __ldg(xr4 + it * 4 + 1);
-        mma_k16_nvfp4_qpn2(cg, q0_cur.x, q0_cur.y, scg0, ae0, ae1);
-        mma_k16_nvfp4_qpn2(cu, q0_cur.z, q0_cur.w, scu0, ae0, ae1);
-        const uint4 ao0 = __ldg(xr4 + it * 4 + 2);
-        const uint4 ao1 = __ldg(xr4 + it * 4 + 3);
-        mma_k16_nvfp4_qpn2(cg, q1_cur.x, q1_cur.y, scg1, ao0, ao1);
-        mma_k16_nvfp4_qpn2(cu, q1_cur.z, q1_cur.w, scu1, ao0, ao1);
-        q0_cur = q0_nxt;
-        q1_cur = q1_nxt;
-        s4_cur = s4_nxt;
-      }
-      flush_cur(cg, cu, beg + base, rows);
-    }
-    return;
   } else {
-    // MODE == 2: M = 129..512 (C=32, 64) — fast cnt <= 8 path + double-buffered
+    // MODE == 1: M = 9..512 — fast cnt <= 8 path + double-buffered
     // 16-row single-dequant weight reuse for cnt > 8 with L2-coherent z_split.
     if (cnt <= 8) {
       const int si = (lane < cnt) ? __ldg(perm + beg + lane) : 0;
@@ -540,7 +489,7 @@ inline OnecatStatus launch_nvfp4_w13_vec4_dispatch(
     const int z_shift =
         (num_tokens <= 16) ? 0 : ((num_tokens <= 64) ? 1 : ((num_tokens <= 256) ? 2 : 3));
     const dim3 grid_z(grid.x, grid.y << z_shift, 1u);
-    skinny_moe_nvfp4_w13_vec4_kernel<2, 2, K_ITERS, TOPK_STATIC>
+    skinny_moe_nvfp4_w13_vec4_kernel<2, 1, K_ITERS, TOPK_STATIC>
         <<<grid_z, 256, 0, cs>>>(qc, qs, gs, gs_host, x, inter, perm, gids,
                                  goff, H, I, tk, swiglu_limit, activation,
                                  z_shift);
