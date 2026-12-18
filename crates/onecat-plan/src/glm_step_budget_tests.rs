@@ -48,3 +48,13 @@ fn an_auto_context_is_budgeted_for_the_models_own_context() {
         stage_workspace(native, 4096, 4)
     );
 }
+
+/// A verify step carries `1 + mtp_steps` tokens per sequence. With 80 sequences and 6 drafts that
+/// is 560 tokens, more than the smallest prefill chunk of 512, and the stage scratch must cover it.
+#[test]
+fn the_step_scratch_covers_a_verify_step_of_every_sequence() {
+    assert_eq!(glm_budget::glm_step_tokens(512, 80, 6), 560);
+    assert_eq!(glm_budget::glm_step_tokens(512, 80, 0), 512);
+    assert_eq!(glm_budget::glm_step_tokens(512, 4, 6), 512);
+    assert_eq!(crate::verify_step_tokens(32, 3), 128);
+}

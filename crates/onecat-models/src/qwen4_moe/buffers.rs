@@ -4,7 +4,7 @@
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatQuantLayout, OnecatStream, Session};
-use onecat_plan::{KvCodecKind, SM70ExecutionPlan};
+use onecat_plan::{KvCodecKind, SM70ExecutionPlan, verify_step_tokens};
 use onecat_weights::WeightArena;
 use tracing::info;
 
@@ -217,7 +217,7 @@ pub(super) fn compute_qwen4_gdn_slots(
 ) -> (usize, usize) {
     let active_base = max_batch + 4 + lane_extra_gdn_slots;
     let usable = if spec_steps > 0 {
-        active_base + spec_max_batch * (spec_steps + 1)
+        active_base + verify_step_tokens(spec_max_batch, spec_steps)
     } else {
         active_base
     };

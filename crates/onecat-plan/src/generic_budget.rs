@@ -283,6 +283,13 @@ pub(crate) fn recurrent_slot_count(
     ((config.max_concurrency + 4) as u64).max(mtp_slots) + 1
 }
 
+/// Tokens of one speculative verify step over `sequences` sequences: each carries its anchor token
+/// and `mtp_steps` drafts. The one formula the planners and the runners size the step scratch and
+/// the logit rows with.
+pub fn verify_step_tokens(sequences: usize, mtp_steps: usize) -> usize {
+    sequences * (1 + mtp_steps)
+}
+
 /// Most snapshot slots of the recurrent state any family's prefix cache is given. Each slot anchors
 /// one conversation's replay point or one shared prefix (system prompt) in the scheduler's LRU, so
 /// the useful count follows the conversations that alternate, a handful, not the memory left

@@ -78,7 +78,7 @@ impl Glm5RunnerConfig {
             0
         };
         Ok(Self {
-            max_step_tokens: glm_step_tokens(plan.prefill_chunk, max_batch),
+            max_step_tokens: glm_step_tokens(plan.prefill_chunk, max_batch, plan.mtp_steps),
             max_batch,
             prefix_slots,
             max_context: plan.max_context,

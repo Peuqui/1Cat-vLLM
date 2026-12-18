@@ -12,7 +12,9 @@ use onecat_ops::ssm as ops_ssm;
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::capacity::{VramBudget, blocks_for_context, requested_or_native_context};
 use crate::config::EngineConfig;
-use crate::generic_budget::{CUDA_RUNTIME_OVERHEAD_BYTES, compute_generic_vram_budget};
+use crate::generic_budget::{
+    CUDA_RUNTIME_OVERHEAD_BYTES, compute_generic_vram_budget, verify_step_tokens,
+};
 use crate::glm_scratch::{
     GLM_INDEXER_SCORE_BYTES, GlmScratchDims, GlmStageLayers, IndexerOwned, glm_head_scratch_bytes,
     glm_stage_scratch_bytes,
@@ -115,9 +117,10 @@ pub fn glm_max_batch(max_concurrency: usize) -> usize {
 }
 
 /// Tokens of the largest step, the one formula the planner and the runner size the scratch with:
-/// the prefill chunk, at least one token per sequence.
-pub fn glm_step_tokens(prefill_chunk: usize, max_batch: usize) -> usize {
-    prefill_chunk.max(max_batch)
+/// the prefill chunk, or the verify step of every sequence (the anchor and `mtp_steps` drafts each;
+/// one token per sequence without speculation), whichever is larger.
+pub fn glm_step_tokens(prefill_chunk: usize, max_batch: usize, mtp_steps: usize) -> usize {
+    prefill_chunk.max(verify_step_tokens(max_batch, mtp_steps))
 }
 
 /// Sequence slots of the recurrent state and the indexer rings: one per sequence in flight plus the
@@ -226,7 +229,7 @@ pub(crate) fn glm_stage_budget(
     let scratch = glm_stage_scratch_bytes(
         &GlmScratchDims::from_model_config(model_cfg),
         &layers,
-        glm_step_tokens(prefill_chunk, max_batch),
+        glm_step_tokens(prefill_chunk, max_batch, mtp_steps),
         INDEXER_SCORES_BUDGET_BYTES as usize,
         // An auto context (`max_context == 0`) resolves to at most the model's own, which bounds the
         // block lists the runner sizes for the resolved one.

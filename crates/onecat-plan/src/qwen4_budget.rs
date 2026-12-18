@@ -7,7 +7,7 @@ use onecat_ops::DeviceInfo;
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::capacity::{VramBudget, blocks_for_context, requested_or_native_context};
 use crate::config::{EngineConfig, KvCodecKind};
-use crate::generic_budget::MAX_PREFIX_SNAPSHOT_SLOTS;
+use crate::generic_budget::{MAX_PREFIX_SNAPSHOT_SLOTS, verify_step_tokens};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, QuantScheme};
 
@@ -68,7 +68,7 @@ pub(crate) fn evaluate_qwen4_single(
     let spec_rbuf_nmax = spec_max_batch.max(1);
     let max_step_tokens = prefill_chunk
         .max(max_batch)
-        .max(spec_max_batch * (mtp_steps + 1))
+        .max(verify_step_tokens(spec_max_batch, mtp_steps))
         .max(256);
 
     let gdn_k_local = model_cfg.linear_num_key_heads / tp;

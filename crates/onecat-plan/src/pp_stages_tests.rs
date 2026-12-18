@@ -609,7 +609,7 @@ fn glm_stage(first_layer: usize, num_layers: usize, is_last: bool) -> (VramBudge
 fn glm_stage_budget_reserves_the_scratch_the_runner_allocates() {
     let cfg = glm_config().unwrap();
     let dims = GlmScratchDims::from_model_config(&cfg);
-    let tokens = glm_budget::glm_step_tokens(4096, 4);
+    let tokens = glm_budget::glm_step_tokens(4096, 4, 0);
     assert_eq!(tokens, 4096);
     let cap = glm_budget::INDEXER_SCORES_BUDGET_BYTES as usize;
     let overhead = crate::generic_budget::CUDA_RUNTIME_OVERHEAD_BYTES;
@@ -707,7 +707,7 @@ fn pp_stage_reserve_carries_the_scratch_sum_into_the_post_load_recount() {
     let plan = SM70ExecutionPlan::resolve(&config, &cards, &cfg).unwrap();
     let pp = plan.pp_stages.as_ref().expect("pipeline plan");
     let dims = GlmScratchDims::from_model_config(&cfg);
-    let tokens = glm_budget::glm_step_tokens(plan.prefill_chunk, 4);
+    let tokens = glm_budget::glm_step_tokens(plan.prefill_chunk, 4, 0);
     for stage in &pp.stages {
         let layers = GlmStageLayers::from_model_config(
             &cfg,
