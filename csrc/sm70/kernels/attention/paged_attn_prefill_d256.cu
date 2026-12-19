@@ -5,6 +5,7 @@
 // STRICT HYGIENE: Zero Torch / Python / getenv. Zero local-memory spill (lmem == 0).
 
 #include "paged_attn_common.cuh"
+#include "../common/target_arch.hpp"
 
 #include <cublasLt.h>
 
@@ -1420,6 +1421,12 @@ OnecatStatus try_launch_paged_prefill_d256_impl(OnecatSession sess,
   }
   if (ran_fast) {
     handled = true;
+    return ONECAT_OK;
+  }
+
+  // The BM=96 kernel needs 93 KB of dynamic shared memory; Turing (sm_75)
+  // allows at most 64 KB per block. There the general prefill kernel takes over.
+  if (sizeof(FlashPrefillD256Bm96Smem) > onecat::sm70::kMaxDynamicSmemBytes) {
     return ONECAT_OK;
   }
 
