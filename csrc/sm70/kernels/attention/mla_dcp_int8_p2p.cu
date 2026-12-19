@@ -11,9 +11,6 @@ namespace {
 
 using namespace onecat::mla_detail;
 
-constexpr int kDynSmem64 = static_cast<int>(
-    sizeof(half) * ((64 + 16) * 512) + sizeof(float) * (64 * 20) +
-    sizeof(half) * (64 * 24));
 constexpr int kDynSmem32 = static_cast<int>(
     sizeof(half) * ((32 + 32) * 512) + sizeof(float) * (32 * 20) +
     sizeof(half) * (32 * 24));
@@ -934,6 +931,14 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
   if (dev_guard.err != cudaSuccess) {
     return onecat::detail::check_cuda(dev_guard.err,
                                       "onecat_attn_mla_dcp_int8_p2p");
+  }
+  // The direct-P2P path runs the fused kernels of the 4-GPU NVLink Volta layout; a
+  // target below the 64-head kernel's shared-memory need cannot run them.
+  if (!kFused64Fits) {
+    onecat::detail::set_last_error(
+        "onecat_attn_mla_dcp_int8_p2p: needs the 64-head fused kernel's dynamic "
+        "shared memory (not available on this architecture)");
+    return ONECAT_ERR_UNSUPPORTED;
   }
   static std::atomic<uint32_t> smem_mask_p2p{0u};
   static std::atomic<uint32_t> smem_mask_p2p_sk{0u};

@@ -8,6 +8,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
 #include "../common/sm70_common.cuh"
+#include "../common/target_arch.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -216,6 +217,13 @@ __device__ __forceinline__ float load_logit(const void* logits, size_t idx) {
   }
 }
 
+// The one-block router runs 128 threads = 4 warps; each warp leaves one value and one index
+// in static shared memory. The host adds these bytes to the dynamic scores when it checks the
+// target's per-block limit, which covers static and dynamic shared memory together.
+inline constexpr int kRouterWarps = 4;
+inline constexpr size_t kRouterStaticSmemBytes =
+    kRouterWarps * (sizeof(float) + sizeof(int32_t));
+
 template <int ScoringFunc, bool LogitsFp32>
 __global__ __launch_bounds__(128, 4) void moe_router_topk_sm70_kernel(
     const void* __restrict__ logits, const float* __restrict__ e_score_bias,
@@ -232,8 +240,8 @@ __global__ __launch_bounds__(128, 4) void moe_router_topk_sm70_kernel(
   float* s_choice = dyn_smem + num_experts;
   float* s_topk_w = dyn_smem + 2 * num_experts;
 
-  __shared__ float s_red[4];
-  __shared__ int32_t s_red_idx[4];
+  __shared__ float s_red[kRouterWarps];
+  __shared__ int32_t s_red_idx[kRouterWarps];
 
   const int tid = threadIdx.x;
   const int lane = tid & 31;
@@ -1138,7 +1146,10 @@ OnecatStatus onecat_moe_router_topk(const OnecatMoeRouterDesc* desc,
 
   const size_t smem_bytes =
       static_cast<size_t>(2 * desc->num_experts + desc->top_k) * sizeof(float);
-  if (smem_bytes > 96u * 1024u) {
+  // The one-block router keeps its scores in dynamic shared memory; above what the target
+  // allows per block (96 KiB Volta, 64 KiB Turing, static part included) the large-E kernel
+  // takes over.
+  if (smem_bytes + kRouterStaticSmemBytes > onecat::sm70::kMaxSmemPerBlockBytes) {
     const unsigned grid = static_cast<unsigned>(desc->num_tokens);
     const auto* bias = static_cast<const float*>(desc->e_score_bias);
     if (desc->scoring_func == 0) {
