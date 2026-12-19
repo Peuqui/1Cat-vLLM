@@ -8,9 +8,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use onecat_models::deepseek_v41::{
-    DSPARK_VERIFY_K, DsparkDraftTicket, PP_RING_SLOTS, PdStageKvView,
-};
+use onecat_models::deepseek_v41::{DSPARK_VERIFY_K, PdStageKvView};
+use onecat_models::{DraftTicket, PP_RING_SLOTS, PipelineStage};
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, Event, ONECAT_NCCL_ID_BYTES, PinnedBuf, Session, Stream,
     stream_sync,
@@ -27,7 +26,9 @@ use super::pd_xfer::PdStageXferPool;
 use super::radix_sync::StageRadixReplica;
 use super::stage_cmd_bus::{StageCmdBus, StageRankCmd};
 use super::stage_step::execute_pp_rank_step;
-use super::stage_worker_init::{locate_dspark_dir, stage_rank_init};
+use super::stage_worker_init::{
+    RunnerBuilder, build_deepseek_runner, locate_dspark_dir, stage_rank_init,
+};
 use super::wire::{PpWireFrame, StageReadyReport, StageStepReply};
 
 pub(super) type RecvRingInfo = ([DeviceMutPtr; PP_RING_SLOTS], DeviceMutPtr, usize, usize);
@@ -104,12 +105,12 @@ pub(super) enum StageRankReply {
         accepted_counts: Vec<i32>,
         accepted_tokens: Vec<i32>,
         logprobs: Vec<Option<TokenLogprobInfo>>,
-        ticket: DsparkDraftTicket,
+        ticket: DraftTicket,
     },
     PendingVerifyDsparkGreedy {
         verify_k: usize,
         input_token_ids: Vec<i32>,
-        ticket: DsparkDraftTicket,
+        ticket: DraftTicket,
     },
 }
 
@@ -353,6 +354,7 @@ impl LocalPpStagePool {
                         init_tx_c,
                         cmd_bus_c,
                         done_tx,
+                        build_deepseek_runner,
                     );
                 })
                 .with_context(|| format!("failed to spawn PP stage rank {rank} thread"))?;
@@ -583,7 +585,7 @@ impl Drop for LocalPpStagePool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stage_rank_worker_main(
+fn stage_rank_worker_main<R: PipelineStage>(
     rank: usize,
     world_size: usize,
     sess: Session,
@@ -602,6 +604,7 @@ fn stage_rank_worker_main(
     init_tx: std_mpsc::Sender<Result<StageRankInit>>,
     cmd_bus: Arc<StageCmdBus>,
     done_tx: std_mpsc::Sender<Result<StageRankReply>>,
+    build_runner: RunnerBuilder<R>,
 ) {
     let init_res = stage_rank_init(
         rank,
@@ -616,6 +619,7 @@ fn stage_rank_worker_main(
         &plan,
         &tp_barrier,
         &graph_abort,
+        build_runner,
     );
     let (mut runner, graph_cache, mut sampler_bufs, report) = match init_res {
         Ok(ok) => ok,
