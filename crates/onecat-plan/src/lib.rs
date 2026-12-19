@@ -19,6 +19,7 @@ mod prefix_budget;
 pub use prefix_budget::compute_dynamic_prefix_gdn_slots_plan;
 mod qwen4_budget;
 pub mod scheduler_config;
+mod short_prompt_chunking;
 pub mod state_pool_budget;
 pub mod vision_switch;
 mod vram_budget;
@@ -47,6 +48,7 @@ pub use scheduler_config::{
     MAX_PREFIX_STATE_VRAM_RATIO, MAX_SCHEDULE_CONSERVATIVENESS, MIN_PREFIX_STATE_VRAM_RATIO,
     PdRole, RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
 };
+pub use short_prompt_chunking::ShortPromptChunking;
 pub use state_pool_budget::{
     MAX_L1_LARGE_STATE_SLOTS, MAX_L1_SMALL_STATE_SLOTS, MAX_L2_HOST_STATE_SLOTS, PrefixStateBudget,
     PrefixStateKind, SWA_HOST_META_HEADER_BYTES, compute_safe_host_ram_bytes,
