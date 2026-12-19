@@ -267,6 +267,17 @@ impl Glm5KdaReplay {
         Ok(rows)
     }
 
+    /// The rows a verify graph of `tokens` tokens per sequence reads, without touching the tracker.
+    /// The buffer has a fixed address, so the graph captured with these rows replays with whatever
+    /// `begin_verify` uploaded before the launch.
+    pub fn capture_rows(&self, tokens: i32) -> KdaReplayRows {
+        KdaReplayRows {
+            lens: DevicePtr::from_buf(&self.rows),
+            sides: DevicePtr::from_buf_offset(&self.rows, self.max_rows * 4),
+            tokens,
+        }
+    }
+
     /// Records that `accept_idx[i] + 1` tokens of the last verify of `slots[i]` stay.
     pub fn commit(&mut self, slots: &[i32], accept_idx: &[i32]) -> Result<()> {
         self.tracker.commit(slots, accept_idx)

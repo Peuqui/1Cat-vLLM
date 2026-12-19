@@ -23,7 +23,8 @@ use crate::blocks::{LmHeadConfig, LmHeadWeight, UnifiedLmHead};
 /// Sizes and policies of the head.
 #[derive(Debug, Clone, Copy)]
 pub struct Glm5HeadCapacity {
-    /// Most rows of one step that need logits (one per sequence).
+    /// Most rows of one step that need logits: one per sequence, or every token of a speculative
+    /// verify (`max_batch * verify_k`).
     pub max_logit_rows: usize,
     pub lm_head_policy: LmHeadAccelPolicy,
     pub top1_policy: LmHeadTop1Policy,
@@ -126,15 +127,17 @@ impl Glm5Head {
 
     /// Logits (FP16 `[rows, vocab]`, in `lm_head.d_logits`) and the greedy argmax of the rows
     /// `logit_token_indices` selects from the `num_tokens` streams `[T, 4, hidden]` FP32 at
-    /// `streams`. Without indices every token is a row (`num_seqs == num_tokens`), which is the
-    /// decode step and the only shape a CUDA graph captures. Returns null when no row is wanted.
+    /// `streams`. Without indices every token is a row (`expected_rows == num_tokens`): the decode
+    /// step, and a speculative verify, whose rows are all its tokens (`expected_rows` is then
+    /// `num_tokens` over fewer sequences). These are the only shapes a CUDA graph captures. Returns
+    /// null when no row is wanted.
     #[allow(clippy::too_many_arguments)]
     pub fn run(
         &self,
         sess: &Session,
         workspace: &Glm5Workspace,
         streams: DevicePtr,
-        num_seqs: i32,
+        expected_rows: i32,
         num_tokens: i32,
         logit_token_indices: Option<&[i32]>,
         stream: OnecatStream,
@@ -142,8 +145,13 @@ impl Glm5Head {
         if logit_token_indices.is_some_and(<[i32]>::is_empty) {
             return Ok(std::ptr::null());
         }
-        let (rows, num_rows) =
-            self.pick_rows(streams, num_seqs, num_tokens, logit_token_indices, stream)?;
+        let (rows, num_rows) = self.pick_rows(
+            streams,
+            expected_rows,
+            num_tokens,
+            logit_token_indices,
+            stream,
+        )?;
         // The collapse with every `pre` weight 1/4 is the stream average; its norm is the final one.
         ops_mhc::hc_collapse_norm_fp16(
             &OnecatHcCollapseExpandDesc {
@@ -176,14 +184,14 @@ impl Glm5Head {
     fn pick_rows(
         &self,
         streams: DevicePtr,
-        num_seqs: i32,
+        expected_rows: i32,
         num_tokens: i32,
         indices: Option<&[i32]>,
         stream: OnecatStream,
     ) -> Result<(DevicePtr, i32)> {
         let num_rows = indices.map_or(num_tokens, |rows| rows.len() as i32);
-        if num_rows != num_seqs {
-            bail!("{num_rows} logit rows for {num_seqs} sequences ({num_tokens} tokens)");
+        if num_rows != expected_rows {
+            bail!("{num_rows} logit rows where {expected_rows} are expected ({num_tokens} tokens)");
         }
         if num_rows as usize > self.max_logit_rows {
             bail!(

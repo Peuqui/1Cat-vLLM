@@ -46,11 +46,15 @@ mod moe_tests;
 #[cfg(test)]
 mod prefix_tests;
 mod runner;
+mod runner_draft;
+#[cfg(test)]
+mod runner_draft_tests;
 #[cfg(test)]
 mod runner_graph_tests;
 mod runner_model;
 #[cfg(test)]
 mod runner_plan_tests;
+mod runner_spec;
 mod runner_stage;
 #[cfg(test)]
 mod runner_tests;
@@ -85,6 +89,7 @@ pub use mla::{Glm5MlaBatch, Glm5MlaCache, Glm5MlaLayer, Glm5MlaScratch, Glm5MlaS
 pub use mlp::{Glm5GatedMlp, Glm5MlpScratch};
 pub use moe::{Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec};
 pub use runner::{Glm5Runner, Glm5RunnerConfig};
+pub use runner_spec::glm_spec_profile;
 pub use spec_state::{
     Glm5KdaReplay, KdaReplayLayer, KdaReplayPlan, KdaReplayRows, KdaReplayTracker,
 };
