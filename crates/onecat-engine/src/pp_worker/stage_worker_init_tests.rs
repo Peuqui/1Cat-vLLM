@@ -109,3 +109,46 @@ mod loaded_stage_blocks {
         }
     }
 }
+
+mod drafter_dir {
+    use std::path::PathBuf;
+
+    use onecat_plan::fixtures::{pp_config, v100};
+    use onecat_plan::{DrafterPlan, EngineConfig, ModelFamily};
+
+    use super::super::stage_draft_dir;
+
+    /// The last stage loads the pack the plan sized its budget for, not one it finds itself.
+    #[test]
+    fn the_last_glm_stage_loads_the_drafter_the_plan_budgeted() {
+        let pack =
+            std::env::temp_dir().join(format!("onecat-stage-drafter-{}", std::process::id()));
+        std::fs::create_dir_all(pack.join("dflash2")).unwrap();
+        std::fs::write(pack.join("dflash2").join("rank0.1cw"), b"other pack").unwrap();
+        let config = EngineConfig {
+            pp_stage: 1,
+            mtp_steps: 4,
+            pack_dir: pack.clone(),
+            ..pp_config(&[v100(0), v100(1)])
+        };
+        let planned = DrafterPlan {
+            dir: PathBuf::from("/packs/planned"),
+            arena_bytes: 1,
+            num_layers: 5,
+            hidden_size: 4096,
+            intermediate_size: 12288,
+            num_heads: 32,
+            num_kv_heads: 8,
+            head_dim: 128,
+            block_size: 8,
+            sliding_window: 2048,
+            tap_layers: vec![5],
+            selector_rank: 0,
+        };
+        let loaded = stage_draft_dir(&config, ModelFamily::Glm5Next, Some(&planned));
+        let without = stage_draft_dir(&config, ModelFamily::Glm5Next, None);
+        std::fs::remove_dir_all(&pack).unwrap();
+        assert_eq!(loaded, Some(planned.dir));
+        assert_eq!(without, None);
+    }
+}

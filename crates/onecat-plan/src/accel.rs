@@ -20,6 +20,7 @@ mod accel_context;
 mod accel_spec;
 
 use accel_context::AccelContext;
+pub(crate) use accel_spec::resolve_glm_drafter;
 pub(crate) use accel_spec::{OnecwPackProbe, probe_onecw_pack, spec_dynamic_active};
 pub use accel_spec::{locate_draft_dir, pack_has_dflash2};
 

@@ -10,11 +10,14 @@ pub mod config;
 mod config_detect;
 pub mod deepseek_layout;
 mod device_probe;
+mod draft_ring;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixtures;
 mod generic_budget;
 mod glimmer_budget;
 mod glm_budget;
+#[cfg(test)]
+mod glm_drafter_budget_tests;
 #[cfg(test)]
 mod glm_int8_budget_tests;
 mod glm_scratch;
@@ -46,6 +49,7 @@ pub mod scheduler_config;
 mod scratch_layout;
 #[cfg(test)]
 mod scratch_layout_tests;
+mod spec_drafter;
 mod spec_policy;
 #[cfg(test)]
 mod spec_policy_tests;
@@ -69,6 +73,7 @@ pub use deepseek_layout::{
     dsv41_compress_ratio, dsv41_default_pp_split, dsv41_is_kv_source, dsv41_kv_source_of,
     dsv41_stage_comp_cache_ratios,
 };
+pub use draft_ring::DraftRingLayout;
 pub use generic_budget::verify_step_tokens;
 pub use glm_budget::{
     GLM_KV_SCALE_GROUP, INDEXER_SCORES_BUDGET_BYTES, check_kv_scale_width, glm_indexer_owned,
@@ -118,6 +123,9 @@ pub use scheduler_config::{
 pub use scratch_layout::{
     PersistentScratch, PhasedScratch, SCRATCH_ALIGN, ScratchLayout, ScratchLife, ScratchPhase,
     ScratchPlacement, ScratchSlot, ScratchSteps, scratch_aligned,
+};
+pub use spec_drafter::{
+    DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DrafterPlan, GLM_DRAFTER_ENGINE_BATCH, SELECTOR_TOP_K,
 };
 pub use spec_policy::{ThroughputRule, VerifyLengthConfig, VerifyLengthParams};
 pub use state_pool_budget::{

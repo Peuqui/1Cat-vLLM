@@ -9,19 +9,19 @@
 use anyhow::{Result, bail};
 use onecat_ops::ssm as ops_ssm;
 
-use crate::accel::SpecAccelPolicy;
 use crate::capacity::{VramBudget, blocks_for_context, requested_or_native_context};
 use crate::config::EngineConfig;
 use crate::generic_budget::{
     CUDA_RUNTIME_OVERHEAD_BYTES, compute_generic_vram_budget, verify_step_tokens,
 };
 use crate::glm_scratch::{
-    GLM_INDEXER_SCORE_BYTES, GlmScratchDims, GlmStageLayers, IndexerOwned, glm_head_scratch_bytes,
-    glm_stage_scratch_bytes,
+    GLM_INDEXER_SCORE_BYTES, GlmScratchDims, GlmStageLayers, IndexerOwned, aux_taps_bytes,
+    glm_head_scratch_bytes, glm_stage_scratch_bytes,
 };
 use crate::glm_weights::GlmWeightLayout;
 use crate::model_config::{LayerKind, ModelConfig};
 use crate::pp_stages::StageShare;
+use crate::spec_drafter::{DrafterPlan, GLM_DRAFTER_ENGINE_BATCH, SpecBudget};
 
 /// Values per scale of the INT8 GLM cache (latent rows and pooled indexer keys): 64 INT8 values
 /// share one FP32 scale, so the 512-wide latent has 8 and the 128-wide pooled key 2.
@@ -181,6 +181,39 @@ pub fn kda_replay_slot_bytes(model_cfg: &ModelConfig, mtp_steps: usize) -> u64 {
         + ops_ssm::sconv_replay_slot_bytes(channels, capacity)) as u64
 }
 
+/// Bytes a stage spends on speculation with `drafter`: `(weights, runtime)`. Every stage that holds
+/// taps keeps their `[tokens, hidden]` copies (`AuxTaps`); the last stage also holds the drafter:
+/// its pack, the KV ring of every state slot and the engine's scratch.
+fn glm_drafter_bytes(
+    drafter: &DrafterPlan,
+    share: StageShare,
+    max_batch: usize,
+    mtp_steps: usize,
+    step_tokens: usize,
+    hidden: usize,
+) -> (u64, u64) {
+    let end = share.first_layer + share.num_layers;
+    let held = drafter
+        .tap_layers
+        .iter()
+        .filter(|&&layer| layer < end)
+        .count();
+    let taps = aux_taps_bytes(held, step_tokens, hidden) as u64;
+    if !share.is_last {
+        return (0, taps);
+    }
+    // The planner refused a window or a round the ring cannot hold (`DrafterPlan::check_rounds`).
+    // What is left is a ring of more than `i32::MAX` token rows: it counts as more than any card.
+    let ring = drafter
+        .ring_kv_bytes(glm_state_slots(max_batch) as usize, 1 + mtp_steps)
+        .unwrap_or(u64::MAX);
+    (
+        drafter.arena_bytes,
+        taps.saturating_add(ring)
+            .saturating_add(drafter.engine_scratch_bytes(GLM_DRAFTER_ENGINE_BATCH, step_tokens)),
+    )
+}
+
 /// Budget of the GLM stage `share` on a card with `total` / `free` bytes. Activations and
 /// workspaces come from the generic estimate; weights (the pack's tensor sizes in `weights`),
 /// recurrent state and KV blocks are GLM's.
@@ -189,14 +222,14 @@ pub(crate) fn glm_stage_budget(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
     weights: &GlmWeightLayout,
-    spec_budget: (SpecAccelPolicy, usize),
+    spec_budget: SpecBudget<'_>,
     dcp_size: usize,
     prefill_chunk: usize,
     share: StageShare,
     total_vram_bytes: u64,
     free_vram_bytes: u64,
 ) -> VramBudget {
-    let mtp_steps = spec_budget.1;
+    let mtp_steps = spec_budget.mtp_steps;
     let max_batch = glm_max_batch(config.max_concurrency);
     // Only the usable bytes of the generic estimate are kept; it plans no prefix-state slots for
     // this family, so the ratio has no effect here.
@@ -219,7 +252,7 @@ pub(crate) fn glm_stage_budget(
         weights.stage_dense_mlp(share),
         share.is_first,
     );
-    let weights = weights.stage_vram_bytes(share, config.host_memory.embed_on_host);
+    let mut weights = weights.stage_vram_bytes(share, config.host_memory.embed_on_host);
 
     let mla_layers = kinds
         .iter()
@@ -255,7 +288,20 @@ pub(crate) fn glm_stage_budget(
     } else {
         0
     };
-    let workspace_bytes = (scratch.total() + head_bytes) as u64 + CUDA_RUNTIME_OVERHEAD_BYTES;
+    let step_tokens = glm_step_tokens(prefill_chunk, max_batch, mtp_steps);
+    let mut workspace_bytes = (scratch.total() + head_bytes) as u64 + CUDA_RUNTIME_OVERHEAD_BYTES;
+    if let Some(drafter) = spec_budget.drafter {
+        let (weight_bytes, runtime_bytes) = glm_drafter_bytes(
+            drafter,
+            share,
+            max_batch,
+            mtp_steps,
+            step_tokens,
+            model_cfg.hidden_size,
+        );
+        weights += weight_bytes;
+        workspace_bytes = workspace_bytes.saturating_add(runtime_bytes);
+    }
     let kv_available = generic
         .usable_vram_bytes
         .saturating_sub(weights)

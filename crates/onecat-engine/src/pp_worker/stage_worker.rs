@@ -14,7 +14,7 @@ use onecat_models::{
     visit_pipeline_stage,
 };
 use onecat_ops::{Comm, DeviceMutPtr, ONECAT_NCCL_ID_BYTES, Session, Stream, stream_sync};
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, locate_draft_dir};
+use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadTimings, SharedHostTensors, WeightArena};
 use tracing::{error, info};
 
@@ -26,7 +26,7 @@ use super::pd_xfer::PdStageXferPool;
 use super::stage_bufs::new_stage_async_state;
 use super::stage_cmd_bus::{StageCmdBus, StageRankCmd};
 use super::stage_step::execute_pp_rank_step;
-use super::stage_worker_init::stage_rank_init;
+use super::stage_worker_init::{stage_draft_dir, stage_rank_init};
 use super::wire::{PpWireFrame, StageReadyReport, StageStepReply};
 
 /// What the IB receiver needs of rank 0's receive side: the ring slots, the graph-ingress buffer and
@@ -195,11 +195,7 @@ impl LocalPpStagePool {
             config.pp_stage,
         )?;
         // All TP ranks must agree on the same sidecar before entering collectives.
-        let draft_dir = if config.mtp_steps > 0 && config.pp_stage + 1 == config.pp_size {
-            locate_draft_dir(&config.pack_dir)
-        } else {
-            None
-        };
+        let draft_dir = stage_draft_dir(config, model_cfg.family, plan.spec_drafter.as_ref());
         if let Some(dir) = &draft_dir {
             WeightArena::validate_pack(dir, world_size, 1, 0)?;
         }

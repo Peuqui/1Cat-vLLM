@@ -26,7 +26,7 @@ fn stage_workspace(max_context: usize, prefill_chunk: usize, max_concurrency: us
         &config,
         &cfg,
         &crate::glm_weights::GlmWeightLayout::new(&cfg).unwrap(),
-        (crate::accel::SpecAccelPolicy::None, 0),
+        crate::spec_drafter::SpecBudget::new(crate::accel::SpecAccelPolicy::None, 0),
         1,
         prefill_chunk,
         share,

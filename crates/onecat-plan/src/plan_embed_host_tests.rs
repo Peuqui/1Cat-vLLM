@@ -12,6 +12,7 @@ use crate::generic_budget::{compute_generic_vram_budget, stage_embed_head_bytes}
 use crate::model_config::ModelFamily;
 use crate::plan::{EMBED_TOKENS_TENSOR, SM70ExecutionPlan};
 use crate::pp_stages::StageShare;
+use crate::spec_drafter::SpecBudget;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -80,7 +81,7 @@ fn embedding_on_host_saves_the_embedding_bytes_of_vram_on_the_first_stage() {
         compute_generic_vram_budget(
             &pp4_config(embed_on_host),
             &model,
-            (SpecAccelPolicy::None, 0),
+            SpecBudget::new(SpecAccelPolicy::None, 0),
             1,
             1024,
             first_stage_share(),

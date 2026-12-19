@@ -7,6 +7,7 @@ use onecat_ops::{BackendInfo, DeviceInfo};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use crate::accel::resolve_glm_drafter;
 use crate::accel::{
     AccelerationProfile, AccelerationRegistry, SpecAccelPolicy, spec_dynamic_active,
 };
@@ -19,6 +20,7 @@ use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::pp_stages::{PpStagePlan, stage_cards};
 use crate::scheduler_config::SchedulerPolicyConfig;
+use crate::spec_drafter::{DrafterPlan, SpecBudget};
 use crate::state_pool_budget::{
     PrefixStateBudget, estimate_prefix_state_slot_bytes, probe_safe_host_ram_bytes,
     resolve_l2_state_pool_budget,
@@ -73,6 +75,10 @@ pub struct SM70ExecutionPlan {
     pub embed_on_host_note: Option<String>,
     pub spec_dynamic: bool,
     pub mtp_steps: usize,
+    /// The block drafter a pipeline run loads on its last stage (GLM DFlash2), with the geometry
+    /// the planner sized it by. `None` without one.
+    #[serde(default)]
+    pub spec_drafter: Option<DrafterPlan>,
     pub graph_buckets: Vec<usize>,
     pub kernels: KernelSelection,
     pub vram: VramBudget,
@@ -486,7 +492,19 @@ impl SM70ExecutionPlan {
         //    (`config.max_concurrency == 0` auto-sizes down from 64 only when tight VRAM would
         //    starve context or GDN prefix snapshots; explicit `--max-concurrency N` is honored).
         let first = selected_hw[0];
-        let spec_budget = (accel.spec.policy, mtp_steps);
+        // Asked for by the configuration, not by the profile: a sidecar it cannot read leaves the
+        // profile without drafts, which must not pass for a run without a drafter.
+        let drafter = if config.mtp_steps > 0 {
+            resolve_glm_drafter(config, model_cfg)?
+        } else {
+            None
+        }
+        .filter(|_| mtp_steps > 0);
+        if let Some(drafter) = &drafter {
+            drafter.check_rounds(mtp_steps)?;
+        }
+        let spec_budget =
+            SpecBudget::new(accel.spec.policy, mtp_steps).with_drafter(drafter.as_ref());
         let budget = resolve_budget_and_concurrency(
             &effective,
             model_cfg,
@@ -694,6 +712,7 @@ impl SM70ExecutionPlan {
             embed_on_host_note,
             spec_dynamic,
             mtp_steps,
+            spec_drafter: drafter.clone(),
             graph_buckets,
             kernels,
             vram,
