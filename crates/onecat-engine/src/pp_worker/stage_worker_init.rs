@@ -8,9 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use anyhow::Result;
-use onecat_models::DeepseekV41Rank;
-use onecat_models::PipelineStage;
-use onecat_models::deepseek_v41::PipelineStageConfig;
+use onecat_models::{PipelineStage, PipelineStageConfig, StageBuilder};
 use onecat_ops::{Comm, GraphCache, Session, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadOptions, LoadTimings, WeightArena};
@@ -68,21 +66,10 @@ pub(super) fn locate_dspark_dir(pack_dir: &std::path::Path) -> Option<PathBuf> {
     dirs.into_iter().find_map(|d| resolve_dspark_candidate(&d))
 }
 
-/// Builds one rank's stage runner and loads its weights; returns the runner and the load timings.
-pub(super) type RunnerBuilder<R> = fn(
-    &Session,
-    Option<&Comm>,
-    Option<Comm>,
-    &EngineConfig,
-    &ModelConfig,
-    &SM70ExecutionPlan,
-    usize,
-    usize,
-) -> Result<(R, LoadTimings)>;
-
-/// The only place that names the concrete DeepSeek-V4.1 runner type.
+/// Loads one rank's weights and builds its stage runner with `build`; returns the runner and the
+/// load timings.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn build_deepseek_runner(
+fn load_stage_runner<R: PipelineStage>(
     sess: &Session,
     tp_comm: Option<&Comm>,
     dcp_comm: Option<Comm>,
@@ -91,7 +78,8 @@ pub(super) fn build_deepseek_runner(
     plan: &SM70ExecutionPlan,
     rank: usize,
     world_size: usize,
-) -> Result<(DeepseekV41Rank, LoadTimings)> {
+    build: StageBuilder<R>,
+) -> Result<(R, LoadTimings)> {
     let load_opts = LoadOptions {
         loader_threads: config.loader_threads,
         ring_slots: 4,
@@ -111,12 +99,12 @@ pub(super) fn build_deepseek_runner(
     drop(_evictor);
     let timings = arena.timings.clone();
 
-    let pp_cfg = PipelineStageConfig {
+    let stage = PipelineStageConfig {
         dcp_comm,
         pp_stage: config.pp_stage,
         pp_size: config.pp_size,
     };
-    let runner = DeepseekV41Rank::new_with_pp(sess, arena, model_cfg, plan, rank, Some(pp_cfg))?;
+    let runner = build(sess, arena, model_cfg, plan, rank, stage)?;
     Ok((runner, timings))
 }
 
@@ -134,7 +122,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     plan: &SM70ExecutionPlan,
     tp_barrier: &Barrier,
     graph_abort: &AtomicBool,
-    build_runner: RunnerBuilder<R>,
+    build_runner: StageBuilder<R>,
 ) -> Result<(
     R,
     GraphCache,
@@ -144,8 +132,16 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
 )> {
     let prep_res = (|| -> Result<(R, LoadTimings, StageTransport, onecat_ops::OnecatStream)> {
         sess.bind_thread()?;
-        let (mut runner, timings) = build_runner(
-            sess, tp_comm, dcp_comm, config, model_cfg, plan, rank, world_size,
+        let (mut runner, timings) = load_stage_runner(
+            sess,
+            tp_comm,
+            dcp_comm,
+            config,
+            model_cfg,
+            plan,
+            rank,
+            world_size,
+            build_runner,
         )?;
         // The handover transfer stays outside the stage forward so the forward can run inside CUDA Graphs.
         let transport = StageTransport::new(
@@ -302,6 +298,9 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     let mut captured_verify_buckets = Vec::new();
     let mut captured_verify_shapes = Vec::new();
     if plan.enable_cudagraph && !is_pd_prefill && enable_dspark_cfg {
+        // Checked once before the lockstep barriers: every rank of the stage fails the same way
+        // here, none is left waiting on a barrier that another rank never reaches.
+        require_speculator(&mut runner)?;
         graph_abort.store(false, Ordering::Release);
         tp_barrier.wait();
         for &(vb, vk) in &verify_capture_shapes(config.spec_dynamic) {
