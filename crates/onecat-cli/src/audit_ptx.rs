@@ -6,7 +6,12 @@
 //   1. Zero local/stack memory spills (`stack + local <= max_lmem`, default 0B).
 //   2. Register count within SM70 occupancy ceiling (`regs <= max_regs`, default 128;
 //      allowlisted high-tile WMMA/GDN/paged-prefill/skinny-MoE kernels up to 255).
-//   3. Target ELF architecture strictly `sm_70` cubin (zero PTX-only JIT or foreign SM arch).
+//   3. Target ELF architectures limited to `ALLOWED_ELF_SMS` (`sm_70` and `sm_75`, the targets of
+//      the library build) and an `sm_70` cubin must be present; zero PTX-only JIT or other SM arch.
+//      The audit does not attribute a kernel to its architecture, so it does not check that every
+//      `sm_75` cubin has an `sm_70` counterpart or that only `<op>_sm75.cu` files feed the `sm_75`
+//      cubin (the generic Volta kernels are built for both); a per-kernel architecture column is
+//      follow-up work.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -15,6 +20,10 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+
+/// ELF cubin architectures an artifact may contain: the targets of the library build. `70` is
+/// mandatory (checked separately).
+const ALLOWED_ELF_SMS: [&str; 2] = ["70", "75"];
 
 /// Explicit allowlist only for verified high-tile WMMA/GDN/MoE kernels that intentionally use
 /// >128 registers while keeping zero local/stack spill (`lmem == 0`).
@@ -234,15 +243,19 @@ pub(crate) fn validate_strict_gates(
     }
     let foreign: Vec<&str> = elf_sms
         .iter()
-        .filter(|s| s.as_str() != "70")
+        .filter(|s| !ALLOWED_ELF_SMS.contains(&s.as_str()))
         .map(String::as_str)
         .collect();
     if !foreign.is_empty() {
         eprintln!(
-            "[sm70_ptx_audit] FAIL: non-sm_70 cubin architecture(s) present: {:?}",
+            "[sm70_ptx_audit] FAIL: cubin architecture(s) outside {:?} present: {:?}",
+            ALLOWED_ELF_SMS, foreign
+        );
+        bail!(
+            "cubin architecture(s) outside {:?} present: {:?}",
+            ALLOWED_ELF_SMS,
             foreign
         );
-        bail!("non-sm_70 cubin architecture(s) present: {:?}", foreign);
     }
     if rows.is_empty() {
         eprintln!("[sm70_ptx_audit] FAIL: zero CUDA kernels found in artifact!");
@@ -405,7 +418,7 @@ Resource usage:
     }
 
     #[test]
-    fn extracts_sm_arches_and_enforces_sm70_only_strict_gate() {
+    fn extracts_sm_arches_and_enforces_allowed_arch_strict_gate() {
         let elf_ok = "ELF file    1: lib1cat_sm70.1.sm_70.cubin\nELF file    2: lib1cat_sm70.2.sm_70.cubin\n";
         let sms = extract_sm_arches(elf_ok);
         assert_eq!(sms, vec!["70"]);
@@ -419,6 +432,9 @@ Resource usage:
 
         let missing_sm70 = vec!["80".to_string()];
         assert!(validate_strict_gates(&missing_sm70, &missing_sm70, &clean_rows).is_err());
+
+        let turing_sms = vec!["70".to_string(), "75".to_string()];
+        assert!(validate_strict_gates(&turing_sms, &turing_sms, &clean_rows).is_ok());
 
         let mixed_sms = vec!["70".to_string(), "80".to_string()];
         assert!(validate_strict_gates(&mixed_sms, &mixed_sms, &clean_rows).is_err());
