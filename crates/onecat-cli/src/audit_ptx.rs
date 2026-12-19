@@ -6,7 +6,10 @@
 //   1. Zero local/stack memory spills (`stack + local <= max_lmem`, default 0B).
 //   2. Register count within SM70 occupancy ceiling (`regs <= max_regs`, default 128;
 //      allowlisted high-tile WMMA/GDN/paged-prefill/skinny-MoE kernels up to 255).
-//   3. Target ELF architecture strictly `sm_70` cubin (zero PTX-only JIT or foreign SM arch).
+//   3. Target ELF architecture strictly the one the artifact is built for: `sm_70` cubins for
+//      `lib1cat_sm70.so`, `sm_75` cubins for `lib1cat_sm75.so` (zero PTX-only JIT or foreign SM
+//      arch). The architecture is taken from the `sm70`/`sm75` in the artifact's file name and is
+//      `sm_70` when it names neither.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -15,6 +18,23 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+
+/// Architectures a library is built for (one library per architecture). The artifact's file name
+/// selects one; an artifact naming none is audited as `sm_70`.
+const BUILD_SMS: [&str; 2] = ["70", "75"];
+
+/// The architecture the strict gate expects `artifact` to be built for.
+pub(crate) fn expected_sm(artifact: &Path) -> &'static str {
+    let name = artifact
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    BUILD_SMS
+        .iter()
+        .copied()
+        .find(|sm| name.contains(&format!("sm{sm}")))
+        .unwrap_or("70")
+}
 
 /// Explicit allowlist only for verified high-tile WMMA/GDN/MoE kernels that intentionally use
 /// >128 registers while keeping zero local/stack spill (`lmem == 0`).
@@ -223,26 +243,25 @@ pub(crate) fn build_json_report(artifact: &Path, sms: &[String], rows: &[KernelA
 }
 
 pub(crate) fn validate_strict_gates(
+    expected_sm: &str,
     sms: &[String],
     elf_sms: &[String],
     rows: &[KernelAuditRow],
 ) -> Result<()> {
-    let has_sm70 = sms.iter().any(|s| s == "70");
-    if !has_sm70 {
-        eprintln!("[sm70_ptx_audit] FAIL: sm_70 cubin missing from artifact!");
-        bail!("sm_70 cubin missing from artifact");
+    if !sms.iter().any(|s| s == expected_sm) {
+        eprintln!("[sm70_ptx_audit] FAIL: sm_{expected_sm} cubin missing from artifact!");
+        bail!("sm_{expected_sm} cubin missing from artifact");
     }
     let foreign: Vec<&str> = elf_sms
         .iter()
-        .filter(|s| s.as_str() != "70")
+        .filter(|s| s.as_str() != expected_sm)
         .map(String::as_str)
         .collect();
     if !foreign.is_empty() {
         eprintln!(
-            "[sm70_ptx_audit] FAIL: non-sm_70 cubin architecture(s) present: {:?}",
-            foreign
+            "[sm70_ptx_audit] FAIL: non-sm_{expected_sm} cubin architecture(s) present: {foreign:?}"
         );
-        bail!("non-sm_70 cubin architecture(s) present: {:?}", foreign);
+        bail!("non-sm_{expected_sm} cubin architecture(s) present: {foreign:?}");
     }
     if rows.is_empty() {
         eprintln!("[sm70_ptx_audit] FAIL: zero CUDA kernels found in artifact!");
@@ -328,7 +347,7 @@ pub(crate) fn run_audit_ptx(args: AuditPtxArgs) -> Result<()> {
     }
 
     if args.strict {
-        validate_strict_gates(&sms, &elf_sms, &rows)?;
+        validate_strict_gates(expected_sm(&args.artifact), &sms, &elf_sms, &rows)?;
     }
     Ok(())
 }
@@ -405,7 +424,7 @@ Resource usage:
     }
 
     #[test]
-    fn extracts_sm_arches_and_enforces_sm70_only_strict_gate() {
+    fn extracts_sm_arches_and_enforces_strict_gate_per_architecture() {
         let elf_ok = "ELF file    1: lib1cat_sm70.1.sm_70.cubin\nELF file    2: lib1cat_sm70.2.sm_70.cubin\n";
         let sms = extract_sm_arches(elf_ok);
         assert_eq!(sms, vec!["70"]);
@@ -415,14 +434,35 @@ Resource usage:
             128,
             0,
         );
-        assert!(validate_strict_gates(&sms, &sms, &clean_rows).is_ok());
+        assert!(validate_strict_gates("70", &sms, &sms, &clean_rows).is_ok());
 
         let missing_sm70 = vec!["80".to_string()];
-        assert!(validate_strict_gates(&missing_sm70, &missing_sm70, &clean_rows).is_err());
+        assert!(validate_strict_gates("70", &missing_sm70, &missing_sm70, &clean_rows).is_err());
 
         let mixed_sms = vec!["70".to_string(), "80".to_string()];
-        assert!(validate_strict_gates(&mixed_sms, &mixed_sms, &clean_rows).is_err());
-        assert!(validate_strict_gates(&sms, &sms, &[]).is_err());
+        assert!(validate_strict_gates("70", &mixed_sms, &mixed_sms, &clean_rows).is_err());
+        assert!(validate_strict_gates("70", &sms, &sms, &[]).is_err());
+
+        // Each library carries only its own architecture: sm_75 is rejected in the sm_70
+        // library and sm_70 in the sm_75 one.
+        let turing = vec!["75".to_string()];
+        assert!(validate_strict_gates("75", &turing, &turing, &clean_rows).is_ok());
+        assert!(validate_strict_gates("70", &turing, &turing, &clean_rows).is_err());
+        assert!(validate_strict_gates("75", &sms, &sms, &clean_rows).is_err());
+        let both = vec!["70".to_string(), "75".to_string()];
+        assert!(validate_strict_gates("70", &both, &both, &clean_rows).is_err());
+        assert!(validate_strict_gates("75", &both, &both, &clean_rows).is_err());
+    }
+
+    #[test]
+    fn expected_architecture_follows_the_artifact_name() {
+        assert_eq!(expected_sm(Path::new("/build/lib1cat_sm70.so")), "70");
+        assert_eq!(expected_sm(Path::new("/build/lib1cat_sm75.so")), "75");
+        assert_eq!(
+            expected_sm(Path::new("/build/skinny_moe_fp8_prefill_sm75.cu.o")),
+            "75"
+        );
+        assert_eq!(expected_sm(Path::new("/build/unnamed.o")), "70");
     }
 
     #[test]
