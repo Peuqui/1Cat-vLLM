@@ -1,0 +1,519 @@
+// SPDX-License-Identifier: Apache-2.0
+// Five real GLM-5.3-Flash stage runners, one per card, driven the way the PP engine drives them on
+// a speculative round: eager or graph verify on every stage, taps and streams handed on, the
+// drafter on the last stage, the commit of what the target accepted on every stage. The handover
+// between two stages is a bounce through the host (the production path is NCCL, tested in
+// `stage_transport_tests.rs`), so the handover time the rig reports is an upper bound.
+//
+// One thread drives all five cards; each call binds the thread to the card it uses. Needs the
+// variables `rig_paths` names; the tests that use the rig are `#[ignore]`d.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use anyhow::{Context, Result, ensure};
+use onecat_models::glm5::{Glm5Runner, Glm5RunnerConfig};
+use onecat_models::{ModelRunner, PipelineStage, StepInput};
+use onecat_ops::mem as ops_mem;
+use onecat_ops::{DeviceBuffer, GraphCache, Session, device_free_vram};
+use onecat_plan::{LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig, test_env};
+use onecat_weights::gguf_dequant::f16_to_f32;
+use onecat_weights::{LoadOptions, WeightArena};
+
+/// The state slot of the one sequence the rig serves.
+pub(super) const SLOT: i32 = 0;
+/// Drafts per round: the drafter's block.
+pub(super) const DRAFTS: usize = 6;
+/// Verify lengths with a graph: the anchor and one to six drafts, but at least two tokens.
+pub(super) const GRAPH_LENGTHS: std::ops::RangeInclusive<usize> = 2..=DRAFTS + 1;
+const STAGES: usize = 5;
+const TAP_LAYERS: [usize; 5] = [5, 14, 24, 33, 42];
+const MAX_STEP_TOKENS: usize = 64;
+const BLOCK_SIZE: usize = 16;
+const BLOCKS: usize = 32;
+const MIB: f64 = 1024.0 * 1024.0;
+
+pub(super) struct RigPaths {
+    pub devices: Vec<i32>,
+    pub packs: PathBuf,
+    pub checkpoint: PathBuf,
+    pub drafter: PathBuf,
+}
+
+pub(super) fn rig_paths() -> Result<RigPaths> {
+    let devices: Vec<i32> = test_env::require("PP_TAPS_TEST_DEVICES")?
+        .split(',')
+        .map(|d| {
+            d.parse()
+                .context("PP_TAPS_TEST_DEVICES is a list of device ids")
+        })
+        .collect::<Result<_>>()?;
+    ensure!(devices.len() == STAGES, "one card per stage, five stages");
+    Ok(RigPaths {
+        devices,
+        packs: test_env::require_path("GLM_PACKS_DIR")?,
+        checkpoint: test_env::require_path("GLM_CHECKPOINT_DIR")?,
+        drafter: test_env::require_path("GLM_DFLASH2_EMBED_PACK_DIR")?,
+    })
+}
+
+struct Stage {
+    sess: Session,
+    runner: Glm5Runner,
+    graphs: GraphCache,
+    /// The verify lengths captured as graphs.
+    captured: Vec<usize>,
+}
+
+/// Wall time (ms) of the parts of one speculative round, every stage run in turn.
+#[derive(Debug, Default, Clone)]
+pub(super) struct RoundTimes {
+    pub verify_ms: [f64; STAGES],
+    pub handover_ms: f64,
+    /// Context commit, host read of the verify tokens and the draft round, up to the drafts on the host.
+    pub draft_ms: f64,
+    pub commit_ms: f64,
+}
+
+pub(super) struct Rig {
+    stages: Vec<Stage>,
+    /// `[8]` greedy tokens of the last stage.
+    tokens: DeviceBuffer,
+    pub vocab: usize,
+    /// Read the logits of every output row back to measure how close the best two tokens are.
+    pub margins: bool,
+}
+
+/// What a step gives back: the greedy token of every row of the last stage, and the drafts.
+pub(super) struct StepResult {
+    pub tokens: Vec<i32>,
+    /// Per row, the two best tokens; only when `Rig::margins` is set.
+    pub margins: Vec<Top2>,
+    pub drafts: Option<Vec<i32>>,
+    pub times: RoundTimes,
+}
+
+fn ms(since: Instant) -> f64 {
+    since.elapsed().as_secs_f64() * 1000.0
+}
+
+/// One sequence of `tokens` starting at position `start`.
+pub(super) fn step_input(tokens: &[i32], start: usize, reset: bool) -> StepInput {
+    let len = tokens.len();
+    StepInput {
+        token_ids: tokens.to_vec(),
+        positions: (start as i32..(start + len) as i32).collect(),
+        slot_mapping: Vec::new(),
+        block_table: (0..BLOCKS as i32).collect(),
+        max_blocks_per_seq: BLOCKS as i32,
+        seq_lens: vec![(start + len) as i32],
+        query_start_loc: vec![0, len as i32],
+        state_slots: vec![SLOT],
+        reset_state_slots: if reset { vec![SLOT] } else { Vec::new() },
+        logit_token_indices: Vec::new(),
+        num_seqs: 1,
+        num_tokens: len as i32,
+        max_q_len: len as i32,
+        max_kv_len: (start + len) as i32,
+        is_pure_decode: len == 1,
+        mtp_shifted_tokens: Vec::new(),
+        mtp_seq_slots: Vec::new(),
+        mtp_produces_output: Vec::new(),
+        engram_prefix_seeds: Vec::new(),
+        vision_inputs: Vec::new(),
+        mrope_positions: None,
+        rope_pos_deltas: Vec::new(),
+        lora_adapter_ids: Vec::new(),
+    }
+}
+
+/// Number of tokens a verify keeps (the anchor's successor and every draft the target agreed with):
+/// the engine's rule.
+pub(super) fn accepted_count(input: &[i32], output: &[i32]) -> usize {
+    let mut accepted = 1;
+    while accepted < input.len() && output[accepted - 1] == input[accepted] {
+        accepted += 1;
+    }
+    accepted
+}
+
+/// The two best tokens of an output row and their logits.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Top2 {
+    pub best: i32,
+    pub second: i32,
+    pub gap: f32,
+}
+
+/// The two best tokens of each of the last stage's `rows` output rows.
+fn logit_margins(
+    runner: &Glm5Runner,
+    stream: onecat_ops::OnecatStream,
+    rows: usize,
+    vocab: usize,
+) -> Result<Vec<Top2>> {
+    let mut bits = vec![0u16; rows * vocab];
+    ops_mem::memcpy_d2h_slice_async(
+        &mut bits,
+        onecat_ops::DevicePtr::from_raw(runner.logits_ptr()),
+        stream,
+    )?;
+    ops_mem::stream_sync(stream)?;
+    Ok(bits
+        .chunks(vocab)
+        .map(|row| {
+            let (mut best, mut second) = ((0, f32::MIN), (0, f32::MIN));
+            for (id, &value) in row.iter().enumerate() {
+                let value = f16_to_f32(value);
+                if value > best.1 {
+                    (best, second) = ((id as i32, value), best);
+                } else if value > second.1 {
+                    second = (id as i32, value);
+                }
+            }
+            Top2 {
+                best: best.0,
+                second: second.0,
+                gap: best.1 - second.1,
+            }
+        })
+        .collect())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Plain,
+    Prefill,
+    Verify,
+}
+
+impl Rig {
+    pub(super) fn load(paths: &RigPaths, spec_tokens: usize, with_drafter: bool) -> Result<Self> {
+        let cfg = ModelConfig::from_model_dir(&paths.checkpoint)?;
+        let config = Glm5RunnerConfig {
+            max_step_tokens: MAX_STEP_TOKENS,
+            max_batch: 1,
+            prefix_slots: 0,
+            max_context: BLOCKS * BLOCK_SIZE,
+            block_size: BLOCK_SIZE,
+            kv_blocks: BLOCKS + 1,
+            spec_tokens,
+            tap_layers: if spec_tokens > 0 {
+                TAP_LAYERS.to_vec()
+            } else {
+                Vec::new()
+            },
+            lm_head_policy: LmHeadAccelPolicy::Fp8LmHead,
+            top1_policy: LmHeadTop1Policy::DeviceArgmax,
+        };
+        let options = LoadOptions {
+            strict_plan: false,
+            ..LoadOptions::default()
+        };
+        let mut stages = Vec::new();
+        for (index, &device) in paths.devices.iter().enumerate() {
+            let sess = Session::new(device)?;
+            sess.bind_thread()?;
+            let started = Instant::now();
+            let dir = paths.packs.join(format!("stage{index}"));
+            let arena = WeightArena::load_rank(&sess, None, &dir, 0, 1, &options)?;
+            let mut runner = Glm5Runner::new(&sess, arena, &cfg, &config)?;
+            if with_drafter && runner.is_last_stage() {
+                let spec = runner
+                    .speculator()
+                    .context("no speculator on the last stage")?;
+                ensure!(
+                    spec.load_draft(&sess, None, &paths.drafter, 1)?,
+                    "the last stage did not load the drafter"
+                );
+            }
+            eprintln!(
+                "stage {index} on card {device}: loaded in {:.1} s, {:.0} MiB free",
+                started.elapsed().as_secs_f64(),
+                device_free_vram(device)? as f64 / MIB
+            );
+            let graphs = GraphCache::new(&sess)?;
+            stages.push(Stage {
+                sess,
+                runner,
+                graphs,
+                captured: Vec::new(),
+            });
+        }
+        let last = &stages[STAGES - 1];
+        last.sess.bind_thread()?;
+        let tokens = last.sess.alloc_zeroed(8 * 4, last.sess.compute_stream())?;
+        Ok(Self {
+            stages,
+            tokens,
+            vocab: cfg.vocab_size,
+            margins: false,
+        })
+    }
+
+    /// Every stage speculates (has a speculator) or none does.
+    pub(super) fn speculates(&mut self) -> bool {
+        self.stages
+            .iter_mut()
+            .all(|stage| stage.runner.speculator().is_some())
+    }
+
+    /// Captures the verify graphs of lengths `GRAPH_LENGTHS` on every stage as the engine does at
+    /// start-up and returns the device memory each stage took, in MiB.
+    pub(super) fn capture_verify_graphs(&mut self) -> Result<Vec<f64>> {
+        let mut taken = Vec::new();
+        for stage in &mut self.stages {
+            stage.sess.bind_thread()?;
+            let stream = stage.sess.compute_stream();
+            let before = device_free_vram(stage.sess.device_id())?;
+            for vk in GRAPH_LENGTHS {
+                let spec = stage
+                    .runner
+                    .speculator()
+                    .context("no speculator to capture a verify graph")?;
+                let dims = spec.prepare_verify_capture(&stage.sess, 1, vk, stream)?;
+                stage
+                    .runner
+                    .forward_prepared(&stage.sess, None, dims, None, stream)?;
+                ops_mem::stream_sync(stream)?;
+                stage.graphs.begin_capture(stream)?;
+                stage
+                    .runner
+                    .forward_prepared(&stage.sess, None, dims, None, stream)?;
+                stage.graphs.end_capture(vk as u64, stream)?;
+                stage
+                    .runner
+                    .speculator()
+                    .context("no speculator to end a capture")?
+                    .end_verify_capture();
+                stage.captured.push(vk);
+            }
+            let after = device_free_vram(stage.sess.device_id())?;
+            taken.push(before.saturating_sub(after) as f64 / MIB);
+        }
+        Ok(taken)
+    }
+
+    /// Copies the message of stage `from` to stage `from + 1`: the streams and every tap lane.
+    fn hand_over(&mut self, from: usize, tokens: usize) -> Result<()> {
+        let (head, tail) = self.stages.split_at_mut(from + 1);
+        let (sender, receiver) = (&mut head[from], &mut tail[0]);
+        sender.sess.bind_thread()?;
+        let send_stream = sender.sess.compute_stream();
+        let (egress, _) = sender.runner.handover_egress();
+        let mut main = vec![0u8; sender.runner.handover_send_nbytes(tokens as i32)];
+        ops_mem::memcpy_d2h_slice_async(&mut main, egress, send_stream)?;
+        let mut lanes = Vec::new();
+        for lane in sender.runner.handover_aux_egress() {
+            let mut bytes = vec![0u8; tokens * lane.bytes_per_token];
+            ops_mem::memcpy_d2h_slice_async(&mut bytes, lane.buffer, send_stream)?;
+            lanes.push(bytes);
+        }
+        ops_mem::stream_sync(send_stream)?;
+        receiver.sess.bind_thread()?;
+        let receive_stream = receiver.sess.compute_stream();
+        let (ingress, _) = receiver.runner.handover_ingress();
+        ops_mem::memcpy_h2d_slice_async(ingress, &main, receive_stream)?;
+        let lane_targets = receiver.runner.handover_aux_ingress();
+        ensure!(
+            lane_targets.len() == lanes.len(),
+            "stage {from} sends {} tap lanes, stage {} takes {}",
+            lanes.len(),
+            from + 1,
+            lane_targets.len()
+        );
+        for (target, bytes) in lane_targets.iter().zip(&lanes) {
+            ops_mem::memcpy_h2d_slice_async(target.buffer, bytes, receive_stream)?;
+        }
+        ops_mem::stream_sync(receive_stream)
+    }
+
+    /// Runs one step through the five stages. `drafted` asks the last stage for drafts after it.
+    fn run(&mut self, input: &StepInput, role: Role, drafted: bool) -> Result<StepResult> {
+        let tokens = input.num_tokens as usize;
+        let mut times = RoundTimes::default();
+        let mut prefill_aux = None;
+        let mut staged = 0;
+        let mut ticket = None;
+        let mut out = Vec::new();
+        let mut margins = Vec::new();
+        for index in 0..STAGES {
+            let last = index == STAGES - 1;
+            let stage = &mut self.stages[index];
+            stage.sess.bind_thread()?;
+            let (sess, stream) = (&stage.sess, stage.sess.compute_stream());
+            let graph = role == Role::Verify && stage.captured.contains(&tokens);
+            let started = Instant::now();
+            if last && drafted && role == Role::Prefill {
+                let spec = stage.runner.speculator().context("no speculator")?;
+                prefill_aux = Some(spec.draft_prepare_prefill_aux(input, stream)?);
+            }
+            if let Some(spec) = stage.runner.speculator() {
+                spec.set_verify_save_rollback_state(role == Role::Verify && !graph);
+            }
+            if graph {
+                stage
+                    .runner
+                    .speculator()
+                    .context("no speculator")?
+                    .prepare_verify_replay(sess, input, 1, tokens, stream)?;
+            } else {
+                stage.runner.prepare_step(sess, input, stream)?;
+            }
+            if last && drafted && role == Role::Verify {
+                staged = stage
+                    .runner
+                    .speculator()
+                    .context("no speculator")?
+                    .draft_stage_verify_ctx_meta(input, tokens, stream)?;
+            }
+            if graph {
+                stage.graphs.launch(tokens as u64, stream)?;
+            } else {
+                let rows = (role == Role::Prefill).then_some(input.logit_token_indices.as_slice());
+                stage
+                    .runner
+                    .forward_prepared(sess, None, input.forward_dims(), rows, stream)?;
+            }
+            ops_mem::stream_sync(stream)?;
+            times.verify_ms[index] = ms(started);
+            if !last {
+                let started = Instant::now();
+                self.hand_over(index, tokens)?;
+                times.handover_ms += ms(started);
+                continue;
+            }
+            let rows = if role == Role::Verify { tokens } else { 1 };
+            stage.runner.greedy_argmax_prepared(
+                None,
+                rows as i32,
+                self.tokens.as_mut_ptr().cast(),
+                stream,
+            )?;
+            let started = Instant::now();
+            if drafted {
+                let spec = stage.runner.speculator().context("no speculator")?;
+                match role {
+                    Role::Verify => {
+                        spec.draft_record_verify_done(stream)?;
+                        spec.draft_launch_staged_ctx_commit(sess, staged, stream)?;
+                        ticket = spec.draft_enqueue_greedy(
+                            sess,
+                            None,
+                            Some(&self.tokens),
+                            1,
+                            tokens,
+                            DRAFTS,
+                            stream,
+                        )?;
+                    }
+                    Role::Prefill => {
+                        let (slots, positions) = prefill_aux.take().context("no prefill aux")?;
+                        spec.draft_commit_context(sess, &slots, &positions, stream)?;
+                    }
+                    Role::Plain => {}
+                }
+            }
+            let mut read = vec![0i32; rows];
+            self.tokens.copy_to_host_slice(&mut read, stream)?;
+            ops_mem::stream_sync(stream)?;
+            out = read;
+            times.draft_ms = ms(started);
+            if self.margins {
+                margins = logit_margins(&stage.runner, stream, rows, self.vocab)?;
+            }
+        }
+        let drafts = match ticket {
+            Some(ticket) => {
+                let started = Instant::now();
+                let (vtoks, drafts) = ticket.finish_with_vtoks()?;
+                times.draft_ms += ms(started);
+                ensure!(
+                    vtoks == out,
+                    "the ticket's verify tokens {vtoks:?} differ from the stage's {out:?}"
+                );
+                Some(drafts)
+            }
+            None => None,
+        };
+        Ok(StepResult {
+            tokens: out,
+            margins,
+            drafts,
+            times,
+        })
+    }
+
+    /// Prefills `prompt` (one chunk) and returns the first token, and the first drafts when asked.
+    pub(super) fn prefill(
+        &mut self,
+        prompt: &[i32],
+        drafted: bool,
+    ) -> Result<(i32, Option<Vec<i32>>)> {
+        let input = StepInput {
+            logit_token_indices: vec![prompt.len() as i32 - 1],
+            ..step_input(prompt, 0, true)
+        };
+        let result = self.run(&input, Role::Prefill, drafted)?;
+        let first = result.tokens[0];
+        if !drafted {
+            return Ok((first, None));
+        }
+        let stage = &mut self.stages[STAGES - 1];
+        stage.sess.bind_thread()?;
+        let stream = stage.sess.compute_stream();
+        let drafts = stage
+            .runner
+            .speculator()
+            .context("no speculator")?
+            .draft_block(
+                &stage.sess,
+                None,
+                &[first],
+                &[prompt.len() as i32],
+                &[SLOT],
+                stream,
+            )?;
+        Ok((first, Some(drafts)))
+    }
+
+    /// The token after `token` at position `position`, from a plain decode step, and its two best
+    /// tokens (only when `margins` is set).
+    pub(super) fn plain_step(
+        &mut self,
+        token: i32,
+        position: usize,
+    ) -> Result<(i32, Option<Top2>)> {
+        let input = step_input(&[token], position, false);
+        let result = self.run(&input, Role::Plain, false)?;
+        Ok((result.tokens[0], result.margins.first().copied()))
+    }
+
+    /// Verifies `tokens` (the anchor and its drafts) from `position` and commits on every stage what
+    /// the target accepted, or only the first `keep` tokens when given. Returns the result and the
+    /// number of tokens kept.
+    pub(super) fn verify_round(
+        &mut self,
+        tokens: &[i32],
+        position: usize,
+        drafted: bool,
+        keep: Option<usize>,
+    ) -> Result<(StepResult, usize)> {
+        let input = step_input(tokens, position, false);
+        let mut result = self.run(&input, Role::Verify, drafted)?;
+        let kept = keep.unwrap_or_else(|| accepted_count(tokens, &result.tokens));
+        let started = Instant::now();
+        for stage in &mut self.stages {
+            stage.sess.bind_thread()?;
+            let stream = stage.sess.compute_stream();
+            stage
+                .runner
+                .speculator()
+                .context("no speculator")?
+                .verify_commit_accept(&[SLOT], &[kept as i32 - 1], tokens.len() as i32, stream)?;
+            ops_mem::stream_sync(stream)?;
+        }
+        result.times.commit_ms = ms(started);
+        Ok((result, kept))
+    }
+}

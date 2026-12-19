@@ -9,6 +9,10 @@ mod adaptive_verify;
 mod block_table_sync;
 mod coordinator;
 #[cfg(test)]
+mod glm_spec_rig;
+#[cfg(test)]
+mod glm_spec_tests;
+#[cfg(test)]
 mod handover_invariant_tests;
 mod ib_ring;
 mod pipeline;
