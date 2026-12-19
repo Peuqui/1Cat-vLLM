@@ -203,13 +203,14 @@ fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
     // so the stages hold 25 775.80, 27 648.34, 27 644.78, 43 446.88 and 44 070.79 MiB of weights
     // (26 410.30, 28 388.59, 28 385.03, 44 610.13 and 45 234.04 MiB before: 634.5, 740.25, 740.25,
     // 1 163.25 and 1 163.25 MiB less). The layer split stays. At the default chunk of 4096 tokens the
-    // bottleneck stage 4 (27 744 B per block) reserves 2 232.51 MiB for scratch and state and keeps
-    // 46 951.88 - 44 070.79 - 2 232.51 = 648.6 MiB for KV: 24 512 blocks. With the FP8 scales it
-    // had 522 MiB too little at 4096 and 3 703 blocks at the 2048 the planner halved to (15 280
-    // blocks at an explicit 1024, 21 069 at 512); the FP16 cache held 5 052 and 8 127 blocks.
-    // Started at 512 the same plan holds 65 033 blocks.
+    // bottleneck stage 4 (27 744 B per block) reserves about 1 647 MiB for scratch and state (2 232.51
+    // MiB before the scratch buffers shared memory by the steps of their kernels and the GEMM
+    // workspaces moved into their phases, `glm_scratch_steps.rs`) and keeps
+    // 46 951.88 - 44 070.79 - 1 647 = 1 233.7 MiB for KV: 46 628 blocks (24 512 before). With
+    // the FP8 scales it had 522 MiB too little at 4096; the FP16 cache held 5 052 and 8 127 blocks
+    // at chunks 1024 and 512. Started at 512 the same plan holds 68 973 blocks.
     assert_eq!(plan.prefill_chunk, 4096);
-    assert_eq!(pp.num_kv_blocks(), 24_512);
+    assert_eq!(pp.num_kv_blocks(), 46_628);
     let at_512 = SM70ExecutionPlan::resolve(
         &EngineConfig {
             prefill_chunk: 512,
@@ -220,7 +221,7 @@ fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
     )
     .unwrap();
     assert_eq!(at_512.prefill_chunk, 512);
-    assert_eq!(at_512.pp_stages.as_ref().unwrap().num_kv_blocks(), 65_033);
+    assert_eq!(at_512.pp_stages.as_ref().unwrap().num_kv_blocks(), 68_973);
     assert_eq!(plan.vram.num_kv_blocks, pp.num_kv_blocks());
     assert_eq!(pp.stages[4].num_kv_blocks, Some(pp.num_kv_blocks()));
     // The stage cards follow the device list order.
@@ -230,7 +231,7 @@ fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
     assert!(
         pp.stages
             .iter()
-            .all(|s| s.num_kv_blocks.is_some_and(|b| b >= 24_512))
+            .all(|s| s.num_kv_blocks.is_some_and(|b| b >= 46_628))
     );
     assert!(plan.to_string().contains("s4=GPU2 layers 34..45"));
     assert!(plan.to_string().contains("<- bottleneck"));

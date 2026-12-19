@@ -86,15 +86,14 @@ fn scratch_of_a_stage_with_dense_layers_matches_the_planner() -> Result<()> {
         planned_bytes(&cfg, &layers)
     );
 
-    // The dense MLP scratch shares memory with the KDA, MLA and MoE phases: it costs nothing
-    // while one of them is larger, as the KDA and MoE scratch is here.
+    // Without the dense layer the stage allocates what the planner gives it for that, too.
     let without_dense = GlmStageLayers {
         has_dense: false,
         ..layers
     };
     assert_eq!(
-        allocated_bytes(&cfg, &layers)?,
-        allocated_bytes(&cfg, &without_dense)?
+        allocated_bytes(&cfg, &without_dense)?,
+        planned_bytes(&cfg, &without_dense)
     );
     Ok(())
 }

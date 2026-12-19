@@ -114,6 +114,11 @@ fn owned_block_lists_live_in_the_mla_phase() {
 /// 43 965.2 blocks: 15 280 + 43 965 = 59 245 at chunk 1024 and 65 033 at chunk 512 (21 069 + 43 965
 /// is one more: the counts are floors of different remainders). Stage 0 (18 496 B per block) gains
 /// 634.5 MiB / 18 496 B = 35 971 blocks.
+///
+/// The stage scratch since then shares memory by the steps of the kernels that use it and keeps
+/// its GEMM workspaces in their phases (`glm_scratch_steps.rs`): at chunk 1024 the bottleneck stage
+/// gives 64 398 blocks (59 245 before) and 68 973 at chunk 512 (65 033), stage 0 260 181
+/// (251 997).
 #[test]
 fn glm_pp5_holds_about_twice_the_blocks_of_the_fp16_cache() {
     let cards = [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)];
@@ -137,14 +142,14 @@ fn glm_pp5_holds_about_twice_the_blocks_of_the_fp16_cache() {
     let block_bytes: Vec<u64> = pp.stages.iter().map(|s| s.kv_block_bytes).collect();
     assert_eq!(block_bytes, vec![18_496, 18_496, 9_248, 27_744, 27_744]);
     assert_eq!(plan.prefill_chunk, 1024);
-    assert_eq!(pp.num_kv_blocks(), 59_245);
+    assert_eq!(pp.num_kv_blocks(), 64_398);
     assert_eq!(plan.vram.num_kv_blocks, pp.num_kv_blocks());
     assert_eq!(
         resolve(512).pp_stages.as_ref().unwrap().num_kv_blocks(),
-        65_033
+        68_973
     );
     // The first stage has the room: 18 496 B blocks in the bytes 34 816 B blocks had.
-    assert_eq!(pp.stages[0].num_kv_blocks, Some(216_026 + 35_971));
+    assert_eq!(pp.stages[0].num_kv_blocks, Some(260_181));
 }
 
 /// A latent or pooled-key width the 64-value scale groups do not tile is refused, not sized with

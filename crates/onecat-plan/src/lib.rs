@@ -13,6 +13,9 @@ mod glm_budget;
 #[cfg(test)]
 mod glm_int8_budget_tests;
 mod glm_scratch;
+mod glm_scratch_steps;
+#[cfg(test)]
+mod glm_scratch_steps_tests;
 #[cfg(test)]
 mod glm_step_budget_tests;
 mod glm_weights;
@@ -59,15 +62,16 @@ pub use glm_budget::{
 };
 pub use glm_scratch::{
     GLM_ATTN_WORKSPACE_BYTES, GLM_HC_MIX_COLS, GLM_HC_SCALES, GLM_HC_STREAMS,
-    GLM_INDEXER_SCORE_BYTES, GLM_KDA_GATE_RANK, GLM_PHASE_DENSE, GLM_PHASE_KDA, GLM_PHASE_MLA,
-    GLM_PHASE_MOE, GLM_WORKSPACE_BYTES, GlmHeadScratchBytes, GlmScratchDims, GlmStageLayers,
-    GlmStageScratchBytes, GlmStageScratchLayout, GlmStageScratchSlots, HcScratchBytes,
-    HcScratchSlots, IndexerDims, IndexerOwned, IndexerScratchBytes, IndexerScratchSlots,
-    KdaScratchBytes, KdaScratchSlots, MlaDims, MlaScratchBytes, MlaScratchSlots, MlpScratchBytes,
-    MlpScratchSlots, MoeScratchBytes, MoeScratchSlots, aux_taps_bytes, glm_head_scratch_bytes,
-    glm_stage_scratch_bytes, hc_scratch_bytes, indexer_row_width, indexer_scores_bytes,
-    indexer_scratch_bytes, indexer_topk_pools, kda_bfg_width, kda_scratch_bytes, mla_scratch_bytes,
-    mlp_scratch_bytes, moe_scratch_bytes,
+    GLM_INDEXER_SCORE_BYTES, GLM_KDA_GATE_RANK, GLM_PHASE_DENSE, GLM_PHASE_EMBED, GLM_PHASE_HEAD,
+    GLM_PHASE_KDA, GLM_PHASE_MLA, GLM_PHASE_MOE, GLM_WORKSPACE_BYTES, GlmHeadScratchBytes,
+    GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, GlmStageScratchLayout,
+    GlmStageScratchSlots, HcScratchBytes, HcScratchSlots, IndexerDims, IndexerOwned,
+    IndexerScratchBytes, IndexerScratchSlots, KdaScratchBytes, KdaScratchSlots, MlaDims,
+    MlaScratchBytes, MlaScratchSlots, MlpScratchBytes, MlpScratchSlots, MoeScratchBytes,
+    MoeScratchSlots, PlaceFn, aux_taps_bytes, glm_head_scratch_bytes, glm_stage_scratch_bytes,
+    hc_scratch_bytes, indexer_row_width, indexer_scores_bytes, indexer_scratch_bytes,
+    indexer_topk_pools, kda_bfg_width, kda_scratch_bytes, mla_scratch_bytes, mlp_scratch_bytes,
+    moe_scratch_bytes,
 };
 pub use glm_weights::{
     GlmPackedTensor, ONECW_TENSOR_ALIGN, glm_arena_bytes, glm_embedding_tensor,
@@ -88,7 +92,7 @@ pub use pp_stages::{PpStage, PpStagePlan};
 pub use quantized_layers::{FP8_BLOCK, LinearFormat, MXFP8_BLOCK_K, QuantizedLayers};
 pub use scratch_layout::{
     PersistentScratch, PhasedScratch, SCRATCH_ALIGN, ScratchLayout, ScratchLife, ScratchPhase,
-    ScratchPlacement, ScratchSlot, scratch_aligned,
+    ScratchPlacement, ScratchSlot, ScratchSteps, scratch_aligned,
 };
 pub use short_prompt_chunking::ShortPromptChunking;
 pub use spec_policy::{ThroughputRule, VerifyLengthConfig, VerifyLengthParams, VerifyLengthRule};

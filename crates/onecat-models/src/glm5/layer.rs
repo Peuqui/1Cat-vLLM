@@ -125,7 +125,13 @@ enum Glm5Mlp {
 /// overlapping phases to be persistent (`onecat-plan/src/scratch_layout.rs`).
 pub struct Glm5LayerScratch {
     hc: Glm5HcScratch,
-    workspace: Glm5Workspace,
+    /// The GEMM / expert workspace of each block kind, in the memory of its phase: the blocks of a
+    /// layer run one after another, and the memory between a block's launches belongs to its
+    /// other buffers (`onecat-plan/src/glm_scratch_steps.rs`).
+    kda_workspace: Glm5Workspace,
+    mla_workspace: Glm5Workspace,
+    dense_workspace: Glm5Workspace,
+    moe_workspace: Glm5Workspace,
     pub(super) block_in: DeviceView,
     block_out: DeviceView,
     kda: Glm5KdaScratch,
@@ -139,10 +145,6 @@ impl Glm5LayerScratch {
         &self.hc
     }
 
-    pub(super) fn workspace(&self) -> &Glm5Workspace {
-        &self.workspace
-    }
-
     /// Cuts the buffers at `slots`; a layer kind the stage does not hold gets none.
     pub(super) fn from_slots(
         arena: &ScratchArena,
@@ -152,7 +154,10 @@ impl Glm5LayerScratch {
         let max_tokens = plan.max_tokens;
         Ok(Self {
             hc: Glm5HcScratch::from_slots(arena, max_tokens, &slots.hc)?,
-            workspace: Glm5Workspace::from_view(arena.view(slots.workspace)?),
+            kda_workspace: Glm5Workspace::from_view(arena.view(slots.kda.workspace)?),
+            mla_workspace: Glm5Workspace::from_view(arena.view(slots.mla.workspace)?),
+            dense_workspace: Glm5Workspace::from_view(arena.view(slots.dense_workspace)?),
+            moe_workspace: Glm5Workspace::from_view(arena.view(slots.moe.workspace)?),
             block_in: arena.view(slots.block_in)?,
             block_out: arena.view(slots.block_out)?,
             kda: Glm5KdaScratch::from_slots(arena, max_tokens, &slots.kda)?,
@@ -334,7 +339,10 @@ impl Glm5Layer {
         let num_tokens = batch.num_tokens;
         let exec = Glm5Exec {
             sess,
-            workspace: &scratch.workspace,
+            workspace: match self.attention {
+                Glm5Attention::Kda(_) => &scratch.kda_workspace,
+                Glm5Attention::Mla(_) => &scratch.mla_workspace,
+            },
             stream,
         };
         let block_out = scratch.block_out.mut_ptr();
@@ -374,7 +382,10 @@ impl Glm5Layer {
     ) -> Result<()> {
         let exec = Glm5Exec {
             sess,
-            workspace: &scratch.workspace,
+            workspace: match self.mlp {
+                Glm5Mlp::Dense(_) => &scratch.dense_workspace,
+                Glm5Mlp::Moe(_) => &scratch.moe_workspace,
+            },
             stream,
         };
         let block_out = scratch.block_out.mut_ptr();

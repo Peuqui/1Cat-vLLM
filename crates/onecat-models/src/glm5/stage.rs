@@ -9,12 +9,14 @@ use std::ops::Range;
 
 use anyhow::{Result, anyhow, bail};
 use onecat_ops::{DevicePtr, DeviceView, OnecatStream, Session, tensor as ops_tensor};
-use onecat_plan::{GlmStageLayers, IndexerOwned, LayerKind, ModelConfig, glm_indexer_owned};
+use onecat_plan::{
+    GlmStageLayers, GlmStageScratchLayout, IndexerOwned, LayerKind, ModelConfig, glm_indexer_owned,
+};
 use onecat_weights::WeightArena;
 
 use super::{
     Glm5Batch, Glm5KdaBatch, Glm5KdaReplay, Glm5KdaState, Glm5Layer, Glm5LayerScratch,
-    Glm5LayerSpec, Glm5LayerState, Glm5MlaCache, Glm5ScratchPlan,
+    Glm5LayerSpec, Glm5LayerState, Glm5MlaCache, Glm5ScratchPlan, Glm5Workspace,
 };
 use crate::blocks::scratch_arena::ScratchArena;
 use crate::blocks::{AuxTaps, GdnPoolConfig, HybridGdnPool, Nvfp4ExpertsPrepack};
@@ -53,6 +55,8 @@ pub struct Glm5Stage {
     kinds: Vec<LayerKind>,
     layer: Vec<Glm5Layer>,
     embedding: Option<DevicePtr>,
+    /// Holds the last layer of the model: the LM head follows it.
+    is_last: bool,
     vocab_size: i32,
 }
 
@@ -92,6 +96,7 @@ impl Glm5Stage {
         prepack.finish(stream)?;
         Ok(Self {
             kinds: cfg.layer_types[layers.clone()].to_vec(),
+            is_last: layers.end == cfg.num_hidden_layers,
             layers,
             spec: *spec,
             layer,
@@ -116,6 +121,7 @@ impl Glm5Stage {
             has_mla: self.kinds.contains(&LayerKind::MlaAttention),
             has_dense: self.layer.iter().any(Glm5Layer::has_dense_mlp),
             has_moe: self.layer.iter().any(|layer| !layer.has_dense_mlp()),
+            is_last: self.is_last,
         }
     }
 
@@ -222,6 +228,8 @@ pub struct Glm5StageScratch {
     /// output. The PP handover reads and writes this buffer directly.
     streams: DeviceView,
     embedded: DeviceView,
+    /// The LM head's GEMM workspace (zero-sized on a stage without head).
+    head_workspace: Glm5Workspace,
     /// The drafter's taps of the stage, taken from the streams after the layers they name; they
     /// are the aux lanes of the PP handover. `None` without speculation or before the first tap.
     taps: Option<AuxTaps>,
@@ -256,14 +264,45 @@ impl Glm5StageScratch {
             capacity.max_context,
             capacity.owned(),
         );
-        let layout = plan.bytes.layout();
+        Self::from_layout(sess, &plan, plan.bytes.layout(), stream)
+    }
+
+    /// The scratch in `GlmStageScratchBytes::layout_disjoint`: no buffer shares memory with another,
+    /// the reference a stage in the shared layout must equal bit for bit.
+    #[cfg(test)]
+    pub(super) fn for_layers_disjoint(
+        sess: &Session,
+        spec: &Glm5LayerSpec,
+        layers: &GlmStageLayers,
+        capacity: &Glm5StageCapacity,
+        stream: OnecatStream,
+    ) -> Result<Self> {
+        let plan = Glm5ScratchPlan::new(
+            spec,
+            layers,
+            capacity.max_tokens,
+            capacity.max_context,
+            capacity.owned(),
+        );
+        Self::from_layout(sess, &plan, plan.bytes.layout_disjoint(), stream)
+    }
+
+    /// The scratch with a layout of its own choosing: the tests run a stage in the shared layout
+    /// against one in `GlmStageScratchBytes::layout_disjoint`.
+    fn from_layout(
+        sess: &Session,
+        plan: &Glm5ScratchPlan,
+        layout: GlmStageScratchLayout,
+        stream: OnecatStream,
+    ) -> Result<Self> {
         let arena = ScratchArena::alloc(sess, &layout.layout)?;
         let streams = arena.view(layout.slots.streams)?;
         streams.memset(0, stream)?;
         Ok(Self {
-            layer: Glm5LayerScratch::from_slots(&arena, &plan, &layout.slots)?,
+            layer: Glm5LayerScratch::from_slots(&arena, plan, &layout.slots)?,
             streams,
             embedded: arena.view(layout.slots.embedded)?,
+            head_workspace: Glm5Workspace::from_view(arena.view(layout.slots.head_workspace)?),
             taps: None,
             allocated_bytes: layout.layout.total(),
             #[cfg(test)]
@@ -299,9 +338,9 @@ impl Glm5StageScratch {
         &self.streams
     }
 
-    /// Scratch of the GEMMs, also lent to the LM head.
-    pub(super) fn workspace(&self) -> &super::Glm5Workspace {
-        self.layer.workspace()
+    /// Scratch of the LM head's GEMM: zero-sized on a stage that does not hold the last layer.
+    pub(super) fn workspace(&self) -> &Glm5Workspace {
+        &self.head_workspace
     }
 
     fn layer_hc(&self) -> &super::Glm5HcScratch {

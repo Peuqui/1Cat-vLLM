@@ -12,8 +12,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatStream, Session};
 use onecat_plan::{
     GlmStageLayers, INDEXER_SCORES_BUDGET_BYTES, IndexerOwned, ModelConfig, PersistentScratch,
-    ScratchSlot, hc_scratch_bytes, kda_scratch_bytes, mla_scratch_bytes, moe_scratch_bytes,
-    test_env,
+    PlaceFn, hc_scratch_bytes, kda_scratch_bytes, mla_scratch_bytes, moe_scratch_bytes, test_env,
 };
 use onecat_weights::{Glm5PackOptions, WeightArena, f32_to_f16, pack_glm5_stage};
 use rayon::prelude::*;
@@ -278,10 +277,10 @@ impl ScratchArena {
     /// returns what the block cuts its views from.
     pub(crate) fn standalone<S>(
         sess: &Session,
-        declare: impl FnOnce(&mut dyn FnMut(&'static str, usize) -> ScratchSlot) -> S,
+        declare: impl FnOnce(&mut PlaceFn) -> S,
     ) -> Result<(Self, S)> {
         let mut persistent = PersistentScratch::new();
-        let slots = declare(&mut |name, bytes| persistent.place(name, bytes));
+        let slots = declare(&mut |name, bytes, _| persistent.place(name, bytes));
         let arena = Self::alloc(sess, &persistent.into_phases().finish())?;
         Ok((arena, slots))
     }

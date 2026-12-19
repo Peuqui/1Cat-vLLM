@@ -99,18 +99,16 @@ fn glm_pp5_with_the_switch_plans_more_context_and_names_the_placement() {
 }
 
 /// From the default chunk 4096 the first V100 holds no KV at 4096; the planner keeps halving and
-/// resolves 2048, where it fits, instead of giving up after one step (the scratch arena frees the
-/// memory that made 2048 fail before it). With the six-bit expert scales (105.75 MiB less weights
-/// per MoE layer) the Mini's `--gpu-memory-util 0.97` fits 4096 at once (12 052 blocks, 3 020 at
-/// 0.96). This test therefore runs at 0.95: 1 % of the first V100's 32 495 MiB are 325 MiB, 18 422
-/// blocks of its 18 496 B, more than the 3 020 it had at 4096, so 4096 leaves it no KV and the
-/// planner resolves 2048 (10 847 blocks).
+/// resolves 1024 instead of giving up after one step: 2048 fits no block either. The
+/// stage scratch lifetimes (`glm_scratch_steps.rs`) took 618 MiB off the 4096 scratch, so the Mini's
+/// `--gpu-memory-util 0.93` is where this happens (0.94 keeps 4096 with 3 088 blocks, 0.95 holds
+/// 10 195; with the scratch of one layout per phase it was 0.95 that resolved 2048 with 10 847).
 #[test]
 fn glm_pp5_halves_the_prefill_chunk_past_a_step_that_frees_no_block() {
     let (cards, model) = (mini_cards(), glm_config().unwrap());
     let config = EngineConfig {
         prefill_chunk: 4096,
-        gpu_memory_util: 0.95,
+        gpu_memory_util: 0.93,
         ..glm_pp5_config(true)
     };
     let at_2048 = EngineConfig {
@@ -118,11 +116,11 @@ fn glm_pp5_halves_the_prefill_chunk_past_a_step_that_frees_no_block() {
         ..config.clone()
     };
     let plan = SM70ExecutionPlan::resolve(&config, &cards, &model).unwrap();
-    assert_eq!(plan.prefill_chunk, 2048);
+    assert_eq!(plan.prefill_chunk, 1024);
     assert!(plan.vram.num_kv_blocks >= 512);
     // Started at 2048 the search lands on the same plan.
     let from_2048 = SM70ExecutionPlan::resolve(&at_2048, &cards, &model).unwrap();
-    assert_eq!(from_2048.prefill_chunk, 2048);
+    assert_eq!(from_2048.prefill_chunk, 1024);
     assert_eq!(from_2048.vram.num_kv_blocks, plan.vram.num_kv_blocks);
 }
 

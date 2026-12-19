@@ -287,6 +287,7 @@ impl Glm5KdaLayer {
         self.project(sess, scratch, x, num_tokens, ws, stream)?;
         self.convolve(sess, scratch, state, batch, stream)?;
         self.recur(scratch, state, batch, stream)?;
+        self.project_gate(sess, scratch, num_tokens, ws, stream)?;
         let spec = &self.spec;
         ops_ssm::kda_gated_rmsnorm(
             scratch.recurrent.ptr(),
@@ -349,7 +350,8 @@ impl Glm5KdaLayer {
         }
     }
 
-    /// q|k|v, the beta logits and both gate branches from the layer input.
+    /// q|k|v, the beta logits and the low-rank branches of both gates from the layer input, and the
+    /// decay gate's projection.
     fn project(
         &self,
         sess: &Session,
@@ -405,7 +407,19 @@ impl Glm5KdaLayer {
             ws.as_mut_ptr(),
             Glm5Workspace::BYTES,
             stream,
-        )?;
+        )
+    }
+
+    /// The output gate, which only the gated norm after the delta rule reads: computed after it so
+    /// its buffer shares memory with what the delta rule needed (`glm_scratch_steps.rs`).
+    fn project_gate(
+        &self,
+        sess: &Session,
+        scratch: &Glm5KdaScratch,
+        num_tokens: i32,
+        ws: DeviceMutPtr,
+        stream: OnecatStream,
+    ) -> Result<()> {
         self.g_b.forward(
             sess,
             scratch.g_a.as_ptr(),

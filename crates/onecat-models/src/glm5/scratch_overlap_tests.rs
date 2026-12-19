@@ -22,9 +22,18 @@ use super::{Glm5LayerSpec, Glm5StageScratch};
 
 const STEPS: [usize; 4] = [66, 1, 3, 64];
 
+/// How the stage's scratch is laid out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    /// The planner's: buffers of other phases and buffers never alive together share memory.
+    Shared,
+    /// No two buffers share memory (`GlmStageScratchBytes::layout_disjoint`).
+    Disjoint,
+}
+
 /// The streams after each step, as raw bits, with the scratch overwritten by `poison` before every
 /// layer (`None` leaves it alone).
-fn run_steps(poison: Option<i32>) -> Result<Vec<Vec<u32>>> {
+fn run_steps(poison: Option<i32>, layout: Layout) -> Result<Vec<Vec<u32>>> {
     let checkpoint = checkpoint()?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
     let spec = Glm5LayerSpec::from_model_config(&cfg);
@@ -33,8 +42,11 @@ fn run_steps(poison: Option<i32>) -> Result<Vec<Vec<u32>>> {
     let stream = sess.compute_stream();
     let arena = load_arena(&sess, &checkpoint, "4,41", 0)?;
     let cap = capacity(*STEPS.iter().max().unwrap_or(&1) as i32);
-    let stage = stage_of(&sess, &arena, &cfg, &spec, 0..4, &cap, stream)?;
+    let mut stage = stage_of(&sess, &arena, &cfg, &spec, 0..4, &cap, stream)?;
     let layers = stage.stage.scratch_layers();
+    if layout == Layout::Disjoint {
+        stage.scratch = Glm5StageScratch::for_layers_disjoint(&sess, &spec, &layers, &cap, stream)?;
+    }
     assert!(layers.has_kda && layers.has_mla && layers.has_dense && layers.has_moe);
     let gpu = Gpu {
         sess: &sess,
@@ -71,7 +83,7 @@ fn run_steps(poison: Option<i32>) -> Result<Vec<Vec<u32>>> {
 #[test]
 #[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
 fn poisoned_scratch_gives_the_same_streams_as_untouched_scratch() -> Result<()> {
-    let untouched = run_steps(None)?;
+    let untouched = run_steps(None, Layout::Shared)?;
     // A run without streams would make the comparison below pass with nothing to compare.
     assert_eq!(untouched.len(), STEPS.len());
     assert!(
@@ -79,7 +91,7 @@ fn poisoned_scratch_gives_the_same_streams_as_untouched_scratch() -> Result<()> 
         "empty streams"
     );
     for (poison, what) in [(0xFF, "NaN"), (0x7F, "huge finite")] {
-        let poisoned = run_steps(Some(poison))?;
+        let poisoned = run_steps(Some(poison), Layout::Shared)?;
         assert_eq!(poisoned.len(), untouched.len());
         for (step, (a, b)) in untouched.iter().zip(&poisoned).enumerate() {
             let differing = a.iter().zip(b).filter(|(x, y)| x != y).count();
@@ -90,6 +102,34 @@ fn poisoned_scratch_gives_the_same_streams_as_untouched_scratch() -> Result<()> 
             );
             assert_eq!(differing, 0, "step {step}, {what}");
         }
+    }
+    Ok(())
+}
+
+/// The step lifetimes of `onecat-plan/src/glm_scratch_steps.rs`: buffers of one phase share memory
+/// when their kernels do not meet. A table that lets a buffer die too early would have a later
+/// kernel overwrite what an earlier buffer still holds, in the shared layout only; the stage in a
+/// layout where nothing shares memory is the reference, and the streams must equal it bit for bit.
+/// The poison test above cannot see this: it overwrites the scratch between layers, not between the
+/// kernels of one block.
+#[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
+fn shared_layout_gives_the_same_streams_as_disjoint_layout() -> Result<()> {
+    let disjoint = run_steps(None, Layout::Disjoint)?;
+    let shared = run_steps(None, Layout::Shared)?;
+    assert_eq!(disjoint.len(), STEPS.len());
+    assert!(
+        disjoint.iter().all(|step| !step.is_empty()),
+        "empty streams"
+    );
+    for (step, (a, b)) in disjoint.iter().zip(&shared).enumerate() {
+        let differing = a.iter().zip(b).filter(|(x, y)| x != y).count();
+        eprintln!(
+            "step {step} ({} tokens), shared against disjoint layout: {differing} of {} values differ",
+            STEPS[step],
+            a.len()
+        );
+        assert_eq!(differing, 0, "step {step}");
     }
     Ok(())
 }

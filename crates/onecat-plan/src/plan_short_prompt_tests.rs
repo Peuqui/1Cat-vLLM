@@ -14,11 +14,11 @@ fn mini_cards() -> [DeviceInfo; 5] {
 }
 
 /// The setup of `glm_pp5_halves_the_prefill_chunk_past_a_step_that_frees_no_block`: a requested
-/// chunk of 4096 resolves to 2048.
+/// chunk of 4096 resolves to 1024.
 fn glm_pp5_config(short: Option<ShortPromptChunking>) -> EngineConfig {
     EngineConfig {
         max_concurrency: 4,
-        gpu_memory_util: 0.95,
+        gpu_memory_util: 0.93,
         mtp_steps: 0,
         prefill_chunk: 4096,
         host_memory: HostMemory {
@@ -38,7 +38,7 @@ fn short(chunk_tokens: usize) -> Option<ShortPromptChunking> {
 fn the_plan_carries_a_short_chunk_that_fits_the_resolved_chunk() {
     let (cards, model) = (mini_cards(), glm_config().unwrap());
     let plan = SM70ExecutionPlan::resolve(&glm_pp5_config(short(512)), &cards, &model).unwrap();
-    assert_eq!(plan.prefill_chunk, 2048);
+    assert_eq!(plan.prefill_chunk, 1024);
     assert_eq!(plan.short_prompt_chunking, short(512));
     assert!(plan.manifest_string().contains("short_prompt_chunk=512"));
 }
@@ -46,11 +46,11 @@ fn the_plan_carries_a_short_chunk_that_fits_the_resolved_chunk() {
 #[test]
 fn a_short_chunk_above_the_resolved_chunk_fails_the_plan() {
     let (cards, model) = (mini_cards(), glm_config().unwrap());
-    // 3000 is below the requested 4096, but the planner steps the chunk down to 2048.
+    // 3000 is below the requested 4096, but the planner steps the chunk down to 1024.
     let err = SM70ExecutionPlan::resolve(&glm_pp5_config(short(3000)), &cards, &model)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("exceeds the prefill chunk 2048"), "{err}");
+    assert!(err.contains("exceeds the prefill chunk 1024"), "{err}");
 }
 
 #[test]

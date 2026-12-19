@@ -3,10 +3,7 @@
 // scratch placed with it (`glm_scratch.rs`), without a GPU.
 
 use crate::fixtures::glm_config;
-use crate::glm_scratch::{
-    GLM_PHASE_DENSE, GLM_PHASE_KDA, GLM_PHASE_MLA, GLM_PHASE_MOE, GlmScratchDims, GlmStageLayers,
-    IndexerOwned, glm_stage_scratch_bytes,
-};
+use crate::glm_scratch::{GlmScratchDims, GlmStageLayers, IndexerOwned, glm_stage_scratch_bytes};
 use crate::scratch_layout::{
     PersistentScratch, SCRATCH_ALIGN, ScratchLayout, ScratchLife, ScratchPhase, scratch_aligned,
 };
@@ -21,6 +18,11 @@ fn stage_kinds() -> Vec<(&'static str, GlmStageLayers)> {
         has_mla,
         has_dense,
         has_moe,
+        is_last: false,
+    };
+    let last = GlmStageLayers {
+        is_last: true,
+        ..kinds(false, true, true, false, true)
     };
     vec![
         ("first, KDA + dense", kinds(true, true, false, true, false)),
@@ -28,6 +30,7 @@ fn stage_kinds() -> Vec<(&'static str, GlmStageLayers)> {
         ("MLA + MoE", kinds(false, false, true, false, true)),
         ("KDA + MLA + MoE", kinds(false, true, true, false, true)),
         ("all kinds, first", kinds(true, true, true, true, true)),
+        ("last, KDA + MLA + MoE", last),
     ]
 }
 
@@ -35,7 +38,8 @@ fn overlap(a: (usize, usize), b: (usize, usize)) -> bool {
     a.0 < b.1 && b.0 < a.1
 }
 
-/// Two buffers may share memory only when they are in different phases.
+/// Two buffers may share memory only when they are in different phases or in one phase and never
+/// alive in the same step.
 fn assert_sound(layout: &ScratchLayout, what: &str) {
     let placements = layout.placements();
     for (i, a) in placements.iter().enumerate() {
@@ -50,21 +54,20 @@ fn assert_sound(layout: &ScratchLayout, what: &str) {
             let shared = a.slot.bytes > 0
                 && b.slot.bytes > 0
                 && overlap((a.slot.offset, a.slot.end()), (b.slot.offset, b.slot.end()));
-            if shared {
-                let different_phases = matches!(
-                    (a.life, b.life),
-                    (ScratchLife::Phase(x), ScratchLife::Phase(y)) if x != y
-                );
-                assert!(different_phases, "{what}: {} overlaps {}", a.name, b.name);
-            }
+            assert!(
+                !shared || !a.conflicts_with(b),
+                "{what}: {} overlaps {} and both are alive in one step",
+                a.name,
+                b.name
+            );
         }
     }
 }
 
 /// Every buffer of every stage kind at every step size is placed soundly, and the size is the
-/// persistent buffers plus the largest phase group.
+/// persistent buffers plus the arena the phase groups reach into.
 #[test]
-fn glm_stage_scratch_shares_memory_only_between_phases() {
+fn glm_stage_scratch_shares_memory_only_between_buffers_never_alive_together() {
     let cfg = glm_config().unwrap();
     let dims = GlmScratchDims::from_model_config(&cfg);
     for (name, layers) in stage_kinds() {
@@ -83,25 +86,21 @@ fn glm_stage_scratch_shares_memory_only_between_phases() {
             let layout = bytes.layout().layout;
             assert_sound(&layout, &what);
 
-            let aligned_sum = |life_of: &dyn Fn(ScratchLife) -> bool| -> usize {
-                layout
-                    .placements()
-                    .iter()
-                    .filter(|p| life_of(p.life))
-                    .map(|p| scratch_aligned(p.slot.bytes))
-                    .sum()
-            };
-            let persistent = aligned_sum(&|life| life == ScratchLife::Persistent);
-            let phase_group =
-                |phase: ScratchPhase| aligned_sum(&|life| life == ScratchLife::Phase(phase));
-            let largest = [GLM_PHASE_KDA, GLM_PHASE_MLA, GLM_PHASE_DENSE, GLM_PHASE_MOE]
-                .into_iter()
-                .map(phase_group)
+            let persistent: usize = layout
+                .placements()
+                .iter()
+                .filter(|p| p.life == ScratchLife::Persistent)
+                .map(|p| scratch_aligned(p.slot.bytes))
+                .sum();
+            let arena_end = layout
+                .placements()
+                .iter()
+                .filter(|p| p.life != ScratchLife::Persistent)
+                .map(|p| p.slot.offset + scratch_aligned(p.slot.bytes))
                 .max()
-                .unwrap();
+                .unwrap_or(layout.persistent_bytes());
             assert_eq!(layout.persistent_bytes(), persistent, "{what}");
-            assert_eq!(layout.arena_bytes(), largest, "{what}");
-            assert_eq!(layout.total(), persistent + largest, "{what}");
+            assert_eq!(layout.total(), arena_end, "{what}");
             assert_eq!(bytes.total(), layout.total(), "{what}");
         }
     }
