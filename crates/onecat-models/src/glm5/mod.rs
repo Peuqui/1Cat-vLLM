@@ -65,6 +65,8 @@ mod scratch_budget_tests;
 #[cfg(test)]
 mod scratch_overlap_tests;
 #[cfg(test)]
+mod selector_tests;
+#[cfg(test)]
 mod single_stream_tests;
 #[cfg(test)]
 mod spec_rollback_tests;

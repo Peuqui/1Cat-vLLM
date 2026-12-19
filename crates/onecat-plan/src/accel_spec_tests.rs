@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use onecat_ops::DeviceInfo;
 use serde_json::json;
 
-use super::{SpecAccelPolicy, pack_has_dflash2};
+use super::{SpecAccelPolicy, pack_has_dflash2, probe_onecw_pack};
 use crate::{EngineConfig, ModelConfig, ModelFamily, SM70ExecutionPlan};
 
 fn v100_32gb(idx: i32) -> DeviceInfo {
@@ -56,6 +56,11 @@ impl Drop for TempDir {
 /// Writes a valid 80-byte `.1cw` v1 header + minimal JSON tensor manifest.
 fn write_minimal_onecw(path: &Path, tensor_names: &[&str]) {
     let tensors: Vec<_> = tensor_names.iter().map(|n| json!({ "name": n })).collect();
+    write_onecw_manifest(path, tensors);
+}
+
+/// Writes a valid 80-byte `.1cw` v1 header + a JSON manifest of the given tensor entries.
+fn write_onecw_manifest(path: &Path, tensors: Vec<serde_json::Value>) {
     let manifest = serde_json::to_vec(&json!({
         "format": "1cw-v1",
         "model_arch": "TestArch",
@@ -509,6 +514,49 @@ fn rsi0083_distinguishes_dflash2_selector_greedy_fallback_native_mtp_and_k0() {
     assert!(plan_mtp.accel.lm_head.reason.contains("MTP draft"));
     assert!(!plan_mtp.accel.lm_head.reason.contains("CandidateSelector"));
     assert!(!plan_mtp.accel.lm_head.reason.contains("hot-vocab"));
+}
+
+/// Manifest entries of a DFlash2 pack: its meta and `fc`, and the selector tensors named in
+/// `selector` with their shapes.
+fn dflash2_manifest(selector: &[(&str, [i64; 2])]) -> Vec<serde_json::Value> {
+    let mut tensors = vec![
+        json!({ "name": "dflash2.meta" }),
+        json!({ "name": "dflash2.fc.weight" }),
+    ];
+    tensors.extend(
+        selector
+            .iter()
+            .map(|(name, shape)| json!({ "name": format!("dflash2.candidate_selector.{name}"), "shape": shape })),
+    );
+    tensors
+}
+
+#[test]
+fn the_probe_reads_the_selector_rank_from_the_hidden_projection_of_a_complete_selector() {
+    let complete = [
+        ("hidden_projection.weight", [256, 4096]),
+        ("predecessor_codebook", [154_880, 256]),
+        ("successor_codebook", [154_880, 256]),
+    ];
+    let with = TempDir::new("selector_rank_complete");
+    write_onecw_manifest(&with.0.join("rank0.1cw"), dflash2_manifest(&complete));
+    let probe = probe_onecw_pack(&with.0).unwrap();
+    assert!(probe.drafters.has_dflash2_selector);
+    assert_eq!(probe.df_selector_rank, 256);
+
+    // One codebook missing: no selector, so no rank to count buffers for.
+    let partial = TempDir::new("selector_rank_partial");
+    write_onecw_manifest(
+        &partial.0.join("rank0.1cw"),
+        dflash2_manifest(&complete[..2]),
+    );
+    let probe = probe_onecw_pack(&partial.0).unwrap();
+    assert!(!probe.drafters.has_dflash2_selector);
+    assert_eq!(probe.df_selector_rank, 0);
+
+    let without = TempDir::new("selector_rank_none");
+    write_onecw_manifest(&without.0.join("rank0.1cw"), dflash2_manifest(&[]));
+    assert_eq!(probe_onecw_pack(&without.0).unwrap().df_selector_rank, 0);
 }
 
 #[test]

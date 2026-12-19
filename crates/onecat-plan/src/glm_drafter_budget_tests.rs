@@ -37,19 +37,22 @@ fn drafter() -> DrafterPlan {
         block_size: 8,
         sliding_window: 2048,
         tap_layers: vec![5, 14, 24, 33, 42],
+        selector_rank: 256,
     }
 }
 
 fn stage_budget(share: StageShare, with_drafter: bool) -> (VramBudget, ModelConfig) {
+    stage_budget_of(share, with_drafter.then(drafter).as_ref())
+}
+
+fn stage_budget_of(share: StageShare, plan: Option<&DrafterPlan>) -> (VramBudget, ModelConfig) {
     let cfg = glm_config().unwrap();
     let config = EngineConfig {
         max_concurrency: 1,
         max_context: 8192,
         ..pp_config(&[v100(0), v100(1)])
     };
-    let plan = drafter();
-    let spec = SpecBudget::new(SpecAccelPolicy::DFlash2Parallel, MTP_STEPS)
-        .with_drafter(with_drafter.then_some(&plan));
+    let spec = SpecBudget::new(SpecAccelPolicy::DFlash2Parallel, MTP_STEPS).with_drafter(plan);
     let budget = glm_budget::glm_stage_budget(
         &config,
         &cfg,
@@ -77,6 +80,9 @@ fn last_stage() -> StageShare {
     }
 }
 
+/// The selector's buffers for 7 draft rows, rank 256 and top 16.
+const SELECTOR_BYTES: u64 = 2 * 7 * 16 * 4 + 7 * 256 * 2 + 7 * 16 * 16 * 4;
+
 /// The step the scratch is sized for: the prefill chunk is larger than a verify step.
 const STEP_TOKENS: u64 = PREFILL_CHUNK as u64;
 
@@ -103,12 +109,15 @@ fn the_last_stage_pays_for_the_drafters_pack_ring_scratch_and_taps() {
     let block_bytes = 5 * 2 * 16 * 8 * 128 * 2;
     let ring = blocks * block_bytes;
     // Engine scratch: 11 tap-sized copies, the context K/V of a step, the draft activations of 8
-    // rows, the INT8 copies of every projection, a 128 MiB workspace and a 64 MiB margin.
+    // rows, the INT8 copies of every projection, the candidate selector's buffers (7 draft rows:
+    // two Top-16 lists of FP32, the FP16 projection to rank 256 and the 16 x 16 FP32 edge scores),
+    // a 128 MiB workspace and a 64 MiB margin.
     let (h, kv, q, ffn) = (4096u64, 1024u64, 4096u64, 12288u64);
     let engine = 11 * STEP_TOKENS * h * 2
         + (STEP_TOKENS * kv * 4 + 8 * 5 * 2 * kv * 2)
         + 8 * (h * 12 + q * 4 + ffn * 6)
         + (h * 5 * h + 5 * ((q + 2 * kv) * h + 2 * kv * h + h * q + 3 * ffn * h) + 5 * 2 * kv * h)
+        + SELECTOR_BYTES
         + 128 * MIB
         + 64 * MIB;
     assert_eq!(
@@ -126,6 +135,30 @@ fn the_last_stage_pays_for_the_drafters_pack_ring_scratch_and_taps() {
         with.kv_block_bytes
     );
     assert!(lost > 0);
+}
+
+#[test]
+fn the_selector_is_counted_only_when_the_pack_carries_one() {
+    let plain = DrafterPlan {
+        selector_rank: 0,
+        ..drafter()
+    };
+    assert_eq!(SELECTOR_BYTES, 11_648);
+    assert_eq!(drafter().selector_bytes(1), SELECTOR_BYTES);
+    assert_eq!(plain.selector_bytes(1), 0);
+    assert_eq!(
+        drafter().engine_scratch_bytes(1, 1024) - plain.engine_scratch_bytes(1, 1024),
+        SELECTOR_BYTES
+    );
+    // Rows grow with the batch.
+    assert_eq!(drafter().selector_bytes(3), 3 * SELECTOR_BYTES);
+
+    let (without, _) = stage_budget_of(last_stage(), Some(&plain));
+    let (with, _) = stage_budget_of(last_stage(), Some(&drafter()));
+    assert_eq!(
+        with.activation_workspace_bytes - without.activation_workspace_bytes,
+        SELECTOR_BYTES
+    );
 }
 
 #[test]

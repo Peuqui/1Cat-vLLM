@@ -7,7 +7,9 @@ use std::path::PathBuf;
 
 use onecat_plan::{DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DrafterPlan, KvCodecKind};
 
-use crate::blocks::{DFlash2Meta, df_kv_bytes_per_block};
+use crate::blocks::{
+    DEFAULT_SELECTOR_TOP_K, DFlash2Meta, SelectorBufferBytes, df_kv_bytes_per_block,
+};
 
 /// The DFlash2 drafter of GLM-5.3-Flash.
 fn glm_drafter() -> (DrafterPlan, DFlash2Meta) {
@@ -24,6 +26,7 @@ fn glm_drafter() -> (DrafterPlan, DFlash2Meta) {
         block_size: 8,
         sliding_window: 2048,
         tap_layers: tap_layers.clone(),
+        selector_rank: 256,
     };
     let meta = DFlash2Meta {
         num_layers: 5,
@@ -51,7 +54,16 @@ fn the_planned_engine_scratch_is_the_engines_estimate_plus_its_workspace() {
         assert_eq!(
             plan.engine_scratch_bytes(max_batch, max_step_tokens),
             (meta.estimate_scratch_vram_bytes(1, max_batch, max_step_tokens)
-                + DRAFT_WORKSPACE_BYTES) as u64,
+                + DRAFT_WORKSPACE_BYTES
+                + SelectorBufferBytes::new(
+                    max_batch,
+                    meta.max_steps(),
+                    DEFAULT_SELECTOR_TOP_K,
+                    plan.selector_rank,
+                    1,
+                    false
+                )
+                .total()) as u64,
             "batch {max_batch}, step tokens {max_step_tokens}"
         );
     }

@@ -14,6 +14,9 @@ use crate::draft_ring::DraftRingLayout;
 /// Tokens per page of the drafter's KV ring.
 pub const DRAFT_RING_PAGE: usize = 16;
 
+/// Candidates per mask row of the DFlash2 candidate selector (`selector_top_k` of the checkpoint).
+pub const SELECTOR_TOP_K: usize = 16;
+
 /// Scratch the drafter's GEMMs and attention use during a round and a context commit.
 pub const DRAFT_WORKSPACE_BYTES: usize = 128 << 20;
 
@@ -36,6 +39,9 @@ pub struct DrafterPlan {
     pub sliding_window: i32,
     /// Target layers after which the drafter's taps are taken, ascending.
     pub tap_layers: Vec<usize>,
+    /// Rank of the candidate selector the pack carries (rows of its hidden projection); 0 when the
+    /// pack has none.
+    pub selector_rank: usize,
 }
 
 impl DrafterPlan {
@@ -63,6 +69,7 @@ impl DrafterPlan {
             block_size: dim(6)?,
             sliding_window: meta[10].max(0),
             tap_layers,
+            selector_rank: probe.df_selector_rank,
         })
     }
 
@@ -85,10 +92,26 @@ impl DrafterPlan {
         Some((blocks * per_block) as u64)
     }
 
+    /// Bytes of the candidate selector's buffers on one card (no tensor parallelism) for `max_batch`
+    /// sequences: the Top-K lists, the projected hidden rows and the edge scores of every draft row.
+    /// 0 without a selector. `SelectorBufferBytes` in `onecat-models` is the same formula; a test
+    /// there compares the two.
+    pub fn selector_bytes(&self, max_batch: usize) -> u64 {
+        if self.selector_rank == 0 {
+            return 0;
+        }
+        let rows = max_batch.max(1) * self.max_steps();
+        let lists = 2 * rows * SELECTOR_TOP_K * 4;
+        let projected = rows * self.selector_rank * 2;
+        let scores = rows * SELECTOR_TOP_K * SELECTOR_TOP_K * 4;
+        (lists + projected + scores) as u64
+    }
+
     /// The engine's runtime allocations of a drafter on one card (no tensor parallelism): the tap
     /// copies, the context K/V of a step, the draft activations, the INT8 copies of the
-    /// projections, the workspace (`DRAFT_WORKSPACE_BYTES`) and a 64 MiB margin. `DFlash2Meta::estimate_scratch_vram_bytes` in
-    /// `onecat-models` is the same formula; a test there compares the two.
+    /// projections, the candidate selector's buffers, the workspace (`DRAFT_WORKSPACE_BYTES`) and a
+    /// 64 MiB margin. `DFlash2Meta::estimate_scratch_vram_bytes` in `onecat-models` is the same
+    /// formula without the selector; a test there compares the two.
     pub fn engine_scratch_bytes(&self, max_batch: usize, max_step_tokens: usize) -> u64 {
         let h = self.hidden_size;
         let k1 = self.max_steps() + 1;
@@ -104,6 +127,7 @@ impl DrafterPlan {
         let int8_copies =
             h * (taps * h) + self.num_layers * per_layer + self.num_layers * 2 * kv_dim * h;
         (tap_bytes + kv_tmp + activations + int8_copies + (64 << 20) + DRAFT_WORKSPACE_BYTES) as u64
+            + self.selector_bytes(max_batch)
     }
 
     /// Everything the drafter takes on the last stage beyond the target's own: its pack, the

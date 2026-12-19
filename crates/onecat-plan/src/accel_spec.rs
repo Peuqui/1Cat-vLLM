@@ -38,6 +38,8 @@ struct MinimalTensorMeta {
     dtype: String,
     #[serde(default)]
     layout: String,
+    #[serde(default)]
+    shape: Vec<i64>,
 }
 
 /// Resolved speculative drafter availability from `.1cw` manifests, pack metadata, model config,
@@ -65,6 +67,9 @@ pub(crate) struct OnecwPackProbe {
     pub(crate) df_kv_geom: Option<(usize, usize, usize)>,
     /// Optional DFlash2 sliding window (`meta[10]`) read from `dflash2.config_meta` when >= 44 B.
     pub(crate) df_sliding_window: Option<i32>,
+    /// Rank (rows of `hidden_projection`) of the DFlash2 candidate selector; 0 when the pack has no
+    /// complete selector.
+    pub(crate) df_selector_rank: usize,
     /// The `dflash2.config_meta` tensor as `i32`s (layout of `DFlash2Meta`: layers, hidden, inter,
     /// heads, kv heads, head dim, block, mask token, conv taps, group size, window, tap count,
     /// tap layers ...); elements the pack does not carry are zero.
@@ -113,6 +118,7 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
     let mut df_meta_span: Option<(u64, u64)> = None;
     let mut has_df_fc = false;
     let mut has_sel_hp = false;
+    let mut sel_rank = 0usize;
     let mut has_sel_pred = false;
     let mut has_sel_succ = false;
     let mut has_mtp_fc = false;
@@ -134,7 +140,15 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
             "dflash2.fc.weight" | "dflash2.fc.weight_packed" | "dflash2.fc.qweight" => {
                 has_df_fc = true;
             }
-            "dflash2.candidate_selector.hidden_projection.weight" => has_sel_hp = true,
+            "dflash2.candidate_selector.hidden_projection.weight" => {
+                has_sel_hp = true;
+                sel_rank = t
+                    .shape
+                    .first()
+                    .copied()
+                    .and_then(|d| usize::try_from(d).ok())
+                    .unwrap_or(0);
+            }
             "dflash2.candidate_selector.predecessor_codebook" => has_sel_pred = true,
             "dflash2.candidate_selector.successor_codebook" => has_sel_succ = true,
             "mtp.fc.weight"
@@ -229,6 +243,11 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         has_fp8_block_moe,
         df_kv_geom,
         df_sliding_window,
+        df_selector_rank: if has_dflash2 && has_sel_hp && has_sel_pred && has_sel_succ {
+            sel_rank
+        } else {
+            0
+        },
         df_meta,
     })
 }

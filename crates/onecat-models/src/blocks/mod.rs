@@ -62,7 +62,9 @@ pub(crate) use lm_head_topk::FP8_TOPK_MAX_ROWS;
 pub use moe_dispatch::{MoeExpertDims, MoeExperts, MoeForwardArgs, forward_moe_experts};
 pub use nvfp4_experts::{Nvfp4ExpertPtrs, Nvfp4ExpertsPrepack};
 pub use spec_driver::{NgramLookupDrafter, SpecRoundHelpers, SpecRoundOutcome, SpeculativeDriver};
-pub use spec_selector::{DEFAULT_SELECTOR_TOP_K, SpecCandidateSelector};
+pub use spec_selector::{
+    DEFAULT_SELECTOR_TOP_K, SelectorBufferBytes, SelectorLayout, SpecCandidateSelector,
+};
 pub use spec_timing::{SpecGpuTimer, SpecGpuTiming};
 pub use step_io::{StepDeviceStaging, StepStagingConfig};
 pub use vision_bridge::{VisionBridge, VisionEmbedCacheHook};
