@@ -27,6 +27,7 @@ fn test_sched_cfg() -> SchedulerRebuildConfig {
         block_size: 4,
         max_concurrency: 4,
         prefill_chunk: 32,
+        short_prompt_chunking: None,
         max_context: 128,
         vocab_size: 64,
         hidden_size: 4,
@@ -43,7 +44,7 @@ fn test_sched_cfg() -> SchedulerRebuildConfig {
     }
 }
 
-fn mock_wake_report(rank: usize) -> RankInitReport {
+pub(super) fn mock_wake_report(rank: usize) -> RankInitReport {
     RankInitReport {
         accel: None,
         rank,
@@ -683,22 +684,6 @@ fn overlap_v2_lookahead_and_eos_rollback_bit_exact_with_sync_mode() {
     );
     assert_eq!(ov_b.len(), 9);
     assert_eq!(ov_b.last().map(|x| x.1), Some(Some(FinishReason::Length)));
-}
-
-#[test]
-fn intersect_captured_spec_ks_intersects_across_ranks_and_sorts() {
-    use super::super::types::intersect_captured_spec_ks;
-
-    let mut r0 = mock_wake_report(0);
-    let mut r1 = mock_wake_report(1);
-    r0.mtp_steps = 7;
-    r1.mtp_steps = 7;
-    r0.captured_spec_ks = vec![(4, vec![1, 7, 3]), (1, vec![7, 3, 1]), (8, vec![7, 3])];
-    r1.captured_spec_ks = vec![(1, vec![3, 7]), (4, vec![7, 3, 1])];
-    assert_eq!(
-        intersect_captured_spec_ks(&[r0, r1], 7),
-        vec![(1, vec![7, 3]), (4, vec![7, 3, 1])]
-    );
 }
 
 #[test]

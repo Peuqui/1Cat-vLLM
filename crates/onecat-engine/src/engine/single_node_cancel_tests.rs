@@ -27,6 +27,7 @@ fn large_prefill_cfg(tp_size: usize) -> SchedulerRebuildConfig {
         block_size: 16,
         max_concurrency: 4,
         prefill_chunk: 640,
+        short_prompt_chunking: None,
         max_context: 2048,
         vocab_size: 64,
         hidden_size: 4,

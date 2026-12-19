@@ -722,6 +722,10 @@ pub(super) fn coordinator_loop(
 mod tests;
 
 #[cfg(test)]
+#[path = "single_node_captured_ks_tests.rs"]
+mod captured_ks_tests;
+
+#[cfg(test)]
 #[path = "single_node_control_tests.rs"]
 mod control_tests;
 

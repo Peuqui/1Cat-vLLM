@@ -449,6 +449,7 @@ fn acceleration_paths(state: &ServeState, steps: usize) -> (Vec<&'static str>, V
                 "hicache_gb": plan.hicache_cpu_gb,
             },
             "prefill_overlap_min_tokens": plan.prefill_overlap_min_tokens,
+            "short_prompt_chunking": plan.short_prompt_chunking,
             "speculative": spec_path,
             "lm_head": {
                 "enabled": plan.accel.lm_head.active,

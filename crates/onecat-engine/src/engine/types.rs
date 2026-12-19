@@ -18,7 +18,7 @@ use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, GraphCache, OnecatStream, PinnedBuf,
     Session, SmPartition, Stream, stream_sync,
 };
-use onecat_plan::{ModelFamily, PrefillLanePlan};
+use onecat_plan::{ModelFamily, PrefillLanePlan, ShortPromptChunking};
 use onecat_weights::LoadTimings;
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -123,6 +123,7 @@ pub(super) struct SchedulerRebuildConfig {
     pub(super) block_size: usize,
     pub(super) max_concurrency: usize,
     pub(super) prefill_chunk: usize,
+    pub(super) short_prompt_chunking: Option<ShortPromptChunking>,
     pub(super) max_context: usize,
     pub(super) vocab_size: usize,
     pub(super) hidden_size: usize,
@@ -168,6 +169,7 @@ impl SchedulerRebuildConfig {
         )
         .with_vocab_size(self.vocab_size)
         .with_model_family(self.model_family)
+        .with_short_prompt_chunking(self.short_prompt_chunking)
         .with_spec_dynamic(self.spec_dynamic)
         .with_ngram_prefix_seed(self.uses_ngram_drafter && active_mtp_steps > 0);
         if allow_prefix_reuse && self.has_recurrent_state && num_gdn_prefix_slots > 0 {

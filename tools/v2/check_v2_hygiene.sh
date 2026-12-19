@@ -139,7 +139,7 @@ check_source() {
 
   # 5. Enforce EngineConfig hard cap (zero env-var zoo). The cap tracks the knobs the engine actually needs;
   # raising it requires a justification in the PR that adds the field.
-  local engine_config_field_cap=26
+  local engine_config_field_cap=27
   local cfg_rs="$root/crates/onecat-plan/src/config.rs"
   if [ -f "$cfg_rs" ]; then
     local field_count

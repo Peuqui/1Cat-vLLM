@@ -30,6 +30,7 @@ fn lifecycle_sched_cfg(tp_size: usize, max_concurrency: usize) -> SchedulerRebui
         block_size: 4,
         max_concurrency,
         prefill_chunk: 32,
+        short_prompt_chunking: None,
         max_context: 128,
         vocab_size: 64,
         hidden_size: 4,

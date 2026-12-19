@@ -15,6 +15,7 @@ use crate::config::{EngineConfig, HostMemory, KvCodecKind};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::pp_stages::{PpStagePlan, stage_cards};
+use crate::short_prompt_chunking::ShortPromptChunking;
 use crate::vram_budget::{format_tight_capacity_warning, resolve_budget_and_concurrency};
 
 /// Name of the token embedding tensor in a `.1cw` pack (every packer writes this name). The plan
@@ -68,6 +69,8 @@ pub struct SM70ExecutionPlan {
     pub embed_on_host_note: Option<String>,
     pub spec_dynamic: bool,
     pub prefill_overlap_min_tokens: usize,
+    /// Prefill chunk cap for short prompts, validated against the resolved `prefill_chunk`.
+    pub short_prompt_chunking: Option<ShortPromptChunking>,
     pub mtp_steps: usize,
     pub graph_buckets: Vec<usize>,
     pub kernels: KernelSelection,
@@ -501,6 +504,10 @@ impl SM70ExecutionPlan {
         )?;
         let resolved_max_concurrency = budget.max_concurrency;
         let resolved_prefill_chunk = budget.prefill_chunk;
+        // The planner may step the chunk down to fit VRAM; the cap is checked against that value.
+        if let Some(short) = config.short_prompt_chunking {
+            short.validate(resolved_prefill_chunk)?;
+        }
         let vram = budget.vram;
         let prefill_lane = budget.prefill_lane;
         let pp_stages = budget.pp_stages;
@@ -601,6 +608,7 @@ impl SM70ExecutionPlan {
             embed_on_host_note,
             spec_dynamic,
             prefill_overlap_min_tokens: config.prefill_overlap_min_tokens,
+            short_prompt_chunking: config.short_prompt_chunking,
             mtp_steps,
             graph_buckets,
             kernels,
@@ -638,3 +646,7 @@ mod glm5_tests;
 #[cfg(test)]
 #[path = "plan_embed_host_tests.rs"]
 mod embed_host_tests;
+
+#[cfg(test)]
+#[path = "plan_short_prompt_tests.rs"]
+mod short_prompt_tests;

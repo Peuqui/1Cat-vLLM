@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
+use onecat_plan::ShortPromptChunking;
+
 use super::{
     BenchPrefixMode, Cli, Commands, parse_lora_spec, resolve_bench_max_concurrency,
     resolve_bench_max_context, resolve_explicit_or_auto_concurrency,
@@ -332,4 +334,104 @@ fn embed_on_host_is_off_by_default_and_set_by_the_flag() {
     };
     assert!(!parse(&[]));
     assert!(parse(&["--embed-on-host"]));
+}
+
+/// Parses `onecat <command> --model m <extra...>` and returns the resolved short-prompt setting.
+fn short_prompt_of(command: &str, extra: &[&str]) -> anyhow::Result<Option<ShortPromptChunking>> {
+    let args = ["onecat", command, "--model", "m"]
+        .into_iter()
+        .chain(extra.iter().copied());
+    match Cli::try_parse_from(args)?.command {
+        Commands::Serve {
+            short_prompt,
+            prefill_chunk,
+            ..
+        }
+        | Commands::Plan {
+            short_prompt,
+            prefill_chunk,
+            ..
+        }
+        | Commands::Bench {
+            short_prompt,
+            prefill_chunk,
+            ..
+        } => short_prompt.resolve(prefill_chunk),
+        other => panic!("expected a command with --prefill-chunk, got {other:?}"),
+    }
+}
+
+#[test]
+fn short_prompt_flags_are_off_by_default_and_parse_on_every_prefill_command() {
+    for command in ["serve", "plan", "bench"] {
+        assert_eq!(short_prompt_of(command, &[]).unwrap(), None, "{command}");
+        let short = short_prompt_of(
+            command,
+            &[
+                "--short-prompt-chunk",
+                "512",
+                "--short-prompt-threshold",
+                "12288",
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (short.chunk_tokens, short.threshold_tokens),
+            (512, 12288),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn invalid_short_prompt_flag_combinations_are_startup_errors() {
+    for command in ["serve", "plan", "bench"] {
+        let invalid: [&[&str]; 5] = [
+            &["--short-prompt-chunk", "512"],
+            &["--short-prompt-threshold", "12288"],
+            &[
+                "--short-prompt-chunk",
+                "0",
+                "--short-prompt-threshold",
+                "100",
+            ],
+            &[
+                "--short-prompt-chunk",
+                "512",
+                "--short-prompt-threshold",
+                "0",
+            ],
+            // Above the default --prefill-chunk of 4096.
+            &[
+                "--short-prompt-chunk",
+                "8192",
+                "--short-prompt-threshold",
+                "100",
+            ],
+        ];
+        for flags in invalid {
+            assert!(
+                short_prompt_of(command, flags).is_err(),
+                "{command} {flags:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn short_prompt_chunk_equal_to_the_prefill_chunk_is_valid() {
+    let short = short_prompt_of(
+        "serve",
+        &[
+            "--prefill-chunk",
+            "1024",
+            "--short-prompt-chunk",
+            "1024",
+            "--short-prompt-threshold",
+            "100",
+        ],
+    )
+    .unwrap();
+    assert!(short.is_some());
 }

@@ -174,6 +174,7 @@ async fn main() -> Result<()> {
             max_context,
             max_concurrency,
             prefill_chunk,
+            short_prompt,
             kv_codec,
             gpu_memory_util,
             min_sm_clock,
@@ -185,6 +186,7 @@ async fn main() -> Result<()> {
             no_strict,
             json,
         } => {
+            let short_prompt_chunking = short_prompt.resolve(prefill_chunk)?;
             let resolved_tp = resolve_auto_tp(tp, &devices, &model, pack_dir.as_deref());
             let overlays = PackOverlayArgs {
                 dflash2_dir,
@@ -209,6 +211,7 @@ async fn main() -> Result<()> {
                 max_context: max_context.unwrap_or(0),
                 max_concurrency: resolve_explicit_or_auto_concurrency(max_concurrency)?,
                 prefill_chunk,
+                short_prompt_chunking,
                 kv_codec: KvCodecKind::parse_str(&kv_codec)?,
                 gpu_memory_util,
                 strict_plan: !no_strict,
@@ -248,6 +251,7 @@ async fn main() -> Result<()> {
             max_concurrency,
             max_context,
             prefill_chunk,
+            short_prompt,
             kv_codec,
             gpu_memory_util,
             prompt,
@@ -268,6 +272,7 @@ async fn main() -> Result<()> {
             prefix_mode,
             spec_gpu_timing,
         } => {
+            let short_prompt_chunking = short_prompt.resolve(prefill_chunk)?;
             let resolved_max_concurrency =
                 resolve_bench_max_concurrency(concurrency, max_concurrency)?;
             let resolved_max_context =
@@ -299,6 +304,7 @@ async fn main() -> Result<()> {
                     max_context: resolved_max_context,
                     max_concurrency: resolved_max_concurrency,
                     prefill_chunk,
+                    short_prompt_chunking,
                     kv_codec: parsed_kv_codec,
                     gpu_memory_util,
                     strict_plan: !no_strict,
@@ -346,6 +352,7 @@ async fn main() -> Result<()> {
                 max_context: resolved_max_context,
                 max_concurrency: resolved_max_concurrency,
                 prefill_chunk,
+                short_prompt_chunking,
                 kv_codec: parsed_kv_codec,
                 gpu_memory_util,
                 strict_plan: !no_strict,
@@ -405,6 +412,7 @@ async fn main() -> Result<()> {
             max_context,
             max_concurrency,
             prefill_chunk,
+            short_prompt,
             kv_codec,
             gpu_memory_util,
             min_sm_clock,
@@ -428,6 +436,7 @@ async fn main() -> Result<()> {
             request_timeout_s,
             lora,
         } => {
+            let short_prompt_chunking = short_prompt.resolve(prefill_chunk)?;
             let startup_loras: Vec<(String, std::path::PathBuf)> = lora
                 .iter()
                 .map(|spec| parse_lora_spec(spec))
@@ -460,6 +469,7 @@ async fn main() -> Result<()> {
                     max_context: max_context.unwrap_or(0),
                     max_concurrency: resolved_max_concurrency,
                     prefill_chunk,
+                    short_prompt_chunking,
                     kv_codec: parsed_kv_codec,
                     gpu_memory_util,
                     strict_plan: !no_strict,
@@ -508,6 +518,7 @@ async fn main() -> Result<()> {
                 max_context: max_context.unwrap_or(0),
                 max_concurrency: resolved_max_concurrency,
                 prefill_chunk,
+                short_prompt_chunking,
                 kv_codec: parsed_kv_codec,
                 gpu_memory_util,
                 strict_plan: !no_strict,

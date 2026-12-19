@@ -3,8 +3,8 @@
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
-use onecat_plan::DEFAULT_PREFILL_OVERLAP_MIN_TOKENS;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use onecat_plan::{DEFAULT_PREFILL_OVERLAP_MIN_TOKENS, ShortPromptChunking};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -15,6 +15,35 @@ use onecat_plan::DEFAULT_PREFILL_OVERLAP_MIN_TOKENS;
 pub(crate) struct Cli {
     #[command(subcommand)]
     pub(crate) command: Commands,
+}
+
+/// Smaller prefill chunks for short prompts, shared by every command that has `--prefill-chunk`.
+#[derive(Args, Debug, Clone, Copy)]
+pub(crate) struct ShortPromptArgs {
+    /// Prefill chunk (tokens) for short prompts; needs --short-prompt-threshold and must not
+    /// exceed --prefill-chunk. Short prompts finish sooner in small chunks, long prompts keep
+    /// the full --prefill-chunk. Omitted: every prompt uses --prefill-chunk.
+    #[arg(long)]
+    short_prompt_chunk: Option<usize>,
+    /// Longest prompt (tokens, all prompt tokens count) that is prefilled in --short-prompt-chunk
+    /// pieces; needs --short-prompt-chunk.
+    #[arg(long)]
+    short_prompt_threshold: Option<usize>,
+}
+
+impl ShortPromptArgs {
+    /// Validates the pair against the requested `--prefill-chunk` before any device is touched.
+    pub(crate) fn resolve(
+        self,
+        prefill_chunk: usize,
+    ) -> anyhow::Result<Option<ShortPromptChunking>> {
+        let short =
+            ShortPromptChunking::from_flags(self.short_prompt_chunk, self.short_prompt_threshold)?;
+        if let Some(short) = short {
+            short.validate(prefill_chunk)?;
+        }
+        Ok(short)
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -89,6 +118,8 @@ pub(crate) enum Commands {
         max_concurrency: Option<usize>,
         #[arg(long, default_value_t = 4096)]
         prefill_chunk: usize,
+        #[command(flatten)]
+        short_prompt: ShortPromptArgs,
         #[arg(long, default_value = "fp16")]
         kv_codec: String,
         #[arg(long, default_value_t = 0.90)]
@@ -280,6 +311,8 @@ pub(crate) enum Commands {
         max_context: Option<usize>,
         #[arg(long, default_value_t = 4096)]
         prefill_chunk: usize,
+        #[command(flatten)]
+        short_prompt: ShortPromptArgs,
         #[arg(long, default_value = "fp16")]
         kv_codec: String,
         #[arg(long, default_value_t = 0.90)]
@@ -366,6 +399,8 @@ pub(crate) enum Commands {
         max_concurrency: Option<usize>,
         #[arg(long, default_value_t = 4096)]
         prefill_chunk: usize,
+        #[command(flatten)]
+        short_prompt: ShortPromptArgs,
         #[arg(long, default_value = "fp16")]
         kv_codec: String,
         #[arg(long, default_value_t = 0.90)]

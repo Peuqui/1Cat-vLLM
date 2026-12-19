@@ -29,6 +29,7 @@ fn test_mtp_sched_cfg() -> SchedulerRebuildConfig {
         block_size: 4,
         max_concurrency: 4,
         prefill_chunk: 64,
+        short_prompt_chunking: None,
         max_context: 128,
         vocab_size: 64,
         hidden_size: 8,

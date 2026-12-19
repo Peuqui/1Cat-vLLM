@@ -34,6 +34,7 @@ fn test_sched_cfg(tp_size: usize, plan: PrefillLanePlan) -> SchedulerRebuildConf
         block_size: 16,
         max_concurrency: 8,
         prefill_chunk: 2048,
+        short_prompt_chunking: None,
         max_context: 16_384,
         vocab_size: 64,
         hidden_size: 4,

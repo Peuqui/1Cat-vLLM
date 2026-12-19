@@ -203,6 +203,7 @@ impl OnecatEngine {
             .with_vocab_size(model_cfg.vocab_size)
             .with_model_family(model_cfg.family)
             .with_pp_stages(plan.pp_size)
+            .with_short_prompt_chunking(plan.short_prompt_chunking)
             .with_spec_dynamic(plan.spec_dynamic);
             if allow_prefix_reuse && has_recurrent_prefix_state && num_prefix_slots > 0 {
                 scheduler = scheduler
@@ -420,6 +421,7 @@ impl OnecatEngine {
             block_size: plan.block_size,
             max_concurrency: plan.max_concurrency,
             prefill_chunk: plan.prefill_chunk,
+            short_prompt_chunking: plan.short_prompt_chunking,
             max_context: plan.max_context,
             vocab_size: model_cfg.vocab_size,
             hidden_size: model_cfg.hidden_size,

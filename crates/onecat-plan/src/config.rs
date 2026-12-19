@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — Strongly-typed EngineConfig (strictly <= 26 fields, zero env-var zoo).
+// 1Cat-vLLM 2.0.0 — Strongly-typed EngineConfig (strictly <= 27 fields, zero env-var zoo).
 
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 use onecat_ops::OnecatKvCodec;
 use serde::{Deserialize, Serialize};
+
+use crate::short_prompt_chunking::ShortPromptChunking;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,7 +89,7 @@ pub struct HostMemory {
     pub embed_on_host: bool,
 }
 
-/// Strongly-typed 1Cat 2.0 Engine Configuration (26 fields; strictly <= 26).
+/// Strongly-typed 1Cat 2.0 Engine Configuration (27 fields; strictly <= 27).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineConfig {
     pub model_path: PathBuf,
@@ -125,6 +127,9 @@ pub struct EngineConfig {
     /// interleaved, so one half's tensor-parallel reduction overlaps the other half's compute (`0` disables).
     #[serde(default = "default_prefill_overlap_min_tokens")]
     pub prefill_overlap_min_tokens: usize,
+    /// Smaller prefill chunks for short prompts (`None`: every prompt uses `prefill_chunk`).
+    #[serde(default)]
+    pub short_prompt_chunking: Option<ShortPromptChunking>,
 }
 
 /// Prefill chunks of at least this many tokens run as two interleaved halves (0 = off). Half B reduces
@@ -169,6 +174,7 @@ impl Default for EngineConfig {
             host_memory: HostMemory::default(),
             spec_dynamic: true,
             prefill_overlap_min_tokens: DEFAULT_PREFILL_OVERLAP_MIN_TOKENS,
+            short_prompt_chunking: None,
         }
     }
 }

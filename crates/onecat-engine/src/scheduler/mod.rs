@@ -29,7 +29,7 @@ use onecat_kv::{
     HiCacheEvictOp, HiCacheMetrics, HiCachePrefetchOp, HybridPrefixCache, PagedKvPool,
 };
 use onecat_models::{MtpRoundInput, StepInput};
-use onecat_plan::ModelFamily;
+use onecat_plan::{ModelFamily, ShortPromptChunking};
 use tracing::warn;
 
 use crate::request::{
@@ -220,6 +220,7 @@ pub struct ContinuousScheduler {
     pub(super) free_mtp_slots: VecDeque<i32>,
     pub(super) max_concurrency: usize,
     pub(super) prefill_chunk: usize,
+    short_prompt_chunking: Option<ShortPromptChunking>,
     pub(super) max_context: usize,
     pub(super) allow_prefix_reuse: bool,
     pub(super) allow_jump_forward: bool,
@@ -285,6 +286,7 @@ impl ContinuousScheduler {
             free_mtp_slots,
             max_concurrency: max_conc,
             prefill_chunk: prefill_chunk.max(1),
+            short_prompt_chunking: None,
             max_context,
             allow_prefix_reuse,
             allow_jump_forward: true,
@@ -339,6 +341,12 @@ impl ContinuousScheduler {
         self
     }
 
+    /// Caps the prefill chunk of short prompts (`plan.short_prompt_chunking`; `None`: no cap).
+    pub fn with_short_prompt_chunking(mut self, short: Option<ShortPromptChunking>) -> Self {
+        self.short_prompt_chunking = short;
+        self
+    }
+
     /// Enables or disables Adaptive Speculative Decoding (`plan.spec_dynamic`).
     pub fn with_spec_dynamic(mut self, enabled: bool) -> Self {
         self.adaptive_spec.set_enabled(enabled);
@@ -368,6 +376,14 @@ impl ContinuousScheduler {
     /// Runtime toggle for grammar Jump-Forward multi-token ingest.
     pub fn set_jump_forward(&mut self, enabled: bool) {
         self.allow_jump_forward = enabled;
+    }
+
+    /// Largest prefill chunk a prompt of `prompt_len` tokens may use in one step.
+    pub(super) fn prefill_chunk_limit(&self, prompt_len: usize) -> usize {
+        self.short_prompt_chunking
+            .map_or(self.prefill_chunk, |short| {
+                short.chunk_limit(prompt_len, self.prefill_chunk)
+            })
     }
 
     pub(crate) fn prefix_reuse_enabled(&self) -> bool {
@@ -719,3 +735,7 @@ mod hybrid_checkpoint_tests;
 #[cfg(test)]
 #[path = "eviction_scenario_tests.rs"]
 mod eviction_scenario_tests;
+
+#[cfg(test)]
+#[path = "short_prompt_chunking_tests.rs"]
+mod short_prompt_chunking_tests;
