@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
-use onecat_ops::DeviceInfo;
+use onecat_ops::{BackendInfo, DeviceInfo};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, SchedulerPolicyConfig};
 use onecat_weights::{
     ExternalDraftKind, SourceFormat, WeightArena, synthesize_gguf_config_json,
@@ -189,6 +189,7 @@ pub(crate) fn resolve_preflight_plan(
         requested_mtp_steps,
         hw,
         SchedulerPolicyConfig::default(),
+        &onecat_plan::ArchBackend::Sm70.backend_info(),
     )
 }
 
@@ -199,6 +200,7 @@ pub(crate) fn resolve_preflight_plan_with_scheduler(
     requested_mtp_steps: Option<usize>,
     hw: &[DeviceInfo],
     scheduler_policy: SchedulerPolicyConfig,
+    backend: &BackendInfo,
 ) -> Result<SM70ExecutionPlan> {
     let default_k = if pre.external_dflash2 {
         7
@@ -208,12 +210,13 @@ pub(crate) fn resolve_preflight_plan_with_scheduler(
     cfg.mtp_steps = resolve_mtp_steps(requested_mtp_steps, &pre.existing_pack_dir, default_k)?;
     cfg.model_path = pre.effective_model_dir.clone();
     cfg.pack_dir = pre.existing_pack_dir.clone();
-    SM70ExecutionPlan::resolve_with_scheduler_config(
+    SM70ExecutionPlan::resolve_for_backend(
         &cfg,
         hw,
         &pre.model_cfg,
         pre.model_cfg.dcp_enabled,
         scheduler_policy,
+        backend,
     )
 }
 

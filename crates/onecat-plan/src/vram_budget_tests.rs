@@ -10,7 +10,7 @@ use onecat_ops::DeviceInfo;
 use serde_json::json;
 
 use crate::{
-    DEFAULT_AUTO_MAX_CONCURRENCY, EngineConfig, KvCodecKind, ModelConfig, SM70ExecutionPlan,
+    DEFAULT_AUTO_MAX_CONCURRENCY, EngineConfig, KvCodecKind, ModelConfig,
     format_tight_capacity_warning,
 };
 
@@ -251,7 +251,7 @@ fn rsi_0094_flash_next_auto_concurrency_matches_exact_arena_and_preserves_overri
         mtp_steps: 4,
         ..EngineConfig::default()
     };
-    let auto_plan = SM70ExecutionPlan::resolve(&auto_cfg, &hw, &model).unwrap();
+    let auto_plan = crate::plan::resolve_on_volta(&auto_cfg, &hw, &model).unwrap();
     assert_eq!(auto_plan.max_concurrency, 16);
     assert_eq!(auto_plan.kv_codec, KvCodecKind::Fp16);
     assert_eq!(auto_plan.max_context, 262_144);
@@ -265,7 +265,7 @@ fn rsi_0094_flash_next_auto_concurrency_matches_exact_arena_and_preserves_overri
     );
 
     // 2. Explicit `--max-concurrency 4`: matches measured 4x V100-32GB 405,344 within ~1%!
-    let c4_plan = SM70ExecutionPlan::resolve(
+    let c4_plan = crate::plan::resolve_on_volta(
         &EngineConfig {
             max_concurrency: 4,
             ..auto_cfg.clone()
@@ -286,7 +286,7 @@ fn rsi_0094_flash_next_auto_concurrency_matches_exact_arena_and_preserves_overri
     // 3. Explicit `--max-concurrency 64`: MUST be respected verbatim and never silently change KV.
     //    Because true pre-lane free VRAM is ~2.04 GiB, Mini-PD cleanly disables instead of
     //    starving KV down to 100K/0 prefix slots!
-    let c64_plan = SM70ExecutionPlan::resolve(
+    let c64_plan = crate::plan::resolve_on_volta(
         &EngineConfig {
             max_concurrency: 64,
             ..auto_cfg.clone()
@@ -302,7 +302,7 @@ fn rsi_0094_flash_next_auto_concurrency_matches_exact_arena_and_preserves_overri
     assert!(c64_plan.vram.kv_capacity_tokens >= 262_144);
 
     // 4. Raw pre-pack (no rank0.1cw): analytic estimate still auto-sizes cleanly to <= 16.
-    let raw_plan = SM70ExecutionPlan::resolve(
+    let raw_plan = crate::plan::resolve_on_volta(
         &EngineConfig {
             pack_dir: Default::default(),
             ..auto_cfg
@@ -336,10 +336,10 @@ fn rsi_0094_non_regression_7b_27b_35b_keep_default_64_concurrency() {
     };
 
     // 7B AWQ TP4 and TP2 stay at 64.
-    let p_7b_tp4 = SM70ExecutionPlan::resolve(&auto_tp4, &hw32_4, &qwen25_7b_awq_cfg()).unwrap();
+    let p_7b_tp4 = crate::plan::resolve_on_volta(&auto_tp4, &hw32_4, &qwen25_7b_awq_cfg()).unwrap();
     assert_eq!(p_7b_tp4.max_concurrency, DEFAULT_AUTO_MAX_CONCURRENCY);
     assert_eq!(p_7b_tp4.max_context, 32_768);
-    let p_7b_tp2 = SM70ExecutionPlan::resolve(
+    let p_7b_tp2 = crate::plan::resolve_on_volta(
         &EngineConfig {
             tp_size: 2,
             ..auto_tp4.clone()
@@ -352,10 +352,10 @@ fn rsi_0094_non_regression_7b_27b_35b_keep_default_64_concurrency() {
 
     // 27B NVFP4 TP4 & TP2 on 32GB stay at 64 with full 262,144 context.
     let p_27b_tp4 =
-        SM70ExecutionPlan::resolve(&auto_tp4, &hw32_4, &qwen35_27b_nvfp4_cfg()).unwrap();
+        crate::plan::resolve_on_volta(&auto_tp4, &hw32_4, &qwen35_27b_nvfp4_cfg()).unwrap();
     assert_eq!(p_27b_tp4.max_concurrency, DEFAULT_AUTO_MAX_CONCURRENCY);
     assert_eq!(p_27b_tp4.max_context, 262_144);
-    let p_27b_tp2 = SM70ExecutionPlan::resolve(
+    let p_27b_tp2 = crate::plan::resolve_on_volta(
         &EngineConfig {
             tp_size: 2,
             ..auto_tp4.clone()
@@ -368,10 +368,12 @@ fn rsi_0094_non_regression_7b_27b_35b_keep_default_64_concurrency() {
     assert_eq!(p_27b_tp2.max_context, 262_144);
 
     // 35B FP8 on 4x32GB and 35B NVFP4 on 4x16GB stay at 64 with full 262,144 context.
-    let p_35b_fp8 = SM70ExecutionPlan::resolve(&auto_tp4, &hw32_4, &qwen4_35b_cfg(false)).unwrap();
+    let p_35b_fp8 =
+        crate::plan::resolve_on_volta(&auto_tp4, &hw32_4, &qwen4_35b_cfg(false)).unwrap();
     assert_eq!(p_35b_fp8.max_concurrency, DEFAULT_AUTO_MAX_CONCURRENCY);
     assert_eq!(p_35b_fp8.max_context, 262_144);
-    let p_35b_nv16 = SM70ExecutionPlan::resolve(&auto_tp4, &hw16_4, &qwen4_35b_cfg(true)).unwrap();
+    let p_35b_nv16 =
+        crate::plan::resolve_on_volta(&auto_tp4, &hw16_4, &qwen4_35b_cfg(true)).unwrap();
     assert_eq!(p_35b_nv16.max_concurrency, DEFAULT_AUTO_MAX_CONCURRENCY);
     assert_eq!(p_35b_nv16.max_context, 262_144);
 }
@@ -505,7 +507,7 @@ fn rsi_0094_dflash2_config_meta_kv_heads_prevent_fp16_prefix_starvation() {
         mtp_steps: 7,
         ..EngineConfig::default()
     };
-    let plan = SM70ExecutionPlan::resolve(&cfg, &hw, &model).unwrap();
+    let plan = crate::plan::resolve_on_volta(&cfg, &hw, &model).unwrap();
     assert_eq!(plan.vram.kv_block_bytes, 188 * 1024);
     assert_eq!(plan.max_concurrency, 8);
     assert_eq!(plan.max_context, 262_144);
@@ -578,7 +580,7 @@ fn qwen4_budget_syncs_tq4_nc_dflash2_int8_and_sliding_ring() {
         mtp_steps: 7,
         ..EngineConfig::default()
     };
-    let plan_nv = SM70ExecutionPlan::resolve(&cfg_nv, &hw_nv, &model).unwrap();
+    let plan_nv = crate::plan::resolve_on_volta(&cfg_nv, &hw_nv, &model).unwrap();
     assert!(plan_nv.prefill_lane.enabled);
     assert_eq!(plan_nv.vram.kv_block_bytes, 79_872);
 
@@ -597,7 +599,7 @@ fn qwen4_budget_syncs_tq4_nc_dflash2_int8_and_sliding_ring() {
         mtp_steps: 7,
         ..EngineConfig::default()
     };
-    let plan_ring = SM70ExecutionPlan::resolve(&cfg_ring, &hw_pcie, &model).unwrap();
+    let plan_ring = crate::plan::resolve_on_volta(&cfg_ring, &hw_pcie, &model).unwrap();
     assert!(!plan_ring.prefill_lane.enabled);
     assert_eq!(plan_ring.vram.kv_block_bytes, 37_632);
     assert!(plan_ring.vram.num_kv_blocks > 100_000);

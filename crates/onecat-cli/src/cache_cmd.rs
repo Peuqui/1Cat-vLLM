@@ -6,6 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
+use onecat_plan::ArchBackend;
 use onecat_weights::{
     HfPackOptions, OnecwHeader, PackCache, RebalanceStageRequest, SourceFormat,
     pack_gguf_to_onecw_with_dflash2, pack_hf_safetensors_with_options, rebalance_onecw_pp4,
@@ -55,11 +56,17 @@ pub(crate) fn resolve_auto_tp(
         }
     }
     if let Ok(gpus) = onecat_ops::probe_all_devices() {
-        let sm70 = gpus
+        let sm70_family = gpus
             .iter()
-            .filter(|g| g.sm_major == 7 && g.sm_minor == 0)
+            .filter(|g| {
+                ArchBackend::sm70_family_from_compute_capability(g.sm_major, g.sm_minor).is_some()
+            })
             .count();
-        let count = if sm70 > 0 { sm70 } else { gpus.len() };
+        let count = if sm70_family > 0 {
+            sm70_family
+        } else {
+            gpus.len()
+        };
         for &tp in &[8usize, 4, 2, 1] {
             if count >= tp {
                 return tp;
