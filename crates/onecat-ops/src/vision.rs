@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Safe Rust wrappers for L2 Pure-SM70 Vision Tower kernels.
 //
-// Exposes typed descriptor and `DevicePtr` / `DeviceMutPtr` entrypoints for all 7
+// Exposes typed descriptor and `DevicePtr` / `DeviceMutPtr` entrypoints for all
 // `onecat_vision_*` C ABI operations so `crates/onecat-vision/` runs end-to-end ViTs
 // with zero `unsafe`.
 
@@ -56,6 +56,14 @@ pub fn rope_2d_fp16(desc: &OnecatVisionRope2dDesc, stream: OnecatStream) -> Resu
 #[inline]
 pub fn varlen_sdpa_fp16(desc: &OnecatVisionSdpaDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_vision_varlen_sdpa_fp16(desc, stream) })?;
+    Ok(())
+}
+
+/// Tensor-core variant of [`varlen_sdpa_fp16`] (head_dim 64, Volta HMMA.884 or Turing m16n8k8 by the
+/// stream's device; FP16 probabilities into the PV product).
+#[inline]
+pub fn varlen_sdpa_tc_fp16(desc: &OnecatVisionSdpaDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_vision_varlen_sdpa_tc_fp16(desc, stream) })?;
     Ok(())
 }
 

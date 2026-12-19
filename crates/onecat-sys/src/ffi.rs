@@ -7558,6 +7558,10 @@ unsafe extern "C" {
         desc: *const OnecatVisionSdpaDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_vision_varlen_sdpa_tc_fp16(
+        desc: *const OnecatVisionSdpaDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_vision_spatial_merge_fp16(
         desc: *const OnecatVisionSpatialMergeDesc,
         stream: OnecatStream,

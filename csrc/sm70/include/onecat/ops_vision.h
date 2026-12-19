@@ -96,6 +96,14 @@ typedef struct OnecatVisionSdpaDesc {
 OnecatStatus onecat_vision_varlen_sdpa_fp16(const OnecatVisionSdpaDesc* desc,
                                             OnecatStream stream);
 
+// Tensor-core variant of `onecat_vision_varlen_sdpa_fp16` (same descriptor and contract; FP32
+// accumulation, FP16 probabilities into the PV product): Volta HMMA.884 or Turing m16n8k8 kernel by
+// the stream's device. `head_dim` must be 64 (ONECAT_ERR_UNSUPPORTED otherwise); `q`, `k`, `v` and
+// `output` must be 16-byte aligned (ONECAT_ERR_INVALID_ARG otherwise). Tokens behind
+// `cu_seqlens[num_images]` are not written.
+OnecatStatus onecat_vision_varlen_sdpa_tc_fp16(const OnecatVisionSdpaDesc* desc,
+                                               OnecatStream stream);
+
 // Spatial patch merger (`[num_patches, hidden_size]` ->
 // `[num_patches / (m * m), m * m * hidden_size]` FP16).
 typedef struct OnecatVisionSpatialMergeDesc {

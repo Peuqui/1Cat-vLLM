@@ -18,7 +18,7 @@
      onecat-kv, onecat-vision, onecat-models   & Cache, SGLang RadixCache + Hybrid Snapshots, SM70 Vision Tower,
        |                                       Zero-Unsafe Modular Model Recipes <= 800 LOC/file + Shared blocks/*)
 [L2.5] crates/onecat-ops -> onecat-sys        (Safe typed GPU/Host/Pinned/P2P-LL wrappers; single-source FFI)
-       |  pure C ABI: csrc/sm70/include/onecat/*.h (292 symbols, ABI 20300 layout-checked structs, zero CUDA/Torch headers)
+       |  pure C ABI: csrc/sm70/include/onecat/*.h (353 symbols, ABI 20300 layout-checked structs, zero CUDA/Torch headers)
 [L2] csrc/sm70/kernels/{common,gemm,          (AOT sm_70 kernels across 8 capability families; max_lmem == 0B)
        attention,moe,norm_quant,ssm,spec_decode,vision}
        |

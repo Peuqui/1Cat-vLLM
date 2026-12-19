@@ -165,6 +165,7 @@ onecat_add_test_if_exists(test_moe_nvfp4_s6_frag75 "tests/test_moe_nvfp4_s6_frag
 onecat_add_test_if_exists(test_attn_ssm_spec "tests/test_attn_ssm_spec")
 onecat_add_test_if_exists(test_qwen4_v41_inkling "tests/test_qwen4_v41_inkling")
 onecat_add_test_if_exists(test_vision "tests/test_vision")
+onecat_add_test_if_exists(test_vision_attn_tc "tests/test_vision_attn_tc")
 onecat_add_test_if_exists(test_wna16 "tests/test_wna16")
 onecat_add_test_if_exists(test_gguf "tests/test_gguf")
 onecat_add_test_if_exists(test_prefix_numerics "tests/test_prefix_numerics")
