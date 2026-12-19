@@ -2,7 +2,7 @@
 // 1Cat-vLLM 2.3.0 — Multi-Architecture Native Backend Plugin Boundary.
 
 //! Architecture-aware native backend selection, dynamic library resolution, and
-//! capability discovery for `lib1cat_<arch>.so` plugins (`sm70`, `sm80`, `sm89`, `sm90`).
+//! capability discovery for `lib1cat_<arch>.so` plugins (`sm70`, `sm75`, `sm80`, `sm89`, `sm90`).
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 pub enum ArchBackend {
     /// NVIDIA Volta (`sm_70`, e.g., V100).
     Sm70,
+    /// NVIDIA Turing (`sm_75`, e.g., Quadro RTX 8000).
+    Sm75,
     /// NVIDIA Ampere (`sm_80` / `sm_86`, e.g., A100 / A10 / RTX 3090).
     Sm80,
     /// NVIDIA Ada Lovelace (`sm_89`, e.g., L40S / RTX 4090).
@@ -29,6 +31,7 @@ impl ArchBackend {
     pub const fn from_compute_capability(major: i32, minor: i32) -> Option<Self> {
         match (major, minor) {
             (7, 0) => Some(Self::Sm70),
+            (7, 5) => Some(Self::Sm75),
             (8, 0) | (8, 6) => Some(Self::Sm80),
             (8, 9) => Some(Self::Sm89),
             (9, 0) => Some(Self::Sm90),
@@ -41,6 +44,7 @@ impl ArchBackend {
     pub const fn arch_name(self) -> &'static str {
         match self {
             Self::Sm70 => "sm70",
+            Self::Sm75 => "sm75",
             Self::Sm80 => "sm80",
             Self::Sm89 => "sm89",
             Self::Sm90 => "sm90",
@@ -52,9 +56,21 @@ impl ArchBackend {
     pub const fn backend_lib_name(self) -> &'static str {
         match self {
             Self::Sm70 => "lib1cat_sm70.so",
+            Self::Sm75 => "lib1cat_sm75.so",
             Self::Sm80 => "lib1cat_sm80.so",
             Self::Sm89 => "lib1cat_sm89.so",
             Self::Sm90 => "lib1cat_sm90.so",
+        }
+    }
+
+    /// Environment variable naming the directory of this backend's library (the directory the
+    /// build links against), for the architectures that have one.
+    #[inline]
+    pub const fn lib_dir_env(self) -> Option<&'static str> {
+        match self {
+            Self::Sm70 => Some("ONECAT_SM70_LIB_DIR"),
+            Self::Sm75 => Some("ONECAT_SM75_LIB_DIR"),
+            Self::Sm80 | Self::Sm89 | Self::Sm90 => None,
         }
     }
 
@@ -63,6 +79,7 @@ impl ArchBackend {
     pub const fn min_sm(self) -> u32 {
         match self {
             Self::Sm70 => 70,
+            Self::Sm75 => 75,
             Self::Sm80 => 80,
             Self::Sm89 => 89,
             Self::Sm90 => 90,
@@ -74,6 +91,7 @@ impl ArchBackend {
     pub const fn max_sm(self) -> u32 {
         match self {
             Self::Sm70 => 70,
+            Self::Sm75 => 75,
             Self::Sm80 => 86,
             Self::Sm89 => 89,
             Self::Sm90 => 90,
@@ -131,7 +149,7 @@ impl BackendCapabilities {
     #[inline]
     pub const fn baseline_for_arch(arch: ArchBackend) -> Self {
         let bits = match arch {
-            ArchBackend::Sm70 => {
+            ArchBackend::Sm70 | ArchBackend::Sm75 => {
                 Self::WMMA_FP16
                     | Self::NVLINK_P2P_LL
                     | Self::FP8_EMULATED
@@ -211,13 +229,16 @@ impl BackendCapabilities {
 ///
 /// 1. Caller-provided `search_dirs` (in order)
 /// 2. `ONECAT_BACKEND_LIB_DIR` environment variable
-/// 3. `ONECAT_SM70_LIB_DIR` environment variable (when `arch == ArchBackend::Sm70`)
+/// 3. The architecture's own directory variable, `ArchBackend::lib_dir_env` (`ONECAT_SM70_LIB_DIR`
+///    for `Sm70`, `ONECAT_SM75_LIB_DIR` for `Sm75`; the other architectures have none)
 /// 4. Directory containing the running executable
 pub fn resolve_backend_library(arch: ArchBackend, search_dirs: &[PathBuf]) -> Option<PathBuf> {
     let backend_dir = std::env::var_os("ONECAT_BACKEND_LIB_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let sm70_dir = std::env::var_os("ONECAT_SM70_LIB_DIR")
+    let arch_dir = arch
+        .lib_dir_env()
+        .and_then(std::env::var_os)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let exe_dir = std::env::current_exe()
@@ -227,7 +248,7 @@ pub fn resolve_backend_library(arch: ArchBackend, search_dirs: &[PathBuf]) -> Op
         arch,
         search_dirs,
         backend_dir.as_deref(),
-        sm70_dir.as_deref(),
+        arch_dir.as_deref(),
         exe_dir.as_deref(),
     )
 }
@@ -237,18 +258,18 @@ pub fn resolve_backend_library_with_env(
     arch: ArchBackend,
     search_dirs: &[PathBuf],
     backend_dir_env: Option<&Path>,
-    sm70_dir_env: Option<&Path>,
+    arch_dir_env: Option<&Path>,
     exe_dir: Option<&Path>,
 ) -> Option<PathBuf> {
     let lib_name = arch.backend_lib_name();
-    let sm70_dir = sm70_dir_env.filter(|_| arch == ArchBackend::Sm70);
+    let arch_dir = arch_dir_env.filter(|_| arch.lib_dir_env().is_some());
     for dir in search_dirs.iter().map(PathBuf::as_path) {
         let candidate = dir.join(lib_name);
         if candidate.is_file() {
             return Some(candidate);
         }
     }
-    for dir in [backend_dir_env, sm70_dir, exe_dir].into_iter().flatten() {
+    for dir in [backend_dir_env, arch_dir, exe_dir].into_iter().flatten() {
         let candidate = dir.join(lib_name);
         if candidate.is_file() {
             return Some(candidate);
@@ -297,7 +318,11 @@ mod tests {
             Some(ArchBackend::Sm90)
         );
         assert_eq!(ArchBackend::from_compute_capability(6, 1), None);
-        assert_eq!(ArchBackend::from_compute_capability(7, 5), None);
+        assert_eq!(
+            ArchBackend::from_compute_capability(7, 5),
+            Some(ArchBackend::Sm75)
+        );
+        assert_eq!(ArchBackend::from_compute_capability(7, 2), None);
     }
 
     #[test]
@@ -306,6 +331,13 @@ mod tests {
         assert_eq!(ArchBackend::Sm70.backend_lib_name(), "lib1cat_sm70.so");
         assert_eq!(ArchBackend::Sm70.min_sm(), 70);
         assert_eq!(ArchBackend::Sm70.max_sm(), 70);
+
+        assert_eq!(ArchBackend::Sm75.arch_name(), "sm75");
+        assert_eq!(ArchBackend::Sm75.backend_lib_name(), "lib1cat_sm75.so");
+        assert_eq!(ArchBackend::Sm75.min_sm(), 75);
+        assert_eq!(ArchBackend::Sm75.max_sm(), 75);
+        assert_eq!(ArchBackend::Sm75.lib_dir_env(), Some("ONECAT_SM75_LIB_DIR"));
+        assert_eq!(ArchBackend::Sm90.lib_dir_env(), None);
 
         assert_eq!(ArchBackend::Sm80.backend_lib_name(), "lib1cat_sm80.so");
         assert_eq!(ArchBackend::Sm89.backend_lib_name(), "lib1cat_sm89.so");
@@ -410,5 +442,20 @@ mod tests {
         let _ = fs::remove_dir_all(&dir_backend);
         let _ = fs::remove_dir_all(&dir_sm70);
         let _ = fs::remove_dir_all(&dir_exe);
+    }
+
+    #[test]
+    fn resolve_backend_library_uses_the_turing_library_name_and_directory() {
+        let dir_sm75 = make_temp_dir("sm75");
+        let lib_sm75 = dir_sm75.join("lib1cat_sm75.so");
+        fs::write(&lib_sm75, b"sm75").expect("write sm75 lib");
+        let got =
+            resolve_backend_library_with_env(ArchBackend::Sm75, &[], None, Some(&dir_sm75), None);
+        assert_eq!(got, Some(lib_sm75));
+        // The Volta library name is not found in the Turing directory.
+        let got_sm70 =
+            resolve_backend_library_with_env(ArchBackend::Sm70, &[], None, Some(&dir_sm75), None);
+        assert_eq!(got_sm70, None);
+        let _ = fs::remove_dir_all(&dir_sm75);
     }
 }

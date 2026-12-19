@@ -68,26 +68,27 @@ fn build_doctor_report(
     let mut hints = Vec::new();
     let mut gpu_items = Vec::with_capacity(gpus.len());
     let mut has_idle_clock = false;
-    let mut has_non_sm70 = false;
-    let mut v3_plugin_targets: Vec<&'static str> = Vec::new();
+    let mut has_foreign_arch = false;
+    let mut plugin_targets: Vec<&'static str> = Vec::new();
 
     for g in gpus {
         let target_backend = ArchBackend::from_compute_capability(g.sm_major, g.sm_minor);
-        if g.sm_major != 7 || g.sm_minor != 0 {
-            has_non_sm70 = true;
+        // One library serves one architecture: a GPU is foreign when its backend is not the loaded one.
+        if target_backend.map(ArchBackend::arch_name) != Some(backend.arch_name.as_str()) {
+            has_foreign_arch = true;
             if let Some(target) = target_backend {
                 let lib = target.backend_lib_name();
-                if !v3_plugin_targets.contains(&lib) {
-                    v3_plugin_targets.push(lib);
+                if !plugin_targets.contains(&lib) {
+                    plugin_targets.push(lib);
                 }
                 warnings.push(format!(
-                    "GPU {} ({}) is SM{}.{}, expected SM70 (Tesla V100); matching v3.0 backend plugin target: {}",
-                    g.device_id, g.name, g.sm_major, g.sm_minor, lib
+                    "GPU {} ({}) is SM{}.{}, the loaded backend is {}; matching backend plugin target: {}",
+                    g.device_id, g.name, g.sm_major, g.sm_minor, backend.backend_lib, lib
                 ));
             } else {
                 warnings.push(format!(
-                    "GPU {} ({}) is SM{}.{}, expected SM70 (Tesla V100); no v3.0 backend plugin target defined",
-                    g.device_id, g.name, g.sm_major, g.sm_minor
+                    "GPU {} ({}) is SM{}.{}, the loaded backend is {}; no backend plugin target defined",
+                    g.device_id, g.name, g.sm_major, g.sm_minor, backend.backend_lib
                 ));
             }
         }
@@ -132,16 +133,17 @@ fn build_doctor_report(
             "Idle V100 GPUs drop to 135 MHz (P8). For peak low-latency serving, enable persistence and lock boost clocks: sudo nvidia-smi -pm 1 && sudo nvidia-smi -lgc 1380,1530".to_string()
         );
     }
-    if has_non_sm70 {
-        if v3_plugin_targets.is_empty() {
-            hints.push(
-                "1CatRT native AOT kernels target SM70 (Tesla V100). Use CUDA_VISIBLE_DEVICES to select only V100 GPUs on mixed-GPU hosts.".to_string()
-            );
+    if has_foreign_arch {
+        if plugin_targets.is_empty() {
+            hints.push(format!(
+                "1CatRT loaded {}; no backend plugin target is defined for the other GPU(s). Use CUDA_VISIBLE_DEVICES to select only GPUs this backend serves on mixed-GPU hosts.",
+                backend.backend_lib
+            ));
         } else {
             hints.push(format!(
-                "1CatRT ships native SM70 ({}) kernels; non-SM70 GPU(s) map to v3.0 backend plugin target(s): {}. Use CUDA_VISIBLE_DEVICES to select only V100 GPUs on mixed-GPU hosts.",
+                "1CatRT loaded {}; GPU(s) of another architecture map to backend plugin target(s): {}. Use CUDA_VISIBLE_DEVICES to select only GPUs this backend serves on mixed-GPU hosts.",
                 backend.backend_lib,
-                v3_plugin_targets.join(", ")
+                plugin_targets.join(", ")
             ));
         }
     }
@@ -161,7 +163,7 @@ fn build_doctor_report(
             "capabilities": cap_flags,
             "resolved_library_path": resolved_path_str,
         },
-        "healthy": !has_non_sm70 && gpus.iter().all(|g| g.ecc_uncorrected == 0),
+        "healthy": !has_foreign_arch && gpus.iter().all(|g| g.ecc_uncorrected == 0),
         "warnings": warnings,
         "hints": hints,
         "gpu_count": gpus.len(),
@@ -343,6 +345,45 @@ mod tests {
         assert!(sm90.contains(&"bf16_native"));
         assert!(sm90.contains(&"tma_wgmma"));
         assert!(!sm90.contains(&"fp8_emulated"));
+    }
+
+    #[test]
+    fn doctor_report_is_healthy_when_every_gpu_matches_the_turing_backend() {
+        let backend = BackendInfo {
+            abi_version: onecat_ops::ONECAT_ABI_VERSION,
+            min_sm: 75,
+            max_sm: 75,
+            caps_mask: BackendCapabilities::baseline_for_arch(ArchBackend::Sm75).bits(),
+            arch_name: "sm75".to_string(),
+            backend_lib: "lib1cat_sm75.so".to_string(),
+        };
+        let rtx = vec![
+            sample_gpu(0, "Quadro RTX 8000", 7, 5),
+            sample_gpu(1, "Quadro RTX 8000", 7, 5),
+        ];
+        let report =
+            build_doctor_report(onecat_ops::ONECAT_ABI_VERSION, &backend, None, &rtx, 1200);
+        assert_eq!(report.json_payload["healthy"], true);
+        assert!(report.warnings.is_empty());
+        assert_eq!(
+            report.json_payload["gpus"][0]["target_backend_lib"],
+            "lib1cat_sm75.so"
+        );
+
+        // A V100 next to the Turing GPUs is served by the other library.
+        let mixed = vec![
+            sample_gpu(0, "Quadro RTX 8000", 7, 5),
+            sample_gpu(1, "Tesla V100-SXM2-32GB", 7, 0),
+        ];
+        let report =
+            build_doctor_report(onecat_ops::ONECAT_ABI_VERSION, &backend, None, &mixed, 1200);
+        assert_eq!(report.json_payload["healthy"], false);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("lib1cat_sm70.so"))
+        );
     }
 
     #[test]
