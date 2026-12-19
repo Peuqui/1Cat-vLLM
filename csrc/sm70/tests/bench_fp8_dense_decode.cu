@@ -1,22 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
-// Microbenchmark of the dense MXFP8 decode GEMM at GLM-5.3-Flash shapes and M = 1 .. 16: the
-// tensor-core kernel (`launch_mx32_tc`, also at M = 1, where the library selects the GEMV) against
-//   gemv    the CUDA-core GEMV that served the layout before (a copy of its vec8 kernel, E8M0 bytes),
-//   qpn8    the V2 FP8-QPN8 tensor-core path (`onecat_gemm_fp8`, FP32 128 x 128 block scales: the
-//           best known tensor-core weight path of the library; it cannot hold 1 x 32 scales, so it
-//           shows the reachable time, not an alternative for MXFP8),
-//   stream  a read-only pass over the same bytes (codes + E8M0 scales): the memory floor.
+// Microbenchmark of the dense FP8 decode GEMM at GLM-5.3-Flash shapes and M = 1 .. 16: the
+// tensor-core kernel (`launch_fp8_tc`, also at M = 1, where the library selects the GEMV) against
+//   gemv    the CUDA-core GEMV that served the layout before (a copy of its vec8 kernel),
+//   qpn8    the V2 FP8-QPN8 tensor-core path (`onecat_gemm_fp8`, FP32 128 x 128 block scales, codes
+//           prepacked to the QPN8 fragment order). In the MXFP8 mode it cannot hold 1 x 32 scales,
+//           so it shows the reachable time, not an alternative; in the block mode it is the
+//           load-time-repack alternative of the direct kernel,
+//   stream  a read-only pass over the same bytes (codes + scales): the memory floor.
+// Mode "mx32" (default): E8M0 byte scales, one per row and 32 K. Mode "block": FP32 128 x 128 block
+// scales (layout FP8_BLOCK32), the format of the GLM shared experts and DSA projections.
 // Times are per call in microseconds (lower is better) from CUDA graphs that rotate over weight
 // copies (every call reads weights that are not in L2), alternating variants over `kRounds`
 // rounds, median of `kReplays` replays per round. Numerics: relative L2 error and largest absolute
 // error of the sampled output columns against an FP64 reference of the same quantised weights
 // (E4M3 codes x 2^(e - 127), FP16 activations).
 //
-// Usage: bench_fp8_mx32_dense [device] [shape-name-substring] [m,m,...]
+// Usage: bench_fp8_dense_decode [device] [shape-name-substring] [m,m,...] [mx32|block]
 
 #include "bench_int8_qpn8_common.hpp"
 #include "host_fp8.hpp"
-#include "kernels/gemm/fp8_mx32_tc.h"
+#include "kernels/gemm/fp8_dense_tc.h"
 #include "runtime/internal.hpp"
 
 namespace {
@@ -43,18 +46,18 @@ __device__ __forceinline__ float dot8(uint4 av, const float (&w)[8]) {
   return fmaf(a67.y, w[7], s);
 }
 
-template <int MaxM>
+template <int MaxM, typename ScaleT>
 __global__ __launch_bounds__(128, 4) void baseline_gemv_kernel(
     const half* __restrict__ input, const uint8_t* __restrict__ w_codes,
-    const uint8_t* __restrict__ w_scales, half* __restrict__ output, int m, int n,
-    int k) {
+    const ScaleT* __restrict__ w_scales, half* __restrict__ output, int m, int n,
+    int k, int block_n, int block_k, int num_kb) {
   const int lane = threadIdx.x & 31;
   const int col = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
   if (col >= n) return;
   const int k_vec = k >> 3;
-  const int nb = scale_row_block<uint8_t>(col, 1);
+  const int nb = scale_row_block<ScaleT>(col, block_n);
   const uint2* w_u2 = reinterpret_cast<const uint2*>(w_codes) + static_cast<size_t>(col) * k_vec;
-  const uint8_t* sc_row = w_scales + static_cast<size_t>(nb) * (k >> 5);
+  const ScaleT* sc_row = w_scales + static_cast<size_t>(nb) * num_kb;
   const int row_stride = static_cast<int>(gridDim.y) * MaxM;
   for (int row_base = static_cast<int>(blockIdx.y) * MaxM; row_base < m; row_base += row_stride) {
     const int m_rem = m - row_base;
@@ -64,7 +67,7 @@ __global__ __launch_bounds__(128, 4) void baseline_gemv_kernel(
     for (int r = 0; r < MaxM; ++r) acc[r] = 0.0f;
     for (int kv = lane; kv < k_vec; kv += 32) {
       const uint2 q = __ldcs(w_u2 + kv);
-      const float sc = block_scale_f32(__ldg(sc_row + scale_k_block<uint8_t>(kv << 3, 32))) * 256.0f;
+      const float sc = block_scale_f32(__ldg(sc_row + scale_k_block<ScaleT>(kv << 3, block_k))) * 256.0f;
       half2 h01, h23, h45, h67;
       onecat::sm70::fp8x4_linear_to_half2x2_unscaled(q.x, h01, h23);
       onecat::sm70::fp8x4_linear_to_half2x2_unscaled(q.y, h45, h67);
@@ -95,24 +98,31 @@ __global__ __launch_bounds__(128, 4) void baseline_gemv_kernel(
   }
 }
 
-OnecatStatus launch_baseline_gemv(const OnecatGemmFp8Desc* d, cudaStream_t stream) {
+template <typename ScaleT>
+OnecatStatus launch_baseline_gemv_t(const OnecatGemmFp8Desc* d, cudaStream_t stream) {
   const int threads = (d->n < 256) ? 32 : 128;
   const int warps = threads >> 5;
   const auto* in = static_cast<const half*>(d->input);
   const auto* codes = static_cast<const uint8_t*>(d->weight_codes);
-  const auto* scales = static_cast<const uint8_t*>(d->weight_scales);
+  const auto* scales = static_cast<const ScaleT*>(d->weight_scales);
   auto* out = static_cast<half*>(d->output);
+  const int num_kb = (d->k + d->block_k - 1) / d->block_k;
   if (d->m == 1) {
-    baseline_gemv_kernel<1><<<dim3((d->n + warps - 1) / warps, 1), threads, 0, stream>>>(
-        in, codes, scales, out, d->m, d->n, d->k);
+    baseline_gemv_kernel<1, ScaleT><<<dim3((d->n + warps - 1) / warps, 1), threads, 0, stream>>>(
+        in, codes, scales, out, d->m, d->n, d->k, d->block_n, d->block_k, num_kb);
   } else if (d->m <= 4) {
-    baseline_gemv_kernel<4><<<dim3((d->n + warps - 1) / warps, 1), threads, 0, stream>>>(
-        in, codes, scales, out, d->m, d->n, d->k);
+    baseline_gemv_kernel<4, ScaleT><<<dim3((d->n + warps - 1) / warps, 1), threads, 0, stream>>>(
+        in, codes, scales, out, d->m, d->n, d->k, d->block_n, d->block_k, num_kb);
   } else {
-    baseline_gemv_kernel<8><<<dim3((d->n + warps - 1) / warps, (d->m + 7) / 8), threads, 0, stream>>>(
-        in, codes, scales, out, d->m, d->n, d->k);
+    baseline_gemv_kernel<8, ScaleT><<<dim3((d->n + warps - 1) / warps, (d->m + 7) / 8), threads, 0, stream>>>(
+        in, codes, scales, out, d->m, d->n, d->k, d->block_n, d->block_k, num_kb);
   }
   return cudaGetLastError() == cudaSuccess ? ONECAT_OK : ONECAT_ERR_INTERNAL;
+}
+
+OnecatStatus launch_baseline_gemv(const OnecatGemmFp8Desc* d, cudaStream_t stream) {
+  return d->layout == ONECAT_LAYOUT_FP8_MX32 ? launch_baseline_gemv_t<uint8_t>(d, stream)
+                                             : launch_baseline_gemv_t<float>(d, stream);
 }
 
 // ---------------------------------------------------------------------------
@@ -158,9 +168,12 @@ struct Rng {
   }
 };
 
+bool g_block_mode = false;  // FP32 128 x 128 block scales instead of E8M0 bytes
+
 struct Weights {
   int n = 0, k = 0, copies = 0;
   std::vector<uint8_t> codes, e8m0;
+  std::vector<float> block_scales;  // [ceil(n / 128), ceil(k / 128)]
   std::vector<uint8_t*> d_codes, d_scales;
   std::vector<uint8_t*> d_qpn8_codes;
   std::vector<float*> d_qpn8_scales;
@@ -190,6 +203,7 @@ Weights make_weights(const Shape& s, OnecatStream stream, uint64_t seed) {
   const int nb128 = (s.n + 127) / 128, kb128 = (s.k + 127) / 128;
   std::vector<float> qpn8_scales(static_cast<size_t>(nb128) * kb128);
   for (auto& f : qpn8_scales) f = std::ldexp(1.0f, -11 + static_cast<int>(rng.next() % 4));
+  w.block_scales = qpn8_scales;
   const cudaStream_t cu = onecat::detail::unwrap_stream(stream);
   for (int c = 0; c < w.copies; ++c) {
     uint8_t *codes = nullptr, *scales = nullptr, *qcodes = nullptr;
@@ -237,15 +251,17 @@ struct Case {
     OnecatGemmFp8Desc d{};
     d.input = input;
     d.weight_codes = qpn8 ? w.d_qpn8_codes[copy] : w.d_codes[copy];
-    d.weight_scales = qpn8 ? static_cast<const void*>(w.d_qpn8_scales[copy])
-                           : static_cast<const void*>(w.d_scales[copy]);
+    const bool float_scales = qpn8 || g_block_mode;
+    d.weight_scales = float_scales ? static_cast<const void*>(w.d_qpn8_scales[copy])
+                                   : static_cast<const void*>(w.d_scales[copy]);
     d.output = out;
     d.m = m;
     d.n = w.n;
     d.k = w.k;
-    d.block_n = qpn8 ? 128 : 1;
-    d.block_k = qpn8 ? 128 : 32;
-    d.layout = qpn8 ? ONECAT_LAYOUT_FP8_QPN8 : ONECAT_LAYOUT_FP8_MX32;
+    d.block_n = float_scales ? 128 : 1;
+    d.block_k = float_scales ? 128 : 32;
+    d.layout = qpn8 ? ONECAT_LAYOUT_FP8_QPN8
+                    : (g_block_mode ? ONECAT_LAYOUT_FP8_BLOCK32 : ONECAT_LAYOUT_FP8_MX32);
     return d;
   }
 };
@@ -263,9 +279,9 @@ OnecatStatus run_variant(const Case& c, Variant v, int copy) {
       onecat::sm70::KernelArch arch = onecat::sm70::KernelArch::kSm70;
       CHECK_CU(onecat::sm70::current_kernel_arch(&arch));
       const auto path = arch == onecat::sm70::KernelArch::kSm75
-                            ? onecat::sm70::fp8_detail::Mx32DecodePath::kTensorCoreSm75
-                            : onecat::sm70::fp8_detail::Mx32DecodePath::kTensorCoreSm70;
-      return onecat::sm70::fp8_detail::launch_mx32_tc(&d, path, c.cu);
+                            ? onecat::sm70::fp8_detail::Fp8DecodePath::kTensorCoreSm75
+                            : onecat::sm70::fp8_detail::Fp8DecodePath::kTensorCoreSm70;
+      return onecat::sm70::fp8_detail::launch_fp8_tc(&d, path, c.cu);
     }
     case kQpn8: {
       const OnecatGemmFp8Desc d = c.desc(copy, true);
@@ -275,8 +291,12 @@ OnecatStatus run_variant(const Case& c, Variant v, int copy) {
       const size_t codes_vec = static_cast<size_t>(c.w.n) * c.w.k / 16;
       stream_read_kernel<<<640, 256, 0, c.cu>>>(reinterpret_cast<const uint4*>(c.w.d_codes[copy]),
                                                 codes_vec, c.sink);
-      const size_t scale_vec = c.w.e8m0.size() / 16;
-      stream_read_kernel<<<64, 256, 0, c.cu>>>(reinterpret_cast<const uint4*>(c.w.d_scales[copy]),
+      const bool block = g_block_mode;
+      const size_t scale_vec = std::max<size_t>(1, (block ? c.w.block_scales.size() * sizeof(float)
+                                                          : c.w.e8m0.size()) / 16);
+      const void* scale_ptr = block ? static_cast<const void*>(c.w.d_qpn8_scales[copy])
+                                    : static_cast<const void*>(c.w.d_scales[copy]);
+      stream_read_kernel<<<64, 256, 0, c.cu>>>(reinterpret_cast<const uint4*>(scale_ptr),
                                                scale_vec, c.sink);
       return ONECAT_OK;
     }
@@ -335,14 +355,15 @@ std::vector<half> read_out(const Case& c) {
 ErrorStats compare_to_reference(const Weights& w, int m, const std::vector<half>& h_in,
                                 const std::vector<half>& got, const std::vector<int>& cols) {
   double num = 0.0, den = 0.0, max_abs = 0.0;
-  const int nb = w.k / 32;
+  const int nb = w.k / 32, kb128 = (w.k + 127) / 128;
   for (int r = 0; r < m; ++r) {
     for (int col : cols) {
       double ref = 0.0;
       for (int p = 0; p < w.k; ++p) {
         ref += static_cast<double>(__half2float(h_in[static_cast<size_t>(r) * w.k + p])) *
                host_fp8::e4m3_to_f64(w.codes[static_cast<size_t>(col) * w.k + p]) *
-               host_fp8::e8m0_to_f64(w.e8m0[static_cast<size_t>(col) * nb + p / 32]);
+               (g_block_mode ? static_cast<double>(w.block_scales[static_cast<size_t>(col / 128) * kb128 + p / 128])
+                             : host_fp8::e8m0_to_f64(w.e8m0[static_cast<size_t>(col) * nb + p / 32]));
       }
       const double diff = static_cast<double>(__half2float(got[static_cast<size_t>(r) * w.n + col])) - ref;
       num += diff * diff;
@@ -373,10 +394,11 @@ int main(int argc, char** argv) {
       ms.push_back(std::atoi(tok));
     }
   }
+  g_block_mode = argc > 4 && std::string(argv[4]) == "block";
   OnecatDeviceInfo info{};
   CHECK_OK(onecat_device_query(device, &info));
-  std::printf("Device %d: %s (sm_%d%d); us per call, lower is better\n", device, info.name,
-              info.sm_major, info.sm_minor);
+  std::printf("Device %d: %s (sm_%d%d); %s scales; us per call, lower is better\n", device,
+              info.name, info.sm_major, info.sm_minor, g_block_mode ? "FP32 128x128 block" : "E8M0");
   CHECK_CU(cudaSetDevice(device));
   OnecatSession sess = nullptr;
   CHECK_OK(onecat_session_create(device, &sess));

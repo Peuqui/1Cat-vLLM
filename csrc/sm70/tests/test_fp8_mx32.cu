@@ -5,7 +5,7 @@
 // exponent byte (scale = 2^(e - 127)); `ONECAT_LAYOUT_FP8_BLOCK32` with block 1
 // x 32 reads the same scales as FP32. Both go through `onecat_gemm_fp8`. M = 1
 // runs the CUDA-core GEMV and M = 2..16 (and M > 16 without workspace) the
-// tensor-core kernel of fp8_mx32_tc*.cu, which sums in another order, so:
+// tensor-core kernel of fp8_dense_tc*.cu, which sums in another order, so:
 //
 //   - M = 1 and M > 16 with workspace (dequant + cuBLAS) must be byte-identical
 //     to the FP32-scale layout;
@@ -26,6 +26,8 @@
 //   T4  shapes off the tile grid (n not a multiple of 8 / 16, k % 128 != 0,
 //       k = 32) at M = 2 .. 24
 //   T5  the path selection (M = 1 GEMV, M >= 2 tensor cores per architecture)
+//   T6  block-scaled FP8 (layout FP8_BLOCK32, FP32 scales: the GLM shared experts and DSA
+//       projections 128 x 128, plus other block shapes), same limits
 //
 // `test_fp8_mx32 --bench` prints the per-call microbenchmark FP32 scales
 // against byte scales (CUDA graph, 10 rounds = 5 pairs alternating forward /
@@ -36,7 +38,7 @@
 #include "onecat/runtime.h"
 #include "onecat/types.h"
 #include "host_fp8.hpp"
-#include "../kernels/gemm/fp8_mx32_tc.h"
+#include "../kernels/gemm/fp8_dense_tc.h"
 
 #include <cuda_fp16.h>
 
@@ -193,7 +195,42 @@ struct Weight {
   std::vector<uint8_t> codes, e8m0;
   std::vector<float> fp32;
   DevBuf d_codes, d_e8m0, d_fp32;
+  // Block-scaled weight (layout FP8_BLOCK32, FP32 scales on a [ceil(n / block_n), ceil(k /
+  // block_k)] grid); block_n == 0 for the MXFP8 weights above.
+  int block_n = 0, block_k = 0;
+  std::vector<float> block_scales;
+  DevBuf d_block_scales;
 };
+
+// The exact scale of weight element (row, p), as the f64 reference applies it.
+double reference_scale(const Weight& w, int row, int p) {
+  if (w.block_n != 0) {
+    const int blocks_k = (w.k + w.block_k - 1) / w.block_k;
+    return static_cast<double>(
+        w.block_scales[static_cast<size_t>(row / w.block_n) * blocks_k + p / w.block_k]);
+  }
+  const double e = w.e8m0[static_cast<size_t>(row) * (w.k / kBlockK) + p / kBlockK];
+  return (e == 255) ? NAN : std::ldexp(1.0, static_cast<int>(e) - 127);
+}
+
+Weight make_block_weight(const Ctx& c, int n, int k, int block_n, int block_k, uint64_t seed) {
+  Weight w;
+  w.n = n;
+  w.k = k;
+  w.block_n = block_n;
+  w.block_k = block_k;
+  w.codes.resize(static_cast<size_t>(n) * k);
+  fill_codes(w.codes, seed);
+  Rng rng{seed + 1};
+  w.block_scales.resize(static_cast<size_t>((n + block_n - 1) / block_n) *
+                        ((k + block_k - 1) / block_k));
+  for (auto& f : w.block_scales) f = std::ldexp(1.0f, -12 + static_cast<int>(rng.next() % 5));
+  std::vector<uint8_t> padded(w.codes.size() + 16, 0);
+  std::copy(w.codes.begin(), w.codes.end(), padded.begin());
+  w.d_codes = make_dev(c, padded);
+  w.d_block_scales = make_dev(c, w.block_scales);
+  return w;
+}
 
 Weight make_weight(const Ctx& c, int n, int k, uint64_t seed,
                    size_t code_pad = 0) {
@@ -231,7 +268,8 @@ OnecatStatus run_gemm(const Ctx& c, const Weight& w, bool byte_scales,
   OnecatGemmFp8Desc d{};
   d.input = a.input->ptr;
   d.weight_codes = static_cast<const uint8_t*>(w.d_codes.ptr) + a.code_pad;
-  d.weight_scales = byte_scales ? w.d_e8m0.ptr : w.d_fp32.ptr;
+  d.weight_scales = w.block_n != 0 ? w.d_block_scales.ptr
+                                   : (byte_scales ? w.d_e8m0.ptr : w.d_fp32.ptr);
   d.bias = (a.bias != nullptr) ? a.bias->ptr : nullptr;
   d.output = out.ptr;
   d.workspace = (a.workspace != nullptr) ? a.workspace->ptr : nullptr;
@@ -239,9 +277,9 @@ OnecatStatus run_gemm(const Ctx& c, const Weight& w, bool byte_scales,
   d.m = a.m;
   d.n = w.n;
   d.k = w.k;
-  d.block_n = 1;
-  d.block_k = kBlockK;
-  d.layout = byte_scales ? ONECAT_LAYOUT_FP8_MX32 : ONECAT_LAYOUT_FP8_BLOCK32;
+  d.block_n = w.block_n != 0 ? w.block_n : 1;
+  d.block_k = w.block_n != 0 ? w.block_k : kBlockK;
+  d.layout = (byte_scales && w.block_n == 0) ? ONECAT_LAYOUT_FP8_MX32 : ONECAT_LAYOUT_FP8_BLOCK32;
   return onecat_gemm_fp8(c.sess, &d, c.stream);
 }
 
@@ -271,10 +309,7 @@ void check_reference(const Weight& w, int m, const std::vector<__half>& input,
       const int j = cols[ci];
       double acc = 0.0;
       for (int p = 0; p < w.k; ++p) {
-        const double e =
-            w.e8m0[static_cast<size_t>(j) * (w.k / kBlockK) + p / kBlockK];
-        const double scale =
-            (e == 255) ? NAN : std::ldexp(1.0, static_cast<int>(e) - 127);
+        const double scale = reference_scale(w, j, p);
         acc += static_cast<double>(
                    __half2float(input[static_cast<size_t>(r) * w.k + p])) *
                e4m3_to_f64(w.codes[static_cast<size_t>(j) * w.k + p]) * scale;
@@ -324,7 +359,7 @@ std::vector<__half> check_gemm(const Ctx& c, const Weight& w, const GemmArgs& a,
   MUST_OK(run_gemm(c, w, true, a, out_byte));
   MUST_OK(onecat_stream_sync(c.stream));
   const auto byte = download<__half>(c, out_byte, count);
-  if (a.m == 1 || (a.m > 16 && a.workspace != nullptr)) {
+  if (w.block_n == 0 && (a.m == 1 || (a.m > 16 && a.workspace != nullptr))) {
     DevBuf out_fp32(c.sess, count * sizeof(__half));
     MUST_OK(run_gemm(c, w, false, a, out_fp32));
     MUST_OK(onecat_stream_sync(c.stream));
@@ -525,24 +560,117 @@ void test_off_grid_shapes(const Ctx& c) {
 }
 
 // ---------------------------------------------------------------------------
+// T6: block-scaled FP8 (FP32 scales): the GLM shared experts and DSA projections, and shapes off
+// the block grid
+// ---------------------------------------------------------------------------
+
+void test_block_scaled(const Ctx& c) {
+  struct BlockShape {
+    const char* name;
+    int n, k, block_n, block_k;
+  };
+  const BlockShape shapes[] = {{"shared_gate_up 128x128", 4096, 4096, 128, 128},
+                               {"shared_down 128x128", 4096, 2048, 128, 128},
+                               {"dsa_o 128x128", 4096, 16384, 128, 128},
+                               {"dsa_q_b 128x128", 16384, 1536, 128, 128},
+                               {"dsa_q_a 128x128", 1536, 4096, 128, 128},
+                               {"dsa_kv_a 128x128", 512, 4096, 128, 128},
+                               {"n=1000 k=4096 128x128", 1000, 4096, 128, 128},
+                               {"n=37 k=96 32x32", 37, 96, 32, 32},
+                               {"n=130 k=160 64x64", 130, 160, 64, 64},
+                               {"n=129 k=4128 128x256", 129, 4128, 128, 256},
+                               {"n=20000 k=1536 1x32", 20000, 1536, 1, 32}};
+  uint64_t seed = 9000;
+  for (const BlockShape& s : shapes) {
+    const Weight w = make_block_weight(c, s.n, s.k, s.block_n, s.block_k, seed += 11);
+    const auto bias = random_half(s.n, seed + 1);
+    DevBuf d_bias = make_dev(c, bias);
+    for (int m : {2, 3, 5, 7, 8, 9, 16, 24}) {
+      const auto input = random_half(static_cast<size_t>(m) * s.k, seed + m);
+      DevBuf d_in = make_dev(c, input);
+      GemmArgs a;
+      a.m = m;
+      a.input = &d_in;
+      a.bias = (m & 1) ? &d_bias : nullptr;
+      const std::string label = std::string(s.name) + " M=" + std::to_string(m);
+      check_gemm(c, w, a, input, (m & 1) ? &bias : nullptr, label.c_str());
+    }
+  }
+  // Misaligned codes stay readable: the block-scaled layout falls back to the GEMV.
+  Weight w = make_block_weight(c, 4096, 4096, 128, 128, 77);
+  const auto input = random_half(static_cast<size_t>(7) * w.k, 31);
+  DevBuf d_in = make_dev(c, input);
+  GemmArgs a;
+  a.m = 7;
+  a.input = &d_in;
+  a.code_pad = 1;
+  // Shift the reference's codes by one byte to match the pointer given to the kernel.
+  w.codes.erase(w.codes.begin());
+  w.codes.push_back(0);
+  check_gemm(c, w, a, input, nullptr, "block misaligned codes M=7 (GEMV)");
+}
+
+// ---------------------------------------------------------------------------
 // T5: path selection (the single selection point of the MXFP8 decode)
 // ---------------------------------------------------------------------------
 
 void test_path_selection() {
   using onecat::sm70::KernelArch;
-  using onecat::sm70::fp8_detail::Mx32DecodePath;
-  using onecat::sm70::fp8_detail::select_mx32_decode_path;
-  for (KernelArch arch : {KernelArch::kSm70, KernelArch::kSm75}) {
-    const Mx32DecodePath tensor_cores =
-        arch == KernelArch::kSm75 ? Mx32DecodePath::kTensorCoreSm75
-                                  : Mx32DecodePath::kTensorCoreSm70;
-    EXPECT(select_mx32_decode_path(arch, 1) == Mx32DecodePath::kGemv,
-           "M = 1 is not on the GEMV");
-    for (int m : {2, 7, 8, 16, 17, 256}) {
-      EXPECT(select_mx32_decode_path(arch, m) == tensor_cores,
-             "M = %d is not on the tensor-core path of the architecture", m);
+  using onecat::sm70::fp8_detail::Fp8DecodePath;
+  using onecat::sm70::fp8_detail::select_fp8_decode_path;
+  // Only addresses are inspected; nothing is dereferenced.
+  alignas(16) static const uint8_t aligned_bytes[64] = {};
+  const void* aligned = aligned_bytes;
+  const void* misaligned = aligned_bytes + 1;
+  const struct {
+    OnecatQuantLayout layout;
+    int block_n, block_k;
+    const char* name;
+  } layouts[] = {{ONECAT_LAYOUT_FP8_MX32, 1, 32, "MX32"},
+                 {ONECAT_LAYOUT_FP8_BLOCK32, 128, 128, "BLOCK 128x128"},
+                 {ONECAT_LAYOUT_FP8_BLOCK32, 32, 32, "BLOCK 32x32"}};
+  for (const auto& l : layouts) {
+    OnecatGemmFp8Desc d{};
+    d.layout = l.layout;
+    d.block_n = l.block_n;
+    d.block_k = l.block_k;
+    d.n = 4096;
+    d.k = 4096;
+    d.weight_codes = aligned;
+    d.input = aligned;
+    for (KernelArch arch : {KernelArch::kSm70, KernelArch::kSm75}) {
+      const Fp8DecodePath tensor_cores = arch == KernelArch::kSm75
+                                             ? Fp8DecodePath::kTensorCoreSm75
+                                             : Fp8DecodePath::kTensorCoreSm70;
+      d.m = 1;
+      EXPECT(select_fp8_decode_path(arch, &d) == Fp8DecodePath::kGemv, "%s: M = 1 is not on the GEMV",
+             l.name);
+      for (int m : {2, 7, 8, 16, 17, 256}) {
+        d.m = m;
+        EXPECT(select_fp8_decode_path(arch, &d) == tensor_cores,
+               "%s: M = %d is not on the tensor-core path of the architecture", l.name, m);
+      }
     }
   }
+  // Block-scaled weights the kernels cannot read stay on the GEMV (MXFP8 is rejected by the launch).
+  OnecatGemmFp8Desc d{};
+  d.layout = ONECAT_LAYOUT_FP8_BLOCK32;
+  d.m = 7;
+  d.n = 4096;
+  d.k = 4096;
+  d.block_n = 128;
+  d.block_k = 128;
+  d.weight_codes = aligned;
+  d.input = aligned;
+  const KernelArch arch = KernelArch::kSm70;
+  d.weight_codes = misaligned;
+  EXPECT(select_fp8_decode_path(arch, &d) == Fp8DecodePath::kGemv, "misaligned codes not on the GEMV");
+  d.weight_codes = aligned;
+  d.k = 4112;
+  EXPECT(select_fp8_decode_path(arch, &d) == Fp8DecodePath::kGemv, "k %% 32 != 0 not on the GEMV");
+  d.k = 4096;
+  d.block_k = 48;
+  EXPECT(select_fp8_decode_path(arch, &d) == Fp8DecodePath::kGemv, "block_k = 48 not on the GEMV");
   std::printf("[ OK ] path selection\n");
 }
 
@@ -656,6 +784,7 @@ int main(int argc, char** argv) {
     test_glm_shapes(c);
     test_arguments(c);
     test_off_grid_shapes(c);
+    test_block_scaled(c);
     test_path_selection();
   }
   onecat_session_sync(c.sess);

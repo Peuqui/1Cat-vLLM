@@ -3,7 +3,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
 #include "fp8_gemm_common.cuh"
-#include "fp8_mx32_tc.h"
+#include "fp8_dense_tc.h"
 
 namespace {
 
@@ -484,15 +484,18 @@ OnecatStatus launch_fp8_direct_kernel(const OnecatGemmFp8Desc* desc,
     return check_kernel_launch("fp8_qpn8_hmma_sm70_kernel");
   }
 
-  // Blockwise row-major FP8 E4M3 (supports arbitrary 32x32, 128x128, etc.).
-  if (desc->layout == ONECAT_LAYOUT_FP8_MX32) {
+  // Row-major FP8 with block scales: tensor cores from M = 2 (select_fp8_decode_path), else the
+  // GEMV (supports arbitrary 32x32, 128x128, etc.).
+  if (desc->layout == ONECAT_LAYOUT_FP8_MX32 || desc->layout == ONECAT_LAYOUT_FP8_BLOCK32) {
     KernelArch arch = KernelArch::kSm70;
     const cudaError_t arch_err = current_kernel_arch(&arch);
     if (arch_err != cudaSuccess) {
-      return onecat::detail::check_cuda(arch_err, "mx32 decode dispatch (cudaGetDevice)");
+      return onecat::detail::check_cuda(arch_err, "fp8 decode dispatch (cudaGetDevice)");
     }
-    const Mx32DecodePath path = select_mx32_decode_path(arch, desc->m);
-    if (path != Mx32DecodePath::kGemv) return launch_mx32_tc(desc, path, stream);
+    const Fp8DecodePath path = select_fp8_decode_path(arch, desc);
+    if (path != Fp8DecodePath::kGemv) return launch_fp8_tc(desc, path, stream);
+  }
+  if (desc->layout == ONECAT_LAYOUT_FP8_MX32) {
     return launch_blockwise_gemv<uint8_t>(desc, block_n, block_k, num_kb,
                                           stream);
   }
