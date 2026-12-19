@@ -8,7 +8,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use onecat_plan::{
     DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, EngineConfig,
     HybridCheckpointLevelKind, PdRole, RadixEvictionPolicyKind, SchedulePolicyKind,
-    SchedulerPolicyConfig, StageLayout,
+    SchedulerPolicyConfig, ShortPromptChunking, StageLayout,
 };
 
 use crate::cache_cmd::resolve_auto_tp;
@@ -78,6 +78,16 @@ pub(crate) struct SchedulerCliArgs {
     /// Keeps the existing hardware requirements and restricted chunk size.
     #[arg(long)]
     pub(crate) compact_prefill_lane: bool,
+    /// Prefill chunk (tokens) for short prompts; needs --short-prompt-threshold and must not
+    /// exceed the prefill chunk the plan resolves. Aimed at pipeline parallelism (--pp > 1), where
+    /// short prompts can finish sooner in small chunks; long prompts keep the full
+    /// --prefill-chunk. Omitted: every prompt uses --prefill-chunk.
+    #[arg(long)]
+    pub(crate) short_prompt_chunk: Option<usize>,
+    /// Longest prompt (tokens, all prompt tokens count) that is prefilled in --short-prompt-chunk
+    /// pieces; needs --short-prompt-chunk.
+    #[arg(long)]
+    pub(crate) short_prompt_threshold: Option<usize>,
 }
 
 impl SchedulerCliArgs {
@@ -109,6 +119,10 @@ impl SchedulerCliArgs {
             pd_role: PdRole::parse_str(&self.pd_role)?,
             compact_prefill_lane: self.compact_prefill_lane,
             auto_l2_state_pool,
+            short_prompt_chunking: ShortPromptChunking::from_flags(
+                self.short_prompt_chunk,
+                self.short_prompt_threshold,
+            )?,
         };
         cfg.validate()?;
         Ok(cfg)

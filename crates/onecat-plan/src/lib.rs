@@ -62,6 +62,7 @@ pub mod scheduler_config;
 mod scratch_layout;
 #[cfg(test)]
 mod scratch_layout_tests;
+mod short_prompt_chunking;
 mod spec_drafter;
 mod spec_policy;
 #[cfg(test)]
@@ -147,6 +148,7 @@ pub use scratch_layout::{
     PersistentScratch, PhasedScratch, SCRATCH_ALIGN, ScratchLayout, ScratchLife, ScratchPhase,
     ScratchPlacement, ScratchSlot, ScratchSteps, scratch_aligned,
 };
+pub use short_prompt_chunking::ShortPromptChunking;
 pub use spec_drafter::{
     DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DraftRowProjection, DrafterEngineBytes, DrafterPlan,
     DrafterRankDims, Qpn8CopyBytes, SELECTOR_TOP_K, qpn8_copy_bytes, qpn8_serves,

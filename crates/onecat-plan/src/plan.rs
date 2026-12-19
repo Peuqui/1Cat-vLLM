@@ -471,6 +471,10 @@ impl SM70ExecutionPlan {
         )?;
         let resolved_max_concurrency = budget.max_concurrency;
         let resolved_prefill_chunk = budget.prefill_chunk;
+        // The planner may step the chunk down to fit VRAM; the cap is checked against that value.
+        if let Some(short) = scheduler.short_prompt_chunking {
+            short.validate(resolved_prefill_chunk)?;
+        }
         let vram = budget.vram;
         let prefill_lane = budget.prefill_lane;
         let pp_stages = budget.pp_stages;
@@ -789,3 +793,7 @@ mod glm5_tests;
 #[cfg(test)]
 #[path = "plan_mixed_stage_tests.rs"]
 mod mixed_stage_tests;
+
+#[cfg(test)]
+#[path = "plan_short_prompt_tests.rs"]
+mod short_prompt_tests;
