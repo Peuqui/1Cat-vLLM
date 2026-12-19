@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use onecat_ops::DeviceInfo;
 use serde_json::json;
 
-use super::{SpecAccelPolicy, pack_has_dflash2};
-use crate::{EngineConfig, ModelConfig};
+use super::{SpecAccelPolicy, pack_has_dflash2, probe_onecw_pack};
+use crate::{EngineConfig, ModelConfig, ModelFamily};
 
 fn v100_32gb(idx: i32) -> DeviceInfo {
     DeviceInfo {
@@ -57,6 +57,11 @@ impl Drop for TempDir {
 /// Writes a valid 80-byte `.1cw` v1 header + minimal JSON tensor manifest.
 fn write_minimal_onecw(path: &Path, tensor_names: &[&str]) {
     let tensors: Vec<_> = tensor_names.iter().map(|n| json!({ "name": n })).collect();
+    write_onecw_manifest(path, tensors);
+}
+
+/// Writes a valid 80-byte `.1cw` v1 header + a JSON manifest of the given tensor entries.
+fn write_onecw_manifest(path: &Path, tensors: Vec<serde_json::Value>) {
     let manifest = serde_json::to_vec(&json!({
         "format": "1cw-v1",
         "model_arch": "TestArch",
@@ -512,6 +517,49 @@ fn rsi0083_distinguishes_dflash2_selector_greedy_fallback_native_mtp_and_k0() {
     assert!(!plan_mtp.accel.lm_head.reason.contains("hot-vocab"));
 }
 
+/// Manifest entries of a DFlash2 pack: its meta and `fc`, and the selector tensors named in
+/// `selector` with their shapes.
+fn dflash2_manifest(selector: &[(&str, [i64; 2])]) -> Vec<serde_json::Value> {
+    let mut tensors = vec![
+        json!({ "name": "dflash2.meta" }),
+        json!({ "name": "dflash2.fc.weight" }),
+    ];
+    tensors.extend(
+        selector
+            .iter()
+            .map(|(name, shape)| json!({ "name": format!("dflash2.candidate_selector.{name}"), "shape": shape })),
+    );
+    tensors
+}
+
+#[test]
+fn the_probe_reads_the_selector_rank_from_the_hidden_projection_of_a_complete_selector() {
+    let complete = [
+        ("hidden_projection.weight", [256, 4096]),
+        ("predecessor_codebook", [154_880, 256]),
+        ("successor_codebook", [154_880, 256]),
+    ];
+    let with = TempDir::new("selector_rank_complete");
+    write_onecw_manifest(&with.0.join("rank0.1cw"), dflash2_manifest(&complete));
+    let probe = probe_onecw_pack(&with.0).unwrap();
+    assert!(probe.drafters.has_dflash2_selector);
+    assert_eq!(probe.df_selector_rank, 256);
+
+    // One codebook missing: no selector, so no rank to count buffers for.
+    let partial = TempDir::new("selector_rank_partial");
+    write_onecw_manifest(
+        &partial.0.join("rank0.1cw"),
+        dflash2_manifest(&complete[..2]),
+    );
+    let probe = probe_onecw_pack(&partial.0).unwrap();
+    assert!(!probe.drafters.has_dflash2_selector);
+    assert_eq!(probe.df_selector_rank, 0);
+
+    let without = TempDir::new("selector_rank_none");
+    write_onecw_manifest(&without.0.join("rank0.1cw"), dflash2_manifest(&[]));
+    assert_eq!(probe_onecw_pack(&without.0).unwrap().df_selector_rank, 0);
+}
+
 #[test]
 fn qwen35_dense_dflash2_profile_names_the_selector_draft_only_for_packs_with_the_selector() {
     use crate::LmHeadAccelPolicy;
@@ -579,7 +627,7 @@ fn locate_draft_dir_finds_the_sidecar_beside_and_inside_the_target_pack() {
     let pack = root.join("pack");
     fs::create_dir_all(&pack).unwrap();
     assert_eq!(
-        super::accel_spec::locate_draft_dir_with(&pack, None),
+        super::accel_spec::locate_draft_dir_with(ModelFamily::DeepseekV41, &pack, None),
         None,
         "no sidecar yet"
     );
@@ -587,13 +635,13 @@ fn locate_draft_dir_finds_the_sidecar_beside_and_inside_the_target_pack() {
     let beside = root.join("dsv41_dspark");
     fs::create_dir_all(&beside).unwrap();
     assert_eq!(
-        super::accel_spec::locate_draft_dir_with(&pack, None),
+        super::accel_spec::locate_draft_dir_with(ModelFamily::DeepseekV41, &pack, None),
         None,
         "a directory without rank0.1cw is no pack"
     );
     fs::write(beside.join("rank0.1cw"), b"x").unwrap();
     assert_eq!(
-        super::accel_spec::locate_draft_dir_with(&pack, None),
+        super::accel_spec::locate_draft_dir_with(ModelFamily::DeepseekV41, &pack, None),
         Some(beside)
     );
 
@@ -601,7 +649,7 @@ fn locate_draft_dir_finds_the_sidecar_beside_and_inside_the_target_pack() {
     fs::create_dir_all(&inside).unwrap();
     fs::write(inside.join("rank0.1cw"), b"x").unwrap();
     assert_eq!(
-        super::accel_spec::locate_draft_dir_with(&pack, None),
+        super::accel_spec::locate_draft_dir_with(ModelFamily::DeepseekV41, &pack, None),
         Some(inside),
         "the pack's own sidecar wins"
     );
@@ -622,14 +670,48 @@ fn locate_draft_dir_prefers_a_valid_explicit_directory() {
     fs::create_dir_all(&explicit).unwrap();
     fs::write(pack.join("dspark").join("rank0.1cw"), b"x").unwrap();
     assert_eq!(
-        super::accel_spec::locate_draft_dir_with(&pack, Some(explicit.clone())),
+        super::accel_spec::locate_draft_dir_with(
+            ModelFamily::DeepseekV41,
+            &pack,
+            Some(explicit.clone())
+        ),
         Some(pack.join("dspark")),
         "an explicit directory without rank0.1cw is skipped"
     );
     fs::write(explicit.join("rank0.1cw"), b"x").unwrap();
     assert_eq!(
-        super::accel_spec::locate_draft_dir_with(&pack, Some(explicit.clone())),
+        super::accel_spec::locate_draft_dir_with(
+            ModelFamily::DeepseekV41,
+            &pack,
+            Some(explicit.clone())
+        ),
         Some(explicit)
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A GLM pipeline pack keeps its drafter in `dflash2`; the DeepSeek sidecar names find nothing
+/// there and the GLM name finds nothing in a DeepSeek pack.
+#[test]
+fn locate_draft_dir_uses_the_sidecar_name_of_the_family() {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "onecat_locate_glm_{}_{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let pack = root.join("glm-pack");
+    for name in ["dflash2", "dspark"] {
+        fs::create_dir_all(pack.join(name)).unwrap();
+        fs::write(pack.join(name).join("rank0.1cw"), b"x").unwrap();
+    }
+    assert_eq!(
+        super::accel_spec::locate_draft_dir_with(ModelFamily::Glm5Next, &pack, None),
+        Some(pack.join("dflash2"))
+    );
+    assert_eq!(
+        super::accel_spec::locate_draft_dir_with(ModelFamily::DeepseekV41, &pack, None),
+        Some(pack.join("dspark"))
     );
     let _ = fs::remove_dir_all(&root);
 }

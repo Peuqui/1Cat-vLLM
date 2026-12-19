@@ -5,9 +5,11 @@
 use onecat_ops::DeviceInfo;
 
 use super::*;
+use crate::accel::SpecAccelPolicy;
 use crate::backend::ArchBackend;
 use crate::fixtures::deepseek_config;
 use crate::plan::SM70ExecutionPlan;
+use crate::spec_drafter::SpecBudget;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -171,7 +173,7 @@ fn a_stage_holds_the_embedding_or_the_head_only_where_the_model_has_them() {
         compute_generic_vram_budget(
             &pipeline_config(4),
             &model,
-            (SpecAccelPolicy::None, 0),
+            SpecBudget::new(SpecAccelPolicy::None, 0),
             1,
             4096,
             share,
