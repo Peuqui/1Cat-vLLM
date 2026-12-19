@@ -3,6 +3,7 @@
 // 100% Pure AOT SM70 CUDA — ZERO Triton JIT, ZERO getenv, LOCAL == 0.
 
 #include "gdn_common.cuh"
+#include "../common/device_caps.hpp"
 
 #include <atomic>
 #include <mutex>
@@ -1398,21 +1399,43 @@ OnecatStatus try_launch_gdn_chunk_prefill_impl(const OnecatGdnStepDesc* desc,
   static std::mutex rec_smem_mu;
   static std::atomic<uint32_t> rec_smem_mask{0u};
   int cur_dev = target_dev;
-  if (cur_dev < 0) cudaGetDevice(&cur_dev);
+  if (cur_dev < 0) cudaGetDevice(&cur_dev);  // a failure leaves -1: device_caps() reports it below
+  const onecat::sm70::DeviceCaps caps = onecat::sm70::device_caps(cur_dev);
+  if (!caps.valid) {
+    onecat::detail::set_last_error(
+        "onecat_gdn_forward: capabilities of device %d unavailable (%s)",
+        cur_dev, cudaGetErrorString(caps.query_error));
+    return ONECAT_ERR_CUDA;
+  }
+  // The two-slice plan (mode 4) needs more than 64 KB of shared memory, which
+  // Turing does not offer; there mode 2 (bv=32, 4 CTAs per head) takes over.
+  const bool dual_slice_fits = caps.max_smem_optin >= kRecSmem2;
   const uint32_t dev_bit = 1u << (cur_dev & 31);
   if ((rec_smem_mask.load(std::memory_order_acquire) & dev_bit) == 0u) {
     std::lock_guard<std::mutex> lock(rec_smem_mu);
     if ((rec_smem_mask.load(std::memory_order_relaxed) & dev_bit) == 0u) {
-      auto set_smem = [](const void* fn, size_t bytes) {
-        cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             static_cast<int>(bytes));
+      // The device is marked as configured only after every attribute was
+      // applied, so a failed call is reported now and retried on the next call.
+      cudaError_t attr_err = cudaSuccess;
+      auto set_smem = [&attr_err](const void* fn, size_t bytes) {
+        const cudaError_t carve = cudaFuncSetAttribute(
+            fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        const cudaError_t dyn = cudaFuncSetAttribute(
+            fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(bytes));
+        if (attr_err == cudaSuccess) attr_err = (carve != cudaSuccess) ? carve : dyn;
       };
       set_smem(reinterpret_cast<const void*>(gdn_chunk_recurrent_sm70_kernel<StateVK, 0>), kRecSmem1);
       set_smem(reinterpret_cast<const void*>(gdn_chunk_recurrent_sm70_kernel<StateVK, 1>), kRecSmem1);
       set_smem(reinterpret_cast<const void*>(gdn_chunk_recurrent_sm70_kernel<StateVK, 2>), kRecSmem1);
       set_smem(reinterpret_cast<const void*>(gdn_chunk_recurrent_sm70_kernel<StateVK, 3>), kRecSmem1);
-      set_smem(reinterpret_cast<const void*>(gdn_chunk_recurrent_sm70_kernel<StateVK, 4>), kRecSmem2);
+      if (dual_slice_fits) {
+        set_smem(reinterpret_cast<const void*>(gdn_chunk_recurrent_sm70_kernel<StateVK, 4>), kRecSmem2);
+      }
+      if (attr_err != cudaSuccess) {
+        return onecat::detail::check_cuda(attr_err,
+                                          "onecat_gdn_forward(recurrent smem attributes)");
+      }
       rec_smem_mask.fetch_or(dev_bit, std::memory_order_release);
     }
   }
@@ -1428,7 +1451,7 @@ OnecatStatus try_launch_gdn_chunk_prefill_impl(const OnecatGdnStepDesc* desc,
     launch_rec.template operator()<0>(dim3(80u, 1u));
   } else if (desc->num_v_heads == 8 && desc->num_seqs == 1) {
     launch_rec.template operator()<3>(dim3(80u, 1u));
-  } else if (desc->num_v_heads == 24 && desc->num_seqs == 1) {
+  } else if (desc->num_v_heads == 24 && desc->num_seqs == 1 && dual_slice_fits) {
     launch_rec.template operator()<4>(dim3(80u, 1u));
   } else if (desc->num_seqs == 1 && desc->num_v_heads <= 10) {
     launch_rec.template operator()<1>(
