@@ -19,7 +19,7 @@ use onecat_ops::{
     stream_sync,
 };
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
-use onecat_weights::{LoadTimings, WeightArena};
+use onecat_weights::{LoadTimings, SharedHostTensors, WeightArena};
 use tracing::{error, info};
 
 use crate::request::TokenLogprobInfo;
@@ -338,6 +338,8 @@ impl LocalPpStagePool {
         let tp_barrier = Arc::new(Barrier::new(world_size));
         let graph_abort = Arc::new(AtomicBool::new(false));
         let recv_ok = Arc::new(AtomicBool::new(true));
+        // The stage's ranks are threads of this process: a host tensor they all hold alike is pinned once.
+        let host_shared = Arc::new(SharedHostTensors::default());
         let (init_tx, init_rx) = std_mpsc::channel::<Result<StageRankInit>>();
         let cmd_bus = Arc::new(StageCmdBus::new(world_size));
         let (all_done_tx, done_rx) = std_mpsc::channel::<RankDone>();
@@ -368,6 +370,7 @@ impl LocalPpStagePool {
                 tp_barrier: Arc::clone(&tp_barrier),
                 graph_abort: Arc::clone(&graph_abort),
                 recv_ok: Arc::clone(&recv_ok),
+                host_shared: Arc::clone(&host_shared),
                 init_tx: init_tx.clone(),
                 cmd_bus: cmd_bus_c,
                 done_tx,
@@ -626,6 +629,7 @@ struct SpawnRank {
     tp_barrier: Arc<Barrier>,
     graph_abort: Arc<AtomicBool>,
     recv_ok: Arc<AtomicBool>,
+    host_shared: Arc<SharedHostTensors>,
     init_tx: std_mpsc::Sender<Result<StageRankInit>>,
     cmd_bus: Arc<StageCmdBus>,
     done_tx: std_mpsc::Sender<RankDone>,
@@ -654,6 +658,7 @@ impl PipelineStageVisitor for SpawnRank {
                     self.tp_barrier,
                     self.graph_abort,
                     self.recv_ok,
+                    self.host_shared,
                     self.init_tx,
                     self.cmd_bus,
                     self.done_tx,
@@ -693,6 +698,7 @@ fn stage_rank_worker_main<R: PipelineStage>(
     tp_barrier: Arc<Barrier>,
     graph_abort: Arc<AtomicBool>,
     recv_ok: Arc<AtomicBool>,
+    host_shared: Arc<SharedHostTensors>,
     init_tx: std_mpsc::Sender<Result<StageRankInit>>,
     cmd_bus: Arc<StageCmdBus>,
     done_tx: std_mpsc::Sender<RankDone>,
@@ -710,6 +716,7 @@ fn stage_rank_worker_main<R: PipelineStage>(
         &plan,
         &tp_barrier,
         &graph_abort,
+        &host_shared,
         build_runner,
     )
     .and_then(|init| Ok((init, new_stage_async_state(&sess)?)));

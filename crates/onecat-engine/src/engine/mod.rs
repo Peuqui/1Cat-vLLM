@@ -39,6 +39,7 @@ use onecat_plan::{
     BackendCapabilities, EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan,
     SchedulerPolicyConfig, SpecAccelPolicy,
 };
+use onecat_weights::SharedHostTensors;
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{info, warn};
 
@@ -225,6 +226,8 @@ impl OnecatEngine {
         let mtp_graph_abort = Arc::new(AtomicBool::new(false));
         let lockstep_failed_gen = Arc::new(AtomicU64::new(0));
         let shared_host_kv = SharedHostKvRegistry::new();
+        // The ranks are threads of this process: a host tensor they all hold alike is pinned once.
+        let host_shared = Arc::new(SharedHostTensors::default());
         let (init_tx, init_rx) = std_mpsc::channel::<Result<RankInitReport>>();
         let mut starting = StartingRanks {
             pp_stage: config.pp_stage,
@@ -257,6 +260,7 @@ impl OnecatEngine {
             let mtp_abort_clone = Arc::clone(&mtp_graph_abort);
             let lockstep_failed_gen_clone = Arc::clone(&lockstep_failed_gen);
             let shared_host_kv_clone = Arc::clone(&shared_host_kv);
+            let host_shared_clone = Arc::clone(&host_shared);
             let init_tx_clone = init_tx.clone();
 
             let handle = thread::Builder::new()
@@ -280,6 +284,7 @@ impl OnecatEngine {
                         mtp_abort_clone,
                         lockstep_failed_gen_clone,
                         shared_host_kv_clone,
+                        host_shared_clone,
                         init_tx_clone,
                         cmd_rx,
                         done_tx,
