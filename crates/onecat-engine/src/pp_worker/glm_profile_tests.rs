@@ -11,6 +11,12 @@
 //   (German, English, code, mathematics), each as plain text and as a chat turn with thinking,
 //   200 tokens greedy, six drafts per round.
 //
+// `acceptance_over_mixed_prompts` also writes the generated tokens and texts per prompt to
+// `ACCEPTANCE_TEXTS` (one record per prompt; see `write_texts`), so two runs of different builds can
+// be compared character by character. With `ACCEPTANCE_MARGINS` set the gap between the two best
+// logits of every generated token is recorded too; that costs a logit read-back per round, so the
+// round times of such a run are not measurements.
+//
 // Environment: as `glm_spec_tests.rs`. Run one test per process.
 
 use std::path::Path;
@@ -20,7 +26,7 @@ use anyhow::{Context, Result, ensure};
 use onecat_plan::test_env;
 use tokenizers::Tokenizer;
 
-use super::glm_spec_rig::{DRAFTS, Rig, RigPaths, RoundTimes, rig_paths};
+use super::glm_spec_rig::{DRAFTS, Rig, RigPaths, RoundTimes, Top2, rig_paths};
 
 const GENERATED: usize = 200;
 /// The step size of the rig bounds the prompt (`MAX_STEP_TOKENS` of the rig is 64).
@@ -163,6 +169,9 @@ fn report_rounds(label: &str, times: &[RoundTimes]) {
 struct Sequence {
     prompt_len: usize,
     tokens: Vec<i32>,
+    /// The two best logits behind each token (`None` for the prefill's token and when the rig does
+    /// not read the margins).
+    tops: Vec<Option<Top2>>,
     drafts: Option<Vec<i32>>,
 }
 
@@ -172,6 +181,7 @@ impl Sequence {
         Ok(Self {
             prompt_len: prompt.len(),
             tokens: vec![first],
+            tops: vec![None],
             drafts,
         })
     }
@@ -188,6 +198,8 @@ impl Sequence {
         input.extend(self.drafts.take().context("the drafter gave no drafts")?);
         let (result, kept) = rig.verify_round(&input, self.anchor(), true, None)?;
         self.tokens.extend_from_slice(&result.tokens[..kept]);
+        self.tops
+            .extend((0..kept).map(|row| result.margins.get(row).copied()));
         self.drafts = result.drafts;
         Ok((kept, result.times))
     }
@@ -195,8 +207,9 @@ impl Sequence {
     /// One plain decode step and its wall time (ms).
     fn step(&mut self, rig: &mut Rig) -> Result<f64> {
         let started = Instant::now();
-        let (next, _) = rig.plain_step(self.tokens[self.tokens.len() - 1], self.anchor())?;
+        let (next, top) = rig.plain_step(self.tokens[self.tokens.len() - 1], self.anchor())?;
         self.tokens.push(next);
+        self.tops.push(top);
         Ok(started.elapsed().as_secs_f64() * 1000.0)
     }
 }
@@ -259,6 +272,10 @@ struct PromptRun {
     accepted: Vec<usize>,
     times: Vec<RoundTimes>,
     ended: bool,
+    /// The generated tokens (the first comes from the prefill) and the gap between the two best
+    /// logits behind each.
+    tokens: Vec<i32>,
+    gaps: Vec<Option<f32>>,
 }
 
 impl PromptRun {
@@ -311,6 +328,8 @@ fn run_prompt(rig: &mut Rig, label: &str, prompt: &[i32], end_ids: &[i32]) -> Re
         accepted: Vec::new(),
         times: Vec::new(),
         ended: false,
+        tokens: Vec::new(),
+        gaps: Vec::new(),
     };
     while sequence.tokens.len() < GENERATED + 1 {
         let (kept, times) = sequence.round(rig)?;
@@ -318,6 +337,8 @@ fn run_prompt(rig: &mut Rig, label: &str, prompt: &[i32], end_ids: &[i32]) -> Re
         run.times.push(times);
     }
     run.ended = sequence.tokens.iter().any(|t| end_ids.contains(t));
+    run.gaps = sequence.tops.iter().map(|top| top.map(|t| t.gap)).collect();
+    run.tokens = sequence.tokens;
     Ok(run)
 }
 
@@ -370,14 +391,46 @@ fn summarize(form: &str, runs: &[PromptRun]) {
     );
 }
 
+/// One record per prompt in the texts file: a header line `### <form> | <label>`, the token ids,
+/// the gap of the two best logits per token (`-` where unknown) and the decoded text as one Rust
+/// debug string.
+fn write_texts(
+    out: &mut impl std::io::Write,
+    tokenizer: &Tokenizer,
+    form: &str,
+    runs: &[PromptRun],
+) -> Result<()> {
+    for run in runs {
+        let ids: Vec<u32> = run.tokens.iter().map(|&t| t as u32).collect();
+        let text = tokenizer
+            .decode(&ids, false)
+            .map_err(|err| anyhow::anyhow!("tokenizer: {err}"))?;
+        let gaps: Vec<String> = run
+            .gaps
+            .iter()
+            .map(|gap| gap.map_or("-".to_string(), |g| format!("{g:.4}")))
+            .collect();
+        writeln!(out, "### {form} | {}", run.label)?;
+        writeln!(out, "tokens: {:?}", run.tokens)?;
+        writeln!(out, "gaps: {}", gaps.join(" "))?;
+        writeln!(out, "text: {text:?}")?;
+    }
+    Ok(())
+}
+
 /// How a prompt text becomes the text the model is given.
 type Render = fn(&str) -> String;
 
 #[test]
 #[ignore = "needs PP_TAPS_TEST_DEVICES, GLM_PACKS_DIR, GLM_CHECKPOINT_DIR, GLM_DFLASH2_EMBED_PACK_DIR: five cards, the stage packs and the drafter pack"]
 fn acceptance_over_mixed_prompts() -> Result<()> {
+    let texts_path = test_env::require_path("ACCEPTANCE_TEXTS")?;
     let paths = rig_paths()?;
+    let tokenizer = Tokenizer::from_file(paths.checkpoint.join("tokenizer.json"))
+        .map_err(|err| anyhow::anyhow!("tokenizer: {err}"))?;
+    let mut texts = std::io::BufWriter::new(std::fs::File::create(&texts_path)?);
     let mut rig = Rig::load(&paths, DRAFTS, true)?;
+    rig.margins = std::env::var_os("ACCEPTANCE_MARGINS").is_some();
     rig.capture_verify_graphs()?;
     // The checkpoint's end-of-turn tokens (generation_config.json): a run that meets one goes on
     // with text the model would not have written.
@@ -395,6 +448,7 @@ fn acceptance_over_mixed_prompts() -> Result<()> {
             runs.push(run);
         }
         summarize(form, &runs);
+        write_texts(&mut texts, &tokenizer, form, &runs)?;
     }
     Ok(())
 }
