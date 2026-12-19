@@ -213,6 +213,18 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_mla_latent_tc.cu")
   target_link_libraries(bench_mla_latent_tc PRIVATE 1cat_sm70 CUDA::cudart pthread)
 endif()
 
+# Benchmark (not a CTest): MXFP8 decode GEMM on tensor cores against the former CUDA-core GEMV, the FP8-QPN8 path and the memory floor.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_fp8_mx32_dense.cu")
+  add_executable(bench_fp8_mx32_dense tests/bench_fp8_mx32_dense.cu)
+  target_include_directories(bench_fp8_mx32_dense PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(bench_fp8_mx32_dense PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
+  set_target_properties(bench_fp8_mx32_dense PROPERTIES
+    CUDA_ARCHITECTURES "70;75" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_fp8_mx32_dense PRIVATE 1cat_sm70 CUDA::cudart pthread)
+endif()
+
 # Benchmark (not a CTest): Turing m16n8k8 against the Volta m8n8k4 kernel of the INT8-QPN8 drafter GEMMs, error table + timing.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_int8_qpn8_gen_k_sm75.cu")
   add_executable(bench_int8_qpn8_gen_k_sm75 tests/bench_int8_qpn8_gen_k_sm75.cu)

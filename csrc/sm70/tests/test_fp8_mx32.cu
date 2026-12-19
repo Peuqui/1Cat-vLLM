@@ -3,16 +3,29 @@
 //
 // `ONECAT_LAYOUT_FP8_MX32` keeps the E8M0 scale of every 1 x 32 block as one
 // exponent byte (scale = 2^(e - 127)); `ONECAT_LAYOUT_FP8_BLOCK32` with block 1
-// x 32 reads the same scales as FP32. Both layouts go through `onecat_gemm_fp8`
-// and must give identical FP16 output bytes:
+// x 32 reads the same scales as FP32. Both go through `onecat_gemm_fp8`. M = 1
+// runs the CUDA-core GEMV and M = 2..16 (and M > 16 without workspace) the
+// tensor-core kernel of fp8_mx32_tc*.cu, which sums in another order, so:
 //
-//   T1  every E8M0 value 0..255 (2^-127 subnormal, 2^127, NaN) at M = 1 and M =
-//   64 T2  the GLM-5.3-Flash MXFP8 shapes (lm_head, KDA qkv / o, dense MLP) at
-//   decode, verify and
-//       prefill row counts, with and without bias, direct and dequant + cuBLAS
-//       paths, plus a misaligned weight pointer (scalar kernels); sampled
-//       columns against an f64 reference
-//   T3  argument checks (block shape, k % 32)
+//   - M = 1 and M > 16 with workspace (dequant + cuBLAS) must be byte-identical
+//     to the FP32-scale layout;
+//   - every other case is checked against an f64 reference of the same
+//     quantised weights: relative L2 error <= kMaxRelL2 and every sampled output
+//     within kMaxElementRel. The bound is the FP16 rounding of the output (at
+//     most 2^-11 = 4.9e-4 relative per element, rms 2.8e-4 for uniform
+//     mantissas, measured 2.0e-4 without bias and up to 4.9e-4 on bias-dominated
+//     outputs); the FP32 accumulation of both architectures (Volta m8n8k4,
+//     Turing m16n8k8 take exact FP16 operands) adds below 1e-6 at K = 16384, so
+//     one limit serves both. A wrong kernel misses it by orders of magnitude.
+//
+//   T1  every E8M0 value 0..255 (2^-127 subnormal, 2^127, NaN) at M = 1, 7, 64
+//   T2  the GLM-5.3-Flash MXFP8 shapes (lm_head, KDA qkv / o, dense MLP) at
+//       decode, verify and prefill row counts, with and without bias, direct
+//       and dequant + cuBLAS paths
+//   T3  argument checks (block shape, k % 32, misaligned codes at M >= 2)
+//   T4  shapes off the tile grid (n not a multiple of 8 / 16, k % 128 != 0,
+//       k = 32) at M = 2 .. 24
+//   T5  the path selection (M = 1 GEMV, M >= 2 tensor cores per architecture)
 //
 // `test_fp8_mx32 --bench` prints the per-call microbenchmark FP32 scales
 // against byte scales (CUDA graph, 10 rounds = 5 pairs alternating forward /
@@ -23,6 +36,7 @@
 #include "onecat/runtime.h"
 #include "onecat/types.h"
 #include "host_fp8.hpp"
+#include "../kernels/gemm/fp8_mx32_tc.h"
 
 #include <cuda_fp16.h>
 
@@ -62,6 +76,8 @@ int g_failures = 0;
   } while (0)
 
 constexpr int kBlockK = 32;
+constexpr double kMaxRelL2 = 6.0e-4;
+constexpr double kMaxElementRel = 3.0e-3;
 
 struct Ctx {
   OnecatSession sess = nullptr;
@@ -236,33 +252,9 @@ std::vector<__half> random_half(size_t count, uint64_t seed) {
   return v;
 }
 
-// Byte-for-byte equality of the two layouts; returns the byte-scale output.
-std::vector<__half> check_equal(const Ctx& c, const Weight& w,
-                                const GemmArgs& a, const char* label) {
-  const size_t count = static_cast<size_t>(a.m) * w.n;
-  DevBuf out_fp32(c.sess, count * sizeof(__half));
-  DevBuf out_byte(c.sess, count * sizeof(__half));
-  MUST_OK(run_gemm(c, w, false, a, out_fp32));
-  MUST_OK(run_gemm(c, w, true, a, out_byte));
-  MUST_OK(onecat_stream_sync(c.stream));
-  const auto fp32 = download<__half>(c, out_fp32, count);
-  const auto byte = download<__half>(c, out_byte, count);
-  size_t diff = 0;
-  for (size_t i = 0; i < count; ++i) {
-    uint16_t x, y;
-    std::memcpy(&x, &fp32[i], 2);
-    std::memcpy(&y, &byte[i], 2);
-    diff += (x != y);
-  }
-  EXPECT(diff == 0,
-         "%s: %zu of %zu outputs differ between FP32 and byte scales", label,
-         diff, count);
-  std::printf("[%s] %-46s %zu outputs byte-identical\n",
-              diff == 0 ? " OK " : "FAIL", label, count);
-  return byte;
-}
-
-// Sampled columns of the byte-scale output against an f64 reference.
+// Sampled columns of `out` against an f64 reference of the same quantised
+// weights: relative L2 error and per-element bound. Outputs whose reference is
+// not finite or leaves the FP16 range are not comparable (edge scales).
 void check_reference(const Weight& w, int m, const std::vector<__half>& input,
                      const std::vector<__half>* bias,
                      const std::vector<__half>& out, const char* label) {
@@ -293,27 +285,62 @@ void check_reference(const Weight& w, int m, const std::vector<__half>& input,
     }
   }
   mean_abs /= static_cast<double>(ref.size());
-  size_t bad = 0, nan_cols = 0;
+  size_t bad = 0, skipped = 0;
+  double err2 = 0.0, ref2 = 0.0;
   for (int r = 0; r < m; ++r) {
     for (size_t ci = 0; ci < cols.size(); ++ci) {
       const double want = ref[static_cast<size_t>(r) * cols.size() + ci];
       const double got = static_cast<double>(
           __half2float(out[static_cast<size_t>(r) * w.n + cols[ci]]));
       if (!std::isfinite(want) || std::fabs(want) > 6.0e4) {
-        ++nan_cols;  // edge scales (NaN, 2^127): not comparable, covered by
-                     // byte equality
+        ++skipped;
         continue;
       }
-      if (std::fabs(got - want) > 3e-3 * std::max(std::fabs(want), mean_abs))
+      err2 += (got - want) * (got - want);
+      ref2 += want * want;
+      if (!(std::fabs(got - want) <=
+            kMaxElementRel * std::max(std::fabs(want), mean_abs)))
         ++bad;
     }
   }
-  EXPECT(bad == 0,
-         "%s: %zu sampled outputs off the f64 reference (mean |ref| %.3e)",
-         label, bad, mean_abs);
-  std::printf(
-      "[%s] %-46s %zu sampled outputs vs f64 (%zu edge-scale skipped)\n",
-      bad == 0 ? " OK " : "FAIL", label, ref.size(), nan_cols);
+  const double rel_l2 = ref2 > 0.0 ? std::sqrt(err2 / ref2) : 0.0;
+  EXPECT(bad == 0, "%s: %zu sampled outputs off the f64 reference", label, bad);
+  EXPECT(rel_l2 <= kMaxRelL2, "%s: relative L2 %.3e above %.1e", label, rel_l2,
+         kMaxRelL2);
+  std::printf("[%s] %-46s relL2 %.2e, %zu sampled vs f64 (%zu edge skipped)\n",
+              (bad == 0 && rel_l2 <= kMaxRelL2) ? " OK " : "FAIL", label,
+              rel_l2, ref.size() - skipped, skipped);
+}
+
+// The MX32 call against the f64 reference; where the path is the one the
+// FP32-scale layout also takes (GEMV at M = 1, dequant + cuBLAS with a
+// workspace above 16), the bytes must equal the FP32-scale output.
+std::vector<__half> check_gemm(const Ctx& c, const Weight& w, const GemmArgs& a,
+                               const std::vector<__half>& input,
+                               const std::vector<__half>* bias, const char* label,
+                               bool vs_reference = true) {
+  const size_t count = static_cast<size_t>(a.m) * w.n;
+  DevBuf out_byte(c.sess, count * sizeof(__half));
+  MUST_OK(run_gemm(c, w, true, a, out_byte));
+  MUST_OK(onecat_stream_sync(c.stream));
+  const auto byte = download<__half>(c, out_byte, count);
+  if (a.m == 1 || (a.m > 16 && a.workspace != nullptr)) {
+    DevBuf out_fp32(c.sess, count * sizeof(__half));
+    MUST_OK(run_gemm(c, w, false, a, out_fp32));
+    MUST_OK(onecat_stream_sync(c.stream));
+    const auto fp32 = download<__half>(c, out_fp32, count);
+    size_t diff = 0;
+    for (size_t i = 0; i < count; ++i) {
+      uint16_t x, y;
+      std::memcpy(&x, &fp32[i], 2);
+      std::memcpy(&y, &byte[i], 2);
+      diff += (x != y);
+    }
+    EXPECT(diff == 0, "%s: %zu of %zu outputs differ between FP32 and bytes",
+           label, diff, count);
+  }
+  if (vs_reference) check_reference(w, a.m, input, bias, byte, label);
+  return byte;
 }
 
 // ---------------------------------------------------------------------------
@@ -339,7 +366,7 @@ void test_all_exponents(const Ctx& c) {
   w.d_e8m0 = make_dev(c, w.e8m0);
   w.d_fp32 = make_dev(c, w.fp32);
   DevBuf ws(c.sess, 8u << 20);
-  for (int m : {1, 64}) {
+  for (int m : {1, 7, 64}) {
     const auto input = random_half(static_cast<size_t>(m) * kK, 17 + m);
     DevBuf d_in = make_dev(c, input);
     GemmArgs a;
@@ -347,7 +374,18 @@ void test_all_exponents(const Ctx& c) {
     a.input = &d_in;
     a.workspace = (m > 16) ? &ws : nullptr;
     const std::string label = "all 256 exponents M=" + std::to_string(m);
-    check_equal(c, w, a, label.c_str());
+    // The dequant + cuBLAS path (M = 64) rounds weights to FP16, which leaves
+    // the range for the edge exponents: it keeps the byte equality only.
+    const auto out =
+        check_gemm(c, w, a, input, nullptr, label.c_str(), /*vs_reference=*/m != 64);
+    // Columns 0 and 255 carry the NaN exponent (255) in one of their two blocks.
+    for (int r = 0; r < m; ++r) {
+      for (int j : {0, 255}) {
+        EXPECT(std::isnan(__half2float(out[static_cast<size_t>(r) * kN + j])),
+               "%s: row %d column %d (E8M0 = 255) is not NaN", label.c_str(), r,
+               j);
+      }
+    }
   }
 }
 
@@ -390,18 +428,15 @@ void test_glm_shapes(const Ctx& c) {
           const std::string label =
               std::string(s.name) + " M=" + std::to_string(m) +
               (with_ws ? " ws" : " direct") + (with_bias ? " bias" : "");
-          const auto out = check_equal(c, w, a, label.c_str());
-          if (with_ws == 0 && with_bias == 1 && (m == 1 || m == 7)) {
-            check_reference(w, m, input, &bias, out, label.c_str());
-          }
-          if (with_ws == 1 && with_bias == 0 && (m == 17 || m == 64)) {
-            check_reference(w, m, input, nullptr, out, label.c_str());
-          }
+          if (m > 64 && !(with_ws == 1 && with_bias == 0)) continue;
+          check_gemm(c, w, a, input, with_bias ? &bias : nullptr,
+                     label.c_str());
         }
       }
     }
   }
-  // Misaligned weight pointer: the scalar GEMV and scalar dequant kernels.
+  // Misaligned weight pointer: M = 1 (GEMV) and the dequant path still serve
+  // it; the tensor-core kernels need 16-byte aligned codes and refuse.
   const Weight w = make_weight(c, 4096, 4096, 77, /*code_pad=*/1);
   for (int m : {1, 7, 64}) {
     const auto input = random_half(static_cast<size_t>(m) * w.k, 31 + m);
@@ -412,8 +447,14 @@ void test_glm_shapes(const Ctx& c) {
     a.code_pad = 1;
     a.workspace = (m > 16) ? &ws : nullptr;
     const std::string label = "misaligned codes M=" + std::to_string(m);
-    const auto out = check_equal(c, w, a, label.c_str());
-    check_reference(w, m, input, nullptr, out, label.c_str());
+    if (m == 7) {
+      DevBuf out(c.sess, static_cast<size_t>(m) * w.n * sizeof(__half));
+      EXPECT(run_gemm(c, w, true, a, out) == ONECAT_ERR_INVALID_ARG,
+             "%s: misaligned codes accepted by the tensor-core path",
+             label.c_str());
+      continue;
+    }
+    check_gemm(c, w, a, input, nullptr, label.c_str());
   }
 }
 
@@ -449,6 +490,60 @@ void test_arguments(const Ctx& c) {
            "invalid MX32 call %d accepted", variant);
   }
   std::printf("[ OK ] argument checks\n");
+}
+
+// ---------------------------------------------------------------------------
+// T4: shapes off the tile grid
+// ---------------------------------------------------------------------------
+
+void test_off_grid_shapes(const Ctx& c) {
+  // n: not a multiple of the 8- / 16-row CTA tiles; k: not a multiple of the
+  // 128-K step (tail blocks read as bytes) and the smallest legal k = 32.
+  const Shape shapes[] = {{"n=1000 k=4096", 1000, 4096},
+                          {"n=37 k=96", 37, 96},
+                          {"n=513 k=160", 513, 160},
+                          {"n=9 k=32", 9, 32},
+                          {"n=129 k=4128", 129, 4128},
+                          {"n=20000 k=1536", 20000, 1536}};
+  uint64_t seed = 5000;
+  for (const Shape& s : shapes) {
+    const Weight w = make_weight(c, s.n, s.k, seed += 13);
+    const auto bias = random_half(s.n, seed + 1);
+    DevBuf d_bias = make_dev(c, bias);
+    for (int m : {2, 3, 5, 7, 8, 9, 12, 16, 24}) {
+      const auto input = random_half(static_cast<size_t>(m) * s.k, seed + m);
+      DevBuf d_in = make_dev(c, input);
+      GemmArgs a;
+      a.m = m;
+      a.input = &d_in;
+      a.bias = (m & 1) ? &d_bias : nullptr;
+      const std::string label =
+          std::string(s.name) + " M=" + std::to_string(m);
+      check_gemm(c, w, a, input, (m & 1) ? &bias : nullptr, label.c_str());
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// T5: path selection (the single selection point of the MXFP8 decode)
+// ---------------------------------------------------------------------------
+
+void test_path_selection() {
+  using onecat::sm70::KernelArch;
+  using onecat::sm70::fp8_detail::Mx32DecodePath;
+  using onecat::sm70::fp8_detail::select_mx32_decode_path;
+  for (KernelArch arch : {KernelArch::kSm70, KernelArch::kSm75}) {
+    const Mx32DecodePath tensor_cores =
+        arch == KernelArch::kSm75 ? Mx32DecodePath::kTensorCoreSm75
+                                  : Mx32DecodePath::kTensorCoreSm70;
+    EXPECT(select_mx32_decode_path(arch, 1) == Mx32DecodePath::kGemv,
+           "M = 1 is not on the GEMV");
+    for (int m : {2, 7, 8, 16, 17, 256}) {
+      EXPECT(select_mx32_decode_path(arch, m) == tensor_cores,
+             "M = %d is not on the tensor-core path of the architecture", m);
+    }
+  }
+  std::printf("[ OK ] path selection\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -560,6 +655,8 @@ int main(int argc, char** argv) {
     test_all_exponents(c);
     test_glm_shapes(c);
     test_arguments(c);
+    test_off_grid_shapes(c);
+    test_path_selection();
   }
   onecat_session_sync(c.sess);
   onecat_session_destroy(c.sess);

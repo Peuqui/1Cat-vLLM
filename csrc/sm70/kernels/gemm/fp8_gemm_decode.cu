@@ -3,6 +3,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
 #include "fp8_gemm_common.cuh"
+#include "fp8_mx32_tc.h"
 
 namespace {
 
@@ -485,6 +486,13 @@ OnecatStatus launch_fp8_direct_kernel(const OnecatGemmFp8Desc* desc,
 
   // Blockwise row-major FP8 E4M3 (supports arbitrary 32x32, 128x128, etc.).
   if (desc->layout == ONECAT_LAYOUT_FP8_MX32) {
+    KernelArch arch = KernelArch::kSm70;
+    const cudaError_t arch_err = current_kernel_arch(&arch);
+    if (arch_err != cudaSuccess) {
+      return onecat::detail::check_cuda(arch_err, "mx32 decode dispatch (cudaGetDevice)");
+    }
+    const Mx32DecodePath path = select_mx32_decode_path(arch, desc->m);
+    if (path != Mx32DecodePath::kGemv) return launch_mx32_tc(desc, path, stream);
     return launch_blockwise_gemv<uint8_t>(desc, block_n, block_k, num_kb,
                                           stream);
   }
