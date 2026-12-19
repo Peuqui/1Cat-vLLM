@@ -146,8 +146,9 @@ impl Glm5HyperConn {
         })
     }
 
-    /// Mixes of the streams `hidden` (kept in `scratch` for the matching `expand`), then the
-    /// collapsed, `norm_weight`-normalised FP16 block input `out` `[T, hidden]`.
+    /// Mixes of the streams `hidden` (kept in `scratch` for the matching `expand`) and the
+    /// collapsed, `norm_weight`-normalised FP16 block input `out` `[T, hidden]`, in two
+    /// launches (mixes, then Sinkhorn alongside the collapse).
     pub fn collapse(
         &self,
         scratch: &Glm5HcScratch,
@@ -163,7 +164,7 @@ impl Glm5HyperConn {
                 scratch.max_tokens
             );
         }
-        ops_mhc::hc_mixes_fp32(
+        ops_mhc::hc_mixes_collapse_norm_fp16(
             &OnecatHcMixesDesc {
                 hidden_fp32: hidden.as_typed_ptr::<f32>(),
                 fn_weight_fp16: self.fn_weight.as_ptr(),
@@ -179,19 +180,8 @@ impl Glm5HyperConn {
                 hc_eps: self.spec.hc_eps,
                 sinkhorn_iters: self.spec.sinkhorn_iters,
             },
-            stream,
-        )?;
-        ops_mhc::hc_collapse_norm_fp16(
-            &OnecatHcCollapseExpandDesc {
-                hidden_fp32: hidden.as_typed_ptr::<f32>(),
-                pre_fp32: scratch.pre.as_ptr().cast(),
-                norm_w_fp16: norm_weight.as_ptr(),
-                out_fp16: out.as_mut_ptr(),
-                num_tokens,
-                hidden_size: self.spec.hidden_size,
-                eps: self.spec.rms_eps,
-                ..Default::default()
-            },
+            norm_weight,
+            out,
             stream,
         )
     }
