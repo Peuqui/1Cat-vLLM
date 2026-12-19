@@ -65,10 +65,15 @@ struct Stage {
     captured: Vec<usize>,
 }
 
+/// The key of the plain decode graph (one token) in a stage's graph cache; verify graphs use their length (2..=7).
+const DECODE_GRAPH_KEY: u64 = 1;
+
 /// Wall time (ms) of the parts of one speculative round, every stage run in turn.
 #[derive(Debug, Default, Clone)]
 pub(super) struct RoundTimes {
     pub verify_ms: [f64; STAGES],
+    /// The host part of `verify_ms`: metadata upload and replay preparation before the launch.
+    pub prepare_ms: [f64; STAGES],
     pub handover_ms: f64,
     /// Context commit, host read of the verify tokens and the draft round, up to the drafts on the host.
     pub draft_ms: f64,
@@ -82,6 +87,8 @@ pub(super) struct Rig {
     pub vocab: usize,
     /// Read the logits of every output row back to measure how close the best two tokens are.
     pub margins: bool,
+    /// Plain decode steps replay the one-token decode graphs once they are captured.
+    pub plain_graph: bool,
 }
 
 /// What a step gives back: the greedy token of every row of the last stage, and the drafts.
@@ -248,6 +255,7 @@ impl Rig {
             tokens,
             vocab: cfg.vocab_size,
             margins: false,
+            plain_graph: false,
         })
     }
 
@@ -288,6 +296,30 @@ impl Rig {
                     .end_verify_capture();
                 stage.captured.push(vk);
             }
+            let after = device_free_vram(stage.sess.device_id())?;
+            taken.push(before.saturating_sub(after) as f64 / MIB);
+        }
+        Ok(taken)
+    }
+
+    /// Captures the one-token decode graph on every stage as the engine does at start-up (bucket 1)
+    /// and returns the device memory each stage took, in MiB. `plain_graph` then selects it.
+    pub(super) fn capture_decode_graphs(&mut self) -> Result<Vec<f64>> {
+        let mut taken = Vec::new();
+        for stage in &mut self.stages {
+            stage.sess.bind_thread()?;
+            let stream = stage.sess.compute_stream();
+            let before = device_free_vram(stage.sess.device_id())?;
+            let dims = stage.runner.prepare_graph_capture(&stage.sess, 1, stream)?;
+            stage
+                .runner
+                .forward_prepared(&stage.sess, None, dims, None, stream)?;
+            ops_mem::stream_sync(stream)?;
+            stage.graphs.begin_capture(stream)?;
+            stage
+                .runner
+                .forward_prepared(&stage.sess, None, dims, None, stream)?;
+            stage.graphs.end_capture(DECODE_GRAPH_KEY, stream)?;
             let after = device_free_vram(stage.sess.device_id())?;
             taken.push(before.saturating_sub(after) as f64 / MIB);
         }
@@ -337,12 +369,17 @@ impl Rig {
         let mut ticket = None;
         let mut out = Vec::new();
         let mut margins = Vec::new();
+        let plain_graph = self.plain_graph;
         for index in 0..STAGES {
             let last = index == STAGES - 1;
             let stage = &mut self.stages[index];
             stage.sess.bind_thread()?;
             let (sess, stream) = (&stage.sess, stage.sess.compute_stream());
-            let graph = role == Role::Verify && stage.captured.contains(&tokens);
+            let graph = match role {
+                Role::Verify => stage.captured.contains(&tokens),
+                Role::Plain => plain_graph,
+                Role::Prefill => false,
+            };
             let started = Instant::now();
             if last && drafted && role == Role::Prefill {
                 let spec = stage.runner.speculator().context("no speculator")?;
@@ -351,12 +388,14 @@ impl Rig {
             if let Some(spec) = stage.runner.speculator() {
                 spec.set_verify_save_rollback_state(role == Role::Verify && !graph);
             }
-            if graph {
+            if graph && role == Role::Verify {
                 stage
                     .runner
                     .speculator()
                     .context("no speculator")?
                     .prepare_verify_replay(sess, input, 1, tokens, stream)?;
+            } else if graph {
+                stage.runner.prepare_graph_replay(sess, input, 1, stream)?;
             } else {
                 stage.runner.prepare_step(sess, input, stream)?;
             }
@@ -367,6 +406,7 @@ impl Rig {
                     .context("no speculator")?
                     .draft_stage_verify_ctx_meta(input, tokens, stream)?;
             }
+            times.prepare_ms[index] = ms(started);
             if graph {
                 stage.graphs.launch(tokens as u64, stream)?;
             } else {
