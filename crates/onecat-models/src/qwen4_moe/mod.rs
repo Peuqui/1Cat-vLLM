@@ -20,6 +20,7 @@ mod embed;
 mod gdn;
 mod hc;
 mod hicache;
+mod layer_pass;
 mod layers;
 mod linear;
 mod moe;
