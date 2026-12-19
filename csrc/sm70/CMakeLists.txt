@@ -2,8 +2,10 @@
 # 1CatRT 2.0.0 — Pure C++20 / CUDA 12.8 SM70 Build (Zero Torch, Zero Python).
 cmake_minimum_required(VERSION 3.20)
 
-# Lock Volta SM70 AOT target before project() initializes CUDA language flags.
-set(CMAKE_CUDA_ARCHITECTURES 70 CACHE STRING "Target CUDA architectures (SM70 Volta)" FORCE)
+# Lock the AOT targets (SM70 Volta + SM75 Turing) before project() initializes CUDA language flags.
+# ptxas also translates mma.m8n8k4 for sm_75 (as HMMA.884), so the generic Volta kernels run on Turing;
+# Turing-specific kernels live in `<op>_sm75.cu` files.
+set(CMAKE_CUDA_ARCHITECTURES "70;75" CACHE STRING "Target CUDA architectures (SM70 Volta + SM75 Turing)" FORCE)
 
 project(onecat_sm70 VERSION 2.0.0 LANGUAGES CXX CUDA)
 
@@ -65,7 +67,7 @@ add_library(1cat_sm70 SHARED
 
 set_target_properties(1cat_sm70 PROPERTIES
   OUTPUT_NAME "1cat_sm70"
-  CUDA_ARCHITECTURES "70"
+  CUDA_ARCHITECTURES "70;75"
   CUDA_SEPARABLE_COMPILATION OFF
   POSITION_INDEPENDENT_CODE ON
   BUILD_RPATH "\$ORIGIN"
@@ -117,7 +119,7 @@ function(onecat_add_test_if_exists target_name base_relpath)
       $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets -Xcompiler=-fPIC --expt-relaxed-constexpr>
     )
     set_target_properties(${target_name} PROPERTIES
-      CUDA_ARCHITECTURES "70"
+      CUDA_ARCHITECTURES "70;75"
       BUILD_RPATH "\$ORIGIN"
     )
     target_link_libraries(${target_name} PRIVATE
