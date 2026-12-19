@@ -11,8 +11,11 @@ use std::ffi::c_void;
 use anyhow::{Result, bail};
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatStream, Session};
 
+use onecat_plan::{ModelConfig, ModelFamily, SM70ExecutionPlan};
+use onecat_weights::WeightArena;
+
 use crate::deepseek_v41::{DraftTicket, PdStageKvView};
-use crate::{GraphCaptureDims, ModelRunner, StepInput};
+use crate::{DeepseekV41Rank, GraphCaptureDims, ModelRunner, StepInput};
 
 /// Double-buffered ring depth shared by the engine's IB receive/send rings and the draft D2H rings.
 pub const PP_RING_SLOTS: usize = 2;
@@ -282,4 +285,45 @@ pub trait StageSpeculator {
         state_slots: &[i32],
         stream: OnecatStream,
     ) -> Result<Vec<i32>>;
+}
+
+/// Position of a rank's pipeline stage. The inter-stage transfer is owned by the engine; the
+/// optional `dcp_comm` holds the 4-GPU intra-island full-mesh communicator for TP8 (`DCP=4`) MLA
+/// attention and indexer collectives.
+pub struct PipelineStageConfig {
+    pub dcp_comm: Option<Comm>,
+    pub pp_stage: usize,
+    pub pp_size: usize,
+}
+
+/// Builds one rank's stage runner from its loaded weights.
+pub type StageBuilder<R> = fn(
+    &Session,
+    WeightArena,
+    &ModelConfig,
+    &SM70ExecutionPlan,
+    usize,
+    PipelineStageConfig,
+) -> Result<R>;
+
+/// Receives the concrete stage runner type of a model family. The engine runs the same
+/// monomorphised stage worker for every family; this is how it learns the type without naming a
+/// family or a runner.
+pub trait PipelineStageVisitor {
+    type Output;
+
+    fn visit<R: PipelineStage + 'static>(self, build: StageBuilder<R>) -> Self::Output;
+}
+
+/// The one place that maps a model family to its pipeline stage runner.
+pub fn visit_pipeline_stage<V: PipelineStageVisitor>(
+    model_cfg: &ModelConfig,
+    visitor: V,
+) -> Result<V::Output> {
+    match model_cfg.family {
+        ModelFamily::DeepseekV41 => Ok(visitor.visit(|sess, arena, cfg, plan, rank, stage| {
+            DeepseekV41Rank::new_with_pp(sess, arena, cfg, plan, rank, Some(stage))
+        })),
+        other => bail!("model family {other:?} has no pipeline stage runner"),
+    }
 }

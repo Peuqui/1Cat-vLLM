@@ -8,7 +8,7 @@ use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatQuantLayout, OnecatStream, PinnedBuf,
+    DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatQuantLayout, OnecatStream, PinnedBuf,
     Session,
 };
 use onecat_weights::WeightArena;
@@ -328,15 +328,6 @@ pub(super) fn linear_forward_fast(
 // ============================================================================
 // Layer, MoE, DSpark5, and Pipeline Topology Structs (Automatically Send!)
 // ============================================================================
-
-/// Pipeline stage position of one DeepSeek-V4.1 rank. The inter-stage transfer is owned by the engine;
-/// the optional `dcp_comm` holds the 4-GPU intra-island full-mesh communicator for TP8 (`DCP=4`) MLA
-/// attention & indexer collectives.
-pub struct PipelineStageConfig {
-    pub dcp_comm: Option<Comm>,
-    pub pp_stage: usize,
-    pub pp_size: usize,
-}
 
 pub(super) struct MhcWeights {
     pub(super) fn_weight: DevicePtr, // [24, 4*H] FP16
