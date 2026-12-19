@@ -37,13 +37,21 @@ RUN cmake -S csrc/sm70 -B /build/cpp -G Ninja \
     && ctest --test-dir /build/cpp -R test_abi_layout --output-on-failure \
     && bash tools/v2/check_v2_hygiene.sh --check-elf /build/cpp
 
+# 2b. The Turing library from the same sources (lib1cat_sm75.so), checked for its own architecture
+RUN cmake -S csrc/sm70 -B /build/sm75 -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DONECAT_SM_ARCH=75 \
+    && cmake --build /build/sm75 -j"$(nproc)" \
+    && bash tools/v2/check_v2_hygiene.sh --all /src /build/sm75
+
 # 3. Compile pure-Rust 2024 `onecat` binary (zero libtorch/libpython) & run SM70 PTX/SASS audit (lmem == 0B)
 ENV ONECAT_SM70_LIB_DIR=/build/cpp \
     ONECAT_RELEASE_BUILD=1 \
     CARGO_TARGET_DIR=/build/cargo-target
 RUN cargo build --manifest-path crates/Cargo.toml --release --locked \
     && bash tools/v2/check_v2_hygiene.sh --check-elf /build/cargo-target/release \
-    && LD_LIBRARY_PATH=/build/cpp /build/cargo-target/release/onecat audit-ptx /build/cpp/lib1cat_sm70.so --strict
+    && LD_LIBRARY_PATH=/build/cpp /build/cargo-target/release/onecat audit-ptx /build/cpp/lib1cat_sm70.so --strict \
+    && LD_LIBRARY_PATH=/build/cpp /build/cargo-target/release/onecat audit-ptx /build/sm75/lib1cat_sm75.so --strict
 
 # ---------------------------------------------------------------------------
 # Stage 2: Minimal CUDA 12.8 Runtime Image (zero Python, zero libtorch)

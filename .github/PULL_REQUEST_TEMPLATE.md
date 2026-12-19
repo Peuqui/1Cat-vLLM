@@ -27,7 +27,7 @@ PLEASE FILL IN THE PR DESCRIPTION BELOW BEFORE REQUESTING REVIEW.
 - [ ] `cargo clippy --manifest-path crates/Cargo.toml --workspace --locked --all-targets -- -D warnings`
 - [ ] `cargo test --manifest-path crates/Cargo.toml --workspace --locked`
 - [ ] `ctest --test-dir build/cpp --output-on-failure` (or `test_abi_layout` on CPU)
-- [ ] `onecat audit-ptx build/cpp/lib1cat_sm70.so --strict` (`sms=['70']`, `max_lmem == 0B`)
+- [ ] `onecat audit-ptx build/cpp/lib1cat_sm70.so --strict` (`sms=['70']`, `max_lmem == 0B`); for changes that build into `lib1cat_sm75.so` also `onecat audit-ptx build/sm75/lib1cat_sm75.so --strict` (`sms=['75']`)
 - [ ] DCO sign-off on all commits (`git commit -s`)
 
 ### Benchmark / Quality Evidence (required for runtime or kernel changes)
