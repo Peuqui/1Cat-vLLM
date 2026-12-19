@@ -35,9 +35,12 @@ impl ModelRunner for Glm5Runner {
         self.step_io.validate_step(input)?;
         self.kda_pool
             .zero_slots_shared(&input.reset_state_slots, stream)?;
+        self.reset_replay(input)?;
         let pool = &self.kda_pool;
         self.step_io
-            .upload_step(input, |slot| pool.translate_slot(slot), stream)
+            .upload_step(input, |slot| pool.translate_slot(slot), stream)?;
+        self.stage_replay_slots(input);
+        Ok(())
     }
 
     fn prepare_graph_capture(
@@ -46,6 +49,7 @@ impl ModelRunner for Glm5Runner {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
+        self.clear_staged_slots();
         self.step_io.prepare_decode_graph_capture(
             bucket_size,
             self.dummy_kv_block,
@@ -58,13 +62,14 @@ impl ModelRunner for Glm5Runner {
 
     fn prepare_graph_replay(
         &mut self,
-        _sess: &Session,
+        sess: &Session,
         input: &StepInput,
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
         self.kda_pool
             .zero_slots_shared(&input.reset_state_slots, stream)?;
+        self.reset_replay(input)?;
         let pool = &self.kda_pool;
         self.step_io.prepare_decode_graph_replay(
             input,
@@ -74,7 +79,9 @@ impl ModelRunner for Glm5Runner {
             self.dummy_state_slot,
             |slot| pool.translate_slot(slot),
             stream,
-        )
+        )?;
+        // The graph has no replay of its own: what the last verify accepted is applied first.
+        self.flush_for_graph_replay(sess, input, stream)
     }
 
     fn forward_prepared(
@@ -85,7 +92,9 @@ impl ModelRunner for Glm5Runner {
         logit_token_indices: Option<&[i32]>,
         stream: OnecatStream,
     ) -> Result<*const c_void> {
-        let batch = self.batch(dims);
+        let replay = self.begin_forward_replay(sess, dims, stream)?;
+        let mut batch = self.batch(dims);
+        batch.kda_replay = replay;
         self.stage.forward(
             sess,
             &self.scratch,
@@ -94,12 +103,18 @@ impl ModelRunner for Glm5Runner {
             DevicePtr::from_buf(&self.step_io.d_token_ids),
             stream,
         )?;
+        // A verify wants a logit row for every token, a plain step one per sequence.
+        let logit_rows = if self.is_verify_forward() {
+            dims.num_tokens
+        } else {
+            dims.num_seqs
+        };
         match &self.head {
             Some(head) => head.run(
                 sess,
                 self.scratch.workspace(),
                 self.scratch.streams().ptr(),
-                dims.num_seqs,
+                logit_rows,
                 dims.num_tokens,
                 logit_token_indices,
                 stream,
