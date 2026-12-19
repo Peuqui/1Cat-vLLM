@@ -32,6 +32,7 @@ pub mod pack_engram;
 pub mod pack_gemma4;
 pub mod pack_glm5;
 mod pack_glm5_layers;
+mod pack_glm5_vision;
 pub mod pack_inkling2;
 pub mod pack_ops;
 pub mod pack_qwen4;

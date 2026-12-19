@@ -48,6 +48,22 @@ pub(crate) fn emit_rep_bytes(
     shape: Vec<i64>,
     checksum: bool,
 ) -> Result<()> {
+    emit_rep_bytes_with_global_scale(writers, name, bytes, dtype, layout, shape, 1.0, checksum)
+}
+
+/// Like [`emit_rep_bytes`] for a tensor whose header carries a tensor-wide scale (NVFP4
+/// `weight_scale_2`), which the GEMM applies to the dequantized codes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_rep_bytes_with_global_scale(
+    writers: &mut [StreamingOnecwWriter],
+    name: &str,
+    bytes: &[u8],
+    dtype: &str,
+    layout: &str,
+    shape: Vec<i64>,
+    global_scale: f32,
+    checksum: bool,
+) -> Result<()> {
     let nbytes = bytes.len() as u64;
     for w in writers.iter_mut() {
         let data = if w.omits_replicated_bytes() {
@@ -63,7 +79,7 @@ pub(crate) fn emit_rep_bytes(
             shape.clone(),
             nbytes,
             true,
-            1.0,
+            global_scale,
             checksum,
         )?;
     }

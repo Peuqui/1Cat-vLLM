@@ -344,7 +344,7 @@ pub(crate) fn prepare_glm5_layer_entries(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn spec(heads: usize, nope: usize, v: usize) -> Glm5Spec {
@@ -360,14 +360,15 @@ mod tests {
             v_head_dim: v,
             attention_kinds: Vec::new(),
             mlp_kinds: Vec::new(),
+            vision: None,
         }
     }
 
     /// A one-shard checkpoint in a fresh temporary directory; removed when the guard drops.
-    struct Checkpoint(std::path::PathBuf);
+    pub(crate) struct Checkpoint(pub(crate) std::path::PathBuf);
 
     impl Checkpoint {
-        fn new(tag: &str, tensors: &[(&str, &str, Vec<usize>, Vec<u8>)]) -> Self {
+        pub(crate) fn new(tag: &str, tensors: &[(&str, &str, Vec<usize>, Vec<u8>)]) -> Self {
             let dir =
                 std::env::temp_dir().join(format!("glm5-layers-test-{}-{tag}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
