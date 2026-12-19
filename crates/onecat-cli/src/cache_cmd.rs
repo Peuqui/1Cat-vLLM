@@ -703,18 +703,25 @@ mod tests {
         );
     }
 
-    /// The planner's tuned split and the packer's default are one fact kept in two crates, which
-    /// cannot see each other; a pack made without `--layer-split` must pass the plan's load check.
+    /// The plan's layer split and the packer's default are one fact kept in two crates, which
+    /// cannot see each other. A pack made without `--layer-split` (and the auto-pack cache entry,
+    /// whose name only ignores the split while none is given) must be the plan's split for every
+    /// stage count and layer count, not only the tuned one.
     #[test]
     fn the_packer_default_split_is_the_one_the_plan_prescribes() {
-        for pp_size in 1..=8 {
-            if let Some(planned) = onecat_plan::dsv41_default_pp_split(40, pp_size) {
+        let deepseek = onecat_plan::fixtures::deepseek_config().unwrap();
+        for num_layers in [40, 43, 61] {
+            let model = onecat_plan::ModelConfig {
+                num_hidden_layers: num_layers,
+                ..deepseek.clone()
+            };
+            for pp_size in 1..=8 {
                 assert_eq!(
-                    onecat_weights::resolve_pp_partition(40, pp_size, None).unwrap(),
-                    planned
+                    onecat_plan::pipeline_layer_split(&model, pp_size).unwrap(),
+                    onecat_weights::resolve_pp_partition(num_layers, pp_size, None).unwrap(),
+                    "{num_layers} layers over {pp_size} stages"
                 );
             }
         }
-        assert!(onecat_plan::dsv41_default_pp_split(40, 4).is_some());
     }
 }
