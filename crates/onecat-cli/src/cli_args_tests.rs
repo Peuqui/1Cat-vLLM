@@ -581,3 +581,18 @@ fn invalid_short_prompt_flag_combinations_are_startup_errors() {
         }
     }
 }
+
+#[test]
+fn embed_on_host_is_off_by_default_and_set_by_the_flag() {
+    let parse = |extra: &[&str]| {
+        let args = ["onecat", "plan", "--model", "/models/glm"]
+            .into_iter()
+            .chain(extra.iter().copied());
+        match Cli::try_parse_from(args).unwrap().command {
+            Commands::Plan { embed_on_host, .. } => embed_on_host,
+            other => panic!("expected Plan, got {other:?}"),
+        }
+    };
+    assert!(!parse(&[]));
+    assert!(parse(&["--embed-on-host"]));
+}

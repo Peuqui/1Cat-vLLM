@@ -729,7 +729,10 @@ fn sharded_index_frees_kv_blocks_and_never_shares_host_copies() {
             max_concurrency: 8,
             max_context: 32768,
             gpu_memory_util: 0.956,
-            hicache_cpu_gb: 2.0,
+            host_memory: crate::HostMemory {
+                hicache_cpu_gb: 2.0,
+                ..crate::HostMemory::default()
+            },
             mtp_steps: 0,
             kv_codec: KvCodecKind::Int8PerTokenHead,
             ..EngineConfig::default()

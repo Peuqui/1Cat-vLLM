@@ -394,7 +394,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             chunk_bytes: 16 * 1024 * 1024,
             repack_qpn2: ctx.config.repack_qpn2_on_load,
             strict_plan: ctx.config.strict_plan,
-            host_resident: Vec::new(),
+            host_resident: ctx.plan.host_resident_tensors(ctx.config.pp_stage),
             // The ranks of this process share the host copy of a tensor they all hold alike.
             host_shared: Arc::clone(&ctx.host_shared),
         };

@@ -56,6 +56,17 @@ pub(super) fn validate_backend_sm_range(
     Ok(())
 }
 
+/// The compiled-graph backend builds the model itself and never receives `--embed-on-host`, so the
+/// plan would leave the embedding out of a card that then holds it.
+fn refuse_host_embedding(embed_on_host: bool) -> Result<()> {
+    if embed_on_host {
+        bail!(
+            "--embed-on-host is not supported by the compiled-graph backend; start without the flag"
+        );
+    }
+    Ok(())
+}
+
 /// Boots a compiled-graph backend (`ONECAT_CAP_COMPILED_GRAPH_BACKEND`) and returns a standard
 /// [`OnecatEngine`] consumed transparently by `onecat-serve` and `onecat-cli`.
 pub(super) fn start_compiled_engine(
@@ -66,6 +77,7 @@ pub(super) fn start_compiled_engine(
     eos_token_ids: Vec<i32>,
     t_total: Instant,
 ) -> Result<OnecatEngine> {
+    refuse_host_embedding(plan.embed_on_host)?;
     let t_boot = Instant::now();
     let topo = plan.scheduler.topology;
     topo.validate(plan.tp_size)?;
@@ -90,7 +102,11 @@ pub(super) fn start_compiled_engine(
         max_concurrency_per_dp: max_conc_per_dp,
         max_context: plan.max_context as u32,
         spec_max_k: plan.mtp_steps as u32,
-        l2_host_kv_gib: config.hicache_cpu_gb.max(plan.hicache_cpu_gb).max(0.0) as u32,
+        l2_host_kv_gib: config
+            .host_memory
+            .hicache_cpu_gb
+            .max(plan.hicache_cpu_gb)
+            .max(0.0) as u32,
         l3_nvme_kv_gib: topo.l3_nvme_gb.max(0.0) as u32,
         model_dir,
         pack_dir,
@@ -412,4 +428,16 @@ fn publish_dp_stats(
     st.scheduler.itl_p99_ms = snap.itl_p99_ms;
     st.scheduler.itl_max_ms = snap.itl_max_ms;
     st.scheduler.itl_samples = snap.itl_samples;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_compiled_graph_backend_refuses_the_embedding_in_host_ram() {
+        let err = refuse_host_embedding(true).unwrap_err();
+        assert!(err.to_string().contains("--embed-on-host"), "{err}");
+        assert!(refuse_host_embedding(false).is_ok());
+    }
 }

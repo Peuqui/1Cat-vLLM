@@ -10,7 +10,7 @@ use tracing::warn;
 use crate::accel::{
     AccelerationProfile, AccelerationRegistry, SpecAccelPolicy, spec_dynamic_active,
 };
-use crate::config::{EngineConfig, KvCodecKind};
+use crate::config::{EngineConfig, HostMemory, KvCodecKind};
 use crate::host_kv_budget::{HostKvPlan, resolve_host_kv_plan};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
@@ -28,6 +28,7 @@ use crate::vram_budget::{
 pub const DEFAULT_GRAPH_BUCKETS: [usize; 9] = [1, 2, 4, 8, 12, 16, 32, 64, 128];
 
 pub use crate::capacity::{ContextCapacityBounds, VramBudget};
+pub use crate::host_resident::EMBED_TOKENS_TENSOR;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KernelSelection {
@@ -66,6 +67,13 @@ pub struct SM70ExecutionPlan {
     pub enable_cudagraph: bool,
     pub enable_prefix_cache: bool,
     pub hicache_cpu_gb: f32,
+    /// Resolved: the first pipeline stage's token embedding lives in host RAM (mapped, read over
+    /// UVA), not in VRAM. The VRAM budget and the layer split already exclude it.
+    pub embed_on_host: bool,
+    /// Bytes of that embedding table (`vocab * hidden * 2`), `0` when it stays in VRAM.
+    pub embed_host_bytes: u64,
+    /// Why a requested `--embed-on-host` stays off (`None` when it is on or was not requested).
+    pub embed_on_host_note: Option<String>,
     pub spec_dynamic: bool,
     pub mtp_steps: usize,
     pub graph_buckets: Vec<usize>,
@@ -86,42 +94,6 @@ pub struct SM70ExecutionPlan {
 }
 
 impl SM70ExecutionPlan {
-    /// Resolves default Decode Context Parallelism (`dcp_size`) for MoE/MLA models whose
-    /// `num_key_value_heads < tp_size` (e.g. Qwen4-35B with 2 KV heads on TP=4 -> `dcp_size = 2`;
-    /// DeepSeek-V4.1 MLA on TP=4 -> `dcp_size = 4`, TP=8 dual-island -> intra-island `dcp_size = 4`;
-    /// Mistral 5 MQA-1 on TP=4 -> `dcp_size = 4`).
-    pub fn resolve_default_dcp_size(model_cfg: &ModelConfig, tp_size: usize) -> usize {
-        if model_cfg.family == ModelFamily::DeepseekV41
-            && tp_size > 1
-            && tp_size.is_power_of_two()
-            && tp_size <= 8
-        {
-            return tp_size.min(4);
-        }
-        if model_cfg.family == ModelFamily::Mistral5
-            && model_cfg.num_key_value_heads == 1
-            && tp_size > 1
-            && tp_size.is_power_of_two()
-            && tp_size <= 8
-        {
-            return tp_size;
-        }
-        if matches!(
-            model_cfg.family,
-            ModelFamily::Qwen4Moe | ModelFamily::Mistral5
-        ) && model_cfg.num_experts > 0
-            && model_cfg.num_key_value_heads > 0
-            && model_cfg.num_key_value_heads < tp_size
-            && tp_size.is_multiple_of(model_cfg.num_key_value_heads)
-        {
-            let ratio = tp_size / model_cfg.num_key_value_heads;
-            if ratio.is_power_of_two() && ratio <= 8 {
-                return ratio;
-            }
-        }
-        1
-    }
-
     /// Returns this rank's DCP shard index (`rank % dcp_size`, or `0` when DCP is disabled).
     #[inline]
     pub fn dcp_rank(&self, rank: usize) -> usize {
@@ -202,10 +174,12 @@ impl SM70ExecutionPlan {
         if config.mtp_steps > 7 {
             bail!("mtp_steps must be in 0..=7 (got {})", config.mtp_steps);
         }
-        if !(config.hicache_cpu_gb >= 0.0 && config.hicache_cpu_gb.is_finite()) {
+        if !(config.host_memory.hicache_cpu_gb >= 0.0
+            && config.host_memory.hicache_cpu_gb.is_finite())
+        {
             bail!(
                 "hicache_cpu_gb must be finite and >= 0.0 (got {})",
-                config.hicache_cpu_gb
+                config.host_memory.hicache_cpu_gb
             );
         }
 
@@ -460,14 +434,22 @@ impl SM70ExecutionPlan {
         // surface that here and plan with the budget that can actually be used.
         let (hicache_cpu_gb, hicache_note) = model_cfg
             .family
-            .resolve_hicache_cpu_gb(config.hicache_cpu_gb);
+            .resolve_hicache_cpu_gb(config.host_memory.hicache_cpu_gb);
         if let Some(note) = hicache_note {
+            warn!("{note}");
+        }
+        let (embed_on_host, embed_on_host_note) =
+            model_cfg.resolve_embed_on_host(config.host_memory.embed_on_host, config.pp_size)?;
+        if let Some(note) = &embed_on_host_note {
             warn!("{note}");
         }
         // VRAM sizing and the remaining diagnostics must see the effective flags, not the raw ones.
         let effective = EngineConfig {
             kv_codec,
-            hicache_cpu_gb,
+            host_memory: HostMemory {
+                hicache_cpu_gb,
+                embed_on_host,
+            },
             ..config.clone()
         };
         let attn_kernel = match model_cfg.family {
@@ -655,14 +637,22 @@ impl SM70ExecutionPlan {
             model_cfg.family,
             ModelFamily::Qwen4Moe | ModelFamily::Gemma4
         );
-        let safe_host_ram = probe_safe_host_ram_bytes(vram.estimated_weights_bytes, has_ple_mmap);
+        let embed_host_bytes = if embed_on_host {
+            model_cfg.embedding_bytes()
+        } else {
+            0
+        };
+        // A host-resident embedding is pinned at load, after this probe: the automatic L2 state
+        // pool must not budget the same RAM.
+        let safe_host_ram = probe_safe_host_ram_bytes(vram.estimated_weights_bytes, has_ple_mmap)
+            .saturating_sub(embed_host_bytes);
         let explicit_state_host_bytes = if host_kv.prefix_hicache_bytes_per_rank > 0 {
             host_kv.prefix_hicache_bytes_per_rank
-        } else if config.hicache_cpu_gb > 0.0
+        } else if config.host_memory.hicache_cpu_gb > 0.0
             && model_cfg.family.supports_l2_state_offload()
             && !model_cfg.family.supports_l2_hicache()
         {
-            ((f64::from(config.hicache_cpu_gb)) * (1024.0 * 1024.0 * 1024.0)
+            ((f64::from(config.host_memory.hicache_cpu_gb)) * (1024.0 * 1024.0 * 1024.0)
                 / (config.tp_size.max(1) as f64)) as u64
         } else {
             0
@@ -761,6 +751,9 @@ impl SM70ExecutionPlan {
             enable_cudagraph: config.enable_cudagraph,
             enable_prefix_cache: config.enable_prefix_cache,
             hicache_cpu_gb,
+            embed_on_host,
+            embed_host_bytes,
+            embed_on_host_note,
             spec_dynamic,
             mtp_steps,
             graph_buckets,
@@ -776,8 +769,6 @@ impl SM70ExecutionPlan {
         })
     }
 }
-
-pub(crate) use crate::topology::has_nvlink_p2p_topology;
 
 #[cfg(test)]
 #[path = "plan_tests.rs"]

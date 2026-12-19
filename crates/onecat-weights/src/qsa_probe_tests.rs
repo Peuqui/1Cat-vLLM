@@ -245,7 +245,10 @@ fn planned(cfg: &ModelConfig, pack: &Path, mode: QsaIndexMode) -> Result<(u64, H
         pack_dir: pack.to_owned(),
         max_context: 1024,
         max_concurrency: 1,
-        hicache_cpu_gb: 64.0,
+        host_memory: onecat_plan::HostMemory {
+            hicache_cpu_gb: 64.0,
+            ..onecat_plan::HostMemory::default()
+        },
         mtp_steps: 0,
         ..EngineConfig::default()
     };
