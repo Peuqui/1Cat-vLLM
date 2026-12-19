@@ -103,7 +103,7 @@ fn glm_stage_without_mla_layer_never_limits_the_block_pool() {
         &config,
         &cfg,
         &crate::glm_weights::GlmWeightLayout::new(&cfg).unwrap(),
-        (crate::accel::SpecAccelPolicy::None, 0),
+        crate::spec_drafter::SpecBudget::new(crate::accel::SpecAccelPolicy::None, 0),
         1,
         4096,
         StageShare {
@@ -131,7 +131,7 @@ fn glm_stage_budget_reserves_the_indexer_score_buffer() {
         &config,
         &cfg,
         &crate::glm_weights::GlmWeightLayout::new(&cfg).unwrap(),
-        (crate::accel::SpecAccelPolicy::None, 0),
+        crate::spec_drafter::SpecBudget::new(crate::accel::SpecAccelPolicy::None, 0),
         1,
         4096,
         StageShare {
@@ -361,7 +361,7 @@ fn glm_stage_budget_counts_the_kda_verify_recordings() {
         &config,
         &cfg,
         &crate::glm_weights::GlmWeightLayout::new(&cfg).unwrap(),
-        (crate::accel::SpecAccelPolicy::DFlash2Parallel, 6),
+        crate::spec_drafter::SpecBudget::new(crate::accel::SpecAccelPolicy::DFlash2Parallel, 6),
         1,
         4096,
         share,

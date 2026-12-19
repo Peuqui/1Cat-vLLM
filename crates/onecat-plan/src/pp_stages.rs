@@ -8,7 +8,6 @@ use anyhow::{Context, Result, bail};
 use onecat_ops::DeviceInfo;
 use serde::{Deserialize, Serialize};
 
-use crate::accel::SpecAccelPolicy;
 use crate::capacity::{MIN_KV_BLOCKS, VramBudget, loaded_kv_bytes};
 use crate::config::EngineConfig;
 use crate::deepseek_layout::{dsv41_default_pp_split, dsv41_stage_comp_cache_ratios};
@@ -16,6 +15,7 @@ use crate::generic_budget::compute_generic_vram_budget;
 use crate::glm_budget::glm_stage_budget;
 use crate::glm_weights::GlmWeightLayout;
 use crate::model_config::{LayerKind, ModelConfig, ModelFamily};
+use crate::spec_drafter::SpecBudget;
 
 /// The slice of the model one pipeline stage holds.
 #[derive(Debug, Clone, Copy)]
@@ -413,7 +413,7 @@ fn stage_budget(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
     glm_weights: Option<&GlmWeightLayout>,
-    spec_budget: (SpecAccelPolicy, usize),
+    spec_budget: SpecBudget<'_>,
     dcp_size: usize,
     prefill_chunk: usize,
     prefix_ratio: f32,
@@ -457,7 +457,7 @@ fn stage_budget(
 pub(crate) fn plan_pp_stages(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
-    spec_budget: (SpecAccelPolicy, usize),
+    spec_budget: SpecBudget<'_>,
     dcp_size: usize,
     prefill_chunk: usize,
     prefix_ratio: f32,
