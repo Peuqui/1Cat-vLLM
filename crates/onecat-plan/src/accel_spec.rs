@@ -295,15 +295,15 @@ pub(crate) fn resolve_drafter_presence(
         .and_then(|m| m.get("has_dspark"))
         .and_then(Value::as_bool);
 
-    // A GLM pipeline pack keeps its drafter in a sidecar next to the stage directories.
+    // A GLM pipeline pack keeps its drafter in a sidecar next to the stage directories; each stage
+    // directory has its own `rank0.1cw` without drafter tensors, so the sidecar counts either way.
     let glm_sidecar = glm_sidecar_probe(config, model_cfg).map(|(_, probe)| probe.drafters);
-    let has_dflash2 = if let Some(p) = onecw {
-        model_cfg.has_dflash2 || p.has_dflash2
-    } else {
-        model_cfg.has_dflash2
-            || meta_has_dflash2.unwrap_or(false)
-            || glm_sidecar.is_some_and(|d| d.has_dflash2)
-    };
+    let has_dflash2 = glm_sidecar.is_some_and(|d| d.has_dflash2)
+        || if let Some(p) = onecw {
+            model_cfg.has_dflash2 || p.has_dflash2
+        } else {
+            model_cfg.has_dflash2 || meta_has_dflash2.unwrap_or(false)
+        };
     let has_mtp = if let Some(p) = onecw {
         p.has_mtp
     } else {

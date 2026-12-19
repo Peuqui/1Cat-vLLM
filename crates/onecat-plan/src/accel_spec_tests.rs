@@ -642,3 +642,32 @@ fn locate_draft_dir_uses_the_sidecar_name_of_the_family() {
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+/// A GLM pipeline stage loads its own pack (`<root>/stage<N>`, with a `rank0.1cw` of the target
+/// weights only) and keeps the DFlash2 drafter in the `dflash2` sidecar beside it. The stage's own
+/// manifest has no drafter tensors, so the presence must come from the sidecar; reading only the
+/// stage manifest left every stage without a speculator and the first speculative step failed.
+#[test]
+fn a_glm_stage_pack_finds_its_dflash2_drafter_in_the_sidecar() {
+    let root = TempDir::new("glm_stage_sidecar");
+    let stage = root.0.join("stage1");
+    fs::create_dir_all(&stage).unwrap();
+    write_minimal_onecw(
+        &stage.join("rank0.1cw"),
+        &["model.layers.10.mlp.gate.weight"],
+    );
+    let config = EngineConfig {
+        pack_dir: stage.clone(),
+        ..crate::fixtures::pp_config(&[v100_32gb(0), v100_32gb(1)])
+    };
+    let model_cfg = crate::fixtures::glm_config().unwrap();
+    assert!(
+        !super::accel_spec::resolve_drafter_presence(&config, &model_cfg).has_dflash2,
+        "no sidecar yet"
+    );
+
+    let sidecar = root.0.join("dflash2");
+    fs::create_dir_all(&sidecar).unwrap();
+    write_onecw_manifest(&sidecar.join("rank0.1cw"), dflash2_manifest(&[]));
+    assert!(super::accel_spec::resolve_drafter_presence(&config, &model_cfg).has_dflash2);
+}
