@@ -1164,7 +1164,7 @@ static void launch_online_softmax_d256(
 }
 
 template <bool kFirstBlock>
-__global__ __launch_bounds__(256, 6) void flash_v100_o_accum_d256_kernel(
+__global__ __launch_bounds__(256, onecat::sm70::min_blocks_per_sm(256, 6)) void flash_v100_o_accum_d256_kernel(
     float* __restrict__ o_acc, const __half* __restrict__ o_part,
     const float* __restrict__ alpha, int32_t num_rows) {
   const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;
