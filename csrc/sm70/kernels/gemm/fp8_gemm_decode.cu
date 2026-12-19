@@ -77,7 +77,8 @@ __global__ __launch_bounds__(128, 4) void fp8_block_gemv_vec8_sm70_kernel(
     for (int kv = lane; kv < k_vec; kv += 32) {
       const uint2 q = __ldcs(w_u2 + kv);
       const int kb = scale_k_block<ScaleT>(kv << 3, block_k);
-      const float sc = block_scale_f32(__ldg(sc_row + kb)) * onecat::sm70::kFp8UnscaledGain;
+      const float sc =
+          block_scale_f32(__ldg(sc_row + kb)) * onecat::sm70::kFp8UnscaledGain;
 
       half2 h01, h23, h45, h67;
       fp8x4_linear_to_half2x2_unscaled(q.x, h01, h23);
@@ -484,21 +485,33 @@ OnecatStatus launch_fp8_direct_kernel(const OnecatGemmFp8Desc* desc,
     return check_kernel_launch("fp8_qpn8_hmma_sm70_kernel");
   }
 
-  // Row-major FP8 with block scales: tensor cores from M = 2 (select_fp8_decode_path), else the
-  // GEMV (supports arbitrary 32x32, 128x128, etc.).
-  if (desc->layout == ONECAT_LAYOUT_FP8_MX32 || desc->layout == ONECAT_LAYOUT_FP8_BLOCK32) {
+  // Row-major FP8 with block scales: tensor cores from M = 2
+  // (select_fp8_decode_path), else the GEMV (supports arbitrary 32x32, 128x128,
+  // etc.).
+  if (desc->layout == ONECAT_LAYOUT_FP8_MX32 ||
+      desc->layout == ONECAT_LAYOUT_FP8_BLOCK32) {
     int device = 0;
     const cudaError_t device_err = cudaGetDevice(&device);
     if (device_err != cudaSuccess) {
-      return onecat::detail::check_cuda(device_err, "fp8 decode dispatch (cudaGetDevice)");
+      return onecat::detail::check_cuda(device_err,
+                                        "fp8 decode dispatch (cudaGetDevice)");
     }
     const DeviceCaps& caps = device_caps(device);
     const KernelArch arch = kernel_arch(caps);
     const Fp8DecodePath path = select_fp8_decode_path(arch, desc);
     if (path != Fp8DecodePath::kGemv) {
-      return launch_fp8_tc(desc, path, select_fp8_tc_shape(arch, desc, caps.sm_count), stream);
+      return launch_fp8_tc(
+          desc, path, select_fp8_tc_shape(arch, desc, caps.sm_count), stream);
     }
   }
+  return launch_fp8_gemv(desc, stream);
+}
+
+OnecatStatus launch_fp8_gemv(const OnecatGemmFp8Desc* desc,
+                             cudaStream_t stream) {
+  const int block_n = fp8_block_n(desc);
+  const int block_k = fp8_block_k(desc);
+  const int num_kb = ceil_div(desc->k, block_k);
   if (desc->layout == ONECAT_LAYOUT_FP8_MX32) {
     return launch_blockwise_gemv<uint8_t>(desc, block_n, block_k, num_kb,
                                           stream);

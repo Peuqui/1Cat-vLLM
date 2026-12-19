@@ -20,6 +20,17 @@
 
 namespace onecat::sm70::fp8_detail {
 
+// Block sizes of a call: an unset (<= 0) size means the 128 of the GLM
+// checkpoints. The one place that reads these fields of OnecatGemmFp8Desc, so
+// the checks and every kernel selection see the same value (other descriptors
+// have their own fields and defaults).
+inline int fp8_block_n(const OnecatGemmFp8Desc* desc) {
+  return desc->block_n > 0 ? desc->block_n : 128;
+}
+inline int fp8_block_k(const OnecatGemmFp8Desc* desc) {
+  return desc->block_k > 0 ? desc->block_k : 128;
+}
+
 // One block scale as FP32. FP32 scales (block-32 / block-128 checkpoints) are
 // used as stored; MX32 scales are E8M0 bytes, exactly 2^(e - 127), rebuilt from
 // the byte without a table.

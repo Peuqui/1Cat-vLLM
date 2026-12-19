@@ -172,7 +172,7 @@ onecat_add_test_if_exists(test_prefix_numerics "tests/test_prefix_numerics")
 onecat_add_test_if_exists(test_glm_kv_int8 "tests/test_glm_kv_int8")
 onecat_add_test_if_exists(test_kda_chunk "tests/test_kda_chunk")
 onecat_add_test_if_exists(test_gemm_head_batched_skinny "tests/test_gemm_head_batched_skinny")
-onecat_add_test_if_exists(test_fp8_mx32 "tests/test_fp8_mx32")
+onecat_add_test_if_exists(test_fp8_dense_decode "tests/test_fp8_dense_decode")
 onecat_add_test_if_exists(test_aux_capture "tests/test_aux_capture")
 onecat_add_test_if_exists(test_lm_head_fp8_topk "tests/test_lm_head_fp8_topk")
 onecat_add_test_if_exists(test_kda_spec "tests/test_kda_spec")
@@ -213,7 +213,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_mla_latent_tc.cu")
   target_link_libraries(bench_mla_latent_tc PRIVATE 1cat_sm70 CUDA::cudart pthread)
 endif()
 
-# Benchmark (not a CTest): MXFP8 decode GEMM on tensor cores against the former CUDA-core GEMV, the FP8-QPN8 path and the memory floor.
+# Benchmark (not a CTest): block-scaled FP8 decode GEMM on tensor cores against the former CUDA-core GEMV, the FP8-QPN8 path and the memory floor.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_fp8_dense_decode.cu")
   add_executable(bench_fp8_dense_decode tests/bench_fp8_dense_decode.cu)
   target_include_directories(bench_fp8_dense_decode PRIVATE

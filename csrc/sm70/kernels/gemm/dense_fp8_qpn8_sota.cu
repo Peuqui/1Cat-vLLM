@@ -14,6 +14,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero getenv(). lmem == 0.
 
 #include "dense_tiled_hmma.cuh"
+#include "fp8_gemm_common.cuh"
 
 namespace {
 
@@ -1289,8 +1290,8 @@ extern "C" OnecatStatus onecat_gemm_fp8_grouped2_sm70(
         "onecat_gemm_fp8_grouped2_sm70: invalid k or null pointer");
     return ONECAT_ERR_INVALID_ARG;
   }
-  const int block_n = (desc->block_n > 0) ? desc->block_n : 128;
-  const int block_k = (desc->block_k > 0) ? desc->block_k : 128;
+  const int block_n = onecat::sm70::fp8_detail::fp8_block_n(desc);
+  const int block_k = onecat::sm70::fp8_detail::fp8_block_k(desc);
   if ((desc->n % 64) != 0 || (desc->k % 128) != 0 || (block_n % 32) != 0 ||
       ((desc->n >> 1) % block_n) != 0 || (block_k % 16) != 0) {
     onecat::detail::set_last_error(

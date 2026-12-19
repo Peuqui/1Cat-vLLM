@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Turing (sm_75) tensor-core decode GEMM for MXFP8 weights on mma.sync.m16n8k8.
+// Turing (sm_75) tensor-core decode GEMM for block-scaled FP8 weights on
+// mma.sync.m16n8k8.
 // See fp8_dense_tc.h for the shared design; the Volta twin is fp8_dense_tc.cu.
 //
 // The block building block (expand, MMAs, lane mapping, why the factor is
@@ -29,9 +30,12 @@ constexpr int kRowsPerTile = 16;  // weight rows of one MMA tile
 // a thread at 512 threads per SM and never won the CTA-shape sweep);
 // TokenGroups: 8-token groups per CTA (M <= 8 * groups). kFloat: FP32 block
 // scales (else E8M0 bytes). kFull: no K tail in the 128-K step and, for E8M0,
-// 4-byte aligned scale rows (word loads). 16 / Warps CTAs per SM: 512 threads,
-// so a thread has up to 128 registers.
-template <int Warps, int TokenGroups, bool kFloat, bool kFull>
+// 4-byte aligned scale rows (word loads). kWide (FP32 scales with block_k >= 64
+// and no K tail): a lane reads 16 contiguous weight bytes and 2 x 16 of
+// activations per 64 K instead of 8 (four lanes read 64 contiguous bytes of a
+// row per load), which both 32-K blocks of the pair share one scale for.
+// 16 / Warps CTAs per SM: 512 threads, so a thread has up to 128 registers.
+template <int Warps, int TokenGroups, bool kFloat, bool kFull, bool kWide>
 __global__ __launch_bounds__(Warps * 32, 16 / Warps) void fp8_tc_sm75_kernel(
     const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
     const half* __restrict__ input, const half* __restrict__ bias,
@@ -58,6 +62,12 @@ __global__ __launch_bounds__(Warps * 32, 16 / Warps) void fp8_tc_sm75_kernel(
   const uint2* w_hi =
       reinterpret_cast<const uint2*>(codes + static_cast<size_t>(row_hi) * k) +
       t;
+  const uint4* w_lo_wide =
+      reinterpret_cast<const uint4*>(codes + static_cast<size_t>(row_lo) * k) +
+      t;
+  const uint4* w_hi_wide =
+      reinterpret_cast<const uint4*>(codes + static_cast<size_t>(row_hi) * k) +
+      t;
   const uint8_t* s_lo =
       scales + static_cast<size_t>(row_lo / row_div) * row_stride_bytes;
   const uint8_t* s_hi =
@@ -68,7 +78,7 @@ __global__ __launch_bounds__(Warps * 32, 16 / Warps) void fp8_tc_sm75_kernel(
     const int token = min(token0 + 8 * group + g, m - 1);
     x_ptr[group] =
         reinterpret_cast<const uint4*>(input + static_cast<size_t>(token) * k) +
-        t;
+        (kWide ? 2 * t : t);
   }
 
   float total[TokenGroups][4];
@@ -88,17 +98,31 @@ __global__ __launch_bounds__(Warps * 32, 16 / Warps) void fp8_tc_sm75_kernel(
   };
   auto load_stage = [&](Stage& stage, int kb) {
     const int count = min(kBlocksPerStep, blocks_k - kb);
-#pragma unroll
-    for (int u = 0; u < kBlocksPerStep; ++u) {
-      if (kFull || u < count) {
-        stage.q_lo[u] = __ldcs(w_lo + 4 * (kb + u));
-        stage.q_hi[u] = __ldcs(w_hi + 4 * (kb + u));
-      }
-    }
+    // The scales first: they are the longer dependency chain (load, convert,
+    // multiply).
     stage.s_lo = load_raw_scales<kFloat, kFull, kBlocksPerStep>(
         s_lo, kb, blocks_k, kb_shift, 0, 1);
     stage.s_hi = load_raw_scales<kFloat, kFull, kBlocksPerStep>(
         s_hi, kb, blocks_k, kb_shift, 0, 1);
+    if constexpr (kWide) {
+#pragma unroll
+      for (int pair = 0; pair < kBlocksPerStep / 2; ++pair) {
+        const uint4 lo = __ldcs(w_lo_wide + 4 * (kb / 2 + pair));
+        const uint4 hi = __ldcs(w_hi_wide + 4 * (kb / 2 + pair));
+        stage.q_lo[2 * pair] = make_uint2(lo.x, lo.y);
+        stage.q_lo[2 * pair + 1] = make_uint2(lo.z, lo.w);
+        stage.q_hi[2 * pair] = make_uint2(hi.x, hi.y);
+        stage.q_hi[2 * pair + 1] = make_uint2(hi.z, hi.w);
+      }
+    } else {
+#pragma unroll
+      for (int u = 0; u < kBlocksPerStep; ++u) {
+        if (kFull || u < count) {
+          stage.q_lo[u] = __ldcs(w_lo + 4 * (kb + u));
+          stage.q_hi[u] = __ldcs(w_hi + 4 * (kb + u));
+        }
+      }
+    }
   };
   // The activations are shared by every CTA of the column and stay in L1/L2;
   // they are loaded once per step, ahead of the next step's weight loads, so
@@ -109,8 +133,14 @@ __global__ __launch_bounds__(Warps * 32, 16 / Warps) void fp8_tc_sm75_kernel(
     for (int u = 0; u < kBlocksPerStep; ++u) {
       if (kFull || u < count) {
 #pragma unroll
-        for (int group = 0; group < TokenGroups; ++group)
-          x[u][group] = __ldg(x_ptr[group] + 4 * (kb + u));
+        for (int group = 0; group < TokenGroups; ++group) {
+          // Wide: the two 8-K halves of lane t's 16 K of a block pair are
+          // adjacent.
+          const int block = kb + u;
+          x[u][group] =
+              __ldg(x_ptr[group] +
+                    (kWide ? 8 * (block >> 1) + (block & 1) : 4 * block));
+        }
       }
     }
   };
@@ -147,7 +177,7 @@ __global__ __launch_bounds__(Warps * 32, 16 / Warps) void fp8_tc_sm75_kernel(
     for (; kb < blocks_k; kb += kStride) {
       uint4 x[kBlocksPerStep][TokenGroups];
       load_x(x, kb);
-      Stage next;
+      Stage next{};
       if (kb + kStride < blocks_k) load_stage(next, kb + kStride);
       consume_stage(current, x, kb);
       current = next;
@@ -177,13 +207,13 @@ __global__ __launch_bounds__(Warps * 32, 16 / Warps) void fp8_tc_sm75_kernel(
   }
 }
 
-template <int Warps, int TokenGroups, bool kFloat, bool kFull>
+template <int Warps, int TokenGroups, bool kFloat, bool kFull, bool kWide>
 OnecatStatus launch_variant(const OnecatGemmFp8Desc* desc,
                             const ScaleGeometry& scales, cudaStream_t stream) {
   const dim3 grid(
       onecat::sm70::ceil_div(desc->n, kRowsPerTile),
       onecat::sm70::ceil_div(desc->m, kFp8TokenGroup * TokenGroups));
-  fp8_tc_sm75_kernel<Warps, TokenGroups, kFloat, kFull>
+  fp8_tc_sm75_kernel<Warps, TokenGroups, kFloat, kFull, kWide>
       <<<grid, Warps * 32, 0, stream>>>(
           static_cast<const uint8_t*>(desc->weight_codes),
           static_cast<const uint8_t*>(desc->weight_scales),
@@ -196,27 +226,33 @@ OnecatStatus launch_variant(const OnecatGemmFp8Desc* desc,
 
 template <int Warps, int TokenGroups>
 OnecatStatus launch_by_scale_layout(const OnecatGemmFp8Desc* desc,
-                                    cudaStream_t stream) {
+                                    bool wide_loads, cudaStream_t stream) {
   const ScaleGeometry scales = onecat::sm70::fp8_detail::scale_geometry(desc);
   const bool full = onecat::sm70::fp8_detail::fp8_tc_full_steps(desc);
   if (scales.is_float) {
-    return full ? launch_variant<Warps, TokenGroups, true, true>(desc, scales,
-                                                                 stream)
-                : launch_variant<Warps, TokenGroups, true, false>(desc, scales,
-                                                                  stream);
+    if (!full) {
+      return launch_variant<Warps, TokenGroups, true, false, false>(
+          desc, scales, stream);
+    }
+    // A scale covers at least a 64-K pair of blocks: the wide loads.
+    return wide_loads && scales.kb_shift >= 1
+               ? launch_variant<Warps, TokenGroups, true, true, true>(
+                     desc, scales, stream)
+               : launch_variant<Warps, TokenGroups, true, true, false>(
+                     desc, scales, stream);
   }
-  return full ? launch_variant<Warps, TokenGroups, false, true>(desc, scales,
-                                                                stream)
-              : launch_variant<Warps, TokenGroups, false, false>(desc, scales,
-                                                                 stream);
+  return full ? launch_variant<Warps, TokenGroups, false, true, false>(
+                    desc, scales, stream)
+              : launch_variant<Warps, TokenGroups, false, false, false>(
+                    desc, scales, stream);
 }
 
 template <int Warps>
 OnecatStatus launch_by_token_groups(const OnecatGemmFp8Desc* desc,
-                                    cudaStream_t stream) {
+                                    bool wide_loads, cudaStream_t stream) {
   if (onecat::sm70::fp8_detail::fp8_token_groups_per_cta(desc->m) == 1)
-    return launch_by_scale_layout<Warps, 1>(desc, stream);
-  return launch_by_scale_layout<Warps, 2>(desc, stream);
+    return launch_by_scale_layout<Warps, 1>(desc, wide_loads, stream);
+  return launch_by_scale_layout<Warps, 2>(desc, wide_loads, stream);
 }
 
 }  // namespace
@@ -225,9 +261,9 @@ OnecatStatus launch_fp8_tc(const OnecatGemmFp8Desc* desc,
                            const onecat::sm70::fp8_detail::Fp8TcShape& shape,
                            cudaStream_t stream) {
   if (shape.row_tiles == 1 && shape.warps == 8)
-    return launch_by_token_groups<8>(desc, stream);
+    return launch_by_token_groups<8>(desc, shape.wide_loads, stream);
   if (shape.row_tiles == 1 && shape.warps == 4)
-    return launch_by_token_groups<4>(desc, stream);
+    return launch_by_token_groups<4>(desc, shape.wide_loads, stream);
   onecat::detail::set_last_error(
       "fp8 tensor-core decode: unsupported CTA shape");
   return ONECAT_ERR_INVALID_ARG;

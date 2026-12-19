@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Volta (mma.m8n8k4) tensor-core decode GEMM for MXFP8 weights, and the
-// architecture dispatch of the MXFP8 decode path. See fp8_dense_tc.h for the
-// shared design.
+// Volta (mma.m8n8k4) tensor-core decode GEMM for block-scaled FP8 weights, and
+// the architecture dispatch of the block-scaled FP8 decode path. See
+// fp8_dense_tc.h for the shared design.
 //
 // Fragment mapping. The warp is four quad-pairs (QP q = lane bits 2..3), each
 // an independent 8 x 8 x 4 MMA. A thread's index inside its QP is j = (lane &
@@ -204,9 +204,10 @@ __global__ __launch_bounds__(Warps * 32, 16 / Warps) void fp8_tc_sm70_kernel(
           MmaAcc8 block;
           block.zero();
           mma_chunk(block, w, xa[u][group], xb[u][group]);
-          if (valid[u])
-            accumulate_scaled(total[tile][group], block, f_row[tile][u],
-                              f_row2[tile][u]);
+          // A window beyond the K tail holds zero weights and activations
+          // (above), so it adds 0 times a finite factor.
+          accumulate_scaled(total[tile][group], block, f_row[tile][u],
+                            f_row2[tile][u]);
         }
       }
     }
@@ -302,6 +303,35 @@ namespace onecat::sm70::fp8_detail {
 
 namespace {
 
+// CTAs per SM (of 8 weight rows on Volta, 16 on Turing) from which a call with
+// one token group counts as a very large grid, see select_fp8_tc_shape. Per
+// architecture and scale layout; kNeverVeryLarge switches the rule off.
+constexpr int kNeverVeryLarge = 1 << 16;
+constexpr int kVoltaVeryLargeMx32CtasPerSm = 64;
+constexpr int kVoltaVeryLargeBlockCtasPerSm = kNeverVeryLarge;
+constexpr int kTuringVeryLargeMx32CtasPerSm = kNeverVeryLarge;
+constexpr int kTuringVeryLargeBlockCtasPerSm = 48;
+
+// CTAs of the 4-warp variant that are resident per SM (its launch bound is
+// 16 / Warps), so one wave of the 4-warp grid.
+constexpr int kFourWarpCtasPerSm = 4;
+// Smallest K per token group for which the 8-warp CTA beats the 4-warp one on
+// a grid larger than one wave (Turing, E8M0 scales): with a shorter K the K
+// split over eight warps costs more than it saves.
+constexpr int kEightWarpMinKPerTokenGroup = 2560;
+// Share of a wave (in percent) by which the last wave of a grid may differ
+// from full or empty and still count as filled.
+constexpr int kWaveFillTolerancePercent = 10;
+
+// True when `ctas` CTAs fill whole waves of `wave` CTAs: at least a (nearly)
+// full wave, and a last wave that is (nearly) full or (nearly) empty.
+bool grid_fills_waves(int ctas, int wave) {
+  const int last = ctas % wave;
+  return ctas * 100 >= (100 - kWaveFillTolerancePercent) * wave &&
+         (last * 100 <= kWaveFillTolerancePercent * wave ||
+          last * 100 >= (100 - kWaveFillTolerancePercent) * wave);
+}
+
 // What the kernels read of a block-scaled call (the descriptor check of
 // onecat_gemm_fp8 already guarantees this for MX32): whole 32-K blocks and
 // 16-byte aligned codes and input.
@@ -343,24 +373,79 @@ OnecatStatus launch_fp8_tc(const OnecatGemmFp8Desc* desc, Fp8DecodePath path,
 }
 
 // The CTA shape of a call, from bench_fp8_dense_decode in sweep mode (V100 and
-// RTX 8000, n 512 .. 154880, k 1536 .. 16384, M = 2 .. 16, sweep4 logs). What
-// decides it is how many CTAs the call makes against the SM count:
+// RTX 8000, n 512 .. 154880, k 1536 .. 17408, M = 1 .. 16, both scale layouts,
+// logs q-sweep-*, q-wave-*, fx-abab-*). What decides it is how the CTAs of the
+// call fill the waves of CTAs that fit on the SMs:
 //  * row tiles (Volta only; a second Turing tile does not fit in 128
 //    registers): two tiles per CTA amortise the activation loads of two token
-//    groups (M > 8) as long as the halved grid still gives every SM a CTA.
-//  * warps: 4 warps when the grid holds at least two CTAs per SM; a smaller
-//    grid leaves SMs idle unless 8 warps share the K range of each CTA.
+//    groups (M > 8) as long as the halved grid still gives every SM a CTA. With
+//    one token group the second tile wins (up to 35 % at n = 5120) when the
+//    halved grid fills whole waves of 4-warp CTAs (n = 4864, 5120, 5248,
+//    10240) and loses (up to 13 %) when its last wave is half empty (n = 3072,
+//    7680, 8704).
+//  * very large grids (one token group): two row tiles on Volta (the weights
+//    of a row tile are read in longer runs per CTA) and 8 warps on Turing.
+//    E8M0 scales: n >= 40960 on the V100 (64 CTAs per SM; 0.4 to 5.7 %
+//    faster, measured from n = 49152). With FP32
+//    block scales a scale covers 128 K: on Volta the same switch is 1 to
+//    1.3 % slower, so it stays off. On Turing the 8 warps are neutral up to
+//    n = 98304 and 0.9 % faster at n = 154880 (M = 7, 8), and the wide FP32-
+//    block loads, which win below n = 32768, cost 0.4 to 1.2 % from n = 65536
+//    on (DRAM bound), so a very large grid (n >= 55296) takes 8 warps with the
+//    narrow loads.
+//  * warps on Volta: 4 warps when the grid holds at least two CTAs per SM; a
+//    smaller grid leaves SMs idle unless 8 warps share the K range of each CTA.
+//  * warps on Turing with E8M0 scales: 4 warps while the grid fits one wave of
+//    4-warp CTAs and reaches every SM, 8 warps otherwise if K is long enough.
+//    A grid slightly over one wave (n = 4864 ..) leaves a nearly empty second
+//    wave of 4-warp CTAs, which the 8-warp grid avoids: 5 to 20 % faster for
+//    the 27B shapes n >= 5120 (n = 17408: 157.7 against 180.6 us at M = 1 ..
+//    8), while below one wave 4 warps are 5 to 10 % faster (n = 1536 .. 4096).
+//    With k = 1536 and 2048 the 8-warp variant is 0 to 5 % slower at any n,
+//    from k = 3072 it is 1 to 11 % faster (k = 5120: 8 to 22 %); with two
+//    token groups k = 4096 and below is 1 to 3 % slower. With FP32 block
+//    scales the same lower limit applies; the upper one is the very large grid
+//    above (8 warps there are neutral up to that size).
 Fp8TcShape select_fp8_tc_shape(KernelArch arch, const OnecatGemmFp8Desc* desc,
                                int sm_count) {
-  const int rows_per_tile = arch == KernelArch::kSm75 ? 16 : 8;
-  const bool two_tiles_fit = arch == KernelArch::kSm70;
+  const bool turing = arch == KernelArch::kSm75;
+  const int rows_per_tile = turing ? 16 : 8;
+  const bool one_token_group = fp8_token_groups_per_cta(desc->m) == 1;
+  const bool block_scaled = desc->layout != ONECAT_LAYOUT_FP8_MX32;
+  // CTAs per SM from which a grid counts as very large.
+  const int very_large_grid =
+      turing ? (block_scaled ? kTuringVeryLargeBlockCtasPerSm
+                             : kTuringVeryLargeMx32CtasPerSm)
+             : (block_scaled ? kVoltaVeryLargeBlockCtasPerSm
+                             : kVoltaVeryLargeMx32CtasPerSm);
+  const bool very_large = one_token_group && ceil_div(desc->n, rows_per_tile) >=
+                                                 very_large_grid * sm_count;
+  const int four_warp_wave = kFourWarpCtasPerSm * sm_count;
+  const int two_tile_ctas = ceil_div(desc->n, 2 * rows_per_tile);
   int row_tiles = 1;
-  if (two_tiles_fit && fp8_token_groups_per_cta(desc->m) == 2 &&
-      ceil_div(desc->n, 2 * rows_per_tile) >= sm_count) {
+  if (!turing &&
+      (very_large ||
+       (one_token_group ? grid_fills_waves(two_tile_ctas, four_warp_wave)
+                        : two_tile_ctas >= sm_count))) {
     row_tiles = 2;
   }
   const int ctas = ceil_div(desc->n, rows_per_tile * row_tiles);
-  return {ctas >= 2 * sm_count ? 4 : 8, row_tiles};
+  bool eight_warps = false;
+  if (!turing) {
+    eight_warps = ctas < 2 * sm_count;
+  } else if (block_scaled) {
+    eight_warps = ctas < sm_count || very_large;
+  } else {
+    eight_warps =
+        ctas < sm_count || (ctas > four_warp_wave &&
+                            desc->k >= kEightWarpMinKPerTokenGroup *
+                                           fp8_token_groups_per_cta(desc->m));
+  }
+  // Wide FP32-block loads: not on a very large grid and not with 8 warps and
+  // two token groups (5 to 14 % slower than the narrow loads, n = 256 .. 1152,
+  // M = 12, 16).
+  const bool wide_loads = !very_large && (one_token_group || !eight_warps);
+  return {eight_warps ? 8 : 4, row_tiles, wide_loads};
 }
 
 }  // namespace onecat::sm70::fp8_detail

@@ -116,17 +116,20 @@ inline bool is_power_of_two(int v) { return v > 0 && (v & (v - 1)) == 0; }
 // Block-scaled weights the kernels read: block_k a power of two and a multiple
 // of 32.
 inline bool fp32_block_scales_ok(const OnecatGemmFp8Desc* desc) {
-  return desc->layout == ONECAT_LAYOUT_FP8_BLOCK32 && desc->block_n >= 1 &&
-         desc->block_k >= 32 && is_power_of_two(desc->block_k);
+  const int block_k = fp8_block_k(desc);
+  return desc->layout == ONECAT_LAYOUT_FP8_BLOCK32 && block_k >= 32 &&
+         is_power_of_two(block_k);
 }
 
 inline ScaleGeometry scale_geometry(const OnecatGemmFp8Desc* desc) {
   if (desc->layout == ONECAT_LAYOUT_FP8_MX32)
     return {false, 1, desc->k >> 5, 0};
+  const int block_k = fp8_block_k(desc);
   int shift = 0;
-  while ((32 << shift) < desc->block_k) ++shift;
-  const int blocks = (desc->k + desc->block_k - 1) / desc->block_k;
-  return {true, desc->block_n, blocks * static_cast<int>(sizeof(float)), shift};
+  while ((32 << shift) < block_k) ++shift;
+  const int blocks = (desc->k + block_k - 1) / block_k;
+  return {true, fp8_block_n(desc), blocks * static_cast<int>(sizeof(float)),
+          shift};
 }
 
 // No K tail in the 128-K step and (E8M0) word loads of the scales possible.

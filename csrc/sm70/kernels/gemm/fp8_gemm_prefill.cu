@@ -155,8 +155,8 @@ __global__ __launch_bounds__(128, 8) void fp8_qpn8_dequant_slice_kernel(
     const int row = n_offset + local_tile * 32 + r;
     const int nb = bn_128 ? (row >> 7) : (row / block_n);
     const int kb = bk_128 ? (group >> 3) : ((group << 4) / block_k);
-    const float sc =
-        __ldg(w_scales + static_cast<size_t>(nb) * num_kb + kb) * onecat::sm70::kFp8UnscaledGain;
+    const float sc = __ldg(w_scales + static_cast<size_t>(nb) * num_kb + kb) *
+                     onecat::sm70::kFp8UnscaledGain;
 
     const uint4 q16 =
         __ldcs(qpn8_codes +
@@ -416,18 +416,20 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
     return ONECAT_ERR_UNSUPPORTED;
   }
 
-  const int block_n = (desc->block_n > 0) ? desc->block_n : 128;
-  const int block_k = (desc->block_k > 0) ? desc->block_k : 128;
+  const int block_n = onecat::sm70::fp8_detail::fp8_block_n(desc);
+  const int block_k = onecat::sm70::fp8_detail::fp8_block_k(desc);
   const int num_kb = ceil_div(desc->k, block_k);
 
-  // MX32 is read in place by every path at every M: whole 32-K blocks and 16-byte aligned codes
-  // and input (the tensor-core and the vector GEMV loads).
+  // MX32 is read in place by every path at every M: whole 32-K blocks and
+  // 16-byte aligned codes and input (the tensor-core and the vector GEMV
+  // loads).
   if (desc->layout == ONECAT_LAYOUT_FP8_MX32 &&
       (desc->block_n != 1 || desc->block_k != 32 || (desc->k % 32) != 0 ||
        (reinterpret_cast<uintptr_t>(desc->weight_codes) & 15u) != 0u ||
        (reinterpret_cast<uintptr_t>(desc->input) & 15u) != 0u)) {
     onecat::detail::set_last_error(
-        "onecat_gemm_fp8: MX32 requires block_n == 1, block_k == 32, k%32==0 and "
+        "onecat_gemm_fp8: MX32 requires block_n == 1, block_k == 32, k%32==0 "
+        "and "
         "16-byte aligned codes and input");
     return ONECAT_ERR_INVALID_ARG;
   }

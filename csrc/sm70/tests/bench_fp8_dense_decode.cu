@@ -1,35 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
-// Microbenchmark of the dense FP8 decode GEMM at GLM-5.3-Flash shapes and M = 1
-// .. 16: the tensor-core kernel (`launch_fp8_tc`, also at M = 1, where the
-// library selects the GEMV) against
-//   gemv    the CUDA-core GEMV that served the layout before (a copy of its
-//   vec8 kernel), qpn8    the V2 FP8-QPN8 tensor-core path (`onecat_gemm_fp8`,
-//   FP32 128 x 128 block scales, codes
-//           prepacked to the QPN8 fragment order). In the MXFP8 mode it cannot
-//           hold 1 x 32 scales, so it shows the reachable time, not an
-//           alternative; in the block mode it is the load-time-repack
-//           alternative of the direct kernel,
+// Microbenchmark of the dense FP8 decode GEMM at GLM-5.3-Flash shapes and
+// M = 1 .. 16: the tensor-core kernel (`launch_fp8_tc`, also at M = 1, where
+// the library selects the GEMV) against
+//   gemv    the library's CUDA-core GEMV (`launch_fp8_gemv`),
+//   qpn8    the FP8-QPN8 tensor-core path (`onecat_gemm_fp8`, FP32 128 x 128
+//           block scales, codes prepacked to the QPN8 fragment order). With
+//           E8M0 scales it cannot hold 1 x 32 scales, so it shows the
+//           reachable time, not an alternative; in the block mode it is the
+//           load-time-repack alternative of the direct kernel,
 //   stream  a read-only pass over the same bytes (codes + scales): the memory
-//   floor.
+//           floor.
 // Mode "mx32" (default): E8M0 byte scales, one per row and 32 K. Mode "block":
 // FP32 128 x 128 block scales (layout FP8_BLOCK32), the format of the GLM
-// shared experts and DSA projections. Times are per call in microseconds (lower
-// is better) from CUDA graphs that rotate over weight copies (every call reads
-// weights that are not in L2), alternating variants over `kRounds` rounds,
-// median of `kReplays` replays per round. Numerics: relative L2 error and
-// largest absolute error of the sampled output columns against an FP64
+// shared experts and DSA projections. Times are per call in microseconds
+// (lower is better) from CUDA graphs that rotate over weight copies (every
+// call reads weights that are not in L2), alternating variants over `kRounds`
+// rounds, median of `kReplays` replays per round. Numerics: relative L2 error
+// and largest absolute error of the sampled output columns against an FP64
 // reference of the same quantised weights (E4M3 codes x 2^(e - 127), FP16
 // activations).
 //
 // Usage: bench_fp8_dense_decode [device] [shapes] [m,m,...] [mx32|block]
-// [sweep]
+//                               [sweep]
 //   shapes  comma-separated GLM shape names (substring match), or synthetic
-//   shapes nNkK (e.g.
-//           n16384k4096); empty = all GLM shapes
+//           shapes nNkK (e.g. n16384k4096); empty = all GLM shapes
 //   sweep   times the tensor-core kernel at every CTA shape the architecture
-//   instantiates next to
-//           the library rule and the stream floor (the data behind
-//           select_fp8_tc_shape)
+//           instantiates next to the library rule and the stream floor (the
+//           data behind select_fp8_tc_shape)
 
 #include "bench_int8_qpn8_common.hpp"
 #include "host_fp8.hpp"
@@ -41,123 +38,6 @@ namespace {
 using onecat::sm70::fp8_detail::block_scale_f32;
 using onecat::sm70::fp8_detail::scale_k_block;
 using onecat::sm70::fp8_detail::scale_row_block;
-
-// ---------------------------------------------------------------------------
-// The previous MXFP8 decode kernel (vec8 GEMV on CUDA cores), kept as the
-// baseline.
-// ---------------------------------------------------------------------------
-
-__device__ __forceinline__ float dot8(uint4 av, const float (&w)[8]) {
-  const float2 a01 = __half22float2(*reinterpret_cast<const half2*>(&av.x));
-  const float2 a23 = __half22float2(*reinterpret_cast<const half2*>(&av.y));
-  const float2 a45 = __half22float2(*reinterpret_cast<const half2*>(&av.z));
-  const float2 a67 = __half22float2(*reinterpret_cast<const half2*>(&av.w));
-  float s = fmaf(a01.x, w[0], a01.y * w[1]);
-  s = fmaf(a23.x, w[2], s);
-  s = fmaf(a23.y, w[3], s);
-  s = fmaf(a45.x, w[4], s);
-  s = fmaf(a45.y, w[5], s);
-  s = fmaf(a67.x, w[6], s);
-  return fmaf(a67.y, w[7], s);
-}
-
-template <int MaxM, typename ScaleT>
-__global__ __launch_bounds__(128, 4) void baseline_gemv_kernel(
-    const half* __restrict__ input, const uint8_t* __restrict__ w_codes,
-    const ScaleT* __restrict__ w_scales, half* __restrict__ output, int m,
-    int n, int k, int block_n, int block_k, int num_kb) {
-  const int lane = threadIdx.x & 31;
-  const int col = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-  if (col >= n) return;
-  const int k_vec = k >> 3;
-  const int nb = scale_row_block<ScaleT>(col, block_n);
-  const uint2* w_u2 = reinterpret_cast<const uint2*>(w_codes) +
-                      static_cast<size_t>(col) * k_vec;
-  const ScaleT* sc_row = w_scales + static_cast<size_t>(nb) * num_kb;
-  const int row_stride = static_cast<int>(gridDim.y) * MaxM;
-  for (int row_base = static_cast<int>(blockIdx.y) * MaxM; row_base < m;
-       row_base += row_stride) {
-    const int m_rem = m - row_base;
-    const uint4* a_u4 = reinterpret_cast<const uint4*>(
-        input + static_cast<size_t>(row_base) * k);
-    float acc[MaxM];
-#pragma unroll
-    for (int r = 0; r < MaxM; ++r) acc[r] = 0.0f;
-    for (int kv = lane; kv < k_vec; kv += 32) {
-      const uint2 q = __ldcs(w_u2 + kv);
-      const float sc = block_scale_f32(__ldg(
-                           sc_row + scale_k_block<ScaleT>(kv << 3, block_k))) *
-                       256.0f;
-      half2 h01, h23, h45, h67;
-      onecat::sm70::fp8x4_linear_to_half2x2_unscaled(q.x, h01, h23);
-      onecat::sm70::fp8x4_linear_to_half2x2_unscaled(q.y, h45, h67);
-      const float2 f01 = __half22float2(h01), f23 = __half22float2(h23);
-      const float2 f45 = __half22float2(h45), f67 = __half22float2(h67);
-      if constexpr (MaxM == 1) {
-        const float w[8] = {f01.x, f01.y, f23.x, f23.y,
-                            f45.x, f45.y, f67.x, f67.y};
-        acc[0] = fmaf(dot8(__ldg(a_u4 + kv), w), sc, acc[0]);
-      } else {
-        const float w[8] = {f01.x * sc, f01.y * sc, f23.x * sc, f23.y * sc,
-                            f45.x * sc, f45.y * sc, f67.x * sc, f67.y * sc};
-#pragma unroll
-        for (int r = 0; r < MaxM; ++r) {
-          if (r < m_rem)
-            acc[r] +=
-                dot8(__ldg(a_u4 + static_cast<size_t>(r) * k_vec + kv), w);
-        }
-      }
-    }
-#pragma unroll
-    for (int r = 0; r < MaxM; ++r) {
-      if (r < m_rem) acc[r] = onecat::sm70::warp_reduce_sum(acc[r]);
-    }
-    if (lane == 0) {
-#pragma unroll
-      for (int r = 0; r < MaxM; ++r) {
-        if (r < m_rem)
-          output[static_cast<size_t>(row_base + r) * n + col] =
-              __float2half_rn(acc[r]);
-      }
-    }
-  }
-}
-
-template <typename ScaleT>
-OnecatStatus launch_baseline_gemv_t(const OnecatGemmFp8Desc* d,
-                                    cudaStream_t stream) {
-  const int threads = (d->n < 256) ? 32 : 128;
-  const int warps = threads >> 5;
-  const auto* in = static_cast<const half*>(d->input);
-  const auto* codes = static_cast<const uint8_t*>(d->weight_codes);
-  const auto* scales = static_cast<const ScaleT*>(d->weight_scales);
-  auto* out = static_cast<half*>(d->output);
-  const int num_kb = (d->k + d->block_k - 1) / d->block_k;
-  if (d->m == 1) {
-    baseline_gemv_kernel<1, ScaleT>
-        <<<dim3((d->n + warps - 1) / warps, 1), threads, 0, stream>>>(
-            in, codes, scales, out, d->m, d->n, d->k, d->block_n, d->block_k,
-            num_kb);
-  } else if (d->m <= 4) {
-    baseline_gemv_kernel<4, ScaleT>
-        <<<dim3((d->n + warps - 1) / warps, 1), threads, 0, stream>>>(
-            in, codes, scales, out, d->m, d->n, d->k, d->block_n, d->block_k,
-            num_kb);
-  } else {
-    baseline_gemv_kernel<8, ScaleT>
-        <<<dim3((d->n + warps - 1) / warps, (d->m + 7) / 8), threads, 0,
-           stream>>>(in, codes, scales, out, d->m, d->n, d->k, d->block_n,
-                     d->block_k, num_kb);
-  }
-  return cudaGetLastError() == cudaSuccess ? ONECAT_OK : ONECAT_ERR_INTERNAL;
-}
-
-OnecatStatus launch_baseline_gemv(const OnecatGemmFp8Desc* d,
-                                  cudaStream_t stream) {
-  return d->layout == ONECAT_LAYOUT_FP8_MX32
-             ? launch_baseline_gemv_t<uint8_t>(d, stream)
-             : launch_baseline_gemv_t<float>(d, stream);
-}
 
 // ---------------------------------------------------------------------------
 // Memory floor: read every byte of codes and scales once.
@@ -348,7 +228,7 @@ OnecatStatus run_variant(const Case& c, Variant v, int copy) {
   switch (v) {
     case kGemv: {
       const OnecatGemmFp8Desc d = c.desc(copy, false);
-      return launch_baseline_gemv(&d, c.cu);
+      return onecat::sm70::fp8_detail::launch_fp8_gemv(&d, c.cu);
     }
     case kTensorCore: {
       const OnecatGemmFp8Desc d = c.desc(copy, false);
@@ -572,6 +452,20 @@ int main(int argc, char** argv) {
   }
   g_block_mode = argc > 4 && std::string(argv[4]) == "block";
   const bool sweep = argc > 5 && std::string(argv[5]) == "sweep";
+  // argv[6] = "dump" or "compare", argv[7] = file: write the library's output
+  // of every shape and M as raw fp16, or compare it bit for bit with a dump of
+  // another library build (same weights and inputs: the generators are seeded).
+  const std::string dump_mode = argc > 7 ? argv[6] : "";
+  std::FILE* dump_file = nullptr;
+  if (!dump_mode.empty()) {
+    dump_file = std::fopen(argv[7], dump_mode == "dump" ? "wb" : "rb");
+    if (dump_file == nullptr) {
+      std::fprintf(stderr, "cannot open %s\n", argv[7]);
+      return 1;
+    }
+  }
+  size_t dump_elements = 0, dump_differing = 0;
+  double dump_max_abs = 0.0;
   OnecatDeviceInfo info{};
   CHECK_OK(onecat_device_query(device, &info));
   std::printf(
@@ -632,6 +526,35 @@ int main(int argc, char** argv) {
       CHECK_OK(run_variant(c, kTensorCore, 0));
       CHECK_CU(cudaStreamSynchronize(cu));
       const std::vector<half> out_tc = read_out(c);
+      if (dump_file != nullptr) {
+        if (dump_mode == "dump") {
+          std::fwrite(out_tc.data(), sizeof(half), out_tc.size(), dump_file);
+        } else {
+          std::vector<half> before(out_tc.size());
+          if (std::fread(before.data(), sizeof(half), before.size(),
+                         dump_file) != before.size()) {
+            std::fprintf(stderr, "dump ends before %s M=%d\n", s.name, m);
+            return 1;
+          }
+          size_t differing = 0;
+          for (size_t i = 0; i < before.size(); ++i) {
+            uint16_t a, b;
+            std::memcpy(&a, &before[i], 2);
+            std::memcpy(&b, &out_tc[i], 2);
+            if (a != b) {
+              ++differing;
+              dump_max_abs = std::max(
+                  dump_max_abs,
+                  std::fabs(static_cast<double>(__half2float(before[i])) -
+                            __half2float(out_tc[i])));
+            }
+          }
+          std::printf("compare %-15s M=%2d: %zu of %zu elements differ\n",
+                      s.name, m, differing, before.size());
+          dump_elements += before.size();
+          dump_differing += differing;
+        }
+      }
       const ErrorStats e_gemv =
           compare_to_reference(w, m, h_in, out_gemv, cols);
       const ErrorStats e_tc = compare_to_reference(w, m, h_in, out_tc, cols);
@@ -668,6 +591,14 @@ int main(int argc, char** argv) {
       cudaFree(c.sink);
     }
     free_weights(w);
+  }
+  if (dump_file != nullptr) {
+    std::fclose(dump_file);
+    if (dump_mode == "compare") {
+      std::printf(
+          "compare total: %zu of %zu elements differ, max |diff| %.3e\n",
+          dump_differing, dump_elements, dump_max_abs);
+    }
   }
   return 0;
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.3.0 — MXFP8 byte-scale GEMM tests (SM70/SM75 real silicon).
+// 1Cat-vLLM 2.3.0 — block-scaled FP8 decode GEMM tests (SM70/SM75 real
+// silicon).
 //
 // `ONECAT_LAYOUT_FP8_MX32` keeps the E8M0 scale of every 1 x 32 block as one
 // exponent byte (scale = 2^(e - 127)); `ONECAT_LAYOUT_FP8_BLOCK32` with block 1
@@ -20,10 +21,9 @@
 //     orders of magnitude.
 //
 //   T1  every E8M0 value 0..255 alone in one K block (all other blocks 127), at
-//   K = 64 and 256, every
-//       block position, M = 1, 7, 64: subnormal scale, FP16 underflow and
-//       overflow, the infinite factors of 247..254 (+-inf, sign of the result)
-//       and NaN (255)
+//       K = 64 and 256, every block position, M = 1, 7, 64: subnormal scale,
+//       FP16 underflow and overflow, the infinite factors of 247..254 (+-inf,
+//       sign of the result) and NaN (255)
 //   T2  the GLM-5.3-Flash MXFP8 shapes (lm_head, KDA qkv / o, dense MLP) at
 //       decode, verify and prefill row counts, with and without bias, direct
 //       and dequant + cuBLAS paths
@@ -32,8 +32,13 @@
 //       k = 32) at M = 2 .. 24
 //   T5  the path selection (M = 1 GEMV, M >= 2 tensor cores per architecture)
 //   T6  block-scaled FP8 (layout FP8_BLOCK32, FP32 scales: the GLM shared
-//   experts and DSA
-//       projections 128 x 128, plus other block shapes), same limits
+//       experts and DSA projections 128 x 128, plus other block shapes), same
+//       limits
+//   T7  edge cases of the tensor-core kernels: large n with k % 128 != 0 (the
+//       guarded K loops), FP32 scales that are not powers of two, activation
+//       outliers up to 1e3, a misaligned input of the block-scaled layout, and
+//       outputs in the FP16 subnormal range against the tight bound of half an
+//       FP16 spacing
 //
 // The per-call microbenchmark is bench_fp8_dense_decode. STRICT HYGIENE: Zero
 // Torch / ATen / c10 / Python. Zero env lookups.
@@ -87,6 +92,9 @@ constexpr double kMaxRelL2 = 6.0e-4;
 // infinity.
 constexpr double kFp16Overflow = 65520.0;
 constexpr double kMaxElementRel = 3.0e-3;
+// Scale exponent of the subnormal-output test (uniform random codes reach
+// about 2^11 in rms over K = 4096, so the outputs land near 2^-16).
+constexpr int kTinyExponent = -28;
 
 struct Ctx {
   OnecatSession sess = nullptr;
@@ -182,11 +190,14 @@ void fill_codes(std::vector<uint8_t>& codes, uint64_t seed) {
   }
 }
 
-// Realistic window around 2^-15 .. 2^-7 plus the edge exponents at fixed
-// positions.
-void fill_scales(std::vector<uint8_t>& scales, uint64_t seed) {
+// E8M0 exponents base .. base + span - 1 (default: the realistic window around
+// 2^-15 .. 2^-7), plus the edge exponents at fixed positions unless the
+// window is a special one.
+void fill_scales(std::vector<uint8_t>& scales, uint64_t seed, int base = 112,
+                 int span = 9) {
   Rng rng{seed};
-  for (auto& e : scales) e = static_cast<uint8_t>(112 + rng.next() % 9);
+  for (auto& e : scales) e = static_cast<uint8_t>(base + rng.next() % span);
+  if (span != 9) return;
   constexpr uint8_t kEdges[] = {0, 1, 2, 127, 253, 254, 255};
   for (size_t i = 0; i < std::size(kEdges) && i * 97 + 5 < scales.size(); ++i) {
     scales[i * 97 + 5] = kEdges[i];
@@ -223,8 +234,14 @@ double reference_scale(const Weight& w, int row, int p) {
   return (e == 255) ? NAN : std::ldexp(1.0, static_cast<int>(e) - 127);
 }
 
+// How the FP32 block scales are drawn: powers of two (exactly representable
+// factors), arbitrary mantissas, or tiny ones that put the outputs into the
+// FP16 subnormal range.
+enum class ScaleKind { kPowersOfTwo, kArbitrary, kTiny };
+
 Weight make_block_weight(const Ctx& c, int n, int k, int block_n, int block_k,
-                         uint64_t seed) {
+                         uint64_t seed,
+                         ScaleKind kind = ScaleKind::kPowersOfTwo) {
   Weight w;
   w.n = n;
   w.k = k;
@@ -235,8 +252,16 @@ Weight make_block_weight(const Ctx& c, int n, int k, int block_n, int block_k,
   Rng rng{seed + 1};
   w.block_scales.resize(static_cast<size_t>((n + block_n - 1) / block_n) *
                         ((k + block_k - 1) / block_k));
-  for (auto& f : w.block_scales)
-    f = std::ldexp(1.0f, -12 + static_cast<int>(rng.next() % 5));
+  for (auto& f : w.block_scales) {
+    if (kind == ScaleKind::kArbitrary) {
+      f = std::ldexp(1.0f + 0.5f * (rng.uniform() + 1.0f),
+                     -12 + static_cast<int>(rng.next() % 5));
+    } else if (kind == ScaleKind::kTiny) {
+      f = std::ldexp(1.0f, kTinyExponent + static_cast<int>(rng.next() % 3));
+    } else {
+      f = std::ldexp(1.0f, -12 + static_cast<int>(rng.next() % 5));
+    }
+  }
   std::vector<uint8_t> padded(w.codes.size() + 16, 0);
   std::copy(w.codes.begin(), w.codes.end(), padded.begin());
   w.d_codes = make_dev(c, padded);
@@ -245,14 +270,15 @@ Weight make_block_weight(const Ctx& c, int n, int k, int block_n, int block_k,
 }
 
 Weight make_weight(const Ctx& c, int n, int k, uint64_t seed,
-                   size_t code_pad = 0) {
+                   size_t code_pad = 0, int exponent_base = 112,
+                   int exponent_span = 9) {
   Weight w;
   w.n = n;
   w.k = k;
   w.codes.resize(static_cast<size_t>(n) * k);
   w.e8m0.resize(static_cast<size_t>(n) * (k / kBlockK));
   fill_codes(w.codes, seed);
-  fill_scales(w.e8m0, seed + 1);
+  fill_scales(w.e8m0, seed + 1, exponent_base, exponent_span);
   w.fp32.resize(w.e8m0.size());
   for (size_t i = 0; i < w.e8m0.size(); ++i) w.fp32[i] = e8m0_to_f32(w.e8m0[i]);
   // `code_pad` shifts the codes inside the allocation to misalign the pointer
@@ -272,12 +298,13 @@ struct GemmArgs {
   DevBuf* workspace =
       nullptr;  // nullptr: no prefill workspace (direct kernel only)
   size_t code_pad = 0;
+  size_t input_pad = 0;  // bytes the input pointer is moved into its buffer
 };
 
 OnecatStatus run_gemm(const Ctx& c, const Weight& w, bool byte_scales,
                       const GemmArgs& a, DevBuf& out) {
   OnecatGemmFp8Desc d{};
-  d.input = a.input->ptr;
+  d.input = static_cast<const uint8_t*>(a.input->ptr) + a.input_pad;
   d.weight_codes = static_cast<const uint8_t*>(w.d_codes.ptr) + a.code_pad;
   d.weight_scales = w.block_n != 0
                         ? w.d_block_scales.ptr
@@ -648,6 +675,183 @@ void test_block_scaled(const Ctx& c) {
 }
 
 // ---------------------------------------------------------------------------
+// T7: edge cases of the tensor-core kernels (large n without the unguarded
+// K loop, arbitrary FP32 scales, activation outliers, misaligned input,
+// subnormal outputs)
+// ---------------------------------------------------------------------------
+
+constexpr int kEdgeRows[] = {2, 7, 8, 9, 16};
+
+// Large n (one CTA tile per few rows: two Volta row tiles, eight warps) with
+// k % 128 != 0 and k % 64 != 0, so the guarded K loop of every kernel runs.
+void test_large_n_k_tails(const Ctx& c) {
+  struct Case {
+    int n, k;
+  };
+  const Case cases[] = {{24576, 4128}, {49152, 4128}, {49152, 2080}};
+  uint64_t seed = 12000;
+  for (const Case& s : cases) {
+    const Weight mx = make_weight(c, s.n, s.k, seed += 7);
+    const Weight block = make_block_weight(c, s.n, s.k, 128, 128, seed += 7);
+    for (int m : kEdgeRows) {
+      const auto input = random_half(static_cast<size_t>(m) * s.k, seed + m);
+      DevBuf d_in = make_dev(c, input);
+      GemmArgs a;
+      a.m = m;
+      a.input = &d_in;
+      const std::string tail = " n=" + std::to_string(s.n) +
+                               " k=" + std::to_string(s.k) +
+                               " M=" + std::to_string(m);
+      check_gemm(c, mx, a, input, nullptr, ("E8M0 tail" + tail).c_str());
+      check_gemm(c, block, a, input, nullptr, ("FP32 tail" + tail).c_str());
+    }
+  }
+}
+
+// FP32 scales that are not powers of two, on the GLM block shapes.
+void test_arbitrary_scales(const Ctx& c) {
+  const Shape shapes[] = {{"shared_gate_up", 4096, 4096},
+                          {"dsa_o", 4096, 16384},
+                          {"dsa_q_b", 16384, 1536},
+                          {"n=129 k=4128", 129, 4128}};
+  uint64_t seed = 13000;
+  for (const Shape& s : shapes) {
+    const Weight w = make_block_weight(c, s.n, s.k, 128, 128, seed += 5,
+                                       ScaleKind::kArbitrary);
+    for (int m : kEdgeRows) {
+      const auto input = random_half(static_cast<size_t>(m) * s.k, seed + m);
+      DevBuf d_in = make_dev(c, input);
+      GemmArgs a;
+      a.m = m;
+      a.input = &d_in;
+      const std::string label =
+          std::string("arbitrary scales ") + s.name + " M=" + std::to_string(m);
+      check_gemm(c, w, a, input, nullptr, label.c_str());
+    }
+  }
+}
+
+// Activations with outliers up to 1e3 among values below 1 (one in 64).
+std::vector<__half> outlier_input(size_t count, uint64_t seed) {
+  Rng rng{seed};
+  std::vector<__half> v(count);
+  for (auto& h : v) {
+    const float base = rng.uniform();
+    h = __float2half_rn((rng.next() % 64 == 0) ? 1000.0f * base : base);
+  }
+  return v;
+}
+
+void test_activation_outliers(const Ctx& c) {
+  const Shape shapes[] = {{"shared_gate_up", 4096, 4096},
+                          {"n=1000 k=4128", 1000, 4128}};
+  uint64_t seed = 14000;
+  for (const Shape& s : shapes) {
+    const Weight mx = make_weight(c, s.n, s.k, seed += 3);
+    const Weight block = make_block_weight(c, s.n, s.k, 128, 128, seed += 3,
+                                           ScaleKind::kArbitrary);
+    for (int m : kEdgeRows) {
+      const auto input = outlier_input(static_cast<size_t>(m) * s.k, seed + m);
+      DevBuf d_in = make_dev(c, input);
+      GemmArgs a;
+      a.m = m;
+      a.input = &d_in;
+      const std::string tail =
+          std::string(" ") + s.name + " M=" + std::to_string(m);
+      check_gemm(c, mx, a, input, nullptr, ("E8M0 outliers" + tail).c_str());
+      check_gemm(c, block, a, input, nullptr, ("FP32 outliers" + tail).c_str());
+    }
+  }
+}
+
+// The block-scaled layout reads the input in 16-byte vectors; a misaligned
+// input pointer has to take the GEMV, not a faulting vector load.
+void test_misaligned_input(const Ctx& c) {
+  const Weight w = make_block_weight(c, 4096, 4096, 128, 128, 4242);
+  for (int m : {2, 7, 16}) {
+    const auto input = random_half(static_cast<size_t>(m) * w.k, 17 + m);
+    std::vector<__half> padded(input.size() + 1, __float2half(0.0f));
+    std::copy(input.begin(), input.end(), padded.begin() + 1);
+    DevBuf d_in = make_dev(c, padded);
+    GemmArgs a;
+    a.m = m;
+    a.input = &d_in;
+    a.input_pad = sizeof(__half);
+    const std::string label = "block misaligned input M=" + std::to_string(m);
+    check_gemm(c, w, a, input, nullptr, label.c_str());
+  }
+}
+
+// Outputs in and just above the FP16 subnormal range (spacing 2^-24, doubling
+// from 2^-14 on): the error is the rounding of the output, at most half the
+// spacing at the reference value (plus the FP32 accumulation, 1e-5 relative),
+// far tighter than the relative bound of the other tests.
+void check_subnormal_outputs(const Weight& w, int m,
+                             const std::vector<__half>& input,
+                             const std::vector<__half>& out,
+                             const char* label) {
+  constexpr double kSubnormalEnd = 6.103515625e-5;  // 2^-14
+  size_t checked = 0, subnormal = 0, bad = 0;
+  double worst = 0.0;
+  Rng rng{7};
+  for (int i = 0; i < 128; ++i) {
+    const int col = static_cast<int>(rng.next() % w.n);
+    for (int r = 0; r < m; ++r) {
+      double want = 0.0;
+      for (int p = 0; p < w.k; ++p) {
+        want += static_cast<double>(
+                    __half2float(input[static_cast<size_t>(r) * w.k + p])) *
+                e4m3_to_f64(w.codes[static_cast<size_t>(col) * w.k + p]) *
+                reference_scale(w, col, p);
+      }
+      const double got = __half2float(out[static_cast<size_t>(r) * w.n + col]);
+      const double error = std::fabs(got - want);
+      ++checked;
+      if (std::fabs(want) < kSubnormalEnd) ++subnormal;
+      worst = std::max(worst, error);
+      // FP16 spacing: 2^-24 below 2^-14, else 2^(exponent - 10).
+      const double spacing =
+          std::ldexp(1.0, std::max(-24, std::ilogb(std::fabs(want)) - 10));
+      // Plus the FP32 accumulation of the kernel (below 1e-6 relative).
+      if (!(error <= 0.5 * spacing + 1.0e-5 * std::fabs(want))) ++bad;
+    }
+  }
+  EXPECT(subnormal * 2 >= checked,
+         "%s: only %zu of %zu references are subnormal; the test does not "
+         "reach the range",
+         label, subnormal, checked);
+  EXPECT(bad == 0,
+         "%s: %zu outputs off by more than half an FP16 spacing (worst %.3e)",
+         label, bad, worst);
+  std::printf(
+      "[%s] %-46s %zu of %zu subnormal, worst error %.2e (<= half spacing)\n",
+      bad == 0 ? " OK " : "FAIL", label, subnormal, checked, worst);
+}
+
+void test_subnormal_outputs(const Ctx& c) {
+  const Weight block =
+      make_block_weight(c, 4096, 4096, 128, 128, 777, ScaleKind::kTiny);
+  const Weight mx = make_weight(c, 4096, 4096, 888, 0, 127 + kTinyExponent, 3);
+  for (int m : {1, 2, 7, 8, 9, 16}) {
+    const auto input = random_half(static_cast<size_t>(m) * 4096, 21 + m);
+    DevBuf d_in = make_dev(c, input);
+    GemmArgs a;
+    a.m = m;
+    a.input = &d_in;
+    for (const Weight* w : {&block, &mx}) {
+      const size_t count = static_cast<size_t>(m) * w->n;
+      DevBuf out(c.sess, count * sizeof(__half));
+      MUST_OK(run_gemm(c, *w, true, a, out));
+      MUST_OK(onecat_stream_sync(c.stream));
+      const std::string label = std::string(w == &block ? "FP32" : "E8M0") +
+                                " subnormal outputs M=" + std::to_string(m);
+      check_subnormal_outputs(*w, m, input, download<__half>(c, out, count),
+                              label.c_str());
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // T5: path selection (the single selection point of the MXFP8 decode)
 // ---------------------------------------------------------------------------
 
@@ -709,11 +913,142 @@ void test_path_selection() {
   d.k = 4112;
   EXPECT(select_fp8_decode_path(arch, &d) == Fp8DecodePath::kGemv,
          "k %% 32 != 0 not on the GEMV");
+  d.input = misaligned;
+  EXPECT(select_fp8_decode_path(arch, &d) == Fp8DecodePath::kGemv,
+         "misaligned input not on the GEMV");
+  d.input = aligned;
   d.k = 4096;
   d.block_k = 48;
   EXPECT(select_fp8_decode_path(arch, &d) == Fp8DecodePath::kGemv,
          "block_k = 48 not on the GEMV");
   std::printf("[ OK ] path selection\n");
+}
+
+// The CTA shape rule on the sizes it was measured on (bench_fp8_dense_decode
+// sweep): the SM counts of the V100 (80) and the RTX 8000 (72).
+void test_shape_selection() {
+  using onecat::sm70::KernelArch;
+  using onecat::sm70::fp8_detail::Fp8TcShape;
+  using onecat::sm70::fp8_detail::select_fp8_tc_shape;
+  constexpr OnecatQuantLayout MX = ONECAT_LAYOUT_FP8_MX32;
+  constexpr OnecatQuantLayout BLK = ONECAT_LAYOUT_FP8_BLOCK32;
+  const struct {
+    KernelArch arch;
+    int sm_count, m, n;
+    Fp8TcShape want;
+    const char* what;
+    OnecatQuantLayout layout;
+    int k = 4096;
+  } cases[] = {
+      // E8M0 scales (MX32). Volta: two row tiles when the halved grid fills
+      // whole waves of 4-warp CTAs (4 per SM)
+      {KernelArch::kSm70, 80, 8, 512, {8, 1}, "V100 small grid: 8 warps", MX},
+      {KernelArch::kSm70, 80, 8, 4096, {4, 1}, "V100 GLM shape: 4 warps", MX},
+      {KernelArch::kSm70, 80, 16, 4096, {4, 2}, "V100 two token groups", MX},
+      {KernelArch::kSm70, 80, 8, 3072, {4, 1}, "V100 0.6 wave: 1 tile", MX},
+      {KernelArch::kSm70, 80, 8, 4864, {4, 2}, "V100 0.95 wave: 2 tiles", MX},
+      {KernelArch::kSm70, 80, 2, 5120, {4, 2}, "V100 27B n=5120: 2 tiles", MX},
+      {KernelArch::kSm70, 80, 8, 5248, {4, 2}, "V100 1.025 waves: 2 tiles", MX},
+      {KernelArch::kSm70, 80, 8, 7680, {4, 1}, "V100 1.5 waves: 1 tile", MX},
+      {KernelArch::kSm70, 80, 8, 8704, {4, 1}, "V100 27B n=8704: 1 tile", MX},
+      {KernelArch::kSm70, 80, 8, 10240, {4, 2}, "V100 2 waves: 2 tiles", MX},
+      {KernelArch::kSm70, 80, 8, 17408, {4, 1}, "V100 27B n=17408: 1 tile", MX},
+      {KernelArch::kSm70, 80, 8, 32768, {4, 1}, "V100 large grid: 1 tile", MX},
+      {KernelArch::kSm70,
+       80,
+       8,
+       65536,
+       {4, 2, false},
+       "V100 very large grid",
+       MX},
+      // E8M0 on Turing: 4 warps from one CTA per SM to one wave of 4-warp CTAs
+      {KernelArch::kSm75, 72, 8, 512, {8, 1}, "RTX small grid: 8 warps", MX},
+      {KernelArch::kSm75, 72, 8, 1536, {4, 1}, "RTX 1536: 4 warps", MX},
+      {KernelArch::kSm75, 72, 8, 2048, {4, 1}, "RTX Qwen4 shape: 4 warps", MX},
+      {KernelArch::kSm75, 72, 8, 4096, {4, 1}, "RTX GLM shape: 4 warps", MX},
+      {KernelArch::kSm75, 72, 2, 4608, {4, 1}, "RTX exactly one wave", MX},
+      {KernelArch::kSm75, 72, 2, 5120, {8, 1}, "RTX 27B n=5120: 8 warps", MX},
+      {KernelArch::kSm75, 72, 8, 8704, {8, 1}, "RTX 27B n=8704: 8 warps", MX},
+      {KernelArch::kSm75, 72, 4, 17408, {8, 1}, "RTX 27B n=17408: 8", MX},
+      {KernelArch::kSm75,
+       72,
+       8,
+       65536,
+       {4, 1},
+       "RTX k=2048: 4 warps",
+       MX,
+       2048},
+      {KernelArch::kSm75,
+       72,
+       8,
+       65536,
+       {4, 1},
+       "RTX k=1536: 4 warps",
+       MX,
+       1536},
+      {KernelArch::kSm75,
+       72,
+       8,
+       65536,
+       {8, 1},
+       "RTX k=3072: 8 warps",
+       MX,
+       3072},
+      {KernelArch::kSm75, 72, 16, 65536, {4, 1}, "RTX two groups, k=4096", MX},
+      {KernelArch::kSm75,
+       72,
+       16,
+       65536,
+       {8, 1, false},
+       "RTX two groups, k=5120",
+       MX,
+       5120},
+      {KernelArch::kSm75, 72, 8, 65536, {8, 1}, "RTX large grid: 8 warps", MX},
+      // FP32 block scales: no very-large switch on Volta; on Turing from
+      // n = 55296 eight warps with the narrow loads
+      {KernelArch::kSm70, 80, 8, 65536, {4, 1}, "V100 block, 65536", BLK},
+      {KernelArch::kSm70, 80, 8, 154880, {4, 1}, "V100 block, LM head", BLK},
+      {KernelArch::kSm70, 80, 16, 4096, {4, 2}, "V100 block, two groups", BLK},
+      {KernelArch::kSm75, 72, 8, 1536, {4, 1}, "RTX block, 1536: 4 warps", BLK},
+      {KernelArch::kSm75, 72, 8, 49152, {4, 1}, "RTX block, 49152", BLK},
+      {KernelArch::kSm75, 72, 8, 65536, {8, 1, false}, "RTX block, 65536", BLK},
+      {KernelArch::kSm75,
+       72,
+       8,
+       154880,
+       {8, 1, false},
+       "RTX block, LM head",
+       BLK},
+      {KernelArch::kSm75, 72, 16, 154880, {4, 1}, "RTX block, two groups", BLK},
+      {KernelArch::kSm75, 72, 8, 512, {8, 1}, "RTX block, small grid", BLK},
+      {KernelArch::kSm75,
+       72,
+       16,
+       512,
+       {8, 1, false},
+       "RTX block, small grid, two groups",
+       BLK},
+      {KernelArch::kSm75,
+       72,
+       16,
+       4096,
+       {4, 1},
+       "RTX block, 4 warps, wide",
+       BLK}};
+  for (const auto& c : cases) {
+    OnecatGemmFp8Desc d{};
+    d.m = c.m;
+    d.n = c.n;
+    d.k = c.k;
+    d.layout = c.layout;
+    const Fp8TcShape got = select_fp8_tc_shape(c.arch, &d, c.sm_count);
+    EXPECT(got.warps == c.want.warps && got.row_tiles == c.want.row_tiles &&
+               got.wide_loads == c.want.wide_loads,
+           "%s: got %d warps x %d tiles (wide %d), want %d x %d (wide %d)",
+           c.what, got.warps, got.row_tiles, got.wide_loads, c.want.warps,
+           c.want.row_tiles, c.want.wide_loads);
+  }
+  std::printf("[ OK ] shape selection\n");
 }
 
 }  // namespace
@@ -738,13 +1073,19 @@ int main() {
   test_arguments(c);
   test_off_grid_shapes(c);
   test_block_scaled(c);
+  test_large_n_k_tails(c);
+  test_arbitrary_scales(c);
+  test_activation_outliers(c);
+  test_misaligned_input(c);
+  test_subnormal_outputs(c);
   test_path_selection();
+  test_shape_selection();
   onecat_session_sync(c.sess);
   onecat_session_destroy(c.sess);
   if (g_failures != 0) {
-    std::fprintf(stderr, "test_fp8_mx32: %d failure(s)\n", g_failures);
+    std::fprintf(stderr, "test_fp8_dense_decode: %d failure(s)\n", g_failures);
     return 1;
   }
-  std::printf("test_fp8_mx32: all passed\n");
+  std::printf("test_fp8_dense_decode: all passed\n");
   return 0;
 }
