@@ -33,6 +33,19 @@ __host__ __device__ __forceinline__ T ceil_div(T a, T b) {
   return (a + b - static_cast<T>(1)) / b;
 }
 
+// minBlocksPerSM for `__launch_bounds__` of kernels written for Volta's 2048
+// resident threads per SM. Turing holds 1024; a larger request is out of range
+// there and ptxas ignores it with a warning. Returns the Volta value where it
+// fits and 1 (what ptxas applies when it ignores the request) where it does
+// not, so the code generated for Turing is unchanged and the warning is gone.
+constexpr int min_blocks_per_sm(int threads, int volta_blocks) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+  return threads * volta_blocks <= 1024 ? volta_blocks : 1;
+#else
+  return volta_blocks;
+#endif
+}
+
 inline size_t align_up_size(size_t val, size_t align) {
   return (val + align - 1u) & ~(align - 1u);
 }
