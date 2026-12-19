@@ -73,7 +73,8 @@ __global__ __launch_bounds__(256, 4) void skinny_moe_fp8_prescale_f16_kernel(
     int count) {
   const int idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx < count) {
-    dst_scale_f16[idx] = __float2half_rn(src_scale_inv[idx] * 256.0f);
+    dst_scale_f16[idx] =
+        __float2half_rn(src_scale_inv[idx] * onecat::sm70::kFp8UnscaledGain);
   }
 }
 

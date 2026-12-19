@@ -188,8 +188,8 @@ __global__ __launch_bounds__(256, 2) void skinny_moe_rm_w13_swiglu_wmma_kernel(
     wmma::fill_fragment(sub0, 0.0f);
     wmma::fill_fragment(sub1, 0.0f);
 
-    const float sc =
-        __ldg(e_scales + static_cast<size_t>(nb) * num_kb + kb) * 256.0f;
+    const float sc = __ldg(e_scales + static_cast<size_t>(nb) * num_kb + kb) *
+                     onecat::sm70::kFp8UnscaledGain;
     const int32_t k_blk_base = kb << 7;
 
     for (int32_t step = 0; step < 4; ++step) {
@@ -324,7 +324,8 @@ __global__ __launch_bounds__(256, 2) void skinny_moe_rm_w2_scatter_wmma_kernel(
   wmma::fill_fragment(acc1, 0.0f);
 
   if constexpr (kSingleKb) {
-    const float sc = __ldg(e_scales + static_cast<size_t>(nb)) * 256.0f;
+    const float sc = __ldg(e_scales + static_cast<size_t>(nb)) *
+                     onecat::sm70::kFp8UnscaledGain;
     for (int32_t step = 0; step < 4; ++step) {
       const int32_t k0 = step << 5;
       uint4 av = make_uint4(0u, 0u, 0u, 0u);
@@ -361,8 +362,8 @@ __global__ __launch_bounds__(256, 2) void skinny_moe_rm_w2_scatter_wmma_kernel(
       wmma::fragment<wmma::accumulator, 16, 16, 16, float> sub0, sub1;
       wmma::fill_fragment(sub0, 0.0f);
       wmma::fill_fragment(sub1, 0.0f);
-      const float sc =
-          __ldg(e_scales + static_cast<size_t>(nb) * num_kb + kb) * 256.0f;
+      const float sc = __ldg(e_scales + static_cast<size_t>(nb) * num_kb + kb) *
+                       onecat::sm70::kFp8UnscaledGain;
       const int32_t k_blk_base = kb << 7;
       for (int32_t step = 0; step < 4; ++step) {
         const int32_t k0 = k_blk_base + (step << 5);

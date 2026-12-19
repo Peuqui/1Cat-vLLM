@@ -71,7 +71,7 @@ __device__ __forceinline__ void acc_fma_scale(MmaAcc8& dst, const MmaAcc8& src,
 
 // Compute FP8-QPN8 M<=8 warp K-slice [g_begin, g_end) with ZERO inner-loop
 // HMUL2: accumulates unscaled FP32 over each block_k segment and multiplies
-// once per block_k in FP32 (`w_scales[nb * num_kb + kb] * 256.0f`).
+// once per block_k in FP32 (`w_scales[nb * num_kb + kb] * kFp8UnscaledGain`).
 __device__ __forceinline__ MmaAcc8 fp8_qpn8_m8_kslice(
     const uint4* __restrict__ code_ptr, const float* __restrict__ scale_row,
     const half* __restrict__ a_ptr, int g_begin, int g_end, int groups_per_kb) {
@@ -113,7 +113,8 @@ __device__ __forceinline__ MmaAcc8 fp8_qpn8_m8_kslice(
     }
 
     if (g + 1 == next_kb_g || g + 1 == g_end) {
-      const float sc = __ldg(scale_row + cur_kb) * 256.0f;
+      const float sc =
+          __ldg(scale_row + cur_kb) * onecat::sm70::kFp8UnscaledGain;
       acc_fma_scale(total, blk, sc);
       blk.zero();
       ++cur_kb;
@@ -629,7 +630,7 @@ __global__ __launch_bounds__(Split* TileCols, MinBlocks)
       }
       const int kb = kb_pow2 ? (g >> kb_shift) : (g / groups_per_kb);
       if (kb != prev_kb) {
-        cur_sc = __ldg(scale_row + kb) * 256.0f;
+        cur_sc = __ldg(scale_row + kb) * onecat::sm70::kFp8UnscaledGain;
         const float asc = fabsf(cur_sc);
         cur_fast = (asc >= 1e-4f && asc <= 32768.0f);
         if (cur_fast) cur_sc2 = __float2half2_rn(cur_sc);
@@ -849,7 +850,7 @@ __global__ __launch_bounds__(128, MinBlocks)
       }
       const int kb = kb_pow2 ? (g >> kb_shift) : (g / groups_per_kb);
       if (kb != prev_kb) {
-        cur_sc = __ldg(scale_row + kb) * 256.0f;
+        cur_sc = __ldg(scale_row + kb) * onecat::sm70::kFp8UnscaledGain;
         const float asc = fabsf(cur_sc);
         cur_fast = (asc >= 1e-4f && asc <= 32768.0f);
         if (cur_fast) cur_sc2 = __float2half2_rn(cur_sc);

@@ -81,7 +81,7 @@ __global__ __launch_bounds__(256, 4) void fp8_block_dequant_vec8_slice_kernel(
     const int nb = bn_128 ? (row >> 7) : scale_row_block<ScaleT>(row, block_n);
     const float sc = block_scale_f32(__ldg(
                          w_scales + static_cast<size_t>(nb) * num_kb + kb)) *
-                     256.0f;
+                     onecat::sm70::kFp8UnscaledGain;
 
     const uint2 q = __ldcs(w_u2 + static_cast<size_t>(row) * k_vec + kv);
     half2 h01, h23, h45, h67;
@@ -156,7 +156,7 @@ __global__ __launch_bounds__(128, 8) void fp8_qpn8_dequant_slice_kernel(
     const int nb = bn_128 ? (row >> 7) : (row / block_n);
     const int kb = bk_128 ? (group >> 3) : ((group << 4) / block_k);
     const float sc =
-        __ldg(w_scales + static_cast<size_t>(nb) * num_kb + kb) * 256.0f;
+        __ldg(w_scales + static_cast<size_t>(nb) * num_kb + kb) * onecat::sm70::kFp8UnscaledGain;
 
     const uint4 q16 =
         __ldcs(qpn8_codes +
@@ -274,7 +274,7 @@ __global__ __launch_bounds__(128, 8) void fp8_qpn8_dequant_kn_slice_kernel(
   if (tile_ok && g_start < groups_k16) {
     q_cur = __ldcs(code_base + static_cast<size_t>(g_start) * 32u);
     const int kb0 = bk_128 ? (g_start >> 3) : ((g_start << 4) / block_k);
-    sc_cur = __ldg(scale_row + kb0) * 256.0f;
+    sc_cur = __ldg(scale_row + kb0) * onecat::sm70::kFp8UnscaledGain;
   }
 
 #pragma unroll
@@ -288,7 +288,7 @@ __global__ __launch_bounds__(128, 8) void fp8_qpn8_dequant_kn_slice_kernel(
       q_nxt = __ldcs(code_base + static_cast<size_t>(group + 1) * 32u);
       const int kb1 =
           bk_128 ? ((group + 1) >> 3) : (((group + 1) << 4) / block_k);
-      sc_nxt = __ldg(scale_row + kb1) * 256.0f;
+      sc_nxt = __ldg(scale_row + kb1) * onecat::sm70::kFp8UnscaledGain;
     }
 
     if (tile_ok) {

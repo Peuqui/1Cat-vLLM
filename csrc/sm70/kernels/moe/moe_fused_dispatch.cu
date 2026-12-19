@@ -164,7 +164,8 @@ __device__ __forceinline__ void warp_dot_rows(
       const uint2* w_u2 = reinterpret_cast<const uint2*>(w_row);
       for (int kv = lane; kv < k_vec; kv += 32) {
         const uint2 q = __ldcs(w_u2 + kv);
-        const float sc = __ldg(sc_row + ((kv << 3) / block_k)) * 256.0f;
+        const float sc = __ldg(sc_row + ((kv << 3) / block_k)) *
+                         onecat::sm70::kFp8UnscaledGain;
         acc0 = fmaf(
             dot8_fp8_u2_f32(q, __ldg(reinterpret_cast<const uint4*>(a0) + kv)),
             sc, acc0);

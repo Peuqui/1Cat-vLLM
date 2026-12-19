@@ -77,7 +77,7 @@ __global__ __launch_bounds__(128, 4) void fp8_block_gemv_vec8_sm70_kernel(
     for (int kv = lane; kv < k_vec; kv += 32) {
       const uint2 q = __ldcs(w_u2 + kv);
       const int kb = scale_k_block<ScaleT>(kv << 3, block_k);
-      const float sc = block_scale_f32(__ldg(sc_row + kb)) * 256.0f;
+      const float sc = block_scale_f32(__ldg(sc_row + kb)) * onecat::sm70::kFp8UnscaledGain;
 
       half2 h01, h23, h45, h67;
       fp8x4_linear_to_half2x2_unscaled(q.x, h01, h23);
@@ -304,7 +304,7 @@ __global__ __launch_bounds__(
       const int g_end = (g_begin + groups_per_kb < groups_k16)
                             ? (g_begin + groups_per_kb)
                             : groups_k16;
-      const float sc = __ldg(sc_row + kb) * 256.0f;
+      const float sc = __ldg(sc_row + kb) * onecat::sm70::kFp8UnscaledGain;
 
       MmaAcc8 blk0, blk1;
       blk0.zero();

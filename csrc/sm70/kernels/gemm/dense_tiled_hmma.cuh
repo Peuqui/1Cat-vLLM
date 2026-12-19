@@ -334,8 +334,8 @@ struct TileBLoader<wload::Fp8Qpn8Tag> {
     if (c_base != nullptr) {
       const int32_t bk = (block_k_arg > 0) ? block_k_arg : 128;
       const int32_t bk_sh = 31 - __clz(bk);
-      const float sc_f =
-          __ldg(s_row + ((k64_abs * 64 + kh * 32) >> bk_sh)) * 256.0f;
+      const float sc_f = __ldg(s_row + ((k64_abs * 64 + kh * 32) >> bk_sh)) *
+                         onecat::sm70::kFp8UnscaledGain;
       half2 h0, h1, h2, h3, h4, h5, h6, h7;
       const half2 sc0 = __float2half2_rn(sc_f);
       wload::dequant_fp8_qpn8_x8(make_uint2(pf_q0.x, pf_q0.y), h0, h1, h2, h3);
@@ -355,7 +355,8 @@ struct TileBLoader<wload::Fp8Qpn8Tag> {
       half2 sc1 = sc0;
       if (bk < 32) {
         sc1 = __float2half2_rn(
-            __ldg(s_row + ((k64_abs * 64 + kh * 32 + 16) >> bk_sh)) * 256.0f);
+            __ldg(s_row + ((k64_abs * 64 + kh * 32 + 16) >> bk_sh)) *
+            onecat::sm70::kFp8UnscaledGain);
       }
       wload::dequant_fp8_qpn8_x8(make_uint2(pf_q1.x, pf_q1.y), h0, h1, h2, h3);
       wload::dequant_fp8_qpn8_x8(make_uint2(pf_q1.z, pf_q1.w), h4, h5, h6, h7);
