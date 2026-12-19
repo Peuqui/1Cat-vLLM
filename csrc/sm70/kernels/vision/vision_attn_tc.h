@@ -38,3 +38,11 @@ OnecatStatus varlen_sdpa_tc_arch(const OnecatVisionSdpaDesc* desc,
                                  onecat::sm70::KernelArch arch);
 
 }  // namespace onecat::vision
+
+namespace onecat::sm75 {
+
+// Turing launcher: grid (ceil(total_tokens / 64), num_heads), 128 threads.
+OnecatStatus launch_vision_varlen_sdpa_tc(
+    const onecat::vision::VarlenSdpaTcArgs& args, cudaStream_t stream);
+
+}  // namespace onecat::sm75

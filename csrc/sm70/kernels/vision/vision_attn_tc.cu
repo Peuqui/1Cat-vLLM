@@ -271,7 +271,9 @@ OnecatStatus varlen_sdpa_tc_arch(const OnecatVisionSdpaDesc* desc,
       (desc->softmax_scale > 0.0f)
           ? desc->softmax_scale
           : 1.0f / std::sqrt(static_cast<float>(kVarlenSdpaTcHeadDim))};
-  (void)arch;  // Volta kernel only until the Turing kernel lands.
+  if (arch == onecat::sm70::KernelArch::kSm75) {
+    return onecat::sm75::launch_vision_varlen_sdpa_tc(args, cu);
+  }
   const dim3 grid(
       static_cast<unsigned int>(onecat::sm70::ceil_div(args.total_tokens, kBM)),
       static_cast<unsigned int>(args.num_heads), 1u);

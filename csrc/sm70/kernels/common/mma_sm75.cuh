@@ -93,4 +93,16 @@ __device__ __forceinline__ float sum_over_g(float v) {
   return v + __shfl_xor_sync(0xFFFFFFFFu, v, 16);
 }
 
+// Warp-wide max / sum over the four lanes that share g = lane >> 2 (lane bits 0..1), the lanes that
+// together hold one row of a C fragment.
+__device__ __forceinline__ float max_over_t(float v) {
+  v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 1));
+  return fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 2));
+}
+
+__device__ __forceinline__ float sum_over_t(float v) {
+  v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+  return v + __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+}
+
 }  // namespace onecat::sm75
