@@ -395,6 +395,18 @@ __global__ __launch_bounds__(256, 1) void flash_v100_v37_fa2_d256_128x128_kernel
       q + (static_cast<int64_t>(m_base_init + r_ld0) << 8) + (c8_ld << 3);
 
   constexpr bool kTq4 = (kCodec == ONECAT_KV_TQ4_NC);
+  // The FP16 instance needs the staggered Q prefetch on every architecture. The
+  // INT8 and FP8 instances fit the 255 registers without it on Volta and keep
+  // their code there; the Turing backend allocates one more value and spills to
+  // an 8-byte stack frame, so on Turing those two stagger as well. The TQ4
+  // instance does not spill on Turing and keeps its code.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+  constexpr bool kStaggerQPrefetch =
+      kFp16 || kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD ||
+      kCodec == ONECAT_KV_FP8_E4M3;
+#else
+  constexpr bool kStaggerQPrefetch = kFp16;
+#endif
   constexpr int kRowShift = kTq4 ? 7 : 8;
   constexpr int kColShift = kTq4 ? 2 : 3;
   constexpr int kStepInc = kTq4 ? 16 : 32;
@@ -479,7 +491,7 @@ __global__ __launch_bounds__(256, 1) void flash_v100_v37_fa2_d256_128x128_kernel
         gk1 += kStepInc;
         pk0 = ld_kv_raw(gk0);
         pk1 = ld_kv_raw(gk1);
-        if constexpr (!kFp16) {
+        if constexpr (!kStaggerQPrefetch) {
           gq += 32;
           pq0 = __ldg(reinterpret_cast<const uint4*>(gq));
           pq1 = __ldg(reinterpret_cast<const uint4*>(gq + 16384));
@@ -487,13 +499,16 @@ __global__ __launch_bounds__(256, 1) void flash_v100_v37_fa2_d256_128x128_kernel
       }
 #pragma unroll
       for (int32_t c8 = 0; c8 < 4; ++c8) {
-        if constexpr (kFp16) {
-          // Stagger L1-resident Q prefetch to c8 == 3 after K STS frees its
-          // two uint4 quads: keeps peak register pressure <= 255 (STACK == 0).
+        if constexpr (kStaggerQPrefetch) {
+          // Stagger L1-resident Q prefetch to c8 == 3 (after K STS frees its
+          // two uint4 quads in FP16): keeps peak register pressure <= 255
+          // (STACK == 0).
           if (c8 == 3 && k_step < 7) {
-            *reinterpret_cast<uint4*>(&sm.u.qk.k[nxt][0][0] + s_wr_off) = pk0;
-            *reinterpret_cast<uint4*>(&sm.u.qk.k[nxt][0][0] + s_wr_off + 2048) =
-                pk1;
+            if constexpr (kFp16) {
+              *reinterpret_cast<uint4*>(&sm.u.qk.k[nxt][0][0] + s_wr_off) = pk0;
+              *reinterpret_cast<uint4*>(&sm.u.qk.k[nxt][0][0] + s_wr_off + 2048) =
+                  pk1;
+            }
             gq += 32;
             pq0 = __ldg(reinterpret_cast<const uint4*>(gq));
             pq1 = __ldg(reinterpret_cast<const uint4*>(gq + 16384));
