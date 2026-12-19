@@ -66,3 +66,6 @@ pub use tower::{
     VisionTowerConfig, VisionTowerWeights, VisionWorkspace,
 };
 pub mod h3_image;
+
+#[cfg(test)]
+mod sdpa_select_tests;
