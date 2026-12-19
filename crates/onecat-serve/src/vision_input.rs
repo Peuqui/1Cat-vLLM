@@ -717,3 +717,7 @@ pub async fn prepare_multimodal_prompt(
 #[cfg(test)]
 #[path = "vision_input_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "vision_glm_tests.rs"]
+mod glm_tests;
