@@ -9,10 +9,6 @@ namespace {
 
 using namespace onecat::mla_detail;
 
-constexpr int kDynSmem64 = static_cast<int>(
-    sizeof(half) * ((64 + 16) * 512) + sizeof(float) * (64 * 20) +
-    sizeof(half) * (64 * 24));
-
 // High-throughput 64-head/CTA SM70 HMMA884 Flash-MLA Kernel:
 // processes ALL 4 DCP head-groups (64 heads) in 1 CTA (512 threads, 16 warps):
 //   - Q[64,512] resident ONCE in XOR-swizzled 64 KiB SMEM (ZERO Q reloads!)
@@ -599,6 +595,14 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
   if (dev_guard.err != cudaSuccess) {
     return onecat::detail::check_cuda(dev_guard.err,
                                       "onecat_attn_mla_dcp_int8_p2p");
+  }
+  // The direct-P2P path is the 64-head fused kernel only (4-GPU NVLink Volta);
+  // a target below its shared-memory need cannot run it.
+  if (!kFused64Fits) {
+    onecat::detail::set_last_error(
+        "onecat_attn_mla_dcp_int8_p2p: needs the 64-head fused kernel's dynamic "
+        "shared memory (not available on this architecture)");
+    return ONECAT_ERR_UNSUPPORTED;
   }
   static std::atomic<uint32_t> smem_mask_p2p{0u};
   static std::atomic<uint32_t> smem_mask_p2p_sk{0u};
