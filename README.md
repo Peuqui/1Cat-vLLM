@@ -128,6 +128,8 @@ export PATH="$PWD/crates/target/release:$PATH"
 onecat doctor
 ```
 
+Turing (sm_75, e.g. Quadro RTX 8000): build `lib1cat_sm75.so` with `cmake -S csrc/sm70 -B build/sm75 -G Ninja -DCMAKE_BUILD_TYPE=Release -DONECAT_SM_ARCH=75`, then build the Rust workspace with `ONECAT_SM_ARCH=75 ONECAT_SM75_LIB_DIR="$PWD/build/sm75"`.
+
 </details>
 
 The gateway supports OpenAI Chat Completions and Responses, Anthropic Messages, tool calling, MCP, LoRA adapters and Prometheus metrics at `/metrics`. Clients include Claude Code, Cursor and Open WebUI. Point OpenAI-compatible clients at `http://127.0.0.1:18000/v1` for the example above.
