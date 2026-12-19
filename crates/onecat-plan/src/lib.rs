@@ -141,9 +141,10 @@ pub use plan::{
 pub use pp_stages::{PpStage, PpStagePlan, StageLayers, pipeline_layer_split};
 pub use quantized_layers::{FP8_BLOCK, LinearFormat, MXFP8_BLOCK_K, QuantizedLayers};
 pub use scheduler_config::{
-    DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind,
-    MAX_PREFIX_STATE_VRAM_RATIO, MAX_SCHEDULE_CONSERVATIVENESS, MIN_PREFIX_STATE_VRAM_RATIO,
-    PdRole, RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
+    DEFAULT_PREFILL_OVERLAP_MIN_TOKENS, DEFAULT_PREFIX_STATE_VRAM_RATIO,
+    DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind, MAX_PREFIX_STATE_VRAM_RATIO,
+    MAX_SCHEDULE_CONSERVATIVENESS, MIN_PREFILL_OVERLAP_TOKENS, MIN_PREFIX_STATE_VRAM_RATIO, PdRole,
+    RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
 };
 pub use scratch_layout::{
     PersistentScratch, PhasedScratch, SCRATCH_ALIGN, ScratchLayout, ScratchLife, ScratchPhase,

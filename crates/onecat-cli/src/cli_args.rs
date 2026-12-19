@@ -6,9 +6,10 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use onecat_plan::{
-    DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, EngineConfig,
-    HybridCheckpointLevelKind, PdRole, RadixEvictionPolicyKind, SchedulePolicyKind,
-    SchedulerPolicyConfig, ShortPromptChunking, StageLayout,
+    DEFAULT_PREFILL_OVERLAP_MIN_TOKENS, DEFAULT_PREFIX_STATE_VRAM_RATIO,
+    DEFAULT_SCHEDULE_CONSERVATIVENESS, EngineConfig, HybridCheckpointLevelKind, PdRole,
+    RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig, ShortPromptChunking,
+    StageLayout,
 };
 
 use crate::cache_cmd::resolve_auto_tp;
@@ -93,6 +94,14 @@ pub(crate) struct SchedulerCliArgs {
     /// collective.
     #[arg(long)]
     pub(crate) comm_copy_path: bool,
+    /// Minimum prefill chunk length (tokens) that runs as two overlapped micro-batches (0 disables;
+    /// otherwise at least 128 and at most --prefill-chunk). Needs --tp 2 on a host-mapped group (no
+    /// peer access) and a model that runs it (Qwen4 with hyper-connections); rejected with --pp > 1,
+    /// decode context parallelism, DFlash2, the active-sparse tiered host KV and the Mini-PD prefill
+    /// lane. Costs KV cache for a layers-only runner of half the chunk (prefix snapshot slots stay),
+    /// plus one more communicator per rank.
+    #[arg(long, default_value_t = DEFAULT_PREFILL_OVERLAP_MIN_TOKENS)]
+    pub(crate) prefill_overlap_min_tokens: usize,
 }
 
 impl SchedulerCliArgs {
@@ -129,6 +138,7 @@ impl SchedulerCliArgs {
                 self.short_prompt_threshold,
             )?,
             comm_copy_path: self.comm_copy_path,
+            prefill_overlap_min_tokens: self.prefill_overlap_min_tokens,
         };
         cfg.validate()?;
         Ok(cfg)

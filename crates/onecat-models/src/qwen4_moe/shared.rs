@@ -249,6 +249,8 @@ pub(super) struct Qwen4ExecView<'a> {
     pub(super) d_embed_local_ids: Option<&'a DeviceBuffer>,
     pub(super) hc_peer_pool: &'a OnceLock<Option<HcPeerPool>>,
     pub(super) ple_scratch: Option<&'a PleScratch>,
+    /// Chunk row where this pass's PLE rows start in `ple_scratch` (half B of a split: row a).
+    pub(super) ple_first_row: usize,
     pub(super) df_aux_taps: Option<&'a [DeviceBuffer]>,
     pub(super) allow_verify_gdn_3in1: bool,
     pub(super) sp_hc_graph_safe: bool,

@@ -76,6 +76,7 @@ pub struct SM70ExecutionPlan {
     /// Why a requested `--embed-on-host` stays off (`None` when it is on or was not requested).
     pub embed_on_host_note: Option<String>,
     pub spec_dynamic: bool,
+    pub prefill_overlap_min_tokens: usize,
     pub mtp_steps: usize,
     /// The block drafter a pipeline run loads on its last stage (GLM DFlash2), with the geometry
     /// the planner sized it by. `None` without one.
@@ -475,6 +476,13 @@ impl SM70ExecutionPlan {
         if let Some(short) = scheduler.short_prompt_chunking {
             short.validate(resolved_prefill_chunk)?;
         }
+        scheduler.validate_prefill_overlap(
+            config.tp_size(),
+            config.pp_size(),
+            dcp_size,
+            budget.prefill_lane.enabled,
+            resolved_prefill_chunk,
+        )?;
         let vram = budget.vram;
         let prefill_lane = budget.prefill_lane;
         let pp_stages = budget.pp_stages;
@@ -672,6 +680,7 @@ impl SM70ExecutionPlan {
             embed_host_bytes,
             embed_on_host_note,
             spec_dynamic,
+            prefill_overlap_min_tokens: scheduler.prefill_overlap_min_tokens,
             mtp_steps,
             spec_drafter: drafter.clone(),
             graph_buckets,
@@ -739,30 +748,6 @@ fn check_tp_width(model_cfg: &ModelConfig, tp: usize) -> Result<()> {
         );
     }
     Ok(())
-}
-
-/// Returns `true` when `selected_hw` forms either a full-mesh NVLink clique or an 8-GPU
-/// 2x4 Dual-Island NVLink bridge (`0..4` and `4..8` full-mesh + direct `i <-> i ^ 4` bridges).
-pub(crate) fn has_nvlink_p2p_topology(selected_hw: &[&DeviceInfo], selected_ids: &[i32]) -> bool {
-    let has_link = |info: &DeviceInfo, peer_id: i32| -> bool {
-        peer_id == info.device_id
-            || (info.nvlink_peers_mask & 1u32.checked_shl(peer_id as u32).unwrap_or(0)) != 0
-    };
-    if selected_hw.len() < selected_ids.len() {
-        return false;
-    }
-    if selected_hw
-        .iter()
-        .all(|info| selected_ids.iter().all(|&p| has_link(info, p)))
-    {
-        return true;
-    }
-    selected_ids.len() == 8
-        && selected_hw.iter().enumerate().all(|(i, info)| {
-            let island = i & !3;
-            (0..4).all(|j| has_link(info, selected_ids[island + j]))
-                && has_link(info, selected_ids[i ^ 4])
-        })
 }
 
 #[cfg(test)]

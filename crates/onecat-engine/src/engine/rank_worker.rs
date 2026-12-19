@@ -8,7 +8,7 @@ use std::sync::{Arc, Barrier, mpsc as std_mpsc};
 use anyhow::Result;
 use onecat_kv::HiCacheEvictOp;
 use onecat_models::blocks::step_io;
-use onecat_models::{ForwardOutcome, StepCancelContext, StepInput};
+use onecat_models::{ForwardOutcome, PrefillPartnerHome, StepCancelContext, StepInput};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::{Comm, DeviceMutPtr, OnecatStream, Session, SmPartition, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
@@ -39,6 +39,7 @@ pub(super) fn rank_worker_main(
     world_size: usize,
     sess: Session,
     comm: Option<Comm>,
+    partner: Option<PrefillPartnerHome>,
     config: EngineConfig,
     model_cfg: ModelConfig,
     plan: SM70ExecutionPlan,
@@ -72,7 +73,11 @@ pub(super) fn rank_worker_main(
         host_shared,
     };
 
-    let (mut active, report) = match rank_worker_init(&ctx) {
+    // Keeps the prefill-overlap partner for the life of the worker; every runner leases it and gives
+    // it back when it is dropped (sleep, failed build). Declared before `active`, so it is dropped
+    // after the runner whose buffers were created from the partner session.
+    let partner_home = partner;
+    let (mut active, report) = match rank_worker_init(&ctx, partner_home.as_ref()) {
         Ok((state, rep)) => (Some(state), rep),
         Err(e) => {
             let _ = init_tx.send(Err(e));
@@ -251,7 +256,7 @@ pub(super) fn rank_worker_main(
                     ctx.mtp_graph_abort.store(false, Ordering::Release);
                 }
                 ctx.graph_barrier.wait();
-                let res = rank_worker_init(&ctx).map(|(state, rep)| {
+                let res = rank_worker_init(&ctx, partner_home.as_ref()).map(|(state, rep)| {
                     active = Some(state);
                     WorkerResult::Woken(Box::new(rep))
                 });
