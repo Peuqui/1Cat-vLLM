@@ -7,7 +7,8 @@ use anyhow::Result;
 use onecat_plan::fixtures::{glm_config, pp_config, rtx8000, v100};
 use onecat_plan::{EngineConfig, SM70ExecutionPlan, glm_max_batch};
 
-use super::Glm5RunnerConfig;
+use super::runner_spec::ensure_coupled_kda_slots;
+use super::{Glm5LayerSpec, Glm5RunnerConfig};
 use crate::blocks::resolve_max_batch;
 
 #[test]
@@ -41,8 +42,8 @@ fn runner_config_follows_the_pp5_plan_of_five_cards() -> Result<()> {
     Ok(())
 }
 
-/// The runner keeps no snapshots of the recurrent state and has no speculation: a plan that asks
-/// for either is refused rather than served wrongly.
+/// The runner keeps no snapshots of the recurrent state: a plan that asks for the prefix cache is
+/// refused rather than served wrongly.
 #[test]
 fn runner_config_refuses_what_the_runner_does_not_serve() -> Result<()> {
     let cards = [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)];
@@ -53,14 +54,32 @@ fn runner_config_refuses_what_the_runner_does_not_serve() -> Result<()> {
         strict_plan: false,
         ..pp_config(&cards)
     };
-    let mut plan = SM70ExecutionPlan::resolve(&config, &cards, &glm_config()?)?;
+    let plan = SM70ExecutionPlan::resolve(&config, &cards, &glm_config()?)?;
     assert!(plan.enable_prefix_cache);
     let error = Glm5RunnerConfig::from_plan(&plan).unwrap_err().to_string();
     assert!(error.contains("--no-prefix-cache"), "{error}");
-    plan.enable_prefix_cache = false;
+    Ok(())
+}
+
+/// A plan with draft tokens makes a speculative runner: the draft length is the plan's, and the
+/// largest step is the verify step of every sequence when that is more than the prefill chunk.
+#[test]
+fn runner_config_takes_the_draft_length_and_sizes_the_verify_step() -> Result<()> {
+    let cards = [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)];
+    let config = EngineConfig {
+        max_concurrency: 4,
+        gpu_memory_util: 0.97,
+        // One planner prices the V100 and the RTX stages, which no single backend library serves.
+        strict_plan: false,
+        enable_prefix_cache: false,
+        ..pp_config(&cards)
+    };
+    let mut plan = SM70ExecutionPlan::resolve(&config, &cards, &glm_config()?)?;
     plan.mtp_steps = 3;
-    let error = Glm5RunnerConfig::from_plan(&plan).unwrap_err().to_string();
-    assert!(error.contains("speculative"), "{error}");
+    plan.prefill_chunk = 8;
+    let runner = Glm5RunnerConfig::from_plan(&plan)?;
+    assert_eq!(runner.spec_tokens, 3);
+    assert_eq!(runner.max_step_tokens, runner.max_batch * (1 + 3));
     Ok(())
 }
 
@@ -86,5 +105,17 @@ fn planner_and_runner_share_one_max_batch() -> Result<()> {
         assert_eq!(runner.max_batch, resolve_max_batch(&plan));
         assert_eq!(runner.max_batch, glm_max_batch(max_concurrency));
     }
+    Ok(())
+}
+
+#[test]
+fn speculation_refuses_a_pool_with_fewer_physical_than_logical_kda_slots() -> Result<()> {
+    let mut pool = Glm5LayerSpec::from_model_config(&glm_config()?)
+        .kda
+        .pool_config(2, 2, 0);
+    ensure_coupled_kda_slots(&pool)?;
+    pool.phys_usable_slots = 1;
+    let err = ensure_coupled_kda_slots(&pool).unwrap_err().to_string();
+    assert!(err.contains("2 logical from 1 physical"), "{err}");
     Ok(())
 }

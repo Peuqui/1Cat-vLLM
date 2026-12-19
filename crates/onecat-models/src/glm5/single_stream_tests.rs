@@ -16,6 +16,16 @@ use std::path::Path;
 
 use anyhow::Result;
 
+/// Code under `src/glm5` that is left out of the scan on purpose: the drafter of the last stage
+/// (`runner_draft.rs`) runs after the layers and the head, on its own event and the copy stream, and
+/// touches no stage scratch (its buffers are its own and the tap buffers, which are persistent).
+const AFTER_THE_LAYERS: [&str; 1] = ["runner_draft.rs"];
+
+/// Files that only name the `Event` type, in the signature of a `StageSpeculator` method they
+/// implement (the engine hands the event in; the file never creates or records one). Every other
+/// token stays forbidden there.
+const NAMES_THE_EVENT_TYPE: [&str; 1] = ["runner_spec.rs"];
+
 /// What creates, orders or synchronises a stream other than the compute stream the layers run on.
 const FORBIDDEN: [&str; 8] = [
     "Event",
@@ -35,14 +45,18 @@ const FORBIDDEN: [&str; 8] = [
 /// touches no stage scratch, and a GLM stage never runs its hidden-state capture.
 const SHARED_WITH_THE_STAGE: [&str; 2] = ["blocks/aux_taps.rs", "blocks/scratch_arena.rs"];
 
-/// The forbidden tokens in the code lines of `source` (comment lines are skipped), with line numbers.
-fn forbidden_in(source: &str) -> Vec<(usize, &'static str)> {
+/// The forbidden tokens in the code lines of `source` (comment lines are skipped), with line
+/// numbers; `event_type_is_named` lets the bare type name pass.
+fn forbidden_in(source: &str, event_type_is_named: bool) -> Vec<(usize, &'static str)> {
     let mut hits = Vec::new();
     for (number, line) in source.lines().enumerate() {
         if line.trim_start().starts_with("//") {
             continue;
         }
         for token in FORBIDDEN {
+            if event_type_is_named && token == "Event" {
+                continue;
+            }
             if line.contains(token) {
                 hits.push((number + 1, token));
             }
@@ -54,8 +68,12 @@ fn forbidden_in(source: &str) -> Vec<(usize, &'static str)> {
 #[test]
 fn the_guard_finds_what_it_forbids() {
     let source = "let a = 1;\n// an Event in a comment\nlet e = Event::new(sess, false)?;\n";
-    assert_eq!(forbidden_in(source), [(3, "Event")]);
-    assert_eq!(forbidden_in("event.record(stream)?;\n"), [(1, ".record(")]);
+    assert_eq!(forbidden_in(source, false), [(3, "Event")]);
+    assert!(forbidden_in(source, true).is_empty());
+    assert_eq!(
+        forbidden_in("event.record(stream)?;\n", true),
+        [(1, ".record(")]
+    );
 }
 
 #[test]
@@ -69,7 +87,10 @@ fn glm5_model_code_runs_every_layer_on_one_stream() -> Result<()> {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default();
-        if name.ends_with(".rs") && !name.ends_with("_tests.rs") {
+        if name.ends_with(".rs")
+            && !name.ends_with("_tests.rs")
+            && !AFTER_THE_LAYERS.contains(&name)
+        {
             files.push(path);
         }
     }
@@ -82,7 +103,11 @@ fn glm5_model_code_runs_every_layer_on_one_stream() -> Result<()> {
     let mut hits = Vec::new();
     for path in &files {
         let name = path.strip_prefix(&src)?.display();
-        for (number, token) in forbidden_in(&fs::read_to_string(path)?) {
+        let names_event_type = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| NAMES_THE_EVENT_TYPE.contains(&name));
+        for (number, token) in forbidden_in(&fs::read_to_string(path)?, names_event_type) {
             hits.push(format!("{name}:{number}: `{token}`"));
         }
     }

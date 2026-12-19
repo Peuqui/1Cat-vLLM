@@ -488,6 +488,30 @@ fn pack_carries_the_glm_drafter_shapes() -> Result<()> {
     Ok(())
 }
 
+/// The GLM drafter runs with `HotNvfp4OrFp16` heads, and its pack carries the candidate selector
+/// tensors: the engine holds the selector (at rank 256, top 16) whatever the head mode.
+#[test]
+#[ignore = "needs GLM_DFLASH2_PACK_DIR and GLM_CHECKPOINT_DIR (packed GLM drafter and target checkpoint); run with --ignored"]
+fn the_engine_loads_the_selector_the_pack_carries() -> Result<()> {
+    let (pack, _) = env_paths()?;
+    let sess = open_session()?;
+    let (arena, meta) = load_pack(&sess, &pack)?;
+    let host = host_config(
+        7,
+        KvCodecKind::Fp16,
+        ModelFamily::Glm5Next.dflash2_mlp_down_row_scale_floor(),
+    );
+    assert_eq!(host.draft_head_mode, DFlash2DraftHeadMode::HotNvfp4OrFp16);
+    let engine = SharedDFlash2Engine::init(&sess, &arena, &meta, host, sess.compute_stream())?;
+    let selector = engine
+        .candidate_selector
+        .as_ref()
+        .context("the engine of a pack with selector tensors holds no selector")?;
+    assert_eq!((selector.rank_dim, selector.top_k), (256, 16));
+    assert_eq!(selector.max_steps, 6);
+    Ok(())
+}
+
 /// Runs one case of `CASES` against the reference.
 fn check_case(index: usize) -> Result<()> {
     let (pack, checkpoint) = env_paths()?;
