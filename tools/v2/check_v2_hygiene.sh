@@ -627,10 +627,43 @@ check_elf() {
   fi
 }
 
+# The Turing kernels (`*_sm75.cu`, object library 1cat_kernels_sm75) use mma.m16n8k8 only. An HMMA.884
+# in one of their objects is the Volta m8n8k4 path instead of the native Turing m16n8k8 instruction,
+# e.g. pulled in by an include chain from a shared header. The generic Volta kernels in lib1cat_sm70.so legitimately contain it on
+# their sm_75 build, so only these objects are checked.
+check_sm75_objects() {
+  local build_dir="$1"
+  local obj_dir="$build_dir/CMakeFiles/1cat_kernels_sm75.dir"
+  if ! command -v cuobjdump >/dev/null 2>&1; then
+    err "cuobjdump not found: cannot check the sm_75 objects for HMMA.884"
+    return
+  fi
+  local checked=0 bad=0 sass
+  while IFS= read -r -d '' obj; do
+    checked=$((checked + 1))
+    # Capture first: `cuobjdump | grep -q` would turn grep's early exit into SIGPIPE
+    # for cuobjdump and, under pipefail, hide the very match this gate looks for.
+    if ! sass=$(cuobjdump -sass "$obj" 2>&1); then
+      bad=$((bad + 1))
+      err "cuobjdump failed on the sm_75 object $obj: $sass"
+      continue
+    fi
+    if [[ "$sass" == *HMMA.884* ]]; then
+      bad=$((bad + 1))
+      err "Volta m8n8k4 (HMMA.884) in the sm_75 object $obj: Turing kernels must use mma.m16n8k8 only"
+    fi
+  done < <(find "$obj_dir" -name '*_sm75.cu.o' -type f -print0 2>/dev/null)
+  if [ "$checked" -eq 0 ]; then
+    err "No sm_75 kernel objects found under $obj_dir"
+  elif [ "$bad" -eq 0 ]; then
+    ok "Zero HMMA.884 in the $checked sm_75 kernel objects"
+  fi
+}
+
 case "$MODE" in
   --check-source) check_source "$TARGET" ;;
   --check-elf)    check_elf "$TARGET" ;;
-  --all)          check_source "$TARGET" ; check_elf "$BUILD_TARGET" ;;
+  --all)          check_source "$TARGET" ; check_elf "$BUILD_TARGET" ; check_sm75_objects "$BUILD_TARGET" ;;
   *)
     echo "Usage: $0 [--check-source <repo_root> [--strict-fmt] | --check-elf <build_dir> | --all <repo_root> <build_dir> [--strict-fmt]]" >&2
     exit 2
