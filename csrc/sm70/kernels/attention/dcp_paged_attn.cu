@@ -859,22 +859,24 @@ __global__ __launch_bounds__(256, 2) void dcp_prefill_scalar_kernel(
 }
 
 template <OnecatKvCodec kCodec>
-inline void dcp_ensure_hmma_smem(int dev_id) {
+[[nodiscard]] OnecatStatus dcp_ensure_hmma_smem(int dev_id) {
   static std::atomic<uint32_t> s_done{0u};
   const uint32_t bit = (dev_id >= 0 && dev_id < 32) ? (1u << dev_id) : 0u;
   if (bit != 0u && (s_done.load(std::memory_order_acquire) & bit) != 0u) {
-    return;
+    return ONECAT_OK;
   }
   constexpr int kSmem = static_cast<int>(sizeof(DcpHmmaD256Smem));
-  const cudaError_t e0 = cudaFuncSetAttribute(
-      dcp_hmma_d256_kernel<kCodec, false>,
-      cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
-  const cudaError_t e1 = cudaFuncSetAttribute(
-      dcp_hmma_d256_kernel<kCodec, true>,
-      cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
-  if (bit != 0u && e0 == cudaSuccess && e1 == cudaSuccess) {
-    s_done.fetch_or(bit, std::memory_order_release);
+  for (const cudaError_t err :
+       {cudaFuncSetAttribute(dcp_hmma_d256_kernel<kCodec, false>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem),
+        cudaFuncSetAttribute(dcp_hmma_d256_kernel<kCodec, true>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem)}) {
+    const OnecatStatus st =
+        onecat::detail::check_cuda(err, "dcp_ensure_hmma_smem");
+    if (st != ONECAT_OK) return st;
   }
+  if (bit != 0u) s_done.fetch_or(bit, std::memory_order_release);
+  return ONECAT_OK;
 }
 
 template <int kHeadDim, OnecatKvCodec kCodec>
@@ -914,7 +916,10 @@ OnecatStatus dispatch_dcp_paged_lse(const OnecatDcpPagedLseDesc* d, int dev_id,
         return sp_st;
       }
     }
-    dcp_ensure_hmma_smem<kCodec>(dev_id);
+    if (const OnecatStatus ensure_st = dcp_ensure_hmma_smem<kCodec>(dev_id);
+        ensure_st != ONECAT_OK) {
+      return ensure_st;
+    }
     const bool hmma_gqa_ok =
         !is_sparse && (d->block_size == 16) && (group_q >= 1) && (group_q <= 64);
     if (hmma_gqa_ok) {
