@@ -30,6 +30,7 @@ mod mla_proj;
 mod moe;
 mod pd_kv;
 mod pp_io;
+mod stage_impl;
 mod types;
 mod verify;
 mod weights;
@@ -44,12 +45,12 @@ use onecat_ops::{Comm, DeviceBuffer, DevicePtr, Event, PinnedBuf, Stream};
 use onecat_plan::AccelerationProfile;
 use onecat_weights::WeightArena;
 
+use crate::PP_RING_SLOTS;
 use crate::blocks::{StepDeviceStaging, UnifiedLmHead};
 
 pub use pd_kv::{PdCompCacheView, PdStageKvView};
 pub use types::{
-    DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, DsparkDraftTicket, PP_ASYNC_MAX_TOKENS, PP_RING_SLOTS,
-    PipelineStageConfig,
+    DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, DraftTicket, PP_ASYNC_MAX_TOKENS, PipelineStageConfig,
 };
 
 use engram_host::{EngramDmaRing, EngramTicket, SharedEngramHost};

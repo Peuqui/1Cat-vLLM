@@ -10,6 +10,8 @@ mod linear_weight;
 pub mod llama_qwen;
 pub mod mistral5;
 pub mod muse_glimmer;
+mod pipeline_stage;
+pub use pipeline_stage::{PP_RING_SLOTS, PipelineStage, StageSpeculator};
 pub mod qwen35_dense;
 pub mod qwen4_moe;
 pub mod recipe;
@@ -29,7 +31,7 @@ pub use blocks::{
     CANCEL_PACER_MIN_TOKENS, ForwardOutcome, LayerCancelPacer, PoolingStrategy, SpecGpuTiming,
     StepCancelContext, StepCancelGate, decode_f32_base64, encode_f32_base64, pool_and_normalize,
 };
-pub use deepseek_v41::DeepseekV41Rank;
+pub use deepseek_v41::{DeepseekV41Rank, DraftTicket};
 pub use gemma4::Gemma4Rank;
 pub use inkling2::Inkling2Rank;
 pub use linear_weight::LinearWeight;
