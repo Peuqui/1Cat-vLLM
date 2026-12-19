@@ -8,7 +8,6 @@ use anyhow::{Result, bail};
 use onecat_ops::DeviceInfo;
 use serde::{Deserialize, Serialize};
 
-use crate::accel::SpecAccelPolicy;
 use crate::capacity::{
     MIN_KV_BLOCKS, VramBudget, blocks_for_context, loaded_kv_bytes, native_context_tokens,
 };
@@ -19,6 +18,7 @@ use crate::generic_budget::{
 use crate::glm_budget::glm_stage_budget;
 use crate::glm_weights::GlmWeightLayout;
 use crate::model_config::{LayerKind, ModelConfig, ModelFamily};
+use crate::spec_drafter::SpecBudget;
 
 /// The slice of the model one pipeline stage holds.
 #[derive(Debug, Clone, Copy)]
@@ -359,7 +359,7 @@ fn stage_budget(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
     glm_weights: Option<&GlmWeightLayout>,
-    spec_budget: (SpecAccelPolicy, usize),
+    spec_budget: SpecBudget<'_>,
     dcp_size: usize,
     prefill_chunk: usize,
     prefix_slots: usize,
@@ -407,7 +407,7 @@ fn stage_budget(
 pub(crate) fn plan_pp_stages(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
-    spec_budget: (SpecAccelPolicy, usize),
+    spec_budget: SpecBudget<'_>,
     dcp_size: usize,
     prefill_chunk: usize,
     cards: &[StageCard],
@@ -471,7 +471,7 @@ fn plan_stages(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
     glm_weights: Option<&GlmWeightLayout>,
-    spec_budget: (SpecAccelPolicy, usize),
+    spec_budget: SpecBudget<'_>,
     dcp_size: usize,
     prefill_chunk: usize,
     cards: &[StageCard],

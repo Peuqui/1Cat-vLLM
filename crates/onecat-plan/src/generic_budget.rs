@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — Per-rank VRAM budget of the non-Qwen4 model families (pure Rust).
 
-use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
+use crate::accel::OnecwPackProbe;
 use crate::capacity::VramBudget;
 use crate::config::EngineConfig;
 use crate::model_config::{ModelConfig, ModelFamily};
 use crate::pp_stages::StageShare;
+use crate::spec_drafter::SpecBudget;
 use crate::vram_budget::{
     GIB, MIB, bytes_per_linear_param, estimate_dcp_scratch_bytes, gdn_slot_bytes_per_rank,
 };
@@ -20,7 +21,7 @@ pub(crate) const CUDA_RUNTIME_OVERHEAD_BYTES: u64 = 512 * MIB;
 pub(crate) fn compute_generic_vram_budget(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
-    spec_budget: (SpecAccelPolicy, usize),
+    spec_budget: SpecBudget<'_>,
     dcp_size: usize,
     prefill_chunk: usize,
     share: StageShare,
@@ -28,7 +29,7 @@ pub(crate) fn compute_generic_vram_budget(
     free_vram_bytes: u64,
     pack_probe: Option<OnecwPackProbe>,
 ) -> VramBudget {
-    let (_spec_policy, mtp_steps) = spec_budget;
+    let mtp_steps = spec_budget.mtp_steps;
     let requested_bytes = ((total_vram_bytes as f64) * f64::from(config.gpu_memory_util)) as u64;
     let usable_vram_bytes = requested_bytes.min(free_vram_bytes);
     let bpe = bytes_per_linear_param(model_cfg);

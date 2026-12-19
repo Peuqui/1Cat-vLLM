@@ -12,6 +12,8 @@ pub mod fixtures;
 mod generic_budget;
 mod glm_budget;
 #[cfg(test)]
+mod glm_drafter_budget_tests;
+#[cfg(test)]
 mod glm_int8_budget_tests;
 mod glm_scratch;
 mod glm_scratch_steps;
@@ -33,6 +35,7 @@ mod scratch_layout;
 #[cfg(test)]
 mod scratch_layout_tests;
 mod short_prompt_chunking;
+mod spec_drafter;
 mod spec_policy;
 #[cfg(test)]
 mod spec_policy_tests;
@@ -50,11 +53,11 @@ pub use backend::{
 };
 pub use capabilities::ModelCapabilities;
 pub use capacity::{MIN_KV_BLOCKS, blocks_for_context, native_context_tokens};
-pub use draft_ring::DraftRingLayout;
 pub use config::{
     DEFAULT_PREFILL_OVERLAP_MIN_TOKENS, DEFAULT_PREFIX_SNAPSHOT_SLOTS, EngineConfig, HostMemory,
     KvCodecKind,
 };
+pub use draft_ring::DraftRingLayout;
 pub use generic_budget::{MAX_PREFIX_POOL_SLOTS, verify_step_tokens};
 pub use glm_budget::{
     GLM_KV_SCALE_GROUP, INDEXER_SCORES_BUDGET_BYTES, check_kv_scale_width, glm_indexer_owned,
@@ -97,5 +100,6 @@ pub use scratch_layout::{
     ScratchPlacement, ScratchSlot, ScratchSteps, scratch_aligned,
 };
 pub use short_prompt_chunking::ShortPromptChunking;
+pub use spec_drafter::{DRAFT_RING_PAGE, DrafterPlan};
 pub use spec_policy::{ThroughputRule, VerifyLengthConfig, VerifyLengthParams, VerifyLengthRule};
 pub use vram_budget::{DEFAULT_AUTO_MAX_CONCURRENCY, format_tight_capacity_warning};

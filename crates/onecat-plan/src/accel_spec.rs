@@ -12,6 +12,7 @@ use crate::config::EngineConfig;
 use crate::model_config::{ModelConfig, ModelFamily};
 
 use super::{AccelDecision, SpecAccelPolicy};
+use crate::spec_drafter::DrafterPlan;
 
 const ONECW_MAGIC: &[u8; 8] = b"1CW00001";
 const ONECW_VERSION: u32 = 1;
@@ -64,7 +65,14 @@ pub(crate) struct OnecwPackProbe {
     pub(crate) df_kv_geom: Option<(usize, usize, usize)>,
     /// Optional DFlash2 sliding window (`meta[10]`) read from `dflash2.config_meta` when >= 44 B.
     pub(crate) df_sliding_window: Option<i32>,
+    /// The `dflash2.config_meta` tensor as `i32`s (layout of `DFlash2Meta`: layers, hidden, inter,
+    /// heads, kv heads, head dim, block, mask token, conv taps, group size, window, tap count,
+    /// tap layers ...); elements the pack does not carry are zero.
+    pub(crate) df_meta: Option<[i32; DF_META_ELEMS]>,
 }
+
+/// Elements of the canonical `dflash2.config_meta` tensor.
+pub(crate) const DF_META_ELEMS: usize = 22;
 
 /// Inspects `rank0.1cw`'s 80-byte fixed header + JSON manifest when present to detect actual
 /// packed speculative drafter weights, exact rank-0 arena size, and structural features without
@@ -173,31 +181,38 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         }
     }
     let has_dflash2 = has_df_meta && has_df_fc;
-    let (df_kv_geom, df_sliding_window) = if has_dflash2
+    let df_meta = if has_dflash2
         && let Some((off, nbytes)) = df_meta_span
         && let Some(pos) = data_offset.checked_add(off)
     {
-        let read_len = (nbytes as usize).min(44);
-        let mut raw = [0u8; 44];
-        if read_len >= 24
+        let read_len = (nbytes as usize).min(4 * DF_META_ELEMS);
+        let mut raw = [0u8; 4 * DF_META_ELEMS];
+        (read_len >= 24
             && file.seek(SeekFrom::Start(pos)).is_ok()
-            && file.read_exact(&mut raw[..read_len]).is_ok()
-        {
-            let r = |i: usize| i32::from_le_bytes([raw[i], raw[i + 1], raw[i + 2], raw[i + 3]]);
-            let (layers, kv_heads, head_dim) = (r(0), r(16), r(20));
-            let geom = if layers > 0 && kv_heads > 0 && head_dim > 0 {
-                Some((layers as usize, kv_heads as usize, head_dim as usize))
-            } else {
-                None
-            };
-            let win = (read_len >= 44).then(|| r(40)).filter(|&w| w > 0);
-            (geom, win)
-        } else {
-            (None, None)
-        }
+            && file.read_exact(&mut raw[..read_len]).is_ok())
+        .then(|| {
+            let mut meta = [0i32; DF_META_ELEMS];
+            for (value, bytes) in meta.iter_mut().zip(raw.chunks_exact(4)) {
+                *value = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            }
+            (meta, read_len)
+        })
     } else {
-        (None, None)
+        None
     };
+    let df_kv_geom = df_meta.and_then(|(meta, _)| {
+        let (layers, kv_heads, head_dim) = (meta[0], meta[4], meta[5]);
+        (layers > 0 && kv_heads > 0 && head_dim > 0).then_some((
+            layers as usize,
+            kv_heads as usize,
+            head_dim as usize,
+        ))
+    });
+    let df_sliding_window = df_meta
+        .filter(|&(_, read_len)| read_len >= 44)
+        .map(|(meta, _)| meta[10])
+        .filter(|&window| window > 0);
+    let df_meta = df_meta.map(|(meta, _)| meta);
     let mtp_kv_layers = mtp_layer_mask.trailing_ones() as usize;
     Some(OnecwPackProbe {
         drafters: DrafterPresence {
@@ -214,6 +229,7 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         has_fp8_block_moe,
         df_kv_geom,
         df_sliding_window,
+        df_meta,
     })
 }
 
@@ -260,10 +276,14 @@ pub(crate) fn resolve_drafter_presence(
         .and_then(|m| m.get("has_dspark"))
         .and_then(Value::as_bool);
 
+    // A GLM pipeline pack keeps its drafter in a sidecar next to the stage directories.
+    let glm_sidecar = glm_sidecar_probe(config, model_cfg).map(|(_, probe)| probe.drafters);
     let has_dflash2 = if let Some(p) = onecw {
         model_cfg.has_dflash2 || p.has_dflash2
     } else {
-        model_cfg.has_dflash2 || meta_has_dflash2.unwrap_or(false)
+        model_cfg.has_dflash2
+            || meta_has_dflash2.unwrap_or(false)
+            || glm_sidecar.is_some_and(|d| d.has_dflash2)
     };
     let has_mtp = if let Some(p) = onecw {
         p.has_mtp
@@ -281,7 +301,8 @@ pub(crate) fn resolve_drafter_presence(
                     && (pack_dir.join("rank0.1cw").is_file()
                         || pack_dir.join("stage_info.json").is_file()))
             {
-                onecw.is_some_and(|p| p.has_dspark) || locate_draft_dir(pack_dir).is_some()
+                onecw.is_some_and(|p| p.has_dspark)
+                    || locate_draft_dir(model_cfg.family, pack_dir).is_some()
             } else {
                 true
             }
@@ -298,7 +319,8 @@ pub(crate) fn resolve_drafter_presence(
 
     DrafterPresence {
         has_dflash2,
-        has_dflash2_selector: onecw.is_some_and(|p| p.has_dflash2_selector),
+        has_dflash2_selector: onecw.is_some_and(|p| p.has_dflash2_selector)
+            || glm_sidecar.is_some_and(|d| d.has_dflash2_selector),
         has_mtp,
         has_dspark,
     }
@@ -326,17 +348,56 @@ fn config_has_num_mtp_layers(config: &EngineConfig, model_cfg: &ModelConfig) -> 
         .is_some_and(|n| n > 0)
 }
 
-/// Directory of the sidecar drafter pack next to a target pack: `dspark` or `dsv41_dspark` inside
+/// Directory names a family's sidecar drafter pack goes by.
+fn draft_sidecar_names(family: ModelFamily) -> &'static [&'static str] {
+    match family {
+        ModelFamily::Glm5Next => &["dflash2"],
+        _ => &["dspark", "dsv41_dspark"],
+    }
+}
+
+/// Directory of the sidecar drafter pack next to a target pack: the family's sidecar name inside
 /// `pack_dir` or beside it, whichever holds a `rank0.1cw`. The one place that knows where drafter
 /// packs live; the plan and the PP stage loader both ask it. Nothing outside the pack's own
 /// location decides it: a drafter elsewhere is linked into one of these places.
-pub fn locate_draft_dir(pack_dir: &Path) -> Option<PathBuf> {
-    let mut dirs = vec![pack_dir.join("dspark"), pack_dir.join("dsv41_dspark")];
+pub fn locate_draft_dir(family: ModelFamily, pack_dir: &Path) -> Option<PathBuf> {
+    let names = draft_sidecar_names(family);
+    let mut dirs: Vec<PathBuf> = names.iter().map(|name| pack_dir.join(name)).collect();
     if let Some(parent) = pack_dir.parent() {
-        dirs.push(parent.join("dspark"));
-        dirs.push(parent.join("dsv41_dspark"));
+        dirs.extend(names.iter().map(|name| parent.join(name)));
     }
     dirs.into_iter().find(|d| d.join("rank0.1cw").is_file())
+}
+
+/// The probed drafter sidecar of a GLM pipeline run, when it sits beside or inside the pack root.
+fn glm_sidecar_probe(
+    config: &EngineConfig,
+    model_cfg: &ModelConfig,
+) -> Option<(PathBuf, OnecwPackProbe)> {
+    if model_cfg.family != ModelFamily::Glm5Next {
+        return None;
+    }
+    let dir = locate_draft_dir(model_cfg.family, &drafter_search_root(config, model_cfg))?;
+    let probe = probe_onecw_pack(&dir)?;
+    probe.drafters.has_dflash2.then_some((dir, probe))
+}
+
+/// The drafter of a GLM pipeline run.
+pub(crate) fn resolve_glm_drafter(
+    config: &EngineConfig,
+    model_cfg: &ModelConfig,
+) -> Option<DrafterPlan> {
+    let (dir, probe) = glm_sidecar_probe(config, model_cfg)?;
+    DrafterPlan::from_probe(dir, &probe)
+}
+
+/// The pack root a drafter is looked up from.
+fn drafter_search_root(config: &EngineConfig, model_cfg: &ModelConfig) -> PathBuf {
+    if config.pack_dir.as_os_str().is_empty() {
+        model_cfg.sources.pack_dir.clone()
+    } else {
+        config.pack_dir.clone()
+    }
 }
 
 /// Returns true iff adaptive dynamic-K speculative scheduling is active for width `k`.

@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM 2.3.0 — The block drafter of a pipeline-parallel speculative run, as the planner sees
+// it: where its pack lives, its geometry, and what it costs on the last stage (weights, sliding-
+// window KV ring, runtime scratch). Resolved once from the pack's manifest; the runner is built
+// from the same value, so planned and allocated bytes cannot drift apart.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
+use crate::draft_ring::DraftRingLayout;
+
+/// Tokens per page of the drafter's KV ring.
+pub const DRAFT_RING_PAGE: usize = 16;
+
+/// The drafter pack of a run and what its sizes follow from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrafterPlan {
+    /// The directory holding the drafter's `rank0.1cw`.
+    pub dir: PathBuf,
+    /// Bytes the pack's tensors take on the card (weights, norms, convs, the target embedding).
+    pub arena_bytes: u64,
+    pub num_layers: usize,
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    /// The block of the checkpoint: the anchor plus `block_size - 1` mask rows.
+    pub block_size: usize,
+    /// Positions of context the drafter attends to.
+    pub sliding_window: i32,
+    /// Target layers after which the drafter's taps are taken, ascending.
+    pub tap_layers: Vec<usize>,
+}
+
+impl DrafterPlan {
+    /// The plan of the drafter described by `probe`, found in `dir`; `None` when the manifest
+    /// carries no complete DFlash2 geometry.
+    pub(crate) fn from_probe(dir: PathBuf, probe: &OnecwPackProbe) -> Option<Self> {
+        let meta = probe.df_meta?;
+        let dim = |index: usize| usize::try_from(meta[index]).ok().filter(|&v| v > 0);
+        let taps = usize::try_from(meta[11])
+            .ok()
+            .filter(|&n| (1..=8).contains(&n))?;
+        let tap_layers: Vec<usize> = meta[12..12 + taps]
+            .iter()
+            .map(|&layer| usize::try_from(layer).ok())
+            .collect::<Option<_>>()?;
+        Some(Self {
+            dir,
+            arena_bytes: probe.arena_bytes,
+            num_layers: dim(0)?,
+            hidden_size: dim(1)?,
+            intermediate_size: dim(2)?,
+            num_heads: dim(3)?,
+            num_kv_heads: dim(4)?,
+            head_dim: dim(5)?,
+            block_size: dim(6)?,
+            sliding_window: meta[10].max(0),
+            tap_layers,
+        })
+    }
+
+    /// Drafts per round the checkpoint was trained for.
+    pub fn max_steps(&self) -> usize {
+        self.block_size.saturating_sub(1).max(1)
+    }
+
+    /// The ring of KV pages of `slots` sequence slots; `verify_tokens` positions beyond the
+    /// committed ones are written by one round.
+    pub fn ring(&self, slots: usize, verify_tokens: usize) -> Option<DraftRingLayout> {
+        DraftRingLayout::new(self.sliding_window, DRAFT_RING_PAGE, slots, verify_tokens)
+    }
+
+    /// Bytes of the drafter's KV for `slots` sequence slots (FP16 K and V, every layer).
+    pub fn ring_kv_bytes(&self, slots: usize, verify_tokens: usize) -> Option<u64> {
+        let blocks = self.ring(slots, verify_tokens)?.blocks();
+        let per_block =
+            self.num_layers * 2 * DRAFT_RING_PAGE * self.num_kv_heads * self.head_dim * 2;
+        Some((blocks * per_block) as u64)
+    }
+
+    /// The engine's runtime allocations of a drafter on one card (no tensor parallelism): the tap
+    /// copies, the context K/V of a step, the draft activations, the INT8 copies of the
+    /// projections and a 64 MiB margin. `DFlash2Meta::estimate_scratch_vram_bytes` in
+    /// `onecat-models` is the same formula; a test there compares the two.
+    pub fn engine_scratch_bytes(&self, max_batch: usize, max_step_tokens: usize) -> u64 {
+        let h = self.hidden_size;
+        let k1 = self.max_steps() + 1;
+        let draft_rows = max_batch.max(1) * k1;
+        let taps = self.tap_layers.len().max(1);
+        let q_dim = self.num_heads * self.head_dim;
+        let kv_dim = self.num_kv_heads * self.head_dim;
+        let tap_bytes = (taps * 2 + 1) * max_step_tokens * h * 2;
+        let kv_tmp = max_step_tokens * kv_dim * 4 + draft_rows * self.num_layers * 2 * kv_dim * 2;
+        let activations = draft_rows * (h * 12 + q_dim * 4 + self.intermediate_size * 6);
+        let per_layer =
+            (q_dim + 2 * kv_dim) * h + 2 * kv_dim * h + h * q_dim + 3 * self.intermediate_size * h;
+        let int8_copies =
+            h * (taps * h) + self.num_layers * per_layer + self.num_layers * 2 * kv_dim * h;
+        (tap_bytes + kv_tmp + activations + int8_copies + (64 << 20)) as u64
+    }
+
+    /// Everything the drafter takes on the last stage beyond the target's own: its pack, the
+    /// ring for `slots` sequence slots and the engine's scratch. `None` when the ring is not
+    /// representable.
+    pub fn last_stage_bytes(
+        &self,
+        slots: usize,
+        verify_tokens: usize,
+        max_batch: usize,
+        max_step_tokens: usize,
+    ) -> Option<u64> {
+        Some(
+            self.arena_bytes
+                + self.ring_kv_bytes(slots, verify_tokens)?
+                + self.engine_scratch_bytes(max_batch, max_step_tokens),
+        )
+    }
+}
+
+/// What a budget needs of the speculative setup: the policy, the drafts per round and, for a
+/// pipeline run with a block drafter, the drafter itself.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SpecBudget<'a> {
+    pub(crate) policy: SpecAccelPolicy,
+    pub(crate) mtp_steps: usize,
+    pub(crate) drafter: Option<&'a DrafterPlan>,
+}
+
+impl<'a> SpecBudget<'a> {
+    pub(crate) fn new(policy: SpecAccelPolicy, mtp_steps: usize) -> Self {
+        Self {
+            policy,
+            mtp_steps,
+            drafter: None,
+        }
+    }
+
+    pub(crate) fn with_drafter(self, drafter: Option<&'a DrafterPlan>) -> Self {
+        Self { drafter, ..self }
+    }
+}

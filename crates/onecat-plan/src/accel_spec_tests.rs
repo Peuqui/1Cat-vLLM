@@ -9,7 +9,7 @@ use onecat_ops::DeviceInfo;
 use serde_json::json;
 
 use super::{SpecAccelPolicy, pack_has_dflash2};
-use crate::{EngineConfig, ModelConfig, SM70ExecutionPlan};
+use crate::{EngineConfig, ModelConfig, ModelFamily, SM70ExecutionPlan};
 
 fn v100_32gb(idx: i32) -> DeviceInfo {
     DeviceInfo {
@@ -522,7 +522,7 @@ fn locate_draft_dir_finds_the_sidecar_beside_and_inside_the_target_pack() {
     let pack = root.join("pack");
     fs::create_dir_all(&pack).unwrap();
     assert_eq!(
-        super::accel_spec::locate_draft_dir(&pack),
+        super::accel_spec::locate_draft_dir(ModelFamily::DeepseekV41, &pack),
         None,
         "no sidecar yet"
     );
@@ -530,18 +530,21 @@ fn locate_draft_dir_finds_the_sidecar_beside_and_inside_the_target_pack() {
     let beside = root.join("dsv41_dspark");
     fs::create_dir_all(&beside).unwrap();
     assert_eq!(
-        super::accel_spec::locate_draft_dir(&pack),
+        super::accel_spec::locate_draft_dir(ModelFamily::DeepseekV41, &pack),
         None,
         "a directory without rank0.1cw is no pack"
     );
     fs::write(beside.join("rank0.1cw"), b"x").unwrap();
-    assert_eq!(super::accel_spec::locate_draft_dir(&pack), Some(beside));
+    assert_eq!(
+        super::accel_spec::locate_draft_dir(ModelFamily::DeepseekV41, &pack),
+        Some(beside)
+    );
 
     let inside = pack.join("dspark");
     fs::create_dir_all(&inside).unwrap();
     fs::write(inside.join("rank0.1cw"), b"x").unwrap();
     assert_eq!(
-        super::accel_spec::locate_draft_dir(&pack),
+        super::accel_spec::locate_draft_dir(ModelFamily::DeepseekV41, &pack),
         Some(inside),
         "the pack's own sidecar wins"
     );
@@ -560,8 +563,34 @@ fn locate_draft_dir_ignores_the_environment() {
     ));
     fs::create_dir_all(pack.join("empty")).unwrap();
     assert_eq!(
-        super::accel_spec::locate_draft_dir(&pack.join("empty")),
+        super::accel_spec::locate_draft_dir(ModelFamily::DeepseekV41, &pack.join("empty")),
         None
     );
     let _ = fs::remove_dir_all(&pack);
+}
+
+/// A GLM pipeline pack keeps its drafter in `dflash2`; the DeepSeek sidecar names find nothing
+/// there and the GLM name finds nothing in a DeepSeek pack.
+#[test]
+fn locate_draft_dir_uses_the_sidecar_name_of_the_family() {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "onecat_locate_glm_{}_{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let pack = root.join("glm-pack");
+    for name in ["dflash2", "dspark"] {
+        fs::create_dir_all(pack.join(name)).unwrap();
+        fs::write(pack.join(name).join("rank0.1cw"), b"x").unwrap();
+    }
+    assert_eq!(
+        super::accel_spec::locate_draft_dir(ModelFamily::Glm5Next, &pack),
+        Some(pack.join("dflash2"))
+    );
+    assert_eq!(
+        super::accel_spec::locate_draft_dir(ModelFamily::DeepseekV41, &pack),
+        Some(pack.join("dspark"))
+    );
+    let _ = fs::remove_dir_all(&root);
 }

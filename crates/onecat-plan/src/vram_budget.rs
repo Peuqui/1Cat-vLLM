@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use onecat_ops::DeviceInfo;
 use tracing::info;
 
-use crate::accel::{OnecwPackProbe, SpecAccelPolicy, probe_onecw_pack};
+use crate::accel::{OnecwPackProbe, probe_onecw_pack};
 use crate::capacity::{VramBudget, blocks_for_context, requested_or_native_context};
 use crate::config::{EngineConfig, KvCodecKind};
 use crate::generic_budget::compute_generic_vram_budget;
@@ -15,6 +15,7 @@ use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::pp_stages::{PpStagePlan, StageCard, StageShare, plan_pp_stages};
 use crate::qwen4_budget::evaluate_qwen4_single;
+use crate::spec_drafter::SpecBudget;
 
 pub const DEFAULT_AUTO_MAX_CONCURRENCY: usize = 64;
 const AUTO_CONCURRENCY_TIERS: [usize; 7] = [64, 32, 16, 8, 4, 2, 1];
@@ -102,7 +103,7 @@ pub(crate) fn resolve_budget_and_concurrency(
     first_gpu: &DeviceInfo,
     stage_cards: &[StageCard],
     nvlink_full_mesh: bool,
-    spec_budget: (SpecAccelPolicy, usize),
+    spec_budget: SpecBudget<'_>,
     dcp_size: usize,
     total_vram_bytes: u64,
     free_vram_bytes: u64,
@@ -252,7 +253,7 @@ fn evaluate_for_concurrency(
     first_gpu: &DeviceInfo,
     stage_cards: &[StageCard],
     nvlink_full_mesh: bool,
-    spec_budget: (SpecAccelPolicy, usize),
+    spec_budget: SpecBudget<'_>,
     dcp_size: usize,
     total_vram_bytes: u64,
     free_vram_bytes: u64,
@@ -312,7 +313,7 @@ fn evaluate_single(
     first_gpu: &DeviceInfo,
     stage_cards: &[StageCard],
     nvlink_full_mesh: bool,
-    spec_budget: (SpecAccelPolicy, usize),
+    spec_budget: SpecBudget<'_>,
     dcp_size: usize,
     prefill_chunk: usize,
     total_vram_bytes: u64,

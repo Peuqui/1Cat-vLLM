@@ -12,6 +12,7 @@ use crate::glm_budget::glm_stage_budget;
 use crate::glm_weights::GlmWeightLayout;
 use crate::plan::{EMBED_TOKENS_TENSOR, SM70ExecutionPlan};
 use crate::pp_stages::StageShare;
+use crate::spec_drafter::SpecBudget;
 
 /// The Mini's five cards in `--devices 1,3,4,0,2` order.
 fn mini_cards() -> [DeviceInfo; 5] {
@@ -55,7 +56,7 @@ fn embedding_on_host_is_exactly_the_embedding_bytes_less_vram_on_the_first_stage
             &glm_pp5_config(embed_on_host),
             &model,
             &GlmWeightLayout::new(&model).unwrap(),
-            (SpecAccelPolicy::None, 0),
+            SpecBudget::new(SpecAccelPolicy::None, 0),
             1,
             1024,
             0,

@@ -6,6 +6,7 @@ use onecat_ops::DeviceInfo;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use crate::accel::resolve_glm_drafter;
 use crate::accel::{
     AccelerationProfile, AccelerationRegistry, SpecAccelPolicy, spec_dynamic_active,
 };
@@ -16,6 +17,7 @@ use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::pp_stages::{PpStagePlan, stage_cards};
 use crate::short_prompt_chunking::ShortPromptChunking;
+use crate::spec_drafter::{DrafterPlan, SpecBudget};
 use crate::vram_budget::{format_tight_capacity_warning, resolve_budget_and_concurrency};
 
 /// Name of the token embedding tensor in a `.1cw` pack (every packer writes this name). The plan
@@ -72,6 +74,10 @@ pub struct SM70ExecutionPlan {
     /// Prefill chunk cap for short prompts, validated against the resolved `prefill_chunk`.
     pub short_prompt_chunking: Option<ShortPromptChunking>,
     pub mtp_steps: usize,
+    /// The block drafter a pipeline run loads on its last stage (GLM DFlash2), with the geometry
+    /// the planner sized it by. `None` without one.
+    #[serde(default)]
+    pub spec_drafter: Option<DrafterPlan>,
     pub graph_buckets: Vec<usize>,
     pub kernels: KernelSelection,
     pub vram: VramBudget,
@@ -490,7 +496,11 @@ impl SM70ExecutionPlan {
             .copied()
             .min_by_key(|info| info.sm_count)
             .ok_or_else(|| anyhow::anyhow!("no GPU selected"))?;
-        let spec_budget = (accel.spec.policy, mtp_steps);
+        let drafter = (mtp_steps > 0)
+            .then(|| resolve_glm_drafter(config, model_cfg))
+            .flatten();
+        let spec_budget =
+            SpecBudget::new(accel.spec.policy, mtp_steps).with_drafter(drafter.as_ref());
         let budget = resolve_budget_and_concurrency(
             &effective,
             model_cfg,
@@ -610,6 +620,7 @@ impl SM70ExecutionPlan {
             prefill_overlap_min_tokens: config.prefill_overlap_min_tokens,
             short_prompt_chunking: config.short_prompt_chunking,
             mtp_steps,
+            spec_drafter: drafter.clone(),
             graph_buckets,
             kernels,
             vram,

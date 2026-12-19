@@ -10,6 +10,7 @@ use crate::config::{EngineConfig, KvCodecKind};
 use crate::generic_budget::{MAX_PREFIX_SNAPSHOT_SLOTS, verify_step_tokens};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, QuantScheme};
+use crate::spec_drafter::SpecBudget;
 
 use super::vram_budget::{
     CandidateEval, GIB, MIB, TIGHT_POST_BASE_BYTES, bytes_per_linear_param,
@@ -25,14 +26,14 @@ pub(crate) fn evaluate_qwen4_single(
     model_cfg: &ModelConfig,
     first_gpu: &DeviceInfo,
     nvlink_full_mesh: bool,
-    spec_budget: (SpecAccelPolicy, usize),
+    spec_budget: SpecBudget<'_>,
     dcp_size: usize,
     prefill_chunk: usize,
     total_vram_bytes: u64,
     free_vram_bytes: u64,
     pack_probe: Option<OnecwPackProbe>,
 ) -> CandidateEval {
-    let (spec_policy, mtp_steps) = spec_budget;
+    let (spec_policy, mtp_steps) = (spec_budget.policy, spec_budget.mtp_steps);
     let requested_bytes = ((total_vram_bytes as f64) * f64::from(config.gpu_memory_util)) as u64;
     let usable_vram_bytes = requested_bytes.min(free_vram_bytes);
 
