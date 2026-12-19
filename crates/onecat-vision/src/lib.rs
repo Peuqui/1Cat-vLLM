@@ -86,4 +86,6 @@ mod glm_tower_layout_tests;
 #[cfg(test)]
 mod glm_tower_tests;
 #[cfg(test)]
+mod sdpa_select_tests;
+#[cfg(test)]
 mod vision_linear_tests;

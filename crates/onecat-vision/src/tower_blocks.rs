@@ -134,7 +134,7 @@ impl VisionTower {
             },
             stream,
         )?;
-        ops_vision::varlen_sdpa_fp16(
+        ops_vision::varlen_sdpa(
             &OnecatVisionSdpaDesc {
                 q: q_buf.as_ptr(),
                 k: k_buf.as_ptr(),
