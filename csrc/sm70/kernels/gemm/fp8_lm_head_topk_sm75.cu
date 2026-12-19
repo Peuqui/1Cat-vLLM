@@ -69,11 +69,13 @@ __global__ __launch_bounds__(kThreads, 2) void lm_head_fp8_topk_stage1_sm75_kern
         for (int h = 0; h < 2; ++h) {
           if (valid[b][h]) {
             wc[h] = __ldg(reinterpret_cast<const uint2*>(w_base + (2 * b + h) * w_step + k0));
-            sc[h] = onecat::sm70::e8m0_block_factor(__ldg(a.scales + s_off[b][h] + slice));
+            sc[h] = onecat::sm70::e8m0_block_factor(
+                __ldg(a.scales + s_off[b][h] + slice));
           }
         }
         float blk[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        mma_fp8_block(blk, expand_fp8_block(wc[0]), expand_fp8_block(wc[1]), xq);
+        mma_fp8_block(blk, expand_fp8_block(wc[0]), expand_fp8_block(wc[1]),
+                      xq);
         total[b][0] = fmaf(blk[0], sc[0], total[b][0]);
         total[b][1] = fmaf(blk[1], sc[0], total[b][1]);
         total[b][2] = fmaf(blk[2], sc[1], total[b][2]);

@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.3.0 — Shared pieces of the exact Top-K MXFP8 LM head (onecat_lm_head_fp8_topk):
-// launch arguments, the warp-held sorted candidate list and the per-tile
-// epilogue. The weight is the MX32 layout: row-major E4M3 codes [n, k] with one E8M0 scale byte
-// per 32 K of a row, so every K slice of a split-K step has exactly one scale. The Volta
-// stage (fp8_lm_head_topk.cu, mma.m8n8k4) and the Turing stage (fp8_lm_head_topk_sm75.cu,
-// mma.m16n8k8) differ only in how they fill the per-warp partial scores of a tile.
+// 1Cat-vLLM 2.3.0 — Shared pieces of the exact Top-K MXFP8 LM head
+// (onecat_lm_head_fp8_topk): launch arguments, the warp-held sorted candidate
+// list and the per-tile epilogue. The weight is the MX32 layout: row-major E4M3
+// codes [n, k] with one E8M0 scale byte per 32 K of a row, so every K slice of
+// a split-K step has exactly one scale. The Volta stage (fp8_lm_head_topk.cu,
+// mma.m8n8k4) and the Turing stage (fp8_lm_head_topk_sm75.cu, mma.m16n8k8)
+// differ only in how they fill the per-warp partial scores of a tile.
 //
-// Work split: a persistent CTA of 8 warps walks tiles of kTileN vocabulary rows; within a tile
-// warp w owns the 32-wide K slices w, w + 8, ... (split-K), so x is read once per CTA tile. Each
-// group of kRows input rows (grid.y) walks all tiles itself, so every code byte is read
-// ceil(m / kRows) times in total: one read for m <= 8, which is what the kernel is built for; the
-// caller (UnifiedLmHead::topk_rows) bounds m by the measured crossover to the logits path.
-// The partial scores of the 8 warps meet in shared memory; warp r then sums row r of the tile
-// and offers it to its sorted list of the best `top_k` rows seen by this CTA. Equal scores order
-// by the smaller id, so the union of the CTA lists holds the exact global Top-K, which the merge
-// kernel extracts.
+// Work split: a persistent CTA of 8 warps walks tiles of kTileN vocabulary
+// rows; within a tile warp w owns the 32-wide K slices w, w + 8, ... (split-K),
+// so x is read once per CTA tile. Each group of kRows input rows (grid.y) walks
+// all tiles itself, so every code byte is read ceil(m / kRows) times in total:
+// one read for m <= 8, which is what the kernel is built for; the caller
+// (UnifiedLmHead::topk_rows) bounds m by the measured crossover to the logits
+// path. The partial scores of the 8 warps meet in shared memory; warp r then
+// sums row r of the tile and offers it to its sorted list of the best `top_k`
+// rows seen by this CTA. Equal scores order by the smaller id, so the union of
+// the CTA lists holds the exact global Top-K, which the merge kernel extracts.
 #pragma once
 
 #include "../common/device_caps.hpp"
