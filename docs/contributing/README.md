@@ -1,6 +1,6 @@
 # 1Cat-vLLM V2 Developer Guide
 
-Welcome to **1Cat-vLLM V2** (`1CatAI/1Cat-vLLM`). All active development targets the pure-Rust 2024 + AOT SM70 CUDA 12.8 stack (`crates/` + `csrc/sm70/`).
+Welcome to **1Cat-vLLM V2** (`1CatAI/1Cat-vLLM`). All active development targets the pure-Rust 2024 + AOT SM70 / SM75 CUDA 12.8 stack (`crates/` + `csrc/sm70/`).
 
 > Legacy Python/PyTorch V1 is preserved read-only on `release/v1.6` / tag `v1.6.1`. Do not introduce Python files (`.py`), `libtorch`, `libpython`, or Triton JIT dependencies into V2.
 
@@ -59,11 +59,23 @@ cargo test --manifest-path crates/Cargo.toml --workspace --locked
 cargo build --manifest-path crates/Cargo.toml --release --locked
 ```
 
+### Turing (sm_75) Library
+
+`lib1cat_sm75.so` is built from the same sources, selected at configure time (`ONECAT_SM_ARCH`); the loader of `onecat-sys` picks it for a Turing card (`ONECAT_SM75_LIB_DIR` names its directory).
+
+```bash
+cmake -S csrc/sm70 -B build/sm75 -G Ninja -DCMAKE_BUILD_TYPE=Release -DONECAT_SM_ARCH=75
+cmake --build build/sm75 -j"$(nproc)"
+ctest --test-dir build/sm75 --output-on-failure   # on a Turing host
+```
+
 ### Hygiene Gate & SM70 PTX Zero-Spill Audit
 
 ```bash
 export LD_LIBRARY_PATH="$PWD/build/cpp:${LD_LIBRARY_PATH:-}"
 crates/target/release/onecat audit-ptx build/cpp/lib1cat_sm70.so --strict
+crates/target/release/onecat audit-ptx build/sm75/lib1cat_sm75.so --strict   # Turing library, sms=['75']
+bash tools/v2/check_v2_hygiene.sh --all --strict-fmt . build/sm75
 bash tools/v2/check_v2_hygiene.sh --all --strict-fmt . build/cpp
 bash tools/v2/check_v2_hygiene.sh --check-elf crates/target/release
 shellcheck -s bash --severity=error tools/v2/*.sh

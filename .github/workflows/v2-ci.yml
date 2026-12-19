@@ -94,6 +94,18 @@ jobs:
       - name: Check C++/CUDA ELF hygiene (0 libtorch, 0 libpython)
         run: bash tools/v2/check_v2_hygiene.sh --check-elf /build/cpp
 
+      - name: Configure and build AOT sm_75 lib1cat_sm75.so (Turing, same sources)
+        run: |
+          cmake -S csrc/sm70 -B /build/sm75 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DONECAT_SM_ARCH=75
+          cmake --build /build/sm75 -j"$(nproc)"
+
+      - name: Check sm_75 build (ELF hygiene, no Volta HMMA in the Turing kernels)
+        run: |
+          bash tools/v2/check_v2_hygiene.sh --check-elf /build/sm75
+          bash tools/v2/check_v2_hygiene.sh --check-sm75-objects /build/sm75
+
       - name: Build pure-Rust 2024 workspace (onecat)
         env:
           ONECAT_SM70_LIB_DIR: /build/cpp
@@ -107,6 +119,12 @@ jobs:
           LD_LIBRARY_PATH="/build/cpp:${LD_LIBRARY_PATH:-}" \
             /build/cargo-target/release/onecat audit-ptx /build/cpp/lib1cat_sm70.so \
             --strict --json-out /build/sm70_ptx_audit.json
+
+      - name: Run pure-Rust SM75 PTX/SASS zero-spill audit (lmem == 0)
+        run: |
+          LD_LIBRARY_PATH="/build/cpp:${LD_LIBRARY_PATH:-}" \
+            /build/cargo-target/release/onecat audit-ptx /build/sm75/lib1cat_sm75.so \
+            --strict --json-out /build/sm75_ptx_audit.json
 
       - name: Run Rust ABI layout & GPU-free unit test suite
         env:
@@ -123,5 +141,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: sm70-ptx-audit-report
-          path: /build/sm70_ptx_audit.json
+          path: |
+            /build/sm70_ptx_audit.json
+            /build/sm75_ptx_audit.json
           if-no-files-found: warn
