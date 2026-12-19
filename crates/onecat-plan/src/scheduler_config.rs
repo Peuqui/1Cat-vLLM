@@ -192,6 +192,26 @@ pub struct SchedulerPolicyConfig {
     /// Lockstep Attention-DP x Global-EP and L3 NVMe topology knobs.
     #[serde(default)]
     pub topology: TopologyConfig,
+    /// Minimum prefill chunk length (tokens) that is split into two micro-batches whose layers run
+    /// interleaved, so one half's tensor-parallel reduction overlaps the other half's compute
+    /// (`0` disables). Takes a layers-only runner of half the chunk (out of the KV cache only) and
+    /// a second communicator per rank; see [`Self::validate_prefill_overlap`] for the layouts it
+    /// accepts.
+    #[serde(default = "default_prefill_overlap_min_tokens")]
+    pub prefill_overlap_min_tokens: usize,
+}
+
+/// Smallest accepted `prefill_overlap_min_tokens`: the halves are aligned to 64 rows, so anything below
+/// two aligned halves would not split.
+pub const MIN_PREFILL_OVERLAP_TOKENS: usize = 128;
+
+/// Default for [`SchedulerPolicyConfig::prefill_overlap_min_tokens`]: off. The overlap needs a second
+/// activation scratch and a second communicator per rank (less KV cache) and pays where the
+/// tensor-parallel reduction is slow, so it is opt-in.
+pub const DEFAULT_PREFILL_OVERLAP_MIN_TOKENS: usize = 0;
+
+fn default_prefill_overlap_min_tokens() -> usize {
+    DEFAULT_PREFILL_OVERLAP_MIN_TOKENS
 }
 
 fn default_schedule_conservativeness() -> f32 {
@@ -225,6 +245,7 @@ impl Default for SchedulerPolicyConfig {
             prefill_lane: true,
             short_prompt_chunking: None,
             topology: TopologyConfig::default(),
+            prefill_overlap_min_tokens: DEFAULT_PREFILL_OVERLAP_MIN_TOKENS,
         }
     }
 }
@@ -247,6 +268,61 @@ impl SchedulerPolicyConfig {
             bail!(
                 "--prefix-state-vram-ratio must be in [{MIN_PREFIX_STATE_VRAM_RATIO}, {MAX_PREFIX_STATE_VRAM_RATIO}] (got {})",
                 self.prefix_state_vram_ratio
+            );
+        }
+        Ok(())
+    }
+
+    /// Rejects a `prefill_overlap_min_tokens` that could not take effect for this layout, instead of
+    /// accepting a switch that silently does nothing. The overlap is verified for tensor parallelism
+    /// of two ranks, without pipeline stages, without decode context parallelism and without the
+    /// Mini-PD prefill lane (which runs on NVLink groups); everything else is rejected until it is
+    /// measured.
+    pub fn validate_prefill_overlap(
+        &self,
+        tp_size: usize,
+        pp_size: usize,
+        dcp_size: usize,
+        prefill_lane_enabled: bool,
+        prefill_chunk: usize,
+    ) -> Result<()> {
+        let min_tokens = self.prefill_overlap_min_tokens;
+        if min_tokens == 0 {
+            return Ok(());
+        }
+        if min_tokens < MIN_PREFILL_OVERLAP_TOKENS {
+            bail!(
+                "--prefill-overlap-min-tokens must be 0 (off) or at least {MIN_PREFILL_OVERLAP_TOKENS}, \
+                 so that a chunk gives two halves of whole 64-row blocks (got {min_tokens})"
+            );
+        }
+        if tp_size < 2 {
+            bail!("--prefill-overlap-min-tokens {min_tokens} needs tensor parallelism (--tp > 1)");
+        }
+        if pp_size > 1 {
+            bail!("--prefill-overlap-min-tokens {min_tokens} is not supported with --pp > 1");
+        }
+        if dcp_size > 1 {
+            bail!(
+                "--prefill-overlap-min-tokens {min_tokens} is not verified with decode context \
+                 parallelism (dcp {dcp_size})"
+            );
+        }
+        if tp_size > 2 {
+            bail!(
+                "--prefill-overlap-min-tokens {min_tokens} is verified with --tp 2 only (got --tp {tp_size})"
+            );
+        }
+        if prefill_lane_enabled {
+            bail!(
+                "--prefill-overlap-min-tokens {min_tokens} is not verified together with the Mini-PD \
+                 prefill lane, which is enabled for this layout"
+            );
+        }
+        if min_tokens > prefill_chunk {
+            bail!(
+                "--prefill-overlap-min-tokens {min_tokens} is larger than the prefill chunk \
+                 ({prefill_chunk} tokens), so no chunk would ever split"
             );
         }
         Ok(())
@@ -345,5 +421,54 @@ mod tests {
             ..SchedulerPolicyConfig::default()
         };
         assert!(edge.validate().is_ok());
+    }
+
+    #[test]
+    fn the_prefill_overlap_switch_is_rejected_where_it_could_not_split() {
+        let with = |min_tokens: usize| SchedulerPolicyConfig {
+            prefill_overlap_min_tokens: min_tokens,
+            ..SchedulerPolicyConfig::default()
+        };
+        let reject = |cfg: SchedulerPolicyConfig, tp, pp, dcp, chunk| {
+            cfg.validate_prefill_overlap(tp, pp, dcp, false, chunk)
+                .unwrap_err()
+                .to_string()
+        };
+        // Off is accepted everywhere; a usable value on tensor parallelism is accepted.
+        assert!(
+            with(0)
+                .validate_prefill_overlap(1, 1, 1, false, 4096)
+                .is_ok()
+        );
+        assert!(
+            with(0)
+                .validate_prefill_overlap(4, 1, 1, true, 4096)
+                .is_ok()
+        );
+        assert!(
+            with(2048)
+                .validate_prefill_overlap(2, 1, 1, false, 4096)
+                .is_ok()
+        );
+        assert!(
+            with(128)
+                .validate_prefill_overlap(2, 1, 1, false, 4096)
+                .is_ok()
+        );
+        // 1..=127 gives no two aligned halves.
+        for value in [1, 63, 127] {
+            assert!(reject(with(value), 2, 1, 1, 4096).contains("at least 128"));
+        }
+        assert!(reject(with(2048), 1, 1, 1, 4096).contains("tensor parallelism"));
+        assert!(reject(with(2048), 2, 2, 1, 4096).contains("--pp > 1"));
+        assert!(reject(with(2048), 4, 1, 2, 4096).contains("decode context parallelism"));
+        // Not measured beyond two ranks and next to the Mini-PD lane: rejected, never ignored.
+        assert!(reject(with(2048), 4, 1, 1, 4096).contains("--tp 2 only"));
+        let lane = with(2048)
+            .validate_prefill_overlap(2, 1, 1, true, 4096)
+            .unwrap_err()
+            .to_string();
+        assert!(lane.contains("Mini-PD prefill lane"), "{lane}");
+        assert!(reject(with(8192), 2, 1, 1, 4096).contains("larger than the prefill chunk"));
     }
 }

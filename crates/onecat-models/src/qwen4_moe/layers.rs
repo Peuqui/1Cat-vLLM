@@ -59,26 +59,29 @@ impl Qwen4ExecView<'_> {
         let mut flow = LayerFlow::default();
         for i in layer_start..layer_end {
             if pacer.before_layer(i - layer_start)? {
-                if let Some(ple_scratch) = self.ple_scratch
-                    && ple_scratch.pending_async_wait.replace(false)
-                {
-                    ops_mem::stream_wait_event(stream, &ple_scratch.h2d_done)?;
-                }
+                self.settle_pending_ple_wait(stream)?;
                 return Ok(false);
             }
-            self.run_layer(&ctx, &mut flow, i)?;
+            self.run_layer(&ctx, &mut flow, i, &mut || Ok(()))?;
             pacer.after_layer(i - layer_start, stream)?;
         }
         if pacer.check_before_head(layer_end.saturating_sub(layer_start)) {
-            if let Some(ple_scratch) = self.ple_scratch
-                && ple_scratch.pending_async_wait.replace(false)
-            {
-                ops_mem::stream_wait_event(stream, &ple_scratch.h2d_done)?;
-            }
+            self.settle_pending_ple_wait(stream)?;
             return Ok(false);
         }
         self.finish_layer_pass(&ctx, &flow)?;
         Ok(true)
+    }
+
+    /// An aborted pass may leave the PLE embedding copy it queued unconsumed (layer 1 waits for it);
+    /// the stream waits for it here so the next pass does not overwrite a buffer still being filled.
+    pub(super) fn settle_pending_ple_wait(&self, stream: OnecatStream) -> Result<()> {
+        if let Some(ple_scratch) = self.ple_scratch
+            && ple_scratch.pending_async_wait.replace(false)
+        {
+            ops_mem::stream_wait_event(stream, &ple_scratch.h2d_done)?;
+        }
+        Ok(())
     }
 
     pub(super) fn run_target_embedding(

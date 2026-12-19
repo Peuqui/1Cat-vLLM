@@ -10,6 +10,10 @@ mod linear_weight;
 pub mod llama_qwen;
 pub mod mistral5;
 pub mod muse_glimmer;
+mod prefill_split;
+pub use prefill_split::{
+    PartnerHome, PartnerLease, PrefillPartner, PrefillPartnerHome, PrefillPartnerLease,
+};
 pub mod qwen35_dense;
 pub mod qwen4_moe;
 pub mod recipe;
@@ -621,6 +625,20 @@ pub fn start_rank_sidecar_prefetch(
     }
 }
 
+/// Whether the family's rank runner can run the prefill micro-batch overlap, i.e. needs a
+/// `PrefillPartner` (session and communicator of half B) from the engine.
+pub fn uses_prefill_partner(model_cfg: &ModelConfig) -> bool {
+    match model_cfg.family {
+        ModelFamily::Qwen4Moe => true,
+        ModelFamily::Qwen35Dense => false,
+        ModelFamily::Inkling2
+        | ModelFamily::DeepseekV41
+        | ModelFamily::Gemma4
+        | ModelFamily::Mistral5
+        | ModelFamily::MuseGlimmer => false,
+    }
+}
+
 /// Instantiates the right rank model runner for the resolved `SM70ExecutionPlan`.
 pub fn build_model_runner(
     sess: &Session,
@@ -628,6 +646,7 @@ pub fn build_model_runner(
     model_cfg: &ModelConfig,
     plan: &SM70ExecutionPlan,
     rank: usize,
+    partner: Option<PrefillPartnerLease>,
 ) -> Result<Box<dyn ModelRunner>> {
     match model_cfg.family {
         ModelFamily::Qwen35Dense => {
@@ -644,7 +663,7 @@ pub fn build_model_runner(
             Ok(Box::new(runner))
         }
         ModelFamily::Qwen4Moe => {
-            let runner = Qwen4MoeRank::new(sess, arena, model_cfg, plan, rank)?;
+            let runner = Qwen4MoeRank::new(sess, arena, model_cfg, plan, rank, partner)?;
             Ok(Box::new(runner))
         }
         ModelFamily::DeepseekV41 => {

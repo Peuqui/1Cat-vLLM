@@ -18,7 +18,7 @@ impl Qwen4ExecView<'_> {
     pub(super) fn ple_dilated_conv(
         &self,
         ple: &PleShared,
-        gated: &DeviceBuffer,
+        gated: DevicePtr,
         num_seqs: i32,
         num_tokens: i32,
         [state_slots, out_state_slots, query_starts]: [DevicePtr; 3],
@@ -36,7 +36,7 @@ impl Qwen4ExecView<'_> {
                 ops_hc::ngram_embed_dilated_conv_add_fp16(
                     &OnecatNgramDilatedConvDesc {
                         conv_in: at(&self.scratch.d_hc_normed, first),
-                        gated_value: at(gated, first),
+                        gated_value: gated.byte_add((first * c) as usize * 2).as_ptr(),
                         conv_weight: ple.conv_weight.as_ptr(),
                         conv_state: ple.conv_state.as_mut_ptr(),
                         state_slots: state_slots.as_typed_ptr::<i32>(),

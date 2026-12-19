@@ -10,6 +10,7 @@ pub mod config;
 mod glimmer_budget;
 pub mod host_kv_budget;
 pub mod inkling2_layout;
+mod kernel_selection;
 pub mod lane;
 mod lane_policy;
 pub mod mistral5_config;
@@ -45,18 +46,18 @@ pub use host_kv_budget::{
     resolve_dflash2_draft_kv_codec, resolve_mtp_draft_kv_codec,
 };
 pub use inkling2_layout::{Inkling2CacheLayout, LoopBlendSelection};
+pub use kernel_selection::KernelSelection;
 pub use lane::{PrefillLanePlan, PrefillLaneTier};
 pub use model_config::{LayerKind, ModelConfig, ModelFamily, QuantScheme};
-pub use plan::{
-    ContextCapacityBounds, DEFAULT_GRAPH_BUCKETS, KernelSelection, SM70ExecutionPlan, VramBudget,
-};
+pub use plan::{ContextCapacityBounds, DEFAULT_GRAPH_BUCKETS, SM70ExecutionPlan, VramBudget};
 pub use qsa_index::{QSA_INDEX_DIM, QsaIndexLayout, QsaIndexMode, QsaIndexer, QsaSelectPlan};
 pub use qwen4_rope::{Qwen4Rope, Qwen4RopeSource};
 pub use recipe::{AttentionKind, MacroBlockDesc, ModelRecipe, ResidualKind, SpecDraftKind};
 pub use scheduler_config::{
-    DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind,
-    MAX_PREFIX_STATE_VRAM_RATIO, MAX_SCHEDULE_CONSERVATIVENESS, MIN_PREFIX_STATE_VRAM_RATIO,
-    PdRole, RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
+    DEFAULT_PREFILL_OVERLAP_MIN_TOKENS, DEFAULT_PREFIX_STATE_VRAM_RATIO,
+    DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind, MAX_PREFIX_STATE_VRAM_RATIO,
+    MAX_SCHEDULE_CONSERVATIVENESS, MIN_PREFILL_OVERLAP_TOKENS, MIN_PREFIX_STATE_VRAM_RATIO, PdRole,
+    RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
 };
 pub use short_prompt_chunking::ShortPromptChunking;
 pub use state_pool_budget::{

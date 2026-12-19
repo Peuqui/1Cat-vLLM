@@ -25,6 +25,7 @@ mod layers;
 mod linear;
 mod moe;
 mod moe_fp8;
+mod moe_prepack;
 mod mtp_forward;
 mod mtp_round;
 mod mtp_sync;
@@ -36,6 +37,7 @@ mod ple_conv;
 mod ple_lock;
 mod ple_prefetch;
 mod prefill_lane;
+mod prefill_split;
 mod qsa;
 mod qsa_prefill;
 mod qsa_select;
@@ -47,6 +49,7 @@ mod weights;
 
 use std::sync::{Arc, OnceLock};
 
+use crate::prefill_split::PrefillPartnerLease;
 use anyhow::Result;
 use onecat_ops::attention as ops_attn;
 use onecat_ops::mem as ops_mem;
@@ -74,15 +77,16 @@ use crate::blocks::{
     verify_replay_dims_eligible,
 };
 
-use self::buffers::{alloc_kv_and_gdn_caches, detect_moe_prepack_workspace_bytes};
+use self::buffers::alloc_kv_and_gdn_caches;
 use self::dflash2_weights::init_dflash2_state;
+use self::moe_prepack::detect_moe_prepack_workspace_bytes;
 use self::mtp_weights::{
     Qwen4MtpState, count_mtp_layers, has_standalone_mtp_weights, init_mtp_state,
 };
 use self::pack::{pack_hc_and_attn_weights, prepack_moe_nvfp4, prepack_moe_qpn8};
 use self::ple::init_ple_state;
 use self::shared::{
-    Qwen4ExecView, Qwen4Scratch, Qwen4ScratchConfig, Qwen4Shared, resolve_loaded_lm_head_decision,
+    Qwen4Scratch, Qwen4ScratchConfig, Qwen4Shared, resolve_loaded_lm_head_decision,
 };
 use self::types::{DFlash2State, PleScratch};
 use self::weights::{resolve_embed_and_lm_head, resolve_hc_weights, resolve_target_layers};
@@ -119,31 +123,12 @@ pub struct Qwen4MoeRank {
     pub(super) h_pad_seq_lens_cb: Vec<i32>,
     pub(super) h_pad_gdn_state_slots: Vec<i32>,
     pub(super) split: SplitSavePlan,
+
+    /// Micro-batch prefill overlap (`SchedulerPolicyConfig::prefill_overlap_min_tokens`).
+    overlap: Option<prefill_split::PrefillSplit>,
 }
 
 impl Qwen4MoeRank {
-    #[inline]
-    fn exec_view(&self, sp_hc_graph_safe: bool) -> Qwen4ExecView<'_> {
-        Qwen4ExecView {
-            shared: &self.shared,
-            scratch: &self.scratch,
-            tiered_scratch: self.tiered_scratch.as_ref(),
-            dcp: self.dcp.as_ref(),
-            d_block_table: &self.step_io.d_block_table,
-            max_step_tokens: self.step_io.max_step_tokens,
-            has_active_mrope: self.step_io.has_active_mrope,
-            mrope_positions_ptr: self.step_io.mrope_positions_ptr(),
-            vision: Some(&self.vision),
-            d_embed_local_ids: None,
-            hc_peer_pool: &self.hc_peer_pool,
-            ple_scratch: self.ple_scratch.as_ref(),
-            df_aux_taps: self.dflash2.as_ref().map(|d| d.d_aux_taps.as_slice()),
-            allow_verify_gdn_3in1: true,
-            sp_hc_graph_safe,
-            split: None,
-        }
-    }
-
     #[inline]
     pub(super) fn max_spec_steps(&self) -> usize {
         self.dflash2
@@ -183,6 +168,7 @@ impl Qwen4MoeRank {
         model_cfg: &ModelConfig,
         plan: &SM70ExecutionPlan,
         rank: usize,
+        partner: Option<PrefillPartnerLease>,
     ) -> Result<Self> {
         let tp_size = plan.tp_size;
         let hidden_size = model_cfg.hidden_size as i32;
@@ -284,6 +270,9 @@ impl Qwen4MoeRank {
         } else {
             None
         };
+        // One decision for the KV reserve and the split itself.
+        let split_min_tokens =
+            prefill_split::split_min_tokens(plan, use_hc, df_meta_early.is_some())?;
         let df_steps = if let Some(ref meta) = df_meta_early {
             let df_block = meta.get(6).copied().unwrap_or(8).max(2) as usize;
             let max_df_k = (df_block - 1).min(7);
@@ -326,6 +315,8 @@ impl Qwen4MoeRank {
             .max(max_batch)
             .max(spec_max_batch * (spec_steps + 1))
             .max(256);
+        let split_reserve_bytes =
+            prefill_split::split_reserve(split_min_tokens, tp_size, model_cfg, max_step_tokens);
         let max_blocks_per_seq_cap = plan.max_context.div_ceil(plan.block_size) + 1;
         let graph_max_kv_len = plan.max_context.min(1_048_576) as i32;
         let spec_rbuf_nmax = spec_max_batch.max(1);
@@ -389,6 +380,7 @@ impl Qwen4MoeRank {
             df_meta_early.as_deref(),
             mtp_kv_layers,
             min_prepack_workspace_bytes,
+            split_reserve_bytes,
             stream,
         )?;
         let kv_arena = caches.kv_arena;
@@ -753,6 +745,15 @@ impl Qwen4MoeRank {
             mtp: mtp.as_ref().map(|m| Arc::clone(&m.shared)),
         });
 
+        let overlap = prefill_split::PrefillSplit::for_rank(
+            sess,
+            partner,
+            &shared,
+            max_step_tokens,
+            split_min_tokens,
+            stream,
+        )?;
+
         Ok(Self {
             shared,
             scratch,
@@ -777,6 +778,7 @@ impl Qwen4MoeRank {
             h_pad_seq_lens_cb: vec![0; max_batch],
             h_pad_gdn_state_slots: vec![phys_dummy_gdn_slot; max_batch],
             split,
+            overlap,
         })
     }
 }

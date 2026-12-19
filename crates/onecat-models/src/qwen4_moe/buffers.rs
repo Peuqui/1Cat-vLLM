@@ -4,7 +4,7 @@
 
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatQuantLayout, OnecatStream, Session};
+use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session};
 use onecat_plan::{KvCodecKind, QsaIndexLayout, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
 use tracing::info;
@@ -17,96 +17,6 @@ use crate::blocks::{
 
 use super::Qwen4MoeRank;
 use super::tiered_kv::alloc_qwen4_kv_arena_and_tiered;
-use super::types::{MoeExpertFormat, MoeOrDenseMlp, Qwen4Layer};
-
-/// Computes the exact minimum workspace bytes required for in-place load-time MoE weight
-/// prepacking (NVFP4 QPN2 and/or FP8 block-128 QPN8) so `d_workspace` is sized BEFORE KV
-/// budgeting and completely decoupled from `prefill_chunk`.
-pub(super) fn required_moe_prepack_workspace_bytes(
-    num_experts: usize,
-    hidden_size: usize,
-    moe_inter_local: usize,
-    has_nvfp4: bool,
-    has_fp8: bool,
-) -> usize {
-    if num_experts == 0 || hidden_size == 0 || moe_inter_local == 0 {
-        return 0;
-    }
-    let mut need = 0usize;
-    if has_nvfp4 && hidden_size.is_multiple_of(32) && moe_inter_local.is_multiple_of(32) {
-        let w13_codes = num_experts
-            .saturating_mul(2 * moe_inter_local)
-            .saturating_mul(hidden_size / 2);
-        let w13_scales = num_experts
-            .saturating_mul(2 * moe_inter_local)
-            .saturating_mul(hidden_size / 16);
-        let w2_codes = num_experts
-            .saturating_mul(hidden_size)
-            .saturating_mul(moe_inter_local / 2);
-        let w2_scales = num_experts
-            .saturating_mul(hidden_size)
-            .saturating_mul(moe_inter_local / 16);
-        let nvfp4_need = (w13_codes.next_multiple_of(256).saturating_add(w13_scales))
-            .max(w2_codes.next_multiple_of(256).saturating_add(w2_scales));
-        need = need.max(nvfp4_need);
-    }
-    if has_fp8 && hidden_size.is_multiple_of(128) && moe_inter_local.is_multiple_of(32) {
-        let w13_bytes = num_experts
-            .saturating_mul(2 * moe_inter_local)
-            .saturating_mul(hidden_size);
-        let w2_bytes = num_experts
-            .saturating_mul(hidden_size)
-            .saturating_mul(moe_inter_local);
-        need = need.max(w13_bytes.max(w2_bytes));
-    }
-    need
-}
-
-/// Inspects resolved target layers to determine the minimum in-place MoE prepack workspace bytes.
-pub(super) fn detect_moe_prepack_workspace_bytes(
-    layers: &[Qwen4Layer],
-    num_experts: usize,
-    hidden_size: usize,
-    moe_inter_local: usize,
-) -> usize {
-    let has_nvfp4 = layers.iter().any(|l| {
-        matches!(
-            &l.mlp,
-            MoeOrDenseMlp::Moe(m)
-                if matches!(
-                    m.format,
-                    MoeExpertFormat::Nvfp4 {
-                        layout: OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW,
-                        ..
-                    }
-                )
-        )
-    });
-    let has_fp8 = layers.iter().any(|l| {
-        matches!(
-            &l.mlp,
-            MoeOrDenseMlp::Moe(m)
-                if matches!(
-                    m.format,
-                    MoeExpertFormat::Fp8Block {
-                        layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32,
-                        block_n: 128,
-                        block_k: 128,
-                        w13_scales,
-                        w2_scales,
-                        ..
-                    } if !w13_scales.is_null() && !w2_scales.is_null()
-                )
-        )
-    });
-    required_moe_prepack_workspace_bytes(
-        num_experts,
-        hidden_size,
-        moe_inter_local,
-        has_nvfp4,
-        has_fp8,
-    )
-}
 
 /// Maps the main QSA KV codec to the codec used by DFlash2's 5-layer context KV cache.
 /// When main QSA KV uses 4-bit `Tq4Nc`, DFlash2 keeps `Int8PerTokenHead` (~180 MB) so draft
@@ -190,6 +100,8 @@ pub(super) struct Qwen4KvBudgetArgs {
     pub min_prepack_workspace_bytes: usize,
     pub prefill_lane_reserve_bytes: usize,
     pub prefix_ratio: f32,
+    /// VRAM of the prefill-overlap partner (0 = off); taken from the KV pool after the snapshot slots.
+    pub split_reserve_bytes: usize,
     pub min_kv_tokens_for_ctx: usize,
 }
 
@@ -394,7 +306,8 @@ pub(super) fn compute_qwen4_kv_budget(a: &Qwen4KvBudgetArgs) -> Qwen4KvBudgetRes
         a.prefix_ratio,
     );
     let gdn_phys_vram_bytes = base_gdn_phys_bytes.saturating_add(prefix_gdn_budget_bytes);
-    let avail_kv_bytes = free_vram_after_base.saturating_sub(prefix_gdn_budget_bytes);
+    let avail_kv_bytes =
+        free_vram_after_base.saturating_sub(prefix_gdn_budget_bytes + a.split_reserve_bytes);
     let max_indexable_blocks = (i32::MAX as usize) / a.block_size.max(1) - 1;
     let total_kv_blocks = (avail_kv_bytes / total_per_block).min(max_indexable_blocks);
     Qwen4KvBudgetResult {
@@ -471,6 +384,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
     df_meta_early: Option<&[i32]>,
     mtp_kv_layers: usize,
     min_prepack_workspace_bytes: usize,
+    split_reserve_bytes: usize,
     stream: OnecatStream,
 ) -> Result<KvAndGdnCaches> {
     if !matches!(
@@ -551,6 +465,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
         min_prepack_workspace_bytes,
         prefill_lane_reserve_bytes,
         prefix_ratio: plan.scheduler.prefix_state_vram_ratio,
+        split_reserve_bytes,
         min_kv_tokens_for_ctx: plan.max_context,
     };
     let extra =
@@ -663,6 +578,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
             workspace_mb = workspace_bytes / (1024 * 1024),
             scratch_reserve_mb = budget.runtime_and_scratch_bytes / (1024 * 1024),
             prefill_lane_reserve_mb = prefill_lane_reserve_bytes / (1024 * 1024),
+            prefill_overlap_reserve_mb = split_reserve_bytes / (1024 * 1024),
             spec_steps,
             mtp_kv_layers,
             "budgeted Qwen4 KV cache blocks (exact VRAM audit + DCP + unified tiered Host KV)"

@@ -318,3 +318,25 @@ fn flash_next_48l_32gb_v100_prefills_on_the_main_stream() {
     assert!(reason.contains("main-stream chunked prefill"));
     assert_eq!(plan.estimated_vram_reserve_bytes, 0);
 }
+
+#[test]
+fn a_layers_only_qwen4_lane_reserves_no_ple_dflash2_or_mtp_rows() {
+    let qwen4_cfg = ModelConfig::from_json_value(&serde_json::json!({
+        "architectures": ["Qwen4MoeForCausalLM"],
+        "model_type": "qwen4_moe",
+        "vocab_size": 248320,
+        "hidden_size": 2048,
+        "intermediate_size": 512,
+        "num_hidden_layers": 40,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 4,
+        "head_dim": 256,
+        "num_experts": 256,
+        "num_experts_per_tok": 8
+    }))
+    .expect("qwen4 config");
+    // Half B of a 4096-row chunk on TP2: 2112 rows; 5H PLE + 6H DFlash2/MTP fp16 per row fall away.
+    let full = estimate_qwen4_lane_reserve_bytes(2, &qwen4_cfg, 2112, false);
+    let layers_only = estimate_qwen4_lane_reserve_bytes(2, &qwen4_cfg, 2112, true);
+    assert_eq!(full - layers_only, 2112 * 11 * 2 * 2048);
+}

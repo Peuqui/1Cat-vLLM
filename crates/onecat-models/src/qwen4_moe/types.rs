@@ -151,6 +151,19 @@ impl PleScratch {
             row_offs: vec![0usize; 512 * 16],
         })
     }
+
+    /// `d_emb` and `d_gated_val` from chunk row `first_row` on (row widths as in `alloc`).
+    pub(super) fn rows_from(
+        &self,
+        first_row: usize,
+        hidden_size: i32,
+        hyper_dim: i32,
+    ) -> (DevicePtr, DeviceMutPtr) {
+        (
+            DevicePtr::from_buf_offset(&self.d_emb, first_row * (hidden_size as usize) * 2),
+            DeviceMutPtr::from_buf_offset(&self.d_gated_val, first_row * (hyper_dim as usize) * 2),
+        )
+    }
 }
 
 pub(super) struct QsaIndexerWeights {

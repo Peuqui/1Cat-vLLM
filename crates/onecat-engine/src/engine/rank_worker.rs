@@ -8,7 +8,7 @@ use std::sync::{Arc, Barrier, mpsc as std_mpsc};
 use anyhow::Result;
 use onecat_kv::HiCacheEvictOp;
 use onecat_models::blocks::step_io;
-use onecat_models::{ForwardOutcome, StepCancelContext, StepInput};
+use onecat_models::{ForwardOutcome, PrefillPartnerHome, StepCancelContext, StepInput};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::{Comm, DeviceMutPtr, OnecatStream, Session, SmPartition, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
@@ -41,6 +41,7 @@ pub(super) fn rank_worker_main(
     world_size: usize,
     sess: Session,
     comm: Option<Comm>,
+    partner_home: Option<PrefillPartnerHome>,
     config: EngineConfig,
     model_cfg: ModelConfig,
     plan: SM70ExecutionPlan,
@@ -72,7 +73,8 @@ pub(super) fn rank_worker_main(
         shared_host_kv,
     };
 
-    let (mut active, report) = match rank_worker_init(&ctx) {
+    // `partner_home` outlives `active`: a runner leases the partner and returns it when dropped.
+    let (mut active, report) = match rank_worker_init(&ctx, partner_home.as_ref()) {
         Ok((state, rep)) => (Some(state), rep),
         Err(e) => {
             let _ = init_tx.send(Err(e));
@@ -254,7 +256,7 @@ pub(super) fn rank_worker_main(
                     ctx.mtp_graph_abort.store(false, Ordering::Release);
                 }
                 ctx.graph_barrier.wait();
-                let res = rank_worker_init(&ctx).map(|(state, rep)| {
+                let res = rank_worker_init(&ctx, partner_home.as_ref()).map(|(state, rep)| {
                     if main_restricted.is_some() {
                         main_restricted =
                             super::rank_worker_init::validate_or_reject_restricted_partition(

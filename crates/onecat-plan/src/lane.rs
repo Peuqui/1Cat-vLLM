@@ -290,7 +290,7 @@ impl PrefillLanePlan {
         } else if plan.enabled && model_cfg.family == ModelFamily::Qwen4Moe {
             let tp = config.tp_size.max(1);
             plan.estimated_vram_reserve_bytes =
-                estimate_qwen4_lane_reserve_bytes(config, model_cfg, plan.chunk_full);
+                estimate_qwen4_lane_reserve_bytes(tp, model_cfg, plan.chunk_full, false);
             let min_required = (plan.estimated_vram_reserve_bytes as u64)
                 .saturating_add(MIN_KV_HEADROOM_BYTES as u64);
             if post_weights_free_vram_bytes < min_required {
@@ -404,13 +404,15 @@ impl PrefillLanePlan {
     }
 }
 
-/// Estimates per-rank VRAM reserved by `Qwen4PrefillLaneRunner` for `max_chunk_tokens`.
-fn estimate_qwen4_lane_reserve_bytes(
-    config: &EngineConfig,
+/// Estimates per-rank VRAM reserved by `Qwen4PrefillLaneRunner` for `max_chunk_tokens`;
+/// `layers_only` as in its constructor (no PLE, DFlash2 or MTP scratch).
+pub fn estimate_qwen4_lane_reserve_bytes(
+    tp_size: usize,
     model_cfg: &ModelConfig,
     max_chunk_tokens: usize,
+    layers_only: bool,
 ) -> usize {
-    let tp = config.tp_size.max(1);
+    let tp = tp_size.max(1);
     let max_t = max_chunk_tokens.max(1).next_multiple_of(4);
     let h = model_cfg.hidden_size;
     let top_k = model_cfg.num_experts_per_tok.max(1);
@@ -460,7 +462,8 @@ fn estimate_qwen4_lane_reserve_bytes(
     let qkv_cols = gdn_qkv_local.max(q_dim_local);
     let z_cols = gdn_v_local.max(q_dim_local);
     // 4H (hidden/normed/moe_out/shared_out) + 12H (3x 4H mHC) + 5H (PLE) + 6H (DFlash2/MTP).
-    let core_h_bytes = max_t.saturating_mul(54).saturating_mul(h);
+    let core_h = if layers_only { 4 + 12 } else { 4 + 12 + 5 + 6 };
+    let core_h_bytes = max_t.saturating_mul(core_h * 2).saturating_mul(h);
     let attn_mlp_cols = qkv_cols
         .saturating_add(z_cols.saturating_mul(2))
         .saturating_add(kv_dim_local.saturating_mul(2))

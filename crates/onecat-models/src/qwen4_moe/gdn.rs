@@ -535,8 +535,9 @@ impl Qwen4MoeRank {
             let last = |i: i32| input.token_ids[(rows - i) as usize] as i64;
             ple.set_ctx(slots[1], [last(2), last(1)]);
         }
-        self.split
-            .set(&sh.gdn_pool, slots, rows, input.num_tokens, stream)
+        let (rows, tokens) = self.split_save_rows(rows, input.num_tokens);
+        let sh = &self.shared;
+        self.split.set(&sh.gdn_pool, slots, rows, tokens, stream)
     }
 
     /// Restores ALL Qwen4 recurrent states (30-layer GDN conv/ssm, 10-layer QSA raw-K rings,

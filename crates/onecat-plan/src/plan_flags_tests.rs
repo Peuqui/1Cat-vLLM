@@ -6,12 +6,20 @@ use onecat_ops::DeviceInfo;
 use serde_json::json;
 
 use super::SM70ExecutionPlan;
-use crate::{EngineConfig, KvCodecKind, ModelConfig};
+use crate::{
+    DEFAULT_PREFILL_OVERLAP_MIN_TOKENS, EngineConfig, KvCodecKind, ModelConfig,
+    SchedulerPolicyConfig,
+};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
 fn full_mesh_v100s(n: usize) -> Vec<DeviceInfo> {
-    let all_bits = (1u32 << n) - 1;
+    v100s(n, true)
+}
+
+/// `n` V100s with an NVLink full mesh, or with no NVLink at all (a PCIe group).
+fn v100s(n: usize, nvlink_mesh: bool) -> Vec<DeviceInfo> {
+    let all_bits = if nvlink_mesh { (1u32 << n) - 1 } else { 0 };
     (0..n as i32)
         .map(|id| DeviceInfo {
             device_id: id,
@@ -528,4 +536,69 @@ fn a_host_backed_kv_pool_leaves_its_prefix_share_to_the_states() {
         small.prefix_state.l2_host_bytes_per_rank * 2
             <= small.host_kv.prefix_hicache_bytes_per_rank
     );
+}
+
+#[test]
+fn the_plan_carries_the_prefill_overlap_threshold_of_the_scheduler_config() {
+    let cfg = EngineConfig {
+        tp_size: 2,
+        ..EngineConfig::default()
+    };
+    let resolve = |scheduler: SchedulerPolicyConfig| {
+        SM70ExecutionPlan::resolve_with_scheduler_config(
+            &cfg,
+            &v100s(2, false),
+            &qwen4_moe_cfg(),
+            false,
+            scheduler,
+        )
+        .unwrap()
+    };
+    let default_plan = resolve(SchedulerPolicyConfig::default());
+    assert_eq!(
+        default_plan.prefill_overlap_min_tokens,
+        DEFAULT_PREFILL_OVERLAP_MIN_TOKENS
+    );
+    for threshold in [2048, 4096] {
+        let plan = resolve(SchedulerPolicyConfig {
+            prefill_overlap_min_tokens: threshold,
+            ..SchedulerPolicyConfig::default()
+        });
+        assert_eq!(plan.prefill_overlap_min_tokens, threshold);
+    }
+}
+
+#[test]
+fn a_prefill_overlap_switch_that_cannot_take_effect_fails_planning() {
+    let scheduler = SchedulerPolicyConfig {
+        prefill_overlap_min_tokens: 2048,
+        prefill_lane: true,
+        ..SchedulerPolicyConfig::default()
+    };
+    let plan_with = |tp_size: usize, enable_dcp: bool, nvlink_mesh: bool| {
+        let cfg = EngineConfig {
+            tp_size,
+            ..EngineConfig::default()
+        };
+        SM70ExecutionPlan::resolve_with_scheduler_config(
+            &cfg,
+            &v100s(tp_size, nvlink_mesh),
+            &qwen4_moe_cfg(),
+            enable_dcp,
+            scheduler,
+        )
+    };
+    let single_gpu = plan_with(1, false, false).unwrap_err().to_string();
+    assert!(single_gpu.contains("tensor parallelism"), "{single_gpu}");
+    // Qwen4 with 2 KV heads on TP4 runs decode context parallelism.
+    let dcp = plan_with(4, true, true).unwrap_err().to_string();
+    assert!(dcp.contains("decode context parallelism"), "{dcp}");
+    // TP4 without it is not verified either.
+    let tp4 = plan_with(4, false, false).unwrap_err().to_string();
+    assert!(tp4.contains("--tp 2 only"), "{tp4}");
+    // On an NVLink mesh the planner enables the Mini-PD prefill lane, which the overlap is not
+    // verified with; a PCIe pair has no lane and takes the switch.
+    let lane = plan_with(2, false, true).unwrap_err().to_string();
+    assert!(lane.contains("Mini-PD prefill lane"), "{lane}");
+    assert!(plan_with(2, false, false).is_ok());
 }

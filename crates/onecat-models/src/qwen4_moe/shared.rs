@@ -18,6 +18,7 @@ use crate::blocks::{
     UnifiedLmHead, VisionBridge, VocabParallelEmbed,
 };
 
+use super::Qwen4MoeRank;
 use super::mtp_weights::{Qwen4MtpShared, Qwen4MtpState};
 use super::types::{
     DFlash2State, HcWeights, PleScratch, PleShared, Qwen4DFlash2Shared, Qwen4Layer,
@@ -272,10 +273,37 @@ pub(super) struct Qwen4ExecView<'a> {
     pub(super) d_embed_local_ids: Option<&'a DeviceBuffer>,
     pub(super) hc_peer_pool: &'a OnceLock<Option<HcPeerPool>>,
     pub(super) ple_scratch: Option<&'a PleScratch>,
+    /// Chunk row where this pass's PLE rows start in `ple_scratch` (half B of a split: row a).
+    pub(super) ple_first_row: usize,
     pub(super) df_aux_taps: Option<&'a [DeviceBuffer]>,
     pub(super) allow_verify_gdn_3in1: bool,
     pub(super) sp_hc_graph_safe: bool,
     pub(super) split: Option<SplitSave>,
+}
+
+impl Qwen4MoeRank {
+    #[inline]
+    pub(super) fn exec_view(&self, sp_hc_graph_safe: bool) -> Qwen4ExecView<'_> {
+        Qwen4ExecView {
+            shared: &self.shared,
+            scratch: &self.scratch,
+            tiered_scratch: self.tiered_scratch.as_ref(),
+            dcp: self.dcp.as_ref(),
+            d_block_table: &self.step_io.d_block_table,
+            max_step_tokens: self.step_io.max_step_tokens,
+            has_active_mrope: self.step_io.has_active_mrope,
+            mrope_positions_ptr: self.step_io.mrope_positions_ptr(),
+            vision: Some(&self.vision),
+            d_embed_local_ids: None,
+            hc_peer_pool: &self.hc_peer_pool,
+            ple_scratch: self.ple_scratch.as_ref(),
+            ple_first_row: 0,
+            df_aux_taps: self.dflash2.as_ref().map(|d| d.d_aux_taps.as_slice()),
+            allow_verify_gdn_3in1: true,
+            sp_hc_graph_safe,
+            split: None,
+        }
+    }
 }
 
 /// Returns `true` when `run_skinny_*_single_pass` is eligible: strictly on Main Path decode /

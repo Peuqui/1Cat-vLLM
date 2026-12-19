@@ -12,6 +12,7 @@ use crate::accel::{
 };
 use crate::config::{EngineConfig, KvCodecKind};
 use crate::host_kv_budget::{HostKvPlan, resolve_host_kv_plan};
+use crate::kernel_selection::KernelSelection;
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::qwen4_rope::Qwen4Rope;
@@ -25,17 +26,6 @@ use crate::vram_budget::{format_tight_capacity_warning, resolve_budget_and_concu
 pub const DEFAULT_GRAPH_BUCKETS: [usize; 9] = [1, 2, 4, 8, 12, 16, 32, 64, 128];
 
 pub use crate::capacity::{ContextCapacityBounds, VramBudget};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct KernelSelection {
-    pub gemm: String,
-    pub attention: String,
-    pub moe: String,
-    pub ssm: String,
-    pub kv_codec: String,
-    pub comm: String,
-    pub sampler: String,
-}
 
 pub use crate::inkling2_layout::LoopBlendSelection;
 
@@ -64,6 +54,7 @@ pub struct SM70ExecutionPlan {
     pub enable_prefix_cache: bool,
     pub hicache_cpu_gb: f32,
     pub spec_dynamic: bool,
+    pub prefill_overlap_min_tokens: usize,
     pub mtp_steps: usize,
     pub graph_buckets: Vec<usize>,
     pub kernels: KernelSelection,
@@ -583,6 +574,13 @@ impl SM70ExecutionPlan {
         if let Some(short) = scheduler.short_prompt_chunking {
             short.validate(resolved_prefill_chunk)?;
         }
+        scheduler.validate_prefill_overlap(
+            config.tp_size,
+            config.pp_size,
+            dcp_size,
+            budget.prefill_lane.enabled,
+            resolved_prefill_chunk,
+        )?;
         let vram = budget.vram;
         let prefill_lane = budget.prefill_lane;
         if vram.num_kv_blocks < 16 {
@@ -755,6 +753,7 @@ impl SM70ExecutionPlan {
             enable_prefix_cache: config.enable_prefix_cache,
             hicache_cpu_gb,
             spec_dynamic,
+            prefill_overlap_min_tokens: scheduler.prefill_overlap_min_tokens,
             mtp_steps,
             graph_buckets,
             kernels,

@@ -11,6 +11,7 @@ mod lane_worker;
 mod lora;
 mod pd_api;
 mod pp_loop;
+mod prefill_partner;
 #[cfg(test)]
 mod prefix_state_reuse_tests;
 mod rank_worker;
@@ -32,9 +33,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use onecat_models::PoolingStrategy;
-use onecat_ops::{
-    Comm, Session, SmPartition, probe_all_devices, query_backend_info, verify_abi_version,
-};
+use onecat_ops::{Comm, SmPartition, probe_all_devices, query_backend_info, verify_abi_version};
 use onecat_plan::{
     BackendCapabilities, EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan,
     SchedulerPolicyConfig, SpecAccelPolicy,
@@ -53,6 +52,7 @@ use crate::tokenizer::OnecatTokenizer;
 
 use self::host_kv_slab::{SharedHostKvRegistry, effective_prefix_hicache_bytes};
 use self::pd_api::intersect_captured_spec_ks;
+use self::prefill_partner::{create_prefill_partners, create_sessions};
 use self::rank_worker::rank_worker_main;
 use self::single_node::coordinator_loop;
 use self::teardown_watchdog::{StartingRanks, shutdown_engine};
@@ -184,29 +184,7 @@ impl OnecatEngine {
         let devices = plan.devices.clone();
         let world_size = devices.len();
         onecat_weights::WeightArena::validate_pack(&config.pack_dir, world_size, 1, 0)?;
-        let mut sessions: Vec<Session> = if world_size > 1 {
-            let results: Vec<Result<Session>> = thread::scope(|s| {
-                let handles: Vec<_> = devices
-                    .iter()
-                    .copied()
-                    .map(|dev_id| s.spawn(move || Ok(Session::new(dev_id)?)))
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join().unwrap_or_else(|_| {
-                            Err(anyhow::anyhow!("Session::new thread panicked"))
-                        })
-                    })
-                    .collect()
-            });
-            results.into_iter().collect::<Result<Vec<_>>>()?
-        } else {
-            devices
-                .iter()
-                .map(|&dev_id| Ok(Session::new(dev_id)?))
-                .collect::<Result<Vec<_>>>()?
-        };
+        let mut sessions = create_sessions(&devices)?;
 
         let mut comms: Vec<Option<Comm>> = if world_size > 1 {
             Comm::create_local_p2p(&sessions)?
@@ -216,6 +194,12 @@ impl OnecatEngine {
         } else {
             vec![None]
         };
+        let mut partners = create_prefill_partners(
+            &devices,
+            &format!("{:?}", model_cfg.family),
+            onecat_models::uses_prefill_partner(&model_cfg),
+            plan.prefill_overlap_min_tokens,
+        )?;
         let boot_s = t_boot.elapsed().as_secs_f64();
 
         let graph_barrier = Arc::new(Barrier::new(world_size));
@@ -241,6 +225,7 @@ impl OnecatEngine {
         for rank in 0..world_size {
             let sess = sessions.remove(0);
             let comm = comms.remove(0);
+            let partner = partners.remove(0);
             let (cmd_tx, cmd_rx) = std_mpsc::channel::<WorkerCmd>();
             let (done_tx, done_rx) = std_mpsc::channel::<Result<WorkerResult>>();
             starting.txs.push(cmd_tx);
@@ -270,6 +255,7 @@ impl OnecatEngine {
                         world_size,
                         sess,
                         comm,
+                        partner,
                         cfg_clone,
                         model_cfg_clone,
                         plan_clone,

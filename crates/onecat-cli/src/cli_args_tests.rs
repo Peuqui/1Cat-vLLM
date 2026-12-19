@@ -412,6 +412,42 @@ fn sglang_scheduler_flags_parse_and_validate_across_plan_bench_serve() {
 }
 
 #[test]
+fn prefill_overlap_flag_parses_on_every_scheduler_command() {
+    let threshold_of = |args: &[&str]| {
+        let cli = Cli::try_parse_from(args).unwrap();
+        match cli.command {
+            Commands::Plan { scheduler, .. }
+            | Commands::Bench { scheduler, .. }
+            | Commands::Serve { scheduler, .. } => {
+                scheduler
+                    .into_policy_config()
+                    .unwrap()
+                    .prefill_overlap_min_tokens
+            }
+            _ => unreachable!(),
+        }
+    };
+    for sub in ["plan", "bench", "serve"] {
+        assert_eq!(
+            threshold_of(&["onecat", sub, "--model", "/m"]),
+            onecat_plan::DEFAULT_PREFILL_OVERLAP_MIN_TOKENS
+        );
+        for value in ["2048", "4096"] {
+            let expected: usize = value.parse().unwrap();
+            let args = [
+                "onecat",
+                sub,
+                "--model",
+                "/m",
+                "--prefill-overlap-min-tokens",
+                value,
+            ];
+            assert_eq!(threshold_of(&args), expected);
+        }
+    }
+}
+
+#[test]
 fn pd_disaggregation_serve_and_router_flags_parse_cleanly() {
     let prefill_cli =
         Cli::try_parse_from(["onecat", "serve", "--model", "/m", "--pd-role", "prefill"]).unwrap();

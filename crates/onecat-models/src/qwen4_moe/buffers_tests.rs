@@ -4,7 +4,8 @@
 
 use onecat_plan::KvCodecKind;
 
-use super::{Qwen4KvBudgetArgs, compute_qwen4_kv_budget, required_moe_prepack_workspace_bytes};
+use super::super::moe_prepack::required_moe_prepack_workspace_bytes;
+use super::{Qwen4KvBudgetArgs, compute_qwen4_kv_budget};
 
 #[test]
 fn exact_qwen4_budget_credits_dcp_and_decoupled_gdn_directly_into_kv_blocks() {
@@ -47,6 +48,7 @@ fn exact_qwen4_budget_credits_dcp_and_decoupled_gdn_directly_into_kv_blocks() {
         mtp_kv_layers: 1,
         min_prepack_workspace_bytes: 0,
         prefill_lane_reserve_bytes: 0,
+        split_reserve_bytes: 0,
         min_kv_tokens_for_ctx: 0,
     };
     let legacy = compute_qwen4_kv_budget(&base);
@@ -111,6 +113,7 @@ fn flash_next_nvfp4_prepack_workspace_and_dynamic_gdn_prefix_decoupled_from_pref
             mtp_kv_layers: 1,
             min_prepack_workspace_bytes: need_ws,
             prefill_lane_reserve_bytes: 0,
+            split_reserve_bytes: 0,
             min_kv_tokens_for_ctx: 0,
         };
         let res = compute_qwen4_kv_budget(&args);
@@ -172,6 +175,7 @@ fn flash_next_nvfp4_prepack_workspace_and_dynamic_gdn_prefix_decoupled_from_pref
         mtp_kv_layers: 1,
         min_prepack_workspace_bytes: 128 * mib,
         prefill_lane_reserve_bytes: 0,
+        split_reserve_bytes: 0,
         min_kv_tokens_for_ctx: 0,
     });
     let tight_free = tight.avail_kv_bytes + tight.prefix_gdn_budget_bytes;
@@ -221,6 +225,7 @@ fn qwen4_prefill_lane_vram_reserve_reduces_kv_blocks_without_underflow() {
         mtp_kv_layers: 0,
         min_prepack_workspace_bytes: 0,
         prefill_lane_reserve_bytes: 0,
+        split_reserve_bytes: 0,
         min_kv_tokens_for_ctx: 0,
     };
     let disabled = compute_qwen4_kv_budget(&disabled_args);
@@ -229,6 +234,7 @@ fn qwen4_prefill_lane_vram_reserve_reduces_kv_blocks_without_underflow() {
     let enabled_args = Qwen4KvBudgetArgs {
         phys_gdn_slots: 24,
         prefill_lane_reserve_bytes: reserve,
+        split_reserve_bytes: 0,
         ..disabled_args
     };
     let enabled = compute_qwen4_kv_budget(&enabled_args);
@@ -244,6 +250,7 @@ fn qwen4_prefill_lane_vram_reserve_reduces_kv_blocks_without_underflow() {
     // Oversized reserve saturates cleanly to 0 blocks (zero underflow panic).
     let starved = compute_qwen4_kv_budget(&Qwen4KvBudgetArgs {
         prefill_lane_reserve_bytes: 64 * gib,
+        split_reserve_bytes: 0,
         ..disabled_args
     });
     assert_eq!(starved.avail_kv_bytes, 0);
@@ -314,6 +321,7 @@ fn flash_next_df7_32gb_c4_int8_fits_4x128k_and_c1_fp16_fits_262k() {
         mtp_kv_layers: 0,
         min_prepack_workspace_bytes: 225 * mib,
         prefill_lane_reserve_bytes: 1270 * mib,
+        split_reserve_bytes: 0,
         min_kv_tokens_for_ctx: 139_264,
     };
     let c4_int8 = compute_qwen4_kv_budget(&base);
@@ -385,6 +393,7 @@ fn issue_1930_tp4_16gb_pcie_skips_hc_m8_and_budgets_kv_cleanly() {
         mtp_kv_layers: 1,
         min_prepack_workspace_bytes: 64 * mib,
         prefill_lane_reserve_bytes: 0,
+        split_reserve_bytes: 0,
         min_kv_tokens_for_ctx: 32_768,
     });
     assert!(
@@ -432,6 +441,7 @@ fn issue_1930_tp4_16gb_pcie_skips_hc_m8_and_budgets_kv_cleanly() {
         mtp_kv_layers: 1,
         min_prepack_workspace_bytes: 64 * mib,
         prefill_lane_reserve_bytes: 0,
+        split_reserve_bytes: 0,
         min_kv_tokens_for_ctx: 32_768,
     });
     assert!(
@@ -482,6 +492,7 @@ fn issue_1951_16gb_nvlink_reserves_post_kv_m8_and_runtime_safety_margin() {
         mtp_kv_layers: 1,
         min_prepack_workspace_bytes: 64 * mib,
         prefill_lane_reserve_bytes: 710 * mib,
+        split_reserve_bytes: 0,
         min_kv_tokens_for_ctx: 196_608,
     };
     let headroom = super::post_kv_physical_headroom_bytes(&args);
@@ -514,4 +525,69 @@ fn qwen4_extra_post_kv_headroom_accounts_for_1m_dflash2_rope_and_vision_ws() {
     assert_eq!(extra_text_only, 0);
     assert_eq!(extra_1m, (1_048_576 + 16) * 128 * 4 + 384 * mib);
     assert!(extra_1m > extra_256k + 380 * mib);
+}
+
+#[test]
+fn prefill_overlap_reserve_comes_out_of_kv_and_keeps_every_prefix_snapshot_slot() {
+    let gib = 1024 * 1024 * 1024usize;
+    let mib = 1024 * 1024usize;
+    // 2 x V100-32GB TP2 Qwen4 with hyper-connections; the context floor is close to binding, as on
+    // the measured entry (28 snapshot slots without the switch).
+    let free_args = Qwen4KvBudgetArgs {
+        usable_vram_bytes: (32 * gib * 9) / 10,
+        total_vram_bytes: 32 * gib,
+        nvlink_full_mesh: false,
+        arena_bytes: 19_000 * mib,
+        tp_size: 2,
+        dcp_size: 1,
+        vocab_size: 248_320,
+        hidden_size: 2048,
+        local_q_heads: 8,
+        local_kv_heads: 1,
+        head_dim: 256,
+        block_size: 16,
+        kv_codec: KvCodecKind::Fp16,
+        top_k: 8,
+        use_hc: true,
+        num_kv_layers: 10,
+        num_gdn_layers: 30,
+        has_qsa_indexer: true,
+        qsa_idx_block_bytes: 1024,
+        qsa_indexer_dim: 128,
+        gdn_k_heads_local: 8,
+        gdn_v_heads_local: 16,
+        gdn_k_head_dim: 128,
+        gdn_v_head_dim: 128,
+        gdn_conv_kernel: 4,
+        phys_gdn_slots: 68,
+        enable_prefix_cache: true,
+        prefix_ratio: onecat_plan::DEFAULT_PREFIX_STATE_VRAM_RATIO,
+        max_step_tokens: 4096,
+        max_batch: 64,
+        spec_steps: 4,
+        spec_rbuf_nmax: 64,
+        df_kv_per_block: 0,
+        has_dflash2: false,
+        mtp_kv_layers: 1,
+        min_prepack_workspace_bytes: 0,
+        prefill_lane_reserve_bytes: 0,
+        split_reserve_bytes: 0,
+        min_kv_tokens_for_ctx: 0,
+    };
+    let unfloored = compute_qwen4_kv_budget(&free_args);
+    let floor_tokens = (unfloored.avail_kv_bytes / unfloored.total_per_block) * 16 * 9 / 10;
+    let off_args = Qwen4KvBudgetArgs {
+        min_kv_tokens_for_ctx: floor_tokens,
+        ..free_args
+    };
+    let off = compute_qwen4_kv_budget(&off_args);
+    assert!(off.prefix_gdn_slots > 0);
+    let reserve = 700 * mib;
+    let on = compute_qwen4_kv_budget(&Qwen4KvBudgetArgs {
+        split_reserve_bytes: reserve,
+        ..off_args
+    });
+    assert_eq!(on.prefix_gdn_slots, off.prefix_gdn_slots);
+    assert_eq!(on.prefix_gdn_budget_bytes, off.prefix_gdn_budget_bytes);
+    assert_eq!(off.avail_kv_bytes - on.avail_kv_bytes, reserve);
 }

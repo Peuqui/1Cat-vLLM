@@ -6,9 +6,10 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use onecat_plan::{
-    DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind,
-    PdRole, QsaIndexMode, RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
-    ShortPromptChunking, TopologyConfig,
+    DEFAULT_PREFILL_OVERLAP_MIN_TOKENS, DEFAULT_PREFIX_STATE_VRAM_RATIO,
+    DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind, PdRole, QsaIndexMode,
+    RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig, ShortPromptChunking,
+    TopologyConfig,
 };
 
 /// SGLang-aligned scheduler & unified prefix-cache CLI knobs shared across `plan`, `bench`, and `serve`.
@@ -69,6 +70,14 @@ pub(crate) struct SchedulerCliArgs {
     /// Enforce pure Prefill/Decode phase separation (disable mixed chunked-prefill steps).
     #[arg(long)]
     pub(crate) phase_separated_only: bool,
+    /// Minimum prefill chunk length (tokens) that runs as two overlapped micro-batches (0 disables;
+    /// otherwise at least 128 and at most --prefill-chunk). Needs --tp 2 on a host-mapped group (no
+    /// peer access) and a model that runs it (Qwen4 with hyper-connections); rejected with --pp > 1,
+    /// decode context parallelism, DFlash2, the active-sparse tiered host KV, a sharded --qsa-index
+    /// and the Mini-PD prefill lane. Costs KV cache for a layers-only runner of half the chunk
+    /// (prefix snapshot slots stay), plus one more communicator per rank.
+    #[arg(long, default_value_t = DEFAULT_PREFILL_OVERLAP_MIN_TOKENS)]
+    pub(crate) prefill_overlap_min_tokens: usize,
 }
 
 impl SchedulerCliArgs {
@@ -114,6 +123,7 @@ impl SchedulerCliArgs {
                 l3_nvme_gb: self.l3_nvme_gb,
                 phase_separated_only: self.phase_separated_only,
             },
+            prefill_overlap_min_tokens: self.prefill_overlap_min_tokens,
         };
         cfg.validate()?;
         Ok(cfg)
