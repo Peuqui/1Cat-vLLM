@@ -19,10 +19,6 @@ using onecat::sm70::skinny_moe_detail::align256;
 
 using namespace nvcuda;
 
-__device__ __forceinline__ float silu_f32_moe(float x) {
-  return onecat::sm70::fast_silu_f32(x);
-}
-
 __device__ __forceinline__ uint4 pack_f32x8_to_u4_moe(float f0, float f1,
                                                       float f2, float f3,
                                                       float f4, float f5,

@@ -734,10 +734,10 @@ void run_p1_case(OnecatStream st, const char* label, const Inputs& in, const Gpu
       rel_begin += len;
       continue;
     }
-    for (int first = rel_begin; first < rel_begin + len; first += kChunk) {
-      const size_t e = entry_of(first, s);
+    for (int chunk_first = rel_begin; chunk_first < rel_begin + len; chunk_first += kChunk) {
+      const size_t e = entry_of(chunk_first, s);
       CHECK(e < entries && entry_owner[e] < 0, "%s: seq %zu chunk at token %d: g_cum entry %zu out of range or taken by seq %d",
-            label, s, first, e, e < entries ? entry_owner[e] : -2);
+            label, s, chunk_first, e, e < entries ? entry_owner[e] : -2);
       if (e < entries) entry_owner[e] = static_cast<int>(s);
     }
     for (int head = 0; head < kHeads; ++head) {
