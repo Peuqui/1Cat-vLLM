@@ -154,12 +154,22 @@ bool test_abi_and_error() {
   CHECK_OK(onecat_query_backend_info(&bi));
   CHECK_TRUE(bi.abi_version == ONECAT_ABI_VERSION,
              "backend info abi_version mismatch");
-  CHECK_TRUE(bi.min_sm == 70u && bi.max_sm == 70u,
-             "expected SM70 backend min_sm=70, max_sm=70");
-  CHECK_TRUE(std::strcmp(bi.arch_name, "sm70") == 0,
-             "expected arch_name == sm70");
-  CHECK_TRUE(std::strcmp(bi.backend_lib, "lib1cat_sm70.so") == 0,
-             "expected backend_lib == lib1cat_sm70.so");
+  // Each library reports the one architecture it is built for.
+#if defined(ONECAT_TARGET_SM75)
+  constexpr uint32_t kSm = 75u;
+  constexpr const char* kArch = "sm75";
+  constexpr const char* kLib = "lib1cat_sm75.so";
+#else
+  constexpr uint32_t kSm = 70u;
+  constexpr const char* kArch = "sm70";
+  constexpr const char* kLib = "lib1cat_sm70.so";
+#endif
+  CHECK_TRUE(bi.min_sm == kSm && bi.max_sm == kSm,
+             "expected min_sm == max_sm == the library's architecture");
+  CHECK_TRUE(std::strcmp(bi.arch_name, kArch) == 0,
+             "expected arch_name of the library's architecture");
+  CHECK_TRUE(std::strcmp(bi.backend_lib, kLib) == 0,
+             "expected backend_lib of the library's architecture");
   const uint32_t expected_caps =
       static_cast<uint32_t>(ONECAT_CAP_WMMA_FP16) |
       static_cast<uint32_t>(ONECAT_CAP_NVLINK_P2P_LL) |
