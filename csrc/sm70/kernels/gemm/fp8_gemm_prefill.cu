@@ -420,10 +420,15 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
   const int block_k = (desc->block_k > 0) ? desc->block_k : 128;
   const int num_kb = ceil_div(desc->k, block_k);
 
+  // MX32 is read in place by every path at every M: whole 32-K blocks and 16-byte aligned codes
+  // and input (the tensor-core and the vector GEMV loads).
   if (desc->layout == ONECAT_LAYOUT_FP8_MX32 &&
-      (desc->block_n != 1 || desc->block_k != 32 || (desc->k % 32) != 0)) {
+      (desc->block_n != 1 || desc->block_k != 32 || (desc->k % 32) != 0 ||
+       (reinterpret_cast<uintptr_t>(desc->weight_codes) & 15u) != 0u ||
+       (reinterpret_cast<uintptr_t>(desc->input) & 15u) != 0u)) {
     onecat::detail::set_last_error(
-        "onecat_gemm_fp8: MX32 requires block_n == 1, block_k == 32, k%32==0");
+        "onecat_gemm_fp8: MX32 requires block_n == 1, block_k == 32, k%32==0 and "
+        "16-byte aligned codes and input");
     return ONECAT_ERR_INVALID_ARG;
   }
 

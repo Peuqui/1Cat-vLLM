@@ -487,13 +487,17 @@ OnecatStatus launch_fp8_direct_kernel(const OnecatGemmFp8Desc* desc,
   // Row-major FP8 with block scales: tensor cores from M = 2 (select_fp8_decode_path), else the
   // GEMV (supports arbitrary 32x32, 128x128, etc.).
   if (desc->layout == ONECAT_LAYOUT_FP8_MX32 || desc->layout == ONECAT_LAYOUT_FP8_BLOCK32) {
-    KernelArch arch = KernelArch::kSm70;
-    const cudaError_t arch_err = current_kernel_arch(&arch);
-    if (arch_err != cudaSuccess) {
-      return onecat::detail::check_cuda(arch_err, "fp8 decode dispatch (cudaGetDevice)");
+    int device = 0;
+    const cudaError_t device_err = cudaGetDevice(&device);
+    if (device_err != cudaSuccess) {
+      return onecat::detail::check_cuda(device_err, "fp8 decode dispatch (cudaGetDevice)");
     }
+    const DeviceCaps& caps = device_caps(device);
+    const KernelArch arch = kernel_arch(caps);
     const Fp8DecodePath path = select_fp8_decode_path(arch, desc);
-    if (path != Fp8DecodePath::kGemv) return launch_fp8_tc(desc, path, stream);
+    if (path != Fp8DecodePath::kGemv) {
+      return launch_fp8_tc(desc, path, select_fp8_tc_shape(arch, desc, caps.sm_count), stream);
+    }
   }
   if (desc->layout == ONECAT_LAYOUT_FP8_MX32) {
     return launch_blockwise_gemv<uint8_t>(desc, block_n, block_k, num_kb,

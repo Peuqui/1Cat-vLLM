@@ -1,32 +1,41 @@
 // SPDX-License-Identifier: Apache-2.0
-// Volta (mma.m8n8k4) tensor-core decode GEMM for MXFP8 weights, and the architecture dispatch of
-// the MXFP8 decode path. See fp8_dense_tc.h for the shared design.
+// Volta (mma.m8n8k4) tensor-core decode GEMM for MXFP8 weights, and the
+// architecture dispatch of the MXFP8 decode path. See fp8_dense_tc.h for the
+// shared design.
 //
-// Fragment mapping. The warp is four quad-pairs (QP q = lane bits 2..3), each an independent
-// 8 x 8 x 4 MMA. A thread's index inside its QP is j = (lane & 3) + 4 * (lane bit 4): it supplies
-// row j of operand A (a weight row) and column j of operand B (a token). All QPs of the warp share
-// the same eight rows and eight tokens but take different K: QP q reads the 16 K of chunk q of a
-// 64-K window, so the four QPs of a row read 64 contiguous bytes (one 32-byte sector per block) and
-// the 32 lanes of one load touch 8 weight rows instead of 32. A 16-K chunk lies inside one 32-K
-// block (QP 0, 1 block 2s; QP 2, 3 block 2s + 1), so the E8M0 factor of a QP's accumulator is one
-// per weight row. The C fragment of a thread holds weight rows r and r + 2 and four tokens, hence
-// two scale bytes per block; the sums over the four QPs are formed once, after the K loop.
-// STRICT HYGIENE: Zero Torch / Python / getenv. lmem == 0.
+// Fragment mapping. The warp is four quad-pairs (QP q = lane bits 2..3), each
+// an independent 8 x 8 x 4 MMA. A thread's index inside its QP is j = (lane &
+// 3) + 4 * (lane bit 4): it supplies row j of operand A (a weight row) and
+// column j of operand B (a token). All QPs of the warp share the same eight
+// rows and eight tokens but take different K: QP q reads the 16 K of chunk q of
+// a 64-K window, so the four QPs of a row read 64 contiguous bytes (one 32-byte
+// sector per block) and the 32 lanes of one load touch 8 weight rows instead
+// of 32. A 16-K chunk lies inside one 32-K block (QP 0, 1 block 2s; QP 2, 3
+// block 2s + 1), so the E8M0 factor of a QP's accumulator is one per weight
+// row. The C fragment of a thread holds weight rows r and r + 2 and four
+// tokens, hence two scale bytes per block; the sums over the four QPs are
+// formed once, after the K loop. STRICT HYGIENE: Zero Torch / Python / getenv.
+// lmem == 0.
 
 #include "fp8_dense_tc_common.cuh"
 
+#include "../common/sm70_weight_loaders.cuh"
+
 namespace {
 
-using onecat::sm70::MmaAcc8;
 using onecat::sm70::fp8x4_linear_to_half2x2_unscaled;
+using onecat::sm70::MmaAcc8;
 using onecat::sm70::fp8_detail::kFp8TokenGroup;
 using onecat::sm70::fp8_detail::load_block_factors;
 using onecat::sm70::fp8_detail::ScaleGeometry;
+using onecat::sm70::wload::h2_bits;
 
-// A window is 64 K (four 16-K chunks, one per QP); windows per iteration of the K loop.
+// A window is 64 K (four 16-K chunks, one per QP); windows per iteration of the
+// K loop.
 constexpr int kWindowsPerStep = 2;
 
-// Eight half2 of one 16-K chunk of one weight row (pair p = K 2p, 2p + 1), divided by 256.
+// Eight half2 of one 16-K chunk of one weight row (pair p = K 2p, 2p + 1),
+// divided by 256.
 struct ChunkPairs {
   half2 p[8];
 };
@@ -40,21 +49,18 @@ __device__ __forceinline__ ChunkPairs expand_chunk(const uint4 q) {
   return c;
 }
 
-__device__ __forceinline__ uint32_t as_u32(half2 v) {
-  return *reinterpret_cast<const uint32_t*>(&v);
-}
-
 // acc += A(8 rows x 16 K) * B(16 K x 8 tokens): four m8n8k4 steps.
 __device__ __forceinline__ void mma_chunk(MmaAcc8& acc, const ChunkPairs& w,
                                           const uint4 x_first,
                                           const uint4 x_second) {
-  acc.mma(as_u32(w.p[0]), as_u32(w.p[1]), x_first.x, x_first.y);
-  acc.mma(as_u32(w.p[2]), as_u32(w.p[3]), x_first.z, x_first.w);
-  acc.mma(as_u32(w.p[4]), as_u32(w.p[5]), x_second.x, x_second.y);
-  acc.mma(as_u32(w.p[6]), as_u32(w.p[7]), x_second.z, x_second.w);
+  acc.mma(h2_bits(w.p[0]), h2_bits(w.p[1]), x_first.x, x_first.y);
+  acc.mma(h2_bits(w.p[2]), h2_bits(w.p[3]), x_first.z, x_first.w);
+  acc.mma(h2_bits(w.p[4]), h2_bits(w.p[5]), x_second.x, x_second.y);
+  acc.mma(h2_bits(w.p[6]), h2_bits(w.p[7]), x_second.z, x_second.w);
 }
 
-// total += block * (factor of row r for v0 v1 v4 v5, of row r + 2 for v2 v3 v6 v7).
+// total += block * (factor of row r for v0 v1 v4 v5, of row r + 2 for v2 v3 v6
+// v7).
 __device__ __forceinline__ void accumulate_scaled(MmaAcc8& total,
                                                   const MmaAcc8& block,
                                                   float f_row, float f_row2) {
@@ -85,15 +91,16 @@ __device__ __forceinline__ void reduce_quad_pairs(MmaAcc8& v) {
   v.v7 = sum_quad_pairs(v.v7);
 }
 
-// RowTiles: 8-row tiles of weights per CTA; TokenGroups: 8-token groups per CTA (M <= 8 * groups).
-// kFloat: FP32 block scales (else E8M0 bytes). kFull: no K tail in the 128-K step and, for E8M0,
-// 4-byte aligned scale rows (word loads).
+// RowTiles: 8-row tiles of weights per CTA; TokenGroups: 8-token groups per CTA
+// (M <= 8 * groups). kFloat: FP32 block scales (else E8M0 bytes). kFull: no K
+// tail in the 128-K step and, for E8M0, 4-byte aligned scale rows (word loads).
+// 16 / Warps CTAs per SM: 512 threads, so a thread has up to 128 registers.
 template <int Warps, int RowTiles, int TokenGroups, bool kFloat, bool kFull>
-__global__ __launch_bounds__(Warps * 32, 2) void fp8_tc_sm70_kernel(
+__global__ __launch_bounds__(Warps * 32, 16 / Warps) void fp8_tc_sm70_kernel(
     const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
     const half* __restrict__ input, const half* __restrict__ bias,
-    half* __restrict__ output, int m, int n, int k, int row_div, int row_stride_bytes,
-    int kb_shift) {
+    half* __restrict__ output, int m, int n, int k, int row_div,
+    int row_stride_bytes, int kb_shift) {
   constexpr int kRows = 8 * RowTiles;
   constexpr int kTokens = kFp8TokenGroup * TokenGroups;
   __shared__ float partials[Warps][kTokens][kRows + 1];
@@ -108,24 +115,35 @@ __global__ __launch_bounds__(Warps * 32, 2) void fp8_tc_sm70_kernel(
   const int row0 = static_cast<int>(blockIdx.x) * kRows;
   const int token0 = static_cast<int>(blockIdx.y) * kTokens;
 
-  // Own weight row j of every tile (operand A) and own token j of every group (operand B).
+  // Own weight row j of every tile (operand A) and own token j of every group
+  // (operand B).
   const uint4* w_ptr[RowTiles];
   const uint8_t* s_row[RowTiles];
   const uint8_t* s_row2[RowTiles];
-  // C fragment rows of this thread: r = 4 * (lane bit 4) + (lane & 1), and r + 2.
+  // C fragment rows of this thread: r = 4 * (lane bit 4) + (lane & 1), and r
+  // + 2.
   const int c_row = 4 * ((lane >> 4) & 1) + (lane & 1);
 #pragma unroll
   for (int tile = 0; tile < RowTiles; ++tile) {
     const int own = min(row0 + 8 * tile + j, n - 1);
-    w_ptr[tile] = reinterpret_cast<const uint4*>(codes + static_cast<size_t>(own) * k) + quad_pair;
-    s_row[tile] = scales + static_cast<size_t>(min(row0 + 8 * tile + c_row, n - 1) / row_div) * row_stride_bytes;
-    s_row2[tile] = scales + static_cast<size_t>(min(row0 + 8 * tile + c_row + 2, n - 1) / row_div) * row_stride_bytes;
+    w_ptr[tile] =
+        reinterpret_cast<const uint4*>(codes + static_cast<size_t>(own) * k) +
+        quad_pair;
+    s_row[tile] = scales + static_cast<size_t>(
+                               min(row0 + 8 * tile + c_row, n - 1) / row_div) *
+                               row_stride_bytes;
+    s_row2[tile] =
+        scales +
+        static_cast<size_t>(min(row0 + 8 * tile + c_row + 2, n - 1) / row_div) *
+            row_stride_bytes;
   }
   const uint4* x_ptr[TokenGroups];
 #pragma unroll
   for (int group = 0; group < TokenGroups; ++group) {
     const int token = min(token0 + 8 * group + j, m - 1);
-    x_ptr[group] = reinterpret_cast<const uint4*>(input + static_cast<size_t>(token) * k) + 2 * quad_pair;
+    x_ptr[group] =
+        reinterpret_cast<const uint4*>(input + static_cast<size_t>(token) * k) +
+        2 * quad_pair;
   }
 
   MmaAcc8 total[RowTiles][TokenGroups];
@@ -147,7 +165,8 @@ __global__ __launch_bounds__(Warps * 32, 2) void fp8_tc_sm70_kernel(
       valid[u] = kFull ? true : (window < windows && block < blocks_k);
       if (valid[u]) {
 #pragma unroll
-        for (int tile = 0; tile < RowTiles; ++tile) q[u][tile] = __ldcs(w_ptr[tile] + 4 * window);
+        for (int tile = 0; tile < RowTiles; ++tile)
+          q[u][tile] = __ldcs(w_ptr[tile] + 4 * window);
 #pragma unroll
         for (int group = 0; group < TokenGroups; ++group) {
           xa[u][group] = __ldg(x_ptr[group] + 8 * window);
@@ -155,7 +174,8 @@ __global__ __launch_bounds__(Warps * 32, 2) void fp8_tc_sm70_kernel(
         }
       } else {
 #pragma unroll
-        for (int tile = 0; tile < RowTiles; ++tile) q[u][tile] = make_uint4(0, 0, 0, 0);
+        for (int tile = 0; tile < RowTiles; ++tile)
+          q[u][tile] = make_uint4(0, 0, 0, 0);
 #pragma unroll
         for (int group = 0; group < TokenGroups; ++group) {
           xa[u][group] = make_uint4(0, 0, 0, 0);
@@ -169,8 +189,10 @@ __global__ __launch_bounds__(Warps * 32, 2) void fp8_tc_sm70_kernel(
 #pragma unroll
     for (int tile = 0; tile < RowTiles; ++tile) {
       const int kb = 2 * window0;
-      load_block_factors<kFloat, kFull>(s_row[tile], kb, blocks_k, kb_shift, quad_pair >> 1, 2, f_row[tile]);
-      load_block_factors<kFloat, kFull>(s_row2[tile], kb, blocks_k, kb_shift, quad_pair >> 1, 2, f_row2[tile]);
+      load_block_factors<kFloat, kFull>(s_row[tile], kb, blocks_k, kb_shift,
+                                        quad_pair >> 1, 2, f_row[tile]);
+      load_block_factors<kFloat, kFull>(s_row2[tile], kb, blocks_k, kb_shift,
+                                        quad_pair >> 1, 2, f_row2[tile]);
     }
 #pragma unroll
     for (int u = 0; u < kWindowsPerStep; ++u) {
@@ -182,14 +204,17 @@ __global__ __launch_bounds__(Warps * 32, 2) void fp8_tc_sm70_kernel(
           MmaAcc8 block;
           block.zero();
           mma_chunk(block, w, xa[u][group], xb[u][group]);
-          if (valid[u]) accumulate_scaled(total[tile][group], block, f_row[tile][u], f_row2[tile][u]);
+          if (valid[u])
+            accumulate_scaled(total[tile][group], block, f_row[tile][u],
+                              f_row2[tile][u]);
         }
       }
     }
   }
 
-  // Sum the four QPs, then the warps. After the shuffles every lane of a row-column position of
-  // QP 0 (lane bits 2..3 == 0) holds the sum; those eight lanes write the 8 x 8 tile.
+  // Sum the four QPs, then the warps. After the shuffles every lane of a
+  // row-column position of QP 0 (lane bits 2..3 == 0) holds the sum; those
+  // eight lanes write the 8 x 8 tile.
 #pragma unroll
   for (int tile = 0; tile < RowTiles; ++tile) {
 #pragma unroll
@@ -227,43 +252,48 @@ __global__ __launch_bounds__(Warps * 32, 2) void fp8_tc_sm70_kernel(
 }
 
 template <int Warps, int RowTiles, int TokenGroups, bool kFloat, bool kFull>
-OnecatStatus launch_variant(const OnecatGemmFp8Desc* desc, const ScaleGeometry& scales,
-                            cudaStream_t stream) {
+OnecatStatus launch_variant(const OnecatGemmFp8Desc* desc,
+                            const ScaleGeometry& scales, cudaStream_t stream) {
   constexpr int kRows = 8 * RowTiles;
-  const dim3 grid(onecat::sm70::ceil_div(desc->n, kRows),
-                  onecat::sm70::ceil_div(desc->m, kFp8TokenGroup * TokenGroups));
-  fp8_tc_sm70_kernel<Warps, RowTiles, TokenGroups, kFloat, kFull><<<grid, Warps * 32, 0, stream>>>(
-      static_cast<const uint8_t*>(desc->weight_codes),
-      static_cast<const uint8_t*>(desc->weight_scales),
-      static_cast<const half*>(desc->input), static_cast<const half*>(desc->bias),
-      static_cast<half*>(desc->output), desc->m, desc->n, desc->k, scales.row_div,
-      scales.row_stride_bytes, scales.kb_shift);
+  const dim3 grid(
+      onecat::sm70::ceil_div(desc->n, kRows),
+      onecat::sm70::ceil_div(desc->m, kFp8TokenGroup * TokenGroups));
+  fp8_tc_sm70_kernel<Warps, RowTiles, TokenGroups, kFloat, kFull>
+      <<<grid, Warps * 32, 0, stream>>>(
+          static_cast<const uint8_t*>(desc->weight_codes),
+          static_cast<const uint8_t*>(desc->weight_scales),
+          static_cast<const half*>(desc->input),
+          static_cast<const half*>(desc->bias),
+          static_cast<half*>(desc->output), desc->m, desc->n, desc->k,
+          scales.row_div, scales.row_stride_bytes, scales.kb_shift);
   return onecat::sm70::check_kernel_launch("fp8_tc_sm70_kernel");
 }
 
-// Row tiles per CTA (8 weight rows per tile). Measured on V100 (bench_fp8_dense_decode): the 8-row
-// CTA wins where there are 1000 to 4000 of them (n 16384 .. 65535: kda_qkv, dsa_q_b, mlp_gate_up);
-// below that the 16-row CTA amortises its K-split epilogue better, above it the 8-row epilogue
-// overhead outweighs the finer granularity (lm_head).
-constexpr int kNarrowCtaMinRows = 16384;
-constexpr int kNarrowCtaMaxRows = 65536;
-
-template <int TokenGroups, int RowTiles>
-OnecatStatus launch_by_scale_layout(const OnecatGemmFp8Desc* desc, cudaStream_t stream) {
-  const onecat::sm70::fp8_detail::ScaleGeometry scales = onecat::sm70::fp8_detail::scale_geometry(desc);
+template <int Warps, int RowTiles, int TokenGroups>
+OnecatStatus launch_by_scale_layout(const OnecatGemmFp8Desc* desc,
+                                    cudaStream_t stream) {
+  const onecat::sm70::fp8_detail::ScaleGeometry scales =
+      onecat::sm70::fp8_detail::scale_geometry(desc);
   const bool full = onecat::sm70::fp8_detail::fp8_tc_full_steps(desc);
   if (scales.is_float) {
-    return full ? launch_variant<8, RowTiles, TokenGroups, true, true>(desc, scales, stream)
-                : launch_variant<8, RowTiles, TokenGroups, true, false>(desc, scales, stream);
+    return full ? launch_variant<Warps, RowTiles, TokenGroups, true, true>(
+                      desc, scales, stream)
+                : launch_variant<Warps, RowTiles, TokenGroups, true, false>(
+                      desc, scales, stream);
   }
-  return full ? launch_variant<8, RowTiles, TokenGroups, false, true>(desc, scales, stream)
-              : launch_variant<8, RowTiles, TokenGroups, false, false>(desc, scales, stream);
+  return full ? launch_variant<Warps, RowTiles, TokenGroups, false, true>(
+                    desc, scales, stream)
+              : launch_variant<Warps, RowTiles, TokenGroups, false, false>(
+                    desc, scales, stream);
 }
 
-template <int TokenGroups>
-OnecatStatus launch_by_width(const OnecatGemmFp8Desc* desc, cudaStream_t stream) {
-  if (desc->n >= kNarrowCtaMinRows && desc->n < kNarrowCtaMaxRows) return launch_by_scale_layout<TokenGroups, 1>(desc, stream);
-  return launch_by_scale_layout<TokenGroups, 2>(desc, stream);
+template <int Warps, int RowTiles>
+OnecatStatus launch_by_token_groups(const OnecatGemmFp8Desc* desc,
+                                    cudaStream_t stream) {
+  if (onecat::sm70::fp8_detail::fp8_token_groups_per_cta(desc->m) == 1) {
+    return launch_by_scale_layout<Warps, RowTiles, 1>(desc, stream);
+  }
+  return launch_by_scale_layout<Warps, RowTiles, 2>(desc, stream);
 }
 
 }  // namespace
@@ -272,40 +302,65 @@ namespace onecat::sm70::fp8_detail {
 
 namespace {
 
-bool args_readable(const OnecatGemmFp8Desc* desc) {
-  return desc->k % 32 == 0 && (reinterpret_cast<uintptr_t>(desc->weight_codes) & 15u) == 0u &&
+// What the kernels read of a block-scaled call (the descriptor check of
+// onecat_gemm_fp8 already guarantees this for MX32): whole 32-K blocks and
+// 16-byte aligned codes and input.
+bool block_scaled_readable(const OnecatGemmFp8Desc* desc) {
+  return fp32_block_scales_ok(desc) && desc->k % 32 == 0 &&
+         (reinterpret_cast<uintptr_t>(desc->weight_codes) & 15u) == 0u &&
          (reinterpret_cast<uintptr_t>(desc->input) & 15u) == 0u;
 }
 
 }  // namespace
 
-Fp8DecodePath select_fp8_decode_path(KernelArch arch, const OnecatGemmFp8Desc* desc) {
+Fp8DecodePath select_fp8_decode_path(KernelArch arch,
+                                     const OnecatGemmFp8Desc* desc) {
   if (desc->m == 1) return Fp8DecodePath::kGemv;
   if (desc->layout == ONECAT_LAYOUT_FP8_BLOCK32 &&
-      !(fp32_block_scales_ok(desc) && args_readable(desc))) {
+      !block_scaled_readable(desc)) {
     return Fp8DecodePath::kGemv;
   }
   return arch == KernelArch::kSm75 ? Fp8DecodePath::kTensorCoreSm75
                                    : Fp8DecodePath::kTensorCoreSm70;
 }
 
-OnecatStatus check_fp8_decode_args(const OnecatGemmFp8Desc* desc) {
-  if (!args_readable(desc)) {
-    onecat::detail::set_last_error(
-        "onecat_gemm_fp8: tensor-core decode needs k %% 32 == 0 and 16-byte aligned codes and "
-        "input");
-    return ONECAT_ERR_INVALID_ARG;
+OnecatStatus launch_fp8_tc(const OnecatGemmFp8Desc* desc, Fp8DecodePath path,
+                           const Fp8TcShape& shape, cudaStream_t stream) {
+  if (path == Fp8DecodePath::kTensorCoreSm75) {
+    return onecat::sm75::launch_fp8_tc(desc, shape, stream);
   }
-  return ONECAT_OK;
+  if (shape.warps == 8 && shape.row_tiles == 1)
+    return launch_by_token_groups<8, 1>(desc, stream);
+  if (shape.warps == 8 && shape.row_tiles == 2)
+    return launch_by_token_groups<8, 2>(desc, stream);
+  if (shape.warps == 4 && shape.row_tiles == 1)
+    return launch_by_token_groups<4, 1>(desc, stream);
+  if (shape.warps == 4 && shape.row_tiles == 2)
+    return launch_by_token_groups<4, 2>(desc, stream);
+  onecat::detail::set_last_error(
+      "fp8 tensor-core decode: unsupported CTA shape");
+  return ONECAT_ERR_INVALID_ARG;
 }
 
-OnecatStatus launch_fp8_tc(const OnecatGemmFp8Desc* desc, Fp8DecodePath path,
-                            cudaStream_t stream) {
-  const OnecatStatus checked = check_fp8_decode_args(desc);
-  if (checked != ONECAT_OK) return checked;
-  if (path == Fp8DecodePath::kTensorCoreSm75) return onecat::sm75::launch_fp8_tc(desc, stream);
-  if (fp8_token_groups_per_cta(desc->m) == 1) return launch_by_width<1>(desc, stream);
-  return launch_by_width<2>(desc, stream);
+// The CTA shape of a call, from bench_fp8_dense_decode in sweep mode (V100 and
+// RTX 8000, n 512 .. 154880, k 1536 .. 16384, M = 2 .. 16, sweep4 logs). What
+// decides it is how many CTAs the call makes against the SM count:
+//  * row tiles (Volta only; a second Turing tile does not fit in 128
+//    registers): two tiles per CTA amortise the activation loads of two token
+//    groups (M > 8) as long as the halved grid still gives every SM a CTA.
+//  * warps: 4 warps when the grid holds at least two CTAs per SM; a smaller
+//    grid leaves SMs idle unless 8 warps share the K range of each CTA.
+Fp8TcShape select_fp8_tc_shape(KernelArch arch, const OnecatGemmFp8Desc* desc,
+                               int sm_count) {
+  const int rows_per_tile = arch == KernelArch::kSm75 ? 16 : 8;
+  const bool two_tiles_fit = arch == KernelArch::kSm70;
+  int row_tiles = 1;
+  if (two_tiles_fit && fp8_token_groups_per_cta(desc->m) == 2 &&
+      ceil_div(desc->n, 2 * rows_per_tile) >= sm_count) {
+    row_tiles = 2;
+  }
+  const int ctas = ceil_div(desc->n, rows_per_tile * row_tiles);
+  return {ctas >= 2 * sm_count ? 4 : 8, row_tiles};
 }
 
 }  // namespace onecat::sm70::fp8_detail
