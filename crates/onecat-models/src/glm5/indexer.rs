@@ -32,6 +32,7 @@ use onecat_plan::{
 use onecat_weights::WeightArena;
 
 use super::Glm5Exec;
+use super::kv_copy::{BlockBytes, DevicePairs, copy_block_bytes};
 use crate::blocks::scratch_arena::ScratchArena;
 
 /// The checkpoint's `k_norm` is a plain `nn.LayerNorm` with PyTorch's default epsilon; the
@@ -120,6 +121,9 @@ pub struct Glm5IndexerCache {
     pub(super) ring_gate: DeviceBuffer,
     pub block_size: i32,
     pub ring_size: i32,
+    /// Bytes of one block in `pools` and in `pool_scales`.
+    pub(super) pool_block_bytes: usize,
+    pub(super) pool_scale_block_bytes: usize,
 }
 
 impl Glm5IndexerCache {
@@ -151,7 +155,30 @@ impl Glm5IndexerCache {
             ring_gate: sess.alloc_zeroed(ring_bytes, stream)?,
             block_size,
             ring_size,
+            pool_block_bytes: glm_kv_value_bytes(spec.pools_per_block(block_size), dim),
+            pool_scale_block_bytes: glm_kv_scale_bytes(spec.pools_per_block(block_size), dim),
         })
+    }
+
+    /// Copies the blocks of `pairs` in the pooled keys and their scales. The rings belong to the
+    /// sequence slot, not to a block.
+    pub(super) fn copy_blocks(&self, pairs: &DevicePairs, stream: OnecatStream) -> Result<()> {
+        copy_block_bytes(
+            &BlockBytes {
+                buffer: &self.pools,
+                bytes_per_block: self.pool_block_bytes,
+            },
+            pairs,
+            stream,
+        )?;
+        copy_block_bytes(
+            &BlockBytes {
+                buffer: &self.pool_scales,
+                bytes_per_block: self.pool_scale_block_bytes,
+            },
+            pairs,
+            stream,
+        )
     }
 }
 

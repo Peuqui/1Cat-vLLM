@@ -25,6 +25,7 @@ use onecat_plan::{
 use onecat_weights::WeightArena;
 
 use super::indexer::{Int8Rows, store_int8_rows};
+use super::kv_copy::{BlockBytes, DevicePairs, copy_block_bytes};
 use super::{
     Glm5Exec, Glm5IndexerBatch, Glm5IndexerCache, Glm5IndexerLayer, Glm5IndexerScratch,
     Glm5IndexerSpec, Glm5Workspace,
@@ -85,6 +86,9 @@ pub struct Glm5MlaCache {
     pub(super) indexer: Glm5IndexerCache,
     pub block_size: i32,
     pub num_blocks: i32,
+    /// Bytes of one block in `latent` and in `latent_scales`.
+    pub(super) latent_block_bytes: usize,
+    pub(super) latent_scale_block_bytes: usize,
 }
 
 impl Glm5MlaCache {
@@ -115,7 +119,31 @@ impl Glm5MlaCache {
             )?,
             block_size,
             num_blocks,
+            latent_block_bytes: glm_kv_value_bytes(block_size as usize, width),
+            latent_scale_block_bytes: glm_kv_scale_bytes(block_size as usize, width),
         })
+    }
+
+    /// Copies the blocks of `pairs` in every per-block buffer of the layer: the latent rows and
+    /// their scales, the pooled indexer keys and their scales.
+    pub(super) fn copy_blocks(&self, pairs: &DevicePairs, stream: OnecatStream) -> Result<()> {
+        copy_block_bytes(
+            &BlockBytes {
+                buffer: &self.latent,
+                bytes_per_block: self.latent_block_bytes,
+            },
+            pairs,
+            stream,
+        )?;
+        copy_block_bytes(
+            &BlockBytes {
+                buffer: &self.latent_scales,
+                bytes_per_block: self.latent_scale_block_bytes,
+            },
+            pairs,
+            stream,
+        )?;
+        self.indexer.copy_blocks(pairs, stream)
     }
 }
 

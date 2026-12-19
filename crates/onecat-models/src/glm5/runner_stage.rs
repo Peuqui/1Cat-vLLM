@@ -6,9 +6,11 @@
 
 use std::ops::Range;
 
-use onecat_ops::{DeviceMutPtr, DevicePtr};
+use anyhow::Result;
+use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatStream};
 
-use super::Glm5Runner;
+use super::kv_copy::BlockPairs;
+use super::{Glm5LayerState, Glm5MlaCache, Glm5Runner};
 use crate::blocks::AuxTaps;
 use crate::{HandoverLane, PipelineStage, StageSpeculator};
 
@@ -75,6 +77,40 @@ impl PipelineStage for Glm5Runner {
         self.scratch
             .aux_taps()
             .map_or_else(Vec::new, AuxTaps::egress_lanes)
+    }
+
+    /// Copies the staged KV blocks of a verify that crossed a block boundary before the scheduler
+    /// had allocated the next one: every MLA layer of the stage copies its latent rows, their
+    /// scales and its pooled indexer keys with their scales. The KDA state and the indexer ring
+    /// are per sequence slot and stay where they are.
+    fn copy_kv_blocks(
+        &mut self,
+        _comm: Option<&Comm>,
+        src_blocks: &[i32],
+        dst_blocks: &[i32],
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let caches: Vec<&Glm5MlaCache> = self
+            .state
+            .layers
+            .iter()
+            .filter_map(|layer| match layer {
+                Glm5LayerState::Mla(cache) => Some(cache),
+                Glm5LayerState::Kda(_) => None,
+            })
+            .collect();
+        let Some(first) = caches.first() else {
+            return Ok(());
+        };
+        let pairs = BlockPairs::checked(src_blocks, dst_blocks, first.num_blocks)?;
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        self.kv_copy.for_each_chunk(&pairs, stream, |chunk| {
+            caches
+                .iter()
+                .try_for_each(|cache| cache.copy_blocks(chunk, stream))
+        })
     }
 
     fn speculator(&mut self) -> Option<&mut dyn StageSpeculator> {
