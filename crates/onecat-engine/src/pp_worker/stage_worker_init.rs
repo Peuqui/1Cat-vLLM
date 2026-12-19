@@ -3,15 +3,15 @@
 // 1Cat-vLLM 2.0.0 — PP Stage Rank Initialization, Weight Loading & CUDA Graph Capture.
 
 use std::path::PathBuf;
-use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier};
 use std::time::Instant;
 
 use anyhow::Result;
 use onecat_models::{PipelineStage, PipelineStageConfig, StageBuilder};
 use onecat_ops::{Comm, GraphCache, Session, device_query, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, StageLayers};
-use onecat_weights::{LoadOptions, LoadTimings, WeightArena};
+use onecat_weights::{LoadOptions, LoadTimings, SharedHostTensors, WeightArena};
 use tracing::{info, warn};
 
 use super::RankCacheEvictor;
@@ -54,14 +54,16 @@ fn load_stage_runner<R: PipelineStage>(
     plan: &SM70ExecutionPlan,
     rank: usize,
     world_size: usize,
+    host_shared: &Arc<SharedHostTensors>,
     build: StageBuilder<R>,
 ) -> Result<(R, LoadTimings)> {
     let load_opts = LoadOptions {
         loader_threads: config.loader_threads,
-        ring_slots: 4,
-        chunk_bytes: 16 * 1024 * 1024,
         repack_qpn2: config.repack_qpn2_on_load,
         strict_plan: config.strict_plan,
+        host_resident: Vec::new(),
+        host_shared: Arc::clone(host_shared),
+        ..LoadOptions::default()
     };
     // The stages plan from total VRAM alone, so each one proves here, before its weights fill the
     // card, that its own card really has what the plan gave it.
@@ -124,6 +126,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     plan: &SM70ExecutionPlan,
     tp_barrier: &Barrier,
     graph_abort: &AtomicBool,
+    host_shared: &Arc<SharedHostTensors>,
     build_runner: StageBuilder<R>,
 ) -> Result<(
     R,
@@ -142,6 +145,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         plan,
         rank,
         world_size,
+        host_shared,
         build_runner,
     )?;
     // Boot milestones of a stage: a stage that stalls during init is located by its last line.
