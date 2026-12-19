@@ -41,8 +41,8 @@ fn runner_config_follows_the_pp5_plan_of_five_cards() -> Result<()> {
     Ok(())
 }
 
-/// The runner keeps no snapshots of the recurrent state and has no speculation: a plan that asks
-/// for either is refused rather than served wrongly.
+/// The runner keeps no snapshots of the recurrent state: a plan that asks for the prefix cache is
+/// refused rather than served wrongly.
 #[test]
 fn runner_config_refuses_what_the_runner_does_not_serve() -> Result<()> {
     let cards = [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)];
@@ -53,14 +53,32 @@ fn runner_config_refuses_what_the_runner_does_not_serve() -> Result<()> {
         strict_plan: false,
         ..pp_config(&cards)
     };
-    let mut plan = SM70ExecutionPlan::resolve(&config, &cards, &glm_config()?)?;
+    let plan = SM70ExecutionPlan::resolve(&config, &cards, &glm_config()?)?;
     assert!(plan.enable_prefix_cache);
     let error = Glm5RunnerConfig::from_plan(&plan).unwrap_err().to_string();
     assert!(error.contains("--no-prefix-cache"), "{error}");
-    plan.enable_prefix_cache = false;
+    Ok(())
+}
+
+/// A plan with draft tokens makes a speculative runner: the draft length is the plan's, and the
+/// largest step is the verify step of every sequence when that is more than the prefill chunk.
+#[test]
+fn runner_config_takes_the_draft_length_and_sizes_the_verify_step() -> Result<()> {
+    let cards = [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)];
+    let config = EngineConfig {
+        max_concurrency: 4,
+        gpu_memory_util: 0.97,
+        // One planner prices the V100 and the RTX stages, which no single backend library serves.
+        strict_plan: false,
+        enable_prefix_cache: false,
+        ..pp_config(&cards)
+    };
+    let mut plan = SM70ExecutionPlan::resolve(&config, &cards, &glm_config()?)?;
     plan.mtp_steps = 3;
-    let error = Glm5RunnerConfig::from_plan(&plan).unwrap_err().to_string();
-    assert!(error.contains("speculative"), "{error}");
+    plan.prefill_chunk = 8;
+    let runner = Glm5RunnerConfig::from_plan(&plan)?;
+    assert_eq!(runner.spec_tokens, 3);
+    assert_eq!(runner.max_step_tokens, runner.max_batch * (1 + 3));
     Ok(())
 }
 

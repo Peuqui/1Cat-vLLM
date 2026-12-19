@@ -13,7 +13,7 @@ use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatStream};
 
 use super::Glm5Runner;
 use crate::blocks::AuxTaps;
-use crate::{HandoverLane, PipelineStage};
+use crate::{HandoverLane, PipelineStage, StageSpeculator};
 
 impl PipelineStage for Glm5Runner {
     fn is_first_stage(&self) -> bool {
@@ -97,5 +97,15 @@ impl PipelineStage for Glm5Runner {
         self.scratch
             .aux_taps()
             .map_or_else(Vec::new, AuxTaps::egress_lanes)
+    }
+
+    fn speculator(&mut self) -> Option<&mut dyn StageSpeculator> {
+        self.spec
+            .is_some()
+            .then_some(self as &mut dyn StageSpeculator)
+    }
+
+    fn speculator_ref(&self) -> Option<&dyn StageSpeculator> {
+        self.spec.is_some().then_some(self as &dyn StageSpeculator)
     }
 }

@@ -24,12 +24,14 @@ use onecat_plan::{
 use onecat_weights::WeightArena;
 use tracing::info;
 
+use super::runner_draft::DraftSetup;
+use super::runner_spec::{Glm5Spec, glm_spec_profile};
 use super::{
     Glm5Batch, Glm5Head, Glm5HeadCapacity, Glm5LayerSpec, Glm5Stage, Glm5StageCapacity,
     Glm5StageScratch, Glm5StageState,
 };
-use crate::GraphCaptureDims;
 use crate::blocks::{AuxTapPlan, AuxTaps, HybridGdnPool, StepDeviceStaging, StepStagingConfig};
+use crate::{GraphCaptureDims, SpecProfile};
 
 /// Sizes and policies of a runner, from the execution plan.
 #[derive(Debug, Clone)]
@@ -44,6 +46,10 @@ pub struct Glm5RunnerConfig {
     /// Blocks of every MLA layer, the padding block included: the planner's `num_kv_blocks`, the
     /// bottleneck stage's count, so no stage allocates more than the plan budgeted for it.
     pub kv_blocks: usize,
+    /// Draft tokens per speculative round (the plan's `mtp_steps`); zero without speculation. A
+    /// verify step has `1 + spec_tokens` tokens per sequence, and the stage records them for the
+    /// KDA replay, adds them to the indexer ring and keeps their logit rows.
+    pub spec_tokens: usize,
     /// Layers after whose block a drafter tap is taken (its `target_layer_ids`); empty without a
     /// drafter. Each stage captures the taps of its own layers and hands every tap on.
     pub tap_layers: Vec<usize>,
@@ -52,9 +58,9 @@ pub struct Glm5RunnerConfig {
 }
 
 impl Glm5RunnerConfig {
-    /// The runner handles one device per stage, without speculation and without prefix cache (the
-    /// recurrent KDA state has no snapshots to restore a cached prefix from yet); a plan that asks
-    /// for more is refused rather than served wrongly.
+    /// The runner handles one device per stage and has no prefix cache (the recurrent KDA state
+    /// has no snapshots to restore a cached prefix from yet); a plan that asks for more is refused
+    /// rather than served wrongly. A plan with `mtp_steps` draft tokens makes a speculative runner.
     pub fn from_plan(plan: &SM70ExecutionPlan) -> Result<Self> {
         if plan.tp_size != 1 {
             bail!(
@@ -62,23 +68,22 @@ impl Glm5RunnerConfig {
                 plan.tp_size
             );
         }
-        if plan.mtp_steps != 0 {
-            bail!(
-                "the GLM runner has no speculative decoding yet, plan has {} draft tokens",
-                plan.mtp_steps
-            );
-        }
         if plan.enable_prefix_cache {
             bail!("the GLM runner has no prefix cache yet; pass --no-prefix-cache");
         }
         let max_batch = glm_max_batch(plan.max_concurrency);
         Ok(Self {
-            max_step_tokens: glm_step_tokens(plan.prefill_chunk, max_batch, 0),
+            max_step_tokens: glm_step_tokens(plan.prefill_chunk, max_batch, plan.mtp_steps),
             max_batch,
             max_context: plan.max_context,
             block_size: plan.block_size,
             kv_blocks: plan.vram.num_kv_blocks,
-            tap_layers: Vec::new(),
+            spec_tokens: plan.mtp_steps,
+            tap_layers: plan
+                .spec_drafter
+                .as_ref()
+                .map(|drafter| drafter.tap_layers.clone())
+                .unwrap_or_default(),
             lm_head_policy: plan.accel.lm_head.policy,
             top1_policy: plan.accel.lm_head_top1.policy,
         })
@@ -91,6 +96,11 @@ pub struct Glm5Runner {
     // The state views `kda_pool`, so it is declared (and dropped) first.
     pub(super) state: Glm5StageState,
     pub(super) kda_pool: HybridGdnPool,
+    /// Declared after `state`, which views the replay recordings, so it is dropped after it.
+    pub(super) spec: Option<Glm5Spec>,
+    /// What the speculation machine reads of a runner with speculation (`speculator()`); unread
+    /// without speculation.
+    pub(super) spec_profile: SpecProfile,
     pub(super) head: Option<Glm5Head>,
     pub(super) step_io: StepDeviceStaging,
     /// Owns the memory the stage's weight pointers point into.
@@ -159,7 +169,31 @@ impl Glm5Runner {
             stream,
         )?);
         let aux_tap_bytes = vram.take()?;
-        let state = Glm5StageState::new(sess, &stage, &capacity, &kda_pool, stream)?;
+        let mut state = Glm5StageState::new(sess, &stage, &capacity, &kda_pool, stream)?;
+        let spec_runtime = (config.spec_tokens > 0)
+            .then(|| {
+                Glm5Spec::new(
+                    sess,
+                    &stage,
+                    &spec,
+                    config.max_batch,
+                    DraftSetup {
+                        max_context: config.max_context,
+                        max_step_tokens: config.max_step_tokens,
+                        hidden_size: spec.hc.hidden_size,
+                        vocab_size: model_cfg.vocab_size as i32,
+                        rms_eps: model_cfg.rms_norm_eps,
+                        // The sequence slots and the dummy slot; snapshots never verify.
+                        ring_slots: kda_pool.phys_dummy_slot as usize + 1,
+                        draft_steps: config.spec_tokens,
+                    },
+                    stream,
+                )
+            })
+            .transpose()?;
+        if let Some(spec_runtime) = &spec_runtime {
+            state.attach_kda_replay(spec_runtime.replay())?;
+        }
         let state_bytes = vram.take()?;
         let total_layers = model_cfg.num_hidden_layers;
         let head = (layers.end == total_layers)
@@ -170,7 +204,7 @@ impl Glm5Runner {
                     model_cfg,
                     &spec.hc,
                     &Glm5HeadCapacity {
-                        max_logit_rows: config.max_batch,
+                        max_logit_rows: config.max_batch * (1 + config.spec_tokens),
                         lm_head_policy: config.lm_head_policy,
                         top1_policy: config.top1_policy,
                     },
@@ -190,7 +224,7 @@ impl Glm5Runner {
             &StepStagingConfig {
                 max_step_tokens: config.max_step_tokens,
                 max_batch: config.max_batch,
-                max_pad_tokens: config.max_batch,
+                max_pad_tokens: config.max_batch * (1 + config.spec_tokens),
                 max_blocks_per_seq_cap: blocks_for_context(config.max_context, config.block_size),
                 dummy_kv_block,
                 dummy_state_slot,
@@ -221,6 +255,11 @@ impl Glm5Runner {
             scratch,
             state,
             kda_pool,
+            spec: spec_runtime,
+            // `StageSpeculator::spec_profile` returns a reference, so every runner holds a
+            // profile. A runner without speculation hands out no speculator (`speculator()`), so
+            // nothing reads its profile; it is built for the shortest block there is, one draft.
+            spec_profile: glm_spec_profile(config.spec_tokens.max(1))?,
             head,
             step_io,
             _arena: arena,
