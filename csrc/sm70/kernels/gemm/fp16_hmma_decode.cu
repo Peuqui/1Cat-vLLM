@@ -2,6 +2,7 @@
 // 1Cat-vLLM 2.0.0 — L2 FP16 Skinny GEMV & Tiny-N HMMA884 Decode Kernels (SM70).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
+#include "fp16_dense_tc.h"
 #include "fp16_gemm_common.cuh"
 
 namespace {
@@ -800,6 +801,23 @@ OnecatStatus try_launch_fp16_decode(OnecatSession sess,
                                     const OnecatGemmFp16Desc* desc,
                                     cudaStream_t cu_stream, bool* handled) {
   *handled = false;
+  // Tensor cores from M = 2 (fp16_dense_tc.h): the weight stream is the cost, cuBLAS pays two
+  // kernels and a split-K reduction for it, the CUDA-core GEMV leaves most of the lanes idle at
+  // K = 128.
+  {
+    int device = 0;
+    const cudaError_t device_err = cudaGetDevice(&device);
+    if (device_err != cudaSuccess) {
+      return onecat::detail::check_cuda(device_err,
+                                        "fp16 decode dispatch (cudaGetDevice)");
+    }
+    const DeviceCaps& caps = device_caps(device);
+    const KernelArch arch = kernel_arch(caps);
+    if (fp16_tc_decode_served(arch, desc)) {
+      *handled = true;
+      return launch_fp16_tc_decode(arch, desc, caps.sm_count, cu_stream);
+    }
+  }
   // Fast warp-cooperative vectorized SM70 GEMV for skinny decode (M <= 4,
   // tiny-N, short-K, or very wide vocab N > 4096). For M in 5..8 with
   // 256 <= N <= 4096 && K >= 1024 (e.g. DeepSeek-V4.1 C2 compressor 512x5120

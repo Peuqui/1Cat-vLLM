@@ -285,6 +285,20 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_dflash2_silu_mul.cu")
   target_link_libraries(bench_dflash2_silu_mul PRIVATE 1cat_sm70 CUDA::cudart pthread)
 endif()
 
+# Benchmark and CTests: the fused small kernels of the GLM verify round against the kernel sequences they replace; bit comparison, negative control, timing.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_glm_fuse.cu")
+  add_executable(bench_glm_fuse tests/bench_glm_fuse.cu)
+  target_include_directories(bench_glm_fuse PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(bench_glm_fuse PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
+  set_target_properties(bench_glm_fuse PROPERTIES
+    CUDA_ARCHITECTURES "70;75" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_glm_fuse PRIVATE 1cat_sm70 CUDA::cudart pthread dl)
+  add_test(NAME bench_glm_fuse_check COMMAND bench_glm_fuse 0 check)
+  add_test(NAME bench_glm_fuse_negctl COMMAND bench_glm_fuse 0 negctl)
+endif()
+
 # ---- Build-Time Hygiene & SM70 Silicon Audit Target ----
 get_filename_component(ONECAT_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 find_program(ONECAT_BIN

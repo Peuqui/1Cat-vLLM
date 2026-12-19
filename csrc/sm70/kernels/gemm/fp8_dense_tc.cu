@@ -17,6 +17,7 @@
 // formed once, after the K loop. STRICT HYGIENE: Zero Torch / Python / getenv.
 // lmem == 0.
 
+#include "dense_tc_mma_sm70.cuh"
 #include "fp8_dense_tc_common.cuh"
 
 #include "../common/sm70_weight_loaders.cuh"
@@ -28,17 +29,14 @@ using onecat::sm70::MmaAcc8;
 using onecat::sm70::fp8_detail::kFp8TokenGroup;
 using onecat::sm70::fp8_detail::load_block_factors;
 using onecat::sm70::fp8_detail::ScaleGeometry;
+using onecat::sm70::dense_tc::ChunkPairs;
+using onecat::sm70::dense_tc::mma_chunk;
+using onecat::sm70::dense_tc::reduce_quad_pairs;
 using onecat::sm70::wload::h2_bits;
 
 // A window is 64 K (four 16-K chunks, one per QP); windows per iteration of the
 // K loop.
 constexpr int kWindowsPerStep = 2;
-
-// Eight half2 of one 16-K chunk of one weight row (pair p = K 2p, 2p + 1),
-// divided by 256.
-struct ChunkPairs {
-  half2 p[8];
-};
 
 __device__ __forceinline__ ChunkPairs expand_chunk(const uint4 q) {
   ChunkPairs c;
@@ -47,16 +45,6 @@ __device__ __forceinline__ ChunkPairs expand_chunk(const uint4 q) {
   fp8x4_linear_to_half2x2_unscaled(q.z, c.p[4], c.p[5]);
   fp8x4_linear_to_half2x2_unscaled(q.w, c.p[6], c.p[7]);
   return c;
-}
-
-// acc += A(8 rows x 16 K) * B(16 K x 8 tokens): four m8n8k4 steps.
-__device__ __forceinline__ void mma_chunk(MmaAcc8& acc, const ChunkPairs& w,
-                                          const uint4 x_first,
-                                          const uint4 x_second) {
-  acc.mma(h2_bits(w.p[0]), h2_bits(w.p[1]), x_first.x, x_first.y);
-  acc.mma(h2_bits(w.p[2]), h2_bits(w.p[3]), x_first.z, x_first.w);
-  acc.mma(h2_bits(w.p[4]), h2_bits(w.p[5]), x_second.x, x_second.y);
-  acc.mma(h2_bits(w.p[6]), h2_bits(w.p[7]), x_second.z, x_second.w);
 }
 
 // total += block * (factor of row r for v0 v1 v4 v5, of row r + 2 for v2 v3 v6
@@ -72,23 +60,6 @@ __device__ __forceinline__ void accumulate_scaled(MmaAcc8& total,
   total.v5 = fmaf(block.v5, f_row, total.v5);
   total.v6 = fmaf(block.v6, f_row2, total.v6);
   total.v7 = fmaf(block.v7, f_row2, total.v7);
-}
-
-// Sum over the four QPs (lane bits 2 and 3).
-__device__ __forceinline__ float sum_quad_pairs(float v) {
-  v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
-  return v + __shfl_xor_sync(0xFFFFFFFFu, v, 8);
-}
-
-__device__ __forceinline__ void reduce_quad_pairs(MmaAcc8& v) {
-  v.v0 = sum_quad_pairs(v.v0);
-  v.v1 = sum_quad_pairs(v.v1);
-  v.v2 = sum_quad_pairs(v.v2);
-  v.v3 = sum_quad_pairs(v.v3);
-  v.v4 = sum_quad_pairs(v.v4);
-  v.v5 = sum_quad_pairs(v.v5);
-  v.v6 = sum_quad_pairs(v.v6);
-  v.v7 = sum_quad_pairs(v.v7);
 }
 
 // RowTiles: 8-row tiles of weights per CTA; TokenGroups: 8-token groups per CTA
