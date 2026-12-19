@@ -245,8 +245,21 @@ __device__ __forceinline__ void update_warp_top2(float u, int32_t row,
 // - Balanced 320 CTAs (4 CTAs/SM x 80 SMs, zero tail wave, 96 KB Max-L1!)
 // - Warp-interleaved strided rows so adjacent BPE tokens spread across 320 CTAs
 // - 2-limb x_hi/x_lo eliminates activation quantization slack -> ~0% fallback!
+// Resident blocks per SM the register budget is sized for: 4 (64 registers)
+// everywhere, except the exact five-row instance on Turing, whose backend needs a
+// few more registers than that and spilled to an 8-byte stack frame.
+constexpr int coarse_scan_min_blocks(int max_m, bool exact_m) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+  return (max_m == 5 && exact_m) ? 3 : 4;
+#else
+  (void)max_m;
+  (void)exact_m;
+  return 4;
+#endif
+}
+
 template <int MaxM, bool ExactM = false>
-__global__ __launch_bounds__(256, 4) void bounded_lm_head_int8_coarse_kernel(
+__global__ __launch_bounds__(256, coarse_scan_min_blocks(MaxM, ExactM)) void bounded_lm_head_int8_coarse_kernel(
     const int8_t* __restrict__ x_hi, const int8_t* __restrict__ x_lo,
     const float2* __restrict__ x_s2, const float2* __restrict__ x_norms,
     const int8_t* __restrict__ w_i8, const half* __restrict__ s_g128,
