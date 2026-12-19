@@ -6,6 +6,8 @@
 
 namespace onecat::vision_detail {
 
+bool dense_flash_fits_target(int32_t dim, bool causal);
+
 OnecatStatus launch_dense_flash_sdpa(const __half* q, const __half* k,
                                      const __half* v, __half* out,
                                      int32_t batch, int32_t seq, int32_t heads,
@@ -643,7 +645,9 @@ static OnecatStatus dense_sdpa(bool pad, OnecatSession sess, const void* input,
                              (kw == nullptr || is_aligned16(kw)) &&
                              (rope == nullptr ||
                               (reinterpret_cast<uintptr_t>(rope) & 7u) == 0u);
-  if (!flash_aligned && !scores) return ONECAT_ERR_INVALID_ARG;
+  const bool use_flash =
+      flash_aligned && onecat::vision_detail::dense_flash_fits_target(dim, causal);
+  if (!use_flash && !scores) return ONECAT_ERR_INVALID_ARG;
 
   const int32_t cur_dev = onecat::sm70::resolve_device(sess, stream);
   onecat::detail::ScopedDevice guard(cur_dev);
@@ -651,8 +655,9 @@ static OnecatStatus dense_sdpa(bool pad, OnecatSession sess, const void* input,
   auto cu = unwrap_stream(stream);
 
   // Fast path: SM70 HMMA884 FlashAttention-2 (zero scores HBM traffic, FP32
-  // online softmax, coalesced QKV prepare).
-  if (flash_aligned) {
+  // online softmax, coalesced QKV prepare). Not taken where the tile does not
+  // fit the target's shared memory (D = 128 on Turing).
+  if (use_flash) {
     const int64_t bh_s_d =
         static_cast<int64_t>(batch) * heads * seq * dim;
     auto* q = static_cast<half*>(qkv);

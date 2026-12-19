@@ -16,6 +16,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0B.
 
 #include "dcp_hmma_common.cuh"
+#include "../common/target_arch.hpp"
 
 namespace onecat::dcp_detail {
 namespace {
@@ -1183,6 +1184,12 @@ inline void dcp_sparse_ensure_smem(int dev_id) {
 template <OnecatKvCodec kCodec>
 OnecatStatus launch_dcp_sparse_hmma_typed(const OnecatDcpPagedLseDesc* d,
                                           int dev_id, cudaStream_t cu_stream) {
+  // The BM=64 BN=64 tile needs more dynamic shared memory than Turing offers;
+  // UNSUPPORTED makes the dispatcher use the split-K decode kernel instead.
+  if (sizeof(DcpSparsePrefillD256Bm64Bn64Smem) >
+      onecat::sm70::kMaxSmemPerBlockBytes) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   const int32_t dcp_mask = d->dcp_size - 1;
   const int32_t dcp_shift = dcp_pow2_shift(d->dcp_size);
   const int32_t q_per_kv_local = d->local_q_heads / d->num_kv_heads;

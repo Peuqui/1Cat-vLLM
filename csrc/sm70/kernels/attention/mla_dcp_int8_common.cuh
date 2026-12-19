@@ -7,8 +7,18 @@
 
 #include "comm/comm_internal.hpp"
 #include "kernels/attention/mla_common.cuh"
+#include "../common/target_arch.hpp"
 
 namespace onecat::mla_detail {
+
+// Dynamic shared memory of the 64-head fused kernel, and whether the target
+// architecture can give it that much (Volta yes, Turing no: the 16-head kernel
+// takes over there).
+inline constexpr int kDynSmem64 = static_cast<int>(
+    sizeof(half) * ((64 + 16) * 512) + sizeof(float) * (64 * 20) +
+    sizeof(half) * (64 * 24));
+inline constexpr bool kFused64Fits =
+    static_cast<size_t>(kDynSmem64) <= onecat::sm70::kMaxSmemPerBlockBytes;
 
 static __host__ __device__ __forceinline__ int32_t mla_dcp_pow2_shift(int32_t x) {
   int32_t s = 0;

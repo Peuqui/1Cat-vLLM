@@ -1482,16 +1482,28 @@ bool test_moe_router(OnecatSession sess, OnecatStream stream) {
     }
   }
 
-  // Regression [P0-16a]: Large-E generic router (`smem_bytes > 96 KiB`)
-  // exercises `moe_router_topk_large_e_kernel` across back-to-back top_k steps
-  // (SMEM WAR + GMEM RAW before scaling) AND NaN/all-(-inf) clamping.
-  {
-    const int T = 4, E = 16384, K = 8;
+  // Regression [P0-16a]: Large-E generic router (scores above the target's shared-memory
+  // limit per block, static and dynamic together: 96 KiB on Volta, 64 KiB on Turing) exercises
+  // `moe_router_topk_large_e_kernel` across back-to-back top_k steps (SMEM WAR + GMEM
+  // RAW before scaling) AND NaN/all-(-inf) clamping. E=10000 needs (2E+K)*4 = 80,032 B:
+  // the one-block kernel on Volta, the large-E kernel on Turing. E=12284 needs 98,336 B
+  // with the kernel's 32 B of static shared memory, 32 B above the Volta limit: the
+  // one-block kernel cannot launch there (the cap was once checked against the dynamic part
+  // alone). E=16384 needs 131,104 B: the large-E kernel on both.
+  // Only E=16384 draws its logits from the shared `rng`, as before: the tests below draw
+  // their inputs from the same stream. E=10000 and E=12284 have streams of their own so
+  // that they do not shift them.
+  std::mt19937 rng_e10000(7007);
+  std::mt19937 rng_e12284(7008);
+  for (const int E : {10000, 12284, 16384}) {
+    std::mt19937& logit_rng =
+        (E == 10000) ? rng_e10000 : (E == 12284) ? rng_e12284 : rng;
+    const int T = 4, K = 8;
     const float scale_fac = 2.0f;
     std::vector<float> h_logits(static_cast<size_t>(T) * E);
     for (int t = 0; t < T; ++t) {
       for (int e = 0; e < E; ++e) {
-        h_logits[static_cast<size_t>(t) * E + e] = ldist(rng);
+        h_logits[static_cast<size_t>(t) * E + e] = ldist(logit_rng);
       }
     }
     DevBuf d_logits(sess, h_logits.size() * sizeof(float));
@@ -1550,8 +1562,10 @@ bool test_moe_router(OnecatSession sess, OnecatStream stream) {
     }
     CHECK_COND(id_mismatches == 0,
                "moe_router_topk_large_e expert_ids mismatch!");
-    check_metrics("moe_router large-E=16384 FP32",
-                  compare_f64(ref_w, got_w64), 1e-5, 0.999999);
+    char large_e_label[64];
+    std::snprintf(large_e_label, sizeof(large_e_label),
+                  "moe_router wide E=%d FP32", E);
+    check_metrics(large_e_label, compare_f64(ref_w, got_w64), 1e-5, 0.999999);
 
     // All-NaN logits must clamp expert IDs into [0, E) instead of emitting E.
     std::fill(h_logits.begin(), h_logits.end(),

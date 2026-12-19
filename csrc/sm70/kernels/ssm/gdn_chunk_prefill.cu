@@ -4,6 +4,7 @@
 // 100% Pure AOT SM70 CUDA — ZERO Triton JIT, ZERO getenv, LOCAL == 0.
 
 #include "kernels/ssm/gdn_common.cuh"
+#include "../common/target_arch.hpp"
 
 #include <atomic>
 #include <mutex>
@@ -1400,6 +1401,10 @@ OnecatStatus try_launch_gdn_chunk_prefill_impl(const OnecatGdnStepDesc* desc,
   static std::atomic<uint32_t> rec_smem_mask{0u};
   int cur_dev = target_dev;
   if (cur_dev < 0) cudaGetDevice(&cur_dev);
+  // The two-slice plan (mode 4) needs more than 64 KB of shared memory, which
+  // Turing does not offer; there mode 2 (bv=32, 4 CTAs per head) takes over.
+  constexpr bool dual_slice_fits =
+      kRecSmem2 <= onecat::sm70::kMaxSmemPerBlockBytes;
   const uint32_t dev_bit = 1u << (cur_dev & 31);
   if ((rec_smem_mask.load(std::memory_order_acquire) & dev_bit) == 0u) {
     std::lock_guard<std::mutex> lock(rec_smem_mu);
@@ -1413,7 +1418,9 @@ OnecatStatus try_launch_gdn_chunk_prefill_impl(const OnecatGdnStepDesc* desc,
       set_smem(reinterpret_cast<const void*>(gdn_chunk_recurrent_sm70_kernel<StateVK, 1>), kRecSmem1);
       set_smem(reinterpret_cast<const void*>(gdn_chunk_recurrent_sm70_kernel<StateVK, 2>), kRecSmem1);
       set_smem(reinterpret_cast<const void*>(gdn_chunk_recurrent_sm70_kernel<StateVK, 3>), kRecSmem1);
-      set_smem(reinterpret_cast<const void*>(gdn_chunk_recurrent_sm70_kernel<StateVK, 4>), kRecSmem2);
+      if (dual_slice_fits) {
+        set_smem(reinterpret_cast<const void*>(gdn_chunk_recurrent_sm70_kernel<StateVK, 4>), kRecSmem2);
+      }
       rec_smem_mask.fetch_or(dev_bit, std::memory_order_release);
     }
   }
@@ -1429,7 +1436,7 @@ OnecatStatus try_launch_gdn_chunk_prefill_impl(const OnecatGdnStepDesc* desc,
     launch_rec.template operator()<0>(dim3(80u, 1u));
   } else if (desc->num_v_heads == 8 && desc->num_seqs == 1) {
     launch_rec.template operator()<3>(dim3(80u, 1u));
-  } else if (desc->num_v_heads == 24 && desc->num_seqs == 1) {
+  } else if (desc->num_v_heads == 24 && desc->num_seqs == 1 && dual_slice_fits) {
     launch_rec.template operator()<4>(dim3(80u, 1u));
   } else if (desc->num_seqs == 1 && desc->num_v_heads <= 10) {
     launch_rec.template operator()<1>(
