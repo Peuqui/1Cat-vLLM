@@ -24,6 +24,7 @@ use onecat_plan::{
 use onecat_weights::WeightArena;
 use tracing::info;
 
+use super::kv_copy::KvCopyBuffers;
 use super::runner_draft::DraftSetup;
 use super::runner_spec::{Glm5Spec, glm_spec_profile};
 use super::{
@@ -103,6 +104,8 @@ pub struct Glm5Runner {
     pub(super) spec_profile: SpecProfile,
     pub(super) head: Option<Glm5Head>,
     pub(super) step_io: StepDeviceStaging,
+    /// The device lists of the block copies of `PipelineStage::copy_kv_blocks`.
+    pub(super) kv_copy: KvCopyBuffers,
     /// Owns the memory the stage's weight pointers point into.
     _arena: WeightArena,
     pub(super) layers: Range<usize>,
@@ -262,6 +265,7 @@ impl Glm5Runner {
             spec_profile: glm_spec_profile(config.spec_tokens.max(1))?,
             head,
             step_io,
+            kv_copy: KvCopyBuffers::alloc(sess, stream)?,
             _arena: arena,
             layers,
             total_layers,

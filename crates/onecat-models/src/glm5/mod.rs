@@ -21,6 +21,9 @@ mod kda;
 mod kda_spec_tests;
 #[cfg(test)]
 mod kda_tests;
+mod kv_copy;
+#[cfg(test)]
+mod kv_copy_tests;
 mod layer;
 #[cfg(test)]
 mod layer_mla_tests;
