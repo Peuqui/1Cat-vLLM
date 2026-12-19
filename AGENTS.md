@@ -1,6 +1,6 @@
 # Agent Instructions for 1Cat-vLLM
 
-> Applies to **all** AI-assisted contributions to `1CatAI/1Cat-vLLM` (V2: Pure-Rust 2024 + AOT SM70 CUDA 12.8).
+> Applies to **all** AI-assisted contributions to `1CatAI/1Cat-vLLM` (V2: Pure-Rust 2024 + AOT SM70 / SM75 CUDA 12.8).
 > Legacy V1 (Python/PyTorch) is archived read-only on `release/v1.6` / `v1.6.1`; **zero Python (`.py`) files or `libtorch` dependencies are permitted on V2**.
 
 ## 1. Contribution Policy
@@ -28,12 +28,14 @@ gh pr list --repo 1CatAI/1Cat-vLLM --state open --search "<short area keywords>"
 
 ## 2. V2 Build, Lint & Verification Workflow
 
-- Toolchain: CUDA 12.8 (`sm_70` AOT), CMake >= 3.20 + Ninja, Rust pinned by `rust-toolchain.toml` (`cargo`, `rustfmt`, `clippy`).
+- Toolchain: CUDA 12.8 (`sm_70` AOT in `lib1cat_sm70.so`, `sm_75` AOT in `lib1cat_sm75.so`), CMake >= 3.20 + Ninja, Rust pinned by `rust-toolchain.toml` (`cargo`, `rustfmt`, `clippy`).
 - Never introduce Python scripts, `libtorch`/`libpython` links, hot-path `getenv()`, or internal cluster/host/NAS paths.
 
 ```bash
-# 1. Build AOT sm_70 C++/CUDA library and run CTests (on V100 host)
-cmake -S csrc/sm70 -B build/cpp -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70
+# 1. Build AOT sm_70 C++/CUDA library and run CTests (on V100 host). ONECAT_SM_ARCH (default 70)
+#    names the architecture of the build directory; a CMAKE_CUDA_ARCHITECTURES that differs from it
+#    stops the configure step.
+cmake -S csrc/sm70 -B build/cpp -G Ninja -DCMAKE_BUILD_TYPE=Release -DONECAT_SM_ARCH=70
 cmake --build build/cpp -j"$(nproc)"
 ctest --test-dir build/cpp --output-on-failure
 
@@ -51,6 +53,8 @@ shellcheck -s bash --severity=error tools/v2/*.sh
 LD_LIBRARY_PATH="$PWD/build/cpp:${LD_LIBRARY_PATH:-}" \
   crates/target/release/onecat audit-ptx build/cpp/lib1cat_sm70.so --strict
 ```
+
+Turing (`sm_75`) builds a second library from the same sources; see "Turing" in `CONTRIBUTING.md` for the steps.
 
 ### Commit messages
 
