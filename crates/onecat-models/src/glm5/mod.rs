@@ -91,7 +91,7 @@ pub use mla::{Glm5MlaBatch, Glm5MlaCache, Glm5MlaLayer, Glm5MlaScratch, Glm5MlaS
 pub use mlp::{Glm5GatedMlp, Glm5MlpScratch};
 pub use moe::{Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec};
 pub use runner::{Glm5Runner, Glm5RunnerConfig};
-pub use runner_spec::glm_spec_profile;
+pub use runner_spec::{glm_spec_profile, glm_spec_profile_with};
 pub use spec_state::{
     Glm5KdaReplay, KdaReplayLayer, KdaReplayPlan, KdaReplayRows, KdaReplayTracker,
 };

@@ -27,7 +27,10 @@ use crate::{DraftTicket, GraphCaptureDims, SpecProfile, StageSpeculator, StepInp
 
 /// Round cost per verified draft token relative to the fixed round cost, the V1 value for
 /// GLM-5.3-Flash with its DFlash2 drafter on PP5 (`B2-dflash2.md`, rho = 0.119). The throughput
-/// rule picks each sequence's verify length from it.
+/// rule picks each sequence's verify length from it. V2 measures the same: the round time over the
+/// verified drafts 1..6 is a straight line (largest deviation 0.4 ms), t = 36.9 ms + 4.4 ms per
+/// draft, rho 0.115 to 0.123 across greedy and sampled, plain and chat prompts
+/// (`acceptance_over_mixed_prompts` with forced verify lengths).
 const GLM_VERIFY_COST_RATIO: f64 = 0.119;
 
 /// Sequences a speculative round verifies at once: the verify graphs are captured for one.
@@ -36,17 +39,26 @@ const SPEC_MAX_CONCURRENCY: usize = 1;
 /// What the PP speculation machine needs to know about the GLM speculator: verify length
 /// `1 + draft_block`, one sequence per round, the length rule of V1.
 pub fn glm_spec_profile(draft_block: usize) -> Result<SpecProfile> {
-    let params = VerifyLengthConfig {
-        verify_cost_ratio: Some(GLM_VERIFY_COST_RATIO),
-        ..VerifyLengthConfig::default()
-    }
-    .resolve(draft_block)?;
+    glm_spec_profile_with(
+        draft_block,
+        &VerifyLengthConfig {
+            verify_cost_ratio: Some(GLM_VERIFY_COST_RATIO),
+            ..VerifyLengthConfig::default()
+        },
+    )
+}
+
+/// The GLM speculator profile with the verify length settings `verify` (calibration and tests).
+pub fn glm_spec_profile_with(
+    draft_block: usize,
+    verify: &VerifyLengthConfig,
+) -> Result<SpecProfile> {
     SpecProfile::new(
         draft_block + 1,
         SPEC_MAX_CONCURRENCY,
         vec![1],
         ModelFamily::Glm5Next.extra_eos_token_ids().to_vec(),
-        VerifyWidths::PerSequence(params),
+        VerifyWidths::PerSequence(verify.resolve(draft_block)?),
     )
 }
 
@@ -366,10 +378,9 @@ impl StageSpeculator for Glm5Runner {
         _num_tokens: i32,
         _stream: OnecatStream,
     ) -> Result<()> {
-        bail!(
-            "GLM speculative verify supports greedy sampling only: the sparse rejection sampler \
-             for temperature sampling is not wired for this model yet"
-        )
+        // The head projects FP16 logits for every verify row before it takes the argmax, so the
+        // rejection sampler finds them at `logits_ptr()` already.
+        Ok(())
     }
 
     fn load_draft(
@@ -468,19 +479,31 @@ impl StageSpeculator for Glm5Runner {
 
     fn draft_enqueue(
         &mut self,
-        _sess: &Session,
+        sess: &Session,
         _tp_comm: Option<&Comm>,
-        _anchor_tokens: &[i32],
-        _anchor_positions: &[i32],
-        _state_slots: &[i32],
-        _draft_steps: usize,
-        _stream: OnecatStream,
+        anchor_tokens: &[i32],
+        anchor_positions: &[i32],
+        state_slots: &[i32],
+        draft_steps: usize,
+        stream: OnecatStream,
         _ev_meta_done: Option<&Event>,
     ) -> Result<Option<DraftTicket>> {
-        bail!(
-            "GLM speculative decoding supports greedy sampling only: drafting from host-side \
-             anchors (the rejection-sampling path) is not wired for this model yet"
-        )
+        if anchor_tokens.len() != 1 || draft_steps != self.spec_profile.draft_block() {
+            bail!(
+                "the GLM drafter drafts {} tokens for one sequence per round, got {draft_steps} for {}",
+                self.spec_profile.draft_block(),
+                anchor_tokens.len()
+            );
+        }
+        self.draft_from_anchor(
+            sess,
+            anchor_tokens[0],
+            anchor_positions[0],
+            state_slots[0],
+            stream,
+        )?;
+        self.draft_ticket_without_verify_tokens(sess, stream)
+            .map(Some)
     }
 
     fn draft_block(
