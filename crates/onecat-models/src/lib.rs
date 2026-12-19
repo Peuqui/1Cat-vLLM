@@ -11,7 +11,9 @@ pub mod llama_qwen;
 pub mod mistral5;
 pub mod muse_glimmer;
 mod pipeline_stage;
-pub use pipeline_stage::{PP_RING_SLOTS, PipelineStage, StageSpeculator};
+pub use pipeline_stage::{
+    PP_ASYNC_MAX_TOKENS, PP_RING_SLOTS, PipelineStage, StageSpeculator, handover_ring_slot_bytes,
+};
 pub mod qwen35_dense;
 pub mod qwen4_moe;
 mod runner_io;

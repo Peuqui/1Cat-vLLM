@@ -19,6 +19,7 @@ use tracing::{info, warn};
 use super::RankCacheEvictor;
 use super::adaptive_verify::{engram_pre_graph_key, verify_capture_shapes, verify_graph_key};
 use super::stage_spec_access::{has_draft, max_verify_k, require_speculator};
+use super::stage_transport::StageTransport;
 use super::stage_worker::{PinnedI32Buf, StageRankInit, StageSamplerBufs};
 use super::wire::VERIFY_BATCH_BUCKETS;
 
@@ -48,7 +49,6 @@ pub(super) type RunnerBuilder<R> = fn(
     &Session,
     Option<&Comm>,
     Option<Comm>,
-    Option<Comm>,
     &EngineConfig,
     &ModelConfig,
     &SM70ExecutionPlan,
@@ -62,7 +62,6 @@ pub(super) fn build_deepseek_runner(
     sess: &Session,
     tp_comm: Option<&Comm>,
     dcp_comm: Option<Comm>,
-    pp_send_comm: Option<Comm>,
     config: &EngineConfig,
     model_cfg: &ModelConfig,
     plan: &SM70ExecutionPlan,
@@ -89,11 +88,7 @@ pub(super) fn build_deepseek_runner(
     let timings = arena.timings.clone();
 
     let pp_cfg = PipelineStageConfig {
-        pp_recv_comm: None,
-        pp_send_comm,
         dcp_comm,
-        pp_recv_peer: 0,
-        pp_send_peer: 1,
         pp_stage: config.pp_stage,
         pp_size: config.pp_size,
     };
@@ -116,21 +111,27 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     tp_barrier: &Barrier,
     graph_abort: &AtomicBool,
     build_runner: RunnerBuilder<R>,
-) -> Result<(R, GraphCache, StageSamplerBufs, StageRankInit)> {
+) -> Result<(
+    R,
+    GraphCache,
+    StageSamplerBufs,
+    StageTransport,
+    StageRankInit,
+)> {
     sess.bind_thread()?;
     let (mut runner, timings) = build_runner(
+        sess, tp_comm, dcp_comm, config, model_cfg, plan, rank, world_size,
+    )?;
+    // The handover transfer stays outside the stage forward so the forward can run inside CUDA Graphs.
+    let transport = StageTransport::new(
         sess,
-        tp_comm,
-        dcp_comm,
+        &runner,
         pp_send_comm,
-        config,
-        model_cfg,
-        plan,
         rank,
         world_size,
+        config.pp_stage,
+        config.pp_size,
     )?;
-    // External PP I/O: local stage forward executes inside CUDA Graphs while IB send/recv stays outside!
-    runner.set_pp_external_io(true);
 
     let stream = sess.compute_stream();
     // Pre-warm NVLink P2P-LL handles, preload fused LL AR+mHC module, & pin Direct-P2P MLA
@@ -325,13 +326,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     let graph_s = t_graph.elapsed().as_secs_f64();
 
     let recv_ring_info = if rank == 0 && !runner.is_first_stage() {
-        let (ring_ptrs, full_ptr, slot_bytes) = runner.pp_recv_ring_ptrs();
-        Some((
-            ring_ptrs,
-            full_ptr,
-            slot_bytes,
-            runner.handover_recv_bytes_per_token(),
-        ))
+        Some(transport.recv_ring_info(&runner))
     } else {
         None
     };
@@ -358,5 +353,5 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         recv_ring_info,
         pd_kv_view,
     };
-    Ok((runner, graph_cache, sampler_bufs, report))
+    Ok((runner, graph_cache, sampler_bufs, transport, report))
 }
