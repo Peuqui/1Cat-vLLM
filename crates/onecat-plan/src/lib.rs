@@ -6,6 +6,7 @@ pub mod backend;
 pub mod capabilities;
 mod capacity;
 pub mod config;
+mod draft_ring;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixtures;
 mod generic_budget;
@@ -49,6 +50,7 @@ pub use backend::{
 };
 pub use capabilities::ModelCapabilities;
 pub use capacity::{MIN_KV_BLOCKS, blocks_for_context, native_context_tokens};
+pub use draft_ring::DraftRingLayout;
 pub use config::{
     DEFAULT_PREFILL_OVERLAP_MIN_TOKENS, DEFAULT_PREFIX_SNAPSHOT_SLOTS, EngineConfig, HostMemory,
     KvCodecKind,
