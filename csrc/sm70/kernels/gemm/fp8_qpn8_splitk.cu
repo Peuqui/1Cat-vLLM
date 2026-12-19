@@ -164,7 +164,7 @@ void int8_qpn8_tile16_k1024_kernel(
 // Exact K=1536 M<=8 kernel (Tile=16, Warps=6 -> exact 12 K=128 splits, hoisted
 // scales into SMEM, 0 warp load imbalance for Draft o_proj & down_proj!).
 template <bool kSplitOut>
-__global__ __launch_bounds__(192, 6) void int8_qpn8_tile16_k1536_m8_kernel(
+__global__ __launch_bounds__(192, onecat::sm70::min_blocks_per_sm(192, 6)) void int8_qpn8_tile16_k1536_m8_kernel(
     const uint8_t* __restrict__ codes, const half* __restrict__ group_scales,
     const half* __restrict__ input, half* __restrict__ output,
     SplitOutPod split_pod, int n, int m, float alpha) {

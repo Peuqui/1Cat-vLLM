@@ -9,6 +9,19 @@
 namespace onecat {
 namespace sm70 {
 
+// minBlocksPerSM for `__launch_bounds__` of kernels written for Volta's 2048
+// resident threads per SM. Turing holds 1024, so a larger request is out of
+// range there and ptxas ignores it with a warning (and sizes the registers for
+// the 1024 limit instead). This clamps the request to what Turing holds, which
+// is the same code without the warning. Volta's value is unchanged.
+constexpr int min_blocks_per_sm(int threads, int volta_blocks) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+  return threads * volta_blocks <= 1024 ? volta_blocks : 1024 / threads;
+#else
+  return volta_blocks;
+#endif
+}
+
 // Volta SM70 native m8n8k4 FP16->FP32 TensorCore MMA instruction.
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
   #define ONECAT_SM70_MMA_M8N8K4_F32(c0, c1, c2, c3, c4, c5, c6, c7, a0, a1, \

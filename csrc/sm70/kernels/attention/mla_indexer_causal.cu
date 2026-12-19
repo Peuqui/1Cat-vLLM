@@ -5,6 +5,7 @@
 // STRICT HYGIENE: Zero Torch / Python / getenv, lmem == 0 on SM70.
 
 #include "kernels/attention/mla_common.cuh"
+#include "kernels/common/sm70_common.cuh"
 
 namespace {
 
@@ -730,7 +731,7 @@ __device__ __forceinline__ uint32_t half_to_ordered_u16(__half h) {
 }
 
 template <bool ScoresFp16>
-__global__ __launch_bounds__(256, 6) void v41_mla_index_topk_causal_kernel(
+__global__ __launch_bounds__(256, onecat::sm70::min_blocks_per_sm(256, 6)) void v41_mla_index_topk_causal_kernel(
     const void* __restrict__ scores, const int32_t* __restrict__ positions,
     int32_t* __restrict__ out_topk, int32_t ratio, int32_t max_comp_len,
     int32_t max_pages_cap, int32_t topk) {
