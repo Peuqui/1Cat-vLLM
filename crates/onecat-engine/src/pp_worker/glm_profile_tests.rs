@@ -17,8 +17,15 @@
 // logits of every generated token is recorded too; that costs a logit read-back per round, so the
 // round times of such a run are not measurements.
 //
+// * `teacher_forced_logits`: sends the token sequences of a texts file (`ACCEPTANCE_TEXTS` of an
+//   earlier run) through the verify rounds as fixed sequences and writes the 32 largest logits of
+//   every position to `TEACHER_OUT`, so two builds are compared on the same inputs at every
+//   position (see `compare_teacher.py` of the measurement scripts), not only up to their first
+//   deviation.
+//
 // Environment: as `glm_spec_tests.rs`. Run one test per process.
 
+use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -29,6 +36,8 @@ use tokenizers::Tokenizer;
 use super::glm_spec_rig::{DRAFTS, Rig, RigPaths, RoundTimes, Top2, rig_paths};
 
 const GENERATED: usize = 200;
+/// Logits per position that `teacher_forced_logits` keeps.
+const TEACHER_TOP: usize = 32;
 /// The step size of the rig bounds the prompt (`MAX_STEP_TOKENS` of the rig is 64).
 const MAX_PROMPT_TOKENS: usize = 60;
 const WARMUP_ROUNDS: usize = 10;
@@ -449,6 +458,74 @@ fn acceptance_over_mixed_prompts() -> Result<()> {
         }
         summarize(form, &runs);
         write_texts(&mut texts, &tokenizer, form, &runs)?;
+    }
+    Ok(())
+}
+
+/// The prompts of a texts file written by `write_texts`: (form, label, generated tokens).
+fn read_texts_tokens(path: &Path) -> Result<Vec<(String, String, Vec<i32>)>> {
+    let mut records = Vec::new();
+    let mut header: Option<(String, String)> = None;
+    for line in std::fs::read_to_string(path)?.lines() {
+        if let Some(rest) = line.strip_prefix("### ") {
+            let (form, label) = rest.split_once(" | ").context("a header without ' | '")?;
+            header = Some((form.to_string(), label.to_string()));
+        } else if let Some(list) = line.strip_prefix("tokens: [") {
+            let tokens = list
+                .trim_end_matches(']')
+                .split(", ")
+                .map(|token| token.parse::<i32>().context("a token id"))
+                .collect::<Result<Vec<_>>>()?;
+            let (form, label) = header.take().context("tokens before a header")?;
+            records.push((form, label, tokens));
+        }
+    }
+    Ok(records)
+}
+
+#[test]
+#[ignore = "needs TEACHER_SOURCE, TEACHER_OUT, PP_TAPS_TEST_DEVICES, GLM_PACKS_DIR, GLM_CHECKPOINT_DIR, GLM_DFLASH2_EMBED_PACK_DIR: five cards, the stage packs and the drafter pack"]
+fn teacher_forced_logits() -> Result<()> {
+    let source = test_env::require_path("TEACHER_SOURCE")?;
+    let out_path = test_env::require_path("TEACHER_OUT")?;
+    let paths = rig_paths()?;
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&out_path)?);
+    let mut rig = Rig::load(&paths, DRAFTS, true)?;
+    rig.capture_verify_graphs()?;
+    let round = DRAFTS + 1;
+    for (form, label, tokens) in read_texts_tokens(&source)? {
+        let text = PROMPTS
+            .iter()
+            .find(|(name, _)| *name == label)
+            .with_context(|| format!("no prompt named {label}"))?
+            .1;
+        let rendered = if form == "plain text" {
+            text.to_string()
+        } else {
+            chat_turn(text)
+        };
+        let prompt = encode(&paths, &rendered)?;
+        rig.prefill(&prompt, false)?;
+        writeln!(out, "### {form} | {label}")?;
+        for start in (0..=tokens.len().saturating_sub(round)).step_by(round) {
+            rig.verify_round(
+                &tokens[start..start + round],
+                prompt.len() + start,
+                false,
+                Some(round),
+            )?;
+            for (row, top) in rig.top_logits(round, TEACHER_TOP)?.iter().enumerate() {
+                let entries: Vec<String> = top
+                    .iter()
+                    .map(|(id, value)| format!("{id}:{value:.4}"))
+                    .collect();
+                writeln!(out, "{} {}", start + row, entries.join(" "))?;
+            }
+        }
+        eprintln!(
+            "{form} | {label}: {} positions",
+            tokens.len() / round * round
+        );
     }
     Ok(())
 }

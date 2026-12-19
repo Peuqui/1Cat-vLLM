@@ -152,13 +152,13 @@ pub(super) struct Top2 {
     pub gap: f32,
 }
 
-/// The two best tokens of each of the last stage's `rows` output rows.
-fn logit_margins(
+/// The FP16 logits of the last stage's `rows` output rows, as raw bits.
+fn read_logits(
     runner: &Glm5Runner,
     stream: onecat_ops::OnecatStream,
     rows: usize,
     vocab: usize,
-) -> Result<Vec<Top2>> {
+) -> Result<Vec<u16>> {
     let mut bits = vec![0u16; rows * vocab];
     ops_mem::memcpy_d2h_slice_async(
         &mut bits,
@@ -166,7 +166,17 @@ fn logit_margins(
         stream,
     )?;
     ops_mem::stream_sync(stream)?;
-    Ok(bits
+    Ok(bits)
+}
+
+/// The two best tokens of each of the last stage's `rows` output rows.
+fn logit_margins(
+    runner: &Glm5Runner,
+    stream: onecat_ops::OnecatStream,
+    rows: usize,
+    vocab: usize,
+) -> Result<Vec<Top2>> {
+    Ok(read_logits(runner, stream, rows, vocab)?
         .chunks(vocab)
         .map(|row| {
             let (mut best, mut second) = ((0, f32::MIN), (0, f32::MIN));
@@ -185,6 +195,21 @@ fn logit_margins(
             }
         })
         .collect())
+}
+
+/// The `count` largest logits of a row, best first, as (token id, logit).
+fn top_logits(row: &[u16], count: usize) -> Vec<(i32, f32)> {
+    let mut top: Vec<(i32, f32)> = Vec::with_capacity(count + 1);
+    for (id, &bits) in row.iter().enumerate() {
+        let value = f16_to_f32(bits);
+        if top.len() == count && value <= top[count - 1].1 {
+            continue;
+        }
+        let at = top.partition_point(|&(_, other)| other >= value);
+        top.insert(at, (id as i32, value));
+        top.truncate(count);
+    }
+    top
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -527,6 +552,18 @@ impl Rig {
         let input = step_input(&[token], position, false);
         let result = self.run(&input, Role::Plain, false)?;
         Ok((result.tokens[0], result.margins.first().copied()))
+    }
+
+    /// The `count` largest logits of each of the last stage's `rows` output rows of the step that
+    /// ran last, best first.
+    pub(super) fn top_logits(&self, rows: usize, count: usize) -> Result<Vec<Vec<(i32, f32)>>> {
+        let stage = &self.stages[STAGES - 1];
+        stage.sess.bind_thread()?;
+        let bits = read_logits(&stage.runner, stage.sess.compute_stream(), rows, self.vocab)?;
+        Ok(bits
+            .chunks(self.vocab)
+            .map(|row| top_logits(row, count))
+            .collect())
     }
 
     /// Verifies `tokens` (the anchor and its drafts) from `position` and commits on every stage what
