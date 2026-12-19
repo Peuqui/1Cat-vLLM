@@ -103,12 +103,13 @@ fn the_last_stage_pays_for_the_drafters_pack_ring_scratch_and_taps() {
     let block_bytes = 5 * 2 * 16 * 8 * 128 * 2;
     let ring = blocks * block_bytes;
     // Engine scratch: 11 tap-sized copies, the context K/V of a step, the draft activations of 8
-    // rows, the INT8 copies of every projection and a 64 MiB margin.
+    // rows, the INT8 copies of every projection, a 128 MiB workspace and a 64 MiB margin.
     let (h, kv, q, ffn) = (4096u64, 1024u64, 4096u64, 12288u64);
     let engine = 11 * STEP_TOKENS * h * 2
         + (STEP_TOKENS * kv * 4 + 8 * 5 * 2 * kv * 2)
         + 8 * (h * 12 + q * 4 + ffn * 6)
         + (h * 5 * h + 5 * ((q + 2 * kv) * h + 2 * kv * h + h * q + 3 * ffn * h) + 5 * 2 * kv * h)
+        + 128 * MIB
         + 64 * MIB;
     assert_eq!(
         with.activation_workspace_bytes - without.activation_workspace_bytes,

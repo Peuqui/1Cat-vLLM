@@ -14,6 +14,9 @@ use crate::draft_ring::DraftRingLayout;
 /// Tokens per page of the drafter's KV ring.
 pub const DRAFT_RING_PAGE: usize = 16;
 
+/// Scratch the drafter's GEMMs and attention use during a round and a context commit.
+pub const DRAFT_WORKSPACE_BYTES: usize = 128 << 20;
+
 /// The drafter pack of a run and what its sizes follow from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DrafterPlan {
@@ -84,7 +87,7 @@ impl DrafterPlan {
 
     /// The engine's runtime allocations of a drafter on one card (no tensor parallelism): the tap
     /// copies, the context K/V of a step, the draft activations, the INT8 copies of the
-    /// projections and a 64 MiB margin. `DFlash2Meta::estimate_scratch_vram_bytes` in
+    /// projections, the workspace (`DRAFT_WORKSPACE_BYTES`) and a 64 MiB margin. `DFlash2Meta::estimate_scratch_vram_bytes` in
     /// `onecat-models` is the same formula; a test there compares the two.
     pub fn engine_scratch_bytes(&self, max_batch: usize, max_step_tokens: usize) -> u64 {
         let h = self.hidden_size;
@@ -100,7 +103,7 @@ impl DrafterPlan {
             (q_dim + 2 * kv_dim) * h + 2 * kv_dim * h + h * q_dim + 3 * self.intermediate_size * h;
         let int8_copies =
             h * (taps * h) + self.num_layers * per_layer + self.num_layers * 2 * kv_dim * h;
-        (tap_bytes + kv_tmp + activations + int8_copies + (64 << 20)) as u64
+        (tap_bytes + kv_tmp + activations + int8_copies + (64 << 20) + DRAFT_WORKSPACE_BYTES) as u64
     }
 
     /// Everything the drafter takes on the last stage beyond the target's own: its pack, the

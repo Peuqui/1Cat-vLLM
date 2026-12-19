@@ -100,6 +100,6 @@ pub use scratch_layout::{
     ScratchPlacement, ScratchSlot, ScratchSteps, scratch_aligned,
 };
 pub use short_prompt_chunking::ShortPromptChunking;
-pub use spec_drafter::{DRAFT_RING_PAGE, DrafterPlan};
+pub use spec_drafter::{DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DrafterPlan};
 pub use spec_policy::{ThroughputRule, VerifyLengthConfig, VerifyLengthParams, VerifyLengthRule};
 pub use vram_budget::{DEFAULT_AUTO_MAX_CONCURRENCY, format_tight_capacity_warning};
