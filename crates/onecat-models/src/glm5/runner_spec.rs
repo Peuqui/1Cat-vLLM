@@ -28,7 +28,10 @@ use crate::{DraftTicket, GraphCaptureDims, SpecProfile, StageSpeculator, StepInp
 
 /// Round cost per verified draft token relative to the fixed round cost, the value for
 /// GLM-5.3-Flash with its DFlash2 drafter on PP5 (rho = 0.119). The throughput rule picks each
-/// sequence's verify length from it.
+/// sequence's verify length from it. A measurement gives the same: with the verify length pinned to
+/// 1..6 (a measurement build; the tree has no switch for it) the round time over the verified
+/// drafts is a straight line (largest deviation 0.4 ms), t = 36.8 to 37.4 ms plus 4.3 to 4.5 ms
+/// per draft, rho 0.115 to 0.123 across greedy and sampled, plain and chat prompts.
 const GLM_VERIFY_COST_RATIO: f64 = 0.119;
 
 /// Sequences a speculative round verifies at once: the verify graphs are captured for one.
@@ -386,10 +389,9 @@ impl StageSpeculator for Glm5Runner {
         _num_tokens: i32,
         _stream: OnecatStream,
     ) -> Result<()> {
-        bail!(
-            "GLM speculative verify supports greedy sampling only: the sparse rejection sampler \
-             for temperature sampling is not wired for this model yet"
-        )
+        // The head projects FP16 logits for every verify row before it takes the argmax, so the
+        // rejection sampler finds them at `logits_ptr()` already.
+        Ok(())
     }
 
     fn load_draft(
@@ -494,19 +496,31 @@ impl StageSpeculator for Glm5Runner {
 
     fn draft_enqueue(
         &mut self,
-        _sess: &Session,
+        sess: &Session,
         _tp_comm: Option<&Comm>,
-        _anchor_tokens: &[i32],
-        _anchor_positions: &[i32],
-        _state_slots: &[i32],
-        _draft_steps: usize,
-        _stream: OnecatStream,
+        anchor_tokens: &[i32],
+        anchor_positions: &[i32],
+        state_slots: &[i32],
+        draft_steps: usize,
+        stream: OnecatStream,
         _ev_meta_done: Option<&Event>,
     ) -> Result<Option<DraftTicket>> {
-        bail!(
-            "GLM speculative decoding supports greedy sampling only: drafting from host-side \
-             anchors (the rejection-sampling path) is not wired for this model yet"
-        )
+        if anchor_tokens.len() != 1 || draft_steps != self.spec_profile.draft_block() {
+            bail!(
+                "the GLM drafter drafts {} tokens for one sequence per round, got {draft_steps} for {}",
+                self.spec_profile.draft_block(),
+                anchor_tokens.len()
+            );
+        }
+        self.draft_from_anchor(
+            sess,
+            anchor_tokens[0],
+            anchor_positions[0],
+            state_slots[0],
+            stream,
+        )?;
+        self.draft_ticket_without_verify_tokens(sess, stream)
+            .map(Some)
     }
 
     fn draft_block(

@@ -443,5 +443,11 @@ fn the_last_stage_drafts_after_a_prefill_and_after_a_verify() -> Result<()> {
     let slot = [places[0].slot];
     let again = runner.draft_block(&sess, None, &anchor, &position, &slot, stream)?;
     assert_eq!(again, next, "drafts from the accepted anchor");
+    // The same round on the path of a sampled request, whose anchor the engine's sampler accepted.
+    let sampled = runner
+        .draft_enqueue(&sess, None, &anchor, &position, &slot, steps, stream, None)?
+        .expect("the drafter returns a ticket")
+        .finish()?;
+    assert_eq!(sampled, next, "drafts of the sampled path");
     Ok(())
 }

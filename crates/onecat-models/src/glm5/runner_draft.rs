@@ -12,7 +12,9 @@
 //
 // The round reads the verify tokens back to the host (the acceptance rule is the engine's, and the
 // drafter's anchor depends on it), so each round carries one host synchronisation between verify
-// and draft; the draft itself runs eagerly. Both cost decode time.
+// and draft; the draft itself runs eagerly. Both cost decode time. A
+// sampled round (`draft_enqueue`) gets its anchor from the engine's rejection sampler and needs no
+// read-back of its own; the sampler's own read-back of the accepted tokens takes its place.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -556,6 +558,19 @@ impl Glm5Runner {
                 Ok(())
             },
         )
+    }
+
+    /// The ticket of a draft round that `draft_from_anchor` ran from host anchors, the way the
+    /// rejection-sampling path drafts: the engine already holds the accepted tokens, so the
+    /// ticket carries no verify tokens. Ends the staged verify step the context commit used.
+    pub(super) fn draft_ticket_without_verify_tokens(
+        &mut self,
+        sess: &Session,
+        stream: OnecatStream,
+    ) -> Result<DraftTicket> {
+        let draft = self.draft_mut()?;
+        draft.staged = None;
+        draft.ticket(sess, &[], stream)
     }
 
     /// The drafts after a verify: reads the verify tokens back, applies the engine's acceptance
