@@ -11,7 +11,7 @@ use crate::accel::{
     AccelerationProfile, AccelerationRegistry, SpecAccelPolicy, spec_dynamic_active,
 };
 use crate::backend::{ArchBackend, backend_mismatch};
-use crate::config::{EngineConfig, KvCodecKind};
+use crate::config::{EngineConfig, HostMemory, KvCodecKind};
 use crate::host_kv_budget::{HostKvPlan, resolve_host_kv_plan};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
@@ -28,6 +28,7 @@ use crate::vram_budget::{
 pub const DEFAULT_GRAPH_BUCKETS: [usize; 9] = [1, 2, 4, 8, 12, 16, 32, 64, 128];
 
 pub use crate::capacity::{ContextCapacityBounds, VramBudget};
+pub use crate::host_resident::EMBED_TOKENS_TENSOR;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KernelSelection {
@@ -61,6 +62,13 @@ pub struct SM70ExecutionPlan {
     pub enable_cudagraph: bool,
     pub enable_prefix_cache: bool,
     pub hicache_cpu_gb: f32,
+    /// Resolved: the first pipeline stage's token embedding lives in host RAM (mapped, read over
+    /// UVA), not in VRAM. The VRAM budget and the layer split already exclude it.
+    pub embed_on_host: bool,
+    /// Bytes of that embedding table (`vocab * hidden * 2`), `0` when it stays in VRAM.
+    pub embed_host_bytes: u64,
+    /// Why a requested `--embed-on-host` stays off (`None` when it is on or was not requested).
+    pub embed_on_host_note: Option<String>,
     pub spec_dynamic: bool,
     pub mtp_steps: usize,
     pub graph_buckets: Vec<usize>,
@@ -236,10 +244,12 @@ impl SM70ExecutionPlan {
         if config.mtp_steps > 7 {
             bail!("mtp_steps must be in 0..=7 (got {})", config.mtp_steps);
         }
-        if !(config.hicache_cpu_gb >= 0.0 && config.hicache_cpu_gb.is_finite()) {
+        if !(config.host_memory.hicache_cpu_gb >= 0.0
+            && config.host_memory.hicache_cpu_gb.is_finite())
+        {
             bail!(
                 "hicache_cpu_gb must be finite and >= 0.0 (got {})",
-                config.hicache_cpu_gb
+                config.host_memory.hicache_cpu_gb
             );
         }
 
@@ -451,14 +461,22 @@ impl SM70ExecutionPlan {
         // surface that here and plan with the budget that can actually be used.
         let (hicache_cpu_gb, hicache_note) = model_cfg
             .family
-            .resolve_hicache_cpu_gb(config.hicache_cpu_gb);
+            .resolve_hicache_cpu_gb(config.host_memory.hicache_cpu_gb);
         if let Some(note) = hicache_note {
+            warn!("{note}");
+        }
+        let (embed_on_host, embed_on_host_note) =
+            model_cfg.resolve_embed_on_host(config.host_memory.embed_on_host, config.pp_size)?;
+        if let Some(note) = &embed_on_host_note {
             warn!("{note}");
         }
         // VRAM sizing and the remaining diagnostics must see the effective flags, not the raw ones.
         let effective = EngineConfig {
             kv_codec,
-            hicache_cpu_gb,
+            host_memory: HostMemory {
+                hicache_cpu_gb,
+                embed_on_host,
+            },
             ..config.clone()
         };
         let attn_kernel = match model_cfg.family {
@@ -645,14 +663,22 @@ impl SM70ExecutionPlan {
             model_cfg.family,
             ModelFamily::Qwen4Moe | ModelFamily::Gemma4
         );
-        let safe_host_ram = probe_safe_host_ram_bytes(vram.estimated_weights_bytes, has_ple_mmap);
+        let embed_host_bytes = if embed_on_host {
+            model_cfg.embedding_bytes()
+        } else {
+            0
+        };
+        // A host-resident embedding is pinned at load, after this probe: the automatic L2 state
+        // pool must not budget the same RAM.
+        let safe_host_ram = probe_safe_host_ram_bytes(vram.estimated_weights_bytes, has_ple_mmap)
+            .saturating_sub(embed_host_bytes);
         let explicit_state_host_bytes = if host_kv.prefix_hicache_bytes_per_rank > 0 {
             host_kv.prefix_hicache_bytes_per_rank
-        } else if config.hicache_cpu_gb > 0.0
+        } else if config.host_memory.hicache_cpu_gb > 0.0
             && model_cfg.family.supports_l2_state_offload()
             && !model_cfg.family.supports_l2_hicache()
         {
-            ((f64::from(config.hicache_cpu_gb)) * (1024.0 * 1024.0 * 1024.0)
+            ((f64::from(config.host_memory.hicache_cpu_gb)) * (1024.0 * 1024.0 * 1024.0)
                 / (config.tp_size.max(1) as f64)) as u64
         } else {
             0
@@ -746,6 +772,9 @@ impl SM70ExecutionPlan {
             enable_cudagraph: config.enable_cudagraph,
             enable_prefix_cache: config.enable_prefix_cache,
             hicache_cpu_gb,
+            embed_on_host,
+            embed_host_bytes,
+            embed_on_host_note,
             spec_dynamic,
             mtp_steps,
             graph_buckets,

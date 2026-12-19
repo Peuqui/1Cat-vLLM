@@ -6,7 +6,7 @@ use onecat_ops::DeviceInfo;
 use serde_json::json;
 
 use super::SM70ExecutionPlan;
-use crate::{ArchBackend, EngineConfig, KvCodecKind, ModelConfig};
+use crate::{ArchBackend, EngineConfig, HostMemory, KvCodecKind, ModelConfig};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -158,7 +158,10 @@ fn dsv41_reports_the_fixed_int8_kv_codec_and_rejects_other_codecs() {
 fn dsv41_drops_the_hicache_budget_and_reports_zero() {
     let plain = dsv41_plan(&dsv41_pp4_tp4_cfg()).unwrap();
     let with_hicache = dsv41_plan(&EngineConfig {
-        hicache_cpu_gb: 64.0,
+        host_memory: HostMemory {
+            hicache_cpu_gb: 64.0,
+            ..HostMemory::default()
+        },
         ..dsv41_pp4_tp4_cfg()
     })
     .unwrap();
@@ -184,7 +187,10 @@ fn dsv41_drops_the_hicache_budget_and_reports_zero() {
     let q4_hicache = crate::plan::resolve_on_volta(
         &EngineConfig {
             tp_size: 4,
-            hicache_cpu_gb: 64.0,
+            host_memory: HostMemory {
+                hicache_cpu_gb: 64.0,
+                ..HostMemory::default()
+            },
             ..EngineConfig::default()
         },
         &full_mesh_v100s(4),

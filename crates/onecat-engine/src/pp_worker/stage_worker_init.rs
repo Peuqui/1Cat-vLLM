@@ -61,7 +61,7 @@ fn load_stage_runner<R: PipelineStage>(
         loader_threads: config.loader_threads,
         repack_qpn2: config.repack_qpn2_on_load,
         strict_plan: config.strict_plan,
-        host_resident: Vec::new(),
+        host_resident: plan.host_resident_tensors(config.pp_stage),
         host_shared: Arc::clone(host_shared),
         ..LoadOptions::default()
     };

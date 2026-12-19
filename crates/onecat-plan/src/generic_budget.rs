@@ -12,6 +12,13 @@ use crate::vram_budget::{
     target_min_kv_bytes,
 };
 
+impl ModelConfig {
+    /// Bytes of the FP16 token embedding table, `[vocab_size, hidden_size]`.
+    pub fn embedding_bytes(&self) -> u64 {
+        (self.vocab_size * self.hidden_size * 2) as u64
+    }
+}
+
 /// Preserved deterministic VRAM budget for non-Qwen4 model families (`Qwen35Dense`,
 /// `DeepseekV41`, `Inkling2`, `Gemma4`, `Llama/Qwen2/Qwen3`).
 #[allow(clippy::too_many_arguments)]
@@ -34,7 +41,12 @@ pub(crate) fn compute_generic_vram_budget(
 
     let tp = config.tp_size as f64;
     let h = model_cfg.hidden_size as f64;
-    let embed_and_lm_bytes = stage_embed_head_bytes(model_cfg, config.tp_size, share);
+    let embed_and_lm_bytes = stage_embed_head_bytes(
+        model_cfg,
+        config.tp_size,
+        share,
+        config.host_memory.embed_on_host,
+    );
 
     let n_gdn = model_cfg.num_gdn_layers() as f64;
     let n_full = model_cfg.num_full_attention_layers() as f64;
@@ -327,9 +339,15 @@ pub(crate) fn compute_generic_vram_budget(
 
 /// Embedding and LM head VRAM bytes a stage holds. The embedding sits on the first stage and the
 /// head on the last; a tied head is the embedding matrix again, so a last stage that is not also
-/// the first pays for its own copy.
-fn stage_embed_head_bytes(model_cfg: &ModelConfig, tp_size: usize, share: StageShare) -> f64 {
-    let vocab_bytes = (model_cfg.vocab_size as f64) * (model_cfg.hidden_size as f64) * 2.0;
+/// the first pays for its own copy. With `embed_on_host` the first stage's embedding lives in host
+/// RAM and costs no VRAM, unless the stage also holds the tied head, which reads it every step.
+pub(crate) fn stage_embed_head_bytes(
+    model_cfg: &ModelConfig,
+    tp_size: usize,
+    share: StageShare,
+    embed_on_host: bool,
+) -> f64 {
+    let vocab_bytes = model_cfg.embedding_bytes() as f64;
     let lm_head_bytes = if model_cfg.tie_word_embeddings {
         0.0
     } else if tp_size > 1 && model_cfg.vocab_size.is_multiple_of(tp_size) {
@@ -337,7 +355,12 @@ fn stage_embed_head_bytes(model_cfg: &ModelConfig, tp_size: usize, share: StageS
     } else {
         vocab_bytes
     };
-    let embed = if share.is_first { vocab_bytes } else { 0.0 };
+    let embedding_in_host = embed_on_host && !(model_cfg.tie_word_embeddings && share.is_last);
+    let embed = if share.is_first && !embedding_in_host {
+        vocab_bytes
+    } else {
+        0.0
+    };
     let head = match (model_cfg.tie_word_embeddings, share.is_first, share.is_last) {
         (_, _, false) | (true, true, true) => 0.0,
         (true, false, true) => vocab_bytes,
