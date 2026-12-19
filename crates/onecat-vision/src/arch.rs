@@ -12,6 +12,8 @@ pub enum VisionArch {
     DeepSeekVl,
     SiglipLlava,
     Inkling2,
+    /// GLM family: aligned-canvas preprocessing, 1D text positions, merge-grouped patches.
+    GlmVl,
 }
 
 impl VisionArch {
@@ -20,6 +22,8 @@ impl VisionArch {
         let lower = hint.to_ascii_lowercase();
         if lower.contains("inkling") {
             Self::Inkling2
+        } else if lower.contains("glm") {
+            Self::GlmVl
         } else if lower.contains("deepseek") {
             Self::DeepSeekVl
         } else if lower.contains("siglip")
@@ -67,6 +71,28 @@ impl VisionArch {
             Self::DeepSeekVl => "deepseek_vl",
             Self::SiglipLlava => "siglip_llava",
             Self::Inkling2 => "inkling2_vision",
+            Self::GlmVl => "glm_vl",
+        }
+    }
+}
+
+/// How the image content is placed on the aligned canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ResizeMode {
+    /// Distort the image onto the canvas.
+    #[default]
+    Stretch,
+    /// Keep the aspect ratio; the canvas is filled with zero pixels right and below the content.
+    Pad,
+}
+
+impl ResizeMode {
+    /// Parses the `resize_mode` value of a processor config.
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "resize" => Ok(Self::Stretch),
+            "pad" => Ok(Self::Pad),
+            other => bail!("unknown resize_mode '{other}' (expected 'resize' or 'pad')"),
         }
     }
 }
@@ -143,6 +169,21 @@ impl VisionAdapterConfig {
                 max_pixels: 1280 * 40 * 40,
                 image_mean: [0.5, 0.5, 0.5],
                 image_std: [0.5, 0.5, 0.5],
+                use_mrope_3d: false,
+                interleaved_mrope: false,
+                mrope_section: [0, 0, 0],
+                merge_grouped_patches: true,
+            },
+            // Structural facts only: the checkpoint's own values come from `VisionModelMetadata`.
+            VisionArch::GlmVl => Self {
+                arch,
+                patch_size: 14,
+                temporal_patch_size: 2,
+                merge_size: 2,
+                min_pixels: 16 * 2 * 28 * 28,
+                max_pixels: 8000 * 2 * 28 * 28,
+                image_mean: [0.481_454_66, 0.457_827_5, 0.408_210_73],
+                image_std: [0.268_629_54, 0.261_302_6, 0.275_777_1],
                 use_mrope_3d: false,
                 interleaved_mrope: false,
                 mrope_section: [0, 0, 0],
@@ -253,6 +294,13 @@ mod tests {
             VisionArch::from_config_json(&json!({"architectures": ["DeepseekV4ForCausalLM"]})),
             VisionArch::DeepSeekVl
         );
+        assert_eq!(
+            VisionArch::from_config_json(
+                &json!({"architectures": ["Glm5NextForConditionalGeneration"]})
+            ),
+            VisionArch::GlmVl
+        );
+        assert!(!VisionAdapterConfig::for_arch(VisionArch::GlmVl).use_mrope_3d);
         assert_eq!(
             VisionArch::from_config_json(
                 &json!({"vision_config": {"model_type": "siglip_vision_model"}})

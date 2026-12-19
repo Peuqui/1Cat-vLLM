@@ -12,6 +12,7 @@ pub mod deepseek_vit;
 pub mod gemma4_vit;
 pub mod inkling2_vit;
 pub mod load;
+mod load_glm;
 pub mod mrope;
 pub mod preprocess;
 mod preprocess_decode;
@@ -19,7 +20,7 @@ mod preprocess_video;
 pub mod tower;
 mod tower_types;
 
-pub use arch::{VisionAdapterConfig, VisionArch};
+pub use arch::{ResizeMode, VisionAdapterConfig, VisionArch};
 pub use audio::{
     AudioFeatures, AudioMelConfig, DEFAULT_AUDIO_SAMPLE_RATE, DecodedAudio, MAX_AUDIO_BYTES,
     MAX_AUDIO_SAMPLES, MAX_AUDIO_SECS, MelScale, decode_wav_mono_f32, decode_wav_mono_f32_to_rate,

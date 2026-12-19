@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: Apache-2.0
+// Strict resolver of GLM vision metadata: every value comes from the checkpoint's `config.json`
+// and `processor_config.json`; a missing or inconsistent key is an error, never a default.
+
+use std::fs;
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+
+use crate::arch::{ResizeMode, VisionArch};
+use crate::load::VisionModelMetadata;
+
+/// Reads `file` from the first of `dirs` that has it; a present but unparsable file is an error.
+pub(crate) fn read_required_json(dirs: &[&Path], file: &str) -> Result<Value> {
+    for dir in dirs.iter().filter(|d| !d.as_os_str().is_empty()) {
+        let path = dir.join(file);
+        if path.is_file() {
+            let raw = fs::read_to_string(&path)
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            return serde_json::from_str(&raw)
+                .with_context(|| format!("failed to parse {}", path.display()));
+        }
+    }
+    bail!("{file} not found in the model or pack directory")
+}
+
+fn required<'a>(obj: &'a Value, key: &str, owner: &str) -> Result<&'a Value> {
+    obj.get(key)
+        .with_context(|| format!("{owner} is missing required key '{key}'"))
+}
+
+fn required_usize(obj: &Value, key: &str, owner: &str) -> Result<usize> {
+    let value = required(obj, key, owner)?
+        .as_u64()
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .with_context(|| format!("{owner}.{key} must be a positive integer"))?;
+    Ok(value)
+}
+
+fn required_token_id(config: &Value, key: &str) -> Result<i32> {
+    required(config, key, "config.json")?
+        .as_i64()
+        .and_then(|v| i32::try_from(v).ok())
+        .filter(|&v| v >= 0)
+        .with_context(|| format!("config.json.{key} must be a non-negative token id"))
+}
+
+/// Both files must agree on the geometry the tower and the preprocessor share.
+fn matching_usize(
+    vision_config: &Value,
+    vision_key: &str,
+    processor: &Value,
+    processor_key: &str,
+) -> Result<usize> {
+    let from_model = required_usize(vision_config, vision_key, "config.json vision_config")?;
+    let from_processor = required_usize(
+        processor,
+        processor_key,
+        "processor_config.json image_processor",
+    )?;
+    if from_model != from_processor {
+        bail!(
+            "vision_config.{vision_key} ({from_model}) != image_processor.{processor_key} ({from_processor})"
+        );
+    }
+    Ok(from_model)
+}
+
+/// Builds the metadata of a GLM checkpoint from its parsed `config.json` and `processor_config.json`.
+pub(crate) fn glm_metadata_from_json(
+    config: &Value,
+    processor_config: &Value,
+) -> Result<VisionModelMetadata> {
+    let vision_config = required(config, "vision_config", "config.json")?;
+    let model_type = required(vision_config, "model_type", "config.json vision_config")?
+        .as_str()
+        .context("config.json vision_config.model_type must be a string")?;
+    if VisionArch::from_model_hint(model_type) != VisionArch::GlmVl {
+        bail!("vision_config.model_type '{model_type}' is not a GLM vision architecture");
+    }
+    let processor = required(processor_config, "image_processor", "processor_config.json")?;
+
+    let patch_size = matching_usize(vision_config, "patch_size", processor, "patch_size")?;
+    let temporal_patch_size = matching_usize(
+        vision_config,
+        "temporal_patch_size",
+        processor,
+        "temporal_patch_size",
+    )?;
+    let merge_size = matching_usize(vision_config, "spatial_merge_size", processor, "merge_size")?;
+    let owner = "processor_config.json image_processor";
+    let patch_expand_factor = required_usize(processor, "patch_expand_factor", owner)?;
+    let min_tokens = required_usize(processor, "min_image_tokens", owner)?;
+    let max_image_tokens = required_usize(processor, "max_image_tokens", owner)?;
+    if min_tokens > max_image_tokens {
+        bail!("min_image_tokens ({min_tokens}) must be <= max_image_tokens ({max_image_tokens})");
+    }
+    let resize_mode = match processor.get("resize_mode") {
+        Some(value) => ResizeMode::parse(value.as_str().context("resize_mode must be a string")?)?,
+        // Absent in the checkpoints: the GLM processor pads unless told otherwise.
+        None => ResizeMode::Pad,
+    };
+
+    // One merged token covers temporal_patch_size * (patch_size * merge_size)^2 pixels.
+    let pixels_per_token = merge_size
+        .checked_mul(patch_size)
+        .and_then(|cell| cell.checked_mul(cell))
+        .and_then(|area| area.checked_mul(temporal_patch_size))
+        .context("pixels per vision token overflow")?;
+    let budget = |tokens: usize| {
+        tokens
+            .checked_mul(pixels_per_token)
+            .context("vision pixel budget overflow")
+    };
+
+    Ok(VisionModelMetadata {
+        arch: VisionArch::GlmVl,
+        patch_size,
+        temporal_patch_size,
+        merge_size,
+        min_pixels: budget(min_tokens)?,
+        max_pixels: budget(max_image_tokens)?,
+        max_image_tokens,
+        vision_start_token_id: required_token_id(config, "image_start_token_id")?,
+        vision_end_token_id: required_token_id(config, "image_end_token_id")?,
+        image_token_id: required_token_id(config, "image_token_id")?,
+        patch_expand_factor,
+        resize_mode,
+    })
+}
+
+#[cfg(test)]
+#[path = "load_glm_tests.rs"]
+mod tests;
