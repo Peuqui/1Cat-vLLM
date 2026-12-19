@@ -22,6 +22,12 @@ pub(crate) fn validate_image_dims(width: usize, height: usize) -> Result<()> {
     if width > MAX_IMAGE_DIM as usize || height > MAX_IMAGE_DIM as usize {
         bail!("image dimensions {width}x{height} exceed maximum allowed dimension {MAX_IMAGE_DIM}");
     }
+    validate_pixel_count(width, height)
+}
+
+/// Validates only the total pixel budget (`MAX_IMAGE_PIXELS`), without the per-side cap: extreme
+/// aspect ratios such as 20x200000 are legal for processors that pad onto an aligned canvas.
+pub(crate) fn validate_pixel_count(width: usize, height: usize) -> Result<()> {
     let pixels = (width as u64)
         .checked_mul(height as u64)
         .context("image pixel count overflow")?;
