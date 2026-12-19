@@ -9,7 +9,7 @@
 #include "fp8_lm_head_topk_sm75.h"
 
 #include "../common/device_caps.hpp"
-#include "../common/mma_sm75.cuh"
+#include "../common/fp8_block_mma_sm75.cuh"
 
 namespace onecat::sm75 {
 namespace {
@@ -21,14 +21,8 @@ using onecat::lm_topk::kTileN;
 using onecat::lm_topk::kWarps;
 using onecat::lm_topk::PartialTile;
 using onecat::lm_topk::Stage1Args;
-using onecat::lm_topk::word;
-using onecat::sm70::fp8x4_linear_to_half2x2_unscaled;
 
 constexpr int kBlocks = kTileN / 16;
-
-__device__ __forceinline__ uint32_t as_u32(half2 h) {
-  return *reinterpret_cast<const uint32_t*>(&h);
-}
 
 __global__ __launch_bounds__(kThreads, 2) void lm_head_fp8_topk_stage1_sm75_kernel(
     Stage1Args a) {
@@ -75,20 +69,11 @@ __global__ __launch_bounds__(kThreads, 2) void lm_head_fp8_topk_stage1_sm75_kern
         for (int h = 0; h < 2; ++h) {
           if (valid[b][h]) {
             wc[h] = __ldg(reinterpret_cast<const uint2*>(w_base + (2 * b + h) * w_step + k0));
-            sc[h] = onecat::lm_topk::slice_scale(__ldg(a.scales + s_off[b][h] + slice));
+            sc[h] = onecat::sm70::e8m0_block_factor(__ldg(a.scales + s_off[b][h] + slice));
           }
         }
-        half2 lo[2][4];
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          fp8x4_linear_to_half2x2_unscaled(wc[h].x, lo[h][0], lo[h][1]);
-          fp8x4_linear_to_half2x2_unscaled(wc[h].y, lo[h][2], lo[h][3]);
-        }
         float blk[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-        for (int s = 0; s < 4; ++s) {
-          mma_m16n8k8_f16_f32(blk, as_u32(lo[0][s]), as_u32(lo[1][s]), word(xq, s));
-        }
+        mma_fp8_block(blk, expand_fp8_block(wc[0]), expand_fp8_block(wc[1]), xq);
         total[b][0] = fmaf(blk[0], sc[0], total[b][0]);
         total[b][1] = fmaf(blk[1], sc[0], total[b][1]);
         total[b][2] = fmaf(blk[2], sc[1], total[b][2]);

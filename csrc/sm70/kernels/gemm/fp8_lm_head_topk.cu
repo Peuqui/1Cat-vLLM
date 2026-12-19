@@ -86,7 +86,7 @@ __global__ __launch_bounds__(kThreads, 2) void lm_head_fp8_topk_stage1_sm70_kern
           // streaming (__ldcs) loads fetched them twice from DRAM (ncu: +29 % bytes).
           wc[0] = __ldg(reinterpret_cast<const uint4*>(w_row[h] + k0));
           wc[1] = __ldg(reinterpret_cast<const uint4*>(w_row[h] + k0) + 1);
-          sc = onecat::lm_topk::slice_scale(__ldg(s_row[h] + slice));
+          sc = onecat::sm70::e8m0_block_factor(__ldg(s_row[h] + slice));
         }
         MmaAcc8 blk;
         blk.zero();

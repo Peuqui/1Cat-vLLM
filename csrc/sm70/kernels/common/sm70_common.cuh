@@ -345,6 +345,16 @@ __host__ __device__ __forceinline__ float e8m0_to_f32(uint8_t b) {
 #endif
 }
 
+// The unscaled FP8 -> FP16 conversions (fp8x4_linear_to_half2x2_unscaled,
+// fp8x8_qpn8_to_half2x4_unscaled) yield the weight divided by 256 (exact: only the
+// exponent bias differs). The FP32 factor of a scaled K block carries the 256; an
+// E8M0 factor overflows to inf only for e >= 247, as the FP32 GEMV does.
+constexpr float kFp8UnscaledGain = 256.0f;
+
+__host__ __device__ __forceinline__ float e8m0_block_factor(uint8_t b) {
+  return e8m0_to_f32(b) * kFp8UnscaledGain;
+}
+
 // ============================================================================
 // Warp & Block Reduction Primitives (SM70-safe, Zero Local Memory)
 // ============================================================================
