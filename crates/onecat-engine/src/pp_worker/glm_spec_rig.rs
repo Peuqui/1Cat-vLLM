@@ -9,6 +9,7 @@
 // variables `rig_paths` names; the tests that use the rig are `#[ignore]`d.
 
 use std::path::PathBuf;
+use std::sync::Barrier;
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
@@ -19,6 +20,12 @@ use onecat_ops::{DeviceBuffer, GraphCache, Session, device_free_vram};
 use onecat_plan::{LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig, test_env};
 use onecat_weights::gguf_dequant::f16_to_f32;
 use onecat_weights::{LoadOptions, WeightArena};
+
+use super::stage_step_spec::{run_standard_sample, run_verify6_sparse_rejection};
+use super::stage_worker::PinnedI32Buf;
+use super::stage_worker::StageSamplerBufs;
+use super::wire::pack_verify_accepts;
+use super::wire_codec::PpStepWire;
 
 /// The state slot of the one sequence the rig serves.
 pub(super) const SLOT: i32 = 0;
@@ -78,6 +85,17 @@ pub(super) struct RoundTimes {
     /// Context commit, host read of the verify tokens and the draft round, up to the drafts on the host.
     pub draft_ms: f64,
     pub commit_ms: f64,
+    /// The engine's rejection step of a sampled round (logits gather, rejection kernel, read-back
+    /// of the accepted tokens), included in neither `verify_ms` nor `draft_ms`; zero when greedy.
+    pub reject_ms: f64,
+}
+
+/// Temperature sampling of a verify round, run by the engine's own rejection step.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Sampling {
+    pub temperature: f32,
+    pub min_p: f32,
+    pub seed: u64,
 }
 
 pub(super) struct Rig {
@@ -89,6 +107,14 @@ pub(super) struct Rig {
     pub margins: bool,
     /// Plain decode steps replay the one-token decode graphs once they are captured.
     pub plain_graph: bool,
+    /// Verify rounds sample (the engine's sparse rejection step) instead of taking the argmax.
+    pub sampling: Option<Sampling>,
+    /// Rounds sampled so far: the sampler's step offset.
+    sampled_rounds: u64,
+    /// The barrier the sampler's state allocation takes (one rank).
+    barrier: Barrier,
+    /// The engine's sampler buffers of the last stage, for the plain sampled step.
+    sampler: StageSamplerBufs,
 }
 
 /// What a step gives back: the greedy token of every row of the last stage, and the drafts.
@@ -98,6 +124,8 @@ pub(super) struct StepResult {
     pub margins: Vec<Top2>,
     pub drafts: Option<Vec<i32>>,
     pub times: RoundTimes,
+    /// Tokens the engine's rejection step kept (`tokens[..kept]`), for a sampled round.
+    pub sampled_kept: Option<usize>,
 }
 
 fn ms(since: Instant) -> f64 {
@@ -142,6 +170,30 @@ pub(super) fn accepted_count(input: &[i32], output: &[i32]) -> usize {
         accepted += 1;
     }
     accepted
+}
+
+/// The wire step the engine's rejection sampler reads for a verify round of one sequence.
+fn sampled_step(input: &StepInput, sampling: &Sampling, round: u64) -> PpStepWire {
+    PpStepWire {
+        input: input.clone(),
+        graph_bucket: None,
+        temperatures: vec![sampling.temperature],
+        top_ps: vec![1.0],
+        top_ks: vec![-1],
+        min_ps: vec![sampling.min_p],
+        repetition_penalties: Vec::new(),
+        presence_penalties: Vec::new(),
+        frequency_penalties: Vec::new(),
+        logit_bias: Vec::new(),
+        token_mask_bitmasks: Vec::new(),
+        want_logprobs: Vec::new(),
+        top_logprobs: Vec::new(),
+        restore_state_copies: Vec::new(),
+        save_state_copies: Vec::new(),
+        all_greedy: false,
+        seeds: vec![sampling.seed],
+        step_offset: round,
+    }
 }
 
 /// The two best tokens of an output row and their logits.
@@ -275,12 +327,20 @@ impl Rig {
         let last = &stages[STAGES - 1];
         last.sess.bind_thread()?;
         let tokens = last.sess.alloc_zeroed(8 * 4, last.sess.compute_stream())?;
+        let sampler = StageSamplerBufs {
+            d_out_tokens: last.sess.alloc_zeroed(64 * 4, last.sess.compute_stream())?,
+            h_out_tokens: PinnedI32Buf::new_zeroed(64)?,
+        };
         Ok(Self {
             stages,
             tokens,
             vocab: cfg.vocab_size,
             margins: false,
             plain_graph: false,
+            sampling: None,
+            sampled_rounds: 0,
+            barrier: Barrier::new(1),
+            sampler,
         })
     }
 
@@ -395,6 +455,8 @@ impl Rig {
         let mut out = Vec::new();
         let mut margins = Vec::new();
         let plain_graph = self.plain_graph;
+        let (sampling, vocab) = (self.sampling, self.vocab);
+        let mut sampled_kept = None;
         for index in 0..STAGES {
             let last = index == STAGES - 1;
             let stage = &mut self.stages[index];
@@ -449,6 +511,40 @@ impl Rig {
                 continue;
             }
             let rows = if role == Role::Verify { tokens } else { 1 };
+            if let (Some(sampling), true, Role::Verify) = (sampling, drafted, role) {
+                // The engine's non-greedy verify: rejection sampling over the gathered logits,
+                // then the context commit and the draft round from the accepted anchor.
+                let spec = stage.runner.speculator().context("no speculator")?;
+                spec.materialize_verify_logits_fp16(sess, tokens as i32, stream)?;
+                let step = sampled_step(input, &sampling, self.sampled_rounds);
+                self.sampled_rounds += 1;
+                let started = Instant::now();
+                let (counts, accepted, _) = run_verify6_sparse_rejection(
+                    0,
+                    1,
+                    sess,
+                    None,
+                    &self.barrier,
+                    &stage.runner,
+                    &step,
+                    tokens,
+                    vocab as i32,
+                    stream,
+                )?;
+                times.reject_ms = ms(started);
+                let (kept, kept_tokens, anchors, positions, slots, _, _) =
+                    pack_verify_accepts(&step, &counts, &accepted, 1, tokens);
+                let started = Instant::now();
+                let spec = stage.runner.speculator().context("no speculator")?;
+                spec.draft_launch_staged_ctx_commit(sess, staged, stream)?;
+                ticket = spec.draft_enqueue(
+                    sess, None, &anchors, &positions, &slots, DRAFTS, stream, None,
+                )?;
+                times.draft_ms = ms(started);
+                sampled_kept = Some(kept[0] as usize);
+                out = kept_tokens;
+                continue;
+            }
             stage.runner.greedy_argmax_prepared(
                 None,
                 rows as i32,
@@ -493,8 +589,9 @@ impl Rig {
                 let started = Instant::now();
                 let (vtoks, drafts) = ticket.finish_with_vtoks()?;
                 times.draft_ms += ms(started);
+                // A sampled round's ticket carries no verify tokens.
                 ensure!(
-                    vtoks == out,
+                    sampled_kept.is_some() || vtoks == out,
                     "the ticket's verify tokens {vtoks:?} differ from the stage's {out:?}"
                 );
                 Some(drafts)
@@ -506,6 +603,7 @@ impl Rig {
             margins,
             drafts,
             times,
+            sampled_kept,
         })
     }
 
@@ -566,6 +664,107 @@ impl Rig {
             .collect())
     }
 
+    /// The FP16 logits of the last stage's first `rows` output rows of the step that ran last.
+    pub(super) fn full_logits(&self, rows: usize) -> Result<Vec<Vec<f32>>> {
+        let stage = &self.stages[STAGES - 1];
+        stage.sess.bind_thread()?;
+        let bits = read_logits(&stage.runner, stage.sess.compute_stream(), rows, self.vocab)?;
+        Ok(bits
+            .chunks(self.vocab)
+            .map(|row| row.iter().map(|&b| f16_to_f32(b)).collect())
+            .collect())
+    }
+
+    /// The engine's rejection step on the logits of the verify forward that ran last (`tokens`
+    /// from `position`), once per seed. Returns, per seed, the tokens kept and their list.
+    pub(super) fn rejection_samples(
+        &mut self,
+        tokens: &[i32],
+        position: usize,
+        temperature: f32,
+        min_p: f32,
+        seeds: &[u64],
+    ) -> Result<Vec<Vec<i32>>> {
+        let stage = &self.stages[STAGES - 1];
+        stage.sess.bind_thread()?;
+        let stream = stage.sess.compute_stream();
+        let input = step_input(tokens, position, false);
+        let mut samples = Vec::with_capacity(seeds.len());
+        for &seed in seeds {
+            let step = sampled_step(
+                &input,
+                &Sampling {
+                    temperature,
+                    min_p,
+                    seed,
+                },
+                0,
+            );
+            let (counts, accepted, _) = run_verify6_sparse_rejection(
+                0,
+                1,
+                &stage.sess,
+                None,
+                &self.barrier,
+                &stage.runner,
+                &step,
+                tokens.len(),
+                self.vocab as i32,
+                stream,
+            )?;
+            let (_, kept, ..) = pack_verify_accepts(&step, &counts, &accepted, 1, tokens.len());
+            samples.push(kept);
+        }
+        Ok(samples)
+    }
+
+    /// The engine's standard sampler on the logits of the plain step that ran last, once per seed.
+    pub(super) fn standard_samples(
+        &mut self,
+        token: i32,
+        position: usize,
+        temperature: f32,
+        min_p: f32,
+        seeds: &[u64],
+    ) -> Result<Vec<i32>> {
+        let stage = &mut self.stages[STAGES - 1];
+        stage.sess.bind_thread()?;
+        let stream = stage.sess.compute_stream();
+        let input = step_input(&[token], position, false);
+        let mut samples = Vec::with_capacity(seeds.len());
+        for &seed in seeds {
+            let step = sampled_step(
+                &input,
+                &Sampling {
+                    temperature,
+                    min_p,
+                    seed,
+                },
+                0,
+            );
+            run_standard_sample(
+                0,
+                1,
+                &stage.sess,
+                None,
+                &self.barrier,
+                &mut stage.runner,
+                &self.sampler,
+                &step,
+                self.vocab as i32,
+                false,
+                stream,
+            )?;
+            let mut out = [0i32; 1];
+            self.sampler
+                .d_out_tokens
+                .copy_to_host_slice(&mut out, stream)?;
+            ops_mem::stream_sync(stream)?;
+            samples.push(out[0]);
+        }
+        Ok(samples)
+    }
+
     /// Verifies `tokens` (the anchor and its drafts) from `position` and commits on every stage what
     /// the target accepted, or only the first `keep` tokens when given. Returns the result and the
     /// number of tokens kept.
@@ -578,7 +777,9 @@ impl Rig {
     ) -> Result<(StepResult, usize)> {
         let input = step_input(tokens, position, false);
         let mut result = self.run(&input, Role::Verify, drafted)?;
-        let kept = keep.unwrap_or_else(|| accepted_count(tokens, &result.tokens));
+        let kept = keep
+            .or(result.sampled_kept)
+            .unwrap_or_else(|| accepted_count(tokens, &result.tokens));
         let started = Instant::now();
         for stage in &mut self.stages {
             stage.sess.bind_thread()?;

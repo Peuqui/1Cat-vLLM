@@ -11,6 +11,8 @@ mod coordinator;
 #[cfg(test)]
 mod glm_profile_tests;
 #[cfg(test)]
+mod glm_sampling_tests;
+#[cfg(test)]
 mod glm_spec_rig;
 #[cfg(test)]
 mod glm_spec_tests;

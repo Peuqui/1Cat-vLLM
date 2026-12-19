@@ -30,10 +30,12 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use onecat_plan::test_env;
+use onecat_models::glm5::glm_spec_profile_with;
+use onecat_plan::{VerifyLengthConfig, test_env};
 use tokenizers::Tokenizer;
 
-use super::glm_spec_rig::{DRAFTS, Rig, RigPaths, RoundTimes, Top2, rig_paths};
+use super::glm_spec_rig::{DRAFTS, Rig, RigPaths, RoundTimes, SLOT, Sampling, Top2, rig_paths};
+use super::verify_policy::SpecRuntime;
 
 const GENERATED: usize = 200;
 /// Logits per position that `teacher_forced_logits` keeps.
@@ -54,7 +56,7 @@ const PROMPT: &str = "Explain, step by step, how pipeline-parallel inference spl
 
 /// The prompts of the acceptance series: German, English, code and mathematics, each as an
 /// instruction a user would give a chat model.
-const PROMPTS: [(&str, &str); 12] = [
+pub(super) const PROMPTS: [(&str, &str); 12] = [
     (
         "de-explain",
         "Erkläre in einfachen Worten, wie ein Kühlschrank funktioniert.",
@@ -106,11 +108,11 @@ const PROMPTS: [(&str, &str); 12] = [
 ];
 
 /// The chat form of a user turn with the generation prompt (thinking on), as the checkpoint's chat template renders it.
-fn chat_turn(text: &str) -> String {
+pub(super) fn chat_turn(text: &str) -> String {
     format!("[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>{text}<|assistant|><think>")
 }
 
-fn encode(paths: &RigPaths, text: &str) -> Result<Vec<i32>> {
+pub(super) fn encode(paths: &RigPaths, text: &str) -> Result<Vec<i32>> {
     let tokenizer = Tokenizer::from_file(paths.checkpoint.join("tokenizer.json"))
         .map_err(|err| anyhow::anyhow!("tokenizer: {err}"))?;
     let ids: Vec<i32> = tokenizer
@@ -200,11 +202,17 @@ impl Sequence {
         self.prompt_len + self.tokens.len() - 1
     }
 
-    /// One round: the anchor and the drafts verified, the accepted tokens kept. Returns the tokens kept
-    /// and the times.
+    /// One round that verifies every draft of the block.
     fn round(&mut self, rig: &mut Rig) -> Result<(usize, RoundTimes)> {
+        self.round_verifying(rig, DRAFTS)
+    }
+
+    /// One round: the anchor and the first `verified` drafts verified, the accepted tokens kept.
+    /// Returns the tokens kept and the times.
+    fn round_verifying(&mut self, rig: &mut Rig, verified: usize) -> Result<(usize, RoundTimes)> {
         let mut input = vec![self.tokens[self.tokens.len() - 1]];
-        input.extend(self.drafts.take().context("the drafter gave no drafts")?);
+        let drafts = self.drafts.take().context("the drafter gave no drafts")?;
+        input.extend_from_slice(&drafts[..verified]);
         let (result, kept) = rig.verify_round(&input, self.anchor(), true, None)?;
         self.tokens.extend_from_slice(&result.tokens[..kept]);
         self.tops
@@ -279,6 +287,8 @@ fn profile_windows_for_nsys() -> Result<()> {
 struct PromptRun {
     label: String,
     accepted: Vec<usize>,
+    /// Drafts verified in each round.
+    verified: Vec<usize>,
     times: Vec<RoundTimes>,
     ended: bool,
     /// The generated tokens (the first comes from the prefill) and the gap between the two best
@@ -302,12 +312,13 @@ impl PromptRun {
     }
 
     fn round_ms(&self) -> f64 {
-        mean(
-            self.times.iter().map(|t| {
-                t.verify_ms.iter().sum::<f64>() + t.handover_ms + t.draft_ms + t.commit_ms
-            }),
-        )
-        .0
+        mean(self.times.iter().map(round_wall_ms)).0
+    }
+
+    /// Tokens kept over the wall time of all rounds (tok/s, more is better).
+    fn tokens_per_second(&self) -> f64 {
+        let tokens = self.accepted.len() + self.accepted.iter().sum::<usize>();
+        1000.0 * tokens as f64 / self.times.iter().map(round_wall_ms).sum::<f64>()
     }
 
     fn line(&self) -> String {
@@ -315,12 +326,14 @@ impl PromptRun {
             .map(|p| format!("{:.2}", self.share(p)))
             .collect();
         format!(
-            "{:>24}: {:3} rounds, {:.2} tokens per round, share of rounds accepting draft 1..{DRAFTS} [{}], round {:.1} ms{}",
+            "{:>24}: {:3} rounds, {:.2} tokens per round, share of rounds accepting draft 1..{DRAFTS} [{}], round {:.1} ms, {:.1} tok/s, {:.2} drafts verified{}",
             self.label,
             self.accepted.len(),
             self.tokens_per_round(),
             shares.join(", "),
             self.round_ms(),
+            self.tokens_per_second(),
+            self.verified.iter().sum::<usize>() as f64 / self.rounds(),
             if self.ended {
                 ", the model ended the turn"
             } else {
@@ -330,25 +343,46 @@ impl PromptRun {
     }
 }
 
-fn run_prompt(rig: &mut Rig, label: &str, prompt: &[i32], end_ids: &[i32]) -> Result<PromptRun> {
+fn run_prompt(
+    rig: &mut Rig,
+    policy: &mut SpecRuntime,
+    label: &str,
+    prompt: &[i32],
+    end_ids: &[i32],
+) -> Result<PromptRun> {
+    policy.reset_slot(SLOT);
     let mut sequence = Sequence::start(rig, prompt, true)?;
     let mut run = PromptRun {
         label: label.to_string(),
         accepted: Vec::new(),
+        verified: Vec::new(),
         times: Vec::new(),
         ended: false,
         tokens: Vec::new(),
         gaps: Vec::new(),
     };
     while sequence.tokens.len() < GENERATED + 1 {
-        let (kept, times) = sequence.round(rig)?;
+        let verify_k = policy.verify_k_for(&[SLOT])?;
+        let (kept, times) = sequence.round_verifying(rig, verify_k - 1)?;
+        policy.observe(SLOT, kept, verify_k);
         run.accepted.push(kept - 1);
+        run.verified.push(verify_k - 1);
         run.times.push(times);
     }
     run.ended = sequence.tokens.iter().any(|t| end_ids.contains(t));
     run.gaps = sequence.tops.iter().map(|top| top.map(|t| t.gap)).collect();
     run.tokens = sequence.tokens;
     Ok(run)
+}
+
+/// Wall time (ms) of one round: verify on every stage, handover, rejection step of a sampled
+/// round, draft and commit.
+fn round_wall_ms(times: &RoundTimes) -> f64 {
+    times.verify_ms.iter().sum::<f64>()
+        + times.handover_ms
+        + times.reject_ms
+        + times.draft_ms
+        + times.commit_ms
 }
 
 fn std_dev(values: &[f64]) -> f64 {
@@ -358,9 +392,9 @@ fn std_dev(values: &[f64]) -> f64 {
 
 /// The runs of one prompt form, per prompt and together: the mean over the prompts with the
 /// standard deviation between them, and the figures of all rounds pooled.
-fn summarize(form: &str, runs: &[PromptRun]) {
+fn summarize(form: &str, mode: &str, runs: &[PromptRun]) {
     eprintln!(
-        "--- {form}: {} prompts, {GENERATED} tokens each, greedy, {DRAFTS} drafts per round ---",
+        "--- {form}: {} prompts, {GENERATED} tokens each, {mode}, {DRAFTS} drafts per round ---",
         runs.len()
     );
     for run in runs {
@@ -398,6 +432,45 @@ fn summarize(form: &str, runs: &[PromptRun]) {
         1.0 + drafts as f64 / rounds,
         pooled.join(", ")
     );
+    let wall: f64 = runs
+        .iter()
+        .flat_map(|r| r.times.iter())
+        .map(round_wall_ms)
+        .sum();
+    eprintln!(
+        "{form}, all {rounds} rounds pooled: {:.1} tok/s (more is better), round {:.1} ms (lower is better), rejection step {:.2} ms per round",
+        1000.0 * (rounds + drafts as f64) / wall,
+        wall / rounds,
+        runs.iter()
+            .flat_map(|r| r.times.iter())
+            .map(|t| t.reject_ms)
+            .sum::<f64>()
+            / rounds
+    );
+    // Per verified width: how often it ran, what a round took and what it kept.
+    for width in 1..=DRAFTS {
+        let rounds_at: Vec<(usize, f64)> = runs
+            .iter()
+            .flat_map(|r| {
+                r.verified
+                    .iter()
+                    .zip(&r.accepted)
+                    .zip(&r.times)
+                    .filter(move |&((&v, _), _)| v == width)
+                    .map(|((_, &a), t)| (a, round_wall_ms(t)))
+            })
+            .collect();
+        if rounds_at.is_empty() {
+            continue;
+        }
+        let count = rounds_at.len() as f64;
+        eprintln!(
+            "{form}, verified {width} drafts: {} rounds, round {:.2} ms (lower is better), {:.2} tokens per round",
+            rounds_at.len(),
+            rounds_at.iter().map(|r| r.1).sum::<f64>() / count,
+            1.0 + rounds_at.iter().map(|r| r.0).sum::<usize>() as f64 / count
+        );
+    }
 }
 
 /// One record per prompt in the texts file: a header line `### <form> | <label>`, the token ids,
@@ -437,7 +510,6 @@ fn acceptance_over_mixed_prompts() -> Result<()> {
     let paths = rig_paths()?;
     let tokenizer = Tokenizer::from_file(paths.checkpoint.join("tokenizer.json"))
         .map_err(|err| anyhow::anyhow!("tokenizer: {err}"))?;
-    let mut texts = std::io::BufWriter::new(std::fs::File::create(&texts_path)?);
     let mut rig = Rig::load(&paths, DRAFTS, true)?;
     rig.margins = std::env::var_os("ACCEPTANCE_MARGINS").is_some();
     rig.capture_verify_graphs()?;
@@ -448,18 +520,124 @@ fn acceptance_over_mixed_prompts() -> Result<()> {
         ("plain text", |text| text.to_string()),
         ("chat turn with thinking", chat_turn),
     ];
-    for (form, render) in forms {
-        let mut runs = Vec::new();
-        for (label, text) in PROMPTS {
-            let prompt = encode(&paths, &render(text))?;
-            let run = run_prompt(&mut rig, label, &prompt, &end_ids)?;
-            eprintln!("{}", run.line());
-            runs.push(run);
+    // The arms run one after the other on the loaded rig, so an A/B/A/B shares its boot.
+    for arm in acceptance_arms()? {
+        let mut texts =
+            std::io::BufWriter::new(std::fs::File::create(texts_path.with_file_name(format!(
+                "{}.{}.txt",
+                texts_path
+                    .file_name()
+                    .context("ACCEPTANCE_TEXTS has no file name")?
+                    .to_string_lossy(),
+                arm.name
+            )))?);
+        let mode = match arm.sampling {
+            Some(s) => format!("sampled (T {}, min_p {})", s.temperature, s.min_p),
+            None => "greedy".to_string(),
+        };
+        let profile = glm_spec_profile_with(DRAFTS, &arm.verify)?;
+        eprintln!(
+            "=== arm {}: {mode}, verify length policy {:?}",
+            arm.name, arm.verify
+        );
+        for (form, render) in forms {
+            let mut runs = Vec::new();
+            for (index, (label, text)) in PROMPTS.iter().enumerate() {
+                let prompt = encode(&paths, &render(text))?;
+                rig.sampling = arm.sampling.map(|s| Sampling {
+                    seed: s.seed + index as u64,
+                    ..s
+                });
+                // A fresh policy per prompt: the state slot's history belongs to one sequence.
+                let mut policy = SpecRuntime::new(profile.clone(), true);
+                let run = run_prompt(&mut rig, &mut policy, label, &prompt, &end_ids)?;
+                eprintln!("{}", run.line());
+                runs.push(run);
+            }
+            summarize(&format!("{} / {form}", arm.name), &mode, &runs);
+            write_texts(&mut texts, &tokenizer, form, &runs)?;
         }
-        summarize(form, &runs);
-        write_texts(&mut texts, &tokenizer, form, &runs)?;
     }
     Ok(())
+}
+
+/// One arm of an acceptance run.
+struct Arm {
+    name: String,
+    verify: VerifyLengthConfig,
+    sampling: Option<Sampling>,
+}
+
+/// The arms of an acceptance run, `ACCEPTANCE_ARMS=<name>/<verify>/<sampling>;...`: `<verify>` as
+/// in `parse_verify_config`, `<sampling>` is `<temperature>:<min_p>:<seed>` or `-` for greedy.
+/// Default: one greedy arm `full` that verifies the whole block in every round (the rig before
+/// the policy existed).
+fn acceptance_arms() -> Result<Vec<Arm>> {
+    let Ok(text) = std::env::var("ACCEPTANCE_ARMS") else {
+        return Ok(vec![Arm {
+            name: "full".to_string(),
+            verify: VerifyLengthConfig {
+                forced_tokens: Some(DRAFTS),
+                ..VerifyLengthConfig::default()
+            },
+            sampling: None,
+        }]);
+    };
+    text.split(';')
+        .map(|arm| {
+            let parts: Vec<&str> = arm.split('/').collect();
+            ensure!(
+                parts.len() == 3,
+                "ACCEPTANCE_ARMS entry {arm} is not <name>/<verify>/<sampling>"
+            );
+            let sampling = if parts[2] == "-" {
+                None
+            } else {
+                let fields: Vec<&str> = parts[2].split(':').collect();
+                ensure!(
+                    fields.len() == 3,
+                    "sampling {} is not <temperature>:<min_p>:<seed>",
+                    parts[2]
+                );
+                Some(Sampling {
+                    temperature: fields[0].parse()?,
+                    min_p: fields[1].parse()?,
+                    seed: fields[2].parse()?,
+                })
+            };
+            Ok(Arm {
+                name: parts[0].to_string(),
+                verify: parse_verify_config(parts[1])?,
+                sampling,
+            })
+        })
+        .collect()
+}
+
+/// `key=value,...` over the fields of `VerifyLengthConfig` (`min_tokens`, `initial_tokens`,
+/// `forced_tokens`, `ema_alpha`, `prior_conditional_acceptance`, `prior_weight`,
+/// `verify_cost_ratio`, `switch_margin`).
+fn parse_verify_config(text: &str) -> Result<VerifyLengthConfig> {
+    let mut config = VerifyLengthConfig::default();
+    for pair in text.split(',') {
+        let (key, value) = pair
+            .split_once('=')
+            .with_context(|| format!("verify setting {pair} is not key=value"))?;
+        match key {
+            "min_tokens" => config.min_tokens = Some(value.parse()?),
+            "initial_tokens" => config.initial_tokens = Some(value.parse()?),
+            "forced_tokens" => config.forced_tokens = Some(value.parse()?),
+            "ema_alpha" => config.ema_alpha = Some(value.parse()?),
+            "prior_conditional_acceptance" => {
+                config.prior_conditional_acceptance = Some(value.parse()?);
+            }
+            "prior_weight" => config.prior_weight = Some(value.parse()?),
+            "verify_cost_ratio" => config.verify_cost_ratio = Some(value.parse()?),
+            "switch_margin" => config.switch_margin = Some(value.parse()?),
+            other => anyhow::bail!("verify settings have no field {other}"),
+        }
+    }
+    Ok(config)
 }
 
 /// The prompts of a texts file written by `write_texts`: (form, label, generated tokens).
