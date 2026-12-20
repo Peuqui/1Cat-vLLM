@@ -4,6 +4,7 @@
 
 use onecat_models::deepseek_v41::dspark_spec_profile;
 use onecat_models::{SpecProfile, VerifyWidths};
+use onecat_plan::VerifyLengthConfig;
 
 use super::adaptive_verify::{
     SpecSlotState, draft_block_of, resolve_step_graph_and_xfer, verify_graph_key,
@@ -121,9 +122,30 @@ fn stop_tokens_come_from_the_profile() {
     assert!(!profile.is_stop_token(128805));
 }
 
+fn glm_profile() -> SpecProfile {
+    let params = VerifyLengthConfig {
+        verify_cost_ratio: Some(0.119),
+        ..VerifyLengthConfig::default()
+    }
+    .resolve(6)
+    .unwrap();
+    SpecProfile::new(
+        7,
+        32,
+        vec![1, 2, 4],
+        vec![],
+        VerifyWidths::PerSequence(params),
+    )
+    .unwrap()
+}
+
 #[test]
 fn track_a_verifies_the_full_block_for_every_profile() {
-    for profile in [dspark_spec_profile().unwrap(), wide_profile()] {
+    for profile in [
+        dspark_spec_profile().unwrap(),
+        glm_profile(),
+        wide_profile(),
+    ] {
         let full = profile.verify_k();
         let mut runtime = SpecRuntime::new(profile, false);
         assert_eq!(runtime.verify_k_for(&[3]), full);
@@ -149,9 +171,34 @@ fn batch_table_profile_keeps_the_1690_widths_by_batch_size() {
 }
 
 #[test]
-fn a_round_over_a_sequence_without_state_slot_is_a_wiring_error() {
-    let mut runtime = SpecRuntime::new(dspark_spec_profile().unwrap(), true);
-    runtime.observe(-1, 1, 6);
+fn per_sequence_profile_narrows_one_sequence_and_resets_with_its_slot() {
+    let mut runtime = SpecRuntime::new(glm_profile(), true);
+    assert_eq!(
+        runtime.verify_k_for(&[5]),
+        7,
+        "unseen sequence verifies the full block"
+    );
+    for _ in 0..30 {
+        let verify_k = runtime.verify_k_for(&[5]);
+        runtime.observe(5, 1, verify_k);
+    }
+    assert!(
+        runtime.verify_k_for(&[5]) < 7,
+        "persistent rejection shortens the verify"
+    );
+    assert_eq!(
+        runtime.verify_k_for(&[5, 6]),
+        7,
+        "a batch of several keeps one full length"
+    );
+    assert_eq!(
+        runtime.verify_k_for(&[6]),
+        7,
+        "another sequence is unaffected"
+    );
+    runtime.reset_slot(5);
+    assert_eq!(runtime.verify_k_for(&[5]), 7, "a reused slot starts over");
+    runtime.observe(-1, 1, 7);
     runtime.reset_slot(-1);
     assert_eq!(SpecRuntime::slot_ids(&[5, 0]).unwrap(), vec![5, 0]);
     assert!(

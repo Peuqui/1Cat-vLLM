@@ -3,9 +3,9 @@
 // policy that picks each round's verify width.
 
 use anyhow::{Result, anyhow, bail};
-use onecat_models::SpecProfile;
+use onecat_models::{SpecProfile, VerifyWidths};
 
-use crate::scheduler::{AdaptiveSpecController, VerifyWidthPolicy};
+use crate::scheduler::{AdaptiveSpecController, ThroughputController, VerifyWidthPolicy};
 
 use super::adaptive_verify::AdaptiveVerifyController;
 
@@ -61,10 +61,15 @@ impl SpecRuntime {
     /// Without `spec_dynamic` (Track A) every round verifies the full draft block; with it the
     /// profile's width rule decides.
     pub(super) fn new(profile: SpecProfile, spec_dynamic: bool) -> Self {
-        let policy: Box<dyn VerifyWidthPolicy> = if spec_dynamic {
-            Box::new(AdaptiveVerifyController::new(profile.clone()))
-        } else {
+        let policy: Box<dyn VerifyWidthPolicy> = if !spec_dynamic {
             Box::new(AdaptiveSpecController::new(profile.draft_block(), false))
+        } else {
+            match profile.widths() {
+                VerifyWidths::BatchBreakpoints { .. } => {
+                    Box::new(AdaptiveVerifyController::new(profile.clone()))
+                }
+                VerifyWidths::PerSequence(params) => Box::new(ThroughputController::new(*params)),
+            }
         };
         Self { profile, policy }
     }

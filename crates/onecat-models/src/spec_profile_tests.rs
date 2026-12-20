@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Unit tests for the model-neutral speculator profile.
 
+use onecat_plan::VerifyLengthConfig;
+
 use super::{SpecProfile, VerifyWidths};
 use crate::deepseek_v41::dspark_spec_profile;
 
@@ -147,11 +149,68 @@ fn invalid_profiles_fail_loudly() {
     assert!(bad_buckets.is_err(), "buckets must ascend strictly");
 }
 
+fn per_sequence_profile(verify_k: usize, min_tokens: usize) -> anyhow::Result<SpecProfile> {
+    let params = VerifyLengthConfig {
+        min_tokens: Some(min_tokens),
+        verify_cost_ratio: Some(0.119),
+        ..VerifyLengthConfig::default()
+    }
+    .resolve(6)?;
+    SpecProfile::new(
+        verify_k,
+        32,
+        vec![1, 2, 4],
+        vec![],
+        VerifyWidths::PerSequence(params),
+    )
+}
+
 #[test]
-fn drafts_follow_the_verified_length_of_the_round() {
-    let p = breakpoint_profile(7, vec![(1, 6), (8, 3)]).unwrap();
-    assert_eq!(p.draft_steps_after(7), 6);
-    assert_eq!(p.draft_steps_after(4), 3);
-    assert_eq!(p.draft_steps_after(2), 1);
-    assert_eq!(p.draft_steps_after(1), 1, "at least one draft");
+fn per_sequence_policy_captures_the_graph_shapes_of_n_2_to_7() {
+    let p = per_sequence_profile(7, 1).unwrap();
+    assert_eq!(
+        p.draft_width(1, true),
+        6,
+        "the width comes from the policy, not the batch size"
+    );
+    assert_eq!(p.capture_shapes(false), vec![(1, 7), (2, 7), (4, 7)]);
+    let dynamic = p.capture_shapes(true);
+    assert_eq!(&dynamic[..3], &[(1, 7), (2, 7), (4, 7)]);
+    // A lone sequence verifies 1..=5 drafts, i.e. queries of 2..=6 rows, besides the full 7.
+    assert_eq!(&dynamic[3..], &[(1, 2), (1, 3), (1, 4), (1, 5), (1, 6)]);
+    let narrower = per_sequence_profile(7, 3).unwrap().capture_shapes(true);
+    assert_eq!(
+        &narrower[3..],
+        &[(1, 4), (1, 5), (1, 6)],
+        "never below the minimum length"
+    );
+}
+
+#[test]
+fn per_sequence_policy_must_cover_exactly_the_draft_block() {
+    assert!(
+        per_sequence_profile(6, 1).is_err(),
+        "policy of 6 drafts on a block of 5"
+    );
+    assert!(
+        per_sequence_profile(8, 1).is_err(),
+        "policy of 6 drafts on a block of 7"
+    );
+}
+
+#[test]
+fn per_sequence_policy_drafts_the_full_block_whatever_the_round_verified() {
+    let per_sequence = per_sequence_profile(7, 1).unwrap();
+    for verify_k in 2..=7 {
+        assert_eq!(
+            per_sequence.draft_steps_after(verify_k),
+            6,
+            "a shorter verify must not shorten the drafts the next, possibly longer, round needs"
+        );
+    }
+    let breakpoints = breakpoint_profile(7, vec![(1, 6), (8, 3)]).unwrap();
+    assert_eq!(breakpoints.draft_steps_after(7), 6);
+    assert_eq!(breakpoints.draft_steps_after(4), 3);
+    assert_eq!(breakpoints.draft_steps_after(2), 1);
+    assert_eq!(breakpoints.draft_steps_after(1), 1, "at least one draft");
 }

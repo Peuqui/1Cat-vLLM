@@ -46,6 +46,9 @@ pub mod scheduler_config;
 mod scratch_layout;
 #[cfg(test)]
 mod scratch_layout_tests;
+mod spec_policy;
+#[cfg(test)]
+mod spec_policy_tests;
 pub mod state_pool_budget;
 pub mod vision_switch;
 mod vram_budget;
@@ -116,6 +119,7 @@ pub use scratch_layout::{
     PersistentScratch, PhasedScratch, SCRATCH_ALIGN, ScratchLayout, ScratchLife, ScratchPhase,
     ScratchPlacement, ScratchSlot, ScratchSteps, scratch_aligned,
 };
+pub use spec_policy::{ThroughputRule, VerifyLengthConfig, VerifyLengthParams};
 pub use state_pool_budget::{
     MAX_L1_LARGE_STATE_SLOTS, MAX_L1_SMALL_STATE_SLOTS, MAX_L2_HOST_STATE_SLOTS, PrefixStateBudget,
     PrefixStateKind, SWA_HOST_META_HEADER_BYTES, compute_safe_host_ram_bytes,
