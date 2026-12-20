@@ -32,6 +32,8 @@ mod pack_dsv41_dspark;
 mod pack_dsv41_layers;
 pub mod pack_engram;
 pub mod pack_gemma4;
+pub mod pack_glm5;
+mod pack_glm5_layers;
 pub mod pack_inkling2;
 pub mod pack_mistral5;
 mod pack_mistral5_layers;
@@ -102,6 +104,7 @@ pub use pack_engram::{
     ENGRAM_ROW_BYTES, EngramLayerStats, EngramPackOptions, EngramPackStats, pack_engram_sidecars,
 };
 pub use pack_gemma4::{Gemma4PackMeta, Gemma4PackOptions, pack_gemma4_to_onecw};
+pub use pack_glm5::{Glm5PackOptions, pack_glm5_stage};
 pub use pack_inkling2::{Inkling2PackOptions, pack_inkling2_to_onecw};
 pub use pack_mistral5::{Mistral5PackOptions, pack_mistral5_to_onecw, shard_gdp_householder_rows};
 pub use pack_muse_glimmer::{
