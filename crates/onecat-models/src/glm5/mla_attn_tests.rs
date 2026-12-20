@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: Apache-2.0
+// Shared helpers of the latent MLA attention tests (`mla_attn_int8_tests.rs`: NoPE, K == V, no
+// window, no sink): the independent CPU reference, the top-k lists and the cache geometry. Also the
+// GPU tests of the head-batched GEMM.
+//
+// Runs on the device `GLM5_TEST_GPU` names (device 0 when unset); no external data. Geometry
+// follows GLM-5.3-Flash (latent 512, 64 heads).
+
+use anyhow::Result;
+use onecat_ops::linear::gemm_fp16_head_batched;
+use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatGemmFp16HeadBatchedDesc};
+use rayon::prelude::*;
+
+use super::test_support::{Lcg, download, halves, random_f16, rel_rms, session, upload};
+
+pub(super) const LATENT: usize = 512;
+pub(super) const BLOCK_SIZE: usize = 16;
+pub(super) const SOFTMAX_SCALE: f32 = 1.0 / 16.0;
+
+/// Cache geometry of a case: sequence `s` holds `seq_len[s]` rows in the physical blocks
+/// `s * max_blocks ..` (shuffled), and every token has a top-k list of `topk` entries.
+pub(super) struct Shape {
+    pub(super) seq_len: Vec<usize>,
+    pub(super) max_blocks: usize,
+    pub(super) topk: usize,
+}
+
+/// One token of the batch: its sequence, its position and its top-k list.
+pub(super) struct Token {
+    pub(super) seq: usize,
+    pub(super) pos: usize,
+    pub(super) topk: Vec<i32>,
+}
+
+/// Top-k list of a token: visible positions in a scrambled order, then -1 and future positions.
+pub(super) fn topk_list(rng: &mut Lcg, pos: usize, topk: usize) -> Vec<i32> {
+    let mut list: Vec<i32> = (0..=pos as i32).collect();
+    for i in (1..list.len()).rev() {
+        list.swap(i, (rng.next() as usize) % (i + 1));
+    }
+    list.truncate(topk - 4);
+    list.extend([-1, pos as i32 + 1, pos as i32 + 5, -1]);
+    list.resize(topk, -1);
+    list
+}
+
+pub(super) fn reference(
+    q: &[f32],
+    latent: &[Vec<f32>],
+    tokens: &[Token],
+    heads: usize,
+) -> Vec<f32> {
+    let mut out = vec![0f32; tokens.len() * heads * LATENT];
+    out.par_chunks_mut(LATENT).enumerate().for_each(|(i, dst)| {
+        let token = &tokens[i / heads];
+        let visible: Vec<usize> = token
+            .topk
+            .iter()
+            .filter(|&&k| k >= 0 && (k as usize) <= token.pos)
+            .map(|&k| k as usize)
+            .collect();
+        let qh = &q[i * LATENT..][..LATENT];
+        let scores: Vec<f32> = visible
+            .iter()
+            .map(|&k| {
+                let key = &latent[token.seq][k * LATENT..][..LATENT];
+                qh.iter().zip(key).map(|(a, b)| a * b).sum::<f32>() * SOFTMAX_SCALE
+            })
+            .collect();
+        let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let weights: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
+        let norm: f32 = weights.iter().sum();
+        for (&k, w) in visible.iter().zip(&weights) {
+            let key = &latent[token.seq][k * LATENT..][..LATENT];
+            for (d, v) in dst.iter_mut().zip(key) {
+                *d += w / norm * v;
+            }
+        }
+    });
+    out
+}
+
+/// `out[t, h, :n] = x[t, h, :k] @ w[h]` in f32 on the host.
+fn head_batched_reference(
+    x: &[f32],
+    w: &[f32],
+    m: usize,
+    heads: usize,
+    k: usize,
+    n: usize,
+) -> Vec<f32> {
+    let mut out = vec![0f32; m * heads * n];
+    for t in 0..m {
+        for h in 0..heads {
+            let xv = &x[(t * heads + h) * k..][..k];
+            let wh = &w[h * k * n..][..k * n];
+            let dst = &mut out[(t * heads + h) * n..][..n];
+            for (i, &xi) in xv.iter().enumerate() {
+                for (d, &wv) in dst.iter_mut().zip(&wh[i * n..][..n]) {
+                    *d += xi * wv;
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+#[ignore = "needs a GPU: run with --ignored"]
+fn head_batched_gemm_matches_the_cpu_reference() -> Result<()> {
+    let sess = session()?;
+    let mut rng = Lcg(0x2545_f491_4f6c_dd1d);
+    // The two absorbed MLA projections of GLM-5.3-Flash (64 heads), decode and prefill rows, and
+    // a head count that is no power of two.
+    for (heads, k, n) in [(64, 256, 512), (64, 512, 256), (12, 256, 512)] {
+        for m in [1, 7, 90] {
+            let x_host = random_f16(&mut rng, m * heads * k);
+            let w_host = random_f16(&mut rng, heads * k * n);
+            let (x, w) = (upload(&sess, &x_host)?, upload(&sess, &w_host)?);
+            let out_len = m * heads * n;
+            let out = sess.alloc_buffer(out_len * 2)?;
+            let desc = OnecatGemmFp16HeadBatchedDesc {
+                x: DevicePtr::from_buf(&x).as_ptr(),
+                w: DevicePtr::from_buf(&w).as_ptr(),
+                out: DeviceMutPtr::from_buf(&out).as_mut_ptr(),
+                m: m as i32,
+                heads: heads as i32,
+                k: k as i32,
+                n: n as i32,
+            };
+            gemm_fp16_head_batched(&sess, &desc, sess.compute_stream())?;
+            let got_bits = download::<u16>(&sess, &out, out_len)?;
+            let want = head_batched_reference(&halves(&x_host), &halves(&w_host), m, heads, k, n);
+            let err = rel_rms(&halves(&got_bits), &want);
+            println!(
+                "head-batched GEMM m={m} heads={heads} k={k} n={n}: relative RMS error {err:.2e}"
+            );
+            assert!(
+                err < 1e-3,
+                "m={m} heads={heads} k={k} n={n}: relative RMS error {err}"
+            );
+        }
+    }
+    Ok(())
+}

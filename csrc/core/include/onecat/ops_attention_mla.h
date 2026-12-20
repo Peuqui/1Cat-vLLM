@@ -130,6 +130,8 @@ typedef struct OnecatMlaIndexInt8Desc {
   int32_t dcp_rank;                // [0, dcp_size)
   int32_t virtual_dummy_block;
   int32_t phys_dummy_block;
+  // Low four bits: the layout of q (below). Bit 0x10: take the owned-block lists
+  // (out_owned_lb, out_owned_counts) an earlier call wrote instead of compacting them again.
   int32_t q_is_ag_layout;          // 0: [num_rows, H, 128]; 1: [dcp_size, num_rows, H/dcp, 128]
 } OnecatMlaIndexInt8Desc;
 
