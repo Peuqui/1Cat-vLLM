@@ -110,6 +110,7 @@ fn head_batched_reference(
 }
 
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn head_batched_gemm_matches_the_cpu_reference() -> Result<()> {
     let sess = session()?;
     let mut rng = Lcg(0x2545_f491_4f6c_dd1d);
@@ -164,6 +165,7 @@ fn skinny_rule_of_the_device(sm: (i32, i32), m: usize, k: usize, n: usize) -> bo
 /// cuBLAS elsewhere (same bytes as the explicit path), and both agree within the rounding of
 /// their different summation orders, for the two absorbed projections of GLM-5.3-Flash.
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn head_batched_dispatch_follows_the_skinny_rule() -> Result<()> {
     let sess = session()?;
     let device = onecat_ops::device_query(test_env::gpu_device()?)?;

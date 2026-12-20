@@ -23,6 +23,7 @@ const NUM_SLOTS: i32 = 5;
 /// Bytes per KV block and per indexer slot of one MLA layer as `Glm5MlaCache` allocates them, with
 /// the ring of `mtp_steps` speculative tokens (one formula for planner and runner).
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn mla_budget_formulas_match_the_allocation() -> Result<()> {
     let cfg = glm_config()?;
     let spec = Glm5LayerSpec::from_model_config(&cfg);
@@ -61,6 +62,7 @@ fn mla_budget_formulas_match_the_allocation() -> Result<()> {
 
 /// Bytes per sequence slot of one KDA layer as the `HybridGdnPool` of the runner allocates them.
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn kda_budget_formula_matches_the_allocation() -> Result<()> {
     let cfg = glm_config()?;
     let spec = Glm5LayerSpec::from_model_config(&cfg);
@@ -77,6 +79,7 @@ fn kda_budget_formula_matches_the_allocation() -> Result<()> {
 /// The snapshot slots of the prefix cache are more slots of the KDA state; the
 /// planner counts them per KDA layer at `kda_slot_bytes` each.
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn kda_snapshot_slots_match_the_planner() -> Result<()> {
     let cfg = glm_config()?;
     let spec = Glm5LayerSpec::from_model_config(&cfg);
@@ -112,6 +115,7 @@ fn kda_snapshot_slots_match_the_planner() -> Result<()> {
 /// Bytes per sequence slot of the verify recordings of one KDA layer as `Glm5KdaReplay` allocates
 /// them for `1 + mtp_steps` verify tokens.
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn kda_replay_formula_matches_the_allocation() -> Result<()> {
     let cfg = glm_config()?;
     let spec = Glm5LayerSpec::from_model_config(&cfg);

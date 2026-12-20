@@ -26,6 +26,7 @@ fn cards_holding_a_context_of_this_process() -> Vec<String> {
 }
 
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn probing_devices_creates_no_context_until_free_vram_is_measured() -> Result<()> {
     let mut devices = probe_all_devices()?;
     assert!(

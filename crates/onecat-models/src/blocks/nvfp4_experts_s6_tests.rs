@@ -258,6 +258,7 @@ fn with_card(f: impl FnOnce(&Harness, Nvfp4ExpertTarget) -> Result<()>) -> Resul
 
 /// Pseudo scales of the GLM shapes (H 4096, I 2048) and a small one, W13 and W2.
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn plane_prepack_decodes_to_the_raster_prepack() -> Result<()> {
     with_card(|h, target| {
         for (experts, n_rows, groups, is_w13) in [

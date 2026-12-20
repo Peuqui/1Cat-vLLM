@@ -63,6 +63,7 @@ fn stage(cfg: &ModelConfig, range: std::ops::Range<usize>) -> GlmStageLayers {
 
 /// Layers 10..17 of the 5-stage plan: five KDA and two MLA layers, no dense MLP.
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn scratch_of_a_stage_without_dense_layer_matches_the_planner() -> Result<()> {
     let cfg = glm_config()?;
     let layers = stage(&cfg, 10..17);
@@ -77,6 +78,7 @@ fn scratch_of_a_stage_without_dense_layer_matches_the_planner() -> Result<()> {
 
 /// Layers 0..10: the embedding, three dense layers and MoE layers after them.
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn scratch_of_a_stage_with_dense_layers_matches_the_planner() -> Result<()> {
     let cfg = glm_config()?;
     let layers = stage(&cfg, 0..10);
@@ -101,6 +103,7 @@ fn scratch_of_a_stage_with_dense_layers_matches_the_planner() -> Result<()> {
 /// Stages that miss a layer kind allocate nothing for it: layers 0..3 are KDA with dense MLPs
 /// (no MLA, no MoE), layer 3 alone is MLA with a MoE (no KDA, no dense).
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn stages_without_a_layer_kind_allocate_no_scratch_for_it() -> Result<()> {
     let cfg = glm_config()?;
     let kda_dense = stage(&cfg, 0..3);
@@ -123,6 +126,7 @@ fn stages_without_a_layer_kind_allocate_no_scratch_for_it() -> Result<()> {
 /// The last stage's head: the `UnifiedLmHead` buffers of the single-device head equal the
 /// planner's term (the other three buffers of `Glm5Head` are allocated from the same function).
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn lm_head_buffers_match_the_planner() -> Result<()> {
     let cfg = glm_config()?;
     let sess = session()?;
@@ -170,6 +174,7 @@ fn lm_head_buffers_match_the_planner() -> Result<()> {
 /// count of the `HybridGdnPool` the runner allocates for `max_batch` sequences, and one KDA slot
 /// costs what the planner counts.
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn state_slots_match_the_planner() -> Result<()> {
     let cfg = glm_config()?;
     let spec = Glm5LayerSpec::from_model_config(&cfg);

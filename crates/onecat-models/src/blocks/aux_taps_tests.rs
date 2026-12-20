@@ -115,6 +115,7 @@ pub(crate) fn pattern(count: usize, salt: u32) -> Vec<f32> {
 }
 
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn capture_writes_the_mean_of_the_streams_into_the_slot_of_the_layer() -> Result<()> {
     let (hidden, max_tokens, tokens) = (4096usize, 64usize, 37usize);
     let sess = session()?;

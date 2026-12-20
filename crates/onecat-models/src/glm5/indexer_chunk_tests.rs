@@ -104,6 +104,7 @@ fn select_rows(sess: &Session, budget_bytes: u64) -> Result<(i32, Vec<i32>)> {
 }
 
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn chunked_selection_equals_one_pass() -> Result<()> {
     let sess = session()?;
     let max_pools = (MAX_CONTEXT / SPEC.pool) as u64;
@@ -124,6 +125,7 @@ fn chunked_selection_equals_one_pass() -> Result<()> {
 /// with more sequences or a wider block table than that would make the scorer write past them,
 /// so `select` refuses it before any kernel runs. The pointers are never read.
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn scratch_refuses_a_batch_beyond_its_owned_block_lists() -> Result<()> {
     let sess = session()?;
     let (max_tokens, max_seqs) = (8, 2);

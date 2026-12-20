@@ -124,6 +124,7 @@ mod tests {
     /// The in-place, expert-by-expert prepack must give the bytes of one whole-tensor prepack of
     /// the same RAW experts, for the layout of the card (VEC4 on Volta, FRAG75 on Turing).
     #[test]
+    #[ignore = "needs a GPU: run with --ignored"]
     fn in_place_prepack_equals_the_whole_tensor_prepack() -> Result<()> {
         let sess = session()?;
         let stream = sess.compute_stream();

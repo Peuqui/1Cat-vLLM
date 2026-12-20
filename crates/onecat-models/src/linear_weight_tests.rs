@@ -134,6 +134,7 @@ impl Drop for Pack {
 }
 
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn mxfp8_scale_bytes_resolve_and_old_fp32_mxfp8_packs_are_refused() -> Result<()> {
     let sess = session()?;
     let pack = Pack::write()?;

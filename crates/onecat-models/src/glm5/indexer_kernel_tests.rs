@@ -36,6 +36,7 @@ pub(super) fn hadamard(x: &[f64]) -> Vec<f64> {
 }
 
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn hadamard_matches_the_cpu_reference() -> Result<()> {
     let sess = session()?;
     let mut rng = Lcg(0x1234_5678_9abc_def1);
@@ -107,6 +108,7 @@ pub(super) fn pooled_reference(history: &History, ape: &[f32], pos: usize) -> Ve
 }
 
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn pooled_keys_match_the_cpu_reference_across_chunks() -> Result<()> {
     let sess = session()?;
     let mut rng = Lcg(0x0bad_cafe_f00d_1234);
@@ -261,6 +263,7 @@ fn pooled_keys_match_the_cpu_reference_across_chunks() -> Result<()> {
 }
 
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn expansion_lists_pool_tokens_and_the_tail() -> Result<()> {
     let sess = session()?;
     let topk_pools = 5;

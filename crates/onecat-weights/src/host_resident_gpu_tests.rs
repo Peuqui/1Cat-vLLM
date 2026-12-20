@@ -61,6 +61,7 @@ fn download(buf: &DeviceBuffer, stream: onecat_ops::OnecatStream) -> Result<Vec<
 }
 
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn mapped_host_buffer_is_read_by_the_gather_kernel() -> Result<()> {
     let sess = Session::new(test_env::gpu_device()?)?;
     sess.bind_thread()?;
@@ -129,6 +130,7 @@ impl Drop for Pack {
 }
 
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn loader_keeps_the_marked_tensor_in_host_ram_and_the_rest_in_vram() -> Result<()> {
     let sess = Session::new(test_env::gpu_device()?)?;
     sess.bind_thread()?;

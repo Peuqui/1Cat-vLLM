@@ -317,6 +317,7 @@ fn check_shape(sess: &Session, shape: &Shape, label: &str) -> Result<()> {
 }
 
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn int8_latent_attention_matches_the_cpu_reference() -> Result<()> {
     let sess = session()?;
     let shape = Shape {
@@ -329,6 +330,7 @@ fn int8_latent_attention_matches_the_cpu_reference() -> Result<()> {
 
 /// The top-k width the indexer produces (`index_topk` plus the tail of a pool).
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn int8_latent_attention_matches_the_cpu_reference_with_a_full_width_top_k() -> Result<()> {
     let sess = session()?;
     let shape = Shape {

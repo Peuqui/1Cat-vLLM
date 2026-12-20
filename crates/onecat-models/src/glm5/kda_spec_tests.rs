@@ -375,6 +375,7 @@ fn check_cell(
 /// a in 0..n, the second at the same time another length, over three rounds with a flush in
 /// between and one at the end.
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn kda_verify_replay_matches_a_run_of_the_accepted_tokens() -> Result<()> {
     let sess = session()?;
     let mut rng = Lcg(0x5eed_1234_abcd_0007);
@@ -402,6 +403,7 @@ fn kda_verify_replay_matches_a_run_of_the_accepted_tokens() -> Result<()> {
 /// The check catches a replay that covers one accepted token too few: it is what a kernel (or a
 /// host plan) that loses a token would do, so the matrix above can fail.
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn replaying_one_token_too_few_is_caught() -> Result<()> {
     let sess = session()?;
     let mut rng = Lcg(0x0bad_5eed_0000_0003);
@@ -420,6 +422,7 @@ fn replaying_one_token_too_few_is_caught() -> Result<()> {
 /// (`onecat_plan::kda_replay_slot_bytes`, which sizes the budget of a stage), for the GLM config
 /// the test shapes stand for.
 #[test]
+#[ignore = "needs a GPU: run with --ignored"]
 fn kda_replay_bytes_match_the_planner() -> Result<()> {
     let sess = session()?;
     let replay = Glm5KdaReplay::new(

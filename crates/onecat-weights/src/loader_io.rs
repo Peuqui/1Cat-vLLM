@@ -621,6 +621,7 @@ mod tests {
     /// The in-arena conversion of QPN2 experts must give the bytes of a direct RAW -> FRAG75
     /// prepack. Runs on a Turing device 0 only (a Volta card keeps QPN2).
     #[test]
+    #[ignore = "needs a GPU: run with --ignored"]
     fn expert_repack_equals_raw_prepack_on_turing() -> Result<()> {
         let sess = Session::new(test_env::gpu_device()?)?;
         if nvfp4_prepack_layout(&sess)? != OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_FRAG75 {
@@ -774,6 +775,7 @@ mod lazy_target_tests {
     /// A file without QPN2 experts must not ask for the NVFP4 layout: on a card outside the
     /// SM70 family that question is an error and would fail every load.
     #[test]
+    #[ignore = "needs a GPU: run with --ignored"]
     fn no_qpn2_experts_never_ask_for_the_target_layout() -> Result<()> {
         let sess = Session::new(test_env::gpu_device()?)?;
         let arena = sess.alloc_buffer(256)?;
