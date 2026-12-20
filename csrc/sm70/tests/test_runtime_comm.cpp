@@ -1205,6 +1205,32 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
   }
 
   // Test 7c2: 1-stage push Sandwich-RMSNorm (H=6656, M=16, post_gemma + next_gemma + K16 twin).
+  // The 1-stage push kernels write into the peers' VRAM, so they need a full
+  // P2P mesh. On a host-mapped PCIe comm (nvlink_p2p=false) the call must say
+  // ONECAT_ERR_UNSUPPORTED; the Muse-Glimmer runner relies on that to fall back
+  // to the all-reduce path.
+  if ((W == 2 || W == 4) && !onecat_comm_has_nvlink_p2p(comms[0])) {
+    void* d_probe = nullptr;
+    CHECK_OK(onecat_vram_alloc(sessions[0], 256, &d_probe));
+    for (int32_t r = 0; r < W; ++r) {
+      OnecatCommSandwichNormDesc sd{};
+      sd.hidden_inout = d_probe;
+      sd.residual_inout = d_probe;
+      sd.post_norm_weight = d_probe;
+      sd.next_norm_weight = d_probe;
+      sd.num_tokens = 16;
+      sd.hidden_size = 128;
+      sd.post_eps = 1e-8f;
+      sd.next_eps = 1e-5f;
+      CHECK_TRUE(onecat_comm_1stage_push_sandwich_norm_fp16(
+                     comms[static_cast<size_t>(r)], &sd,
+                     streams[static_cast<size_t>(r)]) == ONECAT_ERR_UNSUPPORTED,
+                 "1-stage push sandwich norm must be unsupported without P2P");
+    }
+    onecat_vram_free(sessions[0], d_probe);
+    std::printf("  [PASS] 1-stage push sandwich norm unsupported without "
+                "full-mesh P2P\n");
+  }
   if ((W == 2 || W == 4) && onecat_comm_has_nvlink_p2p(comms[0])) {
     const int32_t hidden_size = 6656;
     const int32_t num_tokens = 16;
