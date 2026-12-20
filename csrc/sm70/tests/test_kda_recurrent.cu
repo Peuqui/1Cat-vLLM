@@ -162,6 +162,37 @@ bool run(OnecatSession sess) {
     REQUIRE_OK(onecat_kda_recurrent_forward(&desc, stream));
     const auto got = download<float>(d_out, static_cast<size_t>(num_tokens) * kHeads * kDim, stream);
 
+    // The first token of a sequence meets a zero state, so the recurrence collapses to a closed form
+    // that shares no code with the loop below: o[v] = beta * v[v] * (q_hat . k_hat) in double.
+    if (c == 0) {
+      std::vector<float> first_got, first_want;
+      for (int s = 0; s < 2; ++s) {
+        const size_t t = static_cast<size_t>(qsl[s]);
+        for (int h = 0; h < kHeads; ++h) {
+          const float* row = &qkv[t * qkv_stride];
+          double qq = 0.0, kk = 0.0, qk = 0.0;
+          for (int i = 0; i < kDim; ++i) {
+            const double qi = row[h * kDim + i], ki = row[(kHeads + h) * kDim + i];
+            qq += qi * qi;
+            kk += ki * ki;
+            qk += qi * ki;
+          }
+          const double dot = kScale * qk / (std::sqrt(qq + kEps) * std::sqrt(kk + kEps));
+          const double beta = 1.0 / (1.0 + std::exp(-static_cast<double>(beta_raw[t * beta_stride + h])));
+          for (int i = 0; i < kDim; ++i) {
+            first_want.push_back(static_cast<float>(beta * row[(2 * kHeads + h) * kDim + i] * dot));
+            first_got.push_back(got[(t * kHeads + h) * kDim + i]);
+          }
+        }
+      }
+      const double first_err = rel_rms(first_got, first_want);
+      std::printf("first tokens against the closed form: rel RMS %.2e\n", first_err);
+      if (!(first_err < 2e-3)) {
+        std::fprintf(stderr, "[FAIL] first tokens differ from the closed form\n");
+        return false;
+      }
+    }
+
     std::vector<float> want(got.size());
     for (int s = 0; s < 2; ++s) {
       for (int t = qsl[s]; t < qsl[s + 1]; ++t) {
@@ -276,6 +307,56 @@ bool run(OnecatSession sess) {
       std::fprintf(stderr, "[FAIL] head_dim 64 must be rejected\n");
       return false;
     }
+    desc.head_dim = kDim;
+    // The kernel loads 8-byte groups: a stride off a multiple of 4 elements and a
+    // pointer off its alignment are rejected, not read misaligned.
+    desc.qkv_row_stride = 3 * kHeads * kDim + 2;
+    if (onecat_kda_recurrent_forward(&desc, stream) != ONECAT_ERR_INVALID_ARG) {
+      std::fprintf(stderr, "[FAIL] a qkv row stride off a multiple of 4 must be rejected\n");
+      return false;
+    }
+    desc.qkv_row_stride = 3 * kHeads * kDim;
+    desc.qkv = static_cast<const char*>(d_qkv.ptr) + 2;
+    if (onecat_kda_recurrent_forward(&desc, stream) != ONECAT_ERR_INVALID_ARG) {
+      std::fprintf(stderr, "[FAIL] a misaligned qkv pointer must be rejected\n");
+      return false;
+    }
+    desc.qkv = d_qkv.ptr;
+    desc.ssm_state = static_cast<char*>(d_state.ptr) + 8;
+    if (onecat_kda_recurrent_forward(&desc, stream) != ONECAT_ERR_INVALID_ARG) {
+      std::fprintf(stderr, "[FAIL] a misaligned ssm_state pointer must be rejected\n");
+      return false;
+    }
+    desc.ssm_state = d_state.ptr;
+    // Every other buffer is rejected when it is off the alignment of its element type.
+    const auto rejected = [&](const char* name) {
+      const bool ok = onecat_kda_recurrent_forward(&desc, stream) == ONECAT_ERR_INVALID_ARG;
+      if (!ok) std::fprintf(stderr, "[FAIL] a misaligned %s pointer must be rejected\n", name);
+      return ok;
+    };
+    desc.g_raw = static_cast<const char*>(d_g.ptr) + 2;
+    if (!rejected("g_raw")) return false;
+    desc.g_raw = d_g.ptr;
+    desc.beta_raw = static_cast<const char*>(d_beta.ptr) + 1;
+    if (!rejected("beta_raw")) return false;
+    desc.beta_raw = d_beta.ptr;
+    desc.a_log = static_cast<const char*>(d_a_log.ptr) + 2;
+    if (!rejected("a_log")) return false;
+    desc.a_log = d_a_log.ptr;
+    desc.dt_bias = static_cast<const char*>(d_dt_bias.ptr) + 2;
+    if (!rejected("dt_bias")) return false;
+    desc.dt_bias = d_dt_bias.ptr;
+    desc.state_slots = reinterpret_cast<const int32_t*>(static_cast<const char*>(d_slots.ptr) + 2);
+    if (!rejected("state_slots")) return false;
+    desc.state_slots = static_cast<const int32_t*>(d_slots.ptr);
+    desc.query_start_loc = reinterpret_cast<const int32_t*>(static_cast<const char*>(d_qsl.ptr) + 2);
+    if (!rejected("query_start_loc")) return false;
+    desc.query_start_loc = static_cast<const int32_t*>(d_qsl.ptr);
+    desc.output = static_cast<char*>(d_out.ptr) + 2;
+    if (!rejected("output")) return false;
+    desc.output = d_out.ptr;
+    // The aligned call still runs after all the rejections.
+    REQUIRE_OK(onecat_kda_recurrent_forward(&desc, stream));
   }
 
   // Gated RMSNorm: out = rms_norm(x) * weight * sigmoid(gate) per row of 128.
@@ -289,6 +370,26 @@ bool run(OnecatSession sess) {
   upload(d_x, x, stream);
   upload(d_gate, to_half(gate), stream);
   upload(d_w, to_half(weight), stream);
+  if (onecat_kda_gated_rmsnorm(static_cast<const char*>(d_x.ptr) + 4, d_gate.ptr, d_w.ptr,
+                               d_o.ptr, kRows, 1e-5f, stream) != ONECAT_ERR_INVALID_ARG) {
+    std::fprintf(stderr, "[FAIL] a misaligned rmsnorm input must be rejected\n");
+    return false;
+  }
+  if (onecat_kda_gated_rmsnorm(d_x.ptr, static_cast<const char*>(d_gate.ptr) + 2, d_w.ptr,
+                               d_o.ptr, kRows, 1e-5f, stream) != ONECAT_ERR_INVALID_ARG) {
+    std::fprintf(stderr, "[FAIL] a misaligned rmsnorm gate must be rejected\n");
+    return false;
+  }
+  if (onecat_kda_gated_rmsnorm(d_x.ptr, d_gate.ptr, static_cast<const char*>(d_w.ptr) + 2,
+                               d_o.ptr, kRows, 1e-5f, stream) != ONECAT_ERR_INVALID_ARG) {
+    std::fprintf(stderr, "[FAIL] a misaligned rmsnorm weight must be rejected\n");
+    return false;
+  }
+  if (onecat_kda_gated_rmsnorm(d_x.ptr, d_gate.ptr, d_w.ptr, static_cast<char*>(d_o.ptr) + 2,
+                               kRows, 1e-5f, stream) != ONECAT_ERR_INVALID_ARG) {
+    std::fprintf(stderr, "[FAIL] a misaligned rmsnorm output must be rejected\n");
+    return false;
+  }
   REQUIRE_OK(onecat_kda_gated_rmsnorm(d_x.ptr, d_gate.ptr, d_w.ptr, d_o.ptr, kRows, 1e-5f, stream));
   const auto out_h = download<__half>(d_o, x.size(), stream);
   std::vector<float> got(x.size()), want(x.size());
