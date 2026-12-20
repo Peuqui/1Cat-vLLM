@@ -1,16 +1,15 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.3.0 — GLM-5.3 INT8 KV tests (SM70/SM75 real silicon).
+// 1Cat-vLLM 2.0.0 — INT8 KV tests for MLA models (SM70/SM75 real silicon).
 //
-//   S1  onecat_attn_paged_latent_write_int8 for the GLM shapes (dim 512 / ratio 1
+//   S1  onecat_attn_paged_latent_write_int8 for the MLA shapes (dim 512 / ratio 1
 //       latent, dim 128 / ratio 4 indexer pool): int8 values and scales bit-equal
 //       to a CPU reference, block/pool boundaries, mixed physical blocks, rewrites.
-//   S4  GLM indexer pool in INT8 (32 heads, dim 128, page 4, ratio 4):
+//   S4  Indexer pool in INT8 (32 heads, dim 128, page 4, ratio 4):
 //       onecat_attn_mla_index_score_int8_dcp Mode A + FP16 top-k against today's
 //       FP16-pool FP32 scorer, plus the V1 encoding (e4m3 with a power-of-two scale
 //       per 64) as the quality yardstick for the top-2048 pool selection.
 //
-// `test_glm_kv_int8 --bench` additionally prints the per-call microbenchmark.
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups.
 
 #include "onecat/ops.h"
@@ -643,7 +642,7 @@ void index_case(const Ctx& c, const char* name, const std::vector<int>& lens, co
   DevBuf owned_lb(c.sess, static_cast<size_t>(num_seqs) * k.max_blocks * 4), owned_cnt(c.sess, static_cast<size_t>(num_seqs) * 4);
   Pipelines pl(k);
 
-  // Reference: FP16 pool, FP32 scorer, FP32 top-k (today's GLM path).
+  // Reference: FP16 pool, FP32 scorer, FP32 top-k (the FP16 pool path).
   MUST_OK(pl.fp32_scores(cache_ref, scores_ref));
   MUST_OK(pl.topk(scores_ref.ptr, tk_ref, false));
   MUST_OK(onecat_stream_sync(c.stream));
@@ -717,78 +716,9 @@ Rows rows_prefill_tail(int len, int chunk) {
   return r;
 }
 
-// ---------------------------------------------------------------------------
-// Microbenchmark (µs per call, mean over reps after warmup)
-// ---------------------------------------------------------------------------
-
-template <typename Fn>
-double time_us(const Ctx& c, Fn&& fn, int reps) {
-  OnecatEvent a = nullptr, b = nullptr;
-  if (onecat_event_create(c.sess, true, &a) != ONECAT_OK || onecat_event_create(c.sess, true, &b) != ONECAT_OK) std::exit(2);
-  for (int i = 0; i < 10; ++i) fn();
-  onecat_stream_sync(c.stream);
-  onecat_event_record(a, c.stream);
-  for (int i = 0; i < reps; ++i) fn();
-  onecat_event_record(b, c.stream);
-  onecat_event_sync(b);
-  float us = 0.0f;
-  onecat_event_elapsed_us(a, b, &us);
-  onecat_event_destroy(a);
-  onecat_event_destroy(b);
-  return us / reps;
-}
-
-void bench_case(const Ctx& c, int len, int nrows) {
-  std::mt19937_64 rng(77);
-  IndexCase k;
-  k.c = c;
-  k.lens = {len};
-  k.rows = (nrows == 1) ? rows_decode(len, 1) : rows_prefill_tail(len, nrows);
-  k.max_blocks = len / kBlockSize;
-  k.max_pools = k.max_blocks * kPageComp;
-  k.phys_blocks = k.max_blocks;
-  k.block_table.resize(k.max_blocks);
-  std::iota(k.block_table.begin(), k.block_table.end(), 0);
-  const size_t rows_total = static_cast<size_t>(k.phys_blocks) * kPageComp;
-  const auto keys = make_pool_keys(rng, static_cast<int>(rows_total));
-  std::vector<int8_t> q8(rows_total * kPoolDim);
-  std::vector<float> sc(rows_total * 2);
-  for (size_t r = 0; r < rows_total; ++r)
-    for (int g = 0; g < 2; ++g) {
-      float x[64];
-      for (int i = 0; i < 64; ++i) x[i] = __half2float(keys[r * kPoolDim + g * 64 + i]);
-      encode_int8_group(x, &q8[r * kPoolDim + g * 64], &sc[r * 2 + g]);
-    }
-  std::normal_distribution<float> gauss(0.0f, 1.0f);
-  std::vector<__half> q(static_cast<size_t>(nrows) * kHeads * kPoolDim);
-  for (auto& v : q) v = __float2half_rn(gauss(rng));
-  std::vector<float> wts(static_cast<size_t>(nrows) * kHeads, 0.2f);
-  std::vector<int32_t> rseq(nrows, 0);
-  DevBuf bt = make_dev(c, k.block_table), rs = make_dev(c, rseq), rp = make_dev(c, k.rows.pos), qd = make_dev(c, q), wd = make_dev(c, wts);
-  k.bt = &bt;
-  k.row_seq = &rs;
-  k.row_pos = &rp;
-  k.q = &qd;
-  k.w = &wd;
-  DevBuf cache16 = make_dev(c, keys), cache8 = make_dev(c, q8), scales = make_dev(c, sc);
-  const size_t elems = static_cast<size_t>(nrows) * k.max_pools;
-  DevBuf s32(c.sess, elems * 4), s16(c.sess, elems * 2), tk(c.sess, static_cast<size_t>(nrows) * kTopk * 4);
-  DevBuf olb(c.sess, static_cast<size_t>(k.max_blocks) * 4), ocnt(c.sess, 4);
-  Pipelines pl(k);
-  const int reps = (nrows == 1) ? 200 : 50;
-  const double t_s32 = time_us(c, [&] { pl.fp32_scores(cache16, s32); }, reps);
-  const double t_k32 = time_us(c, [&] { pl.topk(s32.ptr, tk, false); }, reps);
-  const double t_a = time_us(c, [&] { pl.int8_scores(cache8, scales, s16, olb, ocnt, false); }, reps);
-  const double t_ar = time_us(c, [&] { pl.int8_scores(cache8, scales, s16, olb, ocnt, true); }, reps);
-  const double t_k16 = time_us(c, [&] { pl.topk(s16.ptr, tk, true); }, reps);
-  std::printf("[BENCH] ctx %6d tok (%6d pools) rows %4d | today: score fp32 %9.1f + topk fp32 %8.1f = %9.1f us | int8: ModeA %9.1f (reuse owned %9.1f) + topk fp16 %8.1f = %9.1f us\n",
-              len, k.max_pools, nrows, t_s32, t_k32, t_s32 + t_k32, t_a, t_ar, t_k16, t_a + t_k16);
-}
-
 }  // namespace
 
-int main(int argc, char** argv) {
-  const bool bench = (argc > 1 && std::strcmp(argv[1], "--bench") == 0);
+int main() {
   OnecatDeviceInfo info{};
   if (onecat_device_query(0, &info) != ONECAT_OK) {
     std::fprintf(stderr, "no CUDA device: %s\n", onecat_last_error());
@@ -802,31 +732,26 @@ int main(int argc, char** argv) {
   }
   c.stream = onecat_session_compute_stream(c.sess);
 
-  if (bench) {
-    for (int len : {32768, 480000})
-      for (int rows : {1, 1024}) bench_case(c, len, rows);
-  } else {
-    test_write_kernel(c, kLatentDim, 1);
-    test_write_kernel(c, kPoolDim, kPoolRatio);
-    test_write_kernel(c, kPoolDim, 2);
-    test_ratio_gates(c);
-    // Multi-sequence decode (one row per sequence, different lengths, shared physical pool).
-    Rows multi;
-    multi.add(0, 6000 - 1);
-    multi.add(1, 20000 - 1);
-    multi.add(2, 3008 - 1);
-    index_case(c, "multi-seq decode", {6000, 20000, 3008}, multi, 11);
-    // Short context: every row sees <= 2048 pools -> selection must equal the reference exactly.
-    index_case(c, "4k decode", {4096}, rows_decode(4096, 4), 21);
-    index_case(c, "4k prefill 1024", {4096}, rows_prefill_tail(4096, 1024), 22);
-    // The visible count crosses 2048 inside this chunk (pos 7176..8199 -> 1794..2050).
-    index_case(c, "8.2k prefill 1024", {8208}, rows_prefill_tail(8200, 1024), 23);
-    for (int len : {32768, 131072, 480000}) {
-      const std::string tag = (len == 480000) ? "480k" : std::to_string(len / 1024) + "k";
-      const std::string d = tag + " decode", p = tag + " prefill 1024";
-      index_case(c, d.c_str(), {len}, rows_decode(len, 4), 31 + len);
-      index_case(c, p.c_str(), {len}, rows_prefill_tail(len, 1024), 32 + len);
-    }
+  test_write_kernel(c, kLatentDim, 1);
+  test_write_kernel(c, kPoolDim, kPoolRatio);
+  test_write_kernel(c, kPoolDim, 2);
+  test_ratio_gates(c);
+  // Multi-sequence decode (one row per sequence, different lengths, shared physical pool).
+  Rows multi;
+  multi.add(0, 6000 - 1);
+  multi.add(1, 20000 - 1);
+  multi.add(2, 3008 - 1);
+  index_case(c, "multi-seq decode", {6000, 20000, 3008}, multi, 11);
+  // Short context: every row sees <= 2048 pools -> selection must equal the reference exactly.
+  index_case(c, "4k decode", {4096}, rows_decode(4096, 4), 21);
+  index_case(c, "4k prefill 1024", {4096}, rows_prefill_tail(4096, 1024), 22);
+  // The visible count crosses 2048 inside this chunk (pos 7176..8199 -> 1794..2050).
+  index_case(c, "8.2k prefill 1024", {8208}, rows_prefill_tail(8200, 1024), 23);
+  for (int len : {32768, 131072, 480000}) {
+    const std::string tag = (len == 480000) ? "480k" : std::to_string(len / 1024) + "k";
+    const std::string d = tag + " decode", p = tag + " prefill 1024";
+    index_case(c, d.c_str(), {len}, rows_decode(len, 4), 31 + len);
+    index_case(c, p.c_str(), {len}, rows_prefill_tail(len, 1024), 32 + len);
   }
   onecat_session_sync(c.sess);
   onecat_session_destroy(c.sess);
