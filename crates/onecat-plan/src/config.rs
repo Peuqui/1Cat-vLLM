@@ -71,6 +71,11 @@ impl KvCodecKind {
     }
 }
 
+/// Snapshot slots of the recurrent state the planner tries to keep for the prefix cache of GLM-5.3
+/// (the floor is one per sequence). Each slot anchors one conversation's replay point or one shared
+/// prefix, and a coding session runs next to other conversations on one engine.
+pub const DEFAULT_PREFIX_SNAPSHOT_SLOTS: usize = 3;
+
 fn default_true() -> bool {
     true
 }

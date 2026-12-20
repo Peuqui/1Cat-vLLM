@@ -5,7 +5,7 @@
 use anyhow::{Result, bail};
 use onecat_ops::{BackendInfo, DeviceInfo};
 use serde::{Deserialize, Serialize};
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::accel::resolve_glm_drafter;
 use crate::accel::{
@@ -686,6 +686,15 @@ impl SM70ExecutionPlan {
             effective.kv_codec,
         ) {
             warn!("{msg}");
+        }
+        if model_cfg.family == ModelFamily::Glm5Next && prefix_state.l1_gpu_slots > 0 {
+            info!(
+                max_context = resolved_max_context,
+                requested_max_context = config.max_context,
+                snapshot_slots = prefix_state.l1_gpu_slots,
+                kv_blocks = vram.num_kv_blocks,
+                "prefix cache: snapshot slots planned after the requested context"
+            );
         }
         Ok(Self {
             model_family: model_cfg.family,

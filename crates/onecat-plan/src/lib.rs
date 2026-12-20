@@ -68,13 +68,13 @@ pub use backend::{
 };
 pub use capabilities::ModelCapabilities;
 pub use capacity::{MIN_KV_BLOCKS, blocks_for_context, native_context_tokens};
-pub use config::{EngineConfig, HostMemory, KvCodecKind};
+pub use config::{DEFAULT_PREFIX_SNAPSHOT_SLOTS, EngineConfig, HostMemory, KvCodecKind};
 pub use deepseek_layout::{
     dsv41_compress_ratio, dsv41_default_pp_split, dsv41_is_kv_source, dsv41_kv_source_of,
     dsv41_stage_comp_cache_ratios,
 };
 pub use draft_ring::DraftRingLayout;
-pub use generic_budget::verify_step_tokens;
+pub use generic_budget::{MAX_PREFIX_POOL_SLOTS, verify_step_tokens};
 pub use glm_budget::{
     GLM_KV_SCALE_GROUP, INDEXER_SCORES_BUDGET_BYTES, check_kv_scale_width, glm_indexer_owned,
     glm_kv_scale_bytes, glm_kv_value_bytes, glm_max_batch, glm_state_slots, glm_step_tokens,

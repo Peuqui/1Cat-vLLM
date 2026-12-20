@@ -110,6 +110,7 @@ fn glm_stage_without_mla_layer_never_limits_the_block_pool() {
         crate::spec_drafter::SpecBudget::new(crate::accel::SpecAccelPolicy::None, 0),
         1,
         4096,
+        0,
         StageShare {
             first_layer: 0,
             num_layers: 3,
@@ -138,6 +139,7 @@ fn glm_stage_budget_reserves_the_indexer_score_buffer() {
         crate::spec_drafter::SpecBudget::new(crate::accel::SpecAccelPolicy::None, 0),
         1,
         4096,
+        0,
         StageShare {
             first_layer: 3,
             num_layers: 4,
@@ -347,9 +349,10 @@ fn a_loaded_stage_that_cannot_carry_the_minimum_fails() -> anyhow::Result<()> {
 }
 
 /// With speculative verify every KDA layer also holds the recordings of the verify tokens per slot,
-/// and the indexer rings grow by the drafted tokens.
+/// and the indexer rings grow by the drafted tokens; the prefix snapshots stay plain KDA state.
 #[test]
 fn glm_stage_budget_counts_the_kda_verify_recordings() {
+    const PREFIX_SLOTS: usize = 2;
     let cfg = glm_config().unwrap();
     let config = EngineConfig {
         max_concurrency: 4,
@@ -368,11 +371,14 @@ fn glm_stage_budget_counts_the_kda_verify_recordings() {
         crate::spec_drafter::SpecBudget::new(crate::accel::SpecAccelPolicy::DFlash2Parallel, 6),
         1,
         4096,
+        PREFIX_SLOTS,
         share,
         32768 * MIB,
         32495 * MIB,
     );
     let kda = glm_budget::kda_slot_bytes(&cfg) + glm_budget::kda_replay_slot_bytes(&cfg, 6);
     let slot_bytes = 2 * glm_budget::mla_slot_bytes(&cfg, 6) + 5 * kda;
-    assert_eq!(budget.gdn_state_bytes, 5 * slot_bytes);
+    // Prefix snapshots hold the KDA state alone: they never verify, so no recordings.
+    let snapshot_bytes = PREFIX_SLOTS as u64 * 5 * glm_budget::kda_slot_bytes(&cfg);
+    assert_eq!(budget.gdn_state_bytes, 5 * slot_bytes + snapshot_bytes);
 }

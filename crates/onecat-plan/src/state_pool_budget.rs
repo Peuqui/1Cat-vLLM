@@ -342,6 +342,14 @@ pub fn estimate_prefix_state_slot_bytes(
                 let slot = crate::mistral5_config::mistral5_gdp_slot_bytes_per_rank(model_cfg, tp);
                 (kind, slot, slot)
             }
+            ModelFamily::Glm5Next => {
+                // A snapshot is the KDA state of a stage's layers (the mean over the stages; the
+                // pipeline plan budgets each stage with its own count). No host tier.
+                let local_layers = model_cfg.num_kda_layers().div_ceil(pp).max(1) as u64;
+                let slot =
+                    local_layers.saturating_mul(crate::glm_budget::kda_slot_bytes(model_cfg));
+                (kind, slot, 0)
+            }
             _ => {
                 let slot = gdn_slot_bytes_per_rank(model_cfg, tp);
                 (kind, slot, slot)

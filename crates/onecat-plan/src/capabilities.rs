@@ -158,7 +158,8 @@ impl ModelFamily {
                 supports_decode_graph_with_rope_deltas: false,
                 supports_pipeline_parallel: true,
                 pp_stage_recounts_kv: true,
-                // KDA recurrent state and the indexer's pooled keys are not GDN snapshots.
+                // GLM has no GDN layers, but its KDA state takes snapshot slots of the recurrent
+                // pool: the slots count without `num_gdn_layers`.
                 has_non_gdn_recurrent_prefix_state: true,
                 extra_eos_token_ids: &[],
                 uses_deepseek_prompt_format: false,
