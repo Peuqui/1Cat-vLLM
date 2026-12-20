@@ -9,7 +9,7 @@
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceMutPtr, DevicePtr};
-use onecat_plan::{GlmStageLayers, ModelConfig, test_env};
+use onecat_plan::{GlmStageLayers, ModelConfig, glm_indexer_owned, test_env};
 use onecat_weights::{LoadOptions, WeightArena};
 
 use super::kda_tests::{Reference as KdaReference, SequenceState};
@@ -181,7 +181,9 @@ fn kda_layer_with_mhc_and_dense_mlp_matches_the_cpu_reference() -> Result<()> {
         &sess,
         &spec,
         max_tokens,
+        64,
         &GlmStageLayers::from_model_config(&cfg, LAYER, 1, false).unwrap(),
+        glm_indexer_owned(1, 64, 16),
     )?;
     let (_pool, kda_state) = kda_state(&sess, &spec.kda, 3, stream)?;
     let state = Glm5LayerState::Kda(kda_state);
@@ -204,15 +206,24 @@ fn kda_layer_with_mhc_and_dense_mlp_matches_the_cpu_reference() -> Result<()> {
             stream,
         )?;
         let offsets = upload(&sess, &[0, tokens as i32])?;
+        let sequences = upload(&sess, &vec![0i32; tokens])?;
+        let positions = upload(
+            &sess,
+            &(consumed as i32..(consumed + tokens) as i32).collect::<Vec<_>>(),
+        )?;
         layer.forward(
             &sess,
             &scratch,
             &state,
             &Glm5Batch {
+                block_table: DevicePtr::from_buf(&slots),
                 state_slots: DevicePtr::from_buf(&slots),
                 query_start_loc: DevicePtr::from_buf(&offsets),
+                token_to_seq: DevicePtr::from_buf(&sequences),
+                positions: DevicePtr::from_buf(&positions),
                 num_seqs: 1,
                 num_tokens: tokens as i32,
+                max_blocks_per_seq: 1,
             },
             DeviceMutPtr::from_buf(&streams_buf),
             stream,

@@ -4,31 +4,36 @@
 //   collapse(hc_attn, input_layernorm) → attention → expand
 //   collapse(hc_ffn, post_attention_layernorm) → dense MLP or MoE → expand
 //
-// The attention here is KDA (recurrent state).
+// The attention is KDA (recurrent state) or sparse MLA (paged latent cache and indexer), as
+// `layer_types` says.
 
 use anyhow::{Result, bail};
 use onecat_ops::{DeviceMutPtr, DevicePtr, DeviceView, OnecatStream, Session};
-use onecat_plan::{GlmScratchDims, GlmStageScratchSlots, LayerKind, ModelConfig};
+use onecat_plan::{
+    GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, GlmStageScratchSlots,
+    INDEXER_SCORES_BUDGET_BYTES, IndexerOwned, LayerKind, ModelConfig, glm_stage_scratch_bytes,
+};
 use onecat_weights::WeightArena;
 
 use super::{
     Glm5Exec, Glm5GatedMlp, Glm5HcScratch, Glm5HcSpec, Glm5HyperConn, Glm5KdaBatch, Glm5KdaLayer,
-    Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState, Glm5MlpScratch, Glm5MoeLayer, Glm5MoeScratch,
-    Glm5MoeSpec, Glm5Workspace,
+    Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState, Glm5MlaBatch, Glm5MlaCache, Glm5MlaLayer,
+    Glm5MlaScratch, Glm5MlaSpec, Glm5MlpScratch, Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec,
+    Glm5Workspace,
 };
 use crate::blocks::Nvfp4ExpertsPrepack;
 use crate::blocks::scratch_arena::ScratchArena;
 
 /// Model-level numbers of a decoder layer, taken from `config.json`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Glm5LayerSpec {
     pub hc: Glm5HcSpec,
     pub kda: Glm5KdaSpec,
+    pub mla: Glm5MlaSpec,
     pub moe: Glm5MoeSpec,
     /// Intermediate size of the dense MLP of the first layers.
     pub dense_inter: i32,
     pub swiglu_limit: f32,
-    scratch_dims: GlmScratchDims,
 }
 
 impl Glm5LayerSpec {
@@ -36,28 +41,44 @@ impl Glm5LayerSpec {
         Self {
             hc: Glm5HcSpec::from_model_config(cfg),
             kda: Glm5KdaSpec::from_model_config(cfg),
+            mla: Glm5MlaSpec::from_model_config(cfg),
             moe: Glm5MoeSpec::from_model_config(cfg),
             dense_inter: cfg.intermediate_size as i32,
             swiglu_limit: cfg.swiglu_limit,
-            scratch_dims: GlmScratchDims::from_model_config(cfg),
         }
     }
 
     /// The model numbers the planner sizes the scratch with.
     pub fn scratch_dims(&self) -> GlmScratchDims {
-        self.scratch_dims
+        GlmScratchDims {
+            hidden: self.hc.hidden_size as usize,
+            kda_heads: self.kda.num_heads as usize,
+            kda_head_dim: self.kda.head_dim as usize,
+            mla: self.mla.dims(),
+            indexer: self.mla.indexer.dims(),
+            num_experts: self.moe.num_experts as usize,
+            top_k: self.moe.top_k as usize,
+            shared_inter: self.moe.shared_inter as usize,
+            expert_inter: self.moe.expert_inter as usize,
+            dense_inter: self.dense_inter as usize,
+        }
     }
 }
 
-/// The tokens of one step. All pointers are `i32` on the device: `state_slots` `[num_seqs]` (the
-/// slot of each sequence in the KDA state), `query_start_loc` `[num_seqs + 1]` (offsets of the
-/// sequences in the token list).
+/// The tokens of one step, for either attention. All pointers are `i32` on the device:
+/// `block_table` `[num_seqs, max_blocks_per_seq]`, `state_slots` `[num_seqs]` (the slot of each
+/// sequence in the KDA state and in the indexer rings), `query_start_loc` `[num_seqs + 1]`
+/// (offsets of the sequences in the token list), `token_to_seq` and `positions` `[num_tokens]`.
 #[derive(Debug, Clone, Copy)]
 pub struct Glm5Batch {
+    pub block_table: DevicePtr,
     pub state_slots: DevicePtr,
     pub query_start_loc: DevicePtr,
+    pub token_to_seq: DevicePtr,
+    pub positions: DevicePtr,
     pub num_seqs: i32,
     pub num_tokens: i32,
+    pub max_blocks_per_seq: i32,
 }
 
 impl Glm5Batch {
@@ -69,6 +90,23 @@ impl Glm5Batch {
             num_tokens: self.num_tokens,
         }
     }
+
+    fn mla(&self) -> Glm5MlaBatch {
+        Glm5MlaBatch {
+            block_table: self.block_table,
+            state_slots: self.state_slots,
+            token_to_seq: self.token_to_seq,
+            positions: self.positions,
+            num_seqs: self.num_seqs,
+            num_tokens: self.num_tokens,
+            max_blocks_per_seq: self.max_blocks_per_seq,
+        }
+    }
+}
+
+enum Glm5Attention {
+    Kda(Glm5KdaLayer),
+    Mla(Glm5MlaLayer),
 }
 
 enum Glm5Mlp {
@@ -88,11 +126,13 @@ pub struct Glm5LayerScratch {
     /// layer run one after another, and the memory between a block's launches belongs to its
     /// other buffers (`onecat-plan/src/glm_scratch_steps.rs`).
     kda_workspace: Glm5Workspace,
+    mla_workspace: Glm5Workspace,
     dense_workspace: Glm5Workspace,
     moe_workspace: Glm5Workspace,
     pub(super) block_in: DeviceView,
     block_out: DeviceView,
     kda: Glm5KdaScratch,
+    mla: Glm5MlaScratch,
     dense: Glm5MlpScratch,
     pub(super) moe: Glm5MoeScratch,
 }
@@ -101,26 +141,83 @@ impl Glm5LayerScratch {
     /// Cuts the buffers at `slots`; a layer kind the stage does not hold gets none.
     pub fn from_slots(
         arena: &ScratchArena,
-        max_tokens: i32,
+        plan: &Glm5ScratchPlan,
         slots: &GlmStageScratchSlots,
     ) -> Result<Self> {
+        let max_tokens = plan.max_tokens;
         Ok(Self {
             hc: Glm5HcScratch::from_slots(arena, max_tokens, &slots.hc)?,
             kda_workspace: Glm5Workspace::from_view(arena.view(slots.kda.workspace)?),
+            mla_workspace: Glm5Workspace::from_view(arena.view(slots.mla.workspace)?),
             dense_workspace: Glm5Workspace::from_view(arena.view(slots.dense_workspace)?),
             moe_workspace: Glm5Workspace::from_view(arena.view(slots.moe.workspace)?),
             block_in: arena.view(slots.block_in)?,
             block_out: arena.view(slots.block_out)?,
             kda: Glm5KdaScratch::from_slots(arena, max_tokens, &slots.kda)?,
+            mla: Glm5MlaScratch::from_slots(
+                arena,
+                max_tokens,
+                plan.max_pools,
+                plan.score_rows,
+                plan.owned,
+                &slots.mla,
+            )?,
             dense: Glm5MlpScratch::from_slots(arena, &slots.dense)?,
             moe: Glm5MoeScratch::from_slots(arena, max_tokens, &slots.moe)?,
         })
     }
 }
 
-/// Recurrent state of one layer's attention.
+/// The sizes of a stage's scratch (`glm_stage_scratch_bytes`, the planner's formula) with the
+/// indexer's score geometry for the longest context: what `Glm5StageScratch` and its layers
+/// allocate, and where (`layout`).
+pub struct Glm5ScratchPlan {
+    pub bytes: GlmStageScratchBytes,
+    max_tokens: i32,
+    max_pools: i32,
+    score_rows: i32,
+    owned: IndexerOwned,
+}
+
+impl Glm5ScratchPlan {
+    pub fn new(
+        spec: &Glm5LayerSpec,
+        layers: &GlmStageLayers,
+        max_tokens: i32,
+        max_context: i32,
+        owned: IndexerOwned,
+    ) -> Self {
+        let (max_pools, score_rows, scores_bytes) = if layers.has_mla {
+            let (pools, rows, indexer) = spec.mla.indexer.scratch_bytes(
+                max_tokens,
+                max_context,
+                INDEXER_SCORES_BUDGET_BYTES,
+                owned,
+            );
+            (pools, rows, indexer.scores)
+        } else {
+            (0, 0, 0)
+        };
+        Self {
+            bytes: glm_stage_scratch_bytes(
+                &spec.scratch_dims(),
+                layers,
+                max_tokens as usize,
+                scores_bytes,
+                owned,
+            ),
+            max_tokens,
+            max_pools,
+            score_rows,
+            owned,
+        }
+    }
+}
+
+/// Recurrent or cached state of one layer's attention.
 pub enum Glm5LayerState {
     Kda(Glm5KdaState),
+    Mla(Glm5MlaCache),
 }
 
 /// Weights of `layers.{l}` bound into the arena.
@@ -130,7 +227,7 @@ pub struct Glm5Layer {
     post_attention_norm: DevicePtr,
     hc_attn: Glm5HyperConn,
     hc_ffn: Glm5HyperConn,
-    attention: Glm5KdaLayer,
+    attention: Glm5Attention,
     mlp: Glm5Mlp,
 }
 
@@ -176,8 +273,13 @@ impl Glm5Layer {
             hc_attn: Glm5HyperConn::resolve(arena, &spec.hc, &format!("{prefix}.hc_attn"))?,
             hc_ffn: Glm5HyperConn::resolve(arena, &spec.hc, &format!("{prefix}.hc_ffn"))?,
             attention: match cfg.layer_types[layer] {
-                LayerKind::KdaAttention => Glm5KdaLayer::resolve(arena, &spec.kda, layer)?,
-                kind => bail!("layer {layer} has attention {kind:?}, only KDA layers are bound"),
+                LayerKind::KdaAttention => {
+                    Glm5Attention::Kda(Glm5KdaLayer::resolve(arena, &spec.kda, layer)?)
+                }
+                LayerKind::MlaAttention => {
+                    Glm5Attention::Mla(Glm5MlaLayer::resolve(arena, &spec.mla, layer)?)
+                }
+                kind => bail!("layer {layer} has attention {kind:?}, GLM has KDA and MLA"),
             },
             mlp,
         })
@@ -210,7 +312,10 @@ impl Glm5Layer {
         let num_tokens = batch.num_tokens;
         let exec = Glm5Exec {
             sess,
-            workspace: &scratch.kda_workspace,
+            workspace: match self.attention {
+                Glm5Attention::Kda(_) => &scratch.kda_workspace,
+                Glm5Attention::Mla(_) => &scratch.mla_workspace,
+            },
             stream,
         };
         let block_out = scratch.block_out.mut_ptr();
@@ -295,8 +400,14 @@ impl Glm5Layer {
         input: DevicePtr,
         output: DeviceMutPtr,
     ) -> Result<()> {
-        let Glm5LayerState::Kda(state) = state;
-        self.attention
-            .forward(exec, &scratch.kda, state, &batch.kda(), input, output)
+        match (&self.attention, state) {
+            (Glm5Attention::Kda(layer), Glm5LayerState::Kda(state)) => {
+                layer.forward(exec, &scratch.kda, state, &batch.kda(), input, output)
+            }
+            (Glm5Attention::Mla(layer), Glm5LayerState::Mla(cache)) => {
+                layer.forward(exec, &scratch.mla, cache, &batch.mla(), input, output)
+            }
+            _ => bail!("the layer's state does not belong to its attention"),
+        }
     }
 }
