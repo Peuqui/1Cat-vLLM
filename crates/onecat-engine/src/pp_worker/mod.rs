@@ -9,6 +9,8 @@
 mod adaptive_verify;
 mod block_table_sync;
 mod coordinator;
+#[cfg(test)]
+mod handover_invariant_tests;
 mod ib_ring;
 pub(crate) mod pd_ctrl;
 mod pd_xfer;
@@ -28,6 +30,8 @@ mod stage_step_io;
 mod stage_step_pack;
 mod stage_step_spec;
 mod stage_transport;
+#[cfg(test)]
+mod stage_transport_tests;
 mod stage_worker;
 mod stage_worker_init;
 mod step_multi;
