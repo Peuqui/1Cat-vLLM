@@ -428,23 +428,18 @@ impl SharedDFlash2Engine {
         }
         let d_draft_mask_row_ids = sess.alloc_buffer(h_mask_row_ids.len() * 4)?;
         d_draft_mask_row_ids.copy_from_host_slice(&h_mask_row_ids, stream)?;
-        let candidate_selector =
-            if shared.host.draft_head_mode == super::DFlash2DraftHeadMode::QpnOrCertify {
-                crate::blocks::SpecCandidateSelector::try_load(
-                    sess,
-                    arena,
-                    shared.host.rank,
-                    tp_size,
-                    shared.host.vocab_size,
-                    df_hidden,
-                    df_max_batch,
-                    df_steps,
-                    crate::blocks::DEFAULT_SELECTOR_TOP_K,
-                    stream,
-                )?
-            } else {
-                None
-            };
+        let candidate_selector = crate::blocks::SpecCandidateSelector::try_load(
+            sess,
+            arena,
+            shared.host.rank,
+            tp_size,
+            shared.host.vocab_size,
+            df_hidden,
+            df_max_batch,
+            df_steps,
+            crate::blocks::DEFAULT_SELECTOR_TOP_K,
+            stream,
+        )?;
         ops_mem::stream_sync(stream)?;
         Ok(Self {
             shared,
