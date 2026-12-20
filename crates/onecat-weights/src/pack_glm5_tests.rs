@@ -266,11 +266,11 @@ fn the_pack_entry_point_routes_glm_with_the_given_split() {
     let layers = crate::layer_range::layer_range_of(names.iter().copied()).unwrap();
     assert_eq!(layers, 44..45);
 
-    let tp4 = crate::auto_pack::HfPackOptions { tp_size: 4, ..opts };
-    let err = crate::auto_pack::pack_hf_safetensors_with_options(&model, &out, &tp4)
+    let tp3 = crate::auto_pack::HfPackOptions { tp_size: 3, ..opts };
+    let err = crate::auto_pack::pack_hf_safetensors_with_options(&model, &out, &tp3)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("width 4"), "{err}");
+    assert!(err.contains("width 3"), "{err}");
 }
 
 /// Tensors the planner expects in a pack that holds `layers` (plus the embedding / head).

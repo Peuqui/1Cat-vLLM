@@ -11,17 +11,19 @@ use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use onecat_plan::{GLM_EXPERT_SCALES, StageLayout};
+use onecat_plan::{GLM_EXPERT_SCALES, GlmTpDims, ModelConfig};
 use serde_json::{Value, json};
 use tracing::info;
 
 use crate::auto_pack::PackSummary;
+use crate::glm_layer_plan::{LayerPlan, Phase};
+use crate::glm_tp_cut::{CutEntry, RankBytes};
 use crate::pack_dsv41::compute_stage_layer_range;
 use crate::pack_dsv41_layers::{emit_rep_bytes, emit_rep_fp16, finalize_and_verify};
 use crate::pack_glm5_layers::{prepare_fp8_linear, prepare_glm5_layer_entries};
 use crate::pack_glm5_vision::{GlmVisionSpec, emit_vision_tensors};
 use crate::pack_qwen4::pack_qwen4_moe::{prepare_moe_or_dense_mlp, write_moe_payload_for_rank};
-use crate::pack_qwen4_aux::{packer_threads, run_ordered_pipeline};
+use crate::pack_qwen4_aux::{packer_threads, run_ordered_pipeline, write_ranks_parallel};
 use crate::st_reader::RawSafetensorsStore;
 use crate::stream_writer::{StreamingOnecwWriter, copy_support_files_with_compat};
 
@@ -183,6 +185,40 @@ pub(crate) fn open_rank_writers(
         .collect()
 }
 
+/// Writes `entry` into every rank's file: whole where every rank holds it whole, else each rank
+/// its own slice.
+fn emit_cut_entry(
+    writers: &mut [StreamingOnecwWriter],
+    entry: &CutEntry,
+    checksum: bool,
+) -> Result<()> {
+    match &entry.bytes {
+        RankBytes::Whole(bytes) => emit_rep_bytes(
+            writers,
+            &entry.name,
+            bytes,
+            entry.dtype,
+            entry.layout,
+            entry.shape.clone(),
+            checksum,
+        ),
+        RankBytes::PerRank(_) => write_ranks_parallel(writers, |rank, writer| {
+            let bytes = entry.bytes.of(rank)?;
+            writer.add_tensor(
+                &entry.name,
+                Some(bytes),
+                entry.dtype,
+                entry.layout,
+                entry.shape.clone(),
+                bytes.len() as u64,
+                false,
+                1.0,
+                checksum,
+            )
+        }),
+    }
+}
+
 /// Packs one GLM-5.3-Flash pipeline stage into `rank0.1cw` .. `rank{tp-1}.1cw`.
 pub fn pack_glm5_stage(
     model_dir: &Path,
@@ -190,15 +226,12 @@ pub fn pack_glm5_stage(
     opts: &Glm5PackOptions,
 ) -> Result<PackSummary> {
     let t0 = Instant::now();
-    StageLayout::check_width(opts.tp)?;
-    if opts.tp != 1 {
-        bail!(
-            "packing a GLM-5.3 stage of width {} needs the per-tensor cuts (`TpSplit`), which the packer does not write yet",
-            opts.tp
-        );
-    }
-    fs::create_dir_all(out_dir)?;
     let spec = parse_glm5_spec(model_dir)?;
+    // The one check of the width, before anything is read or written: it names a width no
+    // all-reduce exists for and the model dimension a width does not divide.
+    let cfg = ModelConfig::from_model_dir(model_dir)?;
+    let dims = GlmTpDims::new(&cfg, opts.tp)?;
+    fs::create_dir_all(out_dir)?;
     let (pp, stage) = (opts.pp_size, opts.pp_stage);
     let (start_layer, end_layer) =
         compute_stage_layer_range(spec.num_layers, pp, stage, opts.layer_split.as_deref())?;
@@ -219,7 +252,7 @@ pub fn pack_glm5_stage(
     };
     let mut writers = open_rank_writers(out_dir, &spec.arch, &frame)?;
 
-    // Width 1: every non-expert tensor is trivially replicated; the experts follow as sharded data.
+    // The writer takes the tensors every rank holds whole first, then the sliced ones.
     if is_first {
         let key = format!("{}.embed_tokens.weight", spec.prefix);
         emit_rep_fp16(
@@ -254,27 +287,30 @@ pub fn pack_glm5_stage(
             )?;
         }
     }
-    run_ordered_pipeline(
-        end_layer - start_layer,
-        4,
-        packer_threads().min(4),
-        |off| prepare_glm5_layer_entries(&store, &spec, start_layer + off),
-        |_, entries| {
-            for e in entries {
-                emit_rep_bytes(
-                    &mut writers,
-                    &e.name,
-                    &e.bytes,
-                    e.dtype,
-                    e.layout,
-                    e.shape,
-                    opts.checksum,
-                )?;
+    let layers = end_layer - start_layer;
+    for phase in [Phase::Whole, Phase::Sliced] {
+        run_ordered_pipeline(
+            layers,
+            4,
+            packer_threads().min(4),
+            |off| {
+                let layer = start_layer + off;
+                let plan = LayerPlan::new(&cfg, &dims, layer)?;
+                prepare_glm5_layer_entries(&store, &spec, &plan, layer, phase)
+            },
+            |_, entries| {
+                for entry in &entries {
+                    emit_cut_entry(&mut writers, entry, opts.checksum)?;
+                }
+                Ok(())
+            },
+        )?;
+        if phase == Phase::Whole {
+            for writer in &mut writers {
+                writer.finish_replicated_phase()?;
             }
-            Ok(())
-        },
-    )?;
-    writers[0].finish_replicated_phase()?;
+        }
+    }
 
     let moe_layers: Vec<usize> = (start_layer..end_layer)
         .filter(|&l| spec.mlp_kinds[l] == Glm5MlpKind::Moe)
@@ -285,21 +321,25 @@ pub fn pack_glm5_stage(
         EXPERT_PIPELINE_DEPTH,
         |i| {
             let l = moe_layers[i];
-            prepare_moe_or_dense_mlp(
+            let payload = prepare_moe_or_dense_mlp(
                 &store,
                 &format!("{}.layers.{l}.mlp", spec.prefix),
                 &format!("layers.{l}.mlp"),
                 spec.num_experts,
                 spec.hidden_size,
                 spec.moe_inter,
-                1,
+                opts.tp,
                 packer_threads(),
                 GLM_EXPERT_SCALES,
-            )
+            )?;
+            LayerPlan::new(&cfg, &dims, l)?.check_experts(&payload)?;
+            Ok(payload)
         },
         |_, payload| {
-            write_moe_payload_for_rank(&mut writers[0], &payload, 0)?;
-            writers[0].flush_data()
+            write_ranks_parallel(&mut writers, |rank, writer| {
+                write_moe_payload_for_rank(writer, &payload, rank)?;
+                writer.flush_data()
+            })
         },
     )?;
 
@@ -345,3 +385,11 @@ mod tests;
 #[cfg(test)]
 #[path = "pack_glm5_frame_tests.rs"]
 mod frame_tests;
+
+#[cfg(test)]
+#[path = "pack_glm5_cut_tests.rs"]
+mod cut_tests;
+
+#[cfg(test)]
+#[path = "pack_glm5_real_cut_tests.rs"]
+mod real_cut_tests;

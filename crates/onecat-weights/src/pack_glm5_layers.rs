@@ -6,9 +6,11 @@
 // Canonical names equal the HuggingFace names below `model.language_model.` (see
 // `Glm5Spec::prefix`), e.g. `layers.3.self_attn.q_a_proj.weight`.
 
-use anyhow::{Result, bail};
-use onecat_plan::{FP8_BLOCK, MXFP8_BLOCK_K};
+use anyhow::{Context, Result, bail};
+use onecat_plan::{FP8_BLOCK, MXFP8_BLOCK_K, TpSplit};
 
+use crate::glm_layer_plan::{LayerPlan, Phase};
+use crate::glm_tp_cut::{CutEntry, check_scale_follows_weight, cut_entry, cut_stacked};
 use crate::pack_dsv41_layers::{PreparedRepEntry, prepare_rep_fp16_entry, prepare_rep_fp32_entry};
 use crate::pack_glm5::{Glm5AttentionKind, Glm5MlpKind, Glm5Spec};
 use crate::st_reader::{RawSafetensorsStore, RawStDtype};
@@ -84,16 +86,6 @@ pub(crate) fn prepare_fp8_linear(
     ])
 }
 
-fn fp16(store: &RawSafetensorsStore, lp: &str, suffix: &str) -> Result<PreparedRepEntry> {
-    let key = format!("{lp}.{suffix}");
-    prepare_rep_fp16_entry(store, &key, canon(lp, suffix)?)
-}
-
-fn fp32(store: &RawSafetensorsStore, lp: &str, suffix: &str) -> Result<PreparedRepEntry> {
-    let key = format!("{lp}.{suffix}");
-    prepare_rep_fp32_entry(store, &key, canon(lp, suffix)?)
-}
-
 /// Canonical name: the source prefix `<model prefix>.layers.<i>` becomes `layers.<i>`. A prefix
 /// without `layers.` is not a layer of the checkpoint and is refused.
 fn canon(lp: &str, suffix: &str) -> Result<String> {
@@ -105,87 +97,274 @@ fn canon(lp: &str, suffix: &str) -> Result<String> {
     Ok(format!("{}.{suffix}", &lp[layers_at..]))
 }
 
-fn fp8(store: &RawSafetensorsStore, lp: &str, suffix: &str) -> Result<[PreparedRepEntry; 2]> {
-    prepare_fp8_linear(store, &format!("{lp}.{suffix}"), &canon(lp, suffix)?)
+/// Reads the tensors of one decoder layer that `phase` writes and cuts them for the ranks of the
+/// stage by the split the plan's tensor list states. A tensor of the other phase is not read.
+struct LayerPacker<'a> {
+    store: &'a RawSafetensorsStore,
+    spec: &'a Glm5Spec,
+    plan: &'a LayerPlan,
+    /// Source prefix of the layer in the checkpoint.
+    lp: String,
+    width: usize,
+    phase: Phase,
 }
 
-/// KDA: q, k and v projections stacked into `in_proj_qkv` (FP8), b, f_a and g_a into
-/// `in_proj_bfg_a` (FP16), the three short convolutions into `qkv_conv1d` (`[3 * 8192, 4]`).
-fn kda_entries(store: &RawSafetensorsStore, lp: &str) -> Result<Vec<PreparedRepEntry>> {
-    let mut out = Vec::with_capacity(16);
-    out.extend(merge_fp8_rows(
-        store,
-        lp,
-        &["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"],
-        "self_attn.in_proj_qkv",
-    )?);
-    out.extend(fp8(store, lp, "self_attn.o_proj")?);
-    out.push(merge_fp16_rows(
-        store,
-        lp,
-        &[
-            "self_attn.b_proj",
-            "self_attn.f_a_proj",
-            "self_attn.g_a_proj",
-        ],
-        "self_attn.in_proj_bfg_a",
-    )?);
-    let mut conv = merge_fp16_rows(
-        store,
-        lp,
-        &[
-            "self_attn.q_conv1d",
-            "self_attn.k_conv1d",
-            "self_attn.v_conv1d",
-        ],
-        "self_attn.qkv_conv1d",
-    )?;
-    // Each source is `[channels, 1, width]`; the convolution kernel reads `[channels, width]`.
-    if let [channels, 1, width] = conv.shape[..] {
-        conv.shape = vec![channels, width];
-    } else {
-        bail!(
-            "'{}': unexpected convolution shape {:?}",
-            conv.name,
-            conv.shape
-        );
+impl LayerPacker<'_> {
+    /// The split of tensor `name` if this pass writes it.
+    fn split_for(&self, name: &str) -> Result<Option<TpSplit>> {
+        let split = self.plan.split_of(name)?;
+        Ok(self.plan.in_phase(split, self.phase).then_some(split))
     }
-    out.push(conv);
-    for name in ["f_b_proj", "g_b_proj"] {
-        out.push(fp16(store, lp, &format!("self_attn.{name}.weight"))?);
+
+    /// A projection `suffix` (`self_attn.q_a_proj`) whose weight is `<canonical>.weight`.
+    fn fp16(&self, suffix: &str) -> Result<Vec<CutEntry>> {
+        let name = canon(&self.lp, suffix)?;
+        let Some(split) = self.split_for(&name)? else {
+            return Ok(Vec::new());
+        };
+        let entry = prepare_rep_fp16_entry(self.store, &format!("{}.{suffix}", self.lp), name)?;
+        Ok(vec![cut_entry(entry, split, self.width)?])
     }
-    out.push(fp16(store, lp, "self_attn.o_norm.weight")?);
-    out.push(fp32(store, lp, "self_attn.A_log")?);
-    out.push(fp32(store, lp, "self_attn.dt_bias")?);
-    Ok(out)
+
+    fn fp32(&self, suffix: &str) -> Result<Vec<CutEntry>> {
+        let name = canon(&self.lp, suffix)?;
+        let Some(split) = self.split_for(&name)? else {
+            return Ok(Vec::new());
+        };
+        let entry = prepare_rep_fp32_entry(self.store, &format!("{}.{suffix}", self.lp), name)?;
+        Ok(vec![cut_entry(entry, split, self.width)?])
+    }
+
+    fn fp8(&self, suffix: &str) -> Result<Vec<CutEntry>> {
+        self.merge_fp8_rows(&[suffix], suffix)
+    }
+
+    /// FP8 projections stacked row-wise into one weight and one scale tensor (`[parts…]` per
+    /// output row), e.g. `gate_proj` + `up_proj` → `gate_up_proj`, the layout `silu_and_mul`
+    /// consumes. Each part is cut on its own, and its scale grid must tile the cut.
+    fn merge_fp8_rows(&self, parts: &[&str], merged: &str) -> Result<Vec<CutEntry>> {
+        let merged = canon(&self.lp, merged)?;
+        let Some(split) = self.split_for(&format!("{merged}.weight"))? else {
+            return Ok(Vec::new());
+        };
+        let (mut weights, mut scales) = (Vec::new(), Vec::new());
+        for part in parts {
+            let [weight, scale] = prepare_fp8_linear(
+                self.store,
+                &format!("{}.{part}", self.lp),
+                &canon(&self.lp, part)?,
+            )?;
+            if !split.holds_whole(self.width) {
+                check_scale_follows_weight(
+                    &weight.name,
+                    grid(&weight.name, &weight.shape)?,
+                    grid(&scale.name, &scale.shape)?,
+                    split,
+                    self.width,
+                )?;
+            }
+            weights.push(weight);
+            scales.push(scale);
+        }
+        Ok(vec![
+            cut_stacked(weights, format!("{merged}.weight"), split, self.width)?,
+            cut_stacked(
+                scales,
+                format!("{merged}.weight_scale_inv"),
+                split,
+                self.width,
+            )?,
+        ])
+    }
+
+    /// FP16 tensors (`<name>.weight`) stacked row-wise into `<merged>.weight`.
+    fn merge_fp16_rows(&self, parts: &[&str], merged: &str) -> Result<Vec<CutEntry>> {
+        let name = canon(&self.lp, &format!("{merged}.weight"))?;
+        let Some(split) = self.split_for(&name)? else {
+            return Ok(Vec::new());
+        };
+        let entries = parts
+            .iter()
+            .map(|part| {
+                let suffix = format!("{part}.weight");
+                prepare_rep_fp16_entry(
+                    self.store,
+                    &format!("{}.{suffix}", self.lp),
+                    canon(&self.lp, &suffix)?,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(vec![cut_stacked(entries, name, split, self.width)?])
+    }
+
+    /// KDA: q, k and v projections stacked into `in_proj_qkv` (FP8), b, f_a and g_a into
+    /// `in_proj_bfg_a` (FP16), the three short convolutions into `qkv_conv1d` (`[3 * 8192, 4]`).
+    fn kda(&self) -> Result<Vec<CutEntry>> {
+        let mut out = Vec::with_capacity(16);
+        out.extend(self.merge_fp8_rows(
+            &["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"],
+            "self_attn.in_proj_qkv",
+        )?);
+        out.extend(self.fp8("self_attn.o_proj")?);
+        out.extend(self.merge_fp16_rows(
+            &[
+                "self_attn.b_proj",
+                "self_attn.f_a_proj",
+                "self_attn.g_a_proj",
+            ],
+            "self_attn.in_proj_bfg_a",
+        )?);
+        let mut conv = self.merge_fp16_rows(
+            &[
+                "self_attn.q_conv1d",
+                "self_attn.k_conv1d",
+                "self_attn.v_conv1d",
+            ],
+            "self_attn.qkv_conv1d",
+        )?;
+        // Each source is `[channels, 1, width]`; the convolution kernel reads `[channels, width]`.
+        for entry in &mut conv {
+            if let [channels, 1, width] = entry.shape[..] {
+                entry.shape = vec![channels, width];
+            } else {
+                bail!(
+                    "'{}': unexpected convolution shape {:?}",
+                    entry.name,
+                    entry.shape
+                );
+            }
+        }
+        out.extend(conv);
+        for name in ["f_b_proj", "g_b_proj"] {
+            out.extend(self.fp16(&format!("self_attn.{name}.weight"))?);
+        }
+        out.extend(self.fp16("self_attn.o_norm.weight")?);
+        out.extend(self.fp32("self_attn.A_log")?);
+        out.extend(self.fp32("self_attn.dt_bias")?);
+        Ok(out)
+    }
+
+    fn mla(&self) -> Result<Vec<CutEntry>> {
+        let mut out = Vec::with_capacity(24);
+        for proj in ["q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "o_proj"] {
+            out.extend(self.fp8(&format!("self_attn.{proj}"))?);
+        }
+        for name in [
+            "q_a_layernorm.weight",
+            "kv_a_layernorm.weight",
+            "indexer.index_kpool_compress_ape",
+            "indexer.index_kpool_compress_gate",
+            "indexer.k_norm.weight",
+            "indexer.k_norm.bias",
+            "indexer.weights_proj.weight",
+            "indexer.wk.weight",
+            "indexer.wq_b.weight",
+        ] {
+            out.extend(self.fp16(&format!("self_attn.{name}"))?);
+        }
+        out.extend(self.kv_b()?);
+        Ok(out)
+    }
+
+    /// `kv_b_proj` as the two per-head matrices `uk` and `uv`, each cut by head. Both are cut the
+    /// same way, so one pass writes both or neither.
+    fn kv_b(&self) -> Result<Vec<CutEntry>> {
+        let kv_b_name = canon(&self.lp, "self_attn.kv_b_proj.weight")?;
+        let uk_name = kv_b_name.replace("kv_b_proj", "kv_b_proj_uk");
+        let uv_name = kv_b_name.replace("kv_b_proj", "kv_b_proj_uv");
+        let (uk_split, uv_split) = match (self.split_for(&uk_name)?, self.split_for(&uv_name)?) {
+            (None, None) => return Ok(Vec::new()),
+            (Some(uk), Some(uv)) => (uk, uv),
+            _ => bail!("'{uk_name}' and '{uv_name}' are written in different passes"),
+        };
+        let kv_b = prepare_rep_fp16_entry(
+            self.store,
+            &format!("{}.self_attn.kv_b_proj.weight", self.lp),
+            kv_b_name,
+        )?;
+        let [uk, uv] = split_kv_b(kv_b, self.spec)?;
+        Ok(vec![
+            cut_entry(uk, uk_split, self.width)?,
+            cut_entry(uv, uv_split, self.width)?,
+        ])
+    }
+
+    fn mlp(&self, kind: Glm5MlpKind) -> Result<Vec<CutEntry>> {
+        let projections = |mlp: &str| -> Result<Vec<CutEntry>> {
+            let mut entries = self.merge_fp8_rows(
+                &[&format!("{mlp}.gate_proj"), &format!("{mlp}.up_proj")],
+                &format!("{mlp}.gate_up_proj"),
+            )?;
+            entries.extend(self.fp8(&format!("{mlp}.down_proj"))?);
+            Ok(entries)
+        };
+        Ok(match kind {
+            Glm5MlpKind::Dense => projections("mlp")?,
+            Glm5MlpKind::Moe => {
+                let mut out = projections("mlp.shared_experts")?;
+                out.extend(self.fp16("mlp.gate.weight")?);
+                out.extend(self.fp32("mlp.gate.e_score_correction_bias")?);
+                out
+            }
+        })
+    }
 }
 
-fn mla_entries(
+/// `[rows, cols]` of a weight or scale tensor.
+fn grid(name: &str, shape: &[i64]) -> Result<(usize, usize)> {
+    match *shape {
+        [rows, cols] => Ok((
+            usize::try_from(rows).with_context(|| format!("'{name}': negative rows"))?,
+            usize::try_from(cols).with_context(|| format!("'{name}': negative columns"))?,
+        )),
+        _ => bail!("'{name}': {shape:?} is not a [rows, cols] grid"),
+    }
+}
+
+/// The non-expert tensors of decoder layer `l` that `phase` writes, in a fixed order, cut for the
+/// ranks of the stage the plan describes.
+pub(crate) fn prepare_glm5_layer_entries(
     store: &RawSafetensorsStore,
     spec: &Glm5Spec,
-    lp: &str,
-) -> Result<Vec<PreparedRepEntry>> {
-    let mut out = Vec::with_capacity(24);
-    for proj in ["q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "o_proj"] {
-        out.extend(fp8(store, lp, &format!("self_attn.{proj}"))?);
-    }
-    for name in [
-        "q_a_layernorm.weight",
-        "kv_a_layernorm.weight",
-        "indexer.index_kpool_compress_ape",
-        "indexer.index_kpool_compress_gate",
-        "indexer.k_norm.weight",
-        "indexer.k_norm.bias",
-        "indexer.weights_proj.weight",
-        "indexer.wk.weight",
-        "indexer.wq_b.weight",
-    ] {
-        out.push(fp16(store, lp, &format!("self_attn.{name}"))?);
-    }
-    out.extend(split_kv_b(
-        fp16(store, lp, "self_attn.kv_b_proj.weight")?,
+    plan: &LayerPlan,
+    l: usize,
+    phase: Phase,
+) -> Result<Vec<CutEntry>> {
+    let packer = LayerPacker {
+        store,
         spec,
-    )?);
+        plan,
+        lp: format!("{}.layers.{l}", spec.prefix),
+        width: plan.width(),
+        phase,
+    };
+    let mut out = Vec::new();
+    for suffix in ["input_layernorm.weight", "post_attention_layernorm.weight"] {
+        out.extend(packer.fp16(suffix)?);
+    }
+    for hc in ["hc_attn", "hc_ffn"] {
+        out.extend(packer.fp16(&format!("{hc}_fn"))?);
+        out.extend(packer.fp32(&format!("{hc}_base"))?);
+        out.extend(packer.fp32(&format!("{hc}_scale"))?);
+    }
+    let attention = spec.attention_kinds.get(l).with_context(|| {
+        format!(
+            "layer {l} is beyond the {} layers of the model",
+            spec.num_layers
+        )
+    })?;
+    out.extend(match attention {
+        Glm5AttentionKind::Kda => packer.kda()?,
+        Glm5AttentionKind::SparseMla => packer.mla()?,
+    });
+    let mlp = spec.mlp_kinds.get(l).with_context(|| {
+        format!(
+            "layer {l} is beyond the {} layers of the model",
+            spec.num_layers
+        )
+    })?;
+    out.extend(packer.mlp(*mlp)?);
+    plan.check_prepared(&out, phase)?;
     Ok(out)
 }
 
@@ -235,118 +414,6 @@ fn split_kv_b(kv_b: PreparedRepEntry, spec: &Glm5Spec) -> Result<[PreparedRepEnt
         part("uk", uk, [heads, nope, latent]),
         part("uv", uv, [heads, latent, v]),
     ])
-}
-
-/// Stacks entries row-wise (`[part0 | part1 | …]` along dim 0) under `name`. All parts must share
-/// dtype, layout and every dimension but the first.
-fn stack_rows(parts: Vec<PreparedRepEntry>, name: String) -> Result<PreparedRepEntry> {
-    let mut parts = parts.into_iter();
-    let Some(first) = parts.next() else {
-        bail!("'{name}': nothing to stack");
-    };
-    let mut merged = PreparedRepEntry { name, ..first };
-    for part in parts {
-        if part.shape[1..] != merged.shape[1..]
-            || part.dtype != merged.dtype
-            || part.layout != merged.layout
-        {
-            bail!(
-                "'{}': cannot stack '{}' ({:?}) onto {:?}",
-                merged.name,
-                part.name,
-                part.shape,
-                merged.shape
-            );
-        }
-        merged.shape[0] += part.shape[0];
-        merged.bytes.extend_from_slice(&part.bytes);
-    }
-    Ok(merged)
-}
-
-/// FP8 projections stacked row-wise into one weight and one scale tensor (`[parts…]` per output
-/// row), e.g. `gate_proj` + `up_proj` → `gate_up_proj`, the layout `silu_and_mul` consumes.
-fn merge_fp8_rows(
-    store: &RawSafetensorsStore,
-    lp: &str,
-    parts: &[&str],
-    merged: &str,
-) -> Result<[PreparedRepEntry; 2]> {
-    let (mut weights, mut scales) = (Vec::new(), Vec::new());
-    for part in parts {
-        let [weight, scale] = fp8(store, lp, part)?;
-        weights.push(weight);
-        scales.push(scale);
-    }
-    let merged = canon(lp, merged)?;
-    Ok([
-        stack_rows(weights, format!("{merged}.weight"))?,
-        stack_rows(scales, format!("{merged}.weight_scale_inv"))?,
-    ])
-}
-
-/// FP16 tensors (`<name>.weight`) stacked row-wise into `<merged>.weight`.
-fn merge_fp16_rows(
-    store: &RawSafetensorsStore,
-    lp: &str,
-    parts: &[&str],
-    merged: &str,
-) -> Result<PreparedRepEntry> {
-    let entries = parts
-        .iter()
-        .map(|part| fp16(store, lp, &format!("{part}.weight")))
-        .collect::<Result<Vec<_>>>()?;
-    stack_rows(entries, canon(lp, &format!("{merged}.weight"))?)
-}
-
-fn mlp_entries(
-    store: &RawSafetensorsStore,
-    lp: &str,
-    kind: Glm5MlpKind,
-) -> Result<Vec<PreparedRepEntry>> {
-    let projections = |mlp: &str| -> Result<Vec<PreparedRepEntry>> {
-        let mut entries = Vec::from(merge_fp8_rows(
-            store,
-            lp,
-            &[&format!("{mlp}.gate_proj"), &format!("{mlp}.up_proj")],
-            &format!("{mlp}.gate_up_proj"),
-        )?);
-        entries.extend(fp8(store, lp, &format!("{mlp}.down_proj"))?);
-        Ok(entries)
-    };
-    Ok(match kind {
-        Glm5MlpKind::Dense => projections("mlp")?,
-        Glm5MlpKind::Moe => {
-            let mut out = projections("mlp.shared_experts")?;
-            out.push(fp16(store, lp, "mlp.gate.weight")?);
-            out.push(fp32(store, lp, "mlp.gate.e_score_correction_bias")?);
-            out
-        }
-    })
-}
-
-/// All non-expert tensors of decoder layer `l`, in a fixed order.
-pub(crate) fn prepare_glm5_layer_entries(
-    store: &RawSafetensorsStore,
-    spec: &Glm5Spec,
-    l: usize,
-) -> Result<Vec<PreparedRepEntry>> {
-    let lp = format!("{}.layers.{l}", spec.prefix);
-    let mut out = vec![
-        fp16(store, &lp, "input_layernorm.weight")?,
-        fp16(store, &lp, "post_attention_layernorm.weight")?,
-    ];
-    for hc in ["hc_attn", "hc_ffn"] {
-        out.push(fp16(store, &lp, &format!("{hc}_fn"))?);
-        out.push(fp32(store, &lp, &format!("{hc}_base"))?);
-        out.push(fp32(store, &lp, &format!("{hc}_scale"))?);
-    }
-    out.extend(match spec.attention_kinds[l] {
-        Glm5AttentionKind::Kda => kda_entries(store, &lp)?,
-        Glm5AttentionKind::SparseMla => mla_entries(store, spec, &lp)?,
-    });
-    out.extend(mlp_entries(store, &lp, spec.mlp_kinds[l])?);
-    Ok(out)
 }
 
 #[cfg(test)]
