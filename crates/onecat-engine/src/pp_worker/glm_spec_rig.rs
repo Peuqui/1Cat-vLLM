@@ -27,13 +27,12 @@ use super::wire_codec::PpStepWire;
 
 /// The state slot of the one sequence the rig serves.
 pub(super) const SLOT: i32 = 0;
-/// Drafts per round: the drafter's block.
-pub(super) const DRAFTS: usize = 6;
+pub(super) const DRAFTS: usize = 6; // the drafter's block
 /// Verify lengths with a graph: the anchor and one to six drafts, but at least two tokens.
 pub(super) const GRAPH_LENGTHS: std::ops::RangeInclusive<usize> = 2..=DRAFTS + 1;
 const STAGES: usize = 5;
 const TAP_LAYERS: [usize; 5] = [5, 14, 24, 33, 42];
-const MAX_STEP_TOKENS: usize = 64;
+const MAX_STEP_TOKENS: usize = 256;
 const BLOCK_SIZE: usize = 16;
 const BLOCKS: usize = 32;
 const MIB: f64 = 1024.0 * 1024.0;
@@ -70,8 +69,9 @@ struct Stage {
     captured: Vec<usize>,
 }
 
-/// The key of the plain decode graph (one token) in a stage's graph cache; verify graphs use their length (2..=7).
+/// The key of the plain decode graph (one token) in a stage's graph cache; verify graphs use their length.
 const DECODE_GRAPH_KEY: u64 = 1;
+mod chunked_prefill;
 
 /// Wall time (ms) of the parts of one speculative round, every stage run in turn.
 #[derive(Debug, Default, Clone)]

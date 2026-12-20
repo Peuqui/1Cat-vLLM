@@ -40,7 +40,7 @@ use super::verify_policy::SpecRuntime;
 const GENERATED: usize = 200;
 /// Logits per position that `teacher_forced_logits` keeps.
 const TEACHER_TOP: usize = 32;
-/// The step size of the rig bounds the prompt (`MAX_STEP_TOKENS` of the rig is 64).
+/// The step size of the rig bounds the prompt (`MAX_STEP_TOKENS` of the rig is 256).
 const MAX_PROMPT_TOKENS: usize = 60;
 const WARMUP_ROUNDS: usize = 10;
 const PROFILED_ROUNDS: usize = 8;
@@ -644,7 +644,7 @@ fn parse_verify_config(text: &str) -> Result<VerifyLengthConfig> {
 }
 
 /// The prompts of a texts file written by `write_texts`: (form, label, generated tokens).
-fn read_texts_tokens(path: &Path) -> Result<Vec<(String, String, Vec<i32>)>> {
+pub(super) fn read_texts_tokens(path: &Path) -> Result<Vec<(String, String, Vec<i32>)>> {
     let mut records = Vec::new();
     let mut header: Option<(String, String)> = None;
     for line in std::fs::read_to_string(path)?.lines() {

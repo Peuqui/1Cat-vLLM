@@ -9,6 +9,8 @@ mod adaptive_verify;
 mod block_table_sync;
 mod coordinator;
 #[cfg(test)]
+mod glm_place_logits_tests;
+#[cfg(test)]
 mod glm_profile_tests;
 #[cfg(test)]
 mod glm_sampling_tests;
