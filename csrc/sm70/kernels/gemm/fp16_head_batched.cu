@@ -40,12 +40,19 @@ extern "C" OnecatStatus onecat_gemm_fp16_head_batched(
   const int64_t heads = desc->heads;
   const int64_t k = desc->k;
   const int64_t n = desc->n;
+  // Same rule as the other cuBLAS GEMMs: retry with the default algorithm when the tensor-op one
+  // is not supported for these shapes.
+  auto gemm = [&](cublasGemmAlgo_t algo) {
+    return cublasGemmStridedBatchedEx(
+        cublas, CUBLAS_OP_N, CUBLAS_OP_N, desc->n, desc->m, desc->k, &alpha, desc->w,
+        CUDA_R_16F, desc->n, k * n, desc->x, CUDA_R_16F, static_cast<int>(heads * k), k,
+        &beta, desc->out, CUDA_R_16F, static_cast<int>(heads * n), n, desc->heads,
+        CUBLAS_COMPUTE_32F, algo);
+  };
+  cublasStatus_t cb_st = gemm(CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+  if (cb_st == CUBLAS_STATUS_NOT_SUPPORTED) {
+    cb_st = gemm(CUBLAS_GEMM_DEFAULT);
+  }
   return onecat::sm70::check_cublas(
-      cublasGemmStridedBatchedEx(
-          cublas, CUBLAS_OP_N, CUBLAS_OP_N, desc->n, desc->m, desc->k, &alpha,
-          desc->w, CUDA_R_16F, desc->n, k * n, desc->x, CUDA_R_16F,
-          static_cast<int>(heads * k), k, &beta, desc->out, CUDA_R_16F,
-          static_cast<int>(heads * n), n, desc->heads, CUBLAS_COMPUTE_32F,
-          CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-      "onecat_gemm_fp16_head_batched cublasGemmStridedBatchedEx");
+      cb_st, "onecat_gemm_fp16_head_batched cublasGemmStridedBatchedEx");
 }
