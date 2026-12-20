@@ -11,8 +11,11 @@ pub mod arch;
 pub mod audio;
 pub mod deepseek_vit;
 pub mod gemma4_vit;
+#[cfg(test)]
+mod glm_fixture;
 pub mod inkling2_vit;
 pub mod load;
+mod load_glm;
 pub mod mrope;
 mod muse_glimmer_layout;
 pub mod muse_glimmer_vit;
@@ -28,7 +31,7 @@ mod tower_types;
 /// The ViT batcher can split between items, never inside a single image or video.
 pub const MAX_VIT_SUBBATCH_MERGED_TOKENS: usize = 1280;
 
-pub use arch::{VisionAdapterConfig, VisionArch};
+pub use arch::{ResizeMode, VisionAdapterConfig, VisionArch};
 pub use audio::{
     AudioFeatures, AudioMelConfig, DEFAULT_AUDIO_SAMPLE_RATE, DecodedAudio, MAX_AUDIO_BYTES,
     MAX_AUDIO_SAMPLES, MAX_AUDIO_SECS, MelScale, decode_wav_mono_f32, decode_wav_mono_f32_to_rate,
