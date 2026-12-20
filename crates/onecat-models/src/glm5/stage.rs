@@ -1,0 +1,372 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM 2.0.0 — one pipeline stage of GLM-5.3-Flash: a run of decoder layers on one device.
+//
+// The first stage embeds the tokens into the four mHC streams and every stage advances the streams
+// `[T, 4, hidden]` FP32 through its layers. The streams of a stage are the message to the next
+// one; the last stage's streams go to the LM head (`head.rs`).
+
+use std::ops::Range;
+
+use anyhow::{Result, anyhow, bail};
+use onecat_ops::{DevicePtr, DeviceView, OnecatStream, Session, tensor as ops_tensor};
+use onecat_plan::{
+    GlmStageLayers, GlmStageScratchLayout, IndexerOwned, LayerKind, ModelConfig, glm_indexer_owned,
+};
+use onecat_weights::WeightArena;
+
+use super::{
+    Glm5Batch, Glm5KdaState, Glm5Layer, Glm5LayerScratch, Glm5LayerSpec, Glm5LayerState,
+    Glm5MlaCache, Glm5ScratchPlan, Glm5Workspace,
+};
+use crate::blocks::scratch_arena::ScratchArena;
+use crate::blocks::{GdnPoolConfig, HybridGdnPool, Nvfp4ExpertsPrepack};
+
+/// Sizes of the caches and scratch of a stage.
+#[derive(Debug, Clone, Copy)]
+pub struct Glm5StageCapacity {
+    /// Most tokens of one step.
+    pub max_tokens: i32,
+    /// Longest context of a sequence (bounds the indexer scores).
+    pub max_context: i32,
+    /// Most sequences of one step (sizes the indexer's owned-block lists).
+    pub max_seqs: i32,
+    /// Tokens per latent-cache block and number of blocks (MLA layers).
+    pub block_size: i32,
+    pub num_blocks: i32,
+    /// Tokens per indexer ring: a multiple of the pool size, at least pool + speculative length.
+    pub indexer_ring: i32,
+}
+
+impl Glm5StageCapacity {
+    /// The owned-block lists of the indexer for these sizes (the planner's formula).
+    pub fn owned(&self) -> IndexerOwned {
+        glm_indexer_owned(
+            self.max_seqs as usize,
+            self.max_context as usize,
+            self.block_size as usize,
+        )
+    }
+}
+
+/// Weights of one stage bound into its arena.
+pub struct Glm5Stage {
+    layers: Range<usize>,
+    spec: Glm5LayerSpec,
+    kinds: Vec<LayerKind>,
+    layer: Vec<Glm5Layer>,
+    embedding: Option<DevicePtr>,
+    /// Holds the last layer of the model: the LM head follows it.
+    is_last: bool,
+    vocab_size: i32,
+}
+
+impl Glm5Stage {
+    /// Binds `layers` (global indices) from `arena`; the first stage also holds the embedding. The
+    /// routed experts are prepacked for the card of `sess` on the way (see `Glm5MoeLayer::resolve`).
+    pub fn resolve(
+        sess: &Session,
+        arena: &WeightArena,
+        cfg: &ModelConfig,
+        spec: &Glm5LayerSpec,
+        layers: Range<usize>,
+    ) -> Result<Self> {
+        if layers.is_empty() || layers.end > cfg.num_hidden_layers {
+            bail!(
+                "stage layers {layers:?} outside the model's {} layers",
+                cfg.num_hidden_layers
+            );
+        }
+        let hidden = i64::from(spec.hc.hidden_size);
+        let embedding = if layers.start == 0 {
+            // `embedding_lookup_fp16` reads the table as FP16 rows.
+            Some(super::hc::bind_tensor(
+                arena,
+                "embed_tokens.weight",
+                super::hc::FP16,
+                &[cfg.vocab_size as i64, hidden],
+            )?)
+        } else {
+            None
+        };
+        let stream = sess.compute_stream();
+        let mut prepack =
+            Nvfp4ExpertsPrepack::new(sess, spec.hc.hidden_size, cfg.moe_intermediate_size as i32)?;
+        let layer = layers
+            .clone()
+            .map(|index| Glm5Layer::resolve(arena, cfg, spec, index, &mut prepack, stream))
+            .collect::<Result<Vec<_>>>()?;
+        prepack.finish(stream)?;
+        Ok(Self {
+            kinds: cfg.layer_types[layers.clone()].to_vec(),
+            is_last: layers.end == cfg.num_hidden_layers,
+            layers,
+            spec: *spec,
+            layer,
+            embedding,
+            vocab_size: cfg.vocab_size as i32,
+        })
+    }
+
+    pub fn layers(&self) -> Range<usize> {
+        self.layers.clone()
+    }
+
+    pub fn is_first(&self) -> bool {
+        self.embedding.is_some()
+    }
+
+    /// Which layer kinds the stage holds, and so which scratch it needs.
+    pub fn scratch_layers(&self) -> GlmStageLayers {
+        GlmStageLayers {
+            is_first: self.is_first(),
+            has_kda: self.kda_layer_count() > 0,
+            has_mla: self.kinds.contains(&LayerKind::MlaAttention),
+            has_dense: self.layer.iter().any(Glm5Layer::has_dense_mlp),
+            has_moe: self.layer.iter().any(|layer| !layer.has_dense_mlp()),
+            is_last: self.is_last,
+        }
+    }
+
+    /// Layers of the stage with KDA attention: the number of layers its `HybridGdnPool` holds.
+    pub fn kda_layer_count(&self) -> usize {
+        self.kinds
+            .iter()
+            .filter(|kind| **kind == LayerKind::KdaAttention)
+            .count()
+    }
+
+    /// Geometry of the pool that holds the recurrent state of this stage's KDA layers: `usable_slots`
+    /// sequence slots and `prefix_slots` snapshot slots.
+    pub fn kda_pool_config(&self, usable_slots: usize, prefix_slots: usize) -> GdnPoolConfig {
+        self.spec
+            .kda
+            .pool_config(self.kda_layer_count(), usable_slots, prefix_slots)
+    }
+
+    /// Advances the streams in `scratch` by this stage's layers; the first stage starts from the
+    /// embeddings of `token_ids` (`[num_tokens]` `i32` on the device).
+    pub fn forward(
+        &self,
+        sess: &Session,
+        scratch: &Glm5StageScratch,
+        state: &Glm5StageState,
+        batch: &Glm5Batch,
+        token_ids: DevicePtr,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.forward_with(sess, scratch, state, batch, token_ids, stream, |_| Ok(()))
+    }
+
+    /// `forward` that calls `before_layer` with the stage-local index of each layer before it is
+    /// launched; the scratch tests poison the scratch there to show no layer reads what an earlier
+    /// layer left in memory the layout shares.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_with(
+        &self,
+        sess: &Session,
+        scratch: &Glm5StageScratch,
+        state: &Glm5StageState,
+        batch: &Glm5Batch,
+        token_ids: DevicePtr,
+        stream: OnecatStream,
+        mut before_layer: impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        let hidden = self.spec.hc.hidden_size;
+        let streams = scratch.streams.mut_ptr();
+        if let Some(table) = self.embedding {
+            ops_tensor::embedding_lookup_fp16(
+                token_ids,
+                table,
+                scratch.embedded.mut_ptr(),
+                batch.num_tokens,
+                hidden,
+                self.vocab_size,
+                stream,
+            )?;
+            scratch.layer_hc().init_streams(
+                &self.spec.hc,
+                scratch.embedded.ptr(),
+                streams,
+                batch.num_tokens,
+                stream,
+            )?;
+        }
+        for (index, (layer, state)) in self.layer.iter().zip(&state.layers).enumerate() {
+            before_layer(index)?;
+            layer.forward(sess, &scratch.layer, state, batch, streams, stream)?;
+        }
+        Ok(())
+    }
+}
+
+/// Activations of a stage: views into its one scratch allocation.
+pub struct Glm5StageScratch {
+    layer: Glm5LayerScratch,
+    /// The mHC streams `[T, 4, hidden]` FP32: the stage's input from the previous one and its
+    /// output. The PP handover reads and writes this buffer directly.
+    streams: DeviceView,
+    embedded: DeviceView,
+    /// The LM head's GEMM workspace (zero-sized on a stage without head).
+    head_workspace: Glm5Workspace,
+    allocated_bytes: usize,
+    #[cfg(test)]
+    arena: ScratchArena,
+}
+
+impl Glm5StageScratch {
+    pub fn new(
+        sess: &Session,
+        stage: &Glm5Stage,
+        capacity: &Glm5StageCapacity,
+        stream: OnecatStream,
+    ) -> Result<Self> {
+        Self::for_layers(sess, &stage.spec, &stage.scratch_layers(), capacity, stream)
+    }
+
+    /// The scratch of a stage that holds the layer kinds `layers`: the sizes and offsets are
+    /// `GlmStageScratchBytes::layout`, the planner's formula.
+    pub fn for_layers(
+        sess: &Session,
+        spec: &Glm5LayerSpec,
+        layers: &GlmStageLayers,
+        capacity: &Glm5StageCapacity,
+        stream: OnecatStream,
+    ) -> Result<Self> {
+        let plan = Glm5ScratchPlan::new(
+            spec,
+            layers,
+            capacity.max_tokens,
+            capacity.max_context,
+            capacity.owned(),
+        );
+        Self::from_layout(sess, &plan, plan.bytes.layout(), stream)
+    }
+
+    /// The scratch in `GlmStageScratchBytes::layout_disjoint`: no buffer shares memory with another,
+    /// the reference a stage in the shared layout must equal bit for bit.
+    #[cfg(test)]
+    pub(super) fn for_layers_disjoint(
+        sess: &Session,
+        spec: &Glm5LayerSpec,
+        layers: &GlmStageLayers,
+        capacity: &Glm5StageCapacity,
+        stream: OnecatStream,
+    ) -> Result<Self> {
+        let plan = Glm5ScratchPlan::new(
+            spec,
+            layers,
+            capacity.max_tokens,
+            capacity.max_context,
+            capacity.owned(),
+        );
+        Self::from_layout(sess, &plan, plan.bytes.layout_disjoint(), stream)
+    }
+
+    /// The scratch with a layout of its own choosing: the tests run a stage in the shared layout
+    /// against one in `GlmStageScratchBytes::layout_disjoint`.
+    fn from_layout(
+        sess: &Session,
+        plan: &Glm5ScratchPlan,
+        layout: GlmStageScratchLayout,
+        stream: OnecatStream,
+    ) -> Result<Self> {
+        let arena = ScratchArena::alloc(sess, &layout.layout)?;
+        let streams = arena.view(layout.slots.streams)?;
+        streams.memset(0, stream)?;
+        Ok(Self {
+            layer: Glm5LayerScratch::from_slots(&arena, plan, &layout.slots)?,
+            streams,
+            embedded: arena.view(layout.slots.embedded)?,
+            head_workspace: Glm5Workspace::from_view(arena.view(layout.slots.head_workspace)?),
+            allocated_bytes: layout.layout.total(),
+            #[cfg(test)]
+            arena,
+        })
+    }
+
+    /// Bytes of the one allocation, for the comparison with the planner's formula.
+    pub fn allocated_bytes(&self) -> usize {
+        self.allocated_bytes
+    }
+
+    /// Sets every byte of the scratch to `value` except the streams, which carry the stage's
+    /// state from layer to layer.
+    #[cfg(test)]
+    pub(super) fn poison_except_streams(&self, value: i32, stream: OnecatStream) -> Result<()> {
+        self.arena.fill_except(&self.streams, value, stream)
+    }
+
+    /// The streams the stage reads (non-first stage) and leaves behind: `[T, 4, hidden]` FP32.
+    pub fn streams(&self) -> &DeviceView {
+        &self.streams
+    }
+
+    /// Scratch of the LM head's GEMM: zero-sized on a stage that does not hold the last layer.
+    pub fn workspace(&self) -> &Glm5Workspace {
+        &self.head_workspace
+    }
+
+    fn layer_hc(&self) -> &super::Glm5HcScratch {
+        self.layer.hc()
+    }
+}
+
+/// Recurrent state and caches of every layer of a stage.
+pub struct Glm5StageState {
+    pub(super) layers: Vec<Glm5LayerState>,
+}
+
+impl Glm5StageState {
+    /// The KDA layers view `kda_pool` (one pool layer per KDA layer of the stage, in order); the
+    /// indexer rings of the MLA layers get one slot per sequence slot of the pool (the dummy slot
+    /// included), because the same slot numbers address both. The pool's snapshot slots hold no
+    /// ring: the pooled keys of a cached prefix are in its KV blocks and its tail ring is empty at
+    /// the block boundary a snapshot is taken at.
+    pub fn new(
+        sess: &Session,
+        stage: &Glm5Stage,
+        capacity: &Glm5StageCapacity,
+        kda_pool: &HybridGdnPool,
+        stream: OnecatStream,
+    ) -> Result<Self> {
+        if kda_pool.layers.len() != stage.kda_layer_count() {
+            bail!(
+                "GDN pool has {} layers, the stage has {} KDA layers",
+                kda_pool.layers.len(),
+                stage.kda_layer_count()
+            );
+        }
+        let mut pool_layers = kda_pool.layers.iter();
+        let layers = stage
+            .kinds
+            .iter()
+            .enumerate()
+            .map(|(offset, kind)| match kind {
+                LayerKind::KdaAttention => {
+                    let storage = pool_layers.next().ok_or_else(|| {
+                        anyhow!("GDN pool has fewer layers than the stage has KDA layers")
+                    })?;
+                    Ok(Glm5LayerState::Kda(Glm5KdaState::from_pool_layer(
+                        &stage.spec.kda,
+                        storage,
+                        kda_pool.phys_total_slots,
+                    )?))
+                }
+                LayerKind::MlaAttention => Ok(Glm5LayerState::Mla(Glm5MlaCache::new(
+                    sess,
+                    &stage.spec.mla,
+                    capacity.block_size,
+                    capacity.num_blocks,
+                    kda_pool.phys_dummy_slot + 1,
+                    capacity.indexer_ring,
+                    stream,
+                )?)),
+                other => bail!(
+                    "layer {} has attention {other:?}, GLM has KDA and MLA",
+                    stage.layers.start + offset
+                ),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { layers })
+    }
+}
