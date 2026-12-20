@@ -306,8 +306,13 @@ impl SharedDFlash2Engine {
             df_v_caches.push(sess.alloc_zeroed(df_kv_bytes, stream)?);
         }
 
-        let mut d_aux_taps = Vec::with_capacity(target_layer_ids.len());
-        for _ in 0..target_layer_ids.len() {
+        let own_taps = if host.external_aux_taps {
+            0
+        } else {
+            target_layer_ids.len()
+        };
+        let mut d_aux_taps = Vec::with_capacity(own_taps);
+        for _ in 0..own_taps {
             d_aux_taps.push(sess.alloc_buffer(host.max_step_tokens * (df_hidden as usize) * 2)?);
         }
         let d_aux_cat = sess.alloc_buffer(
