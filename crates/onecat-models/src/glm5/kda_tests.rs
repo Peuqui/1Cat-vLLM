@@ -265,6 +265,7 @@ fn check_against_reference(steps: &[Step]) -> Result<()> {
             query_start_loc: DevicePtr::from_buf(&offsets_buf),
             num_seqs: 2,
             num_tokens: tokens as i32,
+            replay: None,
         };
         layer.forward(
             &Glm5Exec {
