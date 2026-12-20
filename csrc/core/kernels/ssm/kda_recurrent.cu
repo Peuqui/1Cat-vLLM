@@ -30,6 +30,10 @@ constexpr int kRowsPerWarp = 8;
 constexpr int kRowsPerBlock = kWarpsPerBlock * kRowsPerWarp;  // 32 -> 4 blocks per head
 constexpr float kL2Eps = 1e-6f;
 
+bool is_aligned(const void* p, uintptr_t bytes) {
+  return (reinterpret_cast<uintptr_t>(p) & (bytes - 1)) == 0;
+}
+
 __device__ __forceinline__ void load_half4(const __half* p, float (&out)[4]) {
   const uint2 raw = *reinterpret_cast<const uint2*>(p);
   const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
@@ -202,10 +206,18 @@ OnecatStatus onecat_kda_recurrent_forward(const OnecatKdaRecurrentDesc* desc,
   }
   if (desc->head_dim != kHeadDim || desc->num_heads <= 0 ||
       desc->num_seqs < 0 || desc->num_tokens < 0 ||
-      desc->qkv_row_stride < 3 * desc->num_heads * kHeadDim ||
+      desc->qkv_row_stride <
+          3 * static_cast<int64_t>(desc->num_heads) * kHeadDim ||
       desc->beta_row_stride < desc->num_heads) {
     onecat::detail::set_last_error(
         "onecat_kda_recurrent_forward: invalid dimensions (head_dim must be 128)");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  // The kernel loads q, k, v and g as 8-byte groups of four halves, so a row
+  // stride that is not a multiple of 4 elements would read misaligned.
+  if (desc->qkv_row_stride % 4 != 0) {
+    onecat::detail::set_last_error(
+        "onecat_kda_recurrent_forward: qkv_row_stride must be a multiple of 4");
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->num_seqs == 0 || desc->num_tokens == 0) {
@@ -218,6 +230,25 @@ OnecatStatus onecat_kda_recurrent_forward(const OnecatKdaRecurrentDesc* desc,
       desc->output == nullptr) {
     onecat::detail::set_last_error(
         "onecat_kda_recurrent_forward: null required buffer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (!is_aligned(desc->qkv, 8) || !is_aligned(desc->g_raw, 8) ||
+      !is_aligned(desc->ssm_state, 16)) {
+    onecat::detail::set_last_error(
+        "onecat_kda_recurrent_forward: qkv and g_raw must be 8-byte aligned, "
+        "ssm_state 16-byte aligned");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  // The remaining buffers are read and written element by element, so each
+  // needs the alignment of its element type.
+  if (!is_aligned(desc->a_log, 4) || !is_aligned(desc->dt_bias, 4) ||
+      !is_aligned(desc->state_slots, 4) ||
+      !is_aligned(desc->query_start_loc, 4) || !is_aligned(desc->output, 4) ||
+      !is_aligned(desc->beta_raw, 2)) {
+    onecat::detail::set_last_error(
+        "onecat_kda_recurrent_forward: a_log, dt_bias, state_slots, "
+        "query_start_loc and output must be 4-byte aligned, beta_raw 2-byte "
+        "aligned");
     return ONECAT_ERR_INVALID_ARG;
   }
   onecat::detail::ScopedDevice dev_guard(
@@ -258,6 +289,13 @@ OnecatStatus onecat_kda_gated_rmsnorm(const void* x_fp32, const void* gate,
   if (x_fp32 == nullptr || gate == nullptr || weight == nullptr ||
       out == nullptr) {
     onecat::detail::set_last_error("onecat_kda_gated_rmsnorm: null buffer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (!is_aligned(x_fp32, 16) || !is_aligned(gate, 8) ||
+      !is_aligned(weight, 8) || !is_aligned(out, 8)) {
+    onecat::detail::set_last_error(
+        "onecat_kda_gated_rmsnorm: x must be 16-byte aligned, gate, weight and "
+        "out 8-byte aligned");
     return ONECAT_ERR_INVALID_ARG;
   }
   onecat::detail::ScopedDevice dev_guard(
