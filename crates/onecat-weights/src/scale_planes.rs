@@ -24,7 +24,7 @@
 // is an error naming expert and row. There is no wider fallback, because the tensor size must not
 // depend on the data.
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 /// Largest span `max - min` of one row that six bits carry.
 pub const MAX_ROW_SPAN: u8 = 63;
@@ -40,10 +40,30 @@ fn check_shape(rows: usize, groups: usize) -> Result<()> {
     Ok(())
 }
 
+/// `experts * per_expert` bytes; a shape whose product overflows is an error, not a wrapped size.
+fn checked_bytes(experts: usize, per_expert: usize) -> Result<usize> {
+    experts
+        .checked_mul(per_expert)
+        .with_context(|| format!("{experts} experts of {per_expert} bytes overflow"))
+}
+
+/// Scale bytes of one expert in the raster layout: `rows * groups`; an overflowing shape is an error.
+fn matrix_bytes(rows: usize, groups: usize) -> Result<usize> {
+    rows.checked_mul(groups)
+        .with_context(|| format!("{rows} rows of {groups} groups overflow"))
+}
+
 /// Bytes of one expert in the raw layout: `rows * (1 + 3 * groups / 4)`.
 pub fn plane_bytes_per_expert(rows: usize, groups: usize) -> Result<usize> {
     check_shape(rows, groups)?;
-    Ok(rows * (1 + 3 * groups / 4))
+    // `groups` is divisible by 4, so 3 * groups / 4 is exact; each product is checked.
+    let per_row = groups
+        .checked_mul(3)
+        .and_then(|three_groups| three_groups.checked_add(4))
+        .with_context(|| format!("{groups} groups per row overflow"))?
+        / 4;
+    rows.checked_mul(per_row)
+        .with_context(|| format!("{rows} rows of {per_row} bytes overflow"))
 }
 
 /// Encodes `scales` (`[experts][rows][groups]` e4m3 bytes) into the raw layout, expert after expert.
@@ -54,19 +74,20 @@ pub fn encode_scale_planes(
     groups: usize,
 ) -> Result<Vec<u8>> {
     let per_expert = plane_bytes_per_expert(rows, groups)?;
+    let matrix = matrix_bytes(rows, groups)?;
     ensure!(
-        scales.len() == experts * rows * groups,
+        scales.len() == checked_bytes(experts, matrix)?,
         "scale matrix has {} bytes, expected {experts} x {rows} x {groups}",
         scales.len()
     );
-    let mut out = vec![0u8; experts * per_expert];
+    let mut out = vec![0u8; checked_bytes(experts, per_expert)?];
     for (expert, (src, dst)) in scales
-        .chunks_exact(rows * groups)
+        .chunks_exact(matrix)
         .zip(out.chunks_exact_mut(per_expert))
         .enumerate()
     {
         let (base, rest) = dst.split_at_mut(rows);
-        let (lo, hi) = rest.split_at_mut(rows * groups / 2);
+        let (lo, hi) = rest.split_at_mut(matrix / 2);
         for (row, bytes) in src.chunks_exact(groups).enumerate() {
             let (min, max) = bytes
                 .iter()
@@ -101,25 +122,33 @@ pub fn decode_scale_planes(
     groups: usize,
 ) -> Result<Vec<u8>> {
     let per_expert = plane_bytes_per_expert(rows, groups)?;
+    let matrix = matrix_bytes(rows, groups)?;
     ensure!(
-        planes.len() == experts * per_expert,
+        planes.len() == checked_bytes(experts, per_expert)?,
         "scale planes have {} bytes, expected {experts} x {per_expert}",
         planes.len()
     );
-    let mut out = vec![0u8; experts * rows * groups];
-    for (src, dst) in planes
+    let mut out = vec![0u8; checked_bytes(experts, matrix)?];
+    for (expert, (src, dst)) in planes
         .chunks_exact(per_expert)
-        .zip(out.chunks_exact_mut(rows * groups))
+        .zip(out.chunks_exact_mut(matrix))
+        .enumerate()
     {
         let (base, rest) = src.split_at(rows);
-        let (lo, hi) = rest.split_at(rows * groups / 2);
+        let (lo, hi) = rest.split_at(matrix / 2);
         for (row, bytes) in dst.chunks_exact_mut(groups).enumerate() {
             let lo_row = &lo[row * groups / 2..(row + 1) * groups / 2];
             let hi_row = &hi[row * groups / 4..(row + 1) * groups / 4];
             for (group, byte) in bytes.iter_mut().enumerate() {
                 let nibble = (lo_row[group / 2] >> (4 * (group % 2))) & 15;
                 let high = (hi_row[group / 4] >> (2 * (group % 4))) & 3;
-                *byte = base[row] + nibble + (high << 4);
+                // Planes the encoder wrote never overflow; a damaged base byte must not wrap.
+                *byte = base[row]
+                    .checked_add(nibble + (high << 4))
+                    .filter(|value| *value < 0x7F)
+                    .with_context(|| {
+                        format!("expert {expert} row {row} group {group}: base plus delta leaves the e4m3 range")
+                    })?;
             }
         }
     }
