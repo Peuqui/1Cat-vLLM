@@ -655,7 +655,7 @@ fn read_gguf_fp16(g: &GgufSource, k: &str) -> Result<(Vec<u8>, Vec<usize>)> {
         .collect();
     Ok((bytes, m.shape.clone()))
 }
-fn emit_rep_raw<W: OnecwTensorSink>(
+pub(crate) fn emit_rep_raw<W: OnecwTensorSink>(
     ws: &mut [W],
     name: &str,
     data: &[u8],
