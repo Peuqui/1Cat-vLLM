@@ -1,48 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — GLM-5.3-Flash (Glm5Next): family detection and layer pattern of its config.
 
-use serde_json::json;
-
 use crate::model_config::{LayerKind, ModelConfig, ModelFamily};
-
-fn glm5_next_cfg() -> ModelConfig {
-    let full_attn: Vec<usize> = (3..45).step_by(4).collect();
-    let layer_types: Vec<&str> = (0..45)
-        .map(|i| {
-            if full_attn.contains(&i) {
-                "deepseek_sparse_attention"
-            } else {
-                "linear_attention"
-            }
-        })
-        .collect();
-    ModelConfig::from_json_value(&json!({
-        "architectures": ["Glm5NextForConditionalGeneration"],
-        "model_type": "glm5_next",
-        "quantization_config": {"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION",
-            "quantized_layers": {"model.language_model.layers.3.mlp.experts.0.gate_proj": {"quant_algo": "NVFP4"}}},
-        "text_config": {
-            "model_type": "glm5_next_text",
-            "vocab_size": 154880,
-            "hidden_size": 4096,
-            "intermediate_size": 12288,
-            "num_hidden_layers": 45,
-            "num_attention_heads": 64,
-            "num_key_value_heads": 64,
-            "head_dim": 0,
-            "layer_types": layer_types,
-            "n_routed_experts": 288,
-            "num_experts_per_tok": 8,
-            "moe_intermediate_size": 2048,
-            "eos_token_id": [154820, 154827, 154829]
-        }
-    }))
-    .unwrap()
-}
 
 #[test]
 fn glm5_next_family_and_layer_pattern() {
-    let glm = glm5_next_cfg();
+    let glm = crate::fixtures::glm_config().unwrap();
     assert_eq!(glm.family, ModelFamily::Glm5Next);
     assert_eq!(glm.num_kda_layers(), 34);
     assert_eq!(glm.num_gdn_layers(), 0);
@@ -53,6 +16,54 @@ fn glm5_next_family_and_layer_pattern() {
     assert_eq!(glm.layer_types[43], LayerKind::MlaAttention);
     assert_eq!(glm.num_experts, 288);
     assert!(glm.family.capabilities().supports_pipeline_parallel);
+}
+
+/// `n_shared_experts` sizes the shared experts of a GLM-5.3 config only. A DeepSeek-V4 config has
+/// the same key next to `moe_intermediate_size` and no `shared_expert_intermediate_size`; it keeps
+/// the default it had before this family existed, so its weight estimate does not move.
+#[test]
+fn a_shared_expert_count_sizes_the_shared_experts_of_glm_only() {
+    let glm = crate::fixtures::glm_config().unwrap();
+    assert_eq!(glm.moe_intermediate_size, 2048);
+    assert_eq!(glm.shared_expert_intermediate_size, 2048);
+
+    // The keys of a DeepSeek-V4-Flash `config.json` that this value depends on.
+    let deepseek = ModelConfig::from_json_value(&serde_json::json!({
+        "architectures": ["DeepseekV4ForCausalLM"],
+        "model_type": "deepseek_v4",
+        "quantization_config": {"quant_method": "fp8", "scale_fmt": "ue8m0"},
+        "vocab_size": 129280, "hidden_size": 4096, "num_hidden_layers": 43,
+        "num_attention_heads": 64, "num_key_value_heads": 1, "head_dim": 512,
+        "n_routed_experts": 256, "n_shared_experts": 1, "num_experts_per_tok": 6,
+        "moe_intermediate_size": 2048
+    }))
+    .unwrap();
+    assert_eq!(deepseek.family, ModelFamily::DeepseekV41);
+    assert_eq!(deepseek.moe_intermediate_size, 2048);
+    assert_eq!(deepseek.shared_expert_intermediate_size, 512);
+}
+
+/// `mlp_layer_types` names a layer `dense` or `sparse`. An entry that is neither (a typo, a kind
+/// this runtime does not know, not a string) is refused with its layer, not counted as routed
+/// experts; a config without the list has no flags.
+#[test]
+fn an_unknown_mlp_layer_type_is_refused_with_its_layer() {
+    use crate::layer_types::parse_dense_mlp_layers;
+    use serde_json::json;
+    let parse =
+        |list: serde_json::Value| parse_dense_mlp_layers(&json!({"mlp_layer_types": list}), 3);
+    assert_eq!(
+        parse(json!(["dense", "sparse", "sparse"])).unwrap(),
+        [true, false, false]
+    );
+    let typo = parse(json!(["dense", "spars", "sparse"]))
+        .unwrap_err()
+        .to_string();
+    assert!(typo.contains("layer 1") && typo.contains("spars"), "{typo}");
+    let number = parse(json!(["dense", "dense", 7])).unwrap_err().to_string();
+    assert!(number.contains("layer 2"), "{number}");
+    assert!(parse(json!(["dense"])).is_err());
+    assert!(parse_dense_mlp_layers(&json!({}), 3).unwrap().is_empty());
 }
 
 /// The real checkpoint config (`GLM_CHECKPOINT_DIR`) parses to the same family and layer pattern.

@@ -9,10 +9,9 @@ use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use onecat_plan::GLM_EXPERT_SCALES;
 use serde_json::{Value, json};
 use tracing::info;
-
-use onecat_plan::GLM_EXPERT_SCALES;
 
 use crate::auto_pack::PackSummary;
 use crate::pack_dsv41::compute_stage_layer_range;
@@ -67,11 +66,15 @@ pub(crate) struct Glm5Spec {
     pub(crate) hidden_size: usize,
     pub(crate) num_experts: usize,
     pub(crate) moe_inter: usize,
+    /// MLA geometry: query heads, per-head `nope` and value width.
+    pub(crate) num_heads: usize,
+    pub(crate) qk_nope_head_dim: usize,
+    pub(crate) v_head_dim: usize,
     pub(crate) attention_kinds: Vec<Glm5AttentionKind>,
     pub(crate) mlp_kinds: Vec<Glm5MlpKind>,
 }
 
-fn config_usize(text: &Value, key: &str) -> Result<usize> {
+pub(crate) fn config_usize(text: &Value, key: &str) -> Result<usize> {
     text.get(key)
         .and_then(Value::as_u64)
         .map(|v| v as usize)
@@ -128,6 +131,9 @@ pub(crate) fn parse_glm5_spec(model_dir: &Path) -> Result<Glm5Spec> {
         hidden_size: config_usize(text, "hidden_size")?,
         num_experts: config_usize(text, "n_routed_experts")?,
         moe_inter: config_usize(text, "moe_intermediate_size")?,
+        num_heads: config_usize(text, "num_attention_heads")?,
+        qk_nope_head_dim: config_usize(text, "qk_nope_head_dim")?,
+        v_head_dim: config_usize(text, "v_head_dim")?,
         attention_kinds,
         mlp_kinds,
     })
