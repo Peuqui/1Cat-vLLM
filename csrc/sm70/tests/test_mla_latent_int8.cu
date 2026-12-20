@@ -87,9 +87,12 @@ std::vector<float> halves(const std::vector<__half>& v) {
   return out;
 }
 
-bool run(OnecatSession sess, int num_tokens) {
+// Tokens sit at positions [first_pos, first_pos + num_tokens). A token that is not at the end of the
+// written rows has a real row at position + 1, which the top-k list names as a future entry: the
+// kernel must skip it (entry == comp_limit).
+bool run(OnecatSession sess, int num_tokens, int first_pos) {
   const OnecatStream stream = onecat_session_compute_stream(sess);
-  std::mt19937 rng(1234u + static_cast<unsigned>(num_tokens));
+  std::mt19937 rng(1234u + static_cast<unsigned>(num_tokens) + 1000u * static_cast<unsigned>(first_pos));
   std::normal_distribution<float> gauss(0.0f, 1.0f);
 
   // One sequence; logical block b lives in physical block kMaxBlocks-1-b.
@@ -151,12 +154,11 @@ bool run(OnecatSession sess, int num_tokens) {
           static_cast<float>(codes[static_cast<size_t>(row_of(pos)) * kLatent + d]) *
           scales[static_cast<size_t>(row_of(pos)) * kGroups + d / 64]);
 
-  // Tokens are the last `num_tokens` positions; top-k holds scrambled visible
-  // positions, then -1 and positions in the future.
+  // top-k holds scrambled visible positions, then -1 and positions in the future.
   std::vector<int32_t> tok_seq(num_tokens, 0), tok_pos(num_tokens),
       topk(static_cast<size_t>(num_tokens) * kTopk, -1);
   for (int t = 0; t < num_tokens; ++t) {
-    const int pos = kSeqLen - num_tokens + t;
+    const int pos = first_pos + t;
     tok_pos[t] = pos;
     std::vector<int32_t> list(pos + 1);
     for (int i = 0; i <= pos; ++i) list[i] = i;
@@ -227,9 +229,11 @@ bool run(OnecatSession sess, int num_tokens) {
 
   // Kernel error must be at FP16 level.
   const double kernel_err = rel_rms(got_int8, want);
-  std::printf("T=%d: INT8 kernel vs CPU on read rows %.2e\n", num_tokens, kernel_err);
+  std::printf("T=%d first pos %d: INT8 kernel vs CPU on read rows %.2e\n", num_tokens, first_pos,
+              kernel_err);
   if (!(kernel_err < 2e-3)) {
-    std::fprintf(stderr, "[FAIL] T=%d: error above limit (2e-3)\n", num_tokens);
+    std::fprintf(stderr, "[FAIL] T=%d first pos %d: error above limit (2e-3)\n", num_tokens,
+                 first_pos);
     return false;
   }
 
@@ -249,7 +253,8 @@ int main() {
     std::fprintf(stderr, "onecat_session_create failed: %s\n", onecat_last_error());
     return 1;
   }
-  const bool ok = run(sess, 1) && run(sess, 4) && run(sess, 40);
+  const bool ok = run(sess, 1, kSeqLen - 1) && run(sess, 4, kSeqLen - 4) &&
+                  run(sess, 40, kSeqLen - 40) && run(sess, 1, 100);
   onecat_session_sync(sess);
   onecat_session_destroy(sess);
   std::printf(ok ? "[PASS] test_mla_latent_int8\n" : "[FAIL] test_mla_latent_int8\n");
