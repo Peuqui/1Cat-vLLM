@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.3.0 — L2 Capability-Family SM70 C ABI: sparse indexer helpers of
+// 1Cat-vLLM 2.0.0 — L2 Capability-Family SM70 C ABI: sparse indexer helpers of
 // pooled-key models (Hadamard-128 rotation, pooled-key compression with a tail
 // ring, top-k expansion from pool ids to token positions).
 #ifndef ONECAT_OPS_ATTENTION_INDEXER_H
@@ -23,7 +23,7 @@ typedef struct OnecatHadamard128Desc {
 OnecatStatus onecat_hadamard128_fp16(const OnecatHadamard128Desc* desc,
                                      OnecatStream stream);
 
-// Pooled indexer keys (the GLM-5.3 scheme). For every token with (position + 1) % pool_size == 0
+// Pooled indexer keys (softmax-weighted key pooling with a per-slot bias). For every token with (position + 1) % pool_size == 0
 // the pool of the last pool_size tokens is compressed into pooled_fp16 row
 // [token]: per dimension softmax over (gate + ape[slot]) weights the keys,
 // round to FP16, Hadamard-128 (1/sqrt(128)), round to FP16. Other rows stay

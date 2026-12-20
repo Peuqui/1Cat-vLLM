@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.3.0 — pooled indexer keys and the head-batched FP16 GEMM (SM70/SM75 real silicon).
+// 1Cat-vLLM 2.0.0 — pooled indexer keys and the head-batched FP16 GEMM (SM70/SM75 real silicon).
 //
 //   T1  onecat_hadamard128_fp16 against a double precision host transform.
 //   T2  onecat_pooled_key_update_fp16 over chunks that start inside a pool, a chunk longer than the
