@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use crate::parsers::ParserFamily;
 
 use super::tool_grammar_dsml::{DSML_V32_TAGS, DSML_V41_TAGS, build_dsml_lark};
+use super::tool_grammar_glm::build_glm_xml_lark;
 use super::tool_grammar_qwen4::build_qwen4_xml_lark;
 use super::{JsonSchemaCompiler, ResponseFormat, StructuredConstraint};
 
@@ -271,10 +272,7 @@ pub fn build_tool_lark(
         ParserFamily::Gemma4 => Ok(build_gemma4_lark(tools, require_call, opts)),
         ParserFamily::Mistral5 => Ok(build_mistral5_lark(tools, require_call, opts)),
         ParserFamily::MuseGlimmer => Ok(build_hermes_qwen_lark(tools, require_call, opts)),
-        ParserFamily::Glm => Err(
-            "tool_choice 'required' or a named function is not supported for GLM: its XML tool format has no grammar"
-                .to_string(),
-        ),
+        ParserFamily::Glm => build_glm_xml_lark(tools, require_call, opts),
     }
 }
 

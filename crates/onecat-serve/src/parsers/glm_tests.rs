@@ -7,7 +7,8 @@ use onecat_engine::FinishReason;
 use serde_json::{Value, json};
 
 use super::glm_token_fixtures::{
-    WEATHER_AND_NOTE_TEXT, WEATHER_AND_NOTE_TOKENS, ZERO_ARGUMENTS_TEXT, ZERO_ARGUMENTS_TOKENS,
+    TRIMMED_WEATHER_AND_NOTE_TEXT, TRIMMED_WEATHER_AND_NOTE_TOKENS, WEATHER_AND_NOTE_TEXT,
+    WEATHER_AND_NOTE_TOKENS, ZERO_ARGUMENTS_TEXT, ZERO_ARGUMENTS_TOKENS,
 };
 use super::{
     OutputStreamParser, ParsedOutput, ParserFamily, ToolCallStreamParser, ToolDelta,
@@ -247,6 +248,10 @@ fn template_rendered_turn_splits_reasoning_content_and_two_calls() {
 fn real_token_streams_equal_the_complete_parse() {
     for (text, tokens) in [
         (WEATHER_AND_NOTE_TEXT, WEATHER_AND_NOTE_TOKENS),
+        (
+            TRIMMED_WEATHER_AND_NOTE_TEXT,
+            TRIMMED_WEATHER_AND_NOTE_TOKENS,
+        ),
         (ZERO_ARGUMENTS_TEXT, ZERO_ARGUMENTS_TOKENS),
     ] {
         assert_eq!(tokens.concat(), text);
@@ -658,14 +663,51 @@ fn closed_call_detection_for_the_single_tool_mask() {
 }
 
 #[test]
-fn tool_choice_grammar_is_rejected_for_glm() {
-    use crate::grammar::{ToolChoice, ToolGrammarOptions, compile_tool_grammar};
-    let tools = vec![tool("get_current_date", json!({}))];
-    let opts = ToolGrammarOptions::new(ParserFamily::Glm);
-    assert!(compile_tool_grammar(Some(&tools), &ToolChoice::Required, opts).is_err());
-    assert!(
-        compile_tool_grammar(Some(&tools), &ToolChoice::Auto, opts)
-            .unwrap()
-            .is_none()
+fn an_unclosed_key_does_not_swallow_the_next_argument() {
+    let run = run_whole(
+        "<tool_call>send_note<arg_key>lost<arg_value>1</arg_value><arg_key>text</arg_key><arg_value>ok</arg_value></tool_call>",
     );
+    assert_eq!(run.calls.len(), 1);
+    assert_eq!(args_of(&run.calls[0]), json!({"text": "ok"}));
+    let chars = char_chunks(
+        "<tool_call>send_note<arg_key>lost<arg_value>1</arg_value><arg_key>text</arg_key><arg_value>ok</arg_value></tool_call>",
+    );
+    let streamed = run_tools(&as_strs(&chars), schemas(), false);
+    assert_eq!(args_of(&streamed.calls[0]), json!({"text": "ok"}));
+}
+
+#[test]
+fn a_call_without_a_name_is_content() {
+    for text in ["<tool_call>   </tool_call>", "<tool_call></tool_call>"] {
+        let run = run_whole(text);
+        assert!(run.calls.is_empty(), "{text:?}");
+        assert_eq!(run.text, text);
+    }
+}
+
+#[test]
+fn decimal_and_exponent_numbers_keep_their_exact_tokens() {
+    let run = run_tools(
+        &[
+            "<tool_call>get_weather<arg_key>days</arg_key><arg_value> 3.14 </arg_value><arg_key>details</arg_key><arg_value>{\"t\": -3.14e2, \"n\": 10000000000000000000001}</arg_value></tool_call>",
+        ],
+        schemas(),
+        false,
+    );
+    assert_eq!(
+        run.calls[0].args,
+        "{\"days\":3.14,\"details\":{\"t\": -3.14e2, \"n\": 10000000000000000000001}}"
+    );
+}
+
+#[test]
+fn trim_blocks_rendering_without_the_newline_before_the_call() {
+    let whole = complete(TRIMMED_WEATHER_AND_NOTE_TEXT);
+    assert_eq!(whole.content, "Ich schaue nach.");
+    assert_eq!(whole.tool_calls.len(), 2);
+    for (a, b) in all_splits(TRIMMED_WEATHER_AND_NOTE_TEXT) {
+        let split = pipeline(&[a, b], true, FinishReason::Stop);
+        assert_eq!(split.content, whole.content, "split at {}", a.len());
+        assert_eq!(split.tool_calls.len(), 2, "split at {}", a.len());
+    }
 }

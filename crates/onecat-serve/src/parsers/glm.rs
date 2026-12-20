@@ -13,7 +13,9 @@
 
 use std::sync::Arc;
 
-use super::hermes_xml::{emit_param_key_prefix, json_escape_contents};
+use super::hermes_xml::{
+    emit_assembled_xml_call, emit_param_key_prefix, emit_streamed_call_close, json_escape_contents,
+};
 use super::reasoning::partial_tag_overlap;
 use super::tool_schema::{ParamTypeHint, ToolParamSchemaIndex, format_xml_param_value};
 use super::tools::{ToolDelta, make_tool_call_id};
@@ -279,13 +281,17 @@ impl GlmToolStreamParser {
     }
 
     fn step_key(&mut self) -> bool {
+        // A key that is followed by another tag before its `</arg_key>` is unusable: drop it
+        // and let the tag be read as what it is.
+        let broken_at = [VAL_START, KEY_START, TC_END]
+            .into_iter()
+            .filter_map(|tag| self.buf.find(tag))
+            .min();
         let key_end = self.buf.find(KEY_END);
-        let call_end = self.buf.find(TC_END);
-        if let Some(call_pos) = call_end
-            && key_end.is_none_or(|key_pos| call_pos < key_pos)
+        if let Some(pos) = broken_at
+            && key_end.is_none_or(|key_pos| pos < key_pos)
         {
-            // `<arg_key>` never closed: the key carries no value.
-            self.buf.drain(..call_pos);
+            self.buf.drain(..pos);
             self.phase = Phase::Between;
             return true;
         }
@@ -417,32 +423,18 @@ impl GlmToolStreamParser {
 
     fn complete_call(&mut self, out: &mut Vec<ToolDelta>) {
         let call = std::mem::take(&mut self.call);
-        if let Some(index) = call.streamed_index {
-            out.push(ToolDelta::ArgsDelta {
-                index,
-                delta: "}".to_string(),
-            });
-            out.push(ToolDelta::Complete { index });
-            return;
+        match call.streamed_index {
+            Some(index) => emit_streamed_call_close(index, out),
+            None => {
+                emit_assembled_xml_call(
+                    call.name,
+                    &call.raw_params,
+                    self.schemas.as_deref(),
+                    &mut self.next_index,
+                    out,
+                );
+            }
         }
-        let Some(schemas) = &self.schemas else {
-            return;
-        };
-        let Ok(args) = schemas.format_xml_call_args(&call.name, &call.raw_params) else {
-            return;
-        };
-        if serde_json::from_str::<serde_json::Value>(&args).is_err() {
-            return;
-        }
-        let index = self.next_index;
-        self.next_index += 1;
-        out.push(ToolDelta::Start {
-            index,
-            id: make_tool_call_id(),
-            name: call.name,
-        });
-        out.push(ToolDelta::ArgsDelta { index, delta: args });
-        out.push(ToolDelta::Complete { index });
     }
 }
 
