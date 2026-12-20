@@ -10,10 +10,12 @@
 
 use std::fs;
 use std::path::Path;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use onecat_plan::GLM5_DRAFTER_EMBEDDING;
 
+use crate::auto_pack::PackSummary;
 use crate::onecw_writer::OnecwWriter;
 use crate::pack_dflash2::{
     emit_rep_raw, inspect_dflash2_spec, pack_dflash2_replicated_phase, pack_dflash2_sharded_phase,
@@ -26,13 +28,14 @@ use crate::stream_writer::bytes_to_fp16_raw;
 /// into `out_dir/rank0.1cw`, the sidecar the last pipeline stage loads. `max_sequences` is the
 /// number of sequences a run drafts for at once: the pack serves that many blocks of draft rows
 /// with INT8 copies and leaves out the FP16 tensors those rows never read; a run with more
-/// sequences is refused at load.
+/// sequences is refused at load. `onecat pack --dflash2-dir` of a GLM checkpoint calls this.
 pub fn pack_glm5_drafter(
     drafter_dir: &Path,
     model_dir: &Path,
     out_dir: &Path,
     max_sequences: usize,
-) -> Result<()> {
+) -> Result<PackSummary> {
+    let t0 = Instant::now();
     anyhow::ensure!(
         max_sequences >= 1,
         "a drafter pack serves at least one sequence"
@@ -70,10 +73,22 @@ pub fn pack_glm5_drafter(
     let shape: Vec<i64> = meta.shape.iter().map(|&d| d as i64).collect();
     emit_rep_raw(&mut writers, GLM5_DRAFTER_EMBEDDING, &fp16, "fp16", shape)?;
     pack_dflash2_sharded_phase(drafter_dir, &mut writers, 1, max_draft_rows)?;
-    for writer in writers {
-        writer.finish()?;
-    }
-    Ok(())
+    let stats = writers
+        .into_iter()
+        .map(OnecwWriter::finish)
+        .collect::<Result<Vec<_>>>()?;
+    Ok(PackSummary {
+        out_dir: out_dir.to_path_buf(),
+        model_arch: format!("{} drafter", spec.arch),
+        tp_size: 1,
+        pp_size: 1,
+        total_disk_bytes: stats[0].file_bytes,
+        arena_bytes: stats[0].arena_bytes,
+        replicated_bytes: stats[0].replicated_bytes,
+        elapsed_s: t0.elapsed().as_secs_f64(),
+        has_mtp: false,
+        has_dflash2: true,
+    })
 }
 
 #[cfg(test)]

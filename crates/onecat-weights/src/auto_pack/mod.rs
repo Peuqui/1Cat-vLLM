@@ -25,9 +25,11 @@ use crate::safetensors::SafetensorsSource;
 use crate::source::{SourceFormat, WeightSource};
 
 mod detect;
+mod entry;
 mod pack;
 
 use detect::{build_hf_spec, dispatch_specialized_family};
+use entry::pack_safetensors_entry;
 use pack::{create_hf_writer, emit_hf_replicated_phase, emit_hf_sharded_phase, pack_hf_rank};
 
 /// Extended options for pure-Rust HuggingFace Safetensors -> `.1cw` packing across all families.
@@ -38,6 +40,8 @@ pub struct HfPackOptions {
     pub pp_stage: usize,
     pub layer_split: Option<String>,
     pub dflash2_dir: Option<PathBuf>,
+    /// GLM-5.3-Flash drafter only: the number of sequences it drafts for at once (default 1).
+    pub draft_sequences: Option<usize>,
     pub dspark_dir: Option<PathBuf>,
     pub embed_from: Option<PathBuf>,
     pub prepack_qpn2: bool,
@@ -52,6 +56,7 @@ impl Default for HfPackOptions {
             pp_stage: 0,
             layer_split: None,
             dflash2_dir: None,
+            draft_sequences: None,
             dspark_dir: None,
             embed_from: None,
             prepack_qpn2: false,
@@ -190,9 +195,7 @@ pub fn resolve_or_prepare_pack_dir_with_options(
     );
     let staging = cache.begin_write(&key)?;
     let summary = match fmt {
-        SourceFormat::Safetensors => {
-            pack_hf_safetensors_with_options(model_path, staging.path(), opts)?
-        }
+        SourceFormat::Safetensors => pack_safetensors_entry(model_path, staging.path(), opts)?,
         SourceFormat::Gguf => pack_gguf_to_onecw_with_dflash2(
             model_path,
             staging.path(),

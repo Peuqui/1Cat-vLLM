@@ -13,7 +13,7 @@ use crate::dflash2_int8::{
 };
 use crate::onecw_writer::OnecwFile;
 
-const HIDDEN: usize = 128;
+pub(super) const HIDDEN: usize = 128;
 const INTER: usize = 128;
 const HEADS: usize = 2;
 const KV_HEADS: usize = 1;
@@ -34,7 +34,7 @@ fn values(seed: u32, count: usize) -> Vec<f32> {
 }
 
 /// A drafter whose projections all have INT8 copies at tensor parallelism 1.
-fn write_drafter(dir: &Path) {
+pub(super) fn write_drafter(dir: &Path) {
     fs::create_dir_all(dir).unwrap();
     let cfg = json!({
         "architectures": ["DFlash2DraftModel"],

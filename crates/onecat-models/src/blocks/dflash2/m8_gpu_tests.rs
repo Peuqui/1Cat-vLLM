@@ -217,8 +217,8 @@ fn the_loader_holds_a_run_to_the_rows_the_pack_was_made_for() -> Result<()> {
     let message = format!("{err:#}");
     assert!(
         message.contains(&format!("{} rows per round", 2 * block))
-            && message.contains("for 2 sequences")
-            && message.contains("pack_glm5_drafter("),
+            && message.contains(&format!("`--draft-sequences 2` for {} rows", 2 * block))
+            && message.contains("--dflash2-dir <drafter dir>"),
         "{message}"
     );
     Ok(())
@@ -295,8 +295,7 @@ fn a_pack_without_int8_copies_is_refused() -> Result<()> {
     let message = format!("{err:#}");
     assert!(
         message.contains("predates the INT8 copies")
-            && message.contains("onecat pack --model")
-            && message.contains("pack_glm5_drafter("),
+            && message.contains("onecat pack --model <model dir> --dflash2-dir <drafter dir>"),
         "{message}"
     );
     Ok(())

@@ -22,10 +22,9 @@ pub struct M8Weight {
     pub k: i32,
 }
 
-/// How to make the pack the loader asks for, named in every message that refuses one: the CLI
-/// packs every model's drafter unbounded; the GLM-5.3-Flash drafter has its own packer, which
-/// takes the number of sequences the run drafts for.
-const REPACK_HINT: &str = "pack the drafter again: `onecat pack --model <model dir> --dflash2-dir <drafter dir> --out <pack dir> ...` (every model but GLM-5.3-Flash), or `pack_glm5_drafter(drafter_dir, model_dir, out_dir, max_sequences)` (GLM-5.3-Flash)";
+/// How to make the pack the loader asks for, named in every message that refuses one: the same
+/// `onecat pack` call for every family; the GLM-5.3-Flash drafter is a pack of its own.
+const REPACK_HINT: &str = "pack the drafter again: `onecat pack --model <model dir> --dflash2-dir <drafter dir> --out <pack dir>` (GLM-5.3-Flash: also `--tp 1`, and `--out` is the `dflash2` directory next to the stage packs or inside the last stage's pack)";
 
 /// Reads `dflash2.m8.meta`. A pack without it predates the INT8 copies and must be packed again.
 pub(crate) fn read_m8_meta(arena: &WeightArena, stream: OnecatStream) -> Result<M8Meta> {
@@ -47,9 +46,10 @@ pub(crate) fn check_pack_rows(
 ) -> Result<()> {
     ensure!(
         draft_rows <= meta.max_draft_rows,
-        "this run drafts up to {draft_rows} rows per round but the DFlash2 pack serves at most {}; {REPACK_HINT}, for {} sequences ({draft_rows} rows) or run with fewer",
+        "this run drafts up to {draft_rows} rows per round but the DFlash2 pack serves at most {}; {REPACK_HINT}, with `--draft-sequences {}` for {} rows, or run with fewer",
         meta.max_draft_rows,
-        draft_rows.div_ceil(rows_per_sequence)
+        draft_rows.div_ceil(rows_per_sequence),
+        draft_rows
     );
     Ok(())
 }
@@ -149,11 +149,10 @@ mod tests {
         assert!(err.contains("16 rows per round"), "{err}");
         assert!(err.contains("at most 8"), "{err}");
         // The way out: the command, and the number of sequences to pack for.
-        assert!(err.contains("onecat pack --model"), "{err}");
         assert!(
-            err.contains("pack_glm5_drafter(drafter_dir, model_dir, out_dir, max_sequences)"),
+            err.contains("onecat pack --model <model dir> --dflash2-dir <drafter dir>"),
             "{err}"
         );
-        assert!(err.contains("for 2 sequences (16 rows)"), "{err}");
+        assert!(err.contains("`--draft-sequences 2` for 16 rows"), "{err}");
     }
 }

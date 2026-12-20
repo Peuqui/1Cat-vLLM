@@ -632,6 +632,10 @@ mod tests;
 mod m8_tests;
 
 #[cfg(test)]
+#[path = "pack_dflash2_glm_tests.rs"]
+mod glm_tests;
+
+#[cfg(test)]
 #[path = "pack_dflash2_extra_tests.rs"]
 mod extra_tests;
 

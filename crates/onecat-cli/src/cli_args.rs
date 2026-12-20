@@ -178,8 +178,15 @@ pub(crate) enum Commands {
         pp_stage: usize,
         #[arg(long)]
         layer_split: Option<String>,
+        /// DFlash2 drafter checkpoint to pack with the model. GLM-5.3-Flash: the drafter is a pack
+        /// of its own (--tp 1, no --pp/--pp-stage/--layer-split): give --out the `dflash2`
+        /// directory beside the stage packs, or inside the last stage's pack.
         #[arg(long)]
         dflash2_dir: Option<PathBuf>,
+        /// GLM-5.3-Flash drafter: sequences it drafts for at once (default 1); a run with more
+        /// sequences than the pack was made for is refused at load.
+        #[arg(long)]
+        draft_sequences: Option<usize>,
         #[arg(long)]
         dspark_dir: Option<PathBuf>,
         #[arg(long)]

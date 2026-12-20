@@ -113,6 +113,7 @@ pub(crate) fn resolve_model_and_pack(
         pp_stage,
         layer_split,
         dflash2_dir: overlays.dflash2_dir,
+        draft_sequences: None,
         dspark_dir: overlays.dspark_dir,
         embed_from: overlays.embed_from,
         prepack_qpn2: overlays.prepack_qpn2,
@@ -145,6 +146,7 @@ pub(crate) struct PackCliArgs {
     pub(crate) pp_stage: usize,
     pub(crate) layer_split: Option<String>,
     pub(crate) dflash2_dir: Option<PathBuf>,
+    pub(crate) draft_sequences: Option<usize>,
     pub(crate) dspark_dir: Option<PathBuf>,
     pub(crate) embed_from: Option<PathBuf>,
     pub(crate) qpn2: bool,
@@ -162,6 +164,7 @@ pub(crate) fn run_pack(args: PackCliArgs) -> Result<()> {
             );
         }
         if args.dflash2_dir.is_some()
+            || args.draft_sequences.is_some()
             || args.dspark_dir.is_some()
             || args.embed_from.is_some()
             || args.layer_split.is_some()
@@ -170,7 +173,7 @@ pub(crate) fn run_pack(args: PackCliArgs) -> Result<()> {
             || args.qpn2
         {
             bail!(
-                "--refresh-tokenizer only refreshes tokenizer metadata in-place and cannot be combined with weight-packing options (--dflash2-dir, --dspark-dir, --embed-from, --layer-split, --pp, --pp-stage, --qpn2)"
+                "--refresh-tokenizer only refreshes tokenizer metadata in-place and cannot be combined with weight-packing options (--dflash2-dir, --draft-sequences, --dspark-dir, --embed-from, --layer-split, --pp, --pp-stage, --qpn2)"
             );
         }
         let profile = refresh_gguf_tokenizer_in_pack(&args.model, &args.out)?;
@@ -190,20 +193,26 @@ pub(crate) fn run_pack(args: PackCliArgs) -> Result<()> {
                 pp_stage: args.pp_stage,
                 layer_split: args.layer_split,
                 dflash2_dir: args.dflash2_dir,
+                draft_sequences: args.draft_sequences,
                 dspark_dir: args.dspark_dir,
                 embed_from: args.embed_from,
                 prepack_qpn2: args.qpn2,
                 dedup_replicated: args.dedup_replicated,
             },
         )?,
-        SourceFormat::Gguf => pack_gguf_to_onecw_with_dflash2(
-            &args.model,
-            &args.out,
-            args.tp,
-            args.pp,
-            args.dedup_replicated,
-            args.dflash2_dir.as_deref(),
-        )?,
+        SourceFormat::Gguf => {
+            if args.draft_sequences.is_some() {
+                bail!("--draft-sequences applies to the GLM-5.3-Flash drafter only");
+            }
+            pack_gguf_to_onecw_with_dflash2(
+                &args.model,
+                &args.out,
+                args.tp,
+                args.pp,
+                args.dedup_replicated,
+                args.dflash2_dir.as_deref(),
+            )?
+        }
         SourceFormat::Onecw => {
             bail!(
                 "'{}' is already a .1cw weight pack (no re-packing needed)",
@@ -470,6 +479,7 @@ mod tests {
             pp_stage: 0,
             layer_split: None,
             dflash2_dir: None,
+            draft_sequences: None,
             dspark_dir: None,
             embed_from: None,
             qpn2: false,

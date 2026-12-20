@@ -75,7 +75,11 @@ fn hash_source(path: &Path, h: &mut Fnv1a128) -> Result<()> {
 /// Include every overlay in its role, using the same cheap fingerprint as the main weights.
 pub(crate) fn pack_tag(base: &str, opts: &HfPackOptions) -> Result<String> {
     let sources = [&opts.dflash2_dir, &opts.dspark_dir, &opts.embed_from];
-    if sources.iter().all(|p| p.is_none()) && opts.dedup_replicated && opts.layer_split.is_none() {
+    if sources.iter().all(|p| p.is_none())
+        && opts.dedup_replicated
+        && opts.layer_split.is_none()
+        && opts.draft_sequences.is_none()
+    {
         // Preserve the original cache identity for ordinary packs without overlays.
         return Ok(if opts.prepack_qpn2 {
             format!("{base}_{:016x}", fnv1a_64(b"|||1"))
@@ -86,6 +90,9 @@ pub(crate) fn pack_tag(base: &str, opts: &HfPackOptions) -> Result<String> {
     let mut h = Fnv1a128::new();
     h.update(&[u8::from(opts.prepack_qpn2), u8::from(opts.dedup_replicated)]);
     h.update_lp(opts.layer_split.as_deref().unwrap_or_default().as_bytes());
+    if let Some(sequences) = opts.draft_sequences {
+        h.update(&sequences.to_le_bytes());
+    }
     for source in sources {
         h.update(&[u8::from(source.is_some())]);
         if let Some(path) = source {

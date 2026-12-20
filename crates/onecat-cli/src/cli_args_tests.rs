@@ -435,3 +435,40 @@ fn short_prompt_chunk_equal_to_the_prefill_chunk_is_valid() {
     .unwrap();
     assert!(short.is_some());
 }
+
+#[test]
+fn pack_takes_the_drafter_and_its_sequences() {
+    let cli = Cli::try_parse_from([
+        "onecat",
+        "pack",
+        "--model",
+        "/m",
+        "--out",
+        "/o",
+        "--tp",
+        "1",
+        "--dflash2-dir",
+        "/d",
+        "--draft-sequences",
+        "2",
+    ])
+    .unwrap();
+    let Commands::Pack {
+        dflash2_dir,
+        draft_sequences,
+        ..
+    } = cli.command
+    else {
+        panic!("not a pack command");
+    };
+    assert_eq!(dflash2_dir, Some(PathBuf::from("/d")));
+    assert_eq!(draft_sequences, Some(2));
+    let plain = Cli::try_parse_from(["onecat", "pack", "--model", "/m", "--out", "/o"]).unwrap();
+    assert!(matches!(
+        plain.command,
+        Commands::Pack {
+            draft_sequences: None,
+            ..
+        }
+    ));
+}

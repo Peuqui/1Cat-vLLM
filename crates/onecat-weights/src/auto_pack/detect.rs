@@ -13,6 +13,7 @@ use crate::pack_dsv41::{
 };
 use crate::pack_gemma4::{Gemma4PackOptions, pack_gemma4_to_onecw};
 use crate::pack_glm5::{Glm5PackOptions, pack_glm5_stage};
+use crate::pack_glm5_drafter::pack_glm5_drafter;
 use crate::pack_inkling2::{Inkling2PackOptions, pack_inkling2_to_onecw};
 use crate::pack_qwen4::{Qwen4PackOptions, pack_qwen4_to_onecw};
 use crate::safetensors::SafetensorsSource;
@@ -255,6 +256,36 @@ fn opt_usize(v: &Value, key: &str) -> Option<usize> {
     v.get(key).and_then(Value::as_u64).map(|x| x as usize)
 }
 
+/// Lower-cased first architecture and model type of a `config.json`.
+fn architecture_and_model_type(root: &Value) -> (String, String) {
+    let text = root.get("text_config").unwrap_or(root);
+    let lower = |value: Option<&str>| value.unwrap_or("").to_ascii_lowercase();
+    let arch = lower(
+        root.get("architectures")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_str),
+    );
+    let mt = lower(
+        text.get("model_type")
+            .or_else(|| root.get("model_type"))
+            .and_then(Value::as_str),
+    );
+    (arch, mt)
+}
+
+fn is_glm5(arch: &str, model_type: &str) -> bool {
+    arch.contains("glm5") || model_type.contains("glm5")
+}
+
+/// Whether the checkpoint in `cfg_dir` is a GLM-5.3-Flash one, whose drafter is a pack of its own.
+pub(super) fn is_glm5_checkpoint(cfg_dir: &Path) -> Result<bool> {
+    let raw = fs::read_to_string(cfg_dir.join("config.json"))
+        .with_context(|| format!("failed reading config.json in '{}'", cfg_dir.display()))?;
+    let (arch, mt) = architecture_and_model_type(&serde_json::from_str(&raw)?);
+    Ok(is_glm5(&arch, &mt))
+}
+
 pub(super) fn dispatch_specialized_family(
     cfg_dir: &Path,
     out_dir: &Path,
@@ -266,19 +297,12 @@ pub(super) fn dispatch_specialized_family(
     }
     let root: Value = serde_json::from_str(&fs::read_to_string(&cfg_path)?)?;
     let text = root.get("text_config").unwrap_or(&root);
-    let arch = root
-        .get("architectures")
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let mt = text
-        .get("model_type")
-        .or_else(|| root.get("model_type"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let (arch, mt) = architecture_and_model_type(&root);
+    if opts.draft_sequences.is_some() && !is_glm5(&arch, &mt) {
+        bail!(
+            "--draft-sequences applies to the GLM-5.3-Flash drafter only: the drafters of the other families are packed for any number of sequences"
+        );
+    }
     let num_experts = opt_usize(text, "num_experts")
         .or_else(|| opt_usize(text, "n_routed_experts"))
         .unwrap_or(0);
@@ -309,12 +333,27 @@ pub(super) fn dispatch_specialized_family(
         };
         return Ok(Some(pack_deepseek_v41_stage(cfg_dir, out_dir, &v41_opts)?));
     }
-    if arch.contains("glm5") || mt.contains("glm5") {
+    if is_glm5(&arch, &mt) {
         if opts.tp_size != 1 {
             bail!(
                 "the GLM packer makes one device per pipeline stage (--tp 1), got tp={}",
                 opts.tp_size
             );
+        }
+        if let Some(drafter_dir) = &opts.dflash2_dir {
+            // The drafter is a pack of its own, loaded beside the last stage's pack: a call with
+            // a drafter makes that pack and no stage.
+            if opts.pp_size != 1 || opts.pp_stage != 0 || opts.layer_split.is_some() {
+                bail!(
+                    "the GLM drafter is a pack of its own, not a pipeline stage: leave out --pp, --pp-stage and --layer-split with --dflash2-dir"
+                );
+            }
+            return Ok(Some(pack_glm5_drafter(
+                drafter_dir,
+                cfg_dir,
+                out_dir,
+                opts.draft_sequences.unwrap_or(1),
+            )?));
         }
         let glm_opts = Glm5PackOptions {
             pp_size: opts.pp_size,

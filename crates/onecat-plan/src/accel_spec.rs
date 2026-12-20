@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::config::EngineConfig;
-use crate::glm_weights::{GLM5_DRAFTER_EMBEDDING, ONECW_TENSOR_ALIGN};
+use crate::glm_weights::{GLM5_DRAFTER_EMBEDDING, GLM5_DRAFTER_SIDECAR, ONECW_TENSOR_ALIGN};
 use crate::model_config::{ModelConfig, ModelFamily};
 
 use super::{AccelDecision, SpecAccelPolicy};
@@ -379,7 +379,7 @@ fn config_has_num_mtp_layers(config: &EngineConfig, model_cfg: &ModelConfig) -> 
 /// Directory names a family's sidecar drafter pack goes by.
 fn draft_sidecar_names(family: ModelFamily) -> &'static [&'static str] {
     match family {
-        ModelFamily::Glm5Next => &["dflash2"],
+        ModelFamily::Glm5Next => &[GLM5_DRAFTER_SIDECAR],
         _ => &["dspark", "dsv41_dspark"],
     }
 }

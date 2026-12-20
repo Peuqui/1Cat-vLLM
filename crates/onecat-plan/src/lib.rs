@@ -79,8 +79,9 @@ pub use glm_scratch::{
     moe_scratch_bytes,
 };
 pub use glm_weights::{
-    GLM5_DRAFTER_EMBEDDING, GlmPackedTensor, ONECW_TENSOR_ALIGN, glm_arena_bytes,
-    glm_embedding_tensor, glm_expert_scale_shape, glm_head_tensors, glm_layer_tensors,
+    GLM5_DRAFTER_EMBEDDING, GLM5_DRAFTER_SIDECAR, GlmPackedTensor, ONECW_TENSOR_ALIGN,
+    glm_arena_bytes, glm_embedding_tensor, glm_expert_scale_shape, glm_head_tensors,
+    glm_layer_tensors,
 };
 pub use inkling2_layout::Inkling2CacheLayout;
 pub use lane::{PrefillLanePlan, PrefillLaneTier};
