@@ -286,6 +286,8 @@ fn profile_windows_for_nsys() -> Result<()> {
 /// What one prompt's run accepted.
 struct PromptRun {
     label: String,
+    /// The token ids the prompt was sent as (so a serve run can be given the very same ids).
+    prompt: Vec<i32>,
     accepted: Vec<usize>,
     /// Drafts verified in each round.
     verified: Vec<usize>,
@@ -354,6 +356,7 @@ fn run_prompt(
     let mut sequence = Sequence::start(rig, prompt, true)?;
     let mut run = PromptRun {
         label: label.to_string(),
+        prompt: prompt.to_vec(),
         accepted: Vec::new(),
         verified: Vec::new(),
         times: Vec::new(),
@@ -493,6 +496,7 @@ fn write_texts(
             .map(|gap| gap.map_or("-".to_string(), |g| format!("{g:.4}")))
             .collect();
         writeln!(out, "### {form} | {}", run.label)?;
+        writeln!(out, "prompt: {:?}", run.prompt)?;
         writeln!(out, "tokens: {:?}", run.tokens)?;
         writeln!(out, "gaps: {}", gaps.join(" "))?;
         writeln!(out, "text: {text:?}")?;
