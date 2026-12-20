@@ -2,14 +2,15 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — PP Stage Rank Initialization, Weight Loading & CUDA Graph Capture.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use onecat_models::{PipelineStage, PipelineStageConfig, StageBuilder};
 use onecat_ops::{Comm, GraphCache, Session, device_free_vram, stream_sync};
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, StageLayers};
+use onecat_plan::{EngineConfig, ModelConfig, ModelFamily, SM70ExecutionPlan, StageLayers};
 use onecat_weights::{LoadOptions, LoadTimings, SharedHostTensors, WeightArena};
 use tracing::{info, warn};
 
@@ -18,6 +19,61 @@ use super::adaptive_verify::{engram_pre_graph_key, verify_graph_key};
 use super::stage_spec_access::{has_draft, max_verify_k, require_speculator};
 use super::stage_transport::StageTransport;
 use super::stage_worker::{PinnedI32Buf, StageRankInit, StageSamplerBufs};
+
+/// The plan with the KV blocks this stage can carry on its own card after loading. The plan's
+/// `vram` is the budget of the bottleneck stage and only an estimate; the real arena is larger
+/// than estimated, so the stage recounts from its own budget and the memory free now, and never
+/// takes more blocks than the plan. The master takes the minimum over all stages (`usable_kv_blocks`).
+/// Only for families whose stages recount (`ModelCapabilities::pp_stage_recounts_kv`).
+fn plan_for_loaded_stage(
+    plan: &SM70ExecutionPlan,
+    pp_stage: usize,
+    arena_bytes: u64,
+    free_after_load: u64,
+) -> Result<SM70ExecutionPlan> {
+    let mut stage_plan = plan.clone();
+    let Some(stage) = plan.pp_stages.as_ref().and_then(|s| s.stages.get(pp_stage)) else {
+        bail!("the plan has no pipeline stage {pp_stage} whose KV blocks could be recounted");
+    };
+    // A stage without KV layer allocates no blocks, whatever the plan says.
+    if stage.num_kv_blocks.is_none() {
+        return Ok(stage_plan);
+    }
+    let carriable = stage.for_loaded_stage(arena_bytes, free_after_load)?;
+    let blocks = plan.vram.num_kv_blocks.min(carriable);
+    // Logged for every stage, not only when it lowers: the numbers locate an allocation the
+    // stage budget misses (the plan held, yet the runner ran out of memory).
+    info!(
+        pp_stage,
+        plan_blocks = plan.vram.num_kv_blocks,
+        carriable_blocks = carriable,
+        blocks,
+        arena_bytes,
+        estimated_weights_bytes = stage.estimated_weights_bytes,
+        reserved_bytes = stage.reserved_bytes,
+        kv_block_bytes = stage.kv_block_bytes,
+        free_after_load,
+        "stage KV blocks after its weights load"
+    );
+    stage_plan.vram = stage.vram_with_blocks(&plan.vram, blocks, plan.block_size);
+    Ok(stage_plan)
+}
+
+/// The plan a stage builds its runner from once its weights are loaded: recounted
+/// (`plan_for_loaded_stage`) for a family whose stages recount, the plan itself for every other
+/// family, whose card is then not measured (`free_after_load` is not called).
+fn plan_after_load<'a>(
+    plan: &'a SM70ExecutionPlan,
+    family: ModelFamily,
+    pp_stage: usize,
+    arena_bytes: u64,
+    free_after_load: impl FnOnce() -> Result<u64>,
+) -> Result<Cow<'a, SM70ExecutionPlan>> {
+    if !family.capabilities().pp_stage_recounts_kv {
+        return Ok(Cow::Borrowed(plan));
+    }
+    plan_for_loaded_stage(plan, pp_stage, arena_bytes, free_after_load()?).map(Cow::Owned)
+}
 
 /// Loads one rank's weights and builds its stage runner with `build`; returns the runner and the
 /// load timings.
@@ -77,12 +133,20 @@ fn load_stage_runner<R: PipelineStage>(
     }
     let timings = arena.timings.clone();
 
+    let stage_plan = plan_after_load(
+        plan,
+        model_cfg.family,
+        config.pp_stage,
+        arena.manifest.arena_bytes,
+        || Ok(device_free_vram(sess.device_id())?),
+    )?;
+
     let stage = PipelineStageConfig {
         dcp_comm,
         pp_stage: config.pp_stage,
         pp_size: config.pp_size,
     };
-    let runner = build(sess, arena, model_cfg, plan, rank, stage)?;
+    let runner = build(sess, arena, model_cfg, &stage_plan, rank, stage)?;
     Ok((runner, timings))
 }
 
@@ -375,3 +439,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     };
     Ok((runner, graph_cache, sampler_bufs, transport, report))
 }
+
+#[cfg(test)]
+#[path = "stage_worker_init_tests.rs"]
+mod tests;
