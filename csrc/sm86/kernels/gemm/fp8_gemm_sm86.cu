@@ -692,6 +692,14 @@ OnecatStatus launch_fp8_single_sm86(OnecatSession sess, const void* input,
                                     int32_t block_n, int32_t block_k,
                                     OnecatQuantLayout layout,
                                     cudaStream_t cu_stream) {
+  // Every FP8 kernel below reads one FP32 scale per block. MXFP8 keeps one
+  // E8M0 byte per 1 x 32 block, which these kernels would read as floats.
+  if (layout == ONECAT_LAYOUT_FP8_MX32) {
+    onecat::detail::set_last_error(
+        "FP8 GEMM (sm86): ONECAT_LAYOUT_FP8_MX32 (E8M0 byte scales) is not "
+        "implemented for this backend library");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   if (m == 0) return ONECAT_OK;
   const int32_t bn = (block_n > 0) ? block_n : 128;
   const int32_t bk = (block_k > 0) ? block_k : 128;
