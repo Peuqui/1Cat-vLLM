@@ -5,8 +5,8 @@
 // in the GLM-5.3 model code. Whoever adds one must first give the buffers of the phases that now
 // overlap in time different phases, or make them persistent, in `GlmStageScratchBytes::layout`
 // (`onecat-plan/src/glm_scratch.rs`); the same goes for a prefill CUDA graph that overlaps two
-// layers. Only then extend or relax this list. The scratch arena is scanned with the model code
-// (`SHARED_WITH_THE_STAGE`).
+// layers. Only then extend or relax this list. The tap capture and the scratch arena are scanned
+// with the model code (`SHARED_WITH_THE_STAGE`).
 
 use std::fs;
 use std::path::Path;
@@ -25,12 +25,14 @@ const FORBIDDEN: [&str; 8] = [
     "stream_wait",
 ];
 
-/// Code outside `src/glm5` that hands out the scratch of a GLM stage: the scratch arena is what the
-/// phases share.
-const SHARED_WITH_THE_STAGE: [&str; 1] = ["blocks/scratch_arena.rs"];
+/// Code outside `src/glm5` that runs on the layer stream of a GLM stage or hands out its scratch:
+/// the tap capture takes its input from the streams right after a layer, on the stage stream, and
+/// the scratch arena is what the phases share. The shared DFlash2 engine (`blocks/dflash2`) is
+/// left out on purpose: its round runs on its own events and copy stream after the layers and
+/// touches no stage scratch, and a GLM stage never runs its hidden-state capture.
+const SHARED_WITH_THE_STAGE: [&str; 2] = ["blocks/aux_taps.rs", "blocks/scratch_arena.rs"];
 
-/// The forbidden tokens in the code lines of `source` (comment lines are skipped), with line
-/// numbers.
+/// The forbidden tokens in the code lines of `source` (comment lines are skipped), with line numbers.
 fn forbidden_in(source: &str) -> Vec<(usize, &'static str)> {
     let mut hits = Vec::new();
     for (number, line) in source.lines().enumerate() {
@@ -69,7 +71,7 @@ fn glm5_model_code_runs_every_layer_on_one_stream() -> Result<()> {
         }
     }
     assert!(
-        files.len() > 5,
+        files.len() > 10,
         "scanned only {} files of {dir:?}",
         files.len()
     );
