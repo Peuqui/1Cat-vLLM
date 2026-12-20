@@ -576,6 +576,7 @@ impl PixtralVisionTower {
                     num_tokens: n_i32,
                     n_cols: local_inter_i32,
                     gate_up_scale: PIXTRAL_GATE_UP_SCALE,
+                    min_row_scale: 1.0,
                 },
                 stream,
             )?;

@@ -109,7 +109,7 @@ bool run(OnecatStream stream, const std::vector<__half>& input, int offset_halve
   }
   const OnecatStatus status = onecat_spec_silu_mul_sm70(d_in + offset_halves, d_out + offset_halves,
                                                         d_scale, d_scratch, scratch_bytes, kRowCount,
-                                                        kNCols, 1.0f, stream);
+                                                        kNCols, 1.0f, 1.0f, stream);
   const OnecatStatus sync = onecat_stream_sync(stream);
   CHECK(status == ONECAT_OK && sync == ONECAT_OK, "onecat_spec_silu_mul_sm70 failed: %s",
         onecat_last_error());

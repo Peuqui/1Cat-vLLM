@@ -176,7 +176,8 @@ size_t count_differences(const Output& a, const Output& b) {
   return bad;
 }
 
-void check_shape(OnecatStream stream, int32_t sm_count, int rows, int n_cols, bool aligned) {
+void check_shape(OnecatStream stream, int32_t sm_count, int rows, int n_cols, bool aligned,
+                 float min_row_scale) {
   const std::vector<__half> input = make_input(rows, n_cols, 11u + rows + n_cols);
   Slot s = make_slot(input, rows, n_cols, aligned ? 0 : 1);
   const bool vec8_aligned = onecat::sm70::silu_vec8_aligned(s.in(), s.out(), n_cols);
@@ -185,7 +186,7 @@ void check_shape(OnecatStream stream, int32_t sm_count, int rows, int n_cols, bo
 
   clear_output(s);
   CHECK(dflash2_silu_reference::launch(s.in(), s.out(), s.scales, rows, n_cols, kGateUpScale,
-                                       stream) == ONECAT_OK,
+                                       min_row_scale, stream) == ONECAT_OK,
         "reference: %s", onecat_last_error());
   CHECK(onecat_stream_sync(stream) == ONECAT_OK, "sync: %s", onecat_last_error());
   const cudaError_t reference_error = cudaDeviceSynchronize();
@@ -195,7 +196,7 @@ void check_shape(OnecatStream stream, int32_t sm_count, int rows, int n_cols, bo
 
   clear_output(s);
   CHECK(onecat_spec_silu_mul_sm70(s.in(), s.out(), s.scales, s.scratch, s.scratch_bytes, rows,
-                                  n_cols, kGateUpScale, stream) == ONECAT_OK,
+                                  n_cols, kGateUpScale, min_row_scale, stream) == ONECAT_OK,
         "library entry %d x %d: %s", rows, n_cols, onecat_last_error());
   CHECK(onecat_stream_sync(stream) == ONECAT_OK, "sync: %s", onecat_last_error());
   const size_t bad_entry = count_differences(reference, read_output(s));
@@ -208,15 +209,17 @@ void check_shape(OnecatStream stream, int32_t sm_count, int rows, int n_cols, bo
     if (!onecat::sm70::silu_variant_applies(variant, n_cols, vec8_aligned)) continue;
     clear_output(s);
     CHECK(onecat::sm70::dflash2_silu_mul_launch(variant, s.in(), s.out(), s.scales, s.scratch,
-                                                rows, n_cols, kGateUpScale, stream) == ONECAT_OK,
+                                                rows, n_cols, kGateUpScale, min_row_scale,
+                                                stream) == ONECAT_OK,
           "%s %d x %d: %s", silu_variant_name(variant), rows, n_cols, onecat_last_error());
     CHECK(onecat_stream_sync(stream) == ONECAT_OK, "sync: %s", onecat_last_error());
     const size_t bad = count_differences(reference, read_output(s));
     CHECK(bad == 0, "%s %d x %d %s: %zu bits differ from the reference", silu_variant_name(variant),
           rows, n_cols, aligned ? "aligned" : "unaligned", bad);
   }
-  std::printf("[silu] %5d x %-6d %-9s picks %-15s %zu differing bits\n", rows, n_cols,
-              aligned ? "aligned" : "unaligned", silu_variant_name(picked), bad_entry);
+  std::printf("[silu] %5d x %-6d %-9s floor %4.0f picks %-15s %zu differing bits\n", rows,
+              n_cols, aligned ? "aligned" : "unaligned", min_row_scale,
+              silu_variant_name(picked), bad_entry);
   free_slot(s);
 }
 
@@ -251,16 +254,16 @@ void check_concurrent_streams(OnecatSession session, OnecatStream stream, int ro
   Slot ref_a = make_slot(in_a, rows, n_cols, 0), ref_b = make_slot(in_b, rows, n_cols, 0);
   for (Slot* s : {&a, &b, &ref_a, &ref_b}) clear_output(*s);
   CHECK(dflash2_silu_reference::launch(ref_a.in(), ref_a.out(), ref_a.scales, rows, n_cols,
-                                       kGateUpScale, stream) == ONECAT_OK, "reference a");
+                                       kGateUpScale, 1.0f, stream) == ONECAT_OK, "reference a");
   CHECK(dflash2_silu_reference::launch(ref_b.in(), ref_b.out(), ref_b.scales, rows, n_cols,
-                                       kGateUpScale, stream) == ONECAT_OK, "reference b");
+                                       kGateUpScale, 1.0f, stream) == ONECAT_OK, "reference b");
   CHECK(onecat_stream_sync(stream) == ONECAT_OK, "sync reference");
   constexpr int kRepeats = 50;
   for (int i = 0; i < kRepeats; ++i) {
     CHECK(onecat_spec_silu_mul_sm70(a.in(), a.out(), a.scales, a.scratch, a.scratch_bytes, rows,
-                                    n_cols, kGateUpScale, stream) == ONECAT_OK, "stream a");
+                                    n_cols, kGateUpScale, 1.0f, stream) == ONECAT_OK, "stream a");
     CHECK(onecat_spec_silu_mul_sm70(b.in(), b.out(), b.scales, b.scratch, b.scratch_bytes, rows,
-                                    n_cols, kGateUpScale, other) == ONECAT_OK, "stream b");
+                                    n_cols, kGateUpScale, 1.0f, other) == ONECAT_OK, "stream b");
   }
   CHECK(onecat_stream_sync(stream) == ONECAT_OK && onecat_stream_sync(other) == ONECAT_OK,
         "sync: %s", onecat_last_error());
@@ -277,14 +280,21 @@ void check_argument_errors(OnecatStream stream) {
   const std::vector<__half> input = make_input(4, 12288, 5u);
   Slot s = make_slot(input, 4, 12288, 0);
   CHECK(onecat_spec_silu_mul_sm70(s.in(), s.out(), s.scales, s.scratch, s.scratch_bytes - 4, 4,
-                                  12288, kGateUpScale, stream) == ONECAT_ERR_INVALID_ARG,
+                                  12288, kGateUpScale, 1.0f, stream) == ONECAT_ERR_INVALID_ARG,
         "scratch below onecat_spec_silu_mul_scratch_bytes is refused");
   CHECK(onecat_spec_silu_mul_sm70(s.in(), s.out(), s.scales, nullptr, 0, 4, 12288, kGateUpScale,
-                                  stream) == ONECAT_ERR_INVALID_ARG,
+                                  1.0f, stream) == ONECAT_ERR_INVALID_ARG,
         "a null scratch is refused");
+  // The floor is a finite number of at least one.
+  for (const float bad_floor : {0.5f, 0.0f, -1.0f, INFINITY, NAN}) {
+    CHECK(onecat_spec_silu_mul_sm70(s.in(), s.out(), s.scales, s.scratch, s.scratch_bytes, 4,
+                                    12288, kGateUpScale, bad_floor, stream) ==
+              ONECAT_ERR_INVALID_ARG,
+          "min_row_scale %f is refused", bad_floor);
+  }
   CHECK(onecat_spec_silu_mul_scratch_bytes(0, 12288) == 0, "an empty shape needs no scratch");
   CHECK(onecat_spec_silu_mul_sm70(nullptr, nullptr, nullptr, nullptr, 0, 0, 12288, kGateUpScale,
-                                  stream) == ONECAT_OK,
+                                  1.0f, stream) == ONECAT_OK,
         "zero rows is an empty launch (as on main)");
   free_slot(s);
 }
@@ -322,8 +332,12 @@ int main() {
                           // kernels on rows the vector kernels cannot take.
                           {3, 2049},    {5, 12290},    {2, 40003},   {9, 1001}};
   for (const Shape& shape : shapes) {
-    check_shape(stream, sm_count, shape.rows, shape.n_cols, true);
-    check_shape(stream, sm_count, shape.rows, shape.n_cols, false);
+    // The floor of a plain run (1) and the floor GLM passes (16): the scale of a row is the
+    // larger of the floor and what its maximum needs, in every variant.
+    for (const float min_row_scale : {1.0f, 16.0f}) {
+      check_shape(stream, sm_count, shape.rows, shape.n_cols, true, min_row_scale);
+      check_shape(stream, sm_count, shape.rows, shape.n_cols, false, min_row_scale);
+    }
   }
   check_concurrent_streams(session, stream, 7, 12288);
   check_concurrent_streams(session, stream, 24, 17408);
