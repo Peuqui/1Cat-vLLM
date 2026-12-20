@@ -34,6 +34,33 @@ pub struct VramBudget {
     pub kv_capacity_tokens: usize,
 }
 
+/// KV blocks a context of `tokens` needs: its blocks plus the reserved graph-padding block. The one
+/// formula for "does this context fit" and for the block-table entries per sequence, shared by the
+/// planner and the concurrency search; `kv_capacity_tokens` is the inverse
+/// (`(blocks - 1) * block_size`).
+pub fn blocks_for_context(tokens: usize, block_size: usize) -> usize {
+    tokens.div_ceil(block_size).saturating_add(1)
+}
+
+/// The context the model itself supports; 32 768 when its config does not say.
+pub fn native_context_tokens(model_cfg: &ModelConfig) -> usize {
+    if model_cfg.max_position_embeddings > 0 {
+        model_cfg.max_position_embeddings
+    } else {
+        32_768
+    }
+}
+
+/// The context a budget is sized for: the requested one, or the model's own when none is requested
+/// (`max_context == 0`).
+pub(crate) fn requested_or_native_context(max_context: usize, model_cfg: &ModelConfig) -> usize {
+    if max_context > 0 {
+        max_context
+    } else {
+        native_context_tokens(model_cfg)
+    }
+}
+
 /// Additional target-equivalent KV layers reserved for speculative drafter KV caches.
 pub(crate) fn extra_mtp_kv_layers(
     model_cfg: &ModelConfig,
