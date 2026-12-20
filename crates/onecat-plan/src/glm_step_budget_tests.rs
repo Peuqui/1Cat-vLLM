@@ -29,6 +29,7 @@ fn stage_workspace(max_context: usize, prefill_chunk: usize, max_concurrency: us
         crate::spec_drafter::SpecBudget::new(crate::accel::SpecAccelPolicy::None, 0),
         1,
         prefill_chunk,
+        0,
         share,
         32768 * MIB,
         32495 * MIB,
