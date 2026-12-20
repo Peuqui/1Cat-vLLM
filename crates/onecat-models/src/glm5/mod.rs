@@ -8,12 +8,26 @@ use onecat_ops::{DeviceMutPtr, DeviceView, OnecatStream, Session};
 use onecat_plan::GLM_WORKSPACE_BYTES;
 
 mod hc;
+mod indexer;
+#[cfg(test)]
+mod indexer_chunk_tests;
+#[cfg(test)]
+mod indexer_kernel_tests;
+#[cfg(test)]
+mod indexer_tests;
 mod kda;
 #[cfg(test)]
 mod kda_tests;
 mod layer;
 #[cfg(test)]
 mod layer_tests;
+mod mla;
+#[cfg(test)]
+mod mla_attn_int8_tests;
+#[cfg(test)]
+mod mla_attn_tests;
+#[cfg(test)]
+mod mla_tests;
 mod mlp;
 mod moe;
 #[cfg(test)]
@@ -24,8 +38,12 @@ mod single_stream_tests;
 pub(crate) mod test_support;
 
 pub use hc::{Glm5HcScratch, Glm5HcSpec, Glm5HyperConn};
+pub use indexer::{
+    Glm5IndexerBatch, Glm5IndexerCache, Glm5IndexerLayer, Glm5IndexerScratch, Glm5IndexerSpec,
+};
 pub use kda::{Glm5KdaBatch, Glm5KdaLayer, Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState};
 pub use layer::{Glm5Batch, Glm5Layer, Glm5LayerScratch, Glm5LayerSpec, Glm5LayerState};
+pub use mla::{Glm5MlaBatch, Glm5MlaCache, Glm5MlaLayer, Glm5MlaScratch, Glm5MlaSpec};
 pub use mlp::{Glm5GatedMlp, Glm5MlpScratch};
 pub use moe::{Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec};
 
