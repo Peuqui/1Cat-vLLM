@@ -18,12 +18,15 @@ mod host_resident;
 pub mod inkling2_layout;
 pub mod lane;
 mod lane_policy;
+mod layer_types;
 pub mod mistral5_config;
 pub mod model_config;
 mod nvfp4_scales;
 pub mod plan;
 mod pp_stages;
 mod prefix_budget;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_env;
 pub use prefix_budget::compute_dynamic_prefix_gdn_slots_plan;
 mod qwen4_budget;
 pub mod scheduler_config;
