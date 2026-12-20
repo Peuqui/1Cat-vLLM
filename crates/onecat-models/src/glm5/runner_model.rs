@@ -171,4 +171,21 @@ impl ModelRunner for Glm5Runner {
     fn usable_gdn_slots(&self) -> usize {
         self.kda_pool.usable_slots
     }
+
+    fn num_gdn_prefix_slots(&self) -> usize {
+        self.kda_pool.prefix_slots
+    }
+
+    fn restore_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
+        self.kda_pool.restore_prefix_states_main(copies, stream)?;
+        // A prefix hit sends no reset for the slot. The restored state is the new sequence's;
+        // the tokens the slot's last verify accepted belong to the sequence before it and must
+        // not be replayed into it.
+        let restored: Vec<i32> = copies.iter().map(|&(_, slot)| slot).collect();
+        self.forget_replay(&restored)
+    }
+
+    fn save_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
+        self.kda_pool.save_prefix_states(copies, stream)
+    }
 }

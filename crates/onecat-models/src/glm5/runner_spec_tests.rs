@@ -11,6 +11,9 @@
 //
 // * first stage: layers 0..4 (KDA x3, sparse MLA), streams compared;
 // * last stage: layers 43..45 (sparse MLA, KDA) and the LM head, logits compared.
+//
+// The step harness (`Prompt`, `Place`, `StepKind`, `execute_as`) is shared with the prefix-cache
+// tests (`prefix_tests.rs`).
 
 use std::ops::Range;
 
@@ -67,6 +70,9 @@ pub(super) struct Place {
 pub(super) enum StepKind {
     /// A plain step; `reset` starts a new sequence in the slot.
     Plain { reset: bool },
+    /// The first step after a prefix hit: no reset, the snapshot is restored into the slot
+    /// between `prepare_step` and the forward.
+    Restored { snapshot: i32 },
     /// An eager verify step: its tokens are drafts until the next frame commits them.
     Verify,
 }
@@ -118,7 +124,7 @@ pub(super) fn execute_as(
         logit_token_indices: match kind {
             _ if !is_last => Vec::new(),
             StepKind::Verify => (0..n as i32).collect(),
-            StepKind::Plain { .. } => vec![n as i32 - 1],
+            StepKind::Plain { .. } | StepKind::Restored { .. } => vec![n as i32 - 1],
         },
         num_seqs: 1,
         num_tokens: n as i32,
@@ -135,6 +141,9 @@ pub(super) fn execute_as(
     runner.prepare_step(sess, &step, stream)?;
     match kind {
         StepKind::Plain { .. } => {}
+        StepKind::Restored { snapshot } => {
+            runner.restore_gdn_states(&[(snapshot, place.slot)], stream)?;
+        }
         StepKind::Verify => runner.set_verify_save_rollback_state(true),
     }
     let logits = runner.forward_prepared(

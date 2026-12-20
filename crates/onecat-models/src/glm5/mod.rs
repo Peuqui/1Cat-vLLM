@@ -40,6 +40,8 @@ mod mlp;
 mod moe;
 #[cfg(test)]
 mod moe_tests;
+#[cfg(test)]
+mod prefix_tests;
 mod runner;
 mod runner_draft;
 #[cfg(test)]
