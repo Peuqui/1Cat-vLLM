@@ -746,3 +746,18 @@ fn a_glm_stage_pack_finds_its_dflash2_drafter_in_the_sidecar() {
     write_onecw_manifest(&sidecar.join("rank0.1cw"), dflash2_manifest(&[]));
     assert!(super::accel_spec::resolve_drafter_presence(&config, &model_cfg).has_dflash2);
 }
+
+/// The probe reads the size of the target embedding a GLM drafter pack carries, padded to the
+/// tensor alignment, so the planner can leave it off the card with `--embed-on-host`.
+#[test]
+fn the_probe_reads_the_arena_bytes_of_the_drafters_embedding() {
+    let with = TempDir::new("drafter_embedding");
+    let mut tensors = dflash2_manifest(&[]);
+    tensors.push(json!({ "name": crate::GLM5_DRAFTER_EMBEDDING, "nbytes": 1000 }));
+    write_onecw_manifest(&with.0.join("rank0.1cw"), tensors);
+    assert_eq!(probe_onecw_pack(&with.0).unwrap().df_embedding_bytes, 1024);
+
+    let without = TempDir::new("drafter_no_embedding");
+    write_onecw_manifest(&without.0.join("rank0.1cw"), dflash2_manifest(&[]));
+    assert_eq!(probe_onecw_pack(&without.0).unwrap().df_embedding_bytes, 0);
+}

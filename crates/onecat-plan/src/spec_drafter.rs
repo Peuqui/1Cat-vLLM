@@ -33,6 +33,10 @@ pub struct DrafterPlan {
     pub dir: PathBuf,
     /// Bytes the pack's tensors take on the card (weights, norms, convs, the target embedding).
     pub arena_bytes: u64,
+    /// Bytes of `arena_bytes` that are the target's embedding table (`GLM5_DRAFTER_EMBEDDING`);
+    /// 0 for a pack without one. With `--embed-on-host` the loader keeps these bytes in host RAM,
+    /// so they leave the card's weights.
+    pub embedding_bytes: u64,
     pub num_layers: usize,
     pub hidden_size: usize,
     pub intermediate_size: usize,
@@ -83,6 +87,7 @@ impl DrafterPlan {
         Ok(Self {
             dir,
             arena_bytes: probe.arena_bytes,
+            embedding_bytes: probe.df_embedding_bytes,
             num_layers: dim(0, "layers")?,
             hidden_size: dim(1, "hidden values")?,
             intermediate_size: dim(2, "intermediate values")?,
@@ -94,6 +99,23 @@ impl DrafterPlan {
             tap_layers,
             selector_rank: probe.df_selector_rank,
         })
+    }
+
+    /// Whether the loader keeps the pack's embedding table in host RAM: the plan asked for
+    /// `--embed-on-host` and the pack carries the table. The one condition the planner's bytes and
+    /// the runner's load option follow.
+    pub fn embedding_on_host(&self, embed_on_host: bool) -> bool {
+        embed_on_host && self.embedding_bytes > 0
+    }
+
+    /// Bytes the pack takes on the card: its arena without the embedding table when that stays in
+    /// host RAM.
+    pub fn vram_arena_bytes(&self, embed_on_host: bool) -> u64 {
+        if self.embedding_on_host(embed_on_host) {
+            self.arena_bytes - self.embedding_bytes
+        } else {
+            self.arena_bytes
+        }
     }
 
     /// Drafts per round the checkpoint was trained for.
@@ -145,8 +167,9 @@ impl DrafterPlan {
         (lists + projected + scores) as u64
     }
 
-    /// The engine's runtime allocations of a drafter on one card (no tensor parallelism): the tap
-    /// copies, the context K/V of a step, the draft activations, the INT8 copies of the
+    /// The engine's runtime allocations of a drafter on one card (no tensor parallelism): the
+    /// concatenated taps and the projected context (the taps themselves are the stage's own,
+    /// `DFlash2HostConfig::external_aux_taps`), the context K/V of a step, the draft activations, the INT8 copies of the
     /// projections, the candidate selector's buffers, the workspace (`DRAFT_WORKSPACE_BYTES`) and a
     /// 64 MiB margin. The model-side `DFlash2Meta::estimate_scratch_vram_bytes` is the same formula
     /// without the workspace and the selector.
@@ -157,7 +180,7 @@ impl DrafterPlan {
         let taps = self.tap_layers.len().max(1);
         let q_dim = self.num_heads * self.head_dim;
         let kv_dim = self.num_kv_heads * self.head_dim;
-        let tap_bytes = (taps * 2 + 1) * max_step_tokens * h * 2;
+        let tap_bytes = (taps + 1) * max_step_tokens * h * 2;
         let kv_tmp = max_step_tokens * kv_dim * 4 + draft_rows * self.num_layers * 2 * kv_dim * 2;
         let activations = draft_rows * (h * 12 + q_dim * 4 + self.intermediate_size * 6);
         let per_layer =

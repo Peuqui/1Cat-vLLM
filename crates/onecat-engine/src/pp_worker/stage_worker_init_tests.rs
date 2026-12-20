@@ -134,6 +134,7 @@ mod drafter_dir {
         let planned = DrafterPlan {
             dir: PathBuf::from("/packs/planned"),
             arena_bytes: 1,
+            embedding_bytes: 0,
             num_layers: 5,
             hidden_size: 4096,
             intermediate_size: 12288,

@@ -4,8 +4,9 @@
 //
 // The drafter has no embedding of its own: it embeds the anchor token and the mask tokens with the
 // target's table. Only the first pipeline stage holds that table, and the drafter runs on the last,
-// so the drafter pack carries a FP16 copy (about 1.27 GB), which the planner counts with the
-// pack's other bytes (`arena_bytes`). The drafter's LM head is the target's, which the last stage
+// so the drafter pack carries a FP16 copy (about 1.27 GB). The planner counts it with the pack's
+// other bytes (`arena_bytes`) unless the plan keeps it in host RAM (`--embed-on-host`, see
+// `DrafterPlan::embedding_bytes`). The drafter's LM head is the target's, which the last stage
 // holds already.
 
 use std::fs;
