@@ -201,6 +201,11 @@ onecat_add_test_if_exists(test_gemm_moe_norm "tests/test_gemm_moe_norm")
 onecat_add_test_if_exists(test_skinny_moe_plan "tests/test_skinny_moe_plan")
 onecat_add_test_if_exists(test_moe_fp8_prefill "tests/test_moe_fp8_prefill")
 onecat_add_test_if_exists(test_moe_nvfp4_s6_scales "tests/test_moe_nvfp4_s6_scales")
+onecat_add_test_if_exists(test_moe_nvfp4_prefill "tests/test_moe_nvfp4_prefill")
+if(TARGET test_moe_nvfp4_prefill)
+  # guarded allocations (virtual memory management) in the test
+  target_link_libraries(test_moe_nvfp4_prefill PRIVATE CUDA::cuda_driver)
+endif()
 onecat_add_test_if_exists(test_attn_ssm_spec "tests/test_attn_ssm_spec")
 onecat_add_test_if_exists(test_tiered_kv "tests/test_tiered_kv")
 onecat_add_test_if_exists(test_local_topk_ties "tests/test_local_topk_ties")
@@ -240,6 +245,18 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_local_topk.cu")
   set_target_properties(bench_local_topk PROPERTIES
     CUDA_ARCHITECTURES "${ONECAT_SM_ARCH}" BUILD_RPATH "\$ORIGIN")
   target_link_libraries(bench_local_topk PRIVATE ${ONECAT_LIB} CUDA::cudart pthread)
+endif()
+
+# Benchmark (not a CTest): MoE prefill NVFP4 vs FP8 vs cuBLAS, with --dump for byte-wise A/B.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_moe_sm75_gap.cu")
+  add_executable(bench_moe_sm75_gap tests/bench_moe_sm75_gap.cu)
+  target_include_directories(bench_moe_sm75_gap PRIVATE
+    "${ONECAT_CORE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}" "${ONECAT_CORE_DIR}")
+  target_compile_options(bench_moe_sm75_gap PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
+  set_target_properties(bench_moe_sm75_gap PROPERTIES
+    CUDA_ARCHITECTURES "${ONECAT_SM_ARCH}" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_moe_sm75_gap PRIVATE ${ONECAT_LIB} CUDA::cudart CUDA::cublas pthread)
 endif()
 
 # ---- Build-Time Hygiene & SM70 Silicon Audit Target ----

@@ -100,6 +100,14 @@ pub fn moe_skinny_nvfp4_w2(desc: &OnecatMoeSkinnyNvfp4W2Desc, stream: OnecatStre
     Ok(())
 }
 
+/// Largest token count for which the NVFP4 grouped forward of the loaded library runs the
+/// single-pass skinny kernels for a layer with `num_experts` experts and `top_k` routed
+/// experts per token (both at least 1).
+#[inline]
+pub fn nvfp4_skinny_max_tokens(num_experts: i32, top_k: i32) -> i32 {
+    unsafe { ffi::onecat_moe_nvfp4_skinny_max_tokens(num_experts, top_k) }
+}
+
 #[inline]
 pub fn moe_nvfp4_grouped_forward(
     sess: &Session,

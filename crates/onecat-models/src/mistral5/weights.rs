@@ -424,8 +424,7 @@ fn prepack_nvfp4_in_place(
             num_experts,
             n_rows,
             k_cols,
-            vec4_interleaved: false,
-            is_w13: false,
+            ..Default::default()
         },
         stream,
     )?;

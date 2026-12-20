@@ -16,9 +16,11 @@ namespace onecat::sm70 {
 #if defined(ONECAT_TARGET_SM75)
 // Turing allows 64 KiB of shared memory per block, static and dynamic together.
 inline constexpr size_t kMaxSmemPerBlockBytes = 64u * 1024u;
+inline constexpr bool kTargetIsTuring = true;
 #else
 // Volta allows 96 KiB per block with the opt-in, static and dynamic together.
 inline constexpr size_t kMaxSmemPerBlockBytes = 96u * 1024u;
+inline constexpr bool kTargetIsTuring = false;
 #endif
 
 }  // namespace onecat::sm70

@@ -591,14 +591,38 @@ bool nvfp4_scale_format_supported(int32_t scale_format, const char* entry) {
   return false;
 }
 
+// The Turing fragment order is read by lib1cat_sm75.so only; here it would be
+// read as QPN2.
+bool nvfp4_layout_supported(OnecatQuantLayout layout, const char* entry) {
+  if (layout != ONECAT_LAYOUT_NVFP4_FRAG75) return true;
+  onecat::detail::set_last_error(entry);
+  return false;
+}
+
 }  // namespace
 
 // ============================================================================
 // Public C ABI Exports
 // ============================================================================
 
+// Every token count of the grouped forward below runs the skinny kernels of this
+// library (the limit the Volta library reports), so the callers keep the
+// 512-token bound of the Qwen4 single-pass MoE.
+extern "C" int32_t onecat_moe_nvfp4_skinny_max_tokens(int32_t num_experts,
+                                                      int32_t top_k) {
+  (void)num_experts;
+  (void)top_k;
+  return 512;
+}
+
 extern "C" OnecatStatus onecat_moe_nvfp4_qpn_prepack(
     const OnecatMoeNvfp4PrepackDesc* desc, OnecatStream stream) {
+  // Its own check: the message of the refusal must survive the one below.
+  if (desc != nullptr &&
+      !nvfp4_layout_supported(
+          desc->layout, "onecat_moe_nvfp4_qpn_prepack: layout NVFP4_FRAG75")) {
+    return ONECAT_ERR_INVALID_ARG;
+  }
   if (!desc || !desc->raw_codes || !desc->raw_scales || !desc->dst_qcodes ||
       !desc->dst_qscales || desc->num_experts <= 0 || desc->n_rows <= 0 ||
       desc->k_cols <= 0 || (desc->n_rows % 32) != 0 ||
@@ -682,7 +706,10 @@ extern "C" OnecatStatus onecat_moe_skinny_nvfp4_w13_swiglu(
       desc->num_tokens < 0 ||
       !nvfp4_scale_format_supported(
           desc->scale_format,
-          "onecat_moe_skinny_nvfp4_w13_swiglu: scale_format other than FP8")) {
+          "onecat_moe_skinny_nvfp4_w13_swiglu: scale_format other than FP8") ||
+      !nvfp4_layout_supported(
+          desc->layout,
+          "onecat_moe_skinny_nvfp4_w13_swiglu: layout NVFP4_FRAG75")) {
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->num_tokens == 0) return ONECAT_OK;
@@ -713,7 +740,9 @@ extern "C" OnecatStatus onecat_moe_skinny_nvfp4_w2(
       !desc->output || desc->num_tokens < 0 ||
       !nvfp4_scale_format_supported(
           desc->scale_format,
-          "onecat_moe_skinny_nvfp4_w2: scale_format other than FP8")) {
+          "onecat_moe_skinny_nvfp4_w2: scale_format other than FP8") ||
+      !nvfp4_layout_supported(
+          desc->layout, "onecat_moe_skinny_nvfp4_w2: layout NVFP4_FRAG75")) {
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->p2p_ll_handle != nullptr) return ONECAT_ERR_UNSUPPORTED;
@@ -750,7 +779,10 @@ extern "C" OnecatStatus onecat_moe_nvfp4_grouped_forward(
       !desc->expert_weights || !desc->output || desc->num_tokens < 0 ||
       !nvfp4_scale_format_supported(
           desc->scale_format,
-          "onecat_moe_nvfp4_grouped_forward: scale_format other than FP8")) {
+          "onecat_moe_nvfp4_grouped_forward: scale_format other than FP8") ||
+      !nvfp4_layout_supported(
+          desc->layout,
+          "onecat_moe_nvfp4_grouped_forward: layout NVFP4_FRAG75")) {
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->num_tokens == 0) return ONECAT_OK;

@@ -268,6 +268,22 @@ pub(super) fn qwen4_allow_skinny_single_pass_moe(
     allow_global_bss && max_q_len <= 8 && num_tokens > 0 && num_tokens <= 512
 }
 
+/// NVFP4 variant of [`qwen4_allow_skinny_single_pass_moe`]: the skinny kernels of the loaded library
+/// serve up to `onecat_moe_nvfp4_skinny_max_tokens(num_experts, top_k)` tokens (512 on Volta, on
+/// Turing the tokens up to 10 slots per expert, where the tiled prefill kernels are faster above
+/// it); the library owns that limit.
+#[inline]
+pub(super) fn qwen4_allow_skinny_nvfp4_single_pass_moe(
+    allow_global_bss: bool,
+    num_tokens: i32,
+    max_q_len: i32,
+    num_experts: i32,
+    top_k: i32,
+) -> bool {
+    qwen4_allow_skinny_single_pass_moe(allow_global_bss, num_tokens, max_q_len)
+        && num_tokens <= onecat_ops::moe::nvfp4_skinny_max_tokens(num_experts, top_k)
+}
+
 /// Returns `true` when QPN8 INT8-quantized DFlash2 context KV projections (`m8_fc`,
 /// `m8_all_ctx_kv`, `m8_kv_ctx`) are eligible: strictly on Main Path decode / speculative-verify
 /// steps (`allow_global_bss && max_q_len <= 8 && 1 <= num_tokens <= 512`), never on multi-token
@@ -655,6 +671,36 @@ mod tests {
                     "Prefill Lane must skip skinny single-pass MoE at m={m}, q={q}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn qwen4_skinny_nvfp4_single_pass_follows_the_limit_of_the_library() {
+        // GLM-5.3, Qwen4, a Gemma4-like and a Mistral-5-like layer shape
+        for (experts, top_k) in [(288, 8), (256, 8), (128, 8), (512, 10)] {
+            let limit = onecat_ops::moe::nvfp4_skinny_max_tokens(experts, top_k);
+            assert!(
+                (1..=512).contains(&limit),
+                "the library limit must lie inside the Rust Main Path range"
+            );
+            // Volta serves 512 tokens for every shape, Turing the tokens up to 10 slots per expert
+            assert!(limit == 512 || limit == 10 * experts / top_k);
+            assert!(qwen4_allow_skinny_nvfp4_single_pass_moe(
+                true, limit, 8, experts, top_k
+            ));
+            assert!(!qwen4_allow_skinny_nvfp4_single_pass_moe(
+                true,
+                limit + 1,
+                8,
+                experts,
+                top_k
+            ));
+            assert!(!qwen4_allow_skinny_nvfp4_single_pass_moe(
+                true, limit, 9, experts, top_k
+            ));
+            assert!(!qwen4_allow_skinny_nvfp4_single_pass_moe(
+                false, limit, 8, experts, top_k
+            ));
         }
     }
 

@@ -343,6 +343,12 @@ typedef struct OnecatMoeNvfp4PrepackDesc {
   int32_t k_cols;
   bool vec4_interleaved;   // true = gate+up VEC4 (W13) or K-pair VEC4 (W2)
   bool is_w13;             // Only used when vec4_interleaved=true
+  OnecatQuantLayout layout;  // NVFP4_FRAG75 = Turing fragment order (the other
+                             // fields of the Volta formats are then ignored);
+                             // anything else = QPN2 / VEC4 (Volta)
+  OnecatQuantLayout source_layout;  // FRAG75 only: format of raw_codes / raw_scales,
+                                     // NVFP4_RAW or NVFP4_QPN2 (non-vec4, as stored
+                                     // in .1cw files); anything else is rejected
 } OnecatMoeNvfp4PrepackDesc;
 
 OnecatStatus onecat_moe_nvfp4_qpn_prepack(
@@ -374,6 +380,7 @@ typedef struct OnecatMoeSkinnyNvfp4W13Desc {
   float swiglu_limit;          // <= 0 disables clamp
   bool vec4_interleaved;       // true = VEC4 gate+up interleaved layout
   int32_t scale_format;        // ONECAT_NVFP4_SCALES_* of w13_qscales
+  OnecatQuantLayout layout;     // NVFP4_FRAG75 = Turing fragment order, else QPN2/VEC4
 } OnecatMoeSkinnyNvfp4W13Desc;
 
 OnecatStatus onecat_moe_skinny_nvfp4_w13_swiglu(
@@ -404,10 +411,18 @@ typedef struct OnecatMoeSkinnyNvfp4W2Desc {
   int32_t num_experts;
   bool vec4_packed;            // true = K-pair VEC4 QPN2 layout
   int32_t scale_format;        // ONECAT_NVFP4_SCALES_* of w2_qscales
+  OnecatQuantLayout layout;     // NVFP4_FRAG75 = Turing fragment order, else QPN2/VEC4
 } OnecatMoeSkinnyNvfp4W2Desc;
 
 OnecatStatus onecat_moe_skinny_nvfp4_w2(
     const OnecatMoeSkinnyNvfp4W2Desc* desc, OnecatStream stream);
+
+// Largest token count for which onecat_moe_nvfp4_grouped_forward runs the
+// single-pass skinny kernels; callers that choose between the skinny ops and
+// the grouped forward ask this library. The limit differs per architecture: Volta
+// serves 512 tokens for every shape, Turing the tokens up to 10 slots per expert
+// (num_experts * 10 / top_k, at most 512). Both arguments must be at least 1.
+int32_t onecat_moe_nvfp4_skinny_max_tokens(int32_t num_experts, int32_t top_k);
 
 typedef struct OnecatMoeNvfp4GroupedDesc {
   const void* hidden_states;      // [num_tokens, hidden_size] FP16
@@ -432,7 +447,8 @@ typedef struct OnecatMoeNvfp4GroupedDesc {
   int32_t hidden_size;
   int32_t intermediate_size;
   float swiglu_limit;             // <= 0 disables clamp
-  OnecatQuantLayout layout;       // NVFP4_RAW or NVFP4_QPN2
+  OnecatQuantLayout layout;       // NVFP4_RAW, or the packed layout of the library:
+                                  // NVFP4_QPN2 (sm_70), NVFP4_FRAG75 (sm_75)
   bool vec4_interleaved;          // true = VEC4 QPN2 layout for W13 & W2
   const float* per_expert_scale;  // Optional [num_experts] FP32 (NULL => 1.0f)
   OnecatMoeActivation activation; // 0 = SwiGLU, 1 = GeGLU (gelu_tanh)

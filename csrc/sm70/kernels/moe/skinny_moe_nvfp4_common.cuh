@@ -9,6 +9,7 @@
 #pragma once
 
 #include "../common/sm70_weight_loaders.cuh"
+#include "../common/target_arch.hpp"
 #include "skinny_moe_w2_ws.cuh"
 
 namespace onecat {
@@ -90,6 +91,32 @@ __device__ __forceinline__ int nvfp4_tok_from_slot(int slot, int top_k) {
     return slot / 10;
   } else {
     return slot / top_k;
+  }
+}
+
+template <bool IsGeglu>
+__device__ __forceinline__ half2 nvfp4_pf_act_pair(float g0, float g1, float u0,
+                                                   float u1, float ep_sc,
+                                                   float swiglu_limit) {
+  g0 *= ep_sc;
+  g1 *= ep_sc;
+  u0 *= ep_sc;
+  u1 *= ep_sc;
+  apply_swiglu_limit(g0, u0, swiglu_limit);
+  apply_swiglu_limit(g1, u1, swiglu_limit);
+  if constexpr (IsGeglu) {
+    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+    constexpr float kCoeff = 0.044715f;
+    const float y0 =
+        0.5f * g0 * (1.0f + tanhf(kSqrt2OverPi * (g0 + kCoeff * g0 * g0 * g0))) *
+        u0;
+    const float y1 =
+        0.5f * g1 * (1.0f + tanhf(kSqrt2OverPi * (g1 + kCoeff * g1 * g1 * g1))) *
+        u1;
+    return __floats2half2_rn(y0, y1);
+  } else {
+    return __floats2half2_rn(__fdividef(g0, 1.0f + __expf(-g0)) * u0,
+                             __fdividef(g1, 1.0f + __expf(-g1)) * u1);
   }
 }
 
@@ -403,6 +430,13 @@ inline OnecatStatus nvfp4_check_scale_format(int32_t scale_format,
   }
   return ONECAT_OK;
 }
+
+// The weight layouts this library reads (checked by every NVFP4 MoE entry point).
+#if defined(ONECAT_TARGET_SM75)
+inline constexpr const char* kNvfp4LayoutHint = "this Turing library reads FRAG75 only";
+#else
+inline constexpr const char* kNvfp4LayoutHint = "this Volta library reads QPN2 / VEC4 only";
+#endif
 
 OnecatStatus launch_skinny_nvfp4_w13_ex(const OnecatMoeSkinnyNvfp4W13Desc* d,
                                         int32_t activation,

@@ -4618,6 +4618,16 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatMoeNvfp4PrepackDesc, is_w13),
     ),
     (
+        "OnecatMoeNvfp4PrepackDesc",
+        Some("layout"),
+        offset_of!(ffi::OnecatMoeNvfp4PrepackDesc, layout),
+    ),
+    (
+        "OnecatMoeNvfp4PrepackDesc",
+        Some("source_layout"),
+        offset_of!(ffi::OnecatMoeNvfp4PrepackDesc, source_layout),
+    ),
+    (
         "OnecatMoeSkinnyNvfp4W13Desc",
         None,
         size_of::<ffi::OnecatMoeSkinnyNvfp4W13Desc>(),
@@ -4706,6 +4716,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatMoeSkinnyNvfp4W13Desc",
         Some("scale_format"),
         offset_of!(ffi::OnecatMoeSkinnyNvfp4W13Desc, scale_format),
+    ),
+    (
+        "OnecatMoeSkinnyNvfp4W13Desc",
+        Some("layout"),
+        offset_of!(ffi::OnecatMoeSkinnyNvfp4W13Desc, layout),
     ),
     (
         "OnecatMoeSkinnyNvfp4W2Desc",
@@ -4831,6 +4846,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatMoeSkinnyNvfp4W2Desc",
         Some("scale_format"),
         offset_of!(ffi::OnecatMoeSkinnyNvfp4W2Desc, scale_format),
+    ),
+    (
+        "OnecatMoeSkinnyNvfp4W2Desc",
+        Some("layout"),
+        offset_of!(ffi::OnecatMoeSkinnyNvfp4W2Desc, layout),
     ),
     (
         "OnecatMoeNvfp4GroupedDesc",

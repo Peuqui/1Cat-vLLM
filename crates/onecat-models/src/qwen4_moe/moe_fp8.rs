@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — Qwen4-MoE / Flash-Next Single-Pass Skinny FP8 & NVFP4 MoE paths (safe Rust).
-// Eliminates all 2x64 double-read chunking via unified `blocks::moe_dispatch::skinny` (M = 1..=512).
+// Eliminates all 2x64 double-read chunking via unified `blocks::moe_dispatch::skinny` (FP8 M = 1..=512, NVFP4 up to the limit of the library).
 
 use std::ptr;
 
@@ -18,7 +18,9 @@ use crate::blocks::moe_dispatch::{
     run_skinny_nvfp4_single_pass,
 };
 
-use super::shared::{Qwen4ExecView, qwen4_allow_skinny_single_pass_moe};
+use super::shared::{
+    Qwen4ExecView, qwen4_allow_skinny_nvfp4_single_pass_moe, qwen4_allow_skinny_single_pass_moe,
+};
 use super::types::{HcWeights, MoeExpertsWeights};
 
 impl Qwen4ExecView<'_> {
@@ -301,9 +303,10 @@ impl Qwen4ExecView<'_> {
         Ok((out_in_moe, false, false))
     }
 
-    /// Executes native NVFP4 MoE: unified single-pass skinny (`M = 1..=512`, zero 2x64 double-read,
+    /// Executes native NVFP4 MoE: unified single-pass skinny (`M` up to the limit of the loaded library,
+    /// 512 on Volta; zero 2x64 double-read,
     /// DirectHcxPush for `M <= 64`, direct RS-IPC for SP-HC) with prepacked QPN2/VEC4 weights,
-    /// and grouped/prefill HMMA884 (`M > 512` or raw layout) otherwise.
+    /// and the grouped/prefill kernels (`M` above that limit, raw layout or FRAG75) otherwise.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_moe_nvfp4(
         &self,
@@ -353,10 +356,12 @@ impl Qwen4ExecView<'_> {
             };
 
         if eff_layout == OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2
-            && qwen4_allow_skinny_single_pass_moe(
+            && qwen4_allow_skinny_nvfp4_single_pass_moe(
                 self.allow_global_bss_decode_kernels(),
                 num_tokens,
                 max_q_len,
+                sh.num_experts,
+                sh.top_k,
             )
             && let Some((rw_ptr, sw_ptr, sh_down_w, sh_gate_w)) =
                 self.resolve_skinny_router_shared_ptrs(moe, rw_packed, sw_packed)

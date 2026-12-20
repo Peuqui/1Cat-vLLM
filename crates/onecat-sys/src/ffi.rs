@@ -92,6 +92,7 @@ pub enum OnecatQuantLayout {
     ONECAT_LAYOUT_AWQ_QPN = 7,
     ONECAT_LAYOUT_MARLIN = 8,
     ONECAT_LAYOUT_GGUF_NATIVE = 9,
+    ONECAT_LAYOUT_NVFP4_FRAG75 = 10,
 }
 
 #[repr(C)]
@@ -3702,6 +3703,8 @@ pub struct OnecatMoeNvfp4PrepackDesc {
     pub k_cols: i32,
     pub vec4_interleaved: bool,
     pub is_w13: bool,
+    pub layout: OnecatQuantLayout,
+    pub source_layout: OnecatQuantLayout,
 }
 
 impl Default for OnecatMoeNvfp4PrepackDesc {
@@ -3716,6 +3719,8 @@ impl Default for OnecatMoeNvfp4PrepackDesc {
             k_cols: 0,
             vec4_interleaved: false,
             is_w13: false,
+            layout: OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR,
+            source_layout: OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR,
         }
     }
 }
@@ -3745,6 +3750,7 @@ pub struct OnecatMoeSkinnyNvfp4W13Desc {
     pub swiglu_limit: f32,
     pub vec4_interleaved: bool,
     pub scale_format: i32,
+    pub layout: OnecatQuantLayout,
 }
 
 impl Default for OnecatMoeSkinnyNvfp4W13Desc {
@@ -3767,6 +3773,7 @@ impl Default for OnecatMoeSkinnyNvfp4W13Desc {
             swiglu_limit: 0.0,
             vec4_interleaved: false,
             scale_format: ONECAT_NVFP4_SCALES_FP8,
+            layout: OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR,
         }
     }
 }
@@ -3798,6 +3805,7 @@ pub struct OnecatMoeSkinnyNvfp4W2Desc {
     pub num_experts: i32,
     pub vec4_packed: bool,
     pub scale_format: i32,
+    pub layout: OnecatQuantLayout,
 }
 
 impl Default for OnecatMoeSkinnyNvfp4W2Desc {
@@ -3827,6 +3835,7 @@ impl Default for OnecatMoeSkinnyNvfp4W2Desc {
             num_experts: 0,
             vec4_packed: false,
             scale_format: ONECAT_NVFP4_SCALES_FP8,
+            layout: OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR,
         }
     }
 }
@@ -8032,6 +8041,7 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatMoeSkinnyNvfp4W2Desc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_moe_nvfp4_skinny_max_tokens(num_experts: i32, top_k: i32) -> i32;
     pub fn onecat_moe_nvfp4_grouped_forward(
         sess: OnecatSession,
         desc: *const OnecatMoeNvfp4GroupedDesc,

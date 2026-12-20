@@ -989,7 +989,7 @@ OnecatStatus onecat_moe_skinny_fp8_prefill(
 
 #if defined(ONECAT_TARGET_SM75)
   // Turing: the native mma.m16n8k8 kernels (same tile schedule and weight format).
-  const onecat::sm75::MoeFp8TileSchedule plan{ws_tile_exp, ws_tile_start,
+  const onecat::sm75::MoeTileSchedule plan{ws_tile_exp, ws_tile_start,
                                               ws_tile_count, ws_num_tiles,
                                               max_tiles};
   st = onecat::sm75::moe_fp8_prefill_w13_swiglu(

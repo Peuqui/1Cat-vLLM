@@ -174,7 +174,8 @@ pub fn run_skinny_fp8_single_pass(
     }
 }
 
-/// Executes single-pass (`M = 1..=512`) NVFP4 VEC4/QPN2 Skinny MoE:
+/// Executes single-pass NVFP4 VEC4/QPN2 Skinny MoE (`M = 1..=512` on the Volta library; callers gate it
+/// with `onecat_ops::moe::nvfp4_skinny_max_tokens(num_experts, top_k)`):
 /// fused router+plan+shared_up -> W13+SwiGLU -> workspace-backed W2+shared_down (+optional HCX push).
 pub fn run_skinny_nvfp4_single_pass(
     w: &SkinnyMoeNvfp4Weights,
