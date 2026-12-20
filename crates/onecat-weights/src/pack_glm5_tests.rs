@@ -270,7 +270,7 @@ fn the_pack_entry_point_routes_glm_with_the_given_split() {
     let err = crate::auto_pack::pack_hf_safetensors_with_options(&model, &out, &tp4)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("--tp 1"), "{err}");
+    assert!(err.contains("width 4"), "{err}");
 }
 
 /// Tensors the planner expects in a pack that holds `layers` (plus the embedding / head).

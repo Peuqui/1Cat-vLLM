@@ -341,13 +341,8 @@ pub(super) fn dispatch_specialized_family(
         return Ok(Some(pack_deepseek_v41_stage(cfg_dir, out_dir, &v41_opts)?));
     }
     if arch.contains("glm5") || mt.contains("glm5") {
-        if opts.tp_size != 1 {
-            bail!(
-                "the GLM packer makes one device per pipeline stage (--tp 1), got tp={}",
-                opts.tp_size
-            );
-        }
         let glm_opts = Glm5PackOptions {
+            tp: opts.tp_size,
             pp_size: opts.pp_size,
             pp_stage: opts.pp_stage,
             layer_split: opts.layer_split.clone(),
