@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM 2.3.0 — VRAM budget of one GLM-5.3 (Glm5Next) pipeline stage: KDA and sparse-MLA
+// layers with their weights, recurrent state, latent KV cache and indexer pools.
+//
+// The byte counts are what the GLM layers allocate (MLA cache, indexer cache, KDA state).
+// `onecat-models` depends on this crate, so the formulas live here and the runner sizes its
+// allocations with them.
+
+use anyhow::{Result, bail};
+
+use crate::accel::SpecAccelPolicy;
+use crate::capacity::{VramBudget, blocks_for_context, requested_or_native_context};
+use crate::config::EngineConfig;
+use crate::generic_budget::{
+    CUDA_RUNTIME_OVERHEAD_BYTES, compute_generic_vram_budget, verify_step_tokens,
+};
+use crate::glm_scratch::{
+    GLM_INDEXER_SCORE_BYTES, GlmScratchDims, GlmStageLayers, IndexerOwned, glm_head_scratch_bytes,
+    glm_stage_scratch_bytes,
+};
+use crate::glm_weights::GlmWeightLayout;
+use crate::model_config::{LayerKind, ModelConfig};
+use crate::pp_stages::StageShare;
+
+/// Values per scale of the INT8 GLM cache (latent rows and pooled indexer keys): 64 INT8 values
+/// share one FP32 scale, so the 512-wide latent has 8 and the 128-wide pooled key 2.
+pub const GLM_KV_SCALE_GROUP: usize = 64;
+
+/// Rejects a config the GLM formulas cannot size (missing MLA / indexer or KDA geometry, a latent
+/// or pooled-key width that is no multiple of `GLM_KV_SCALE_GROUP`, a block size that is not a
+/// multiple of the pooled-key size).
+pub(crate) fn validate_glm_geometry(model_cfg: &ModelConfig, block_size: usize) -> Result<()> {
+    // `kda_slot_bytes` sizes the short-convolution history as `kernel - 1` tokens.
+    if model_cfg.linear_num_value_heads == 0
+        || model_cfg.linear_value_head_dim == 0
+        || model_cfg.linear_conv_kernel_dim == 0
+    {
+        bail!(
+            "GLM config lacks the KDA geometry (linear_attn_config: num_heads {}, head_dim {}, short_conv_kernel_size {})",
+            model_cfg.linear_num_value_heads,
+            model_cfg.linear_value_head_dim,
+            model_cfg.linear_conv_kernel_dim
+        );
+    }
+    if model_cfg.mla_kv_lora_rank == 0
+        || model_cfg.index_kpool == 0
+        || model_cfg.index_head_dim == 0
+    {
+        bail!(
+            "GLM config lacks the MLA / indexer geometry (kv_lora_rank {}, index_kpool {}, index_head_dim {})",
+            model_cfg.mla_kv_lora_rank,
+            model_cfg.index_kpool,
+            model_cfg.index_head_dim
+        );
+    }
+    check_kv_scale_width("latent (kv_lora_rank)", model_cfg.mla_kv_lora_rank)?;
+    check_kv_scale_width(
+        "pooled indexer key (index_head_dim)",
+        model_cfg.index_head_dim,
+    )?;
+    if !block_size.is_multiple_of(model_cfg.index_kpool) {
+        bail!(
+            "block size {block_size} must be a multiple of the indexer pool {}",
+            model_cfg.index_kpool
+        );
+    }
+    Ok(())
+}
+
+/// Rejects a cache row width the INT8 scale groups do not tile: `glm_kv_scale_bytes` would drop
+/// the partial group instead of sizing it.
+pub fn check_kv_scale_width(what: &str, width: usize) -> Result<()> {
+    if !width.is_multiple_of(GLM_KV_SCALE_GROUP) {
+        bail!(
+            "the {what} width {width} must be a multiple of {GLM_KV_SCALE_GROUP} (INT8 scale group)"
+        );
+    }
+    Ok(())
+}
+
+/// Bytes of the INT8 values of `rows` rows of `width` values (the cache stores one byte each).
+pub fn glm_kv_value_bytes(rows: usize, width: usize) -> usize {
+    rows * width
+}
+
+/// Bytes of the FP32 scales of `rows` rows of `width` values, one per `GLM_KV_SCALE_GROUP`; the
+/// width must pass `check_kv_scale_width`.
+pub fn glm_kv_scale_bytes(rows: usize, width: usize) -> usize {
+    rows * (width / GLM_KV_SCALE_GROUP) * 4
+}
+
+/// KV bytes of one block of `block_size` tokens in one MLA layer: the INT8 latent rows with their
+/// scales plus the pooled indexer keys (one row of `index_head_dim` per `index_kpool` tokens).
+/// 16 tokens: 8 704 B of latent and 544 B of pools, 9 248 B.
+pub fn mla_kv_bytes_per_block(model_cfg: &ModelConfig, block_size: usize) -> u64 {
+    let rows = |rows, width| glm_kv_value_bytes(rows, width) + glm_kv_scale_bytes(rows, width);
+    (rows(block_size, model_cfg.mla_kv_lora_rank)
+        + rows(block_size / model_cfg.index_kpool, model_cfg.index_head_dim)) as u64
+}
+
+/// Tokens per indexer ring, the one formula the planner and `Glm5Runner` size it with: the unfinished pool before a step (at most
+/// `index_kpool - 1` tokens) plus the step's own decode tokens (`1 + mtp_steps`), rounded up to a
+/// pool multiple.
+pub fn indexer_ring_tokens(model_cfg: &ModelConfig, mtp_steps: usize) -> usize {
+    (model_cfg.index_kpool + mtp_steps).next_multiple_of(model_cfg.index_kpool)
+}
+
+/// Bytes the indexer may spend on pool scores in one pass. The scores are `rows x max_pools` values
+/// of `GLM_INDEXER_SCORE_BYTES` (FP16); unbounded they grow with `max_tokens x max_context` (about
+/// 0.97 GiB at 4096 tokens and 511k context with 4-token pools), which the planner never saw. The
+/// planner takes this budget off every stage's KV memory, so each MiB here is context on the
+/// bottleneck stage. 64 MiB is the logits cap V1 ran its sparse indexers with on the same cards; at
+/// 511k context it scores 262 rows per pass, and short contexts still take a whole chunk in one pass.
+pub const INDEXER_SCORES_BUDGET_BYTES: u64 = 64 << 20;
+
+/// Rows the indexer scores per pass, the one formula the planner and `Glm5IndexerScratch` size the
+/// score buffer with: as many as fit `budget_bytes`, at least one, at most `max_tokens`.
+pub fn indexer_score_rows(max_tokens: usize, max_pools: usize, budget_bytes: u64) -> usize {
+    let row_bytes = (max_pools * GLM_INDEXER_SCORE_BYTES).max(1) as u64;
+    ((budget_bytes / row_bytes) as usize).clamp(1, max_tokens.max(1))
+}
+
+/// Sequences of the largest step, the one source of the parallelism the planner and the runner size
+/// the state slots, the scratch (step tokens, owned-block lists) and the LM-head rows with. The
+/// plan's graph buckets never exceed its concurrency, so they add nothing to it.
+pub fn glm_max_batch(max_concurrency: usize) -> usize {
+    max_concurrency.max(1)
+}
+
+/// Tokens of the largest step, the one formula the planner and the runner size the scratch with:
+/// the prefill chunk, or the verify step of every sequence (the anchor and `mtp_steps` drafts each;
+/// one token per sequence without speculation), whichever is larger.
+pub fn glm_step_tokens(prefill_chunk: usize, max_batch: usize, mtp_steps: usize) -> usize {
+    prefill_chunk.max(verify_step_tokens(max_batch, mtp_steps))
+}
+
+/// Sequence slots of the recurrent state and the indexer rings: one per sequence in flight plus the
+/// dummy slot graph replay points idle rows at (`HybridGdnPool` with `max_batch` usable slots). The
+/// runner keeps no rollback copies of the recurrent state.
+pub fn glm_state_slots(max_batch: usize) -> u64 {
+    max_batch as u64 + 1
+}
+
+/// Per-sequence-slot bytes of one MLA layer: the key ring and the gate ring of the indexer.
+pub fn mla_slot_bytes(model_cfg: &ModelConfig, mtp_steps: usize) -> u64 {
+    (2 * indexer_ring_tokens(model_cfg, mtp_steps) * model_cfg.index_head_dim * 2) as u64
+}
+
+/// Per-sequence-slot bytes of one KDA layer: short-convolution history (FP16) and the delta-rule
+/// matrices (FP32), `[heads, head_dim, head_dim]`.
+pub fn kda_slot_bytes(model_cfg: &ModelConfig) -> u64 {
+    let heads = model_cfg.linear_num_value_heads as u64;
+    let head_dim = model_cfg.linear_value_head_dim as u64;
+    let conv = 3 * heads * head_dim * (model_cfg.linear_conv_kernel_dim as u64 - 1) * 2;
+    conv + heads * head_dim * head_dim * 4
+}
+
+/// The owned-block lists of the indexer for `max_seqs` sequences of up to `max_context` tokens, the
+/// one formula the planner and the runner size them with.
+pub fn glm_indexer_owned(max_seqs: usize, max_context: usize, block_size: usize) -> IndexerOwned {
+    IndexerOwned {
+        seqs: max_seqs,
+        blocks_per_seq: blocks_for_context(max_context, block_size),
+    }
+}
+
+/// Budget of the GLM stage `share` on a card with `total` / `free` bytes. Activations and
+/// workspaces come from the generic estimate; weights (the pack's tensor sizes in `weights`),
+/// recurrent state and KV blocks are GLM's.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn glm_stage_budget(
+    config: &EngineConfig,
+    model_cfg: &ModelConfig,
+    weights: &GlmWeightLayout,
+    spec_budget: (SpecAccelPolicy, usize),
+    dcp_size: usize,
+    prefill_chunk: usize,
+    share: StageShare,
+    total_vram_bytes: u64,
+    free_vram_bytes: u64,
+) -> VramBudget {
+    let mtp_steps = spec_budget.1;
+    let max_batch = glm_max_batch(config.max_concurrency);
+    // Only the usable bytes of the generic estimate are kept; it plans no prefix-state slots for
+    // this family, so the ratio has no effect here.
+    let (generic, _) = compute_generic_vram_budget(
+        config,
+        model_cfg,
+        spec_budget,
+        dcp_size,
+        prefill_chunk,
+        share,
+        total_vram_bytes,
+        free_vram_bytes,
+        None,
+        crate::DEFAULT_PREFIX_STATE_VRAM_RATIO,
+    );
+    let kinds = &model_cfg.layer_types[share.first_layer..share.first_layer + share.num_layers];
+    let layers = GlmStageLayers::of_layers(
+        model_cfg,
+        share.first_layer,
+        weights.stage_dense_mlp(share),
+        share.is_first,
+    );
+    let weights = weights.stage_vram_bytes(share, config.host_memory.embed_on_host);
+
+    let mla_layers = kinds
+        .iter()
+        .filter(|&&k| k == LayerKind::MlaAttention)
+        .count() as u64;
+    let kda_layers = kinds.len() as u64 - mla_layers;
+    let slot_bytes =
+        mla_layers * mla_slot_bytes(model_cfg, mtp_steps) + kda_layers * kda_slot_bytes(model_cfg);
+    let state_bytes = glm_state_slots(max_batch) * slot_bytes;
+
+    // The workspace is what the runner allocates for the stage (`glm_stage_scratch_bytes`), the LM
+    // head on the last stage, and the CUDA runtime overhead every family reserves. The indexer's
+    // score buffer is capped by its budget (its real size is smaller only for short contexts, which
+    // are unknown here). It sits in `activation_workspace_bytes`, where every post-load recount
+    // finds it.
+    let scratch = glm_stage_scratch_bytes(
+        &GlmScratchDims::from_model_config(model_cfg),
+        &layers,
+        glm_step_tokens(prefill_chunk, max_batch, mtp_steps),
+        INDEXER_SCORES_BUDGET_BYTES as usize,
+        // An auto context (`max_context == 0`) resolves to at most the model's own, which bounds the
+        // block lists the runner sizes for the resolved one.
+        glm_indexer_owned(
+            max_batch,
+            requested_or_native_context(config.max_context, model_cfg),
+            config.block_size,
+        ),
+    );
+    // A verify step keeps a logit row for every token of every sequence.
+    let head_rows = verify_step_tokens(max_batch, mtp_steps);
+    let head_bytes = if share.is_last {
+        glm_head_scratch_bytes(head_rows, model_cfg.hidden_size, model_cfg.vocab_size).total()
+    } else {
+        0
+    };
+    let workspace_bytes = (scratch.total() + head_bytes) as u64 + CUDA_RUNTIME_OVERHEAD_BYTES;
+    let kv_available = generic
+        .usable_vram_bytes
+        .saturating_sub(weights)
+        .saturating_sub(workspace_bytes)
+        .saturating_sub(state_bytes);
+    let kv_block_bytes = mla_layers * mla_kv_bytes_per_block(model_cfg, config.block_size);
+    // A stage without MLA layers holds no KV and never limits the shared block count.
+    let num_kv_blocks = kv_available
+        .checked_div(kv_block_bytes)
+        .map_or(usize::MAX, |blocks| blocks as usize);
+    VramBudget {
+        estimated_weights_bytes: weights,
+        activation_workspace_bytes: workspace_bytes,
+        gdn_state_bytes: state_bytes,
+        kv_cache_bytes: kv_available.min((num_kv_blocks as u64).saturating_mul(kv_block_bytes)),
+        kv_block_bytes,
+        num_kv_blocks,
+        kv_capacity_tokens: num_kv_blocks
+            .saturating_sub(1)
+            .saturating_mul(config.block_size),
+        ..generic
+    }
+}
