@@ -1308,6 +1308,16 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatPooledKeyDesc, k_fp16), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, gate_fp16), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, ape_fp16), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, positions), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, token_to_seq), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, state_slots), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, ring_k_fp16), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, ring_gate_fp16), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, pooled_fp16), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, num_tokens), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, pool_size), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, ring_size),
     ONECAT_ABI_SIZE(OnecatPooledKeyExpandDesc),
     ONECAT_ABI_FIELD(OnecatPooledKeyExpandDesc, pool_topk), ONECAT_ABI_FIELD(OnecatPooledKeyExpandDesc, positions), ONECAT_ABI_FIELD(OnecatPooledKeyExpandDesc, out_topk), ONECAT_ABI_FIELD(OnecatPooledKeyExpandDesc, num_rows), ONECAT_ABI_FIELD(OnecatPooledKeyExpandDesc, topk_pools), ONECAT_ABI_FIELD(OnecatPooledKeyExpandDesc, pool_size),
+    ONECAT_ABI_SIZE(OnecatMlaLatentInt8Desc),
+    ONECAT_ABI_FIELD(OnecatMlaLatentInt8Desc, q_fp16), ONECAT_ABI_FIELD(OnecatMlaLatentInt8Desc, comp_cache_i8),
+    ONECAT_ABI_FIELD(OnecatMlaLatentInt8Desc, comp_scales_fp32), ONECAT_ABI_FIELD(OnecatMlaLatentInt8Desc, block_table),
+    ONECAT_ABI_FIELD(OnecatMlaLatentInt8Desc, token_to_seq), ONECAT_ABI_FIELD(OnecatMlaLatentInt8Desc, positions),
+    ONECAT_ABI_FIELD(OnecatMlaLatentInt8Desc, topk_indices), ONECAT_ABI_FIELD(OnecatMlaLatentInt8Desc, out_fp16),
+    ONECAT_ABI_FIELD(OnecatMlaLatentInt8Desc, workspace), ONECAT_ABI_FIELD(OnecatMlaLatentInt8Desc, workspace_bytes),
+    ONECAT_ABI_FIELD(OnecatMlaLatentInt8Desc, num_tokens), ONECAT_ABI_FIELD(OnecatMlaLatentInt8Desc, num_q_heads),
+    ONECAT_ABI_FIELD(OnecatMlaLatentInt8Desc, head_dim), ONECAT_ABI_FIELD(OnecatMlaLatentInt8Desc, max_blocks_per_seq),
+    ONECAT_ABI_FIELD(OnecatMlaLatentInt8Desc, block_size), ONECAT_ABI_FIELD(OnecatMlaLatentInt8Desc, topk),
+    ONECAT_ABI_FIELD(OnecatMlaLatentInt8Desc, softmax_scale),
 };
 
 }  // namespace

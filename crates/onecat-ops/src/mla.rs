@@ -7,8 +7,8 @@ use onecat_sys::ffi::{
     OnecatC2PoolNormDesc, OnecatDcpMqaKvWriteDesc, OnecatDsaIndexerPrepDesc, OnecatHadamard128Desc,
     OnecatKvBlockTransferDesc, OnecatLayerNormDesc, OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc,
     OnecatMlaDcpInt8AttnDesc, OnecatMlaIndexInt8Desc, OnecatMlaIndexPartialDesc,
-    OnecatMlaIndexerDesc, OnecatMlaPrepDesc, OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc,
-    OnecatMlaTopkCausalDesc, OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc,
+    OnecatMlaIndexerDesc, OnecatMlaLatentInt8Desc, OnecatMlaPrepDesc, OnecatMlaRingCommitDesc,
+    OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc, OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc,
     OnecatPagedLatentInt8WriteDesc, OnecatPagedLatentWriteDesc, OnecatPooledKeyDesc,
     OnecatPooledKeyExpandDesc, OnecatRopeTailDesc, OnecatStream,
 };
@@ -469,5 +469,15 @@ pub fn pooled_key_expand_topk(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_pooled_key_expand_topk(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_mla_latent_int8(
+    sess: &Session,
+    desc: &OnecatMlaLatentInt8Desc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_latent_int8(sess.raw(), desc, stream) })?;
     Ok(())
 }
