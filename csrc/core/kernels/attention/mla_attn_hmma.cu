@@ -758,7 +758,7 @@ __global__ __launch_bounds__(128, 4) void v41_attn_prep_fp16_kernel(
 }
 
 
-// Shared by the DSv4 fallback and the latent entry.
+// Scalar launch of the DSv4 attention, taken when the HMMA path does not apply.
 static OnecatStatus v41_mla_attn_8head_launch(const OnecatMlaAttnDesc* desc,
                                               int32_t ratio,
                                               int32_t window_size,
