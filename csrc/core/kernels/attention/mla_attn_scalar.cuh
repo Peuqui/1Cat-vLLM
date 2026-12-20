@@ -129,7 +129,7 @@ __global__ __launch_bounds__(256, 2) void v41_mla_attn_kernel(
             }
           }
         } else {
-          row = onecat::mla_detail::mla_comp_row<int64_t>(
+          row = onecat::mla_detail::mla_comp_row(
               seq_bt, __ldg(tok_topk + (k_idx - win_count)), comp_limit, comp_bs,
               max_blocks_per_seq);
           if (row >= 0) {

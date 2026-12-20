@@ -54,17 +54,16 @@ namespace onecat::mla_detail {
 // Cache row (physical block * comp_bs + offset in the block) of the compressed (latent) entry
 // `entry` of a top-k list, or -1 when the token must skip it: `entry` outside [0, comp_limit)
 // (-1 and future positions), a logical block past the table width or an unmapped block. The one
-// rule of the scalar and the tensor-core latent kernels; `Row` is the row index width each of them
-// needs (the scalar kernel multiplies the row by the 512-wide latent, the tensor-core one packs it).
-template <typename Row>
-static __device__ __forceinline__ Row mla_comp_row(const int32_t* seq_bt, int32_t entry,
-                                                   int32_t comp_limit, int32_t comp_bs,
-                                                   int32_t max_blocks_per_seq) {
+// rule of the scalar latent kernel; the row is 64-bit because the kernel multiplies it by the
+// 512-wide latent.
+static __device__ __forceinline__ int64_t mla_comp_row(const int32_t* seq_bt, int32_t entry,
+                                                       int32_t comp_limit, int32_t comp_bs,
+                                                       int32_t max_blocks_per_seq) {
   if (entry < 0 || entry >= comp_limit) return -1;
   const int32_t lb = entry / comp_bs;
   if (lb >= max_blocks_per_seq) return -1;
   const int32_t pb = __ldg(seq_bt + lb);
-  return (pb >= 0) ? static_cast<Row>(pb) * comp_bs + (entry - lb * comp_bs) : static_cast<Row>(-1);
+  return (pb >= 0) ? static_cast<int64_t>(pb) * comp_bs + (entry - lb * comp_bs) : -1;
 }
 
 // Per-64-group INT8 latent/pool rows (`onecat_attn_paged_latent_write_int8`)
@@ -73,7 +72,7 @@ static __device__ __forceinline__ Row mla_comp_row(const int32_t* seq_bt, int32_
 // it: mla_dcp_int8_common.cuh has its own dequant_i8x8_to_h2x4, a PRMT variant
 // like `dequant_i8x8_fast` below, but with the fast range up to |scale| 32768.)
 // `dequant_i8x8_fast` below is the one of the INT8 indexer and the latent
-// attention (scalar and tensor-core kernels): it rounds the scale to FP16
+// attention (the scalar kernel): it rounds the scale to FP16
 // first, so a row can differ from this variant in the last FP16 bit, and it
 // falls back to this variant for scales outside [1e-4, 511.75].
 static __device__ __forceinline__ uint4 dequant_i8x8_exact(uint2 raw8,
