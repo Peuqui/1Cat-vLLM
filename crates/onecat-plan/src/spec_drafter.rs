@@ -131,8 +131,7 @@ impl DrafterPlan {
 
     /// The engine's runtime allocations of a drafter on one card (no tensor parallelism): the
     /// concatenated taps and the projected context (the taps themselves are the stage's own,
-    /// `DFlash2HostConfig::external_aux_taps`), the context K/V of a step, the draft activations, the INT8 copies of the
-    /// projections, the candidate selector's buffers, the workspace (`DRAFT_WORKSPACE_BYTES`) and a
+    /// `DFlash2HostConfig::external_aux_taps`), the context K/V of a step, the draft activations, the candidate selector's buffers, the workspace (`DRAFT_WORKSPACE_BYTES`) and a
     /// 64 MiB margin. `DFlash2Meta::estimate_scratch_vram_bytes` in `onecat-models` is the same
     /// formula without the selector; a test there compares the two.
     pub fn engine_scratch_bytes(&self, max_batch: usize, max_step_tokens: usize) -> u64 {
@@ -145,11 +144,7 @@ impl DrafterPlan {
         let tap_bytes = (taps + 1) * max_step_tokens * h * 2;
         let kv_tmp = max_step_tokens * kv_dim * 4 + draft_rows * self.num_layers * 2 * kv_dim * 2;
         let activations = draft_rows * (h * 12 + q_dim * 4 + self.intermediate_size * 6);
-        let per_layer =
-            (q_dim + 2 * kv_dim) * h + 2 * kv_dim * h + h * q_dim + 3 * self.intermediate_size * h;
-        let int8_copies =
-            h * (taps * h) + self.num_layers * per_layer + self.num_layers * 2 * kv_dim * h;
-        (tap_bytes + kv_tmp + activations + int8_copies + (64 << 20) + DRAFT_WORKSPACE_BYTES) as u64
+        (tap_bytes + kv_tmp + activations + (64 << 20) + DRAFT_WORKSPACE_BYTES) as u64
             + self.selector_bytes(max_batch)
     }
 

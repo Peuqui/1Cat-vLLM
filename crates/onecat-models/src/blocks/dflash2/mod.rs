@@ -21,6 +21,9 @@ mod glm_compare;
 mod glm_reference;
 #[cfg(test)]
 mod glm_tests;
+#[cfg(test)]
+mod m8_gpu_tests;
+mod m8_weights;
 pub mod round;
 pub mod weights;
 
@@ -31,6 +34,9 @@ use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatKvCodec, Pi
 use onecat_plan::KvCodecKind;
 
 use crate::LinearWeight;
+
+pub use self::m8_weights::M8Weight;
+pub(crate) use self::m8_weights::{check_pack_rows, read_m8_meta, resolve_m8, split_rows};
 
 pub use weights::{detect_dflash2_meta, has_dflash2_weights, parse_dflash2_meta_slice};
 
@@ -147,7 +153,8 @@ impl DFlash2Meta {
         )
     }
 
-    /// Conservative VRAM estimate for DFlash2 runtime scratch, aux tap buffers, and QPN8 weights.
+    /// Conservative VRAM estimate for DFlash2 runtime scratch and aux tap buffers. The INT8 (QPN8) copies
+    /// of the projections are tensors of the pack, so the pack's arena counts them.
     /// `external_aux_taps`: the target keeps the taps (`DFlash2HostConfig::external_aux_taps`).
     pub fn estimate_scratch_vram_bytes(
         &self,
@@ -173,17 +180,8 @@ impl DFlash2Meta {
             + max_df_toks * self.num_layers * 2 * kv_dim_local * 2;
         let draft_act_bytes = max_df_toks * (h * 12 + q_dim_local * 4 + inter_local * 6);
 
-        // QPN8 packed copies of DFlash2 linear projections (~1 byte/param)
-        let fc_qpn8 = h * (n_taps * h);
-        let per_layer_qpn8 = (q_dim_local + 2 * kv_dim_local) * h
-            + 2 * kv_dim_local * h
-            + h * q_dim_local
-            + 3 * inter_local * h;
-        let all_ctx_kv_qpn8 = self.num_layers * 2 * kv_dim_local * h;
-        let qpn8_bytes = fc_qpn8 + self.num_layers * per_layer_qpn8 + all_ctx_kv_qpn8;
-
         // Add 64 MiB alignment / metadata / graph pool safety margin.
-        tap_bytes + kv_tmp_bytes + draft_act_bytes + qpn8_bytes + 64 * 1024 * 1024
+        tap_bytes + kv_tmp_bytes + draft_act_bytes + 64 * 1024 * 1024
     }
 }
 
@@ -236,41 +234,34 @@ pub struct DFlash2HostConfig {
     pub mlp_down_row_scale_floor: f32,
 }
 
-/// SM70 Per-Row K=128 Signed-INT8 QPN8 decode weight (2x lower HBM2 traffic than FP16 for `1 <= M <= 128`).
-pub struct PackedM8Weight {
-    pub codes: DeviceBuffer,
-    pub scales_f16: DeviceBuffer,
-    pub n: i32,
-    pub k: i32,
-}
-
 /// Device weights for one DFlash2 draft transformer layer.
 pub struct DFlash2LayerWeights {
     pub input_layernorm: DevicePtr,
     pub post_attention_layernorm: DevicePtr,
-    pub q_proj: LinearWeight,
+    /// The FP16 projections below are `None` where the pack leaves them out (`dflash2_int8::needs_fp16`).
+    pub q_proj: Option<LinearWeight>,
     pub k_proj: LinearWeight,
     pub v_proj: LinearWeight,
-    pub o_proj: LinearWeight,
+    pub o_proj: Option<LinearWeight>,
     pub q_norm_w: DevicePtr,
     pub k_norm_w: DevicePtr,
     /// `[2, taps, hidden]` FP16 grouped convolution base kernel.
     pub attn_conv_base: DevicePtr,
     /// `[2 * taps * num_groups, hidden]` FP16 dynamic kernel projection.
-    pub attn_conv_proj: LinearWeight,
+    pub attn_conv_proj: Option<LinearWeight>,
     pub mlp_conv_base: DevicePtr,
-    pub mlp_conv_proj: LinearWeight,
-    pub gate_up_proj: LinearWeight,
-    pub down_proj: LinearWeight,
-    pub m8_qkv: Option<PackedM8Weight>,
+    pub mlp_conv_proj: Option<LinearWeight>,
+    pub gate_up_proj: Option<LinearWeight>,
+    pub down_proj: Option<LinearWeight>,
+    pub m8_qkv: Option<M8Weight>,
     pub m8_qkv_ns: [i32; 3],
-    pub m8_kv_ctx: Option<PackedM8Weight>,
+    pub m8_kv_ctx: Option<M8Weight>,
     pub m8_kv_ctx_ns: [i32; 2],
-    pub m8_o: Option<PackedM8Weight>,
-    pub m8_attn_conv: Option<PackedM8Weight>,
-    pub m8_mlp_conv: Option<PackedM8Weight>,
-    pub m8_gate_up: Option<PackedM8Weight>,
-    pub m8_down: Option<PackedM8Weight>,
+    pub m8_o: Option<M8Weight>,
+    pub m8_attn_conv: Option<M8Weight>,
+    pub m8_mlp_conv: Option<M8Weight>,
+    pub m8_gate_up: Option<M8Weight>,
+    pub m8_down: Option<M8Weight>,
 }
 
 /// Per-round resolved dimensions returned by `prepare_draft_round` / `draft_and_prepare_verify`.
@@ -315,7 +306,7 @@ pub struct DFlash2Shared {
     pub(super) tap_slot_for_next_layer: Vec<i8>,
 
     pub fc: LinearWeight,
-    pub m8_fc: Option<PackedM8Weight>,
+    pub m8_fc: Option<M8Weight>,
     pub hidden_norm: DevicePtr,
     pub final_norm: DevicePtr,
     pub layers: Vec<DFlash2LayerWeights>,
@@ -325,7 +316,9 @@ pub struct DFlash2Shared {
     pub v_caches: Vec<DeviceBuffer>,
     pub df_kv_bytes: usize,
     pub df_scale_off: usize,
-    pub m8_all_ctx_kv: Option<PackedM8Weight>,
+    pub m8_all_ctx_kv: Option<M8Weight>,
+    /// The `o_proj` output is carried in FP16 as `actual / 256` (`dflash2.m8.meta`).
+    pub o_scaled: bool,
 }
 
 /// Private per-lane scratch for tapping target hidden states and writing shared DFlash2 context KV.

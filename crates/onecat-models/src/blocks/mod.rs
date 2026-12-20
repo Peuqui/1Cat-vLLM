@@ -39,7 +39,7 @@ pub use dense_ops::{DenseGqaBuffers, DenseGqaDims, forward_dense_gqa_attn, forwa
 pub use dflash2::{
     DFLASH2_LEGACY_META_LEN, DFLASH2_MAX_TARGETS, DFLASH2_META_LEN, DFlash2CtxScratch,
     DFlash2CtxScratchRef, DFlash2DraftHeadMode, DFlash2HostConfig, DFlash2Meta, DFlash2RoundLayout,
-    DFlash2Shared, PackedM8Weight, SharedDFlash2Engine, detect_dflash2_meta, df_kv_buffer_layout,
+    DFlash2Shared, M8Weight, SharedDFlash2Engine, detect_dflash2_meta, df_kv_buffer_layout,
     df_kv_bytes_per_block, has_dflash2_weights, parse_dflash2_meta_slice,
 };
 pub use draft_ticket::DraftTicket;

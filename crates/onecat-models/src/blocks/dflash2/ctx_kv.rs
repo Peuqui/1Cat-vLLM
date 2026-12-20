@@ -16,6 +16,8 @@ use onecat_ops::{
 
 use crate::LinearWeight;
 
+use onecat_weights::dflash2_int8::uses_m8;
+
 use super::weights::{linear_forward_fast, linear_forward_m8_or_fast};
 use super::{DFlash2CtxScratchRef, DFlash2Shared, SharedDFlash2Engine};
 
@@ -151,7 +153,7 @@ impl DFlash2Shared {
                 None
             };
             linear_forward_m8_or_fast(
-                &self.fc,
+                Some(&self.fc),
                 m8_fc,
                 sess,
                 DevicePtr::from_buf(scratch.d_aux_cat),
@@ -179,7 +181,7 @@ impl DFlash2Shared {
 
             // 3. Fast 2-launch fused all-layer context KV path for FP16 batches (`cur_toks <= 128`).
             if self.kv_codec == OnecatKvCodec::ONECAT_KV_FP16
-                && cur_toks_i32 <= 128
+                && uses_m8(cur_toks_i32 as usize)
                 && dflash2_allow_qpn8_ctx_gemm(scratch.allow_global_bss, cur_toks_i32)
                 && cur_toks <= self.max_df_toks
                 && self.head_dim == 128
@@ -270,7 +272,7 @@ impl DFlash2Shared {
             //    for arbitrary `cur_toks` (including long prefill chunks!).
             for (d, l) in self.layers.iter().enumerate() {
                 let mut kv_fused = false;
-                if cur_toks_i32 <= 128
+                if uses_m8(cur_toks_i32 as usize)
                     && dflash2_allow_qpn8_ctx_gemm(scratch.allow_global_bss, cur_toks_i32)
                     && let Some(ref pw) = l.m8_kv_ctx
                 {

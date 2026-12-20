@@ -105,7 +105,8 @@ fn the_last_stage_pays_for_the_drafters_pack_ring_scratch_and_taps() {
     let (with, _) = stage_budget(last_stage(), true);
     let hidden = cfg.hidden_size as u64;
 
-    // The pack counts as weights.
+    // The pack counts as weights, the INT8 copies of the projections among them (they are tensors
+    // of the pack, not runtime allocations of the engine).
     assert_eq!(
         with.estimated_weights_bytes - without.estimated_weights_bytes,
         PACK_BYTES
@@ -123,14 +124,13 @@ fn the_last_stage_pays_for_the_drafters_pack_ring_scratch_and_taps() {
     let ring = blocks * block_bytes;
     // Engine scratch: 6 tap-sized buffers (the five taps concatenated per row and the projected
     // context; the taps themselves are the stage's, counted above), the context K/V of a step, the draft activations of 8
-    // rows, the INT8 copies of every projection, the candidate selector's buffers (7 draft rows:
+    // rows, the candidate selector's buffers (7 draft rows:
     // two Top-16 lists of FP32, the FP16 projection to rank 256 and the 16 x 16 FP32 edge scores),
     // a 128 MiB workspace and a 64 MiB margin.
     let (h, kv, q, ffn) = (4096u64, 1024u64, 4096u64, 12288u64);
     let engine = 6 * STEP_TOKENS * h * 2
         + (STEP_TOKENS * kv * 4 + 8 * 5 * 2 * kv * 2)
         + 8 * (h * 12 + q * 4 + ffn * 6)
-        + (h * 5 * h + 5 * ((q + 2 * kv) * h + 2 * kv * h + h * q + 3 * ffn * h) + 5 * 2 * kv * h)
         + SELECTOR_BYTES
         + 128 * MIB
         + 64 * MIB;

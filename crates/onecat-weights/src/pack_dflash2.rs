@@ -14,13 +14,20 @@ pub use self::pack_dmtp::{
 use crate::fp8_block128::{Fp8Block128Weight, ensure_fp16_finite};
 use crate::gguf::{GgufMetadata, GgufSource, GgufValue};
 use crate::onecw_writer::OnecwWriter;
-use crate::pack_qwen4_aux::split_cols_tp;
 use crate::source::WeightSource;
 use crate::st_reader::{RawSafetensorsStore, RawStDtype};
 use crate::stream_writer::{StreamingOnecwWriter, bytes_to_fp16_raw};
 
+#[path = "pack_dflash2_m8.rs"]
+mod pack_dflash2_m8;
+#[path = "pack_dflash2_shard.rs"]
+mod pack_dflash2_shard;
 #[path = "pack_dmtp.rs"]
 mod pack_dmtp;
+
+use self::pack_dflash2_m8::{emit_m8_meta, emit_m8_replicated, keeps_fp16};
+use self::pack_dflash2_shard::{Shard2d, emit_2d, emit_fused_gu_2d};
+use crate::dflash2_int8::DraftTensor;
 
 /// Canonical `dflash2.meta` / `dflash2.config_meta` `i32` length (22 elements = 88 bytes).
 pub const DFLASH2_META_LEN: usize = 22;
@@ -324,27 +331,32 @@ pub fn inspect_dflash2_spec(dflash2_path: &Path) -> Result<DFlash2Spec> {
     Ok(DFlash2Reader::open(dflash2_path)?.spec)
 }
 
-/// Emits replicated DFlash2 tensors (`dflash2.meta`, `dflash2.config_meta`, `fc`, norms, convs).
+/// Emits replicated DFlash2 tensors (`dflash2.meta`, `dflash2.config_meta`, `dflash2.m8.meta`, `fc`,
+/// norms, convs, and the INT8 copies). `max_draft_rows` is the most draft rows the pack serves
+/// (`dflash2_int8::UNBOUNDED_DRAFT_ROWS` keeps every FP16 tensor).
 pub fn pack_dflash2_replicated_phase<W: OnecwTensorSink>(
     p: &Path,
     ws: &mut [W],
     tp: usize,
+    max_draft_rows: usize,
 ) -> Result<DFlash2Spec> {
     validate_writers(ws, tp)?;
     let r = DFlash2Reader::open(p)?;
-    r.emit_replicated(ws)?;
+    r.emit_replicated(ws, max_draft_rows)?;
     Ok(r.spec)
 }
 
-/// Emits TP-sharded DFlash2 tensors (`q/k/v/o_proj`, fused `gate_up_proj`, `down_proj`, codebooks).
+/// Emits TP-sharded DFlash2 tensors (`q/k/v/o_proj`, fused `gate_up_proj`, `down_proj`, codebooks) and their
+/// INT8 copies; `max_draft_rows` as in [`pack_dflash2_replicated_phase`].
 pub fn pack_dflash2_sharded_phase<W: OnecwTensorSink>(
     p: &Path,
     ws: &mut [W],
     tp: usize,
+    max_draft_rows: usize,
 ) -> Result<DFlash2Spec> {
     validate_writers(ws, tp)?;
     let r = DFlash2Reader::open(p)?;
-    r.emit_sharded(ws, tp)?;
+    r.emit_sharded(ws, tp, max_draft_rows)?;
     Ok(r.spec)
 }
 
@@ -353,11 +365,12 @@ pub fn pack_dflash2_sidecar<W: OnecwTensorSink>(
     p: &Path,
     ws: &mut [W],
     tp: usize,
+    max_draft_rows: usize,
 ) -> Result<DFlash2Spec> {
     validate_writers(ws, tp)?;
     let r = DFlash2Reader::open(p)?;
-    r.emit_replicated(ws)?;
-    r.emit_sharded(ws, tp)?;
+    r.emit_replicated(ws, max_draft_rows)?;
+    r.emit_sharded(ws, tp, max_draft_rows)?;
     Ok(r.spec)
 }
 
@@ -421,14 +434,30 @@ impl DFlash2Reader {
         }
     }
 
-    fn emit_replicated<W: OnecwTensorSink>(&self, ws: &mut [W]) -> Result<()> {
+    fn emit_replicated<W: OnecwTensorSink>(&self, ws: &mut [W], max_rows: usize) -> Result<()> {
         let meta = self.spec.encode_meta_i32();
         let mb: Vec<u8> = meta.iter().flat_map(|v| v.to_le_bytes()).collect();
         let sh = vec![meta.len() as i64];
         emit_rep_raw(ws, "dflash2.meta", &mb, "int32", sh.clone())?;
         emit_rep_raw(ws, "dflash2.config_meta", &mb, "int32", sh)?;
-        let mut rep = |st: &str, gg: &str, dst: &str| -> Result<()> {
+        emit_m8_meta(ws, max_rows)?;
+        // A projection (`Some((tensor, INT8 prefix))`) is written as its INT8 copy and, where
+        // `keeps_fp16` says so, as FP16.
+        let mut rep = |st: &str,
+                       gg: &str,
+                       dst: &str,
+                       projection: Option<(DraftTensor, &str)>|
+         -> Result<()> {
             let (fp16, shape) = self.read_fp16(st, gg)?;
+            if let Some((tensor, int8_prefix)) = projection {
+                let &[n, k] = shape.as_slice() else {
+                    bail!("'{dst}' is not a 2D tensor: {shape:?}");
+                };
+                let has_int8 = emit_m8_replicated(ws, int8_prefix, &fp16, n, k)?;
+                if !keeps_fp16(tensor, max_rows, has_int8) {
+                    return Ok(());
+                }
+            }
             emit_rep_raw(
                 ws,
                 dst,
@@ -437,34 +466,65 @@ impl DFlash2Reader {
                 shape.iter().map(|&d| d as i64).collect(),
             )
         };
-        for (st, gg, dst) in [
-            ("fc.weight", "fc.weight", "dflash2.fc.weight"),
+        for (st, gg, dst, projection) in [
+            (
+                "fc.weight",
+                "fc.weight",
+                "dflash2.fc.weight",
+                Some((DraftTensor::Fc, "dflash2.m8.fc")),
+            ),
             (
                 "hidden_norm.weight",
                 "enc.output_norm.weight",
                 "dflash2.hidden_norm.weight",
+                None,
             ),
-            ("norm.weight", "output_norm.weight", "dflash2.norm.weight"),
+            (
+                "norm.weight",
+                "output_norm.weight",
+                "dflash2.norm.weight",
+                None,
+            ),
         ] {
-            rep(st, gg, dst)?;
+            rep(st, gg, dst, projection)?;
         }
-        const L_REP: [(&str, &str); 8] = [
-            ("input_layernorm.weight", "attn_norm.weight"),
-            ("post_attention_layernorm.weight", "ffn_norm.weight"),
-            ("self_attn.q_norm.weight", "attn_q_norm.weight"),
-            ("self_attn.k_norm.weight", "attn_k_norm.weight"),
-            ("attention_conv.base_kernel", "attn_conv_base"),
+        /// Checkpoint name, GGUF name and the INT8 copy (tensor kind, name suffix) of a replicated layer tensor.
+        type LayerTensor = (
+            &'static str,
+            &'static str,
+            Option<(DraftTensor, &'static str)>,
+        );
+        const L_REP: [LayerTensor; 8] = [
+            ("input_layernorm.weight", "attn_norm.weight", None),
+            ("post_attention_layernorm.weight", "ffn_norm.weight", None),
+            ("self_attn.q_norm.weight", "attn_q_norm.weight", None),
+            ("self_attn.k_norm.weight", "attn_k_norm.weight", None),
+            ("attention_conv.base_kernel", "attn_conv_base", None),
             (
                 "attention_conv.kernel_projection.weight",
                 "attn_conv_proj.weight",
+                Some((DraftTensor::AttnConv, "m8.attn_conv")),
             ),
-            ("mlp_conv.base_kernel", "ffn_conv_base"),
-            ("mlp_conv.kernel_projection.weight", "ffn_conv_proj.weight"),
+            ("mlp_conv.base_kernel", "ffn_conv_base", None),
+            (
+                "mlp_conv.kernel_projection.weight",
+                "ffn_conv_proj.weight",
+                Some((DraftTensor::MlpConv, "m8.mlp_conv")),
+            ),
         ];
         for d in 0..self.spec.num_layers {
-            for (st_s, gg_s) in L_REP {
+            for (st_s, gg_s, projection) in L_REP {
                 let rel = format!("layers.{d}.{st_s}");
-                rep(&rel, &format!("blk.{d}.{gg_s}"), &format!("dflash2.{rel}"))?;
+                let int8_prefix =
+                    projection.map(|(t, suffix)| (t, format!("dflash2.layers.{d}.{suffix}")));
+                rep(
+                    &rel,
+                    &format!("blk.{d}.{gg_s}"),
+                    &format!("dflash2.{rel}"),
+                    int8_prefix
+                        .as_ref()
+                        .map(|(t, prefix)| (*t, prefix.as_str())),
+                )?;
             }
         }
         let (sc, gc) = (
@@ -472,132 +532,10 @@ impl DFlash2Reader {
             "selector_hidden.weight",
         );
         if self.has_pair(sc, gc) {
-            rep(sc, gc, &format!("dflash2.{sc}"))?;
+            rep(sc, gc, &format!("dflash2.{sc}"), None)?;
         }
         Ok(())
     }
-
-    fn emit_sharded<W: OnecwTensorSink>(&self, ws: &mut [W], tp: usize) -> Result<()> {
-        let kv = Shard2d::Kv(self.spec.num_key_value_heads, self.spec.head_dim);
-        let l_sh = [
-            ("self_attn.q_proj.weight", "attn_q.weight", Shard2d::Axis0),
-            ("self_attn.k_proj.weight", "attn_k.weight", kv),
-            ("self_attn.v_proj.weight", "attn_v.weight", kv),
-            (
-                "self_attn.o_proj.weight",
-                "attn_output.weight",
-                Shard2d::Axis1,
-            ),
-            ("mlp.down_proj.weight", "ffn_down.weight", Shard2d::Axis1),
-        ];
-        for d in 0..self.spec.num_layers {
-            for (st_s, gg_s, mode) in l_sh {
-                let rel = format!("layers.{d}.{st_s}");
-                let (raw, sh) = self.read_fp16(&rel, &format!("blk.{d}.{gg_s}"))?;
-                emit_2d(ws, &format!("dflash2.{rel}"), &raw, &sh, mode, tp)?;
-            }
-            let (g, gs) = self.read_fp16(
-                &format!("layers.{d}.mlp.gate_proj.weight"),
-                &format!("blk.{d}.ffn_gate.weight"),
-            )?;
-            let (u, us) = self.read_fp16(
-                &format!("layers.{d}.mlp.up_proj.weight"),
-                &format!("blk.{d}.ffn_up.weight"),
-            )?;
-            let dst = format!("dflash2.layers.{d}.mlp.gate_up_proj.weight");
-            emit_fused_gu_2d(ws, &dst, &g, &gs, &u, &us, tp)?;
-        }
-        for (st, gg) in [
-            (
-                "candidate_selector.predecessor_codebook",
-                "selector_predecessor.weight",
-            ),
-            (
-                "candidate_selector.successor_codebook",
-                "selector_successor.weight",
-            ),
-        ] {
-            if self.has_pair(st, gg) {
-                let (raw, sh) = self.read_fp16(st, gg)?;
-                emit_2d(ws, &format!("dflash2.{st}"), &raw, &sh, Shard2d::Axis0, tp)?;
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Shard2d {
-    Axis0,
-    Axis1,
-    Kv(usize, usize),
-}
-
-fn emit_2d<W: OnecwTensorSink>(
-    ws: &mut [W],
-    dst: &str,
-    fp16: &[u8],
-    sh: &[usize],
-    mode: Shard2d,
-    tp: usize,
-) -> Result<()> {
-    if sh.len() != 2 {
-        bail!("expected 2D tensor for '{dst}', got shape {sh:?}");
-    }
-    let (rows, cols, rb) = (sh[0], sh[1], sh[1] * 2);
-    let split_rows = |ws: &mut [W]| -> Result<()> {
-        if !rows.is_multiple_of(tp) {
-            bail!("'{dst}' rows {rows} not divisible by tp_size {tp}");
-        }
-        let (lr, sb) = (rows / tp, (rows / tp) * rb);
-        for (r, w) in ws.iter_mut().enumerate() {
-            emit_rank(w, dst, &fp16[r * sb..(r + 1) * sb], lr, cols)?;
-        }
-        Ok(())
-    };
-    match mode {
-        Shard2d::Axis0 => split_rows(ws),
-        Shard2d::Axis1 => {
-            let shards = split_cols_tp(fp16, rows, cols, 2, tp)?;
-            for (r, w) in ws.iter_mut().enumerate() {
-                emit_rank(w, dst, &shards[r], rows, cols / tp)?;
-            }
-            Ok(())
-        }
-        Shard2d::Kv(kvh, _) if kvh >= tp && kvh.is_multiple_of(tp) => split_rows(ws),
-        Shard2d::Kv(kvh, hd) if tp.is_multiple_of(kvh.max(1)) => {
-            let (reps, hb) = (tp / kvh.max(1), hd * rb);
-            for (r, w) in ws.iter_mut().enumerate() {
-                let h = r / reps;
-                emit_rank(w, dst, &fp16[h * hb..(h + 1) * hb], hd, cols)?;
-            }
-            Ok(())
-        }
-        Shard2d::Kv(kvh, _) => bail!("incompatible KV heads {kvh} for tp_size {tp} in '{dst}'"),
-    }
-}
-
-fn emit_fused_gu_2d<W: OnecwTensorSink>(
-    ws: &mut [W],
-    dst: &str,
-    gate: &[u8],
-    gs: &[usize],
-    up: &[u8],
-    us: &[usize],
-    tp: usize,
-) -> Result<()> {
-    if gs.len() != 2 || us != gs || !gs[0].is_multiple_of(tp) {
-        bail!("'{dst}' gate/up shape mismatch or indivisible by tp={tp}: gate={gs:?}, up={us:?}");
-    }
-    let (lr, cols) = (gs[0] / tp, gs[1]);
-    let hb = lr * cols * 2;
-    for (r, w) in ws.iter_mut().enumerate() {
-        let mut fused = Vec::with_capacity(2 * hb);
-        fused.extend_from_slice(&gate[r * hb..(r + 1) * hb]);
-        fused.extend_from_slice(&up[r * hb..(r + 1) * hb]);
-        emit_rank(w, dst, &fused, 2 * lr, cols)?;
-    }
-    Ok(())
 }
 
 fn read_json(p: &Path) -> Result<Value> {
@@ -688,6 +626,10 @@ fn emit_rank<W: OnecwTensorSink>(
 #[cfg(test)]
 #[path = "pack_dflash2_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "pack_dflash2_m8_tests.rs"]
+mod m8_tests;
 
 #[cfg(test)]
 #[path = "pack_dflash2_extra_tests.rs"]

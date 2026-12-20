@@ -2,6 +2,7 @@
 // 1Cat-vLLM 2.3.0 — FP8 block-128 DFlash2 drafter packing: bit-exact dequantization against an
 // independent reference, loud rejection of malformed blocks/scales, and the real GLM-5.3 drafter.
 
+use crate::dflash2_int8::UNBOUNDED_DRAFT_ROWS;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
@@ -399,7 +400,7 @@ fn pack_tp1(dir: &std::path::Path, out: PathBuf) -> Result<OnecwFile> {
     let mut writers = vec![OnecwWriter::create(
         &out, 0, 1, 1, 1, "dflash2", true, false,
     )?];
-    pack_dflash2_sidecar(dir, &mut writers, 1)?;
+    pack_dflash2_sidecar(dir, &mut writers, 1, UNBOUNDED_DRAFT_ROWS)?;
     for w in writers {
         w.finish()?;
     }

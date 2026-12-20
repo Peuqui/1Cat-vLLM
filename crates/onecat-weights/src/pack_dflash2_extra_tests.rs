@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.2.1 — GGUF Q8_0 DFlash2 & standalone DMTP unit tests.
 
+use crate::dflash2_int8::UNBOUNDED_DRAFT_ROWS;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -261,7 +262,7 @@ fn gguf_q8_0_dflash2_tp2_pack_and_dequant_verification() {
         OnecwWriter::create(odir.join("r0.1cw"), 0, 2, 2, 1, "dflash2", true, false).unwrap(),
         OnecwWriter::create(odir.join("r1.1cw"), 1, 2, 2, 1, "dflash2", true, false).unwrap(),
     ];
-    let spec = pack_dflash2_sidecar(&gguf_path, &mut writers, 2).unwrap();
+    let spec = pack_dflash2_sidecar(&gguf_path, &mut writers, 2, UNBOUNDED_DRAFT_ROWS).unwrap();
     for w in writers {
         w.finish().unwrap();
     }

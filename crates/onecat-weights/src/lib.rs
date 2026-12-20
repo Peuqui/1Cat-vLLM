@@ -6,6 +6,7 @@
 pub mod auto_pack;
 pub mod cache;
 mod csf32;
+pub mod dflash2_int8;
 pub mod format;
 mod fp8_block128;
 pub mod gguf;

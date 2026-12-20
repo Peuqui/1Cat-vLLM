@@ -45,7 +45,10 @@ pub fn pack_glm5_drafter(drafter_dir: &Path, model_dir: &Path, out_dir: &Path) -
         false,
     )?];
     // The writer takes replicated tensors first, then the sharded ones.
-    pack_dflash2_replicated_phase(drafter_dir, &mut writers, 1)?;
+    // One sequence runs one block of draft rows, so the INT8 copies serve every draft row
+    // and the FP16 copies of the projections they replace are left out.
+    let max_draft_rows = drafter.block_size;
+    pack_dflash2_replicated_phase(drafter_dir, &mut writers, 1, max_draft_rows)?;
     let key = format!("{}.embed_tokens.weight", spec.prefix);
     let store = RawSafetensorsStore::open(model_dir)?;
     let meta = store
@@ -54,7 +57,7 @@ pub fn pack_glm5_drafter(drafter_dir: &Path, model_dir: &Path, out_dir: &Path) -
     let fp16 = bytes_to_fp16_raw(meta.dtype, &store.read_tensor(&key)?)?;
     let shape: Vec<i64> = meta.shape.iter().map(|&d| d as i64).collect();
     emit_rep_raw(&mut writers, GLM5_DRAFTER_EMBEDDING, &fp16, "fp16", shape)?;
-    pack_dflash2_sharded_phase(drafter_dir, &mut writers, 1)?;
+    pack_dflash2_sharded_phase(drafter_dir, &mut writers, 1, max_draft_rows)?;
     for writer in writers {
         writer.finish()?;
     }

@@ -387,13 +387,13 @@ impl Qwen4ExecView<'_> {
         }
         if attn_oproj_fused_qpn8.is_none() {
             let m8_o_proj = if self.allow_m8_decode_proj(max_q_len) {
-                attn.m8_o_proj.as_ref()
+                attn.m8_o_proj.as_ref().map(PackedM8Weight::view)
             } else {
                 None
             };
             linear_forward_m8_or_fast(
                 &attn.o_proj,
-                m8_o_proj,
+                m8_o_proj.as_ref(),
                 sess,
                 DevicePtr::from_buf(&sc.d_attn_out),
                 DeviceMutPtr::from_buf(&sc.d_hidden),

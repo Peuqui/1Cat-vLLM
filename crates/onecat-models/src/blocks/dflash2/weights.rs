@@ -10,18 +10,22 @@ use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::{
-    DeviceMutPtr, DevicePtr, Event, OnecatGemmFp16Desc, OnecatGemmFp16HmmaDesc,
+    DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatGemmFp16Desc, OnecatGemmFp16HmmaDesc,
     OnecatGemmInt8Qpn8Desc, OnecatStream, PinnedBuf, Session,
 };
 use onecat_plan::KvCodecKind;
 use onecat_weights::WeightArena;
+use onecat_weights::dflash2_int8::uses_m8;
 use tracing::info;
 
 use crate::LinearWeight;
 
+use super::m8_weights::{
+    check_pack_rows, read_m8_meta, resolve_m8, resolve_projection, split_rows,
+};
 use super::{
     DFLASH2_LEGACY_META_LEN, DFLASH2_MAX_TARGETS, DFlash2HostConfig, DFlash2LayerWeights,
-    DFlash2Meta, DFlash2Shared, PackedM8Weight, SharedDFlash2Engine, df_kv_buffer_layout,
+    DFlash2Meta, DFlash2Shared, M8Weight, SharedDFlash2Engine, df_kv_buffer_layout,
 };
 
 /// Returns `true` when `arena` contains packed DFlash2 weights (`dflash2.meta` or `dflash2.config_meta`
@@ -183,62 +187,79 @@ impl SharedDFlash2Engine {
         }
         let df_conv_num_groups = df_hidden / meta.conv_group_size;
 
+        let m8_meta = read_m8_meta(arena, stream)?;
+        let k1 = df_steps + 1;
+        let max_df_toks = df_max_batch * k1;
+        check_pack_rows(&m8_meta, max_df_toks)?;
         let fc = LinearWeight::resolve(arena, "dflash2.fc")?;
-        let m8_fc = pack_m8_single(sess, &fc, stream)?;
+        let hidden = df_hidden as usize;
+        let (q_dim, kv_dim) = (
+            (df_local_q * df_head_dim) as usize,
+            (df_local_kv * df_head_dim) as usize,
+        );
+        let inter = df_inter_local as usize;
+        let conv_rows = (2 * meta.conv_taps * df_conv_num_groups) as usize;
+        let LinearWeight::Fp16 {
+            n: fc_n, k: fc_k, ..
+        } = fc
+        else {
+            bail!("the DFlash2 `fc` is not an FP16 weight");
+        };
+        let m8_fc = resolve_m8(arena, "dflash2.m8.fc", Some((fc_n as usize, fc_k as usize)))?;
         let (_, hidden_norm) = arena.get("dflash2.hidden_norm.weight")?;
         let (_, df_final_norm) = arena.get("dflash2.norm.weight")?;
 
         let mut df_layers = Vec::with_capacity(df_num_layers);
         for d in 0..df_num_layers {
             let p = format!("dflash2.layers.{d}");
-            let q_proj = LinearWeight::resolve(arena, &format!("{p}.self_attn.q_proj"))?;
             let k_proj = LinearWeight::resolve(arena, &format!("{p}.self_attn.k_proj"))?;
             let v_proj = LinearWeight::resolve(arena, &format!("{p}.self_attn.v_proj"))?;
-            let o_proj = LinearWeight::resolve(arena, &format!("{p}.self_attn.o_proj"))?;
-            let attn_conv_proj =
-                LinearWeight::resolve(arena, &format!("{p}.attention_conv.kernel_projection"))?;
-            let mlp_conv_proj =
-                LinearWeight::resolve(arena, &format!("{p}.mlp_conv.kernel_projection"))?;
-            let gate_up_proj = LinearWeight::resolve(arena, &format!("{p}.mlp.gate_up_proj"))?;
-            let down_proj = LinearWeight::resolve(arena, &format!("{p}.mlp.down_proj"))?;
-
-            let (m8_qkv, m8_qkv_ns, m8_kv_ctx, m8_kv_ctx_ns) = if let (
-                LinearWeight::Fp16 {
-                    weight: qw,
-                    n: qn,
-                    k: qk,
-                },
-                LinearWeight::Fp16 {
-                    weight: kw,
-                    n: kn,
-                    k: kk,
-                },
-                LinearWeight::Fp16 {
-                    weight: vw,
-                    n: vn,
-                    k: vk,
-                },
-            ) = (&q_proj, &k_proj, &v_proj)
-            {
-                if *qk == *kk && *qk == *vk {
-                    (
-                        pack_m8_concat(sess, &[(*qw, *qn), (*kw, *kn), (*vw, *vn)], *qk, stream)?,
-                        [*qn, *kn, *vn],
-                        pack_m8_concat(sess, &[(*kw, *kn), (*vw, *vn)], *kk, stream)?,
-                        [*kn, *vn],
-                    )
-                } else {
-                    (None, [0; 3], None, [0; 2])
-                }
-            } else {
-                (None, [0; 3], None, [0; 2])
-            };
-
-            let m8_o = pack_m8_single(sess, &o_proj, stream)?;
-            let m8_attn_conv = pack_m8_single(sess, &attn_conv_proj, stream)?;
-            let m8_mlp_conv = pack_m8_single(sess, &mlp_conv_proj, stream)?;
-            let m8_gate_up = pack_m8_single(sess, &gate_up_proj, stream)?;
-            let m8_down = pack_m8_single(sess, &down_proj, stream)?;
+            let m8_qkv = resolve_m8(
+                arena,
+                &format!("{p}.m8.qkv"),
+                Some((q_dim + 2 * kv_dim, hidden)),
+            )?;
+            let m8_kv_ctx =
+                resolve_m8(arena, &format!("{p}.m8.kv_ctx"), Some((2 * kv_dim, hidden)))?;
+            let m8_o = resolve_m8(arena, &format!("{p}.m8.o"), Some((hidden, q_dim)))?;
+            let m8_attn_conv = resolve_m8(
+                arena,
+                &format!("{p}.m8.attn_conv"),
+                Some((conv_rows, hidden)),
+            )?;
+            let m8_mlp_conv = resolve_m8(
+                arena,
+                &format!("{p}.m8.mlp_conv"),
+                Some((conv_rows, hidden)),
+            )?;
+            let m8_gate_up =
+                resolve_m8(arena, &format!("{p}.m8.gate_up"), Some((2 * inter, hidden)))?;
+            let m8_down = resolve_m8(arena, &format!("{p}.m8.down"), Some((hidden, inter)))?;
+            let q_proj =
+                resolve_projection(arena, &format!("{p}.self_attn.q_proj"), m8_qkv.as_ref())?;
+            let o_proj =
+                resolve_projection(arena, &format!("{p}.self_attn.o_proj"), m8_o.as_ref())?;
+            let attn_conv_proj = resolve_projection(
+                arena,
+                &format!("{p}.attention_conv.kernel_projection"),
+                m8_attn_conv.as_ref(),
+            )?;
+            let mlp_conv_proj = resolve_projection(
+                arena,
+                &format!("{p}.mlp_conv.kernel_projection"),
+                m8_mlp_conv.as_ref(),
+            )?;
+            let gate_up_proj =
+                resolve_projection(arena, &format!("{p}.mlp.gate_up_proj"), m8_gate_up.as_ref())?;
+            let down_proj =
+                resolve_projection(arena, &format!("{p}.mlp.down_proj"), m8_down.as_ref())?;
+            let m8_qkv_ns = split_rows(
+                m8_qkv.as_ref(),
+                [df_local_q, df_local_kv, df_local_kv],
+                df_head_dim,
+            )?;
+            let m8_kv_ctx_ns =
+                split_rows(m8_kv_ctx.as_ref(), [df_local_kv, df_local_kv], df_head_dim)?;
 
             df_layers.push(DFlash2LayerWeights {
                 input_layernorm: DevicePtr::from_raw(
@@ -320,8 +341,6 @@ impl SharedDFlash2Engine {
         )?;
         let d_ctx_hidden = sess.alloc_buffer(host.max_step_tokens * (df_hidden as usize) * 2)?;
 
-        let k1 = df_steps + 1;
-        let max_df_toks = df_max_batch * k1;
         // One counter per query head of the largest batch (`OnecatSpecPagedGqaDesc::split_counter_slots`).
         let attn_split_counter_slots = i32::try_from(df_max_batch)? * df_local_q;
         let df_q_dim = (df_local_q * df_head_dim) as usize;
@@ -349,15 +368,15 @@ impl SharedDFlash2Engine {
             h_ver_meta_slab[11 * meta_slot_elems + i] = host.dummy_gdn_slot;
         }
 
-        // Generalized fused all-layer context KV QPN8 GEMM for any `df_hidden % 128 == 0`
-        // (covers both Qwen4 `H=2048` and Qwen3.8-27B `H=5120`!) when `kv_codec == FP16`.
+        // The fused all-layer context KV GEMM runs for FP16 draft KV and `head_dim == 128`
+        // (any `hidden % 128 == 0`: Qwen4 `H=2048`, Qwen3.8-27B `H=5120`, GLM `H=4096`).
         let total_ctx_kv_n = df_num_layers * 2 * df_kv_dim;
-        let m8_all_ctx_kv = if host.kv_codec == KvCodecKind::Fp16
-            && df_head_dim == 128
-            && (df_hidden % 128) == 0
-            && total_ctx_kv_n.is_multiple_of(32)
-        {
-            pack_all_ctx_kv_qpn8(sess, &df_layers, df_kv_dim, df_hidden, stream)?
+        let m8_all_ctx_kv = if host.kv_codec == KvCodecKind::Fp16 && df_head_dim == 128 {
+            resolve_m8(
+                arena,
+                "dflash2.m8.all_ctx_kv",
+                Some((total_ctx_kv_n, hidden)),
+            )?
         } else {
             None
         };
@@ -421,6 +440,7 @@ impl SharedDFlash2Engine {
             df_kv_bytes,
             df_scale_off,
             m8_all_ctx_kv,
+            o_scaled: m8_meta.o_scaled,
         });
         let draft_mask_stride = df_max_batch * df_steps;
         let mut h_mask_row_ids = vec![0i32; (df_steps + 1) * draft_mask_stride];
@@ -509,57 +529,12 @@ impl SharedDFlash2Engine {
     }
 }
 
-fn pack_all_ctx_kv_qpn8(
-    sess: &Session,
-    layers: &[DFlash2LayerWeights],
-    df_kv_dim: usize,
-    df_hidden: i32,
-    stream: OnecatStream,
-) -> Result<Option<PackedM8Weight>> {
-    let mut kv_ptrs = Vec::with_capacity(layers.len() * 2);
-    for l in layers {
-        if let (
-            LinearWeight::Fp16 {
-                weight: kw,
-                n: kn,
-                k: kk,
-            },
-            LinearWeight::Fp16 {
-                weight: vw,
-                n: vn,
-                k: vk,
-            },
-        ) = (&l.k_proj, &l.v_proj)
-            && *kn as usize == df_kv_dim
-            && *vn as usize == df_kv_dim
-            && *kk == df_hidden
-            && *vk == df_hidden
-        {
-            kv_ptrs.push(*kw);
-            kv_ptrs.push(*vw);
-        } else {
-            return Ok(None);
-        }
-    }
-    let total_n = (kv_ptrs.len() * df_kv_dim) as i32;
-    let chunk_bytes = df_kv_dim * (df_hidden as usize) * 2;
-    let tmp = sess.alloc_buffer(kv_ptrs.len() * chunk_bytes)?;
-    for (idx, p) in kv_ptrs.iter().enumerate() {
-        ops_mem::memcpy_d2d_async(
-            DeviceMutPtr::from_buf_offset(&tmp, idx * chunk_bytes),
-            *p,
-            chunk_bytes,
-            stream,
-        )?;
-    }
-    let packed = pack_m8_concat(
-        sess,
-        &[(DevicePtr::from_buf(&tmp), total_n)],
-        df_hidden,
-        stream,
-    )?;
-    ops_mem::stream_sync(stream)?;
-    Ok(packed)
+/// An INT8 copy quantised at runtime, for the hot-vocabulary draft head (`capture.rs`).
+pub struct RuntimeM8Weight {
+    pub codes: DeviceBuffer,
+    pub scales_f16: DeviceBuffer,
+    pub n: i32,
+    pub k: i32,
 }
 
 pub fn pack_m8_concat(
@@ -567,7 +542,7 @@ pub fn pack_m8_concat(
     slices: &[(DevicePtr, i32)],
     k: i32,
     stream: OnecatStream,
-) -> Result<Option<PackedM8Weight>> {
+) -> Result<Option<RuntimeM8Weight>> {
     if slices.is_empty() || slices.len() > 5 || k <= 0 || (k % 128) != 0 {
         return Ok(None);
     }
@@ -592,7 +567,7 @@ pub fn pack_m8_concat(
         k,
         stream,
     )?;
-    Ok(Some(PackedM8Weight {
+    Ok(Some(RuntimeM8Weight {
         codes,
         scales_f16,
         n: total_n,
@@ -600,23 +575,14 @@ pub fn pack_m8_concat(
     }))
 }
 
-pub fn pack_m8_single(
-    sess: &Session,
-    w: &LinearWeight,
-    stream: OnecatStream,
-) -> Result<Option<PackedM8Weight>> {
-    if let LinearWeight::Fp16 { weight, n, k } = *w {
-        pack_m8_concat(sess, &[(weight, n)], k, stream)
-    } else {
-        Ok(None)
-    }
-}
-
+/// Runs `m` rows through the INT8 copy while `uses_m8(m)` holds (the rule `needs_fp16` of the
+/// packer follows), else through the FP16 weight. A pack leaves the FP16 weight out only for rows the
+/// INT8 copy serves, and `check_pack_rows` stops a run with more rows at load.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn linear_forward_m8_or_fast(
-    w: &LinearWeight,
-    packed: Option<&PackedM8Weight>,
+    w: Option<&LinearWeight>,
+    packed: Option<&M8Weight>,
     sess: &Session,
     a: DevicePtr,
     c: DeviceMutPtr,
@@ -626,8 +592,7 @@ pub(super) fn linear_forward_m8_or_fast(
     ws_bytes: usize,
     stream: OnecatStream,
 ) -> Result<()> {
-    if m > 0
-        && m <= 128
+    if uses_m8(m as usize)
         && let Some(pw) = packed
     {
         let outs = [c];
@@ -652,6 +617,9 @@ pub(super) fn linear_forward_m8_or_fast(
         )?;
         return Ok(());
     }
+    let Some(w) = w else {
+        bail!("{m} rows need an FP16 weight that the DFlash2 pack left out");
+    };
     linear_forward_fast(w, sess, a, c, m, alpha, ws_ptr, ws_bytes, stream)
 }
 

@@ -16,6 +16,7 @@ use self::hybrid::{
 };
 use self::layers::{pack_wna16_gate_up, pack_wna16_qkv, pack_wna16_sharded_lm_head};
 use crate::auto_pack::{HfPackOptions, PackSummary};
+use crate::dflash2_int8::UNBOUNDED_DRAFT_ROWS;
 use crate::gguf_dequant::f32_to_f16;
 use crate::onecw_writer::{OnecwWriteStats, OnecwWriter};
 use crate::pack_dflash2::{
@@ -263,7 +264,7 @@ pub fn pack_wna16_to_onecw(
         );
     }
     if let Some(ref df_dir) = opts.dflash2_dir {
-        pack_dflash2_replicated_phase(df_dir, &mut writers, tp_size)?;
+        pack_dflash2_replicated_phase(df_dir, &mut writers, tp_size, UNBOUNDED_DRAFT_ROWS)?;
     }
     for w in &mut writers {
         w.finish_replicated_phase()?;
@@ -352,7 +353,7 @@ pub fn pack_wna16_to_onecw(
         )?;
     }
     if let Some(ref df_dir) = opts.dflash2_dir {
-        pack_dflash2_sharded_phase(df_dir, &mut writers, tp_size)?;
+        pack_dflash2_sharded_phase(df_dir, &mut writers, tp_size, UNBOUNDED_DRAFT_ROWS)?;
     }
 
     let rank_stats = std::thread::scope(|scope| -> Result<Vec<OnecwWriteStats>> {

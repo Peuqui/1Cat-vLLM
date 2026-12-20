@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.2.1 — Unit tests for standalone DFlash2 (Safetensors + GGUF) & DMTP packers.
 
+use crate::dflash2_int8::UNBOUNDED_DRAFT_ROWS;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -270,7 +271,7 @@ fn safetensors_dflash2_tp2_pack_and_meta_roundtrip() {
         OnecwWriter::create(odir.join("r0.1cw"), 0, 2, 2, 1, "dflash2", true, false).unwrap(),
         OnecwWriter::create(odir.join("r1.1cw"), 1, 2, 2, 1, "dflash2", true, false).unwrap(),
     ];
-    let spec = pack_dflash2_sidecar(&dfdir, &mut writers, 2).unwrap();
+    let spec = pack_dflash2_sidecar(&dfdir, &mut writers, 2, UNBOUNDED_DRAFT_ROWS).unwrap();
     for w in writers {
         w.finish().unwrap();
     }
@@ -470,11 +471,11 @@ fn two_phase_dflash2_packs_cleanly_with_streaming_writers() {
         StreamingOnecwWriter::create(odir.join("r1.1cw"), 1, 2, 2, 1, 0, None, None, "df2", true)
             .unwrap(),
     ];
-    pack_dflash2_replicated_phase(&dfdir, &mut writers, 2).unwrap();
+    pack_dflash2_replicated_phase(&dfdir, &mut writers, 2, UNBOUNDED_DRAFT_ROWS).unwrap();
     for w in &mut writers {
         w.finish_replicated_phase().unwrap();
     }
-    pack_dflash2_sharded_phase(&dfdir, &mut writers, 2).unwrap();
+    pack_dflash2_sharded_phase(&dfdir, &mut writers, 2, UNBOUNDED_DRAFT_ROWS).unwrap();
     for w in writers {
         w.finish().unwrap();
     }

@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use tracing::info;
 
 use crate::auto_pack::PackSummary;
+use crate::dflash2_int8::UNBOUNDED_DRAFT_ROWS;
 use crate::gguf::{GgufSource, GgufValue};
 use crate::onecw_writer::{OnecwWriteStats, OnecwWriter};
 use crate::pack_dflash2::{
@@ -181,7 +182,8 @@ pub fn pack_gguf_to_onecw_with_dflash2(
     if let Some(df) = dflash2_dir {
         match draft_kind {
             DraftKind::DFlash2 => {
-                let _ = pack_dflash2_replicated_phase(df, &mut writers, tp_size)?;
+                let _ =
+                    pack_dflash2_replicated_phase(df, &mut writers, tp_size, UNBOUNDED_DRAFT_ROWS)?;
             }
             DraftKind::Dmtp => {
                 let _ = pack_dmtp_replicated_phase(df, &mut writers, tp_size)?;
@@ -214,7 +216,8 @@ pub fn pack_gguf_to_onecw_with_dflash2(
     if let Some(df) = dflash2_dir {
         match draft_kind {
             DraftKind::DFlash2 => {
-                let _ = pack_dflash2_sharded_phase(df, &mut writers, tp_size)?;
+                let _ =
+                    pack_dflash2_sharded_phase(df, &mut writers, tp_size, UNBOUNDED_DRAFT_ROWS)?;
             }
             DraftKind::Dmtp => {
                 let _ = pack_dmtp_sharded_phase(df, &mut writers, tp_size)?;

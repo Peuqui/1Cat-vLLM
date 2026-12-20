@@ -13,11 +13,11 @@ use onecat_weights::WeightArena;
 use tracing::info;
 
 use crate::LinearWeight;
+use crate::blocks::dflash2::{check_pack_rows, read_m8_meta, resolve_m8, split_rows};
 use crate::blocks::{
     BucketedGraphRunner, DEFAULT_SELECTOR_TOP_K, GraphBucketPolicy, SpecCandidateSelector,
 };
 
-use super::linear::{pack_m8_concat, pack_m8_single};
 use super::types::{DFlash2LayerWeights, DFlash2State, Qwen4DFlash2Shared};
 
 #[allow(clippy::too_many_arguments)]
@@ -73,14 +73,29 @@ pub(super) fn init_dflash2_state(
     let df_inter_local = (df_inter_total / tp_size) as i32;
     let df_conv_num_groups = df_hidden / df_conv_group_size;
 
+    let m8_meta = read_m8_meta(arena, stream)?;
+    check_pack_rows(&m8_meta, df_max_batch * (df_steps + 1))?;
     let fc = LinearWeight::resolve(arena, "dflash2.fc")?;
-    let m8_fc = pack_m8_single(sess, &fc, stream)?;
+    let LinearWeight::Fp16 {
+        n: fc_n, k: fc_k, ..
+    } = fc
+    else {
+        anyhow::bail!("the DFlash2 `fc` is not an FP16 weight");
+    };
+    let m8_fc = resolve_m8(arena, "dflash2.m8.fc", Some((fc_n as usize, fc_k as usize)))?;
     let (_, hidden_norm) = arena.get("dflash2.hidden_norm.weight")?;
     let (_, df_final_norm) = arena.get("dflash2.norm.weight")?;
 
+    let hidden = df_hidden as usize;
+    let q_dim = (df_local_q * df_head_dim) as usize;
+    let kv_dim = (df_local_kv * df_head_dim) as usize;
+    let inter = df_inter_local as usize;
+    let conv_rows = (2 * df_conv_taps * df_conv_num_groups) as usize;
     let mut df_layers = Vec::with_capacity(df_num_layers);
     for d in 0..df_num_layers {
         let p = format!("dflash2.layers.{d}");
+        // Qwen4 reads FP16 on paths of its own (fused convolution, `q/k/v` multi-GEMM, WMMA `o_proj`):
+        // its packs keep every FP16 tensor (`UNBOUNDED_DRAFT_ROWS`).
         let q_proj = LinearWeight::resolve(arena, &format!("{p}.self_attn.q_proj"))?;
         let k_proj = LinearWeight::resolve(arena, &format!("{p}.self_attn.k_proj"))?;
         let v_proj = LinearWeight::resolve(arena, &format!("{p}.self_attn.v_proj"))?;
@@ -91,40 +106,20 @@ pub(super) fn init_dflash2_state(
             LinearWeight::resolve(arena, &format!("{p}.mlp_conv.kernel_projection"))?;
         let gate_up_proj = LinearWeight::resolve(arena, &format!("{p}.mlp.gate_up_proj"))?;
         let down_proj = LinearWeight::resolve(arena, &format!("{p}.mlp.down_proj"))?;
-        let (m8_qkv, m8_qkv_ns, m8_kv_ctx, m8_kv_ctx_ns) = if let (
-            LinearWeight::Fp16 {
-                weight: qw,
-                n: qn,
-                k: qk,
-            },
-            LinearWeight::Fp16 {
-                weight: kw,
-                n: kn,
-                k: kk,
-            },
-            LinearWeight::Fp16 {
-                weight: vw,
-                n: vn,
-                k: vk,
-            },
-        ) = (&q_proj, &k_proj, &v_proj)
-        {
-            if *qk == *kk && *qk == *vk {
-                (
-                    pack_m8_concat(sess, &[(*qw, *qn), (*kw, *kn), (*vw, *vn)], *qk, stream)?,
-                    [*qn, *kn, *vn],
-                    pack_m8_concat(sess, &[(*kw, *kn), (*vw, *vn)], *kk, stream)?,
-                    [*kn, *vn],
-                )
-            } else {
-                (None, [0; 3], None, [0; 2])
-            }
-        } else {
-            (None, [0; 3], None, [0; 2])
+        let m8 = |name: &str, shape: (usize, usize)| {
+            resolve_m8(arena, &format!("{p}.m8.{name}"), Some(shape))
         };
-        let m8_o = pack_m8_single(sess, &o_proj, stream)?;
-        let m8_attn_conv = pack_m8_single(sess, &attn_conv_proj, stream)?;
-        let m8_mlp_conv = pack_m8_single(sess, &mlp_conv_proj, stream)?;
+        let m8_qkv = m8("qkv", (q_dim + 2 * kv_dim, hidden))?;
+        let m8_qkv_ns = split_rows(
+            m8_qkv.as_ref(),
+            [df_local_q, df_local_kv, df_local_kv],
+            df_head_dim,
+        )?;
+        let m8_kv_ctx = m8("kv_ctx", (2 * kv_dim, hidden))?;
+        let m8_kv_ctx_ns = split_rows(m8_kv_ctx.as_ref(), [df_local_kv, df_local_kv], df_head_dim)?;
+        let m8_o = m8("o", (hidden, q_dim))?;
+        let m8_attn_conv = m8("attn_conv", (conv_rows, hidden))?;
+        let m8_mlp_conv = m8("mlp_conv", (conv_rows, hidden))?;
         let can_pack_conv = df_conv_taps == 2
             && df_conv_group_size == 16
             && (df_hidden % 16) == 0
@@ -150,8 +145,8 @@ pub(super) fn init_dflash2_state(
         };
         let packed_attn_conv = pack_conv_w(&attn_conv_proj)?;
         let packed_mlp_conv = pack_conv_w(&mlp_conv_proj)?;
-        let m8_gate_up = pack_m8_single(sess, &gate_up_proj, stream)?;
-        let m8_down = pack_m8_single(sess, &down_proj, stream)?;
+        let m8_gate_up = m8("gate_up", (2 * inter, hidden))?;
+        let m8_down = m8("down", (hidden, inter))?;
         df_layers.push(DFlash2LayerWeights {
             input_layernorm: DevicePtr::from_raw(
                 arena.get(&format!("{p}.input_layernorm.weight"))?.1,
@@ -276,61 +271,11 @@ pub(super) fn init_dflash2_state(
         && (df_hidden % 128) == 0
         && df_kv_dim.is_multiple_of(16)
     {
-        let mut all_fp16 = true;
-        let mut kv_ptrs = Vec::with_capacity(10);
-        for l in &df_layers {
-            if let (
-                LinearWeight::Fp16 {
-                    weight: kw,
-                    n: kn,
-                    k: kk,
-                },
-                LinearWeight::Fp16 {
-                    weight: vw,
-                    n: vn,
-                    k: vk,
-                },
-            ) = (&l.k_proj, &l.v_proj)
-            {
-                if *kn as usize == df_kv_dim
-                    && *vn as usize == df_kv_dim
-                    && *kk == df_hidden
-                    && *vk == df_hidden
-                {
-                    kv_ptrs.push(*kw);
-                    kv_ptrs.push(*vw);
-                } else {
-                    all_fp16 = false;
-                    break;
-                }
-            } else {
-                all_fp16 = false;
-                break;
-            }
-        }
-        if all_fp16 {
-            let total_n = (5 * 2 * df_kv_dim) as i32;
-            let chunk_bytes = df_kv_dim * (df_hidden as usize) * 2;
-            let tmp = sess.alloc_buffer(10 * chunk_bytes)?;
-            for (idx, p) in kv_ptrs.iter().enumerate() {
-                ops_mem::memcpy_d2d_async(
-                    DeviceMutPtr::from_buf_offset(&tmp, idx * chunk_bytes),
-                    *p,
-                    chunk_bytes,
-                    stream,
-                )?;
-            }
-            let packed = pack_m8_concat(
-                sess,
-                &[(DevicePtr::from_buf(&tmp), total_n)],
-                df_hidden,
-                stream,
-            )?;
-            ops_mem::stream_sync(stream)?;
-            packed
-        } else {
-            None
-        }
+        resolve_m8(
+            arena,
+            "dflash2.m8.all_ctx_kv",
+            Some((5 * 2 * df_kv_dim, hidden)),
+        )?
     } else {
         None
     };

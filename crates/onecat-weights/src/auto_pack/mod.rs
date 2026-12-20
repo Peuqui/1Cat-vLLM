@@ -11,6 +11,7 @@ use serde_json::json;
 use tracing::info;
 
 use crate::cache::{PackCache, PackCacheKey, pack_tag};
+use crate::dflash2_int8::UNBOUNDED_DRAFT_ROWS;
 use crate::format::ONECW_VERSION;
 use crate::gguf_pack::{is_gguf_pack_tokenizer_current, pack_gguf_to_onecw_with_dflash2};
 use crate::hf_linear::RankCtx;
@@ -345,7 +346,7 @@ pub fn pack_hf_safetensors_with_options(
             }
             Ok(())
         })?;
-        pack_dflash2_replicated_phase(df_dir, &mut writers, tp_size)?;
+        pack_dflash2_replicated_phase(df_dir, &mut writers, tp_size, UNBOUNDED_DRAFT_ROWS)?;
         for writer in &mut writers {
             writer.finish_replicated_phase()?;
         }
@@ -373,7 +374,7 @@ pub fn pack_hf_safetensors_with_options(
             }
             Ok(())
         })?;
-        pack_dflash2_sharded_phase(df_dir, &mut writers, tp_size)?;
+        pack_dflash2_sharded_phase(df_dir, &mut writers, tp_size, UNBOUNDED_DRAFT_ROWS)?;
 
         writers
             .into_iter()

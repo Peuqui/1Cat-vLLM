@@ -13,6 +13,7 @@ use onecat_ops::{
 };
 
 use crate::LinearWeight;
+use crate::blocks::M8Weight;
 use crate::blocks::dflash2::forward::SiluBuffers;
 use crate::blocks::{BucketedGraphRunner, SpecCandidateSelector};
 
@@ -23,6 +24,18 @@ pub(super) struct PackedM8Weight {
     pub(super) scales_f16: DeviceBuffer,
     pub(super) n: i32,
     pub(super) k: i32,
+}
+
+impl PackedM8Weight {
+    /// The non-owning form the INT8 GEMM dispatch takes (`linear_forward_m8_or_fast`).
+    pub(super) fn view(&self) -> M8Weight {
+        M8Weight {
+            codes: DevicePtr::from_buf(&self.codes),
+            scales_f16: DevicePtr::from_buf(&self.scales_f16),
+            n: self.n,
+            k: self.k,
+        }
+    }
 }
 
 pub(super) struct HcWeights {
@@ -308,17 +321,17 @@ pub(super) struct DFlash2LayerWeights {
     pub(super) mlp_conv_proj: LinearWeight,
     pub(super) gate_up_proj: LinearWeight,
     pub(super) down_proj: LinearWeight,
-    pub(super) m8_qkv: Option<PackedM8Weight>,
+    pub(super) m8_qkv: Option<M8Weight>,
     pub(super) m8_qkv_ns: [i32; 3],
-    pub(super) m8_kv_ctx: Option<PackedM8Weight>,
+    pub(super) m8_kv_ctx: Option<M8Weight>,
     pub(super) m8_kv_ctx_ns: [i32; 2],
-    pub(super) m8_o: Option<PackedM8Weight>,
-    pub(super) m8_attn_conv: Option<PackedM8Weight>,
-    pub(super) m8_mlp_conv: Option<PackedM8Weight>,
+    pub(super) m8_o: Option<M8Weight>,
+    pub(super) m8_attn_conv: Option<M8Weight>,
+    pub(super) m8_mlp_conv: Option<M8Weight>,
     pub(super) packed_attn_conv: Option<DeviceBuffer>,
     pub(super) packed_mlp_conv: Option<DeviceBuffer>,
-    pub(super) m8_gate_up: Option<PackedM8Weight>,
-    pub(super) m8_down: Option<PackedM8Weight>,
+    pub(super) m8_gate_up: Option<M8Weight>,
+    pub(super) m8_down: Option<M8Weight>,
 }
 
 /// Shared immutable weights + disjoint-block context KV caches for Qwen4 DFlash2
@@ -345,7 +358,7 @@ pub(super) struct Qwen4DFlash2Shared {
     pub(super) target_layer_ids: Vec<usize>,
 
     pub(super) fc: LinearWeight,
-    pub(super) m8_fc: Option<PackedM8Weight>,
+    pub(super) m8_fc: Option<M8Weight>,
     pub(super) hidden_norm: DevicePtr,
     pub(super) final_norm: DevicePtr,
     pub(super) layers: Vec<DFlash2LayerWeights>,
@@ -353,7 +366,7 @@ pub(super) struct Qwen4DFlash2Shared {
     pub(super) cos_sin_cache: DeviceBuffer, // full rotary_dim = 128
     pub(super) k_caches: Vec<DeviceBuffer>,
     pub(super) v_caches: Vec<DeviceBuffer>,
-    pub(super) m8_all_ctx_kv: Option<PackedM8Weight>,
+    pub(super) m8_all_ctx_kv: Option<M8Weight>,
 }
 
 /// Private per-runner DFlash2 aux-tap and context-KV scratch allocated on the Prefill Lane.

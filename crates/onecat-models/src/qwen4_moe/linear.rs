@@ -13,6 +13,7 @@ use onecat_ops::{
 use crate::LinearWeight;
 
 use super::types::PackedM8Weight;
+use crate::blocks::M8Weight;
 
 pub(super) fn pack_m8_concat(
     sess: &Session,
@@ -68,7 +69,7 @@ pub(super) fn pack_m8_single(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn linear_forward_m8_or_fast(
     w: &LinearWeight,
-    packed: Option<&PackedM8Weight>,
+    packed: Option<&M8Weight>,
     sess: &Session,
     a: DevicePtr,
     c: DeviceMutPtr,
