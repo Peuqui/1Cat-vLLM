@@ -204,6 +204,7 @@ pub fn run_skinny_nvfp4_single_pass(
             top_k: args.top_k,
             swiglu_limit: args.swiglu_limit,
             vec4_interleaved: w.vec4_interleaved,
+            ..Default::default()
         },
         stream,
     )?;
@@ -236,6 +237,7 @@ pub fn run_skinny_nvfp4_single_pass(
             top_k: args.top_k,
             num_experts: args.num_experts,
             vec4_packed: w.vec4_interleaved,
+            ..Default::default()
         },
         stream,
     )

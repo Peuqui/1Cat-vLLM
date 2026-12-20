@@ -583,6 +583,14 @@ __global__ void add_fp16_to_fp32_kernel(const half* __restrict__ src,
   if (i < count) dst[i] += __half2float(src[i]);
 }
 
+// This library reads the FP8 raster of NVFP4 block scales only; any other
+// scale_format is refused instead of being read as FP8 bytes.
+bool nvfp4_scale_format_supported(int32_t scale_format, const char* entry) {
+  if (scale_format == ONECAT_NVFP4_SCALES_FP8) return true;
+  onecat::detail::set_last_error(entry);
+  return false;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -671,7 +679,10 @@ extern "C" OnecatStatus onecat_moe_skinny_nvfp4_w13_swiglu(
     const OnecatMoeSkinnyNvfp4W13Desc* desc, OnecatStream stream) {
   if (!desc || !desc->x || !desc->w13_qcodes || !desc->w13_qscales ||
       !desc->perm || !desc->gids || !desc->goff || !desc->inter_slots ||
-      desc->num_tokens < 0) {
+      desc->num_tokens < 0 ||
+      !nvfp4_scale_format_supported(
+          desc->scale_format,
+          "onecat_moe_skinny_nvfp4_w13_swiglu: scale_format other than FP8")) {
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->num_tokens == 0) return ONECAT_OK;
@@ -699,7 +710,10 @@ extern "C" OnecatStatus onecat_moe_skinny_nvfp4_w2(
     const OnecatMoeSkinnyNvfp4W2Desc* desc, OnecatStream stream) {
   if (!desc || !desc->inter_slots || !desc->w2_qcodes || !desc->w2_qscales ||
       !desc->topk_weights || !desc->perm || !desc->gids || !desc->goff ||
-      !desc->output || desc->num_tokens < 0) {
+      !desc->output || desc->num_tokens < 0 ||
+      !nvfp4_scale_format_supported(
+          desc->scale_format,
+          "onecat_moe_skinny_nvfp4_w2: scale_format other than FP8")) {
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->p2p_ll_handle != nullptr) return ONECAT_ERR_UNSUPPORTED;
@@ -733,7 +747,10 @@ extern "C" OnecatStatus onecat_moe_nvfp4_grouped_forward(
     OnecatStream stream) {
   if (!desc || !desc->hidden_states || !desc->w13_codes || !desc->w13_scales ||
       !desc->w2_codes || !desc->w2_scales || !desc->expert_ids ||
-      !desc->expert_weights || !desc->output || desc->num_tokens < 0) {
+      !desc->expert_weights || !desc->output || desc->num_tokens < 0 ||
+      !nvfp4_scale_format_supported(
+          desc->scale_format,
+          "onecat_moe_nvfp4_grouped_forward: scale_format other than FP8")) {
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->num_tokens == 0) return ONECAT_OK;
