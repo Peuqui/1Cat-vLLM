@@ -5,13 +5,14 @@
 
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use onecat_engine::VisionImageInput;
 use onecat_vision::deepseek_vit::plan_deepseek_v41_grid;
 use onecat_vision::{
     PIXTRAL_DEFAULT_IMAGE_BREAK_TOKEN_ID, PIXTRAL_DEFAULT_IMAGE_END_TOKEN_ID,
-    PIXTRAL_DEFAULT_MAX_IMAGE_EDGE, RgbImage, VisionArch, VisionModelMetadata, fnv1a_64_image,
-    plan_pixtral_grid, resize_rgb_bicubic, resize_rgb_bilinear, smart_resize_grid,
+    PIXTRAL_DEFAULT_MAX_IMAGE_EDGE, PadResizeConfig, RgbImage, VisionArch, VisionModelMetadata,
+    fnv1a_64_image, plan_pad_resize, plan_pixtral_grid, render_pad_canvas, resize_rgb_bicubic,
+    resize_rgb_bilinear, smart_resize_grid,
 };
 
 use super::{AUDIO_PLACEHOLDER, VIDEO_PLACEHOLDER, VISION_PLACEHOLDER};
@@ -110,6 +111,28 @@ fn push_vision_span(tokens: &mut Vec<i32>, meta: &VisionModelMetadata, count: us
     offset
 }
 
+/// GLM images: aligned canvas (bicubic, zero-padded), one span of `merged_h * merged_w` tokens.
+fn expand_aligned_canvas_image(
+    image: &RgbImage,
+    eff: &VisionModelMetadata,
+    base_hash: u64,
+    prompt_tokens: &mut Vec<i32>,
+) -> Result<(VisionImageInput, usize, [i32; 3])> {
+    let plan = plan_pad_resize(
+        image.height,
+        image.width,
+        &PadResizeConfig::from_metadata(eff),
+    )?;
+    let canvas = render_pad_canvas(image, &plan)?;
+    let n_tok = plan.num_merged_tokens();
+    let gthw = [1i32, plan.merged_h as i32, plan.merged_w as i32];
+    let chash = salt_content_hash(base_hash, canvas.width, canvas.height, gthw);
+    let toff = push_vision_span(prompt_tokens, eff, n_tok);
+    let mut entry = VisionImageInput::new(canvas, chash, toff, n_tok);
+    entry.grid_thw = Some(gthw);
+    Ok((entry, toff, gthw))
+}
+
 pub(super) fn expand_single_media_item(
     is_video: bool,
     mut frames: Vec<RgbImage>,
@@ -120,6 +143,12 @@ pub(super) fn expand_single_media_item(
     let first = frames
         .first()
         .context("video media item contains zero frames")?;
+    if eff.arch == VisionArch::GlmVl {
+        if is_video {
+            bail!("video input is not supported for GLM vision models yet");
+        }
+        return expand_aligned_canvas_image(first, eff, base_hash, prompt_tokens);
+    }
     if !is_video && eff.image_token_id == onecat_vision::INKLING2_IMAGE_TOKEN_ID {
         let tile = onecat_vision::INKLING2_TILE_SIZE;
         let max_toks = (eff.max_pixels / (tile * tile)).max(1);

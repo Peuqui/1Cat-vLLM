@@ -24,7 +24,9 @@ mod pixtral_preprocess;
 pub mod pixtral_vit;
 pub mod preprocess;
 mod preprocess_decode;
+pub mod preprocess_pad;
 mod preprocess_video;
+mod resample_bicubic;
 pub mod tower;
 mod tower_types;
 
@@ -64,6 +66,8 @@ pub use preprocess::{
     prepare_step_vision_batch, prepare_video_batch, prepare_vision_batch, resize_rgb_bilinear,
     smart_resize_grid,
 };
+pub use preprocess_pad::{PadResizeConfig, PadResizePlan, plan_pad_resize, render_pad_canvas};
+pub use resample_bicubic::resize_rgb_bicubic_aa;
 pub use tower::{
     VisionBlockWeights, VisionLayerNormWeights, VisionLinear, VisionMlpWeights, VisionTower,
     VisionTowerConfig, VisionTowerWeights, VisionWorkspace,
