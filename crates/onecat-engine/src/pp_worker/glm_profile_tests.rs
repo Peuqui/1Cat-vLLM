@@ -180,8 +180,7 @@ fn report_rounds(label: &str, times: &[RoundTimes]) {
 struct Sequence {
     prompt_len: usize,
     tokens: Vec<i32>,
-    /// The two best logits behind each token (`None` for the prefill's token and when the rig does
-    /// not read the margins).
+    /// The two best logits behind each token (`None` when the rig does not read the margins).
     tops: Vec<Option<Top2>>,
     drafts: Option<Vec<i32>>,
 }
@@ -192,7 +191,7 @@ impl Sequence {
         Ok(Self {
             prompt_len: prompt.len(),
             tokens: vec![first],
-            tops: vec![None],
+            tops: vec![rig.prefill_top],
             drafts,
         })
     }

@@ -3,10 +3,9 @@
 // a speculative round: eager or graph verify on every stage, taps and streams handed on, the
 // drafter on the last stage, the commit of what the target accepted on every stage. The handover
 // between two stages is a bounce through the host (the production path is NCCL, tested in
-// `stage_transport_tests.rs`), so the handover time the rig reports is an upper bound.
-//
-// One thread drives all five cards; each call binds the thread to the card it uses. Needs the
-// variables `rig_paths` names; the tests that use the rig are `#[ignore]`d.
+// `stage_transport_tests.rs`), so the handover time the rig reports is an upper bound. One thread
+// drives all five cards, binding itself to the card each call uses. Needs the variables `rig_paths`
+// names; the tests that use the rig are `#[ignore]`d.
 
 use std::path::PathBuf;
 use std::sync::Barrier;
@@ -22,8 +21,7 @@ use onecat_weights::gguf_dequant::f16_to_f32;
 use onecat_weights::{LoadOptions, WeightArena};
 
 use super::stage_step_spec::{run_standard_sample, run_verify6_sparse_rejection};
-use super::stage_worker::PinnedI32Buf;
-use super::stage_worker::StageSamplerBufs;
+use super::stage_worker::{PinnedI32Buf, StageSamplerBufs};
 use super::wire::pack_verify_accepts;
 use super::wire_codec::PpStepWire;
 
@@ -105,6 +103,8 @@ pub(super) struct Rig {
     pub vocab: usize,
     /// Read the logits of every output row back to measure how close the best two tokens are.
     pub margins: bool,
+    /// The two best tokens behind the prefill's token (with `margins`).
+    pub prefill_top: Option<Top2>,
     /// Plain decode steps replay the one-token decode graphs once they are captured.
     pub plain_graph: bool,
     /// Verify rounds sample (the engine's sparse rejection step) instead of taking the argmax.
@@ -337,6 +337,7 @@ impl Rig {
             tokens,
             vocab: cfg.vocab_size,
             margins: false,
+            prefill_top: None,
             plain_graph: false,
             sampling: None,
             sampled_rounds: 0,
@@ -620,6 +621,7 @@ impl Rig {
         };
         let result = self.run(&input, Role::Prefill, drafted)?;
         let first = result.tokens[0];
+        self.prefill_top = result.margins.first().copied();
         if !drafted {
             return Ok((first, None));
         }
