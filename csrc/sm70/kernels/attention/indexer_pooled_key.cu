@@ -125,7 +125,7 @@ __global__ __launch_bounds__(128, 8) void pooled_key_ring_write_kernel(
   ring_gate[dst] = gate[src];
 }
 
-// Output row layout: slots [0, 4 * topk_pools) hold the tokens of each
+// Output row layout: slots [0, pool_size * topk_pools) hold the tokens of each
 // selected pool (-1 where the pool entry is -1), the following `pool_size - 1`
 // slots hold the tokens after the last complete pool.
 __global__ __launch_bounds__(256, 4) void pooled_key_expand_topk_kernel(

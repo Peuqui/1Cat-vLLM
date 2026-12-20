@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.3.0 — L2 Capability-Family SM70 C ABI: sparse indexer helpers of
+// 1Cat-vLLM 2.0.0 — L2 Capability-Family SM70 C ABI: sparse indexer helpers of
 // pooled-key models (Hadamard-128 rotation, pooled-key compression with a tail
 // ring, top-k expansion from pool ids to token positions).
 #ifndef ONECAT_OPS_ATTENTION_INDEXER_H
