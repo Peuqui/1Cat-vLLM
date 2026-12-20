@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1Cat-vLLM 2.0.0 — GLM-5.3-Flash (`Glm5Next`): KDA + sparse-MLA hybrid with 288-expert NVFP4 MoE.
+//
+// Built layer by layer on the shared blocks; every part is checked against an independent
+// reference before the next is added.
+
+use onecat_ops::{DeviceMutPtr, DeviceView, OnecatStream, Session};
+use onecat_plan::GLM_WORKSPACE_BYTES;
+
+mod hc;
+mod kda;
+#[cfg(test)]
+mod kda_tests;
+mod mlp;
+mod moe;
+#[cfg(test)]
+mod moe_tests;
+#[cfg(test)]
+pub(crate) mod test_support;
+
+pub use hc::{Glm5HcScratch, Glm5HcSpec, Glm5HyperConn};
+pub use kda::{Glm5KdaBatch, Glm5KdaLayer, Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState};
+pub use mlp::{Glm5GatedMlp, Glm5MlpScratch};
+pub use moe::{Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec};
+
+/// What a block needs to run on a stream: the session, the stage's workspace and the stream.
+#[derive(Clone, Copy)]
+pub struct Glm5Exec<'a> {
+    pub sess: &'a Session,
+    pub workspace: &'a Glm5Workspace,
+    pub stream: OnecatStream,
+}
+
+/// Scratch memory of the FP8 / NVFP4 GEMMs and the grouped expert kernel. A block holds it only
+/// while it runs; the caller places it in the stage's scratch allocation, where buffers of phases
+/// that never overlap share memory.
+pub struct Glm5Workspace(DeviceView);
+
+impl Glm5Workspace {
+    pub const BYTES: usize = GLM_WORKSPACE_BYTES;
+
+    /// The workspace at its place in the stage's scratch allocation: `Self::BYTES` long, the MoE
+    /// block's longer for large prefill chunks (`moe_scratch_bytes`).
+    pub fn from_view(view: DeviceView) -> Self {
+        Self(view)
+    }
+
+    pub(crate) fn ptr(&self) -> DeviceMutPtr {
+        self.0.mut_ptr()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+}

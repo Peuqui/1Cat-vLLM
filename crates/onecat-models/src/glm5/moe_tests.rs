@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: Apache-2.0
+// GPU test of the GLM-5.3-Flash MoE block against an independent CPU reference.
+//
+// Set `GLM_CHECKPOINT_DIR` (the HF checkpoint, for `config.json`) and `GLM5_TEST_PACK_DIR` (a
+// directory that holds, or receives, the `3,1,41` stage-1 pack with layer 3); `GLM5_TEST_GPU`
+// picks the device (default 0). The test is `#[ignore]`d: it needs the checkpoint.
+
+use anyhow::Result;
+use onecat_ops::mem as ops_mem;
+use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatDtype};
+use onecat_plan::GLM_EXPERT_SCALES;
+use onecat_plan::{ModelConfig, test_env};
+use onecat_weights::nvfp4_layout::nvfp4_prepack_layout;
+use onecat_weights::scale_planes::decode_scale_planes;
+use onecat_weights::{LoadOptions, WeightArena};
+use rayon::prelude::*;
+
+use super::test_support::{
+    Fp8Linear, Gpu, activations, bind_prepacked, checkpoint, e4m3_to_f32, ensure_pack, f16_to_f32,
+    f32s, mid_activation, session, u16s, upload,
+};
+use super::{Glm5Exec, Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec, Glm5Workspace};
+
+const LAYER: usize = 3;
+const SPLIT: &str = "3,1,41";
+/// Values per NVFP4 block scale.
+const FP4_BLOCK: usize = 16;
+
+// ---------------------------------------------------------------------------------------------
+// Number formats
+// ---------------------------------------------------------------------------------------------
+
+fn e2m1_to_f32(nibble: u8) -> f32 {
+    const MAGNITUDE: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    let value = MAGNITUDE[usize::from(nibble & 7)];
+    if nibble & 8 != 0 { -value } else { value }
+}
+
+// ---------------------------------------------------------------------------------------------
+// CPU reference
+// ---------------------------------------------------------------------------------------------
+
+/// One routed expert, dequantised to f32 (`w13` is `[2 * inter, hidden]`, `w2` is `[hidden, inter]`).
+struct Expert {
+    w13: Vec<f32>,
+    w2: Vec<f32>,
+}
+
+pub(super) struct Nvfp4Experts<'a> {
+    gpu: &'a Gpu<'a>,
+    prefix: String,
+    hidden: usize,
+    inter: usize,
+    w13_gscales: Vec<f32>,
+    w2_gscales: Vec<f32>,
+    w13_global: f32,
+    w2_global: f32,
+}
+
+impl<'a> Nvfp4Experts<'a> {
+    pub(super) fn load(
+        gpu: &'a Gpu<'a>,
+        prefix: &str,
+        hidden: usize,
+        inter: usize,
+    ) -> Result<Self> {
+        let global = |name: &str| -> Result<f32> {
+            let g = gpu.arena.get(name)?.0.global_scale;
+            Ok(if g != 0.0 { g } else { 1.0 })
+        };
+        Ok(Self {
+            gpu,
+            prefix: prefix.to_string(),
+            hidden,
+            inter,
+            w13_gscales: f32s(&gpu.whole(&format!("{prefix}.w13.weight_scale_2"))?),
+            w2_gscales: f32s(&gpu.whole(&format!("{prefix}.w2.weight_scale_2"))?),
+            w13_global: global(&format!("{prefix}.w13.weight_packed"))?,
+            w2_global: global(&format!("{prefix}.w2.weight_packed"))?,
+        })
+    }
+
+    /// `rows x cols` matrix of expert `e` from `{prefix}.{part}.weight_packed` / `.weight_scale`.
+    fn matrix(
+        &self,
+        part: &str,
+        e: usize,
+        rows: usize,
+        cols: usize,
+        gscale: f32,
+    ) -> Result<Vec<f32>> {
+        let codes_len = rows * cols / 2;
+        let scale_name = format!("{}.{part}.weight_scale", self.prefix);
+        let codes = self.gpu.tensor(
+            &format!("{}.{part}.weight_packed", self.prefix),
+            e * codes_len,
+            codes_len,
+        )?;
+        // The GLM packer writes six-bit planes, which the manifest tags as raw bytes.
+        let (scale_meta, _) = self.gpu.arena.get(&scale_name)?;
+        anyhow::ensure!(
+            scale_meta.dtype == OnecatDtype::ONECAT_DTYPE_UINT8,
+            "'{scale_name}' is not stored as {GLM_EXPERT_SCALES:?} planes"
+        );
+        let groups = cols / FP4_BLOCK;
+        let per_expert = GLM_EXPERT_SCALES.bytes_per_expert(rows, groups)?;
+        let stored = self.gpu.tensor(&scale_name, e * per_expert, per_expert)?;
+        let scales = decode_scale_planes(&stored, 1, rows, groups)?;
+        let mut out = vec![0f32; rows * cols];
+        out.par_chunks_mut(cols).enumerate().for_each(|(row, dst)| {
+            for (col, value) in dst.iter_mut().enumerate() {
+                let byte = codes[row * cols / 2 + col / 2];
+                let nibble = if col % 2 == 0 { byte & 0xf } else { byte >> 4 };
+                let block = scales[row * cols / FP4_BLOCK + col / FP4_BLOCK];
+                *value = e2m1_to_f32(nibble) * e4m3_to_f32(block) * gscale;
+            }
+        });
+        Ok(out)
+    }
+
+    fn expert(&self, e: usize) -> Result<Expert> {
+        Ok(Expert {
+            w13: self.matrix(
+                "w13",
+                e,
+                2 * self.inter,
+                self.hidden,
+                self.w13_gscales[e] * self.w13_global,
+            )?,
+            w2: self.matrix(
+                "w2",
+                e,
+                self.hidden,
+                self.inter,
+                self.w2_gscales[e] * self.w2_global,
+            )?,
+        })
+    }
+}
+
+fn dot_rows(matrix: &[f32], cols: usize, x: &[f32]) -> Vec<f32> {
+    matrix
+        .par_chunks(cols)
+        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+        .collect()
+}
+
+/// Top-k experts of one token by `sigmoid(logit) + bias`; weights are the unbiased sigmoid scores,
+/// renormalised and scaled.
+fn route(logits: &[f32], bias: &[f32], spec: &Glm5MoeSpec) -> Vec<(usize, f32)> {
+    let scores: Vec<f32> = logits.iter().map(|l| 1.0 / (1.0 + (-l).exp())).collect();
+    let mut order: Vec<usize> = (0..scores.len()).collect();
+    order.sort_by(|&a, &b| (scores[b] + bias[b]).total_cmp(&(scores[a] + bias[a])));
+    order.truncate(spec.top_k as usize);
+    let sum: f32 = order.iter().map(|&e| scores[e]).sum();
+    order
+        .into_iter()
+        .map(|e| (e, scores[e] / sum * spec.routed_scaling_factor))
+        .collect()
+}
+
+pub(super) struct Reference {
+    router: Vec<f32>,
+    bias: Vec<f32>,
+    shared_gate_up: Fp8Linear,
+    shared_down: Fp8Linear,
+}
+
+impl Reference {
+    pub(super) fn load(gpu: &Gpu, mlp: &str) -> Result<Self> {
+        Ok(Self {
+            router: u16s(&gpu.whole(&format!("{mlp}.gate.weight"))?)
+                .into_iter()
+                .map(f16_to_f32)
+                .collect(),
+            bias: f32s(&gpu.whole(&format!("{mlp}.gate.e_score_correction_bias"))?),
+            shared_gate_up: Fp8Linear::load(gpu, &format!("{mlp}.shared_experts.gate_up_proj"))?,
+            shared_down: Fp8Linear::load(gpu, &format!("{mlp}.shared_experts.down_proj"))?,
+        })
+    }
+
+    fn routing(&self, x: &[f32], spec: &Glm5MoeSpec) -> Vec<(usize, f32)> {
+        let logits = dot_rows(&self.router, x.len(), x);
+        route(&logits, &self.bias, spec)
+    }
+
+    fn shared(&self, x: &[f32], limit: f32) -> Vec<f32> {
+        let mid = mid_activation(&self.shared_gate_up.apply(x), limit);
+        self.shared_down.apply(&mid)
+    }
+}
+
+/// Per token: the picked experts and their weights.
+pub(super) type Routing = Vec<Vec<(usize, f32)>>;
+
+/// Routing and block output (shared experts plus the routed ones) of each token in f32.
+pub(super) fn reference_block(
+    reference: &Reference,
+    experts: &Nvfp4Experts,
+    x: &[Vec<f32>],
+    spec: &Glm5MoeSpec,
+    moe_inter: usize,
+) -> Result<(Routing, Vec<Vec<f32>>)> {
+    let hidden = spec.hidden_size as usize;
+    let routing: Routing = x.iter().map(|row| reference.routing(row, spec)).collect();
+    let mut expected: Vec<Vec<f32>> = x
+        .iter()
+        .map(|row| reference.shared(row, spec.swiglu_limit))
+        .collect();
+    let mut wanted: Vec<usize> = routing.iter().flatten().map(|&(e, _)| e).collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    for e in wanted {
+        let expert = experts.expert(e)?;
+        for (t, picks) in routing.iter().enumerate() {
+            let Some(&(_, weight)) = picks.iter().find(|&&(pe, _)| pe == e) else {
+                continue;
+            };
+            let mid = mid_activation(&dot_rows(&expert.w13, hidden, &x[t]), spec.swiglu_limit);
+            let down = dot_rows(&expert.w2, moe_inter, &mid);
+            for (acc, v) in expected[t].iter_mut().zip(down) {
+                *acc += weight * v;
+            }
+        }
+    }
+    Ok((routing, expected))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Test
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and its stage 1 pack (3,1,41, made on demand)"]
+fn moe_layer_matches_the_cpu_reference() -> Result<()> {
+    let checkpoint = checkpoint()?;
+    let pack_dir = test_env::require_path("GLM5_TEST_PACK_DIR")?;
+    ensure_pack(&checkpoint, &pack_dir, SPLIT, 1)?;
+    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let spec = Glm5MoeSpec::from_model_config(&cfg);
+    assert_eq!(
+        (
+            spec.num_experts,
+            spec.top_k,
+            spec.shared_inter,
+            spec.hidden_size
+        ),
+        (288, 8, 2048, 4096)
+    );
+    assert_eq!((spec.routed_scaling_factor, spec.swiglu_limit), (2.5, 10.0));
+
+    let sess = session()?;
+    let stream = sess.compute_stream();
+    let load = LoadOptions {
+        strict_plan: false,
+        ..LoadOptions::default()
+    };
+    let arena = WeightArena::load_rank(&sess, None, &pack_dir, 0, 1, &load)?;
+    // The reference reads the RAW experts; `arena` is rewritten in place by `resolve`.
+    let reference_arena = WeightArena::load_rank(&sess, None, &pack_dir, 0, 1, &load)?;
+    let gpu = Gpu {
+        sess: &sess,
+        arena: &reference_arena,
+    };
+
+    let layer = bind_prepacked(&sess, &cfg, |prepack, stream| {
+        Glm5MoeLayer::resolve(&arena, &spec, LAYER, prepack, stream)
+    })?;
+    // The routed experts of GLM are not read by the RAW fallback kernel any more.
+    assert_eq!(
+        layer.expert_layout(),
+        Some(nvfp4_prepack_layout(&sess)?),
+        "experts are not in the layout of the card"
+    );
+    let max_tokens = 24;
+    let scratch = Glm5MoeScratch::new(&sess, &spec, max_tokens)?;
+    let workspace = Glm5Workspace::new(&sess)?;
+    let mlp = format!("layers.{LAYER}.mlp");
+    let reference = Reference::load(&gpu, &mlp)?;
+    let experts = Nvfp4Experts::load(
+        &gpu,
+        &format!("{mlp}.experts"),
+        spec.hidden_size as usize,
+        cfg.moe_intermediate_size,
+    )?;
+    let hidden = spec.hidden_size as usize;
+
+    // 1 and 6 tokens take the decode kernels, 24 the grouped prefill path.
+    for tokens in [1usize, 6, 24] {
+        let host_x = activations(tokens, hidden);
+        let x_buf = upload(&sess, &host_x)?;
+        let out_buf = sess.alloc_buffer(tokens * hidden * 2)?;
+        layer.forward(
+            &Glm5Exec {
+                sess: &sess,
+                workspace: &workspace,
+                stream,
+            },
+            &scratch,
+            DevicePtr::from_buf(&x_buf),
+            DeviceMutPtr::from_buf(&out_buf),
+            tokens as i32,
+        )?;
+        ops_mem::stream_sync(stream)?;
+        let gpu_out: Vec<f32> =
+            u16s(&gpu.copy_out(DevicePtr::from_buf(&out_buf), tokens * hidden * 2)?)
+                .into_iter()
+                .map(f16_to_f32)
+                .collect();
+        let gpu_ids = gpu.copy_out(scratch.expert_ids.ptr(), tokens * 8 * 4)?;
+        let gpu_ids: Vec<i32> = gpu_ids
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
+            .collect();
+
+        let x: Vec<Vec<f32>> = host_x
+            .chunks(hidden)
+            .map(|row| row.iter().map(|&b| f16_to_f32(b)).collect())
+            .collect();
+        let (routing, expected) =
+            reference_block(&reference, &experts, &x, &spec, cfg.moe_intermediate_size)?;
+
+        // Routing: the same expert set per token (order inside a token is not defined).
+        for (t, picks) in routing.iter().enumerate() {
+            let mut want: Vec<i32> = picks.iter().map(|&(e, _)| e as i32).collect();
+            let mut got = gpu_ids[t * 8..(t + 1) * 8].to_vec();
+            want.sort_unstable();
+            got.sort_unstable();
+            assert_eq!(
+                got, want,
+                "token {t} of {tokens}: router picked other experts"
+            );
+        }
+
+        let expected: Vec<f32> = expected.into_iter().flatten().collect();
+        let rms = (expected.iter().map(|v| v * v).sum::<f32>() / expected.len() as f32).sqrt();
+        let err = (gpu_out
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| (a - b).powi(2))
+            .sum::<f32>()
+            / expected.len() as f32)
+            .sqrt();
+        let max_err = gpu_out
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        eprintln!(
+            "tokens {tokens}: reference rms {rms:.4}, error rms {err:.5} (rel {:.5}), max {max_err:.4}",
+            err / rms
+        );
+        assert!(rms > 1e-3, "reference output is degenerate");
+        assert!(
+            err / rms < 2e-2,
+            "relative rms error {} too large",
+            err / rms
+        );
+    }
+    Ok(())
+}

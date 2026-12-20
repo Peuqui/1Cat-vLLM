@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: Apache-2.0
+// Shared helpers of the GLM-5.3-Flash GPU tests: the test environment (checkpoint, packs, card),
+// number formats, arena readback, an FP8 CPU reference linear, deterministic activations and the
+// stage pack.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use onecat_ops::DeviceView;
+use onecat_ops::mem as ops_mem;
+use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatStream, Session};
+use onecat_plan::{
+    ModelConfig, PersistentScratch, PlaceFn, kda_scratch_bytes, moe_scratch_bytes, test_env,
+};
+use onecat_weights::{Glm5PackOptions, WeightArena, pack_glm5_stage};
+use rayon::prelude::*;
+
+use super::{
+    Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState, Glm5MoeScratch, Glm5MoeSpec, Glm5Workspace,
+};
+use crate::blocks::scratch_arena::ScratchArena;
+use crate::blocks::{HybridGdnPool, Nvfp4ExpertsPrepack};
+
+/// The GLM-5.3-Flash checkpoint (`GLM_CHECKPOINT_DIR`); a test that calls it is `#[ignore]`d.
+pub(crate) fn checkpoint() -> Result<PathBuf> {
+    test_env::require_path("GLM_CHECKPOINT_DIR")
+}
+
+/// A session on the test card (`GLM5_TEST_GPU`, device 0 when unset), bound to this thread.
+pub(crate) fn session() -> Result<Session> {
+    let sess = Session::new(test_env::gpu_device()?)?;
+    sess.bind_thread()?;
+    Ok(sess)
+}
+
+/// Runs `bind` (a `resolve` of layers) with the expert prepack of `sess`'s card and waits for it.
+/// The arena it binds is rewritten in place: read CPU references from a second, unbound arena.
+pub(crate) fn bind_prepacked<T>(
+    sess: &Session,
+    cfg: &ModelConfig,
+    bind: impl FnOnce(&mut Nvfp4ExpertsPrepack, OnecatStream) -> Result<T>,
+) -> Result<T> {
+    let stream = sess.compute_stream();
+    let mut prepack = Nvfp4ExpertsPrepack::new(
+        sess,
+        cfg.hidden_size as i32,
+        cfg.moe_intermediate_size as i32,
+    )?;
+    let started = std::time::Instant::now();
+    let bound = bind(&mut prepack, stream)?;
+    let layers = prepack.finish(stream)?;
+    eprintln!(
+        "expert prepack: {layers} MoE layer(s) in {:.3} s",
+        started.elapsed().as_secs_f64()
+    );
+    Ok(bound)
+}
+
+pub(crate) fn f16_to_f32(bits: u16) -> f32 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = i32::from((bits >> 10) & 0x1f);
+    let man = f32::from(bits & 0x3ff);
+    match exp {
+        0 => sign * man * 2f32.powi(-24),
+        31 => sign * f32::INFINITY,
+        _ => sign * (1.0 + man / 1024.0) * 2f32.powi(exp - 15),
+    }
+}
+
+pub(crate) fn e4m3_to_f32(byte: u8) -> f32 {
+    let sign = if byte & 0x80 != 0 { -1.0 } else { 1.0 };
+    let exp = i32::from((byte >> 3) & 0xf);
+    let man = f32::from(byte & 7);
+    if exp == 0 {
+        sign * man / 8.0 * 2f32.powi(-6)
+    } else {
+        sign * (1.0 + man / 8.0) * 2f32.powi(exp - 7)
+    }
+}
+
+pub(crate) fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+pub(crate) fn u16s(bytes: &[u8]) -> Vec<u16> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect()
+}
+
+/// MXFP8 scales: E8M0 exponent bytes `e` are exactly `2^(e - 127)`, `0` is the subnormal
+/// `2^-127` and `255` is NaN (bit-identical to the kernel's `e8m0_to_f32`).
+pub(super) fn e8m0_to_f32s(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .iter()
+        .map(|&e| match e {
+            0 => f32::from_bits(1 << 22),
+            255 => f32::NAN,
+            e => f32::from_bits(u32::from(e) << 23),
+        })
+        .collect()
+}
+
+pub(crate) fn f32s(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect()
+}
+
+/// FP16 tensor bytes as f32 values.
+pub(crate) fn f16s(bytes: &[u8]) -> Vec<f32> {
+    u16s(bytes).into_iter().map(f16_to_f32).collect()
+}
+
+/// Reads tensors of a loaded arena back to the host.
+pub(crate) struct Gpu<'a> {
+    pub(crate) sess: &'a Session,
+    pub(crate) arena: &'a WeightArena,
+}
+
+/// `len` bytes at `src` on the device, read back on the compute stream.
+pub(crate) fn copy_out(sess: &Session, src: DevicePtr, len: usize) -> Result<Vec<u8>> {
+    let mut out = vec![0u8; len];
+    ops_mem::memcpy_d2h_slice_async(&mut out, src, sess.compute_stream())?;
+    ops_mem::stream_sync(sess.compute_stream())?;
+    Ok(out)
+}
+
+impl Gpu<'_> {
+    pub(crate) fn copy_out(&self, src: DevicePtr, len: usize) -> Result<Vec<u8>> {
+        copy_out(self.sess, src, len)
+    }
+
+    /// `len` bytes of arena tensor `name`, starting at `offset`.
+    pub(crate) fn tensor(&self, name: &str, offset: usize, len: usize) -> Result<Vec<u8>> {
+        let (_, ptr) = self.arena.get(name)?;
+        self.copy_out(DevicePtr::from_raw(ptr).byte_add(offset), len)
+    }
+
+    pub(crate) fn whole(&self, name: &str) -> Result<Vec<u8>> {
+        let (meta, _) = self.arena.get(name)?;
+        self.tensor(name, 0, meta.nbytes as usize)
+    }
+}
+
+/// FP8 linear `[n, k]` with block-128 (FP32) or MXFP8 (`[n, k/32]`, E8M0 bytes) scales, dequantised
+/// row by row. The block shape follows from the scale shape, like the loader derives it.
+pub(crate) struct Fp8Linear {
+    codes: Vec<u8>,
+    scales: Vec<f32>,
+    pub(crate) n: usize,
+    pub(crate) k: usize,
+    block_n: usize,
+    block_k: usize,
+}
+
+impl Fp8Linear {
+    pub(crate) fn load(gpu: &Gpu, prefix: &str) -> Result<Self> {
+        let (meta, _) = gpu.arena.get(&format!("{prefix}.weight"))?;
+        let (scale_meta, _) = gpu.arena.get(&format!("{prefix}.weight_scale_inv"))?;
+        let (n, k) = (meta.shape[0] as usize, meta.shape[1] as usize);
+        let (scale_rows, scale_cols) = (scale_meta.shape[0] as usize, scale_meta.shape[1] as usize);
+        Ok(Self {
+            codes: gpu.whole(&format!("{prefix}.weight"))?,
+            scales: if scale_meta.dtype == OnecatDtype::ONECAT_DTYPE_UINT8 {
+                e8m0_to_f32s(&gpu.whole(&format!("{prefix}.weight_scale_inv"))?)
+            } else {
+                f32s(&gpu.whole(&format!("{prefix}.weight_scale_inv"))?)
+            },
+            n,
+            k,
+            block_n: n / scale_rows,
+            block_k: k / scale_cols,
+        })
+    }
+
+    pub(crate) fn apply(&self, x: &[f32]) -> Vec<f32> {
+        let blocks_k = self.k / self.block_k;
+        (0..self.n)
+            .into_par_iter()
+            .map(|row| {
+                let scale_row = &self.scales[(row / self.block_n) * blocks_k..][..blocks_k];
+                let codes = &self.codes[row * self.k..][..self.k];
+                codes
+                    .iter()
+                    .zip(x)
+                    .enumerate()
+                    .map(|(col, (&c, &xv))| e4m3_to_f32(c) * scale_row[col / self.block_k] * xv)
+                    .sum()
+            })
+            .collect()
+    }
+}
+
+/// Deterministic FP16 activations of magnitude ~0.1 to 2, like normalised hidden states.
+pub(crate) fn activations(tokens: usize, hidden: usize) -> Vec<u16> {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    (0..tokens * hidden)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let sign = ((state >> 63) as u16) << 15;
+            let exp = 11 + ((state >> 20) % 6) as u16;
+            sign | (exp << 10) | ((state >> 40) & 0x3ff) as u16
+        })
+        .collect()
+}
+
+/// Packs `layer_split` stage `stage` of `checkpoint` into `pack_dir` unless a pack is already there.
+pub(crate) fn ensure_pack(
+    checkpoint: &Path,
+    pack_dir: &Path,
+    layer_split: &str,
+    stage: usize,
+) -> Result<()> {
+    if pack_dir.join("rank0.1cw").is_file() {
+        return Ok(());
+    }
+    let opts = Glm5PackOptions {
+        pp_size: layer_split.split(',').count(),
+        pp_stage: stage,
+        layer_split: Some(layer_split.to_string()),
+        ..Glm5PackOptions::default()
+    };
+    pack_glm5_stage(checkpoint, pack_dir, &opts)?;
+    Ok(())
+}
+
+// Scratches that own an allocation. The stage and the runner cut theirs from the stage's scratch
+// arena; only the tests of one block at a time need a scratch of its own.
+
+impl ScratchArena {
+    /// An arena for one block on its own: `declare` places the block's buffers, all persistent, and
+    /// returns what the block cuts its views from.
+    pub(crate) fn standalone<S>(
+        sess: &Session,
+        declare: impl FnOnce(&mut PlaceFn) -> S,
+    ) -> Result<(Self, S)> {
+        let mut persistent = PersistentScratch::new();
+        let slots = declare(&mut |name, bytes, _| persistent.place(name, bytes));
+        let arena = Self::alloc(sess, &persistent.into_phases().finish())?;
+        Ok((arena, slots))
+    }
+}
+
+impl Glm5Workspace {
+    /// A workspace with an allocation of its own.
+    pub(crate) fn new(sess: &Session) -> Result<Self> {
+        Ok(Self(DeviceView::of(std::sync::Arc::new(
+            sess.alloc_buffer(Self::BYTES)?,
+        ))))
+    }
+}
+
+impl Glm5MoeScratch {
+    pub(crate) fn new(sess: &Session, spec: &Glm5MoeSpec, max_tokens: i32) -> Result<Self> {
+        let bytes = moe_scratch_bytes(
+            max_tokens as usize,
+            spec.hidden_size as usize,
+            spec.num_experts as usize,
+            spec.top_k as usize,
+            spec.shared_inter as usize,
+            spec.expert_inter as usize,
+        );
+        let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
+        Self::from_slots(&arena, max_tokens, &slots)
+    }
+}
+
+impl Glm5KdaScratch {
+    pub(crate) fn new(sess: &Session, spec: &Glm5KdaSpec, max_tokens: i32) -> Result<Self> {
+        let bytes = kda_scratch_bytes(
+            max_tokens as usize,
+            spec.num_heads as usize,
+            spec.head_dim as usize,
+        );
+        let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
+        Self::from_slots(&arena, max_tokens, &slots)
+    }
+}
+
+/// The pool of one KDA layer with `usable_slots` sequence slots and the state viewing it; the pool
+/// must outlive the state.
+pub(crate) fn kda_state(
+    sess: &Session,
+    spec: &Glm5KdaSpec,
+    usable_slots: usize,
+    stream: onecat_ops::OnecatStream,
+) -> Result<(HybridGdnPool, Glm5KdaState)> {
+    let pool = HybridGdnPool::alloc(sess, &spec.pool_config(1, usable_slots, 0), stream)?;
+    let state = Glm5KdaState::from_pool_layer(spec, &pool.layers[0], pool.phys_total_slots)?;
+    Ok((pool, state))
+}
+
+pub(crate) fn upload<T: Copy>(sess: &Session, host: &[T]) -> Result<DeviceBuffer> {
+    let buf = sess.alloc_buffer(std::mem::size_of_val(host))?;
+    ops_mem::memcpy_h2d_slice_async(DeviceMutPtr::from_buf(&buf), host, sess.compute_stream())?;
+    Ok(buf)
+}
+
+/// `silu(min(gate, limit)) * clamp(up, -limit, limit)`, the SwiGLU of the checkpoint.
+pub(crate) fn swiglu(gate: f32, up: f32, limit: f32) -> f32 {
+    silu(gate.min(limit)) * up.clamp(-limit, limit)
+}
+
+pub(crate) fn mid_activation(gate_up: &[f32], limit: f32) -> Vec<f32> {
+    let inter = gate_up.len() / 2;
+    (0..inter)
+        .map(|i| swiglu(gate_up[i], gate_up[inter + i], limit))
+        .collect()
+}
+
+#[test]
+fn e8m0_scales_match_the_kernel_at_the_edges() {
+    let v = e8m0_to_f32s(&[0, 1, 127, 254, 255]);
+    assert_eq!(v[0], 2f32.powi(-127));
+    assert_eq!(v[1], 2f32.powi(-126));
+    assert_eq!(v[2], 1.0);
+    assert_eq!(v[3], 2f32.powi(127));
+    assert!(v[4].is_nan());
+}
+
+pub(crate) fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
