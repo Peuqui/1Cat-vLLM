@@ -78,8 +78,14 @@ fn spec_matches_the_real_config() {
 fn first_stage_packs_embedding_and_a_kda_dense_layer() {
     let model = checkpoint();
     let (file, _dir) = pack(&model, "1,1,43", 0, "kda");
-    // 1 embedding + 19 attention/norm/mHC tensors + 4 dense MLP tensors (gate_up, down).
-    assert_eq!(file.tensor_names().len(), 24);
+    // 1 embedding + 19 attention/norm/mHC tensors + 4 dense MLP tensors (gate_up, down); stage 0
+    // also holds the vision tower, which `pack_glm5_vision_*` check.
+    let text_tensors = file
+        .tensor_names()
+        .into_iter()
+        .filter(|n| !n.starts_with("visual."))
+        .count();
+    assert_eq!(text_tensors, 24);
     assert_eq!(shape_of(&file, "embed_tokens.weight"), [154880, 4096]);
     assert_eq!(shape_of(&file, "layers.0.hc_attn_fn"), [24, 16384]);
     assert_eq!(
@@ -288,8 +294,9 @@ fn planned_tensors(
     tensors
 }
 
-/// Every tensor of the pack has the planner's name and byte count, none is missing or extra, and
-/// the arena is the planner's aligned sum. Returns (pack arena, planned arena).
+/// Every tensor a GLM load puts into the arena has the planner's name and byte count, none is
+/// missing or extra, and the arena is the planner's aligned sum. Returns (loaded arena, planned
+/// arena).
 fn assert_planner_matches(
     file: &OnecwFile,
     planned: &[onecat_plan::GlmPackedTensor],
@@ -298,18 +305,22 @@ fn assert_planner_matches(
         .iter()
         .map(|t| (t.name.as_str(), t.nbytes))
         .collect();
-    let mut written: Vec<(&str, u64)> = file
-        .manifest()
+    // The stage 0 pack also holds the vision tower. No GLM stage runs it, so the loader leaves it
+    // out (`vision_loaded`) and the planner's text model is all the card holds.
+    let mut loaded = file.manifest().clone();
+    let payload_bytes = loaded.data_bytes;
+    let load_vision = onecat_plan::vision_switch::vision_loaded(onecat_plan::ModelFamily::Glm5Next);
+    crate::loader_vision::drop_for_load(&mut loaded, payload_bytes, 0, load_vision);
+    let mut held: Vec<(&str, u64)> = loaded
         .tensors
         .iter()
         .map(|t| (t.name.as_str(), t.nbytes))
         .collect();
     expected.sort_unstable();
-    written.sort_unstable();
-    assert_eq!(written, expected, "tensor names or byte counts differ");
-    let arena = file.manifest().arena_bytes;
-    assert_eq!(arena, onecat_plan::glm_arena_bytes(planned));
-    (arena, onecat_plan::glm_arena_bytes(planned))
+    held.sort_unstable();
+    assert_eq!(held, expected, "tensor names or byte counts differ");
+    assert_eq!(loaded.arena_bytes, onecat_plan::glm_arena_bytes(planned));
+    (loaded.arena_bytes, onecat_plan::glm_arena_bytes(planned))
 }
 
 /// `1,44` stage 0: embedding and layer 0 (KDA with dense MLP, MXFP8 linears).
@@ -461,6 +472,99 @@ fn finished_packs_hold_the_checkpoint_expert_scales() {
             eprintln!("{tensor}: {experts} x {rows} x {groups} equal to the checkpoint");
         }
     }
+}
+
+/// The vision tower of the checkpoint, planned from safetensors headers only (no tensor data is
+/// read): stage 0 gets all 547 `visual.*` tensors (372.5 MiB), stages 1 to 4 none.
+#[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR: the GLM-5.3-Flash NVFP4 checkpoint (reads headers only)"]
+fn pack_glm5_vision_stage0_only() {
+    use crate::pack_glm5_vision::plan_vision_for_stage;
+    use crate::pack_glm5_vision::tests::{PlanTotals, totals};
+
+    let model = checkpoint();
+    let spec = parse_glm5_spec(&model).unwrap();
+    let store = RawSafetensorsStore::open(&model).unwrap();
+    let source_bytes: usize = store
+        .keys()
+        .iter()
+        .filter(|k| crate::pack_vision::is_vision_key(k))
+        .map(|k| store.meta(k).unwrap().byte_len)
+        .sum();
+
+    let stage0 = totals(&plan_vision_for_stage(&store, &spec, 0).unwrap());
+    // 76 NVFP4 linears hold their `weight_scale_2` (4 bytes) in the tensor header, not as a tensor.
+    assert_eq!(
+        stage0,
+        PlanTotals {
+            source_tensors: 547,
+            packed_tensors: 547 - 76,
+            packed_bytes: source_bytes - 76 * 4,
+            mxfp8_linears: 48,
+            nvfp4_linears: 76,
+        }
+    );
+    assert_eq!(
+        (source_bytes as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0,
+        372.5
+    );
+    for stage in 1..5 {
+        assert!(
+            plan_vision_for_stage(&store, &spec, stage)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+/// Stage 0 and stage 1 of `1,1,1,1,41` packed from the real checkpoint: only stage 0 holds
+/// `visual.*`. Reads the embedding, layers 0 and 1 and the 372.5 MiB tower from the checkpoint
+/// (heavy on a spinning disk).
+#[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR: the GLM-5.3-Flash NVFP4 checkpoint (reads the tower, the embedding and two layers)"]
+fn pack_glm5_vision_real_packs_hold_the_tower_on_stage_zero_only() {
+    let model = checkpoint();
+    let split = "1,1,1,1,41";
+    let (stage0, _dir0) = pack(&model, split, 0, "vision-s0");
+    let names = stage0.tensor_names();
+    assert_eq!(
+        names.iter().filter(|n| n.starts_with("visual.")).count(),
+        547 - 76
+    );
+    let codes = stage0
+        .tensor("visual.blocks.0.mlp.gate_proj.weight_packed")
+        .unwrap();
+    assert_eq!(
+        (codes.layout.as_str(), codes.shape.clone()),
+        ("nvfp4_raw", vec![4096, 512])
+    );
+    assert!(codes.global_scale > 0.0 && codes.global_scale != 1.0);
+    assert_eq!(
+        shape_of(&stage0, "visual.patch_embed.proj.weight"),
+        [1024, 1176]
+    );
+    assert_eq!(
+        shape_of(&stage0, "visual.downsample.weight"),
+        [4096, 4 * 1024]
+    );
+    let store = RawSafetensorsStore::open(&model).unwrap();
+    assert_eq!(
+        stage0
+            .read_tensor_bytes("visual.blocks.0.attn.qkv.weight")
+            .unwrap()
+            .unwrap(),
+        store
+            .read_tensor("model.visual.blocks.0.attn.qkv.weight")
+            .unwrap()
+    );
+    drop(stage0);
+    let (stage1, _dir1) = pack(&model, split, 1, "vision-s1");
+    assert!(
+        !stage1
+            .tensor_names()
+            .iter()
+            .any(|n| n.starts_with("visual."))
+    );
 }
 
 #[test]

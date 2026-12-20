@@ -262,18 +262,18 @@ fn load_vision_tensor_fp16(src: &dyn WeightSource, entry: &VisionTensorEntry) ->
 }
 
 #[inline]
-fn is_vision_key(name: &str) -> bool {
+pub(crate) fn is_vision_key(name: &str) -> bool {
     name.starts_with("model.visual.") || name.starts_with("visual.")
 }
 
 #[inline]
-fn canonicalize_vision_name(src_name: &str) -> String {
+pub(crate) fn canonicalize_vision_name(src_name: &str) -> String {
     src_name
         .strip_prefix("model.visual.")
         .map_or_else(|| src_name.to_string(), |rest| format!("visual.{rest}"))
 }
 
-fn normalize_vision_shape(canon_name: &str, shape: &[usize]) -> Result<Vec<i64>> {
+pub(crate) fn normalize_vision_shape(canon_name: &str, shape: &[usize]) -> Result<Vec<i64>> {
     if canon_name == "visual.patch_embed.proj.weight" && shape.len() >= 4 {
         let mut patch_dim = 1usize;
         for &d in &shape[1..] {
