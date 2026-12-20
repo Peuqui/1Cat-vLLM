@@ -302,3 +302,39 @@ fn a_plan_without_room_for_kv_names_the_stage_and_its_card() {
         "{err}"
     );
 }
+
+#[test]
+fn a_loaded_stage_recounts_its_blocks_from_the_real_arena() -> anyhow::Result<()> {
+    let plan = five_card_plan(4096)?;
+    let stage = &plan.pp_stages.as_ref().expect("pipeline plan").stages[2];
+    // The stage's own count is what its estimate leaves; the shared plan carries the bottleneck's.
+    assert!(stage.num_kv_blocks.unwrap() > plan.vram.num_kv_blocks);
+    let free_estimated = stage.usable_vram_bytes - stage.estimated_weights_bytes;
+    let at_estimate = stage.for_loaded_stage(stage.estimated_weights_bytes, free_estimated)?;
+    assert_eq!(at_estimate, stage.num_kv_blocks.unwrap());
+
+    // A larger arena than estimated costs blocks: take a quarter of the stage's KV bytes.
+    let quarter = stage.num_kv_blocks.unwrap() as u64 * stage.kv_block_bytes / 4;
+    let arena = stage.estimated_weights_bytes + quarter;
+    let loaded = stage.for_loaded_stage(arena, free_estimated - quarter)?;
+    assert!(loaded < at_estimate);
+    let lost = (at_estimate - loaded) as u64 * stage.kv_block_bytes;
+    assert!(lost + stage.kv_block_bytes > quarter && lost < quarter + stage.kv_block_bytes);
+
+    // Memory taken by another process after planning lowers the count further.
+    let squeezed = stage.for_loaded_stage(arena, free_estimated - 2 * quarter)?;
+    assert!(squeezed < loaded);
+    Ok(())
+}
+
+#[test]
+fn a_loaded_stage_that_cannot_carry_the_minimum_fails() -> anyhow::Result<()> {
+    let plan = five_card_plan(4096)?;
+    let stage = &plan.pp_stages.as_ref().expect("pipeline plan").stages[2];
+    let error = stage
+        .for_loaded_stage(stage.usable_vram_bytes, 0)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("stage 2 (GPU 4)"), "{error}");
+    Ok(())
+}
