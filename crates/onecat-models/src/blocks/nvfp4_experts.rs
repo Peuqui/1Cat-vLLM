@@ -12,6 +12,7 @@ use std::time::Instant;
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatQuantLayout, OnecatStream, Session};
+use onecat_plan::Nvfp4Scales;
 use onecat_weights::nvfp4_layout::{Nvfp4ExpertShape, Nvfp4ExpertStage, Nvfp4ExpertTarget};
 use tracing::info;
 
@@ -50,13 +51,15 @@ impl Nvfp4ExpertsPrepack {
         self.target
     }
 
-    /// Rewrites the RAW experts of one layer in place; queued on `stream`.
+    /// Rewrites the RAW experts of one layer in place (scales in the format `scale_format`, before and
+    /// after); queued on `stream`.
     pub fn prepack_layer(
         &mut self,
         experts: &Nvfp4ExpertPtrs,
         num_experts: i32,
         hidden_size: i32,
         inter_size: i32,
+        scale_format: Nvfp4Scales,
         stream: OnecatStream,
     ) -> Result<()> {
         let as_mut = |ptr: DevicePtr| DeviceMutPtr::from_raw_u64(ptr.as_u64());
@@ -85,6 +88,7 @@ impl Nvfp4ExpertsPrepack {
                     n_rows,
                     k_cols,
                     is_w13,
+                    scales: scale_format,
                 },
                 OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW,
                 self.target,
@@ -193,6 +197,7 @@ mod tests {
             experts,
             hidden,
             inter,
+            Nvfp4Scales::Fp8,
             stream,
         )?;
         assert_eq!(prepack.finish(stream)?, 1);
@@ -201,3 +206,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "nvfp4_experts_s6_tests.rs"]
+mod s6_tests;

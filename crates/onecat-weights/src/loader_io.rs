@@ -13,12 +13,14 @@ use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatError, OnecatQuantLayout,
     OnecatStatus, Session, stream_sync,
 };
+use onecat_plan::QPN2_EXPERT_SCALES;
 use tracing::{debug, warn};
 
 use crate::format::OnecwTensorMeta;
 use crate::loader::LoadedTensor;
 use crate::nvfp4_layout::{
     Nvfp4ExpertShape, Nvfp4ExpertStage, Nvfp4ExpertTarget, nvfp4_prepack_layout,
+    require_expert_scales,
 };
 
 #[inline]
@@ -560,6 +562,8 @@ fn repack_nvfp4_experts(
         let Some(sc) = tensors.get(&scales_name) else {
             bail!("NVFP4 experts '{}' have no '{scales_name}'", tm.name);
         };
+        // The QPN2 conversion reads the FP8 raster; six-bit planes come only as RAW (GLM).
+        require_expert_scales(sc, QPN2_EXPERT_SCALES)?;
         items.push(Item {
             codes_name: tm.name.clone(),
             scales_name,
@@ -596,6 +600,7 @@ fn repack_nvfp4_experts(
                 n_rows: item.n,
                 k_cols: item.k,
                 is_w13: false,
+                scales: QPN2_EXPERT_SCALES,
             },
             OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2,
             target,
@@ -720,7 +725,11 @@ mod tests {
                     name: m.name.clone(),
                     offset: m.offset,
                     nbytes: m.nbytes,
-                    dtype: OnecatDtype::ONECAT_DTYPE_UINT8,
+                    dtype: if m.name.ends_with(".weight_scale") {
+                        OnecatDtype::ONECAT_DTYPE_FP8_E4M3
+                    } else {
+                        OnecatDtype::ONECAT_DTYPE_UINT8
+                    },
                     ggml_type: None,
                     layout: OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2,
                     shape: m.shape.clone(),
