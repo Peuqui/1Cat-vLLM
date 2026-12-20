@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.1.0 — Six-bit scale planes (scale_format 1) for the V100 VEC4 W13
+// 1Cat-vLLM 2.0.0 — Six-bit scale planes (scale_format 1) for the V100 VEC4 W13
 // decode kernel.
 //
 // A scale byte is reconstructed as `row_base + delta` with `delta` in 0..63
@@ -24,13 +24,11 @@
 //     word 2  H   groups g0+0..g0+7 : gate high bits (delta >> 4, two bits) of
 //                                     group g0+j at bit 2j, up high bits at 2j+16
 //
-// The byte count of a tile equals the raw FP8 raster of the same rows
-// (64 * (1 + 3G/4) = 64 + 48G per tile), so an expert keeps its size.
+// A tile takes the bytes of the codec's raw planes for the same 64 rows
+// (64 * (1 + 3G/4) = 64 + 48G), a quarter fewer than the FP8 raster (64 * G).
 // A warp of the kernel owns `iters * 2` consecutive groups, so `iters` must be a
 // multiple of 4 (whole chunks): H % 1024 == 0.
 #pragma once
-
-#include <type_traits>
 
 #include "skinny_moe_nvfp4_common.cuh"
 

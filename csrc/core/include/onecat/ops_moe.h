@@ -350,8 +350,8 @@ OnecatStatus onecat_moe_nvfp4_qpn_prepack(
 
 // Scale format of the NVFP4 expert block scales (`scale_format` field of the
 // descriptors below). 0 = FP8 E4M3 raster, one byte per 16 weights (default).
-// 1 = six-bit planes in the card order (base + 6-bit delta per row, same bytes
-// per expert, see kernels/moe/skinny_moe_nvfp4_s6.cuh). A kernel that cannot read
+// 1 = six-bit planes in the card order (base + 6-bit delta per row, a quarter
+// fewer bytes than the FP8 raster, see kernels/moe/skinny_moe_nvfp4_s6.cuh). A kernel that cannot read
 // a format returns ONECAT_ERR_INVALID_ARG.
 #define ONECAT_NVFP4_SCALES_FP8 0
 #define ONECAT_NVFP4_SCALES_S6_PLANES 1

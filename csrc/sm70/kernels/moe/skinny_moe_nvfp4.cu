@@ -489,14 +489,17 @@ OnecatStatus launch_skinny_nvfp4_w13_ex(const OnecatMoeSkinnyNvfp4W13Desc* d,
   auto* inter = static_cast<half*>(d->inter_slots);
 
   if (d->vec4_interleaved && (H % 256) == 0 && d->num_tokens <= 512) {
+#if !defined(ONECAT_TARGET_SM75)
     if (d->scale_format == ONECAT_NVFP4_SCALES_S6_PLANES) {
       // Only the runtime-K instance: the H 2048 / top-8 specialisation spills two
       // registers with planes (lmem must stay 0), and GLM runs H 4096 anyway.
+      // Volta library only: `reads_planes` rejects planes on Turing before this.
       return launch_nvfp4_w13_vec4_dispatch<0, 0, ONECAT_NVFP4_SCALES_S6_PLANES>(
           grid, d->num_tokens, qc, qs, d->w13_gscales, d->w13_global_scale_host, x,
           inter, d->perm, d->gids, d->goff, H, I, tk, d->swiglu_limit, activation,
           cs);
     }
+#endif
     if (H == 2048 && tk == 8) {
       return launch_nvfp4_w13_vec4_dispatch<8, 8, ONECAT_NVFP4_SCALES_FP8>(
           grid, d->num_tokens, qc, qs, d->w13_gscales, d->w13_global_scale_host,
