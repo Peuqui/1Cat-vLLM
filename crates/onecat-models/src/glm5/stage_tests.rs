@@ -112,6 +112,7 @@ impl StepBuffers {
             num_seqs: 1,
             num_tokens: tokens as i32,
             max_blocks_per_seq: BLOCK_TABLE.len() as i32,
+            kda_replay: None,
         }
     }
 
