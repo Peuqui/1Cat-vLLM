@@ -15,6 +15,10 @@ pub mod fixtures;
 mod generic_budget;
 mod glimmer_budget;
 mod glm_scratch;
+mod glm_scratch_layout;
+mod glm_scratch_steps;
+#[cfg(test)]
+mod glm_scratch_steps_tests;
 mod glm_weights;
 pub mod host_kv_budget;
 mod host_resident;
@@ -34,6 +38,9 @@ pub use prefix_budget::compute_dynamic_prefix_gdn_slots_plan;
 mod quantized_layers;
 mod qwen4_budget;
 pub mod scheduler_config;
+mod scratch_layout;
+#[cfg(test)]
+mod scratch_layout_tests;
 pub mod state_pool_budget;
 pub mod vision_switch;
 mod vram_budget;
@@ -53,7 +60,18 @@ pub use deepseek_layout::{
     dsv41_compress_ratio, dsv41_default_pp_split, dsv41_is_kv_source, dsv41_kv_source_of,
     dsv41_stage_comp_cache_ratios,
 };
-pub use glm_scratch::{GLM_HC_MIX_COLS, GLM_HC_SCALES, GLM_HC_STREAMS, GLM_KDA_GATE_RANK};
+pub use glm_scratch::{
+    GLM_ATTN_WORKSPACE_BYTES, GLM_HC_MIX_COLS, GLM_HC_SCALES, GLM_HC_STREAMS,
+    GLM_INDEXER_SCORE_BYTES, GLM_KDA_GATE_RANK, GLM_PHASE_DENSE, GLM_PHASE_EMBED, GLM_PHASE_HEAD,
+    GLM_PHASE_KDA, GLM_PHASE_MLA, GLM_PHASE_MOE, GLM_WORKSPACE_BYTES, GlmHeadScratchBytes,
+    GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, GlmStageScratchLayout,
+    GlmStageScratchSlots, HcScratchBytes, HcScratchSlots, IndexerDims, IndexerOwned,
+    IndexerScratchBytes, IndexerScratchSlots, KdaScratchBytes, KdaScratchSlots, MlaDims,
+    MlaScratchBytes, MlaScratchSlots, MlpScratchBytes, MlpScratchSlots, MoeScratchBytes,
+    MoeScratchSlots, PlaceFn, glm_head_scratch_bytes, glm_stage_scratch_bytes, hc_scratch_bytes,
+    indexer_row_width, indexer_scores_bytes, indexer_scratch_bytes, indexer_topk_pools,
+    kda_bfg_width, kda_scratch_bytes, mla_scratch_bytes, mlp_scratch_bytes, moe_scratch_bytes,
+};
 pub use glm_weights::{
     GLM5_DRAFTER_EMBEDDING, GLM5_DRAFTER_SIDECAR, GlmPackedTensor, ONECW_TENSOR_ALIGN,
     glm_arena_bytes, glm_embedding_tensor, glm_expert_scale_shape, glm_head_tensors,
@@ -79,6 +97,10 @@ pub use scheduler_config::{
     DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind,
     MAX_PREFIX_STATE_VRAM_RATIO, MAX_SCHEDULE_CONSERVATIVENESS, MIN_PREFIX_STATE_VRAM_RATIO,
     PdRole, RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
+};
+pub use scratch_layout::{
+    PersistentScratch, PhasedScratch, SCRATCH_ALIGN, ScratchLayout, ScratchLife, ScratchPhase,
+    ScratchPlacement, ScratchSlot, ScratchSteps, scratch_aligned,
 };
 pub use state_pool_budget::{
     MAX_L1_LARGE_STATE_SLOTS, MAX_L1_SMALL_STATE_SLOTS, MAX_L2_HOST_STATE_SLOTS, PrefixStateBudget,
