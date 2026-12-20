@@ -42,7 +42,7 @@ pub mod vision_input;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -114,7 +114,7 @@ pub struct ServeState {
 pub type AppState = ServeState;
 
 impl ServeState {
-    pub fn new(engine: Arc<OnecatEngine>, served_name: String) -> Self {
+    pub fn new(engine: Arc<OnecatEngine>, served_name: String) -> Result<Self> {
         Self::with_ops(engine, served_name, ServeOpsConfig::default())
     }
 
@@ -122,7 +122,7 @@ impl ServeState {
         engine: Arc<OnecatEngine>,
         served_name: String,
         ops_cfg: ServeOpsConfig,
-    ) -> Self {
+    ) -> Result<Self> {
         let model_cfg = engine.model_config();
         let family_str = model_cfg.family.as_str();
         let arch_hint =
@@ -135,7 +135,8 @@ impl ServeState {
             &served_name,
         ));
         let parser_family = ParserFamily::detect(arch_hint, &served_name);
-        let vision_meta = VisionModelMetadata::from_model_dirs(&cfg.model_path, &cfg.pack_dir);
+        let vision_meta = VisionModelMetadata::from_model_dirs(&cfg.model_path, &cfg.pack_dir)
+            .context("failed to resolve the vision metadata of the model")?;
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())
@@ -177,7 +178,7 @@ impl ServeState {
             request_timeout_secs = ops.config.request_timeout_secs,
             "initialized onecat-serve state"
         );
-        Self {
+        Ok(Self {
             engine,
             served_name,
             chat_renderer,
@@ -194,7 +195,7 @@ impl ServeState {
             eos_token_ids,
             grammar_factory: Arc::new(OnceLock::new()),
             qwen4_tool_factory: Arc::new(OnceLock::new()),
-        }
+        })
     }
 
     pub fn with_parser_family(mut self, parser_family: ParserFamily) -> Self {
@@ -313,12 +314,12 @@ pub fn build_router_from_state(state: ServeState) -> Router {
     apply_ops_layers(router, ops)
 }
 
-pub fn build_router_with_name(engine: Arc<OnecatEngine>, served_name: String) -> Router {
-    let state = ServeState::new(engine, served_name);
-    build_router_from_state(state)
+pub fn build_router_with_name(engine: Arc<OnecatEngine>, served_name: String) -> Result<Router> {
+    let state = ServeState::new(engine, served_name)?;
+    Ok(build_router_from_state(state))
 }
 
-pub fn build_router(engine: Arc<OnecatEngine>) -> Router {
+pub fn build_router(engine: Arc<OnecatEngine>) -> Result<Router> {
     let served_name = engine.served_name();
     build_router_with_name(engine, served_name)
 }
@@ -358,7 +359,7 @@ pub async fn serve_http_with_ops(
     ops_cfg: ServeOpsConfig,
 ) -> Result<()> {
     pd_api::attach_pd_client_if_configured(&engine, &ops_cfg)?;
-    let state = ServeState::with_ops(engine, served_name.clone(), ops_cfg);
+    let state = ServeState::with_ops(engine, served_name.clone(), ops_cfg)?;
     let ops = Arc::clone(&state.ops);
     let app = build_router_from_state(state);
     let listener = TcpListener::bind((host, port)).await?;
