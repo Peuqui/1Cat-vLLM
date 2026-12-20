@@ -20,12 +20,13 @@ using onecat::sm70::hc_detail::round_f32_to_bf16_rne;
 using onecat::sm70::hc_detail::silu_f32;
 
 // Row scale of every SwiGLU variant (the single source): the smallest power of two that is at least
-// 1 and at least max / 32752, and its inverse. The maximum is a BF16 value, so max / 32752 never lies
+// `min_row_scale` and at least max / 32752, and its inverse. The maximum is a BF16 value, so max / 32752 never lies
 // on a power of two and the multiplication by the reciprocal rounds to the same power of two as the
 // division. A row whose maximum is infinite gets scale inf and inverse 0 (the exponent subtraction
 // would wrap to a negative number).
-__device__ __forceinline__ void silu_row_scale(float row_max, float* out_scale, float* out_inv_scale) {
-  const float ratio = fmaxf(row_max * (1.0f / 32752.0f), 1.0f);
+__device__ __forceinline__ void silu_row_scale(float row_max, float min_row_scale, float* out_scale,
+                                               float* out_inv_scale) {
+  const float ratio = fmaxf(row_max * (1.0f / 32752.0f), min_row_scale);
   const uint32_t pow2_bits = (__float_as_uint(ratio) + 0x007fffffu) & 0xff800000u;
   *out_scale = __uint_as_float(pow2_bits);
   *out_inv_scale = (pow2_bits >= 0x7f800000u) ? 0.0f : __uint_as_float(0x7f000000u - pow2_bits);
@@ -36,7 +37,7 @@ __device__ __forceinline__ void silu_row_scale(float row_max, float* out_scale, 
 __global__ __launch_bounds__(256, 4) void qwen4_dflash2_silu_mul_sm70_kernel(
     const __half* __restrict__ gate_up, __half* __restrict__ out,
     float* __restrict__ out_row_scales, int32_t num_tokens, int32_t n_cols,
-    float gate_up_scale) {
+    float gate_up_scale, float min_row_scale) {
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   if (row >= num_tokens) {
     return;
@@ -85,7 +86,7 @@ __global__ __launch_bounds__(256, 4) void qwen4_dflash2_silu_mul_sm70_kernel(
         mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, offset));
       }
       if (lane == 0) {
-        silu_row_scale(mx, out_row_scales + row, &s_inv_scale);
+        silu_row_scale(mx, min_row_scale, out_row_scales + row, &s_inv_scale);
       }
     }
     __syncthreads();
@@ -126,7 +127,7 @@ __global__ __launch_bounds__(256, 4) void qwen4_dflash2_silu_mul_sm70_kernel(
       mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, offset));
     }
     if (lane == 0) {
-      silu_row_scale(mx, out_row_scales + row, &s_inv_scale);
+      silu_row_scale(mx, min_row_scale, out_row_scales + row, &s_inv_scale);
     }
   }
   __syncthreads();
@@ -149,7 +150,7 @@ __global__
 __launch_bounds__(256, 4) void qwen4_dflash2_silu_mul_vec8_sm70_kernel(
     const __half* __restrict__ gate_up, __half* __restrict__ out,
     float* __restrict__ out_row_scales, int32_t num_tokens, int32_t n_cols,
-    float gate_up_scale) {
+    float gate_up_scale, float min_row_scale) {
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   if (row >= num_tokens) return;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
@@ -208,7 +209,7 @@ __launch_bounds__(256, 4) void qwen4_dflash2_silu_mul_vec8_sm70_kernel(
       mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, offset));
     }
     if (lane == 0) {
-      silu_row_scale(mx, out_row_scales + row, &s_inv_scale);
+      silu_row_scale(mx, min_row_scale, out_row_scales + row, &s_inv_scale);
     }
   }
   __syncthreads();
@@ -223,17 +224,20 @@ __launch_bounds__(256, 4) void qwen4_dflash2_silu_mul_vec8_sm70_kernel(
 
 // Launches the reference on `stream` (any n_cols, any alignment), dispatched as origin/main did.
 inline OnecatStatus launch(const void* gate_up, void* out, void* out_row_scales, int32_t num_tokens,
-                           int32_t n_cols, float gate_up_scale, OnecatStream stream) {
+                           int32_t n_cols, float gate_up_scale, float min_row_scale,
+                           OnecatStream stream) {
   const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   if (n_cols <= 2048 && (n_cols & 7) == 0 && (reinterpret_cast<uintptr_t>(gate_up) & 15u) == 0u &&
       (reinterpret_cast<uintptr_t>(out) & 15u) == 0u) {
     qwen4_dflash2_silu_mul_vec8_sm70_kernel<<<num_tokens, 256, 0, cu_stream>>>(
         static_cast<const __half*>(gate_up), static_cast<__half*>(out),
-        static_cast<float*>(out_row_scales), num_tokens, n_cols, gate_up_scale);
+        static_cast<float*>(out_row_scales), num_tokens, n_cols, gate_up_scale,
+        min_row_scale);
   } else {
     qwen4_dflash2_silu_mul_sm70_kernel<<<num_tokens, 256, 0, cu_stream>>>(
         static_cast<const __half*>(gate_up), static_cast<__half*>(out),
-        static_cast<float*>(out_row_scales), num_tokens, n_cols, gate_up_scale);
+        static_cast<float*>(out_row_scales), num_tokens, n_cols, gate_up_scale,
+        min_row_scale);
   }
   return onecat::detail::check_cuda(cudaGetLastError(), "dflash2_silu_reference::launch");
 }
