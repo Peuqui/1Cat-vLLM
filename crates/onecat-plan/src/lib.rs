@@ -7,12 +7,15 @@ pub mod backend;
 pub mod capabilities;
 mod capacity;
 pub mod config;
+mod config_detect;
 pub mod deepseek_layout;
 mod device_probe;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixtures;
 mod generic_budget;
 mod glimmer_budget;
+mod glm_scratch;
+mod glm_weights;
 pub mod host_kv_budget;
 mod host_resident;
 pub mod inkling2_layout;
@@ -28,6 +31,7 @@ mod prefix_budget;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_env;
 pub use prefix_budget::compute_dynamic_prefix_gdn_slots_plan;
+mod quantized_layers;
 mod qwen4_budget;
 pub mod scheduler_config;
 pub mod state_pool_budget;
@@ -49,6 +53,12 @@ pub use deepseek_layout::{
     dsv41_compress_ratio, dsv41_default_pp_split, dsv41_is_kv_source, dsv41_kv_source_of,
     dsv41_stage_comp_cache_ratios,
 };
+pub use glm_scratch::{GLM_HC_MIX_COLS, GLM_HC_SCALES, GLM_HC_STREAMS, GLM_KDA_GATE_RANK};
+pub use glm_weights::{
+    GLM5_DRAFTER_EMBEDDING, GLM5_DRAFTER_SIDECAR, GlmPackedTensor, ONECW_TENSOR_ALIGN,
+    glm_arena_bytes, glm_embedding_tensor, glm_expert_scale_shape, glm_head_tensors,
+    glm_layer_tensors,
+};
 pub use host_kv_budget::{
     HostKvPlan, HostKvTierMode, compact_kv_page_bytes, kv_replica_group_size,
     qsa_idx_bytes_per_virtual_block,
@@ -64,6 +74,7 @@ pub use plan::{
     ContextCapacityBounds, DEFAULT_GRAPH_BUCKETS, KernelSelection, SM70ExecutionPlan, VramBudget,
 };
 pub use pp_stages::{PpStage, PpStagePlan, StageLayers, pipeline_layer_split};
+pub use quantized_layers::{FP8_BLOCK, LinearFormat, MXFP8_BLOCK_K, QuantizedLayers};
 pub use scheduler_config::{
     DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind,
     MAX_PREFIX_STATE_VRAM_RATIO, MAX_SCHEDULE_CONSERVATIVENESS, MIN_PREFIX_STATE_VRAM_RATIO,

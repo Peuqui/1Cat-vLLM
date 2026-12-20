@@ -10,7 +10,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::layer_types::parse_layer_types;
+use crate::config_detect::{detect_family, detect_quant_scheme};
+use crate::layer_types::{parse_dense_mlp_layers, parse_layer_types};
+use crate::quantized_layers::QuantizedLayers;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -103,6 +105,11 @@ pub struct ModelConfig {
     pub quant_scheme: QuantScheme,
     #[serde(default)]
     pub quant_bits_per_weight: f32,
+    /// Per-module weight formats of the checkpoint (`quantization_config.quantized_layers`).
+    /// Read for GLM-5.3 only, whose packer writes each tensor in its own format; empty for the
+    /// other families, which `quant_scheme` describes as a whole.
+    #[serde(default)]
+    pub quantized_layers: QuantizedLayers,
     pub vocab_size: usize,
     #[serde(default)]
     pub unpadded_vocab_size: usize,
@@ -137,6 +144,34 @@ pub struct ModelConfig {
     pub linear_key_head_dim: usize,
     pub linear_value_head_dim: usize,
     pub linear_conv_kernel_dim: usize,
+    /// mHC (`hc_eps`) epsilon and Sinkhorn iterations (`hc_sinkhorn_iters`); 0 without mHC.
+    #[serde(default)]
+    pub hc_eps: f32,
+    #[serde(default)]
+    pub hc_sinkhorn_iters: usize,
+    /// Floor of the KDA decay gate (`linear_attn_config.gate_lower_bound`; 0.0 for other families).
+    #[serde(default)]
+    pub kda_gate_lower_bound: f32,
+    /// MLA geometry (`q_lora_rank`, `kv_lora_rank`, `qk_nope_head_dim`, `v_head_dim`; 0 for
+    /// families without MLA).
+    #[serde(default)]
+    pub mla_q_lora_rank: usize,
+    #[serde(default)]
+    pub mla_kv_lora_rank: usize,
+    #[serde(default)]
+    pub mla_qk_nope_head_dim: usize,
+    #[serde(default)]
+    pub mla_v_head_dim: usize,
+    /// Sparse indexer of the MLA layers (`index_topk`, `index_head_dim`, `index_n_heads`,
+    /// `index_kpool`: tokens per pooled key; 0 when absent).
+    #[serde(default)]
+    pub index_topk: usize,
+    #[serde(default)]
+    pub index_head_dim: usize,
+    #[serde(default)]
+    pub index_n_heads: usize,
+    #[serde(default)]
+    pub index_kpool: usize,
 
     // MoE parameters
     pub num_experts: usize,
@@ -144,7 +179,18 @@ pub struct ModelConfig {
     pub moe_intermediate_size: usize,
     pub shared_expert_intermediate_size: usize,
     pub norm_topk_prob: bool,
+    /// Multiplier on the normalised routed-expert weights (`routed_scaling_factor`; 1.0 if absent).
+    #[serde(default = "default_routed_scaling_factor")]
+    pub routed_scaling_factor: f32,
+    /// SwiGLU clamp limit of routed and shared experts (`swiglu_limit`; 0.0 = no clamp).
+    #[serde(default)]
+    pub swiglu_limit: f32,
     pub decoder_sparse_step: usize,
+    /// Per layer: `true` when the feed-forward block is dense (`mlp_layer_types` of GLM-5.3 lists
+    /// its first layers as dense); empty when the config has no such list (every layer follows
+    /// `num_experts`).
+    #[serde(default)]
+    pub dense_mlp_layers: Vec<bool>,
     /// Enables default MoE Decode Context Parallelism (DCP) when `num_kv_heads < tp_size`.
     /// Defaults to `true`; can be explicitly disabled via `"dcp_enabled": false` in config.json.
     #[serde(default = "default_dcp_enabled")]
@@ -399,11 +445,44 @@ impl ModelConfig {
         let layer_types =
             parse_layer_types(root, text, num_hidden_layers, family, is_hybrid_qwen35)?;
 
-        let linear_num_key_heads = get_usize(text, "linear_num_key_heads", 16);
-        let linear_num_value_heads = get_usize(text, "linear_num_value_heads", 48);
-        let linear_key_head_dim = get_usize(text, "linear_key_head_dim", 128);
-        let linear_value_head_dim = get_usize(text, "linear_value_head_dim", 128);
-        let linear_conv_kernel_dim = get_usize(text, "linear_conv_kernel_dim", 4);
+        // GLM-5.3 keeps its KDA numbers in `linear_attn_config`: key and value heads are the same.
+        let kda = text
+            .get("linear_attn_config")
+            .filter(|_| family == ModelFamily::Glm5Next);
+        let linear_source = kda.unwrap_or(text);
+        let (heads_key, heads_value, dim_key, dim_value, conv_key) = if kda.is_some() {
+            (
+                "num_heads",
+                "num_heads",
+                "head_dim",
+                "head_dim",
+                "short_conv_kernel_size",
+            )
+        } else {
+            (
+                "linear_num_key_heads",
+                "linear_num_value_heads",
+                "linear_key_head_dim",
+                "linear_value_head_dim",
+                "linear_conv_kernel_dim",
+            )
+        };
+        let linear_num_key_heads = get_usize(linear_source, heads_key, 16);
+        let linear_num_value_heads = get_usize(linear_source, heads_value, 48);
+        let linear_key_head_dim = get_usize(linear_source, dim_key, 128);
+        let linear_value_head_dim = get_usize(linear_source, dim_value, 128);
+        let linear_conv_kernel_dim = get_usize(linear_source, conv_key, 4);
+        let kda_gate_lower_bound = get_f64(linear_source, "gate_lower_bound", 0.0) as f32;
+        let mla_q_lora_rank = get_usize(text, "q_lora_rank", 0);
+        let mla_kv_lora_rank = get_usize(text, "kv_lora_rank", 0);
+        let mla_qk_nope_head_dim = get_usize(text, "qk_nope_head_dim", 0);
+        let mla_v_head_dim = get_usize(text, "v_head_dim", 0);
+        let index_topk = get_usize(text, "index_topk", 0);
+        let index_head_dim = get_usize(text, "index_head_dim", 0);
+        let index_n_heads = get_usize(text, "index_n_heads", 0);
+        let index_kpool = get_usize(text, "index_kpool", 0);
+        let hc_eps = get_f64(text, "hc_eps", 0.0) as f32;
+        let hc_sinkhorn_iters = get_usize(text, "hc_sinkhorn_iters", 0);
 
         let num_experts_per_tok =
             get_usize(text, "num_experts_per_tok", get_usize(text, "top_k", 8));
@@ -416,13 +495,30 @@ impl ModelConfig {
                 512
             },
         );
-        let shared_expert_intermediate_size =
-            get_usize(text, "shared_expert_intermediate_size", 512);
+        // A GLM-5.3 checkpoint states its shared experts as a count of `moe_intermediate_size`
+        // blocks. Every other family keeps the default it had: a DeepSeek-V4 config carries
+        // `n_shared_experts` too, and its plans must not change with this key.
+        let glm_shared_experts = text
+            .get("n_shared_experts")
+            .and_then(|v| v.as_u64())
+            .filter(|_| family == ModelFamily::Glm5Next);
+        let default_shared_inter = match glm_shared_experts {
+            Some(n) => moe_intermediate_size * n as usize,
+            None => 512,
+        };
+        let shared_expert_intermediate_size = get_usize(
+            text,
+            "shared_expert_intermediate_size",
+            default_shared_inter,
+        );
+        let routed_scaling_factor = get_f64(text, "routed_scaling_factor", 1.0) as f32;
+        let swiglu_limit = get_f64(text, "swiglu_limit", 0.0) as f32;
         let norm_topk_prob = text
             .get("norm_topk_prob")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
         let decoder_sparse_step = get_usize(text, "decoder_sparse_step", 1);
+        let dense_mlp_layers = parse_dense_mlp_layers(text, num_hidden_layers)?;
         let dcp_enabled = text
             .get("dcp_enabled")
             .or_else(|| root.get("dcp_enabled"))
@@ -450,6 +546,11 @@ impl ModelConfig {
         }
 
         let (quant_scheme, quant_bits_per_weight) = detect_quant_scheme(root, text);
+        let quantized_layers = if family == ModelFamily::Glm5Next {
+            QuantizedLayers::parse(root, text, num_hidden_layers)?
+        } else {
+            QuantizedLayers::default()
+        };
 
         let bos_token_id = text
             .get("bos_token_id")
@@ -475,6 +576,7 @@ impl ModelConfig {
             model_type,
             quant_scheme,
             quant_bits_per_weight,
+            quantized_layers,
             vocab_size,
             unpadded_vocab_size,
             hidden_size,
@@ -502,12 +604,26 @@ impl ModelConfig {
             linear_key_head_dim,
             linear_value_head_dim,
             linear_conv_kernel_dim,
+            hc_eps,
+            hc_sinkhorn_iters,
+            kda_gate_lower_bound,
+            mla_q_lora_rank,
+            mla_kv_lora_rank,
+            mla_qk_nope_head_dim,
+            mla_v_head_dim,
+            index_topk,
+            index_head_dim,
+            index_n_heads,
+            index_kpool,
             num_experts,
             num_experts_per_tok,
             moe_intermediate_size,
             shared_expert_intermediate_size,
             norm_topk_prob,
+            routed_scaling_factor,
+            swiglu_limit,
             decoder_sparse_step,
+            dense_mlp_layers,
             dcp_enabled,
             mtp_num_hidden_layers,
             hybrid_layer_pattern: String::new(),
@@ -577,159 +693,15 @@ impl ModelConfig {
 fn default_dcp_enabled() -> bool {
     true
 }
-
-fn detect_family(arch: &str, model_type: &str, num_experts: usize) -> ModelFamily {
-    let a = arch.to_ascii_lowercase();
-    let m = model_type.to_ascii_lowercase();
-    if a.contains("mistral5")
-        || m.contains("mistral5")
-        || a.contains("nemochonk")
-        || m.contains("nemochonk")
-    {
-        ModelFamily::Mistral5
-    } else if a.contains("glm5") || m.contains("glm5") {
-        ModelFamily::Glm5Next
-    } else if a.contains("gemma4") || m.contains("gemma4") {
-        ModelFamily::Gemma4
-    } else if a.contains("muse_glimmer")
-        || a.contains("museglimmer")
-        || m.contains("muse_glimmer")
-        || m.contains("museglimmer")
-    {
-        ModelFamily::MuseGlimmer
-    } else if a.contains("qwen4")
-        || m.contains("qwen4")
-        || ((a.contains("qwen3_5")
-            || a.contains("qwen3_6")
-            || m.contains("qwen3_5")
-            || m.contains("qwen3_6"))
-            && num_experts > 0)
-    {
-        ModelFamily::Qwen4Moe
-    } else if a.contains("deepseek") || m.contains("deepseek") {
-        ModelFamily::DeepseekV41
-    } else if a.contains("inkling") || m.contains("inkling") {
-        ModelFamily::Inkling2
-    } else {
-        ModelFamily::Qwen35Dense
-    }
-}
-
-fn detect_quant_scheme(root: &Value, text: &Value) -> (QuantScheme, f32) {
-    let qc = root
-        .get("quantization_config")
-        .or_else(|| text.get("quantization_config"));
-    let Some(qc) = qc else {
-        return (QuantScheme::Fp16, 16.0);
-    };
-    let method = qc
-        .get("quant_method")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let bits = qc.get("bits").and_then(Value::as_u64);
-    let avg_bpw = qc
-        .get("avg_bits_per_weight")
-        .and_then(Value::as_f64)
-        .map(|v| v as f32)
-        .filter(|&v| v > 0.0);
-
-    match method.as_str() {
-        "gguf" => return (QuantScheme::GgufNative, avg_bpw.unwrap_or(4.5)),
-        "awq" => {
-            return if bits == Some(8) {
-                (QuantScheme::W8A16, 8.25)
-            } else {
-                (QuantScheme::Awq, 4.25)
-            };
-        }
-        "gptq" | "gptq_v2" | "gptq_marlin" => {
-            return if bits == Some(8) {
-                (QuantScheme::W8A16, 8.25)
-            } else {
-                (QuantScheme::Gptq, 4.25)
-            };
-        }
-        "w4a16" | "int4" => return (QuantScheme::W4A16, 4.25),
-        "w8a16" => return (QuantScheme::W8A16, 8.25),
-        _ => {}
-    }
-
-    let s = qc.to_string().to_ascii_lowercase();
-    if s.contains("nvfp4") {
-        (QuantScheme::Nvfp4, 4.5)
-    } else if s.contains("mxfp4") || (s.contains("ue8m0") && s.contains("fp4")) {
-        (QuantScheme::Mxfp4, 4.5)
-    } else if s.contains("fp4") {
-        (QuantScheme::Nvfp4, 4.5)
-    } else if s.contains("fp8") || s.contains("float8") {
-        (QuantScheme::Fp8Block, 8.16)
-    } else if method == "compressed-tensors" {
-        detect_compressed_tensors_wna16(qc)
-            .or_else(|| detect_compressed_tensors_fp8(qc))
-            .unwrap_or((QuantScheme::Fp16, 16.0))
-    } else if s.contains("gguf") {
-        (QuantScheme::GgufNative, avg_bpw.unwrap_or(4.5))
-    } else if s.contains("awq") {
-        (QuantScheme::Awq, 4.25)
-    } else if s.contains("gptq") {
-        if bits == Some(8) {
-            (QuantScheme::W8A16, 8.25)
-        } else {
-            (QuantScheme::Gptq, 4.25)
-        }
-    } else {
-        (QuantScheme::Fp16, 16.0)
-    }
-}
-
-fn detect_compressed_tensors_wna16(qc: &Value) -> Option<(QuantScheme, f32)> {
-    let groups = qc.get("config_groups")?.as_object()?;
-    for group in groups.values() {
-        let Some(w) = group.get("weights").and_then(Value::as_object) else {
-            continue;
-        };
-        let is_int = w
-            .get("type")
-            .and_then(Value::as_str)
-            .is_some_and(|t| t.eq_ignore_ascii_case("int"));
-        if !is_int {
-            continue;
-        }
-        if group.get("input_activations").is_some_and(|a| !a.is_null()) {
-            continue;
-        }
-        match w.get("num_bits").and_then(Value::as_u64) {
-            Some(4) => return Some((QuantScheme::W4A16, 4.25)),
-            Some(8) => return Some((QuantScheme::W8A16, 8.25)),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn detect_compressed_tensors_fp8(qc: &Value) -> Option<(QuantScheme, f32)> {
-    let groups = qc.get("config_groups")?.as_object()?;
-    for group in groups.values() {
-        let Some(w) = group.get("weights").and_then(Value::as_object) else {
-            continue;
-        };
-        let is_float = w
-            .get("type")
-            .and_then(Value::as_str)
-            .is_some_and(|t| t.eq_ignore_ascii_case("float"));
-        if is_float && w.get("num_bits").and_then(Value::as_u64) == Some(8) {
-            return Some((QuantScheme::Fp8Block, 8.16));
-        }
-    }
-    None
-}
-
 pub(crate) fn get_usize(v: &Value, key: &str, default: usize) -> usize {
     v.get(key)
         .and_then(|x| x.as_u64())
         .map(|x| x as usize)
         .unwrap_or(default)
+}
+
+fn default_routed_scaling_factor() -> f32 {
+    1.0
 }
 
 fn get_f64(v: &Value, key: &str, default: f64) -> f64 {

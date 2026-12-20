@@ -83,3 +83,30 @@ pub(crate) fn parse_layer_types(
     }
     Ok(out)
 }
+
+/// Per layer `true` when its feed-forward block is dense (`mlp_layer_types`, listed by GLM-5.3 for
+/// its first layers); empty when the config has no such list. The list names a layer `dense` or
+/// `sparse` (routed experts), as `pack_glm5` reads it; any other entry is an error, never a
+/// guessed kind.
+pub(crate) fn parse_dense_mlp_layers(text: &Value, num_layers: usize) -> Result<Vec<bool>> {
+    let Some(kinds) = text.get("mlp_layer_types").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    if kinds.len() != num_layers {
+        bail!(
+            "mlp_layer_types length {} does not match num_hidden_layers {num_layers}",
+            kinds.len()
+        );
+    }
+    kinds
+        .iter()
+        .enumerate()
+        .map(|(layer, kind)| match kind.as_str() {
+            Some("dense") => Ok(true),
+            Some("sparse") => Ok(false),
+            _ => bail!(
+                "mlp_layer_types names layer {layer} {kind}, which is neither \"dense\" nor \"sparse\""
+            ),
+        })
+        .collect()
+}
