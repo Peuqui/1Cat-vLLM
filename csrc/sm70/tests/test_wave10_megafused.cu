@@ -1148,6 +1148,22 @@ bool test_fp8_qkv_chain(OnecatSession sess, OnecatStream stream, bool has_idx) {
       return true;
     };
 
+#if defined(ONECAT_TARGET_SM75)
+    // The fused chain needs 224 co-resident CTAs, which a 72-SM Turing card cannot hold. The model
+    // code treats UNSUPPORTED here as "take the unfused path", so that answer is the expected one.
+    if (onecat_dense_fp8_qpn8_qkv_chain_m8(
+            sess, d_x.ptr, d_qaq.ptr, static_cast<const float*>(d_qas.ptr),
+            d_kvq.ptr, static_cast<const float*>(d_kvs.ptr), d_qn.ptr, d_qbq.ptr,
+            static_cast<const float*>(d_qbs.ptr), has_idx ? d_ixq.ptr : nullptr,
+            has_idx ? static_cast<const float*>(d_ixs.ptr) : nullptr, d_ql_g.ptr,
+            d_kvl_g.ptr, d_qo_g.ptr, has_idx ? d_ixo_g.ptr : nullptr,
+            static_cast<float*>(d_ws.ptr), d_ws.bytes, m, bn, bk, eps,
+            stream) == ONECAT_ERR_UNSUPPORTED) {
+      std::printf("[T5 qkv_chain idx=%d M=%d] UNSUPPORTED on this card (not enough resident CTAs), unfused path expected\n",
+                  has_idx ? 1 : 0, m);
+      continue;
+    }
+#endif
     if (!run_fused()) return false;
     CHECK_OK(onecat_stream_sync(stream));
     OnecatGraphCache gc = nullptr;
