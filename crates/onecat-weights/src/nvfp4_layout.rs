@@ -360,6 +360,37 @@ mod tests {
         );
     }
 
+    /// The descriptor tag the prepack passes on is what the kernels check; a swapped or equal pair
+    /// would make the planes kernels read raster bytes (or the raster kernels read planes).
+    #[test]
+    fn the_prepack_tags_the_descriptor_with_the_format_the_kernels_check() {
+        assert_eq!(
+            nvfp4_scale_format(Nvfp4Scales::Fp8),
+            ONECAT_NVFP4_SCALES_FP8
+        );
+        assert_eq!(
+            nvfp4_scale_format(Nvfp4Scales::S6Planes),
+            ONECAT_NVFP4_SCALES_S6_PLANES
+        );
+        assert_ne!(ONECAT_NVFP4_SCALES_FP8, ONECAT_NVFP4_SCALES_S6_PLANES);
+    }
+
+    /// One byte more or less than the planes of the declared experts is a pack of another shape.
+    #[test]
+    fn a_plane_tensor_one_byte_off_the_declared_shape_is_refused() {
+        let exact = 3 * 64 * 13;
+        for nbytes in [exact - 1, exact + 1] {
+            let planes = scale_tensor("w.weight_scale", OnecatDtype::ONECAT_DTYPE_UINT8, nbytes);
+            let err = expert_scales_of(&planes, 3, 64, 256)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("w.weight_scale") && err.contains("need"),
+                "{err}"
+            );
+        }
+    }
+
     #[test]
     fn a_model_that_reads_one_format_refuses_the_other() {
         let planes = scale_tensor("w.weight_scale", OnecatDtype::ONECAT_DTYPE_UINT8, 10);
