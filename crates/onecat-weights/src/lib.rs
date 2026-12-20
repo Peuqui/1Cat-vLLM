@@ -44,6 +44,7 @@ mod pack_wna16_unpack;
 pub mod preflight;
 pub mod rebalance_pp;
 pub mod safetensors;
+pub mod scale_planes;
 mod slice_io;
 pub mod source;
 mod st_reader;
