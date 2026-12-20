@@ -366,6 +366,7 @@ pub(crate) mod tests {
             v_head_dim: v,
             attention_kinds: Vec::new(),
             mlp_kinds: Vec::new(),
+            vision: None,
         }
     }
 
