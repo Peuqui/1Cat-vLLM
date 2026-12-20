@@ -1411,6 +1411,18 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatKvTransferOp, dst_slot), ONECAT_ABI_FIELD(OnecatKvTransferOp, num_pages),
     ONECAT_ABI_FIELD(OnecatKvTransferOp, prefix_hash), ONECAT_ABI_FIELD(OnecatKvTransferOp, src_pages),
     ONECAT_ABI_FIELD(OnecatKvTransferOp, dst_pages), ONECAT_ABI_FIELD(OnecatKvTransferOp, reserved),
+    ONECAT_ABI_SIZE(OnecatKdaRecurrentDesc),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, qkv), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, g_raw),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, beta_raw), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, a_log),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, dt_bias), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, ssm_state),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, state_slots), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, query_start_loc),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, output),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, num_seqs),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, num_tokens), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, num_heads),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, head_dim), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, qkv_row_stride),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, beta_row_stride),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, lower_bound),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, scale),
 };
 
 }  // namespace
