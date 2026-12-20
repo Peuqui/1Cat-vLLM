@@ -5,8 +5,9 @@
 // out of the stage's one scratch allocation at the offset `GlmStageScratchBytes::layout` computes
 // here (`scratch_layout.rs`: buffers of different phases share memory), and the stage budget
 // reserves `GlmStageScratchBytes::total`. `onecat-models` depends on this crate, so a change of a
-// buffer is a change of one function here. A scratch of a layer kind the stage does not hold has
-// size zero (all fields `Default`), like the embedding buffer of a stage that is not the first.
+// buffer is a change of one function here, and the tests of the stage compare the total with what
+// it allocated. A scratch of a layer kind the stage does not hold has size zero (all fields
+// `Default`), like the embedding buffer of a stage that is not the first.
 
 use anyhow::Result;
 

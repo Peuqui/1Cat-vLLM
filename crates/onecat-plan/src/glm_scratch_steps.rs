@@ -7,7 +7,8 @@
 // it (both included: a kernel never reads and writes one address through two buffers). The tables
 // below follow the forward passes of the KDA, sparse-MLA, dense-MLP and MoE blocks of the model
 // crate; a block that launches another kernel or reads a buffer later than its table says must
-// change the table.
+// change the table, and the model crate's overlap test on a card (the shared layout against a
+// disjoint one) is the check that it did.
 //
 // The `*_WORKSPACE` steps are those whose kernel is handed the block's GEMM / expert workspace;
 // the memory of the workspace is free to the other buffers in between.
