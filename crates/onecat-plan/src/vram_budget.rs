@@ -9,7 +9,7 @@ use onecat_ops::DeviceInfo;
 use tracing::info;
 
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy, probe_onecw_pack};
-use crate::capacity::VramBudget;
+use crate::capacity::{VramBudget, blocks_for_context, requested_or_native_context};
 use crate::config::{EngineConfig, KvCodecKind};
 use crate::generic_budget::compute_generic_vram_budget;
 use crate::lane::PrefillLanePlan;
@@ -121,13 +121,7 @@ pub(crate) fn resolve_budget_and_concurrency(
         stage_cards,
         4,
     )?;
-    let native_ctx = if config.max_context > 0 {
-        config.max_context
-    } else if model_cfg.max_position_embeddings > 0 {
-        model_cfg.max_position_embeddings
-    } else {
-        32_768
-    };
+    let native_ctx = requested_or_native_context(config.max_context, model_cfg);
     let target_ctx = if config.max_context > 0 {
         config.max_context
     } else if ref4.effective_kv_tokens >= native_ctx {
@@ -234,7 +228,7 @@ fn evaluate_for_concurrency(
     let mut cfg = config.clone();
     cfg.max_concurrency = max_concurrency.max(1);
     let min_kv_blocks = if cfg.max_context > 0 {
-        cfg.max_context.div_ceil(cfg.block_size).saturating_add(1)
+        blocks_for_context(cfg.max_context, cfg.block_size)
     } else {
         512
     };
@@ -432,20 +426,12 @@ pub(crate) fn target_min_kv_bytes(
     free_after_base: u64,
 ) -> u64 {
     let blk = config.block_size.max(1);
-    let native_ctx = if config.max_context > 0 {
-        config.max_context
-    } else if model_cfg.max_position_embeddings > 0 {
-        model_cfg.max_position_embeddings
-    } else {
-        32_768
-    };
-    let min_native =
-        (native_ctx.div_ceil(blk).saturating_add(1) as u64).saturating_mul(kv_block_bytes);
+    let native_ctx = requested_or_native_context(config.max_context, model_cfg);
+    let min_native = (blocks_for_context(native_ctx, blk) as u64).saturating_mul(kv_block_bytes);
     if config.max_context > 0 || free_after_base >= min_native {
         return min_native;
     }
-    let min_128k =
-        (MIN_128K_CTX.div_ceil(blk).saturating_add(1) as u64).saturating_mul(kv_block_bytes);
+    let min_128k = (blocks_for_context(MIN_128K_CTX, blk) as u64).saturating_mul(kv_block_bytes);
     if free_after_base >= min_128k {
         min_128k
     } else {
