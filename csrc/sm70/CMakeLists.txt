@@ -186,6 +186,18 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_local_topk.cu")
   target_link_libraries(bench_local_topk PRIVATE 1cat_sm70 CUDA::cudart pthread)
 endif()
 
+# Benchmark (not a CTest): skinny NVFP4 MoE decode (1 .. 512 rows) per call with distinct experts and DRAM-roof bytes.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_moe_skinny_decode.cu")
+  add_executable(bench_moe_skinny_decode tests/bench_moe_skinny_decode.cu)
+  target_include_directories(bench_moe_skinny_decode PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(bench_moe_skinny_decode PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
+  set_target_properties(bench_moe_skinny_decode PROPERTIES
+    CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_moe_skinny_decode PRIVATE 1cat_sm70 CUDA::cudart pthread)
+endif()
+
 # ---- Build-Time Hygiene & SM70 Silicon Audit Target ----
 get_filename_component(ONECAT_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 find_program(ONECAT_BIN
