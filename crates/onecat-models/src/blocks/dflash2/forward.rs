@@ -35,7 +35,9 @@ use super::weights::{linear_forward_fast, linear_forward_m8_or_fast};
 /// `spec_paged_gqa_fp16`'s H=1 path (which reads KV 4x for `num_seqs <= 2`).
 pub const DFLASH2_G4_LONG_CTX_THRESHOLD: i32 = 16_384;
 
+/// Transport scale of the gate/up input in FP16 (the DFlash2 engines of every family share it).
 pub(crate) const DFLASH_SM70_GATE_UP_INPUT_SCALE: f32 = 32.0;
+/// Transport scale of the wide residual outputs (o_proj, down_proj) in FP16.
 pub(crate) const DFLASH_SM70_WIDE_OUTPUT_SCALE: f32 = 256.0;
 
 /// BF16-RNE SwiGLU of `gate_up` into `out` with one power-of-2 transport scale per row in

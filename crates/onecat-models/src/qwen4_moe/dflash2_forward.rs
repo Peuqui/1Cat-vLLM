@@ -19,7 +19,9 @@ use onecat_ops::{
 };
 
 use crate::LinearWeight;
-use crate::blocks::dflash2::forward::{self as shared, silu_mul_with_row_scales};
+use crate::blocks::dflash2::forward::{
+    DFLASH_SM70_GATE_UP_INPUT_SCALE, DFLASH_SM70_WIDE_OUTPUT_SCALE, silu_mul_with_row_scales,
+};
 use crate::blocks::require_comm;
 
 use super::Qwen4MoeRank;
@@ -402,7 +404,7 @@ impl Qwen4MoeRank {
                         m: num_tokens,
                         n,
                         k,
-                        inv_input_scale: 1.0 / shared::DFLASH_SM70_WIDE_OUTPUT_SCALE,
+                        inv_input_scale: 1.0 / DFLASH_SM70_WIDE_OUTPUT_SCALE,
                     },
                     stream,
                 )?;
@@ -414,7 +416,7 @@ impl Qwen4MoeRank {
                     DevicePtr::from_buf(&df.d_draft_attn_out),
                     DeviceMutPtr::from_buf(&df.d_draft_hidden),
                     num_tokens,
-                    1.0 / shared::DFLASH_SM70_WIDE_OUTPUT_SCALE,
+                    1.0 / DFLASH_SM70_WIDE_OUTPUT_SCALE,
                     ws_ptr,
                     ws_bytes,
                     stream,
@@ -443,7 +445,7 @@ impl Qwen4MoeRank {
                         block_size: k1 as i32,
                         d_stride0: attn_d_stride0,
                         d_stride1: s.conv_num_groups,
-                        residual_scale: shared::DFLASH_SM70_WIDE_OUTPUT_SCALE,
+                        residual_scale: DFLASH_SM70_WIDE_OUTPUT_SCALE,
                         eps: sh.rms_eps,
                     },
                     stream,
@@ -490,7 +492,7 @@ impl Qwen4MoeRank {
                         num_tokens,
                         hidden_size: h,
                         eps: sh.rms_eps,
-                        residual_scale: shared::DFLASH_SM70_WIDE_OUTPUT_SCALE,
+                        residual_scale: DFLASH_SM70_WIDE_OUTPUT_SCALE,
                         has_residual: true,
                     },
                     stream,
@@ -520,7 +522,7 @@ impl Qwen4MoeRank {
                         block_size: k1 as i32,
                         tile: 8,
                         warps: 8,
-                        output_scale: 1.0 / shared::DFLASH_SM70_GATE_UP_INPUT_SCALE,
+                        output_scale: 1.0 / DFLASH_SM70_GATE_UP_INPUT_SCALE,
                     },
                     stream,
                 )?;
@@ -553,7 +555,7 @@ impl Qwen4MoeRank {
                         taps: s.conv_taps,
                         delta_row_stride,
                         delta_side_offset: 0,
-                        output_scale: 1.0 / shared::DFLASH_SM70_GATE_UP_INPUT_SCALE,
+                        output_scale: 1.0 / DFLASH_SM70_GATE_UP_INPUT_SCALE,
                         in_residual_scale: 1.0,
                     },
                     stream,
@@ -583,7 +585,7 @@ impl Qwen4MoeRank {
                         inter_size: s.inter_local,
                         k,
                         inv_input_scale: 1.0,
-                        gate_up_scale: shared::DFLASH_SM70_GATE_UP_INPUT_SCALE,
+                        gate_up_scale: DFLASH_SM70_GATE_UP_INPUT_SCALE,
                     },
                     stream,
                 )?;
@@ -672,7 +674,7 @@ impl Qwen4MoeRank {
                         block_size: k1 as i32,
                         d_stride0: mlp_d_stride0,
                         d_stride1: s.conv_num_groups,
-                        residual_scale: shared::DFLASH_SM70_WIDE_OUTPUT_SCALE,
+                        residual_scale: DFLASH_SM70_WIDE_OUTPUT_SCALE,
                         eps: sh.rms_eps,
                     },
                     stream,
@@ -685,7 +687,7 @@ impl Qwen4MoeRank {
                     DevicePtr::from_buf(&df.d_draft_row_scales),
                     num_tokens,
                     h,
-                    shared::DFLASH_SM70_WIDE_OUTPUT_SCALE,
+                    DFLASH_SM70_WIDE_OUTPUT_SCALE,
                     stream,
                 )?;
                 if sh.tp_size > 1 {
@@ -729,7 +731,7 @@ impl Qwen4MoeRank {
                         num_tokens,
                         hidden_size: h,
                         eps: sh.rms_eps,
-                        residual_scale: shared::DFLASH_SM70_WIDE_OUTPUT_SCALE,
+                        residual_scale: DFLASH_SM70_WIDE_OUTPUT_SCALE,
                         has_residual: true,
                     },
                     stream,
