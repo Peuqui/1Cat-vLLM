@@ -137,8 +137,9 @@ pub fn glm_step_tokens(prefill_chunk: usize, max_batch: usize, mtp_steps: usize)
 
 /// Sequence slots of the recurrent state and the indexer rings: one per sequence in flight plus the
 /// dummy slot graph replay points idle rows at (`HybridGdnPool` with `max_batch` usable slots). The
-/// runner keeps no rollback copies and no prefix snapshots: speculative verify records its inputs
-/// per slot instead (`kda_replay_slot_bytes`).
+/// runner keeps no rollback copies: speculative verify records its inputs per slot instead
+/// (`kda_replay_slot_bytes`). The prefix snapshots are more slots of the KDA state alone
+/// (`PrefixStateBudget::l1_gpu_slots`, at least one per sequence).
 pub fn glm_state_slots(max_batch: usize) -> u64 {
     max_batch as u64 + 1
 }
@@ -215,9 +216,9 @@ fn glm_drafter_bytes(
     )
 }
 
-/// Budget of the GLM stage `share` on a card with `total` / `free` bytes. Activations and
-/// workspaces come from the generic estimate; weights (the pack's tensor sizes in `weights`),
-/// recurrent state and KV blocks are GLM's.
+/// Budget of the GLM stage `share` on a card with `total` / `free` bytes, with `prefix_slots`
+/// snapshot slots of the KDA state. Activations and workspaces come from the generic estimate;
+/// weights (the pack's tensor sizes in `weights`), recurrent state and KV blocks are GLM's.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn glm_stage_budget(
     config: &EngineConfig,
@@ -226,6 +227,7 @@ pub(crate) fn glm_stage_budget(
     spec_budget: SpecBudget<'_>,
     dcp_size: usize,
     prefill_chunk: usize,
+    prefix_slots: usize,
     share: StageShare,
     total_vram_bytes: u64,
     free_vram_bytes: u64,
@@ -262,7 +264,10 @@ pub(crate) fn glm_stage_budget(
     let kda_layers = kinds.len() as u64 - mla_layers;
     let slot_bytes = mla_layers * mla_slot_bytes(model_cfg, mtp_steps)
         + kda_layers * (kda_slot_bytes(model_cfg) + kda_replay_slot_bytes(model_cfg, mtp_steps));
-    let state_bytes = glm_state_slots(max_batch) * slot_bytes;
+    // A snapshot is the KDA state of one slot; the indexer rings need none (see
+    // `Glm5IndexerCache`: its tail is empty at every block boundary).
+    let prefix_bytes = prefix_slots as u64 * kda_layers * kda_slot_bytes(model_cfg);
+    let state_bytes = glm_state_slots(max_batch) * slot_bytes + prefix_bytes;
 
     // The workspace is what the runner allocates for the stage (`glm_stage_scratch_bytes`), the LM
     // head on the last stage, and the CUDA runtime overhead every family reserves. The indexer's

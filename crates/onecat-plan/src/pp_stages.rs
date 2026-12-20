@@ -8,11 +8,15 @@ use anyhow::{Context, Result, bail};
 use onecat_ops::DeviceInfo;
 use serde::{Deserialize, Serialize};
 
-use crate::capacity::{MIN_KV_BLOCKS, VramBudget, loaded_kv_bytes};
-use crate::config::EngineConfig;
+use crate::capacity::{
+    MIN_KV_BLOCKS, VramBudget, blocks_for_context, loaded_kv_bytes, native_context_tokens,
+};
+use crate::config::{DEFAULT_PREFIX_SNAPSHOT_SLOTS, EngineConfig};
 use crate::deepseek_layout::{dsv41_default_pp_split, dsv41_stage_comp_cache_ratios};
-use crate::generic_budget::compute_generic_vram_budget;
-use crate::glm_budget::glm_stage_budget;
+use crate::generic_budget::{
+    MAX_PREFIX_POOL_SLOTS, MAX_PREFIX_SNAPSHOT_SLOTS, compute_generic_vram_budget,
+};
+use crate::glm_budget::{glm_max_batch, glm_stage_budget};
 use crate::glm_weights::GlmWeightLayout;
 use crate::model_config::{LayerKind, ModelConfig, ModelFamily};
 use crate::spec_drafter::SpecBudget;
@@ -56,6 +60,14 @@ impl StageShare {
         } else {
             held
         }
+    }
+
+    /// Layers of this stage that hold KDA recurrent state.
+    pub(crate) fn kda_layers(&self, model_cfg: &ModelConfig) -> usize {
+        model_cfg.layer_types[self.first_layer..self.first_layer + self.num_layers]
+            .iter()
+            .filter(|&&kind| kind == LayerKind::KdaAttention)
+            .count()
     }
 }
 
@@ -417,11 +429,13 @@ fn stage_budget(
     dcp_size: usize,
     prefill_chunk: usize,
     prefix_ratio: f32,
+    snapshot_slots: usize,
     share: StageShare,
     card: &StageCard,
 ) -> (VramBudget, usize) {
     if let Some(glm_weights) = glm_weights {
-        // The GLM-5.3 estimator carves no prefix-state slots out of the KV pool.
+        // GLM's snapshot slots are a count `plan_pp_stages` fixes for every stage, not a share of
+        // this stage's memory: the stage pays for them and reports the count back.
         let budget = glm_stage_budget(
             config,
             model_cfg,
@@ -429,11 +443,12 @@ fn stage_budget(
             spec_budget,
             dcp_size,
             prefill_chunk,
+            snapshot_slots,
             share,
             card.total_vram_bytes,
             card.total_vram_bytes,
         );
-        (budget, 0)
+        (budget, snapshot_slots)
     } else {
         compute_generic_vram_budget(
             config,
@@ -454,6 +469,15 @@ fn stage_budget(
 /// returns it with the budget of the bottleneck stage, whose block count the whole pipeline shares,
 /// and the prefix-state slots of the stage that can hold the fewest (every stage keeps its part of
 /// a cached prefix's state, so the pipeline shares that count too).
+///
+/// GLM with prefix cache sizes its snapshot slots of the KDA state here, one count for all stages
+/// (returned as the prefix-state slots, so it becomes `PrefixStateBudget::l1_gpu_slots`): at
+/// least one per sequence and by default `DEFAULT_PREFIX_SNAPSHOT_SLOTS`.
+/// - With `--max-context`, that context comes first: its blocks are kept, and every block beyond
+///   becomes snapshot slots, up to `MAX_PREFIX_SNAPSHOT_SLOTS`. A request the floor of one slot per
+///   sequence cannot carry stays unmet here and fails in the plan's capacity check.
+/// - Without it, the context is what remains after the default count (the model's own context at
+///   most): there is no request to protect, so the slots are reserved first.
 pub(crate) fn plan_pp_stages(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
@@ -463,10 +487,74 @@ pub(crate) fn plan_pp_stages(
     prefix_ratio: f32,
     cards: &[StageCard],
 ) -> Result<(PpStagePlan, VramBudget, usize)> {
-    let num_stages = cards.len();
     let glm_weights = (model_cfg.family == ModelFamily::Glm5Next)
         .then(|| GlmWeightLayout::new(model_cfg))
         .transpose()?;
+    let plan_with = |snapshot_slots: usize| {
+        plan_stages(
+            config,
+            model_cfg,
+            glm_weights.as_ref(),
+            spec_budget,
+            dcp_size,
+            prefill_chunk,
+            prefix_ratio,
+            cards,
+            snapshot_slots,
+        )
+    };
+    if glm_weights.is_none() || !config.enable_prefix_cache {
+        return plan_with(0);
+    }
+    let floor = glm_max_batch(config.max_concurrency);
+    if floor > MAX_PREFIX_POOL_SLOTS {
+        bail!(
+            "the prefix cache needs one snapshot slot per sequence, but max_concurrency {floor} \
+             exceeds the {MAX_PREFIX_POOL_SLOTS} slots a pool holds; lower the concurrency or \
+             disable the prefix cache"
+        );
+    }
+    let wanted = floor.max(DEFAULT_PREFIX_SNAPSHOT_SLOTS);
+    let ceiling = wanted.max(MAX_PREFIX_SNAPSHOT_SLOTS);
+    let mut best = plan_with(floor)?;
+    let target_blocks = if config.max_context > 0 {
+        blocks_for_context(config.max_context, config.block_size)
+    } else {
+        let at_wanted = plan_with(wanted)?;
+        at_wanted.0.num_kv_blocks().min(blocks_for_context(
+            native_context_tokens(model_cfg),
+            config.block_size,
+        ))
+    };
+    // Blocks never grow with more slots, so the largest count that keeps the target is a bisection.
+    let (mut low, mut high) = (floor, ceiling);
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        let candidate = plan_with(mid)?;
+        if candidate.0.num_kv_blocks() >= target_blocks {
+            low = mid;
+            best = candidate;
+        } else {
+            high = mid - 1;
+        }
+    }
+    Ok(best)
+}
+
+/// The layer split and budgets of `plan_pp_stages` for a fixed number of snapshot slots.
+#[allow(clippy::too_many_arguments)]
+fn plan_stages(
+    config: &EngineConfig,
+    model_cfg: &ModelConfig,
+    glm_weights: Option<&GlmWeightLayout>,
+    spec_budget: SpecBudget<'_>,
+    dcp_size: usize,
+    prefill_chunk: usize,
+    prefix_ratio: f32,
+    cards: &[StageCard],
+    snapshot_slots: usize,
+) -> Result<(PpStagePlan, VramBudget, usize)> {
+    let num_stages = cards.len();
     let share_of = |first_layer: usize, num_layers: usize, stage: usize| StageShare {
         first_layer,
         num_layers,
@@ -477,11 +565,12 @@ pub(crate) fn plan_pp_stages(
         stage_budget(
             config,
             model_cfg,
-            glm_weights.as_ref(),
+            glm_weights,
             spec_budget,
             dcp_size,
             prefill_chunk,
             prefix_ratio,
+            snapshot_slots,
             share_of(first_layer, num_layers, stage),
             &cards[stage],
         )
@@ -513,7 +602,17 @@ pub(crate) fn plan_pp_stages(
     for (stage, &num_layers) in counts.iter().enumerate() {
         let (budget, stage_prefix_slots) = budget_of(first_layer, num_layers, stage);
         prefix_slots = prefix_slots.min(stage_prefix_slots);
-        let kv_layers = share_of(first_layer, num_layers, stage).kv_layers(model_cfg);
+        let share = share_of(first_layer, num_layers, stage);
+        let kv_layers = share.kv_layers(model_cfg);
+        // A stage without KDA layers has no snapshot to hold and would report zero slots, which
+        // switches the cache off for the whole pipeline.
+        if snapshot_slots > 0 && share.kda_layers(model_cfg) == 0 {
+            bail!(
+                "pipeline stage {stage} (layers {first_layer}..{}) holds no KDA layer, so the prefix \
+                 cache has no snapshot slots on it; use fewer stages or --no-prefix-cache",
+                first_layer + num_layers
+            );
+        }
         stages.push(PpStage {
             stage,
             device_id: cards[stage].device_id,
@@ -546,6 +645,9 @@ pub(crate) fn plan_pp_stages(
 #[cfg(test)]
 #[path = "pp_stages_glm_tests.rs"]
 mod glm_tests;
+#[cfg(test)]
+#[path = "pp_stages_prefix_tests.rs"]
+mod prefix_tests;
 #[cfg(test)]
 #[path = "pp_stages_split_tests.rs"]
 mod split_tests;

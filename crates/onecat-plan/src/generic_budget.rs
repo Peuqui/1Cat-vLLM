@@ -24,6 +24,20 @@ impl ModelConfig {
 /// model's own buffers; every family's budget reserves it.
 pub(crate) const CUDA_RUNTIME_OVERHEAD_BYTES: u64 = 512 * MIB;
 
+/// Most snapshot slots of the recurrent state the GDN estimates (here and for Qwen4) and GLM (up
+/// to its floor of one slot per sequence) plan for the prefix cache. Each slot anchors one
+/// conversation's replay point or one shared prefix (a system prompt), so the useful count follows
+/// the conversations that alternate, a handful, not the memory left over. The states sized by
+/// `compute_unified_prefix_state_slots` have their own ceilings.
+pub(crate) const MAX_PREFIX_SNAPSHOT_SLOTS: usize = 16;
+
+/// Most snapshot slots a `HybridGdnPool` holds, the hard limit of its slot count whatever budget it
+/// is given. The planner's own cap above is a default and only the GLM floor of one slot per
+/// sequence may exceed it, so that floor has to stay within this limit.
+pub const MAX_PREFIX_POOL_SLOTS: usize = 256;
+
+const _: () = assert!(MAX_PREFIX_SNAPSHOT_SLOTS <= MAX_PREFIX_POOL_SLOTS);
+
 /// Tokens of one speculative verify step over `sequences` sequences: each carries its anchor token
 /// and `mtp_steps` drafts. The one formula the planners and the runners size the step scratch and
 /// the logit rows with.
@@ -172,7 +186,7 @@ pub(crate) fn compute_generic_vram_budget(
     let local_v_heads = (model_cfg.linear_num_value_heads / config.tp_size) as u64;
     let gdn_slot_bytes = gdn_slot_bytes_per_rank(model_cfg, config.tp_size);
     let gdn_prefix_slots = if config.enable_prefix_cache && gdn_slot_bytes > 0 {
-        ((384 * MIB) / gdn_slot_bytes).min(16)
+        ((384 * MIB) / gdn_slot_bytes).min(MAX_PREFIX_SNAPSHOT_SLOTS as u64)
     } else {
         0
     };
