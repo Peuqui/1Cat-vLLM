@@ -41,6 +41,9 @@ pub struct Glm5RunnerConfig {
     pub max_step_tokens: usize,
     /// Most sequences in flight; each gets one KDA and indexer-ring slot.
     pub max_batch: usize,
+    /// Snapshots of the KDA state the prefix cache restores a sequence from
+    /// (`PrefixStateBudget::l1_gpu_slots`); zero without prefix cache.
+    pub prefix_slots: usize,
     pub max_context: usize,
     /// Tokens per latent-cache block.
     pub block_size: usize,
@@ -62,9 +65,9 @@ pub struct Glm5RunnerConfig {
 }
 
 impl Glm5RunnerConfig {
-    /// The runner handles one device per stage and has no prefix cache (the recurrent KDA state
-    /// has no snapshots to restore a cached prefix from yet); a plan that asks for more is refused
-    /// rather than served wrongly. A plan with `mtp_steps` draft tokens makes a speculative runner.
+    /// The runner handles one device per stage. The prefix cache needs the snapshot slots of the
+    /// pipeline plan, and a plan without them is refused rather than served wrongly. A plan with
+    /// `mtp_steps` draft tokens makes a speculative runner.
     pub fn from_plan(plan: &SM70ExecutionPlan) -> Result<Self> {
         if plan.tp_size != 1 {
             bail!(
@@ -72,13 +75,22 @@ impl Glm5RunnerConfig {
                 plan.tp_size
             );
         }
-        if plan.enable_prefix_cache {
-            bail!("the GLM runner has no prefix cache yet; pass --no-prefix-cache");
-        }
         let max_batch = glm_max_batch(plan.max_concurrency);
+        let prefix_slots = if plan.enable_prefix_cache {
+            plan.prefix_state.l1_gpu_slots
+        } else {
+            0
+        };
+        if plan.enable_prefix_cache && prefix_slots == 0 {
+            bail!(
+                "the plan holds no snapshot slots for the prefix cache (only the pipeline plan sizes \
+                 them); pass --no-prefix-cache"
+            );
+        }
         Ok(Self {
             max_step_tokens: glm_step_tokens(plan.prefill_chunk, max_batch, plan.mtp_steps),
             max_batch,
+            prefix_slots,
             max_context: plan.max_context,
             block_size: plan.block_size,
             kv_blocks: plan.vram.num_kv_blocks,
@@ -152,8 +164,11 @@ impl Glm5Runner {
         let stage = Glm5Stage::resolve(sess, &arena, model_cfg, &spec, layers.clone())?;
         let stage_bytes = vram.take()?;
 
-        let kda_pool =
-            HybridGdnPool::alloc(sess, &stage.kda_pool_config(config.max_batch, 0), stream)?;
+        let kda_pool = HybridGdnPool::alloc(
+            sess,
+            &stage.kda_pool_config(config.max_batch, config.prefix_slots),
+            stream,
+        )?;
         let kda_pool_bytes = vram.take()?;
         let total_kv_blocks = kv_blocks(&layers, model_cfg, config)?;
         let block_size = config.block_size as i32;
@@ -252,6 +267,7 @@ impl Glm5Runner {
             layers = ?layers,
             kv_blocks = total_kv_blocks,
             max_context = config.max_context,
+            prefix_slots = config.prefix_slots,
             stage_bytes,
             kda_pool_bytes,
             scratch_bytes,

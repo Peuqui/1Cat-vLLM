@@ -39,6 +39,7 @@ pub(super) fn config() -> Glm5RunnerConfig {
     Glm5RunnerConfig {
         max_step_tokens: MAX_STEP_TOKENS,
         max_batch: MAX_BATCH,
+        prefix_slots: 0,
         max_context: MAX_CONTEXT,
         block_size: BLOCK_SIZE,
         kv_blocks: BLOCK_TABLE.len() + 1,
