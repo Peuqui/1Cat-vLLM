@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Pure-Rust streaming per-PP-stage `.1cw` packer for GLM-5.3-Flash (34 KDA +
-// 11 sparse-MLA layers, 4-stream mHC, 3 dense + 42 NVFP4 MoE layers). TP1 only: the model runs
-// as a pipeline over single cards.
+// 11 sparse-MLA layers, 4-stream mHC, 3 dense + 42 NVFP4 MoE layers). One `rank{r}.1cw` per card
+// of a stage; a stage of width 1 is the pipeline over single cards. The frame (writers, headers,
+// `stage_info.json`) follows the stage width; the per-tensor cuts of a wider stage follow the
+// `onecat_plan::TpSplit` of each tensor.
 
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use onecat_plan::GLM_EXPERT_SCALES;
+use onecat_plan::{GLM_EXPERT_SCALES, StageLayout};
 use serde_json::{Value, json};
 use tracing::info;
 
@@ -28,6 +30,8 @@ const EXPERT_PIPELINE_DEPTH: usize = 2;
 
 #[derive(Debug, Clone)]
 pub struct Glm5PackOptions {
+    /// Cards of the stage: one `rank{r}.1cw` each.
+    pub tp: usize,
     pub pp_size: usize,
     pub pp_stage: usize,
     pub layer_split: Option<String>,
@@ -38,6 +42,7 @@ pub struct Glm5PackOptions {
 impl Default for Glm5PackOptions {
     fn default() -> Self {
         Self {
+            tp: 1,
             pp_size: 5,
             pp_stage: 0,
             layer_split: None,
@@ -143,13 +148,55 @@ pub(crate) fn parse_glm5_spec(model_dir: &Path) -> Result<Glm5Spec> {
     })
 }
 
-/// Packs one GLM-5.3-Flash pipeline stage into a TP1 `rank0.1cw`.
+/// Where a stage sits in its pipeline and how wide it is: what every rank file's header records.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StageFrame {
+    pub(crate) width: usize,
+    pub(crate) pp_size: usize,
+    pub(crate) pp_stage: usize,
+    pub(crate) first_layer: usize,
+    pub(crate) end_layer: usize,
+}
+
+/// One writer per rank of the stage: `rank{r}.1cw` with `rank == r`, `world_size == tp_size ==
+/// width`, and the stage in the header's `reserved` field. The width is one the packer has checked.
+pub(crate) fn open_rank_writers(
+    out_dir: &Path,
+    arch: &str,
+    frame: &StageFrame,
+) -> Result<Vec<StreamingOnecwWriter>> {
+    (0..frame.width)
+        .map(|rank| {
+            StreamingOnecwWriter::create(
+                out_dir.join(format!("rank{rank}.1cw")),
+                rank as u32,
+                frame.width as u32,
+                frame.width as u32,
+                frame.pp_size as u32,
+                frame.pp_stage as u32,
+                Some(frame.first_layer),
+                Some(frame.end_layer),
+                arch,
+                false,
+            )
+        })
+        .collect()
+}
+
+/// Packs one GLM-5.3-Flash pipeline stage into `rank0.1cw` .. `rank{tp-1}.1cw`.
 pub fn pack_glm5_stage(
     model_dir: &Path,
     out_dir: &Path,
     opts: &Glm5PackOptions,
 ) -> Result<PackSummary> {
     let t0 = Instant::now();
+    StageLayout::check_width(opts.tp)?;
+    if opts.tp != 1 {
+        bail!(
+            "packing a GLM-5.3 stage of width {} needs the per-tensor cuts (`TpSplit`), which the packer does not write yet",
+            opts.tp
+        );
+    }
     fs::create_dir_all(out_dir)?;
     let spec = parse_glm5_spec(model_dir)?;
     let (pp, stage) = (opts.pp_size, opts.pp_stage);
@@ -163,20 +210,16 @@ pub fn pack_glm5_stage(
     );
 
     let store = RawSafetensorsStore::open(model_dir)?;
-    let mut writers = vec![StreamingOnecwWriter::create(
-        out_dir.join("rank0.1cw"),
-        0,
-        1,
-        1,
-        pp as u32,
-        stage as u32,
-        Some(start_layer),
-        Some(end_layer),
-        &spec.arch,
-        false,
-    )?];
+    let frame = StageFrame {
+        width: opts.tp,
+        pp_size: pp,
+        pp_stage: stage,
+        first_layer: start_layer,
+        end_layer,
+    };
+    let mut writers = open_rank_writers(out_dir, &spec.arch, &frame)?;
 
-    // TP1: every non-expert tensor is trivially replicated; the experts follow as sharded data.
+    // Width 1: every non-expert tensor is trivially replicated; the experts follow as sharded data.
     if is_first {
         let key = format!("{}.embed_tokens.weight", spec.prefix);
         emit_rep_fp16(
@@ -263,16 +306,17 @@ pub fn pack_glm5_stage(
     let stats = finalize_and_verify(writers, opts.skip_verify)?;
     let copied = copy_support_files_with_compat(model_dir, out_dir)?;
     let elapsed_s = t0.elapsed().as_secs_f64();
+    let total_disk_bytes: u64 = stats.iter().map(|s| s.file_bytes).sum();
     let stage_meta = json!({
         "model_arch": spec.arch,
         "model_dir": model_dir.display().to_string(),
         "pp_size": pp,
-        "tp_size": 1,
+        "tp_size": opts.tp,
         "pp_stage": stage,
         "start_layer": start_layer,
         "end_layer": end_layer,
         "num_experts": spec.num_experts,
-        "total_disk_bytes": stats[0].file_bytes,
+        "total_disk_bytes": total_disk_bytes,
         "pack_elapsed_s": (elapsed_s * 1000.0).round() / 1000.0,
         "copied_files": copied,
     });
@@ -283,9 +327,9 @@ pub fn pack_glm5_stage(
     Ok(PackSummary {
         out_dir: out_dir.to_path_buf(),
         model_arch: spec.arch,
-        tp_size: 1,
+        tp_size: opts.tp,
         pp_size: pp,
-        total_disk_bytes: stats[0].file_bytes,
+        total_disk_bytes,
         arena_bytes: stats[0].arena_bytes,
         replicated_bytes: stats[0].replicated_bytes,
         elapsed_s,
@@ -297,3 +341,7 @@ pub fn pack_glm5_stage(
 #[cfg(test)]
 #[path = "pack_glm5_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "pack_glm5_frame_tests.rs"]
+mod frame_tests;
