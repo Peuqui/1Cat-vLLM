@@ -20,9 +20,13 @@ namespace {
 using onecat::sm70::ceil_div;
 using onecat::sm70::check_kernel_launch;
 using onecat::sm70::nvfp4_moe_detail::decode_fp8_scale_pair_pow7;
+using onecat::sm70::nvfp4_moe_detail::kW13MinBlocksOneRowPass;
+using onecat::sm70::nvfp4_moe_detail::kW13MinBlocksRowReuse;
 using onecat::sm70::nvfp4_moe_detail::mma_k16_nvfp4_qpn2;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_load_gscale;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_load_u2_safe;
+using onecat::sm70::nvfp4_moe_detail::w13_uses_vec4_dispatch;
+using onecat::sm70::nvfp4_moe_detail::w13_z_shift;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_pack_qpn2_word;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_tok_from_slot;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_w13_flush_8rows;
@@ -479,14 +483,15 @@ inline OnecatStatus launch_nvfp4_w13_vec4_dispatch(
     const int* perm, const int* gids, const int* goff, int H, int I, int tk,
     float swiglu_limit, int32_t activation, cudaStream_t cs) {
   if (num_tokens <= 8) {
-    skinny_moe_nvfp4_w13_vec4_kernel<3, 0, K_ITERS, TOPK_STATIC>
+    skinny_moe_nvfp4_w13_vec4_kernel<kW13MinBlocksOneRowPass, 0, K_ITERS,
+                                     TOPK_STATIC>
         <<<grid, 256, 0, cs>>>(qc, qs, gs, gs_host, x, inter, perm, gids, goff,
                                H, I, tk, swiglu_limit, activation, 0);
   } else {
-    const int z_shift =
-        (num_tokens <= 16) ? 0 : ((num_tokens <= 64) ? 1 : ((num_tokens <= 256) ? 2 : 3));
+    const int z_shift = w13_z_shift(num_tokens);
     const dim3 grid_z(grid.x, grid.y << z_shift, 1u);
-    skinny_moe_nvfp4_w13_vec4_kernel<2, 2, K_ITERS, TOPK_STATIC>
+    skinny_moe_nvfp4_w13_vec4_kernel<kW13MinBlocksRowReuse, 2, K_ITERS,
+                                     TOPK_STATIC>
         <<<grid_z, 256, 0, cs>>>(qc, qs, gs, gs_host, x, inter, perm, gids,
                                  goff, H, I, tk, swiglu_limit, activation,
                                  z_shift);
@@ -532,7 +537,7 @@ OnecatStatus launch_skinny_nvfp4_w13_ex(const OnecatMoeSkinnyNvfp4W13Desc* d,
   const auto* x = static_cast<const half*>(d->x);
   auto* inter = static_cast<half*>(d->inter_slots);
 
-  if (d->vec4_interleaved && (H % 256) == 0 && d->num_tokens <= 512) {
+  if (w13_uses_vec4_dispatch(d->vec4_interleaved, H, d->num_tokens)) {
     if (H == 2048 && tk == 8) {
       return launch_nvfp4_w13_vec4_dispatch<8, 8>(
           grid, d->num_tokens, qc, qs, d->w13_gscales, d->w13_global_scale_host,

@@ -37,12 +37,19 @@ __device__ __forceinline__ int warp_inclusive_scan(int v) {
 // `max_groups` = min(S, E) is the capacity of `gids` / `goff`, never exceeded because a group
 // holds a selection. The order of the selections inside one group is the order of the atomic
 // cursor, as before.
+//
+// With `split_at < max_groups` the plan is laid out as two windows that launch independently: the
+// first ceil(n / 2) groups at index 0, the rest from index `split_at` on, the empty groups in
+// between (offset = where the second window starts).
+// Each window reads its own `gids + start`, `goff + start`; the order of the selections inside a
+// group and the summation order of the later stages do not depend on the split.
 __global__ __launch_bounds__(kPlanThreads, 2) void moe_nvfp4_compact_plan_kernel(
     const int32_t* __restrict__ expert_ids, int32_t* __restrict__ counts,
     int32_t* __restrict__ perm, int32_t* __restrict__ gids,
-    int32_t* __restrict__ goff, int S, int E, int max_groups) {
+    int32_t* __restrict__ goff, int S, int E, int max_groups, int split_at) {
   __shared__ int s_warp_groups[kPlanThreads / 32];
   __shared__ int s_warp_selections[kPlanThreads / 32];
+  __shared__ int s_second_begin;
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
   const int warp = tid >> 5;
@@ -53,6 +60,28 @@ __global__ __launch_bounds__(kPlanThreads, 2) void moe_nvfp4_compact_plan_kernel
     if (e >= 0 && e < E) atomicAdd(counts + e, 1);
   }
   __syncthreads();
+
+  // The number of groups decides the windows before the first group is written.
+  const bool may_split = split_at < max_groups;
+  int first_half = max_groups;  // groups of the first window; all of them without a split
+  if (may_split) {
+    int groups_of_thread = 0;
+    for (int e = tid; e < E; e += kPlanThreads) groups_of_thread += counts[e] > 0;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+      groups_of_thread += __shfl_xor_sync(0xFFFFFFFFu, groups_of_thread, offset);
+    if (lane == 0) s_warp_groups[warp] = groups_of_thread;
+    __syncthreads();
+    int groups_total = 0;
+#pragma unroll
+    for (int w = 0; w < kPlanThreads / 32; ++w) groups_total += s_warp_groups[w];
+    first_half = (groups_total + 1) / 2;
+    __syncthreads();  // the warp sums are rewritten by the scan below
+  }
+  // Index of the group of rank `rank` (its position among the groups in expert order).
+  const auto window_index = [&](int rank) {
+    return rank < first_half ? rank : split_at + rank - first_half;
+  };
 
   int group_base = 0;      // groups in the experts of earlier passes
   int selection_base = 0;  // selections in the experts of earlier passes
@@ -90,8 +119,10 @@ __global__ __launch_bounds__(kPlanThreads, 2) void moe_nvfp4_compact_plan_kernel
     for (int j = 0; j < kPlanExpertsPerThread; ++j) {
       if (e0 + j >= E) break;
       if (count[j] > 0) {
-        gids[groups_before] = e0 + j;
-        goff[groups_before] = selections_before;
+        const int index = window_index(groups_before);
+        gids[index] = e0 + j;
+        goff[index] = selections_before;
+        if (may_split && groups_before == first_half) s_second_begin = selections_before;
         counts[e0 + j] = selections_before;
         ++groups_before;
         selections_before += count[j];
@@ -103,8 +134,13 @@ __global__ __launch_bounds__(kPlanThreads, 2) void moe_nvfp4_compact_plan_kernel
     selection_base += pass_selections;
     __syncthreads();  // the warp sums are rewritten by the next pass
   }
-  for (int g = group_base + tid; g <= max_groups; g += kPlanThreads) {
-    goff[g] = selection_base;
+  // Groups that do not exist: the gap between the windows ends where the second window starts,
+  // everything behind the last group ends at the total (the whole plan when nothing is split).
+  const int moved = may_split ? max(0, group_base - first_half) : 0;
+  const int second_begin = moved > 0 ? s_second_begin : selection_base;
+  for (int g = min(group_base, first_half) + tid; g <= max_groups; g += kPlanThreads) {
+    if (moved > 0 && g >= split_at && g < split_at + moved) continue;
+    goff[g] = (g <= split_at) ? second_begin : selection_base;
     if (g < max_groups) gids[g] = 0;
   }
   __syncthreads();
