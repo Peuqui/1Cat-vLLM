@@ -271,6 +271,10 @@ pub fn build_tool_lark(
         ParserFamily::Gemma4 => Ok(build_gemma4_lark(tools, require_call, opts)),
         ParserFamily::Mistral5 => Ok(build_mistral5_lark(tools, require_call, opts)),
         ParserFamily::MuseGlimmer => Ok(build_hermes_qwen_lark(tools, require_call, opts)),
+        ParserFamily::Glm => Err(
+            "tool_choice 'required' or a named function is not supported for GLM: its XML tool format has no grammar"
+                .to_string(),
+        ),
     }
 }
 
@@ -313,6 +317,7 @@ pub fn build_json_with_optional_thinking_lark(schema: &Value, family: ParserFami
         | ParserFamily::DeepSeekV41
         | ParserFamily::DeepSeekV32
         | ParserFamily::MuseGlimmer
+        | ParserFamily::Glm
         | ParserFamily::Generic => {
             let _ = writeln!(g, "start: think_block? WS? body");
             let _ = writeln!(g, "body: %json {schema_str}");

@@ -65,7 +65,7 @@ fn is_proper_prefix(s: &str, tag: &str) -> bool {
 }
 
 /// Appends RFC 8259 JSON-escaped string contents (without outer quotes) into `out`.
-fn json_escape_contents(s: &str) -> String {
+pub(super) fn json_escape_contents(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -114,7 +114,7 @@ fn is_keyword_followed_by_ws(s: &str, kw: &str) -> bool {
         .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_whitespace()))
 }
 
-fn emit_param_key_prefix(
+pub(super) fn emit_param_key_prefix(
     index: usize,
     param_count: &mut usize,
     param_name: &str,
