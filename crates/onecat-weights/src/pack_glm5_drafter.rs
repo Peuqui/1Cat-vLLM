@@ -23,8 +23,20 @@ use crate::st_reader::RawSafetensorsStore;
 use crate::stream_writer::bytes_to_fp16_raw;
 
 /// Packs the drafter checkpoint `drafter_dir` and the embedding of the GLM checkpoint `model_dir`
-/// into `out_dir/rank0.1cw`, the sidecar the last pipeline stage loads.
-pub fn pack_glm5_drafter(drafter_dir: &Path, model_dir: &Path, out_dir: &Path) -> Result<()> {
+/// into `out_dir/rank0.1cw`, the sidecar the last pipeline stage loads. `max_sequences` is the
+/// number of sequences a run drafts for at once: the pack serves that many blocks of draft rows
+/// with INT8 copies and leaves out the FP16 tensors those rows never read; a run with more
+/// sequences is refused at load.
+pub fn pack_glm5_drafter(
+    drafter_dir: &Path,
+    model_dir: &Path,
+    out_dir: &Path,
+    max_sequences: usize,
+) -> Result<()> {
+    anyhow::ensure!(
+        max_sequences >= 1,
+        "a drafter pack serves at least one sequence"
+    );
     fs::create_dir_all(out_dir)?;
     let spec = parse_glm5_spec(model_dir)?;
     let drafter = inspect_dflash2_spec(drafter_dir)?;
@@ -45,9 +57,9 @@ pub fn pack_glm5_drafter(drafter_dir: &Path, model_dir: &Path, out_dir: &Path) -
         false,
     )?];
     // The writer takes replicated tensors first, then the sharded ones.
-    // One sequence runs one block of draft rows, so the INT8 copies serve every draft row
+    // A sequence runs one block of draft rows, so the INT8 copies serve every draft row
     // and the FP16 copies of the projections they replace are left out.
-    let max_draft_rows = drafter.block_size;
+    let max_draft_rows = max_sequences * drafter.block_size;
     pack_dflash2_replicated_phase(drafter_dir, &mut writers, 1, max_draft_rows)?;
     let key = format!("{}.embed_tokens.weight", spec.prefix);
     let store = RawSafetensorsStore::open(model_dir)?;

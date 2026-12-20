@@ -74,7 +74,7 @@ pub(super) fn init_dflash2_state(
     let df_conv_num_groups = df_hidden / df_conv_group_size;
 
     let m8_meta = read_m8_meta(arena, stream)?;
-    check_pack_rows(&m8_meta, df_max_batch * (df_steps + 1))?;
+    check_pack_rows(&m8_meta, df_max_batch * (df_steps + 1), df_steps + 1)?;
     let fc = LinearWeight::resolve(arena, "dflash2.fc")?;
     let LinearWeight::Fp16 {
         n: fc_n, k: fc_k, ..

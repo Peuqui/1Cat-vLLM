@@ -22,24 +22,34 @@ pub struct M8Weight {
     pub k: i32,
 }
 
+/// How to make the pack the loader asks for, named in every message that refuses one: the CLI
+/// packs every model's drafter unbounded; the GLM-5.3-Flash drafter has its own packer, which
+/// takes the number of sequences the run drafts for.
+const REPACK_HINT: &str = "pack the drafter again: `onecat pack --model <model dir> --dflash2-dir <drafter dir> --out <pack dir> ...` (every model but GLM-5.3-Flash), or `pack_glm5_drafter(drafter_dir, model_dir, out_dir, max_sequences)` (GLM-5.3-Flash)";
+
 /// Reads `dflash2.m8.meta`. A pack without it predates the INT8 copies and must be packed again.
 pub(crate) fn read_m8_meta(arena: &WeightArena, stream: OnecatStream) -> Result<M8Meta> {
     let Some((_, ptr)) = arena.get_opt(M8_META_TENSOR) else {
         bail!(
-            "the DFlash2 pack has no '{M8_META_TENSOR}': it predates the INT8 copies in the pack, pack the drafter again"
+            "the DFlash2 pack has no '{M8_META_TENSOR}': it predates the INT8 copies in the pack; {REPACK_HINT}"
         );
     };
     let values = ops_mem::read_device_vec::<i32>(DevicePtr::from_raw(ptr), 2, stream)?;
     M8Meta::decode(&values)
 }
 
-/// The draft rows of this run must not exceed what the pack was made for: above it the pack may
-/// have left out FP16 tensors the run needs.
-pub(crate) fn check_pack_rows(meta: &M8Meta, draft_rows: usize) -> Result<()> {
+/// The draft rows of this run (`rows_per_sequence` per sequence) must not exceed what the pack was
+/// made for: above it the pack may have left out FP16 tensors the run needs.
+pub(crate) fn check_pack_rows(
+    meta: &M8Meta,
+    draft_rows: usize,
+    rows_per_sequence: usize,
+) -> Result<()> {
     ensure!(
         draft_rows <= meta.max_draft_rows,
-        "this run drafts up to {draft_rows} rows per round but the DFlash2 pack serves at most {}: pack the drafter again for {draft_rows} rows",
-        meta.max_draft_rows
+        "this run drafts up to {draft_rows} rows per round but the DFlash2 pack serves at most {}; {REPACK_HINT}, for {} sequences ({draft_rows} rows) or run with fewer",
+        meta.max_draft_rows,
+        draft_rows.div_ceil(rows_per_sequence)
     );
     Ok(())
 }
@@ -57,9 +67,7 @@ pub(crate) fn resolve_m8(
         if let Some((n, k)) = expected
             && m8_packable(n, k)
         {
-            bail!(
-                "the DFlash2 pack has no INT8 copy '{prefix}' ({n} x {k}): pack the drafter again"
-            );
+            bail!("the DFlash2 pack has no INT8 copy '{prefix}' ({n} x {k}); {REPACK_HINT}");
         }
         return Ok(None);
     };
@@ -136,10 +144,16 @@ mod tests {
             max_draft_rows: 8,
             o_scaled: true,
         };
-        assert!(check_pack_rows(&pack, 8).is_ok());
-        let err = check_pack_rows(&pack, 16).unwrap_err().to_string();
+        assert!(check_pack_rows(&pack, 8, 8).is_ok());
+        let err = check_pack_rows(&pack, 16, 8).unwrap_err().to_string();
         assert!(err.contains("16 rows per round"), "{err}");
         assert!(err.contains("at most 8"), "{err}");
-        assert!(err.contains("pack the drafter again"), "{err}");
+        // The way out: the command, and the number of sequences to pack for.
+        assert!(err.contains("onecat pack --model"), "{err}");
+        assert!(
+            err.contains("pack_glm5_drafter(drafter_dir, model_dir, out_dir, max_sequences)"),
+            "{err}"
+        );
+        assert!(err.contains("for 2 sequences (16 rows)"), "{err}");
     }
 }

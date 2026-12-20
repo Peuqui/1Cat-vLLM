@@ -190,7 +190,7 @@ impl SharedDFlash2Engine {
         let m8_meta = read_m8_meta(arena, stream)?;
         let k1 = df_steps + 1;
         let max_df_toks = df_max_batch * k1;
-        check_pack_rows(&m8_meta, max_df_toks)?;
+        check_pack_rows(&m8_meta, max_df_toks, k1)?;
         let fc = LinearWeight::resolve(arena, "dflash2.fc")?;
         let hidden = df_hidden as usize;
         let (q_dim, kv_dim) = (

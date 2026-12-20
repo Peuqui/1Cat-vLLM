@@ -2,6 +2,8 @@
 // GPU tests of the INT8 copies a DFlash2 pack carries: the packer's CPU quantisation is the
 // kernel's, bit for bit, and a GEMM over either copy gives the same output.
 
+use std::path::PathBuf;
+
 use anyhow::Result;
 use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
@@ -9,11 +11,13 @@ use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatGemmInt8Qpn8Desc, device_free_vr
 use onecat_plan::{KvCodecKind, ModelFamily, test_env};
 use onecat_weights::dflash2_int8::{m8_code_bytes, m8_scale_bytes, quantize_m8};
 use onecat_weights::f32_to_f16;
+use onecat_weights::{LoadOptions, OnecwWriter, WeightArena};
 
 use super::SharedDFlash2Engine;
 use super::forward::DFLASH_SM70_WIDE_OUTPUT_SCALE;
 use super::glm_tests::{host_config, load_pack};
 use super::m8_weights::read_m8_meta;
+use super::weights::parse_dflash2_meta_slice;
 use crate::glm5::test_support::{Lcg, download, session, upload};
 
 /// Rows of every kind a drafter holds: ordinary, tiny, huge (the scale clamps), zero, and rows of
@@ -213,19 +217,71 @@ fn the_loader_holds_a_run_to_the_rows_the_pack_was_made_for() -> Result<()> {
     let message = format!("{err:#}");
     assert!(
         message.contains(&format!("{} rows per round", 2 * block))
-            && message.contains("pack the drafter again"),
+            && message.contains("for 2 sequences")
+            && message.contains("pack_glm5_drafter("),
         "{message}"
     );
     Ok(())
 }
 
+/// A drafter pack of the old format (no `dflash2.m8.meta`, no INT8 copies): one small tensor in a
+/// `.1cw`, which is all the loader has to look at before it refuses the pack.
+struct OldPack(PathBuf);
+
+impl OldPack {
+    fn write() -> Result<Self> {
+        let dir =
+            std::env::temp_dir().join(format!("onecat_old_dflash2_pack_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let mut writer = OnecwWriter::create(
+            WeightArena::rank_file_path(&dir, 0),
+            0,
+            1,
+            1,
+            1,
+            "dflash2",
+            true,
+            false,
+        )?;
+        let data = vec![0u8; 2 * 16];
+        writer.add_tensor(
+            "dflash2.fc.weight".to_string(),
+            Some(&data),
+            "fp16",
+            "row_major".to_string(),
+            vec![4, 4],
+            data.len() as u64,
+            true,
+            1.0,
+            true,
+        )?;
+        writer.finish()?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for OldPack {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A pack from before the INT8 copies in the pack is refused with the way out.
 #[test]
-#[ignore = "needs GLM_DFLASH2_OLD_PACK_DIR (a drafter pack made before the INT8 copies) and a GPU"]
+#[ignore = "needs a GPU (GLM5_TEST_GPU picks the card)"]
 fn a_pack_without_int8_copies_is_refused() -> Result<()> {
     let sess = session()?;
-    let pack = test_env::require_path("GLM_DFLASH2_OLD_PACK_DIR")?;
-    let (arena, meta) = load_pack(&sess, &pack)?;
+    let old = OldPack::write()?;
+    let load = LoadOptions {
+        strict_plan: false,
+        ..LoadOptions::default()
+    };
+    let arena = WeightArena::load_rank(&sess, None, &old.0, 0, 1, &load)?;
+    // The GLM drafter's dimensions: 5 layers, hidden 4096, FFN 12288, 32 query and 8 KV heads of
+    // 128, a block of 8, taps after five layers.
+    let meta = parse_dflash2_meta_slice(&[
+        5, 4096, 12288, 32, 8, 128, 8, 1, 3, 128, 2048, 5, 5, 14, 24, 33, 42, 0, 0, 0,
+    ])?;
     let floor = ModelFamily::Glm5Next.dflash2_mlp_down_row_scale_floor();
     let err = SharedDFlash2Engine::init(
         &sess,
@@ -238,7 +294,9 @@ fn a_pack_without_int8_copies_is_refused() -> Result<()> {
     .expect("an old pack must not load");
     let message = format!("{err:#}");
     assert!(
-        message.contains("predates the INT8 copies") && message.contains("pack the drafter again"),
+        message.contains("predates the INT8 copies")
+            && message.contains("onecat pack --model")
+            && message.contains("pack_glm5_drafter("),
         "{message}"
     );
     Ok(())
