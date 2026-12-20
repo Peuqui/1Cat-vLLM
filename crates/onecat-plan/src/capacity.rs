@@ -348,6 +348,10 @@ impl SM70ExecutionPlan {
                 r.source.as_str()
             )
         });
+        let pp_line = self
+            .pp_stages
+            .as_ref()
+            .map_or_else(String::new, |pp| format!("{}\n", pp.summary()));
         let ver = env!("CARGO_PKG_VERSION");
         format!(
             "=== 1Cat-vLLM {ver} SM70 Execution Plan ===\n\
@@ -359,7 +363,7 @@ impl SM70ExecutionPlan {
              [6] MoE        : {} | Comm: {}\n\
              [7] KV Codec   : {} (block={}, pre-load est {} blocks = {} tokens, {kv_gib:.2} GiB)\n\
              [8] VRAM/Rank  : total={tot_gib:.2} GiB usable={use_gib:.2} GiB weights~={w_gib:.2} GiB scratch={sc_gib:.2} GiB gdn={gdn_gib:.2} GiB\n\
-             [9] Runtime    : max_ctx={} max_conc={} prefill_chunk={} short_prompt_chunk={short_prompt_str} prefix_cache={}{rope_str}\n\
+             {pp_line}[9] Runtime    : max_ctx={} max_conc={} prefill_chunk={} short_prompt_chunk={short_prompt_str} prefix_cache={}{rope_str}\n\
              [10] Graphs    : buckets=[{buckets_str}] | Spec: {spec_str} | Sampler: {}\n\
              [11] Mini-PD   : {}\n\
              {}",

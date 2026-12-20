@@ -318,9 +318,7 @@ impl AccelerationRegistry {
         };
         let is_sm70_hcx = is_native && first == Some(ArchBackend::Sm70);
 
-        let nvlink_full_mesh = config.tp_size <= 1
-            || (selected_hw.len() >= config.tp_size
-                && crate::plan::has_nvlink_p2p_topology(&selected_hw, &selected_ids));
+        let nvlink_full_mesh = config.nvlink_full_mesh(hw_infos);
 
         let vocab_sharded = config.tp_size > 1
             && !model_cfg.tie_word_embeddings

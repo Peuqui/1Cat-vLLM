@@ -675,4 +675,19 @@ mod tests {
         assert!(format_pack_done_line(&make(false, false)).contains("| mtp=false dflash2=false |"));
         assert!(format_pack_done_line(&make(true, true)).contains("| mtp=true dflash2=true |"));
     }
+
+    /// The planner's tuned split and the packer's default are one fact kept in two crates, which
+    /// cannot see each other; a pack made without `--layer-split` must pass the plan's load check.
+    #[test]
+    fn the_packer_default_split_is_the_one_the_plan_prescribes() {
+        for pp_size in 1..=8 {
+            if let Some(planned) = onecat_plan::dsv41_default_pp_split(40, pp_size) {
+                assert_eq!(
+                    onecat_weights::resolve_pp_partition(40, pp_size, None).unwrap(),
+                    planned
+                );
+            }
+        }
+        assert!(onecat_plan::dsv41_default_pp_split(40, 4).is_some());
+    }
 }

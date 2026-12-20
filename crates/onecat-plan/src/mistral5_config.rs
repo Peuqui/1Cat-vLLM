@@ -488,6 +488,7 @@ pub(crate) fn evaluate_mistral5_single(
         prefill_lane: lane,
         effective_kv_tokens: to_toks(exact_blocks),
         prefix_gdn_slots: prefix_slots,
+        pp_stages: None,
     }
 }
 

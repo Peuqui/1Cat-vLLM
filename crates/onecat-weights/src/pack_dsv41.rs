@@ -120,16 +120,8 @@ pub fn resolve_pp_partition(
         }
         return Ok(counts);
     }
-    if num_layers == 40 {
-        let default = match pp_size {
-            2 => Some(vec![20, 20]),
-            3 => Some(vec![14, 14, 12]),
-            4 => Some(vec![8, 12, 12, 8]),
-            _ => None,
-        };
-        if let Some(counts) = default {
-            return Ok(counts);
-        }
+    if let Some(counts) = onecat_plan::dsv41_default_pp_split(num_layers, pp_size) {
+        return Ok(counts);
     }
     let base = num_layers / pp_size;
     let rem = num_layers % pp_size;
