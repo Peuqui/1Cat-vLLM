@@ -12028,6 +12028,9 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
     ),
 ];
 
+/// The `scale_format` values are ABI: the C header pins the same numbers in `test_abi_layout.cu`.
+const _: () = assert!(ffi::ONECAT_NVFP4_SCALES_FP8 == 0 && ffi::ONECAT_NVFP4_SCALES_S6_PLANES == 1);
+
 #[test]
 fn test_abi_layout() {
     let mut expected: HashMap<(String, Option<String>), usize> = EXPECTED_LAYOUT
