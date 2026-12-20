@@ -280,6 +280,7 @@ pub(crate) fn evaluate_qwen4_single(
         prefill_lane,
         effective_kv_tokens,
         prefix_gdn_slots,
+        pp_stages: None,
     }
 }
 

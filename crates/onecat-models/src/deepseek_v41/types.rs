@@ -176,40 +176,7 @@ pub(super) const DSPARK_META_I32_LEN: usize = 2 * DSPARK_META_MAX_DT + 3 * DSPAR
 // DeepSeek-V4.1 Layer Schedule Constants (40-layer checkpoint contract)
 // ============================================================================
 
-#[inline]
-pub(super) fn dsv41_compress_ratio(layer: usize) -> i32 {
-    if layer < 2 {
-        0
-    } else if layer < 20 {
-        2
-    } else if layer < 40 {
-        1
-    } else {
-        0
-    }
-}
-
-#[inline]
-pub(super) fn dsv41_is_kv_source(layer: usize) -> bool {
-    matches!(layer, 2 | 8 | 14 | 20)
-}
-
-#[inline]
-pub(super) fn dsv41_kv_source_of(layer: usize) -> Option<usize> {
-    if layer < 2 {
-        None
-    } else if layer < 8 {
-        Some(2)
-    } else if layer < 14 {
-        Some(8)
-    } else if layer < 20 {
-        Some(14)
-    } else if layer < 40 {
-        Some(20)
-    } else {
-        None
-    }
-}
+pub(super) use onecat_plan::{dsv41_compress_ratio, dsv41_is_kv_source, dsv41_kv_source_of};
 
 #[inline]
 pub(super) fn dsv41_is_index_source(layer: usize) -> bool {

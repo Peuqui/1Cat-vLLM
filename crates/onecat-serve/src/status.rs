@@ -326,6 +326,7 @@ pub async fn onecat_status_handler(State(state): State<ServeState>) -> Json<Valu
             "quantization": plan.quant_scheme.as_str(),
             "tensor_parallel_size": plan.tp_size,
             "pipeline_parallel_size": plan.pp_size,
+            "pp_stages": plan.pp_stages,
             "dcp_size": plan.dcp_size,
             "max_model_len": plan.max_context,
             "native_max_position_embeddings": mcfg.max_position_embeddings,

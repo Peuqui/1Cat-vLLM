@@ -15,12 +15,15 @@ use crate::config::{EngineConfig, KvCodecKind};
 use crate::host_kv_budget::{HostKvPlan, resolve_host_kv_plan};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
+use crate::pp_stages::{PpStagePlan, stage_cards};
 use crate::scheduler_config::SchedulerPolicyConfig;
 use crate::state_pool_budget::{
     PrefixStateBudget, estimate_prefix_state_slot_bytes, probe_safe_host_ram_bytes,
     resolve_l2_state_pool_budget,
 };
-use crate::vram_budget::{format_tight_capacity_warning, resolve_budget_and_concurrency};
+use crate::vram_budget::{
+    MIN_PLANNED_KV_BLOCKS, format_tight_capacity_warning, resolve_budget_and_concurrency,
+};
 
 pub const DEFAULT_GRAPH_BUCKETS: [usize; 9] = [1, 2, 4, 8, 12, 16, 32, 64, 128];
 
@@ -71,6 +74,8 @@ pub struct SM70ExecutionPlan {
     pub prefix_state: PrefixStateBudget,
     #[serde(default)]
     pub scheduler: SchedulerPolicyConfig,
+    /// Layer split and KV capacity of every pipeline stage; `None` without pipeline parallelism.
+    pub pp_stages: Option<PpStagePlan>,
 }
 
 impl SM70ExecutionPlan {
@@ -307,25 +312,25 @@ impl SM70ExecutionPlan {
                 )?;
             }
             min_total_vram = min_total_vram.min(info.total_vram_bytes);
-            min_free_vram = min_free_vram.min(info.free_vram_bytes);
+            min_free_vram = min_free_vram.min(if config.plans_from_total_vram() {
+                info.total_vram_bytes
+            } else {
+                info.free_vram_bytes
+            });
         }
         if min_clock == i32::MAX {
             min_clock = 0;
         }
 
-        // 2. Validate NVLink topology for TP > 1 (full-mesh, or 8-GPU 2x4 dual-island bridge)
-        let nvlink_full_mesh = if config.tp_size > 1 {
-            let ok = has_nvlink_p2p_topology(&selected_hw, &selected_ids);
-            if !ok {
-                warn!(
-                    "NVLink full-mesh or 2x4 dual-island bridge not detected across TP{} devices {:?}; probing direct PCIe P2P at communicator initialization with host-mapped fallback",
-                    config.tp_size, selected_ids
-                );
-            }
-            ok
-        } else {
-            true
-        };
+        // 2. Validate NVLink topology for TP > 1 (full-mesh, or 8-GPU 2x4 dual-island bridge) inside each TP group
+        let nvlink_full_mesh = config.nvlink_full_mesh(hw_infos);
+        if config.tp_size > 1 && !nvlink_full_mesh {
+            warn!(
+                "NVLink full-mesh or 2x4 dual-island bridge not detected inside every TP{} group {:?}; probing direct PCIe P2P at communicator initialization with host-mapped fallback",
+                config.tp_size,
+                config.tp_groups()
+            );
+        }
 
         // 3. Validate model head & FFN sharding divisibility
         if !model_cfg.num_attention_heads.is_multiple_of(config.tp_size) {
@@ -571,12 +576,14 @@ impl SM70ExecutionPlan {
             dcp_size,
             min_total_vram,
             min_free_vram,
+            &stage_cards(&effective, &selected_hw),
         )?;
         let resolved_max_concurrency = budget.max_concurrency;
         let resolved_prefill_chunk = budget.prefill_chunk;
         let vram = budget.vram;
         let prefill_lane = budget.prefill_lane;
-        if vram.num_kv_blocks < 16 {
+        let pp_stages = budget.pp_stages;
+        if vram.num_kv_blocks < MIN_PLANNED_KV_BLOCKS {
             let gib = 1024.0 * 1024.0 * 1024.0;
             let total_gib = min_total_vram as f64 / gib;
             let free_gib = min_free_vram as f64 / gib;
@@ -749,6 +756,7 @@ impl SM70ExecutionPlan {
             host_kv,
             prefix_state,
             scheduler,
+            pp_stages,
         })
     }
 }

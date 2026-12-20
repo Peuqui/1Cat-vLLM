@@ -15,6 +15,8 @@ use onecat_weights::{LoadOptions, WeightArena};
 use crate::{ModelRunner, StepInput};
 
 use super::DeepseekV41Rank;
+use super::types::{dsv41_compress_ratio, dsv41_is_kv_source};
+use super::weights::StageKvTopology;
 
 fn run_stage_verify6_and_dspark_bench(stage_name: &str, stage: usize, dspark: bool) -> Result<()> {
     let pack_root = std::env::var("ONECAT_TEST_PACK_DIR")
@@ -327,4 +329,26 @@ fn bench_stage3_dspark5_and_verify6() -> Result<()> {
 #[ignore]
 fn bench_stage0_verify6() -> Result<()> {
     run_stage_verify6_and_dspark_bench("Stage0", 0, false)
+}
+
+/// The planner sizes a stage's KV from `dsv41_stage_comp_cache_ratios`; the runner allocates the
+/// caches `StageKvTopology` (the imported one) and `bind_stage_layers` (one per KV source in range)
+/// name. Both must agree for every stage the layers can be cut into.
+#[test]
+fn planner_and_runner_agree_on_the_compressed_caches_of_every_stage() {
+    for first in 0..40 {
+        for end in first + 1..=40 {
+            let mut runner = StageKvTopology::resolve(first, end, 40).comp_cache_ratios;
+            runner.extend(
+                (first..end)
+                    .filter(|&layer| dsv41_is_kv_source(layer))
+                    .map(dsv41_compress_ratio),
+            );
+            assert_eq!(
+                runner,
+                onecat_plan::dsv41_stage_comp_cache_ratios(first, end),
+                "layers {first}..{end}"
+            );
+        }
+    }
 }

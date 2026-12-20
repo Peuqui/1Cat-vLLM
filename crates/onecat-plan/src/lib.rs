@@ -7,8 +7,10 @@ pub mod backend;
 pub mod capabilities;
 mod capacity;
 pub mod config;
+pub mod deepseek_layout;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixtures;
+mod generic_budget;
 mod glimmer_budget;
 pub mod host_kv_budget;
 pub mod inkling2_layout;
@@ -18,6 +20,7 @@ pub mod mistral5_config;
 pub mod model_config;
 mod nvfp4_scales;
 pub mod plan;
+mod pp_stages;
 mod prefix_budget;
 pub use prefix_budget::compute_dynamic_prefix_gdn_slots_plan;
 mod qwen4_budget;
@@ -36,6 +39,10 @@ pub use backend::{
 };
 pub use capabilities::ModelCapabilities;
 pub use config::{EngineConfig, KvCodecKind};
+pub use deepseek_layout::{
+    dsv41_compress_ratio, dsv41_default_pp_split, dsv41_is_kv_source, dsv41_kv_source_of,
+    dsv41_stage_comp_cache_ratios,
+};
 pub use host_kv_budget::{
     HostKvPlan, HostKvTierMode, compact_kv_page_bytes, kv_replica_group_size,
     qsa_idx_bytes_per_virtual_block,
@@ -50,6 +57,7 @@ pub use nvfp4_scales::{
 pub use plan::{
     ContextCapacityBounds, DEFAULT_GRAPH_BUCKETS, KernelSelection, SM70ExecutionPlan, VramBudget,
 };
+pub use pp_stages::{PpStage, PpStagePlan, StageLayers, pipeline_layer_split};
 pub use scheduler_config::{
     DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind,
     MAX_PREFIX_STATE_VRAM_RATIO, MAX_SCHEDULE_CONSERVATIVENESS, MIN_PREFIX_STATE_VRAM_RATIO,
