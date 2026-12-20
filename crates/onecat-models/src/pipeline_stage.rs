@@ -16,6 +16,7 @@ use onecat_weights::WeightArena;
 
 use crate::DraftTicket;
 use crate::deepseek_v41::PdStageKvView;
+use crate::glm5::Glm5Runner;
 use crate::{DeepseekV41Rank, GraphCaptureDims, ModelRunner, SpecProfile, StepInput};
 
 /// Double-buffered ring depth shared by the engine's IB receive/send rings and the draft D2H rings.
@@ -324,6 +325,11 @@ pub fn visit_pipeline_stage<V: PipelineStageVisitor>(
     match model_cfg.family {
         ModelFamily::DeepseekV41 => Ok(visitor.visit(|sess, arena, cfg, plan, rank, stage| {
             DeepseekV41Rank::new_with_pp(sess, arena, cfg, plan, rank, Some(stage))
+        })),
+        // The layers of a GLM stage are the ones its weight pack holds, so the stage position is
+        // not needed to build the runner.
+        ModelFamily::Glm5Next => Ok(visitor.visit(|sess, arena, cfg, plan, _rank, _stage| {
+            Glm5Runner::from_plan(sess, arena, cfg, plan)
         })),
         other => bail!("model family {other:?} has no pipeline stage runner"),
     }
