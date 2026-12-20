@@ -8,6 +8,7 @@ use onecat_ops::{DeviceMutPtr, DeviceView, OnecatStream, Session};
 use onecat_plan::GLM_WORKSPACE_BYTES;
 
 mod hc;
+mod head;
 mod indexer;
 #[cfg(test)]
 mod indexer_chunk_tests;
@@ -35,11 +36,19 @@ mod moe;
 #[cfg(test)]
 mod moe_tests;
 #[cfg(test)]
+mod scratch_budget_tests;
+#[cfg(test)]
+mod scratch_overlap_tests;
+#[cfg(test)]
 mod single_stream_tests;
+mod stage;
+#[cfg(test)]
+mod stage_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 
 pub use hc::{Glm5HcScratch, Glm5HcSpec, Glm5HyperConn};
+pub use head::{Glm5Head, Glm5HeadCapacity};
 pub use indexer::{
     Glm5IndexerBatch, Glm5IndexerCache, Glm5IndexerLayer, Glm5IndexerScratch, Glm5IndexerSpec,
 };
@@ -50,6 +59,7 @@ pub use layer::{
 pub use mla::{Glm5MlaBatch, Glm5MlaCache, Glm5MlaLayer, Glm5MlaScratch, Glm5MlaSpec};
 pub use mlp::{Glm5GatedMlp, Glm5MlpScratch};
 pub use moe::{Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec};
+pub use stage::{Glm5Stage, Glm5StageCapacity, Glm5StageScratch, Glm5StageState};
 
 /// What a block needs to run on a stream: the session, the stage's workspace and the stream.
 #[derive(Clone, Copy)]

@@ -6,7 +6,7 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use onecat_ops::DeviceView;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatStream, Session};
@@ -18,6 +18,7 @@ use onecat_weights::{Glm5PackOptions, WeightArena, f32_to_f16, pack_glm5_stage};
 use rayon::prelude::*;
 
 use super::layer::Glm5ScratchPlan;
+use super::layer_tests::STREAMS;
 use super::{
     Glm5HcScratch, Glm5IndexerScratch, Glm5IndexerSpec, Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState,
     Glm5LayerScratch, Glm5LayerSpec, Glm5MlaCache, Glm5MlaScratch, Glm5MlaSpec, Glm5MoeScratch,
@@ -29,6 +30,16 @@ use crate::blocks::{HybridGdnPool, Nvfp4ExpertsPrepack};
 /// The GLM-5.3-Flash checkpoint (`GLM_CHECKPOINT_DIR`); a test that calls it is `#[ignore]`d.
 pub(crate) fn checkpoint() -> Result<PathBuf> {
     test_env::require_path("GLM_CHECKPOINT_DIR")
+}
+
+/// `{base}/../stage{stage}-{split}` with commas as dashes, next to the pack directory that the
+/// environment variable `var` names.
+pub(crate) fn pack_dir_beside(var: &str, split: &str, stage: usize) -> Result<PathBuf> {
+    let base = test_env::require_path(var)?;
+    let parent = base
+        .parent()
+        .with_context(|| format!("{var} has no parent directory"))?;
+    Ok(parent.join(format!("stage{stage}-{}", split.replace(',', "-"))))
 }
 
 /// A session on the test card (`GLM5_TEST_GPU`, device 0 when unset), bound to this thread.
@@ -135,6 +146,26 @@ pub(crate) fn copy_out(sess: &Session, src: DevicePtr, len: usize) -> Result<Vec
     ops_mem::memcpy_d2h_slice_async(&mut out, src, sess.compute_stream())?;
     ops_mem::stream_sync(sess.compute_stream())?;
     Ok(out)
+}
+
+/// The streams `[tokens, 4, hidden]` FP32 at `src`, as bytes.
+pub(crate) fn read_streams(
+    sess: &Session,
+    src: DevicePtr,
+    tokens: usize,
+    hidden: usize,
+) -> Result<Vec<u8>> {
+    copy_out(sess, src, tokens * STREAMS * hidden * 4)
+}
+
+/// The streams `[tokens, 4, hidden]` FP32 at `src`, as values.
+pub(crate) fn read_streams_f32(
+    sess: &Session,
+    src: DevicePtr,
+    tokens: usize,
+    hidden: usize,
+) -> Result<Vec<f32>> {
+    Ok(f32s(&read_streams(sess, src, tokens, hidden)?))
 }
 
 impl Gpu<'_> {

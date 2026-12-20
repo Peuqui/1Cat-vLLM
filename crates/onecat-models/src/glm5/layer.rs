@@ -138,6 +138,10 @@ pub struct Glm5LayerScratch {
 }
 
 impl Glm5LayerScratch {
+    pub(super) fn hc(&self) -> &Glm5HcScratch {
+        &self.hc
+    }
+
     /// Cuts the buffers at `slots`; a layer kind the stage does not hold gets none.
     pub fn from_slots(
         arena: &ScratchArena,
@@ -283,6 +287,11 @@ impl Glm5Layer {
             },
             mlp,
         })
+    }
+
+    /// Whether the feed-forward block is the dense MLP (a MoE otherwise).
+    pub(super) fn has_dense_mlp(&self) -> bool {
+        matches!(self.mlp, Glm5Mlp::Dense(_))
     }
 
     /// Advances the streams `hidden` (`[T, 4, hidden]` FP32, in place) by this layer.
