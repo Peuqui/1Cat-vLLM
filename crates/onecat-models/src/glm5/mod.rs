@@ -35,6 +35,15 @@ mod mlp;
 mod moe;
 #[cfg(test)]
 mod moe_tests;
+mod runner;
+#[cfg(test)]
+mod runner_graph_tests;
+mod runner_model;
+#[cfg(test)]
+mod runner_plan_tests;
+mod runner_stage;
+#[cfg(test)]
+mod runner_tests;
 #[cfg(test)]
 mod scratch_budget_tests;
 #[cfg(test)]
@@ -59,6 +68,7 @@ pub use layer::{
 pub use mla::{Glm5MlaBatch, Glm5MlaCache, Glm5MlaLayer, Glm5MlaScratch, Glm5MlaSpec};
 pub use mlp::{Glm5GatedMlp, Glm5MlpScratch};
 pub use moe::{Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec};
+pub use runner::{Glm5Runner, Glm5RunnerConfig};
 pub use stage::{Glm5Stage, Glm5StageCapacity, Glm5StageScratch, Glm5StageState};
 
 /// What a block needs to run on a stream: the session, the stage's workspace and the stream.
