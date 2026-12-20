@@ -105,24 +105,3 @@ fn a_stage_of_one_card_is_byte_for_byte_what_the_packer_wrote_before() {
         fs::read(old.0.join("rank0.1cw")).unwrap()
     );
 }
-
-#[test]
-fn the_packer_refuses_a_wide_stage_until_it_writes_the_cuts_and_creates_nothing() {
-    let dir = TempDir::new("wide");
-    let out = dir.0.join("pack");
-    let opts = Glm5PackOptions {
-        tp: 2,
-        pp_size: 3,
-        pp_stage: 1,
-        ..Glm5PackOptions::default()
-    };
-    let err = pack_glm5_stage(&dir.0, &out, &opts)
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("width 2") && err.contains("TpSplit"), "{err}");
-    assert!(!out.exists());
-    let err = pack_glm5_stage(&dir.0, &out, &Glm5PackOptions { tp: 3, ..opts })
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("width 3"), "{err}");
-}

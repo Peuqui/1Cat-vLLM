@@ -14,6 +14,8 @@ pub mod gguf_dequant;
 mod gguf_dequant_iq;
 pub mod gguf_meta;
 pub mod gguf_pack;
+mod glm_layer_plan;
+mod glm_tp_cut;
 mod hf_attn;
 mod hf_fp8;
 mod hf_linear;
@@ -60,6 +62,8 @@ mod slice_io;
 pub mod source;
 mod st_reader;
 mod stream_writer;
+#[cfg(test)]
+mod tiny_glm_checkpoint_tests;
 
 pub use auto_pack::{
     HfPackOptions, PackSummary, pack_hf_safetensors_to_onecw, pack_hf_safetensors_with_options,

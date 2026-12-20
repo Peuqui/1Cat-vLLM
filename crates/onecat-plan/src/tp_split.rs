@@ -28,6 +28,12 @@ pub enum TpSplit {
 }
 
 impl TpSplit {
+    /// Whether every rank of a stage of `width` cards holds the whole tensor: a stage of one card
+    /// holds everything whole, whatever the split says, and `Replicated` is whole at any width.
+    pub fn holds_whole(self, width: usize) -> bool {
+        width == 1 || self == Self::Replicated
+    }
+
     /// Rows and columns one rank of a stage of `width` cards holds of a `[rows, cols]` tensor.
     /// Fails when the divided axis does not divide into `width` equal slices.
     pub fn local_shape(self, rows: usize, cols: usize, width: usize) -> Result<(usize, usize)> {
@@ -68,6 +74,17 @@ mod tests {
         let mixed = TpSplit::RowsThenReplicated { replicated_rows: 4 };
         assert_eq!(mixed.local_shape(12, 6, 2).unwrap(), (8, 6));
         assert_eq!(mixed.local_shape(12, 6, 4).unwrap(), (6, 6));
+    }
+
+    #[test]
+    fn a_tensor_is_whole_on_a_single_card_and_when_replicated() {
+        let mixed = TpSplit::RowsThenReplicated { replicated_rows: 4 };
+        for split in [TpSplit::Rows, TpSplit::Cols, mixed] {
+            assert!(split.holds_whole(1));
+            assert!(!split.holds_whole(2));
+        }
+        assert!(TpSplit::Replicated.holds_whole(1));
+        assert!(TpSplit::Replicated.holds_whole(4));
     }
 
     #[test]
