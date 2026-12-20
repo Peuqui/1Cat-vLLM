@@ -19,8 +19,10 @@ use crate::{ModelConfig, VramBudget};
 const MIB: u64 = 1024 * 1024;
 const MTP_STEPS: usize = 6;
 const PREFILL_CHUNK: usize = 1024;
-/// Bytes of the real drafter pack (2.34 GB without the embedding).
-const PACK_BYTES: u64 = 2_340_000_000;
+/// Bytes of the real drafter pack's arena, the embedding included.
+const PACK_BYTES: u64 = 3_610_938_368;
+/// The target embedding in the pack: 154 880 rows of 4096 FP16 values.
+const EMBEDDING_BYTES: u64 = 154_880 * 4096 * 2;
 
 /// The GLM-5.3-Flash drafter: 5 layers, hidden 4096, FFN 12288, 32 query and 8 KV heads of 128,
 /// a block of 8, a window of 2048 and taps after layers 5, 14, 24, 33 and 42.
@@ -28,6 +30,7 @@ fn drafter() -> DrafterPlan {
     DrafterPlan {
         dir: PathBuf::from("/packs/dflash2"),
         arena_bytes: PACK_BYTES,
+        embedding_bytes: EMBEDDING_BYTES,
         num_layers: 5,
         hidden_size: 4096,
         intermediate_size: 12288,
@@ -46,12 +49,22 @@ fn stage_budget(share: StageShare, with_drafter: bool) -> (VramBudget, ModelConf
 }
 
 fn stage_budget_of(share: StageShare, plan: Option<&DrafterPlan>) -> (VramBudget, ModelConfig) {
+    stage_budget_embed(share, plan, false)
+}
+
+/// The budget of `share` with the drafter `plan`, the embedding on the card or in host RAM.
+fn stage_budget_embed(
+    share: StageShare,
+    plan: Option<&DrafterPlan>,
+    embed_on_host: bool,
+) -> (VramBudget, ModelConfig) {
     let cfg = glm_config().unwrap();
-    let config = EngineConfig {
+    let mut config = EngineConfig {
         max_concurrency: 1,
         max_context: 8192,
         ..pp_config(&[v100(0), v100(1)])
     };
+    config.host_memory.embed_on_host = embed_on_host;
     let spec = SpecBudget::new(SpecAccelPolicy::DFlash2Parallel, MTP_STEPS).with_drafter(plan);
     let budget = glm_budget::glm_stage_budget(
         &config,
@@ -108,12 +121,13 @@ fn the_last_stage_pays_for_the_drafters_pack_ring_scratch_and_taps() {
     // K and V of 5 layers, 16 tokens, 8 heads of 128, FP16.
     let block_bytes = 5 * 2 * 16 * 8 * 128 * 2;
     let ring = blocks * block_bytes;
-    // Engine scratch: 11 tap-sized copies, the context K/V of a step, the draft activations of 8
+    // Engine scratch: 6 tap-sized buffers (the five taps concatenated per row and the projected
+    // context; the taps themselves are the stage's, counted above), the context K/V of a step, the draft activations of 8
     // rows, the INT8 copies of every projection, the candidate selector's buffers (7 draft rows:
     // two Top-16 lists of FP32, the FP16 projection to rank 256 and the 16 x 16 FP32 edge scores),
     // a 128 MiB workspace and a 64 MiB margin.
     let (h, kv, q, ffn) = (4096u64, 1024u64, 4096u64, 12288u64);
-    let engine = 11 * STEP_TOKENS * h * 2
+    let engine = 6 * STEP_TOKENS * h * 2
         + (STEP_TOKENS * kv * 4 + 8 * 5 * 2 * kv * 2)
         + 8 * (h * 12 + q * 4 + ffn * 6)
         + (h * 5 * h + 5 * ((q + 2 * kv) * h + 2 * kv * h + h * q + 3 * ffn * h) + 5 * 2 * kv * h)
@@ -206,4 +220,37 @@ fn without_a_drafter_the_budget_is_unchanged() {
     );
     assert_eq!(plain.num_kv_blocks, again.num_kv_blocks);
     assert_eq!(plain.estimated_weights_bytes, again.estimated_weights_bytes);
+}
+
+/// With `--embed-on-host` the drafter's embedding table leaves the card: the last stage counts
+/// the pack without it, and the KV blocks it frees are the table's bytes (to whole blocks).
+#[test]
+fn the_drafters_embedding_is_not_counted_on_the_card_with_embed_on_host() {
+    let plan = drafter();
+    assert_eq!(plan.vram_arena_bytes(false), PACK_BYTES);
+    assert_eq!(plan.vram_arena_bytes(true), PACK_BYTES - EMBEDDING_BYTES);
+    let (on_card, _) = stage_budget_embed(last_stage(), Some(&plan), false);
+    let (on_host, _) = stage_budget_embed(last_stage(), Some(&plan), true);
+    assert_eq!(
+        on_card.estimated_weights_bytes - on_host.estimated_weights_bytes,
+        EMBEDDING_BYTES
+    );
+    let gained = (on_host.num_kv_blocks - on_card.num_kv_blocks) as u64;
+    let expected = EMBEDDING_BYTES / on_host.kv_block_bytes;
+    assert!(
+        gained == expected || gained == expected + 1,
+        "{gained} KV blocks gained, {EMBEDDING_BYTES} bytes at {} per block expected {expected}",
+        on_host.kv_block_bytes
+    );
+}
+
+/// A pack without the table has nothing to keep on the host, whatever the flag says.
+#[test]
+fn a_pack_without_the_embedding_keeps_all_its_bytes_on_the_card() {
+    let plan = DrafterPlan {
+        embedding_bytes: 0,
+        ..drafter()
+    };
+    assert!(!plan.embedding_on_host(true));
+    assert_eq!(plan.vram_arena_bytes(true), PACK_BYTES);
 }

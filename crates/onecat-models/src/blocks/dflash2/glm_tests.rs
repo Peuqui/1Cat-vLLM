@@ -184,6 +184,7 @@ pub(super) fn host_config(
         df_steps: k1 - 1,
         target_layer_ids: None,
         mask_token_id: None,
+        external_aux_taps: false,
         draft_head_mode: DFlash2DraftHeadMode::HotNvfp4OrFp16,
         mlp_down_row_scale_floor: down_row_scale_floor,
     }
@@ -583,4 +584,93 @@ fn engine_block_8_spec_paged_gqa() -> Result<()> {
 #[ignore = "needs GLM_DFLASH2_PACK_DIR and GLM_CHECKPOINT_DIR : the packed GLM drafter and the target checkpoint"]
 fn engine_block_7_range_stress() -> Result<()> {
     check_case(3)
+}
+
+/// An engine that reads the taps from the target's own buffers (`external_aux_taps`) writes the
+/// same context KV as one that copies them into its own: every byte of every layer's K and V cache.
+#[test]
+#[ignore = "needs GLM_DFLASH2_PACK_DIR : the packed GLM drafter"]
+fn external_taps_fill_the_same_context_kv_as_the_engines_own() -> Result<()> {
+    let pack = test_env::require_path("GLM_DFLASH2_PACK_DIR")?;
+    let sess = session()?;
+    let stream = sess.compute_stream();
+    let (arena, meta) = load_pack(&sess, &pack)?;
+    let floor = ModelFamily::Glm5Next.dflash2_mlp_down_row_scale_floor();
+    let ctx_len = 300;
+    let taps: Vec<Vec<u16>> = (0..meta.target_layer_ids.len())
+        .map(|slot| synthetic_taps(ctx_len, slot, 1.0))
+        .collect();
+    let positions: Vec<i32> = (0..ctx_len as i32).collect();
+    let slots: Vec<i32> = (0..ctx_len).map(slot_of).collect();
+    let d_positions = sess.alloc_buffer(ctx_len * 4)?;
+    let d_slots = sess.alloc_buffer(ctx_len * 4)?;
+    d_positions.copy_from_host_slice(&positions, stream)?;
+    d_slots.copy_from_host_slice(&slots, stream)?;
+    let workspace = sess.alloc_buffer(WORKSPACE_BYTES)?;
+
+    let own = SharedDFlash2Engine::init(
+        &sess,
+        &arena,
+        &meta,
+        host_config(7, KvCodecKind::Fp16, floor),
+        stream,
+    )?;
+    for (tap, buf) in taps.iter().zip(&own.d_aux_taps) {
+        buf.copy_from_host_slice(tap, stream)?;
+    }
+    own.populate_context_kv(
+        &sess,
+        ctx_len as i32,
+        DevicePtr::from_buf(&d_positions),
+        DevicePtr::from_buf(&d_slots),
+        &workspace,
+        stream,
+    )?;
+
+    let external = SharedDFlash2Engine::init(
+        &sess,
+        &arena,
+        &meta,
+        DFlash2HostConfig {
+            external_aux_taps: true,
+            ..host_config(7, KvCodecKind::Fp16, floor)
+        },
+        stream,
+    )?;
+    assert!(
+        external.d_aux_taps.is_empty(),
+        "the engine allocated taps of its own"
+    );
+    let target_taps: Vec<DeviceBuffer> = taps
+        .iter()
+        .map(|tap| {
+            let buf = sess.alloc_buffer(tap.len() * 2)?;
+            buf.copy_from_host_slice(tap, stream)?;
+            Ok(buf)
+        })
+        .collect::<Result<_>>()?;
+    let pointers: Vec<DevicePtr> = target_taps.iter().map(DevicePtr::from_buf).collect();
+    external.populate_context_kv_from_external_taps(
+        &sess,
+        &pointers,
+        ctx_len as i32,
+        DevicePtr::from_buf(&d_positions),
+        DevicePtr::from_buf(&d_slots),
+        &workspace,
+        stream,
+    )?;
+
+    for (layer, (a, b)) in own
+        .shared
+        .k_caches
+        .iter()
+        .zip(&external.shared.k_caches)
+        .chain(own.shared.v_caches.iter().zip(&external.shared.v_caches))
+        .enumerate()
+    {
+        let bytes_a = download::<u8>(&sess, DevicePtr::from_buf(a), a.len())?;
+        let bytes_b = download::<u8>(&sess, DevicePtr::from_buf(b), b.len())?;
+        assert!(bytes_a == bytes_b, "context KV cache {layer} differs");
+    }
+    Ok(())
 }

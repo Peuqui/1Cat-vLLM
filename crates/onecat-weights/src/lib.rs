@@ -98,7 +98,7 @@ pub use pack_engram::{
 };
 pub use pack_gemma4::{Gemma4PackMeta, Gemma4PackOptions, pack_gemma4_to_onecw};
 pub use pack_glm5::{Glm5PackOptions, pack_glm5_stage};
-pub use pack_glm5_drafter::{GLM5_DRAFTER_EMBEDDING, pack_glm5_drafter};
+pub use pack_glm5_drafter::pack_glm5_drafter;
 pub use pack_inkling2::{Inkling2PackOptions, pack_inkling2_to_onecw};
 pub use pack_qwen4::{Qwen4PackOptions, pack_qwen4_to_onecw, pack_qwen4_to_onecw_with_mtp};
 pub use pack_vision::{

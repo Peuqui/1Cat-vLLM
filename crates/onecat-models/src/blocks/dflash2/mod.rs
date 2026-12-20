@@ -148,11 +148,13 @@ impl DFlash2Meta {
     }
 
     /// Conservative VRAM estimate for DFlash2 runtime scratch, aux tap buffers, and QPN8 weights.
+    /// `external_aux_taps`: the target keeps the taps (`DFlash2HostConfig::external_aux_taps`).
     pub fn estimate_scratch_vram_bytes(
         &self,
         tp_size: usize,
         df_max_batch: usize,
         max_step_tokens: usize,
+        external_aux_taps: bool,
     ) -> usize {
         let tp = tp_size.max(1);
         let h = self.hidden_size as usize;
@@ -163,8 +165,10 @@ impl DFlash2Meta {
         let q_dim_local = (self.num_attention_heads / tp).max(1) * (self.head_dim as usize);
         let kv_dim_local = (self.num_key_value_heads / tp).max(1) * (self.head_dim as usize);
 
-        // Aux taps + aux concat + ctx_hidden + ctx_kv_all + draft activations
-        let tap_bytes = (n_taps * 2 + 1) * max_step_tokens * h * 2;
+        // Aux taps (unless the target keeps them) + aux concat + ctx_hidden + ctx_kv_all + draft
+        // activations
+        let own_taps = if external_aux_taps { 0 } else { n_taps };
+        let tap_bytes = (own_taps + n_taps + 1) * max_step_tokens * h * 2;
         let kv_tmp_bytes = max_step_tokens * kv_dim_local * 4
             + max_df_toks * self.num_layers * 2 * kv_dim_local * 2;
         let draft_act_bytes = max_df_toks * (h * 12 + q_dim_local * 4 + inter_local * 6);
@@ -223,6 +227,9 @@ pub struct DFlash2HostConfig {
     /// Optional override for DFlash2 mask token ID (`None` uses `meta.mask_token_id`).
     pub mask_token_id: Option<i32>,
     pub draft_head_mode: DFlash2DraftHeadMode,
+    /// The target keeps the tapped hidden states itself and hands their buffers to
+    /// `populate_context_kv_from_external_taps`: the engine allocates no tap buffers of its own.
+    pub external_aux_taps: bool,
     /// Smallest per-row transport scale of the SwiGLU output (a power of 2, `>= 1`). The `down_proj`
     /// output is carried in FP16 as `actual / scale`, so the floor is the extra range (65504 times it)
     /// the MLP may reach before the FP16 transport overflows; `1.0` keeps the resolution of small values.

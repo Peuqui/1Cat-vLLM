@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::config::EngineConfig;
+use crate::glm_weights::{GLM5_DRAFTER_EMBEDDING, ONECW_TENSOR_ALIGN};
 use crate::model_config::{ModelConfig, ModelFamily};
 
 use super::{AccelDecision, SpecAccelPolicy};
@@ -58,6 +59,9 @@ pub(crate) struct DrafterPresence {
 pub(crate) struct OnecwPackProbe {
     pub(crate) drafters: DrafterPresence,
     pub(crate) arena_bytes: u64,
+    /// Arena bytes of the target embedding a GLM drafter pack carries (`GLM5_DRAFTER_EMBEDDING`,
+    /// padded to the tensor alignment); 0 for a pack without one.
+    pub(crate) df_embedding_bytes: u64,
     pub(crate) use_hc: bool,
     pub(crate) has_qsa_indexer: bool,
     pub(crate) mtp_kv_layers: usize,
@@ -128,6 +132,7 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
     let mut mtp_layer_mask: u16 = 0;
     let mut has_raw_nvfp4_moe = false;
     let mut has_fp8_block_moe = false;
+    let mut df_embedding_bytes = 0u64;
     for t in &manifest.tensors {
         let name = t.name.as_str();
         match name {
@@ -163,6 +168,9 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
                 has_mtp_fc = true;
             }
             "dspark.config_meta" => has_dspark_meta = true,
+            GLM5_DRAFTER_EMBEDDING => {
+                df_embedding_bytes = t.nbytes.next_multiple_of(ONECW_TENSOR_ALIGN);
+            }
             "hyper_connection_mixer.hc_norm.weight" => use_hc = true,
             _ => {}
         }
@@ -236,6 +244,7 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
             has_dspark: has_dspark_meta,
         },
         arena_bytes: manifest.arena_bytes,
+        df_embedding_bytes,
         use_hc,
         has_qsa_indexer,
         mtp_kv_layers,

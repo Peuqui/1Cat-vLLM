@@ -309,7 +309,7 @@ impl Qwen35DenseRank {
         let eval_kv_and_gdn_budget =
             |cur_mtp_mb: usize, cur_phys_slots: usize, cur_max_toks: usize, log: bool| {
                 let df_scratch = df_meta_early.as_ref().map_or(0, |meta| {
-                    meta.estimate_scratch_vram_bytes(tp_size, cur_mtp_mb, cur_max_toks)
+                    meta.estimate_scratch_vram_bytes(tp_size, cur_mtp_mb, cur_max_toks, false)
                 });
                 let non_gdn_reserved = weight_delta
                     .saturating_add(df_scratch)
@@ -535,6 +535,7 @@ impl Qwen35DenseRank {
                 df_steps: mtp_steps,
                 target_layer_ids: None,
                 mask_token_id: None,
+                external_aux_taps: false,
                 draft_head_mode: DFlash2DraftHeadMode::HotNvfp4OrFp16,
                 mlp_down_row_scale_floor: model_cfg.family.dflash2_mlp_down_row_scale_floor(),
             };

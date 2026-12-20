@@ -3,7 +3,7 @@
 
 use std::ptr;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use onecat_ops::attention as ops_attn;
 use onecat_ops::linear as ops_linear;
 use onecat_ops::spec as ops_spec;
@@ -48,7 +48,35 @@ impl DFlash2Shared {
         d_workspace: &DeviceBuffer,
         stream: OnecatStream,
     ) -> Result<()> {
-        let num_targets = scratch.d_aux_taps.len();
+        let taps: Vec<DevicePtr> = scratch.d_aux_taps.iter().map(DevicePtr::from_buf).collect();
+        self.populate_context_kv_from_taps(
+            sess,
+            &taps,
+            scratch,
+            num_tokens,
+            positions_ptr,
+            slot_mapping_ptr,
+            d_workspace,
+            stream,
+        )
+    }
+
+    /// `populate_context_kv_with_scratch` with the tapped hidden states read from `taps` (one
+    /// `[num_tokens, H]` FP16 buffer per tapped layer, wherever the caller keeps them) instead of
+    /// from `scratch.d_aux_taps`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn populate_context_kv_from_taps(
+        &self,
+        sess: &Session,
+        taps: &[DevicePtr],
+        scratch: &DFlash2CtxScratchRef<'_>,
+        num_tokens: i32,
+        positions_ptr: DevicePtr,
+        slot_mapping_ptr: DevicePtr,
+        d_workspace: &DeviceBuffer,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let num_targets = taps.len();
         if num_tokens <= 0 || num_targets == 0 {
             return Ok(());
         }
@@ -86,16 +114,11 @@ impl DFlash2Shared {
             if num_targets == 5 {
                 ops_tensor::concat_5way_fp16(
                     &OnecatConcat5WayDesc {
-                        src0: DevicePtr::from_buf_offset(&scratch.d_aux_taps[0], tap_byte_off)
-                            .as_ptr(),
-                        src1: DevicePtr::from_buf_offset(&scratch.d_aux_taps[1], tap_byte_off)
-                            .as_ptr(),
-                        src2: DevicePtr::from_buf_offset(&scratch.d_aux_taps[2], tap_byte_off)
-                            .as_ptr(),
-                        src3: DevicePtr::from_buf_offset(&scratch.d_aux_taps[3], tap_byte_off)
-                            .as_ptr(),
-                        src4: DevicePtr::from_buf_offset(&scratch.d_aux_taps[4], tap_byte_off)
-                            .as_ptr(),
+                        src0: taps[0].byte_add(tap_byte_off).as_ptr(),
+                        src1: taps[1].byte_add(tap_byte_off).as_ptr(),
+                        src2: taps[2].byte_add(tap_byte_off).as_ptr(),
+                        src3: taps[3].byte_add(tap_byte_off).as_ptr(),
+                        src4: taps[4].byte_add(tap_byte_off).as_ptr(),
                         dst: scratch.d_aux_cat.as_mut_ptr(),
                         num_rows: cur_toks_i32,
                         cols_per_src: h,
@@ -104,10 +127,10 @@ impl DFlash2Shared {
                 )?;
             } else {
                 let dst_stride = (num_targets as i32) * h;
-                for (slot, tap) in scratch.d_aux_taps.iter().enumerate() {
+                for (slot, tap) in taps.iter().enumerate() {
                     ops_tensor::tensor_slice_copy_fp16(
                         &OnecatSliceCopyDesc {
-                            src: DevicePtr::from_buf_offset(tap, tap_byte_off).as_ptr(),
+                            src: tap.byte_add(tap_byte_off).as_ptr(),
                             dst: scratch.d_aux_cat.as_mut_ptr(),
                             num_rows: cur_toks_i32,
                             copy_cols: h,
@@ -394,6 +417,35 @@ impl DFlash2Shared {
 }
 
 impl SharedDFlash2Engine {
+    /// Populates DFlash2's context KV caches across all draft layers from the taps the target holds
+    /// itself (`DFlash2HostConfig::external_aux_taps`): `taps` are their buffers, one per tapped layer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn populate_context_kv_from_external_taps(
+        &self,
+        sess: &Session,
+        taps: &[DevicePtr],
+        num_tokens: i32,
+        positions_ptr: DevicePtr,
+        slot_mapping_ptr: DevicePtr,
+        d_workspace: &DeviceBuffer,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        ensure!(
+            self.shared.host.external_aux_taps,
+            "the engine owns its taps; populate_context_kv reads them"
+        );
+        self.shared.populate_context_kv_from_taps(
+            sess,
+            taps,
+            &self.ctx_scratch_ref(),
+            num_tokens,
+            positions_ptr,
+            slot_mapping_ptr,
+            d_workspace,
+            stream,
+        )
+    }
+
     /// Populates DFlash2's context KV caches across all draft layers from Main Path's `d_aux_taps`.
     #[allow(clippy::too_many_arguments)]
     pub fn populate_context_kv(

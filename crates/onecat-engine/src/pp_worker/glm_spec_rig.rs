@@ -288,6 +288,7 @@ impl Rig {
                 Vec::new()
             },
             lm_head_policy: LmHeadAccelPolicy::Fp8LmHead,
+            drafter_embedding_on_host: false,
             top1_policy: LmHeadTop1Policy::DeviceArgmax,
         };
         let options = LoadOptions {

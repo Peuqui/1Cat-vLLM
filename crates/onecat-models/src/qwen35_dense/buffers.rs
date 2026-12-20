@@ -356,7 +356,8 @@ pub(super) fn budget_kv_blocks_for_dflash2(
     let df_kv_per_block = meta.kv_bytes_per_block(tp_size, block_size, plan.kv_codec);
     let weight_delta = (arena.manifest.arena_bytes as usize)
         .saturating_sub(plan.vram.estimated_weights_bytes as usize);
-    let df_scratch = meta.estimate_scratch_vram_bytes(tp_size, df_max_batch, max_step_tokens);
+    let df_scratch =
+        meta.estimate_scratch_vram_bytes(tp_size, df_max_batch, max_step_tokens, false);
     let budgeted = compute_qwen35_kv_blocks_budget(
         plan.vram.kv_cache_bytes as usize,
         plan.vram.num_kv_blocks,
