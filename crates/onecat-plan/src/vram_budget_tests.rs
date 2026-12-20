@@ -726,3 +726,23 @@ fn compact_lane_preserves_wider_restricted_chunks_and_explicit_small_caps() {
     assert_eq!((small.chunk_full, small.chunk_restricted), (512, 512));
     assert!(!small.prefer_main_when_idle);
 }
+
+/// Chunk and KV blocks the halving settles on, for a stage with the blocks of `ladder` at 4096,
+/// 2048 and 1024 tokens.
+fn halved(ladder: [usize; 3]) -> (usize, usize) {
+    super::halve_prefill_chunk(
+        4096,
+        8,
+        |&(_, blocks): &(usize, usize)| blocks,
+        |chunk| Ok((chunk, ladder[(4096 / chunk).ilog2() as usize])),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_halving_without_gain_ends_the_search_only_once_a_block_fits() {
+    // A model with KV at 4096 keeps the chunk it had before the search learnt to skip a step.
+    assert_eq!(halved([5, 5, 9]), (4096, 5));
+    // Without any block the next halving is still tried.
+    assert_eq!(halved([0, 0, 9]), (1024, 9));
+}

@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use onecat_ops::DeviceInfo;
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +13,8 @@ use crate::capacity::VramBudget;
 use crate::config::EngineConfig;
 use crate::deepseek_layout::{dsv41_default_pp_split, dsv41_stage_comp_cache_ratios};
 use crate::generic_budget::compute_generic_vram_budget;
+use crate::glm_budget::glm_stage_budget;
+use crate::glm_weights::GlmWeightLayout;
 use crate::model_config::{LayerKind, ModelConfig, ModelFamily};
 
 /// The slice of the model one pipeline stage holds.
@@ -257,6 +259,11 @@ impl PpStagePlan {
 /// earlier stages one layer longer, which keeps the compute of the stages as equal as layers allow.
 /// `onecat_weights::resolve_pp_partition(.., None)` computes the same split; the two crates cannot
 /// see each other, so a test in onecat-cli pins them against each other for every stage count.
+///
+/// GLM-5.3 is the exception: its stages differ in cost and its cards in memory, so the plan splits it
+/// by what each card can hold (`optimal_layer_split`). A GLM pack is made with the plan's
+/// `--layer-split` (`PpStagePlan::layer_split`); a pack with another split loads as
+/// [`StageLayers::Differs`].
 pub fn pipeline_layer_split(model_cfg: &ModelConfig, num_stages: usize) -> Result<Vec<usize>> {
     let num_layers = model_cfg.num_hidden_layers;
     if num_stages == 0 || num_layers < num_stages {
@@ -274,11 +281,93 @@ pub fn pipeline_layer_split(model_cfg: &ModelConfig, num_stages: usize) -> Resul
     }))
 }
 
-/// Budget of one stage on its card, with the prefix-state slots the stage can hold next to it.
+/// Splits `num_layers` into `num_stages` contiguous, non-empty groups so that the smallest
+/// per-stage value of `blocks(first_layer, layer_count, stage)` is as large as possible.
+///
+/// Layers differ (KDA vs MLA, dense vs sparse feed-forward) and so do cards, so no greedy rule is
+/// exact: giving a stage more layers can hand the next stage a heavier first layer. Dynamic
+/// programming over (stage, layers placed) is exact for the bottleneck objective: the best value
+/// for the first `i` layers on the first `s` stages is the best over the last stage's start `j` of
+/// `min(best(s - 1, j), blocks(j, i - j, s - 1))`. Among the splits that reach that optimum a second
+/// pass picks the one with the most even layer counts (least sum of squares), because pipeline
+/// throughput wants even stages and blocks beyond the minimum are worth nothing: the pool is the
+/// minimum over the stages.
+pub(crate) fn optimal_layer_split(
+    num_layers: usize,
+    num_stages: usize,
+    blocks: &impl Fn(usize, usize, usize) -> usize,
+) -> Option<Vec<usize>> {
+    if num_stages == 0 || num_layers < num_stages {
+        return None;
+    }
+    // table[stage][first][count - 1]: every candidate is priced once and used by both passes.
+    let table: Vec<Vec<Vec<usize>>> = (0..num_stages)
+        .map(|stage| {
+            (0..num_layers)
+                .map(|first| {
+                    (1..=num_layers - first)
+                        .map(|count| blocks(first, count, stage))
+                        .collect()
+                })
+                .collect()
+        })
+        .collect();
+    let price = |stage: usize, first: usize, end: usize| table[stage][first][end - first - 1];
+    // Layers `[0, end)` must leave a layer for each of the other stages.
+    let ends = |stage: usize| (stage + 1)..=(num_layers - (num_stages - 1 - stage));
+
+    // Pass 1: best bottleneck. `best[stage][end]` is None where no split exists.
+    let mut best: Vec<Vec<Option<usize>>> = vec![vec![None; num_layers + 1]; num_stages];
+    for end in ends(0) {
+        best[0][end] = Some(price(0, 0, end));
+    }
+    for stage in 1..num_stages {
+        for end in ends(stage) {
+            best[stage][end] = (stage..end)
+                .filter_map(|first| best[stage - 1][first].map(|b| b.min(price(stage, first, end))))
+                .max();
+        }
+    }
+    let optimum = best[num_stages - 1][num_layers]?;
+
+    // Pass 2: among stages that all keep `optimum` blocks, the most even layer counts.
+    let mut evenness: Vec<Vec<Option<(usize, usize)>>> =
+        vec![vec![None; num_layers + 1]; num_stages];
+    for end in ends(0) {
+        if price(0, 0, end) >= optimum {
+            evenness[0][end] = Some((end * end, 0));
+        }
+    }
+    for stage in 1..num_stages {
+        for end in ends(stage) {
+            evenness[stage][end] = (stage..end)
+                .filter(|&first| price(stage, first, end) >= optimum)
+                .filter_map(|first| {
+                    evenness[stage - 1][first].map(|(cost, _)| {
+                        let count = end - first;
+                        (cost + count * count, first)
+                    })
+                })
+                .min();
+        }
+    }
+    let mut counts = vec![0; num_stages];
+    let mut end = num_layers;
+    for stage in (0..num_stages).rev() {
+        let (_, first) = evenness[stage][end]?;
+        counts[stage] = end - first;
+        end = first;
+    }
+    Some(counts)
+}
+
+/// Budget of one stage on its card, with the estimator of the model family, and the prefix-state
+/// slots the stage can hold next to it.
 #[allow(clippy::too_many_arguments)]
 fn stage_budget(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
+    glm_weights: Option<&GlmWeightLayout>,
     spec_budget: (SpecAccelPolicy, usize),
     dcp_size: usize,
     prefill_chunk: usize,
@@ -286,18 +375,34 @@ fn stage_budget(
     share: StageShare,
     card: &StageCard,
 ) -> (VramBudget, usize) {
-    compute_generic_vram_budget(
-        config,
-        model_cfg,
-        spec_budget,
-        dcp_size,
-        prefill_chunk,
-        share,
-        card.total_vram_bytes,
-        card.total_vram_bytes,
-        None,
-        prefix_ratio,
-    )
+    if let Some(glm_weights) = glm_weights {
+        // The GLM-5.3 estimator carves no prefix-state slots out of the KV pool.
+        let budget = glm_stage_budget(
+            config,
+            model_cfg,
+            glm_weights,
+            spec_budget,
+            dcp_size,
+            prefill_chunk,
+            share,
+            card.total_vram_bytes,
+            card.total_vram_bytes,
+        );
+        (budget, 0)
+    } else {
+        compute_generic_vram_budget(
+            config,
+            model_cfg,
+            spec_budget,
+            dcp_size,
+            prefill_chunk,
+            share,
+            card.total_vram_bytes,
+            card.total_vram_bytes,
+            None,
+            prefix_ratio,
+        )
+    }
 }
 
 /// Plans the stages of a pipeline-parallel run on `cards` (one per stage, in stage order) and
@@ -314,6 +419,9 @@ pub(crate) fn plan_pp_stages(
     cards: &[StageCard],
 ) -> Result<(PpStagePlan, VramBudget, usize)> {
     let num_stages = cards.len();
+    let glm_weights = (model_cfg.family == ModelFamily::Glm5Next)
+        .then(|| GlmWeightLayout::new(model_cfg))
+        .transpose()?;
     let share_of = |first_layer: usize, num_layers: usize, stage: usize| StageShare {
         first_layer,
         num_layers,
@@ -324,6 +432,7 @@ pub(crate) fn plan_pp_stages(
         stage_budget(
             config,
             model_cfg,
+            glm_weights.as_ref(),
             spec_budget,
             dcp_size,
             prefill_chunk,
@@ -332,7 +441,25 @@ pub(crate) fn plan_pp_stages(
             &cards[stage],
         )
     };
-    let counts = pipeline_layer_split(model_cfg, num_stages)?;
+    let counts = if glm_weights.is_some() {
+        // GLM's layers differ (KDA or sparse MLA, dense or routed feed-forward, the embedding and
+        // the head on the end stages) and so do the cards of a mixed host, so the even split would
+        // leave the smallest card without KV. `PpStagePlan::layer_split` is what `onecat pack`
+        // takes as `--layer-split`.
+        optimal_layer_split(
+            model_cfg.num_hidden_layers,
+            num_stages,
+            &|first, n, stage| budget_of(first, n, stage).0.num_kv_blocks,
+        )
+        .with_context(|| {
+            format!(
+                "cannot split {} layers over {num_stages} pipeline stages",
+                model_cfg.num_hidden_layers
+            )
+        })?
+    } else {
+        pipeline_layer_split(model_cfg, num_stages)?
+    };
 
     let mut first_layer = 0;
     let mut stages = Vec::with_capacity(num_stages);
@@ -369,6 +496,12 @@ pub(crate) fn plan_pp_stages(
     ))
 }
 
+#[cfg(test)]
+#[path = "pp_stages_glm_tests.rs"]
+mod glm_tests;
+#[cfg(test)]
+#[path = "pp_stages_split_tests.rs"]
+mod split_tests;
 #[cfg(test)]
 #[path = "pp_stages_tests.rs"]
 mod tests;

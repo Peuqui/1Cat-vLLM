@@ -14,11 +14,16 @@ mod device_probe;
 pub mod fixtures;
 mod generic_budget;
 mod glimmer_budget;
+mod glm_budget;
+#[cfg(test)]
+mod glm_int8_budget_tests;
 mod glm_scratch;
 mod glm_scratch_layout;
 mod glm_scratch_steps;
 #[cfg(test)]
 mod glm_scratch_steps_tests;
+#[cfg(test)]
+mod glm_step_budget_tests;
 mod glm_weights;
 pub mod host_kv_budget;
 mod host_resident;
@@ -62,6 +67,12 @@ pub use deepseek_layout::{
     dsv41_stage_comp_cache_ratios,
 };
 pub use generic_budget::verify_step_tokens;
+pub use glm_budget::{
+    GLM_KV_SCALE_GROUP, INDEXER_SCORES_BUDGET_BYTES, check_kv_scale_width, glm_indexer_owned,
+    glm_kv_scale_bytes, glm_kv_value_bytes, glm_max_batch, glm_state_slots, glm_step_tokens,
+    indexer_ring_tokens, indexer_score_rows, kda_slot_bytes, mla_kv_bytes_per_block,
+    mla_slot_bytes,
+};
 pub use glm_scratch::{
     GLM_ATTN_WORKSPACE_BYTES, GLM_HC_MIX_COLS, GLM_HC_SCALES, GLM_HC_STREAMS,
     GLM_INDEXER_SCORE_BYTES, GLM_KDA_GATE_RANK, GLM_PHASE_DENSE, GLM_PHASE_EMBED, GLM_PHASE_HEAD,

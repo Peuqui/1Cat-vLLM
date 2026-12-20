@@ -23,6 +23,7 @@ use crate::glm_scratch::{GLM_HC_MIX_COLS, GLM_HC_SCALES, GLM_HC_STREAMS, GLM_KDA
 use crate::model_config::{LayerKind, ModelConfig};
 use crate::nvfp4_scales::GLM_EXPERT_SCALES;
 use crate::plan::EMBED_TOKENS_TENSOR;
+use crate::pp_stages::StageShare;
 use crate::quantized_layers::{
     FP8_BLOCK, LM_HEAD_MODULE, LinearFormat, MXFP8_BLOCK_K, TEXT_MODEL_PREFIX,
 };
@@ -377,6 +378,54 @@ pub fn glm_head_tensors(cfg: &ModelConfig) -> Result<Vec<GlmPackedTensor>> {
         cfg.hidden_size,
     )?;
     Ok(t.out)
+}
+
+/// Arena bytes of every layer, the embedding and the head of a GLM-5.3 model, sized once so the
+/// stage planner can price thousands of candidate splits without re-listing tensors.
+#[derive(Debug, Clone)]
+pub(crate) struct GlmWeightLayout {
+    layers: Vec<u64>,
+    /// Per layer what `ModelConfig::glm_dense_mlp` says, read once here where it can fail.
+    dense_mlp: Vec<bool>,
+    embedding: u64,
+    head: u64,
+}
+
+impl GlmWeightLayout {
+    pub(crate) fn new(cfg: &ModelConfig) -> Result<Self> {
+        let layers = (0..cfg.num_hidden_layers)
+            .map(|layer| Ok(glm_arena_bytes(&glm_layer_tensors(cfg, layer)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let dense_mlp = (0..cfg.num_hidden_layers)
+            .map(|layer| cfg.glm_dense_mlp(layer))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            layers,
+            dense_mlp,
+            embedding: glm_arena_bytes(&[glm_embedding_tensor(cfg)]),
+            head: glm_arena_bytes(&glm_head_tensors(cfg)?),
+        })
+    }
+
+    /// Which layers of the stage have a dense feed-forward block (one flag per layer).
+    pub(crate) fn stage_dense_mlp(&self, share: StageShare) -> &[bool] {
+        &self.dense_mlp[share.first_layer..share.first_layer + share.num_layers]
+    }
+
+    /// Bytes of the stage's weights on its card. The embedding of the first stage is not counted
+    /// with `embed_on_host`: it stays in host memory.
+    pub(crate) fn stage_vram_bytes(&self, share: StageShare, embed_on_host: bool) -> u64 {
+        let layers: u64 = self.layers[share.first_layer..share.first_layer + share.num_layers]
+            .iter()
+            .sum();
+        let embedding = if share.is_first && !embed_on_host {
+            self.embedding
+        } else {
+            0
+        };
+        let head = if share.is_last { self.head } else { 0 };
+        layers + embedding + head
+    }
 }
 
 #[cfg(test)]

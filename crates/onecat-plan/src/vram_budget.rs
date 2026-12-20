@@ -12,6 +12,7 @@ use crate::accel::{OnecwPackProbe, SpecAccelPolicy, probe_onecw_pack};
 use crate::capacity::{VramBudget, blocks_for_context, requested_or_native_context};
 use crate::config::{EngineConfig, KvCodecKind};
 use crate::generic_budget::compute_generic_vram_budget;
+use crate::glm_budget::validate_glm_geometry;
 use crate::lane::PrefillLanePlan;
 use crate::lane_policy::LanePolicy;
 use crate::mistral5_config::evaluate_mistral5_single;
@@ -232,41 +233,45 @@ fn evaluate_for_concurrency(
     } else {
         512
     };
-    let mut resolved_chunk = cfg.prefill_chunk.max(1);
-    let mut cur = evaluate_single(
-        &cfg,
-        model_cfg,
-        first_gpu,
-        lane_policy,
-        spec_budget,
-        prefix_ratio,
-        dcp_size,
-        resolved_chunk,
-        total_vram_bytes,
-        free_vram_bytes,
-        pack_probe,
-        stage_cards,
-    )?;
-    while cur.vram.num_kv_blocks < min_kv_blocks && resolved_chunk > 512 {
-        let next_chunk = (resolved_chunk / 2).max(512);
-        let cand = evaluate_single(
-            &cfg,
-            model_cfg,
-            first_gpu,
-            lane_policy,
-            spec_budget,
-            prefix_ratio,
-            dcp_size,
-            next_chunk,
-            total_vram_bytes,
-            free_vram_bytes,
-            pack_probe,
-            stage_cards,
-        )?;
-        if cand.vram.num_kv_blocks > cur.vram.num_kv_blocks {
-            resolved_chunk = next_chunk;
+    halve_prefill_chunk(
+        cfg.prefill_chunk.max(1),
+        min_kv_blocks,
+        |eval: &CandidateEval| eval.vram.num_kv_blocks,
+        |chunk| {
+            evaluate_single(
+                &cfg,
+                model_cfg,
+                first_gpu,
+                lane_policy,
+                spec_budget,
+                prefix_ratio,
+                dcp_size,
+                chunk,
+                total_vram_bytes,
+                free_vram_bytes,
+                pack_probe,
+                stage_cards,
+            )
+        },
+    )
+}
+
+/// Halves the prefill chunk down to 512 until `min_kv_blocks` fit; of equal block counts the
+/// larger chunk is kept. A halving that gains nothing ends the search, unless no block fits yet:
+/// then the next one may still make room (GLM PP5 has 0 blocks at 4096 and 2048 and fits at 1024).
+fn halve_prefill_chunk<T>(
+    mut chunk: usize,
+    min_kv_blocks: usize,
+    kv_blocks: impl Fn(&T) -> usize,
+    mut evaluate: impl FnMut(usize) -> Result<T>,
+) -> Result<T> {
+    let mut cur = evaluate(chunk)?;
+    while kv_blocks(&cur) < min_kv_blocks && chunk > 512 {
+        chunk = (chunk / 2).max(512);
+        let cand = evaluate(chunk)?;
+        if kv_blocks(&cand) > kv_blocks(&cur) {
             cur = cand;
-        } else {
+        } else if kv_blocks(&cur) > 0 {
             break;
         }
     }
@@ -314,6 +319,14 @@ fn evaluate_single(
             pack_probe,
             prefix_ratio,
         ));
+    }
+    // GLM-5.3 has one budget, the one of its pipeline stages; the generic estimate below knows
+    // none of its layers and would answer with numbers that mean nothing.
+    if model_cfg.family == ModelFamily::Glm5Next && config.pp_size <= 1 {
+        bail!(
+            "GLM-5.3 is planned as pipeline stages with one card each (--pp N and N devices); \
+             a plan without stages has no GLM budget"
+        );
     }
     let (vram, non_gdn_prefix_slots, pp_stages) = if config.pp_size > 1 {
         let (plan, bottleneck, prefix_slots) = plan_pp_stages(
@@ -415,6 +428,15 @@ fn validate_pp_inputs(
             model_cfg.num_hidden_layers,
             config.pp_size
         );
+    }
+    if model_cfg.family == ModelFamily::Glm5Next {
+        validate_glm_geometry(model_cfg, config.block_size)?;
+        if config.tp_size != 1 {
+            bail!(
+                "GLM-5.3 packs one card per pipeline stage (TP1), got --tp {}",
+                config.tp_size
+            );
+        }
     }
     Ok(())
 }
