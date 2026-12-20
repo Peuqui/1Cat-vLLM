@@ -60,7 +60,7 @@ pub use backend::{
     resolve_backend_library, resolve_backend_library_with_env,
 };
 pub use capabilities::ModelCapabilities;
-pub use capacity::{blocks_for_context, native_context_tokens};
+pub use capacity::{MIN_KV_BLOCKS, blocks_for_context, native_context_tokens};
 pub use config::{EngineConfig, HostMemory, KvCodecKind};
 pub use deepseek_layout::{
     dsv41_compress_ratio, dsv41_default_pp_split, dsv41_is_kv_source, dsv41_kv_source_of,
