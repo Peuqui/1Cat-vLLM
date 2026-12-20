@@ -256,6 +256,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_mla_latent_tc.cu")
     CUDA_ARCHITECTURES "${ONECAT_SM_ARCH}" BUILD_RPATH "\$ORIGIN")
   target_link_libraries(bench_mla_latent_tc PRIVATE ${ONECAT_LIB} CUDA::cudart pthread)
 endif()
+onecat_add_test_if_exists(test_moe_nvfp4_group_split "tests/test_moe_nvfp4_group_split")
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_local_topk.cu")
   add_executable(bench_local_topk tests/bench_local_topk.cu)

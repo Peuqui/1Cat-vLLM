@@ -12,6 +12,7 @@
 
 #include "../common/sm70_weight_loaders.cuh"
 #include "../common/target_arch.hpp"
+#include "skinny_moe_nvfp4_split.cuh"
 #include "skinny_moe_w2_ws.cuh"
 
 namespace onecat {
