@@ -588,6 +588,19 @@ fn resolve_lm_head(
                 AccelDecision::fallback(LmHeadAccelPolicy::Fp16Sharded, "replicated FP16 LM head")
             }
         }
+        // The GLM-5.3 pack stores the head as MXFP8 (FP8 with block-32 E8M0 scales).
+        ModelFamily::Glm5Next => AccelDecision::active(
+            LmHeadAccelPolicy::Fp8LmHead,
+            if ctx.vocab_sharded {
+                format!(
+                    "Stage-{} vocab-sharded MXFP8 LM head across TP{}",
+                    config.pp_size.saturating_sub(1),
+                    config.tp_size
+                )
+            } else {
+                "MXFP8 LM head on final stage".to_string()
+            },
+        ),
         ModelFamily::DeepseekV41 => {
             if ctx.vocab_sharded {
                 AccelDecision::active(
