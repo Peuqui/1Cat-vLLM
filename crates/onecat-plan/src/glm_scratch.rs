@@ -567,10 +567,10 @@ pub struct GlmStageScratchBytes {
 
 /// Phases of a stage's scratch: the groups of buffers that are alive one at a time. The layers
 /// of a stage run one after another on ONE stream (the GLM-5.3 blocks use no second stream and no
-/// event), so the KDA attention of a layer is over before the next MLA attention starts and vice
-/// versa, and a layer has a dense MLP or a MoE, never both, and its FFN is over before the next
-/// layer's attention starts. What crosses a phase (`block_in`, `block_out`, the mHC mixes, the
-/// streams) is persistent.
+/// event; a test of the model crate keeps it that way), so the KDA attention of a layer is over
+/// before the next MLA attention starts and vice versa, and a layer has a dense MLP or a MoE,
+/// never both, and its FFN is over before the next layer's attention starts. What crosses a
+/// phase (`block_in`, `block_out`, the mHC mixes, the streams) is persistent.
 pub const GLM_PHASE_KDA: ScratchPhase = ScratchPhase(0);
 pub const GLM_PHASE_MLA: ScratchPhase = ScratchPhase(1);
 pub const GLM_PHASE_DENSE: ScratchPhase = ScratchPhase(2);

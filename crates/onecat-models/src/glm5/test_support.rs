@@ -10,13 +10,15 @@ use onecat_ops::DeviceView;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatStream, Session};
 use onecat_plan::{
-    ModelConfig, PersistentScratch, PlaceFn, kda_scratch_bytes, moe_scratch_bytes, test_env,
+    GlmStageLayers, IndexerOwned, ModelConfig, PersistentScratch, PlaceFn, glm_stage_scratch_bytes,
+    hc_scratch_bytes, kda_scratch_bytes, moe_scratch_bytes, test_env,
 };
-use onecat_weights::{Glm5PackOptions, WeightArena, pack_glm5_stage};
+use onecat_weights::{Glm5PackOptions, WeightArena, f32_to_f16, pack_glm5_stage};
 use rayon::prelude::*;
 
 use super::{
-    Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState, Glm5MoeScratch, Glm5MoeSpec, Glm5Workspace,
+    Glm5HcScratch, Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState, Glm5LayerScratch, Glm5LayerSpec,
+    Glm5MoeScratch, Glm5MoeSpec, Glm5Workspace,
 };
 use crate::blocks::scratch_arena::ScratchArena;
 use crate::blocks::{HybridGdnPool, Nvfp4ExpertsPrepack};
@@ -259,6 +261,14 @@ impl Glm5Workspace {
     }
 }
 
+impl Glm5HcScratch {
+    pub(crate) fn new(sess: &Session, max_tokens: i32) -> Result<Self> {
+        let bytes = hc_scratch_bytes(max_tokens as usize);
+        let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
+        Self::from_slots(&arena, max_tokens, &slots)
+    }
+}
+
 impl Glm5MoeScratch {
     pub(crate) fn new(sess: &Session, spec: &Glm5MoeSpec, max_tokens: i32) -> Result<Self> {
         let bytes = moe_scratch_bytes(
@@ -283,6 +293,28 @@ impl Glm5KdaScratch {
         );
         let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
         Self::from_slots(&arena, max_tokens, &slots)
+    }
+}
+
+impl Glm5LayerScratch {
+    /// Without the stage's streams and embedded rows.
+    pub(crate) fn new(
+        sess: &Session,
+        spec: &Glm5LayerSpec,
+        max_tokens: i32,
+        layers: &GlmStageLayers,
+    ) -> Result<Self> {
+        let owned = IndexerOwned {
+            seqs: 0,
+            blocks_per_seq: 0,
+        };
+        let mut bytes =
+            glm_stage_scratch_bytes(&spec.scratch_dims(), layers, max_tokens as usize, 0, owned);
+        bytes.streams = 0;
+        bytes.embedded = 0;
+        let layout = bytes.layout();
+        let arena = ScratchArena::alloc(sess, &layout.layout)?;
+        Self::from_slots(&arena, max_tokens, &layout.slots)
     }
 }
 
@@ -327,6 +359,17 @@ fn e8m0_scales_match_the_kernel_at_the_edges() {
     assert!(v[4].is_nan());
 }
 
+/// A value as the device holds it after the FP16 rounding of a block boundary.
+pub(crate) fn f16_round(x: f32) -> f32 {
+    f16_to_f32(f32_to_f16(x))
+}
+
 pub(crate) fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
+}
+
+/// `x * rsqrt(mean(x^2) + eps) * weight` in f32.
+pub(crate) fn rms_norm(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
+    let rstd = 1.0 / (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32 + eps).sqrt();
+    x.iter().zip(weight).map(|(v, w)| v * rstd * w).collect()
 }
