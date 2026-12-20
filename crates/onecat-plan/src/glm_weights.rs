@@ -348,6 +348,10 @@ pub fn glm_layer_tensors(cfg: &ModelConfig, layer: usize) -> Result<Vec<GlmPacke
     Ok(t.out)
 }
 
+/// Name of the target's embedding table inside the drafter pack (`pack_glm5_drafter`): the
+/// checkpoint's own `embed_tokens`, in FP16, for the drafter's anchor and mask rows.
+pub const GLM5_DRAFTER_EMBEDDING: &str = "dflash2.target_embed_tokens.weight";
+
 /// Directory name of the GLM drafter pack, inside the last stage's pack or beside the stage packs
 /// (`locate_draft_dir` finds it there; `onecat pack` and the auto-pack write it there).
 pub const GLM5_DRAFTER_SIDECAR: &str = "dflash2";

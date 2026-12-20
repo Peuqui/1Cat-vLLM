@@ -34,6 +34,7 @@ mod pack_dsv41_layers;
 pub mod pack_engram;
 pub mod pack_gemma4;
 pub mod pack_glm5;
+mod pack_glm5_drafter;
 mod pack_glm5_layers;
 pub mod pack_inkling2;
 pub mod pack_mistral5;
@@ -58,6 +59,8 @@ mod slice_io;
 pub mod source;
 mod st_reader;
 mod stream_writer;
+#[cfg(test)]
+mod tiny_glm_checkpoint_tests;
 
 pub use auto_pack::{
     HfPackOptions, PackSummary, pack_hf_safetensors_to_onecw, pack_hf_safetensors_with_options,
@@ -106,6 +109,7 @@ pub use pack_engram::{
 };
 pub use pack_gemma4::{Gemma4PackMeta, Gemma4PackOptions, pack_gemma4_to_onecw};
 pub use pack_glm5::{Glm5PackOptions, pack_glm5_stage};
+pub use pack_glm5_drafter::pack_glm5_drafter;
 pub use pack_inkling2::{Inkling2PackOptions, pack_inkling2_to_onecw};
 pub use pack_mistral5::{Mistral5PackOptions, pack_mistral5_to_onecw, shard_gdp_householder_rows};
 pub use pack_muse_glimmer::{

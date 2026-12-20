@@ -86,8 +86,9 @@ pub use glm_scratch::{
     kda_bfg_width, kda_scratch_bytes, mla_scratch_bytes, mlp_scratch_bytes, moe_scratch_bytes,
 };
 pub use glm_weights::{
-    GLM5_DRAFTER_SIDECAR, GlmPackedTensor, ONECW_TENSOR_ALIGN, glm_arena_bytes,
-    glm_embedding_tensor, glm_expert_scale_shape, glm_head_tensors, glm_layer_tensors,
+    GLM5_DRAFTER_EMBEDDING, GLM5_DRAFTER_SIDECAR, GlmPackedTensor, ONECW_TENSOR_ALIGN,
+    glm_arena_bytes, glm_embedding_tensor, glm_expert_scale_shape, glm_head_tensors,
+    glm_layer_tensors,
 };
 pub use host_kv_budget::{
     HostKvPlan, HostKvTierMode, compact_kv_page_bytes, kv_replica_group_size,
