@@ -1,12 +1,49 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — Model configs shared by the planner tests here and by the tests of crates that
-// resolve real plans (feature `test-support`).
+// 1Cat-vLLM 2.0.0 — Cards, engine configs and model configs shared by the planner tests here and
+// by the tests of crates that resolve real plans (feature `test-support`).
 
 use anyhow::Result;
+use onecat_ops::DeviceInfo;
 use serde_json::json;
 
+use crate::config::EngineConfig;
 use crate::model_config::ModelConfig;
+
+const MIB: u64 = 1024 * 1024;
+
+pub fn device(id: i32, sm_minor: i32, total_mib: u64, free_mib: u64, name: &str) -> DeviceInfo {
+    DeviceInfo {
+        device_id: id,
+        sm_major: 7,
+        sm_minor,
+        sm_count: if sm_minor == 0 { 80 } else { 72 },
+        sm_clock_mhz: 1530,
+        mem_clock_mhz: 877,
+        total_vram_bytes: total_mib * MIB,
+        free_vram_bytes: Some(free_mib * MIB),
+        nvlink_peers_mask: 0,
+        ecc_uncorrected: 0,
+        name: name.to_string(),
+    }
+}
+
+pub fn v100(id: i32) -> DeviceInfo {
+    device(id, 0, 32495, 32495, "Tesla V100-PCIE-32GB")
+}
+
+pub fn rtx8000(id: i32) -> DeviceInfo {
+    device(id, 5, 48404, 48404, "Quadro RTX 8000")
+}
+
+pub fn pp_config(devices: &[DeviceInfo]) -> EngineConfig {
+    EngineConfig {
+        tp_size: 1,
+        pp_size: devices.len(),
+        devices: devices.iter().map(|d| d.device_id).collect(),
+        ..EngineConfig::default()
+    }
+}
 
 pub fn deepseek_config() -> Result<ModelConfig> {
     ModelConfig::from_json_value(&json!({
