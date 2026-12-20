@@ -123,6 +123,26 @@ impl ModelFamily {
                 // The first stage only gathers rows (`embedding_lookup_fp16`); no GEMM, copy or head reads it.
                 supports_host_embedding: true,
             },
+            Self::Glm5Next => ModelCapabilities {
+                supports_dynamic_k: true,
+                supports_decode_lookahead: false,
+                uses_physical_kv_positions: false,
+                // NoPE MLA and KDA: positions never enter the attention, no rope deltas exist.
+                supports_decode_graph_with_rope_deltas: false,
+                supports_pipeline_parallel: true,
+                // KDA recurrent state and the indexer's pooled keys are not GDN snapshots.
+                has_non_gdn_recurrent_prefix_state: true,
+                extra_eos_token_ids: &[],
+                uses_deepseek_prompt_format: false,
+                bos_prefix: None,
+                // The latent rows and the indexer's pooled keys are stored INT8, one FP32 scale per
+                // 64 values (`attn_mla_latent_int8`, the INT8 indexer scorer).
+                fixed_kv_codec: Some(KvCodecKind::Int8PerTokenHead),
+                supports_l2_hicache: false,
+                supports_l2_state_offload: false,
+                // The first stage only gathers rows (`embedding_lookup_fp16`); no GEMM or head reads it.
+                supports_host_embedding: true,
+            },
             Self::Inkling2 => ModelCapabilities {
                 supports_dynamic_k: true,
                 supports_decode_lookahead: true,
@@ -315,7 +335,8 @@ impl ModelConfig {
                     PrefixStateKind::None
                 }
             }
-            ModelFamily::DeepseekV41 => PrefixStateKind::Recurrent,
+            // GLM-5.3: the state of the KDA layers.
+            ModelFamily::DeepseekV41 | ModelFamily::Glm5Next => PrefixStateKind::Recurrent,
             ModelFamily::MuseGlimmer => PrefixStateKind::SlidingWindow,
             ModelFamily::Inkling2 => PrefixStateKind::HybridRecurrentAndSwa,
         }

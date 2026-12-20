@@ -53,6 +53,7 @@ fn resolve_hybrid_pattern(model_cfg: &ModelConfig) -> Result<String> {
             LayerKind::FullAttention | LayerKind::QsaAttention | LayerKind::MlaAttention => '*',
             LayerKind::MoeFfn => 'E',
             LayerKind::DenseFfn => '-',
+            LayerKind::KdaAttention => bail!("Mistral5 has no Kimi Delta Attention layers"),
         };
         pat.push(ch);
     }
