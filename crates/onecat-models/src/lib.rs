@@ -7,6 +7,8 @@ pub mod deepseek_v41;
 pub mod gemma4;
 pub mod inkling2;
 mod linear_weight;
+#[cfg(test)]
+mod linear_weight_tests;
 pub mod llama_qwen;
 pub mod mistral5;
 pub mod muse_glimmer;

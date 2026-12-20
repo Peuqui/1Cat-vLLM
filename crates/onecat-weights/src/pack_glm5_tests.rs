@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
-// Real-data tests of the GLM-5.3-Flash packer: set `GLM_CHECKPOINT_DIR` (skipped otherwise).
+// Real-data tests of the GLM-5.3-Flash packer. They are `#[ignore]`d; run them with
+// `GLM_CHECKPOINT_DIR` (and `GLM_PACKS_DIR` for the finished packs) set and `--include-ignored`.
 
 use std::path::{Path, PathBuf};
+
+use onecat_plan::test_env;
 
 use super::*;
 use crate::onecw_writer::OnecwFile;
 use crate::safetensors::bf16_to_fp16_vec;
-use crate::stream_writer::e8m0_to_fp32_bytes;
 
-fn checkpoint() -> Option<PathBuf> {
-    std::env::var_os("GLM_CHECKPOINT_DIR").map(PathBuf::from)
+fn checkpoint() -> PathBuf {
+    test_env::require_path("GLM_CHECKPOINT_DIR").unwrap()
 }
 
 /// Removes the pack directory when the test ends.
@@ -42,8 +44,9 @@ fn shape_of(file: &OnecwFile, name: &str) -> Vec<i64> {
 }
 
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR: the GLM-5.3-Flash NVFP4 checkpoint"]
 fn spec_matches_the_real_config() {
-    let Some(model) = checkpoint() else { return };
+    let model = checkpoint();
     let spec = parse_glm5_spec(&model).unwrap();
     assert_eq!(spec.num_layers, 45);
     let kda = spec
@@ -63,43 +66,92 @@ fn spec_matches_the_real_config() {
         (spec.num_experts, spec.moe_inter, spec.hidden_size),
         (288, 2048, 4096)
     );
+    assert_eq!(
+        (spec.num_heads, spec.qk_nope_head_dim, spec.v_head_dim),
+        (64, 256, 256)
+    );
 }
 
 /// Stage 0 of `1,1,43`: embedding + layer 0 (KDA + dense MLP, MXFP8 linears).
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR: the GLM-5.3-Flash NVFP4 checkpoint"]
 fn first_stage_packs_embedding_and_a_kda_dense_layer() {
-    let Some(model) = checkpoint() else { return };
+    let model = checkpoint();
     let (file, _dir) = pack(&model, "1,1,43", 0, "kda");
-    // 1 embedding + 27 attention/norm/mHC tensors + 6 dense MLP tensors.
-    assert_eq!(file.tensor_names().len(), 34);
+    // 1 embedding + 19 attention/norm/mHC tensors + 4 dense MLP tensors (gate_up, down).
+    assert_eq!(file.tensor_names().len(), 24);
     assert_eq!(shape_of(&file, "embed_tokens.weight"), [154880, 4096]);
     assert_eq!(shape_of(&file, "layers.0.hc_attn_fn"), [24, 16384]);
     assert_eq!(
-        shape_of(&file, "layers.0.self_attn.q_proj.weight_scale_inv"),
-        [8192, 128]
+        shape_of(&file, "layers.0.self_attn.in_proj_qkv.weight_scale_inv"),
+        [3 * 8192, 128]
+    );
+    assert_eq!(
+        shape_of(&file, "layers.0.self_attn.in_proj_qkv.weight"),
+        [3 * 8192, 4096]
+    );
+    assert_eq!(
+        shape_of(&file, "layers.0.self_attn.in_proj_bfg_a.weight"),
+        [64 + 128 + 128, 4096]
     );
     assert_eq!(
         shape_of(&file, "layers.0.mlp.down_proj.weight_scale_inv"),
         [4096, 384]
     );
     assert_eq!(
-        shape_of(&file, "layers.0.self_attn.q_conv1d.weight"),
-        [8192, 1, 4]
+        shape_of(&file, "layers.0.self_attn.qkv_conv1d.weight"),
+        [3 * 8192, 4]
     );
 
     let store = RawSafetensorsStore::open(&model).unwrap();
-    let src = "model.language_model.layers.0.self_attn.q_proj";
+    // q, k and v are stacked row-wise into in_proj_qkv, weights and E8M0 scale bytes verbatim.
+    let attn = "model.language_model.layers.0.self_attn";
+    let (mut expected_weight, mut expected_scale) = (Vec::new(), Vec::new());
+    for proj in ["q_proj", "k_proj", "v_proj"] {
+        expected_weight.extend(store.read_tensor(&format!("{attn}.{proj}.weight")).unwrap());
+        expected_scale.extend(
+            store
+                .read_tensor(&format!("{attn}.{proj}.weight_scale"))
+                .unwrap(),
+        );
+    }
     let weight = file
-        .read_tensor_bytes("layers.0.self_attn.q_proj.weight")
+        .read_tensor_bytes("layers.0.self_attn.in_proj_qkv.weight")
         .unwrap()
         .unwrap();
-    assert_eq!(weight, store.read_tensor(&format!("{src}.weight")).unwrap());
+    assert_eq!(weight, expected_weight);
     let scale = file
-        .read_tensor_bytes("layers.0.self_attn.q_proj.weight_scale_inv")
+        .read_tensor_bytes("layers.0.self_attn.in_proj_qkv.weight_scale_inv")
         .unwrap()
         .unwrap();
-    let source_scale = store.read_tensor(&format!("{src}.weight_scale")).unwrap();
-    assert_eq!(scale, e8m0_to_fp32_bytes(&source_scale));
+    assert_eq!(scale, expected_scale);
+    let meta = file
+        .tensor("layers.0.self_attn.in_proj_qkv.weight_scale_inv")
+        .unwrap();
+    assert_eq!(
+        (meta.dtype.as_str(), meta.layout.as_str()),
+        ("uint8", "fp8_mx32")
+    );
+    let meta = file
+        .tensor("layers.0.self_attn.in_proj_qkv.weight")
+        .unwrap();
+    assert_eq!(meta.layout, "fp8_mx32");
+
+    // gate_proj and up_proj are stacked row-wise into gate_up_proj.
+    assert_eq!(
+        shape_of(&file, "layers.0.mlp.gate_up_proj.weight"),
+        [24576, 4096]
+    );
+    let gate_up = file
+        .read_tensor_bytes("layers.0.mlp.gate_up_proj.weight")
+        .unwrap()
+        .unwrap();
+    let mlp = "model.language_model.layers.0.mlp";
+    let mut expected = store
+        .read_tensor(&format!("{mlp}.gate_proj.weight"))
+        .unwrap();
+    expected.extend(store.read_tensor(&format!("{mlp}.up_proj.weight")).unwrap());
+    assert_eq!(gate_up, expected);
 
     let embedding = file
         .read_tensor_bytes("embed_tokens.weight")
@@ -120,17 +172,30 @@ fn first_stage_packs_embedding_and_a_kda_dense_layer() {
 
 /// Stage 1 of `3,1,41`: layer 3 (sparse MLA + indexer + MoE with shared expert).
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR: the GLM-5.3-Flash NVFP4 checkpoint"]
 fn middle_stage_packs_a_sparse_mla_moe_layer() {
-    let Some(model) = checkpoint() else { return };
+    let model = checkpoint();
     let (file, _dir) = pack(&model, "3,1,41", 1, "mla");
     assert_eq!(
         shape_of(&file, "layers.3.self_attn.o_proj.weight_scale_inv"),
         [32, 128]
     );
+    let meta = file
+        .tensor("layers.3.self_attn.o_proj.weight_scale_inv")
+        .unwrap();
     assert_eq!(
-        shape_of(&file, "layers.3.self_attn.kv_b_proj.weight"),
-        [32768, 512]
+        (meta.dtype.as_str(), meta.layout.as_str()),
+        ("fp32", "fp8_block32")
     );
+    assert_eq!(
+        shape_of(&file, "layers.3.self_attn.kv_b_proj_uk.weight"),
+        [64, 256, 512]
+    );
+    assert_eq!(
+        shape_of(&file, "layers.3.self_attn.kv_b_proj_uv.weight"),
+        [64, 512, 256]
+    );
+    assert!(!file.has_tensor("layers.3.self_attn.kv_b_proj.weight"));
     assert_eq!(
         shape_of(&file, "layers.3.self_attn.indexer.wq_b.weight"),
         [4096, 1536]
@@ -143,6 +208,13 @@ fn middle_stage_packs_a_sparse_mla_moe_layer() {
         ),
         [32, 16]
     );
+    assert_eq!(
+        shape_of(
+            &file,
+            "layers.3.mlp.shared_experts.gate_up_proj.weight_scale_inv"
+        ),
+        [32, 32]
+    );
     let experts = file
         .tensor_names()
         .into_iter()
@@ -154,12 +226,241 @@ fn middle_stage_packs_a_sparse_mla_moe_layer() {
 
 /// Last stage of `44,1`: layer 44, final norm and the MXFP8 LM head.
 #[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR: the GLM-5.3-Flash NVFP4 checkpoint"]
 fn last_stage_packs_norm_and_lm_head() {
-    let Some(model) = checkpoint() else { return };
+    let model = checkpoint();
     let (file, _dir) = pack(&model, "44,1", 1, "last");
     assert_eq!(shape_of(&file, "norm.weight"), [4096]);
     assert_eq!(shape_of(&file, "lm_head.weight"), [154880, 4096]);
     assert_eq!(shape_of(&file, "lm_head.weight_scale_inv"), [154880, 128]);
+    let meta = file.tensor("lm_head.weight_scale_inv").unwrap();
+    assert_eq!(
+        (meta.dtype.as_str(), meta.layout.as_str()),
+        ("uint8", "fp8_mx32")
+    );
+}
+
+/// The `pack` entry point (CLI and auto-pack) reaches the GLM packer and hands it the split.
+#[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR: the GLM-5.3-Flash NVFP4 checkpoint"]
+fn the_pack_entry_point_routes_glm_with_the_given_split() {
+    let model = checkpoint();
+    let out = std::env::temp_dir().join(format!("glm5-pack-test-{}-entry", std::process::id()));
+    let _guard = PackDir(out.clone());
+    let opts = crate::auto_pack::HfPackOptions {
+        tp_size: 1,
+        pp_size: 2,
+        pp_stage: 1,
+        layer_split: Some("44,1".to_string()),
+        ..crate::auto_pack::HfPackOptions::default()
+    };
+    crate::auto_pack::pack_hf_safetensors_with_options(&model, &out, &opts).unwrap();
+    let file = OnecwFile::open(&out.join("rank0.1cw")).unwrap();
+    let names = file.tensor_names();
+    let layers = crate::layer_range::layer_range_of(names.iter().copied()).unwrap();
+    assert_eq!(layers, 44..45);
+
+    let tp4 = crate::auto_pack::HfPackOptions { tp_size: 4, ..opts };
+    let err = crate::auto_pack::pack_hf_safetensors_with_options(&model, &out, &tp4)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("--tp 1"), "{err}");
+}
+
+/// Tensors the planner expects in a pack that holds `layers` (plus the embedding / head).
+fn planned_tensors(
+    model: &Path,
+    layers: std::ops::Range<usize>,
+    embedding: bool,
+    head: bool,
+) -> Vec<onecat_plan::GlmPackedTensor> {
+    let cfg = onecat_plan::ModelConfig::from_model_dir(model).unwrap();
+    let mut tensors = Vec::new();
+    if embedding {
+        tensors.push(onecat_plan::glm_embedding_tensor(&cfg));
+    }
+    if head {
+        tensors.extend(onecat_plan::glm_head_tensors(&cfg).unwrap());
+    }
+    for layer in layers {
+        tensors.extend(onecat_plan::glm_layer_tensors(&cfg, layer).unwrap());
+    }
+    tensors
+}
+
+/// Every tensor of the pack has the planner's name and byte count, none is missing or extra, and
+/// the arena is the planner's aligned sum. Returns (pack arena, planned arena).
+fn assert_planner_matches(
+    file: &OnecwFile,
+    planned: &[onecat_plan::GlmPackedTensor],
+) -> (u64, u64) {
+    let mut expected: Vec<(&str, u64)> = planned
+        .iter()
+        .map(|t| (t.name.as_str(), t.nbytes))
+        .collect();
+    let mut written: Vec<(&str, u64)> = file
+        .manifest()
+        .tensors
+        .iter()
+        .map(|t| (t.name.as_str(), t.nbytes))
+        .collect();
+    expected.sort_unstable();
+    written.sort_unstable();
+    assert_eq!(written, expected, "tensor names or byte counts differ");
+    let arena = file.manifest().arena_bytes;
+    assert_eq!(arena, onecat_plan::glm_arena_bytes(planned));
+    (arena, onecat_plan::glm_arena_bytes(planned))
+}
+
+/// `1,44` stage 0: embedding and layer 0 (KDA with dense MLP, MXFP8 linears).
+#[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR: the GLM-5.3-Flash NVFP4 checkpoint"]
+fn planner_sizes_the_embedding_and_a_dense_kda_layer_as_packed() {
+    let model = checkpoint();
+    let (file, _dir) = pack(&model, "1,44", 0, "plan-dense");
+    assert_planner_matches(&file, &planned_tensors(&model, 0..1, true, false));
+}
+
+/// `3,1,41` stage 1: layer 3 (sparse MLA with block-128 FP8 projections, MoE).
+#[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR: the GLM-5.3-Flash NVFP4 checkpoint"]
+fn planner_sizes_a_sparse_mla_moe_layer_as_packed() {
+    let model = checkpoint();
+    let (file, _dir) = pack(&model, "3,1,41", 1, "plan-mla");
+    assert_planner_matches(&file, &planned_tensors(&model, 3..4, false, false));
+}
+
+/// `10,1,34` stage 1: layer 10 (KDA with MoE, NVFP4 experts).
+#[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR: the GLM-5.3-Flash NVFP4 checkpoint"]
+fn planner_sizes_a_kda_moe_layer_as_packed() {
+    let model = checkpoint();
+    let (file, _dir) = pack(&model, "10,1,34", 1, "plan-kda-moe");
+    assert_planner_matches(&file, &planned_tensors(&model, 10..11, false, false));
+}
+
+/// `44,1` stage 1: layer 44, final norm and the MXFP8 LM head.
+#[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR: the GLM-5.3-Flash NVFP4 checkpoint"]
+fn planner_sizes_the_final_norm_and_lm_head_as_packed() {
+    let model = checkpoint();
+    let (file, _dir) = pack(&model, "44,1", 1, "plan-head");
+    assert_planner_matches(&file, &planned_tensors(&model, 44..45, false, true));
+}
+
+/// The finished packs of a pipeline split (`GLM_PACKS_DIR/stage<N>/rank0.1cw`, read-only) in stage
+/// order, each with the layers it holds.
+fn finished_packs() -> Vec<(OnecwFile, std::ops::Range<usize>)> {
+    let packs = test_env::require_path("GLM_PACKS_DIR").unwrap();
+    let stages: Vec<_> = (0..)
+        .map(|stage| packs.join(format!("stage{stage}/rank0.1cw")))
+        .take_while(|pack| pack.exists())
+        .map(|pack| {
+            let file = OnecwFile::open(&pack).unwrap();
+            let layers =
+                crate::layer_range::layer_range_of(file.tensor_names().iter().copied()).unwrap();
+            (file, layers)
+        })
+        .collect();
+    assert!(
+        !stages.is_empty(),
+        "no stage<N>/rank0.1cw in {}",
+        packs.display()
+    );
+    stages
+}
+
+/// Finished packs of a pipeline split (manifests only): every stage matches the planner for the
+/// layers it holds.
+#[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM_PACKS_DIR: the checkpoint and its finished PP5 packs (stage<N>/rank0.1cw)"]
+fn planner_sizes_every_stage_of_finished_packs_as_packed() {
+    let model = checkpoint();
+    for (stage, (file, layers)) in finished_packs().iter().enumerate() {
+        let planned = planned_tensors(
+            &model,
+            layers.clone(),
+            file.has_tensor("embed_tokens.weight"),
+            file.has_tensor("lm_head.weight"),
+        );
+        let (arena, planned_arena) = assert_planner_matches(file, &planned);
+        eprintln!(
+            "stage {stage} layers {layers:?}: pack arena {arena} B, planner {planned_arena} B"
+        );
+    }
+}
+
+/// FP8 block scales `[experts][rows][groups]` of the routed experts of `layer` as the checkpoint
+/// holds them: per expert, the `gate_proj` rows before the `up_proj` rows for `w13`.
+fn checkpoint_expert_scales(
+    store: &RawSafetensorsStore,
+    layer: usize,
+    name: &str,
+    experts: usize,
+) -> Vec<u8> {
+    use crate::pack_qwen4::pack_qwen4_moe::read_nvfp4_block_scales;
+
+    let parts: &[&str] = if name == "w13" {
+        &["gate_proj", "up_proj"]
+    } else {
+        &["down_proj"]
+    };
+    let mut out = Vec::new();
+    for expert in 0..experts {
+        for part in parts {
+            let prefix = format!("model.language_model.layers.{layer}.mlp.experts.{expert}.{part}");
+            let codes = store.meta(&format!("{prefix}.weight")).unwrap();
+            let (scales, _) = read_nvfp4_block_scales(store, &prefix, &codes.shape).unwrap();
+            out.extend(scales);
+        }
+    }
+    out
+}
+
+/// The routed-expert scales of finished packs are what the GLM packer writes from the checkpoint:
+/// the manifest dtype and shape of [`GLM_EXPERT_SCALES`] for the planner's shape of the matrix, and
+/// bytes that decode to exactly the checkpoint's block scales of every expert. Layer 43 holds the
+/// widest row span of all GLM-5.3 expert scale tensors, layer 3 narrow ones; the stage that holds a
+/// layer is looked up, so any split of the layers works.
+#[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM_PACKS_DIR: the checkpoint and its finished packs (stage<N>/rank0.1cw); reads the expert scales of two layers from both"]
+fn finished_packs_hold_the_checkpoint_expert_scales() {
+    use onecat_plan::glm_expert_scale_shape;
+
+    use crate::nvfp4_layout::expert_scale_tag;
+    use crate::scale_planes::decode_scale_planes;
+
+    let model = checkpoint();
+    let cfg = onecat_plan::ModelConfig::from_model_dir(&model).unwrap();
+    let store = RawSafetensorsStore::open(&model).unwrap();
+    let packs = finished_packs();
+    for layer in [43, 3] {
+        let (file, _) = packs
+            .iter()
+            .find(|(_, layers)| layers.contains(&layer))
+            .unwrap_or_else(|| panic!("no finished pack holds layer {layer}"));
+        for name in ["w13", "w2"] {
+            let tensor = format!("layers.{layer}.mlp.experts.{name}.weight_scale");
+            let meta = file
+                .tensor(&tensor)
+                .unwrap_or_else(|| panic!("missing '{tensor}'"));
+            let (experts, rows, groups) = glm_expert_scale_shape(&cfg, name).unwrap();
+            let (dtype, shape) =
+                expert_scale_tag(GLM_EXPERT_SCALES, experts, rows, groups).unwrap();
+            assert_eq!(
+                (meta.dtype.as_str(), &meta.shape),
+                (dtype, &shape),
+                "'{tensor}' is not stored as {GLM_EXPERT_SCALES:?}"
+            );
+            let stored = file.read_tensor_bytes(&tensor).unwrap().unwrap();
+            let decoded = decode_scale_planes(&stored, experts, rows, groups).unwrap();
+            assert!(
+                decoded == checkpoint_expert_scales(&store, layer, name, experts),
+                "'{tensor}' decodes to other scales than the checkpoint holds"
+            );
+            eprintln!("{tensor}: {experts} x {rows} x {groups} equal to the checkpoint");
+        }
+    }
 }
 
 #[test]
