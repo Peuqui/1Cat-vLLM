@@ -33,6 +33,18 @@ pub fn handover_ring_slot_bytes(bytes_per_token: usize, buffer_capacity: usize) 
     (PP_ASYNC_MAX_TOKENS * bytes_per_token).min(buffer_capacity)
 }
 
+/// One run of the handover message: `bytes_per_token` bytes for each token, kept in a fixed device
+/// buffer of `capacity` bytes. A message of `n` tokens is the stage's main run (`handover_ingress`
+/// / `handover_egress`) followed by its aux lanes in order, each run `n * bytes_per_token` long.
+/// The lanes of one stage's egress are, in number, size and order, the lanes of the next stage's
+/// ingress; every lane of a stage holds the same number of tokens.
+#[derive(Debug, Clone, Copy)]
+pub struct HandoverLane<P> {
+    pub bytes_per_token: usize,
+    pub buffer: P,
+    pub capacity: usize,
+}
+
 /// One pipeline-parallel stage of a model: stage role, inter-stage handover and the optional
 /// split of the stage graph. The engine drives every PP model through this trait.
 pub trait PipelineStage: ModelRunner {
@@ -44,7 +56,8 @@ pub trait PipelineStage: ModelRunner {
     fn stage_layers(&self) -> Range<usize>;
     /// Bytes of upstream handover per token (0 on the first stage or without PP).
     fn handover_recv_bytes_per_token(&self) -> usize;
-    /// Bytes received from the upstream stage for `num_tokens` tokens.
+    /// Bytes received from the upstream stage for `num_tokens` tokens. The transport sizes its
+    /// lanes from one token: `n` tokens take `n` times the bytes of one, here and on the send side.
     fn handover_recv_nbytes(&self, num_tokens: i32) -> usize;
     /// Bytes sent to the downstream stage for `num_tokens` tokens.
     fn handover_send_nbytes(&self, num_tokens: i32) -> usize;
@@ -53,6 +66,17 @@ pub trait PipelineStage: ModelRunner {
     fn handover_ingress(&self) -> (DeviceMutPtr, usize);
     /// Fixed graph-egress buffer (pointer, capacity in bytes); empty on the last stage and without PP.
     fn handover_egress(&self) -> (DevicePtr, usize);
+
+    /// Aux runs of the message received from the upstream stage, after the main run (none by
+    /// default). The stage reads them in place.
+    fn handover_aux_ingress(&self) -> Vec<HandoverLane<DeviceMutPtr>> {
+        Vec::new()
+    }
+    /// Aux runs of the message sent to the downstream stage, after the main run (none by default).
+    /// The stage writes them in place, so what it received and what it captured go on together.
+    fn handover_aux_egress(&self) -> Vec<HandoverLane<DevicePtr>> {
+        Vec::new()
+    }
 
     /// Maximum rows one `gather_full_logits_range` call can return.
     fn lm_head_max_full_logit_rows(&self) -> usize;

@@ -42,6 +42,7 @@ pub(super) fn config() -> Glm5RunnerConfig {
         max_context: MAX_CONTEXT,
         block_size: BLOCK_SIZE,
         kv_blocks: BLOCK_TABLE.len() + 1,
+        tap_layers: Vec::new(),
         lm_head_policy: LmHeadAccelPolicy::Fp8LmHead,
         top1_policy: LmHeadTop1Policy::DeviceArgmax,
     }

@@ -251,6 +251,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_local_topk.cu")
     CUDA_ARCHITECTURES "${ONECAT_SM_ARCH}" BUILD_RPATH "\$ORIGIN")
   target_link_libraries(bench_local_topk PRIVATE ${ONECAT_LIB} CUDA::cudart pthread)
 endif()
+onecat_add_test_if_exists(test_aux_capture "tests/test_aux_capture")
 
 # Benchmark (not a CTest): MoE prefill NVFP4 vs FP8 vs cuBLAS, with --dump for byte-wise A/B.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_moe_sm75_gap.cu")
