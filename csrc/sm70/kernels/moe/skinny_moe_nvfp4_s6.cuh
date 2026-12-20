@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — Six-bit scale planes (scale_format 1) for the V100 VEC4 W13
-// decode kernel.
+// 1Cat-vLLM 2.0.0 — Six-bit scale planes (scale_format 1) of the NVFP4 MoE: the card
+// layouts of the V100 VEC4 W13 and W2 kernels (decode and prefill; the prefill reads them
+// through skinny_moe_nvfp4_prefill_s6.cuh) and of the Turing FRAG75 kernels, with their
+// support rules.
 //
 // A scale byte is reconstructed as `row_base + delta` with `delta` in 0..63
 // (`crates/onecat-weights/src/scale_planes.rs`); every kernel that reads the
@@ -28,7 +30,46 @@
 // (64 * (1 + 3G/4) = 64 + 48G), a quarter fewer than the FP8 raster (64 * G).
 // A warp of the kernel owns `iters * 2` consecutive groups, so `iters` must be a
 // multiple of 4 (whole chunks): H % 1024 == 0.
+//
+// Card layout "W2 VEC4" (decode kernel `skinny_moe_nvfp4_w2_ws_kernel<true>`): one
+// lane owns one row of the 32-row tile; one loop iteration reads two K groups
+// (A in the low half, B in the high half of the rebuilt word). Per expert
+// `H / 32` tiles, tile = `32 + 24 * G` bytes (3104 B at G = 128):
+//
+//   tile
+//     bases : u8 [32 lanes]                    row base of lane l
+//     words : u32 [G/16 chunks][3][32 lanes]   `[chunk][word][lane]`
+//
+//   A chunk holds 16 consecutive groups = 8 iterations k (groups g0+2k, g0+2k+1):
+//     word 0  L0  iterations 0..3 : delta & 15 of group A of iteration k at bit
+//                                   4k, of group B at bit 4k+16
+//     word 1  L1  iterations 4..7 : same, k - 4
+//     word 2  H   iterations 0..7 : delta >> 4 (two bits) of group A of
+//                                   iteration k at bit 2k, of group B at 2k+16
+//
+// Per expert 397 312 B at H = 4096, I = 2048, a quarter below the 524 288 B of
+// the raster. G % 16 == 0, i.e. I % 256 == 0.
+//
+// Card layout "FRAG75" (Turing, W13 and W2 alike): a tile is 32 consecutive rows of the expert (W13: the
+// rows of gate and up one after the other), row 8n+g belongs to lane group g
+// (0..7) as byte n. Per expert `N / 32` tiles, tile = `32 + 24 * G` bytes:
+//
+//   tile
+//     bases : u32 [8 g]                      byte n = base of row 8n+g
+//     words : u32 [G/4 chunks][3][8 g]       `[chunk][word][g]`
+//
+//   A chunk holds 4 consecutive K groups g0..g0+3; byte n of a word belongs to
+//   row 8n+g:
+//     word 0  L0  groups g0, g0+1   : delta & 15 of g0 | (delta & 15 of g0+1) << 4
+//     word 1  L1  groups g0+2, g0+3 : same
+//     word 2  H   groups g0..g0+3   : delta >> 4 (two bits) of group g0+j at bit 2j
+//
+// These are exactly the `lo` bytes 2c, 2c+1 and the `hi` byte c of the raw
+// planes of the row, so the repack is a transpose. G % 4 == 0, i.e. K % 64 == 0.
+// Read by `Nvfp4PlanesSrc` (moe_nvfp4_src_sm75.cuh) in all Turing NVFP4 MoE kernels.
 #pragma once
+
+#include <type_traits>
 
 #include "skinny_moe_nvfp4_common.cuh"
 
@@ -39,6 +80,8 @@ namespace nvfp4_moe_detail {
 constexpr int kS6GroupsPerChunk = 8;
 constexpr int kS6WordsPerChunk = 3;
 constexpr int kS6W13BaseBytes = 64;
+constexpr int kS6W2GroupsPerChunk = 16;
+constexpr int kS6W2BaseBytes = 32;
 
 // Bytes of one W13 tile for `groups` K groups.
 __host__ __device__ constexpr size_t s6_w13_tile_bytes(int groups) {
@@ -50,6 +93,41 @@ __host__ __device__ constexpr size_t s6_w13_tile_bytes(int groups) {
 // Hidden sizes the W13 decode kernel can read planes for (whole chunks per warp).
 __host__ __device__ constexpr bool s6_w13_hidden_supported(int hidden) {
   return hidden > 0 && (hidden % 1024) == 0;
+}
+
+// Bytes of one W2 tile for `groups` K groups.
+__host__ __device__ constexpr size_t s6_w2_tile_bytes(int groups) {
+  return kS6W2BaseBytes +
+         static_cast<size_t>(groups / kS6W2GroupsPerChunk) * kS6WordsPerChunk *
+             32u * sizeof(uint32_t);
+}
+
+// FRAG75: u32 words of the 8 lane-group bases at the start of a tile, and the K
+// sizes (whole chunks of 4 groups) the Turing kernels can read planes for.
+constexpr int kS6Frag75BaseWords = 8;
+__host__ __device__ constexpr bool s6_frag75_k_supported(int k) {
+  return k > 0 && (k % 64) == 0;
+}
+
+// Bytes of one FRAG75 tile (32 rows) for `groups` K groups.
+__host__ __device__ constexpr size_t s6_frag75_tile_bytes(int groups) {
+  return 32u + static_cast<size_t>(groups / 4) * kS6WordsPerChunk * 8u *
+                   sizeof(uint32_t);
+}
+
+// Intermediate sizes the W2 decode kernel can read planes for (whole chunks).
+__host__ __device__ constexpr bool s6_w2_inter_supported(int inter) {
+  return inter > 0 && (inter % (16 * kS6W2GroupsPerChunk)) == 0;
+}
+
+// The W2 feeder indexes the words of a layer with 32 bits (`woff`), counted from
+// the start of the layer's planes. It loads nothing behind the last tile, so a
+// layer needs `experts > 0` and must stay below 2^32 words.
+__host__ constexpr bool s6_w2_layer_indexable(int experts, int hidden, int groups) {
+  if (experts <= 0 || hidden <= 0) return false;
+  const size_t bytes = static_cast<size_t>(experts) *
+                       static_cast<size_t>(hidden / 32) * s6_w2_tile_bytes(groups);
+  return bytes / sizeof(uint32_t) < (size_t{1} << 32);
 }
 
 // `(v << sh)` for sh >= 0, `(v >> -sh)` otherwise; sh is a compile-time constant.
@@ -244,6 +322,95 @@ __device__ __forceinline__ void w13_vec4_s6_dual_pass(
     s6_w13_dual_step<3>(cg0, cu0, cg1, cu1, cb_v4, xr0, xr1, has_r1, cache_w,
                         feed, q0_cur, q1_cur, chunk, more);
   }
+}
+
+// Feeder of the W2 K loop (`nvfp4_w2_kloop`) for the planes. Works on half chunks
+// of 4 iterations (one nibble word each): `cur` = nibbles of the half being
+// decoded, `nxt` = nibbles of the next half (fetched while `cur` is decoded) and
+// `hi` = high bits of the chunk, shifted down by 8 bits after the first half so
+// that both halves use the same compile-time shifts. The H word is needed by all
+// eight iterations, so the next one is fetched after the last decode.
+struct S6W2Feed {
+  const uint8_t* qscales;  // the kernel argument, so it needs no register
+  uint32_t woff;           // u32 index of L0 of the chunk being decoded, this lane
+  uint32_t base2;          // row base in both halves
+  uint32_t cur, nxt, hi;
+  bool cached;
+
+  __device__ __forceinline__ uint32_t load(uint32_t index) const {
+    const uint32_t* p = reinterpret_cast<const uint32_t*>(qscales) + index;
+    return cached ? __ldg(p) : __ldcs(p);
+  }
+
+  // `woff` counts u32 words from `qscales`, see `s6_w2_layer_indexable`.
+  static __device__ __forceinline__ S6W2Feed open(const W2ScaleSrc& src) {
+    S6W2Feed f;
+    const size_t tile = src.tile_idx * s6_w2_tile_bytes(src.G);
+    f.qscales = src.qscales;
+    f.base2 = static_cast<uint32_t>(__ldg(src.qscales + tile + src.lane)) *
+              0x00010001u;
+    f.woff = static_cast<uint32_t>((tile + kS6W2BaseBytes) / sizeof(uint32_t)) +
+             static_cast<uint32_t>(src.lane);
+    f.cached = src.cached;
+    f.nxt = 0u;
+    f.cur = f.load(f.woff);
+    f.hi = f.load(f.woff + 2 * 32);
+    return f;
+  }
+
+  // Four explicit steps per half chunk so that every shift is a compile-time constant.
+  template <class Step>
+  __device__ __forceinline__ void run(int iters, Step&& step) {
+    const int halves = iters >> 2;
+    for (int half = 0; half < halves; ++half) {
+      const bool odd = (half & 1) != 0;
+      const bool more = half + 1 < halves;
+      if (more) nxt = load(woff + (odd ? 3 * 32 : 32));
+      const int it = half * 4;
+      step(it + 0, std::integral_constant<int, 0>{}, true);
+      step(it + 1, std::integral_constant<int, 1>{}, true);
+      step(it + 2, std::integral_constant<int, 2>{}, true);
+      step(it + 3, std::integral_constant<int, 3>{}, more);
+      cur = nxt;
+      if (odd) {
+        woff += 3 * 32;
+        if (more) hi = load(woff + 2 * 32);
+      } else {
+        hi >>= 8;
+      }
+    }
+  }
+
+  template <class Q>
+  __device__ __forceinline__ void begin_iter(Q) {}
+
+  template <class Q>
+  __device__ __forceinline__ void prefetch(Q, int) {}
+
+  template <class Q>
+  __device__ __forceinline__ void decode(Q, half2& sc0, half2& sc1) {
+    constexpr uint32_t kNibbles = 0x000F000Fu;
+    constexpr uint32_t kHighBits = 0x00300030u;
+    const uint32_t p = base2 + ((cur >> (4 * Q::value)) & kNibbles) +
+                       (s6_shift<4 - 2 * Q::value>(hi) & kHighBits);
+    onecat::sm70::wload::decode_fp8_scale_halves_pow7(p, sc0, sc1);
+  }
+
+  template <class Q>
+  __device__ __forceinline__ void advance(Q, int, bool) {}
+};
+
+// True when the grouped forward (skinny and prefill path) can read the planes of
+// this layer: the V100 VEC4 kernels and the Turing FRAG75 kernels, each for the
+// sizes whose layout they have. One predicate for the entry and for the prefill
+// launcher, so no kernel ever reads planes as a raster (or the other way round).
+inline bool nvfp4_grouped_reads_planes(const OnecatMoeNvfp4GroupedDesc& d) {
+  if (d.layout == ONECAT_LAYOUT_NVFP4_FRAG75)
+    return s6_frag75_k_supported(d.hidden_size) &&
+           s6_frag75_k_supported(d.intermediate_size);
+  return d.layout == ONECAT_LAYOUT_NVFP4_QPN2 && d.vec4_interleaved &&
+         s6_w13_hidden_supported(d.hidden_size) &&
+         s6_w2_inter_supported(d.intermediate_size);
 }
 
 }  // namespace nvfp4_moe_detail

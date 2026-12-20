@@ -619,8 +619,11 @@ extern "C" OnecatStatus onecat_moe_nvfp4_qpn_prepack(
     const OnecatMoeNvfp4PrepackDesc* desc, OnecatStream stream) {
   // Its own check: the message of the refusal must survive the one below.
   if (desc != nullptr &&
-      !nvfp4_layout_supported(
-          desc->layout, "onecat_moe_nvfp4_qpn_prepack: layout NVFP4_FRAG75")) {
+      (!nvfp4_layout_supported(
+           desc->layout, "onecat_moe_nvfp4_qpn_prepack: layout NVFP4_FRAG75") ||
+       !nvfp4_scale_format_supported(
+           desc->scale_format,
+           "onecat_moe_nvfp4_qpn_prepack: scale_format other than FP8"))) {
     return ONECAT_ERR_INVALID_ARG;
   }
   if (!desc || !desc->raw_codes || !desc->raw_scales || !desc->dst_qcodes ||

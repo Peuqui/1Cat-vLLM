@@ -206,6 +206,8 @@ if(TARGET test_moe_nvfp4_prefill)
   # guarded allocations (virtual memory management) in the test
   target_link_libraries(test_moe_nvfp4_prefill PRIVATE CUDA::cuda_driver)
 endif()
+onecat_add_test_if_exists(test_moe_nvfp4_s6_prepack "tests/test_moe_nvfp4_s6_prepack")
+onecat_add_test_if_exists(test_moe_nvfp4_s6_frag75 "tests/test_moe_nvfp4_s6_frag75")
 onecat_add_test_if_exists(test_attn_ssm_spec "tests/test_attn_ssm_spec")
 onecat_add_test_if_exists(test_tiered_kv "tests/test_tiered_kv")
 onecat_add_test_if_exists(test_local_topk_ties "tests/test_local_topk_ties")

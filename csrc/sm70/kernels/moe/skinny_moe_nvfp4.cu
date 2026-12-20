@@ -15,6 +15,7 @@
 
 #include "skinny_moe_nvfp4_common.cuh"
 #include "skinny_moe_nvfp4_s6.cuh"
+#include "skinny_moe_nvfp4_s6_prepack.h"
 #if defined(ONECAT_TARGET_SM75)
 #include "skinny_moe_nvfp4_skinny_sm75.h"
 #endif
@@ -25,9 +26,11 @@ using onecat::sm70::ceil_div;
 using onecat::sm70::check_kernel_launch;
 using onecat::sm70::nvfp4_moe_detail::decode_fp8_scale_pair_pow7;
 using onecat::sm70::nvfp4_moe_detail::mma_k16_nvfp4_qpn2;
+using onecat::sm70::nvfp4_moe_detail::nvfp4_check_scale_format;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_load_gscale;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_load_u2_safe;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_mma_dual_k16;
+using onecat::sm70::nvfp4_moe_detail::s6_frag75_k_supported;
 using onecat::sm70::nvfp4_moe_detail::s6_w13_hidden_supported;
 using onecat::sm70::nvfp4_moe_detail::s6_w13_tile_bytes;
 using onecat::sm70::nvfp4_moe_detail::w13_vec4_s6_dual_pass;
@@ -77,7 +80,7 @@ __global__ __launch_bounds__(256, 4) void moe_nvfp4_prepack_qpn2_kernel(
 // shared by its four t lanes and stored once per g. The input is the RAW layout
 // or the non-vec4 QPN2 layout of the Volta kernels (same bytes, other order).
 // Dispatch and layout validation: onecat_moe_nvfp4_qpn_prepack.
-template <bool FromQpn2>
+template <bool FromQpn2, bool WithScales>
 __global__ __launch_bounds__(256, 4) void moe_nvfp4_prepack_frag75_kernel(
     const uint8_t* __restrict__ raw_codes,
     const uint8_t* __restrict__ raw_scales, uint2* __restrict__ dst_codes,
@@ -115,15 +118,18 @@ __global__ __launch_bounds__(256, 4) void moe_nvfp4_prepack_frag75_kernel(
         word[kb] |= ((raw[kb] >> lo) & 0xFu) << (4 * n);
         word[kb] |= ((raw[kb] >> (lo + kHiShift)) & 0xFu) << (4 * n + 16);
       }
-      scales |= static_cast<uint32_t>(__ldg(raw_scales + off)) << (8 * n);
+      if constexpr (WithScales)
+        scales |= static_cast<uint32_t>(__ldg(raw_scales + off)) << (8 * n);
     }
     dst_codes[idx] = make_uint2(word[0], word[1]);
-    if (t == 0) dst_scales[t0 * 8u + static_cast<size_t>(g)] = scales;
+    if constexpr (WithScales)
+      if (t == 0) dst_scales[t0 * 8u + static_cast<size_t>(g)] = scales;
   }
 }
 
 #endif  // ONECAT_TARGET_SM75
 
+template <bool WithScales>
 __global__ __launch_bounds__(256, 4) void moe_nvfp4_prepack_vec4_w13_kernel(
     const uint8_t* __restrict__ raw_codes,
     const uint8_t* __restrict__ raw_scales, uint4* __restrict__ dst_codes,
@@ -147,7 +153,7 @@ __global__ __launch_bounds__(256, 4) void moe_nvfp4_prepack_vec4_w13_kernel(
     dst_codes[idx] = make_uint4(
         nvfp4_pack_qpn2_word(rg.x), nvfp4_pack_qpn2_word(rg.y),
         nvfp4_pack_qpn2_word(ru.x), nvfp4_pack_qpn2_word(ru.y));
-    if ((g & 1) == 0) {
+    if (WithScales && (g & 1) == 0) {
       const size_t si =
           (((static_cast<size_t>(e) * half_tiles + tile) * (G >> 1)) +
            (g >> 1)) *
@@ -164,6 +170,7 @@ __global__ __launch_bounds__(256, 4) void moe_nvfp4_prepack_vec4_w13_kernel(
 
 // VEC4 W2 prepack: packs 2 K-groups (32 cols) into 1 uint4 code + 1 uint16_t
 // scale pair -> exact E * N * (K/16) scale bytes for ALL (K % 32) == 0!
+template <bool WithScales>
 __global__ __launch_bounds__(256, 4) void moe_nvfp4_prepack_vec4_w2_kernel(
     const uint8_t* __restrict__ raw_codes,
     const uint8_t* __restrict__ raw_scales, uint4* __restrict__ dst_codes,
@@ -187,9 +194,10 @@ __global__ __launch_bounds__(256, 4) void moe_nvfp4_prepack_vec4_w2_kernel(
     dst_codes[idx] = make_uint4(
         nvfp4_pack_qpn2_word(r0.x), nvfp4_pack_qpn2_word(r0.y),
         nvfp4_pack_qpn2_word(r1.x), nvfp4_pack_qpn2_word(r1.y));
-    dst_scales[idx] =
-        static_cast<uint16_t>(__ldg(raw_scales + o0)) |
-        (static_cast<uint16_t>(__ldg(raw_scales + o0 + 1u)) << 8);
+    if constexpr (WithScales)
+      dst_scales[idx] =
+          static_cast<uint16_t>(__ldg(raw_scales + o0)) |
+          (static_cast<uint16_t>(__ldg(raw_scales + o0 + 1u)) << 8);
   }
 }
 
@@ -521,15 +529,16 @@ OnecatStatus launch_skinny_nvfp4_w13_ex(const OnecatMoeSkinnyNvfp4W13Desc* d,
     onecat::detail::set_last_error("nvfp4_w13: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
-  // Planes are read only by the V100 VEC4 decode kernel (M <= 512, whole 8-group
-  // chunks per warp); every other W13 kernel, and the Turing library, rejects them.
+  // Planes are read by the V100 VEC4 decode kernel (M <= 512, whole 8-group
+  // chunks per warp) in the Volta library and by the FRAG75 kernels (whole
+  // 4-group chunks) in the Turing library; every other W13 kernel rejects them.
 #if defined(ONECAT_TARGET_SM75)
-  constexpr bool volta_library = false;
+  const bool reads_planes =
+      d->layout == ONECAT_LAYOUT_NVFP4_FRAG75 && s6_frag75_k_supported(H);
 #else
-  constexpr bool volta_library = true;
+  const bool reads_planes = d->vec4_interleaved && d->num_tokens <= 512 &&
+                            s6_w13_hidden_supported(H);
 #endif
-  const bool reads_planes = volta_library && d->vec4_interleaved &&
-                            d->num_tokens <= 512 && s6_w13_hidden_supported(H);
   const OnecatStatus fmt =
       onecat::sm70::nvfp4_moe_detail::nvfp4_check_scale_format(
           d->scale_format, reads_planes, "nvfp4_w13");
@@ -624,6 +633,20 @@ OnecatStatus onecat_moe_nvfp4_qpn_prepack(
     onecat::detail::set_last_error("onecat_moe_nvfp4_qpn_prepack: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
+  // Planes exist for the VEC4 and FRAG75 layouts only; the codes are repacked as
+  // for the raster, the scales by their own kernels afterwards.
+  const bool s6 = d->scale_format == ONECAT_NVFP4_SCALES_S6_PLANES;
+  if (OnecatStatus st = nvfp4_check_scale_format(
+          d->scale_format,
+          d->layout == ONECAT_LAYOUT_NVFP4_FRAG75 || d->vec4_interleaved,
+          "onecat_moe_nvfp4_qpn_prepack");
+      st != ONECAT_OK)
+    return st;
+  if (s6) {
+    if (OnecatStatus st = onecat::sm70::nvfp4_moe_detail::nvfp4_s6_prepack_check(d);
+        st != ONECAT_OK)
+      return st;
+  }
   onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
   if (dg.err != cudaSuccess)
     return onecat::detail::check_cuda(dg.err, "onecat_moe_nvfp4_qpn_prepack");
@@ -635,21 +658,26 @@ OnecatStatus onecat_moe_nvfp4_qpn_prepack(
     return static_cast<unsigned>(
         std::min<size_t>(ceil_div<size_t>(n, 256u), 65535u));
   };
+  OnecatStatus st = ONECAT_OK;
 #if defined(ONECAT_TARGET_SM75)
   if (d->layout == ONECAT_LAYOUT_NVFP4_FRAG75) {
     const unsigned blocks =
         gblk(static_cast<size_t>(d->num_experts) * d->n_rows * G);
     auto* dst_codes = static_cast<uint2*>(d->dst_qcodes);
     auto* dst_scales = static_cast<uint32_t*>(d->dst_qscales);
-    if (d->source_layout == ONECAT_LAYOUT_NVFP4_QPN2) {
-      moe_nvfp4_prepack_frag75_kernel<true><<<blocks, 256, 0, cs>>>(
+    const bool from_qpn2 = d->source_layout == ONECAT_LAYOUT_NVFP4_QPN2;
+    if (from_qpn2) {
+      moe_nvfp4_prepack_frag75_kernel<true, true><<<blocks, 256, 0, cs>>>(
+          rc, rs, dst_codes, dst_scales, d->num_experts, d->n_rows, d->k_cols);
+    } else if (s6) {
+      moe_nvfp4_prepack_frag75_kernel<false, false><<<blocks, 256, 0, cs>>>(
           rc, rs, dst_codes, dst_scales, d->num_experts, d->n_rows, d->k_cols);
     } else {
-      moe_nvfp4_prepack_frag75_kernel<false><<<blocks, 256, 0, cs>>>(
+      moe_nvfp4_prepack_frag75_kernel<false, true><<<blocks, 256, 0, cs>>>(
           rc, rs, dst_codes, dst_scales, d->num_experts, d->n_rows, d->k_cols);
     }
-    return check_kernel_launch("moe_nvfp4_prepack_frag75_kernel");
-  }
+    st = check_kernel_launch("moe_nvfp4_prepack_frag75_kernel");
+  } else
 #endif
   if (!d->vec4_interleaved) {
     moe_nvfp4_prepack_qpn2_kernel<<<gblk(static_cast<size_t>(d->num_experts) *
@@ -659,21 +687,35 @@ OnecatStatus onecat_moe_nvfp4_qpn_prepack(
         static_cast<uint8_t*>(d->dst_qscales), d->num_experts, d->n_rows,
         d->k_cols);
     return check_kernel_launch("moe_nvfp4_prepack_qpn2_kernel");
-  }
-  if (d->is_w13) {
+  } else if (d->is_w13) {
     const int32_t nh = d->n_rows >> 1;
-    moe_nvfp4_prepack_vec4_w13_kernel<<<
-        gblk(static_cast<size_t>(d->num_experts) * nh * G), 256, 0, cs>>>(
-        rc, rs, static_cast<uint4*>(d->dst_qcodes),
-        static_cast<uint32_t*>(d->dst_qscales), d->num_experts, nh, d->k_cols);
-    return check_kernel_launch("moe_nvfp4_prepack_vec4_w13_kernel");
+    const unsigned blocks = gblk(static_cast<size_t>(d->num_experts) * nh * G);
+    auto* dst_codes = static_cast<uint4*>(d->dst_qcodes);
+    auto* dst_scales = static_cast<uint32_t*>(d->dst_qscales);
+    if (s6) {
+      moe_nvfp4_prepack_vec4_w13_kernel<false><<<blocks, 256, 0, cs>>>(
+          rc, rs, dst_codes, dst_scales, d->num_experts, nh, d->k_cols);
+    } else {
+      moe_nvfp4_prepack_vec4_w13_kernel<true><<<blocks, 256, 0, cs>>>(
+          rc, rs, dst_codes, dst_scales, d->num_experts, nh, d->k_cols);
+    }
+    st = check_kernel_launch("moe_nvfp4_prepack_vec4_w13_kernel");
+  } else {
+    const unsigned blocks =
+        gblk(static_cast<size_t>(d->num_experts) * d->n_rows * (G >> 1));
+    auto* dst_codes = static_cast<uint4*>(d->dst_qcodes);
+    auto* dst_scales = static_cast<uint16_t*>(d->dst_qscales);
+    if (s6) {
+      moe_nvfp4_prepack_vec4_w2_kernel<false><<<blocks, 256, 0, cs>>>(
+          rc, rs, dst_codes, dst_scales, d->num_experts, d->n_rows, d->k_cols);
+    } else {
+      moe_nvfp4_prepack_vec4_w2_kernel<true><<<blocks, 256, 0, cs>>>(
+          rc, rs, dst_codes, dst_scales, d->num_experts, d->n_rows, d->k_cols);
+    }
+    st = check_kernel_launch("moe_nvfp4_prepack_vec4_w2_kernel");
   }
-  moe_nvfp4_prepack_vec4_w2_kernel<<<
-      gblk(static_cast<size_t>(d->num_experts) * d->n_rows * (G >> 1)), 256, 0,
-      cs>>>(rc, rs, static_cast<uint4*>(d->dst_qcodes),
-            static_cast<uint16_t*>(d->dst_qscales), d->num_experts, d->n_rows,
-            d->k_cols);
-  return check_kernel_launch("moe_nvfp4_prepack_vec4_w2_kernel");
+  if (st != ONECAT_OK || !s6) return st;
+  return onecat::sm70::nvfp4_moe_detail::nvfp4_s6_prepack_scales(d, cs);
 }
 
 OnecatStatus onecat_moe_skinny_nvfp4_w13_swiglu(

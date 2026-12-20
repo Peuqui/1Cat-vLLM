@@ -134,7 +134,8 @@ __device__ __forceinline__ void nvfp4_pf_w13_store_band(
   }
 }
 
-template <bool Vec4, bool IsGeglu>
+// S6: scales as six-bit planes (scale_format 1), VEC4 only.
+template <bool Vec4, bool IsGeglu, bool S6>
 __global__ __launch_bounds__(256, 2) void nvfp4_pf_w13_smem_kernel(
     const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
     const float* __restrict__ gscales, float gscale_host,
@@ -145,6 +146,7 @@ __global__ __launch_bounds__(256, 2) void nvfp4_pf_w13_smem_kernel(
     const int32_t* __restrict__ tile_count,
     const int32_t* __restrict__ num_tiles, int inter, int K,
     float swiglu_limit) {
+  static_assert(Vec4 || !S6, "scale planes exist for the VEC4 layout only");
   constexpr int BM = kNvfp4PfTileM;  // 96 (3 x 32-row bands)
   constexpr int BK = 32;
   constexpr int MB = 3;
@@ -228,8 +230,9 @@ __global__ __launch_bounds__(256, 2) void nvfp4_pf_w13_smem_kernel(
   if constexpr (Vec4) {
     const size_t tb = static_cast<size_t>(e) * half_tiles + b_tg_safe;
     cb_v4 = reinterpret_cast<const uint4*>(qcodes) + tb * G * 32u + lane;
-    sb_v4 =
-        reinterpret_cast<const uint32_t*>(qscales) + tb * n_ksteps * 32u + lane;
+    sb_v4 = S6 ? reinterpret_cast<const uint32_t*>(qscales + tb * s6_w13_tile_bytes(G))
+               : reinterpret_cast<const uint32_t*>(qscales) +
+                     tb * n_ksteps * 32u + lane;
   } else {
     const int b_phys_tile = b_tg_safe + b_is_up * half_tiles;
     const size_t tb = static_cast<size_t>(e) * n_tiles + b_phys_tile;
@@ -237,13 +240,22 @@ __global__ __launch_bounds__(256, 2) void nvfp4_pf_w13_smem_kernel(
     sb_q2 = qscales + tb * G * 32u + lane;
   }
 
+  uint32_t sc_chunk = 0u;  // S6: scale bytes of the current chunk of 4 steps
   auto load_b_raw = [&](int ks, uint2& q_out, uint8_t& sc_out) {
     if constexpr (Vec4) {
       const uint4 q4 =
           __ldg(cb_v4 + static_cast<size_t>(ks * 2 + b_g) * 32u);
       q_out = b_is_up ? make_uint2(q4.z, q4.w) : make_uint2(q4.x, q4.y);
-      const uint32_t s4 = __ldg(sb_v4 + static_cast<size_t>(ks) * 32u);
-      sc_out = static_cast<uint8_t>((s4 >> sc_shift) & 0xFFu);
+      if constexpr (S6) {
+        // Steps arrive in order: a new chunk of 4 steps is decoded at its first.
+        if ((ks & 3) == 0)
+          sc_chunk = s6_prefill_w13_decode(
+              s6_prefill_w13_load(sb_v4, lane, ks >> 2), b_g, b_is_up);
+        sc_out = static_cast<uint8_t>(sc_chunk >> (8 * (ks & 3)));
+      } else {
+        const uint32_t s4 = __ldg(sb_v4 + static_cast<size_t>(ks) * 32u);
+        sc_out = static_cast<uint8_t>((s4 >> sc_shift) & 0xFFu);
+      }
     } else {
       const size_t g_off = static_cast<size_t>(ks * 2 + b_g) * 32u;
       q_out = __ldg(cb_q2 + g_off);
@@ -526,7 +538,7 @@ __device__ __forceinline__ void nvfp4_pf_w2_flush_all(
   }
 }
 
-template <bool Vec4>
+template <bool Vec4, bool S6>
 __global__ __launch_bounds__(256, 2) void nvfp4_pf_w2_smem_kernel(
     const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
     const float* __restrict__ gscales, float gscale_host,
@@ -613,18 +625,24 @@ __global__ __launch_bounds__(256, 2) void nvfp4_pf_w2_smem_kernel(
 
   const uint4* cb_v4 = nullptr;
   const uint16_t* sb_v4 = nullptr;
+  const uint32_t* sb_s6 = nullptr;
   const uint2* cb_q2 = nullptr;
   const uint8_t* sb_q2 = nullptr;
   const size_t tb = static_cast<size_t>(e) * n_tiles + b_tn_safe;
   if constexpr (Vec4) {
     cb_v4 = reinterpret_cast<const uint4*>(qcodes) + tb * n_ksteps * 32u + lane;
-    sb_v4 =
-        reinterpret_cast<const uint16_t*>(qscales) + tb * n_ksteps * 32u + lane;
+    if constexpr (S6) {
+      sb_s6 = reinterpret_cast<const uint32_t*>(qscales + tb * s6_w2_tile_bytes(G));
+    } else {
+      sb_v4 = reinterpret_cast<const uint16_t*>(qscales) + tb * n_ksteps * 32u +
+              lane;
+    }
   } else {
     cb_q2 = reinterpret_cast<const uint2*>(qcodes) + tb * G * 32u + lane;
     sb_q2 = qscales + tb * G * 32u + lane;
   }
 
+  uint32_t sc_first = 0u, sc_second = 0u;  // S6: scale bytes of the current chunk
   auto load_b = [&](int ks, uint2& q_out, uint8_t& sc_out) {
     if (!b_valid) {
       q_out = make_uint2(0u, 0u);
@@ -634,8 +652,17 @@ __global__ __launch_bounds__(256, 2) void nvfp4_pf_w2_smem_kernel(
     if constexpr (Vec4) {
       const uint4 q4 = __ldg(cb_v4 + static_cast<size_t>(ks) * 32u);
       q_out = (b_g == 0) ? make_uint2(q4.x, q4.y) : make_uint2(q4.z, q4.w);
-      const uint16_t s2 = __ldg(sb_v4 + static_cast<size_t>(ks) * 32u);
-      sc_out = static_cast<uint8_t>((s2 >> sc_shift) & 0xFFu);
+      if constexpr (S6) {
+        // Steps arrive in order: a new chunk of 8 steps is decoded at its first.
+        if ((ks & 7) == 0)
+          s6_prefill_w2_decode(s6_prefill_w2_load(sb_s6, lane, ks >> 3), b_g,
+                               sc_first, sc_second);
+        sc_out = static_cast<uint8_t>(((ks & 4) ? sc_second : sc_first) >>
+                                      (8 * (ks & 3)));
+      } else {
+        const uint16_t s2 = __ldg(sb_v4 + static_cast<size_t>(ks) * 32u);
+        sc_out = static_cast<uint8_t>((s2 >> sc_shift) & 0xFFu);
+      }
     } else {
       const size_t g_off = static_cast<size_t>(ks * 2 + b_g) * 32u;
       q_out = __ldg(cb_q2 + g_off);

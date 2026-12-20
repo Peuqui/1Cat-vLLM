@@ -18,6 +18,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero getenv(). lmem == 0.
 
 #include "skinny_moe_nvfp4_common.cuh"
+#include "skinny_moe_nvfp4_prefill_s6.cuh"
 #if defined(ONECAT_TARGET_SM75)
 #include "skinny_moe_nvfp4_prefill_sm75.h"
 #endif
@@ -36,6 +37,14 @@ using onecat::sm70::nvfp4_moe_detail::nvfp4_load_expert_scale;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_load_gscale;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_pf_act_pair;
 using onecat::sm70::nvfp4_moe_detail::nvfp4_shared_gate;
+using onecat::sm70::nvfp4_moe_detail::S6PrefillW13Raw;
+using onecat::sm70::nvfp4_moe_detail::S6PrefillW2Raw;
+using onecat::sm70::nvfp4_moe_detail::s6_prefill_w13_decode;
+using onecat::sm70::nvfp4_moe_detail::s6_prefill_w13_load;
+using onecat::sm70::nvfp4_moe_detail::s6_prefill_w2_decode;
+using onecat::sm70::nvfp4_moe_detail::s6_prefill_w2_load;
+using onecat::sm70::nvfp4_moe_detail::s6_w13_tile_bytes;
+using onecat::sm70::nvfp4_moe_detail::s6_w2_tile_bytes;
 using onecat::sm70::skinny_moe_detail::align256;
 using onecat::sm70::wload::dequant_nvfp4_qpn2_x8;
 using onecat::sm70::wload::h2_bits;
@@ -338,12 +347,15 @@ static void configure_nvfp4_prefill_smem_once(int dev_idx) {
       !configured[dev_idx].load(std::memory_order_acquire)) {
     std::lock_guard<std::mutex> lock(mu);
     if (!configured[dev_idx].load(std::memory_order_relaxed)) {
-      set_max_smem_carveout(nvfp4_pf_w13_smem_kernel<true, false>);
-      set_max_smem_carveout(nvfp4_pf_w13_smem_kernel<false, false>);
-      set_max_smem_carveout(nvfp4_pf_w13_smem_kernel<true, true>);
-      set_max_smem_carveout(nvfp4_pf_w13_smem_kernel<false, true>);
-      set_max_smem_carveout(nvfp4_pf_w2_smem_kernel<true>);
-      set_max_smem_carveout(nvfp4_pf_w2_smem_kernel<false>);
+      set_max_smem_carveout(nvfp4_pf_w13_smem_kernel<true, false, false>);
+      set_max_smem_carveout(nvfp4_pf_w13_smem_kernel<false, false, false>);
+      set_max_smem_carveout(nvfp4_pf_w13_smem_kernel<true, true, false>);
+      set_max_smem_carveout(nvfp4_pf_w13_smem_kernel<false, true, false>);
+      set_max_smem_carveout(nvfp4_pf_w13_smem_kernel<true, false, true>);
+      set_max_smem_carveout(nvfp4_pf_w13_smem_kernel<true, true, true>);
+      set_max_smem_carveout(nvfp4_pf_w2_smem_kernel<true, false>);
+      set_max_smem_carveout(nvfp4_pf_w2_smem_kernel<false, false>);
+      set_max_smem_carveout(nvfp4_pf_w2_smem_kernel<true, true>);
       set_max_smem_carveout(nvfp4_pf_w2_resident_as_kernel<true, 160>);
       set_max_smem_carveout(nvfp4_pf_w2_resident_as_kernel<false, 160>);
       configure_w13_all_n_smem();
@@ -352,7 +364,7 @@ static void configure_nvfp4_prefill_smem_once(int dev_idx) {
   }
 }
 
-template <bool Vec4, bool IsGeglu>
+template <bool Vec4, bool IsGeglu, bool S6>
 static void launch_w13_k(int32_t max_tiles, dim3 gw13, cudaStream_t cs,
                          const OnecatMoeNvfp4GroupedDesc* d, half* inter_sorted,
                          const int32_t* sorted_tok, const int32_t* tile_exp,
@@ -363,7 +375,7 @@ static void launch_w13_k(int32_t max_tiles, dim3 gw13, cudaStream_t cs,
                                           tile_count, num_tiles_p)) {
     return;
   }
-  nvfp4_pf_w13_smem_kernel<Vec4, IsGeglu><<<gw13, 256, 0, cs>>>(
+  nvfp4_pf_w13_smem_kernel<Vec4, IsGeglu, S6><<<gw13, 256, 0, cs>>>(
       static_cast<const uint8_t*>(d->w13_codes),
       static_cast<const uint8_t*>(d->w13_scales), d->w13_gscales,
       d->w13_global_scale_host, static_cast<const half*>(d->hidden_states),
@@ -380,25 +392,21 @@ static OnecatStatus launch_w13_volta(
   const dim3 gw13(static_cast<unsigned>(max_tiles) *
                   static_cast<unsigned>(w13_ny));
   const bool is_geglu = (d->activation == ONECAT_MOE_ACT_GEGLU);
-  if (d->vec4_interleaved) {
-    if (is_geglu) {
-      launch_w13_k<true, true>(max_tiles, gw13, cs, d, inter_sorted, sorted_tok,
-                               tile_exp, tile_start, tile_count, num_tiles_p);
-    } else {
-      launch_w13_k<true, false>(max_tiles, gw13, cs, d, inter_sorted,
-                                sorted_tok, tile_exp, tile_start, tile_count,
-                                num_tiles_p);
-    }
+  const bool planes = d->scale_format == ONECAT_NVFP4_SCALES_S6_PLANES;
+  using T = std::true_type;
+  using F = std::false_type;
+  auto run = [&](auto vec4, auto geglu, auto s6) {
+    launch_w13_k<vec4(), geglu(), s6()>(max_tiles, gw13, cs, d, inter_sorted,
+                                        sorted_tok, tile_exp, tile_start,
+                                        tile_count, num_tiles_p);
+  };
+  // `launch_moe_nvfp4_prefill` has rejected planes without VEC4.
+  if (!d->vec4_interleaved) {
+    is_geglu ? run(F{}, T{}, F{}) : run(F{}, F{}, F{});
+  } else if (planes) {
+    is_geglu ? run(T{}, T{}, T{}) : run(T{}, F{}, T{});
   } else {
-    if (is_geglu) {
-      launch_w13_k<false, true>(max_tiles, gw13, cs, d, inter_sorted,
-                                sorted_tok, tile_exp, tile_start, tile_count,
-                                num_tiles_p);
-    } else {
-      launch_w13_k<false, false>(max_tiles, gw13, cs, d, inter_sorted,
-                                 sorted_tok, tile_exp, tile_start, tile_count,
-                                 num_tiles_p);
-    }
+    is_geglu ? run(T{}, T{}, F{}) : run(T{}, F{}, F{});
   }
   return check_kernel_launch("nvfp4_pf_w13_smem_kernel");
 }
@@ -424,10 +432,24 @@ static OnecatStatus launch_w2_slice(
   }
   const dim3 gw2(static_cast<unsigned>(max_tiles) *
                  static_cast<unsigned>(cur_slices));
-  nvfp4_pf_w2_smem_kernel<Vec4><<<gw2, 256, 0, cs>>>(
-      w2_c, w2_s, d->w2_gscales, d->w2_global_scale_host, d->per_expert_scale,
-      inter_sorted, y_slots, tile_exp, tile_start, tile_count, num_tiles_p, H,
-      I, s0, cur_slices, strip_cols);
+  auto launch = [&](auto kernel) {
+    kernel<<<gw2, 256, 0, cs>>>(w2_c, w2_s, d->w2_gscales,
+                                d->w2_global_scale_host, d->per_expert_scale,
+                                inter_sorted, y_slots, tile_exp, tile_start,
+                                tile_count, num_tiles_p, H, I, s0, cur_slices,
+                                strip_cols);
+  };
+  // `launch_moe_nvfp4_prefill` has rejected planes without VEC4, so the planes
+  // kernel exists for `Vec4` only.
+  if constexpr (Vec4) {
+    if (d->scale_format == ONECAT_NVFP4_SCALES_S6_PLANES) {
+      launch(nvfp4_pf_w2_smem_kernel<true, true>);
+    } else {
+      launch(nvfp4_pf_w2_smem_kernel<true, false>);
+    }
+  } else {
+    launch(nvfp4_pf_w2_smem_kernel<false, false>);
+  }
   return check_kernel_launch("nvfp4_pf_w2_smem_kernel");
 }
 
@@ -441,6 +463,12 @@ namespace nvfp4_moe_detail {
 
 OnecatStatus launch_moe_nvfp4_prefill(const OnecatMoeNvfp4GroupedDesc* d,
                                       int dev_id, cudaStream_t cs) {
+  // The kernels below read the scales in the format the descriptor names; a
+  // layer whose planes they cannot read is rejected before anything runs.
+  if (const OnecatStatus fmt = nvfp4_check_scale_format(
+          d->scale_format, nvfp4_grouped_reads_planes(*d), "nvfp4_prefill");
+      fmt != ONECAT_OK)
+    return fmt;
 #if !defined(ONECAT_TARGET_SM75)
   configure_nvfp4_prefill_smem_once(dev_id);
 #endif

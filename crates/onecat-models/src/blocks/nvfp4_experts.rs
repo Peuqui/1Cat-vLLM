@@ -174,6 +174,7 @@ mod tests {
                     is_w13,
                     layout: target.layout,
                     source_layout: OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW,
+                    scale_format: onecat_ops::ONECAT_NVFP4_SCALES_FP8,
                 },
                 stream,
             )?;

@@ -134,6 +134,7 @@ impl Nvfp4ExpertStage {
                     is_w13: shape.is_w13,
                     layout: target.layout,
                     source_layout,
+                    scale_format: onecat_ops::ONECAT_NVFP4_SCALES_FP8,
                 },
                 stream,
             )?;

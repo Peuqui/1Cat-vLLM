@@ -21,6 +21,8 @@
 #include "moe_nvfp4_src_sm75.cuh"
 #include "moe_skinny_sm75_core.cuh"
 
+#include <type_traits>
+
 namespace onecat::sm75 {
 namespace {
 
@@ -41,6 +43,7 @@ constexpr int kW13Threads = kW13Split * 32;
 // The instance with two token blocks holds three CTAs per SM whatever its
 // registers: its reduction tile takes 17 KiB of shared memory.
 constexpr int kW13Ring = 3;
+constexpr int kW13RingPlanesGeglu = 2;
 constexpr int kW2Ring = 4;
 constexpr int kW2Warps = 4;            // 32-column tiles per CTA
 constexpr int kW2TileStride = 40;      // halves per staged row (16-byte aligned)
@@ -73,6 +76,11 @@ __global__ __launch_bounds__(kW13Threads, kSkinnyW13CtasPerSm) void skinny_w13_a
     const int* __restrict__ gids, const int* __restrict__ goff, int half_tiles,
     int K, int top_k, int groups) {
   constexpr int kTokens = 8 * kTokenBlocks;
+  // The plane source carries one more value per ring entry; with the GeGLU epilogue and two token
+  // blocks three groups in flight spill 40 bytes at 128 registers, two do not.
+  constexpr int kRing = (std::is_same_v<Src, Nvfp4PlanesSrc> && Act::kGeglu && kTokenBlocks == 2)
+                            ? kW13RingPlanesGeglu
+                            : kW13Ring;
   __shared__ float red[kW13Split][2][32][kTokens + 1];
 
   const int tile = blockIdx.x;
@@ -104,7 +112,7 @@ __global__ __launch_bounds__(kW13Threads, kSkinnyW13CtasPerSm) void skinny_w13_a
       row_pointers(x_row, x, slots, rows, K, top_k, lane);
 
       sk::Acc<2, kTokenBlocks> acc = {};
-      sk::mainloop<kW13Split, kW13Ring>(src, x_row, K, k_slice, rows, lane, acc);
+      sk::mainloop<kW13Split, kRing>(src, x_row, K, k_slice, rows, lane, acc);
 
       __syncthreads();  // red of the previous chunk has been consumed
 #pragma unroll
@@ -205,11 +213,11 @@ __global__ __launch_bounds__(kW2Warps * 32, kCtasPerSm) void skinny_w2_kernel(
   }
 }
 
-template <int kTokenBlocks, int kItems, bool IsGeglu>
+template <int kTokenBlocks, int kItems, bool IsGeglu, class Src>
 OnecatStatus launch_w13_act(const OnecatMoeSkinnyNvfp4W13Desc& d,
                             const SkinnyDims& g, cudaStream_t stream) {
   const int half_tiles = g.inter_size >> 5;
-  skinny_w13_act_kernel<kTokenBlocks, kItems, Nvfp4Src, Nvfp4Act<IsGeglu>>
+  skinny_w13_act_kernel<kTokenBlocks, kItems, Src, Nvfp4Act<IsGeglu>>
       <<<dim3(half_tiles, skinny_grid_rows(g.groups, kItems)), kW13Threads, 0,
          stream>>>(
           WeightArgs{static_cast<const uint8_t*>(d.w13_qcodes),
@@ -224,9 +232,13 @@ OnecatStatus launch_w13_act(const OnecatMoeSkinnyNvfp4W13Desc& d,
 template <int kTokenBlocks, int kItems>
 OnecatStatus launch_w13(const OnecatMoeSkinnyNvfp4W13Desc& d, const SkinnyDims& g,
                         int32_t activation, cudaStream_t stream) {
-  return activation == ONECAT_MOE_ACT_GEGLU
-             ? launch_w13_act<kTokenBlocks, kItems, true>(d, g, stream)
-             : launch_w13_act<kTokenBlocks, kItems, false>(d, g, stream);
+  const bool geglu = activation == ONECAT_MOE_ACT_GEGLU;
+  if (d.scale_format == ONECAT_NVFP4_SCALES_S6_PLANES) {
+    return geglu ? launch_w13_act<kTokenBlocks, kItems, true, Nvfp4PlanesSrc>(d, g, stream)
+                 : launch_w13_act<kTokenBlocks, kItems, false, Nvfp4PlanesSrc>(d, g, stream);
+  }
+  return geglu ? launch_w13_act<kTokenBlocks, kItems, true, Nvfp4Src>(d, g, stream)
+               : launch_w13_act<kTokenBlocks, kItems, false, Nvfp4Src>(d, g, stream);
 }
 
 struct W2Strip {
@@ -237,10 +249,10 @@ struct W2Strip {
   int ctas() const { return (tiles + kW2Warps - 1) / kW2Warps; }
 };
 
-template <int kTokenBlocks, int kCtasPerSm, int kItems>
-OnecatStatus launch_w2(const OnecatMoeSkinnyNvfp4W2Desc& d, const SkinnyDims& g,
-                       const W2Strip& strip, cudaStream_t stream) {
-  skinny_w2_kernel<kTokenBlocks, kCtasPerSm, kItems, Nvfp4Src, Nvfp4Epi>
+template <int kTokenBlocks, int kCtasPerSm, int kItems, class Src>
+OnecatStatus launch_w2_src(const OnecatMoeSkinnyNvfp4W2Desc& d, const SkinnyDims& g,
+                           const W2Strip& strip, cudaStream_t stream) {
+  skinny_w2_kernel<kTokenBlocks, kCtasPerSm, kItems, Src, Nvfp4Epi>
       <<<dim3(strip.ctas(), skinny_grid_rows(g.groups, kItems)), kW2Warps * 32,
          0, stream>>>(
           WeightArgs{static_cast<const uint8_t*>(d.w2_qcodes),
@@ -250,6 +262,15 @@ OnecatStatus launch_w2(const OnecatMoeSkinnyNvfp4W2Desc& d, const SkinnyDims& g,
           d.goff, g.hidden_size >> 5, g.inter_size, strip.tiles * 32,
           strip.tile_offset, strip.tiles, g.groups);
   return check_kernel_launch("skinny_w2_kernel(sm75)");
+}
+
+template <int kTokenBlocks, int kCtasPerSm, int kItems>
+OnecatStatus launch_w2(const OnecatMoeSkinnyNvfp4W2Desc& d, const SkinnyDims& g,
+                       const W2Strip& strip, cudaStream_t stream) {
+  return d.scale_format == ONECAT_NVFP4_SCALES_S6_PLANES
+             ? launch_w2_src<kTokenBlocks, kCtasPerSm, kItems, Nvfp4PlanesSrc>(d, g, strip,
+                                                                              stream)
+             : launch_w2_src<kTokenBlocks, kCtasPerSm, kItems, Nvfp4Src>(d, g, strip, stream);
 }
 
 }  // namespace
