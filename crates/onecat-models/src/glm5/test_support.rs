@@ -10,15 +10,17 @@ use onecat_ops::DeviceView;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatStream, Session};
 use onecat_plan::{
-    GlmStageLayers, IndexerOwned, ModelConfig, PersistentScratch, PlaceFn, glm_stage_scratch_bytes,
-    hc_scratch_bytes, kda_scratch_bytes, moe_scratch_bytes, test_env,
+    GlmStageLayers, INDEXER_SCORES_BUDGET_BYTES, IndexerOwned, ModelConfig, PersistentScratch,
+    PlaceFn, glm_stage_scratch_bytes, hc_scratch_bytes, kda_scratch_bytes, mla_scratch_bytes,
+    moe_scratch_bytes, test_env,
 };
 use onecat_weights::{Glm5PackOptions, WeightArena, f32_to_f16, pack_glm5_stage};
 use rayon::prelude::*;
 
 use super::{
-    Glm5HcScratch, Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState, Glm5LayerScratch, Glm5LayerSpec,
-    Glm5MoeScratch, Glm5MoeSpec, Glm5Workspace,
+    Glm5HcScratch, Glm5IndexerScratch, Glm5IndexerSpec, Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState,
+    Glm5LayerScratch, Glm5LayerSpec, Glm5MlaScratch, Glm5MlaSpec, Glm5MoeScratch, Glm5MoeSpec,
+    Glm5Workspace,
 };
 use crate::blocks::scratch_arena::ScratchArena;
 use crate::blocks::{HybridGdnPool, Nvfp4ExpertsPrepack};
@@ -295,6 +297,62 @@ impl Glm5KdaScratch {
     }
 }
 
+impl Glm5MlaScratch {
+    /// `max_context` bounds the positions the indexer scores, `owned` sizes its owned-block lists;
+    /// the indexer's buffers are included.
+    pub(crate) fn new(
+        sess: &Session,
+        spec: &Glm5MlaSpec,
+        max_tokens: i32,
+        max_context: i32,
+        owned: IndexerOwned,
+    ) -> Result<Self> {
+        let (max_pools, score_rows, indexer_bytes) =
+            spec.indexer
+                .scratch_bytes(max_tokens, max_context, INDEXER_SCORES_BUDGET_BYTES, owned);
+        let bytes = mla_scratch_bytes(max_tokens as usize, &spec.dims(), indexer_bytes);
+        let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
+        Self::from_slots(&arena, max_tokens, max_pools, score_rows, owned, &slots)
+    }
+}
+
+impl Glm5IndexerScratch {
+    /// The score buffer takes `INDEXER_SCORES_BUDGET_BYTES`, the share the planner reserved;
+    /// `owned` sizes the owned-block lists for the sequences and context the scratch serves.
+    pub(crate) fn new(
+        sess: &Session,
+        spec: &Glm5IndexerSpec,
+        max_tokens: i32,
+        max_context: i32,
+        owned: IndexerOwned,
+    ) -> Result<Self> {
+        Self::with_scores_budget(
+            sess,
+            spec,
+            max_tokens,
+            max_context,
+            INDEXER_SCORES_BUDGET_BYTES,
+            owned,
+        )
+    }
+
+    /// Like `new` with an explicit byte budget for the pool scores; `pick` scores that many rows
+    /// per pass.
+    pub(crate) fn with_scores_budget(
+        sess: &Session,
+        spec: &Glm5IndexerSpec,
+        max_tokens: i32,
+        max_context: i32,
+        scores_budget_bytes: u64,
+        owned: IndexerOwned,
+    ) -> Result<Self> {
+        let (max_pools, score_rows, bytes) =
+            spec.scratch_bytes(max_tokens, max_context, scores_budget_bytes, owned);
+        let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
+        Self::from_slots(&arena, max_tokens, max_pools, score_rows, owned, &slots)
+    }
+}
+
 impl Glm5LayerScratch {
     /// Without the stage's streams and embedded rows.
     pub(crate) fn new(
@@ -348,6 +406,62 @@ pub(crate) fn mid_activation(gate_up: &[f32], limit: f32) -> Vec<f32> {
         .collect()
 }
 
+/// Deterministic pseudo-random numbers for test inputs.
+pub(crate) struct Lcg(pub(crate) u64);
+
+impl Lcg {
+    pub(crate) fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0 >> 33
+    }
+
+    /// Uniform in `[-0.5, 0.5)`.
+    pub(crate) fn unit(&mut self) -> f32 {
+        (self.next() % 1_000_000) as f32 / 1_000_000.0 - 0.5
+    }
+
+    /// Uniform in `0..bound`.
+    pub(crate) fn below(&mut self, bound: usize) -> usize {
+        (self.next() as usize) % bound
+    }
+
+    /// Fisher-Yates shuffle.
+    pub(crate) fn shuffle<T>(&mut self, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            items.swap(i, self.below(i + 1));
+        }
+    }
+}
+
+pub(crate) fn random_f16(rng: &mut Lcg, count: usize) -> Vec<u16> {
+    (0..count).map(|_| f32_to_f16(rng.unit())).collect()
+}
+
+pub(crate) fn halves(bits: &[u16]) -> Vec<f32> {
+    bits.iter().map(|&b| f16_to_f32(b)).collect()
+}
+
+pub(crate) fn rel_rms(got: &[f32], want: &[f32]) -> f32 {
+    let err: f32 = got.iter().zip(want).map(|(a, b)| (a - b) * (a - b)).sum();
+    let norm: f32 = want.iter().map(|b| b * b).sum();
+    (err / norm).sqrt()
+}
+
+/// Reads `len` elements of a device buffer back to the host.
+pub(crate) fn download<T: Copy + Default>(
+    sess: &Session,
+    buf: impl Into<DevicePtr>,
+    len: usize,
+) -> Result<Vec<T>> {
+    let mut host = vec![T::default(); len];
+    ops_mem::memcpy_d2h_slice_async(&mut host, buf.into(), sess.compute_stream())?;
+    ops_mem::stream_sync(sess.compute_stream())?;
+    Ok(host)
+}
+
 #[test]
 fn e8m0_scales_match_the_kernel_at_the_edges() {
     let v = e8m0_to_f32s(&[0, 1, 127, 254, 255]);
@@ -363,6 +477,11 @@ pub(crate) fn f16_round(x: f32) -> f32 {
     f16_to_f32(f32_to_f16(x))
 }
 
+/// `f16_round` of every value.
+pub(crate) fn f16_rounded(values: Vec<f32>) -> Vec<f32> {
+    values.into_iter().map(f16_round).collect()
+}
+
 pub(crate) fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
@@ -371,4 +490,50 @@ pub(crate) fn sigmoid(x: f32) -> f32 {
 pub(crate) fn rms_norm(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
     let rstd = 1.0 / (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32 + eps).sqrt();
     x.iter().zip(weight).map(|(v, w)| v * rstd * w).collect()
+}
+
+/// `y = W x` for `W` of `[n, k]` row-major, a row per rayon task.
+pub(crate) fn matvec(w: &[f32], x: &[f32], k: usize) -> Vec<f32> {
+    w.par_chunks(k)
+        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+        .collect()
+}
+
+/// The scale the attention multiplies a code with: `dequant_i8x8_fast` rounds it to FP16 while it
+/// is within 1e-4 to 32768.
+fn kernel_scale(scale: f32) -> f32 {
+    if (1e-4..=32768.0).contains(&scale) {
+        f16_to_f32(onecat_weights::f32_to_f16(scale))
+    } else {
+        scale
+    }
+}
+
+/// One cached value as the attention reads it: the code times the scale, rounded to FP16.
+fn dequantised(code: f32, scale: f32) -> f32 {
+    f16_to_f32(onecat_weights::f32_to_f16(code * kernel_scale(scale)))
+}
+
+/// The rows the INT8 cache holds for `row` (FP16 values as f32), read back as the attention
+/// reads them: per 64 values one scale `amax / 127` (1 for an all-zero group), codes rounded to
+/// nearest even, dequantised to FP16. The host mirror of `attn_paged_latent_write_int8` and of
+/// `dequant_i8x8_fast`.
+pub(super) fn int8_group64_roundtrip(row: &[f32]) -> Vec<f32> {
+    row.chunks(onecat_plan::GLM_KV_SCALE_GROUP)
+        .flat_map(|group| {
+            let amax = group.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let (scale, inv_scale) = if amax > 1e-8 {
+                (amax * (1.0 / 127.0), 127.0 / amax)
+            } else {
+                (1.0, 0.0)
+            };
+            group
+                .iter()
+                .map(move |v| {
+                    let code = (v * inv_scale).round_ties_even().clamp(-127.0, 127.0);
+                    dequantised(code, scale)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
