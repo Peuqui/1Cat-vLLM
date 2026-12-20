@@ -4888,6 +4888,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatMoeSkinnyNvfp4W13Desc, vec4_interleaved),
     ),
     (
+        "OnecatMoeSkinnyNvfp4W13Desc",
+        Some("scale_format"),
+        offset_of!(ffi::OnecatMoeSkinnyNvfp4W13Desc, scale_format),
+    ),
+    (
         "OnecatMoeSkinnyNvfp4W2Desc",
         None,
         size_of::<ffi::OnecatMoeSkinnyNvfp4W2Desc>(),
@@ -5016,6 +5021,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatMoeSkinnyNvfp4W2Desc",
         Some("tile_counter_bytes"),
         offset_of!(ffi::OnecatMoeSkinnyNvfp4W2Desc, tile_counter_bytes),
+    ),
+    (
+        "OnecatMoeSkinnyNvfp4W2Desc",
+        Some("scale_format"),
+        offset_of!(ffi::OnecatMoeSkinnyNvfp4W2Desc, scale_format),
     ),
     (
         "OnecatMoeNvfp4GroupedDesc",
@@ -5151,6 +5161,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatMoeNvfp4GroupedDesc",
         Some("activation"),
         offset_of!(ffi::OnecatMoeNvfp4GroupedDesc, activation),
+    ),
+    (
+        "OnecatMoeNvfp4GroupedDesc",
+        Some("scale_format"),
+        offset_of!(ffi::OnecatMoeNvfp4GroupedDesc, scale_format),
     ),
     (
         "OnecatMoeDenseDesc",
