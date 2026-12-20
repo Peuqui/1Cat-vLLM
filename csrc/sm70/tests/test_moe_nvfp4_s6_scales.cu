@@ -5,14 +5,13 @@
 // buffer `inter_slots` must be BYTE-identical, because the planes rebuild exactly
 // the FP8 bytes the raster holds. The planes are built here on the CPU from the
 // raster in the card layout documented in kernels/moe/skinny_moe_nvfp4_s6.cuh
-// (the later repack kernel writes the same bytes).
+// (a repack step that writes the same bytes from the codec layout is not part of this change).
 //
 // Also checks that every call that cannot read planes rejects them with
 // ONECAT_ERR_INVALID_ARG, and that the comparison is sensitive (a corrupted
 // plane word changes the output).
 //
 //   test_moe_nvfp4_s6_scales           byte comparison + rejection checks (CTest)
-//   test_moe_nvfp4_s6_scales --bench   W13 alone in a CUDA graph, FP8 vs planes (us)
 //
 // Runs on Volta cards only (VEC4 kernels); on Turing it reports a skip.
 
@@ -33,7 +32,6 @@
 #include <cstring>
 #include <numeric>
 #include <random>
-#include <string>
 #include <vector>
 
 namespace {
@@ -306,7 +304,8 @@ bool compare_shape(OnecatSession sess, OnecatStream stream, const Shape& sh,
   const int max_tokens = *std::max_element(token_counts.begin(), token_counts.end());
   const size_t plane_size = static_cast<size_t>(sh.E) * (sh.I / 32) *
                             s6_w13_tile_bytes(sh.H / 16);
-  // The planes hold exactly the bytes of the raster.
+  // The planes take a quarter fewer bytes than the raster: 64 + 48 * G bytes per
+  // 64-row tile against 64 * G.
   const size_t raster_size = static_cast<size_t>(sh.E) * sh.I * 2 * (sh.H / 16);
   if (plane_size >= raster_size) {
     std::printf("[FAIL] planes (%zu B) not smaller than the raster (%zu B)\n",
@@ -368,7 +367,8 @@ bool compare_shape(OnecatSession sess, OnecatStream stream, const Shape& sh,
   return true;
 }
 
-bool check_rejections(OnecatSession sess, OnecatStream stream) {
+// `turing`: the library has no plane kernel, so even the otherwise valid W13 call is rejected.
+bool check_rejections(OnecatSession sess, OnecatStream stream, bool turing) {
   const Shape sh{16, 4096, 2048};
   using onecat::sm70::nvfp4_moe_detail::s6_w13_tile_bytes;
   Weights w(sess, sh,
@@ -379,6 +379,10 @@ bool check_rejections(OnecatSession sess, OnecatStream stream) {
   OnecatMoeSkinnyNvfp4W13Desc d =
       make_desc(w, r, rd, 1, w.planes.ptr, ONECAT_NVFP4_SCALES_S6_PLANES);
 
+  if (turing) {
+    expect_rejected(onecat_moe_skinny_nvfp4_w13_swiglu(&d, stream),
+                    "w13 planes on the Turing library (valid shape, VEC4, M 1)");
+  }
   OnecatMoeSkinnyNvfp4W13Desc bad = d;
   bad.scale_format = 7;
   expect_rejected(onecat_moe_skinny_nvfp4_w13_swiglu(&bad, stream),
@@ -438,94 +442,32 @@ bool check_rejections(OnecatSession sess, OnecatStream stream) {
   return true;
 }
 
-// ---- microbenchmark: W13 alone in a CUDA graph --------------------------------
-
-template <typename Fn>
-bool time_graph(OnecatSession sess, OnecatStream stream, uint64_t key, int warmup,
-                int reps, Fn&& launch, std::vector<double>& us) {
-  CHECK_OK(launch());
-  CHECK_OK(onecat_stream_sync(stream));
-  OnecatGraphCache cache = nullptr;
-  CHECK_OK(onecat_graph_cache_create(sess, &cache));
-  CHECK_OK(onecat_graph_begin_capture(cache, stream));
-  CHECK_OK(launch());
-  CHECK_OK(onecat_graph_end_capture(cache, key, stream));
-  for (int i = 0; i < warmup; ++i) CHECK_OK(onecat_graph_launch(cache, key, stream));
-  CHECK_OK(onecat_stream_sync(stream));
-  OnecatEvent a = nullptr, b = nullptr;
-  CHECK_OK(onecat_event_create(sess, true, &a));
-  CHECK_OK(onecat_event_create(sess, true, &b));
-  us.clear();
-  for (int i = 0; i < reps; ++i) {
-    CHECK_OK(onecat_event_record(a, stream));
-    CHECK_OK(onecat_graph_launch(cache, key, stream));
-    CHECK_OK(onecat_event_record(b, stream));
-    CHECK_OK(onecat_event_sync(b));
-    float t = 0;
-    CHECK_OK(onecat_event_elapsed_us(a, b, &t));
-    us.push_back(t);
-  }
-  onecat_event_destroy(a);
-  onecat_event_destroy(b);
-  onecat_graph_cache_destroy(cache);
-  std::sort(us.begin(), us.end());
-  return true;
-}
-
-bool bench(OnecatSession sess, OnecatStream stream) {
-  using onecat::sm70::nvfp4_moe_detail::s6_w13_tile_bytes;
-  const Shape sh{288, 4096, 2048};
-  Weights w(sess, sh,
-            static_cast<size_t>(sh.E) * (sh.I / 32) * s6_w13_tile_bytes(sh.H / 16), 8);
-  if (!setup_weights(sess, stream, w, 77, 8)) return false;
-  uint64_t key = 1;
-  for (int M : {1, 2, 8}) {
-    Rng rng(900u + static_cast<uint64_t>(M));
-    const Routing r = make_routing(M, sh.E, rng);
-    RoutingDev rd(sess, r, sh.I);
-    if (!upload_routing(r, rd, stream)) return false;
-    for (int fmt = 0; fmt < 2; ++fmt) {
-      const OnecatMoeSkinnyNvfp4W13Desc d =
-          make_desc(w, r, rd, M, fmt ? w.planes.ptr : w.fp8.ptr, fmt);
-      std::vector<double> us;
-      if (!time_graph(sess, stream, key++, 50, 300,
-                      [&] { return onecat_moe_skinny_nvfp4_w13_swiglu(&d, stream); },
-                      us))
-        return false;
-      std::printf("BENCH M=%d %-6s median %.2f us  p10 %.2f  p90 %.2f  min %.2f  max %.2f (n=%zu)\n",
-                  M, fmt ? "S6" : "FP8", us[us.size() / 2], us[us.size() / 10],
-                  us[us.size() * 9 / 10], us.front(), us.back(), us.size());
-    }
-  }
-  return true;
-}
-
 }  // namespace
 
-int main(int argc, char** argv) {
+int main() {
   OnecatDeviceInfo info{};
   if (onecat_device_query(0, &info) != ONECAT_OK) return 1;
   std::printf("Device 0: %s (sm_%d%d)\n", info.name, info.sm_major, info.sm_minor);
-  if (info.sm_major * 10 + info.sm_minor >= 75) {
-    std::printf("SKIP: the plane kernels exist for Volta cards only\n");
-    return 0;
-  }
+  const bool turing = info.sm_major * 10 + info.sm_minor >= 75;
   OnecatSession sess = nullptr;
   if (onecat_session_create(0, &sess) != ONECAT_OK) {
     std::fprintf(stderr, "onecat_session_create failed: %s\n", onecat_last_error());
     return 1;
   }
   OnecatStream stream = onecat_session_compute_stream(sess);
-  if (argc == 2 && std::strcmp(argv[1], "--bench") == 0) {
-    const bool ok = bench(sess, stream);
+  if (turing) {
+    // The plane kernels exist for Volta only: every plane call must be rejected.
+    check_rejections(sess, stream, true);
     onecat_session_destroy(sess);
-    return ok ? 0 : 1;
+    std::printf(g_failures == 0 ? "ALL PASSED (Turing: plane calls rejected)\n" : "FAILURES: %d\n",
+                g_failures);
+    return g_failures == 0 ? 0 : 1;
   }
   // GLM shape (K_ITERS 0 instance), then a Qwen4-like shape (FP8: K_ITERS 8
   // instance; planes always take the runtime-K one).
   compare_shape(sess, stream, {288, 4096, 2048}, {1, 2, 8, 9, 64, 512}, 11);
   compare_shape(sess, stream, {64, 2048, 512}, {1, 8, 9, 64, 512}, 22);
-  check_rejections(sess, stream);
+  check_rejections(sess, stream, false);
   onecat_session_destroy(sess);
   std::printf(g_failures == 0 ? "ALL PASSED\n" : "FAILURES: %d\n", g_failures);
   return g_failures == 0 ? 0 : 1;

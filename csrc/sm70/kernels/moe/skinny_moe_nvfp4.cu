@@ -449,14 +449,18 @@ constexpr W13Vec4Variant w13_vec4_variant() {
 // compiled for the shape, and w13_vec4_resident_blocks reads what all of them
 // compiled to. Scale planes have the runtime-K instance only: the H 2048 /
 // top-8 specialisation spills two registers with planes (lmem must stay 0).
+// The Turing library has none: `reads_planes` rejects planes there first.
 constexpr W13Vec4Variant kW13Vec4Variants[] = {
     w13_vec4_variant<8, 8, ONECAT_NVFP4_SCALES_FP8>(),
     w13_vec4_variant<10, 10, ONECAT_NVFP4_SCALES_FP8>(),
-    w13_vec4_variant<0, 0, ONECAT_NVFP4_SCALES_FP8>(),
-    w13_vec4_variant<0, 0, ONECAT_NVFP4_SCALES_S6_PLANES>()};
+#if !defined(ONECAT_TARGET_SM75)
+    w13_vec4_variant<0, 0, ONECAT_NVFP4_SCALES_S6_PLANES>(),
+#endif
+    w13_vec4_variant<0, 0, ONECAT_NVFP4_SCALES_FP8>()};
 static_assert(std::end(kW13Vec4Variants)[-1].hidden == 0 &&
-                  std::end(kW13Vec4Variants)[-2].hidden == 0,
-              "each scale format ends in a variant that serves every shape");
+                  std::end(kW13Vec4Variants)[-1].scale_format ==
+                      ONECAT_NVFP4_SCALES_FP8,
+              "the last variant serves every shape of the FP8 raster");
 
 inline const W13Vec4Variant& w13_vec4_variant_for(int32_t hidden,
                                                   int32_t top_k,
