@@ -183,6 +183,8 @@ struct Sequence {
     /// The two best logits behind each token (`None` when the rig does not read the margins).
     tops: Vec<Option<Top2>>,
     drafts: Option<Vec<i32>>,
+    /// Every block of drafts the drafter gave, in order (what a change of the drafter must not alter).
+    draft_log: Vec<Vec<i32>>,
 }
 
 impl Sequence {
@@ -192,6 +194,7 @@ impl Sequence {
             prompt_len: prompt.len(),
             tokens: vec![first],
             tops: vec![rig.prefill_top],
+            draft_log: drafts.iter().cloned().collect(),
             drafts,
         })
     }
@@ -216,6 +219,7 @@ impl Sequence {
         self.tokens.extend_from_slice(&result.tokens[..kept]);
         self.tops
             .extend((0..kept).map(|row| result.margins.get(row).copied()));
+        self.draft_log.extend(result.drafts.iter().cloned());
         self.drafts = result.drafts;
         Ok((kept, result.times))
     }
@@ -296,6 +300,8 @@ struct PromptRun {
     /// logits behind each.
     tokens: Vec<i32>,
     gaps: Vec<Option<f32>>,
+    /// The drafts of every round, as the drafter gave them.
+    drafts: Vec<Vec<i32>>,
 }
 
 impl PromptRun {
@@ -362,6 +368,7 @@ fn run_prompt(
         ended: false,
         tokens: Vec::new(),
         gaps: Vec::new(),
+        drafts: Vec::new(),
     };
     while sequence.tokens.len() < GENERATED + 1 {
         let verify_k = policy.verify_k_for(&[SLOT])?;
@@ -374,6 +381,7 @@ fn run_prompt(
     run.ended = sequence.tokens.iter().any(|t| end_ids.contains(t));
     run.gaps = sequence.tops.iter().map(|top| top.map(|t| t.gap)).collect();
     run.tokens = sequence.tokens;
+    run.drafts = sequence.draft_log;
     Ok(run)
 }
 
@@ -497,6 +505,7 @@ fn write_texts(
         writeln!(out, "### {form} | {}", run.label)?;
         writeln!(out, "prompt: {:?}", run.prompt)?;
         writeln!(out, "tokens: {:?}", run.tokens)?;
+        writeln!(out, "drafts: {:?}", run.drafts)?;
         writeln!(out, "gaps: {}", gaps.join(" "))?;
         writeln!(out, "text: {text:?}")?;
     }
