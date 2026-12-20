@@ -392,6 +392,7 @@ impl MuseGlimmerRank {
                     df_steps,
                     target_layer_ids: None,
                     mask_token_id: None,
+                    external_aux_taps: false,
                     draft_head_mode: DFlash2DraftHeadMode::QpnOrCertify,
                     mlp_down_row_scale_floor: model_cfg.family.dflash2_mlp_down_row_scale_floor(),
                 },

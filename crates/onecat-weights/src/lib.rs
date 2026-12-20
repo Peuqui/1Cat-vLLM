@@ -107,7 +107,7 @@ pub use pack_engram::{
 };
 pub use pack_gemma4::{Gemma4PackMeta, Gemma4PackOptions, pack_gemma4_to_onecw};
 pub use pack_glm5::{Glm5PackOptions, pack_glm5_stage};
-pub use pack_glm5_drafter::{GLM5_DRAFTER_EMBEDDING, pack_glm5_drafter};
+pub use pack_glm5_drafter::pack_glm5_drafter;
 pub use pack_inkling2::{Inkling2PackOptions, pack_inkling2_to_onecw};
 pub use pack_mistral5::{Mistral5PackOptions, pack_mistral5_to_onecw, shard_gdp_householder_rows};
 pub use pack_muse_glimmer::{

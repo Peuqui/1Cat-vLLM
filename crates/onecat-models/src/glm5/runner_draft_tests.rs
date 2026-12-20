@@ -5,7 +5,17 @@
 
 use std::path::PathBuf;
 
-use onecat_plan::{DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DrafterPlan, KvCodecKind};
+use anyhow::Result;
+use onecat_ops::mem as ops_mem;
+use onecat_ops::{DevicePtr, stream_sync};
+use onecat_plan::{
+    DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DrafterPlan, GLM5_DRAFTER_EMBEDDING, KvCodecKind,
+    test_env,
+};
+use onecat_weights::WeightArena;
+
+use super::runner_draft::drafter_load_options;
+use super::test_support::session;
 
 use crate::blocks::{
     DEFAULT_SELECTOR_TOP_K, DFlash2Meta, SelectorBufferBytes, df_kv_bytes_per_block,
@@ -16,7 +26,8 @@ fn glm_drafter() -> (DrafterPlan, DFlash2Meta) {
     let tap_layers = vec![5, 14, 24, 33, 42];
     let plan = DrafterPlan {
         dir: PathBuf::new(),
-        arena_bytes: 3_611_986_944,
+        arena_bytes: 3_610_938_368,
+        embedding_bytes: 1_268_776_960,
         num_layers: 5,
         hidden_size: 4096,
         intermediate_size: 12288,
@@ -53,7 +64,7 @@ fn the_planned_engine_scratch_is_the_engines_estimate_plus_its_workspace() {
     for (max_batch, max_step_tokens) in [(1, 64), (1, 1024), (2, 1024), (4, 2048)] {
         assert_eq!(
             plan.engine_scratch_bytes(max_batch, max_step_tokens),
-            (meta.estimate_scratch_vram_bytes(1, max_batch, max_step_tokens)
+            (meta.estimate_scratch_vram_bytes(1, max_batch, max_step_tokens, true)
                 + DRAFT_WORKSPACE_BYTES
                 + SelectorBufferBytes::new(
                     max_batch,
@@ -89,4 +100,42 @@ fn the_planned_ring_is_the_engines_block_size_times_the_ring_blocks() {
         plan.ring_kv_bytes(slots, 7),
         Some((blocks * per_block) as u64)
     );
+}
+
+/// The planner leaves `embedding_bytes` off the card with `--embed-on-host`; the loader must take
+/// exactly those bytes out of the drafter's VRAM arena, and the rows must still read the same.
+#[test]
+#[ignore = "needs GLM_DFLASH2_PACK_DIR (the packed drafter) and a card (GLM5_TEST_GPU)"]
+fn the_drafters_embedding_leaves_the_vram_arena_by_the_planned_bytes() -> Result<()> {
+    let dir = test_env::require_path("GLM_DFLASH2_PACK_DIR")?;
+    let sess = session()?;
+    let (plan, _) = glm_drafter();
+    let on_card = WeightArena::load_rank(&sess, None, &dir, 0, 1, &drafter_load_options(false))?;
+    let on_host = WeightArena::load_rank(&sess, None, &dir, 0, 1, &drafter_load_options(true))?;
+    assert_eq!(
+        on_card.arena_bytes() as u64 - on_host.arena_bytes() as u64,
+        plan.embedding_bytes
+    );
+    assert_eq!(on_card.arena_bytes() as u64, plan.arena_bytes);
+    assert_eq!(on_host.arena_bytes() as u64, plan.vram_arena_bytes(true));
+
+    // The rows the drafter reads: the first, one in the middle and the last of the table.
+    let row_bytes = 4096 * 2;
+    let rows = plan.embedding_bytes as usize / row_bytes;
+    let stream = sess.compute_stream();
+    let read = |arena: &WeightArena, row: usize| -> Result<Vec<u8>> {
+        let (_, base) = arena.get(GLM5_DRAFTER_EMBEDDING)?;
+        let mut out = vec![0u8; row_bytes];
+        ops_mem::memcpy_d2h_slice_async(
+            &mut out,
+            DevicePtr::from_raw(base.wrapping_byte_add(row * row_bytes)),
+            stream,
+        )?;
+        stream_sync(stream)?;
+        Ok(out)
+    };
+    for row in [0, rows / 2, rows - 1] {
+        assert_eq!(read(&on_card, row)?, read(&on_host, row)?, "row {row}");
+    }
+    Ok(())
 }

@@ -21,14 +21,12 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail, ensure};
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{
-    DeviceBuffer, DeviceMutPtr, DevicePtr, Event, GraphCache, OnecatStream, PinnedBuf, Session,
-};
+use onecat_ops::{DeviceBuffer, DevicePtr, Event, GraphCache, OnecatStream, PinnedBuf, Session};
 use onecat_plan::{
-    DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DraftRingLayout, KvCodecKind, ModelFamily,
-    blocks_for_context,
+    DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DraftRingLayout, GLM5_DRAFTER_EMBEDDING, KvCodecKind,
+    ModelFamily, blocks_for_context,
 };
-use onecat_weights::{GLM5_DRAFTER_EMBEDDING, LoadOptions, WeightArena};
+use onecat_weights::{LoadOptions, WeightArena};
 
 use super::Glm5Runner;
 use crate::blocks::{
@@ -52,6 +50,8 @@ pub(super) struct DraftSetup {
     pub(super) ring_slots: usize,
     /// Drafts per round (the plan's `mtp_steps`); a verify step has one token more.
     pub(super) draft_steps: usize,
+    /// The embedding table of the pack stays in mapped host RAM (`--embed-on-host`).
+    pub(super) embedding_on_host: bool,
 }
 
 /// A verify step whose context the drafter commits after its forward.
@@ -90,14 +90,31 @@ pub(super) struct Glm5Draft {
     staged: Option<StagedVerify>,
 }
 
+/// How the drafter pack is loaded: the embedding table in mapped host RAM when the plan keeps it
+/// off the card (`DrafterPlan::embedding_on_host`).
+pub(super) fn drafter_load_options(embedding_on_host: bool) -> LoadOptions {
+    LoadOptions {
+        strict_plan: false,
+        host_resident: if embedding_on_host {
+            vec![GLM5_DRAFTER_EMBEDDING.to_string()]
+        } else {
+            Vec::new()
+        },
+        ..LoadOptions::default()
+    }
+}
+
 impl Glm5Draft {
     pub(super) fn load(sess: &Session, setup: DraftSetup, dir: &Path) -> Result<Self> {
         let stream = sess.compute_stream();
-        let options = LoadOptions {
-            strict_plan: false,
-            ..LoadOptions::default()
-        };
-        let arena = WeightArena::load_rank(sess, None, dir, 0, 1, &options)?;
+        let arena = WeightArena::load_rank(
+            sess,
+            None,
+            dir,
+            0,
+            1,
+            &drafter_load_options(setup.embedding_on_host),
+        )?;
         let meta = detect_dflash2_meta(&arena, stream)?
             .with_context(|| format!("{} holds no DFlash2 metadata", dir.display()))?;
         ensure!(
@@ -140,6 +157,7 @@ impl Glm5Draft {
             target_layer_ids: None,
             mask_token_id: None,
             draft_head_mode: DFlash2DraftHeadMode::HotNvfp4OrFp16,
+            external_aux_taps: true,
             mlp_down_row_scale_floor: ModelFamily::Glm5Next.dflash2_mlp_down_row_scale_floor(),
         };
         let engine = SharedDFlash2Engine::init(sess, &arena, &meta, host, stream)?;
@@ -421,23 +439,13 @@ impl Glm5Runner {
             .scratch
             .aux_taps()
             .context("the last stage holds no taps")?;
-        ensure!(
-            taps.plan().held() == draft.engine.d_aux_taps.len(),
-            "the stage holds {} taps, the drafter reads {}",
-            taps.plan().held(),
-            draft.engine.d_aux_taps.len()
-        );
-        let row_bytes = draft.setup.hidden_size as usize * 2;
-        for (slot, dst) in draft.engine.d_aux_taps.iter().enumerate() {
-            ops_mem::memcpy_d2d_async(
-                DeviceMutPtr::from_buf(dst),
-                taps.slot(slot)?,
-                count * row_bytes,
-                stream,
-            )?;
-        }
-        draft.engine.populate_context_kv(
+        // The drafter reads the stage's own tap buffers: no copy of the first `count` rows.
+        let tap_buffers = (0..taps.plan().held())
+            .map(|slot| taps.slot(slot))
+            .collect::<Result<Vec<_>>>()?;
+        draft.engine.populate_context_kv_from_external_taps(
             sess,
+            &tap_buffers,
             count as i32,
             DevicePtr::from_buf(&draft.d_ctx_positions),
             DevicePtr::from_buf(&draft.d_ctx_rows),

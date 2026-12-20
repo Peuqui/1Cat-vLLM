@@ -2,7 +2,7 @@
 // Real-data test of the GLM-5.3-Flash drafter pack: `#[ignore]`d, it needs the checkpoint, the
 // drafter and an output folder (the pack is 3.6 GB).
 
-use onecat_plan::test_env;
+use onecat_plan::{GLM5_DRAFTER_EMBEDDING, test_env};
 
 use super::*;
 use crate::onecw_writer::OnecwFile;
