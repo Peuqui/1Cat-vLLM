@@ -19,7 +19,7 @@ use onecat_ops::{
 };
 
 use crate::LinearWeight;
-use crate::blocks::dflash2::forward as shared;
+use crate::blocks::dflash2::forward::{self as shared, silu_mul_with_row_scales};
 use crate::blocks::require_comm;
 
 use super::Qwen4MoeRank;
@@ -600,16 +600,14 @@ impl Qwen4MoeRank {
                     ws_bytes,
                     stream,
                 )?;
-                ops_spec::spec_silu_mul_sm70(
-                    &ops_spec::SiluMulArgs::new(
-                        DevicePtr::from_buf(&df.d_draft_gate_up),
-                        DeviceMutPtr::from_buf(&df.d_draft_mlp_mid),
-                        DeviceMutPtr::from_buf(&df.d_draft_row_scales),
-                        &df.d_draft_silu_scratch,
-                        num_tokens,
-                        s.inter_local,
-                        shared::DFLASH_SM70_GATE_UP_INPUT_SCALE,
-                    ),
+                silu_mul_with_row_scales(
+                    &df.d_draft_gate_up,
+                    &df.d_draft_mlp_mid,
+                    &df.d_draft_row_scales,
+                    &df.d_draft_silu_scratch,
+                    num_tokens,
+                    s.inter_local,
+                    s.mlp_down_row_scale_floor,
                     stream,
                 )?;
             }

@@ -13,7 +13,6 @@ use onecat_sys::ffi::{
 use onecat_sys::{Session, check, ffi};
 
 use crate::mem::{DeviceMutPtr, DevicePtr};
-use onecat_sys::DeviceBuffer;
 
 // ============================================================================
 // Token Sampler
@@ -154,6 +153,10 @@ pub fn spec_rmsnorm_f32_res(desc: &OnecatSpecRmsNormResDesc, stream: OnecatStrea
 /// `scratch` is the caller's own device memory of at least `silu_mul_scratch_bytes(num_tokens, n_cols)`
 /// bytes; the op keeps no global state, so every stream or session that can run it concurrently on a
 /// card passes its own.
+///
+/// The row scale is at least `min_row_scale` (a power of 2, `>= 1`): a larger floor leaves the
+/// following GEMM `min_row_scale` times more FP16 headroom on its output at the price of resolution
+/// below `6e-5 * min_row_scale`.
 #[derive(Debug, Copy, Clone)]
 pub struct SiluMulArgs {
     pub gate_up: DevicePtr,
@@ -164,30 +167,7 @@ pub struct SiluMulArgs {
     pub num_tokens: i32,
     pub n_cols: i32,
     pub gate_up_scale: f32,
-}
-
-impl SiluMulArgs {
-    /// The scratch is the whole of `scratch` (sized with `silu_mul_scratch_bytes`).
-    pub fn new(
-        gate_up: DevicePtr,
-        out: DeviceMutPtr,
-        out_row_scales: DeviceMutPtr,
-        scratch: &DeviceBuffer,
-        num_tokens: i32,
-        n_cols: i32,
-        gate_up_scale: f32,
-    ) -> Self {
-        Self {
-            gate_up,
-            out,
-            out_row_scales,
-            scratch: DeviceMutPtr::from_buf(scratch),
-            scratch_bytes: scratch.len(),
-            num_tokens,
-            n_cols,
-            gate_up_scale,
-        }
-    }
+    pub min_row_scale: f32,
 }
 
 #[inline]
@@ -202,6 +182,7 @@ pub fn spec_silu_mul_sm70(args: &SiluMulArgs, stream: OnecatStream) -> Result<()
             args.num_tokens,
             args.n_cols,
             args.gate_up_scale,
+            args.min_row_scale,
             stream,
         )
     })?;
