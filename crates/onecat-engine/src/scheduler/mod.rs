@@ -16,6 +16,9 @@ mod preempt;
 pub(crate) mod prefix;
 mod spec_cost;
 mod tail_snapshot;
+mod throughput_controller;
+#[cfg(test)]
+mod throughput_controller_tests;
 mod verify_policy;
 mod vision_prefix;
 
@@ -52,6 +55,7 @@ pub use self::policy::{
     AdmissionWatermark, SchedulePolicy, SchedulerMetricsSnapshot, SchedulerPhase,
 };
 pub(crate) use self::prefix::DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS;
+pub use self::throughput_controller::ThroughputController;
 pub use self::verify_policy::VerifyWidthPolicy;
 
 /// `(temp_seq_id, gdn_slot, kv_slots, block_table, hicache_evicts)` for an isolated embed step.
