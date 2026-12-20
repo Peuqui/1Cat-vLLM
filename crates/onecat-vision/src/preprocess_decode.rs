@@ -23,6 +23,13 @@ pub(crate) fn validate_image_dims(width: usize, height: usize) -> Result<()> {
     if width > MAX_IMAGE_DIM as usize || height > MAX_IMAGE_DIM as usize {
         bail!("image dimensions {width}x{height} exceed maximum allowed dimension {MAX_IMAGE_DIM}");
     }
+    validate_pixel_count(width, height)
+}
+
+/// Validates only the total pixel budget (`MAX_IMAGE_PIXELS`), without the per-side cap, for sizes
+/// derived from a source image (a canvas rounded up to its alignment, a resize target). Images
+/// from a client are still refused above `MAX_IMAGE_DIM` per side when they are decoded.
+pub(crate) fn validate_pixel_count(width: usize, height: usize) -> Result<()> {
     let pixels = (width as u64)
         .checked_mul(height as u64)
         .context("image pixel count overflow")?;

@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 
+[features]
+# Test fixtures for the tests of other crates.
+test-support = []
+
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
