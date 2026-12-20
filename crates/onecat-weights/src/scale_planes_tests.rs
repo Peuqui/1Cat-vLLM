@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Round trips and rejections of the six-bit scale planes; the real-pack test needs `GLM_PACKS_DIR`.
+// Round trips and rejections of the six-bit scale planes; the real-pack test is `#[ignore]`d and
+// needs `GLM_PACKS_DIR`.
 
 use super::*;
 use crate::onecw_writer::OnecwFile;
@@ -110,6 +111,36 @@ fn bytes_from_0x7f_on_are_rejected() {
 }
 
 #[test]
+fn damaged_planes_fail_instead_of_wrapping() {
+    // One row of four groups: base 0xFF plus any delta leaves the byte range.
+    let mut planes = encode_scale_planes(&[10u8, 11, 12, 13], 1, 1, 4).unwrap();
+    planes[0] = 0xFF;
+    assert!(decode_scale_planes(&planes, 1, 1, 4).is_err());
+    // A base that fits but pushes base + delta to the e4m3 NaN byte 0x7F is refused too.
+    planes[0] = 0x7F - 1;
+    planes[1] = 0x01; // group 0 gets delta 1, 0x7E + 1 = 0x7F
+    assert!(decode_scale_planes(&planes, 1, 1, 4).is_err());
+}
+
+#[test]
+fn a_shape_whose_byte_count_overflows_is_refused() {
+    assert!(decode_scale_planes(&[], usize::MAX, 1, 4).is_err());
+    assert!(encode_scale_planes(&[], usize::MAX, 1, 4).is_err());
+}
+
+#[test]
+fn a_row_count_whose_products_overflow_is_refused() {
+    // 3 * groups overflows.
+    assert!(plane_bytes_per_expert(2, usize::MAX - 3).is_err());
+    // rows * per_row overflows.
+    assert!(plane_bytes_per_expert(usize::MAX, 4).is_err());
+    // The raw layout fits (7 bytes per row of 8 groups) but the raster rows * groups does not.
+    assert!(plane_bytes_per_expert(1 << 61, 8).is_ok());
+    assert!(encode_scale_planes(&[], 1, 1 << 61, 8).is_err());
+    assert!(decode_scale_planes(&[], 1, 1 << 61, 8).is_err());
+}
+
+#[test]
 fn shapes_and_lengths_are_checked() {
     assert!(plane_bytes_per_expert(4, 6).is_err());
     assert!(encode_scale_planes(&[0u8; 12], 1, 2, 6).is_err());
@@ -117,14 +148,13 @@ fn shapes_and_lengths_are_checked() {
     assert!(decode_scale_planes(&[0u8; 7], 1, 2, 4).is_err());
 }
 
-/// Layer 43 `w2` of the finished stage-4 pack (`GLM_PACKS_DIR/stage4/rank0.1cw`, read-only; skipped
-/// when unset) holds the widest row span of all 84 GLM-5.3 expert scale tensors (56); it survives
-/// the round trip byte for byte.
+/// Layer 43 `w2` of a finished GLM-5.3 PP5 pack (`GLM_PACKS_DIR/stage4/rank0.1cw`, read-only) holds
+/// the widest row span of the expert scales (56); this one tensor survives the round trip byte for
+/// byte. Ignored without the pack, so that a green run never means "nothing was checked".
 #[test]
+#[ignore = "needs GLM_PACKS_DIR: the finished six-bit GLM-5.3 PP5 packs (stage4/rank0.1cw)"]
 fn real_pack_widest_scales_round_trip() {
-    let Some(packs) = std::env::var_os("GLM_PACKS_DIR") else {
-        return;
-    };
+    let packs = std::env::var_os("GLM_PACKS_DIR").expect("GLM_PACKS_DIR must be set");
     let file = OnecwFile::open(&std::path::Path::new(&packs).join("stage4/rank0.1cw")).unwrap();
     let name = "layers.43.mlp.experts.w2.weight_scale";
     let shape: Vec<usize> = file
