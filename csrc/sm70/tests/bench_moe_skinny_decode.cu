@@ -1,31 +1,29 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// Measurement (not a correctness test): the single-pass skinny NVFP4 MoE decode path
-// (compact plan, W13 + SwiGLU, W2 + reduce, shared add) with the GLM-5.3-Flash shapes,
-// on one card, at 1 .. 512 token rows (the decode range of the path), with the FP8
-// scale raster.
+// Measurement (not a correctness test): the single-pass skinny NVFP4 MoE decode
+// path (compact plan, W13 + SwiGLU, W2 + reduce, shared add) with the
+// GLM-5.3-Flash shapes, on one card, at 1 .. 512 token rows (the decode range of
+// the path), with the FP8 scale raster.
 //
-// Why a separate tool: the decode kernels read a new expert per routed slot, so their
-// time depends on the number of DISTINCT experts of a call, not on the row count. The
-// tool replays real routings (`--routes`) or draws random ones, times every call as a
-// CUDA graph and prints the distinct experts and the weight bytes it reads, so the
-// result can be put against the DRAM roof. `--eager` launches each call once without a
-// graph (for ncu); `--dump` writes the outputs for a byte-wise A/B between two builds.
+// Why a separate tool: the decode kernels read a new expert per routed slot, so
+// their time depends on the number of DISTINCT experts of a call, not on the
+// row count. The tool replays real routings (`--routes`) or draws random ones,
+// times every call as a CUDA graph and prints the distinct experts and the
+// weight bytes it reads, so the result can be put against the DRAM roof.
+// `--eager` launches each call once without a graph (for ncu); `--dump` writes
+// the outputs for a byte-wise A/B between two builds.
 //
-// Weights are reproducible random bytes in the packed format (the time does not depend
-// on the values); the outputs are only compared against another build of the same tool.
+// Weights are reproducible random bytes in the packed format (the time does not
+// depend on the values); the outputs are only compared against another build of
+// the same tool.
 //
-// Usage: bench_moe_skinny_decode [--routes file] [--rows R] [--calls N] [--reps n]
-//                                [--eager] [--dump file] [--shape H I E K]
-//                                [--device N]
-// Routes file: one call per line, `<rows> <id>,<id>,...` (rows * K ids, token-major).
+// Usage: bench_moe_skinny_decode [--routes file] [--rows R] [--calls N]
+//                                [--reps n] [--eager] [--dump file]
+//                                [--shape H I E K] [--device N]
+// Routes file: one call per line, `<rows> <id>,<id>,...` (rows * K ids,
+// token-major).
 
-#include "onecat/ops.h"
-#include "onecat/runtime.h"
-#include "onecat/types.h"
-
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include "moe_nvfp4_fixture.cuh"
 
 #include <algorithm>
 #include <cstdint>
@@ -42,89 +40,13 @@
 
 namespace {
 
+using namespace moe_fixture;
+
 int kHidden = 4096;  // GLM-5.3-Flash config.json
 int kInter = 2048;
 int kExperts = 288;
 int kTopK = 8;
 constexpr size_t kWorkspaceBytes = 512ull << 20;
-
-#define CHECK_OK(expr)                                                         \
-  do {                                                                         \
-    OnecatStatus _st = (expr);                                                 \
-    if (_st != ONECAT_OK) {                                                    \
-      std::fprintf(stderr, "[FAIL] %s:%d %s -> %d '%s'\n", __FILE__, __LINE__, \
-                   #expr, static_cast<int>(_st), onecat_last_error());         \
-      std::exit(1);                                                            \
-    }                                                                          \
-  } while (0)
-
-#define CHECK_CU(expr)                                                     \
-  do {                                                                     \
-    cudaError_t _e = (expr);                                               \
-    if (_e != cudaSuccess) {                                               \
-      std::fprintf(stderr, "[FAIL] %s:%d %s -> %s\n", __FILE__, __LINE__,  \
-                   #expr, cudaGetErrorString(_e));                         \
-      std::exit(1);                                                        \
-    }                                                                      \
-  } while (0)
-
-__device__ uint64_t mix64(uint64_t z) {
-  z += 0x9E3779B97F4A7C15ull;
-  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-  z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-  return z ^ (z >> 31);
-}
-
-__global__ void fill_bytes_kernel(uint8_t* p, size_t n, uint32_t seed) {
-  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-  for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-       i < n; i += stride) {
-    p[i] = static_cast<uint8_t>(mix64(i ^ (static_cast<uint64_t>(seed) << 32)));
-  }
-}
-
-template <typename T>
-__global__ void fill_uniform_kernel(T* p, size_t n, uint32_t seed, float lo,
-                                    float hi) {
-  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-  for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
-       i < n; i += stride) {
-    const uint64_t h = mix64(i ^ (static_cast<uint64_t>(seed) << 32));
-    const float v = lo + (hi - lo) * (static_cast<float>(h >> 40) * (1.0f / 16777216.0f));
-    if constexpr (sizeof(T) == 2) {
-      p[i] = __float2half(v);
-    } else {
-      p[i] = v;
-    }
-  }
-}
-
-struct DevBuf {
-  OnecatSession sess;
-  void* ptr = nullptr;
-  size_t bytes;
-  DevBuf(OnecatSession s, size_t n) : sess(s), bytes(n) {
-    if (onecat_vram_alloc(sess, n, &ptr) != ONECAT_OK) {
-      std::fprintf(stderr, "vram_alloc(%zu) failed: %s\n", n, onecat_last_error());
-      std::exit(2);
-    }
-  }
-  ~DevBuf() { onecat_vram_free(sess, ptr); }
-  DevBuf(const DevBuf&) = delete;
-  DevBuf& operator=(const DevBuf&) = delete;
-};
-
-uint32_t g_seed = 1;
-
-void fill_bytes(void* p, size_t n) {
-  fill_bytes_kernel<<<4096, 256>>>(static_cast<uint8_t*>(p), n, g_seed++);
-  CHECK_CU(cudaGetLastError());
-}
-template <typename T>
-void fill_uniform(void* p, size_t n, float lo, float hi) {
-  fill_uniform_kernel<T><<<4096, 256>>>(static_cast<T*>(p), n, g_seed++, lo, hi);
-  CHECK_CU(cudaGetLastError());
-}
 
 struct Call {
   int rows;
@@ -249,109 +171,116 @@ int main(int argc, char** argv) {
   CHECK_OK(onecat_stream_create(sess, 0, &stream));
   OnecatDeviceInfo info{};
   CHECK_OK(onecat_device_query(device, &info));
-  if (info.sm_major != 7) {
-    std::fprintf(stderr, "Volta only: this tool feeds the QPN2 / VEC4 layout\n");
+  if (info.sm_major != 7 || info.sm_minor != 0) {
+    std::fprintf(stderr, "Volta only: this tool feeds the QPN2 / VEC4 layout (sm_%d%d)\n",
+                 info.sm_major, info.sm_minor);
     return 2;
   }
 
-  // Per-expert bytes: codes H*2I/2 and I*H/2, one FP8 scale per 16 weights.
-  const size_t w13_codes = static_cast<size_t>(kExperts) * 2 * kInter * kHidden / 2;
-  const size_t w13_scales = static_cast<size_t>(kExperts) * 2 * kInter * kHidden / 16;
-  const size_t w2_codes = static_cast<size_t>(kExperts) * kHidden * kInter / 2;
-  const size_t w2_scales = static_cast<size_t>(kExperts) * kHidden * kInter / 16;
-  DevBuf d_w13(sess, w13_codes), d_s13(sess, w13_scales);
-  DevBuf d_w2(sess, w2_codes), d_s2(sess, w2_scales);
-  DevBuf d_gs13(sess, kExperts * 4), d_gs2(sess, kExperts * 4);
-  DevBuf d_ws(sess, kWorkspaceBytes);
-  fill_bytes(d_w13.ptr, w13_codes);
-  fill_bytes(d_s13.ptr, w13_scales);
-  fill_bytes(d_w2.ptr, w2_codes);
-  fill_bytes(d_s2.ptr, w2_scales);
-  fill_uniform<float>(d_gs13.ptr, kExperts, 0.02f, 0.15f);
-  fill_uniform<float>(d_gs2.ptr, kExperts, 0.02f, 0.15f);
+  int status = 0;
+  {  // the buffers go before the session they were allocated from
+    // Per-expert bytes: codes H*2I/2 and I*H/2, one FP8 scale per 16 weights.
+    const size_t w13_codes = static_cast<size_t>(kExperts) * 2 * kInter * kHidden / 2;
+    const size_t w13_scales = static_cast<size_t>(kExperts) * 2 * kInter * kHidden / 16;
+    const size_t w2_codes = static_cast<size_t>(kExperts) * kHidden * kInter / 2;
+    const size_t w2_scales = static_cast<size_t>(kExperts) * kHidden * kInter / 16;
+    DevBuf d_w13(sess, w13_codes), d_s13(sess, w13_scales);
+    DevBuf d_w2(sess, w2_codes), d_s2(sess, w2_scales);
+    DevBuf d_gs13(sess, kExperts * 4), d_gs2(sess, kExperts * 4);
+    DevBuf d_ws(sess, kWorkspaceBytes);
+    fill_bytes(d_w13.ptr, w13_codes);
+    fill_scale_bytes(d_s13.ptr, w13_scales);
+    fill_bytes(d_w2.ptr, w2_codes);
+    fill_scale_bytes(d_s2.ptr, w2_scales);
+    fill_uniform<float>(d_gs13.ptr, kExperts, 0.02f, 0.15f);
+    fill_uniform<float>(d_gs2.ptr, kExperts, 0.02f, 0.15f);
 
-  const size_t x_n = static_cast<size_t>(rows) * kHidden;
-  DevBuf d_x(sess, x_n * 2), d_shared(sess, x_n * 2), d_out(sess, x_n * 2);
-  DevBuf d_ids(sess, static_cast<size_t>(rows) * kTopK * 4);
-  DevBuf d_wts(sess, static_cast<size_t>(rows) * kTopK * 4);
-  fill_uniform<__half>(d_x.ptr, x_n, -1.0f, 1.0f);
-  fill_uniform<__half>(d_shared.ptr, x_n, -0.1f, 0.1f);
-  fill_uniform<float>(d_wts.ptr, static_cast<size_t>(rows) * kTopK, 0.1f, 1.0f);
-  CHECK_CU(cudaDeviceSynchronize());
+    const size_t x_n = static_cast<size_t>(rows) * kHidden;
+    DevBuf d_x(sess, x_n * 2), d_shared(sess, x_n * 2), d_out(sess, x_n * 2);
+    DevBuf d_ids(sess, static_cast<size_t>(rows) * kTopK * 4);
+    DevBuf d_wts(sess, static_cast<size_t>(rows) * kTopK * 4);
+    fill_uniform<__half>(d_x.ptr, x_n, -1.0f, 1.0f);
+    fill_uniform<__half>(d_shared.ptr, x_n, -0.1f, 0.1f);
+    fill_uniform<float>(d_wts.ptr, static_cast<size_t>(rows) * kTopK, 0.1f, 1.0f);
+    CHECK_CU(cudaDeviceSynchronize());
 
-  OnecatMoeNvfp4GroupedDesc gd{};
-  gd.hidden_states = d_x.ptr;
-  gd.w13_codes = d_w13.ptr;
-  gd.w13_scales = d_s13.ptr;
-  gd.w13_gscales = static_cast<const float*>(d_gs13.ptr);
-  gd.w13_global_scale_host = 1.0f;
-  gd.w2_codes = d_w2.ptr;
-  gd.w2_scales = d_s2.ptr;
-  gd.w2_gscales = static_cast<const float*>(d_gs2.ptr);
-  gd.w2_global_scale_host = 1.0f;
-  gd.expert_ids = static_cast<const int32_t*>(d_ids.ptr);
-  gd.expert_weights = static_cast<const float*>(d_wts.ptr);
-  gd.shared_out = d_shared.ptr;
-  gd.output = d_out.ptr;
-  gd.workspace = d_ws.ptr;
-  gd.workspace_bytes = d_ws.bytes;
-  gd.num_tokens = rows;
-  gd.num_experts = kExperts;
-  gd.top_k = kTopK;
-  gd.hidden_size = kHidden;
-  gd.intermediate_size = kInter;
-  gd.layout = ONECAT_LAYOUT_NVFP4_QPN2;
-  gd.vec4_interleaved = true;
+    OnecatMoeNvfp4GroupedDesc gd{};
+    gd.hidden_states = d_x.ptr;
+    gd.w13_codes = d_w13.ptr;
+    gd.w13_scales = d_s13.ptr;
+    gd.w13_gscales = static_cast<const float*>(d_gs13.ptr);
+    gd.w13_global_scale_host = 1.0f;
+    gd.w2_codes = d_w2.ptr;
+    gd.w2_scales = d_s2.ptr;
+    gd.w2_gscales = static_cast<const float*>(d_gs2.ptr);
+    gd.w2_global_scale_host = 1.0f;
+    gd.expert_ids = static_cast<const int32_t*>(d_ids.ptr);
+    gd.expert_weights = static_cast<const float*>(d_wts.ptr);
+    gd.shared_out = d_shared.ptr;
+    gd.output = d_out.ptr;
+    gd.workspace = d_ws.ptr;
+    gd.workspace_bytes = d_ws.bytes;
+    gd.num_tokens = rows;
+    gd.num_experts = kExperts;
+    gd.top_k = kTopK;
+    gd.hidden_size = kHidden;
+    gd.intermediate_size = kInter;
+    gd.layout = ONECAT_LAYOUT_NVFP4_QPN2;
+    gd.vec4_interleaved = true;
 
-  // Bytes one expert costs: codes plus one FP8 scale per 16 weights.
-  const double w13_codes_bytes = static_cast<double>(2 * kInter) * kHidden / 2;
-  const double w2_codes_bytes = static_cast<double>(kHidden) * kInter / 2;
-  const double w13_bytes = w13_codes_bytes * (1.0 + 1.0 / 8);
-  const double w2_bytes = w2_codes_bytes * (1.0 + 1.0 / 8);
+    // Bytes one expert costs: codes plus one FP8 scale per 16 weights.
+    const double w13_codes_bytes = static_cast<double>(2 * kInter) * kHidden / 2;
+    const double w2_codes_bytes = static_cast<double>(kHidden) * kInter / 2;
+    const double w13_bytes = w13_codes_bytes * (1.0 + 1.0 / 8);
+    const double w2_bytes = w2_codes_bytes * (1.0 + 1.0 / 8);
 
-  std::vector<uint16_t> dumped;
-  double sum_us = 0, sum_distinct = 0;
-  std::printf("rows %d, %zu calls, %s\n", rows, calls.size(),
-              eager ? "eager" : "CUDA graph, median of reps");
-  std::printf("  call distinct_experts time_us weight_MB GBps\n");
-  for (size_t i = 0; i < calls.size(); ++i) {
-    CHECK_OK(onecat_memcpy_h2d_async(d_ids.ptr, calls[i].ids.data(), d_ids.bytes, stream));
-    CHECK_OK(onecat_stream_sync(stream));
-    const std::set<int> distinct(calls[i].ids.begin(), calls[i].ids.end());
-    auto launch = [&] { CHECK_OK(onecat_moe_nvfp4_grouped_forward(sess, &gd, stream)); };
-    double us = 0;
-    if (eager) {
-      launch();
+    std::vector<uint16_t> dumped;
+    double sum_us = 0, sum_distinct = 0;
+    std::printf("rows %d, %zu calls, %s\n", rows, calls.size(),
+                eager ? "eager" : "CUDA graph, median of reps");
+    std::printf("  call distinct_experts time_us weight_MB GBps\n");
+    for (size_t i = 0; i < calls.size(); ++i) {
+      CHECK_OK(onecat_memcpy_h2d_async(d_ids.ptr, calls[i].ids.data(), d_ids.bytes, stream));
       CHECK_OK(onecat_stream_sync(stream));
-    } else {
-      us = time_graph_us(sess, stream, 1 + i, reps, launch);
+      const std::set<int> distinct(calls[i].ids.begin(), calls[i].ids.end());
+      auto launch = [&] { CHECK_OK(onecat_moe_nvfp4_grouped_forward(sess, &gd, stream)); };
+      double us = 0;
+      if (eager) {
+        launch();
+        CHECK_OK(onecat_stream_sync(stream));
+      } else {
+        us = time_graph_us(sess, stream, 1 + i, reps, launch);
+      }
+      const double mb = distinct.size() * (w13_bytes + w2_bytes) / 1e6;
+      std::printf("  %4zu %3zu %9.1f %8.1f %7.1f\n", i, distinct.size(), us, mb,
+                  us > 0 ? mb * 1e-3 / (us * 1e-6) : 0.0);
+      sum_us += us;
+      sum_distinct += static_cast<double>(distinct.size());
+      if (dump_path != nullptr) {
+        std::vector<uint16_t> host(x_n);
+        CHECK_CU(cudaMemcpy(host.data(), d_out.ptr, x_n * 2, cudaMemcpyDeviceToHost));
+        dumped.insert(dumped.end(), host.begin(), host.end());
+      }
     }
-    const double mb = distinct.size() * (w13_bytes + w2_bytes) / 1e6;
-    std::printf("  %4zu %3zu %9.1f %8.1f %7.1f\n", i, distinct.size(), us, mb,
-                us > 0 ? mb * 1e-3 / (us * 1e-6) : 0.0);
-    sum_us += us;
-    sum_distinct += static_cast<double>(distinct.size());
+    const double n = static_cast<double>(calls.size());
+    const double mean_mb = sum_distinct / n * (w13_bytes + w2_bytes) / 1e6;
+    std::printf("MEAN distinct %.1f time_us %.1f weight_MB %.1f GBps %.1f\n",
+                sum_distinct / n, sum_us / n, mean_mb,
+                sum_us > 0 ? mean_mb * 1e-3 / (sum_us / n * 1e-6) : 0.0);
     if (dump_path != nullptr) {
-      std::vector<uint16_t> host(x_n);
-      CHECK_CU(cudaMemcpy(host.data(), d_out.ptr, x_n * 2, cudaMemcpyDeviceToHost));
-      dumped.insert(dumped.end(), host.begin(), host.end());
+      FILE* f = std::fopen(dump_path, "wb");
+      if (f == nullptr) {
+        std::fprintf(stderr, "cannot write %s\n", dump_path);
+        status = 2;
+      } else {
+        std::fwrite(dumped.data(), 2, dumped.size(), f);
+        std::printf("dump: %zu of %zu output values are finite and non-zero\n",
+                    count_finite_nonzero(dumped.data(), dumped.size()), dumped.size());
+        std::fclose(f);
+      }
     }
-  }
-  const double n = static_cast<double>(calls.size());
-  const double mean_mb = sum_distinct / n * (w13_bytes + w2_bytes) / 1e6;
-  std::printf("MEAN distinct %.1f time_us %.1f weight_MB %.1f GBps %.1f\n",
-              sum_distinct / n, sum_us / n, mean_mb,
-              sum_us > 0 ? mean_mb * 1e-3 / (sum_us / n * 1e-6) : 0.0);
-  if (dump_path != nullptr) {
-    FILE* f = std::fopen(dump_path, "wb");
-    if (f == nullptr) {
-      std::fprintf(stderr, "cannot write %s\n", dump_path);
-      return 2;
-    }
-    std::fwrite(dumped.data(), 2, dumped.size(), f);
-    std::fclose(f);
   }
   onecat_stream_destroy(stream);
   onecat_session_destroy(sess);
-  return 0;
+  return status;
 }
