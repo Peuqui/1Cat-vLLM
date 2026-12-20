@@ -207,6 +207,7 @@ onecat_add_test_if_exists(test_pooled_key_head_batched "tests/test_pooled_key_he
 onecat_add_test_if_exists(test_mla_latent_int8 "tests/test_mla_latent_int8")
 onecat_add_test_if_exists(test_mla_attn_scalar_fp16 "tests/test_mla_attn_scalar_fp16")
 onecat_add_test_if_exists(test_glm_kv_int8 "tests/test_glm_kv_int8")
+onecat_add_test_if_exists(test_kda_recurrent "tests/test_kda_recurrent")
 onecat_add_test_if_exists(test_qwen4_v41_inkling "tests/test_qwen4_v41_inkling")
 onecat_add_test_if_exists(test_vision "tests/test_vision")
 onecat_add_test_if_exists(test_dense_vision "tests/test_dense_vision")
