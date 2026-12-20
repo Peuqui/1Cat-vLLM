@@ -6,8 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use onecat_vision::decode_image_data_url;
 use serde_json::json;
-use tokio::io::AsyncWriteExt;
-use tokio::net::TcpListener;
+use tokio::{io::AsyncWriteExt, net::TcpListener};
 
 use super::*;
 use crate::chat_template::{extract_content_and_images, parse_anthropic_image_source};
@@ -73,6 +72,8 @@ fn test_vision_meta() -> VisionModelMetadata {
         vision_end_token_id: 248054,
         image_token_id: 248056,
         image_break_token_id: -1,
+        patch_expand_factor: 1,
+        resize_mode: onecat_vision::ResizeMode::Stretch,
     }
 }
 
@@ -696,6 +697,8 @@ fn test_deepseek_vl_uses_1d_rope_with_zero_mrope_delta() {
         vision_end_token_id: -1,
         image_token_id: 129_264,
         image_break_token_id: -1,
+        patch_expand_factor: 1,
+        resize_mode: onecat_vision::ResizeMode::Stretch,
     };
     let text = format!("Describe:{VISION_PLACEHOLDER}Left or right?");
     let img_wide = RgbImage::solid(840, 420, [255, 0, 0]).unwrap();
@@ -764,6 +767,8 @@ fn test_mistral5_pixtral_2d_grid_and_unlimited_images() {
         vision_end_token_id: 13,
         image_token_id: 10,
         image_break_token_id: 12,
+        patch_expand_factor: 1,
+        resize_mode: onecat_vision::ResizeMode::Stretch,
     };
     let bounds = VisionPixelBounds::default();
     let tok = |seg: &str| Ok(seg.bytes().map(i32::from).collect());
