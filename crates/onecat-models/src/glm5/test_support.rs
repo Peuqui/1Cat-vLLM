@@ -3,6 +3,7 @@
 // number formats, arena readback, an FP8 CPU reference linear, deterministic activations and the
 // stage pack.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -11,16 +12,16 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatStream, Session};
 use onecat_plan::{
     GlmStageLayers, INDEXER_SCORES_BUDGET_BYTES, IndexerOwned, ModelConfig, PersistentScratch,
-    PlaceFn, glm_stage_scratch_bytes, hc_scratch_bytes, kda_scratch_bytes, mla_scratch_bytes,
-    moe_scratch_bytes, test_env,
+    PlaceFn, hc_scratch_bytes, kda_scratch_bytes, mla_scratch_bytes, moe_scratch_bytes, test_env,
 };
 use onecat_weights::{Glm5PackOptions, WeightArena, f32_to_f16, pack_glm5_stage};
 use rayon::prelude::*;
 
+use super::layer::Glm5ScratchPlan;
 use super::{
     Glm5HcScratch, Glm5IndexerScratch, Glm5IndexerSpec, Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState,
-    Glm5LayerScratch, Glm5LayerSpec, Glm5MlaScratch, Glm5MlaSpec, Glm5MoeScratch, Glm5MoeSpec,
-    Glm5Workspace,
+    Glm5LayerScratch, Glm5LayerSpec, Glm5MlaCache, Glm5MlaScratch, Glm5MlaSpec, Glm5MoeScratch,
+    Glm5MoeSpec, Glm5Workspace,
 };
 use crate::blocks::scratch_arena::ScratchArena;
 use crate::blocks::{HybridGdnPool, Nvfp4ExpertsPrepack};
@@ -354,24 +355,22 @@ impl Glm5IndexerScratch {
 }
 
 impl Glm5LayerScratch {
-    /// Without the stage's streams and embedded rows.
+    /// Without the stage's streams and embedded rows. `max_context` bounds the positions the
+    /// indexer of the MLA layers scores.
     pub(crate) fn new(
         sess: &Session,
         spec: &Glm5LayerSpec,
         max_tokens: i32,
+        max_context: i32,
         layers: &GlmStageLayers,
+        owned: IndexerOwned,
     ) -> Result<Self> {
-        let owned = IndexerOwned {
-            seqs: 0,
-            blocks_per_seq: 0,
-        };
-        let mut bytes =
-            glm_stage_scratch_bytes(&spec.scratch_dims(), layers, max_tokens as usize, 0, owned);
-        bytes.streams = 0;
-        bytes.embedded = 0;
-        let layout = bytes.layout();
+        let mut plan = Glm5ScratchPlan::new(spec, layers, max_tokens, max_context, owned);
+        plan.bytes.streams = 0;
+        plan.bytes.embedded = 0;
+        let layout = plan.bytes.layout();
         let arena = ScratchArena::alloc(sess, &layout.layout)?;
-        Self::from_slots(&arena, max_tokens, &layout.slots)
+        Self::from_slots(&arena, &plan, &layout.slots)
     }
 }
 
@@ -536,4 +535,40 @@ pub(super) fn int8_group64_roundtrip(row: &[f32]) -> Vec<f32> {
                 .collect::<Vec<_>>()
         })
         .collect()
+}
+
+/// The latent rows of positions `positions` of one sequence as the device cache holds them
+/// (dequantised the way the attention reads them): the device's own rows, not a host rounding of
+/// the reference. `block_table` maps a position's block of `block_size` rows to its cache block.
+pub(super) fn cached_latent_rows(
+    sess: &Session,
+    cache: &Glm5MlaCache,
+    block_table: &[i32],
+    block_size: usize,
+    positions: Range<usize>,
+) -> Result<Vec<Vec<f32>>> {
+    let width = onecat_plan::GLM_KV_SCALE_GROUP;
+    let total_rows = cache.num_blocks as usize * block_size;
+    let latent_width = cache.latent.len() / total_rows;
+    let codes: Vec<i8> = download(sess, DevicePtr::from_buf(&cache.latent), cache.latent.len())?;
+    let scales: Vec<f32> = download(
+        sess,
+        DevicePtr::from_buf(&cache.latent_scales),
+        cache.latent_scales.len() / 4,
+    )?;
+    let groups = latent_width / width;
+    Ok(positions
+        .map(|position| {
+            let row =
+                block_table[position / block_size] as usize * block_size + position % block_size;
+            (0..latent_width)
+                .map(|i| {
+                    dequantised(
+                        f32::from(codes[row * latent_width + i]),
+                        scales[row * groups + i / width],
+                    )
+                })
+                .collect()
+        })
+        .collect())
 }
