@@ -13,7 +13,7 @@ fn drafter_pack_carries_the_target_embedding_bit_identically() {
     let model = test_env::require_path("GLM_CHECKPOINT_DIR").unwrap();
     let drafter = test_env::require_path("GLM_DFLASH2_DRAFTER_DIR").unwrap();
     let out = test_env::require_path("GLM_DFLASH2_EMBED_PACK_OUT").unwrap();
-    pack_glm5_drafter(&drafter, &model, &out).unwrap();
+    pack_glm5_drafter(&drafter, &model, &out, 1).unwrap();
     let pack = OnecwFile::open(&out.join("rank0.1cw")).unwrap();
     let meta = pack.tensor(GLM5_DRAFTER_EMBEDDING).unwrap();
     assert_eq!(

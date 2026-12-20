@@ -8,12 +8,17 @@
 // other bytes (`arena_bytes`) unless the plan keeps it in host RAM (`--embed-on-host`, see
 // `DrafterPlan::embedding_bytes`). The drafter's LM head is the target's, which the last stage
 // holds already.
+//
+// On a last stage of `tp` cards (width 2) every rank holds a slice of the drafter: the projections
+// and the codebooks are cut the way the DFlash2 packer cuts them for any tensor-parallel width
+// (`pack_dflash2_sharded_phase`), the rest, the embedding copy included, is replicated and stored
+// whole in every rank. One `rank{r}.1cw` per rank sits in the sidecar directory.
 
 use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use onecat_plan::GLM5_DRAFTER_EMBEDDING;
+use onecat_plan::{GLM5_DRAFTER_EMBEDDING, StageLayout};
 
 use crate::onecw_writer::OnecwWriter;
 use crate::pack_dflash2::{
@@ -24,8 +29,14 @@ use crate::st_reader::RawSafetensorsStore;
 use crate::stream_writer::bytes_to_fp16_raw;
 
 /// Packs the drafter checkpoint `drafter_dir` and the embedding of the GLM checkpoint `model_dir`
-/// into `out_dir/rank0.1cw`, the sidecar the last pipeline stage loads.
-pub fn pack_glm5_drafter(drafter_dir: &Path, model_dir: &Path, out_dir: &Path) -> Result<()> {
+/// into `out_dir/rank{r}.1cw` for the `tp` ranks of the last pipeline stage, the sidecar it loads.
+pub fn pack_glm5_drafter(
+    drafter_dir: &Path,
+    model_dir: &Path,
+    out_dir: &Path,
+    tp: usize,
+) -> Result<()> {
+    StageLayout::check_width(tp)?;
     fs::create_dir_all(out_dir)?;
     let spec = parse_glm5_spec(model_dir)?;
     let drafter = inspect_dflash2_spec(drafter_dir)?;
@@ -35,18 +46,25 @@ pub fn pack_glm5_drafter(drafter_dir: &Path, model_dir: &Path, out_dir: &Path) -
         drafter.hidden_size,
         spec.hidden_size
     );
-    let mut writers = vec![OnecwWriter::create(
-        out_dir.join("rank0.1cw"),
-        0,
-        1,
-        1,
-        1,
-        "dflash2",
-        true,
-        false,
-    )?];
+    let width = tp as u32;
+    let mut writers = (0..width)
+        .map(|rank| {
+            OnecwWriter::create(
+                out_dir.join(format!("rank{rank}.1cw")),
+                rank,
+                width,
+                width,
+                1,
+                "dflash2",
+                // Every rank loads its own file and gets no broadcast: replicated tensors are
+                // written whole into each, as in the stage packs.
+                false,
+                false,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
     // The writer takes replicated tensors first, then the sharded ones.
-    pack_dflash2_replicated_phase(drafter_dir, &mut writers, 1)?;
+    pack_dflash2_replicated_phase(drafter_dir, &mut writers, tp)?;
     let key = format!("{}.embed_tokens.weight", spec.prefix);
     let store = RawSafetensorsStore::open(model_dir)?;
     let meta = store
@@ -55,7 +73,7 @@ pub fn pack_glm5_drafter(drafter_dir: &Path, model_dir: &Path, out_dir: &Path) -
     let fp16 = bytes_to_fp16_raw(meta.dtype, &store.read_tensor(&key)?)?;
     let shape: Vec<i64> = meta.shape.iter().map(|&d| d as i64).collect();
     emit_rep_raw(&mut writers, GLM5_DRAFTER_EMBEDDING, &fp16, "fp16", shape)?;
-    pack_dflash2_sharded_phase(drafter_dir, &mut writers, 1)?;
+    pack_dflash2_sharded_phase(drafter_dir, &mut writers, tp)?;
     for writer in writers {
         writer.finish()?;
     }
@@ -65,3 +83,7 @@ pub fn pack_glm5_drafter(drafter_dir: &Path, model_dir: &Path, out_dir: &Path) -
 #[cfg(test)]
 #[path = "pack_glm5_drafter_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "pack_glm5_drafter_cut_tests.rs"]
+mod cut_tests;
