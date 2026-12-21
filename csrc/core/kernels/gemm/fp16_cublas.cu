@@ -12,7 +12,6 @@ using onecat::sm70::check_cublas;
 using onecat::sm70::check_kernel_launch;
 using onecat::sm70::fp16_detail::bounded_warp_argmax;
 using onecat::sm70::fp16_detail::kNegInfF32;
-using onecat::sm70::fp16_detail::try_fp16_cublaslt_tn;
 using onecat::sm70::fp16_detail::try_launch_fp16_decode;
 using onecat::sm70::fp16_detail::write_gemv_elem;
 
@@ -326,45 +325,12 @@ extern "C" OnecatStatus onecat_gemm_fp16(OnecatSession sess,
   }
 
   const bool use_fp32_accum = desc->out_fp32 || desc->accumulate_fp32;
-  const cudaDataType_t c_type = desc->out_fp32 ? CUDA_R_32F : CUDA_R_16F;
 
   if (use_fp32_accum) {
-    const float alpha = desc->alpha;
-    const float beta = desc->beta;
-    const int cur_dev = onecat::sm70::resolve_device(sess, stream);
-    // Every FP16-output call that can use cuBLASLt does, at any M: plain cublasGemmEx picks
-    // split-K for a narrow N and a long K (seen at N = 288 and 320, K = 1536..16384) whose
-    // partial sums are reduced in the FP16 output type, 15-47x over the FP16 rounding bound
-    // against FP64 (test_fp16_gemm_accuracy: N = 320, K = 4096..4104 and N = 288, K = 1536, M =
-    // 5..8, with and without accumulation). The Lt path restricts the reduction to NONE /
-    // COMPUTE_TYPE (FP32 partials).
-    const bool use_lt = !desc->out_fp32 && (beta == 0.0f || beta == 1.0f) &&
-                        desc->m >= 1 && desc->n >= 8 && desc->k >= 64 &&
-                        (desc->n & 7) == 0 && (desc->k & 7) == 0;
-    bool lt_handled = false;
-    if (use_lt) {
-      st = try_fp16_cublaslt_tn(sess, cur_dev, desc->n, desc->m, desc->k, alpha,
-                                beta, desc->b, desc->a, desc->c, cu_stream,
-                                &lt_handled);
-      if (st != ONECAT_OK) {
-        return st;
-      }
-    }
-    if (!lt_handled) {
-      cublasStatus_t cb_st =
-          cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, desc->n, desc->m,
-                       desc->k, &alpha, desc->b, CUDA_R_16F, desc->k, desc->a,
-                       CUDA_R_16F, desc->k, &beta, desc->c, c_type, desc->n,
-                       CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-      if (cb_st == CUBLAS_STATUS_NOT_SUPPORTED) {
-        cb_st = cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, desc->n, desc->m,
-                             desc->k, &alpha, desc->b, CUDA_R_16F, desc->k,
-                             desc->a, CUDA_R_16F, desc->k, &beta, desc->c,
-                             c_type, desc->n, CUBLAS_COMPUTE_32F,
-                             CUBLAS_GEMM_DEFAULT);
-      }
-      st = check_cublas(cb_st, "onecat_gemm_fp16 cublasGemmEx(FP32)");
-    }
+    st = onecat::sm70::fp16_detail::gemm_fp16_tn_fp32acc(
+        sess, cublas, onecat::sm70::resolve_device(sess, stream), desc->m,
+        desc->n, desc->k, desc->alpha, desc->beta, desc->a, desc->b, desc->c,
+        desc->n, desc->out_fp32, true, "onecat_gemm_fp16", cu_stream);
   } else {
     const __half alpha_h = __float2half(desc->alpha);
     const __half beta_h = __float2half(desc->beta);
