@@ -13,8 +13,10 @@ using onecat::sm70::check_kernel_launch;
 using onecat::sm70::warp_reduce_sum;
 using onecat::sm70::fp16_detail::dot8_u4_f32;
 using onecat::sm70::fp16_detail::ensure_max_shared_carveout;
+using onecat::sm70::fp16_detail::fp16_gemv_tiny_n_shape;
 using onecat::sm70::fp16_detail::fp16_mma_m8n8k4_rc;
 using onecat::sm70::fp16_detail::hmma_k16_smem_step;
+using onecat::sm70::fp16_detail::kFp16GemvTinyNmMaxRows;
 using onecat::sm70::fp16_detail::launch_fp16_bk64_n32_m8_splitk;
 using onecat::sm70::fp16_detail::write_gemv_elem;
 
@@ -1085,8 +1087,9 @@ void launch_skinny_gemv(const OnecatGemmFp16Desc* desc, cudaStream_t stream) {
   const auto* b = static_cast<const half*>(desc->b);
   const auto* bias = static_cast<const half*>(desc->bias);
 
-  if (desc->n <= 128 && desc->k >= 1024) {
-    if (desc->m >= 2 && desc->n <= 64 && (desc->m * desc->n) >= 48) {
+  if (fp16_gemv_tiny_n_shape(desc->n, desc->k)) {
+    if (desc->m >= 2 && desc->n <= kFp16GemvTinyNmMaxRows &&
+        (desc->m * desc->n) >= 48) {
       const dim3 grid(static_cast<unsigned int>(desc->n),
                       static_cast<unsigned int>(desc->m));
       fp16_gemv_tiny_nm_sm70_kernel<OutFp32>
@@ -1170,7 +1173,7 @@ OnecatStatus try_launch_fp16_decode(OnecatSession sess,
   // K = 128. Each library launches its architecture's kernel (m8n8k4 on Volta, m16n8k8 on Turing).
   if (fp16_tc_decode_served(desc)) {
     *handled = true;
-    return launch_fp16_tc_decode(desc, cu_stream);
+    return launch_fp16_tc_decode(sess, desc, cu_stream);
   }
   // Fast warp-cooperative vectorized SM70 GEMV for skinny decode (M <= 4,
   // tiny-N, short-K, or very wide vocab N > 4096). For M in 5..8 with
@@ -1184,8 +1187,7 @@ OnecatStatus try_launch_fp16_decode(OnecatSession sess,
   // Replaces compute-bound SIMT dot8_u4_f32 (313-570 GB/s -> 770-850 GB/s).
   if (desc->m >= 2 && desc->m <= 8 && !desc->out_fp32 &&
       desc->bias == nullptr && (desc->beta == 0.0f || desc->beta == 1.0f) &&
-      (desc->n & 31) == 0 && (desc->k & 63) == 0 && desc->n >= 512 &&
-      (desc->k >= 512 || (desc->k >= 192 && desc->n >= 2048)) && aligned16) {
+      fp16_hmma_m8_shape(desc->n, desc->k) && aligned16) {
     *handled = true;
     return launch_fp16_hmma_m8_decode(sess, desc, cu_stream);
   }
