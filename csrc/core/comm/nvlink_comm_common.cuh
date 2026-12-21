@@ -46,6 +46,15 @@ inline constexpr int32_t kTop1xMaxRows = 512;
 // Split-80 so standalone LL AR and fused LL AR+mHC share ll_ar_counter[0..79].
 inline constexpr int32_t kLlArBlocks = 80;
 inline constexpr int32_t kLlArThreads = 256;
+// The abort check of a spin-wait (`spin_miss`) keeps a miss counter live. In
+// the LL all-reduce, LL all-gather and fused LL all-reduce + mHC expand kernels
+// ptxas then kept an 8-byte stack frame, which the zero-spill audit refuses.
+// With a minimum of 3 blocks of 256 threads per SM it keeps none: the expand
+// kernel, which sat at its cap of 64 registers under (256, 4), may now use 80;
+// the other two had no minimum and stay well below the cap. It costs no
+// occupancy: these kernels are launched with kLlArBlocks = 80 blocks, one per
+// SM on a V100.
+inline constexpr int kLlMinBlocksPerSm = 3;
 inline constexpr size_t kLlArMaxBytes = 2048u * 1024u;
 // Partition each 2 MiB peer channel (131,072 uint4s) into 80 strictly disjoint
 // per-block sub-channels of 1,638 uint4s (80 * 1638 = 131,040 <= 131,072).
@@ -97,6 +106,11 @@ struct P2PDevTable {
   uint32_t* ll_ar_counter;
   uint32_t* top1x_seq;
   uint32_t* sh_ll_seq;
+  // Host-mapped word of the group that `p2p_abort` sets when a rank fails: the
+  // spin-waits read it (`spin_miss`) and trap, so the peers of a failed rank
+  // end instead of waiting for ever. Null in a group that runs its collectives
+  // on the host (no kernel of it reads the table).
+  const uint32_t* abort_flag;
 };
 
 struct CpuBarrier {
@@ -161,6 +175,10 @@ struct P2PGroup {
   uint32_t* top1x_seq[kMaxP2PRanks] = {};
   uint32_t* sh_ll_seq[kMaxP2PRanks] = {};
   P2PDevTable* dev_tables[kMaxP2PRanks] = {};
+  // Set by `p2p_abort`, never cleared: an aborted group is dead. Host-pinned
+  // and mapped, read by the spin-waits of every rank; none in a group that runs
+  // its collectives on the host.
+  uint32_t* abort_word = nullptr;
 
   // Non-P2P fallback staging buffers (allocated lazily only if !all_p2p).
   void* fallback_stage[kMaxP2PRanks] = {};
@@ -203,6 +221,7 @@ struct P2PGroup {
   PairMailbox mailboxes[kMaxP2PRanks][kMaxP2PRanks];
 
   ~P2PGroup() {
+    if (abort_word) (void)cudaFreeHost(abort_word);
     auto free_shared = [&](void* p) {
       if (!p) return;
       if (host_mapped) {
@@ -274,6 +293,27 @@ static __device__ __forceinline__ uint32_t ld_acquire_sys_u32(const uint32_t* pt
                : "l"(ptr)
                : "memory");
   return val;
+}
+
+// A spin-wait reads the group's abort word once per this many failed polls (a
+// power of two): on a PCIe group the word lives across the bus, and reading it
+// on every poll would load the path the data comes over. A waiting kernel still
+// sees the abort long before anyone would notice a hang.
+inline constexpr uint32_t kSpinAbortCheckEvery = 1024u;
+
+// Every spin-wait of a group's kernels calls this once per failed poll. It
+// counts the miss and, every `kSpinAbortCheckEvery`-th one, traps if a rank
+// aborted the group (`p2p_abort`), so the stream synchronisation of the waiting
+// rank reports an error instead of hanging. No message from the kernel: a
+// printf pulls a stack frame and registers into the all-reduce kernels and its
+// output of a trapping kernel does not always reach the host; the aborting rank
+// says so.
+static __device__ __forceinline__ void spin_miss(const P2PDevTable* tbl,
+                                                 uint32_t& misses) {
+  if ((++misses & (kSpinAbortCheckEvery - 1u)) == 0u &&
+      ld_acquire_sys_u32(tbl->abort_flag) != 0u) {
+    __trap();
+  }
 }
 
 static __device__ __forceinline__ uint4 ld_global_cv_v4_u32(const uint4* ptr) {
@@ -359,12 +399,14 @@ static __device__ __forceinline__ void p2p_st_u2(uint8_t* base, size_t idx,
   p[7] = uint8_t(v.y >> 24);
 }
 
-static __device__ __forceinline__ uint2 p2p_ll_poll(const uint4* addr,
+static __device__ __forceinline__ uint2 p2p_ll_poll(const P2PDevTable* tbl,
+                                                    const uint4* addr,
                                                     uint32_t gen) {
-  uint4 v;
-  do {
+  uint4 v = ld_volatile_v4_u32(addr);
+  for (uint32_t misses = 0u; v.y != gen || v.w != gen;) {
+    spin_miss(tbl, misses);
     v = ld_volatile_v4_u32(addr);
-  } while (v.y != gen || v.w != gen);
+  }
   return make_uint2(v.x, v.z);
 }
 
@@ -520,11 +562,13 @@ static __device__ __forceinline__ bool ll_ar_ready_u4(uint4 v) {
 }
 
 template <bool HALF>
-static __device__ __forceinline__ uint4 ll_ar_poll_peer(const uint4* addr) {
-  uint4 v;
-  do {
+static __device__ __forceinline__ uint4 ll_ar_poll_peer(const P2PDevTable* tbl,
+                                                        const uint4* addr) {
+  uint4 v = ld_volatile_v4_u32(addr);
+  for (uint32_t misses = 0u; !ll_ar_ready_u4<HALF>(v);) {
+    spin_miss(tbl, misses);
     v = ld_volatile_v4_u32(addr);
-  } while (!ll_ar_ready_u4<HALF>(v));
+  }
   return v;
 }
 
@@ -757,9 +801,9 @@ static __device__ __forceinline__ void p2p_load_reduce_fp32_v4(void* const* stag
 // and poll LOCAL flags (zero remote NVLink polling traffic, zero 512-thread
 // __threadfence_system()). Requires blockDim.x >= world_size (<= 8).
 template <int WORLD_SIZE>
-static __device__ __forceinline__ void p2p_block_barrier(uint32_t* const* flags_slot,
-                                                  int self, int world_size,
-                                                  uint32_t gen) {
+static __device__ __forceinline__ void p2p_block_barrier(
+    const P2PDevTable* tbl, uint32_t* const* flags_slot, int self,
+    int world_size, uint32_t gen) {
   __threadfence_system();
   __syncthreads();
   const int W = (WORLD_SIZE > 0) ? WORLD_SIZE : world_size;
@@ -770,7 +814,9 @@ static __device__ __forceinline__ void p2p_block_barrier(uint32_t* const* flags_
     st_release_sys_u32(&flags_slot[p][base + static_cast<uint32_t>(self)], gen);
     const uint32_t* my_flag =
         &flags_slot[self][base + static_cast<uint32_t>(p)];
-    while (static_cast<int32_t>(ld_acquire_sys_u32(my_flag) - gen) < 0) {
+    for (uint32_t misses = 0u;
+         static_cast<int32_t>(ld_acquire_sys_u32(my_flag) - gen) < 0;) {
+      spin_miss(tbl, misses);
     }
   }
   __syncthreads();
@@ -924,7 +970,8 @@ static __device__ __forceinline__ int bridge8_owner_local(int cta) {
 // Dual-island 4-GPU intra-island block barrier (syncs only the 4 ranks in
 // `self`'s island `{ib0..ib0+3}` — zero cross-island SYS traffic).
 static __device__ __forceinline__ void p2p_island4_barrier(
-    uint32_t* const* flags_slot, int self, uint32_t gen) {
+    const P2PDevTable* tbl, uint32_t* const* flags_slot, int self,
+    uint32_t gen) {
   __syncthreads();
   const int ib0 = self & ~3;
   const int local = self & 3;
@@ -936,7 +983,9 @@ static __device__ __forceinline__ void p2p_island4_barrier(
     st_release_sys_u32(&flags_slot[p][base + static_cast<uint32_t>(self)], gen);
     const uint32_t* my_flag =
         &flags_slot[self][base + static_cast<uint32_t>(p)];
-    while (static_cast<int32_t>(ld_acquire_sys_u32(my_flag) - gen) < 0) {
+    for (uint32_t misses = 0u;
+         static_cast<int32_t>(ld_acquire_sys_u32(my_flag) - gen) < 0;) {
+      spin_miss(tbl, misses);
     }
   }
   __syncthreads();
@@ -945,7 +994,8 @@ static __device__ __forceinline__ void p2p_island4_barrier(
 // Dual-island 2-GPU cross-island bridge pair barrier (syncs ONLY `self` and
 // `self ^ 4` over their direct NVLink bridge).
 static __device__ __forceinline__ void p2p_bridge_pair_barrier(
-    uint32_t* const* flags_slot, int self, uint32_t gen) {
+    const P2PDevTable* tbl, uint32_t* const* flags_slot, int self,
+    uint32_t gen) {
   __syncthreads();
   if (threadIdx.x == 0) {
     const int br = self ^ 4;
@@ -954,7 +1004,9 @@ static __device__ __forceinline__ void p2p_bridge_pair_barrier(
     st_release_sys_u32(&flags_slot[br][base + static_cast<uint32_t>(self)], gen);
     const uint32_t* my_flag =
         &flags_slot[self][base + static_cast<uint32_t>(br)];
-    while (static_cast<int32_t>(ld_acquire_sys_u32(my_flag) - gen) < 0) {
+    for (uint32_t misses = 0u;
+         static_cast<int32_t>(ld_acquire_sys_u32(my_flag) - gen) < 0;) {
+      spin_miss(tbl, misses);
     }
   }
   __syncthreads();
@@ -1019,17 +1071,19 @@ static __device__ __forceinline__ float fast_block_reduce_sum(
 
 template <int WORLD_SIZE>
 static __device__ __forceinline__ void p2p_recv_peers_and_reset_u4(
-    uint4* self_rx, int p1, int p2, int p3, size_t row_u4, int col_i, uint4& v1,
-    uint4& v2, uint4& v3) {
+    const P2PDevTable* tbl, uint4* self_rx, int p1, int p2, int p3,
+    size_t row_u4, int col_i, uint4& v1, uint4& v2, uint4& v3) {
   constexpr size_t kChanStrideU4 = kPushMaxElems >> 3;
   const uint4 kEmpty =
       make_uint4(0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu);
   if constexpr (WORLD_SIZE == 2) {
     uint4* rx1 =
         self_rx + static_cast<size_t>(p1) * kChanStrideU4 + row_u4 + col_i;
-    do {
+    v1 = ld_volatile_v4_u32(rx1);
+    for (uint32_t misses = 0u; push_has_sentinel_u4(v1);) {
+      spin_miss(tbl, misses);
       v1 = ld_volatile_v4_u32(rx1);
-    } while (push_has_sentinel_u4(v1));
+    }
     st_cg_v4_u32(rx1, kEmpty);
   } else {
     uint4* rx1 =
@@ -1057,7 +1111,8 @@ static __device__ __forceinline__ void p2p_recv_peers_and_reset_u4(
         arrived |= 4u;
         st_cg_v4_noclob(rx3, kEmpty);
       }
-      while (arrived != 7u) {
+      for (uint32_t misses = 0u; arrived != 7u;) {
+        spin_miss(tbl, misses);
         if ((arrived & 1u) == 0u) {
           v1 = ld_volatile_v4_u32(rx1);
           if (!push_has_sentinel_u4(v1)) {
@@ -1090,12 +1145,12 @@ static __device__ __forceinline__ void p2p_recv_peers_and_reset_u4(
 
 template <int WORLD_SIZE>
 static __device__ __forceinline__ void p2p_recv_reduce_and_reset_u4(
-    uint4* self_rx, int p1, int p2, int p3, size_t row_u4, int col_i,
-    uint4 own_esc, float& a0, float& a1, float& a2, float& a3, float& a4,
-    float& a5, float& a6, float& a7) {
+    const P2PDevTable* tbl, uint4* self_rx, int p1, int p2, int p3,
+    size_t row_u4, int col_i, uint4 own_esc, float& a0, float& a1, float& a2,
+    float& a3, float& a4, float& a5, float& a6, float& a7) {
   uint4 v1, v2, v3;
-  p2p_recv_peers_and_reset_u4<WORLD_SIZE>(self_rx, p1, p2, p3, row_u4, col_i,
-                                          v1, v2, v3);
+  p2p_recv_peers_and_reset_u4<WORLD_SIZE>(tbl, self_rx, p1, p2, p3, row_u4,
+                                          col_i, v1, v2, v3);
   if constexpr (WORLD_SIZE == 2) {
     unpack_u4_to_f8(own_esc, a0, a1, a2, a3, a4, a5, a6, a7);
     add_u4_to_f8(v1, a0, a1, a2, a3, a4, a5, a6, a7);
