@@ -188,6 +188,18 @@ const Shape kShapes[] = {
     {"N 1017 (not a multiple of 8), K 3072", 1017, 3072, false, 1.0f},
     {"long K 16384, accumulate_fp32 off", 320, 16384, false, 1.0f, false},
     {"fp32 output, N 1001, alpha 0.5", 1001, 1536, true, 0.5f},
+    // Turing splits K over CTAs for a few tiles on a long K: FP32 output, and a last tile and a
+    // last K slice that are not full (65 K windows in 9 slices).
+    {"narrow fp32 output (N 96, K 4096)", 96, 4096, true, 1.0f},
+    {"N 100, K 4160 (ragged tile and K slice)", 100, 4160, false, 1.0f},
+    // The session scratch caps the slices: 14 tiles x 256 K windows take 18 slices, not 32.
+    {"N 224, K 16384 (slices capped by the scratch)", 224, 16384, false, 1.0f},
+    // The CTA shapes Turing picks by K that no call above takes: 8 warps (K 512), 16 warps on a
+    // short K (K 768), 4 warps on a K around 1024 and for one wave of 4-warp CTAs.
+    {"N 320, K 512", 320, 512, false, 1.0f},
+    {"N 320, K 768", 320, 768, false, 1.0f},
+    {"N 320, K 1024", 320, 1024, false, 1.0f},
+    {"fp32 output, N 2048, K 2048", 2048, 2048, true, 1.0f},
 };
 
 // M = 1 is not served by the tensor cores (one token wastes seven of the eight MMA columns); it
@@ -310,10 +322,15 @@ int main(int argc, char** argv) {
   for (const Shape& sh : kShapes) {
     for (const int m : kRows) {
       const Case c = build_case(session, stream, sh, m);
-      c.clear_output();
-      c.enqueue(cu, 0);
-      CHECK_CU(cudaDeviceSynchronize());
-      const std::string verdict = c.verify();
+      // Two calls, each into a cleared output: a kernel that leaves state behind in the session
+      // (the counters of a split-K reduction) fails the second.
+      std::string verdict;
+      for (int call = 0; call < 2 && verdict.find("FAILED") == std::string::npos; ++call) {
+        c.clear_output();
+        c.enqueue(cu, call);
+        CHECK_CU(cudaDeviceSynchronize());
+        verdict = c.verify();
+      }
       ok &= verdict.find("FAILED") == std::string::npos;
       if (bench) {
         std::printf("%-44s %8.2f us  %s\n", c.name.c_str(), time_call(cu, c), verdict.c_str());

@@ -38,23 +38,17 @@ __device__ __forceinline__ void mma_k16_sm75(float (&acc)[4], const uint4 w_lo, 
   onecat::sm75::mma_m16n8k8_f16_f32(acc, w_lo.w, w_hi.w, x.w);
 }
 
-// Warps: warps splitting K; kWindowsPerStep: 64-K windows a warp loads before it computes (the
-// memory-level parallelism of the weight stream); kOutFp32: FP32 output (else FP16). One 16-row
-// tile of weights and the eight tokens of one MMA column group per CTA.
-template <int Warps, int kWindowsPerStep, bool kOutFp32>
-__global__ __launch_bounds__(Warps * 32, onecat::sm70::min_blocks_per_sm(Warps * 32, 16 / Warps))
-    void fp16_tc_kernel_sm75(const half* __restrict__ weight, const half* __restrict__ input,
-                             void* __restrict__ output, int m, int n, int k, float alpha) {
-  __shared__ float partials[Warps][kTcTokenGroup][kTcRowTile + 1];
-
-  const int tid = static_cast<int>(threadIdx.x);
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
+// The partial sums of one warp into the CTA's `partials[warp]`: the 16-row tile from `row0` times
+// the eight tokens over the K windows `first`, `first + stride`, ... below `end`, each step
+// kWindowsPerStep consecutive windows (the windows a warp loads before it computes: the
+// memory-level parallelism of the weight stream).
+template <int kWindowsPerStep>
+__device__ __forceinline__ void tc_warp_partials_sm75(
+    float (&partials)[kTcTokenGroup][kTcRowTile + 1], const half* __restrict__ weight,
+    const half* __restrict__ input, int m, int n, int k, int row0, int lane, int first, int end,
+    int stride) {
   const int g = lane >> 2;
   const int t = lane & 3;
-  const int windows = k / kTcKWindow;
-  const int row0 = static_cast<int>(blockIdx.x) * kTcRowTile;
-
   // Own weight rows g and g + 8 (operand A) and own token g (operand B); the 16-K slice of this
   // lane is two 16-byte loads per row.
   const int row_lo = min(row0 + g, n - 1);
@@ -71,13 +65,12 @@ __global__ __launch_bounds__(Warps * 32, onecat::sm70::min_blocks_per_sm(Warps *
   // other.
   float acc_a[4] = {0.f, 0.f, 0.f, 0.f};
   float acc_b[4] = {0.f, 0.f, 0.f, 0.f};
-  for (int window0 = warp * kWindowsPerStep; window0 < windows;
-       window0 += Warps * kWindowsPerStep) {
+  for (int window0 = first; window0 < end; window0 += stride) {
     uint4 w_lo[kWindowsPerStep][2], w_hi[kWindowsPerStep][2], xv[kWindowsPerStep][2];
 #pragma unroll
     for (int u = 0; u < kWindowsPerStep; ++u) {
       const int window = window0 + u;
-      if (window < windows) {
+      if (window < end) {
         w_lo[u][0] = __ldcs(w_lo_ptr + 8 * window);
         w_lo[u][1] = __ldcs(w_lo_ptr + 8 * window + 1);
         w_hi[u][0] = __ldcs(w_hi_ptr + 8 * window);
@@ -96,13 +89,29 @@ __global__ __launch_bounds__(Warps * 32, onecat::sm70::min_blocks_per_sm(Warps *
     }
   }
 
-  // C fragment: c0, c1 = rows g, tokens 2t, 2t + 1; c2, c3 = the same tokens of row g + 8. Sum
-  // the two accumulators, then the warps.
-  partials[warp][2 * t][g] = acc_a[0] + acc_b[0];
-  partials[warp][2 * t + 1][g] = acc_a[1] + acc_b[1];
-  partials[warp][2 * t][g + 8] = acc_a[2] + acc_b[2];
-  partials[warp][2 * t + 1][g + 8] = acc_a[3] + acc_b[3];
+  // C fragment: c0, c1 = rows g, tokens 2t, 2t + 1; c2, c3 = the same tokens of row g + 8.
+  partials[2 * t][g] = acc_a[0] + acc_b[0];
+  partials[2 * t + 1][g] = acc_a[1] + acc_b[1];
+  partials[2 * t][g + 8] = acc_a[2] + acc_b[2];
+  partials[2 * t + 1][g + 8] = acc_a[3] + acc_b[3];
+}
+
+// Warps: warps splitting K; kWindowsPerStep: 64-K windows per load step; kOutFp32: FP32 output
+// (else FP16). One 16-row tile of weights and the eight tokens of one MMA column group per CTA.
+template <int Warps, int kWindowsPerStep, bool kOutFp32>
+__global__ __launch_bounds__(Warps * 32, onecat::sm70::min_blocks_per_sm(Warps * 32, 16 / Warps))
+    void fp16_tc_kernel_sm75(const half* __restrict__ weight, const half* __restrict__ input,
+                             void* __restrict__ output, int m, int n, int k, float alpha) {
+  __shared__ float partials[Warps][kTcTokenGroup][kTcRowTile + 1];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int row0 = static_cast<int>(blockIdx.x) * kTcRowTile;
+  tc_warp_partials_sm75<kWindowsPerStep>(partials[warp], weight, input, m, n, k, row0, tid & 31,
+                                         warp * kWindowsPerStep, k / kTcKWindow,
+                                         Warps * kWindowsPerStep);
   __syncthreads();
+  // Sum the warps.
   for (int e = tid; e < kTcTokenGroup * kTcRowTile; e += Warps * 32) {
     const int out_token = e / kTcRowTile;
     const int row = e % kTcRowTile;
@@ -119,6 +128,89 @@ __global__ __launch_bounds__(Warps * 32, onecat::sm70::min_blocks_per_sm(Warps *
       }
     }
   }
+}
+
+// Elements of a tile's result: the 8 tokens times the 16 rows.
+inline constexpr int kTcTileElems = kTcTokenGroup * kTcRowTile;
+static_assert(kTcSplitWarps * 32 == kTcTileElems, "one thread of a slice CTA per tile element");
+
+// K split over CTAs (select_fp16_tc_k_slices_sm75): gridDim.y CTAs per tile, each summing one
+// slice of the K windows with kTcSplitWarps warps. A CTA stores its slice sums in `slice_sums`
+// ([tile][slice][kTcTileElems] floats) and counts itself in `slices_done[tile]`; the CTA that
+// completes the count adds the slices in the order of their index, so the result does not depend
+// on which CTA finished last, and zeroes the counter for the next call. Thread e of a CTA owns
+// element e of the tile (token e / 16, row e % 16).
+template <bool kOutFp32>
+__global__ __launch_bounds__(kTcSplitWarps * 32,
+                             onecat::sm70::min_blocks_per_sm(kTcSplitWarps * 32, 16 / kTcSplitWarps))
+    void fp16_tc_splitk_kernel_sm75(const half* __restrict__ weight,
+                                    const half* __restrict__ input, void* __restrict__ output,
+                                    float* __restrict__ slice_sums,
+                                    unsigned int* __restrict__ slices_done, int m, int n, int k,
+                                    float alpha) {
+  __shared__ float partials[kTcSplitWarps][kTcTokenGroup][kTcRowTile + 1];
+  __shared__ unsigned int completes_tile;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int tile = static_cast<int>(blockIdx.x);
+  const int row0 = tile * kTcRowTile;
+  const int slices = static_cast<int>(gridDim.y);
+  const int slice = static_cast<int>(blockIdx.y);
+  const int windows = k / kTcKWindow;
+  const int windows_per_slice = onecat::sm70::ceil_div(windows, slices);
+  const int begin = slice * windows_per_slice;
+  const int end = min(windows, begin + windows_per_slice);
+  tc_warp_partials_sm75<kTcSplitWindowsPerStep>(partials[warp], weight, input, m, n, k, row0,
+                                                tid & 31, begin + warp * kTcSplitWindowsPerStep,
+                                                end, kTcSplitWarps * kTcSplitWindowsPerStep);
+  __syncthreads();
+  const int out_token = tid / kTcRowTile;
+  const int row = tid % kTcRowTile;
+  float sum = 0.0f;
+#pragma unroll
+  for (int w = 0; w < kTcSplitWarps; ++w) sum += partials[w][out_token][row];
+  float* tile_sums = slice_sums + static_cast<size_t>(tile) * slices * kTcTileElems;
+  tile_sums[slice * kTcTileElems + tid] = sum;
+  // The sums of this CTA are visible to the other CTAs of the tile before it counts itself.
+  __threadfence();
+  __syncthreads();
+  if (tid == 0) {
+    const bool last = atomicAdd(&slices_done[tile], 1u) == static_cast<unsigned int>(slices - 1);
+    if (last) slices_done[tile] = 0u;
+    completes_tile = last ? 1u : 0u;
+  }
+  __syncthreads();
+  const int col = row0 + row;
+  if (completes_tile == 0u || out_token >= m || col >= n) return;
+  float total = 0.0f;
+  for (int s = 0; s < slices; ++s) total += __ldcg(&tile_sums[s * kTcTileElems + tid]);
+  if constexpr (kOutFp32) {
+    static_cast<float*>(output)[static_cast<size_t>(out_token) * n + col] = alpha * total;
+  } else {
+    static_cast<half*>(output)[static_cast<size_t>(out_token) * n + col] =
+        __float2half_rn(alpha * total);
+  }
+}
+
+// Launch of a call with K split over `slices` CTAs per tile. `slice_sums` holds tiles * slices *
+// kTcTileElems floats, `slices_done` one zeroed counter per tile.
+inline OnecatStatus launch_fp16_tc_splitk_kernel_sm75(const OnecatGemmFp16Desc* desc, int slices,
+                                                      float* slice_sums,
+                                                      unsigned int* slices_done,
+                                                      cudaStream_t stream) {
+  const dim3 grid(static_cast<unsigned>(onecat::sm70::ceil_div(desc->n, kTcRowTile)),
+                  static_cast<unsigned>(slices));
+  const auto* weight = static_cast<const half*>(desc->b);
+  const auto* input = static_cast<const half*>(desc->a);
+  if (desc->out_fp32) {
+    fp16_tc_splitk_kernel_sm75<true><<<grid, kTcSplitWarps * 32, 0, stream>>>(
+        weight, input, desc->c, slice_sums, slices_done, desc->m, desc->n, desc->k, desc->alpha);
+  } else {
+    fp16_tc_splitk_kernel_sm75<false><<<grid, kTcSplitWarps * 32, 0, stream>>>(
+        weight, input, desc->c, slice_sums, slices_done, desc->m, desc->n, desc->k, desc->alpha);
+  }
+  return onecat::sm70::check_kernel_launch("fp16_tc_splitk_kernel_sm75");
 }
 
 // Launches of a call (`desc` as OnecatGemmFp16Desc: a = activations, b = weights).

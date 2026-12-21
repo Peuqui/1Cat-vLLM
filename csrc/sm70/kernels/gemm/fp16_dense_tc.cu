@@ -18,20 +18,23 @@ namespace onecat::sm70::fp16_detail {
 bool fp16_tc_decode_served(const OnecatGemmFp16Desc* desc) {
   const bool aligned16 = ((reinterpret_cast<uintptr_t>(desc->a) & 15u) == 0u) &&
                          ((reinterpret_cast<uintptr_t>(desc->b) & 15u) == 0u);
-  return desc->m >= 2 && desc->m <= kTcMaxTokens && desc->k % kTcKWindow == 0 && aligned16 &&
-         desc->beta == 0.0f && desc->bias == nullptr &&
-         tc_beats_old_route(desc->m, desc->n, desc->k, desc->out_fp32);
+  const bool admissible = desc->m >= 2 && desc->m <= kTcMaxTokens &&
+                          desc->k % kTcKWindow == 0 && aligned16 && desc->beta == 0.0f &&
+                          desc->bias == nullptr;
+  if (!admissible) return false;
+#if defined(ONECAT_TARGET_SM75)
+  cudaError_t err = cudaSuccess;
+  const int sm_count = fp16_tc_sm_count_of_current_device(&err);
+  // A failed device query is the launch's to report (launch_fp16_tc_decode repeats it).
+  return err != cudaSuccess ||
+         tc_beats_old_route_sm75(desc->m, desc->n, desc->k, desc->out_fp32, sm_count);
+#else
+  return tc_beats_old_route(desc->m, desc->n, desc->k, desc->out_fp32);
+#endif
 }
 
-#if !defined(ONECAT_TARGET_SM75)
-
-namespace {
-
-constexpr int kMaxDevices = 64;
-constexpr int kLongK = 2048;  // K from which splitting K over 16 warps pays for a narrow call
-
-// SMs of the current device, queried once per device (the CTA shape depends on it).
-int sm_count_of_current_device(cudaError_t* err) {
+int fp16_tc_sm_count_of_current_device(cudaError_t* err) {
+  constexpr int kMaxDevices = 64;
   static std::atomic<int> cache[kMaxDevices];
   int device = 0;
   *err = cudaGetDevice(&device);
@@ -46,6 +49,12 @@ int sm_count_of_current_device(cudaError_t* err) {
   return count;
 }
 
+#if !defined(ONECAT_TARGET_SM75)
+
+namespace {
+
+constexpr int kLongK = 2048;  // K from which splitting K over 16 warps pays for a narrow call
+
 }  // namespace
 
 Fp16TcShape select_fp16_tc_shape(const OnecatGemmFp16Desc* desc, int sm_count) {
@@ -56,9 +65,10 @@ Fp16TcShape select_fp16_tc_shape(const OnecatGemmFp16Desc* desc, int sm_count) {
   return {warps, two_windows ? 2 : 1};
 }
 
-OnecatStatus launch_fp16_tc_decode(const OnecatGemmFp16Desc* desc, cudaStream_t stream) {
+OnecatStatus launch_fp16_tc_decode(OnecatSession, const OnecatGemmFp16Desc* desc,
+                                   cudaStream_t stream) {
   cudaError_t err = cudaSuccess;
-  const int sm_count = sm_count_of_current_device(&err);
+  const int sm_count = fp16_tc_sm_count_of_current_device(&err);
   if (err != cudaSuccess) {
     return onecat::detail::check_cuda(err, "fp16 tensor-core decode (device query)");
   }
