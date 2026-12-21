@@ -7,6 +7,9 @@
 #include "onecat/ops.h"
 #include "onecat/runtime.h"
 #include "onecat/types.h"
+#if defined(ONECAT_TARGET_SM75)
+#include "kernels/attention/paged_attn_decode_gqa_sm75.h"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1270,12 +1273,17 @@ bool run_flash_hmma_prefill_bench(OnecatSession sess, OnecatStream st,
 }
 
 bool run_paged_attn_gqa_verify_case(
-    OnecatSession sess, OnecatStream st, const char* label,
-    int32_t num_q_heads, int32_t num_kv_heads, int32_t head_dim,
-    int32_t block_size, const std::vector<int32_t>& q_lens,
-    const std::vector<int32_t>& kv_lens, int32_t sliding_window,
-    OnecatKvCodec codec, bool with_workspace, bool with_gate) {
+    OnecatSession sess, OnecatStream st, const char* label, int32_t num_q_heads,
+    int32_t num_kv_heads, int32_t head_dim, int32_t block_size,
+    const std::vector<int32_t>& q_lens, const std::vector<int32_t>& kv_lens,
+    int32_t sliding_window, OnecatKvCodec codec, bool with_workspace,
+    bool with_gate, bool misaligned_q = false, bool misaligned_out = false,
+    double max_err_bound = 5e-3) {
   const int32_t num_seqs = static_cast<int32_t>(q_lens.size());
+  // `misaligned_*`: Q / the output start one half past an allocation (2-byte
+  // aligned pointer).
+  const size_t q_off = misaligned_q ? 1u : 0u;
+  const size_t out_off = misaligned_out ? 1u : 0u;
   std::vector<int32_t> q_start(num_seqs + 1, 0);
   int32_t max_q_len = 0;
   int32_t max_kv_len = 0;
@@ -1379,7 +1387,9 @@ bool run_paged_attn_gqa_verify_case(
     }
   }
 
-  DevBuf<__half> d_q(sess, h_q.size());
+  std::vector<__half> h_q_dev(q_off, __float2half(0.0f));
+  h_q_dev.insert(h_q_dev.end(), h_q.begin(), h_q.end());
+  DevBuf<__half> d_q(sess, h_q_dev.size());
   DevBuf<__half> d_gate(sess, h_gate.size());
   DevBuf<uint8_t> d_kc(sess, h_kc_bytes.size());
   DevBuf<uint8_t> d_vc(sess, h_vc_bytes.size());
@@ -1388,11 +1398,11 @@ bool run_paged_attn_gqa_verify_case(
   DevBuf<int32_t> d_bt(sess, h_bt.size());
   DevBuf<int32_t> d_sl(sess, kv_lens.size());
   DevBuf<int32_t> d_qs(sess, q_start.size());
-  DevBuf<__half> d_out(sess, h_q.size());
+  DevBuf<__half> d_out(sess, h_q.size() + out_off);
   const size_t ws_bytes = with_workspace ? (8u * 1024u * 1024u) : 0u;
   DevBuf<uint8_t> d_ws(sess, ws_bytes);
 
-  CHECK_TRUE(d_q.upload(h_q, st), "upload q");
+  CHECK_TRUE(d_q.upload(h_q_dev, st), "upload q");
   if (with_gate) CHECK_TRUE(d_gate.upload(h_gate, st), "upload gate");
   CHECK_TRUE(d_kc.upload(h_kc_bytes, st), "upload kc");
   CHECK_TRUE(d_vc.upload(h_vc_bytes, st), "upload vc");
@@ -1403,7 +1413,7 @@ bool run_paged_attn_gqa_verify_case(
   CHECK_TRUE(d_qs.upload(q_start, st), "upload qs");
 
   OnecatPagedAttnDesc desc{};
-  desc.q = d_q.ptr;
+  desc.q = d_q.ptr + q_off;
   desc.k_cache = d_kc.ptr;
   desc.v_cache = d_vc.ptr;
   desc.k_scales = (codec == ONECAT_KV_FP16) ? nullptr : d_ks.ptr;
@@ -1411,7 +1421,7 @@ bool run_paged_attn_gqa_verify_case(
   desc.block_table = d_bt.ptr;
   desc.seq_lens = d_sl.ptr;
   desc.query_start_loc = d_qs.ptr;
-  desc.output = d_out.ptr;
+  desc.output = d_out.ptr + out_off;
   desc.workspace = with_workspace ? d_ws.ptr : nullptr;
   desc.workspace_bytes = ws_bytes;
   desc.num_seqs = num_seqs;
@@ -1436,16 +1446,39 @@ bool run_paged_attn_gqa_verify_case(
 
   std::vector<__half> h_out;
   CHECK_TRUE(d_out.download(h_out, st), "download gqa_verify out");
-  std::vector<double> got(h_out.size());
-  for (size_t i = 0; i < h_out.size(); ++i) got[i] = __half2float(h_out[i]);
+  std::vector<double> got(h_out.size() - out_off);
+  for (size_t i = 0; i < got.size(); ++i)
+    got[i] = __half2float(h_out[i + out_off]);
 
   const double cos_sim = cosine_similarity(got, ref);
   const double mad = max_abs_diff(got, ref);
   std::printf("       %-42s cos=%.6f max_err=%.3e\n", label, cos_sim, mad);
   CHECK_TRUE(cos_sim >= 0.9999, "gqa_verify cosine >= 0.9999");
-  CHECK_TRUE(mad < 5e-3, "gqa_verify max abs diff < 5e-3");
+  CHECK_TRUE(mad < max_err_bound, "gqa_verify max abs diff within bound");
   return true;
 }
+
+#if defined(ONECAT_TARGET_SM75)
+// The Turing grouped decode kernel takes a 4-byte aligned Q with up to 16
+// (FP16 KV) or 8 (INT8 / FP8 KV) grouped queries per KV head; anything else
+// keeps the Volta kernel.
+bool test_paged_gqa_decode_sm75_route() {
+  using onecat::sm75::paged_gqa_decode_takes;
+  alignas(16) static const __half q[4] = {};
+  CHECK_TRUE(paged_gqa_decode_takes(q, ONECAT_KV_FP16, 16), "FP16 16");
+  CHECK_TRUE(!paged_gqa_decode_takes(q, ONECAT_KV_FP16, 17), "FP16 17");
+  for (const OnecatKvCodec codec :
+       {ONECAT_KV_INT8_PER_TOKEN_HEAD, ONECAT_KV_FP8_E4M3}) {
+    CHECK_TRUE(paged_gqa_decode_takes(q, codec, 8), "INT8 / FP8 8");
+    CHECK_TRUE(!paged_gqa_decode_takes(q, codec, 9), "INT8 / FP8 9");
+  }
+  CHECK_TRUE(!paged_gqa_decode_takes(q + 1, ONECAT_KV_FP16, 4), "2-byte Q");
+  std::printf(
+      "[PASS] paged GQA decode route: FP16 16 / 17, INT8 and FP8 8 / 9 "
+      "queries, 2-byte Q\n");
+  return true;
+}
+#endif
 
 bool test_paged_attention_all(OnecatSession sess, OnecatStream st) {
   std::printf(
@@ -1535,6 +1568,79 @@ bool test_paged_attention_all(OnecatSession sess, OnecatStream st) {
   if (!run_paged_attn_gqa_verify_case(
           sess, st, "RT8 Q={8,1} H=6/1 D=256 INT8 multi-seq", 6, 1, 256, 16,
           {8, 1}, {1024, 513}, 0, ONECAT_KV_INT8_PER_TOKEN_HEAD, true, true))
+    return false;
+
+  // Grouped split-K decode/verify for D=64/128
+  // (flash_v100_paged_gqa_decode_kernel; on Turing paged_gqa_decode_sm75_kernel
+  // for a 4-byte aligned Q and at most 16 (FP16 KV) or 8 (INT8 / FP8 KV)
+  // grouped queries): q_len 1..8, 4 to 16 grouped queries, three codecs,
+  // gate, sliding window, several sequences, one split without workspace, a
+  // KV shorter than one split tile, an output that is only 2-byte aligned
+  // (element-wise stores, no workspace so the kernel itself stores); then the
+  // calls Turing keeps on the Volta kernel: a Q that is only 2-byte aligned,
+  // 9 and 16 grouped queries on INT8 / FP8 KV, 64 grouped queries. A K scale
+  // off by 1/128 costs 2.4e-4 against the FP64 reference, so these cases
+  // bound the error at 1.5e-4 (FP8 with KV 40: 3e-4).
+  constexpr double kGqaMaxErr = 1.5e-4;
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "GQA Q=1 H=32/8 (4) D=128 FP16 kv=4096+g", 32, 8, 128, 16,
+          {1}, {4096}, 0, ONECAT_KV_FP16, true, true, false, false, kGqaMaxErr))
+    return false;
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "GQA Q=2 H=8/2 (8) D=128 INT8 kv=2048", 8, 2, 128, 16, {2},
+          {2048}, 0, ONECAT_KV_INT8_PER_TOKEN_HEAD, true, false, false, false,
+          kGqaMaxErr))
+    return false;
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "GQA Q=2 H=4/1 (8) D=128 FP8 kv=3000+g", 4, 1, 128, 32, {2},
+          {3000}, 0, ONECAT_KV_FP8_E4M3, true, true, false, false, kGqaMaxErr))
+    return false;
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "GQA Q=2 H=32/4 (16) D=128 FP16 kv=3000+g", 32, 4, 128, 16,
+          {2}, {3000}, 0, ONECAT_KV_FP16, true, true, false, false, kGqaMaxErr))
+    return false;
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "GQA Q={4,1,7} H=16/8 D=64 FP16 multi-seq", 16, 8, 64, 16,
+          {4, 1, 7}, {700, 65, 1500}, 0, ONECAT_KV_FP16, true, false, false,
+          false, kGqaMaxErr))
+    return false;
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "GQA Q=2 H=6/2 (6) D=64 INT8 sw=256+g", 6, 2, 64, 16, {2},
+          {2000}, 256, ONECAT_KV_INT8_PER_TOKEN_HEAD, true, true, false, false,
+          kGqaMaxErr))
+    return false;
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "GQA Q=3 H=8/2 (12) D=128 FP16 no ws kv=900", 8, 2, 128, 16,
+          {3}, {900}, 0, ONECAT_KV_FP16, false, false, false, false,
+          kGqaMaxErr))
+    return false;
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "GQA Q=2 H=16/4 (8) D=64 FP8 kv=40", 16, 4, 64, 16, {2},
+          {40}, 0, ONECAT_KV_FP8_E4M3, true, false, false, false, 3e-4))
+    return false;
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "GQA Q=2 H=16/4 (8) D=128 INT8 out 2-byte no ws", 16, 4,
+          128, 16, {2}, {1200}, 0, ONECAT_KV_INT8_PER_TOKEN_HEAD, false, false,
+          false, true, kGqaMaxErr))
+    return false;
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "GQA Q=1 H=32/4 D=64 FP16 Q/out 2-byte no ws", 32, 4, 64,
+          16, {1}, {300}, 0, ONECAT_KV_FP16, false, false, true, true,
+          kGqaMaxErr))
+    return false;
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "GQA Q=3 H=12/4 (9) D=64 FP8 kv=700", 12, 4, 64, 16, {3},
+          {700}, 0, ONECAT_KV_FP8_E4M3, true, false, false, false, kGqaMaxErr))
+    return false;
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "GQA Q=2 H=16/2 (16) D=128 INT8 kv=2048", 16, 2, 128, 16,
+          {2}, {2048}, 0, ONECAT_KV_INT8_PER_TOKEN_HEAD, true, false, false,
+          false, kGqaMaxErr))
+    return false;
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "GQA Q=8 H=8/1 (64) D=128 FP8 kv=3000+g", 8, 1, 128, 32,
+          {8}, {3000}, 0, ONECAT_KV_FP8_E4M3, true, true, false, false,
+          kGqaMaxErr))
     return false;
 
   // Real Qwen3.5/3.8 HMMA884 Flash-V100 Prefill precision + timing benchmarks.
@@ -7044,6 +7150,9 @@ int main(int argc, char** argv) {
     ok &= test_qk_norm_rope_kv_write(sess, st);
     ok &= test_qk_norm_mrope_kv_write(sess, st);
     ok &= test_paged_attention_all(sess, st);
+#if defined(ONECAT_TARGET_SM75)
+    ok &= test_paged_gqa_decode_sm75_route();
+#endif
     ok &= test_qsa_index_score(sess, st);
     ok &= test_gdn_split_and_forward(sess, st);
     ok &= test_gdn_spec_verify(sess, st);
