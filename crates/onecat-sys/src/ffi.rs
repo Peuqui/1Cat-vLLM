@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20309;
+pub const ONECAT_ABI_VERSION: u32 = 20311;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
