@@ -6708,6 +6708,7 @@ crate::onecat_ffi_dispatch! {
     pub fn onecat_comm_world_size(comm: OnecatComm) -> i32;
     pub fn onecat_comm_has_nvlink_p2p(comm: OnecatComm) -> bool;
     pub fn onecat_comm_group_rank_bytes(world_size: usize) -> usize;
+    pub fn onecat_comm_set_copy_path(comm: OnecatComm, enabled: bool) -> OnecatStatus;
     pub fn onecat_comm_all_reduce(
         comm: OnecatComm,
         send_buf: *const c_void,
