@@ -10,7 +10,7 @@ use onecat_models::blocks::TIERED_OVERFLOW_GRAPH_BIT;
 use onecat_models::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, StepInput, spec_graph_key,
 };
-use onecat_ops::{OnecatStream, device_query};
+use onecat_ops::{OnecatStream, device_free_vram};
 use onecat_plan::SpecAccelPolicy;
 use tracing::warn;
 
@@ -66,7 +66,7 @@ fn all_ranks_can_record(ctx: &RankCtx, lockstep_gen: &mut u64, streams: usize) -
         &ctx.lockstep_failed_gen,
         lockstep_gen,
         || {
-            let free = device_query(ctx.sess.device_id())?.free_vram_bytes;
+            let free = device_free_vram(ctx.sess.device_id())?;
             ensure!(
                 free >= FREE_BESIDE_GRAPHS_BYTES,
                 "only {} MiB of GPU memory are free",

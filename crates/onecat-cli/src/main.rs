@@ -21,8 +21,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use clap::Parser;
 use onecat_engine::OnecatEngine;
-use onecat_ops::probe_all_devices;
-use onecat_plan::{DEFAULT_TP_WIDTH, EngineConfig, KvCodecKind};
+use onecat_plan::{DEFAULT_TP_WIDTH, EngineConfig, KvCodecKind, SM70ExecutionPlan};
 use onecat_weights::RebalanceStageRequest;
 use tracing_subscriber::EnvFilter;
 
@@ -228,7 +227,7 @@ async fn main() -> Result<()> {
                 spec_dynamic: !no_spec_dynamic,
                 ..defaults
             };
-            let hw = probe_all_devices()?;
+            let hw = SM70ExecutionPlan::probe_devices(&cfg)?;
             let plan =
                 resolve_preflight_plan_with_scheduler(&pre, cfg, mtp_steps, &hw, sched_policy)?;
             if json {
@@ -316,7 +315,7 @@ async fn main() -> Result<()> {
                     spec_dynamic: !no_spec_dynamic,
                     ..defaults.clone()
                 };
-                let hw = probe_all_devices()?;
+                let hw = SM70ExecutionPlan::probe_devices(&pre_cfg)?;
                 resolve_preflight_plan_with_scheduler(&pre, pre_cfg, mtp_steps, &hw, sched_policy)?;
             }
             let (effective_model_dir, resolved_pack, effective_served_name) =
@@ -471,7 +470,7 @@ async fn main() -> Result<()> {
                     spec_dynamic: !no_spec_dynamic,
                     ..defaults.clone()
                 };
-                let hw = probe_all_devices()?;
+                let hw = SM70ExecutionPlan::probe_devices(&pre_cfg)?;
                 resolve_preflight_plan_with_scheduler(&pre, pre_cfg, mtp_steps, &hw, sched_policy)?;
             }
             let (effective_model_dir, resolved_pack, effective_served_name) =

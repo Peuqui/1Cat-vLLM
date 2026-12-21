@@ -8,6 +8,7 @@ pub mod capabilities;
 mod capacity;
 pub mod config;
 pub mod deepseek_layout;
+mod device_probe;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixtures;
 mod generic_budget;

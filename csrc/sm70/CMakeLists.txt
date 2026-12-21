@@ -146,6 +146,7 @@ endfunction()
 
 onecat_add_test_if_exists(test_abi_layout "tests/test_abi_layout")
 onecat_add_test_if_exists(test_runtime_comm "tests/test_runtime_comm")
+onecat_add_test_if_exists(test_device_total_vram "tests/test_device_total_vram")
 onecat_add_test_if_exists(test_launch_validation "tests/test_launch_validation")
 onecat_add_test_if_exists(test_pinned_prefault "tests/test_pinned_prefault")
 onecat_add_test_if_exists(test_copy_to_host "tests/test_copy_to_host")

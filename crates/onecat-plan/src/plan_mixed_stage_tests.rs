@@ -23,7 +23,7 @@ fn v100(id: i32, total_gib: u64, nvlink_peers_mask: u32) -> DeviceInfo {
         sm_clock_mhz: 1530,
         mem_clock_mhz: 877,
         total_vram_bytes: total_gib * GIB,
-        free_vram_bytes: (total_gib - 1) * GIB,
+        free_vram_bytes: Some((total_gib - 1) * GIB),
         nvlink_peers_mask,
         ecc_uncorrected: 0,
         name: "Tesla V100-SXM2-32GB".to_string(),

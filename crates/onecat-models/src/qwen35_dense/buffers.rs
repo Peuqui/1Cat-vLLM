@@ -366,10 +366,10 @@ pub(super) fn budget_kv_blocks_for_dflash2(
         .saturating_add(df_scratch)
         .saturating_add(prefill_lane_reserve_bytes)
         .saturating_add(512 * 1024 * 1024);
-    let live_blocks = onecat_ops::runtime::device_query(sess.device_id())
+    let live_blocks = onecat_ops::runtime::device_free_vram(sess.device_id())
         .ok()
-        .map_or(usize::MAX, |q| {
-            (q.free_vram_bytes as usize)
+        .map_or(usize::MAX, |free| {
+            (free as usize)
                 .saturating_sub(live_reserve)
                 .checked_div(live_per_block)
                 .unwrap_or(0)

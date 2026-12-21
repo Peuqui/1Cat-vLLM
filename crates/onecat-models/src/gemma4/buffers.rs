@@ -142,9 +142,9 @@ impl Gemma4Buffers {
             + rope_bytes
             + ws_bytes
             + 512 * 1024 * 1024;
-        let live_free_cap = onecat_ops::runtime::device_query(sess.device_id())
+        let live_free_cap = onecat_ops::runtime::device_free_vram(sess.device_id())
             .ok()
-            .map(|q| (q.free_vram_bytes as usize).saturating_sub(act_bytes));
+            .map(|free| (free as usize).saturating_sub(act_bytes));
         let total_blocks = compute_shared_kv_blocks(
             plan,
             meta,

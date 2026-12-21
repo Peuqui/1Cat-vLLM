@@ -327,7 +327,12 @@ impl SM70ExecutionPlan {
             min_free_vram = min_free_vram.min(if config.plans_from_total_vram() {
                 info.total_vram_bytes
             } else {
-                info.free_vram_bytes
+                info.free_vram_bytes.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "free VRAM of GPU {} was not measured (DeviceInfo::measure_free)",
+                        info.device_id
+                    )
+                })?
             });
         }
         if min_clock == i32::MAX {

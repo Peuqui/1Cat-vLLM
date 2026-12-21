@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use onecat_models::{PipelineStage, PipelineStageConfig, StageBuilder};
-use onecat_ops::{Comm, GraphCache, Session, device_query, stream_sync};
+use onecat_ops::{Comm, GraphCache, Session, device_free_vram, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, StageLayers};
 use onecat_weights::{LoadOptions, LoadTimings, WeightArena};
 use tracing::{info, warn};
@@ -91,11 +91,7 @@ fn load_stage_runner<R: PipelineStage>(
     // card, that its own card has free what the stage needs.
     if let Some(stages) = &plan.pp_stages {
         let device = sess.device_id();
-        stages.check_card_free(
-            config.pp_stage(),
-            device,
-            device_query(device)?.free_vram_bytes,
-        )?;
+        stages.check_card_free(config.pp_stage(), device, device_free_vram(device)?)?;
     }
     let _evictor = RankCacheEvictor::maybe_start(&config.pack_dir, rank, world_size);
     let arena = WeightArena::load_rank(
@@ -173,7 +169,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         info!(
             pp_stage = config.pp_stage(),
             rank,
-            free_vram_bytes = device_query(sess.device_id())?.free_vram_bytes,
+            free_vram_bytes = device_free_vram(sess.device_id())?,
             "stage runner built"
         );
         // The handover transfer stays outside the stage forward so the forward can run inside CUDA Graphs.
@@ -419,7 +415,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         rank,
         graph_s = format!("{graph_s:.3}"),
         buckets = ?captured_buckets,
-        free_vram_bytes = device_query(sess.device_id())?.free_vram_bytes,
+        free_vram_bytes = device_free_vram(sess.device_id())?,
         "stage graphs captured"
     );
 

@@ -3,7 +3,7 @@
 //! How many paged KV blocks Muse-Glimmer gets once weights, drafter scratch and the ring are reserved.
 
 use anyhow::Result;
-use onecat_ops::{Session, device_query};
+use onecat_ops::{Session, device_free_vram};
 use onecat_plan::{SM70ExecutionPlan, VramBudget};
 use onecat_weights::WeightArena;
 
@@ -43,8 +43,7 @@ pub(super) fn budget_shared_kv_blocks(
         None => (0, 0),
     };
     let per_blk = main_per_blk + if df_in_ring { 0 } else { df_per_blk };
-    let free_now = device_query(sess.device_id())
-        .map_or(plan.vram.kv_cache_bytes, |q| q.free_vram_bytes) as usize;
+    let free_now = device_free_vram(sess.device_id()).unwrap_or(plan.vram.kv_cache_bytes) as usize;
     let graph_headroom = if df_meta.is_some() && plan.enable_cudagraph {
         1024 * 1024 * 1024
     } else if plan.enable_cudagraph {
