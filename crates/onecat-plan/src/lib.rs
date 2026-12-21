@@ -37,8 +37,8 @@ pub use accel::{
     pack_has_dflash2,
 };
 pub use backend::{
-    ArchBackend, BackendCapabilities, backend_mismatch, resolve_backend_library,
-    resolve_backend_library_with_env,
+    ArchBackend, BackendCapabilities, backend_mismatch, ensure_backend_serves_stage,
+    resolve_backend_library, resolve_backend_library_with_env,
 };
 pub use capabilities::ModelCapabilities;
 pub use config::{EngineConfig, HostMemory, KvCodecKind};
