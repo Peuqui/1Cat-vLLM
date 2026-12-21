@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20305;
+pub const ONECAT_ABI_VERSION: u32 = 20306;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -6427,6 +6427,7 @@ crate::onecat_ffi_dispatch! {
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_comm_barrier(comm: OnecatComm, stream: OnecatStream) -> OnecatStatus;
+    pub fn onecat_comm_abort(comm: OnecatComm) -> OnecatStatus;
     pub fn onecat_comm_get_direct_push_mailbox(
         comm: OnecatComm,
         out_slot0_peers: *mut *mut c_void,
