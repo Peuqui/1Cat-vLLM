@@ -7,9 +7,10 @@
 //   * Mode A and Mode B, 32, 8 and 4 heads, ratios 1/2/4, flat, all-gathered and packed Q/W
 //     layouts, DCP sharding (owned blocks, physical = virtual >> shift), the dummy block, several
 //     sequences, rows with a negative sequence or position, decode steps of 1 to 4 rows of one
-//     sequence, more rows than the grid has CTA rows, score_stride that is not a multiple of the
-//     128-column tile or of 8, Mode B pages that are not a power of two and more candidates per
-//     CTA than one compaction pass takes, INT8 code -128 and negative scales;
+//     sequence, steps of more than 64 rows (one sequence and many), more rows than the grid has CTA
+//     rows, score_stride that is not a multiple of the 128-column tile or of 8, Mode B pages that
+//     are not a power of two and more candidates per CTA than one compaction pass takes, INT8 code
+//     -128 and negative scales;
 //   * cells the kernel must not write keep their poison, cells nothing is visible in hold -inf,
 //     visible cells agree with the reference within FP16 rounding plus the FP32 accumulation error
 //     (the reference sums in double over the same FP16 key values);
@@ -644,6 +645,17 @@ int main() {
       {"A 4h r1 p16 decode 4 stride+5", false, 4, 1, 16, 1, 0, 0, false, {12000}, 5, 0, 4, false, 23},
       {"A 4h r2 p8 dcp2/1 gathered blk_max", false, 4, 2, 8, 2, 1, 1, true, {6000, 9008}, 0, 0, 0, false, 24},
       {"A 4h r1 p16 dcp4/3 packed", false, 4, 1, 16, 4, 3, 2, false, {9008, 4000}, 0, 0, 0, false, 25},
+      // More than 64 rows (a step above a decode step): rows of one sequence, odd and even counts,
+      // and rows of many sequences.
+      {"A 32h r4 p4 decode 65 blk_max", false, 32, 4, 4, 1, 0, 0, true, {20000}, 0, 0, 65, false, 30},
+      {"A 8h r2 p8 decode 139 blk_max", false, 8, 2, 8, 1, 0, 0, true, {16000}, 0, 0, 139, false, 31},
+      {"A 8h r1 p16 decode 240", false, 8, 1, 16, 1, 0, 0, false, {16000}, 3, 0, 240, false, 32},
+      {"A 32h r1 p16 dcp4/1 gathered 7 seqs", false, 32, 1, 16, 4, 1, 1, true,
+       {9008, 4000, 3008, 6000, 2000, 5008, 7008}, 0, 0, 0, false, 33},
+      {"A 32h r2 p8 dcp2/0 packed 6 seqs", false, 32, 2, 8, 2, 0, 2, false,
+       {6000, 9008, 3008, 4000, 5008, 2000}, 0, 0, 0, false, 34},
+      {"A 4h r2 p8 dcp2/1 gathered decode 99", false, 4, 2, 8, 2, 1, 1, true, {12000}, 0, 0, 99, false,
+       35},
       // Mode B: 8-token candidate blocks, page a multiple of 8, ratios 1 and 2.
       {"B 32h r2 p16", true, 32, 2, 16, 1, 0, 0, false, {8000, 3008}, 0, 300, 0, false, 11},
       {"B 8h r1 p8", true, 8, 1, 8, 1, 0, 0, false, {4000, 9000}, 0, 100, 0, false, 12},

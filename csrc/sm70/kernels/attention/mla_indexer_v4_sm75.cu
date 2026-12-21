@@ -4,14 +4,15 @@
 //
 // Same descriptor, work split over rows and columns, visibility rules, score layout (FP16, -inf
 // where nothing is visible) and `out_blk_max_fp16` as the Volta kernels of `mla_indexer_v4.cu`
-// (`mla_index_score_int8_mode_{a,b}_kernel`; the tile bookkeeping is taken from there), but every
+// (`mla_index_score_int8_mode_{a,b}_kernel`; the Mode A tile walk and visibility rules are the ones
+// of `mla_indexer_v4_common.cuh`, the Mode B bookkeeping is taken from the Volta kernel), but every
 // tensor-core op is a native sm_75 mma.m16n8k8 instead of mma.m8n8k4 (HMMA.884), which is slow on
 // sm_75:
 //   C (16 keys x 8 heads) = K (16 keys x 8 dims) * Q^T (8 dims x 8 heads)
 //   A = K, B = Q^T, both fed straight from global memory in fragment layout: lane (g, t) holds
 //   keys g and g + 8 and the dims of its 32-column slice, so the keys never pass through shared
-//   memory and scoring the rows of a tile needs no barrier (two remain per key-tile load, for the
-//   block lookup).
+//   memory and a Mode A CTA has no barrier (the lanes of a warp exchange the cache rows of their
+//   keys by shuffles).
 // A lane (g = lane >> 2, t = lane & 3) owns, per 8-head tile, the heads 2t and 2t + 1 of keys g
 // and g + 8: the head sum of a key is then a register sum plus two xor shuffles over t. With 4
 // heads the tile's heads 4..7 have zero Q and zero weight, so they add +0 to every sum.
@@ -31,16 +32,13 @@
 namespace onecat::sm75 {
 namespace {
 
+using namespace onecat::mla_index;
 using onecat::mla_detail::dequant_i8x8_fast;
-using onecat::mla_index::idx_dcp_filter_block;
-using onecat::mla_index::idx_dcp_pow2_shift;
-using onecat::mla_index::idx_neg_inf_half;
 
-constexpr int kD = 128;
-constexpr int kKeyTile = 128;       // Mode A: keys per CTA tile (4 warps x 32 keys)
-constexpr int kModeAThreads = 128;
-constexpr int kModeBThreads = 256;  // Mode B: 8 warps x 16 keys = 16 candidate blocks per step
-constexpr int kKSteps = kD / 8;     // k-steps of one dot product
+constexpr int kD = kHeadDim;
+constexpr int kModeAThreads = kKeyTile;         // Mode A: 4 warps x 32 keys = one key tile
+constexpr int kModeBThreads = 256;              // Mode B: 8 warps x 16 keys = 16 candidate blocks
+constexpr int kKSteps = kD / 8;                 // k-steps of one dot product
 
 struct IndexParams {
   OnecatMlaIndexInt8Desc d;
@@ -58,38 +56,6 @@ IndexParams make_params(const OnecatMlaIndexInt8Desc& desc, int32_t t_tile) {
   p.t_tile = t_tile;
   return p;
 }
-
-// Addresses of the heads in the three Q/W layouts of the descriptor: flat [row, H, 128], separate
-// all-gathered Q/W [dcp, row, H/dcp, ...] and the packed Q+W one (every rank block carries Q rows
-// of 130 halves-worth of storage and the weights behind them). A head h lives in rank block
-// h / local_h; local_h is a power of two (H and dcp_size are).
-template <int kH>
-struct QwLayout {
-  int32_t shift, mask;
-  int64_t q_tok_stride, q_rank_stride, w_rank_stride, w_in_rank_off;
-  int32_t w_tok_stride;
-
-  __device__ explicit QwLayout(const IndexParams& p) {
-    const OnecatMlaIndexInt8Desc& d = p.d;
-    const bool is_ag = (p.q_layout != 0 && d.dcp_size > 1);
-    const bool is_packed = (p.q_layout == 2 && d.dcp_size > 1);
-    const int32_t local_h = is_ag ? (kH / d.dcp_size) : kH;
-    const int64_t rows_local = static_cast<int64_t>(d.num_rows) * local_h;
-    shift = __ffs(local_h) - 1;
-    mask = local_h - 1;
-    q_tok_stride = static_cast<int64_t>(local_h) * kD;
-    w_tok_stride = local_h;
-    q_rank_stride = is_packed ? rows_local * (kD + 2) : rows_local * kD;
-    w_rank_stride = is_packed ? rows_local * (kD / 2 + 1) : rows_local;
-    w_in_rank_off = is_packed ? rows_local * (kD / 2) : 0;
-  }
-  __device__ int64_t q_head(int h) const {
-    return static_cast<int64_t>(h >> shift) * q_rank_stride + static_cast<int64_t>(h & mask) * kD;
-  }
-  __device__ int64_t w_head(int h) const {
-    return static_cast<int64_t>(h >> shift) * w_rank_stride + w_in_rank_off + (h & mask);
-  }
-};
 
 // Weights of the lane's heads 8 nt + 2 t and 8 nt + 2 t + 1 of one row (zero past kH).
 template <int kH>
@@ -174,181 +140,121 @@ __global__ __launch_bounds__(kModeAThreads, kH == 32 ? 2 : 3) void mla_index_sco
   static_assert(kH == 32 || kH == 8 || kH == 4, "kH must be 32, 8 or 4");
   constexpr int kNT = (kH + 7) / 8;
   const OnecatMlaIndexInt8Desc& d = p.d;
-  __shared__ int32_t s_gcol[kKeyTile];
-  __shared__ int64_t s_row_idx[kKeyTile];
-
-  const int32_t score_stride = d.score_stride;
-  const int32_t col_start = static_cast<int32_t>(blockIdx.x) * kKeyTile;
-  if (col_start >= score_stride) return;
-  const int32_t col_step = static_cast<int32_t>(gridDim.x) * kKeyTile;
+  const ModeAView view{d.token_to_seq,
+                       d.positions,
+                       d.block_table,
+                       d.out_owned_lb,
+                       d.out_owned_counts,
+                       static_cast<__half*>(d.out_scores_fp16),
+                       static_cast<__half*>(d.out_blk_max_fp16),
+                       d.num_rows,
+                       d.score_stride,
+                       d.page_size_comp,
+                       d.max_blocks_per_seq,
+                       d.max_owned_blocks,
+                       d.ratio,
+                       p.dcp_mask,
+                       p.dcp_shift,
+                       d.dcp_rank,
+                       d.virtual_dummy_block,
+                       d.phys_dummy_block,
+                       p.t_tile};
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5, lane = tid & 31;
   const int g = lane >> 2, t = lane & 3;
+  // Key slot (within the warp's 32 keys) the lane publishes the score of: row (mt, half) =
+  // (t >> 1, t & 1) of its quartet.
+  const int out_slot = 16 * (t >> 1) + 8 * (t & 1) + g;
+  const int j_out = warp * 32 + out_slot;
 
   // The lane's B column is head 8 nt + g; with 4 heads the lanes g >= 4 hold zero Q.
   const bool q_lane = (g < kH);
-  const QwLayout<kH> lay(p);
+  const QwLayout<kH> lay(d.num_rows, d.dcp_size, p.q_layout);
   int64_t q_off[kNT];
 #pragma unroll
   for (int nt = 0; nt < kNT; ++nt) q_off[nt] = q_lane ? lay.q_head(8 * nt + g) + 8 * t : 0;
-  const int32_t page = d.page_size_comp;
-  const bool p_pow2 = ((page & (page - 1)) == 0);
-  const int32_t p_shift = p_pow2 ? idx_dcp_pow2_shift(page) : -1;
-  const int32_t p_mask = page - 1;
   const __half neg_inf = idx_neg_inf_half();
   const __half* q_all = static_cast<const __half*>(d.q_idx_fp16);
-  __half* out_scores = static_cast<__half*>(d.out_scores_fp16);
-  __half* out_blk_max = static_cast<__half*>(d.out_blk_max_fp16);
+  const int32_t score_stride = d.score_stride;
 
   // Keys of the lane: i = 2 mt + half is row g + 8 half of the warp's 16-key tile mt.
   uint32_t a[4][16];
-  int32_t loaded_seq = -2, loaded_valid_cols = 0;
+  int32_t gcol_out = -1;
 
-  const int32_t t_stride = static_cast<int32_t>(gridDim.y) * p.t_tile;
-  for (int32_t col0 = col_start; col0 < score_stride; col0 += col_step) {
-    loaded_seq = -2;
-    loaded_valid_cols = 0;
-    bool any_active = false;
-    for (int32_t t_beg = static_cast<int32_t>(blockIdx.y) * p.t_tile; t_beg < d.num_rows;
-         t_beg += t_stride) {
-      const int32_t t_end = min(d.num_rows, t_beg + p.t_tile);
-      for (int32_t tok = t_beg; tok < t_end;) {
-        const int32_t cur_seq = __ldg(d.token_to_seq + tok);
-        if (cur_seq != loaded_seq) {
-          const int32_t ocnt = (cur_seq >= 0) ? __ldg(d.out_owned_counts + cur_seq) : 0;
-          const int32_t total_local = min(ocnt * page, score_stride);
-          const int32_t next_valid = max(0, min(kKeyTile, total_local - col0));
-          if (next_valid <= 0) {
-            loaded_seq = cur_seq;
-            loaded_valid_cols = 0;
-            do {
-              ++tok;
-            } while (tok < t_end && __ldg(d.token_to_seq + tok) == cur_seq);
-            continue;
-          }
-          any_active = true;
-          __syncthreads();
-          loaded_valid_cols = next_valid;
-          {
-            int32_t gcol = -1;
-            int64_t ridx = -1;
-            if (tid < loaded_valid_cols) {
-              const int32_t lc = col0 + tid;
-              const int32_t loc_blk = (p_shift >= 0) ? (lc >> p_shift) : (lc / page);
-              const int32_t off = (p_shift >= 0) ? (lc & p_mask) : (lc - loc_blk * page);
-              const int32_t lb = __ldg(d.out_owned_lb +
-                                       static_cast<int64_t>(cur_seq) * d.max_owned_blocks + loc_blk);
-              gcol = lb * page + off;
-              const int32_t pb = idx_dcp_filter_block(
-                  __ldg(d.block_table + static_cast<int64_t>(cur_seq) * d.max_blocks_per_seq + lb),
-                  p.dcp_mask, p.dcp_shift, d.dcp_rank, d.virtual_dummy_block, d.phys_dummy_block);
-              if (pb >= 0) ridx = static_cast<int64_t>(pb) * page + off;
-            }
-            s_gcol[tid] = gcol;
-            s_row_idx[tid] = ridx;
-          }
-          __syncthreads();
+  auto on_tile = [&](const TileKey& key) {
+    gcol_out = __shfl_sync(0xFFFFFFFFu, key.gcol, out_slot);
 #pragma unroll
-          for (int i = 0; i < 4; ++i) {
-            load_key_regs(d, s_row_idx[warp * 32 + 16 * (i >> 1) + 8 * (i & 1) + g], t, a[i]);
-          }
-          loaded_seq = cur_seq;
-        }
-        // A sequence without owned keys in this tile that goes on in a later row range of the CTA
-        // (gridDim.y capped) has no tile loaded: its rows are left untouched, as the Volta kernel does.
-        if (loaded_valid_cols <= 0) {
-          ++tok;
-          continue;
-        }
+    for (int i = 0; i < 4; ++i) {
+      load_key_regs(d, __shfl_sync(0xFFFFFFFFu, key.ridx, 16 * (i >> 1) + 8 * (i & 1) + g), t,
+                    a[i]);
+    }
+  };
 
-        const int32_t first_gcol = s_gcol[0];
-        const int32_t pos = __ldg(d.positions + tok);
-        const int32_t vis = (cur_seq >= 0 && pos >= 0) ? ((pos + 1) / d.ratio) : 0;
-        if (first_gcol < 0 || first_gcol >= vis) {
-          if (col0 + tid < score_stride) {
-            out_scores[static_cast<int64_t>(tok) * score_stride + col0 + tid] = neg_inf;
-          }
-          if constexpr (kEmitBlkMax) {
-            if (tid < (kKeyTile >> 3) && ((col0 >> 3) + tid) < (score_stride >> 3)) {
-              out_blk_max[static_cast<int64_t>(tok) * (score_stride >> 3) + (col0 >> 3) + tid] =
-                  neg_inf;
-            }
-          }
-          ++tok;
-          continue;
-        }
-
-        float acc[2][kNT][4];
+  auto on_token = [&](int32_t tok, int32_t vis, int32_t col0, int /*team*/, int32_t /*next_row*/) {
+    float acc[2][kNT][4];
 #pragma unroll
-        for (int mt = 0; mt < 2; ++mt)
+    for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
-          for (int nt = 0; nt < kNT; ++nt)
+      for (int nt = 0; nt < kNT; ++nt)
 #pragma unroll
-            for (int e = 0; e < 4; ++e) acc[mt][nt][e] = 0.0f;
-        const __half* q_tok = q_all + static_cast<int64_t>(tok) * lay.q_tok_stride;
+        for (int e = 0; e < 4; ++e) acc[mt][nt][e] = 0.0f;
+    const __half* q_tok = q_all + static_cast<int64_t>(tok) * lay.q_tok_stride;
 #pragma unroll
-        for (int v = 0; v < 4; ++v) {
-          uint32_t q[kNT][4];
+    for (int v = 0; v < 4; ++v) {
+      uint32_t q[kNT][4];
+#pragma unroll
+      for (int nt = 0; nt < kNT; ++nt) {
+        const uint4 r = q_lane ? __ldg(reinterpret_cast<const uint4*>(q_tok + q_off[nt] + 32 * v))
+                               : make_uint4(0u, 0u, 0u, 0u);
+        q[nt][0] = r.x;
+        q[nt][1] = r.y;
+        q[nt][2] = r.z;
+        q[nt][3] = r.w;
+      }
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
 #pragma unroll
           for (int nt = 0; nt < kNT; ++nt) {
-            const uint4 r = q_lane
-                                ? __ldg(reinterpret_cast<const uint4*>(q_tok + q_off[nt] + 32 * v))
-                                : make_uint4(0u, 0u, 0u, 0u);
-            q[nt][0] = r.x;
-            q[nt][1] = r.y;
-            q[nt][2] = r.z;
-            q[nt][3] = r.w;
-          }
-#pragma unroll
-          for (int s = 0; s < 4; ++s) {
-#pragma unroll
-            for (int mt = 0; mt < 2; ++mt) {
-#pragma unroll
-              for (int nt = 0; nt < kNT; ++nt) {
-                mma_m16n8k8_f16_f32(acc[mt][nt], a[2 * mt][4 * v + s], a[2 * mt + 1][4 * v + s],
-                                    q[nt][s]);
-              }
-            }
+            mma_m16n8k8_f16_f32(acc[mt][nt], a[2 * mt][4 * v + s], a[2 * mt + 1][4 * v + s],
+                                q[nt][s]);
           }
         }
-
-        float w[kNT][2];
-        load_weights<kH>(lay, d.q_weights_fp32 + static_cast<int64_t>(tok) * lay.w_tok_stride, t,
-                         w);
-        const float s00 = head_sum<kNT>(acc[0], 0, w), s01 = head_sum<kNT>(acc[0], 1, w);
-        const float s10 = head_sum<kNT>(acc[1], 0, w), s11 = head_sum<kNT>(acc[1], 1, w);
-        // Lane quartet member t publishes key row (mt, half) = (t >> 1, t & 1) of the warp.
-        const float tot = (t == 0) ? s00 : ((t == 1) ? s01 : ((t == 2) ? s10 : s11));
-        const int j = warp * 32 + 16 * (t >> 1) + 8 * (t & 1) + g;
-        const int32_t gcol = s_gcol[j];
-        const bool ok = (j < loaded_valid_cols) && (gcol >= 0) && (gcol < vis);
-        const __half hv = ok ? __float2half_rn(tot) : neg_inf;
-        if ((col0 + j) < score_stride) {
-          out_scores[static_cast<int64_t>(tok) * score_stride + col0 + j] = hv;
-        }
-        if constexpr (kEmitBlkMax) {
-          // The newest (possibly partially filled) 8-token block is pinned to +inf, as in the
-          // Volta kernel.
-          const bool is_last_blk = ok && (vis > 0) && ((gcol >> 3) == ((vis - 1) >> 3));
-          float bm = is_last_blk ? INFINITY : (ok ? __half2float(hv) : -INFINITY);
-          bm = fmaxf(bm, __shfl_xor_sync(0xFFFFFFFFu, bm, 4));
-          bm = fmaxf(bm, __shfl_xor_sync(0xFFFFFFFFu, bm, 8));
-          bm = fmaxf(bm, __shfl_xor_sync(0xFFFFFFFFu, bm, 16));
-          if (g == 0) {
-            const int32_t b_idx = (col0 >> 3) + (j >> 3);
-            if (b_idx < (score_stride >> 3)) {
-              out_blk_max[static_cast<int64_t>(tok) * (score_stride >> 3) + b_idx] =
-                  (isinf(bm) && (bm > 0.0f)) ? __ushort_as_half(0x7C00u)
-                                             : (isfinite(bm) ? __float2half_rn(bm) : neg_inf);
-            }
-          }
-        }
-        ++tok;
       }
     }
-    if (!any_active) break;
-  }
+
+    float w[kNT][2];
+    load_weights<kH>(lay, d.q_weights_fp32 + static_cast<int64_t>(tok) * lay.w_tok_stride, t, w);
+    const float s00 = head_sum<kNT>(acc[0], 0, w), s01 = head_sum<kNT>(acc[0], 1, w);
+    const float s10 = head_sum<kNT>(acc[1], 0, w), s11 = head_sum<kNT>(acc[1], 1, w);
+    // Two levels of selects on the bits of t: the chained form (t == 0 ? .. : t == 1 ? ..) compiled
+    // to a divergent branch that made the 4-head blk_max kernel 6 to 9 % slower.
+    const float tot_mt0 = (t & 1) ? s01 : s00, tot_mt1 = (t & 1) ? s11 : s10;
+    const float tot = (t & 2) ? tot_mt1 : tot_mt0;
+    const bool ok = (gcol_out >= 0) && (gcol_out < vis);
+    const __half hv = ok ? __float2half_rn(tot) : neg_inf;
+    if ((col0 + j_out) < score_stride) {
+      view.out_scores[static_cast<int64_t>(tok) * score_stride + col0 + j_out] = hv;
+    }
+    if constexpr (kEmitBlkMax) {
+      // The 8 keys of a block sit on the 8 lanes that differ in bits 2, 3 and 4 (g).
+      float bm = blk_max_seed(ok, gcol_out, vis, hv);
+      bm = fmaxf(bm, __shfl_xor_sync(0xFFFFFFFFu, bm, 4));
+      bm = fmaxf(bm, __shfl_xor_sync(0xFFFFFFFFu, bm, 8));
+      bm = fmaxf(bm, __shfl_xor_sync(0xFFFFFFFFu, bm, 16));
+      if (g == 0) {
+        const int32_t b_idx = (col0 >> 3) + (j_out >> 3);
+        if (b_idx < (score_stride >> 3)) {
+          view.out_blk_max[static_cast<int64_t>(tok) * (score_stride >> 3) + b_idx] =
+              blk_max_half(bm);
+        }
+      }
+    }
+  };
+
+  mode_a_tile_loop<1, kEmitBlkMax>(view, on_tile, on_token);
 }
 
 // ============================================================================
@@ -404,7 +310,7 @@ __device__ __forceinline__ void mode_b_row(const IndexParams& p, int32_t tok, in
 
   // The row's Q fragments (B operand of the 8-head tiles) and this lane's weights; with 4 heads the
   // lanes g >= 4 hold zero Q.
-  const QwLayout<kH> lay(p);
+  const QwLayout<kH> lay(d.num_rows, d.dcp_size, p.q_layout);
   const __half* q_tok = static_cast<const __half*>(d.q_idx_fp16) + static_cast<int64_t>(tok) * lay.q_tok_stride;
   uint32_t q[kNT][16];
   float w[kNT][2];

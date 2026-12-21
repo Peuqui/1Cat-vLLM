@@ -43,6 +43,10 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     // of a 128-key tile (64 registers) next to the 32 accumulators and the Q fragments of 32 heads.
     // The Volta scorer kernels of the same entry (`mla_index_score_int8_*`) do not match this name.
     "mla_index_score_mode",
+    // The Volta INT8 indexer scorer Mode A (`mla_indexer_v4.cu`) holds the dequantised key fragments
+    // of its lane (64 registers) next to the accumulators of up to four 8-head tiles. The H=4 fast
+    // path (`mla_index_score_int8_mode_a_h4_kernel`) does not match this name.
+    "mla_index_score_int8_mode_a_kernel",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
