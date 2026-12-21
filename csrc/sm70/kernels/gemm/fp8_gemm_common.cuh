@@ -39,6 +39,14 @@ struct SplitOutPod {
   int32_t n0, n1, n2, n3, n4;
 };
 
+// Warps of a generic-K INT8-QPN8 CTA (Volta and Turing kernel): eight
+// from 16 128-K blocks on, four below.
+constexpr int qpn8_gen_k_warps(int k_blocks) {
+  return k_blocks >= 16 ? 8 : 4;
+}
+static_assert(qpn8_gen_k_warps(15) == 4, "four warps below 16 K blocks");
+static_assert(qpn8_gen_k_warps(16) == 8, "eight warps from 16 K blocks");
+
 static __device__ __forceinline__ void int8x8_to_u32x4_fast(uint2 q, unsigned& b0,
                                                      unsigned& b1, unsigned& b2,
                                                      unsigned& b3) {

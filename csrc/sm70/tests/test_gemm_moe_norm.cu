@@ -14,6 +14,9 @@
 #include "onecat/types.h"
 #include "kernels/common/sm70_common.cuh"
 #include "kernels/norm_quant/hc_common.cuh"
+#if defined(ONECAT_TARGET_SM75)
+#include "kernels/gemm/fp8_qpn8_gen_k_sm75.h"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -2506,6 +2509,10 @@ bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
     int ba_n;    // >0 -> fused BA
     float alpha;
     const char* label;
+    // Weight amplitude 2^-3..2^3 per column and 128-K block, so every
+    // column of a block has its own scale (uniform weights give all
+    // columns nearly the same one).
+    bool vary_amplitude = false;
   };
   const WmmaCase cases[] = {
       {16, 1024, 2560, 0, 0, 1.0f, "int8_qpn8_wmma M=16 Tile32 2560x1024"},
@@ -2525,6 +2532,18 @@ bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
       {3, 1024, 1280, 0, 0, 0.5f, "int8_qpn8_k1024 M=3 1280x1024"},
       {8, 1024, 2560, 0, 0, 1.0f, "int8_qpn8_k1024 M=8 2560x1024"},
       {8, 1024, 1280, 512, 0, 1.0f, "int8_qpn8_k1024 M=8 split2 1280+512x1024"},
+      // Generic K with M <= 8 (int8_qpn8_tile16_gen_k_kernel, on Turing the
+      // m16n8k8 kernel): four and eight warps (K blocks below and from 16
+      // on), split outputs, alpha, M = 1..8, per-column scales.
+      {2, 640, 1024, 512, 0, 1.0f, "int8_qpn8_gen_k M=2 kb5 split2"},
+      {5, 3072, 2048, 0, 0, 0.5f, "int8_qpn8_gen_k M=5 kb24 2048x3072"},
+      {8, 4096, 1024, 1024, 0, 1.0f, "int8_qpn8_gen_k M=8 kb32 split2"},
+      {3, 5120, 512, 0, 0, 1.0f, "int8_qpn8_gen_k M=3 kb40 512x5120"},
+      {6, 12288, 1024, 0, 0, 1.0f, "int8_qpn8_gen_k M=6 kb96 1024x12288"},
+      {4, 17408, 512, 0, 0, 1.0f, "int8_qpn8_gen_k M=4 kb136 512x17408"},
+      {3, 1920, 1024, 512, 0, 1.0f, "int8_qpn8_gen_k M=3 kb15 split2 amp",
+       true},
+      {7, 4096, 2048, 0, 0, 1.0f, "int8_qpn8_gen_k M=7 kb32 amp", true},
   };
 
   for (const auto& tc : cases) {
@@ -2533,8 +2552,16 @@ bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
     std::vector<half> h_w0(static_cast<size_t>(tc.n0) * tc.k);
     std::vector<half> h_w1(static_cast<size_t>(tc.n1) * tc.k);
     for (auto& v : h_a) v = f32_to_h(dist(rng));
-    for (auto& v : h_w0) v = f32_to_h(dist(rng));
-    for (auto& v : h_w1) v = f32_to_h(dist(rng));
+    auto fill_weights = [&](std::vector<half>& w) {
+      for (size_t i = 0; i < w.size(); ++i) {
+        const int col = static_cast<int>(i / tc.k);
+        const int kb = static_cast<int>(i % tc.k) / 128;
+        const int e = tc.vary_amplitude ? (col * 5 + kb * 3) % 7 - 3 : 0;
+        w[i] = f32_to_h(std::ldexp(dist(rng), e));
+      }
+    };
+    fill_weights(h_w0);
+    fill_weights(h_w1);
 
     DevBuf d_a(sess, h_a.size() * sizeof(half));
     DevBuf d_w0(sess, h_w0.size() * sizeof(half));
@@ -2552,10 +2579,21 @@ bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
     CHECK_OK(onecat_int8_qpn8_quant_pack_fp16(
         srcs, n_list, num_outs, d_codes.ptr, d_scales.ptr, tc.k, stream));
 
-    DevBuf d_o0(sess, static_cast<size_t>(tc.m) * tc.n0 * sizeof(half));
-    DevBuf d_o1(sess,
-                std::max<size_t>(1, static_cast<size_t>(tc.m) * tc.n1) *
-                    sizeof(half));
+    // Eight guard rows behind the M output rows of each output: a kernel
+    // that stored rows beyond M would overwrite the sentinel there.
+    constexpr int kGuardRows = 8;
+    const half sentinel = f32_to_h(-4096.0f);
+    const size_t o0_elems = static_cast<size_t>(tc.m + kGuardRows) * tc.n0;
+    const size_t o1_elems = static_cast<size_t>(tc.m + kGuardRows) * tc.n1;
+    const std::vector<half> h_fill(std::max(o0_elems, o1_elems), sentinel);
+    DevBuf d_o0(sess, o0_elems * sizeof(half));
+    DevBuf d_o1(sess, std::max<size_t>(1, o1_elems) * sizeof(half));
+    CHECK_OK(onecat_memcpy_h2d_async(d_o0.ptr, h_fill.data(),
+                                     o0_elems * sizeof(half), stream));
+    if (tc.n1 > 0) {
+      CHECK_OK(onecat_memcpy_h2d_async(d_o1.ptr, h_fill.data(),
+                                       o1_elems * sizeof(half), stream));
+    }
     void* outs[2] = {d_o0.ptr, d_o1.ptr};
 
     // `ba_n` is total rows of `ba_weight` (`[ba_n, K]`), split evenly into
@@ -2622,12 +2660,34 @@ bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
       return true;
     };
 
-    if (!check_mat(h_w0, d_o0.ptr, tc.n0, tc.alpha, tc.label, 0.03, 0.9995))
+    auto check_guard = [&](const void* d_out_ptr, int n, const char* lbl) {
+      std::vector<half> h_all(static_cast<size_t>(tc.m + kGuardRows) * n);
+      CHECK_OK(copy_d2h(h_all, d_out_ptr, stream));
+      for (size_t i = static_cast<size_t>(tc.m) * n; i < h_all.size(); ++i) {
+        if (h_to_u16(h_all[i]) != h_to_u16(sentinel)) {
+          std::fprintf(stderr, "[FAIL] %s: store beyond row M at %zu\n", lbl,
+                       i);
+          ++g_failures;
+          return false;
+        }
+      }
+      return true;
+    };
+
+    // The weights are uniform in +-0.4, so every 128-K column scale is close
+    // to 0.4 / 127: a column read with the scale of another column moves the
+    // cosine only to about 0.99996. INT8 with a per-128-K scale keeps the
+    // cosine above 0.99998 (measured 0.999992 on Volta and Turing).
+    constexpr double kQpn8MinCos = 0.99998;
+    if (!check_mat(h_w0, d_o0.ptr, tc.n0, tc.alpha, tc.label, 0.03,
+                   kQpn8MinCos))
       return false;
+    if (!check_guard(d_o0.ptr, tc.n0, tc.label)) return false;
     if (tc.n1 > 0) {
       if (!check_mat(h_w1, d_o1.ptr, tc.n1, tc.alpha,
-                     "int8_qpn8 split out1", 0.03, 0.9995))
+                     "int8_qpn8 split out1", 0.03, kQpn8MinCos))
         return false;
+      if (!check_guard(d_o1.ptr, tc.n1, "int8_qpn8 split out1")) return false;
     }
     if (tc.ba_n > 0) {
       std::vector<half> h_wb(h_ba.begin(),
@@ -2644,6 +2704,28 @@ bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
   }
   return true;
 }
+
+#if defined(ONECAT_TARGET_SM75)
+// The Turing generic-K kernel covers 8 token rows per launch: any other M
+// must be refused before a launch (null buffers, so a launch would fault).
+void test_int8_qpn8_gen_k_sm75_rejects_other_m() {
+  const onecat::sm70::fp8_detail::SplitOutPod pod{};
+  for (const int32_t m : {-1, 0, 9, 16, 64}) {
+    const OnecatStatus st = onecat::sm75::launch_int8_qpn8_gen_k(
+        nullptr, nullptr, nullptr, nullptr, pod, 1024, m, 4096, 1.0f, false,
+        nullptr);
+    if (st != ONECAT_ERR_INVALID_ARG) {
+      std::fprintf(stderr,
+                   "[FAIL] int8_qpn8_gen_k_sm75 m=%d: status %d, "
+                   "expected INVALID_ARG\n",
+                   static_cast<int>(m), static_cast<int>(st));
+      ++g_failures;
+      return;
+    }
+  }
+  std::printf("[PASS] int8_qpn8_gen_k_sm75 refuses m outside 1..8\n");
+}
+#endif
 
 // ============================================================================
 // Test 10: NVFP4 Skinny & Grouped MoE (Prepack, W13, W2, Decode + BM64 Prefill)
@@ -7926,6 +8008,9 @@ int main() {
   test_moe_fused(sess, stream);
   test_bf16_linear_and_dense_moe(sess, stream);
   test_int8_qpn8_wmma(sess, stream);
+#if defined(ONECAT_TARGET_SM75)
+  test_int8_qpn8_gen_k_sm75_rejects_other_m();
+#endif
   test_nvfp4_skinny_and_grouped_moe(sess, stream);
   test_dflash_fused_and_hc_prefill_peer(sess, stream, dev_count);
   test_qwen4_and_flashnext_singlepass_moe_m512(sess, stream);
