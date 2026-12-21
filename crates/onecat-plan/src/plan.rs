@@ -181,8 +181,14 @@ impl SM70ExecutionPlan {
             selected_hw[0].sm_major,
             selected_hw[0].sm_minor,
         );
+        // Every pipeline stage is its own process with its own backend library, so a stage is only
+        // asked to serve its own cards; clocks, ECC and memory below still look at all of them,
+        // because every stage plans the whole pipeline.
+        let own_cards = config.stage_devices()?;
         for info in &selected_hw {
-            if let Some(reason) = backend_mismatch(backend, info) {
+            if own_cards.contains(&info.device_id)
+                && let Some(reason) = backend_mismatch(backend, info)
+            {
                 strict_check(
                     reason,
                     "strict_plan=true forbids a GPU the loaded backend library does not serve",
