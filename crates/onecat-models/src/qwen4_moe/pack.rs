@@ -350,11 +350,9 @@ pub(super) fn pack_hc_and_attn_weights(
         if !tight_vram {
             return true;
         }
-        onecat_ops::runtime::device_query(sess.device_id())
+        onecat_ops::runtime::device_free_vram(sess.device_id())
             .ok()
-            .is_none_or(|info| {
-                (info.free_vram_bytes as usize) >= needed_bytes.saturating_add(512 * 1024 * 1024)
-            })
+            .is_none_or(|free| (free as usize) >= needed_bytes.saturating_add(512 * 1024 * 1024))
     };
 
     let pack_hc_m8 = |hc: &mut HcWeights| -> Result<()> {

@@ -28,9 +28,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use onecat_models::PoolingStrategy;
-use onecat_ops::{
-    Comm, Session, SmPartition, probe_all_devices, query_backend_info, verify_abi_version,
-};
+use onecat_ops::{Comm, Session, SmPartition, query_backend_info, verify_abi_version};
 use onecat_plan::{
     EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan, SchedulerPolicyConfig, SpecAccelPolicy,
     backend_mismatch,
@@ -123,7 +121,7 @@ impl OnecatEngine {
         if config.pp_size <= 1 {
             onecat_ops::ensure_eager_cuda_module_loading();
         }
-        let hw_infos = probe_all_devices()?;
+        let hw_infos = SM70ExecutionPlan::probe_devices(&config)?;
         let model_cfg = ModelConfig::from_engine_config(&config)?;
         let mut plan = SM70ExecutionPlan::resolve_with_scheduler_config(
             &config,
