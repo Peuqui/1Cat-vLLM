@@ -180,6 +180,10 @@ pub(crate) enum Commands {
         /// Disable adaptive dynamic speculative width (force fixed-K draft steps).
         #[arg(long)]
         no_spec_dynamic: bool,
+        /// Turn the prefix cache off. A model whose runner has no snapshot slots for the
+        /// recurrent state cannot serve with it on.
+        #[arg(long)]
+        no_prefix_cache: bool,
         #[arg(long)]
         no_strict: bool,
         /// Emit machine-readable JSON execution plan (for 1Cat Studio preflight).
@@ -371,6 +375,10 @@ pub(crate) enum Commands {
         /// Disable adaptive dynamic speculative width (force fixed-K for regression benchmarks).
         #[arg(long)]
         no_spec_dynamic: bool,
+        /// Turn the prefix cache off. A model whose runner has no snapshot slots for the
+        /// recurrent state cannot serve with it on.
+        #[arg(long)]
+        no_prefix_cache: bool,
         #[arg(long)]
         no_cudagraph: bool,
         #[arg(long)]
@@ -463,6 +471,10 @@ pub(crate) enum Commands {
         /// Disable adaptive dynamic speculative width (default: enabled for serve).
         #[arg(long)]
         no_spec_dynamic: bool,
+        /// Turn the prefix cache off. A model whose runner has no snapshot slots for the
+        /// recurrent state cannot serve with it on.
+        #[arg(long)]
+        no_prefix_cache: bool,
         #[arg(long)]
         no_cudagraph: bool,
         #[arg(long)]

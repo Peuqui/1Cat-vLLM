@@ -66,7 +66,7 @@ impl Glm5RunnerConfig {
             );
         }
         if plan.enable_prefix_cache {
-            bail!("the GLM runner has no prefix cache yet");
+            bail!("the GLM runner has no prefix cache yet; pass --no-prefix-cache");
         }
         let max_batch = glm_max_batch(plan.max_concurrency);
         Ok(Self {
