@@ -25,6 +25,20 @@ pub(crate) struct PackOverlayArgs {
     pub(crate) embed_from: Option<PathBuf>,
     pub(crate) mmproj: Option<PathBuf>,
     pub(crate) prepack_qpn2: bool,
+    /// `--embed-on-host`: the auto-pack writes an embedding its packs share as one host file.
+    pub(crate) embed_on_host: bool,
+}
+
+impl PackOverlayArgs {
+    /// The overlays for the auto-pack: `embed_on_host` resolved for the model as the plan resolves
+    /// it, so a pack shares its embedding exactly when the load reads it from the host.
+    pub(crate) fn for_pack(self, model_cfg: &onecat_plan::ModelConfig, pp: usize) -> Result<Self> {
+        let (embed_on_host, _note) = model_cfg.resolve_embed_on_host(self.embed_on_host, pp)?;
+        Ok(Self {
+            embed_on_host,
+            ..self
+        })
+    }
 }
 
 /// Auto-detects tensor-parallel size when `--tp` is omitted:
@@ -146,6 +160,7 @@ pub(crate) fn resolve_model_and_pack(
         mmproj: overlays.mmproj,
         prepack_qpn2: overlays.prepack_qpn2,
         dedup_replicated: true,
+        embed_on_host: overlays.embed_on_host,
     };
     let resolved_pack =
         resolve_or_prepare_pack_dir_with_options(model, explicit_pack_dir, cache_dir, &opts)?;
@@ -238,6 +253,9 @@ pub(crate) fn run_pack(args: PackCliArgs) -> Result<()> {
                 mmproj: args.mmproj,
                 prepack_qpn2: args.qpn2,
                 dedup_replicated: args.dedup_replicated,
+                // An explicit pack keeps the embedding in its rank files: it loads with and
+                // without `--embed-on-host`.
+                ..HfPackOptions::default()
             },
         )?,
         SourceFormat::Gguf => pack_gguf_to_onecw_with_sidecars(
@@ -416,6 +434,10 @@ fn read_pack_meta_info(dir: &Path) -> (String, String) {
         .to_string();
     (arch, src)
 }
+
+#[cfg(test)]
+#[path = "cache_cmd_overlay_tests.rs"]
+mod overlay_tests;
 
 #[cfg(test)]
 mod tests {

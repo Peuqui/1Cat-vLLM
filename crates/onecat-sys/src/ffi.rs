@@ -6450,6 +6450,13 @@ crate::onecat_ffi_dispatch! {
         out_ptr: *mut *mut c_void,
         bytes: usize,
     ) -> OnecatStatus;
+    pub fn onecat_host_register_readonly(
+        sess: OnecatSession,
+        host: *const c_void,
+        nbytes: usize,
+        out_dev: *mut *mut c_void,
+    ) -> OnecatStatus;
+    pub fn onecat_host_unregister(host: *const c_void) -> OnecatStatus;
     pub fn onecat_graph_cache_create(
         sess: OnecatSession,
         out_cache: *mut OnecatGraphCache,

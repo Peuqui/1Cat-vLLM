@@ -166,6 +166,15 @@ fn extent(t: &LoadedTensor) -> (u64, u64) {
 /// Byte ranges `[from, to)` of the arena.
 type Extents = Vec<(u64, u64)>;
 
+/// Whether a tensor's bytes lie outside the arena: in a private host buffer or in a mapped shared
+/// file. Its entry carries offset 0.
+fn off_arena<'a, H, S>(
+    host: &'a HashMap<String, H>,
+    shared: &'a HashMap<String, S>,
+) -> impl Fn(&str) -> bool + 'a {
+    move |name| host.contains_key(name) || shared.contains_key(name)
+}
+
 /// Forgets `names` and returns the arena extents of those and of the tensors that stay. A tensor
 /// in host RAM (`in_host`) has no bytes in the arena, so it is in neither list: its entry carries
 /// offset 0, which would pin or free the start of the arena.
@@ -197,9 +206,8 @@ impl WeightArena {
     /// Forgets `names` and frees the pages that held only them. The model must have copied what
     /// it needs, with that work finished on the GPU. Returns the bytes freed.
     pub fn release(&mut self, names: &[String]) -> Result<usize> {
-        let host = &self.host;
-        let (dead, live) =
-            release_extents(&mut self.tensors, names, |name| host.contains_key(name));
+        let in_host = off_arena(&self.host, &self.mapped);
+        let (dead, live) = release_extents(&mut self.tensors, names, in_host);
         let mut freed = 0;
         for (from, to) in dead_pages(self.arena_bytes() as u64, &dead, &live) {
             let (at, len) = ((from * PAGE) as usize, ((to - from) * PAGE) as usize);
@@ -254,17 +262,23 @@ mod tests {
                 tensor("kept", 8 * mb, 4 * mb),
             ])
         };
-        let in_host = |name: &str| name == "embed";
-        let names = |n: &str| [n.to_string()];
+        // Private host buffers and mapped shared files are both outside the arena.
+        for (host, shared) in [(Some("embed"), None), (None, Some("embed"))] {
+            let map = |name: Option<&str>| name.map(|n| (n.to_string(), ())).into_iter().collect();
+            let (host, shared): (HashMap<String, ()>, HashMap<String, ()>) =
+                (map(host), map(shared));
+            let in_host = off_arena(&host, &shared);
+            let names = |n: &str| [n.to_string()];
 
-        let mut tensors = load();
-        let (dead, live) = release_extents(&mut tensors, &names("first"), in_host);
-        assert_eq!(dead_pages(16 * mb, &dead, &live), vec![(0, 2)]);
+            let mut tensors = load();
+            let (dead, live) = release_extents(&mut tensors, &names("first"), &in_host);
+            assert_eq!(dead_pages(16 * mb, &dead, &live), vec![(0, 2)]);
 
-        let mut tensors = load();
-        let (dead, live) = release_extents(&mut tensors, &names("embed"), in_host);
-        assert!(!tensors.contains_key("embed"));
-        assert!(dead_pages(16 * mb, &dead, &live).is_empty());
+            let mut tensors = load();
+            let (dead, live) = release_extents(&mut tensors, &names("embed"), &in_host);
+            assert!(!tensors.contains_key("embed"));
+            assert!(dead_pages(16 * mb, &dead, &live).is_empty());
+        }
     }
 
     fn manifest(tensors: &[(&str, bool)]) -> OnecwManifest {

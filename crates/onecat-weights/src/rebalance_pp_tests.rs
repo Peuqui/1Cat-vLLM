@@ -469,3 +469,31 @@ fn routes_loop_gates_and_shards_replicated_tier1_tensors_across_ranks() {
         assert_eq!(r1.tensor(ck).unwrap().fnv64, fnv1a_64(&conv[8..]));
     }
 }
+
+#[test]
+fn a_pack_that_takes_its_embedding_from_a_shared_file_is_not_rebalanced() {
+    let tmp = TmpGuard::new("shared");
+    let s0 = tmp.0.join("stage0");
+    let s1 = tmp.0.join("stage1");
+    write_stage_dir(&s0, 2, 0, &[0, 1], false, false, true);
+    write_stage_dir(&s1, 2, 1, &[2, 3], false, true, true);
+    let shared = crate::shared_tensor::write_shared_tensor(
+        &s0,
+        "embed_tokens.weight",
+        "fp16",
+        vec![4, 8],
+        &[0x11u8; 64],
+        false,
+    )
+    .unwrap();
+    crate::shared_tensor::write_shared_only_stage_info(&s0, std::slice::from_ref(&shared)).unwrap();
+    let out = tmp.0.join("rebalanced_stage0");
+    let err = rebalance_onecw_pp4(&mk_req(vec![s0, s1], out.clone(), 0, (0, 3), Some(0)))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("embed_tokens.weight") && err.contains(&shared.file),
+        "{err}"
+    );
+    assert!(!out.exists(), "nothing written");
+}

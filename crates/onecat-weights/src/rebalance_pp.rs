@@ -285,6 +285,20 @@ pub fn rebalance_onecw_pp4(req: &RebalanceStageRequest) -> Result<RebalanceSumma
             req.pp_stage
         );
     }
+    // Only the rank files are copied: a stage built from a pack that takes a tensor from a shared
+    // host file would lack that tensor.
+    for source in &req.sources {
+        let shared = crate::shared_tensor::read_shared_tensors(source)?;
+        if let Some(first) = shared.first() {
+            bail!(
+                "'{}' takes '{}' from the shared file '{}' (packed for --embed-on-host); \
+                 rebalance-pp copies only rank files, so rebalance a pack packed without it",
+                source.display(),
+                first.name,
+                first.file
+            );
+        }
+    }
     fs::create_dir_all(&req.out_dir)
         .with_context(|| format!("failed creating '{}'", req.out_dir.display()))?;
 

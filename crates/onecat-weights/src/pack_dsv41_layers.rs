@@ -12,6 +12,7 @@ use crate::pack_qwen4_aux::{
     append_col_split_tp, packer_threads, parallel_bytes_to_fp16, row_slice_bytes,
     run_ordered_pipeline, split_cols_tp, write_ranks_parallel,
 };
+use crate::shared_tensor::{SharedTensorRef, write_shared_tensor};
 use crate::st_reader::RawSafetensorsStore;
 use crate::stream_writer::{StreamingOnecwWriter, bytes_to_f32_raw};
 
@@ -663,6 +664,25 @@ pub(crate) fn load_embed_tokens_fp16(embed_from: &Path) -> Result<(Vec<u8>, Vec<
     let f16 = parallel_bytes_to_fp16(m.dtype, &st.read_tensor(&key)?)?;
     let shape: Vec<i64> = m.shape.iter().map(|&d| d as i64).collect();
     Ok((f16, shape))
+}
+
+/// Writes the FP16 token embedding of `embed_from` as the shared host file of the pack in
+/// `pack_dir` instead of into its rank files; the stage pack and the DSpark pack of one run write
+/// the same bytes, so they list one file.
+pub(crate) fn share_embed_tokens_fp16(
+    embed_from: &Path,
+    pack_dir: &Path,
+    checksum: bool,
+) -> Result<SharedTensorRef> {
+    let (bytes, shape) = load_embed_tokens_fp16(embed_from)?;
+    write_shared_tensor(
+        pack_dir,
+        onecat_plan::plan::EMBED_TOKENS_TENSOR,
+        "fp16",
+        shape,
+        &bytes,
+        checksum,
+    )
 }
 
 pub(crate) fn finalize_and_verify(

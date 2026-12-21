@@ -17,6 +17,16 @@ impl SM70ExecutionPlan {
             Vec::new()
         }
     }
+
+    /// Tensors the weight loader keeps in host RAM for the draft model of the last stage: with the
+    /// embedding on the host, the draft model's copy of it (a row gather too) is there as well.
+    pub fn draft_host_resident_tensors(&self) -> Vec<String> {
+        if self.embed_on_host {
+            vec![EMBED_TOKENS_TENSOR.to_string()]
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 #[cfg(test)]

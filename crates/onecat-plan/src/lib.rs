@@ -9,6 +9,7 @@ mod capacity;
 pub mod config;
 pub mod deepseek_layout;
 mod device_probe;
+mod dspark_sidecar;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixtures;
 mod generic_budget;
@@ -57,6 +58,10 @@ pub use config::{EngineConfig, HostMemory, KvCodecKind};
 pub use deepseek_layout::{
     dsv41_compress_ratio, dsv41_default_pp_split, dsv41_is_kv_source, dsv41_kv_source_of,
     dsv41_pp_layout_problem, dsv41_stage_comp_cache_ratios,
+};
+pub use dspark_sidecar::{
+    DSPARK_SHARED_EMBED_SIDECAR_DIR, DSPARK_SIDECAR_DIR, dspark_sidecar_dir_name,
+    locate_dspark_sidecar, resolve_dspark_candidate,
 };
 pub use glm_loop_config::GlmLoopConfig;
 pub use host_kv_budget::{

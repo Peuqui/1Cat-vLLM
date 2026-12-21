@@ -210,12 +210,11 @@ fn pp_partition_defaults_and_custom_splits() {
     assert!(compute_stage_layer_range(40, 4, 4, None).is_err());
 }
 
-#[test]
-fn synthetic_dsv41_stage_and_dspark5_pack_tp2_pp2() {
-    let tmp = TmpGuard::new("tp2_pp2");
-    let mdir = tmp.0.join("dsv41_mini");
-    let dsdir = tmp.0.join("dspark_mini");
-    let st1_out = tmp.0.join("stage1");
+/// Writes a two-layer DeepSeek-V4.1 model (embedding 8 x 32) and a one-layer DSpark5 drafter
+/// into `root`; returns their directories.
+fn write_mini_models(root: &Path) -> (PathBuf, PathBuf) {
+    let mdir = root.join("dsv41_mini");
+    let dsdir = root.join("dspark_mini");
     fs::create_dir_all(&mdir).unwrap();
     fs::create_dir_all(&dsdir).unwrap();
 
@@ -293,7 +292,14 @@ fn synthetic_dsv41_stage_and_dspark5_pack_tp2_pp2() {
     ];
     push_layer(&mut d_items, "mtp.0");
     write_st(&dsdir.join("model.safetensors"), &d_items);
+    (mdir, dsdir)
+}
 
+#[test]
+fn synthetic_dsv41_stage_and_dspark5_pack_tp2_pp2() {
+    let tmp = TmpGuard::new("tp2_pp2");
+    let (mdir, dsdir) = write_mini_models(&tmp.0);
+    let st1_out = tmp.0.join("stage1");
     let sum = pack_deepseek_v41_stage(
         &mdir,
         &st1_out,
@@ -307,6 +313,7 @@ fn synthetic_dsv41_stage_and_dspark5_pack_tp2_pp2() {
             shard_lm_head: true,
             checksum: true,
             skip_verify: false,
+            embed_on_host: false,
         },
     )
     .unwrap();
@@ -408,4 +415,75 @@ fn a_stage_count_without_a_legal_default_is_refused() {
     // Eight layers each would start the second stage at layer 8 and the third at 16, which is no cut.
     let err = resolve_pp_partition(40, 5, None).unwrap_err().to_string();
     assert!(err.contains("layer 16"), "{err}");
+}
+
+#[test]
+fn embed_on_host_first_stage_and_dspark_share_one_embedding_file() {
+    let tmp = TmpGuard::new("shared_embed");
+    let (mdir, dsdir) = write_mini_models(&tmp.0);
+    let pack = |pp_stage: usize, embed_on_host: bool| {
+        let out = tmp.0.join(format!("stage{pp_stage}"));
+        pack_deepseek_v41_stage(
+            &mdir,
+            &out,
+            &Dsv41PackOptions {
+                tp_size: 2,
+                pp_size: 2,
+                pp_stage,
+                layer_split: Some("1,1".into()),
+                dspark_dir: Some(dsdir.clone()),
+                checksum: true,
+                embed_on_host,
+                ..Dsv41PackOptions::default()
+            },
+        )
+        .unwrap();
+        out
+    };
+    let plain_sidecar = tmp.0.join(onecat_plan::DSPARK_SIDECAR_DIR);
+    let shared_sidecar = tmp.0.join(onecat_plan::DSPARK_SHARED_EMBED_SIDECAR_DIR);
+    let holds_embedding = |dir: &Path| {
+        OnecwFile::open(&dir.join("rank0.1cw"))
+            .unwrap()
+            .has_tensor("embed_tokens.weight")
+    };
+    let refs = |dir: &Path| crate::shared_tensor::read_shared_tensors(dir).unwrap();
+    let shared_files = || {
+        fs::read_dir(&tmp.0)
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with("shared-")
+            })
+            .count()
+    };
+
+    // The first stage takes its embedding from the shared file; the sidecar it packs, which the
+    // last stage of a run without the flag loads, keeps its own.
+    let stage0 = pack(0, true);
+    assert!(!holds_embedding(&stage0));
+    assert!(holds_embedding(&plain_sidecar) && refs(&plain_sidecar).is_empty());
+    assert!(!shared_sidecar.exists());
+    // The last stage packs the sidecar of an embed-on-host run into a directory of its own.
+    pack(1, true);
+    assert!(!holds_embedding(&shared_sidecar));
+    let stage_refs = refs(&stage0);
+    assert_eq!(stage_refs, refs(&shared_sidecar));
+    assert_eq!(stage_refs.len(), 1);
+    let shared = &stage_refs[0];
+    assert_eq!(shared.name, "embed_tokens.weight");
+    assert_eq!((shared.shape.clone(), shared.nbytes), (vec![8, 32], 512));
+    let bytes = fs::read(shared.path_in(&stage0)).unwrap();
+    assert_eq!(crate::format::fnv1a_64(&bytes), shared.fnv64);
+    assert!(bytes.chunks(2).all(|h| h == [0x00, 0x3c]), "FP16 1.0");
+    assert_eq!(shared_files(), 1);
+    assert!(holds_embedding(&plain_sidecar) && refs(&plain_sidecar).is_empty());
+
+    // Packed again for runs with the embedding in VRAM, the packs hold it, and the sidecar of the
+    // embed-on-host run is left as it is for the next such run.
+    let stage0 = pack(0, false);
+    pack(1, false);
+    assert!(holds_embedding(&stage0) && refs(&stage0).is_empty());
+    assert!(holds_embedding(&plain_sidecar) && refs(&plain_sidecar).is_empty());
+    assert_eq!(refs(&shared_sidecar), stage_refs);
 }

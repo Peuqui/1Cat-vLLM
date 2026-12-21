@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, OnecatDtype, OnecatGgmlType, OnecatQuantLayout, PinnedBuf,
-    Session, stream_sync,
+    RegisteredHostMap, Session, stream_sync,
 };
 use tracing::info;
 
@@ -25,6 +25,7 @@ use crate::loader_io::{
     infer_wna16_group_sizes, reader_threads, repack_arena_weights, should_evict_page_cache,
 };
 use crate::loader_pages::{alloc_arena, arena_cuts, share_embedding};
+use crate::loader_shared::{map_shared_tensors, split_host_names};
 use crate::loader_stream::{
     EvictPolicy, SkippedRuns, host_buffers, payload_checks, stream_payload,
 };
@@ -76,8 +77,8 @@ pub struct LoadOptions {
     pub strict_plan: bool,
     /// Tensors the model may give back once loaded (`WeightArena::release`).
     pub releasable: fn(&str) -> bool,
-    /// Tensors (from `SM70ExecutionPlan::host_resident_tensors`) that stay in mapped host RAM
-    /// instead of the VRAM arena; `WeightArena::get` returns their device-visible address.
+    /// Tensors (from `SM70ExecutionPlan::host_resident_tensors`) read from host RAM, not the VRAM
+    /// arena (or mapped from the pack's shared file); `WeightArena::get` gives their device address.
     pub host_resident: Vec<String>,
     /// Shared by the ranks of one process: a host-resident tensor that every rank holds alike is
     /// pinned and read once for all of them. A load without other ranks can keep the default.
@@ -104,6 +105,8 @@ pub struct WeightArena {
     arena: DeviceBuffer,
     /// Host-resident tensors by name; the arena holds none of their bytes.
     pub(crate) host: HashMap<String, Arc<PinnedBuf<u8>>>,
+    /// Tensors of the pack's shared files, mapped read-only (`loader_shared`).
+    pub(crate) mapped: HashMap<String, RegisteredHostMap>,
     pack_dir: PathBuf,
     pub header: OnecwHeader,
     pub manifest: OnecwManifest,
@@ -186,7 +189,8 @@ impl WeightArena {
         //    host-resident tensors straight into their mapped host buffers. A host-resident tensor
         //    every rank holds alike is read once for all ranks of the process, from rank 0's file.
         let file_data_bytes = header.data_bytes as usize;
-        let layout = HostResidentLayout::resolve(&manifest, &opts.host_resident)?;
+        let (shared_refs, in_pack_host) = split_host_names(pack_dir, &opts.host_resident)?;
+        let layout = HostResidentLayout::resolve(&manifest, &in_pack_host)?;
         let segments = layout.segments(manifest.file_data_offset_in_arena, file_data_bytes)?;
         // The hash checks need the manifest as the file has it: its offsets are payload positions.
         let file_manifest = manifest.clone();
@@ -298,6 +302,7 @@ impl WeightArena {
             tensors.insert(tm.name.clone(), lt);
         }
         infer_wna16_group_sizes(&manifest.tensors, &mut tensors);
+        let mapped = map_shared_tensors(sess, pack_dir, &shared_refs, &mut tensors)?;
 
         // 4. Optional GPU in-arena repacking for NVFP4_RAW -> QPN2 and WNA16 ROW_MAJOR -> AWQ_QPN
         let t_repack = Instant::now();
@@ -352,6 +357,7 @@ impl WeightArena {
         Ok(Self {
             arena,
             host,
+            mapped,
             pack_dir: pack_dir.to_path_buf(),
             header,
             manifest,
@@ -371,14 +377,6 @@ impl WeightArena {
             .get(name)
             .ok_or_else(|| anyhow::anyhow!("missing tensor '{name}' in .1cw WeightArena"))?;
         Ok((meta, self.tensor_ptr(meta)))
-    }
-
-    /// Device-visible address of a tensor: its arena offset, or its host buffer.
-    fn tensor_ptr(&self, meta: &LoadedTensor) -> *const c_void {
-        match self.host.get(&meta.name) {
-            Some(buffer) => buffer.as_device_ptr().as_ptr(),
-            None => self.arena.offset_ptr(meta.offset as usize),
-        }
     }
 
     pub fn get_opt(&self, name: &str) -> Option<(&LoadedTensor, *const c_void)> {

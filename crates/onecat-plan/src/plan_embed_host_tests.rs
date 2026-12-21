@@ -304,3 +304,47 @@ fn a_stage_with_its_own_pack_is_priced_without_the_hosted_table() {
     assert_eq!(weights(true), arena - 256);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_last_stage_drafter_reads_its_embedding_from_the_host_too() {
+    let model = deepseek_config().unwrap();
+    let last = StageShare {
+        first_layer: 32,
+        num_layers: 8,
+        is_first: false,
+        is_last: true,
+    };
+    let budget = |embed_on_host: bool, share: StageShare| {
+        compute_generic_vram_budget(
+            &pp4_config(embed_on_host),
+            &model,
+            (SpecAccelPolicy::DSparkMarkov, 5),
+            1,
+            1024,
+            share,
+            32 * GIB,
+            31 * GIB,
+            None,
+            crate::DEFAULT_PREFIX_STATE_VRAM_RATIO,
+        )
+        .0
+        .estimated_weights_bytes
+    };
+    let (vram, host) = (budget(false, last), budget(true, last));
+    eprintln!("last stage weights: {vram} B in VRAM, {host} B with the embedding on the host");
+    assert_saves_embedding(vram, host, model.embedding_bytes());
+    // The drafter loads on the last stage only; the first stage saves its own embedding alone.
+    let (first_vram, first_host) = (
+        budget(false, first_stage_share()),
+        budget(true, first_stage_share()),
+    );
+    assert_saves_embedding(first_vram, first_host, model.embedding_bytes());
+
+    let plan = SM70ExecutionPlan::resolve(&pp4_config(true), &v100_cards(), &model).unwrap();
+    assert_eq!(
+        plan.draft_host_resident_tensors(),
+        vec![EMBED_TOKENS_TENSOR]
+    );
+    let plain = SM70ExecutionPlan::resolve(&pp4_config(false), &v100_cards(), &model).unwrap();
+    assert!(plain.draft_host_resident_tensors().is_empty());
+}

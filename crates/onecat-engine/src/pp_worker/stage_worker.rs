@@ -15,7 +15,7 @@ use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, Event, ONECAT_NCCL_ID_BYTES, PinnedBuf, Session, Stream,
     stream_sync,
 };
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
+use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, locate_dspark_sidecar};
 use onecat_weights::{LoadTimings, SharedHostTensors, WeightArena};
 use tracing::{error, info};
 
@@ -34,7 +34,7 @@ use super::looped_pp_step::{PpStageRunner, execute_pp_stage_runner_step, init_pp
 use super::pd_xfer::PdStageXferPool;
 use super::radix_sync::StageRadixReplica;
 use super::stage_cmd_bus::{StageCmdBus, StageRankCmd};
-use super::stage_worker_init::{build_stage_ready_report, locate_dspark_dir};
+use super::stage_worker_init::build_stage_ready_report;
 use super::wire::{PpWireFrame, StageReadyReport, StageStepReply};
 
 pub(super) type RecvRingInfo = ([DeviceMutPtr; PP_RING_SLOTS], DeviceMutPtr, usize, usize);
@@ -307,8 +307,9 @@ impl LocalPpStagePool {
             config.pp_size(),
             config.pp_stage(),
         )?;
+        // All TP ranks must agree on the same sidecar before entering collectives.
         let dspark_dir = if config.mtp_steps > 0 && config.pp_stage() + 1 == config.pp_size() {
-            locate_dspark_dir(&config.pack_dir)
+            locate_dspark_sidecar(&config.pack_dir, plan.embed_on_host)
         } else {
             None
         };
