@@ -12,7 +12,7 @@ use anyhow::{Result, bail};
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatStream, Session};
 
 use onecat_plan::{ModelConfig, ModelFamily, SM70ExecutionPlan};
-use onecat_weights::WeightArena;
+use onecat_weights::{LoadOptions, WeightArena};
 
 use crate::deepseek_v41::{DraftTicket, PdStageKvView};
 use crate::{DeepseekV41Rank, GraphCaptureDims, ModelRunner, StepInput};
@@ -193,13 +193,14 @@ pub trait StageSpeculator {
         stream: OnecatStream,
     ) -> Result<()>;
 
-    /// Loads the draft model from `dir`; `false` when the stage has no draft weights.
+    /// Loads the draft model from `dir`; `false` when the stage has no draft weights. `opts` gives
+    /// the loader threads and the tensors the draft model reads from host memory.
     fn load_draft(
         &mut self,
         sess: &Session,
         tp_comm: Option<&Comm>,
         dir: &Path,
-        loader_threads: usize,
+        opts: &LoadOptions,
     ) -> Result<bool>;
     /// Captures the draft graphs for `buckets`; returns the buckets captured.
     fn capture_draft_graphs(

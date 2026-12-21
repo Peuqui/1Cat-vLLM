@@ -76,10 +76,14 @@ fn hash_source(path: &Path, h: &mut Fnv1a128) -> Result<()> {
 /// Include every overlay in its role, using the same cheap fingerprint as the main weights.
 pub(crate) fn pack_tag(base: &str, opts: &HfPackOptions) -> Result<String> {
     let sources = [&opts.dflash2_dir, &opts.dspark_dir, &opts.embed_from];
+    // Only a pack an embed-on-host run changes (its embedding, or the sidecar it packs, is a
+    // shared file) is another pack; every other one keeps the identity it had.
+    let shares_embedding = crate::pack_dsv41::auto_pack_embed_sharing(opts).changes_pack();
     if sources.iter().all(|p| p.is_none())
         && opts.mmproj.is_none()
         && opts.dedup_replicated
         && opts.layer_split.is_none()
+        && !shares_embedding
     {
         // Preserve the original cache identity for ordinary packs without overlays.
         return Ok(if opts.prepack_qpn2 {
@@ -90,6 +94,9 @@ pub(crate) fn pack_tag(base: &str, opts: &HfPackOptions) -> Result<String> {
     }
     let mut h = Fnv1a128::new();
     h.update(&[u8::from(opts.prepack_qpn2), u8::from(opts.dedup_replicated)]);
+    if shares_embedding {
+        h.update(b"embed-on-host");
+    }
     h.update_lp(opts.layer_split.as_deref().unwrap_or_default().as_bytes());
     for source in sources {
         h.update(&[u8::from(source.is_some())]);
@@ -321,19 +328,44 @@ impl PackCache {
                 }
                 Err(fs::TryLockError::Error(e)) => return Err(e.into()),
             }
-            let mut bytes = 0;
-            for entry in fs::read_dir(&dir)? {
-                let entry = entry?;
-                if entry.file_type()?.is_file() {
-                    bytes += entry.metadata()?.len();
-                }
-            }
+            let bytes = file_bytes_in(&dir)?;
             fs::remove_dir_all(&dir)
                 .with_context(|| format!("failed to remove '{}'", dir.display()))?;
             removed += 1;
             freed += bytes;
         }
+        freed += self.remove_shared_files()?;
         Ok((removed, freed, busy))
+    }
+
+    /// Taken shared by every auto-pack that shares an embedding, from before its key lock until
+    /// its pack is committed; [`PackCache::clear`] takes it exclusively before it removes shared
+    /// files, so it never removes one that a pack is about to list.
+    pub fn lock_shared_files(&self) -> Result<PackCacheLock> {
+        fs::create_dir_all(&self.root)?;
+        let file = self.lock_file(SHARED_FILES_LOCK)?;
+        file.lock_shared()?;
+        Ok(PackCacheLock { _file: file })
+    }
+
+    /// The shared-files lock taken exclusively, or `None` while an auto-pack holds it.
+    fn try_lock_shared_files_exclusive(&self) -> Result<Option<PackCacheLock>> {
+        let file = self.lock_file(SHARED_FILES_LOCK)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(PackCacheLock { _file: file })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    /// Removes the shared tensor files no pack needs any more (see
+    /// [`crate::shared_tensor::remove_unlisted_shared_files`]); returns their bytes. Nothing goes
+    /// while an auto-pack that shares an embedding runs (it holds the shared-files lock).
+    fn remove_shared_files(&self) -> Result<u64> {
+        let Some(_exclusive) = self.try_lock_shared_files_exclusive()? else {
+            return Ok(0);
+        };
+        crate::shared_tensor::remove_unlisted_shared_files(&self.root)
     }
 
     /// Pre-flight free disk space check before writing a `.1cw` pack into `self.root`.
@@ -365,9 +397,10 @@ impl PackCache {
         let hex = key.fingerprint_hex()?;
         let target_dir = self.root.join(&hex);
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let temp_dir = self
-            .root
-            .join(format!(".tmp-{hex}-{}-{seq}", std::process::id()));
+        let temp_dir = self.root.join(format!(
+            "{STAGING_DIR_PREFIX}{hex}-{}-{seq}",
+            std::process::id()
+        ));
         fs::create_dir_all(&temp_dir)?;
         Ok(TempPackDir {
             temp_dir,
@@ -390,6 +423,24 @@ impl PackCache {
 /// Exclusive cross-process lock guard held while packing a cache key into `.1cw`.
 pub struct PackCacheLock {
     _file: File,
+}
+
+/// Prefix of the directory a pack is written in before it is committed under its key.
+pub(crate) const STAGING_DIR_PREFIX: &str = ".tmp-";
+
+/// Name (after `.lock-`) of the lock that guards the shared tensor files of the cache.
+const SHARED_FILES_LOCK: &str = "shared-files";
+
+/// Bytes of the files directly in `dir`.
+pub(crate) fn file_bytes_in(dir: &Path) -> Result<u64> {
+    let mut bytes = 0;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            bytes += entry.metadata()?.len();
+        }
+    }
+    Ok(bytes)
 }
 
 #[cfg(unix)]
@@ -493,9 +544,9 @@ mod tests {
     use super::*;
     use crate::format::{ONECW_DATA_ALIGN, ONECW_HEADER_BYTES, ONECW_MAGIC, ONECW_VERSION};
 
-    struct TempRoot(PathBuf);
+    pub(super) struct TempRoot(pub(super) PathBuf);
     impl TempRoot {
-        fn new(tag: &str) -> Self {
+        pub(super) fn new(tag: &str) -> Self {
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let p = std::env::temp_dir()
                 .join(format!("onecat_cache_{tag}_{}_{seq}", std::process::id()));
@@ -510,7 +561,7 @@ mod tests {
         }
     }
 
-    fn write_dummy_1cw(path: &Path, rank: u32, tp_size: u32, pp_size: u32) {
+    pub(super) fn write_dummy_1cw(path: &Path, rank: u32, tp_size: u32, pp_size: u32) {
         let hdr = OnecwHeader {
             magic: ONECW_MAGIC,
             version: ONECW_VERSION,
@@ -561,6 +612,20 @@ mod tests {
         let mut opts = HfPackOptions::default();
         let tag = |o: &HfPackOptions| pack_tag("hf", o).unwrap();
         assert_eq!(tag(&opts), "hf");
+        // Under embed-on-host the first stage shares its embedding and the last stage packs a
+        // sharing DSpark sidecar: those are other packs. A middle stage, and a last stage without
+        // a sidecar, are the same packs and keep their identity.
+        let stage = |pp_stage: usize, dspark: bool, embed_on_host: bool| HfPackOptions {
+            pp_size: 3,
+            pp_stage,
+            dspark_dir: dspark.then(|| tmp.0.clone()),
+            embed_on_host,
+            ..HfPackOptions::default()
+        };
+        assert_ne!(tag(&stage(0, false, true)), tag(&stage(0, false, false)));
+        assert_eq!(tag(&stage(1, true, true)), tag(&stage(1, true, false)));
+        assert_eq!(tag(&stage(2, false, true)), tag(&stage(2, false, false)));
+        assert_ne!(tag(&stage(2, true, true)), tag(&stage(2, true, false)));
         opts.dflash2_dir = Some(tmp.0.clone());
         let shard = tmp.0.join("model.safetensors");
         fs::write(&shard, b"v1").unwrap();
@@ -676,3 +741,7 @@ mod tests {
         assert!(cache.check_disk_space(&model_dir).is_ok());
     }
 }
+
+#[cfg(test)]
+#[path = "cache_shared_tests.rs"]
+mod shared_tests;

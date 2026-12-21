@@ -15,7 +15,7 @@
 //   CUDA_VISIBLE_DEVICES=3,4); a buffer allocated under device 0 is read by device 1 at the same
 //   address and the other way round. On a single card run the others with `--skip second_card`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
@@ -30,11 +30,11 @@ use crate::host_shared::SharedHostTensors;
 use crate::loader::{LoadOptions, WeightArena};
 use crate::onecw_writer::OnecwWriter;
 
-const VOCAB: usize = 1024;
-const HIDDEN: usize = 64;
-const EMBED_TOKENS: &str = "embed_tokens.weight";
+pub(crate) const VOCAB: usize = 1024;
+pub(crate) const HIDDEN: usize = 64;
+pub(crate) const EMBED_TOKENS: &str = "embed_tokens.weight";
 
-fn pseudo_bytes(len: usize, seed: u32) -> Vec<u8> {
+pub(crate) fn pseudo_bytes(len: usize, seed: u32) -> Vec<u8> {
     let mut state = seed;
     (0..len)
         .map(|_| {
@@ -45,7 +45,7 @@ fn pseudo_bytes(len: usize, seed: u32) -> Vec<u8> {
 }
 
 /// Gathers the rows `0..rows` of the FP16 table at `table` and returns their bytes.
-fn gather_rows(sess: &Session, table: DevicePtr, rows: usize) -> Result<Vec<u8>> {
+pub(crate) fn gather_rows(sess: &Session, table: DevicePtr, rows: usize) -> Result<Vec<u8>> {
     let stream = sess.compute_stream();
     let ids: Vec<i32> = (0..rows as i32).collect();
     let token_ids = sess.alloc_buffer(ids.len() * 4)?;
@@ -248,7 +248,7 @@ fn concurrent_ranks_fill_a_shared_host_tensor_exactly_once() -> Result<()> {
                     let sess = Session::new(0)?;
                     sess.bind_thread()?;
                     start.wait();
-                    registry.get_or_fill(EMBED_TOKENS, table.len(), |buffer| {
+                    registry.get_or_fill(Path::new("pack"), EMBED_TOKENS, table.len(), |buffer| {
                         fills.fetch_add(1, Ordering::SeqCst);
                         // A slow fill: the other ranks reach the registry while it runs.
                         std::thread::sleep(Duration::from_millis(200));
@@ -299,7 +299,7 @@ fn a_second_card_reads_a_shared_host_tensor_over_uva() -> Result<()> {
                 .spawn(|| -> Result<Arc<PinnedBuf<u8>>> {
                     let sess = Session::new(owner)?;
                     sess.bind_thread()?;
-                    registry.get_or_fill(name, table.len(), |buffer| {
+                    registry.get_or_fill(Path::new("pack"), name, table.len(), |buffer| {
                         fill_host(buffer, &table);
                         Ok(())
                     })

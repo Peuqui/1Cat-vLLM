@@ -263,7 +263,7 @@ pub(crate) fn host_buffers(
         .map(|span| {
             let nbytes = span.nbytes as usize;
             if span.shared {
-                shared.get_or_fill(&span.name, nbytes, |buffer| {
+                shared.get_or_fill(pack_dir, &span.name, nbytes, |buffer| {
                     let dst = buffer.as_host_mut_ptr().as_mut_ptr() as *mut u8;
                     read_tensor_from_rank0(pack_dir, span, dst, n_threads, low_ram)
                 })

@@ -201,4 +201,4 @@ mod tests;
 
 #[cfg(test)]
 #[path = "host_resident_gpu_tests.rs"]
-mod gpu_tests;
+pub(crate) mod gpu_tests;

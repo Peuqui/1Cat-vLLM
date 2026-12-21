@@ -207,6 +207,7 @@ async fn main() -> Result<()> {
                 embed_from,
                 mmproj,
                 prepack_qpn2: true,
+                embed_on_host,
             };
             let pre = preflight_model_and_overlays(&PreflightInput {
                 model: &model,
@@ -299,6 +300,7 @@ async fn main() -> Result<()> {
                 embed_from,
                 mmproj,
                 prepack_qpn2: !no_repack_qpn2,
+                embed_on_host,
             };
             let pre = preflight_model_and_overlays(&PreflightInput {
                 model: &model,
@@ -343,7 +345,7 @@ async fn main() -> Result<()> {
                     tp,
                     pp,
                     pp_stage,
-                    overlays,
+                    overlays.for_pack(&pre.model_cfg, pp)?,
                 )?;
             let cfg = EngineConfig {
                 mtp_steps: resolve_mtp_steps(mtp_steps, &resolved_pack, defaults.mtp_steps)?,
@@ -466,6 +468,7 @@ async fn main() -> Result<()> {
                 embed_from,
                 mmproj,
                 prepack_qpn2: !no_repack_qpn2,
+                embed_on_host,
             };
             let pre = preflight_model_and_overlays(&PreflightInput {
                 model: &model,
@@ -512,7 +515,7 @@ async fn main() -> Result<()> {
                     resolved_tp,
                     pp,
                     pp_stage,
-                    overlays,
+                    overlays.for_pack(&pre.model_cfg, pp)?,
                 )?;
             let cfg = EngineConfig {
                 mtp_steps: resolve_mtp_steps(mtp_steps, &resolved_pack, defaults.mtp_steps)?,

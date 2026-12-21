@@ -94,6 +94,54 @@ OnecatStatus onecat_pinned_ring_create(OnecatSession sess, uint32_t num_slots,
 
 void onecat_pinned_ring_destroy(OnecatPinnedRing ring) { delete ring; }
 
+OnecatStatus onecat_host_register_readonly(OnecatSession sess, const void* host,
+                                           size_t nbytes, void** out_dev) {
+  if (!sess || !host || !out_dev || nbytes == 0) {
+    onecat::detail::set_last_error(
+        "onecat_host_register_readonly: invalid arg (sess=%p, host=%p, "
+        "nbytes=%zu)",
+        static_cast<void*>(sess), host, nbytes);
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  *out_dev = nullptr;
+  const int device = onecat::detail::unwrap_device(sess);
+  onecat::detail::ScopedDevice sd(device);
+  ONECAT_CUDA_CHECK(sd.err);
+  int read_only_supported = 0;
+  ONECAT_CUDA_CHECK(cudaDeviceGetAttribute(
+      &read_only_supported, cudaDevAttrHostRegisterReadOnlySupported, device));
+  if (read_only_supported == 0) {
+    onecat::detail::set_last_error(
+        "onecat_host_register_readonly: device %d cannot map read-only host "
+        "memory (cudaDevAttrHostRegisterReadOnlySupported = 0)",
+        device);
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  // The mapping is read-only (PROT_READ): the driver must not try to write to it.
+  ONECAT_CUDA_CHECK(cudaHostRegister(const_cast<void*>(host), nbytes,
+                                     cudaHostRegisterPortable |
+                                         cudaHostRegisterMapped |
+                                         cudaHostRegisterReadOnly));
+  void* dev = nullptr;
+  const cudaError_t err =
+      cudaHostGetDevicePointer(&dev, const_cast<void*>(host), 0);
+  if (err != cudaSuccess) {
+    (void)cudaHostUnregister(const_cast<void*>(host));
+    ONECAT_CUDA_CHECK(err);
+  }
+  *out_dev = dev;
+  return ONECAT_OK;
+}
+
+OnecatStatus onecat_host_unregister(const void* host) {
+  if (!host) {
+    onecat::detail::set_last_error("onecat_host_unregister: host is NULL");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  ONECAT_CUDA_CHECK(cudaHostUnregister(const_cast<void*>(host)));
+  return ONECAT_OK;
+}
+
 OnecatStatus onecat_pinned_ring_acquire(OnecatPinnedRing ring,
                                         uint32_t* out_slot_idx,
                                         void** out_host_ptr) {

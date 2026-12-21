@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::config::EngineConfig;
+use crate::dspark_sidecar::locate_dspark_sidecar;
 use crate::model_config::{ModelConfig, ModelFamily};
 use crate::qsa_index::QsaIndexer;
 
@@ -345,13 +346,14 @@ pub(crate) fn resolve_drafter_presence(
     let has_dspark = match model_cfg.family {
         ModelFamily::DeepseekV41 => {
             if let Some(v) = meta_has_dspark {
-                v || has_dspark_sidecar(pack_dir)
+                v || locate_dspark_sidecar(pack_dir, config.host_memory.embed_on_host).is_some()
             } else if onecw.is_some()
                 || (!pack_dir.as_os_str().is_empty()
                     && (pack_dir.join("rank0.1cw").is_file()
                         || pack_dir.join("stage_info.json").is_file()))
             {
-                onecw.is_some_and(|p| p.has_dspark) || has_dspark_sidecar(pack_dir)
+                onecw.is_some_and(|p| p.has_dspark)
+                    || locate_dspark_sidecar(pack_dir, config.host_memory.embed_on_host).is_some()
             } else {
                 true
             }
@@ -394,29 +396,6 @@ fn config_has_num_mtp_layers(config: &EngineConfig, model_cfg: &ModelConfig) -> 
         .or_else(|| root.get("num_mtp_layers"))
         .and_then(Value::as_u64)
         .is_some_and(|n| n > 0)
-}
-
-fn dspark_candidate_has_rank0(dir: &Path) -> bool {
-    dir.join("rank0.1cw").is_file()
-        || dir.join("stage0").join("rank0.1cw").is_file()
-        || dir.join("dsv41_dspark").join("rank0.1cw").is_file()
-}
-
-fn has_dspark_sidecar(pack_dir: &Path) -> bool {
-    let explicit = std::env::var_os("ONECAT_DSPARK_DIR")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from);
-    let candidates = [
-        explicit,
-        Some(pack_dir.join("dspark")),
-        Some(pack_dir.join("dsv41_dspark")),
-        pack_dir.parent().map(|p| p.join("dspark")),
-        pack_dir.parent().map(|p| p.join("dsv41_dspark")),
-    ];
-    candidates
-        .into_iter()
-        .flatten()
-        .any(|d| dspark_candidate_has_rank0(&d))
 }
 
 /// Returns true iff adaptive dynamic-K speculative scheduling is active for width `k`.
@@ -651,7 +630,7 @@ pub(crate) fn resolve_spec(
 
 #[cfg(test)]
 mod tests {
-    use super::dspark_candidate_has_rank0;
+    use crate::resolve_dspark_candidate;
 
     #[test]
     fn dspark_candidate_detects_flat_stage0_and_sidecar_layouts() {
@@ -660,8 +639,8 @@ mod tests {
         let stage0 = base.join("nested").join("stage0");
         std::fs::create_dir_all(&stage0).expect("mkdir stage0");
         std::fs::write(stage0.join("rank0.1cw"), b"ok").expect("write rank0");
-        assert!(dspark_candidate_has_rank0(&base.join("nested")));
-        assert!(!dspark_candidate_has_rank0(&base.join("missing")));
+        assert!(resolve_dspark_candidate(&base.join("nested")).is_some());
+        assert!(resolve_dspark_candidate(&base.join("missing")).is_none());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

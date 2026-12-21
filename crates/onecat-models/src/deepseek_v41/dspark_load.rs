@@ -163,24 +163,25 @@ impl DeepseekV41Rank {
     /// Loads the packed TP-sharded `dsv41_dspark` sidecar `.1cw` arena on Stage 3,
     /// prepacks its 3x128 MXFP4 experts into Volta QPN layout in-place, and allocates
     /// per-slot 256-entry sliding-window context rings + coalesced Markov draft scratch.
+    /// `opts` gives the loader threads and the host-resident tensors with their registry.
     pub fn load_dspark(
         &mut self,
         sess: &Session,
         tp_comm: Option<&Comm>,
         dspark_dir: &Path,
-        loader_threads: usize,
+        opts: &LoadOptions,
     ) -> Result<bool> {
         if !self.is_last_stage() {
             return Ok(false);
         }
         let load_opts = LoadOptions {
-            loader_threads: loader_threads.max(2),
+            loader_threads: opts.loader_threads.max(2),
             ring_slots: 4,
             chunk_bytes: 16 * 1024 * 1024,
             repack_qpn2: false,
             strict_plan: false,
-            host_resident: Vec::new(),
-            host_shared: Default::default(),
+            host_resident: opts.host_resident.clone(),
+            host_shared: Arc::clone(&opts.host_shared),
         };
         let arena = WeightArena::load_rank(
             sess,

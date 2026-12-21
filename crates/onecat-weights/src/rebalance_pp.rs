@@ -131,6 +131,20 @@ pub fn rebalance_onecw_pp4(req: &RebalanceStageRequest) -> Result<RebalanceSumma
             req.pp_stage
         );
     }
+    // Only the rank files are copied: a stage built from a pack that takes a tensor from a shared
+    // host file would lack that tensor.
+    for source in &req.sources {
+        let shared = crate::shared_tensor::read_shared_tensors(source)?;
+        if let Some(first) = shared.first() {
+            bail!(
+                "'{}' takes '{}' from the shared file '{}' (packed for --embed-on-host); \
+                 rebalance-pp copies only rank files, so rebalance a pack packed without it",
+                source.display(),
+                first.name,
+                first.file
+            );
+        }
+    }
     fs::create_dir_all(&req.out_dir)
         .with_context(|| format!("failed creating '{}'", req.out_dir.display()))?;
 
@@ -555,5 +569,42 @@ mod tests {
             .map(|p| (p.start_layer, p.end_layer))
             .collect();
         assert_eq!(override_ranges, vec![(0, 10), (10, 20), (20, 30), (30, 40)]);
+    }
+
+    #[test]
+    fn a_pack_that_takes_its_embedding_from_a_shared_file_is_not_rebalanced() {
+        let tmp = TmpGuard::new("shared");
+        let s0 = tmp.0.join("stage0");
+        let s1 = tmp.0.join("stage1");
+        write_stage_dir(&s0, 0, &[0, 1], false, false);
+        write_stage_dir(&s1, 1, &[2, 3], false, true);
+        let shared = crate::shared_tensor::write_shared_tensor(
+            &s0,
+            "embed_tokens.weight",
+            "fp16",
+            vec![4, 8],
+            &[0x11u8; 64],
+            false,
+        )
+        .unwrap();
+        crate::shared_tensor::write_shared_only_stage_info(&s0, std::slice::from_ref(&shared))
+            .unwrap();
+        let out = tmp.0.join("rebalanced_stage0");
+        let err = rebalance_onecw_pp4(&RebalanceStageRequest {
+            sources: vec![s0, s1],
+            out_dir: out.clone(),
+            pp_stage: 0,
+            start_layer: 0,
+            end_layer: 3,
+            tp_size: 2,
+            keep_non_layer_from: Some(0),
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("embed_tokens.weight") && err.contains(&shared.file),
+            "{err}"
+        );
+        assert!(!out.exists(), "nothing written");
     }
 }

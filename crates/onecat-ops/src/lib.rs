@@ -33,10 +33,10 @@ pub use runtime::{
     CompiledKvTransfer, CompiledRunner, CompiledStepOutcome, CompiledStepRequest, DeviceBuffer,
     DeviceInfo, Event, GraphCache, ONECAT_ABI_VERSION, OnecatBackendCaps, OnecatBackendInfo,
     OnecatCompiledStepKind, OnecatDpSeqDesc, OnecatDpSeqOutput, OnecatError, OnecatKvTransferKind,
-    OnecatMacroBlockKind, OnecatSmPartitionInfo, OnecatVramPoolStats, PinnedRing, Session,
-    SmPartition, SmPartitionSupport, Stream, Tracer, VramPool, abi_version, device_count,
-    device_query, last_error_message, probe_all_devices, query_backend_info, stream_sync,
-    stream_wait_event, verify_abi_version,
+    OnecatMacroBlockKind, OnecatSmPartitionInfo, OnecatVramPoolStats, PinnedRing,
+    RegisteredHostMap, Session, SmPartition, SmPartitionSupport, Stream, Tracer, VramPool,
+    abi_version, device_count, device_query, last_error_message, probe_all_devices,
+    query_backend_info, stream_sync, stream_wait_event, verify_abi_version,
 };
 
 /// Configures `CUDA_MODULE_LOADING=EAGER` once before the first CUDA driver/runtime call when

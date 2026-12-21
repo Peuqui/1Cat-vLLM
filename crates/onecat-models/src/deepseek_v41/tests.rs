@@ -100,7 +100,11 @@ fn run_stage_verify6_and_dspark_bench(stage_name: &str, stage: usize, dspark: bo
                 let mut runner =
                     DeepseekV41Rank::new_with_pp(&sess, arena, &model_cfg, &plan, rank, None)?;
                 if let Some(dp) = &dspark_path {
-                    let loaded = runner.load_dspark(&sess, Some(&comm), dp, 4)?;
+                    let draft_opts = LoadOptions {
+                        loader_threads: 4,
+                        ..LoadOptions::default()
+                    };
+                    let loaded = runner.load_dspark(&sess, Some(&comm), dp, &draft_opts)?;
                     assert!(loaded, "DSpark5 sidecar must load on Stage 3");
                     let draft_buckets = runner.capture_dspark_draft_graphs(
                         &sess,

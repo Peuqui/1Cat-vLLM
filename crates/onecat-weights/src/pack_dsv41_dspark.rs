@@ -14,9 +14,10 @@ use crate::pack_dsv41::DsparkPackOptions;
 use crate::pack_dsv41_layers::{
     Fp8Mode, PreparedShardedEntry, emit_fp8_linear, emit_mxfp4_experts_streaming, emit_rep_bytes,
     emit_rep_fp16, emit_rep_fp32, emit_shared_expert_fp8, finalize_and_verify,
-    load_embed_tokens_fp16, write_sharded_entries_parallel,
+    load_embed_tokens_fp16, share_embed_tokens_fp16, write_sharded_entries_parallel,
 };
 use crate::pack_qwen4_aux::{row_slice_bytes, write_ranks_parallel};
+use crate::shared_tensor::write_shared_only_stage_info;
 use crate::st_reader::RawSafetensorsStore;
 use crate::stream_writer::{
     StreamingOnecwWriter, bytes_to_bf16_raw, bytes_to_f32_raw, copy_support_files_with_compat,
@@ -66,18 +67,25 @@ pub fn pack_deepseek_v41_dspark(
         .collect::<Result<Vec<_>>>()?;
 
     // Phase 1: Replicated
+    let mut shared_tensors = Vec::new();
     if let Some(ref ef) = opts.embed_from {
-        let (eb, esh) = load_embed_tokens_fp16(ef)?;
-        emit_rep_bytes(
-            &mut writers,
-            "embed_tokens.weight",
-            &eb,
-            "fp16",
-            "row_major",
-            esh,
-            opts.checksum,
-        )?;
+        if opts.embed_on_host {
+            shared_tensors.push(share_embed_tokens_fp16(ef, out_dir, opts.checksum)?);
+        } else {
+            let (eb, esh) = load_embed_tokens_fp16(ef)?;
+            emit_rep_bytes(
+                &mut writers,
+                "embed_tokens.weight",
+                &eb,
+                "fp16",
+                "row_major",
+                esh,
+                opts.checksum,
+            )?;
+        }
     }
+    // Always written, so a sidecar packed again without the shared file lists none.
+    write_shared_only_stage_info(out_dir, &shared_tensors)?;
     emit_fp8_linear(
         &mut writers,
         &store,

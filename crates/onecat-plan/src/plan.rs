@@ -67,8 +67,9 @@ pub struct SM70ExecutionPlan {
     pub enable_cudagraph: bool,
     pub enable_prefix_cache: bool,
     pub hicache_cpu_gb: f32,
-    /// Resolved: the first pipeline stage's token embedding lives in host RAM (mapped, read over
-    /// UVA), not in VRAM. The VRAM budget and the layer split already exclude it.
+    /// Resolved: the first pipeline stage's token embedding, and a draft model's copy of it, live
+    /// in host RAM (mapped, read over UVA), not in VRAM. The VRAM budget and the layer split
+    /// already exclude them.
     pub embed_on_host: bool,
     /// Bytes of that embedding table (`vocab * hidden * 2`), `0` when it stays in VRAM.
     pub embed_host_bytes: u64,
@@ -527,7 +528,8 @@ impl SM70ExecutionPlan {
             sampler: map_arch("sm70_gpu_sampler_topk_topp"),
         };
 
-        let accel = AccelerationRegistry::resolve(config, hw_infos, model_cfg);
+        // The drafter lookup must see the effective `embed_on_host` (it picks the DSpark sidecar).
+        let accel = AccelerationRegistry::resolve(&effective, hw_infos, model_cfg);
         let mtp_steps = if accel.spec.active
             && matches!(
                 accel.spec.policy,

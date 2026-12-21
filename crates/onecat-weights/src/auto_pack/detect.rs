@@ -325,6 +325,7 @@ pub(super) fn dispatch_specialized_family(
             tp_size: opts.tp_size,
             embed_from: opts.embed_from.clone(),
             dedup_replicated: opts.dedup_replicated,
+            embed_on_host: opts.embed_on_host,
             ..DsparkPackOptions::default()
         };
         return Ok(Some(pack_deepseek_v41_dspark(cfg_dir, out_dir, &ds_opts)?));
@@ -337,6 +338,7 @@ pub(super) fn dispatch_specialized_family(
             layer_split: opts.layer_split.clone(),
             dspark_dir: opts.dspark_dir.clone(),
             dedup_replicated: opts.dedup_replicated,
+            embed_on_host: opts.embed_on_host,
             ..Dsv41PackOptions::default()
         };
         return Ok(Some(pack_deepseek_v41_stage(cfg_dir, out_dir, &v41_opts)?));

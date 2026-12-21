@@ -290,6 +290,31 @@ impl Session {
         DeviceBuffer::alloc(self, nbytes)
     }
 
+    /// Maps the file at `path` read-only and page-locks it; see [`RegisteredHostMap`]. The file
+    /// must be exactly `nbytes` long.
+    pub fn map_file_host_readonly(
+        &self,
+        path: &std::path::Path,
+        nbytes: usize,
+    ) -> Result<RegisteredHostMap> {
+        let io_error = |what: &str, e: std::io::Error| {
+            OnecatError::InvalidArg(format!("{what} '{}': {e}", path.display()))
+        };
+        let file = std::fs::File::open(path).map_err(|e| io_error("cannot open", e))?;
+        let len = file
+            .metadata()
+            .map_err(|e| io_error("cannot stat", e))?
+            .len();
+        if len != nbytes as u64 {
+            return Err(OnecatError::InvalidArg(format!(
+                "'{}' is {len} bytes, expected {nbytes}",
+                path.display()
+            )));
+        }
+        let map = os::MmapRo::map_file(&file, nbytes).map_err(|e| io_error("cannot map", e))?;
+        RegisteredHostMap::register(self, map)
+    }
+
     #[track_caller]
     pub fn alloc_zeroed(&self, nbytes: usize, stream: ffi::OnecatStream) -> Result<DeviceBuffer> {
         let buf = DeviceBuffer::alloc(self, nbytes)?;
@@ -474,6 +499,75 @@ impl Drop for DeviceBuffer {
             unsafe { ffi::onecat_vram_free(self.sess_raw, self.ptr) };
             self.ptr = ptr::null_mut();
         }
+    }
+}
+
+/// A file mapped read-only (`PROT_READ`, shared) and page-locked for every context
+/// (`cudaHostRegister`, portable | mapped | read-only): kernels read the file's pages in place over
+/// UVA, and every process that maps the same file shares one copy in the page cache instead of
+/// holding its own. Dropping it unregisters the range, then unmaps it.
+pub struct RegisteredHostMap {
+    map: os::MmapRo,
+    dev: *const c_void,
+}
+
+// SAFETY: the mapping is read-only and never written through; the device address is a plain value.
+unsafe impl Send for RegisteredHostMap {}
+unsafe impl Sync for RegisteredHostMap {}
+
+impl RegisteredHostMap {
+    /// Fails (never falls back to a copy) when the driver cannot register the range.
+    fn register(sess: &Session, map: os::MmapRo) -> Result<Self> {
+        if map.is_empty() {
+            return Err(OnecatError::InvalidArg(
+                "cannot register an empty mapping".into(),
+            ));
+        }
+        let mut dev: *mut c_void = ptr::null_mut();
+        check(unsafe {
+            ffi::onecat_host_register_readonly(
+                sess.raw(),
+                map.as_slice().as_ptr() as *const c_void,
+                map.len(),
+                &mut dev,
+            )
+        })?;
+        Ok(Self {
+            map,
+            dev: dev as *const c_void,
+        })
+    }
+
+    /// The mapped bytes, for the host side (checks and tests).
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        self.map.as_slice()
+    }
+
+    /// Device-visible address of the same bytes, the pointer kernels take.
+    #[inline]
+    pub fn device_ptr(&self) -> *const c_void {
+        self.dev
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+}
+
+impl Drop for RegisteredHostMap {
+    fn drop(&mut self) {
+        // The range must be unregistered before `map` unmaps it (fields drop after this body).
+        // Like the other handles here, `drop` cannot report a failure: a registration that
+        // succeeded only fails to come off once its CUDA context is gone, which took it along.
+        let _ =
+            unsafe { ffi::onecat_host_unregister(self.map.as_slice().as_ptr() as *const c_void) };
     }
 }
 

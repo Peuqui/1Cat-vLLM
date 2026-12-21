@@ -74,7 +74,14 @@ pub(crate) fn compute_generic_vram_budget(
     // Only the last stage loads the drafter.
     let mtp_weight_bytes = if mtp_steps > 0 && share.is_last {
         if model_cfg.family == ModelFamily::DeepseekV41 {
+            // The estimate holds the drafter's replicated FP16 embedding; with the embedding on
+            // the host the drafter reads that copy from there.
             2.0 * (GIB as f64)
+                - if config.host_memory.embed_on_host {
+                    model_cfg.embedding_bytes() as f64
+                } else {
+                    0.0
+                }
         } else if model_cfg.family == ModelFamily::Inkling2 {
             let n_mtp = model_cfg.mtp_num_hidden_layers.max(1) as f64;
             let dense_mlp =

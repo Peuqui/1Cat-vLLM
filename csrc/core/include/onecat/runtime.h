@@ -98,6 +98,17 @@ OnecatStatus onecat_pinned_free(void* ptr);
 OnecatStatus onecat_pinned_alloc_prefault(int32_t device_id, void** out_ptr,
                                           size_t bytes);
 
+// Page-locks an existing read-only host mapping (a file `mmap`ed with PROT_READ)
+// for every context (`cudaHostRegisterPortable | Mapped | ReadOnly`), so kernels
+// read it in place over UVA and several processes share its pages. `host` is the
+// page-aligned start of the mapping, `nbytes` its length. Fails with
+// ONECAT_ERR_UNSUPPORTED on a device without cudaDevAttrHostRegisterReadOnlySupported.
+// `out_dev` is the device-visible address. The caller keeps the mapping alive and
+// calls onecat_host_unregister before unmapping.
+OnecatStatus onecat_host_register_readonly(OnecatSession sess, const void* host,
+                                           size_t nbytes, void** out_dev);
+OnecatStatus onecat_host_unregister(const void* host);
+
 // ---- Fixed-Bucket CUDA Graph Cache (<2s capture, zero TorchDynamo) ----
 OnecatStatus onecat_graph_cache_create(OnecatSession sess,
                                        OnecatGraphCache* out_cache);

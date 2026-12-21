@@ -18,12 +18,13 @@ use crate::pack_dsv41_layers::{
     Fp8Mode, PreparedRepEntry, PreparedShardedEntry, emit_mxfp4_experts_streaming, emit_rep_bytes,
     emit_rep_fp16, finalize_and_verify, prepare_rep_fp8_linear_entries, prepare_rep_fp16_entry,
     prepare_rep_fp32_entry, prepare_sharded_fp8_linear_entries, prepare_shared_expert_fp8_entries,
-    write_sharded_entries_parallel,
+    share_embed_tokens_fp16, write_sharded_entries_parallel,
 };
 use crate::pack_qwen4_aux::{
     packer_threads, parallel_bytes_to_fp16_with_threads, row_slice_bytes, run_ordered_pipeline,
     write_ranks_parallel,
 };
+use crate::shared_tensor::{SHARED_TENSORS_KEY, STAGE_INFO_FILE};
 use crate::st_reader::RawSafetensorsStore;
 use crate::stream_writer::{
     StreamingOnecwWriter, bytes_to_f32_raw, bytes_to_fp16_raw, copy_support_files_with_compat,
@@ -40,6 +41,50 @@ pub struct Dsv41PackOptions {
     pub shard_lm_head: bool,
     pub checksum: bool,
     pub skip_verify: bool,
+    /// The run reads the token embedding from host memory: the first stage and the DSpark sidecar
+    /// of the last stage take it from one shared host file instead of holding a copy each (see
+    /// [`embed_sharing`]).
+    pub embed_on_host: bool,
+}
+
+/// What a DeepSeek V4.1 stage pack of an `--embed-on-host` run takes from the shared host file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EmbedSharing {
+    /// The first stage's own embedding.
+    pub(crate) stage_embedding: bool,
+    /// The embedding of the DSpark sidecar the last stage packs and loads.
+    pub(crate) dspark_sidecar: bool,
+}
+
+impl EmbedSharing {
+    /// Whether the pack differs from the one of a run without the flag; every other stage pack is
+    /// the same and keeps its cache identity.
+    pub(crate) fn changes_pack(self) -> bool {
+        self.stage_embedding || self.dspark_sidecar
+    }
+}
+
+pub(crate) fn embed_sharing(
+    embed_on_host: bool,
+    pp_stage: usize,
+    pp_size: usize,
+    has_dspark: bool,
+) -> EmbedSharing {
+    EmbedSharing {
+        stage_embedding: embed_on_host && pp_stage == 0,
+        dspark_sidecar: embed_on_host && has_dspark && pp_stage + 1 == pp_size,
+    }
+}
+
+/// [`embed_sharing`] of the auto-pack: a pack it changes is another pack in the cache than the
+/// one of a run without `--embed-on-host`.
+pub(crate) fn auto_pack_embed_sharing(opts: &crate::auto_pack::HfPackOptions) -> EmbedSharing {
+    embed_sharing(
+        opts.embed_on_host,
+        opts.pp_stage,
+        opts.pp_size,
+        opts.dspark_dir.is_some(),
+    )
 }
 
 impl Default for Dsv41PackOptions {
@@ -54,6 +99,7 @@ impl Default for Dsv41PackOptions {
             shard_lm_head: true,
             checksum: false,
             skip_verify: false,
+            embed_on_host: false,
         }
     }
 }
@@ -65,6 +111,8 @@ pub struct DsparkPackOptions {
     pub dedup_replicated: bool,
     pub checksum: bool,
     pub skip_verify: bool,
+    /// Take the embedding of `embed_from` from a shared host file (see `Dsv41PackOptions`).
+    pub embed_on_host: bool,
 }
 
 impl Default for DsparkPackOptions {
@@ -75,6 +123,7 @@ impl Default for DsparkPackOptions {
             dedup_replicated: true,
             checksum: false,
             skip_verify: false,
+            embed_on_host: false,
         }
     }
 }
@@ -428,6 +477,7 @@ pub fn pack_deepseek_v41_stage(
     let is_first = stage == 0;
     let is_last = stage + 1 == pp;
     let shard_lm_head = opts.shard_lm_head && tp > 1;
+    let sharing = embed_sharing(opts.embed_on_host, stage, pp, opts.dspark_dir.is_some());
 
     info!(
         model = %model_dir.display(),
@@ -456,18 +506,23 @@ pub fn pack_deepseek_v41_stage(
         .collect::<Result<Vec<_>>>()?;
 
     // Phase 1: Replicated tensors (bounded layer pipeline in strict layer order)
+    let mut shared_tensors = Vec::new();
     if is_first {
-        let ek = store
-            .resolve_key(&["embed.weight", "model.embed_tokens.weight"])
-            .ok_or_else(|| anyhow::anyhow!("missing embed weight"))?;
-        emit_rep_fp16(
-            &mut writers,
-            &store,
-            &ek,
-            "embed_tokens.weight",
-            opts.checksum,
-        )?;
-        store.release_shard(&ek);
+        if sharing.stage_embedding {
+            shared_tensors.push(share_embed_tokens_fp16(model_dir, out_dir, opts.checksum)?);
+        } else {
+            let ek = store
+                .resolve_key(&["embed.weight", "model.embed_tokens.weight"])
+                .ok_or_else(|| anyhow::anyhow!("missing embed weight"))?;
+            emit_rep_fp16(
+                &mut writers,
+                &store,
+                &ek,
+                "embed_tokens.weight",
+                opts.checksum,
+            )?;
+            store.release_shard(&ek);
+        }
         if store
             .keys()
             .iter()
@@ -599,19 +654,21 @@ pub fn pack_deepseek_v41_stage(
         "total_disk_bytes": total_disk,
         "pack_elapsed_s": (elapsed_s * 1000.0).round() / 1000.0,
         "copied_files": copied,
+        SHARED_TENSORS_KEY: shared_tensors,
     });
     fs::write(
-        out_dir.join("stage_info.json"),
+        out_dir.join(STAGE_INFO_FILE),
         serde_json::to_vec_pretty(&stage_meta)?,
     )?;
 
-    // Optional paired DSpark5 sidecar packing (placed in sibling `dsv41_dspark` directory).
+    // Optional paired DSpark5 sidecar packing (placed in a sibling directory, one per variant).
     let mut has_dspark = false;
     if let Some(ref dspark_src) = opts.dspark_dir {
+        let sidecar = onecat_plan::dspark_sidecar_dir_name(sharing.dspark_sidecar);
         let dspark_out = out_dir
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .map_or_else(|| out_dir.join("dsv41_dspark"), |p| p.join("dsv41_dspark"));
+            .map_or_else(|| out_dir.join(sidecar), |p| p.join(sidecar));
         pack_deepseek_v41_dspark(
             dspark_src,
             &dspark_out,
@@ -621,6 +678,7 @@ pub fn pack_deepseek_v41_stage(
                 dedup_replicated: opts.dedup_replicated,
                 checksum: opts.checksum,
                 skip_verify: opts.skip_verify,
+                embed_on_host: sharing.dspark_sidecar,
             },
         )?;
         has_dspark = true;

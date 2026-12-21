@@ -9,6 +9,7 @@ use std::sync::Barrier;
 
 use anyhow::Result;
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatStream, Session};
+use onecat_weights::LoadOptions;
 
 use crate::{GraphCaptureDims, PipelineStage, StageSpeculator, StepInput};
 
@@ -224,9 +225,9 @@ impl StageSpeculator for DeepseekV41Rank {
         sess: &Session,
         tp_comm: Option<&Comm>,
         dir: &Path,
-        loader_threads: usize,
+        opts: &LoadOptions,
     ) -> Result<bool> {
-        self.load_dspark(sess, tp_comm, dir, loader_threads)
+        self.load_dspark(sess, tp_comm, dir, opts)
     }
 
     fn capture_draft_graphs(
