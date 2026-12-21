@@ -56,7 +56,7 @@ fn runner_config_refuses_what_the_runner_does_not_serve() -> Result<()> {
     let mut plan = SM70ExecutionPlan::resolve(&config, &cards, &glm_config()?)?;
     assert!(plan.enable_prefix_cache);
     let error = Glm5RunnerConfig::from_plan(&plan).unwrap_err().to_string();
-    assert!(error.contains("prefix cache"), "{error}");
+    assert!(error.contains("--no-prefix-cache"), "{error}");
     plan.enable_prefix_cache = false;
     plan.mtp_steps = 3;
     let error = Glm5RunnerConfig::from_plan(&plan).unwrap_err().to_string();
