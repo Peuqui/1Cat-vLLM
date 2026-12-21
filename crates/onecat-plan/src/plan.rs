@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Pure deterministic SM70ExecutionPlan resolver.
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use onecat_ops::{BackendInfo, DeviceInfo};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -21,6 +21,7 @@ use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::pp_stages::{PpStagePlan, stage_cards};
 use crate::scheduler_config::SchedulerPolicyConfig;
 use crate::spec_drafter::{DrafterPlan, SpecBudget};
+use crate::stage_layout::StageLayout;
 use crate::state_pool_budget::{
     PrefixStateBudget, estimate_prefix_state_slot_bytes, probe_safe_host_ram_bytes,
     resolve_l2_state_pool_budget,
@@ -50,8 +51,9 @@ pub struct SM70ExecutionPlan {
     pub model_family: ModelFamily,
     pub architecture: String,
     pub quant_scheme: QuantScheme,
-    pub tp_size: usize,
-    pub pp_size: usize,
+    /// Tensor-parallel width of every pipeline stage, seen from the stage this plan was resolved
+    /// for: `tp_size()` is that stage's width, `pp_size()` the number of stages.
+    pub stage_layout: StageLayout,
     pub dcp_size: usize,
     pub devices: Vec<i32>,
     pub gpu_name: String,
@@ -110,17 +112,18 @@ impl SM70ExecutionPlan {
         backend: &BackendInfo,
     ) -> Result<Self> {
         scheduler.validate()?;
-        if !matches!(config.tp_size, 1 | 2 | 4 | 8) {
-            bail!("tp_size must be 1, 2, 4, or 8 (got {})", config.tp_size);
-        }
-        if config.pp_size == 0 {
-            bail!("pp_size must be >= 1");
-        }
-        if config.pp_size > 1 && !model_cfg.family.supports_pipeline_parallel() {
+        if config.pp_size() > 1 && !model_cfg.family.supports_pipeline_parallel() {
             bail!(
                 "pipeline parallelism (pp_size={}) is not supported for model family {} (use pp_size=1)",
-                config.pp_size,
+                config.pp_size(),
                 model_cfg.family.as_str()
+            );
+        }
+        // The prefill/decode sideband (`PdClusterTransport`) carries one width for all stages.
+        if scheduler.pd_role.is_disaggregated() && config.stage_layout.uniform_width().is_none() {
+            bail!(
+                "disaggregated prefill/decode needs pipeline stages of equal width (got TP={})",
+                config.stage_layout.describe_widths()
             );
         }
         if !(0.1..=0.98).contains(&config.gpu_memory_util) {
@@ -148,12 +151,12 @@ impl SM70ExecutionPlan {
         }
 
         let selected_ids = config.resolved_devices();
-        if selected_ids.len() != config.tp_size && selected_ids.len() != config.world_size() {
+        if selected_ids.len() != config.tp_size() && selected_ids.len() != config.world_size() {
             bail!(
                 "selected devices ({:?}) count {} != local tp_size ({}) or world_size ({})",
                 selected_ids,
                 selected_ids.len(),
-                config.tp_size,
+                config.tp_size(),
                 config.world_size()
             );
         }
@@ -190,7 +193,7 @@ impl SM70ExecutionPlan {
         // Every pipeline stage is its own process with its own backend library, so a stage is only
         // asked to serve its own cards; clocks, ECC and memory below still look at all of them,
         // because every stage plans the whole pipeline.
-        let own_cards = config.stage_devices()?;
+        let own_cards = config.stage_devices();
         for info in &selected_hw {
             if own_cards.contains(&info.device_id)
                 && let Some(reason) = backend_mismatch(backend, info)
@@ -239,60 +242,17 @@ impl SM70ExecutionPlan {
 
         // 2. Validate NVLink topology for TP > 1 (full-mesh, or 8-GPU 2x4 dual-island bridge) inside each TP group
         let nvlink_full_mesh = config.nvlink_full_mesh(hw_infos);
-        if config.tp_size > 1 && !nvlink_full_mesh {
+        // Groups of one card are always meshed, so this only fires when a stage is wider.
+        if !nvlink_full_mesh {
             warn!(
                 "NVLink full-mesh or 2x4 dual-island bridge not detected inside every TP{} group {:?}; probing direct PCIe P2P at communicator initialization with host-mapped fallback",
-                config.tp_size,
+                config.stage_layout.describe_widths(),
                 config.tp_groups()
             );
         }
 
-        // 3. Validate model head & FFN sharding divisibility
-        if !model_cfg.num_attention_heads.is_multiple_of(config.tp_size) {
-            bail!(
-                "num_attention_heads ({}) not divisible by tp_size ({})",
-                model_cfg.num_attention_heads,
-                config.tp_size
-            );
-        }
-        if model_cfg.num_key_value_heads >= config.tp_size {
-            if !model_cfg.num_key_value_heads.is_multiple_of(config.tp_size) {
-                bail!(
-                    "num_key_value_heads ({}) not divisible by tp_size ({})",
-                    model_cfg.num_key_value_heads,
-                    config.tp_size
-                );
-            }
-        } else if !config.tp_size.is_multiple_of(model_cfg.num_key_value_heads) {
-            bail!(
-                "tp_size ({}) not divisible by num_key_value_heads ({})",
-                config.tp_size,
-                model_cfg.num_key_value_heads
-            );
-        }
-        if model_cfg.num_gdn_layers() > 0
-            && (!model_cfg
-                .linear_num_key_heads
-                .is_multiple_of(config.tp_size)
-                || !model_cfg
-                    .linear_num_value_heads
-                    .is_multiple_of(config.tp_size))
-        {
-            bail!(
-                "GDN heads (k={}, v={}) not divisible by tp_size ({})",
-                model_cfg.linear_num_key_heads,
-                model_cfg.linear_num_value_heads,
-                config.tp_size
-            );
-        }
-        if model_cfg.num_experts == 0 && !model_cfg.intermediate_size.is_multiple_of(config.tp_size)
-        {
-            bail!(
-                "intermediate_size ({}) not divisible by tp_size ({})",
-                model_cfg.intermediate_size,
-                config.tp_size
-            );
-        }
+        // 3. Validate model head & FFN sharding divisibility for the width of every stage
+        check_stage_widths(config, model_cfg)?;
 
         // 4. Deterministic capability-family kernel selection
         let gemm_kernel = match model_cfg.quant_scheme {
@@ -371,7 +331,7 @@ impl SM70ExecutionPlan {
             warn!("{note}");
         }
         let (embed_on_host, embed_on_host_note) =
-            model_cfg.resolve_embed_on_host(config.host_memory.embed_on_host, config.pp_size)?;
+            model_cfg.resolve_embed_on_host(config.host_memory.embed_on_host, config.pp_size())?;
         if let Some(note) = &embed_on_host_note {
             warn!("{note}");
         }
@@ -430,7 +390,7 @@ impl SM70ExecutionPlan {
         } else {
             "none"
         };
-        let comm_kernel = if config.tp_size == 1 {
+        let comm_kernel = if config.tp_size() == 1 {
             "single_gpu_noop"
         } else if nvlink_full_mesh {
             "nvlink_p2p_fused_ar_rmsnorm"
@@ -476,7 +436,7 @@ impl SM70ExecutionPlan {
         };
 
         let dcp_size = if enable_dcp {
-            Self::resolve_default_dcp_size(model_cfg, config.tp_size)
+            Self::stage_dcp_size(config, model_cfg)?
         } else {
             1
         };
@@ -564,8 +524,8 @@ impl SM70ExecutionPlan {
             config.enable_prefix_cache,
             kv_codec,
             config.block_size,
-            config.tp_size,
-            config.pp_size,
+            config.tp_size(),
+            config.pp_size(),
             dcp_size,
             accel.spec.policy,
             mtp_steps,
@@ -602,7 +562,7 @@ impl SM70ExecutionPlan {
             && !model_cfg.family.supports_l2_hicache()
         {
             ((f64::from(config.host_memory.hicache_cpu_gb)) * (1024.0 * 1024.0 * 1024.0)
-                / (config.tp_size.max(1) as f64)) as u64
+                / (config.tp_size().max(1) as f64)) as u64
         } else {
             0
         };
@@ -612,7 +572,7 @@ impl SM70ExecutionPlan {
             model_cfg.family.supports_l2_hicache(),
             config.enable_prefix_cache,
             host_slot_bytes,
-            config.tp_size,
+            config.tp_size(),
             explicit_state_host_bytes,
             scheduler.auto_l2_state_pool,
             safe_host_ram,
@@ -688,8 +648,7 @@ impl SM70ExecutionPlan {
             model_family: model_cfg.family,
             architecture: model_cfg.architecture.clone(),
             quant_scheme: model_cfg.quant_scheme,
-            tp_size: config.tp_size,
-            pp_size: config.pp_size,
+            stage_layout: config.stage_layout.clone(),
             dcp_size,
             devices: selected_ids,
             gpu_name: first.name.clone(),
@@ -721,6 +680,60 @@ impl SM70ExecutionPlan {
             pp_stages,
         })
     }
+}
+
+/// Fails unless every stage width can shard the model. For stages of different widths the error
+/// names the first stage that cannot.
+fn check_stage_widths(config: &EngineConfig, model_cfg: &ModelConfig) -> Result<()> {
+    if let Some(tp) = config.stage_layout.uniform_width() {
+        return check_tp_width(model_cfg, tp);
+    }
+    for (stage, &tp) in config.stage_layout.widths().iter().enumerate() {
+        check_tp_width(model_cfg, tp)
+            .map_err(|err| anyhow!("pipeline stage {stage} (TP{tp}): {err}"))?;
+    }
+    Ok(())
+}
+
+/// Fails unless a stage of `tp` cards can shard the model: attention heads, KV heads (or their
+/// replication), GDN heads and the dense intermediate size must divide by `tp`.
+fn check_tp_width(model_cfg: &ModelConfig, tp: usize) -> Result<()> {
+    if !model_cfg.num_attention_heads.is_multiple_of(tp) {
+        bail!(
+            "num_attention_heads ({}) not divisible by tp_size ({tp})",
+            model_cfg.num_attention_heads
+        );
+    }
+    if model_cfg.num_key_value_heads >= tp {
+        if !model_cfg.num_key_value_heads.is_multiple_of(tp) {
+            bail!(
+                "num_key_value_heads ({}) not divisible by tp_size ({tp})",
+                model_cfg.num_key_value_heads
+            );
+        }
+    } else if !tp.is_multiple_of(model_cfg.num_key_value_heads) {
+        bail!(
+            "tp_size ({tp}) not divisible by num_key_value_heads ({})",
+            model_cfg.num_key_value_heads
+        );
+    }
+    if model_cfg.num_gdn_layers() > 0
+        && (!model_cfg.linear_num_key_heads.is_multiple_of(tp)
+            || !model_cfg.linear_num_value_heads.is_multiple_of(tp))
+    {
+        bail!(
+            "GDN heads (k={}, v={}) not divisible by tp_size ({tp})",
+            model_cfg.linear_num_key_heads,
+            model_cfg.linear_num_value_heads
+        );
+    }
+    if model_cfg.num_experts == 0 && !model_cfg.intermediate_size.is_multiple_of(tp) {
+        bail!(
+            "intermediate_size ({}) not divisible by tp_size ({tp})",
+            model_cfg.intermediate_size
+        );
+    }
+    Ok(())
 }
 
 /// Returns `true` when `selected_hw` forms either a full-mesh NVLink clique or an 8-GPU
@@ -771,3 +784,7 @@ mod flag_tests;
 #[cfg(test)]
 #[path = "plan_glm5_tests.rs"]
 mod glm5_tests;
+
+#[cfg(test)]
+#[path = "plan_mixed_stage_tests.rs"]
+mod mixed_stage_tests;

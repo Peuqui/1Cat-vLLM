@@ -69,10 +69,10 @@ impl Glm5RunnerConfig {
     /// pipeline plan, and a plan without them is refused rather than served wrongly. A plan with
     /// `mtp_steps` draft tokens makes a speculative runner.
     pub fn from_plan(plan: &SM70ExecutionPlan) -> Result<Self> {
-        if plan.tp_size != 1 {
+        if plan.tp_size() != 1 {
             bail!(
                 "the GLM runner serves one device per pipeline stage, plan has TP={}",
-                plan.tp_size
+                plan.tp_size()
             );
         }
         let max_batch = glm_max_batch(plan.max_concurrency);

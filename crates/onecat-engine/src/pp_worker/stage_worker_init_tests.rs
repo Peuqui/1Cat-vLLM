@@ -20,14 +20,13 @@ mod loaded_stage_blocks {
 
     fn five_card_config(pp_stage: usize) -> EngineConfig {
         EngineConfig {
-            pp_stage,
             max_concurrency: 4,
             gpu_memory_util: 0.97,
             mtp_steps: 0,
             enable_prefix_cache: false,
             // One planner prices the V100 and the RTX stages, which no single backend library serves.
             strict_plan: false,
-            ..pp_config(&five_cards())
+            ..pp_config(&five_cards()).for_stage(pp_stage).unwrap()
         }
     }
 

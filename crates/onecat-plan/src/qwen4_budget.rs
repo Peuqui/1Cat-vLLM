@@ -37,9 +37,9 @@ pub(crate) fn evaluate_qwen4_single(
 ) -> CandidateEval {
     let (spec_policy, mtp_steps) = (spec_budget.policy, spec_budget.mtp_steps);
     let requested_bytes = ((total_vram_bytes as f64) * f64::from(config.gpu_memory_util)) as u64;
-    let tp = config.tp_size.max(1);
+    let tp = config.tp_size().max(1);
     let num_gdn_layers = model_cfg.num_gdn_layers();
-    let num_kv_layers = model_cfg.num_kv_layers().div_ceil(config.pp_size.max(1));
+    let num_kv_layers = model_cfg.num_kv_layers().div_ceil(config.pp_size().max(1));
     let has_qsa_indexer = pack_probe.map_or(model_cfg.has_qsa_layers(), |p| p.has_qsa_indexer);
     // On tight <24 GiB GPUs (#1930, #1951), reserve physical VRAM for post-query CUDA/cuBLAS/Comm
     // init + post-KV unbudgeted decode packs (m8 attn/GDN, sw_packed, SamplerBuffers) + 768 MiB
@@ -215,7 +215,7 @@ pub(crate) fn evaluate_qwen4_single(
     if has_dflash2
         && df_kv_bytes > 0
         && !prefill_lane.enabled
-        && config.pp_size == 1
+        && config.pp_size() == 1
         && has_qsa_indexer
         && num_gdn_layers > 0
         && config.block_size > 0
@@ -298,7 +298,7 @@ fn compute_qwen4_kv_block_bytes(
     mtp_kv_layers: usize,
 ) -> (u64, u64) {
     let qsa_layers = (local_full_layers as u64).max(1);
-    let local_kv_heads = (model_cfg.num_key_value_heads / config.tp_size.max(1)).max(1) as u64;
+    let local_kv_heads = (model_cfg.num_key_value_heads / config.tp_size().max(1)).max(1) as u64;
     let head_dim = model_cfg.head_dim as u64;
     let block_size = config.block_size as u64;
     let kv_bpe_x2 = config.kv_codec.bytes_per_elem_x2() as u64;
@@ -324,7 +324,7 @@ fn compute_qwen4_kv_block_bytes(
         };
         let (df_layers, df_kv_total, df_hd) =
             df_kv_geom.unwrap_or((5, model_cfg.num_key_value_heads, 128));
-        let df_local_kv = (df_kv_total / config.tp_size.max(1)).max(1) as u64;
+        let df_local_kv = (df_kv_total / config.tp_size().max(1)).max(1) as u64;
         let df_data =
             (block_size * df_local_kv * (df_hd as u64) * df_codec.bytes_per_elem_x2() as u64) / 2;
         let df_scale = if df_codec.has_scales() {
@@ -355,18 +355,19 @@ fn estimate_qwen4_weights_bytes(
     mtp_kv_layers: usize,
     use_hc: bool,
 ) -> u64 {
-    let tp = config.tp_size.max(1) as f64;
-    let pp = config.pp_size.max(1) as f64;
+    let tp = config.tp_size().max(1) as f64;
+    // Cards the target layers spread over: the average card of a pipeline holds this share.
+    let cards = config.world_size().max(1) as f64;
     let h = model_cfg.hidden_size as f64;
     let vocab_bytes = (model_cfg.vocab_size as f64) * h * 2.0;
     let lm_head_bytes = if model_cfg.tie_word_embeddings {
         0.0
-    } else if config.tp_size > 1 && model_cfg.vocab_size.is_multiple_of(config.tp_size) {
+    } else if config.tp_size() > 1 && model_cfg.vocab_size.is_multiple_of(config.tp_size()) {
         vocab_bytes / tp
     } else {
         vocab_bytes
     };
-    let embed_and_lm = if config.pp_size > 1 {
+    let embed_and_lm = if config.pp_size() > 1 {
         vocab_bytes.max(lm_head_bytes)
     } else {
         vocab_bytes + lm_head_bytes
@@ -399,9 +400,9 @@ fn estimate_qwen4_weights_bytes(
         (model_cfg.num_experts as f64) * 3.0 * h * (model_cfg.moe_intermediate_size as f64);
 
     let dense_bytes = ((n_gdn * gdn_params + n_full * full_params + target_layers * shared_params)
-        / (tp * pp))
+        / cards)
         * dense_bpe;
-    let routed_bytes = ((target_layers * routed_params) / (tp * pp)) * expert_bpe;
+    let routed_bytes = ((target_layers * routed_params) / cards) * expert_bpe;
     let mtp_bytes = if n_mtp > 0.0 {
         let mtp_fc_params = 2.0 * h * h;
         ((mtp_fc_params + n_mtp * (full_params + shared_params + routed_params)) / tp) * 2.0
@@ -461,7 +462,7 @@ fn estimate_qwen4_scratch_bytes(
     num_gdn_layers: usize,
     pack_probe: Option<OnecwPackProbe>,
 ) -> u64 {
-    let tp = config.tp_size.max(1);
+    let tp = config.tp_size().max(1);
     let h = model_cfg.hidden_size;
     let top_k = model_cfg.num_experts_per_tok.max(1);
     let moe_inter_local = (model_cfg.moe_intermediate_size / tp).max(1);

@@ -71,11 +71,11 @@ impl AccelContext {
 
         let nvlink_full_mesh = config.nvlink_full_mesh(hw_infos);
 
-        let vocab_sharded = config.tp_size > 1
+        let vocab_sharded = config.tp_size() > 1
             && !model_cfg.tie_word_embeddings
             && model_cfg.vocab_size > 0
-            && model_cfg.vocab_size.is_multiple_of(config.tp_size);
-        let vocab_owned = vocab_sharded || (config.tp_size == 1 && model_cfg.vocab_size > 0);
+            && model_cfg.vocab_size.is_multiple_of(config.tp_size());
+        let vocab_owned = vocab_sharded || (config.tp_size() == 1 && model_cfg.vocab_size > 0);
         let nvlink_paths = nvlink_ll && nvlink_full_mesh;
         Self {
             is_native,
@@ -84,8 +84,8 @@ impl AccelContext {
             has_turing,
             nvlink_ll,
             nvlink_full_mesh,
-            is_tp4_nvlink: nvlink_paths && matches!(config.tp_size, 4 | 8),
-            is_tp2_or_4_nvlink: nvlink_paths && (config.tp_size == 2 || config.tp_size == 4),
+            is_tp4_nvlink: nvlink_paths && matches!(config.tp_size(), 4 | 8),
+            is_tp2_or_4_nvlink: nvlink_paths && (config.tp_size() == 2 || config.tp_size() == 4),
             is_llama_qwen: model_cfg.family == ModelFamily::Qwen35Dense
                 && model_cfg.num_gdn_layers() == 0,
             vocab_sharded,

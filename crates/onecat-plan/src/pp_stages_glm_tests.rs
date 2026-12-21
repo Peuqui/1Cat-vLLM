@@ -240,8 +240,7 @@ fn a_model_whose_halvings_all_gain_stops_at_the_first_chunk_that_fits() {
     let model = crate::fixtures::deepseek_config().unwrap();
     let resolve = |prefill_chunk, max_context| {
         let config = EngineConfig {
-            tp_size: 4,
-            pp_size: 4,
+            stage_layout: crate::StageLayout::uniform(4, 4).unwrap(),
             mtp_steps: 0,
             max_concurrency: 4,
             // Little enough memory that the requested context below stays under the ceiling.
@@ -282,7 +281,7 @@ fn glm_without_pipeline_stages_is_refused() {
         strict_plan: false,
         ..pp_config(&cards)
     };
-    assert_eq!(config.pp_size, 1);
+    assert_eq!(config.pp_size(), 1);
     let err = SM70ExecutionPlan::resolve(&config, &cards, &glm_config().unwrap()).unwrap_err();
     assert!(format!("{err:#}").contains("pipeline stages"), "{err:#}");
 }

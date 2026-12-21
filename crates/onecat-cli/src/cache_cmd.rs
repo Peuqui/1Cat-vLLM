@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use onecat_ops::{BackendInfo, DeviceInfo};
-use onecat_plan::backend_mismatch;
+use onecat_plan::{StageLayout, VALID_TP_WIDTHS, backend_mismatch};
 use onecat_weights::{
     HfPackOptions, OnecwHeader, PackCache, RebalanceStageRequest, SourceFormat,
     pack_gguf_to_onecw_with_dflash2, pack_hf_safetensors_with_options, rebalance_onecw_pp4,
@@ -28,7 +28,7 @@ pub(crate) struct PackOverlayArgs {
 /// Auto-detects tensor-parallel size when `--tp` is omitted:
 /// 1. Explicit `--devices` length if provided.
 /// 2. Existing `.1cw` pack header (`rank0.1cw`) `tp_size` if pointing at a packed directory.
-/// 3. Largest power-of-two (`1`, `2`, `4`, `8`) <= visible GPU count the loaded backend library
+/// 3. Largest valid width (`VALID_TP_WIDTHS`) <= visible GPU count the loaded backend library
 ///    serves (fallback `1`).
 pub(crate) fn resolve_auto_tp(
     explicit_tp: Option<usize>,
@@ -52,7 +52,7 @@ pub(crate) fn resolve_auto_tp(
             let mut hdr_buf = [0u8; 80];
             if f.read_exact(&mut hdr_buf).is_ok()
                 && let Ok(hdr) = OnecwHeader::from_bytes(&hdr_buf)
-                && matches!(hdr.tp_size, 1 | 2 | 4 | 8)
+                && StageLayout::is_valid_width(hdr.tp_size as usize)
             {
                 return hdr.tp_size as usize;
             }
@@ -67,16 +67,18 @@ pub(crate) fn resolve_auto_tp(
     1
 }
 
-/// Largest power-of-two TP size (`1`, `2`, `4`, `8`) <= the number of GPUs the loaded backend
-/// library serves; the same check as the planner (`backend_mismatch`), so a mixed host counts
-/// only the cards of its own architecture.
+/// Largest valid TP width (`VALID_TP_WIDTHS`) <= the number of GPUs the loaded backend library
+/// serves; the same check as the planner (`backend_mismatch`), so a mixed host counts only the
+/// cards of its own architecture.
 fn auto_tp_for_gpus(gpus: &[DeviceInfo], backend: &BackendInfo) -> usize {
     let served = gpus
         .iter()
         .filter(|g| backend_mismatch(backend, g).is_none())
         .count();
-    [8usize, 4, 2, 1]
-        .into_iter()
+    VALID_TP_WIDTHS
+        .iter()
+        .rev()
+        .copied()
         .find(|&tp| served >= tp)
         .unwrap_or(1)
 }
@@ -99,22 +101,21 @@ pub(crate) fn resolve_mtp_steps(
 }
 
 /// Resolves `(effective_model_dir, pack_dir, effective_served_name)` transparently across
-/// `.1cw` packs, raw HuggingFace Safetensors directories, and standalone `.gguf` files.
-#[allow(clippy::too_many_arguments)]
+/// `.1cw` packs, raw HuggingFace Safetensors directories, and standalone `.gguf` files. A pack made
+/// here holds the layout's own stage at that stage's width.
 pub(crate) fn resolve_model_and_pack(
     model: &Path,
     explicit_pack_dir: Option<&Path>,
     cache_dir: Option<&Path>,
     served_name: Option<String>,
-    tp: usize,
-    pp: usize,
-    pp_stage: usize,
+    layout: &StageLayout,
     overlays: PackOverlayArgs,
 ) -> Result<(PathBuf, PathBuf, Option<String>)> {
+    let tp = layout.own_width();
     let opts = HfPackOptions {
         tp_size: tp,
-        pp_size: pp,
-        pp_stage,
+        pp_size: layout.num_stages(),
+        pp_stage: layout.own_stage(),
         layer_split: None,
         dflash2_dir: overlays.dflash2_dir,
         dspark_dir: overlays.dspark_dir,
@@ -126,7 +127,10 @@ pub(crate) fn resolve_model_and_pack(
         resolve_or_prepare_pack_dir_with_options(model, explicit_pack_dir, cache_dir, &opts)?;
     {
         use onecat_weights::pack_muse_glimmer_vision as mgv;
-        if pp <= 1 && mgv::vision_switched_on() && mgv::muse_glimmer_has_vision(model) {
+        if layout.num_stages() == 1
+            && mgv::vision_switched_on()
+            && mgv::muse_glimmer_has_vision(model)
+        {
             // A failure here only leaves pictures off; the text model still starts.
             if let Err(e) = mgv::ensure_muse_glimmer_vision_pack(model, &resolved_pack, tp.max(1)) {
                 tracing::warn!(error = %e, "Muse-Glimmer vision sidecar could not be packed; pictures are refused");
@@ -153,9 +157,8 @@ pub(crate) fn resolve_model_and_pack(
 pub(crate) struct PackCliArgs {
     pub(crate) model: PathBuf,
     pub(crate) out: PathBuf,
-    pub(crate) tp: usize,
-    pub(crate) pp: usize,
-    pub(crate) pp_stage: usize,
+    /// The pipeline shape; the pack holds its own stage at that stage's width.
+    pub(crate) layout: StageLayout,
     pub(crate) layer_split: Option<String>,
     pub(crate) dflash2_dir: Option<PathBuf>,
     pub(crate) dspark_dir: Option<PathBuf>,
@@ -178,8 +181,7 @@ pub(crate) fn run_pack(args: PackCliArgs) -> Result<()> {
             || args.dspark_dir.is_some()
             || args.embed_from.is_some()
             || args.layer_split.is_some()
-            || args.pp != 1
-            || args.pp_stage != 0
+            || args.layout.num_stages() != 1
             || args.qpn2
         {
             bail!(
@@ -193,14 +195,16 @@ pub(crate) fn run_pack(args: PackCliArgs) -> Result<()> {
         );
         return Ok(());
     }
+    let tp = args.layout.own_width();
+    let pp = args.layout.num_stages();
     let summary = match fmt {
         SourceFormat::Safetensors => pack_hf_safetensors_with_options(
             &args.model,
             &args.out,
             &HfPackOptions {
-                tp_size: args.tp,
-                pp_size: args.pp,
-                pp_stage: args.pp_stage,
+                tp_size: tp,
+                pp_size: pp,
+                pp_stage: args.layout.own_stage(),
                 layer_split: args.layer_split,
                 dflash2_dir: args.dflash2_dir,
                 dspark_dir: args.dspark_dir,
@@ -212,8 +216,8 @@ pub(crate) fn run_pack(args: PackCliArgs) -> Result<()> {
         SourceFormat::Gguf => pack_gguf_to_onecw_with_dflash2(
             &args.model,
             &args.out,
-            args.tp,
-            args.pp,
+            tp,
+            pp,
             args.dedup_replicated,
             args.dflash2_dir.as_deref(),
         )?,
@@ -478,9 +482,7 @@ mod tests {
         PackCliArgs {
             model,
             out,
-            tp: 1,
-            pp: 1,
-            pp_stage: 0,
+            layout: StageLayout::uniform(1, 1).unwrap(),
             layer_split: None,
             dflash2_dir: None,
             dspark_dir: None,

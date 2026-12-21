@@ -65,11 +65,11 @@ pub(crate) fn compute_generic_vram_budget(
     let usable_vram_bytes = requested_bytes.min(free_vram_bytes);
     let bpe = bytes_per_linear_param(model_cfg);
 
-    let tp = config.tp_size as f64;
+    let tp = config.tp_size() as f64;
     let h = model_cfg.hidden_size as f64;
     let embed_and_lm_bytes = stage_embed_head_bytes(
         model_cfg,
-        config.tp_size,
+        config.tp_size(),
         share,
         config.host_memory.embed_on_host,
     );
@@ -129,13 +129,13 @@ pub(crate) fn compute_generic_vram_budget(
             * 1.03)
             .ceil() as u64;
     let estimated_weights_bytes =
-        match pack_probe.filter(|p| p.arena_bytes > 0 && config.pp_size <= 1) {
+        match pack_probe.filter(|p| p.arena_bytes > 0 && config.pp_size() <= 1) {
             Some(p) => p.arena_bytes,
             None => formula_weights_bytes,
         };
 
     let max_tokens = prefill_chunk.max(config.max_concurrency).max(256) as u64;
-    let inter_local = (model_cfg.intermediate_size / config.tp_size).max(1024) as u64;
+    let inter_local = (model_cfg.intermediate_size / config.tp_size()).max(1024) as u64;
     let h_u64 = model_cfg.hidden_size as u64;
     let act_buffers = max_tokens * (8 * h_u64 + 4 * inter_local) * 2;
     let logits_bytes = (config.max_concurrency.max(16) as u64) * (model_cfg.vocab_size as u64) * 4;
@@ -143,8 +143,8 @@ pub(crate) fn compute_generic_vram_budget(
     let fused_gu_extra = max_tokens * (2 * inter_local) * 2;
     let prefill_fused_gu_ws = largest_w_fp16.saturating_add(fused_gu_extra).min(256 * MIB);
     let gdn_wy_ws = if model_cfg.num_gdn_layers() > 0 {
-        let k_h = (model_cfg.linear_num_key_heads / config.tp_size).max(1) as u64;
-        let v_h = (model_cfg.linear_num_value_heads / config.tp_size).max(1) as u64;
+        let k_h = (model_cfg.linear_num_key_heads / config.tp_size()).max(1) as u64;
+        let v_h = (model_cfg.linear_num_value_heads / config.tp_size()).max(1) as u64;
         max_tokens.saturating_mul(k_h * 512 + v_h * 1160)
     } else {
         0
@@ -156,9 +156,9 @@ pub(crate) fn compute_generic_vram_budget(
             .max(fp8_prepack_ws)
             .saturating_add(4 * MIB),
     );
-    let local_q = (model_cfg.num_attention_heads / config.tp_size).max(1);
+    let local_q = (model_cfg.num_attention_heads / config.tp_size()).max(1);
     let dcp_scratch_bytes = estimate_dcp_scratch_bytes(
-        config.tp_size,
+        config.tp_size(),
         dcp_size,
         max_tokens as usize,
         local_q,
@@ -181,10 +181,10 @@ pub(crate) fn compute_generic_vram_budget(
         0
     };
     let gdn_slots = ((config.max_concurrency + 4) as u64).max(mtp_gdn_slots) + 1;
-    let local_qkv = (model_cfg.gdn_qkv_dim() / config.tp_size) as u64;
-    let local_k_heads = (model_cfg.linear_num_key_heads / config.tp_size) as u64;
-    let local_v_heads = (model_cfg.linear_num_value_heads / config.tp_size) as u64;
-    let gdn_slot_bytes = gdn_slot_bytes_per_rank(model_cfg, config.tp_size);
+    let local_qkv = (model_cfg.gdn_qkv_dim() / config.tp_size()) as u64;
+    let local_k_heads = (model_cfg.linear_num_key_heads / config.tp_size()) as u64;
+    let local_v_heads = (model_cfg.linear_num_value_heads / config.tp_size()) as u64;
+    let gdn_slot_bytes = gdn_slot_bytes_per_rank(model_cfg, config.tp_size());
     let gdn_prefix_slots = if config.enable_prefix_cache && gdn_slot_bytes > 0 {
         ((384 * MIB) / gdn_slot_bytes).min(MAX_PREFIX_SNAPSHOT_SLOTS as u64)
     } else {
@@ -206,10 +206,10 @@ pub(crate) fn compute_generic_vram_budget(
     let kv_cache_bytes = usable_vram_bytes.saturating_sub(reserved);
 
     let df_kv = pack_probe.and_then(|p| p.df_kv_geom);
-    let mtp_kv_layers = extra_mtp_kv_layers(model_cfg, mtp_steps, config.tp_size, df_kv);
+    let mtp_kv_layers = extra_mtp_kv_layers(model_cfg, mtp_steps, config.tp_size(), df_kv);
     let local_full_layers = share.kv_layers(model_cfg);
     let full_layers = (local_full_layers as u64 + mtp_kv_layers).max(1);
-    let local_kv_heads = (model_cfg.num_key_value_heads / config.tp_size).max(1) as u64;
+    let local_kv_heads = (model_cfg.num_key_value_heads / config.tp_size()).max(1) as u64;
     let head_dim = model_cfg.head_dim as u64;
     let block_size = config.block_size as u64;
     let kv_bpe_x2 = config.kv_codec.bytes_per_elem_x2() as u64;

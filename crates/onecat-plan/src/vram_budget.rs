@@ -77,7 +77,7 @@ pub(crate) fn resolve_budget_and_concurrency(
         model_cfg.sources.pack_dir.as_path()
     };
     let pack_probe = probe_onecw_pack(pack_dir);
-    if config.pp_size > 1 {
+    if config.pp_size() > 1 {
         validate_pp_inputs(config, model_cfg, stage_cards)?;
     }
 
@@ -324,13 +324,13 @@ fn evaluate_single(
     }
     // GLM-5.3 has one budget, the one of its pipeline stages; the generic estimate below knows
     // none of its layers and would answer with numbers that mean nothing.
-    if model_cfg.family == ModelFamily::Glm5Next && config.pp_size <= 1 {
+    if model_cfg.family == ModelFamily::Glm5Next && config.pp_size() <= 1 {
         bail!(
             "GLM-5.3 is planned as pipeline stages with one card each (--pp N and N devices); \
              a plan without stages has no GLM budget"
         );
     }
-    let (vram, non_gdn_prefix_slots, pp_stages) = if config.pp_size > 1 {
+    let (vram, non_gdn_prefix_slots, pp_stages) = if config.pp_size() > 1 {
         let (plan, bottleneck, prefix_slots) = plan_pp_stages(
             config,
             model_cfg,
@@ -372,7 +372,7 @@ fn evaluate_single(
         } else {
             0
         };
-        let gdn_slot = gdn_slot_bytes_per_rank(model_cfg, config.tp_size);
+        let gdn_slot = gdn_slot_bytes_per_rank(model_cfg, config.tp_size());
         let lane_extra_gdn = if prefill_lane.enabled {
             (prefill_lane.max_concurrent_jobs as u64).saturating_mul(gdn_slot)
         } else {
@@ -417,26 +417,26 @@ fn validate_pp_inputs(
     model_cfg: &ModelConfig,
     stage_cards: &[StageCard],
 ) -> Result<()> {
-    if stage_cards.len() != config.pp_size {
+    if stage_cards.len() != config.pp_size() {
         bail!(
             "pipeline plan needs one card per stage ({}), got {}",
-            config.pp_size,
+            config.pp_size(),
             stage_cards.len()
         );
     }
-    if model_cfg.num_hidden_layers < config.pp_size {
+    if model_cfg.num_hidden_layers < config.pp_size() {
         bail!(
             "{} layers cannot fill {} pipeline stages",
             model_cfg.num_hidden_layers,
-            config.pp_size
+            config.pp_size()
         );
     }
     if model_cfg.family == ModelFamily::Glm5Next {
         validate_glm_geometry(model_cfg, config.block_size)?;
-        if config.tp_size != 1 {
+        if config.tp_size() != 1 {
             bail!(
                 "GLM-5.3 packs one card per pipeline stage (TP1), got --tp {}",
-                config.tp_size
+                config.tp_size()
             );
         }
     }

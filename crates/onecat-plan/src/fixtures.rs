@@ -38,8 +38,7 @@ pub fn rtx8000(id: i32) -> DeviceInfo {
 
 pub fn pp_config(devices: &[DeviceInfo]) -> EngineConfig {
     EngineConfig {
-        tp_size: 1,
-        pp_size: devices.len(),
+        stage_layout: crate::StageLayout::uniform(1, devices.len()).unwrap(),
         devices: devices.iter().map(|d| d.device_id).collect(),
         ..EngineConfig::default()
     }

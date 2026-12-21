@@ -8,10 +8,49 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use onecat_plan::{
     DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, EngineConfig,
     HybridCheckpointLevelKind, PdRole, RadixEvictionPolicyKind, SchedulePolicyKind,
-    SchedulerPolicyConfig,
+    SchedulerPolicyConfig, StageLayout,
 };
 
 use crate::cache_cmd::resolve_auto_tp;
+
+/// The shape of the run: `--tp N --pp M` for M equal stages of N cards, or `--stage-tp 1,2,2` for
+/// stages of different widths. Both end in one `StageLayout`, see `StageArgs::layout_with_tp`.
+#[derive(Args, Debug, Clone)]
+pub(crate) struct StageArgs {
+    /// Tensor parallel size of every stage (default: 4 for `pack`, otherwise auto-detected from
+    /// .1cw pack, --devices, or visible SM70 GPUs).
+    #[arg(long, conflicts_with = "stage_tp")]
+    pub(crate) tp: Option<usize>,
+    /// Number of pipeline stages.
+    #[arg(long, default_value_t = 1, conflicts_with = "stage_tp")]
+    pub(crate) pp: usize,
+    /// Tensor parallel width of every pipeline stage as a comma list, e.g. `1,2,2`: stage 0 on one
+    /// card, stages 1 and 2 on two cards each, taken from --devices in stage order.
+    #[arg(long, value_name = "WIDTHS", value_parser = StageLayout::parse)]
+    pub(crate) stage_tp: Option<StageLayout>,
+}
+
+impl StageArgs {
+    /// The layout these flags describe; `uniform_tp` supplies the width of `--tp N --pp M` and
+    /// is not asked for when `--stage-tp` names the widths. The one place that turns the two
+    /// flag spellings into a layout.
+    pub(crate) fn layout_with_tp(
+        &self,
+        uniform_tp: impl FnOnce(Option<usize>) -> usize,
+    ) -> anyhow::Result<StageLayout> {
+        match &self.stage_tp {
+            Some(layout) => Ok(layout.clone()),
+            None => StageLayout::uniform(uniform_tp(self.tp), self.pp),
+        }
+    }
+
+    /// Whether the run has a single pipeline stage, known from the flags alone.
+    pub(crate) fn is_single_stage(&self) -> bool {
+        self.stage_tp
+            .as_ref()
+            .map_or(self.pp == 1, |layout| layout.num_stages() == 1)
+    }
+}
 
 /// SGLang-aligned scheduler & unified prefix-cache CLI knobs shared across `plan`, `bench`, and `serve`.
 #[derive(Args, Debug, Clone)]
@@ -146,11 +185,8 @@ pub(crate) enum Commands {
         dspark_dir: Option<PathBuf>,
         #[arg(long)]
         embed_from: Option<PathBuf>,
-        /// Tensor parallel size (default: auto-detected from .1cw pack, --devices, or visible SM70 GPUs).
-        #[arg(long)]
-        tp: Option<usize>,
-        #[arg(long, default_value_t = 1)]
-        pp: usize,
+        #[command(flatten)]
+        stage: StageArgs,
         #[arg(long, value_delimiter = ',')]
         devices: Vec<i32>,
         /// Maximum context length (default: auto-resolved from model config capped by KV VRAM).
@@ -214,10 +250,8 @@ pub(crate) enum Commands {
         model: PathBuf,
         #[arg(long)]
         out: PathBuf,
-        #[arg(long, default_value_t = 4)]
-        tp: usize,
-        #[arg(long, default_value_t = 1)]
-        pp: usize,
+        #[command(flatten)]
+        stage: StageArgs,
         #[arg(long, default_value_t = 0)]
         pp_stage: usize,
         #[arg(long)]
@@ -333,10 +367,8 @@ pub(crate) enum Commands {
         embed_from: Option<PathBuf>,
         #[arg(long)]
         model: PathBuf,
-        #[arg(long)]
-        tp: Option<usize>,
-        #[arg(long, default_value_t = 1)]
-        pp: usize,
+        #[command(flatten)]
+        stage: StageArgs,
         #[arg(long, default_value_t = 0)]
         pp_stage: usize,
         #[arg(long)]
@@ -423,11 +455,8 @@ pub(crate) enum Commands {
         model: PathBuf,
         #[arg(long, alias = "served-model-name")]
         served_name: Option<String>,
-        /// Tensor parallel size (default: auto-detected from .1cw pack, --devices, or visible SM70 GPUs).
-        #[arg(long)]
-        tp: Option<usize>,
-        #[arg(long, default_value_t = 1)]
-        pp: usize,
+        #[command(flatten)]
+        stage: StageArgs,
         #[arg(long, default_value_t = 0)]
         pp_stage: usize,
         #[arg(long)]
@@ -562,10 +591,9 @@ impl Commands {
     /// of its own pipeline stage (`plan` plans as stage 0). `None` without `--devices` and for
     /// the commands that take no card list; the loader then takes the first visible card.
     pub(crate) fn backend_card(&self) -> anyhow::Result<Option<i32>> {
-        let (tp, pp, pp_stage, devices, model, pack_dir) = match self {
+        let (stage, pp_stage, devices, model, pack_dir) = match self {
             Self::Serve {
-                tp,
-                pp,
+                stage,
                 pp_stage,
                 devices,
                 model,
@@ -573,36 +601,35 @@ impl Commands {
                 ..
             }
             | Self::Bench {
-                tp,
-                pp,
+                stage,
                 pp_stage,
                 devices,
                 model,
                 pack_dir,
                 ..
-            } => (*tp, *pp, *pp_stage, devices, model, pack_dir),
+            } => (stage, *pp_stage, devices, model, pack_dir),
             Self::Plan {
-                tp,
-                pp,
+                stage,
                 devices,
                 model,
                 pack_dir,
                 ..
-            } => (*tp, *pp, 0, devices, model, pack_dir),
+            } => (stage, 0, devices, model, pack_dir),
             _ => return Ok(None),
         };
         if devices.is_empty() {
             return Ok(None);
         }
-        let stage = EngineConfig {
-            // With a card list the TP size never comes from the loaded library.
-            tp_size: resolve_auto_tp(tp, devices, model, pack_dir.as_deref()),
-            pp_size: pp,
-            pp_stage,
+        // With a card list the TP size never comes from the loaded library.
+        let layout = stage
+            .layout_with_tp(|tp| resolve_auto_tp(tp, devices, model, pack_dir.as_deref()))?
+            .at_stage(pp_stage)?;
+        let own_stage = EngineConfig {
+            stage_layout: layout,
             devices: devices.clone(),
             ..EngineConfig::default()
         };
-        Ok(stage.stage_devices()?.first().copied())
+        Ok(own_stage.stage_devices().first().copied())
     }
 }
 

@@ -21,7 +21,7 @@ use anyhow::Result;
 use clap::Parser;
 use onecat_engine::OnecatEngine;
 use onecat_ops::query_backend_info;
-use onecat_plan::{EngineConfig, HostMemory, KvCodecKind, SM70ExecutionPlan};
+use onecat_plan::{DEFAULT_TP_WIDTH, EngineConfig, HostMemory, KvCodecKind, SM70ExecutionPlan};
 use onecat_weights::RebalanceStageRequest;
 use tracing_subscriber::EnvFilter;
 
@@ -60,7 +60,7 @@ async fn main() -> Result<()> {
 
     if matches!(
         &cli.command,
-        Commands::Serve { pp: 1, .. } | Commands::Bench { pp: 1, .. }
+        Commands::Serve { stage, .. } | Commands::Bench { stage, .. } if stage.is_single_stage()
     ) {
         onecat_ops::ensure_eager_cuda_module_loading();
     }
@@ -76,8 +76,7 @@ async fn main() -> Result<()> {
         Commands::Pack {
             model,
             out,
-            tp,
-            pp,
+            stage,
             pp_stage,
             layer_split,
             dflash2_dir,
@@ -89,9 +88,9 @@ async fn main() -> Result<()> {
         } => run_pack(PackCliArgs {
             model,
             out,
-            tp,
-            pp,
-            pp_stage,
+            layout: stage
+                .layout_with_tp(|tp| tp.unwrap_or(DEFAULT_TP_WIDTH))?
+                .at_stage(pp_stage)?,
             layer_split,
             dflash2_dir,
             dspark_dir,
@@ -181,8 +180,7 @@ async fn main() -> Result<()> {
             dflash2_dir,
             dspark_dir,
             embed_from,
-            tp,
-            pp,
+            stage,
             devices,
             max_context,
             max_concurrency,
@@ -201,7 +199,8 @@ async fn main() -> Result<()> {
         } => {
             let sched_policy = scheduler.into_policy_config_with_hicache(hicache_gb)?;
             let hicache_gb = hicache_gb.unwrap_or(0.0);
-            let resolved_tp = resolve_auto_tp(tp, &devices, &model, pack_dir.as_deref());
+            let layout = stage
+                .layout_with_tp(|tp| resolve_auto_tp(tp, &devices, &model, pack_dir.as_deref()))?;
             let overlays = PackOverlayArgs {
                 dflash2_dir,
                 dspark_dir,
@@ -211,16 +210,13 @@ async fn main() -> Result<()> {
             let pre = preflight_model_and_overlays(&PreflightInput {
                 model: &model,
                 pack_dir: pack_dir.as_deref(),
-                tp: resolved_tp,
-                pp,
-                pp_stage: 0,
+                layout: &layout,
                 strict_stage: false,
                 overlays: &overlays,
             })?;
             let defaults = EngineConfig::default();
             let cfg = EngineConfig {
-                tp_size: resolved_tp,
-                pp_size: pp,
+                stage_layout: layout,
                 devices,
                 max_context: max_context.unwrap_or(0),
                 max_concurrency: resolve_explicit_or_auto_concurrency(max_concurrency)?,
@@ -260,8 +256,7 @@ async fn main() -> Result<()> {
             dspark_dir,
             embed_from,
             model,
-            tp,
-            pp,
+            stage,
             pp_stage,
             pp_master,
             devices,
@@ -299,7 +294,9 @@ async fn main() -> Result<()> {
             let resolved_max_context =
                 resolve_bench_max_context(max_context, &prefill_lens, decode_steps)?;
             let parsed_kv_codec = KvCodecKind::parse_str(&kv_codec)?;
-            let tp = resolve_auto_tp(tp, &devices, &model, pack_dir.as_deref());
+            let layout = stage
+                .layout_with_tp(|tp| resolve_auto_tp(tp, &devices, &model, pack_dir.as_deref()))?
+                .at_stage(pp_stage)?;
             let overlays = PackOverlayArgs {
                 dflash2_dir,
                 dspark_dir,
@@ -309,18 +306,14 @@ async fn main() -> Result<()> {
             let pre = preflight_model_and_overlays(&PreflightInput {
                 model: &model,
                 pack_dir: pack_dir.as_deref(),
-                tp,
-                pp,
-                pp_stage,
+                layout: &layout,
                 strict_stage: true,
                 overlays: &overlays,
             })?;
             let defaults = EngineConfig::default();
-            if pre.existing_pack_dir.as_os_str().is_empty() && (pp <= 1 || pp_stage == 0) {
+            if pre.existing_pack_dir.as_os_str().is_empty() && layout.own_stage() == 0 {
                 let pre_cfg = EngineConfig {
-                    tp_size: tp,
-                    pp_size: pp,
-                    pp_stage,
+                    stage_layout: layout.clone(),
                     devices: devices.clone(),
                     max_context: resolved_max_context,
                     max_concurrency: resolved_max_concurrency,
@@ -354,9 +347,7 @@ async fn main() -> Result<()> {
                     pack_dir.as_deref(),
                     cache_dir.as_deref(),
                     None,
-                    tp,
-                    pp,
-                    pp_stage,
+                    &layout,
                     overlays,
                 )?;
             let cfg = EngineConfig {
@@ -364,9 +355,7 @@ async fn main() -> Result<()> {
                 model_path: effective_model_dir,
                 pack_dir: resolved_pack,
                 served_name: effective_served_name,
-                tp_size: tp,
-                pp_size: pp,
-                pp_stage,
+                stage_layout: layout,
                 pp_master,
                 devices,
                 max_context: resolved_max_context,
@@ -385,7 +374,7 @@ async fn main() -> Result<()> {
                 enable_prefix_cache: !no_prefix_cache,
                 ..defaults
             };
-            if cfg.pp_size > 1 && cfg.pp_stage > 0 {
+            if cfg.pp_stage() > 0 {
                 return onecat_engine::pp_worker::run_pp_worker_with_scheduler_config(
                     cfg,
                     sched_policy,
@@ -425,8 +414,7 @@ async fn main() -> Result<()> {
             embed_from,
             model,
             served_name,
-            tp,
-            pp,
+            stage,
             pp_stage,
             pp_master,
             devices,
@@ -473,7 +461,9 @@ async fn main() -> Result<()> {
                 .map(|spec| parse_lora_spec(spec))
                 .collect::<Result<Vec<_>>>()?;
             let parsed_kv_codec = KvCodecKind::parse_str(&kv_codec)?;
-            let resolved_tp = resolve_auto_tp(tp, &devices, &model, pack_dir.as_deref());
+            let layout = stage
+                .layout_with_tp(|tp| resolve_auto_tp(tp, &devices, &model, pack_dir.as_deref()))?
+                .at_stage(pp_stage)?;
             let overlays = PackOverlayArgs {
                 dflash2_dir,
                 dspark_dir,
@@ -483,19 +473,15 @@ async fn main() -> Result<()> {
             let pre = preflight_model_and_overlays(&PreflightInput {
                 model: &model,
                 pack_dir: pack_dir.as_deref(),
-                tp: resolved_tp,
-                pp,
-                pp_stage,
+                layout: &layout,
                 strict_stage: true,
                 overlays: &overlays,
             })?;
             let resolved_max_concurrency = resolve_explicit_or_auto_concurrency(max_concurrency)?;
             let defaults = EngineConfig::default();
-            if pre.existing_pack_dir.as_os_str().is_empty() && (pp <= 1 || pp_stage == 0) {
+            if pre.existing_pack_dir.as_os_str().is_empty() && layout.own_stage() == 0 {
                 let pre_cfg = EngineConfig {
-                    tp_size: resolved_tp,
-                    pp_size: pp,
-                    pp_stage,
+                    stage_layout: layout.clone(),
                     devices: devices.clone(),
                     max_context: max_context.unwrap_or(0),
                     max_concurrency: resolved_max_concurrency,
@@ -530,9 +516,7 @@ async fn main() -> Result<()> {
                     pack_dir.as_deref(),
                     cache_dir.as_deref(),
                     served_name,
-                    resolved_tp,
-                    pp,
-                    pp_stage,
+                    &layout,
                     overlays,
                 )?;
             let cfg = EngineConfig {
@@ -540,9 +524,7 @@ async fn main() -> Result<()> {
                 model_path: effective_model_dir,
                 pack_dir: resolved_pack,
                 served_name: effective_served_name,
-                tp_size: resolved_tp,
-                pp_size: pp,
-                pp_stage,
+                stage_layout: layout,
                 pp_master,
                 devices,
                 max_context: max_context.unwrap_or(0),
@@ -565,7 +547,7 @@ async fn main() -> Result<()> {
                 enable_prefix_cache: !no_prefix_cache,
                 ..defaults
             };
-            if cfg.pp_size > 1 && cfg.pp_stage > 0 {
+            if cfg.pp_stage() > 0 {
                 return onecat_engine::pp_worker::run_pp_worker_with_scheduler_config(
                     cfg,
                     sched_policy,
