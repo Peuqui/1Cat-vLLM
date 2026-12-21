@@ -171,7 +171,14 @@ bool check_sdpa_case(OnecatSession session, OnecatStream stream, int batch,
                cudaMemcpyHostToDevice);
   }
   half* d_scores = nullptr;
-  if (!null_scores) {
+#if defined(ONECAT_TARGET_SM75)
+  // The D = 128 flash tile does not fit Turing shared memory, so the op takes
+  // the cuBLAS path there and needs the scores buffer.
+  const bool need_scores = !null_scores || dim == 128;
+#else
+  const bool need_scores = !null_scores;
+#endif
+  if (need_scores) {
     cudaMalloc(&d_scores,
                size_t(batch) * heads * seq * ((seq + 7) & ~7) * sizeof(half));
   }

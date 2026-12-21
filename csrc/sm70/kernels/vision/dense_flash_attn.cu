@@ -6,6 +6,7 @@
 // (lmem == 0B), regs <= 128, FP32 QK/PV accumulation & FP32 online softmax.
 
 #include "../common/sm70_common.cuh"
+#include "../common/target_arch.hpp"
 
 #include <atomic>
 #include <cfloat>
@@ -600,6 +601,16 @@ OnecatStatus launch_impl(const __half* q, const __half* k, const __half* v,
 }
 
 }  // namespace
+
+// The D = 128 tile needs 83,968 B: it fits Volta (96 KiB) but not Turing
+// (64 KiB), where the caller takes the cuBLAS path instead.
+bool dense_flash_fits_target(int32_t dim) {
+  if (dim == 128)
+    return sizeof(FlashSmem<128>) <= onecat::sm70::kMaxSmemPerBlockBytes;
+  if (dim == 64)
+    return sizeof(FlashSmem<64>) <= onecat::sm70::kMaxSmemPerBlockBytes;
+  return false;
+}
 
 OnecatStatus launch_dense_flash_sdpa(const __half* q, const __half* k,
                                      const __half* v, __half* out,
