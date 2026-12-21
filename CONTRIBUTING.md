@@ -58,7 +58,7 @@ bash tools/v2/check_v2_hygiene.sh --all --strict-fmt . build/sm75
 ONECAT_SM75_LIB_DIR="$PWD/build/sm75" cargo test --manifest-path crates/Cargo.toml --workspace --locked
 ```
 
-The loader picks the library by the compute capability of the first visible GPU (`CUDA_VISIBLE_DEVICES` applies) and the planner checks every GPU against it: a Turing card needs `lib1cat_sm75.so`, a V100 needs `lib1cat_sm70.so`. The planner tests name their backend, so `cargo test --workspace` passes against either library.
+The loader picks the library by the compute capability of the first visible GPU (`CUDA_VISIBLE_DEVICES` applies); `onecat serve`, `bench` and `plan` with `--devices` name the first card of the process's own pipeline stage instead, so every stage of a run on V100 and Turing cards loads its own library. The planner checks the cards of that stage against it: a Turing card needs `lib1cat_sm75.so`, a V100 needs `lib1cat_sm70.so`. The planner tests name their backend, so `cargo test --workspace` passes against either library.
 
 ## Non-Negotiable CI Gates
 

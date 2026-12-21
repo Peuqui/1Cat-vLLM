@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use onecat_ops::{BackendInfo, DeviceInfo, OnecatBackendCaps};
 use serde::{Deserialize, Serialize};
 
+use crate::config::EngineConfig;
+
 /// Supported NVIDIA GPU architecture backend plugins.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ArchBackend {
@@ -289,7 +291,7 @@ pub fn backend_mismatch(backend: &BackendInfo, card: &DeviceInfo) -> Option<Stri
     }
     let needed = match ArchBackend::from_compute_capability(card.sm_major, card.sm_minor) {
         Some(arch) => format!(
-            "it needs {}; the loader takes the library of the first visible card, so start the process with CUDA_VISIBLE_DEVICES naming only cards of one architecture",
+            "it needs {}; the loader takes the library of the first card of the process's own stage (without --devices: of the first visible card), so the cards of one stage must be of one architecture",
             arch.backend_lib_name()
         ),
         None => "no backend library exists for this architecture".to_string(),
@@ -305,6 +307,24 @@ pub fn backend_mismatch(backend: &BackendInfo, card: &DeviceInfo) -> Option<Stri
         backend.max_sm,
         needed
     ))
+}
+
+/// Fails when the loaded library does not serve a card of the process's own pipeline stage
+/// (`EngineConfig::stage_devices`). The cards of the other stages belong to other processes, each
+/// with the library of its own cards, so they are not held against this one.
+pub fn ensure_backend_serves_stage(
+    backend: &BackendInfo,
+    config: &EngineConfig,
+    hw_infos: &[DeviceInfo],
+) -> anyhow::Result<()> {
+    for card in config.stage_devices()? {
+        if let Some(info) = hw_infos.iter().find(|info| info.device_id == card)
+            && let Some(reason) = backend_mismatch(backend, info)
+        {
+            anyhow::bail!("{reason}");
+        }
+    }
+    Ok(())
 }
 
 /// Resolve the on-disk shared library path for `arch` using deterministic search priority:

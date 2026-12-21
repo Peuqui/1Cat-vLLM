@@ -499,3 +499,45 @@ fn embed_on_host_is_off_by_default_and_set_by_the_flag() {
     assert!(!parse(&[]));
     assert!(parse(&["--embed-on-host"]));
 }
+
+/// The card that selects the backend library is the first card of the process's own pipeline
+/// stage. In `--devices 1,3,4,0,2` with cards 0 and 2 Turing and the others V100, stages 0 to 2
+/// run on V100, 3 and 4 on Turing.
+#[test]
+fn the_backend_card_is_the_first_card_of_the_own_stage() {
+    let card = |args: &[&str]| {
+        Cli::try_parse_from(["onecat"].into_iter().chain(args.iter().copied()))
+            .unwrap()
+            .command
+            .backend_card()
+    };
+    let pipeline = ["--model", "/m", "--tp", "1", "--pp", "5", "--devices"];
+    for command in ["serve", "bench"] {
+        for (pp_stage, expected) in [("0", 1), ("1", 3), ("2", 4), ("3", 0), ("4", 2)] {
+            let mut args = vec![command];
+            args.extend(pipeline);
+            args.extend(["1,3,4,0,2", "--pp-stage", pp_stage]);
+            assert_eq!(card(&args).unwrap(), Some(expected), "{command} {pp_stage}");
+        }
+        // Two cards per stage: the stage's first one.
+        let tp2 = [command, "--model", "/m", "--tp", "2", "--pp", "2"];
+        let mut args = tp2.to_vec();
+        args.extend(["--devices", "4,5,0,1", "--pp-stage", "1"]);
+        assert_eq!(card(&args).unwrap(), Some(0));
+        // A process that lists only its own stage's cards, and one without pipeline stages.
+        let mut args = vec![command];
+        args.extend(pipeline);
+        args.extend(["2", "--pp-stage", "4"]);
+        assert_eq!(card(&args).unwrap(), Some(2));
+        let single = [command, "--model", "/m", "--devices", "3,4"];
+        assert_eq!(card(&single).unwrap(), Some(3));
+        // Without a card list the loader keeps its default, the first visible card.
+        assert_eq!(card(&[command, "--model", "/m"]).unwrap(), None);
+    }
+    // `plan` plans as stage 0; the commands without a card list name no card.
+    let mut args = vec!["plan"];
+    args.extend(pipeline);
+    args.push("1,3,4,0,2");
+    assert_eq!(card(&args).unwrap(), Some(1));
+    assert_eq!(card(&["doctor"]).unwrap(), None);
+}

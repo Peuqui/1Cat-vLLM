@@ -31,7 +31,7 @@ use onecat_models::PoolingStrategy;
 use onecat_ops::{Comm, Session, SmPartition, query_backend_info, verify_abi_version};
 use onecat_plan::{
     EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan, SchedulerPolicyConfig, SpecAccelPolicy,
-    backend_mismatch,
+    ensure_backend_serves_stage,
 };
 use onecat_weights::SharedHostTensors;
 use tokio::sync::mpsc as tokio_mpsc;
@@ -105,6 +105,10 @@ pub struct OnecatEngine {
 
 impl OnecatEngine {
     /// Boots the single-process multi-thread TP1/TP2/TP4 engine with default scheduler policies.
+    ///
+    /// On a host with cards of several architectures, call `onecat_ops::select_backend_card`
+    /// with the first card of this process's stage before the first backend call, as `onecat`
+    /// does; otherwise the first visible card chooses the backend library.
     pub fn start(config: EngineConfig) -> Result<Self> {
         Self::start_with_scheduler_config(config, SchedulerPolicyConfig::default())
     }
@@ -153,13 +157,7 @@ impl OnecatEngine {
         }
         plan.print_manifest();
         let backend_info = query_backend_info()?;
-        for &dev in &plan.devices {
-            if let Some(hw) = hw_infos.iter().find(|h| h.device_id == dev)
-                && let Some(reason) = backend_mismatch(&backend_info, hw)
-            {
-                bail!("{reason}");
-            }
-        }
+        ensure_backend_serves_stage(&backend_info, &config, &hw_infos)?;
         info!(
             abi_version = abi,
             backend = %backend_info.backend_lib,

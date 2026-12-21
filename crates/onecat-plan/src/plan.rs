@@ -177,14 +177,21 @@ impl SM70ExecutionPlan {
         let mut min_clock = i32::MAX;
         let mut min_total_vram = u64::MAX;
         let mut min_free_vram = u64::MAX;
+        let own_cards = config.stage_devices()?;
+        // The manifest describes the process's own stage: its first card gives the kernel names
+        // and the card name, which differ between the stages of a mixed pipeline.
+        let own_first = selected_hw
+            .iter()
+            .find(|info| own_cards.first() == Some(&info.device_id))
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("no card is selected for this pipeline stage"))?;
         let target_arch = crate::backend::ArchBackend::from_compute_capability(
-            selected_hw[0].sm_major,
-            selected_hw[0].sm_minor,
+            own_first.sm_major,
+            own_first.sm_minor,
         );
         // Every pipeline stage is its own process with its own backend library, so a stage is only
         // asked to serve its own cards; clocks, ECC and memory below still look at all of them,
         // because every stage plans the whole pipeline.
-        let own_cards = config.stage_devices()?;
         for info in &selected_hw {
             if own_cards.contains(&info.device_id)
                 && let Some(reason) = backend_mismatch(backend, info)
@@ -659,8 +666,8 @@ impl SM70ExecutionPlan {
             pp_size: config.pp_size,
             dcp_size,
             devices: selected_ids,
-            gpu_name: first.name.clone(),
-            sm_version: format!("SM{}{}", first.sm_major, first.sm_minor),
+            gpu_name: own_first.name.clone(),
+            sm_version: format!("SM{}{}", own_first.sm_major, own_first.sm_minor),
             min_observed_sm_clock_mhz: min_clock,
             nvlink_full_mesh,
             kv_codec,

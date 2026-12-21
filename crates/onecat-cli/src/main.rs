@@ -44,6 +44,12 @@ use crate::verify_ci::{VerifyArgs, run_verify};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // The command line comes first: it names the cards of this process's pipeline stage, and the
+    // first of them selects the backend library the ABI check then loads.
+    let cli = Cli::parse();
+    if let Some(card) = cli.command.backend_card()? {
+        onecat_ops::select_backend_card(card)?;
+    }
     onecat_ops::verify_abi_version()?;
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -52,7 +58,6 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let cli = Cli::parse();
     if matches!(
         &cli.command,
         Commands::Serve { pp: 1, .. } | Commands::Bench { pp: 1, .. }

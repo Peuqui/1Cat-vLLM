@@ -42,8 +42,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use onecat_ops::host::{CpuDmaLatencyGuard, set_tcp_busy_poll};
-use onecat_ops::{ONECAT_NCCL_ID_BYTES, verify_abi_version};
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
+use onecat_ops::{ONECAT_NCCL_ID_BYTES, query_backend_info, verify_abi_version};
+use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, ensure_backend_serves_stage};
 use tracing::{error, info, warn};
 
 pub(crate) use self::coordinator::{PpClusterGeometry, PpCoordinator};
@@ -63,6 +63,10 @@ use self::wire::{
 // ============================================================================
 
 /// Entrypoint for non-zero PP stage worker nodes (`--pp > 1 --pp-stage <1..PP-1> --pp-master <ip:port>`).
+///
+/// On a host with cards of several architectures, call `onecat_ops::select_backend_card` with
+/// the first card of this stage before the first backend call, as `onecat` does; otherwise the
+/// first visible card chooses the backend library.
 pub fn run_pp_worker(config: EngineConfig) -> Result<()> {
     run_pp_worker_with_scheduler_config(config, onecat_plan::SchedulerPolicyConfig::default())
 }
@@ -98,6 +102,8 @@ pub fn run_pp_worker_with_scheduler_config(
         scheduler_policy,
     )?;
     plan.print_manifest();
+    // The same check as stage 0 (`OnecatEngine::start`): this stage's cards need this library.
+    ensure_backend_serves_stage(&query_backend_info()?, &config, &hw_infos)?;
     let _dma_latency_guard = CpuDmaLatencyGuard::acquire_zero_latency();
     info!(
         abi_version = abi,

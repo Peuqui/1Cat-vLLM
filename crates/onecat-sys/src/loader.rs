@@ -3,9 +3,11 @@
 // 1CatRT V2 — Runtime dlopen Backend Plugin Loader (`lib1cat_<arch>.so`).
 //
 // Single-source FFI plugin loader confined strictly to `onecat-sys`:
-//   - Auto-detects the host GPU compute capability via `libcuda.so.1`
-//     (respecting `CUDA_VISIBLE_DEVICES`), or honors `ONECAT_BACKEND_LIB` /
-//     `ONECAT_BACKEND_LIB_DIR` / `ONECAT_SM{70,75,86}_LIB_DIR`.
+//   - Auto-detects the compute capability of one card via `libcuda.so.1`
+//     (respecting `CUDA_VISIBLE_DEVICES`): the card named by
+//     `select_backend_card`, else the first visible one. Honors
+//     `ONECAT_BACKEND_LIB` / `ONECAT_BACKEND_LIB_DIR` /
+//     `ONECAT_SM{70,75,86}_LIB_DIR`.
 //   - Resolves each C ABI symbol once into a per-symbol `OnceLock`.
 //   - Any optional Tier-2 symbol absent from the loaded backend library
 //     records a clear thread-local error and returns `ONECAT_ERR_UNSUPPORTED`
@@ -33,6 +35,31 @@ unsafe impl Sync for BackendHandle {}
 
 static BACKEND: OnceLock<std::result::Result<BackendHandle, String>> = OnceLock::new();
 
+/// CUDA ordinal of the card whose compute capability selects the backend library. Fixed by the
+/// first of `select_backend_card` and the load itself (which takes the first visible card).
+static BACKEND_CARD: OnceLock<c_int> = OnceLock::new();
+
+/// Fixes `slot` to `ordinal`. A slot that already holds another card is an error: the library
+/// is chosen once per process.
+fn fix_backend_card(slot: &OnceLock<c_int>, ordinal: c_int) -> crate::Result<()> {
+    let fixed = *slot.get_or_init(|| ordinal);
+    if fixed == ordinal {
+        Ok(())
+    } else {
+        Err(crate::OnecatError::InvalidArg(format!(
+            "the backend library of this process is chosen by card {fixed} (named earlier, or the first visible card of a library already loaded); card {ordinal} cannot choose it any more"
+        )))
+    }
+}
+
+/// Names the card whose compute capability selects the backend library: the first card of the
+/// process's own pipeline stage. A host with cards of several architectures runs every stage as
+/// its own process, each with the library of its own cards. Call it before the first backend
+/// call; without it the first visible card selects the library.
+pub fn select_backend_card(ordinal: i32) -> crate::Result<()> {
+    fix_backend_card(&BACKEND_CARD, ordinal)
+}
+
 /// The backend library that serves a card of compute capability `major.minor`, or `None` when no
 /// library exists for it. The single table of the loader.
 pub fn library_for_capability(major: c_int, minor: c_int) -> Option<&'static str> {
@@ -47,16 +74,19 @@ pub fn library_for_capability(major: c_int, minor: c_int) -> Option<&'static str
     }
 }
 
-fn detect_cuda_sm_lib() -> Option<&'static str> {
+/// The library of card `ordinal`, `None` when no card can be asked (no driver, no card, or an
+/// architecture without a library). `Err` when the driver has cards but not this one.
+fn detect_cuda_sm_lib(ordinal: c_int) -> Result<Option<&'static str>, String> {
     #[cfg(target_os = "linux")]
     unsafe {
         type CuInitFn = unsafe extern "C" fn(u32) -> c_int;
+        type CuDeviceGetCountFn = unsafe extern "C" fn(*mut c_int) -> c_int;
         type CuDeviceGetFn = unsafe extern "C" fn(*mut c_int, c_int) -> c_int;
         type CuDeviceGetAttrFn = unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int;
 
         let h = libc::dlopen(c"libcuda.so.1".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
         if h.is_null() {
-            return None;
+            return Ok(None);
         }
         let cu_init: Option<CuInitFn> = {
             let p = libc::dlsym(h, c"cuInit".as_ptr());
@@ -64,6 +94,14 @@ fn detect_cuda_sm_lib() -> Option<&'static str> {
                 None
             } else {
                 Some(std::mem::transmute::<*mut c_void, CuInitFn>(p))
+            }
+        };
+        let cu_dev_count: Option<CuDeviceGetCountFn> = {
+            let p = libc::dlsym(h, c"cuDeviceGetCount".as_ptr());
+            if p.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*mut c_void, CuDeviceGetCountFn>(p))
             }
         };
         let cu_dev_get: Option<CuDeviceGetFn> = {
@@ -83,30 +121,38 @@ fn detect_cuda_sm_lib() -> Option<&'static str> {
             }
         };
 
-        let result =
-            if let (Some(init), Some(dev_get), Some(get_attr)) = (cu_init, cu_dev_get, cu_attr) {
-                let mut dev: c_int = 0;
-                let mut major: c_int = 0;
-                let mut minor: c_int = 0;
-                // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75, MINOR = 76
-                if init(0) == 0
-                    && dev_get(&mut dev, 0) == 0
-                    && get_attr(&mut major, 75, dev) == 0
-                    && get_attr(&mut minor, 76, dev) == 0
-                {
-                    library_for_capability(major, minor)
-                } else {
-                    None
-                }
+        let result = if let (Some(init), Some(dev_count), Some(dev_get), Some(get_attr)) =
+            (cu_init, cu_dev_count, cu_dev_get, cu_attr)
+        {
+            let mut count: c_int = 0;
+            let mut dev: c_int = 0;
+            let mut major: c_int = 0;
+            let mut minor: c_int = 0;
+            if init(0) != 0 || dev_count(&mut count) != 0 || count == 0 {
+                Ok(None)
+            } else if ordinal < 0 || ordinal >= count {
+                Err(format!(
+                    "card {ordinal} was named to choose the backend library, but the driver shows {count} cards"
+                ))
+            // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75, MINOR = 76
+            } else if dev_get(&mut dev, ordinal) == 0
+                && get_attr(&mut major, 75, dev) == 0
+                && get_attr(&mut minor, 76, dev) == 0
+            {
+                Ok(library_for_capability(major, minor))
             } else {
-                None
-            };
+                Ok(None)
+            }
+        } else {
+            Ok(None)
+        };
         let _ = libc::dlclose(h);
         result
     }
     #[cfg(not(target_os = "linux"))]
     {
-        None
+        let _ = ordinal;
+        Ok(None)
     }
 }
 
@@ -134,14 +180,14 @@ fn library_names(
     }
 }
 
-fn candidate_library_paths() -> Vec<PathBuf> {
+fn candidate_library_paths() -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
 
     if let Some(explicit) = std::env::var_os("ONECAT_BACKEND_LIB").filter(|v| !v.is_empty()) {
         push_unique(&mut out, PathBuf::from(explicit));
     }
 
-    let detected = detect_cuda_sm_lib();
+    let detected = detect_cuda_sm_lib(*BACKEND_CARD.get_or_init(|| 0))?;
     let lib_names = library_names(
         detected,
         std::env::var_os("ONECAT_SM75_LIB_DIR").is_some(),
@@ -200,11 +246,11 @@ fn candidate_library_paths() -> Vec<PathBuf> {
     for lib in &lib_names {
         push_unique(&mut out, PathBuf::from(lib));
     }
-    out
+    Ok(out)
 }
 
 fn load_backend() -> std::result::Result<BackendHandle, String> {
-    let candidates = candidate_library_paths();
+    let candidates = candidate_library_paths()?;
     let mut errors = Vec::new();
 
     for cand in candidates {
@@ -412,7 +458,7 @@ macro_rules! onecat_ffi_dispatch_item {
 
 #[cfg(test)]
 mod tests {
-    use super::library_names;
+    use super::*;
 
     #[test]
     fn without_a_card_the_named_directory_chooses_the_library() {
@@ -431,5 +477,27 @@ mod tests {
             library_names(Some("lib1cat_sm70.so"), true, true),
             ["lib1cat_sm70.so"]
         );
+    }
+
+    /// A stage process names its own first card before the library is loaded; naming the same
+    /// card again is fine, another card is refused.
+    #[test]
+    fn the_card_that_selects_the_library_is_fixed_once() {
+        let slot = OnceLock::new();
+        assert!(fix_backend_card(&slot, 3).is_ok());
+        assert!(fix_backend_card(&slot, 3).is_ok());
+        let err = fix_backend_card(&slot, 0).unwrap_err().to_string();
+        assert!(err.contains("card 3") && err.contains("card 0"), "{err}");
+        assert_eq!(slot.get(), Some(&3));
+    }
+
+    /// A library loaded before any card was named took the first visible card; a later request
+    /// for another card must not pass silently with the wrong library.
+    #[test]
+    fn a_load_without_a_named_card_fixes_the_first_visible_card() {
+        let slot = OnceLock::new();
+        assert_eq!(*slot.get_or_init(|| 0), 0);
+        assert!(fix_backend_card(&slot, 0).is_ok());
+        assert!(fix_backend_card(&slot, 2).is_err());
     }
 }

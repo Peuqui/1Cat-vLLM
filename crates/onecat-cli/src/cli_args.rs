@@ -6,9 +6,12 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use onecat_plan::{
-    DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind,
-    PdRole, RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
+    DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, EngineConfig,
+    HybridCheckpointLevelKind, PdRole, RadixEvictionPolicyKind, SchedulePolicyKind,
+    SchedulerPolicyConfig,
 };
+
+use crate::cache_cmd::resolve_auto_tp;
 
 /// SGLang-aligned scheduler & unified prefix-cache CLI knobs shared across `plan`, `bench`, and `serve`.
 #[derive(Args, Debug, Clone)]
@@ -540,6 +543,55 @@ pub(crate) enum Commands {
         #[arg(long, default_value_t = 3000)]
         request_timeout_s: u64,
     },
+}
+
+impl Commands {
+    /// The card whose architecture selects the backend library of this process: the first card
+    /// of its own pipeline stage (`plan` plans as stage 0). `None` without `--devices` and for
+    /// the commands that take no card list; the loader then takes the first visible card.
+    pub(crate) fn backend_card(&self) -> anyhow::Result<Option<i32>> {
+        let (tp, pp, pp_stage, devices, model, pack_dir) = match self {
+            Self::Serve {
+                tp,
+                pp,
+                pp_stage,
+                devices,
+                model,
+                pack_dir,
+                ..
+            }
+            | Self::Bench {
+                tp,
+                pp,
+                pp_stage,
+                devices,
+                model,
+                pack_dir,
+                ..
+            } => (*tp, *pp, *pp_stage, devices, model, pack_dir),
+            Self::Plan {
+                tp,
+                pp,
+                devices,
+                model,
+                pack_dir,
+                ..
+            } => (*tp, *pp, 0, devices, model, pack_dir),
+            _ => return Ok(None),
+        };
+        if devices.is_empty() {
+            return Ok(None);
+        }
+        let stage = EngineConfig {
+            // With a card list the TP size never comes from the loaded library.
+            tp_size: resolve_auto_tp(tp, devices, model, pack_dir.as_deref()),
+            pp_size: pp,
+            pp_stage,
+            devices: devices.clone(),
+            ..EngineConfig::default()
+        };
+        Ok(stage.stage_devices()?.first().copied())
+    }
 }
 
 /// Parse a `--default-chat-template-kwargs <JSON>` CLI flag into a JSON object map.

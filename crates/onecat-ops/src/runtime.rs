@@ -11,7 +11,7 @@ pub use onecat_sys::{
     OnecatBackendCaps, OnecatBackendInfo, OnecatError, OnecatSmPartitionInfo, OnecatVramPoolStats,
     PinnedRing, Session, SmPartition, SmPartitionSupport, Stream, Tracer, VramPool, abi_version,
     device_count, device_free_vram, device_query, last_error_message, library_for_capability,
-    probe_all_devices, stream_sync, stream_wait_event, verify_abi_version,
+    probe_all_devices, select_backend_card, stream_sync, stream_wait_event, verify_abi_version,
 };
 
 /// Query the loaded native backend library's architecture range and capability bitmask.

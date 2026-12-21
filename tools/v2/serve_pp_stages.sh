@@ -34,8 +34,13 @@
 # Flags after "--" go to every stage, so all stages plan with the same flags (--max-context,
 # --max-concurrency, --prefill-chunk, --kv-codec, --gpu-memory-util, --mtp-steps, ...). The
 # environment is inherited by every stage: NCCL_* variables, CUDA_DEVICE_ORDER, LD_LIBRARY_PATH
-# and ONECAT_SM70_LIB_DIR apply to all of them. Leave CUDA_VISIBLE_DEVICES unset: the card
-# numbers are those of the CUDA runtime, and one process must see the cards of its own stage.
+# and the library directories (ONECAT_BACKEND_LIB_DIR, ONECAT_SM70_LIB_DIR, ONECAT_SM75_LIB_DIR)
+# apply to all of them. Leave CUDA_VISIBLE_DEVICES unset: the card numbers are those of the CUDA
+# runtime, and one process must see the cards of its own stage.
+#
+# Every stage loads the backend library of its own cards, so the stages of one run may sit on
+# cards of different architectures (three V100 stages and two Turing stages, say). Leave
+# ONECAT_BACKEND_LIB unset on such a host: it names one library for every stage.
 set -euo pipefail
 
 (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )) ||

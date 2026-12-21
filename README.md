@@ -149,7 +149,7 @@ export PATH="$PWD/crates/target/release:$PATH"
 onecat doctor
 ```
 
-Turing (sm_75, e.g. Quadro RTX 8000): build `lib1cat_sm75.so` with `cmake -S csrc/sm70 -B build/sm75 -G Ninja -DCMAKE_BUILD_TYPE=Release -DONECAT_SM_ARCH=75`, then point the loader at it with `ONECAT_SM75_LIB_DIR="$PWD/build/sm75"` (one `onecat` binary serves both architectures; the library is chosen by the first visible GPU).
+Turing (sm_75, e.g. Quadro RTX 8000): build `lib1cat_sm75.so` with `cmake -S csrc/sm70 -B build/sm75 -G Ninja -DCMAKE_BUILD_TYPE=Release -DONECAT_SM_ARCH=75`, then point the loader at it with `ONECAT_SM75_LIB_DIR="$PWD/build/sm75"` (one `onecat` binary serves both architectures; the library is chosen by the first visible GPU, with `--devices` by the first card of the process's own pipeline stage).
 
 </details>
 

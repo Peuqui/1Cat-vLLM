@@ -46,7 +46,7 @@ fn strict_plan_requires_the_gpus_to_match_the_linked_backend_library() {
         err.contains("SM75") && err.contains("lib1cat_sm75.so"),
         "{err}"
     );
-    assert!(err.contains("CUDA_VISIBLE_DEVICES"), "{err}");
+    assert!(err.contains("process's own stage"), "{err}");
     let err = resolve_on(&cfg, &v100s, &model, ArchBackend::Sm75)
         .unwrap_err()
         .to_string();
@@ -123,4 +123,85 @@ fn a_pipeline_stage_is_checked_against_the_cards_of_its_own_stage() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("lib1cat_sm75.so"), "{err}");
+}
+
+/// A mixed pipeline has one manifest per stage, and each names the card of its own stage.
+#[test]
+fn the_manifest_of_a_stage_names_its_own_card() {
+    let model = crate::fixtures::deepseek_config().unwrap();
+    let mut cards = full_mesh_v100s(8);
+    for card in &mut cards[4..] {
+        card.sm_minor = 5;
+        card.name = "Quadro RTX 8000".to_string();
+    }
+    for (pp_stage, arch, name, sm) in [
+        (0, ArchBackend::Sm70, "Tesla V100", "SM70"),
+        (1, ArchBackend::Sm75, "Quadro RTX 8000", "SM75"),
+    ] {
+        let cfg = EngineConfig {
+            tp_size: 4,
+            pp_size: 2,
+            pp_stage,
+            mtp_steps: 0,
+            strict_plan: true,
+            min_sm_clock_mhz: 1400,
+            devices: (0..8).collect(),
+            ..EngineConfig::default()
+        };
+        let plan = resolve_on(&cfg, &cards, &model, arch).unwrap();
+        assert!(plan.gpu_name.contains(name), "{}", plan.gpu_name);
+        assert_eq!(plan.sm_version, sm);
+    }
+}
+
+/// The check of the engine and the stage worker after planning (it does not depend on
+/// `strict_plan`): three V100 stages and two Turing stages in one `--devices` list. Each stage
+/// passes with the library of its own card and is refused with the other one.
+#[test]
+fn the_engine_check_holds_a_stage_to_its_own_cards_only() {
+    use crate::backend::ensure_backend_serves_stage;
+
+    let mut cards = full_mesh_v100s(5);
+    for card in &mut cards[3..] {
+        card.sm_minor = 5;
+        card.name = "Quadro RTX 8000".to_string();
+    }
+    let stage = |pp_stage: usize| EngineConfig {
+        tp_size: 1,
+        pp_size: 5,
+        pp_stage,
+        devices: (0..5).collect(),
+        ..EngineConfig::default()
+    };
+    let volta = ArchBackend::Sm70.backend_info();
+    let turing = ArchBackend::Sm75.backend_info();
+
+    for pp_stage in 0..3 {
+        assert!(ensure_backend_serves_stage(&volta, &stage(pp_stage), &cards).is_ok());
+        let err = ensure_backend_serves_stage(&turing, &stage(pp_stage), &cards)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("lib1cat_sm70.so"), "{err}");
+    }
+    for pp_stage in 3..5 {
+        assert!(ensure_backend_serves_stage(&turing, &stage(pp_stage), &cards).is_ok());
+        let err = ensure_backend_serves_stage(&volta, &stage(pp_stage), &cards)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("GPU {pp_stage} ")) && err.contains("lib1cat_sm75.so"),
+            "{err}"
+        );
+    }
+
+    // Without pipeline stages every listed card belongs to the process.
+    let all_in_one = EngineConfig {
+        tp_size: 4,
+        devices: (0..4).collect(),
+        ..EngineConfig::default()
+    };
+    let err = ensure_backend_serves_stage(&volta, &all_in_one, &cards)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("GPU 3 "), "{err}");
 }
