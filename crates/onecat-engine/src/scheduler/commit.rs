@@ -343,56 +343,61 @@ impl ContinuousScheduler {
         let mut has_adopter = false;
         let mut has_unrelated = false;
 
-        let check_candidate =
-            |cand: &GenerateRequest, has_adopter: &mut bool, has_unrelated: &mut bool| {
-                if cand.cancel.is_cancelled() || cand.tx.is_closed() {
-                    return;
-                }
-                let cand_len = cand.prompt_tokens.len();
-                let max_cand_reuse = if bs > 0 && cand_len > bs {
-                    ((cand_len - 1) / bs) * bs
-                } else {
-                    0
-                };
-                let matched = targets
-                    .iter()
-                    .any(|&(idx, start, committed_end, planned_cp)| {
-                        let active = &self.running[idx];
-                        if cand.lora_hash() != active.req.lora_hash() {
-                            return false;
-                        }
-                        let target_end = planned_cp.unwrap_or(committed_end);
-                        let new_committed = target_end.saturating_sub(start);
-                        let min_gain = (new_committed / 2)
-                            .max(min_adopt_tokens)
-                            .min(new_committed.saturating_sub(bs).max(bs));
-                        if max_cand_reuse < start.saturating_add(min_gain) {
-                            return false;
-                        }
-                        let active_end = target_end.min(active.req.prompt_tokens.len());
-                        let common = super::vision_prefix::common_multimodal_prefix_len(
-                            &active.req.prompt_tokens[..active_end],
-                            &active.req.vision_images,
-                            &cand.prompt_tokens,
-                            &cand.vision_images,
-                        );
-                        let gained_end = if let Some(cp) = planned_cp {
-                            if common >= cp && max_cand_reuse >= cp {
-                                cp
-                            } else {
-                                0
-                            }
-                        } else {
-                            (common.min(committed_end).min(max_cand_reuse) / bs) * bs
-                        };
-                        gained_end.saturating_sub(start) >= min_gain
-                    });
-                if matched {
-                    *has_adopter = true;
-                } else {
-                    *has_unrelated = true;
-                }
+        let check_candidate = |cand: &GenerateRequest,
+                               has_adopter: &mut bool,
+                               has_unrelated: &mut bool| {
+            if cand.cancel.is_cancelled() || cand.tx.is_closed() {
+                return;
+            }
+            let cand_len = cand.prompt_tokens.len();
+            let max_cand_reuse = if bs > 0 && cand_len > bs {
+                ((cand_len - 1) / bs) * bs
+            } else {
+                0
             };
+            let matched = targets
+                .iter()
+                .any(|&(idx, start, committed_end, planned_cp)| {
+                    let active = &self.running[idx];
+                    if cand.lora_hash() != active.req.lora_hash() {
+                        return false;
+                    }
+                    let target_end = planned_cp.unwrap_or(committed_end);
+                    let new_committed = target_end.saturating_sub(start);
+                    let min_gain = (new_committed / 2)
+                        .max(min_adopt_tokens)
+                        .min(new_committed.saturating_sub(bs).max(bs));
+                    if max_cand_reuse < start.saturating_add(min_gain) {
+                        return false;
+                    }
+                    let active_end = target_end.min(active.req.prompt_tokens.len());
+                    let common = super::vision_prefix::common_multimodal_prefix_len(
+                        &active.req.prompt_tokens[..active_end],
+                        &active.req.vision_images,
+                        &cand.prompt_tokens,
+                        &cand.vision_images,
+                    );
+                    let gained_end = if let Some(cp) = planned_cp {
+                        if common >= cp
+                            && max_cand_reuse >= cp
+                            && (!self.mtp_prefix_next
+                                || active.req.prompt_tokens.get(cp) == cand.prompt_tokens.get(cp))
+                        {
+                            cp
+                        } else {
+                            0
+                        }
+                    } else {
+                        (common.min(committed_end).min(max_cand_reuse) / bs) * bs
+                    };
+                    gained_end.saturating_sub(start) >= min_gain
+                });
+            if matched {
+                *has_adopter = true;
+            } else {
+                *has_unrelated = true;
+            }
+        };
 
         for w in &self.waiting {
             check_candidate(&w.req, &mut has_adopter, &mut has_unrelated);
@@ -557,6 +562,7 @@ impl ContinuousScheduler {
                     hybrid_active,
                     seq,
                     &scheduled.pending_gdn_saves,
+                    self.mtp_prefix_next,
                 );
                 if seq.req.cancel.is_cancelled() || seq.req.tx.is_closed() {
                     self.detok_states.remove(&seq.req.id);
@@ -658,13 +664,16 @@ impl ContinuousScheduler {
     }
 
     /// Commits synchronized multi-token speculative outputs (e.g. PP4 DSpark5 returning 1..=6
-    /// accepted tokens per sequence in one batched round).
+    /// accepted tokens per sequence in one batched round). `verify_len_per_seq` holds the
+    /// positions each sequence's verify round checked (draft tokens plus the current one, `0` or
+    /// missing for a sequence that decoded without a round): the PP scheduler is built without
+    /// draft slots (`mtp_steps == 0`), so the draft counters come from the rounds the stages ran.
     pub fn commit_pp_spec_step<T: TokenizerDecode + ?Sized>(
         &mut self,
         scheduled: &ScheduledStep,
         accepted_per_seq: &[Vec<i32>],
         logprobs: Option<&[Option<TokenLogprobInfo>]>,
-        is_dspark_round: bool,
+        verify_len_per_seq: &[usize],
         tokenizer: &T,
     ) -> StepCommitStats {
         let mut stats = StepCommitStats::default();
@@ -691,7 +700,9 @@ impl ContinuousScheduler {
             }
             self.running[idx].last_token_at = Some(now);
 
-            let k_pp = self.mtp_steps;
+            let verify_len = verify_len_per_seq.get(i).copied().unwrap_or(0);
+            let is_dspark_round = verify_len > 0;
+            let k_pp = verify_len.saturating_sub(1);
             let j_pp = toks.len().saturating_sub(1).min(k_pp);
             if is_dspark_round {
                 stats.mtp_rounds += 1;
