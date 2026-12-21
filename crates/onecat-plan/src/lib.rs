@@ -28,6 +28,8 @@ mod qwen4_rope;
 pub mod recipe;
 pub mod scheduler_config;
 mod short_prompt_chunking;
+mod stage_checks;
+pub mod stage_layout;
 pub mod state_pool_budget;
 pub mod topology;
 pub mod vision_switch;
@@ -69,6 +71,7 @@ pub use scheduler_config::{
     PdRole, RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
 };
 pub use short_prompt_chunking::ShortPromptChunking;
+pub use stage_layout::{DEFAULT_TP_WIDTH, StageLayout, VALID_TP_WIDTHS};
 pub use state_pool_budget::{
     MAX_L1_LARGE_STATE_SLOTS, MAX_L1_SMALL_STATE_SLOTS, MAX_L2_HOST_STATE_SLOTS, PrefixStateBudget,
     PrefixStateKind, SWA_HOST_META_HEADER_BYTES, compute_safe_host_ram_bytes,

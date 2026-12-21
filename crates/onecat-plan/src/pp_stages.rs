@@ -76,19 +76,17 @@ pub(crate) struct StageCard {
     pub total_vram_bytes: u64,
 }
 
-/// The card of each pipeline stage, in stage order: stage `s` runs on devices `s * tp ..
-/// (s + 1) * tp` of the selected list and is limited by the smallest of them. A process that sees
-/// only its own `tp` cards (one stage per node) cannot know the other stages' cards and plans every
-/// stage on the cards it has. Empty without pipeline parallelism.
+/// The card of each pipeline stage, in stage order: stage `s` runs on the cards the stage layout
+/// gives it out of the selected list and is limited by the smallest of them. A process that sees
+/// only its own stage's cards (one stage per node) cannot know the other stages' cards and plans
+/// every stage on the cards it has. Empty without pipeline parallelism.
 pub(crate) fn stage_cards(config: &EngineConfig, selected: &[&DeviceInfo]) -> Vec<StageCard> {
-    if config.pp_size <= 1 {
+    if config.pp_size() <= 1 {
         return Vec::new();
     }
-    let per_stage: Vec<&[&DeviceInfo]> = if config.lists_all_stages() {
-        selected.chunks(config.tp_size).collect()
-    } else {
-        vec![selected; config.pp_size]
-    };
+    let per_stage = config
+        .stage_groups(selected)
+        .unwrap_or_else(|| vec![selected; config.pp_size()]);
     per_stage
         .into_iter()
         .filter_map(|cards| {
@@ -317,6 +315,10 @@ pub(crate) fn plan_pp_stages(
     cards: &[StageCard],
 ) -> Result<(PpStagePlan, VramBudget, usize)> {
     let num_stages = cards.len();
+    // Every stage is priced with the width of its own stage.
+    let stage_configs: Vec<EngineConfig> = (0..num_stages)
+        .map(|stage| config.for_stage(stage))
+        .collect::<Result<_>>()?;
     let share_of = |first_layer: usize, num_layers: usize, stage: usize| StageShare {
         first_layer,
         num_layers,
@@ -325,7 +327,7 @@ pub(crate) fn plan_pp_stages(
     };
     let budget_of = |first_layer: usize, num_layers: usize, stage: usize| {
         stage_budget(
-            config,
+            &stage_configs[stage],
             model_cfg,
             spec_budget,
             dcp_size,

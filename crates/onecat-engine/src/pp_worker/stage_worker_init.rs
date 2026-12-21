@@ -92,7 +92,7 @@ fn load_stage_runner<R: PipelineStage>(
     if let Some(stages) = &plan.pp_stages {
         let device = sess.device_id();
         stages.check_card_free(
-            config.pp_stage,
+            config.pp_stage(),
             device,
             device_query(device)?.free_vram_bytes,
         )?;
@@ -113,10 +113,10 @@ fn load_stage_runner<R: PipelineStage>(
     if let Some(stages) = &plan.pp_stages {
         let held = arena.layer_range()?;
         if let StageLayers::Differs { planned } =
-            stages.check_stage_layers(config.pp_stage, &held)?
+            stages.check_stage_layers(config.pp_stage(), &held)?
         {
             warn!(
-                stage = config.pp_stage,
+                stage = config.pp_stage(),
                 held = ?held,
                 planned = ?planned,
                 "the weight pack holds other layers than the plan's split {} gives this stage; running the pack's layers",
@@ -128,8 +128,8 @@ fn load_stage_runner<R: PipelineStage>(
 
     let stage = PipelineStageConfig {
         dcp_comm,
-        pp_stage: config.pp_stage,
-        pp_size: config.pp_size,
+        pp_stage: config.pp_stage(),
+        pp_size: config.pp_size(),
     };
     let runner = build(sess, arena, model_cfg, plan, rank, stage)?;
     Ok((runner, timings))
@@ -171,7 +171,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         )?;
         // Boot milestones of a stage: a stage that stalls during init is located by its last line.
         info!(
-            pp_stage = config.pp_stage,
+            pp_stage = config.pp_stage(),
             rank,
             free_vram_bytes = device_query(sess.device_id())?.free_vram_bytes,
             "stage runner built"
@@ -182,8 +182,8 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
             &runner,
             rank,
             world_size,
-            config.pp_stage,
-            config.pp_size,
+            config.pp_stage(),
+            config.pp_size(),
         )?;
 
         let stream = sess.compute_stream();
@@ -214,7 +214,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     }
     let (mut runner, timings, transport, stream) = prep_res?;
     info!(
-        pp_stage = config.pp_stage,
+        pp_stage = config.pp_stage(),
         rank, "stage transport and comm warmup ready"
     );
 
@@ -232,7 +232,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         )?;
         if rank == 0 {
             info!(
-                pp_stage = config.pp_stage,
+                pp_stage = config.pp_stage(),
                 dir = %dspark_dir.display(),
                 draft_buckets = ?draft_buckets,
                 "DSpark5 speculative drafter ready on final PP stage"
@@ -314,7 +314,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
 
             if let Err(e) = cap_res {
                 warn!(
-                    pp_stage = config.pp_stage,
+                    pp_stage = config.pp_stage(),
                     rank,
                     bucket,
                     error = %e,
@@ -395,7 +395,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
 
             if let Err(e) = cap_res {
                 warn!(
-                    pp_stage = config.pp_stage,
+                    pp_stage = config.pp_stage(),
                     rank,
                     verify_batch = vb,
                     verify_k = vk,
@@ -415,7 +415,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     }
     let graph_s = t_graph.elapsed().as_secs_f64();
     info!(
-        pp_stage = config.pp_stage,
+        pp_stage = config.pp_stage(),
         rank,
         graph_s = format!("{graph_s:.3}"),
         buckets = ?captured_buckets,

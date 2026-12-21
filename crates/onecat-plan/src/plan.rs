@@ -17,6 +17,8 @@ use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::pp_stages::{PpStagePlan, stage_cards};
 use crate::qwen4_rope::Qwen4Rope;
 use crate::scheduler_config::SchedulerPolicyConfig;
+use crate::stage_checks::{check_stage_widths, stage_dcp_size};
+use crate::stage_layout::StageLayout;
 use crate::state_pool_budget::{
     PrefixStateBudget, estimate_prefix_state_slot_bytes, probe_safe_host_ram_bytes,
     resolve_l2_state_pool_budget,
@@ -47,8 +49,9 @@ pub struct SM70ExecutionPlan {
     pub model_family: ModelFamily,
     pub architecture: String,
     pub quant_scheme: QuantScheme,
-    pub tp_size: usize,
-    pub pp_size: usize,
+    /// Tensor-parallel width of every pipeline stage, seen from the stage this plan was resolved
+    /// for: `tp_size()` is that stage's width, `pp_size()` the number of stages.
+    pub stage_layout: StageLayout,
     pub dcp_size: usize,
     pub devices: Vec<i32>,
     pub gpu_name: String,
@@ -86,6 +89,16 @@ pub struct SM70ExecutionPlan {
 }
 
 impl SM70ExecutionPlan {
+    /// Tensor-parallel width of the stage this plan was resolved for.
+    pub fn tp_size(&self) -> usize {
+        self.stage_layout.own_width()
+    }
+
+    /// Number of pipeline stages.
+    pub fn pp_size(&self) -> usize {
+        self.stage_layout.num_stages()
+    }
+
     /// Resolves default Decode Context Parallelism (`dcp_size`) for MoE/MLA models whose
     /// `num_key_value_heads < tp_size` (e.g. Qwen4-35B with 2 KV heads on TP=4 -> `dcp_size = 2`;
     /// DeepSeek-V4.1 MLA on TP=4 -> `dcp_size = 4`, TP=8 dual-island -> intra-island `dcp_size = 4`;
@@ -174,17 +187,18 @@ impl SM70ExecutionPlan {
         scheduler.validate()?;
         // Fixed before any capacity decision so every KV backend gets the same positions.
         let qwen4_rope = model_cfg.resolve_qwen4_rope(config.max_context)?;
-        if !matches!(config.tp_size, 1 | 2 | 4 | 8) {
-            bail!("tp_size must be 1, 2, 4, or 8 (got {})", config.tp_size);
-        }
-        if config.pp_size == 0 {
-            bail!("pp_size must be >= 1");
-        }
-        if config.pp_size > 1 && !model_cfg.family.supports_pipeline_parallel() {
+        if config.pp_size() > 1 && !model_cfg.family.supports_pipeline_parallel() {
             bail!(
                 "pipeline parallelism (pp_size={}) is not supported for model family {} (use pp_size=1)",
-                config.pp_size,
+                config.pp_size(),
                 model_cfg.family.as_str()
+            );
+        }
+        // The prefill/decode sideband (`PdClusterTransport`) carries one width for all stages.
+        if scheduler.pd_role.is_disaggregated() && config.stage_layout.uniform_width().is_none() {
+            bail!(
+                "disaggregated prefill/decode needs pipeline stages of equal width (got TP={})",
+                config.stage_layout.describe_widths()
             );
         }
         if !(0.1..=0.98).contains(&config.gpu_memory_util) {
@@ -210,12 +224,12 @@ impl SM70ExecutionPlan {
         }
 
         let selected_ids = config.resolved_devices();
-        if selected_ids.len() != config.tp_size && selected_ids.len() != config.world_size() {
+        if selected_ids.len() != config.tp_size() && selected_ids.len() != config.world_size() {
             bail!(
                 "selected devices ({:?}) count {} != local tp_size ({}) or world_size ({})",
                 selected_ids,
                 selected_ids.len(),
-                config.tp_size,
+                config.tp_size(),
                 config.world_size()
             );
         }
@@ -322,60 +336,17 @@ impl SM70ExecutionPlan {
 
         // 2. Validate NVLink topology for TP > 1 (full-mesh, or 8-GPU 2x4 dual-island bridge) inside each TP group
         let nvlink_full_mesh = config.nvlink_full_mesh(hw_infos);
-        if config.tp_size > 1 && !nvlink_full_mesh {
+        // Groups of one card are always meshed, so this only fires when a stage is wider.
+        if !nvlink_full_mesh {
             warn!(
                 "NVLink full-mesh or 2x4 dual-island bridge not detected inside every TP{} group {:?}; probing direct PCIe P2P at communicator initialization with host-mapped fallback",
-                config.tp_size,
+                config.stage_layout.describe_widths(),
                 config.tp_groups()
             );
         }
 
-        // 3. Validate model head & FFN sharding divisibility
-        if !model_cfg.num_attention_heads.is_multiple_of(config.tp_size) {
-            bail!(
-                "num_attention_heads ({}) not divisible by tp_size ({})",
-                model_cfg.num_attention_heads,
-                config.tp_size
-            );
-        }
-        if model_cfg.num_key_value_heads >= config.tp_size {
-            if !model_cfg.num_key_value_heads.is_multiple_of(config.tp_size) {
-                bail!(
-                    "num_key_value_heads ({}) not divisible by tp_size ({})",
-                    model_cfg.num_key_value_heads,
-                    config.tp_size
-                );
-            }
-        } else if !config.tp_size.is_multiple_of(model_cfg.num_key_value_heads) {
-            bail!(
-                "tp_size ({}) not divisible by num_key_value_heads ({})",
-                config.tp_size,
-                model_cfg.num_key_value_heads
-            );
-        }
-        if model_cfg.num_gdn_layers() > 0
-            && (!model_cfg
-                .linear_num_key_heads
-                .is_multiple_of(config.tp_size)
-                || !model_cfg
-                    .linear_num_value_heads
-                    .is_multiple_of(config.tp_size))
-        {
-            bail!(
-                "GDN heads (k={}, v={}) not divisible by tp_size ({})",
-                model_cfg.linear_num_key_heads,
-                model_cfg.linear_num_value_heads,
-                config.tp_size
-            );
-        }
-        if model_cfg.num_experts == 0 && !model_cfg.intermediate_size.is_multiple_of(config.tp_size)
-        {
-            bail!(
-                "intermediate_size ({}) not divisible by tp_size ({})",
-                model_cfg.intermediate_size,
-                config.tp_size
-            );
-        }
+        // 3. Validate model head & FFN sharding divisibility for the width of every stage
+        check_stage_widths(config, model_cfg)?;
 
         // 4. Deterministic capability-family kernel selection
         let gemm_kernel = match model_cfg.quant_scheme {
@@ -451,7 +422,7 @@ impl SM70ExecutionPlan {
         model_cfg.check_qsa_index(
             crate::accel::probe_onecw_pack(pack_dir),
             scheduler.qsa_index,
-            config.tp_size,
+            config.tp_size(),
             config.block_size,
         )?;
         // A fixed-layout family reports the codec it really stores instead of echoing the flag.
@@ -516,7 +487,7 @@ impl SM70ExecutionPlan {
         } else {
             "none"
         };
-        let comm_kernel = if config.tp_size == 1 {
+        let comm_kernel = if config.tp_size() == 1 {
             "single_gpu_noop"
         } else if nvlink_full_mesh {
             "nvlink_p2p_fused_ar_rmsnorm"
@@ -559,7 +530,7 @@ impl SM70ExecutionPlan {
         };
 
         let dcp_size = if enable_dcp {
-            Self::resolve_default_dcp_size(model_cfg, config.tp_size)
+            stage_dcp_size(config, model_cfg)?
         } else {
             1
         };
@@ -632,8 +603,8 @@ impl SM70ExecutionPlan {
             config.enable_prefix_cache,
             kv_codec,
             config.block_size,
-            config.tp_size,
-            config.pp_size,
+            config.tp_size(),
+            config.pp_size(),
             dcp_size,
             accel.spec.policy,
             mtp_steps,
@@ -663,7 +634,7 @@ impl SM70ExecutionPlan {
             && !model_cfg.family.supports_l2_hicache()
         {
             ((f64::from(config.hicache_cpu_gb)) * (1024.0 * 1024.0 * 1024.0)
-                / (config.tp_size.max(1) as f64)) as u64
+                / (config.tp_size().max(1) as f64)) as u64
         } else {
             0
         };
@@ -673,7 +644,7 @@ impl SM70ExecutionPlan {
             model_cfg.family.supports_l2_hicache() && !host_kv.active_sparse_enabled(),
             config.enable_prefix_cache,
             host_slot_bytes,
-            config.tp_size,
+            config.tp_size(),
             explicit_state_host_bytes,
             scheduler.auto_l2_state_pool,
             safe_host_ram,
@@ -740,8 +711,7 @@ impl SM70ExecutionPlan {
             model_family: model_cfg.family,
             architecture: model_cfg.architecture.clone(),
             quant_scheme: model_cfg.quant_scheme,
-            tp_size: config.tp_size,
-            pp_size: config.pp_size,
+            stage_layout: config.stage_layout.clone(),
             dcp_size,
             devices: selected_ids,
             gpu_name: first.name.clone(),
@@ -790,3 +760,7 @@ mod flag_tests;
 #[cfg(test)]
 #[path = "plan_short_prompt_tests.rs"]
 mod short_prompt_tests;
+
+#[cfg(test)]
+#[path = "plan_mixed_stage_tests.rs"]
+mod mixed_stage_tests;

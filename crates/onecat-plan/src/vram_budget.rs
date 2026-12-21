@@ -79,7 +79,7 @@ pub(crate) fn resolve_budget_and_concurrency(
         model_cfg.sources.pack_dir.as_path()
     };
     let pack_probe = probe_onecw_pack(pack_dir);
-    if config.pp_size > 1 {
+    if config.pp_size() > 1 {
         validate_pp_inputs(config, model_cfg, stage_cards)?;
     }
 
@@ -265,7 +265,7 @@ fn evaluate_for_concurrency(
         let cand = evaluate(next_chunk)?;
         // The heaviest pipeline stage can leave no context at two chunk sizes in a row and still
         // fit one at the next, so that does not end its ladder.
-        let still_no_context = cfg.pp_size > 1
+        let still_no_context = cfg.pp_size() > 1
             && cur.vram.num_kv_blocks < MIN_PLANNED_KV_BLOCKS
             && cand.vram.num_kv_blocks == cur.vram.num_kv_blocks;
         if cand.vram.num_kv_blocks > cur.vram.num_kv_blocks || still_no_context {
@@ -275,7 +275,7 @@ fn evaluate_for_concurrency(
             break;
         }
     }
-    if cfg.pp_size > 1 && cfg.max_context == 0 {
+    if cfg.pp_size() > 1 && cfg.max_context == 0 {
         let native_ctx = if model_cfg.max_position_embeddings > 0 {
             model_cfg.max_position_embeddings
         } else {
@@ -356,7 +356,7 @@ fn evaluate_single(
         ));
     }
     let (prefix_ratio, _) = cache_policy;
-    let (vram, non_gdn_prefix_slots, pp_stages) = if config.pp_size > 1 {
+    let (vram, non_gdn_prefix_slots, pp_stages) = if config.pp_size() > 1 {
         let (plan, bottleneck, prefix_slots) = plan_pp_stages(
             config,
             model_cfg,
@@ -398,7 +398,7 @@ fn evaluate_single(
         } else {
             0
         };
-        let gdn_slot = gdn_slot_bytes_per_rank(model_cfg, config.tp_size);
+        let gdn_slot = gdn_slot_bytes_per_rank(model_cfg, config.tp_size());
         let lane_extra_gdn = if prefill_lane.enabled {
             (prefill_lane.max_concurrent_jobs as u64).saturating_mul(gdn_slot)
         } else {
@@ -443,18 +443,18 @@ fn validate_pp_inputs(
     model_cfg: &ModelConfig,
     stage_cards: &[StageCard],
 ) -> Result<()> {
-    if stage_cards.len() != config.pp_size {
+    if stage_cards.len() != config.pp_size() {
         bail!(
             "pipeline plan needs one card per stage ({}), got {}",
-            config.pp_size,
+            config.pp_size(),
             stage_cards.len()
         );
     }
-    if model_cfg.num_hidden_layers < config.pp_size {
+    if model_cfg.num_hidden_layers < config.pp_size() {
         bail!(
             "{} layers cannot fill {} pipeline stages",
             model_cfg.num_hidden_layers,
-            config.pp_size
+            config.pp_size()
         );
     }
     Ok(())

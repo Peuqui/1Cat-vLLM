@@ -36,8 +36,7 @@ fn cards(free_gib: &[u64]) -> Vec<DeviceInfo> {
 
 fn pipeline_config(pp_size: usize) -> EngineConfig {
     EngineConfig {
-        tp_size: 4,
-        pp_size,
+        stage_layout: crate::StageLayout::uniform(4, pp_size).unwrap(),
         mtp_steps: 0,
         max_concurrency: 4,
         ..EngineConfig::default()
@@ -54,8 +53,7 @@ fn stage_cards_follow_the_device_list_of_all_stages_or_repeat_the_own_cards() {
     ];
     let refs: Vec<&DeviceInfo> = hw.iter().collect();
     let mut config = EngineConfig {
-        tp_size: 2,
-        pp_size: 2,
+        stage_layout: crate::StageLayout::uniform(2, 2).unwrap(),
         devices: vec![0, 1, 2, 3],
         ..EngineConfig::default()
     };
@@ -71,28 +69,28 @@ fn stage_cards_follow_the_device_list_of_all_stages_or_repeat_the_own_cards() {
     assert_eq!(own.len(), 2);
     assert!(own.iter().all(|c| c.total_vram_bytes == 16 * GIB));
 
-    config.pp_size = 1;
+    config.stage_layout = crate::StageLayout::uniform(2, 1).unwrap();
     assert!(stage_cards(&config, &refs).is_empty());
 }
 
 #[test]
 fn stage_devices_are_the_own_section_of_a_list_of_all_stages() {
     let mut config = EngineConfig {
-        tp_size: 2,
-        pp_size: 3,
-        pp_stage: 1,
+        stage_layout: crate::StageLayout::uniform(2, 3)
+            .unwrap()
+            .at_stage(1)
+            .unwrap(),
         devices: vec![5, 4, 3, 2, 1, 0],
         ..EngineConfig::default()
     };
-    assert!(config.lists_all_stages());
-    assert_eq!(config.stage_devices().unwrap(), vec![3, 2]);
-    config.pp_stage = 3;
-    assert!(config.stage_devices().is_err());
+    assert!(config.stage_groups(&config.devices).is_some());
+    assert_eq!(config.stage_devices(), vec![3, 2]);
+    // A stage outside the pipeline cannot be named at all.
+    assert!(config.stage_layout.clone().at_stage(3).is_err());
     // A process that lists only its own cards runs on all of them.
-    config.pp_stage = 1;
     config.devices = vec![3, 2];
-    assert!(!config.lists_all_stages());
-    assert_eq!(config.stage_devices().unwrap(), vec![3, 2]);
+    assert!(config.stage_groups(&config.devices).is_none());
+    assert_eq!(config.stage_devices(), vec![3, 2]);
 }
 
 #[test]
@@ -351,7 +349,10 @@ fn stages_that_are_each_fully_meshed_use_nvlink_although_the_stages_are_not_conn
     for stage in 0..2 {
         let config = EngineConfig {
             devices: (0..8).collect(),
-            pp_stage: stage,
+            stage_layout: crate::StageLayout::uniform(4, 2)
+                .unwrap()
+                .at_stage(stage)
+                .unwrap(),
             ..pipeline_config(2)
         };
         let plan = SM70ExecutionPlan::resolve(&config, &hw, &deepseek_config().unwrap()).unwrap();

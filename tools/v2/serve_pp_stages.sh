@@ -13,11 +13,15 @@
 #
 # Environment:
 #   ONECAT_PP_MODEL         model directory (config.json, tokenizer); required
-#   ONECAT_PP_DEVICES       comma list with the cards of ALL stages in stage order (tp entries per
-#                           stage); required. Every stage gets the same list, so all stages plan
-#                           the same layer split; stage s then runs on entries s*tp .. (s+1)*tp-1.
-#                           PP size = number of cards / tp.
-#   ONECAT_PP_TP            tensor-parallel size of each stage (default 1)
+#   ONECAT_PP_DEVICES       comma list with the cards of ALL stages in stage order (as many entries
+#                           per stage as its width); required. Every stage gets the same list, so
+#                           all stages plan the same layer split; a stage runs on the entries that
+#                           follow the entries of the stages before it.
+#   ONECAT_PP_TP            tensor-parallel size of each stage (default 1); PP size = number of
+#                           cards / tp
+#   ONECAT_PP_STAGE_TP      instead of ONECAT_PP_TP: comma list with the tensor-parallel width of
+#                           every stage, e.g. 1,2,2 for one card, then two stages of two cards; the
+#                           widths add up to the number of cards, PP size = number of widths
 #   ONECAT_PP_PACK_DIR      per-stage pack directory, with %s standing for the stage number
 #                           (e.g. /packs/dsv41-stage%s). Unset: each stage packs into the transparent
 #                           cache from ONECAT_PP_MODEL on first start; with that, pre-pack first, as
@@ -52,6 +56,9 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 bin=${ONECAT_BIN:-$root/crates/target/release/onecat}
 model=${ONECAT_PP_MODEL:?set the model directory}
 devices=${ONECAT_PP_DEVICES:?set the cards of all stages, e.g. 1,3,4,0,2}
+stage_tp=${ONECAT_PP_STAGE_TP:-}
+[[ -z "$stage_tp" || -z "${ONECAT_PP_TP:-}" ]] ||
+  { echo "Set ONECAT_PP_TP or ONECAT_PP_STAGE_TP, not both" >&2; exit 2; }
 tp=${ONECAT_PP_TP:-1}
 command=${ONECAT_PP_COMMAND:-serve}
 master=${ONECAT_PP_MASTER:-127.0.0.1:29500}
@@ -65,15 +72,26 @@ grace=${ONECAT_PP_STOP_GRACE_S:-30}
 [[ -z "$pack_template" || "$pack_template" == *%s* ]] ||
   { echo "ONECAT_PP_PACK_DIR needs %s for the stage number" >&2; exit 2; }
 IFS=, read -ra cards <<<"$devices"
-(( tp >= 1 && ${#cards[@]} % tp == 0 )) ||
-  { echo "${#cards[@]} cards do not divide into stages of tp=$tp" >&2; exit 2; }
-pp=$(( ${#cards[@]} / tp ))
+if [[ -n "$stage_tp" ]]; then
+  IFS=, read -ra widths <<<"$stage_tp"
+  width_sum=0
+  for width in "${widths[@]}"; do width_sum=$(( width_sum + width )); done
+  (( width_sum == ${#cards[@]} )) ||
+    { echo "Stage widths $stage_tp add up to $width_sum cards, ONECAT_PP_DEVICES lists ${#cards[@]}" >&2; exit 2; }
+  pp=${#widths[@]}
+  shape_args=(--stage-tp "$stage_tp")
+else
+  (( tp >= 1 && ${#cards[@]} % tp == 0 )) ||
+    { echo "${#cards[@]} cards do not divide into stages of tp=$tp" >&2; exit 2; }
+  pp=$(( ${#cards[@]} / tp ))
+  shape_args=(--tp "$tp" --pp "$pp")
+fi
 (( pp >= 2 )) || { echo "Need at least two stages (got $pp)" >&2; exit 2; }
 [[ -z "$log_dir" ]] || mkdir -p "$log_dir"
 
 stage_args() { # <stage>
   local stage=$1
-  printf '%s\n' "$command" --model "$model" --tp "$tp" --pp "$pp" --devices "$devices" \
+  printf '%s\n' "$command" --model "$model" "${shape_args[@]}" --devices "$devices" \
     --pp-stage "$stage" --pp-master "$master"
   [[ -z "$pack_template" ]] || printf '%s\n' --pack-dir "${pack_template//%s/$stage}"
 }

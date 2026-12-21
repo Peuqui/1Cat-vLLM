@@ -12,7 +12,7 @@ use onecat_models::deepseek_v41::DSPARK_BLOCK_SIZE;
 use onecat_ops::ONECAT_NCCL_ID_BYTES;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::host::{CpuDmaLatencyGuard, set_tcp_busy_poll};
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
+use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, StageLayout};
 use tracing::info;
 
 use crate::engine::StartupBreakdown;
@@ -89,6 +89,28 @@ pub(crate) struct PpCoordinator {
     shutdown_sent: bool,
 }
 
+/// Checks a downstream stage's HELLO against the layout this process plans with: the stage must
+/// be one of the layout's downstream stages and report that stage's width and the same stage count.
+fn check_peer_hello(
+    layout: &StageLayout,
+    peer_stage: usize,
+    peer_tp: usize,
+    peer_pp: usize,
+) -> Result<()> {
+    let pp_size = layout.num_stages();
+    if peer_stage == 0 || peer_stage >= pp_size || peer_pp != pp_size {
+        bail!(
+            "stage={peer_stage} pp={peer_pp} (expected 1..{} / {pp_size})",
+            pp_size - 1
+        );
+    }
+    let expected = layout.width(peer_stage)?;
+    if peer_tp != expected {
+        bail!("TP mismatch from stage {peer_stage}: got tp={peer_tp}, expected {expected}");
+    }
+    Ok(())
+}
+
 impl PpCoordinator {
     pub(crate) fn start(
         config: &EngineConfig,
@@ -97,11 +119,11 @@ impl PpCoordinator {
     ) -> Result<(Self, StartupBreakdown, PpClusterGeometry)> {
         let t_total = Instant::now();
         let t_boot = Instant::now();
-        let pp_size = config.pp_size;
-        if pp_size < 2 || config.pp_stage != 0 {
+        let pp_size = config.pp_size();
+        if pp_size < 2 || config.pp_stage() != 0 {
             bail!(
                 "PpCoordinator requires pp_size >= 2 and pp_stage == 0 (got {}/{})",
-                config.pp_stage,
+                config.pp_stage(),
                 pp_size
             );
         }
@@ -121,7 +143,7 @@ impl PpCoordinator {
         info!(
             bind_addr = %bind_addr,
             pp_size,
-            tp_size = config.tp_size,
+            tp_size = config.tp_size(),
             pm_qos_c0 = dma_latency_guard.is_active(),
             "PP Stage 0 listening for downstream stages 1..{}",
             pp_size - 1
@@ -151,19 +173,8 @@ impl PpCoordinator {
             let peer_stage = r.u32()? as usize;
             let peer_tp = r.u32()? as usize;
             let peer_pp = r.u32()? as usize;
-            if peer_stage == 0 || peer_stage >= pp_size || peer_pp != pp_size {
-                bail!(
-                    "invalid PP peer hello from {addr}: stage={peer_stage} pp={peer_pp} (expected 1..{} / {})",
-                    pp_size - 1,
-                    pp_size
-                );
-            }
-            if peer_tp != config.tp_size {
-                bail!(
-                    "TP mismatch from stage {peer_stage}: got tp={peer_tp}, expected {}",
-                    config.tp_size
-                );
-            }
+            check_peer_hello(&config.stage_layout, peer_stage, peer_tp, peer_pp)
+                .with_context(|| format!("invalid PP peer hello from {addr}"))?;
             if peers[peer_stage].is_some() {
                 bail!("duplicate connection for PP stage {peer_stage} from {addr}");
             }
@@ -303,7 +314,7 @@ impl PpCoordinator {
                 pd_lis,
                 stage0_xfer,
                 pp_size,
-                config.tp_size,
+                config.tp_size(),
                 dcp_size,
                 plan.block_size.max(1),
                 dspark_enabled,
@@ -562,5 +573,34 @@ impl PpCoordinator {
 impl Drop for PpCoordinator {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod hello_tests {
+    use super::*;
+
+    #[test]
+    fn a_peer_must_report_the_width_of_its_own_stage() {
+        let layout = StageLayout::parse("1,2,2").unwrap();
+        check_peer_hello(&layout, 1, 2, 3).unwrap();
+        check_peer_hello(&layout, 2, 2, 3).unwrap();
+        let err = check_peer_hello(&layout, 2, 1, 3).unwrap_err().to_string();
+        assert!(
+            err.contains("stage 2") && err.contains("got tp=1, expected 2"),
+            "{err}"
+        );
+        // Equal stages keep the check they always had: every peer reports the one width.
+        let uniform = StageLayout::uniform(1, 3).unwrap();
+        check_peer_hello(&uniform, 2, 1, 3).unwrap();
+        assert!(check_peer_hello(&uniform, 1, 2, 3).is_err());
+    }
+
+    #[test]
+    fn a_peer_outside_the_layout_or_with_another_stage_count_is_rejected() {
+        let layout = StageLayout::parse("1,2,2").unwrap();
+        assert!(check_peer_hello(&layout, 0, 1, 3).is_err());
+        assert!(check_peer_hello(&layout, 3, 2, 3).is_err());
+        assert!(check_peer_hello(&layout, 1, 2, 4).is_err());
     }
 }

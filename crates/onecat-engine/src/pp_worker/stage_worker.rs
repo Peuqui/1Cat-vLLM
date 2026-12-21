@@ -254,16 +254,16 @@ impl LocalPpStagePool {
         }
 
         // The plan lists the cards of all stages; this stage runs on its own.
-        let devices = config.stage_devices()?;
+        let devices = config.stage_devices();
         let world_size = devices.len();
         WeightArena::validate_pack(
             &config.pack_dir,
             world_size,
-            config.pp_size,
-            config.pp_stage,
+            config.pp_size(),
+            config.pp_stage(),
         )?;
         // All TP ranks must agree on the same sidecar before entering collectives.
-        let dspark_dir = if config.mtp_steps > 0 && config.pp_stage + 1 == config.pp_size {
+        let dspark_dir = if config.mtp_steps > 0 && config.pp_stage() + 1 == config.pp_size() {
             locate_dspark_dir(&config.pack_dir)
         } else {
             None
@@ -296,8 +296,8 @@ impl LocalPpStagePool {
         // high-priority `pp_recv_stream` and `pp_send_stream` (100% full-duplex IB overlap!).
         let dev0 = sessions[0].device_id();
         info!(
-            pp_stage = config.pp_stage,
-            pp_size = config.pp_size,
+            pp_stage = config.pp_stage(),
+            pp_size = config.pp_size(),
             dev = dev0,
             "initializing rank-0 full-duplex IB NCCL PP link communicators"
         );
@@ -305,22 +305,22 @@ impl LocalPpStagePool {
         let pp_send_stream = Stream::new(&sessions[0], true)?;
         let (pp_recv_comm, pp_send_comm) = create_pp_link_comms(
             &sessions[0],
-            config.pp_stage,
-            config.pp_size,
+            config.pp_stage(),
+            config.pp_size(),
             link_uids,
             pp_recv_stream.raw(),
             pp_send_stream.raw(),
         )?;
         let boot_s = t_boot.elapsed().as_secs_f64();
         info!(
-            pp_stage = config.pp_stage,
+            pp_stage = config.pp_stage(),
             boot_s = format!("{boot_s:.3}"),
             has_recv = pp_recv_comm.is_some(),
             has_send = pp_send_comm.is_some(),
             "PP full-duplex IB NCCL link communicators ready"
         );
 
-        let ib_recv_shared = if config.pp_stage > 0 {
+        let ib_recv_shared = if config.pp_stage() > 0 {
             Some(Arc::new(PpIbRecvShared::new(&sessions[0])?))
         } else {
             None
@@ -329,7 +329,7 @@ impl LocalPpStagePool {
         let mut pp_send_comms: Vec<Option<Comm>> = (0..world_size).map(|_| None).collect();
         let mut pp_send_streams: Vec<Option<Stream>> = (0..world_size).map(|_| None).collect();
         pp_send_comms[0] = pp_send_comm;
-        if config.pp_stage + 1 < config.pp_size {
+        if config.pp_stage() + 1 < config.pp_size() {
             pp_send_streams[0] = Some(pp_send_stream);
         } else {
             drop(pp_send_stream);
@@ -387,7 +387,7 @@ impl LocalPpStagePool {
             {
                 Ok(Ok(rep)) => rep,
                 Ok(Err(e)) | Err(e) => {
-                    cmd_bus.stop_ranks_of_failed_start(config.pp_stage, &e, threads);
+                    cmd_bus.stop_ranks_of_failed_start(config.pp_stage(), &e, threads);
                     return Err(e);
                 }
             };
@@ -397,16 +397,16 @@ impl LocalPpStagePool {
 
         let mut recv_bytes_per_tok = 0usize;
         let mut recv_async_slot_bytes = 0usize;
-        let ib_recv_worker = if config.pp_stage > 0 {
+        let ib_recv_worker = if config.pp_stage() > 0 {
             let (ring_ptrs, full_ptr, slot_bytes, bpt) = reports[0]
                 .recv_ring_info
                 .take()
                 .ok_or_else(|| anyhow::anyhow!("rank 0 missing PP recv ring info"))?;
             let recv_comm = pp_recv_comm.ok_or_else(|| {
-                anyhow::anyhow!("PP stage {} missing pp_recv_comm", config.pp_stage)
+                anyhow::anyhow!("PP stage {} missing pp_recv_comm", config.pp_stage())
             })?;
             let shared = ib_recv_shared.as_ref().ok_or_else(|| {
-                anyhow::anyhow!("PP stage {} missing ib_recv_shared", config.pp_stage)
+                anyhow::anyhow!("PP stage {} missing ib_recv_shared", config.pp_stage())
             })?;
             let bind_sess = if dev0 != 0 {
                 Some(Session::new(dev0)?)
@@ -416,7 +416,7 @@ impl LocalPpStagePool {
             recv_bytes_per_tok = bpt;
             recv_async_slot_bytes = slot_bytes;
             Some(PpIbRecvWorker::spawn(
-                config.pp_stage,
+                config.pp_stage(),
                 bind_sess,
                 recv_comm,
                 pp_recv_stream,
@@ -478,13 +478,17 @@ impl LocalPpStagePool {
                 let view = r.pd_kv_view.take().ok_or_else(|| {
                     anyhow::anyhow!(
                         "PP stage {} rank {} missing PdStageKvView",
-                        config.pp_stage,
+                        config.pp_stage(),
                         r.rank
                     )
                 })?;
                 kv_views.push(view);
             }
-            Some(PdStageXferPool::spawn(config.pp_stage, &devices, kv_views)?)
+            Some(PdStageXferPool::spawn(
+                config.pp_stage(),
+                &devices,
+                kv_views,
+            )?)
         } else {
             None
         };
@@ -636,7 +640,11 @@ impl PipelineStageVisitor for SpawnRank {
 
     fn visit<R: PipelineStage + 'static>(self, build: StageBuilder<R>) -> Self::Output {
         thread::Builder::new()
-            .name(format!("onecat-pp{}-r{}", self.config.pp_stage, self.rank))
+            .name(format!(
+                "onecat-pp{}-r{}",
+                self.config.pp_stage(),
+                self.rank
+            ))
             .spawn(move || {
                 stage_rank_worker_main::<R>(
                     self.rank,
@@ -720,7 +728,7 @@ fn stage_rank_worker_main<R: PipelineStage>(
                 // Logged here, before anything of the stage is torn down: destroying a link
                 // communicator blocks until the peer stage destroys its end too.
                 error!(
-                    pp_stage = config.pp_stage,
+                    pp_stage = config.pp_stage(),
                     rank,
                     error = format!("{e:#}"),
                     "PP stage rank init failed"

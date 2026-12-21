@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use onecat_ops::DeviceInfo;
-use onecat_plan::{EngineConfig, ModelConfig, ModelFamily, PdRole, SM70ExecutionPlan};
+use onecat_plan::{EngineConfig, ModelConfig, ModelFamily, PdRole, SM70ExecutionPlan, StageLayout};
 use serde_json::json;
 use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
@@ -112,12 +112,12 @@ fn pp_plan(pd_role: PdRole) -> SM70ExecutionPlan {
         name: "Tesla V100-SXM2-32GB".to_string(),
     };
     let one_gpu = EngineConfig {
-        tp_size: 1,
+        stage_layout: StageLayout::uniform(1, 1).unwrap(),
         ..EngineConfig::default()
     };
     let mut plan = SM70ExecutionPlan::resolve(&one_gpu, &[device], &qwen2_dense_cfg()).unwrap();
     plan.enable_prefix_cache = true;
-    plan.pp_size = 2;
+    plan.stage_layout = StageLayout::uniform(1, 2).unwrap();
     plan.max_concurrency = ACTIVE_STATE_SLOTS;
     plan.scheduler.pd_role = pd_role;
     plan
