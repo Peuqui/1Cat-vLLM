@@ -15,12 +15,12 @@
 
 #include "../common/sm70_common.cuh"
 #include "dense_tc_mma_sm70.cuh"
+#include "fp16_dense_tc.h"
 
 namespace onecat::sm70::fp16_detail {
 namespace {  // internal linkage: every includer holds its own instantiations
 
 inline constexpr int kTcTokenGroup = 8;      // tokens one MMA column group serves
-inline constexpr int kVoltaWindow = 64;      // K of a Volta window: four 16-K chunks, one per QP
 
 // Warps: warps splitting K; kWindowsPerStep: 64-K windows a warp loads before it computes (the
 // memory-level parallelism of the weight stream); kOutFp32: FP32 output (else FP16). One 8-row
@@ -37,7 +37,7 @@ __global__ __launch_bounds__(Warps * 32, 16 / Warps) void fp16_tc_kernel(
   const int lane = tid & 31;
   const int quad_pair = (lane >> 2) & 3;
   const int j = (lane & 3) + ((lane >> 4) & 1) * 4;
-  const int windows = k / kVoltaWindow;
+  const int windows = k / kTcKWindow;
   const int row0 = static_cast<int>(blockIdx.x) * kRows;
 
   // Own weight row j (operand A) and own token j (operand B); the 16-K chunk of this QP is two

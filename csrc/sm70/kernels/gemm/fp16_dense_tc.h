@@ -6,7 +6,8 @@
 // rounded once to FP16 (or kept, for FP32 outputs such as router logits). Compared with cuBLAS
 // the sum over K is taken in a different order (per quad pair / warp partial sums), not
 // bit-identical. Volta: mma.m8n8k4, K in steps of 64 (fp16_dense_tc.cu, kernels in
-// fp16_dense_tc_kernels.cuh).
+// fp16_dense_tc_kernels.cuh). Turing: mma.m16n8k8 with FP32 accumulators, the same K step and
+// the same selection of calls (fp16_dense_tc_sm75.cu, kernels in fp16_dense_tc_kernels_sm75.cuh).
 //
 // One selection point: `fp16_tc_decode_served`, one launch entry: `launch_fp16_tc_decode`; both
 // called from try_launch_fp16_decode (fp16_hmma_decode.cu).
@@ -25,9 +26,13 @@ struct Fp16TcShape {
   int steps;
 };
 
-// Tokens a call may have: the 8 columns of one MMA (the n of mma.m8n8k4). Larger M keeps its
-// paths: the prefix-cache contract (test_prefix_numerics) needs equal results for equal rows at
-// chunk sizes of 16 and more.
+// K of a window: the K step of both kernels (Volta: four 16-K chunks, one per quad pair; Turing:
+// four lanes of 16 K each) and the multiple of K a call must have.
+inline constexpr int kTcKWindow = 64;
+
+// Tokens a call may have: the 8 columns of one MMA (the n of mma.m8n8k4 and of m16n8k8). Larger M
+// keeps its paths: the prefix-cache contract (test_prefix_numerics) needs equal results for equal
+// rows at chunk sizes of 16 and more.
 inline constexpr int kTcMaxTokens = 8;
 
 // Whether the tensor-core GEMM is not slower than the route the call took before (see
@@ -75,12 +80,15 @@ inline constexpr bool tc_beats_old_route(int tokens, int n, int k, bool out_fp32
 // So do the calls tc_beats_old_route rejects.
 bool fp16_tc_decode_served(const OnecatGemmFp16Desc* desc);
 
-// The CTA shape the library uses for the call on a device with `sm_count` SMs: 16 warps splitting
-// K when K >= 2048 and the call has fewer than half as many 8-row tiles as the device has SMs, else
-// 4; two 64-K windows per load step for K of 320..768 and, on those narrow calls, from K = 3072,
-// else one. Measured over the calls above: on average 1.5 percent above the best of the 9 shapes
-// per call (16 / 8 / 4 warps x 1 / 2 windows).
+#if !defined(ONECAT_TARGET_SM75)
+// Volta: the CTA shape the library uses for the call on a device with `sm_count` SMs: 16 warps
+// splitting K when K >= 2048 and the call has fewer than half as many 8-row tiles as the device
+// has SMs, else 4; two 64-K windows per load step for K of 320..768 and, on those narrow calls,
+// from K = 3072, else one. Measured over the calls above: on average 1.5 percent above the best
+// of the 9 shapes per call (16 / 8 / 4 warps x 1 / 2 windows). The Turing shape rule is internal
+// to fp16_dense_tc_sm75.cu.
 Fp16TcShape select_fp16_tc_shape(const OnecatGemmFp16Desc* desc, int sm_count);
+#endif
 
 // Launches the kernel for a call `fp16_tc_decode_served` accepted, on the current device.
 OnecatStatus launch_fp16_tc_decode(const OnecatGemmFp16Desc* desc, cudaStream_t stream);
