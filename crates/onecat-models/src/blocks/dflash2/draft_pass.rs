@@ -12,7 +12,7 @@ use onecat_ops::{
 
 use crate::blocks::UnifiedLmHead;
 
-use super::forward::DFLASH2_G4_LONG_CTX_THRESHOLD;
+use super::forward::{DFLASH2_G4_LONG_CTX_THRESHOLD, spec_paged_gqa_takes};
 use super::{DFlash2DraftHeadMode, SharedDFlash2Engine, StepRope};
 
 /// Values one draft forward shares between the embedding, every layer and the head.
@@ -90,13 +90,13 @@ impl SharedDFlash2Engine {
         };
         let prefer_g4_long_ctx = num_seqs <= 2 && effective_ctx_len > DFLASH2_G4_LONG_CTX_THRESHOLD;
         let use_spec_paged_gqa = sh.kv_codec == OnecatKvCodec::ONECAT_KV_FP16
-            && k1 == 8
-            && sh.head_dim == 128
-            && (sh.local_q_heads & 3) == 0
-            && sh.local_kv_heads > 0
-            && (sh.local_q_heads % sh.local_kv_heads) == 0
-            && ((sh.local_q_heads / sh.local_kv_heads) & 3) == 0
-            && num_seqs * (sh.local_q_heads >> 2) <= 1024
+            && spec_paged_gqa_takes(
+                num_seqs,
+                k1,
+                sh.head_dim,
+                sh.local_q_heads,
+                sh.local_kv_heads,
+            )
             && !prefer_g4_long_ctx;
         Ok(DraftPass {
             sess,
