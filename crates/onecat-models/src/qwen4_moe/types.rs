@@ -453,6 +453,10 @@ pub(super) struct DFlash2State {
     pub(super) d_draft_embed_fp16: DeviceBuffer, // FP16 input embeddings [max_df_toks, H]
     pub(super) d_draft_row_scales: DeviceBuffer, // FP32 per-row MLP power-of-2 scales [max_df_toks]
     pub(super) d_draft_silu_scratch: DeviceBuffer, // caller-owned scratch of the SwiGLU
+    /// Split-K arrival counters of the draft attention (zero at allocation, restored to zero by
+    /// every launch), one per query head of the largest batch.
+    pub(super) d_draft_attn_split_counters: DeviceBuffer,
+    pub(super) attn_split_counter_slots: i32,
     pub(super) d_draft_hidden: DeviceBuffer,
     pub(super) d_draft_conv_delta: DeviceBuffer,
     pub(super) d_draft_conv_out: DeviceBuffer,
