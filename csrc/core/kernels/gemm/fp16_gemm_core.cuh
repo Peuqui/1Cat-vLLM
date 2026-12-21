@@ -82,6 +82,16 @@ OnecatStatus try_launch_fp16_decode(OnecatSession sess,
                                     const OnecatGemmFp16Desc* desc,
                                     cudaStream_t cu_stream, bool* handled);
 
+// Internal cross-TU cuBLASLt GEMM behind onecat_gemm_fp16 (fp16_cublaslt_gemm.cu):
+// row-major C[M, N] = alpha * A[M, K] @ B[N, K]^T + beta * C[M, N], FP16
+// operands and output, FP32 accumulation. Sets *handled = true if cuBLASLt ran
+// the call.
+OnecatStatus try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n, int m,
+                                  int k, float alpha, float beta,
+                                  const void* b_ptr, const void* a_ptr,
+                                  void* c_ptr, cudaStream_t stream,
+                                  bool* handled);
+
 // Internal cross-TU host launcher for bank-free BK=128 (with tail64) TileN=32
 // M<=8 HMMA884 (256 threads / 8 warps) with optional deterministic Split-K.
 OnecatStatus launch_fp16_bk64_n32_m8_splitk(
