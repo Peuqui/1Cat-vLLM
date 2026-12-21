@@ -6,6 +6,10 @@
 #include "paged_attn_common.cuh"
 #include "../common/func_attr_once.hpp"
 
+#if defined(ONECAT_TARGET_SM75)
+#include "paged_attn_decode_gqa_sm75.h"
+#endif
+
 namespace {
 
 // ============================================================================
@@ -520,8 +524,18 @@ OnecatStatus launch_paged_gqa_decode_impl(const OnecatPagedAttnDesc* desc,
   const int32_t max_group_queries = desc->max_q_len * gqa_ratio;
 
   // Fast Grouped GQA + Multi-Query Volta HMMA884 Split-K Decode/Verify
-  // Path for head_dim = 64, 128.
-  if constexpr (kHeadDim >= 128) {
+  // Path for head_dim = 64, 128. Turing runs the mma.m16n8k8 kernel of
+  // paged_attn_decode_gqa_sm75.cu (same grid, splits and epilogue) for the
+  // calls paged_gqa_decode_takes admits (4-byte aligned Q, grouped queries per
+  // KV head within the limit of the KV codec); other calls keep the Volta
+  // kernel.
+#if defined(ONECAT_TARGET_SM75)
+  const bool turing_kernel =
+      onecat::sm75::paged_gqa_decode_takes(desc->q, kCodec, max_group_queries);
+#else
+  constexpr bool turing_kernel = false;
+#endif
+  if (kHeadDim >= 128 && !turing_kernel) {
     static onecat::sm70::FuncAttrOnce carveout;
     int cur_dev = 0;
     const cudaError_t dev_err = cudaGetDevice(&cur_dev);
@@ -589,19 +603,47 @@ OnecatStatus launch_paged_gqa_decode_impl(const OnecatPagedAttnDesc* desc,
       static_cast<unsigned int>(desc->num_seqs * desc->num_kv_heads),
       static_cast<unsigned int>(num_q_tiles),
       static_cast<unsigned int>(num_splits));
-  flash_v100_paged_gqa_decode_kernel<kHeadDim, kCodec>
-      <<<grid, 128, 0, cu_stream>>>(
-          static_cast<const __half*>(desc->q), desc->k_cache, desc->v_cache,
-          static_cast<const float*>(desc->k_scales),
-          static_cast<const float*>(desc->v_scales), desc->block_table,
-          desc->seq_lens, desc->query_start_loc,
-          static_cast<__half*>(desc->output), partial_o, partial_lse,
-          desc->max_blocks_per_seq, desc->num_q_heads, desc->num_kv_heads,
-          desc->block_size, desc->sliding_window, desc->softmax_scale,
-          desc->is_causal, num_splits);
-
-  OnecatStatus st = onecat::detail::check_cuda(
-      cudaGetLastError(), "onecat_paged_attention(gqa_decode)");
+  OnecatStatus st;
+#if defined(ONECAT_TARGET_SM75)
+  if (turing_kernel) {
+    const onecat::sm75::PagedGqaDecodeArgs args{
+        static_cast<const __half*>(desc->q),
+        desc->k_cache,
+        desc->v_cache,
+        static_cast<const float*>(desc->k_scales),
+        static_cast<const float*>(desc->v_scales),
+        desc->block_table,
+        desc->seq_lens,
+        desc->query_start_loc,
+        static_cast<__half*>(desc->output),
+        partial_o,
+        partial_lse,
+        desc->max_blocks_per_seq,
+        desc->num_q_heads,
+        desc->num_kv_heads,
+        desc->block_size,
+        desc->sliding_window,
+        desc->softmax_scale,
+        desc->is_causal,
+        num_splits};
+    st = onecat::sm75::launch_paged_gqa_decode<kHeadDim, kCodec>(grid, args,
+                                                                 cu_stream);
+  } else
+#endif
+  {
+    flash_v100_paged_gqa_decode_kernel<kHeadDim, kCodec>
+        <<<grid, 128, 0, cu_stream>>>(
+            static_cast<const __half*>(desc->q), desc->k_cache, desc->v_cache,
+            static_cast<const float*>(desc->k_scales),
+            static_cast<const float*>(desc->v_scales), desc->block_table,
+            desc->seq_lens, desc->query_start_loc,
+            static_cast<__half*>(desc->output), partial_o, partial_lse,
+            desc->max_blocks_per_seq, desc->num_q_heads, desc->num_kv_heads,
+            desc->block_size, desc->sliding_window, desc->softmax_scale,
+            desc->is_causal, num_splits);
+    st = onecat::detail::check_cuda(cudaGetLastError(),
+                                    "onecat_paged_attention(gqa_decode)");
+  }
   if (st != ONECAT_OK) {
     return st;
   }
