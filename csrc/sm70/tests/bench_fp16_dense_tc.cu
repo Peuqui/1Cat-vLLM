@@ -63,6 +63,9 @@ constexpr int kCallsPerGraph = 84;
 constexpr double kReferenceProducts = 2e8;
 // FP32 accumulation over K products on top of the half-ulp rounding of the output.
 constexpr double kAccumulationMargin = 2.0;
+// Bytes behind each output that a call must leave untouched (a 16-row tile of a kernel that
+// lost its column guard writes up to 15 elements of FP32 past the end of the last token).
+constexpr size_t kOutputGuardBytes = 256;
 
 struct Rng {
   uint64_t s;
@@ -217,7 +220,7 @@ Case build_case(OnecatSession session, OnecatStream stream, const Shape& sh, int
   const size_t out_elems = static_cast<size_t>(m) * sh.n;
   const size_t out_bytes = out_elems * (sh.out_fp32 ? sizeof(float) : sizeof(__half));
   void* d_out = nullptr;
-  CHECK_CU(cudaMalloc(&d_out, out_bytes));
+  CHECK_CU(cudaMalloc(&d_out, out_bytes + kOutputGuardBytes));
 
   Case c;
   c.name = std::string(sh.name) + " M=" + std::to_string(m) + " N=" + std::to_string(sh.n) +
@@ -238,10 +241,13 @@ Case build_case(OnecatSession session, OnecatStream stream, const Shape& sh, int
     d.accumulate_fp32 = sh.accumulate_fp32;
     CHECK_OK(onecat_gemm_fp16(session, &d, stream));
   };
-  c.clear_output = [=] { CHECK_CU(cudaMemset(d_out, 0xFF, out_bytes)); };
+  c.clear_output = [=] { CHECK_CU(cudaMemset(d_out, 0xFF, out_bytes + kOutputGuardBytes)); };
   c.verify = [=, &w, x = std::move(x)]() -> std::string {
-    std::vector<uint8_t> out(out_bytes);
-    CHECK_CU(cudaMemcpy(out.data(), d_out, out_bytes, cudaMemcpyDeviceToHost));
+    std::vector<uint8_t> out(out_bytes + kOutputGuardBytes);
+    CHECK_CU(cudaMemcpy(out.data(), d_out, out.size(), cudaMemcpyDeviceToHost));
+    for (size_t i = out_bytes; i < out.size(); ++i) {
+      if (out[i] != 0xFF) return "wrote behind the output  FAILED";
+    }
     const int stride =
         std::max(1, static_cast<int>(static_cast<double>(out_elems) * sh.k / kReferenceProducts));
     std::vector<double> ref(out_elems, 0.0);
