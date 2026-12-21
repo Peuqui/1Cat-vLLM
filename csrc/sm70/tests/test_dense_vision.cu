@@ -25,6 +25,13 @@ struct Fixture {
   half gamma[257], mod[9 * 257];
 };
 
+// The test fills and clears device buffers with cudaMemcpy / cudaMemset on the legacy
+// default stream; a memset or a pageable upload can return before the device has executed it.
+// The session compute stream is non-blocking and does not wait for the default stream, so a
+// kernel launched on it can run before such a write lands: it reads stale input or has its
+// output overwritten. Called before every library call that follows default-stream writes.
+cudaError_t drain_default_stream() { return cudaDeviceSynchronize(); }
+
 float det_val(int idx) {
   uint32_t h = static_cast<uint32_t>(idx) * 2654435761u;
   h ^= h >> 16;
@@ -177,7 +184,7 @@ bool check_sdpa_case(OnecatSession session, OnecatStream stream, int batch,
   }
   // Ensure default-stream H2D copies complete before launching on the
   // non-blocking session compute stream.
-  cudaDeviceSynchronize();
+  if (drain_default_stream() != cudaSuccess) return false;
   OnecatStatus st = onecat_vision_dense_sdpa(
       session, d_in, d_qw, d_kw, d_rope, d_qkv, d_scores, d_out, batch, seq,
       heads, kv, dim, pairs, 1e-5f, interleaved, causal, stream);
@@ -269,6 +276,7 @@ int main() {
                      cudaMemcpyHostToDevice) == cudaSuccess);
     CHECK(cudaMemcpy(dm, hmod.data(), hmod.size() * 2,
                      cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(drain_default_stream() == cudaSuccess);
     CHECK(onecat_vision_segment_rms(dx, dg, dm, dy, 3, w, 1, 1e-5f, stream) ==
           ONECAT_OK);
     CHECK(onecat_vision_segment_add(dy, dx, dm + 2 * w, 3, w, 1, stream) ==
@@ -367,6 +375,7 @@ int main() {
     desc.prefix = prefix;
     desc.eps = 1e-5f;
     desc.sp_residual = false;
+    CHECK(drain_default_stream() == cudaSuccess);
     CHECK(onecat_comm_all_reduce_segment_rms_fp16(nullptr, &desc, stream) ==
           ONECAT_OK);
     CHECK(onecat_stream_sync(stream) == ONECAT_OK);
@@ -462,6 +471,8 @@ int main() {
                    cudaMemcpyHostToDevice);
         cudaMemcpy(d_mod[r], h_mod.data(), h_mod.size() * 2,
                    cudaMemcpyHostToDevice);
+        // Device r is current: both all-reduce steps below run on its compute stream.
+        if (drain_default_stream() != cudaSuccess) std::abort();
       }
       // Step 1: Fused AR + add + norm (SP when sp_mode, fallback when !sp_mode)
       {
@@ -580,6 +591,8 @@ int main() {
                      cudaMemcpyHostToDevice);
           cudaMemcpy(dm[r], big_mod.data(), big_mod.size() * 2,
                      cudaMemcpyHostToDevice);
+          // Device r is current: its thread runs the all-reduce on the compute stream.
+          if (drain_default_stream() != cudaSuccess) std::abort();
         }
         std::vector<std::thread> ths;
         for (int r = 0; r < W; ++r) {
@@ -688,6 +701,7 @@ int main() {
           cudaSuccess);
     CHECK(cudaMemcpy(dslots, hslots.data(), hslots.size() * 4,
                      cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(drain_default_stream() == cudaSuccess);
     CHECK(onecat_vision_indexed_segment_rms(dx, dg, dm, dslots, dout, kRows, kH,
                                             6, 1e-6f, stream) == ONECAT_OK);
     CHECK(onecat_stream_sync(stream) == ONECAT_OK);
@@ -745,6 +759,7 @@ int main() {
     gnd.num_groups = kG;
     gnd.eps = 1e-6f;
     gnd.apply_silu = true;
+    CHECK(drain_default_stream() == cudaSuccess);
     CHECK(onecat_vision_temporal_gn_silu_fp16(&gnd, stream) == ONECAT_OK);
     CHECK(onecat_stream_sync(stream) == ONECAT_OK);
     CHECK(cudaMemcpy(gno.data(), dgno, kN * 2, cudaMemcpyDeviceToHost) ==
@@ -802,6 +817,7 @@ int main() {
           cudaSuccess);
     CHECK(cudaMemcpy(dab, ab.data(), ab.size() * 4, cudaMemcpyHostToDevice) ==
           cudaSuccess);
+    CHECK(drain_default_stream() == cudaSuccess);
     CHECK(onecat_audio_snake_f32(dax, daa, dab, dao, kAb, kAc, kAl, true,
                                  stream) == ONECAT_OK);
     CHECK(onecat_stream_sync(stream) == ONECAT_OK);
@@ -863,6 +879,7 @@ int main() {
     cd.groups = 1;
     cd.replicate_pad = false;
     cd.residual_add = false;
+    CHECK(drain_default_stream() == cudaSuccess);
     CHECK(onecat_audio_conv1d_f32(session, &cd, stream) == ONECAT_OK);
     CHECK(onecat_stream_sync(stream) == ONECAT_OK);
     CHECK(cudaMemcpy(co.data(), dco, co.size() * 4, cudaMemcpyDeviceToHost) ==
@@ -927,6 +944,7 @@ int main() {
       pd.pad_w_right = 1;
       pd.out_row_start = 0;
       pd.out_row_count = kOutRows;
+      CHECK(drain_default_stream() == cudaSuccess);
       CHECK(onecat_vision_pad3d_im2col_fp16(&pd, stream) == ONECAT_OK);
       CHECK(onecat_stream_sync(stream) == ONECAT_OK);
       CHECK(cudaMemcpy(pout.data(), dpout, pout.size() * 2,
@@ -990,6 +1008,7 @@ int main() {
                        cudaMemcpyHostToDevice) == cudaSuccess);
       CHECK(cudaMemcpy(drope, hrope.data(), hrope.size() * 4,
                        cudaMemcpyHostToDevice) == cudaSuccess);
+      CHECK(drain_default_stream() == cudaSuccess);
       CHECK(onecat_vision_tail_query_sdpa_fp16(dqkv, drope, dout, kSeq, kTail,
                                                kHeads, kDim, kPairs, 1e-5f,
                                                stream) == ONECAT_OK);
