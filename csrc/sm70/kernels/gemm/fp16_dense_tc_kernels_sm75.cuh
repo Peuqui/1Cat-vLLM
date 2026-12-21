@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
+// The kernel of the FP16 tensor-core decode GEMM on Turing (design: fp16_dense_tc.h), with the CTA
+// shape as template parameters. Included by fp16_dense_tc_sm75.cu (the launches).
+// STRICT HYGIENE: Zero Torch / Python / getenv. lmem == 0.
+//
+// Turing fragment mapping (mma.m16n8k8, helpers: ../common/mma_sm75.cuh): the weights are the
+// operand A (16 weight rows per MMA), the activations the operand B (8 tokens per MMA), as on
+// Volta. Lane (g, t) of a warp (g = lane / 4, t = lane % 4) supplies weight rows g and g + 8 and
+// token g. Its fragments pair K positions (2t, 2t + 1) of each 8-K MMA step; here lane t instead
+// reads 16 consecutive K of a 64-K window (two 16-byte loads per row) and MMA step s takes the
+// s-th half2 of each load. The K positions of weights and activations are permuted the same way,
+// and the sum over K does not depend on the order of its terms, so the product is unchanged while
+// every load is a full 16-byte vector of one row.
+#pragma once
+
+#include <cuda_fp16.h>
+
+#include <cstdint>
+
+#include "../common/mma_sm75.cuh"
+#include "../common/sm70_common.cuh"
+#include "fp16_dense_tc.h"
+
+namespace onecat::sm70::fp16_detail {
+namespace {  // internal linkage: every includer holds its own instantiations
+
+inline constexpr int kTcTokenGroup = 8;  // tokens one MMA column group serves
+inline constexpr int kTcRowTile = 16;    // weight rows one warp's MMA covers (and one CTA serves)
+
+// acc += A(16 rows x 32 K) * B(32 K x 8 tokens) for the 16 K one lane holds per row: `w_lo` is
+// row g, `w_hi` row g + 8, `x` token g; four m16n8k8 steps, each over the s-th half2 of the loads.
+__device__ __forceinline__ void mma_k16_sm75(float (&acc)[4], const uint4 w_lo, const uint4 w_hi,
+                                             const uint4 x) {
+  onecat::sm75::mma_m16n8k8_f16_f32(acc, w_lo.x, w_hi.x, x.x);
+  onecat::sm75::mma_m16n8k8_f16_f32(acc, w_lo.y, w_hi.y, x.y);
+  onecat::sm75::mma_m16n8k8_f16_f32(acc, w_lo.z, w_hi.z, x.z);
+  onecat::sm75::mma_m16n8k8_f16_f32(acc, w_lo.w, w_hi.w, x.w);
+}
+
+// Warps: warps splitting K; kWindowsPerStep: 64-K windows a warp loads before it computes (the
+// memory-level parallelism of the weight stream); kOutFp32: FP32 output (else FP16). One 16-row
+// tile of weights and the eight tokens of one MMA column group per CTA.
+template <int Warps, int kWindowsPerStep, bool kOutFp32>
+__global__ __launch_bounds__(Warps * 32, onecat::sm70::min_blocks_per_sm(Warps * 32, 16 / Warps))
+    void fp16_tc_kernel_sm75(const half* __restrict__ weight, const half* __restrict__ input,
+                             void* __restrict__ output, int m, int n, int k, float alpha) {
+  __shared__ float partials[Warps][kTcTokenGroup][kTcRowTile + 1];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int windows = k / kTcKWindow;
+  const int row0 = static_cast<int>(blockIdx.x) * kTcRowTile;
+
+  // Own weight rows g and g + 8 (operand A) and own token g (operand B); the 16-K slice of this
+  // lane is two 16-byte loads per row.
+  const int row_lo = min(row0 + g, n - 1);
+  const int row_hi = min(row0 + g + 8, n - 1);
+  const uint4* w_lo_ptr =
+      reinterpret_cast<const uint4*>(weight + static_cast<size_t>(row_lo) * k) + 2 * t;
+  const uint4* w_hi_ptr =
+      reinterpret_cast<const uint4*>(weight + static_cast<size_t>(row_hi) * k) + 2 * t;
+  const int token = min(g, m - 1);
+  const uint4* x_ptr =
+      reinterpret_cast<const uint4*>(input + static_cast<size_t>(token) * k) + 2 * t;
+
+  // Two accumulators (the two 16-byte loads of a window) so consecutive MMAs do not wait for each
+  // other.
+  float acc_a[4] = {0.f, 0.f, 0.f, 0.f};
+  float acc_b[4] = {0.f, 0.f, 0.f, 0.f};
+  for (int window0 = warp * kWindowsPerStep; window0 < windows;
+       window0 += Warps * kWindowsPerStep) {
+    uint4 w_lo[kWindowsPerStep][2], w_hi[kWindowsPerStep][2], xv[kWindowsPerStep][2];
+#pragma unroll
+    for (int u = 0; u < kWindowsPerStep; ++u) {
+      const int window = window0 + u;
+      if (window < windows) {
+        w_lo[u][0] = __ldcs(w_lo_ptr + 8 * window);
+        w_lo[u][1] = __ldcs(w_lo_ptr + 8 * window + 1);
+        w_hi[u][0] = __ldcs(w_hi_ptr + 8 * window);
+        w_hi[u][1] = __ldcs(w_hi_ptr + 8 * window + 1);
+        xv[u][0] = __ldg(x_ptr + 8 * window);
+        xv[u][1] = __ldg(x_ptr + 8 * window + 1);
+      } else {
+        w_lo[u][0] = w_lo[u][1] = w_hi[u][0] = w_hi[u][1] = make_uint4(0, 0, 0, 0);
+        xv[u][0] = xv[u][1] = make_uint4(0, 0, 0, 0);
+      }
+    }
+#pragma unroll
+    for (int u = 0; u < kWindowsPerStep; ++u) {
+      mma_k16_sm75(acc_a, w_lo[u][0], w_hi[u][0], xv[u][0]);
+      mma_k16_sm75(acc_b, w_lo[u][1], w_hi[u][1], xv[u][1]);
+    }
+  }
+
+  // C fragment: c0, c1 = rows g, tokens 2t, 2t + 1; c2, c3 = the same tokens of row g + 8. Sum
+  // the two accumulators, then the warps.
+  partials[warp][2 * t][g] = acc_a[0] + acc_b[0];
+  partials[warp][2 * t + 1][g] = acc_a[1] + acc_b[1];
+  partials[warp][2 * t][g + 8] = acc_a[2] + acc_b[2];
+  partials[warp][2 * t + 1][g + 8] = acc_a[3] + acc_b[3];
+  __syncthreads();
+  for (int e = tid; e < kTcTokenGroup * kTcRowTile; e += Warps * 32) {
+    const int out_token = e / kTcRowTile;
+    const int row = e % kTcRowTile;
+    const int col = row0 + row;
+    if (out_token < m && col < n) {
+      float sum = 0.0f;
+#pragma unroll
+      for (int w = 0; w < Warps; ++w) sum += partials[w][out_token][row];
+      if constexpr (kOutFp32) {
+        static_cast<float*>(output)[static_cast<size_t>(out_token) * n + col] = alpha * sum;
+      } else {
+        static_cast<half*>(output)[static_cast<size_t>(out_token) * n + col] =
+            __float2half_rn(alpha * sum);
+      }
+    }
+  }
+}
+
+// Launches of a call (`desc` as OnecatGemmFp16Desc: a = activations, b = weights).
+template <int Warps, int kWindowsPerStep>
+OnecatStatus launch_fp16_tc_kernel_sm75(const OnecatGemmFp16Desc* desc, cudaStream_t stream) {
+  const unsigned grid = static_cast<unsigned>(onecat::sm70::ceil_div(desc->n, kTcRowTile));
+  const auto* weight = static_cast<const half*>(desc->b);
+  const auto* input = static_cast<const half*>(desc->a);
+  if (desc->out_fp32) {
+    fp16_tc_kernel_sm75<Warps, kWindowsPerStep, true><<<grid, Warps * 32, 0, stream>>>(
+        weight, input, desc->c, desc->m, desc->n, desc->k, desc->alpha);
+  } else {
+    fp16_tc_kernel_sm75<Warps, kWindowsPerStep, false><<<grid, Warps * 32, 0, stream>>>(
+        weight, input, desc->c, desc->m, desc->n, desc->k, desc->alpha);
+  }
+  return onecat::sm70::check_kernel_launch("fp16_tc_kernel_sm75");
+}
+
+}  // namespace
+}  // namespace onecat::sm70::fp16_detail

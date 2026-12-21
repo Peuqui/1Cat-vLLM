@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.3.0 — FP16 decode GEMM of 2..8 tokens (SM70 real silicon): check and benchmark.
+// 1Cat-vLLM 2.3.0 — FP16 decode GEMM of 1..8 tokens (SM70 / SM75 real silicon): check and benchmark.
 //
 // onecat_gemm_fp16 over the FP16 projections of the models (Qwen4-35B-A3B, DeepSeek-V4.1,
-// GLM-5.3, Qwen3.8-27B, a dense layer) at M = 2..8 rows: every call is judged against a double
+// GLM-5.3, Qwen3.8-27B, a dense layer) at M = 1..8 rows: every call is judged against a double
 // precision host reference (half an FP16 ulp of every result for FP16 output, the FP32
 // accumulation for FP32 output), and timed as a CUDA graph of calls over rotating copies of the
 // weights (the weight stream, not the L2, is what the decode GEMM costs).
@@ -177,9 +177,19 @@ const Shape kShapes[] = {
     {"N 1001 (not a multiple of 8), K 1536", 1001, 1536, false, 1.0f},
     {"glm kda bfg_a, accumulate_fp32 off", 320, 4096, false, 1.0f, false},
     {"dsv4.1 router, accumulate_fp32 off", 256, 4096, true, 1.0f, false},
+    // Edges of the tensor-core route: one K window, an output tile (8 or 16 rows) that is empty
+    // or half empty, a long K split over 16 warps with and without FP32 accumulation requested.
+    {"one K window (K 64)", 96, 64, false, 1.0f},
+    {"N 1000 (last 16-row tile half empty)", 1000, 1536, false, 1.0f},
+    {"N 1001, accumulate_fp32 off", 1001, 1536, false, 1.0f, false},
+    {"N 1017 (not a multiple of 8), K 3072", 1017, 3072, false, 1.0f},
+    {"long K 16384, accumulate_fp32 off", 320, 16384, false, 1.0f, false},
+    {"fp32 output, N 1001, alpha 0.5", 1001, 1536, true, 0.5f},
 };
 
-constexpr int kRows[] = {2, 3, 4, 5, 6, 7, 8};
+// M = 1 is not served by the tensor cores (one token wastes seven of the eight MMA columns); it
+// keeps the CUDA-core GEMV and must stay in bound next to the calls that are.
+constexpr int kRows[] = {1, 2, 3, 4, 5, 6, 7, 8};
 
 Case build_case(OnecatSession session, OnecatStream stream, const Shape& sh, int m) {
   const size_t weight_elems = static_cast<size_t>(sh.n) * sh.k;
