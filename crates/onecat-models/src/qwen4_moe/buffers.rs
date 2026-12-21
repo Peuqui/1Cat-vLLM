@@ -568,9 +568,9 @@ pub(super) fn alloc_kv_and_gdn_caches(
         min_kv_tokens_for_ctx: plan.max_context,
     };
     let post_kv_headroom = post_kv_physical_headroom_bytes(&budget_args);
-    if let Ok(info) = onecat_ops::runtime::device_query(sess.device_id()) {
+    if let Ok(free_vram_bytes) = onecat_ops::runtime::device_free_vram(sess.device_id()) {
         let cap = (arena.manifest.arena_bytes as usize)
-            .saturating_add((info.free_vram_bytes as usize).saturating_sub(post_kv_headroom));
+            .saturating_add((free_vram_bytes as usize).saturating_sub(post_kv_headroom));
         budget_args.usable_vram_bytes = budget_args.usable_vram_bytes.min(cap);
     }
     let mut budget = compute_qwen4_kv_budget(&budget_args);

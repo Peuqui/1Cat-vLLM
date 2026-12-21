@@ -663,7 +663,7 @@ mod tests {
             sm_clock_mhz: 1530,
             mem_clock_mhz: 877,
             total_vram_bytes: 32 << 30,
-            free_vram_bytes: 31 << 30,
+            free_vram_bytes: Some(31 << 30),
             nvlink_peers_mask: 0,
             ecc_uncorrected: 0,
             name: format!("gpu{device_id}"),

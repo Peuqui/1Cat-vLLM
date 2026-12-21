@@ -11,7 +11,7 @@ use onecat_ops::comm as ops_comm;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, Event, GraphCache, HostMutPtr, HostPtr, OnecatDtype,
-    OnecatStream, Session, device_query,
+    OnecatStream, Session, device_free_vram,
 };
 use onecat_plan::AccelerationProfile;
 
@@ -696,7 +696,7 @@ impl ModelRunner for Mistral5Rank {
         } else {
             (0, 0)
         };
-        let live_free = device_query(sess.device_id())?.free_vram_bytes as usize;
+        let live_free = device_free_vram(sess.device_id())? as usize;
         let [min_pre, min_live, max_q8, max_q4_tot, max_floor] = comm_sync_vram_bounds(
             sess,
             Some(comm_ref),
@@ -729,7 +729,7 @@ impl ModelRunner for Mistral5Rank {
         } else {
             estimate_static_m8_bytes(&self.shared.weights, m8_dims)
         };
-        let live_after_qpn = device_query(sess.device_id())?.free_vram_bytes as usize;
+        let live_after_qpn = device_free_vram(sess.device_id())? as usize;
         let [min_pre_m8, min_live_m8, max_est_m8, _, max_floor_m8] = comm_sync_vram_bounds(
             sess,
             Some(comm_ref),

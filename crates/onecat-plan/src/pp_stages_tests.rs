@@ -20,7 +20,7 @@ fn v100(id: i32, total_gib: u64, free_gib: u64) -> DeviceInfo {
         sm_clock_mhz: 1530,
         mem_clock_mhz: 877,
         total_vram_bytes: total_gib * GIB,
-        free_vram_bytes: free_gib * GIB,
+        free_vram_bytes: Some(free_gib * GIB),
         nvlink_peers_mask: 0,
         ecc_uncorrected: 0,
         name: "Tesla V100-SXM2-32GB".to_string(),
@@ -254,6 +254,21 @@ fn stages_plan_from_total_vram_so_every_process_computes_the_same_plan() {
         quiet.pp_stages.unwrap().layer_counts(),
         busy.pp_stages.unwrap().layer_counts()
     );
+}
+
+#[test]
+fn a_single_process_refuses_a_card_whose_free_vram_was_not_measured() {
+    let model = deepseek_config().unwrap();
+    let config = pipeline_config(1);
+    let mut unmeasured = cards(&[31, 31, 31, 31]);
+    unmeasured[2].free_vram_bytes = None;
+    let err = crate::plan::resolve_on_volta(&config, &unmeasured, &model)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("free VRAM of GPU 2 was not measured"), "{err}");
+    // A pipeline plans from total VRAM and never reads the free memory of the cards.
+    let pipeline = pipeline_config(4);
+    assert!(crate::plan::resolve_on_volta(&pipeline, &unmeasured, &model).is_ok());
 }
 
 #[test]

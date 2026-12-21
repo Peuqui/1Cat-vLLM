@@ -8,7 +8,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::mla as ops_mla;
 use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, Event, HostMutPtr, HostPtr, OnecatKvCodec, OnecatStream,
-    PinnedBuf, Session, device_query,
+    PinnedBuf, Session, device_free_vram, device_query,
 };
 use onecat_plan::{KvCodecKind, ModelConfig, SM70ExecutionPlan, VramBudget};
 use tracing::{info, warn};
@@ -567,7 +567,7 @@ pub(super) fn alloc_mistral5_runtime(
     )?;
     // TP=1 initializes QPN8/QPN4 immediately; TP>1 defers to `warmup_comm` with cross-rank VRAM sync.
     if tp_size <= 1 && lm_head.is_active() {
-        let lm_free = device_query(sess.device_id())?.free_vram_bytes as usize;
+        let lm_free = device_free_vram(sess.device_id())? as usize;
         let (qpn8, qpn4) = qpn8_qpn4_bytes(weights.vocab_local, hidden as i32);
         if qpn8 > 0 && lm_free >= qpn8.saturating_add(2 * GIB) {
             lm_head.init_qpn8_qpn4_heads(sess, lm_free >= qpn8 + qpn4 + 2 * GIB, stream)?;
@@ -635,7 +635,7 @@ pub(super) fn alloc_mistral5_runtime(
         .saturating_mul(blk_b.bytes_per_phys_block);
     // Reserve deferred `warmup_comm` allocations (`down_rep`, static M8, QPN8/QPN4) BEFORE both
     // GDP prefix-slot sizing AND DSA KV sizing so neither steals warmup headroom.
-    let pre_kv_free = device_query(sess.device_id())?.free_vram_bytes as usize;
+    let pre_kv_free = device_free_vram(sess.device_id())? as usize;
     let warmup_res = compute_warmup_vram_reserve(
         weights,
         model_cfg,
@@ -684,7 +684,7 @@ pub(super) fn alloc_mistral5_runtime(
 
     let vision_res = usize::from(has_vision) * MISTRAL5_VISION_SCRATCH_RESERVE_BYTES;
     let kv_layout = compute_dsa_kv_block_layout(DsaKvLayoutArgs {
-        free_vram_bytes: device_query(sess.device_id())?.free_vram_bytes as usize,
+        free_vram_bytes: device_free_vram(sess.device_id())? as usize,
         safety_margin_bytes: KV_SAFETY_MARGIN_BYTES
             + step_io_res
             + mtp_res

@@ -20,8 +20,8 @@ use std::sync::Arc;
 use anyhow::Result;
 use clap::Parser;
 use onecat_engine::OnecatEngine;
-use onecat_ops::{probe_all_devices, query_backend_info};
-use onecat_plan::{EngineConfig, HostMemory, KvCodecKind};
+use onecat_ops::query_backend_info;
+use onecat_plan::{EngineConfig, HostMemory, KvCodecKind, SM70ExecutionPlan};
 use onecat_weights::RebalanceStageRequest;
 use tracing_subscriber::EnvFilter;
 
@@ -230,7 +230,7 @@ async fn main() -> Result<()> {
                 spec_dynamic: !no_spec_dynamic,
                 ..defaults
             };
-            let hw = probe_all_devices()?;
+            let hw = SM70ExecutionPlan::probe_devices(&cfg)?;
             let plan = resolve_preflight_plan_with_scheduler(
                 &pre,
                 cfg,
@@ -329,7 +329,7 @@ async fn main() -> Result<()> {
                     spec_dynamic: !no_spec_dynamic,
                     ..defaults.clone()
                 };
-                let hw = probe_all_devices()?;
+                let hw = SM70ExecutionPlan::probe_devices(&pre_cfg)?;
                 resolve_preflight_plan_with_scheduler(
                     &pre,
                     pre_cfg,
@@ -502,7 +502,7 @@ async fn main() -> Result<()> {
                     spec_dynamic: !no_spec_dynamic,
                     ..defaults.clone()
                 };
-                let hw = probe_all_devices()?;
+                let hw = SM70ExecutionPlan::probe_devices(&pre_cfg)?;
                 resolve_preflight_plan_with_scheduler(
                     &pre,
                     pre_cfg,
