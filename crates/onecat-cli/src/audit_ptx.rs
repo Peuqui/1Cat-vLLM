@@ -31,6 +31,10 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "skinny_moe",
     "v41",
     "gdn_chunk",
+    // The Turing INT8 indexer scorer (`mla_indexer_v4_sm75.cu`) holds the dequantised key fragments
+    // of a 128-key tile (64 registers) next to the 32 accumulators and the Q fragments of 32 heads.
+    // The Volta scorer kernels of the same entry (`mla_index_score_int8_*`) do not match this name.
+    "mla_index_score_mode",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

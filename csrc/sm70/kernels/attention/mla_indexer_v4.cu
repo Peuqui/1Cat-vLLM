@@ -3,36 +3,22 @@
 // 1Cat-vLLM 2.3.0 — L2 Attention: DCP-Sharded INT8 HMMA884 MLA Indexer Scorer
 // (Mode A Full DCP + Mode B Candidate Block Pruning 2048x8, SM70 Volta AOT).
 // Local/Global Radix Top-K live in `mla_indexer_topk.cu`.
+// The Turing library (ONECAT_TARGET_SM75) scores with the mma.m16n8k8 kernels of
+// `mla_indexer_v4_sm75.cu` instead: the scorers below never launch there.
 // STRICT HYGIENE: Zero Torch / Python / getenv, lmem == 0 on SM70.
 
 #include "kernels/attention/mla_common.cuh"
+#include "kernels/attention/mla_indexer_v4_common.cuh"
+#if defined(ONECAT_TARGET_SM75)
+#include "kernels/attention/mla_indexer_v4_sm75.h"
+#endif
 #include <atomic>
 
 namespace {
 
-__host__ __device__ __forceinline__ int32_t idx_dcp_pow2_shift(int32_t x) {
-  int32_t s = 0;
-  while ((1 << s) < x && s < 16) {
-    ++s;
-  }
-  return s;
-}
-
-__device__ __forceinline__ int32_t idx_dcp_filter_block(
-    int32_t vb, int32_t dcp_mask, int32_t dcp_shift, int32_t dcp_rank,
-    int32_t virtual_dummy_block, int32_t phys_dummy_block) {
-  if (vb < 0) return -1;
-  if (virtual_dummy_block > 0 && vb == virtual_dummy_block) {
-    return phys_dummy_block;
-  }
-  if (dcp_mask == 0) return vb;
-  if ((vb & dcp_mask) == dcp_rank) return vb >> dcp_shift;
-  return -1;
-}
-
-__device__ __forceinline__ __half idx_neg_inf_half() {
-  return __ushort_as_half(0xFC00u);
-}
+using onecat::mla_index::idx_dcp_filter_block;
+using onecat::mla_index::idx_dcp_pow2_shift;
+using onecat::mla_index::idx_neg_inf_half;
 
 #define MLA_IDX4_MMA_8N8K4(C, A0, A1, B0, B1)                       \
   asm volatile(                                                     \
@@ -1307,6 +1293,9 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
     const dim3 grid(
         static_cast<unsigned int>(std::min<int32_t>(max_x, target_x)),
         static_cast<unsigned int>(std::min<int32_t>(desc->num_rows, 65535)));
+#if defined(ONECAT_TARGET_SM75)
+    return onecat::sm75::mla_index_score_mode_b_launch(*desc, grid, cu_stream);
+#else
     auto launch_b = [&](auto fn) {
       fn<<<grid, 256, 0, cu_stream>>>(
           static_cast<const __half*>(desc->q_idx_fp16),
@@ -1328,6 +1317,7 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
     }
     return onecat::detail::check_cuda(
         cudaGetLastError(), "onecat_attn_mla_index_score_int8_dcp(mode_b)");
+#endif
   }
 
   // Mode A Step 0: Compact DCP-owned logical blocks per sequence (skip when reused!).
@@ -1346,6 +1336,7 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
     if (st != ONECAT_OK) return st;
   }
 
+#if !defined(ONECAT_TARGET_SM75)
   static std::atomic<uint32_t> mode_a_carve_mask{0u};
   const uint32_t dbit =
       (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
@@ -1379,12 +1370,11 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
       mode_a_carve_mask.fetch_or(dbit, std::memory_order_relaxed);
     }
   }
+#endif
 
   // Split Y per sequence for multi-seq decode (M<=64) so each CTA loads `ks` ONCE;
   // for H=4 fast path with M<=16, raise gx cap to 320 so 128K-135K owned keys
   // (<=264 tiles of 128) run 1 tile/CTA with zero 2nd-wave tail imbalance!
-  const bool use_h4_fast =
-      (desc->idx_heads == 4 && (q_layout == 0 || dcp_size <= 1));
   const int32_t t_tile =
       (desc->num_rows <= 64 && desc->num_seqs > 1)
           ? std::max<int32_t>(
@@ -1399,6 +1389,11 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
   const int32_t gy = std::max<int32_t>(
       1, std::min<int32_t>((desc->num_rows + t_tile - 1) / t_tile, 65535));
   const dim3 grid(static_cast<unsigned int>(gx), static_cast<unsigned int>(gy));
+#if defined(ONECAT_TARGET_SM75)
+  return onecat::sm75::mla_index_score_mode_a_launch(*desc, grid, t_tile, cu_stream);
+#else
+  const bool use_h4_fast =
+      (desc->idx_heads == 4 && (q_layout == 0 || dcp_size <= 1));
   const bool emit_bm = (desc->out_blk_max_fp16 != nullptr);
   auto launch_a = [&](auto fn, __half* bm_ptr) {
     fn<<<grid, 256, 0, cu_stream>>>(
@@ -1428,6 +1423,7 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
   }
   return onecat::detail::check_cuda(
       cudaGetLastError(), "onecat_attn_mla_index_score_int8_dcp(mode_a)");
+#endif
 }
 
 }  // extern "C"
