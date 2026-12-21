@@ -72,7 +72,8 @@ pub(crate) struct SchedulerCliArgs {
     pub(crate) phase_separated_only: bool,
     /// Minimum prefill chunk length (tokens) that runs as two overlapped micro-batches (0 disables;
     /// otherwise at least 128 and at most --prefill-chunk). Needs --tp 2 on a host-mapped group (no
-    /// peer access) and a model that runs it (Qwen4 with hyper-connections); rejected with --pp > 1,
+    /// peer access) and a model that runs it (Qwen4 with hyper-connections, Qwen3.5/3.8 dense with
+    /// GDN layers); rejected with --pp > 1,
     /// decode context parallelism, DFlash2, the active-sparse tiered host KV, a sharded --qsa-index
     /// and the Mini-PD prefill lane. Costs KV cache for a layers-only runner of half the chunk
     /// (prefix snapshot slots stay), plus one more communicator per rank.

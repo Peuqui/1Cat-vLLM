@@ -636,7 +636,7 @@ pub fn start_rank_sidecar_prefetch(
 pub fn uses_prefill_partner(model_cfg: &ModelConfig) -> bool {
     match model_cfg.family {
         ModelFamily::Qwen4Moe => true,
-        ModelFamily::Qwen35Dense => false,
+        ModelFamily::Qwen35Dense => model_cfg.num_gdn_layers() > 0,
         ModelFamily::Inkling2
         | ModelFamily::DeepseekV41
         | ModelFamily::Gemma4
@@ -660,7 +660,7 @@ pub fn build_model_runner(
                 let runner = LlamaQwenRank::new(sess, arena, model_cfg, plan, rank)?;
                 Ok(Box::new(runner))
             } else {
-                let runner = Qwen35DenseRank::new(sess, arena, model_cfg, plan, rank)?;
+                let runner = Qwen35DenseRank::new(sess, arena, model_cfg, plan, rank, partner)?;
                 Ok(Box::new(runner))
             }
         }
@@ -690,3 +690,7 @@ pub fn build_model_runner(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "prefill_partner_family_tests.rs"]
+mod prefill_partner_family_tests;

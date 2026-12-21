@@ -254,32 +254,9 @@ impl PrefillLanePlan {
                     config.max_concurrency.clamp(DEFAULT_MAX_CONCURRENT_JOBS, 8);
                 plan.chunk_restricted = 2048.min(plan.chunk_full);
             }
-            // Dense hybrid models at TP=1/TP=2 (e.g., 27B `inter_local=17408/8704`) allocate a
-            // second `Qwen35Scratch` on the Prefill Lane whose `d_workspace` + activations exceed
-            // the 256 MiB baseline (`~550 MiB` at TP=2, `~980 MiB` at TP=1). Reserve the real
-            // lane scratch footprint so KV budgeting never over-allocates and OOMs.
             let tp = config.tp_size.max(1);
-            let h = model_cfg.hidden_size;
-            let inter_local = model_cfg.intermediate_size / tp;
-            let max_t = plan.chunk_full.max(1);
-            let lane_largest_w = (2 * inter_local).max(h).saturating_mul(h).saturating_mul(2);
-            let lane_fused_gu = max_t.saturating_mul(2 * inter_local).saturating_mul(2);
-            let lane_ws = lane_largest_w
-                .saturating_add(lane_fused_gu)
-                .saturating_add(4 * 1024 * 1024)
-                .max(32 * 1024 * 1024);
-            let lane_acts = max_t
-                .saturating_mul(
-                    6usize
-                        .saturating_mul(h)
-                        .saturating_add(5usize.saturating_mul(inter_local)),
-                )
-                .saturating_mul(2);
-            let lane_scratch = LANE_ACTIVATION_SCRATCH_BYTES.max(lane_ws.saturating_add(lane_acts));
-            let comm_bytes = if tp > 1 { LANE_COMM_STAGING_BYTES } else { 0 };
-            plan.estimated_vram_reserve_bytes = lane_scratch
-                .saturating_add(comm_bytes)
-                .saturating_add(LANE_CUBLAS_HANDLE_BYTES);
+            plan.estimated_vram_reserve_bytes =
+                estimate_dense_lane_reserve_bytes(tp, model_cfg, plan.chunk_full);
             let min_required = (plan.estimated_vram_reserve_bytes as u64)
                 .saturating_add(MIN_KV_HEADROOM_BYTES as u64);
             if post_weights_free_vram_bytes < min_required {
@@ -402,6 +379,32 @@ impl PrefillLanePlan {
             )
         }
     }
+}
+
+/// Per-rank VRAM of the dense prefill lane runner (a second `Qwen35Scratch`) for `max_chunk_tokens`.
+pub fn estimate_dense_lane_reserve_bytes(
+    tp_size: usize,
+    model_cfg: &ModelConfig,
+    max_chunk_tokens: usize,
+) -> usize {
+    let tp = tp_size.max(1);
+    let h = model_cfg.hidden_size;
+    let inter_local = model_cfg.intermediate_size / tp;
+    let max_t = max_chunk_tokens.max(1);
+    let lane_largest_w = (2 * inter_local).max(h).saturating_mul(h).saturating_mul(2);
+    let lane_fused_gu = max_t.saturating_mul(2 * inter_local).saturating_mul(2);
+    let lane_ws = lane_largest_w
+        .saturating_add(lane_fused_gu)
+        .saturating_add(4 * 1024 * 1024)
+        .max(32 * 1024 * 1024);
+    let lane_acts = max_t
+        .saturating_mul(6 * h + 5 * inter_local)
+        .saturating_mul(2);
+    let lane_scratch = LANE_ACTIVATION_SCRATCH_BYTES.max(lane_ws.saturating_add(lane_acts));
+    let comm_bytes = if tp > 1 { LANE_COMM_STAGING_BYTES } else { 0 };
+    lane_scratch
+        .saturating_add(comm_bytes)
+        .saturating_add(LANE_CUBLAS_HANDLE_BYTES)
 }
 
 /// Estimates per-rank VRAM reserved by `Qwen4PrefillLaneRunner` for `max_chunk_tokens`;

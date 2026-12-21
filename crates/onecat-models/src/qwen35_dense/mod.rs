@@ -12,18 +12,22 @@
 mod buffers;
 mod layers;
 mod layers_attn;
+mod live_blocks;
 mod mtp_exec;
 mod mtp_layer;
 mod mtp_round;
 mod ops_helpers;
 mod prefill_lane;
+mod prefill_split;
 mod runner;
 mod types;
 mod weights;
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use self::prefill_split::{SpecSizing, fit_mtp_batch};
+use crate::prefill_split::PrefillPartnerLease;
+use anyhow::{Context, Result};
 use onecat_ops::attention as ops_attention;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatStream, Session};
@@ -67,6 +71,7 @@ pub struct Qwen35DenseRank {
     pub(super) last_spec_fused: bool,
     pub(super) capture_spec_k: usize,
     pub(super) has_rope_pos_delta: bool,
+    split: Option<prefill_split::PrefillSplit>,
 }
 
 impl Qwen35DenseRank {
@@ -164,6 +169,7 @@ impl Qwen35DenseRank {
         model_cfg: &ModelConfig,
         plan: &SM70ExecutionPlan,
         rank: usize,
+        partner: Option<PrefillPartnerLease>,
     ) -> Result<Self> {
         let tp_size = plan.tp_size;
         let hidden_size = model_cfg.hidden_size as i32;
@@ -247,6 +253,13 @@ impl Qwen35DenseRank {
         } else {
             0
         };
+        // One decision for the KV reserve and the split itself (a split that cannot run must not
+        // take KV cache, and a switch without effect aborts the boot).
+        let split_min_tokens = crate::prefill_split::resolve_split_min_tokens(
+            plan.prefill_overlap_min_tokens,
+            "Qwen3.5 dense",
+            &prefill_split::split_blockers(tp_size, dflash2_enabled),
+        )?;
         let prefill_lane_reserve_bytes = if plan.prefill_lane.enabled {
             plan.prefill_lane.estimated_vram_reserve_bytes
         } else {
@@ -277,12 +290,12 @@ impl Qwen35DenseRank {
                 usable_gdn_slots
             };
         }
-        let mut max_verify_tokens = mtp_max_batch * (mtp_steps + 1);
-        let mut max_step_tokens = plan
-            .prefill_chunk
-            .max(max_batch)
-            .max(max_verify_tokens)
-            .max(256);
+        let max_step_tokens_for = |mtp_batch: usize| {
+            plan.prefill_chunk
+                .max(max_batch)
+                .max(mtp_batch * (mtp_steps + 1))
+                .max(256)
+        };
         let weight_delta = (arena.manifest.arena_bytes as usize)
             .saturating_sub(plan.vram.estimated_weights_bytes as usize);
         let multitier_graph_headroom = if spec_enabled && mtp_steps > 1 {
@@ -290,80 +303,109 @@ impl Qwen35DenseRank {
         } else {
             0
         };
-        let eval_kv_and_gdn_budget =
-            |cur_mtp_mb: usize, cur_phys_slots: usize, cur_max_toks: usize, log: bool| {
-                let df_scratch = df_meta_early.as_ref().map_or(0, |meta| {
-                    meta.estimate_scratch_vram_bytes(tp_size, cur_mtp_mb, cur_max_toks)
-                });
-                let non_gdn_reserved = weight_delta
-                    .saturating_add(df_scratch)
-                    .saturating_add(multitier_graph_headroom)
-                    .saturating_add(prefill_lane_reserve_bytes);
-                let (extra_gdn_bytes, prefix_slots, prefix_budget_bytes) =
-                    compute_qwen35_gdn_and_prefix_budget(
-                        num_gdn_layers,
-                        gdn_k_heads_local as usize,
-                        gdn_v_heads_local as usize,
-                        gdn_k_head_dim as usize,
-                        gdn_v_head_dim as usize,
-                        gdn_conv_kernel as usize,
-                        cur_phys_slots,
-                        cur_mtp_mb,
-                        max_batch,
-                        plan.enable_prefix_cache,
-                        plan.vram.kv_cache_bytes,
-                        plan.vram.gdn_state_bytes,
-                        plan.scheduler.prefix_state_vram_ratio,
-                        non_gdn_reserved,
-                    );
-                let kv_blocks = budget_kv_blocks_for_dflash2(
-                    sess,
-                    &arena,
-                    plan,
-                    rank,
-                    tp_size,
-                    num_kv_layers,
-                    block_size as usize,
-                    local_kv_heads as usize,
-                    head_dim as usize,
-                    df_meta_early.as_ref(),
+        // The partner of half B is a dense prefill lane runner for half the rows. Its VRAM comes
+        // out of the KV pool only, after the MTP batch and the GDN slots are sized as with the
+        // switch off (`fit_mtp_batch`).
+        let split_reserve = |max_toks: usize| {
+            if split_min_tokens == 0 {
+                return 0;
+            }
+            let rows = crate::prefill_split::partner_capacity(max_toks);
+            onecat_plan::lane::estimate_dense_lane_reserve_bytes(tp_size, model_cfg, rows)
+        };
+        let eval_kv_and_gdn_budget = |sizing: SpecSizing, split_reserve_bytes: usize, log: bool| {
+            let SpecSizing {
+                mtp_max_batch: cur_mtp_mb,
+                phys_gdn_slots: cur_phys_slots,
+                max_step_tokens: cur_max_toks,
+                ..
+            } = sizing;
+            let df_scratch = df_meta_early.as_ref().map_or(0, |meta| {
+                meta.estimate_scratch_vram_bytes(tp_size, cur_mtp_mb, cur_max_toks)
+            });
+            let non_gdn_reserved = weight_delta
+                .saturating_add(df_scratch)
+                .saturating_add(multitier_graph_headroom)
+                .saturating_add(prefill_lane_reserve_bytes);
+            let (extra_gdn_bytes, prefix_slots, prefix_budget_bytes) =
+                compute_qwen35_gdn_and_prefix_budget(
+                    num_gdn_layers,
+                    gdn_k_heads_local as usize,
+                    gdn_v_heads_local as usize,
+                    gdn_k_head_dim as usize,
+                    gdn_v_head_dim as usize,
+                    gdn_conv_kernel as usize,
+                    cur_phys_slots,
                     cur_mtp_mb,
-                    cur_max_toks,
-                    extra_gdn_bytes,
-                    multitier_graph_headroom,
-                    prefill_lane_reserve_bytes,
-                    prefix_slots,
-                    log,
+                    max_batch,
+                    plan.enable_prefix_cache,
+                    plan.vram.kv_cache_bytes,
+                    plan.vram.gdn_state_bytes,
+                    plan.scheduler.prefix_state_vram_ratio,
+                    non_gdn_reserved,
                 );
-                (kv_blocks, prefix_budget_bytes)
-            };
-        let mut total_kv_blocks =
-            eval_kv_and_gdn_budget(mtp_max_batch, phys_gdn_slots, max_step_tokens, false).0;
-        while spec_enabled && mtp_max_batch > 1 && total_kv_blocks < min_target_kv_blocks {
-            mtp_max_batch /= 2;
-            usable_gdn_slots = buffers::compute_qwen35_logical_gdn_slots(
+            let kv_blocks = budget_kv_blocks_for_dflash2(
+                sess,
+                &arena,
+                plan,
+                rank,
+                tp_size,
+                num_kv_layers,
+                block_size as usize,
+                local_kv_heads as usize,
+                head_dim as usize,
+                df_meta_early.as_ref(),
+                cur_mtp_mb,
+                cur_max_toks,
+                extra_gdn_bytes,
+                multitier_graph_headroom,
+                prefill_lane_reserve_bytes,
+                split_reserve_bytes,
+                prefix_slots,
+                log,
+            );
+            (kv_blocks, prefix_budget_bytes)
+        };
+        // Steps `mtp_max_batch` down on tight cards; a smaller batch needs fewer GDN slots.
+        let sizing_for = |mtp_batch: usize| {
+            let usable_slots = buffers::compute_qwen35_logical_gdn_slots(
                 max_batch,
                 true,
-                mtp_max_batch,
+                mtp_batch,
                 mtp_steps,
                 lane_extra_gdn_slots,
             );
-            phys_gdn_slots = if replay_eligible {
-                (max_batch + 4 + lane_extra_gdn_slots).min(usable_gdn_slots)
-            } else {
-                usable_gdn_slots
-            };
-            max_verify_tokens = mtp_max_batch * (mtp_steps + 1);
-            max_step_tokens = plan
-                .prefill_chunk
-                .max(max_batch)
-                .max(max_verify_tokens)
-                .max(256);
-            total_kv_blocks =
-                eval_kv_and_gdn_budget(mtp_max_batch, phys_gdn_slots, max_step_tokens, false).0;
-        }
-        let (total_kv_blocks, prefix_gdn_budget_bytes) =
-            eval_kv_and_gdn_budget(mtp_max_batch, phys_gdn_slots, max_step_tokens, true);
+            SpecSizing {
+                mtp_max_batch: mtp_batch,
+                usable_gdn_slots: usable_slots,
+                phys_gdn_slots: if replay_eligible {
+                    (max_batch + 4 + lane_extra_gdn_slots).min(usable_slots)
+                } else {
+                    usable_slots
+                },
+                max_step_tokens: max_step_tokens_for(mtp_batch),
+            }
+        };
+        let (sizing, total_kv_blocks, prefix_gdn_budget_bytes) = fit_mtp_batch(
+            SpecSizing {
+                mtp_max_batch,
+                usable_gdn_slots,
+                phys_gdn_slots,
+                max_step_tokens: max_step_tokens_for(mtp_max_batch),
+            },
+            spec_enabled,
+            min_target_kv_blocks,
+            sizing_for,
+            split_reserve,
+            eval_kv_and_gdn_budget,
+        );
+        let SpecSizing {
+            mtp_max_batch,
+            usable_gdn_slots,
+            phys_gdn_slots,
+            max_step_tokens,
+        } = sizing;
+        let max_verify_tokens = mtp_max_batch * (mtp_steps + 1);
         onecat_plan::VramBudget::require_blocks(
             total_kv_blocks,
             if dflash2_enabled { 32 } else { 16 },
@@ -635,6 +677,21 @@ impl Qwen35DenseRank {
             mtp_shared,
         });
 
+        let split = if split_min_tokens > 0 {
+            let partner =
+                partner.context("prefill overlap enabled but the engine passed no partner")?;
+            Some(prefill_split::PrefillSplit::new(
+                sess,
+                partner,
+                Arc::clone(&shared),
+                max_step_tokens,
+                split_min_tokens,
+                stream,
+            )?)
+        } else {
+            None
+        };
+
         Ok(Self {
             lora: Default::default(),
             shared,
@@ -651,6 +708,7 @@ impl Qwen35DenseRank {
             spec_timer: crate::blocks::SpecGpuTimer::default(),
             last_spec_fused: false,
             has_rope_pos_delta: false,
+            split,
         })
     }
 }
