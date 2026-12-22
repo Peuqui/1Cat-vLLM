@@ -212,6 +212,7 @@ onecat_add_test_if_exists(test_moe_nvfp4_s6_prepack "tests/test_moe_nvfp4_s6_pre
 onecat_add_test_if_exists(test_moe_nvfp4_s6_frag75 "tests/test_moe_nvfp4_s6_frag75")
 onecat_add_test_if_exists(test_attn_ssm_spec "tests/test_attn_ssm_spec")
 onecat_add_test_if_exists(test_tiered_kv "tests/test_tiered_kv")
+onecat_add_test_if_exists(test_gemm_head_batched_skinny "tests/test_gemm_head_batched_skinny")
 onecat_add_test_if_exists(test_local_topk_ties "tests/test_local_topk_ties")
 onecat_add_test_if_exists(test_pooled_key_head_batched "tests/test_pooled_key_head_batched")
 onecat_add_test_if_exists(test_mla_latent_int8 "tests/test_mla_latent_int8")

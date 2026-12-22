@@ -1,8 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — L2 FP16 head-batched GEMM (cuBLAS strided batched, FP32 accumulation).
+// 1Cat-vLLM 2.0.0 — L2 FP16 head-batched GEMM, FP32 accumulation: the skinny tensor-core kernel
+// of the library's architecture (fp16_head_batched_skinny*.cu) for a few rows, cuBLAS strided
+// batched for every other call.
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups.
 
 #include "fp16_gemm_common.cuh"
+#include "fp16_head_batched_skinny.h"
+
+namespace {
+
+// The single rule that sends a call to the skinny kernel: a product in its range (`kSkinny`) with
+// x and w readable by its 16-byte loads (it stores the result value by value).
+bool skinny_served(const OnecatGemmFp16HeadBatchedDesc* desc) {
+  const auto aligned16 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; };
+  return onecat::sm70::head_batched::skinny_in_range(desc->m, desc->heads, desc->k, desc->n) &&
+         aligned16(desc->x) && aligned16(desc->w);
+}
+
+}  // namespace
 
 // out[t, h, :n] = x[t, h, :k] @ w[h], w[h] a row-major [k, n] matrix. In cuBLAS' column-major
 // view, out^T[n, M] = w[h]^T[n, k] @ x_h^T[k, M] per head h: the weight is the left operand with
@@ -27,6 +42,12 @@ extern "C" OnecatStatus onecat_gemm_fp16_head_batched(
   if (dev_guard.err != cudaSuccess) {
     return onecat::detail::check_cuda(dev_guard.err,
                                       "onecat_gemm_fp16_head_batched");
+  }
+  if (skinny_served(desc)) {
+    return onecat::sm70::head_batched::launch_skinny(
+        static_cast<const half*>(desc->x), static_cast<const half*>(desc->w),
+        static_cast<half*>(desc->out), desc->m, desc->heads, desc->k, desc->n,
+        onecat::detail::unwrap_stream(stream));
   }
   cublasHandle_t cublas = onecat::detail::unwrap_cublas(sess);
   OnecatStatus st = onecat::sm70::check_cublas(

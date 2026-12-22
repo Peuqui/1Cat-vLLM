@@ -34,7 +34,12 @@ OnecatStatus onecat_gemm_fp16(OnecatSession sess,
                               OnecatStream stream);
 
 // Head-batched GEMM: out[t, h, :n] = x[t, h, :k] @ w[h] for every token t and
-// head h, with w[h] a row-major [k, n] matrix (FP32 accumulation).
+// head h, with w[h] a row-major [k, n] matrix (FP32 accumulation). A few rows
+// (2 to 8 on Volta, 2 to 16 on Turing) of a product in the range of the
+// library's tensor-core kernel (kernels/gemm/fp16_head_batched_skinny.h), with
+// 16-byte aligned x and w, run on that kernel, which reads every weight once
+// for all rows; every other call runs on cuBLAS. Both accumulate in FP32 and
+// round once to FP16; they differ in the order of the sum over k.
 typedef struct OnecatGemmFp16HeadBatchedDesc {
   const void* x;  // [M, H, K] FP16
   const void* w;  // [H, K, N] FP16
