@@ -7,6 +7,9 @@
 use onecat_ops::{DeviceMutPtr, DeviceView, OnecatStream, Session};
 use onecat_plan::GLM_WORKSPACE_BYTES;
 
+mod feed_forward;
+#[cfg(test)]
+mod feed_forward_tests;
 mod hc;
 mod head;
 mod indexer;
