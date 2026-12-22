@@ -23,7 +23,7 @@ use onecat_ops::{DevicePtr, Session};
 use onecat_plan::ModelConfig;
 
 use super::runner_tests::{BLOCK_SIZE, STREAMS, config, empty_step};
-use super::stage_tests::{load_arena, token_ids};
+use super::stage_tests::{load_arena, pack_config, token_ids};
 use super::test_support::{activations, checkpoint, download, f16_to_f32, session};
 use super::{Glm5LayerSpec, Glm5Runner, Glm5RunnerConfig};
 use crate::{ModelRunner, PipelineStage, StageSpeculator, StepInput};
@@ -259,7 +259,7 @@ fn verify_then_step(
 
 fn run_stage(split: &str, stage: usize) -> Result<()> {
     let checkpoint = checkpoint()?;
-    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let cfg = pack_config(&checkpoint, split, stage)?;
     let sess = session()?;
     let mut runner = Glm5Runner::new(
         &sess,

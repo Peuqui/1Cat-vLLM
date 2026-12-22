@@ -13,7 +13,7 @@ use crate::accel::probe_onecw_pack;
 use crate::vision_pack::{
     STAGE_INFO_VISION_TOWER, VisionTowerInPack, vision_tower_of_pipeline, vision_tower_of_tensors,
 };
-use crate::vision_switch::vision_loaded;
+use crate::vision_switch::vision_switched_on;
 use crate::{EngineConfig, ModelConfig, ModelFamily, VisionWorkspaceCapacity};
 
 fn manifest(tensors: &[(&str, u64)]) -> Vec<Value> {
@@ -248,7 +248,7 @@ fn write_processor_config(model: &TempDir) {
 }
 
 /// What a load plans for the tower of the pack at `pack_dir`: `of_glm_pack` with the model's
-/// `config.json`. `load_vision` is what `vision_loaded` says for a real load.
+/// `config.json`. `load_vision` is what `vision_switched_on` says for a real load.
 fn planned_tower(
     model: &TempDir,
     pack_dir: &Path,
@@ -305,7 +305,7 @@ fn a_directory_that_holds_no_pack_plans_no_tower() {
     );
 }
 
-/// `ModelConfig` asks with the one rule the loader follows (`vision_loaded`): it plans the
+/// `ModelConfig` asks with the one rule the loader follows (`vision_switched_on`): it plans the
 /// tower of the pack exactly when a load holds it.
 #[test]
 fn model_config_plans_the_tower_exactly_when_the_load_holds_it() {
@@ -318,7 +318,7 @@ fn model_config_plans_the_tower_exactly_when_the_load_holds_it() {
     })
     .unwrap();
     assert_eq!(cfg.family, ModelFamily::Glm5Next);
-    let (bytes, capacity) = planned_tower(&model, &pack.0, vision_loaded(cfg.family)).unwrap();
+    let (bytes, capacity) = planned_tower(&model, &pack.0, vision_switched_on()).unwrap();
     assert_eq!(
         (cfg.vision_tower_bytes, cfg.vision_workspace),
         (bytes, capacity)

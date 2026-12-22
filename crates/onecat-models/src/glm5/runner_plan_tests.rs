@@ -68,6 +68,29 @@ fn runner_config_takes_the_snapshot_slots_and_refuses_what_it_does_not_serve() -
     Ok(())
 }
 
+/// A GLM stage is one device, and the first stage binds its vision tower for that device. A plan
+/// that gives a stage two devices builds no runner, so no tower runs on one rank of two.
+#[test]
+fn a_plan_with_two_devices_per_stage_builds_no_runner() -> Result<()> {
+    let cards = [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)];
+    let config = EngineConfig {
+        max_concurrency: 4,
+        gpu_memory_util: 0.97,
+        // One planner prices the V100 and the RTX stages, which no single backend library serves.
+        strict_plan: false,
+        enable_prefix_cache: false,
+        ..pp_config(&cards)
+    };
+    let mut plan = SM70ExecutionPlan::resolve(&config, &cards, &glm_config()?)?;
+    plan.tp_size = 2;
+    let error = Glm5RunnerConfig::from_plan(&plan).unwrap_err().to_string();
+    assert!(
+        error.contains("one device per pipeline stage") && error.contains("TP=2"),
+        "{error}"
+    );
+    Ok(())
+}
+
 /// A plan with draft tokens makes a speculative runner: the draft length is the plan's, and the
 /// largest step is the verify step of every sequence when that is more than the prefill chunk.
 #[test]

@@ -16,6 +16,7 @@ mod glm_fixture;
 pub mod inkling2_vit;
 pub mod load;
 mod load_glm;
+mod load_glm_tower;
 pub mod mrope;
 mod muse_glimmer_layout;
 pub mod muse_glimmer_vit;
@@ -51,6 +52,8 @@ pub use load::{
     DEFAULT_VISION_START_TOKEN_ID, VisionModelMetadata, VisionPosEmbed, has_vision_weights,
     interpolate_pos_embed_fp16,
 };
+pub use load_glm::GlmTowerParams;
+pub use load_glm_tower::has_glm_vision_weights;
 pub use mrope::{build_mrope_3d_positions, default_mrope_section, resolve_mrope_config};
 pub use pixtral_vit::{
     PIXTRAL_CLIP_MEAN, PIXTRAL_CLIP_STD, PIXTRAL_DEFAULT_IMAGE_BREAK_TOKEN_ID,

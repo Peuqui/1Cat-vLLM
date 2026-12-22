@@ -73,6 +73,12 @@ mod stage_tests;
 mod tap_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(test)]
+mod vision_large_tests;
+#[cfg(test)]
+mod vision_reference_tests;
+#[cfg(test)]
+mod vision_tests;
 
 pub use hc::{Glm5HcScratch, Glm5HcSpec, Glm5HyperConn};
 pub use head::{Glm5Head, Glm5HeadCapacity};

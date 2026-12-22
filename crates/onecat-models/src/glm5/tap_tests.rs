@@ -15,7 +15,7 @@ use onecat_plan::ModelConfig;
 use onecat_weights::gguf_dequant::f32_to_f16;
 
 use super::runner_tests::{config, single_sequence_step};
-use super::stage_tests::{StepBuffers, capacity, load_arena, token_ids};
+use super::stage_tests::{StepBuffers, capacity, load_arena, pack_config, token_ids};
 use super::test_support::{checkpoint, read_streams_f32, session};
 use super::{Glm5LayerSpec, Glm5Runner, Glm5RunnerConfig, Glm5Stage, Glm5StageScratch};
 use crate::blocks::{AuxTapPlan, AuxTaps, HybridGdnPool};
@@ -88,6 +88,7 @@ fn stage_taps_equal_the_mean_of_the_streams_after_their_layers() -> Result<()> {
         &batch,
         buffers.token_ids(),
         stream,
+        |_| Ok(()),
         |index| {
             // Before layer 2: the streams after layer 1.
             if index == 2 {
@@ -116,7 +117,7 @@ fn stage_taps_equal_the_mean_of_the_streams_after_their_layers() -> Result<()> {
 #[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
 fn runner_declares_the_taps_as_aux_egress_and_takes_them() -> Result<()> {
     let checkpoint = checkpoint()?;
-    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let cfg = pack_config(&checkpoint, "4,41", 0)?;
     let spec = Glm5LayerSpec::from_model_config(&cfg);
     let hidden = spec.hc.hidden_size as usize;
     let sess = session()?;

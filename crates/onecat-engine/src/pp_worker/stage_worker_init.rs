@@ -10,7 +10,7 @@ use std::time::Instant;
 use anyhow::{Result, bail};
 use onecat_models::{PipelineStage, PipelineStageConfig, StageBuilder};
 use onecat_ops::{Comm, GraphCache, Session, device_free_vram, stream_sync};
-use onecat_plan::vision_switch::vision_loaded;
+use onecat_plan::vision_switch::vision_switched_on;
 use onecat_plan::{EngineConfig, ModelConfig, ModelFamily, SM70ExecutionPlan, StageLayers};
 use onecat_weights::{LoadOptions, LoadTimings, SharedHostTensors, WeightArena};
 use tracing::{info, warn};
@@ -77,12 +77,11 @@ fn plan_after_load<'a>(
     plan_for_loaded_stage(plan, pp_stage, arena_bytes, free_after_load()?).map(Cow::Owned)
 }
 
-/// How a rank of this stage loads its pack. The vision tensors go into the arena only for a
-/// family whose runner runs the tower (`vision_loaded`): what the loader holds is what the plan
-/// counted.
+/// How a rank of this stage loads its pack. The vision tensors go into the arena by the switch
+/// (`vision_switched_on`), the rule the plan counted them by: what the loader holds is what the
+/// plan counted.
 fn stage_load_options(
     config: &EngineConfig,
-    model_cfg: &ModelConfig,
     plan: &SM70ExecutionPlan,
     host_shared: &Arc<SharedHostTensors>,
 ) -> LoadOptions {
@@ -92,7 +91,7 @@ fn stage_load_options(
         strict_plan: config.strict_plan,
         host_resident: plan.host_resident_tensors(config.pp_stage),
         host_shared: Arc::clone(host_shared),
-        load_vision: vision_loaded(model_cfg.family),
+        load_vision: vision_switched_on(),
         ..LoadOptions::default()
     }
 }
@@ -112,7 +111,7 @@ fn load_stage_runner<R: PipelineStage>(
     host_shared: &Arc<SharedHostTensors>,
     build: StageBuilder<R>,
 ) -> Result<(R, LoadTimings)> {
-    let load_opts = stage_load_options(config, model_cfg, plan, host_shared);
+    let load_opts = stage_load_options(config, plan, host_shared);
     // The stages plan from total VRAM alone, so each one proves here, before its weights fill the
     // card, that its own card really has what the plan gave it.
     if let Some(stages) = &plan.pp_stages {

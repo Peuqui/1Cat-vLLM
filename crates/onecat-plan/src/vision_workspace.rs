@@ -216,7 +216,7 @@ impl VisionWorkspaceCapacity {
 
     /// The bytes and the workspace of the vision tower a GLM pipeline holds, as the pack of any of
     /// its stages records it (`vision_pack::vision_tower_of_pipeline`). `load_vision` is
-    /// `vision_switch::vision_loaded`, the rule the loader follows too: a load without vision
+    /// `vision_switch::vision_switched_on`, the rule the loader follows too: a load without vision
     /// holds no tower, so the plan counts none and the pack is not asked. A directory without a
     /// `rank0.1cw` is no pack (the configuration of a checkpoint read before it is packed): there
     /// is nothing to load, so no tower either. A pack that records no vision tensors is a

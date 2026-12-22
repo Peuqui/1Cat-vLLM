@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DevicePtr, OnecatStream, Session};
-use onecat_plan::{LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig};
+use onecat_plan::{EngineConfig, LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig};
 use onecat_weights::{LoadOptions, WeightArena};
 
 use super::kda_tests::{Reference as KdaReference, SequenceState};
@@ -47,7 +47,7 @@ pub(super) fn capacity(max_tokens: i32) -> Glm5StageCapacity {
     }
 }
 
-fn pack_dir(split: &str, stage: usize) -> Result<PathBuf> {
+pub(super) fn pack_dir(split: &str, stage: usize) -> Result<PathBuf> {
     pack_dir_beside("GLM5_TEST_PACK_DIR", split, stage)
 }
 
@@ -68,6 +68,22 @@ pub(super) fn load_arena(
     let dir = pack_dir(split, stage)?;
     ensure_pack(checkpoint, &dir, split, stage)?;
     load_pack(sess, &dir)
+}
+
+/// The model config for a runner over the pack `load_arena` loads for `split` and `stage` (made on
+/// demand), read together with the pack the way the engine reads it
+/// (`ModelConfig::from_engine_config`). The pack, not `config.json`, says whether the model has a
+/// vision tower, and the pack of every stage records it: the config carries the tower's bytes and
+/// workspace shape. With the checkpoint's config alone the first stage's runner refuses the tower
+/// for want of its workspace.
+pub(super) fn pack_config(checkpoint: &Path, split: &str, stage: usize) -> Result<ModelConfig> {
+    let pack_dir = pack_dir(split, stage)?;
+    ensure_pack(checkpoint, &pack_dir, split, stage)?;
+    ModelConfig::from_engine_config(&EngineConfig {
+        model_path: checkpoint.to_owned(),
+        pack_dir,
+        ..EngineConfig::default()
+    })
 }
 
 /// Token ids spread over the vocabulary.

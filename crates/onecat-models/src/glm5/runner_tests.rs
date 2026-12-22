@@ -15,7 +15,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Session};
 use onecat_plan::{LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig};
 
-use super::stage_tests::{load_arena, token_ids};
+use super::stage_tests::{load_arena, pack_config, token_ids};
 use super::test_support::{
     activations, checkpoint, download, f16_to_f32, f32s, read_streams, session, upload,
 };
@@ -223,7 +223,7 @@ fn step_metadata_lands_on_the_device() -> Result<()> {
 #[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
 fn first_stage_runner_matches_the_stage() -> Result<()> {
     let checkpoint = checkpoint()?;
-    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let cfg = pack_config(&checkpoint, "4,41", 0)?;
     let spec = Glm5LayerSpec::from_model_config(&cfg);
     let hidden = spec.hc.hidden_size as usize;
     let sess = session()?;
@@ -490,7 +490,7 @@ fn last_stage_runner_matches_stage_and_head() -> Result<()> {
 #[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
 fn a_stage_without_the_head_refuses_logit_calls() -> Result<()> {
     let checkpoint = checkpoint()?;
-    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let cfg = pack_config(&checkpoint, "4,41", 0)?;
     let sess = session()?;
     let mut runner = Glm5Runner::new(
         &sess,

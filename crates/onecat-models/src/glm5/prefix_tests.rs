@@ -29,16 +29,14 @@ use std::ops::Range;
 
 use anyhow::Result;
 use onecat_ops::Session;
-use onecat_plan::{
-    LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig, glm_state_slots, mla_slot_bytes,
-};
+use onecat_plan::{LmHeadAccelPolicy, LmHeadTop1Policy, glm_state_slots, mla_slot_bytes};
 
 use super::moe::route_trace;
 use super::runner_spec_tests::{
     Output, Place, Prompt, StepKind, assert_same, execute_as, kda_state, prompt_of,
 };
 use super::runner_tests::BLOCK_SIZE;
-use super::stage_tests::load_arena;
+use super::stage_tests::{load_arena, pack_config};
 use super::test_support::{checkpoint, download, f16s, f32s, rel_rms, session};
 use super::{Glm5LayerState, Glm5Runner, Glm5RunnerConfig};
 use crate::{ModelRunner, StageSpeculator};
@@ -355,7 +353,7 @@ fn pool_key_after_snapshot(
 
 fn run_stage(split: &str, stage: usize) -> Result<()> {
     let checkpoint = checkpoint()?;
-    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let cfg = pack_config(&checkpoint, split, stage)?;
     let sess = session()?;
     let mut runner = Glm5Runner::new(
         &sess,
@@ -416,7 +414,7 @@ fn last_stage_resumes_from_a_snapshot_like_the_uninterrupted_sequence() -> Resul
 #[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
 fn a_snapshot_inside_a_pool_would_need_the_ring() -> Result<()> {
     let checkpoint = checkpoint()?;
-    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let cfg = pack_config(&checkpoint, "4,41", 0)?;
     let sess = session()?;
     let mut runner = Glm5Runner::new(
         &sess,
@@ -437,7 +435,7 @@ fn a_snapshot_inside_a_pool_would_need_the_ring() -> Result<()> {
 /// a slot that never verified (streams of the first stage, logits of the last, and the KDA state).
 fn hit_after_verify(split: &str, stage: usize) -> Result<()> {
     let checkpoint = checkpoint()?;
-    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let cfg = pack_config(&checkpoint, split, stage)?;
     let sess = session()?;
     let mut runner = Glm5Runner::new(
         &sess,

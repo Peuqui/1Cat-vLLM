@@ -101,7 +101,7 @@ pub struct ModelConfig {
     #[serde(default)]
     pub has_dflash2: bool,
     /// Bytes the vision tower the load holds takes in VRAM (on the first pipeline stage); 0 for a
-    /// load without vision (`vision_switch::vision_loaded`) and for a pack without a tower: the
+    /// load without vision (`vision_switch::vision_switched_on`) and for a pack without a tower: the
     /// pack, not `config.json`, says whether the model has one, so a text-only pack of a vision
     /// checkpoint is a text model. The GLM stage planner refuses a tower without a workspace
     /// shape (`GlmWeightLayout::new`) instead of leaving it out.
@@ -278,7 +278,7 @@ impl ModelConfig {
                         &root,
                         model_dir,
                         pack_dir,
-                        crate::vision_switch::vision_loaded(cfg.family),
+                        crate::vision_switch::vision_switched_on(),
                     )?;
             }
             cfg

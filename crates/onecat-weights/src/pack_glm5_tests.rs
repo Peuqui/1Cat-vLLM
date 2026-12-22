@@ -294,33 +294,49 @@ fn planned_tensors(
     tensors
 }
 
-/// Every tensor a GLM load puts into the arena has the planner's name and byte count, none is
-/// missing or extra, and the arena is the planner's aligned sum. Returns (loaded arena, planned
-/// arena).
+/// Every text tensor a GLM load puts into the arena has the planner's name and byte count, none
+/// is missing or extra; the vision tower of a stage 0 pack is held exactly when the load takes it
+/// (`vision_switched_on`), and the arena is what the planner counts: the aligned sum of its text
+/// tensors and, for such a load, the tower of the pack. Returns (loaded arena, planned arena).
 fn assert_planner_matches(
     file: &OnecwFile,
     planned: &[onecat_plan::GlmPackedTensor],
 ) -> (u64, u64) {
+    use crate::loader_vision::is_vision_tensor;
+
     let mut expected: Vec<(&str, u64)> = planned
         .iter()
         .map(|t| (t.name.as_str(), t.nbytes))
         .collect();
-    // The stage 0 pack also holds the vision tower. No GLM stage runs it, so the loader leaves it
-    // out (`vision_loaded`) and the planner's text model is all the card holds.
     let mut loaded = file.manifest().clone();
     let payload_bytes = loaded.data_bytes;
-    let load_vision = onecat_plan::vision_switch::vision_loaded(onecat_plan::ModelFamily::Glm5Next);
+    let load_vision = onecat_plan::vision_switch::vision_switched_on();
+    let tower_in_pack = onecat_plan::vision_tower_of_tensors(
+        loaded.tensors.iter().map(|t| (t.name.as_str(), t.nbytes)),
+    )
+    .arena_bytes;
+    let tower_tensors = loaded
+        .tensors
+        .iter()
+        .filter(|t| is_vision_tensor(&t.name))
+        .count();
     crate::loader_vision::drop_for_load(&mut loaded, payload_bytes, 0, load_vision);
-    let mut held: Vec<(&str, u64)> = loaded
+    let (tower_held, mut held): (Vec<_>, Vec<_>) = loaded
         .tensors
         .iter()
         .map(|t| (t.name.as_str(), t.nbytes))
-        .collect();
+        .partition(|(name, _)| is_vision_tensor(name));
     expected.sort_unstable();
     held.sort_unstable();
     assert_eq!(held, expected, "tensor names or byte counts differ");
-    assert_eq!(loaded.arena_bytes, onecat_plan::glm_arena_bytes(planned));
-    (loaded.arena_bytes, onecat_plan::glm_arena_bytes(planned))
+    assert_eq!(
+        tower_held.len(),
+        if load_vision { tower_tensors } else { 0 }
+    );
+    let planned_arena =
+        onecat_plan::glm_arena_bytes(planned) + if load_vision { tower_in_pack } else { 0 };
+    assert_eq!(loaded.arena_bytes, planned_arena);
+    (loaded.arena_bytes, planned_arena)
 }
 
 /// `1,44` stage 0: embedding and layer 0 (KDA with dense MLP, MXFP8 linears).

@@ -25,7 +25,7 @@ pub const STAGE_INFO_VISION_TOWER: &str = "vision_tower";
 
 /// The vision tower of a pipeline: what a load with vision holds of it on the first stage, and how
 /// many transformer blocks it has. A fact of the packed checkpoint; whether a load takes the tower
-/// is the caller's question (`vision_switch::vision_loaded`).
+/// is the caller's question (`vision_switch::vision_switched_on`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VisionTowerInPack {

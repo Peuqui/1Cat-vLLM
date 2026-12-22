@@ -76,8 +76,8 @@ pub struct LoadOptions {
     /// Shared by the ranks of one process: a host-resident tensor that every rank holds alike is
     /// pinned and read once for all of them. A load without other ranks can keep the default.
     pub host_shared: Arc<SharedHostTensors>,
-    /// Whether the pack's vision tensors go into the arena (`vision_switch::vision_loaded` of the
-    /// family); the default follows `ONECAT_VISION` alone. Without them see `loader_vision`.
+    /// Whether the pack's vision tensors go into the arena: `ONECAT_VISION`
+    /// (`vision_switch::vision_switched_on`), also the default. Without them see `loader_vision`.
     pub load_vision: bool,
 }
 

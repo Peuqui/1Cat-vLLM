@@ -58,11 +58,6 @@ pub struct ModelCapabilities {
     /// Whether the rank runner only gathers rows from the token embedding (no GEMM, copy or tied
     /// LM head reads it), so the table may sit in host RAM and be read over UVA (`--embed-on-host`).
     pub supports_host_embedding: bool,
-    /// Whether the family's runner runs the vision tower its packs carry. For a family that does
-    /// not, a load leaves the vision tensors out of the weight arena, as `ONECAT_VISION=0` does for
-    /// every family (`vision_switch::vision_loaded`): no card holds weights that nothing reads,
-    /// and the plan does not count them.
-    pub runs_vision_tower: bool,
     /// Smallest per-row transport scale of the SwiGLU output of the family's DFlash2 drafter (the
     /// `mlp_down_row_scale_floor` of its `DFlash2HostConfig`). The drafter carries the `down_proj`
     /// output in FP16 as `actual / scale`; a floor of 1 is the plain value.
@@ -89,7 +84,6 @@ impl ModelFamily {
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
                 supports_host_embedding: false,
-                runs_vision_tower: true,
                 dflash2_mlp_down_row_scale_floor: 1.0,
             },
             Self::Gemma4 => ModelCapabilities {
@@ -107,7 +101,6 @@ impl ModelFamily {
                 supports_l2_hicache: true,
                 supports_l2_state_offload: false,
                 supports_host_embedding: false,
-                runs_vision_tower: true,
                 dflash2_mlp_down_row_scale_floor: 1.0,
             },
             Self::Qwen4Moe => ModelCapabilities {
@@ -125,7 +118,6 @@ impl ModelFamily {
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
                 supports_host_embedding: false,
-                runs_vision_tower: true,
                 dflash2_mlp_down_row_scale_floor: 1.0,
             },
             Self::DeepseekV41 => ModelCapabilities {
@@ -145,7 +137,6 @@ impl ModelFamily {
                 supports_l2_state_offload: true,
                 // The first stage only gathers rows (`embedding_lookup_fp16`); no GEMM, copy or head reads it.
                 supports_host_embedding: true,
-                runs_vision_tower: true,
                 dflash2_mlp_down_row_scale_floor: 1.0,
             },
             Self::Glm5Next => ModelCapabilities {
@@ -168,8 +159,7 @@ impl ModelFamily {
                 supports_l2_state_offload: false,
                 // The first stage only gathers rows (`embedding_lookup_fp16`); no GEMM or head reads it.
                 supports_host_embedding: true,
-                // The packer writes the tower into the stage 0 pack; no stage runs it yet.
-                runs_vision_tower: false,
+                // The first stage runs the tower of its pack; the plan counts it there.
                 // Layer 0 writes massive activations: the `down_proj` output reaches 5e4 at a row
                 // scale of 1 (and 2.3e5 with a window cut) while FP16 ends at 65504. 16 leaves that
                 // headroom.
@@ -190,7 +180,6 @@ impl ModelFamily {
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
                 supports_host_embedding: false,
-                runs_vision_tower: true,
                 dflash2_mlp_down_row_scale_floor: 1.0,
             },
             Self::Mistral5 => ModelCapabilities {
@@ -208,7 +197,6 @@ impl ModelFamily {
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
                 supports_host_embedding: false,
-                runs_vision_tower: true,
                 dflash2_mlp_down_row_scale_floor: 1.0,
             },
             Self::MuseGlimmer => ModelCapabilities {
@@ -228,7 +216,6 @@ impl ModelFamily {
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
                 supports_host_embedding: false,
-                runs_vision_tower: true,
                 dflash2_mlp_down_row_scale_floor: 1.0,
             },
         }

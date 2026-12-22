@@ -396,13 +396,17 @@ fn a_rank_that_omits_the_replicated_prefix_moves_by_base_drop_and_by_the_skipped
 }
 
 /// What a load puts on the card is what the plan counts. The GLM planner sizes the text tensors
-/// (`glm_arena_bytes` of what `GlmWeightLayout` lists); the stage 0 pack also carries the vision
-/// tower, which no GLM stage runs. A GLM load (`vision_loaded`) reads exactly the planner's bytes
-/// into an arena of exactly the planner's size; a load that takes the tower holds it on top.
+/// (`glm_arena_bytes` of what `GlmWeightLayout` lists) and, for a load that takes the vision tower
+/// of the stage 0 pack, the tower (`vision_tower_of_tensors` of the pack's tensors). A load
+/// without vision reads exactly the text bytes into an arena of exactly that size; a load with
+/// vision holds the tower on top, by the planner's count; a GLM load (`vision_switched_on`) is one
+/// of the two.
 #[test]
 fn a_glm_load_reads_exactly_the_bytes_the_plan_counts() {
-    use onecat_plan::vision_switch::vision_loaded;
-    use onecat_plan::{GlmPackedTensor, ModelFamily, ONECW_TENSOR_ALIGN, glm_arena_bytes};
+    use onecat_plan::vision_switch::vision_switched_on;
+    use onecat_plan::{
+        GlmPackedTensor, ONECW_TENSOR_ALIGN, glm_arena_bytes, vision_tower_of_tensors,
+    };
 
     let tensor = |name: &str, nbytes: u64| GlmPackedTensor {
         name: name.to_string(),
@@ -418,9 +422,10 @@ fn a_glm_load_reads_exactly_the_bytes_the_plan_counts() {
         tensor("visual.blocks.0.attn.qkv.weight", 256),
     ];
     // The pack: the embedding, the tower, the layer.
+    let in_pack = [&planned[0], &tower[0], &tower[1], &planned[1], &planned[2]];
     let mut tensors = Vec::new();
     let mut offset = 0;
-    for t in [&planned[0], &tower[0], &tower[1], &planned[1], &planned[2]] {
+    for t in in_pack {
         tensors.push(meta(&t.name, offset, t.nbytes, false));
         offset += t.nbytes.next_multiple_of(ONECW_TENSOR_ALIGN);
     }
@@ -434,23 +439,58 @@ fn a_glm_load_reads_exactly_the_bytes_the_plan_counts() {
             })
             .sum()
     };
+    let names = |tensors: &[&GlmPackedTensor]| -> Vec<(String, u64)> {
+        tensors.iter().map(|t| (t.name.clone(), t.nbytes)).collect()
+    };
+    let text_counted = glm_arena_bytes(&planned);
+    let tower_counted =
+        vision_tower_of_tensors(in_pack.iter().map(|t| (t.name.as_str(), t.nbytes))).arena_bytes;
+    assert_eq!(tower_counted, 768 + 256);
 
-    let (loaded, reads) = cut_and_read_for(pack.clone(), &[], vision_loaded(ModelFamily::Glm5Next));
-    let held: Vec<(&str, u64)> = loaded
-        .tensors
-        .iter()
-        .map(|t| (t.name.as_str(), t.nbytes))
-        .collect();
-    let counted: Vec<(&str, u64)> = planned
-        .iter()
-        .map(|t| (t.name.as_str(), t.nbytes))
-        .collect();
-    assert_eq!(held, counted);
-    assert_eq!(loaded.arena_bytes, glm_arena_bytes(&planned));
-    assert_eq!(read_into_arena(&reads), glm_arena_bytes(&planned));
+    let load = |load_vision: bool| {
+        let (loaded, reads) = cut_and_read_for(pack.clone(), &[], load_vision);
+        let held: Vec<(String, u64)> = loaded
+            .tensors
+            .iter()
+            .map(|t| (t.name.clone(), t.nbytes))
+            .collect();
+        (held, loaded.arena_bytes, read_into_arena(&reads))
+    };
+    let without = (
+        names(&[&planned[0], &planned[1], &planned[2]]),
+        text_counted,
+        text_counted,
+    );
+    let with = (
+        names(&in_pack),
+        text_counted + tower_counted,
+        text_counted + tower_counted,
+    );
+    assert_eq!(load(false), without);
+    assert_eq!(load(true), with);
+    let glm = vision_switched_on();
+    assert_eq!(load(glm), if glm { with } else { without });
+}
 
-    let (with_tower, reads) = cut_and_read_for(pack, &[], true);
-    let both = glm_arena_bytes(&planned) + glm_arena_bytes(&tower);
-    assert_eq!(with_tower.arena_bytes, both);
-    assert_eq!(read_into_arena(&reads), both);
+/// A directory without a `rank0.1cw` is no pack. The planner counts no tower for it (the
+/// configuration of a checkpoint is read before the checkpoint is packed), and no load holds one
+/// either: a load starts by reading that file and fails with its name.
+#[test]
+fn a_directory_without_a_pack_plans_no_tower_and_loads_nothing() {
+    use crate::pack_glm5_layers::tests::Checkpoint;
+    use onecat_plan::VisionWorkspaceCapacity;
+
+    let dir = Checkpoint::new("no-pack", &[]);
+    let planned =
+        VisionWorkspaceCapacity::of_glm_pack(&serde_json::json!({}), &dir.0, &dir.0, true).unwrap();
+    assert_eq!(planned, (0, None));
+    let file = WeightArena::rank_file_path(&dir.0, 0);
+    let error = format!(
+        "{:#}",
+        WeightArena::read_header_and_manifest(&file).unwrap_err()
+    );
+    assert!(
+        error.contains("failed to open .1cw shard") && error.contains("rank0.1cw"),
+        "{error}"
+    );
 }

@@ -305,6 +305,22 @@ impl VisionBridge {
         })
     }
 
+    /// The bridge over a tower the caller bound, on the workspace the caller placed.
+    pub fn with_tower(
+        tower: VisionTower,
+        workspace: VisionWorkspace,
+        expected_text_hidden: i32,
+    ) -> Self {
+        Self {
+            tower: Some(tower),
+            workspace: Some(workspace),
+            inkling2: None,
+            embed_cache: VisionEmbedCache::default(),
+            expected_text_hidden,
+            pending_vision_tokens: 0,
+        }
+    }
+
     /// Loads `Some(VisionBridge)` only when `.1cw` contains `visual.*` weights; returns `Ok(None)`
     /// with zero allocations when absent.
     pub fn try_from_arena(

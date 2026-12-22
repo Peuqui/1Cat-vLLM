@@ -134,6 +134,62 @@ pub(crate) fn glm_metadata_from_json(
     })
 }
 
+/// The values of the GLM tower that the weights do not carry: the epsilon of its RMS norms, the
+/// SwiGLU clamp and the normalisation of the pixels. Resolved strictly like the metadata.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlmTowerParams {
+    /// `vision_config.rms_norm_eps`: the block norms and the post norm.
+    pub rms_norm_eps: f32,
+    /// `vision_config.swiglu_limit`: the clamp of the block MLPs and of the merger.
+    pub swiglu_limit: f32,
+    pub image_mean: [f32; 3],
+    pub image_std: [f32; 3],
+}
+
+fn required_f32(obj: &Value, key: &str, owner: &str) -> Result<f32> {
+    required(obj, key, owner)?
+        .as_f64()
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .with_context(|| format!("{owner}.{key} must be a positive number"))
+}
+
+fn required_triple(obj: &Value, key: &str, owner: &str) -> Result<[f32; 3]> {
+    let values = required(obj, key, owner)?
+        .as_array()
+        .with_context(|| format!("{owner}.{key} must be an array"))?;
+    let numbers: Vec<f32> = values
+        .iter()
+        .map(|v| v.as_f64().map(|f| f as f32))
+        .collect::<Option<_>>()
+        .with_context(|| format!("{owner}.{key} must hold numbers"))?;
+    <[f32; 3]>::try_from(numbers)
+        .map_err(|v| anyhow::anyhow!("{owner}.{key} must hold 3 values, has {}", v.len()))
+}
+
+impl GlmTowerParams {
+    pub fn from_model_dirs(model_dir: &Path, pack_dir: &Path) -> Result<Self> {
+        let dirs = [model_dir, pack_dir];
+        Self::from_json(
+            &read_required_json(&dirs, "config.json")?,
+            &read_required_json(&dirs, "processor_config.json")?,
+        )
+    }
+
+    pub(crate) fn from_json(config: &Value, processor_config: &Value) -> Result<Self> {
+        let vision_config = required(config, "vision_config", "config.json")?;
+        let owner = "config.json vision_config";
+        let processor = required(processor_config, "image_processor", "processor_config.json")?;
+        let processor_owner = "processor_config.json image_processor";
+        Ok(Self {
+            rms_norm_eps: required_f32(vision_config, "rms_norm_eps", owner)?,
+            swiglu_limit: required_f32(vision_config, "swiglu_limit", owner)?,
+            image_mean: required_triple(processor, "image_mean", processor_owner)?,
+            image_std: required_triple(processor, "image_std", processor_owner)?,
+        })
+    }
+}
+
 #[cfg(test)]
 #[path = "load_glm_tests.rs"]
 mod tests;

@@ -8,10 +8,13 @@
 use std::ops::Range;
 
 use anyhow::{Result, anyhow, bail};
-use onecat_ops::{DevicePtr, DeviceView, OnecatStream, Session, tensor as ops_tensor};
+use onecat_ops::{
+    DeviceMutPtr, DevicePtr, DeviceView, OnecatStream, Session, tensor as ops_tensor,
+};
 use onecat_plan::{
     GlmStageLayers, GlmStageScratchLayout, IndexerOwned, LayerKind, ModelConfig, glm_indexer_owned,
 };
+use onecat_vision::VisionBufferViews;
 use onecat_weights::WeightArena;
 
 use super::{
@@ -170,12 +173,22 @@ impl Glm5Stage {
         token_ids: DevicePtr,
         stream: OnecatStream,
     ) -> Result<()> {
-        self.forward_with(sess, scratch, state, batch, token_ids, stream, |_| Ok(()))
+        self.forward_with(
+            sess,
+            scratch,
+            state,
+            batch,
+            token_ids,
+            stream,
+            |_| Ok(()),
+            |_| Ok(()),
+        )
     }
 
-    /// `forward` that calls `before_layer` with the stage-local index of each layer before it is
-    /// launched; the scratch tests poison the scratch there to show no layer reads what an earlier
-    /// layer left in memory the layout shares.
+    /// `forward` that calls `on_embedded` with the embeddings of the tokens (the first stage only)
+    /// before the streams start from them, and `before_layer` with the stage-local index of each
+    /// layer before it is launched; the scratch tests poison the scratch there to show no layer
+    /// reads what an earlier layer left in memory the layout shares.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_with(
         &self,
@@ -185,6 +198,7 @@ impl Glm5Stage {
         batch: &Glm5Batch,
         token_ids: DevicePtr,
         stream: OnecatStream,
+        on_embedded: impl FnOnce(DeviceMutPtr) -> Result<()>,
         mut before_layer: impl FnMut(usize) -> Result<()>,
     ) -> Result<()> {
         let hidden = self.spec.hc.hidden_size;
@@ -199,6 +213,7 @@ impl Glm5Stage {
                 self.vocab_size,
                 stream,
             )?;
+            on_embedded(scratch.embedded.mut_ptr())?;
             scratch.layer_hc().init_streams(
                 &self.spec.hc,
                 scratch.embedded.ptr(),
@@ -235,6 +250,8 @@ pub struct Glm5StageScratch {
     /// The drafter's taps of the stage, taken from the streams after the layers they name; they
     /// are the aux lanes of the PP handover. `None` without speculation or before the first tap.
     taps: Option<AuxTaps>,
+    /// The vision tower's buffers, on a first stage that reserves them.
+    vision: Option<VisionBufferViews>,
     allocated_bytes: usize,
     #[cfg(test)]
     arena: ScratchArena,
@@ -306,6 +323,9 @@ impl Glm5StageScratch {
             embedded: arena.view(layout.slots.embedded)?,
             head_workspace: Glm5Workspace::from_view(arena.view(layout.slots.head_workspace)?),
             taps: None,
+            vision: (plan.bytes.vision.total() > 0)
+                .then(|| layout.slots.vision.try_map(|slot| arena.view(*slot)))
+                .transpose()?,
             allocated_bytes: layout.layout.total(),
             #[cfg(test)]
             arena,
@@ -321,6 +341,12 @@ impl Glm5StageScratch {
     /// The taps the stage holds after its layers (`None` when it holds none).
     pub fn aux_taps(&self) -> Option<&AuxTaps> {
         self.taps.as_ref()
+    }
+
+    /// The vision tower's buffers: views into this scratch, where its intermediates share memory
+    /// with the layers' phases (`GLM_PHASE_VISION`). `None` when the stage reserved none.
+    pub fn vision_views(&self) -> Option<VisionBufferViews> {
+        self.vision.clone()
     }
 
     /// Bytes of the one allocation, for the comparison with the planner's formula.
