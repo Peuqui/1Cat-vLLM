@@ -5,6 +5,7 @@
 use onecat_ops::DeviceInfo;
 
 use super::*;
+use crate::backend::ArchBackend;
 use crate::fixtures::deepseek_config;
 use crate::plan::SM70ExecutionPlan;
 
@@ -98,7 +99,13 @@ fn stage_devices_are_the_own_section_of_a_list_of_all_stages() {
 #[test]
 fn the_tuned_deepseek_split_is_the_plan_of_four_stages_and_the_others_are_even() {
     let model = deepseek_config().unwrap();
-    let plan = SM70ExecutionPlan::resolve(&pipeline_config(4), &cards(&[31; 4]), &model).unwrap();
+    let plan = SM70ExecutionPlan::resolve_for_arch(
+        ArchBackend::Sm70,
+        &pipeline_config(4),
+        &cards(&[31; 4]),
+        &model,
+    )
+    .unwrap();
     let stages = plan.pp_stages.expect("a pipeline plan carries its stages");
     assert_eq!(stages.layer_counts(), vec![8, 12, 12, 8]);
     assert_eq!(stages.layer_split(), "8,12,12,8");
@@ -124,7 +131,7 @@ fn the_layer_split_does_not_depend_on_runtime_flags_or_cards() {
     let model = deepseek_config().unwrap();
     for pp_size in [3, 4, 5, 8] {
         let split = |config: &EngineConfig, hw: &[DeviceInfo]| {
-            SM70ExecutionPlan::resolve(config, hw, &model)
+            SM70ExecutionPlan::resolve_for_arch(ArchBackend::Sm70, config, hw, &model)
                 .unwrap()
                 .pp_stages
                 .unwrap()
@@ -227,8 +234,20 @@ fn stages_plan_from_total_vram_so_every_process_computes_the_same_plan() {
     let model = deepseek_config().unwrap();
     let config = pipeline_config(4);
     // Each stage process sees other foreign memory on the cards.
-    let quiet = SM70ExecutionPlan::resolve(&config, &cards(&[31, 31, 31, 31]), &model).unwrap();
-    let busy = SM70ExecutionPlan::resolve(&config, &cards(&[20, 12, 25, 31]), &model).unwrap();
+    let quiet = SM70ExecutionPlan::resolve_for_arch(
+        ArchBackend::Sm70,
+        &config,
+        &cards(&[31, 31, 31, 31]),
+        &model,
+    )
+    .unwrap();
+    let busy = SM70ExecutionPlan::resolve_for_arch(
+        ArchBackend::Sm70,
+        &config,
+        &cards(&[20, 12, 25, 31]),
+        &model,
+    )
+    .unwrap();
     assert_eq!(quiet.vram.num_kv_blocks, busy.vram.num_kv_blocks);
     assert_eq!(quiet.max_context, busy.max_context);
     assert_eq!(
@@ -240,7 +259,13 @@ fn stages_plan_from_total_vram_so_every_process_computes_the_same_plan() {
 #[test]
 fn a_pipeline_plan_is_sized_by_its_bottleneck_stage() {
     let model = deepseek_config().unwrap();
-    let plan = SM70ExecutionPlan::resolve(&pipeline_config(4), &cards(&[31; 4]), &model).unwrap();
+    let plan = SM70ExecutionPlan::resolve_for_arch(
+        ArchBackend::Sm70,
+        &pipeline_config(4),
+        &cards(&[31; 4]),
+        &model,
+    )
+    .unwrap();
     let stages = plan.pp_stages.clone().unwrap();
     let smallest = stages
         .stages
@@ -261,7 +286,7 @@ fn a_pipeline_plan_is_sized_by_its_bottleneck_stage() {
 fn the_summary_names_a_gpu_per_stage_only_when_the_stages_have_their_own_cards() {
     let model = deepseek_config().unwrap();
     let summary = |config: &EngineConfig, free: &[u64]| {
-        SM70ExecutionPlan::resolve(config, &cards(free), &model)
+        SM70ExecutionPlan::resolve_for_arch(ArchBackend::Sm70, config, &cards(free), &model)
             .unwrap()
             .pp_stages
             .unwrap()
@@ -285,10 +310,15 @@ fn the_summary_names_a_gpu_per_stage_only_when_the_stages_have_their_own_cards()
 
 fn sample_stages() -> PpStagePlan {
     let model = deepseek_config().unwrap();
-    SM70ExecutionPlan::resolve(&pipeline_config(4), &cards(&[31; 4]), &model)
-        .unwrap()
-        .pp_stages
-        .unwrap()
+    SM70ExecutionPlan::resolve_for_arch(
+        ArchBackend::Sm70,
+        &pipeline_config(4),
+        &cards(&[31; 4]),
+        &model,
+    )
+    .unwrap()
+    .pp_stages
+    .unwrap()
 }
 
 #[test]
@@ -350,7 +380,13 @@ fn stages_that_are_each_fully_meshed_use_nvlink_although_the_stages_are_not_conn
             pp_stage: stage,
             ..pipeline_config(2)
         };
-        let plan = SM70ExecutionPlan::resolve(&config, &hw, &deepseek_config().unwrap()).unwrap();
+        let plan = SM70ExecutionPlan::resolve_for_arch(
+            ArchBackend::Sm70,
+            &config,
+            &hw,
+            &deepseek_config().unwrap(),
+        )
+        .unwrap();
         assert!(
             plan.nvlink_full_mesh,
             "stage {stage}: the plan sees no full mesh"
@@ -373,7 +409,13 @@ fn a_stage_whose_own_cards_are_not_meshed_falls_back_to_pcie_for_the_whole_pipel
         devices: (0..8).collect(),
         ..pipeline_config(2)
     };
-    let plan = SM70ExecutionPlan::resolve(&config, &hw, &deepseek_config().unwrap()).unwrap();
+    let plan = SM70ExecutionPlan::resolve_for_arch(
+        ArchBackend::Sm70,
+        &config,
+        &hw,
+        &deepseek_config().unwrap(),
+    )
+    .unwrap();
     assert!(!plan.nvlink_full_mesh);
     assert_eq!(
         plan.accel.comm.policy,

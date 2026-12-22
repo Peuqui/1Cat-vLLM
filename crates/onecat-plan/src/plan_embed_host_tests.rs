@@ -5,6 +5,7 @@
 use onecat_ops::DeviceInfo;
 
 use crate::accel::SpecAccelPolicy;
+use crate::backend::ArchBackend;
 use crate::config::{EngineConfig, HostMemory};
 use crate::fixtures::deepseek_config;
 use crate::generic_budget::{compute_generic_vram_budget, stage_embed_head_bytes};
@@ -103,8 +104,12 @@ fn embedding_on_host_saves_the_embedding_bytes_of_vram_on_the_first_stage() {
 #[test]
 fn a_pipeline_with_the_switch_plans_more_blocks_and_names_the_placement() {
     let (cards, model) = (v100_cards(), deepseek_config().unwrap());
-    let plain = SM70ExecutionPlan::resolve(&pp4_config(false), &cards, &model).unwrap();
-    let host = SM70ExecutionPlan::resolve(&pp4_config(true), &cards, &model).unwrap();
+    let plain =
+        SM70ExecutionPlan::resolve_for_arch(ArchBackend::Sm70, &pp4_config(false), &cards, &model)
+            .unwrap();
+    let host =
+        SM70ExecutionPlan::resolve_for_arch(ArchBackend::Sm70, &pp4_config(true), &cards, &model)
+            .unwrap();
 
     assert!(host.embed_on_host);
     assert_eq!(host.embed_host_bytes, model.embedding_bytes());
@@ -154,8 +159,12 @@ fn a_two_stage_pipeline_gains_its_bottleneck_stage_blocks_and_keeps_its_split() 
         },
         ..EngineConfig::default()
     };
-    let plain = SM70ExecutionPlan::resolve(&config(false), &cards, &model).unwrap();
-    let host = SM70ExecutionPlan::resolve(&config(true), &cards, &model).unwrap();
+    let plain =
+        SM70ExecutionPlan::resolve_for_arch(ArchBackend::Sm70, &config(false), &cards, &model)
+            .unwrap();
+    let host =
+        SM70ExecutionPlan::resolve_for_arch(ArchBackend::Sm70, &config(true), &cards, &model)
+            .unwrap();
     let stages = |plan: &SM70ExecutionPlan| plan.pp_stages.clone().unwrap();
     assert_eq!(stages(&plain).layer_counts(), vec![20, 20]);
     assert_eq!(stages(&host).layer_counts(), vec![20, 20]);
@@ -181,8 +190,12 @@ fn a_pipeline_bound_by_a_later_stage_keeps_its_pool_with_the_switch() {
             },
             ..EngineConfig::default()
         };
-        let plain = SM70ExecutionPlan::resolve(&config(false), &cards, &model).unwrap();
-        let host = SM70ExecutionPlan::resolve(&config(true), &cards, &model).unwrap();
+        let plain =
+            SM70ExecutionPlan::resolve_for_arch(ArchBackend::Sm70, &config(false), &cards, &model)
+                .unwrap();
+        let host =
+            SM70ExecutionPlan::resolve_for_arch(ArchBackend::Sm70, &config(true), &cards, &model)
+                .unwrap();
         assert_ne!(plain.pp_stages.as_ref().unwrap().bottleneck_stage, 0);
         assert_eq!(plain.vram.num_kv_blocks, host.vram.num_kv_blocks);
     }
@@ -191,7 +204,9 @@ fn a_pipeline_bound_by_a_later_stage_keeps_its_pool_with_the_switch() {
 #[test]
 fn without_the_switch_the_plan_is_unchanged_and_names_no_placement() {
     let (cards, model) = (v100_cards(), deepseek_config().unwrap());
-    let plain = SM70ExecutionPlan::resolve(&pp4_config(false), &cards, &model).unwrap();
+    let plain =
+        SM70ExecutionPlan::resolve_for_arch(ArchBackend::Sm70, &pp4_config(false), &cards, &model)
+            .unwrap();
 
     assert!(!plain.embed_on_host);
     assert_eq!(plain.embed_host_bytes, 0);
