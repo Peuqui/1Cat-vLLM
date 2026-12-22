@@ -186,8 +186,10 @@ pub fn kda_replay_slot_bytes(model_cfg: &ModelConfig, heads: usize, mtp_steps: u
 
 /// Bytes a stage spends on speculation with `drafter`: `(weights, runtime)`. Every stage that holds
 /// taps keeps their `[tokens, hidden]` copies (`AuxTaps`); the last stage also holds the drafter:
-/// its pack, the KV ring of every state slot and the engine's scratch. With `embed_on_host` the
-/// pack's embedding table stays in host RAM (`Glm5Draft::load`) and is not counted on the card.
+/// its pack, the KV ring of every state slot and the engine's scratch, each as one card of that
+/// stage holds it (`DrafterPlan::rank`; `resolve_glm_drafter` admits only a pack cut for the
+/// stage's cards). With `embed_on_host` the pack's embedding table stays in host RAM
+/// (`Glm5Draft::load`) and is not counted on the card.
 fn glm_drafter_bytes(
     drafter: &DrafterPlan,
     embed_on_host: bool,

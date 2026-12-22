@@ -68,8 +68,8 @@ mod vram_budget;
 
 pub use accel::{
     AccelDecision, AccelerationProfile, AccelerationRegistry, CommAccelPolicy, GemmAccelPolicy,
-    LmHeadAccelPolicy, LmHeadTop1Policy, MoeAccelPolicy, SpecAccelPolicy, locate_draft_dir,
-    pack_has_dflash2,
+    LmHeadAccelPolicy, LmHeadTop1Policy, MoeAccelPolicy, ONECW_TP_SIZE_OFFSET, SpecAccelPolicy,
+    locate_draft_dir, pack_has_dflash2,
 };
 pub use backend::{
     ArchBackend, BackendCapabilities, backend_mismatch, ensure_backend_serves_stage,
@@ -134,7 +134,9 @@ pub use scratch_layout::{
     PersistentScratch, PhasedScratch, SCRATCH_ALIGN, ScratchLayout, ScratchLife, ScratchPhase,
     ScratchPlacement, ScratchSlot, ScratchSteps, scratch_aligned,
 };
-pub use spec_drafter::{DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DrafterPlan, SELECTOR_TOP_K};
+pub use spec_drafter::{
+    DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DrafterPlan, DrafterRankDims, SELECTOR_TOP_K,
+};
 pub use spec_policy::{ThroughputRule, VerifyLengthConfig, VerifyLengthParams};
 pub use stage_layout::{DEFAULT_TP_WIDTH, StageLayout, VALID_TP_WIDTHS};
 pub use state_pool_budget::{

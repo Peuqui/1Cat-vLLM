@@ -759,3 +759,6 @@ fn the_probe_reads_the_arena_bytes_of_the_drafters_embedding() {
     write_onecw_manifest(&without.0.join("rank0.1cw"), dflash2_manifest(&[]));
     assert_eq!(probe_onecw_pack(&without.0).unwrap().df_embedding_bytes, 0);
 }
+
+#[path = "accel_spec_width_tests.rs"]
+mod width_tests;

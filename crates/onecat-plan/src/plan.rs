@@ -447,6 +447,7 @@ impl SM70ExecutionPlan {
         let first = selected_hw[0];
         let drafter = (mtp_steps > 0)
             .then(|| resolve_glm_drafter(config, model_cfg))
+            .transpose()?
             .flatten();
         if let Some(drafter) = &drafter {
             drafter.check_rounds(mtp_steps)?;
