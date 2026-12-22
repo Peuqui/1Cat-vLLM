@@ -31,14 +31,19 @@
 // is byte-identical to the output of the call on the stream without branch
 // resources. The whole workspace and the output are filled with 0xFF (NaN in
 // FP16) before every run, so a stage that reads a partial before its producer
-// ran shows up as NaN instead of as the value an earlier run left there.
+// ran shows up as NaN instead of as the value an earlier run left there. Six
+// routings per row count: three random ones, one where every token picks the
+// same experts, and two with ids outside the expert range that leave one group
+// (the second half is empty) and none.
 //
-// The second stream of a stream has the priority of that stream. The rule is
+// The second stream of a stream has the priority of that stream. The compiled
+// W13 kernels must be resident as often per SM as the wave model counts. The
+// rule is
 // also asked at the edges of its bands, for a device with few SMs, for few
 // groups and for top_k 1; the route condition is asked for the fused M8 route,
 // several strips and a stream that cannot branch; and the W2 launcher must
 // reject a single stage (kernel only, reduce only) on every route but the
-// single-strip workspace route.
+// single-strip workspace route without a shared expert.
 //
 // Weights are reproducible random bytes in the packed (QPN2, VEC4) format; the
 // outputs are only compared against each other. The same binary runs on Volta
@@ -160,6 +165,19 @@ std::vector<int32_t> shared_routes(const Shape& s, int rows) {
   return ids;
 }
 
+// Routings that leave a half without a group. An id outside the expert range
+// (below or above) selects no expert; with `one_group` the first selection of
+// every token is the same expert, so the call has one group and its second
+// half none, otherwise the call has no group at all.
+std::vector<int32_t> sparse_routes(const Shape& s, int rows, bool one_group) {
+  std::vector<int32_t> ids;
+  for (int t = 0; t < rows; ++t)
+    for (int k = 0; k < s.top_k; ++k)
+      ids.push_back(k == 0 && one_group ? 3
+                                        : (((t + k) & 1) ? -1 : s.experts + 3));
+  return ids;
+}
+
 struct PlanArrays {
   std::vector<int32_t> gids, goff;
   bool operator==(const PlanArrays& o) const {
@@ -170,11 +188,13 @@ struct PlanArrays {
 // The plan the grouped forward builds for `ids`: the routed experts become
 // groups in increasing expert id; with a second half (at < max_groups) the
 // first ceil(n / 2) stay at index 0 and the others start at `at` (the groups
-// between are empty and end where the second window starts).
+// between are empty and end where the second window starts). Ids outside the
+// expert range belong to no group.
 PlanArrays expected_plan(const std::vector<int32_t>& ids, int experts,
                          int max_groups, int at) {
   std::vector<int32_t> count(experts, 0);
-  for (int32_t e : ids) ++count[e];
+  for (int32_t e : ids)
+    if (e >= 0 && e < experts) ++count[e];
   std::vector<int32_t> groups, offsets;
   int32_t total = 0;
   for (int e = 0; e < experts; ++e) {
@@ -212,6 +232,38 @@ int groups_per_wave(int rows, int inter, int sm_count) {
   const int resident = rows <= 8 ? 3 : 2;
   const int z = rows <= 16 ? 0 : (rows <= 64 ? 1 : (rows <= 256 ? 2 : 3));
   return sm_count * resident / ((inter / 32) << z);
+}
+
+// The wave model counts on the resident blocks the launch bounds of the W13
+// kernels name. The bounds are a minimum: a kernel that compiled to fewer
+// registers would be resident more often and a wave would hold more groups
+// than the rule assumes. Every kernel of the dispatch must be resident exactly
+// 3 times (one pass) and 2 times (row reuse) on the card of this run.
+int check_resident_blocks(int device) {
+  struct Pass {
+    const char* what;
+    bool one_row_pass;
+    int resident;
+  };
+  const Pass passes[] = {{"one pass of up to 8 rows", true, 3},
+                         {"row reuse above 8 rows", false, 2}};
+  int failures = 0;
+  for (const Pass& p : passes) {
+    W13ResidentBlocks blocks{};
+    CHECK_OK(w13_vec4_resident_blocks(device, p.one_row_pass, &blocks));
+    if (blocks.least != p.resident || blocks.most != p.resident) {
+      ++failures;
+      std::printf(
+          "FAIL resident blocks, W13 %s: %d to %d per SM over the kernels of "
+          "the dispatch (the wave model counts on %d)\n",
+          p.what, blocks.least, blocks.most, p.resident);
+    }
+  }
+  if (failures == 0)
+    std::printf(
+        "resident blocks of the W13 kernels per SM: 3 (one pass) and 2 (row "
+        "reuse), as the wave model counts\n");
+  return failures;
 }
 
 // Whether the call is expected to run as two halves.
@@ -276,18 +328,18 @@ int check_rule_cases() {
     const int max_groups = std::min(slots, s.experts);
     const DecodeWorkspaceLayout layout =
         decode_workspace_layout(slots, s.experts, max_groups, s.inter);
-    const int rule_at = decide_group_split(
+    const bool rule_split = decide_group_split(
         GroupSplitQuery{true, c.rows, s.hidden, s.inter, s.top_k, max_groups,
                         true, kWorkspace - layout.w2},
         c.sm_count);
-    const int expected_at = c.split ? (max_groups + 1) / 2 : max_groups;
-    if (rule_at != expected_at ||
+    if (rule_split != c.split ||
         split_expected(s, c.rows, c.sm_count) != c.split) {
       ++failures;
       std::printf(
-          "FAIL rule %s rows %d on %d SMs: rule gives the second half at "
-          "group %d (expected %d of %d), the derivation of this test %s\n",
-          s.name, c.rows, c.sm_count, rule_at, expected_at, max_groups,
+          "FAIL rule %s rows %d on %d SMs: the rule says %s (expected %s), "
+          "the derivation of this test %s\n",
+          s.name, c.rows, c.sm_count, rule_split ? "two halves" : "one chain",
+          c.split ? "two halves" : "one chain",
           split_expected(s, c.rows, c.sm_count) == c.split ? "agrees"
                                                            : "DISAGREES");
     }
@@ -348,39 +400,48 @@ int check_route_cases() {
 }
 
 // A single W2 stage (kernel only or reduce only) exists for the single-strip
-// workspace route alone. The launcher must reject it for the fused M8 route and
-// for a workspace of several strips, not run another route in its place. The
-// buffers are zeros (no selection in any group): only the status counts.
+// workspace route without a shared expert alone. The launcher must reject it
+// for the fused M8 route, for a workspace of several strips and for a
+// descriptor with a shared expert (whose blocks every kernel stage would run
+// again), not run another route in its place. The buffers are zeros (no
+// selection in any group): only the status counts.
 int check_w2_stage_routes(OnecatSession sess, OnecatStream stream) {
   struct StageCase {
     const char* what;
     int hidden, inter, top_k, rows;
     size_t workspace_bytes;
+    bool shared_expert;
     W2Stage stage;
     OnecatStatus expected;
   };
   constexpr size_t kFull = 1u << 20;  // holds the whole W2 workspace
   constexpr size_t kThreeTiles = 3u * 2048u;  // 32 slots x 32 columns x FP16
   const StageCase cases[] = {
-      {"fused M8 route, kernel and reduce", 2048, 128, 8, 4, kFull,
+      {"fused M8 route, kernel and reduce", 2048, 128, 8, 4, kFull, false,
        W2Stage::kKernelAndReduce, ONECAT_OK},
-      {"fused M8 route, kernel only", 2048, 128, 8, 4, kFull,
+      {"fused M8 route, kernel only", 2048, 128, 8, 4, kFull, false,
        W2Stage::kKernelOnly, ONECAT_ERR_INVALID_ARG},
-      {"fused M8 route, reduce only", 2048, 128, 8, 4, kFull,
+      {"fused M8 route, reduce only", 2048, 128, 8, 4, kFull, false,
        W2Stage::kReduceOnly, ONECAT_ERR_INVALID_ARG},
-      {"several W2 strips, kernel only", 512, 1024, 8, 4, kThreeTiles,
+      {"several W2 strips, kernel only", 512, 1024, 8, 4, kThreeTiles, false,
        W2Stage::kKernelOnly, ONECAT_ERR_INVALID_ARG},
-      {"several W2 strips, reduce only", 512, 1024, 8, 4, kThreeTiles,
+      {"several W2 strips, reduce only", 512, 1024, 8, 4, kThreeTiles, false,
        W2Stage::kReduceOnly, ONECAT_ERR_INVALID_ARG},
-      {"single strip, kernel only", 512, 1024, 8, 4, kFull,
+      {"single strip, kernel only", 512, 1024, 8, 4, kFull, false,
        W2Stage::kKernelOnly, ONECAT_OK},
-      {"single strip, reduce only", 512, 1024, 8, 4, kFull,
+      {"single strip, reduce only", 512, 1024, 8, 4, kFull, false,
        W2Stage::kReduceOnly, ONECAT_OK},
+      {"single strip with a shared expert, kernel and reduce", 512, 1024, 8, 4,
+       kFull, true, W2Stage::kKernelAndReduce, ONECAT_OK},
+      {"single strip with a shared expert, kernel only", 512, 1024, 8, 4, kFull,
+       true, W2Stage::kKernelOnly, ONECAT_ERR_INVALID_ARG},
+      {"single strip with a shared expert, reduce only", 512, 1024, 8, 4, kFull,
+       true, W2Stage::kReduceOnly, ONECAT_ERR_INVALID_ARG},
   };
   constexpr size_t kZeros = 4u << 20;
   DevBuf zeros(sess, kZeros), out(sess, kFull), workspace(sess, kFull);
-  CHECK_CU(cudaMemset(zeros.ptr, 0, kZeros));
-  CHECK_CU(cudaMemset(workspace.ptr, 0, kFull));
+  fill_device(zeros.ptr, 0, kZeros);
+  fill_device(workspace.ptr, 0, kFull);
   int failures = 0;
   for (const StageCase& c : cases) {
     OnecatMoeSkinnyNvfp4W2Desc w2{};
@@ -392,6 +453,10 @@ int check_w2_stage_routes(OnecatSession sess, OnecatStream stream) {
     w2.perm = static_cast<const int32_t*>(zeros.ptr);
     w2.gids = static_cast<const int32_t*>(zeros.ptr);
     w2.goff = static_cast<const int32_t*>(zeros.ptr);
+    if (c.shared_expert) {
+      w2.shared_act = zeros.ptr;
+      w2.shared_down_w = zeros.ptr;
+    }
     w2.output = out.ptr;
     w2.workspace = workspace.ptr;
     w2.workspace_bytes = c.workspace_bytes;
@@ -413,7 +478,9 @@ int check_w2_stage_routes(OnecatSession sess, OnecatStream stream) {
   if (failures == 0)
     std::printf(
         "W2 stages: a single stage runs on the single-strip workspace route "
-        "and is rejected on the fused M8 route and with several strips\n");
+        "and is rejected on the fused M8 route, with several strips and with a "
+        "shared expert (%zu cases)\n",
+        std::size(cases));
   return failures;
 }
 
@@ -560,16 +627,23 @@ int run_shape(const Shape& s, OnecatSession sess, OnecatStream stream,
     const size_t out_bytes = static_cast<size_t>(rows) * s.hidden * 2;
 
     // The rule as the library sees it, on a stream that can branch.
-    const int rule_at = decide_group_split(
+    const bool rule_split = decide_group_split(
         GroupSplitQuery{true, rows, s.hidden, s.inter, s.top_k, max_groups,
                         true, workspace_bytes - layout.w2},
         sm_count);
     const bool expect_split = split_expected(s, rows, sm_count);
+    // first index of the second window, worked out here as the plan kernel
+    // and the forward must agree on it
     const int expected_at = expect_split ? (max_groups + 1) / 2 : max_groups;
 
+    // A selection with an id outside the expert range belongs to no group, so
+    // no stage writes its partial and the reduce sums what the workspace held:
+    // zeros for the routings with such ids (the output then stays finite and
+    // comparable), NaN for all others.
+    int workspace_fill = 0xFF;
     const auto poison = [&] {
-      CHECK_CU(cudaMemset(d_ws.ptr, 0xFF, kWorkspace));
-      CHECK_CU(cudaMemset(d_out.ptr, 0xFF, out_bytes));
+      fill_device(d_ws.ptr, workspace_fill, kWorkspace);
+      fill_device(d_out.ptr, 0xFF, out_bytes);
     };
     const auto read_plan = [&] {
       PlanArrays p;
@@ -619,11 +693,14 @@ int run_shape(const Shape& s, OnecatSession sess, OnecatStream stream,
     };
 
     const int failures_before = failures;
-    for (uint32_t trial = 0; trial < 4; ++trial) {
-      // trials 0 to 2: random routings; trial 3: every token the same experts
+    for (uint32_t trial = 0; trial < 6; ++trial) {
+      // trials 0 to 2: random routings; trial 3: every token the same experts;
+      // trial 4: one group (the second half has none); trial 5: no group
       const std::vector<int32_t> ids =
-          trial < 3 ? random_routes(s, rows, 1000 * rows + trial)
-                    : shared_routes(s, rows);
+          trial < 3    ? random_routes(s, rows, 1000 * rows + trial)
+          : trial == 3 ? shared_routes(s, rows)
+                       : sparse_routes(s, rows, trial == 4);
+      workspace_fill = trial < 4 ? 0xFF : 0x00;
       CHECK_OK(onecat_memcpy_h2d_async(d_ids.ptr, ids.data(), ids.size() * 4,
                                        stream));
       CHECK_OK(onecat_stream_sync(stream));
@@ -646,8 +723,7 @@ int run_shape(const Shape& s, OnecatSession sess, OnecatStream stream,
       // outputs of NaN or zeros would compare equal for any bug
       std::vector<uint16_t> halves(out_bytes / 2);
       std::memcpy(halves.data(), plain_out.data(), out_bytes);
-      if (count_finite_nonzero(halves.data(), halves.size()) <
-          halves.size() * 9 / 10) {
+      if (!output_is_comparable(halves.data(), halves.size())) {
         std::printf(
             "FAIL %s rows %d trial %u: reference output is mostly NaN or "
             "zero\n",
@@ -672,15 +748,16 @@ int run_shape(const Shape& s, OnecatSession sess, OnecatStream stream,
       const bool outputs_ok = plain_out == eager_out &&
                               plain_out == graph_out &&
                               plain_out == plain_graph_out;
-      if (rule_at != expected_at || !route_ok || !plain_shape_ok ||
+      if (rule_split != expect_split || !route_ok || !plain_shape_ok ||
           !split_shape_ok || !plans_ok || !outputs_ok) {
         ++failures;
         std::printf(
-            "FAIL %s rows %d trial %u: rule gives the second half at group %d "
-            "(expected %d of %d), plain graph %s (%d kernels), split graph %s "
-            "(%d kernels, %d roots, %d sinks, %d forks, %d joins), plans %s, "
-            "outputs %s\n",
-            s.name, rows, trial, rule_at, expected_at, max_groups,
+            "FAIL %s rows %d trial %u: the rule says %s (expected %s, second "
+            "half from group %d of %d), plain graph %s (%d kernels), split "
+            "graph %s (%d kernels, %d roots, %d sinks, %d forks, %d joins), "
+            "plans %s, outputs %s\n",
+            s.name, rows, trial, rule_split ? "two halves" : "one chain",
+            expect_split ? "two halves" : "one chain", expected_at, max_groups,
             plain_shape_ok && route_ok ? "is as expected"
                                        : "IS NOT AS EXPECTED",
             plain_shape.kernels,
@@ -695,13 +772,13 @@ int run_shape(const Shape& s, OnecatSession sess, OnecatStream stream,
       if (expect_split) {
         std::printf(
             "%-36s rows %3d: split taken and joined (second half from group "
-            "%d of %d), 3 random and 1 shared routing byte-identical to the "
-            "unsplit call\n",
+            "%d of %d), 3 random routings, 1 shared, 1 with one group and 1 "
+            "with none byte-identical to the unsplit call\n",
             s.name, rows, expected_at, max_groups);
       } else {
         std::printf(
-            "%-36s rows %3d: no split, 3 random and 1 shared routing "
-            "byte-identical, one chain\n",
+            "%-36s rows %3d: no split, 3 random routings, 1 shared, 1 with one "
+            "group and 1 with none byte-identical, one chain\n",
             s.name, rows);
       }
     }
@@ -720,11 +797,13 @@ int main() {
   // The copy stream of a session has no fork/join resources: the same call on
   // it is the unsplit reference (same kernels, one stream).
   OnecatStream plain_stream = onecat_session_copy_stream(sess);
+  const int device = onecat_session_device_id(sess);
   int sm_count = 0;
-  CHECK_CU(
-      cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, 0));
+  CHECK_CU(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount,
+                                  device));
 
   int failures = check_branch_priorities(sess, stream);
+  failures += check_resident_blocks(device);
   failures += check_rule_cases();
   failures += check_route_cases();
   failures += check_w2_stage_routes(sess, stream);
