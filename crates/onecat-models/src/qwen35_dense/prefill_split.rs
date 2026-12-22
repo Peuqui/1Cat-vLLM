@@ -12,12 +12,13 @@ use std::sync::Arc;
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session};
+use onecat_plan::ModelConfig;
 
 use crate::blocks::LayerCancelPacer;
 use crate::blocks::dense_ops::DENSE_LINEAR_EX_MAX_TOKENS;
 use crate::prefill_split::{
-    PrefillPartnerLease, SplitPlan, SplitSync, partner_capacity, plan_split, split_rows,
-    with_main_copy_path,
+    PrefillPartnerLease, SplitPlan, SplitSync, partner_capacity, plan_split, split_reserve_bytes,
+    split_rows, with_main_copy_path,
 };
 use crate::{PrefillLaneRunner, StepInput};
 
@@ -26,6 +27,22 @@ use super::layers::LayerFlow;
 use super::ops_helpers::{PrefillNorm, fused_push_serves};
 use super::prefill_lane::Qwen35PrefillLaneRunner;
 use super::types::Qwen35Shared;
+
+/// VRAM the split takes from the KV pool for chunks of up to `max_step_tokens` rows: the partner of
+/// half B is a dense prefill lane runner for half the rows, and the all-reduces of both halves
+/// stage on the copy path.
+pub(super) fn split_reserve(
+    tp_size: usize,
+    model_cfg: &ModelConfig,
+    max_step_tokens: usize,
+) -> usize {
+    let lane = onecat_plan::lane::estimate_dense_lane_reserve_bytes(
+        tp_size,
+        model_cfg,
+        partner_capacity(max_step_tokens),
+    );
+    split_reserve_bytes(lane, tp_size, max_step_tokens, model_cfg.hidden_size)
+}
 
 /// Why the micro-batch split cannot run on a rank of this configuration (empty when it can); the
 /// one place that decides, for the KV reserve and the split alike. The family itself needs GDN

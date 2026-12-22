@@ -8,7 +8,7 @@ use super::super::buffers::{compute_qwen35_kv_blocks_budget, compute_qwen35_logi
 use super::super::ops_helpers::PrefillNorm;
 use super::{
     SpecSizing, fit_mtp_batch, halves_keep_kernel_class, halves_norm, plan_dense_split,
-    split_blockers,
+    split_blockers, split_reserve,
 };
 use crate::blocks::dense_ops::DENSE_LINEAR_EX_MAX_TOKENS;
 use crate::prefill_split::tests::prefill_step;
@@ -49,6 +49,42 @@ fn the_split_runs_on_tensor_parallel_models_without_dflash2() {
             .unwrap(),
         2048
     );
+}
+
+#[test]
+fn the_split_reserve_counts_the_copy_path_stage_of_both_communicators() {
+    let layer_types: Vec<&str> = (0..64)
+        .map(|i| {
+            if (i + 1) % 4 == 0 {
+                "full_attention"
+            } else {
+                "linear_attention"
+            }
+        })
+        .collect();
+    let cfg = onecat_plan::ModelConfig::from_json_value(&serde_json::json!({
+        "architectures": ["Qwen3_5ForConditionalGeneration"],
+        "text_config": {
+            "model_type": "qwen3_5_text",
+            "vocab_size": 248320,
+            "hidden_size": 5120,
+            "intermediate_size": 17408,
+            "num_hidden_layers": 64,
+            "num_attention_heads": 24,
+            "num_key_value_heads": 4,
+            "head_dim": 256,
+            "layer_types": layer_types,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 48,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128
+        }
+    }))
+    .expect("qwen3.8 27b config");
+    // 4096-row chunks on TP2: halves of at most 2112 rows; each of the two communicators stages
+    // 2 copies of 2112 x 5120 FP16 values on the card (82.5 MiB in all).
+    let lane = onecat_plan::lane::estimate_dense_lane_reserve_bytes(2, &cfg, 2112);
+    assert_eq!(split_reserve(2, &cfg, 4096) - lane, 2 * 2 * 2112 * 5120 * 2);
 }
 
 #[test]

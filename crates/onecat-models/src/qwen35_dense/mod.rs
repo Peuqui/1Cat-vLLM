@@ -315,8 +315,7 @@ impl Qwen35DenseRank {
             if split_min_tokens == 0 {
                 return 0;
             }
-            let rows = crate::prefill_split::partner_capacity(max_toks);
-            onecat_plan::lane::estimate_dense_lane_reserve_bytes(tp_size, model_cfg, rows)
+            prefill_split::split_reserve(tp_size, model_cfg, max_toks)
         };
         let eval_kv_and_gdn_budget = |sizing: SpecSizing, split_reserve_bytes: usize, log: bool| {
             let SpecSizing {
