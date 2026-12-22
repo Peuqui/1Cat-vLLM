@@ -19,7 +19,7 @@ use std::ops::Range;
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DevicePtr, Session};
+use onecat_ops::{Comm, DevicePtr, Session};
 use onecat_plan::ModelConfig;
 
 use super::runner_tests::{BLOCK_SIZE, STREAMS, config, empty_step};
@@ -98,9 +98,11 @@ pub(super) fn prompt_of(runner: &Glm5Runner, cfg: &ModelConfig, rows: usize) -> 
 
 /// Runs `range` of `prompt` as one step of `place` and reads what the step produced: the handover
 /// streams of its tokens (stages that hand on) and the logits of its last token (the last stage).
+/// `comm` joins the cards of a stage of several; a stage of one card passes `None`.
 pub(super) fn execute_as(
     runner: &mut Glm5Runner,
     sess: &Session,
+    comm: Option<&Comm>,
     prompt: &Prompt,
     range: Range<usize>,
     place: &Place,
@@ -147,7 +149,7 @@ pub(super) fn execute_as(
     }
     let logits = runner.forward_prepared(
         sess,
-        None,
+        comm,
         step.forward_dims(),
         is_last.then_some(&step.logit_token_indices[..]),
         stream,
@@ -237,9 +239,9 @@ fn verify_then_step(
     };
     let stream = sess.compute_stream();
     let begin = StepKind::Plain { reset: true };
-    execute_as(runner, sess, prompt, 0..PREFIX_TOKENS, &place, begin)?;
+    execute_as(runner, sess, None, prompt, 0..PREFIX_TOKENS, &place, begin)?;
     let verify = PREFIX_TOKENS..PREFIX_TOKENS + VERIFY_TOKENS;
-    execute_as(runner, sess, drafts, verify, &place, StepKind::Verify)?;
+    execute_as(runner, sess, None, drafts, verify, &place, StepKind::Verify)?;
     runner.verify_commit_accept(
         &[place.slot],
         &[VERIFY_ACCEPT],
@@ -248,7 +250,7 @@ fn verify_then_step(
     )?;
     let kept = PREFIX_TOKENS + VERIFY_ACCEPT as usize + 1;
     let go_on = StepKind::Plain { reset: false };
-    let out = execute_as(runner, sess, prompt, kept..kept + 1, &place, go_on)?;
+    let out = execute_as(runner, sess, None, prompt, kept..kept + 1, &place, go_on)?;
     let produced = if out.streams.is_empty() {
         out.logits
     } else {

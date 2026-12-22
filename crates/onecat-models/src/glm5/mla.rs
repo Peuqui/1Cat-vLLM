@@ -190,7 +190,7 @@ pub struct Glm5MlaScratch {
     o_latent: DeviceView,
     o_heads: DeviceView,
     attn_workspace: DeviceView,
-    indexer: Glm5IndexerScratch,
+    pub(super) indexer: Glm5IndexerScratch,
 }
 
 impl Glm5MlaScratch {

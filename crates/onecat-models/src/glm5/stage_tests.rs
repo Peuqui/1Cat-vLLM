@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DevicePtr, OnecatStream, Session};
+use onecat_ops::{Comm, DevicePtr, OnecatStream, Session};
 use onecat_plan::{GlmTpDims, LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig};
 use onecat_weights::{LoadOptions, WeightArena};
 
@@ -57,11 +57,22 @@ fn pack_dir(split: &str, stage: usize) -> Result<PathBuf> {
 }
 
 pub(super) fn load_pack(sess: &Session, dir: &Path) -> Result<WeightArena> {
+    load_rank_pack(sess, None, dir, 0, 1)
+}
+
+/// Rank `rank` of the pack of a stage of `width` cards in `dir`.
+pub(super) fn load_rank_pack(
+    sess: &Session,
+    comm: Option<&Comm>,
+    dir: &Path,
+    rank: usize,
+    width: usize,
+) -> Result<WeightArena> {
     let load = LoadOptions {
         strict_plan: false,
         ..LoadOptions::default()
     };
-    WeightArena::load_rank(sess, None, dir, 0, 1, &load)
+    WeightArena::load_rank(sess, comm, dir, rank, width, &load)
 }
 
 pub(super) fn load_arena(

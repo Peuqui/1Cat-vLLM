@@ -10,19 +10,17 @@
 // same bits in both sequences. The GEMMs compute every row on its own, so equal inputs give equal
 // rows within one call.
 //
-// Environment as in `kda_tests.rs` (KDA, `GLM5_TEST_KDA_PACK_DIR`) and `mla_tests.rs` (MLA,
-// `GLM5_TEST_PACK_DIR`), with `GLM_CHECKPOINT_DIR`; the tests are `#[ignore]`d.
-
-use std::path::Path;
+// Environment: `GLM_CHECKPOINT_DIR` and `GLM5_TEST_TP_PACKS_DIR` (the stage packs for one and for
+// two cards, made on demand); the tests are `#[ignore]`d: they need the checkpoint.
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Session};
-use onecat_plan::{ModelConfig, glm_indexer_owned, indexer_ring_tokens, test_env};
-use onecat_weights::{LoadOptions, WeightArena};
+use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr};
+use onecat_plan::{GlmTpDims, ModelConfig, glm_indexer_owned, indexer_ring_tokens};
 
+use super::stage_tests::load_rank_pack;
 use super::test_support::{
-    Lcg, activations, checkpoint, download, ensure_pack, kda_state, random_f16, session, upload,
+    Lcg, activations, checkpoint, download, kda_state, random_f16, session, tp_pack, upload,
 };
 use super::{
     Glm5Exec, Glm5KdaBatch, Glm5KdaLayer, Glm5KdaReplay, Glm5KdaScratch, Glm5KdaSpec, Glm5MlaBatch,
@@ -85,22 +83,6 @@ impl Inputs {
     }
 }
 
-fn load_arena(
-    sess: &Session,
-    checkpoint: &Path,
-    env: &str,
-    split: &str,
-    stage: usize,
-) -> Result<WeightArena> {
-    let pack_dir = test_env::require_path(env)?;
-    ensure_pack(checkpoint, &pack_dir, split, stage)?;
-    let load = LoadOptions {
-        strict_plan: false,
-        ..LoadOptions::default()
-    };
-    WeightArena::load_rank(sess, None, &pack_dir, 0, 1, &load)
-}
-
 /// Rows `[2 * count, hidden]` FP16 of one step: sequence 0 first.
 fn split_rows(out: &[u16], hidden: usize, count: usize) -> [&[u16]; 2] {
     [
@@ -135,16 +117,17 @@ fn check_round(out: &[u16], hidden: usize, accept: usize, what: &str) {
 /// Outputs per round and the final state of both slots.
 type KdaRun = (Vec<Vec<u16>>, [Vec<u8>; 2]);
 
-/// Runs the context and the verify rounds through the KDA block of layer 0; `replay` false runs the
-/// verify steps as plain steps (the old behaviour). Returns the outputs per round and the final
-/// state of both slots.
-fn run_kda(replay: bool) -> Result<KdaRun> {
+/// Runs the context and the verify rounds through the KDA block of layer 0 of rank `rank` of a
+/// stage of `width` cards; `replay` false runs the verify steps as plain steps (the old
+/// behaviour). Returns the outputs per round and the final state of both slots.
+fn run_kda(replay: bool, width: usize, rank: usize) -> Result<KdaRun> {
     let checkpoint = checkpoint()?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
-    let spec = Glm5KdaSpec::from_model_config(&cfg, &super::stage_tests::whole_stage(&cfg));
+    let spec = Glm5KdaSpec::from_model_config(&cfg, &GlmTpDims::new(&cfg, width)?);
     let sess = session()?;
     let stream = sess.compute_stream();
-    let arena = load_arena(&sess, &checkpoint, "GLM5_TEST_KDA_PACK_DIR", "1,1,43", 0)?;
+    let pack_dir = tp_pack(&checkpoint, "1,1,43", 0, width)?;
+    let arena = load_rank_pack(&sess, None, &pack_dir, rank, width)?;
     let layer = Glm5KdaLayer::resolve(&arena, &spec, 0)?;
     let scratch = Glm5KdaScratch::new(&sess, &spec, MAX_TOKENS as i32)?;
     let workspace = Glm5Workspace::new(&sess)?;
@@ -243,25 +226,45 @@ fn run_kda(replay: bool) -> Result<KdaRun> {
 }
 
 #[test]
-#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_KDA_PACK_DIR: the GLM-5.3-Flash checkpoint and its stage 0 pack (1,1,43)"]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_TP_PACKS_DIR: the GLM-5.3-Flash checkpoint and its stage 0 pack (1,1,43, made on demand)"]
 fn kda_block_verify_leaves_no_trace_of_rejected_drafts() -> Result<()> {
-    let (outputs, [state_a, state_b]) = run_kda(true)?;
+    check_replay_of_rank(1, 0)
+}
+
+/// The same check on each rank of a stage of two cards: a rank replays its own heads and channels,
+/// so rejected drafts must leave no trace in the state of either slice.
+#[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_TP_PACKS_DIR: the GLM-5.3-Flash checkpoint and its stage 0 pack (1,1,43, made on demand for one and two cards)"]
+fn kda_block_of_every_rank_of_two_cards_verify_leaves_no_trace_of_rejected_drafts() -> Result<()> {
+    for rank in 0..2 {
+        check_replay_of_rank(2, rank)?;
+    }
+    Ok(())
+}
+
+fn check_replay_of_rank(width: usize, rank: usize) -> Result<()> {
+    let (outputs, [state_a, state_b]) = run_kda(true, width, rank)?;
     let hidden = outputs[0].len() / (2 * VERIFY);
     for (round, (out, &accept)) in outputs.iter().zip(&ACCEPT).enumerate() {
-        check_round(out, hidden, accept, &format!("KDA round {round}"));
+        check_round(
+            out,
+            hidden,
+            accept,
+            &format!("KDA rank {rank} of {width}, round {round}"),
+        );
     }
     assert!(
         state_a == state_b,
-        "KDA state after the flush differs between the sequences"
+        "KDA state of rank {rank} of {width} after the flush differs between the sequences"
     );
     Ok(())
 }
 
 /// The check fails without the replay: plain verify steps keep the rejected drafts in the state.
 #[test]
-#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_KDA_PACK_DIR: the GLM-5.3-Flash checkpoint and its stage 0 pack (1,1,43)"]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_TP_PACKS_DIR: the GLM-5.3-Flash checkpoint and its stage 0 pack (1,1,43, made on demand)"]
 fn kda_block_without_replay_keeps_rejected_drafts() -> Result<()> {
-    let (outputs, [state_a, state_b]) = run_kda(false)?;
+    let (outputs, [state_a, state_b]) = run_kda(false, 1, 0)?;
     let hidden = outputs[0].len() / (2 * VERIFY);
     let [a, b] = split_rows(&outputs[1], hidden, VERIFY);
     assert_ne!(
@@ -277,19 +280,35 @@ fn kda_block_without_replay_keeps_rejected_drafts() -> Result<()> {
 /// entries of rejected drafts before any query reads them. The indexer keeps 4 pools (16 tokens)
 /// so that the selection depends on the pooled keys.
 #[test]
-#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and its stage 1 pack (3,1,41)"]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_TP_PACKS_DIR: the GLM-5.3-Flash checkpoint and its stage 1 pack (3,1,41, made on demand)"]
 fn mla_block_verify_leaves_no_trace_of_rejected_drafts() -> Result<()> {
+    check_mla_rollback_of_rank(1, 0)
+}
+
+/// Every rank of a stage of two cards keeps the whole caches and the indexer, so each rank leaves
+/// no trace of its rejected drafts either.
+#[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_TP_PACKS_DIR: the GLM-5.3-Flash checkpoint and its stage 1 packs for one and two cards (3,1,41, made on demand)"]
+fn mla_block_of_every_rank_of_two_cards_verify_leaves_no_trace_of_rejected_drafts() -> Result<()> {
+    for rank in 0..2 {
+        check_mla_rollback_of_rank(2, rank)?;
+    }
+    Ok(())
+}
+
+fn check_mla_rollback_of_rank(width: usize, rank: usize) -> Result<()> {
     let checkpoint = checkpoint()?;
     const BLOCK_SIZE: i32 = 16;
     const BLOCKS_PER_SEQ: i32 = 4;
     /// Sequence 0 on blocks 5, 2, 7, 0; sequence 1 on 3, 6, 1, 4.
     const BLOCK_TABLE: [i32; 8] = [5, 2, 7, 0, 3, 6, 1, 4];
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
-    let mut spec = Glm5MlaSpec::from_model_config(&cfg, &super::stage_tests::whole_stage(&cfg));
+    let mut spec = Glm5MlaSpec::from_model_config(&cfg, &GlmTpDims::new(&cfg, width)?);
     spec.indexer.topk = 4 * spec.indexer.pool;
     let sess = session()?;
     let stream = sess.compute_stream();
-    let arena = load_arena(&sess, &checkpoint, "GLM5_TEST_PACK_DIR", "3,1,41", 1)?;
+    let pack_dir = tp_pack(&checkpoint, "3,1,41", 1, width)?;
+    let arena = load_rank_pack(&sess, None, &pack_dir, rank, width)?;
     let layer = Glm5MlaLayer::resolve(&arena, &spec, 3)?;
     let max_context = (CONTEXT + ACCEPT.len() * VERIFY) as i32;
     let scratch = Glm5MlaScratch::new(

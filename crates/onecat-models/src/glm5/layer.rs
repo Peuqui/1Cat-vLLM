@@ -345,7 +345,7 @@ impl Glm5Layer {
 
     /// First half: collapse, attention, sum over the stage's cards, expand.
     #[allow(clippy::too_many_arguments)]
-    fn forward_attention(
+    pub(super) fn forward_attention(
         &self,
         sess: &Session,
         scratch: &Glm5LayerScratch,
