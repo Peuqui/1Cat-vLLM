@@ -9,8 +9,8 @@ use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DevicePtr, stream_sync};
 use onecat_plan::{
-    DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DrafterPlan, DrafterRankDims, GLM5_DRAFTER_EMBEDDING,
-    KvCodecKind, blocks_for_context, test_env,
+    DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DraftRowProjection, DrafterPlan, DrafterRankDims,
+    GLM5_DRAFTER_EMBEDDING, KvCodecKind, blocks_for_context, test_env,
 };
 use onecat_weights::WeightArena;
 
@@ -29,6 +29,10 @@ fn glm_drafter() -> (DrafterPlan, DFlash2Meta) {
 /// The DFlash2 drafter of GLM-5.3-Flash as a pack cut for the `width` cards of a last stage.
 fn glm_drafter_cut_for(width: usize) -> (DrafterPlan, DFlash2Meta) {
     let tap_layers = vec![5, 14, 24, 33, 42];
+    let rank = DrafterRankDims::new(32, 8, 12288, 128, width)
+        .expect("the packer cuts the GLM drafter for this width");
+    // The packer writes every projection of the five layers as dense FP16.
+    let fp16 = |outputs: usize, inputs: usize| (5 * outputs * inputs * 2) as u64;
     let plan = DrafterPlan {
         dir: PathBuf::new(),
         arena_bytes: 3_610_938_368,
@@ -45,8 +49,17 @@ fn glm_drafter_cut_for(width: usize) -> (DrafterPlan, DFlash2Meta) {
         sliding_window: 2048,
         tap_layers: tap_layers.clone(),
         selector_rank: 256,
-        rank: DrafterRankDims::new(32, 8, 12288, 128, width)
-            .expect("the packer cuts the GLM drafter for this width"),
+        // In the order of `DraftRowProjection::ALL`: the attention's convolution projection, Q, O,
+        // the FFN's convolution projection, gate/up and down.
+        draft_row_fp16_bytes: [
+            fp16(1024, 4096),
+            fp16(rank.q_dim, 4096),
+            fp16(4096, rank.q_dim),
+            fp16(1024, 4096),
+            fp16(2 * rank.intermediate, 4096),
+            fp16(4096, rank.intermediate),
+        ],
+        rank,
     };
     let meta = DFlash2Meta {
         num_layers: 5,
@@ -164,22 +177,36 @@ fn the_planned_ring_is_the_engines_block_size_times_the_ring_blocks() {
     );
 }
 
-/// The planner leaves `embedding_bytes` off the card with `--embed-on-host`; the loader must take
-/// exactly those bytes out of the drafter's VRAM arena, and the rows must still read the same.
+/// The planner leaves off the card what `host_resident_tensors` names: the embedding with
+/// `--embed-on-host` and the FP16 of the projections no round reads. The loader must take exactly
+/// those bytes out of the drafter's VRAM arena, and the embedding rows must still read the same.
 #[test]
 #[ignore = "needs GLM_DFLASH2_PACK_DIR (the packed drafter) and a card (GLM5_TEST_GPU)"]
-fn the_drafters_embedding_leaves_the_vram_arena_by_the_planned_bytes() -> Result<()> {
+fn the_host_resident_tensors_leave_the_vram_arena_by_the_planned_bytes() -> Result<()> {
     let dir = test_env::require_path("GLM_DFLASH2_PACK_DIR")?;
     let sess = session()?;
     let (plan, _) = glm_drafter();
-    let on_card = WeightArena::load_rank(&sess, None, &dir, 0, 1, &drafter_load_options(false))?;
-    let on_host = WeightArena::load_rank(&sess, None, &dir, 0, 1, &drafter_load_options(true))?;
+    let load = |host_tensors: &[String]| {
+        WeightArena::load_rank(&sess, None, &dir, 0, 1, &drafter_load_options(host_tensors))
+    };
+    let on_card = load(&[])?;
+    assert_eq!(on_card.arena_bytes() as u64, plan.arena_bytes);
+    // Six sequences: 48 rows, which the INT8 copies of the convolution projections do not serve.
+    for (embed_on_host, max_batch) in [(false, 1), (true, 6), (false, 17)] {
+        let lean = load(&plan.host_resident_tensors(embed_on_host, max_batch))?;
+        assert_eq!(
+            lean.arena_bytes() as u64,
+            plan.vram_arena_bytes(embed_on_host, max_batch),
+            "embedding on host {embed_on_host}, {max_batch} sequences"
+        );
+    }
+    let on_host = load(&plan.host_resident_tensors(true, 1))?;
+    // The embedding, and Q, O, the two convolution projections and the FFN's two of five layers.
     assert_eq!(
         on_card.arena_bytes() as u64 - on_host.arena_bytes() as u64,
-        plan.embedding_bytes
+        plan.embedding_bytes + 1840 * (1 << 20)
     );
-    assert_eq!(on_card.arena_bytes() as u64, plan.arena_bytes);
-    assert_eq!(on_host.arena_bytes() as u64, plan.vram_arena_bytes(true));
+    assert_eq!(on_host.arena_bytes() as u64, plan.vram_arena_bytes(true, 1));
 
     // The rows the drafter reads: the first, one in the middle and the last of the table.
     let row_bytes = 4096 * 2;
@@ -199,5 +226,45 @@ fn the_drafters_embedding_leaves_the_vram_arena_by_the_planned_bytes() -> Result
     for row in [0, rows / 2, rows - 1] {
         assert_eq!(read(&on_card, row)?, read(&on_host, row)?, "row {row}");
     }
+    Ok(())
+}
+
+/// A host-resident tensor its consumer gives up is gone by its name, so a later read fails loudly;
+/// a tensor on the card cannot be given up.
+#[test]
+#[ignore = "needs GLM_DFLASH2_PACK_DIR (the packed drafter) and a card (GLM5_TEST_GPU)"]
+fn a_host_resident_tensor_given_up_is_gone_by_its_name() -> Result<()> {
+    let dir = test_env::require_path("GLM_DFLASH2_PACK_DIR")?;
+    let sess = session()?;
+    let (plan, _) = glm_drafter();
+    let host_tensors = plan.host_resident_tensors(false, 1);
+    let mut arena = WeightArena::load_rank(
+        &sess,
+        None,
+        &dir,
+        0,
+        1,
+        &drafter_load_options(&host_tensors),
+    )?;
+    let q = DraftRowProjection::Q.fp16_tensor(0);
+    assert!(arena.is_host_resident(&q) && arena.has(&q));
+    arena.release_host_resident(&q)?;
+    assert!(!arena.is_host_resident(&q) && !arena.has(&q));
+    assert_eq!(
+        arena.get(&q).err().map(|error| error.to_string()),
+        Some(format!("missing tensor '{q}' in .1cw WeightArena"))
+    );
+    let not_resident =
+        |name: &str| format!("tensor '{name}' is not host-resident and cannot be given up");
+    assert_eq!(
+        arena.release_host_resident(&q).unwrap_err().to_string(),
+        not_resident(&q)
+    );
+    let k = "dflash2.layers.0.self_attn.k_proj.weight";
+    assert_eq!(
+        arena.release_host_resident(k).unwrap_err().to_string(),
+        not_resident(k)
+    );
+    assert!(arena.has(k));
     Ok(())
 }

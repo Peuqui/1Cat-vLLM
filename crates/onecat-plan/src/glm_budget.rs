@@ -188,9 +188,10 @@ pub fn kda_replay_slot_bytes(model_cfg: &ModelConfig, heads: usize, mtp_steps: u
 /// taps keeps their `[tokens, hidden]` copies (`AuxTaps`); the last stage also holds the drafter:
 /// its pack, the KV ring of every state slot and the engine's scratch, each as one card of that
 /// stage holds it (`DrafterPlan::rank`; `resolve_glm_drafter` admits only a pack cut for the
-/// stage's cards). With `embed_on_host` the pack's embedding table stays in host RAM
-/// (`Glm5Draft::load`) and is not counted on the card. `max_context` bounds the positions the
-/// drafter's buffers are sized for.
+/// stage's cards). What the loader keeps in host RAM is not counted on the card
+/// (`DrafterPlan::host_resident_tensors`): the pack's embedding table with `embed_on_host`, and
+/// the FP16 of the projections no round reads. `max_context` bounds the positions the drafter's
+/// buffers are sized for.
 #[allow(clippy::too_many_arguments)]
 fn glm_drafter_bytes(
     drafter: &DrafterPlan,
@@ -218,7 +219,7 @@ fn glm_drafter_bytes(
         .ring_kv_bytes(glm_state_slots(max_batch) as usize, 1 + mtp_steps)
         .unwrap_or(u64::MAX);
     (
-        drafter.vram_arena_bytes(embed_on_host),
+        drafter.vram_arena_bytes(embed_on_host, max_batch),
         taps + ring
             + drafter
                 .engine_bytes(max_batch, step_tokens, max_context)

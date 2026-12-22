@@ -88,7 +88,7 @@ fn runner_config() -> Glm5RunnerConfig {
         spec_tokens: 0,
         tap_layers: Vec::new(),
         lm_head_policy: LmHeadAccelPolicy::Fp8LmHead,
-        drafter_embedding_on_host: false,
+        drafter_host_tensors: Vec::new(),
         top1_policy: LmHeadTop1Policy::DeviceArgmax,
     }
 }

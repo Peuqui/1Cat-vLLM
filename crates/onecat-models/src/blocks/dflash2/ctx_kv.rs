@@ -14,6 +14,7 @@ use onecat_ops::{
     OnecatGemmInt8Qpn8Desc, OnecatKvCodec, OnecatQkNormRopeKvDesc, OnecatSliceCopyDesc,
     OnecatSpecCtxKvWriteDesc, OnecatSpecRmsNormResDesc, OnecatStream, Session,
 };
+use onecat_plan::qpn8_serves;
 
 use crate::LinearWeight;
 use crate::blocks::dense_ops::{DenseLinearExCall, try_forward_dense_linear_ex};
@@ -274,7 +275,7 @@ impl DFlash2Shared {
                 let mut kv_fused = false;
                 if dflash2_allow_qpn8_ctx_gemm(scratch.allow_global_bss, cur_toks_i32)
                     && let Some(ref pw) = l.m8_kv_ctx
-                    && (cur_toks_i32 <= 40 || (cur_toks_i32 <= 128 && pw.n >= 4096))
+                    && qpn8_serves(cur_toks_i32 as usize, pw.n as usize)
                 {
                     let outs_arr = [
                         DeviceMutPtr::from_buf(scratch.d_draft_k),

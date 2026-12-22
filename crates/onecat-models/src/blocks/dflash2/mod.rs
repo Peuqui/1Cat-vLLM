@@ -13,11 +13,14 @@
 pub mod capture;
 pub mod ctx_kv;
 mod draft_pass;
+mod draft_row;
 pub mod forward;
 #[cfg(test)]
 mod glm_bench;
 #[cfg(test)]
 mod glm_compare;
+#[cfg(test)]
+mod glm_fp16_tests;
 #[cfg(test)]
 mod glm_memory_tests;
 #[cfg(test)]
@@ -35,6 +38,7 @@ use onecat_plan::KvCodecKind;
 
 use crate::LinearWeight;
 
+pub use draft_row::DraftRowWeight;
 pub use weights::{detect_dflash2_meta, has_dflash2_weights, parse_dflash2_meta_slice};
 
 /// Canonical `dflash2.meta` / `dflash2.config_meta` `i32` length (22 elements = 88 bytes).
@@ -251,20 +255,20 @@ pub struct PackedM8Weight {
 pub struct DFlash2LayerWeights {
     pub input_layernorm: DevicePtr,
     pub post_attention_layernorm: DevicePtr,
-    pub q_proj: LinearWeight,
+    pub q_proj: DraftRowWeight,
     pub k_proj: LinearWeight,
     pub v_proj: LinearWeight,
-    pub o_proj: LinearWeight,
+    pub o_proj: DraftRowWeight,
     pub q_norm_w: DevicePtr,
     pub k_norm_w: DevicePtr,
     /// `[2, taps, hidden]` FP16 grouped convolution base kernel.
     pub attn_conv_base: DevicePtr,
     /// `[2 * taps * num_groups, hidden]` FP16 dynamic kernel projection.
-    pub attn_conv_proj: LinearWeight,
+    pub attn_conv_proj: DraftRowWeight,
     pub mlp_conv_base: DevicePtr,
-    pub mlp_conv_proj: LinearWeight,
-    pub gate_up_proj: LinearWeight,
-    pub down_proj: LinearWeight,
+    pub mlp_conv_proj: DraftRowWeight,
+    pub gate_up_proj: DraftRowWeight,
+    pub down_proj: DraftRowWeight,
     pub m8_qkv: Option<PackedM8Weight>,
     pub m8_qkv_ns: [i32; 3],
     pub m8_kv_ctx: Option<PackedM8Weight>,

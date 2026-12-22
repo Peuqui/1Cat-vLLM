@@ -13,7 +13,7 @@ use crate::fixtures::{glm_config, pp_config, v100};
 use crate::glm_budget;
 use crate::glm_weights::GlmWeightLayout;
 use crate::pp_stages::StageShare;
-use crate::spec_drafter::{DrafterPlan, DrafterRankDims, SpecBudget};
+use crate::spec_drafter::{DraftRowProjection, DrafterPlan, DrafterRankDims, SpecBudget};
 use crate::stage_layout::StageLayout;
 use crate::{ModelConfig, VramBudget};
 
@@ -21,9 +21,9 @@ const MIB: u64 = 1024 * 1024;
 const MTP_STEPS: usize = 6;
 const PREFILL_CHUNK: usize = 1024;
 /// Bytes of the real drafter pack's arena, the embedding included.
-const PACK_BYTES: u64 = 3_610_938_368;
+pub(crate) const PACK_BYTES: u64 = 3_610_938_368;
 /// The target embedding in the pack: 154 880 rows of 4096 FP16 values.
-const EMBEDDING_BYTES: u64 = 154_880 * 4096 * 2;
+pub(crate) const EMBEDDING_BYTES: u64 = 154_880 * 4096 * 2;
 
 /// The GLM-5.3-Flash drafter: 5 layers, hidden 4096, FFN 12288, 32 query and 8 KV heads of 128,
 /// a block of 8, a window of 2048 and taps after layers 5, 14, 24, 33 and 42. Cut for one card.
@@ -31,8 +31,9 @@ fn drafter() -> DrafterPlan {
     drafter_cut_for(1)
 }
 
-/// The same drafter as a pack cut for the `width` cards of a last stage.
-fn drafter_cut_for(width: usize) -> DrafterPlan {
+/// The same drafter as a pack cut for the `width` cards of a last stage. Its draft-row projections
+/// count as stored in a form that stays on the card; `draft_row_fp16_tests.rs` has the dense pack.
+pub(crate) fn drafter_cut_for(width: usize) -> DrafterPlan {
     DrafterPlan {
         dir: PathBuf::from("/packs/dflash2"),
         arena_bytes: PACK_BYTES,
@@ -49,12 +50,13 @@ fn drafter_cut_for(width: usize) -> DrafterPlan {
         sliding_window: 2048,
         tap_layers: vec![5, 14, 24, 33, 42],
         selector_rank: 256,
+        draft_row_fp16_bytes: [0; DraftRowProjection::COUNT],
         rank: DrafterRankDims::new(32, 8, 12288, 128, width).unwrap(),
     }
 }
 
 /// The context the test budgets are sized for.
-const MAX_CONTEXT: usize = 8192;
+pub(crate) const MAX_CONTEXT: usize = 8192;
 
 /// What the engine and the runner of this drafter allocate on a card that holds `kv` and `q`
 /// values of K/V and Q heads and an FFN of `ffn`, without the selector: every buffer by its shape,
@@ -235,7 +237,7 @@ fn stage_budget_ctx(
     stage_budget_for(1, max_context, share, plan, false)
 }
 
-fn stage_budget_for(
+pub(crate) fn stage_budget_for(
     width: usize,
     max_context: usize,
     share: StageShare,
@@ -269,7 +271,7 @@ fn stage_budget_for(
 /// A last stage of 5 layers (40..45) on a 48 GiB card, which holds the drafter and has room left
 /// for KV afterwards. (The real stage 4 of the 14,7,7,7,10 split has 10 layers and about 3 GB of
 /// KV before the drafter: see the report.)
-fn last_stage() -> StageShare {
+pub(crate) fn last_stage() -> StageShare {
     StageShare {
         first_layer: 40,
         num_layers: 5,
@@ -510,8 +512,8 @@ fn without_a_drafter_the_budget_is_unchanged() {
 #[test]
 fn the_drafters_embedding_is_not_counted_on_the_card_with_embed_on_host() {
     let plan = drafter();
-    assert_eq!(plan.vram_arena_bytes(false), PACK_BYTES);
-    assert_eq!(plan.vram_arena_bytes(true), PACK_BYTES - EMBEDDING_BYTES);
+    assert_eq!(plan.vram_arena_bytes(false, 1), PACK_BYTES);
+    assert_eq!(plan.vram_arena_bytes(true, 1), PACK_BYTES - EMBEDDING_BYTES);
     let (on_card, _) = stage_budget_embed(last_stage(), Some(&plan), false);
     let (on_host, _) = stage_budget_embed(last_stage(), Some(&plan), true);
     assert_eq!(
@@ -534,6 +536,6 @@ fn a_pack_without_the_embedding_keeps_all_its_bytes_on_the_card() {
         embedding_bytes: 0,
         ..drafter()
     };
-    assert!(!plan.embedding_on_host(true));
-    assert_eq!(plan.vram_arena_bytes(true), PACK_BYTES);
+    assert!(plan.host_resident_tensors(true, 1).is_empty());
+    assert_eq!(plan.vram_arena_bytes(true, 1), PACK_BYTES);
 }

@@ -57,9 +57,9 @@ pub struct Glm5RunnerConfig {
     /// Layers after whose block a drafter tap is taken (its `target_layer_ids`); empty without a
     /// drafter. Each stage captures the taps of its own layers and hands every tap on.
     pub tap_layers: Vec<usize>,
-    /// Whether the drafter keeps the target embedding of its pack in host RAM
-    /// (`DrafterPlan::embedding_on_host`); false without a drafter.
-    pub drafter_embedding_on_host: bool,
+    /// The tensors of the drafter's pack the loader keeps in host RAM
+    /// (`DrafterPlan::host_resident_tensors`); empty without a drafter.
+    pub drafter_host_tensors: Vec<String>,
     pub lm_head_policy: LmHeadAccelPolicy,
     pub top1_policy: LmHeadTop1Policy,
 }
@@ -97,10 +97,11 @@ impl Glm5RunnerConfig {
                 .as_ref()
                 .map(|drafter| drafter.tap_layers.clone())
                 .unwrap_or_default(),
-            drafter_embedding_on_host: plan
+            drafter_host_tensors: plan
                 .spec_drafter
                 .as_ref()
-                .is_some_and(|drafter| drafter.embedding_on_host(plan.embed_on_host)),
+                .map(|drafter| drafter.host_resident_tensors(plan.embed_on_host, max_batch))
+                .unwrap_or_default(),
             lm_head_policy: plan.accel.lm_head.policy,
             top1_policy: plan.accel.lm_head_top1.policy,
         })
@@ -208,7 +209,7 @@ impl Glm5Runner {
                         // The sequence slots and the dummy slot; snapshots never verify.
                         ring_slots: kda_pool.phys_dummy_slot as usize + 1,
                         draft_steps: config.spec_tokens,
-                        embedding_on_host: config.drafter_embedding_on_host,
+                        host_tensors: config.drafter_host_tensors.clone(),
                     },
                     stream,
                 )

@@ -39,7 +39,7 @@ use crate::{DraftTicket, MtpRoundInput, PP_RING_SLOTS, StepInput};
 const SKIP_ROW: i32 = -1;
 
 /// What the drafter's buffers are sized from; the runner's configuration.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct DraftSetup {
     pub(super) max_context: usize,
     pub(super) max_step_tokens: usize,
@@ -50,8 +50,9 @@ pub(super) struct DraftSetup {
     pub(super) ring_slots: usize,
     /// Drafts per round (the plan's `mtp_steps`); a verify step has one token more.
     pub(super) draft_steps: usize,
-    /// The embedding table of the pack stays in mapped host RAM (`--embed-on-host`).
-    pub(super) embedding_on_host: bool,
+    /// The tensors of the pack the loader keeps in mapped host RAM
+    /// (`DrafterPlan::host_resident_tensors`).
+    pub(super) host_tensors: Vec<String>,
 }
 
 /// A verify step whose context the drafter commits after its forward.
@@ -90,16 +91,12 @@ pub(super) struct Glm5Draft {
     staged: Option<StagedVerify>,
 }
 
-/// How the drafter pack is loaded: the embedding table in mapped host RAM when the plan keeps it
-/// off the card (`DrafterPlan::embedding_on_host`).
-pub(super) fn drafter_load_options(embedding_on_host: bool) -> LoadOptions {
+/// How the drafter pack is loaded: `host_tensors` in mapped host RAM, the tensors the plan keeps
+/// off the card (`DrafterPlan::host_resident_tensors`).
+pub(super) fn drafter_load_options(host_tensors: &[String]) -> LoadOptions {
     LoadOptions {
         strict_plan: false,
-        host_resident: if embedding_on_host {
-            vec![GLM5_DRAFTER_EMBEDDING.to_string()]
-        } else {
-            Vec::new()
-        },
+        host_resident: host_tensors.to_vec(),
         ..LoadOptions::default()
     }
 }
@@ -107,13 +104,13 @@ pub(super) fn drafter_load_options(embedding_on_host: bool) -> LoadOptions {
 impl Glm5Draft {
     pub(super) fn load(sess: &Session, setup: DraftSetup, dir: &Path) -> Result<Self> {
         let stream = sess.compute_stream();
-        let arena = WeightArena::load_rank(
+        let mut arena = WeightArena::load_rank(
             sess,
             None,
             dir,
             0,
             1,
-            &drafter_load_options(setup.embedding_on_host),
+            &drafter_load_options(&setup.host_tensors),
         )?;
         let meta = detect_dflash2_meta(&arena, stream)?
             .with_context(|| format!("{} holds no DFlash2 metadata", dir.display()))?;
@@ -161,6 +158,8 @@ impl Glm5Draft {
             mlp_down_row_scale_floor: ModelFamily::Glm5Next.dflash2_mlp_down_row_scale_floor(),
         };
         let engine = SharedDFlash2Engine::init(sess, &arena, &meta, host, stream)?;
+        // The FP16 the engine packed its INT8 copies from and reads no more leaves host RAM.
+        engine.release_int8_only_sources(&mut arena, stream)?;
         let (_, embed) = arena.get(GLM5_DRAFTER_EMBEDDING).with_context(
             || "the drafter pack has no target embedding (pack it with pack_glm5_drafter)",
         )?;
@@ -380,7 +379,7 @@ impl Glm5Runner {
         if self.head.is_none() {
             bail!("the drafter belongs on the last stage, which owns the LM head");
         }
-        spec.draft = Some(Glm5Draft::load(sess, spec.draft_setup, dir)?);
+        spec.draft = Some(Glm5Draft::load(sess, spec.draft_setup.clone(), dir)?);
         Ok(true)
     }
 

@@ -11,6 +11,8 @@ mod config_detect;
 pub mod deepseek_layout;
 mod device_probe;
 mod draft_ring;
+#[cfg(test)]
+mod draft_row_fp16_tests;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixtures;
 mod generic_budget;
@@ -135,8 +137,8 @@ pub use scratch_layout::{
     ScratchPlacement, ScratchSlot, ScratchSteps, scratch_aligned,
 };
 pub use spec_drafter::{
-    DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DrafterEngineBytes, DrafterPlan, DrafterRankDims,
-    SELECTOR_TOP_K,
+    DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DraftRowProjection, DrafterEngineBytes, DrafterPlan,
+    DrafterRankDims, Qpn8CopyBytes, SELECTOR_TOP_K, qpn8_copy_bytes, qpn8_serves,
 };
 pub use spec_policy::{ThroughputRule, VerifyLengthConfig, VerifyLengthParams};
 pub use stage_layout::{DEFAULT_TP_WIDTH, StageLayout, VALID_TP_WIDTHS};

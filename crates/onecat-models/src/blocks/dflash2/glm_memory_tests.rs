@@ -9,7 +9,9 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use onecat_ops::{DeviceBuffer, device_free_vram};
-use onecat_plan::{DrafterEngineBytes, DrafterPlan, DrafterRankDims, KvCodecKind, ModelFamily};
+use onecat_plan::{
+    DraftRowProjection, DrafterEngineBytes, DrafterPlan, DrafterRankDims, KvCodecKind, ModelFamily,
+};
 
 use super::glm_tests::{STEP_TOKENS, env_paths, host_config, load_pack, open_session};
 use super::{DFlash2Meta, PackedM8Weight, SharedDFlash2Engine};
@@ -34,6 +36,7 @@ fn plan_of(meta: &DFlash2Meta) -> Result<DrafterPlan> {
         sliding_window: meta.sliding_window,
         tap_layers: meta.target_layer_ids.clone(),
         selector_rank: 0,
+        draft_row_fp16_bytes: [0; DraftRowProjection::COUNT],
         rank: DrafterRankDims::new(
             meta.num_attention_heads,
             meta.num_key_value_heads,

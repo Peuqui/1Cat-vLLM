@@ -762,3 +762,6 @@ fn the_probe_reads_the_arena_bytes_of_the_drafters_embedding() {
 
 #[path = "accel_spec_width_tests.rs"]
 mod width_tests;
+
+#[path = "accel_spec_fp16_tests.rs"]
+mod fp16_tests;

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::capacity::blocks_for_context;
 use crate::draft_ring::DraftRingLayout;
+use crate::glm_weights::GLM5_DRAFTER_EMBEDDING;
 use crate::tp_split::split_extent;
 
 /// Tokens per page of the drafter's KV ring.
@@ -54,6 +55,9 @@ pub struct DrafterPlan {
     /// Rank of the candidate selector the pack carries (rows of its hidden projection); 0 when the
     /// pack has none.
     pub selector_rank: usize,
+    /// Arena bytes of the dense FP16 tensors of each `DraftRowProjection` over all layers, in the
+    /// order of `DraftRowProjection::ALL`; 0 for a projection the pack stores in another form.
+    pub draft_row_fp16_bytes: [u64; DraftRowProjection::COUNT],
     /// What one card of the last stage holds of the heads and the FFN width: the pack is cut for
     /// the cards of that stage, and each loads one rank of it.
     pub rank: DrafterRankDims,
@@ -86,6 +90,15 @@ impl DrafterPlan {
             probe.tp_size,
         )
         .with_context(|| format!("the drafter pack in '{}'", dir.display()));
+        // Dense FP16 in every layer, or the projection counts as stored in another form; Q's INT8
+        // copy needs K and V dense as well.
+        let kv_dense = probe.df_kv_fp16_layers == [num_layers; DRAFTER_KV_PARTS.len()];
+        let draft_row_fp16_bytes = DraftRowProjection::ALL.map(|projection| {
+            let found = probe.df_row_fp16[projection as usize];
+            let dense =
+                found.layers == num_layers && (projection != DraftRowProjection::Q || kv_dense);
+            if dense { found.arena_bytes } else { 0 }
+        });
         Some(rank.map(|rank| Self {
             dir,
             arena_bytes: probe.arena_bytes,
@@ -102,25 +115,90 @@ impl DrafterPlan {
             sliding_window: meta[10].max(0),
             tap_layers,
             selector_rank: probe.df_selector_rank,
+            draft_row_fp16_bytes,
             rank,
         }))
     }
 
     /// Whether the loader keeps the pack's embedding table in host RAM: the plan asked for
-    /// `--embed-on-host` and the pack carries the table. The one condition the planner's bytes and
-    /// the runner's load option follow.
-    pub fn embedding_on_host(&self, embed_on_host: bool) -> bool {
+    /// `--embed-on-host` and the pack carries the table.
+    fn embedding_on_host(&self, embed_on_host: bool) -> bool {
         embed_on_host && self.embedding_bytes > 0
     }
 
-    /// Bytes the pack takes on the card: its arena without the embedding table when that stays in
-    /// host RAM.
-    pub fn vram_arena_bytes(&self, embed_on_host: bool) -> u64 {
-        if self.embedding_on_host(embed_on_host) {
-            self.arena_bytes - self.embedding_bytes
-        } else {
-            self.arena_bytes
+    /// Rows of a round of `max_batch` sequences: the anchor and the drafts of the checkpoint's
+    /// block for each.
+    fn round_rows(&self, max_batch: usize) -> usize {
+        max_batch.max(1) * (self.max_steps() + 1)
+    }
+
+    /// Outputs of the INT8 copy the GEMM of `projection` reads on one card of the last stage, and
+    /// its inputs. Q is packed together with K and V.
+    fn draft_row_copy(&self, projection: DraftRowProjection) -> (usize, usize) {
+        let h = self.hidden_size;
+        let DrafterRankDims {
+            q_dim,
+            kv_dim,
+            intermediate,
+            ..
+        } = self.rank;
+        match projection {
+            DraftRowProjection::AttnConv | DraftRowProjection::MlpConv => (self.conv_cols(), h),
+            DraftRowProjection::Q => (q_dim + 2 * kv_dim, h),
+            DraftRowProjection::O => (h, q_dim),
+            DraftRowProjection::GateUp => (2 * intermediate, h),
+            DraftRowProjection::Down => (h, intermediate),
         }
+    }
+
+    /// The projections whose FP16 tensors no GEMM of a round of `max_batch` sequences reads: the
+    /// pack stores them as dense FP16, the engine makes an INT8 copy of them, and that copy serves
+    /// every row count of a round (`qpn8_serves`). The loader keeps their FP16 off the card
+    /// (`host_resident_tensors`) and the engine packs the INT8 copy from there.
+    pub fn int8_only(&self, max_batch: usize) -> Vec<DraftRowProjection> {
+        let rows = self.round_rows(max_batch);
+        DraftRowProjection::ALL
+            .into_iter()
+            .filter(|&projection| {
+                let (outputs, inputs) = self.draft_row_copy(projection);
+                self.draft_row_fp16_bytes[projection as usize] > 0
+                    && qpn8_copy_bytes(outputs, inputs).is_some()
+                    && qpn8_serves(rows, outputs)
+            })
+            .collect()
+    }
+
+    /// The tensors of the pack the loader keeps in host RAM (`LoadOptions::host_resident`): the
+    /// embedding table when the plan asked for `--embed-on-host`, which the drafter reads from
+    /// there, and the FP16 of the `int8_only` projections, which the engine gives up once it has
+    /// packed their INT8 copy. The one list the planner's bytes and the runner's load follow.
+    pub fn host_resident_tensors(&self, embed_on_host: bool, max_batch: usize) -> Vec<String> {
+        let embedding = self
+            .embedding_on_host(embed_on_host)
+            .then(|| GLM5_DRAFTER_EMBEDDING.to_string());
+        let int8_only = self.int8_only(max_batch);
+        let fp16 = (0..self.num_layers).flat_map(|layer| {
+            int8_only
+                .iter()
+                .map(move |projection| projection.fp16_tensor(layer))
+        });
+        embedding.into_iter().chain(fp16).collect()
+    }
+
+    /// Bytes the pack takes on the card: its arena without what `host_resident_tensors` keeps in
+    /// host RAM.
+    pub fn vram_arena_bytes(&self, embed_on_host: bool, max_batch: usize) -> u64 {
+        let embedding = if self.embedding_on_host(embed_on_host) {
+            self.embedding_bytes
+        } else {
+            0
+        };
+        let int8_only: u64 = self
+            .int8_only(max_batch)
+            .into_iter()
+            .map(|projection| self.draft_row_fp16_bytes[projection as usize])
+            .sum();
+        self.arena_bytes - embedding - int8_only
     }
 
     /// Drafts per round the checkpoint was trained for.
@@ -292,6 +370,87 @@ impl DrafterPlan {
 /// Heads the engine's one-piece context K/V of all layers is built for.
 const ALL_LAYER_CTX_KV_HEAD_DIM: usize = 128;
 
+/// The projections of a drafter layer that only the draft rows of a round go through; the context
+/// of a step goes through the tap projection and K/V.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftRowProjection {
+    AttnConv,
+    Q,
+    O,
+    MlpConv,
+    GateUp,
+    Down,
+}
+
+impl DraftRowProjection {
+    pub const COUNT: usize = 6;
+
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::AttnConv,
+        Self::Q,
+        Self::O,
+        Self::MlpConv,
+        Self::GateUp,
+        Self::Down,
+    ];
+
+    /// The projection's name inside a layer of the pack.
+    fn part(self) -> &'static str {
+        match self {
+            Self::AttnConv => "attention_conv.kernel_projection",
+            Self::Q => "self_attn.q_proj",
+            Self::O => "self_attn.o_proj",
+            Self::MlpConv => "mlp_conv.kernel_projection",
+            Self::GateUp => "mlp.gate_up_proj",
+            Self::Down => "mlp.down_proj",
+        }
+    }
+
+    /// Name of the projection of layer `layer` in the pack, without the suffix of its tensors.
+    pub fn stem(self, layer: usize) -> String {
+        format!("{DRAFTER_LAYER_PREFIX}{layer}.{}", self.part())
+    }
+
+    /// The tensor of the projection when the pack stores it as dense FP16.
+    pub fn fp16_tensor(self, layer: usize) -> String {
+        format!("{}{DENSE_WEIGHT_SUFFIX}", self.stem(layer))
+    }
+
+    /// The projection named `part` inside a layer (`self_attn.q_proj`).
+    pub(crate) fn of_part(part: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.part() == part)
+    }
+}
+
+/// What the tensors of a drafter layer are named after, up to the layer's index.
+pub(crate) const DRAFTER_LAYER_PREFIX: &str = "dflash2.layers.";
+
+/// K and V inside a layer: Q's INT8 copy is packed together with theirs.
+pub(crate) const DRAFTER_KV_PARTS: [&str; 2] = ["self_attn.k_proj", "self_attn.v_proj"];
+
+/// Suffix of a projection's tensor that is not quantized.
+const DENSE_WEIGHT_SUFFIX: &str = ".weight";
+
+/// The projection a tensor inside a layer (`self_attn.q_proj.weight`) is the unquantized weight
+/// of; `None` for any other tensor.
+pub(crate) fn dense_part(layer_tensor: &str) -> Option<&str> {
+    layer_tensor.strip_suffix(DENSE_WEIGHT_SUFFIX)
+}
+
+/// Rows up to which the engine's INT8 (QPN8) GEMM serves a projection of any width.
+const QPN8_ROWS: usize = 40;
+
+/// Rows up to which it serves a projection of at least `QPN8_WIDE_OUTPUTS` outputs.
+const QPN8_WIDE_ROWS: usize = 128;
+const QPN8_WIDE_OUTPUTS: usize = 4096;
+
+/// Whether a GEMM of `rows` rows goes through the INT8 (QPN8) copy of a projection of `outputs`
+/// outputs when the copy exists. The one rule of the engine's dispatch (`onecat-models`) and of
+/// the planner, which keeps the FP16 of a projection off the card when no round reads it.
+pub fn qpn8_serves(rows: usize, outputs: usize) -> bool {
+    rows <= QPN8_ROWS || (rows <= QPN8_WIDE_ROWS && outputs >= QPN8_WIDE_OUTPUTS)
+}
+
 /// Inputs one scale of an INT8 (QPN8) copy covers.
 const QPN8_SCALE_GROUP: usize = 128;
 
@@ -299,16 +458,17 @@ const QPN8_SCALE_GROUP: usize = 128;
 const QPN8_OUTPUT_MULTIPLE: usize = 32;
 
 /// The INT8 (QPN8) copy the drafter's engine makes of an FP16 projection.
-struct Qpn8CopyBytes {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Qpn8CopyBytes {
     /// One code per weight.
-    codes: u64,
+    pub codes: u64,
     /// One FP16 scale per output and group of `QPN8_SCALE_GROUP` inputs.
-    scales: u64,
+    pub scales: u64,
 }
 
-/// The INT8 copy of a projection of `outputs` x `inputs`; `None` for a shape the engine's packer
-/// does not take (`pack_m8_concat` in `onecat-models`), which then has no copy.
-fn qpn8_copy_bytes(outputs: usize, inputs: usize) -> Option<Qpn8CopyBytes> {
+/// The INT8 copy of a projection of `outputs` x `inputs`; `None` for a shape that has no copy.
+/// The engine's packer (`pack_m8_concat` in `onecat-models`) sizes its buffers by this.
+pub fn qpn8_copy_bytes(outputs: usize, inputs: usize) -> Option<Qpn8CopyBytes> {
     let packs = outputs > 0
         && inputs > 0
         && inputs.is_multiple_of(QPN8_SCALE_GROUP)
