@@ -28,10 +28,12 @@ pub mod preprocess_pad;
 mod preprocess_video;
 mod resample_bicubic;
 pub mod tower;
+mod tower_blocks;
 mod tower_types;
+mod workspace;
 
 /// The ViT batcher can split between items, never inside a single image or video.
-pub const MAX_VIT_SUBBATCH_MERGED_TOKENS: usize = 1280;
+pub const MAX_VIT_SUBBATCH_MERGED_TOKENS: usize = onecat_plan::VISION_BATCH_MERGED_TOKENS;
 
 pub use arch::{ResizeMode, VisionAdapterConfig, VisionArch};
 pub use audio::{
@@ -69,7 +71,14 @@ pub use preprocess::{
 pub use preprocess_pad::{PadResizeConfig, PadResizePlan, plan_pad_resize, render_pad_canvas};
 pub use resample_bicubic::resize_rgb_bicubic_aa;
 pub use tower::{
-    VisionBlockWeights, VisionLayerNormWeights, VisionLinear, VisionMlpWeights, VisionTower,
-    VisionTowerConfig, VisionTowerWeights, VisionWorkspace,
+    VISION_ROWS_PER_CHUNK, VISION_ROWS_UNCHUNKED, VisionBlockWeights, VisionGatedMerger,
+    VisionLayerNormWeights, VisionLinear, VisionMlpWeights, VisionProjector, VisionQkNormWeights,
+    VisionTower, VisionTowerConfig, VisionTowerWeights,
 };
 pub mod h3_image;
+pub use workspace::VisionWorkspace;
+
+#[cfg(test)]
+mod glm_tower_tests;
+#[cfg(test)]
+mod vision_linear_tests;

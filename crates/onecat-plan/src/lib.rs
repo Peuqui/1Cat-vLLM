@@ -54,6 +54,9 @@ mod spec_policy;
 #[cfg(test)]
 mod spec_policy_tests;
 pub mod state_pool_budget;
+mod vision_buffers;
+#[cfg(test)]
+mod vision_buffers_tests;
 pub mod vision_switch;
 mod vram_budget;
 
@@ -131,5 +134,9 @@ pub use state_pool_budget::{
     PrefixStateKind, SWA_HOST_META_HEADER_BYTES, compute_safe_host_ram_bytes,
     compute_unified_prefix_state_slots, estimate_prefix_state_slot_bytes,
     probe_safe_host_ram_bytes, resolve_l2_state_pool_budget,
+};
+pub use vision_buffers::{
+    VISION_BATCH_MERGED_TOKENS, VISION_ROWS_PER_CHUNK, VisionBufferBytes, VisionBuffers,
+    VisionDequantBytes, VisionWorkspaceDims, dequant_workspace_bytes,
 };
 pub use vram_budget::{DEFAULT_AUTO_MAX_CONCURRENCY, format_tight_capacity_warning};
