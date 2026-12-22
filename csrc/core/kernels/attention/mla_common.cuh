@@ -101,19 +101,22 @@ inline OnecatStatus v41_device_caps_cached(int dev_id, V41DeviceCaps* out) {
 
 namespace onecat::mla_detail {
 
-// Cache row (physical block * comp_bs + offset in the block) of the compressed (latent) entry
-// `entry` of a top-k list, or -1 when the token must skip it: `entry` outside [0, comp_limit)
-// (-1 and future positions), a logical block past the table width or an unmapped block. The one
-// rule of the scalar latent kernel; the row is 64-bit because the kernel multiplies it by the
-// 512-wide latent.
-static __device__ __forceinline__ int64_t mla_comp_row(const int32_t* seq_bt, int32_t entry,
-                                                       int32_t comp_limit, int32_t comp_bs,
-                                                       int32_t max_blocks_per_seq) {
-  if (entry < 0 || entry >= comp_limit) return -1;
+// Writes the cache row (physical block * comp_bs + offset in the block) of the compressed (latent)
+// entry `entry` of a top-k list to `*row` and returns true; returns false and leaves `*row` alone
+// when the token must skip it: `entry` outside [0, comp_limit) (-1 and future positions), a logical
+// block past the table width or an unmapped block. The one rule of the scalar latent kernel; the
+// row is 64-bit because the kernel multiplies it by the 512-wide latent.
+static __device__ __forceinline__ bool mla_comp_row(const int32_t* seq_bt, int32_t entry,
+                                                    int32_t comp_limit, int32_t comp_bs,
+                                                    int32_t max_blocks_per_seq, int64_t* row) {
+  if (entry < 0 || entry >= comp_limit) return false;
   const int32_t lb = entry / comp_bs;
-  if (lb >= max_blocks_per_seq) return -1;
+  const int32_t off = entry - lb * comp_bs;
+  if (lb < 0 || lb >= max_blocks_per_seq) return false;
   const int32_t pb = __ldg(seq_bt + lb);
-  return (pb >= 0) ? static_cast<int64_t>(pb) * comp_bs + (entry - lb * comp_bs) : -1;
+  if (pb < 0) return false;
+  *row = static_cast<int64_t>(pb) * comp_bs + off;
+  return true;
 }
 
 // Per-64-group INT8 latent/pool rows (`onecat_attn_paged_latent_write_int8`)

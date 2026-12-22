@@ -21,7 +21,6 @@ __global__ __launch_bounds__(256, 2) void v41_mla_attn_kernel(
     const __half* __restrict__ q_fp16,
     const __half* __restrict__ win_cache_fp16,
     const void* __restrict__ comp_cache,
-    const float* __restrict__ comp_scales_fp32,
     const int32_t* __restrict__ block_table,
     const int32_t* __restrict__ token_to_seq,
     const int32_t* __restrict__ positions,
@@ -31,7 +30,7 @@ __global__ __launch_bounds__(256, 2) void v41_mla_attn_kernel(
     float* __restrict__ partial_o, int32_t num_tokens, int32_t num_q_heads,
     int32_t max_blocks_per_seq, int32_t block_size, int32_t ratio,
     int32_t window_size, int32_t topk, float softmax_scale,
-    int32_t num_splits) {
+    int32_t num_splits, const float* __restrict__ comp_scales_fp32) {
   __shared__ alignas(16) __half s_k[4][512];
   // FP16 keys are addressed by pointer; INT8 keys by their row of the INT8 cache
   // and of the scale table (the latent path has no window, so no FP16 rows).
@@ -68,11 +67,10 @@ __global__ __launch_bounds__(256, 2) void v41_mla_attn_kernel(
   }
 
   // Without a sink (latent attention) the softmax starts empty.
-  const bool has_sink = (attn_sink_fp32 != nullptr) && (split_id == 0);
   const float sink_val =
-      (has_sink && h < num_q_heads) ? __ldg(attn_sink_fp32 + h) : -1e30f;
-  float m_val = has_sink ? sink_val : -1e30f;
-  float l_val = has_sink ? 1.0f : 0.0f;
+      (!Int8 && h < num_q_heads) ? __ldg(attn_sink_fp32 + h) : -1e30f;
+  float m_val = (split_id == 0) ? sink_val : -1e30f;
+  float l_val = (!Int8 && split_id == 0) ? 1.0f : 0.0f;
 
   float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
   float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
@@ -129,10 +127,10 @@ __global__ __launch_bounds__(256, 2) void v41_mla_attn_kernel(
             }
           }
         } else {
-          row = onecat::mla_detail::mla_comp_row(
+          const bool mapped = onecat::mla_detail::mla_comp_row(
               seq_bt, __ldg(tok_topk + (k_idx - win_count)), comp_limit, comp_bs,
-              max_blocks_per_seq);
-          if (row >= 0) {
+              max_blocks_per_seq, &row);
+          if (mapped) {
             if constexpr (!Int8) {
               ptr = static_cast<const __half*>(comp_cache) + row * 512;
             }
@@ -411,30 +409,34 @@ OnecatStatus v41_mla_scalar_launch(const ScalarAttnLaunch& a,
                     static_cast<unsigned int>(head_groups),
                     static_cast<unsigned int>(num_splits));
     v41_mla_attn_kernel<true, Int8><<<grid, 256, 0, cu_stream>>>(
-        a.q_fp16, a.win_cache_fp16, a.comp_cache, a.comp_scales_fp32,
-        a.block_table, a.token_to_seq, a.positions, a.topk_indices,
+        a.q_fp16, a.win_cache_fp16, a.comp_cache, a.block_table,
+        a.token_to_seq, a.positions, a.topk_indices,
         a.attn_sink_fp32, a.out_fp16, pm, pl, po, a.num_tokens, a.num_q_heads,
         a.max_blocks_per_seq, a.block_size, a.ratio, a.window_size, a.topk,
-        a.softmax_scale, num_splits);
+        a.softmax_scale, num_splits, a.comp_scales_fp32);
     st = onecat::detail::check_cuda(cudaGetLastError(),
-                                    "onecat_attn_mla(splitk)");
+                                    Int8 ? "onecat_attn_mla_latent_int8(splitk)"
+                                         : "onecat_attn_mla_fp16(splitk)");
     if (st != ONECAT_OK) return st;
     const dim3 cgrid(static_cast<unsigned int>(a.num_tokens),
                      static_cast<unsigned int>(a.num_q_heads));
     v41_mla_attn_combine_kernel<<<cgrid, 256, 0, cu_stream>>>(
         pm, pl, po, a.out_fp16, a.num_tokens, a.num_q_heads, num_splits);
     st = onecat::detail::check_cuda(cudaGetLastError(),
-                                    "onecat_attn_mla(combine)");
+                                    Int8 ? "onecat_attn_mla_latent_int8(combine)"
+                                         : "onecat_attn_mla_fp16(combine)");
   } else {
     const dim3 grid(static_cast<unsigned int>(a.num_tokens),
                     static_cast<unsigned int>(head_groups));
     v41_mla_attn_kernel<false, Int8><<<grid, 256, 0, cu_stream>>>(
-        a.q_fp16, a.win_cache_fp16, a.comp_cache, a.comp_scales_fp32,
-        a.block_table, a.token_to_seq, a.positions, a.topk_indices,
+        a.q_fp16, a.win_cache_fp16, a.comp_cache, a.block_table,
+        a.token_to_seq, a.positions, a.topk_indices,
         a.attn_sink_fp32, a.out_fp16, nullptr, nullptr, nullptr, a.num_tokens,
         a.num_q_heads, a.max_blocks_per_seq, a.block_size, a.ratio,
-        a.window_size, a.topk, a.softmax_scale, 1);
-    st = onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla");
+        a.window_size, a.topk, a.softmax_scale, 1, a.comp_scales_fp32);
+    st = onecat::detail::check_cuda(
+        cudaGetLastError(),
+        Int8 ? "onecat_attn_mla_latent_int8" : "onecat_attn_mla_fp16");
   }
   return st;
 }
