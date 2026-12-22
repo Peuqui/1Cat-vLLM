@@ -22,6 +22,15 @@ impl SM70ExecutionPlan {
         self.stage_layout.num_stages()
     }
 
+    /// The `--layer-split` a pack made for this plan needs, `None` where the packer's default is the
+    /// plan's split (always without pipeline stages).
+    pub fn pack_layer_split(&self, model_cfg: &ModelConfig) -> Result<Option<String>> {
+        match &self.pp_stages {
+            Some(stages) => stages.pack_layer_split(model_cfg),
+            None => Ok(None),
+        }
+    }
+
     /// Resolves default Decode Context Parallelism (`dcp_size`) for MoE/MLA models whose
     /// `num_key_value_heads < tp_size` (e.g. Qwen4-35B with 2 KV heads on TP=4 -> `dcp_size = 2`;
     /// DeepSeek-V4.1 MLA on TP=4 -> `dcp_size = 4`, TP=8 dual-island -> intra-island `dcp_size = 4`;

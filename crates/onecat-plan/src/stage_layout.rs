@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — The one description of how a run is cut into pipeline stages: the
-// tensor-parallel width of every stage, seen from one of its stages. Everything that needs a
-// stage's width, its cards or its offset in the card list asks this type; nothing multiplies
-// `tp * pp` on its own.
+// tensor-parallel width of every stage, seen from one of its stages, and the layers of every stage
+// once a weight pack has fixed them. Everything that needs a stage's width, its cards or its offset
+// in the card list asks this type; nothing multiplies `tp * pp` on its own.
 
 use std::fmt;
 use std::ops::Range;
@@ -26,11 +26,16 @@ pub const DEFAULT_TP_WIDTH: usize = 4;
 /// (`own_stage`, stage 0 until `at_stage` says otherwise). Both fields are private and every
 /// constructor checks them, so `own_stage` is always one of the layout's stages and `own_width`
 /// cannot fail.
+///
+/// `layer_split` is the layer count of every stage, set by `with_layer_split` once the run has a
+/// weight pack that records it: the layers are then a fact of the pack, and the plan prices them
+/// instead of choosing a split. `None` leaves the split to the plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "StageLayoutWire", into = "StageLayoutWire")]
 pub struct StageLayout {
     widths: Vec<usize>,
     own_stage: usize,
+    layer_split: Option<Vec<usize>>,
 }
 
 /// The serialized form of a [`StageLayout`]; loading it runs the same checks as the constructors.
@@ -38,6 +43,8 @@ pub struct StageLayout {
 struct StageLayoutWire {
     widths: Vec<usize>,
     own_stage: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layer_split: Option<Vec<usize>>,
 }
 
 impl Default for StageLayout {
@@ -45,6 +52,7 @@ impl Default for StageLayout {
         Self {
             widths: vec![DEFAULT_TP_WIDTH],
             own_stage: 0,
+            layer_split: None,
         }
     }
 }
@@ -78,6 +86,7 @@ impl StageLayout {
         Ok(Self {
             widths,
             own_stage: 0,
+            layer_split: None,
         })
     }
 
@@ -89,6 +98,29 @@ impl StageLayout {
         }
         Ok(Self {
             own_stage: stage,
+            ..self
+        })
+    }
+
+    /// The same layout with the layers of every stage fixed to `counts`, in stage order: the split a
+    /// weight pack records. Fails unless there is one non-zero count per stage.
+    pub fn with_layer_split(self, counts: Vec<usize>) -> Result<Self> {
+        if counts.len() != self.num_stages() {
+            bail!(
+                "the layer split {} has {} entries but the stage layout {self} has {} stages",
+                join(&counts),
+                counts.len(),
+                self.num_stages()
+            );
+        }
+        if let Some(stage) = counts.iter().position(|&count| count == 0) {
+            bail!(
+                "the layer split {} gives pipeline stage {stage} no layer",
+                join(&counts)
+            );
+        }
+        Ok(Self {
+            layer_split: Some(counts),
             ..self
         })
     }
@@ -141,6 +173,11 @@ impl StageLayout {
     /// Tensor-parallel width of the own stage.
     pub fn own_width(&self) -> usize {
         self.widths[self.own_stage]
+    }
+
+    /// The layer count of every stage where a weight pack fixed it, `None` where the plan splits.
+    pub fn layer_split(&self) -> Option<&[usize]> {
+        self.layer_split.as_deref()
     }
 
     /// Number of cards of all stages together.
@@ -210,7 +247,11 @@ impl TryFrom<StageLayoutWire> for StageLayout {
     type Error = anyhow::Error;
 
     fn try_from(wire: StageLayoutWire) -> Result<Self> {
-        Self::new(wire.widths)?.at_stage(wire.own_stage)
+        let layout = Self::new(wire.widths)?.at_stage(wire.own_stage)?;
+        match wire.layer_split {
+            Some(counts) => layout.with_layer_split(counts),
+            None => Ok(layout),
+        }
     }
 }
 
@@ -219,6 +260,7 @@ impl From<StageLayout> for StageLayoutWire {
         Self {
             widths: layout.widths,
             own_stage: layout.own_stage,
+            layer_split: layout.layer_split,
         }
     }
 }
@@ -316,6 +358,28 @@ mod tests {
         assert!(serde_json::from_str::<StageLayout>(r#"{"widths":[1,3],"own_stage":0}"#).is_err());
         assert!(serde_json::from_str::<StageLayout>(r#"{"widths":[1,2],"own_stage":2}"#).is_err());
         assert_eq!(layout.to_string(), "1,2,2");
+    }
+
+    #[test]
+    fn a_layer_split_names_one_count_per_stage_and_survives_the_change_of_the_own_stage() {
+        let layout = StageLayout::parse("1,2,2").unwrap();
+        assert_eq!(layout.layer_split(), None);
+        let bound = layout.clone().with_layer_split(vec![10, 14, 21]).unwrap();
+        let last = bound.at_stage(2).unwrap();
+        assert_eq!(last.layer_split(), Some(&[10, 14, 21][..]));
+        let json = serde_json::to_string(&last).unwrap();
+        assert_eq!(
+            json,
+            r#"{"widths":[1,2,2],"own_stage":2,"layer_split":[10,14,21]}"#
+        );
+        assert_eq!(serde_json::from_str::<StageLayout>(&json).unwrap(), last);
+
+        let short = layout.clone().with_layer_split(vec![10, 35]).unwrap_err();
+        assert!(short.to_string().contains("2 entries"), "{short}");
+        let empty = layout.with_layer_split(vec![24, 0, 21]).unwrap_err();
+        assert!(empty.to_string().contains("stage 1 no layer"), "{empty}");
+        let wire = r#"{"widths":[1,2],"own_stage":0,"layer_split":[45]}"#;
+        assert!(serde_json::from_str::<StageLayout>(wire).is_err());
     }
 
     #[test]

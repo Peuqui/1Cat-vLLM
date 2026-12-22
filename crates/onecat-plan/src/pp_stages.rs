@@ -177,8 +177,9 @@ impl PpStage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StageLayers {
     AsPlanned,
-    /// The pack holds other layers than the plan's split gives this stage; the plan's numbers for
-    /// the stage are then only an estimate.
+    /// The pack holds other layers than the plan's split gives this stage: it records no split the
+    /// plan could follow (`StageLayout::layer_split`), or its tensors contradict the record. The
+    /// plan's numbers for the stage are then only an estimate.
     Differs {
         planned: Range<usize>,
     },
@@ -203,6 +204,14 @@ impl PpStagePlan {
         counts.join(",")
     }
 
+    /// The `--layer-split` a pack for this plan needs: `None` where the packer's own default is the
+    /// plan's split already ([`pipeline_layer_split`]), so the pack of a family without a split by
+    /// card keeps its cache entry.
+    pub fn pack_layer_split(&self, model_cfg: &ModelConfig) -> Result<Option<String>> {
+        let default = pipeline_layer_split(model_cfg, self.stages.len())?;
+        Ok((self.layer_counts() != default).then(|| self.layer_split()))
+    }
+
     fn stage_of(&self, stage: usize) -> Result<&PpStage> {
         self.stages.get(stage).ok_or_else(|| {
             anyhow::anyhow!(
@@ -214,8 +223,9 @@ impl PpStagePlan {
 
     /// Checks the layers a stage's weights hold against the plan. The layers a stage runs are the
     /// layers its pack holds, so a pack made with another `--layer-split` is the user's choice and
-    /// stays valid ([`StageLayers::Differs`]); only a range outside the model is refused. Other
-    /// stages' ranges are not known to this process, so overlaps between stages are not checked.
+    /// stays valid ([`StageLayers::Differs`]); a plan bound to the split the pack records does not
+    /// differ from it. A range outside the model is refused. Other stages' packs are not known to
+    /// this process, so overlaps between stages are not checked.
     pub fn check_stage_layers(&self, stage: usize, held: &Range<usize>) -> Result<StageLayers> {
         let planned = self.stage_of(stage)?;
         let planned = planned.first_layer..planned.first_layer + planned.num_layers;
@@ -317,8 +327,8 @@ impl PpStagePlan {
 ///
 /// GLM-5.3 is the exception: its stages differ in cost and its cards in memory, so the plan splits it
 /// by what each card can hold (`optimal_layer_split`). A GLM pack is made with the plan's
-/// `--layer-split` (`PpStagePlan::layer_split`); a pack with another split loads as
-/// [`StageLayers::Differs`].
+/// `--layer-split` (`PpStagePlan::pack_layer_split`) and records it; every later plan follows the
+/// record (`StageLayout::layer_split`).
 pub fn pipeline_layer_split(model_cfg: &ModelConfig, num_stages: usize) -> Result<Vec<usize>> {
     let num_layers = model_cfg.num_hidden_layers;
     if num_stages == 0 || num_layers < num_stages {
@@ -579,11 +589,19 @@ fn plan_stages(
             &cards[stage],
         )
     };
-    let counts = if glm_weights.is_some() {
+    let counts = if let Some(bound) = config.stage_layout.layer_split() {
+        let total: usize = bound.iter().sum();
+        if total != model_cfg.num_hidden_layers {
+            bail!(
+                "the weight pack's layer split {bound:?} has {total} layers, the model {}",
+                model_cfg.num_hidden_layers
+            );
+        }
+        bound.to_vec()
+    } else if glm_weights.is_some() {
         // GLM's layers differ (KDA or sparse MLA, dense or routed feed-forward, the embedding and
         // the head on the end stages) and so do the cards of a mixed host, so the even split would
-        // leave the smallest card without KV. `PpStagePlan::layer_split` is what `onecat pack`
-        // takes as `--layer-split`.
+        // leave the smallest card without KV.
         optimal_layer_split(
             model_cfg.num_hidden_layers,
             num_stages,
@@ -646,6 +664,9 @@ fn plan_stages(
     ))
 }
 
+#[cfg(test)]
+#[path = "pp_stages_bound_tests.rs"]
+mod bound_tests;
 #[cfg(test)]
 #[path = "pp_stages_glm_tests.rs"]
 mod glm_tests;
