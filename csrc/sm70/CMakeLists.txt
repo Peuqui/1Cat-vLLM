@@ -267,6 +267,19 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_copy_allreduce.cpp")
   target_link_libraries(bench_copy_allreduce PRIVATE ${ONECAT_LIB} pthread)
 endif()
 
+# Benchmark (not a CTest): latent MLA attention over the INT8 cache, scalar against tensor-core
+# kernel.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_mla_latent_tc.cu")
+  add_executable(bench_mla_latent_tc tests/bench_mla_latent_tc.cu)
+  target_include_directories(bench_mla_latent_tc PRIVATE
+    "${ONECAT_CORE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}" "${ONECAT_CORE_DIR}")
+  target_compile_options(bench_mla_latent_tc PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
+  set_target_properties(bench_mla_latent_tc PROPERTIES
+    CUDA_ARCHITECTURES "${ONECAT_SM_ARCH}" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_mla_latent_tc PRIVATE ${ONECAT_LIB} CUDA::cudart pthread)
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_local_topk.cu")
   add_executable(bench_local_topk tests/bench_local_topk.cu)
   target_include_directories(bench_local_topk PRIVATE
