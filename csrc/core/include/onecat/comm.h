@@ -130,6 +130,20 @@ OnecatStatus onecat_comm_1stage_push_rms_norm_fp16(
 OnecatStatus onecat_comm_prefill_push_rs_rms_norm_ag_fp16(
     OnecatComm comm, const OnecatCommRmsNormDesc* desc, OnecatStream stream);
 
+// All-reduce + residual add + RMSNorm (FP16) on the copy path of a host-mapped group
+// (`onecat_comm_set_copy_path` switched on): the peers' partials come over unsummed and every rank
+// normalises every row in one rounding, bit-identical to the rows of
+// `onecat_comm_prefill_push_rs_rms_norm_ag_fp16` of the same hidden size, whatever the row count
+// (with that kernel each rank owns a slice; here none does, so `residual_inout` stays whole).
+// For a chunk split into concurrent halves that must round like the one-pass prefill. Same
+// conditions on the call as the copy-path all-reduce; k16_output and recv_only unused.
+// ONECAT_ERR_UNSUPPORTED without the copy path switched on, in a graph capture, outside the
+// shapes of the prefill kernel (world size 2 or 4, hidden size a multiple of 8 up to 8192,
+// 16-byte aligned buffers), or below 3856 bytes (num_tokens * hidden_size FP16 values), too few for
+// the chunks of the copy path.
+OnecatStatus onecat_comm_copy_path_rms_norm_fp16(
+    OnecatComm comm, const OnecatCommRmsNormDesc* desc, OnecatStream stream);
+
 // Fused AllReduce + gated segment residual add + optional modulated segment
 // RMSNorm (FP16). Uses 1-kernel sequence-parallel NVLink PUSH RS+Add+Norm+AG
 // when `comm` has verified full-mesh NVLink P2P and `sp_residual` is true, and

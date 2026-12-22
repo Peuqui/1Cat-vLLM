@@ -354,6 +354,18 @@ pub fn prefill_push_rs_rms_norm_ag_fp16(
     Ok(())
 }
 
+/// All-reduce + residual + RMSNorm on the copy path, each row rounded exactly like
+/// [`prefill_push_rs_rms_norm_ag_fp16`]; see `onecat_comm_copy_path_rms_norm_fp16`.
+#[inline]
+pub fn copy_path_rms_norm_fp16(
+    comm: &Comm,
+    desc: &OnecatCommRmsNormDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_comm_copy_path_rms_norm_fp16(comm.raw(), desc, stream) })?;
+    Ok(())
+}
+
 /// Fused AllReduce + gated segment residual add + optional modulated segment RMSNorm (FP16).
 /// Automatically selects the 1-kernel NVLink P2P SP path when full-mesh NVLink P2P is available
 /// and falls back cleanly on PCIe P2P, host-mapped PCIe, NCCL, and single-GPU (`comm == None`).

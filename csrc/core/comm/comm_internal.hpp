@@ -56,6 +56,9 @@ OnecatStatus p2p_copy_path_route(OnecatComm comm, size_t bytes,
 OnecatStatus p2p_all_reduce_host_copy(OnecatComm comm, const void* send_buf,
                                       void* recv_buf, size_t count,
                                       OnecatDtype dtype, OnecatStream stream);
+// All-reduce + residual + RMSNorm of `d` on the copy path (`onecat_comm_copy_path_rms_norm_fp16`).
+OnecatStatus p2p_rms_norm_host_copy(OnecatComm comm, const OnecatCommRmsNormDesc& d,
+                                    OnecatStream stream);
 
 OnecatStatus p2p_broadcast(OnecatComm comm, void* buf, size_t nbytes,
                            int32_t root_rank, OnecatStream stream);

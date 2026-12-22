@@ -4,9 +4,7 @@
 //
 // Registered with ONECAT_DISABLE_NVLINK=1 (CMakeLists.txt), so the two ranks form a host-mapped group
 // on any machine with two GPUs; without a second GPU the test skips (exit code 77).
-#include "onecat/comm.h"
-#include "onecat/runtime.h"
-#include "onecat/types.h"
+#include "copy_path_test_group.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -23,25 +21,12 @@
 
 namespace {
 
-constexpr int32_t kRanks = 2;
+using namespace copy_path_test;
+
 // Just above 2 MiB, with a size that is no multiple of the 16-byte chunk rounding:
 // 2 MiB + 6 B in FP16, 2 MiB + 4 B in FP32.
 constexpr size_t kFp16Count = (2u * 1024u * 1024u + 6u) / 2u;
 constexpr size_t kFp32Count = (2u * 1024u * 1024u + 4u) / 4u;
-
-int g_failures = 0;
-
-#define EXPECT(cond, msg)                                                       \
-  do {                                                                          \
-    if (!(cond)) {                                                              \
-      std::fprintf(stderr, "[FAIL] %s:%d: %s (last_error='%s')\n", __FILE__,    \
-                   __LINE__, (msg), onecat_last_error());                       \
-      ++g_failures;                                                             \
-      return false;                                                             \
-    }                                                                           \
-  } while (0)
-
-#define EXPECT_OK(expr) EXPECT((expr) == ONECAT_OK, #expr " failed")
 
 size_t elem_bytes(OnecatDtype dtype) { return dtype == ONECAT_DTYPE_FP16 ? 2u : 4u; }
 
@@ -71,42 +56,6 @@ float float_of(uint16_t h) {
   const float mag = std::ldexp(1.0f + static_cast<float>(h & 0x3FFu) / 1024.0f,
                                static_cast<int>(exp) - 15);
   return (h & 0x8000u) ? -mag : mag;
-}
-
-struct Group {
-  OnecatSession sess[kRanks] = {};
-  OnecatComm comm[kRanks] = {};
-  OnecatStream compute[kRanks] = {};
-
-  bool create() {
-    for (int32_t r = 0; r < kRanks; ++r) {
-      EXPECT_OK(onecat_session_create(r, &sess[r]));
-      compute[r] = onecat_session_compute_stream(sess[r]);
-    }
-    EXPECT_OK(onecat_comm_create_local_p2p(sess, kRanks, comm));
-    return true;
-  }
-  void destroy() {
-    for (int32_t r = 0; r < kRanks; ++r) onecat_comm_destroy(comm[r]);
-    for (int32_t r = 0; r < kRanks; ++r) onecat_session_destroy(sess[r]);
-  }
-  bool set_copy_path(bool enabled) {
-    for (int32_t r = 0; r < kRanks; ++r) EXPECT_OK(onecat_comm_set_copy_path(comm[r], enabled));
-    return true;
-  }
-};
-
-// Runs `fn(rank)` on one thread per rank: the copy path meets the ranks on the host.
-bool run_ranks(auto&& fn) {
-  std::atomic<bool> ok{true};
-  std::vector<std::thread> threads;
-  for (int32_t r = 0; r < kRanks; ++r) {
-    threads.emplace_back([&, r]() {
-      if (!fn(r)) ok.store(false);
-    });
-  }
-  for (auto& t : threads) t.join();
-  return ok.load();
 }
 
 // run_ranks for calls where one rank fails alone: a rank that still waits after `seconds` would

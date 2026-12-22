@@ -1088,6 +1088,15 @@ OnecatStatus launch_p2p_1stage_push_rms_norm_basic(
     const __half* norm_weight, float eps, bool gemma_style, int32_t hidden_size,
     int self);
 
+// Internal cross-TU host launcher (nvlink_fused_norm.cu) of the residual + RMSNorm of copy-path
+// rows: the peers' partials of the `num_tokens` rows in `stage` (peer p at
+// (p < self ? p : p - 1) * count elements), this rank's own in `hidden_inout`; rounds per row like
+// the prefill PUSH RS+Norm+AG kernel of this hidden size. World size 2 or 4.
+void launch_copy_path_rows_rms_norm_fp16(
+    int world_size, const void* stage, size_t count, void* hidden_inout,
+    void* residual_inout, const void* norm_weight, float eps, bool gemma_style,
+    int32_t num_tokens, int32_t hidden_size, int self, cudaStream_t stream);
+
 // Eagerly force-load each split P2P comm CUDA module on the current device
 // during group init so CUDA_MODULE_LOADING=LAZY never invokes cuModuleLoadData
 // (which holds libcudart's global lock & syncs the device) while another rank's

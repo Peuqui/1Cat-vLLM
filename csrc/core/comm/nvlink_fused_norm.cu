@@ -22,6 +22,129 @@ int32_t query_kernel_active_per_sm(KernelFn kernel, int32_t threads) {
   return static_cast<int32_t>(active);
 }
 
+// One row of phase 2 of the prefill PUSH RS+Norm+AG kernel (6c), row `row_u4` of `hidden_v`/`res_v`:
+// the W partials summed in FP32 (this rank's own first, then the peers in rank order after it; the
+// sum is symmetric in the ranks, so every rank that computes the row gets the owner's bits), plus the
+// residual, rounded once to FP16; then RMSNorm. The peers' partials sit at `lrow_u4` of their slots
+// of `shard_u4` vectors in `local_in` (peer p in slot p < self ? p : p - 1). Writes the residual
+// (when present) and the normalised row, and hands each normalised vector to `emit`. Shared with the
+// copy-path row kernel, which must round exactly like the one-pass prefill.
+template <int WORLD_SIZE, typename EmitFn>
+__device__ __forceinline__ void prefill_sp_row_fp16(
+    uint4* hidden_v, uint4* res_v, size_t row_u4, const uint4* local_in,
+    size_t shard_u4, size_t lrow_u4, int self, const uint4* weight_v,
+    uint4 reg_w0, uint4 reg_w1, int vec_h, int hidden_size, float eps,
+    float weight_bias, EmitFn emit) {
+  uint4 reg_x0 = make_uint4(0u, 0u, 0u, 0u);
+  uint4 reg_x1 = make_uint4(0u, 0u, 0u, 0u);
+  float sum_sq = 0.0f;
+
+  for (int c = static_cast<int>(threadIdx.x), iter = 0; c < vec_h;
+       c += static_cast<int>(blockDim.x), ++iter) {
+    const uint4 v0 = hidden_v[row_u4 + c];
+    float a0, a1, a2, a3, a4, a5, a6, a7;
+    if constexpr (WORLD_SIZE == 2) {
+      const uint4 v1 = ld_global_cv_v4_u32(local_in + lrow_u4 + c);
+      unpack_u4_to_f8(v0, a0, a1, a2, a3, a4, a5, a6, a7);
+      add_u4_to_f8(v1, a0, a1, a2, a3, a4, a5, a6, a7);
+    } else {
+      const int p1 = (self + 1) & 3;
+      const int p2 = (self + 2) & 3;
+      const int p3 = (self + 3) & 3;
+      const int s1 = (p1 < self) ? p1 : (p1 - 1);
+      const int s2 = (p2 < self) ? p2 : (p2 - 1);
+      const int s3 = (p3 < self) ? p3 : (p3 - 1);
+      const uint4 v1 = ld_global_cv_v4_u32(
+          local_in + static_cast<size_t>(s1) * shard_u4 + lrow_u4 + c);
+      const uint4 v2 = ld_global_cv_v4_u32(
+          local_in + static_cast<size_t>(s2) * shard_u4 + lrow_u4 + c);
+      const uint4 v3 = ld_global_cv_v4_u32(
+          local_in + static_cast<size_t>(s3) * shard_u4 + lrow_u4 + c);
+      reduce4_sym_fp16_u4(v0, v1, v2, v3, a0, a1, a2, a3, a4, a5, a6, a7);
+    }
+
+    if (res_v != nullptr) {
+      add_u4_to_f8(res_v[row_u4 + c], a0, a1, a2, a3, a4, a5, a6, a7);
+    }
+    const uint4 out_h = pack_f8_to_u4(a0, a1, a2, a3, a4, a5, a6, a7);
+    if (res_v != nullptr) {
+      res_v[row_u4 + c] = out_h;
+    } else if (iter >= 2) {
+      hidden_v[row_u4 + c] = out_h;
+    }
+    if (iter == 0) reg_x0 = out_h;
+    if (iter == 1) reg_x1 = out_h;
+    sum_sq += sum_sq_u4(out_h);
+  }
+
+  const float total_sum_sq = block_reduce_sum(sum_sq);
+  const float inv_rms =
+      rsqrtf(total_sum_sq / static_cast<float>(hidden_size) + eps);
+
+  for (int c = static_cast<int>(threadIdx.x), iter = 0; c < vec_h;
+       c += static_cast<int>(blockDim.x), ++iter) {
+    const uint4 x_u4 =
+        (iter == 0)
+            ? reg_x0
+            : ((iter == 1)
+                   ? reg_x1
+                   : ((res_v != nullptr) ? res_v[row_u4 + c]
+                                         : hidden_v[row_u4 + c]));
+    const uint4 w_u4 =
+        (iter == 0) ? reg_w0 : ((iter == 1) ? reg_w1 : __ldg(weight_v + c));
+    const uint4 norm_u4 = norm_scale_u4(x_u4, w_u4, inv_rms, weight_bias);
+    hidden_v[row_u4 + c] = norm_u4;
+    emit(c, norm_u4);
+  }
+}
+
+// One row of phase 2 of the H=5120 prefill PUSH RS+Norm+AG kernel: as `prefill_sp_row_fp16`, with
+// 320 threads of exactly 2 vectors each (`tid` and `tid + 320`) and the peers' partials at `lrow_u4`
+// of `in1`..`in3` (peers self+1, self+2, self+3). Returns the normalised vectors in `norm0`/`norm1`
+// and writes the residual (when present); the caller stores the row.
+template <int WORLD_SIZE>
+__device__ __forceinline__ void prefill_sp_h5120_row_fp16(
+    const uint4* hidden_v, uint4* res_v, size_t row_u4, const uint4* in1,
+    const uint4* in2, const uint4* in3, size_t lrow_u4, uint4 reg_w0,
+    uint4 reg_w1, float eps, float weight_bias, int tid, uint4& norm0,
+    uint4& norm1) {
+  constexpr int kT = 320;
+  auto reduce_vec = [&](int c) -> uint4 {
+    const uint4 v0 = __ldcs(hidden_v + row_u4 + c);
+    const uint4 vr = (res_v != nullptr) ? res_v[row_u4 + c]
+                                        : make_uint4(0u, 0u, 0u, 0u);
+    float a0, a1, a2, a3, a4, a5, a6, a7;
+    if constexpr (WORLD_SIZE == 2) {
+      const uint4 v1 = ld_global_cv_v4_u32(in1 + lrow_u4 + c);
+      unpack_u4_to_f8(v0, a0, a1, a2, a3, a4, a5, a6, a7);
+      add_u4_to_f8(v1, a0, a1, a2, a3, a4, a5, a6, a7);
+    } else {
+      const uint4 v1 = ld_global_cv_v4_u32(in1 + lrow_u4 + c);
+      const uint4 v2 = ld_global_cv_v4_u32(in2 + lrow_u4 + c);
+      const uint4 v3 = ld_global_cv_v4_u32(in3 + lrow_u4 + c);
+      reduce4_sym_fp16_u4(v0, v1, v2, v3, a0, a1, a2, a3, a4, a5, a6, a7);
+    }
+    if (res_v != nullptr) {
+      add_u4_to_f8(vr, a0, a1, a2, a3, a4, a5, a6, a7);
+    }
+    const uint4 out_h = pack_f8_to_u4(a0, a1, a2, a3, a4, a5, a6, a7);
+    if (res_v != nullptr) {
+      res_v[row_u4 + c] = out_h;
+    }
+    return out_h;
+  };
+
+  const uint4 reg_x0 = reduce_vec(tid);
+  const uint4 reg_x1 = reduce_vec(tid + kT);
+  const float sum_sq = sum_sq_u4(reg_x0) + sum_sq_u4(reg_x1);
+
+  const float total_sum_sq = block_reduce_sum(sum_sq);
+  const float inv_rms = rsqrtf(total_sum_sq / 5120.0f + eps);
+
+  norm0 = norm_scale_u4(reg_x0, reg_w0, inv_rms, weight_bias);
+  norm1 = norm_scale_u4(reg_x1, reg_w1, inv_rms, weight_bias);
+}
+
 // ---- Kernel 6c: Prefill Fused PUSH ReduceScatter + SP Residual + RMSNorm +
 // PUSH AllGather (1-kernel prefill collective replacing RS+AG + separate
 // rms_norm_residual_fp16_kernel). Uses Sequence-Parallel residual: each rank
@@ -104,76 +227,21 @@ __launch_bounds__(512, 1) void p2p_prefill_push_rs_rms_norm_ag_fp16_kernel(
       const size_t lrow_u4 =
           static_cast<size_t>(lrow) * static_cast<size_t>(vec_h);
 
-      uint4 reg_x0 = make_uint4(0u, 0u, 0u, 0u);
-      uint4 reg_x1 = make_uint4(0u, 0u, 0u, 0u);
-      float sum_sq = 0.0f;
-
-      for (int c = static_cast<int>(threadIdx.x), iter = 0; c < vec_h;
-           c += static_cast<int>(blockDim.x), ++iter) {
-        const uint4 v0 = hidden_v[row_u4 + c];
-        float a0, a1, a2, a3, a4, a5, a6, a7;
-        if constexpr (WORLD_SIZE == 2) {
-          const uint4 v1 = ld_global_cv_v4_u32(local_in + lrow_u4 + c);
-          unpack_u4_to_f8(v0, a0, a1, a2, a3, a4, a5, a6, a7);
-          add_u4_to_f8(v1, a0, a1, a2, a3, a4, a5, a6, a7);
-        } else {
-          const int p1 = (self + 1) & 3;
-          const int p2 = (self + 2) & 3;
-          const int p3 = (self + 3) & 3;
-          const int s1 = (p1 < self) ? p1 : (p1 - 1);
-          const int s2 = (p2 < self) ? p2 : (p2 - 1);
-          const int s3 = (p3 < self) ? p3 : (p3 - 1);
-          const uint4 v1 = ld_global_cv_v4_u32(
-              local_in + static_cast<size_t>(s1) * shard_u4 + lrow_u4 + c);
-          const uint4 v2 = ld_global_cv_v4_u32(
-              local_in + static_cast<size_t>(s2) * shard_u4 + lrow_u4 + c);
-          const uint4 v3 = ld_global_cv_v4_u32(
-              local_in + static_cast<size_t>(s3) * shard_u4 + lrow_u4 + c);
-          reduce4_sym_fp16_u4(v0, v1, v2, v3, a0, a1, a2, a3, a4, a5, a6, a7);
-        }
-
-        if (res_v != nullptr) {
-          add_u4_to_f8(res_v[row_u4 + c], a0, a1, a2, a3, a4, a5, a6, a7);
-        }
-        const uint4 out_h = pack_f8_to_u4(a0, a1, a2, a3, a4, a5, a6, a7);
-        if (res_v != nullptr) {
-          res_v[row_u4 + c] = out_h;
-        } else if (iter >= 2) {
-          hidden_v[row_u4 + c] = out_h;
-        }
-        if (iter == 0) reg_x0 = out_h;
-        if (iter == 1) reg_x1 = out_h;
-        sum_sq += sum_sq_u4(out_h);
-      }
-
-      const float total_sum_sq = block_reduce_sum(sum_sq);
-      const float inv_rms =
-          rsqrtf(total_sum_sq / static_cast<float>(hidden_size) + eps);
-
-      for (int c = static_cast<int>(threadIdx.x), iter = 0; c < vec_h;
-           c += static_cast<int>(blockDim.x), ++iter) {
-        const uint4 x_u4 =
-            (iter == 0)
-                ? reg_x0
-                : ((iter == 1)
-                       ? reg_x1
-                       : ((res_v != nullptr) ? res_v[row_u4 + c]
-                                             : hidden_v[row_u4 + c]));
-        const uint4 w_u4 =
-            (iter == 0) ? reg_w0 : ((iter == 1) ? reg_w1 : __ldg(weight_v + c));
-        const uint4 norm_u4 = norm_scale_u4(x_u4, w_u4, inv_rms, weight_bias);
-        hidden_v[row_u4 + c] = norm_u4;
+      prefill_sp_row_fp16<WORLD_SIZE>(
+          hidden_v, res_v, row_u4, local_in, shard_u4, lrow_u4, self, weight_v,
+          reg_w0, reg_w1, vec_h, hidden_size, eps, weight_bias,
+          [&](int c, uint4 norm_u4) {
 #pragma unroll
-        for (int s = 1; s < WORLD_SIZE; ++s) {
-          const int peer = (self + s) & (WORLD_SIZE - 1);
-          const int p_slot = (self < peer) ? self : (self - 1);
-          uint4* peer_out =
-              reinterpret_cast<uint4*>(tbl->stage_out[slot][peer]);
-          st_cs_v4_u32(
-              peer_out + static_cast<size_t>(p_slot) * shard_u4 + lrow_u4 + c,
-              norm_u4);
-        }
-      }
+            for (int s = 1; s < WORLD_SIZE; ++s) {
+              const int peer = (self + s) & (WORLD_SIZE - 1);
+              const int p_slot = (self < peer) ? self : (self - 1);
+              uint4* peer_out =
+                  reinterpret_cast<uint4*>(tbl->stage_out[slot][peer]);
+              st_cs_v4_u32(
+                  peer_out + static_cast<size_t>(p_slot) * shard_u4 + lrow_u4 + c,
+                  norm_u4);
+            }
+          });
     }
 
     p2p_block_barrier<WORLD_SIZE>(tbl, tbl->gather_flags[slot], self,
@@ -384,40 +452,11 @@ __global__ __launch_bounds__(320, 2) void p2p_prefill_push_rs_rms_norm_ag_h5120_
       const size_t lrow_u4 =
           static_cast<size_t>(lrow) * static_cast<size_t>(kVecH);
 
-      auto reduce_vec = [&](int c) -> uint4 {
-        const uint4 v0 = __ldcs(hidden_v + row_u4 + c);
-        const uint4 vr = (res_v != nullptr) ? res_v[row_u4 + c]
-                                            : make_uint4(0u, 0u, 0u, 0u);
-        float a0, a1, a2, a3, a4, a5, a6, a7;
-        if constexpr (WORLD_SIZE == 2) {
-          const uint4 v1 = ld_global_cv_v4_u32(in1 + lrow_u4 + c);
-          unpack_u4_to_f8(v0, a0, a1, a2, a3, a4, a5, a6, a7);
-          add_u4_to_f8(v1, a0, a1, a2, a3, a4, a5, a6, a7);
-        } else {
-          const uint4 v1 = ld_global_cv_v4_u32(in1 + lrow_u4 + c);
-          const uint4 v2 = ld_global_cv_v4_u32(in2 + lrow_u4 + c);
-          const uint4 v3 = ld_global_cv_v4_u32(in3 + lrow_u4 + c);
-          reduce4_sym_fp16_u4(v0, v1, v2, v3, a0, a1, a2, a3, a4, a5, a6, a7);
-        }
-        if (res_v != nullptr) {
-          add_u4_to_f8(vr, a0, a1, a2, a3, a4, a5, a6, a7);
-        }
-        const uint4 out_h = pack_f8_to_u4(a0, a1, a2, a3, a4, a5, a6, a7);
-        if (res_v != nullptr) {
-          res_v[row_u4 + c] = out_h;
-        }
-        return out_h;
-      };
-
-      const uint4 reg_x0 = reduce_vec(tid);
-      const uint4 reg_x1 = reduce_vec(tid + kT);
-      const float sum_sq = sum_sq_u4(reg_x0) + sum_sq_u4(reg_x1);
-
-      const float total_sum_sq = block_reduce_sum(sum_sq);
-      const float inv_rms = rsqrtf(total_sum_sq / 5120.0f + eps);
-
-      const uint4 norm0 = norm_scale_u4(reg_x0, reg_w0, inv_rms, weight_bias);
-      const uint4 norm1 = norm_scale_u4(reg_x1, reg_w1, inv_rms, weight_bias);
+      uint4 norm0;
+      uint4 norm1;
+      prefill_sp_h5120_row_fp16<WORLD_SIZE>(hidden_v, res_v, row_u4, in1, in2,
+                                            in3, lrow_u4, reg_w0, reg_w1, eps,
+                                            weight_bias, tid, norm0, norm1);
       hidden_v[row_u4 + tid] = norm0;
       hidden_v[row_u4 + tid + kT] = norm1;
       if constexpr (WORLD_SIZE == 4) {
@@ -690,6 +729,82 @@ __global__ void rms_norm_residual_fp16_kernel(
 }
 
 
+// ---- Kernel 8: Residual + RMSNorm of copy-path rows (one row per CTA) ----
+// The peers' partials sit in `stage` in the slot layout of the prefill kernel's stage_in (peer p in
+// slot p < self ? p : p - 1, `count` elements each); this rank's own partial is `hidden_inout`.
+// Every rank computes every row with the row function of the prefill PUSH RS+Norm+AG kernel for
+// this hidden size, so the bits equal those of the one-pass prefill.
+template <int WORLD_SIZE>
+__global__ __launch_bounds__(320, 2) void copy_path_rows_rms_norm_h5120_fp16_kernel(
+    const __half* __restrict__ stage, size_t count,
+    __half* __restrict__ hidden_inout, __half* __restrict__ residual_inout,
+    const __half* __restrict__ norm_weight, float eps, bool gemma_style,
+    int self) {
+  constexpr int kVecH = 640;
+  constexpr int kT = 320;
+  const int tid = static_cast<int>(threadIdx.x);
+  const float weight_bias = gemma_style ? 1.0f : 0.0f;
+  const uint4* weight_v = reinterpret_cast<const uint4*>(norm_weight);
+  const uint4 reg_w0 = __ldg(weight_v + tid);
+  const uint4 reg_w1 = __ldg(weight_v + tid + kT);
+
+  const uint4* stage_v = reinterpret_cast<const uint4*>(stage);
+  const size_t count_u4 = count >> 3;
+  // Slots of the peers self+1, self+2, self+3 (W == 2: only the first, slot 0).
+  const int p1 = (self + 1) & (WORLD_SIZE - 1);
+  const int p2 = (self + 2) & 3;
+  const int p3 = (self + 3) & 3;
+  const uint4* in1 =
+      stage_v + static_cast<size_t>((p1 < self) ? p1 : (p1 - 1)) * count_u4;
+  const uint4* in2 =
+      (WORLD_SIZE == 4)
+          ? stage_v + static_cast<size_t>((p2 < self) ? p2 : (p2 - 1)) * count_u4
+          : in1;
+  const uint4* in3 =
+      (WORLD_SIZE == 4)
+          ? stage_v + static_cast<size_t>((p3 < self) ? p3 : (p3 - 1)) * count_u4
+          : in1;
+
+  const size_t row_u4 =
+      static_cast<size_t>(blockIdx.x) * static_cast<size_t>(kVecH);
+  uint4* hidden_v = reinterpret_cast<uint4*>(hidden_inout);
+  uint4* res_v = reinterpret_cast<uint4*>(residual_inout);
+  uint4 norm0;
+  uint4 norm1;
+  prefill_sp_h5120_row_fp16<WORLD_SIZE>(hidden_v, res_v, row_u4, in1, in2, in3,
+                                        row_u4, reg_w0, reg_w1, eps, weight_bias,
+                                        tid, norm0, norm1);
+  hidden_v[row_u4 + tid] = norm0;
+  hidden_v[row_u4 + tid + kT] = norm1;
+}
+
+template <int WORLD_SIZE>
+__global__ __launch_bounds__(512, 1) void copy_path_rows_rms_norm_fp16_kernel(
+    const __half* __restrict__ stage, size_t count,
+    __half* __restrict__ hidden_inout, __half* __restrict__ residual_inout,
+    const __half* __restrict__ norm_weight, float eps, bool gemma_style,
+    int32_t hidden_size, int self) {
+  const int vec_h = hidden_size >> 3;
+  const float weight_bias = gemma_style ? 1.0f : 0.0f;
+  const uint4* weight_v = reinterpret_cast<const uint4*>(norm_weight);
+  uint4 reg_w0 = make_uint4(0u, 0u, 0u, 0u);
+  uint4 reg_w1 = make_uint4(0u, 0u, 0u, 0u);
+  if (static_cast<int>(threadIdx.x) < vec_h) {
+    reg_w0 = __ldg(weight_v + threadIdx.x);
+  }
+  if (static_cast<int>(threadIdx.x + blockDim.x) < vec_h) {
+    reg_w1 = __ldg(weight_v + threadIdx.x + blockDim.x);
+  }
+
+  const size_t row_u4 =
+      static_cast<size_t>(blockIdx.x) * static_cast<size_t>(vec_h);
+  prefill_sp_row_fp16<WORLD_SIZE>(
+      reinterpret_cast<uint4*>(hidden_inout),
+      reinterpret_cast<uint4*>(residual_inout), row_u4,
+      reinterpret_cast<const uint4*>(stage), count >> 3, row_u4, self, weight_v,
+      reg_w0, reg_w1, vec_h, hidden_size, eps, weight_bias, [](int, uint4) {});
+}
+
 template <bool VEC16>
 void dispatch_ar_rms_norm_fp16(int world_size, int num_tokens, int threads,
                                cudaStream_t stream, const P2PDevTable* tbl,
@@ -757,6 +872,35 @@ OnecatStatus launch_rms_norm_residual_fp16(
   }
   ONECAT_CUDA_CHECK(cudaGetLastError());
   return ONECAT_OK;
+}
+
+void launch_copy_path_rows_rms_norm_fp16(
+    int world_size, const void* stage, size_t count, void* hidden_inout,
+    void* residual_inout, const void* norm_weight, float eps, bool gemma_style,
+    int32_t num_tokens, int32_t hidden_size, int self, cudaStream_t stream) {
+  const auto* st = static_cast<const __half*>(stage);
+  auto* hidden = static_cast<__half*>(hidden_inout);
+  auto* residual = static_cast<__half*>(residual_inout);
+  const auto* weight = static_cast<const __half*>(norm_weight);
+  // The thread counts of the prefill PUSH RS+Norm+AG launches: the row functions reduce over them.
+  if (hidden_size == 5120) {
+    if (world_size == 4) {
+      copy_path_rows_rms_norm_h5120_fp16_kernel<4><<<num_tokens, 320, 0, stream>>>(
+          st, count, hidden, residual, weight, eps, gemma_style, self);
+    } else {
+      copy_path_rows_rms_norm_h5120_fp16_kernel<2><<<num_tokens, 320, 0, stream>>>(
+          st, count, hidden, residual, weight, eps, gemma_style, self);
+    }
+    return;
+  }
+  const int32_t threads = choose_norm_threads(hidden_size, true);
+  if (world_size == 4) {
+    copy_path_rows_rms_norm_fp16_kernel<4><<<num_tokens, threads, 0, stream>>>(
+        st, count, hidden, residual, weight, eps, gemma_style, hidden_size, self);
+  } else {
+    copy_path_rows_rms_norm_fp16_kernel<2><<<num_tokens, threads, 0, stream>>>(
+        st, count, hidden, residual, weight, eps, gemma_style, hidden_size, self);
+  }
 }
 
 OnecatStatus p2p_all_reduce_rms_norm_fp16(OnecatComm comm, void* hidden_inout,
@@ -848,11 +992,15 @@ void preload_comm_fused_norm_module(int world_size) {
     (void)cudaFuncGetAttributes(&attr, p2p_allreduce_rms_norm_fp16_kernel<2, false>);
     (void)cudaFuncGetAttributes(&attr, p2p_prefill_push_rs_rms_norm_ag_fp16_kernel<2>);
     (void)cudaFuncGetAttributes(&attr, p2p_prefill_push_rs_rms_norm_ag_h5120_fp16_kernel<2>);
+    (void)cudaFuncGetAttributes(&attr, copy_path_rows_rms_norm_fp16_kernel<2>);
+    (void)cudaFuncGetAttributes(&attr, copy_path_rows_rms_norm_h5120_fp16_kernel<2>);
   } else if (world_size == 4) {
     (void)cudaFuncGetAttributes(&attr, p2p_allreduce_rms_norm_fp16_kernel<4, true>);
     (void)cudaFuncGetAttributes(&attr, p2p_allreduce_rms_norm_fp16_kernel<4, false>);
     (void)cudaFuncGetAttributes(&attr, p2p_prefill_push_rs_rms_norm_ag_fp16_kernel<4>);
     (void)cudaFuncGetAttributes(&attr, p2p_prefill_push_rs_rms_norm_ag_h5120_fp16_kernel<4>);
+    (void)cudaFuncGetAttributes(&attr, copy_path_rows_rms_norm_fp16_kernel<4>);
+    (void)cudaFuncGetAttributes(&attr, copy_path_rows_rms_norm_h5120_fp16_kernel<4>);
   } else if (world_size == 8) {
     (void)cudaFuncGetAttributes(&attr, p2p_allreduce_rms_norm_fp16_kernel<8, true>);
     (void)cudaFuncGetAttributes(&attr, p2p_allreduce_rms_norm_fp16_kernel<8, false>);

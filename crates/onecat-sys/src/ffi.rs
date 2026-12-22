@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20400;
+pub const ONECAT_ABI_VERSION: u32 = 20401;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -6547,6 +6547,11 @@ crate::onecat_ffi_dispatch! {
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_comm_prefill_push_rs_rms_norm_ag_fp16(
+        comm: OnecatComm,
+        desc: *const OnecatCommRmsNormDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_copy_path_rms_norm_fp16(
         comm: OnecatComm,
         desc: *const OnecatCommRmsNormDesc,
         stream: OnecatStream,

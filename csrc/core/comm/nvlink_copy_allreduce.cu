@@ -21,7 +21,10 @@ static_assert(rs_ag_serves(kCopyPathMinBytes / sizeof(float)),
               "the copy path takes only calls in the RS+AG range");
 // A chunk is ceil16(ceil(total / kChunks)) bytes, at most total / kChunks + 16, so the last chunk
 // starts below `total` once total / kChunks > 16 * (kChunks - 1): no chunk is empty.
-static_assert(kCopyPathMinBytes / CopyPath::kChunks > 16u * (CopyPath::kChunks - 1u),
+constexpr bool every_chunk_non_empty(size_t total_bytes) {
+  return total_bytes / CopyPath::kChunks > 16u * (CopyPath::kChunks - 1u);
+}
+static_assert(every_chunk_non_empty(kCopyPathMinBytes),
               "every chunk of a call the copy path takes is non-empty");
 
 // Sums the stacked copies in rank order in FP32 and rounds once, in the order of the RS+AG kernels
@@ -170,19 +173,10 @@ void launch_sum(const CopyPath::Slot& me, const void* send_buf, void* recv_buf, 
   (void)status.cuda(cudaGetLastError(), "summing kernel");
 }
 
-}  // namespace
-
-OnecatStatus p2p_copy_path_route(OnecatComm comm, size_t bytes, OnecatStream stream, bool* take) {
-  *take = false;
-  const auto& g = *comm->p2p_group;
-  if (!g.copy_path.enabled[comm->rank] || bytes < kCopyPathMinBytes) return ONECAT_OK;
-  // A capture keeps the kernels: the copy path allocates and meets the peers on the host.
-  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-  ONECAT_CUDA_CHECK(cudaStreamIsCapturing(detail::unwrap_stream(stream), &capture));
-  *take = capture == cudaStreamCaptureStatusNone;
-  return ONECAT_OK;
-}
-
+// Brings the `total_bytes` of `send_buf` of every peer into the stage of this rank's slot, then
+// calls `finish(slot, stream, status)` on the issuing stream to launch the kernel that combines them.
+// With `stage_own` rank p's copy sits at p * total_bytes, this rank's own included; without, only
+// the peers', peer p at (p < self ? p : p - 1) * total_bytes.
 // The input goes device -> pinned host in chunks on the slot's d2h stream; the h2d stream copies
 // each chunk of every peer to the device as soon as that peer recorded it, so both directions of
 // the link run at once and the SMs stay free. Four rendezvous per call; every rank arrives at each
@@ -191,17 +185,17 @@ OnecatStatus p2p_copy_path_route(OnecatComm comm, size_t bytes, OnecatStream str
 //      call: buffers may grow;
 //   2. every rank's chunks are queued and its slot is published;
 //   3. every rank has queued the copies of the peers' chunks and recorded its done event;
-//   4. every rank has issued its stream waits for the peers' done events and its summing kernel
+//   4. every rank has issued its stream waits for the peers' done events and its finishing kernel
 //      behind them. No rank leaves before that, so no stream wait for an event of a peer's card
 //      can meet a peer that went on into a call that holds its card's driver lock while waiting
 //      for that card.
-OnecatStatus p2p_all_reduce_host_copy(OnecatComm comm, const void* send_buf, void* recv_buf,
-                                      size_t count, OnecatDtype dtype, OnecatStream stream) {
+template <typename Finish>
+OnecatStatus host_copy_call(OnecatComm comm, const void* send_buf, size_t total_bytes,
+                            bool stage_own, OnecatStream stream, Finish finish) {
   auto& g = *comm->p2p_group;
   CopyPath& cp = g.copy_path;
   const int32_t self = comm->rank;
   const int32_t W = g.world_size;
-  const size_t total_bytes = count * dtype_element_bytes(dtype);
   const size_t chunk_bytes = chunk_bytes_of(total_bytes);
   const cudaStream_t cu_stream = detail::unwrap_stream(stream);
 
@@ -256,7 +250,8 @@ OnecatStatus p2p_all_reduce_host_copy(OnecatComm comm, const void* send_buf, voi
     peers_may_read = true;
     const CopyPath::Handles& own = me->handles;
     uint8_t* stage = static_cast<uint8_t*>(me->stage);
-    bool ok = status.cuda(cudaMemcpyAsync(stage + static_cast<size_t>(self) * total_bytes,
+    bool ok = !stage_own ||
+              status.cuda(cudaMemcpyAsync(stage + static_cast<size_t>(self) * total_bytes,
                                           send_buf, total_bytes, cudaMemcpyDeviceToDevice,
                                           own.h2d),
                           "cudaMemcpyAsync(own)");
@@ -266,9 +261,11 @@ OnecatStatus p2p_all_reduce_host_copy(OnecatComm comm, const void* send_buf, voi
       for (int32_t p = 0; ok && p < W; ++p) {
         if (p == self) continue;
         const CopyPath::Slot& peer = *cp.published[p];
+        // Without this rank's own copy the peers close up (the slots of the prefill kernel).
+        const int32_t at = (stage_own || p < self) ? p : p - 1;
         ok = status.cuda(cudaStreamWaitEvent(own.h2d, peer.handles.chunk_ev[c], 0),
                          "wait(chunk)") &&
-             status.cuda(cudaMemcpyAsync(stage + static_cast<size_t>(p) * total_bytes + off,
+             status.cuda(cudaMemcpyAsync(stage + static_cast<size_t>(at) * total_bytes + off,
                                          static_cast<const uint8_t*>(peer.host) + off, len,
                                          cudaMemcpyHostToDevice, own.h2d),
                          "cudaMemcpyAsync(h2d)");
@@ -285,7 +282,7 @@ OnecatStatus p2p_all_reduce_host_copy(OnecatComm comm, const void* send_buf, voi
       ok = status.cuda(cudaStreamWaitEvent(cu_stream, cp.published[p]->handles.done_ev, 0),
                        "wait(done)");
     }
-    if (ok) launch_sum(*me, send_buf, recv_buf, count, dtype, W, cu_stream, status);
+    if (ok) finish(*me, cu_stream, status);
     failed_rank = cp.barrier.arrive_and_agree(W, self, status.ok());
   }
   if (failed_rank >= 0) {
@@ -299,6 +296,45 @@ OnecatStatus p2p_all_reduce_host_copy(OnecatComm comm, const void* send_buf, voi
     return status.st;
   }
   return ONECAT_OK;
+}
+
+}  // namespace
+
+OnecatStatus p2p_copy_path_route(OnecatComm comm, size_t bytes, OnecatStream stream, bool* take) {
+  *take = false;
+  const auto& g = *comm->p2p_group;
+  if (!g.copy_path.enabled[comm->rank] || bytes < kCopyPathMinBytes) return ONECAT_OK;
+  // A capture keeps the kernels: the copy path allocates and meets the peers on the host.
+  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+  ONECAT_CUDA_CHECK(cudaStreamIsCapturing(detail::unwrap_stream(stream), &capture));
+  *take = capture == cudaStreamCaptureStatusNone;
+  return ONECAT_OK;
+}
+
+OnecatStatus p2p_all_reduce_host_copy(OnecatComm comm, const void* send_buf, void* recv_buf,
+                                      size_t count, OnecatDtype dtype, OnecatStream stream) {
+  const int32_t W = comm->p2p_group->world_size;
+  return host_copy_call(comm, send_buf, count * dtype_element_bytes(dtype), true, stream,
+                        [&](const CopyPath::Slot& me, cudaStream_t cu_stream, CallStatus& status) {
+                          launch_sum(me, send_buf, recv_buf, count, dtype, W, cu_stream, status);
+                        });
+}
+
+// The peers' partials come over the copy path unsummed; the row kernel adds them to this rank's
+// own partial, the residual and the norm in one rounding per row.
+OnecatStatus p2p_rms_norm_host_copy(OnecatComm comm, const OnecatCommRmsNormDesc& d,
+                                    OnecatStream stream) {
+  const int32_t W = comm->p2p_group->world_size;
+  const int32_t self = comm->rank;
+  const size_t count = static_cast<size_t>(d.num_tokens) * static_cast<size_t>(d.hidden_size);
+  return host_copy_call(
+      comm, d.hidden_inout, count * sizeof(__half), false, stream,
+      [&](const CopyPath::Slot& me, cudaStream_t cu_stream, CallStatus& status) {
+        launch_copy_path_rows_rms_norm_fp16(W, me.stage, count, d.hidden_inout, d.residual_inout,
+                                            d.norm_weight, d.eps, d.gemma_style, d.num_tokens,
+                                            d.hidden_size, self, cu_stream);
+        (void)status.cuda(cudaGetLastError(), "row norm kernel");
+      });
 }
 
 }  // namespace onecat::comm
@@ -319,6 +355,54 @@ OnecatStatus onecat_comm_set_copy_path(OnecatComm comm, bool enabled) {
   }
   comm->p2p_group->copy_path.enabled[comm->rank] = enabled;
   return ONECAT_OK;
+}
+
+OnecatStatus onecat_comm_copy_path_rms_norm_fp16(OnecatComm comm, const OnecatCommRmsNormDesc* desc,
+                                                 OnecatStream stream) {
+  if (!comm || !desc || !desc->hidden_inout || !desc->norm_weight || desc->num_tokens < 0 ||
+      desc->hidden_size <= 0) {
+    onecat::detail::set_last_error("onecat_comm_copy_path_rms_norm_fp16: invalid arg");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->num_tokens == 0) return ONECAT_OK;
+  if (comm->backend != onecat::comm::CommBackend::LOCAL_P2P || !comm->p2p_group->host_mapped ||
+      !comm->p2p_group->copy_path.enabled[comm->rank]) {
+    onecat::detail::set_last_error(
+        "onecat_comm_copy_path_rms_norm_fp16: rank %d has no copy path switched on",
+        static_cast<int>(comm->rank));
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  const int32_t W = comm->p2p_group->world_size;
+  const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(desc->hidden_inout) |
+                             reinterpret_cast<uintptr_t>(desc->residual_inout) |
+                             reinterpret_cast<uintptr_t>(desc->norm_weight);
+  // The shapes of `onecat_comm_prefill_push_rs_rms_norm_ag_fp16`, whose rounding this follows.
+  if ((W != 2 && W != 4) || (desc->hidden_size & 7) != 0 || desc->hidden_size > 8192 ||
+      (ptr_bits & 15u) != 0u) {
+    onecat::detail::set_last_error(
+        "onecat_comm_copy_path_rms_norm_fp16: needs world size 2 or 4, a hidden size that is a "
+        "multiple of 8 up to 8192 and 16-byte aligned buffers (world size %d, hidden size %d)",
+        static_cast<int>(W), static_cast<int>(desc->hidden_size));
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  const size_t bytes = static_cast<size_t>(desc->num_tokens) *
+                       static_cast<size_t>(desc->hidden_size) * sizeof(__half);
+  if (!onecat::comm::every_chunk_non_empty(bytes)) {
+    onecat::detail::set_last_error(
+        "onecat_comm_copy_path_rms_norm_fp16: %zu bytes are too few for the chunks of the copy path",
+        bytes);
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  onecat::detail::ScopedDevice sd(comm->device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+  ONECAT_CUDA_CHECK(cudaStreamIsCapturing(onecat::detail::unwrap_stream(stream), &capture));
+  if (capture != cudaStreamCaptureStatusNone) {
+    onecat::detail::set_last_error(
+        "onecat_comm_copy_path_rms_norm_fp16: the copy path cannot run in a graph capture");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  return onecat::comm::p2p_rms_norm_host_copy(comm, *desc, stream);
 }
 
 }  // extern "C"

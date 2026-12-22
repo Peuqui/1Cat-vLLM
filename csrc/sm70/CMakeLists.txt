@@ -187,6 +187,11 @@ if(TEST test_copy_allreduce)
   set_tests_properties(test_copy_allreduce PROPERTIES
     ENVIRONMENT "ONECAT_DISABLE_NVLINK=1" SKIP_RETURN_CODE 77)
 endif()
+onecat_add_test_if_exists(test_copy_path_rms_norm "tests/test_copy_path_rms_norm")
+if(TEST test_copy_path_rms_norm)
+  set_tests_properties(test_copy_path_rms_norm PROPERTIES
+    ENVIRONMENT "ONECAT_DISABLE_NVLINK=1" SKIP_RETURN_CODE 77)
+endif()
 onecat_add_test_if_exists(test_comm_allgather_stress "tests/test_comm_allgather_stress")
 if(TEST test_comm_allgather_stress)
   set_tests_properties(test_comm_allgather_stress PROPERTIES SKIP_RETURN_CODE 77)
