@@ -145,7 +145,7 @@ pub fn decode_scale_planes(
                 // Planes the encoder wrote never overflow; a damaged base byte must not wrap.
                 *byte = base[row]
                     .checked_add(nibble + (high << 4))
-                    .filter(|value| *value < 0x7F)
+                    .filter(|value| *value < FIRST_INVALID_BYTE)
                     .with_context(|| {
                         format!("expert {expert} row {row} group {group}: base plus delta leaves the e4m3 range")
                     })?;
