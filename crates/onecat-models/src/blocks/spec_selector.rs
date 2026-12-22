@@ -9,6 +9,7 @@
 // selector (`None`, logged once); a pack that carries some of them or ill-fitting ones is an error.
 
 use std::ptr;
+use std::sync::Once;
 
 use anyhow::{Result, bail};
 use onecat_ops::comm as ops_comm;
@@ -312,6 +313,16 @@ impl SpecCandidateSelector {
         }))
     }
 
+    /// The unary candidates the last `select_greedy` left for this rank's vocabulary slice: FP32
+    /// scores and ids, `[rows, top_k]` each.
+    #[cfg(test)]
+    pub(crate) fn local_candidates(&self) -> (DevicePtr, DevicePtr) {
+        (
+            DevicePtr::from_buf(&self.d_local_vals),
+            DevicePtr::from_buf(&self.d_local_ids),
+        )
+    }
+
     /// Runs full-vocabulary Top-K unary projection + TP merge + low-rank bilinear
     /// `CandidateSelector` edge scoring + greedy sequential path walk into `out_draft_ids`.
     /// 100% CUDA-Graph-capturable (zero host sync, zero dynamic allocation).
@@ -429,6 +440,26 @@ impl SpecCandidateSelector {
                 )?;
                 row_off += chunk;
             }
+        } else if let Some(fp8_head) = lm_head.fp8_topk_head(total_rows, self.top_k)? {
+            // MXFP8 head: exact FP32 scores straight from the codes, one launch for all rows.
+            static ROUTE_LOGGED: Once = Once::new();
+            ROUTE_LOGGED.call_once(|| {
+                info!(
+                    rows = total_rows,
+                    top_k = self.top_k,
+                    "DFlash2 unary candidates: FP8 Top-K straight from the MXFP8 LM head"
+                );
+            });
+            fp8_head.topk_rows(
+                mask_hidden,
+                total_rows,
+                self.top_k,
+                DeviceMutPtr::from_buf(&self.d_local_vals),
+                DeviceMutPtr::from_buf(&self.d_local_ids),
+                ws_ptr,
+                ws_bytes,
+                stream,
+            )?;
         } else {
             let chunk_cap = lm_head.max_logit_rows_cap().max(1);
             let mut row_off = 0usize;

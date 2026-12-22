@@ -15,6 +15,7 @@ pub mod graph_runner;
 pub mod kv_arena;
 pub mod lm_head;
 mod lm_head_fast;
+mod lm_head_fp8_topk;
 pub mod lm_head_quant;
 pub mod lora;
 pub mod moe_dispatch;
@@ -53,6 +54,8 @@ pub use gdn_pool::{
 pub use graph_runner::{BucketedGraphRunner, DEFAULT_PRIORITY_BUCKETS, GraphBucketPolicy};
 pub use kv_arena::{KvBlockSliceDesc, KvLayerStorage, KvPageFirstPacker, PagedKvArena};
 pub use lm_head::{LmHeadConfig, LmHeadWeight, UnifiedLmHead, finish_ngram_verify_lm_head};
+#[cfg(test)]
+pub(crate) use lm_head_fp8_topk::fp8_topk_max_workspace_bytes;
 pub use lm_head_quant::{BoundedW8A8State, HotNvfp4DraftHead, HotQpnDraftHead, PackedQpnWeight};
 pub use moe_dispatch::{MoeExpertDims, MoeExperts, MoeForwardArgs, forward_moe_experts};
 pub use nvfp4_experts::{Nvfp4ExpertPtrs, Nvfp4ExpertsPrepack};
