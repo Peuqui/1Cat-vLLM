@@ -7,7 +7,7 @@ use onecat_ops::DeviceInfo;
 use serde_json::json;
 
 use super::SM70ExecutionPlan;
-use crate::{EngineConfig, ModelConfig, SchedulerPolicyConfig, ShortPromptChunking};
+use crate::{ArchBackend, EngineConfig, ModelConfig, SchedulerPolicyConfig, ShortPromptChunking};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -80,12 +80,13 @@ fn policy(chunk_tokens: Option<usize>) -> SchedulerPolicyConfig {
 }
 
 fn resolve(chunk_tokens: Option<usize>) -> anyhow::Result<SM70ExecutionPlan> {
-    SM70ExecutionPlan::resolve_with_scheduler_config(
+    SM70ExecutionPlan::resolve_for_backend(
         &config(),
         &two_16gb_v100s(),
         &qwen35_dense_cfg(),
         false,
         policy(chunk_tokens),
+        &ArchBackend::Sm70.backend_info(),
     )
 }
 

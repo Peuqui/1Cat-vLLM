@@ -16,7 +16,7 @@ use super::{
     parse_hybrid_layer_pattern,
 };
 use crate::{
-    AccelerationRegistry, CommAccelPolicy, DEFAULT_AUTO_MAX_CONCURRENCY, EngineConfig,
+    AccelerationRegistry, ArchBackend, CommAccelPolicy, DEFAULT_AUTO_MAX_CONCURRENCY, EngineConfig,
     GemmAccelPolicy, KvCodecKind, LayerKind, LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig,
     ModelFamily, MoeAccelPolicy, PrefillLanePlan, QuantScheme, SM70ExecutionPlan, SpecAccelPolicy,
 };
@@ -305,7 +305,7 @@ fn resolves_tp4_dcp4_mxfp4_nvfp4_mtp3_minipd_and_kv_codecs() {
         mtp_steps: 4,
         ..EngineConfig::default()
     };
-    let plan = SM70ExecutionPlan::resolve(&auto_cfg, &hw4, &mxfp4).unwrap();
+    let plan = crate::plan::resolve_on_volta(&auto_cfg, &hw4, &mxfp4).unwrap();
     assert_eq!(plan.model_family, ModelFamily::Mistral5);
     assert_eq!(plan.dcp_size, 4);
     assert_eq!(
@@ -340,11 +340,18 @@ fn resolves_tp4_dcp4_mxfp4_nvfp4_mtp3_minipd_and_kv_codecs() {
     assert!(plan.manifest_string().contains("DCP=4"));
 
     // Explicit DCP=1 yields exact 4x KV block bytes; supported KV codecs scale strictly.
-    let nodcp = SM70ExecutionPlan::resolve_with_dcp(&auto_cfg, &hw4, &mxfp4, false).unwrap();
+    let nodcp = SM70ExecutionPlan::resolve_for_arch_with_dcp(
+        ArchBackend::Sm70,
+        &auto_cfg,
+        &hw4,
+        &mxfp4,
+        false,
+    )
+    .unwrap();
     assert_eq!(nodcp.dcp_size, 1);
     assert_eq!(nodcp.vram.kv_block_bytes, 4 * plan.vram.kv_block_bytes);
 
-    let fp8_plan = SM70ExecutionPlan::resolve(
+    let fp8_plan = crate::plan::resolve_on_volta(
         &EngineConfig {
             kv_codec: KvCodecKind::Fp8E4m3,
             ..auto_cfg.clone()
@@ -353,7 +360,7 @@ fn resolves_tp4_dcp4_mxfp4_nvfp4_mtp3_minipd_and_kv_codecs() {
         &mxfp4,
     )
     .unwrap();
-    let int8_plan = SM70ExecutionPlan::resolve(
+    let int8_plan = crate::plan::resolve_on_volta(
         &EngineConfig {
             kv_codec: KvCodecKind::Int8PerTokenHead,
             ..auto_cfg.clone()
@@ -374,7 +381,7 @@ fn resolves_tp4_dcp4_mxfp4_nvfp4_mtp3_minipd_and_kv_codecs() {
     let mut nv_val = official_nemochonk_params();
     nv_val["converted"] = json!({ "PackNvfp4RoutedExperts": true });
     let nvfp4 = from_mistral_params_value(&nv_val).unwrap();
-    let nv_plan = SM70ExecutionPlan::resolve(
+    let nv_plan = crate::plan::resolve_on_volta(
         &EngineConfig {
             mtp_steps: 0,
             ..auto_cfg
@@ -434,8 +441,8 @@ fn budgets_realistic_4x32gb_and_4x16gb_vram_and_exact_kv_indexer_bytes() {
 
     // 2. 4x32GB C=64 MTP3 honestly budgets physical candidate GDP slots (spec_b * (mtp_steps + 1)),
     //    down_rep_res, QPN8/QPN4 LM head, and static M8 packs.
-    let plan32_mtp3 = SM70ExecutionPlan::resolve(&cfg_c64, &hw32, &mxfp4).unwrap();
-    let plan32_mtp0 = SM70ExecutionPlan::resolve(
+    let plan32_mtp3 = crate::plan::resolve_on_volta(&cfg_c64, &hw32, &mxfp4).unwrap();
+    let plan32_mtp0 = crate::plan::resolve_on_volta(
         &EngineConfig {
             mtp_steps: 0,
             ..cfg_c64.clone()
@@ -455,7 +462,7 @@ fn budgets_realistic_4x32gb_and_4x16gb_vram_and_exact_kv_indexer_bytes() {
     let mut wide_idx_val = official_nemochonk_params();
     wide_idx_val["dsa"]["head_dim"] = json!(256);
     let wide_idx = from_mistral_params_value(&wide_idx_val).unwrap();
-    let wide_plan = SM70ExecutionPlan::resolve(&cfg_c64, &hw32, &wide_idx).unwrap();
+    let wide_plan = crate::plan::resolve_on_volta(&cfg_c64, &hw32, &wide_idx).unwrap();
     assert_eq!(wide_plan.vram.kv_block_bytes, 46_656);
     assert_eq!(
         wide_plan.vram.kv_block_bytes - plan32_mtp3.vram.kv_block_bytes,
@@ -465,12 +472,12 @@ fn budgets_realistic_4x32gb_and_4x16gb_vram_and_exact_kv_indexer_bytes() {
     // 4. 4x16GB: full 95B checkpoint fails cleanly (insufficient VRAM); a 256-expert text-only
     //    variant fits, clamps `spec_b` to 32 (< 24 GiB), skips static M8, and still budgets
     //    down_rep_res + QPN8/QPN4 + 32*(3+1) physical candidate GDP slots.
-    assert!(SM70ExecutionPlan::resolve(&cfg_c64, &hw16, &mxfp4).is_err());
+    assert!(crate::plan::resolve_on_volta(&cfg_c64, &hw16, &mxfp4).is_err());
     let mut small16_val = official_nemochonk_params();
     small16_val["vision_encoder"] = Value::Null;
     small16_val["moe"]["num_experts"] = json!(256);
     let small16 = from_mistral_params_value(&small16_val).unwrap();
-    let plan16 = SM70ExecutionPlan::resolve(&cfg_c64, &hw16, &small16).unwrap();
+    let plan16 = crate::plan::resolve_on_volta(&cfg_c64, &hw16, &small16).unwrap();
     let min_base_gdp_16 = ((64 + 5 + 32 * 4) as u64) * gdp_slot;
     assert!(plan16.vram.gdn_state_bytes >= min_base_gdp_16);
     assert!(plan16.vram.gdn_state_bytes < min_base_gdp_c64_mtp3);
@@ -542,7 +549,7 @@ fn rejects_unsupported_kv_codecs_pp_and_dflash2_fail_fast() {
 
     // 1. Reject 4-bit KV codecs (`tq4_nc`, `nvfp4_planar`) instead of silently falling back to FP16.
     for bad_codec in [KvCodecKind::Tq4Nc, KvCodecKind::Nvfp4Planar] {
-        let err = SM70ExecutionPlan::resolve(
+        let err = crate::plan::resolve_on_volta(
             &EngineConfig {
                 kv_codec: bad_codec,
                 ..base_cfg.clone()
@@ -558,7 +565,7 @@ fn rejects_unsupported_kv_codecs_pp_and_dflash2_fail_fast() {
     }
 
     // 2. Reject `pp_size > 1` when `!family.supports_pipeline_parallel()`.
-    let pp_err = SM70ExecutionPlan::resolve(
+    let pp_err = crate::plan::resolve_on_volta(
         &EngineConfig {
             tp_size: 4,
             pp_size: 2,
@@ -577,7 +584,7 @@ fn rejects_unsupported_kv_codecs_pp_and_dflash2_fail_fast() {
     // 3. Reject external DFlash2 on Mistral 5 in both `SM70ExecutionPlan` and `AccelerationRegistry`.
     let mut with_df = mxfp4.clone();
     with_df.has_dflash2 = true;
-    let df_err = SM70ExecutionPlan::resolve(&base_cfg, &hw4, &with_df)
+    let df_err = crate::plan::resolve_on_volta(&base_cfg, &hw4, &with_df)
         .unwrap_err()
         .to_string();
     assert!(

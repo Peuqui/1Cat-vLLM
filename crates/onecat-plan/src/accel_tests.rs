@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::json;
 
 use super::*;
-use crate::SM70ExecutionPlan;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -84,7 +83,7 @@ fn resolves_qwen35_nvfp4_tp4_full_acceleration() {
     assert!(profile.spec.active);
     assert_eq!(profile.spec_draft_steps, 4);
 
-    let plan = SM70ExecutionPlan::resolve(&cfg, &hw4, &model).unwrap();
+    let plan = crate::plan::resolve_on_volta(&cfg, &hw4, &model).unwrap();
     assert_eq!(plan.accel, profile);
     let summary = plan.format_summary();
     assert!(summary.contains("SM70 Acceleration Matrix"));
@@ -385,7 +384,7 @@ fn rsi_0054_native_mtp_only_40l_and_48l_flash_next_never_mislabel_dflash2_or_l39
         ..EngineConfig::default()
     };
     let model40 = ModelConfig::from_engine_config(&cfg40).unwrap();
-    let plan40 = SM70ExecutionPlan::resolve(&cfg40, &hw4, &model40).unwrap();
+    let plan40 = crate::plan::resolve_on_volta(&cfg40, &hw4, &model40).unwrap();
     assert_eq!(plan40.accel.spec.policy, SpecAccelPolicy::MtpAutoregressive);
     assert!(plan40.accel.spec.active);
     assert_eq!(plan40.accel.spec.policy.method(), Some("mtp"));
@@ -421,7 +420,7 @@ fn rsi_0054_native_mtp_only_40l_and_48l_flash_next_never_mislabel_dflash2_or_l39
         ..EngineConfig::default()
     };
     let model48 = ModelConfig::from_engine_config(&cfg48).unwrap();
-    let plan48_fixed = SM70ExecutionPlan::resolve(&cfg48, &hw4, &model48).unwrap();
+    let plan48_fixed = crate::plan::resolve_on_volta(&cfg48, &hw4, &model48).unwrap();
     assert_eq!(
         plan48_fixed.accel.spec.policy,
         SpecAccelPolicy::MtpAutoregressive
@@ -440,7 +439,7 @@ fn rsi_0054_native_mtp_only_40l_and_48l_flash_next_never_mislabel_dflash2_or_l39
     );
 
     cfg48.spec_dynamic = true;
-    let plan48_dyn = SM70ExecutionPlan::resolve(&cfg48, &hw4, &model48).unwrap();
+    let plan48_dyn = crate::plan::resolve_on_volta(&cfg48, &hw4, &model48).unwrap();
     assert!(plan48_dyn.spec_dynamic);
     assert!(plan48_dyn.accel.spec.reason.contains("dynamic K<=5"));
     assert!(plan48_dyn.accel.spec.reason.contains("48L"));
@@ -452,7 +451,7 @@ fn rsi_0054_native_mtp_only_40l_and_48l_flash_next_never_mislabel_dflash2_or_l39
 
     // Standalone Qwen4/Flash-Next MTP caps runtime steps at 5 even when caller passes 7.
     cfg48.mtp_steps = 7;
-    let plan48_cap = SM70ExecutionPlan::resolve(&cfg48, &hw4, &model48).unwrap();
+    let plan48_cap = crate::plan::resolve_on_volta(&cfg48, &hw4, &model48).unwrap();
     assert_eq!(plan48_cap.mtp_steps, 5);
     assert_eq!(plan48_cap.accel.spec_draft_steps, 5);
     assert!(plan48_cap.accel.spec.reason.contains("MTP-5"));
@@ -474,7 +473,7 @@ fn rsi_0054_dflash2_only_and_both_present_prefer_dflash2_with_exact_layer_range(
         ..EngineConfig::default()
     };
     let model_df = ModelConfig::from_engine_config(&cfg_df).unwrap();
-    let plan_df = SM70ExecutionPlan::resolve(&cfg_df, &hw4, &model_df).unwrap();
+    let plan_df = crate::plan::resolve_on_volta(&cfg_df, &hw4, &model_df).unwrap();
     assert_eq!(plan_df.accel.spec.policy, SpecAccelPolicy::DFlash2Parallel);
     assert!(plan_df.accel.spec.active);
     assert_eq!(plan_df.mtp_steps, 7);
@@ -502,7 +501,7 @@ fn rsi_0054_dflash2_only_and_both_present_prefer_dflash2_with_exact_layer_range(
         ..EngineConfig::default()
     };
     let model_both = ModelConfig::from_engine_config(&cfg_both).unwrap();
-    let plan_both = SM70ExecutionPlan::resolve(&cfg_both, &hw4, &model_both).unwrap();
+    let plan_both = crate::plan::resolve_on_volta(&cfg_both, &hw4, &model_both).unwrap();
     assert_eq!(
         plan_both.accel.spec.policy,
         SpecAccelPolicy::DFlash2Parallel
@@ -570,7 +569,7 @@ fn rsi_0054_no_drafter_and_disabled_spec_hide_speculative_and_dynamic_flags() {
         ..EngineConfig::default()
     };
     let model_none = ModelConfig::from_engine_config(&cfg_none).unwrap();
-    let plan_none = SM70ExecutionPlan::resolve(&cfg_none, &hw4, &model_none).unwrap();
+    let plan_none = crate::plan::resolve_on_volta(&cfg_none, &hw4, &model_none).unwrap();
     assert_eq!(plan_none.accel.spec.policy, SpecAccelPolicy::None);
     assert!(!plan_none.accel.spec.active);
     assert_eq!(plan_none.accel.spec.policy.method(), None);
@@ -597,7 +596,7 @@ fn rsi_0054_no_drafter_and_disabled_spec_hide_speculative_and_dynamic_flags() {
         ..EngineConfig::default()
     };
     let model_mtp = ModelConfig::from_engine_config(&cfg_off).unwrap();
-    let plan_off = SM70ExecutionPlan::resolve(&cfg_off, &hw4, &model_mtp).unwrap();
+    let plan_off = crate::plan::resolve_on_volta(&cfg_off, &hw4, &model_mtp).unwrap();
     assert_eq!(plan_off.accel.spec.policy, SpecAccelPolicy::None);
     assert!(!plan_off.accel.spec.active);
     assert_eq!(plan_off.mtp_steps, 0);
@@ -613,7 +612,7 @@ fn rsi_0054_no_drafter_and_disabled_spec_hide_speculative_and_dynamic_flags() {
         spec_dynamic: true,
         ..cfg_off
     };
-    let plan_k1 = SM70ExecutionPlan::resolve(&cfg_k1, &hw4, &model_mtp).unwrap();
+    let plan_k1 = crate::plan::resolve_on_volta(&cfg_k1, &hw4, &model_mtp).unwrap();
     assert_eq!(
         plan_k1.accel.spec.policy,
         SpecAccelPolicy::MtpAutoregressive
@@ -649,7 +648,7 @@ fn rsi_0054_no_drafter_and_disabled_spec_hide_speculative_and_dynamic_flags() {
         spec_dynamic: true,
         ..EngineConfig::default()
     };
-    let plan_q35_none = SM70ExecutionPlan::resolve(&cfg_q35, &hw4, &q35_no_mtp).unwrap();
+    let plan_q35_none = crate::plan::resolve_on_volta(&cfg_q35, &hw4, &q35_no_mtp).unwrap();
     assert_eq!(plan_q35_none.accel.spec.policy, SpecAccelPolicy::None);
     assert!(!plan_q35_none.accel.spec.active);
     assert_eq!(plan_q35_none.mtp_steps, 0);
@@ -690,7 +689,7 @@ fn rsi0075_flash_next_nvfp4_moe_discloses_active_path_and_preserves_fallbacks() 
         tp_size: 4,
         ..EngineConfig::default()
     };
-    let plan_tp4 = SM70ExecutionPlan::resolve(&cfg_tp4, &hw4, &flash_next_nvfp4).unwrap();
+    let plan_tp4 = crate::plan::resolve_on_volta(&cfg_tp4, &hw4, &flash_next_nvfp4).unwrap();
     assert_eq!(plan_tp4.kernels.moe, "sm70_moe_fused_nvfp4");
     assert_eq!(
         plan_tp4.accel.moe.policy,

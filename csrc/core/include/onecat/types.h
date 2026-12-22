@@ -110,7 +110,7 @@ typedef struct OnecatDeviceInfo {
   char name[64];
 } OnecatDeviceInfo;
 
-// Opaque C handles owned by lib1cat_sm70.so.
+// Opaque C handles owned by the backend library.
 typedef struct OnecatSessionImpl* OnecatSession;
 typedef struct OnecatStreamImpl* OnecatStream;
 typedef struct OnecatEventImpl* OnecatEvent;
@@ -123,7 +123,7 @@ typedef struct OnecatCommImpl* OnecatComm;
 typedef struct OnecatHcPeerPoolImpl* OnecatHcPeerPool;
 typedef struct OnecatSmPartitionImpl* OnecatSmPartition;
 
-// Returns ABI version compiled into lib1cat_sm70.so.
+// Returns ABI version compiled into the backend library.
 uint32_t onecat_abi_version(void);
 
 // Returns human-readable error message for the last failure on this thread.

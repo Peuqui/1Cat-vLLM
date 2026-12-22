@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use onecat_ops::DeviceInfo;
-use onecat_plan::{EngineConfig, ModelConfig, ModelFamily, PdRole, SM70ExecutionPlan};
+use onecat_plan::{ArchBackend, EngineConfig, ModelConfig, ModelFamily, PdRole, SM70ExecutionPlan};
 use serde_json::json;
 use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
@@ -115,7 +115,13 @@ fn pp_plan(pd_role: PdRole) -> SM70ExecutionPlan {
         tp_size: 1,
         ..EngineConfig::default()
     };
-    let mut plan = SM70ExecutionPlan::resolve(&one_gpu, &[device], &qwen2_dense_cfg()).unwrap();
+    let mut plan = SM70ExecutionPlan::resolve_for_arch(
+        ArchBackend::Sm70,
+        &one_gpu,
+        &[device],
+        &qwen2_dense_cfg(),
+    )
+    .unwrap();
     plan.enable_prefix_cache = true;
     plan.pp_size = 2;
     plan.max_concurrency = ACTIVE_STATE_SLOTS;

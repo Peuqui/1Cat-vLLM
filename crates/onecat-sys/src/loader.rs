@@ -5,7 +5,7 @@
 // Single-source FFI plugin loader confined strictly to `onecat-sys`:
 //   - Auto-detects the host GPU compute capability via `libcuda.so.1`
 //     (respecting `CUDA_VISIBLE_DEVICES`), or honors `ONECAT_BACKEND_LIB` /
-//     `ONECAT_BACKEND_LIB_DIR` / `ONECAT_SM{70,86}_LIB_DIR`.
+//     `ONECAT_BACKEND_LIB_DIR` / `ONECAT_SM{70,75,86}_LIB_DIR`.
 //   - Resolves each C ABI symbol once into a per-symbol `OnceLock`.
 //   - Any optional Tier-2 symbol absent from the loaded backend library
 //     records a clear thread-local error and returns `ONECAT_ERR_UNSUPPORTED`
@@ -32,6 +32,20 @@ unsafe impl Send for BackendHandle {}
 unsafe impl Sync for BackendHandle {}
 
 static BACKEND: OnceLock<std::result::Result<BackendHandle, String>> = OnceLock::new();
+
+/// The backend library that serves a card of compute capability `major.minor`, or `None` when no
+/// library exists for it. The single table of the loader.
+pub fn library_for_capability(major: c_int, minor: c_int) -> Option<&'static str> {
+    match (major, minor) {
+        (7, 0) => Some("lib1cat_sm70.so"),
+        (7, 5) => Some("lib1cat_sm75.so"),
+        (8, 0) => Some("lib1cat_sm80.so"),
+        (8, 6) => Some("lib1cat_sm86.so"),
+        (8, 9) => Some("lib1cat_sm89.so"),
+        (9, 0) => Some("lib1cat_sm90.so"),
+        _ => None,
+    }
+}
 
 fn detect_cuda_sm_lib() -> Option<&'static str> {
     #[cfg(target_os = "linux")]
@@ -80,14 +94,7 @@ fn detect_cuda_sm_lib() -> Option<&'static str> {
                     && get_attr(&mut major, 75, dev) == 0
                     && get_attr(&mut minor, 76, dev) == 0
                 {
-                    match (major, minor) {
-                        (7, 0) => Some("lib1cat_sm70.so"),
-                        (8, 6) => Some("lib1cat_sm86.so"),
-                        (8, 0) => Some("lib1cat_sm80.so"),
-                        (8, 9) => Some("lib1cat_sm89.so"),
-                        (9, 0) => Some("lib1cat_sm90.so"),
-                        _ => None,
-                    }
+                    library_for_capability(major, minor)
                 } else {
                     None
                 }
@@ -109,6 +116,24 @@ fn push_unique(list: &mut Vec<PathBuf>, p: PathBuf) {
     }
 }
 
+/// The library names to try, first one first. A visible card decides alone. Without one, a set
+/// `ONECAT_SM{86,75}_LIB_DIR` puts its library first (sm86 if both are set); the others follow.
+fn library_names(
+    detected: Option<&'static str>,
+    sm75_dir_set: bool,
+    sm86_dir_set: bool,
+) -> Vec<&'static str> {
+    if let Some(lib) = detected {
+        vec![lib]
+    } else if sm86_dir_set {
+        vec!["lib1cat_sm86.so", "lib1cat_sm70.so", "lib1cat_sm75.so"]
+    } else if sm75_dir_set {
+        vec!["lib1cat_sm75.so", "lib1cat_sm70.so", "lib1cat_sm86.so"]
+    } else {
+        vec!["lib1cat_sm70.so", "lib1cat_sm86.so", "lib1cat_sm75.so"]
+    }
+}
+
 fn candidate_library_paths() -> Vec<PathBuf> {
     let mut out = Vec::new();
 
@@ -117,18 +142,11 @@ fn candidate_library_paths() -> Vec<PathBuf> {
     }
 
     let detected = detect_cuda_sm_lib();
-    let mut lib_names: Vec<&'static str> = Vec::new();
-    if let Some(lib) = detected {
-        lib_names.push(lib);
-    } else {
-        if std::env::var_os("ONECAT_SM86_LIB_DIR").is_some() {
-            lib_names.push("lib1cat_sm86.so");
-            lib_names.push("lib1cat_sm70.so");
-        } else {
-            lib_names.push("lib1cat_sm70.so");
-            lib_names.push("lib1cat_sm86.so");
-        }
-    }
+    let lib_names = library_names(
+        detected,
+        std::env::var_os("ONECAT_SM75_LIB_DIR").is_some(),
+        std::env::var_os("ONECAT_SM86_LIB_DIR").is_some(),
+    );
 
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(d) = std::env::var_os("ONECAT_BACKEND_LIB_DIR").filter(|v| !v.is_empty()) {
@@ -141,6 +159,11 @@ fn candidate_library_paths() -> Vec<PathBuf> {
     }
     if (detected == Some("lib1cat_sm70.so") || detected.is_none())
         && let Some(d) = std::env::var_os("ONECAT_SM70_LIB_DIR").filter(|v| !v.is_empty())
+    {
+        push_unique(&mut dirs, PathBuf::from(d));
+    }
+    if (detected == Some("lib1cat_sm75.so") || detected.is_none())
+        && let Some(d) = std::env::var_os("ONECAT_SM75_LIB_DIR").filter(|v| !v.is_empty())
     {
         push_unique(&mut dirs, PathBuf::from(d));
     }
@@ -221,7 +244,7 @@ fn load_backend() -> std::result::Result<BackendHandle, String> {
     }
 
     Err(format!(
-        "failed to load 1CatRT native backend plugin (set ONECAT_BACKEND_LIB_DIR or ONECAT_SM86_LIB_DIR / ONECAT_SM70_LIB_DIR): {}",
+        "failed to load 1CatRT native backend plugin (set ONECAT_BACKEND_LIB_DIR or ONECAT_SM70_LIB_DIR / ONECAT_SM75_LIB_DIR / ONECAT_SM86_LIB_DIR): {}",
         errors.join("; ")
     ))
 }
@@ -385,4 +408,28 @@ macro_rules! onecat_ffi_dispatch_item {
     (pub fn $name:ident ( $( $arg:ident : $ty:ty ),* )) => {
         $crate::onecat_ffi_dispatch_item!(pub fn $name ( $( $arg : $ty ),* ) -> ());
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::library_names;
+
+    #[test]
+    fn without_a_card_the_named_directory_chooses_the_library() {
+        assert_eq!(library_names(None, true, false)[0], "lib1cat_sm75.so");
+        assert_eq!(library_names(None, false, true)[0], "lib1cat_sm86.so");
+        assert_eq!(library_names(None, false, false)[0], "lib1cat_sm70.so");
+        for (sm75, sm86) in [(false, false), (true, false), (false, true)] {
+            let names = library_names(None, sm75, sm86);
+            assert!(names.contains(&"lib1cat_sm75.so"), "{names:?}");
+        }
+    }
+
+    #[test]
+    fn a_visible_card_alone_chooses_the_library() {
+        assert_eq!(
+            library_names(Some("lib1cat_sm70.so"), true, true),
+            ["lib1cat_sm70.so"]
+        );
+    }
 }
