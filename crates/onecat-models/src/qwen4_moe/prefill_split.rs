@@ -14,7 +14,7 @@ use onecat_plan::{ModelConfig, SM70ExecutionPlan};
 use crate::blocks::{LayerCancelPacer, SplitSave};
 use crate::prefill_split::{
     PrefillPartnerLease, SplitPlan, SplitSync, partner_capacity, plan_split,
-    resolve_split_min_tokens, save_rows, with_main_copy_path,
+    resolve_split_min_tokens, save_rows, split_reserve_bytes, with_main_copy_path,
 };
 use crate::{PrefillLaneRunner, StepInput};
 
@@ -134,7 +134,8 @@ pub(super) fn split_min_tokens(
 }
 
 /// VRAM the split takes from the KV pool for chunks of up to `max_step_tokens` rows (`0` with the
-/// switch off): the partner of half B is a layers-only prefill lane runner for half the rows.
+/// switch off): the partner of half B is a layers-only prefill lane runner for half the rows, and
+/// the all-reduces of both halves stage on the copy path.
 pub(super) fn split_reserve(
     min_tokens: usize,
     tp_size: usize,
@@ -144,12 +145,13 @@ pub(super) fn split_reserve(
     if min_tokens == 0 {
         return 0;
     }
-    onecat_plan::lane::estimate_qwen4_lane_reserve_bytes(
+    let lane = onecat_plan::lane::estimate_qwen4_lane_reserve_bytes(
         tp_size,
         model_cfg,
         partner_capacity(max_step_tokens),
         true,
-    )
+    );
+    split_reserve_bytes(lane, tp_size, max_step_tokens, model_cfg.hidden_size)
 }
 
 impl Qwen4MoeRank {
