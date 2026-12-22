@@ -19,6 +19,8 @@ mod glm_bench;
 #[cfg(test)]
 mod glm_compare;
 #[cfg(test)]
+mod glm_memory_tests;
+#[cfg(test)]
 mod glm_reference;
 #[cfg(test)]
 mod glm_tests;

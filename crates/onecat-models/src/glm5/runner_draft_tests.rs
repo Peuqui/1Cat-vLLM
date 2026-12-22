@@ -10,7 +10,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{DevicePtr, stream_sync};
 use onecat_plan::{
     DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DrafterPlan, DrafterRankDims, GLM5_DRAFTER_EMBEDDING,
-    KvCodecKind, test_env,
+    KvCodecKind, blocks_for_context, test_env,
 };
 use onecat_weights::WeightArena;
 
@@ -40,6 +40,8 @@ fn glm_drafter_cut_for(width: usize) -> (DrafterPlan, DFlash2Meta) {
         num_kv_heads: 8,
         head_dim: 128,
         block_size: 8,
+        conv_taps: 2,
+        conv_group_size: 16,
         sliding_window: 2048,
         tap_layers: tap_layers.clone(),
         selector_rank: 256,
@@ -55,8 +57,8 @@ fn glm_drafter_cut_for(width: usize) -> (DrafterPlan, DFlash2Meta) {
         head_dim: 128,
         block_size: 8,
         mask_token_id: 154856,
-        conv_taps: 0,
-        conv_group_size: 0,
+        conv_taps: 2,
+        conv_group_size: 16,
         sliding_window: 2048,
         target_layer_ids: tap_layers,
         is_causal: false,
@@ -65,35 +67,67 @@ fn glm_drafter_cut_for(width: usize) -> (DrafterPlan, DFlash2Meta) {
     (plan, meta)
 }
 
+/// The engine's own estimate (`DFlash2Meta::estimate_scratch_vram_bytes`) counts the taps, the K/V
+/// of a step, the activations and the INT8 codes of the projections, and lets a 64 MiB margin
+/// stand for the rest. The plan counts the same buffers with the same bytes and the rest by name
+/// (`glm_memory_tests.rs` holds every item against a loaded engine). Two differences are the
+/// estimate's: it counts a mask row for the anchor of every sequence, and no codes for the
+/// convolution projections.
 #[test]
-fn the_planned_engine_scratch_is_the_engines_estimate_plus_its_workspace() {
+fn the_planned_engine_bytes_hold_what_the_engines_estimate_counts() {
+    const MAX_CONTEXT: usize = 8192;
+    const ESTIMATE_MARGIN: u64 = 64 << 20;
     // One card, stages of two and four cards, and more cards than the drafter has KV heads.
     for width in [1, 2, 4, 16] {
         let (plan, meta) = glm_drafter_cut_for(width);
+        let hidden = meta.hidden_size as usize;
+        let conv_cols = 2 * 2 * (hidden / 16);
+        let conv_codes = (meta.num_layers * 2 * conv_cols * hidden) as u64;
         for (max_batch, max_step_tokens) in [(1, 64), (1, 1024), (2, 1024), (4, 2048)] {
+            let bytes = plan.engine_bytes(max_batch, max_step_tokens, MAX_CONTEXT);
+            let anchor_mask_rows = (max_batch * hidden * 2) as u64;
             assert_eq!(
-                plan.engine_scratch_bytes(max_batch, max_step_tokens),
-                (meta.estimate_scratch_vram_bytes(width, max_batch, max_step_tokens, true)
-                    + DRAFT_WORKSPACE_BYTES
-                    + SelectorBufferBytes::new(
-                        max_batch,
-                        meta.max_steps(),
-                        DEFAULT_SELECTOR_TOP_K,
-                        plan.selector_rank,
-                        width,
-                        false
-                    )
-                    .total()) as u64,
+                bytes.taps
+                    + bytes.step_kv
+                    + bytes.activations
+                    + anchor_mask_rows
+                    + bytes.int8_codes
+                    - conv_codes
+                    + ESTIMATE_MARGIN,
+                meta.estimate_scratch_vram_bytes(width, max_batch, max_step_tokens, true) as u64,
                 "width {width}, batch {max_batch}, step tokens {max_step_tokens}"
+            );
+            assert_eq!(
+                bytes.selector,
+                SelectorBufferBytes::new(
+                    max_batch,
+                    meta.max_steps(),
+                    DEFAULT_SELECTOR_TOP_K,
+                    plan.selector_rank,
+                    width,
+                    false
+                )
+                .total() as u64
+            );
+            // `Glm5Draft::load`: the workspace, the page table of the context and the positions
+            // and ring rows of a commit.
+            assert_eq!(
+                bytes.runner,
+                (DRAFT_WORKSPACE_BYTES
+                    + blocks_for_context(MAX_CONTEXT, DRAFT_RING_PAGE) * 4
+                    + 2 * max_step_tokens * 4) as u64
             );
         }
     }
     // A card of a stage of two holds less than one card alone, and more than half of it: the
-    // taps, the workspace and the margin do not divide.
-    let (whole, half) = (
-        glm_drafter().0.engine_scratch_bytes(1, 1024),
-        glm_drafter_cut_for(2).0.engine_scratch_bytes(1, 1024),
-    );
+    // taps, the tap projection's copy, the position table and the workspace do not divide.
+    let total = |width| {
+        glm_drafter_cut_for(width)
+            .0
+            .engine_bytes(1, 1024, MAX_CONTEXT)
+            .total()
+    };
+    let (whole, half) = (total(1), total(2));
     assert!(half < whole && 2 * half > whole, "{half} of {whole}");
 }
 

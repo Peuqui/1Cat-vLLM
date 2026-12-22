@@ -135,7 +135,8 @@ pub use scratch_layout::{
     ScratchPlacement, ScratchSlot, ScratchSteps, scratch_aligned,
 };
 pub use spec_drafter::{
-    DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DrafterPlan, DrafterRankDims, SELECTOR_TOP_K,
+    DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DrafterEngineBytes, DrafterPlan, DrafterRankDims,
+    SELECTOR_TOP_K,
 };
 pub use spec_policy::{ThroughputRule, VerifyLengthConfig, VerifyLengthParams};
 pub use stage_layout::{DEFAULT_TP_WIDTH, StageLayout, VALID_TP_WIDTHS};

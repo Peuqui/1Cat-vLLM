@@ -189,7 +189,9 @@ pub fn kda_replay_slot_bytes(model_cfg: &ModelConfig, heads: usize, mtp_steps: u
 /// its pack, the KV ring of every state slot and the engine's scratch, each as one card of that
 /// stage holds it (`DrafterPlan::rank`; `resolve_glm_drafter` admits only a pack cut for the
 /// stage's cards). With `embed_on_host` the pack's embedding table stays in host RAM
-/// (`Glm5Draft::load`) and is not counted on the card.
+/// (`Glm5Draft::load`) and is not counted on the card. `max_context` bounds the positions the
+/// drafter's buffers are sized for.
+#[allow(clippy::too_many_arguments)]
 fn glm_drafter_bytes(
     drafter: &DrafterPlan,
     embed_on_host: bool,
@@ -197,6 +199,7 @@ fn glm_drafter_bytes(
     max_batch: usize,
     mtp_steps: usize,
     step_tokens: usize,
+    max_context: usize,
     hidden: usize,
 ) -> (u64, u64) {
     let end = share.first_layer + share.num_layers;
@@ -216,7 +219,10 @@ fn glm_drafter_bytes(
         .unwrap_or(u64::MAX);
     (
         drafter.vram_arena_bytes(embed_on_host),
-        taps + ring + drafter.engine_scratch_bytes(max_batch, step_tokens),
+        taps + ring
+            + drafter
+                .engine_bytes(max_batch, step_tokens, max_context)
+                .total(),
     )
 }
 
@@ -285,18 +291,15 @@ pub(crate) fn glm_stage_budget(
     // score buffer is capped by its budget (its real size is smaller only for short contexts, which
     // are unknown here). It sits in `activation_workspace_bytes`, where every post-load recount
     // finds it.
+    // An auto context (`max_context == 0`) resolves to at most the model's own, which bounds what
+    // the runner sizes for the resolved one: the indexer's block lists and the drafter's tables.
+    let context_bound = requested_or_native_context(config.max_context, model_cfg);
     let scratch = glm_stage_scratch_bytes(
         &GlmScratchDims::from_model_config(model_cfg, &tp),
         &layers,
         glm_step_tokens(prefill_chunk, max_batch, mtp_steps),
         INDEXER_SCORES_BUDGET_BYTES as usize,
-        // An auto context (`max_context == 0`) resolves to at most the model's own, which bounds the
-        // block lists the runner sizes for the resolved one.
-        glm_indexer_owned(
-            max_batch,
-            requested_or_native_context(config.max_context, model_cfg),
-            config.block_size,
-        ),
+        glm_indexer_owned(max_batch, context_bound, config.block_size),
     );
     // A verify step keeps a logit row for every token of every sequence.
     let head_rows = verify_step_tokens(max_batch, mtp_steps);
@@ -320,6 +323,7 @@ pub(crate) fn glm_stage_budget(
             max_batch,
             mtp_steps,
             step_tokens,
+            context_bound,
             model_cfg.hidden_size,
         );
         weights += weight_bytes;
