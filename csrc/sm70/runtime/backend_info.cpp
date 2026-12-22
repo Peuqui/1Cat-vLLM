@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1CatRT V2 — Volta SM70 Backend Identity & Capabilities.
+// 1CatRT V2 — Volta SM70 / Turing SM75 Backend Identity & Capabilities.
 #include "runtime/internal.hpp"
 
 #include <cstdio>
@@ -15,8 +15,13 @@ OnecatStatus onecat_query_backend_info(OnecatBackendInfo* out) {
   }
   std::memset(out, 0, sizeof(OnecatBackendInfo));
   out->abi_version = ONECAT_ABI_VERSION;
+#if defined(ONECAT_TARGET_SM75)
+  out->min_sm = 75u;
+  out->max_sm = 75u;
+#else
   out->min_sm = 70u;
   out->max_sm = 70u;
+#endif
   out->caps_mask = static_cast<uint32_t>(ONECAT_CAP_WMMA_FP16) |
                    static_cast<uint32_t>(ONECAT_CAP_NVLINK_P2P_LL) |
                    static_cast<uint32_t>(ONECAT_CAP_FP8_EMULATED) |
@@ -24,9 +29,17 @@ OnecatStatus onecat_query_backend_info(OnecatBackendInfo* out) {
                    static_cast<uint32_t>(ONECAT_CAP_MOE_GEGLU) |
                    static_cast<uint32_t>(ONECAT_CAP_GREEN_CTX_LANE) |
                    static_cast<uint32_t>(ONECAT_CAP_KV_TQ4_QSA_D256);
+#if defined(ONECAT_TARGET_SM75)
+  // The NVLink LL collectives have no Turing CTest: the Turing library does not claim them.
+  out->caps_mask &= ~static_cast<uint32_t>(ONECAT_CAP_NVLINK_P2P_LL);
+  std::snprintf(out->arch_name, sizeof(out->arch_name), "%s", "sm75");
+  std::snprintf(out->backend_lib, sizeof(out->backend_lib), "%s",
+                "lib1cat_sm75.so");
+#else
   std::snprintf(out->arch_name, sizeof(out->arch_name), "%s", "sm70");
   std::snprintf(out->backend_lib, sizeof(out->backend_lib), "%s",
                 "lib1cat_sm70.so");
+#endif
   return ONECAT_OK;
 }
 
