@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // L2 exact full-vocabulary Top-K over an MXFP8 LM head
-// (onecat_lm_head_fp8_topk): the stage kernel (mma.m8n8k4: input rows as A,
-// code rows as B), the list merge and the C ABI entry. The work split is
+// (onecat_lm_head_fp8_topk): the Volta stage kernel (mma.m8n8k4: input rows as
+// A, code rows as B), the list merge and the C ABI entry. The Turing library
+// runs its own stage (fp8_lm_head_topk_sm75.cu) instead. The work split is
 // described in fp8_lm_head_topk_common.cuh.
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups.
 // lmem == 0.
 
 #include "kernels/gemm/fp8_lm_head_topk_common.cuh"
+
+#if defined(ONECAT_TARGET_SM75)
+  #include "kernels/gemm/fp8_lm_head_topk_sm75.h"
+#endif
 
 #include "runtime/internal.hpp"
 
@@ -28,6 +33,8 @@ using onecat::lm_topk::PartialTile;
 using onecat::lm_topk::Stage1Args;
 using onecat::lm_topk::WarpTopk;
 using onecat::sm70::check_kernel_launch;
+
+#if !defined(ONECAT_TARGET_SM75)
 using onecat::sm70::fp8x4_linear_to_half2x2_unscaled;
 using onecat::sm70::MmaAcc8;
 
@@ -61,7 +68,7 @@ __global__ __launch_bounds__(
     total[1].zero();
     const uint8_t* w_row[2];
     const uint8_t* s_row[2];
-#pragma unroll
+  #pragma unroll
     for (int h = 0; h < 2; ++h) {
       const int vocab_row = tile_base + h * 32 + quad_pair * 8 + j;
       const bool valid = vocab_row < a.n;
@@ -71,17 +78,17 @@ __global__ __launch_bounds__(
                        : nullptr;
     }
     // Two slices per pass keep twice the code bytes in flight (kCtasPerSm).
-#pragma unroll 2
+  #pragma unroll 2
     for (int slice = warp; slice < num_slices; slice += kWarps) {
       const int k0 = slice * kKSlice;
       uint4 xa[4] = {};
       if (x_row != nullptr) {
-#pragma unroll
+  #pragma unroll
         for (int q = 0; q < 4; ++q) {
           xa[q] = __ldg(reinterpret_cast<const uint4*>(x_row + k0) + q);
         }
       }
-#pragma unroll
+  #pragma unroll
       for (int h = 0; h < 2; ++h) {
         uint4 wc[2] = {};
         float sc = 0.0f;
@@ -94,7 +101,7 @@ __global__ __launch_bounds__(
         }
         MmaAcc8 blk;
         blk.zero();
-#pragma unroll
+  #pragma unroll
         for (int step = 0; step < 8; ++step) {
           half2 b01, b23;
           fp8x4_linear_to_half2x2_unscaled(
@@ -119,7 +126,7 @@ __global__ __launch_bounds__(
         total[h].v7 = add_slice(total[h].v7, blk.v7, s5);
       }
     }
-#pragma unroll
+  #pragma unroll
     for (int h = 0; h < 2; ++h) {
       total[h].store_smem(&p[warp][0][h * 32], 0,
                           kTileN + onecat::lm_topk::kTilePad, lane);
@@ -127,6 +134,7 @@ __global__ __launch_bounds__(
   };
   onecat::lm_topk::run_stage1(a, part, fill);
 }
+#endif  // !ONECAT_TARGET_SM75
 
 // One CTA per input row: each warp folds a strided share of the CTA lists into
 // its own list, warp 0 folds the eight warp lists and writes the result, best
@@ -221,8 +229,13 @@ extern "C" OnecatStatus onecat_lm_head_fp8_topk(
   const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const dim3 grid(static_cast<unsigned int>(num_ctas),
                   static_cast<unsigned int>((d.m + kRows - 1) / kRows));
+#if defined(ONECAT_TARGET_SM75)
+  const OnecatStatus st =
+      onecat::sm75::lm_head_fp8_topk_stage1(args, grid, cu_stream);
+#else
   lm_head_fp8_topk_stage1_kernel<<<grid, kThreads, 0, cu_stream>>>(args);
   const OnecatStatus st = check_kernel_launch("lm_head_fp8_topk_stage1");
+#endif
   if (st != ONECAT_OK) return st;
   lm_head_fp8_topk_merge_kernel<<<static_cast<unsigned int>(d.m), kThreads, 0,
                                   cu_stream>>>(part_vals, part_ids, num_ctas,
