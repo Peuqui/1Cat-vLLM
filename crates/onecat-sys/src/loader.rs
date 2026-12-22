@@ -116,6 +116,24 @@ fn push_unique(list: &mut Vec<PathBuf>, p: PathBuf) {
     }
 }
 
+/// The library names to try, first one first. A visible card decides alone. Without one, a set
+/// `ONECAT_SM{86,75}_LIB_DIR` puts its library first (sm86 if both are set); the others follow.
+fn library_names(
+    detected: Option<&'static str>,
+    sm75_dir_set: bool,
+    sm86_dir_set: bool,
+) -> Vec<&'static str> {
+    if let Some(lib) = detected {
+        vec![lib]
+    } else if sm86_dir_set {
+        vec!["lib1cat_sm86.so", "lib1cat_sm70.so", "lib1cat_sm75.so"]
+    } else if sm75_dir_set {
+        vec!["lib1cat_sm75.so", "lib1cat_sm70.so", "lib1cat_sm86.so"]
+    } else {
+        vec!["lib1cat_sm70.so", "lib1cat_sm86.so", "lib1cat_sm75.so"]
+    }
+}
+
 fn candidate_library_paths() -> Vec<PathBuf> {
     let mut out = Vec::new();
 
@@ -124,18 +142,11 @@ fn candidate_library_paths() -> Vec<PathBuf> {
     }
 
     let detected = detect_cuda_sm_lib();
-    let mut lib_names: Vec<&'static str> = Vec::new();
-    if let Some(lib) = detected {
-        lib_names.push(lib);
-    } else {
-        if std::env::var_os("ONECAT_SM86_LIB_DIR").is_some() {
-            lib_names.push("lib1cat_sm86.so");
-            lib_names.push("lib1cat_sm70.so");
-        } else {
-            lib_names.push("lib1cat_sm70.so");
-            lib_names.push("lib1cat_sm86.so");
-        }
-    }
+    let lib_names = library_names(
+        detected,
+        std::env::var_os("ONECAT_SM75_LIB_DIR").is_some(),
+        std::env::var_os("ONECAT_SM86_LIB_DIR").is_some(),
+    );
 
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(d) = std::env::var_os("ONECAT_BACKEND_LIB_DIR").filter(|v| !v.is_empty()) {
@@ -233,7 +244,7 @@ fn load_backend() -> std::result::Result<BackendHandle, String> {
     }
 
     Err(format!(
-        "failed to load 1CatRT native backend plugin (set ONECAT_BACKEND_LIB_DIR or ONECAT_SM86_LIB_DIR / ONECAT_SM70_LIB_DIR): {}",
+        "failed to load 1CatRT native backend plugin (set ONECAT_BACKEND_LIB_DIR or ONECAT_SM70_LIB_DIR / ONECAT_SM75_LIB_DIR / ONECAT_SM86_LIB_DIR): {}",
         errors.join("; ")
     ))
 }
@@ -397,4 +408,28 @@ macro_rules! onecat_ffi_dispatch_item {
     (pub fn $name:ident ( $( $arg:ident : $ty:ty ),* )) => {
         $crate::onecat_ffi_dispatch_item!(pub fn $name ( $( $arg : $ty ),* ) -> ());
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::library_names;
+
+    #[test]
+    fn without_a_card_the_named_directory_chooses_the_library() {
+        assert_eq!(library_names(None, true, false)[0], "lib1cat_sm75.so");
+        assert_eq!(library_names(None, false, true)[0], "lib1cat_sm86.so");
+        assert_eq!(library_names(None, false, false)[0], "lib1cat_sm70.so");
+        for (sm75, sm86) in [(false, false), (true, false), (false, true)] {
+            let names = library_names(None, sm75, sm86);
+            assert!(names.contains(&"lib1cat_sm75.so"), "{names:?}");
+        }
+    }
+
+    #[test]
+    fn a_visible_card_alone_chooses_the_library() {
+        assert_eq!(
+            library_names(Some("lib1cat_sm70.so"), true, true),
+            ["lib1cat_sm70.so"]
+        );
+    }
 }

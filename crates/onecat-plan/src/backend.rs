@@ -51,12 +51,6 @@ impl ArchBackend {
         matches!(self, Self::Sm70 | Self::Sm75)
     }
 
-    /// Backend for `(major, minor)` if it belongs to the SM70 family (Volta and Turing).
-    #[inline]
-    pub fn sm70_family_from_compute_capability(major: i32, minor: i32) -> Option<Self> {
-        Self::from_compute_capability(major, minor).filter(|backend| backend.is_sm70_family())
-    }
-
     /// The `onecat_query_backend_info` a library built for this architecture reports. Lets
     /// callers (tests, offline planning) name the backend instead of reading the loaded library.
     pub fn backend_info(self) -> BackendInfo {
@@ -181,8 +175,8 @@ impl BackendCapabilities {
         }
     }
 
-    /// Static baseline of the capabilities a given GPU architecture plugin reports. For the two
-    /// architectures that have a library (`Sm70`, `Sm75`) the test
+    /// Static baseline of the capabilities a given GPU architecture plugin reports. For the
+    /// architectures that have a library (`Sm70`, `Sm75`, `Sm86`) the test
     /// `baseline_matches_the_linked_library` checks it against `onecat_query_backend_info`.
     #[inline]
     pub const fn baseline_for_arch(arch: ArchBackend) -> Self {
@@ -205,13 +199,23 @@ impl BackendCapabilities {
                     | Self::GREEN_CTX_LANE
                     | Self::KV_TQ4_QSA_D256
             }
-            ArchBackend::Sm80 | ArchBackend::Sm86 => {
+            ArchBackend::Sm80 => {
                 Self::WMMA_FP16
                     | Self::NVLINK_P2P_LL
                     | Self::FP8_EMULATED
                     | Self::BF16_NATIVE
                     | Self::LORA_BGMV
                     | Self::MOE_GEGLU
+            }
+            ArchBackend::Sm86 => {
+                Self::WMMA_FP16
+                    | Self::NVLINK_P2P_LL
+                    | Self::FP8_EMULATED
+                    | Self::BF16_NATIVE
+                    | Self::LORA_BGMV
+                    | Self::MOE_GEGLU
+                    | Self::GREEN_CTX_LANE
+                    | Self::KV_TQ4_QSA_D256
             }
             ArchBackend::Sm89 => {
                 Self::WMMA_FP16
@@ -308,7 +312,8 @@ pub fn backend_mismatch(backend: &BackendInfo, card: &DeviceInfo) -> Option<Stri
 /// 1. Caller-provided `search_dirs` (in order)
 /// 2. `ONECAT_BACKEND_LIB_DIR` environment variable
 /// 3. The architecture's own directory variable, `ArchBackend::lib_dir_env` (`ONECAT_SM70_LIB_DIR`
-///    for `Sm70`, `ONECAT_SM75_LIB_DIR` for `Sm75`; the other architectures have none)
+///    for `Sm70`, `ONECAT_SM75_LIB_DIR` for `Sm75`, `ONECAT_SM86_LIB_DIR` for `Sm86`; the others
+///    have none)
 /// 4. Directory containing the running executable
 pub fn resolve_backend_library(arch: ArchBackend, search_dirs: &[PathBuf]) -> Option<PathBuf> {
     let backend_dir = std::env::var_os("ONECAT_BACKEND_LIB_DIR")
@@ -386,7 +391,8 @@ mod tests {
             (7, 2, None),
         ] {
             assert_eq!(
-                ArchBackend::sm70_family_from_compute_capability(major, minor),
+                ArchBackend::from_compute_capability(major, minor)
+                    .filter(|backend| backend.is_sm70_family()),
                 family,
                 "({major}, {minor})"
             );
@@ -464,7 +470,7 @@ mod tests {
     #[test]
     fn baseline_matches_the_linked_library() {
         let linked = onecat_ops::query_backend_info().expect("query_backend_info");
-        let arch = [ArchBackend::Sm70, ArchBackend::Sm75]
+        let arch = [ArchBackend::Sm70, ArchBackend::Sm75, ArchBackend::Sm86]
             .into_iter()
             .find(|arch| arch.arch_name() == linked.arch_name)
             .unwrap_or_else(|| panic!("unknown linked architecture {}", linked.arch_name));
