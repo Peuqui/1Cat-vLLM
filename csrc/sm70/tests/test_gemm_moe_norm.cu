@@ -15,6 +15,7 @@
 #include "kernels/common/sm70_common.cuh"
 #include "kernels/norm_quant/hc_common.cuh"
 #if defined(ONECAT_TARGET_SM75)
+#include "kernels/gemm/dense_int8_qpn8_tiled_sm75.h"
 #include "kernels/gemm/fp8_qpn8_gen_k_sm75.h"
 #endif
 
@@ -2513,6 +2514,10 @@ bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
     // column of a block has its own scale (uniform weights give all
     // columns nearly the same one).
     bool vary_amplitude = false;
+    // Weights j * 2^-10 with |j| <= 127 and 127 in every 128-K block of a column: the INT8
+    // quantisation is lossless, so the FP64 reference is exact for the packed weights and the
+    // output may differ from it by the FP16 rounding only (half an ulp, check_exact_rounding).
+    bool exact_weights = false;
   };
   const WmmaCase cases[] = {
       {16, 1024, 2560, 0, 0, 1.0f, "int8_qpn8_wmma M=16 Tile32 2560x1024"},
@@ -2527,6 +2532,20 @@ bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
       {8, 1920, 2560, 0, 0, 1.0f, "int8_qpn8_gen_k M=8 odd_kb15 2560x1920"},
       {8, 2176, 1024, 0, 0, 1.0f, "int8_qpn8_gen_k M=8 odd_kb17 1024x2176"},
       {16, 1920, 2560, 0, 0, 1.0f, "int8_qpn8_wmma M=16 odd_kb15 2560x1920"},
+      // Tiled kernel (M 17..512 with enough column CTAs): M not a multiple of 16, split outputs,
+      // alpha and the largest M; on Turing with 72 SMs 32-token CTAs (M=17, 40, 512), 64-token
+      // CTAs (M=80, 96, 200) and the Volta kernel (M=72 on 96 column CTAs).
+      {17, 1024, 4096, 0, 0, 1.0f, "int8_qpn8_tiled M=17 4096x1024"},
+      {40, 3072, 4096, 1024, 0, 0.5f, "int8_qpn8_tiled M=40 split2 4096+1024x3072"},
+      {80, 1024, 6144, 1024, 0, 1.0f, "int8_qpn8_tiled M=80 split2 6144+1024x1024"},
+      {72, 2048, 12288, 0, 0, 1.0f, "int8_qpn8_tiled M=72 12288x2048"},
+      {96, 512, 6144, 0, 0, 1.0f, "int8_qpn8_tiled M=96 6144x512"},
+      {200, 640, 2048, 512, 0, 1.0f, "int8_qpn8_tiled M=200 split2 2048+512x640"},
+      {512, 256, 1024, 0, 0, 1.0f, "int8_qpn8_tiled M=512 1024x256"},
+      // Long K with exact weights: the accumulation must stay within FP16 rounding (32-token CTAs
+      // at M=96, 64-token CTAs at M=160 on 72 SMs).
+      {96, 12288, 2304, 0, 0, 1.0f, "int8_qpn8_tiled M=96 K=12288 exact", false, true},
+      {160, 12288, 3328, 0, 0, 1.0f, "int8_qpn8_tiled M=160 K=12288 exact", false, true},
       // K=1024 with M<=8 is the only shape of int8_qpn8_tile16_k1024_kernel (M>=9 goes to WMMA).
       {1, 1024, 2560, 0, 0, 1.0f, "int8_qpn8_k1024 M=1 2560x1024"},
       {3, 1024, 1280, 0, 0, 0.5f, "int8_qpn8_k1024 M=3 1280x1024"},
@@ -2556,6 +2575,11 @@ bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
       for (size_t i = 0; i < w.size(); ++i) {
         const int col = static_cast<int>(i / tc.k);
         const int kb = static_cast<int>(i % tc.k) / 128;
+        if (tc.exact_weights) {
+          const int j = (i % 128 == 0) ? 127 : static_cast<int>(std::lround(dist(rng) * 254.0f));
+          w[i] = f32_to_h(std::ldexp(static_cast<float>(j), -10));
+          continue;
+        }
         const int e = tc.vary_amplitude ? (col * 5 + kb * 3) % 7 - 3 : 0;
         w[i] = f32_to_h(std::ldexp(dist(rng), e));
       }
@@ -2657,6 +2681,23 @@ bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
       double rmax = 1.0;
       for (double v : ref) rmax = std::max(rmax, std::abs(v));
       check_metrics(lbl, compare_f64(ref, got), tol * rmax + 5e-2, min_cos);
+      if (tc.exact_weights) {
+        // Half an FP16 ulp of the result (4.9e-4 |ref|) plus 1e-5 of the RMS for results near 0.
+        double sq = 0.0;
+        for (double v : ref) sq += v * v;
+        const double floor_abs = 1e-5 * std::sqrt(sq / static_cast<double>(ref.size()));
+        double worst = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+          const double bound = 4.9e-4 * std::abs(ref[i]) + floor_abs;
+          worst = std::max(worst, std::abs(got[i] - ref[i]) / bound);
+        }
+        if (worst > 1.0) {
+          std::fprintf(stderr, "[FAIL] %s: error %.3f of the FP16 rounding bound\n", lbl, worst);
+          ++g_failures;
+          return false;
+        }
+        std::printf("[PASS] %s within FP16 rounding (%.3f of the bound)\n", lbl, worst);
+      }
       return true;
     };
 
