@@ -128,7 +128,7 @@ fn sequences_step(lengths: &[usize], starts: &[usize], prefill: bool) -> StepInp
 /// Prefills the three prompts, then decodes `DECODE_STEPS` steps in `mode`.
 fn run(stage_kind: Stage, mode: Mode, checkpoint: &std::path::Path) -> Result<Vec<Decoded>> {
     let cfg = ModelConfig::from_model_dir(checkpoint)?;
-    let spec = Glm5LayerSpec::from_model_config(&cfg);
+    let spec = Glm5LayerSpec::from_model_config(&cfg, &super::stage_tests::whole_stage(&cfg));
     let hidden = spec.hc.hidden_size as usize;
     let vocab = cfg.vocab_size;
     let sess: Session = session()?;
@@ -140,8 +140,9 @@ fn run(stage_kind: Stage, mode: Mode, checkpoint: &std::path::Path) -> Result<Ve
         &cfg,
         &super::Glm5RunnerConfig {
             kv_blocks: blocks + 1,
-            ..config()
+            ..config(&cfg)
         },
+        0,
     )?;
     let (ingress, ingress_bytes) = runner.handover_ingress();
     let (egress, _) = runner.handover_egress();

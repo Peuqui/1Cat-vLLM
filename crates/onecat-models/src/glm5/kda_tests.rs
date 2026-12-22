@@ -201,7 +201,7 @@ fn check_against_reference(steps: &[Step]) -> Result<()> {
     let pack_dir = test_env::require_path("GLM5_TEST_KDA_PACK_DIR")?;
     ensure_pack(&checkpoint, &pack_dir, SPLIT, 0)?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
-    let spec = Glm5KdaSpec::from_model_config(&cfg);
+    let spec = Glm5KdaSpec::from_model_config(&cfg, &super::stage_tests::whole_stage(&cfg));
     assert_eq!(
         (
             spec.hidden_size,

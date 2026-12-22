@@ -46,7 +46,7 @@ fn mla_layer_with_mhc_and_moe_matches_the_cpu_reference() -> Result<()> {
     let pack_dir = test_env::require_path("GLM5_TEST_PACK_DIR")?;
     ensure_pack(&checkpoint, &pack_dir, SPLIT, 1)?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
-    let spec = Glm5LayerSpec::from_model_config(&cfg);
+    let spec = Glm5LayerSpec::from_model_config(&cfg, &super::stage_tests::whole_stage(&cfg));
     let hidden = spec.hc.hidden_size as usize;
 
     let sess = session()?;
@@ -141,6 +141,7 @@ fn mla_layer_with_mhc_and_moe_matches_the_cpu_reference() -> Result<()> {
             &state,
             &batch,
             DeviceMutPtr::from_buf(&streams_buf),
+            None,
             stream,
         )?;
         ops_mem::stream_sync(stream)?;

@@ -170,15 +170,6 @@ pub(crate) fn preflight_model_and_overlays(input: &PreflightInput<'_>) -> Result
     }
 }
 
-/// The preflight of a process that runs the model (`serve`, `bench`): the shared checks, then the
-/// layout against what the family's runner serves, so a layout that cannot start is refused before
-/// a pack is made for it.
-pub(crate) fn preflight_for_run(input: &PreflightInput<'_>) -> Result<PreflightModel> {
-    let pre = preflight_model_and_overlays(input)?;
-    pre.model_cfg.family.check_runner_serves(input.layout)?;
-    Ok(pre)
-}
-
 /// Resolves an `SM70ExecutionPlan` against preflighted model metadata without packing or loading GPU weights.
 #[cfg(test)]
 pub(crate) fn resolve_preflight_plan(
@@ -656,11 +647,10 @@ mod tests {
         );
     }
 
-    /// `serve` and `bench` refuse a GLM layout with a stage of two cards from every stage of it,
-    /// before a pack exists and without making one; the shared preflight, all `plan` runs, still
-    /// takes the layout.
+    /// The preflight takes a GLM layout with stages of two cards from every stage of it and makes
+    /// no pack: a GLM stage runner serves any width its model dimensions divide.
     #[test]
-    fn a_run_refuses_a_glm_layout_its_runner_does_not_serve_before_any_pack() {
+    fn the_preflight_takes_a_wide_glm_layout_from_every_stage_and_makes_no_pack() {
         let tmp = TmpGuard::new("glm_wide");
         let raw = tmp.0.join("GLM-5.3-Flash");
         write_glm_raw(&raw);
@@ -686,25 +676,11 @@ mod tests {
             };
             let planned = preflight_model_and_overlays(&input).unwrap();
             assert_eq!(planned.model_cfg.family, onecat_plan::ModelFamily::Glm5Next);
-            assert!(planned.existing_pack_dir.as_os_str().is_empty());
-            let error = preflight_for_run(&input).err().unwrap().to_string();
-            assert_eq!(
-                error,
-                "the GLM runner serves one device per pipeline stage, pipeline stage 1 of the \
-                 plan has 2 cards",
+            assert!(
+                planned.existing_pack_dir.as_os_str().is_empty(),
                 "seen from stage {stage}"
             );
         }
-        let narrow = StageLayout::uniform(1, 3).unwrap();
-        let run = preflight_for_run(&PreflightInput {
-            model: &raw,
-            pack_dir: None,
-            layout: &narrow,
-            strict_stage: true,
-            overlays: &overlays,
-        })
-        .unwrap();
-        assert!(run.existing_pack_dir.as_os_str().is_empty());
         assert_eq!(entries(), before);
     }
 

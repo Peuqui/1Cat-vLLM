@@ -19,8 +19,8 @@ use onecat_ops::{
     OnecatMlaLatentInt8Desc, OnecatRmsNormDesc, OnecatStream, Session,
 };
 use onecat_plan::{
-    IndexerOwned, MlaDims, MlaScratchSlots, ModelConfig, check_kv_scale_width, glm_kv_scale_bytes,
-    glm_kv_value_bytes,
+    GlmTpDims, IndexerOwned, MlaScratchSlots, ModelConfig, check_kv_scale_width,
+    glm_kv_scale_bytes, glm_kv_value_bytes,
 };
 use onecat_weights::WeightArena;
 
@@ -47,10 +47,12 @@ pub struct Glm5MlaSpec {
 }
 
 impl Glm5MlaSpec {
-    pub fn from_model_config(cfg: &ModelConfig) -> Self {
+    /// The numbers of one rank of a stage of `tp.width` cards: `num_heads` is the rank's share of
+    /// the attention heads; the latent KV heads and the indexer stay whole.
+    pub fn from_model_config(cfg: &ModelConfig, tp: &GlmTpDims) -> Self {
         Self {
             hidden_size: cfg.hidden_size as i32,
-            num_heads: cfg.num_attention_heads as i32,
+            num_heads: tp.mla_heads as i32,
             q_lora_rank: cfg.mla_q_lora_rank as i32,
             latent: cfg.mla_kv_lora_rank as i32,
             nope: cfg.mla_qk_nope_head_dim as i32,
@@ -60,9 +62,11 @@ impl Glm5MlaSpec {
         }
     }
 
-    /// The MLA geometry the planner sizes the scratch with.
-    pub fn dims(&self) -> MlaDims {
-        MlaDims {
+    /// The MLA geometry the planner sizes the scratch with; the stage's scratch takes it from
+    /// `Glm5LayerSpec::scratch_dims`, this is the tests' view of one MLA layer.
+    #[cfg(test)]
+    pub fn dims(&self) -> onecat_plan::MlaDims {
+        onecat_plan::MlaDims {
             heads: self.num_heads as usize,
             q_lora_rank: self.q_lora_rank as usize,
             latent: self.latent as usize,

@@ -77,7 +77,7 @@ pub(super) enum StepKind {
 }
 
 pub(super) fn prompt_of(runner: &Glm5Runner, cfg: &ModelConfig, rows: usize) -> Prompt {
-    let spec = Glm5LayerSpec::from_model_config(cfg);
+    let spec = Glm5LayerSpec::from_model_config(cfg, &super::stage_tests::whole_stage(cfg));
     let hidden = spec.hc.hidden_size as usize;
     let row_floats = STREAMS * hidden;
     let streams = if runner.handover_recv_bytes_per_token() > 0 {
@@ -192,14 +192,14 @@ pub(super) fn assert_same(what: &str, got: &[u8], want: &[u8]) {
     );
 }
 
-fn runner_config() -> Glm5RunnerConfig {
+fn runner_config(cfg: &ModelConfig) -> Glm5RunnerConfig {
     Glm5RunnerConfig {
         max_step_tokens: PROMPT_ROWS,
         max_batch: MAX_BATCH,
         max_context: TABLE_BLOCKS * BLOCK_SIZE,
         kv_blocks: MAX_BATCH * TABLE_BLOCKS + 1,
         spec_tokens: VERIFY_TOKENS - 1,
-        ..config()
+        ..config(cfg)
     }
 }
 
@@ -265,7 +265,8 @@ fn run_stage(split: &str, stage: usize) -> Result<()> {
         &sess,
         load_arena(&sess, &checkpoint, split, stage)?,
         &cfg,
-        &runner_config(),
+        &runner_config(&cfg),
+        0,
     )?;
     let prompt = prompt_of(&runner, &cfg, PROMPT_ROWS);
     let rejected = PREFIX_TOKENS + VERIFY_TOKENS - 1;

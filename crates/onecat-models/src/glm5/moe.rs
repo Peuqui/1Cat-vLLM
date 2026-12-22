@@ -10,7 +10,7 @@ use onecat_ops::{
     DeviceMutPtr, DevicePtr, DeviceView, OnecatGemmFp16Desc, OnecatMoeRouterDesc,
     OnecatQuantLayout, OnecatStream, Session,
 };
-use onecat_plan::{ModelConfig, MoeScratchSlots};
+use onecat_plan::{GlmTpDims, ModelConfig, MoeScratchSlots};
 use onecat_weights::WeightArena;
 
 use super::hc::{FP16, FP32, bind_tensor};
@@ -35,12 +35,14 @@ pub struct Glm5MoeSpec {
 }
 
 impl Glm5MoeSpec {
-    pub fn from_model_config(cfg: &ModelConfig) -> Self {
+    /// The numbers of one rank of a stage of `tp.width` cards: `shared_inter` is the rank's share
+    /// of the shared expert; the router and the expert count are whole.
+    pub fn from_model_config(cfg: &ModelConfig, tp: &GlmTpDims) -> Self {
         Self {
             hidden_size: cfg.hidden_size as i32,
             num_experts: cfg.num_experts as i32,
             top_k: cfg.num_experts_per_tok as i32,
-            shared_inter: cfg.shared_expert_intermediate_size as i32,
+            shared_inter: tp.shared_inter as i32,
             routed_scaling_factor: cfg.routed_scaling_factor,
             swiglu_limit: cfg.swiglu_limit,
             norm_topk_prob: cfg.norm_topk_prob,

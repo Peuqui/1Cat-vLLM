@@ -15,7 +15,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Session};
 use onecat_plan::{LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig};
 
-use super::stage_tests::{load_arena, token_ids};
+use super::stage_tests::{load_arena, token_ids, whole_stage};
 use super::test_support::{
     activations, checkpoint, download, f16_to_f32, f32s, read_streams, session, upload,
 };
@@ -35,8 +35,9 @@ pub(super) const MAX_STEP_TOKENS: usize = 24;
 pub(super) const STREAMS: usize = 4;
 
 /// A config whose KV budget is exactly the four table blocks plus the padding block.
-pub(super) fn config() -> Glm5RunnerConfig {
+pub(super) fn config(cfg: &ModelConfig) -> Glm5RunnerConfig {
     Glm5RunnerConfig {
+        tp: whole_stage(cfg),
         max_step_tokens: MAX_STEP_TOKENS,
         max_batch: MAX_BATCH,
         prefix_slots: 0,
@@ -111,7 +112,7 @@ fn step_metadata_lands_on_the_device() -> Result<()> {
     let sess = session()?;
     let stream = sess.compute_stream();
     let arena = load_arena(&sess, &checkpoint, "43,2", 1)?;
-    let mut runner = Glm5Runner::new(&sess, arena, &cfg, &config())?;
+    let mut runner = Glm5Runner::new(&sess, arena, &cfg, &config(&cfg), 0)?;
     assert_eq!(runner.usable_kv_blocks(), BLOCK_TABLE.len());
     assert_eq!(runner.usable_gdn_slots(), MAX_BATCH);
 
@@ -224,7 +225,7 @@ fn step_metadata_lands_on_the_device() -> Result<()> {
 fn first_stage_runner_matches_the_stage() -> Result<()> {
     let checkpoint = checkpoint()?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
-    let spec = Glm5LayerSpec::from_model_config(&cfg);
+    let spec = Glm5LayerSpec::from_model_config(&cfg, &super::stage_tests::whole_stage(&cfg));
     let hidden = spec.hc.hidden_size as usize;
     let sess = session()?;
     let stream = sess.compute_stream();
@@ -247,7 +248,8 @@ fn first_stage_runner_matches_the_stage() -> Result<()> {
         &sess,
         load_arena(&sess, &checkpoint, "4,41", 0)?,
         &cfg,
-        &config(),
+        &config(&cfg),
+        0,
     )?;
     assert!(runner.is_first_stage() && !runner.is_last_stage());
     assert_eq!(runner.stage_layers(), layers);
@@ -289,6 +291,7 @@ fn first_stage_runner_matches_the_stage() -> Result<()> {
             &state,
             &batch,
             DevicePtr::from_buf(&ref_tokens),
+            None,
             stream,
         )?;
 
@@ -328,13 +331,13 @@ fn last_stage_runner_matches_stage_and_head() -> Result<()> {
     let checkpoint = checkpoint()?;
     const TOKENS: usize = 3;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
-    let spec = Glm5LayerSpec::from_model_config(&cfg);
+    let spec = Glm5LayerSpec::from_model_config(&cfg, &super::stage_tests::whole_stage(&cfg));
     let hidden = spec.hc.hidden_size as usize;
     let vocab = cfg.vocab_size;
     let sess = session()?;
     let stream = sess.compute_stream();
     let layers = 43..45;
-    let runner_config = config();
+    let runner_config = config(&cfg);
 
     let reference_arena = load_arena(&sess, &checkpoint, "43,2", 1)?;
     let reference = Glm5Stage::resolve(&sess, &reference_arena, &cfg, &spec, layers.clone())?;
@@ -367,6 +370,7 @@ fn last_stage_runner_matches_stage_and_head() -> Result<()> {
         load_arena(&sess, &checkpoint, "43,2", 1)?,
         &cfg,
         &runner_config,
+        0,
     )?;
     assert!(!runner.is_first_stage() && runner.is_last_stage());
     let bytes_per_token = STREAMS * hidden * 4;
@@ -416,6 +420,7 @@ fn last_stage_runner_matches_stage_and_head() -> Result<()> {
         &state,
         &batch,
         DevicePtr::from_buf(&ref_tokens),
+        None,
         stream,
     )?;
     head.run(
@@ -496,7 +501,8 @@ fn a_stage_without_the_head_refuses_logit_calls() -> Result<()> {
         &sess,
         load_arena(&sess, &checkpoint, "4,41", 0)?,
         &cfg,
-        &config(),
+        &config(&cfg),
+        0,
     )?;
     let stream = sess.compute_stream();
     assert!(runner.logits_ptr().is_null());
@@ -518,14 +524,17 @@ fn a_stage_without_the_head_refuses_logit_calls() -> Result<()> {
 fn a_stage_without_mla_allocates_no_kv_blocks() -> Result<()> {
     let checkpoint = checkpoint()?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
-    let hidden = Glm5LayerSpec::from_model_config(&cfg).hc.hidden_size as usize;
+    let hidden = Glm5LayerSpec::from_model_config(&cfg, &super::stage_tests::whole_stage(&cfg))
+        .hc
+        .hidden_size as usize;
     let sess = session()?;
     let stream = sess.compute_stream();
     let mut runner = Glm5Runner::new(
         &sess,
         load_arena(&sess, &checkpoint, "44,1", 1)?,
         &cfg,
-        &config(),
+        &config(&cfg),
+        0,
     )?;
     assert_eq!(runner.usable_kv_blocks(), usize::MAX);
     assert!(runner.is_last_stage());

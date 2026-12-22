@@ -241,7 +241,7 @@ fn moe_layer_matches_the_cpu_reference() -> Result<()> {
     let pack_dir = test_env::require_path("GLM5_TEST_PACK_DIR")?;
     ensure_pack(&checkpoint, &pack_dir, SPLIT, 1)?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
-    let spec = Glm5MoeSpec::from_model_config(&cfg);
+    let spec = Glm5MoeSpec::from_model_config(&cfg, &super::stage_tests::whole_stage(&cfg));
     assert_eq!(
         (
             spec.num_experts,

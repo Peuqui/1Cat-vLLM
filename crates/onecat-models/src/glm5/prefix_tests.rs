@@ -38,7 +38,7 @@ use super::runner_spec_tests::{
     Output, Place, Prompt, StepKind, assert_same, execute_as, kda_state, prompt_of,
 };
 use super::runner_tests::BLOCK_SIZE;
-use super::stage_tests::load_arena;
+use super::stage_tests::{load_arena, whole_stage};
 use super::test_support::{checkpoint, download, f16s, f32s, rel_rms, session};
 use super::{Glm5LayerState, Glm5Runner, Glm5RunnerConfig};
 use crate::{ModelRunner, StageSpeculator};
@@ -77,8 +77,9 @@ struct OnePiece {
     flips: Vec<(usize, usize)>,
 }
 
-fn runner_config() -> Glm5RunnerConfig {
+fn runner_config(cfg: &ModelConfig) -> Glm5RunnerConfig {
     Glm5RunnerConfig {
+        tp: whole_stage(cfg),
         max_step_tokens: MAX_STEP_TOKENS,
         max_batch: MAX_BATCH,
         prefix_slots: PREFIX_SLOTS,
@@ -361,7 +362,8 @@ fn run_stage(split: &str, stage: usize) -> Result<()> {
         &sess,
         load_arena(&sess, &checkpoint, split, stage)?,
         &cfg,
-        &runner_config(),
+        &runner_config(&cfg),
+        0,
     )?;
     assert_eq!(runner.num_gdn_prefix_slots(), PREFIX_SLOTS);
     // The indexer rings are per sequence slot: the snapshot slots of the pool hold none.
@@ -422,7 +424,8 @@ fn a_snapshot_inside_a_pool_would_need_the_ring() -> Result<()> {
         &sess,
         load_arena(&sess, &checkpoint, "4,41", 0)?,
         &cfg,
-        &runner_config(),
+        &runner_config(&cfg),
+        0,
     )?;
     let prompt = prompt_of(&runner, &cfg, MAX_STEP_TOKENS);
     let (p, q) = pool_key_after_snapshot(&mut runner, &sess, &prompt, 62)?;
@@ -445,8 +448,9 @@ fn hit_after_verify(split: &str, stage: usize) -> Result<()> {
         &cfg,
         &Glm5RunnerConfig {
             spec_tokens: VERIFY_TOKENS - 1,
-            ..runner_config()
+            ..runner_config(&cfg)
         },
+        0,
     )?;
     let prompt = prompt_of(&runner, &cfg, MAX_STEP_TOKENS);
     let (a, b) = (64, 48);

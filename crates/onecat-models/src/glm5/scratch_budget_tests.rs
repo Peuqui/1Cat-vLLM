@@ -51,7 +51,7 @@ fn planned_bytes(cfg: &ModelConfig, layers: &GlmStageLayers) -> usize {
 
 fn allocated_bytes(cfg: &ModelConfig, layers: &GlmStageLayers) -> Result<usize> {
     let sess = session()?;
-    let spec = Glm5LayerSpec::from_model_config(cfg);
+    let spec = Glm5LayerSpec::from_model_config(cfg, &super::stage_tests::whole_stage(cfg));
     let scratch =
         Glm5StageScratch::for_layers(&sess, &spec, layers, &capacity(), sess.compute_stream())?;
     Ok(scratch.allocated_bytes())
@@ -177,7 +177,7 @@ fn lm_head_buffers_match_the_planner() -> Result<()> {
 #[ignore = "needs a GPU: run with --ignored"]
 fn state_slots_match_the_planner() -> Result<()> {
     let cfg = glm_config()?;
-    let spec = Glm5LayerSpec::from_model_config(&cfg);
+    let spec = Glm5LayerSpec::from_model_config(&cfg, &super::stage_tests::whole_stage(&cfg));
     let sess = session()?;
     let max_batch = 4;
     let pool = HybridGdnPool::alloc(

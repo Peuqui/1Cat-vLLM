@@ -141,7 +141,7 @@ type KdaRun = (Vec<Vec<u16>>, [Vec<u8>; 2]);
 fn run_kda(replay: bool) -> Result<KdaRun> {
     let checkpoint = checkpoint()?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
-    let spec = Glm5KdaSpec::from_model_config(&cfg);
+    let spec = Glm5KdaSpec::from_model_config(&cfg, &super::stage_tests::whole_stage(&cfg));
     let sess = session()?;
     let stream = sess.compute_stream();
     let arena = load_arena(&sess, &checkpoint, "GLM5_TEST_KDA_PACK_DIR", "1,1,43", 0)?;
@@ -285,7 +285,7 @@ fn mla_block_verify_leaves_no_trace_of_rejected_drafts() -> Result<()> {
     /// Sequence 0 on blocks 5, 2, 7, 0; sequence 1 on 3, 6, 1, 4.
     const BLOCK_TABLE: [i32; 8] = [5, 2, 7, 0, 3, 6, 1, 4];
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
-    let mut spec = Glm5MlaSpec::from_model_config(&cfg);
+    let mut spec = Glm5MlaSpec::from_model_config(&cfg, &super::stage_tests::whole_stage(&cfg));
     spec.indexer.topk = 4 * spec.indexer.pool;
     let sess = session()?;
     let stream = sess.compute_stream();

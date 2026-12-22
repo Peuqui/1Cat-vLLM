@@ -87,7 +87,7 @@ impl ModelRunner for Glm5Runner {
     fn forward_prepared(
         &mut self,
         sess: &Session,
-        _comm: Option<&Comm>,
+        comm: Option<&Comm>,
         dims: GraphCaptureDims,
         logit_token_indices: Option<&[i32]>,
         stream: OnecatStream,
@@ -101,6 +101,7 @@ impl ModelRunner for Glm5Runner {
             &self.state,
             &batch,
             DevicePtr::from_buf(&self.step_io.d_token_ids),
+            comm,
             stream,
         )?;
         // A verify wants a logit row for every token, a plain step one per sequence.

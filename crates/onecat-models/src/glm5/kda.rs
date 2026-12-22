@@ -14,7 +14,9 @@ use onecat_ops::{
     DeviceMutPtr, DevicePtr, DeviceView, OnecatKdaRecurrentDesc, OnecatSconvStepDesc,
     OnecatSliceCopyDesc, OnecatStream, Session,
 };
-use onecat_plan::{GLM_KDA_GATE_RANK as GATE_RANK, KdaScratchSlots, ModelConfig, kda_bfg_width};
+use onecat_plan::{
+    GLM_KDA_GATE_RANK as GATE_RANK, GlmTpDims, KdaScratchSlots, ModelConfig, kda_bfg_width,
+};
 use onecat_weights::WeightArena;
 
 use super::spec_state::{KdaReplayLayer, KdaReplayRows};
@@ -35,10 +37,11 @@ pub struct Glm5KdaSpec {
 }
 
 impl Glm5KdaSpec {
-    pub fn from_model_config(cfg: &ModelConfig) -> Self {
+    /// The numbers of one rank of a stage of `tp.width` cards: `num_heads` is the rank's share.
+    pub fn from_model_config(cfg: &ModelConfig, tp: &GlmTpDims) -> Self {
         Self {
             hidden_size: cfg.hidden_size as i32,
-            num_heads: cfg.linear_num_value_heads as i32,
+            num_heads: tp.kda_heads as i32,
             head_dim: cfg.linear_value_head_dim as i32,
             conv_width: cfg.linear_conv_kernel_dim as i32,
             gate_lower_bound: cfg.kda_gate_lower_bound,

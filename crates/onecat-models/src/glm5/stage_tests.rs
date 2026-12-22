@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DevicePtr, OnecatStream, Session};
-use onecat_plan::{LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig};
+use onecat_plan::{GlmTpDims, LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig};
 use onecat_weights::{LoadOptions, WeightArena};
 
 use super::kda_tests::{Reference as KdaReference, SequenceState};
@@ -33,6 +33,11 @@ use super::{
 use crate::blocks::HybridGdnPool;
 
 pub(super) const SLOT: i32 = 1;
+/// The dimensions of a stage of one card: the whole model.
+pub(super) fn whole_stage(cfg: &ModelConfig) -> GlmTpDims {
+    GlmTpDims::new(cfg, 1).expect("a stage of one card divides every dimension")
+}
+
 /// Twelve blocks of 16 tokens: room for a chunked KDA step (64 tokens or more) and the steps after.
 pub(super) const BLOCK_TABLE: [i32; 12] = [3, 1, 2, 0, 5, 4, 7, 6, 9, 8, 11, 10];
 
@@ -156,7 +161,7 @@ pub(super) fn stage_of(
 fn two_stages_match_one_stage_over_the_same_layers() -> Result<()> {
     let checkpoint = checkpoint()?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
-    let spec = Glm5LayerSpec::from_model_config(&cfg);
+    let spec = Glm5LayerSpec::from_model_config(&cfg, &super::stage_tests::whole_stage(&cfg));
     let hidden = spec.hc.hidden_size as usize;
     let sess = session()?;
     let stream = sess.compute_stream();
@@ -189,6 +194,7 @@ fn two_stages_match_one_stage_over_the_same_layers() -> Result<()> {
                 &stage.state,
                 &batch,
                 token_ids,
+                None,
                 stream,
             )?;
         }
@@ -204,6 +210,7 @@ fn two_stages_match_one_stage_over_the_same_layers() -> Result<()> {
             &second.state,
             &batch,
             token_ids,
+            None,
             stream,
         )?;
         ops_mem::stream_sync(stream)?;
@@ -234,7 +241,7 @@ fn last_stage_matches_the_cpu_logits() -> Result<()> {
     const LAYER: usize = 44;
     const TOKENS: usize = 3;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
-    let spec = Glm5LayerSpec::from_model_config(&cfg);
+    let spec = Glm5LayerSpec::from_model_config(&cfg, &super::stage_tests::whole_stage(&cfg));
     let hidden = spec.hc.hidden_size as usize;
     let sess = session()?;
     let stream = sess.compute_stream();
@@ -275,6 +282,7 @@ fn last_stage_matches_the_cpu_logits() -> Result<()> {
         &last.state,
         &buffers.batch(TOKENS),
         buffers.token_ids(),
+        None,
         stream,
     )?;
     head.run(
