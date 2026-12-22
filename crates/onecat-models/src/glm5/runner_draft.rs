@@ -21,7 +21,9 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail, ensure};
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DeviceBuffer, DevicePtr, Event, GraphCache, OnecatStream, PinnedBuf, Session};
+use onecat_ops::{
+    Comm, DeviceBuffer, DevicePtr, Event, GraphCache, OnecatStream, PinnedBuf, Session,
+};
 use onecat_plan::{
     DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DraftRingLayout, GLM5_DRAFTER_EMBEDDING, KvCodecKind,
     ModelFamily, blocks_for_context,
@@ -53,6 +55,14 @@ pub(super) struct DraftSetup {
     /// The tensors of the pack the loader keeps in mapped host RAM
     /// (`DrafterPlan::host_resident_tensors`).
     pub(super) host_tensors: Vec<String>,
+}
+
+/// The token a draft round starts from: the anchor of a sequence in ring slot `ring_slot`.
+#[derive(Clone, Copy)]
+struct Anchor {
+    ring_slot: usize,
+    token: i32,
+    pos: i32,
 }
 
 /// A verify step whose context the drafter commits after its forward.
@@ -227,17 +237,22 @@ impl Glm5Draft {
         Ok(())
     }
 
-    /// One draft round for the sequence in ring slot `ring_slot` whose anchor token sits at
-    /// position `anchor_pos`: the ids land in the engine's `d_draft_out_ids`.
+    /// One draft round for the sequence of `anchor`: the ids land in the engine's
+    /// `d_draft_out_ids`. The draft head reads the LM head of the stage, which a stage of several
+    /// cards holds in slices: `comm` is the stage's communicator the slices meet over.
     fn run_round(
         &mut self,
         sess: &Session,
+        comm: Option<&Comm>,
         lm_head: &crate::blocks::UnifiedLmHead,
-        ring_slot: usize,
-        anchor_token: i32,
-        anchor_pos: i32,
+        anchor: Anchor,
         stream: OnecatStream,
     ) -> Result<()> {
+        let Anchor {
+            ring_slot,
+            token: anchor_token,
+            pos: anchor_pos,
+        } = anchor;
         let k = self.setup.draft_steps;
         let k1 = k + 1;
         let base = usize::try_from(anchor_pos)
@@ -284,7 +299,7 @@ impl Glm5Draft {
         )?;
         self.engine.forward_draft(
             sess,
-            None,
+            comm,
             self.embed,
             lm_head,
             &self.block_table,
@@ -491,6 +506,7 @@ impl Glm5Runner {
     pub(super) fn draft_from_anchor(
         &mut self,
         sess: &Session,
+        comm: Option<&Comm>,
         anchor_token: i32,
         anchor_pos: i32,
         state_slot: i32,
@@ -507,10 +523,13 @@ impl Glm5Runner {
             .context("this GLM stage holds no drafter")?;
         draft.run_round(
             sess,
+            comm,
             &head.lm_head,
-            ring_slot,
-            anchor_token,
-            anchor_pos,
+            Anchor {
+                ring_slot,
+                token: anchor_token,
+                pos: anchor_pos,
+            },
             stream,
         )
     }
@@ -518,6 +537,7 @@ impl Glm5Runner {
     pub(super) fn draft_blocking(
         &mut self,
         sess: &Session,
+        comm: Option<&Comm>,
         anchor_tokens: &[i32],
         anchor_positions: &[i32],
         state_slots: &[i32],
@@ -530,6 +550,7 @@ impl Glm5Runner {
         );
         self.draft_from_anchor(
             sess,
+            comm,
             anchor_tokens[0],
             anchor_positions[0],
             state_slots[0],
@@ -563,6 +584,7 @@ impl Glm5Runner {
     pub(super) fn draft_after_verify(
         &mut self,
         sess: &Session,
+        comm: Option<&Comm>,
         verify_tokens: &DeviceBuffer,
         verify_k: usize,
         stream: OnecatStream,
@@ -593,7 +615,17 @@ impl Glm5Runner {
             .as_mut()
             .and_then(|spec| spec.draft.as_mut())
             .context("this GLM stage holds no drafter")?;
-        draft.run_round(sess, &head.lm_head, ring_slot, anchor, anchor_pos, stream)?;
+        draft.run_round(
+            sess,
+            comm,
+            &head.lm_head,
+            Anchor {
+                ring_slot,
+                token: anchor,
+                pos: anchor_pos,
+            },
+            stream,
+        )?;
         draft.ticket(sess, &output, stream)
     }
 }
