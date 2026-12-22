@@ -165,7 +165,13 @@ fn lm_head_buffers_match_the_planner() -> Result<()> {
     .sum();
     assert_eq!(
         allocated,
-        glm_head_scratch_bytes(rows, cfg.hidden_size, cfg.vocab_size).lm_head
+        glm_head_scratch_bytes(
+            rows,
+            cfg.hidden_size,
+            cfg.vocab_size,
+            &GlmTpDims::new(&cfg, 1)?
+        )
+        .lm_head
     );
     Ok(())
 }

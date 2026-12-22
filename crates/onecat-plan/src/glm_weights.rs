@@ -464,13 +464,16 @@ pub fn glm_embedding_tensor(cfg: &ModelConfig) -> GlmPackedTensor {
     }
 }
 
-/// The final norm and the LM head `pack_glm5` writes on the last stage. The packer always writes
-/// the head, whatever `tie_word_embeddings` says. Every rank of a TP stage holds the head whole
-/// (`TpSplit::Replicated`): dividing the vocabulary would need a distributed argmax and sampler.
-pub fn glm_head_tensors(cfg: &ModelConfig) -> Result<Vec<GlmPackedTensor>> {
+/// The final norm and the LM head `pack_glm5` writes on the last stage, sized for one rank of a
+/// stage of `tp.width` cards. The packer always writes the head, whatever `tie_word_embeddings`
+/// says. The head divides by vocabulary rows (`TpSplit::Rows`): every card of the stage reads a
+/// slice of the vocabulary and the sampler merges the slices (`UnifiedLmHead` sharded), so the
+/// 0.65 GB of the head are held once per stage, not once per card. The final norm is small and
+/// every rank keeps it whole.
+pub fn glm_head_tensors(cfg: &ModelConfig, tp: &GlmTpDims) -> Result<Vec<GlmPackedTensor>> {
     let mut t = Tensors {
         cfg,
-        width: 1,
+        width: tp.width,
         canon: String::new(),
         source: String::new(),
         out: Vec::new(),
@@ -482,7 +485,7 @@ pub fn glm_head_tensors(cfg: &ModelConfig) -> Result<Vec<GlmPackedTensor>> {
         &[LM_HEAD_MODULE],
         cfg.vocab_size,
         cfg.hidden_size,
-        TpSplit::Replicated,
+        TpSplit::Rows,
     )?;
     Ok(t.out)
 }
@@ -510,12 +513,13 @@ impl GlmWeightLayout {
         let dense_mlp = (0..cfg.num_hidden_layers)
             .map(|layer| cfg.glm_dense_mlp(layer))
             .collect::<Result<Vec<_>>>()?;
+        let head = glm_arena_bytes(&glm_head_tensors(cfg, &tp)?);
         Ok(Self {
             tp,
             layers,
             dense_mlp,
             embedding: glm_arena_bytes(&[glm_embedding_tensor(cfg)]),
-            head: glm_arena_bytes(&glm_head_tensors(cfg)?),
+            head,
         })
     }
 
@@ -646,7 +650,7 @@ mod tests {
     #[test]
     fn the_head_is_mxfp8_and_the_arena_pads_every_tensor() {
         let cfg = glm_config().unwrap();
-        let head = glm_head_tensors(&cfg).unwrap();
+        let head = glm_head_tensors(&cfg, &GlmTpDims::new(&cfg, 1).unwrap()).unwrap();
         assert_eq!(size_of(&head, "lm_head.weight"), 154_880 * 4096);
         assert_eq!(size_of(&head, "lm_head.weight_scale_inv"), 154_880 * 128);
         // The router bias is 288 FP32 values = 1152 B, padded to 1280.

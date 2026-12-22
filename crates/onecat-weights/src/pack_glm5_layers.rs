@@ -368,6 +368,56 @@ pub(crate) fn prepare_glm5_layer_entries(
     Ok(out)
 }
 
+/// The final norm and the LM head that `phase` writes, cut for the ranks of the last stage by the
+/// split the plan's list states (the head divides by vocabulary rows).
+pub(crate) fn prepare_glm5_head_entries(
+    store: &RawSafetensorsStore,
+    spec: &Glm5Spec,
+    plan: &LayerPlan,
+    phase: Phase,
+) -> Result<Vec<CutEntry>> {
+    let width = plan.width();
+    let split_in_phase = |name: &str| -> Result<Option<TpSplit>> {
+        let split = plan.split_of(name)?;
+        Ok(plan.in_phase(split, phase).then_some(split))
+    };
+    let mut out = Vec::new();
+    if let Some(split) = split_in_phase("norm.weight")? {
+        let norm = prepare_rep_fp16_entry(
+            store,
+            &format!("{}.norm.weight", spec.prefix),
+            "norm.weight".to_string(),
+        )?;
+        out.push(cut_entry(norm, split, width)?);
+    }
+    if let Some(split) = split_in_phase("lm_head.weight")? {
+        let [weight, scale] = prepare_fp8_linear(store, "lm_head", "lm_head")?;
+        if !split.holds_whole(width) {
+            check_scale_follows_weight(
+                &weight.name,
+                grid(&weight.name, &weight.shape)?,
+                grid(&scale.name, &scale.shape)?,
+                split,
+                width,
+            )?;
+        }
+        out.push(cut_stacked(
+            vec![weight],
+            "lm_head.weight".to_string(),
+            split,
+            width,
+        )?);
+        out.push(cut_stacked(
+            vec![scale],
+            "lm_head.weight_scale_inv".to_string(),
+            split,
+            width,
+        )?);
+    }
+    plan.check_prepared(&out, phase)?;
+    Ok(out)
+}
+
 /// Splits `kv_b_proj` (`[heads * (nope + v), latent]`, per head the `nope` rows then the `v` rows)
 /// into the two per-head matrices of absorbed latent attention: `kv_b_proj_uk` `[heads, nope,
 /// latent]` (the `nope` rows as they are, `q_latent = q_nope @ uk[h]`) and `kv_b_proj_uv`

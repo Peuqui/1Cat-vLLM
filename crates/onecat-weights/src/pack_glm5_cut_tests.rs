@@ -58,7 +58,7 @@ fn planned(model: &TinyGlm, width: usize) -> HashMap<String, GlmPackedTensor> {
     let cfg = ModelConfig::from_model_dir(model.dir()).unwrap();
     let dims = GlmTpDims::new(&cfg, width).unwrap();
     let mut tensors = vec![onecat_plan::glm_embedding_tensor(&cfg)];
-    tensors.extend(onecat_plan::glm_head_tensors(&cfg).unwrap());
+    tensors.extend(onecat_plan::glm_head_tensors(&cfg, &dims).unwrap());
     for layer in 0..LAYERS {
         tensors.extend(onecat_plan::glm_layer_tensors(&cfg, &dims, layer).unwrap());
     }
@@ -254,7 +254,7 @@ fn every_tensor_type_of_the_model_is_cut_by_the_split_of_the_plan() {
     let cut = pack(&model, 2, false);
     let splits = planned(&model, 2);
     // One tensor of each type that has its own way of being cut, by its tail of the name.
-    let expected: [(&str, TpSplit); 17] = [
+    let expected: [(&str, TpSplit); 20] = [
         ("self_attn.in_proj_qkv.weight", TpSplit::Rows),
         ("self_attn.in_proj_qkv.weight_scale_inv", TpSplit::Rows),
         ("self_attn.o_proj.weight_scale_inv", TpSplit::Cols),
@@ -280,6 +280,10 @@ fn every_tensor_type_of_the_model_is_cut_by_the_split_of_the_plan() {
         ("mlp.experts.w2.weight_scale", TpSplit::Cols),
         ("mlp.experts.w13.weight_scale_2", TpSplit::Replicated),
         ("mlp.gate.weight", TpSplit::Replicated),
+        // The head divides by vocabulary rows, the final norm stays whole.
+        ("lm_head.weight", TpSplit::Rows),
+        ("lm_head.weight_scale_inv", TpSplit::Rows),
+        ("norm.weight", TpSplit::Replicated),
     ];
     let names = cut.files[0].tensor_names();
     for (tail, split) in expected {

@@ -256,7 +256,7 @@ fn every_valid_width_divides_the_model_and_shrinks_every_layer() {
 }
 
 #[test]
-fn the_embedding_and_the_head_are_whole_on_every_rank() {
+fn the_embedding_is_whole_on_every_rank_and_the_head_is_cut_by_rows() {
     let cfg = glm_config().unwrap();
     let ends = |width, is_first, is_last| {
         let layout = GlmWeightLayout::new(&cfg, width).unwrap();
@@ -281,7 +281,12 @@ fn the_embedding_and_the_head_are_whole_on_every_rank() {
     assert_eq!(ends(1, true, false), embedding);
     assert_eq!(ends(2, true, false), embedding);
     assert!(ends(1, false, true) >= 154_880 * (4096 + 128));
-    assert_eq!(ends(2, false, true), ends(1, false, true));
+    // The head's rows divide over the ranks; the FP16 final norm stays whole.
+    let norm = 4096 * 2;
+    assert_eq!(
+        ends(2, false, true),
+        (ends(1, false, true) - norm) / 2 + norm
+    );
 }
 
 #[test]

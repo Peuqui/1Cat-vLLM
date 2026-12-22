@@ -15,11 +15,12 @@ use crate::glm_scratch::{
     GlmScratchDims, GlmStageLayers, glm_head_scratch_bytes, glm_stage_scratch_bytes,
 };
 use crate::glm_tp::GlmTpDims;
-use crate::glm_weights::{GlmWeightLayout, glm_arena_bytes, glm_layer_tensors};
+use crate::glm_weights::{GlmPackedTensor, GlmWeightLayout, glm_arena_bytes, glm_layer_tensors};
 use crate::pp_stages::StageShare;
 use crate::spec_drafter::SpecBudget;
 use crate::stage_layout::StageLayout;
 use crate::state_pool_budget::estimate_prefix_state_slot_bytes;
+use crate::tp_split::TpSplit;
 
 const MIB: u64 = 1024 * 1024;
 const TOTAL: u64 = 49152 * MIB;
@@ -222,7 +223,8 @@ fn workspace(width: usize, share: StageShare) -> u64 {
         glm_indexer_owned(4, MAX_CONTEXT, 16),
     );
     let head = if share.is_last {
-        glm_head_scratch_bytes(4, cfg.hidden_size, cfg.vocab_size).total()
+        let tp = GlmTpDims::new(&cfg, width).unwrap();
+        glm_head_scratch_bytes(4, cfg.hidden_size, cfg.vocab_size, &tp).total()
     } else {
         0
     };
@@ -284,17 +286,106 @@ fn the_workspace_of_a_rank_is_the_scratch_of_its_dimensions() {
     }
 }
 
+const NOT_LAST: StageShare = StageShare {
+    is_last: false,
+    ..LAST
+};
+
+/// What the head adds to the workspace of a rank: its scratch for the rows of a verify step, sized
+/// for the rank's slice of the vocabulary.
 #[test]
-fn the_head_scratch_of_the_last_stage_is_whole_on_every_rank() {
+fn the_head_scratch_of_the_last_stage_is_that_of_the_rank_s_slice() {
     let cfg = glm_config().unwrap();
-    let head = glm_head_scratch_bytes(4, cfg.hidden_size, cfg.vocab_size).total() as u64;
-    let inner = StageShare {
-        is_last: false,
-        ..LAST
-    };
     for width in [1, 2] {
-        assert_eq!(workspace(width, LAST) - workspace(width, inner), head);
+        let tp = GlmTpDims::new(&cfg, width).unwrap();
+        let head = glm_head_scratch_bytes(4, cfg.hidden_size, cfg.vocab_size, &tp).total() as u64;
+        assert_eq!(
+            workspace(width, LAST) - workspace(width, NOT_LAST),
+            head,
+            "width {width}"
+        );
     }
+}
+
+#[test]
+fn the_scratch_of_a_divided_head_has_logits_of_one_slice_and_a_buffer_for_the_full_rows() {
+    let cfg = glm_config().unwrap();
+    let rows = 7;
+    let scratch = |width| {
+        glm_head_scratch_bytes(
+            rows,
+            cfg.hidden_size,
+            cfg.vocab_size,
+            &GlmTpDims::new(&cfg, width).unwrap(),
+        )
+    };
+    let (hidden, vocab) = (cfg.hidden_size, cfg.vocab_size);
+    // One card: hidden rows, FP16 logits of the vocabulary, four argmax buffers.
+    assert_eq!(
+        scratch(1).lm_head,
+        rows * hidden * 2 + rows * vocab * 2 + 4 * rows * 4
+    );
+    // Two cards: logits of half the vocabulary, the gather buffer of the full rows and the local and
+    // gathered argmax buffers of both ranks.
+    assert_eq!(
+        scratch(2).lm_head,
+        rows * hidden * 2 + rows * vocab / 2 * 2 + rows * vocab * 2 + 6 * rows * 4
+    );
+    // The rest of the head scratch does not depend on the width.
+    assert_eq!(scratch(1).picked, scratch(2).picked);
+}
+
+/// Weights the head adds to a rank of a stage of `width` cards.
+fn head_weight_bytes(width: usize) -> u64 {
+    let layout = GlmWeightLayout::new(&glm_config().unwrap(), width).unwrap();
+    layout.stage_vram_bytes(LAST, true) - layout.stage_vram_bytes(NOT_LAST, true)
+}
+
+fn tensor(nbytes: u64, split: TpSplit) -> GlmPackedTensor {
+    GlmPackedTensor {
+        name: "t".to_string(),
+        nbytes,
+        split,
+    }
+}
+
+#[test]
+fn a_rank_of_a_width_two_last_stage_holds_half_of_the_vocabulary() {
+    // MXFP8: one byte per weight, one scale byte per 32 inputs; the norm stays whole.
+    let weight = 154_880 * 4096;
+    let scales = 154_880 * 4096 / 32;
+    let norm = 4096 * 2;
+    let arena = |weight, scales| {
+        glm_arena_bytes(&[
+            tensor(norm, TpSplit::Replicated),
+            tensor(weight, TpSplit::Rows),
+            tensor(scales, TpSplit::Rows),
+        ])
+    };
+    assert_eq!(head_weight_bytes(1), arena(weight, scales));
+    assert_eq!(head_weight_bytes(2), arena(weight / 2, scales / 2));
+    assert_eq!(head_weight_bytes(4), arena(weight / 4, scales / 4));
+    // The 327 MB the second card spares go to the cache of the stage: 7 000 blocks and more.
+    let saved = head_weight_bytes(1) - head_weight_bytes(2);
+    let block = rank_budget(2, LAST, 0).kv_block_bytes;
+    assert!(block > 0 && saved / block >= 7000, "{saved} B, {block} B");
+}
+
+#[test]
+fn the_cache_of_a_width_two_last_stage_grows_by_what_the_head_no_longer_takes() {
+    let (with_head, without_head) = (rank_budget(2, LAST, 0), rank_budget(2, NOT_LAST, 0));
+    // The head adds its half and its scratch to the rank; nothing else differs between the shares.
+    assert_eq!(
+        with_head.estimated_weights_bytes - without_head.estimated_weights_bytes,
+        head_weight_bytes(2)
+    );
+    let cfg = glm_config().unwrap();
+    let tp = GlmTpDims::new(&cfg, 2).unwrap();
+    let rows = crate::generic_budget::verify_step_tokens(glm_budget::glm_max_batch(4), 0);
+    assert_eq!(
+        with_head.activation_workspace_bytes - without_head.activation_workspace_bytes,
+        glm_head_scratch_bytes(rows, cfg.hidden_size, cfg.vocab_size, &tp).total() as u64
+    );
 }
 
 #[test]

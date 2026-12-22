@@ -13,7 +13,9 @@ use onecat_ops::mhc as ops_mhc;
 use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatHcCollapseExpandDesc, OnecatStream, Session,
 };
-use onecat_plan::{LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig, glm_head_scratch_bytes};
+use onecat_plan::{
+    GlmTpDims, LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig, glm_head_scratch_bytes,
+};
 use onecat_weights::WeightArena;
 
 use super::hc::{FP16, STREAMS, bind_tensor};
@@ -92,10 +94,13 @@ impl Glm5Head {
                 hc.hidden_size
             );
         }
+        // The runtime head still reads the whole vocabulary on one card (`lm_head_config`), so it
+        // is sized as a stage of width 1.
         let bytes = glm_head_scratch_bytes(
             capacity.max_logit_rows,
             hc.hidden_size as usize,
             cfg.vocab_size,
+            &GlmTpDims::new(cfg, 1)?,
         );
         let quarter = sess.alloc_buffer(bytes.quarter)?;
         ops_mem::memcpy_h2d_slice_async(
