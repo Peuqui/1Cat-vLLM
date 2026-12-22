@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `ONECAT_VISION=0|off|false|no`: load a model without its vision tower, for every model family.
 //!
-//! The switch is read here, once, by the `.1cw` loader. With vision off the loader drops every
-//! vision tensor from the lookup table, so each model's tower finds no weights and stays unloaded
-//! (`has_vision_tower()` is false, pictures are refused with `vision_unsupported`). Each run of
-//! the arena that holds only vision tensors (the packers write the replicated ones and the sharded
-//! ones as runs) is also left out of the GPU arena and not read from disk, so its memory goes to
-//! the KV pool.
+//! A load says whether it takes the vision tensors (`LoadOptions::load_vision`): the switch, and
+//! for an engine load also whether the family's runner runs a tower at all
+//! (`vision_switch::vision_loaded`). Without them the loader drops every vision tensor from the
+//! lookup table, so each model's tower finds no weights and stays unloaded (`has_vision_tower()`
+//! is false, pictures are refused with `vision_unsupported`). Each run of the arena that holds
+//! only vision tensors (the packers write the replicated ones and the sharded ones as runs) is
+//! also left out of the GPU arena and not read from disk, so its memory goes to the KV pool.
 
 use crate::format::{ONECW_TENSOR_ALIGN, OnecwManifest};
 
@@ -86,9 +87,14 @@ pub(crate) fn drop_vision(m: &mut OnecwManifest, data_bytes: u64) -> VisionDrop 
     out
 }
 
-/// `drop_vision` when `ONECAT_VISION` switches vision off (logged), else nothing.
-pub(crate) fn drop_for_load(m: &mut OnecwManifest, data_bytes: u64, rank: usize) -> VisionDrop {
-    if vision_switched_on() {
+/// `drop_vision` for a load without vision (`load_vision` false; logged), else nothing.
+pub(crate) fn drop_for_load(
+    m: &mut OnecwManifest,
+    data_bytes: u64,
+    rank: usize,
+    load_vision: bool,
+) -> VisionDrop {
+    if load_vision {
         return VisionDrop::default();
     }
     let d = drop_vision(m, data_bytes);
@@ -99,7 +105,7 @@ pub(crate) fn drop_for_load(m: &mut OnecwManifest, data_bytes: u64, rank: usize)
             tensor_gb = format_args!("{:.3}", d.tensor_bytes as f64 / 1e9),
             freed_gb = format_args!("{:.3}", d.freed as f64 / 1e9),
             runs_skipped = d.skips.len(),
-            "vision off (ONECAT_VISION): vision tensors left out of the weight arena"
+            "load without vision (ONECAT_VISION off, or no runner for the tower): vision tensors left out of the weight arena"
         );
     }
     d
