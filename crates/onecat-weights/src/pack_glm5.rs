@@ -18,13 +18,14 @@ use tracing::info;
 use crate::auto_pack::PackSummary;
 use crate::glm_layer_plan::{LayerPlan, Phase};
 use crate::glm_tp_cut::{CutEntry, RankBytes};
-use crate::pack_dsv41::compute_stage_layer_range;
+use crate::pack_dsv41::{compute_stage_layer_range, resolve_pp_partition};
 use crate::pack_dsv41_layers::{emit_rep_bytes, emit_rep_fp16, finalize_and_verify};
 use crate::pack_glm5_layers::{prepare_fp8_linear, prepare_glm5_layer_entries};
 use crate::pack_glm5_vision::{GlmVisionSpec, emit_vision_tensors};
 use crate::pack_qwen4::pack_qwen4_moe::{prepare_moe_or_dense_mlp, write_moe_payload_for_rank};
 use crate::pack_qwen4_aux::{packer_threads, run_ordered_pipeline, write_ranks_parallel};
 use crate::st_reader::RawSafetensorsStore;
+use crate::stage_split::{PP_PARTITION_KEY, STAGE_INFO_FILE};
 use crate::stream_writer::{StreamingOnecwWriter, copy_support_files_with_compat};
 
 /// Routed experts of one layer are ~2 GiB prepared; keep two in flight.
@@ -235,6 +236,7 @@ pub fn pack_glm5_stage(
     let (pp, stage) = (opts.pp_size, opts.pp_stage);
     let (start_layer, end_layer) =
         compute_stage_layer_range(spec.num_layers, pp, stage, opts.layer_split.as_deref())?;
+    let pp_counts = resolve_pp_partition(spec.num_layers, pp, opts.layer_split.as_deref())?;
     let (is_first, is_last) = (stage == 0, stage + 1 == pp);
     info!(
         model = %model_dir.display(), arch = %spec.arch, pp, stage, start_layer, end_layer,
@@ -355,13 +357,14 @@ pub fn pack_glm5_stage(
         "pp_stage": stage,
         "start_layer": start_layer,
         "end_layer": end_layer,
+        (PP_PARTITION_KEY): pp_counts,
         "num_experts": spec.num_experts,
         "total_disk_bytes": total_disk_bytes,
         "pack_elapsed_s": (elapsed_s * 1000.0).round() / 1000.0,
         "copied_files": copied,
     });
     fs::write(
-        out_dir.join("stage_info.json"),
+        out_dir.join(STAGE_INFO_FILE),
         serde_json::to_vec_pretty(&stage_meta)?,
     )?;
     Ok(PackSummary {

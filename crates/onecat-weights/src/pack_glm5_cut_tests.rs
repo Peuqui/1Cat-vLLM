@@ -424,3 +424,29 @@ fn a_stage_of_one_card_is_the_file_the_packer_wrote_before_the_cuts() {
         bytes.len()
     );
 }
+
+/// Every stage's pack records the split of the whole pipeline, the one its own layers follow.
+#[test]
+fn a_stage_pack_records_the_layer_split_of_its_pipeline() {
+    let model = TinyGlm::write("split-record");
+    for (split, counts) in [(Some("1,3"), [1, 3]), (None, [2, 2])] {
+        for pp_stage in 0..2 {
+            let out = model.dir().join(format!("pack-{}-{pp_stage}", counts[0]));
+            let opts = Glm5PackOptions {
+                pp_size: 2,
+                pp_stage,
+                layer_split: split.map(str::to_string),
+                ..Glm5PackOptions::default()
+            };
+            pack_glm5_stage(model.dir(), &out, &opts).unwrap();
+            assert_eq!(
+                crate::recorded_layer_split(&out).unwrap(),
+                Some(counts.to_vec())
+            );
+            let file = OnecwFile::open(&out.join("rank0.1cw")).unwrap();
+            let names = file.tensor_names();
+            let held = crate::layer_range::layer_range_of(names.iter().copied()).unwrap();
+            assert_eq!(held.len(), counts[pp_stage], "stage {pp_stage}");
+        }
+    }
+}

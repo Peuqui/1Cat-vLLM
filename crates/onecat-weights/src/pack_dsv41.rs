@@ -26,6 +26,7 @@ use crate::pack_qwen4_aux::{
     write_ranks_parallel,
 };
 use crate::st_reader::RawSafetensorsStore;
+use crate::stage_split::{PP_PARTITION_KEY, STAGE_INFO_FILE};
 use crate::stream_writer::{
     StreamingOnecwWriter, bytes_to_f32_raw, bytes_to_fp16_raw, copy_support_files_with_compat,
 };
@@ -543,7 +544,7 @@ pub fn pack_deepseek_v41_stage(
         "pp_size": pp,
         "tp_size": tp,
         "pp_stage": stage,
-        "pp_partition": pp_counts,
+        (PP_PARTITION_KEY): pp_counts,
         "start_layer": start_layer,
         "end_layer": end_layer,
         "num_experts": num_experts,
@@ -554,7 +555,7 @@ pub fn pack_deepseek_v41_stage(
         "copied_files": copied,
     });
     fs::write(
-        out_dir.join("stage_info.json"),
+        out_dir.join(STAGE_INFO_FILE),
         serde_json::to_vec_pretty(&stage_meta)?,
     )?;
 

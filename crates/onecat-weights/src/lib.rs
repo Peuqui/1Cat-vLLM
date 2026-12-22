@@ -61,6 +61,7 @@ pub mod scale_planes;
 mod slice_io;
 pub mod source;
 mod st_reader;
+mod stage_split;
 mod stream_writer;
 #[cfg(test)]
 mod tiny_glm_checkpoint_tests;
@@ -141,3 +142,4 @@ pub use safetensors::{
 };
 pub use source::{SourceDtype, SourceFormat, SourceTensorMeta, WeightSource};
 pub use st_reader::{RawSafetensorsStore, RawStDtype, RawStMeta};
+pub use stage_split::recorded_layer_split;
