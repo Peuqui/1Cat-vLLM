@@ -18,6 +18,10 @@
 #include "nvfp4_rows_sm70.cuh"
 #include "onecat/ops_gemm.h"
 
+#if defined(ONECAT_TARGET_SM75)
+#include "dense_int8_qpn8_tiled_sm75.h"
+#endif
+
 namespace {
 
 using onecat::sm70::ceil_div;
@@ -313,6 +317,18 @@ OnecatStatus launch_int8_qpn8_tiled_hmma(
     const half* a_fp16, const void* codes, const void* scales_f16,
     const MultiOutPod& mo, int32_t m, int32_t total_n, int32_t k, float alpha,
     cudaStream_t cu_stream) {
+#if defined(ONECAT_TARGET_SM75)
+  // Turing: the native mma.m16n8k8 kernel with the same staging, scales and outputs, except
+  // where int8_qpn8_tiled_tokens keeps the kernel below.
+  int32_t tokens = 0;
+  const OnecatStatus plan =
+      onecat::sm75::int8_qpn8_tiled_tokens(m, total_n, &tokens);
+  if (plan != ONECAT_OK) return plan;
+  if (tokens != 0) {
+    return onecat::sm75::launch_int8_qpn8_tiled(a_fp16, codes, scales_f16, mo, m,
+                                                total_n, k, alpha, tokens, cu_stream);
+  }
+#endif
   MultiWeightPod mw{};
   mw.codes[0] = codes;
   mw.scales[0] = scales_f16;
