@@ -8,10 +8,10 @@ use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatStrea
 use onecat_plan::{LayerKind, ModelConfig};
 use onecat_weights::WeightArena;
 
-use crate::LinearWeight;
 use crate::blocks::{
     f16_to_f32, get_tensor_any, get_tensor_opt_any, resolve_linear, resolve_linear_opt,
 };
+use onecat_weights::LinearWeight;
 
 use super::types::{
     AttnResBlend, AttnResStackWeights, Inkling2Meta, LoopConfig, LoopControllerWeights,

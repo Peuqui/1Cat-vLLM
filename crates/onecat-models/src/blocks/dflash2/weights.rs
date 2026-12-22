@@ -17,7 +17,7 @@ use onecat_plan::KvCodecKind;
 use onecat_weights::WeightArena;
 use tracing::info;
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 use super::{
     DFLASH2_LEGACY_META_LEN, DFLASH2_MAX_TARGETS, DFlash2HostConfig, DFlash2LayerWeights,

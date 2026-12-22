@@ -15,7 +15,7 @@ use onecat_ops::{
     OnecatQsaPreIndexDesc, OnecatQsaScorerDesc, OnecatQsaSparseAttnDesc, OnecatStream, Session,
 };
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 use super::super::linear::{linear_forward_fast, linear_forward_m8_or_fast};
 use super::super::mtp_weights::Qwen4MtpShared;

@@ -22,9 +22,9 @@ use onecat_ops::{
     OnecatSpecRmsNormResDesc, OnecatStream, Session,
 };
 
-use crate::LinearWeight;
 use crate::blocks::dense_ops::{DenseLinearExCall, try_forward_dense_linear_ex};
 use crate::blocks::{UnifiedLmHead, require_comm};
+use onecat_weights::LinearWeight;
 
 use super::SharedDFlash2Engine;
 use super::draft_pass::DraftPass;

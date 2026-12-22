@@ -12,7 +12,7 @@ use onecat_ops::{
     OnecatGemmFp16Desc, OnecatGemmFp16MultiDesc, OnecatGemmInt8Qpn8Desc, OnecatStream, Session,
 };
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 use super::Qwen4MoeRank;
 use super::linear::{linear_forward_fast, linear_forward_m8_or_fast};

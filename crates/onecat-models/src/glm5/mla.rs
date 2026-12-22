@@ -30,8 +30,8 @@ use super::{
     Glm5Exec, Glm5IndexerBatch, Glm5IndexerCache, Glm5IndexerLayer, Glm5IndexerScratch,
     Glm5IndexerSpec, Glm5Workspace,
 };
-use crate::LinearWeight;
 use crate::blocks::scratch_arena::ScratchArena;
+use onecat_weights::LinearWeight;
 
 /// Model-level numbers of one MLA layer, taken from `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq)]

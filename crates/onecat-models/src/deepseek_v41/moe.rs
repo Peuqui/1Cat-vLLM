@@ -297,7 +297,7 @@ impl DeepseekV41Rank {
             && num_tokens <= 8
             && self.shared_inter_local == 288
             && let (
-                crate::LinearWeight::Fp8 {
+                onecat_weights::LinearWeight::Fp8 {
                     codes: gu_c,
                     scales: gu_s,
                     layout: onecat_ops::OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
@@ -306,7 +306,7 @@ impl DeepseekV41Rank {
                     n: 576,
                     k: 5120,
                 },
-                crate::LinearWeight::Fp8 {
+                onecat_weights::LinearWeight::Fp8 {
                     codes: dn_c,
                     scales: dn_s,
                     layout: onecat_ops::OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,

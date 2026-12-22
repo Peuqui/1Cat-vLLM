@@ -13,8 +13,8 @@ use onecat_ops::{
     OnecatStream, PinnedBuf, PinnedRing, Session,
 };
 
-use crate::LinearWeight;
 use crate::blocks::{BucketedGraphRunner, SpecCandidateSelector};
+use onecat_weights::LinearWeight;
 
 /// SM70 Per-Row K=128 Signed-INT8 QPN8 decode weight (47 dB SQNR, cos > 0.99998 vs FP16).
 /// 1 byte/param (2x lower HBM2 traffic than FP16) covering `1 <= M <= 128` (C=1..16).

@@ -270,7 +270,7 @@ impl Inkling2Rank {
         )?;
 
         let lm_head_fp16_ptr = match resolved.lm_head {
-            crate::LinearWeight::Fp16 { weight, .. } => Some(weight),
+            onecat_weights::LinearWeight::Fp16 { weight, .. } => Some(weight),
             _ => None,
         };
         let dspark = if plan.mtp_steps > 0 {

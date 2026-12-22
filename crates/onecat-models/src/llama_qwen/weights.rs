@@ -7,11 +7,11 @@ use onecat_ops::DevicePtr;
 use onecat_plan::{ModelConfig, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
 
-use crate::LinearWeight;
 use crate::blocks::{
     DenseMlpWeights, DenseQkvProj, get_tensor_any, get_tensor_opt_any, resolve_dense_mlp,
     resolve_dense_qkv_proj, resolve_linear, resolve_linear_lm_head,
 };
+use onecat_weights::LinearWeight;
 
 pub(super) struct LlamaQwenLayerWeights {
     pub(super) input_layernorm: DevicePtr,

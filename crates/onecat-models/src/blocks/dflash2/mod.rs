@@ -31,7 +31,7 @@ use anyhow::Result;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatKvCodec, PinnedBuf, Session};
 use onecat_plan::KvCodecKind;
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 pub use weights::{detect_dflash2_meta, has_dflash2_weights, parse_dflash2_meta_slice};
 

@@ -9,8 +9,8 @@ use onecat_plan::MlpScratchSlots;
 use onecat_weights::WeightArena;
 
 use super::{Glm5Exec, Glm5Workspace};
-use crate::LinearWeight;
 use crate::blocks::scratch_arena::ScratchArena;
+use onecat_weights::LinearWeight;
 
 /// Per-step activations of a gated MLP, sized for `max_tokens`.
 pub struct Glm5MlpScratch {
