@@ -237,7 +237,8 @@ __device__ __forceinline__ half2 fp8_e4m3_to_half2_pow7_dup(uint8_t b) {
 
 // Convert 4 contiguous linear FP8 E4M3FN bytes [b0, b1, b2, b3] into two
 // half2 pairs (b0/256, b1/256) and (b2/256, b3/256) with zero FP mul.
-// Callers fold * 256.0f into the FP32 block scale.
+// Callers fold * 256.0f (kFp8UnscaledGain) into the FP32 block scale.
+inline constexpr float kFp8UnscaledGain = 256.0f;
 __device__ __forceinline__ void fp8x4_linear_to_half2x2_unscaled(
     uint32_t packed4, half2& h01, half2& h23) {
   constexpr uint32_t kSign = 0x80008000u;

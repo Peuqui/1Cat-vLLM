@@ -32,12 +32,8 @@ namespace {  // internal linkage: every includer holds its own instantiations
 // the K loop advances 128 K per warp.
 inline constexpr int kTcWindowsPerStep = 2;
 
-// The factor fp8x4_linear_to_half2x2_unscaled leaves out (its halves are the
-// E4M3 values divided by it); the kernel folds it into the block scale.
-inline constexpr float kTcUnscaledGain = 256.0f;
-
 // The eight half2 of one 16-K chunk of a weight row (pair p = K 2p, 2p + 1),
-// divided by kTcUnscaledGain.
+// divided by kFp8UnscaledGain.
 struct ChunkPairs {
   half2 p[8];
 };
@@ -164,9 +160,9 @@ __global__ __launch_bounds__(Warps * 32, 16 / Warps) void fp8_block_tc_kernel(
         q[u][tile] = valid ? __ldcs(w_ptr[tile] + 4 * window)
                            : make_uint4(0, 0, 0, 0);
         f_row[u][tile] =
-            valid ? __ldg(s_row[tile] + scale_col) * kTcUnscaledGain : 0.0f;
+            valid ? __ldg(s_row[tile] + scale_col) * kFp8UnscaledGain : 0.0f;
         f_row2[u][tile] =
-            valid ? __ldg(s_row2[tile] + scale_col) * kTcUnscaledGain : 0.0f;
+            valid ? __ldg(s_row2[tile] + scale_col) * kFp8UnscaledGain : 0.0f;
       }
 #pragma unroll
       for (int group = 0; group < TokenGroups; ++group) {
