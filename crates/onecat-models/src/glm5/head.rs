@@ -3,7 +3,9 @@
 // 1Cat-vLLM 2.0.0 — LM head of the last GLM-5.3-Flash pipeline stage: the four mHC streams of the
 // rows that need logits are averaged, normalised with the final norm and projected by the shared
 // `UnifiedLmHead`. The rows are picked from the streams first, so a prefill chunk pays the norm
-// for one row per sequence instead of one per token.
+// for one row per sequence instead of one per token. On a stage of several cards the head is cut
+// by vocabulary rows: each rank holds `vocab_local` of them at `vocab_offset`, and the sampler
+// reads the other slices through the stage's collectives.
 
 use std::ffi::c_void;
 
@@ -33,21 +35,26 @@ pub struct Glm5HeadCapacity {
     pub top1_policy: LmHeadTop1Policy,
 }
 
-/// The single-device `UnifiedLmHead` of the last stage; `glm_head_scratch_bytes` sizes its buffers.
+/// The `UnifiedLmHead` of rank `rank` of the last stage, whose `tp.width` cards hold the vocabulary
+/// in slices of `tp.vocab_local` rows; `glm_head_scratch_bytes` sizes its buffers from the same
+/// `tp`. A stage of one card holds the whole head and is not sharded.
 pub(super) fn lm_head_config(
     vocab_size: i32,
     hidden_size: i32,
     capacity: &Glm5HeadCapacity,
+    tp: &GlmTpDims,
+    rank: usize,
     weight: LmHeadWeight,
 ) -> LmHeadConfig {
+    let vocab_local = tp.vocab_local as i32;
     LmHeadConfig {
-        rank: 0,
-        tp_size: 1,
+        rank,
+        tp_size: tp.width,
         vocab_size,
         hidden_size,
-        vocab_local: vocab_size,
-        vocab_offset: 0,
-        sharded: false,
+        vocab_local,
+        vocab_offset: rank as i32 * vocab_local,
+        sharded: tp.width > 1,
         max_logit_rows: capacity.max_logit_rows,
         max_full_logit_rows: capacity.max_logit_rows,
         max_last_hidden_rows: capacity.max_logit_rows,
@@ -73,34 +80,41 @@ pub struct Glm5Head {
 }
 
 impl Glm5Head {
-    /// Binds `norm.weight` and `lm_head` from the last stage's `arena`.
+    /// Binds `norm.weight` and `lm_head` from the last stage's `arena`: rank `rank` of the `tp.width`
+    /// cards of the stage, whose pack holds the head's slice of `tp.vocab_local` rows.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         sess: &Session,
         arena: &WeightArena,
         cfg: &ModelConfig,
         hc: &Glm5HcSpec,
         capacity: &Glm5HeadCapacity,
+        tp: &GlmTpDims,
+        rank: usize,
         stream: OnecatStream,
     ) -> Result<Self> {
+        if rank >= tp.width {
+            bail!("rank {rank} of a stage of {} cards", tp.width);
+        }
         let hidden = i64::from(hc.hidden_size);
         let norm = bind_tensor(arena, "norm.weight", FP16, &[hidden])?;
         let lm_head = LinearWeight::resolve(arena, "lm_head")?;
         let vocab_size = cfg.vocab_size as i32;
-        if (lm_head.out_features(), lm_head.in_features()) != (vocab_size, hc.hidden_size) {
+        let vocab_local = tp.vocab_local as i32;
+        if (lm_head.out_features(), lm_head.in_features()) != (vocab_local, hc.hidden_size) {
             bail!(
-                "'lm_head' is [{}, {}], expected [{vocab_size}, {}]",
+                "'lm_head' is [{}, {}], expected [{vocab_local}, {}] (slice {rank} of {} of the {vocab_size} rows)",
                 lm_head.out_features(),
                 lm_head.in_features(),
-                hc.hidden_size
+                hc.hidden_size,
+                tp.width
             );
         }
-        // The runtime head still reads the whole vocabulary on one card (`lm_head_config`), so it
-        // is sized as a stage of width 1.
         let bytes = glm_head_scratch_bytes(
             capacity.max_logit_rows,
             hc.hidden_size as usize,
             cfg.vocab_size,
-            &GlmTpDims::new(cfg, 1)?,
+            tp,
         );
         let quarter = sess.alloc_buffer(bytes.quarter)?;
         ops_mem::memcpy_h2d_slice_async(
@@ -121,6 +135,8 @@ impl Glm5Head {
                     vocab_size,
                     hc.hidden_size,
                     capacity,
+                    tp,
+                    rank,
                     LmHeadWeight::Linear(lm_head),
                 ),
                 stream,

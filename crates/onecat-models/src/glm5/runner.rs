@@ -249,6 +249,8 @@ impl Glm5Runner {
                         lm_head_policy: config.lm_head_policy,
                         top1_policy: config.top1_policy,
                     },
+                    &config.tp,
+                    rank,
                     stream,
                 )
             })

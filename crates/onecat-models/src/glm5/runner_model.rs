@@ -124,6 +124,12 @@ impl ModelRunner for Glm5Runner {
         }
     }
 
+    fn lm_head_is_sharded(&self) -> bool {
+        self.head
+            .as_ref()
+            .is_some_and(|head| head.lm_head.is_sharded())
+    }
+
     fn logits_ptr(&self) -> *const c_void {
         self.head
             .as_ref()

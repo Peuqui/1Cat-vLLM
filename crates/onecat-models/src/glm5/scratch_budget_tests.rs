@@ -123,8 +123,9 @@ fn stages_without_a_layer_kind_allocate_no_scratch_for_it() -> Result<()> {
     Ok(())
 }
 
-/// The last stage's head: the `UnifiedLmHead` buffers of the single-device head equal the
-/// planner's term (the other three buffers of `Glm5Head` are allocated from the same function).
+/// The last stage's head: the `UnifiedLmHead` buffers of a rank of a stage of one and of two cards
+/// (the head cut by vocabulary rows, with the gather buffer of the full logits) equal the planner's
+/// term (the other three buffers of `Glm5Head` are allocated from the same function).
 #[test]
 #[ignore = "needs a GPU: run with --ignored"]
 fn lm_head_buffers_match_the_planner() -> Result<()> {
@@ -138,41 +139,44 @@ fn lm_head_buffers_match_the_planner() -> Result<()> {
     };
     // Only the weight's pointer decides that the head is active; it is never read here.
     let weight = sess.alloc_buffer(16)?;
-    let head = UnifiedLmHead::new(
-        &sess,
-        lm_head_config(
-            cfg.vocab_size as i32,
-            cfg.hidden_size as i32,
-            &capacity,
-            LmHeadWeight::RawFp16(onecat_ops::DevicePtr::from_buf(&weight)),
-        ),
-        sess.compute_stream(),
-    )?;
-    let allocated: usize = [
-        &head.d_last_hidden,
-        &head.d_logits,
-        &head.d_full_logits,
-        &head.d_local_max_vals,
-        &head.d_local_max_ids,
-        &head.d_gather_max_vals,
-        &head.d_gather_max_ids,
-        &head.d_local_argmax_packed,
-        &head.d_gather_argmax_packed,
-        &head.d_verify_tokens,
-    ]
-    .iter()
-    .map(|buffer| buffer.len())
-    .sum();
-    assert_eq!(
-        allocated,
-        glm_head_scratch_bytes(
-            rows,
-            cfg.hidden_size,
-            cfg.vocab_size,
-            &GlmTpDims::new(&cfg, 1)?
-        )
-        .lm_head
-    );
+    for width in [1, 2] {
+        let tp = GlmTpDims::new(&cfg, width)?;
+        for rank in 0..width {
+            let head = UnifiedLmHead::new(
+                &sess,
+                lm_head_config(
+                    cfg.vocab_size as i32,
+                    cfg.hidden_size as i32,
+                    &capacity,
+                    &tp,
+                    rank,
+                    LmHeadWeight::RawFp16(onecat_ops::DevicePtr::from_buf(&weight)),
+                ),
+                sess.compute_stream(),
+            )?;
+            assert_eq!(head.is_sharded(), width > 1);
+            let allocated: usize = [
+                &head.d_last_hidden,
+                &head.d_logits,
+                &head.d_full_logits,
+                &head.d_local_max_vals,
+                &head.d_local_max_ids,
+                &head.d_gather_max_vals,
+                &head.d_gather_max_ids,
+                &head.d_local_argmax_packed,
+                &head.d_gather_argmax_packed,
+                &head.d_verify_tokens,
+            ]
+            .iter()
+            .map(|buffer| buffer.len())
+            .sum();
+            assert_eq!(
+                allocated,
+                glm_head_scratch_bytes(rows, cfg.hidden_size, cfg.vocab_size, &tp).lm_head,
+                "width {width} rank {rank}"
+            );
+        }
+    }
     Ok(())
 }
 

@@ -12,6 +12,8 @@ mod feed_forward;
 mod feed_forward_tests;
 mod hc;
 mod head;
+#[cfg(test)]
+mod head_shard_tests;
 mod indexer;
 #[cfg(test)]
 mod indexer_chunk_tests;
