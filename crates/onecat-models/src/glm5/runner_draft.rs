@@ -155,6 +155,7 @@ impl Glm5Draft {
             mask_token_id: None,
             draft_head_mode: DFlash2DraftHeadMode::HotNvfp4OrFp16,
             external_aux_taps: true,
+            rope_rows_per_step: ModelFamily::Glm5Next.dflash2_rope_rows_per_step(),
             mlp_down_row_scale_floor: ModelFamily::Glm5Next.dflash2_mlp_down_row_scale_floor(),
         };
         let engine = SharedDFlash2Engine::init(sess, &arena, &meta, host, stream)?;

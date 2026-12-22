@@ -133,6 +133,7 @@ impl SharedDFlash2Engine {
             p2p_ll,
             can_fused_df_ar,
             use_spec_paged_gqa,
+            rope,
             stream,
         } = p;
         let h = sh.hidden_size;
@@ -200,8 +201,8 @@ impl SharedDFlash2Engine {
             v: self.d_draft_v.as_ptr(),
             q_norm_w: l.q_norm_w.as_ptr(),
             k_norm_w: l.k_norm_w.as_ptr(),
-            cos_sin_cache: sh.cos_sin_cache.as_ptr(),
-            positions: self.df_slot_ptr(1).as_typed_ptr::<i32>(),
+            cos_sin_cache: rope.cos_sin_cache.as_ptr(),
+            positions: rope.positions.as_typed_ptr::<i32>(),
             slot_mapping: self.df_slot_ptr(2).as_typed_ptr::<i32>(),
             k_cache: sh.k_caches[d].as_mut_ptr(),
             v_cache: sh.v_caches[d].as_mut_ptr(),

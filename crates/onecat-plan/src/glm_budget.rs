@@ -19,7 +19,7 @@ use crate::glm_scratch::{
     glm_head_scratch_bytes, glm_stage_scratch_bytes,
 };
 use crate::glm_weights::GlmWeightLayout;
-use crate::model_config::{LayerKind, ModelConfig};
+use crate::model_config::{LayerKind, ModelConfig, ModelFamily};
 use crate::pp_stages::StageShare;
 use crate::spec_drafter::{DrafterPlan, SpecBudget};
 
@@ -222,7 +222,12 @@ fn glm_drafter_bytes(
         drafter.vram_arena_bytes(embed_on_host, max_batch),
         taps + ring
             + drafter
-                .engine_bytes(max_batch, step_tokens, max_context)
+                .engine_bytes(
+                    max_batch,
+                    step_tokens,
+                    max_context,
+                    ModelFamily::Glm5Next.dflash2_rope_rows_per_step(),
+                )
                 .total(),
     )
 }

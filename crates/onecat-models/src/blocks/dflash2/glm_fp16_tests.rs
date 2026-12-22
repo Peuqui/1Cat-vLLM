@@ -42,7 +42,7 @@ fn load_lean(sess: &Session, dir: &Path, meta: &DFlash2Meta) -> Result<WeightAre
     WeightArena::load_rank(sess, None, dir, 0, 1, &load)
 }
 
-fn glm_host(k1: usize) -> DFlash2HostConfig {
+pub(super) fn glm_host(k1: usize) -> DFlash2HostConfig {
     host_config(
         k1,
         KvCodecKind::Fp16,
@@ -50,7 +50,7 @@ fn glm_host(k1: usize) -> DFlash2HostConfig {
     )
 }
 
-fn bytes_of(sess: &Session, buffer: &DeviceBuffer, bytes: usize) -> Result<Vec<u8>> {
+pub(super) fn bytes_of(sess: &Session, buffer: &DeviceBuffer, bytes: usize) -> Result<Vec<u8>> {
     download::<u8>(sess, DevicePtr::from_buf(buffer), bytes)
 }
 
@@ -75,7 +75,7 @@ fn round_bytes(rig: &Rig<'_>, engine: &SharedDFlash2Engine, rows: usize) -> Resu
 }
 
 /// The round of `case` on `engine`: the buffers after the embedding and after every layer.
-fn run_round(
+pub(super) fn run_round(
     rig: &Rig<'_>,
     engine: &mut SharedDFlash2Engine,
     case: &Case,
@@ -92,7 +92,7 @@ fn run_round(
 }
 
 /// Every byte of the context KV of every layer.
-fn context_kv(sess: &Session, engine: &SharedDFlash2Engine) -> Result<Vec<Vec<u8>>> {
+pub(super) fn context_kv(sess: &Session, engine: &SharedDFlash2Engine) -> Result<Vec<Vec<u8>>> {
     let shared = &engine.shared;
     shared
         .k_caches

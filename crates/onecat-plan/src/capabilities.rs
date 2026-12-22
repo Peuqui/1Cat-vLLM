@@ -68,6 +68,10 @@ pub struct ModelCapabilities {
     /// `mlp_down_row_scale_floor` of its `DFlash2HostConfig`). The drafter carries the `down_proj`
     /// output in FP16 as `actual / scale`; a floor of 1 is the plain value.
     pub dflash2_mlp_down_row_scale_floor: f32,
+    /// Whether the family's DFlash2 drafter keeps no cos/sin table of every position and computes
+    /// the rows of a step's positions when the step runs (the `rope_rows_per_step` of its
+    /// `DFlash2HostConfig`): the same bits without `context * head_dim * 4` bytes on the card.
+    pub dflash2_rope_rows_per_step: bool,
 }
 
 impl ModelFamily {
@@ -92,6 +96,7 @@ impl ModelFamily {
                 supports_host_embedding: false,
                 runs_vision_tower: true,
                 dflash2_mlp_down_row_scale_floor: 1.0,
+                dflash2_rope_rows_per_step: false,
             },
             Self::Gemma4 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -110,6 +115,7 @@ impl ModelFamily {
                 supports_host_embedding: false,
                 runs_vision_tower: true,
                 dflash2_mlp_down_row_scale_floor: 1.0,
+                dflash2_rope_rows_per_step: false,
             },
             Self::Qwen4Moe => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -128,6 +134,7 @@ impl ModelFamily {
                 supports_host_embedding: false,
                 runs_vision_tower: true,
                 dflash2_mlp_down_row_scale_floor: 1.0,
+                dflash2_rope_rows_per_step: false,
             },
             Self::DeepseekV41 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -148,6 +155,7 @@ impl ModelFamily {
                 supports_host_embedding: true,
                 runs_vision_tower: true,
                 dflash2_mlp_down_row_scale_floor: 1.0,
+                dflash2_rope_rows_per_step: false,
             },
             Self::Glm5Next => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -175,6 +183,9 @@ impl ModelFamily {
                 // scale of 1 (and 2.3e5 with a window cut) while FP16 ends at 65504. 16 leaves that
                 // headroom.
                 dflash2_mlp_down_row_scale_floor: 16.0,
+                // A table of every position of its context (425 MiB at 870 400 positions) would
+                // come off the cards of the last stage, which bound the context.
+                dflash2_rope_rows_per_step: true,
             },
             Self::Inkling2 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -193,6 +204,7 @@ impl ModelFamily {
                 supports_host_embedding: false,
                 runs_vision_tower: true,
                 dflash2_mlp_down_row_scale_floor: 1.0,
+                dflash2_rope_rows_per_step: false,
             },
             Self::Mistral5 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -211,6 +223,7 @@ impl ModelFamily {
                 supports_host_embedding: false,
                 runs_vision_tower: true,
                 dflash2_mlp_down_row_scale_floor: 1.0,
+                dflash2_rope_rows_per_step: false,
             },
             Self::MuseGlimmer => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -231,6 +244,7 @@ impl ModelFamily {
                 supports_host_embedding: false,
                 runs_vision_tower: true,
                 dflash2_mlp_down_row_scale_floor: 1.0,
+                dflash2_rope_rows_per_step: false,
             },
         }
     }
@@ -293,6 +307,11 @@ impl ModelFamily {
     #[inline]
     pub const fn dflash2_mlp_down_row_scale_floor(self) -> f32 {
         self.capabilities().dflash2_mlp_down_row_scale_floor
+    }
+
+    #[inline]
+    pub const fn dflash2_rope_rows_per_step(self) -> bool {
+        self.capabilities().dflash2_rope_rows_per_step
     }
 
     #[inline]
@@ -565,6 +584,10 @@ mod tests {
             ModelFamily::Qwen35Dense.dflash2_mlp_down_row_scale_floor(),
             1.0
         );
+        // Only the GLM drafter gives up the table of every position.
+        assert!(ModelFamily::Glm5Next.dflash2_rope_rows_per_step());
+        assert!(!ModelFamily::Qwen35Dense.dflash2_rope_rows_per_step());
+        assert!(!ModelFamily::MuseGlimmer.dflash2_rope_rows_per_step());
 
         let ink = ModelFamily::Inkling2.capabilities();
         assert!(ink.supports_decode_lookahead);

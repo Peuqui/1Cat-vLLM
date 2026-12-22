@@ -15,7 +15,7 @@ use crate::glm_weights::GlmWeightLayout;
 use crate::pp_stages::StageShare;
 use crate::spec_drafter::{DraftRowProjection, DrafterPlan, DrafterRankDims, SpecBudget};
 use crate::stage_layout::StageLayout;
-use crate::{ModelConfig, VramBudget};
+use crate::{ModelConfig, ModelFamily, VramBudget};
 
 const MIB: u64 = 1024 * 1024;
 const MTP_STEPS: usize = 6;
@@ -58,6 +58,9 @@ pub(crate) fn drafter_cut_for(width: usize) -> DrafterPlan {
 /// The context the test budgets are sized for.
 pub(crate) const MAX_CONTEXT: usize = 8192;
 
+/// Where the GLM drafter's cos/sin rows come from, as its runner sets it.
+const ROPE_PER_STEP: bool = ModelFamily::Glm5Next.dflash2_rope_rows_per_step();
+
 /// What the engine and the runner of this drafter allocate on a card that holds `kv` and `q`
 /// values of K/V and Q heads and an FFN of `ffn`, without the selector: every buffer by its shape,
 /// for a round of 8 rows (the anchor and 7 drafts), steps of `STEP_TOKENS` and `context` positions.
@@ -97,8 +100,9 @@ fn engine_by_hand(kv: u64, q: u64, ffn: u64, context: u64) -> u64 {
                 + (q / 128) * h
                 + (ffn / 128) * h)
             + groups * 5 * 2 * kv);
-    // The cos/sin rows of every position: 128 FP32 values.
-    let rope = context * 128 * 4;
+    // The cos/sin rows of a step and of the round, 128 FP32 values each, and a row number (i32)
+    // per row of the longer of the two: the GLM drafter keeps no table of every position.
+    let rope = (STEP_TOKENS + 8) * 128 * 4 + STEP_TOKENS * 4;
     // The runner: a 128 MiB workspace, an i32 per page of 16 positions and one for the padding
     // page, and the positions and ring rows of a commit.
     let runner = 128 * MIB + (context.div_ceil(16) + 1) * 4 + 2 * STEP_TOKENS * 4;
@@ -377,32 +381,41 @@ fn a_card_of_a_last_stage_of_two_pays_for_its_share_of_the_drafter() {
     assert_eq!(alone - (taps + ring + engine), saved);
 }
 
-/// The drafter keeps cos/sin rows for every position of the context and a page-table entry for
-/// every 16 of them, so a longer context costs the last stage those bytes.
+/// The GLM drafter keeps a page-table entry for every 16 positions of the context, so a longer
+/// context costs the last stage those bytes. Its cos/sin rows are those of a step, the same at
+/// every context; a drafter that keeps the table of every position pays 128 FP32 values for each.
 #[test]
-fn the_drafters_position_table_and_page_table_grow_with_the_context() {
+fn the_drafters_page_table_grows_with_the_context_and_its_position_rows_do_not() {
     let cost_at = |max_context: usize| {
         let (without, _) = stage_budget_ctx(max_context, last_stage(), None);
         let (with, _) = stage_budget_ctx(max_context, last_stage(), Some(&drafter()));
         with.activation_workspace_bytes - without.activation_workspace_bytes
     };
-    // 800 000 - 8192 positions of 128 FP32 values, and 50 000 - 512 pages of one i32.
+    // 50 000 - 512 pages of one i32.
+    assert_eq!(cost_at(800_000) - cost_at(MAX_CONTEXT), (50_000 - 512) * 4);
+    let rope_rows = |max_context: usize, per_step: bool| {
+        drafter()
+            .engine_bytes(1, 1024, max_context, per_step)
+            .rope_rows
+    };
+    // A step of 1024 positions and a round of 8 rows, and the row numbers of the step.
+    assert_eq!(rope_rows(800_000, true), (1024 + 8) * 128 * 4 + 1024 * 4);
+    assert_eq!(rope_rows(MAX_CONTEXT, true), rope_rows(800_000, true));
+    // A round longer than a step numbers its own rows.
     assert_eq!(
-        cost_at(800_000) - cost_at(MAX_CONTEXT),
-        (800_000 - 8192) * 128 * 4 + (50_000 - 512) * 4
+        drafter().engine_bytes(1, 4, MAX_CONTEXT, true).rope_rows,
+        (4 + 8) * 128 * 4 + 8 * 4
     );
-    // The table alone at 800 000 positions.
-    assert_eq!(
-        drafter().engine_bytes(1, 1024, 800_000).rope_table,
-        409_600_000
-    );
+    // The table of every position.
+    assert_eq!(rope_rows(800_000, false), 409_600_000);
+    assert_eq!(rope_rows(MAX_CONTEXT, false), 8192 * 128 * 4);
 }
 
 /// The INT8 copies of the projections are counted buffer by buffer: 1120 MiB of codes and 17.5 MiB
 /// of scales on one card, of which the ten convolution projections hold 40 MiB and 0.625 MiB.
 #[test]
 fn the_int8_copies_of_every_projection_are_counted() {
-    let bytes = drafter().engine_bytes(1, 1024, MAX_CONTEXT);
+    let bytes = drafter().engine_bytes(1, 1024, MAX_CONTEXT, ROPE_PER_STEP);
     assert_eq!(bytes.int8_codes, 1120 * MIB);
     assert_eq!(bytes.int8_scales, 35 * MIB / 2);
     // With one coefficient per side a convolution projection has 2 outputs, no multiple of 32:
@@ -412,7 +425,7 @@ fn the_int8_copies_of_every_projection_are_counted() {
         conv_group_size: 4096,
         ..drafter()
     };
-    let without = one_coefficient.engine_bytes(1, 1024, MAX_CONTEXT);
+    let without = one_coefficient.engine_bytes(1, 1024, MAX_CONTEXT, ROPE_PER_STEP);
     assert_eq!(bytes.int8_codes - without.int8_codes, 40 * MIB);
     assert_eq!(bytes.int8_codes - without.int8_codes, 10 * 1024 * 4096);
     assert_eq!(bytes.int8_scales - without.int8_scales, 10 * 32 * 1024 * 2);
@@ -427,7 +440,7 @@ fn the_selector_is_counted_only_when_the_pack_carries_one() {
     assert_eq!(SELECTOR_BYTES, 11_648);
     assert_eq!(drafter().selector_bytes(1), SELECTOR_BYTES);
     assert_eq!(plain.selector_bytes(1), 0);
-    let engine = |plan: &DrafterPlan| plan.engine_bytes(1, 1024, MAX_CONTEXT);
+    let engine = |plan: &DrafterPlan| plan.engine_bytes(1, 1024, MAX_CONTEXT, ROPE_PER_STEP);
     assert_eq!(engine(&drafter()).selector, SELECTOR_BYTES);
     assert_eq!(
         engine(&drafter()).total() - engine(&plain).total(),

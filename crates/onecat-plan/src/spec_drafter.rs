@@ -306,11 +306,14 @@ impl DrafterPlan {
     /// positions. The taps themselves are the stage's own (`DFlash2HostConfig::external_aux_taps`)
     /// and the KV ring is `ring_kv_bytes`. The rows of a round are those of the checkpoint's
     /// block, so a run of fewer drafts per round is counted with a few rows more than it holds.
+    /// `rope_rows_per_step` is the engine's `DFlash2HostConfig::rope_rows_per_step`
+    /// (`ModelFamily::dflash2_rope_rows_per_step`).
     pub fn engine_bytes(
         &self,
         max_batch: usize,
         max_step_tokens: usize,
         max_context: usize,
+        rope_rows_per_step: bool,
     ) -> DrafterEngineBytes {
         let h = self.hidden_size;
         let seqs = max_batch.max(1);
@@ -353,6 +356,13 @@ impl DrafterPlan {
         let runner = DRAFT_WORKSPACE_BYTES
             + blocks_for_context(max_context, DRAFT_RING_PAGE) * 4
             + 2 * max_step_tokens * 4;
+        let rope_row = self.head_dim * 4;
+        let rope_rows = if rope_rows_per_step {
+            // The rows of a step and of a round, and the row numbers of the longer of the two.
+            (max_step_tokens + rows) * rope_row + max_step_tokens.max(rows) * 4
+        } else {
+            max_context * rope_row
+        };
         DrafterEngineBytes {
             taps: ((taps + 1) * max_step_tokens * h * 2) as u64,
             step_kv: (max_step_tokens * kv_dim * 4 + all_layer_ctx_kv) as u64,
@@ -360,7 +370,7 @@ impl DrafterPlan {
             round_scratch: round_scratch as u64,
             int8_codes,
             int8_scales,
-            rope_table: (max_context * self.head_dim * 4) as u64,
+            rope_rows: rope_rows as u64,
             selector: self.selector_bytes(max_batch),
             runner: runner as u64,
         }
@@ -496,8 +506,9 @@ pub struct DrafterEngineBytes {
     pub int8_codes: u64,
     /// The scales of those codes.
     pub int8_scales: u64,
-    /// The cos/sin rows of every position of the context.
-    pub rope_table: u64,
+    /// The cos/sin rows: of every position of the context, or of a step and of a round with their
+    /// row numbers.
+    pub rope_rows: u64,
     /// The candidate selector's buffers.
     pub selector: u64,
     /// The runner's workspace, page table and commit lists.
@@ -512,7 +523,7 @@ impl DrafterEngineBytes {
             + self.round_scratch
             + self.int8_codes
             + self.int8_scales
-            + self.rope_table
+            + self.rope_rows
             + self.selector
             + self.runner
     }

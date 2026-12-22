@@ -13,7 +13,7 @@ use onecat_ops::{
 use crate::blocks::UnifiedLmHead;
 
 use super::forward::DFLASH2_G4_LONG_CTX_THRESHOLD;
-use super::{DFlash2DraftHeadMode, SharedDFlash2Engine};
+use super::{DFlash2DraftHeadMode, SharedDFlash2Engine, StepRope};
 
 /// Values one draft forward shares between the embedding, every layer and the head.
 pub(super) struct DraftPass<'a> {
@@ -31,6 +31,8 @@ pub(super) struct DraftPass<'a> {
     pub(super) p2p_ll: Option<&'a P2pLlHandle>,
     pub(super) can_fused_df_ar: bool,
     pub(super) use_spec_paged_gqa: bool,
+    /// The cos/sin rows of the round's positions, as the layers read them.
+    pub(super) rope: StepRope,
     pub(super) stream: OnecatStream,
 }
 
@@ -110,14 +112,24 @@ impl SharedDFlash2Engine {
             p2p_ll,
             can_fused_df_ar,
             use_spec_paged_gqa,
+            rope: sh
+                .rope
+                .step(self.df_slot_ptr(1), self.d_draft_rope_rows.as_ref())?,
             stream,
         })
     }
 
-    /// Embeds the query block `[anchor, mask_1..mask_{active_k}]` -> FP32 residual + layer 0 norm.
+    /// Embeds the query block `[anchor, mask_1..mask_{active_k}]` -> FP32 residual + layer 0 norm,
+    /// and computes the cos/sin rows of its positions where the engine keeps no table of them.
     pub(super) fn draft_embed(&self, p: &DraftPass<'_>, embed_tokens: DevicePtr) -> Result<()> {
         let sh = &self.shared;
         let h = sh.hidden_size;
+        sh.rope.fill_step(
+            self.df_slot_ptr(1),
+            p.num_tokens,
+            self.d_draft_rope_rows.as_ref(),
+            p.stream,
+        )?;
         ops_tensor::embedding_lookup_fp16(
             self.df_slot_ptr(0),
             embed_tokens,

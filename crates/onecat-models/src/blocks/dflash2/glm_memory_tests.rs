@@ -68,6 +68,10 @@ fn engine_buffers(engine: &SharedDFlash2Engine) -> DrafterEngineBytes {
         ]);
     }
     let copies = || copies.iter().filter_map(|copy| copy.as_ref());
+    let step_rope_rows: Vec<&DeviceBuffer> = [&engine.d_ctx_rope_rows, &engine.d_draft_rope_rows]
+        .into_iter()
+        .flatten()
+        .collect();
     DrafterEngineBytes {
         taps: bytes_of(&[&engine.d_aux_cat, &engine.d_ctx_hidden]),
         step_kv: bytes_of(&[&engine.d_draft_k, &engine.d_draft_v, &engine.d_ctx_kv_all]),
@@ -94,14 +98,15 @@ fn engine_buffers(engine: &SharedDFlash2Engine) -> DrafterEngineBytes {
         ]),
         int8_codes: copies().map(|copy| copy.codes.len() as u64).sum(),
         int8_scales: copies().map(|copy| copy.scales_f16.len() as u64).sum(),
-        rope_table: shared.cos_sin_cache.len() as u64,
+        rope_rows: shared.rope.device_bytes() as u64 + bytes_of(&step_rope_rows),
         selector: 0,
         runner: 0,
     }
 }
 
 /// Every buffer the engine allocates for the GLM drafter is one the planner counts, with the same
-/// bytes: the taps of the stage, a round of the checkpoint's block, and two context lengths.
+/// bytes: the taps of the stage, a round of the checkpoint's block, two context lengths, and the
+/// cos/sin rows as a table of the context and as the rows of a step.
 #[test]
 #[ignore = "needs GLM_DFLASH2_PACK_DIR and GLM_CHECKPOINT_DIR (packed GLM drafter and target checkpoint); run with --ignored"]
 fn the_planner_counts_every_buffer_of_the_engine() -> Result<()> {
@@ -110,7 +115,13 @@ fn the_planner_counts_every_buffer_of_the_engine() -> Result<()> {
     let stream = sess.compute_stream();
     let (arena, meta) = load_pack(&sess, &pack)?;
     let plan = plan_of(&meta)?;
-    for max_pos in [4096usize, 800_000] {
+    let mut rope_bytes = Vec::new();
+    for (max_pos, rope_rows_per_step) in [
+        (4096usize, false),
+        (800_000, false),
+        (4096, true),
+        (800_000, true),
+    ] {
         let mut host = host_config(
             meta.block_size,
             KvCodecKind::Fp16,
@@ -118,18 +129,24 @@ fn the_planner_counts_every_buffer_of_the_engine() -> Result<()> {
         );
         host.external_aux_taps = true;
         host.max_pos = max_pos;
+        host.rope_rows_per_step = rope_rows_per_step;
         let free_before = device_free_vram(sess.device_id())?;
         let engine = SharedDFlash2Engine::init(&sess, &arena, &meta, host, stream)?;
         let taken = free_before - device_free_vram(sess.device_id())?;
         assert!(engine.d_aux_taps.is_empty());
 
-        let planned = plan.engine_bytes(1, STEP_TOKENS, max_pos);
+        let planned = plan.engine_bytes(1, STEP_TOKENS, max_pos, rope_rows_per_step);
         let counted = DrafterEngineBytes {
             selector: 0,
             runner: 0,
             ..planned
         };
-        assert_eq!(engine_buffers(&engine), counted, "context {max_pos}");
+        assert_eq!(
+            engine_buffers(&engine),
+            counted,
+            "context {max_pos}, rows per step {rope_rows_per_step}"
+        );
+        rope_bytes.push(counted.rope_rows);
 
         // What the driver reports for the engine: the counted buffers, the KV of the test's own
         // ring and the selector's buffers, each rounded up by the allocator.
@@ -141,6 +158,13 @@ fn the_planner_counts_every_buffer_of_the_engine() -> Result<()> {
         );
         assert!(taken >= counted.total() + ring);
     }
+    // The table grows with the context, the rows of a step do not.
+    let head_dim = meta.head_dim as u64;
+    assert_eq!(
+        rope_bytes[1] - rope_bytes[0],
+        (800_000 - 4096) * head_dim * 4
+    );
+    assert_eq!(rope_bytes[2], rope_bytes[3]);
     Ok(())
 }
 

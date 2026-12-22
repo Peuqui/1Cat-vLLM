@@ -19,10 +19,10 @@ use super::glm_tests::{
 use crate::glm5::test_support::upload;
 
 const WARMUP: usize = 20;
-const RUNS: usize = 200;
+pub(super) const RUNS: usize = 200;
 
 /// Mean replay time of the graph `key` in microseconds.
-fn replay_us(sess: &Session, graphs: &GraphCache, key: u64) -> Result<f32> {
+pub(super) fn replay_us(sess: &Session, graphs: &GraphCache, key: u64) -> Result<f32> {
     let stream = sess.compute_stream();
     for _ in 0..WARMUP {
         graphs.launch(key, stream)?;
@@ -38,7 +38,7 @@ fn replay_us(sess: &Session, graphs: &GraphCache, key: u64) -> Result<f32> {
     Ok(Event::elapsed_us(&start, &end)? / RUNS as f32)
 }
 
-fn capture(
+pub(super) fn capture(
     sess: &Session,
     graphs: &GraphCache,
     key: u64,

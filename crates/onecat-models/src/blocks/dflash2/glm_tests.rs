@@ -185,6 +185,7 @@ pub(super) fn host_config(
         target_layer_ids: None,
         mask_token_id: None,
         external_aux_taps: false,
+        rope_rows_per_step: ModelFamily::Glm5Next.dflash2_rope_rows_per_step(),
         draft_head_mode: DFlash2DraftHeadMode::HotNvfp4OrFp16,
         mlp_down_row_scale_floor: down_row_scale_floor,
     }

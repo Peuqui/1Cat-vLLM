@@ -10,7 +10,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{DevicePtr, stream_sync};
 use onecat_plan::{
     DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DraftRowProjection, DrafterPlan, DrafterRankDims,
-    GLM5_DRAFTER_EMBEDDING, KvCodecKind, blocks_for_context, test_env,
+    GLM5_DRAFTER_EMBEDDING, KvCodecKind, ModelFamily, blocks_for_context, test_env,
 };
 use onecat_weights::WeightArena;
 
@@ -90,6 +90,7 @@ fn glm_drafter_cut_for(width: usize) -> (DrafterPlan, DFlash2Meta) {
 fn the_planned_engine_bytes_hold_what_the_engines_estimate_counts() {
     const MAX_CONTEXT: usize = 8192;
     const ESTIMATE_MARGIN: u64 = 64 << 20;
+    const ROPE_PER_STEP: bool = ModelFamily::Glm5Next.dflash2_rope_rows_per_step();
     // One card, stages of two and four cards, and more cards than the drafter has KV heads.
     for width in [1, 2, 4, 16] {
         let (plan, meta) = glm_drafter_cut_for(width);
@@ -97,7 +98,7 @@ fn the_planned_engine_bytes_hold_what_the_engines_estimate_counts() {
         let conv_cols = 2 * 2 * (hidden / 16);
         let conv_codes = (meta.num_layers * 2 * conv_cols * hidden) as u64;
         for (max_batch, max_step_tokens) in [(1, 64), (1, 1024), (2, 1024), (4, 2048)] {
-            let bytes = plan.engine_bytes(max_batch, max_step_tokens, MAX_CONTEXT);
+            let bytes = plan.engine_bytes(max_batch, max_step_tokens, MAX_CONTEXT, ROPE_PER_STEP);
             let anchor_mask_rows = (max_batch * hidden * 2) as u64;
             assert_eq!(
                 bytes.taps
@@ -133,11 +134,11 @@ fn the_planned_engine_bytes_hold_what_the_engines_estimate_counts() {
         }
     }
     // A card of a stage of two holds less than one card alone, and more than half of it: the
-    // taps, the tap projection's copy, the position table and the workspace do not divide.
+    // taps, the tap projection's copy and the workspace do not divide.
     let total = |width| {
         glm_drafter_cut_for(width)
             .0
-            .engine_bytes(1, 1024, MAX_CONTEXT)
+            .engine_bytes(1, 1024, MAX_CONTEXT, ROPE_PER_STEP)
             .total()
     };
     let (whole, half) = (total(1), total(2));

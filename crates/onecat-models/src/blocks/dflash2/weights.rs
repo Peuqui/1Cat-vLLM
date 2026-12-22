@@ -6,7 +6,6 @@ use std::ptr;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
-use onecat_ops::attention as ops_attn;
 use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{
@@ -22,7 +21,8 @@ use crate::LinearWeight;
 use super::draft_row::DraftRowWeight;
 use super::{
     DFLASH2_LEGACY_META_LEN, DFLASH2_MAX_TARGETS, DFlash2HostConfig, DFlash2LayerWeights,
-    DFlash2Meta, DFlash2Shared, PackedM8Weight, SharedDFlash2Engine, df_kv_buffer_layout,
+    DFlash2Meta, DFlash2Rope, DFlash2Shared, PackedM8Weight, SharedDFlash2Engine,
+    df_kv_buffer_layout,
 };
 
 /// Returns `true` when `arena` contains packed DFlash2 weights (`dflash2.meta` or `dflash2.config_meta`
@@ -297,15 +297,18 @@ impl SharedDFlash2Engine {
         }
 
         let rope_theta = meta.rope_theta.unwrap_or(host.rope_theta);
-        let df_cos_sin = sess.alloc_buffer(host.max_pos * (df_head_dim as usize) * 4)?;
-        ops_attn::rope_init_fp64_cache(
-            DeviceMutPtr::from_buf(&df_cos_sin),
-            host.max_pos as i32,
+        // A context step has up to `max_step_tokens` positions, a round up to `max_df_toks`.
+        let rope = DFlash2Rope::init(
+            sess,
+            host.rope_rows_per_step,
+            host.max_pos,
+            host.max_step_tokens.max(max_df_toks),
             df_head_dim,
             rope_theta,
-            1.0,
             stream,
         )?;
+        let d_ctx_rope_rows = rope.alloc_step_rows(sess, host.max_step_tokens)?;
+        let d_draft_rope_rows = rope.alloc_step_rows(sess, max_df_toks)?;
 
         let (df_kv_bytes, df_scale_off, df_scale_bytes) = df_kv_buffer_layout(
             host.total_kv_blocks,
@@ -426,7 +429,7 @@ impl SharedDFlash2Engine {
             hidden_norm: DevicePtr::from_raw(hidden_norm),
             final_norm: DevicePtr::from_raw(df_final_norm),
             layers: df_layers,
-            cos_sin_cache: df_cos_sin,
+            rope,
             k_caches: df_k_caches,
             v_caches: df_v_caches,
             df_kv_bytes,
@@ -465,6 +468,8 @@ impl SharedDFlash2Engine {
             d_aux_cat,
             d_ctx_hidden,
             d_ctx_kv_all,
+            d_ctx_rope_rows,
+            d_draft_rope_rows,
             meta_slot_elems,
             d_df_meta_slab: sess.alloc_zeroed(5 * meta_slot_elems * 4, stream)?,
             h_df_meta_slab,
