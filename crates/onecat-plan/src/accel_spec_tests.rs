@@ -731,7 +731,7 @@ fn a_glm_stage_pack_finds_its_dflash2_drafter_in_the_sidecar() {
     );
     let config = EngineConfig {
         pack_dir: stage.clone(),
-        ..crate::fixtures::pp_config(&[v100_32gb(0), v100_32gb(1)])
+        ..crate::fixtures::pp_config(&[v100_32gb(0), v100_32gb(1)]).unwrap()
     };
     let model_cfg = crate::fixtures::glm_config().unwrap();
     assert!(

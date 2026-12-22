@@ -19,7 +19,7 @@ fn runner_config_follows_the_pp5_plan_of_five_cards() -> Result<()> {
         // One planner prices the V100 and the RTX stages, which no single backend library serves.
         strict_plan: false,
         enable_prefix_cache: false,
-        ..pp_config(&cards)
+        ..pp_config(&cards).unwrap()
     };
     let plan = SM70ExecutionPlan::resolve(&config, &cards, &glm_config()?)?;
     let stages = plan.pp_stages.as_ref().expect("pipeline plan");
@@ -51,7 +51,7 @@ fn runner_config_takes_the_snapshot_slots_and_refuses_what_it_does_not_serve() -
         gpu_memory_util: 0.97,
         // One planner prices the V100 and the RTX stages, which no single backend library serves.
         strict_plan: false,
-        ..pp_config(&cards)
+        ..pp_config(&cards).unwrap()
     };
     let mut plan = SM70ExecutionPlan::resolve(&config, &cards, &glm_config()?)?;
     assert!(plan.enable_prefix_cache);
@@ -79,7 +79,7 @@ fn runner_config_takes_the_draft_length_and_sizes_the_verify_step() -> Result<()
         // One planner prices the V100 and the RTX stages, which no single backend library serves.
         strict_plan: false,
         enable_prefix_cache: false,
-        ..pp_config(&cards)
+        ..pp_config(&cards).unwrap()
     };
     let mut plan = SM70ExecutionPlan::resolve(&config, &cards, &glm_config()?)?;
     plan.mtp_steps = 3;
@@ -104,7 +104,7 @@ fn planner_and_runner_share_one_max_batch() -> Result<()> {
             gpu_memory_util: 0.97,
             // One planner prices the V100 and the RTX stages, which no single backend library serves.
             strict_plan: false,
-            ..pp_config(&cards)
+            ..pp_config(&cards).unwrap()
         };
         let plan = SM70ExecutionPlan::resolve(&config, &cards, &glm_config()?)?;
         assert_eq!(plan.max_concurrency, max_concurrency);

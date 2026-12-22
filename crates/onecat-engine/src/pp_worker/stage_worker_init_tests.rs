@@ -26,7 +26,10 @@ mod loaded_stage_blocks {
             enable_prefix_cache: false,
             // One planner prices the V100 and the RTX stages, which no single backend library serves.
             strict_plan: false,
-            ..pp_config(&five_cards()).for_stage(pp_stage).unwrap()
+            ..pp_config(&five_cards())
+                .unwrap()
+                .for_stage(pp_stage)
+                .unwrap()
         }
     }
 

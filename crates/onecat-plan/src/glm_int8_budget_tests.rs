@@ -116,7 +116,7 @@ fn glm_pp5_block_counts_on_three_v100_and_two_rtx_cards() {
             enable_prefix_cache: false,
             // One planner prices the V100 and the RTX stages, which no single backend library serves.
             strict_plan: false,
-            ..pp_config(&cards)
+            ..pp_config(&cards).unwrap()
         };
         SM70ExecutionPlan::resolve(&config, &cards, &cfg).unwrap()
     };

@@ -82,7 +82,7 @@ fn stage_budget_embed(
     let mut config = EngineConfig {
         max_concurrency: 1,
         max_context: 8192,
-        ..pp_config(&[v100(0), v100(1)])
+        ..pp_config(&[v100(0), v100(1)]).unwrap()
     };
     config.host_memory.embed_on_host = embed_on_host;
     let spec = SpecBudget::new(SpecAccelPolicy::DFlash2Parallel, MTP_STEPS).with_drafter(plan);
@@ -224,7 +224,7 @@ fn without_a_drafter_the_budget_is_unchanged() {
     let config = EngineConfig {
         max_concurrency: 1,
         max_context: 8192,
-        ..pp_config(&[v100(0), v100(1)])
+        ..pp_config(&[v100(0), v100(1)]).unwrap()
     };
     let again = glm_budget::glm_stage_budget(
         &config,

@@ -53,7 +53,7 @@ fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
         enable_prefix_cache: false,
         // One planner prices the V100 and the RTX stages, which no single backend library serves.
         strict_plan: false,
-        ..pp_config(&cards)
+        ..pp_config(&cards).unwrap()
     };
     let plan = SM70ExecutionPlan::resolve(&config, &cards, &glm_config().unwrap()).unwrap();
     let pp = plan.pp_stages.as_ref().expect("pipeline plan");
@@ -97,7 +97,7 @@ fn glm_stage_without_mla_layer_never_limits_the_block_pool() {
     let cfg = glm_config().unwrap();
     let config = EngineConfig {
         max_concurrency: 4,
-        ..pp_config(&[v100(0), v100(1)])
+        ..pp_config(&[v100(0), v100(1)]).unwrap()
     };
     let budget = glm_budget::glm_stage_budget(
         &config,
@@ -126,7 +126,7 @@ fn glm_stage_budget_reserves_the_indexer_score_buffer() {
     let cfg = glm_config().unwrap();
     let config = EngineConfig {
         max_concurrency: 4,
-        ..pp_config(&[v100(0), v100(1)])
+        ..pp_config(&[v100(0), v100(1)]).unwrap()
     };
     let budget = glm_budget::glm_stage_budget(
         &config,
@@ -184,7 +184,7 @@ fn five_card_plan(prefill_chunk: usize) -> anyhow::Result<SM70ExecutionPlan> {
             embed_on_host: true,
             ..crate::config::HostMemory::default()
         },
-        ..pp_config(&cards)
+        ..pp_config(&cards).unwrap()
     };
     SM70ExecutionPlan::resolve(&config, &cards, &glm_config()?)
 }
@@ -218,7 +218,7 @@ fn glm_pp5_halves_the_prefill_chunk_past_a_step_that_frees_no_block() {
             prefill_chunk,
             enable_prefix_cache: false,
             strict_plan: false,
-            ..pp_config(&cards)
+            ..pp_config(&cards).unwrap()
         };
         SM70ExecutionPlan::resolve(&config, &cards, &model).unwrap()
     };
@@ -279,7 +279,7 @@ fn glm_without_pipeline_stages_is_refused() {
     let config = EngineConfig {
         enable_prefix_cache: false,
         strict_plan: false,
-        ..pp_config(&cards)
+        ..pp_config(&cards).unwrap()
     };
     assert_eq!(config.pp_size(), 1);
     let err = SM70ExecutionPlan::resolve(&config, &cards, &glm_config().unwrap()).unwrap_err();
@@ -296,7 +296,7 @@ fn a_plan_without_room_for_kv_names_the_stage_and_its_card() {
         gpu_memory_util: 0.93,
         enable_prefix_cache: false,
         strict_plan: false,
-        ..pp_config(&cards)
+        ..pp_config(&cards).unwrap()
     };
     let err = SM70ExecutionPlan::resolve(&config, &cards, &glm_config().unwrap())
         .unwrap_err()
@@ -351,7 +351,7 @@ fn glm_stage_budget_counts_the_kda_verify_recordings() {
     let cfg = glm_config().unwrap();
     let config = EngineConfig {
         max_concurrency: 4,
-        ..pp_config(&[v100(0), v100(1)])
+        ..pp_config(&[v100(0), v100(1)]).unwrap()
     };
     let share = StageShare {
         first_layer: 10,

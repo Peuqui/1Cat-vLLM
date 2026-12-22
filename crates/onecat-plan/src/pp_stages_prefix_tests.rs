@@ -20,7 +20,7 @@ fn glm_plan_keeps_the_prefix_cache_and_pays_for_it_in_blocks() {
         gpu_memory_util: 0.97,
         // The five cards mix Volta and Turing; the test library serves one architecture.
         strict_plan: false,
-        ..pp_config(&cards)
+        ..pp_config(&cards).unwrap()
     };
     assert!(config.enable_prefix_cache);
     let glm = SM70ExecutionPlan::resolve(&config, &cards, &glm_config().unwrap()).unwrap();
@@ -47,7 +47,7 @@ fn glm_stage_budget_has_no_snapshots_without_prefix_cache() {
     let cfg = glm_config().unwrap();
     let config = EngineConfig {
         max_concurrency: 4,
-        ..pp_config(&[v100(0), v100(1)])
+        ..pp_config(&[v100(0), v100(1)]).unwrap()
     };
     let share = StageShare {
         first_layer: 10,
@@ -104,7 +104,7 @@ fn five_card_config(
             ..Default::default()
         },
         enable_prefix_cache,
-        ..pp_config(&five_cards())
+        ..pp_config(&five_cards()).unwrap()
     }
 }
 
@@ -133,7 +133,7 @@ fn blocks_with_slots(slots: usize) -> usize {
             embed_on_host: true,
             ..Default::default()
         },
-        ..pp_config(&cards)
+        ..pp_config(&cards).unwrap()
     };
     let selected: Vec<&DeviceInfo> = cards.iter().collect();
     let (plan, _, _) = plan_stages(
@@ -228,7 +228,7 @@ fn glm_snapshot_slots_cost_the_stages_exactly_their_kda_state() {
             embed_on_host: true,
             ..Default::default()
         },
-        ..pp_config(&five_cards())
+        ..pp_config(&five_cards()).unwrap()
     };
     let cards = five_cards();
     let selected: Vec<&DeviceInfo> = cards.iter().collect();
@@ -270,7 +270,7 @@ fn glm_stage_without_a_kda_layer_fails_loudly_with_the_prefix_cache() {
     let config = EngineConfig {
         max_concurrency: 1,
         gpu_memory_util: 0.97,
-        ..pp_config(&cards)
+        ..pp_config(&cards).unwrap()
     };
     let selected: Vec<&DeviceInfo> = cards.iter().collect();
     let plan_with = |prefix_slots: usize| {

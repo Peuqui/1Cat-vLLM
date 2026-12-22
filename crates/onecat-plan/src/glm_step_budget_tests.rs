@@ -14,7 +14,7 @@ fn stage_workspace(max_context: usize, prefill_chunk: usize, max_concurrency: us
     let config = EngineConfig {
         max_concurrency,
         max_context,
-        ..pp_config(&[v100(0), v100(1)])
+        ..pp_config(&[v100(0), v100(1)]).unwrap()
     };
     let share = StageShare {
         first_layer: 10,
