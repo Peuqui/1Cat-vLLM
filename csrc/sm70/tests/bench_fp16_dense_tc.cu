@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.3.0 — FP16 decode GEMM of 1..8 tokens (SM70 / SM75 real silicon): check and benchmark.
+// 1Cat-vLLM 2.3.0 — FP16 GEMM of 1..8 decode tokens and of prefill rows up to 1024 (SM70 / SM75
+// real silicon): check and benchmark.
 //
 // onecat_gemm_fp16 over the FP16 projections of the models (Qwen4-35B-A3B, DeepSeek-V4.1,
-// GLM-5.3, Qwen3.8-27B, a dense layer) at M = 1..8 rows: every call is judged against a double
+// GLM-5.3, Qwen3.8-27B, a dense layer) at M = 1..8 and 9..1024 rows: every call of up to eight
+// rows, and every larger call the tensor cores serve (`judged_route`), is judged against a double
 // precision host reference (half an FP16 ulp of every result for FP16 output, the FP32
 // accumulation for FP32 output), and timed as a CUDA graph of calls over rotating copies of the
 // weights (the weight stream, not the L2, is what the decode GEMM costs).
@@ -17,6 +19,7 @@
 #include "onecat/ops.h"
 #include "onecat/runtime.h"
 #include "onecat/types.h"
+#include "kernels/gemm/fp16_dense_tc.h"
 #include "runtime/internal.hpp"
 
 #include <cuda_fp16.h>
@@ -57,7 +60,11 @@ namespace {
 
 constexpr int kRounds = 6;
 constexpr int kReplays = 15;
+// Calls of a timed graph: kCallsPerGraph, fewer for a call of more than kProductsPerGraph / 84
+// products (M * N * K), down to kMinCallsPerGraph.
 constexpr int kCallsPerGraph = 84;
+constexpr int kMinCallsPerGraph = 3;
+constexpr double kProductsPerGraph = 2e10;
 // The reference of a call costs M * N * K double products; large calls are checked on every
 // `stride`-th column.
 constexpr double kReferenceProducts = 2e8;
@@ -96,15 +103,24 @@ using Enqueue = std::function<void(cudaStream_t, int slot)>;
 struct Case {
   std::string name;
   int slots = 1;
+  int calls_per_graph = kCallsPerGraph;
   Enqueue enqueue;
   std::function<std::string()> verify;  // reads the output of slot 0; empty text = in bound
   std::function<void()> clear_output;
-  bool in_bound = true;
 };
 
-cudaGraphExec_t capture(cudaStream_t s, const Enqueue& e, int slots) {
+// Whether a miss of the bound fails the run: for every call of up to eight rows, and beyond them
+// where the tensor cores serve the call. The older routes of a larger call (cuBLAS, with FP16
+// accumulation if the caller did not ask for FP32; the tiny-N kernels) are timed and their error
+// printed, not judged: their bound is the one of test_fp16_gemm_accuracy.
+bool judged_route(const OnecatGemmFp16Desc& d) {
+  return d.m <= onecat::sm70::fp16_detail::kTcMaxTokens ||
+         onecat::sm70::fp16_detail::fp16_tc_decode_served(&d);
+}
+
+cudaGraphExec_t capture(cudaStream_t s, const Case& c) {
   CHECK_CU(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
-  for (int i = 0; i < kCallsPerGraph; ++i) e(s, i % slots);
+  for (int i = 0; i < c.calls_per_graph; ++i) c.enqueue(s, i % c.slots);
   cudaGraph_t graph = nullptr;
   CHECK_CU(cudaStreamEndCapture(s, &graph));
   cudaGraphExec_t exec = nullptr;
@@ -113,7 +129,7 @@ cudaGraphExec_t capture(cudaStream_t s, const Enqueue& e, int slots) {
   return exec;
 }
 
-double replay_us(cudaStream_t s, cudaGraphExec_t exec) {
+double replay_us(cudaStream_t s, cudaGraphExec_t exec, int calls) {
   cudaEvent_t a, b;
   CHECK_CU(cudaEventCreate(&a));
   CHECK_CU(cudaEventCreate(&b));
@@ -125,7 +141,7 @@ double replay_us(cudaStream_t s, cudaGraphExec_t exec) {
   CHECK_CU(cudaEventElapsedTime(&ms, a, b));
   CHECK_CU(cudaEventDestroy(a));
   CHECK_CU(cudaEventDestroy(b));
-  return 1000.0 * ms / kCallsPerGraph;
+  return 1000.0 * ms / calls;
 }
 
 double median(std::vector<double> v) {
@@ -135,12 +151,12 @@ double median(std::vector<double> v) {
 
 // Median per-call time.
 double time_call(cudaStream_t s, const Case& c) {
-  cudaGraphExec_t exec = capture(s, c.enqueue, c.slots);
-  replay_us(s, exec);
+  cudaGraphExec_t exec = capture(s, c);
+  replay_us(s, exec, c.calls_per_graph);
   std::vector<double> rounds;
   for (int round = 0; round < kRounds; ++round) {
     std::vector<double> reps;
-    for (int r = 0; r < kReplays; ++r) reps.push_back(replay_us(s, exec));
+    for (int r = 0; r < kReplays; ++r) reps.push_back(replay_us(s, exec, c.calls_per_graph));
     rounds.push_back(median(reps));
   }
   CHECK_CU(cudaGraphExecDestroy(exec));
@@ -174,6 +190,8 @@ const Shape kShapes[] = {
     {"glm indexer wq_b", 4096, 2048, false, 1.0f},
     {"glm indexer wk/gate", 128, 4096, false, 1.0f},
     {"27b b+a", 96, 5120, false, 1.0f},
+    {"gdn in_proj_ba", 24, 5120, false, 1.0f},
+    {"N 64, K 8192", 64, 8192, false, 1.0f},
     {"dense small", 2048, 2048, false, 1.0f},
     {"dense mlp", 11008, 4096, false, 1.0f},
     {"narrow N 288, K 1536", 288, 1536, false, 1.0f},
@@ -203,8 +221,10 @@ const Shape kShapes[] = {
 };
 
 // M = 1 is not served by the tensor cores (one token wastes seven of the eight MMA columns); it
-// keeps the CUDA-core GEMV and must stay in bound next to the calls that are.
-constexpr int kRows[] = {1, 2, 3, 4, 5, 6, 7, 8};
+// keeps the CUDA-core GEMV and must stay in bound next to the calls that are. Beyond the eight
+// tokens of one MMA column group a call is token groups: a second group of one row and a full one,
+// a third of one row, and the rows of prefill chunks.
+constexpr int kRows[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 64, 256, 1024};
 
 Case build_case(OnecatSession session, OnecatStream stream, const Shape& sh, int m) {
   const size_t weight_elems = static_cast<size_t>(sh.n) * sh.k;
@@ -238,8 +258,11 @@ Case build_case(OnecatSession session, OnecatStream stream, const Shape& sh, int
   c.name = std::string(sh.name) + " M=" + std::to_string(m) + " N=" + std::to_string(sh.n) +
            " K=" + std::to_string(sh.k) + (sh.out_fp32 ? " f32" : "");
   c.slots = slots;
+  c.calls_per_graph = static_cast<int>(
+      std::clamp(kProductsPerGraph / (static_cast<double>(m) * static_cast<double>(weight_elems)),
+                 static_cast<double>(kMinCallsPerGraph), static_cast<double>(kCallsPerGraph)));
   const bool out_fp32 = sh.out_fp32;
-  c.enqueue = [=, &d_w](cudaStream_t, int slot) {
+  const auto desc_of = [=, &d_w](int slot) {
     OnecatGemmFp16Desc d{};
     d.a = d_x;
     d.b = d_w[slot];
@@ -251,6 +274,11 @@ Case build_case(OnecatSession session, OnecatStream stream, const Shape& sh, int
     d.beta = 0.0f;
     d.out_fp32 = out_fp32;
     d.accumulate_fp32 = sh.accumulate_fp32;
+    return d;
+  };
+  const bool judged = judged_route(desc_of(0));
+  c.enqueue = [=](cudaStream_t, int slot) {
+    const OnecatGemmFp16Desc d = desc_of(slot);
     CHECK_OK(onecat_gemm_fp16(session, &d, stream));
   };
   c.clear_output = [=] { CHECK_CU(cudaMemset(d_out, 0xFF, out_bytes + kOutputGuardBytes)); };
@@ -294,9 +322,10 @@ Case build_case(OnecatSession session, OnecatStream stream, const Shape& sh, int
         worst = std::isnan(error) ? HUGE_VAL : std::max(worst, error / bound);
       }
     }
+    const char* miss = judged ? "  FAILED" : "  (older route, not judged)";
     char text[96];
     std::snprintf(text, sizeof text, "worst error %6.2f of the bound against FP64%s", worst,
-                  worst <= kAccumulationMargin ? "" : "  FAILED");
+                  worst <= kAccumulationMargin ? "" : miss);
     return text;
   };
   return c;
