@@ -541,7 +541,7 @@ impl SM70ExecutionPlan {
             0
         };
         let (state_kind, gpu_slot_bytes, host_slot_bytes) =
-            estimate_prefix_state_slot_bytes(model_cfg, &effective, kv_codec, mtp_kv_layers_est);
+            estimate_prefix_state_slot_bytes(model_cfg, &effective, kv_codec, mtp_kv_layers_est)?;
         let has_ple_mmap = matches!(
             model_cfg.family,
             ModelFamily::Qwen4Moe | ModelFamily::Gemma4

@@ -89,7 +89,7 @@ fn stage_budget_embed(
     let budget = glm_budget::glm_stage_budget(
         &config,
         &cfg,
-        &GlmWeightLayout::new(&cfg).unwrap(),
+        &GlmWeightLayout::new(&cfg, 1).unwrap(),
         spec,
         1,
         PREFILL_CHUNK,
@@ -229,7 +229,7 @@ fn without_a_drafter_the_budget_is_unchanged() {
     let again = glm_budget::glm_stage_budget(
         &config,
         &cfg,
-        &GlmWeightLayout::new(&cfg).unwrap(),
+        &GlmWeightLayout::new(&cfg, 1).unwrap(),
         SpecBudget::new(SpecAccelPolicy::DFlash2Parallel, MTP_STEPS),
         1,
         PREFILL_CHUNK,

@@ -65,16 +65,13 @@ pub struct Glm5RunnerConfig {
 }
 
 impl Glm5RunnerConfig {
-    /// The runner handles one device per stage. The prefix cache needs the snapshot slots of the
-    /// pipeline plan, and a plan without them is refused rather than served wrongly. A plan with
-    /// `mtp_steps` draft tokens makes a speculative runner.
+    /// The runner handles one device per stage: a plan with a wider stage is refused by every
+    /// stage process, the one-card stages included, so no part of such a pipeline starts. The
+    /// prefix cache needs the snapshot slots of the pipeline plan, and a plan without them is
+    /// refused rather than served wrongly. A plan with `mtp_steps` draft tokens makes a
+    /// speculative runner.
     pub fn from_plan(plan: &SM70ExecutionPlan) -> Result<Self> {
-        if plan.tp_size() != 1 {
-            bail!(
-                "the GLM runner serves one device per pipeline stage, plan has TP={}",
-                plan.tp_size()
-            );
-        }
+        ModelFamily::Glm5Next.check_runner_serves(&plan.stage_layout)?;
         let max_batch = glm_max_batch(plan.max_concurrency);
         let prefix_slots = if plan.enable_prefix_cache {
             plan.prefix_state.l1_gpu_slots

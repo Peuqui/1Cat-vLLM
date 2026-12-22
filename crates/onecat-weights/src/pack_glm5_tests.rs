@@ -289,7 +289,14 @@ fn planned_tensors(
         tensors.extend(onecat_plan::glm_head_tensors(&cfg).unwrap());
     }
     for layer in layers {
-        tensors.extend(onecat_plan::glm_layer_tensors(&cfg, layer).unwrap());
+        tensors.extend(
+            onecat_plan::glm_layer_tensors(
+                &cfg,
+                &onecat_plan::GlmTpDims::new(&cfg, 1).unwrap(),
+                layer,
+            )
+            .unwrap(),
+        );
     }
     tensors
 }

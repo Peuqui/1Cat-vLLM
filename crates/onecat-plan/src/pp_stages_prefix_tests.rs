@@ -59,7 +59,7 @@ fn glm_stage_budget_has_no_snapshots_without_prefix_cache() {
         glm_budget::glm_stage_budget(
             &config,
             &cfg,
-            &GlmWeightLayout::new(&cfg).unwrap(),
+            &GlmWeightLayout::new(&cfg, 1).unwrap(),
             SpecBudget::new(crate::accel::SpecAccelPolicy::None, 0),
             1,
             4096,
@@ -69,11 +69,12 @@ fn glm_stage_budget_has_no_snapshots_without_prefix_cache() {
             32495 * MIB,
         )
     };
-    let slot_bytes = 2 * glm_budget::mla_slot_bytes(&cfg, 0) + 5 * glm_budget::kda_slot_bytes(&cfg);
+    let slot_bytes = 2 * glm_budget::mla_slot_bytes(&cfg, 0)
+        + 5 * glm_budget::kda_slot_bytes(&cfg, cfg.linear_num_value_heads);
     assert_eq!(budget_with(0).gdn_state_bytes, 5 * slot_bytes);
     assert_eq!(
         budget_with(3).gdn_state_bytes,
-        5 * slot_bytes + 3 * 5 * glm_budget::kda_slot_bytes(&cfg)
+        5 * slot_bytes + 3 * 5 * glm_budget::kda_slot_bytes(&cfg, cfg.linear_num_value_heads)
     );
 }
 
@@ -139,7 +140,7 @@ fn blocks_with_slots(slots: usize) -> usize {
     let (plan, _, _) = plan_stages(
         &config,
         &cfg,
-        Some(&GlmWeightLayout::new(&cfg).unwrap()),
+        Some(&GlmWeightLayout::per_stage(&cfg, &config.stage_layout).unwrap()),
         SpecBudget::new(crate::accel::SpecAccelPolicy::None, 0),
         1,
         1024,
@@ -235,7 +236,7 @@ fn glm_snapshot_slots_cost_the_stages_exactly_their_kda_state() {
     let (pp_zero, _, _) = plan_stages(
         &config,
         &cfg,
-        Some(&GlmWeightLayout::new(&cfg).unwrap()),
+        Some(&GlmWeightLayout::per_stage(&cfg, &config.stage_layout).unwrap()),
         SpecBudget::new(crate::accel::SpecAccelPolicy::None, 0),
         1,
         1024,
@@ -253,7 +254,9 @@ fn glm_snapshot_slots_cost_the_stages_exactly_their_kda_state() {
             .count() as u64;
         assert_eq!(
             with.reserved_bytes - without.reserved_bytes,
-            slots as u64 * kda_layers * glm_budget::kda_slot_bytes(&cfg),
+            slots as u64
+                * kda_layers
+                * glm_budget::kda_slot_bytes(&cfg, cfg.linear_num_value_heads),
             "stage {}",
             with.stage
         );
@@ -277,7 +280,7 @@ fn glm_stage_without_a_kda_layer_fails_loudly_with_the_prefix_cache() {
         plan_stages(
             &config,
             &cfg,
-            Some(&GlmWeightLayout::new(&cfg).unwrap()),
+            Some(&GlmWeightLayout::per_stage(&cfg, &config.stage_layout).unwrap()),
             SpecBudget::new(crate::accel::SpecAccelPolicy::None, 0),
             1,
             1024,

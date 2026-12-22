@@ -31,14 +31,17 @@ fn glm_kv_and_state_bytes_follow_the_cache_layouts() {
     assert_eq!(glm_budget::mla_slot_bytes(&cfg, 5), 2 * 12 * 128 * 2);
     // KDA: conv history 3 x (64 x 128) x 3 columns FP16, delta-rule matrices 64 x 128 x 128 FP32.
     assert_eq!(
-        glm_budget::kda_slot_bytes(&cfg),
+        glm_budget::kda_slot_bytes(&cfg, cfg.linear_num_value_heads),
         3 * 64 * 128 * 3 * 2 + 64 * 128 * 128 * 4
     );
     // Verify recordings of 1 + 6 tokens: two sides of k | g | beta and one of v for the delta
     // rule, the pre-convolution inputs of all 3 x 8192 channels; nothing without speculation.
-    assert_eq!(glm_budget::kda_replay_slot_bytes(&cfg, 0), 0);
     assert_eq!(
-        glm_budget::kda_replay_slot_bytes(&cfg, 6),
+        glm_budget::kda_replay_slot_bytes(&cfg, cfg.linear_num_value_heads, 0),
+        0
+    );
+    assert_eq!(
+        glm_budget::kda_replay_slot_bytes(&cfg, cfg.linear_num_value_heads, 6),
         (2 * 7 * (2 * 8192 + 64) + 7 * 8192) * 2 + 7 * 3 * 8192 * 2
     );
 }
@@ -102,7 +105,7 @@ fn glm_stage_without_mla_layer_never_limits_the_block_pool() {
     let budget = glm_budget::glm_stage_budget(
         &config,
         &cfg,
-        &crate::glm_weights::GlmWeightLayout::new(&cfg).unwrap(),
+        &crate::glm_weights::GlmWeightLayout::new(&cfg, 1).unwrap(),
         crate::spec_drafter::SpecBudget::new(crate::accel::SpecAccelPolicy::None, 0),
         1,
         4096,
@@ -131,7 +134,7 @@ fn glm_stage_budget_reserves_the_indexer_score_buffer() {
     let budget = glm_budget::glm_stage_budget(
         &config,
         &cfg,
-        &crate::glm_weights::GlmWeightLayout::new(&cfg).unwrap(),
+        &crate::glm_weights::GlmWeightLayout::new(&cfg, 1).unwrap(),
         crate::spec_drafter::SpecBudget::new(crate::accel::SpecAccelPolicy::None, 0),
         1,
         4096,
@@ -362,7 +365,7 @@ fn glm_stage_budget_counts_the_kda_verify_recordings() {
     let budget = glm_budget::glm_stage_budget(
         &config,
         &cfg,
-        &crate::glm_weights::GlmWeightLayout::new(&cfg).unwrap(),
+        &crate::glm_weights::GlmWeightLayout::new(&cfg, 1).unwrap(),
         crate::spec_drafter::SpecBudget::new(crate::accel::SpecAccelPolicy::DFlash2Parallel, 6),
         1,
         4096,
@@ -371,9 +374,11 @@ fn glm_stage_budget_counts_the_kda_verify_recordings() {
         32768 * MIB,
         32495 * MIB,
     );
-    let kda = glm_budget::kda_slot_bytes(&cfg) + glm_budget::kda_replay_slot_bytes(&cfg, 6);
+    let kda = glm_budget::kda_slot_bytes(&cfg, cfg.linear_num_value_heads)
+        + glm_budget::kda_replay_slot_bytes(&cfg, cfg.linear_num_value_heads, 6);
     let slot_bytes = 2 * glm_budget::mla_slot_bytes(&cfg, 6) + 5 * kda;
     // Prefix snapshots hold the KDA state alone: they never verify, so no recordings.
-    let snapshot_bytes = PREFIX_SLOTS as u64 * 5 * glm_budget::kda_slot_bytes(&cfg);
+    let snapshot_bytes =
+        PREFIX_SLOTS as u64 * 5 * glm_budget::kda_slot_bytes(&cfg, cfg.linear_num_value_heads);
     assert_eq!(budget.gdn_state_bytes, 5 * slot_bytes + snapshot_bytes);
 }

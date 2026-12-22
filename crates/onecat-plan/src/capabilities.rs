@@ -9,6 +9,7 @@ use anyhow::{Result, bail};
 use crate::accel::{AccelerationProfile, SpecAccelPolicy};
 use crate::config::KvCodecKind;
 use crate::model_config::{ModelConfig, ModelFamily};
+use crate::stage_layout::StageLayout;
 use crate::state_pool_budget::PrefixStateKind;
 
 const DEEPSEEK_EXTRA_EOS: &[i32] = &[1, 128805];
@@ -257,6 +258,25 @@ impl ModelFamily {
     #[inline]
     pub const fn supports_pipeline_parallel(self) -> bool {
         self.capabilities().supports_pipeline_parallel
+    }
+
+    /// Refuses a layout the family's runner does not serve, naming the stage that stops it. The
+    /// GLM-5.3 runner serves one card per pipeline stage, while its plan prices wider stages too.
+    /// The one rule for the runner itself and for `serve` and `bench`, which ask before a pack is
+    /// made for a layout that cannot start.
+    pub fn check_runner_serves(self, layout: &StageLayout) -> Result<()> {
+        if !matches!(self, Self::Glm5Next) {
+            return Ok(());
+        }
+        let widths = layout.widths();
+        if let Some(stage) = widths.iter().position(|&width| width != 1) {
+            bail!(
+                "the GLM runner serves one device per pipeline stage, pipeline stage {stage} of the \
+                 plan has {} cards",
+                widths[stage]
+            );
+        }
+        Ok(())
     }
 
     #[inline]
@@ -623,6 +643,39 @@ mod tests {
                 assert_eq!(family.resolve_kv_codec(codec).unwrap(), codec);
             }
         }
+    }
+
+    #[test]
+    fn the_glm_runner_layout_rule_names_the_first_wide_stage_and_binds_no_other_family() {
+        let wide = StageLayout::parse("1,2,2").unwrap();
+        // Seen from any stage, the layout is the same pipeline.
+        for stage in 0..3 {
+            let seen = wide.clone().at_stage(stage).unwrap();
+            assert_eq!(
+                ModelFamily::Glm5Next
+                    .check_runner_serves(&seen)
+                    .unwrap_err()
+                    .to_string(),
+                "the GLM runner serves one device per pipeline stage, pipeline stage 1 of the \
+                 plan has 2 cards"
+            );
+        }
+        let late = StageLayout::parse("1,1,4").unwrap();
+        let error = ModelFamily::Glm5Next
+            .check_runner_serves(&late)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.ends_with("pipeline stage 2 of the plan has 4 cards"),
+            "{error}"
+        );
+        let narrow = StageLayout::uniform(1, 5).unwrap();
+        ModelFamily::Glm5Next.check_runner_serves(&narrow).unwrap();
+        // The pipeline family whose stages are as wide as `--tp` says.
+        ModelFamily::DeepseekV41.check_runner_serves(&wide).unwrap();
+        ModelFamily::Qwen35Dense
+            .check_runner_serves(&StageLayout::uniform(4, 1).unwrap())
+            .unwrap();
     }
 
     #[test]

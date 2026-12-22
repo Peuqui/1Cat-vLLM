@@ -170,6 +170,15 @@ pub(crate) fn preflight_model_and_overlays(input: &PreflightInput<'_>) -> Result
     }
 }
 
+/// The preflight of a process that runs the model (`serve`, `bench`): the shared checks, then the
+/// layout against what the family's runner serves, so a layout that cannot start is refused before
+/// a pack is made for it.
+pub(crate) fn preflight_for_run(input: &PreflightInput<'_>) -> Result<PreflightModel> {
+    let pre = preflight_model_and_overlays(input)?;
+    pre.model_cfg.family.check_runner_serves(input.layout)?;
+    Ok(pre)
+}
+
 /// Resolves an `SM70ExecutionPlan` against preflighted model metadata without packing or loading GPU weights.
 #[cfg(test)]
 pub(crate) fn resolve_preflight_plan(
@@ -616,6 +625,87 @@ mod tests {
             plan_df_ok.accel.spec.policy,
             SpecAccelPolicy::DFlash2Parallel
         );
+    }
+
+    /// A raw GLM-5.3 checkpoint directory: the config and one tensor, enough for the preflight.
+    fn write_glm_raw(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        let cfg = json!({
+            "architectures": ["Glm5NextForConditionalGeneration"],
+            "model_type": "glm5_next",
+            "text_config": {
+                "model_type": "glm5_next_text", "vocab_size": 512, "hidden_size": 256,
+                "intermediate_size": 512, "num_hidden_layers": 4, "num_attention_heads": 8,
+                "num_key_value_heads": 8, "head_dim": 0,
+                "layer_types": ["linear_attention", "linear_attention", "linear_attention",
+                    "deepseek_sparse_attention"],
+                "mlp_layer_types": ["dense", "sparse", "sparse", "sparse"],
+                "n_routed_experts": 8, "n_shared_experts": 1, "num_experts_per_tok": 2,
+                "moe_intermediate_size": 128, "q_lora_rank": 64, "kv_lora_rank": 32,
+                "qk_nope_head_dim": 32, "v_head_dim": 32, "index_n_heads": 4,
+                "index_head_dim": 32, "index_topk": 64, "index_kpool": 4,
+                "linear_attn_config": {"num_heads": 8, "head_dim": 32,
+                    "short_conv_kernel_size": 4, "gate_lower_bound": -5.0},
+                "eos_token_id": [1]
+            }
+        });
+        fs::write(dir.join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
+        write_min_st(
+            &dir.join("model.safetensors"),
+            &[("model.language_model.norm.weight", vec![256])],
+        );
+    }
+
+    /// `serve` and `bench` refuse a GLM layout with a stage of two cards from every stage of it,
+    /// before a pack exists and without making one; the shared preflight, all `plan` runs, still
+    /// takes the layout.
+    #[test]
+    fn a_run_refuses_a_glm_layout_its_runner_does_not_serve_before_any_pack() {
+        let tmp = TmpGuard::new("glm_wide");
+        let raw = tmp.0.join("GLM-5.3-Flash");
+        write_glm_raw(&raw);
+        let entries = || {
+            let mut names: Vec<_> = fs::read_dir(&raw)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = entries();
+        let overlays = PackOverlayArgs::default();
+        let wide = StageLayout::parse("1,2,2").unwrap();
+        for stage in 0..3 {
+            let layout = wide.clone().at_stage(stage).unwrap();
+            let input = PreflightInput {
+                model: &raw,
+                pack_dir: None,
+                layout: &layout,
+                strict_stage: true,
+                overlays: &overlays,
+            };
+            let planned = preflight_model_and_overlays(&input).unwrap();
+            assert_eq!(planned.model_cfg.family, onecat_plan::ModelFamily::Glm5Next);
+            assert!(planned.existing_pack_dir.as_os_str().is_empty());
+            let error = preflight_for_run(&input).err().unwrap().to_string();
+            assert_eq!(
+                error,
+                "the GLM runner serves one device per pipeline stage, pipeline stage 1 of the \
+                 plan has 2 cards",
+                "seen from stage {stage}"
+            );
+        }
+        let narrow = StageLayout::uniform(1, 3).unwrap();
+        let run = preflight_for_run(&PreflightInput {
+            model: &raw,
+            pack_dir: None,
+            layout: &narrow,
+            strict_stage: true,
+            overlays: &overlays,
+        })
+        .unwrap();
+        assert!(run.existing_pack_dir.as_os_str().is_empty());
+        assert_eq!(entries(), before);
     }
 
     #[test]

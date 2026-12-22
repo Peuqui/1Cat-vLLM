@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 use onecat_plan::fixtures::{glm_config, pp_config, rtx8000, v100};
-use onecat_plan::{EngineConfig, SM70ExecutionPlan, glm_max_batch};
+use onecat_plan::{EngineConfig, HostMemory, SM70ExecutionPlan, StageLayout, glm_max_batch};
 
 use super::Glm5RunnerConfig;
 use crate::blocks::resolve_max_batch;
@@ -65,6 +65,40 @@ fn runner_config_takes_the_snapshot_slots_and_refuses_what_it_does_not_serve() -
     plan.prefix_state.l1_gpu_slots = slots;
     plan.enable_prefix_cache = false;
     assert_eq!(Glm5RunnerConfig::from_plan(&plan)?.prefix_slots, 0);
+    Ok(())
+}
+
+/// The planner prices a pipeline with stages of two cards; the runner still serves one card per
+/// stage and refuses such a plan from every stage's view, the one-card first stage included, so no
+/// stage process of it loads a pack.
+#[test]
+fn runner_config_refuses_a_plan_with_a_wider_stage_from_every_stage() -> Result<()> {
+    let cards = [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)];
+    let config = EngineConfig {
+        stage_layout: StageLayout::parse("1,2,2")?,
+        max_concurrency: 1,
+        gpu_memory_util: 0.97,
+        prefill_chunk: 2048,
+        // One planner prices the V100 and the RTX stages, which no single backend library serves.
+        strict_plan: false,
+        enable_prefix_cache: false,
+        host_memory: HostMemory {
+            embed_on_host: true,
+            ..HostMemory::default()
+        },
+        ..pp_config(&cards)?
+    };
+    for stage in 0..3 {
+        let plan = SM70ExecutionPlan::resolve(&config.for_stage(stage)?, &cards, &glm_config()?)?;
+        assert_eq!(plan.stage_layout.own_stage(), stage);
+        let error = Glm5RunnerConfig::from_plan(&plan).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "the GLM runner serves one device per pipeline stage, pipeline stage 1 of the plan has \
+             2 cards",
+            "seen from stage {stage}"
+        );
+    }
     Ok(())
 }
 

@@ -402,11 +402,13 @@ fn a_rank_that_omits_the_replicated_prefix_moves_by_base_drop_and_by_the_skipped
 #[test]
 fn a_glm_load_reads_exactly_the_bytes_the_plan_counts() {
     use onecat_plan::vision_switch::vision_loaded;
-    use onecat_plan::{GlmPackedTensor, ModelFamily, ONECW_TENSOR_ALIGN, glm_arena_bytes};
+    use onecat_plan::{GlmPackedTensor, ModelFamily, ONECW_TENSOR_ALIGN, TpSplit, glm_arena_bytes};
 
+    // One card: the split of a tensor does not enter the bytes this test counts.
     let tensor = |name: &str, nbytes: u64| GlmPackedTensor {
         name: name.to_string(),
         nbytes,
+        split: TpSplit::Replicated,
     };
     let planned = [
         tensor("embed_tokens.weight", 1000),

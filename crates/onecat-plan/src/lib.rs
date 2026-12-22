@@ -27,6 +27,13 @@ mod glm_scratch_steps;
 mod glm_scratch_steps_tests;
 #[cfg(test)]
 mod glm_step_budget_tests;
+mod glm_tp;
+#[cfg(test)]
+mod glm_tp_budget_tests;
+#[cfg(test)]
+mod glm_tp_plan_tests;
+#[cfg(test)]
+mod glm_tp_weights_tests;
 mod glm_weights;
 pub mod host_kv_budget;
 mod host_resident;
@@ -96,6 +103,7 @@ pub use glm_scratch::{
     indexer_topk_pools, kda_bfg_width, kda_scratch_bytes, mla_scratch_bytes, mlp_scratch_bytes,
     moe_scratch_bytes,
 };
+pub use glm_tp::GlmTpDims;
 pub use glm_weights::{
     GLM5_DRAFTER_EMBEDDING, GLM5_DRAFTER_SIDECAR, GlmPackedTensor, ONECW_TENSOR_ALIGN,
     glm_arena_bytes, glm_embedding_tensor, glm_expert_scale_shape, glm_head_tensors,

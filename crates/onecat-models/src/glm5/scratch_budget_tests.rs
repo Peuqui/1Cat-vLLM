@@ -9,7 +9,7 @@
 use anyhow::Result;
 use onecat_plan::fixtures::glm_config;
 use onecat_plan::{
-    GlmScratchDims, GlmStageLayers, INDEXER_SCORES_BUDGET_BYTES, ModelConfig,
+    GlmScratchDims, GlmStageLayers, GlmTpDims, INDEXER_SCORES_BUDGET_BYTES, ModelConfig,
     glm_head_scratch_bytes, glm_stage_scratch_bytes, glm_state_slots, indexer_score_rows,
     indexer_scores_bytes, kda_slot_bytes,
 };
@@ -40,7 +40,7 @@ fn planned_bytes(cfg: &ModelConfig, layers: &GlmStageLayers) -> usize {
     let max_pools = MAX_CONTEXT as usize / cfg.index_kpool;
     let rows = indexer_score_rows(MAX_TOKENS as usize, max_pools, INDEXER_SCORES_BUDGET_BYTES);
     glm_stage_scratch_bytes(
-        &GlmScratchDims::from_model_config(cfg),
+        &GlmScratchDims::from_model_config(cfg, &GlmTpDims::new(cfg, 1).unwrap()),
         layers,
         MAX_TOKENS as usize,
         indexer_scores_bytes(rows, max_pools),
@@ -189,7 +189,7 @@ fn state_slots_match_the_planner() -> Result<()> {
     let layer = &pool.layers[0];
     assert_eq!(
         (layer.conv_state.len() + layer.ssm_state.len()) as u64,
-        glm_state_slots(max_batch) * kda_slot_bytes(&cfg)
+        glm_state_slots(max_batch) * kda_slot_bytes(&cfg, cfg.linear_num_value_heads)
     );
     Ok(())
 }

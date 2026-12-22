@@ -4,6 +4,7 @@
 
 use crate::fixtures::glm_config;
 use crate::glm_scratch::{GlmScratchDims, GlmStageLayers, IndexerOwned, glm_stage_scratch_bytes};
+use crate::glm_tp::GlmTpDims;
 use crate::scratch_layout::{
     PersistentScratch, SCRATCH_ALIGN, ScratchLayout, ScratchLife, ScratchPhase, scratch_aligned,
 };
@@ -69,7 +70,7 @@ fn assert_sound(layout: &ScratchLayout, what: &str) {
 #[test]
 fn glm_stage_scratch_shares_memory_only_between_buffers_never_alive_together() {
     let cfg = glm_config().unwrap();
-    let dims = GlmScratchDims::from_model_config(&cfg);
+    let dims = GlmScratchDims::from_model_config(&cfg, &GlmTpDims::new(&cfg, 1).unwrap());
     for (name, layers) in stage_kinds() {
         for tokens in TOKENS {
             let what = format!("{name}, {tokens} tokens");
@@ -111,7 +112,7 @@ fn glm_stage_scratch_shares_memory_only_between_buffers_never_alive_together() {
 #[test]
 fn glm_stage_scratch_is_smaller_than_the_sum_of_its_buffers() {
     let cfg = glm_config().unwrap();
-    let dims = GlmScratchDims::from_model_config(&cfg);
+    let dims = GlmScratchDims::from_model_config(&cfg, &GlmTpDims::new(&cfg, 1).unwrap());
     for (name, layers) in stage_kinds() {
         let two_phases = [
             layers.has_kda,
@@ -160,7 +161,7 @@ fn glm_stage_scratch_is_smaller_than_the_sum_of_its_buffers() {
 #[test]
 fn kda_workspace_shares_memory_with_the_other_phases() {
     let cfg = glm_config().unwrap();
-    let dims = GlmScratchDims::from_model_config(&cfg);
+    let dims = GlmScratchDims::from_model_config(&cfg, &GlmTpDims::new(&cfg, 1).unwrap());
     let layers = stage_kinds().remove(3).1;
     let layout = glm_stage_scratch_bytes(
         &dims,

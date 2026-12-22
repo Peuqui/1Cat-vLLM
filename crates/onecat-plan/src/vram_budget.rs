@@ -326,8 +326,8 @@ fn evaluate_single(
     // none of its layers and would answer with numbers that mean nothing.
     if model_cfg.family == ModelFamily::Glm5Next && config.pp_size() <= 1 {
         bail!(
-            "GLM-5.3 is planned as pipeline stages with one card each (--pp N and N devices); \
-             a plan without stages has no GLM budget"
+            "GLM-5.3 is planned as pipeline stages (--pp N, or --stage-tp with the cards of every \
+             stage); a plan without stages has no GLM budget"
         );
     }
     let (vram, non_gdn_prefix_slots, pp_stages) = if config.pp_size() > 1 {
@@ -433,12 +433,6 @@ fn validate_pp_inputs(
     }
     if model_cfg.family == ModelFamily::Glm5Next {
         validate_glm_geometry(model_cfg, config.block_size)?;
-        if config.tp_size() != 1 {
-            bail!(
-                "GLM-5.3 packs one card per pipeline stage (TP1), got --tp {}",
-                config.tp_size()
-            );
-        }
     }
     Ok(())
 }

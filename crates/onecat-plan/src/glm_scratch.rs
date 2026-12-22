@@ -13,6 +13,7 @@ use anyhow::Result;
 
 use crate::glm_scratch_layout::{PhaseRequest, PhaseSlots, place_largest_first, place_phases};
 use crate::glm_scratch_steps::{MlpSteps, kda, mla, moe};
+use crate::glm_tp::GlmTpDims;
 use crate::model_config::{LayerKind, ModelConfig};
 use crate::scratch_layout::{
     PersistentScratch, ScratchLayout, ScratchPhase, ScratchSlot, ScratchSteps,
@@ -419,7 +420,9 @@ pub fn moe_scratch_bytes(
     }
 }
 
-/// The model numbers the scratch sizes follow from, as `config.json` gives them.
+/// The model numbers the scratch sizes follow from, as one rank of a stage holds them: the heads
+/// and intermediate widths a tensor-parallel stage divides are the rank's share
+/// (`GlmTpDims`), the rest is as `config.json` gives it.
 #[derive(Debug, Clone, Copy)]
 pub struct GlmScratchDims {
     pub hidden: usize,
@@ -434,13 +437,13 @@ pub struct GlmScratchDims {
 }
 
 impl GlmScratchDims {
-    pub fn from_model_config(cfg: &ModelConfig) -> Self {
+    pub fn from_model_config(cfg: &ModelConfig, tp: &GlmTpDims) -> Self {
         Self {
             hidden: cfg.hidden_size,
-            kda_heads: cfg.linear_num_value_heads,
+            kda_heads: tp.kda_heads,
             kda_head_dim: cfg.linear_value_head_dim,
             mla: MlaDims {
-                heads: cfg.num_attention_heads,
+                heads: tp.mla_heads,
                 q_lora_rank: cfg.mla_q_lora_rank,
                 latent: cfg.mla_kv_lora_rank,
                 nope: cfg.mla_qk_nope_head_dim,
@@ -454,8 +457,8 @@ impl GlmScratchDims {
             },
             num_experts: cfg.num_experts,
             top_k: cfg.num_experts_per_tok,
-            shared_inter: cfg.shared_expert_intermediate_size,
-            dense_inter: cfg.intermediate_size,
+            shared_inter: tp.shared_inter,
+            dense_inter: tp.dense_inter,
         }
     }
 }

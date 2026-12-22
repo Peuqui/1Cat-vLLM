@@ -486,13 +486,13 @@ pub(crate) fn plan_pp_stages(
     cards: &[StageCard],
 ) -> Result<(PpStagePlan, VramBudget, usize)> {
     let glm_weights = (model_cfg.family == ModelFamily::Glm5Next)
-        .then(|| GlmWeightLayout::new(model_cfg))
+        .then(|| GlmWeightLayout::per_stage(model_cfg, &config.stage_layout))
         .transpose()?;
     let plan_with = |snapshot_slots: usize| {
         plan_stages(
             config,
             model_cfg,
-            glm_weights.as_ref(),
+            glm_weights.as_deref(),
             spec_budget,
             dcp_size,
             prefill_chunk,
@@ -540,11 +540,13 @@ pub(crate) fn plan_pp_stages(
 }
 
 /// The layer split and budgets of `plan_pp_stages` for a fixed number of snapshot slots.
+/// `glm_weights` holds one layout per stage, each sized for the width of its stage
+/// (`GlmWeightLayout::per_stage`).
 #[allow(clippy::too_many_arguments)]
 fn plan_stages(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
-    glm_weights: Option<&GlmWeightLayout>,
+    glm_weights: Option<&[GlmWeightLayout]>,
     spec_budget: SpecBudget<'_>,
     dcp_size: usize,
     prefill_chunk: usize,
@@ -567,7 +569,7 @@ fn plan_stages(
         stage_budget(
             &stage_configs[stage],
             model_cfg,
-            glm_weights,
+            glm_weights.map(|layouts| &layouts[stage]),
             spec_budget,
             dcp_size,
             prefill_chunk,

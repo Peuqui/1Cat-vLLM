@@ -38,7 +38,8 @@ use crate::cli_args::{
 use crate::doctor::run_doctor;
 use crate::engram_cmd::run_engram;
 use crate::preflight::{
-    PreflightInput, preflight_model_and_overlays, resolve_preflight_plan_with_scheduler,
+    PreflightInput, preflight_for_run, preflight_model_and_overlays,
+    resolve_preflight_plan_with_scheduler,
 };
 use crate::verify_ci::{VerifyArgs, run_verify};
 
@@ -303,7 +304,7 @@ async fn main() -> Result<()> {
                 embed_from,
                 prepack_qpn2: !no_repack_qpn2,
             };
-            let pre = preflight_model_and_overlays(&PreflightInput {
+            let pre = preflight_for_run(&PreflightInput {
                 model: &model,
                 pack_dir: pack_dir.as_deref(),
                 layout: &layout,
@@ -470,7 +471,7 @@ async fn main() -> Result<()> {
                 embed_from,
                 prepack_qpn2: !no_repack_qpn2,
             };
-            let pre = preflight_model_and_overlays(&PreflightInput {
+            let pre = preflight_for_run(&PreflightInput {
                 model: &model,
                 pack_dir: pack_dir.as_deref(),
                 layout: &layout,
