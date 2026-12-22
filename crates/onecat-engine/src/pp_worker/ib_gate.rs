@@ -58,6 +58,9 @@ pub(super) fn bind_recv_gate_listener(is_ipv6: bool) -> Result<(TcpListener, u16
     Ok((listener, port))
 }
 
+/// The longest encoded gate address, that of IPv6.
+pub(super) const MAX_GATE_ADDR_BYTES: usize = 19;
+
 /// Appends a compact binary `SocketAddr` (7 bytes for IPv4, 19 bytes for IPv6).
 pub(super) fn encode_gate_addr(addr: SocketAddr, out: &mut Vec<u8>) {
     match addr.ip() {

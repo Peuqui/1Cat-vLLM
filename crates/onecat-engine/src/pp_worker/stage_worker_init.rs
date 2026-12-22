@@ -559,10 +559,9 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
 /// Aggregates per-rank [`StageRankInit`] reports into a single stage-level [`StageReadyReport`].
 pub(super) fn build_stage_ready_report(
     reports: &[StageRankInit],
-    plan: &SM70ExecutionPlan,
+    max_concurrency: usize,
     boot_s: f64,
 ) -> StageReadyReport {
-    let max_concurrency = plan.max_concurrency;
     let RankGraphs {
         captured_buckets,
         captured_verify_buckets,
@@ -594,9 +593,6 @@ pub(super) fn build_stage_ready_report(
         captured_verify_buckets,
         captured_verify_shapes,
         has_dspark: reports.iter().all(|r| r.has_dspark),
-        prefill_chunk: plan.prefill_chunk,
-        max_concurrency,
-        max_context: plan.max_context,
         boot_s,
         pread_h2d_s: reports
             .iter()

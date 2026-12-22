@@ -12,6 +12,9 @@ mod cluster_boot;
 mod coordinator;
 mod dspark;
 mod frame_maintenance;
+mod handshake;
+#[cfg(test)]
+mod handshake_tests;
 mod ib_gate;
 mod ib_ring;
 mod looped_pp_async;
@@ -69,12 +72,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use onecat_ops::host::{CpuDmaLatencyGuard, set_tcp_busy_poll};
-use onecat_ops::{ONECAT_NCCL_ID_BYTES, query_backend_info, verify_abi_version};
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, ensure_backend_serves_stage};
+use onecat_ops::{query_backend_info, verify_abi_version};
+use onecat_plan::{
+    AgreedPlanValues, EngineConfig, ModelConfig, SM70ExecutionPlan, ensure_backend_serves_stage,
+};
 use tracing::{error, info, warn};
 
-#[cfg(test)]
-pub(crate) use self::cluster_boot::SchedulerLimits;
 pub(crate) use self::coordinator::{PpClusterGeometry, PpCoordinator};
 pub use self::pd_ctrl::{PdClusterTransferReport, PdClusterTransport};
 #[allow(unused_imports)]
@@ -84,11 +87,11 @@ use crate::engine::teardown_watchdog::TeardownWatchdog;
 
 use self::block_table_sync::SlotBlockTableSync;
 use self::stage_worker::LocalPpStagePool;
+use self::stage_worker_init::validate_stage_packs;
 use self::wire::{
     PpWireFrame, REPLY_STATUS_ERR, STEP_LOOP_OP_FLUSH_B, STEP_LOOP_OP_INTERLEAVE,
-    STEP_LOOP_OP_MASK, STEP_LOOP_OP_PASS_A_ONLY, TAG_CLUSTER_READY, TAG_HELLO, TAG_NCCL_INIT,
-    TAG_SHUTDOWN, TAG_STAGE_READY, TAG_STEP, TAG_TOKENS, WireWriter, connect_with_retry,
-    read_frame, write_frame,
+    STEP_LOOP_OP_MASK, STEP_LOOP_OP_PASS_A_ONLY, TAG_CLUSTER_READY, TAG_SHUTDOWN, TAG_STAGE_READY,
+    TAG_STEP, TAG_TOKENS, WireWriter, connect_with_retry, read_frame, write_frame,
 };
 
 // ============================================================================
@@ -123,14 +126,18 @@ pub fn run_pp_worker_with_scheduler_config(
     let abi = verify_abi_version()?;
     let hw_infos = SM70ExecutionPlan::probe_devices(&config)?;
     let model_cfg = ModelConfig::from_engine_config(&config)?;
-    let plan = SM70ExecutionPlan::resolve_with_scheduler_config(
-        &config,
-        &hw_infos,
-        &model_cfg,
-        model_cfg.dcp_enabled,
-        scheduler_policy,
-    )?;
-    plan.print_manifest();
+    let resolve = |config: &EngineConfig| -> Result<SM70ExecutionPlan> {
+        let plan = SM70ExecutionPlan::resolve_with_scheduler_config(
+            config,
+            &hw_infos,
+            &model_cfg,
+            model_cfg.dcp_enabled,
+            scheduler_policy,
+        )?;
+        plan.print_manifest();
+        Ok(plan)
+    };
+    let mut plan = resolve(&config)?;
     // The same check as stage 0 (`OnecatEngine::start`): this stage's cards need this library.
     ensure_backend_serves_stage(&query_backend_info()?, &config, &hw_infos)?;
     let _dma_latency_guard = CpuDmaLatencyGuard::acquire_zero_latency();
@@ -145,6 +152,12 @@ pub fn run_pp_worker_with_scheduler_config(
 
     let mut master = connect_with_retry(master_str, Duration::from_secs(240))?;
     let _ = master.set_nodelay(true);
+    // The packs are checked before this stage says hello, and it plans with the values all stages
+    // agree on before the master hands out the link ids: from then on, the neighbour stages build
+    // their links to this one and wait for it. The check runs on the open connection: a stage that
+    // stops here closes it, and the master refuses every stage instead of waiting for this one.
+    // The device session, the free memory of the card and the family checks only come after the ids.
+    let dspark_dir = validate_stage_packs(&config, config.stage_devices().len())?;
 
     let (recv_gate_listener, gate_port) = if !model_cfg.family.uses_looped_pp() {
         let is_ipv6 = master.local_addr().is_ok_and(|a| a.is_ipv6());
@@ -153,34 +166,21 @@ pub fn run_pp_worker_with_scheduler_config(
     } else {
         (None, 0)
     };
-    let mut hello = WireWriter::with_capacity(16);
-    hello.u32(config.pp_stage() as u32);
-    hello.u32(config.tp_size() as u32);
-    hello.u32(config.pp_size() as u32);
-    hello.u32(u32::from(gate_port));
-    write_frame(&mut master, TAG_HELLO, &hello.buf)?;
-
+    let hello = handshake::StageHello::of(&config, &plan, gate_port)?;
     let num_links = model_cfg.family.pp_link_count(config.pp_size());
-    let expected_bytes = num_links * ONECAT_NCCL_ID_BYTES;
-    let (tag, uid_payload) = read_frame(&mut master)?;
-    if tag != TAG_NCCL_INIT || uid_payload.len() < expected_bytes {
-        bail!(
-            "expected TAG_NCCL_INIT (>={expected_bytes} bytes for {num_links} PP links), got tag={tag} len={}",
-            uid_payload.len()
-        );
-    }
-    let link_uids: Vec<[u8; ONECAT_NCCL_ID_BYTES]> = uid_payload[..expected_bytes]
-        .as_chunks::<ONECAT_NCCL_ID_BYTES>()
-        .0
-        .to_vec();
-    let next_stage_addr = ib_gate::decode_gate_addr(&uid_payload[expected_bytes..])?;
+    let (link_uids, next_stage_addr) =
+        handshake::join_pipeline(&mut master, &hello, num_links, |agreed| {
+            plan = resolve(&agreed.applied_to(&config)?)?;
+            Ok(AgreedPlanValues::of(&plan))
+        })?;
     let gate_init = ib_gate::PpGateInit {
         recv_listener: recv_gate_listener,
         next_stage_addr,
     };
 
-    let mut pool =
-        LocalPpStagePool::start(&config, &model_cfg, &plan, &link_uids, gate_init, t_boot)?;
+    let mut pool = LocalPpStagePool::start(
+        &config, &model_cfg, &plan, dspark_dir, &link_uids, gate_init, t_boot,
+    )?;
     write_frame(&mut master, TAG_STAGE_READY, &pool.report.encode())?;
 
     let (ctag, _cpayload) = read_frame(&mut master)?;

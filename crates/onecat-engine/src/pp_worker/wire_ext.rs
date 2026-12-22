@@ -540,12 +540,6 @@ pub(super) struct StageReadyReport {
     pub(super) repack_s: f64,
     pub(super) graph_s: f64,
     pub(super) total_file_bytes: u64,
-    /// The prefill chunk and concurrency of the stage's plan, which size its step buffers, and its
-    /// context, which sizes its RoPE table and block tables. Each stage process plans for itself,
-    /// so the pipeline schedules with the smallest of each.
-    pub(super) prefill_chunk: usize,
-    pub(super) max_concurrency: usize,
-    pub(super) max_context: usize,
 }
 
 impl StageReadyReport {
@@ -576,9 +570,6 @@ impl StageReadyReport {
         w.u64(self.total_file_bytes);
         w.u32(self.num_prefix_slots as u32);
         w.u32(self.l2_state_slots as u32);
-        w.u32(self.prefill_chunk as u32);
-        w.u32(self.max_concurrency as u32);
-        w.u64(self.max_context as u64);
         w.buf
     }
 
@@ -621,9 +612,6 @@ impl StageReadyReport {
         } else {
             0
         };
-        let prefill_chunk = r.u32()? as usize;
-        let max_concurrency = r.u32()? as usize;
-        let max_context = r.u64()? as usize;
         Ok(Self {
             usable_kv_blocks,
             usable_gdn_slots,
@@ -640,9 +628,6 @@ impl StageReadyReport {
             repack_s,
             graph_s,
             total_file_bytes,
-            prefill_chunk,
-            max_concurrency,
-            max_context,
         })
     }
 }

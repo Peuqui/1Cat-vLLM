@@ -63,18 +63,25 @@ pub(super) fn intersect_captured_spec_ks(
 
 /// Boots the multi-node Pipeline-Parallel Stage 0 engine (`pp_size > 1`), attaching optional
 /// cross-cluster PD IB RDMA transport when `plan.scheduler.pd_role` is `Prefill` or `Decode`.
+/// `plan` is resolved again from `hw_infos` when the stages agree on smaller values in the handshake.
 pub(super) fn start_pp_engine(
     config: EngineConfig,
     model_cfg: ModelConfig,
     mut plan: SM70ExecutionPlan,
+    hw_infos: &[onecat_ops::DeviceInfo],
+    scheduler_policy: onecat_plan::SchedulerPolicyConfig,
     tokenizer: Arc<OnecatTokenizer>,
     eos_token_ids: Vec<i32>,
 ) -> Result<OnecatEngine> {
+    let replan = |agreed: &EngineConfig| -> Result<SM70ExecutionPlan> {
+        let plan = super::resolve_plan(agreed, hw_infos, &model_cfg, scheduler_policy)?;
+        plan.print_manifest();
+        Ok(plan)
+    };
     let (
         pp_coord,
         mut startup,
         PpClusterGeometry {
-            limits,
             usable_kv_blocks,
             usable_gdn_slots,
             num_prefix_slots,
@@ -84,8 +91,7 @@ pub(super) fn start_pp_engine(
             has_vision_tower,
             pd_transport,
         },
-    ) = PpCoordinator::start(&config, &model_cfg, &plan)?;
-    limits.apply(&mut plan);
+    ) = PpCoordinator::start(&config, &model_cfg, &mut plan, replan)?;
     plan.reconcile_context(&config, usable_kv_blocks)?;
     startup.kv_resident = ResidentKvSummary::from_post_load(
         &plan,
