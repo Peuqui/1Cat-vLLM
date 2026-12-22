@@ -18,6 +18,19 @@ namespace {  // internal linkage: the library and the test each hold their copy
 constexpr int kPlanExpertsPerThread = 2;
 constexpr int kPlanThreads = 256;
 
+// Index the second window of a two-window plan starts at. The first window gets ceil(n / 2) of the
+// n groups and n is at most `max_groups`, so both windows fit the capacity for every n. The one
+// place of this index: the plan kernel lays the groups out by it and the grouped forward launches
+// the two halves by it.
+__host__ __device__ constexpr int plan_second_window_begin(int max_groups) {
+  return (max_groups + 1) / 2;
+}
+
+// How the plan kernel lays the groups out: all of them from index 0 on, or as the two windows of a
+// call that runs as two halves. A type of its own, so that a count or an index passed in its place
+// does not compile.
+enum class PlanLayout { kOneWindow, kTwoWindows };
+
 // Inclusive scan of `v` over the lanes of a warp.
 __device__ __forceinline__ int warp_inclusive_scan(int v) {
   const int lane = threadIdx.x & 31;
@@ -38,18 +51,19 @@ __device__ __forceinline__ int warp_inclusive_scan(int v) {
 // holds a selection. The order of the selections inside one group is the order of the atomic
 // cursor, as before.
 //
-// With `split_at < max_groups` the plan is laid out as two windows that launch independently: the
-// first ceil(n / 2) groups at index 0, the rest from index `split_at` on, the empty groups in
-// between (offset = where the second window starts).
+// With PlanLayout::kTwoWindows the plan is laid out as two windows that launch independently: the
+// first ceil(n / 2) groups at index 0, the rest from index plan_second_window_begin(max_groups) on,
+// the empty groups in between (offset = where the second window starts).
 // Each window reads its own `gids + start`, `goff + start`; the order of the selections inside a
 // group and the summation order of the later stages do not depend on the split.
 __global__ __launch_bounds__(kPlanThreads, 2) void moe_nvfp4_compact_plan_kernel(
     const int32_t* __restrict__ expert_ids, int32_t* __restrict__ counts,
     int32_t* __restrict__ perm, int32_t* __restrict__ gids,
-    int32_t* __restrict__ goff, int S, int E, int max_groups, int split_at) {
+    int32_t* __restrict__ goff, int S, int E, int max_groups, PlanLayout layout) {
   __shared__ int s_warp_groups[kPlanThreads / 32];
   __shared__ int s_warp_selections[kPlanThreads / 32];
   __shared__ int s_second_begin;
+  const bool two_windows = layout == PlanLayout::kTwoWindows;
   const int tid = static_cast<int>(threadIdx.x);
   const int lane = tid & 31;
   const int warp = tid >> 5;
@@ -62,9 +76,9 @@ __global__ __launch_bounds__(kPlanThreads, 2) void moe_nvfp4_compact_plan_kernel
   __syncthreads();
 
   // The number of groups decides the windows before the first group is written.
-  const bool may_split = split_at < max_groups;
+  const int split_at = plan_second_window_begin(max_groups);
   int first_half = max_groups;  // groups of the first window; all of them without a split
-  if (may_split) {
+  if (two_windows) {
     int groups_of_thread = 0;
     for (int e = tid; e < E; e += kPlanThreads) groups_of_thread += counts[e] > 0;
 #pragma unroll
@@ -122,7 +136,7 @@ __global__ __launch_bounds__(kPlanThreads, 2) void moe_nvfp4_compact_plan_kernel
         const int index = window_index(groups_before);
         gids[index] = e0 + j;
         goff[index] = selections_before;
-        if (may_split && groups_before == first_half) s_second_begin = selections_before;
+        if (two_windows && groups_before == first_half) s_second_begin = selections_before;
         counts[e0 + j] = selections_before;
         ++groups_before;
         selections_before += count[j];
@@ -136,7 +150,7 @@ __global__ __launch_bounds__(kPlanThreads, 2) void moe_nvfp4_compact_plan_kernel
   }
   // Groups that do not exist: the gap between the windows ends where the second window starts,
   // everything behind the last group ends at the total (the whole plan when nothing is split).
-  const int moved = may_split ? max(0, group_base - first_half) : 0;
+  const int moved = two_windows ? max(0, group_base - first_half) : 0;
   const int second_begin = moved > 0 ? s_second_begin : selection_base;
   for (int g = min(group_base, first_half) + tid; g <= max_groups; g += kPlanThreads) {
     if (moved > 0 && g >= split_at && g < split_at + moved) continue;

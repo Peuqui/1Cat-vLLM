@@ -93,6 +93,14 @@ struct DevBuf {
   DevBuf& operator=(const DevBuf&) = delete;
 };
 
+// cudaMemset returns before the fill has run, and it runs on the default
+// stream, which the non-blocking streams of a session do not wait for. This
+// fills and waits, so that a call launched next cannot overtake the fill.
+inline void fill_device(void* p, int value, size_t bytes) {
+  CHECK_CU(cudaMemset(p, value, bytes));
+  CHECK_CU(cudaStreamSynchronize(nullptr));
+}
+
 inline uint32_t g_seed = 1;
 
 inline void fill_bytes(void* p, size_t n) {
@@ -117,6 +125,12 @@ inline size_t count_finite_nonzero(const uint16_t* values, size_t n) {
     count += ((values[i] & 0x7C00u) != 0x7C00u && (values[i] & 0x7FFFu) != 0u) ? 1 : 0;
   }
   return count;
+}
+
+// Whether a byte-wise comparison of these FP16 outputs can find a difference:
+// nine in ten of them are finite and non-zero.
+inline bool output_is_comparable(const uint16_t* values, size_t n) {
+  return count_finite_nonzero(values, n) >= n * 9 / 10;
 }
 
 }  // namespace moe_fixture

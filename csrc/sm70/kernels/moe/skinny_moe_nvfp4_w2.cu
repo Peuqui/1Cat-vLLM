@@ -75,6 +75,8 @@ using onecat::sm70::nvfp4_moe_detail::warp_reduce_sum;
 using onecat::sm70::skinny_moe_detail::align256;
 using onecat::sm70::skinny_moe_detail::kPlanThreads;
 using onecat::sm70::skinny_moe_detail::moe_nvfp4_compact_plan_kernel;
+using onecat::sm70::skinny_moe_detail::plan_second_window_begin;
+using onecat::sm70::skinny_moe_detail::PlanLayout;
 using onecat::sm70::skinny_moe_detail::launch_skinny_moe_w2_ws_reduce;
 using onecat::sm70::skinny_moe_detail::skinny_moe_w2_shared_expert_ws_block;
 using onecat::sm70::skinny_moe_detail::w2_add_h2_u4;
@@ -832,11 +834,14 @@ OnecatStatus launch_skinny_nvfp4_w2_ex(const OnecatMoeSkinnyNvfp4W2Desc* d,
           ? w2_ws_strip_tiles(S, M, H, has_shared, d->workspace_bytes)
           : 0;
   const bool fused_m8 = !native_turing && w2_uses_fused_m8(M, H, I, tk);
+  // A shared expert has its own blocks in the workspace kernel: run as a
+  // single stage per half they would be computed once per half.
   if (stage != W2Stage::kKernelAndReduce &&
-      (native_turing || fused_m8 || dp || strip_tiles != total_tiles)) {
+      (native_turing || fused_m8 || dp || has_shared ||
+       strip_tiles != total_tiles)) {
     onecat::detail::set_last_error(
         "nvfp4_w2: a split kernel/reduce needs the single-strip workspace "
-        "route");
+        "route without a shared expert");
     return ONECAT_ERR_INVALID_ARG;
   }
 
@@ -1065,17 +1070,18 @@ OnecatStatus onecat_moe_nvfp4_grouped_forward(
     const GroupSplitQuery split_query{
         branch.stream != nullptr && !onecat::sm70::kTargetIsTuring, M, H, I, tk, mg,
                                       d->vec4_interleaved, w2_ws_bytes};
-    int32_t split_at = mg;
+    bool two_halves = false;
     OnecatStatus st = ONECAT_OK;
     if (split_is_possible(split_query)) {
       int32_t sm_count = 0;
       st = onecat::detail::device_sm_count(dev_id, &sm_count);
       if (st != ONECAT_OK) return st;
-      split_at = decide_group_split(split_query, sm_count);
+      two_halves = decide_group_split(split_query, sm_count);
     }
 
     moe_nvfp4_compact_plan_kernel<<<1, kPlanThreads, 0, cs>>>(
-        d->expert_ids, counts, perm, gids, goff, S, E, mg, split_at);
+        d->expert_ids, counts, perm, gids, goff, S, E, mg,
+        two_halves ? PlanLayout::kTwoWindows : PlanLayout::kOneWindow);
     st = check_kernel_launch("moe_nvfp4_compact_plan_kernel");
     if (st != ONECAT_OK) return st;
 
@@ -1133,12 +1139,13 @@ OnecatStatus onecat_moe_nvfp4_grouped_forward(
       return launch_skinny_nvfp4_w2_ex(&w2, d->per_expert_scale, on, stage);
     };
 
-    if (split_at >= mg) {
+    if (!two_halves) {
       st = launch_groups(0, mg, stream, W2Stage::kKernelAndReduce);
       if (st != ONECAT_OK) return st;
     } else {
-      // Second half on the branch stream, joined before the reduce over all
-      // slots.
+      // Second half (the second window of the plan) on the branch stream,
+      // joined before the reduce over all slots.
+      const int32_t split_at = plan_second_window_begin(mg);
       OnecatStreamImpl branch_stream{};
       branch_stream.stream = branch.stream;
       branch_stream.device_id = dev_id;
@@ -1152,6 +1159,9 @@ OnecatStatus onecat_moe_nvfp4_grouped_forward(
           split_at, mg - split_at, &branch_stream, W2Stage::kKernelOnly);
       // Join even after a failed launch, so no work stays forked off the
       // compute stream (a capture in progress would otherwise end invalid).
+      // The join itself can only fail when the context is already in an
+      // error state (event and stream are owned by this stream and valid):
+      // then there is nothing left to wait on and the call reports it.
       ONECAT_CUDA_CHECK(cudaEventRecord(branch.join, branch.stream));
       ONECAT_CUDA_CHECK(cudaStreamWaitEvent(cs, branch.join, 0));
       if (first_half != ONECAT_OK) return first_half;

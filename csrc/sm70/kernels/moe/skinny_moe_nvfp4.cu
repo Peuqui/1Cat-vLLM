@@ -20,6 +20,8 @@
 #include "skinny_moe_nvfp4_skinny_sm75.h"
 #endif
 
+#include <iterator>
+
 namespace {
 
 using onecat::sm70::ceil_div;
@@ -486,34 +488,110 @@ __global__ __launch_bounds__(256, 3) void skinny_moe_nvfp4_w13_generic_kernel(
   }
 }
 
+// The VEC4 decode kernels exist in the Volta library only; the Turing library runs
+// skinny_moe_nvfp4_skinny_sm75.cu.
+#if !defined(ONECAT_TARGET_SM75)
+constexpr int kW13Vec4Threads = 256;
+
+// The two kernels the VEC4 decode dispatch launches for one shape: one pass of
+// up to 8 rows and the row-reuse loop above, compiled for `hidden` and `top_k`
+// (0: for no shape, both are read from the arguments), reading the scales as
+// `scale_format` names them.
+using W13Vec4Kernel =
+    decltype(&skinny_moe_nvfp4_w13_vec4_kernel<
+             kW13MinBlocksOneRowPass, 0, 0, 0, ONECAT_NVFP4_SCALES_FP8>);
+struct W13Vec4Variant {
+  int32_t hidden, top_k, scale_format;
+  W13Vec4Kernel one_row_pass, row_reuse;
+};
+// K_ITERS: the kernel walks K_ITERS * 256 inputs.
 template <int K_ITERS, int TOPK_STATIC, int SCALE_FMT>
+constexpr W13Vec4Variant w13_vec4_variant() {
+  return {K_ITERS * 256, TOPK_STATIC, SCALE_FMT,
+          &skinny_moe_nvfp4_w13_vec4_kernel<kW13MinBlocksOneRowPass, 0, K_ITERS,
+                                            TOPK_STATIC, SCALE_FMT>,
+          &skinny_moe_nvfp4_w13_vec4_kernel<kW13MinBlocksRowReuse, 1, K_ITERS,
+                                            TOPK_STATIC, SCALE_FMT>};
+}
+
+// The one list of these kernels: the dispatch launches the variant of the
+// shape of a call, the generic one of its scale format where no variant is
+// compiled for the shape, and w13_vec4_resident_blocks reads what all of them
+// compiled to. Scale planes have the runtime-K instance only: the H 2048 /
+// top-8 specialisation spills two registers with planes (lmem must stay 0).
+constexpr W13Vec4Variant kW13Vec4Variants[] = {
+    w13_vec4_variant<8, 8, ONECAT_NVFP4_SCALES_FP8>(),
+    w13_vec4_variant<10, 10, ONECAT_NVFP4_SCALES_FP8>(),
+    w13_vec4_variant<0, 0, ONECAT_NVFP4_SCALES_FP8>(),
+    w13_vec4_variant<0, 0, ONECAT_NVFP4_SCALES_S6_PLANES>()};
+static_assert(std::end(kW13Vec4Variants)[-1].hidden == 0 &&
+                  std::end(kW13Vec4Variants)[-2].hidden == 0,
+              "each scale format ends in a variant that serves every shape");
+
+inline const W13Vec4Variant& w13_vec4_variant_for(int32_t hidden,
+                                                  int32_t top_k,
+                                                  int32_t scale_format) {
+  const W13Vec4Variant* v = kW13Vec4Variants;
+  while (v->scale_format != scale_format ||
+         (v->hidden != 0 && (v->hidden != hidden || v->top_k != top_k)))
+    ++v;
+  return *v;
+}
+
 inline OnecatStatus launch_nvfp4_w13_vec4_dispatch(
-    dim3 grid, int num_tokens, const uint8_t* qc, const uint8_t* qs,
-    const float* gs, float gs_host, const half* x, half* inter,
-    const int* perm, const int* gids, const int* goff, int H, int I, int tk,
-    float swiglu_limit, int32_t activation, cudaStream_t cs) {
+    const W13Vec4Variant& variant, dim3 grid, int num_tokens,
+    const uint8_t* qc, const uint8_t* qs, const float* gs, float gs_host,
+    const half* x, half* inter, const int* perm, const int* gids,
+    const int* goff, int H, int I, int tk, float swiglu_limit,
+    int32_t activation, cudaStream_t cs) {
   if (num_tokens <= 8) {
-    skinny_moe_nvfp4_w13_vec4_kernel<kW13MinBlocksOneRowPass, 0, K_ITERS,
-                                     TOPK_STATIC, SCALE_FMT>
-        <<<grid, 256, 0, cs>>>(qc, qs, gs, gs_host, x, inter, perm, gids, goff,
-                               H, I, tk, swiglu_limit, activation, 0);
+    const W13Vec4Kernel kernel = variant.one_row_pass;
+    kernel<<<grid, kW13Vec4Threads, 0, cs>>>(qc, qs, gs, gs_host, x, inter,
+                                             perm, gids, goff, H, I, tk,
+                                             swiglu_limit, activation, 0);
   } else {
     const int z_shift = w13_z_shift(num_tokens);
     const dim3 grid_z(grid.x, grid.y << z_shift, 1u);
-    skinny_moe_nvfp4_w13_vec4_kernel<kW13MinBlocksRowReuse, 1, K_ITERS,
-                                     TOPK_STATIC, SCALE_FMT>
-        <<<grid_z, 256, 0, cs>>>(qc, qs, gs, gs_host, x, inter, perm, gids,
-                                 goff, H, I, tk, swiglu_limit, activation,
-                                 z_shift);
+    const W13Vec4Kernel kernel = variant.row_reuse;
+    kernel<<<grid_z, kW13Vec4Threads, 0, cs>>>(qc, qs, gs, gs_host, x, inter,
+                                               perm, gids, goff, H, I, tk,
+                                               swiglu_limit, activation,
+                                               z_shift);
   }
   return check_kernel_launch("skinny_moe_nvfp4_w13_vec4_kernel");
 }
+#endif  // !ONECAT_TARGET_SM75
 
 }  // namespace
 
 namespace onecat {
 namespace sm70 {
 namespace nvfp4_moe_detail {
+
+#if !defined(ONECAT_TARGET_SM75)
+OnecatStatus w13_vec4_resident_blocks(int32_t device, bool one_row_pass,
+                                      W13ResidentBlocks* out) {
+  if (!out) {
+    onecat::detail::set_last_error("w13_vec4_resident_blocks: null");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice dg(device);
+  if (dg.err != cudaSuccess)
+    return onecat::detail::check_cuda(dg.err, "w13_vec4_resident_blocks");
+  *out = W13ResidentBlocks{INT32_MAX, 0};
+  for (const W13Vec4Variant& variant : kW13Vec4Variants) {
+    int blocks = 0;
+    const cudaError_t err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &blocks, one_row_pass ? variant.one_row_pass : variant.row_reuse,
+        kW13Vec4Threads, 0);
+    if (err != cudaSuccess)
+      return onecat::detail::check_cuda(err, "w13_vec4_resident_blocks");
+    out->least = std::min(out->least, blocks);
+    out->most = std::max(out->most, blocks);
+  }
+  return ONECAT_OK;
+}
+#endif  // !ONECAT_TARGET_SM75
 
 OnecatStatus launch_skinny_nvfp4_w13_ex(const OnecatMoeSkinnyNvfp4W13Desc* d,
                                         int32_t activation,
@@ -570,33 +648,10 @@ OnecatStatus launch_skinny_nvfp4_w13_ex(const OnecatMoeSkinnyNvfp4W13Desc* d,
   auto* inter = static_cast<half*>(d->inter_slots);
 
   if (w13_uses_vec4_dispatch(d->vec4_interleaved, H, d->num_tokens)) {
-#if !defined(ONECAT_TARGET_SM75)
-    if (d->scale_format == ONECAT_NVFP4_SCALES_S6_PLANES) {
-      // Only the runtime-K instance: the H 2048 / top-8 specialisation spills two
-      // registers with planes (lmem must stay 0), and GLM runs H 4096 anyway.
-      // Volta library only: `reads_planes` rejects planes on Turing before this.
-      return launch_nvfp4_w13_vec4_dispatch<0, 0, ONECAT_NVFP4_SCALES_S6_PLANES>(
-          grid, d->num_tokens, qc, qs, d->w13_gscales, d->w13_global_scale_host, x,
-          inter, d->perm, d->gids, d->goff, H, I, tk, d->swiglu_limit, activation,
-          cs);
-    }
-#endif
-    if (H == 2048 && tk == 8) {
-      return launch_nvfp4_w13_vec4_dispatch<8, 8, ONECAT_NVFP4_SCALES_FP8>(
-          grid, d->num_tokens, qc, qs, d->w13_gscales, d->w13_global_scale_host,
-          x, inter, d->perm, d->gids, d->goff, H, I, tk, d->swiglu_limit,
-          activation, cs);
-    }
-    if (H == 2560 && tk == 10) {
-      return launch_nvfp4_w13_vec4_dispatch<10, 10, ONECAT_NVFP4_SCALES_FP8>(
-          grid, d->num_tokens, qc, qs, d->w13_gscales, d->w13_global_scale_host,
-          x, inter, d->perm, d->gids, d->goff, H, I, tk, d->swiglu_limit,
-          activation, cs);
-    }
-    return launch_nvfp4_w13_vec4_dispatch<0, 0, ONECAT_NVFP4_SCALES_FP8>(
-        grid, d->num_tokens, qc, qs, d->w13_gscales, d->w13_global_scale_host,
-        x, inter, d->perm, d->gids, d->goff, H, I, tk, d->swiglu_limit,
-        activation, cs);
+    return launch_nvfp4_w13_vec4_dispatch(
+        w13_vec4_variant_for(H, tk, d->scale_format), grid, d->num_tokens, qc, qs,
+        d->w13_gscales, d->w13_global_scale_host, x, inter, d->perm, d->gids,
+        d->goff, H, I, tk, d->swiglu_limit, activation, cs);
   }
   if (d->vec4_interleaved) {
     skinny_moe_nvfp4_w13_generic_kernel<true><<<grid, 256, 0, cs>>>(

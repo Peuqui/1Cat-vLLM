@@ -28,6 +28,20 @@ namespace onecat::sm70::nvfp4_moe_detail {
 inline constexpr int kW13MinBlocksOneRowPass = 3;
 inline constexpr int kW13MinBlocksRowReuse = 2;
 
+// What the kernels compiled to: the blocks that are resident on one SM of
+// `device` (registers, shared memory and threads of the compiled kernel
+// against the limits of the device), the least and the most over the kernels
+// the VEC4 decode dispatch launches for up to 8 rows (`one_row_pass`) or
+// above. The launch bounds only promise the minimum; a kernel that needs
+// fewer registers than they allow is resident more often, and the wave model
+// of decide_group_split would count too few blocks a wave. The test holds
+// both numbers against the constants above, on every card it runs on.
+struct W13ResidentBlocks {
+  int32_t least, most;
+};
+OnecatStatus w13_vec4_resident_blocks(int32_t device, bool one_row_pass,
+                                      W13ResidentBlocks* out);
+
 // The row-reuse kernel (more than 8 rows) multiplies the grid of a group by `1
 // << z_shift`.
 inline int w13_z_shift(int32_t rows) {
@@ -84,8 +98,10 @@ inline int32_t w2_ws_strip_tiles(int32_t S, int32_t M, int32_t H,
 // workspace, its reduce sums them into the output. The grouped forward runs
 // the kernel of two group halves concurrently and the reduce once after the
 // join; every other caller runs both. A single stage exists for the
-// single-strip workspace route only: the launcher rejects it for the fused M8
-// route, for a workspace of several strips or none, and for the direct push.
+// single-strip workspace route without a shared expert only: the launcher
+// rejects it for the fused M8 route, for a workspace of several strips or
+// none, for the direct push and for a descriptor with a shared expert (its
+// blocks belong to the kernel stage of the whole call, not of one half).
 enum class W2Stage { kKernelAndReduce, kKernelOnly, kReduceOnly };
 
 // The W2 launcher of skinny_moe_nvfp4_w2.cu behind onecat_moe_skinny_nvfp4_w2
@@ -186,11 +202,11 @@ inline bool split_is_possible(const GroupSplitQuery& q) {
          split_pays_off(q.rows, q.hidden, q.max_groups);
 }
 
-// First group index of the second half; max_groups (the group capacity: no
-// second half) when the call is not split. `sm_count` is the SM count of the
-// device the call runs on. The routed groups are known only on the device, so
-// the split is decided on a lower bound: the top_k experts of one token are
-// distinct, hence every call has at least top_k groups. The call is split when
+// Whether the call runs as two halves (the plan kernel then lays the groups
+// out as two windows). `sm_count` is the SM count of the device the call runs
+// on. The routed groups are known only on the device, so the split is decided
+// on a lower bound: the top_k experts of one token are distinct, hence every
+// call has at least top_k groups. The call is split when
 // that least number is two or more and exceeds the groups one wave holds (SMs
 // x resident blocks / blocks of one group, the row-reuse grid of a wide call
 // included): then the call needs more than one wave and, with valid routing
@@ -200,15 +216,14 @@ inline bool split_is_possible(const GroupSplitQuery& q) {
 // `groups_per_wave` is then 0. Ids outside the expert range or repeated within
 // a token can leave fewer groups than top_k, down to none: the launches of an
 // empty half then find no selection and the output is the same.
-inline int32_t decide_group_split(const GroupSplitQuery& q, int32_t sm_count) {
-  if (!split_is_possible(q)) return q.max_groups;
+inline bool decide_group_split(const GroupSplitQuery& q, int32_t sm_count) {
+  if (!split_is_possible(q)) return false;
   const int32_t resident_per_sm =
       (q.rows <= 8) ? kW13MinBlocksOneRowPass : kW13MinBlocksRowReuse;
   const int32_t blocks_per_group = (q.inter >> 5) << w13_z_shift(q.rows);
   const int32_t groups_per_wave = sm_count * resident_per_sm / blocks_per_group;
   const int32_t least_groups = std::min(q.top_k, q.max_groups);
-  if (least_groups < 2 || least_groups <= groups_per_wave) return q.max_groups;
-  return (q.max_groups + 1) / 2;
+  return least_groups >= 2 && least_groups > groups_per_wave;
 }
 
 }  // namespace onecat::sm70::nvfp4_moe_detail
