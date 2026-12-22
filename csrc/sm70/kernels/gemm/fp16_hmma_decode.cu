@@ -14,6 +14,8 @@ using onecat::sm70::warp_reduce_sum;
 using onecat::sm70::fp16_detail::dot8_u4_f32;
 using onecat::sm70::fp16_detail::ensure_max_shared_carveout;
 using onecat::sm70::fp16_detail::fp16_gemv_tiny_n_shape;
+using onecat::sm70::fp16_detail::fp16_hmma_tiny_n_rows_shape;
+using onecat::sm70::fp16_detail::fp16_tiny_n_rows_shape;
 using onecat::sm70::fp16_detail::fp16_mma_m8n8k4_rc;
 using onecat::sm70::fp16_detail::hmma_k16_smem_step;
 using onecat::sm70::fp16_detail::kFp16GemvTinyNmMaxRows;
@@ -1211,9 +1213,9 @@ OnecatStatus try_launch_fp16_decode(OnecatSession sess,
   // invariance across all prefill chunk sizes), else scalar FP32 GEMV for
   // decode (M<=256) and ultra-tiny N<=16 prefill (avoids cublasGemmEx INPLACE
   // FP16 split-K drift on N<64).
-  if (desc->m > 8 && desc->m <= 65536 && desc->n <= 64 && desc->k >= 1024 &&
+  if (desc->m > 8 && desc->m <= 65536 && fp16_tiny_n_rows_shape(desc->n, desc->k) &&
       (desc->k & 7) == 0 && aligned16) {
-    if ((desc->n & 7) == 0 && (desc->k & 511) == 0) {
+    if (fp16_hmma_tiny_n_rows_shape(desc->n, desc->k)) {
       float* tiny_partial = nullptr;
       unsigned int* tiny_done = nullptr;
       if (desc->m <= 256) {

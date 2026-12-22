@@ -9,6 +9,7 @@
 #include <cstdint>
 
 #include "fp16_dense_tc.h"
+#include "runtime/internal.hpp"
 #if !defined(ONECAT_TARGET_SM75)
 #include "fp16_dense_tc_kernels.cuh"
 #endif
@@ -18,18 +19,23 @@ namespace onecat::sm70::fp16_detail {
 bool fp16_tc_decode_served(const OnecatGemmFp16Desc* desc) {
   const bool aligned16 = ((reinterpret_cast<uintptr_t>(desc->a) & 15u) == 0u) &&
                          ((reinterpret_cast<uintptr_t>(desc->b) & 15u) == 0u);
-  const bool admissible = desc->m >= 2 && desc->m <= kTcMaxTokens &&
-                          desc->k % kTcKWindow == 0 && aligned16 && desc->beta == 0.0f &&
-                          desc->bias == nullptr;
+  const bool admissible = desc->m >= 2 && desc->k % kTcKWindow == 0 && aligned16 &&
+                          desc->beta == 0.0f && desc->bias == nullptr;
   if (!admissible) return false;
 #if defined(ONECAT_TARGET_SM75)
   cudaError_t err = cudaSuccess;
   const int sm_count = fp16_tc_sm_count_of_current_device(&err);
   // A failed device query is the launch's to report (launch_fp16_tc_decode repeats it).
-  return err != cudaSuccess ||
-         tc_beats_old_route_sm75(desc->m, desc->n, desc->k, desc->out_fp32, sm_count);
+  if (err != cudaSuccess) return true;
+  if (desc->m > kTcMaxTokens) {
+    return tc_rows_beat_old_route_sm75(desc->n, desc->k, sm_count,
+                                       static_cast<int>(onecat::detail::kFp16TinyNDoneElems),
+                                       static_cast<int>(onecat::detail::kFp16TinyNPartialElems));
+  }
+  return tc_beats_old_route_sm75(desc->m, desc->n, desc->k, desc->out_fp32, sm_count);
 #else
-  return tc_beats_old_route(desc->m, desc->n, desc->k, desc->out_fp32);
+  return desc->m <= kTcMaxTokens &&
+         tc_beats_old_route(desc->m, desc->n, desc->k, desc->out_fp32);
 #endif
 }
 
