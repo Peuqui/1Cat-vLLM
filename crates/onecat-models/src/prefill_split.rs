@@ -65,6 +65,12 @@ pub(crate) fn split_reserve_bytes(
     lane_reserve_bytes + stage_bytes
 }
 
+/// Rows of half A and half B of a chunk of `n` rows.
+pub(crate) fn split_rows(n: usize) -> (usize, usize) {
+    let tokens_a = (n / 2) / SPLIT_ROW_ALIGN * SPLIT_ROW_ALIGN;
+    (tokens_a, n - tokens_a)
+}
+
 /// Cuts `input` into halves if it is a plain single-sequence prefill of at least `min_tokens` rows
 /// whose second half fits the partner (`partner_max_tokens`).
 pub(crate) fn plan_split(
@@ -83,8 +89,7 @@ pub(crate) fn plan_split(
     if !plain || n < min_tokens {
         return None;
     }
-    let tokens_a = (n / 2) / SPLIT_ROW_ALIGN * SPLIT_ROW_ALIGN;
-    let tokens_b = n - tokens_a;
+    let (tokens_a, tokens_b) = split_rows(n);
     if tokens_a == 0 || tokens_b > partner_max_tokens {
         return None;
     }
@@ -375,4 +380,4 @@ impl SplitSync {
 
 #[cfg(test)]
 #[path = "prefill_split_tests.rs"]
-mod tests;
+pub(crate) mod tests;

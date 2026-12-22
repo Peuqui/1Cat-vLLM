@@ -24,6 +24,7 @@ use crate::{
 
 use super::Qwen35DenseRank;
 use super::live_blocks::live_kv_blocks;
+use super::ops_helpers::{PrefillNorm, fused_push_serves};
 use super::types::{MtpRunnerState, MtpShared, MtpWeights, Qwen35ExecView, TargetForwardPtrs};
 use super::weights::quantize_mtp_layer_weights;
 
@@ -407,13 +408,21 @@ impl Qwen35ExecView<'_> {
         num_tokens: i32,
         did_direct_push: bool,
         want_k16: bool,
-        allow_prefill_sp: bool,
+        prefill_norm: PrefillNorm,
         stream: OnecatStream,
     ) -> Result<(bool, bool)> {
         let sh = self.shared;
         let sc = self.scratch;
         if sh.tp_size > 1 {
             let comm_ref = require_comm(comm, "Qwen35 ar_norm_target_with_sp_flag")?;
+            if prefill_norm == PrefillNorm::CopyPathRows {
+                ops_comm::copy_path_rms_norm_fp16(
+                    comm_ref,
+                    &self.residual_norm_desc(norm_weight, num_tokens),
+                    stream,
+                )?;
+                return Ok((false, false));
+            }
             if did_direct_push || (want_k16 && num_tokens <= 64) {
                 // Only request K16 twin write alongside DirectPush (`recv_only=true`) for
                 // M=9..40 (M<=8 is faster reading contiguous row-major `a_fp16` in L1; M>40
@@ -443,22 +452,11 @@ impl Qwen35ExecView<'_> {
                     Err(_) => {}
                 }
             }
-            if allow_prefill_sp
-                && num_tokens > 64
-                && (sh.tp_size == 2 || sh.tp_size == 4)
-                && (num_tokens as usize).is_multiple_of(sh.tp_size)
+            if prefill_norm == PrefillNorm::FusedPush
+                && fused_push_serves(sh.tp_size, num_tokens, sh.hidden_size)
                 && ops_comm::prefill_push_rs_rms_norm_ag_fp16(
                     comm_ref,
-                    &OnecatCommRmsNormDesc {
-                        hidden_inout: sc.d_hidden.as_mut_ptr(),
-                        residual_inout: sc.d_residual.as_mut_ptr(),
-                        norm_weight: norm_weight.as_ptr(),
-                        num_tokens,
-                        hidden_size: sh.hidden_size,
-                        eps: sh.rms_eps,
-                        gemma_style: sh.gemma_rms_norm,
-                        ..Default::default()
-                    },
+                    &self.residual_norm_desc(norm_weight, num_tokens),
                     stream,
                 )
                 .is_ok()

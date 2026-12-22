@@ -10,13 +10,15 @@ use onecat_ops::{
 };
 
 use crate::blocks::dense_ops::{
-    DenseLinearExCall, supports_k16_activation, try_forward_dense_linear_ex,
+    DENSE_LINEAR_EX_MAX_TOKENS, DenseLinearExCall, supports_k16_activation,
+    try_forward_dense_linear_ex,
 };
 use crate::blocks::{
     DenseMlpWeights, LayerCancelPacer, StepCancelContext, forward_linear_opt_bias,
 };
 
 use super::Qwen35DenseRank;
+use super::ops_helpers::PrefillNorm;
 use super::types::{
     AttnBlockWeights, FullAttnQkvProj, GdnQkvzProj, Qwen35ExecView, TargetForwardPtrs,
 };
@@ -37,9 +39,7 @@ pub(super) struct LayerPassCtx<'a> {
     softmax_scale: f32,
     dp_info: Option<DirectPushMailbox>,
     use_gdn_verify_3in1: bool,
-    /// Fused 1-kernel PUSH RS+Norm+AG for prefill chunks. Its barrier kernel sizes its grid to the
-    /// whole GPU and keeps one generation counter per comm, so two concurrent streams must not use it.
-    allow_prefill_sp: bool,
+    prefill_norm: PrefillNorm,
 }
 
 /// State carried from one layer to the next.
@@ -228,7 +228,7 @@ impl Qwen35ExecView<'_> {
         max_kv_len: i32,
         max_blocks_per_seq: i32,
         ptrs: &'a TargetForwardPtrs,
-        allow_prefill_sp: bool,
+        prefill_norm: PrefillNorm,
         stream: OnecatStream,
     ) -> Result<LayerPassCtx<'a>> {
         let sh = self.shared;
@@ -272,11 +272,12 @@ impl Qwen35ExecView<'_> {
         )?;
 
         let softmax_scale = 1.0f32 / (sh.head_dim as f32).sqrt();
-        let dp_info = if num_tokens <= 256 && (sh.tp_size == 2 || sh.tp_size == 4) {
-            comm.and_then(DirectPushMailbox::query)
-        } else {
-            None
-        };
+        let dp_info =
+            if num_tokens <= DENSE_LINEAR_EX_MAX_TOKENS && (sh.tp_size == 2 || sh.tp_size == 4) {
+                comm.and_then(DirectPushMailbox::query)
+            } else {
+                None
+            };
         let use_gdn_verify_3in1 = self.allow_verify_gdn_3in1
             && !ptrs.out_state_slots.is_null()
             && max_q_len <= 8
@@ -298,7 +299,7 @@ impl Qwen35ExecView<'_> {
             softmax_scale,
             dp_info,
             use_gdn_verify_3in1,
-            allow_prefill_sp,
+            prefill_norm,
         })
     }
 
@@ -328,7 +329,7 @@ impl Qwen35ExecView<'_> {
             softmax_scale,
             ref dp_info,
             use_gdn_verify_3in1,
-            allow_prefill_sp,
+            prefill_norm,
         } = *ctx;
         let num_layers = sh.layers.len();
         let mut hidden_k16_valid = flow.hidden_k16_valid;
@@ -382,7 +383,7 @@ impl Qwen35ExecView<'_> {
             num_tokens,
             did_attn_dp,
             mlp_supports_k16(&sh.layers[i].mlp),
-            allow_prefill_sp,
+            prefill_norm,
             stream,
         )?;
 
@@ -471,7 +472,7 @@ impl Qwen35ExecView<'_> {
                         down_proj,
                         down_bias,
                     } => {
-                        let (ran_fused, mid_k16) = if num_tokens <= 256 {
+                        let (ran_fused, mid_k16) = if num_tokens <= DENSE_LINEAR_EX_MAX_TOKENS {
                             let ws = [gate_proj, up_proj];
                             let outs = [(DeviceMutPtr::from_buf(&sc.d_mlp_mid), sh.inter_local)];
                             try_forward_dense_linear_ex(
@@ -590,7 +591,7 @@ impl Qwen35ExecView<'_> {
                 num_tokens,
                 did_mlp_dp,
                 next_attn_k16,
-                allow_prefill_sp,
+                prefill_norm,
                 stream,
             )?;
             hidden_k16_valid = k16;
@@ -610,7 +611,7 @@ impl Qwen35ExecView<'_> {
                 num_tokens,
                 did_mlp_dp,
                 next_attn_k16,
-                allow_prefill_sp,
+                prefill_norm,
                 stream,
             )?;
         }
@@ -641,7 +642,7 @@ impl Qwen35ExecView<'_> {
             max_kv_len,
             max_blocks_per_seq,
             ptrs,
-            true,
+            PrefillNorm::FusedPush,
             stream,
         )?;
         let num_layers = self.shared.layers.len();

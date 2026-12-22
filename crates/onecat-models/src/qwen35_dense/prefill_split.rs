@@ -14,26 +14,40 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session};
 
 use crate::blocks::LayerCancelPacer;
+use crate::blocks::dense_ops::DENSE_LINEAR_EX_MAX_TOKENS;
 use crate::prefill_split::{
-    PrefillPartnerLease, SplitPlan, SplitSync, partner_capacity, plan_split, with_main_copy_path,
+    PrefillPartnerLease, SplitPlan, SplitSync, partner_capacity, plan_split, split_rows,
+    with_main_copy_path,
 };
 use crate::{PrefillLaneRunner, StepInput};
 
 use super::Qwen35DenseRank;
 use super::layers::LayerFlow;
+use super::ops_helpers::{PrefillNorm, fused_push_serves};
 use super::prefill_lane::Qwen35PrefillLaneRunner;
 use super::types::Qwen35Shared;
 
 /// Why the micro-batch split cannot run on a rank of this configuration (empty when it can); the
 /// one place that decides, for the KV reserve and the split alike. The family itself needs GDN
-/// layers (`uses_prefill_partner`).
-pub(super) fn split_blockers(tp_size: usize, dflash2_active: bool) -> Vec<&'static str> {
+/// layers (`uses_prefill_partner`). `min_tokens` is the switch, `prefill_chunk` the largest chunk.
+pub(super) fn split_blockers(
+    tp_size: usize,
+    dflash2_active: bool,
+    min_tokens: usize,
+    prefill_chunk: usize,
+) -> Vec<&'static str> {
     let mut blockers = Vec::new();
     if tp_size < 2 {
         blockers.push("tensor parallel size is 1");
     }
     if dflash2_active {
         blockers.push("DFlash2 speculation is active");
+    }
+    if !(min_tokens..=prefill_chunk).any(halves_keep_kernel_class) {
+        blockers.push(
+            "no chunk from the switch up to the prefill chunk splits into halves of the GEMM \
+             kernel class of the whole chunk",
+        );
     }
     blockers
 }
@@ -70,6 +84,40 @@ pub(super) fn fit_mtp_batch(
     let (kv_blocks, prefix_budget_bytes) =
         kv_budget(sizing, split_reserve(sizing.max_step_tokens), true);
     (sizing, kv_blocks, prefix_budget_bytes)
+}
+
+/// Whether both halves of a chunk of `chunk_tokens` rows take the GEMM kernels of the whole chunk
+/// (the dense linear EX kernel up to `DENSE_LINEAR_EX_MAX_TOKENS` rows, the tiled GEMMs above), so
+/// that they take the kernels of that pass and round like one pass of their own size. Half B has at
+/// least the rows of half A and at most those of the chunk, so half A decides. A chunk whose halves
+/// would cross that line runs in one pass.
+pub(super) fn halves_keep_kernel_class(chunk_tokens: usize) -> bool {
+    let (tokens_a, _) = split_rows(chunk_tokens);
+    let linear_ex = |rows: usize| rows <= DENSE_LINEAR_EX_MAX_TOKENS as usize;
+    tokens_a > 0 && linear_ex(tokens_a) == linear_ex(chunk_tokens)
+}
+
+/// The split of `input` for this model: `plan_split`, for chunks whose halves keep the kernel class.
+pub(super) fn plan_dense_split(
+    input: &StepInput,
+    min_tokens: usize,
+    partner_max_tokens: usize,
+) -> Option<SplitPlan> {
+    if !halves_keep_kernel_class(input.num_tokens as usize) {
+        return None;
+    }
+    plan_split(input, min_tokens, partner_max_tokens)
+}
+
+/// How both halves of a chunk of `chunk_tokens` rows reduce, so that they round like one pass of
+/// their own size: where one pass over the chunk takes the fused PUSH RS+Norm+AG kernel (which two
+/// concurrent streams must not use), on the copy path with its rounding per row.
+pub(super) fn halves_norm(tp_size: usize, chunk_tokens: i32, hidden_size: i32) -> PrefillNorm {
+    if fused_push_serves(tp_size, chunk_tokens, hidden_size) {
+        PrefillNorm::CopyPathRows
+    } else {
+        PrefillNorm::AllReduce
+    }
 }
 
 pub(super) struct PrefillSplit {
@@ -119,7 +167,8 @@ impl Qwen35DenseRank {
     /// Called at the end of `prepare_step`: arms the micro-batch split for this step or clears it.
     pub(super) fn prepare_prefill_split(&mut self, input: &StepInput) {
         if let Some(split) = self.split.as_mut() {
-            split.pending = plan_split(input, split.min_tokens, split.partner.max_chunk_tokens());
+            split.pending =
+                plan_dense_split(input, split.min_tokens, split.partner.max_chunk_tokens());
         }
     }
 
@@ -181,6 +230,11 @@ impl Qwen35DenseRank {
         // Half B: everything A's prepare queued on the main stream (slot zeroing, replays) first.
         split.sync.fork(stream)?;
         let view_a = self.exec_view();
+        let prefill_norm = halves_norm(
+            self.shared.tp_size,
+            (pend.tokens_a + pend.tokens_b) as i32,
+            self.shared.hidden_size,
+        );
         // Everything that queues work of half B; the main stream joins it whatever the outcome.
         let completed = split.sync.issue_then_join(stream, || {
             let ptrs_b = split.partner.prepare_chunk_inputs(&pend.step_b, stream_b)?;
@@ -194,7 +248,7 @@ impl Qwen35DenseRank {
                 pend.seq_len_a,
                 pend.max_blocks_per_seq,
                 &ptrs_a,
-                false,
+                prefill_norm,
                 stream,
             )?;
             let ctx_b = view_b.begin_layer_pass(
@@ -206,7 +260,7 @@ impl Qwen35DenseRank {
                 pend.total_max_kv_len,
                 pend.max_blocks_per_seq,
                 &ptrs_b,
-                false,
+                prefill_norm,
                 stream_b,
             )?;
 

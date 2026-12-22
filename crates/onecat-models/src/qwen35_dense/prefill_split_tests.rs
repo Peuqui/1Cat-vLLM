@@ -1,26 +1,114 @@
 // SPDX-License-Identifier: Apache-2.0
 // Which dense Qwen3.5/3.8 configurations can run the prefill micro-batch split: the one predicate that
-// decides the KV reserve and the split, with the reason the boot reports for a switch without effect.
-// And that the split's reserve leaves the MTP batch and the GDN slots as they are.
+// decides the KV reserve and the split, with the reason the boot reports for a switch without effect;
+// which chunks it splits, how its halves reduce and what it reserves. And that the split's reserve
+// leaves the MTP batch and the GDN slots as they are.
 
 use super::super::buffers::{compute_qwen35_kv_blocks_budget, compute_qwen35_logical_gdn_slots};
-use super::{SpecSizing, fit_mtp_batch, split_blockers};
-use crate::prefill_split::resolve_split_min_tokens;
+use super::super::ops_helpers::PrefillNorm;
+use super::{
+    SpecSizing, fit_mtp_batch, halves_keep_kernel_class, halves_norm, plan_dense_split,
+    split_blockers,
+};
+use crate::blocks::dense_ops::DENSE_LINEAR_EX_MAX_TOKENS;
+use crate::prefill_split::tests::prefill_step;
+use crate::prefill_split::{partner_capacity, plan_split, resolve_split_min_tokens};
+
+#[test]
+fn the_halves_round_like_a_pass_of_their_own_size() {
+    // The one pass takes the fused PUSH RS+Norm+AG kernel: the halves the copy path with its
+    // rounding, whatever their own row counts.
+    for (tp, rows) in [(2, 4096), (2, 66), (4, 1028)] {
+        assert_eq!(
+            halves_norm(tp, rows, 5120),
+            PrefillNorm::CopyPathRows,
+            "tp {tp}, {rows} rows"
+        );
+    }
+    // The one pass all-reduces, then normalises: the halves too.
+    for (tp, rows, hidden) in [
+        (2, 4097, 5120),
+        (2, 64, 5120),
+        (4, 1030, 5120),
+        (2, 4096, 8200),
+        (2, 4096, 5124),
+    ] {
+        assert_eq!(
+            halves_norm(tp, rows, hidden),
+            PrefillNorm::AllReduce,
+            "tp {tp}, {rows} rows, hidden {hidden}"
+        );
+    }
+}
 
 #[test]
 fn the_split_runs_on_tensor_parallel_models_without_dflash2() {
-    assert!(split_blockers(2, false).is_empty());
+    assert!(split_blockers(2, false, 2048, 2048).is_empty());
     assert_eq!(
-        resolve_split_min_tokens(2048, "Qwen3.5 dense", &split_blockers(2, false)).unwrap(),
+        resolve_split_min_tokens(2048, "Qwen3.5 dense", &split_blockers(2, false, 2048, 2048))
+            .unwrap(),
         2048
     );
 }
 
 #[test]
+fn only_chunks_whose_halves_keep_the_gemm_kernel_class_split() {
+    let max = DENSE_LINEAR_EX_MAX_TOKENS as usize;
+    // Both halves and the chunk on the linear EX kernel.
+    assert!(halves_keep_kernel_class(max));
+    assert!(halves_keep_kernel_class(128));
+    // Chunk on the tiled GEMMs, a half still on the linear EX kernel: one pass.
+    assert!(!halves_keep_kernel_class(max + 1));
+    // Half A is aligned down to 64 rows: it passes the line only from 2 * (max + 64) rows on.
+    assert!(!halves_keep_kernel_class(2 * (max + 64) - 1));
+    // Both halves past the line, like the chunk.
+    assert!(halves_keep_kernel_class(2 * (max + 64)));
+    assert!(halves_keep_kernel_class(2048));
+    // Too few rows for an aligned half A.
+    assert!(!halves_keep_kernel_class(127));
+}
+
+#[test]
+fn a_chunk_whose_halves_would_cross_the_kernel_line_runs_in_one_pass() {
+    let max = DENSE_LINEAR_EX_MAX_TOKENS as usize;
+    let crossing = prefill_step(2 * max, 0);
+    assert!(plan_split(&crossing, 128, 4096).is_some());
+    assert!(plan_dense_split(&crossing, 128, 4096).is_none());
+    for rows in [max, 4096] {
+        let step = prefill_step(rows, 0);
+        assert!(
+            plan_dense_split(&step, 128, partner_capacity(4096)).is_some(),
+            "{rows} rows"
+        );
+    }
+}
+
+#[test]
+fn a_switch_whose_chunks_never_keep_the_kernel_class_aborts_the_boot() {
+    let max = DENSE_LINEAR_EX_MAX_TOKENS as usize;
+    // Every chunk from the switch up to the prefill chunk would cross the line.
+    let blockers = split_blockers(2, false, max + 1, 2 * max);
+    assert_eq!(blockers.len(), 1);
+    let err = resolve_split_min_tokens(max + 1, "Qwen3.5 dense", &blockers)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("GEMM kernel class"), "{err}");
+    // One chunk size in range that keeps it is enough.
+    assert!(split_blockers(2, false, 128, 2 * max).is_empty());
+    assert!(split_blockers(2, false, max + 1, 2048).is_empty());
+}
+
+#[test]
 fn each_blocker_is_named_and_aborts_a_switch_that_is_on() {
     for (blockers, reason) in [
-        (split_blockers(1, false), "tensor parallel size is 1"),
-        (split_blockers(2, true), "DFlash2 speculation is active"),
+        (
+            split_blockers(1, false, 2048, 2048),
+            "tensor parallel size is 1",
+        ),
+        (
+            split_blockers(2, true, 2048, 2048),
+            "DFlash2 speculation is active",
+        ),
     ] {
         assert_eq!(blockers.len(), 1, "{reason}");
         let err = resolve_split_min_tokens(2048, "Qwen3.5 dense", &blockers)
@@ -32,7 +120,7 @@ fn each_blocker_is_named_and_aborts_a_switch_that_is_on() {
             0
         );
     }
-    let both = split_blockers(1, true);
+    let both = split_blockers(1, true, 2048, 2048);
     assert_eq!(both.len(), 2);
 }
 

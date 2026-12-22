@@ -258,7 +258,12 @@ impl Qwen35DenseRank {
         let split_min_tokens = crate::prefill_split::resolve_split_min_tokens(
             plan.prefill_overlap_min_tokens,
             "Qwen3.5 dense",
-            &prefill_split::split_blockers(tp_size, dflash2_enabled),
+            &prefill_split::split_blockers(
+                tp_size,
+                dflash2_enabled,
+                plan.prefill_overlap_min_tokens,
+                plan.prefill_chunk,
+            ),
         )?;
         let prefill_lane_reserve_bytes = if plan.prefill_lane.enabled {
             plan.prefill_lane.estimated_vram_reserve_bytes

@@ -659,6 +659,10 @@ fn extract_weight_slot(
     }
 }
 
+/// Most rows a dense prefill pass sends through `onecat_dense_linear_ex`; larger passes take the
+/// tiled GEMMs. Rows of one pass therefore round alike only with passes on the same side.
+pub const DENSE_LINEAR_EX_MAX_TOKENS: i32 = 256;
+
 /// Dispatches a dense linear op through the unified `onecat_dense_linear_ex` C ABI.
 /// Returns `(handled, wrote_k16)` where `handled == false` signals clean caller fallback.
 pub fn try_forward_dense_linear_ex(
@@ -743,7 +747,7 @@ pub fn try_forward_dense_linear_ex(
         && !call.fuse_silu_mul
         && no == 1
         && desc.n_ba == 0
-        && call.num_tokens <= 256
+        && call.num_tokens <= DENSE_LINEAR_EX_MAX_TOKENS
         && (call.num_tokens as i64) * (total_out_n as i64) <= mb.max_elems
     {
         desc.slot0_peer0 = mb.slot0[0].as_mut_ptr();

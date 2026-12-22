@@ -11,7 +11,9 @@ use onecat_ops::{
     OnecatSplit4WayDesc, OnecatStream, Session,
 };
 
-use crate::blocks::dense_ops::{DenseLinearExCall, try_forward_dense_linear_ex};
+use crate::blocks::dense_ops::{
+    DENSE_LINEAR_EX_MAX_TOKENS, DenseLinearExCall, try_forward_dense_linear_ex,
+};
 use crate::blocks::{
     PoolingStrategy, build_dummy_embed_step, pool_and_normalize, read_fp16_hidden_f32, require_comm,
 };
@@ -19,6 +21,30 @@ use crate::{LinearWeight, ModelRunner, StepInput};
 
 use super::Qwen35DenseRank;
 use super::types::{FullAttnQkvProj, KvProj, Qwen35ExecView};
+
+/// How a pass of the target layers reduces the TP partials ahead of each residual RMSNorm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PrefillNorm {
+    /// One pass over the rows: the fused PUSH RS+Norm+AG kernel wherever it serves them
+    /// ([`fused_push_serves`]). Its barrier kernel sizes its grid to the whole GPU and keeps one
+    /// generation counter per comm, so two concurrent streams must not use it.
+    FusedPush,
+    /// A half of a split chunk whose one pass takes the fused kernel: the copy path reduces with
+    /// the kernel's rounding per row, so each half rounds like one pass of its own size.
+    CopyPathRows,
+    /// Plain all-reduce, then residual + RMSNorm.
+    AllReduce,
+}
+
+/// Whether the fused PUSH RS+Norm+AG kernel serves a pass of `num_tokens` rows: the one place that
+/// decides, for a one-pass prefill and for the halves of a split chunk alike.
+pub(super) fn fused_push_serves(tp_size: usize, num_tokens: i32, hidden_size: i32) -> bool {
+    num_tokens > 64
+        && (tp_size == 2 || tp_size == 4)
+        && (num_tokens as usize).is_multiple_of(tp_size)
+        && hidden_size % 8 == 0
+        && hidden_size <= 8192
+}
 
 impl Qwen35ExecView<'_> {
     #[inline]
@@ -68,6 +94,7 @@ impl Qwen35ExecView<'_> {
     /// Target-layer AR + Residual + RMSNorm with:
     /// - DirectPush recv-only (when `did_direct_push == true`) + optional K16 twin
     /// - Prefill / C=16 verify 1-kernel PUSH RS + SP-Residual + RMSNorm + PUSH AG (`num_tokens > 64`)
+    /// - The copy path with that kernel's rounding for a half of a split chunk (`prefill_norm`)
     /// - Standard fallback otherwise.
     ///
     /// Returns `true` iff `self.scratch.d_hidden_k16` was populated with a valid K16 twin.
@@ -80,13 +107,21 @@ impl Qwen35ExecView<'_> {
         num_tokens: i32,
         did_direct_push: bool,
         want_k16: bool,
-        allow_prefill_sp: bool,
+        prefill_norm: PrefillNorm,
         stream: OnecatStream,
     ) -> Result<bool> {
         let sh = self.shared;
         let sc = self.scratch;
         if sh.tp_size > 1 {
             let comm_ref = require_comm(comm, "Qwen35 all_reduce_add_rms_norm_target")?;
+            if prefill_norm == PrefillNorm::CopyPathRows {
+                ops_comm::copy_path_rms_norm_fp16(
+                    comm_ref,
+                    &self.residual_norm_desc(norm_weight, num_tokens),
+                    stream,
+                )?;
+                return Ok(false);
+            }
             if did_direct_push || (want_k16 && num_tokens <= 40) {
                 // Only request K16 twin write alongside DirectPush (`recv_only=true`) for
                 // M=9..40 (M<=8 is faster reading contiguous row-major `a_fp16` in L1; M>40
@@ -116,22 +151,11 @@ impl Qwen35ExecView<'_> {
                     Err(_) => {}
                 }
             }
-            if allow_prefill_sp
-                && num_tokens > 64
-                && (sh.tp_size == 2 || sh.tp_size == 4)
-                && (num_tokens as usize).is_multiple_of(sh.tp_size)
+            if prefill_norm == PrefillNorm::FusedPush
+                && fused_push_serves(sh.tp_size, num_tokens, sh.hidden_size)
                 && ops_comm::prefill_push_rs_rms_norm_ag_fp16(
                     comm_ref,
-                    &OnecatCommRmsNormDesc {
-                        hidden_inout: sc.d_hidden.as_mut_ptr(),
-                        residual_inout: sc.d_residual.as_mut_ptr(),
-                        norm_weight: norm_weight.as_ptr(),
-                        num_tokens,
-                        hidden_size: sh.hidden_size,
-                        eps: sh.rms_eps,
-                        gemma_style: sh.gemma_rms_norm,
-                        ..Default::default()
-                    },
+                    &self.residual_norm_desc(norm_weight, num_tokens),
                     stream,
                 )
                 .is_ok()
@@ -141,6 +165,27 @@ impl Qwen35ExecView<'_> {
         }
         self.all_reduce_add_rms_norm(comm, norm_weight, num_tokens, stream)?;
         Ok(false)
+    }
+
+    /// Descriptor of the TP all-reduce + residual add + RMSNorm of the scratch rows.
+    #[inline]
+    pub(super) fn residual_norm_desc(
+        &self,
+        norm_weight: DevicePtr,
+        num_tokens: i32,
+    ) -> OnecatCommRmsNormDesc {
+        let sh = self.shared;
+        let sc = self.scratch;
+        OnecatCommRmsNormDesc {
+            hidden_inout: sc.d_hidden.as_mut_ptr(),
+            residual_inout: sc.d_residual.as_mut_ptr(),
+            norm_weight: norm_weight.as_ptr(),
+            num_tokens,
+            hidden_size: sh.hidden_size,
+            eps: sh.rms_eps,
+            gemma_style: sh.gemma_rms_norm,
+            ..Default::default()
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -159,7 +204,7 @@ impl Qwen35ExecView<'_> {
         ws_bytes: usize,
         stream: OnecatStream,
     ) -> Result<(bool, bool)> {
-        if num_tokens <= 256 {
+        if num_tokens <= DENSE_LINEAR_EX_MAX_TOKENS {
             let n = w.out_features();
             let n_out = if fuse_silu_mul { n / 2 } else { n };
             if !fuse_silu_mul || (n % 2 == 0) {
@@ -202,7 +247,7 @@ impl Qwen35ExecView<'_> {
         let n = w.out_features();
         if let Some(mb) = dp
             && num_tokens > 0
-            && num_tokens <= 256
+            && num_tokens <= DENSE_LINEAR_EX_MAX_TOKENS
             && n == self.shared.hidden_size
             && (num_tokens as i64) * (self.shared.hidden_size as i64) <= mb.max_elems
         {
@@ -335,7 +380,7 @@ impl Qwen35ExecView<'_> {
         match qkv {
             FullAttnQkvProj::FusedAll { qkv_gate, has_gate } => {
                 let mut ran_fused_split4 = false;
-                if num_tokens <= 256 {
+                if num_tokens <= DENSE_LINEAR_EX_MAX_TOKENS {
                     let weights = [qkv_gate];
                     let outputs_4 = [
                         (DeviceMutPtr::from_buf(&sc.d_qkv), q_dim_local),
@@ -425,7 +470,7 @@ impl Qwen35ExecView<'_> {
                 }
             }
             FullAttnQkvProj::FusedQGate { q_qgate, kv } => {
-                if num_tokens <= 256 {
+                if num_tokens <= DENSE_LINEAR_EX_MAX_TOKENS {
                     let outputs_4 = [
                         (DeviceMutPtr::from_buf(&sc.d_qkv), q_dim_local),
                         (DeviceMutPtr::from_buf(&sc.d_z_or_gate), q_dim_local),
@@ -511,7 +556,7 @@ impl Qwen35ExecView<'_> {
                 q_gate_proj,
                 kv,
             } => {
-                if num_tokens <= 256 {
+                if num_tokens <= DENSE_LINEAR_EX_MAX_TOKENS {
                     let ran = match (q_gate_proj, kv) {
                         (Some(q_gate), KvProj::Separate { k_proj, v_proj }) => {
                             let ws = [q_proj, q_gate, k_proj, v_proj];

@@ -17,7 +17,8 @@ use onecat_ops::{
 
 use crate::LinearWeight;
 use crate::blocks::dense_ops::{
-    DenseLinearExCall, supports_k16_activation, try_forward_dense_linear_ex,
+    DENSE_LINEAR_EX_MAX_TOKENS, DenseLinearExCall, supports_k16_activation,
+    try_forward_dense_linear_ex,
 };
 use crate::blocks::require_comm;
 
@@ -50,7 +51,8 @@ impl Qwen35ExecView<'_> {
             }
             _ => None,
         };
-        let (ran_unified_gdn, fused_qkvz_u, fused_ba_u) = if num_tokens <= 256 {
+        let linear_ex = num_tokens <= DENSE_LINEAR_EX_MAX_TOKENS;
+        let (ran_unified_gdn, fused_qkvz_u, fused_ba_u) = if linear_ex {
             match &gdn.in_proj_qkvz {
                 GdnQkvzProj::Fused(qkvz) => {
                     let ws = [qkvz];

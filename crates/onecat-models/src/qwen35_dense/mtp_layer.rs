@@ -15,10 +15,11 @@ use onecat_ops::{
     OnecatStream, Session,
 };
 
-use crate::blocks::dense_ops::supports_k16_activation;
+use crate::blocks::dense_ops::{DENSE_LINEAR_EX_MAX_TOKENS, supports_k16_activation};
 use crate::blocks::{is_unsupported, require_comm};
 
 use super::Qwen35DenseRank;
+use super::ops_helpers::PrefillNorm;
 use super::types::{FullAttnQkvProj, MtpShared, Qwen35ExecView, Qwen35MtpCoreScratch};
 
 /// Device pointers for post-KV-write accepted-row compaction during MTP Sync (`M = eff_b`).
@@ -163,7 +164,8 @@ impl Qwen35ExecView<'_> {
         let ws_ptr = DeviceMutPtr::from_buf(&sc.d_workspace);
         let ws_bytes = sc.d_workspace.len();
         let h = sh.hidden_size;
-        let (fc_w, attn_qkv_w, attn_o_w, mlp_gate_up_w, mlp_down_w) = if num_tokens <= 256 {
+        let linear_ex = num_tokens <= DENSE_LINEAR_EX_MAX_TOKENS;
+        let (fc_w, attn_qkv_w, attn_o_w, mlp_gate_up_w, mlp_down_w) = if linear_ex {
             if let Some(ql) = mtp.quant_layer.as_ref() {
                 (
                     &ql.fc,
@@ -191,7 +193,7 @@ impl Qwen35ExecView<'_> {
             )
         };
 
-        let mtp_dp = if num_tokens <= 256 && (sh.tp_size == 2 || sh.tp_size == 4) {
+        let mtp_dp = if linear_ex && (sh.tp_size == 2 || sh.tp_size == 4) {
             comm.and_then(DirectPushMailbox::query)
         } else {
             None
@@ -350,7 +352,7 @@ impl Qwen35ExecView<'_> {
             };
 
             // Unified TP2 / TP4 / TP8 row-parallel mtp.fc + DirectPush overwrite_res (+ K16 twin).
-            if num_tokens <= 256 {
+            if linear_ex {
                 let did_fc_dp = self.forward_row_parallel_direct_push(
                     sess,
                     mtp_dp.as_ref(),
@@ -681,7 +683,7 @@ impl Qwen35ExecView<'_> {
             attn_tokens,
             did_mtp_attn_dp,
             supports_k16_activation(mlp_gate_up_w),
-            true,
+            PrefillNorm::FusedPush,
             stream,
         )?;
 
@@ -757,7 +759,7 @@ impl Qwen35ExecView<'_> {
             attn_tokens,
             did_mtp_mlp_dp,
             false,
-            true,
+            PrefillNorm::FusedPush,
             stream,
         )?;
         Ok(())

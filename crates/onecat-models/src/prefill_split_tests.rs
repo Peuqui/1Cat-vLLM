@@ -9,7 +9,7 @@ use super::{
 use crate::StepInput;
 
 /// A single-sequence prefill chunk of `n` rows at KV positions `start..start + n`.
-fn prefill_step(n: usize, start: usize) -> StepInput {
+pub(crate) fn prefill_step(n: usize, start: usize) -> StepInput {
     StepInput {
         token_ids: (0..n as i32).collect(),
         positions: (start as i32..(start + n) as i32).collect(),
