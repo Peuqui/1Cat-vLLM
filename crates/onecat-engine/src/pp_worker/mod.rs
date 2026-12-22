@@ -18,6 +18,7 @@ mod pipeline;
 mod pipeline_tests;
 mod prefill_pipe;
 mod radix_sync;
+mod rank_graphs;
 mod stage_cmd_bus;
 mod stage_sparse_state;
 mod stage_spec_access;
@@ -28,6 +29,8 @@ mod stage_step_spec;
 mod stage_transport;
 mod stage_worker;
 mod stage_worker_init;
+#[cfg(test)]
+mod stage_worker_tests;
 mod wire;
 mod wire_codec;
 mod wire_ext;
