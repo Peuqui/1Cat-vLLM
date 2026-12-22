@@ -16,10 +16,12 @@
 
 use std::fs;
 use std::path::Path;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use onecat_plan::{GLM5_DRAFTER_EMBEDDING, StageLayout};
 
+use crate::auto_pack::PackSummary;
 use crate::onecw_writer::OnecwWriter;
 use crate::pack_dflash2::{
     emit_rep_raw, inspect_dflash2_spec, pack_dflash2_replicated_phase, pack_dflash2_sharded_phase,
@@ -30,12 +32,14 @@ use crate::stream_writer::bytes_to_fp16_raw;
 
 /// Packs the drafter checkpoint `drafter_dir` and the embedding of the GLM checkpoint `model_dir`
 /// into `out_dir/rank{r}.1cw` for the `tp` ranks of the last pipeline stage, the sidecar it loads.
+/// `onecat pack --dflash2-dir` of a GLM checkpoint and the auto-pack end here.
 pub fn pack_glm5_drafter(
     drafter_dir: &Path,
     model_dir: &Path,
     out_dir: &Path,
     tp: usize,
-) -> Result<()> {
+) -> Result<PackSummary> {
+    let t0 = Instant::now();
     StageLayout::check_width(tp)?;
     fs::create_dir_all(out_dir)?;
     let spec = parse_glm5_spec(model_dir)?;
@@ -74,10 +78,22 @@ pub fn pack_glm5_drafter(
     let shape: Vec<i64> = meta.shape.iter().map(|&d| d as i64).collect();
     emit_rep_raw(&mut writers, GLM5_DRAFTER_EMBEDDING, &fp16, "fp16", shape)?;
     pack_dflash2_sharded_phase(drafter_dir, &mut writers, tp)?;
-    for writer in writers {
-        writer.finish()?;
-    }
-    Ok(())
+    let stats = writers
+        .into_iter()
+        .map(OnecwWriter::finish)
+        .collect::<Result<Vec<_>>>()?;
+    Ok(PackSummary {
+        out_dir: out_dir.to_path_buf(),
+        model_arch: format!("{} drafter", spec.arch),
+        tp_size: tp,
+        pp_size: 1,
+        total_disk_bytes: stats.iter().map(|s| s.file_bytes).sum(),
+        arena_bytes: stats[0].arena_bytes,
+        replicated_bytes: stats[0].replicated_bytes,
+        elapsed_s: t0.elapsed().as_secs_f64(),
+        has_mtp: false,
+        has_dflash2: true,
+    })
 }
 
 #[cfg(test)]
@@ -87,3 +103,7 @@ mod tests;
 #[cfg(test)]
 #[path = "pack_glm5_drafter_cut_tests.rs"]
 mod cut_tests;
+
+#[cfg(test)]
+#[path = "pack_glm5_drafter_entry_tests.rs"]
+mod entry_tests;

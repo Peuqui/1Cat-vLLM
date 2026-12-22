@@ -88,7 +88,7 @@ fn write_safetensors(path: &Path, tensors: &[(String, Vec<usize>, Vec<u8>)]) {
 
 /// A drafter checkpoint of the real one's structure (every tensor the packer reads, a selector,
 /// KV heads that divide by two) at the hidden width of `TinyGlm`.
-fn write_tiny_drafter(dir: &Path) {
+pub(super) fn write_tiny_drafter(dir: &Path) {
     fs::create_dir_all(dir).unwrap();
     let config = json!({
         "architectures": ["DFlash2DraftModel"],
@@ -230,7 +230,7 @@ fn assert_slices_make_the_whole(whole: &Held, ranks: &[Held]) -> usize {
     sliced
 }
 
-fn scratch(tag: &str) -> PathBuf {
+pub(super) fn scratch(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("glm5-drafter-cut-{}-{tag}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();

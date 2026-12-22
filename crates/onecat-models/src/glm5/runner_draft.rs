@@ -162,7 +162,7 @@ impl Glm5Draft {
         };
         let engine = SharedDFlash2Engine::init(sess, &arena, &meta, host, stream)?;
         let (_, embed) = arena.get(GLM5_DRAFTER_EMBEDDING).with_context(
-            || "the drafter pack has no target embedding (pack it with pack_glm5_drafter)",
+            || "the drafter pack has no target embedding (make it with `onecat pack --dflash2-dir`)",
         )?;
         let rows = setup.max_step_tokens;
         let new_slot = || -> Result<Mutex<DraftD2hSlot>> {

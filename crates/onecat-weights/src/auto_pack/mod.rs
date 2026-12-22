@@ -26,9 +26,11 @@ use crate::safetensors::SafetensorsSource;
 use crate::source::{SourceFormat, WeightSource};
 
 mod detect;
+mod entry;
 mod pack;
 
 use detect::{build_hf_spec, dispatch_specialized_family};
+use entry::pack_safetensors_entry;
 use pack::{create_hf_writer, emit_hf_replicated_phase, emit_hf_sharded_phase, pack_hf_rank};
 
 /// Extended options for pure-Rust HuggingFace Safetensors -> `.1cw` packing across all families.
@@ -191,9 +193,7 @@ pub fn resolve_or_prepare_pack_dir_with_options(
     );
     let staging = cache.begin_write(&key)?;
     let summary = match fmt {
-        SourceFormat::Safetensors => {
-            pack_hf_safetensors_with_options(model_path, staging.path(), opts)?
-        }
+        SourceFormat::Safetensors => pack_safetensors_entry(model_path, staging.path(), opts)?,
         SourceFormat::Gguf => pack_gguf_to_onecw_with_dflash2(
             model_path,
             staging.path(),
