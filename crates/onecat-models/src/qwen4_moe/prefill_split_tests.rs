@@ -2,7 +2,7 @@
 // Which Qwen4 configurations can run the prefill micro-batch split: the one predicate that decides the
 // KV reserve and the split, with the reason the boot reports for a switch without effect.
 
-use super::split_blockers;
+use super::{split_blockers, split_reserve};
 use crate::prefill_split::resolve_split_min_tokens;
 
 /// Half B of a split chunk reads the PLE rows that `prepare_step` looked up for the whole chunk,
@@ -110,6 +110,28 @@ fn half_b_reads_the_ple_rows_of_the_whole_chunk_lookup_from_row_a() {
         differs[2..].iter().all(|d| !d),
         "only rows a and a+1 differ"
     );
+}
+
+#[test]
+fn the_split_reserve_counts_the_copy_path_stage_of_both_communicators() {
+    let cfg = onecat_plan::ModelConfig::from_json_value(&serde_json::json!({
+        "architectures": ["Qwen4MoeForCausalLM"],
+        "model_type": "qwen4_moe",
+        "vocab_size": 248320,
+        "hidden_size": 2048,
+        "intermediate_size": 512,
+        "num_hidden_layers": 40,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 4,
+        "head_dim": 256,
+        "num_experts": 256,
+        "num_experts_per_tok": 8
+    }))
+    .expect("qwen4 config");
+    // 4096-row chunks on TP2: halves of at most 2112 rows; each of the two communicators stages
+    // 2 copies of 2112 x 2048 FP16 values on the card.
+    let lane = onecat_plan::lane::estimate_qwen4_lane_reserve_bytes(2, &cfg, 2112, true);
+    assert_eq!(split_reserve(2, &cfg, 4096) - lane, 2 * 2 * 2112 * 2048 * 2);
 }
 
 #[test]

@@ -317,14 +317,8 @@ impl Qwen4MoeRank {
             .max(max_batch)
             .max(spec_max_batch * (spec_steps + 1))
             .max(256);
-        // The partner of half B is a layers-only prefill lane runner for half the rows.
         let split_reserve_bytes = if split_min_tokens > 0 {
-            onecat_plan::lane::estimate_qwen4_lane_reserve_bytes(
-                tp_size,
-                model_cfg,
-                crate::prefill_split::partner_capacity(max_step_tokens),
-                true,
-            )
+            prefill_split::split_reserve(tp_size, model_cfg, max_step_tokens)
         } else {
             0
         };

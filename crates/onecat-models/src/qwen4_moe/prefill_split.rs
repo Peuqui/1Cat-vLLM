@@ -9,10 +9,12 @@
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session};
+use onecat_plan::ModelConfig;
 
 use crate::blocks::LayerCancelPacer;
 use crate::prefill_split::{
-    PrefillPartnerLease, SplitPlan, SplitSync, partner_capacity, plan_split, with_main_copy_path,
+    PrefillPartnerLease, SplitPlan, SplitSync, partner_capacity, plan_split, split_reserve_bytes,
+    with_main_copy_path,
 };
 use crate::{PrefillLaneRunner, StepInput};
 
@@ -60,6 +62,23 @@ impl PrefillSplit {
             sync,
         })
     }
+}
+
+/// VRAM the split takes from the KV pool for chunks of up to `max_step_tokens` rows: the partner of
+/// half B is a layers-only prefill lane runner for half the rows, and the all-reduces of both
+/// halves stage on the copy path.
+pub(super) fn split_reserve(
+    tp_size: usize,
+    model_cfg: &ModelConfig,
+    max_step_tokens: usize,
+) -> usize {
+    let lane = onecat_plan::lane::estimate_qwen4_lane_reserve_bytes(
+        tp_size,
+        model_cfg,
+        partner_capacity(max_step_tokens),
+        true,
+    );
+    split_reserve_bytes(lane, tp_size, max_step_tokens, model_cfg.hidden_size)
 }
 
 /// Why the micro-batch split cannot run on a rank of this configuration (empty when it can); the
