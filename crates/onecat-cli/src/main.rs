@@ -10,6 +10,8 @@ mod cli_args;
 mod doctor;
 mod engram_cmd;
 mod image;
+#[cfg(test)]
+mod pack_split_tests;
 mod preflight;
 mod verify_ci;
 mod verify_prefix;
@@ -28,8 +30,8 @@ use tracing_subscriber::EnvFilter;
 use crate::audit_ptx::{AuditPtxArgs, run_audit_ptx};
 use crate::bench::{BenchOptions, run_bench};
 use crate::cache_cmd::{
-    PackCliArgs, PackOverlayArgs, resolve_auto_tp, resolve_model_and_pack, resolve_mtp_steps,
-    run_cache_clear, run_cache_ls, run_pack, run_rebalance_pp,
+    PackCliArgs, PackOverlayArgs, bind_layout_to_pack, resolve_auto_tp, resolve_model_and_pack,
+    resolve_mtp_steps, run_cache_clear, run_cache_ls, run_pack, run_rebalance_pp,
 };
 use crate::cli_args::{
     CacheAction, Cli, Commands, parse_lora_spec, resolve_bench_max_concurrency,
@@ -312,7 +314,9 @@ async fn main() -> Result<()> {
                 overlays: &overlays,
             })?;
             let defaults = EngineConfig::default();
-            if pre.existing_pack_dir.as_os_str().is_empty() && layout.own_stage() == 0 {
+            // Without a pack every stage process plans before it packs: the plan is the check that
+            // the run fits, and its split is what the pack of this stage is cut by.
+            let layer_split = if pre.existing_pack_dir.as_os_str().is_empty() {
                 let pre_cfg = EngineConfig {
                     stage_layout: layout.clone(),
                     devices: devices.clone(),
@@ -340,8 +344,11 @@ async fn main() -> Result<()> {
                     &hw,
                     sched_policy,
                     &query_backend_info()?,
-                )?;
-            }
+                )?
+                .pack_layer_split(&pre.model_cfg)?
+            } else {
+                None
+            };
             let (effective_model_dir, resolved_pack, effective_served_name) =
                 resolve_model_and_pack(
                     &model,
@@ -349,8 +356,10 @@ async fn main() -> Result<()> {
                     cache_dir.as_deref(),
                     None,
                     &layout,
+                    layer_split,
                     overlays,
                 )?;
+            let layout = bind_layout_to_pack(layout, &resolved_pack, &pre.model_cfg)?;
             let cfg = EngineConfig {
                 mtp_steps: resolve_mtp_steps(mtp_steps, &resolved_pack, defaults.mtp_steps)?,
                 model_path: effective_model_dir,
@@ -480,7 +489,9 @@ async fn main() -> Result<()> {
             })?;
             let resolved_max_concurrency = resolve_explicit_or_auto_concurrency(max_concurrency)?;
             let defaults = EngineConfig::default();
-            if pre.existing_pack_dir.as_os_str().is_empty() && layout.own_stage() == 0 {
+            // Without a pack every stage process plans before it packs: the plan is the check that
+            // the run fits, and its split is what the pack of this stage is cut by.
+            let layer_split = if pre.existing_pack_dir.as_os_str().is_empty() {
                 let pre_cfg = EngineConfig {
                     stage_layout: layout.clone(),
                     devices: devices.clone(),
@@ -509,8 +520,11 @@ async fn main() -> Result<()> {
                     &hw,
                     sched_policy,
                     &query_backend_info()?,
-                )?;
-            }
+                )?
+                .pack_layer_split(&pre.model_cfg)?
+            } else {
+                None
+            };
             let (effective_model_dir, resolved_pack, effective_served_name) =
                 resolve_model_and_pack(
                     &model,
@@ -518,8 +532,10 @@ async fn main() -> Result<()> {
                     cache_dir.as_deref(),
                     served_name,
                     &layout,
+                    layer_split,
                     overlays,
                 )?;
+            let layout = bind_layout_to_pack(layout, &resolved_pack, &pre.model_cfg)?;
             let cfg = EngineConfig {
                 mtp_steps: resolve_mtp_steps(mtp_steps, &resolved_pack, defaults.mtp_steps)?,
                 model_path: effective_model_dir,

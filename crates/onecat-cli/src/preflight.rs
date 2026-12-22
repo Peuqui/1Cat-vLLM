@@ -18,7 +18,7 @@ use onecat_weights::{
     validate_onecw_pack_for_plan, validate_overlays_for_source,
 };
 
-use crate::cache_cmd::{PackOverlayArgs, resolve_mtp_steps};
+use crate::cache_cmd::{PackOverlayArgs, bind_layout_to_pack, resolve_mtp_steps};
 
 /// Read-only preflight input shared across `plan`, `serve`, and `bench`.
 pub(crate) struct PreflightInput<'a> {
@@ -214,6 +214,9 @@ pub(crate) fn resolve_preflight_plan_with_scheduler(
     cfg.mtp_steps = resolve_mtp_steps(requested_mtp_steps, &pre.existing_pack_dir, default_k)?;
     cfg.model_path = pre.effective_model_dir.clone();
     cfg.pack_dir = pre.existing_pack_dir.clone();
+    if !cfg.pack_dir.as_os_str().is_empty() {
+        cfg.stage_layout = bind_layout_to_pack(cfg.stage_layout, &cfg.pack_dir, &pre.model_cfg)?;
+    }
     SM70ExecutionPlan::resolve_for_backend(
         &cfg,
         hw,
@@ -256,7 +259,7 @@ fn apply_validated_overlays(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs::{self, File};
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -628,7 +631,7 @@ mod tests {
     }
 
     /// A raw GLM-5.3 checkpoint directory: the config and one tensor, enough for the preflight.
-    fn write_glm_raw(dir: &Path) {
+    pub(crate) fn write_glm_raw(dir: &Path) {
         fs::create_dir_all(dir).unwrap();
         let cfg = json!({
             "architectures": ["Glm5NextForConditionalGeneration"],

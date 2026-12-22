@@ -12,7 +12,9 @@ mod loaded_stage_blocks {
     use onecat_plan::vision_switch::vision_switched_on;
     use onecat_plan::{EngineConfig, ModelConfig, ModelFamily, SM70ExecutionPlan};
 
-    use super::super::{plan_after_load, plan_for_loaded_stage, stage_load_options};
+    use super::super::{
+        check_held_layers, plan_after_load, plan_for_loaded_stage, stage_load_options,
+    };
 
     fn five_cards() -> [DeviceInfo; 5] {
         [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)]
@@ -80,6 +82,28 @@ mod loaded_stage_blocks {
             .unwrap_err()
             .to_string();
         assert!(err.contains("no pipeline stage 5"), "{err}");
+    }
+
+    /// A stage recounts its blocks from the plan's numbers for its layers: with other layers in the
+    /// arena those numbers are wrong, so the stage does not start. A family that keeps the plan's
+    /// count runs the pack's layers, as before.
+    #[test]
+    fn a_recounting_stage_refuses_layers_the_plan_did_not_price() {
+        let plan = five_card_plan(2);
+        let stages = plan.pp_stages.as_ref().unwrap();
+        let own = &stages.stages[2];
+        let planned = own.first_layer..own.first_layer + own.num_layers;
+        let other = planned.start..planned.end + 1;
+        for family in [ModelFamily::Glm5Next, ModelFamily::DeepseekV41] {
+            check_held_layers(stages, family, 2, &planned).unwrap();
+            // Layers outside the model are refused for every family.
+            assert!(check_held_layers(stages, family, 2, &(40..50)).is_err());
+        }
+        check_held_layers(stages, ModelFamily::DeepseekV41, 2, &other).unwrap();
+        let err = check_held_layers(stages, ModelFamily::Glm5Next, 2, &other)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("holds layers 16..24"), "{err}");
     }
 
     /// The recount is new with GLM-5.3. The pipeline stages of the families that ran before it

@@ -8,11 +8,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use onecat_ops::{BackendInfo, DeviceInfo};
-use onecat_plan::{StageLayout, VALID_TP_WIDTHS, backend_mismatch};
+use onecat_plan::{ModelConfig, StageLayout, VALID_TP_WIDTHS, backend_mismatch};
 use onecat_weights::{
     HfPackOptions, OnecwHeader, PackCache, RebalanceStageRequest, SourceFormat,
     pack_gguf_to_onecw_with_dflash2, pack_hf_safetensors_with_options, rebalance_onecw_pp4,
-    refresh_gguf_tokenizer_in_pack, resolve_or_prepare_pack_dir_with_options,
+    recorded_layer_split, refresh_gguf_tokenizer_in_pack, resolve_or_prepare_pack_dir_with_options,
 };
 use serde_json::Value;
 
@@ -102,13 +102,15 @@ pub(crate) fn resolve_mtp_steps(
 
 /// Resolves `(effective_model_dir, pack_dir, effective_served_name)` transparently across
 /// `.1cw` packs, raw HuggingFace Safetensors directories, and standalone `.gguf` files. A pack made
-/// here holds the layout's own stage at that stage's width.
+/// here holds the layout's own stage at that stage's width and the layers `layer_split` gives it
+/// (`None`: the packer's default split).
 pub(crate) fn resolve_model_and_pack(
     model: &Path,
     explicit_pack_dir: Option<&Path>,
     cache_dir: Option<&Path>,
     served_name: Option<String>,
     layout: &StageLayout,
+    layer_split: Option<String>,
     overlays: PackOverlayArgs,
 ) -> Result<(PathBuf, PathBuf, Option<String>)> {
     let tp = layout.own_width();
@@ -116,7 +118,7 @@ pub(crate) fn resolve_model_and_pack(
         tp_size: tp,
         pp_size: layout.num_stages(),
         pp_stage: layout.own_stage(),
-        layer_split: None,
+        layer_split,
         dflash2_dir: overlays.dflash2_dir,
         dspark_dir: overlays.dspark_dir,
         embed_from: overlays.embed_from,
@@ -152,6 +154,29 @@ pub(crate) fn resolve_model_and_pack(
         None
     };
     Ok((effective_model_dir, resolved_pack, effective_served_name))
+}
+
+/// `layout` with the layers of every stage as the pack at `pack_dir` records them, so the plan
+/// prices the layers the stages run. A family whose split only the pack knows (its stages recount
+/// their KV blocks from the plan's numbers for exactly these layers) cannot run from a pack without
+/// the record; for every other family the plan's split is the packer's default.
+pub(crate) fn bind_layout_to_pack(
+    layout: StageLayout,
+    pack_dir: &Path,
+    model_cfg: &ModelConfig,
+) -> Result<StageLayout> {
+    if layout.num_stages() == 1 {
+        return Ok(layout);
+    }
+    match recorded_layer_split(pack_dir)? {
+        Some(counts) => layout.with_layer_split(counts),
+        None if model_cfg.family.capabilities().pp_stage_recounts_kv => bail!(
+            "the weight pack '{}' does not record the layer split of its pipeline; pack the model \
+             again with this version",
+            pack_dir.display()
+        ),
+        None => Ok(layout),
+    }
 }
 
 pub(crate) struct PackCliArgs {
