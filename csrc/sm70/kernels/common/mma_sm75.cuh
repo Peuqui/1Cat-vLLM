@@ -33,6 +33,25 @@ __device__ __forceinline__ void mma_m16n8k8_f16_f32(float (&c)[4], uint32_t a0,
 #endif
 }
 
+// Transpose of an 8x8 b16 matrix that each lane holds as one fragment register
+// (lane l: row l / 4, columns 2 * (l % 4), +1): lane l receives
+// (row 2 * (l % 4), +1, column l / 4).
+__device__ __forceinline__ uint32_t movmatrix_trans(uint32_t x) {
+  uint32_t r = 0u;
+#if defined(__CUDA_ARCH__)
+#if __CUDA_ARCH__ < 750
+#error "mma_sm75.cuh: movmatrix needs sm_75 or newer; compile *_sm75.cu for arch 75 only"
+#endif
+  asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;\n"
+               : "=r"(r)
+               : "r"(x));
+#else
+  // Host compilation pass only; a device pass below sm_75 stops at the #error.
+  (void)x;
+#endif
+  return r;
+}
+
 // Loads four 8x8 b16 matrices from shared memory. Lane i supplies the 16-byte
 // aligned row address of row (i & 7) of matrix (i >> 3); lane l receives
 // element (row l / 4, columns 2 * (l % 4), +1) of every matrix.

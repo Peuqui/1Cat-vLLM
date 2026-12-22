@@ -375,25 +375,36 @@ struct ScalarAttnLaunch {
   float softmax_scale;
 };
 
+// Heads per CTA of the scalar kernels, and the split-K of a launch: a token's key list is cut
+// into kScalarSplits parts (twice as many for one or two tokens) for up to kScalarSplitMaxTokens
+// tokens.
+constexpr int32_t kScalarCtaHeads = 8;
+constexpr int32_t kScalarSplitMaxTokens = 8;
+constexpr int32_t kScalarSplits = 8;
+
+// Parts a launch cuts every token's key list into; 1 (no split-K) for more tokens than it splits
+// and for a workspace that does not hold the partial results.
+inline int32_t v41_mla_scalar_splits(const ScalarAttnLaunch& a) {
+  if (a.num_tokens > kScalarSplitMaxTokens || a.workspace == nullptr) {
+    return 1;
+  }
+  const int32_t desired = (a.num_tokens <= 2) ? 2 * kScalarSplits : kScalarSplits;
+  const size_t total_slots =
+      static_cast<size_t>(a.num_tokens) * a.num_q_heads * desired;
+  const size_t m_bytes =
+      ((total_slots * sizeof(float) + 255u) & ~size_t(255u));
+  const size_t l_bytes = m_bytes;
+  const size_t o_bytes = total_slots * 512u * sizeof(float);
+  return (m_bytes + l_bytes + o_bytes <= a.workspace_bytes) ? desired : 1;
+}
+
 // Generic-head launch (D == 512, any head count): 8 heads per CTA, split-K
 // for small token counts.
 template <bool Int8>
 OnecatStatus v41_mla_scalar_launch(const ScalarAttnLaunch& a,
                                    cudaStream_t cu_stream) {
-  const int32_t head_groups = (a.num_q_heads + 7) / 8;
-  int32_t num_splits = 1;
-  if (a.num_tokens <= 8 && a.workspace != nullptr) {
-    const int32_t desired = (a.num_tokens <= 2) ? 16 : 8;
-    const size_t total_slots =
-        static_cast<size_t>(a.num_tokens) * a.num_q_heads * desired;
-    const size_t m_bytes =
-        ((total_slots * sizeof(float) + 255u) & ~size_t(255u));
-    const size_t l_bytes = m_bytes;
-    const size_t o_bytes = total_slots * 512u * sizeof(float);
-    if (m_bytes + l_bytes + o_bytes <= a.workspace_bytes) {
-      num_splits = desired;
-    }
-  }
+  const int32_t head_groups = (a.num_q_heads + kScalarCtaHeads - 1) / kScalarCtaHeads;
+  const int32_t num_splits = v41_mla_scalar_splits(a);
 
   OnecatStatus st = ONECAT_OK;
   if (num_splits > 1) {
