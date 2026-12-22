@@ -18,6 +18,7 @@ use crate::engine::sampler::{
 };
 use crate::request::TokenLogprobInfo;
 
+use super::stage_bufs::StageSamplerBufs;
 use super::stage_sparse_state::{
     B_ACNT, B_MINP, B_TEMP, B_TOPK, B_TOPP, SPARSE_K, SPARSE_PACK_STRIDE, StageSparseState,
     build_step_csr, pinned_d2h, pinned_h2d, with_sparse_state,
@@ -31,7 +32,6 @@ use super::stage_step_pack::{
     build_standard_logprobs, build_verify_accepted_logprobs, clamp_masked_verify_counts,
     expand_row_temperatures, pack_pp_bias_csr, pack_pp_bitmask_batch,
 };
-use super::stage_worker::StageSamplerBufs;
 use super::wire::{PpStepWire, pad_slice};
 
 pub(super) type VerifySampleOut = (Vec<i32>, Vec<i32>, Vec<Option<TokenLogprobInfo>>);
