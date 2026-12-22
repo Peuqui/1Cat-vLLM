@@ -17,7 +17,7 @@ use crate::host_resident::{HostResidentLayout, HostSpan, Segment};
 use crate::host_shared::SharedHostTensors;
 use crate::loader::{LoadOptions, WeightArena};
 use crate::loader_io::{advise_dontneed, advise_sequential, pread_parallel};
-use crate::loader_vision::{VisionDrop, drop_for_load, next_read};
+use crate::loader_vision::{drop_for_load, next_read};
 use crate::onecw_writer::OnecwFile;
 
 /// Page-cache policy of one load: which payload bytes are dropped from the cache after reading.
@@ -46,7 +46,7 @@ impl EvictPolicy {
     }
 }
 
-/// The payload stretches `ONECAT_VISION=0` leaves out (`loader_vision::drop_for_load`), in
+/// The payload stretches a load without vision leaves out (`loader_vision::drop_for_load`), in
 /// positions of the payload that goes to the arena: the `Segment::Arena` stretches laid end to end.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SkippedRuns {
@@ -58,28 +58,18 @@ pub(crate) struct SkippedRuns {
 }
 
 impl SkippedRuns {
-    /// `ONECAT_VISION=0`: leaves this rank's vision runs out of `manifest`, which already
-    /// describes the VRAM arena only (after the host cut), so the runs are positions in the
-    /// payload that goes to the arena. With vision on nothing is skipped.
+    /// A load without vision (`load_vision` false) leaves this rank's vision runs out of
+    /// `manifest`, which already describes the VRAM arena only (after the host cut), so the runs
+    /// are positions in the payload that goes to the arena. With vision nothing is skipped.
     pub(crate) fn drop_vision(
         manifest: &mut OnecwManifest,
         segments: &[Segment],
         rank: usize,
-    ) -> Self {
-        Self::from_drop(manifest, segments, |manifest, payload_bytes| {
-            drop_for_load(manifest, payload_bytes, rank)
-        })
-    }
-
-    /// `drop_vision` with the dropping itself passed in, so a test can use `loader_vision::drop_vision`
-    /// without the `ONECAT_VISION` environment variable.
-    fn from_drop(
-        manifest: &mut OnecwManifest,
-        segments: &[Segment],
-        drop: impl FnOnce(&mut OnecwManifest, u64) -> VisionDrop,
+        load_vision: bool,
     ) -> Self {
         let base_before = manifest.file_data_offset_in_arena;
-        let runs = drop(manifest, arena_payload_bytes(segments)).skips;
+        let payload_bytes = arena_payload_bytes(segments);
+        let runs = drop_for_load(manifest, payload_bytes, rank, load_vision).skips;
         Self {
             runs,
             base_drop: (base_before - manifest.file_data_offset_in_arena) as usize,
@@ -123,7 +113,7 @@ pub(crate) fn reads(
         };
         let stretch_end = stretch_start + len;
         while done < stretch_end {
-            // ONECAT_VISION=0: this rank's vision runs are not read (loader_vision).
+            // A load without vision: this rank's vision runs are not read (loader_vision).
             let Some((run_len, shift)) = next_read(&mut done, &skipped.runs, total, chunk_bytes)
             else {
                 continue;

@@ -10,6 +10,7 @@ use std::time::Instant;
 use anyhow::{Result, bail};
 use onecat_models::{PipelineStage, PipelineStageConfig, StageBuilder};
 use onecat_ops::{Comm, GraphCache, Session, device_free_vram, stream_sync};
+use onecat_plan::vision_switch::vision_loaded;
 use onecat_plan::{EngineConfig, ModelConfig, ModelFamily, SM70ExecutionPlan, StageLayers};
 use onecat_weights::{LoadOptions, LoadTimings, SharedHostTensors, WeightArena};
 use tracing::{info, warn};
@@ -76,6 +77,26 @@ fn plan_after_load<'a>(
     plan_for_loaded_stage(plan, pp_stage, arena_bytes, free_after_load()?).map(Cow::Owned)
 }
 
+/// How a rank of this stage loads its pack. The vision tensors go into the arena only for a
+/// family whose runner runs the tower (`vision_loaded`): what the loader holds is what the plan
+/// counted.
+fn stage_load_options(
+    config: &EngineConfig,
+    model_cfg: &ModelConfig,
+    plan: &SM70ExecutionPlan,
+    host_shared: &Arc<SharedHostTensors>,
+) -> LoadOptions {
+    LoadOptions {
+        loader_threads: config.loader_threads,
+        repack_qpn2: config.repack_qpn2_on_load,
+        strict_plan: config.strict_plan,
+        host_resident: plan.host_resident_tensors(config.pp_stage),
+        host_shared: Arc::clone(host_shared),
+        load_vision: vision_loaded(model_cfg.family),
+        ..LoadOptions::default()
+    }
+}
+
 /// Loads one rank's weights and builds its stage runner with `build`; returns the runner and the
 /// load timings.
 #[allow(clippy::too_many_arguments)]
@@ -91,14 +112,7 @@ fn load_stage_runner<R: PipelineStage>(
     host_shared: &Arc<SharedHostTensors>,
     build: StageBuilder<R>,
 ) -> Result<(R, LoadTimings)> {
-    let load_opts = LoadOptions {
-        loader_threads: config.loader_threads,
-        repack_qpn2: config.repack_qpn2_on_load,
-        strict_plan: config.strict_plan,
-        host_resident: plan.host_resident_tensors(config.pp_stage),
-        host_shared: Arc::clone(host_shared),
-        ..LoadOptions::default()
-    };
+    let load_opts = stage_load_options(config, model_cfg, plan, host_shared);
     // The stages plan from total VRAM alone, so each one proves here, before its weights fill the
     // card, that its own card really has what the plan gave it.
     if let Some(stages) = &plan.pp_stages {

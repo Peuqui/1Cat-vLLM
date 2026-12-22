@@ -3,6 +3,8 @@
 //! which tensors it leaves out. Read by the planner (the weight arena it budgets) and by the
 //! `.1cw` loader (`onecat_weights::loader_vision`, the arena it allocates), so both agree.
 
+use crate::model_config::ModelFamily;
+
 /// `false` when `ONECAT_VISION` is `0`, `off`, `false` or `no` (any case).
 pub fn vision_switched_on() -> bool {
     std::env::var("ONECAT_VISION").map_or(true, |v| {
@@ -11,6 +13,14 @@ pub fn vision_switched_on() -> bool {
             "0" | "off" | "false" | "no"
         )
     })
+}
+
+/// Whether a load of a `family` pack puts its vision tensors into the weight arena: the switch is
+/// on and the family's runner runs the tower (`ModelCapabilities::runs_vision_tower`). The engine
+/// asks this for every load (`LoadOptions::load_vision`); with `false` the loader leaves the
+/// tensors out, whichever of the two said so.
+pub fn vision_loaded(family: ModelFamily) -> bool {
+    vision_switched_on() && family.capabilities().runs_vision_tower
 }
 
 const VISION_PREFIXES: &[&str] = &[
@@ -48,7 +58,26 @@ pub fn vision_bytes_left_out<'a>(tensors: impl Iterator<Item = (&'a str, u64)>) 
 
 #[cfg(test)]
 mod tests {
-    use super::is_vision_tensor;
+    use super::{is_vision_tensor, vision_loaded, vision_switched_on};
+    use crate::model_config::ModelFamily;
+
+    /// No GLM stage runs the tower its stage 0 pack carries, so no GLM load holds it, whatever the
+    /// switch says. A family with a tower runner follows the switch alone.
+    #[test]
+    fn a_family_without_a_tower_runner_loads_no_vision_tensors() {
+        assert!(!vision_loaded(ModelFamily::Glm5Next));
+        for family in [
+            ModelFamily::Qwen35Dense,
+            ModelFamily::Gemma4,
+            ModelFamily::Qwen4Moe,
+            ModelFamily::DeepseekV41,
+            ModelFamily::Inkling2,
+            ModelFamily::Mistral5,
+            ModelFamily::MuseGlimmer,
+        ] {
+            assert_eq!(vision_loaded(family), vision_switched_on(), "{family:?}");
+        }
+    }
 
     #[test]
     fn vision_tensors_by_prefix() {

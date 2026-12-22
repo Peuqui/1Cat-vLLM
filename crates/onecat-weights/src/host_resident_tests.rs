@@ -56,7 +56,7 @@ fn names(list: &[&str]) -> Vec<String> {
 #[test]
 fn the_cut_shrinks_the_arena_and_moves_later_tensors_down_keeping_alignment() {
     let mut m = manifest();
-    let layout = HostResidentLayout::resolve(&m, &names(&["embed"])).unwrap();
+    let layout = HostResidentLayout::resolve(&m, &names(&["embed"]), true).unwrap();
     layout.apply(&mut m);
 
     assert_eq!(m.arena_bytes, 2048 - 1024);
@@ -72,7 +72,8 @@ fn the_cut_shrinks_the_arena_and_moves_later_tensors_down_keeping_alignment() {
 
 #[test]
 fn segments_cover_the_payload_exactly_and_route_the_cut_to_the_host() {
-    let layout = HostResidentLayout::resolve(&sharded_manifest(), &names(&["embed"])).unwrap();
+    let layout =
+        HostResidentLayout::resolve(&sharded_manifest(), &names(&["embed"]), true).unwrap();
     assert!(!layout.spans()[0].shared);
     let segments = layout.segments(0, 2048).unwrap();
     assert_eq!(
@@ -110,7 +111,7 @@ fn segments_cover_the_payload_exactly_and_route_the_cut_to_the_host() {
 /// and the ranks of a process read it once from rank 0's file into one shared buffer.
 #[test]
 fn a_shared_host_tensor_leaves_a_gap_in_the_payload_and_no_host_segment() {
-    let layout = HostResidentLayout::resolve(&manifest(), &names(&["embed"])).unwrap();
+    let layout = HostResidentLayout::resolve(&manifest(), &names(&["embed"]), true).unwrap();
     assert!(layout.spans()[0].shared);
     assert_eq!(
         layout.segments(0, 2048).unwrap(),
@@ -128,18 +129,18 @@ fn a_shared_host_tensor_leaves_a_gap_in_the_payload_and_no_host_segment() {
         ]
     );
     // `c` lies behind the prefix: a rank's own shard, never shared.
-    let own = HostResidentLayout::resolve(&manifest(), &names(&["c"])).unwrap();
+    let own = HostResidentLayout::resolve(&manifest(), &names(&["c"]), true).unwrap();
     assert!(!own.spans()[0].shared);
     // A tensor that ends past the prefix is not shared either.
     let mut straddling = manifest();
     straddling.replicated_bytes = 1024;
-    let layout = HostResidentLayout::resolve(&straddling, &names(&["embed"])).unwrap();
+    let layout = HostResidentLayout::resolve(&straddling, &names(&["embed"]), true).unwrap();
     assert!(!layout.spans()[0].shared);
 }
 
 #[test]
 fn a_host_tensor_past_the_payload_is_refused_with_its_name() {
-    let layout = HostResidentLayout::resolve(&sharded_manifest(), &names(&["c"])).unwrap();
+    let layout = HostResidentLayout::resolve(&sharded_manifest(), &names(&["c"]), true).unwrap();
     let err = layout.segments(0, 1800).unwrap_err().to_string();
     assert!(err.contains("'c'"), "{err}");
     assert!(err.contains("past the 1800 bytes"), "{err}");
@@ -154,7 +155,7 @@ fn a_cut_at_the_very_start_or_end_leaves_no_empty_segment() {
     ];
     first.arena_bytes = 768;
     first.replicated_bytes = 0;
-    let layout = HostResidentLayout::resolve(&first, &names(&["embed"])).unwrap();
+    let layout = HostResidentLayout::resolve(&first, &names(&["embed"]), true).unwrap();
     assert_eq!(
         layout.segments(0, 768).unwrap(),
         vec![
@@ -170,7 +171,7 @@ fn a_cut_at_the_very_start_or_end_leaves_no_empty_segment() {
             },
         ]
     );
-    let last = HostResidentLayout::resolve(&manifest(), &names(&["c"])).unwrap();
+    let last = HostResidentLayout::resolve(&manifest(), &names(&["c"]), true).unwrap();
     let segments = last.segments(0, 1802).unwrap();
     assert!(matches!(
         segments.last(),
@@ -183,7 +184,7 @@ fn a_ranks_file_that_omits_part_of_the_replicated_prefix_starts_the_payload_mid_
     let mut m = manifest();
     m.file_data_offset_in_arena = 512;
     m.data_bytes = 1536;
-    let layout = HostResidentLayout::resolve(&m, &names(&["embed"])).unwrap();
+    let layout = HostResidentLayout::resolve(&m, &names(&["embed"]), true).unwrap();
     layout.apply(&mut m);
     assert_eq!(m.file_data_offset_in_arena, 512);
     assert_eq!(
@@ -198,43 +199,43 @@ fn a_ranks_file_that_omits_part_of_the_replicated_prefix_starts_the_payload_mid_
 
 #[test]
 fn a_vision_tensor_cannot_stay_in_host_ram_while_vision_is_switched_off() {
-    // ONECAT_VISION=0 drops every vision tensor from the load; one that stays in host RAM would be
-    // kept (and its model tower would load), so the loader refuses to be asked for it.
+    // A load without vision drops every vision tensor; one that stays in host RAM would be kept
+    // (and its model tower would load), so the loader refuses to be asked for it.
     let mut m = manifest();
     m.tensors[1].name = "visual.proj".to_string();
     let listed = names(&["visual.proj"]);
 
-    let err = HostResidentLayout::resolve_with_vision(&m, &listed, false).unwrap_err();
+    let err = HostResidentLayout::resolve(&m, &listed, false).unwrap_err();
     assert!(err.to_string().contains("is a vision tensor"), "{err}");
 
-    // With vision on it is an ordinary tensor, and a non-vision tensor is fine either way.
-    assert!(HostResidentLayout::resolve_with_vision(&m, &listed, true).is_ok());
+    // In a load with vision it is an ordinary tensor, and a non-vision tensor is fine either way.
+    assert!(HostResidentLayout::resolve(&m, &listed, true).is_ok());
     let embed = names(&["embed"]);
-    assert!(HostResidentLayout::resolve_with_vision(&manifest(), &embed, false).is_ok());
+    assert!(HostResidentLayout::resolve(&manifest(), &embed, false).is_ok());
 }
 
 #[test]
 fn resolve_refuses_what_cannot_stay_in_host_ram() {
     let m = manifest();
-    let missing = HostResidentLayout::resolve(&m, &names(&["nope"])).unwrap_err();
+    let missing = HostResidentLayout::resolve(&m, &names(&["nope"]), true).unwrap_err();
     assert!(missing.to_string().contains("not in the .1cw pack"));
 
     let mut quant = manifest();
     quant.tensors[1].layout = "nvfp4_raw".to_string();
-    let err = HostResidentLayout::resolve(&quant, &names(&["embed"])).unwrap_err();
+    let err = HostResidentLayout::resolve(&quant, &names(&["embed"]), true).unwrap_err();
     assert!(err.to_string().contains("only raw row-major"), "{err}");
 
     // A tensor that straddles the end of the prefix this rank's file omits cannot be sourced.
     let mut straddle = manifest();
     straddle.file_data_offset_in_arena = 1024;
-    let err = HostResidentLayout::resolve(&straddle, &names(&["embed"])).unwrap_err();
+    let err = HostResidentLayout::resolve(&straddle, &names(&["embed"]), true).unwrap_err();
     assert!(err.to_string().contains("straddles"), "{err}");
 
-    let twice = HostResidentLayout::resolve(&m, &names(&["embed", "embed"])).unwrap_err();
+    let twice = HostResidentLayout::resolve(&m, &names(&["embed", "embed"]), true).unwrap_err();
     assert!(twice.to_string().contains("listed twice"));
 
     assert!(
-        HostResidentLayout::resolve(&m, &[])
+        HostResidentLayout::resolve(&m, &[], true)
             .unwrap()
             .spans()
             .is_empty()
@@ -248,7 +249,7 @@ fn a_tensor_in_the_prefix_a_rank_omits_is_cut_and_has_no_stretch_in_its_file() {
     // holds `a` and `embed`.
     m.file_data_offset_in_arena = 1536;
     m.data_bytes = 512;
-    let layout = HostResidentLayout::resolve(&m, &names(&["embed"])).unwrap();
+    let layout = HostResidentLayout::resolve(&m, &names(&["embed"]), true).unwrap();
     assert!(!layout.spans()[0].in_file);
     assert!(layout.spans()[0].shared);
     layout.apply(&mut m);
@@ -332,7 +333,8 @@ fn rank_one_reads_the_replicated_embedding_from_rank_zeros_file() {
 
     let (_, _, manifest1) =
         OnecwFile::read_metadata(&WeightArena::rank_file_path(&pack.0, 1)).unwrap();
-    let layout = HostResidentLayout::resolve(&manifest1, &names(&["embed_tokens.weight"])).unwrap();
+    let layout =
+        HostResidentLayout::resolve(&manifest1, &names(&["embed_tokens.weight"]), true).unwrap();
     assert!(
         !layout.spans()[0].in_file,
         "rank 1 omits the replicated prefix"
