@@ -223,6 +223,8 @@ impl Glm5Runner {
                         hidden_size: spec.hc.hidden_size,
                         vocab_size: model_cfg.vocab_size as i32,
                         rms_eps: model_cfg.rms_norm_eps,
+                        rank,
+                        width: config.tp.width,
                         // The sequence slots and the dummy slot; snapshots never verify.
                         ring_slots: kda_pool.phys_dummy_slot as usize + 1,
                         draft_steps: config.spec_tokens,

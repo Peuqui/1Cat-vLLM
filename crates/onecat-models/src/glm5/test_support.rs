@@ -9,12 +9,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use onecat_ops::DeviceView;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatStream, Session};
+use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatStream, Session};
 use onecat_plan::{
     GlmStageLayers, INDEXER_SCORES_BUDGET_BYTES, IndexerOwned, ModelConfig, PersistentScratch,
     PlaceFn, hc_scratch_bytes, kda_scratch_bytes, mla_scratch_bytes, moe_scratch_bytes, test_env,
 };
-use onecat_weights::{Glm5PackOptions, WeightArena, f32_to_f16, pack_glm5_stage};
+use onecat_weights::{
+    Glm5PackOptions, WeightArena, f32_to_f16, pack_glm5_drafter, pack_glm5_stage,
+};
 use rayon::prelude::*;
 
 use super::layer::Glm5ScratchPlan;
@@ -292,6 +294,43 @@ pub(crate) fn ensure_pack_for_width(
     Ok(())
 }
 
+/// Runs `rank_fn(rank, session, communicator)` on one thread per card of a stage of `width` cards
+/// (`GLM5_TEST_TP_GPUS`) and returns what each rank returned. The ranks meet
+/// in the all-reduces of the code they run, so every rank must make the same calls.
+pub(crate) fn on_cards<T: Send>(
+    width: usize,
+    rank_fn: impl Fn(usize, &Session, &Comm) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    let sessions = tp_devices(width)?
+        .into_iter()
+        .map(|device| Ok(Session::new(device)?))
+        .collect::<Result<Vec<_>>>()?;
+    let comms = Comm::create_local_p2p(&sessions)?;
+    std::thread::scope(|scope| {
+        let rank_fn = &rank_fn;
+        let handles: Vec<_> = sessions
+            .into_iter()
+            .zip(comms)
+            .enumerate()
+            .map(|(rank, (sess, comm))| {
+                scope.spawn(move || -> Result<T> {
+                    sess.bind_thread()?;
+                    rank_fn(rank, &sess, &comm)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .enumerate()
+            .map(|(rank, handle)| {
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("rank {rank} panicked"))?
+            })
+            .collect()
+    })
+}
+
 /// The pack of stage `stage` of `layer_split` for a stage of `width` cards, made on demand in
 /// `GLM5_TEST_TP_PACKS_DIR` (a directory of its own for every split, stage and width).
 pub(crate) fn tp_pack(
@@ -305,6 +344,21 @@ pub(crate) fn tp_pack(
         layer_split.replace(',', "-")
     ));
     ensure_pack_for_width(checkpoint, &dir, layer_split, stage, width)?;
+    Ok(dir)
+}
+
+/// The drafter pack for a last stage of `width` cards, made on demand from the drafter checkpoint
+/// (`GLM_DFLASH2_DRAFTER_DIR`) and the embedding of `checkpoint` in `GLM5_TEST_TP_PACKS_DIR`.
+pub(crate) fn drafter_pack(checkpoint: &Path, width: usize) -> Result<PathBuf> {
+    let dir = test_env::require_path("GLM5_TEST_TP_PACKS_DIR")?.join(format!("drafter-tp{width}"));
+    if !dir.join(format!("rank{}.1cw", width - 1)).is_file() {
+        pack_glm5_drafter(
+            &test_env::require_path("GLM_DFLASH2_DRAFTER_DIR")?,
+            checkpoint,
+            &dir,
+            width,
+        )?;
+    }
     Ok(dir)
 }
 

@@ -55,6 +55,10 @@ pub(super) struct DraftSetup {
     /// The tensors of the pack the loader keeps in mapped host RAM
     /// (`DrafterPlan::host_resident_tensors`).
     pub(super) host_tensors: Vec<String>,
+    /// The rank of the card in its stage and the stage's width: the drafter pack is cut for that
+    /// width and every rank loads its own file.
+    pub(super) rank: usize,
+    pub(super) width: usize,
 }
 
 /// The token a draft round starts from: the anchor of a sequence in ring slot `ring_slot`.
@@ -118,8 +122,8 @@ impl Glm5Draft {
             sess,
             None,
             dir,
-            0,
-            1,
+            setup.rank,
+            setup.width,
             &drafter_load_options(&setup.host_tensors),
         )?;
         let meta = detect_dflash2_meta(&arena, stream)?
@@ -147,8 +151,8 @@ impl Glm5Draft {
             rms_eps: setup.rms_eps,
             gemma_rms_norm: false,
             rope_theta,
-            tp_size: 1,
-            rank: 0,
+            tp_size: setup.width,
+            rank: setup.rank,
             kv_codec: KvCodecKind::Fp16,
             block_size: DRAFT_RING_PAGE as i32,
             total_kv_blocks: layout.blocks(),
@@ -379,6 +383,46 @@ impl Glm5Runner {
             .as_ref()
             .and_then(|spec| spec.draft.as_ref())
             .context("this GLM stage holds no drafter")
+    }
+
+    /// The FP16 hidden states `[draft_steps, hidden]` of the mask rows the last draft round fed the
+    /// head, as raw bits: what the head picks its drafts from.
+    #[cfg(test)]
+    pub(super) fn draft_mask_hidden(&self, stream: OnecatStream) -> Result<Vec<u16>> {
+        let draft = self.draft_ref()?;
+        let hidden = draft.setup.hidden_size as usize;
+        let mut rows = vec![0u16; (draft.setup.draft_steps + 1) * hidden];
+        draft
+            .engine
+            .d_draft_hidden
+            .copy_to_host_slice(&mut rows, stream)?;
+        ops_mem::stream_sync(stream)?;
+        Ok(rows.split_off(hidden))
+    }
+
+    /// The drafts the draft head of this stage picks after `anchor` from mask rows that
+    /// `draft_mask_hidden` read, of this runner or of another one.
+    #[cfg(test)]
+    pub(super) fn drafts_from_mask_hidden(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        anchor: i32,
+        mask_hidden: &[u16],
+        stream: OnecatStream,
+    ) -> Result<Vec<i32>> {
+        let draft = self.draft_ref()?;
+        let head = self.head.as_ref().context("this GLM stage holds no head")?;
+        draft.engine.draft_head_over(
+            sess,
+            comm,
+            &head.lm_head,
+            &draft.block_table,
+            &draft.workspace,
+            anchor,
+            mask_hidden,
+            stream,
+        )
     }
 
     fn draft_mut(&mut self) -> Result<&mut Glm5Draft> {

@@ -71,6 +71,8 @@ mod single_stream_tests;
 #[cfg(test)]
 mod spec_rollback_tests;
 mod spec_state;
+#[cfg(test)]
+mod spec_tp_tests;
 mod stage;
 #[cfg(test)]
 mod stage_tests;
