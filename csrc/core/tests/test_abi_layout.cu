@@ -117,8 +117,8 @@ int main() {
     return 1;
   }
 
-  if (num_structs != 152u) {
-    std::fprintf(stderr, "[FAIL] expected 152 guarded ABI structs, got %zu\n",
+  if (num_structs != 153u) {
+    std::fprintf(stderr, "[FAIL] expected 153 guarded ABI structs, got %zu\n",
                  num_structs);
     return 1;
   }
@@ -170,6 +170,7 @@ int main() {
       "OnecatTieredKvLayerDesc",
       "OnecatTieredKvWriteDesc",
       "OnecatTieredKvResolveDesc",
+      "OnecatLmHeadFp8TopkDesc",
   };
   for (const char* req : kRequiredStructs) {
     if (seen_structs.find(req) == seen_structs.end()) {

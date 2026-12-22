@@ -424,6 +424,37 @@ OnecatStatus onecat_lm_head_int4_qpn4_topk_sm70(
 OnecatStatus onecat_lm_head_int8_qpn8_topk_sm70(
     const OnecatLmHeadQpnDesc* desc, int32_t top_k, OnecatStream stream);
 
+// Exact full-vocabulary Top-K straight from an MXFP8 LM head (row-major E4M3
+// codes, one E8M0 scale byte per 32 K of a row): FP16 inputs times the codes on
+// the tensor cores, each 32-wide K slice accumulated and scaled in FP32, so no
+// logits row is materialised and no copy of the head is needed. Returns the
+// `top_k` best rows per input row, best first; equal scores order by the
+// smaller id, a NaN score ranks as -inf. Needs 1 <= m <= 64,
+// 1 <= top_k <= min(32, n), k >= 32, k % 32 == 0, 16-byte aligned `input` and
+// `weight_codes`, and workspace_bytes >=
+// onecat_lm_head_fp8_topk_workspace_bytes(m, top_k). The codes are read
+// ceil(m / 8) times (one grid row per 8 input rows).
+typedef struct OnecatLmHeadFp8TopkDesc {
+  const void* input;             // [m, k] FP16
+  const void* weight_codes;      // [n, k] FP8 E4M3, row-major
+  const uint8_t* weight_scales;  // [n, k / 32] E8M0
+  float* out_vals;               // [m, top_k] FP32 scores, descending
+  int32_t* out_ids;              // [m, top_k] row id + vocab_offset
+  void* workspace;               // per-CTA candidate lists
+  size_t workspace_bytes;
+  int32_t m;
+  int32_t n;
+  int32_t k;
+  int32_t vocab_offset;
+  int32_t top_k;
+} OnecatLmHeadFp8TopkDesc;
+
+// 0 for an (m, top_k) outside the limits above.
+size_t onecat_lm_head_fp8_topk_workspace_bytes(int32_t m, int32_t top_k);
+
+OnecatStatus onecat_lm_head_fp8_topk(const OnecatLmHeadFp8TopkDesc* desc,
+                                     OnecatStream stream);
+
 // ---- Wave-F1 Unified WNA16 (AWQ / GPTQ / W4A16 / W8A16) ----
 typedef struct OnecatGemmWna16Desc {
   const void* input;    // [M, K] FP16
