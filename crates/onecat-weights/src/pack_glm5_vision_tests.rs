@@ -603,21 +603,41 @@ fn stage_zero_pack_holds_the_tower_in_its_packed_formats() {
     let _ = std::fs::remove_file(out);
 }
 
-/// The packer writes the tower; the planner does not count it, because no GLM stage runs it yet.
-/// So a GLM load leaves all of it out of the arena, whatever `ONECAT_VISION` says.
+/// The packer writes the tower and the planner counts it for a load that takes it: a load with
+/// vision holds every tensor of it in an arena of the planner's count
+/// (`vision_tower_of_tensors`), a load without vision leaves all of it out. What the packer
+/// records of the tower in every stage's `stage_info.json` (`planned_vision_tower`, from the
+/// headers alone) is that count of the tensors stage 0 really writes, block count included.
 #[test]
-fn a_glm_load_leaves_the_packed_tower_out_of_the_arena() {
+fn a_glm_load_holds_the_packed_tower_as_the_planner_counts_it() {
     let fixture = tower_fixture();
-    let (file, written, out) = emit(&fixture, 0, "unloaded");
-    let mut loaded = file.manifest().clone();
-    assert!(written > 0 && loaded.arena_bytes > 0);
-    let payload_bytes = loaded.data_bytes;
-    let load_vision = onecat_plan::vision_switch::vision_loaded(onecat_plan::ModelFamily::Glm5Next);
-    let dropped = crate::loader_vision::drop_for_load(&mut loaded, payload_bytes, 0, load_vision);
+    let (file, written, out) = emit(&fixture, 0, "loaded");
+    let packed = file.manifest();
+    let tower = onecat_plan::vision_tower_of_tensors(
+        packed.tensors.iter().map(|t| (t.name.as_str(), t.nbytes)),
+    );
+    let counted = tower.arena_bytes;
+    assert!(written > 0 && counted > 0);
+    assert_eq!(tower.blocks, DEPTH);
+    let checkpoint = fixture.checkpoint("recorded");
+    let store = RawSafetensorsStore::open(&checkpoint.0).unwrap();
+    assert_eq!(
+        planned_vision_tower(&store, &fixture.glm_spec()).unwrap(),
+        tower
+    );
+
+    let mut loaded = packed.clone();
+    let kept = crate::loader_vision::drop_for_load(&mut loaded, packed.data_bytes, 0, true);
+    assert_eq!(kept.tensors, 0);
+    assert_eq!(loaded.tensors.len(), written);
+    assert_eq!(loaded.arena_bytes, counted);
+
+    let mut loaded = packed.clone();
+    let dropped = crate::loader_vision::drop_for_load(&mut loaded, packed.data_bytes, 0, false);
     assert_eq!(dropped.tensors, written);
     assert!(loaded.tensors.is_empty());
     assert_eq!(loaded.arena_bytes, 0);
-    assert_eq!(dropped.freed, file.manifest().arena_bytes);
+    assert_eq!(dropped.freed, packed.arena_bytes);
     let _ = std::fs::remove_file(out);
 }
 

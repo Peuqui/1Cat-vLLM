@@ -20,6 +20,10 @@ use crate::VisionStepInput;
 mod inkling2_bridge;
 use inkling2_bridge::Inkling2BridgeState;
 
+#[path = "vision_bridge_rows.rs"]
+mod rows;
+use rows::{EncodedRows, ResolvedVisionItem, stage_step_rows};
+
 /// Default maximum cached media entries in `VisionEmbedCache`.
 pub const DEFAULT_VISION_CACHE_MAX_ENTRIES: usize = 64;
 
@@ -219,12 +223,6 @@ pub trait VisionEmbedCacheHook: Send {
     }
 }
 
-enum ResolvedVisionItem {
-    DeviceHit { ptr: DevicePtr, tokens: usize },
-    HostHit { key: VisionCacheKey, tokens: usize },
-    Miss { miss_idx: usize, tokens: usize },
-}
-
 fn resolve_cache_key(vi: &VisionStepInput, cfg: &VisionTowerConfig) -> VisionCacheKey {
     let content_hash = if vi.content_hash != 0 {
         vi.content_hash
@@ -265,58 +263,6 @@ fn resolve_cache_key(vi: &VisionStepInput, cfg: &VisionTowerConfig) -> VisionCac
         content_hash,
         grid_thw,
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn upload_resolved_embeds(
-    sess: &Session,
-    ws: &mut VisionWorkspace,
-    embed_cache: &VisionEmbedCache,
-    resolved: &[ResolvedVisionItem],
-    miss_host: Option<(&[u16], &[usize])>,
-    total_tokens: usize,
-    hidden: usize,
-    stream: OnecatStream,
-) -> Result<()> {
-    ws.ensure_vision_embeds_capacity(sess, total_tokens, hidden)?;
-    let dst_base = ws.vision_embeds_mut_ptr();
-    let mut tok_off = 0usize;
-    for item in resolved {
-        match *item {
-            ResolvedVisionItem::DeviceHit { ptr, tokens } => {
-                ops_mem::memcpy_d2d_async(
-                    dst_base.elem_add::<u16>(tok_off * hidden),
-                    ptr,
-                    tokens * hidden * 2,
-                    stream,
-                )?;
-                tok_off += tokens;
-            }
-            ResolvedVisionItem::HostHit { key, tokens } => {
-                let Some(slice) = embed_cache.peek(key) else {
-                    bail!("VisionEmbedCache hit entry missing before upload");
-                };
-                ops_mem::memcpy_h2d_slice_async(
-                    dst_base.elem_add::<u16>(tok_off * hidden),
-                    slice,
-                    stream,
-                )?;
-                tok_off += tokens;
-            }
-            ResolvedVisionItem::Miss { miss_idx, tokens } => {
-                if let Some((host, offsets)) = miss_host {
-                    let start = offsets[miss_idx] * hidden;
-                    ops_mem::memcpy_h2d_slice_async(
-                        dst_base.elem_add::<u16>(tok_off * hidden),
-                        &host[start..start + tokens * hidden],
-                        stream,
-                    )?;
-                }
-                tok_off += tokens;
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Consolidated VisionTower loader, cross-prompt `VisionEmbedCache`, multi-frame video encoder,
@@ -414,7 +360,10 @@ impl VisionBridge {
     }
 
     /// Runs the SM70 VisionTower during prefill for uncached `vision_inputs` (skipping ViT entirely
-    /// on `VisionEmbedCache` hits) and stages destination scatter positions in `workspace`.
+    /// on `VisionEmbedCache` hits) and stages the rows the step scatters, with their positions, in
+    /// `workspace`. Returns the number of staged rows. The rows of an item that lie outside the
+    /// step (position -1) are encoded and cached with the item; they are staged, and skipped by
+    /// the scatter, only where the encode wrote the batch into the staged rows itself.
     pub fn prepare_prefill(
         &mut self,
         sess: &Session,
@@ -472,7 +421,6 @@ impl VisionBridge {
         }
 
         let hidden = self.expected_text_hidden as usize;
-        let mut all_positions: Vec<i32> = Vec::new();
         let mut resolved: Vec<ResolvedVisionItem> = Vec::with_capacity(vision_inputs.len());
         let mut miss_entries: Vec<(usize, VisionCacheKey, usize)> = Vec::new();
         let mut total_miss_tokens = 0usize;
@@ -480,7 +428,6 @@ impl VisionBridge {
 
         for (i, vi) in vision_inputs.iter().enumerate() {
             let tokens = vi.step_token_positions.len();
-            all_positions.extend_from_slice(&vi.step_token_positions);
             let key = resolve_cache_key(vi, vt.config());
             let expected_elems = tokens.saturating_mul(hidden);
 
@@ -489,42 +436,42 @@ impl VisionBridge {
                 && n_toks == tokens
             {
                 has_any_hit = true;
-                resolved.push(ResolvedVisionItem::DeviceHit { ptr, tokens });
+                resolved.push(ResolvedVisionItem::DeviceHit { ptr });
                 continue;
             }
             if let Some(cached) = self.embed_cache.get(key)
                 && cached.len() == expected_elems
             {
                 has_any_hit = true;
-                resolved.push(ResolvedVisionItem::HostHit { key, tokens });
+                resolved.push(ResolvedVisionItem::HostHit { key });
                 continue;
             }
 
             let miss_idx = miss_entries.len();
             miss_entries.push((i, key, tokens));
             total_miss_tokens = total_miss_tokens.saturating_add(tokens);
-            resolved.push(ResolvedVisionItem::Miss { miss_idx, tokens });
+            resolved.push(ResolvedVisionItem::Miss { miss_idx });
         }
 
-        let total_tokens = all_positions.len();
-        if total_tokens == 0 {
+        if vision_inputs
+            .iter()
+            .all(|vi| vi.step_token_positions.is_empty())
+        {
             return Ok(0);
         }
 
         // Fast path: 100% VisionEmbedCache hit — skip ALL ViT layers in 0 ms!
         if miss_entries.is_empty() {
-            upload_resolved_embeds(
+            self.pending_vision_tokens = stage_step_rows(
                 sess,
                 ws,
                 &self.embed_cache,
+                vision_inputs,
                 &resolved,
-                None,
-                total_tokens,
+                EncodedRows::Absent,
                 hidden,
                 stream,
             )?;
-            ws.upload_vision_positions(sess, &all_positions, stream)?;
-            self.pending_vision_tokens = total_tokens as i32;
             return Ok(self.pending_vision_tokens);
         }
 
@@ -583,7 +530,8 @@ impl VisionBridge {
                         sb_tokens
                     );
                 }
-                let sub_ptr = vt.encode_prepared(sess, ws, &batch, stream)?;
+                let target = vt.encode_target(ws, &batch);
+                let sub_ptr = vt.encode_prepared(sess, ws, &batch, target, stream)?;
                 let mut local_off = 0usize;
                 for &(_, key, m_toks) in &miss_entries[sb_start..idx] {
                     if let Some(ref mut ext) = cache {
@@ -606,13 +554,16 @@ impl VisionBridge {
                 )?;
                 ops_mem::stream_sync(stream)?;
             }
-            upload_resolved_embeds(
+            self.pending_vision_tokens = stage_step_rows(
                 sess,
                 ws,
                 &self.embed_cache,
+                vision_inputs,
                 &resolved,
-                Some((&miss_host, &miss_offsets)),
-                total_tokens,
+                EncodedRows::Host {
+                    rows: &miss_host,
+                    offsets: &miss_offsets,
+                },
                 hidden,
                 stream,
             )?;
@@ -630,8 +581,6 @@ impl VisionBridge {
                     }
                 }
             }
-            ws.upload_vision_positions(sess, &all_positions, stream)?;
-            self.pending_vision_tokens = total_tokens as i32;
             return Ok(self.pending_vision_tokens);
         }
 
@@ -643,7 +592,10 @@ impl VisionBridge {
                 total_miss_tokens
             );
         }
-        let miss_out_ptr = vt.encode_prepared(sess, ws, &batch, stream)?;
+        // Into the rows the scatter reads when they hold the batch: a step of fresh images then
+        // scatters them where they were written.
+        let target = vt.encode_target(ws, &batch);
+        let miss_out_ptr = vt.encode_prepared(sess, ws, &batch, target, stream)?;
 
         let mut miss_offsets: Vec<usize> = Vec::with_capacity(miss_entries.len());
         let mut m_off = 0usize;
@@ -662,7 +614,18 @@ impl VisionBridge {
         }
 
         if !has_any_hit {
-            // All misses: `ws.d_vision_embeds` is already contiguous & ready for scatter.
+            // All misses: the rows are in place, or the step's rows are copied on the device out of
+            // the encode's own buffer.
+            self.pending_vision_tokens = stage_step_rows(
+                sess,
+                ws,
+                &self.embed_cache,
+                vision_inputs,
+                &resolved,
+                EncodedRows::of_fresh_batch(target, miss_out_ptr, &miss_offsets),
+                hidden,
+                stream,
+            )?;
             // Optionally copy cacheable slices to host LRU cache with a single sync.
             if self.embed_cache.max_entries() > 0 && self.embed_cache.max_bytes() > 0 {
                 let mut pending_cache: Vec<(VisionCacheKey, usize, Vec<u16>)> = Vec::new();
@@ -692,13 +655,16 @@ impl VisionBridge {
             // into LRU (so no active hit entry is evicted mid-assembly).
             let miss_host =
                 ops_mem::read_device_vec::<u16>(miss_out_ptr, total_miss_tokens * hidden, stream)?;
-            upload_resolved_embeds(
+            self.pending_vision_tokens = stage_step_rows(
                 sess,
                 ws,
                 &self.embed_cache,
+                vision_inputs,
                 &resolved,
-                Some((&miss_host, &miss_offsets)),
-                total_tokens,
+                EncodedRows::Host {
+                    rows: &miss_host,
+                    offsets: &miss_offsets,
+                },
                 hidden,
                 stream,
             )?;
@@ -718,8 +684,6 @@ impl VisionBridge {
             }
         }
 
-        ws.upload_vision_positions(sess, &all_positions, stream)?;
-        self.pending_vision_tokens = total_tokens as i32;
         Ok(self.pending_vision_tokens)
     }
 
@@ -744,7 +708,7 @@ impl VisionBridge {
             }
             if let Some(ref ws) = self.workspace {
                 ops_vision::scatter_embed_fp16(
-                    ws.vision_embeds_ptr(),
+                    ws.step_embeds_ptr(),
                     ws.vision_positions_ptr(),
                     text_embeds_inout,
                     self.pending_vision_tokens,

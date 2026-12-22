@@ -76,8 +76,10 @@ pub use tower::{
     VisionTower, VisionTowerConfig, VisionTowerWeights,
 };
 pub mod h3_image;
-pub use workspace::VisionWorkspace;
+pub use workspace::{EncodeTarget, VisionBufferViews, VisionWorkspace};
 
+#[cfg(test)]
+mod glm_tower_layout_tests;
 #[cfg(test)]
 mod glm_tower_tests;
 #[cfg(test)]

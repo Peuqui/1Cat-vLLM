@@ -393,10 +393,24 @@ pub(crate) struct GlmWeightLayout {
     dense_mlp: Vec<bool>,
     embedding: u64,
     head: u64,
+    /// The packed vision tower, which the first stage holds (0 for a load without one).
+    vision_tower: u64,
 }
 
 impl GlmWeightLayout {
     pub(crate) fn new(cfg: &ModelConfig) -> Result<Self> {
+        match (cfg.vision_tower_bytes > 0, cfg.vision_workspace.is_some()) {
+            (true, false) => bail!(
+                "the load holds a vision tower ({} bytes) but its workspace shape is unknown \
+                 (vision_workspace is unset): the tower's scratch would be left out of the budget",
+                cfg.vision_tower_bytes
+            ),
+            (false, true) => bail!(
+                "a vision workspace is set but the load holds no vision tower \
+                 (vision_tower_bytes is 0)"
+            ),
+            _ => {}
+        }
         let layers = (0..cfg.num_hidden_layers)
             .map(|layer| Ok(glm_arena_bytes(&glm_layer_tensors(cfg, layer)?)))
             .collect::<Result<Vec<_>>>()?;
@@ -408,6 +422,7 @@ impl GlmWeightLayout {
             dense_mlp,
             embedding: glm_arena_bytes(&[glm_embedding_tensor(cfg)]),
             head: glm_arena_bytes(&glm_head_tensors(cfg)?),
+            vision_tower: cfg.vision_tower_bytes,
         })
     }
 
@@ -428,7 +443,8 @@ impl GlmWeightLayout {
             0
         };
         let head = if share.is_last { self.head } else { 0 };
-        layers + embedding + head
+        let vision_tower = if share.is_first { self.vision_tower } else { 0 };
+        layers + embedding + head + vision_tower
     }
 }
 

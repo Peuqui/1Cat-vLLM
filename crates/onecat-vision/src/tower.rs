@@ -21,7 +21,7 @@ use crate::preprocess::{
     MediaStepItem, PreparedVisionBatch, RgbImage, prepare_media_step_batch,
     prepare_step_vision_batch, prepare_video_batch, prepare_vision_batch,
 };
-use crate::workspace::VisionWorkspace;
+use crate::workspace::{EncodeTarget, VisionWorkspace};
 
 pub use crate::tower_types::{
     VISION_ROWS_PER_CHUNK, VISION_ROWS_UNCHUNKED, VisionBlockWeights, VisionGatedMerger,
@@ -165,17 +165,36 @@ impl VisionTower {
         prepare_media_step_batch(items, &self.config.preprocess_config())
     }
 
+    /// Where the encode of `batch` writes for a caller that scatters its rows: into the rows the
+    /// step scatters when `ws` holds the batch there, into the encode's own buffer when it does
+    /// not (`EncodeTarget::for_output`).
+    pub fn encode_target(&self, ws: &VisionWorkspace, batch: &PreparedVisionBatch) -> EncodeTarget {
+        let output = self
+            .config
+            .workspace_dims(&self.weights)
+            .buffer_bytes(
+                batch.total_patches,
+                batch.num_images,
+                0,
+                self.weights.dequant_bytes(),
+            )
+            .vision_embeds;
+        EncodeTarget::for_output(output, ws.fixed_step_bytes())
+    }
+
     /// Runs the full Vision Tower on a prepared multi-image batch and returns a `DevicePtr`
-    /// to projected FP16 embeddings `[total_merged_tokens, text_hidden_size]`.
+    /// to projected FP16 embeddings `[total_merged_tokens, text_hidden_size]`, which it wrote into
+    /// `target`.
     pub fn encode_prepared(
         &self,
         sess: &Session,
         ws: &mut VisionWorkspace,
         batch: &PreparedVisionBatch,
+        target: EncodeTarget,
         stream: OnecatStream,
     ) -> Result<DevicePtr> {
         if batch.total_patches == 0 || batch.num_images == 0 {
-            return Ok(ws.vision_embeds_ptr());
+            return Ok(ws.encode_output(target).as_const());
         }
         if batch.patch_dim != self.config.patch_dim() {
             bail!(
@@ -190,7 +209,9 @@ impl VisionTower {
             &self.weights,
             batch.total_patches,
             batch.num_images,
+            target,
         )?;
+        let output = ws.encode_output(target);
 
         // 1. Async H2D upload of packed RGB pixels, varlen boundaries, grids, 2D RoPE, and pos_embed.
         ops_mem::memcpy_h2d_slice_async(
@@ -352,7 +373,7 @@ impl VisionTower {
                 fc2.forward(
                     sess,
                     DevicePtr::from(&ws.bufs.proj_mid),
-                    DeviceMutPtr::from(&ws.bufs.vision_embeds),
+                    output,
                     total_merged,
                     0.0,
                     &ws.bufs.projector_workspace,
@@ -360,10 +381,10 @@ impl VisionTower {
                 )?;
             }
             VisionProjector::GatedMerger(merger) => {
-                self.encode_gated_merger(sess, ws, merger, total_merged, stream)?;
+                self.encode_gated_merger(sess, ws, merger, total_merged, output, stream)?;
             }
         }
-        Ok(ws.vision_embeds_ptr())
+        Ok(output.as_const())
     }
 
     /// Preprocesses raw RGB images on host and encodes them on GPU in one call.
@@ -375,7 +396,7 @@ impl VisionTower {
         stream: OnecatStream,
     ) -> Result<(DevicePtr, PreparedVisionBatch)> {
         let batch = prepare_vision_batch(images, &self.config.preprocess_config())?;
-        let ptr = self.encode_prepared(sess, ws, &batch, stream)?;
+        let ptr = self.encode_prepared(sess, ws, &batch, EncodeTarget::EncodeBuffer, stream)?;
         Ok((ptr, batch))
     }
 
@@ -399,7 +420,8 @@ impl VisionTower {
         if batch.total_merged_tokens == 0 {
             return Ok(0);
         }
-        let vis_embeds = self.encode_prepared(sess, ws, batch, stream)?;
+        let vis_embeds =
+            self.encode_prepared(sess, ws, batch, EncodeTarget::EncodeBuffer, stream)?;
         ws.upload_vision_positions(sess, target.vision_positions, stream)?;
         ops_vision::scatter_embed_fp16(
             vis_embeds,
@@ -552,16 +574,22 @@ mod tests {
                 fc2: fp16,
             },
         };
-        // The one formula gives the bytes the tower allocated before it moved there; a tower
-        // without a position embedding no longer holds that buffer.
-        let encode_bytes = 160_213_300;
+        // The one formula of the planner gives the bytes the tower allocated before it moved there,
+        // less the positions of its 576 rows, which belong to the step's rows now; a tower without
+        // a position embedding no longer holds that buffer.
+        let encode_bytes = 160_213_300 - 576 * 4;
         let mut dims = cfg.workspace_dims(&weights);
         let dequant = weights.dequant_bytes();
         assert_eq!(dequant, onecat_plan::VisionDequantBytes::default());
-        let without_pos_embed = dims.buffer_bytes(2304, 4, dequant).total();
+        let without_pos_embed = dims.buffer_bytes(2304, 4, 0, dequant).total();
         dims.has_pos_embed = true;
-        assert_eq!(dims.buffer_bytes(2304, 4, dequant).total(), encode_bytes);
+        let encode = dims.buffer_bytes(2304, 4, 0, dequant);
+        assert_eq!(encode.total(), encode_bytes);
         assert_eq!(without_pos_embed, encode_bytes - 2304 * 1152 * 2);
+        // The rows a step scatters and their positions are sized by the step alone.
+        let step = dims.buffer_bytes(2304, 4, 100, dequant);
+        assert_eq!(step.persistent_bytes(), 100 * 5120 * 2 + 100 * 4);
+        assert_eq!(step.total(), encode_bytes + step.persistent_bytes());
 
         let mut bad = cfg.clone();
         bad.head_dim = 64;

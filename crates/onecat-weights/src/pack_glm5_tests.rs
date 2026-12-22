@@ -525,7 +525,7 @@ fn pack_glm5_vision_stage0_only() {
 fn pack_glm5_vision_real_packs_hold_the_tower_on_stage_zero_only() {
     let model = checkpoint();
     let split = "1,1,1,1,41";
-    let (stage0, _dir0) = pack(&model, split, 0, "vision-s0");
+    let (stage0, dir0) = pack(&model, split, 0, "vision-s0");
     let names = stage0.tensor_names();
     assert_eq!(
         names.iter().filter(|n| n.starts_with("visual.")).count(),
@@ -557,12 +557,29 @@ fn pack_glm5_vision_real_packs_hold_the_tower_on_stage_zero_only() {
             .read_tensor("model.visual.blocks.0.attn.qkv.weight")
             .unwrap()
     );
+    let tower = onecat_plan::vision_tower_of_tensors(
+        stage0
+            .manifest()
+            .tensors
+            .iter()
+            .map(|t| (t.name.as_str(), t.nbytes)),
+    );
+    assert_eq!(tower.blocks, 24);
     drop(stage0);
-    let (stage1, _dir1) = pack(&model, split, 1, "vision-s1");
+    let (stage1, dir1) = pack(&model, split, 1, "vision-s1");
     assert!(
         !stage1
             .tensor_names()
             .iter()
             .any(|n| n.starts_with("visual."))
     );
+    // Both stages record the tower stage 0 holds, so stage 1 plans the first stage from its own
+    // pack.
+    for dir in [&dir0, &dir1] {
+        let info: Value =
+            serde_json::from_slice(&std::fs::read(dir.0.join("stage_info.json")).unwrap()).unwrap();
+        let recorded: onecat_plan::VisionTowerInPack =
+            serde_json::from_value(info[onecat_plan::STAGE_INFO_VISION_TOWER].clone()).unwrap();
+        assert_eq!(recorded, tower);
+    }
 }

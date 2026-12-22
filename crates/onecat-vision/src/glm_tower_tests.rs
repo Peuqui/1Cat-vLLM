@@ -20,7 +20,7 @@ use crate::tower_types::{
     VisionLinear, VisionMlpWeights, VisionProjector, VisionQkNormWeights, VisionTowerConfig,
     VisionTowerWeights,
 };
-use crate::workspace::VisionWorkspace;
+use crate::workspace::{EncodeTarget, VisionWorkspace};
 
 const HIDDEN: usize = 128;
 const HEADS: usize = 2;
@@ -598,7 +598,8 @@ fn run(options: Options) -> Result<Outcome> {
         cfg.num_layers = layers;
         let tower = VisionTower::new(cfg.clone(), weights)?;
         let mut ws = VisionWorkspace::empty(&sess)?;
-        let embeds = tower.encode_prepared(&sess, &mut ws, &batch, stream)?;
+        let embeds =
+            tower.encode_prepared(&sess, &mut ws, &batch, EncodeTarget::EncodeBuffer, stream)?;
         let got = download(embeds, batch.total_merged_tokens * TEXT, stream)?;
         // The patch vectors the tower fed its patch embedding with.
         let patches = download(
@@ -665,6 +666,51 @@ fn glm_tower_chunked_run_equals_unchunked_run_bit_for_bit_gpu() -> Result<()> {
         .count();
     eprintln!("{differing} of {} outputs differ", whole.embeds.len());
     assert_eq!(differing, 0);
+    Ok(())
+}
+
+/// An encode into the rows the step scatters gives the rows of an encode into its own buffer, bit
+/// for bit, and a workspace that owns its buffers then holds no encode buffer: the rows exist
+/// once, where the scatter reads them.
+#[test]
+#[ignore = "needs a GPU"]
+fn glm_tower_encodes_into_the_step_rows_without_a_second_buffer_gpu() -> Result<()> {
+    let sess = Session::new(0)?;
+    sess.bind_thread()?;
+    let stream = sess.compute_stream();
+    let cfg = config(VISION_ROWS_PER_CHUNK);
+    let mut dev = Device {
+        sess: &sess,
+        stream,
+        keep: Vec::new(),
+    };
+    let mini = MiniTower::build(&mut dev, &cfg, &Options::right(VISION_ROWS_PER_CHUNK))?;
+    let batch = prepare_vision_batch(&images(), &cfg.preprocess_config())?;
+    let tower = VisionTower::new(cfg.clone(), mini.weights())?;
+    let count = batch.total_merged_tokens * TEXT;
+
+    let mut own_buffer = VisionWorkspace::empty(&sess)?;
+    let want = download(
+        tower.encode_prepared(
+            &sess,
+            &mut own_buffer,
+            &batch,
+            EncodeTarget::EncodeBuffer,
+            stream,
+        )?,
+        count,
+        stream,
+    )?;
+    assert_eq!(own_buffer.bufs.step_embeds.len(), 0);
+
+    let mut ws = VisionWorkspace::empty(&sess)?;
+    let target = tower.encode_target(&ws, &batch);
+    assert_eq!(target, EncodeTarget::StepRows);
+    let rows = tower.encode_prepared(&sess, &mut ws, &batch, target, stream)?;
+    assert_eq!(rows, ws.step_embeds_ptr());
+    assert_eq!(download(rows, count, stream)?, want);
+    assert_eq!(ws.bufs.step_embeds.len(), count * 2);
+    assert_eq!(ws.bufs.vision_embeds.len(), 0, "a second buffer of rows");
     Ok(())
 }
 

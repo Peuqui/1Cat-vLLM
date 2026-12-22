@@ -2,12 +2,20 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — The device buffers of a `VisionTower` encode.
 //
-// Sizes and roles are `onecat_plan::VisionBuffers`, one formula for every tower.
-// The workspace owns its buffers and grows them to the batch.
+// Sizes and roles are `onecat_plan::VisionBuffers`, the one formula the planner budgets with.
+// The scatter of a step reads `step_embeds`. The caller of an encode names where its output goes
+// (`EncodeTarget`): into `step_embeds` when they hold the batch, so a step whose images are all
+// fresh scatters the rows where the encode wrote them, without a copy; into the encode's own
+// buffer (`vision_embeds`) when they do not, and the rows of the step are copied out of it.
+// A workspace either owns its buffers and grows them to the batch (`empty`, the families that
+// keep a tower of their own: their `step_embeds` always hold the batch), or is cut from views into
+// a stage's scratch arena (`from_views`): the GLM first stage's tower intermediates share the
+// arena with the layers' phases, `step_embeds` hold the rows of one step, and the workspace there
+// never allocates, it refuses a batch larger than the planner reserved.
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceMutPtr, DevicePtr, DeviceView, OnecatStream, Session};
 use onecat_plan::{VisionBufferBytes, VisionBuffers, VisionWorkspaceDims};
@@ -15,11 +23,34 @@ use onecat_plan::{VisionBufferBytes, VisionBuffers, VisionWorkspaceDims};
 use crate::tower_types::{VisionTowerConfig, VisionTowerWeights};
 
 /// The workspace's buffers, as device views.
-type VisionBufferViews = VisionBuffers<DeviceView>;
+pub type VisionBufferViews = VisionBuffers<DeviceView>;
+
+/// Where an encode writes the projected rows of its batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncodeTarget {
+    /// `step_embeds`, the rows the scatter reads: the batch is scattered where it was written.
+    StepRows,
+    /// `vision_embeds`, the encode's own buffer: what a step scatters is copied out of it.
+    EncodeBuffer,
+}
+
+impl EncodeTarget {
+    /// The target of an encode whose output is `output_bytes`: the step's rows when they hold it.
+    /// `fixed_step_bytes` is the size of `step_embeds` in a workspace on views, which cannot grow;
+    /// a workspace that owns its buffers (`None`) grows them to the batch.
+    pub fn for_output(output_bytes: usize, fixed_step_bytes: Option<usize>) -> Self {
+        match fixed_step_bytes {
+            Some(have) if have < output_bytes => Self::EncodeBuffer,
+            _ => Self::StepRows,
+        }
+    }
+}
 
 /// Reusable GPU scratch workspace for `VisionTower` execution.
 pub struct VisionWorkspace {
     pub(crate) bufs: VisionBufferViews,
+    /// Views into a stage's arena: the buffers never grow.
+    fixed: bool,
 }
 
 /// Grows every buffer of `bufs` that is smaller than `needed` to a fresh allocation.
@@ -80,17 +111,29 @@ impl VisionWorkspace {
                 block_workspace: empty()?,
                 projector_workspace: empty()?,
                 vision_embeds: empty()?,
+                step_embeds: empty()?,
                 vision_positions: empty()?,
             },
+            fixed: false,
         })
     }
 
-    /// Bytes this workspace allocated and could give back.
+    /// A workspace on buffers the caller placed (a stage's scratch arena): it never allocates, and
+    /// `ensure_capacity` refuses a batch larger than the views.
+    pub fn from_views(bufs: VisionBufferViews) -> Self {
+        Self { bufs, fixed: true }
+    }
+
+    /// Bytes this workspace allocated itself and could give back; 0 on views, whose memory belongs to the stage's scratch arena.
     pub fn retained_bytes(&self) -> usize {
+        if self.fixed {
+            return 0;
+        }
         self.bufs.map(DeviceView::len).total()
     }
 
-    /// Makes the buffers hold a batch of `num_patches` patches in `num_images` images.
+    /// Makes the encode's buffers hold a batch of `num_patches` patches in `num_images` images
+    /// whose output goes to `target`. The rows a step copies are sized by `ensure_step_rows`.
     pub fn ensure_capacity(
         &mut self,
         sess: &Session,
@@ -98,46 +141,84 @@ impl VisionWorkspace {
         weights: &VisionTowerWeights,
         num_patches: usize,
         num_images: usize,
+        target: EncodeTarget,
     ) -> Result<()> {
-        let needed = cfg.workspace_dims(weights).buffer_bytes(
+        let mut needed = cfg.workspace_dims(weights).buffer_bytes(
             num_patches,
             num_images,
+            0,
             weights.dequant_bytes(),
         );
-        grow_to(&mut self.bufs, sess, &needed)
+        if target == EncodeTarget::StepRows {
+            // The output is written into the step's rows: the encode's own buffer is not used.
+            needed.step_embeds = std::mem::take(&mut needed.vision_embeds);
+        }
+        self.ensure_bytes(sess, &needed)
     }
 
-    /// Makes `vision_embeds` hold `num_merged` rows of `text_hidden`.
-    pub fn ensure_vision_embeds_capacity(
+    /// Bytes of `step_embeds` in a workspace on views, which cannot grow them; `None` in a
+    /// workspace that owns its buffers.
+    pub(crate) fn fixed_step_bytes(&self) -> Option<usize> {
+        self.fixed.then(|| self.bufs.step_embeds.len())
+    }
+
+    /// The buffer an encode with `target` writes its projected rows into.
+    pub(crate) fn encode_output(&self, target: EncodeTarget) -> DeviceMutPtr {
+        match target {
+            EncodeTarget::StepRows => self.bufs.step_embeds.mut_ptr(),
+            EncodeTarget::EncodeBuffer => self.bufs.vision_embeds.mut_ptr(),
+        }
+    }
+
+    /// Makes `step_embeds` hold the `rows` rows of `text_hidden` a step scatters.
+    pub fn ensure_step_rows(
         &mut self,
         sess: &Session,
-        num_merged: usize,
+        rows: usize,
         text_hidden: usize,
     ) -> Result<()> {
-        let needed = num_merged
+        let needed = rows
             .checked_mul(text_hidden)
             .and_then(|n| n.checked_mul(2))
             .ok_or_else(|| anyhow::anyhow!("vision embed byte size overflow"))?;
         let have = self.bufs.map(DeviceView::len);
-        grow_to(
-            &mut self.bufs,
+        self.ensure_bytes(
             sess,
             &VisionBufferBytes {
-                vision_embeds: needed,
+                step_embeds: needed,
                 ..have
             },
         )
     }
 
-    /// The projected rows the scatter reads.
+    /// The buffers hold `needed`: a workspace of its own grows, one on views refuses.
+    fn ensure_bytes(&mut self, sess: &Session, needed: &VisionBufferBytes) -> Result<()> {
+        if !self.fixed {
+            return grow_to(&mut self.bufs, sess, needed);
+        }
+        let have = self.bufs.map(DeviceView::len);
+        let names = VisionBufferBytes::NAMES.iter();
+        for ((name, have), need) in names.zip(have.fields()).zip(needed.fields()) {
+            if have < need {
+                bail!(
+                    "the vision workspace is fixed (the planner reserved it in the stage scratch): \
+                     {name} holds {have} B but this step needs {need} B; a batch is larger than \
+                     max_image_tokens allows, or the step scatters more rows than it has tokens"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The rows the step scatters.
     #[inline]
-    pub fn vision_embeds_ptr(&self) -> DevicePtr {
-        self.bufs.vision_embeds.ptr()
+    pub fn step_embeds_ptr(&self) -> DevicePtr {
+        self.bufs.step_embeds.ptr()
     }
 
     #[inline]
-    pub fn vision_embeds_mut_ptr(&self) -> DeviceMutPtr {
-        self.bufs.vision_embeds.mut_ptr()
+    pub fn step_embeds_mut_ptr(&self) -> DeviceMutPtr {
+        self.bufs.step_embeds.mut_ptr()
     }
 
     #[inline]
@@ -152,8 +233,7 @@ impl VisionWorkspace {
         stream: OnecatStream,
     ) -> Result<()> {
         let have = self.bufs.map(DeviceView::len);
-        grow_to(
-            &mut self.bufs,
+        self.ensure_bytes(
             sess,
             &VisionBufferBytes {
                 vision_positions: positions.len() * 4,

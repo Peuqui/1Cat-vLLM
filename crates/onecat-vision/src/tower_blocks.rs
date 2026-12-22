@@ -303,7 +303,7 @@ impl VisionTower {
     }
 
     /// The GLM merger over `total_merged` merge groups in `d_merged`, in row chunks, into
-    /// `d_vision_embeds`. A chunk is as many groups as fill the MLP buffers of the blocks
+    /// `output`. A chunk is as many groups as fill the MLP buffers of the blocks
     /// (`VisionWorkspaceDims::merger_rows_per_chunk`), in which its SwiGLU runs.
     pub(crate) fn encode_gated_merger(
         &self,
@@ -311,6 +311,7 @@ impl VisionTower {
         ws: &VisionWorkspace,
         merger: &VisionGatedMerger,
         total_merged: i32,
+        output: DeviceMutPtr,
         stream: OnecatStream,
     ) -> Result<()> {
         let text_hidden = self.config.text_hidden_size;
@@ -372,7 +373,7 @@ impl VisionTower {
             merger.down_proj.forward(
                 sess,
                 DevicePtr::from(&ws.bufs.mlp_mid),
-                DeviceMutPtr::from(&ws.bufs.vision_embeds).byte_add(start * text_row_bytes),
+                output.byte_add(start * text_row_bytes),
                 rows,
                 0.0,
                 workspace,

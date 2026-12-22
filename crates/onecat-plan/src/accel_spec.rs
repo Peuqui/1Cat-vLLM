@@ -16,6 +16,7 @@ use crate::model_config::{ModelConfig, ModelFamily};
 
 use super::{AccelDecision, SpecAccelPolicy};
 use crate::spec_drafter::DrafterPlan;
+use crate::vision_pack::{VisionTowerInPack, VisionTowerProbe};
 
 const ONECW_MAGIC: &[u8; 8] = b"1CW00001";
 const ONECW_VERSION: u32 = 1;
@@ -69,6 +70,8 @@ pub(crate) struct OnecwPackProbe {
     pub(crate) mtp_kv_layers: usize,
     pub(crate) has_raw_nvfp4_moe: bool,
     pub(crate) has_fp8_block_moe: bool,
+    /// The vision tower the pack holds (its vision tensors); empty for a pack without one.
+    pub(crate) vision_tower: VisionTowerInPack,
     /// Optional `(df_num_layers, df_kv_heads_total, df_head_dim)` read from `dflash2.config_meta`.
     pub(crate) df_kv_geom: Option<(usize, usize, usize)>,
     /// Optional DFlash2 sliding window (`meta[10]`) read from `dflash2.config_meta` when >= 44 B.
@@ -135,8 +138,10 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
     let mut has_raw_nvfp4_moe = false;
     let mut has_fp8_block_moe = false;
     let mut df_embedding_bytes = 0u64;
+    let mut vision_tower = VisionTowerProbe::default();
     for t in &manifest.tensors {
         let name = t.name.as_str();
+        vision_tower.add(name, t.nbytes);
         match name {
             "dflash2.meta" | "dflash2.config_meta" => {
                 has_df_meta = true;
@@ -263,6 +268,7 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         mtp_kv_layers,
         has_raw_nvfp4_moe,
         has_fp8_block_moe,
+        vision_tower: vision_tower.finish(),
         df_kv_geom,
         df_sliding_window,
         df_selector_rank: if has_dflash2 && has_sel_hp && has_sel_pred && has_sel_succ {

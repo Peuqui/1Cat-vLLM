@@ -2,10 +2,12 @@
 // 1Cat-vLLM 2.0.0 — The sizes of a vision tower's buffers for the shape of the GLM-5.3-Flash
 // checkpoint. No GPU.
 
-use crate::vision_buffers::{VISION_ROWS_PER_CHUNK, VisionDequantBytes, VisionWorkspaceDims};
+use crate::vision_buffers::{
+    VISION_ROWS_PER_CHUNK, VisionBufferBytes, VisionDequantBytes, VisionWorkspaceDims,
+};
 
 /// The tower of the GLM-5.3-Flash checkpoint (`vision_config` of its `config.json`).
-fn glm_dims() -> VisionWorkspaceDims {
+pub(crate) fn glm_dims() -> VisionWorkspaceDims {
     VisionWorkspaceDims {
         hidden_size: 1024,
         intermediate_size: 4096,
@@ -21,22 +23,27 @@ fn glm_dims() -> VisionWorkspaceDims {
 }
 
 /// Its largest linears: 4096 x 1024 in the blocks, 10240 x 4096 in the projector.
-const GLM_DEQUANT: VisionDequantBytes = VisionDequantBytes {
+pub(crate) const GLM_DEQUANT: VisionDequantBytes = VisionDequantBytes {
     blocks: 4096 * 1024 * 2,
     projector: 10240 * 4096 * 2,
 };
 
-/// The tower's buffers for the checkpoint's largest image, 8000 merged tokens (32000 patches).
+/// The tower's buffers for the checkpoint's largest image, 8000 merged tokens (32000 patches), in
+/// a step of 4096 tokens.
 #[test]
 fn the_tower_buffers_follow_the_real_checkpoint_numbers() {
     let dims = glm_dims();
-    let bytes = dims.buffer_bytes(32000, 1, GLM_DEQUANT);
+    let bytes = dims.buffer_bytes(32000, 1, 4096, GLM_DEQUANT);
     assert_eq!(bytes.hidden, 32000 * 1024 * 2);
     assert_eq!(bytes.rgb_u8, 32000 * 1176);
     assert_eq!(bytes.rope_cos, 32000 * 32 * 4);
-    // The encode's output holds the batch, with a position for every row.
+    // The encode's output holds the batch; the rows a step keeps are its own tokens at most,
+    // however many rows the images it cuts have.
     assert_eq!(bytes.vision_embeds, 8000 * 4096 * 2);
-    assert_eq!(bytes.vision_positions, 8000 * 4);
+    assert_eq!(bytes.step_embeds, 4096 * 4096 * 2);
+    assert_eq!(bytes.vision_positions, 4096 * 4);
+    let step_1024 = dims.buffer_bytes(32000, 1, 1024, GLM_DEQUANT);
+    assert_eq!(step_1024.step_embeds, 1024 * 4096 * 2);
     // The normalized rows and the QKV projection are one chunk, not the batch.
     assert_eq!(bytes.normed, 4096 * 1024 * 2);
     assert_eq!(bytes.qkv, 4096 * 1024 * 3 * 2);
@@ -68,12 +75,25 @@ fn the_merger_chunk_follows_the_width_of_the_mlp_buffers() {
     // A batch smaller than a chunk: the buffers take the rows of the batch, and the wider of the
     // blocks' MLP (1600 patches of 4096) and the merger's (400 groups of 10240) sizes them.
     let dims = glm_dims();
-    let small = dims.buffer_bytes(1600, 1, VisionDequantBytes::default());
+    let small = dims.buffer_bytes(1600, 1, 0, VisionDequantBytes::default());
     assert_eq!(small.mlp_mid, 1600 * 4096 * 2);
     assert_eq!(small.merger_scratch, 2 * 400 * 4096 * 2);
     // A merger four times as wide as the checkpoint's sizes them instead.
     let mut wide = dims;
     wide.projector_hidden_size *= 4;
-    let small = wide.buffer_bytes(1600, 1, VisionDequantBytes::default());
+    let small = wide.buffer_bytes(1600, 1, 0, VisionDequantBytes::default());
     assert_eq!(small.mlp_mid, 400 * 40960 * 2);
+}
+
+/// The tower's buffers are all accounted for: the named list covers every field.
+#[test]
+fn every_tower_buffer_is_named_and_counted() {
+    let bytes = glm_dims().buffer_bytes(32000, 1, 1024, GLM_DEQUANT);
+    assert_eq!(VisionBufferBytes::NAMES.len(), bytes.fields().len());
+    assert_eq!(
+        VisionBufferBytes::PLACEMENT_NAMES.len(),
+        VisionBufferBytes::NAMES.len()
+    );
+    assert_eq!(bytes.total(), bytes.fields().into_iter().sum::<usize>());
+    assert!(bytes.total() > bytes.persistent_bytes());
 }

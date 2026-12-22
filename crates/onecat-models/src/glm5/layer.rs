@@ -11,7 +11,8 @@ use anyhow::{Result, bail};
 use onecat_ops::{DeviceMutPtr, DevicePtr, DeviceView, OnecatStream, Session};
 use onecat_plan::{
     GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, GlmStageScratchSlots,
-    INDEXER_SCORES_BUDGET_BYTES, IndexerOwned, LayerKind, ModelConfig, glm_stage_scratch_bytes,
+    INDEXER_SCORES_BUDGET_BYTES, IndexerOwned, LayerKind, ModelConfig, VisionWorkspaceCapacity,
+    glm_stage_scratch_bytes,
 };
 use onecat_weights::WeightArena;
 
@@ -35,6 +36,8 @@ pub struct Glm5LayerSpec {
     /// Intermediate size of the dense MLP of the first layers.
     pub dense_inter: i32,
     pub swiglu_limit: f32,
+    /// The shape the vision tower's workspace is sized for, when the pack holds a tower.
+    pub vision_workspace: Option<VisionWorkspaceCapacity>,
 }
 
 impl Glm5LayerSpec {
@@ -46,6 +49,7 @@ impl Glm5LayerSpec {
             moe: Glm5MoeSpec::from_model_config(cfg),
             dense_inter: cfg.intermediate_size as i32,
             swiglu_limit: cfg.swiglu_limit,
+            vision_workspace: cfg.vision_workspace,
         }
     }
 
@@ -61,6 +65,7 @@ impl Glm5LayerSpec {
             top_k: self.moe.top_k as usize,
             shared_inter: self.moe.shared_inter as usize,
             dense_inter: self.dense_inter as usize,
+            vision: self.vision_workspace,
         }
     }
 }

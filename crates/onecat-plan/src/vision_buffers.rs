@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — The buffers of a vision tower's encode and the one formula that sizes them.
 //
-// The runtime (`onecat-vision`, whose `VisionWorkspace` is a `VisionBuffers` of device views) sizes
-// every buffer by `VisionWorkspaceDims::buffer_bytes`; it lives here so that a planner that budgets
-// a tower sizes them by the same formula. The activations of the blocks' norms, QKV projection and
+// The runtime (`onecat-vision`, whose `VisionWorkspace` is a `VisionBuffers` of device views) and
+// the planner (`vision_workspace.rs`, which places them in a stage's scratch) size every buffer by
+// `VisionWorkspaceDims::buffer_bytes`. The activations of the blocks' norms, QKV projection and
 // MLP and of the gated merger are chunks of rows, so they do not grow with the image; what holds
 // the whole batch is the residual stream, q, k, v, the attention's output and the encode's output.
 
@@ -18,13 +18,13 @@ pub const VISION_ROWS_PER_CHUNK: usize = 4096;
 pub const VISION_BATCH_MERGED_TOKENS: usize = 1280;
 
 /// Bytes of the workspace a quantized linear `[out, inn]` is dequantized into for its GEMM: the
-/// weight in FP16. The runtime asks for the linears it binds.
+/// weight in FP16. The runtime asks for the linears it binds, the planner for those it reserves.
 pub const fn dequant_workspace_bytes(out: usize, inn: usize) -> usize {
     out * inn * 2
 }
 
-/// Every buffer of the encode, by role; `VisionBufferBytes` sizes them and the runtime's workspace
-/// holds device views of them.
+/// Every buffer of the encode, by role; `VisionBufferBytes` sizes them, `VisionBufferSlots` places
+/// them and the runtime's workspace holds device views of them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VisionBuffers<T> {
     pub rgb_u8: T,
@@ -57,10 +57,12 @@ pub struct VisionBuffers<T> {
     pub block_workspace: T,
     /// Dequantization workspace of the projector.
     pub projector_workspace: T,
-    /// The projected rows `[merged tokens, text hidden]` the scatter reads: the encode's output,
-    /// or rows from the embed cache.
+    /// The projected rows `[merged tokens, text hidden]` of one encode batch: the encode's output
+    /// when `step_embeds` do not hold the batch.
     pub vision_embeds: T,
-    /// The position of every row of `vision_embeds`.
+    /// The rows a step scatters `[step rows, text hidden]`, in the order of `vision_positions`:
+    /// the encode's output when they hold the batch, copies of the step's rows otherwise.
+    pub step_embeds: T,
     pub vision_positions: T,
 }
 
@@ -81,6 +83,12 @@ pub type VisionBufferBytes = VisionBuffers<usize>;
 macro_rules! vision_fields {
     ($($field:ident),+ $(,)?) => {
         impl<T> VisionBuffers<T> {
+            /// The buffers' names, in the order of `fields`.
+            pub const NAMES: &'static [&'static str] = &[$(stringify!($field)),+];
+            /// The names in a placement listing (`vision.<buffer>`).
+            pub const PLACEMENT_NAMES: &'static [&'static str] =
+                &[$(concat!("vision.", stringify!($field))),+];
+
             pub fn fields(&self) -> Vec<&T> {
                 vec![$(&self.$field),+]
             }
@@ -91,6 +99,13 @@ macro_rules! vision_fields {
 
             pub fn map<U>(&self, mut f: impl FnMut(&T) -> U) -> VisionBuffers<U> {
                 VisionBuffers { $($field: f(&self.$field)),+ }
+            }
+
+            pub fn try_map<U, E>(
+                &self,
+                mut f: impl FnMut(&T) -> Result<U, E>,
+            ) -> Result<VisionBuffers<U>, E> {
+                Ok(VisionBuffers { $($field: f(&self.$field)?),+ })
             }
         }
     };
@@ -120,10 +135,16 @@ vision_fields!(
     block_workspace,
     projector_workspace,
     vision_embeds,
+    step_embeds,
     vision_positions,
 );
 
 impl VisionBufferBytes {
+    /// Bytes of the buffers that outlive the encode.
+    pub fn persistent_bytes(&self) -> usize {
+        self.step_embeds + self.vision_positions
+    }
+
     /// Bytes of every buffer, each one of its own.
     pub fn total(&self) -> usize {
         self.fields().into_iter().sum()
@@ -163,11 +184,13 @@ impl VisionWorkspaceDims {
         usize::try_from(rows).unwrap_or(usize::MAX).max(1)
     }
 
-    /// Size of every buffer for a batch of `patches` patches in `images` images.
+    /// Size of every buffer for a batch of `patches` patches in `images` images and a step that
+    /// scatters `step_rows` rows.
     pub fn buffer_bytes(
         &self,
         patches: usize,
         images: usize,
+        step_rows: usize,
         dequant: VisionDequantBytes,
     ) -> VisionBufferBytes {
         let merged = patches.div_ceil(self.merge_size * self.merge_size);
@@ -213,7 +236,8 @@ impl VisionWorkspaceDims {
             block_workspace: dequant.blocks,
             projector_workspace: dequant.projector,
             vision_embeds: merged * self.text_hidden_size * 2,
-            vision_positions: merged * 4,
+            step_embeds: step_rows * self.text_hidden_size * 2,
+            vision_positions: step_rows * 4,
         }
     }
 }

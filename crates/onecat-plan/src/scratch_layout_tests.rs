@@ -8,10 +8,10 @@ use crate::scratch_layout::{
     PersistentScratch, SCRATCH_ALIGN, ScratchLayout, ScratchLife, ScratchPhase, scratch_aligned,
 };
 
-const MIB: usize = 1024 * 1024;
-const TOKENS: [usize; 3] = [512, 1024, 4096];
+pub(crate) const MIB: usize = 1024 * 1024;
+pub(crate) const TOKENS: [usize; 3] = [512, 1024, 4096];
 
-fn stage_kinds() -> Vec<(&'static str, GlmStageLayers)> {
+pub(crate) fn stage_kinds() -> Vec<(&'static str, GlmStageLayers)> {
     let kinds = |is_first, has_kda, has_mla, has_dense, has_moe| GlmStageLayers {
         is_first,
         has_kda,
@@ -34,13 +34,13 @@ fn stage_kinds() -> Vec<(&'static str, GlmStageLayers)> {
     ]
 }
 
-fn overlap(a: (usize, usize), b: (usize, usize)) -> bool {
+pub(crate) fn overlap(a: (usize, usize), b: (usize, usize)) -> bool {
     a.0 < b.1 && b.0 < a.1
 }
 
 /// Two buffers may share memory only when they are in different phases or in one phase and never
 /// alive in the same step.
-fn assert_sound(layout: &ScratchLayout, what: &str) {
+pub(crate) fn assert_sound(layout: &ScratchLayout, what: &str) {
     let placements = layout.placements();
     for (i, a) in placements.iter().enumerate() {
         assert_eq!(
