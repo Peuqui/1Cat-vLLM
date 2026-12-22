@@ -4,8 +4,9 @@
 // against a double precision host reference (SM70/SM75 real silicon).
 //
 //  1. The selection rule of the tensor-core route (fp8_dense_tc.h) as a pure
-//     function: what it serves, and that neither the route nor the warps that
-//     fix the summation order depend on M.
+//     function: what it serves, on Turing by the SMs of the device (72 and 40),
+//     and that neither the route nor the warps that fix the summation order
+//     depend on M.
 //  2. Accuracy: shapes of the FP8 projections of the models (128 x 128 and
 //     32 x 32 blocks, per-row and per-tensor scales) at decode / verify rows.
 //     A call must stay within the rounding of its FP16 output, the bound of
@@ -21,7 +22,8 @@
 //  4. Row invariance: a row gives the same bytes at every M >= 2 and at every
 //     position of the call (verify rows against decode rows, prefix cache).
 //  5. The route is taken: a large call the rule serves must not give the bytes
-//     of the CUDA-core GEMV (the two sum the K products in different orders).
+//     of the CUDA-core GEMV (the two sum the K products in different orders),
+//     a large call of a size the Turing library leaves to its GEMV must.
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups.
 
 #include "kernels/gemm/fp8_dense_tc.h"
@@ -45,9 +47,16 @@ namespace {
 using onecat::sm70::fp8_detail::fp8_tc_decode_served;
 using onecat::sm70::fp8_detail::fp8_tc_kb_shift;
 using onecat::sm70::fp8_detail::fp8_tc_sizes_served;
+using onecat::sm70::fp8_detail::fp8_tc_sm75_grid;
+using onecat::sm70::fp8_detail::fp8_tc_sm75_tiles;
+using onecat::sm70::fp8_detail::fp8_tc_sm75_weight_served;
+using onecat::sm70::fp8_detail::fp8_tc_weight_served;
 using onecat::sm70::fp8_detail::Fp8TcShape;
+using onecat::sm70::fp8_detail::Fp8TcShapeSm75;
 using onecat::sm70::fp8_detail::kFp8TcMaxTokens;
+using onecat::sm70::fp8_detail::kFp8TcSm75WarpsPerSm;
 using onecat::sm70::fp8_detail::select_fp8_tc_shape;
+using onecat::sm70::fp8_detail::select_fp8_tc_shape_sm75;
 
 int g_failures = 0;
 
@@ -128,8 +137,103 @@ constexpr bool eight_warps_never_hold_two_row_tiles(int sm_count) {
 static_assert(eight_warps_never_hold_two_row_tiles(72));
 static_assert(eight_warps_never_hold_two_row_tiles(80));
 
-// Neither the route nor the warps depend on M: rows of calls with different M
-// take the same kernel arithmetic.
+constexpr bool same_shape(Fp8TcShapeSm75 a, int warps, int token_groups,
+                          bool wide_loads) {
+  return a.warps == warps && a.token_groups == token_groups &&
+         a.wide_loads == wide_loads;
+}
+// Turing, 72 SMs: a grid below two 16-row tiles per SM (N < 2289) splits K
+// over 8 warps; wide loads need a scale per 64 K or more, with or without a K
+// tail; two token groups from M = 9.
+static_assert(same_shape(select_fp8_tc_shape_sm75(2, 2288, 2048, 128, 72), 8, 1,
+                         true));
+static_assert(same_shape(select_fp8_tc_shape_sm75(2, 2289, 2048, 128, 72), 4, 1,
+                         true));
+static_assert(same_shape(select_fp8_tc_shape_sm75(8, 4096, 2048, 64, 72), 4, 1,
+                         true));
+static_assert(same_shape(select_fp8_tc_shape_sm75(9, 4096, 2048, 32, 72), 4, 2,
+                         false));
+static_assert(same_shape(select_fp8_tc_shape_sm75(9, 4096, 2080, 128, 72), 4, 2,
+                         true));
+static_assert(same_shape(select_fp8_tc_shape_sm75(16, 512, 4096, 4096, 72), 8,
+                         2, true));
+static_assert(same_shape(select_fp8_tc_shape_sm75(2, 151936, 2048, 128, 72), 4,
+                         1, true));
+
+// The Turing grid.x on 72 SMs: 288 resident CTAs of 4 warps, 144 of 8. Up to
+// that many tiles a CTA each; beyond it the fewest tiles per CTA that fit, in
+// as many CTAs as hold that number (289 tiles: 2 per CTA in 145 CTAs, not 288
+// CTAs with one that runs a second tile on its own). Several token columns
+// share the resident CTAs; more columns than those leave one CTA per column.
+static_assert(fp8_tc_sm75_grid(1, 1, 8, 72) == 1);
+static_assert(fp8_tc_sm75_grid(143, 1, 8, 72) == 143);
+static_assert(fp8_tc_sm75_grid(128, 2, 8, 72) == 64);
+static_assert(fp8_tc_sm75_grid(288, 1, 4, 72) == 288);
+static_assert(fp8_tc_sm75_grid(289, 1, 4, 72) == 145);
+static_assert(fp8_tc_sm75_grid(320, 1, 4, 72) == 160);
+static_assert(fp8_tc_sm75_grid(640, 1, 4, 72) == 214);
+static_assert(fp8_tc_sm75_grid(640, 3, 4, 72) == 92);
+static_assert(fp8_tc_sm75_grid(9496, 65535, 4, 72) == 1);
+
+// A Turing grid never exceeds the resident CTAs (while they outnumber the
+// token columns), and no few CTAs carry more than the rest: a CTA takes every
+// grid-th tile, so `per_cta` tiles or one less, and fewer than `per_cta` CTAs
+// take one less.
+constexpr bool turing_grid_is_resident_and_even(int warps, int sm_count) {
+  const int resident = sm_count * (kFp8TcSm75WarpsPerSm / warps);
+  for (int token_columns = 1; token_columns <= 3; ++token_columns) {
+    for (int tiles = 1; tiles <= 12 * resident; ++tiles) {
+      const int grid = fp8_tc_sm75_grid(tiles, token_columns, warps, sm_count);
+      if (grid < 1 || grid * token_columns > resident) return false;
+      const int per_cta = (tiles + grid - 1) / grid;
+      const int ctas_one_less = grid * per_cta - tiles;
+      if (ctas_one_less >= per_cta) return false;
+    }
+  }
+  return true;
+}
+static_assert(turing_grid_is_resident_and_even(4, 72));
+static_assert(turing_grid_is_resident_and_even(8, 72));
+static_assert(turing_grid_is_resident_and_even(4, 68));
+
+// The weights the Turing kernel serves follow the SMs of the device: more
+// than two 16-row tiles per SM at every K, or up to one tile per SM from
+// K 2048 on. 72 SMs: N from 2305, or N up to 1152 from K 2048.
+static_assert(fp8_tc_sm75_tiles(2304) == 144 && fp8_tc_sm75_tiles(2305) == 145);
+static_assert(fp8_tc_sm75_weight_served(2305, 16, 72));
+static_assert(!fp8_tc_sm75_weight_served(2304, 16, 72));
+static_assert(!fp8_tc_sm75_weight_served(2304, 14336, 72));
+static_assert(fp8_tc_sm75_weight_served(1, 2048, 72));
+static_assert(fp8_tc_sm75_weight_served(1152, 2048, 72));
+static_assert(!fp8_tc_sm75_weight_served(1153, 2048, 72));
+static_assert(!fp8_tc_sm75_weight_served(1152, 2047, 72));
+static_assert(!fp8_tc_sm75_weight_served(1, 16, 72));
+// 40 SMs: N from 1281, or N up to 640 from K 2048. A weight between the
+// bounds of one device is beyond those of the other.
+static_assert(fp8_tc_sm75_weight_served(1281, 16, 40));
+static_assert(!fp8_tc_sm75_weight_served(1280, 16, 40));
+static_assert(fp8_tc_sm75_weight_served(640, 2048, 40));
+static_assert(!fp8_tc_sm75_weight_served(641, 2048, 40));
+static_assert(!fp8_tc_sm75_weight_served(640, 2047, 40));
+static_assert(fp8_tc_sm75_weight_served(2048, 2048, 40));
+static_assert(!fp8_tc_sm75_weight_served(2048, 2048, 72));
+static_assert(fp8_tc_sm75_weight_served(1024, 2048, 72));
+static_assert(!fp8_tc_sm75_weight_served(1024, 2048, 40));
+// The kernel a served weight gets: 4 warps beyond two tiles per SM, 8 up to
+// one tile per SM.
+static_assert(select_fp8_tc_shape_sm75(2, 2305, 16, 128, 72).warps == 4);
+static_assert(select_fp8_tc_shape_sm75(2, 1152, 2048, 128, 72).warps == 8);
+static_assert(select_fp8_tc_shape_sm75(2, 1281, 16, 128, 40).warps == 4);
+static_assert(select_fp8_tc_shape_sm75(2, 640, 2048, 128, 40).warps == 8);
+// The Volta library serves a weight of any size, the Turing library those.
+#if defined(ONECAT_TARGET_SM75)
+static_assert(!fp8_tc_weight_served(2048, 2048, 72));
+#else
+static_assert(fp8_tc_weight_served(2048, 2048, 72));
+#endif
+
+// Neither the route nor the warps (nor, on Turing, the load width) depend on
+// M: rows of calls with different M take the same kernel arithmetic.
 void check_rule_m_independent() {
   const int ns[] = {1, 8, 100, 640, 1272, 1273, 2544, 2545, 10240, 151936};
   const int ks[] = {16, 24, 32, 48, 96, 128, 2040, 2048, 4304, 6144};
@@ -160,6 +264,24 @@ void check_rule_m_independent() {
         }
         ++checked;
       }
+      for (const int k : ks) {
+        for (const int block_k : blocks) {
+          const Fp8TcShapeSm75 base =
+              select_fp8_tc_shape_sm75(2, n, k, block_k, sm_count);
+          for (int m = 3; m <= 64; ++m) {
+            const Fp8TcShapeSm75 shape =
+                select_fp8_tc_shape_sm75(m, n, k, block_k, sm_count);
+            if (shape.warps != base.warps ||
+                shape.wide_loads != base.wide_loads) {
+              std::printf("[FAIL] Turing warps or load width depend on M: "
+                          "N=%d K=%d block_k=%d SMs=%d M=%d\n",
+                          n, k, block_k, sm_count, m);
+              ++g_failures;
+            }
+            ++checked;
+          }
+        }
+      }
     }
   }
   std::printf("selection rule: route and warps independent of M (%d checks)\n",
@@ -171,6 +293,7 @@ void check_rule_m_independent() {
 struct Ctx {
   OnecatSession sess = nullptr;
   OnecatStream stream = nullptr;
+  int sm_count = 0;  // of the device of the session
 };
 
 struct DevBuf {
@@ -223,15 +346,22 @@ struct Shape {
   int n, k;
   int block_n, block_k;  // weight rows / K one FP32 scale covers
   bool bias;
-  // The route of a call of two rows or more with 16-byte aligned operands.
+  // Whether the tensor cores read the K and the scale blocks of the shape.
   bool tensor_cores;
   OnecatQuantLayout layout = ONECAT_LAYOUT_FP8_BLOCK32;
 };
 
+// The route of a call of two rows or more with 16-byte aligned operands on a
+// device with `sm_count` SMs: the Turing library leaves weights of some sizes
+// to its GEMV, by the SMs of the device.
+bool on_tensor_cores(const Shape& s, int sm_count) {
+  return s.tensor_cores && fp8_tc_weight_served(s.n, s.k, sm_count);
+}
+
 // The route a call of the shape must take as it is passed.
-bool expects_tensor_cores(const Shape& s, int m, size_t codes_offset,
-                          size_t input_offset) {
-  return s.tensor_cores && m >= 2 && codes_offset % 16 == 0 &&
+bool expects_tensor_cores(const Ctx& c, const Shape& s, int m,
+                          size_t codes_offset, size_t input_offset) {
+  return on_tensor_cores(s, c.sm_count) && m >= 2 && codes_offset % 16 == 0 &&
          input_offset % 16 == 0;
 }
 
@@ -317,8 +447,11 @@ std::vector<__half> run_call(const Ctx& c, const Shape& s, const Weights& w,
   desc.block_n = s.block_n;
   desc.block_k = s.block_k;
   desc.layout = s.layout;
-  const bool expected = expects_tensor_cores(s, m, codes_offset, input_offset);
-  if (fp8_tc_decode_served(&desc, s.block_k) != expected) {
+  const bool expected =
+      expects_tensor_cores(c, s, m, codes_offset, input_offset);
+  const bool ruled = fp8_tc_decode_served(&desc, s.block_k) &&
+                     fp8_tc_weight_served(s.n, s.k, c.sm_count);
+  if (ruled != expected) {
     std::printf("[FAIL] %s M=%d: the rule gives %s, the shape states %s\n",
                 s.name, m, expected ? "the GEMV" : "the tensor cores",
                 expected ? "the tensor cores" : "the GEMV");
@@ -368,7 +501,7 @@ int g_accuracy_calls_tensor_cores = 0;
 void check_accuracy(const Ctx& c, const Shape& s, int m, size_t codes_offset,
                     size_t input_offset, std::mt19937_64& rng) {
   const bool tensor_cores =
-      expects_tensor_cores(s, m, codes_offset, input_offset);
+      expects_tensor_cores(c, s, m, codes_offset, input_offset);
   ++g_accuracy_calls;
   if (tensor_cores) ++g_accuracy_calls_tensor_cores;
   const Weights w = make_weights(s, rng);
@@ -471,11 +604,26 @@ const Shape kShapes[] = {
     {"K 48 (half block), 32x32", 100, 48, 32, 32, false, true},
     {"K 16 (one chunk)", 64, 16, 128, 128, true, true},
     {"K 8192, block_k 2048", 256, 8192, 64, 2048, false, true},
-    // K or scale blocks the tensor cores do not read: the CUDA-core GEMV.
-    {"K 2040 (GEMV)", 2048, 2040, 128, 128, false, false},
-    {"K 100 (GEMV)", 640, 100, 128, 128, true, false},
-    {"block_k 16 (GEMV)", 640, 512, 128, 16, false, false},
-    {"block_k 48 (GEMV)", 640, 480, 128, 48, false, false},
+    // The edges once more at sizes the Turing library serves on 72 SMs.
+    {"N 2329, block_n 100", 2329, 1536, 100, 128, true, true},
+    {"N 7, K 2080", 7, 2080, 128, 32, false, true},
+    {"N 2400, one K block", 2400, 32, 128, 32, false, true},
+    {"N 2321, K 96, 32x32", 2321, 96, 32, 32, false, true},
+    {"N 2336, K 160", 2336, 160, 128, 32, false, true},
+    {"N 2320, K 224, block_k 64", 2320, 224, 128, 64, false, true},
+    {"N 2560, K 96 below block_k", 2560, 96, 128, 128, false, true},
+    {"N 2330, K 48, 32x32", 2330, 48, 32, 32, false, true},
+    {"N 2305, K 16", 2305, 16, 128, 128, true, true},
+    // 72 SMs: two tiles per SM (the GEMV of the Turing library) and one more.
+    {"N 2304, K 512", 2304, 512, 128, 128, false, true},
+    {"N 2305, K 512", 2305, 512, 128, 128, false, true},
+    // K or scale blocks the tensor cores do not read: the CUDA-core GEMV, at
+    // sizes the Turing library serves on 72 SMs, so that it has to refuse them
+    // for K and the scale blocks as well.
+    {"K 2056 (GEMV)", 1024, 2056, 128, 128, false, false},
+    {"K 100 (GEMV)", 2400, 100, 128, 128, true, false},
+    {"block_k 16 (GEMV)", 2400, 512, 128, 16, false, false},
+    {"block_k 48 (GEMV)", 2400, 480, 128, 48, false, false},
     // The other row-major layout of onecat_gemm_fp8 with FP32 block scales.
     {"mlp 4096x2048, ROW_MAJOR", 4096, 2048, 128, 128, true, true,
      ONECAT_LAYOUT_ROW_MAJOR},
@@ -535,20 +683,24 @@ void check_row_invariance(const Ctx& c, const Shape& s, std::mt19937_64& rng) {
 
 // ---- 5. The route is taken --------------------------------------------------
 
-#if !defined(ONECAT_TARGET_SM75)  // the Turing library keeps the GEMV
 // The tensor cores sum the K products of an output in another order than the
 // CUDA-core GEMV, so among the outputs of a large call some round to another
-// FP16 value. A call the rule serves is repeated with the codes 8 bytes behind
-// a 16-byte boundary, which the tensor cores refuse and the vectorised GEMV
-// reads as it would read the aligned codes: the same bytes from both calls
-// mean the first one ran on the GEMV as well.
+// FP16 value. A large call is repeated with the codes 8 bytes behind a 16-byte
+// boundary, which the tensor cores refuse and the vectorised GEMV reads as it
+// would read the aligned codes: the same bytes from both calls mean the first
+// one ran on the GEMV as well. A call the rule serves must differ from that
+// twin, a call the Turing library leaves to its GEMV must not there.
 constexpr int kWitnessRows = 16;
 // Outputs of a witness call: the two orders round about one output in a few
 // thousand apart, so a call of this size holds several of them.
 constexpr int kWitnessOutputs = 30000;
+// K of a witness call: the sums of the model shapes, not the few products of
+// the K edges.
+constexpr int kWitnessK = 512;
 
 bool is_route_witness(const Shape& s) {
-  return s.tensor_cores && s.n * kWitnessRows >= kWitnessOutputs;
+  return s.tensor_cores && s.n * kWitnessRows >= kWitnessOutputs &&
+         s.k >= kWitnessK;
 }
 
 void check_route_taken(const Ctx& c, const Shape& s, std::mt19937_64& rng) {
@@ -569,13 +721,14 @@ void check_route_taken(const Ctx& c, const Shape& s, std::mt19937_64& rng) {
   for (size_t i = 0; i < gemv.size(); ++i) {
     if (std::memcmp(&tensor_cores[i], &gemv[i], sizeof(__half)) != 0) ++differ;
   }
-  const bool ok = differ != 0;
-  std::printf("%-26s N=%-6d K=%-5d route: %zu of %zu outputs differ from the "
-              "GEMV%s\n",
-              s.name, s.n, s.k, differ, gemv.size(), ok ? "" : "  FAIL");
+  const bool served = on_tensor_cores(s, c.sm_count);
+  const bool ok = (differ != 0) == served;
+  std::printf("%-26s N=%-6d K=%-5d route %s: %zu of %zu outputs differ from "
+              "the GEMV%s\n",
+              s.name, s.n, s.k, served ? "tensor cores" : "GEMV", differ,
+              gemv.size(), ok ? "" : "  FAIL");
   if (!ok) ++g_failures;
 }
-#endif  // !ONECAT_TARGET_SM75
 
 }  // namespace
 
@@ -590,6 +743,7 @@ int main() {
   std::printf("Device 0: %s (SM%d%d, %d SMs)\n", info.name, info.sm_major,
               info.sm_minor, info.sm_count);
   Ctx c;
+  c.sm_count = info.sm_count;
   MUST_OK(onecat_session_create(0, &c.sess));
   c.stream = onecat_session_compute_stream(c.sess);
   std::mt19937_64 rng(0xF8D5EED);
@@ -597,7 +751,8 @@ int main() {
   for (const Shape& s : kShapes) {
     for (const int m : kRows) check_accuracy(c, s, m, 0, 0, rng);
   }
-  for (const Shape& s : {kShapes[0], kShapes[2], kShapes[7], kShapes[13]}) {
+  for (const Shape& s :
+       {kShapes[0], kShapes[2], kShapes[7], kShapes[13], kShapes[26]}) {
     for (const int m : kRowsNoWorkspace) check_accuracy(c, s, m, 0, 0, rng);
   }
   // Operands the tensor cores cannot load as 16-byte vectors: codes 8 bytes
@@ -618,16 +773,14 @@ int main() {
     if (static_cast<double>(s.n) * s.k > 3e7) continue;
     check_row_invariance(c, s, rng);
     ++invariance_shapes;
-    if (s.tensor_cores) ++invariance_shapes_tensor_cores;
+    if (on_tensor_cores(s, c.sm_count)) ++invariance_shapes_tensor_cores;
   }
   int route_witnesses = 0;
-#if !defined(ONECAT_TARGET_SM75)
   for (const Shape& s : kShapes) {
     if (!is_route_witness(s)) continue;
     check_route_taken(c, s, rng);
     ++route_witnesses;
   }
-#endif
 
   onecat_session_sync(c.sess);
   onecat_session_destroy(c.sess);

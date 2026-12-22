@@ -3,8 +3,8 @@
 // fp8_dense_tc_kernels.cuh; design and selection: fp8_dense_tc.h). STRICT
 // HYGIENE: Zero Torch / Python / getenv. lmem == 0.
 
-// Volta only (see fp16_dense_tc.cu): the Turing library does not build this
-// route.
+// Volta only: the Turing library defines launch_fp8_tc_decode in
+// fp8_dense_tc_sm75.cu.
 #if !defined(ONECAT_TARGET_SM75)
 
 #include "fp8_dense_tc.h"

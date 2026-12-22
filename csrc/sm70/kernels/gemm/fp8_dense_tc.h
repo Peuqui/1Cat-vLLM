@@ -9,18 +9,22 @@
 // in place (no repack, no workspace); the scale of a block is applied as an
 // FP32 factor to the FP32 sum of its MMAs and the result is rounded once, to
 // FP16.
-// Volta: mma.m8n8k4 (kernel: fp8_dense_tc_kernels.cuh).
+// Volta: mma.m8n8k4 (kernel: fp8_dense_tc_kernels.cuh, launches:
+// fp8_dense_tc.cu). Turing: mma.m16n8k8 (fp8_dense_tc_sm75.cu). Each library
+// builds the kernel of its architecture; the selection point is the same.
 //
-// One selection point, `fp8_tc_decode_served`, and one launch entry,
-// `launch_fp8_tc_decode`; both called from launch_fp8_direct_kernel
+// One selection point (`fp8_tc_decode_served` for the call, then
+// `fp8_tc_weight_served` for its weight on the device) and one launch entry,
+// `launch_fp8_tc_decode`; all called from launch_fp8_direct_kernel
 // (fp8_gemm_decode.cu), the path of M <= 16 and of calls without a workspace.
 //
 // Rows are independent of the call they are part of: the order in which the K
-// products of one output are summed depends on N, K and the SM count of the
-// device only (the warps that split K), never on M or on the position of the
-// row. A row therefore gives the same bytes at every M >= 2 this path serves,
-// which is what the CUDA-core GEMV it replaces guarantees. M = 1 stays on that
-// GEMV (one token wastes seven of the eight MMA columns) and sums in its order.
+// products of one output are summed depends on N, K, the scale grid and the SM
+// count of the device only (the warps that split K and, on Turing, the width
+// of the weight loads), never on M or on the position of the row. A row
+// therefore gives the same bytes at every M >= 2 this path serves, which is
+// what the CUDA-core GEMV it replaces guarantees. M = 1 stays on that GEMV (one
+// token wastes seven of the eight MMA columns) and sums in its order.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -69,9 +73,9 @@ constexpr bool fp8_tc_sizes_served(int m, int k, int block_k) {
          fp8_tc_kb_shift(k, block_k) >= 0;
 }
 
-// Whether the tensor-core GEMM serves a call of the two row-major layouts
-// (the QPN8 layout has left launch_fp8_direct_kernel before it asks): the
-// sizes above, and 16-byte aligned codes and input (the kernel loads 16-byte
+// Whether the tensor-core GEMM reads a call of the two row-major layouts (the
+// QPN8 layout has left launch_fp8_direct_kernel before it asks): the sizes
+// above and 16-byte aligned codes and input (the kernel loads 16-byte
 // vectors). `block_k` is the resolved block size of the call. Everything else
 // keeps the CUDA-core GEMV.
 inline bool fp8_tc_decode_served(const OnecatGemmFp8Desc* desc, int block_k) {
@@ -79,6 +83,46 @@ inline bool fp8_tc_decode_served(const OnecatGemmFp8Desc* desc, int block_k) {
       ((reinterpret_cast<uintptr_t>(desc->weight_codes) & 15u) == 0u) &&
       ((reinterpret_cast<uintptr_t>(desc->input) & 15u) == 0u);
   return aligned16 && fp8_tc_sizes_served(desc->m, desc->k, block_k);
+}
+
+// 16-row weight tiles of N outputs (the m of mma.m16n8k8).
+inline constexpr int kFp8TcSm75TileRows = 16;
+constexpr int fp8_tc_sm75_tiles(int n) {
+  return (n + kFp8TcSm75TileRows - 1) / kFp8TcSm75TileRows;
+}
+
+// Turing: the weights the m16n8k8 kernel serves at every M (the route must not
+// depend on M, see above), by the 16-row tiles a weight gives every SM of the
+// device. Timed against the GEMV on 72 SMs at M = 2, where it gains least, the
+// kernel was ahead
+//  * from more than two tiles per SM on, at every K (at most 0.98 of the GEMV
+//    time);
+//  * up to one tile per SM from K 2048 on (at most 0.95).
+// Between the two the ratio swings with N from 0.86 to 1.07 (K from 2048 on);
+// below K 2048 an earlier state of the kernel took up to 1.23 times the GEMV
+// (N 8, K 256). Those weights keep the GEMV at every M.
+inline constexpr int kFp8TcSm75WaveTilesPerSm = 2;
+inline constexpr int kFp8TcSm75NarrowTilesPerSm = 1;
+inline constexpr int kFp8TcSm75NarrowMinK = 2048;
+constexpr bool fp8_tc_sm75_weight_served(int n, int k, int sm_count) {
+  const int tiles = fp8_tc_sm75_tiles(n);
+  return tiles > kFp8TcSm75WaveTilesPerSm * sm_count ||
+         (k >= kFp8TcSm75NarrowMinK &&
+          tiles <= kFp8TcSm75NarrowTilesPerSm * sm_count);
+}
+
+// The Volta kernel serves a weight of any size, the Turing kernel those above.
+#if defined(ONECAT_TARGET_SM75)
+inline constexpr bool kFp8TcServesAnyWeight = false;
+#else
+inline constexpr bool kFp8TcServesAnyWeight = true;
+#endif
+
+// Whether the kernel of this library serves a weight of N outputs and K inputs
+// on a device with `sm_count` SMs, at every M of a call `fp8_tc_decode_served`
+// accepts.
+constexpr bool fp8_tc_weight_served(int n, int k, int sm_count) {
+  return kFp8TcServesAnyWeight || fp8_tc_sm75_weight_served(n, k, sm_count);
 }
 
 // The CTA shape for a call of M tokens and N outputs on a device with
@@ -99,8 +143,53 @@ constexpr Fp8TcShape select_fp8_tc_shape(int m, int n, int sm_count) {
   return {warps, row_tiles, token_groups};
 }
 
-// Launches the kernel for a call `fp8_tc_decode_served` accepted. `sm_count`:
-// SMs of the device the stream runs on (not device 0).
+// CTA shape of a Turing launch: warps splitting K, 8-token groups per CTA, and
+// whether a lane loads 16 contiguous code bytes of a 64-K pair of blocks (else
+// the 8 of one 32-K block).
+struct Fp8TcShapeSm75 {
+  int warps;
+  int token_groups;
+  bool wide_loads;
+};
+
+// The Turing CTA shape for a call of M tokens, N outputs and K inputs with
+// scale blocks of `block_k` on a device with `sm_count` SMs.
+//  * warps: 4 when the 16-row weight tiles give every SM two CTAs, else 8 (as
+//    select_fp8_tc_shape).
+//  * wide loads: when a scale covers at least the 64-K pair a wide load spans.
+//  * token groups: two per CTA from M = 9 on.
+// Warps and load width fix the summation order and do not depend on M.
+constexpr Fp8TcShapeSm75 select_fp8_tc_shape_sm75(int m, int n, int k,
+                                                  int block_k, int sm_count) {
+  const int tiles = fp8_tc_sm75_tiles(n);
+  return {tiles < 2 * sm_count ? 8 : 4, m > kFp8TcTokenGroup ? 2 : 1,
+          fp8_tc_kb_shift(k, block_k) >= 1};
+}
+
+// Warps of the Turing kernel an SM holds at once (its launch bounds): 512
+// threads, which leaves a thread the 128 registers the kernel needs.
+inline constexpr int kFp8TcSm75WarpsPerSm = 16;
+
+// grid.x of a Turing launch over `tiles` 16-row weight tiles and
+// `token_columns` CTA columns of tokens (grid.y) with CTAs of `warps` warps: a
+// column gets no more CTAs than its share of those the device holds at once,
+// and as few as take the same number of tiles each (a CTA takes every grid-th
+// tile; fewer CTAs than that number take one less). The CTAs of a larger grid
+// that wait for a free SM run behind the others on their own: with 288
+// resident CTAs and K 5120, 289 tiles as 289 CTAs took 47.1 us against 43.7 us
+// for 288.
+constexpr int fp8_tc_sm75_grid(int tiles, int token_columns, int warps,
+                               int sm_count) {
+  const int resident = sm_count * (kFp8TcSm75WarpsPerSm / warps);
+  const int column_share =
+      resident > token_columns ? resident / token_columns : 1;
+  const int tiles_per_cta = (tiles + column_share - 1) / column_share;
+  return (tiles + tiles_per_cta - 1) / tiles_per_cta;
+}
+
+// Launches the kernel for a call `fp8_tc_decode_served` accepted, of a weight
+// `fp8_tc_weight_served` accepted. `sm_count`: SMs of the device the stream
+// runs on (not device 0).
 OnecatStatus launch_fp8_tc_decode(const OnecatGemmFp8Desc* desc, int block_n,
                                   int block_k, int sm_count,
                                   cudaStream_t stream);
