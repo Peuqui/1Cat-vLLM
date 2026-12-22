@@ -13,7 +13,7 @@
 //
 //   test_moe_nvfp4_s6_scales           byte comparison + rejection checks (CTest)
 //
-// Runs on Volta cards only (VEC4 kernels); on Turing it reports a skip.
+// The VEC4 kernels run on Volta cards; on Turing it checks that the plane calls are rejected.
 
 #include "kernels/common/sm70_common.cuh"
 #include "kernels/moe/skinny_moe_nvfp4_s6.cuh"

@@ -185,8 +185,8 @@ __device__ __forceinline__ void w13_vec4_s6_single_pass(
   }
 }
 
-// Two row blocks (9..16 rows) sharing one dequantisation, as the FP8 loop of
-// MODE 1 (`mma_dual_k16`); `cache_w` selects L1-cached loads for the weights.
+// Two row blocks (9..16 rows) sharing one dequantisation through
+// `nvfp4_mma_dual_k16`; `cache_w` selects L1-cached loads for the weights.
 template <int Q>
 __device__ __forceinline__ void s6_w13_dual_step(
     float (&cg0)[8], float (&cu0)[8], float (&cg1)[8], float (&cu1)[8],
