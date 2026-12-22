@@ -191,7 +191,7 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_moe_skinny_decode.cu")
   add_executable(bench_moe_skinny_decode tests/bench_moe_skinny_decode.cu)
   target_include_directories(bench_moe_skinny_decode PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+    "${ONECAT_CORE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}" "${ONECAT_CORE_DIR}")
   target_compile_options(bench_moe_skinny_decode PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
   set_target_properties(bench_moe_skinny_decode PROPERTIES
