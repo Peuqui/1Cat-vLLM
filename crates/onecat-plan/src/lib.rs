@@ -55,6 +55,7 @@ mod spec_policy;
 mod spec_policy_tests;
 pub mod stage_layout;
 pub mod state_pool_budget;
+mod tp_split;
 pub mod vision_switch;
 mod vram_budget;
 
@@ -134,4 +135,5 @@ pub use state_pool_budget::{
     compute_unified_prefix_state_slots, estimate_prefix_state_slot_bytes,
     probe_safe_host_ram_bytes, resolve_l2_state_pool_budget,
 };
+pub use tp_split::{TpSplit, split_extent};
 pub use vram_budget::{DEFAULT_AUTO_MAX_CONCURRENCY, format_tight_capacity_warning};
