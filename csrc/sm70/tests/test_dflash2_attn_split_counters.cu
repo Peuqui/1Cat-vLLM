@@ -11,7 +11,10 @@
 //    matches the solo run bit for bit, and the counters are zero again. Both
 //    streams on one counter array (what the former global array amounted to)
 //    is reported as the sensitivity of this check.
-// 3. Contracts: missing counters and fewer than num_seqs * num_q_heads slots
+// 3. Kernel paths (page sizes, sliding windows, non-causal masks, one split,
+//    sequences with no, one or seven keys, an unmapped page) match an FP64
+//    reference, in the Volta and the Turing library.
+// 4. Contracts: missing counters and fewer than num_seqs * num_q_heads slots
 //    are rejected.
 //
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups.
@@ -87,6 +90,12 @@ std::vector<T> download(const T* dev, size_t count) {
 struct AttnShape {
   const char* name;
   int num_seqs, num_q_heads, num_kv_heads, kv_len;
+  int block_size = kBlockSize;
+  int sliding_window = 0;  // 0: none
+  bool causal = true;
+  int short_seq = -1;  // index of a sequence with short_len keys, -1: none
+  int short_len = 0;
+  int unmapped_page = -1;  // page without a block in every sequence, -1: none
 };
 
 // Host copies are kept for the FP64 reference.
@@ -111,14 +120,14 @@ struct AttnBuffers {
 AttnBuffers make_attention(const AttnShape& s, int slots, uint32_t seed) {
   AttnBuffers b;
   b.shape = s;
-  b.max_blocks = (s.kv_len + kBlockSize - 1) / kBlockSize;
+  b.max_blocks = (s.kv_len + s.block_size - 1) / s.block_size;
   const int num_blocks = s.num_seqs * b.max_blocks;
   std::mt19937 rng(seed);
   std::normal_distribution<float> dist(0.0f, 1.0f);
   const size_t q_halves =
       static_cast<size_t>(s.num_seqs) * kQueryRows * s.num_q_heads * kHeadDim;
-  const size_t kv_halves =
-      static_cast<size_t>(num_blocks) * kBlockSize * s.num_kv_heads * kHeadDim;
+  const size_t kv_halves = static_cast<size_t>(num_blocks) * s.block_size *
+                           s.num_kv_heads * kHeadDim;
   b.hq.resize(q_halves);
   b.hk.resize(kv_halves);
   b.hv.resize(kv_halves);
@@ -130,8 +139,12 @@ AttnBuffers make_attention(const AttnShape& s, int slots, uint32_t seed) {
   std::shuffle(perm.begin(), perm.end(), rng);
   b.table = perm;
   b.lens.resize(s.num_seqs);
-  for (int i = 0; i < s.num_seqs; ++i)
-    b.lens[i] = s.kv_len - (37 * i) % (s.kv_len - kQueryRows);
+  for (int i = 0; i < s.num_seqs; ++i) {
+    b.lens[i] = (i == s.short_seq)
+                    ? s.short_len
+                    : s.kv_len - (37 * i) % (s.kv_len - kQueryRows);
+    if (s.unmapped_page >= 0) b.table[i * b.max_blocks + s.unmapped_page] = -1;
+  }
   b.q = device_alloc<half>(q_halves);
   b.k = device_alloc<half>(kv_halves);
   b.v = device_alloc<half>(kv_halves);
@@ -184,10 +197,10 @@ OnecatStatus run_attention(const AttnBuffers& b, int slot, uint32_t* counters,
   d.max_blocks_per_seq = b.max_blocks;
   d.num_q_heads = b.shape.num_q_heads;
   d.num_kv_heads = b.shape.num_kv_heads;
-  d.block_size = kBlockSize;
-  d.sliding_window = 0;
+  d.block_size = b.shape.block_size;
+  d.sliding_window = b.shape.sliding_window;
   d.softmax_scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
-  d.is_causal = true;
+  d.is_causal = b.shape.causal;
   return onecat_spec_paged_gqa_fp16(&d, stream);
 }
 
@@ -227,8 +240,11 @@ size_t nonzero_counters(const AttnBuffers& b) {
   return nonzero;
 }
 
-// Causal attention of the last kQueryRows positions of every sequence over its
-// keys.
+// Attention of the last kQueryRows positions of every sequence (query row r
+// at position max(len - kQueryRows, 0) + r) over the keys its mask admits:
+// from qp - (sliding_window - 1) on with a window, up to qp when causal. A
+// sequence without keys gives zero rows; a key of an unmapped page counts as a
+// zero K and V row.
 struct RefStats {
   double cosine = 0.0;
   double max_abs_err = 0.0;
@@ -236,6 +252,7 @@ struct RefStats {
 
 RefStats compare_with_reference(const AttnBuffers& b, int slot) {
   const AttnShape& s = b.shape;
+  const int bs = s.block_size;
   const std::vector<half> got =
       download(b.out + static_cast<size_t>(slot) * b.out_halves, b.out_halves);
   const int group = s.num_q_heads / s.num_kv_heads;
@@ -245,7 +262,11 @@ RefStats compare_with_reference(const AttnBuffers& b, int slot) {
   for (int seq = 0; seq < s.num_seqs; ++seq) {
     const int len = b.lens[seq];
     for (int row = 0; row < kQueryRows; ++row) {
-      const int keys = len - kQueryRows + row + 1;
+      const int qp = std::max(len - kQueryRows, 0) + row;
+      const int lo =
+          (s.sliding_window > 0) ? std::max(0, qp - (s.sliding_window - 1)) : 0;
+      const int hi = s.causal ? std::min(len - 1, qp) : len - 1;
+      const int keys = std::max(hi - lo + 1, 0);
       for (int qh = 0; qh < s.num_q_heads; ++qh) {
         const int kvh = qh / group;
         const size_t q_off =
@@ -254,21 +275,21 @@ RefStats compare_with_reference(const AttnBuffers& b, int slot) {
             kHeadDim;
         logits.assign(keys, 0.0);
         double mx = -1e300;
-        for (int key = 0; key < keys; ++key) {
-          const int blk = b.table[static_cast<size_t>(seq) * b.max_blocks +
-                                  key / kBlockSize];
+        for (int i = 0; i < keys; ++i) {
+          const int key = lo + i;
+          const int blk =
+              b.table[static_cast<size_t>(seq) * b.max_blocks + key / bs];
           const size_t k_off =
-              ((static_cast<size_t>(blk) * kBlockSize + key % kBlockSize) *
-                   s.num_kv_heads +
+              ((static_cast<size_t>(blk) * bs + key % bs) * s.num_kv_heads +
                kvh) *
               kHeadDim;
           double acc = 0.0;
-          for (int d = 0; d < kHeadDim; ++d) {
+          for (int d = 0; blk >= 0 && d < kHeadDim; ++d) {
             acc += static_cast<double>(__half2float(b.hq[q_off + d])) *
                    static_cast<double>(__half2float(b.hk[k_off + d]));
           }
-          logits[key] = acc * scale;
-          mx = std::max(mx, logits[key]);
+          logits[i] = acc * scale;
+          mx = std::max(mx, logits[i]);
         }
         double den = 0.0;
         for (double& x : logits) {
@@ -277,16 +298,18 @@ RefStats compare_with_reference(const AttnBuffers& b, int slot) {
         }
         for (int d = 0; d < kHeadDim; ++d) {
           double ref = 0.0;
-          for (int key = 0; key < keys; ++key) {
-            const int blk = b.table[static_cast<size_t>(seq) * b.max_blocks +
-                                    key / kBlockSize];
+          for (int i = 0; i < keys; ++i) {
+            const int key = lo + i;
+            const int blk =
+                b.table[static_cast<size_t>(seq) * b.max_blocks + key / bs];
             const size_t v_off =
-                ((static_cast<size_t>(blk) * kBlockSize + key % kBlockSize) *
-                     s.num_kv_heads +
+                ((static_cast<size_t>(blk) * bs + key % bs) * s.num_kv_heads +
                  kvh) *
                 kHeadDim;
-            ref += logits[key] / den *
-                   static_cast<double>(__half2float(b.hv[v_off + d]));
+            if (blk >= 0) {
+              ref += logits[i] / den *
+                     static_cast<double>(__half2float(b.hv[v_off + d]));
+            }
           }
           const double g = static_cast<double>(__half2float(got[q_off + d]));
           dot += ref * g;
@@ -300,6 +323,35 @@ RefStats compare_with_reference(const AttnBuffers& b, int slot) {
   return {dot / std::sqrt(n_ref * n_got), max_err};
 }
 
+// One call per shape against the FP64 reference, with output and workspace
+// poisoned (NaN halves) beforehand so every output half must be written; the
+// split counters must be zero again afterwards.
+template <size_t N>
+void check_shapes_against_reference(const char* tag,
+                                    const AttnShape (&shapes)[N], uint32_t seed,
+                                    OnecatStream stream) {
+  for (const AttnShape& s : shapes) {
+    AttnBuffers b = make_attention(s, 1, seed);
+    ONECAT_OK_OR_EXIT(
+        onecat_memset_async(b.out, 0xff, b.out_halves * sizeof(half), stream));
+    poison_workspace(b, stream);
+    const OnecatStatus st = run_attention(b, 0, stream);
+    CHECK(st == ONECAT_OK, "%s: status %d '%s'", s.name, static_cast<int>(st),
+          onecat_last_error());
+    ONECAT_OK_OR_EXIT(onecat_stream_sync(stream));
+    if (st == ONECAT_OK) {
+      const RefStats r = compare_with_reference(b, 0);
+      CHECK(r.cosine > 0.9999 && r.max_abs_err < 1e-2,
+            "%s: cos %.7f, max abs err %.3e", s.name, r.cosine, r.max_abs_err);
+      std::printf("[%s] %-40s cos %.7f, max abs err %.3e\n", tag, s.name,
+                  r.cosine, r.max_abs_err);
+      CHECK(nonzero_counters(b) == 0, "%s: split counters not restored to zero",
+            s.name);
+    }
+    free_attention(b);
+  }
+}
+
 void test_beyond_former_limit(OnecatStream stream) {
   // The former global arrays held 1024 counters per kernel: calls with more
   // than 1024 head groups were rejected (g4) or moved off the h1 kernel. Such
@@ -310,21 +362,7 @@ void test_beyond_former_limit(OnecatStream stream) {
       {"g4: 40 seqs x 128 heads (1280 groups)", 40, 128, 32, 80},
       {"h1: 2 seqs x 640 heads (1280 groups)", 2, 640, 160, 120},
   };
-  for (const AttnShape& s : shapes) {
-    AttnBuffers b = make_attention(s, 1, 31u);
-    const OnecatStatus st = run_attention(b, 0, stream);
-    CHECK(st == ONECAT_OK, "%s: status %d '%s'", s.name, static_cast<int>(st),
-          onecat_last_error());
-    ONECAT_OK_OR_EXIT(onecat_stream_sync(stream));
-    if (st == ONECAT_OK) {
-      const RefStats r = compare_with_reference(b, 0);
-      CHECK(r.cosine > 0.9999 && r.max_abs_err < 1e-2,
-            "%s: cos %.7f, max abs err %.3e", s.name, r.cosine, r.max_abs_err);
-      std::printf("[limit] %-40s cos %.7f, max abs err %.3e\n", s.name,
-                  r.cosine, r.max_abs_err);
-    }
-    free_attention(b);
-  }
+  check_shapes_against_reference("limit", shapes, 31u, stream);
 }
 
 void test_two_streams(OnecatSession sess, OnecatStream stream) {
@@ -409,6 +447,35 @@ void test_two_streams(OnecatSession sess, OnecatStream stream) {
   onecat_stream_destroy(other);
 }
 
+void test_kernel_paths(OnecatStream stream) {
+  // Both kernels through their key-loading paths (page size 16 or more: one
+  // page per 16-key tile; 8: shift and mask; 12: division), sliding windows
+  // whose first key is not tile-aligned and sequences with no, one or seven
+  // keys (rows with one to seven keys). Non-causal masks run on g4; the
+  // one-split shape and the unmapped pages on h1.
+  const AttnShape shapes[] = {
+      {"h1: page 16, many splits", 2, 32, 8, 3000},
+      {"h1: page 8", 2, 32, 8, 1000, 8},
+      {"h1: page 12, window 300", 1, 16, 4, 2000, 12, 300},
+      {"h1: one split", 1, 8, 2, 20},
+      {"h1: page 32", 2, 32, 8, 2000, 32},
+      {"h1: page 16, window 1000", 2, 32, 8, 3000, 16, 1000},
+      {"h1: empty sequence", 2, 16, 4, 700, 16, 0, true, 1},
+      {"h1: a sequence of 1 key", 2, 16, 4, 700, 16, 0, true, 1, 1},
+      {"h1: a sequence of 7 keys", 2, 16, 4, 700, 16, 0, true, 1, 7},
+      {"h1: page 16, unmapped page", 2, 16, 4, 700, 16, 0, true, -1, 0, 3},
+      {"h1: page 8, unmapped page", 2, 16, 4, 700, 8, 0, true, -1, 0, 5},
+      {"g4: page 16, window 1000, non-causal", 3, 32, 8, 5000, 16, 1000, false},
+      {"g4: page 32", 4, 64, 16, 2500, 32},
+      {"g4: page 8, window 77", 3, 32, 8, 900, 8, 77},
+      {"g4: page 12, non-causal", 3, 16, 4, 1500, 12, 0, false},
+      {"g4: empty sequence", 3, 32, 8, 600, 16, 0, true, 2},
+      {"g4: a sequence of 1 key", 3, 32, 8, 600, 16, 0, true, 2, 1},
+      {"g4: a sequence of 7 keys", 3, 32, 8, 600, 16, 0, true, 2, 7},
+  };
+  check_shapes_against_reference("paths", shapes, 41u, stream);
+}
+
 void test_contracts(OnecatStream stream) {
   AttnBuffers b = make_attention({"contract", 2, 32, 8, 512}, 1, 5u);
   CHECK(run_attention(b, 0, stream) == ONECAT_OK, "valid call: %s",
@@ -449,6 +516,7 @@ int main() {
   OnecatStream stream = onecat_session_compute_stream(sess);
   test_beyond_former_limit(stream);
   test_two_streams(sess, stream);
+  test_kernel_paths(stream);
   test_contracts(stream);
   onecat_session_destroy(sess);
   if (g_failures != 0) {
