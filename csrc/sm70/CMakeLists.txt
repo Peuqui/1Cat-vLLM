@@ -211,6 +211,7 @@ onecat_add_test_if_exists(test_dflash2_silu_variants "tests/test_dflash2_silu_va
 onecat_add_test_if_exists(bench_dflash2_silu_mul "tests/bench_dflash2_silu_mul")
 onecat_add_test_if_exists(test_wna16 "tests/test_wna16")
 onecat_add_test_if_exists(bench_fp16_dense_tc "tests/bench_fp16_dense_tc")
+onecat_add_test_if_exists(test_fp16_gemm_row_invariance "tests/test_fp16_gemm_row_invariance")
 onecat_add_test_if_exists(test_gguf "tests/test_gguf")
 onecat_add_test_if_exists(test_prefix_numerics "tests/test_prefix_numerics")
 onecat_add_test_if_exists(test_gdp_kernel "tests/test_gdp_kernel")

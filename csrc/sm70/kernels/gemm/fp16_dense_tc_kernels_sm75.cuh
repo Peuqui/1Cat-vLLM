@@ -26,7 +26,6 @@ namespace onecat::sm70::fp16_detail {
 namespace {  // internal linkage: every includer holds its own instantiations
 
 inline constexpr int kTcTokenGroup = 8;  // tokens one MMA column group serves
-inline constexpr int kTcRowTile = 16;    // weight rows one warp's MMA covers (and one CTA serves)
 
 // acc += A(16 rows x 32 K) * B(32 K x 8 tokens) for the 16 K one lane holds per row: `w_lo` is
 // row g, `w_hi` row g + 8, `x` token g; four m16n8k8 steps, each over the s-th half2 of the loads.
