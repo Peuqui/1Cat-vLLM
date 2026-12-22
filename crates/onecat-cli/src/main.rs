@@ -20,7 +20,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use clap::Parser;
 use onecat_engine::OnecatEngine;
-use onecat_ops::probe_all_devices;
+use onecat_ops::{probe_all_devices, query_backend_info};
 use onecat_plan::{EngineConfig, KvCodecKind};
 use onecat_weights::RebalanceStageRequest;
 use tracing_subscriber::EnvFilter;
@@ -227,8 +227,14 @@ async fn main() -> Result<()> {
                 ..defaults
             };
             let hw = probe_all_devices()?;
-            let plan =
-                resolve_preflight_plan_with_scheduler(&pre, cfg, mtp_steps, &hw, sched_policy)?;
+            let plan = resolve_preflight_plan_with_scheduler(
+                &pre,
+                cfg,
+                mtp_steps,
+                &hw,
+                sched_policy,
+                &query_backend_info()?,
+            )?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&plan)?);
             } else {
@@ -316,7 +322,14 @@ async fn main() -> Result<()> {
                     ..defaults.clone()
                 };
                 let hw = probe_all_devices()?;
-                resolve_preflight_plan_with_scheduler(&pre, pre_cfg, mtp_steps, &hw, sched_policy)?;
+                resolve_preflight_plan_with_scheduler(
+                    &pre,
+                    pre_cfg,
+                    mtp_steps,
+                    &hw,
+                    sched_policy,
+                    &query_backend_info()?,
+                )?;
             }
             let (effective_model_dir, resolved_pack, effective_served_name) =
                 resolve_model_and_pack(
@@ -475,7 +488,14 @@ async fn main() -> Result<()> {
                     ..defaults.clone()
                 };
                 let hw = probe_all_devices()?;
-                resolve_preflight_plan_with_scheduler(&pre, pre_cfg, mtp_steps, &hw, sched_policy)?;
+                resolve_preflight_plan_with_scheduler(
+                    &pre,
+                    pre_cfg,
+                    mtp_steps,
+                    &hw,
+                    sched_policy,
+                    &query_backend_info()?,
+                )?;
             }
             let (effective_model_dir, resolved_pack, effective_served_name) =
                 resolve_model_and_pack(

@@ -6195,7 +6195,7 @@ bool test_tq4_nc_kv_and_qsa_attention(OnecatSession sess, OnecatStream st) {
   OnecatBackendInfo binfo{};
   CHECK_OK(onecat_query_backend_info(&binfo));
   CHECK_TRUE((binfo.caps_mask & ONECAT_CAP_KV_TQ4_QSA_D256) != 0u,
-             "lib1cat_sm70.so must advertise ONECAT_CAP_KV_TQ4_QSA_D256");
+             "the backend library must advertise ONECAT_CAP_KV_TQ4_QSA_D256");
 
   for (void* p : {d_q_fp16, d_k_fp16, d_q_tq4, d_k_tq4, d_v, d_wn, d_cs,
                   d_pos, d_slots, d_bt, d_seq, d_qsl, d_kc_fp16, d_vc_fp16,

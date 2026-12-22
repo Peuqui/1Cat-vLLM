@@ -33,6 +33,7 @@ use onecat_ops::{
 };
 use onecat_plan::{
     EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan, SchedulerPolicyConfig, SpecAccelPolicy,
+    backend_mismatch,
 };
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{info, warn};
@@ -154,19 +155,10 @@ impl OnecatEngine {
         plan.print_manifest();
         let backend_info = query_backend_info()?;
         for &dev in &plan.devices {
-            if let Some(hw) = hw_infos.iter().find(|h| h.device_id == dev) {
-                let sm = (hw.sm_major.max(0) as u32) * 10 + (hw.sm_minor.max(0) as u32);
-                if sm < backend_info.min_sm || sm > backend_info.max_sm {
-                    bail!(
-                        "GPU {} ({}) is SM{}, outside loaded backend {} range SM{}..=SM{}",
-                        hw.device_id,
-                        hw.name,
-                        sm,
-                        backend_info.backend_lib,
-                        backend_info.min_sm,
-                        backend_info.max_sm
-                    );
-                }
+            if let Some(hw) = hw_infos.iter().find(|h| h.device_id == dev)
+                && let Some(reason) = backend_mismatch(&backend_info, hw)
+            {
+                bail!("{reason}");
             }
         }
         info!(

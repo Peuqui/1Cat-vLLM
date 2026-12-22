@@ -8,6 +8,7 @@
 fn main() {
     println!("cargo:rerun-if-env-changed=ONECAT_BACKEND_LIB_DIR");
     println!("cargo:rerun-if-env-changed=ONECAT_SM70_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=ONECAT_SM75_LIB_DIR");
     println!("cargo:rerun-if-env-changed=ONECAT_SM86_LIB_DIR");
     println!("cargo:rerun-if-env-changed=ONECAT_RELEASE_BUILD");
     if cfg!(target_os = "linux") {
@@ -20,6 +21,7 @@ fn main() {
             for var in [
                 "ONECAT_BACKEND_LIB_DIR",
                 "ONECAT_SM86_LIB_DIR",
+                "ONECAT_SM75_LIB_DIR",
                 "ONECAT_SM70_LIB_DIR",
             ] {
                 if let Ok(dir) = std::env::var(var)

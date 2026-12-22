@@ -9,6 +9,8 @@ pub mod os;
 use std::ffi::{CStr, CString, c_void};
 use std::ptr;
 
+pub use loader::library_for_capability;
+
 pub use ffi::{
     ONECAT_ABI_VERSION, ONECAT_NCCL_ID_BYTES, OnecatAbiLayoutEntry, OnecatAttnResStackDesc,
     OnecatBackendCaps, OnecatBackendInfo, OnecatBoundedLmHeadDesc, OnecatC2PoolNormDesc,

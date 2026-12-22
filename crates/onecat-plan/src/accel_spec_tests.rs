@@ -10,7 +10,7 @@ use onecat_ops::DeviceInfo;
 use serde_json::json;
 
 use super::{SpecAccelPolicy, pack_has_dflash2};
-use crate::{EngineConfig, ModelConfig, SM70ExecutionPlan};
+use crate::{EngineConfig, ModelConfig};
 
 fn v100_32gb(idx: i32) -> DeviceInfo {
     DeviceInfo {
@@ -192,7 +192,7 @@ fn legacy_dflash2_pack_without_pack_meta_resolves_k7_fixed_dynamic_and_disabled(
         };
         let model_cfg = ModelConfig::from_engine_config(&cfg_fixed).unwrap();
         assert!(model_cfg.has_dflash2);
-        let plan_fixed = SM70ExecutionPlan::resolve(&cfg_fixed, &hw4, &model_cfg).unwrap();
+        let plan_fixed = crate::plan::resolve_on_volta(&cfg_fixed, &hw4, &model_cfg).unwrap();
         assert_eq!(
             plan_fixed.accel.spec.policy,
             SpecAccelPolicy::DFlash2Parallel
@@ -212,7 +212,7 @@ fn legacy_dflash2_pack_without_pack_meta_resolves_k7_fixed_dynamic_and_disabled(
             spec_dynamic: true,
             ..cfg_fixed.clone()
         };
-        let plan_dyn = SM70ExecutionPlan::resolve(&cfg_dyn, &hw4, &model_cfg).unwrap();
+        let plan_dyn = crate::plan::resolve_on_volta(&cfg_dyn, &hw4, &model_cfg).unwrap();
         assert_eq!(plan_dyn.accel.spec.policy, SpecAccelPolicy::DFlash2Parallel);
         assert_eq!(plan_dyn.mtp_steps, 7);
         assert_eq!(plan_dyn.accel.spec_draft_steps, 7);
@@ -229,7 +229,7 @@ fn legacy_dflash2_pack_without_pack_meta_resolves_k7_fixed_dynamic_and_disabled(
             mtp_steps: 0,
             ..cfg_fixed
         };
-        let plan_off = SM70ExecutionPlan::resolve(&cfg_off, &hw4, &model_cfg).unwrap();
+        let plan_off = crate::plan::resolve_on_volta(&cfg_off, &hw4, &model_cfg).unwrap();
         assert_eq!(plan_off.accel.spec.policy, SpecAccelPolicy::None);
         assert!(!plan_off.accel.spec.active);
         assert_eq!(plan_off.mtp_steps, 0);
@@ -263,7 +263,7 @@ fn partial_or_stale_pack_meta_never_masks_onecw_drafters() {
         ..EngineConfig::default()
     };
     let model = ModelConfig::from_engine_config(&cfg).unwrap();
-    let plan = SM70ExecutionPlan::resolve(&cfg, &hw4, &model).unwrap();
+    let plan = crate::plan::resolve_on_volta(&cfg, &hw4, &model).unwrap();
     assert!(pack_has_dflash2(&partial.0));
     assert_eq!(plan.accel.spec.policy, SpecAccelPolicy::DFlash2Parallel);
     assert_eq!(plan.mtp_steps, 7);
@@ -276,7 +276,7 @@ fn partial_or_stale_pack_meta_never_masks_onecw_drafters() {
     )
     .unwrap();
     let model_stale = ModelConfig::from_engine_config(&cfg).unwrap();
-    let plan_stale = SM70ExecutionPlan::resolve(&cfg, &hw4, &model_stale).unwrap();
+    let plan_stale = crate::plan::resolve_on_volta(&cfg, &hw4, &model_stale).unwrap();
     assert!(pack_has_dflash2(&partial.0));
     assert_eq!(
         plan_stale.accel.spec.policy,
@@ -302,7 +302,7 @@ fn partial_or_stale_pack_meta_never_masks_onecw_drafters() {
         ..EngineConfig::default()
     };
     let model_mo = ModelConfig::from_engine_config(&cfg_mo).unwrap();
-    let plan_mo = SM70ExecutionPlan::resolve(&cfg_mo, &hw4, &model_mo).unwrap();
+    let plan_mo = crate::plan::resolve_on_volta(&cfg_mo, &hw4, &model_mo).unwrap();
     assert!(!pack_has_dflash2(&meta_only.0));
     assert_eq!(
         plan_mo.accel.spec.policy,
@@ -333,7 +333,7 @@ fn legacy_mtp_only_coexisting_and_no_drafter_packs() {
         ..EngineConfig::default()
     };
     let model_mtp = ModelConfig::from_engine_config(&cfg_mtp).unwrap();
-    let plan_mtp = SM70ExecutionPlan::resolve(&cfg_mtp, &hw4, &model_mtp).unwrap();
+    let plan_mtp = crate::plan::resolve_on_volta(&cfg_mtp, &hw4, &model_mtp).unwrap();
     assert_eq!(
         plan_mtp.accel.spec.policy,
         SpecAccelPolicy::MtpAutoregressive
@@ -363,7 +363,7 @@ fn legacy_mtp_only_coexisting_and_no_drafter_packs() {
         ..EngineConfig::default()
     };
     let model_both = ModelConfig::from_engine_config(&cfg_both).unwrap();
-    let plan_both = SM70ExecutionPlan::resolve(&cfg_both, &hw4, &model_both).unwrap();
+    let plan_both = crate::plan::resolve_on_volta(&cfg_both, &hw4, &model_both).unwrap();
     assert_eq!(
         plan_both.accel.spec.policy,
         SpecAccelPolicy::DFlash2Parallel
@@ -386,7 +386,7 @@ fn legacy_mtp_only_coexisting_and_no_drafter_packs() {
         ..EngineConfig::default()
     };
     let model_none = ModelConfig::from_engine_config(&cfg_none).unwrap();
-    let plan_none = SM70ExecutionPlan::resolve(&cfg_none, &hw4, &model_none).unwrap();
+    let plan_none = crate::plan::resolve_on_volta(&cfg_none, &hw4, &model_none).unwrap();
     assert_eq!(plan_none.accel.spec.policy, SpecAccelPolicy::None);
     assert!(!plan_none.accel.spec.active);
     assert_eq!(plan_none.mtp_steps, 0);
@@ -424,7 +424,7 @@ fn rsi0083_distinguishes_dflash2_selector_greedy_fallback_native_mtp_and_k0() {
             ..EngineConfig::default()
         };
         let model = ModelConfig::from_engine_config(&cfg).unwrap();
-        let plan = SM70ExecutionPlan::resolve(&cfg, &hw4, &model).unwrap();
+        let plan = crate::plan::resolve_on_volta(&cfg, &hw4, &model).unwrap();
         assert_eq!(
             plan.accel.lm_head.policy,
             LmHeadAccelPolicy::FullVocabQpnSelector
@@ -445,7 +445,7 @@ fn rsi0083_distinguishes_dflash2_selector_greedy_fallback_native_mtp_and_k0() {
         ..EngineConfig::default()
     };
     let model_k0 = ModelConfig::from_engine_config(&cfg_k0).unwrap();
-    let plan_k0 = SM70ExecutionPlan::resolve(&cfg_k0, &hw4, &model_k0).unwrap();
+    let plan_k0 = crate::plan::resolve_on_volta(&cfg_k0, &hw4, &model_k0).unwrap();
     assert_eq!(plan_k0.accel.lm_head.policy, LmHeadAccelPolicy::Fp16Sharded);
     assert!(!plan_k0.accel.lm_head.reason.contains("CandidateSelector"));
     assert!(!plan_k0.accel.lm_head.reason.contains("DFlash2"));
@@ -472,7 +472,7 @@ fn rsi0083_distinguishes_dflash2_selector_greedy_fallback_native_mtp_and_k0() {
         ..EngineConfig::default()
     };
     let model_nosel = ModelConfig::from_engine_config(&cfg_nosel).unwrap();
-    let plan_nosel = SM70ExecutionPlan::resolve(&cfg_nosel, &hw4, &model_nosel).unwrap();
+    let plan_nosel = crate::plan::resolve_on_volta(&cfg_nosel, &hw4, &model_nosel).unwrap();
     assert_eq!(
         plan_nosel.accel.lm_head.policy,
         LmHeadAccelPolicy::FullVocabQpn
@@ -502,7 +502,7 @@ fn rsi0083_distinguishes_dflash2_selector_greedy_fallback_native_mtp_and_k0() {
         ..EngineConfig::default()
     };
     let model_mtp = ModelConfig::from_engine_config(&cfg_mtp).unwrap();
-    let plan_mtp = SM70ExecutionPlan::resolve(&cfg_mtp, &hw4, &model_mtp).unwrap();
+    let plan_mtp = crate::plan::resolve_on_volta(&cfg_mtp, &hw4, &model_mtp).unwrap();
     assert_eq!(
         plan_mtp.accel.lm_head.policy,
         LmHeadAccelPolicy::FullVocabQpn
@@ -537,7 +537,7 @@ fn qwen35_dense_dflash2_profile_names_the_selector_draft_only_for_packs_with_the
             ..EngineConfig::default()
         };
         let model = ModelConfig::from_engine_config(&cfg).unwrap();
-        let plan = SM70ExecutionPlan::resolve(&cfg, &hw4, &model).unwrap();
+        let plan = crate::plan::resolve_on_volta(&cfg, &hw4, &model).unwrap();
         assert_eq!(plan.accel.spec.policy, SpecAccelPolicy::DFlash2Parallel);
         assert_eq!(plan.accel.lm_head.policy, LmHeadAccelPolicy::BoundedW8A8);
         plan.accel.lm_head.reason

@@ -3,13 +3,14 @@
 // 1Cat-vLLM 2.0.0 — Pure deterministic SM70ExecutionPlan resolver.
 
 use anyhow::{Result, bail};
-use onecat_ops::DeviceInfo;
+use onecat_ops::{BackendInfo, DeviceInfo};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::accel::{
     AccelerationProfile, AccelerationRegistry, SpecAccelPolicy, spec_dynamic_active,
 };
+use crate::backend::{ArchBackend, backend_mismatch};
 use crate::config::{EngineConfig, KvCodecKind};
 use crate::host_kv_budget::{HostKvPlan, resolve_host_kv_plan};
 use crate::lane::PrefillLanePlan;
@@ -134,6 +135,34 @@ impl SM70ExecutionPlan {
         Self::resolve_with_dcp(config, hw_infos, model_cfg, model_cfg.dcp_enabled)
     }
 
+    /// [`Self::resolve`] for the backend library of `arch`, instead of the loaded one.
+    pub fn resolve_for_arch(
+        arch: ArchBackend,
+        config: &EngineConfig,
+        hw_infos: &[DeviceInfo],
+        model_cfg: &ModelConfig,
+    ) -> Result<Self> {
+        Self::resolve_for_arch_with_dcp(arch, config, hw_infos, model_cfg, model_cfg.dcp_enabled)
+    }
+
+    /// [`Self::resolve_with_dcp`] for the backend library of `arch`.
+    pub fn resolve_for_arch_with_dcp(
+        arch: ArchBackend,
+        config: &EngineConfig,
+        hw_infos: &[DeviceInfo],
+        model_cfg: &ModelConfig,
+        enable_dcp: bool,
+    ) -> Result<Self> {
+        Self::resolve_for_backend(
+            config,
+            hw_infos,
+            model_cfg,
+            enable_dcp,
+            SchedulerPolicyConfig::default(),
+            &arch.backend_info(),
+        )
+    }
+
     /// Same as [`Self::resolve`], with an explicit override for Decode Context Parallelism.
     pub fn resolve_with_dcp(
         config: &EngineConfig,
@@ -157,6 +186,21 @@ impl SM70ExecutionPlan {
         model_cfg: &ModelConfig,
         enable_dcp: bool,
         scheduler: SchedulerPolicyConfig,
+    ) -> Result<Self> {
+        let backend = onecat_ops::query_backend_info()?;
+        Self::resolve_for_backend(config, hw_infos, model_cfg, enable_dcp, scheduler, &backend)
+    }
+
+    /// Like `resolve_with_scheduler_config`, for the native backend library described by `backend`
+    /// (the loaded library's `onecat_query_backend_info`). Every selected GPU must belong to the
+    /// architecture of that library.
+    pub fn resolve_for_backend(
+        config: &EngineConfig,
+        hw_infos: &[DeviceInfo],
+        model_cfg: &ModelConfig,
+        enable_dcp: bool,
+        scheduler: SchedulerPolicyConfig,
+        backend: &BackendInfo,
     ) -> Result<Self> {
         scheduler.validate()?;
         if !matches!(config.tp_size, 1 | 2 | 4 | 8) {
@@ -219,7 +263,7 @@ impl SM70ExecutionPlan {
             selected_hw.push(info);
         }
 
-        // 1. Validate SM70 hardware & clocks & ECC
+        // 1. Validate that each GPU belongs to the loaded backend library, clocks & ECC
         let strict_check = |msg: String, tag: &str| -> Result<()> {
             if config.strict_plan {
                 bail!("{msg} [{tag}]");
@@ -230,36 +274,15 @@ impl SM70ExecutionPlan {
         let mut min_clock = i32::MAX;
         let mut min_total_vram = u64::MAX;
         let mut min_free_vram = u64::MAX;
-        let first_sm = (selected_hw[0].sm_major, selected_hw[0].sm_minor);
-        let target_arch =
-            crate::backend::ArchBackend::from_compute_capability(first_sm.0, first_sm.1);
+        let target_arch = crate::backend::ArchBackend::from_compute_capability(
+            selected_hw[0].sm_major,
+            selected_hw[0].sm_minor,
+        );
         for info in &selected_hw {
-            let gpu_arch =
-                crate::backend::ArchBackend::from_compute_capability(info.sm_major, info.sm_minor);
-            if !matches!(
-                gpu_arch,
-                Some(crate::backend::ArchBackend::Sm70 | crate::backend::ArchBackend::Sm86)
-            ) {
+            if let Some(reason) = backend_mismatch(backend, info) {
                 strict_check(
-                    format!(
-                        "GPU {} ({}) is SM{}{}, expected SM70 (Volta) or SM86 (Ampere RTX 30 series)",
-                        info.device_id, info.name, info.sm_major, info.sm_minor
-                    ),
-                    "strict_plan=true forbids unsupported SM fallback",
-                )?;
-            } else if (info.sm_major, info.sm_minor) != first_sm {
-                strict_check(
-                    format!(
-                        "GPU {} ({}) is SM{}{}, mismatching GPU {} SM{}{}",
-                        info.device_id,
-                        info.name,
-                        info.sm_major,
-                        info.sm_minor,
-                        selected_hw[0].device_id,
-                        first_sm.0,
-                        first_sm.1
-                    ),
-                    "strict_plan=true forbids mixed-SM device groups",
+                    reason,
+                    "strict_plan=true forbids a GPU the loaded backend library does not serve",
                 )?;
             }
             if info.sm_clock_mhz > 0 {
@@ -487,7 +510,10 @@ impl SM70ExecutionPlan {
             "pcie_ll_sm70"
         };
 
+        // The SM70 family (Volta and Turing) shares the sm70 kernel names; only another native
+        // kernel set (SM86) renames them.
         let arch_tag = target_arch
+            .filter(|arch| !arch.is_sm70_family())
             .map(crate::backend::ArchBackend::arch_name)
             .unwrap_or("sm70");
         let map_arch = |name: &str| -> String {
@@ -749,6 +775,19 @@ pub(crate) fn has_nvlink_p2p_topology(selected_hw: &[&DeviceInfo], selected_ids:
             (0..4).all(|j| has_link(info, selected_ids[island + j]))
                 && has_link(info, selected_ids[i ^ 4])
         })
+}
+
+#[cfg(test)]
+#[path = "plan_backend_tests.rs"]
+mod backend_tests;
+/// Test helper: plan for V100 fixtures on the sm_70 backend library, whatever library is linked.
+#[cfg(test)]
+pub(crate) fn resolve_on_volta(
+    config: &EngineConfig,
+    hw_infos: &[DeviceInfo],
+    model_cfg: &ModelConfig,
+) -> Result<SM70ExecutionPlan> {
+    SM70ExecutionPlan::resolve_for_arch(ArchBackend::Sm70, config, hw_infos, model_cfg)
 }
 
 #[cfg(test)]
