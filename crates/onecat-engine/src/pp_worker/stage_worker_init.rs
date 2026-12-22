@@ -16,9 +16,10 @@ use tracing::{info, warn};
 
 use super::RankCacheEvictor;
 use super::adaptive_verify::{engram_pre_graph_key, verify_graph_key};
+use super::stage_bufs::{PinnedI32Buf, StageSamplerBufs};
 use super::stage_spec_access::{has_draft, max_verify_k, require_speculator};
 use super::stage_transport::StageTransport;
-use super::stage_worker::{PinnedI32Buf, StageRankInit, StageSamplerBufs};
+use super::stage_worker::StageRankInit;
 
 /// The plan with the KV blocks this stage can carry on its own card after loading. The plan's
 /// `vram` is the budget of the bottleneck stage and only an estimate; the real arena is larger

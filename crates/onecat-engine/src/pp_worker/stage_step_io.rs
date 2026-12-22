@@ -10,7 +10,7 @@ use anyhow::Result;
 use onecat_ops::{DeviceBuffer, Event, OnecatStream, stream_sync};
 use tracing::info;
 
-use super::stage_worker::PinnedI32Buf;
+use super::stage_bufs::PinnedI32Buf;
 use super::wire::PpStepWire;
 
 #[inline]

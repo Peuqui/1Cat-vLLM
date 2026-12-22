@@ -12,6 +12,7 @@ use onecat_ops::{Comm, GraphCache, OnecatStream, Session, stream_sync, stream_wa
 
 use super::adaptive_verify::{engram_pre_graph_key, resolve_step_graph_and_xfer, verify_graph_key};
 use super::ib_ring::PpIbRecvShared;
+use super::stage_bufs::{StageAsyncState, StageSamplerBufs};
 use super::stage_spec_access::{
     clear_draft_aux_capture, has_draft, has_verify_rollback_state, max_verify_k,
     require_speculator, verify_tokens_buf,
@@ -22,7 +23,7 @@ use super::stage_step_spec::{
     run_standard_sample, run_verify6_sparse_rejection, seed_penalty_slots_tls,
 };
 use super::stage_transport::StageTransport;
-use super::stage_worker::{StageAsyncState, StageRankReply, StageSamplerBufs};
+use super::stage_worker::StageRankReply;
 use super::wire::{
     PpWireFrame, PrefixControlDelta, STEP_MODE_PREFILL_CTX_ONLY, STEP_MODE_PREFILL_SPEC,
     STEP_MODE_VERIFY_SPEC, StageStepReply, pack_verify_accepts,
