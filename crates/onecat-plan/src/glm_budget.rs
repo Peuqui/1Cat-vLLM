@@ -306,7 +306,12 @@ pub(crate) fn glm_stage_budget(
         0
     };
     let step_tokens = glm_step_tokens(prefill_chunk, max_batch, mtp_steps);
-    let mut workspace_bytes = (scratch.total() + head_bytes) as u64 + CUDA_RUNTIME_OVERHEAD_BYTES;
+    // Every rank of a stage of two or more cards also holds the buffers of the stage's collective
+    // group. Whether they end up in device memory is known only once the group has probed its
+    // cards, so the plan reserves them; the group's allocation is the one source of their size.
+    let collective_bytes = onecat_ops::comm::group_rank_bytes(tp.width) as u64;
+    let mut workspace_bytes =
+        (scratch.total() + head_bytes) as u64 + collective_bytes + CUDA_RUNTIME_OVERHEAD_BYTES;
     if let Some(drafter) = spec_budget.drafter {
         let (weight_bytes, runtime_bytes) = glm_drafter_bytes(
             drafter,

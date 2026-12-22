@@ -40,6 +40,15 @@ int32_t onecat_comm_world_size(OnecatComm comm);
 // NVLink fast-path eligibility. Direct PCIe transport returns false.
 bool onecat_comm_has_nvlink_p2p(OnecatComm comm);
 
+// Bytes of the peer-visible buffers (staging, pair, push, LL and flag buffers)
+// one rank of a single-process group of `world_size` ranks holds; 0 below two
+// ranks. An upper bound of the rank's device memory, for a planner that runs
+// before the group exists: the buffers are device memory when the ranks reach
+// each other directly and pinned host memory when the group is host-mapped,
+// and a group of 8 has its LL buffers only with direct access. The allocation
+// reads the same sizes.
+size_t onecat_comm_group_rank_bytes(size_t world_size);
+
 // High-speed NVLink P2P / NCCL AllReduce (sum) in FP16 or FP32.
 OnecatStatus onecat_comm_all_reduce(OnecatComm comm, const void* send_buf,
                                     void* recv_buf, size_t count,

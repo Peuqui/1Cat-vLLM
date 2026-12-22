@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — L1 Full-Mesh NVLink P2P Group Init, Barrier, Broadcast & Send/Recv.
 // SILICON HYGIENE: Zero local-memory spill (lmem == 0), <= 64 regs, 100% AOT sm_70.
+#include "comm/group_rank_bytes.cuh"
 #include "comm/nvlink_comm_common.cuh"
 
 #include <cstdio>
@@ -1278,48 +1279,36 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     *out_ptr = static_cast<std::remove_pointer_t<decltype(out_ptr)>>(raw);
     return ONECAT_OK;
   };
-  const size_t flag_bytes =
-      static_cast<size_t>(onecat::comm::kMaxBarrierBlocks) *
-      static_cast<size_t>(onecat::comm::kMaxP2PRanks) * sizeof(uint32_t);
-  const size_t push_slot_bytes = static_cast<size_t>(world_size) *
-                                 onecat::comm::kPushMaxElems * sizeof(__half);
-  const size_t ll_ar_chans = (world_size == 8) ? 6u : static_cast<size_t>(world_size);
-  const size_t ll_ar_slot_bytes = ll_ar_chans * onecat::comm::kLlArMaxBytes;
-  const bool alloc_ll_ar =
-      (world_size == 2 || world_size == 4 ||
-       (world_size == 8 && (all_p2p || dual_island_p2p)));
+  const onecat::comm::GroupRankBytes bytes = onecat::comm::group_rank_bytes(
+      static_cast<size_t>(world_size), all_p2p || dual_island_p2p);
+  const bool alloc_ll_ar = bytes.ll_ar != 0;
   for (int32_t r = 0; r < world_size; ++r) {
     onecat::detail::ScopedDevice sd(dev_ids[r]);
     ONECAT_CUDA_CHECK(sd.err);
 
     for (int s = 0; s < 2; ++s) {
-      OnecatStatus st = alloc_shared(&group->stage_in[s][r],
-                                     onecat::comm::kStageSlotBytes, 0, false);
+      OnecatStatus st =
+          alloc_shared(&group->stage_in[s][r], bytes.stage_in, 0, false);
       if (st != ONECAT_OK) return st;
-      st = alloc_shared(&group->stage_out[s][r], onecat::comm::kStageSlotBytes,
-                        0, false);
+      st = alloc_shared(&group->stage_out[s][r], bytes.stage_out, 0, false);
       if (st != ONECAT_OK) return st;
-      st = alloc_shared(&group->pair_buf[s][r], onecat::comm::kPairSlotBytes, 0,
-                        true);
+      st = alloc_shared(&group->pair_buf[s][r], bytes.pair, 0, true);
       if (st != ONECAT_OK) return st;
-      if (world_size == 2 || world_size == 4) {
+      if (bytes.push != 0) {
         // Pre-fill sentinel 0x7F7F across every 16-bit half slot.
-        st = alloc_shared(&group->push_buf[s][r], push_slot_bytes, 0x7F, true);
+        st = alloc_shared(&group->push_buf[s][r], bytes.push, 0x7F, true);
         if (st != ONECAT_OK) return st;
       }
       if (alloc_ll_ar) {
         // Pre-fill all-ones sentinel (NaN in both FP16 0xFFFF and FP32 0xFFFFFFFF).
-        st = alloc_shared(&group->ll_ar_buf[s][r], ll_ar_slot_bytes, 0xFF, true);
+        st = alloc_shared(&group->ll_ar_buf[s][r], bytes.ll_ar, 0xFF, true);
         if (st != ONECAT_OK) return st;
       }
-      st = alloc_shared(&group->ready_flags[s][r], flag_bytes, 0, true);
+      st = alloc_shared(&group->ready_flags[s][r], bytes.flags, 0, true);
       if (st != ONECAT_OK) return st;
-      st = alloc_shared(&group->gather_flags[s][r], flag_bytes, 0, true);
+      st = alloc_shared(&group->gather_flags[s][r], bytes.flags, 0, true);
       if (st != ONECAT_OK) return st;
-      const size_t pair_flag_bytes =
-          static_cast<size_t>(onecat::comm::kMaxBarrierBlocks) *
-          sizeof(uint32_t);
-      st = alloc_shared(&group->pair_flags[s][r], pair_flag_bytes, 0, true);
+      st = alloc_shared(&group->pair_flags[s][r], bytes.pair_flags, 0, true);
       if (st != ONECAT_OK) return st;
 
       ONECAT_CUDA_CHECK(cudaEventCreateWithFlags(&group->bcast_ready_ev[s][r],
@@ -1360,16 +1349,13 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
       ONECAT_CUDA_CHECK(cudaMalloc(&group->ll_ar_counter[r], ll_ar_cnt_bytes));
       ONECAT_CUDA_CHECK(
           cudaMemset(group->ll_ar_counter[r], 0, ll_ar_cnt_bytes));
-      const size_t top1x_slots = (world_size == 8) ? 6u : 4u;
-      const size_t top1x_bytes = top1x_slots *
-                                 static_cast<size_t>(onecat::comm::kTop1xMaxRows) *
-                                 sizeof(uint4);
-      OnecatStatus st = alloc_shared(&group->top1x_buf[r], top1x_bytes, 0, true);
+      OnecatStatus st =
+          alloc_shared(&group->top1x_buf[r], bytes.top1x, 0, true);
       if (st != ONECAT_OK) return st;
       ONECAT_CUDA_CHECK(cudaMalloc(&group->top1x_seq[r], sizeof(uint32_t)));
       ONECAT_CUDA_CHECK(cudaMemset(group->top1x_seq[r], 0, sizeof(uint32_t)));
-      if (world_size == 8) {
-        st = alloc_shared(&group->sh_ll_buf[r], onecat::comm::kShLlTotalBytes, 0, true);
+      if (bytes.sh_ll != 0) {
+        st = alloc_shared(&group->sh_ll_buf[r], bytes.sh_ll, 0, true);
         if (st != ONECAT_OK) return st;
         ONECAT_CUDA_CHECK(cudaMalloc(&group->sh_ll_seq[r], sizeof(uint32_t)));
         ONECAT_CUDA_CHECK(cudaMemset(group->sh_ll_seq[r], 0, sizeof(uint32_t)));
@@ -1493,6 +1479,12 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     out_comms[r] = handles[static_cast<size_t>(r)].release();
   }
   return ONECAT_OK;
+}
+
+size_t onecat_comm_group_rank_bytes(size_t world_size) {
+  return world_size < 2
+             ? 0
+             : onecat::comm::group_rank_bytes(world_size, true).total();
 }
 
 }  // extern "C"

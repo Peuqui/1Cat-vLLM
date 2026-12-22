@@ -166,8 +166,44 @@ fn every_rank_holds_the_whole_latent_cache_of_its_stage() {
     assert_eq!(rank_budget(2, KDA_DENSE, 0).num_kv_blocks, usize::MAX);
 }
 
+/// What one rank of a collective group of two holds, worked out from the group's constants. Per
+/// slot (a rank has two): 2 x 16 MiB staging, a 4 MiB pair buffer, a 5 MiB push buffer (2 peers x
+/// 1 310 720 halves), a 4 MiB LL all-reduce buffer (2 peers x 2 MiB) and 8 704 bytes of flags (two
+/// arrays of 4 096 bytes and 512 bytes of pair flags). Once: 32 768 bytes of top-1 exchange.
+const GROUP_OF_TWO_RANK_BYTES: u64 = 2 * (45 * MIB + 8_704) + 32_768;
+
+/// The same for the other group sizes. Four ranks: 10 MiB push and 8 MiB LL all-reduce per slot.
+const GROUP_OF_FOUR_RANK_BYTES: u64 = 2 * (54 * MIB + 8_704) + 32_768;
+/// Eight ranks: no push buffer, six LL channels (12 MiB) per slot, six top-1 slots (49 152 bytes)
+/// and the 576 KiB ring of the two islands.
+const GROUP_OF_EIGHT_RANK_BYTES: u64 = 2 * (48 * MIB + 8_704) + 49_152 + 576 * 1024;
+/// Any other size has staging, pair buffer and flags only.
+const GROUP_OF_THREE_RANK_BYTES: u64 = 2 * (36 * MIB + 8_704);
+
+#[test]
+fn a_collective_group_sizes_the_buffers_of_a_rank_by_its_ranks() {
+    let bytes = |ranks: usize| onecat_ops::comm::group_rank_bytes(ranks) as u64;
+    // No group below two ranks.
+    assert_eq!((bytes(0), bytes(1)), (0, 0));
+    assert_eq!(bytes(2), GROUP_OF_TWO_RANK_BYTES);
+    assert_eq!(bytes(3), GROUP_OF_THREE_RANK_BYTES);
+    assert_eq!(bytes(4), GROUP_OF_FOUR_RANK_BYTES);
+    assert_eq!(bytes(8), GROUP_OF_EIGHT_RANK_BYTES);
+}
+
+/// The buffers of its stage's collective group a rank of `width` holds; one card has no group.
+fn group_bytes(width: usize) -> u64 {
+    match width {
+        1 => 0,
+        2 => GROUP_OF_TWO_RANK_BYTES,
+        4 => GROUP_OF_FOUR_RANK_BYTES,
+        other => unreachable!("no fixture for a stage of {other} cards"),
+    }
+}
+
 /// The workspace the budget reserves for `share` on a rank of `width`: the scratch of the rank's
-/// dimensions, the head's on the last stage and the CUDA runtime overhead.
+/// dimensions, the head's on the last stage, the buffers of the stage's collective group and the
+/// CUDA runtime overhead.
 fn workspace(width: usize, share: StageShare) -> u64 {
     let cfg = glm_config().unwrap();
     let dims = GlmScratchDims::from_model_config(&cfg, &GlmTpDims::new(&cfg, width).unwrap());
@@ -190,7 +226,7 @@ fn workspace(width: usize, share: StageShare) -> u64 {
     } else {
         0
     };
-    (scratch.total() + head) as u64 + CUDA_RUNTIME_OVERHEAD_BYTES
+    (scratch.total() + head) as u64 + group_bytes(width) + CUDA_RUNTIME_OVERHEAD_BYTES
 }
 
 #[test]
@@ -228,7 +264,7 @@ fn the_scratch_of_a_rank_counts_its_heads_and_widths() {
 #[test]
 fn the_workspace_of_a_rank_is_the_scratch_of_its_dimensions() {
     for share in [KDA_DENSE, MIXED, LAST] {
-        for width in [1, 2] {
+        for width in [1, 2, 4] {
             assert_eq!(
                 rank_budget(width, share, 0).activation_workspace_bytes,
                 workspace(width, share),
@@ -237,9 +273,14 @@ fn the_workspace_of_a_rank_is_the_scratch_of_its_dimensions() {
             );
         }
         // The activations of the divided heads and widths shrink; the indexer's scores, the router
-        // and the kernels' workspaces do not, so more than half remains.
+        // and the kernels' workspaces do not, so more than half remains. The buffers of the group
+        // come on top of that for a rank of two.
         let (whole, half) = (workspace(1, share), workspace(2, share));
-        assert!(half < whole && 2 * half > whole, "{half} of {whole}");
+        let scratch = half - group_bytes(2);
+        assert!(
+            scratch < whole && 2 * scratch > whole,
+            "{scratch} of {whole}"
+        );
     }
 }
 
