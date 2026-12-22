@@ -76,6 +76,9 @@ pub struct LoadOptions {
     /// Shared by the ranks of one process: a host-resident tensor that every rank holds alike is
     /// pinned and read once for all of them. A load without other ranks can keep the default.
     pub host_shared: Arc<SharedHostTensors>,
+    /// Whether the pack's vision tensors go into the arena (`vision_switch::vision_loaded` of the
+    /// family); the default follows `ONECAT_VISION` alone. Without them see `loader_vision`.
+    pub load_vision: bool,
 }
 
 impl Default for LoadOptions {
@@ -88,6 +91,7 @@ impl Default for LoadOptions {
             strict_plan: true,
             host_resident: Vec::new(),
             host_shared: Arc::default(),
+            load_vision: crate::loader_vision::vision_switched_on(),
         }
     }
 }
@@ -178,7 +182,7 @@ impl WeightArena {
         //    every rank holds alike is read once for all ranks of the process, from rank 0's file.
         let t_io = Instant::now();
         let file_data_bytes = header.data_bytes as usize;
-        let layout = HostResidentLayout::resolve(&manifest, &opts.host_resident)?;
+        let layout = HostResidentLayout::resolve(&manifest, &opts.host_resident, opts.load_vision)?;
         let segments = layout.segments(manifest.file_data_offset_in_arena, file_data_bytes)?;
         let n_threads = opts.loader_threads.clamp(1, 32);
         let low_ram = should_evict_page_cache() || is_low_ram_cgroup();
@@ -195,8 +199,8 @@ impl WeightArena {
             })
             .collect();
         layout.apply(&mut manifest);
-        // ONECAT_VISION=0 (loader_vision), on the manifest of the VRAM arena, after the host cut.
-        let skipped = SkippedRuns::drop_vision(&mut manifest, &segments, rank);
+        // A load without vision (loader_vision), on the manifest of the VRAM arena, after the host cut.
+        let skipped = SkippedRuns::drop_vision(&mut manifest, &segments, rank, opts.load_vision);
 
         let arena_bytes = manifest.arena_bytes as usize;
         let arena = sess.alloc_buffer(arena_bytes).with_context(|| {

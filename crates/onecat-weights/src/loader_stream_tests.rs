@@ -8,7 +8,6 @@
 
 use super::*;
 use crate::format::OnecwTensorMeta;
-use crate::loader_vision::drop_vision;
 
 const CHUNK: usize = 400;
 const BIG_CHUNK: usize = 4096;
@@ -209,17 +208,26 @@ fn manifest(
     }
 }
 
-/// What `WeightArena::load` does with one rank's manifest, with vision switched off: the host cut,
+/// What `WeightArena::load` does with one rank's manifest in a load without vision: the host cut,
 /// the segments, the vision drop on the manifest of the VRAM arena, the reads. Returns the manifest
-/// after both cuts, the reads and the arena size.
-fn cut_and_read(mut m: OnecwManifest, host_resident: &[&str]) -> (OnecwManifest, Vec<Segment>) {
+/// after both cuts and the reads.
+fn cut_and_read(m: OnecwManifest, host_resident: &[&str]) -> (OnecwManifest, Vec<Segment>) {
+    cut_and_read_for(m, host_resident, false)
+}
+
+/// `cut_and_read` for a load with (`load_vision`) or without vision.
+fn cut_and_read_for(
+    mut m: OnecwManifest,
+    host_resident: &[&str],
+    load_vision: bool,
+) -> (OnecwManifest, Vec<Segment>) {
     let names: Vec<String> = host_resident.iter().map(|s| s.to_string()).collect();
-    let layout = HostResidentLayout::resolve_with_vision(&m, &names, false).unwrap();
+    let layout = HostResidentLayout::resolve(&m, &names, load_vision).unwrap();
     let segments = layout
         .segments(m.file_data_offset_in_arena, m.data_bytes as usize)
         .unwrap();
     layout.apply(&mut m);
-    let skipped = SkippedRuns::from_drop(&mut m, &segments, drop_vision);
+    let skipped = SkippedRuns::drop_vision(&mut m, &segments, 0, load_vision);
     let got = reads(&segments, &skipped, BIG_CHUNK);
     (m, got)
 }
@@ -385,4 +393,64 @@ fn a_rank_that_omits_the_replicated_prefix_moves_by_base_drop_and_by_the_skipped
         &[("layer.0", 0, 512), ("layer.1", 768, 512)],
         &[(512, 256)],
     );
+}
+
+/// What a load puts on the card is what the plan counts. The GLM planner sizes the text tensors
+/// (`glm_arena_bytes` of what `GlmWeightLayout` lists); the stage 0 pack also carries the vision
+/// tower, which no GLM stage runs. A GLM load (`vision_loaded`) reads exactly the planner's bytes
+/// into an arena of exactly the planner's size; a load that takes the tower holds it on top.
+#[test]
+fn a_glm_load_reads_exactly_the_bytes_the_plan_counts() {
+    use onecat_plan::vision_switch::vision_loaded;
+    use onecat_plan::{GlmPackedTensor, ModelFamily, ONECW_TENSOR_ALIGN, glm_arena_bytes};
+
+    let tensor = |name: &str, nbytes: u64| GlmPackedTensor {
+        name: name.to_string(),
+        nbytes,
+    };
+    let planned = [
+        tensor("embed_tokens.weight", 1000),
+        tensor("layers.0.attn.q_proj.weight", 300),
+        tensor("layers.0.mlp.gate_proj.weight", 512),
+    ];
+    let tower = [
+        tensor("visual.patch_embed.proj.weight", 700),
+        tensor("visual.blocks.0.attn.qkv.weight", 256),
+    ];
+    // The pack: the embedding, the tower, the layer.
+    let mut tensors = Vec::new();
+    let mut offset = 0;
+    for t in [&planned[0], &tower[0], &tower[1], &planned[1], &planned[2]] {
+        tensors.push(meta(&t.name, offset, t.nbytes, false));
+        offset += t.nbytes.next_multiple_of(ONECW_TENSOR_ALIGN);
+    }
+    let pack = manifest(0, offset, 0, 0, tensors);
+    let read_into_arena = |reads: &[Segment]| -> u64 {
+        reads
+            .iter()
+            .map(|read| match *read {
+                Segment::Arena { len, .. } => len as u64,
+                Segment::Host { .. } => 0,
+            })
+            .sum()
+    };
+
+    let (loaded, reads) = cut_and_read_for(pack.clone(), &[], vision_loaded(ModelFamily::Glm5Next));
+    let held: Vec<(&str, u64)> = loaded
+        .tensors
+        .iter()
+        .map(|t| (t.name.as_str(), t.nbytes))
+        .collect();
+    let counted: Vec<(&str, u64)> = planned
+        .iter()
+        .map(|t| (t.name.as_str(), t.nbytes))
+        .collect();
+    assert_eq!(held, counted);
+    assert_eq!(loaded.arena_bytes, glm_arena_bytes(&planned));
+    assert_eq!(read_into_arena(&reads), glm_arena_bytes(&planned));
+
+    let (with_tower, reads) = cut_and_read_for(pack, &[], true);
+    let both = glm_arena_bytes(&planned) + glm_arena_bytes(&tower);
+    assert_eq!(with_tower.arena_bytes, both);
+    assert_eq!(read_into_arena(&reads), both);
 }

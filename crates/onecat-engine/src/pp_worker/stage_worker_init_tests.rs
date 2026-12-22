@@ -4,15 +4,22 @@
 mod loaded_stage_blocks {
     use std::borrow::Cow;
 
+    use std::sync::Arc;
+
     use anyhow::bail;
+    use onecat_ops::DeviceInfo;
     use onecat_plan::fixtures::{glm_config, pp_config, rtx8000, v100};
-    use onecat_plan::{EngineConfig, ModelFamily, SM70ExecutionPlan};
+    use onecat_plan::vision_switch::vision_switched_on;
+    use onecat_plan::{EngineConfig, ModelConfig, ModelFamily, SM70ExecutionPlan};
 
-    use super::super::{plan_after_load, plan_for_loaded_stage};
+    use super::super::{plan_after_load, plan_for_loaded_stage, stage_load_options};
 
-    fn five_card_plan(pp_stage: usize) -> SM70ExecutionPlan {
-        let cards = [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)];
-        let config = EngineConfig {
+    fn five_cards() -> [DeviceInfo; 5] {
+        [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)]
+    }
+
+    fn five_card_config(pp_stage: usize) -> EngineConfig {
+        EngineConfig {
             pp_stage,
             max_concurrency: 4,
             gpu_memory_util: 0.97,
@@ -20,9 +27,13 @@ mod loaded_stage_blocks {
             enable_prefix_cache: false,
             // One planner prices the V100 and the RTX stages, which no single backend library serves.
             strict_plan: false,
-            ..pp_config(&cards)
-        };
-        SM70ExecutionPlan::resolve(&config, &cards, &glm_config().unwrap()).unwrap()
+            ..pp_config(&five_cards())
+        }
+    }
+
+    fn five_card_plan(pp_stage: usize) -> SM70ExecutionPlan {
+        let config = five_card_config(pp_stage);
+        SM70ExecutionPlan::resolve(&config, &five_cards(), &glm_config().unwrap()).unwrap()
     }
 
     #[test]
@@ -107,6 +118,29 @@ mod loaded_stage_blocks {
             assert!(matches!(kept, Cow::Borrowed(_)), "{family:?}");
             assert_eq!(kept.vram.num_kv_blocks, plan.vram.num_kv_blocks);
         }
+    }
+
+    /// The stage 0 pack of a GLM model carries the vision tower; no stage runs it and the plan
+    /// does not count it, so a GLM stage loads without it whatever `ONECAT_VISION` says. A stage
+    /// of a family with a tower runner follows the switch.
+    #[test]
+    fn a_glm_stage_loads_without_the_vision_tower_the_plan_does_not_count() {
+        let config = five_card_config(0);
+        let plan = five_card_plan(0);
+        let glm = glm_config().unwrap();
+        let shared = Arc::default();
+
+        let load = stage_load_options(&config, &glm, &plan, &shared);
+        assert!(!load.load_vision);
+        assert_eq!(load.strict_plan, config.strict_plan);
+        assert_eq!(load.host_resident, plan.host_resident_tensors(0));
+
+        let with_tower = ModelConfig {
+            family: ModelFamily::Qwen4Moe,
+            ..glm
+        };
+        let load = stage_load_options(&config, &with_tower, &plan, &shared);
+        assert_eq!(load.load_vision, vision_switched_on());
     }
 }
 

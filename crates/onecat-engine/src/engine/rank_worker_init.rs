@@ -16,6 +16,7 @@ use onecat_models::{
 use onecat_ops::{
     Comm, GraphCache, OnecatStream, Session, device_free_vram, device_query, stream_sync,
 };
+use onecat_plan::vision_switch::vision_loaded;
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadOptions, SharedHostTensors, WeightArena};
 use tracing::{info, warn};
@@ -330,6 +331,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             host_resident: ctx.plan.host_resident_tensors(ctx.config.pp_stage),
             // The ranks of this process share the host copy of a tensor they all hold alike.
             host_shared: Arc::clone(&ctx.host_shared),
+            load_vision: vision_loaded(ctx.model_cfg.family),
         };
 
         let arena = WeightArena::load_rank(

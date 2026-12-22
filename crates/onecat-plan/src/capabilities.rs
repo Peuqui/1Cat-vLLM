@@ -21,6 +21,11 @@ const MUSE_GLIMMER_EXTRA_EOS: &[i32] = &[200_001, 200_008];
 /// directly on concrete `ModelFamily::*` variants.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ModelCapabilities {
+    /// Whether the family's runner runs the vision tower its packs carry. For a family that does
+    /// not, a load leaves the vision tensors out of the weight arena, as `ONECAT_VISION=0` does for
+    /// every family (`vision_switch::vision_loaded`): no card holds weights that nothing reads,
+    /// and the plan does not count them.
+    pub runs_vision_tower: bool,
     /// Whether adaptive dynamic-K speculative decoding (`--spec-dynamic`) is supported.
     pub supports_dynamic_k: bool,
     /// Whether GPU-resident step `N+1` decode CUDA Graph lookahead chaining is supported.
@@ -70,6 +75,7 @@ impl ModelFamily {
     pub const fn capabilities(self) -> ModelCapabilities {
         match self {
             Self::Qwen35Dense => ModelCapabilities {
+                runs_vision_tower: true,
                 supports_dynamic_k: true,
                 supports_decode_lookahead: true,
                 uses_physical_kv_positions: false,
@@ -87,6 +93,7 @@ impl ModelFamily {
                 dflash2_mlp_down_row_scale_floor: 1.0,
             },
             Self::Gemma4 => ModelCapabilities {
+                runs_vision_tower: true,
                 supports_dynamic_k: true,
                 supports_decode_lookahead: true,
                 uses_physical_kv_positions: false,
@@ -104,6 +111,7 @@ impl ModelFamily {
                 dflash2_mlp_down_row_scale_floor: 1.0,
             },
             Self::Qwen4Moe => ModelCapabilities {
+                runs_vision_tower: true,
                 supports_dynamic_k: true,
                 supports_decode_lookahead: false,
                 uses_physical_kv_positions: true,
@@ -121,6 +129,7 @@ impl ModelFamily {
                 dflash2_mlp_down_row_scale_floor: 1.0,
             },
             Self::DeepseekV41 => ModelCapabilities {
+                runs_vision_tower: true,
                 supports_dynamic_k: true,
                 supports_decode_lookahead: false,
                 uses_physical_kv_positions: false,
@@ -140,6 +149,8 @@ impl ModelFamily {
                 dflash2_mlp_down_row_scale_floor: 1.0,
             },
             Self::Glm5Next => ModelCapabilities {
+                // The packer writes the tower into the stage 0 pack; no stage runs it yet.
+                runs_vision_tower: false,
                 supports_dynamic_k: true,
                 supports_decode_lookahead: false,
                 uses_physical_kv_positions: false,
@@ -165,6 +176,7 @@ impl ModelFamily {
                 dflash2_mlp_down_row_scale_floor: 16.0,
             },
             Self::Inkling2 => ModelCapabilities {
+                runs_vision_tower: true,
                 supports_dynamic_k: true,
                 supports_decode_lookahead: true,
                 uses_physical_kv_positions: false,
@@ -182,6 +194,7 @@ impl ModelFamily {
                 dflash2_mlp_down_row_scale_floor: 1.0,
             },
             Self::Mistral5 => ModelCapabilities {
+                runs_vision_tower: true,
                 supports_dynamic_k: true,
                 supports_decode_lookahead: true,
                 uses_physical_kv_positions: false,
@@ -199,6 +212,7 @@ impl ModelFamily {
                 dflash2_mlp_down_row_scale_floor: 1.0,
             },
             Self::MuseGlimmer => ModelCapabilities {
+                runs_vision_tower: true,
                 supports_dynamic_k: true,
                 supports_decode_lookahead: true,
                 uses_physical_kv_positions: false,
