@@ -19,6 +19,7 @@ mod prefill_pipe;
 mod radix_sync;
 #[cfg(test)]
 mod spec_profile_tests;
+mod stage_bufs;
 mod stage_cmd_bus;
 mod stage_sparse_state;
 mod stage_spec_access;
