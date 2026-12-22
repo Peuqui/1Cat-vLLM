@@ -7,7 +7,7 @@ use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use onecat_models::{PipelineStage, PipelineStageConfig, StageBuilder};
 use onecat_ops::linear::load_gemm_code;
 use onecat_ops::{Comm, GraphCache, Session, device_free_vram, stream_sync};
@@ -19,10 +19,29 @@ use crate::engine::host_state_slab::HostStateSlab;
 
 use super::RankCacheEvictor;
 use super::adaptive_verify::{engram_pre_graph_key, verify_capture_shapes, verify_graph_key};
+use super::rank_graphs::RankGraphs;
 use super::stage_spec_access::{has_draft, max_verify_k, require_speculator};
 use super::stage_transport::StageTransport;
 use super::stage_worker::{PinnedI32Buf, StageRankInit, StageSamplerBufs};
 use super::wire::{StageReadyReport, VERIFY_BATCH_BUCKETS};
+
+/// Checks the headers of the packs a stage loads before any card is touched: the stage's own pack
+/// holds one file per rank of the stage (`width` ranks) for this stage of this pipeline, and so does
+/// the DSpark pack of the last stage. Returns the DSpark directory, which all ranks of the stage
+/// must agree on before they enter collectives.
+pub(super) fn validate_stage_packs(config: &EngineConfig, width: usize) -> Result<Option<PathBuf>> {
+    let stage = config.pp_stage();
+    WeightArena::validate_pack(&config.pack_dir, width, config.pp_size(), stage)
+        .with_context(|| format!("pipeline stage {stage} (TP{width})"))?;
+    let dspark_dir = (config.mtp_steps > 0 && stage + 1 == config.pp_size())
+        .then(|| locate_dspark_dir(&config.pack_dir))
+        .flatten();
+    if let Some(dir) = &dspark_dir {
+        WeightArena::validate_pack(dir, width, 1, 0)
+            .with_context(|| format!("DSpark pack of pipeline stage {stage}"))?;
+    }
+    Ok(dspark_dir)
+}
 
 /// Resolves a DSpark5 sidecar pack directory, accepting flat (`dir/rank0.1cw`) as well as
 /// nested `stage0/` (`dir/stage0/rank0.1cw`) and paired `dsv41_dspark/` layouts (#2016).
@@ -36,7 +55,7 @@ pub(super) fn resolve_dspark_candidate(dir: &std::path::Path) -> Option<PathBuf>
     .find(|cand| cand.join("rank0.1cw").is_file())
 }
 
-pub(super) fn locate_dspark_dir(pack_dir: &std::path::Path) -> Option<PathBuf> {
+fn locate_dspark_dir(pack_dir: &std::path::Path) -> Option<PathBuf> {
     let explicit = std::env::var_os("ONECAT_DSPARK_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
@@ -544,6 +563,11 @@ pub(super) fn build_stage_ready_report(
     boot_s: f64,
 ) -> StageReadyReport {
     let max_concurrency = plan.max_concurrency;
+    let RankGraphs {
+        captured_buckets,
+        captured_verify_buckets,
+        captured_verify_shapes,
+    } = RankGraphs::common(reports);
     StageReadyReport {
         usable_kv_blocks: reports
             .iter()
@@ -566,9 +590,9 @@ pub(super) fn build_stage_ready_report(
             .map(|r| r.graph_max_kv_len)
             .min()
             .unwrap_or(16384),
-        captured_buckets: reports[0].captured_buckets.clone(),
-        captured_verify_buckets: reports[0].captured_verify_buckets.clone(),
-        captured_verify_shapes: reports[0].captured_verify_shapes.clone(),
+        captured_buckets,
+        captured_verify_buckets,
+        captured_verify_shapes,
         has_dspark: reports.iter().all(|r| r.has_dspark),
         prefill_chunk: plan.prefill_chunk,
         max_concurrency,
