@@ -22,6 +22,8 @@ mod glm_drafter_budget_tests;
 mod glm_int8_budget_tests;
 mod glm_scratch;
 mod glm_scratch_layout;
+#[cfg(test)]
+mod glm_scratch_layout_tests;
 mod glm_scratch_steps;
 #[cfg(test)]
 mod glm_scratch_steps_tests;

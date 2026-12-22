@@ -11,7 +11,7 @@
 
 use anyhow::Result;
 
-use crate::glm_scratch_layout::{PhaseRequest, PhaseSlots, place_largest_first, place_phases};
+use crate::glm_scratch_layout::{PhaseRequest, PhaseSlots, place_packed, place_phases};
 use crate::glm_scratch_steps::{MlpSteps, kda, mla, moe};
 use crate::model_config::{LayerKind, ModelConfig};
 use crate::scratch_layout::{
@@ -606,7 +606,7 @@ impl GlmStageScratchBytes {
             });
             ScratchSlot::default()
         });
-        let by_name = place_largest_first(&mut phased, requests, share);
+        let by_name = place_packed(&mut phased, requests, share);
         let PhaseSlots {
             kda,
             mla,

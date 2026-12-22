@@ -238,9 +238,9 @@ fn the_first_stage_scratch_breakdown_is_what_the_plan_reserves() {
         }
         totals.push(layout.total());
     }
-    // The packed totals of the first stage, to the MiB: 560 MiB at 2048 tokens and 961 MiB at 4096.
+    // The packed totals of the first stage, to the MiB: 560 MiB at 2048 tokens and 881 MiB at 4096.
     // A change of a buffer size, a lifetime table or the placement order moves them and has to
     // state the new numbers here.
     let mib = |bytes: usize| (bytes as f64 / MIB as f64).round() as usize;
-    assert_eq!((mib(totals[0]), mib(totals[1])), (560, 961));
+    assert_eq!((mib(totals[0]), mib(totals[1])), (560, 881));
 }
