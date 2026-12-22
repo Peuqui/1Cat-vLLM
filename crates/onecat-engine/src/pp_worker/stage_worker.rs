@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — Local TP4 PP Stage Worker Pool, Dedicated IB Streams & Async Recv Queue.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Barrier, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
@@ -31,7 +32,7 @@ use super::radix_sync::StageRadixReplica;
 use super::rank_graphs::RankGraphs;
 use super::stage_cmd_bus::{StageCmdBus, StageRankCmd};
 use super::stage_step::execute_pp_rank_step;
-use super::stage_worker_init::{stage_rank_init, validate_stage_packs};
+use super::stage_worker_init::stage_rank_init;
 use super::wire::{PpWireFrame, StageReadyReport, StageStepReply};
 
 pub(super) type RecvRingInfo = ([DeviceMutPtr; PP_RING_SLOTS], DeviceMutPtr, usize, usize);
@@ -240,10 +241,13 @@ pub(super) struct LocalPpStagePool {
 }
 
 impl LocalPpStagePool {
+    /// Starts the ranks of this stage on the packs `validate_stage_packs` checked before the
+    /// handshake (`dspark_dir` is its answer), and builds the links to the neighbour stages.
     pub(super) fn start(
         config: &EngineConfig,
         model_cfg: &ModelConfig,
         plan: &SM70ExecutionPlan,
+        dspark_dir: Option<PathBuf>,
         link_uids: &[[u8; ONECAT_NCCL_ID_BYTES]],
         t_boot: Instant,
     ) -> Result<Self> {
@@ -257,7 +261,6 @@ impl LocalPpStagePool {
         // The plan lists the cards of all stages; this stage runs on its own.
         let devices = config.stage_devices();
         let world_size = devices.len();
-        let dspark_dir = validate_stage_packs(config, world_size)?;
         let mut sessions = Vec::with_capacity(world_size);
         for &dev_id in &devices {
             sessions.push(Session::new(dev_id)?);

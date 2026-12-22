@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — Deterministic SM70 Execution Planner & Configuration crate.
 
 pub mod accel;
+mod agreed_plan_values;
 pub mod backend;
 pub mod capabilities;
 mod capacity;
@@ -39,6 +40,7 @@ pub use accel::{
     AccelDecision, AccelerationProfile, AccelerationRegistry, CommAccelPolicy, GemmAccelPolicy,
     LmHeadAccelPolicy, LmHeadTop1Policy, MoeAccelPolicy, SpecAccelPolicy, pack_has_dflash2,
 };
+pub use agreed_plan_values::AgreedPlanValues;
 pub use backend::{
     ArchBackend, BackendCapabilities, resolve_backend_library, resolve_backend_library_with_env,
 };

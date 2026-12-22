@@ -12,20 +12,22 @@ use onecat_models::deepseek_v41::DSPARK_BLOCK_SIZE;
 use onecat_ops::ONECAT_NCCL_ID_BYTES;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::host::{CpuDmaLatencyGuard, set_tcp_busy_poll};
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, StageLayout};
+use onecat_plan::{AgreedPlanValues, EngineConfig, ModelConfig, SM70ExecutionPlan};
 use tracing::info;
 
 use crate::engine::StartupBreakdown;
 
 use super::adaptive_verify::{AdaptiveVerifyController, STAGING_BLOCKS_PER_SLOT, SpecSlotState};
 use super::block_table_sync::SlotBlockTableSync;
+use super::handshake::{StageHello, accept_peers, agree_on_plan};
 use super::pd_ctrl::PdClusterTransport;
 use super::radix_sync::DistributedRadixTracker;
 use super::stage_worker::LocalPpStagePool;
+use super::stage_worker_init::validate_stage_packs;
 use super::wire::{
     PpStepWire, PpWireFrame, PrefixControlDelta, StageReadyReport, StageStepReply,
-    TAG_CLUSTER_READY, TAG_HELLO, TAG_NCCL_INIT, TAG_SHUTDOWN, TAG_STAGE_READY, TAG_STEP,
-    TAG_TOKENS, WireReader, WireWriter, parse_master_port, read_frame, write_frame,
+    TAG_CLUSTER_READY, TAG_NCCL_INIT, TAG_SHUTDOWN, TAG_STAGE_READY, TAG_STEP, TAG_TOKENS,
+    WireWriter, parse_master_port, read_frame, write_frame,
 };
 
 #[derive(Debug, Clone)]
@@ -89,33 +91,14 @@ pub(crate) struct PpCoordinator {
     shutdown_sent: bool,
 }
 
-/// Checks a downstream stage's HELLO against the layout this process plans with: the stage must
-/// be one of the layout's downstream stages and report that stage's width and the same stage count.
-fn check_peer_hello(
-    layout: &StageLayout,
-    peer_stage: usize,
-    peer_tp: usize,
-    peer_pp: usize,
-) -> Result<()> {
-    let pp_size = layout.num_stages();
-    if peer_stage == 0 || peer_stage >= pp_size || peer_pp != pp_size {
-        bail!(
-            "stage={peer_stage} pp={peer_pp} (expected 1..{} / {pp_size})",
-            pp_size - 1
-        );
-    }
-    let expected = layout.width(peer_stage)?;
-    if peer_tp != expected {
-        bail!("TP mismatch from stage {peer_stage}: got tp={peer_tp}, expected {expected}");
-    }
-    Ok(())
-}
-
 impl PpCoordinator {
+    /// Admits the downstream stages and starts stage 0. When the stages agree on smaller plan
+    /// values than stage 0's, `plan` becomes the one `replan` resolves from `config` with them.
     pub(crate) fn start(
         config: &EngineConfig,
         model_cfg: &ModelConfig,
-        plan: &SM70ExecutionPlan,
+        plan: &mut SM70ExecutionPlan,
+        replan: impl FnOnce(&EngineConfig) -> Result<SM70ExecutionPlan>,
     ) -> Result<(Self, StartupBreakdown, PpClusterGeometry)> {
         let t_total = Instant::now();
         let t_boot = Instant::now();
@@ -143,7 +126,7 @@ impl PpCoordinator {
         info!(
             bind_addr = %bind_addr,
             pp_size,
-            tp_size = config.tp_size(),
+            stage_widths = %config.stage_layout,
             pm_qos_c0 = dma_latency_guard.is_active(),
             "PP Stage 0 listening for downstream stages 1..{}",
             pp_size - 1
@@ -158,38 +141,16 @@ impl PpCoordinator {
             link_uids.push(uid);
         }
 
-        let mut peers: Vec<Option<TcpStream>> = (0..pp_size).map(|_| None).collect();
-        let mut connected = 0usize;
-        while connected < pp_size - 1 {
-            let (mut sock, addr) = listener.accept()?;
-            let _ = sock.set_nodelay(true);
-            let _ = sock.set_read_timeout(Some(Duration::from_secs(600)));
-            let _ = sock.set_write_timeout(Some(Duration::from_secs(60)));
-            let (tag, payload) = read_frame(&mut sock)?;
-            if tag != TAG_HELLO {
-                bail!("unexpected handshake tag {tag} from {addr}");
-            }
-            let mut r = WireReader::new(&payload);
-            let peer_stage = r.u32()? as usize;
-            let peer_tp = r.u32()? as usize;
-            let peer_pp = r.u32()? as usize;
-            check_peer_hello(&config.stage_layout, peer_stage, peer_tp, peer_pp)
-                .with_context(|| format!("invalid PP peer hello from {addr}"))?;
-            if peers[peer_stage].is_some() {
-                bail!("duplicate connection for PP stage {peer_stage} from {addr}");
-            }
-            info!(peer_stage, %addr, "PP stage connected");
-            peers[peer_stage] = Some(sock);
-            connected += 1;
-        }
-
-        let mut peer_streams = Vec::with_capacity(pp_size.saturating_sub(1));
-        for (s, peer) in peers.iter_mut().enumerate().take(pp_size).skip(1) {
-            let sock = peer
-                .take()
-                .ok_or_else(|| anyhow::anyhow!("missing TCP connection for PP stage {s}"))?;
-            peer_streams.push(sock);
-        }
+        // Stage 0 checks its own packs before it admits a stage: after the ids go out, every
+        // stage builds its links and waits for its neighbours.
+        let dspark_dir = validate_stage_packs(config, config.stage_devices().len())?;
+        let master_hello = StageHello::of(config, plan)?;
+        let peers = accept_peers(&listener, &master_hello, model_cfg.num_hidden_layers)?;
+        let mut peer_streams = agree_on_plan(peers, &master_hello.values, |agreed| {
+            *plan = replan(&agreed.applied_to(config)?)?;
+            Ok(AgreedPlanValues::of(plan))
+        })?;
+        let plan = &*plan;
 
         // Broadcast the per-link 2-rank IB NCCL unique IDs (`pp_size - 1` links) immediately.
         for sock in &mut peer_streams {
@@ -198,7 +159,8 @@ impl PpCoordinator {
 
         // Start Stage 0's local TP4 pool (runs per-link IB NCCL init + .1cw load + CUDA Graph
         // capture in parallel with Stages 1..PP-1!).
-        let stage0_pool = LocalPpStagePool::start(config, model_cfg, plan, &link_uids, t_boot)?;
+        let stage0_pool =
+            LocalPpStagePool::start(config, model_cfg, plan, dspark_dir, &link_uids, t_boot)?;
 
         // Collect StageReadyReport from Stages 1..PP-1.
         let mut all_reports = vec![stage0_pool.report.clone()];
@@ -573,34 +535,5 @@ impl PpCoordinator {
 impl Drop for PpCoordinator {
     fn drop(&mut self) {
         self.shutdown();
-    }
-}
-
-#[cfg(test)]
-mod hello_tests {
-    use super::*;
-
-    #[test]
-    fn a_peer_must_report_the_width_of_its_own_stage() {
-        let layout = StageLayout::parse("1,2,2").unwrap();
-        check_peer_hello(&layout, 1, 2, 3).unwrap();
-        check_peer_hello(&layout, 2, 2, 3).unwrap();
-        let err = check_peer_hello(&layout, 2, 1, 3).unwrap_err().to_string();
-        assert!(
-            err.contains("stage 2") && err.contains("got tp=1, expected 2"),
-            "{err}"
-        );
-        // Equal stages keep the check they always had: every peer reports the one width.
-        let uniform = StageLayout::uniform(1, 3).unwrap();
-        check_peer_hello(&uniform, 2, 1, 3).unwrap();
-        assert!(check_peer_hello(&uniform, 1, 2, 3).is_err());
-    }
-
-    #[test]
-    fn a_peer_outside_the_layout_or_with_another_stage_count_is_rejected() {
-        let layout = StageLayout::parse("1,2,2").unwrap();
-        assert!(check_peer_hello(&layout, 0, 1, 3).is_err());
-        assert!(check_peer_hello(&layout, 3, 2, 3).is_err());
-        assert!(check_peer_hello(&layout, 1, 2, 4).is_err());
     }
 }

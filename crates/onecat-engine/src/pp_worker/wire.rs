@@ -16,13 +16,25 @@ pub(super) use super::wire_codec::{PpWireFrame, StageStepReply, WireReader, Wire
 pub(super) use super::wire_ext::StageReadyReport;
 pub(crate) use super::wire_ext::{PpStepResult, widest_draft_count};
 
-pub(super) const TAG_HELLO: u8 = 1;
+/// The hello of earlier builds (stage, own stage width, stage count). A master of this build
+/// refuses it by name, so a pipeline of mixed builds stops at the handshake.
+pub(super) const TAG_OLD_HELLO: u8 = 1;
 pub(super) const TAG_NCCL_INIT: u8 = 2;
 pub(super) const TAG_STAGE_READY: u8 = 3;
 pub(super) const TAG_CLUSTER_READY: u8 = 4;
 pub(super) const TAG_STEP: u8 = 5;
 pub(super) const TAG_TOKENS: u8 = 6;
 pub(super) const TAG_SHUTDOWN: u8 = 7;
+/// Master to a stage during the handshake: the reason it refuses the stage (UTF-8 text). A stage
+/// never sends it: a stage that cannot go on logs why and closes its socket.
+pub(super) const TAG_REJECT: u8 = 8;
+/// Stage to master: the stage, the stage widths, the layers its pack holds and the plan values the
+/// stages agree on. A new tag, so that a master of an older build stops at it too.
+pub(super) const TAG_STAGE_HELLO: u8 = 9;
+/// Master to a stage, the answer to its hello: the plan values all stages agreed on.
+pub(super) const TAG_AGREED_VALUES: u8 = 10;
+/// Stage to master, empty: the stage plans with the agreed values and waits for its link ids.
+pub(super) const TAG_STAGE_PLANNED: u8 = 11;
 
 pub(super) const STEP_MODE_STANDARD: u8 = 0;
 pub(super) const STEP_MODE_PREFILL_DSPARK: u8 = 1;
@@ -39,6 +51,9 @@ pub(super) const VERIFY_BATCH_BUCKETS: [usize; 8] = [1, 2, 3, 4, 5, 6, 8, 16];
 /// Hard upper bound on a single PP TCP frame payload (256 MiB) so malformed peers fail closed
 /// instead of triggering an unbounded OOM allocation.
 pub(super) const MAX_PP_FRAME_BYTES: usize = 256 * 1024 * 1024;
+/// Upper bound on the text of a `TAG_REJECT`: the sender cuts its reason to it, the receiver reads
+/// no longer frame in its place.
+pub(super) const MAX_REJECT_BYTES: usize = 4096;
 
 // ============================================================================
 // Compact Binary TCP Framing Helpers (Zero Serde Overhead, TCP_NODELAY)
@@ -65,12 +80,18 @@ pub(super) fn write_frame(stream: &mut TcpStream, tag: u8, payload: &[u8]) -> Re
 }
 
 pub(super) fn read_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>)> {
+    read_frame_up_to(stream, MAX_PP_FRAME_BYTES)
+}
+
+/// Reads one frame whose payload may hold at most `max_bytes`; a longer one fails before its
+/// payload is allocated.
+pub(super) fn read_frame_up_to(stream: &mut TcpStream, max_bytes: usize) -> Result<(u8, Vec<u8>)> {
     let mut hdr = [0u8; 5];
     stream.read_exact(&mut hdr)?;
     let tag = hdr[0];
     let len = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
-    if len > MAX_PP_FRAME_BYTES {
-        bail!("PP wire frame payload {len} bytes exceeds hard cap {MAX_PP_FRAME_BYTES}");
+    if len > max_bytes {
+        bail!("PP wire frame payload {len} bytes (tag {tag}) exceeds hard cap {max_bytes}");
     }
     let mut buf = vec![0u8; len];
     if len > 0 {

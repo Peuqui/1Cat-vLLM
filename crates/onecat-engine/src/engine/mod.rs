@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — Single-Process Multi-Thread TP1/TP2/TP4 Engine with Fixed-Bucket CUDA Graphs
 // and Full MTP k=1..4 Speculative Decoding.
 
+mod boot_plan;
 mod compiled_loop;
 mod host_kv_slab;
 mod host_state_slab;
@@ -32,9 +33,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use onecat_models::PoolingStrategy;
-use onecat_ops::{
-    Comm, Session, SmPartition, probe_all_devices, query_backend_info, verify_abi_version,
-};
+use onecat_ops::{Comm, Session, probe_all_devices, query_backend_info, verify_abi_version};
 use onecat_plan::{
     BackendCapabilities, EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan,
     SchedulerPolicyConfig, SpecAccelPolicy,
@@ -51,6 +50,7 @@ use crate::request::{
 use crate::scheduler::ContinuousScheduler;
 use crate::tokenizer::OnecatTokenizer;
 
+use self::boot_plan::resolve_plan;
 use self::host_kv_slab::{SharedHostKvRegistry, effective_prefix_hicache_bytes};
 use self::pd_api::intersect_captured_spec_ks;
 use self::rank_worker::rank_worker_main;
@@ -110,34 +110,7 @@ impl OnecatEngine {
         let abi = verify_abi_version()?;
         let hw_infos = probe_all_devices()?;
         let model_cfg = ModelConfig::from_engine_config(&config)?;
-        let mut plan = SM70ExecutionPlan::resolve_with_scheduler_config(
-            &config,
-            &hw_infos,
-            &model_cfg,
-            model_cfg.dcp_enabled,
-            scheduler_policy,
-        )?;
-        if plan.hicache_cpu_gb > 0.0
-            && let Some(avail_ram) = onecat_ops::host::available_host_ram_bytes()
-        {
-            let pack_dir = if !config.pack_dir.as_os_str().is_empty() {
-                config.pack_dir.as_path()
-            } else {
-                model_cfg.sources.pack_dir.as_path()
-            };
-            if let Some(msg) = plan.clamp_host_kv_to_available_ram(&model_cfg, pack_dir, avail_ram)
-            {
-                warn!("{msg}");
-            }
-        }
-        if plan.prefill_lane.enabled {
-            let all_supported = plan.devices.iter().all(|&dev| {
-                SmPartition::supported(dev)
-                    .map(|s| s.supported)
-                    .unwrap_or(false)
-            });
-            plan.prefill_lane.apply_driver_support(all_supported);
-        }
+        let mut plan = resolve_plan(&config, &hw_infos, &model_cfg, scheduler_policy)?;
         plan.print_manifest();
         let backend_info = query_backend_info()?;
         let backend_caps = BackendCapabilities::from_backend_info(&backend_info);
@@ -178,7 +151,15 @@ impl OnecatEngine {
 
         // Multi-node Pipeline-Parallel path (PP > 1, Stage 0 coordinator).
         if config.pp_size() > 1 {
-            return pd_api::start_pp_engine(config, model_cfg, plan, tokenizer, eos_token_ids);
+            return pd_api::start_pp_engine(
+                config,
+                model_cfg,
+                plan,
+                &hw_infos,
+                scheduler_policy,
+                tokenizer,
+                eos_token_ids,
+            );
         }
 
         let devices = plan.devices.clone();
