@@ -4,7 +4,8 @@
 
 use crate::fixtures::glm_config;
 use crate::glm_scratch::{
-    GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, IndexerOwned, glm_stage_scratch_bytes,
+    GLM_WORKSPACE_BYTES, GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, IndexerOwned,
+    glm_stage_scratch_bytes, nvfp4_prefill_min_workspace_bytes,
 };
 use crate::scratch_layout::{
     PersistentScratch, ScratchLife, ScratchPhase, ScratchSteps, scratch_aligned,
@@ -168,6 +169,30 @@ fn the_dense_mlp_costs_nothing_at_the_full_chunk() {
     );
     assert!(with_dense.dense_workspace > 0 && without_dense.dense_workspace == 0);
     assert_eq!(with_dense.total(), without_dense.total());
+}
+
+/// The grouped prefill expert kernel refuses a workspace below its index buffers, the expert
+/// intermediate and one output strip: above about 7 700 tokens that is more than 256 MiB.
+#[test]
+fn a_large_prefill_chunk_gets_the_moe_workspace_the_kernel_demands() {
+    // 65 536 routed slots, 64 experts: 2 x 256 (counts), 512 (offsets), 2 x 256 KiB (permutations),
+    // 3 x 4 352 (1 088 tiles of 64 rows), 256, 256 MiB intermediate, 16 MiB strip.
+    let expected = 512 + 512 + 524_288 + 13_056 + 256 + 268_435_456 + 16_777_216;
+    assert_eq!(
+        nvfp4_prefill_min_workspace_bytes(8192, 4096, 64, 8, 2048),
+        expected
+    );
+    let cfg = glm_config().unwrap();
+    let need = nvfp4_prefill_min_workspace_bytes(
+        8192,
+        cfg.hidden_size,
+        cfg.num_experts,
+        cfg.num_experts_per_tok,
+        cfg.moe_intermediate_size,
+    );
+    assert!(need > GLM_WORKSPACE_BYTES);
+    assert_eq!(stage0_bytes(8192).moe.workspace, need);
+    assert_eq!(stage0_bytes(4096).moe.workspace, GLM_WORKSPACE_BYTES);
 }
 
 /// The last stage's head has a workspace in its own phase, the others have none.

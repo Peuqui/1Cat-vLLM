@@ -31,8 +31,35 @@ pub const GLM_HC_SCALES: usize = 3;
 /// Width of one low-rank gate branch of the KDA block (`f_a`, `g_a`).
 pub const GLM_KDA_GATE_RANK: usize = 128;
 /// Scratch of the FP8 / NVFP4 GEMMs and the grouped expert kernel, one per block kind of a stage
-/// (the blocks of a layer run one after another and each one's lives in its own phase).
+/// (the blocks of a layer run one after another and each one's lives in its own phase). A chosen
+/// size, not one a kernel demands: GEMMs and expert kernel cut their output into strips that fit.
+/// Only the grouped prefill expert kernel has a lower bound that can exceed it
+/// (`nvfp4_prefill_min_workspace_bytes`).
 pub const GLM_WORKSPACE_BYTES: usize = 256 * 1024 * 1024;
+/// Expert tile rows of the grouped prefill kernel on Turing (Volta: 96). The smaller tile gives more
+/// tiles and so the larger bound, which covers both.
+const NVFP4_PREFILL_MIN_TILE_ROWS: usize = 64;
+
+/// Least workspace `launch_moe_nvfp4_prefill` accepts for `tokens` tokens: its index buffers, the
+/// expert intermediate of every routed token (FP16) and one 128-column strip of the output.
+pub(crate) fn nvfp4_prefill_min_workspace_bytes(
+    tokens: usize,
+    hidden: usize,
+    num_experts: usize,
+    top_k: usize,
+    expert_inter: usize,
+) -> usize {
+    let align = |bytes: usize| bytes.next_multiple_of(256);
+    let slots = tokens * top_k;
+    let tiles = slots.div_ceil(NVFP4_PREFILL_MIN_TILE_ROWS) + num_experts;
+    2 * align(num_experts * 4)
+        + align((num_experts + 1) * 4)
+        + 2 * align(slots * 4)
+        + 3 * align(tiles * 4)
+        + align(4)
+        + align(slots * expert_inter * 2)
+        + slots * hidden.min(128) * 2
+}
 /// Scratch of the split-K decode attention (at most 8 tokens: 4096 slots of m, l and a FP32 row).
 pub const GLM_ATTN_WORKSPACE_BYTES: usize = 4096 * (512 * 4 + 2 * 4) + 512;
 
@@ -409,13 +436,20 @@ pub fn moe_scratch_bytes(
     num_experts: usize,
     top_k: usize,
     shared_inter: usize,
+    expert_inter: usize,
 ) -> MoeScratchBytes {
     MoeScratch {
         router_logits: tokens * num_experts * 4,
         expert_ids: tokens * top_k * 4,
         expert_weights: tokens * top_k * 4,
         shared: mlp_scratch_bytes(tokens, hidden, shared_inter),
-        workspace: GLM_WORKSPACE_BYTES,
+        workspace: GLM_WORKSPACE_BYTES.max(nvfp4_prefill_min_workspace_bytes(
+            tokens,
+            hidden,
+            num_experts,
+            top_k,
+            expert_inter,
+        )),
     }
 }
 
@@ -430,6 +464,7 @@ pub struct GlmScratchDims {
     pub num_experts: usize,
     pub top_k: usize,
     pub shared_inter: usize,
+    pub expert_inter: usize,
     pub dense_inter: usize,
 }
 
@@ -455,6 +490,7 @@ impl GlmScratchDims {
             num_experts: cfg.num_experts,
             top_k: cfg.num_experts_per_tok,
             shared_inter: cfg.shared_expert_intermediate_size,
+            expert_inter: cfg.moe_intermediate_size,
             dense_inter: cfg.intermediate_size,
         }
     }
@@ -680,6 +716,7 @@ pub fn glm_stage_scratch_bytes(
                 dims.num_experts,
                 dims.top_k,
                 dims.shared_inter,
+                dims.expert_inter,
             )
         } else {
             MoeScratchBytes::default()
