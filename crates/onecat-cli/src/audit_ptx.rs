@@ -27,6 +27,9 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "nvfp4_qpn",
     "fp8_qpn",
     "flash_v100",
+    // Turing form of the flash_v100_v37 paged prefill: its 128x128 tile keeps 128 accumulator and
+    // 64 score registers per thread live, at one 256-thread CTA per SM.
+    "v37_prefill_d256_sm75_kernel",
     "flash_prefill_fa2_v9",
     "fa2_prefill_d128",
     "varlen_flash_sdpa",
@@ -471,6 +474,23 @@ Resource usage:
         assert_eq!(rows[3].regs, 144);
         assert_eq!(rows[3].status, "FAIL");
         assert!(rows[3].reason.contains("regs 144 > 128"));
+    }
+
+    #[test]
+    fn the_turing_v37_prefill_kernel_alone_of_its_file_may_exceed_the_register_limit() {
+        let dump = "\
+ Function _ZN68_GLOBAL__N__0_35_paged_attn_prefill_d256_v37_sm75_cu_028v37_prefill_d256_sm75_kernelv:
+  REG:248 STACK:0 SHARED:0 LOCAL:0
+ Function _ZN68_GLOBAL__N__0_35_paged_attn_prefill_d256_v37_sm75_cu_012other_kernelv:
+  REG:248 STACK:0 SHARED:0 LOCAL:0
+ Function _ZN68_GLOBAL__N__0_35_paged_attn_prefill_d256_v37_sm75_cu_128v37_prefill_d256_sm75_kernelv:
+  REG:248 STACK:8 SHARED:0 LOCAL:0
+";
+        let status: Vec<_> = parse_resource_usage(dump, 128, 0)
+            .into_iter()
+            .map(|row| row.status)
+            .collect();
+        assert_eq!(status, ["ALLOW", "FAIL", "FAIL"]);
     }
 
     #[test]

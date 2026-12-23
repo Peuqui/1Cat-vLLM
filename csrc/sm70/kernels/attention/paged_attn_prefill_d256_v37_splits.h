@@ -16,8 +16,8 @@ namespace onecat::paged_attn_detail {
 // row block down, each to the SM that is free next. The cost of a split count is
 // the time at which the last SM is done, plus the combine pass, both in units of
 // one KV tile (128 keys) of one CTA. Both constants are fitted to the times of
-// every split count on a V100 (this kernel) and on an RTX 8000 (a native sm_75
-// kernel with the same grid, not in this tree).
+// every split count on a V100 (the Volta kernel) and on an RTX 8000 (the native
+// sm_75 kernel, which has the same grid).
 inline constexpr double kV37CtaOverheadTiles = 0.5;  // prologue + epilogue
 inline constexpr double kV37CombineTiles = 0.018;    // per row block and split
 

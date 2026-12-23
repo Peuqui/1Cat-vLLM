@@ -9,12 +9,16 @@
 // STRICT HYGIENE: Pure C++20/CUDA SM70. Zero CUTLASS/Torch/Python/getenv.
 // Zero local/stack spill (STACK == 0B, LOCAL == 0B) across all codecs.
 
-#include <atomic>
 #include <cfloat>
 #include "comm/nvlink_comm_common.cuh"
 #include "paged_attn_prefill_d256_v37_common.cuh"
 #include "paged_attn_prefill_d256_v37_splits.h"
 #include "runtime/internal.hpp"
+#if defined(ONECAT_TARGET_SM75)
+#include "paged_attn_prefill_d256_v37_sm75.h"
+#else
+#include <atomic>
+#endif
 
 namespace {
 
@@ -46,6 +50,8 @@ static __device__ __forceinline__ void v37_store_half8_u4(__half* p, uint4 v) {
   }
 }
 
+#if !defined(ONECAT_TARGET_SM75)
+// Helpers of the Volta kernel below; Turing has its own kernel.
 static __device__ __forceinline__ void v37_mma_rc_2x2(
     MmaTile8x32& c00, MmaTile8x32& c01, MmaTile8x32& c10, MmaTile8x32& c11,
     uint4 a0, uint4 a1, uint4 b0, uint4 b1) {
@@ -95,6 +101,8 @@ static __device__ __forceinline__ MmaTile8x32 v37_load_tile(
   return t;
 }
 
+#endif  // !ONECAT_TARGET_SM75
+
 // ============================================================================
 // Stage 0 (Optional): Multi-KV-Head / Unaligned / 128-Row-Padded Q Extraction
 // ============================================================================
@@ -142,6 +150,7 @@ __global__ __launch_bounds__(256, 4) void sm70_v37_extract_q_head_kernel(
   *reinterpret_cast<uint4*>(q_out + dst_off) = raw;
 }
 
+#if !defined(ONECAT_TARGET_SM75)
 // ============================================================================
 // Stage 1: Fused SM70 FlashAttention-2 128x128 D=256 (Direct Paged KV)
 // ============================================================================
@@ -254,18 +263,6 @@ __global__ __launch_bounds__(256, 1) void flash_v100_v37_fa2_d256_128x128_kernel
   const __half* gq_base =
       q + (static_cast<int64_t>(m_base_init + r_ld0) << 8) + (c8_ld << 3);
 
-  // The FP16 instance needs the staggered Q prefetch on every architecture. The
-  // INT8 and FP8 instances fit the 255 registers without it on Volta and keep
-  // their code there; the Turing backend allocates one more value and spills to
-  // an 8-byte stack frame, so on Turing those two stagger as well. The TQ4
-  // instance does not spill on Turing and keeps its code.
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
-  constexpr bool kStaggerQPrefetch =
-      kFp16 || kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD ||
-      kCodec == ONECAT_KV_FP8_E4M3;
-#else
-  constexpr bool kStaggerQPrefetch = kFp16;
-#endif
   using Kv = V37Kv<kCodec>;
   using KVStorageT = typename Kv::Storage;
   using KVLoadT = typename Kv::Raw;
@@ -324,7 +321,7 @@ __global__ __launch_bounds__(256, 1) void flash_v100_v37_fa2_d256_128x128_kernel
         gk1 += kStepInc;
         pk0 = ld_kv_raw(gk0);
         pk1 = ld_kv_raw(gk1);
-        if constexpr (!kStaggerQPrefetch) {
+        if constexpr (!kFp16) {
           gq += 32;
           pq0 = __ldg(reinterpret_cast<const uint4*>(gq));
           pq1 = __ldg(reinterpret_cast<const uint4*>(gq + 16384));
@@ -332,16 +329,13 @@ __global__ __launch_bounds__(256, 1) void flash_v100_v37_fa2_d256_128x128_kernel
       }
 #pragma unroll
       for (int32_t c8 = 0; c8 < 4; ++c8) {
-        if constexpr (kStaggerQPrefetch) {
-          // Stagger L1-resident Q prefetch to c8 == 3 (after K STS frees its
-          // two uint4 quads in FP16): keeps peak register pressure <= 255
-          // (STACK == 0).
+        if constexpr (kFp16) {
+          // Stagger L1-resident Q prefetch to c8 == 3 after K STS frees its
+          // two uint4 quads: keeps peak register pressure <= 255 (STACK == 0).
           if (c8 == 3 && k_step < 7) {
-            if constexpr (kFp16) {
-              *reinterpret_cast<uint4*>(&sm.u.qk.k[nxt][0][0] + s_wr_off) = pk0;
-              *reinterpret_cast<uint4*>(&sm.u.qk.k[nxt][0][0] + s_wr_off + 2048) =
-                  pk1;
-            }
+            *reinterpret_cast<uint4*>(&sm.u.qk.k[nxt][0][0] + s_wr_off) = pk0;
+            *reinterpret_cast<uint4*>(&sm.u.qk.k[nxt][0][0] + s_wr_off + 2048) =
+                pk1;
             gq += 32;
             pq0 = __ldg(reinterpret_cast<const uint4*>(gq));
             pq1 = __ldg(reinterpret_cast<const uint4*>(gq + 16384));
@@ -850,6 +844,8 @@ __global__ __launch_bounds__(256, 1) void flash_v100_v37_fa2_d256_128x128_kernel
   fl_o(24);
 }
 
+#endif  // !ONECAT_TARGET_SM75
+
 // ============================================================================
 // Stage 2: Split-KV Online Combine & FP16 Output Epilogue (0B SMEM)
 // ============================================================================
@@ -927,6 +923,7 @@ __global__ __launch_bounds__(256, 4) void sm70_v37_splitk_combine_kernel(
 // Host Workspace Planner & Dispatcher
 // ============================================================================
 
+#if !defined(ONECAT_TARGET_SM75)
 template <OnecatKvCodec kCodec>
 OnecatStatus ensure_v37_fa2_smem_attr() {
   static std::atomic<uint32_t> configured_devs{0u};
@@ -952,6 +949,8 @@ OnecatStatus ensure_v37_fa2_smem_attr() {
   if (bit != 0u) configured_devs.fetch_or(bit, std::memory_order_release);
   return ONECAT_OK;
 }
+
+#endif  // !ONECAT_TARGET_SM75
 
 template <OnecatKvCodec kCodec>
 OnecatStatus try_launch_v37_prefill_d256_impl(const OnecatPagedAttnDesc* desc,
@@ -1015,8 +1014,10 @@ OnecatStatus try_launch_v37_prefill_d256_impl(const OnecatPagedAttnDesc* desc,
   const int32_t split_k = onecat::paged_attn_detail::v37_prefill_splits(
       q_len, kv_len, gqa_ratio, desc->is_causal, max_sk, sms);
 
+#if !defined(ONECAT_TARGET_SM75)
   st = ensure_v37_fa2_smem_attr<kCodec>();
   if (st != ONECAT_OK) return st;
+#endif
 
   auto* ws = static_cast<uint8_t*>(desc->workspace);
   size_t off = 0u;
@@ -1039,14 +1040,9 @@ OnecatStatus try_launch_v37_prefill_d256_impl(const OnecatPagedAttnDesc* desc,
   float* m_partial = reinterpret_cast<float*>(alloc_ws(total_vec_bytes));
   float* l_partial = reinterpret_cast<float*>(alloc_ws(total_vec_bytes));
 
-  constexpr float kLog2E = 1.44269504088896340736f;
-  const float scale_log2 = desc->softmax_scale * kLog2E;
-  const dim3 fa2_grid(static_cast<unsigned int>(m_tiles),
-                      static_cast<unsigned int>(split_k));
   const unsigned int extract_grid =
       static_cast<unsigned int>((m_rows_padded + 7) / 8);
   const unsigned int comb_grid = static_cast<unsigned int>((m_rows + 7) / 8);
-  constexpr size_t kSmemBytes = sizeof(V37Fa2D256Smem);
 
   for (int32_t kv_head = 0; kv_head < desc->num_kv_heads; ++kv_head) {
     const __half* q_ptr = static_cast<const __half*>(desc->q);
@@ -1058,6 +1054,18 @@ OnecatStatus try_launch_v37_prefill_d256_impl(const OnecatPagedAttnDesc* desc,
       q_ptr = q_h_buf;
     }
 
+#if defined(ONECAT_TARGET_SM75)
+    // Turing: the native mma.m16n8k8 kernel (same tile, grid and partial outputs).
+    st = onecat::sm75::launch_v37_prefill_stage(
+        *desc, {q_ptr, o_partial, m_partial, l_partial, m_rows, m_tiles, split_k, kv_head},
+        cu_stream);
+    if (st != ONECAT_OK) return st;
+#else
+    constexpr size_t kSmemBytes = sizeof(V37Fa2D256Smem);
+    constexpr float kLog2E = 1.44269504088896340736f;
+    const float scale_log2 = desc->softmax_scale * kLog2E;
+    const dim3 fa2_grid(static_cast<unsigned int>(m_tiles),
+                        static_cast<unsigned int>(split_k));
     flash_v100_v37_fa2_d256_128x128_kernel<kCodec>
         <<<fa2_grid, 256, kSmemBytes, cu_stream>>>(
             q_ptr, desc->k_cache, desc->v_cache,
@@ -1067,6 +1075,7 @@ OnecatStatus try_launch_v37_prefill_d256_impl(const OnecatPagedAttnDesc* desc,
             l_partial, m_rows, gqa_ratio, kv_head, desc->num_kv_heads,
             desc->max_blocks_per_seq, block_size_shift, split_k, scale_log2,
             desc->is_causal);
+#endif
 
     sm70_v37_splitk_combine_kernel<kCodec == ONECAT_KV_TQ4_NC>
         <<<comb_grid, 256, 0, cu_stream>>>(
