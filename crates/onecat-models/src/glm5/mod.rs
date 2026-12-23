@@ -16,6 +16,7 @@ mod hc;
 mod head;
 #[cfg(test)]
 mod head_shard_tests;
+#[cfg(test)]
 mod head_topk_tests;
 mod indexer;
 #[cfg(test)]

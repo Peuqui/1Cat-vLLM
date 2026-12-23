@@ -26,6 +26,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
+use onecat_ops::ssm as ops_ssm;
 use onecat_ops::{DeviceMutPtr, DevicePtr, Session};
 use onecat_plan::{GlmTpDims, ModelConfig};
 
@@ -101,6 +102,7 @@ fn run_block(
                 query_start_loc: DevicePtr::from_buf(&offsets),
                 num_seqs: 1,
                 num_tokens: tokens as i32,
+                chunks: ops_ssm::kda_chunk_count(&[0, tokens as i32], 1)?,
                 replay: None,
             },
             DevicePtr::from_buf(&x),

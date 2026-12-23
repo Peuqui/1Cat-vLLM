@@ -115,22 +115,26 @@ pub(crate) fn phase_requests(
         declared: Vec::new(),
         holes: Vec::new(),
     };
-    place_phases(bytes, vision_persistent, &mut |phase, name, bytes, steps| {
-        let request = PhaseRequest {
-            phase,
-            name,
-            bytes,
-            steps,
-        };
-        if HOLE_BUFFERS.contains(&name) {
-            requests.holes.push(request);
-        } else if phase == GLM_PHASE_VISION {
-            requests.declared.push(request);
-        } else {
-            requests.sized.push(request);
-        }
-        ScratchSlot::default()
-    });
+    place_phases(
+        bytes,
+        vision_persistent,
+        &mut |phase, name, bytes, steps| {
+            let request = PhaseRequest {
+                phase,
+                name,
+                bytes,
+                steps,
+            };
+            if HOLE_BUFFERS.contains(&name) {
+                requests.holes.push(request);
+            } else if phase == GLM_PHASE_VISION {
+                requests.declared.push(request);
+            } else {
+                requests.sized.push(request);
+            }
+            ScratchSlot::default()
+        },
+    );
     requests
 }
 

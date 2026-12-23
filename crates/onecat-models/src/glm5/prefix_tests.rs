@@ -42,7 +42,7 @@ use super::runner_spec_tests::{
     Output, Place, Prompt, StepKind, assert_same, execute_as, kda_state, prompt_of,
 };
 use super::runner_tests::BLOCK_SIZE;
-use super::stage_tests::{config_of_pack, load_arena, load_rank_pack};
+use super::stage_tests::{config_of_pack, load_arena, load_rank_pack, pack_config};
 use super::test_support::{checkpoint, download, f16s, f32s, on_cards, rel_rms, session, tp_pack};
 use super::{Glm5LayerState, Glm5Runner, Glm5RunnerConfig};
 use crate::{ModelRunner, StageSpeculator};

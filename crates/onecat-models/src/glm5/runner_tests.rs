@@ -339,8 +339,8 @@ fn a_runner_stages_the_kda_chunk_count_of_a_step_for_its_forward() -> Result<()>
     const TOKENS: usize = 150;
     const CONTEXT: usize = 256;
     let checkpoint = checkpoint()?;
-    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
-    let spec = Glm5LayerSpec::from_model_config(&cfg);
+    let cfg = pack_config(&checkpoint, "4,41", 0)?;
+    let spec = Glm5LayerSpec::from_model_config(&cfg, &whole_stage(&cfg));
     let hidden = spec.hc.hidden_size as usize;
     let sess = session()?;
     let stream = sess.compute_stream();
@@ -395,6 +395,7 @@ fn a_runner_stages_the_kda_chunk_count_of_a_step_for_its_forward() -> Result<()>
                 kda_replay: None,
             },
             DevicePtr::from_buf(&ref_tokens),
+            None,
             stream,
         )?;
         ops_mem::stream_sync(stream)?;
@@ -409,8 +410,9 @@ fn a_runner_stages_the_kda_chunk_count_of_a_step_for_its_forward() -> Result<()>
             max_step_tokens: TOKENS,
             max_context: CONTEXT,
             kv_blocks: table.len() + 1,
-            ..config()
+            ..config(&cfg)
         },
+        0,
     )?;
     let (egress, _) = runner.handover_egress();
     runner.prepare_step(&sess, &step, stream)?;

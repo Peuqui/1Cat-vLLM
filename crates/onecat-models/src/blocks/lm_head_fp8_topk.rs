@@ -15,7 +15,7 @@ use onecat_ops::{
 use onecat_plan::ArchBackend;
 
 use super::{LmHeadWeight, UnifiedLmHead};
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 // Which calls the kernel serves: those it is the faster route for. It reads the head's codes once
 // per `FP8_TOPK_ROWS_PER_PASS` input rows begun, so its time is a step function of the passes. The

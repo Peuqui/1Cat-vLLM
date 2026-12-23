@@ -264,43 +264,6 @@ pub(crate) fn activations(tokens: usize, hidden: usize) -> Vec<u16> {
         .collect()
 }
 
-/// Runs `rank_fn(rank, session, communicator)` on one thread per card of a stage of `width` cards
-/// (`GLM5_TEST_TP_GPUS`) and returns what each rank returned. The ranks meet
-/// in the all-reduces of the code they run, so every rank must make the same calls.
-pub(crate) fn on_cards<T: Send>(
-    width: usize,
-    rank_fn: impl Fn(usize, &Session, &Comm) -> Result<T> + Sync,
-) -> Result<Vec<T>> {
-    let sessions = tp_devices(width)?
-        .into_iter()
-        .map(|device| Ok(Session::new(device)?))
-        .collect::<Result<Vec<_>>>()?;
-    let comms = Comm::create_local_p2p(&sessions)?;
-    std::thread::scope(|scope| {
-        let rank_fn = &rank_fn;
-        let handles: Vec<_> = sessions
-            .into_iter()
-            .zip(comms)
-            .enumerate()
-            .map(|(rank, (sess, comm))| {
-                scope.spawn(move || -> Result<T> {
-                    sess.bind_thread()?;
-                    rank_fn(rank, &sess, &comm)
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .enumerate()
-            .map(|(rank, handle)| {
-                handle
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("rank {rank} panicked"))?
-            })
-            .collect()
-    })
-}
-
 /// A test run again in a child process: how it ended, and what it printed.
 pub(crate) struct ChildRun {
     pub(crate) status: ExitStatus,

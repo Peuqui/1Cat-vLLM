@@ -12,6 +12,7 @@
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
+use onecat_ops::ssm as ops_ssm;
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, Session};
 use onecat_plan::{GlmStageLayers, GlmTpDims, ModelConfig, glm_indexer_owned};
 
@@ -161,6 +162,7 @@ fn run_rank(
             num_seqs: 1,
             num_tokens: tokens as i32,
             max_blocks_per_seq: blocks,
+            kda_chunks: ops_ssm::kda_chunk_count(&[0, tokens as i32], 1)?,
             kda_replay: None,
         };
         let hidden_streams = DeviceMutPtr::from_buf(&streams);

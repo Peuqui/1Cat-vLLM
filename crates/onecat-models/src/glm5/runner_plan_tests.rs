@@ -209,7 +209,7 @@ fn a_first_stage_of_two_cards_takes_no_vision_tower() -> Result<()> {
     let text = glm_config()?;
     let mut with_tower = glm_config()?;
     with_tower.vision_workspace = Some(Default::default());
-    let config = wide_config("2,2,1", &cards)?;
+    let config = wide_config("2,1,2", &cards)?;
     let first = SM70ExecutionPlan::resolve(&config.for_stage(0)?, &cards, &text)?;
     Glm5RunnerConfig::from_plan(&first, &text)?;
     let error = Glm5RunnerConfig::from_plan(&first, &with_tower)
@@ -219,7 +219,7 @@ fn a_first_stage_of_two_cards_takes_no_vision_tower() -> Result<()> {
         error.contains("first stage of one card") && error.contains("TP2"),
         "{error}"
     );
-    let later = SM70ExecutionPlan::resolve(&config.for_stage(1)?, &cards, &text)?;
+    let later = SM70ExecutionPlan::resolve(&config.for_stage(2)?, &cards, &text)?;
     Glm5RunnerConfig::from_plan(&later, &with_tower)?;
     Ok(())
 }

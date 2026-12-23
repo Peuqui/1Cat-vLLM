@@ -20,7 +20,6 @@ use super::{AccelDecision, SpecAccelPolicy};
 use crate::spec_drafter::{
     DRAFTER_KV_PARTS, DRAFTER_LAYER_PREFIX, DraftRowProjection, DrafterPlan, dense_part,
 };
-use crate::spec_drafter::DrafterPlan;
 use crate::vision_pack::{VisionTowerInPack, VisionTowerProbe};
 
 const ONECW_MAGIC: &[u8; 8] = b"1CW00001";

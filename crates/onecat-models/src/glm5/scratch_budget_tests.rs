@@ -290,7 +290,7 @@ fn the_kda_chunk_workspace_costs_no_runner_a_byte() -> Result<()> {
     const CONTEXTS: [i32; 4] = [256, 8192, 65_536, 1_048_576];
     const SEQUENCES: [i32; 3] = [1, 4, 64];
     let cfg = glm_config()?;
-    let spec = Glm5LayerSpec::from_model_config(&cfg);
+    let spec = Glm5LayerSpec::from_model_config(&cfg, &GlmTpDims::new(&cfg, 1)?);
     let mut smallest: Option<(i32, String)> = None;
     let mut note = |window: i32, max_tokens: i32, what: String| {
         if max_tokens >= GLM_KDA_CHUNK_MIN_WINDOW * ops_ssm::KDA_CHUNK_TOKENS
@@ -343,10 +343,10 @@ fn the_kda_chunk_workspace_costs_no_runner_a_byte() -> Result<()> {
         gpu_memory_util: 0.97,
         // One planner prices the V100 and the RTX stages, which no single backend library serves.
         strict_plan: false,
-        ..pp_config(&cards)
+        ..pp_config(&cards)?
     };
     let plan = SM70ExecutionPlan::resolve(&config, &cards, &cfg)?;
-    let runner = Glm5RunnerConfig::from_plan(&plan)?;
+    let runner = Glm5RunnerConfig::from_plan(&plan, &cfg)?;
     let stages = &plan.pp_stages.as_ref().expect("pipeline plan").stages;
     let mut with_kda = 0;
     for planned in stages {

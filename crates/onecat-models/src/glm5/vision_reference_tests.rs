@@ -197,7 +197,9 @@ fn glm_tower_matches_the_reference_implementation_on_the_checkpoint() -> Result<
     let stream = sess.compute_stream();
     let mut arena = load_arena(&sess, &checkpoint, SPLIT, 0)?;
     let cfg = pack_config(&checkpoint, SPLIT, 0)?;
-    let hidden = Glm5LayerSpec::from_model_config(&cfg, &whole_stage(&cfg)).hc.hidden_size as usize;
+    let hidden = Glm5LayerSpec::from_model_config(&cfg, &whole_stage(&cfg))
+        .hc
+        .hidden_size as usize;
     let meta = VisionModelMetadata::from_model_dirs(&checkpoint, Path::new(""))?;
     let params = GlmTowerParams::from_model_dirs(&checkpoint, Path::new(""))?;
     let cell = meta.patch_size * meta.merge_size;

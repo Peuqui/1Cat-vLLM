@@ -78,7 +78,10 @@ impl Glm5RunnerConfig {
     pub fn from_plan(plan: &SM70ExecutionPlan, model_cfg: &ModelConfig) -> Result<Self> {
         let tp = GlmTpDims::new(model_cfg, plan.tp_size())?;
         // The tower and the rows it hands to the streams live on one card.
-        if plan.stage_layout.own_stage() == 0 && tp.width > 1 && model_cfg.vision_workspace.is_some() {
+        if plan.stage_layout.own_stage() == 0
+            && tp.width > 1
+            && model_cfg.vision_workspace.is_some()
+        {
             bail!(
                 "the vision tower runs on a first stage of one card, the plan gives it TP{}",
                 tp.width

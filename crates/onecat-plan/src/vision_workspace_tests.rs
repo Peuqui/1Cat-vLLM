@@ -12,6 +12,7 @@ use crate::glm_budget::glm_stage_budget;
 use crate::glm_scratch::{
     GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, IndexerOwned, glm_stage_scratch_bytes,
 };
+use crate::glm_tp::GlmTpDims;
 use crate::glm_weights::GlmWeightLayout;
 use crate::pp_stages::StageShare;
 use crate::scratch_layout::{
@@ -45,7 +46,7 @@ fn scratch(cfg_with_tower: bool, tokens: usize) -> GlmStageScratchBytes {
         glm_config().unwrap()
     };
     glm_stage_scratch_bytes(
-        &GlmScratchDims::from_model_config(&cfg),
+        &GlmScratchDims::from_model_config(&cfg, &GlmTpDims::new(&cfg, 1).unwrap()),
         &first_stage(),
         tokens,
         64 * MIB,
@@ -392,12 +393,12 @@ fn first_stage_budget(cfg: &crate::ModelConfig) -> crate::capacity::VramBudget {
     let config = EngineConfig {
         max_concurrency: 4,
         max_context: 262144,
-        ..pp_config(&[v100(0), v100(1)])
+        ..pp_config(&[v100(0), v100(1)]).unwrap()
     };
     glm_stage_budget(
         &config,
         cfg,
-        &GlmWeightLayout::new(cfg).unwrap(),
+        &GlmWeightLayout::new(cfg, 1).unwrap(),
         SpecBudget::new(SpecAccelPolicy::None, 0),
         1,
         4096,
@@ -451,13 +452,13 @@ fn plan_glm_stage0_with_vision_reserves_tower_bytes() {
     let config = EngineConfig {
         max_concurrency: 4,
         max_context: 262144,
-        ..pp_config(&[v100(0), v100(1)])
+        ..pp_config(&[v100(0), v100(1)]).unwrap()
     };
     let middle = |cfg: &crate::ModelConfig| {
         glm_stage_budget(
             &config,
             cfg,
-            &GlmWeightLayout::new(cfg).unwrap(),
+            &GlmWeightLayout::new(cfg, 1).unwrap(),
             SpecBudget::new(SpecAccelPolicy::None, 0),
             1,
             4096,
@@ -484,12 +485,14 @@ fn plan_glm_stage0_with_vision_reserves_tower_bytes() {
 fn a_tower_without_its_workspace_shape_is_refused_by_name() {
     let mut no_workspace = glm_config_with_tower().unwrap();
     no_workspace.vision_workspace = None;
-    let err = GlmWeightLayout::new(&no_workspace).unwrap_err().to_string();
+    let err = GlmWeightLayout::new(&no_workspace, 1)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("vision_workspace"), "{err}");
 
     let mut no_tower = glm_config_with_tower().unwrap();
     no_tower.vision_tower_bytes = 0;
-    let err = GlmWeightLayout::new(&no_tower).unwrap_err().to_string();
+    let err = GlmWeightLayout::new(&no_tower, 1).unwrap_err().to_string();
     assert!(err.contains("vision_tower_bytes"), "{err}");
 }
 

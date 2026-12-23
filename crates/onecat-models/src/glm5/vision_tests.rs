@@ -13,6 +13,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use onecat_ops::DevicePtr;
 use onecat_ops::mem as ops_mem;
+use onecat_ops::ssm as ops_ssm;
 use onecat_vision::{GlmTowerParams, RgbImage, VisionModelMetadata, VisionWorkspace};
 
 use super::runner::glm_tower_bridge;
@@ -434,6 +435,8 @@ fn first_stage_runner_runs_the_tower_of_its_pack() -> Result<()> {
         num_seqs: 1,
         num_tokens: STEP as i32,
         max_blocks_per_seq: text_step.max_blocks_per_seq,
+        // The runner counts the chunks of its steps; the reference takes the same kernels.
+        kda_chunks: ops_ssm::kda_chunk_count(&text_step.query_start_loc, 1)?,
         kda_replay: None,
     };
     let reference = |bridge: &VisionBridge| -> Result<Vec<u8>> {

@@ -16,7 +16,7 @@ use onecat_weights::WeightArena;
 
 use super::weights::{gemm_m8, linear_forward_m8_or_fast};
 use super::{DFlash2LayerWeights, PackedM8Weight, SharedDFlash2Engine};
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 /// What the card holds of a draft-row projection besides its INT8 copy.
 #[derive(Debug, Clone, Copy)]

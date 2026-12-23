@@ -21,6 +21,7 @@ use crate::glm_scratch::{
 use crate::glm_scratch_layout::{
     ORDER_SEARCH_BUFFERS, PhaseRequest, live_bytes, packing_order, phase_requests,
 };
+use crate::glm_tp::GlmTpDims;
 use crate::scratch_layout::{PersistentScratch, ScratchPhase, ScratchSteps};
 
 const MIB: usize = 1024 * 1024;
@@ -69,7 +70,7 @@ fn bound(requests: &[PhaseRequest]) -> usize {
 /// step and the buffers.
 fn stages() -> Vec<(GlmStageLayers, usize, GlmStageScratchBytes)> {
     let cfg = glm_config().unwrap();
-    let dims = GlmScratchDims::from_model_config(&cfg);
+    let dims = GlmScratchDims::from_model_config(&cfg, &GlmTpDims::new(&cfg, 1).unwrap());
     let mut stages = Vec::new();
     for flags in 0u8..64 {
         let held = |bit: u8| flags & (1 << bit) != 0;
@@ -138,8 +139,11 @@ fn no_stage_packs_worse_than_largest_first_or_below_its_fullest_step() {
 /// window of every step size, at least `GLM_KDA_CHUNK_MIN_WINDOW` chunks or all the step has.
 #[test]
 fn the_chunk_workspace_of_the_kda_block_takes_a_hole_and_costs_no_stage_a_byte() {
-    let heads =
-        i32::try_from(GlmScratchDims::from_model_config(&glm_config().unwrap()).kda_heads).unwrap();
+    let cfg = glm_config().unwrap();
+    let heads = i32::try_from(
+        GlmScratchDims::from_model_config(&cfg, &GlmTpDims::new(&cfg, 1).unwrap()).kda_heads,
+    )
+    .unwrap();
     let mut with_kda = 0;
     // Step size -> window in chunks -> stage shapes.
     let mut windows: BTreeMap<usize, BTreeMap<i32, usize>> = BTreeMap::new();
