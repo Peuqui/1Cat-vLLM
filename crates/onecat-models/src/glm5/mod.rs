@@ -59,6 +59,9 @@ mod moe;
 #[cfg(test)]
 mod moe_tests;
 mod overlap;
+mod prefill_split;
+#[cfg(test)]
+mod prefill_split_tests;
 #[cfg(test)]
 mod prefix_tests;
 mod reduce_overlap;

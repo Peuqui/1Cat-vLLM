@@ -25,13 +25,19 @@ const AFTER_THE_LAYERS: [&str; 1] = ["runner_draft.rs"];
 /// it: a stream or an event anywhere else still turns this test red.
 const OVERLAPS_PERSISTENT_ONLY: [&str; 1] = ["reduce_overlap.rs"];
 
+/// The one file that runs the blocks of a stage on a second stream: the halves of a split prefill
+/// step. It is sound because the halves run in a scratch partition of their own, in which every
+/// buffer the tail of a block touches exists twice (`onecat-plan/src/glm_split_scratch.rs`), and
+/// because `SplitSync::run_blocks` never lets them compute at the same time.
+const RUNS_THE_HALVES: [&str; 1] = ["prefill_split.rs"];
+
 /// Files that only name the `Event` type, in the signature of a `StageSpeculator` method they
 /// implement (the engine hands the event in; the file never creates or records one). Every other
 /// token stays forbidden there.
 const NAMES_THE_EVENT_TYPE: [&str; 1] = ["runner_spec.rs"];
 
 /// What creates, orders or synchronises a stream other than the compute stream the layers run on.
-const FORBIDDEN: [&str; 8] = [
+const FORBIDDEN: [&str; 10] = [
     "Event",
     "wait_event",
     "event_record",
@@ -40,6 +46,8 @@ const FORBIDDEN: [&str; 8] = [
     "Stream::new",
     ".record(",
     "stream_wait",
+    "stream_b()",
+    "SplitSync",
 ];
 
 /// Code outside `src/glm5` that runs on the layer stream of a GLM stage or hands out its scratch:
@@ -95,6 +103,7 @@ fn glm5_model_code_runs_every_layer_on_one_stream() -> Result<()> {
             && !name.ends_with("_tests.rs")
             && !AFTER_THE_LAYERS.contains(&name)
             && !OVERLAPS_PERSISTENT_ONLY.contains(&name)
+            && !RUNS_THE_HALVES.contains(&name)
         {
             files.push(path);
         }

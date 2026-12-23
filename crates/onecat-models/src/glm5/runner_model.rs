@@ -12,6 +12,7 @@ use onecat_ops::ssm as ops_ssm;
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatStream, Session};
 
 use super::Glm5Runner;
+use super::prefill_split::Glm5PrefillSplit;
 use crate::{GraphCaptureDims, ModelRunner, StepInput};
 
 impl Glm5Runner {
@@ -69,7 +70,7 @@ impl ModelRunner for Glm5Runner {
         // The token offsets are on the host here and nowhere later: what the KDA chunk kernel
         // takes of the step is counted now, so the forward launches it only where it has work.
         self.staged_kda_chunks = ops_ssm::kda_chunk_count(&input.query_start_loc, input.num_seqs)?;
-        Ok(())
+        self.arm_prefill_split(input)
     }
 
     fn prepare_graph_capture(
@@ -124,21 +125,27 @@ impl ModelRunner for Glm5Runner {
         let replay = self.begin_forward_replay(sess, dims, stream)?;
         let mut batch = self.batch(dims);
         batch.kda_replay = replay;
-        let vision = self.vision.as_ref();
-        self.stage.forward_with(
-            sess,
-            &self.scratch,
-            &self.state,
-            &batch,
-            DevicePtr::from_buf(&self.step_io.d_token_ids),
-            comm,
-            stream,
-            |embedded| match vision {
-                Some(vision) => vision.scatter_if_pending(embedded, dims.num_tokens, stream),
-                None => Ok(()),
-            },
-            |_| Ok(()),
-        )?;
+        let token_ids = DevicePtr::from_buf(&self.step_io.d_token_ids);
+        let armed = self.split.as_mut().and_then(Glm5PrefillSplit::take_armed);
+        if let Some(halves) = armed {
+            self.forward_split(halves, sess, &batch, token_ids, comm, stream)?;
+        } else {
+            let vision = self.vision.as_ref();
+            self.stage.forward_with(
+                sess,
+                &self.scratch,
+                &self.state,
+                &batch,
+                token_ids,
+                comm,
+                stream,
+                |embedded| match vision {
+                    Some(vision) => vision.scatter_if_pending(embedded, dims.num_tokens, stream),
+                    None => Ok(()),
+                },
+                |_| Ok(()),
+            )?;
+        }
         // A verify wants a logit row for every token, a plain step one per sequence.
         let logit_rows = if self.is_verify_forward() {
             dims.num_tokens

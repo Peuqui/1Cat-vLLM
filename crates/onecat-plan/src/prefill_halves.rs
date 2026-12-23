@@ -17,6 +17,17 @@ const SPLIT_COPY_PATH_COMMS: usize = 2;
 /// streams of a session allocate themselves.
 pub const PARTNER_SESSION_BYTES: usize = 44 << 20;
 
+/// The all-reduces the copy path takes start at this size (`kCopyPathMinBytes` in
+/// `csrc/core/comm/nvlink_copy_allreduce.cu`); smaller ones stay on the SM kernels.
+const COPY_PATH_MIN_BYTES: usize = 1 << 20;
+
+/// Whether both halves of every step of `min_tokens` rows or more reduce on the copy engines. In the
+/// block sequence they must: an SM kernel that waits for its peer beside a collective kernel of the
+/// other half can fill one card while the other half fills the peer's, and neither goes on.
+pub fn split_reduces_on_copy_engines(min_tokens: usize, hidden_size: usize) -> bool {
+    split_head_rows(min_tokens) * hidden_size * std::mem::size_of::<u16>() >= COPY_PATH_MIN_BYTES
+}
+
 /// Rows of half A of a step of `rows`; half B takes the others.
 pub fn split_head_rows(rows: usize) -> usize {
     (rows / 2) / SPLIT_ROW_ALIGN * SPLIT_ROW_ALIGN

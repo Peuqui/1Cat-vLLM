@@ -74,6 +74,11 @@ impl Glm5HcScratch {
         })
     }
 
+    /// Most rows of a pass through this scratch.
+    pub fn max_tokens(&self) -> i32 {
+        self.max_tokens
+    }
+
     /// Streams `[T, 4, hidden]` FP32 with every stream set to the FP16 `embedding` row.
     pub fn init_streams(
         &self,

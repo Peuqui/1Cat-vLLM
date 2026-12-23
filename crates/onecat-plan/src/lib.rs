@@ -148,7 +148,8 @@ pub use plan::{
 };
 pub use pp_stages::{PpStage, PpStagePlan, StageLayers, pipeline_layer_split};
 pub use prefill_halves::{
-    PARTNER_SESSION_BYTES, SPLIT_ROW_ALIGN, partner_capacity, split_head_rows, split_stage_bytes,
+    PARTNER_SESSION_BYTES, SPLIT_ROW_ALIGN, partner_capacity, split_head_rows,
+    split_reduces_on_copy_engines, split_stage_bytes,
 };
 pub use quantized_layers::{FP8_BLOCK, LinearFormat, MXFP8_BLOCK_K, QuantizedLayers};
 pub use scheduler_config::{

@@ -54,6 +54,22 @@ impl Glm5StageCapacity {
     }
 }
 
+/// Blocks of a layer: the attention half, then the feed-forward half.
+const BLOCKS_PER_LAYER: usize = 2;
+
+/// One half of a split step: its rows, and what it runs them on.
+pub(super) struct Glm5HalfStep<'a> {
+    pub sess: &'a Session,
+    pub comm: Option<&'a Comm>,
+    pub stream: OnecatStream,
+    /// The half's partition of the stage scratch (`Glm5StageScratch::split_halves`).
+    pub scratch: &'a Glm5LayerScratch,
+    /// The half's rows as a batch of their own (`Glm5Batch::rows`).
+    pub batch: Glm5Batch,
+    /// Where they start in the step, and so in the streams and in the taps.
+    pub first_row: usize,
+}
+
 /// Weights of one stage bound into its arena.
 pub struct Glm5Stage {
     layers: Range<usize>,
@@ -209,40 +225,116 @@ impl Glm5Stage {
         on_embedded: impl FnOnce(DeviceMutPtr) -> Result<()>,
         mut before_layer: impl FnMut(usize) -> Result<()>,
     ) -> Result<()> {
-        let hidden = self.spec.hc.hidden_size;
+        self.start_streams(scratch, token_ids, batch.num_tokens, stream, on_embedded)?;
         let streams = scratch.streams.mut_ptr();
-        if let Some(table) = self.embedding {
-            ops_tensor::embedding_lookup_fp16(
-                token_ids,
-                table,
-                scratch.embedded.mut_ptr(),
-                batch.num_tokens,
-                hidden,
-                self.vocab_size,
-                stream,
-            )?;
-            on_embedded(scratch.embedded.mut_ptr())?;
-            scratch.layer_hc().init_streams(
-                &self.spec.hc,
-                scratch.embedded.ptr(),
-                streams,
-                batch.num_tokens,
-                stream,
-            )?;
-        }
         for (index, (layer, state)) in self.layer.iter().zip(&state.layers).enumerate() {
             before_layer(index)?;
             layer.forward(sess, &scratch.layer, state, batch, streams, comm, stream)?;
-            if let Some(taps) = &scratch.taps {
-                taps.capture_after_layer(
-                    self.layers.start + index,
-                    scratch.streams.ptr(),
-                    0..batch.num_tokens as usize,
-                    stream,
-                )?;
-            }
+            self.capture_tap(scratch, index, 0..batch.num_tokens as usize, stream)?;
         }
         Ok(())
+    }
+
+    /// Fills the streams of a step from the embeddings of its tokens; nothing to do on a later
+    /// stage, which finds them there. Uses the scratch of the step in one pass.
+    pub(super) fn start_streams(
+        &self,
+        scratch: &Glm5StageScratch,
+        token_ids: DevicePtr,
+        num_tokens: i32,
+        stream: OnecatStream,
+        on_embedded: impl FnOnce(DeviceMutPtr) -> Result<()>,
+    ) -> Result<()> {
+        let Some(table) = self.embedding else {
+            return Ok(());
+        };
+        ops_tensor::embedding_lookup_fp16(
+            token_ids,
+            table,
+            scratch.embedded.mut_ptr(),
+            num_tokens,
+            self.spec.hc.hidden_size,
+            self.vocab_size,
+            stream,
+        )?;
+        on_embedded(scratch.embedded.mut_ptr())?;
+        scratch.layer_hc().init_streams(
+            &self.spec.hc,
+            scratch.embedded.ptr(),
+            scratch.streams.mut_ptr(),
+            num_tokens,
+            stream,
+        )
+    }
+
+    /// Takes the drafter's tap after the stage-local layer `index` from the rows `rows` of the
+    /// step, if the stage takes one there.
+    fn capture_tap(
+        &self,
+        scratch: &Glm5StageScratch,
+        index: usize,
+        rows: Range<usize>,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let Some(taps) = &scratch.taps else {
+            return Ok(());
+        };
+        let layer = self.layers.start + index;
+        taps.capture_after_layer(layer, scratch.streams.ptr(), rows, stream)
+    }
+
+    /// Values per row of a block's output, what a row of its all-reduce holds.
+    pub(super) fn hidden_size(&self) -> usize {
+        self.spec.hc.hidden_size as usize
+    }
+
+    /// Blocks of the stage, each with one compute and one all-reduce.
+    pub(super) fn num_blocks(&self) -> usize {
+        self.layer.len() * BLOCKS_PER_LAYER
+    }
+
+    /// Runs block `block` of the stage on the rows of `half`; `computed` is called once, between the
+    /// block's compute and its all-reduce. The row chunks of a step in one pass (`overlap.rs`) are
+    /// off: here the compute of the other half runs under the all-reduce.
+    pub(super) fn forward_block(
+        &self,
+        block: usize,
+        half: &Glm5HalfStep,
+        scratch: &Glm5StageScratch,
+        state: &Glm5StageState,
+        computed: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let index = block / BLOCKS_PER_LAYER;
+        let layer = &self.layer[index];
+        let (sess, comm, stream) = (half.sess, half.comm, half.stream);
+        let num_tokens = half.batch.num_tokens;
+        let streams = scratch
+            .streams
+            .mut_ptr()
+            .byte_add(half.first_row * self.spec.hc.stream_row_bytes());
+        if block.is_multiple_of(BLOCKS_PER_LAYER) {
+            return layer.forward_attention_in_one(
+                sess,
+                half.scratch,
+                &state.layers[index],
+                &half.batch,
+                streams,
+                comm,
+                stream,
+                computed,
+            );
+        }
+        layer.forward_feed_forward_in_one(
+            sess,
+            half.scratch,
+            num_tokens,
+            streams,
+            comm,
+            stream,
+            computed,
+        )?;
+        let rows = half.first_row..half.first_row + num_tokens as usize;
+        self.capture_tap(scratch, index, rows, stream)
     }
 }
 

@@ -266,7 +266,6 @@ fn then_always<T>(
 }
 
 /// One of the two micro-batches of a split.
-#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Half {
     A,
@@ -318,7 +317,6 @@ fn paced_loop(
 }
 
 /// The events by which the halves of the block sequence hand the compute to each other.
-#[cfg(test)]
 trait ComputeHandover {
     /// Records the event of `done` on the stream of `done`.
     fn record(&self, done: Half) -> Result<()>;
@@ -328,7 +326,6 @@ trait ComputeHandover {
 
 /// Issues block `block` of `half`. `run` reports the seam between the block's compute and its
 /// reduction, exactly once; there the other half's stream is put behind the compute.
-#[cfg(test)]
 fn issue_to_seam(
     handover: &impl ComputeHandover,
     (half, other): (Half, Half),
@@ -345,7 +342,7 @@ fn issue_to_seam(
         Ok(())
     })?;
     if reports != 1 {
-        anyhow::bail!(
+        bail!(
             "block {block} of half {half:?} reported the end of its compute {reports} times \
              instead of once"
         );
@@ -354,7 +351,6 @@ fn issue_to_seam(
 }
 
 /// The block sequence of `SplitSync::run_blocks`, apart from the streams.
-#[cfg(test)]
 fn alternate_blocks(
     num_blocks: usize,
     pacing: &mut impl Pacing,
@@ -369,13 +365,11 @@ fn alternate_blocks(
 }
 
 /// The handover on the streams of a split.
-#[cfg(test)]
 struct SplitStreams<'a> {
     sync: &'a SplitSync,
     stream_a: OnecatStream,
 }
 
-#[cfg(test)]
 impl SplitStreams<'_> {
     fn stream(&self, half: Half) -> OnecatStream {
         match half {
@@ -392,7 +386,6 @@ impl SplitStreams<'_> {
     }
 }
 
-#[cfg(test)]
 impl ComputeHandover for SplitStreams<'_> {
     fn record(&self, done: Half) -> Result<()> {
         Ok(self.event(done).record(self.stream(done))?)
@@ -411,9 +404,7 @@ pub(crate) struct SplitSync {
     layer_done_a: Vec<Event>,
     prep_ready: Event,
     b_done: Event,
-    #[cfg(test)]
     a_computed: Event,
-    #[cfg(test)]
     b_computed: Event,
     stream_b: OnecatStream,
     // Dropped last: every object above was created from this session. The lease hands the partner
@@ -422,6 +413,8 @@ pub(crate) struct SplitSync {
 }
 
 impl SplitSync {
+    /// `num_layers` is the length of the layer sequence (`run_layers`); a model that runs the block
+    /// sequence (`run_blocks`) has none.
     pub(crate) fn new(partner: PrefillPartnerLease, num_layers: usize) -> Result<Self> {
         let stream_b = partner.sess.compute_stream();
         let layer_done_a = (0..num_layers)
@@ -431,9 +424,7 @@ impl SplitSync {
             layer_done_a,
             prep_ready: Event::new(&partner.sess, false)?,
             b_done: Event::new(&partner.sess, false)?,
-            #[cfg(test)]
             a_computed: Event::new(&partner.sess, false)?,
-            #[cfg(test)]
             b_computed: Event::new(&partner.sess, false)?,
             stream_b,
             partner,
@@ -496,7 +487,6 @@ impl SplitSync {
     /// halves that share one scratch arena must never compute at the same time, and ranks that
     /// each run the collective kernels of both halves in one fixed order cannot wait for each other
     /// with both of their cards filled.
-    #[cfg(test)]
     pub(crate) fn run_blocks(
         &self,
         num_blocks: usize,

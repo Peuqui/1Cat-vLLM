@@ -27,6 +27,7 @@ use onecat_weights::WeightArena;
 use tracing::{info, warn};
 
 use super::kv_copy::KvCopyBuffers;
+use super::prefill_split::Glm5PrefillSplit;
 use super::runner_draft::DraftSetup;
 use super::runner_spec::{Glm5Spec, glm_spec_profile};
 use super::{
@@ -148,6 +149,9 @@ pub struct Glm5Runner {
     /// offsets, until its forward runs. The capture of a graph finds the default: every KDA token
     /// of a graph is the recurrent kernel's.
     pub(super) staged_kda_chunks: ops_ssm::KdaChunkCount,
+    /// Runs long prefill steps in two halves (`attach_prefill_partner`); `None` where no step is
+    /// split.
+    pub(super) split: Option<Glm5PrefillSplit>,
     /// The device lists of the block copies of `PipelineStage::copy_kv_blocks`.
     pub(super) kv_copy: KvCopyBuffers,
     /// Owns the memory the stage's weight pointers point into.
@@ -347,6 +351,7 @@ impl Glm5Runner {
             vision,
             step_io,
             staged_kda_chunks: ops_ssm::KdaChunkCount::default(),
+            split: None,
             kv_copy: KvCopyBuffers::alloc(sess, stream)?,
             _arena: arena,
             layers,

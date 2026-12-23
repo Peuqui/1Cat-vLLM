@@ -115,7 +115,7 @@ impl Glm5Batch {
     /// positions carry it), as in a prefill split into engine chunks. `query_start_loc` is the
     /// `[0, rows]` of that chunk. A step whose KDA chunk kernel has chunks to compute counts them
     /// again for the rows of the chunk; a step without keeps every token on the recurrent kernel.
-    fn rows(&self, first: i32, rows: i32, query_start_loc: DevicePtr) -> Result<Self> {
+    pub(super) fn rows(&self, first: i32, rows: i32, query_start_loc: DevicePtr) -> Result<Self> {
         let offset = first as usize * std::mem::size_of::<i32>();
         let kda_chunks = if self.kda_chunks.chunks > 0 {
             ops_ssm::kda_chunk_count(&[0, rows], 1)?
@@ -192,7 +192,8 @@ enum Glm5Attention {
 /// phases (KDA, MLA, dense MLP, MoE) share memory, which is sound because the layers run
 /// strictly one after another on ONE stream. Giving a block its own stream or an event, or
 /// capturing a prefill graph that overlaps two layers, breaks that and needs the buffers of the
-/// overlapping phases to be persistent (`onecat-plan/src/scratch_layout.rs`).
+/// overlapping phases to be persistent (`onecat-plan/src/scratch_layout.rs`). The halves of a split
+/// step run on two streams, in a partition of their own (`prefill_split.rs`).
 pub struct Glm5LayerScratch {
     hc: Glm5HcScratch,
     /// The GEMM / expert workspace of each block kind, in the memory of its phase: the blocks of a
@@ -471,16 +472,144 @@ impl Glm5Layer {
         stream: OnecatStream,
         chunks: i32,
     ) -> Result<()> {
+        if chunks <= 1 {
+            let computed = &mut || Ok(());
+            return self.forward_attention_in_one(
+                sess, scratch, state, batch, hidden, comm, stream, computed,
+            );
+        }
+        if !(matches!(self.attention, Glm5Attention::Kda(_)) && batch.is_one_plain_sequence()) {
+            bail!("only the attention of a KDA layer over one plain sequence is cut into chunks");
+        }
         let num_tokens = batch.num_tokens;
-        let exec = Glm5Exec {
+        let exec = self.attention_exec(sess, scratch, stream);
+        self.collapse_attention(scratch, hidden, num_tokens, stream)?;
+        let ranges = row_ranges(num_tokens, chunks);
+        let mut bounds = [0i32; MAX_ATTENTION_CHUNKS * 2];
+        for (index, &(_, rows)) in ranges.iter().enumerate() {
+            bounds[index * 2 + 1] = rows;
+        }
+        ops_mem::memcpy_h2d_slice_async(
+            DeviceMutPtr::from_buf(&scratch.row_bounds),
+            &bounds,
+            stream,
+        )?;
+        let row_bytes = self.spec.hc.hidden_size as usize * 2;
+        for (index, &(first, rows)) in ranges.iter().enumerate() {
+            let offset = first as usize * row_bytes;
+            let chunk_out = scratch.block_out.mut_ptr().byte_add(offset);
+            let bounds = DevicePtr::from_buf(&scratch.row_bounds)
+                .byte_add(index * 2 * std::mem::size_of::<i32>());
+            self.attend(
+                &exec,
+                scratch,
+                state,
+                &batch.rows(first, rows, bounds)?,
+                scratch.block_in.ptr().byte_add(offset),
+                chunk_out,
+                comm,
+            )?;
+            reduce_overlap::start_reduce(
+                &self.spec,
+                sess,
+                &scratch.handoff,
+                comm,
+                self.attention_sum_name(),
+                chunk_out,
+                rows,
+                stream,
+            )?;
+        }
+        reduce_overlap::finish_reduce(sess, &scratch.handoff, stream)?;
+        self.expand_attention(scratch, hidden, num_tokens, stream)
+    }
+
+    /// The attention half as one block with one all-reduce. `computed` is called once, when the
+    /// block's compute is issued and before its all-reduce: the seam at which the halves of a split
+    /// step hand the compute to each other (`prefill_split.rs`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_attention_in_one(
+        &self,
+        sess: &Session,
+        scratch: &Glm5LayerScratch,
+        state: &Glm5LayerState,
+        batch: &Glm5Batch,
+        hidden: DeviceMutPtr,
+        comm: Option<&Comm>,
+        stream: OnecatStream,
+        computed: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let num_tokens = batch.num_tokens;
+        let block_out = scratch.block_out.mut_ptr();
+        self.collapse_attention(scratch, hidden, num_tokens, stream)?;
+        self.attend(
+            &self.attention_exec(sess, scratch, stream),
+            scratch,
+            state,
+            batch,
+            scratch.block_in.ptr(),
+            block_out,
+            comm,
+        )?;
+        computed()?;
+        sum_over_stage(
+            &self.spec,
+            comm,
+            self.attention_sum_name(),
+            block_out,
+            num_tokens,
+            stream,
+        )?;
+        self.expand_attention(scratch, hidden, num_tokens, stream)
+    }
+
+    /// The feed-forward half as one block with one all-reduce, with the seam of
+    /// `forward_attention_in_one`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_feed_forward_in_one(
+        &self,
+        sess: &Session,
+        scratch: &Glm5LayerScratch,
+        num_tokens: i32,
+        hidden: DeviceMutPtr,
+        comm: Option<&Comm>,
+        stream: OnecatStream,
+        computed: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        self.feed_forward
+            .forward_in_one(sess, scratch, num_tokens, hidden, comm, stream, computed)
+    }
+
+    fn attention_exec<'a>(
+        &self,
+        sess: &'a Session,
+        scratch: &'a Glm5LayerScratch,
+        stream: OnecatStream,
+    ) -> Glm5Exec<'a> {
+        Glm5Exec {
             sess,
             workspace: match self.attention {
                 Glm5Attention::Kda(_) => &scratch.kda_workspace,
                 Glm5Attention::Mla(_) => &scratch.mla_workspace,
             },
             stream,
-        };
-        let block_out = scratch.block_out.mut_ptr();
+        }
+    }
+
+    fn attention_sum_name(&self) -> &'static str {
+        match self.attention {
+            Glm5Attention::Kda(_) => "GLM KDA output all_reduce",
+            Glm5Attention::Mla(_) => "GLM MLA output all_reduce",
+        }
+    }
+
+    fn collapse_attention(
+        &self,
+        scratch: &Glm5LayerScratch,
+        hidden: DeviceMutPtr,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
         self.hc_attn.collapse(
             &scratch.hc,
             hidden.as_const(),
@@ -488,66 +617,16 @@ impl Glm5Layer {
             scratch.block_in.mut_ptr(),
             num_tokens,
             stream,
-        )?;
-        let what = match self.attention {
-            Glm5Attention::Kda(_) => "GLM KDA output all_reduce",
-            Glm5Attention::Mla(_) => "GLM MLA output all_reduce",
-        };
-        if chunks > 1 {
-            if !(matches!(self.attention, Glm5Attention::Kda(_)) && batch.is_one_plain_sequence()) {
-                bail!(
-                    "only the attention of a KDA layer over one plain sequence is cut into chunks"
-                );
-            }
-            let ranges = row_ranges(num_tokens, chunks);
-            let mut bounds = [0i32; MAX_ATTENTION_CHUNKS * 2];
-            for (index, &(_, rows)) in ranges.iter().enumerate() {
-                bounds[index * 2 + 1] = rows;
-            }
-            ops_mem::memcpy_h2d_slice_async(
-                DeviceMutPtr::from_buf(&scratch.row_bounds),
-                &bounds,
-                stream,
-            )?;
-            let row_bytes = self.spec.hc.hidden_size as usize * 2;
-            for (index, &(first, rows)) in ranges.iter().enumerate() {
-                let offset = first as usize * row_bytes;
-                let chunk_out = block_out.byte_add(offset);
-                let bounds = DevicePtr::from_buf(&scratch.row_bounds)
-                    .byte_add(index * 2 * std::mem::size_of::<i32>());
-                self.attend(
-                    &exec,
-                    scratch,
-                    state,
-                    &batch.rows(first, rows, bounds)?,
-                    scratch.block_in.ptr().byte_add(offset),
-                    chunk_out,
-                    comm,
-                )?;
-                reduce_overlap::start_reduce(
-                    &self.spec,
-                    sess,
-                    &scratch.handoff,
-                    comm,
-                    what,
-                    chunk_out,
-                    rows,
-                    stream,
-                )?;
-            }
-            reduce_overlap::finish_reduce(sess, &scratch.handoff, stream)?;
-        } else {
-            self.attend(
-                &exec,
-                scratch,
-                state,
-                batch,
-                scratch.block_in.ptr(),
-                block_out,
-                comm,
-            )?;
-            sum_over_stage(&self.spec, comm, what, block_out, num_tokens, stream)?;
-        }
+        )
+    }
+
+    fn expand_attention(
+        &self,
+        scratch: &Glm5LayerScratch,
+        hidden: DeviceMutPtr,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
         scratch.hc.expand(
             &self.spec.hc,
             scratch.block_out.ptr(),
