@@ -8,8 +8,8 @@
 // 64-group holding one outlier (x20), the case where a per-group format loses most. Two questions
 // are answered per case:
 //   (a) does the kernel match a CPU attention over the rows it should read (kernel error only),
-//   (b) is INT8 at least as accurate as the V1 cache format (FP8 e4m3, power-of-two scale per 64),
-//       measured against the exact attention over the FP16 source rows.
+//   (b) is INT8 at least as accurate as an FP8 e4m3 cache with one power-of-two scale per 64
+//       values, measured against the exact attention over the FP16 source rows.
 
 use anyhow::Result;
 use onecat_ops::mla::{attn_mla_latent_int8, attn_paged_latent_write_int8};
@@ -59,7 +59,7 @@ fn e4m3_round(x: f32) -> f32 {
     ((magnitude / step).round_ties_even() * step).copysign(x)
 }
 
-/// V1 cache format (`fp8_kv.py`): per 64 values scale `2^ceil(log2(amax / 448))`, value divided
+/// FP8 e4m3 cache format: per 64 values the scale `2^ceil(log2(amax / 448))`, each value divided
 /// by it and clamped to +-448, rounded to e4m3. Returns the values read back.
 fn e4m3_roundtrip(row: &[f32]) -> Vec<f32> {
     row.chunks(GROUP)
