@@ -42,7 +42,7 @@ use super::runner_spec_tests::{
     Output, Place, Prompt, StepKind, assert_same, execute_as, kda_state, prompt_of,
 };
 use super::runner_tests::BLOCK_SIZE;
-use super::stage_tests::{load_arena, load_rank_pack};
+use super::stage_tests::{config_of_pack, load_arena, load_rank_pack};
 use super::test_support::{checkpoint, download, f16s, f32s, on_cards, rel_rms, session, tp_pack};
 use super::{Glm5LayerState, Glm5Runner, Glm5RunnerConfig};
 use crate::{ModelRunner, StageSpeculator};
@@ -419,8 +419,8 @@ fn pool_key_after_snapshot(
 /// (the all-reduces of the layers keep them in step) and checks its own state and blocks.
 fn run_stage(split: &str, stage: usize, width: usize) -> Result<()> {
     let checkpoint = checkpoint()?;
-    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
     let pack = tp_pack(&checkpoint, split, stage, width)?;
+    let cfg = config_of_pack(&checkpoint, &pack)?;
     let config = runner_config(&cfg, width)?;
     if width == 1 {
         return check_stage(&session()?, None, &cfg, &pack, &config, 0, 1);
@@ -578,9 +578,9 @@ fn stage_streams(
 /// ranks hold the same bits after the all-reduces.
 fn check_streams_of_two_cards(split: &str, stage: usize) -> Result<()> {
     let checkpoint = checkpoint()?;
-    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
     let one_pack = tp_pack(&checkpoint, split, stage, 1)?;
     let two_pack = tp_pack(&checkpoint, split, stage, 2)?;
+    let cfg = config_of_pack(&checkpoint, &one_pack)?;
     let one = stage_streams(
         &session()?,
         None,
@@ -664,7 +664,7 @@ fn an_mla_stage_with_experts_of_two_cards_resumes_from_a_snapshot_like_the_unint
 #[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
 fn a_snapshot_inside_a_pool_would_need_the_ring() -> Result<()> {
     let checkpoint = checkpoint()?;
-    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let cfg = pack_config(&checkpoint, "4,41", 0)?;
     let sess = session()?;
     let mut runner = Glm5Runner::new(
         &sess,
@@ -686,7 +686,7 @@ fn a_snapshot_inside_a_pool_would_need_the_ring() -> Result<()> {
 /// a slot that never verified (streams of the first stage, logits of the last, and the KDA state).
 fn hit_after_verify(split: &str, stage: usize) -> Result<()> {
     let checkpoint = checkpoint()?;
-    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let cfg = pack_config(&checkpoint, split, stage)?;
     let sess = session()?;
     let mut runner = Glm5Runner::new(
         &sess,

@@ -32,10 +32,10 @@ fn hw4_v100() -> Vec<DeviceInfo> {
     (0..4).map(v100_32gb).collect()
 }
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(pub(super) PathBuf);
 
 impl TempDir {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "onecat_rsi0054_{tag}_{}_{}",
@@ -61,7 +61,7 @@ fn write_minimal_onecw(path: &Path, tensor_names: &[&str]) {
 }
 
 /// Writes a valid 80-byte `.1cw` v1 header + a JSON manifest of the given tensor entries.
-fn write_onecw_manifest(path: &Path, tensors: Vec<serde_json::Value>) {
+pub(super) fn write_onecw_manifest(path: &Path, tensors: Vec<serde_json::Value>) {
     let manifest = serde_json::to_vec(&json!({
         "format": "1cw-v1",
         "model_arch": "TestArch",

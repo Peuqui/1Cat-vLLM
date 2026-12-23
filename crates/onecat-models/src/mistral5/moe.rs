@@ -16,8 +16,8 @@ use onecat_ops::{
     OnecatStream, Session,
 };
 
-use crate::LinearWeight;
 use crate::blocks::require_comm;
+use onecat_weights::LinearWeight;
 
 use super::layers::{all_reduce_fp16, gemm_fp16, gemm_fp16_beta, rms_norm_fp16};
 use super::m8_pack::{

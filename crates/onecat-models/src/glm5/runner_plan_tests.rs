@@ -201,6 +201,29 @@ fn a_rank_takes_only_its_own_slice_of_a_pack_of_its_width() {
     assert!(check_rank_pack((2, 2), 2, 2).is_err());
 }
 
+/// The first stage binds its vision tower for one card, so a first stage of two cards builds no
+/// runner for a load with a tower; a text-only load and a wider later stage do.
+#[test]
+fn a_first_stage_of_two_cards_takes_no_vision_tower() -> Result<()> {
+    let cards = [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)];
+    let text = glm_config()?;
+    let mut with_tower = glm_config()?;
+    with_tower.vision_workspace = Some(Default::default());
+    let config = wide_config("2,2,1", &cards)?;
+    let first = SM70ExecutionPlan::resolve(&config.for_stage(0)?, &cards, &text)?;
+    Glm5RunnerConfig::from_plan(&first, &text)?;
+    let error = Glm5RunnerConfig::from_plan(&first, &with_tower)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("first stage of one card") && error.contains("TP2"),
+        "{error}"
+    );
+    let later = SM70ExecutionPlan::resolve(&config.for_stage(1)?, &cards, &text)?;
+    Glm5RunnerConfig::from_plan(&later, &with_tower)?;
+    Ok(())
+}
+
 /// A plan with draft tokens makes a speculative runner: the draft length is the plan's, and the
 /// largest step is the verify step of every sequence when that is more than the prefill chunk.
 #[test]

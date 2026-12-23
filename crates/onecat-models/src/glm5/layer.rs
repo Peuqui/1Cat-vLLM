@@ -12,7 +12,8 @@ use onecat_ops::comm as ops_comm;
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, DeviceView, OnecatDtype, OnecatStream, Session};
 use onecat_plan::{
     GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, GlmStageScratchSlots, GlmTpDims,
-    INDEXER_SCORES_BUDGET_BYTES, IndexerOwned, LayerKind, ModelConfig, glm_stage_scratch_bytes,
+    INDEXER_SCORES_BUDGET_BYTES, IndexerOwned, LayerKind, ModelConfig,
+    glm_stage_scratch_bytes,
 };
 use onecat_weights::WeightArena;
 

@@ -27,7 +27,6 @@ use onecat_weights::{
 use serde_json::Value;
 use tracing::info;
 
-use crate::LinearWeight;
 use crate::blocks::dflash2::{
     DFlash2DraftHeadMode, DFlash2DraftRing, DFlash2HostConfig, DFlash2Meta, SharedDFlash2Engine,
     detect_dflash2_meta,
@@ -37,6 +36,7 @@ use crate::blocks::{
     StepStagingConfig, UnifiedLmHead, resolve_max_batch,
 };
 use crate::inkling2::swa_ring::SwaRingManager;
+use onecat_weights::LinearWeight;
 
 use self::layers::forward_backbone;
 pub use self::types::muse_glimmer_spec_widths_for_bucket;

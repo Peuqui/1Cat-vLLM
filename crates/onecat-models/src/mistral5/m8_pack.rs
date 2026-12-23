@@ -18,7 +18,7 @@ use onecat_ops::{
 use onecat_plan::ModelConfig;
 use tracing::info;
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 use super::types::{
     Mistral5DsaWeights, Mistral5FfnWeights, Mistral5LatentMoEWeights, Mistral5MixerWeights,

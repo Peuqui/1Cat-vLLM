@@ -20,9 +20,9 @@ use crate::blocks::{
     pool_and_normalize, read_fp16_hidden_f32,
 };
 use crate::{
-    GraphCaptureDims, LinearWeight, ModelRunner, MtpRoundInput, MtpSyncInput, PrefillLaneRunner,
-    StepInput,
+    GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, PrefillLaneRunner, StepInput,
 };
+use onecat_weights::LinearWeight;
 
 use super::m8_pack::{
     MIN_FREE_AFTER_STATIC_M8, estimate_static_m8_bytes, has_static_m8, pack_m8_pair,

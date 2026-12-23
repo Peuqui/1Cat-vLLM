@@ -16,8 +16,8 @@ use onecat_ops::{
 };
 use onecat_plan::qpn8_serves;
 
-use crate::LinearWeight;
 use crate::blocks::dense_ops::{DenseLinearExCall, try_forward_dense_linear_ex};
+use onecat_weights::LinearWeight;
 
 use super::weights::{linear_forward_fast, linear_forward_m8_or_fast};
 use super::{DFlash2CtxScratchRef, DFlash2Shared, SharedDFlash2Engine};

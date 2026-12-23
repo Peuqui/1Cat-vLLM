@@ -12,10 +12,10 @@ use onecat_plan::{KvCodecKind, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
 use tracing::info;
 
-use crate::LinearWeight;
 use crate::blocks::{
     BucketedGraphRunner, GraphBucketPolicy, LmHeadConfig, LmHeadWeight, PagedKvArena, UnifiedLmHead,
 };
+use onecat_weights::LinearWeight;
 
 use super::mtp_round::mtp_round_meta_offsets;
 use super::pack::{pack_hc_and_attn_weights, prepack_moe_nvfp4, prepack_moe_qpn8};

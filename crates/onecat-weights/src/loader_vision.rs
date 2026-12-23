@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `ONECAT_VISION=0|off|false|no`: load a model without its vision tower, for every model family.
 //!
-//! A load says whether it takes the vision tensors (`LoadOptions::load_vision`): the switch, and
-//! for an engine load also whether the family's runner runs a tower at all
-//! (`vision_switch::vision_loaded`). Without them the loader drops every vision tensor from the
+//! A load says whether it takes the vision tensors (`LoadOptions::load_vision`): the switch
+//! (`vision_switch::vision_switched_on`). Without them the loader drops every vision tensor from the
 //! lookup table, so each model's tower finds no weights and stays unloaded (`has_vision_tower()`
 //! is false, pictures are refused with `vision_unsupported`). Each run of the arena that holds
 //! only vision tensors (the packers write the replicated ones and the sharded ones as runs) is

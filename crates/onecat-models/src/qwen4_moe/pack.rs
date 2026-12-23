@@ -14,8 +14,8 @@ use onecat_plan::{ModelConfig, QWEN4_EXPERT_SCALES};
 
 use onecat_weights::nvfp4_layout::is_nvfp4_prepacked;
 
-use crate::LinearWeight;
 use crate::blocks::{Nvfp4ExpertPtrs, Nvfp4ExpertsPrepack};
+use onecat_weights::LinearWeight;
 
 use super::linear::{pack_m8_concat, pack_m8_single};
 use super::types::{

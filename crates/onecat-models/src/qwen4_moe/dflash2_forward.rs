@@ -18,11 +18,11 @@ use onecat_ops::{
     Session,
 };
 
-use crate::LinearWeight;
 use crate::blocks::dflash2::forward::{
     DFLASH_SM70_GATE_UP_INPUT_SCALE, DFLASH_SM70_WIDE_OUTPUT_SCALE, silu_mul_with_row_scales,
 };
 use crate::blocks::require_comm;
+use onecat_weights::LinearWeight;
 
 use super::Qwen4MoeRank;
 use super::linear::{linear_forward_fast, linear_forward_m8_or_fast};

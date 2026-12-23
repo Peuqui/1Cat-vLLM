@@ -5,6 +5,7 @@
 use std::ffi::c_void;
 use std::ptr;
 
+use crate::loader::WeightArena;
 use anyhow::{Result, bail};
 use onecat_ops::linear as ops_linear;
 use onecat_ops::{
@@ -12,7 +13,6 @@ use onecat_ops::{
     OnecatGemmGgufDesc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc, OnecatGgmlType,
     OnecatQuantLayout, OnecatStream, Session,
 };
-use onecat_weights::WeightArena;
 
 /// Polymorphic quantized/FP16/BF16 linear projection bound directly into the WeightArena.
 #[derive(Debug, Clone, Copy)]

@@ -16,6 +16,7 @@ mod glm_fixture;
 pub mod inkling2_vit;
 pub mod load;
 mod load_glm;
+mod load_glm_tower;
 pub mod mrope;
 mod muse_glimmer_layout;
 pub mod muse_glimmer_vit;
@@ -28,10 +29,12 @@ pub mod preprocess_pad;
 mod preprocess_video;
 mod resample_bicubic;
 pub mod tower;
+mod tower_blocks;
 mod tower_types;
+mod workspace;
 
 /// The ViT batcher can split between items, never inside a single image or video.
-pub const MAX_VIT_SUBBATCH_MERGED_TOKENS: usize = 1280;
+pub const MAX_VIT_SUBBATCH_MERGED_TOKENS: usize = onecat_plan::VISION_BATCH_MERGED_TOKENS;
 
 pub use arch::{ResizeMode, VisionAdapterConfig, VisionArch};
 pub use audio::{
@@ -49,6 +52,8 @@ pub use load::{
     DEFAULT_VISION_START_TOKEN_ID, VisionModelMetadata, VisionPosEmbed, has_vision_weights,
     interpolate_pos_embed_fp16,
 };
+pub use load_glm::GlmTowerParams;
+pub use load_glm_tower::has_glm_vision_weights;
 pub use mrope::{build_mrope_3d_positions, default_mrope_section, resolve_mrope_config};
 pub use pixtral_vit::{
     PIXTRAL_CLIP_MEAN, PIXTRAL_CLIP_STD, PIXTRAL_DEFAULT_IMAGE_BREAK_TOKEN_ID,
@@ -69,7 +74,16 @@ pub use preprocess::{
 pub use preprocess_pad::{PadResizeConfig, PadResizePlan, plan_pad_resize, render_pad_canvas};
 pub use resample_bicubic::resize_rgb_bicubic_aa;
 pub use tower::{
-    VisionBlockWeights, VisionLayerNormWeights, VisionLinear, VisionMlpWeights, VisionTower,
-    VisionTowerConfig, VisionTowerWeights, VisionWorkspace,
+    VISION_ROWS_PER_CHUNK, VISION_ROWS_UNCHUNKED, VisionBlockWeights, VisionGatedMerger,
+    VisionLayerNormWeights, VisionLinear, VisionMlpWeights, VisionProjector, VisionQkNormWeights,
+    VisionTower, VisionTowerConfig, VisionTowerWeights,
 };
 pub mod h3_image;
+pub use workspace::{EncodeTarget, VisionBufferViews, VisionWorkspace};
+
+#[cfg(test)]
+mod glm_tower_layout_tests;
+#[cfg(test)]
+mod glm_tower_tests;
+#[cfg(test)]
+mod vision_linear_tests;

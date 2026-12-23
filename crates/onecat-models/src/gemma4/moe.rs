@@ -22,7 +22,7 @@ use onecat_ops::{
 };
 use onecat_weights::nvfp4_layout::is_nvfp4_prepacked;
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 use super::Gemma4Rank;
 use super::types::{

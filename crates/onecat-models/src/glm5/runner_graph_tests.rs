@@ -16,16 +16,14 @@
 // bit. Eager against eager padded only differs by the GEMM shape (3 or 4 rows), reported and held
 // to a tolerance.
 
-use anyhow::Result;
-use onecat_ops::mem as ops_mem;
-use onecat_ops::{DevicePtr, GraphCache, Session};
-use onecat_plan::ModelConfig;
-
 use super::runner_tests::{MAX_BATCH, STREAMS, config, device_ints, empty_step};
-use super::stage_tests::{load_arena, token_ids};
+use super::stage_tests::{load_arena, pack_config, token_ids};
 use super::test_support::{activations, checkpoint, f16_to_f32, session};
 use super::{Glm5LayerSpec, Glm5Runner};
 use crate::{ModelRunner, PipelineStage, StepInput};
+use anyhow::Result;
+use onecat_ops::mem as ops_mem;
+use onecat_ops::{DevicePtr, GraphCache, Session};
 
 const BUCKET: usize = 4;
 const PROMPTS: [usize; 3] = [5, 3, 4];
@@ -127,7 +125,7 @@ fn sequences_step(lengths: &[usize], starts: &[usize], prefill: bool) -> StepInp
 
 /// Prefills the three prompts, then decodes `DECODE_STEPS` steps in `mode`.
 fn run(stage_kind: Stage, mode: Mode, checkpoint: &std::path::Path) -> Result<Vec<Decoded>> {
-    let cfg = ModelConfig::from_model_dir(checkpoint)?;
+    let cfg = pack_config(checkpoint, stage_kind.pack().0, stage_kind.pack().1)?;
     let spec = Glm5LayerSpec::from_model_config(&cfg, &super::stage_tests::whole_stage(&cfg));
     let hidden = spec.hc.hidden_size as usize;
     let vocab = cfg.vocab_size;

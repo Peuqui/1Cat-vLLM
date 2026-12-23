@@ -13,8 +13,9 @@ use onecat_ops::{
 };
 use onecat_weights::WeightArena;
 
+use crate::PP_RING_SLOTS;
 use crate::blocks::{BucketedGraphRunner, DraftD2hRing};
-use crate::{LinearWeight, PP_RING_SLOTS};
+use onecat_weights::LinearWeight;
 
 use super::engram::EngramGpuWeights;
 

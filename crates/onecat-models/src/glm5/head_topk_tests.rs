@@ -18,7 +18,7 @@ use onecat_plan::{LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig, test_env};
 use onecat_weights::{LoadOptions, WeightArena};
 use rayon::prelude::*;
 
-use super::stage_tests::{load_arena, token_ids};
+use super::stage_tests::{load_arena, token_ids, whole_stage};
 use super::test_support::{
     Gpu, activations, checkpoint, download, e4m3_to_f32, e8m0_to_f32s, f16_round, f16_to_f32,
     session, upload,
@@ -82,6 +82,8 @@ fn one_row_head(
             lm_head_policy: LmHeadAccelPolicy::Fp8LmHead,
             top1_policy: LmHeadTop1Policy::DeviceArgmax,
         },
+        &whole_stage(cfg),
+        0,
         stream,
     )
 }
@@ -142,7 +144,7 @@ fn assert_exact_topk(row: usize, want: &[(f64, i32)], ids: &[i32], vals: &[f32])
 fn fp8_head_topk_matches_the_exact_scores() -> Result<()> {
     let checkpoint = checkpoint()?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
-    let spec = Glm5LayerSpec::from_model_config(&cfg);
+    let spec = Glm5LayerSpec::from_model_config(&cfg, &whole_stage(&cfg));
     let hidden = spec.hc.hidden_size as usize;
     let sess = session()?;
     let stream = sess.compute_stream();
@@ -319,7 +321,7 @@ fn the_selector_takes_its_candidates_from_the_fp8_head() -> Result<()> {
     let checkpoint = checkpoint()?;
     let drafter_dir = test_env::require_path("GLM_DFLASH2_PACK_DIR")?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
-    let spec = Glm5LayerSpec::from_model_config(&cfg);
+    let spec = Glm5LayerSpec::from_model_config(&cfg, &whole_stage(&cfg));
     let hidden = spec.hc.hidden_size as usize;
     let sess = session()?;
     let stream = sess.compute_stream();

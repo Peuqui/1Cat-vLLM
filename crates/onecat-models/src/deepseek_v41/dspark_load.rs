@@ -17,8 +17,9 @@ use onecat_plan::{AccelDecision, SpecAccelPolicy};
 use onecat_weights::{LoadOptions, WeightArena};
 use tracing::{info, warn};
 
+use crate::StepInput;
 use crate::blocks::{BucketedGraphRunner, DraftD2hRing, DraftD2hSlot, GraphBucketPolicy};
-use crate::{LinearWeight, StepInput};
+use onecat_weights::LinearWeight;
 
 use super::DeepseekV41Rank;
 use super::types::{

@@ -108,6 +108,11 @@ fn glm_quantized_layers(layer_types: &[&str], mlp_types: &[&str]) -> serde_json:
 
 /// Numbers of the real GLM-5.3-Flash NVFP4 checkpoint (`config.json`).
 pub fn glm_config() -> Result<ModelConfig> {
+    ModelConfig::from_json_value(&glm_config_json())
+}
+
+/// `config.json` of `glm_config`.
+pub fn glm_config_json() -> serde_json::Value {
     let layer_types: Vec<&str> = (0..45)
         .map(|i| {
             if i % 4 == 3 {
@@ -120,7 +125,7 @@ pub fn glm_config() -> Result<ModelConfig> {
     let mlp_types: Vec<&str> = (0..45)
         .map(|i| if i < 3 { "dense" } else { "sparse" })
         .collect();
-    ModelConfig::from_json_value(&json!({
+    json!({
         "architectures": ["Glm5NextForConditionalGeneration"],
         "model_type": "glm5_next",
         "quantization_config": {"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION",
@@ -137,5 +142,36 @@ pub fn glm_config() -> Result<ModelConfig> {
                 "gate_lower_bound": -5.0},
             "eos_token_id": [154820, 154827, 154829]
         }
-    }))
+    })
+}
+
+/// Transformer blocks of the real checkpoint's vision tower.
+pub const GLM_TOWER_BLOCKS: usize = 24;
+
+/// Bytes of the real checkpoint's packed vision tower (372.5 MiB, `visual.*` of stage 0).
+pub const GLM_TOWER_BYTES: u64 = 372 * 1024 * 1024 + 512 * 1024;
+
+/// `vision_config` of the real GLM-5.3-Flash checkpoint (24 blocks).
+pub fn glm_vision_config_json() -> serde_json::Value {
+    json!({
+        "depth": GLM_TOWER_BLOCKS, "hidden_size": 1024, "intermediate_size": 4096, "num_heads": 16,
+        "out_hidden_size": 4096, "patch_size": 14, "projection_intermediate_size": 10240,
+        "spatial_merge_size": 2, "temporal_patch_size": 2, "in_channels": 3
+    })
+}
+
+/// The vision tower's workspace shape of the real GLM-5.3-Flash checkpoint (`vision_config` of
+/// `config.json` and `image_processor` of `processor_config.json`).
+pub fn glm_vision_capacity() -> Result<crate::VisionWorkspaceCapacity> {
+    let config = json!({"vision_config": glm_vision_config_json()});
+    let processor = json!({"image_processor": {"min_image_tokens": 16, "max_image_tokens": 8000}});
+    crate::VisionWorkspaceCapacity::glm_from_json(&config, &processor)
+}
+
+/// `glm_config` for a checkpoint with its vision tower packed on stage 0.
+pub fn glm_config_with_tower() -> Result<ModelConfig> {
+    let mut cfg = glm_config()?;
+    cfg.vision_tower_bytes = GLM_TOWER_BYTES;
+    cfg.vision_workspace = Some(glm_vision_capacity()?);
+    Ok(cfg)
 }

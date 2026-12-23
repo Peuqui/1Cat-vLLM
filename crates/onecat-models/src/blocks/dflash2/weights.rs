@@ -16,7 +16,7 @@ use onecat_plan::{DraftRowProjection, KvCodecKind, qpn8_copy_bytes, qpn8_serves}
 use onecat_weights::WeightArena;
 use tracing::info;
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 use super::draft_row::DraftRowWeight;
 use super::{

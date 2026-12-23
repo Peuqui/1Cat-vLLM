@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
+use onecat_plan::{VisionTowerInPack, vision_tower_of_tensors};
 use serde_json::Value;
 
 use crate::pack_dsv41_layers::{
@@ -149,6 +150,55 @@ pub(crate) enum VisionItem {
         channels: usize,
         merge: usize,
     },
+}
+
+impl VisionItem {
+    /// The tensors `prepare_vision_item` writes for the item, as `(name, bytes)`, from the plan
+    /// alone: what every stage's pack records of the tower without reading it.
+    fn packed_tensors(&self) -> Vec<(String, u64)> {
+        let sized = |name: String, bytes: usize| (name, bytes as u64);
+        match self {
+            Self::Fp16 { canon, shape, .. } => {
+                let elements: usize = shape.iter().map(|&d| d as usize).product();
+                vec![sized(canon.clone(), elements * FP16_BYTES)]
+            }
+            Self::Downsample {
+                canon,
+                out,
+                channels,
+                merge,
+                ..
+            } => vec![sized(
+                canon.clone(),
+                out * merge * merge * channels * FP16_BYTES,
+            )],
+            Self::Linear {
+                canon_prefix,
+                format,
+                out,
+                inn,
+                ..
+            } => match format {
+                VisionFormat::Mxfp8 => vec![
+                    sized(format!("{canon_prefix}.weight"), out * inn),
+                    sized(
+                        format!("{canon_prefix}.weight_scale"),
+                        out * (inn / MXFP8_GROUP),
+                    ),
+                ],
+                VisionFormat::Nvfp4 => vec![
+                    sized(
+                        format!("{canon_prefix}.weight_packed"),
+                        out * (inn / NVFP4_CODES_PER_BYTE),
+                    ),
+                    sized(
+                        format!("{canon_prefix}.weight_scale"),
+                        out * (inn / NVFP4_GROUP),
+                    ),
+                ],
+            },
+        }
+    }
 }
 
 /// A tensor to write with the tensor-wide scale of its header.
@@ -443,6 +493,23 @@ pub(crate) fn plan_vision_for_stage(
         consumed: BTreeSet::new(),
     }
     .plan()
+}
+
+/// The tower of the checkpoint as the planner counts it (`onecat_plan::vision_tower_of_tensors` of
+/// the tensors the tower's stage packs), from headers only. The packer records it in the
+/// `stage_info.json` of every stage, so each stage plans the first stage's tower from its own
+/// pack; a text-only checkpoint records an empty tower.
+pub(crate) fn planned_vision_tower(
+    store: &RawSafetensorsStore,
+    spec: &Glm5Spec,
+) -> Result<VisionTowerInPack> {
+    let tensors: Vec<(String, u64)> = plan_vision_for_stage(store, spec, VISION_STAGE)?
+        .iter()
+        .flat_map(VisionItem::packed_tensors)
+        .collect();
+    Ok(vision_tower_of_tensors(
+        tensors.iter().map(|(name, bytes)| (name.as_str(), *bytes)),
+    ))
 }
 
 /// Reorders the downsample convolution weight `[out, channels, merge, merge]` (FP16 bytes) into the

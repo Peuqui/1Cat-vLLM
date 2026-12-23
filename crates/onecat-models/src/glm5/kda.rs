@@ -21,9 +21,9 @@ use onecat_weights::WeightArena;
 
 use super::spec_state::{KdaReplayLayer, KdaReplayRows};
 use super::{Glm5Exec, Glm5Workspace};
-use crate::LinearWeight;
 use crate::blocks::scratch_arena::ScratchArena;
 use crate::blocks::{GdnLayerStorage, GdnPoolConfig};
+use onecat_weights::LinearWeight;
 
 /// Model-level numbers of one KDA layer, taken from `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq)]

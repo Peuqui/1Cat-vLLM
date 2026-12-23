@@ -26,12 +26,12 @@ use onecat_ops::{
     OnecatSplit4WayDesc, OnecatStream, Session,
 };
 
-use crate::LinearWeight;
 use crate::blocks::dense_ops::{
     DenseLinearExCall, supports_k16_activation, try_forward_dense_linear_ex,
 };
 use crate::blocks::dflash2::DFlash2Shared;
 use crate::blocks::{LayerCancelPacer, PagedKvArena, StepCancelContext, require_comm};
+use onecat_weights::LinearWeight;
 
 use super::types::{MuseGlimmerLayerWeights, MuseGlimmerScratch, MuseGlimmerShared, StepPtrs};
 

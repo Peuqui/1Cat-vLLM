@@ -13,6 +13,7 @@ use serde_json::Value;
 use crate::config_detect::{detect_family, detect_quant_scheme};
 use crate::layer_types::{parse_dense_mlp_layers, parse_layer_types};
 use crate::quantized_layers::QuantizedLayers;
+use crate::vision_workspace::VisionWorkspaceCapacity;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -99,6 +100,18 @@ pub struct ModelConfig {
     pub sources: Arc<ModelSources>,
     #[serde(default)]
     pub has_dflash2: bool,
+    /// Bytes the vision tower the load holds takes in VRAM (on the first pipeline stage); 0 for a
+    /// load without vision (`vision_switch::vision_switched_on`) and for a pack without a tower: the
+    /// pack, not `config.json`, says whether the model has one, so a text-only pack of a vision
+    /// checkpoint is a text model. The GLM stage planner refuses a tower without a workspace
+    /// shape (`GlmWeightLayout::new`) instead of leaving it out.
+    #[serde(default)]
+    pub vision_tower_bytes: u64,
+    /// The shape and the largest batch of the GLM tower's encode (`config.json` and
+    /// `processor_config.json`), from which its workspace is sized; `None` exactly when the load
+    /// holds no tower.
+    #[serde(default)]
+    pub vision_workspace: Option<VisionWorkspaceCapacity>,
     pub family: ModelFamily,
     pub architecture: String,
     pub model_type: String,
@@ -258,7 +271,17 @@ impl ModelConfig {
                 .with_context(|| format!("failed to read {}", cfg_path.display()))?;
             let root: Value = serde_json::from_str(&raw_text)
                 .with_context(|| format!("failed to parse JSON in {}", cfg_path.display()))?;
-            Self::from_json_value(&root)?
+            let mut cfg = Self::from_json_value(&root)?;
+            if cfg.family == ModelFamily::Glm5Next {
+                (cfg.vision_tower_bytes, cfg.vision_workspace) =
+                    VisionWorkspaceCapacity::of_glm_pack(
+                        &root,
+                        model_dir,
+                        pack_dir,
+                        crate::vision_switch::vision_switched_on(),
+                    )?;
+            }
+            cfg
         };
         cfg.sources = Arc::new(ModelSources {
             model_dir: model_dir.to_owned(),
@@ -571,6 +594,8 @@ impl ModelConfig {
         let mut cfg = Self {
             sources: Arc::default(),
             has_dflash2: false,
+            vision_tower_bytes: 0,
+            vision_workspace: None,
             family,
             architecture,
             model_type,

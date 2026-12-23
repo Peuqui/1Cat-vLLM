@@ -14,7 +14,7 @@ use onecat_ops::{
     OnecatQsaScorerDesc, OnecatQsaSparseAttnDesc, OnecatQsaTopkPagesDesc, OnecatStream, Session,
 };
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 use super::linear::{linear_forward_fast, linear_forward_m8_or_fast};
 use super::shared::Qwen4ExecView;

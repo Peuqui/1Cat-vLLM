@@ -11,11 +11,12 @@ use onecat_weights::WeightArena;
 
 use onecat_plan::ModelConfig;
 
+use crate::DraftTopKDist;
 use crate::blocks::{
     HybridGdnPool, LmHeadWeight, ModelContext, SpecGpuTimer, StepDeviceStaging, UnifiedLmHead,
     VocabParallelEmbed,
 };
-use crate::{DraftTopKDist, LinearWeight};
+use onecat_weights::LinearWeight;
 
 use super::m8_pack::{PackedDsaFusedM8, PackedFp16M8};
 use super::mtp_stochastic::MtpStochasticScratch;

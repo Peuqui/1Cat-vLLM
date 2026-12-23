@@ -11,7 +11,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use onecat_plan::{GLM_EXPERT_SCALES, GlmTpDims, ModelConfig};
+use onecat_plan::{GLM_EXPERT_SCALES, GlmTpDims, ModelConfig, STAGE_INFO_VISION_TOWER};
 use serde_json::{Value, json};
 use tracing::info;
 
@@ -21,7 +21,7 @@ use crate::glm_tp_cut::{CutEntry, RankBytes};
 use crate::pack_dsv41::{compute_stage_layer_range, resolve_pp_partition};
 use crate::pack_dsv41_layers::{emit_rep_bytes, emit_rep_fp16, finalize_and_verify};
 use crate::pack_glm5_layers::{prepare_glm5_head_entries, prepare_glm5_layer_entries};
-use crate::pack_glm5_vision::{GlmVisionSpec, emit_vision_tensors};
+use crate::pack_glm5_vision::{GlmVisionSpec, emit_vision_tensors, planned_vision_tower};
 use crate::pack_qwen4::pack_qwen4_moe::{prepare_moe_or_dense_mlp, write_moe_payload_for_rank};
 use crate::pack_qwen4_aux::{packer_threads, run_ordered_pipeline, write_ranks_parallel};
 use crate::st_reader::RawSafetensorsStore;
@@ -245,6 +245,8 @@ pub fn pack_glm5_stage(
     );
 
     let store = RawSafetensorsStore::open(model_dir)?;
+    // Every stage records the tower the first stage holds: each plans the first stage from it.
+    let vision_tower = planned_vision_tower(&store, &spec)?;
     let frame = StageFrame {
         width: opts.tp,
         pp_size: pp,
@@ -335,6 +337,7 @@ pub fn pack_glm5_stage(
     let elapsed_s = t0.elapsed().as_secs_f64();
     let total_disk_bytes: u64 = stats.iter().map(|s| s.file_bytes).sum();
     let stage_meta = json!({
+        STAGE_INFO_VISION_TOWER: vision_tower,
         "model_arch": spec.arch,
         "model_dir": model_dir.display().to_string(),
         "pp_size": pp,

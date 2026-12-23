@@ -67,6 +67,7 @@ fn run_steps(poison: Option<i32>, layout: Layout) -> Result<Vec<Vec<u32>>> {
             buffers.token_ids(),
             None,
             stream,
+            |_| Ok(()),
             |_layer| match poison {
                 Some(value) => scratch.poison_except_streams(value, stream),
                 None => Ok(()),

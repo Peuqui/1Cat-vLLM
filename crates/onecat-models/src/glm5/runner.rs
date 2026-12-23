@@ -21,6 +21,7 @@ use onecat_plan::{
     ModelFamily, SM70ExecutionPlan, VramBudget, blocks_for_context, glm_max_batch, glm_step_tokens,
     indexer_ring_tokens,
 };
+use onecat_vision::{GlmTowerParams, VisionModelMetadata, VisionTower, VisionWorkspace};
 use onecat_weights::WeightArena;
 use tracing::info;
 
@@ -31,7 +32,9 @@ use super::{
     Glm5Batch, Glm5Head, Glm5HeadCapacity, Glm5LayerSpec, Glm5Stage, Glm5StageCapacity,
     Glm5StageScratch, Glm5StageState,
 };
-use crate::blocks::{AuxTapPlan, AuxTaps, HybridGdnPool, StepDeviceStaging, StepStagingConfig};
+use crate::blocks::{
+    AuxTapPlan, AuxTaps, HybridGdnPool, StepDeviceStaging, StepStagingConfig, VisionBridge,
+};
 use crate::{GraphCaptureDims, SpecProfile};
 
 /// Sizes and policies of a runner, from the execution plan.
@@ -73,6 +76,13 @@ impl Glm5RunnerConfig {
     /// `mtp_steps` draft tokens makes a speculative runner.
     pub fn from_plan(plan: &SM70ExecutionPlan, model_cfg: &ModelConfig) -> Result<Self> {
         let tp = GlmTpDims::new(model_cfg, plan.tp_size())?;
+        // The tower and the rows it hands to the streams live on one card.
+        if plan.stage_layout.own_stage() == 0 && tp.width > 1 && model_cfg.vision_workspace.is_some() {
+            bail!(
+                "the vision tower runs on a first stage of one card, the plan gives it TP{}",
+                tp.width
+            );
+        }
         let max_batch = glm_max_batch(plan.max_concurrency);
         let prefix_slots = if plan.enable_prefix_cache {
             plan.prefix_state.l1_gpu_slots
@@ -122,6 +132,9 @@ pub struct Glm5Runner {
     /// without speculation.
     pub(super) spec_profile: SpecProfile,
     pub(super) head: Option<Glm5Head>,
+    /// The vision tower, on the first stage of a pack that holds it: its embeddings replace the
+    /// text embeddings of the image tokens (`forward_prepared`).
+    pub(super) vision: Option<VisionBridge>,
     pub(super) step_io: StepDeviceStaging,
     /// The device lists of the block copies of `PipelineStage::copy_kv_blocks`.
     pub(super) kv_copy: KvCopyBuffers,
@@ -258,6 +271,7 @@ impl Glm5Runner {
             })
             .transpose()?;
         let head_bytes = vram.take()?;
+        let vision = glm_vision_bridge(&arena, model_cfg, spec.hc.hidden_size, &scratch)?;
 
         // Without an MLA layer no block is ever read or written; the engine's minimum over the
         // stages must not be limited by this one.
@@ -309,6 +323,7 @@ impl Glm5Runner {
             // nothing reads its profile; it is built for the shortest block there is, one draft.
             spec_profile: glm_spec_profile(config.spec_tokens.max(1))?,
             head,
+            vision,
             step_io,
             kv_copy: KvCopyBuffers::alloc(sess, stream)?,
             _arena: arena,
@@ -381,6 +396,58 @@ impl VramLedger {
         self.free = free;
         Ok(taken)
     }
+}
+
+/// The vision tower of a pack that holds one (the first stage's), read against the checkpoint's
+/// configuration files.
+fn glm_vision_bridge(
+    arena: &WeightArena,
+    cfg: &ModelConfig,
+    hidden_size: i32,
+    scratch: &Glm5StageScratch,
+) -> Result<Option<VisionBridge>> {
+    if !onecat_vision::has_glm_vision_weights(arena) {
+        return Ok(None);
+    }
+    let Some(views) = scratch.vision_views() else {
+        bail!(
+            "the pack holds a vision tower but the stage scratch reserves no workspace for it \
+             (the model config has no vision workspace shape)"
+        );
+    };
+    let (model_dir, pack_dir) = (&cfg.sources.model_dir, &cfg.sources.pack_dir);
+    glm_tower_bridge(
+        arena,
+        &VisionModelMetadata::from_model_dirs(model_dir, pack_dir)?,
+        &GlmTowerParams::from_model_dirs(model_dir, pack_dir)?,
+        hidden_size,
+        VisionWorkspace::from_views(views),
+    )
+}
+
+/// The bridge over the GLM tower of `arena` on `workspace`, or `None` for a pack without a tower.
+/// The tower must project to the `hidden_size` values of a text token.
+pub(super) fn glm_tower_bridge(
+    arena: &WeightArena,
+    meta: &VisionModelMetadata,
+    params: &GlmTowerParams,
+    hidden_size: i32,
+    workspace: VisionWorkspace,
+) -> Result<Option<VisionBridge>> {
+    let Some(tower) = VisionTower::from_glm_arena(arena, meta, params)? else {
+        return Ok(None);
+    };
+    if tower.config().text_hidden_size != hidden_size as usize {
+        bail!(
+            "the vision tower projects to {} values per token, the text model has {hidden_size}",
+            tower.config().text_hidden_size
+        );
+    }
+    Ok(Some(VisionBridge::with_tower(
+        tower,
+        workspace,
+        hidden_size,
+    )))
 }
 
 /// The contiguous layers of the stage, from the tensors its arena holds.

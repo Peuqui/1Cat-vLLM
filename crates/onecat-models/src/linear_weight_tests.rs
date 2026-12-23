@@ -13,7 +13,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatQuantLayout, Session, stream_sync};
 use onecat_weights::{LoadOptions, OnecwWriter, WeightArena};
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 const N: usize = 8;
 const K: usize = 64;

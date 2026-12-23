@@ -22,8 +22,8 @@ use onecat_weights::WeightArena;
 
 use super::hc::{FP16, STREAMS, bind_tensor};
 use super::{Glm5HcSpec, Glm5Workspace};
-use crate::LinearWeight;
 use crate::blocks::{LmHeadConfig, LmHeadWeight, UnifiedLmHead};
+use onecat_weights::LinearWeight;
 
 /// Sizes and policies of the head.
 #[derive(Debug, Clone, Copy)]
