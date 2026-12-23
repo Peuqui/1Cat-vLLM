@@ -5,13 +5,18 @@
 // Tensor-parallel prefill over PCIe (host-mesh, no peer-to-peer) spends a large share of its wall
 // time in the per-layer all-reduce. One long prefill chunk is therefore split into two consecutive
 // halves A (first rows) and B (last rows). A runs on the main scratch/stream, B on a private
-// scratch/session/stream. The layers are issued interleaved, `A(i)`, then `B(i)` once `A(i)`'s
-// attention is issued (KV cache, recurrent state of layer `i` are written by A before B reads them),
-// so the reduction of one half overlaps the kernels of the other.
+// scratch/session/stream. The halves are issued interleaved, so the reduction of one half overlaps
+// the kernels of the other, in one of two sequences:
+// - layers (`run_layers`): `A(i)`, then `B(i)` once `A(i)`'s attention is issued (KV cache and
+//   recurrent state of layer `i` are written by A before B reads them); the kernels of the halves
+//   are otherwise free to run side by side.
+// - blocks (`run_blocks`, a block being half a layer): the compute of the two halves strictly
+//   alternates, only the reductions overlap the other half's compute.
 //
 // This module holds everything that does not depend on the model: how a `StepInput` is cut in two,
-// the stream/event choreography and the interleaved layer loop. A model supplies the private runner
-// for half B, the per-half metadata and the layer step (`run_layer(i, after_attention)`).
+// the stream/event choreography and the interleaved loops. A model supplies the private runner for
+// half B, the per-half metadata and the step (`run_layer(i, after_attention)`, or a block with the
+// seam between its compute and its reduction).
 
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -67,16 +72,21 @@ pub(crate) fn split_reserve_bytes(
 
 /// Cuts `input` into halves if it is a plain single-sequence prefill of at least `min_tokens` rows
 /// whose second half fits the partner (`partner_max_tokens`).
+///
+/// `embeds_tokens` says whether the runner turns the step's tokens into rows. Only such a runner
+/// has images to place, which keeps a step with images whole; a pipeline stage that receives its
+/// rows from the stage before finds them in the streams.
 pub(crate) fn plan_split(
     input: &StepInput,
     min_tokens: usize,
     partner_max_tokens: usize,
+    embeds_tokens: bool,
 ) -> Option<SplitPlan> {
     let n = input.num_tokens as usize;
     let plain = input.num_seqs == 1
         && !input.is_pure_decode
         && input.max_q_len == input.num_tokens
-        && input.vision_inputs.is_empty()
+        && (!embeds_tokens || input.vision_inputs.is_empty())
         && input.mrope_positions.is_none()
         && input.lora_adapter_ids.is_empty()
         && input.rope_pos_deltas.is_empty();
@@ -89,10 +99,16 @@ pub(crate) fn plan_split(
         return None;
     }
     let seq_len = *input.seq_lens.first()?;
+    // A step of a pipeline stage carries no slot mapping: it has one entry per row or none.
+    let slot_mapping = if input.slot_mapping.is_empty() {
+        Vec::new()
+    } else {
+        input.slot_mapping[tokens_a..n].to_vec()
+    };
     let step_b = StepInput {
         token_ids: input.token_ids[tokens_a..n].to_vec(),
         positions: input.positions[tokens_a..n].to_vec(),
-        slot_mapping: input.slot_mapping[tokens_a..n].to_vec(),
+        slot_mapping,
         block_table: input.block_table.clone(),
         max_blocks_per_seq: input.max_blocks_per_seq,
         seq_lens: input.seq_lens.clone(),
@@ -262,6 +278,144 @@ fn then_always<T>(
     }
 }
 
+/// One of the two micro-batches of a split.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Half {
+    A,
+    B,
+}
+
+/// The cancel checkpoints of an interleaved loop: one before every index and one before the head.
+trait Pacing {
+    fn before(&mut self, index: usize) -> Result<bool>;
+    fn after(&mut self, index: usize) -> Result<()>;
+    fn before_head(&mut self, count: usize) -> bool;
+}
+
+/// The pacer of the step on the main stream.
+struct StreamPacing<'p, 'c> {
+    pacer: &'p mut LayerCancelPacer<'c>,
+    stream: OnecatStream,
+}
+
+impl Pacing for StreamPacing<'_, '_> {
+    fn before(&mut self, index: usize) -> Result<bool> {
+        self.pacer.before_layer(index)
+    }
+
+    fn after(&mut self, index: usize) -> Result<()> {
+        self.pacer.after_layer(index, self.stream)
+    }
+
+    fn before_head(&mut self, count: usize) -> bool {
+        self.pacer.check_before_head(count)
+    }
+}
+
+/// Issues `issue(0..count)` between the cancel checkpoints of a single pass. Returns `false` when
+/// cooperatively aborted, at an index or before the head.
+fn paced_loop(
+    count: usize,
+    pacing: &mut impl Pacing,
+    mut issue: impl FnMut(usize) -> Result<()>,
+) -> Result<bool> {
+    for index in 0..count {
+        if pacing.before(index)? {
+            return Ok(false);
+        }
+        issue(index)?;
+        pacing.after(index)?;
+    }
+    Ok(!pacing.before_head(count))
+}
+
+/// The events by which the halves of the block sequence hand the compute to each other.
+#[cfg(test)]
+trait ComputeHandover {
+    /// Records the event of `done` on the stream of `done`.
+    fn record(&self, done: Half) -> Result<()>;
+    /// Makes the stream of `waiting` wait for the event of `done` as last recorded.
+    fn wait(&self, waiting: Half, done: Half) -> Result<()>;
+}
+
+/// Issues block `block` of `half`. `run` reports the seam between the block's compute and its
+/// reduction, exactly once; there the other half's stream is put behind the compute.
+#[cfg(test)]
+fn issue_to_seam(
+    handover: &impl ComputeHandover,
+    (half, other): (Half, Half),
+    block: usize,
+    run: &mut impl FnMut(usize, &mut dyn FnMut() -> Result<()>) -> Result<()>,
+) -> Result<()> {
+    let mut reports = 0;
+    run(block, &mut || {
+        reports += 1;
+        if reports == 1 {
+            handover.record(half)?;
+            handover.wait(other, half)?;
+        }
+        Ok(())
+    })?;
+    if reports != 1 {
+        anyhow::bail!(
+            "block {block} of half {half:?} reported the end of its compute {reports} times \
+             instead of once"
+        );
+    }
+    Ok(())
+}
+
+/// The block sequence of `SplitSync::run_blocks`, apart from the streams.
+#[cfg(test)]
+fn alternate_blocks(
+    num_blocks: usize,
+    pacing: &mut impl Pacing,
+    handover: &impl ComputeHandover,
+    mut run_a: impl FnMut(usize, &mut dyn FnMut() -> Result<()>) -> Result<()>,
+    mut run_b: impl FnMut(usize, &mut dyn FnMut() -> Result<()>) -> Result<()>,
+) -> Result<bool> {
+    paced_loop(num_blocks, pacing, |block| {
+        issue_to_seam(handover, (Half::A, Half::B), block, &mut run_a)?;
+        issue_to_seam(handover, (Half::B, Half::A), block, &mut run_b)
+    })
+}
+
+/// The handover on the streams of a split.
+#[cfg(test)]
+struct SplitStreams<'a> {
+    sync: &'a SplitSync,
+    stream_a: OnecatStream,
+}
+
+#[cfg(test)]
+impl SplitStreams<'_> {
+    fn stream(&self, half: Half) -> OnecatStream {
+        match half {
+            Half::A => self.stream_a,
+            Half::B => self.sync.stream_b,
+        }
+    }
+
+    fn event(&self, half: Half) -> &Event {
+        match half {
+            Half::A => &self.sync.a_computed,
+            Half::B => &self.sync.b_computed,
+        }
+    }
+}
+
+#[cfg(test)]
+impl ComputeHandover for SplitStreams<'_> {
+    fn record(&self, done: Half) -> Result<()> {
+        Ok(self.event(done).record(self.stream(done))?)
+    }
+
+    fn wait(&self, waiting: Half, done: Half) -> Result<()> {
+        ops_mem::stream_wait_event(self.stream(waiting), self.event(done))
+    }
+}
+
 /// Events of half B, and the stream it runs on: the compute stream of the partner session, so the
 /// copy path of the partner communicator sees one issuing stream for the life of the session (every
 /// further stream would take one of its few slots for good). Every runner and buffer of half B is
@@ -270,6 +424,10 @@ pub(crate) struct SplitSync {
     layer_done_a: Vec<Event>,
     prep_ready: Event,
     b_done: Event,
+    #[cfg(test)]
+    a_computed: Event,
+    #[cfg(test)]
+    b_computed: Event,
     stream_b: OnecatStream,
     // Dropped last: every object above was created from this session. The lease hands the partner
     // back to the rank worker.
@@ -286,6 +444,10 @@ impl SplitSync {
             layer_done_a,
             prep_ready: Event::new(&partner.sess, false)?,
             b_done: Event::new(&partner.sess, false)?,
+            #[cfg(test)]
+            a_computed: Event::new(&partner.sess, false)?,
+            #[cfg(test)]
+            b_computed: Event::new(&partner.sess, false)?,
             stream_b,
             partner,
         })
@@ -324,10 +486,7 @@ impl SplitSync {
         mut run_a: impl FnMut(usize, &mut dyn FnMut() -> Result<()>) -> Result<()>,
         mut run_b: impl FnMut(usize) -> Result<()>,
     ) -> Result<bool> {
-        for i in 0..num_layers {
-            if pacer.before_layer(i)? {
-                return Ok(false);
-            }
+        paced_loop(num_layers, &mut StreamPacing { pacer, stream }, |i| {
             // B's layer `i` only needs A's attention of layer `i`, so it runs while A's reductions
             // and MLP of the same layer are still in flight.
             run_a(i, &mut || {
@@ -335,10 +494,40 @@ impl SplitSync {
                 ops_mem::stream_wait_event(self.stream_b, &self.layer_done_a[i])?;
                 Ok(())
             })?;
-            run_b(i)?;
-            pacer.after_layer(i, stream)?;
-        }
-        Ok(!pacer.check_before_head(num_layers))
+            run_b(i)
+        })
+    }
+
+    /// Issues the blocks (half layers: attention or feed-forward) of both halves in forced
+    /// alternation: B's block `b` waits for the compute of A's block `b`, and A's block `b + 1`
+    /// waits for the compute of B's block `b`. `run_a(b, computed)` and `run_b(b, computed)` must
+    /// call `computed` exactly once, after the block's compute is issued and before its all-reduce,
+    /// so one half's reduction overlaps the other half's compute. Returns `false` when
+    /// cooperatively aborted via the pacer, at a block or before the head.
+    ///
+    /// The order is stricter than that of `run_layers`, and no faster, for models that need it:
+    /// halves that share one scratch arena must never compute at the same time, and ranks that
+    /// each run the collective kernels of both halves in one fixed order cannot wait for each other
+    /// with both of their cards filled.
+    #[cfg(test)]
+    pub(crate) fn run_blocks(
+        &self,
+        num_blocks: usize,
+        pacer: &mut LayerCancelPacer<'_>,
+        stream: OnecatStream,
+        run_a: impl FnMut(usize, &mut dyn FnMut() -> Result<()>) -> Result<()>,
+        run_b: impl FnMut(usize, &mut dyn FnMut() -> Result<()>) -> Result<()>,
+    ) -> Result<bool> {
+        alternate_blocks(
+            num_blocks,
+            &mut StreamPacing { pacer, stream },
+            &SplitStreams {
+                sync: self,
+                stream_a: stream,
+            },
+            run_a,
+            run_b,
+        )
     }
 
     /// Runs `issue`, which queues the work of half B, and makes the main stream wait for half B

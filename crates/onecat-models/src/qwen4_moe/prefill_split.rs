@@ -110,7 +110,13 @@ impl Qwen4MoeRank {
     /// Called at the end of `prepare_step`: arms the micro-batch split for this step or clears it.
     pub(super) fn prepare_prefill_split(&mut self, input: &StepInput) {
         if let Some(split) = self.split.as_mut() {
-            split.pending = plan_split(input, split.min_tokens, split.partner.max_chunk_tokens());
+            // This runner is never a later pipeline stage: it embeds the tokens of the step.
+            split.pending = plan_split(
+                input,
+                split.min_tokens,
+                split.partner.max_chunk_tokens(),
+                true,
+            );
         }
     }
 
