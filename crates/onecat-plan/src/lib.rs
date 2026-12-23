@@ -31,6 +31,8 @@ mod glm_scratch_layout_tests;
 mod glm_scratch_steps;
 #[cfg(test)]
 mod glm_scratch_steps_tests;
+#[cfg(test)]
+mod glm_split_plan_tests;
 mod glm_split_scratch;
 #[cfg(test)]
 mod glm_split_scratch_tests;

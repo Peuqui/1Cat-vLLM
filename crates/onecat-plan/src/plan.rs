@@ -478,8 +478,8 @@ impl SM70ExecutionPlan {
             short.validate(resolved_prefill_chunk)?;
         }
         scheduler.validate_prefill_overlap(
-            config.tp_size(),
-            config.pp_size(),
+            &config.stage_layout,
+            model_cfg,
             dcp_size,
             budget.prefill_lane.enabled,
             resolved_prefill_chunk,

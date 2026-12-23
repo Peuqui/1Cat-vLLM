@@ -8,7 +8,9 @@
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::prefill_halves::{split_head_rows, split_reduces_on_copy_engines};
 use crate::short_prompt_chunking::ShortPromptChunking;
+use crate::{ModelConfig, StageLayout};
 
 /// Waiting-queue request ordering strategy (SGLang `--schedule-policy`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -273,13 +275,15 @@ impl SchedulerPolicyConfig {
 
     /// Rejects a `prefill_overlap_min_tokens` that could not take effect for this layout, instead of
     /// accepting a switch that silently does nothing. The overlap is verified for tensor parallelism
-    /// of two ranks, without pipeline stages, without decode context parallelism and without the
-    /// Mini-PD prefill lane (which runs on NVLink groups); everything else is rejected until it is
-    /// measured.
+    /// of two ranks, without decode context parallelism and without the Mini-PD prefill lane (which
+    /// runs on NVLink groups); everything else is rejected until it is measured. With pipeline
+    /// stages (`--pp > 1`) the family's stages have to split (`pp_stage_splits_prefill`): every
+    /// stage of two cards splits its steps, a stage of one card runs them in one pass, and since
+    /// such a stage runs the block sequence, `min_tokens` must be long enough for the copy path.
     pub fn validate_prefill_overlap(
         &self,
-        tp_size: usize,
-        pp_size: usize,
+        layout: &StageLayout,
+        model_cfg: &ModelConfig,
         dcp_size: usize,
         prefill_lane_enabled: bool,
         prefill_chunk: usize,
@@ -294,11 +298,17 @@ impl SchedulerPolicyConfig {
                  so that a chunk gives two halves of whole 64-row blocks (got {min_tokens})"
             );
         }
-        if tp_size < 2 {
-            bail!("--prefill-overlap-min-tokens {min_tokens} needs tensor parallelism (--tp > 1)");
+        let staged = layout.num_stages() > 1;
+        if staged && !model_cfg.family.capabilities().pp_stage_splits_prefill {
+            bail!(
+                "--prefill-overlap-min-tokens {min_tokens} is not supported with --pp > 1 for {}: \
+                 its pipeline stages cannot split a prefill step",
+                model_cfg.family.as_str()
+            );
         }
-        if pp_size > 1 {
-            bail!("--prefill-overlap-min-tokens {min_tokens} is not supported with --pp > 1");
+        let widest = layout.widths().iter().copied().max().unwrap_or(1);
+        if widest < 2 {
+            bail!("--prefill-overlap-min-tokens {min_tokens} needs tensor parallelism (--tp > 1)");
         }
         if dcp_size > 1 {
             bail!(
@@ -306,9 +316,9 @@ impl SchedulerPolicyConfig {
                  parallelism (dcp {dcp_size})"
             );
         }
-        if tp_size > 2 {
+        if widest > 2 {
             bail!(
-                "--prefill-overlap-min-tokens {min_tokens} is verified with --tp 2 only (got --tp {tp_size})"
+                "--prefill-overlap-min-tokens {min_tokens} is verified with --tp 2 only (got --tp {widest})"
             );
         }
         if prefill_lane_enabled {
@@ -323,6 +333,15 @@ impl SchedulerPolicyConfig {
                  ({prefill_chunk} tokens), so no chunk would ever split"
             );
         }
+        if staged && !split_reduces_on_copy_engines(min_tokens, model_cfg.hidden_size) {
+            bail!(
+                "--prefill-overlap-min-tokens {min_tokens} is too short for a hidden size of {}: \
+                 the first half of {} rows would not reach the 1 MiB from which an all-reduce runs \
+                 on the copy engines, which both halves of a split stage need",
+                model_cfg.hidden_size,
+                split_head_rows(min_tokens)
+            );
+        }
         Ok(())
     }
 }
@@ -330,6 +349,7 @@ impl SchedulerPolicyConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::{deepseek_config, glm_config};
 
     #[test]
     fn defaults_and_parsers_match_sglang_contracts() {
@@ -441,32 +461,22 @@ mod tests {
             prefill_overlap_min_tokens: min_tokens,
             ..SchedulerPolicyConfig::default()
         };
+        // A family whose pipeline stages cannot split.
+        let other = deepseek_config().unwrap();
+        let check = |cfg: SchedulerPolicyConfig, tp, pp, dcp, lane, chunk| {
+            let layout = StageLayout::uniform(tp, pp).unwrap();
+            cfg.validate_prefill_overlap(&layout, &other, dcp, lane, chunk)
+        };
         let reject = |cfg: SchedulerPolicyConfig, tp, pp, dcp, chunk| {
-            cfg.validate_prefill_overlap(tp, pp, dcp, false, chunk)
+            check(cfg, tp, pp, dcp, false, chunk)
                 .unwrap_err()
                 .to_string()
         };
         // Off is accepted everywhere; a usable value on tensor parallelism is accepted.
-        assert!(
-            with(0)
-                .validate_prefill_overlap(1, 1, 1, false, 4096)
-                .is_ok()
-        );
-        assert!(
-            with(0)
-                .validate_prefill_overlap(4, 1, 1, true, 4096)
-                .is_ok()
-        );
-        assert!(
-            with(2048)
-                .validate_prefill_overlap(2, 1, 1, false, 4096)
-                .is_ok()
-        );
-        assert!(
-            with(128)
-                .validate_prefill_overlap(2, 1, 1, false, 4096)
-                .is_ok()
-        );
+        assert!(check(with(0), 1, 1, 1, false, 4096).is_ok());
+        assert!(check(with(0), 4, 1, 1, true, 4096).is_ok());
+        assert!(check(with(2048), 2, 1, 1, false, 4096).is_ok());
+        assert!(check(with(128), 2, 1, 1, false, 4096).is_ok());
         // 1..=127 gives no two aligned halves.
         for value in [1, 63, 127] {
             assert!(reject(with(value), 2, 1, 1, 4096).contains("at least 128"));
@@ -476,11 +486,39 @@ mod tests {
         assert!(reject(with(2048), 4, 1, 2, 4096).contains("decode context parallelism"));
         // Not measured beyond two ranks and next to the Mini-PD lane: rejected, never ignored.
         assert!(reject(with(2048), 4, 1, 1, 4096).contains("--tp 2 only"));
-        let lane = with(2048)
-            .validate_prefill_overlap(2, 1, 1, true, 4096)
+        let lane = check(with(2048), 2, 1, 1, true, 4096)
             .unwrap_err()
             .to_string();
         assert!(lane.contains("Mini-PD prefill lane"), "{lane}");
         assert!(reject(with(8192), 2, 1, 1, 4096).contains("larger than the prefill chunk"));
+    }
+
+    #[test]
+    fn pipeline_stages_that_can_split_take_the_switch_from_256_rows() {
+        let glm = glm_config().unwrap();
+        let check = |widths: &str, min_tokens: usize| {
+            let cfg = SchedulerPolicyConfig {
+                prefill_overlap_min_tokens: min_tokens,
+                ..SchedulerPolicyConfig::default()
+            };
+            let layout = StageLayout::parse(widths).unwrap();
+            cfg.validate_prefill_overlap(&layout, &glm, 1, false, 4096)
+                .map_err(|err| err.to_string())
+        };
+        // Stages of one card run in one pass beside the ones that split.
+        for widths in ["1,2,2", "2,2,1", "2,2"] {
+            assert_eq!(check(widths, 256), Ok(()), "{widths}");
+        }
+        assert!(
+            check("1,1,1", 2048)
+                .unwrap_err()
+                .contains("tensor parallelism")
+        );
+        assert!(check("1,2,4", 2048).unwrap_err().contains("--tp 2 only"));
+        // 4096 values of 2 bytes: a half needs 128 rows to reach 1 MiB, so a step needs 256.
+        for min_tokens in [128, 255] {
+            let err = check("1,2,2", min_tokens).unwrap_err();
+            assert!(err.contains("copy engines"), "{min_tokens}: {err}");
+        }
     }
 }
