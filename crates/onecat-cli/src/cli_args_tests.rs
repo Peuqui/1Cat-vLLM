@@ -694,6 +694,15 @@ fn scheduler_policy_of(
 }
 
 #[test]
+fn the_copy_path_flag_is_off_by_default_and_parses_on_every_scheduler_command() {
+    for command in ["serve", "plan", "bench"] {
+        assert!(!scheduler_policy_of(command, &[]).unwrap().comm_copy_path);
+        let on = scheduler_policy_of(command, &["--comm-copy-path"]).unwrap();
+        assert!(on.comm_copy_path, "{command}");
+    }
+}
+
+#[test]
 fn short_prompt_flags_are_off_by_default_and_parse_on_every_scheduler_command() {
     for command in ["serve", "plan", "bench"] {
         let default = scheduler_policy_of(command, &[]).unwrap();

@@ -180,6 +180,10 @@ pub struct SchedulerPolicyConfig {
     /// Smaller prefill chunks for short prompts (`None`: every prompt uses `--prefill-chunk`).
     #[serde(default)]
     pub short_prompt_chunking: Option<ShortPromptChunking>,
+    /// All-reduces of a pipeline stage over the copy engines (`onecat_comm_set_copy_path`)
+    /// instead of the SM kernels.
+    #[serde(default)]
+    pub comm_copy_path: bool,
 }
 
 fn default_schedule_conservativeness() -> f32 {
@@ -206,6 +210,7 @@ impl Default for SchedulerPolicyConfig {
             compact_prefill_lane: false,
             auto_l2_state_pool: true,
             short_prompt_chunking: None,
+            comm_copy_path: false,
         }
     }
 }
@@ -228,6 +233,18 @@ impl SchedulerPolicyConfig {
             bail!(
                 "--prefix-state-vram-ratio must be in [{MIN_PREFIX_STATE_VRAM_RATIO}, {MAX_PREFIX_STATE_VRAM_RATIO}] (got {})",
                 self.prefix_state_vram_ratio
+            );
+        }
+        Ok(())
+    }
+
+    /// `validate`, and the knobs that depend on the number of pipeline stages.
+    pub fn validate_for_stages(&self, pp_size: usize) -> Result<()> {
+        self.validate()?;
+        if self.comm_copy_path && pp_size <= 1 {
+            bail!(
+                "--comm-copy-path needs --pp > 1: only the pipeline stages switch their \
+                 all-reduces to the copy engines"
             );
         }
         Ok(())
@@ -326,5 +343,19 @@ mod tests {
             ..SchedulerPolicyConfig::default()
         };
         assert!(edge.validate().is_ok());
+    }
+
+    #[test]
+    fn the_copy_path_is_off_by_default_and_needs_a_pipeline() {
+        let off = SchedulerPolicyConfig::default();
+        assert!(!off.comm_copy_path);
+        assert!(off.validate_for_stages(1).is_ok());
+        let on = SchedulerPolicyConfig {
+            comm_copy_path: true,
+            ..off
+        };
+        let err = on.validate_for_stages(1).unwrap_err().to_string();
+        assert!(err.contains("--comm-copy-path needs --pp > 1"), "{err}");
+        assert!(on.validate_for_stages(2).is_ok());
     }
 }

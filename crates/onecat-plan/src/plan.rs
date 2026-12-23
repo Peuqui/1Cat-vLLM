@@ -111,7 +111,7 @@ impl SM70ExecutionPlan {
         scheduler: SchedulerPolicyConfig,
         backend: &BackendInfo,
     ) -> Result<Self> {
-        scheduler.validate()?;
+        scheduler.validate_for_stages(config.pp_size())?;
         if config.pp_size() > 1 && !model_cfg.family.supports_pipeline_parallel() {
             bail!(
                 "pipeline parallelism (pp_size={}) is not supported for model family {} (use pp_size=1)",

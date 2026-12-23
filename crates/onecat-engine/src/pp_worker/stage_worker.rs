@@ -255,6 +255,17 @@ impl LocalPpStagePool {
         // After the groups exist and before any weight loads: a stage the family cannot run
         // on these cards fails here, not in its first prefill.
         check_stage_devices(model_cfg, &devices)?;
+        if plan.scheduler.comm_copy_path {
+            // Every rank of a group switches here, before any rank thread issues a collective.
+            for comm in tp_comms.iter().flatten() {
+                comm.set_copy_path(true)?;
+            }
+            info!(
+                pp_stage = config.pp_stage(),
+                collectives = tp_comms.iter().flatten().count(),
+                "routing the all-reduces of the stage over the copy engines"
+            );
+        }
 
         // Rank 0 initializes dedicated per-link 2-rank IB NCCL communicators on dedicated
         // high-priority `pp_recv_stream` and `pp_send_stream` (100% full-duplex IB overlap!).

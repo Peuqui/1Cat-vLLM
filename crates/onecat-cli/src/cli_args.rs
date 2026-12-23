@@ -88,6 +88,11 @@ pub(crate) struct SchedulerCliArgs {
     /// pieces; needs --short-prompt-chunk.
     #[arg(long)]
     pub(crate) short_prompt_threshold: Option<usize>,
+    /// Move the all-reduces of the pipeline stages over the copy engines instead of the SM
+    /// kernels (groups without NVLink peer access). Needs --pp > 1; a stage of one card has no
+    /// collective.
+    #[arg(long)]
+    pub(crate) comm_copy_path: bool,
 }
 
 impl SchedulerCliArgs {
@@ -123,6 +128,7 @@ impl SchedulerCliArgs {
                 self.short_prompt_chunk,
                 self.short_prompt_threshold,
             )?,
+            comm_copy_path: self.comm_copy_path,
         };
         cfg.validate()?;
         Ok(cfg)

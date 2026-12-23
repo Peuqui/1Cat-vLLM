@@ -113,3 +113,21 @@ fn without_the_setting_the_plan_names_none() {
     assert_eq!(plan.scheduler.short_prompt_chunking, None);
     assert!(plan.manifest_string().contains("short_prompt_chunk=off"));
 }
+
+#[test]
+fn the_copy_path_fails_a_plan_without_a_pipeline() {
+    let copy_path = SchedulerPolicyConfig {
+        comm_copy_path: true,
+        ..policy(None)
+    };
+    let err = SM70ExecutionPlan::resolve_with_scheduler_config(
+        &config(),
+        &two_16gb_v100s(),
+        &qwen35_dense_cfg(),
+        false,
+        copy_path,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("--comm-copy-path needs --pp > 1"), "{err}");
+}
