@@ -27,6 +27,9 @@ pub struct SkinnyMoeCommonArgs {
     /// Router scratch of this runner (`moe_router_scratch_bytes`, zero at allocation).
     pub router_scratch: DeviceMutPtr,
     pub router_scratch_bytes: usize,
+    /// W2 arrival counters of this runner (`moe_skinny_w2_counter_bytes`, zero at allocation).
+    pub w2_counters: DeviceMutPtr,
+    pub w2_counter_bytes: usize,
     /// `[num_tokens, shared_inter]` FP16 shared-expert SwiGLU activations.
     pub shared_act: DeviceMutPtr,
     /// `[hidden_size, shared_inter]` FP16 shared-expert down weight.
@@ -171,6 +174,8 @@ pub fn run_skinny_fp8_single_pass(
         inter_size: args.inter_size,
         top_k: args.top_k,
         num_experts: args.num_experts,
+        tile_counters: args.w2_counters.as_mut_ptr(),
+        tile_counter_bytes: args.w2_counter_bytes,
     };
     if direct_hcx_push && !args.p2p_ll_handle.is_null() {
         ops_moe::moe_skinny_fp8_w2_fused_hcx(&w2_desc, stream)
@@ -241,6 +246,8 @@ pub fn run_skinny_nvfp4_single_pass(
             top_k: args.top_k,
             num_experts: args.num_experts,
             vec4_packed: w.vec4_interleaved,
+            tile_counters: args.w2_counters.as_mut_ptr(),
+            tile_counter_bytes: args.w2_counter_bytes,
         },
         stream,
     )

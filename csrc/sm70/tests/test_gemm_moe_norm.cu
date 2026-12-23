@@ -2911,7 +2911,11 @@ bool test_nvfp4_skinny_and_grouped_moe(OnecatSession sess,
         w13.vec4_interleaved = true;
         CHECK_OK(onecat_moe_skinny_nvfp4_w13_swiglu(&w13, stream));
 
+        DevBuf d_counters(sess, onecat_moe_skinny_w2_counter_bytes(H, I, top_k));
+        CHECK_OK(onecat_memset_async(d_counters.ptr, 0, d_counters.bytes, stream));
         OnecatMoeSkinnyNvfp4W2Desc w2{};
+        w2.tile_counters = d_counters.ptr;
+        w2.tile_counter_bytes = d_counters.bytes;
         w2.inter_slots = d_inter.ptr;
         w2.w2_qcodes = d_w2_v4.ptr;
         w2.w2_qscales = d_s2_v4.ptr;
@@ -3580,7 +3584,11 @@ bool test_qwen4_and_flashnext_singlepass_moe_m512(OnecatSession sess,
         w13.vec4_interleaved = true;
         CHECK_OK(onecat_moe_skinny_nvfp4_w13_swiglu(&w13, stream));
 
+        DevBuf d_counters(sess, onecat_moe_skinny_w2_counter_bytes(H, I, K));
+        CHECK_OK(onecat_memset_async(d_counters.ptr, 0, d_counters.bytes, stream));
         OnecatMoeSkinnyNvfp4W2Desc w2{};
+        w2.tile_counters = d_counters.ptr;
+        w2.tile_counter_bytes = d_counters.bytes;
         w2.inter_slots = d_inter.ptr;
         w2.w2_qcodes = d_w2_v4.ptr;
         w2.w2_qscales = d_s2_v4.ptr;
@@ -3833,7 +3841,11 @@ bool test_qwen4_and_flashnext_singlepass_moe_m512(OnecatSession sess,
         w13.swiglu_limit = 0.0f;
         CHECK_OK(onecat_moe_skinny_fp8_w13_silu(&w13, stream));
 
+        DevBuf d_counters(sess, onecat_moe_skinny_w2_counter_bytes(H, I, K));
+        CHECK_OK(onecat_memset_async(d_counters.ptr, 0, d_counters.bytes, stream));
         OnecatMoeSkinnyW2Desc w2{};
+        w2.tile_counters = d_counters.ptr;
+        w2.tile_counter_bytes = d_counters.bytes;
         w2.inter_slots = d_inter.ptr;
         w2.w2_qcodes = d_w2_q.ptr;
         w2.w2_scales_f16 = d_s2_f16.ptr;

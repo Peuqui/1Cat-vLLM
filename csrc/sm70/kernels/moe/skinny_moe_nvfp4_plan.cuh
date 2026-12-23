@@ -9,6 +9,8 @@
 
 #include <cuda_runtime.h>
 
+#include "skinny_moe_common.cuh"
+
 namespace onecat::sm70::skinny_moe_detail {
 namespace {  // internal linkage: the library and the test each hold their copy
 
@@ -56,10 +58,15 @@ __device__ __forceinline__ int warp_inclusive_scan(int v) {
 // the empty groups in between (offset = where the second window starts).
 // Each window reads its own `gids + start`, `goff + start`; the order of the selections inside a
 // group and the summation order of the later stages do not depend on the split.
+//
+// `w2_counters` are the arrival counters of the one-launch W2 that follows in the same call (0 tiles:
+// none; at most kPlanThreads). They lie in the workspace, which other ops write, so every call clears
+// them here.
 __global__ __launch_bounds__(kPlanThreads, 2) void moe_nvfp4_compact_plan_kernel(
     const int32_t* __restrict__ expert_ids, int32_t* __restrict__ counts,
     int32_t* __restrict__ perm, int32_t* __restrict__ gids,
-    int32_t* __restrict__ goff, int S, int E, int max_groups, PlanLayout layout) {
+    int32_t* __restrict__ goff, int S, int E, int max_groups, PlanLayout layout,
+    uint32_t* __restrict__ w2_counters, int w2_tiles) {
   __shared__ int s_warp_groups[kPlanThreads / 32];
   __shared__ int s_warp_selections[kPlanThreads / 32];
   __shared__ int s_second_begin;
@@ -68,6 +75,7 @@ __global__ __launch_bounds__(kPlanThreads, 2) void moe_nvfp4_compact_plan_kernel
   const int lane = tid & 31;
   const int warp = tid >> 5;
   for (int e = tid; e < E; e += kPlanThreads) counts[e] = 0;
+  if (tid < w2_tiles) w2_counters[tid * kTileCounterStride] = 0u;
   __syncthreads();
   for (int i = tid; i < S; i += kPlanThreads) {
     const int e = __ldg(expert_ids + i);

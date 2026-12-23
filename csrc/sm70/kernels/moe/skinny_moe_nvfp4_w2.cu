@@ -3,7 +3,7 @@
 // 1Cat-vLLM 2.1.0 — L2 Native NVFP4 Skinny W2 & Grouped MoE Forward (SM70).
 // Covers:
 //   - M <= 8 flagship (H=2048, I=128, K=8) & Flash-Next (H=2560, I=160, K=10)
-//     1-kernel fused W2 + shared + DirectHcxPush (450 KiB scratch)
+//     1-kernel fused W2 + shared + DirectHcxPush
 //   - M = 9..512 (and generic shapes) workspace-backed ZERO-ATOMIC
 //     single-pass W2 (16-row weight reuse + HMMA884 shared) + parallel multi-warp
 //     reduction (+ DirectHcxPush for M <= 64; ZERO static M64 globals!)
@@ -51,6 +51,10 @@ using onecat::sm70::skinny_moe_detail::kPlanThreads;
 using onecat::sm70::skinny_moe_detail::moe_nvfp4_compact_plan_kernel;
 using onecat::sm70::skinny_moe_detail::plan_second_window_begin;
 using onecat::sm70::skinny_moe_detail::PlanLayout;
+using onecat::sm70::skinny_moe_detail::kTileCounterStride;
+using onecat::sm70::skinny_moe_detail::one_launch_w2_memory;
+using onecat::sm70::skinny_moe_detail::OneLaunchW2Memory;
+using onecat::sm70::skinny_moe_detail::tile_counter_bytes;
 using onecat::sm70::skinny_moe_detail::launch_skinny_moe_w2_ws_reduce;
 using onecat::sm70::skinny_moe_detail::skinny_moe_w2_shared_expert_ws_block;
 using onecat::sm70::skinny_moe_detail::w2_add_h2_u4;
@@ -63,13 +67,9 @@ using onecat::sm70::skinny_moe_detail::w2_st_cg_u4;
 using onecat::sm70::skinny_moe_detail::w2_st_vol_u4;
 
 // ============================================================================
-// 1. M <= 8 Ultra-Low-Latency 1-Kernel Fused W2 (Tiny 450 KiB Scratch)
+// 1. M <= 8 Ultra-Low-Latency 1-Kernel Fused W2 (caller workspace + counters)
 //    Covers BOTH Qwen4 (H=2048, I=128, K=8) & Flash-Next (H=2560, I=160, K=10).
 // ============================================================================
-
-__device__ __align__(128) half g_nvfp4_w2_m8_y[80][80][32];
-__device__ __align__(128) half g_nvfp4_w2_m8_sh[80][8][32];
-__device__ __align__(128) unsigned g_nvfp4_w2_m8_done[80][32];
 
 template <bool Vec4, bool DirectHcxPush, int kHidden, int kInter, int kTopK>
 __global__ __launch_bounds__(128, 6)
@@ -85,16 +85,16 @@ void skinny_moe_nvfp4_w2_fused_m8_kernel(
     const half* __restrict__ shared_gate_w, half* __restrict__ out, int tokens,
     int max_groups, uint4* __restrict__ hcx_ar_p1,
     uint4* __restrict__ hcx_ar_p2, uint4* __restrict__ hcx_ar_p3,
-    const uint32_t* __restrict__ hcx_seq, int hcx_rank) {
-  static_assert((kHidden % 256) == 0 && (kHidden / 32) <= 80,
-                "kHidden must be a multiple of 256 and <= 2560");
+    const uint32_t* __restrict__ hcx_seq, int hcx_rank,
+    OneLaunchW2Memory memory) {
+  static_assert((kHidden % 256) == 0,
+                "kHidden must be a multiple of 256");
   static_assert((kInter % 16) == 0, "kInter must be a multiple of 16");
   static_assert(kTopK == 8 || kTopK == 10, "kTopK must be 8 or 10");
   constexpr int kWP = 4;
   constexpr int kNc = kHidden / 32;          // 64 (H=2048) or 80 (H=2560)
   constexpr int kGateSteps = kHidden / 256;  // 8 (H=2048) or 10 (H=2560)
   constexpr int kInterG = kInter / 16;       // 8 (I=128) or 10 (I=160)
-  constexpr int kMaxSlots = 8 * kTopK;       // 64 (K=8) or 80 (K=10)
   __shared__ __align__(16) half s_y[kWP][8][32];
   __shared__ half s_gate[8];
 
@@ -104,6 +104,9 @@ void skinny_moe_nvfp4_w2_fused_m8_kernel(
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
   const int tile = static_cast<int>(blockIdx.x) * kWP + warp;
   const bool has_shared = (shared_act != nullptr && shared_down_w != nullptr);
+  const int slots = tokens * kTopK;
+  half* const tile_slots = memory.slots + tile * slots * 32;
+  half* const tile_shared = memory.shared + tile * tokens * 32;
   unsigned my_inc = 0u;
 
   if (blockIdx.y == 0) {
@@ -174,7 +177,7 @@ void skinny_moe_nvfp4_w2_fused_m8_kernel(
       __syncwarp();
       if (lane < tokens * 4) {
         const int tok = lane >> 2, c8 = (lane & 3) * 8;
-        w2_st_cg_u4(&g_nvfp4_w2_m8_sh[tile][tok][c8],
+        w2_st_cg_u4(tile_shared + tok * 32 + c8,
                     *reinterpret_cast<const uint4*>(&s_y[warp][tok][c8]));
       }
     }
@@ -200,9 +203,9 @@ void skinny_moe_nvfp4_w2_fused_m8_kernel(
       const int out_r = lane >> 2;
       const int out_sl = __shfl_sync(0xFFFFFFFFu, my_sl,
                                      (out_r & 3) | ((out_r & 4) << 2));
-      if (out_r < cnt && out_sl >= 0 && out_sl < kMaxSlots) {
+      if (out_r < cnt && out_sl >= 0 && out_sl < slots) {
         const int c8 = (lane & 3) * 8;
-        w2_st_cg_u4(&g_nvfp4_w2_m8_y[tile][out_sl][c8],
+        w2_st_cg_u4(tile_slots + out_sl * 32 + c8,
                     *reinterpret_cast<const uint4*>(&s_y[warp][out_r][c8]));
       }
       __syncwarp();
@@ -216,7 +219,7 @@ void skinny_moe_nvfp4_w2_fused_m8_kernel(
   unsigned flag = 0u, page4 = 0u;
   if (lane == 0) {
     const unsigned target = static_cast<unsigned>(__ldg(goff + max_groups) + 1);
-    unsigned* cptr = &g_nvfp4_w2_m8_done[tile][0];
+    unsigned* cptr = memory.counters + tile * kTileCounterStride;
     const bool last = (atomicAdd(cptr, my_inc) + my_inc == target);
     if (last) {
       w2_st_cg_u32(cptr, 0u);
@@ -242,21 +245,21 @@ void skinny_moe_nvfp4_w2_fused_m8_kernel(
           __ldg(reinterpret_cast<const float4*>(topk_weights + sb));
       const float4 tw1 =
           __ldg(reinterpret_cast<const float4*>(topk_weights + sb + 4));
-      w2_fma8_u4(acc, w2_ld_cg_u4_novol(&g_nvfp4_w2_m8_y[tile][sb + 0][c8]),
+      w2_fma8_u4(acc, w2_ld_cg_u4_novol(tile_slots + (sb + 0) * 32 + c8),
                  tw0.x);
-      w2_fma8_u4(acc, w2_ld_cg_u4_novol(&g_nvfp4_w2_m8_y[tile][sb + 1][c8]),
+      w2_fma8_u4(acc, w2_ld_cg_u4_novol(tile_slots + (sb + 1) * 32 + c8),
                  tw0.y);
-      w2_fma8_u4(acc, w2_ld_cg_u4_novol(&g_nvfp4_w2_m8_y[tile][sb + 2][c8]),
+      w2_fma8_u4(acc, w2_ld_cg_u4_novol(tile_slots + (sb + 2) * 32 + c8),
                  tw0.z);
-      w2_fma8_u4(acc, w2_ld_cg_u4_novol(&g_nvfp4_w2_m8_y[tile][sb + 3][c8]),
+      w2_fma8_u4(acc, w2_ld_cg_u4_novol(tile_slots + (sb + 3) * 32 + c8),
                  tw0.w);
-      w2_fma8_u4(acc, w2_ld_cg_u4_novol(&g_nvfp4_w2_m8_y[tile][sb + 4][c8]),
+      w2_fma8_u4(acc, w2_ld_cg_u4_novol(tile_slots + (sb + 4) * 32 + c8),
                  tw1.x);
-      w2_fma8_u4(acc, w2_ld_cg_u4_novol(&g_nvfp4_w2_m8_y[tile][sb + 5][c8]),
+      w2_fma8_u4(acc, w2_ld_cg_u4_novol(tile_slots + (sb + 5) * 32 + c8),
                  tw1.y);
-      w2_fma8_u4(acc, w2_ld_cg_u4_novol(&g_nvfp4_w2_m8_y[tile][sb + 6][c8]),
+      w2_fma8_u4(acc, w2_ld_cg_u4_novol(tile_slots + (sb + 6) * 32 + c8),
                  tw1.z);
-      w2_fma8_u4(acc, w2_ld_cg_u4_novol(&g_nvfp4_w2_m8_y[tile][sb + 7][c8]),
+      w2_fma8_u4(acc, w2_ld_cg_u4_novol(tile_slots + (sb + 7) * 32 + c8),
                  tw1.w);
     } else {
       // kTopK == 10: row stride is 40 B (8-byte aligned, NOT 16-byte aligned
@@ -265,16 +268,16 @@ void skinny_moe_nvfp4_w2_fused_m8_kernel(
       for (int p = 0; p < kTopK; p += 2) {
         const float2 tw =
             __ldg(reinterpret_cast<const float2*>(topk_weights + sb + p));
-        w2_fma8_u4(acc, w2_ld_cg_u4_novol(&g_nvfp4_w2_m8_y[tile][sb + p][c8]),
+        w2_fma8_u4(acc, w2_ld_cg_u4_novol(tile_slots + (sb + p) * 32 + c8),
                    tw.x);
         w2_fma8_u4(acc,
-                   w2_ld_cg_u4_novol(&g_nvfp4_w2_m8_y[tile][sb + p + 1][c8]),
+                   w2_ld_cg_u4_novol(tile_slots + (sb + p + 1) * 32 + c8),
                    tw.y);
       }
     }
     uint4 v = w2_pack_f8_to_u4(acc);
     if (has_shared) {
-      v = w2_add_h2_u4(v, w2_ld_cg_u4_novol(&g_nvfp4_w2_m8_sh[tile][tok][c8]));
+      v = w2_add_h2_u4(v, w2_ld_cg_u4_novol(tile_shared + tok * 32 + c8));
     }
     *reinterpret_cast<uint4*>(out + static_cast<size_t>(tok) * kHidden +
                               tile * 32 + c8) = v;
@@ -302,7 +305,8 @@ OnecatStatus launch_skinny_nvfp4_w2_fused_m8(
     const float* topk_weights, const int* perm, const int* gids,
     const int* goff, const half* hx, const half* sa, const half* sd,
     const half* sg, half* out, int32_t M, int32_t mg, uint4* p1, uint4* p2,
-    uint4* p3, const uint32_t* seq, int rk, cudaStream_t cs) {
+    uint4* p3, const uint32_t* seq, int rk, const OneLaunchW2Memory& memory,
+    cudaStream_t cs) {
   const int sp = std::min(mg, 39);
   const dim3 grid(static_cast<unsigned>(kHidden / 128),
                   static_cast<unsigned>(1 + std::max(1, sp)), 1u);
@@ -311,25 +315,25 @@ OnecatStatus launch_skinny_nvfp4_w2_fused_m8(
         <<<grid, 128, 0, cs>>>(qc, qs, w2_gscales, w2_global_scale_host,
                                per_expert_scale, inter, topk_weights, perm,
                                gids, goff, hx, sa, sd, sg, out, M, mg, p1, p2,
-                               p3, seq, rk);
+                               p3, seq, rk, memory);
   } else if (vec4_packed) {
     skinny_moe_nvfp4_w2_fused_m8_kernel<true, false, kHidden, kInter, kTopK>
         <<<grid, 128, 0, cs>>>(qc, qs, w2_gscales, w2_global_scale_host,
                                per_expert_scale, inter, topk_weights, perm,
                                gids, goff, hx, sa, sd, sg, out, M, mg, p1, p2,
-                               p3, seq, rk);
+                               p3, seq, rk, memory);
   } else if (dp) {
     skinny_moe_nvfp4_w2_fused_m8_kernel<false, true, kHidden, kInter, kTopK>
         <<<grid, 128, 0, cs>>>(qc, qs, w2_gscales, w2_global_scale_host,
                                per_expert_scale, inter, topk_weights, perm,
                                gids, goff, hx, sa, sd, sg, out, M, mg, p1, p2,
-                               p3, seq, rk);
+                               p3, seq, rk, memory);
   } else {
     skinny_moe_nvfp4_w2_fused_m8_kernel<false, false, kHidden, kInter, kTopK>
         <<<grid, 128, 0, cs>>>(qc, qs, w2_gscales, w2_global_scale_host,
                                per_expert_scale, inter, topk_weights, perm,
                                gids, goff, hx, sa, sd, sg, out, M, mg, p1, p2,
-                               p3, seq, rk);
+                               p3, seq, rk, memory);
   }
   return check_kernel_launch("skinny_moe_nvfp4_w2_fused_m8_kernel");
 }
@@ -715,9 +719,8 @@ OnecatStatus launch_skinny_nvfp4_w2_ex(const OnecatMoeSkinnyNvfp4W2Desc* d,
   }
   if (d->num_tokens == 0) return ONECAT_OK;
   const int32_t M = d->num_tokens;
-  const int32_t H = (d->hidden_size > 0) ? d->hidden_size : 2048;
-  const int32_t I = (d->inter_size > 0) ? d->inter_size : 128;
-  const int32_t tk = (d->top_k > 0) ? d->top_k : 8;
+  const auto [H, I, tk] =
+      onecat::sm70::skinny_moe_detail::w2_model_shape(d->hidden_size, d->inter_size, d->top_k);
   if (!d->inter_slots || !d->w2_qcodes || !d->w2_qscales || !d->topk_weights ||
       !d->perm || !d->gids || !d->goff || !d->output || M < 0 ||
       (H % 32) != 0 || (I % 16) != 0 || (d->vec4_packed && (I % 32) != 0) ||
@@ -780,19 +783,25 @@ OnecatStatus launch_skinny_nvfp4_w2_ex(const OnecatMoeSkinnyNvfp4W2Desc* d,
   }
 
   // Fast 1-kernel path for M <= 8 flagship (H=2048, I=128, K=8) & Flash-Next
-  // (H=2560, I=160, K=10): 450 KiB static scratch, single kernel launch.
+  // (H=2560, I=160, K=10): single kernel launch.
   if (fused_m8) {
+    OneLaunchW2Memory memory{};
+    if (!one_launch_w2_memory(d->workspace, d->workspace_bytes, d->tile_counters,
+                              d->tile_counter_bytes, M, H, tk, has_shared,
+                              &memory)) {
+      return ONECAT_ERR_INVALID_ARG;
+    }
     const uint32_t* seq = dp ? bufs.seq : nullptr;
     if (flagship_hcx) {
       return launch_skinny_nvfp4_w2_fused_m8<2048, 128, 8>(
           d->vec4_packed, dp, qc, qs, d->w2_gscales, d->w2_global_scale_host,
           per_expert_scale, inter, d->topk_weights, d->perm, d->gids, d->goff,
-          hx, sa, sd, sg, out, M, mg, p1, p2, p3, seq, rk, cs);
+          hx, sa, sd, sg, out, M, mg, p1, p2, p3, seq, rk, memory, cs);
     }
     return launch_skinny_nvfp4_w2_fused_m8<2560, 160, 10>(
         d->vec4_packed, dp, qc, qs, d->w2_gscales, d->w2_global_scale_host,
         per_expert_scale, inter, d->topk_weights, d->perm, d->gids, d->goff, hx,
-        sa, sd, sg, out, M, mg, p1, p2, p3, seq, rk, cs);
+        sa, sd, sg, out, M, mg, p1, p2, p3, seq, rk, memory, cs);
   }
 
   // Workspace-backed ZERO-ATOMIC single-pass W2 + parallel multi-warp reduce
@@ -871,6 +880,16 @@ OnecatStatus launch_skinny_nvfp4_w2_ex(const OnecatMoeSkinnyNvfp4W2Desc* d,
 
 extern "C" {
 
+size_t onecat_moe_skinny_w2_counter_bytes(int32_t hidden_size, int32_t inter_size,
+                                          int32_t top_k) {
+  using namespace onecat::sm70::skinny_moe_detail;
+  const W2ModelShape shape = w2_model_shape(hidden_size, inter_size, top_k);
+  return fp8_w2_one_launch_shape(shape.hidden_size, shape.inter_size, shape.top_k) ||
+                 nvfp4_w2_one_launch_shape(shape.hidden_size, shape.inter_size, shape.top_k)
+             ? tile_counter_bytes(shape.hidden_size)
+             : 0;
+}
+
 OnecatStatus onecat_moe_skinny_nvfp4_w2(const OnecatMoeSkinnyNvfp4W2Desc* d,
                                         OnecatStream stream) {
   return launch_skinny_nvfp4_w2_ex(d, nullptr, stream,
@@ -947,15 +966,24 @@ OnecatStatus onecat_moe_nvfp4_grouped_forward(
   // Path B: Single-pass Skinny Decode + Mid-Batch (M <= 512)
   const int32_t mg = std::min(S, E);
   const DecodeWorkspaceLayout layout = decode_workspace_layout(S, E, mg, I);
-  const size_t min_w2_tile = align256(static_cast<size_t>(S) * 32u * 2u);
-  if (M <= 512 && d->workspace_bytes >= layout.w2 + min_w2_tile) {
+  // The one-launch W2 needs all its tiles at once and its arrival counters in
+  // front of them; the plan kernel of this call clears the counters.
+  const bool one_launch_w2 = w2_uses_fused_m8(M, H, I, tk);
+  const size_t w2_counter_bytes = one_launch_w2 ? tile_counter_bytes(H) : 0u;
+  const size_t min_w2_bytes =
+      one_launch_w2
+          ? w2_counter_bytes + static_cast<size_t>(S) * H * sizeof(half)
+          : align256(static_cast<size_t>(S) * 32u * 2u);
+  if (M <= 512 && d->workspace_bytes >= layout.w2 + min_w2_bytes) {
     auto* counts = reinterpret_cast<int32_t*>(ws);
     auto* perm = reinterpret_cast<int32_t*>(ws + layout.perm);
     auto* gids = reinterpret_cast<int32_t*>(ws + layout.gids);
     auto* goff = reinterpret_cast<int32_t*>(ws + layout.goff);
     auto* inter = reinterpret_cast<half*>(ws + layout.inter);
-    void* w2_ws = ws + layout.w2;
-    const size_t w2_ws_bytes = d->workspace_bytes - layout.w2;
+    auto* w2_counters =
+        one_launch_w2 ? reinterpret_cast<uint32_t*>(ws + layout.w2) : nullptr;
+    void* w2_ws = ws + layout.w2 + w2_counter_bytes;
+    const size_t w2_ws_bytes = d->workspace_bytes - layout.w2 - w2_counter_bytes;
 
     const onecat::detail::StreamBranch branch =
         onecat::detail::stream_branch(stream);
@@ -972,7 +1000,8 @@ OnecatStatus onecat_moe_nvfp4_grouped_forward(
 
     moe_nvfp4_compact_plan_kernel<<<1, kPlanThreads, 0, cs>>>(
         d->expert_ids, counts, perm, gids, goff, S, E, mg,
-        two_halves ? PlanLayout::kTwoWindows : PlanLayout::kOneWindow);
+        two_halves ? PlanLayout::kTwoWindows : PlanLayout::kOneWindow,
+        w2_counters, one_launch_w2 ? H >> 5 : 0);
     st = check_kernel_launch("moe_nvfp4_compact_plan_kernel");
     if (st != ONECAT_OK) return st;
 
@@ -998,6 +1027,8 @@ OnecatStatus onecat_moe_nvfp4_grouped_forward(
       w2.top_k = tk;
       w2.num_experts = groups;
       w2.vec4_packed = d->vec4_interleaved;
+      w2.tile_counters = w2_counters;
+      w2.tile_counter_bytes = w2_counter_bytes;
       return w2;
     };
     auto launch_groups = [&](int32_t first, int32_t groups, OnecatStream on,

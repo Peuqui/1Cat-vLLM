@@ -236,7 +236,7 @@ bool run_case(cudaStream_t stream, const Case& c, bool bench) {
     onecat::sm70::skinny_moe_detail::moe_nvfp4_compact_plan_kernel<<<
         1, onecat::sm70::skinny_moe_detail::kPlanThreads, 0, s>>>(
         d_ids, parallel.counts, parallel.perm, parallel.gids, parallel.goff, S, E, max_groups,
-        onecat::sm70::skinny_moe_detail::PlanLayout::kOneWindow);
+        onecat::sm70::skinny_moe_detail::PlanLayout::kOneWindow, nullptr, 0);
   };
   // The split plan: every plan is laid out as two windows (one group: the second window is empty).
   // Where the second window starts is worked out here, not read from the kernel's header.
@@ -246,7 +246,7 @@ bool run_case(cudaStream_t stream, const Case& c, bool bench) {
   onecat::sm70::skinny_moe_detail::moe_nvfp4_compact_plan_kernel<<<
       1, onecat::sm70::skinny_moe_detail::kPlanThreads, 0, stream>>>(
       d_ids, windows.counts, windows.perm, windows.gids, windows.goff, S, E, max_groups,
-      onecat::sm70::skinny_moe_detail::PlanLayout::kTwoWindows);
+      onecat::sm70::skinny_moe_detail::PlanLayout::kTwoWindows, nullptr, 0);
   CHECK_CU(cudaStreamSynchronize(stream));
   const std::vector<int32_t> reference = read_plan(serial, S, E, max_groups);
   const bool unsplit_ok = reference == read_plan(parallel, S, E, max_groups);
