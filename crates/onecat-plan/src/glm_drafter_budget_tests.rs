@@ -288,3 +288,40 @@ fn a_pack_without_the_embedding_keeps_all_its_bytes_on_the_card() {
     assert!(!plan.embedding_on_host(true));
     assert_eq!(plan.vram_arena_bytes(true), PACK_BYTES);
 }
+
+/// The drafter engine drafts for one sequence however many the plan serves: from one to four
+/// sequences only the drafter's KV ring grows.
+#[test]
+fn more_sequences_grow_the_drafters_ring_and_nothing_else_of_it() {
+    let cfg = glm_config().unwrap();
+    let drafter_bytes = |max_concurrency: usize| {
+        let config = EngineConfig {
+            max_concurrency,
+            max_context: 8192,
+            ..pp_config(&[v100(0), v100(1)])
+        };
+        let budget = |plan: Option<&DrafterPlan>| {
+            let spec =
+                SpecBudget::new(SpecAccelPolicy::DFlash2Parallel, MTP_STEPS).with_drafter(plan);
+            glm_budget::glm_stage_budget(
+                &config,
+                &cfg,
+                &GlmWeightLayout::new(&cfg).unwrap(),
+                spec,
+                1,
+                PREFILL_CHUNK,
+                0,
+                last_stage(),
+                49152 * MIB,
+                48800 * MIB,
+            )
+            .activation_workspace_bytes
+        };
+        budget(Some(&drafter())) - budget(None)
+    };
+    let ring = |sequences: usize| {
+        let slots = glm_budget::glm_state_slots(sequences) as usize;
+        drafter().ring_kv_bytes(slots, 1 + MTP_STEPS).unwrap()
+    };
+    assert_eq!(drafter_bytes(4) - drafter_bytes(1), ring(4) - ring(1));
+}

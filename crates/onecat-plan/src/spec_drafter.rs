@@ -21,6 +21,9 @@ pub const SELECTOR_TOP_K: usize = 16;
 
 /// Scratch the drafter's GEMMs and attention use during a round and a context commit.
 pub const DRAFT_WORKSPACE_BYTES: usize = 128 << 20;
+/// Sequences the engine of a GLM drafter is built for, at any concurrency: it drafts from one
+/// anchor per round. The runner builds the engine with it and the planner sizes its scratch with it.
+pub const GLM_DRAFTER_ENGINE_BATCH: usize = 1;
 
 /// The drafter pack of a run and what its sizes follow from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

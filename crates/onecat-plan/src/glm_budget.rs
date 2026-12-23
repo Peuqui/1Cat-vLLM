@@ -21,7 +21,7 @@ use crate::glm_scratch::{
 use crate::glm_weights::GlmWeightLayout;
 use crate::model_config::{LayerKind, ModelConfig};
 use crate::pp_stages::StageShare;
-use crate::spec_drafter::{DrafterPlan, SpecBudget};
+use crate::spec_drafter::{GLM_DRAFTER_ENGINE_BATCH, DrafterPlan, SpecBudget};
 
 /// Values per scale of the INT8 GLM cache (latent rows and pooled indexer keys): 64 INT8 values
 /// share one FP32 scale, so the 512-wide latent has 8 and the 128-wide pooled key 2.
@@ -213,7 +213,7 @@ fn glm_drafter_bytes(
     (
         drafter.vram_arena_bytes(embed_on_host),
         taps.saturating_add(ring)
-            .saturating_add(drafter.engine_scratch_bytes(max_batch, step_tokens)),
+            .saturating_add(drafter.engine_scratch_bytes(GLM_DRAFTER_ENGINE_BATCH, step_tokens)),
     )
 }
 

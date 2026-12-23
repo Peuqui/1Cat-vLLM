@@ -124,7 +124,9 @@ pub use scratch_layout::{
     PersistentScratch, PhasedScratch, SCRATCH_ALIGN, ScratchLayout, ScratchLife, ScratchPhase,
     ScratchPlacement, ScratchSlot, ScratchSteps, scratch_aligned,
 };
-pub use spec_drafter::{DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DrafterPlan, SELECTOR_TOP_K};
+pub use spec_drafter::{
+    DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DrafterPlan, GLM_DRAFTER_ENGINE_BATCH, SELECTOR_TOP_K,
+};
 pub use spec_policy::{ThroughputRule, VerifyLengthConfig, VerifyLengthParams};
 pub use state_pool_budget::{
     MAX_L1_LARGE_STATE_SLOTS, MAX_L1_SMALL_STATE_SLOTS, MAX_L2_HOST_STATE_SLOTS, PrefixStateBudget,
