@@ -415,9 +415,9 @@ OnecatStatus onecat_kda_gated_rmsnorm(const void* x_fp32, const void* gate,
 // negative slot are not written (as in the recurrent kernel).
 //
 // The forward runs, per window, one prep kernel (gate, normalisation, intra-chunk matrices, inversion) and
-// the tensor-core recurrence over the chunks (86656 bytes of dynamic shared memory per block, which
-// a library built for an architecture with less shared memory per block does not have:
-// onecat_kda_chunk_prefill_available()). `output` receives the FP32 [num_tokens, num_heads, head_dim] rows
+// the tensor-core recurrence over the chunks (on the tensor cores of the library's architecture, with
+// 86656 bytes of dynamic shared memory per block in lib1cat_sm70.so and 62080 in lib1cat_sm75.so).
+// `output` receives the FP32 [num_tokens, num_heads, head_dim] rows
 // of the chunks it computes (the other rows stay untouched), `ssm_state` of the slots of those sequences
 // is updated in place.
 //
@@ -468,9 +468,9 @@ OnecatStatus onecat_kda_chunk_prefill_forward(const OnecatKdaChunkDesc* desc,
 OnecatStatus onecat_kda_chunk_count(const int32_t* query_start_loc, int32_t num_seqs,
                                     int32_t* num_chunk_seqs, int32_t* num_chunks);
 
-// 1 when the library runs onecat_kda_chunk_prefill_forward (its target architecture has the shared memory
-// per block the recurrence needs), 0 when the forward answers ONECAT_ERR_UNSUPPORTED; the caller then
-// computes every token with onecat_kda_recurrent_forward.
+// 1 when the library runs onecat_kda_chunk_prefill_forward, which lib1cat_sm70.so and lib1cat_sm75.so do.
+// A library without the chunk forward (lib1cat_sm86.so) exports neither; its callers compute every token
+// with onecat_kda_recurrent_forward.
 int32_t onecat_kda_chunk_prefill_available(void);
 
 // Bytes of `workspace` for a call over `num_tokens` tokens in total (all sequences) in windows of

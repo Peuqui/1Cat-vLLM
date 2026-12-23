@@ -4,15 +4,20 @@
 //
 // The recurrence over the 64-token chunks of one (head, V slice) does not depend on the MMA shape
 // that evaluates its four products. This header holds that part: constants, the chunks and windows of
-// a call, the operand pairs, the kernel arguments, the register prefetch, the staging of the operand
-// tiles and the chunk loop with its six barriers. A kernel supplies a policy `P` with exactly the
-// parts that touch the MMA fragment layouts (kda_chunk_prefill.cu: mma.m8n8k4):
-//   P::Smem    shared-memory layout (s_a, s_ap, s_decay, warp_max are written here; the tiles of the
-//              products have the padding their fragment loads need)
+// a call, the operand pairs, the kernel arguments, the register prefetch, the staging helpers of the
+// operand tiles and the chunk loop with its six barriers. A kernel supplies a policy `P` with exactly the
+// parts that touch the shared-memory layout and the MMA fragments (kda_chunk_prefill.cu: mma.m8n8k4 on
+// Volta, kda_chunk_recurrent_sm75.cu: mma.m16n8k8 on Turing):
+//   P::Smem    shared-memory layout (s_decay, warp_max are written here; the rest belongs to the policy)
+//   P::TilePrefetch  registers of one 64 x 128 tile pair, in the order the policy stages it
+//   P::stage_chunk_head / stage_output / stage_gate  the operand tiles of the three staging points
 //   P::stage_v  stores V of the CTA's 32 columns (token row tid >> 2, 8 halves at (tid & 3) * 8) into s_v
 //   P::Lane    per-thread fragment coordinates
 //   P::Scales  dynamic FP16 scales of the state, P::State the register state and its transfers,
 //   P::u_step / vd_step / vd_store / o_step / update_state the four products, P::emit_output the output.
+//              vd_step and o_step also get the registers of the operand a policy stages late (a policy
+//              whose shared memory cannot hold all of them at once stages inside the step, between
+//              barriers of its own; every such branch is CTA-uniform).
 //
 // Algebra of one chunk with the state H [K = 128][V slice] (K rows live in registers):
 //   u  = V - K~ H_old                (K~ = k 2^G: the decay of every channel up to the token)
@@ -228,8 +233,9 @@ struct SquarePrefetch {
 // What the first barrier of a chunk stages: K~, A_bar, V of this CTA's 32 columns and the G of the last
 // row of the chunk (one channel per thread < 128). `window_chunk` places the chunk inside the window (the
 // workspace), `chunk_tok` is its first token in the call (the qkv rows).
+template <class Tile>
 struct ChunkHead {
-  TilePrefetch kt;
+  Tile kt;
   SquarePrefetch av;
   uint4 vv;
   float glast;
@@ -298,7 +304,7 @@ __device__ __forceinline__ void run_recurrence(const RecurrentArgs& a, typename 
   state.load(st_head, col_start, lane_ids);
   state.publish_max(sm, lane_ids);
 
-  ChunkHead pre;
+  ChunkHead<typename P::TilePrefetch> pre;
   pre.load(a, head, col_start, i_begin + to_window, bos + i_begin * kChunk);
   __syncthreads();  // warp_max of the first chunk is visible
 
@@ -313,10 +319,7 @@ __device__ __forceinline__ void run_recurrence(const RecurrentArgs& a, typename 
     if (tid < kHeadDim) {
       sm.s_decay[tid] = exp2f(pre.glast);
     }
-    stage_tile(sm.s_a[0], pre.kt.hi);
-    stage_tile(sm.s_a[1], pre.kt.lo);
-    stage_square(sm.s_ap[0], pre.av.hi);
-    stage_square(sm.s_ap[1], pre.av.lo);
+    P::stage_chunk_head(sm, pre.kt, pre.av);
     P::stage_v(sm, tid, pre.vv);
     if (scales.has_h) {
       state.stage(sm, scales, lane_ids);
@@ -324,7 +327,7 @@ __device__ __forceinline__ void run_recurrence(const RecurrentArgs& a, typename 
     __syncthreads();  // barrier 1
 
     // 2. u = V - K~ H_old, while Q~ and P are fetched.
-    TilePrefetch qt;
+    typename P::TilePrefetch qt;
     SquarePrefetch pp;
     qt.load(a.q_tilde, head_tok_base);
     pp.load(a.p_mat, head_tok_base);
@@ -333,26 +336,22 @@ __device__ __forceinline__ void run_recurrence(const RecurrentArgs& a, typename 
       __syncthreads();  // barrier 2 (CTA-uniform): every warp is done with K~ and u is complete
     }
 
-    // 3. vd = A_bar u, then vd -> s_vd, P -> s_ap and Q~ -> s_a (K~ is dead).
-    const typename P::VdAcc vd = P::vd_step(sm, lane_ids);
-    __syncthreads();  // A_bar and u are consumed before P overwrites s_ap
+    // 3. vd = A_bar u, then vd -> its tile, P and Q~ over A_bar and K~ (both dead).
+    const typename P::VdAcc vd = P::vd_step(sm, lane_ids, pre.av);
+    __syncthreads();  // A_bar and u are consumed before vd and P overwrite them
     P::vd_store(sm, vd, lane_ids);
-    stage_square(sm.s_ap[0], pp.hi);
-    stage_square(sm.s_ap[1], pp.lo);
-    stage_tile(sm.s_a[0], qt.hi);
-    stage_tile(sm.s_a[1], qt.lo);
+    P::stage_output(sm, qt, pp);
     __syncthreads();  // barrier 3
 
     // 4. O -> FP32 output [token][head][128], while Kg is fetched.
-    TilePrefetch kg;
+    typename P::TilePrefetch kg;
     kg.load(a.k_gate, head_tok_base);
-    const typename P::OAcc o = P::o_step(sm, scales, lane_ids);
+    const typename P::OAcc o = P::o_step(sm, scales, lane_ids, qt);
     P::emit_output(o, a.output, a.num_heads, head, col_start, left, lane_ids);
-    __syncthreads();  // barrier 4: Q~ is consumed before Kg overwrites s_a
+    __syncthreads();  // barrier 4: Q~ is consumed before Kg overwrites it
 
-    // 5. Kg -> s_a, then H = diag(2^G_last) H_old + Kg^T vd, while the head of chunk i + 1 is fetched.
-    stage_tile(sm.s_a[0], kg.hi);
-    stage_tile(sm.s_a[1], kg.lo);
+    // 5. Kg staged, then H = diag(2^G_last) H_old + Kg^T vd, while the head of chunk i + 1 is fetched.
+    P::stage_gate(sm, kg);
     const bool has_next = i_s + 1 < i_end;
     if (has_next) {
       pre.load(a, head, col_start, i_s + 1 + to_window, left + kChunk);
