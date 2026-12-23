@@ -22,7 +22,7 @@ use crate::glm_split_scratch::{GlmScratchBytes, glm_split_rows};
 use crate::glm_weights::GlmWeightLayout;
 use crate::model_config::{LayerKind, ModelConfig, ModelFamily};
 use crate::pp_stages::StageShare;
-use crate::prefill_halves::{PARTNER_SESSION_BYTES, split_stage_bytes};
+use crate::prefill_halves::{PARTNER_BUILD_BYTES, PARTNER_SESSION_BYTES, split_stage_bytes};
 use crate::spec_drafter::{DrafterPlan, SpecBudget};
 
 /// Values per scale of the INT8 GLM cache (latent rows and pooled indexer keys): 64 INT8 values
@@ -336,11 +336,14 @@ pub(crate) fn glm_stage_budget(
     };
     let split_rows = glm_split_rows(prefill_overlap, tp.width, step_tokens);
     let scratch = GlmScratchBytes::of_stage(&layers, step_tokens, split_rows, scratch_of);
-    // What a split takes besides the scratch: the copy-path stages of both communicators and the
-    // session of half B. The buffers of its group are pinned host memory: half B reduces on the
-    // copy path, which only a host-mapped group has (`onecat_comm_set_copy_path`).
+    // What a split takes besides the scratch: the copy-path stages of both communicators, the
+    // session of half B and what the build takes beside it. The buffers of its group are pinned host
+    // memory: half B reduces on the copy path, which only a host-mapped group has
+    // (`onecat_comm_set_copy_path`).
     let split_bytes = split_rows.map_or(0, |_| {
-        split_stage_bytes(tp.width, step_tokens, model_cfg.hidden_size) + PARTNER_SESSION_BYTES
+        split_stage_bytes(tp.width, step_tokens, model_cfg.hidden_size)
+            + PARTNER_SESSION_BYTES
+            + PARTNER_BUILD_BYTES
     }) as u64;
     // A verify step keeps a logit row for every token of every sequence.
     let head_rows = verify_step_tokens(max_batch, mtp_steps);

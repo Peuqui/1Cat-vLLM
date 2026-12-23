@@ -6,9 +6,9 @@
 use crate::fixtures::{glm_config, pp_config, rtx8000, v100};
 use crate::{
     EngineConfig, GlmScratchBytes, GlmScratchDims, GlmStageLayers, GlmTpDims,
-    INDEXER_SCORES_BUDGET_BYTES, ModelConfig, PARTNER_SESSION_BYTES, SM70ExecutionPlan,
-    SchedulerPolicyConfig, StageLayout, glm_indexer_owned, glm_max_batch, glm_split_rows,
-    glm_stage_scratch_bytes, glm_step_tokens, split_stage_bytes,
+    INDEXER_SCORES_BUDGET_BYTES, ModelConfig, PARTNER_BUILD_BYTES, PARTNER_SESSION_BYTES,
+    SM70ExecutionPlan, SchedulerPolicyConfig, StageLayout, glm_indexer_owned, glm_max_batch,
+    glm_split_rows, glm_stage_scratch_bytes, glm_step_tokens, split_stage_bytes,
 };
 use onecat_ops::DeviceInfo;
 
@@ -79,7 +79,9 @@ fn only_the_stages_of_two_cards_pay_for_split_prefill_steps() {
         let expected = if stage == 0 {
             0
         } else {
-            let partner = split_stage_bytes(2, step, cfg.hidden_size) + PARTNER_SESSION_BYTES;
+            let partner = split_stage_bytes(2, step, cfg.hidden_size)
+                + PARTNER_SESSION_BYTES
+                + PARTNER_BUILD_BYTES;
             (scratch_growth(&cfg, on.first_layer, on.num_layers, step) + partner) as u64
         };
         assert_eq!(

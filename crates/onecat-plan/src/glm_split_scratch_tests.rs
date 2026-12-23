@@ -20,7 +20,8 @@ use crate::glm_weights::GlmWeightLayout;
 use crate::model_config::ModelConfig;
 use crate::pp_stages::StageShare;
 use crate::prefill_halves::{
-    PARTNER_SESSION_BYTES, partner_capacity, split_head_rows, split_stage_bytes,
+    PARTNER_BUILD_BYTES, PARTNER_SESSION_BYTES, partner_capacity, split_head_rows,
+    split_stage_bytes,
 };
 use crate::scratch_layout::ScratchSlot;
 use crate::spec_drafter::SpecBudget;
@@ -562,7 +563,8 @@ fn the_budget_of_a_splitting_stage_adds_its_scratch_stages_and_session() {
                 };
                 let added = scratch.total() - scratch.one_pass.total()
                     + split_stage_bytes(width, step, cfg.hidden_size)
-                    + PARTNER_SESSION_BYTES;
+                    + PARTNER_SESSION_BYTES
+                    + PARTNER_BUILD_BYTES;
                 let plain = budget(&cfg, width, share, chunk, false);
                 let split = budget(&cfg, width, share, chunk, true);
                 assert_eq!(

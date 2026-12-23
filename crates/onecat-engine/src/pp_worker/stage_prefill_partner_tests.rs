@@ -21,8 +21,8 @@ use onecat_models::{
 use onecat_ops::{Comm, DeviceInfo, OnecatDtype, Session, device_free_vram, stream_sync};
 use onecat_plan::fixtures::{rtx8000, v100};
 use onecat_plan::{
-    EngineConfig, ModelConfig, SM70ExecutionPlan, SchedulerPolicyConfig, StageLayout,
-    glm_max_batch, glm_step_tokens, split_stage_bytes,
+    EngineConfig, ModelConfig, PARTNER_BUILD_BYTES, SM70ExecutionPlan, SchedulerPolicyConfig,
+    StageLayout, glm_max_batch, glm_step_tokens, split_stage_bytes,
 };
 use onecat_weights::SharedHostTensors;
 
@@ -34,8 +34,9 @@ const WIDTH: usize = 2;
 const MIN_TOKENS: usize = 256;
 /// The same small KV cache in both builds, so that it cannot hide what the switch takes.
 const KV_BLOCKS: usize = 64;
-/// What two allocations of the same buffers may differ by on a card.
-const GRANULARITY: u64 = 4 << 20;
+/// What the plan may reserve beyond what a build takes: a stage of C1 takes all of
+/// `PARTNER_BUILD_BYTES` or none of it.
+const SLACK: u64 = PARTNER_BUILD_BYTES as u64;
 
 fn env_dir(name: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(
@@ -275,9 +276,11 @@ fn a_stage_built_with_split_prefill_takes_what_the_plan_reserves() -> Result<()>
              the plan reserves {planned} B more, {copy_stages} B of them for the copy path"
         );
         // The copy path takes its stages with the first split step, not at the build. Everything
-        // else the plan reserves is taken here, the session of half B included.
+        // else the plan reserves is taken here, the session of half B included, and no build may
+        // take more than the plan reserves.
+        let needed = taken + copy_stages;
         assert!(
-            (taken + copy_stages).abs_diff(planned) <= GRANULARITY,
+            needed <= planned && planned - needed <= SLACK,
             "rank {rank}"
         );
     }

@@ -155,7 +155,7 @@ pub use plan::{
 };
 pub use pp_stages::{PpStage, PpStagePlan, StageLayers, pipeline_layer_split};
 pub use prefill_halves::{
-    PARTNER_SESSION_BYTES, SPLIT_ROW_ALIGN, partner_capacity, split_head_rows,
+    PARTNER_BUILD_BYTES, PARTNER_SESSION_BYTES, SPLIT_ROW_ALIGN, partner_capacity, split_head_rows,
     split_reduces_on_copy_engines, split_stage_bytes,
 };
 pub use qsa_index::{QSA_INDEX_DIM, QsaIndexLayout, QsaIndexMode, QsaIndexer, QsaSelectPlan};
