@@ -7,8 +7,9 @@
 // one sequence in up to 959 504 tokens of context, 32 indexer heads of 128, random cache and
 // queries (the rows are independent, so no model is needed).
 //
-// The cards of the stage are `GLM5_TEST_TP_GPUS` (two ids of one kind); the tests are
-// `#[ignore]`d.
+// The cards of the stage are `GLM5_TEST_TP_GPUS` (two ids of one kind); the split tests are
+// `#[ignore]`d. The top-k test runs on the card `GLM5_TEST_GPU` names: the same fixture scores a
+// step in passes small enough for the decode top-k and in one pass of the prefill top-k.
 
 use std::sync::Barrier;
 
@@ -21,7 +22,7 @@ use onecat_plan::{
 };
 
 use super::indexer::pick_topk;
-use super::test_support::{Lcg, download, on_cards, random_f16, tp_devices, upload};
+use super::test_support::{Lcg, download, on_cards, random_f16, session, tp_devices, upload};
 use super::{
     Glm5Exec, Glm5IndexerBatch, Glm5IndexerCache, Glm5IndexerScratch, Glm5IndexerSpec,
     Glm5Workspace,
@@ -172,6 +173,29 @@ impl<'a> Fixture<'a> {
         )?;
         Ok((pools, tokens))
     }
+}
+
+/// Contexts of the top-k comparison: a score row too short for the split over CTAs, and longer ones
+/// up to the production context.
+const TOPK_CONTEXTS: [i32; 4] = [4_096, 55_000, 497_000, CONTEXT];
+/// Rows of the top-k comparison: two decode-sized passes of 64 and one of a single row.
+const TOPK_ROWS: usize = 129;
+
+#[test]
+#[ignore = "needs a GPU: run with --ignored"]
+fn the_decode_top_k_selects_what_the_prefill_top_k_selects() -> Result<()> {
+    let sess = session()?;
+    for context in TOPK_CONTEXTS {
+        let fixture = Fixture::new(&sess, TOPK_ROWS, context)?;
+        let decode = fixture.selection(&fixture.scratch_of_rows(64)?, None)?;
+        let prefill = fixture.selection(&fixture.scratch_of_rows(TOPK_ROWS)?, None)?;
+        assert!(prefill.0.iter().any(|&p| p >= 0), "nothing was selected");
+        assert!(
+            decode == prefill,
+            "{context} tokens of context: the two top-k paths select different pools"
+        );
+    }
+    Ok(())
 }
 
 /// Steps of different shapes: a whole chunk, a chunk of an odd row count (every rank takes 500 rows

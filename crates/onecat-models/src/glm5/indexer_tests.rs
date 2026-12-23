@@ -373,3 +373,21 @@ fn score_passes_cover_the_rows_and_need_a_score_row() {
         assert!(err.contains("score rows"), "{err}");
     }
 }
+
+/// A score row holds the context's pools padded to a multiple of 8, the stride the multi-CTA
+/// top-k reads. No card needed.
+#[test]
+fn the_score_rows_start_16_byte_aligned() {
+    let spec = super::Glm5IndexerSpec {
+        hidden_size: 4096,
+        q_lora_rank: 1536,
+        num_heads: 32,
+        head_dim: 128,
+        topk: 2048,
+        pool: 4,
+    };
+    // 959 504 tokens are 239 876 pools of four.
+    assert_eq!(spec.pools_for(959_504), 239_880);
+    assert_eq!(spec.pools_for(1024), 256);
+    assert_eq!(spec.pools_for(4), 8);
+}

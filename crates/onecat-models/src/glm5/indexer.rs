@@ -23,7 +23,7 @@ use onecat_ops::mla as ops_mla;
 use onecat_ops::vision as ops_vision;
 use onecat_ops::{
     Comm, DeviceBuffer, DevicePtr, DeviceView, OnecatDtype, OnecatGemmFp16Desc,
-    OnecatHadamard128Desc, OnecatMlaIndexInt8Desc, OnecatMlaTopkCausalDesc,
+    OnecatHadamard128Desc, OnecatMlaIndexInt8Desc, OnecatMlaTopkCausalDesc, OnecatMlaTopkLocalDesc,
     OnecatPagedLatentInt8WriteDesc, OnecatPooledKeyDesc, OnecatPooledKeyExpandDesc, OnecatStream,
     OnecatVisionLayerNormDesc, Session,
 };
@@ -42,6 +42,13 @@ use crate::blocks::scratch_arena::ScratchArena;
 /// The reference model builds `k_norm` as a LayerNorm with eps 1e-6; the config carries no key
 /// for it.
 const K_NORM_EPS: f32 = 1e-6;
+
+/// Score columns one vector of the multi-CTA top-k spans: it reads a row in 16-byte steps.
+const SCORES_PER_VECTOR: i32 = 8;
+
+/// Most rows of a pass that the local top-k answers, the decode steps: up to this it can split a
+/// row over several CTAs (`kMlaTopkMctaMaxRows`), where the causal top-k runs one CTA per row.
+const DECODE_TOPK_MAX_ROWS: i32 = 64;
 
 /// Model-level numbers of the indexer, taken from `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -82,9 +89,11 @@ impl Glm5IndexerSpec {
         (block_size / self.pool) as usize
     }
 
-    /// Pools that fit `max_context` tokens.
+    /// Pool columns of a score row for `max_context` tokens: the context's pools, padded so that
+    /// every row of the score buffer starts 16-byte aligned, as the multi-CTA top-k needs it. The
+    /// padded columns are behind every position and are never ranked.
     pub fn pools_for(&self, max_context: i32) -> i32 {
-        max_context / self.pool
+        (max_context / self.pool + SCORES_PER_VECTOR - 1) / SCORES_PER_VECTOR * SCORES_PER_VECTOR
     }
 
     /// The indexer geometry the planner sizes the scratch with.
@@ -703,23 +712,50 @@ fn rank_rows(
             },
             stream,
         )?;
-        ops_mla::attn_mla_index_topk_causal_fp16(
-            &OnecatMlaTopkCausalDesc {
-                scores: scratch.scores.as_ptr(),
-                positions,
-                out_topk_i32: pool_topk
-                    .byte_add(first_row * pool_topk_row_bytes)
-                    .as_ptr()
-                    .cast_mut()
-                    .cast(),
-                num_rows: rows,
-                ratio: spec.pool,
-                max_comp_len: scratch.max_pools,
-                max_pages_cap: batch.max_blocks_per_seq * page_size_comp,
-                topk: spec.topk_pools(),
-            },
-            stream,
-        )?;
+        let out_topk_i32: *mut i32 = pool_topk
+            .byte_add(first_row * pool_topk_row_bytes)
+            .as_ptr()
+            .cast_mut()
+            .cast();
+        // Both rank the same way (pools above the pivot in ascending order, then the pivot's
+        // ties ascending, -1 behind them), so the selected pools are the same byte for byte.
+        if rows <= DECODE_TOPK_MAX_ROWS {
+            ops_mla::attn_mla_index_topk_local(
+                &OnecatMlaTopkLocalDesc {
+                    scores_fp16: scratch.scores.as_ptr(),
+                    token_to_seq,
+                    positions,
+                    owned_lb: scratch.owned_lb.as_ptr().cast(),
+                    owned_counts: scratch.owned_counts.as_ptr().cast(),
+                    cand_blocks: std::ptr::null(),
+                    out_topk_i32,
+                    out_pairs_u64: std::ptr::null_mut(),
+                    num_rows: rows,
+                    score_stride: scratch.max_pools,
+                    max_owned_blocks: batch.max_blocks_per_seq,
+                    page_size_comp,
+                    ratio: spec.pool,
+                    elem_group_size: 1,
+                    num_cand_blocks: 0,
+                    topk: spec.topk_pools(),
+                },
+                stream,
+            )?;
+        } else {
+            ops_mla::attn_mla_index_topk_causal_fp16(
+                &OnecatMlaTopkCausalDesc {
+                    scores: scratch.scores.as_ptr(),
+                    positions,
+                    out_topk_i32,
+                    num_rows: rows,
+                    ratio: spec.pool,
+                    max_comp_len: scratch.max_pools,
+                    max_pages_cap: batch.max_blocks_per_seq * page_size_comp,
+                    topk: spec.topk_pools(),
+                },
+                stream,
+            )?;
+        }
     }
     Ok(())
 }
