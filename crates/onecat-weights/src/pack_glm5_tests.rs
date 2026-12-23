@@ -566,3 +566,14 @@ fn pack_glm5_vision_real_packs_hold_the_tower_on_stage_zero_only() {
             .any(|n| n.starts_with("visual."))
     );
 }
+
+#[test]
+fn a_pipeline_pack_without_layer_split_warns() {
+    let warning = super::even_split_warning(5, None).unwrap();
+    assert!(
+        warning.contains("--layer-split") && warning.contains("5 stages"),
+        "{warning}"
+    );
+    assert!(super::even_split_warning(5, Some("9,7,7,11,11")).is_none());
+    assert!(super::even_split_warning(1, None).is_none());
+}

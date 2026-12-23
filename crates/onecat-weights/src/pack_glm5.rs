@@ -11,7 +11,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use onecat_plan::GLM_EXPERT_SCALES;
 use serde_json::{Value, json};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::auto_pack::PackSummary;
 use crate::pack_dsv41::compute_stage_layer_range;
@@ -143,6 +143,18 @@ pub(crate) fn parse_glm5_spec(model_dir: &Path) -> Result<Glm5Spec> {
     })
 }
 
+/// The warning of a pipeline pack without `--layer-split`: its stages get equal layer counts,
+/// while the planner splits the layers by the memory of the cards.
+fn even_split_warning(pp_size: usize, layer_split: Option<&str>) -> Option<String> {
+    (pp_size > 1 && layer_split.is_none()).then(|| {
+        format!(
+            "no --layer-split: the layers are split evenly over {pp_size} stages. The plan splits \
+             them by the memory of the cards, so on cards of different sizes an even pack gives \
+             up context; pass the layer counts `onecat plan` prints"
+        )
+    })
+}
+
 /// Packs one GLM-5.3-Flash pipeline stage into a TP1 `rank0.1cw`.
 pub fn pack_glm5_stage(
     model_dir: &Path,
@@ -155,6 +167,9 @@ pub fn pack_glm5_stage(
     let (pp, stage) = (opts.pp_size, opts.pp_stage);
     let (start_layer, end_layer) =
         compute_stage_layer_range(spec.num_layers, pp, stage, opts.layer_split.as_deref())?;
+    if let Some(warning) = even_split_warning(pp, opts.layer_split.as_deref()) {
+        warn!("{warning}");
+    }
     let (is_first, is_last) = (stage == 0, stage + 1 == pp);
     info!(
         model = %model_dir.display(), arch = %spec.arch, pp, stage, start_layer, end_layer,
