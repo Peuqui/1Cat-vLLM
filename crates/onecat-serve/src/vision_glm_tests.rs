@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// GLM image prompts. Decision: the generic placeholder path stays. The checkpoint's chat template
+// GLM image prompts take the generic placeholder path. The checkpoint's chat template
 // receives the placeholder as plain string content and prints it verbatim (its list-content branch
 // would print `<|begin_of_image|><|image|><|end_of_image|>`, which the tokenizer turns into three
 // single tokens and would still need a second, GLM-only expansion step). The shared expansion then
 // replaces the placeholder by image_start_token_id, N x image_token_id, image_end_token_id taken
-// from the checkpoint's config.json, which is exactly the V1 token sequence.
+// from the checkpoint's config.json.
 //
 // The checkpoint's files are not shipped. The first test renders a short template written for it,
 // which prints a turn the way the checkpoint's template does, and reads the values of the
@@ -34,7 +34,7 @@ const IMAGE_START_TOKEN_ID: i32 = 154830;
 const IMAGE_END_TOKEN_ID: i32 = 154831;
 const IMAGE_TOKEN_ID: i32 = 154854;
 
-/// Reference text of the same turn rendered by the checkpoint's template under jinja2 (V1 stack),
+/// Reference text of the same turn rendered by the checkpoint's template under jinja2,
 /// with the template's `<|begin_of_image|><|image|><|end_of_image|>` shown as the generic placeholder.
 fn expected_prompt_text() -> String {
     format!(
