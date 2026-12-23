@@ -20,6 +20,9 @@ use onecat_plan::aux_taps_bytes;
 
 use crate::HandoverLane;
 
+/// Residual streams of a token, whose mean a tap is.
+const STREAMS_PER_TOKEN: usize = 4;
+
 /// Which taps a stage receives, captures and hands on, from the layers it runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuxTapPlan {
@@ -167,30 +170,33 @@ impl AuxTaps {
         }
     }
 
-    /// Takes the tap after global layer `layer` from `streams` (`[num_tokens, 4, hidden]` FP32),
-    /// when that layer is one; a launch on `stream` that a CUDA graph can capture.
+    /// Takes the tap after global layer `layer` from the rows `rows` of `streams`
+    /// (`[tokens, 4, hidden]` FP32, from row 0 of the step), when that layer is one, into the same
+    /// rows of its slot: a half of a split step takes the tap of its own rows. A launch on `stream`
+    /// that a CUDA graph can capture.
     pub fn capture_after_layer(
         &self,
         layer: usize,
         streams: DevicePtr,
-        num_tokens: i32,
+        rows: Range<usize>,
         stream: OnecatStream,
     ) -> Result<()> {
         let Some(slot) = self.plan.own_slot_after(layer) else {
             return Ok(());
         };
-        if num_tokens as usize > self.max_tokens {
+        if rows.end > self.max_tokens {
             bail!(
-                "{num_tokens} tokens exceed the tap buffer of {} tokens",
+                "rows {rows:?} exceed the tap buffer of {} tokens",
                 self.max_tokens
             );
         }
+        let first_value = rows.start * STREAMS_PER_TOKEN * self.hidden as usize;
+        let slot_offset = slot * self.slot_bytes() + rows.start * self.row_bytes();
         ops_spec::tensor_aux_capture_fp16(
             &OnecatAuxCaptureDesc {
-                hidden_fp32: streams.as_typed_ptr::<f32>(),
-                out_fp16: DeviceMutPtr::from_buf_offset(&self.buffer, slot * self.slot_bytes())
-                    .as_mut_ptr(),
-                count: num_tokens,
+                hidden_fp32: streams.elem_add::<f32>(first_value).as_typed_ptr::<f32>(),
+                out_fp16: DeviceMutPtr::from_buf_offset(&self.buffer, slot_offset).as_mut_ptr(),
+                count: rows.len() as i32,
                 hidden_size: self.hidden,
                 out_row_stride: self.hidden,
                 ..Default::default()

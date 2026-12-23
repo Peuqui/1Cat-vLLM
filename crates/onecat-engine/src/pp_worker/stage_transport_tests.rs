@@ -320,7 +320,7 @@ fn run_stage(
                 taps.capture_after_layer(
                     layer,
                     DevicePtr::from_buf(&stage.streams),
-                    tokens as i32,
+                    0..tokens,
                     stream,
                 )?;
             }

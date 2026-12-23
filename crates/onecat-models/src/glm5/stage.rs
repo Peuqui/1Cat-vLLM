@@ -237,7 +237,7 @@ impl Glm5Stage {
                 taps.capture_after_layer(
                     self.layers.start + index,
                     scratch.streams.ptr(),
-                    batch.num_tokens,
+                    0..batch.num_tokens as usize,
                     stream,
                 )?;
             }

@@ -136,14 +136,14 @@ fn capture_writes_the_mean_of_the_streams_into_the_slot_of_the_layer() -> Result
 
     // Layers that are no tap of this stage capture nothing.
     for layer in [10, 13, 16, 24] {
-        taps.capture_after_layer(layer, streams_ptr, tokens as i32, stream)?;
+        taps.capture_after_layer(layer, streams_ptr, 0..tokens, stream)?;
     }
     let mut slot1 = vec![0u16; max_tokens * hidden];
     ops_mem::memcpy_d2h_slice_async(&mut slot1, taps.slot(1)?, stream)?;
     ops_mem::stream_sync(stream)?;
     assert!(slot1.iter().all(|&bits| bits == 0));
 
-    taps.capture_after_layer(14, streams_ptr, tokens as i32, stream)?;
+    taps.capture_after_layer(14, streams_ptr, 0..tokens, stream)?;
     ops_mem::memcpy_d2h_slice_async(&mut slot1, taps.slot(1)?, stream)?;
     let mut slot0 = vec![1u16; max_tokens * hidden];
     ops_mem::memcpy_d2h_slice_async(&mut slot0, taps.slot(0)?, stream)?;
@@ -163,8 +163,20 @@ fn capture_writes_the_mean_of_the_streams_into_the_slot_of_the_layer() -> Result
         "the received slot is the handover's, capture must not write it"
     );
     assert!(taps.slot(2).is_err());
+
+    // The rows of a half: the same rows of the slot, and no other row changes.
+    let other_streams = pattern(tokens * 4 * hidden, 11);
+    ops_mem::memcpy_h2d_slice_async(DeviceMutPtr::from_buf(&streams), &other_streams, stream)?;
+    let half = 16..29;
+    taps.capture_after_layer(14, streams_ptr, half.clone(), stream)?;
+    ops_mem::memcpy_d2h_slice_async(&mut slot1, taps.slot(1)?, stream)?;
+    ops_mem::stream_sync(stream)?;
+    let mut mixed = expected;
+    let values = half.start * hidden..half.end * hidden;
+    mixed[values.clone()].copy_from_slice(&contract(&other_streams, tokens, hidden)[values]);
+    assert_eq!(slot1[..tokens * hidden], mixed[..], "rows {half:?}");
     assert!(
-        taps.capture_after_layer(14, streams_ptr, max_tokens as i32 + 1, stream)
+        taps.capture_after_layer(14, streams_ptr, 0..max_tokens + 1, stream)
             .is_err()
     );
     Ok(())

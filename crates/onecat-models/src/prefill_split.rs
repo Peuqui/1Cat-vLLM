@@ -230,19 +230,21 @@ pub(crate) fn resolve_split_min_tokens(
 
 /// Runs `step` with the large all-reduces of the main communicator on the copy engines, so the
 /// SMs stay free for the other half; the switch sits at the same point of the all-reduce sequence
-/// on every rank, and the main communicator is back on the kernels afterwards (one-pass prefill
-/// and decode never use the copy path).
+/// on every rank. Afterwards the main communicator is on the path it was on before: back on the
+/// kernels, or still on the copy engines where the run routes every all-reduce over them
+/// (`comm_copy_path`).
 pub(crate) fn with_main_copy_path<T>(
     comm: Option<&Comm>,
     step: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    if let Some(comm) = comm {
-        comm.set_copy_path(true)?;
-    }
+    let Some(comm) = comm.filter(|comm| !comm.has_copy_path()) else {
+        return step();
+    };
+    comm.set_copy_path(true)?;
     then_always(
         step,
         "switching the all-reduces back to the kernels",
-        || comm.map_or(Ok(()), |c| Ok(c.set_copy_path(false)?)),
+        || Ok(comm.set_copy_path(false)?),
     )
 }
 
