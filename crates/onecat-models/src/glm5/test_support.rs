@@ -311,6 +311,7 @@ impl Glm5MoeScratch {
             spec.num_experts as usize,
             spec.top_k as usize,
             spec.shared_inter as usize,
+            spec.expert_inter as usize,
         );
         let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
         Self::from_slots(&arena, max_tokens, &slots)

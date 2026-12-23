@@ -14,7 +14,7 @@ use onecat_plan::{ModelConfig, MoeScratchSlots};
 use onecat_weights::WeightArena;
 
 use super::hc::{FP16, FP32, bind_tensor};
-use super::{Glm5Exec, Glm5GatedMlp, Glm5MlpScratch, Glm5Workspace};
+use super::{Glm5Exec, Glm5GatedMlp, Glm5MlpScratch};
 use crate::blocks::moe_dispatch::{MoeExperts, MoeForwardArgs};
 use crate::blocks::scratch_arena::ScratchArena;
 use crate::blocks::{Nvfp4ExpertPtrs, Nvfp4ExpertsPrepack};
@@ -29,6 +29,7 @@ pub struct Glm5MoeSpec {
     pub num_experts: i32,
     pub top_k: i32,
     pub shared_inter: i32,
+    pub expert_inter: i32,
     pub routed_scaling_factor: f32,
     pub swiglu_limit: f32,
     pub norm_topk_prob: bool,
@@ -41,6 +42,7 @@ impl Glm5MoeSpec {
             num_experts: cfg.num_experts as i32,
             top_k: cfg.num_experts_per_tok as i32,
             shared_inter: cfg.shared_expert_intermediate_size as i32,
+            expert_inter: cfg.moe_intermediate_size as i32,
             routed_scaling_factor: cfg.routed_scaling_factor,
             swiglu_limit: cfg.swiglu_limit,
             norm_topk_prob: cfg.norm_topk_prob,
@@ -169,7 +171,7 @@ impl Glm5MoeLayer {
                 expert_weights: scratch.expert_weights.ptr(),
                 output: out,
                 workspace: workspace.ptr(),
-                workspace_bytes: Glm5Workspace::BYTES,
+                workspace_bytes: workspace.len(),
                 num_tokens,
                 top_k: spec.top_k,
                 swiglu_limit: spec.swiglu_limit,

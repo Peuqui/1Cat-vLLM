@@ -108,12 +108,17 @@ pub struct Glm5Workspace(DeviceView);
 impl Glm5Workspace {
     pub const BYTES: usize = GLM_WORKSPACE_BYTES;
 
-    /// The workspace at its place in the stage's scratch allocation (`Self::BYTES` long).
+    /// The workspace at its place in the stage's scratch allocation: `Self::BYTES` long, the MoE
+    /// block's longer for large prefill chunks (`moe_scratch_bytes`).
     pub fn from_view(view: DeviceView) -> Self {
         Self(view)
     }
 
     pub(crate) fn ptr(&self) -> DeviceMutPtr {
         self.0.mut_ptr()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
     }
 }
