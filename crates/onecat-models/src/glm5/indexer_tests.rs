@@ -372,3 +372,23 @@ fn score_passes_cover_the_rows_and_need_a_score_row() {
         assert!(err.contains("score rows"), "{err}");
     }
 }
+
+#[test]
+fn an_index_head_dim_the_kernels_do_not_take_is_refused() {
+    let spec = |head_dim| Glm5IndexerSpec {
+        hidden_size: 4096,
+        q_lora_rank: 1024,
+        num_heads: 32,
+        head_dim,
+        topk: 8192,
+        pool: 64,
+    };
+    spec(128).ensure_supported().unwrap();
+    for head_dim in [64, 256] {
+        let error = spec(head_dim).ensure_supported().unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("index_head_dim {head_dim}")),
+            "{error}"
+        );
+    }
+}

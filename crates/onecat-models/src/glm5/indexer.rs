@@ -38,6 +38,8 @@ use crate::blocks::scratch_arena::ScratchArena;
 /// The reference model builds `k_norm` as a LayerNorm with eps 1e-6; the config carries no key
 /// for it.
 const K_NORM_EPS: f32 = 1e-6;
+/// Width of a pooled key in `indexer_pooled_key.cu` (Hadamard-128).
+const KERNEL_HEAD_DIM: i32 = 128;
 
 /// Model-level numbers of the indexer, taken from `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -62,6 +64,19 @@ impl Glm5IndexerSpec {
             topk: cfg.index_topk as i32,
             pool: cfg.index_kpool as i32,
         }
+    }
+
+    /// The pooled-key kernels rotate and compress keys of 128 values; another width of
+    /// `index_head_dim` is refused.
+    pub fn ensure_supported(&self) -> Result<()> {
+        if self.head_dim != KERNEL_HEAD_DIM {
+            bail!(
+                "index_head_dim {} is not supported: the pooled-key indexer kernels take keys of \
+                 {KERNEL_HEAD_DIM} values",
+                self.head_dim
+            );
+        }
+        Ok(())
     }
 
     pub fn topk_pools(&self) -> i32 {
@@ -138,6 +153,7 @@ impl Glm5IndexerCache {
         ring_size: i32,
         stream: OnecatStream,
     ) -> Result<Self> {
+        spec.ensure_supported()?;
         if block_size % spec.pool != 0 || ring_size % spec.pool != 0 || ring_size < spec.pool {
             bail!(
                 "block size {block_size} and ring size {ring_size} must be multiples of the pool {}",
