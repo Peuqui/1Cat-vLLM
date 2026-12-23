@@ -15,7 +15,7 @@ use crate::{StepInput, VisionStepInput};
 use onecat_vision::RgbImage;
 
 /// A single-sequence prefill chunk of `n` rows at KV positions `start..start + n`.
-fn prefill_step(n: usize, start: usize) -> StepInput {
+pub(crate) fn prefill_step(n: usize, start: usize) -> StepInput {
     StepInput {
         token_ids: (0..n as i32).collect(),
         positions: (start as i32..(start + n) as i32).collect(),
@@ -99,9 +99,8 @@ fn only_plain_single_sequence_prefill_is_split() {
     assert!(plan_split(&deltas, 2048, 4096, true).is_none());
 }
 
-#[test]
-fn images_keep_a_step_whole_only_on_the_runner_that_embeds_the_tokens() {
-    let mut input = prefill_step(4096, 0);
+/// `input` with one image placed in it.
+pub(crate) fn with_image(mut input: StepInput) -> StepInput {
     input.vision_inputs = vec![VisionStepInput {
         image: Arc::new(RgbImage {
             width: 0,
@@ -113,6 +112,12 @@ fn images_keep_a_step_whole_only_on_the_runner_that_embeds_the_tokens() {
         grid_thw: Some([1, 2, 2]),
         step_token_positions: vec![7],
     }];
+    input
+}
+
+#[test]
+fn images_keep_a_step_whole_only_on_the_runner_that_embeds_the_tokens() {
+    let input = with_image(prefill_step(4096, 0));
     assert!(plan_split(&input, 2048, 4096, true).is_none());
     // A stage that receives streams has the image rows in them and splits like plain text.
     let plan = plan_split(&input, 2048, 4096, false).unwrap();

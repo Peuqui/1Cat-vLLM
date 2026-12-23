@@ -2,8 +2,17 @@
 // Which Qwen4 configurations can run the prefill micro-batch split: the one predicate that decides the
 // KV reserve and the split, with the reason the boot reports for a switch without effect.
 
-use super::{split_blockers, split_reserve};
+use super::{plan_rank_split, split_blockers, split_reserve};
 use crate::prefill_split::resolve_split_min_tokens;
+use crate::prefill_split::tests::{prefill_step, with_image};
+
+/// A Qwen4 rank places the images of a step itself, so such a step runs in one pass.
+#[test]
+fn a_qwen4_rank_keeps_a_step_with_images_whole() {
+    assert!(plan_rank_split(&prefill_step(4096, 0), 2048, 2048).is_some());
+    let input = with_image(prefill_step(4096, 0));
+    assert!(plan_rank_split(&input, 2048, 2048).is_none());
+}
 
 /// Half B of a split chunk reads the PLE rows that `prepare_step` looked up for the whole chunk,
 /// from row a on (`rows_from`): their n-gram context is the one of the unsplit pass. A second lookup

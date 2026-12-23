@@ -106,17 +106,22 @@ pub(super) fn split_blockers(
     blockers
 }
 
+/// The cut of a step on a Qwen4 rank. It is never a later pipeline stage: it embeds the tokens of
+/// the step, so a step with images stays whole.
+fn plan_rank_split(
+    input: &StepInput,
+    min_tokens: usize,
+    partner_max_tokens: usize,
+) -> Option<SplitPlan> {
+    plan_split(input, min_tokens, partner_max_tokens, true)
+}
+
 impl Qwen4MoeRank {
     /// Called at the end of `prepare_step`: arms the micro-batch split for this step or clears it.
     pub(super) fn prepare_prefill_split(&mut self, input: &StepInput) {
         if let Some(split) = self.split.as_mut() {
-            // This runner is never a later pipeline stage: it embeds the tokens of the step.
-            split.pending = plan_split(
-                input,
-                split.min_tokens,
-                split.partner.max_chunk_tokens(),
-                true,
-            );
+            split.pending =
+                plan_rank_split(input, split.min_tokens, split.partner.max_chunk_tokens());
         }
     }
 
