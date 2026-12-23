@@ -17,13 +17,13 @@
 use std::path::Path;
 use std::sync::Barrier;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use onecat_ops::{Comm, DeviceBuffer, DevicePtr, Event, OnecatStream, Session};
 use onecat_plan::{ModelFamily, VerifyLengthConfig};
 
 use super::runner_draft::{DraftSetup, Glm5Draft};
 use super::{Glm5KdaBatch, Glm5KdaReplay, Glm5LayerSpec, Glm5Runner, Glm5Stage, KdaReplayRows};
-use crate::blocks::HybridGdnPool;
+use crate::blocks::{GdnPoolConfig, HybridGdnPool};
 use crate::{DraftTicket, GraphCaptureDims, SpecProfile, StageSpeculator, StepInput, VerifyWidths};
 
 /// Round cost per verified draft token relative to the fixed round cost, the V1 value for
@@ -36,6 +36,20 @@ const GLM_VERIFY_COST_RATIO: f64 = 0.119;
 
 /// Sequences a speculative round verifies at once: the verify graphs are captured for one.
 const SPEC_MAX_CONCURRENCY: usize = 1;
+
+/// The verify graphs upload the logical state slots while the KDA replay tracker records physical
+/// ones (`Glm5Runner::prepare_verify_replay`). Both name the same slot only in a pool that keeps a
+/// physical slot for every logical one, so a pool that decouples them is refused.
+pub(super) fn ensure_coupled_kda_slots(pool: &GdnPoolConfig) -> Result<()> {
+    ensure!(
+        pool.phys_usable_slots == 0,
+        "the GLM runner needs one physical KDA slot per sequence slot, the pool decouples {} \
+         logical from {} physical ones",
+        pool.usable_slots,
+        pool.phys_usable_slots
+    );
+    Ok(())
+}
 
 /// What the PP speculation machine needs to know about the GLM speculator: verify length
 /// `1 + draft_block`, one sequence per round, the length rule of V1.

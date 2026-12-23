@@ -7,7 +7,8 @@ use anyhow::Result;
 use onecat_plan::fixtures::{glm_config, pp_config, rtx8000, v100};
 use onecat_plan::{EngineConfig, SM70ExecutionPlan, glm_max_batch};
 
-use super::Glm5RunnerConfig;
+use super::runner_spec::ensure_coupled_kda_slots;
+use super::{Glm5LayerSpec, Glm5RunnerConfig};
 use crate::blocks::resolve_max_batch;
 
 #[test]
@@ -112,5 +113,17 @@ fn planner_and_runner_share_one_max_batch() -> Result<()> {
         assert_eq!(runner.max_batch, resolve_max_batch(&plan));
         assert_eq!(runner.max_batch, glm_max_batch(max_concurrency));
     }
+    Ok(())
+}
+
+#[test]
+fn speculation_refuses_a_pool_with_fewer_physical_than_logical_kda_slots() -> Result<()> {
+    let mut pool = Glm5LayerSpec::from_model_config(&glm_config()?)
+        .kda
+        .pool_config(2, 2, 0);
+    ensure_coupled_kda_slots(&pool)?;
+    pool.phys_usable_slots = 1;
+    let err = ensure_coupled_kda_slots(&pool).unwrap_err().to_string();
+    assert!(err.contains("2 logical from 1 physical"), "{err}");
     Ok(())
 }

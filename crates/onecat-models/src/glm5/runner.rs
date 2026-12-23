@@ -26,7 +26,7 @@ use tracing::info;
 
 use super::kv_copy::KvCopyBuffers;
 use super::runner_draft::DraftSetup;
-use super::runner_spec::{Glm5Spec, glm_spec_profile};
+use super::runner_spec::{Glm5Spec, ensure_coupled_kda_slots, glm_spec_profile};
 use super::{
     Glm5Batch, Glm5Head, Glm5HeadCapacity, Glm5LayerSpec, Glm5Stage, Glm5StageCapacity,
     Glm5StageScratch, Glm5StageState,
@@ -164,11 +164,9 @@ impl Glm5Runner {
         let stage = Glm5Stage::resolve(sess, &arena, model_cfg, &spec, layers.clone())?;
         let stage_bytes = vram.take()?;
 
-        let kda_pool = HybridGdnPool::alloc(
-            sess,
-            &stage.kda_pool_config(config.max_batch, config.prefix_slots),
-            stream,
-        )?;
+        let pool_config = stage.kda_pool_config(config.max_batch, config.prefix_slots);
+        ensure_coupled_kda_slots(&pool_config)?;
+        let kda_pool = HybridGdnPool::alloc(sess, &pool_config, stream)?;
         let kda_pool_bytes = vram.take()?;
         let total_kv_blocks = kv_blocks(&layers, model_cfg, config)?;
         let block_size = config.block_size as i32;
