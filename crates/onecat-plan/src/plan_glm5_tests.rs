@@ -66,6 +66,22 @@ fn an_unknown_mlp_layer_type_is_refused_with_its_layer() {
     assert!(parse_dense_mlp_layers(&json!({}), 3).unwrap().is_empty());
 }
 
+/// Only GLM-5.3 reads `mlp_layer_types`: another family with values of its own under this key
+/// still loads.
+#[test]
+fn the_mlp_layer_types_of_another_family_are_not_read() {
+    let other = ModelConfig::from_json_value(&serde_json::json!({
+        "architectures": ["DeepseekV4ForCausalLM"],
+        "model_type": "deepseek_v4",
+        "vocab_size": 129280, "hidden_size": 4096, "num_hidden_layers": 2,
+        "num_attention_heads": 64,
+        "mlp_layer_types": ["full_attention", "moe"]
+    }))
+    .unwrap();
+    assert_eq!(other.family, ModelFamily::DeepseekV41);
+    assert!(other.dense_mlp_layers.is_empty());
+}
+
 /// The real checkpoint config (`GLM_CHECKPOINT_DIR`) parses to the same family and layer pattern.
 #[test]
 #[ignore = "needs GLM_CHECKPOINT_DIR: the GLM-5.3-Flash NVFP4 checkpoint"]

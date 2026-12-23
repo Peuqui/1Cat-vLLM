@@ -518,7 +518,12 @@ impl ModelConfig {
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
         let decoder_sparse_step = get_usize(text, "decoder_sparse_step", 1);
-        let dense_mlp_layers = parse_dense_mlp_layers(text, num_hidden_layers)?;
+        // Other families may use the same key with their own values; it is not read for them.
+        let dense_mlp_layers = if family == ModelFamily::Glm5Next {
+            parse_dense_mlp_layers(text, num_hidden_layers)?
+        } else {
+            Vec::new()
+        };
         let dcp_enabled = text
             .get("dcp_enabled")
             .or_else(|| root.get("dcp_enabled"))
