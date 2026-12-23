@@ -196,7 +196,8 @@ pub(super) struct Snapshot {
     pub(super) hidden: Vec<f32>,
     pub(super) gate_up_max: f32,
     pub(super) row_scale_max: f32,
-    /// Largest finite residual (actual units; the FP16 down output is this divided by the row scale).
+    /// Largest finite residual (actual units; the FP16 down output is this divided by the row
+    /// scale).
     pub(super) residual_max: f32,
     pub(super) q_max: f32,
     pub(super) attn_max: f32,

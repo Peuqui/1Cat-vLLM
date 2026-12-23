@@ -20,10 +20,10 @@ using onecat::sm70::hc_detail::round_f32_to_bf16_rne;
 using onecat::sm70::hc_detail::silu_f32;
 
 // Row scale of every SwiGLU variant (the single source): the smallest power of two that is at least
-// `min_row_scale` and at least max / 32752, and its inverse. The maximum is a BF16 value, so max / 32752 never lies
-// on a power of two and the multiplication by the reciprocal rounds to the same power of two as the
-// division. A row whose maximum is infinite gets scale inf and inverse 0 (the exponent subtraction
-// would wrap to a negative number).
+// `min_row_scale` and at least max / 32752, and its inverse. The maximum is a BF16 value, so
+// max / 32752 never lies on a power of two and the multiplication by the reciprocal rounds to the
+// same power of two as the division. A row whose maximum is infinite gets scale inf and inverse 0
+// (the exponent subtraction would wrap to a negative number).
 __device__ __forceinline__ void silu_row_scale(float row_max, float min_row_scale, float* out_scale,
                                                float* out_inv_scale) {
   const float ratio = fmaxf(row_max * (1.0f / 32752.0f), min_row_scale);
