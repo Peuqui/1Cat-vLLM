@@ -536,3 +536,11 @@ fn the_block_sequence_hands_over_the_compute_on_the_streams_of_a_card() {
         }
     }
 }
+
+/// GLM has no model side of the split yet, so the engine must refuse the switch for it instead of
+/// building a partner that no runner uses.
+#[test]
+fn glm_gets_no_prefill_partner() {
+    let glm = onecat_plan::fixtures::glm_config().unwrap();
+    assert!(!crate::uses_prefill_partner(&glm));
+}
