@@ -449,6 +449,16 @@ impl DFlash2Shared {
     }
 }
 
+/// The taps of an external caller. The shared path takes an empty list for an engine without
+/// taps and returns, which here would leave the drafter's KV unwritten without a word.
+fn ensure_external_taps(taps: &[DevicePtr]) -> Result<()> {
+    ensure!(
+        !taps.is_empty(),
+        "the DFlash2 context commit got no tap buffer of the target"
+    );
+    Ok(())
+}
+
 impl SharedDFlash2Engine {
     /// Populates DFlash2's context KV caches across all draft layers from the taps the target holds
     /// itself (`DFlash2HostConfig::external_aux_taps`): `taps` are their buffers, one per tapped layer.
@@ -467,6 +477,7 @@ impl SharedDFlash2Engine {
             self.shared.host.external_aux_taps,
             "the engine owns its taps; populate_context_kv reads them"
         );
+        ensure_external_taps(taps)?;
         self.shared.populate_context_kv_from_taps(
             sess,
             taps,
@@ -505,7 +516,13 @@ impl SharedDFlash2Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::dflash2_allow_qpn8_ctx_gemm;
+    use super::{dflash2_allow_qpn8_ctx_gemm, ensure_external_taps};
+
+    #[test]
+    fn an_external_context_commit_without_taps_is_refused() {
+        let err = ensure_external_taps(&[]).unwrap_err().to_string();
+        assert!(err.contains("no tap buffer"), "{err}");
+    }
 
     #[test]
     fn dflash2_qpn8_ctx_gemm_isolates_prefill_lane_small_chunks() {
