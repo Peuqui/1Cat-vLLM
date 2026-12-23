@@ -719,8 +719,7 @@ fn locate_draft_dir_uses_the_sidecar_name_of_the_family() {
 
 /// A GLM pipeline stage loads its own pack (`<root>/stage<N>`, with a `rank0.1cw` of the target
 /// weights only) and keeps the DFlash2 drafter in the `dflash2` sidecar beside it. The stage's own
-/// manifest has no drafter tensors, so the presence must come from the sidecar; reading only the
-/// stage manifest left every stage without a speculator and the first speculative step failed.
+/// manifest has no drafter tensors, so the presence must come from the sidecar.
 #[test]
 fn a_glm_stage_pack_finds_its_dflash2_drafter_in_the_sidecar() {
     let root = TempDir::new("glm_stage_sidecar");
