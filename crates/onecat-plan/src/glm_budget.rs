@@ -212,7 +212,8 @@ fn glm_drafter_bytes(
         .unwrap_or(u64::MAX);
     (
         drafter.vram_arena_bytes(embed_on_host),
-        taps + ring + drafter.engine_scratch_bytes(max_batch, step_tokens),
+        taps.saturating_add(ring)
+            .saturating_add(drafter.engine_scratch_bytes(max_batch, step_tokens)),
     )
 }
 
@@ -307,7 +308,7 @@ pub(crate) fn glm_stage_budget(
             model_cfg.hidden_size,
         );
         weights += weight_bytes;
-        workspace_bytes += runtime_bytes;
+        workspace_bytes = workspace_bytes.saturating_add(runtime_bytes);
     }
     let kv_available = generic
         .usable_vram_bytes

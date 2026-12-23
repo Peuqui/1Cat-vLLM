@@ -171,6 +171,20 @@ fn the_last_stage_pays_for_the_drafters_pack_ring_scratch_and_taps() {
     assert!(lost > 0);
 }
 
+/// A ring of more than `i32::MAX` token rows has no size; it must leave no KV block instead of
+/// overflowing into a small number.
+#[test]
+fn a_drafter_ring_without_a_size_counts_as_more_than_any_card() {
+    let endless = DrafterPlan {
+        sliding_window: i32::MAX,
+        ..drafter()
+    };
+    assert_eq!(endless.ring_kv_bytes(2, 1 + MTP_STEPS), None);
+    let (budget, _) = stage_budget_of(last_stage(), Some(&endless));
+    assert_eq!(budget.num_kv_blocks, 0);
+    assert_eq!(budget.activation_workspace_bytes, u64::MAX);
+}
+
 #[test]
 fn the_selector_is_counted_only_when_the_pack_carries_one() {
     let plain = DrafterPlan {
