@@ -9,7 +9,6 @@ use anyhow::{Result, bail};
 use crate::accel::{AccelerationProfile, SpecAccelPolicy};
 use crate::config::KvCodecKind;
 use crate::model_config::{ModelConfig, ModelFamily};
-use crate::stage_layout::StageLayout;
 use crate::state_pool_budget::PrefixStateKind;
 
 const DEEPSEEK_EXTRA_EOS: &[i32] = &[1, 128805];
@@ -68,6 +67,10 @@ pub struct ModelCapabilities {
     /// `mlp_down_row_scale_floor` of its `DFlash2HostConfig`). The drafter carries the `down_proj`
     /// output in FP16 as `actual / scale`; a floor of 1 is the plain value.
     pub dflash2_mlp_down_row_scale_floor: f32,
+    /// Whether the family's DFlash2 drafter keeps no cos/sin table of every position and computes
+    /// the rows of a step's positions when the step runs (the `rope_rows_per_step` of its
+    /// `DFlash2HostConfig`): the same bits without `context * head_dim * 4` bytes on the card.
+    pub dflash2_rope_rows_per_step: bool,
 }
 
 impl ModelFamily {
@@ -92,6 +95,7 @@ impl ModelFamily {
                 supports_host_embedding: false,
                 runs_vision_tower: true,
                 dflash2_mlp_down_row_scale_floor: 1.0,
+                dflash2_rope_rows_per_step: false,
             },
             Self::Gemma4 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -110,6 +114,7 @@ impl ModelFamily {
                 supports_host_embedding: false,
                 runs_vision_tower: true,
                 dflash2_mlp_down_row_scale_floor: 1.0,
+                dflash2_rope_rows_per_step: false,
             },
             Self::Qwen4Moe => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -128,6 +133,7 @@ impl ModelFamily {
                 supports_host_embedding: false,
                 runs_vision_tower: true,
                 dflash2_mlp_down_row_scale_floor: 1.0,
+                dflash2_rope_rows_per_step: false,
             },
             Self::DeepseekV41 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -148,6 +154,7 @@ impl ModelFamily {
                 supports_host_embedding: true,
                 runs_vision_tower: true,
                 dflash2_mlp_down_row_scale_floor: 1.0,
+                dflash2_rope_rows_per_step: false,
             },
             Self::Glm5Next => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -175,6 +182,9 @@ impl ModelFamily {
                 // scale of 1 (and 2.3e5 with a window cut) while FP16 ends at 65504. 16 leaves that
                 // headroom.
                 dflash2_mlp_down_row_scale_floor: 16.0,
+                // A table of every position of its context (425 MiB at 870 400 positions) would
+                // come off the cards of the last stage, which bound the context.
+                dflash2_rope_rows_per_step: true,
             },
             Self::Inkling2 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -193,6 +203,7 @@ impl ModelFamily {
                 supports_host_embedding: false,
                 runs_vision_tower: true,
                 dflash2_mlp_down_row_scale_floor: 1.0,
+                dflash2_rope_rows_per_step: false,
             },
             Self::Mistral5 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -211,6 +222,7 @@ impl ModelFamily {
                 supports_host_embedding: false,
                 runs_vision_tower: true,
                 dflash2_mlp_down_row_scale_floor: 1.0,
+                dflash2_rope_rows_per_step: false,
             },
             Self::MuseGlimmer => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -231,6 +243,7 @@ impl ModelFamily {
                 supports_host_embedding: false,
                 runs_vision_tower: true,
                 dflash2_mlp_down_row_scale_floor: 1.0,
+                dflash2_rope_rows_per_step: false,
             },
         }
     }
@@ -260,25 +273,6 @@ impl ModelFamily {
         self.capabilities().supports_pipeline_parallel
     }
 
-    /// Refuses a layout the family's runner does not serve, naming the stage that stops it. The
-    /// GLM-5.3 runner serves one card per pipeline stage, while its plan prices wider stages too.
-    /// The one rule for the runner itself and for `serve` and `bench`, which ask before a pack is
-    /// made for a layout that cannot start.
-    pub fn check_runner_serves(self, layout: &StageLayout) -> Result<()> {
-        if !matches!(self, Self::Glm5Next) {
-            return Ok(());
-        }
-        let widths = layout.widths();
-        if let Some(stage) = widths.iter().position(|&width| width != 1) {
-            bail!(
-                "the GLM runner serves one device per pipeline stage, pipeline stage {stage} of the \
-                 plan has {} cards",
-                widths[stage]
-            );
-        }
-        Ok(())
-    }
-
     #[inline]
     /// Whether the prefix state is only a sliding-window tail that can still be copied after the
     /// step that wrote it, so a finished answer can become a prefix checkpoint.
@@ -293,6 +287,11 @@ impl ModelFamily {
     #[inline]
     pub const fn dflash2_mlp_down_row_scale_floor(self) -> f32 {
         self.capabilities().dflash2_mlp_down_row_scale_floor
+    }
+
+    #[inline]
+    pub const fn dflash2_rope_rows_per_step(self) -> bool {
+        self.capabilities().dflash2_rope_rows_per_step
     }
 
     #[inline]
@@ -565,6 +564,10 @@ mod tests {
             ModelFamily::Qwen35Dense.dflash2_mlp_down_row_scale_floor(),
             1.0
         );
+        // Only the GLM drafter gives up the table of every position.
+        assert!(ModelFamily::Glm5Next.dflash2_rope_rows_per_step());
+        assert!(!ModelFamily::Qwen35Dense.dflash2_rope_rows_per_step());
+        assert!(!ModelFamily::MuseGlimmer.dflash2_rope_rows_per_step());
 
         let ink = ModelFamily::Inkling2.capabilities();
         assert!(ink.supports_decode_lookahead);
@@ -643,39 +646,6 @@ mod tests {
                 assert_eq!(family.resolve_kv_codec(codec).unwrap(), codec);
             }
         }
-    }
-
-    #[test]
-    fn the_glm_runner_layout_rule_names_the_first_wide_stage_and_binds_no_other_family() {
-        let wide = StageLayout::parse("1,2,2").unwrap();
-        // Seen from any stage, the layout is the same pipeline.
-        for stage in 0..3 {
-            let seen = wide.clone().at_stage(stage).unwrap();
-            assert_eq!(
-                ModelFamily::Glm5Next
-                    .check_runner_serves(&seen)
-                    .unwrap_err()
-                    .to_string(),
-                "the GLM runner serves one device per pipeline stage, pipeline stage 1 of the \
-                 plan has 2 cards"
-            );
-        }
-        let late = StageLayout::parse("1,1,4").unwrap();
-        let error = ModelFamily::Glm5Next
-            .check_runner_serves(&late)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.ends_with("pipeline stage 2 of the plan has 4 cards"),
-            "{error}"
-        );
-        let narrow = StageLayout::uniform(1, 5).unwrap();
-        ModelFamily::Glm5Next.check_runner_serves(&narrow).unwrap();
-        // The pipeline family whose stages are as wide as `--tp` says.
-        ModelFamily::DeepseekV41.check_runner_serves(&wide).unwrap();
-        ModelFamily::Qwen35Dense
-            .check_runner_serves(&StageLayout::uniform(4, 1).unwrap())
-            .unwrap();
     }
 
     #[test]

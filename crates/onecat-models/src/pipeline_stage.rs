@@ -351,8 +351,8 @@ pub fn visit_pipeline_stage<V: PipelineStageVisitor>(
         })),
         // The layers of a GLM stage are the ones its weight pack holds, so the stage position is
         // not needed to build the runner.
-        ModelFamily::Glm5Next => Ok(visitor.visit(|sess, arena, cfg, plan, _rank, _stage| {
-            Glm5Runner::from_plan(sess, arena, cfg, plan)
+        ModelFamily::Glm5Next => Ok(visitor.visit(|sess, arena, cfg, plan, rank, _stage| {
+            Glm5Runner::from_plan(sess, arena, cfg, plan, rank)
         })),
         other => bail!("model family {other:?} has no pipeline stage runner"),
     }

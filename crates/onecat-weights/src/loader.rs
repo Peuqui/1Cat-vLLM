@@ -100,7 +100,7 @@ impl Default for LoadOptions {
 pub struct WeightArena {
     arena: DeviceBuffer,
     /// Host-resident tensors by name; the arena holds none of their bytes.
-    host: HashMap<String, Arc<PinnedBuf<u8>>>,
+    pub(crate) host: HashMap<String, Arc<PinnedBuf<u8>>>,
     pack_dir: PathBuf,
     pub header: OnecwHeader,
     pub manifest: OnecwManifest,

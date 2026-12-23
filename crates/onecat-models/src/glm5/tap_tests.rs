@@ -59,7 +59,7 @@ fn read_slot(
 fn stage_taps_equal_the_mean_of_the_streams_after_their_layers() -> Result<()> {
     let checkpoint = checkpoint()?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
-    let spec = Glm5LayerSpec::from_model_config(&cfg);
+    let spec = Glm5LayerSpec::from_model_config(&cfg, &super::stage_tests::whole_stage(&cfg));
     let hidden = spec.hc.hidden_size as usize;
     let sess = session()?;
     let stream = sess.compute_stream();
@@ -87,6 +87,7 @@ fn stage_taps_equal_the_mean_of_the_streams_after_their_layers() -> Result<()> {
         &state,
         &batch,
         buffers.token_ids(),
+        None,
         stream,
         |index| {
             // Before layer 2: the streams after layer 1.
@@ -117,7 +118,7 @@ fn stage_taps_equal_the_mean_of_the_streams_after_their_layers() -> Result<()> {
 fn runner_declares_the_taps_as_aux_egress_and_takes_them() -> Result<()> {
     let checkpoint = checkpoint()?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
-    let spec = Glm5LayerSpec::from_model_config(&cfg);
+    let spec = Glm5LayerSpec::from_model_config(&cfg, &super::stage_tests::whole_stage(&cfg));
     let hidden = spec.hc.hidden_size as usize;
     let sess = session()?;
     let stream = sess.compute_stream();
@@ -127,8 +128,9 @@ fn runner_declares_the_taps_as_aux_egress_and_takes_them() -> Result<()> {
         &cfg,
         &Glm5RunnerConfig {
             tap_layers: TAP_LAYERS.to_vec(),
-            ..config()
+            ..config(&cfg)
         },
+        0,
     )?;
     assert!(runner.is_first_stage() && !runner.is_last_stage());
     // The first stage receives nothing and hands both taps on, after the streams.

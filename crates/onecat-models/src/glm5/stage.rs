@@ -8,7 +8,7 @@
 use std::ops::Range;
 
 use anyhow::{Result, anyhow, bail};
-use onecat_ops::{DevicePtr, DeviceView, OnecatStream, Session, tensor as ops_tensor};
+use onecat_ops::{Comm, DevicePtr, DeviceView, OnecatStream, Session, tensor as ops_tensor};
 use onecat_plan::{
     GlmStageLayers, GlmStageScratchLayout, IndexerOwned, LayerKind, ModelConfig, glm_indexer_owned,
 };
@@ -90,7 +90,7 @@ impl Glm5Stage {
         };
         let stream = sess.compute_stream();
         let mut prepack =
-            Nvfp4ExpertsPrepack::new(sess, spec.hc.hidden_size, cfg.moe_intermediate_size as i32)?;
+            Nvfp4ExpertsPrepack::new(sess, spec.hc.hidden_size, spec.tp.moe_inter as i32)?;
         let layer = layers
             .clone()
             .map(|index| Glm5Layer::resolve(arena, cfg, spec, index, &mut prepack, stream))
@@ -160,7 +160,9 @@ impl Glm5Stage {
     }
 
     /// Advances the streams in `scratch` by this stage's layers; the first stage starts from the
-    /// embeddings of `token_ids` (`[num_tokens]` `i32` on the device).
+    /// embeddings of `token_ids` (`[num_tokens]` `i32` on the device). `comm` joins the cards of
+    /// the stage; a stage of one card needs none.
+    #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
         sess: &Session,
@@ -168,9 +170,12 @@ impl Glm5Stage {
         state: &Glm5StageState,
         batch: &Glm5Batch,
         token_ids: DevicePtr,
+        comm: Option<&Comm>,
         stream: OnecatStream,
     ) -> Result<()> {
-        self.forward_with(sess, scratch, state, batch, token_ids, stream, |_| Ok(()))
+        self.forward_with(sess, scratch, state, batch, token_ids, comm, stream, |_| {
+            Ok(())
+        })
     }
 
     /// `forward` that calls `before_layer` with the stage-local index of each layer before it is
@@ -184,6 +189,7 @@ impl Glm5Stage {
         state: &Glm5StageState,
         batch: &Glm5Batch,
         token_ids: DevicePtr,
+        comm: Option<&Comm>,
         stream: OnecatStream,
         mut before_layer: impl FnMut(usize) -> Result<()>,
     ) -> Result<()> {
@@ -209,7 +215,7 @@ impl Glm5Stage {
         }
         for (index, (layer, state)) in self.layer.iter().zip(&state.layers).enumerate() {
             before_layer(index)?;
-            layer.forward(sess, &scratch.layer, state, batch, streams, stream)?;
+            layer.forward(sess, &scratch.layer, state, batch, streams, comm, stream)?;
             if let Some(taps) = &scratch.taps {
                 taps.capture_after_layer(
                     self.layers.start + index,

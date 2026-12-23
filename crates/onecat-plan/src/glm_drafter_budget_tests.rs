@@ -13,17 +13,17 @@ use crate::fixtures::{glm_config, pp_config, v100};
 use crate::glm_budget;
 use crate::glm_weights::GlmWeightLayout;
 use crate::pp_stages::StageShare;
-use crate::spec_drafter::{DrafterPlan, DrafterRankDims, SpecBudget};
+use crate::spec_drafter::{DraftRowProjection, DrafterPlan, DrafterRankDims, SpecBudget};
 use crate::stage_layout::StageLayout;
-use crate::{ModelConfig, VramBudget};
+use crate::{ModelConfig, ModelFamily, VramBudget};
 
 const MIB: u64 = 1024 * 1024;
 const MTP_STEPS: usize = 6;
 const PREFILL_CHUNK: usize = 1024;
 /// Bytes of the real drafter pack's arena, the embedding included.
-const PACK_BYTES: u64 = 3_610_938_368;
+pub(crate) const PACK_BYTES: u64 = 3_610_938_368;
 /// The target embedding in the pack: 154 880 rows of 4096 FP16 values.
-const EMBEDDING_BYTES: u64 = 154_880 * 4096 * 2;
+pub(crate) const EMBEDDING_BYTES: u64 = 154_880 * 4096 * 2;
 
 /// The GLM-5.3-Flash drafter: 5 layers, hidden 4096, FFN 12288, 32 query and 8 KV heads of 128,
 /// a block of 8, a window of 2048 and taps after layers 5, 14, 24, 33 and 42. Cut for one card.
@@ -31,8 +31,9 @@ fn drafter() -> DrafterPlan {
     drafter_cut_for(1)
 }
 
-/// The same drafter as a pack cut for the `width` cards of a last stage.
-fn drafter_cut_for(width: usize) -> DrafterPlan {
+/// The same drafter as a pack cut for the `width` cards of a last stage. Its draft-row projections
+/// count as stored in a form that stays on the card; `draft_row_fp16_tests.rs` has the dense pack.
+pub(crate) fn drafter_cut_for(width: usize) -> DrafterPlan {
     DrafterPlan {
         dir: PathBuf::from("/packs/dflash2"),
         arena_bytes: PACK_BYTES,
@@ -44,11 +45,68 @@ fn drafter_cut_for(width: usize) -> DrafterPlan {
         num_kv_heads: 8,
         head_dim: 128,
         block_size: 8,
+        conv_taps: 2,
+        conv_group_size: 16,
         sliding_window: 2048,
         tap_layers: vec![5, 14, 24, 33, 42],
         selector_rank: 256,
+        draft_row_fp16_bytes: [0; DraftRowProjection::COUNT],
         rank: DrafterRankDims::new(32, 8, 12288, 128, width).unwrap(),
     }
+}
+
+/// The context the test budgets are sized for.
+pub(crate) const MAX_CONTEXT: usize = 8192;
+
+/// Where the GLM drafter's cos/sin rows come from, as its runner sets it.
+const ROPE_PER_STEP: bool = ModelFamily::Glm5Next.dflash2_rope_rows_per_step();
+
+/// What the engine and the runner of this drafter allocate on a card that holds `kv` and `q`
+/// values of K/V and Q heads and an FFN of `ffn`, without the selector: every buffer by its shape,
+/// for a round of 8 rows (the anchor and 7 drafts), steps of `STEP_TOKENS` and `context` positions.
+fn engine_by_hand(kv: u64, q: u64, ffn: u64, context: u64) -> u64 {
+    let h = 4096u64;
+    // The five taps concatenated per row, and the context projected from them (FP16).
+    let taps = 6 * STEP_TOKENS * h * 2;
+    // K and V of a step, and of the 8 draft rows of all 5 layers in one piece (FP16).
+    let step_kv = STEP_TOKENS * kv * 4 + 8 * 5 * 2 * kv * 2;
+    // Per row: the FP32 residual, embedding, hidden and convolution output, Q and the attention
+    // output, the FFN's gate/up and middle; and the hidden rows of the 7 drafts.
+    let activations = 8 * (h * 10 + q * 4 + ffn * 6) + 7 * h * 2;
+    // The convolutions' 2 sides x 2 taps x 256 groups of coefficients per row (FP16), the SwiGLU's
+    // scratch (its kernel's layout), a row scale per row, two metadata slabs of 5 and 13 lists of
+    // 64 i32, the mask rows of every round length (8 lists of 7), the draft and the verify ids.
+    let conv_cols = 2 * 2 * (h / 16);
+    assert_eq!(conv_cols, 1024);
+    let round = 8 * conv_cols * 2
+        + onecat_ops::spec::silu_mul_scratch_bytes(8, ffn as i32) as u64
+        + 8 * 4
+        + (5 + 13) * 64 * 4
+        + 8 * 7 * 4
+        + 7 * 4
+        + 8 * 4;
+    // INT8 copies, a code per weight: the tap projection, per layer Q/K/V together, K/V together,
+    // the output projection, the two convolution projections and the FFN's two, and the K/V of
+    // all layers in one piece.
+    let codes = h * 5 * h
+        + 5 * ((q + 2 * kv) * h + 2 * kv * h + h * q + 2 * conv_cols * h + 3 * ffn * h)
+        + 5 * 2 * kv * h;
+    // Their scales: FP16, one per output and 128 inputs. The inputs are the hidden size, but for
+    // the tap projection (the five taps), the output projection (Q) and the FFN's down (FFN).
+    let groups = h / 128;
+    let scales = 2
+        * ((5 * groups) * h
+            + 5 * (groups * ((q + 2 * kv) + 2 * kv + 2 * conv_cols + 2 * ffn)
+                + (q / 128) * h
+                + (ffn / 128) * h)
+            + groups * 5 * 2 * kv);
+    // The cos/sin rows of a step and of the round, 128 FP32 values each, and a row number (i32)
+    // per row of the longer of the two: the GLM drafter keeps no table of every position.
+    let rope = (STEP_TOKENS + 8) * 128 * 4 + STEP_TOKENS * 4;
+    // The runner: a 128 MiB workspace, an i32 per page of 16 positions and one for the padding
+    // page, and the positions and ring rows of a commit.
+    let runner = 128 * MIB + (context.div_ceil(16) + 1) * 4 + 2 * STEP_TOKENS * 4;
+    taps + step_kv + activations + round + codes + scales + rope + runner
 }
 
 /// The cut per card is the DFlash2 packer's: query heads and the FFN width divide by the cards,
@@ -97,7 +155,7 @@ fn the_plan_of_a_pack_is_cut_for_the_cards_its_header_names() {
     let probe = |tp_size: usize, kv_heads: i32| {
         let mut meta = [0i32; 22];
         meta[..7].copy_from_slice(&[5, 4096, 12288, 32, kv_heads, 128, 8]);
-        meta[10..17].copy_from_slice(&[2048, 5, 5, 14, 24, 33, 42]);
+        meta[8..17].copy_from_slice(&[2, 16, 2048, 5, 5, 14, 24, 33, 42]);
         OnecwPackProbe {
             tp_size,
             df_meta: Some(meta),
@@ -112,6 +170,14 @@ fn the_plan_of_a_pack_is_cut_for_the_cards_its_header_names() {
     let two = plan(2, 8).unwrap();
     assert_eq!(two.rank, drafter_cut_for(2).rank);
     assert_eq!((two.num_heads, two.num_kv_heads), (32, 8));
+    assert_eq!((two.conv_taps, two.conv_group_size), (2, 16));
+    // A manifest that names no convolution is read as the engine reads it: one tap, groups of one.
+    let mut bare = probe(1, 8);
+    bare.df_meta.as_mut().unwrap()[8..10].fill(0);
+    let bare = DrafterPlan::from_probe(PathBuf::from("/packs/dflash2"), &bare)
+        .expect("the convolution is not part of the required geometry")
+        .unwrap();
+    assert_eq!((bare.conv_taps, bare.conv_group_size), (1, 1));
     assert_eq!(
         format!("{:#}", plan(2, 3).unwrap_err()),
         "the drafter pack in '/packs/dflash2': drafter KV heads 3 do not divide into 2 equal \
@@ -163,10 +229,29 @@ fn stage_budget_at(
     plan: Option<&DrafterPlan>,
     embed_on_host: bool,
 ) -> (VramBudget, ModelConfig) {
+    stage_budget_for(width, MAX_CONTEXT, share, plan, embed_on_host)
+}
+
+/// The budget of `share` on one card for a context of `max_context` tokens.
+fn stage_budget_ctx(
+    max_context: usize,
+    share: StageShare,
+    plan: Option<&DrafterPlan>,
+) -> (VramBudget, ModelConfig) {
+    stage_budget_for(1, max_context, share, plan, false)
+}
+
+pub(crate) fn stage_budget_for(
+    width: usize,
+    max_context: usize,
+    share: StageShare,
+    plan: Option<&DrafterPlan>,
+    embed_on_host: bool,
+) -> (VramBudget, ModelConfig) {
     let cfg = glm_config().unwrap();
     let mut config = EngineConfig {
         max_concurrency: 1,
-        max_context: 8192,
+        max_context,
         stage_layout: StageLayout::uniform(width, 2).unwrap(),
         ..pp_config(&[v100(0), v100(1)]).unwrap()
     };
@@ -190,7 +275,7 @@ fn stage_budget_at(
 /// A last stage of 5 layers (40..45) on a 48 GiB card, which holds the drafter and has room left
 /// for KV afterwards. (The real stage 4 of the 14,7,7,7,10 split has 10 layers and about 3 GB of
 /// KV before the drafter: see the report.)
-fn last_stage() -> StageShare {
+pub(crate) fn last_stage() -> StageShare {
     StageShare {
         first_layer: 40,
         num_layers: 5,
@@ -227,19 +312,10 @@ fn the_last_stage_pays_for_the_drafters_pack_ring_scratch_and_taps() {
     // K and V of 5 layers, 16 tokens, 8 heads of 128, FP16.
     let block_bytes = 5 * 2 * 16 * 8 * 128 * 2;
     let ring = blocks * block_bytes;
-    // Engine scratch: 6 tap-sized buffers (the five taps concatenated per row and the projected
-    // context; the taps themselves are the stage's, counted above), the context K/V of a step, the draft activations of 8
-    // rows, the INT8 copies of every projection, the candidate selector's buffers (7 draft rows:
-    // two Top-16 lists of FP32, the FP16 projection to rank 256 and the 16 x 16 FP32 edge scores),
-    // a 128 MiB workspace and a 64 MiB margin.
-    let (h, kv, q, ffn) = (4096u64, 1024u64, 4096u64, 12288u64);
-    let engine = 6 * STEP_TOKENS * h * 2
-        + (STEP_TOKENS * kv * 4 + 8 * 5 * 2 * kv * 2)
-        + 8 * (h * 12 + q * 4 + ffn * 6)
-        + (h * 5 * h + 5 * ((q + 2 * kv) * h + 2 * kv * h + h * q + 3 * ffn * h) + 5 * 2 * kv * h)
-        + SELECTOR_BYTES
-        + 128 * MIB
-        + 64 * MIB;
+    // The engine's and the runner's buffers (the taps themselves are the stage's, counted above)
+    // and the candidate selector's (7 draft rows: two Top-16 lists of FP32, the FP16 projection to
+    // rank 256 and the 16 x 16 FP32 edge scores). Nothing else: no margin stands in for a buffer.
+    let engine = engine_by_hand(1024, 4096, 12288, MAX_CONTEXT as u64) + SELECTOR_BYTES;
     assert_eq!(
         with.activation_workspace_bytes - without.activation_workspace_bytes,
         taps + ring + engine
@@ -274,18 +350,11 @@ fn a_card_of_a_last_stage_of_two_pays_for_its_share_of_the_drafter() {
     let taps = 5 * STEP_TOKENS * hidden * 2;
     // The same 261 ring pages as on one card, with 4 KV heads.
     let ring = 261 * (5 * 2 * 16 * 4 * 128 * 2);
-    let (h, kv, q, ffn) = (4096u64, 512u64, 2048u64, 6144u64);
+    let h = 4096u64;
     // The lists the two cards exchange: the card's own packed list, one of each card, and the
     // merged values and ids.
     let exchanged = (1 + 2) * 7 * 16 * 8 + 2 * 7 * 16 * 4;
-    let engine = 6 * STEP_TOKENS * h * 2
-        + (STEP_TOKENS * kv * 4 + 8 * 5 * 2 * kv * 2)
-        + 8 * (h * 12 + q * 4 + ffn * 6)
-        + (h * 5 * h + 5 * ((q + 2 * kv) * h + 2 * kv * h + h * q + 3 * ffn * h) + 5 * 2 * kv * h)
-        + SELECTOR_BYTES
-        + exchanged
-        + 128 * MIB
-        + 64 * MIB;
+    let engine = engine_by_hand(512, 2048, 6144, MAX_CONTEXT as u64) + SELECTOR_BYTES + exchanged;
     assert_eq!(
         with.activation_workspace_bytes - without.activation_workspace_bytes,
         taps + ring + engine
@@ -295,13 +364,71 @@ fn a_card_of_a_last_stage_of_two_pays_for_its_share_of_the_drafter() {
     let (alone_without, _) = stage_budget_at(1, last_stage(), None, false);
     let (alone_with, _) = stage_budget_at(1, last_stage(), Some(&drafter()), false);
     let alone = alone_with.activation_workspace_bytes - alone_without.activation_workspace_bytes;
+    // The halves of the ring, of the K/V of a step, of the Q and FFN activations, of the SwiGLU's
+    // scratch, of the codes of the divided projections, and of their scales: 32 groups of the
+    // hidden inputs for the outputs that went (Q/K/V, K/V, gate/up, K/V of all layers), and the
+    // groups that went of the output projection (16 of 32) and of the FFN's down (48 of 96).
+    let silu = |ffn: i32| onecat_ops::spec::silu_mul_scratch_bytes(8, ffn) as u64;
     let saved = 261 * (5 * 2 * 16 * 4 * 128 * 2)
         + (STEP_TOKENS * 512 * 4 + 8 * 5 * 2 * 512 * 2)
         + 8 * (2048 * 4 + 6144 * 6)
+        + (silu(12288) - silu(6144))
         + 5 * ((2048 + 2 * 512) * h + 2 * 512 * h + h * 2048 + 3 * 6144 * h)
         + 5 * 2 * 512 * h
+        + 2 * (5 * (32 * ((2048 + 2 * 512) + 2 * 512 + 2 * 6144) + 16 * h + 48 * h)
+            + 32 * 5 * 2 * 512)
         - exchanged;
     assert_eq!(alone - (taps + ring + engine), saved);
+}
+
+/// The GLM drafter keeps a page-table entry for every 16 positions of the context, so a longer
+/// context costs the last stage those bytes. Its cos/sin rows are those of a step, the same at
+/// every context; a drafter that keeps the table of every position pays 128 FP32 values for each.
+#[test]
+fn the_drafters_page_table_grows_with_the_context_and_its_position_rows_do_not() {
+    let cost_at = |max_context: usize| {
+        let (without, _) = stage_budget_ctx(max_context, last_stage(), None);
+        let (with, _) = stage_budget_ctx(max_context, last_stage(), Some(&drafter()));
+        with.activation_workspace_bytes - without.activation_workspace_bytes
+    };
+    // 50 000 - 512 pages of one i32.
+    assert_eq!(cost_at(800_000) - cost_at(MAX_CONTEXT), (50_000 - 512) * 4);
+    let rope_rows = |max_context: usize, per_step: bool| {
+        drafter()
+            .engine_bytes(1, 1024, max_context, per_step)
+            .rope_rows
+    };
+    // A step of 1024 positions and a round of 8 rows, and the row numbers of the step.
+    assert_eq!(rope_rows(800_000, true), (1024 + 8) * 128 * 4 + 1024 * 4);
+    assert_eq!(rope_rows(MAX_CONTEXT, true), rope_rows(800_000, true));
+    // A round longer than a step numbers its own rows.
+    assert_eq!(
+        drafter().engine_bytes(1, 4, MAX_CONTEXT, true).rope_rows,
+        (4 + 8) * 128 * 4 + 8 * 4
+    );
+    // The table of every position.
+    assert_eq!(rope_rows(800_000, false), 409_600_000);
+    assert_eq!(rope_rows(MAX_CONTEXT, false), 8192 * 128 * 4);
+}
+
+/// The INT8 copies of the projections are counted buffer by buffer: 1120 MiB of codes and 17.5 MiB
+/// of scales on one card, of which the ten convolution projections hold 40 MiB and 0.625 MiB.
+#[test]
+fn the_int8_copies_of_every_projection_are_counted() {
+    let bytes = drafter().engine_bytes(1, 1024, MAX_CONTEXT, ROPE_PER_STEP);
+    assert_eq!(bytes.int8_codes, 1120 * MIB);
+    assert_eq!(bytes.int8_scales, 35 * MIB / 2);
+    // With one coefficient per side a convolution projection has 2 outputs, no multiple of 32:
+    // the engine keeps no copy of it, and the plan counts none.
+    let one_coefficient = DrafterPlan {
+        conv_taps: 1,
+        conv_group_size: 4096,
+        ..drafter()
+    };
+    let without = one_coefficient.engine_bytes(1, 1024, MAX_CONTEXT, ROPE_PER_STEP);
+    assert_eq!(bytes.int8_codes - without.int8_codes, 40 * MIB);
+    assert_eq!(bytes.int8_codes - without.int8_codes, 10 * 1024 * 4096);
+    assert_eq!(bytes.int8_scales - without.int8_scales, 10 * 32 * 1024 * 2);
 }
 
 #[test]
@@ -313,8 +440,10 @@ fn the_selector_is_counted_only_when_the_pack_carries_one() {
     assert_eq!(SELECTOR_BYTES, 11_648);
     assert_eq!(drafter().selector_bytes(1), SELECTOR_BYTES);
     assert_eq!(plain.selector_bytes(1), 0);
+    let engine = |plan: &DrafterPlan| plan.engine_bytes(1, 1024, MAX_CONTEXT, ROPE_PER_STEP);
+    assert_eq!(engine(&drafter()).selector, SELECTOR_BYTES);
     assert_eq!(
-        drafter().engine_scratch_bytes(1, 1024) - plain.engine_scratch_bytes(1, 1024),
+        engine(&drafter()).total() - engine(&plain).total(),
         SELECTOR_BYTES
     );
     // Rows grow with the batch.
@@ -350,13 +479,29 @@ fn a_stage_before_the_last_holds_only_the_taps_it_has_seen() {
     );
 }
 
+/// `max_context == 0` resolves to at most the model's own context, and the runner sizes the
+/// drafter's tables for the resolved one: the plan counts them for the model's context, not for
+/// no position.
+#[test]
+fn an_auto_context_counts_the_drafters_tables_for_the_models_own_context() {
+    let cost_at = |max_context: usize| {
+        let (without, _) = stage_budget_ctx(max_context, last_stage(), None);
+        let (with, _) = stage_budget_ctx(max_context, last_stage(), Some(&drafter()));
+        with.activation_workspace_bytes - without.activation_workspace_bytes
+    };
+    let native = glm_config().unwrap().max_position_embeddings;
+    assert!(native > MAX_CONTEXT);
+    assert_eq!(cost_at(0), cost_at(native));
+    assert!(cost_at(0) > cost_at(MAX_CONTEXT));
+}
+
 #[test]
 fn without_a_drafter_the_budget_is_unchanged() {
     let (plain, _) = stage_budget(last_stage(), false);
     let cfg = glm_config().unwrap();
     let config = EngineConfig {
         max_concurrency: 1,
-        max_context: 8192,
+        max_context: MAX_CONTEXT,
         ..pp_config(&[v100(0), v100(1)]).unwrap()
     };
     let again = glm_budget::glm_stage_budget(
@@ -380,8 +525,8 @@ fn without_a_drafter_the_budget_is_unchanged() {
 #[test]
 fn the_drafters_embedding_is_not_counted_on_the_card_with_embed_on_host() {
     let plan = drafter();
-    assert_eq!(plan.vram_arena_bytes(false), PACK_BYTES);
-    assert_eq!(plan.vram_arena_bytes(true), PACK_BYTES - EMBEDDING_BYTES);
+    assert_eq!(plan.vram_arena_bytes(false, 1), PACK_BYTES);
+    assert_eq!(plan.vram_arena_bytes(true, 1), PACK_BYTES - EMBEDDING_BYTES);
     let (on_card, _) = stage_budget_embed(last_stage(), Some(&plan), false);
     let (on_host, _) = stage_budget_embed(last_stage(), Some(&plan), true);
     assert_eq!(
@@ -404,6 +549,6 @@ fn a_pack_without_the_embedding_keeps_all_its_bytes_on_the_card() {
         embedding_bytes: 0,
         ..drafter()
     };
-    assert!(!plan.embedding_on_host(true));
-    assert_eq!(plan.vram_arena_bytes(true), PACK_BYTES);
+    assert!(plan.host_resident_tensors(true, 1).is_empty());
+    assert_eq!(plan.vram_arena_bytes(true, 1), PACK_BYTES);
 }

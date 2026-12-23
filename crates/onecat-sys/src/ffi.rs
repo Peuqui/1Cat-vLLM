@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20317;
+pub const ONECAT_ABI_VERSION: u32 = 20322;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -6629,6 +6629,7 @@ crate::onecat_ffi_dispatch! {
     pub fn onecat_comm_rank(comm: OnecatComm) -> i32;
     pub fn onecat_comm_world_size(comm: OnecatComm) -> i32;
     pub fn onecat_comm_has_nvlink_p2p(comm: OnecatComm) -> bool;
+    pub fn onecat_comm_group_rank_bytes(world_size: usize) -> usize;
     pub fn onecat_comm_all_reduce(
         comm: OnecatComm,
         send_buf: *const c_void,
@@ -6689,6 +6690,7 @@ crate::onecat_ffi_dispatch! {
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_comm_barrier(comm: OnecatComm, stream: OnecatStream) -> OnecatStatus;
+    pub fn onecat_comm_abort(comm: OnecatComm) -> OnecatStatus;
     pub fn onecat_comm_get_direct_push_mailbox(
         comm: OnecatComm,
         out_slot0_peers: *mut *mut c_void,
@@ -7506,6 +7508,17 @@ crate::onecat_ffi_dispatch! {
     ) -> OnecatStatus;
     pub fn onecat_rope_init_fp64_cache_ex(
         cos_sin_cache_fp32: *mut c_void,
+        max_position: i32,
+        rotary_dim: i32,
+        rope_theta: f64,
+        yarn_factor: f64,
+        yarn_original_max_position: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_rope_fill_fp64_rows(
+        rows_fp32: *mut c_void,
+        positions: *const i32,
+        num_rows: i32,
         max_position: i32,
         rotary_dim: i32,
         rope_theta: f64,

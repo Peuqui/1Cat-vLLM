@@ -146,7 +146,7 @@ fn kda_layer_with_mhc_and_dense_mlp_matches_the_cpu_reference() -> Result<()> {
     let pack_dir = test_env::require_path("GLM5_TEST_KDA_PACK_DIR")?;
     ensure_pack(&checkpoint, &pack_dir, SPLIT, 0)?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
-    let spec = Glm5LayerSpec::from_model_config(&cfg);
+    let spec = Glm5LayerSpec::from_model_config(&cfg, &super::stage_tests::whole_stage(&cfg));
     let hidden = spec.hc.hidden_size as usize;
     assert_eq!((spec.hc.hc_eps, spec.hc.sinkhorn_iters), (1e-6, 20));
 
@@ -227,6 +227,7 @@ fn kda_layer_with_mhc_and_dense_mlp_matches_the_cpu_reference() -> Result<()> {
                 kda_replay: None,
             },
             DeviceMutPtr::from_buf(&streams_buf),
+            None,
             stream,
         )?;
         ops_mem::stream_sync(stream)?;
@@ -303,7 +304,7 @@ fn mhc_collapse_and_expand_match_the_cpu_reference() -> Result<()> {
     let pack_dir = test_env::require_path("GLM5_TEST_KDA_PACK_DIR")?;
     ensure_pack(&checkpoint, &pack_dir, SPLIT, 0)?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
-    let spec = Glm5LayerSpec::from_model_config(&cfg);
+    let spec = Glm5LayerSpec::from_model_config(&cfg, &super::stage_tests::whole_stage(&cfg));
     let hidden = spec.hc.hidden_size as usize;
     let tokens = 5usize;
 

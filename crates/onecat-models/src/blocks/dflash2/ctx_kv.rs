@@ -14,6 +14,7 @@ use onecat_ops::{
     OnecatGemmInt8Qpn8Desc, OnecatKvCodec, OnecatQkNormRopeKvDesc, OnecatSliceCopyDesc,
     OnecatSpecCtxKvWriteDesc, OnecatSpecRmsNormResDesc, OnecatStream, Session,
 };
+use onecat_plan::qpn8_serves;
 
 use crate::LinearWeight;
 use crate::blocks::dense_ops::{DenseLinearExCall, try_forward_dense_linear_ex};
@@ -111,6 +112,10 @@ impl DFlash2Shared {
             let tap_byte_off = tok_off * tap_row_bytes;
             let pos_chunk_ptr = positions_ptr.byte_add(tok_off * 4);
             let slot_chunk_ptr = slot_mapping_ptr.byte_add(tok_off * 4);
+            // The cos/sin rows of the sub-chunk's positions, for whichever K/V writer follows.
+            self.rope
+                .fill_step(pos_chunk_ptr, cur_toks_i32, scratch.d_rope_rows, stream)?;
+            let rope = self.rope.step(pos_chunk_ptr, scratch.d_rope_rows)?;
 
             // 1. Concatenate tapped target hidden states [cur_toks, H] x N -> d_aux_cat on GPU.
             if num_targets == 5 {
@@ -230,8 +235,8 @@ impl DFlash2Shared {
                             v_cache_ptrs: DeviceMutPtr::slice_as_raw_ptrs(
                                 &v_cache_ptrs[..self.num_layers],
                             ),
-                            cos_sin_cache: self.cos_sin_cache.as_ptr(),
-                            positions: pos_chunk_ptr.as_typed_ptr::<i32>(),
+                            cos_sin_cache: rope.cos_sin_cache.as_ptr(),
+                            positions: rope.positions.as_typed_ptr::<i32>(),
                             slot_mapping: slot_chunk_ptr.as_typed_ptr::<i32>(),
                             num_layers: self.num_layers as i32,
                             num_tokens: cur_toks_i32,
@@ -253,8 +258,8 @@ impl DFlash2Shared {
                             k_norm_ptrs: DevicePtr::slice_as_raw_ptrs(&k_norm_ptrs),
                             k_cache_ptrs: DeviceMutPtr::slice_as_raw_ptrs(&k_cache_ptrs),
                             v_cache_ptrs: DeviceMutPtr::slice_as_raw_ptrs(&v_cache_ptrs),
-                            cos_sin_cache: self.cos_sin_cache.as_ptr(),
-                            positions: pos_chunk_ptr.as_typed_ptr::<i32>(),
+                            cos_sin_cache: rope.cos_sin_cache.as_ptr(),
+                            positions: rope.positions.as_typed_ptr::<i32>(),
                             slot_mapping: slot_chunk_ptr.as_typed_ptr::<i32>(),
                             num_layers: self.num_layers as i32,
                             num_tokens: cur_toks_i32,
@@ -274,7 +279,7 @@ impl DFlash2Shared {
                 let mut kv_fused = false;
                 if dflash2_allow_qpn8_ctx_gemm(scratch.allow_global_bss, cur_toks_i32)
                     && let Some(ref pw) = l.m8_kv_ctx
-                    && (cur_toks_i32 <= 40 || (cur_toks_i32 <= 128 && pw.n >= 4096))
+                    && qpn8_serves(cur_toks_i32 as usize, pw.n as usize)
                 {
                     let outs_arr = [
                         DeviceMutPtr::from_buf(scratch.d_draft_k),
@@ -423,8 +428,8 @@ impl DFlash2Shared {
                     v: scratch.d_draft_v.as_ptr(),
                     q_norm_w: ptr::null(),
                     k_norm_w: l.k_norm_w.as_ptr(),
-                    cos_sin_cache: self.cos_sin_cache.as_ptr(),
-                    positions: pos_chunk_ptr.as_typed_ptr::<i32>(),
+                    cos_sin_cache: rope.cos_sin_cache.as_ptr(),
+                    positions: rope.positions.as_typed_ptr::<i32>(),
                     slot_mapping: slot_chunk_ptr.as_typed_ptr::<i32>(),
                     k_cache: self.k_caches[d].as_mut_ptr(),
                     v_cache: self.v_caches[d].as_mut_ptr(),

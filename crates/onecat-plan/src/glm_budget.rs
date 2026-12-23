@@ -19,7 +19,7 @@ use crate::glm_scratch::{
     glm_head_scratch_bytes, glm_stage_scratch_bytes,
 };
 use crate::glm_weights::GlmWeightLayout;
-use crate::model_config::{LayerKind, ModelConfig};
+use crate::model_config::{LayerKind, ModelConfig, ModelFamily};
 use crate::pp_stages::StageShare;
 use crate::spec_drafter::{DrafterPlan, SpecBudget};
 
@@ -188,8 +188,11 @@ pub fn kda_replay_slot_bytes(model_cfg: &ModelConfig, heads: usize, mtp_steps: u
 /// taps keeps their `[tokens, hidden]` copies (`AuxTaps`); the last stage also holds the drafter:
 /// its pack, the KV ring of every state slot and the engine's scratch, each as one card of that
 /// stage holds it (`DrafterPlan::rank`; `resolve_glm_drafter` admits only a pack cut for the
-/// stage's cards). With `embed_on_host` the pack's embedding table stays in host RAM
-/// (`Glm5Draft::load`) and is not counted on the card.
+/// stage's cards). What the loader keeps in host RAM is not counted on the card
+/// (`DrafterPlan::host_resident_tensors`): the pack's embedding table with `embed_on_host`, and
+/// the FP16 of the projections no round reads. `max_context` bounds the positions the drafter's
+/// buffers are sized for.
+#[allow(clippy::too_many_arguments)]
 fn glm_drafter_bytes(
     drafter: &DrafterPlan,
     embed_on_host: bool,
@@ -197,6 +200,7 @@ fn glm_drafter_bytes(
     max_batch: usize,
     mtp_steps: usize,
     step_tokens: usize,
+    max_context: usize,
     hidden: usize,
 ) -> (u64, u64) {
     let end = share.first_layer + share.num_layers;
@@ -215,8 +219,16 @@ fn glm_drafter_bytes(
         .ring_kv_bytes(glm_state_slots(max_batch) as usize, 1 + mtp_steps)
         .unwrap_or(u64::MAX);
     (
-        drafter.vram_arena_bytes(embed_on_host),
-        taps + ring + drafter.engine_scratch_bytes(max_batch, step_tokens),
+        drafter.vram_arena_bytes(embed_on_host, max_batch),
+        taps + ring
+            + drafter
+                .engine_bytes(
+                    max_batch,
+                    step_tokens,
+                    max_context,
+                    ModelFamily::Glm5Next.dflash2_rope_rows_per_step(),
+                )
+                .total(),
     )
 }
 
@@ -285,18 +297,15 @@ pub(crate) fn glm_stage_budget(
     // score buffer is capped by its budget (its real size is smaller only for short contexts, which
     // are unknown here). It sits in `activation_workspace_bytes`, where every post-load recount
     // finds it.
+    // An auto context (`max_context == 0`) resolves to at most the model's own, which bounds what
+    // the runner sizes for the resolved one: the indexer's block lists and the drafter's tables.
+    let context_bound = requested_or_native_context(config.max_context, model_cfg);
     let scratch = glm_stage_scratch_bytes(
         &GlmScratchDims::from_model_config(model_cfg, &tp),
         &layers,
         glm_step_tokens(prefill_chunk, max_batch, mtp_steps),
         INDEXER_SCORES_BUDGET_BYTES as usize,
-        // An auto context (`max_context == 0`) resolves to at most the model's own, which bounds the
-        // block lists the runner sizes for the resolved one.
-        glm_indexer_owned(
-            max_batch,
-            requested_or_native_context(config.max_context, model_cfg),
-            config.block_size,
-        ),
+        glm_indexer_owned(max_batch, context_bound, config.block_size),
     );
     // A verify step keeps a logit row for every token of every sequence.
     let head_rows = verify_step_tokens(max_batch, mtp_steps);
@@ -306,7 +315,12 @@ pub(crate) fn glm_stage_budget(
         0
     };
     let step_tokens = glm_step_tokens(prefill_chunk, max_batch, mtp_steps);
-    let mut workspace_bytes = (scratch.total() + head_bytes) as u64 + CUDA_RUNTIME_OVERHEAD_BYTES;
+    // Every rank of a stage of two or more cards also holds the buffers of the stage's collective
+    // group. Whether they end up in device memory is known only once the group has probed its
+    // cards, so the plan reserves them; the group's allocation is the one source of their size.
+    let collective_bytes = onecat_ops::comm::group_rank_bytes(tp.width) as u64;
+    let mut workspace_bytes =
+        (scratch.total() + head_bytes) as u64 + collective_bytes + CUDA_RUNTIME_OVERHEAD_BYTES;
     if let Some(drafter) = spec_budget.drafter {
         let (weight_bytes, runtime_bytes) = glm_drafter_bytes(
             drafter,
@@ -315,6 +329,7 @@ pub(crate) fn glm_stage_budget(
             max_batch,
             mtp_steps,
             step_tokens,
+            context_bound,
             model_cfg.hidden_size,
         );
         weights += weight_bytes;

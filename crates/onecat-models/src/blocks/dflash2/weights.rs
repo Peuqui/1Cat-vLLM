@@ -6,22 +6,23 @@ use std::ptr;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
-use onecat_ops::attention as ops_attn;
 use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{
     DeviceMutPtr, DevicePtr, Event, OnecatGemmFp16Desc, OnecatGemmFp16HmmaDesc,
     OnecatGemmInt8Qpn8Desc, OnecatStream, PinnedBuf, Session,
 };
-use onecat_plan::KvCodecKind;
+use onecat_plan::{DraftRowProjection, KvCodecKind, qpn8_copy_bytes, qpn8_serves};
 use onecat_weights::WeightArena;
 use tracing::info;
 
 use crate::LinearWeight;
 
+use super::draft_row::DraftRowWeight;
 use super::{
     DFLASH2_LEGACY_META_LEN, DFLASH2_MAX_TARGETS, DFlash2HostConfig, DFlash2LayerWeights,
-    DFlash2Meta, DFlash2Shared, PackedM8Weight, SharedDFlash2Engine, df_kv_buffer_layout,
+    DFlash2Meta, DFlash2Rope, DFlash2Shared, PackedM8Weight, SharedDFlash2Engine,
+    df_kv_buffer_layout,
 };
 
 /// Returns `true` when `arena` contains packed DFlash2 weights (`dflash2.meta` or `dflash2.config_meta`
@@ -188,19 +189,22 @@ impl SharedDFlash2Engine {
         let (_, hidden_norm) = arena.get("dflash2.hidden_norm.weight")?;
         let (_, df_final_norm) = arena.get("dflash2.norm.weight")?;
 
+        let k1 = df_steps + 1;
+        let max_df_toks = df_max_batch * k1;
+
         let mut df_layers = Vec::with_capacity(df_num_layers);
         for d in 0..df_num_layers {
             let p = format!("dflash2.layers.{d}");
-            let q_proj = LinearWeight::resolve(arena, &format!("{p}.self_attn.q_proj"))?;
+            let draft_row =
+                |projection: DraftRowProjection| LinearWeight::resolve(arena, &projection.stem(d));
+            let q_proj = draft_row(DraftRowProjection::Q)?;
             let k_proj = LinearWeight::resolve(arena, &format!("{p}.self_attn.k_proj"))?;
             let v_proj = LinearWeight::resolve(arena, &format!("{p}.self_attn.v_proj"))?;
-            let o_proj = LinearWeight::resolve(arena, &format!("{p}.self_attn.o_proj"))?;
-            let attn_conv_proj =
-                LinearWeight::resolve(arena, &format!("{p}.attention_conv.kernel_projection"))?;
-            let mlp_conv_proj =
-                LinearWeight::resolve(arena, &format!("{p}.mlp_conv.kernel_projection"))?;
-            let gate_up_proj = LinearWeight::resolve(arena, &format!("{p}.mlp.gate_up_proj"))?;
-            let down_proj = LinearWeight::resolve(arena, &format!("{p}.mlp.down_proj"))?;
+            let o_proj = draft_row(DraftRowProjection::O)?;
+            let attn_conv_proj = draft_row(DraftRowProjection::AttnConv)?;
+            let mlp_conv_proj = draft_row(DraftRowProjection::MlpConv)?;
+            let gate_up_proj = draft_row(DraftRowProjection::GateUp)?;
+            let down_proj = draft_row(DraftRowProjection::Down)?;
 
             let (m8_qkv, m8_qkv_ns, m8_kv_ctx, m8_kv_ctx_ns) = if let (
                 LinearWeight::Fp16 {
@@ -239,6 +243,17 @@ impl SharedDFlash2Engine {
             let m8_mlp_conv = pack_m8_single(sess, &mlp_conv_proj, stream)?;
             let m8_gate_up = pack_m8_single(sess, &gate_up_proj, stream)?;
             let m8_down = pack_m8_single(sess, &down_proj, stream)?;
+
+            // What the card holds of each besides its INT8 copy (`DraftRowWeight::bind`).
+            let bind = |projection, stored, copy: &Option<PackedM8Weight>| {
+                DraftRowWeight::bind(arena, projection, d, stored, copy.as_ref(), max_df_toks)
+            };
+            let q_proj = bind(DraftRowProjection::Q, q_proj, &m8_qkv)?;
+            let o_proj = bind(DraftRowProjection::O, o_proj, &m8_o)?;
+            let attn_conv_proj = bind(DraftRowProjection::AttnConv, attn_conv_proj, &m8_attn_conv)?;
+            let mlp_conv_proj = bind(DraftRowProjection::MlpConv, mlp_conv_proj, &m8_mlp_conv)?;
+            let gate_up_proj = bind(DraftRowProjection::GateUp, gate_up_proj, &m8_gate_up)?;
+            let down_proj = bind(DraftRowProjection::Down, down_proj, &m8_down)?;
 
             df_layers.push(DFlash2LayerWeights {
                 input_layernorm: DevicePtr::from_raw(
@@ -282,15 +297,18 @@ impl SharedDFlash2Engine {
         }
 
         let rope_theta = meta.rope_theta.unwrap_or(host.rope_theta);
-        let df_cos_sin = sess.alloc_buffer(host.max_pos * (df_head_dim as usize) * 4)?;
-        ops_attn::rope_init_fp64_cache(
-            DeviceMutPtr::from_buf(&df_cos_sin),
-            host.max_pos as i32,
+        // A context step has up to `max_step_tokens` positions, a round up to `max_df_toks`.
+        let rope = DFlash2Rope::init(
+            sess,
+            host.rope_rows_per_step,
+            host.max_pos,
+            host.max_step_tokens.max(max_df_toks),
             df_head_dim,
             rope_theta,
-            1.0,
             stream,
         )?;
+        let d_ctx_rope_rows = rope.alloc_step_rows(sess, host.max_step_tokens)?;
+        let d_draft_rope_rows = rope.alloc_step_rows(sess, max_df_toks)?;
 
         let (df_kv_bytes, df_scale_off, df_scale_bytes) = df_kv_buffer_layout(
             host.total_kv_blocks,
@@ -320,8 +338,6 @@ impl SharedDFlash2Engine {
         )?;
         let d_ctx_hidden = sess.alloc_buffer(host.max_step_tokens * (df_hidden as usize) * 2)?;
 
-        let k1 = df_steps + 1;
-        let max_df_toks = df_max_batch * k1;
         let df_q_dim = (df_local_q * df_head_dim) as usize;
         let df_kv_dim = (df_local_kv * df_head_dim) as usize;
         let df_conv_delta_cols = (2 * meta.conv_taps * df_conv_num_groups) as usize;
@@ -413,7 +429,7 @@ impl SharedDFlash2Engine {
             hidden_norm: DevicePtr::from_raw(hidden_norm),
             final_norm: DevicePtr::from_raw(df_final_norm),
             layers: df_layers,
-            cos_sin_cache: df_cos_sin,
+            rope,
             k_caches: df_k_caches,
             v_caches: df_v_caches,
             df_kv_bytes,
@@ -452,6 +468,8 @@ impl SharedDFlash2Engine {
             d_aux_cat,
             d_ctx_hidden,
             d_ctx_kv_all,
+            d_ctx_rope_rows,
+            d_draft_rope_rows,
             meta_slot_elems,
             d_df_meta_slab: sess.alloc_zeroed(5 * meta_slot_elems * 4, stream)?,
             h_df_meta_slab,
@@ -563,13 +581,17 @@ pub fn pack_m8_concat(
     k: i32,
     stream: OnecatStream,
 ) -> Result<Option<PackedM8Weight>> {
-    if slices.is_empty() || slices.len() > 5 || k <= 0 || (k % 128) != 0 {
+    if slices.is_empty() || slices.len() > 5 || k <= 0 {
         return Ok(None);
     }
     let total_n: i32 = slices.iter().map(|&(_, n)| n).sum();
-    if total_n <= 0 || (total_n % 32) != 0 {
+    if total_n <= 0 {
         return Ok(None);
     }
+    // The shapes that have a copy and its sizes are the planner's, which budgets the copies.
+    let Some(copy) = qpn8_copy_bytes(total_n as usize, k as usize) else {
+        return Ok(None);
+    };
     let count = slices.len();
     let mut srcs = [DevicePtr::null(); 5];
     let mut ns = [0i32; 5];
@@ -577,8 +599,8 @@ pub fn pack_m8_concat(
         srcs[i] = p;
         ns[i] = n;
     }
-    let codes = sess.alloc_buffer((total_n as usize) * (k as usize))?;
-    let scales_f16 = sess.alloc_buffer(((k / 128) as usize) * (total_n as usize) * 2)?;
+    let codes = sess.alloc_buffer(copy.codes as usize)?;
+    let scales_f16 = sess.alloc_buffer(copy.scales as usize)?;
     ops_linear::int8_qpn8_quant_pack_fp16(
         &srcs[..count],
         &ns[..count],
@@ -623,31 +645,43 @@ pub(super) fn linear_forward_m8_or_fast(
 ) -> Result<()> {
     if m > 0
         && let Some(pw) = packed
-        && (m <= 40 || (m <= 128 && pw.n >= 4096))
+        && qpn8_serves(m as usize, pw.n as usize)
     {
-        let outs = [c];
-        let ns = [pw.n];
-        ops_linear::gemm_int8_qpn8_sm70(
-            &OnecatGemmInt8Qpn8Desc {
-                a: a.as_ptr(),
-                codes: pw.codes.as_ptr(),
-                scales_f16: pw.scales_f16.as_ptr(),
-                outputs: DeviceMutPtr::slice_as_raw_ptrs(&outs),
-                n_list: ns.as_ptr(),
-                num_outs: ns.len() as i32,
-                ba_weight: ptr::null(),
-                b_out: ptr::null_mut(),
-                a_out: ptr::null_mut(),
-                ba_n: 0,
-                m,
-                k: pw.k,
-                alpha,
-            },
-            stream,
-        )?;
-        return Ok(());
+        return gemm_m8(pw, a, c, m, alpha, stream);
     }
     linear_forward_fast(w, sess, a, c, m, alpha, ws_ptr, ws_bytes, stream)
+}
+
+/// `c = alpha * a * W^T` for `m` rows through the INT8 copy `pw` of `W`.
+pub(super) fn gemm_m8(
+    pw: &PackedM8Weight,
+    a: DevicePtr,
+    c: DeviceMutPtr,
+    m: i32,
+    alpha: f32,
+    stream: OnecatStream,
+) -> Result<()> {
+    let outs = [c];
+    let ns = [pw.n];
+    ops_linear::gemm_int8_qpn8_sm70(
+        &OnecatGemmInt8Qpn8Desc {
+            a: a.as_ptr(),
+            codes: pw.codes.as_ptr(),
+            scales_f16: pw.scales_f16.as_ptr(),
+            outputs: DeviceMutPtr::slice_as_raw_ptrs(&outs),
+            n_list: ns.as_ptr(),
+            num_outs: ns.len() as i32,
+            ba_weight: ptr::null(),
+            b_out: ptr::null_mut(),
+            a_out: ptr::null_mut(),
+            ba_n: 0,
+            m,
+            k: pw.k,
+            alpha,
+        },
+        stream,
+    )?;
+    Ok(())
 }
 
 #[inline]

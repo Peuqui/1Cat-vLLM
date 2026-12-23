@@ -44,7 +44,7 @@ fn source_and_destination_lists_must_have_the_same_length() {
 #[ignore = "needs a card: GLM5_TEST_GPU (default 0)"]
 fn the_copied_ranges_cover_the_planned_block_bytes() -> Result<()> {
     let cfg = glm_config()?;
-    let spec = Glm5LayerSpec::from_model_config(&cfg);
+    let spec = Glm5LayerSpec::from_model_config(&cfg, &super::stage_tests::whole_stage(&cfg));
     let sess = session()?;
     let cache = Glm5MlaCache::new(
         &sess,
@@ -82,7 +82,7 @@ fn fill(sess: &onecat_ops::Session, buffer: &DeviceBuffer, rng: &mut Lcg) -> Res
 #[ignore = "needs a card: GLM5_TEST_GPU (default 0)"]
 fn copied_blocks_hold_the_source_bytes_in_every_range() -> Result<()> {
     let cfg = glm_config()?;
-    let spec = Glm5LayerSpec::from_model_config(&cfg);
+    let spec = Glm5LayerSpec::from_model_config(&cfg, &super::stage_tests::whole_stage(&cfg));
     let sess = session()?;
     let stream = sess.compute_stream();
     let cache = Glm5MlaCache::new(

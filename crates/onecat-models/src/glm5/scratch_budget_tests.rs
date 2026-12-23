@@ -36,11 +36,11 @@ fn capacity() -> Glm5StageCapacity {
 
 /// The planner's sum for `layers`, from the config alone: the indexer's score buffer is what its
 /// budget allows at `MAX_CONTEXT`.
-fn planned_bytes(cfg: &ModelConfig, layers: &GlmStageLayers) -> usize {
+fn planned_bytes(cfg: &ModelConfig, layers: &GlmStageLayers, width: usize) -> usize {
     let max_pools = MAX_CONTEXT as usize / cfg.index_kpool;
     let rows = indexer_score_rows(MAX_TOKENS as usize, max_pools, INDEXER_SCORES_BUDGET_BYTES);
     glm_stage_scratch_bytes(
-        &GlmScratchDims::from_model_config(cfg, &GlmTpDims::new(cfg, 1).unwrap()),
+        &GlmScratchDims::from_model_config(cfg, &GlmTpDims::new(cfg, width).expect("a width")),
         layers,
         MAX_TOKENS as usize,
         indexer_scores_bytes(rows, max_pools),
@@ -49,9 +49,9 @@ fn planned_bytes(cfg: &ModelConfig, layers: &GlmStageLayers) -> usize {
     .total()
 }
 
-fn allocated_bytes(cfg: &ModelConfig, layers: &GlmStageLayers) -> Result<usize> {
+fn allocated_bytes(cfg: &ModelConfig, layers: &GlmStageLayers, width: usize) -> Result<usize> {
     let sess = session()?;
-    let spec = Glm5LayerSpec::from_model_config(cfg);
+    let spec = Glm5LayerSpec::from_model_config(cfg, &GlmTpDims::new(cfg, width)?);
     let scratch =
         Glm5StageScratch::for_layers(&sess, &spec, layers, &capacity(), sess.compute_stream())?;
     Ok(scratch.allocated_bytes())
@@ -59,6 +59,31 @@ fn allocated_bytes(cfg: &ModelConfig, layers: &GlmStageLayers) -> Result<usize> 
 
 fn stage(cfg: &ModelConfig, range: std::ops::Range<usize>) -> GlmStageLayers {
     GlmStageLayers::from_model_config(cfg, range.start, range.len(), range.start == 0).unwrap()
+}
+
+/// The scratch of a stage of two cards: the planner's sum for one rank equals what the rank
+/// allocates, and an MLA stage needs less than on one card because the rank holds half of the heads
+/// (`q`, `q_latent`, `o_latent`, `o_heads`).
+#[test]
+#[ignore = "needs a GPU: run with --ignored"]
+fn scratch_of_a_stage_of_two_cards_matches_the_planner() -> Result<()> {
+    let cfg = glm_config()?;
+    for range in [0..3, 3..4, 10..17] {
+        let layers = stage(&cfg, range.clone());
+        let two = allocated_bytes(&cfg, &layers, 2)?;
+        assert_eq!(
+            two,
+            planned_bytes(&cfg, &layers, 2),
+            "layers {range:?} at width 2"
+        );
+        let one = allocated_bytes(&cfg, &layers, 1)?;
+        assert!(
+            two < one,
+            "layers {range:?}: {two} B on a rank of two, {one} B on one card"
+        );
+        eprintln!("layers {range:?}: scratch {one} B on one card, {two} B per rank of two");
+    }
+    Ok(())
 }
 
 /// Layers 10..17 of the 5-stage plan: five KDA and two MLA layers, no dense MLP.
@@ -70,8 +95,8 @@ fn scratch_of_a_stage_without_dense_layer_matches_the_planner() -> Result<()> {
     assert!(layers.has_kda && layers.has_mla && layers.has_moe);
     assert!(!layers.has_dense && !layers.is_first);
     assert_eq!(
-        allocated_bytes(&cfg, &layers)?,
-        planned_bytes(&cfg, &layers)
+        allocated_bytes(&cfg, &layers, 1)?,
+        planned_bytes(&cfg, &layers, 1)
     );
     Ok(())
 }
@@ -84,8 +109,8 @@ fn scratch_of_a_stage_with_dense_layers_matches_the_planner() -> Result<()> {
     let layers = stage(&cfg, 0..10);
     assert!(layers.has_dense && layers.has_moe && layers.is_first);
     assert_eq!(
-        allocated_bytes(&cfg, &layers)?,
-        planned_bytes(&cfg, &layers)
+        allocated_bytes(&cfg, &layers, 1)?,
+        planned_bytes(&cfg, &layers, 1)
     );
 
     // Without the dense layer the stage allocates what the planner gives it for that, too.
@@ -94,8 +119,8 @@ fn scratch_of_a_stage_with_dense_layers_matches_the_planner() -> Result<()> {
         ..layers
     };
     assert_eq!(
-        allocated_bytes(&cfg, &without_dense)?,
-        planned_bytes(&cfg, &without_dense)
+        allocated_bytes(&cfg, &without_dense, 1)?,
+        planned_bytes(&cfg, &without_dense, 1)
     );
     Ok(())
 }
@@ -110,15 +135,15 @@ fn stages_without_a_layer_kind_allocate_no_scratch_for_it() -> Result<()> {
     assert!(kda_dense.has_kda && kda_dense.has_dense);
     assert!(!kda_dense.has_mla && !kda_dense.has_moe);
     assert_eq!(
-        allocated_bytes(&cfg, &kda_dense)?,
-        planned_bytes(&cfg, &kda_dense)
+        allocated_bytes(&cfg, &kda_dense, 1)?,
+        planned_bytes(&cfg, &kda_dense, 1)
     );
     let mla_moe = stage(&cfg, 3..4);
     assert!(mla_moe.has_mla && mla_moe.has_moe);
     assert!(!mla_moe.has_kda && !mla_moe.has_dense);
     assert_eq!(
-        allocated_bytes(&cfg, &mla_moe)?,
-        planned_bytes(&cfg, &mla_moe)
+        allocated_bytes(&cfg, &mla_moe, 1)?,
+        planned_bytes(&cfg, &mla_moe, 1)
     );
     Ok(())
 }
@@ -177,7 +202,7 @@ fn lm_head_buffers_match_the_planner() -> Result<()> {
 #[ignore = "needs a GPU: run with --ignored"]
 fn state_slots_match_the_planner() -> Result<()> {
     let cfg = glm_config()?;
-    let spec = Glm5LayerSpec::from_model_config(&cfg);
+    let spec = Glm5LayerSpec::from_model_config(&cfg, &super::stage_tests::whole_stage(&cfg));
     let sess = session()?;
     let max_batch = 4;
     let pool = HybridGdnPool::alloc(

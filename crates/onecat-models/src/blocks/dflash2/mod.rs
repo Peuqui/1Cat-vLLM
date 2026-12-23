@@ -13,15 +13,25 @@
 pub mod capture;
 pub mod ctx_kv;
 mod draft_pass;
+mod draft_row;
 pub mod forward;
 #[cfg(test)]
 mod glm_bench;
 #[cfg(test)]
 mod glm_compare;
 #[cfg(test)]
+mod glm_fp16_tests;
+#[cfg(test)]
+mod glm_memory_tests;
+#[cfg(test)]
 mod glm_reference;
 #[cfg(test)]
+mod glm_rope_bench;
+#[cfg(test)]
+mod glm_rope_tests;
+#[cfg(test)]
 mod glm_tests;
+mod rope;
 pub mod round;
 pub mod weights;
 
@@ -33,6 +43,8 @@ use onecat_plan::KvCodecKind;
 
 use crate::LinearWeight;
 
+pub use draft_row::DraftRowWeight;
+pub use rope::{DFlash2Rope, RopeRowSource, StepRope};
 pub use weights::{detect_dflash2_meta, has_dflash2_weights, parse_dflash2_meta_slice};
 
 /// Canonical `dflash2.meta` / `dflash2.config_meta` `i32` length (22 elements = 88 bytes).
@@ -231,6 +243,10 @@ pub struct DFlash2HostConfig {
     /// The target keeps the tapped hidden states itself and hands their buffers to
     /// `populate_context_kv_from_external_taps`: the engine allocates no tap buffers of its own.
     pub external_aux_taps: bool,
+    /// The engine keeps no cos/sin table of every position (`max_pos * head_dim * 4` bytes) and
+    /// computes the rows of a step's positions when the step runs (`DFlash2Rope::PerStep`): the
+    /// same bits, for a context too long to spare the table.
+    pub rope_rows_per_step: bool,
     /// Smallest per-row transport scale of the SwiGLU output (a power of 2, `>= 1`). The `down_proj`
     /// output is carried in FP16 as `actual / scale`, so the floor is the extra range (65504 times it)
     /// the MLP may reach before the FP16 transport overflows; `1.0` keeps the resolution of small values.
@@ -249,20 +265,20 @@ pub struct PackedM8Weight {
 pub struct DFlash2LayerWeights {
     pub input_layernorm: DevicePtr,
     pub post_attention_layernorm: DevicePtr,
-    pub q_proj: LinearWeight,
+    pub q_proj: DraftRowWeight,
     pub k_proj: LinearWeight,
     pub v_proj: LinearWeight,
-    pub o_proj: LinearWeight,
+    pub o_proj: DraftRowWeight,
     pub q_norm_w: DevicePtr,
     pub k_norm_w: DevicePtr,
     /// `[2, taps, hidden]` FP16 grouped convolution base kernel.
     pub attn_conv_base: DevicePtr,
     /// `[2 * taps * num_groups, hidden]` FP16 dynamic kernel projection.
-    pub attn_conv_proj: LinearWeight,
+    pub attn_conv_proj: DraftRowWeight,
     pub mlp_conv_base: DevicePtr,
-    pub mlp_conv_proj: LinearWeight,
-    pub gate_up_proj: LinearWeight,
-    pub down_proj: LinearWeight,
+    pub mlp_conv_proj: DraftRowWeight,
+    pub gate_up_proj: DraftRowWeight,
+    pub down_proj: DraftRowWeight,
     pub m8_qkv: Option<PackedM8Weight>,
     pub m8_qkv_ns: [i32; 3],
     pub m8_kv_ctx: Option<PackedM8Weight>,
@@ -321,7 +337,7 @@ pub struct DFlash2Shared {
     pub final_norm: DevicePtr,
     pub layers: Vec<DFlash2LayerWeights>,
 
-    pub cos_sin_cache: DeviceBuffer,
+    pub rope: DFlash2Rope,
     pub k_caches: Vec<DeviceBuffer>,
     pub v_caches: Vec<DeviceBuffer>,
     pub df_kv_bytes: usize,
@@ -336,6 +352,8 @@ pub struct DFlash2CtxScratch {
     pub d_ctx_hidden: DeviceBuffer,
     pub d_draft_k: DeviceBuffer,
     pub d_draft_v: DeviceBuffer,
+    /// The cos/sin rows of a sub-chunk's positions where the drafter keeps no table of them.
+    pub d_rope_rows: Option<DeviceBuffer>,
     pub ctx_chunk_cap: usize,
 }
 
@@ -347,6 +365,7 @@ pub struct DFlash2CtxScratchRef<'a> {
     pub d_draft_k: &'a DeviceBuffer,
     pub d_draft_v: &'a DeviceBuffer,
     pub d_ctx_kv_all: Option<&'a DeviceBuffer>,
+    pub d_rope_rows: Option<&'a DeviceBuffer>,
     pub ctx_chunk_cap: usize,
     /// `true` on Main Path (exclusive owner of decode-only global BSS GEMMs);
     /// `false` on concurrent Mini-PD Prefill Lane (skips `m <= 64` QPN8 BSS paths).
@@ -377,6 +396,7 @@ impl DFlash2CtxScratch {
             d_ctx_hidden: sess.alloc_buffer(chunk_cap * h * 2)?,
             d_draft_k: sess.alloc_buffer(chunk_cap * df_kv_dim * 2)?,
             d_draft_v: sess.alloc_buffer(chunk_cap * df_kv_dim * 2)?,
+            d_rope_rows: shared.rope.alloc_step_rows(sess, chunk_cap)?,
             ctx_chunk_cap: chunk_cap,
         })
     }
@@ -390,6 +410,7 @@ impl DFlash2CtxScratch {
             d_draft_k: &self.d_draft_k,
             d_draft_v: &self.d_draft_v,
             d_ctx_kv_all: None,
+            d_rope_rows: self.d_rope_rows.as_ref(),
             ctx_chunk_cap: self.ctx_chunk_cap,
             allow_global_bss: false,
         }
@@ -405,6 +426,10 @@ pub struct SharedDFlash2Engine {
     pub d_aux_cat: DeviceBuffer,
     pub d_ctx_hidden: DeviceBuffer,
     pub d_ctx_kv_all: DeviceBuffer,
+    /// The cos/sin rows of a context step and of a round's draft rows where the drafter keeps no
+    /// table of every position (`DFlash2Rope::PerStep`).
+    pub d_ctx_rope_rows: Option<DeviceBuffer>,
+    pub d_draft_rope_rows: Option<DeviceBuffer>,
 
     // Coalesced single-DMA i32 metadata slabs (5 draft slots & 13 verify slots, 256B-aligned)
     pub meta_slot_elems: usize,
@@ -483,6 +508,7 @@ impl SharedDFlash2Engine {
             d_draft_k: &self.d_draft_k,
             d_draft_v: &self.d_draft_v,
             d_ctx_kv_all: Some(&self.d_ctx_kv_all),
+            d_rope_rows: self.d_ctx_rope_rows.as_ref(),
             ctx_chunk_cap: self.shared.host.max_step_tokens.max(1),
             allow_global_bss: true,
         }

@@ -36,7 +36,7 @@ enum Layout {
 fn run_steps(poison: Option<i32>, layout: Layout) -> Result<Vec<Vec<u32>>> {
     let checkpoint = checkpoint()?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
-    let spec = Glm5LayerSpec::from_model_config(&cfg);
+    let spec = Glm5LayerSpec::from_model_config(&cfg, &super::stage_tests::whole_stage(&cfg));
     let hidden = spec.hc.hidden_size as usize;
     let sess = session()?;
     let stream = sess.compute_stream();
@@ -65,6 +65,7 @@ fn run_steps(poison: Option<i32>, layout: Layout) -> Result<Vec<Vec<u32>>> {
             &stage.state,
             &buffers.batch(tokens),
             buffers.token_ids(),
+            None,
             stream,
             |_layer| match poison {
                 Some(value) => scratch.poison_except_streams(value, stream),

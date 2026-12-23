@@ -167,6 +167,14 @@ impl Drop for P2pLlHandle {
 // Standard Collectives & P2P Send/Recv
 // ============================================================================
 
+/// Bytes of the peer-visible buffers one rank of a single-process group of `world_size` ranks
+/// holds; 0 below two ranks. An upper bound of the rank's device memory for a planner that runs
+/// before the group exists (a host-mapped group keeps them in pinned host memory). The group's
+/// allocation reads the same sizes.
+pub fn group_rank_bytes(world_size: usize) -> usize {
+    unsafe { ffi::onecat_comm_group_rank_bytes(world_size) }
+}
+
 pub fn get_nccl_unique_id() -> Result<[u8; ONECAT_NCCL_ID_BYTES]> {
     let mut id = [0u8; ONECAT_NCCL_ID_BYTES];
     check(unsafe { ffi::onecat_comm_get_nccl_unique_id(id.as_mut_ptr()) })?;
@@ -316,6 +324,17 @@ pub fn all_reduce_rms_norm_fp16(
 #[inline]
 pub fn barrier(comm: &Comm, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_comm_barrier(comm.raw(), stream) })?;
+    Ok(())
+}
+
+/// Aborts the collectives of `comm`'s group after a rank failed: every rank that waits inside a
+/// kernel of the group for data of a peer traps well within a second, so its next stream
+/// synchronisation reports an error instead of hanging. The group is dead afterwards, and so are
+/// the device contexts of the ranks that were waiting. Only the first abort of a group prints who
+/// aborted it. Unsupported for NCCL and for a group that runs its collectives on the host.
+#[inline]
+pub fn abort(comm: &Comm) -> Result<()> {
+    check(unsafe { ffi::onecat_comm_abort(comm.raw()) })?;
     Ok(())
 }
 

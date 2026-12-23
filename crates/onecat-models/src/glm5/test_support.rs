@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use onecat_ops::DeviceView;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatStream, Session};
+use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatStream, Session};
 use onecat_plan::{
     GlmStageLayers, INDEXER_SCORES_BUDGET_BYTES, IndexerOwned, ModelConfig, PersistentScratch,
     PlaceFn, hc_scratch_bytes, kda_scratch_bytes, mla_scratch_bytes, moe_scratch_bytes, test_env,
@@ -56,12 +56,23 @@ pub(crate) fn bind_prepacked<T>(
     cfg: &ModelConfig,
     bind: impl FnOnce(&mut Nvfp4ExpertsPrepack, OnecatStream) -> Result<T>,
 ) -> Result<T> {
-    let stream = sess.compute_stream();
-    let mut prepack = Nvfp4ExpertsPrepack::new(
+    bind_prepacked_for(
         sess,
         cfg.hidden_size as i32,
         cfg.moe_intermediate_size as i32,
-    )?;
+        bind,
+    )
+}
+
+/// Like `bind_prepacked` for the routed experts of a rank that holds `moe_inter` of their width.
+pub(crate) fn bind_prepacked_for<T>(
+    sess: &Session,
+    hidden_size: i32,
+    moe_inter: i32,
+    bind: impl FnOnce(&mut Nvfp4ExpertsPrepack, OnecatStream) -> Result<T>,
+) -> Result<T> {
+    let stream = sess.compute_stream();
+    let mut prepack = Nvfp4ExpertsPrepack::new(sess, hidden_size, moe_inter)?;
     let started = std::time::Instant::now();
     let bound = bind(&mut prepack, stream)?;
     let layers = prepack.finish(stream)?;
@@ -249,6 +260,43 @@ pub(crate) fn activations(tokens: usize, hidden: usize) -> Vec<u16> {
         .collect()
 }
 
+/// Runs `rank_fn(rank, session, communicator)` on one thread per card of a stage of `width` cards
+/// (`GLM5_TEST_TP_GPUS`) and returns what each rank returned. The ranks meet
+/// in the all-reduces of the code they run, so every rank must make the same calls.
+pub(crate) fn on_cards<T: Send>(
+    width: usize,
+    rank_fn: impl Fn(usize, &Session, &Comm) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    let sessions = tp_devices(width)?
+        .into_iter()
+        .map(|device| Ok(Session::new(device)?))
+        .collect::<Result<Vec<_>>>()?;
+    let comms = Comm::create_local_p2p(&sessions)?;
+    std::thread::scope(|scope| {
+        let rank_fn = &rank_fn;
+        let handles: Vec<_> = sessions
+            .into_iter()
+            .zip(comms)
+            .enumerate()
+            .map(|(rank, (sess, comm))| {
+                scope.spawn(move || -> Result<T> {
+                    sess.bind_thread()?;
+                    rank_fn(rank, &sess, &comm)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .enumerate()
+            .map(|(rank, handle)| {
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("rank {rank} panicked"))?
+            })
+            .collect()
+    })
+}
+
 /// Packs `layer_split` stage `stage` of `checkpoint` into `pack_dir` unless a pack is already there.
 pub(crate) fn ensure_pack(
     checkpoint: &Path,
@@ -256,10 +304,22 @@ pub(crate) fn ensure_pack(
     layer_split: &str,
     stage: usize,
 ) -> Result<()> {
-    if pack_dir.join("rank0.1cw").is_file() {
+    ensure_pack_for_width(checkpoint, pack_dir, layer_split, stage, 1)
+}
+
+/// Like `ensure_pack` for a stage of `width` cards (`rank0.1cw` .. `rank{width-1}.1cw`).
+pub(crate) fn ensure_pack_for_width(
+    checkpoint: &Path,
+    pack_dir: &Path,
+    layer_split: &str,
+    stage: usize,
+    width: usize,
+) -> Result<()> {
+    if pack_dir.join(format!("rank{}.1cw", width - 1)).is_file() {
         return Ok(());
     }
     let opts = Glm5PackOptions {
+        tp: width,
         pp_size: layer_split.split(',').count(),
         pp_stage: stage,
         layer_split: Some(layer_split.to_string()),
@@ -267,6 +327,41 @@ pub(crate) fn ensure_pack(
     };
     pack_glm5_stage(checkpoint, pack_dir, &opts)?;
     Ok(())
+}
+
+/// The pack of stage `stage` of `layer_split` for a stage of `width` cards, made on demand in
+/// `GLM5_TEST_TP_PACKS_DIR` (a directory of its own for every split, stage and width).
+pub(crate) fn tp_pack(
+    checkpoint: &Path,
+    layer_split: &str,
+    stage: usize,
+    width: usize,
+) -> Result<PathBuf> {
+    let dir = test_env::require_path("GLM5_TEST_TP_PACKS_DIR")?.join(format!(
+        "stage{stage}-{}-tp{width}",
+        layer_split.replace(',', "-")
+    ));
+    ensure_pack_for_width(checkpoint, &dir, layer_split, stage, width)?;
+    Ok(dir)
+}
+
+/// The cards of a tensor-parallel test, one per rank: `GLM5_TEST_TP_GPUS`, e.g. `1,3`.
+pub(crate) fn tp_devices(width: usize) -> Result<Vec<i32>> {
+    let devices = test_env::require("GLM5_TEST_TP_GPUS")?
+        .split(',')
+        .map(|device| {
+            device
+                .trim()
+                .parse::<i32>()
+                .context("GLM5_TEST_TP_GPUS is a list of device indices")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    anyhow::ensure!(
+        devices.len() >= width,
+        "GLM5_TEST_TP_GPUS names {} cards, the test needs {width}",
+        devices.len()
+    );
+    Ok(devices[..width].to_vec())
 }
 
 // Scratches that own an allocation. The stage and the runner cut theirs from the stage's scratch

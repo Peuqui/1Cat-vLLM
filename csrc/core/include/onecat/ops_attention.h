@@ -32,6 +32,17 @@ OnecatStatus onecat_rope_init_fp64_cache_ex(
     double rope_theta, double yarn_factor, int32_t yarn_original_max_position,
     OnecatStream stream);
 
+// Fills `rows_fp32` ([num_rows, rotary_dim] FP32) with the cache rows of
+// `positions` ([num_rows] int32 on the device): row r is, bit for bit, row
+// `positions[r]` of the table `onecat_rope_init_fp64_cache_ex` writes for the
+// same arguments. For a caller that keeps no table of every position: its
+// consumers read these rows with the row numbers 0..num_rows as positions.
+OnecatStatus onecat_rope_fill_fp64_rows(
+    void* rows_fp32, const int32_t* positions, int32_t num_rows,
+    int32_t max_position, int32_t rotary_dim, double rope_theta,
+    double yarn_factor, int32_t yarn_original_max_position,
+    OnecatStream stream);
+
 typedef struct OnecatQkNormRopeKvDesc {
   void* q;  // [num_tokens, num_q_heads, head_dim] FP16 (in-place norm+rope)
   void* k;  // [num_tokens, num_kv_heads, head_dim] FP16

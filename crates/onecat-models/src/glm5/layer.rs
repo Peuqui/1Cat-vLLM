@@ -8,60 +8,59 @@
 // `layer_types` says.
 
 use anyhow::{Result, bail};
-use onecat_ops::{DeviceMutPtr, DevicePtr, DeviceView, OnecatStream, Session};
+use onecat_ops::comm as ops_comm;
+use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, DeviceView, OnecatDtype, OnecatStream, Session};
 use onecat_plan::{
-    GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, GlmStageScratchSlots,
+    GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, GlmStageScratchSlots, GlmTpDims,
     INDEXER_SCORES_BUDGET_BYTES, IndexerOwned, LayerKind, ModelConfig, glm_stage_scratch_bytes,
 };
 use onecat_weights::WeightArena;
 
+use super::feed_forward::Glm5FeedForward;
 use super::spec_state::KdaReplayRows;
 use super::{
-    Glm5Exec, Glm5GatedMlp, Glm5HcScratch, Glm5HcSpec, Glm5HyperConn, Glm5KdaBatch, Glm5KdaLayer,
-    Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState, Glm5MlaBatch, Glm5MlaCache, Glm5MlaLayer,
-    Glm5MlaScratch, Glm5MlaSpec, Glm5MlpScratch, Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec,
-    Glm5Workspace,
+    Glm5Exec, Glm5HcScratch, Glm5HcSpec, Glm5HyperConn, Glm5KdaBatch, Glm5KdaLayer, Glm5KdaScratch,
+    Glm5KdaSpec, Glm5KdaState, Glm5MlaBatch, Glm5MlaCache, Glm5MlaLayer, Glm5MlaScratch,
+    Glm5MlaSpec, Glm5MlpScratch, Glm5MoeScratch, Glm5MoeSpec, Glm5Workspace,
 };
-use crate::blocks::Nvfp4ExpertsPrepack;
 use crate::blocks::scratch_arena::ScratchArena;
+use crate::blocks::{Nvfp4ExpertsPrepack, require_comm};
 
-/// Model-level numbers of a decoder layer, taken from `config.json`.
+/// Model-level numbers of a decoder layer of one rank, taken from `config.json` and divided by the
+/// stage's width (`GlmTpDims`, the one place that says what a rank holds).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Glm5LayerSpec {
     pub hc: Glm5HcSpec,
     pub kda: Glm5KdaSpec,
     pub mla: Glm5MlaSpec,
     pub moe: Glm5MoeSpec,
-    /// Intermediate size of the dense MLP of the first layers.
+    /// Intermediate size of the dense MLP of the first layers, the rank's share.
     pub dense_inter: i32,
     pub swiglu_limit: f32,
+    /// What a rank of the stage holds; its `width` is the number of cards that sum the blocks'
+    /// partial outputs.
+    pub tp: GlmTpDims,
+    scratch: GlmScratchDims,
 }
 
 impl Glm5LayerSpec {
-    pub fn from_model_config(cfg: &ModelConfig) -> Self {
+    pub fn from_model_config(cfg: &ModelConfig, tp: &GlmTpDims) -> Self {
         Self {
             hc: Glm5HcSpec::from_model_config(cfg),
-            kda: Glm5KdaSpec::from_model_config(cfg),
-            mla: Glm5MlaSpec::from_model_config(cfg),
-            moe: Glm5MoeSpec::from_model_config(cfg),
-            dense_inter: cfg.intermediate_size as i32,
+            kda: Glm5KdaSpec::from_model_config(cfg, tp),
+            mla: Glm5MlaSpec::from_model_config(cfg, tp),
+            moe: Glm5MoeSpec::from_model_config(cfg, tp),
+            dense_inter: tp.dense_inter as i32,
             swiglu_limit: cfg.swiglu_limit,
+            tp: *tp,
+            scratch: GlmScratchDims::from_model_config(cfg, tp),
         }
     }
 
-    /// The model numbers the planner sizes the scratch with.
+    /// The numbers the planner sizes the scratch with: the planner's own construction from the
+    /// same `GlmTpDims`.
     pub fn scratch_dims(&self) -> GlmScratchDims {
-        GlmScratchDims {
-            hidden: self.hc.hidden_size as usize,
-            kda_heads: self.kda.num_heads as usize,
-            kda_head_dim: self.kda.head_dim as usize,
-            mla: self.mla.dims(),
-            indexer: self.mla.indexer.dims(),
-            num_experts: self.moe.num_experts as usize,
-            top_k: self.moe.top_k as usize,
-            shared_inter: self.moe.shared_inter as usize,
-            dense_inter: self.dense_inter as usize,
-        }
+        self.scratch
     }
 }
 
@@ -107,14 +106,46 @@ impl Glm5Batch {
     }
 }
 
+/// The communicator a block that sums its output over a stage of `width` cards launches on:
+/// `None` for one card (no collective starts), an error naming `what` when a wider stage has
+/// none.
+pub(super) fn collective_comm<'a>(
+    width: usize,
+    comm: Option<&'a Comm>,
+    what: &str,
+) -> Result<Option<&'a Comm>> {
+    if width == 1 {
+        return Ok(None);
+    }
+    require_comm(comm, what).map(Some)
+}
+
+/// Sums the partial output `buf` of a block (`[num_tokens, hidden]` FP16) over the cards of the
+/// stage: every rank computed its slice of the heads or of the intermediate width.
+pub(super) fn sum_over_stage(
+    spec: &Glm5LayerSpec,
+    comm: Option<&Comm>,
+    what: &str,
+    buf: DeviceMutPtr,
+    num_tokens: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    let Some(comm) = collective_comm(spec.tp.width, comm, what)? else {
+        return Ok(());
+    };
+    ops_comm::all_reduce(
+        comm,
+        buf.as_const(),
+        buf,
+        num_tokens as usize * spec.hc.hidden_size as usize,
+        OnecatDtype::ONECAT_DTYPE_FP16,
+        stream,
+    )
+}
+
 enum Glm5Attention {
     Kda(Glm5KdaLayer),
     Mla(Glm5MlaLayer),
-}
-
-enum Glm5Mlp {
-    Dense(Glm5GatedMlp),
-    Moe(Glm5MoeLayer),
 }
 
 /// Activations of the layers of a stage, reused by every layer one after another. The buffers are
@@ -130,13 +161,13 @@ pub struct Glm5LayerScratch {
     /// other buffers (`onecat-plan/src/glm_scratch_steps.rs`).
     kda_workspace: Glm5Workspace,
     mla_workspace: Glm5Workspace,
-    dense_workspace: Glm5Workspace,
-    moe_workspace: Glm5Workspace,
+    pub(super) dense_workspace: Glm5Workspace,
+    pub(super) moe_workspace: Glm5Workspace,
     pub(super) block_in: DeviceView,
-    block_out: DeviceView,
+    pub(super) block_out: DeviceView,
     kda: Glm5KdaScratch,
     mla: Glm5MlaScratch,
-    dense: Glm5MlpScratch,
+    pub(super) dense: Glm5MlpScratch,
     pub(super) moe: Glm5MoeScratch,
 }
 
@@ -231,11 +262,9 @@ pub enum Glm5LayerState {
 pub struct Glm5Layer {
     spec: Glm5LayerSpec,
     input_norm: DevicePtr,
-    post_attention_norm: DevicePtr,
     hc_attn: Glm5HyperConn,
-    hc_ffn: Glm5HyperConn,
     attention: Glm5Attention,
-    mlp: Glm5Mlp,
+    feed_forward: Glm5FeedForward,
 }
 
 impl Glm5Layer {
@@ -249,36 +278,17 @@ impl Glm5Layer {
         stream: OnecatStream,
     ) -> Result<Self> {
         let prefix = format!("layers.{layer}");
-        let norm = |name: &str| -> Result<DevicePtr> {
-            super::hc::bind_tensor(
-                arena,
-                &format!("{prefix}.{name}.weight"),
-                super::hc::FP16,
-                &[i64::from(spec.hc.hidden_size)],
-            )
-        };
-        // The config says which MLP a layer has, as for the planner; a pack that holds the other
-        // kind fails when its tensors are bound.
-        let dense = cfg.glm_dense_mlp(layer)?;
-        let mlp = if dense {
-            Glm5Mlp::Dense(Glm5GatedMlp::resolve(
-                arena,
-                &format!("{prefix}.mlp"),
-                spec.hc.hidden_size,
-                spec.dense_inter,
-                spec.swiglu_limit,
-            )?)
-        } else {
-            Glm5Mlp::Moe(Glm5MoeLayer::resolve(
-                arena, &spec.moe, layer, prepack, stream,
-            )?)
-        };
+        let input_norm = super::hc::bind_tensor(
+            arena,
+            &format!("{prefix}.input_layernorm.weight"),
+            super::hc::FP16,
+            &[i64::from(spec.hc.hidden_size)],
+        )?;
         Ok(Self {
             spec: *spec,
-            input_norm: norm("input_layernorm")?,
-            post_attention_norm: norm("post_attention_layernorm")?,
+            input_norm,
             hc_attn: Glm5HyperConn::resolve(arena, &spec.hc, &format!("{prefix}.hc_attn"))?,
-            hc_ffn: Glm5HyperConn::resolve(arena, &spec.hc, &format!("{prefix}.hc_ffn"))?,
+            feed_forward: Glm5FeedForward::resolve(arena, cfg, spec, layer, prepack, stream)?,
             attention: match cfg.layer_types[layer] {
                 LayerKind::KdaAttention => {
                     Glm5Attention::Kda(Glm5KdaLayer::resolve(arena, &spec.kda, layer)?)
@@ -288,7 +298,6 @@ impl Glm5Layer {
                 }
                 kind => bail!("layer {layer} has attention {kind:?}, GLM has KDA and MLA"),
             },
-            mlp,
         })
     }
 
@@ -313,10 +322,12 @@ impl Glm5Layer {
 
     /// Whether the feed-forward block is the dense MLP (a MoE otherwise).
     pub(super) fn has_dense_mlp(&self) -> bool {
-        matches!(self.mlp, Glm5Mlp::Dense(_))
+        self.feed_forward.is_dense()
     }
 
-    /// Advances the streams `hidden` (`[T, 4, hidden]` FP32, in place) by this layer.
+    /// Advances the streams `hidden` (`[T, 4, hidden]` FP32, in place) by this layer. `comm` joins
+    /// the cards of the stage; a stage of one card needs none.
+    #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
         sess: &Session,
@@ -324,20 +335,24 @@ impl Glm5Layer {
         state: &Glm5LayerState,
         batch: &Glm5Batch,
         hidden: DeviceMutPtr,
+        comm: Option<&Comm>,
         stream: OnecatStream,
     ) -> Result<()> {
-        self.forward_attention(sess, scratch, state, batch, hidden, stream)?;
-        self.forward_mlp(sess, scratch, batch.num_tokens, hidden, stream)
+        self.forward_attention(sess, scratch, state, batch, hidden, comm, stream)?;
+        self.feed_forward
+            .forward(sess, scratch, batch.num_tokens, hidden, comm, stream)
     }
 
-    /// First half: collapse, attention, expand.
-    fn forward_attention(
+    /// First half: collapse, attention, sum over the stage's cards, expand.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_attention(
         &self,
         sess: &Session,
         scratch: &Glm5LayerScratch,
         state: &Glm5LayerState,
         batch: &Glm5Batch,
         hidden: DeviceMutPtr,
+        comm: Option<&Comm>,
         stream: OnecatStream,
     ) -> Result<()> {
         let num_tokens = batch.num_tokens;
@@ -366,6 +381,17 @@ impl Glm5Layer {
             scratch.block_in.ptr(),
             block_out,
         )?;
+        sum_over_stage(
+            &self.spec,
+            comm,
+            match self.attention {
+                Glm5Attention::Kda(_) => "GLM KDA output all_reduce",
+                Glm5Attention::Mla(_) => "GLM MLA output all_reduce",
+            },
+            block_out,
+            num_tokens,
+            stream,
+        )?;
         scratch.hc.expand(
             &self.spec.hc,
             scratch.block_out.ptr(),
@@ -373,53 +399,6 @@ impl Glm5Layer {
             num_tokens,
             stream,
         )
-    }
-
-    /// Second half: collapse, dense MLP or MoE, expand.
-    fn forward_mlp(
-        &self,
-        sess: &Session,
-        scratch: &Glm5LayerScratch,
-        num_tokens: i32,
-        hidden: DeviceMutPtr,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        let exec = Glm5Exec {
-            sess,
-            workspace: match self.mlp {
-                Glm5Mlp::Dense(_) => &scratch.dense_workspace,
-                Glm5Mlp::Moe(_) => &scratch.moe_workspace,
-            },
-            stream,
-        };
-        let block_out = scratch.block_out.mut_ptr();
-        self.hc_ffn.collapse(
-            &scratch.hc,
-            hidden.as_const(),
-            self.post_attention_norm,
-            scratch.block_in.mut_ptr(),
-            num_tokens,
-            stream,
-        )?;
-        let mlp_out = match &self.mlp {
-            Glm5Mlp::Dense(mlp) => {
-                mlp.forward(&exec, &scratch.dense, scratch.block_in.ptr(), num_tokens)?;
-                scratch.dense.out.ptr()
-            }
-            Glm5Mlp::Moe(moe) => {
-                moe.forward(
-                    &exec,
-                    &scratch.moe,
-                    scratch.block_in.ptr(),
-                    block_out,
-                    num_tokens,
-                )?;
-                scratch.block_out.ptr()
-            }
-        };
-        scratch
-            .hc
-            .expand(&self.spec.hc, mlp_out, hidden, num_tokens, stream)
     }
 
     fn attend(

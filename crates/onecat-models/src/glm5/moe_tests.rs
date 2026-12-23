@@ -5,19 +5,21 @@
 // directory that holds, or receives, the `3,1,41` stage-1 pack with layer 3); `GLM5_TEST_GPU`
 // picks the device (default 0). The test is `#[ignore]`d: it needs the checkpoint.
 
+use std::path::Path;
+
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatDtype};
 use onecat_plan::GLM_EXPERT_SCALES;
-use onecat_plan::{ModelConfig, test_env};
+use onecat_plan::{GlmTpDims, ModelConfig, test_env};
 use onecat_weights::nvfp4_layout::nvfp4_prepack_layout;
 use onecat_weights::scale_planes::decode_scale_planes;
 use onecat_weights::{LoadOptions, WeightArena};
 use rayon::prelude::*;
 
 use super::test_support::{
-    Fp8Linear, Gpu, activations, bind_prepacked, checkpoint, e4m3_to_f32, ensure_pack, f16_to_f32,
-    f32s, mid_activation, session, u16s, upload,
+    Fp8Linear, Gpu, activations, bind_prepacked_for, checkpoint, e4m3_to_f32, ensure_pack,
+    f16_to_f32, f32s, mid_activation, session, tp_pack, u16s, upload,
 };
 use super::{Glm5Exec, Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec, Glm5Workspace};
 
@@ -240,16 +242,44 @@ fn moe_layer_matches_the_cpu_reference() -> Result<()> {
     let checkpoint = checkpoint()?;
     let pack_dir = test_env::require_path("GLM5_TEST_PACK_DIR")?;
     ensure_pack(&checkpoint, &pack_dir, SPLIT, 1)?;
-    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
-    let spec = Glm5MoeSpec::from_model_config(&cfg);
+    check_moe_rank_against_reference(&checkpoint, &pack_dir, 1, 0)
+}
+
+/// One rank of a stage of two cards runs the MoE block alone (no collective): its output is the
+/// partial sum of its half of every expert and of the shared expert, and the CPU reference of that
+/// rank's slices must match it. The experts of this rank have the width 1024, on the card named by
+/// `GLM5_TEST_GPU`: run it on a V100 and on an RTX 8000.
+#[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_TP_PACKS_DIR: the GLM-5.3-Flash checkpoint and the width-two stage 1 pack (3,1,41, made on demand)"]
+fn moe_rank_of_two_cards_matches_the_cpu_reference() -> Result<()> {
+    let checkpoint = checkpoint()?;
+    let pack_dir = tp_pack(&checkpoint, SPLIT, 1, 2)?;
+    for rank in 0..2 {
+        check_moe_rank_against_reference(&checkpoint, &pack_dir, 2, rank)?;
+    }
+    Ok(())
+}
+
+/// The block of rank `rank` of a stage of `width` cards, whose pack is in `pack_dir`, against the
+/// reference computed from that rank's slices; `width` 1 is the whole block.
+fn check_moe_rank_against_reference(
+    checkpoint: &Path,
+    pack_dir: &Path,
+    width: usize,
+    rank: usize,
+) -> Result<()> {
+    let cfg = ModelConfig::from_model_dir(checkpoint)?;
+    let tp = GlmTpDims::new(&cfg, width)?;
+    let spec = Glm5MoeSpec::from_model_config(&cfg, &tp);
     assert_eq!(
         (
             spec.num_experts,
             spec.top_k,
             spec.shared_inter,
+            spec.moe_inter,
             spec.hidden_size
         ),
-        (288, 8, 2048, 4096)
+        (288, 8, (2048 / width) as i32, (2048 / width) as i32, 4096)
     );
     assert_eq!((spec.routed_scaling_factor, spec.swiglu_limit), (2.5, 10.0));
 
@@ -259,17 +289,20 @@ fn moe_layer_matches_the_cpu_reference() -> Result<()> {
         strict_plan: false,
         ..LoadOptions::default()
     };
-    let arena = WeightArena::load_rank(&sess, None, &pack_dir, 0, 1, &load)?;
+    let arena = WeightArena::load_rank(&sess, None, pack_dir, rank, width, &load)?;
     // The reference reads the RAW experts; `arena` is rewritten in place by `resolve`.
-    let reference_arena = WeightArena::load_rank(&sess, None, &pack_dir, 0, 1, &load)?;
+    let reference_arena = WeightArena::load_rank(&sess, None, pack_dir, rank, width, &load)?;
     let gpu = Gpu {
         sess: &sess,
         arena: &reference_arena,
     };
 
-    let layer = bind_prepacked(&sess, &cfg, |prepack, stream| {
-        Glm5MoeLayer::resolve(&arena, &spec, LAYER, prepack, stream)
-    })?;
+    let layer = bind_prepacked_for(
+        &sess,
+        spec.hidden_size,
+        spec.moe_inter,
+        |prepack, stream| Glm5MoeLayer::resolve(&arena, &spec, LAYER, prepack, stream),
+    )?;
     // The routed experts of GLM are not read by the RAW fallback kernel any more.
     assert_eq!(
         layer.expert_layout(),
@@ -285,7 +318,7 @@ fn moe_layer_matches_the_cpu_reference() -> Result<()> {
         &gpu,
         &format!("{mlp}.experts"),
         spec.hidden_size as usize,
-        cfg.moe_intermediate_size,
+        spec.moe_inter as usize,
     )?;
     let hidden = spec.hidden_size as usize;
 
@@ -324,7 +357,7 @@ fn moe_layer_matches_the_cpu_reference() -> Result<()> {
             .map(|row| row.iter().map(|&b| f16_to_f32(b)).collect())
             .collect();
         let (routing, expected) =
-            reference_block(&reference, &experts, &x, &spec, cfg.moe_intermediate_size)?;
+            reference_block(&reference, &experts, &x, &spec, spec.moe_inter as usize)?;
 
         // Routing: the same expert set per token (order inside a token is not defined).
         for (t, picks) in routing.iter().enumerate() {
@@ -353,7 +386,7 @@ fn moe_layer_matches_the_cpu_reference() -> Result<()> {
             .map(|(a, b)| (a - b).abs())
             .fold(0f32, f32::max);
         eprintln!(
-            "tokens {tokens}: reference rms {rms:.4}, error rms {err:.5} (rel {:.5}), max {max_err:.4}",
+            "width {width} rank {rank}, tokens {tokens}: reference rms {rms:.4}, error rms {err:.5} (rel {:.5}), max {max_err:.4}",
             err / rms
         );
         assert!(rms > 1e-3, "reference output is degenerate");

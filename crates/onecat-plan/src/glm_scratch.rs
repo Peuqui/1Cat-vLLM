@@ -256,7 +256,7 @@ impl IndexerScratchBytes {
 }
 
 /// The indexer geometry of a layer.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexerDims {
     pub heads: usize,
     pub head_dim: usize,
@@ -341,7 +341,7 @@ impl MlaScratchBytes {
 }
 
 /// The MLA geometry of a layer (the indexer's is `IndexerDims`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MlaDims {
     pub heads: usize,
     pub q_lora_rank: usize,
@@ -423,7 +423,7 @@ pub fn moe_scratch_bytes(
 /// The model numbers the scratch sizes follow from, as one rank of a stage holds them: the heads
 /// and intermediate widths a tensor-parallel stage divides are the rank's share
 /// (`GlmTpDims`), the rest is as `config.json` gives it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GlmScratchDims {
     pub hidden: usize,
     pub kda_heads: usize,

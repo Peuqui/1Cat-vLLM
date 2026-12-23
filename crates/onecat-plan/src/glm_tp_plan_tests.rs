@@ -21,16 +21,17 @@ const SPLIT_1_2_2: [usize; 3] = [10, 14, 21];
 const SPLIT_PP5: [usize; 5] = [10, 7, 7, 11, 10];
 /// The two V100 of stage 1 hold the fewest blocks.
 const BOTTLENECK_1_2_2: usize = 1;
-const BLOCKS_1_2_2: usize = 77_869;
+const BLOCKS_1_2_2: usize = 75_317;
 const BLOCKS_PP5: usize = 105_842;
 /// Blocks of the model's whole context of 1 048 576 tokens (16 per block) and the padding block.
 const FULL_CONTEXT_BLOCKS: usize = 65_537;
 /// Weights, workspace with recurrent state, and blocks of one rank of each stage of `1,2,2`:
-/// 27.85, 27.09 and 41.23 GiB of weights on cards of 32, 32 and 48 GiB.
+/// 27.85, 27.09 and 41.23 GiB of weights on cards of 32, 32 and 48 GiB. The workspace of a rank
+/// of stages 1 and 2 holds the 94 422 016 bytes of its collective group.
 const RANKS_1_2_2: [(u64, u64, usize); 3] = [
     (29_899_666_688, 1_193_943_040, 105_842),
-    (29_084_478_976, 1_086_242_816, 77_869),
-    (44_268_453_120, 1_112_689_184, 83_293),
+    (29_084_478_976, 1_180_664_832, 75_317),
+    (44_268_453_120, 1_207_111_200, 81_251),
 ];
 
 const REFUSED_ATTENTION_HEADS: &str =
@@ -158,12 +159,14 @@ fn every_stage_of_1_2_2_is_the_budget_of_one_rank_of_its_width() {
         if stage.stage == 0 {
             continue;
         }
-        // The same layers on one card of the stage, undivided: more weights and workspace, fewer
-        // blocks, the same cache bytes per block.
+        // The same layers on one card of the stage, undivided: more weights and scratch, fewer
+        // blocks, the same cache bytes per block. A single card has no collective group, whose
+        // buffers the workspace of a rank of two holds.
         let whole = budget(&layouts[0], &config.for_stage(0).unwrap());
+        let group = onecat_ops::comm::group_rank_bytes(2) as u64;
         assert!(whole.estimated_weights_bytes > own.estimated_weights_bytes);
         assert!(2 * own.estimated_weights_bytes > whole.estimated_weights_bytes);
-        assert!(whole.activation_workspace_bytes > own.activation_workspace_bytes);
+        assert!(whole.activation_workspace_bytes > own.activation_workspace_bytes - group);
         assert!(whole.gdn_state_bytes > own.gdn_state_bytes);
         assert_eq!(whole.kv_block_bytes, own.kv_block_bytes);
         assert!(whole.num_kv_blocks < own.num_kv_blocks);

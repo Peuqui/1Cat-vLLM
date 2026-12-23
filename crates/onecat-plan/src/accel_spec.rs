@@ -17,7 +17,9 @@ use crate::glm_weights::{GLM5_DRAFTER_EMBEDDING, ONECW_TENSOR_ALIGN};
 use crate::model_config::{ModelConfig, ModelFamily};
 
 use super::{AccelDecision, SpecAccelPolicy};
-use crate::spec_drafter::DrafterPlan;
+use crate::spec_drafter::{
+    DRAFTER_KV_PARTS, DRAFTER_LAYER_PREFIX, DraftRowProjection, DrafterPlan, dense_part,
+};
 
 const ONECW_MAGIC: &[u8; 8] = b"1CW00001";
 const ONECW_VERSION: u32 = 1;
@@ -71,6 +73,11 @@ pub(crate) struct OnecwPackProbe {
     /// Arena bytes of the target embedding a GLM drafter pack carries (`GLM5_DRAFTER_EMBEDDING`,
     /// padded to the tensor alignment); 0 for a pack without one.
     pub(crate) df_embedding_bytes: u64,
+    /// The dense FP16 tensors of each `DraftRowProjection` over the drafter's layers, in the order
+    /// of `DraftRowProjection::ALL`.
+    pub(crate) df_row_fp16: [DenseFp16Tensors; DraftRowProjection::COUNT],
+    /// Layers of the drafter whose K and whose V projection is dense FP16.
+    pub(crate) df_kv_fp16_layers: [usize; DRAFTER_KV_PARTS.len()],
     pub(crate) use_hc: bool,
     pub(crate) has_qsa_indexer: bool,
     pub(crate) mtp_kv_layers: usize,
@@ -91,6 +98,15 @@ pub(crate) struct OnecwPackProbe {
 
 /// Elements of the canonical `dflash2.config_meta` tensor.
 pub(crate) const DF_META_ELEMS: usize = 22;
+
+/// The dense FP16 tensors of one projection found over the layers of a drafter pack.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DenseFp16Tensors {
+    /// Layers that store the projection so.
+    pub(crate) layers: usize,
+    /// Their arena bytes, each tensor padded to the tensor alignment.
+    pub(crate) arena_bytes: u64,
+}
 
 /// Inspects `rank0.1cw`'s 80-byte fixed header + JSON manifest when present to detect actual
 /// packed speculative drafter weights, exact rank-0 arena size, and structural features without
@@ -148,8 +164,25 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
     let mut has_raw_nvfp4_moe = false;
     let mut has_fp8_block_moe = false;
     let mut df_embedding_bytes = 0u64;
+    let mut df_row_fp16 = [DenseFp16Tensors::default(); DraftRowProjection::COUNT];
+    let mut df_kv_fp16_layers = [0usize; DRAFTER_KV_PARTS.len()];
     for t in &manifest.tensors {
         let name = t.name.as_str();
+        if let Some(rest) = name.strip_prefix(DRAFTER_LAYER_PREFIX)
+            && let Some((_, layer_tensor)) = rest.split_once('.')
+            && let Some(part) = dense_part(layer_tensor)
+            && t.dtype.eq_ignore_ascii_case("fp16")
+            // As the packers write a raw tensor; the loader takes no other into host RAM.
+            && (t.layout.is_empty() || t.layout.eq_ignore_ascii_case("row_major"))
+        {
+            if let Some(projection) = DraftRowProjection::of_part(part) {
+                let found = &mut df_row_fp16[projection as usize];
+                found.layers += 1;
+                found.arena_bytes += t.nbytes.next_multiple_of(ONECW_TENSOR_ALIGN);
+            } else if let Some(kv) = DRAFTER_KV_PARTS.iter().position(|&kv| kv == part) {
+                df_kv_fp16_layers[kv] += 1;
+            }
+        }
         match name {
             "dflash2.meta" | "dflash2.config_meta" => {
                 has_df_meta = true;
@@ -272,6 +305,8 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         ),
         tp_size,
         df_embedding_bytes,
+        df_row_fp16,
+        df_kv_fp16_layers,
         use_hc,
         has_qsa_indexer,
         mtp_kv_layers,

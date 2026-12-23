@@ -20,6 +20,8 @@ mod accel_context;
 mod accel_spec;
 
 use accel_context::AccelContext;
+#[cfg(test)]
+pub(crate) use accel_spec::DenseFp16Tensors;
 pub(crate) use accel_spec::resolve_glm_drafter;
 pub use accel_spec::{ONECW_TP_SIZE_OFFSET, locate_draft_dir, pack_has_dflash2};
 pub(crate) use accel_spec::{OnecwPackProbe, probe_onecw_pack, spec_dynamic_active};

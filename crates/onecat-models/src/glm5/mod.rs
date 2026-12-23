@@ -7,6 +7,11 @@
 use onecat_ops::{DeviceMutPtr, DeviceView, OnecatStream, Session};
 use onecat_plan::GLM_WORKSPACE_BYTES;
 
+#[cfg(test)]
+mod budget_tp_tests;
+mod feed_forward;
+#[cfg(test)]
+mod feed_forward_tests;
 mod hc;
 mod head;
 mod indexer;
@@ -21,6 +26,8 @@ mod kda;
 mod kda_spec_tests;
 #[cfg(test)]
 mod kda_tests;
+#[cfg(test)]
+mod kda_tp_tests;
 mod kv_copy;
 #[cfg(test)]
 mod kv_copy_tests;
@@ -29,6 +36,8 @@ mod layer;
 mod layer_mla_tests;
 #[cfg(test)]
 mod layer_tests;
+#[cfg(test)]
+mod layer_tp_tests;
 mod mla;
 #[cfg(test)]
 mod mla_attn_int8_tests;
@@ -36,12 +45,16 @@ mod mla_attn_int8_tests;
 mod mla_attn_tests;
 #[cfg(test)]
 mod mla_tests;
+#[cfg(test)]
+mod mla_tp_tests;
 mod mlp;
 mod moe;
 #[cfg(test)]
 mod moe_tests;
 #[cfg(test)]
 mod prefix_tests;
+#[cfg(test)]
+mod router_flips;
 mod runner;
 mod runner_draft;
 #[cfg(test)]

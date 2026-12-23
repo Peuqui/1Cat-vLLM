@@ -17,8 +17,8 @@ use std::ops::Range;
 use anyhow::{Result, bail};
 use onecat_ops::{DeviceMutPtr, DevicePtr, Session, device_free_vram};
 use onecat_plan::{
-    LayerKind, LmHeadAccelPolicy, LmHeadTop1Policy, MIN_KV_BLOCKS, ModelConfig, ModelFamily,
-    SM70ExecutionPlan, VramBudget, blocks_for_context, glm_max_batch, glm_step_tokens,
+    GlmTpDims, LayerKind, LmHeadAccelPolicy, LmHeadTop1Policy, MIN_KV_BLOCKS, ModelConfig,
+    ModelFamily, SM70ExecutionPlan, VramBudget, blocks_for_context, glm_max_batch, glm_step_tokens,
     indexer_ring_tokens,
 };
 use onecat_weights::WeightArena;
@@ -37,6 +37,8 @@ use crate::{GraphCaptureDims, SpecProfile};
 /// Sizes and policies of a runner, from the execution plan.
 #[derive(Debug, Clone)]
 pub struct Glm5RunnerConfig {
+    /// What one rank of the stage holds: its width and the heads and widths it computes.
+    pub tp: GlmTpDims,
     /// Most tokens of one step (the prefill chunk, at least one token per sequence).
     pub max_step_tokens: usize,
     /// Most sequences in flight; each gets one KDA and indexer-ring slot.
@@ -57,21 +59,20 @@ pub struct Glm5RunnerConfig {
     /// Layers after whose block a drafter tap is taken (its `target_layer_ids`); empty without a
     /// drafter. Each stage captures the taps of its own layers and hands every tap on.
     pub tap_layers: Vec<usize>,
-    /// Whether the drafter keeps the target embedding of its pack in host RAM
-    /// (`DrafterPlan::embedding_on_host`); false without a drafter.
-    pub drafter_embedding_on_host: bool,
+    /// The tensors of the drafter's pack the loader keeps in host RAM
+    /// (`DrafterPlan::host_resident_tensors`); empty without a drafter.
+    pub drafter_host_tensors: Vec<String>,
     pub lm_head_policy: LmHeadAccelPolicy,
     pub top1_policy: LmHeadTop1Policy,
 }
 
 impl Glm5RunnerConfig {
-    /// The runner handles one device per stage: a plan with a wider stage is refused by every
-    /// stage process, the one-card stages included, so no part of such a pipeline starts. The
-    /// prefix cache needs the snapshot slots of the pipeline plan, and a plan without them is
-    /// refused rather than served wrongly. A plan with `mtp_steps` draft tokens makes a
-    /// speculative runner.
-    pub fn from_plan(plan: &SM70ExecutionPlan) -> Result<Self> {
-        ModelFamily::Glm5Next.check_runner_serves(&plan.stage_layout)?;
+    /// The stage runs on `plan.tp_size()` cards; a model dimension that width does not divide is an
+    /// error naming it (`GlmTpDims`). The prefix cache needs the snapshot slots of the pipeline
+    /// plan, and a plan without them is refused rather than served wrongly. A plan with
+    /// `mtp_steps` draft tokens makes a speculative runner.
+    pub fn from_plan(plan: &SM70ExecutionPlan, model_cfg: &ModelConfig) -> Result<Self> {
+        let tp = GlmTpDims::new(model_cfg, plan.tp_size())?;
         let max_batch = glm_max_batch(plan.max_concurrency);
         let prefix_slots = if plan.enable_prefix_cache {
             plan.prefix_state.l1_gpu_slots
@@ -85,6 +86,7 @@ impl Glm5RunnerConfig {
             );
         }
         Ok(Self {
+            tp,
             max_step_tokens: glm_step_tokens(plan.prefill_chunk, max_batch, plan.mtp_steps),
             max_batch,
             prefix_slots,
@@ -97,10 +99,11 @@ impl Glm5RunnerConfig {
                 .as_ref()
                 .map(|drafter| drafter.tap_layers.clone())
                 .unwrap_or_default(),
-            drafter_embedding_on_host: plan
+            drafter_host_tensors: plan
                 .spec_drafter
                 .as_ref()
-                .is_some_and(|drafter| drafter.embedding_on_host(plan.embed_on_host)),
+                .map(|drafter| drafter.host_resident_tensors(plan.embed_on_host, max_batch))
+                .unwrap_or_default(),
             lm_head_policy: plan.accel.lm_head.policy,
             top1_policy: plan.accel.lm_head_top1.policy,
         })
@@ -141,22 +144,37 @@ impl Glm5Runner {
         arena: WeightArena,
         model_cfg: &ModelConfig,
         plan: &SM70ExecutionPlan,
+        rank: usize,
     ) -> Result<Self> {
-        Self::new(sess, arena, model_cfg, &Glm5RunnerConfig::from_plan(plan)?)
+        Self::new(
+            sess,
+            arena,
+            model_cfg,
+            &Glm5RunnerConfig::from_plan(plan, model_cfg)?,
+            rank,
+        )
     }
 
+    /// Rank `rank` of a stage of `config.tp.width` cards. The stage's cards are joined by the
+    /// communicator `ModelRunner::forward_prepared` is given; a stage of one card needs none.
     pub fn new(
         sess: &Session,
         arena: WeightArena,
         model_cfg: &ModelConfig,
         config: &Glm5RunnerConfig,
+        rank: usize,
     ) -> Result<Self> {
         if model_cfg.family != ModelFamily::Glm5Next {
             bail!("the GLM runner cannot run a {:?} model", model_cfg.family);
         }
+        check_rank_pack(
+            (arena.header.rank as usize, arena.header.world_size as usize),
+            rank,
+            config.tp.width,
+        )?;
         let stream = sess.compute_stream();
         let layers = stage_layers_of(&arena, model_cfg)?;
-        let spec = Glm5LayerSpec::from_model_config(model_cfg);
+        let spec = Glm5LayerSpec::from_model_config(model_cfg, &config.tp);
         let mut vram = VramLedger::start(sess.device_id())?;
         let stage = Glm5Stage::resolve(sess, &arena, model_cfg, &spec, layers.clone())?;
         let stage_bytes = vram.take()?;
@@ -208,7 +226,7 @@ impl Glm5Runner {
                         // The sequence slots and the dummy slot; snapshots never verify.
                         ring_slots: kda_pool.phys_dummy_slot as usize + 1,
                         draft_steps: config.spec_tokens,
-                        embedding_on_host: config.drafter_embedding_on_host,
+                        host_tensors: config.drafter_host_tensors.clone(),
                     },
                     stream,
                 )
@@ -261,6 +279,8 @@ impl Glm5Runner {
         // What each part of the stage really took, next to what the planner reserved for it.
         info!(
             device = sess.device_id(),
+            rank,
+            tp_width = config.tp.width,
             layers = ?layers,
             kv_blocks = total_kv_blocks,
             max_context = config.max_context,
@@ -371,6 +391,18 @@ fn stage_layers_of(arena: &WeightArena, cfg: &ModelConfig) -> Result<Range<usize
         );
     }
     Ok(layers)
+}
+
+/// The pack file of rank `rank` must be that rank's slice of a stage of `width` cards; `pack` is
+/// the rank and the card count its header names.
+pub(super) fn check_rank_pack(pack: (usize, usize), rank: usize, width: usize) -> Result<()> {
+    let (pack_rank, pack_width) = pack;
+    if rank >= width || pack_rank != rank || pack_width != width {
+        bail!(
+            "rank {rank} of a stage of {width} cards was given a weight pack of rank {pack_rank} of {pack_width} cards"
+        );
+    }
+    Ok(())
 }
 
 /// Blocks (including the padding block) every MLA layer of `layers` gets; none for a stage
