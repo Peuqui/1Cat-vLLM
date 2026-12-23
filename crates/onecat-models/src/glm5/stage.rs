@@ -323,7 +323,7 @@ impl Glm5StageScratch {
         let streams = arena.view(layout.slots.streams)?;
         streams.memset(0, stream)?;
         Ok(Self {
-            layer: Glm5LayerScratch::from_slots(&arena, plan, &layout.slots)?,
+            layer: Glm5LayerScratch::from_slots(sess, &arena, plan, &layout.slots)?,
             streams,
             embedded: arena.view(layout.slots.embedded)?,
             head_workspace: Glm5Workspace::from_view(arena.view(layout.slots.head_workspace)?),

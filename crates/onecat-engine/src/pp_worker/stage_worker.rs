@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use onecat_models::deepseek_v41::PdStageKvView;
 use onecat_models::{
     DraftTicket, PP_RING_SLOTS, PipelineStage, PipelineStageVisitor, SpecProfile, StageBuilder,
-    visit_pipeline_stage,
+    check_stage_devices, visit_pipeline_stage,
 };
 use onecat_ops::{Comm, DeviceMutPtr, ONECAT_NCCL_ID_BYTES, Session, Stream, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, locate_draft_dir};
@@ -252,6 +252,9 @@ impl LocalPpStagePool {
         } else {
             (0..world_size).map(|_| None).collect()
         };
+        // After the groups exist and before any weight loads: a stage the family cannot run
+        // on these cards fails here, not in its first prefill.
+        check_stage_devices(model_cfg, &devices)?;
 
         // Rank 0 initializes dedicated per-link 2-rank IB NCCL communicators on dedicated
         // high-priority `pp_recv_stream` and `pp_send_stream` (100% full-duplex IB overlap!).

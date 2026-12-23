@@ -584,7 +584,7 @@ impl Glm5LayerScratch {
         plan.bytes.embedded = 0;
         let layout = plan.bytes.layout();
         let arena = ScratchArena::alloc(sess, &layout.layout)?;
-        Self::from_slots(&arena, &plan, &layout.slots)
+        Self::from_slots(sess, &arena, &plan, &layout.slots)
     }
 }
 

@@ -11,6 +11,7 @@ use onecat_plan::ModelConfig;
 use onecat_weights::WeightArena;
 
 use super::layer::{Glm5LayerScratch, Glm5LayerSpec, sum_over_stage};
+use super::reduce_overlap;
 use super::{Glm5Exec, Glm5GatedMlp, Glm5HyperConn, Glm5MoeLayer};
 use crate::blocks::Nvfp4ExpertsPrepack;
 
@@ -82,6 +83,23 @@ impl Glm5FeedForward {
         comm: Option<&Comm>,
         stream: OnecatStream,
     ) -> Result<()> {
+        let chunks = scratch.overlap.chunks(num_tokens, comm.is_some());
+        self.forward_in_chunks(sess, scratch, num_tokens, hidden, comm, stream, chunks)
+    }
+
+    /// `forward` with the MoE block cut into `chunks` row chunks (1 = one block, one all-reduce).
+    /// The result is the same for every `chunks`: each token is routed and computed on its own.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_in_chunks(
+        &self,
+        sess: &Session,
+        scratch: &Glm5LayerScratch,
+        num_tokens: i32,
+        hidden: DeviceMutPtr,
+        comm: Option<&Comm>,
+        stream: OnecatStream,
+        chunks: i32,
+    ) -> Result<()> {
         let exec = Glm5Exec {
             sess,
             workspace: match self.mlp {
@@ -113,23 +131,29 @@ impl Glm5FeedForward {
                 scratch.dense.out.ptr()
             }
             Glm5Mlp::Moe(moe) => {
-                moe.forward(
-                    &exec,
-                    &scratch.moe,
-                    scratch.block_in.ptr(),
-                    block_out,
-                    num_tokens,
-                )?;
-                // The shared expert and the routed experts are summed into `block_out` before
-                // the one collective: both are partial sums of the rank's slice.
-                sum_over_stage(
-                    &self.spec,
-                    comm,
-                    "GLM MoE output all_reduce",
-                    block_out,
-                    num_tokens,
-                    stream,
-                )?;
+                if chunks > 1 {
+                    reduce_overlap::forward_in_chunks(
+                        &self.spec, &exec, moe, scratch, num_tokens, comm, chunks,
+                    )?;
+                } else {
+                    moe.forward(
+                        &exec,
+                        &scratch.moe,
+                        scratch.block_in.ptr(),
+                        block_out,
+                        num_tokens,
+                    )?;
+                    // The shared expert and the routed experts are summed into `block_out`
+                    // before the one collective: both are partial sums of the rank's slice.
+                    sum_over_stage(
+                        &self.spec,
+                        comm,
+                        "GLM MoE output all_reduce",
+                        block_out,
+                        num_tokens,
+                        stream,
+                    )?;
+                }
                 scratch.block_out.ptr()
             }
         };

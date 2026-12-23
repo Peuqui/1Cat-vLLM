@@ -12,8 +12,8 @@ use std::time::Instant;
 
 use anyhow::{Result, ensure};
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, Session};
-use onecat_plan::{GlmStageLayers, GlmTpDims, ModelConfig, glm_indexer_owned};
+use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Session};
+use onecat_plan::{ArchBackend, GlmStageLayers, GlmTpDims, ModelConfig, glm_indexer_owned};
 use onecat_weights::{LoadOptions, WeightArena};
 
 use super::moe::route_trace;
@@ -23,7 +23,7 @@ use super::test_support::{
 };
 use super::{
     Glm5Exec, Glm5LayerScratch, Glm5LayerSpec, Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec,
-    Glm5Workspace, feed_forward::Glm5FeedForward,
+    Glm5Workspace, feed_forward::Glm5FeedForward, require_uniform_architecture,
 };
 use crate::glm5::layer_tests::STREAMS;
 
@@ -56,7 +56,8 @@ const TOLERANCE: f32 = 5e-4;
 struct RankRun {
     streams: Vec<Vec<f32>>,
     picks: Vec<Vec<i32>>,
-    /// Median seconds of one forward of `bench` tokens, for each of the `bench` token counts.
+    /// Median seconds of one forward, for each `bench` token count and each of the chunk
+    /// settings, in that order (the settings take turns within every round).
     timings: Vec<(usize, f64)>,
 }
 
@@ -65,6 +66,27 @@ fn input_streams(tokens: usize, hidden: usize) -> Vec<f32> {
         .into_iter()
         .map(f16_to_f32)
         .collect()
+}
+
+/// One forward of the block over `tokens` rows of `buf`, in `chunks` row chunks (`None`: as the
+/// runner does).
+fn forward(
+    block: &Glm5FeedForward,
+    sess: &Session,
+    scratch: &Glm5LayerScratch,
+    tokens: usize,
+    buf: &DeviceBuffer,
+    comm: Option<&Comm>,
+    chunks: Option<i32>,
+) -> Result<()> {
+    let hidden = DeviceMutPtr::from_buf(buf);
+    let stream = sess.compute_stream();
+    match chunks {
+        None => block.forward(sess, scratch, tokens as i32, hidden, comm, stream),
+        Some(chunks) => {
+            block.forward_in_chunks(sess, scratch, tokens as i32, hidden, comm, stream, chunks)
+        }
+    }
 }
 
 /// Rank `rank` of a stage of `width` cards: binds `half` from its pack, runs it on every entry of
@@ -80,6 +102,7 @@ fn run_rank(
     width: usize,
     calls: &[usize],
     bench: &[usize],
+    chunk_settings: &[Option<i32>],
 ) -> Result<RankRun> {
     sess.bind_thread()?;
     let stream = sess.compute_stream();
@@ -126,41 +149,36 @@ fn run_rank(
     for &tokens in calls {
         let host = input_streams(tokens, hidden);
         let buf = upload(sess, &host)?;
-        route_trace::start();
-        block.forward(
-            sess,
-            &scratch,
-            tokens as i32,
-            DeviceMutPtr::from_buf(&buf),
-            comm,
-            stream,
-        )?;
-        ops_mem::stream_sync(stream)?;
-        run.picks.extend(route_trace::take());
-        run.streams.push(f32s(
-            &gpu.copy_out(DevicePtr::from_buf(&buf), tokens * STREAMS * hidden * 4)?,
-        ));
+        for &chunks in chunk_settings {
+            // The streams are advanced in place: every setting starts from the same input.
+            ops_mem::memcpy_h2d_slice_async(DeviceMutPtr::from_buf(&buf), &host, stream)?;
+            route_trace::start();
+            forward(&block, sess, &scratch, tokens, &buf, comm, chunks)?;
+            ops_mem::stream_sync(stream)?;
+            // One list per forward: a chunked forward routes once per chunk.
+            run.picks.push(route_trace::take().concat());
+            run.streams.push(f32s(
+                &gpu.copy_out(DevicePtr::from_buf(&buf), tokens * STREAMS * hidden * 4)?,
+            ));
+        }
     }
     for &tokens in bench {
         let buf = upload(sess, &input_streams(tokens, hidden))?;
-        let mut seconds = Vec::new();
+        let mut seconds = vec![Vec::new(); chunk_settings.len()];
         for iteration in 0..18 {
-            let started = Instant::now();
-            block.forward(
-                sess,
-                &scratch,
-                tokens as i32,
-                DeviceMutPtr::from_buf(&buf),
-                comm,
-                stream,
-            )?;
-            ops_mem::stream_sync(stream)?;
-            if iteration >= 3 {
-                seconds.push(started.elapsed().as_secs_f64());
+            for (setting, &chunks) in chunk_settings.iter().enumerate() {
+                let started = Instant::now();
+                forward(&block, sess, &scratch, tokens, &buf, comm, chunks)?;
+                ops_mem::stream_sync(stream)?;
+                if iteration >= 3 {
+                    seconds[setting].push(started.elapsed().as_secs_f64());
+                }
             }
         }
-        seconds.sort_by(f64::total_cmp);
-        run.timings.push((tokens, seconds[seconds.len() / 2]));
+        for mut setting in seconds {
+            setting.sort_by(f64::total_cmp);
+            run.timings.push((tokens, setting[setting.len() / 2]));
+        }
     }
     Ok(run)
 }
@@ -173,8 +191,10 @@ fn run_stage(
     devices: &[i32],
     calls: &[usize],
     bench: &[usize],
+    chunk_settings: &[Option<i32>],
 ) -> Result<Vec<RankRun>> {
     let width = devices.len();
+    require_uniform_architecture(devices)?;
     let sessions = devices
         .iter()
         .map(|&device| Ok(Session::new(device)?))
@@ -204,6 +224,7 @@ fn run_stage(
                         width,
                         calls,
                         bench,
+                        chunk_settings,
                     )
                 })
             })
@@ -239,8 +260,8 @@ fn feed_forward_of_two_cards_matches_one_card(half: &Half, label: &str) -> Resul
     let calls = [1usize, 6, 24, 300];
     let one_pack = tp_pack(&checkpoint, half.split, half.stage, 1)?;
     let two_pack = tp_pack(&checkpoint, half.split, half.stage, 2)?;
-    let one = run_stage(&cfg, half, &one_pack, &devices[..1], &calls, &[])?;
-    let two = run_stage(&cfg, half, &two_pack, &devices, &calls, &[])?;
+    let one = run_stage(&cfg, half, &one_pack, &devices[..1], &calls, &[], &[None])?;
+    let two = run_stage(&cfg, half, &two_pack, &devices, &calls, &[], &[None])?;
     let hidden = cfg.hidden_size;
     for (index, &tokens) in calls.iter().enumerate() {
         let want = &one[0].streams[index];
@@ -303,8 +324,8 @@ fn feed_forward_time_of_two_cards_against_one() -> Result<()> {
     for (half, label) in [(&MOE, "MoE layer 3"), (&DENSE, "dense layer 0")] {
         let one_pack = tp_pack(&checkpoint, half.split, half.stage, 1)?;
         let two_pack = tp_pack(&checkpoint, half.split, half.stage, 2)?;
-        let one = run_stage(&cfg, half, &one_pack, &devices[..1], &[], &bench)?;
-        let two = run_stage(&cfg, half, &two_pack, &devices, &[], &bench)?;
+        let one = run_stage(&cfg, half, &one_pack, &devices[..1], &[], &bench, &[None])?;
+        let two = run_stage(&cfg, half, &two_pack, &devices, &[], &bench, &[None])?;
         for (index, &(tokens, seconds)) in one[0].timings.iter().enumerate() {
             eprintln!(
                 "{label}, cards {devices:?}, {tokens} tokens: one card {:.3} ms, two cards rank 0 \
@@ -440,6 +461,171 @@ fn make_the_packs_of_the_two_card_tests() -> Result<()> {
                 started.elapsed().as_secs_f64()
             );
         }
+    }
+    Ok(())
+}
+
+/// Settings 0/1 and 2/3 repeat a chunk count to show the runs repeat; the last one is what the
+/// runner does for the token count. The runner cuts into two chunks at the most (`OVERLAP_CHUNKS`);
+/// three and four chunks are only timed (`TIMING_SETTINGS`): on Turing the router of 1024-row
+/// chunks of a 3072-row block already picks other experts for a near tie, which no run does.
+const CHUNK_SETTINGS: [Option<i32>; 5] = [Some(1), Some(1), Some(2), Some(2), None];
+
+/// A MoE block cut into row chunks, whose all-reduces run under the experts of the next chunk, is
+/// not the bytes of the one-block run: the kernels group their FP16 sums by the row count of a
+/// call (measured 3.5e-5 to 5.5e-5 of the streams' RMS, the level at which two cards differ from
+/// one). What must hold: every chunk count is bit-equal to itself (no race, no order that
+/// changes between runs), the two ranks hold the same bytes, the router picks the same experts
+/// for every token, and the streams stay within `TOLERANCE` of the one-block run, which is far
+/// below a missing or doubled partial.
+#[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_TP_PACKS_DIR, GLM5_TEST_TP_GPUS: the checkpoint, the packs made on demand and two cards"]
+fn moe_in_row_chunks_stays_within_rounding_of_one_block() -> Result<()> {
+    let checkpoint = checkpoint()?;
+    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let devices = tp_devices(2)?;
+    let calls = [3072usize, 2048, 1024, 1001, 513, 300, 7];
+    let one_pack = tp_pack(&checkpoint, MOE.split, MOE.stage, 1)?;
+    let two_pack = tp_pack(&checkpoint, MOE.split, MOE.stage, 2)?;
+    let one = run_stage(
+        &cfg,
+        &MOE,
+        &one_pack,
+        &devices[..1],
+        &calls,
+        &[],
+        &CHUNK_SETTINGS,
+    )?;
+    let two = run_stage(
+        &cfg,
+        &MOE,
+        &two_pack,
+        &devices,
+        &calls,
+        &[],
+        &CHUNK_SETTINGS,
+    )?;
+    let top_k = cfg.num_experts_per_tok;
+    let architecture = require_uniform_architecture(&devices)?;
+    let settings = CHUNK_SETTINGS.len();
+    for (label, two_cards, runs) in [("one card", false, &one), ("two cards", true, &two)] {
+        for (call, &tokens) in calls.iter().enumerate() {
+            let at = |setting: usize| call * settings + setting;
+            let block = &runs[0].streams[at(0)];
+            let block_picks = picks_per_token(&runs[0].picks[at(0)..][..1], top_k);
+            for (setting, chunks) in CHUNK_SETTINGS.iter().enumerate() {
+                let index = at(setting);
+                for (rank, run) in runs.iter().enumerate() {
+                    ensure!(
+                        run.streams[index] == runs[0].streams[index],
+                        "{label}, {tokens} tokens, {chunks:?} chunks: rank {rank} differs from rank 0"
+                    );
+                    ensure!(
+                        picks_per_token(&run.picks[index..][..1], top_k) == block_picks,
+                        "{label}, {tokens} tokens, {chunks:?} chunks, rank {rank}: other experts picked"
+                    );
+                }
+                let err = rel_rms(&runs[0].streams[index], block);
+                eprintln!(
+                    "{label}, {tokens} tokens, {chunks:?} chunks: rel rms {err:.2e} against one block"
+                );
+                ensure!(
+                    err < TOLERANCE,
+                    "{label}, {tokens} tokens, {chunks:?} chunks: {err} above {TOLERANCE}"
+                );
+            }
+            // The runner's own choice is the chunk count the constants name for this size.
+            // The measured sizes, spelled out here and not read from the table: V100 cuts from
+            // 3072 rows, RTX from 2048, a single card never.
+            let expected = match (architecture, two_cards, tokens) {
+                (ArchBackend::Sm70, true, 3072..) | (ArchBackend::Sm75, true, 2048..) => 2,
+                _ => 1,
+            };
+            let expected_index = CHUNK_SETTINGS
+                .iter()
+                .position(|setting| *setting == Some(expected as i32))
+                .unwrap_or_default();
+            ensure!(
+                runs[0].streams[at(CHUNK_SETTINGS.len() - 1)]
+                    == runs[0].streams[at(expected_index)],
+                "{label}, {tokens} tokens: the runner did not use {expected} chunks"
+            );
+            // The same chunk count twice (settings 0/1 and 2/3) gives the same bytes.
+            for (first, second) in [(0, 1), (2, 3)] {
+                ensure!(
+                    runs[0].streams[at(first)] == runs[0].streams[at(second)],
+                    "{label}, {tokens} tokens: {:?} chunks differ between two runs",
+                    CHUNK_SETTINGS[first]
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The chunk counts the timing test compares; the last entry is the rule of the runner.
+const TIMING_SETTINGS: [Option<i32>; 5] = [Some(1), Some(2), Some(3), Some(4), None];
+
+/// Wall time of the whole MoE half (collapse, experts, all-reduce, expand) in 1 to 4 row chunks
+/// against one card, the chunk settings taking turns in every round. The experts of a call read
+/// all the weights of the layer whatever the row count (`overlap.rs`), so every extra chunk costs
+/// a weight pass that the hidden all-reduce has to pay back.
+#[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_TP_PACKS_DIR, GLM5_TEST_TP_GPUS: the checkpoint, the packs made on demand and two cards"]
+fn moe_half_time_in_row_chunks() -> Result<()> {
+    let checkpoint = checkpoint()?;
+    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let devices = tp_devices(2)?;
+    let bench = [512usize, 1024, 1536, 2048, 3072, 4096];
+    let load = || {
+        std::fs::read_to_string("/proc/loadavg")
+            .map(|text| text.split_whitespace().next().unwrap_or("?").to_string())
+            .unwrap_or_default()
+    };
+    let load_before = load();
+    let one_pack = tp_pack(&checkpoint, MOE.split, MOE.stage, 1)?;
+    let two_pack = tp_pack(&checkpoint, MOE.split, MOE.stage, 2)?;
+    let one = run_stage(
+        &cfg,
+        &MOE,
+        &one_pack,
+        &devices[..1],
+        &[],
+        &bench,
+        &[Some(1)],
+    )?;
+    let two = run_stage(
+        &cfg,
+        &MOE,
+        &two_pack,
+        &devices,
+        &[],
+        &bench,
+        &TIMING_SETTINGS,
+    )?;
+    eprintln!(
+        "host load, 1 min: {load_before} before, {} after; cards {devices:?}; median of 15 \
+         rounds, ms, lower is better",
+        load()
+    );
+    for (call, &tokens) in bench.iter().enumerate() {
+        let times: Vec<String> = (0..TIMING_SETTINGS.len())
+            .map(|setting| {
+                let index = call * TIMING_SETTINGS.len() + setting;
+                let label = TIMING_SETTINGS[setting]
+                    .map_or_else(|| "rule".to_string(), |chunks| format!("{chunks} chunks"));
+                format!(
+                    "{label} {:.3}/{:.3}",
+                    two[0].timings[index].1 * 1e3,
+                    two[1].timings[index].1 * 1e3
+                )
+            })
+            .collect();
+        eprintln!(
+            "MoE half, {tokens} tokens: one card {:.3} ms; two cards rank 0/rank 1: {}",
+            one[0].timings[call].1 * 1e3,
+            times.join(", ")
+        );
     }
     Ok(())
 }

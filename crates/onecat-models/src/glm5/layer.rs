@@ -18,6 +18,8 @@ use onecat_plan::{
 use onecat_weights::WeightArena;
 
 use super::feed_forward::Glm5FeedForward;
+use super::overlap::Glm5Overlap;
+use super::reduce_overlap::Glm5ReduceHandoff;
 use super::spec_state::KdaReplayRows;
 use super::{
     Glm5Exec, Glm5HcScratch, Glm5HcSpec, Glm5HyperConn, Glm5KdaBatch, Glm5KdaLayer, Glm5KdaScratch,
@@ -174,6 +176,11 @@ pub struct Glm5LayerScratch {
     mla: Glm5MlaScratch,
     pub(super) dense: Glm5MlpScratch,
     pub(super) moe: Glm5MoeScratch,
+    /// How the MoE block is cut: decided once from the architecture of the stage's cards.
+    pub(super) overlap: Glm5Overlap,
+    /// Hand-over between the compute stream and the comm stream while the all-reduce of one row
+    /// chunk of the MoE output runs under the experts of the next (`reduce_overlap.rs`).
+    pub(super) handoff: Glm5ReduceHandoff,
 }
 
 impl Glm5LayerScratch {
@@ -189,6 +196,7 @@ impl Glm5LayerScratch {
 
     /// Cuts the buffers at `slots`; a layer kind the stage does not hold gets none.
     pub fn from_slots(
+        sess: &Session,
         arena: &ScratchArena,
         plan: &Glm5ScratchPlan,
         slots: &GlmStageScratchSlots,
@@ -213,6 +221,8 @@ impl Glm5LayerScratch {
             )?,
             dense: Glm5MlpScratch::from_slots(arena, &slots.dense)?,
             moe: Glm5MoeScratch::from_slots(arena, max_tokens, &slots.moe)?,
+            overlap: Glm5Overlap::for_device(sess.device_id())?,
+            handoff: Glm5ReduceHandoff::new(sess)?,
         })
     }
 }

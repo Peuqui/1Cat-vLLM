@@ -255,3 +255,40 @@ fn the_first_stage_scratch_breakdown_is_what_the_plan_reserves() {
     let mib = |bytes: usize| (bytes as f64 / MIB as f64).round() as usize;
     assert_eq!((mib(totals[0]), mib(totals[1])), (560, 881));
 }
+
+/// The MoE overlap (`onecat-models/src/glm5/moe_overlap.rs`) runs the all-reduce of one row chunk
+/// of `block_out` beside the experts of the next chunk. That is sound because `block_out` shares
+/// no byte with any other buffer of the shared layout, whichever phase it belongs to.
+#[test]
+fn block_out_is_persistent_and_shares_no_byte() {
+    let cfg = glm_config().unwrap();
+    for (first_layer, num_layers, is_first) in [(0, 10, true), (10, 14, false), (24, 21, false)] {
+        let layers =
+            GlmStageLayers::from_model_config(&cfg, first_layer, num_layers, is_first).unwrap();
+        let layout = glm_stage_scratch_bytes(
+            &GlmScratchDims::from_model_config(&cfg, &GlmTpDims::new(&cfg, 2).unwrap()),
+            &layers,
+            1024,
+            64 * MIB,
+            IndexerOwned {
+                seqs: 4,
+                blocks_per_seq: 65_537,
+            },
+        )
+        .layout();
+        let block_out = layout.slots.block_out;
+        assert!(block_out.bytes > 0);
+        for placement in layout.layout.placements() {
+            if placement.name == "block_out" || placement.slot.bytes == 0 {
+                continue;
+            }
+            assert!(
+                placement.slot.end() <= block_out.offset
+                    || block_out.end() <= placement.slot.offset,
+                "{} (layers {first_layer}..{}) shares memory with block_out",
+                placement.name,
+                first_layer + num_layers
+            );
+        }
+    }
+}

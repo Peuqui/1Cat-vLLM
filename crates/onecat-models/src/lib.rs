@@ -15,8 +15,8 @@ pub mod muse_glimmer;
 mod pipeline_stage;
 pub use pipeline_stage::{
     HandoverLane, PP_ASYNC_MAX_TOKENS, PP_RING_SLOTS, PipelineStage, PipelineStageConfig,
-    PipelineStageVisitor, StageBuilder, StageSpeculator, handover_ring_slot_bytes,
-    visit_pipeline_stage,
+    PipelineStageVisitor, StageBuilder, StageSpeculator, check_stage_devices,
+    handover_ring_slot_bytes, visit_pipeline_stage,
 };
 #[cfg(test)]
 mod pipeline_stage_tests;
@@ -622,6 +622,8 @@ pub fn build_model_runner(
             let runner = MuseGlimmerRank::new(sess, arena, model_cfg, plan, rank)?;
             Ok(Box::new(runner))
         }
-        ModelFamily::Glm5Next => bail!("Glm5Next has no rank runner yet (port in progress)"),
+        ModelFamily::Glm5Next => bail!(
+            "Glm5Next runs only as a pipeline stage (`visit_pipeline_stage`), not as a single-process rank"
+        ),
     }
 }

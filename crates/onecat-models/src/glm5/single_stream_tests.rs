@@ -18,6 +18,13 @@ use anyhow::Result;
 /// touches no stage scratch (its buffers are its own and the tap buffers, which are persistent).
 const AFTER_THE_LAYERS: [&str; 1] = ["runner_draft.rs"];
 
+/// The one file of the model code that runs a second stream beside the layer's kernels, with the
+/// reason it is sound: the all-reduce of one row chunk of the MoE output runs beside the experts
+/// of the next chunk and touches only `block_out`, which is persistent and shares no byte with any
+/// phase (`block_out_is_persistent_and_shares_no_byte` in `onecat-plan`). Nothing else may follow
+/// it: a stream or an event anywhere else still turns this test red.
+const OVERLAPS_PERSISTENT_ONLY: [&str; 1] = ["reduce_overlap.rs"];
+
 /// Files that only name the `Event` type, in the signature of a `StageSpeculator` method they
 /// implement (the engine hands the event in; the file never creates or records one). Every other
 /// token stays forbidden there.
@@ -87,6 +94,7 @@ fn glm5_model_code_runs_every_layer_on_one_stream() -> Result<()> {
         if name.ends_with(".rs")
             && !name.ends_with("_tests.rs")
             && !AFTER_THE_LAYERS.contains(&name)
+            && !OVERLAPS_PERSISTENT_ONLY.contains(&name)
         {
             files.push(path);
         }

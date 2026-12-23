@@ -9,6 +9,8 @@ use onecat_plan::GLM_WORKSPACE_BYTES;
 
 #[cfg(test)]
 mod budget_tp_tests;
+#[cfg(test)]
+mod comm_tests;
 mod feed_forward;
 #[cfg(test)]
 mod feed_forward_tests;
@@ -57,8 +59,10 @@ mod mlp;
 mod moe;
 #[cfg(test)]
 mod moe_tests;
+mod overlap;
 #[cfg(test)]
 mod prefix_tests;
+mod reduce_overlap;
 #[cfg(test)]
 mod router_flips;
 mod runner;
@@ -117,6 +121,7 @@ pub use layer::{
 pub use mla::{Glm5MlaBatch, Glm5MlaCache, Glm5MlaLayer, Glm5MlaScratch, Glm5MlaSpec};
 pub use mlp::{Glm5GatedMlp, Glm5MlpScratch};
 pub use moe::{Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec};
+pub use overlap::{Glm5Overlap, require_uniform_architecture};
 pub use runner::{Glm5Runner, Glm5RunnerConfig};
 pub use runner_spec::glm_spec_profile;
 pub use spec_state::{

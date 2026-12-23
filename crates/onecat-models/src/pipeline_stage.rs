@@ -357,3 +357,13 @@ pub fn visit_pipeline_stage<V: PipelineStageVisitor>(
         other => bail!("model family {other:?} has no pipeline stage runner"),
     }
 }
+
+/// Refuses the cards of a stage that its family cannot run together, before anything is loaded.
+/// The GLM ranks of a stage decide the row chunks of their all-reduce overlap from their own
+/// card, so a stage must be of one architecture; the other families accept any cards.
+pub fn check_stage_devices(model_cfg: &ModelConfig, devices: &[i32]) -> Result<()> {
+    match model_cfg.family {
+        ModelFamily::Glm5Next => crate::glm5::require_uniform_architecture(devices).map(|_| ()),
+        _ => Ok(()),
+    }
+}
