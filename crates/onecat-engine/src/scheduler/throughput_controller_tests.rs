@@ -2,8 +2,8 @@
 // 1Cat-vLLM 2.0.0 — Throughput verify-length controller against the V1 reference.
 //
 // `throughput_value_table.txt` holds the output of V1's `ThroughputController`
-// (`vllm/v1/core/sched/adaptive_verify.py`, Python 3.12) for scripted and closed-loop acceptance
-// sequences: the length after every round, the cumulative acceptance estimates, `E(n)` and the
+// (`vllm/v1/core/sched/adaptive_verify.py` at 1Cat-vLLM commit 6a750c194, Python 3.12) for
+// scripted and closed-loop acceptance sequences: the length after every round, the cumulative acceptance estimates, `E(n)` and the
 // argmax. Lengths and argmax must match exactly, floating point values to 1e-12.
 //
 // Regenerating the table: build V1's `ThroughputController` from a `case` line's settings
