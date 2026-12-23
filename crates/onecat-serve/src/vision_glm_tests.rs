@@ -8,14 +8,18 @@
 // from the checkpoint's config.json.
 //
 // The checkpoint's files are not shipped. The first test renders a short template written for it,
-// which prints a turn the way the checkpoint's template does, and reads the values of the
-// checkpoint's config files from the constants below; the second one renders the checkpoint's own
-// template and runs only where the checkpoint is (`GLM_CHECKPOINT_DIR`).
+// which prints a turn the way the checkpoint's template does, and takes the values of the
+// checkpoint's config files from the GLM fixture of `onecat-vision`; the second one renders the
+// checkpoint's own template and runs only where the checkpoint is (`GLM_CHECKPOINT_DIR`).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use onecat_vision::VisionModelMetadata;
+use onecat_vision::glm_fixture::{
+    IMAGE_END_TOKEN_ID, IMAGE_START_TOKEN_ID, IMAGE_TOKEN_ID, checkpoint_dir, config_json,
+    processor_config_json,
+};
 use serde_json::json;
 
 use super::*;
@@ -29,10 +33,6 @@ use crate::chat_template::{
 const SHORT_TEMPLATE: &str = "[gMASK]<sop><|system|>Reasoning Effort: Max\
 {%- for m in messages -%}<|{{ m.role }}|>{{ m.content }}{%- endfor -%}\
 {%- if add_generation_prompt -%}<|assistant|><think>{%- endif -%}";
-
-const IMAGE_START_TOKEN_ID: i32 = 154830;
-const IMAGE_END_TOKEN_ID: i32 = 154831;
-const IMAGE_TOKEN_ID: i32 = 154854;
 
 /// Reference text of the same turn rendered by the checkpoint's template under jinja2,
 /// with the template's `<|begin_of_image|><|image|><|end_of_image|>` shown as the generic placeholder.
@@ -51,43 +51,14 @@ fn char_tokens(text: &str) -> Result<Vec<i32>> {
 fn glm_metadata() -> VisionModelMetadata {
     // One directory per call: the tests run in parallel and each removes its own.
     static CALLS: AtomicUsize = AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "onecat-serve-glm-{}-{}",
-        std::process::id(),
-        CALLS.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let write = |name: &str, content: serde_json::Value| {
-        std::fs::write(dir.join(name), serde_json::to_vec(&content).unwrap()).unwrap();
-    };
-    write(
-        "config.json",
-        json!({
-            "model_type": "glm5_next",
-            "image_start_token_id": IMAGE_START_TOKEN_ID,
-            "image_end_token_id": IMAGE_END_TOKEN_ID,
-            "image_token_id": IMAGE_TOKEN_ID,
-            "vision_config": {
-                "model_type": "glm5_next_vision",
-                "patch_size": 14,
-                "spatial_merge_size": 2,
-                "temporal_patch_size": 2
-            }
-        }),
-    );
-    write(
-        "processor_config.json",
-        json!({
-            "image_processor": {
-                "patch_expand_factor": 1,
-                "merge_size": 2,
-                "temporal_patch_size": 2,
-                "patch_size": 14,
-                "min_image_tokens": 16,
-                "max_image_tokens": 8000
-            }
-        }),
-    );
+    let dir = checkpoint_dir(
+        &format!("serve-{}", CALLS.fetch_add(1, Ordering::Relaxed)),
+        &[
+            ("config.json", config_json()),
+            ("processor_config.json", processor_config_json()),
+        ],
+    )
+    .unwrap();
     let meta = VisionModelMetadata::from_model_dirs(&dir, Path::new(""));
     std::fs::remove_dir_all(&dir).unwrap();
     meta.unwrap()

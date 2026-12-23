@@ -11,8 +11,8 @@ pub mod arch;
 pub mod audio;
 pub mod deepseek_vit;
 pub mod gemma4_vit;
-#[cfg(test)]
-mod glm_fixture;
+#[cfg(any(test, feature = "test-support"))]
+pub mod glm_fixture;
 pub mod inkling2_vit;
 pub mod load;
 mod load_glm;

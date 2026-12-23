@@ -24,4 +24,5 @@ llguidance = "1.9"
 reqwest.workspace = true
 
 [dev-dependencies]
+onecat-vision = { path = "../onecat-vision", features = ["test-support"] }
 tower = { version = "0.5", features = ["util"] }
