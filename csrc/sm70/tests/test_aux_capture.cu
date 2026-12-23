@@ -6,8 +6,8 @@
 // row of a strided output. Output bytes must equal the host reference exactly (same operation
 // order, round to nearest even):
 //
-//   T1  GLM tap layout: hidden 4096, contiguous rows, scale 1, odd row counts, values up to the
-//       FP16 edge
+//   T1  GLM tap layout: hidden 4096, contiguous rows, scale 1, odd row counts, values within
+//       +-20000
 //   T2  DSpark layout: hidden 5120, three taps per output row at a column offset, scale 2^-6,
 //       gathered source rows with skipped (negative) entries; everything else stays untouched
 //   T3  argument checks (alignment, row overrun, null pointers, empty count)
