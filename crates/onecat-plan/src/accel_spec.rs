@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
 use tracing::warn;
@@ -320,7 +320,8 @@ pub(crate) fn resolve_drafter_presence(
 
     // A GLM pipeline pack keeps its drafter in a sidecar next to the stage directories; each stage
     // directory has its own `rank0.1cw` without drafter tensors, so the sidecar counts either way.
-    let glm_sidecar = glm_sidecar_probe(config, model_cfg).map(|(_, probe)| probe.drafters);
+    let glm_sidecar =
+        glm_sidecar_dir(config, model_cfg).and_then(|dir| probe_onecw_drafters(&dir));
     let has_dflash2 = glm_sidecar.is_some_and(|d| d.has_dflash2)
         || if let Some(p) = onecw {
             model_cfg.has_dflash2 || p.has_dflash2
@@ -431,27 +432,35 @@ pub(super) fn locate_draft_dir_with(
     dirs.into_iter().find(|d| d.join("rank0.1cw").is_file())
 }
 
-/// The probed drafter sidecar of a GLM pipeline run, when it sits beside or inside the pack root.
-fn glm_sidecar_probe(
-    config: &EngineConfig,
-    model_cfg: &ModelConfig,
-) -> Option<(PathBuf, OnecwPackProbe)> {
+/// The drafter sidecar of a GLM pipeline run, when a `rank0.1cw` sits beside or inside the pack
+/// root.
+fn glm_sidecar_dir(config: &EngineConfig, model_cfg: &ModelConfig) -> Option<PathBuf> {
     if model_cfg.family != ModelFamily::Glm5Next {
         return None;
     }
-    let dir = locate_draft_dir(model_cfg.family, &drafter_search_root(config, model_cfg))?;
-    let probe = probe_onecw_pack(&dir)?;
-    probe.drafters.has_dflash2.then_some((dir, probe))
+    locate_draft_dir(model_cfg.family, &drafter_search_root(config, model_cfg))
 }
 
-/// The drafter of a GLM pipeline run; `None` without a drafter sidecar.
+/// The drafter of a GLM pipeline run; `None` without a drafter sidecar. A sidecar that cannot be
+/// read or holds no DFlash2 drafter is an error.
 pub(crate) fn resolve_glm_drafter(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
 ) -> Result<Option<DrafterPlan>> {
-    let Some((dir, probe)) = glm_sidecar_probe(config, model_cfg) else {
+    let Some(dir) = glm_sidecar_dir(config, model_cfg) else {
         return Ok(None);
     };
+    let probe = probe_onecw_pack(&dir).with_context(|| {
+        format!(
+            "the drafter pack in {} cannot be read (header or manifest of rank0.1cw)",
+            dir.display()
+        )
+    })?;
+    ensure!(
+        probe.drafters.has_dflash2,
+        "the drafter pack in {} holds no DFlash2 drafter",
+        dir.display()
+    );
     DrafterPlan::from_probe(dir, &probe).map(Some)
 }
 

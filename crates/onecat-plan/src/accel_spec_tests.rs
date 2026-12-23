@@ -10,6 +10,7 @@ use onecat_ops::DeviceInfo;
 use serde_json::json;
 
 use super::{SpecAccelPolicy, pack_has_dflash2, probe_onecw_pack};
+use crate::fixtures::{rtx8000, v100};
 use crate::{EngineConfig, ModelConfig, ModelFamily};
 
 fn v100_32gb(idx: i32) -> DeviceInfo {
@@ -802,4 +803,44 @@ fn the_probe_reads_the_arena_bytes_of_the_drafters_embedding() {
     let without = TempDir::new("drafter_no_embedding");
     write_onecw_manifest(&without.0.join("rank0.1cw"), dflash2_manifest(&[]));
     assert_eq!(probe_onecw_pack(&without.0).unwrap().df_embedding_bytes, 0);
+}
+
+/// A sidecar with a `rank0.1cw` that is no drafter pack stops the whole plan, also though it
+/// leaves the acceleration profile without drafts. Without speculation nobody reads it.
+#[test]
+fn a_glm_sidecar_without_a_usable_drafter_stops_the_plan() {
+    let root = TempDir::new("glm_broken_sidecar");
+    let stage = root.0.join("stage1");
+    let sidecar = root.0.join("dflash2");
+    fs::create_dir_all(&stage).unwrap();
+    fs::create_dir_all(&sidecar).unwrap();
+    let cards = [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)];
+    let config = EngineConfig {
+        pack_dir: stage,
+        max_concurrency: 4,
+        gpu_memory_util: 0.97,
+        // The five cards mix Volta and Turing; the test library serves one architecture.
+        strict_plan: false,
+        ..crate::fixtures::pp_config(&cards)
+    };
+    let model_cfg = crate::fixtures::glm_config().unwrap();
+    let plan = |config: &EngineConfig| {
+        crate::plan::SM70ExecutionPlan::resolve(config, &cards, &model_cfg)
+    };
+    let refusal = || {
+        let err = format!("{:#}", plan(&config).unwrap_err());
+        assert!(err.contains(&sidecar.display().to_string()), "{err}");
+        err
+    };
+
+    fs::write(sidecar.join("rank0.1cw"), b"not a pack").unwrap();
+    assert!(refusal().contains("cannot be read"));
+    write_minimal_onecw(&sidecar.join("rank0.1cw"), &["model.layers.0.mlp.gate.weight"]);
+    assert!(refusal().contains("holds no DFlash2 drafter"));
+
+    let without_drafts = EngineConfig {
+        mtp_steps: 0,
+        ..config.clone()
+    };
+    assert!(plan(&without_drafts).unwrap().spec_drafter.is_none());
 }
