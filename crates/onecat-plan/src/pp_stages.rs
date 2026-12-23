@@ -623,7 +623,9 @@ fn plan_stages(
             usable_vram_bytes: budget.usable_vram_bytes,
             num_kv_blocks: (kv_layers > 0).then_some(budget.num_kv_blocks),
             kv_block_bytes: budget.kv_block_bytes,
-            reserved_bytes: budget.activation_workspace_bytes + budget.gdn_state_bytes,
+            reserved_bytes: budget
+                .activation_workspace_bytes
+                .saturating_add(budget.gdn_state_bytes),
         });
         budgets.push(budget);
         first_layer += num_layers;
