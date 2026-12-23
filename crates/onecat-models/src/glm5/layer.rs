@@ -60,6 +60,7 @@ impl Glm5LayerSpec {
             num_experts: self.moe.num_experts as usize,
             top_k: self.moe.top_k as usize,
             shared_inter: self.moe.shared_inter as usize,
+            expert_inter: self.moe.expert_inter as usize,
             dense_inter: self.dense_inter as usize,
         }
     }
