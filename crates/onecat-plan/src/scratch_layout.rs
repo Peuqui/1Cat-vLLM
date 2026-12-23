@@ -205,17 +205,70 @@ impl PhasedScratch {
         placement.slot
     }
 
-    pub fn finish(self) -> ScratchLayout {
-        let arena_end = self
+    /// A buffer alive in `steps` of `phase` whose use grows with its size (a kernel workspace that
+    /// trades memory for launches): it takes the largest hole the arena has for those steps, whole,
+    /// and so costs the stage nothing. Only where no hole holds `least_bytes` it is placed like
+    /// any other buffer of that size, which may grow the arena. Declare it after the buffers of a
+    /// fixed size: it moves none of them, and a buffer placed later works around it like around
+    /// any other.
+    pub fn place_in_hole(
+        &mut self,
+        phase: ScratchPhase,
+        name: &'static str,
+        least_bytes: usize,
+        steps: ScratchSteps,
+    ) -> ScratchSlot {
+        let mut placement = ScratchPlacement {
+            name,
+            life: ScratchLife::Phase(phase),
+            steps,
+            slot: ScratchSlot::default(),
+        };
+        let mut taken: Vec<ScratchSlot> = self
             .placements
+            .iter()
+            .filter(|other| other.slot.bytes > 0 && placement.conflicts_with(other))
+            .map(|other| other.slot)
+            .collect();
+        taken.sort_by_key(|slot| slot.offset);
+        // The holes between the buffers in conflict, and the one up to the end of the arena.
+        let mut hole = ScratchSlot::default();
+        let mut offset = self.arena_start;
+        for end in taken
+            .iter()
+            .map(|slot| (slot.offset, slot.offset + scratch_aligned(slot.bytes)))
+            .chain([(self.arena_end(), self.arena_end())])
+        {
+            if end.0.saturating_sub(offset) > hole.bytes {
+                hole = ScratchSlot {
+                    offset,
+                    bytes: end.0 - offset,
+                };
+            }
+            offset = offset.max(end.1);
+        }
+        if least_bytes == 0 || hole.bytes < scratch_aligned(least_bytes) {
+            return self.place_during(phase, name, least_bytes, steps);
+        }
+        placement.slot = hole;
+        self.placements.push(placement);
+        hole
+    }
+
+    /// Where the arena ends as it stands: behind the last buffer of any phase.
+    fn arena_end(&self) -> usize {
+        self.placements
             .iter()
             .filter(|placement| matches!(placement.life, ScratchLife::Phase(_)))
             .map(|placement| placement.slot.offset + scratch_aligned(placement.slot.bytes))
             .max()
-            .unwrap_or(self.arena_start);
+            .unwrap_or(self.arena_start)
+    }
+
+    pub fn finish(self) -> ScratchLayout {
         ScratchLayout {
             persistent_bytes: self.arena_start,
-            arena_bytes: arena_end - self.arena_start,
+            arena_bytes: self.arena_end() - self.arena_start,
             placements: self.placements,
         }
     }

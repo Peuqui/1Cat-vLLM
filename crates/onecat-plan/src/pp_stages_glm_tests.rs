@@ -13,7 +13,7 @@ const MIB: u64 = 1024 * 1024;
 const FULL_CONTEXT_BLOCKS: usize = 65_537;
 const SPLIT: [usize; 5] = [9, 7, 7, 11, 11];
 const BOTTLENECK: usize = 4;
-const BLOCKS_4096: usize = 46_910;
+const BLOCKS_4096: usize = 49_932;
 const BLOCKS_512: usize = 70_800;
 const SUMMARY_STAGE: &str = "s4=GPU2 layers 34..45";
 

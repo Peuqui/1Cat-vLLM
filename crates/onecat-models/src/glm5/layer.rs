@@ -9,6 +9,7 @@
 
 use anyhow::{Result, bail};
 use onecat_ops::comm as ops_comm;
+use onecat_ops::ssm::KdaChunkCount;
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, DeviceView, OnecatDtype, OnecatStream, Session};
 use onecat_plan::{
     GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, GlmStageScratchSlots, GlmTpDims,
@@ -69,7 +70,9 @@ impl Glm5LayerSpec {
 /// `block_table` `[num_seqs, max_blocks_per_seq]`, `state_slots` `[num_seqs]` (the slot of each
 /// sequence in the KDA state and in the indexer rings), `query_start_loc` `[num_seqs + 1]`
 /// (offsets of the sequences in the token list), `token_to_seq` and `positions` `[num_tokens]`.
-/// `kda_replay` makes the step a speculative verify for the KDA layers (`spec_state.rs`).
+/// `kda_chunks` is what the KDA chunk kernel takes of the step, counted from the host copy of
+/// `query_start_loc` (`ops_ssm::kda_chunk_count`); the default leaves every token to the recurrent
+/// kernel. `kda_replay` makes the step a speculative verify for the KDA layers (`spec_state.rs`).
 #[derive(Debug, Clone, Copy)]
 pub struct Glm5Batch {
     pub block_table: DevicePtr,
@@ -80,16 +83,18 @@ pub struct Glm5Batch {
     pub num_seqs: i32,
     pub num_tokens: i32,
     pub max_blocks_per_seq: i32,
+    pub kda_chunks: KdaChunkCount,
     pub kda_replay: Option<KdaReplayRows>,
 }
 
 impl Glm5Batch {
-    fn kda(&self) -> Glm5KdaBatch {
+    pub(super) fn kda(&self) -> Glm5KdaBatch {
         Glm5KdaBatch {
             state_slots: self.state_slots,
             query_start_loc: self.query_start_loc,
             num_seqs: self.num_seqs,
             num_tokens: self.num_tokens,
+            chunks: self.kda_chunks,
             replay: self.kda_replay,
         }
     }

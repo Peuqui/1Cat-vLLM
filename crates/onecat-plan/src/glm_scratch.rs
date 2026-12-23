@@ -10,8 +10,9 @@
 // `Default`), like the embedding buffer of a stage that is not the first.
 
 use anyhow::Result;
+use onecat_ops::ssm as ops_ssm;
 
-use crate::glm_scratch_layout::{PhaseRequest, PhaseSlots, place_largest_first, place_phases};
+use crate::glm_scratch_layout::{PhaseSlots, phase_requests, place_packed, place_phases};
 use crate::glm_scratch_steps::{MlpSteps, kda, mla, moe};
 use crate::glm_tp::GlmTpDims;
 use crate::model_config::{LayerKind, ModelConfig};
@@ -87,6 +88,10 @@ pub struct KdaScratch<T> {
     pub gate: T,
     pub recurrent: T,
     pub normed: T,
+    /// Workspace of the chunked prefill kernel. As bytes: the least it needs, for a window of
+    /// `GLM_KDA_CHUNK_MIN_WINDOW` chunks. As slot: the largest hole of the stage's scratch during
+    /// the delta rule (`KDA_CHUNK_BUFFER`), which sets the window the stage runs with.
+    pub chunk: T,
     /// Scratch of the block's GEMMs.
     pub workspace: T,
 }
@@ -103,6 +108,7 @@ impl KdaScratchBytes {
         let qkv_conv = place("kda.qkv_conv", self.qkv_conv, kda::QKV_CONV);
         let g_raw = place("kda.g_raw", self.g_raw, kda::G_RAW);
         let recurrent = place("kda.recurrent", self.recurrent, kda::RECURRENT);
+        let chunk = place(KDA_CHUNK_BUFFER, self.chunk, kda::CHUNK);
         let workspace = place("kda.workspace", self.workspace, kda::WORKSPACE);
         let bfg = place("kda.bfg", self.bfg, kda::BFG);
         let f_a = place("kda.f_a", self.f_a, kda::F_A);
@@ -117,6 +123,7 @@ impl KdaScratchBytes {
             gate,
             recurrent,
             normed,
+            chunk,
             workspace,
         }
     }
@@ -125,6 +132,39 @@ impl KdaScratchBytes {
 /// Columns of the `b | f_a | g_a` projection: one beta per head, then the two gate branches.
 pub fn kda_bfg_width(heads: usize) -> usize {
     heads + 2 * GLM_KDA_GATE_RANK
+}
+
+/// Name of the chunked prefill kernel's workspace in the placement list. The kernel works through
+/// a step in windows of chunks and its workspace holds one window: a larger one saves launches and
+/// changes no bit of the result. So this buffer has no size of its own; it takes the largest hole
+/// the stage's scratch has while the delta rule runs (`glm_scratch_layout::HOLE_BUFFERS`), where
+/// the GEMM workspace of the block is idle, and the stage runs with the window that hole holds
+/// (`ops_ssm::kda_chunk_window_chunks` of the slot).
+pub(crate) const KDA_CHUNK_BUFFER: &str = "kda.chunk";
+
+/// The smallest window, in chunks, a stage runs the chunked prefill with: a stage whose scratch
+/// has no hole for it grows by the difference (no stage shape does today,
+/// `glm_scratch_layout_tests` and, with the sizes a runner asks for, `scratch_plan_tests` of the
+/// GLM runner). Every window boundary costs a launch pair and a round trip of the state through
+/// its slot, and with a window of 4 chunks the chunked prefill of a step of many sequences was
+/// slower than the recurrent kernel; from 7 chunks on no measured step is (`test_kda_chunk --bench`
+/// times the windows next to the recurrent kernel).
+pub const GLM_KDA_CHUNK_MIN_WINDOW: i32 = 7;
+
+/// The least bytes of the chunked prefill kernel's workspace for steps of up to `tokens` tokens:
+/// the kernel owns the layout and the rule, sized for a window of `GLM_KDA_CHUNK_MIN_WINDOW`
+/// chunks (or the full chunks of `tokens`, when those are fewer), and nothing where no step is
+/// long enough for a sequence that kernel takes. The size does not grow with the step beyond the
+/// window, so a token count past `i32` saturates without changing it; a head count past `i32` is
+/// far past any device's memory, and its saturated size makes the allocation fail instead of
+/// sizing a smaller buffer. A stage whose library has no chunk kernel gets the buffer too: it lies
+/// in a hole and takes no byte.
+fn kda_chunk_bytes(tokens: usize, heads: usize) -> usize {
+    ops_ssm::kda_chunk_workspace_bytes(
+        i32::try_from(tokens).unwrap_or(i32::MAX),
+        i32::try_from(heads).unwrap_or(i32::MAX),
+        GLM_KDA_CHUNK_MIN_WINDOW,
+    )
 }
 
 pub fn kda_scratch_bytes(tokens: usize, heads: usize, head_dim: usize) -> KdaScratchBytes {
@@ -139,6 +179,7 @@ pub fn kda_scratch_bytes(tokens: usize, heads: usize, head_dim: usize) -> KdaScr
         gate: tokens * inner * 2,
         recurrent: tokens * inner * 4,
         normed: tokens * inner * 2,
+        chunk: kda_chunk_bytes(tokens, heads),
         workspace: GLM_WORKSPACE_BYTES,
     }
 }
@@ -610,17 +651,7 @@ impl GlmStageScratchBytes {
             .vision
             .place_persistent(&mut |name, bytes| persistent.place(name, bytes));
         let mut phased = persistent.into_phases();
-        let mut requests = Vec::new();
-        place_phases(self, vision_persistent, &mut |phase, name, bytes, steps| {
-            requests.push(PhaseRequest {
-                phase,
-                name,
-                bytes,
-                steps,
-            });
-            ScratchSlot::default()
-        });
-        let by_name = place_largest_first(&mut phased, requests, share);
+        let by_name = place_packed(&mut phased, phase_requests(self, vision_persistent), share);
         let PhaseSlots {
             kda,
             mla,

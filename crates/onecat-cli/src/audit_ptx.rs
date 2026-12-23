@@ -31,6 +31,9 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "skinny_moe",
     "v41",
     "gdn_chunk",
+    // The KDA chunk recurrence keeps the 128 x 32 state slice in registers like gdn_chunk; the prep
+    // kernel of the same file (kda_chunk_prep) stays under the default ceiling.
+    "kda_chunk_recurrent",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

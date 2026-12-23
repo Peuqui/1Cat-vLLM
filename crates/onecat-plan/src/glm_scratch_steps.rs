@@ -48,6 +48,8 @@ pub(crate) mod kda {
     pub const GATE: ScratchSteps = span(G_B_GEMM, GATED_NORM);
     pub const RECURRENT: ScratchSteps = span(DELTA_RULE, GATED_NORM);
     pub const NORMED: ScratchSteps = span(GATED_NORM, O_PROJ);
+    // The chunked prefill kernel's workspace lives only while the delta rule runs.
+    pub const CHUNK: ScratchSteps = at(DELTA_RULE);
     pub const WORKSPACE: ScratchSteps = at(QKV_GEMM)
         .or(at(BFG_GEMM))
         .or(at(F_B_GEMM))

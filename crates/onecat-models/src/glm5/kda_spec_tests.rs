@@ -211,6 +211,7 @@ impl Run {
                 qkv_row_stride: CHANNELS as i32,
                 beta_row_stride: BETA_STRIDE as i32,
                 replay_capacity: layer.map_or(0, |l| l.capacity),
+                chunk_tokens: 0,
                 lower_bound: -5.0,
                 scale: (DIM as f32).powf(-0.5),
             },

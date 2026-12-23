@@ -8,6 +8,7 @@ use std::ffi::c_void;
 use std::ptr;
 
 use anyhow::{Result, bail};
+use onecat_ops::ssm as ops_ssm;
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatStream, Session};
 
 use super::Glm5Runner;
@@ -65,6 +66,9 @@ impl ModelRunner for Glm5Runner {
         self.step_io
             .upload_step(input, |slot| pool.translate_slot(slot), stream)?;
         self.stage_replay_slots(input);
+        // The token offsets are on the host here and nowhere later: what the KDA chunk kernel
+        // takes of the step is counted now, so the forward launches it only where it has work.
+        self.staged_kda_chunks = ops_ssm::kda_chunk_count(&input.query_start_loc, input.num_seqs)?;
         Ok(())
     }
 
@@ -74,7 +78,7 @@ impl ModelRunner for Glm5Runner {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
-        self.clear_staged_slots();
+        self.clear_staged();
         self.step_io.prepare_decode_graph_capture(
             bucket_size,
             self.dummy_kv_block,

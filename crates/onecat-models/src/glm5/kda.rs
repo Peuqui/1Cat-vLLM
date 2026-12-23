@@ -11,8 +11,8 @@ use anyhow::{Result, bail};
 use onecat_ops::ssm as ops_ssm;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    DeviceMutPtr, DevicePtr, DeviceView, OnecatKdaRecurrentDesc, OnecatSconvStepDesc,
-    OnecatSliceCopyDesc, OnecatStream, Session,
+    DeviceMutPtr, DevicePtr, DeviceView, OnecatKdaChunkDesc, OnecatKdaRecurrentDesc,
+    OnecatSconvStepDesc, OnecatSliceCopyDesc, OnecatStream, Session,
 };
 use onecat_plan::{
     GLM_KDA_GATE_RANK as GATE_RANK, GlmTpDims, KdaScratchSlots, ModelConfig, kda_bfg_width,
@@ -154,15 +154,46 @@ impl Glm5KdaState {
 }
 
 /// The sequences of one step: the state slot of each and the token offsets (`[num_seqs + 1]`),
-/// both `i32` on the device. `replay` makes the step a speculative verify (or, without tokens, the
-/// flush of the last one): see `spec_state.rs`.
+/// both `i32` on the device, and what the chunk kernel takes of them (`chunks`, counted from the
+/// host copy of the offsets: `ops_ssm::kda_chunk_count`; it must not be below that count, and the
+/// default leaves every token to the recurrent kernel). `replay` makes the step a speculative
+/// verify (or, without tokens, the flush of the last one): see `spec_state.rs`.
 #[derive(Debug, Clone, Copy)]
 pub struct Glm5KdaBatch {
     pub state_slots: DevicePtr,
     pub query_start_loc: DevicePtr,
     pub num_seqs: i32,
     pub num_tokens: i32,
+    pub chunks: ops_ssm::KdaChunkCount,
     pub replay: Option<KdaReplayRows>,
+}
+
+/// How a step runs the delta rule. A plain step in which the chunk kernel has chunks to compute
+/// (`Glm5KdaBatch::chunks`) runs it for the full chunks of every sequence that has enough of them,
+/// and the recurrent kernel where a token is left, so neither kernel is launched for nothing. The
+/// count is the library's and leaves a mixed step to the recurrent kernel where the two launches
+/// would be slower (`ONECAT_KDA_CHUNK_MIXED_CHUNKS`). Steps of short sequences (decode, tails), every verify step or replay flush (the recurrent kernel is the only one that records
+/// and replays) and every step of a library without the chunk kernel take the recurrent kernel for
+/// every token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum KdaRecurrence {
+    Recurrent,
+    /// Every token lies in a chunk: nothing is left for the recurrent kernel.
+    Chunked,
+    ChunkedThenRecurrent,
+}
+
+impl KdaRecurrence {
+    /// `chunk_available`: `ops_ssm::kda_chunk_prefill_available` of the loaded library.
+    pub(super) fn for_step(batch: &Glm5KdaBatch, chunk_available: bool) -> Self {
+        if !chunk_available || batch.replay.is_some() || batch.chunks.chunks == 0 {
+            Self::Recurrent
+        } else if batch.chunks.rest_tokens(batch.num_tokens) > 0 {
+            Self::ChunkedThenRecurrent
+        } else {
+            Self::Chunked
+        }
+    }
 }
 
 /// Per-step activations of the KDA block, sized for `max_tokens`.
@@ -177,6 +208,8 @@ pub struct Glm5KdaScratch {
     gate: DeviceView,
     pub(super) recurrent: DeviceView,
     normed: DeviceView,
+    /// Workspace of the chunked prefill kernel; idle in decode and verify steps.
+    pub(super) chunk: DeviceView,
 }
 
 impl Glm5KdaScratch {
@@ -197,6 +230,7 @@ impl Glm5KdaScratch {
             gate: arena.view(slots.gate)?,
             recurrent: arena.view(slots.recurrent)?,
             normed: arena.view(slots.normed)?,
+            chunk: arena.view(slots.chunk)?,
         })
     }
 }
@@ -461,14 +495,80 @@ impl Glm5KdaLayer {
         )
     }
 
-    /// The delta rule over the step, with the recurrent kernel: it takes any number of tokens per
-    /// sequence, so prefill, decode and verify steps all run it. A verify step records its inputs
-    /// and replays the previous verify's accepted tokens (`ops_ssm::kda_recurrent_forward`).
+    /// The delta rule over the step, with the kernel `KdaRecurrence::for_step` names. An error of
+    /// the chunk kernel (workspace, gate floor) is the step's error: the recurrent kernel is not a
+    /// stand-in for it.
     fn recur(
         &self,
         scratch: &Glm5KdaScratch,
         state: &Glm5KdaState,
         batch: &Glm5KdaBatch,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        match KdaRecurrence::for_step(batch, ops_ssm::kda_chunk_prefill_available()) {
+            KdaRecurrence::Recurrent => self.recur_recurrent(scratch, state, batch, 0, stream),
+            KdaRecurrence::Chunked => self.recur_chunked(scratch, state, batch, stream),
+            KdaRecurrence::ChunkedThenRecurrent => {
+                self.recur_chunked(scratch, state, batch, stream)?;
+                self.recur_recurrent(scratch, state, batch, ops_ssm::KDA_CHUNK_TOKENS, stream)
+            }
+        }
+    }
+
+    /// The chunk kernel: the full chunks of 64 tokens of every long enough sequence on the tensor
+    /// cores, continuing from the slot's state and leaving it as the recurrent kernel would.
+    fn recur_chunked(
+        &self,
+        scratch: &Glm5KdaScratch,
+        state: &Glm5KdaState,
+        batch: &Glm5KdaBatch,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let spec = &self.spec;
+        ops_ssm::kda_chunk_prefill_forward(
+            &OnecatKdaChunkDesc {
+                qkv: scratch.qkv_conv.as_ptr(),
+                g_raw: scratch.g_raw.as_ptr(),
+                beta_raw: scratch.bfg.as_ptr(),
+                a_log: self.a_log.as_ptr(),
+                dt_bias: self.dt_bias.as_ptr(),
+                ssm_state: state.ssm.as_mut_ptr(),
+                state_slots: batch.state_slots.as_ptr().cast(),
+                query_start_loc: batch.query_start_loc.as_ptr().cast(),
+                output: scratch.recurrent.as_mut_ptr(),
+                workspace: scratch.chunk.as_mut_ptr(),
+                workspace_bytes: scratch.chunk.len(),
+                num_seqs: batch.num_seqs,
+                num_tokens: batch.num_tokens,
+                num_heads: spec.num_heads,
+                head_dim: spec.head_dim,
+                qkv_row_stride: 3 * spec.inner(),
+                beta_row_stride: spec.bfg_width(),
+                // The plan gives the workspace the hole its scratch has during the delta rule;
+                // the window is what that holds.
+                window_chunks: ops_ssm::kda_chunk_window_chunks(
+                    scratch.chunk.len(),
+                    spec.num_heads,
+                ),
+                num_chunk_seqs: batch.chunks.seqs,
+                num_chunks: batch.chunks.chunks,
+                lower_bound: spec.gate_lower_bound,
+                scale: (spec.head_dim as f32).powf(-0.5),
+            },
+            stream,
+        )
+    }
+
+    /// The recurrent kernel: it takes any number of tokens per sequence. A verify step records its
+    /// inputs and replays the previous verify's accepted tokens
+    /// (`ops_ssm::kda_recurrent_forward`). `chunk_tokens` is 0 for every token of the step, or
+    /// `ops_ssm::KDA_CHUNK_TOKENS` after the chunk kernel, for the tokens that kernel left.
+    fn recur_recurrent(
+        &self,
+        scratch: &Glm5KdaScratch,
+        state: &Glm5KdaState,
+        batch: &Glm5KdaBatch,
+        chunk_tokens: i32,
         stream: OnecatStream,
     ) -> Result<()> {
         let spec = &self.spec;
@@ -497,6 +597,7 @@ impl Glm5KdaLayer {
                 qkv_row_stride: 3 * spec.inner(),
                 beta_row_stride: spec.bfg_width(),
                 replay_capacity: replay.map_or(0, |(layer, _)| layer.capacity),
+                chunk_tokens,
                 lower_bound: spec.gate_lower_bound,
                 scale: (spec.head_dim as f32).powf(-0.5),
             },

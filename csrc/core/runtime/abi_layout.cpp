@@ -1351,8 +1351,20 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, num_tokens), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, num_heads),
     ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, head_dim), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, qkv_row_stride),
     ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, beta_row_stride), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, replay_capacity),
-    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, lower_bound),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, chunk_tokens), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, lower_bound),
     ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, scale),
+    ONECAT_ABI_SIZE(OnecatKdaChunkDesc),
+    ONECAT_ABI_FIELD(OnecatKdaChunkDesc, qkv), ONECAT_ABI_FIELD(OnecatKdaChunkDesc, g_raw),
+    ONECAT_ABI_FIELD(OnecatKdaChunkDesc, beta_raw), ONECAT_ABI_FIELD(OnecatKdaChunkDesc, a_log),
+    ONECAT_ABI_FIELD(OnecatKdaChunkDesc, dt_bias), ONECAT_ABI_FIELD(OnecatKdaChunkDesc, ssm_state),
+    ONECAT_ABI_FIELD(OnecatKdaChunkDesc, state_slots), ONECAT_ABI_FIELD(OnecatKdaChunkDesc, query_start_loc),
+    ONECAT_ABI_FIELD(OnecatKdaChunkDesc, output), ONECAT_ABI_FIELD(OnecatKdaChunkDesc, workspace),
+    ONECAT_ABI_FIELD(OnecatKdaChunkDesc, workspace_bytes), ONECAT_ABI_FIELD(OnecatKdaChunkDesc, num_seqs),
+    ONECAT_ABI_FIELD(OnecatKdaChunkDesc, num_tokens), ONECAT_ABI_FIELD(OnecatKdaChunkDesc, num_heads),
+    ONECAT_ABI_FIELD(OnecatKdaChunkDesc, head_dim), ONECAT_ABI_FIELD(OnecatKdaChunkDesc, qkv_row_stride),
+    ONECAT_ABI_FIELD(OnecatKdaChunkDesc, beta_row_stride), ONECAT_ABI_FIELD(OnecatKdaChunkDesc, window_chunks),
+    ONECAT_ABI_FIELD(OnecatKdaChunkDesc, num_chunk_seqs), ONECAT_ABI_FIELD(OnecatKdaChunkDesc, num_chunks),
+    ONECAT_ABI_FIELD(OnecatKdaChunkDesc, lower_bound), ONECAT_ABI_FIELD(OnecatKdaChunkDesc, scale),
 };
 
 }  // namespace

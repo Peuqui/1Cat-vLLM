@@ -6,6 +6,7 @@ use crate::fixtures::glm_config;
 use crate::glm_scratch::{
     GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, IndexerOwned, glm_stage_scratch_bytes,
 };
+use crate::glm_scratch_layout::HOLE_BUFFERS;
 use crate::glm_tp::GlmTpDims;
 use crate::scratch_layout::{
     PersistentScratch, ScratchLife, ScratchPhase, ScratchSteps, scratch_aligned,
@@ -98,16 +99,25 @@ fn the_disjoint_layout_shares_nothing_and_holds_the_same_buffers() {
             pair[1].name
         );
     }
-    let names = |layout: &crate::ScratchLayout| {
+    // A hole buffer has its least size in the disjoint layout and the hole it found in the shared one.
+    let names = |layout: &crate::ScratchLayout, holes: bool| {
         let mut names: Vec<_> = layout
             .placements()
             .iter()
+            .filter(|p| HOLE_BUFFERS.contains(&p.name) == holes)
             .map(|p| (p.name, p.slot.bytes))
             .collect();
         names.sort();
         names
     };
-    assert_eq!(names(&disjoint), names(&shared));
+    assert_eq!(names(&disjoint, false), names(&shared, false));
+    let (least, found) = (names(&disjoint, true), names(&shared, true));
+    assert_eq!(least.len(), HOLE_BUFFERS.len());
+    assert_eq!(found.len(), least.len());
+    for (least, found) in least.iter().zip(&found) {
+        assert_eq!(least.0, found.0);
+        assert!(least.1 > 0 && least.1 <= found.1, "{least:?} {found:?}");
+    }
     let sum: usize = disjoint
         .placements()
         .iter()
@@ -239,9 +249,9 @@ fn the_first_stage_scratch_breakdown_is_what_the_plan_reserves() {
         }
         totals.push(layout.total());
     }
-    // The packed totals of the first stage, to the MiB: 560 MiB at 2048 tokens and 961 MiB at 4096.
+    // The packed totals of the first stage, to the MiB: 560 MiB at 2048 tokens and 881 MiB at 4096.
     // A change of a buffer size, a lifetime table or the placement order moves them and has to
     // state the new numbers here.
     let mib = |bytes: usize| (bytes as f64 / MIB as f64).round() as usize;
-    assert_eq!((mib(totals[0]), mib(totals[1])), (560, 961));
+    assert_eq!((mib(totals[0]), mib(totals[1])), (560, 881));
 }

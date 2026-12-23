@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
+use onecat_ops::ssm as ops_ssm;
 use onecat_ops::{Comm, DevicePtr, OnecatStream, Session};
 use onecat_plan::{EngineConfig, GlmTpDims, LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig};
 use onecat_weights::{LoadOptions, WeightArena};
@@ -38,8 +39,11 @@ pub(super) fn whole_stage(cfg: &ModelConfig) -> GlmTpDims {
     GlmTpDims::new(cfg, 1).expect("a stage of one card divides every dimension")
 }
 
-/// Twelve blocks of 16 tokens: room for a chunked KDA step (64 tokens or more) and the steps after.
-pub(super) const BLOCK_TABLE: [i32; 12] = [3, 1, 2, 0, 5, 4, 7, 6, 9, 8, 11, 10];
+/// Twenty blocks of 16 tokens: room for two chunked KDA steps (128 tokens or more each) and the
+/// steps between them.
+pub(super) const BLOCK_TABLE: [i32; 20] = [
+    3, 1, 2, 0, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14, 17, 16, 19, 18,
+];
 
 pub(super) fn capacity(max_tokens: i32) -> Glm5StageCapacity {
     Glm5StageCapacity {
@@ -121,16 +125,20 @@ pub(super) struct StepBuffers {
     offsets: onecat_ops::DeviceBuffer,
     sequences: onecat_ops::DeviceBuffer,
     positions: onecat_ops::DeviceBuffer,
+    /// What the KDA chunk kernel takes of the step, counted as a runner counts it.
+    kda_chunks: ops_ssm::KdaChunkCount,
 }
 
 impl StepBuffers {
     pub(super) fn new(sess: &Session, ids: &[i32], start: usize) -> Result<Self> {
         let tokens = ids.len();
+        let offsets = [0, tokens as i32];
         Ok(Self {
             tokens: upload(sess, ids)?,
             block_table: upload(sess, &BLOCK_TABLE)?,
             slots: upload(sess, &[SLOT])?,
-            offsets: upload(sess, &[0, tokens as i32])?,
+            offsets: upload(sess, &offsets)?,
+            kda_chunks: ops_ssm::kda_chunk_count(&offsets, 1)?,
             sequences: upload(sess, &vec![0i32; tokens])?,
             positions: upload(
                 sess,
@@ -149,6 +157,7 @@ impl StepBuffers {
             num_seqs: 1,
             num_tokens: tokens as i32,
             max_blocks_per_seq: BLOCK_TABLE.len() as i32,
+            kda_chunks: self.kda_chunks,
             kda_replay: None,
         }
     }

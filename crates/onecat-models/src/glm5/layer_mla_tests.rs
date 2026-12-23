@@ -9,6 +9,7 @@
 
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
+use onecat_ops::ssm::KdaChunkCount;
 use onecat_ops::{DeviceMutPtr, DevicePtr};
 use onecat_plan::{GlmStageLayers, ModelConfig, glm_indexer_owned, test_env};
 use onecat_weights::{LoadOptions, WeightArena};
@@ -133,6 +134,8 @@ fn mla_layer_with_mhc_and_moe_matches_the_cpu_reference() -> Result<()> {
             num_seqs: 1,
             num_tokens: tokens as i32,
             max_blocks_per_seq: BLOCK_TABLE.len() as i32,
+            // An MLA layer: no KDA layer reads the count.
+            kda_chunks: KdaChunkCount::default(),
             kda_replay: None,
         };
         layer.forward(

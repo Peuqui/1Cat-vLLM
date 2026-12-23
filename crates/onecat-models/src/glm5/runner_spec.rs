@@ -18,6 +18,7 @@ use std::path::Path;
 use std::sync::Barrier;
 
 use anyhow::{Context, Result, bail};
+use onecat_ops::ssm as ops_ssm;
 use onecat_ops::{Comm, DeviceBuffer, DevicePtr, Event, OnecatStream, Session};
 use onecat_plan::{ModelFamily, VerifyLengthConfig};
 
@@ -162,8 +163,12 @@ impl Glm5Runner {
         }
     }
 
-    /// The step has no replay of its own (capture of a plain graph): nothing is staged.
-    pub(super) fn clear_staged_slots(&mut self) {
+    /// The forward that follows is the capture of a plain graph, not the step `prepare_step`
+    /// uploaded: nothing of such a step is staged for it, neither slots nor the chunk count of a
+    /// step whose forward did not run. (A verify capture needs no such care for the count: its
+    /// forward has replay rows, and those keep every KDA token on the recurrent kernel.)
+    pub(super) fn clear_staged(&mut self) {
+        self.staged_kda_chunks = ops_ssm::KdaChunkCount::default();
         if let Some(spec) = &mut self.spec {
             spec.staged_slots = None;
         }
@@ -188,6 +193,7 @@ impl Glm5Runner {
             query_start_loc: DevicePtr::from_buf(&spec.zero_offsets),
             num_seqs: slots.len() as i32,
             num_tokens: 0,
+            chunks: ops_ssm::KdaChunkCount::default(),
             replay: Some(rows),
         };
         self.stage
