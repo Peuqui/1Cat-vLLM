@@ -197,6 +197,10 @@ docker run --gpus all --ipc=host \
 
 使用 `--no-spec-dynamic` 可固定投机宽度做回归对照。普通解码请求仍可与投机请求分组轮转。固定宽度基准无法反映在线混合负载的等待时间。
 
+### 前缀缓存
+
+`onecat plan` / `bench` / `serve` 的 `--no-prefix-cache` 关闭前缀缓存。运行器没有可保存循环状态的快照槽时，启动会报错，需加此参数。
+
 ### 生产安全参数
 
 - `--api-key <SECRET>`：启用 `Authorization: Bearer` / `x-api-key` 鉴权（`/health`、`/ready`、`/metrics` 免鉴权）
