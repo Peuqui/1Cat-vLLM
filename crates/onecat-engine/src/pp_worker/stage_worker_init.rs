@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — PP Stage Rank Initialization, Weight Loading & CUDA Graph Capture.
 
 use std::borrow::Cow;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
@@ -11,7 +12,10 @@ use anyhow::{Result, bail};
 use onecat_models::{PipelineStage, PipelineStageConfig, StageBuilder};
 use onecat_ops::{Comm, GraphCache, Session, device_free_vram, stream_sync};
 use onecat_plan::vision_switch::vision_loaded;
-use onecat_plan::{EngineConfig, ModelConfig, ModelFamily, SM70ExecutionPlan, StageLayers};
+use onecat_plan::{
+    DrafterPlan, EngineConfig, ModelConfig, ModelFamily, SM70ExecutionPlan, StageLayers,
+    locate_draft_dir,
+};
 use onecat_weights::{LoadOptions, LoadTimings, SharedHostTensors, WeightArena};
 use tracing::{info, warn};
 
@@ -21,6 +25,23 @@ use super::stage_bufs::{PinnedI32Buf, StageSamplerBufs};
 use super::stage_spec_access::{has_draft, max_verify_k, require_speculator};
 use super::stage_transport::StageTransport;
 use super::stage_worker::StageRankInit;
+
+/// The drafter pack this stage loads: only the last stage of a speculative run has one. GLM's is
+/// the pack the plan budgeted (`spec_drafter`). The plans of the other families name none, so
+/// their sidecar is looked up beside the pack.
+pub(super) fn stage_draft_dir(
+    config: &EngineConfig,
+    family: ModelFamily,
+    planned: Option<&DrafterPlan>,
+) -> Option<PathBuf> {
+    if config.mtp_steps == 0 || config.pp_stage + 1 != config.pp_size {
+        return None;
+    }
+    if family == ModelFamily::Glm5Next {
+        return planned.map(|drafter| drafter.dir.clone());
+    }
+    locate_draft_dir(family, &config.pack_dir)
+}
 
 /// The plan with the KV blocks this stage can carry on its own card after loading. The plan's
 /// `vram` is the budget of the bottleneck stage and only an estimate; the real arena is larger
