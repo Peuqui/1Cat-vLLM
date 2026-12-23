@@ -53,6 +53,7 @@ pub(super) fn capacity(max_tokens: i32) -> Glm5StageCapacity {
         block_size: 16,
         num_blocks: BLOCK_TABLE.len() as i32,
         indexer_ring: 16,
+        prefill_overlap: false,
     }
 }
 

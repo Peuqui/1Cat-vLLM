@@ -37,6 +37,7 @@ fn capacity() -> Glm5StageCapacity {
         block_size: BLOCK as i32,
         num_blocks: BLOCKS as i32,
         indexer_ring: 16,
+        prefill_overlap: false,
     }
 }
 

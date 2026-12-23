@@ -466,6 +466,7 @@ impl SM70ExecutionPlan {
             spec_budget,
             scheduler.prefix_state_vram_ratio,
             dcp_size,
+            scheduler.prefill_overlap_min_tokens > 0,
             min_total_vram,
             min_free_vram,
             &stage_cards(&effective, &selected_hw),

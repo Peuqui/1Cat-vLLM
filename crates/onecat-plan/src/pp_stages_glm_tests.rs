@@ -109,6 +109,7 @@ fn glm_stage_without_mla_layer_never_limits_the_block_pool() {
         crate::spec_drafter::SpecBudget::new(crate::accel::SpecAccelPolicy::None, 0),
         1,
         4096,
+        false,
         0,
         StageShare {
             first_layer: 0,
@@ -138,6 +139,7 @@ fn glm_stage_budget_reserves_the_indexer_score_buffer() {
         crate::spec_drafter::SpecBudget::new(crate::accel::SpecAccelPolicy::None, 0),
         1,
         4096,
+        false,
         0,
         StageShare {
             first_layer: 3,
@@ -369,6 +371,7 @@ fn glm_stage_budget_counts_the_kda_verify_recordings() {
         crate::spec_drafter::SpecBudget::new(crate::accel::SpecAccelPolicy::DFlash2Parallel, 6),
         1,
         4096,
+        false,
         PREFIX_SLOTS,
         share,
         32768 * MIB,

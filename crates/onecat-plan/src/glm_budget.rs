@@ -18,9 +18,11 @@ use crate::glm_scratch::{
     GLM_INDEXER_SCORE_BYTES, GlmScratchDims, GlmStageLayers, IndexerOwned, aux_taps_bytes,
     glm_head_scratch_bytes, glm_stage_scratch_bytes,
 };
+use crate::glm_split_scratch::{GlmScratchBytes, glm_split_rows};
 use crate::glm_weights::GlmWeightLayout;
 use crate::model_config::{LayerKind, ModelConfig, ModelFamily};
 use crate::pp_stages::StageShare;
+use crate::prefill_halves::{PARTNER_SESSION_BYTES, split_stage_bytes};
 use crate::spec_drafter::{DrafterPlan, SpecBudget};
 
 /// Values per scale of the INT8 GLM cache (latent rows and pooled indexer keys): 64 INT8 values
@@ -256,7 +258,8 @@ fn glm_drafter_bytes(
 }
 
 /// Budget of the GLM stage `share` on a card with `total` / `free` bytes, with `prefix_slots`
-/// snapshot slots of the KDA state. Activations and workspaces come from the generic estimate;
+/// snapshot slots of the KDA state; `prefill_overlap` says that long prefill steps are split in two
+/// halves, which a stage of two or more cards pays for. Activations and workspaces come from the generic estimate;
 /// weights (the pack's tensor sizes in `weights`), recurrent state and KV blocks are GLM's.
 ///
 /// The budget is that of ONE rank of the stage, whose width `weights` carries (`GlmTpDims`):
@@ -270,6 +273,7 @@ pub(crate) fn glm_stage_budget(
     spec_budget: SpecBudget<'_>,
     dcp_size: usize,
     prefill_chunk: usize,
+    prefill_overlap: bool,
     prefix_slots: usize,
     share: StageShare,
     total_vram_bytes: u64,
@@ -323,13 +327,21 @@ pub(crate) fn glm_stage_budget(
     // An auto context (`max_context == 0`) resolves to at most the model's own, which bounds what
     // the runner sizes for the resolved one: the indexer's block lists and the drafter's tables.
     let context_bound = requested_or_native_context(config.max_context, model_cfg);
-    let scratch = glm_stage_scratch_bytes(
-        &GlmScratchDims::from_model_config(model_cfg, &tp),
-        &layers,
-        glm_step_tokens(prefill_chunk, max_batch, mtp_steps),
-        INDEXER_SCORES_BUDGET_BYTES as usize,
-        glm_indexer_owned(max_batch, context_bound, config.block_size),
-    );
+    let step_tokens = glm_step_tokens(prefill_chunk, max_batch, mtp_steps);
+    let dims = GlmScratchDims::from_model_config(model_cfg, &tp);
+    let owned = glm_indexer_owned(max_batch, context_bound, config.block_size);
+    let scratch_of = |layers: &GlmStageLayers, rows| {
+        let scores = INDEXER_SCORES_BUDGET_BYTES as usize;
+        glm_stage_scratch_bytes(&dims, layers, rows, scores, owned)
+    };
+    let split_rows = glm_split_rows(prefill_overlap, tp.width, step_tokens);
+    let scratch = GlmScratchBytes::of_stage(&layers, step_tokens, split_rows, scratch_of);
+    // What a split takes besides the scratch: the copy-path stages of both communicators and the
+    // session of half B. The buffers of its group are pinned host memory: half B reduces on the
+    // copy path, which only a host-mapped group has (`onecat_comm_set_copy_path`).
+    let split_bytes = split_rows.map_or(0, |_| {
+        split_stage_bytes(tp.width, step_tokens, model_cfg.hidden_size) + PARTNER_SESSION_BYTES
+    }) as u64;
     // A verify step keeps a logit row for every token of every sequence.
     let head_rows = verify_step_tokens(max_batch, mtp_steps);
     let head_bytes = if share.is_last {
@@ -337,13 +349,14 @@ pub(crate) fn glm_stage_budget(
     } else {
         0
     };
-    let step_tokens = glm_step_tokens(prefill_chunk, max_batch, mtp_steps);
     // Every rank of a stage of two or more cards also holds the buffers of the stage's collective
     // group. Whether they end up in device memory is known only once the group has probed its
     // cards, so the plan reserves them; the group's allocation is the one source of their size.
     let collective_bytes = onecat_ops::comm::group_rank_bytes(tp.width) as u64;
-    let mut workspace_bytes =
-        (scratch.total() + head_bytes) as u64 + collective_bytes + CUDA_RUNTIME_OVERHEAD_BYTES;
+    let mut workspace_bytes = (scratch.total() + head_bytes) as u64
+        + split_bytes
+        + collective_bytes
+        + CUDA_RUNTIME_OVERHEAD_BYTES;
     if let Some(drafter) = spec_budget.drafter {
         let (weight_bytes, runtime_bytes) = glm_drafter_bytes(
             drafter,

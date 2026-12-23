@@ -15,8 +15,9 @@ use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, DeviceView, OnecatDtype, OnecatStream, Session,
 };
 use onecat_plan::{
-    GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, GlmStageScratchSlots, GlmTpDims,
-    INDEXER_SCORES_BUDGET_BYTES, IndexerOwned, LayerKind, ModelConfig, glm_stage_scratch_bytes,
+    GlmScratchBytes, GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, GlmStageScratchSlots,
+    GlmTpDims, INDEXER_SCORES_BUDGET_BYTES, IndexerOwned, LayerKind, ModelConfig, glm_split_rows,
+    glm_stage_scratch_bytes,
 };
 use onecat_weights::WeightArena;
 
@@ -272,6 +273,8 @@ pub struct Glm5ScratchPlan {
     max_pools: i32,
     score_rows: i32,
     owned: IndexerOwned,
+    /// The plan of one half of a split step (`with_halves`); `None` on a stage that never splits.
+    pub(super) half: Option<Box<Glm5ScratchPlan>>,
 }
 
 impl Glm5ScratchPlan {
@@ -305,6 +308,33 @@ impl Glm5ScratchPlan {
             max_pools,
             score_rows,
             owned,
+            half: None,
+        }
+    }
+
+    /// Adds the halves of split steps, on a stage that splits its prefill (`glm_split_rows`, the
+    /// planner's rule): each half holds its rows of a step, without embedding, tower and head.
+    pub(super) fn with_halves(
+        mut self,
+        spec: &Glm5LayerSpec,
+        layers: &GlmStageLayers,
+        prefill_overlap: bool,
+        max_context: i32,
+    ) -> Self {
+        self.half =
+            glm_split_rows(prefill_overlap, spec.tp.width, self.max_tokens as usize).map(|rows| {
+                let layers = layers.of_half();
+                let rows = rows as i32;
+                Box::new(Self::new(spec, &layers, rows, max_context, self.owned))
+            });
+        self
+    }
+
+    /// The bytes of the two partitions of the stage's scratch, as the planner sums them.
+    pub(super) fn partitions(&self) -> GlmScratchBytes {
+        GlmScratchBytes {
+            one_pass: self.bytes,
+            half: self.half.as_ref().map(|half| half.bytes),
         }
     }
 }

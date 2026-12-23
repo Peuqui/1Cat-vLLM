@@ -8,12 +8,16 @@
 // compares layouts only and needs neither.
 
 use anyhow::Result;
+use onecat_ops::linear as ops_linear;
+use onecat_ops::mem as ops_mem;
 use onecat_ops::ssm as ops_ssm;
+use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatGemmFp16Desc, Session, device_free_vram};
 use onecat_plan::fixtures::{glm_config, pp_config, rtx8000, v100};
 use onecat_plan::{
-    EngineConfig, GLM_KDA_CHUNK_MIN_WINDOW, GlmScratchDims, GlmStageLayers, GlmStageScratchBytes,
-    GlmTpDims, INDEXER_SCORES_BUDGET_BYTES, KdaScratchBytes, ModelConfig, SM70ExecutionPlan,
-    glm_head_scratch_bytes, glm_stage_scratch_bytes, glm_state_slots, indexer_score_rows,
+    EngineConfig, GLM_KDA_CHUNK_MIN_WINDOW, GlmScratchBytes, GlmScratchDims, GlmStageLayers,
+    GlmStageScratchBytes, GlmTpDims, INDEXER_SCORES_BUDGET_BYTES, KdaScratchBytes, ModelConfig,
+    PARTNER_SESSION_BYTES, SM70ExecutionPlan, VALID_TP_WIDTHS, glm_head_scratch_bytes,
+    glm_split_rows, glm_stage_scratch_bytes, glm_state_slots, indexer_score_rows,
     indexer_scores_bytes, kda_slot_bytes,
 };
 
@@ -37,22 +41,32 @@ fn capacity() -> Glm5StageCapacity {
         block_size: 16,
         num_blocks: 2,
         indexer_ring: 4,
+        prefill_overlap: false,
     }
 }
 
 /// The planner's sum for `layers`, from the config alone: the indexer's score buffer is what its
 /// budget allows at `MAX_CONTEXT`.
 fn planned_bytes(cfg: &ModelConfig, layers: &GlmStageLayers, width: usize) -> usize {
+    planned_scratch(cfg, layers, width, MAX_TOKENS as usize).total()
+}
+
+/// The planner's buffers for steps of `tokens` rows.
+fn planned_scratch(
+    cfg: &ModelConfig,
+    layers: &GlmStageLayers,
+    width: usize,
+    tokens: usize,
+) -> GlmStageScratchBytes {
     let max_pools = MAX_CONTEXT as usize / cfg.index_kpool;
-    let rows = indexer_score_rows(MAX_TOKENS as usize, max_pools, INDEXER_SCORES_BUDGET_BYTES);
+    let rows = indexer_score_rows(tokens, max_pools, INDEXER_SCORES_BUDGET_BYTES);
     glm_stage_scratch_bytes(
         &GlmScratchDims::from_model_config(cfg, &GlmTpDims::new(cfg, width).expect("a width")),
         layers,
-        MAX_TOKENS as usize,
+        tokens,
         indexer_scores_bytes(rows, max_pools),
         capacity().owned(),
     )
-    .total()
 }
 
 fn allocated_bytes(cfg: &ModelConfig, layers: &GlmStageLayers, width: usize) -> Result<usize> {
@@ -65,6 +79,165 @@ fn allocated_bytes(cfg: &ModelConfig, layers: &GlmStageLayers, width: usize) -> 
 
 fn stage(cfg: &ModelConfig, range: std::ops::Range<usize>) -> GlmStageLayers {
     GlmStageLayers::from_model_config(cfg, range.start, range.len(), range.start == 0).unwrap()
+}
+
+/// The stage ranges of the split tests: the first one (dense MLP), a single MLA layer, a middle
+/// one and the last one (with the head).
+const SPLIT_RANGES: [std::ops::Range<usize>; 4] = [0..3, 3..4, 10..17, 30..45];
+
+/// Step sizes of the split tests: one where the halves are longer than the step, and the prefill
+/// chunks in use.
+const SPLIT_STEPS: [usize; 3] = [64, 1024, 2048];
+
+/// The partitions the planner sums for a stage of `width` cards at `tokens` rows.
+fn planned_partitions(
+    cfg: &ModelConfig,
+    layers: &GlmStageLayers,
+    width: usize,
+    tokens: usize,
+    overlap: bool,
+) -> GlmScratchBytes {
+    GlmScratchBytes {
+        one_pass: planned_scratch(cfg, layers, width, tokens),
+        half: glm_split_rows(overlap, width, tokens)
+            .map(|rows| planned_scratch(cfg, &layers.of_half(), width, rows)),
+    }
+}
+
+/// Without a GPU: the partitions the runner plans for a stage are the planner's, for every TP width,
+/// stage range and step size, and a stage of one card or without the overlap plans none.
+#[test]
+fn the_runner_plans_the_partitions_of_the_planner() -> Result<()> {
+    let cfg = glm_config()?;
+    let mut splitting = 0;
+    for width in VALID_TP_WIDTHS {
+        let spec = Glm5LayerSpec::from_model_config(&cfg, &GlmTpDims::new(&cfg, width)?);
+        for range in SPLIT_RANGES {
+            let layers = stage(&cfg, range.clone());
+            for (tokens, overlap) in SPLIT_STEPS
+                .into_iter()
+                .flat_map(|tokens| [(tokens, false), (tokens, true)])
+            {
+                let plan = Glm5ScratchPlan::new(
+                    &spec,
+                    &layers,
+                    tokens as i32,
+                    MAX_CONTEXT,
+                    capacity().owned(),
+                )
+                .with_halves(&spec, &layers, overlap, MAX_CONTEXT);
+                let planned = planned_partitions(&cfg, &layers, width, tokens, overlap);
+                let what =
+                    format!("layers {range:?}, width {width}, step {tokens}, overlap {overlap}");
+                assert_eq!(plan.partitions(), planned, "{what}");
+                splitting += usize::from(planned.half.is_some());
+            }
+        }
+    }
+    // Three widths of two or more cards, every range and step, with the overlap on.
+    assert_eq!(splitting, 3 * SPLIT_RANGES.len() * SPLIT_STEPS.len());
+    Ok(())
+}
+
+/// A stage of two or more cards that splits its prefill holds both partitions in one allocation of
+/// the planner's size, and the scratch of both halves; a stage of one card, and one without the
+/// overlap, holds neither. With steps of 64 rows the halves hold 96 each, so the split partition is
+/// the larger one.
+#[test]
+#[ignore = "needs a GPU: run with --ignored"]
+fn scratch_of_a_splitting_stage_matches_the_planner() -> Result<()> {
+    let cfg = glm_config()?;
+    let sess = session()?;
+    let mut splitting = 0;
+    for width in VALID_TP_WIDTHS {
+        let spec = Glm5LayerSpec::from_model_config(&cfg, &GlmTpDims::new(&cfg, width)?);
+        for range in SPLIT_RANGES {
+            let layers = stage(&cfg, range.clone());
+            for (tokens, overlap) in SPLIT_STEPS
+                .into_iter()
+                .flat_map(|tokens| [(tokens, false), (tokens, true)])
+            {
+                let capacity = Glm5StageCapacity {
+                    max_tokens: tokens as i32,
+                    prefill_overlap: overlap,
+                    ..capacity()
+                };
+                let stream = sess.compute_stream();
+                let scratch =
+                    Glm5StageScratch::for_layers(&sess, &spec, &layers, &capacity, stream)?;
+                let planned = planned_partitions(&cfg, &layers, width, tokens, overlap);
+                let what =
+                    format!("layers {range:?}, width {width}, step {tokens}, overlap {overlap}");
+                assert_eq!(scratch.allocated_bytes(), planned.total(), "{what}");
+                assert_eq!(
+                    scratch.split_halves().is_some(),
+                    width > 1 && overlap,
+                    "{what}"
+                );
+                if planned.half.is_some() {
+                    splitting += 1;
+                    if tokens == 64 {
+                        assert!(planned.total() > planned.one_pass.total(), "{what}");
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(splitting, 3 * SPLIT_RANGES.len() * SPLIT_STEPS.len());
+    Ok(())
+}
+
+/// The session half B takes: what it allocates on the card, with a GEMM of each cuBLAS route the
+/// GLM layers take (`cublasGemmEx` with the handle's own workspace pool, cuBLASLt with the
+/// session's), stays within the planner's reserve.
+#[test]
+#[ignore = "needs a GPU: run with --ignored"]
+fn the_session_of_half_b_fits_the_planners_reserve() -> Result<()> {
+    const ROWS: i32 = 576;
+    const HIDDEN: i32 = 4096;
+    let main = session()?;
+    let device = main.device_id();
+    let input = main.alloc_buffer(ROWS as usize * HIDDEN as usize * 2)?;
+    let output = main.alloc_buffer(ROWS as usize * HIDDEN as usize * 4)?;
+    let gemms = |session: &Session| -> Result<()> {
+        let stream = session.compute_stream();
+        for fp32 in [false, true] {
+            ops_linear::gemm_fp16(
+                session,
+                &OnecatGemmFp16Desc {
+                    a: DevicePtr::from_buf(&input).as_ptr(),
+                    b: DevicePtr::from_buf(&input).as_ptr(),
+                    bias: std::ptr::null(),
+                    c: DeviceMutPtr::from_buf(&output).as_mut_ptr(),
+                    m: ROWS,
+                    n: ROWS,
+                    k: HIDDEN,
+                    alpha: 1.0,
+                    beta: 0.0,
+                    out_fp32: fp32,
+                    accumulate_fp32: fp32,
+                },
+                stream,
+            )?;
+        }
+        ops_mem::stream_sync(stream)?;
+        Ok(())
+    };
+    // The main session runs the GEMMs first: their kernels are loaded once per card and are no
+    // part of what a second session takes.
+    gemms(&main)?;
+    let before = device_free_vram(device)?;
+    let half_b = Session::new(device)?;
+    gemms(&half_b)?;
+    let taken = before.saturating_sub(device_free_vram(device)?);
+    eprintln!(
+        "the session of half B takes {taken} bytes, the planner reserves {PARTNER_SESSION_BYTES}"
+    );
+    assert!(
+        taken > 0 && taken <= PARTNER_SESSION_BYTES as u64,
+        "{taken}"
+    );
+    Ok(())
 }
 
 /// The scratch of a stage of two cards: the planner's sum for one rank equals what the rank
@@ -320,6 +493,7 @@ fn the_kda_chunk_workspace_costs_no_runner_a_byte() -> Result<()> {
                         block_size: 16,
                         num_blocks: 2,
                         indexer_ring: 4,
+                        prefill_overlap: false,
                     };
                     let window = chunk_window_of_a_free_workspace(&spec, &layers, &capacity);
                     note(
@@ -365,6 +539,7 @@ fn the_kda_chunk_workspace_costs_no_runner_a_byte() -> Result<()> {
             block_size: runner.block_size as i32,
             num_blocks: runner.kv_blocks as i32,
             indexer_ring: 4,
+            prefill_overlap: false,
         };
         let window = chunk_window_of_a_free_workspace(&spec, &layers, &capacity);
         eprintln!(

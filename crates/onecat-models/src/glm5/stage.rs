@@ -38,6 +38,9 @@ pub struct Glm5StageCapacity {
     pub num_blocks: i32,
     /// Tokens per indexer ring: a multiple of the pool size, at least pool + speculative length.
     pub indexer_ring: i32,
+    /// The run splits long prefill steps in two halves; a stage of two or more cards then holds the
+    /// scratch of both.
+    pub prefill_overlap: bool,
 }
 
 impl Glm5StageCapacity {
@@ -246,6 +249,8 @@ impl Glm5Stage {
 /// Activations of a stage: views into its one scratch allocation.
 pub struct Glm5StageScratch {
     layer: Glm5LayerScratch,
+    /// The layer scratch of the halves of a split step (`split_halves`).
+    halves: Option<[Glm5LayerScratch; 2]>,
     /// The mHC streams `[T, 4, hidden]` FP32: the stage's input from the previous one and its
     /// output. The PP handover reads and writes this buffer directly.
     streams: DeviceView,
@@ -287,7 +292,8 @@ impl Glm5StageScratch {
             capacity.max_tokens,
             capacity.max_context,
             capacity.owned(),
-        );
+        )
+        .with_halves(spec, layers, capacity.prefill_overlap, capacity.max_context);
         Self::from_layout(sess, &plan, plan.bytes.layout(), stream)
     }
 
@@ -311,19 +317,34 @@ impl Glm5StageScratch {
         Self::from_layout(sess, &plan, plan.bytes.layout_disjoint(), stream)
     }
 
-    /// The scratch with a layout of its own choosing: the tests run a stage in the shared layout
-    /// against one in `GlmStageScratchBytes::layout_disjoint`.
+    /// The scratch with a layout of its own choosing for the step in one pass: the tests run a
+    /// stage in the shared layout against one in `GlmStageScratchBytes::layout_disjoint`. The
+    /// halves of a split step, if `plan` has them, are a second partition of the same allocation.
     pub(super) fn from_layout(
         sess: &Session,
         plan: &Glm5ScratchPlan,
         layout: GlmStageScratchLayout,
         stream: OnecatStream,
     ) -> Result<Self> {
-        let arena = ScratchArena::alloc(sess, &layout.layout)?;
+        let split = plan.partitions().split_layout();
+        let split_bytes = split.as_ref().map_or(0, |split| split.layout.total());
+        let allocated_bytes = layout.layout.total().max(split_bytes);
+        let arena = ScratchArena::alloc_bytes(sess, allocated_bytes)?;
+        let halves = match (&plan.half, split) {
+            (Some(half), Some(split)) => {
+                let [a, b] = split.halves;
+                Some([
+                    Glm5LayerScratch::from_slots(sess, &arena, half, &a)?,
+                    Glm5LayerScratch::from_slots(sess, &arena, half, &b)?,
+                ])
+            }
+            _ => None,
+        };
         let streams = arena.view(layout.slots.streams)?;
         streams.memset(0, stream)?;
         Ok(Self {
             layer: Glm5LayerScratch::from_slots(sess, &arena, plan, &layout.slots)?,
+            halves,
             streams,
             embedded: arena.view(layout.slots.embedded)?,
             head_workspace: Glm5Workspace::from_view(arena.view(layout.slots.head_workspace)?),
@@ -331,7 +352,7 @@ impl Glm5StageScratch {
             vision: (plan.bytes.vision.total() > 0)
                 .then(|| layout.slots.vision.try_map(|slot| arena.view(*slot)))
                 .transpose()?,
-            allocated_bytes: layout.layout.total(),
+            allocated_bytes,
             #[cfg(test)]
             arena,
         })
@@ -352,6 +373,16 @@ impl Glm5StageScratch {
     /// with the layers' phases (`GLM_PHASE_VISION`). `None` when the stage reserved none.
     pub fn vision_views(&self) -> Option<VisionBufferViews> {
         self.vision.clone()
+    }
+
+    /// The layer scratch of the two halves of a split step, A then B: views into the same
+    /// allocation as the one-pass scratch, so a split step and a step in one pass never run at the
+    /// same time. Both see the streams of the whole step (`streams`), of which each half takes its
+    /// own rows, and share every buffer the tail of a block does not touch
+    /// (`onecat-plan/src/glm_split_scratch.rs`): the halves must alternate strictly in the compute.
+    /// `None` on a stage that never splits.
+    pub fn split_halves(&self) -> Option<&[Glm5LayerScratch; 2]> {
+        self.halves.as_ref()
     }
 
     /// Bytes of the one allocation, for the comparison with the planner's formula.

@@ -417,6 +417,7 @@ fn first_stage_runner_runs_the_tower_of_its_pack() -> Result<()> {
         block_size: BLOCK_SIZE as i32,
         num_blocks: text_step.block_table.len() as i32,
         indexer_ring: 16,
+        prefill_overlap: false,
     };
     let (tokens, table, slots, offsets, sequences, positions) = (
         upload(&sess, &text_step.token_ids)?,

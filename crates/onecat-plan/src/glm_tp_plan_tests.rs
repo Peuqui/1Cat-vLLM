@@ -131,6 +131,7 @@ fn every_stage_of_1_2_2_is_the_budget_of_one_rank_of_its_width() {
                 SpecBudget::new(SpecAccelPolicy::None, 0),
                 1,
                 plan.prefill_chunk,
+                false,
                 0,
                 share,
                 cards[stage.stage],

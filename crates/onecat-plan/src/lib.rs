@@ -147,7 +147,9 @@ pub use plan::{
     ContextCapacityBounds, DEFAULT_GRAPH_BUCKETS, KernelSelection, SM70ExecutionPlan, VramBudget,
 };
 pub use pp_stages::{PpStage, PpStagePlan, StageLayers, pipeline_layer_split};
-pub use prefill_halves::{SPLIT_ROW_ALIGN, partner_capacity, split_head_rows, split_stage_bytes};
+pub use prefill_halves::{
+    PARTNER_SESSION_BYTES, SPLIT_ROW_ALIGN, partner_capacity, split_head_rows, split_stage_bytes,
+};
 pub use quantized_layers::{FP8_BLOCK, LinearFormat, MXFP8_BLOCK_K, QuantizedLayers};
 pub use scheduler_config::{
     DEFAULT_PREFILL_OVERLAP_MIN_TOKENS, DEFAULT_PREFIX_STATE_VRAM_RATIO,

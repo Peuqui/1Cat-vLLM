@@ -47,6 +47,7 @@ fn rank_budget(width: usize, share: StageShare, mtp_steps: usize) -> VramBudget 
         SpecBudget::new(SpecAccelPolicy::None, mtp_steps),
         1,
         PREFILL_CHUNK,
+        false,
         PREFIX_SLOTS,
         share,
         TOTAL,

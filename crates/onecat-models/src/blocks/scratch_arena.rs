@@ -17,7 +17,13 @@ pub struct ScratchArena {
 impl ScratchArena {
     /// Allocates `layout.total()` bytes.
     pub fn alloc(sess: &Session, layout: &ScratchLayout) -> Result<Self> {
-        let buffer: DeviceBuffer = sess.alloc_buffer(layout.total())?;
+        Self::alloc_bytes(sess, layout.total())
+    }
+
+    /// Allocates `bytes` for an arena that more than one layout partitions: the size of the
+    /// largest of them.
+    pub fn alloc_bytes(sess: &Session, bytes: usize) -> Result<Self> {
+        let buffer: DeviceBuffer = sess.alloc_buffer(bytes)?;
         Ok(Self {
             whole: DeviceView::of(Arc::new(buffer)),
         })

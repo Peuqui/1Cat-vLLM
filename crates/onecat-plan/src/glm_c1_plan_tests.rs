@@ -53,6 +53,7 @@ fn c1_plan(util: f32) -> PpStagePlan {
         spec,
         1,
         config.prefill_chunk,
+        false,
         DEFAULT_PREFIX_STATE_VRAM_RATIO,
         &cards,
     )

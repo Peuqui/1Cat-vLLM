@@ -51,6 +51,7 @@ pub(super) fn config(cfg: &ModelConfig) -> Glm5RunnerConfig {
         lm_head_policy: LmHeadAccelPolicy::Fp8LmHead,
         drafter_host_tensors: Vec::new(),
         top1_policy: LmHeadTop1Policy::DeviceArgmax,
+        prefill_overlap: false,
     }
 }
 
@@ -241,6 +242,7 @@ fn first_stage_runner_matches_the_stage() -> Result<()> {
         block_size: BLOCK_SIZE as i32,
         num_blocks: BLOCK_TABLE.len() as i32,
         indexer_ring: 16,
+        prefill_overlap: false,
     };
     let pool = HybridGdnPool::alloc(&sess, &reference.kda_pool_config(MAX_BATCH, 0), stream)?;
     let scratch = Glm5StageScratch::new(&sess, &reference, &cap, stream)?;
@@ -365,6 +367,7 @@ fn a_runner_stages_the_kda_chunk_count_of_a_step_for_its_forward() -> Result<()>
         block_size: BLOCK_SIZE as i32,
         num_blocks: table.len() as i32,
         indexer_ring: 16,
+        prefill_overlap: false,
     };
     let scratch = Glm5StageScratch::new(&sess, &reference, &cap, stream)?;
     let positions = upload(&sess, &step.positions)?;
@@ -465,6 +468,7 @@ fn last_stage_runner_matches_stage_and_head() -> Result<()> {
         block_size: BLOCK_SIZE as i32,
         num_blocks: BLOCK_TABLE.len() as i32,
         indexer_ring: 16,
+        prefill_overlap: false,
     };
     let pool = HybridGdnPool::alloc(&sess, &reference.kda_pool_config(MAX_BATCH, 0), stream)?;
     let scratch = Glm5StageScratch::new(&sess, &reference, &cap, stream)?;

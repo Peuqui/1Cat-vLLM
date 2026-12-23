@@ -405,6 +405,7 @@ fn first_stage_budget(cfg: &crate::ModelConfig) -> crate::capacity::VramBudget {
         SpecBudget::new(SpecAccelPolicy::None, 0),
         1,
         4096,
+        false,
         2,
         StageShare {
             first_layer: 0,
@@ -465,6 +466,7 @@ fn plan_glm_stage0_with_vision_reserves_tower_bytes() {
             SpecBudget::new(SpecAccelPolicy::None, 0),
             1,
             4096,
+            false,
             2,
             StageShare {
                 first_layer: 12,

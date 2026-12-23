@@ -4,18 +4,27 @@
 //! GPU. The life of every buffer in a split step is written down here on its own (`buffers`), and
 //! no two buffers that can be live at the same time may share a byte.
 
-use crate::fixtures::{glm_config, glm_config_with_tower};
-use crate::glm_budget::{INDEXER_SCORES_BUDGET_BYTES, glm_indexer_owned};
+use crate::accel::SpecAccelPolicy;
+use crate::capacity::VramBudget;
+use crate::config::EngineConfig;
+use crate::fixtures::{glm_config, glm_config_with_tower, pp_config, v100};
+use crate::glm_budget::{self, INDEXER_SCORES_BUDGET_BYTES, glm_indexer_owned, glm_step_tokens};
 use crate::glm_scratch::{
-    GLM_HC_STREAMS, GlmScratchDims, GlmStageLayers, GlmStageScratchSlots, HcScratchSlots,
-    IndexerScratchSlots, KdaScratchSlots, MlaScratchSlots, MlpScratchSlots, MoeScratchSlots,
-    glm_stage_scratch_bytes,
+    GLM_HC_STREAMS, GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, GlmStageScratchSlots,
+    HcScratchSlots, IndexerScratchSlots, KdaScratchSlots, MlaScratchSlots, MlpScratchSlots,
+    MoeScratchSlots, glm_stage_scratch_bytes,
 };
 use crate::glm_split_scratch::{GlmScratchBytes, GlmSplitScratchLayout, glm_split_rows};
 use crate::glm_tp::GlmTpDims;
-use crate::prefill_halves::{partner_capacity, split_head_rows};
+use crate::glm_weights::GlmWeightLayout;
+use crate::model_config::ModelConfig;
+use crate::pp_stages::StageShare;
+use crate::prefill_halves::{
+    PARTNER_SESSION_BYTES, partner_capacity, split_head_rows, split_stage_bytes,
+};
 use crate::scratch_layout::ScratchSlot;
-use crate::stage_layout::VALID_TP_WIDTHS;
+use crate::spec_drafter::SpecBudget;
+use crate::stage_layout::{StageLayout, VALID_TP_WIDTHS};
 use crate::vision_buffers::VisionBuffers;
 
 /// Step sizes: the smallest the overlap switch takes, odd ones, and the prefill chunks in use.
@@ -435,4 +444,138 @@ fn the_halves_of_every_step_fit_the_planned_rows() {
         (1024, 1024)
     );
     assert_eq!(1023 - split_head_rows(1023), 575);
+}
+
+const MIB: u64 = 1024 * 1024;
+/// The prefill chunks in use.
+const PREFILL_CHUNKS: [usize; 2] = [1024, 2048];
+/// The TP widths that split: every width of two or more cards.
+const SPLIT_WIDTHS: [usize; 3] = [2, 4, 8];
+
+fn stage_config(width: usize) -> EngineConfig {
+    EngineConfig {
+        max_concurrency: 1,
+        max_context: 262_144,
+        mtp_steps: 0,
+        stage_layout: StageLayout::uniform(width, 2).unwrap(),
+        ..pp_config(&[v100(0), v100(1)]).unwrap()
+    }
+}
+
+fn budget(
+    cfg: &ModelConfig,
+    width: usize,
+    share: StageShare,
+    chunk: usize,
+    overlap: bool,
+) -> VramBudget {
+    glm_budget::glm_stage_budget(
+        &stage_config(width),
+        cfg,
+        &GlmWeightLayout::new(cfg, width).unwrap(),
+        SpecBudget::new(SpecAccelPolicy::None, 0),
+        1,
+        chunk,
+        overlap,
+        0,
+        share,
+        49152 * MIB,
+        49152 * MIB,
+    )
+}
+
+/// The first stage (KDA with the dense MLP), a middle one (KDA and sparse MLA, routed), a single
+/// MLA layer and the last stage (with the head).
+const SHARES: [StageShare; 4] = [
+    StageShare {
+        first_layer: 0,
+        num_layers: 3,
+        is_first: true,
+        is_last: false,
+    },
+    StageShare {
+        first_layer: 3,
+        num_layers: 8,
+        is_first: false,
+        is_last: false,
+    },
+    StageShare {
+        first_layer: 3,
+        num_layers: 1,
+        is_first: false,
+        is_last: false,
+    },
+    StageShare {
+        first_layer: 11,
+        num_layers: 34,
+        is_first: false,
+        is_last: true,
+    },
+];
+
+#[test]
+fn the_budget_of_a_stage_of_one_card_does_not_change_with_the_overlap() {
+    let cfg = glm_config().unwrap();
+    for share in SHARES {
+        for chunk in PREFILL_CHUNKS {
+            let plain = budget(&cfg, 1, share, chunk, false);
+            let split = budget(&cfg, 1, share, chunk, true);
+            assert_eq!(
+                plain.activation_workspace_bytes,
+                split.activation_workspace_bytes
+            );
+            assert_eq!(plain.num_kv_blocks, split.num_kv_blocks);
+        }
+    }
+}
+
+/// The budget of a splitting stage adds what the runner allocates beyond a stage that does not
+/// split (the growth of the scratch), the stages of both communicators and the second session.
+#[test]
+fn the_budget_of_a_splitting_stage_adds_its_scratch_stages_and_session() {
+    let mut cases = 0;
+    for cfg in [glm_config().unwrap(), glm_config_with_tower().unwrap()] {
+        for width in SPLIT_WIDTHS {
+            for (share, chunk) in SHARES
+                .into_iter()
+                .flat_map(|share| PREFILL_CHUNKS.map(|chunk| (share, chunk)))
+            {
+                let tp = GlmTpDims::new(&cfg, width).unwrap();
+                let layers = GlmStageLayers::from_model_config(
+                    &cfg,
+                    share.first_layer,
+                    share.num_layers,
+                    share.is_first,
+                )
+                .unwrap();
+                let step = glm_step_tokens(chunk, 1, 0);
+                let dims = GlmScratchDims::from_model_config(&cfg, &tp);
+                let context = stage_config(width).max_context;
+                let owned = glm_indexer_owned(1, context, 16);
+                let scores = INDEXER_SCORES_BUDGET_BYTES as usize;
+                let of = |layers: &GlmStageLayers, rows| -> GlmStageScratchBytes {
+                    glm_stage_scratch_bytes(&dims, layers, rows, scores, owned)
+                };
+                let scratch = GlmScratchBytes {
+                    one_pass: of(&layers, step),
+                    half: Some(of(&layers.of_half(), partner_capacity(step))),
+                };
+                let added = scratch.total() - scratch.one_pass.total()
+                    + split_stage_bytes(width, step, cfg.hidden_size)
+                    + PARTNER_SESSION_BYTES;
+                let plain = budget(&cfg, width, share, chunk, false);
+                let split = budget(&cfg, width, share, chunk, true);
+                assert_eq!(
+                    split.activation_workspace_bytes - plain.activation_workspace_bytes,
+                    added as u64,
+                    "width {width}, chunk {chunk}, {share:?}"
+                );
+                cases += 1;
+            }
+        }
+    }
+    assert_eq!(
+        cases,
+        2 * SPLIT_WIDTHS.len() * SHARES.len() * PREFILL_CHUNKS.len()
+    );
 }

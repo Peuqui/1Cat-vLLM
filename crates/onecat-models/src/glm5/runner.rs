@@ -68,6 +68,9 @@ pub struct Glm5RunnerConfig {
     pub drafter_host_tensors: Vec<String>,
     pub lm_head_policy: LmHeadAccelPolicy,
     pub top1_policy: LmHeadTop1Policy,
+    /// The run splits long prefill steps (`--prefill-overlap-min-tokens`); the stage scratch then
+    /// holds the halves.
+    pub prefill_overlap: bool,
 }
 
 impl Glm5RunnerConfig {
@@ -120,6 +123,7 @@ impl Glm5RunnerConfig {
                 .unwrap_or_default(),
             lm_head_policy: plan.accel.lm_head.policy,
             top1_policy: plan.accel.lm_head_top1.policy,
+            prefill_overlap: plan.prefill_overlap_min_tokens > 0,
         })
     }
 }
@@ -215,6 +219,7 @@ impl Glm5Runner {
             block_size,
             num_blocks: total_kv_blocks as i32,
             indexer_ring: indexer_ring_tokens(model_cfg, 0) as i32,
+            prefill_overlap: config.prefill_overlap,
         };
         let mut scratch = Glm5StageScratch::new(sess, &stage, &capacity, stream)?;
         let scratch_bytes = vram.take()?;

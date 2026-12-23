@@ -436,6 +436,7 @@ fn stage_budget(
     spec_budget: SpecBudget<'_>,
     dcp_size: usize,
     prefill_chunk: usize,
+    prefill_overlap: bool,
     prefix_ratio: f32,
     snapshot_slots: usize,
     share: StageShare,
@@ -451,6 +452,7 @@ fn stage_budget(
             spec_budget,
             dcp_size,
             prefill_chunk,
+            prefill_overlap,
             snapshot_slots,
             share,
             card.total_vram_bytes,
@@ -486,12 +488,14 @@ fn stage_budget(
 ///   sequence cannot carry stays unmet here and fails in the plan's capacity check.
 /// - Without it, the context is what remains after the default count (the model's own context at
 ///   most): there is no request to protect, so the slots are reserved first.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_pp_stages(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
     spec_budget: SpecBudget<'_>,
     dcp_size: usize,
     prefill_chunk: usize,
+    prefill_overlap: bool,
     prefix_ratio: f32,
     cards: &[StageCard],
 ) -> Result<(PpStagePlan, VramBudget, usize)> {
@@ -506,6 +510,7 @@ pub(crate) fn plan_pp_stages(
             spec_budget,
             dcp_size,
             prefill_chunk,
+            prefill_overlap,
             prefix_ratio,
             cards,
             snapshot_slots,
@@ -560,6 +565,7 @@ fn plan_stages(
     spec_budget: SpecBudget<'_>,
     dcp_size: usize,
     prefill_chunk: usize,
+    prefill_overlap: bool,
     prefix_ratio: f32,
     cards: &[StageCard],
     snapshot_slots: usize,
@@ -583,6 +589,7 @@ fn plan_stages(
             spec_budget,
             dcp_size,
             prefill_chunk,
+            prefill_overlap,
             prefix_ratio,
             snapshot_slots,
             share_of(first_layer, num_layers, stage),
