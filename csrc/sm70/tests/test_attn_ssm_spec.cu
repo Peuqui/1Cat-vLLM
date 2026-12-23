@@ -1273,12 +1273,18 @@ bool run_flash_hmma_prefill_bench(OnecatSession sess, OnecatStream st,
 }
 
 bool run_paged_attn_gqa_verify_case(
-    OnecatSession sess, OnecatStream st, const char* label,
-    int32_t num_q_heads, int32_t num_kv_heads, int32_t head_dim,
-    int32_t block_size, const std::vector<int32_t>& q_lens,
-    const std::vector<int32_t>& kv_lens, int32_t sliding_window,
-    OnecatKvCodec codec, bool with_workspace, bool with_gate) {
+    OnecatSession sess, OnecatStream st, const char* label, int32_t num_q_heads,
+    int32_t num_kv_heads, int32_t head_dim, int32_t block_size,
+    const std::vector<int32_t>& q_lens, const std::vector<int32_t>& kv_lens,
+    int32_t sliding_window, OnecatKvCodec codec, bool with_workspace,
+    bool with_gate, bool misaligned_q = false, bool misaligned_out = false,
+    double max_err_bound = 5e-3, bool causal = true,
+    bool fp8_nan = false) {
   const int32_t num_seqs = static_cast<int32_t>(q_lens.size());
+  // `misaligned_*`: Q / the output start one half past an allocation (2-byte
+  // aligned pointer).
+  const size_t q_off = misaligned_q ? 1u : 0u;
+  const size_t out_off = misaligned_out ? 1u : 0u;
   std::vector<int32_t> q_start(num_seqs + 1, 0);
   int32_t max_q_len = 0;
   int32_t max_kv_len = 0;
@@ -1368,13 +1374,32 @@ bool run_paged_attn_gqa_verify_case(
             static_cast<double>(host_fp8_e4m3fn_to_f32(vb)) * h_vs[sh];
       }
     }
+    if (fp8_nan) {
+      // One NaN byte (0x7F / 0xFF), which counts as zero, in two of the eight
+      // 32-byte loads of every head token: the first and the last of the
+      // eight. Over 32 tokens it visits both 16-byte halves of the load, all
+      // four words and all four byte positions, in K and, shifted, in V.
+      const auto put_nan = [&](std::vector<uint8_t>& bytes,
+                               std::vector<double>& deq, size_t sh, size_t t) {
+        const size_t d =
+            ((t >> 4) & 1u) * 128u + (t & 3u) * 4u + ((t >> 2) & 3u);
+        for (const size_t idx : {sh * head_dim + d, sh * head_dim + d + 112u}) {
+          bytes[idx] = ((t ^ (t >> 2)) & 1u) ? 0xFF : 0x7F;
+          deq[idx] = 0.0;
+        }
+      };
+      for (size_t sh = 0; sh < sh_elems; ++sh) {
+        put_nan(h_kc_bytes, h_k_deq, sh, sh / num_kv_heads);
+        put_nan(h_vc_bytes, h_v_deq, sh, sh / num_kv_heads + 7u);
+      }
+    }
   }
 
   const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
   auto ref = cpu_paged_attention_ref(
       h_q, h_k_deq, h_v_deq, h_bt, kv_lens, q_start, num_seqs, max_blocks,
       num_q_heads, num_kv_heads, head_dim, block_size, sliding_window, scale,
-      true);
+      causal);
   if (with_gate) {
     for (size_t i = 0; i < ref.size(); ++i) {
       const double g = static_cast<double>(__half2float(h_gate[i]));
@@ -1382,7 +1407,9 @@ bool run_paged_attn_gqa_verify_case(
     }
   }
 
-  DevBuf<__half> d_q(sess, h_q.size());
+  std::vector<__half> h_q_dev(q_off, __float2half(0.0f));
+  h_q_dev.insert(h_q_dev.end(), h_q.begin(), h_q.end());
+  DevBuf<__half> d_q(sess, h_q_dev.size());
   DevBuf<__half> d_gate(sess, h_gate.size());
   DevBuf<uint8_t> d_kc(sess, h_kc_bytes.size());
   DevBuf<uint8_t> d_vc(sess, h_vc_bytes.size());
@@ -1391,11 +1418,11 @@ bool run_paged_attn_gqa_verify_case(
   DevBuf<int32_t> d_bt(sess, h_bt.size());
   DevBuf<int32_t> d_sl(sess, kv_lens.size());
   DevBuf<int32_t> d_qs(sess, q_start.size());
-  DevBuf<__half> d_out(sess, h_q.size());
+  DevBuf<__half> d_out(sess, h_q.size() + out_off);
   const size_t ws_bytes = with_workspace ? (8u * 1024u * 1024u) : 0u;
   DevBuf<uint8_t> d_ws(sess, ws_bytes);
 
-  CHECK_TRUE(d_q.upload(h_q, st), "upload q");
+  CHECK_TRUE(d_q.upload(h_q_dev, st), "upload q");
   if (with_gate) CHECK_TRUE(d_gate.upload(h_gate, st), "upload gate");
   CHECK_TRUE(d_kc.upload(h_kc_bytes, st), "upload kc");
   CHECK_TRUE(d_vc.upload(h_vc_bytes, st), "upload vc");
@@ -1406,7 +1433,7 @@ bool run_paged_attn_gqa_verify_case(
   CHECK_TRUE(d_qs.upload(q_start, st), "upload qs");
 
   OnecatPagedAttnDesc desc{};
-  desc.q = d_q.ptr;
+  desc.q = d_q.ptr + q_off;
   desc.k_cache = d_kc.ptr;
   desc.v_cache = d_vc.ptr;
   desc.k_scales = (codec == ONECAT_KV_FP16) ? nullptr : d_ks.ptr;
@@ -1414,7 +1441,7 @@ bool run_paged_attn_gqa_verify_case(
   desc.block_table = d_bt.ptr;
   desc.seq_lens = d_sl.ptr;
   desc.query_start_loc = d_qs.ptr;
-  desc.output = d_out.ptr;
+  desc.output = d_out.ptr + out_off;
   desc.workspace = with_workspace ? d_ws.ptr : nullptr;
   desc.workspace_bytes = ws_bytes;
   desc.num_seqs = num_seqs;
@@ -1429,7 +1456,7 @@ bool run_paged_attn_gqa_verify_case(
   desc.sliding_window = sliding_window;
   desc.softmax_scale = scale;
   desc.kv_codec = codec;
-  desc.is_causal = true;
+  desc.is_causal = causal;
 
   if (with_gate) {
     CHECK_OK(onecat_paged_attention_gated_fp16(sess, &desc, d_gate.ptr, st));
@@ -1439,14 +1466,118 @@ bool run_paged_attn_gqa_verify_case(
 
   std::vector<__half> h_out;
   CHECK_TRUE(d_out.download(h_out, st), "download gqa_verify out");
-  std::vector<double> got(h_out.size());
-  for (size_t i = 0; i < h_out.size(); ++i) got[i] = __half2float(h_out[i]);
+  std::vector<double> got(h_out.size() - out_off);
+  for (size_t i = 0; i < got.size(); ++i)
+    got[i] = __half2float(h_out[i + out_off]);
 
   const double cos_sim = cosine_similarity(got, ref);
   const double mad = max_abs_diff(got, ref);
   std::printf("       %-42s cos=%.6f max_err=%.3e\n", label, cos_sim, mad);
   CHECK_TRUE(cos_sim >= 0.9999, "gqa_verify cosine >= 0.9999");
-  CHECK_TRUE(mad < 5e-3, "gqa_verify max abs diff < 5e-3");
+  CHECK_TRUE(mad < max_err_bound, "gqa_verify max abs diff within bound");
+  return true;
+}
+
+// head_dim 256 grouped decode / verify, every row tile of the 2-CTA path (8, 16,
+// 32 and 48 rows; on Turing the kernels of paged_attn_decode_2cta_sm75.cu):
+// ratios 4 to 8, rows not divisible by 8 or 16, two query tiles (of one KV head
+// and of several), tail prefill, KV lengths around the 32-key tile and shorter
+// than one split tile (empty splits), several sequences with an empty one and
+// with an empty KV, sliding window, non-causal, gate, one split without
+// workspace, Q and output only 2-byte aligned. The error bound is wider for a KV below 64 keys, where single
+// FP16 probabilities round more coarsely. Every shape runs a second time with
+// FP8 KV that holds NaN bytes.
+bool test_paged_gqa_decode_d256(OnecatSession sess, OnecatStream st) {
+  std::printf("[RUN ] test_paged_gqa_decode_d256\n");
+  struct Case {
+    const char* label;
+    int32_t q_heads, kv_heads, block_size;
+    std::vector<int32_t> q_lens, kv_lens;
+    int32_t window;
+    bool workspace, gate, odd_out, causal;
+    bool odd_q = false;
+  };
+  const Case cases[] = {
+      {"H=8/1 q2 (16) kv=4097+g", 8, 1, 16, {2}, {4097}, 0, true, true, false,
+       true},
+      {"H=12/2 q2 (12) kv=33", 12, 2, 16, {2}, {33}, 0, true, false, false,
+       true},
+      {"H=12/2 q2 (12) kv=1000+g", 12, 2, 64, {2}, {1000}, 0, true, true, false,
+       true},
+      {"H=12/2 q4 (24) kv=5000", 12, 2, 16, {4}, {5000}, 0, true, false, false,
+       true},
+      {"H=8/1 q2 (16) kv=3000+g", 8, 1, 32, {2}, {3000}, 0, true, true, false,
+       true},
+      {"H=8/1 q4 (32) kv=2048", 8, 1, 16, {4}, {2048}, 0, true, false, false,
+       true},
+      {"H=8/1 q8 (64) kv=3001+g", 8, 1, 16, {8}, {3001}, 0, true, true, false,
+       true},
+      {"H=12/2 q8 (48) kv=700", 12, 2, 16, {8}, {700}, 0, true, false, false,
+       true},
+      {"H=6/1 q9 tail (54) kv=1030", 6, 1, 16, {9}, {1030}, 0, true, false,
+       false, true},
+      {"H=5/1 q2 (10) kv=2", 5, 1, 16, {2}, {2}, 0, true, false, false, true},
+      {"H=32/4 q2 (16) kv=31+g", 32, 4, 16, {2}, {31}, 0, true, true, false,
+       true},
+      {"H=6/1 q3 (18) kv=17", 6, 1, 16, {3}, {17}, 0, true, false, false, true},
+      {"H=6/1 q={2,0,5} kv={700,64,1501}+g", 6, 1, 16, {2, 0, 5},
+       {700, 64, 1501}, 0, true, true, false, true},
+      {"H=8/2 q={1,3} kv={260,4000}", 8, 2, 16, {1, 3}, {260, 4000}, 0, true,
+       false, false, true},
+      {"H=8/1 q4 (32) kv=2000 sw=256+g", 8, 1, 16, {4}, {2000}, 256, true, true,
+       false, true},
+      {"H=8/1 q3 (24) kv=900 non-causal", 8, 1, 16, {3}, {900}, 0, true, false,
+       false, false},
+      {"H=12/2 q2 (12) kv=777 no ws", 12, 2, 16, {2}, {777}, 0, false, false,
+       false, true},
+      {"H=8/1 q1 (8) kv=4097+g", 8, 1, 16, {1}, {4097}, 0, true, true,
+       false, true},
+      {"H=8/1 q1 (8) kv=1200 odd out no ws+g", 8, 1, 16, {1}, {1200}, 0, false,
+       true, true, true},
+      {"H=8/1 q2 (16) kv=1200 odd out", 8, 1, 16, {2}, {1200}, 0, true, false,
+       true, true},
+      {"H=4/1 q1 (4) kv=2100 odd Q", 4, 1, 16, {1}, {2100}, 0, true, false,
+       false, true, true},
+      {"H=12/2 q2 (12) kv=1100 odd Q", 12, 2, 16, {2}, {1100}, 0, true, false,
+       false, true, true},
+      {"H=8/1 q4 (32) kv=1300 odd Q+g", 8, 1, 16, {4}, {1300}, 0, true, true,
+       false, true, true},
+      {"H=12/2 q8 (48) kv=1500 odd Q", 12, 2, 16, {8}, {1500}, 0, true, false,
+       false, true, true},
+      {"H=8/1 q={2,1} kv={0,700}", 8, 1, 16, {2, 1}, {0, 700}, 0, true, false,
+       false, true},
+      {"H=8/1 q={2,4} kv={0,700} no ws+g", 8, 1, 16, {2, 4}, {0, 700}, 0, false,
+       true, false, true},
+      {"H=6/1 q={8,3} kv={0,90} no ws", 6, 1, 16, {8, 3}, {0, 90}, 0, false,
+       false, false, true},
+      {"H=16/2 q={8,5} (64) kv={1200,500}+g", 16, 2, 16, {8, 5}, {1200, 500}, 0,
+       true, true, false, true},
+  };
+  const struct {
+    OnecatKvCodec codec;
+    const char* name;
+    bool nan;
+  } codecs[] = {{ONECAT_KV_FP16, "FP16", false},
+                {ONECAT_KV_INT8_PER_TOKEN_HEAD, "INT8", false},
+                {ONECAT_KV_FP8_E4M3, "FP8", false},
+                {ONECAT_KV_FP8_E4M3, "FP8+NaN", true}};
+  int count = 0;
+  for (const Case& c : cases) {
+    for (const auto& codec : codecs) {
+      char label[96];
+      std::snprintf(label, sizeof(label), "D256 %s %s", codec.name, c.label);
+      const bool short_kv =
+          *std::max_element(c.kv_lens.begin(), c.kv_lens.end()) < 64;
+      if (!run_paged_attn_gqa_verify_case(
+              sess, st, label, c.q_heads, c.kv_heads, 256, c.block_size,
+              c.q_lens, c.kv_lens, c.window, codec.codec, c.workspace, c.gate,
+              c.odd_q, c.odd_out, short_kv ? 1e-3 : 1.5e-4, c.causal,
+              codec.nan))
+        return false;
+      ++count;
+    }
+  }
+  std::printf("[PASS] test_paged_gqa_decode_d256: %d cases\n", count);
   return true;
 }
 
@@ -7379,6 +7510,8 @@ int main(int argc, char** argv) {
       (argc > 1 && std::strcmp(argv[1], "--scatter-only") == 0);
   const bool gqa_window_only =
       (argc > 1 && std::strcmp(argv[1], "--gqa-window-only") == 0);
+  const bool gqa_d256_only =
+      (argc > 1 && std::strcmp(argv[1], "--gqa-d256-only") == 0);
   int32_t dev_count = 0;
   if (onecat_device_count(&dev_count) != ONECAT_OK || dev_count <= 0) {
     std::printf("[SKIP] No CUDA GPU detected; skipping test_attn_ssm_spec.\n");
@@ -7398,6 +7531,8 @@ int main(int argc, char** argv) {
     ok &= test_tq4_nc_kv_and_qsa_attention(sess, st);
   } else if (dcp_sparse_only) {
     ok &= test_dcp_token_sparse_mqa_d256(sess, st);
+  } else if (gqa_d256_only) {
+    ok &= test_paged_gqa_decode_d256(sess, st);
   } else if (scatter_only) {
     ok &= test_spec_scatter_draft_tokens_stepmajor(sess, st);
   } else if (gqa_window_only) {
@@ -7408,6 +7543,7 @@ int main(int argc, char** argv) {
     ok &= test_qk_norm_mrope_kv_write(sess, st);
     ok &= test_paged_attention_all(sess, st);
     ok &= test_paged_gqa_decode_window(sess, st);
+    ok &= test_paged_gqa_decode_d256(sess, st);
     ok &= test_qsa_index_score(sess, st);
     ok &= test_gdn_split_and_forward(sess, st);
     ok &= test_gdn_spec_verify(sess, st);
