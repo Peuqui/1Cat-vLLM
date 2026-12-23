@@ -5,10 +5,13 @@
 
 mod attn_res;
 mod dspark;
+mod dspark_graph;
 mod dspark_load;
 mod dspark_markov;
 mod forward;
 mod hicache;
+mod loop_blend;
+mod loop_blend_mode;
 mod loop_ctrl;
 mod moe;
 mod rel_attn;
@@ -38,6 +41,7 @@ use crate::blocks::{
 
 use self::attn_res::AttnResStackState;
 use self::dspark_load::Inkling2DSparkState;
+use self::loop_blend_mode::{LoopBlendMode, LoopBlendScratchConfig, configure_loop_blend_scratch};
 use self::swa_ring::SwaRingManager;
 use self::types::{AttnResBlend, Inkling2LayerWeights, LoopConfig, SConvStateStorage};
 use self::weights::resolve_weights;
@@ -96,6 +100,10 @@ pub struct Inkling2Rank {
     pub(super) vision: VisionBridge,
     attn_res_stack: Option<AttnResStackState>,
     dspark: Option<Inkling2DSparkState>,
+    /// Active speculative draft width `k` selected by the engine via `set_mtp_capture_width`
+    /// during multi-tier CUDA Graph warmup (B-2.2). Baked into each captured Draft/Verify tier;
+    /// read back through `active_capture_k()` (clamped to `[1, mtp_steps()]`).
+    pub(super) capture_spec_k: usize,
     pub(super) ngram_drafter: Option<NgramLookupDrafter>,
     sconv_states: Vec<SConvStateStorage>,
     pub(super) d_unit_q_start: DeviceBuffer,
@@ -115,6 +123,7 @@ pub struct Inkling2Rank {
     pub(super) d_ctrl_pair: DeviceBuffer,
     pub(super) d_ctrl_mid: DeviceBuffer,
     pub(super) d_ctrl_gf: DeviceBuffer,
+    loop_blend_mode: LoopBlendMode,
     pub(super) d_rel_k_in: DeviceBuffer,
     pub(super) d_rel_v_in: DeviceBuffer,
     pub(super) d_rel_r: DeviceBuffer,
@@ -245,7 +254,8 @@ impl Inkling2Rank {
             640 * 1024 * 1024
         } else {
             256 * 1024 * 1024
-        }) + (if has_loop { 192 * 1024 * 1024 } else { 0 });
+        }) + (if has_loop { 192 * 1024 * 1024 } else { 0 })
+            + VisionBridge::estimated_post_kv_workspace_bytes(&arena);
         let avail_kv_bytes = (plan.vram.kv_cache_bytes as usize).saturating_sub(
             weight_delta
                 .saturating_add(extra_scratch)
@@ -415,6 +425,10 @@ impl Inkling2Rank {
         )?;
 
         let vision = VisionBridge::from_arena(sess, &arena, hidden_size, stream)?;
+        let num_core_layers = resolved
+            .loop_cfg
+            .as_ref()
+            .map_or(0, |lc| lc.core_end.saturating_sub(lc.core_start));
         let attn_res_stack = if let Some(stack_w) = resolved.attn_res_stack {
             Some(AttnResStackState::alloc(
                 sess,
@@ -423,6 +437,7 @@ impl Inkling2Rank {
                 max_step_tokens,
                 hidden_size,
                 has_loop,
+                num_core_layers,
             )?)
         } else {
             None
@@ -497,13 +512,34 @@ impl Inkling2Rank {
             .loop_cfg
             .as_ref()
             .map_or(0, |lc| lc.gate_rank as usize);
-        let d_ctrl_pair = sess.alloc_buffer(if has_loop { 2 * hidden_buf_bytes } else { 0 })?;
-        let d_ctrl_mid = sess.alloc_buffer(if has_loop {
-            max_step_tokens * gate_rank * 2
-        } else {
-            0
-        })?;
-        let d_ctrl_gf = sess.alloc_buffer(if has_loop { 4 * hidden_buf_bytes } else { 0 })?;
+        // Sub-step 1B (ref only): resolve the replica-wide loop-blend mode and
+        // allocate its scratch group (fail-closed selection + OOM-only legacy
+        // retry + per-rank fallback logging live in loop_blend_mode.rs). `ref`
+        // reuses existing C ABI entry points, so this is ABI-neutral.
+        let loop_scratch = configure_loop_blend_scratch(
+            &LoopBlendScratchConfig {
+                selection: plan.loop_blend,
+                devices: &plan.devices,
+                has_loop,
+                hidden_size,
+                gate_rank,
+                hidden_buf_bytes,
+                max_step_tokens,
+                rank,
+            },
+            sess,
+        )?;
+        let (loop_blend_mode, loop_blend_fallback, loop_blend_decision_free_vram) = (
+            loop_scratch.mode,
+            loop_scratch.fallback,
+            loop_scratch.min_free_vram_bytes,
+        );
+        let (d_ctrl_pair, d_ctrl_mid, d_ctrl_gf, loop_blend_scratch_bytes) = (
+            loop_scratch.pair,
+            loop_scratch.mid,
+            loop_scratch.gf,
+            loop_scratch.scratch_bytes,
+        );
 
         let d_rel_k_in = sess.alloc_buffer(
             if resolved.has_separate_qkv_norms && attn_res_stack.is_none() {
@@ -597,28 +633,27 @@ impl Inkling2Rank {
         })?;
         let d_moe_out = sess.alloc_buffer(if has_moe { hidden_buf_bytes } else { 0 })?;
 
-        let largest_n = (2 * inter_local as usize)
-            .max(2 * q_dim_local + 2 * kv_dim_local)
-            .max(2 * sconv_cols)
-            .max(hidden_size as usize);
-        let largest_weight_fp16 = largest_n * (hidden_size as usize) * 2;
-        let moe_ws = if has_moe {
-            let tk = max_step_tokens * (resolved.max_moe_top_k as usize);
-            tk * (2 * inter_local as usize) * 2 + tk * (hidden_size as usize) * 2 + 16 * 1024 * 1024
-        } else {
-            0
-        };
-        let prefill_ws =
-            (largest_weight_fp16 + max_step_tokens * (2 * inter_local as usize) * 2 + 4096)
-                .max(moe_ws);
-        let workspace_bytes = prefill_ws.saturating_add(4 * 1024 * 1024).max(if has_moe {
-            128 * 1024 * 1024
-        } else {
-            64 * 1024 * 1024
-        });
+        let workspace_bytes = weights_helpers::compute_workspace_bytes(
+            hidden_size as usize,
+            inter_local as usize,
+            2 * q_dim_local + 2 * kv_dim_local,
+            sconv_cols,
+            max_step_tokens,
+            has_moe.then_some(resolved.max_moe_top_k as usize),
+        );
         let d_workspace = sess.alloc_buffer(workspace_bytes)?;
 
         ops_mem::stream_sync(stream)?;
+
+        // Sub-step 1A/1B scratch budget: make the allocated loop-blend and batched
+        // pass-message scratch plus the post-load KV capacity explicit per rank so the
+        // memory cost of `ref` + 1A is observable on every serving profile.
+        let pass_messages_scratch_bytes = attn_res_stack
+            .as_ref()
+            .map_or(0, |s| s.d_pass_messages_f32.len());
+        let pass_messages_max_tokens = attn_res_stack
+            .as_ref()
+            .map_or(0, |s| s.pass_messages_max_tokens);
 
         info!(
             rank,
@@ -629,6 +664,13 @@ impl Inkling2Rank {
             has_loop,
             has_rel_attn = resolved.has_rel_attn,
             has_attn_res_stack = attn_res_stack.is_some(),
+            loop_blend_selection = ?plan.loop_blend,
+            loop_blend_mode_resolved = ?loop_blend_mode,
+            loop_blend_fallback = ?loop_blend_fallback,
+            loop_blend_decision_free_vram_bytes = ?loop_blend_decision_free_vram,
+            loop_blend_scratch_bytes,
+            pass_messages_max_tokens,
+            pass_messages_scratch_bytes,
             moe_experts = resolved.max_moe_experts,
             moe_top_k = resolved.max_moe_top_k,
             unpadded_vocab_size,
@@ -655,6 +697,10 @@ impl Inkling2Rank {
             model_cfg.mrope_section,
             model_cfg.mrope_interleaved,
         );
+
+        // B-2.2: default the capture width to the widest DSpark tier; the engine overrides it via
+        // `set_mtp_capture_width` during multi-tier graph warmup.
+        let capture_spec_k = dspark.as_ref().map_or(0, |d| d.steps());
 
         Ok(Self {
             _arena: arena,
@@ -701,6 +747,7 @@ impl Inkling2Rank {
             vision,
             attn_res_stack,
             dspark,
+            capture_spec_k,
             ngram_drafter,
             sconv_states,
             d_unit_q_start,
@@ -718,6 +765,7 @@ impl Inkling2Rank {
             d_ctrl_pair,
             d_ctrl_mid,
             d_ctrl_gf,
+            loop_blend_mode,
             d_rel_k_in,
             d_rel_v_in,
             d_rel_r,

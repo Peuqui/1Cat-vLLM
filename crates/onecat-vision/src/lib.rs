@@ -81,6 +81,8 @@ pub use tower::{
 pub mod h3_image;
 pub use workspace::{EncodeTarget, VisionBufferViews, VisionWorkspace};
 
+pub mod h3_video;
+
 #[cfg(test)]
 mod glm_tower_layout_tests;
 #[cfg(test)]

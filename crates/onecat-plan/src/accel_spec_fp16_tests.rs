@@ -42,7 +42,7 @@ fn the_probe_counts_the_dense_fp16_projections_of_the_draft_rows() {
         json!({ "name": "dflash2.layers.0.mlp.gate_up_proj.weight_scale", "dtype": "fp16",
                 "layout": "row_major", "nbytes": 256 }),
     ]);
-    write_onecw_manifest(&dir.0.join("rank0.1cw"), tensors);
+    write_onecw_manifest(&dir.0.join("rank0.1cw"), &tensors);
     let probe = probe_onecw_pack(&dir.0).unwrap();
     let found = |projection: DraftRowProjection| {
         let found = probe.df_row_fp16[projection as usize];

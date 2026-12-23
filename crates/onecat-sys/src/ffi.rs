@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20322;
+pub const ONECAT_ABI_VERSION: u32 = 20323;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -330,6 +330,7 @@ pub struct OnecatCommSegmentRmsDesc {
     pub gate: *const c_void,
     pub norm_weight: *const c_void,
     pub modulation: *const c_void,
+    pub row_slots: *const i32,
     pub num_tokens: i32,
     pub hidden_size: i32,
     pub prefix: i32,
@@ -345,6 +346,7 @@ impl Default for OnecatCommSegmentRmsDesc {
             gate: std::ptr::null(),
             norm_weight: std::ptr::null(),
             modulation: std::ptr::null(),
+            row_slots: std::ptr::null(),
             num_tokens: 0,
             hidden_size: 0,
             prefix: 0,
@@ -2480,6 +2482,10 @@ pub struct OnecatQsaPreIndexDesc {
     pub rms_eps: f32,
     pub compute_q: bool,
     pub write_ring: bool,
+    /// 0 = FP16 rows, 1 = INT8 rows.
+    pub idx_codec: i32,
+    pub idx_shard_rank: i32,
+    pub idx_shard_count: i32,
 }
 
 impl Default for OnecatQsaPreIndexDesc {
@@ -2507,6 +2513,9 @@ impl Default for OnecatQsaPreIndexDesc {
             rms_eps: 0.0,
             compute_q: false,
             write_ring: false,
+            idx_codec: 0,
+            idx_shard_rank: 0,
+            idx_shard_count: 0,
         }
     }
 }
@@ -2678,6 +2687,10 @@ pub struct OnecatQsaFusedPrepDesc {
     pub rms_eps: f32,
     pub gemma_norm: bool,
     pub compute_q: bool,
+    /// 0 = FP16 rows, 1 = INT8 rows.
+    pub idx_codec: i32,
+    pub idx_shard_rank: i32,
+    pub idx_shard_count: i32,
 }
 
 impl Default for OnecatQsaFusedPrepDesc {
@@ -2713,6 +2726,62 @@ impl Default for OnecatQsaFusedPrepDesc {
             rms_eps: 0.0,
             gemma_norm: false,
             compute_q: false,
+            idx_codec: 0,
+            idx_shard_rank: 0,
+            idx_shard_count: 0,
+        }
+    }
+}
+
+/// One step of page selection on a tensor-parallel shard of the QSA index.
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatQsaShardSelectDesc {
+    pub q_idx: *const c_void,
+    pub k_idx_shard: *const c_void,
+    pub block_table: *const i32,
+    pub token_to_seq: *const i32,
+    pub query_positions: *const i32,
+    pub seq_lens: *const i32,
+    pub seq_lens_cb: *const i32,
+    pub scores: *mut f32,
+    pub local_pairs: *mut c_void,
+    pub gathered_pairs: *const c_void,
+    pub out_topk_pages: *mut i32,
+    pub num_seqs: i32,
+    pub num_rows: i32,
+    pub max_pages: i32,
+    pub block_size: i32,
+    pub topk_num_pages: i32,
+    pub min_sparse_kv_len: i32,
+    pub shard_rank: i32,
+    pub shard_count: i32,
+    pub idx_codec: i32,
+}
+
+impl Default for OnecatQsaShardSelectDesc {
+    fn default() -> Self {
+        Self {
+            q_idx: std::ptr::null(),
+            k_idx_shard: std::ptr::null(),
+            block_table: std::ptr::null(),
+            token_to_seq: std::ptr::null(),
+            query_positions: std::ptr::null(),
+            seq_lens: std::ptr::null(),
+            seq_lens_cb: std::ptr::null(),
+            scores: std::ptr::null_mut(),
+            local_pairs: std::ptr::null_mut(),
+            gathered_pairs: std::ptr::null(),
+            out_topk_pages: std::ptr::null_mut(),
+            num_seqs: 0,
+            num_rows: 0,
+            max_pages: 0,
+            block_size: 0,
+            topk_num_pages: 0,
+            min_sparse_kv_len: 0,
+            shard_rank: 0,
+            shard_count: 0,
+            idx_codec: 0,
         }
     }
 }
@@ -6541,6 +6610,7 @@ crate::onecat_ffi_dispatch! {
     pub fn onecat_session_comm_stream(sess: OnecatSession) -> OnecatStream;
     pub fn onecat_session_bind_thread(sess: OnecatSession) -> OnecatStatus;
     pub fn onecat_session_sync(sess: OnecatSession) -> OnecatStatus;
+    pub fn onecat_session_set_exec_sm_cap(sess: OnecatSession, max_sms: i32) -> OnecatStatus;
     pub fn onecat_stream_create(
         sess: OnecatSession,
         high_priority: i32,
@@ -6633,6 +6703,11 @@ crate::onecat_ffi_dispatch! {
     pub fn onecat_pinned_ring_sync_all(ring: OnecatPinnedRing) -> OnecatStatus;
     pub fn onecat_pinned_alloc(out_ptr: *mut *mut c_void, bytes: usize) -> OnecatStatus;
     pub fn onecat_pinned_free(ptr: *mut c_void) -> OnecatStatus;
+    pub fn onecat_pinned_alloc_prefault(
+        device_id: i32,
+        out_ptr: *mut *mut c_void,
+        bytes: usize,
+    ) -> OnecatStatus;
     pub fn onecat_graph_cache_create(
         sess: OnecatSession,
         out_cache: *mut OnecatGraphCache,
@@ -7713,6 +7788,19 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatQsaFusedPrepDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_qsa_shard_select_score(
+        sess: OnecatSession,
+        desc: *const OnecatQsaShardSelectDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_qsa_shard_select_local(
+        desc: *const OnecatQsaShardSelectDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_qsa_shard_select_merge(
+        desc: *const OnecatQsaShardSelectDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_qsa_qk_norm_rope_kv_write_and_pre_index_quant(
         desc: *const OnecatQsaFusedPrepDesc,
         kv_codec: OnecatKvCodec,
@@ -8405,6 +8493,13 @@ crate::onecat_ffi_dispatch! {
         k: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_spec_scatter_draft_tokens_stepmajor(
+        draft_ids: *const i32,
+        ver_tokens: *mut i32,
+        num_seqs: i32,
+        k: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_spec_markov_step_local_argmax_bf16(
         desc: *const OnecatSpecMarkovDesc,
         stream: OnecatStream,
@@ -8790,6 +8885,165 @@ crate::onecat_ffi_dispatch! {
         layer: *const OnecatTieredKvLayerDesc,
         virtual_block_ids: *const i32,
         num_blocks: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+}
+
+// --- ops_vision.h (AV VAE & Indexed Segment Modulation) ---
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatTemporalGnSiluDesc {
+    pub input: *const c_void,
+    pub gamma: *const c_void,
+    pub beta: *const c_void,
+    pub output: *mut c_void,
+    pub num_frames: i32,
+    pub spatial_size: i32,
+    pub channels: i32,
+    pub num_groups: i32,
+    pub eps: f32,
+    pub apply_silu: bool,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatPad3dIm2colDesc {
+    pub input: *const c_void,
+    pub output: *mut c_void,
+    pub in_t: i32,
+    pub in_h: i32,
+    pub in_w: i32,
+    pub channels: i32,
+    pub kt: i32,
+    pub kh: i32,
+    pub kw: i32,
+    pub stride_t: i32,
+    pub stride_h: i32,
+    pub stride_w: i32,
+    pub pad_t_front: i32,
+    pub pad_h_top: i32,
+    pub pad_h_bottom: i32,
+    pub pad_w_left: i32,
+    pub pad_w_right: i32,
+    pub out_row_start: i32,
+    pub out_row_count: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatAudioConv1dDesc {
+    pub input: *const f32,
+    pub weight: *const f32,
+    pub bias: *const f32,
+    pub output: *mut f32,
+    pub workspace: *mut f32,
+    pub workspace_bytes: usize,
+    pub batch: i32,
+    pub in_channels: i32,
+    pub out_channels: i32,
+    pub in_len: i32,
+    pub kernel_size: i32,
+    pub stride: i32,
+    pub dilation: i32,
+    pub pad_left: i32,
+    pub pad_right: i32,
+    pub groups: i32,
+    pub replicate_pad: bool,
+    pub residual_add: bool,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatAudioConvTranspose1dDesc {
+    pub input: *const f32,
+    pub weight: *const f32,
+    pub bias: *const f32,
+    pub output: *mut f32,
+    pub workspace: *mut f32,
+    pub workspace_bytes: usize,
+    pub batch: i32,
+    pub in_channels: i32,
+    pub out_channels: i32,
+    pub in_len: i32,
+    pub kernel_size: i32,
+    pub stride: i32,
+    pub pad_left: i32,
+    pub pad_right: i32,
+    pub pre_replicate_pad: i32,
+    pub groups: i32,
+    pub output_scale: f32,
+}
+
+crate::onecat_ffi_dispatch! {
+    pub fn onecat_vision_indexed_segment_rms(
+        x: *const c_void,
+        gamma: *const c_void,
+        modulation: *const c_void,
+        row_slots: *const i32,
+        y: *mut c_void,
+        rows: i32,
+        width: i32,
+        slot_stride_vecs: i32,
+        eps: f32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_vision_scatter_rows_fp16(
+        src: *const c_void,
+        dst_indices: *const i32,
+        dst: *mut c_void,
+        num_rows: i32,
+        dst_rows: i32,
+        hidden_size: i32,
+        accumulate: bool,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_vision_temporal_gn_silu_fp16(
+        desc: *const OnecatTemporalGnSiluDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_vision_pad3d_im2col_fp16(
+        desc: *const OnecatPad3dIm2colDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_audio_conv1d_f32(
+        sess: OnecatSession,
+        desc: *const OnecatAudioConv1dDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_audio_conv_transpose1d_f32(
+        sess: OnecatSession,
+        desc: *const OnecatAudioConvTranspose1dDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_audio_snake_f32(
+        input: *const f32,
+        alpha: *const f32,
+        beta: *const f32,
+        output: *mut f32,
+        batch: i32,
+        channels: i32,
+        length: i32,
+        log_scale: bool,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_audio_axpby_f32(
+        y: *mut f32,
+        x: *const f32,
+        numel: i64,
+        a: f32,
+        b: f32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_vision_tail_query_sdpa_fp16(
+        qkv: *const c_void,
+        rope: *const f32,
+        out_tail: *mut c_void,
+        seq: i32,
+        tail_queries: i32,
+        heads: i32,
+        dim: i32,
+        pairs: i32,
+        eps: f32,
         stream: OnecatStream,
     ) -> OnecatStatus;
 }

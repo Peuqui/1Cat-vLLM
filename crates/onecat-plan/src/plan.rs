@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Pure deterministic SM70ExecutionPlan resolver.
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 use onecat_ops::{BackendInfo, DeviceInfo};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -19,6 +19,7 @@ use crate::host_kv_budget::{HostKvPlan, resolve_host_kv_plan};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::pp_stages::{PpStagePlan, stage_cards};
+use crate::qwen4_rope::Qwen4Rope;
 use crate::scheduler_config::SchedulerPolicyConfig;
 use crate::spec_drafter::{DrafterPlan, SpecBudget};
 use crate::stage_layout::StageLayout;
@@ -46,6 +47,8 @@ pub struct KernelSelection {
     pub sampler: String,
 }
 
+pub use crate::inkling2_layout::LoopBlendSelection;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SM70ExecutionPlan {
     pub model_family: ModelFamily,
@@ -63,6 +66,9 @@ pub struct SM70ExecutionPlan {
     pub kv_codec: KvCodecKind,
     pub block_size: usize,
     pub max_context: usize,
+    /// Static Qwen4 position policy; `None` keeps the parsed model config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qwen4_rope: Option<Qwen4Rope>,
     pub max_concurrency: usize,
     pub prefill_chunk: usize,
     pub enable_cudagraph: bool,
@@ -95,10 +101,15 @@ pub struct SM70ExecutionPlan {
     pub scheduler: SchedulerPolicyConfig,
     /// Layer split and KV capacity of every pipeline stage; `None` without pipeline parallelism.
     pub pp_stages: Option<PpStagePlan>,
+    #[serde(default)]
+    pub loop_blend: LoopBlendSelection,
 }
 
 #[path = "plan_entry.rs"]
 mod entry;
+#[path = "plan_widths.rs"]
+mod widths;
+use widths::check_stage_widths;
 
 impl SM70ExecutionPlan {
     /// Like `resolve_with_scheduler_config`, for the native backend library described by `backend`
@@ -113,6 +124,8 @@ impl SM70ExecutionPlan {
         backend: &BackendInfo,
     ) -> Result<Self> {
         scheduler.validate_for_stages(config.pp_size())?;
+        // Fixed before any capacity decision so every KV backend gets the same positions.
+        let qwen4_rope = model_cfg.resolve_qwen4_rope(config.max_context)?;
         if config.pp_size() > 1 && !model_cfg.family.supports_pipeline_parallel() {
             bail!(
                 "pipeline parallelism (pp_size={}) is not supported for model family {} (use pp_size=1)",
@@ -196,6 +209,16 @@ impl SM70ExecutionPlan {
         // because every stage plans the whole pipeline.
         let own_cards = config.stage_devices();
         for info in &selected_hw {
+            let gpu_arch =
+                crate::backend::ArchBackend::from_compute_capability(info.sm_major, info.sm_minor);
+            if scheduler.qsa_index.is_sharded()
+                && gpu_arch != Some(crate::backend::ArchBackend::Sm70)
+            {
+                bail!(
+                    "--qsa-index {} requires SM70 on all selected devices",
+                    scheduler.qsa_index.as_str()
+                );
+            }
             if own_cards.contains(&info.device_id)
                 && let Some(reason) = backend_mismatch(backend, info)
             {
@@ -321,6 +344,17 @@ impl SM70ExecutionPlan {
                  (repack without --dflash2-dir)"
             );
         }
+        let pack_dir = if config.pack_dir.as_os_str().is_empty() {
+            &model_cfg.sources.pack_dir
+        } else {
+            &config.pack_dir
+        };
+        model_cfg.check_qsa_index(
+            crate::accel::probe_onecw_pack(pack_dir),
+            scheduler.qsa_index,
+            config.tp_size(),
+            config.block_size,
+        )?;
         // A fixed-layout family reports the codec it really stores instead of echoing the flag.
         let kv_codec = model_cfg.family.resolve_kv_codec(config.kv_codec)?;
         // Rank init drops a requested L2 HiCache budget for a family without host offload, so
@@ -442,9 +476,7 @@ impl SM70ExecutionPlan {
             1
         };
 
-        // 5. Exact per-rank VRAM budget, Mini-PD Prefill Lane, and VRAM-aware default concurrency
-        //    (`config.max_concurrency == 0` auto-sizes down from 64 only when tight VRAM would
-        //    starve context or GDN prefix snapshots; explicit `--max-concurrency N` is honored).
+        // 5. Exact per-rank VRAM budget, Mini-PD Prefill Lane, and VRAM-aware concurrency.
         let first = selected_hw[0];
         let drafter = (mtp_steps > 0)
             .then(|| resolve_glm_drafter(config, model_cfg))
@@ -462,9 +494,10 @@ impl SM70ExecutionPlan {
             crate::lane_policy::LanePolicy {
                 nvlink_full_mesh,
                 compact: scheduler.compact_prefill_lane,
+                enabled: scheduler.prefill_lane,
             },
             spec_budget,
-            scheduler.prefix_state_vram_ratio,
+            (scheduler.prefix_state_vram_ratio, scheduler.qsa_index),
             dcp_size,
             scheduler.prefill_overlap_min_tokens > 0,
             min_total_vram,
@@ -546,6 +579,7 @@ impl SM70ExecutionPlan {
             pack_probe,
             vram.kv_cache_bytes,
             vram.num_kv_blocks,
+            scheduler.qsa_index,
         );
         let mtp_kv_layers_est = if mtp_steps > 0 {
             pack_probe
@@ -583,7 +617,7 @@ impl SM70ExecutionPlan {
         let (l2_host_slots, l2_host_bytes_per_rank, l2_auto_enabled) = resolve_l2_state_pool_budget(
             state_kind,
             model_cfg.family.supports_l2_state_offload(),
-            model_cfg.family.supports_l2_hicache(),
+            model_cfg.family.supports_l2_hicache() && !host_kv.active_sparse_enabled(),
             config.enable_prefix_cache,
             host_slot_bytes,
             config.tp_size(),
@@ -672,6 +706,7 @@ impl SM70ExecutionPlan {
             kv_codec,
             block_size: config.block_size,
             max_context: resolved_max_context,
+            qwen4_rope,
             max_concurrency: resolved_max_concurrency,
             prefill_chunk: resolved_prefill_chunk,
             enable_cudagraph: config.enable_cudagraph,
@@ -693,76 +728,16 @@ impl SM70ExecutionPlan {
             prefix_state,
             scheduler,
             pp_stages,
+            loop_blend: LoopBlendSelection::Auto,
         })
     }
-}
-
-/// Fails unless every stage width can shard the model. For stages of different widths the error
-/// names the first stage that cannot.
-fn check_stage_widths(config: &EngineConfig, model_cfg: &ModelConfig) -> Result<()> {
-    if let Some(tp) = config.stage_layout.uniform_width() {
-        return check_tp_width(model_cfg, tp);
-    }
-    for (stage, &tp) in config.stage_layout.widths().iter().enumerate() {
-        check_tp_width(model_cfg, tp)
-            .map_err(|err| anyhow!("pipeline stage {stage} (TP{tp}): {err}"))?;
-    }
-    Ok(())
-}
-
-/// Fails unless a stage of `tp` cards can shard the model: attention heads, KV heads (or their
-/// replication), GDN heads and the dense intermediate size must divide by `tp`.
-fn check_tp_width(model_cfg: &ModelConfig, tp: usize) -> Result<()> {
-    if !model_cfg.num_attention_heads.is_multiple_of(tp) {
-        bail!(
-            "num_attention_heads ({}) not divisible by tp_size ({tp})",
-            model_cfg.num_attention_heads
-        );
-    }
-    if model_cfg.num_key_value_heads >= tp {
-        if !model_cfg.num_key_value_heads.is_multiple_of(tp) {
-            bail!(
-                "num_key_value_heads ({}) not divisible by tp_size ({tp})",
-                model_cfg.num_key_value_heads
-            );
-        }
-    } else if !tp.is_multiple_of(model_cfg.num_key_value_heads) {
-        bail!(
-            "tp_size ({tp}) not divisible by num_key_value_heads ({})",
-            model_cfg.num_key_value_heads
-        );
-    }
-    if model_cfg.num_gdn_layers() > 0
-        && (!model_cfg.linear_num_key_heads.is_multiple_of(tp)
-            || !model_cfg.linear_num_value_heads.is_multiple_of(tp))
-    {
-        bail!(
-            "GDN heads (k={}, v={}) not divisible by tp_size ({tp})",
-            model_cfg.linear_num_key_heads,
-            model_cfg.linear_num_value_heads
-        );
-    }
-    if model_cfg.num_experts == 0 && !model_cfg.intermediate_size.is_multiple_of(tp) {
-        bail!(
-            "intermediate_size ({}) not divisible by tp_size ({tp})",
-            model_cfg.intermediate_size
-        );
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 #[path = "plan_backend_tests.rs"]
 mod backend_tests;
-/// Test helper: plan for V100 fixtures on the sm_70 backend library, whatever library is linked.
 #[cfg(test)]
-pub(crate) fn resolve_on_volta(
-    config: &EngineConfig,
-    hw_infos: &[DeviceInfo],
-    model_cfg: &ModelConfig,
-) -> Result<SM70ExecutionPlan> {
-    SM70ExecutionPlan::resolve_for_arch(ArchBackend::Sm70, config, hw_infos, model_cfg)
-}
+pub(crate) use backend_tests::{resolve_on_volta, resolve_on_volta_with};
 
 #[cfg(test)]
 #[path = "plan_tests.rs"]

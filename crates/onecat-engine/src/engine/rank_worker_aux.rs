@@ -9,14 +9,14 @@ use onecat_models::blocks::TIERED_OVERFLOW_GRAPH_BIT;
 use onecat_models::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, StepInput, spec_graph_key,
 };
-use onecat_ops::OnecatStream;
+use onecat_ops::{OnecatStream, stream_sync};
 use onecat_plan::SpecAccelPolicy;
 
 use super::super::rank_worker_init::{
     ActiveRankState, RankCtx, capture_decode_bucket_lockstep, capture_mtp_bucket_lockstep,
 };
 use super::super::submit::build_ngram_seed_step;
-use super::super::types::StepDispatch;
+use super::super::types::{StepDispatch, WorkerResult};
 
 /// Runs a potentially driver-synchronizing operation (e.g. `cudaMalloc`, `cudaFree`,
 /// `cudaMallocHost`, `cudaFreeHost`) in TP lockstep so no rank takes `libcuda`'s process-global
@@ -207,6 +207,30 @@ pub(super) fn resolve_mtp_graph_bucket(
     }))
 }
 
+pub(super) fn execute_state_slab_to_hicache_handoff_lockstep(
+    ctx: &RankCtx,
+    st: &mut ActiveRankState,
+    evict_ops: &[HiCacheEvictOp],
+) -> Result<()> {
+    if !evict_ops.iter().any(|op| op.src_state_slab_slot.is_some()) {
+        return Ok(());
+    }
+    let (Some(hc), Some(slab)) = (&mut st.hicache_host, &st.state_slab) else {
+        return Ok(());
+    };
+    if hc.needs_state_slab_capture_alloc(evict_ops) {
+        run_lockstep_cuda_alloc(
+            ctx.world_size,
+            &ctx.graph_barrier,
+            &ctx.lockstep_failed_gen,
+            &mut st.lockstep_gen,
+            || hc.capture_state_slab_snapshots(slab, evict_ops),
+        )
+    } else {
+        hc.capture_state_slab_snapshots(slab, evict_ops)
+    }
+}
+
 pub(super) fn execute_state_l2_demotes_lockstep(
     ctx: &RankCtx,
     st: &mut ActiveRankState,
@@ -357,8 +381,29 @@ pub(super) fn run_mtp_prefill_sync(
     if save_after_mtp {
         st.runner.save_gdn_states(&step.save_gdn_copies, stream)?;
     }
+    let mut saves = step.save_gdn_copies.clone();
+    saves.extend(step.split_save.map(|(src, dst, _)| (src, dst)));
     st.runner
-        .draft_prefix_sync(&step.input, &step.save_gdn_copies, false, stream)
+        .draft_prefix_sync(&step.input, &saves, false, stream)
+}
+
+pub(super) fn execute_rank_embed_chunk(
+    ctx: &RankCtx,
+    st: &mut ActiveRankState,
+    step: &StepInput,
+    hicache_evict_ops: &[HiCacheEvictOp],
+    stream: OnecatStream,
+) -> Result<WorkerResult> {
+    if st.overlap.in_flight_slot.is_some() {
+        st.overlap.drain_streams(stream)?;
+    }
+    execute_state_slab_to_hicache_handoff_lockstep(ctx, st, hicache_evict_ops)?;
+    execute_hicache_lockstep(ctx, st, hicache_evict_ops, &[], stream)?;
+    let hidden = st
+        .runner
+        .embed_step(&ctx.sess, ctx.comm.as_ref(), step, stream)?;
+    stream_sync(stream)?;
+    Ok(WorkerResult::EmbedHidden(hidden))
 }
 
 #[cfg(test)]

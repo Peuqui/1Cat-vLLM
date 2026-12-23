@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::config::KvCodecKind;
 use crate::model_config::{ModelConfig, ModelFamily};
+use crate::qsa_index::{QSA_INDEX_DIM, QsaIndexMode};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const MIN_L1_HOT_BLOCKS: usize = 256;
@@ -39,7 +40,8 @@ pub struct HostKvPlan {
     pub total_host_ram_bytes: u64,
     /// Per-rank active sparse host KV budget (bytes; 0 unless `UnifiedActiveSparse`).
     pub active_host_bytes_per_rank: u64,
-    /// Per-rank L2 Prefix/Session HiCache budget (bytes).
+    /// Per-rank L2 Prefix/Session HiCache budget (bytes). In `UnifiedActiveSparse` it holds
+    /// prefix states only, see [`HostKvPlan::prefix_kv_bytes_per_rank`].
     pub prefix_hicache_bytes_per_rank: u64,
     /// Total planned virtual KV blocks (L1 + overflow) across all DCP shards.
     pub total_virtual_blocks: usize,
@@ -59,6 +61,21 @@ impl HostKvPlan {
     pub fn active_sparse_enabled(&self) -> bool {
         self.mode == HostKvTierMode::UnifiedActiveSparse
             && self.total_virtual_blocks > self.l1_hot_virtual_blocks
+    }
+
+    /// The part of the budget that may hold copies of evicted KV blocks: none when the KV pool
+    /// itself is backed by host RAM (`host_backed`, what the runner really built). The plan only
+    /// estimates that: when the runner finds the GPU pool as large and keeps it there, the share
+    /// planned for the host-backed pool is free, and the copies get it.
+    #[inline]
+    pub fn prefix_kv_bytes_per_rank(&self, host_backed: bool) -> u64 {
+        if !self.active_sparse_enabled() {
+            self.prefix_hicache_bytes_per_rank
+        } else if host_backed {
+            0
+        } else {
+            self.active_host_bytes_per_rank
+        }
     }
 }
 
@@ -99,15 +116,49 @@ pub fn compact_kv_page_bytes(
     2 * (data + scales)
 }
 
-/// Exact GPU FP16 QSA indexer bytes per virtual block across all target + MTP QSA layers.
+/// Canonical KV codec for autoregressive MTP draft layers (Qwen4 / Flash-Next).
+///
+/// Under a host-backed Active Sparse KV pool (`--hicache-gb`) with DCP active (`dcp_size > 1`),
+/// MTP draft layers keep a GPU-resident page for every virtual block (no CPU tier). Compressing
+/// FP16 draft KV to per-token-head INT8 halves that GPU overhead and expands pool capacity by
+/// ~23–36% with zero output-distribution drift (the target verifies every draft token) and no
+/// decode slowdown (DCP attention natively executes INT8). Non-DCP MTP retains FP16 so the fast
+/// unscaled fused decode kernel stays active; GPU-only pools and already-quantized codecs keep
+/// `target`.
 #[inline]
-pub fn qsa_idx_bytes_per_virtual_block(
-    total_qsa_layers: usize,
-    block_size: usize,
-    idx_dim: usize,
-) -> usize {
-    let page_size_idx = (block_size / 4).max(1);
-    total_qsa_layers * page_size_idx * idx_dim * 2
+pub const fn resolve_mtp_draft_kv_codec(
+    target: KvCodecKind,
+    dcp_size: usize,
+    host_backed: bool,
+) -> KvCodecKind {
+    match target {
+        KvCodecKind::Tq4Nc => KvCodecKind::Int8PerTokenHead,
+        KvCodecKind::Fp16 if host_backed && dcp_size > 1 => KvCodecKind::Int8PerTokenHead,
+        _ => target,
+    }
+}
+
+/// Canonical KV codec for DFlash2 parallel block draft layers (Qwen4 / Flash-Next / Qwen3.5).
+///
+/// - Under `Tq4Nc` target KV, DFlash2 always uses `Int8PerTokenHead` (no TQ4-NC DFlash2 kernels).
+/// - When DFlash2 uses its fixed-size sliding KV ring (`uses_sliding_ring == true`), its VRAM cost
+///   is constant (`0 B` per virtual KV block), so FP16 stays active to preserve both fused Volta
+///   fast paths (`m8_all_ctx_kv` 2-launch and `dflash2_gqa` k1=8/d=128).
+/// - When DFlash2 is unringed (`uses_sliding_ring == false`, e.g., Mini-PD ON or PP > 1) behind a
+///   host-backed Active Sparse KV pool (`host_backed == true`), its 5 draft layers allocate GPU
+///   pages for every virtual block (~40 KiB/block in FP16); auto-selecting `Int8PerTokenHead`
+///   halves per-virtual-block draft VRAM with zero output-distribution drift.
+#[inline]
+pub const fn resolve_dflash2_draft_kv_codec(
+    target: KvCodecKind,
+    uses_sliding_ring: bool,
+    host_backed: bool,
+) -> KvCodecKind {
+    match target {
+        KvCodecKind::Tq4Nc => KvCodecKind::Int8PerTokenHead,
+        KvCodecKind::Fp16 if host_backed && !uses_sliding_ring => KvCodecKind::Int8PerTokenHead,
+        _ => target,
+    }
 }
 
 /// Resolves the unified Host KV & HiCache plan from the single `--hicache-gb` budget,
@@ -127,8 +178,14 @@ pub(crate) fn resolve_host_kv_plan(
     pack_probe: Option<OnecwPackProbe>,
     avail_kv_vram_bytes: u64,
     native_gpu_blocks: usize,
+    qsa_index: QsaIndexMode,
 ) -> HostKvPlan {
-    let replica_group = kv_replica_group_size(model_cfg, tp_size, dcp_size);
+    // Prefix blocks carry index rows. Shards differ between ranks even where the KV is a copy.
+    let replica_group = if qsa_index.is_sharded() {
+        1
+    } else {
+        kv_replica_group_size(model_cfg, tp_size, dcp_size)
+    };
     if !hicache_cpu_gb.is_finite() || hicache_cpu_gb <= 0.0 || block_size == 0 {
         return HostKvPlan {
             mode: HostKvTierMode::Disabled,
@@ -164,7 +221,7 @@ pub(crate) fn resolve_host_kv_plan(
 
     // Active Sparse Host KV requires colocated PP1 sparse-indexed attention (QSA) with a
     // supported 16B-aligned KV codec and DCP in {1, 2}.
-    let has_qsa = pack_probe.map_or(model_cfg.has_qsa_layers(), |p| p.has_qsa_indexer);
+    let has_qsa = model_cfg.has_qsa_indexer(pack_probe);
     let codec_supported = matches!(
         kv_codec,
         KvCodecKind::Fp16
@@ -182,12 +239,13 @@ pub(crate) fn resolve_host_kv_plan(
         return prefix_only;
     }
 
-    // Reserve a slice of the unified host RAM budget for L2 Prefix HiCache when prefix cache
-    // is enabled (25%, clamped to [2 GiB, 16 GiB], and never more than half when small).
+    // Reserve a slice of the unified host RAM budget for prefix states when prefix cache is
+    // enabled (25%, clamped to [2 GiB, 32 GiB], and never more than half when small). Cached KV
+    // blocks stay in the host-backed pool itself, so they need no second copy here.
     let prefix_total_bytes = if enable_prefix_cache {
         let quarter = total_host_ram_bytes / 4;
         quarter
-            .clamp(2 * GIB, 16 * GIB)
+            .clamp(2 * GIB, 32 * GIB)
             .min(total_host_ram_bytes / 2)
     } else {
         0
@@ -221,9 +279,8 @@ pub(crate) fn resolve_host_kv_plan(
 
     // Compute GPU-indexer-bounded virtual blocks while guaranteeing >= 40% of KV VRAM remains
     // for the GPU L1 hot pool (plus 24 bytes/page directory overhead per layer).
-    let idx_per_vblock = qsa_idx_bytes_per_virtual_block(total_qsa_layers, block_size, 128)
-        + (total_qsa_layers * 8) / dcp
-        + 8; // generations[B] u64
+    let idx_block = qsa_index.block_bytes(tp, block_size, QSA_INDEX_DIM);
+    let idx_per_vblock = total_qsa_layers * idx_block + (total_qsa_layers * 8) / dcp + 8; // generations[B] u64
     let max_idx_vram = ((avail_kv_vram_bytes as f64) * MAX_IDX_VRAM_FRACTION) as usize;
     let max_indexable_blocks = (i32::MAX as usize) / block_size - 1;
     let gpu_idx_virt_blocks = (max_idx_vram / idx_per_vblock.max(1)).min(max_indexable_blocks);
@@ -321,6 +378,7 @@ impl crate::SM70ExecutionPlan {
             pack_probe,
             self.vram.kv_cache_bytes,
             self.vram.num_kv_blocks,
+            self.scheduler.qsa_index,
         );
         self.hicache_cpu_gb = clamped_gb;
         self.host_kv = new_host_kv;
@@ -399,6 +457,7 @@ mod tests {
             None,
             avail_vram,
             native_blocks,
+            QsaIndexMode::ReplicatedFp16,
         );
         assert_eq!(small.mode, HostKvTierMode::PrefixHiCacheOnly);
         assert_eq!(small.total_virtual_blocks, native_blocks);
@@ -424,6 +483,7 @@ mod tests {
                 None,
                 avail_vram,
                 native_blocks,
+                QsaIndexMode::ReplicatedFp16,
             );
             assert_eq!(
                 plan.mode,
@@ -463,6 +523,7 @@ mod tests {
             None,
             10 * GIB,
             100_000,
+            QsaIndexMode::ReplicatedFp16,
         );
         assert_eq!(plan.mode, HostKvTierMode::PrefixHiCacheOnly);
         assert_eq!(plan.kv_replica_group_size, 2);
@@ -490,6 +551,7 @@ mod tests {
             None,
             8 * GIB,
             32_768,
+            QsaIndexMode::ReplicatedFp16,
         );
         assert_eq!(plan.mode, HostKvTierMode::PrefixHiCacheOnly);
         assert_eq!(plan.kv_replica_group_size, 2);
@@ -499,5 +561,38 @@ mod tests {
         assert_eq!(safe_pinned_host_ram_cap_bytes(3 * GIB), 0);
         assert_eq!(safe_pinned_host_ram_cap_bytes(12 * GIB), 8 * GIB);
         assert_eq!(safe_pinned_host_ram_cap_bytes(64 * GIB), 48 * GIB);
+    }
+
+    #[test]
+    fn speculative_draft_kv_codec_policy_balances_host_kv_capacity_and_fast_kernels() {
+        use KvCodecKind::{Fp8E4m3, Fp16, Int8PerTokenHead, Tq4Nc};
+
+        // MTP: compress FP16 -> INT8 only behind a host-backed pool when DCP is active.
+        assert_eq!(resolve_mtp_draft_kv_codec(Fp16, 2, true), Int8PerTokenHead);
+        assert_eq!(resolve_mtp_draft_kv_codec(Fp16, 2, false), Fp16);
+        assert_eq!(resolve_mtp_draft_kv_codec(Fp16, 1, true), Fp16);
+        assert_eq!(resolve_mtp_draft_kv_codec(Fp8E4m3, 2, true), Fp8E4m3);
+        assert_eq!(
+            resolve_mtp_draft_kv_codec(Tq4Nc, 1, false),
+            Int8PerTokenHead
+        );
+
+        // DFlash2: keep FP16 on sliding ring (0 B/vblock, preserves fused Volta kernels) or
+        // GPU-only pools; auto-compress FP16 -> INT8 when unringed behind a host-backed pool.
+        assert_eq!(resolve_dflash2_draft_kv_codec(Fp16, true, true), Fp16);
+        assert_eq!(resolve_dflash2_draft_kv_codec(Fp16, true, false), Fp16);
+        assert_eq!(resolve_dflash2_draft_kv_codec(Fp16, false, false), Fp16);
+        assert_eq!(
+            resolve_dflash2_draft_kv_codec(Fp16, false, true),
+            Int8PerTokenHead
+        );
+        assert_eq!(
+            resolve_dflash2_draft_kv_codec(Fp8E4m3, false, true),
+            Fp8E4m3
+        );
+        assert_eq!(
+            resolve_dflash2_draft_kv_codec(Tq4Nc, true, false),
+            Int8PerTokenHead
+        );
     }
 }

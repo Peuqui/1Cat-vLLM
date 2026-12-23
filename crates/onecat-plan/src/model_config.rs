@@ -98,6 +98,8 @@ pub struct ModelSources {
 pub struct ModelConfig {
     #[serde(skip)]
     pub sources: Arc<ModelSources>,
+    #[serde(skip)]
+    pub qsa_indexer: crate::QsaIndexer,
     #[serde(default)]
     pub has_dflash2: bool,
     /// Bytes the vision tower the load holds takes in VRAM (on the first pipeline stage); 0 for a
@@ -143,6 +145,8 @@ pub struct ModelConfig {
     pub yarn_factor: f64,
     #[serde(default)]
     pub yarn_original_max_position_embeddings: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rope_scaling: Option<Value>,
     #[serde(default)]
     pub mrope_section: Option<[i32; 3]>,
     #[serde(default)]
@@ -593,6 +597,7 @@ impl ModelConfig {
 
         let mut cfg = Self {
             sources: Arc::default(),
+            qsa_indexer: Default::default(),
             has_dflash2: false,
             vision_tower_bytes: 0,
             vision_workspace: None,
@@ -619,6 +624,7 @@ impl ModelConfig {
             rotary_dim,
             yarn_factor,
             yarn_original_max_position_embeddings,
+            rope_scaling: crate::qwen4_rope::explicit_scaling(root, text, family),
             mrope_section,
             mrope_interleaved,
             attn_output_gate,
@@ -720,9 +726,8 @@ fn default_dcp_enabled() -> bool {
 }
 pub(crate) fn get_usize(v: &Value, key: &str, default: usize) -> usize {
     v.get(key)
-        .and_then(|x| x.as_u64())
-        .map(|x| x as usize)
-        .unwrap_or(default)
+        .and_then(Value::as_u64)
+        .map_or(default, |x| x as usize)
 }
 
 fn default_routed_scaling_factor() -> f32 {
@@ -730,7 +735,7 @@ fn default_routed_scaling_factor() -> f32 {
 }
 
 fn get_f64(v: &Value, key: &str, default: f64) -> f64 {
-    v.get(key).and_then(|x| x.as_f64()).unwrap_or(default)
+    v.get(key).and_then(Value::as_f64).unwrap_or(default)
 }
 
 fn parse_token_ids(v: Option<&Value>) -> Vec<i32> {

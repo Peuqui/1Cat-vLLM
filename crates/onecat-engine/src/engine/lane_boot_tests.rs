@@ -34,6 +34,7 @@ fn dummy_step(num_seqs: i32, is_pure_decode: bool) -> ScheduledWork {
         seqs: Vec::new(),
         restore_gdn_copies: Vec::new(),
         save_gdn_copies: Vec::new(),
+        split_save: None,
         pending_gdn_saves: Vec::new(),
         deferred_tail_saves: Vec::new(),
         pinned_restore_hashes: Vec::new(),
@@ -155,6 +156,7 @@ fn dummy_evict_op() -> onecat_kv::HiCacheEvictOp {
         l1_block_id: 0,
         l2_slot_id: 0,
         gdn_snapshot_slot: None,
+        src_state_slab_slot: None,
     }
 }
 

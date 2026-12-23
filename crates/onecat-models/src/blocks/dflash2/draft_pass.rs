@@ -155,11 +155,41 @@ impl SharedDFlash2Engine {
         )
     }
 
-    /// Gathers mask rows `[1..=active_k]` per seq -> Draft LM Head + greedy argmax.
+    /// The outputs of the mask rows `[1..=active_k]` of every sequence, `[eff_b * active_k, hidden]`.
     /// When `eff_b == 1`, rows `[1..=active_k]` are already contiguous at offset +1 row.
-    pub(super) fn draft_head(&self, p: &DraftPass<'_>, lm_head: &UnifiedLmHead) -> Result<()> {
+    pub(super) fn draft_mask_rows(&self, p: &DraftPass<'_>) -> Result<DevicePtr> {
+        let h = self.shared.hidden_size;
+        let eff_b = p.num_seqs as usize;
+        let active_k = p.k1 - 1;
+        if eff_b == 1 {
+            return Ok(DevicePtr::from_buf_offset(
+                &self.d_draft_hidden,
+                (h as usize) * 2,
+            ));
+        }
+        let row_ids_ptr = DevicePtr::from_buf_offset(
+            &self.d_draft_mask_row_ids,
+            active_k * self.draft_mask_stride * 4,
+        );
+        ops_tensor::qpn_gather_rows_fp16(
+            DevicePtr::from_buf(&self.d_draft_hidden),
+            row_ids_ptr,
+            DeviceMutPtr::from_buf(&self.d_draft_mask_hidden),
+            (eff_b * active_k) as i32,
+            h,
+            p.stream,
+        )?;
+        Ok(DevicePtr::from_buf(&self.d_draft_mask_hidden))
+    }
+
+    /// Draft LM head + greedy argmax over the rows of `draft_mask_rows`.
+    pub(super) fn draft_head(
+        &self,
+        p: &DraftPass<'_>,
+        lm_head: &UnifiedLmHead,
+        mask_hidden_ptr: DevicePtr,
+    ) -> Result<()> {
         let sh = &self.shared;
-        let h = sh.hidden_size;
         let &DraftPass {
             sess,
             comm,
@@ -172,25 +202,7 @@ impl SharedDFlash2Engine {
         } = p;
         let eff_b = num_seqs as usize;
         let active_k = k1 - 1;
-        let row_bytes = (h as usize) * 2;
         let num_draft_rows = (eff_b * active_k) as i32;
-        let mask_hidden_ptr = if eff_b == 1 {
-            DevicePtr::from_buf_offset(&self.d_draft_hidden, row_bytes)
-        } else {
-            let row_ids_ptr = DevicePtr::from_buf_offset(
-                &self.d_draft_mask_row_ids,
-                active_k * self.draft_mask_stride * 4,
-            );
-            ops_tensor::qpn_gather_rows_fp16(
-                DevicePtr::from_buf(&self.d_draft_hidden),
-                row_ids_ptr,
-                DeviceMutPtr::from_buf(&self.d_draft_mask_hidden),
-                num_draft_rows,
-                h,
-                stream,
-            )?;
-            DevicePtr::from_buf(&self.d_draft_mask_hidden)
-        };
 
         let out_draft_ptr = DeviceMutPtr::from_buf(&self.d_draft_out_ids);
         if let Some(ref selector) = self.candidate_selector
@@ -280,7 +292,8 @@ impl SharedDFlash2Engine {
             0,
             stream,
         )?;
-        self.draft_head(&pass, lm_head)?;
+        let mask_rows = self.draft_mask_rows(&pass)?;
+        self.draft_head(&pass, lm_head, mask_rows)?;
         let mut drafts = vec![0i32; steps];
         self.d_draft_out_ids
             .copy_to_host_slice(&mut drafts, stream)?;

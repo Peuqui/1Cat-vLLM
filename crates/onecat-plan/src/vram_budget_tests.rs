@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use onecat_ops::DeviceInfo;
 use serde_json::json;
 
+use crate::QsaIndexMode;
 use crate::{
-    ArchBackend, DEFAULT_AUTO_MAX_CONCURRENCY, EngineConfig, KvCodecKind, ModelConfig,
-    SM70ExecutionPlan, format_tight_capacity_warning,
+    DEFAULT_AUTO_MAX_CONCURRENCY, EngineConfig, KvCodecKind, ModelConfig, SM70ExecutionPlan,
+    format_tight_capacity_warning,
 };
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -241,8 +242,7 @@ fn rsi_0094_flash_next_auto_concurrency_matches_exact_arena_and_preserves_overri
     let hw = v100_ecc_on_32gb(4);
     let model = flash_next_model_cfg();
 
-    // 1. Default auto (`max_concurrency = 0`): resolves to 16 (NOT 64 and NOT downgraded to 4),
-    //    preserves FP16 KV, full 262,144 context, Mini-PD chunk_full=4096, and exact ~300K KV!
+    // 1. Default auto (`max_concurrency = 0`): resolves to 32 on V100-80SM (no 16-SM lane -> ~358K KV).
     let auto_cfg = EngineConfig {
         pack_dir: tmp.clone(),
         stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
@@ -253,19 +253,18 @@ fn rsi_0094_flash_next_auto_concurrency_matches_exact_arena_and_preserves_overri
         ..EngineConfig::default()
     };
     let auto_plan = crate::plan::resolve_on_volta(&auto_cfg, &hw, &model).unwrap();
-    assert_eq!(auto_plan.max_concurrency, 16);
+    assert_eq!(auto_plan.max_concurrency, 32);
     assert_eq!(auto_plan.kv_codec, KvCodecKind::Fp16);
     assert_eq!(auto_plan.max_context, 262_144);
     assert_eq!(auto_plan.vram.estimated_weights_bytes, arena_bytes);
-    assert!(auto_plan.prefill_lane.enabled);
-    assert_eq!(auto_plan.prefill_lane.chunk_full, 4096);
+    assert!(!auto_plan.prefill_lane.enabled);
     assert!(
-        (285_000..=320_000).contains(&auto_plan.vram.kv_capacity_tokens),
-        "expected tight pre-load KV match around ~299K, got {}",
+        (345_000..=370_000).contains(&auto_plan.vram.kv_capacity_tokens),
+        "expected tight pre-load KV match around ~358K, got {}",
         auto_plan.vram.kv_capacity_tokens
     );
 
-    // 2. Explicit `--max-concurrency 4`: matches measured 4x V100-32GB 405,344 within ~1%!
+    // 2. Explicit `--max-concurrency 4`: ~600K without the lane (4x V100-32GB measured 405,344 with it).
     let c4_plan = crate::plan::resolve_on_volta(
         &EngineConfig {
             max_concurrency: 4,
@@ -279,8 +278,8 @@ fn rsi_0094_flash_next_auto_concurrency_matches_exact_arena_and_preserves_overri
     assert_eq!(c4_plan.max_context, 262_144);
     assert_eq!(c4_plan.kv_codec, KvCodecKind::Fp16);
     assert!(
-        (395_000..=415_000).contains(&c4_plan.vram.kv_capacity_tokens),
-        "expected C=4 KV close to 405,344, got {}",
+        (590_000..=610_000).contains(&c4_plan.vram.kv_capacity_tokens),
+        "expected C=4 KV close to 600K, got {}",
         c4_plan.vram.kv_capacity_tokens
     );
 
@@ -302,7 +301,7 @@ fn rsi_0094_flash_next_auto_concurrency_matches_exact_arena_and_preserves_overri
     assert_eq!(c64_plan.max_context, 262_144);
     assert!(c64_plan.vram.kv_capacity_tokens >= 262_144);
 
-    // 4. Raw pre-pack (no rank0.1cw): analytic estimate still auto-sizes cleanly to <= 16.
+    // 4. Raw pre-pack (no rank0.1cw): analytic estimate still auto-sizes cleanly to <= 32.
     let raw_plan = crate::plan::resolve_on_volta(
         &EngineConfig {
             pack_dir: Default::default(),
@@ -313,8 +312,8 @@ fn rsi_0094_flash_next_auto_concurrency_matches_exact_arena_and_preserves_overri
     )
     .unwrap();
     assert!(
-        (8..=16).contains(&raw_plan.max_concurrency),
-        "expected raw Flash-Next auto concurrency in 8..=16, got {}",
+        (8..=32).contains(&raw_plan.max_concurrency),
+        "expected raw Flash-Next auto concurrency in 8..=32, got {}",
         raw_plan.max_concurrency
     );
     assert_eq!(raw_plan.max_context, 262_144);
@@ -510,7 +509,8 @@ fn rsi_0094_dflash2_config_meta_kv_heads_prevent_fp16_prefix_starvation() {
     };
     let plan = crate::plan::resolve_on_volta(&cfg, &hw, &model).unwrap();
     assert_eq!(plan.vram.kv_block_bytes, 188 * 1024);
-    assert_eq!(plan.max_concurrency, 8);
+    // No Mini-PD lane on V100-80SM (16 SMs beside HC partition): resolves to 32.
+    assert_eq!(plan.max_concurrency, 32);
     assert_eq!(plan.max_context, 262_144);
     assert!(plan.vram.kv_capacity_tokens >= 262_144);
     let _ = fs::remove_dir_all(&tmp);
@@ -568,10 +568,9 @@ fn qwen4_budget_syncs_tq4_nc_dflash2_int8_and_sliding_ring() {
     let mut model = flash_next_model_cfg();
     model.has_dflash2 = true;
 
-    // 1. NVLink + Mini-PD enabled -> DFlash2 stays full-context at INT8 under TQ4-NC:
-    //    main TQ4-NC (12L / DCP2 * 2 * (2048+64) = 25,344 B) + QSA idx (12,288 B) +
-    //    DFlash2 INT8 (5L * 2 * (4096+128) = 42,240 B) = 79,872 B = 78 KiB/block.
-    let hw_nv = v100_ecc_on_32gb(4);
+    // 1. NVLink + Mini-PD enabled on 108-SM card -> DFlash2 INT8 under TQ4-NC (79,872 B/block).
+    let mut hw_nv = v100_ecc_on_32gb(4);
+    hw_nv.iter_mut().for_each(|d| d.sm_count = 108);
     let cfg_nv = EngineConfig {
         pack_dir: tmp.clone(),
         stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
@@ -666,7 +665,9 @@ fn issue_1930_4x16gb_pcie_plan_fits_and_occupied_vram_oom_reports_free_breakdown
 
 #[test]
 fn compact_lane_reclaims_kv_without_changing_main_chunk_or_topology() {
+    // Compact lane checked on 108-SM cards (V100-80SM leaves only 16 SMs beside 64-SM HC).
     let mut hw = v100_ecc_on_32gb(4);
+    hw.iter_mut().for_each(|d| d.sm_count = 108);
     let model = flash_next_model_cfg();
     let cfg = EngineConfig {
         stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
@@ -681,22 +682,14 @@ fn compact_lane_reclaims_kv_without_changing_main_chunk_or_topology() {
             compact_prefill_lane,
             ..Default::default()
         };
-        SM70ExecutionPlan::resolve_for_backend(
-            &cfg,
-            hw,
-            &model,
-            true,
-            scheduler,
-            &ArchBackend::Sm70.backend_info(),
-        )
-        .unwrap()
+        crate::plan::resolve_on_volta_with(&cfg, hw, &model, true, scheduler).unwrap()
     };
     let base = resolve(&hw, false);
     let compact = resolve(&hw, true);
     assert_eq!(base.prefill_lane.chunk_full, 4096);
     assert_eq!(compact.prefill_chunk, base.prefill_chunk);
     assert_eq!(compact.prefill_lane.chunk_full, 1024);
-    assert_eq!(compact.prefill_lane.chunk_restricted, 512);
+    assert_eq!(compact.prefill_lane.chunk_restricted, 1024);
     assert_eq!(compact.prefill_lane.decode_reserved_sms(), 64);
     assert!(compact.prefill_lane.prefer_main_when_idle);
     assert!(compact.vram.num_kv_blocks > base.vram.num_kv_blocks);
@@ -718,6 +711,7 @@ fn compact_lane_preserves_wider_restricted_chunks_and_explicit_small_caps() {
     let policy = crate::lane_policy::LanePolicy {
         nvlink_full_mesh: true,
         compact: true,
+        enabled: true,
     };
     let plan = policy.resolve(&cfg, gpu, &model, 4096, 16 * GIB);
     assert!(plan.enabled);
@@ -725,4 +719,82 @@ fn compact_lane_preserves_wider_restricted_chunks_and_explicit_small_caps() {
     let small = policy.resolve(&cfg, gpu, &model, 512, 16 * GIB);
     assert_eq!((small.chunk_full, small.chunk_restricted), (512, 512));
     assert!(!small.prefer_main_when_idle);
+}
+
+#[test]
+fn sharded_index_frees_kv_blocks_and_never_shares_host_copies() {
+    let hw = v100_ecc_on_32gb(4);
+    let model = flash_next_model_cfg();
+    let resolve = |tp_size: usize, block_size: usize, dcp: bool, qsa_index: QsaIndexMode| {
+        let cfg = EngineConfig {
+            stage_layout: crate::StageLayout::uniform(tp_size, 1).unwrap(),
+            block_size,
+            max_concurrency: 8,
+            max_context: 32768,
+            gpu_memory_util: 0.956,
+            host_memory: crate::HostMemory {
+                hicache_cpu_gb: 2.0,
+                ..crate::HostMemory::default()
+            },
+            mtp_steps: 0,
+            kv_codec: KvCodecKind::Int8PerTokenHead,
+            ..EngineConfig::default()
+        };
+        let scheduler = crate::SchedulerPolicyConfig {
+            qsa_index,
+            ..Default::default()
+        };
+        crate::plan::resolve_on_volta_with(&cfg, &hw, &model, dcp, scheduler)
+    };
+    let [full, fp16, int8] = [
+        QsaIndexMode::ReplicatedFp16,
+        QsaIndexMode::ShardedFp16,
+        QsaIndexMode::ShardedInt8,
+    ]
+    .map(|mode| resolve(4, 16, true, mode).unwrap());
+    // 12 QSA layers: 1024 B per layer and block against 256 B and 132 B.
+    let layers = model.num_kv_layers() as u64;
+    let saved = |p: &SM70ExecutionPlan| full.vram.kv_block_bytes - p.vram.kv_block_bytes;
+    assert_eq!(saved(&fp16), layers * (1024 - 256));
+    assert_eq!(saved(&int8), layers * (1024 - 132));
+    assert!(full.vram.num_kv_blocks < fp16.vram.num_kv_blocks);
+    assert!(fp16.vram.num_kv_blocks < int8.vram.num_kv_blocks);
+    // Without DCP two ranks hold the same KV, but different index shards.
+    let copies = |mode| {
+        resolve(4, 16, false, mode)
+            .unwrap()
+            .host_kv
+            .kv_replica_group_size
+    };
+    assert_eq!(copies(QsaIndexMode::ReplicatedFp16), 2);
+    assert_eq!(copies(QsaIndexMode::ShardedFp16), 1);
+    assert_eq!(copies(QsaIndexMode::ShardedInt8), 1);
+
+    // Shapes the shards cannot serve are refused with the option's name.
+    let refused = |r: anyhow::Result<SM70ExecutionPlan>| r.unwrap_err().to_string();
+    let err = refused(resolve(1, 16, true, QsaIndexMode::ShardedFp16));
+    assert!(
+        err.contains("--qsa-index sharded-fp16 needs TP2 or TP4"),
+        "{err}"
+    );
+    let err = refused(resolve(4, 32, true, QsaIndexMode::ShardedInt8));
+    assert!(err.contains("16-token KV blocks"), "{err}");
+}
+
+#[test]
+fn sharded_index_needs_a_qsa_model() {
+    let hw = v100_ecc_on_32gb(4);
+    let cfg = EngineConfig {
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
+        ..EngineConfig::default()
+    };
+    let scheduler = crate::SchedulerPolicyConfig {
+        qsa_index: QsaIndexMode::ShardedFp16,
+        ..Default::default()
+    };
+    let model = qwen35_27b_nvfp4_cfg();
+    let err = crate::plan::resolve_on_volta_with(&cfg, &hw, &model, true, scheduler)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("QSA indexer"), "{err}");
 }

@@ -6,8 +6,10 @@
 //   1. Unbounded per-slot hot-path `cudaHostAlloc` stalls (`RankHiCacheHost::gdn_bufs`), and
 //   2. Startup pinning latency & host RAM lockup when L1 GPU prefix slots never overflow.
 //
-// Chunks (`<= 128 MiB` each) are allocated lazily on first L1 -> L2 state demotion inside a
-// Linux NUMA interleave guard, strictly bounded by `plan.prefix_state.l2_host_bytes_per_rank`.
+// Chunks are taken on first L1 -> L2 state demotion from a `ChunkFeeder`, a thread that keeps the next
+// one pinned ahead inside a Linux NUMA interleave guard, strictly bounded by
+// `plan.prefix_state.l2_host_bytes_per_rank`. Pinned on the rank threads instead, a chunk of 172 MiB
+// stopped generation on all four GPUs for about half a second (Muse-Glimmer TP4, 4 slots a chunk).
 
 use anyhow::{Result, bail};
 use onecat_kv::{StateL2DemoteOp, StateL2PromoteOp};
@@ -16,7 +18,8 @@ use onecat_models::blocks::PagedKvArena;
 use onecat_ops::host::{reset_thread_numa_policy, set_thread_numa_interleave};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Event, HostMutPtr, HostPtr, OnecatStream, PinnedBuf, Session, Stream};
-use onecat_plan::SM70ExecutionPlan;
+use onecat_plan::{ModelConfig, SM70ExecutionPlan};
+use std::sync::mpsc::{Receiver, sync_channel};
 use tracing::info;
 
 const TARGET_CHUNK_BYTES: usize = 128 * 1024 * 1024;
@@ -52,12 +55,64 @@ pub(super) fn compute_state_chunk_geometry(slot_bytes: usize, max_slots: usize) 
     (spc, max_slots.div_ceil(spc))
 }
 
+/// Whether a rank keeps an L2 prefix-state slab: the model keeps per-sequence state outside the KV
+/// blocks and has a snapshot slot for it (otherwise prefix reuse is off), `plan.prefix_state`
+/// enables L2 state tiering (not with `--hicache-gb 0` or tight host RAM), and the runner can
+/// offload the state (`gdn_host_bytes_per_slot > 0`).
+pub(super) fn rank_state_slab_enabled(
+    plan: &SM70ExecutionPlan,
+    model_cfg: &ModelConfig,
+    num_prefix_state_slots: usize,
+    state_host_bytes_per_slot: usize,
+) -> bool {
+    plan.enable_prefix_cache
+        && model_cfg.has_recurrent_prefix_state()
+        && num_prefix_state_slots > 0
+        && plan.prefix_state.l2_state_enabled()
+        && state_host_bytes_per_slot > 0
+}
+
+/// Makes chunks on a thread of its own, one ahead of their use. The thread ends after `count` chunks,
+/// after an error, or when the feeder is dropped.
+struct ChunkFeeder<T> {
+    ready: Receiver<Result<T>>,
+}
+
+impl<T: Send + 'static> ChunkFeeder<T> {
+    fn start(
+        name: String,
+        count: usize,
+        mut make: impl FnMut() -> Result<T> + Send + 'static,
+    ) -> Result<Self> {
+        // No room in the channel: the thread holds one finished chunk until it is taken.
+        let (tx, ready) = sync_channel(0);
+        std::thread::Builder::new().name(name).spawn(move || {
+            for _ in 0..count {
+                let made = make();
+                let last = made.is_err();
+                if tx.send(made).is_err() || last {
+                    return;
+                }
+            }
+        })?;
+        Ok(Self { ready })
+    }
+
+    /// The next chunk; waits only when chunks are used up faster than they are made.
+    fn take(&self) -> Result<T> {
+        self.ready
+            .recv()
+            .map_err(|_| anyhow::anyhow!("HostStateSlab chunk thread has ended"))?
+    }
+}
+
 /// Per-rank bounded, chunked, lazy-pinned L2 CPU host slab for Premix decoupled prefix states.
 pub(super) struct HostStateSlab {
     slot_bytes: usize,
     max_slots: usize,
     slots_per_chunk: usize,
     chunks: Vec<Option<PinnedBuf<u8>>>,
+    feeder: ChunkFeeder<PinnedBuf<u8>>,
     dma_stream: Stream,
     compute_ready_ev: Event,
     dma_done_ev: Event,
@@ -65,21 +120,17 @@ pub(super) struct HostStateSlab {
 
 impl HostStateSlab {
     /// Initializes a lazy-pinned L2 CPU state slab with zero bytes pinned at startup.
-    /// Returns `Ok(None)` when the model has no L2 state offload hook (`gdn_host_bytes_per_slot == 0`)
-    /// or `plan.prefix_state` disabled L2 state tiering (e.g. `--hicache-gb 0` or tight host RAM).
+    /// Returns `Ok(None)` unless [`rank_state_slab_enabled`] holds for this rank.
     pub(super) fn alloc(
         sess: &Session,
         rank: usize,
         plan: &SM70ExecutionPlan,
-        has_prefix_state: bool,
+        model_cfg: &ModelConfig,
         runner: &mut dyn ModelRunner,
         stream: OnecatStream,
     ) -> Result<Option<Self>> {
-        if !plan.enable_prefix_cache || !has_prefix_state || !plan.prefix_state.l2_state_enabled() {
-            return Ok(None);
-        }
         let slot_bytes = runner.gdn_host_bytes_per_slot();
-        if slot_bytes == 0 {
+        if !rank_state_slab_enabled(plan, model_cfg, runner.num_gdn_prefix_slots(), slot_bytes) {
             return Ok(None);
         }
         let budget_bytes = plan.prefix_state.l2_host_bytes_per_rank as usize;
@@ -104,16 +155,25 @@ impl HostStateSlab {
             ceiling_mb = format_args!("{:.1}", (max_slots * slot_bytes) as f64 / (1024.0 * 1024.0)),
             slots_per_chunk,
             auto_enabled = plan.prefix_state.l2_auto_enabled,
-            "initialized lazy-pinned Premix L2 HostStateSlab (0B pinned at boot)"
+            "initialized lazy-pinned Premix L2 HostStateSlab (one chunk pinned ahead)"
         );
 
         let mut chunks = Vec::with_capacity(num_chunks);
         chunks.resize_with(num_chunks, || None);
+        let chunk_bytes = slots_per_chunk
+            .checked_mul(slot_bytes)
+            .ok_or_else(|| anyhow::anyhow!("HostStateSlab chunk byte size overflow"))?;
+        let device_id = sess.device_id();
+        let feeder = ChunkFeeder::start(format!("state-pin-{rank}"), num_chunks, move || {
+            let _numa = NumaInterleaveGuard::enter();
+            PinnedBuf::prefaulted(device_id, chunk_bytes)
+        })?;
         Ok(Some(Self {
             slot_bytes,
             max_slots,
             slots_per_chunk,
             chunks,
+            feeder,
             dma_stream,
             compute_ready_ev,
             dma_done_ev,
@@ -144,13 +204,7 @@ impl HostStateSlab {
         let chunk_idx = l2_state_slot / self.slots_per_chunk;
         let in_chunk = l2_state_slot % self.slots_per_chunk;
         if self.chunks[chunk_idx].is_none() {
-            let chunk_start = chunk_idx * self.slots_per_chunk;
-            let chunk_slots = (self.max_slots - chunk_start).min(self.slots_per_chunk);
-            let chunk_bytes = chunk_slots
-                .checked_mul(self.slot_bytes)
-                .ok_or_else(|| anyhow::anyhow!("HostStateSlab chunk byte size overflow"))?;
-            let _numa = NumaInterleaveGuard::enter();
-            self.chunks[chunk_idx] = Some(PinnedBuf::zeroed(chunk_bytes)?);
+            self.chunks[chunk_idx] = Some(self.feeder.take()?);
         }
         let chunk = self.chunks[chunk_idx]
             .as_mut()
@@ -173,6 +227,40 @@ impl HostStateSlab {
             )
         })?;
         Ok(chunk.as_host_ptr().byte_add(in_chunk * self.slot_bytes))
+    }
+
+    /// Synchronizes all prior D2H demotions on `dma_stream` so host-to-host spillover reads land
+    /// on finished pinned bytes before the slot is overwritten by the next step's demotes.
+    pub(super) fn sync_stream(&self) -> Result<()> {
+        self.dma_stream.sync()?;
+        Ok(())
+    }
+
+    /// Copies one materialized host state slot into `dst` (pure CPU RAM-to-RAM memcpy, 0 PCIe).
+    pub(super) fn copy_slot_to_slice(&self, l2_state_slot: usize, dst: &mut [u8]) -> Result<()> {
+        if l2_state_slot >= self.max_slots {
+            bail!(
+                "HostStateSlab::copy_slot_to_slice: slot {l2_state_slot} >= max_slots {}",
+                self.max_slots
+            );
+        }
+        if dst.len() < self.slot_bytes {
+            bail!(
+                "HostStateSlab::copy_slot_to_slice: dst len {} < slot_bytes {}",
+                dst.len(),
+                self.slot_bytes
+            );
+        }
+        let chunk_idx = l2_state_slot / self.slots_per_chunk;
+        let in_chunk = l2_state_slot % self.slots_per_chunk;
+        let chunk = self.chunks[chunk_idx].as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "HostStateSlab::copy_slot_to_slice: slot {l2_state_slot} chunk {chunk_idx} never materialized"
+            )
+        })?;
+        let off = in_chunk * self.slot_bytes;
+        dst[..self.slot_bytes].copy_from_slice(&chunk[off..off + self.slot_bytes]);
+        Ok(())
     }
 
     /// Executes L1 -> L2 state demotions on `dma_stream` BEFORE `tail_saves`, promotes, or
@@ -233,6 +321,58 @@ impl Drop for HostStateSlab {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    fn wait_for(made: &AtomicUsize, n: usize) {
+        let t = Instant::now();
+        while made.load(Ordering::SeqCst) < n && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn feeder_keeps_one_chunk_ahead_and_ends_after_the_last() {
+        let made = Arc::new(AtomicUsize::new(0));
+        let m = Arc::clone(&made);
+        let f = ChunkFeeder::start("t".into(), 3, move || Ok(m.fetch_add(1, Ordering::SeqCst)))
+            .expect("thread");
+        wait_for(&made, 1);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(made.load(Ordering::SeqCst), 1);
+        assert_eq!(f.take().expect("first"), 0);
+        wait_for(&made, 2);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(made.load(Ordering::SeqCst), 2);
+        assert_eq!(f.take().expect("second"), 1);
+        assert_eq!(f.take().expect("third"), 2);
+        assert!(f.take().is_err());
+        assert_eq!(made.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn feeder_passes_an_error_on_and_stops() {
+        let f = ChunkFeeder::<u8>::start("t".into(), 3, || bail!("no memory")).expect("thread");
+        assert!(f.take().unwrap_err().to_string().contains("no memory"));
+        assert!(f.take().is_err());
+    }
+
+    #[test]
+    fn dropping_the_feeder_frees_the_chunk_it_holds() {
+        let chunk = Arc::new(());
+        let c = Arc::clone(&chunk);
+        let f = ChunkFeeder::start("t".into(), 2, move || Ok(Arc::clone(&c))).expect("thread");
+        let t = Instant::now();
+        while Arc::strong_count(&chunk) < 3 && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(f);
+        while Arc::strong_count(&chunk) > 1 && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(Arc::strong_count(&chunk), 1);
+    }
 
     #[test]
     fn chunk_geometry_bounds_chunk_size_and_slot_coverage() {

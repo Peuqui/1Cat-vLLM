@@ -41,6 +41,7 @@ use anyhow::Result;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatKvCodec, PinnedBuf, Session};
 use onecat_plan::KvCodecKind;
 
+use crate::DraftTopKDist;
 use onecat_weights::LinearWeight;
 
 pub use draft_row::DraftRowWeight;
@@ -150,14 +151,21 @@ impl DFlash2Meta {
         block_size: usize,
         kv_codec: KvCodecKind,
     ) -> usize {
+        let eff_codec = onecat_plan::resolve_dflash2_draft_kv_codec(kv_codec, true, false);
         df_kv_bytes_per_block(
             self.num_layers,
             self.num_key_value_heads,
             self.head_dim as usize,
             tp_size,
             block_size,
-            kv_codec,
+            eff_codec,
         )
+    }
+
+    /// Physical VRAM bytes required for DFlash2's FP32 RoPE cos/sin table allocated after KV sizing.
+    #[inline]
+    pub fn rope_table_bytes(&self, max_pos: usize) -> usize {
+        onecat_plan::dflash2_rope_table_bytes(max_pos, Some(self.head_dim as usize))
     }
 
     /// Conservative VRAM estimate for DFlash2 runtime scratch, aux tap buffers, and QPN8 weights.
@@ -487,6 +495,9 @@ pub struct SharedDFlash2Engine {
     pub draft_ring: Option<DFlash2DraftRing>,
     /// Ring slots the draft block writes this round (`eff_b * k1`), staged by the host model.
     pub draft_ring_slots: Vec<i32>,
+    /// Lazy scratch & last-round Top-32 draft distribution for lossless stochastic drafting (`T > 0`).
+    pub stochastic: Option<crate::blocks::SpecStochasticScratch>,
+    pub last_draft_dist: Option<DraftTopKDist>,
 }
 
 /// Where the drafter's KV lives when the host keeps it in a sliding-window ring: the ring's

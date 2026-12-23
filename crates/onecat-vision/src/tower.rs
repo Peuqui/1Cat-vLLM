@@ -574,11 +574,31 @@ mod tests {
                 fc2: fp16,
             },
         };
-        // The one formula of the planner gives the bytes the tower allocated before it moved there,
-        // less the positions of its 576 rows, which belong to the step's rows now; a tower without
-        // a position embedding no longer holds that buffer.
-        let encode_bytes = 160_213_300 - 576 * 4;
+        // The one formula of the planner gives the bytes of a tower with a plain MLP, less the
+        // positions of its 576 rows, which belong to the step's rows now; a tower without a
+        // position embedding holds no buffer for it.
+        let encode_bytes = 100_714_804 - 576 * 4;
         let mut dims = cfg.workspace_dims(&weights);
+        assert!(!dims.gated_blocks && !dims.gated_merger);
+        let mut gated = weights.clone();
+        let norm = VisionLayerNormWeights {
+            gamma: DevicePtr::null(),
+            beta: None,
+        };
+        gated.blocks = vec![VisionBlockWeights {
+            norm1: norm,
+            qkv: fp16,
+            qk_norm: None,
+            out_proj: fp16,
+            norm2: norm,
+            mlp: VisionMlpWeights::SwiGlu {
+                gate_proj: fp16,
+                up_proj: fp16,
+                down_proj: fp16,
+                limit: 0.0,
+            },
+        }];
+        assert!(cfg.workspace_dims(&gated).gated_blocks);
         let dequant = weights.dequant_bytes();
         assert_eq!(dequant, onecat_plan::VisionDequantBytes::default());
         let without_pos_embed = dims.buffer_bytes(2304, 4, 0, dequant).total();

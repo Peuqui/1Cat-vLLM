@@ -147,7 +147,7 @@ fn rtx_pair_with_nvlink_mesh_lacks_ll_capability() {
 
 #[test]
 fn mixed_pp5_pool_resolves_for_all_selected_cards() {
-    // V100 on PCI 1/3/4, RTX on PCI 0/2; pipeline order 1,3,4,0,2.
+    // V100 and RTX cards interleaved in PCI order; pipeline order 1,3,4,0,2.
     let hw: Vec<DeviceInfo> = (0..5)
         .map(|id| {
             if id == 0 || id == 2 {

@@ -29,6 +29,7 @@ pub mod parsers;
 pub mod pd_api;
 pub mod pd_client;
 mod pd_wire_bin;
+mod progress_timeout;
 pub mod responses;
 mod responses_stream;
 pub mod router;
@@ -37,6 +38,7 @@ pub mod router_pd;
 mod router_proxy;
 pub mod sampling_defaults;
 pub mod status;
+pub mod thinking_budget;
 pub mod vision_input;
 
 use std::sync::{Arc, OnceLock};
@@ -99,6 +101,7 @@ pub struct ServeState {
     pub metrics: Arc<ServeMetrics>,
     pub ops: Arc<OpsState>,
     pub vision_meta: VisionModelMetadata,
+    pictures: Arc<vision_input::PictureCache>,
     pub http_client: reqwest::Client,
     pub created_unix: u64,
     pub default_sampling: DefaultSamplingConfig,
@@ -186,6 +189,7 @@ impl ServeState {
             metrics,
             ops,
             vision_meta,
+            pictures: Arc::default(),
             http_client,
             created_unix: unix_now(),
             default_sampling,
@@ -410,7 +414,15 @@ async fn health_handler(State(state): State<ServeState>) -> Response {
     if !state.engine.is_alive() {
         state.ops.set_engine_unavailable(true);
     }
-    let (code, status) = health_status(&state.ops);
+    let stall_limit = Duration::from_secs(
+        progress_timeout::ENGINE_STALL_THRESHOLD_SECS.min(state.ops.config.request_timeout_secs),
+    );
+    let stalled = state.engine.is_stalled(stall_limit);
+    let (code, status) = if stalled {
+        (StatusCode::SERVICE_UNAVAILABLE, "stalled")
+    } else {
+        health_status(&state.ops)
+    };
     let st = state.engine.stats();
     let plan = state.engine.plan();
     let plan_summary = format!(
@@ -440,6 +452,23 @@ async fn ready_handler(State(state): State<ServeState>) -> Response {
         state.ops.set_engine_unavailable(true);
     } else {
         state.ops.set_sleeping(state.engine.is_sleeping());
+        let stall_limit = Duration::from_secs(
+            progress_timeout::ENGINE_STALL_THRESHOLD_SECS
+                .min(state.ops.config.request_timeout_secs),
+        );
+        if state.engine.is_stalled(stall_limit) {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "status": "stalled",
+                    "ready": false,
+                    "sleeping": false,
+                    "model": state.served_name,
+                    "inflight": state.ops.inflight(),
+                })),
+            )
+                .into_response();
+        }
     }
     ready_response(&state.ops, &state.served_name)
 }

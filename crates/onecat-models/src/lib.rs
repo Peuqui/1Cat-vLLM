@@ -193,6 +193,19 @@ pub trait ModelRunner: Send {
         Ok(())
     }
 
+    /// Makes the next forward pass copy the recurrent state of `slots[0]` into the prefix slot
+    /// `slots[1]` as it stands after the first `rows` tokens of `input`. Called after
+    /// `prepare_step(input)`, only for families whose `max_rows_after_saved_state` is not 0.
+    fn plan_split_save(
+        &mut self,
+        _slots: [i32; 2],
+        _rows: i32,
+        _input: &StepInput,
+        _stream: OnecatStream,
+    ) -> Result<()> {
+        anyhow::bail!("this model cannot save its state inside a pass")
+    }
+
     /// Saves the window tail of `src_active` as it stood at `token_count` into `dst_prefix`, for
     /// each `(src_active, dst_prefix, token_count)`, before those slots are released.
     fn save_state_tails(
@@ -230,6 +243,12 @@ pub trait ModelRunner: Send {
     /// Maximum batch size supported by MTP speculative decoding.
     fn mtp_max_batch(&self) -> usize {
         0
+    }
+
+    /// Can any speculative round replay its graphs on this communicator?
+    /// All ranks must agree before starting a collective capture.
+    fn can_replay_mtp_graphs(&self, _comm: Option<&Comm>) -> bool {
+        true
     }
 
     /// Discrete speculative draft widths (`k`, sorted descending starting with `mtp_steps()`)
@@ -578,9 +597,15 @@ pub trait ModelRunner: Send {
 
 /// Starts optional rank-local sidecar prefetch (e.g., PLE n-gram page-cache warm-up)
 /// prior to `WeightArena::load_rank` so host I/O overlaps with `.1cw` H2D loading.
-pub fn start_rank_sidecar_prefetch(model_cfg: &ModelConfig, pack_dir: &Path, rank: usize) {
+/// `pinned_later`: host RAM the engine pins after the weights (`HostKvPlan::total_host_ram_bytes`).
+pub fn start_rank_sidecar_prefetch(
+    model_cfg: &ModelConfig,
+    pack_dir: &Path,
+    rank: usize,
+    pinned_later: u64,
+) {
     if rank == 0 && model_cfg.family == ModelFamily::Qwen4Moe {
-        qwen4_moe::start_ple_prefetch_for_pack_dir(pack_dir);
+        qwen4_moe::start_ple_prefetch_for_pack_dir(pack_dir, pinned_later);
     }
 }
 

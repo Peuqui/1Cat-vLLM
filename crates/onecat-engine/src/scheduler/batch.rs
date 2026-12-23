@@ -33,6 +33,7 @@ impl ContinuousScheduler {
         let mut has_mrope = false;
         let mut restore_gdn_copies = Vec::new();
         let mut save_gdn_copies = Vec::new();
+        let mut split_save = None;
         let mut pinned_restore_hashes = Vec::new();
         let mut pending_gdn_saves = Vec::new();
         let mut deferred_tail_saves = Vec::new();
@@ -58,11 +59,20 @@ impl ContinuousScheduler {
             self.policy.clear_pp_tail_hold();
         }
 
+        // Single stage keeps admission order only while every prompt left fits in the budget.
+        // Past that, FIFO let one long cold prompt take every chunk while short and cached prompts
+        // waited behind it, so the step goes by Aging-SRPT as in PP mode. FCFS keeps FIFO.
+        let prefill_left: usize = self
+            .running
+            .iter()
+            .filter(|s| s.is_prefilling())
+            .map(|s| s.req.prompt_tokens.len().saturating_sub(s.prompt_processed))
+            .sum();
         let prefill_order = super::policy::order_prefill_indices(
             &self.running,
             std::time::Instant::now(),
             hold_tails
-                || self.policy.pp_stages() <= 1
+                || (self.policy.pp_stages() <= 1 && prefill_left <= remaining_budget)
                 || self.policy.schedule_policy() == super::SchedulePolicy::Fcfs,
         );
         for idx in prefill_order {
@@ -81,7 +91,7 @@ impl ContinuousScheduler {
             if eff_left == 0 {
                 continue;
             }
-            let chunk = self.choose_prefill_chunk(idx, eff_left, remaining_budget);
+            let (chunk, passed) = self.choose_prefill_chunk(idx, eff_left, remaining_budget);
             if !self.can_ensure_kv(seq_id, start, chunk) {
                 continue;
             }
@@ -93,8 +103,18 @@ impl ContinuousScheduler {
 
             let end = start + chunk;
             let produces_output = end == prompt_len;
+            let raw_prefix = self
+                .detok_states
+                .get(&seq_id)
+                .map_or("", |d| d.decoded_text.as_str());
+            let mask_active = produces_output
+                && self.running[idx]
+                    .req
+                    .token_mask
+                    .as_ref()
+                    .is_some_and(|m| !m.is_unconstrained_for_next(raw_prefix, 1));
             let generated_prefix =
-                if produces_output && let Some(mask) = &self.running[idx].req.token_mask {
+                if mask_active && let Some(mask) = &self.running[idx].req.token_mask {
                     self.detok_states
                         .get(&seq_id)
                         .map(|d| d.mask_prefix(mask.as_ref()).to_owned())
@@ -195,7 +215,7 @@ impl ContinuousScheduler {
                     }
                 }
                 engram_prefix_seeds.push(seed3);
-                let token_mask = if produces_output {
+                let token_mask = if mask_active {
                     seq.req.token_mask.clone()
                 } else {
                     None
@@ -227,6 +247,9 @@ impl ContinuousScheduler {
                     &mut deferred_tail_saves,
                 );
             } else {
+                if let Some(target) = passed {
+                    split_save = self.plan_split_save(idx, start, target, &mut pending_gdn_saves);
+                }
                 self.maybe_plan_gdn_save(idx, end, &mut save_gdn_copies, &mut pending_gdn_saves);
             }
             let bt = self.kv_pool.block_table(seq_id).unwrap_or(&[]).to_vec();
@@ -288,6 +311,7 @@ impl ContinuousScheduler {
             penalty_csr,
             restore_gdn_copies,
             save_gdn_copies,
+            split_save,
             released_gdn_slots: self.take_released_gdn_slots(),
             tail_saves: self.take_tail_saves(),
             hicache_evict_ops,
@@ -347,7 +371,7 @@ impl ContinuousScheduler {
                 if tok < 0 || (tok as usize) >= self.vocab_size {
                     break;
                 }
-                let is_stop = self.eos_token_ids.contains(&tok)
+                let is_stop = (!seq.req.sampling.ignore_eos && self.eos_token_ids.contains(&tok))
                     || seq.req.sampling.stop_token_ids.contains(&tok);
                 forced.push(tok);
                 if is_stop {
@@ -533,6 +557,7 @@ impl ContinuousScheduler {
             penalty_csr: None,
             restore_gdn_copies: Vec::new(),
             save_gdn_copies: Vec::new(),
+            split_save: None,
             released_gdn_slots: self.take_released_gdn_slots(),
             tail_saves: self.take_tail_saves(),
             hicache_evict_ops,
@@ -572,14 +597,26 @@ impl ContinuousScheduler {
                 Ok(s) => s,
                 Err(_) => continue,
             };
-            let generated_prefix = if let Some(mask) = &self.running[idx].req.token_mask {
-                self.detok_states
-                    .get(&seq_id)
-                    .map(|d| d.mask_prefix(mask.as_ref()).to_owned())
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
+            // PP DSpark5 speculatively verifies up to 6+ positions per decode dispatch on stage
+            // workers; require unconstrained headroom across those positions when PP > 1.
+            let decode_mask_positions = if self.policy.pp_stages() > 1 { 8 } else { 1 };
+            let raw_prefix = self
+                .detok_states
+                .get(&seq_id)
+                .map_or("", |d| d.decoded_text.as_str());
+            let mask_active =
+                self.running[idx].req.token_mask.as_ref().is_some_and(|m| {
+                    !m.is_unconstrained_for_next(raw_prefix, decode_mask_positions)
+                });
+            let generated_prefix =
+                if mask_active && let Some(mask) = &self.running[idx].req.token_mask {
+                    self.detok_states
+                        .get(&seq_id)
+                        .map(|d| d.mask_prefix(mask.as_ref()).to_owned())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
             {
                 let seq = &mut self.running[idx];
                 seq.kv_len = pos + 1;
@@ -628,7 +665,11 @@ impl ContinuousScheduler {
                     chunk_tokens: 1,
                     produces_output: true,
                     sampling: seq.req.sampling.clone(),
-                    token_mask: seq.req.token_mask.clone(),
+                    token_mask: if mask_active {
+                        seq.req.token_mask.clone()
+                    } else {
+                        None
+                    },
                     generated_prefix,
                     jump_forward_tokens: Vec::new(),
                     cancel: seq.req.cancel.clone(),
@@ -695,6 +736,7 @@ impl ContinuousScheduler {
             penalty_csr,
             restore_gdn_copies: Vec::new(),
             save_gdn_copies: Vec::new(),
+            split_save: None,
             released_gdn_slots: self.take_released_gdn_slots(),
             tail_saves: self.take_tail_saves(),
             hicache_evict_ops,

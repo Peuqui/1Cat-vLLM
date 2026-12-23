@@ -10,7 +10,7 @@ use onecat_ops::DeviceInfo;
 use serde_json::json;
 
 use super::{SpecAccelPolicy, pack_has_dflash2, probe_onecw_pack};
-use crate::{EngineConfig, ModelConfig, ModelFamily};
+use crate::{EngineConfig, ModelConfig, QsaIndexer};
 
 fn v100_32gb(idx: i32) -> DeviceInfo {
     DeviceInfo {
@@ -57,11 +57,11 @@ impl Drop for TempDir {
 /// Writes a valid 80-byte `.1cw` v1 header + minimal JSON tensor manifest.
 fn write_minimal_onecw(path: &Path, tensor_names: &[&str]) {
     let tensors: Vec<_> = tensor_names.iter().map(|n| json!({ "name": n })).collect();
-    write_onecw_manifest(path, tensors);
+    write_onecw_manifest(path, &tensors);
 }
 
 /// Writes a valid 80-byte `.1cw` v1 header + a JSON manifest of the given tensor entries.
-pub(super) fn write_onecw_manifest(path: &Path, tensors: Vec<serde_json::Value>) {
+pub(super) fn write_onecw_manifest(path: &Path, tensors: &[serde_json::Value]) {
     let manifest = serde_json::to_vec(&json!({
         "format": "1cw-v1",
         "model_arch": "TestArch",
@@ -94,6 +94,52 @@ pub(super) fn write_onecw_manifest(path: &Path, tensors: Vec<serde_json::Value>)
     out.extend_from_slice(&hdr);
     out.extend_from_slice(&manifest);
     fs::write(path, out).unwrap();
+}
+
+#[test]
+fn the_manifest_describes_the_main_layers_indexer_only() {
+    let tmp = TempDir::new("qsa_indexer");
+    let probe = |tensors: &[(&str, i64)]| {
+        let tensors: Vec<_> = tensors
+            .iter()
+            .map(|(name, outer)| json!({"name": name, "shape": [outer, 64]}))
+            .collect();
+        write_onecw_manifest(&tmp.0.join("rank0.1cw"), &tensors);
+        super::probe_onecw_pack(&tmp.0).unwrap().qsa_indexer
+    };
+    let present = |rows, dim| QsaIndexer::Present { rows, dim };
+    let (qk, norm) = ("index_qk_proj.weight", "q_layernorm.weight");
+    let main = |i: usize, part: &str| format!("layers.{i}.self_attn.indexer.{part}");
+    let draft = |part: &str| format!("mtp.layers.0.self_attn.indexer.{part}");
+
+    assert_eq!(
+        probe(&[("layers.3.self_attn.q_proj.weight", 64)]),
+        QsaIndexer::Absent
+    );
+    assert_eq!(
+        probe(&[(&draft(qk), 640), (&draft(norm), 128)]),
+        QsaIndexer::Absent
+    );
+    // GGUF packs write the norms first. The draft's shape does not leak in.
+    assert_eq!(
+        probe(&[
+            (&main(3, norm), 128),
+            (&main(3, qk), 640),
+            (&draft(qk), 384),
+            (&draft(norm), 64)
+        ]),
+        present(640, 128)
+    );
+    // Loading keeps the last layer's shape, whatever the order in the file.
+    assert_eq!(
+        probe(&[
+            (&main(11, qk), 640),
+            (&main(11, norm), 128),
+            (&main(3, qk), 384),
+            (&main(3, norm), 64)
+        ]),
+        present(640, 128)
+    );
 }
 
 fn write_qwen4_config(dir: &Path, num_layers: usize, mtp_layers: Option<usize>) {
@@ -540,7 +586,7 @@ fn the_probe_reads_the_selector_rank_from_the_hidden_projection_of_a_complete_se
         ("successor_codebook", [154_880, 256]),
     ];
     let with = TempDir::new("selector_rank_complete");
-    write_onecw_manifest(&with.0.join("rank0.1cw"), dflash2_manifest(&complete));
+    write_onecw_manifest(&with.0.join("rank0.1cw"), &dflash2_manifest(&complete));
     let probe = probe_onecw_pack(&with.0).unwrap();
     assert!(probe.drafters.has_dflash2_selector);
     assert_eq!(probe.df_selector_rank, 256);
@@ -549,14 +595,14 @@ fn the_probe_reads_the_selector_rank_from_the_hidden_projection_of_a_complete_se
     let partial = TempDir::new("selector_rank_partial");
     write_onecw_manifest(
         &partial.0.join("rank0.1cw"),
-        dflash2_manifest(&complete[..2]),
+        &dflash2_manifest(&complete[..2]),
     );
     let probe = probe_onecw_pack(&partial.0).unwrap();
     assert!(!probe.drafters.has_dflash2_selector);
     assert_eq!(probe.df_selector_rank, 0);
 
     let without = TempDir::new("selector_rank_none");
-    write_onecw_manifest(&without.0.join("rank0.1cw"), dflash2_manifest(&[]));
+    write_onecw_manifest(&without.0.join("rank0.1cw"), &dflash2_manifest(&[]));
     assert_eq!(probe_onecw_pack(&without.0).unwrap().df_selector_rank, 0);
 }
 
@@ -616,106 +662,6 @@ fn qwen35_dense_dflash2_profile_names_the_selector_draft_only_for_packs_with_the
     );
 }
 
-#[test]
-fn locate_draft_dir_finds_the_sidecar_beside_and_inside_the_target_pack() {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let root = std::env::temp_dir().join(format!(
-        "onecat_locate_draft_{}_{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let pack = root.join("pack");
-    fs::create_dir_all(&pack).unwrap();
-    assert_eq!(
-        super::accel_spec::locate_draft_dir_with(ModelFamily::DeepseekV41, &pack, None),
-        None,
-        "no sidecar yet"
-    );
-
-    let beside = root.join("dsv41_dspark");
-    fs::create_dir_all(&beside).unwrap();
-    assert_eq!(
-        super::accel_spec::locate_draft_dir_with(ModelFamily::DeepseekV41, &pack, None),
-        None,
-        "a directory without rank0.1cw is no pack"
-    );
-    fs::write(beside.join("rank0.1cw"), b"x").unwrap();
-    assert_eq!(
-        super::accel_spec::locate_draft_dir_with(ModelFamily::DeepseekV41, &pack, None),
-        Some(beside)
-    );
-
-    let inside = pack.join("dspark");
-    fs::create_dir_all(&inside).unwrap();
-    fs::write(inside.join("rank0.1cw"), b"x").unwrap();
-    assert_eq!(
-        super::accel_spec::locate_draft_dir_with(ModelFamily::DeepseekV41, &pack, None),
-        Some(inside),
-        "the pack's own sidecar wins"
-    );
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn locate_draft_dir_prefers_a_valid_explicit_directory() {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let root = std::env::temp_dir().join(format!(
-        "onecat_locate_explicit_{}_{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let pack = root.join("pack");
-    let explicit = root.join("elsewhere");
-    fs::create_dir_all(pack.join("dspark")).unwrap();
-    fs::create_dir_all(&explicit).unwrap();
-    fs::write(pack.join("dspark").join("rank0.1cw"), b"x").unwrap();
-    assert_eq!(
-        super::accel_spec::locate_draft_dir_with(
-            ModelFamily::DeepseekV41,
-            &pack,
-            Some(explicit.clone())
-        ),
-        Some(pack.join("dspark")),
-        "an explicit directory without rank0.1cw is skipped"
-    );
-    fs::write(explicit.join("rank0.1cw"), b"x").unwrap();
-    assert_eq!(
-        super::accel_spec::locate_draft_dir_with(
-            ModelFamily::DeepseekV41,
-            &pack,
-            Some(explicit.clone())
-        ),
-        Some(explicit)
-    );
-    let _ = fs::remove_dir_all(&root);
-}
-
-/// A GLM pipeline pack keeps its drafter in `dflash2`; the DeepSeek sidecar names find nothing
-/// there and the GLM name finds nothing in a DeepSeek pack.
-#[test]
-fn locate_draft_dir_uses_the_sidecar_name_of_the_family() {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let root = std::env::temp_dir().join(format!(
-        "onecat_locate_glm_{}_{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let pack = root.join("glm-pack");
-    for name in ["dflash2", "dspark"] {
-        fs::create_dir_all(pack.join(name)).unwrap();
-        fs::write(pack.join(name).join("rank0.1cw"), b"x").unwrap();
-    }
-    assert_eq!(
-        super::accel_spec::locate_draft_dir_with(ModelFamily::Glm5Next, &pack, None),
-        Some(pack.join("dflash2"))
-    );
-    assert_eq!(
-        super::accel_spec::locate_draft_dir_with(ModelFamily::DeepseekV41, &pack, None),
-        Some(pack.join("dspark"))
-    );
-    let _ = fs::remove_dir_all(&root);
-}
-
 /// A GLM pipeline stage loads its own pack (`<root>/stage<N>`, with a `rank0.1cw` of the target
 /// weights only) and keeps the DFlash2 drafter in the `dflash2` sidecar beside it. The stage's own
 /// manifest has no drafter tensors, so the presence must come from the sidecar; reading only the
@@ -741,7 +687,7 @@ fn a_glm_stage_pack_finds_its_dflash2_drafter_in_the_sidecar() {
 
     let sidecar = root.0.join("dflash2");
     fs::create_dir_all(&sidecar).unwrap();
-    write_onecw_manifest(&sidecar.join("rank0.1cw"), dflash2_manifest(&[]));
+    write_onecw_manifest(&sidecar.join("rank0.1cw"), &dflash2_manifest(&[]));
     assert!(super::accel_spec::resolve_drafter_presence(&config, &model_cfg).has_dflash2);
 }
 
@@ -752,11 +698,11 @@ fn the_probe_reads_the_arena_bytes_of_the_drafters_embedding() {
     let with = TempDir::new("drafter_embedding");
     let mut tensors = dflash2_manifest(&[]);
     tensors.push(json!({ "name": crate::GLM5_DRAFTER_EMBEDDING, "nbytes": 1000 }));
-    write_onecw_manifest(&with.0.join("rank0.1cw"), tensors);
+    write_onecw_manifest(&with.0.join("rank0.1cw"), &tensors);
     assert_eq!(probe_onecw_pack(&with.0).unwrap().df_embedding_bytes, 1024);
 
     let without = TempDir::new("drafter_no_embedding");
-    write_onecw_manifest(&without.0.join("rank0.1cw"), dflash2_manifest(&[]));
+    write_onecw_manifest(&without.0.join("rank0.1cw"), &dflash2_manifest(&[]));
     assert_eq!(probe_onecw_pack(&without.0).unwrap().df_embedding_bytes, 0);
 }
 

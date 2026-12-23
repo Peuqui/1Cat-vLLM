@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 /// rows that fill the same MLP buffers (`VisionWorkspaceDims::merger_rows_per_chunk`).
 pub const VISION_ROWS_PER_CHUNK: usize = 4096;
 /// Merged tokens one encode batch holds at most, unless a single image is larger: more images are
-/// encoded in several batches (`VisionBridge`).
-pub const VISION_BATCH_MERGED_TOKENS: usize = 1280;
+/// encoded in several batches (`VisionBridge`). It is also the largest picture a Qwen checkpoint is
+/// read at.
+pub const VISION_BATCH_MERGED_TOKENS: usize = 4096;
 
 /// Bytes of the workspace a quantized linear `[out, inn]` is dequantized into for its GEMM: the
 /// weight in FP16. The runtime asks for the linears it binds, the planner for those it reserves.
@@ -48,6 +49,7 @@ pub struct VisionBuffers<T> {
     pub v: T,
     pub attn_out: T,
     pub mlp_mid: T,
+    /// With `mlp_gate_up`, the two further buffers of a SwiGLU: empty without one.
     pub mlp_aux: T,
     pub mlp_gate_up: T,
     pub merged: T,
@@ -163,6 +165,8 @@ pub struct VisionWorkspaceDims {
     pub projector_hidden_size: usize,
     pub text_hidden_size: usize,
     pub rows_per_chunk: usize,
+    /// The blocks' MLP is a SwiGLU.
+    pub gated_blocks: bool,
     /// The projector is the gated merger (GLM), not the GELU MLP (Qwen).
     pub gated_merger: bool,
     /// The tower adds a learned position embedding (Qwen), a buffer of its own.
@@ -204,6 +208,12 @@ impl VisionWorkspaceDims {
             0
         });
         let hidden = patches * self.hidden_size * 2;
+        // Values the two further SwiGLU buffers hold: the blocks' or the gated merger's.
+        let gated_values = if self.gated_blocks || self.gated_merger {
+            mlp_values
+        } else {
+            0
+        };
         VisionBufferBytes {
             rgb_u8: patches * self.patch_dim,
             cu_seqlens: (images + 1) * 4,
@@ -220,8 +230,8 @@ impl VisionWorkspaceDims {
             v: hidden,
             attn_out: hidden,
             mlp_mid: mlp_values * 2,
-            mlp_aux: mlp_values * 2,
-            mlp_gate_up: mlp_values * 4,
+            mlp_aux: gated_values * 2,
+            mlp_gate_up: gated_values * 4,
             merged: merged * self.hidden_size * self.merge_size * self.merge_size * 2,
             proj_mid: if self.gated_merger {
                 0

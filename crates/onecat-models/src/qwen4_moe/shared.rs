@@ -8,14 +8,16 @@ use std::sync::{Arc, OnceLock};
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, HcPeerPool, OnecatStream, Session};
-use onecat_plan::{AccelDecision, LmHeadAccelPolicy};
+use onecat_plan::{AccelDecision, LmHeadAccelPolicy, QsaIndexLayout};
 use onecat_weights::WeightArena;
 
+use crate::blocks::SplitSave;
 use crate::blocks::{
     DcpAttentionState, HybridGdnPool, PagedKvArena, TieredKvLaneScratch, TieredKvShared,
     UnifiedLmHead, VisionBridge, VocabParallelEmbed,
 };
 
+use super::Qwen4MoeRank;
 use super::mtp_weights::{Qwen4MtpShared, Qwen4MtpState};
 use super::types::{
     DFlash2State, HcWeights, PleScratch, PleShared, Qwen4DFlash2Shared, Qwen4Layer,
@@ -60,6 +62,7 @@ pub(super) struct Qwen4Shared {
     pub(super) qsa_indexer_budget: i32,
     pub(super) qsa_page_size_idx: i32,
     pub(super) qsa_topk_num_pages: i32,
+    pub(super) qsa_index: QsaIndexLayout,
     pub(super) has_qsa_indexer: bool,
     pub(super) gdn_sigmoid_output_gate: bool,
     pub(super) qsa_ring_slot_bytes: usize,
@@ -254,6 +257,33 @@ pub(super) struct Qwen4ExecView<'a> {
     pub(super) df_aux_taps: Option<&'a [DeviceBuffer]>,
     pub(super) allow_verify_gdn_3in1: bool,
     pub(super) sp_hc_graph_safe: bool,
+    pub(super) split: Option<SplitSave>,
+}
+
+impl Qwen4MoeRank {
+    #[inline]
+    pub(super) fn exec_view(&self, sp_hc_graph_safe: bool) -> Qwen4ExecView<'_> {
+        Qwen4ExecView {
+            shared: &self.shared,
+            scratch: &self.scratch,
+            tiered_scratch: self.tiered_scratch.as_ref(),
+            dcp: self.dcp.as_ref(),
+            d_block_table: &self.step_io.d_block_table,
+            max_step_tokens: self.step_io.max_step_tokens,
+            has_active_mrope: self.step_io.has_active_mrope,
+            has_rope_pos_delta: self.has_rope_pos_delta,
+            mrope_positions_ptr: self.step_io.mrope_positions_ptr(),
+            vision: Some(&self.vision),
+            d_embed_local_ids: None,
+            hc_peer_pool: &self.hc_peer_pool,
+            ple_scratch: self.ple_scratch.as_ref(),
+            ple_first_row: 0,
+            df_aux_taps: self.dflash2.as_ref().map(|d| d.d_aux_taps.as_slice()),
+            allow_verify_gdn_3in1: true,
+            sp_hc_graph_safe,
+            split: None,
+        }
+    }
 }
 
 /// Returns `true` when `run_skinny_*_single_pass` is eligible: strictly on Main Path decode /

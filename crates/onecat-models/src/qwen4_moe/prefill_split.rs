@@ -6,15 +6,15 @@
 // independent part (cutting the step, stream choreography, interleaved layer loop) lives in
 // `crate::prefill_split`. Here: Qwen4's per-half metadata and the join of B's rows into the main scratch.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session};
-use onecat_plan::ModelConfig;
+use onecat_plan::{ModelConfig, SM70ExecutionPlan};
 
-use crate::blocks::LayerCancelPacer;
+use crate::blocks::{LayerCancelPacer, SplitSave};
 use crate::prefill_split::{
-    PrefillPartnerLease, SplitPlan, SplitSync, partner_capacity, plan_split, split_reserve_bytes,
-    with_main_copy_path,
+    PrefillPartnerLease, SplitPlan, SplitSync, partner_capacity, plan_split,
+    resolve_split_min_tokens, save_rows, split_reserve_bytes, with_main_copy_path,
 };
 use crate::{PrefillLaneRunner, StepInput};
 
@@ -36,6 +36,24 @@ pub(super) struct PrefillSplit {
 }
 
 impl PrefillSplit {
+    /// The split of one rank, `None` when the switch is off (`min_tokens == 0`).
+    pub(super) fn for_rank(
+        sess: &Session,
+        partner: Option<PrefillPartnerLease>,
+        shared: &Arc<Qwen4Shared>,
+        max_step_tokens: usize,
+        min_tokens: usize,
+        stream: OnecatStream,
+    ) -> Result<Option<Self>> {
+        if min_tokens == 0 {
+            return Ok(None);
+        }
+        let partner =
+            partner.context("prefill overlap enabled but the engine passed no partner")?;
+        let shared = Arc::clone(shared);
+        Self::new(sess, partner, shared, max_step_tokens, min_tokens, stream).map(Some)
+    }
+
     pub(super) fn new(
         sess: &Session,
         partner_ctx: PrefillPartnerLease,
@@ -64,23 +82,6 @@ impl PrefillSplit {
     }
 }
 
-/// VRAM the split takes from the KV pool for chunks of up to `max_step_tokens` rows: the partner of
-/// half B is a layers-only prefill lane runner for half the rows, and the all-reduces of both
-/// halves stage on the copy path.
-pub(super) fn split_reserve(
-    tp_size: usize,
-    model_cfg: &ModelConfig,
-    max_step_tokens: usize,
-) -> usize {
-    let lane = onecat_plan::lane::estimate_qwen4_lane_reserve_bytes(
-        tp_size,
-        model_cfg,
-        partner_capacity(max_step_tokens),
-        true,
-    );
-    split_reserve_bytes(lane, tp_size, max_step_tokens, model_cfg.hidden_size)
-}
-
 /// Why the micro-batch split cannot run on a rank of this configuration (empty when it can); the
 /// one place that decides, for the KV reserve and the split alike.
 pub(super) fn split_blockers(
@@ -88,6 +89,7 @@ pub(super) fn split_blockers(
     use_hc: bool,
     dflash2_active: bool,
     tiered_kv_active: bool,
+    qsa_index_sharded: bool,
 ) -> Vec<&'static str> {
     let mut blockers = Vec::new();
     if tp_size < 2 {
@@ -103,7 +105,53 @@ pub(super) fn split_blockers(
     if tiered_kv_active {
         blockers.push("the active-sparse tiered host KV is on");
     }
+    // The sharded selection runs collectives of its own, not verified on two streams.
+    if qsa_index_sharded {
+        blockers.push("the QSA index is sharded");
+    }
     blockers
+}
+
+/// The chunk length from which a rank splits, `0` with the switch off; a switch that cannot take
+/// effect on this configuration is an error (see [`split_blockers`]).
+pub(super) fn split_min_tokens(
+    plan: &SM70ExecutionPlan,
+    use_hc: bool,
+    dflash2_active: bool,
+    qsa_index_sharded: bool,
+) -> Result<usize> {
+    resolve_split_min_tokens(
+        plan.prefill_overlap_min_tokens,
+        "Qwen4-MoE",
+        &split_blockers(
+            plan.tp_size(),
+            use_hc,
+            dflash2_active,
+            plan.host_kv.active_sparse_enabled(),
+            qsa_index_sharded,
+        ),
+    )
+}
+
+/// VRAM the split takes from the KV pool for chunks of up to `max_step_tokens` rows (`0` with the
+/// switch off): the partner of half B is a layers-only prefill lane runner for half the rows, and
+/// the all-reduces of both halves stage on the copy path.
+pub(super) fn split_reserve(
+    min_tokens: usize,
+    tp_size: usize,
+    model_cfg: &ModelConfig,
+    max_step_tokens: usize,
+) -> usize {
+    if min_tokens == 0 {
+        return 0;
+    }
+    let lane = onecat_plan::lane::estimate_qwen4_lane_reserve_bytes(
+        tp_size,
+        model_cfg,
+        partner_capacity(max_step_tokens),
+        true,
+    );
+    split_reserve_bytes(lane, tp_size, max_step_tokens, model_cfg.hidden_size)
 }
 
 /// The cut of a step on a Qwen4 rank. It is never a later pipeline stage: it embeds the tokens of
@@ -119,7 +167,7 @@ fn plan_rank_split(
 impl Qwen4MoeRank {
     /// Called at the end of `prepare_step`: arms the micro-batch split for this step or clears it.
     pub(super) fn prepare_prefill_split(&mut self, input: &StepInput) {
-        if let Some(split) = self.split.as_mut() {
+        if let Some(split) = self.overlap.as_mut() {
             split.pending =
                 plan_rank_split(input, split.min_tokens, split.partner.max_chunk_tokens());
         }
@@ -128,25 +176,37 @@ impl Qwen4MoeRank {
     /// True when `forward_prepared_cancelable` must run the armed split instead of one pass.
     #[inline]
     pub(super) fn split_armed(&self) -> bool {
-        self.split.as_ref().is_some_and(|s| s.pending.is_some())
+        self.overlap.as_ref().is_some_and(|s| s.pending.is_some())
     }
 
-    /// Runs the armed split on the main stream (half A) and the partner stream (half B).
+    /// `(rows, tokens)` of the pass that saves the state a step is to save after `rows` of its
+    /// `num_tokens` rows: half B with the split armed, which carries on from half A. A save inside
+    /// half A runs the step as one pass.
+    pub(super) fn split_save_rows(&mut self, rows: i32, num_tokens: i32) -> (i32, i32) {
+        match self.overlap.as_mut() {
+            Some(split) => save_rows(&mut split.pending, rows, num_tokens),
+            None => (rows, num_tokens),
+        }
+    }
+
+    /// Runs the armed split on the main stream (half A) and the partner stream (half B); `save` is
+    /// the state half B saves on its way, in its own rows.
     /// Returns `Ok(false)` when cooperatively aborted via `cancel`.
     pub(super) fn forward_split(
         &mut self,
         sess: &Session,
         comm: Option<&Comm>,
+        save: Option<SplitSave>,
         cancel: Option<crate::StepCancelContext<'_>>,
         stream: OnecatStream,
     ) -> Result<bool> {
-        let Some(mut split) = self.split.take() else {
+        let Some(mut split) = self.overlap.take() else {
             anyhow::bail!("forward_split without prefill split state");
         };
         let result = with_main_copy_path(comm, || {
-            self.forward_split_inner(&mut split, sess, comm, cancel, stream)
+            self.forward_split_inner(&mut split, sess, comm, save, cancel, stream)
         });
-        self.split = Some(split);
+        self.overlap = Some(split);
         result
     }
 
@@ -155,6 +215,7 @@ impl Qwen4MoeRank {
         split: &mut PrefillSplit,
         sess: &Session,
         comm: Option<&Comm>,
+        save: Option<SplitSave>,
         cancel: Option<crate::StepCancelContext<'_>>,
         stream: OnecatStream,
     ) -> Result<bool> {
@@ -199,6 +260,9 @@ impl Qwen4MoeRank {
             let view_b = Qwen4ExecView {
                 ple_scratch: self.ple_scratch.as_ref(),
                 ple_first_row: pend.tokens_a,
+                // Half A has written its rows when B's layer starts, so B's state after `k` of its
+                // rows is the chunk's state after `tokens_a + k`.
+                split: save,
                 ..split.partner.exec_view()
             };
             let ple_copy_async = self

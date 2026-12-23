@@ -197,7 +197,7 @@ fn parses_official_nemochonk_params_json_and_layer_counts() {
     assert!((cfg.dsa_norm_eps - 1e-6).abs() < 1e-9);
     assert_eq!(cfg.bos_token_id, Some(1));
     assert_eq!(cfg.eos_token_ids, vec![2]);
-    assert!(cfg.has_recurrent_prefix_state(0));
+    assert!(cfg.has_recurrent_prefix_state());
     assert_eq!(mistral5_gdp_slot_bytes_per_rank(&cfg, 4), 7_102_464);
     assert_eq!(mistral5_gdp_slot_bytes_per_rank(&cfg, 1), 28_409_856);
     for tp in [1usize, 2, 4, 8] {
@@ -498,12 +498,28 @@ fn budgets_realistic_4x32gb_and_4x16gb_vram_and_exact_kv_indexer_bytes() {
     let compact = crate::lane_policy::LanePolicy {
         nvlink_full_mesh: true,
         compact: true,
+        enabled: true,
     }
     .resolve(&cfg_c64, &hw32[0], &mxfp4, 4096, 8 * GIB);
     assert!(compact.enabled && compact.prefer_main_when_idle);
     assert_eq!(compact.chunk_full, 2048);
     assert_eq!(compact.chunk_restricted, lane32.chunk_restricted);
     assert!(compact.estimated_vram_reserve_bytes < lane32.estimated_vram_reserve_bytes);
+
+    let disabled = crate::lane_policy::LanePolicy {
+        nvlink_full_mesh: true,
+        compact: false,
+        enabled: false,
+    }
+    .resolve(&cfg_c64, &hw32[0], &mxfp4, 4096, 8 * GIB);
+    assert!(!disabled.enabled);
+    assert_eq!(disabled.estimated_vram_reserve_bytes, 0);
+    assert!(
+        disabled
+            .disabled_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("--no-prefill-lane"))
+    );
 
     let cfg_cap1024 = EngineConfig {
         prefill_chunk: 1024,

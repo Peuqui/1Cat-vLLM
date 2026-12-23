@@ -117,18 +117,26 @@ impl ContinuousScheduler {
                 has_stop_strings = true;
             }
             if let Some(ref mask) = seq.req.token_mask {
-                all_pure_greedy = false;
-                has_stop_strings = true;
-                if token_masks.is_empty() {
-                    token_masks.reserve(num_seqs);
-                    token_masks.resize_with(row_i, || None);
-                }
-                let prefix = self
+                let raw_prefix = self
                     .detok_states
                     .get(&seq_id)
-                    .map(|d| d.mask_prefix(mask.as_ref()).to_owned())
-                    .unwrap_or_default();
-                token_masks.push(Some((Arc::clone(mask), prefix)));
+                    .map_or("", |d| d.decoded_text.as_str());
+                if !mask.is_unconstrained_for_next(raw_prefix, k1) {
+                    all_pure_greedy = false;
+                    has_stop_strings = true;
+                    if token_masks.is_empty() {
+                        token_masks.reserve(num_seqs);
+                        token_masks.resize_with(row_i, || None);
+                    }
+                    let prefix = self
+                        .detok_states
+                        .get(&seq_id)
+                        .map(|d| d.mask_prefix(mask.as_ref()).to_owned())
+                        .unwrap_or_default();
+                    token_masks.push(Some((Arc::clone(mask), prefix)));
+                } else if !token_masks.is_empty() {
+                    token_masks.push(None);
+                }
             } else if !token_masks.is_empty() {
                 token_masks.push(None);
             }
@@ -442,10 +450,13 @@ impl ContinuousScheduler {
         eos_token_ids: &[i32],
         max_context: usize,
     ) -> DeferredToken {
-        let is_eos = eos_token_ids.contains(&next_tok)
+        let is_eos = (!seq.req.sampling.ignore_eos && eos_token_ids.contains(&next_tok))
             || seq.req.sampling.stop_token_ids.contains(&next_tok);
         seq.generated_tokens.push(next_tok);
         seq.all_tokens.push(next_tok);
+        if let Some(ref mask) = seq.req.token_mask {
+            mask.on_token_committed(next_tok);
+        }
         if logprob_info.is_some() {
             seq.last_logprob = logprob_info.clone();
         }
@@ -458,7 +469,8 @@ impl ContinuousScheduler {
             || seq.all_tokens.len() >= max_context
         {
             Some(FinishReason::Length)
-        } else if seq.req.token_mask.is_none()
+        } else if !seq.req.sampling.ignore_eos
+            && seq.req.token_mask.is_none()
             && let Some((period, repeats)) =
                 super::loop_guard::check_verbatim_loop(&seq.generated_tokens)
         {

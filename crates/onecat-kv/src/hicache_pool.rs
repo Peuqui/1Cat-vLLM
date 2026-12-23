@@ -12,7 +12,7 @@ use crate::hicache::{
     HICACHE_SKIP_KV_EVICT_L1_BLOCK, HiCacheEvictOp, HiCacheMetrics, HiCachePrefetchOp,
     L2HostHiCache, PrefixL2Match,
 };
-use crate::radix_cache::{PrefixKey, root_prefix_seed};
+use crate::radix_cache::{PrefixKey, TextBlockHashIter, root_prefix_seed};
 
 impl PagedKvPool {
     /// Enables the bounded L2 CPU host HiCache backing evicted L1 KV blocks & GDN snapshots.
@@ -22,6 +22,14 @@ impl PagedKvPool {
                 Some(L2HostHiCache::new(max_bytes, bytes_per_block).with_dcp_size(self.dcp_size));
         } else {
             self.hicache = None;
+        }
+    }
+
+    /// Caps concurrent host GDN/SWA snapshots tracked in L2 to match `RankHiCacheHost`.
+    #[inline]
+    pub fn set_hicache_max_gdn_snapshots(&mut self, max_gdn_snapshots: usize) {
+        if let Some(ref mut l2) = self.hicache {
+            l2.set_max_gdn_snapshots(max_gdn_snapshots);
         }
     }
 
@@ -118,6 +126,46 @@ impl PagedKvPool {
                 l1_block_id: HICACHE_SKIP_KV_EVICT_L1_BLOCK,
                 l2_slot_id,
                 gdn_snapshot_slot: Some(gdn_snapshot_slot),
+                src_state_slab_slot: None,
+            });
+        }
+        true
+    }
+
+    /// Attaches an already-host-resident `HostStateSlab` slot to a block hash in L2 HiCache,
+    /// updating any matching pending evict op (or emitting a state-only host-to-host copy op when
+    /// the KV block itself was already resident in L2).
+    pub fn attach_evicted_state_slab_snapshot(
+        &mut self,
+        block_hash: u64,
+        state_slab_slot: usize,
+    ) -> bool {
+        let Some(ref mut l2) = self.hicache else {
+            return false;
+        };
+        let had_gdn = l2.has_gdn_snapshot(block_hash);
+        if !l2.attach_gdn_snapshot(block_hash, usize::MAX, None) {
+            return false;
+        }
+        let mut updated_existing = false;
+        for op in self.pending_evict_ops.iter_mut().rev() {
+            if op.block_hash == block_hash {
+                op.gdn_snapshot_slot = None;
+                op.src_state_slab_slot = Some(state_slab_slot);
+                updated_existing = true;
+                break;
+            }
+        }
+        if !updated_existing
+            && !had_gdn
+            && let Some(l2_slot_id) = l2.slot_of(block_hash)
+        {
+            self.pending_evict_ops.push(HiCacheEvictOp {
+                block_hash,
+                l1_block_id: HICACHE_SKIP_KV_EVICT_L1_BLOCK,
+                l2_slot_id,
+                gdn_snapshot_slot: None,
+                src_state_slab_slot: Some(state_slab_slot),
             });
         }
         true
@@ -168,16 +216,43 @@ impl PagedKvPool {
         prompt_tokens: &[i32],
         lora_adapter_hash: u64,
     ) -> PrefixL2Match {
-        if !self.enable_prefix_cache || prompt_tokens.len() <= self.block_size {
+        self.peek_text_prefix_with_l2(prompt_tokens, lora_adapter_hash, false)
+    }
+
+    /// Follow the contiguous L1 and L2 prefix without hashing the rest of the prompt.
+    pub fn peek_text_prefix_with_l2(
+        &self,
+        tokens: &[i32],
+        adapter: u64,
+        with_next: bool,
+    ) -> PrefixL2Match {
+        if !self.enable_prefix_cache {
             return PrefixL2Match::default();
         }
-        let max_match = (prompt_tokens.len() - 1) / self.block_size;
-        let key = PrefixKey::from_tokens_for_lora(
-            &prompt_tokens[..max_match * self.block_size],
-            self.block_size,
-            lora_adapter_hash,
-        );
-        self.peek_prefix_keys_with_l2(key.as_slice())
+        let keys = TextBlockHashIter::for_prompt(tokens, self.block_size, adapter);
+        if with_next {
+            self.peek_iter_with_l2(keys.shifted())
+        } else {
+            self.peek_iter_with_l2(keys)
+        }
+    }
+
+    fn peek_iter_with_l2(&self, mut keys: impl Iterator<Item = u64>) -> PrefixL2Match {
+        let mut hashes = Vec::new();
+        let first_missing = self.radix.walk_iter(&mut keys, |k| hashes.push(k));
+        let l1_blocks = hashes.len();
+        if let (Some(first), Some(l2)) = (first_missing, &self.hicache) {
+            hashes.extend(
+                std::iter::once(first)
+                    .chain(keys)
+                    .take_while(|&k| l2.contains(k)),
+            );
+        }
+        PrefixL2Match {
+            l1_blocks,
+            l2_blocks: hashes.len() - l1_blocks,
+            hashes,
+        }
     }
 
     /// Registers a text sequence reusing BOTH L1 resident blocks and L2 warm blocks, allocating

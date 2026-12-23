@@ -56,6 +56,7 @@ pub(crate) fn write_moe_payload_for_rank(
                     w_nbytes,
                     false,
                     1.0,
+                    false,
                 )?;
                 let mut scales = Vec::with_capacity(s_cap);
                 for chunk in chunks {
@@ -67,7 +68,7 @@ pub(crate) fn write_moe_payload_for_rank(
                         scales.extend_from_slice(&chunk.w2_s[r]);
                     }
                 }
-                w.end_streamed_tensor(0)?;
+                w.end_streamed_tensor()?;
                 w.add_tensor(
                     s_name,
                     Some(&scales),
@@ -132,6 +133,7 @@ pub(crate) fn write_moe_payload_for_rank(
                     c_nb,
                     false,
                     1.0,
+                    false,
                 )?;
                 for chunk in chunks {
                     w.write_streamed_chunk(if is_w13 {
@@ -140,8 +142,17 @@ pub(crate) fn write_moe_payload_for_rank(
                         &chunk.w2_c[r]
                     })?;
                 }
-                w.end_streamed_tensor(0)?;
-                w.begin_streamed_tensor(s_name, s_dtype, "nvfp4_raw", s_shape, s_nb, false, 1.0)?;
+                w.end_streamed_tensor()?;
+                w.begin_streamed_tensor(
+                    s_name,
+                    s_dtype,
+                    "nvfp4_raw",
+                    s_shape,
+                    s_nb,
+                    false,
+                    1.0,
+                    false,
+                )?;
                 for chunk in chunks {
                     w.write_streamed_chunk(if is_w13 {
                         &chunk.w13_s[r]
@@ -149,7 +160,7 @@ pub(crate) fn write_moe_payload_for_rank(
                         &chunk.w2_s[r]
                     })?;
                 }
-                w.end_streamed_tensor(0)?;
+                w.end_streamed_tensor()?;
                 let mut g_bytes = Vec::with_capacity(d.num_experts * 4);
                 for chunk in chunks {
                     let gs = if is_w13 { &chunk.w13_g } else { &chunk.w2_g };

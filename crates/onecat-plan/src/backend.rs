@@ -8,10 +8,14 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use anyhow::Result;
 use onecat_ops::{BackendInfo, DeviceInfo, OnecatBackendCaps};
 use serde::{Deserialize, Serialize};
 
 use crate::config::EngineConfig;
+use crate::model_config::ModelConfig;
+use crate::plan::SM70ExecutionPlan;
+use crate::scheduler_config::SchedulerPolicyConfig;
 
 /// Supported NVIDIA GPU architecture backend plugins.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -379,6 +383,36 @@ pub fn resolve_backend_library_with_env(
         }
     }
     None
+}
+
+impl SM70ExecutionPlan {
+    /// [`Self::resolve`] for the backend library of `arch`, instead of the loaded one.
+    pub fn resolve_for_arch(
+        arch: ArchBackend,
+        config: &EngineConfig,
+        hw_infos: &[DeviceInfo],
+        model_cfg: &ModelConfig,
+    ) -> Result<Self> {
+        Self::resolve_for_arch_with_dcp(arch, config, hw_infos, model_cfg, model_cfg.dcp_enabled)
+    }
+
+    /// [`Self::resolve_with_dcp`] for the backend library of `arch`.
+    pub fn resolve_for_arch_with_dcp(
+        arch: ArchBackend,
+        config: &EngineConfig,
+        hw_infos: &[DeviceInfo],
+        model_cfg: &ModelConfig,
+        enable_dcp: bool,
+    ) -> Result<Self> {
+        Self::resolve_for_backend(
+            config,
+            hw_infos,
+            model_cfg,
+            enable_dcp,
+            SchedulerPolicyConfig::default(),
+            &arch.backend_info(),
+        )
+    }
 }
 
 #[cfg(test)]

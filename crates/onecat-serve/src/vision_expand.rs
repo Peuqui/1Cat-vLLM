@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.3.0 — Pure multimodal placeholder splitting, content-hash salting,
 // DeepSeek-V4.1 / Qwen-VL / SigLIP grid planning, and span expansion helpers (0 unsafe).
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -12,10 +13,117 @@ use onecat_vision::{
     PIXTRAL_DEFAULT_IMAGE_BREAK_TOKEN_ID, PIXTRAL_DEFAULT_IMAGE_END_TOKEN_ID,
     PIXTRAL_DEFAULT_MAX_IMAGE_EDGE, PadResizeConfig, RgbImage, VisionArch, VisionModelMetadata,
     fnv1a_64_image, plan_pad_resize, plan_pixtral_grid, render_pad_canvas, resize_rgb_bicubic,
-    resize_rgb_bilinear, smart_resize_grid,
+    smart_resize_grid,
 };
+use serde_json::Value;
 
+use crate::chat_template::TemplateMessage;
+
+use super::vision_cache::PreparedPicture;
 use super::{AUDIO_PLACEHOLDER, VIDEO_PLACEHOLDER, VISION_PLACEHOLDER};
+
+const MEDIA_ESC_PREFIX: char = '\u{FDD0}';
+const MEDIA_ESC_LITERAL_PREFIX: &str = "\u{FDD0}\u{FDD2}";
+const MEDIA_ESC_VISION: &str = "\u{FDD0}I\u{FDD1}";
+const MEDIA_ESC_VIDEO: &str = "\u{FDD0}V\u{FDD1}";
+const MEDIA_ESC_AUDIO: &str = "\u{FDD0}A\u{FDD1}";
+
+/// Escapes any literal media placeholder strings (or the internal sentinel prefix) in plain text
+/// so structured multimodal expansion splits ONLY on real media blocks (#2136).
+pub(crate) fn escape_literal_media_placeholders(text: &str) -> Cow<'_, str> {
+    if !text.contains(MEDIA_ESC_PREFIX)
+        && !text.contains(VISION_PLACEHOLDER)
+        && !text.contains(VIDEO_PLACEHOLDER)
+        && !text.contains(AUDIO_PLACEHOLDER)
+    {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        text.replace(MEDIA_ESC_PREFIX, MEDIA_ESC_LITERAL_PREFIX)
+            .replace(VISION_PLACEHOLDER, MEDIA_ESC_VISION)
+            .replace(VIDEO_PLACEHOLDER, MEDIA_ESC_VIDEO)
+            .replace(AUDIO_PLACEHOLDER, MEDIA_ESC_AUDIO),
+    )
+}
+
+/// Restores any literal media placeholders previously escaped by
+/// [`escape_literal_media_placeholders`] immediately before text tokenization.
+pub(crate) fn unescape_literal_media_placeholders(text: &str) -> Cow<'_, str> {
+    if !text.contains(MEDIA_ESC_PREFIX) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        text.replace(MEDIA_ESC_VISION, VISION_PLACEHOLDER)
+            .replace(MEDIA_ESC_VIDEO, VIDEO_PLACEHOLDER)
+            .replace(MEDIA_ESC_AUDIO, AUDIO_PLACEHOLDER)
+            .replace(MEDIA_ESC_LITERAL_PREFIX, "\u{FDD0}"),
+    )
+}
+
+/// Recursively escapes literal media placeholders inside arbitrary JSON template inputs
+/// (`tools`, `tool_calls.arguments`, `reasoning_content`, etc.) when a request carries real media.
+pub(crate) fn escape_json_strings_in_place(val: &mut Value) {
+    match val {
+        Value::String(s) => {
+            if let Cow::Owned(escaped) = escape_literal_media_placeholders(s) {
+                *s = escaped;
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                escape_json_strings_in_place(item);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                escape_json_strings_in_place(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Escapes literal media placeholders across all non-media fields of `messages`
+/// (`tool_calls`, `reasoning_content`, `name`, plus `content` of messages with zero attached
+/// media). Messages carrying attached media already had their plain-text parts escaped by
+/// `media_parse` / `anthropic_types` while retaining raw placeholders for real media blocks.
+pub(crate) fn escape_template_messages_for_media(
+    messages: &[TemplateMessage],
+) -> Vec<TemplateMessage> {
+    messages
+        .iter()
+        .map(|msg| {
+            let mut m = msg.clone();
+            if m.media.is_empty()
+                && m.images.is_empty()
+                && let Cow::Owned(escaped) = escape_literal_media_placeholders(&m.content)
+            {
+                m.content = escaped;
+            }
+            if let Some(ref mut name) = m.name
+                && let Cow::Owned(escaped) = escape_literal_media_placeholders(name)
+            {
+                *name = escaped;
+            }
+            if let Some(ref mut rc) = m.reasoning_content
+                && let Cow::Owned(escaped) = escape_literal_media_placeholders(rc)
+            {
+                *rc = escaped;
+            }
+            if let Some(ref mut calls) = m.tool_calls {
+                for tc in calls {
+                    if let Cow::Owned(escaped) =
+                        escape_literal_media_placeholders(&tc.function.name)
+                    {
+                        tc.function.name = escaped;
+                    }
+                    escape_json_strings_in_place(&mut tc.function.arguments);
+                }
+            }
+            m
+        })
+        .collect()
+}
 
 pub(super) fn split_media_placeholders(text: &str) -> Vec<&str> {
     let mut segments = Vec::new();
@@ -38,7 +146,33 @@ pub(super) fn split_media_placeholders(text: &str) -> Vec<&str> {
     }
 }
 
-pub(super) fn hash_video_frames(frames: &[RgbImage]) -> u64 {
+/// Hashes and resizes one decoded picture or video and lays out its tokens.
+pub(super) fn prepare_media_item(
+    is_video: bool,
+    frames: Vec<RgbImage>,
+    eff: &VisionModelMetadata,
+) -> Result<PreparedPicture> {
+    let first = frames
+        .first()
+        .context("video media item contains zero frames")?;
+    let base_hash = if is_video {
+        hash_video_frames(&frames)
+    } else {
+        fnv1a_64_image(first)
+    };
+    let decoded_bytes = frames.iter().map(|f| f.data.len()).sum();
+    let mut tokens = Vec::new();
+    let (input, grid_thw) =
+        expand_single_media_item(is_video, frames, eff, base_hash, &mut tokens)?;
+    Ok(PreparedPicture {
+        tokens,
+        input,
+        grid_thw,
+        decoded_bytes,
+    })
+}
+
+fn hash_video_frames(frames: &[RgbImage]) -> u64 {
     let mut acc = 0xcbf2_9ce4_8422_2325u64 ^ (frames.len() as u64);
     for frame in frames {
         acc ^= fnv1a_64_image(frame);
@@ -69,7 +203,7 @@ fn resize_if_needed(img: RgbImage, h: usize, w: usize) -> Result<RgbImage> {
     if img.height == h && img.width == w {
         Ok(img)
     } else {
-        resize_rgb_bilinear(&img, h, w)
+        resize_rgb_bicubic(&img, h, w)
     }
 }
 
@@ -117,7 +251,7 @@ fn expand_aligned_canvas_image(
     eff: &VisionModelMetadata,
     base_hash: u64,
     prompt_tokens: &mut Vec<i32>,
-) -> Result<(VisionImageInput, usize, [i32; 3])> {
+) -> Result<(VisionImageInput, [i32; 3])> {
     let plan = plan_pad_resize(
         image.height,
         image.width,
@@ -130,16 +264,16 @@ fn expand_aligned_canvas_image(
     let toff = push_vision_span(prompt_tokens, eff, n_tok);
     let mut entry = VisionImageInput::new(canvas, chash, toff, n_tok);
     entry.grid_thw = Some(gthw);
-    Ok((entry, toff, gthw))
+    Ok((entry, gthw))
 }
 
-pub(super) fn expand_single_media_item(
+fn expand_single_media_item(
     is_video: bool,
     mut frames: Vec<RgbImage>,
     eff: &VisionModelMetadata,
     base_hash: u64,
     prompt_tokens: &mut Vec<i32>,
-) -> Result<(VisionImageInput, usize, [i32; 3])> {
+) -> Result<(VisionImageInput, [i32; 3])> {
     let first = frames
         .first()
         .context("video media item contains zero frames")?;
@@ -157,7 +291,7 @@ pub(super) fn expand_single_media_item(
         let toff = push_vision_span(prompt_tokens, eff, n_tok);
         let mut v = VisionImageInput::new(prepped, chash, toff, n_tok);
         v.grid_thw = Some(gthw);
-        return Ok((v, toff, gthw));
+        return Ok((v, gthw));
     }
     if !is_video && eff.arch == VisionArch::MistralPixtral {
         let max_edge = if eff.max_image_edge > 0 {
@@ -183,7 +317,7 @@ pub(super) fn expand_single_media_item(
         let resized = resize_rgb_bicubic(&frames.remove(0), pg.height, pg.width)?;
         let mut v = VisionImageInput::new(resized, chash, toff, n_prompt);
         v.grid_thw = Some(gthw);
-        return Ok((v, toff, gthw));
+        return Ok((v, gthw));
     }
     if eff.arch == VisionArch::MuseGlimmer {
         anyhow::ensure!(
@@ -211,7 +345,7 @@ pub(super) fn expand_single_media_item(
         };
         let mut v = VisionImageInput::new(img, chash, toff, n_tok);
         v.grid_thw = Some(gthw);
-        return Ok((v, toff, gthw));
+        return Ok((v, gthw));
     }
     if !is_video && eff.arch == VisionArch::DeepSeekVl {
         let dg = plan_deepseek_v41_grid(
@@ -228,7 +362,7 @@ pub(super) fn expand_single_media_item(
         let toff = push_vision_span(prompt_tokens, eff, dg.num_tokens);
         let mut v = VisionImageInput::new(frames.remove(0), chash, toff, dg.num_tokens);
         v.grid_thw = Some(gthw);
-        return Ok((v, toff, gthw));
+        return Ok((v, gthw));
     }
     let g = smart_resize_grid(
         first.height,
@@ -268,7 +402,7 @@ pub(super) fn expand_single_media_item(
         v.grid_thw = Some(gthw);
         v
     };
-    Ok((entry, toff, gthw))
+    Ok((entry, gthw))
 }
 
 fn check_vit_item(tokens: usize) -> Result<()> {
@@ -286,12 +420,30 @@ mod tests {
 
     #[test]
     fn single_item_must_fit_one_vision_subbatch() {
-        for tokens in [1, 1279, 1280] {
+        for tokens in [1, 1280, 4096] {
             check_vit_item(tokens).unwrap();
         }
-        for tokens in [1281, 4096, 33 * 256, 16384] {
+        for tokens in [4097, 33 * 256, 16384] {
             let err = check_vit_item(tokens).unwrap_err().to_string();
             assert!(err.contains("max_pixels") && err.contains("frames"));
+        }
+    }
+
+    #[test]
+    fn a_picture_made_smaller_keeps_its_thin_lines() {
+        // One white column in four: a quarter of the light, wherever the samples fall.
+        let (w, h) = (1024usize, 256usize);
+        let data = (0..h * w * 3)
+            .map(|i| if (i / 3) % w % 4 == 1 { 255 } else { 0 })
+            .collect();
+        let img = resize_if_needed(RgbImage::new(w, h, data).unwrap(), 64, 256).unwrap();
+        let inner = |y: usize, x: usize| i32::from(img.data[(y * 256 + x) * 3]);
+        for x in 8..248 {
+            assert!(
+                (inner(32, x) - 64).abs() <= 24,
+                "column {x}: {}",
+                inner(32, x)
+            );
         }
     }
 
@@ -305,5 +457,113 @@ mod tests {
             let error = crate::media_parse::try_parse_video_part(&part, 0).unwrap_err();
             assert!(error.contains("frames"));
         }
+    }
+
+    #[test]
+    fn literal_placeholders_in_user_tool_and_schema_text_never_collide_with_real_media() {
+        use crate::chat_template::{
+            ChatTemplateRenderer, RenderOptions, TemplateFamily, TemplateFunctionCall,
+            TemplateMessage, TemplateToolCall,
+        };
+        use crate::media_parse::try_extract_content_and_media;
+        use crate::vision_input::{DecodedMedia, VisionPixelBounds, expand_media_prompt_with};
+
+        // 1. User message combines literal placeholder text + one real image block.
+        let raw_user = serde_json::json!([
+            {"type": "text", "text": format!("Explain literal {VISION_PLACEHOLDER} and {VIDEO_PLACEHOLDER}!")},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+        ]);
+        let (user_text, user_media) = try_extract_content_and_media(Some(&raw_user)).unwrap();
+        assert_eq!(user_media.len(), 1);
+        assert_eq!(user_text.matches(VISION_PLACEHOLDER).count(), 1);
+
+        // 2. System, assistant tool_calls, tool output, and tools JSON schema also carry literals.
+        let mut assistant =
+            TemplateMessage::simple("assistant", format!("Saw {VISION_PLACEHOLDER}"));
+        assistant.tool_calls = Some(vec![TemplateToolCall {
+            id: "call_1".to_string(),
+            kind: "function".to_string(),
+            function: TemplateFunctionCall {
+                name: "inspect".to_string(),
+                arguments: serde_json::json!({"snippet": VISION_PLACEHOLDER}),
+            },
+        }]);
+        let mut tool_msg =
+            TemplateMessage::simple("tool", format!("file_out: {VISION_PLACEHOLDER}"));
+        tool_msg.name = Some("inspect".to_string());
+        tool_msg.tool_call_id = Some("call_1".to_string());
+        let mut user_msg = TemplateMessage::simple("user", user_text);
+        user_msg.media = user_media;
+        let msgs = vec![
+            TemplateMessage::simple("system", format!("Doc mentions {VISION_PLACEHOLDER}")),
+            assistant,
+            tool_msg,
+            user_msg,
+        ];
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "inspect",
+                "description": format!("Handles {VISION_PLACEHOLDER}")
+            }
+        })];
+
+        let tmpl = ChatTemplateRenderer::from_template_str(None, "", "", TemplateFamily::Qwen4);
+        let rendered = tmpl.render(
+            &msgs,
+            &RenderOptions {
+                add_generation_prompt: true,
+                tools: Some(&tools),
+                ..RenderOptions::default()
+            },
+        );
+        assert_eq!(rendered.image_count, 1);
+
+        let meta = VisionModelMetadata {
+            arch: VisionArch::MistralPixtral,
+            patch_size: 14,
+            temporal_patch_size: 1,
+            merge_size: 2,
+            min_pixels: 28 * 28,
+            max_pixels: 1540 * 1540,
+            max_image_tokens: 0,
+            max_image_edge: 1540,
+            vision_start_token_id: -1,
+            vision_end_token_id: 13,
+            image_token_id: 10,
+            image_break_token_id: 12,
+            patch_expand_factor: 1,
+            resize_mode: onecat_vision::ResizeMode::Stretch,
+        };
+        let bounds = VisionPixelBounds::default();
+        let img = DecodedMedia::Image {
+            image: RgbImage::solid(28, 28, [1, 2, 3]).unwrap(),
+            bounds,
+        };
+        let mut seen_text = String::new();
+        let prep = expand_media_prompt_with(&rendered.text, vec![img], &meta, bounds, |seg| {
+            seen_text.push_str(seg);
+            Ok(vec![1])
+        })
+        .expect("literal placeholders in text/tool/schema must not cause mismatch 400");
+        assert_eq!(prep.vision_images.len(), 1);
+        assert!(
+            seen_text.contains(VISION_PLACEHOLDER) && seen_text.contains(VIDEO_PLACEHOLDER),
+            "literal placeholder text must be preserved verbatim for tokenization"
+        );
+        assert!(!seen_text.contains('\u{FDD0}'));
+
+        // 3. Text-only request with literal placeholder renders cleanly with zero sentinels.
+        let (plain_text, plain_media) = try_extract_content_and_media(Some(&serde_json::json!(
+            format!("Code: {VISION_PLACEHOLDER}")
+        )))
+        .unwrap();
+        assert!(plain_media.is_empty());
+        let plain_rendered = tmpl.render(
+            &[TemplateMessage::simple("user", plain_text)],
+            &RenderOptions::default(),
+        );
+        assert!(plain_rendered.text.contains(VISION_PLACEHOLDER));
+        assert!(!plain_rendered.text.contains('\u{FDD0}'));
     }
 }

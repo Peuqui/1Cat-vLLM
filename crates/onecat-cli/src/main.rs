@@ -16,6 +16,7 @@ mod preflight;
 mod verify_ci;
 mod verify_prefix;
 mod verify_prefix_fixture;
+mod video;
 
 use std::sync::Arc;
 
@@ -52,7 +53,6 @@ async fn main() -> Result<()> {
     if let Some(card) = cli.command.backend_card()? {
         onecat_ops::select_backend_card(card)?;
     }
-    onecat_ops::verify_abi_version()?;
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -66,8 +66,10 @@ async fn main() -> Result<()> {
     ) {
         onecat_ops::ensure_eager_cuda_module_loading();
     }
+    onecat_ops::verify_abi_version()?;
     match cli.command {
         Commands::Image(args) => image::run(args),
+        Commands::Video(args) => video::run(args),
         Commands::Doctor { min_sm_clock, json } => run_doctor(min_sm_clock, json),
         Commands::Engram {
             model,
@@ -84,6 +86,7 @@ async fn main() -> Result<()> {
             dflash2_dir,
             dspark_dir,
             embed_from,
+            mmproj,
             qpn2,
             no_dedup_replicated,
             refresh_tokenizer,
@@ -97,6 +100,7 @@ async fn main() -> Result<()> {
             dflash2_dir,
             dspark_dir,
             embed_from,
+            mmproj,
             qpn2,
             dedup_replicated: !no_dedup_replicated,
             refresh_tokenizer,
@@ -182,6 +186,7 @@ async fn main() -> Result<()> {
             dflash2_dir,
             dspark_dir,
             embed_from,
+            mmproj,
             stage,
             devices,
             max_context,
@@ -207,6 +212,7 @@ async fn main() -> Result<()> {
                 dflash2_dir,
                 dspark_dir,
                 embed_from,
+                mmproj,
                 prepack_qpn2: true,
             };
             let pre = preflight_model_and_overlays(&PreflightInput {
@@ -257,6 +263,7 @@ async fn main() -> Result<()> {
             dflash2_dir,
             dspark_dir,
             embed_from,
+            mmproj,
             model,
             stage,
             pp_stage,
@@ -303,6 +310,7 @@ async fn main() -> Result<()> {
                 dflash2_dir,
                 dspark_dir,
                 embed_from,
+                mmproj,
                 prepack_qpn2: !no_repack_qpn2,
             };
             let pre = preflight_model_and_overlays(&PreflightInput {
@@ -421,6 +429,7 @@ async fn main() -> Result<()> {
             dflash2_dir,
             dspark_dir,
             embed_from,
+            mmproj,
             model,
             served_name,
             stage,
@@ -477,6 +486,7 @@ async fn main() -> Result<()> {
                 dflash2_dir,
                 dspark_dir,
                 embed_from,
+                mmproj,
                 prepack_qpn2: !no_repack_qpn2,
             };
             let pre = preflight_model_and_overlays(&PreflightInput {

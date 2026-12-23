@@ -48,7 +48,7 @@ fn tower_of(tensors: &[(String, u64)]) -> VisionTowerInPack {
 fn write_pack(dir: &Path, tensors: &[(String, u64)], info: &Value) {
     fs::create_dir_all(dir).unwrap();
     let tensors: Vec<(&str, u64)> = tensors.iter().map(|(n, b)| (n.as_str(), *b)).collect();
-    write_onecw_manifest(&dir.join("rank0.1cw"), manifest(&tensors));
+    write_onecw_manifest(&dir.join("rank0.1cw"), &manifest(&tensors));
     fs::write(dir.join("stage_info.json"), info.to_string()).unwrap();
 }
 
@@ -87,11 +87,11 @@ fn the_probe_sums_the_aligned_vision_tensors_of_a_pack() {
     assert_eq!(vision_tower_of_tensors(tower.iter().copied()), expected);
 
     let with = TempDir::new("tower_probe");
-    write_onecw_manifest(&with.0.join("rank0.1cw"), manifest(&tower));
+    write_onecw_manifest(&with.0.join("rank0.1cw"), &manifest(&tower));
     assert_eq!(probe_onecw_pack(&with.0).unwrap().vision_tower, expected);
 
     let without = TempDir::new("tower_probe_none");
-    write_onecw_manifest(&without.0.join("rank0.1cw"), manifest(&[TEXT_TENSOR]));
+    write_onecw_manifest(&without.0.join("rank0.1cw"), &manifest(&[TEXT_TENSOR]));
     assert_eq!(
         probe_onecw_pack(&without.0).unwrap().vision_tower,
         VisionTowerInPack::default()

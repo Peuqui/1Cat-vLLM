@@ -12,9 +12,7 @@ use onecat_ops::{
 };
 use onecat_plan::AccelerationProfile;
 
-use crate::blocks::{
-    PoolingStrategy, build_dummy_embed_step, pool_and_normalize, read_fp16_hidden_f32,
-};
+use crate::blocks::PoolingStrategy;
 use crate::{
     GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, PrefillLaneRunner, StepInput,
 };
@@ -29,6 +27,7 @@ impl ModelRunner for Qwen4MoeRank {
         input: &StepInput,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.split.take();
         self.step_io.validate_step(input)?;
         self.vision.clear_pending();
         self.shared.gdn_pool.reclaim_abandoned_verify_round_shared();
@@ -308,31 +307,33 @@ impl ModelRunner for Qwen4MoeRank {
             max_kv_len,
             max_blocks_per_seq,
         } = dims;
+        let save = self.split.take();
         let completed = if self.split_armed() {
             let _ = self.lm_head.ensure_p2p_ll_ready(comm, true)?;
-            self.forward_split(sess, comm, cancel, stream)?
+            self.forward_split(sess, comm, save, cancel, stream)?
         } else {
             let ptrs = self.resolve_target_step_ptrs(false, DevicePtr::null())?;
             let p2p_ll = self.lm_head.ensure_p2p_ll_ready(comm, true)?;
             let sp_hc_graph_safe = self.dflash2.is_some() || self.mtp.is_some();
-            self.exec_view(sp_hc_graph_safe)
-                .forward_target_layers_range_with_ptrs(
-                    sess,
-                    comm,
-                    p2p_ll,
-                    &ptrs,
-                    0,
-                    self.shared.layers.len(),
-                    true,
-                    true,
-                    num_seqs,
-                    num_tokens,
-                    max_q_len,
-                    max_kv_len,
-                    max_blocks_per_seq,
-                    cancel,
-                    stream,
-                )?
+            let mut view = self.exec_view(sp_hc_graph_safe);
+            view.split = save;
+            view.forward_target_layers_range_with_ptrs(
+                sess,
+                comm,
+                p2p_ll,
+                &ptrs,
+                0,
+                self.shared.layers.len(),
+                true,
+                true,
+                num_seqs,
+                num_tokens,
+                max_q_len,
+                max_kv_len,
+                max_blocks_per_seq,
+                cancel,
+                stream,
+            )?
         };
         self.vision.clear_pending();
         if !completed {
@@ -425,6 +426,16 @@ impl ModelRunner for Qwen4MoeRank {
         self.save_gdn_states_impl(copies, stream)
     }
 
+    fn plan_split_save(
+        &mut self,
+        slots: [i32; 2],
+        rows: i32,
+        input: &StepInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.plan_split_save_impl(slots, rows, input, stream)
+    }
+
     fn release_gdn_slots(&mut self, slots: &[i32]) {
         self.shared.gdn_pool.release_slots_shared(slots);
     }
@@ -447,6 +458,10 @@ impl ModelRunner for Qwen4MoeRank {
             .map(|d| d.shared.max_batch)
             .or_else(|| self.mtp.as_ref().map(|m| m.shared.max_batch))
             .unwrap_or(0)
+    }
+
+    fn can_replay_mtp_graphs(&self, comm: Option<&Comm>) -> bool {
+        self.dflash2.is_some() || self.can_capture_mtp_lm_head(comm)
     }
 
     fn spec_capture_widths(&self) -> Vec<usize> {
@@ -571,12 +586,21 @@ impl ModelRunner for Qwen4MoeRank {
         self.execute_mtp_sync_impl(sess, comm, graph_cache, sync, stream)
     }
 
-    #[inline]
     fn mtp_sync_launched_in_round(&self) -> bool {
         self.dflash2
             .as_ref()
             .is_some_and(|df| df.sync_launched_in_round)
             || self.mtp.as_ref().is_some_and(|m| m.sync_launched_in_round)
+    }
+
+    fn take_last_draft_dist(&mut self) -> Option<crate::DraftTopKDist> {
+        if let Some(ref mut df) = self.dflash2 {
+            df.last_draft_dist.take()
+        } else if let Some(ref mut mtp) = self.mtp {
+            mtp.last_draft_dist.take()
+        } else {
+            None
+        }
     }
 
     fn set_spec_gpu_timing(&mut self, enabled: bool) {
@@ -588,7 +612,6 @@ impl ModelRunner for Qwen4MoeRank {
         self.spec_timer.take_last()
     }
 
-    #[inline]
     fn kv_host_bytes_per_block(&self) -> usize {
         self.kv_host_bytes_per_block_impl()
     }
@@ -649,7 +672,6 @@ impl ModelRunner for Qwen4MoeRank {
         self.prefetch_kv_block_from_host_async_impl(src_host_buf, block_id, dma_stream, done_event)
     }
 
-    #[inline]
     fn gdn_host_bytes_per_slot(&self) -> usize {
         self.gdn_host_bytes_per_slot_impl()
     }
@@ -674,7 +696,6 @@ impl ModelRunner for Qwen4MoeRank {
         self.prefetch_gdn_slot_from_host_async_impl(src_host_buf, slot, dma_stream, done_event)
     }
 
-    #[inline]
     fn supports_embeddings(&self) -> bool {
         true
     }
@@ -686,29 +707,7 @@ impl ModelRunner for Qwen4MoeRank {
         step: &StepInput,
         stream: OnecatStream,
     ) -> Result<Option<Vec<f32>>> {
-        self.prepare_step(sess, step, stream)?;
-        let dims = step.forward_dims();
-        self.forward_target_layers(
-            sess,
-            comm,
-            dims.num_seqs,
-            dims.num_tokens,
-            dims.max_q_len,
-            dims.max_kv_len,
-            dims.max_blocks_per_seq,
-            DevicePtr::null(),
-            false,
-            stream,
-        )?;
-        self.vision.clear_pending();
-        let hidden = read_fp16_hidden_f32(
-            &self.scratch.d_hidden,
-            dims.num_tokens as usize,
-            self.shared.hidden_size as usize,
-            self.shared.rank,
-            stream,
-        )?;
-        Ok(Some(hidden))
+        self.embed_step_impl(sess, comm, step, stream)
     }
 
     fn embed_tokens(
@@ -720,28 +719,7 @@ impl ModelRunner for Qwen4MoeRank {
         dimensions: Option<usize>,
         stream: OnecatStream,
     ) -> Result<Option<Vec<f32>>> {
-        if token_ids.is_empty() {
-            return Ok(Some(Vec::new()));
-        }
-        let step = build_dummy_embed_step(
-            token_ids,
-            self.active_dummy_kv_block(),
-            self.shared.kv_arena.block_size,
-            self.shared.gdn_pool.dummy_slot,
-        )?;
-        let Some(hidden) = self.embed_step(sess, comm, &step, stream)? else {
-            return Ok(None);
-        };
-        if self.shared.rank != 0 {
-            return Ok(Some(Vec::new()));
-        }
-        Ok(Some(pool_and_normalize(
-            &hidden,
-            token_ids.len(),
-            self.shared.hidden_size as usize,
-            pooling,
-            dimensions,
-        )))
+        self.embed_tokens_impl(sess, comm, token_ids, pooling, dimensions, stream)
     }
 
     fn has_vision_tower(&self) -> bool {

@@ -55,6 +55,20 @@ pub(crate) fn split_reserve_bytes(
     lane_reserve_bytes + split_stage_bytes(tp_size, max_step_tokens, hidden_size)
 }
 
+/// `(rows, tokens)` of the pass that saves the state a step is to save after `rows` of its
+/// `num_tokens` rows. With a split armed that pass is half B, so both count from half A's end; a save
+/// inside half A or at its end disarms the split, and the step runs as one pass.
+pub(crate) fn save_rows(pending: &mut Option<SplitPlan>, rows: i32, num_tokens: i32) -> (i32, i32) {
+    if let Some(plan) = pending.as_ref() {
+        let first = plan.tokens_a as i32;
+        if rows > first {
+            return (rows - first, plan.tokens_b as i32);
+        }
+        *pending = None;
+    }
+    (rows, num_tokens)
+}
+
 /// Cuts `input` into halves if it is a plain single-sequence prefill of at least `min_tokens` rows
 /// whose second half fits the partner (`partner_max_tokens`).
 ///
@@ -524,6 +538,10 @@ impl SplitSync {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "prefill_split_save_tests.rs"]
+mod save_tests;
 
 #[cfg(test)]
 #[path = "prefill_split_tests.rs"]

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DevicePtr, Event, OnecatStream, PinnedBuf, Session};
-use onecat_plan::{KvCodecKind, ModelConfig, SM70ExecutionPlan};
+use onecat_plan::{KvCodecKind, ModelConfig, QsaIndexLayout, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
 use tracing::info;
 
@@ -222,6 +222,8 @@ pub(super) struct Qwen4MtpState {
     pub(super) last_verify_k: usize,
     pub(super) last_verify_eff_b: usize,
     pub(super) last_verify_used_graph: bool,
+    pub(super) stochastic: Option<crate::blocks::SpecStochasticScratch>,
+    pub(super) last_draft_dist: Option<crate::DraftTopKDist>,
 }
 
 impl Qwen4MtpState {
@@ -258,8 +260,7 @@ pub(super) fn init_mtp_state(
     block_size: i32,
     kv_codec: KvCodecKind,
     total_kv_blocks: usize,
-    qsa_page_size_idx: i32,
-    qsa_indexer_dim: i32,
+    qsa_index: &QsaIndexLayout,
     qsa_ring_slot_bytes: usize,
     total_gdn_slots: usize,
     max_step_tokens: usize,
@@ -458,7 +459,7 @@ pub(super) fn init_mtp_state(
                 max_logit_rows: max_rows,
                 max_full_logit_rows: max_rows,
                 max_last_hidden_rows: max_rows,
-                alloc_packed_argmax: tp_size == 2 || tp_size == 4,
+                alloc_packed_argmax: matches!(tp_size, 1 | 2 | 4),
                 alloc_verify_tokens: 0,
                 lm_head_policy: plan.accel.lm_head.policy,
                 top1_policy: plan.accel.lm_head_top1.policy,
@@ -487,8 +488,7 @@ pub(super) fn init_mtp_state(
     let mut k_idx_caches = Vec::new();
     let mut qsa_raw_k_rings = Vec::new();
     if has_qsa_indexer {
-        let idx_cache_bytes =
-            total_kv_blocks * (qsa_page_size_idx as usize) * (qsa_indexer_dim as usize) * 2;
+        let idx_cache_bytes = total_kv_blocks * qsa_index.block_bytes();
         for _ in 0..num_layers {
             k_idx_caches.push(sess.alloc_zeroed(idx_cache_bytes, stream)?);
             qsa_raw_k_rings.push(sess.alloc_zeroed(total_gdn_slots * qsa_ring_slot_bytes, stream)?);
@@ -619,5 +619,7 @@ pub(super) fn init_mtp_state(
         last_verify_k: 0,
         last_verify_eff_b: 0,
         last_verify_used_graph: false,
+        stochastic: None,
+        last_draft_dist: None,
     })
 }

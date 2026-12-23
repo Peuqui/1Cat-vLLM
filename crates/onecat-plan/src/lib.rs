@@ -65,8 +65,10 @@ mod prefix_budget;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_env;
 pub use prefix_budget::compute_dynamic_prefix_gdn_slots_plan;
+pub mod qsa_index;
 mod quantized_layers;
 mod qwen4_budget;
+mod qwen4_rope;
 pub mod scheduler_config;
 mod scratch_layout;
 #[cfg(test)]
@@ -99,7 +101,10 @@ pub use backend::{
     resolve_backend_library, resolve_backend_library_with_env,
 };
 pub use capabilities::ModelCapabilities;
-pub use capacity::{MIN_KV_BLOCKS, blocks_for_context, native_context_tokens};
+pub use capacity::{
+    MIN_KV_BLOCKS, VISION_WORKSPACE_HEADROOM_BYTES, blocks_for_context, dflash2_rope_table_bytes,
+    native_context_tokens, post_kv_aux_headroom_bytes,
+};
 pub use config::{DEFAULT_PREFIX_SNAPSHOT_SLOTS, EngineConfig, HostMemory, KvCodecKind};
 pub use deepseek_layout::{
     dsv41_compress_ratio, dsv41_default_pp_split, dsv41_is_kv_source, dsv41_kv_source_of,
@@ -136,9 +141,9 @@ pub use glm_weights::{
 pub use glm_workspace::GLM_KDA_CHUNK_MIN_WINDOW;
 pub use host_kv_budget::{
     HostKvPlan, HostKvTierMode, compact_kv_page_bytes, kv_replica_group_size,
-    qsa_idx_bytes_per_virtual_block,
+    resolve_dflash2_draft_kv_codec, resolve_mtp_draft_kv_codec,
 };
-pub use inkling2_layout::Inkling2CacheLayout;
+pub use inkling2_layout::{Inkling2CacheLayout, LoopBlendSelection};
 pub use lane::{PrefillLanePlan, PrefillLaneTier};
 pub use model_config::{LayerKind, ModelConfig, ModelFamily, QuantScheme};
 pub use nvfp4_scales::{
@@ -153,7 +158,9 @@ pub use prefill_halves::{
     PARTNER_SESSION_BYTES, SPLIT_ROW_ALIGN, partner_capacity, split_head_rows,
     split_reduces_on_copy_engines, split_stage_bytes,
 };
+pub use qsa_index::{QSA_INDEX_DIM, QsaIndexLayout, QsaIndexMode, QsaIndexer, QsaSelectPlan};
 pub use quantized_layers::{FP8_BLOCK, LinearFormat, MXFP8_BLOCK_K, QuantizedLayers};
+pub use qwen4_rope::{Qwen4Rope, Qwen4RopeSource};
 pub use scheduler_config::{
     DEFAULT_PREFILL_OVERLAP_MIN_TOKENS, DEFAULT_PREFIX_STATE_VRAM_RATIO,
     DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind, MAX_PREFIX_STATE_VRAM_RATIO,

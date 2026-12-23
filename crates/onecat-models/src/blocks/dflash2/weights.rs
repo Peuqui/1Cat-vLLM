@@ -125,9 +125,11 @@ impl SharedDFlash2Engine {
         sess: &Session,
         arena: &WeightArena,
         meta: &DFlash2Meta,
-        host: DFlash2HostConfig,
+        mut host: DFlash2HostConfig,
         stream: OnecatStream,
     ) -> Result<Self> {
+        // Apply the canonical architecture-level draft KV codec policy (`Tq4Nc -> Int8PerTokenHead`).
+        host.kv_codec = onecat_plan::resolve_dflash2_draft_kv_codec(host.kv_codec, true, false);
         if !matches!(
             host.kv_codec,
             KvCodecKind::Fp16 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
@@ -525,6 +527,8 @@ impl SharedDFlash2Engine {
             candidate_selector,
             draft_ring: None,
             draft_ring_slots: Vec::new(),
+            stochastic: None,
+            last_draft_dist: None,
         })
     }
 }

@@ -12,11 +12,11 @@ use anyhow::{Context, Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, PinnedBuf, PinnedRing, Session, stream_sync};
 
-use crate::format::{OnecwHeader, OnecwManifest};
+use crate::format::{OnecwHeader, OnecwManifest, fnv1a_64};
 use crate::host_resident::{HostResidentLayout, HostSpan, Segment};
 use crate::host_shared::SharedHostTensors;
 use crate::loader::{LoadOptions, WeightArena};
-use crate::loader_io::{advise_dontneed, advise_sequential, pread_parallel};
+use crate::loader_io::{PayloadChecks, advise_dontneed, advise_sequential, pread_parallel};
 use crate::loader_vision::{drop_for_load, next_read};
 use crate::onecw_writer::OnecwFile;
 
@@ -146,6 +146,7 @@ pub(crate) fn stream_payload(
     opts: &LoadOptions,
     policy: EvictPolicy,
     skipped: &SkippedRuns,
+    mut checks: PayloadChecks,
 ) -> Result<u64> {
     let payload_bytes = header.data_bytes as usize;
     if payload_bytes == 0 {
@@ -161,7 +162,17 @@ pub(crate) fn stream_payload(
     let copy_stream = sess.copy_stream();
     let n_threads = opts.loader_threads.clamp(1, 32);
 
-    for read in reads(segments, skipped, chunk_bytes) {
+    let planned = reads(segments, skipped, chunk_bytes);
+    let read_ranges: Vec<(u64, u64)> = planned
+        .iter()
+        .map(|read| match *read {
+            Segment::Arena { file_rel, len, .. } | Segment::Host { file_rel, len, .. } => {
+                (file_rel as u64, len as u64)
+            }
+        })
+        .collect();
+    checks.only_read(&read_ranges);
+    for read in planned {
         match read {
             Segment::Arena {
                 file_rel,
@@ -169,10 +180,11 @@ pub(crate) fn stream_payload(
                 arena_offset,
             } => {
                 let (slot_idx, host_ptr) = ring.acquire()?;
-                pread_parallel(
+                checks.pread(
                     file,
                     host_ptr,
                     header.data_offset + file_rel as u64,
+                    file_rel,
                     len,
                     n_threads,
                 )?;
@@ -185,10 +197,11 @@ pub(crate) fn stream_payload(
                 len,
                 host_index,
             } => {
-                pread_parallel(
+                checks.pread(
                     file,
                     host[host_index].as_host_mut_ptr().as_mut_ptr() as *mut u8,
                     header.data_offset + file_rel as u64,
+                    file_rel,
                     len,
                     n_threads,
                 )?;
@@ -196,6 +209,7 @@ pub(crate) fn stream_payload(
             }
         }
     }
+    checks.finish()?;
     ring.sync_all()?;
     stream_sync(copy_stream)?;
     Ok(final_evict(file, header, policy, payload_bytes))
@@ -261,6 +275,20 @@ pub(crate) fn read_tensor_from_rank0(
     }
     let file_offset = header.data_offset + (meta.offset - manifest.file_data_offset_in_arena);
     pread_parallel(&file, dst, file_offset, span.nbytes as usize, n_threads)?;
+    if meta.fnv64 != 0 {
+        // SAFETY: `pread_parallel` has just filled the `nbytes` bytes at `dst`, and nothing writes
+        // to them while the slice is alive.
+        let bytes = unsafe { std::slice::from_raw_parts(dst, span.nbytes as usize) };
+        let got = fnv1a_64(bytes);
+        if got != meta.fnv64 {
+            bail!(
+                "tensor '{}' of {} FNV-1a mismatch: expected {:#018x}, got {got:#018x}",
+                span.name,
+                path.display(),
+                meta.fnv64
+            );
+        }
+    }
     if drop_cache {
         advise_dontneed(&file, file_offset, span.nbytes);
     }

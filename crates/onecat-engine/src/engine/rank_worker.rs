@@ -6,9 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, mpsc as std_mpsc};
 
 use anyhow::Result;
-use onecat_kv::HiCacheEvictOp;
 use onecat_models::blocks::step_io;
-use onecat_models::{ForwardOutcome, PrefillPartnerHome, StepCancelContext, StepInput};
+use onecat_models::{ForwardOutcome, PrefillPartnerHome, StepCancelContext};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::{Comm, DeviceMutPtr, OnecatStream, Session, SmPartition, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
@@ -28,9 +27,10 @@ use super::types::{
 #[path = "rank_worker_aux.rs"]
 mod rank_worker_aux;
 use rank_worker_aux::{
-    execute_hicache_lockstep, execute_state_l2_demotes_lockstep,
-    execute_state_l2_promotes_lockstep, prepare_step_lockstep, resolve_decode_graph_key,
-    resolve_mtp_graph_bucket, run_mtp_prefill_sync, sync_tiered_kv_lockstep,
+    execute_hicache_lockstep, execute_rank_embed_chunk, execute_state_l2_demotes_lockstep,
+    execute_state_l2_promotes_lockstep, execute_state_slab_to_hicache_handoff_lockstep,
+    prepare_step_lockstep, resolve_decode_graph_key, resolve_mtp_graph_bucket,
+    run_mtp_prefill_sync, sync_tiered_kv_lockstep,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -154,7 +154,10 @@ pub(super) fn rank_worker_main(
                     let _ = prev.sync();
                 }
                 last_restricted = false;
-                main_restricted = part;
+                let floor = active.as_ref().map_or(0, |st| st.captured_sm_floor);
+                main_restricted = super::rank_worker_init::validate_or_reject_restricted_partition(
+                    ctx.rank, floor, part,
+                );
             }
             WorkerCmd::DrainPrimary(slots) => {
                 let res = rank_worker_aux::drain_before_lane(
@@ -257,6 +260,17 @@ pub(super) fn rank_worker_main(
                 }
                 ctx.graph_barrier.wait();
                 let res = rank_worker_init(&ctx, partner_home.as_ref()).map(|(state, rep)| {
+                    if main_restricted.is_some() {
+                        main_restricted =
+                            super::rank_worker_init::validate_or_reject_restricted_partition(
+                                ctx.rank,
+                                state.captured_sm_floor,
+                                main_restricted.take(),
+                            );
+                        if main_restricted.is_none() {
+                            last_restricted = false;
+                        }
+                    }
                     active = Some(state);
                     WorkerResult::Woken(Box::new(rep))
                 });
@@ -373,24 +387,6 @@ pub(super) fn rank_worker_main(
     }
 }
 
-fn execute_rank_embed_chunk(
-    ctx: &RankCtx,
-    st: &mut ActiveRankState,
-    step: &StepInput,
-    hicache_evict_ops: &[HiCacheEvictOp],
-    stream: OnecatStream,
-) -> Result<WorkerResult> {
-    if st.overlap.in_flight_slot.is_some() {
-        st.overlap.drain_streams(stream)?;
-    }
-    execute_hicache_lockstep(ctx, st, hicache_evict_ops, &[], stream)?;
-    let hidden = st
-        .runner
-        .embed_step(&ctx.sess, ctx.comm.as_ref(), step, stream)?;
-    stream_sync(stream)?;
-    Ok(WorkerResult::EmbedHidden(hidden))
-}
-
 fn execute_rank_mtp_round(
     ctx: &RankCtx,
     st: &mut ActiveRankState,
@@ -411,6 +407,7 @@ fn execute_rank_mtp_round(
             stream,
         )?;
     }
+    execute_state_slab_to_hicache_handoff_lockstep(ctx, st, &dispatch.hicache_evict_ops)?;
     execute_state_l2_demotes_lockstep(ctx, st, &dispatch.state_l2_demote_ops, stream)?;
     if !dispatch.tail_saves.is_empty() {
         st.runner.save_state_tails(&dispatch.tail_saves, stream)?;
@@ -534,6 +531,7 @@ fn execute_rank_step(
     if st.overlap.in_flight_slot.is_some() {
         st.overlap.drain_streams(stream)?;
     }
+    execute_state_slab_to_hicache_handoff_lockstep(ctx, st, &step.hicache_evict_ops)?;
     execute_state_l2_demotes_lockstep(ctx, st, &step.state_l2_demote_ops, stream)?;
     if !step.tail_saves.is_empty() {
         st.runner.save_state_tails(&step.tail_saves, stream)?;
@@ -579,6 +577,10 @@ fn execute_rank_step(
         }
         None => {
             prepare_step_lockstep(ctx, st, &step.input, stream)?;
+            if let Some((src, dst, rows)) = step.split_save {
+                st.runner
+                    .plan_split_save([src, dst], rows, &step.input, stream)?;
+            }
             let caps = ctx.model_cfg.family.capabilities();
             let runner_accepts_empty_logits = ctx.model_cfg.num_gdn_layers() > 0
                 || caps.uses_physical_kv_positions

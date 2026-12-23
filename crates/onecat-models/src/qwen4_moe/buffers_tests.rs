@@ -29,7 +29,7 @@ fn exact_qwen4_budget_credits_dcp_and_decoupled_gdn_directly_into_kv_blocks() {
         num_kv_layers: 10,
         num_gdn_layers: 30,
         has_qsa_indexer: false,
-        qsa_page_size_idx: 4,
+        qsa_idx_block_bytes: 1024,
         qsa_indexer_dim: 128,
         gdn_k_heads_local: 4,
         gdn_v_heads_local: 8,
@@ -94,7 +94,7 @@ fn flash_next_nvfp4_prepack_workspace_and_dynamic_gdn_prefix_decoupled_from_pref
             num_kv_layers: 12,
             num_gdn_layers: 36,
             has_qsa_indexer: true,
-            qsa_page_size_idx: 4,
+            qsa_idx_block_bytes: 1024,
             qsa_indexer_dim: 128,
             gdn_k_heads_local: 4,
             gdn_v_heads_local: 8,
@@ -156,7 +156,7 @@ fn flash_next_nvfp4_prepack_workspace_and_dynamic_gdn_prefix_decoupled_from_pref
         num_kv_layers: 10,
         num_gdn_layers: 30,
         has_qsa_indexer: false,
-        qsa_page_size_idx: 4,
+        qsa_idx_block_bytes: 1024,
         qsa_indexer_dim: 128,
         gdn_k_heads_local: 4,
         gdn_v_heads_local: 8,
@@ -206,7 +206,7 @@ fn qwen4_prefill_lane_vram_reserve_reduces_kv_blocks_without_underflow() {
         num_kv_layers: 10,
         num_gdn_layers: 30,
         has_qsa_indexer: true,
-        qsa_page_size_idx: 4,
+        qsa_idx_block_bytes: 1024,
         qsa_indexer_dim: 128,
         gdn_k_heads_local: 4,
         gdn_v_heads_local: 8,
@@ -302,7 +302,7 @@ fn flash_next_df7_32gb_c4_int8_fits_4x128k_and_c1_fp16_fits_262k() {
         num_kv_layers: 12,
         num_gdn_layers: 36,
         has_qsa_indexer: true,
-        qsa_page_size_idx: 4,
+        qsa_idx_block_bytes: 1024,
         qsa_indexer_dim: 128,
         gdn_k_heads_local: 4,
         gdn_v_heads_local: 12,
@@ -374,7 +374,7 @@ fn issue_1930_tp4_16gb_pcie_skips_hc_m8_and_budgets_kv_cleanly() {
         num_kv_layers: 10,
         num_gdn_layers: 30,
         has_qsa_indexer: true,
-        qsa_page_size_idx: 4,
+        qsa_idx_block_bytes: 1024,
         qsa_indexer_dim: 128,
         gdn_k_heads_local: 4,
         gdn_v_heads_local: 8,
@@ -422,7 +422,7 @@ fn issue_1930_tp4_16gb_pcie_skips_hc_m8_and_budgets_kv_cleanly() {
         num_kv_layers: 10,
         num_gdn_layers: 30,
         has_qsa_indexer: true,
-        qsa_page_size_idx: 4,
+        qsa_idx_block_bytes: 1024,
         qsa_indexer_dim: 128,
         gdn_k_heads_local: 4,
         gdn_v_heads_local: 8,
@@ -473,7 +473,7 @@ fn issue_1951_16gb_nvlink_reserves_post_kv_m8_and_runtime_safety_margin() {
         num_kv_layers: 10,
         num_gdn_layers: 30,
         has_qsa_indexer: true,
-        qsa_page_size_idx: 4,
+        qsa_idx_block_bytes: 1024,
         qsa_indexer_dim: 128,
         gdn_k_heads_local: 4,
         gdn_v_heads_local: 8,
@@ -517,6 +517,17 @@ fn issue_1951_16gb_nvlink_reserves_post_kv_m8_and_runtime_safety_margin() {
 }
 
 #[test]
+fn qwen4_extra_post_kv_headroom_accounts_for_1m_dflash2_rope_and_vision_ws() {
+    let mib = 1024 * 1024;
+    let extra_1m = onecat_plan::post_kv_aux_headroom_bytes(1_048_576, Some(128), true);
+    let extra_256k = onecat_plan::post_kv_aux_headroom_bytes(262_144, Some(128), true);
+    let extra_text_only = onecat_plan::post_kv_aux_headroom_bytes(1_048_576, None, false);
+    assert_eq!(extra_text_only, 0);
+    assert_eq!(extra_1m, (1_048_576 + 16) * 128 * 4 + 384 * mib);
+    assert!(extra_1m > extra_256k + 380 * mib);
+}
+
+#[test]
 fn prefill_overlap_reserve_comes_out_of_kv_and_keeps_every_prefix_snapshot_slot() {
     let gib = 1024 * 1024 * 1024usize;
     let mib = 1024 * 1024usize;
@@ -541,7 +552,7 @@ fn prefill_overlap_reserve_comes_out_of_kv_and_keeps_every_prefix_snapshot_slot(
         num_kv_layers: 10,
         num_gdn_layers: 30,
         has_qsa_indexer: true,
-        qsa_page_size_idx: 4,
+        qsa_idx_block_bytes: 1024,
         qsa_indexer_dim: 128,
         gdn_k_heads_local: 8,
         gdn_v_heads_local: 16,

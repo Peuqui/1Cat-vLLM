@@ -460,7 +460,7 @@ fn the_plan_carries_the_prefill_overlap_threshold_of_the_scheduler_config() {
         ..EngineConfig::default()
     };
     let resolve = |scheduler: SchedulerPolicyConfig| {
-        SM70ExecutionPlan::resolve_with_scheduler_config(
+        crate::plan::resolve_on_volta_with(
             &cfg,
             &v100s(2, false),
             &qwen4_moe_cfg(),
@@ -494,7 +494,7 @@ fn a_prefill_overlap_switch_that_cannot_take_effect_fails_planning() {
             stage_layout: crate::StageLayout::uniform(tp_size, 1).unwrap(),
             ..EngineConfig::default()
         };
-        SM70ExecutionPlan::resolve_with_scheduler_config(
+        crate::plan::resolve_on_volta_with(
             &cfg,
             &v100s(tp_size, nvlink_mesh),
             &qwen4_moe_cfg(),
@@ -515,4 +515,81 @@ fn a_prefill_overlap_switch_that_cannot_take_effect_fails_planning() {
     let lane = plan_with(2, false, true).unwrap_err().to_string();
     assert!(lane.contains("Mini-PD prefill lane"), "{lane}");
     assert!(plan_with(2, false, false).is_ok());
+}
+
+#[test]
+fn sharded_qsa_needs_the_sm70_scorer_on_every_rank() {
+    let mut hw = full_mesh_v100s(2);
+    let mut model = qwen4_moe_cfg();
+    model.qsa_indexer = crate::QsaIndexer::Present {
+        rows: 640,
+        dim: 128,
+    };
+    let cfg = EngineConfig {
+        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
+        strict_plan: false,
+        max_context: 4096,
+        ..EngineConfig::default()
+    };
+    let plan = |devices: &[DeviceInfo], qsa_index| {
+        let policy = crate::SchedulerPolicyConfig {
+            qsa_index,
+            ..Default::default()
+        };
+        crate::plan::resolve_on_volta_with(&cfg, devices, &model, true, policy)
+    };
+    use crate::QsaIndexMode::{ReplicatedFp16, ShardedFp16, ShardedInt8};
+    plan(&hw, ShardedFp16).unwrap();
+    for i in [1, 0] {
+        (hw[i].sm_major, hw[i].sm_minor) = (8, 6);
+        for mode in [ShardedFp16, ShardedInt8] {
+            let err = plan(&hw, mode).unwrap_err();
+            assert!(err.to_string().contains("requires SM70"), "{err}");
+        }
+    }
+    plan(&hw, ReplicatedFp16).unwrap();
+}
+
+/// With the KV pool itself backed by host RAM, cached text stays in that pool, and what runs out
+/// first is the recurrent states that make it usable. The prefix share of the budget is theirs.
+#[test]
+fn a_host_backed_kv_pool_leaves_its_prefix_share_to_the_states() {
+    let q4 = |hicache_cpu_gb: f32| {
+        crate::plan::resolve_on_volta(
+            &EngineConfig {
+                stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
+                host_memory: HostMemory {
+                    hicache_cpu_gb,
+                    ..HostMemory::default()
+                },
+                ..EngineConfig::default()
+            },
+            &full_mesh_v100s(4),
+            &qwen4_moe_cfg(),
+        )
+        .unwrap()
+    };
+    let plan = q4(120.0);
+    assert!(plan.host_kv.active_sparse_enabled());
+    let share = plan.host_kv.prefix_hicache_bytes_per_rank;
+    assert_eq!(share * 4, 30 * GIB, "a quarter of the budget");
+    assert_eq!(plan.host_kv.prefix_kv_bytes_per_rank(true), 0);
+    // The runner measures again and may keep the pool on the GPU: evicted text then needs its
+    // copies, and has the share the pool would have taken.
+    assert_eq!(plan.host_kv.prefix_kv_bytes_per_rank(false) * 4, 90 * GIB);
+    let state = &plan.prefix_state;
+    assert!(state.l2_host_bytes_per_rank <= share);
+    assert!(state.l2_host_bytes_per_rank + state.host_bytes_per_slot > share);
+
+    // A budget too small to back the pool keeps both kinds of entries in the prefix share.
+    let small = q4(2.0);
+    assert!(!small.host_kv.active_sparse_enabled());
+    assert_eq!(
+        small.host_kv.prefix_kv_bytes_per_rank(false),
+        small.host_kv.prefix_hicache_bytes_per_rank
+    );
+    assert!(
+        small.prefix_state.l2_host_bytes_per_rank * 2
+            <= small.host_kv.prefix_hicache_bytes_per_rank
+    );
 }

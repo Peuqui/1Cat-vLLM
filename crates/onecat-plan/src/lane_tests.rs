@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.3.0 — Unit tests for the Same-GPU Mini-PD Prefill Lane Planner (`lane.rs`).
 
 use super::*;
 
@@ -136,11 +135,39 @@ fn qwen4_tp4_reserves_64_main_sms_for_hc_1hop_residency() {
         "num_experts_per_tok": 8
     }))
     .expect("qwen4 config");
-    let plan = PrefillLanePlan::resolve_for_plan(&cfg, &gpu, &qwen4_cfg, true, 12 * GIB);
+    // V100-80SM: 64 SMs for HC Main Decode leave 16 for the lane, below the useful minimum.
+    let v100 = PrefillLanePlan::resolve_for_plan(&cfg, &gpu, &qwen4_cfg, true, 12 * GIB);
+    assert!(!v100.enabled);
+    let reason = v100.disabled_reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("main-stream chunked prefill"));
+    assert_eq!(v100.estimated_vram_reserve_bytes, 0);
+
+    // Turing (RTX 8000, 72 SMs) leaves 8: the same threshold turns the lane off there.
+    let turing = DeviceInfo {
+        sm_minor: 5,
+        sm_count: 72,
+        total_vram_bytes: 48 * GIB,
+        name: "Quadro RTX 8000".into(),
+        ..gpu.clone()
+    };
+    let plan = PrefillLanePlan::resolve_for_plan(&cfg, &turing, &qwen4_cfg, true, 30 * GIB);
+    assert!(!plan.enabled);
+    let reason = plan.disabled_reason.as_deref().unwrap_or_default();
+    assert!(reason.starts_with("8 SMs left"), "{reason}");
+
+    // A100-108SM keeps the lane (44 SMs) beside the 64-SM Main Decode partition.
+    let a100 = DeviceInfo {
+        sm_major: 8,
+        sm_count: 108,
+        total_vram_bytes: 40 * GIB,
+        name: "A100-SXM4-40GB".into(),
+        ..gpu
+    };
+    let plan = PrefillLanePlan::resolve_for_plan(&cfg, &a100, &qwen4_cfg, true, 12 * GIB);
     assert!(plan.enabled);
-    assert_eq!(plan.restricted_sms, 16);
+    assert_eq!(plan.restricted_sms, 44);
     assert_eq!(plan.decode_reserved_sms(), 64);
-    assert_eq!(plan.chunk_restricted, 512);
+    assert_eq!(plan.chunk_restricted, 1024);
     assert_eq!(plan.chunk_full, 4096);
     assert!(
         plan.estimated_vram_reserve_bytes > 750 * 1024 * 1024,
@@ -149,10 +176,10 @@ fn qwen4_tp4_reserves_64_main_sms_for_hc_1hop_residency() {
     );
 
     // Tighter VRAM (< 12 GiB) stays at chunk_full = 2048 with lower reserve.
-    let tight = PrefillLanePlan::resolve_for_plan(&cfg, &gpu, &qwen4_cfg, true, 8 * GIB);
+    let tight = PrefillLanePlan::resolve_for_plan(&cfg, &a100, &qwen4_cfg, true, 8 * GIB);
     assert!(tight.enabled);
     assert_eq!(tight.chunk_full, 2048);
-    assert_eq!(tight.chunk_restricted, 512);
+    assert_eq!(tight.chunk_restricted, 1024);
     assert!(tight.estimated_vram_reserve_bytes < plan.estimated_vram_reserve_bytes);
     assert!(tight.estimated_vram_reserve_bytes > 400 * 1024 * 1024);
 
@@ -161,7 +188,7 @@ fn qwen4_tp4_reserves_64_main_sms_for_hc_1hop_residency() {
         prefill_chunk: 2048,
         ..cfg
     };
-    let capped = PrefillLanePlan::resolve_for_plan(&cfg_cap, &gpu, &qwen4_cfg, true, 20 * GIB);
+    let capped = PrefillLanePlan::resolve_for_plan(&cfg_cap, &a100, &qwen4_cfg, true, 20 * GIB);
     assert!(capped.enabled);
     assert_eq!(capped.chunk_full, 2048);
 }
@@ -263,7 +290,7 @@ fn qwen35_dense_tp1_tp2_scales_lane_scratch_reserve() {
 }
 
 #[test]
-fn flash_next_48l_32gb_unlocks_chunk4096_and_reserves_64_main_sms() {
+fn flash_next_48l_32gb_v100_prefills_on_the_main_stream() {
     let cfg = EngineConfig {
         stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         max_concurrency: 16,
@@ -298,10 +325,11 @@ fn flash_next_48l_32gb_unlocks_chunk4096_and_reserves_64_main_sms() {
     }))
     .expect("flash-next config");
     let plan = PrefillLanePlan::resolve_for_plan(&cfg, &gpu_32gb, &flash_cfg, true, 6 * GIB);
-    assert!(plan.enabled);
-    assert_eq!(plan.chunk_full, 4096);
-    assert_eq!(plan.decode_reserved_sms(), 64);
-    assert_eq!(plan.restricted_sms, 16);
+    // V100-80SM leaves 16 SMs beside the 64-SM HC Main Decode partition: no lane.
+    assert!(!plan.enabled);
+    let reason = plan.disabled_reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("main-stream chunked prefill"));
+    assert_eq!(plan.estimated_vram_reserve_bytes, 0);
 }
 
 #[test]

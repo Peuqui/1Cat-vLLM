@@ -15,7 +15,7 @@ use onecat_models::{
     SpecProfile, StageBuilder, check_stage_devices, uses_prefill_partner, visit_pipeline_stage,
 };
 use onecat_ops::{Comm, DeviceMutPtr, ONECAT_NCCL_ID_BYTES, Session, Stream, stream_sync};
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, locate_draft_dir};
+use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadTimings, SharedHostTensors, WeightArena};
 use tracing::{error, info};
 
@@ -28,7 +28,7 @@ use super::pd_xfer::PdStageXferPool;
 use super::stage_bufs::new_stage_async_state;
 use super::stage_cmd_bus::{StageCmdBus, StageRankCmd};
 use super::stage_step::execute_pp_rank_step;
-use super::stage_worker_init::stage_rank_init;
+use super::stage_worker_init::{locate_draft_pack, stage_rank_init};
 use super::wire::{PpWireFrame, StageReadyReport, StageStepReply};
 
 /// What the IB receiver needs of rank 0's receive side: the ring slots, the graph-ingress buffer and
@@ -228,7 +228,7 @@ impl LocalPpStagePool {
         )?;
         // All TP ranks must agree on the same sidecar before entering collectives.
         let draft_dir = if config.mtp_steps > 0 && config.pp_stage() + 1 == config.pp_size() {
-            locate_draft_dir(model_cfg.family, &config.pack_dir)
+            locate_draft_pack(model_cfg.family, &config.pack_dir)
         } else {
             None
         };
@@ -371,9 +371,16 @@ impl LocalPpStagePool {
 
         let mut reports = Vec::with_capacity(world_size);
         for _ in 0..world_size {
-            let rep = init_rx
+            let rep = match init_rx
                 .recv()
-                .context("PP stage rank worker closed unexpectedly during init")??;
+                .context("PP stage rank worker closed unexpectedly during init")
+            {
+                Ok(Ok(rep)) => rep,
+                Ok(Err(e)) | Err(e) => {
+                    cmd_bus.stop_ranks_of_failed_start(config.pp_stage(), &e, threads);
+                    return Err(e);
+                }
+            };
             reports.push(rep);
         }
         reports.sort_by_key(|r| r.rank);

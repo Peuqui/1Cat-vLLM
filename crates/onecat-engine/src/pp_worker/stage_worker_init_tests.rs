@@ -161,3 +161,56 @@ mod loaded_stage_blocks {
         assert_eq!(load.host_resident, plan.host_resident_tensors(0));
     }
 }
+
+#[test]
+fn resolve_dspark_candidate_accepts_flat_stage0_and_sidecar_layouts() {
+    use super::resolve_dspark_candidate;
+
+    let base = std::env::temp_dir().join(format!("onecat_dspark_resolve_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let stage0 = base.join("nested").join("stage0");
+    std::fs::create_dir_all(&stage0).expect("mkdir stage0");
+    std::fs::write(stage0.join("rank0.1cw"), b"ok").expect("write rank0");
+    assert_eq!(
+        resolve_dspark_candidate(&base.join("nested")).as_deref(),
+        Some(stage0.as_path())
+    );
+
+    let sidecar = base.join("paired").join("dsv41_dspark");
+    std::fs::create_dir_all(&sidecar).expect("mkdir sidecar");
+    std::fs::write(sidecar.join("rank0.1cw"), b"ok").expect("write rank0");
+    assert_eq!(
+        resolve_dspark_candidate(&base.join("paired")).as_deref(),
+        Some(sidecar.as_path())
+    );
+
+    let flat = base.join("flat");
+    std::fs::create_dir_all(&flat).expect("mkdir flat");
+    std::fs::write(flat.join("rank0.1cw"), b"ok").expect("write rank0");
+    assert_eq!(
+        resolve_dspark_candidate(&flat).as_deref(),
+        Some(flat.as_path())
+    );
+
+    assert!(resolve_dspark_candidate(&base.join("missing")).is_none());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The plan accepts a DSpark sidecar nested one level down and names the outer directory; the
+/// stage loader has to open the directory that holds the ranks.
+#[test]
+fn the_drafter_pack_a_stage_loads_is_the_nested_directory_with_the_ranks() {
+    use super::locate_draft_pack;
+    use onecat_plan::ModelFamily;
+
+    let pack = std::env::temp_dir().join(format!("onecat_draft_pack_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&pack);
+    let nested = pack.join("dspark").join("stage0");
+    std::fs::create_dir_all(&nested).expect("mkdir nested sidecar");
+    std::fs::write(nested.join("rank0.1cw"), b"ok").expect("write rank0");
+    assert_eq!(
+        locate_draft_pack(ModelFamily::DeepseekV41, &pack),
+        Some(nested)
+    );
+    let _ = std::fs::remove_dir_all(&pack);
+}

@@ -10,18 +10,20 @@ use anyhow::{Result, bail};
 use onecat_ops::{BackendInfo, DeviceInfo};
 use onecat_plan::{ModelConfig, StageLayout, VALID_TP_WIDTHS, backend_mismatch};
 use onecat_weights::{
-    HfPackOptions, OnecwHeader, PackCache, RebalanceStageRequest, SourceFormat,
-    pack_gguf_to_onecw_with_dflash2, pack_hf_safetensors_with_options, rebalance_onecw_pp4,
+    GgufPackSidecars, HfPackOptions, OnecwHeader, PackCache, RebalanceStageRequest, SourceFormat,
+    pack_gguf_to_onecw_with_sidecars, pack_hf_safetensors_with_options, rebalance_onecw_pp4,
     recorded_layer_split, refresh_gguf_tokenizer_in_pack, resolve_or_prepare_pack_dir_with_options,
 };
 use serde_json::Value;
 
-/// Optional drafter / embedding overlays for transparent auto-packing in `serve` / `bench` / `plan`.
+/// Optional drafter / embedding / vision-projector overlays for transparent auto-packing in
+/// `serve` / `bench` / `plan`.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PackOverlayArgs {
     pub(crate) dflash2_dir: Option<PathBuf>,
     pub(crate) dspark_dir: Option<PathBuf>,
     pub(crate) embed_from: Option<PathBuf>,
+    pub(crate) mmproj: Option<PathBuf>,
     pub(crate) prepack_qpn2: bool,
 }
 
@@ -122,6 +124,7 @@ pub(crate) fn resolve_model_and_pack(
         dflash2_dir: overlays.dflash2_dir,
         dspark_dir: overlays.dspark_dir,
         embed_from: overlays.embed_from,
+        mmproj: overlays.mmproj,
         prepack_qpn2: overlays.prepack_qpn2,
         dedup_replicated: true,
     };
@@ -188,6 +191,7 @@ pub(crate) struct PackCliArgs {
     pub(crate) dflash2_dir: Option<PathBuf>,
     pub(crate) dspark_dir: Option<PathBuf>,
     pub(crate) embed_from: Option<PathBuf>,
+    pub(crate) mmproj: Option<PathBuf>,
     pub(crate) qpn2: bool,
     pub(crate) dedup_replicated: bool,
     pub(crate) refresh_tokenizer: bool,
@@ -205,12 +209,13 @@ pub(crate) fn run_pack(args: PackCliArgs) -> Result<()> {
         if args.dflash2_dir.is_some()
             || args.dspark_dir.is_some()
             || args.embed_from.is_some()
+            || args.mmproj.is_some()
             || args.layer_split.is_some()
             || args.layout.num_stages() != 1
             || args.qpn2
         {
             bail!(
-                "--refresh-tokenizer only refreshes tokenizer metadata in-place and cannot be combined with weight-packing options (--dflash2-dir, --dspark-dir, --embed-from, --layer-split, --pp, --pp-stage, --qpn2)"
+                "--refresh-tokenizer only refreshes tokenizer metadata in-place and cannot be combined with weight-packing options (--dflash2-dir, --dspark-dir, --embed-from, --mmproj, --layer-split, --pp, --pp-stage, --qpn2)"
             );
         }
         let profile = refresh_gguf_tokenizer_in_pack(&args.model, &args.out)?;
@@ -234,17 +239,21 @@ pub(crate) fn run_pack(args: PackCliArgs) -> Result<()> {
                 dflash2_dir: args.dflash2_dir,
                 dspark_dir: args.dspark_dir,
                 embed_from: args.embed_from,
+                mmproj: args.mmproj,
                 prepack_qpn2: args.qpn2,
                 dedup_replicated: args.dedup_replicated,
             },
         )?,
-        SourceFormat::Gguf => pack_gguf_to_onecw_with_dflash2(
+        SourceFormat::Gguf => pack_gguf_to_onecw_with_sidecars(
             &args.model,
             &args.out,
             tp,
             pp,
             args.dedup_replicated,
-            args.dflash2_dir.as_deref(),
+            GgufPackSidecars {
+                dflash2_dir: args.dflash2_dir.as_deref(),
+                mmproj: args.mmproj.as_deref(),
+            },
         )?,
         SourceFormat::Onecw => {
             bail!(
@@ -512,6 +521,7 @@ mod tests {
             dflash2_dir: None,
             dspark_dir: None,
             embed_from: None,
+            mmproj: None,
             qpn2: false,
             dedup_replicated: true,
             refresh_tokenizer: true,
@@ -700,7 +710,7 @@ mod tests {
     #[test]
     fn auto_tp_counts_only_the_cards_the_linked_library_serves() {
         use onecat_plan::ArchBackend;
-        // Three V100 (sm_70) plus two RTX 8000 (sm_75), as on the development host.
+        // Three sm_70 cards plus two sm_75 cards in one host.
         let mixed = [
             gpu(0, 7, 0),
             gpu(1, 7, 0),

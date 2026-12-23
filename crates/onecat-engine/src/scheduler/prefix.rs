@@ -12,25 +12,14 @@ use onecat_kv::{
 
 use crate::request::{GenerateRequest, VisionImageInput};
 
+#[cfg(test)]
+pub(crate) use super::prefix_boundaries::plan_multiscale_boundaries;
+pub(crate) use super::prefix_boundaries::{
+    DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS, checkpoint_rebuild_tokens,
+    plan_multiscale_boundaries_with_turn, touch_resident_ancestors, trailing_turn_boundary,
+};
 use super::vision_prefix::common_multimodal_prefix_len;
 use super::{ContinuousScheduler, SchedulePolicy};
-
-/// Default base periodic checkpoint stride for long hybrid/SWA prefills.
-///
-/// Short prompts (`<= 8192` tokens, `replay <= 8176`) add zero periodic overhead beyond their
-/// replay boundary and any detected shared-prefix split boundaries. Long prompts (`> 8K` up to
-/// `256K+`) scale this stride upward by powers of two to fit cleanly inside the finite
-/// `prefix_state_slots` pool without self-eviction or chunk chopping.
-pub(crate) const DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS: usize = 8_192;
-
-/// Hard upper bound on total state checkpoint slots (periodic + replay) per single prompt
-/// (prevents a single multi-hundred-K prompt from consuming the entire pool).
-const MAX_CHECKPOINT_SLOTS_PER_PROMPT: usize = 16;
-
-/// Minimum distance (in tokens) between a periodic checkpoint and `cached_tokens`, `replay`,
-/// or a detected shared-prefix split boundary (`>= 129`, preventing Mini-PD `< 129`-token
-/// tail chunks and avoiding wasted slots adjacent to existing boundaries).
-const MIN_PERIODIC_BOUNDARY_GAP_TOKENS: usize = 256;
 
 pub(super) struct AdmittedPrefixPlan {
     pub(super) cached_tokens: usize,
@@ -39,180 +28,6 @@ pub(super) struct AdmittedPrefixPlan {
     pub(super) checkpoint_targets: Vec<usize>,
     pub(super) periodic_checkpoints: Vec<usize>,
     pub(super) split_checkpoints: Vec<usize>,
-}
-
-/// Plans sorted, deduplicated recurrent-state checkpoint offsets strictly inside
-/// `(cached_tokens, prompt_len)` using pool-bounded multi-scale spacing.
-#[cfg(test)]
-pub(crate) fn plan_multiscale_boundaries(
-    prompt_len: usize,
-    block_size: usize,
-    cached_tokens: usize,
-    split_boundaries: &[usize],
-    policy: SparseCheckpointPolicy,
-    gdn_slot_capacity: usize,
-    max_concurrency: usize,
-) -> Vec<usize> {
-    plan_multiscale_boundaries_with_roles(
-        prompt_len,
-        block_size,
-        cached_tokens,
-        split_boundaries,
-        policy,
-        gdn_slot_capacity,
-        max_concurrency,
-    )
-    .0
-}
-
-/// Plans `(all_targets, periodic_targets, split_targets)` strictly inside `(cached_tokens, prompt_len)`.
-///
-/// - `split_targets`: detected shared-prefix fork boundaries (protected `is_fork = true`, never
-///   demoted to `Superseded`).
-/// - `periodic_targets`: interior periodic mid-prompt checkpoints (`CheckpointTier::Periodic`).
-/// - Remaining entries in `all_targets`: terminal replay endpoint (`CheckpointTier::Endpoint`).
-pub(crate) fn plan_multiscale_boundaries_with_roles(
-    prompt_len: usize,
-    block_size: usize,
-    cached_tokens: usize,
-    split_boundaries: &[usize],
-    policy: SparseCheckpointPolicy,
-    gdn_slot_capacity: usize,
-    max_concurrency: usize,
-) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
-    if block_size == 0 || prompt_len <= block_size {
-        return (Vec::new(), Vec::new(), Vec::new());
-    }
-    let replay = ((prompt_len - 1) / block_size) * block_size;
-    let mut split_targets = Vec::new();
-    if policy.retain_split_boundaries {
-        // Require >= 2 blocks past `cached_tokens` so 1-block RadixTree leaf stubs never chop
-        // prefill into a decode-path M=16 step or consume an extra state endpoint slot.
-        let min_split_offset = cached_tokens.saturating_add(block_size.saturating_mul(2));
-        for &b in split_boundaries {
-            if b >= min_split_offset && b <= replay && b.is_multiple_of(block_size) {
-                split_targets.push(b);
-            }
-        }
-        split_targets.sort_unstable();
-        split_targets.dedup();
-    }
-    if policy.retention_interval_tokens == 0 {
-        return (
-            policy.plan_boundaries(prompt_len, block_size, cached_tokens, split_boundaries),
-            Vec::new(),
-            split_targets,
-        );
-    }
-
-    let mut targets = split_targets.clone();
-    let mut periodic_targets = Vec::new();
-    if policy.retain_replay_boundary && replay > cached_tokens && replay > 0 {
-        targets.push(replay);
-    }
-
-    let target_docs = max_concurrency.max(1);
-    let max_total_slots = if gdn_slot_capacity < 2 {
-        1
-    } else {
-        (gdn_slot_capacity / target_docs).clamp(1, MAX_CHECKPOINT_SLOTS_PER_PROMPT)
-    };
-    let max_periodic = max_total_slots.saturating_sub(1);
-    if max_periodic == 0 {
-        targets.sort_unstable();
-        targets.dedup();
-        return (targets, Vec::new(), split_targets);
-    }
-
-    let base_grid = (policy.retention_interval_tokens / block_size).max(1) * block_size;
-    let min_gap = MIN_PERIODIC_BOUNDARY_GAP_TOKENS
-        .min(base_grid)
-        .max(block_size);
-    let periodic_limit = replay.saturating_sub(min_gap);
-    if periodic_limit >= base_grid {
-        let mut stride = base_grid;
-        while periodic_limit / stride > max_periodic {
-            let next = stride.saturating_mul(2);
-            if next <= stride {
-                break;
-            }
-            stride = next;
-        }
-
-        let mut last_periodic = 0usize;
-        let mut periodic_count = 0usize;
-        let mut pos = stride;
-        while pos <= periodic_limit && periodic_count < max_periodic {
-            last_periodic = pos;
-            periodic_count += 1;
-            if pos >= cached_tokens.saturating_add(min_gap)
-                && targets.iter().all(|&t| t.abs_diff(pos) >= min_gap)
-            {
-                targets.push(pos);
-                periodic_targets.push(pos);
-            }
-            match pos.checked_add(stride) {
-                Some(next) => pos = next,
-                None => break,
-            }
-        }
-
-        // Multi-scale tail refinement: when coarse doubling leaves unused budget, bisect the
-        // trailing span `(last_periodic, periodic_limit]` down to `base_grid`.
-        let mut step = stride / 2;
-        while step >= base_grid && periodic_count < max_periodic {
-            let cand = last_periodic.saturating_add(step);
-            if cand <= periodic_limit {
-                last_periodic = cand;
-                periodic_count += 1;
-                if cand >= cached_tokens.saturating_add(min_gap)
-                    && targets.iter().all(|&t| t.abs_diff(cand) >= min_gap)
-                {
-                    targets.push(cand);
-                    periodic_targets.push(cand);
-                }
-            }
-            step /= 2;
-        }
-    }
-
-    targets.sort_unstable();
-    targets.dedup();
-    periodic_targets.sort_unstable();
-    periodic_targets.dedup();
-    (targets, periodic_targets, split_targets)
-}
-
-/// Refreshes recency & FlashStates `state_cost` priority on ALL resident `Periodic` and shared
-/// `is_fork` ancestors strictly before `matched_blocks`, skipping obsolete `Superseded` parents.
-pub(crate) fn touch_resident_ancestors(
-    hc: &mut HybridPrefixCache,
-    resident: &[u64],
-    matched_blocks: usize,
-    block_size: usize,
-) {
-    hc.touch_resident_ancestors_fast(resident, matched_blocks, block_size);
-}
-
-/// Computes the FlashStates incremental rebuild span for a checkpoint at `token_count`.
-#[inline]
-pub(super) fn checkpoint_rebuild_tokens(
-    token_count: usize,
-    tier: CheckpointTier,
-    is_fork: bool,
-    checkpoint_targets: &[usize],
-) -> usize {
-    if tier == CheckpointTier::Periodic && !is_fork {
-        let prev = checkpoint_targets
-            .iter()
-            .copied()
-            .take_while(|&t| t < token_count)
-            .last()
-            .unwrap_or(0);
-        token_count.saturating_sub(prev).max(1)
-    } else {
-        token_count
-    }
 }
 
 impl ContinuousScheduler {
@@ -227,6 +42,12 @@ impl ContinuousScheduler {
         if self.allow_prefix_reuse && max_bytes > 0 && bytes_per_block > 0 {
             self.kv_pool.enable_hicache(max_bytes, bytes_per_block);
         }
+    }
+
+    /// Caps concurrent host GDN/SWA snapshots tracked in L2 HiCache to match `RankHiCacheHost`.
+    pub fn set_hicache_max_gdn_snapshots(&mut self, max_gdn_snapshots: usize) {
+        self.kv_pool
+            .set_hicache_max_gdn_snapshots(max_gdn_snapshots);
     }
 
     /// Attaches a GPU state prefix-snapshot checkpoint cache covering dedicated slots
@@ -323,22 +144,39 @@ impl ContinuousScheduler {
                 && let HybridStateKind::GdnSlot(slot) = ev.state
                 && slot >= 0
             {
-                let (demote_op, truly_evicted_hash) = l2_st.record_demote(
+                let (demote_op, truly_evicted) = l2_st.record_demote(
                     ev.block_hash,
                     ev.token_count,
                     ev.rebuild_tokens,
                     ev.is_fork,
                     slot as usize,
+                    &self.pending_state_l2_promotes,
+                    &self.pending_state_l2_demotes,
                 );
                 if let Some(op) = demote_op {
                     self.pending_state_l2_demotes.push(op);
                 }
-                if let Some(evicted_l2_hash) = truly_evicted_hash {
-                    self.kv_pool.reclaim_unit_evicted_state(
-                        evicted_l2_hash,
-                        &HybridStateKind::GdnSlot(-1),
-                        false,
-                    );
+                match truly_evicted {
+                    Some((evicted_l2_hash, Some(evicted_l2_slot))) => {
+                        let offload = self.kv_pool.has_hicache();
+                        let state = if offload {
+                            HybridStateKind::HostStateSlot(evicted_l2_slot)
+                        } else {
+                            HybridStateKind::GdnSlot(-1)
+                        };
+                        self.kv_pool
+                            .reclaim_unit_evicted_state(evicted_l2_hash, &state, offload);
+                    }
+                    Some((_, None)) => {
+                        // Every HostStateSlab slot is pinned by in-flight ops in this step;
+                        // fall back to direct GPU unit offload/reclaim of the incoming entry.
+                        self.kv_pool.reclaim_unit_evicted_state(
+                            ev.block_hash,
+                            &ev.state,
+                            allow_l2_offload,
+                        );
+                    }
+                    None => {}
                 }
                 continue;
             }
@@ -391,10 +229,12 @@ impl ContinuousScheduler {
         images: &[VisionImageInput],
         tenant: u64,
     ) -> PrefixL2Match {
-        if images.is_empty() && !self.mtp_prefix_next {
-            return self
-                .kv_pool
-                .peek_prefix_with_l2_for_lora(prompt_tokens, tenant);
+        if images.is_empty() {
+            return self.kv_pool.peek_text_prefix_with_l2(
+                prompt_tokens,
+                tenant,
+                self.mtp_prefix_next,
+            );
         }
         let key = self.admission_prefix_key(prompt_tokens, images, tenant, usize::MAX);
         self.kv_pool.peek_prefix_keys_with_l2(key.as_slice())
@@ -441,6 +281,18 @@ impl ContinuousScheduler {
         }
     }
 
+    /// The longest prefix that reaches into HiCache and has its state on the host as well:
+    /// `(blocks, hash)`. The state left the GPU either with its KV block (attached to the HiCache
+    /// entry) or before it (`L2StateCache`).
+    fn host_state_boundary(&self, m: &PrefixL2Match) -> Option<(usize, u64)> {
+        let l2 = self.kv_pool.hicache()?;
+        let states = self.l2_state_cache.as_ref();
+        (m.l1_blocks + 1..=m.total_blocks())
+            .rev()
+            .map(|blocks| (blocks, m.hashes[blocks - 1]))
+            .find(|&(_, h)| l2.has_gdn_snapshot(h) || states.is_some_and(|st| st.contains(h)))
+    }
+
     /// Returns `(l1_reusable, l2_reusable, total_kv_match)` for SGLang LPM sorting:
     /// L1 GPU hits strictly outrank L2 warm hits, and L2 warm hits strictly outrank cold prompts.
     fn waiting_lpm_score(&self, req: &GenerateRequest) -> (usize, usize, usize) {
@@ -452,16 +304,9 @@ impl ContinuousScheduler {
                 self.peek_resident_with_l2(&req.prompt_tokens, &req.vision_images, req.lora_hash());
             if self.hybrid_cache.is_some() {
                 let l1_reuse = self.peek_matched_prefix_blocks(&m.hashes[..m.l1_blocks]);
-                let l2_reuse = if m.l2_blocks > 0
-                    && let Some(l2) = self.kv_pool.hicache()
-                {
-                    (m.l1_blocks + 1..=m.total_blocks())
-                        .rev()
-                        .find(|&blocks| l2.has_gdn_snapshot(m.hashes[blocks - 1]))
-                        .map_or(0, |blocks| blocks.saturating_sub(m.l1_blocks))
-                } else {
-                    0
-                };
+                let l2_reuse = self
+                    .host_state_boundary(&m)
+                    .map_or(0, |(blocks, _)| blocks - m.l1_blocks);
                 return (l1_reuse, l2_reuse, m.total_blocks());
             }
             return (m.l1_blocks, m.l2_blocks, m.total_blocks());
@@ -591,6 +436,15 @@ impl ContinuousScheduler {
         best.map(|b| b.idx)
     }
 
+    /// Whether the next schedule can start a waiting request. If Main is idle and it cannot, only
+    /// the Lane frees blocks. The unified tier starts nothing but a `Full` chunk near its GPU
+    /// limit, so its Lane must not hold back for such a request.
+    pub(crate) fn can_admit_waiting(&self) -> bool {
+        self.running.len() + self.lane_active_jobs() < self.max_concurrency
+            && !self.free_gdn_slots.is_empty()
+            && self.select_next_waiting_idx().is_some()
+    }
+
     /// Total unallocated KV blocks still required to finish remaining prompts of already-admitted
     /// `running` prefilling sequences.
     pub(super) fn pending_running_prefill_blocks(&self) -> usize {
@@ -661,16 +515,8 @@ impl ContinuousScheduler {
                 .kv_pool
                 .count_unpinned_prefix_blocks(&m.hashes[..l1_matched]);
             let l2_matched = if self.hybrid_cache.is_some() {
-                if m.l2_blocks > 0
-                    && let Some(l2) = self.kv_pool.hicache()
-                {
-                    (m.l1_blocks + 1..=m.total_blocks())
-                        .rev()
-                        .find(|&blocks| l2.has_gdn_snapshot(m.hashes[blocks - 1]))
-                        .map_or(0, |blocks| blocks.saturating_sub(m.l1_blocks))
-                } else {
-                    0
-                }
+                self.host_state_boundary(&m)
+                    .map_or(0, |(blocks, _)| blocks - m.l1_blocks)
             } else {
                 m.l2_blocks
             };
@@ -806,18 +652,18 @@ impl ContinuousScheduler {
                 }
             };
 
-            let l2_gdn_hit = if l2_peek.l2_blocks > 0
-                && let Some(l2) = self.kv_pool.hicache()
-            {
-                (l2_peek.l1_blocks + 1..=l2_peek.total_blocks())
-                    .rev()
-                    .find(|&blocks| l2.has_gdn_snapshot(l2_peek.hashes[blocks - 1]))
-                    .map(|blocks| (blocks, l2_peek.hashes[blocks - 1]))
-            } else {
-                None
-            };
+            let l2_gdn_hit = self.host_state_boundary(&l2_peek);
             let mut l2_attempted = false;
             if let Some((l2_total_blocks, boundary_hash)) = l2_gdn_hit {
+                // Which tier holds the state: HiCache restores it with the KV blocks, the state
+                // tier promotes it beside them.
+                let with_kv = self
+                    .kv_pool
+                    .hicache()
+                    .is_some_and(|l2| l2.has_gdn_snapshot(boundary_hash));
+                if !with_kv && let Some(ref mut st) = self.l2_state_cache {
+                    st.set_protected_hash(Some(boundary_hash));
+                }
                 let newly_pinned = self
                     .kv_pool
                     .count_unpinned_prefix_blocks(&l2_peek.hashes[..l2_peek.l1_blocks]);
@@ -836,14 +682,26 @@ impl ContinuousScheduler {
                         images,
                         tenant,
                         l2_total_blocks,
-                        |h| (h == boundary_hash).then_some(dst_slot as usize),
+                        |h| (with_kv && h == boundary_hash).then_some(dst_slot as usize),
                     )?;
                     let _ = self.kv_pool.take_prefetch_ops();
                     self.sync_hybrid_evictions();
-                    if m.cached_blocks == l2_total_blocks && m.cached_tokens > 0 {
+                    let restored = m.cached_blocks == l2_total_blocks && m.cached_tokens > 0;
+                    let promote_op = if restored && !with_kv {
+                        self.l2_state_cache
+                            .as_mut()
+                            .and_then(|st| st.plan_promote(boundary_hash, dst_slot as usize))
+                    } else {
+                        None
+                    };
+                    if restored && (with_kv || promote_op.is_some()) {
+                        if let Some(ref mut st) = self.l2_state_cache {
+                            st.set_protected_hash(None);
+                        }
+                        self.pending_state_l2_promotes.extend(promote_op);
                         self.pending_hicache_prefetch.extend(prefetch_ops);
-                        let (targets, periodic, splits) = self.plan_hybrid_checkpoints(
-                            prompt_tokens.len(),
+                        let (targets, periodic, splits) = self.plan_hybrid_checkpoints_for_prompt(
+                            prompt_tokens,
                             bs,
                             m.cached_tokens,
                             &split_boundaries,
@@ -878,6 +736,9 @@ impl ContinuousScheduler {
                         hc.recycle_gdn_slot(dst_slot);
                     }
                     self.kv_pool.free_sequence(seq_id);
+                }
+                if let Some(ref mut st) = self.l2_state_cache {
+                    st.set_protected_hash(None);
                 }
             }
 
@@ -930,8 +791,8 @@ impl ContinuousScheduler {
                     }
                     if let Some(promote_op) = promote_op {
                         self.pending_state_l2_promotes.push(promote_op);
-                        let (targets, periodic, splits) = self.plan_hybrid_checkpoints(
-                            prompt_tokens.len(),
+                        let (targets, periodic, splits) = self.plan_hybrid_checkpoints_for_prompt(
+                            prompt_tokens,
                             bs,
                             m.cached_tokens,
                             &split_boundaries,
@@ -973,8 +834,8 @@ impl ContinuousScheduler {
                 let m =
                     self.register_kv_prefix(seq_id, prompt_tokens, images, tenant, matched_blocks)?;
                 if m.cached_blocks == matched_blocks && m.cached_tokens > 0 {
-                    let (targets, periodic, splits) = self.plan_hybrid_checkpoints(
-                        prompt_tokens.len(),
+                    let (targets, periodic, splits) = self.plan_hybrid_checkpoints_for_prompt(
+                        prompt_tokens,
                         bs,
                         m.cached_tokens,
                         &split_boundaries,
@@ -1016,8 +877,8 @@ impl ContinuousScheduler {
                         shorter_blocks,
                     )?;
                     if m2.cached_blocks == shorter_blocks && m2.cached_tokens > 0 {
-                        let (targets, periodic, splits) = self.plan_hybrid_checkpoints(
-                            prompt_tokens.len(),
+                        let (targets, periodic, splits) = self.plan_hybrid_checkpoints_for_prompt(
+                            prompt_tokens,
                             bs,
                             m2.cached_tokens,
                             &split_boundaries,
@@ -1042,7 +903,7 @@ impl ContinuousScheduler {
             }
             let m = self.register_kv_prefix(seq_id, prompt_tokens, images, tenant, 0)?;
             let (targets, periodic, splits) =
-                self.plan_hybrid_checkpoints(prompt_tokens.len(), bs, 0, &split_boundaries);
+                self.plan_hybrid_checkpoints_for_prompt(prompt_tokens, bs, 0, &split_boundaries);
             return Ok(AdmittedPrefixPlan {
                 cached_tokens: m.cached_tokens,
                 needs_gdn_reset: true,
@@ -1098,12 +959,42 @@ impl ContinuousScheduler {
     // Sparse Multi-Scale Hybrid Checkpoint Planning, Saving & Commit
     // =========================================================================
 
+    pub(super) fn plan_hybrid_checkpoints_for_prompt(
+        &self,
+        prompt_tokens: &[i32],
+        bs: usize,
+        cached_tokens: usize,
+        split_boundaries: &[usize],
+    ) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+        let turn_boundary =
+            trailing_turn_boundary(prompt_tokens, &self.eos_token_ids, bs, cached_tokens);
+        self.plan_hybrid_checkpoints_inner(
+            prompt_tokens.len(),
+            bs,
+            cached_tokens,
+            split_boundaries,
+            turn_boundary,
+        )
+    }
+
+    #[cfg(test)]
     pub(super) fn plan_hybrid_checkpoints(
         &self,
         prompt_len: usize,
         bs: usize,
         cached_tokens: usize,
         split_boundaries: &[usize],
+    ) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+        self.plan_hybrid_checkpoints_inner(prompt_len, bs, cached_tokens, split_boundaries, None)
+    }
+
+    fn plan_hybrid_checkpoints_inner(
+        &self,
+        prompt_len: usize,
+        bs: usize,
+        cached_tokens: usize,
+        split_boundaries: &[usize],
+        turn_boundary: Option<usize>,
     ) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
         let Some(ref hc) = self.hybrid_cache else {
             return (Vec::new(), Vec::new(), Vec::new());
@@ -1121,11 +1012,12 @@ impl ContinuousScheduler {
         } else {
             observed_docs.clamp(1, cap.max(1))
         };
-        plan_multiscale_boundaries_with_roles(
+        plan_multiscale_boundaries_with_turn(
             prompt_len,
             bs,
             cached_tokens,
             split_boundaries,
+            turn_boundary,
             hc.policy(),
             cap,
             effective_conc,
@@ -1135,26 +1027,33 @@ impl ContinuousScheduler {
     /// Selects the prefill chunk length for `seq_idx` using sparse checkpoint scheduling:
     /// batches across discarded intermediate blocks at full `prefill_chunk` GEMM efficiency and
     /// stops ONLY at uncached `checkpoint_targets` (detected RadixTree splits & replay boundary).
+    /// The second value is the checkpoint the chunk runs over, to be saved on the way through.
     pub(super) fn choose_prefill_chunk(
         &self,
         seq_idx: usize,
         left: usize,
         remaining_budget: usize,
-    ) -> usize {
+    ) -> (usize, Option<usize>) {
         let seq = &self.running[seq_idx];
         // The cap depends on the whole prompt length, so a long prompt with a large cached part
         // stays long. Checkpoint targets below only ever shorten the chunk further.
         let mut chunk = left
             .min(remaining_budget)
             .min(self.prefill_chunk_limit(seq.req.prompt_tokens.len()));
+        let mut passed = None;
         let Some(ref hc) = self.hybrid_cache else {
-            return chunk;
+            return (chunk, passed);
         };
         if self.tail_snapshots {
-            return chunk;
+            return (chunk, passed);
         }
         let start = seq.prompt_processed;
         let planned_end = start + chunk;
+        // The first checkpoint inside a pass of its own is saved on the way through.
+        // A native MTP drafter lags one token behind, so its state is saved at the end of a pass only.
+        let mut on_the_way = !self.mtp_prefix_next
+            && self.policy.pp_stages() <= 1
+            && self.running.iter().filter(|s| s.is_prefilling()).count() == 1;
 
         for &target in &seq.checkpoint_targets {
             if target <= start {
@@ -1166,11 +1065,32 @@ impl ContinuousScheduler {
             if let Some(h) = self.checkpoint_hash(&seq.req, target)
                 && !hc.contains(h)
             {
+                let rows = (target - start, planned_end - target);
+                if std::mem::take(&mut on_the_way) && rows.0 >= 2 && rows.1 <= self.split_saves {
+                    passed = Some(target);
+                    continue;
+                }
                 chunk = target - start;
                 break;
             }
         }
-        chunk
+        (chunk, passed)
+    }
+
+    /// Plans the save of the checkpoint `target` that [`Self::choose_prefill_chunk`] ran the chunk
+    /// from `start` over: `(src_active, dst_prefix, rows before it)`. Only that one: making room for
+    /// the chunk may have evicted another it counted as cached, further back than a pass may save.
+    pub(super) fn plan_split_save(
+        &mut self,
+        seq_idx: usize,
+        start: usize,
+        target: usize,
+        pending_gdn_saves: &mut Vec<(u64, usize, i32, u64, CheckpointTier)>,
+    ) -> Option<(i32, i32, i32)> {
+        let mut copies = Vec::new();
+        self.maybe_plan_gdn_save(seq_idx, target, &mut copies, pending_gdn_saves);
+        let (src, dst) = copies.pop()?;
+        Some((src, dst, (target - start) as i32))
     }
 
     /// Plans an async post-forward state snapshot D2D copy ONLY when a prefill chunk lands on a
@@ -1273,7 +1193,7 @@ impl ContinuousScheduler {
         if attached {
             self.kv_pool.attach_state_anchor(boundary_hash);
         }
-        self.sync_state_unit_evictions(false);
+        self.sync_state_unit_evictions(true);
     }
 
     /// Commits materialized post-forward state snapshots into `HybridPrefixCache` once their KV
@@ -1343,3 +1263,7 @@ impl ContinuousScheduler {
 #[cfg(test)]
 #[path = "prefix_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "turn_boundary_checkpoint_tests.rs"]
+mod turn_boundary_tests;

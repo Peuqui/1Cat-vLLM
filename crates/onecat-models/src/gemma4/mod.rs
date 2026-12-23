@@ -68,6 +68,7 @@ pub struct Gemma4Rank {
     bufs: Gemma4Buffers,
     pub(super) step_io: StepDeviceStaging,
     pub(super) lm_head: UnifiedLmHead,
+    pub(super) capture_spec_k: usize,
     gemma4_mtp: Option<Gemma4MtpState>,
     pub(super) ngram_drafter: Option<NgramLookupDrafter>,
     pub(super) vision_bridge: Option<VisionBridge>,
@@ -138,7 +139,9 @@ impl Gemma4Rank {
             &meta,
             &resolved.schedule,
             plan,
-            arena.arena_bytes(),
+            arena
+                .arena_bytes()
+                .saturating_add(VisionBridge::estimated_post_kv_workspace_bytes(&arena)),
             max_step_tokens,
             resolved.max_mlp_inter_local,
             resolved.moe_inter_local,
@@ -262,6 +265,7 @@ impl Gemma4Rank {
             bufs,
             step_io,
             lm_head,
+            capture_spec_k: spec_k,
             gemma4_mtp,
             ngram_drafter,
             vision_bridge,

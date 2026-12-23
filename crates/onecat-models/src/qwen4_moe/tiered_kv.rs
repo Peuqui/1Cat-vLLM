@@ -24,6 +24,14 @@ use super::types::TargetStepPtrs;
 const MAX_IDX_VRAM_FRACTION: f64 = 0.60;
 const MIN_HOT_VIRTUAL_BLOCKS: usize = 64;
 
+/// KV codec of the MTP draft layers. With host RAM behind the main KV they alone keep a page on the
+/// GPU for every virtual block, so their size bounds the pool. Every draft is checked by the target,
+/// so INT8 there can cost accepted tokens but never change an answer. Without DCP the draft keeps
+/// the target's codec: its fast decode kernels read FP16 only.
+pub(super) fn mtp_kv_codec(target: KvCodecKind, dcp_size: usize, host_backed: bool) -> KvCodecKind {
+    onecat_plan::resolve_mtp_draft_kv_codec(target, dcp_size, host_backed)
+}
+
 /// Computes exact `(total_virtual_blocks, l1_hot_virtual_blocks)` for Qwen4 Active Sparse Host KV
 /// from actual post-load `avail_kv_bytes` and `plan.host_kv.active_host_bytes_per_rank`.
 /// Returns `None` if Host RAM does not expand beyond `native_usable_blocks`.
@@ -38,8 +46,7 @@ pub(super) fn compute_qwen4_tiered_kv_geometry(
     head_dim: usize,
     kv_codec: KvCodecKind,
     dcp_size: usize,
-    qsa_page_size_idx: usize,
-    qsa_indexer_dim: usize,
+    qsa_idx_block_bytes: usize,
     mtp_kv_layers: usize,
     extra_gpu_per_vblock: usize,
 ) -> Option<(usize, usize)> {
@@ -59,12 +66,9 @@ pub(super) fn compute_qwen4_tiered_kv_geometry(
     let host_phys_blocks = (host_kv.active_host_bytes_per_rank as usize) / host_bytes_per_phys;
     let host_virt_blocks = host_phys_blocks.saturating_mul(dcp);
 
-    // Per-virtual-block GPU VRAM footprint: full FP16 QSA indexer + directory maps + any
+    // Per-virtual-block GPU VRAM footprint: this rank's QSA index rows + directory maps + any
     // non-ring draft/MTP KV kept GPU-resident.
-    let idx_bytes = (num_kv_layers + mtp_kv_layers)
-        .saturating_mul(qsa_page_size_idx)
-        .saturating_mul(qsa_indexer_dim)
-        .saturating_mul(2);
+    let idx_bytes = (num_kv_layers + mtp_kv_layers).saturating_mul(qsa_idx_block_bytes);
     let dir_per_vblock = (num_kv_layers * 8) / dcp + 8;
     let fixed_gpu_per_vblock = idx_bytes
         .saturating_add(dir_per_vblock)
@@ -113,8 +117,7 @@ pub(super) fn alloc_qwen4_kv_arena_and_tiered(
     dcp_size: usize,
     dcp_rank: usize,
     has_qsa_indexer: bool,
-    qsa_page_size_idx: usize,
-    qsa_indexer_dim: usize,
+    qsa_idx_block_bytes: usize,
     mtp_kv_layers: usize,
     df_kv_per_block: usize,
     max_step_tokens: usize,
@@ -124,7 +127,9 @@ pub(super) fn alloc_qwen4_kv_arena_and_tiered(
 ) -> Result<(PagedKvArena, Option<TieredKvShared>, usize, usize)> {
     let native_usable = native_total_kv_blocks.saturating_sub(1);
     let mtp_kv_per_block = if mtp_kv_layers > 0 {
-        let page = compact_kv_page_bytes(block_size, local_kv_heads, head_dim, kv_codec);
+        // Counts only if the pool below gets its host RAM.
+        let codec = mtp_kv_codec(kv_codec, dcp_size, true);
+        let page = compact_kv_page_bytes(block_size, local_kv_heads, head_dim, codec);
         (mtp_kv_layers * page) / dcp_size.max(1)
     } else {
         0
@@ -140,8 +145,7 @@ pub(super) fn alloc_qwen4_kv_arena_and_tiered(
             head_dim,
             kv_codec,
             dcp_size,
-            qsa_page_size_idx,
-            qsa_indexer_dim,
+            qsa_idx_block_bytes,
             mtp_kv_layers,
             df_kv_per_block.saturating_add(mtp_kv_per_block),
         )
@@ -184,6 +188,35 @@ pub(super) fn alloc_qwen4_kv_arena_and_tiered(
         None => None,
     };
     Ok((kv_arena, tiered_kv, total_virt, idx_blocks))
+}
+
+/// How many queries of a prompt pass one sparse attention call may take so that every page they read
+/// has one of the `avail_read` hot slots; `None` when the whole pass fits in one call.
+///
+/// A sequence never reads more pages than it has blocks, however many queries read them. Only
+/// `queries * topk` would cut a pass over a short conversation into dozens of calls. `kv_blocks` is the
+/// longest sequence's; its blocks are counted as if one DCP rank held them all.
+fn prefill_sub_queries(
+    avail_read: usize,
+    topk: usize,
+    num_seqs: usize,
+    num_tokens: usize,
+    kv_blocks: usize,
+) -> Option<usize> {
+    let raw_sub = (avail_read / topk.max(1)).max(1);
+    if num_tokens <= raw_sub || num_seqs * kv_blocks <= avail_read {
+        return None;
+    }
+    if kv_blocks <= avail_read {
+        return Some(num_tokens);
+    }
+    Some(if raw_sub >= 64 {
+        ((raw_sub / 64) * 64).min(256)
+    } else if raw_sub >= 16 {
+        (raw_sub / 16) * 16
+    } else {
+        raw_sub
+    })
 }
 
 impl Qwen4ExecView<'_> {
@@ -340,17 +373,17 @@ impl Qwen4ExecView<'_> {
             ((num_tokens as usize) / blk_sz + (num_seqs as usize) * 2).div_ceil(dcp) + 16;
         let avail_read = part_hot.saturating_sub(write_pages);
         let topk_num = sh.qsa_topk_num_pages.max(1) as usize;
-        let raw_sub = (avail_read / topk_num).max(1);
-        if (num_tokens as usize) <= raw_sub {
+        let kv_blocks = (max_kv_len.max(1) as usize).div_ceil(blk_sz);
+        let Some(safe_sub_q) = prefill_sub_queries(
+            avail_read,
+            topk_num,
+            num_seqs as usize,
+            num_tokens as usize,
+            kv_blocks,
+        ) else {
             return Ok(None);
-        }
-        let safe_sub_q = if raw_sub >= 64 {
-            ((raw_sub / 64) * 64).min(256)
-        } else if raw_sub >= 16 {
-            (raw_sub / 16) * 16
-        } else {
-            raw_sub
-        } as i32;
+        };
+        let safe_sub_q = safe_sub_q as i32;
 
         let q_dim_local = (sh.local_q_heads * sh.head_dim) as usize;
         let kv = &sh.kv_arena.layers[li];
@@ -644,5 +677,84 @@ impl Qwen4MoeRank {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use onecat_plan::HostKvTierMode;
+
+    use super::*;
+
+    #[test]
+    fn the_draft_layers_kv_shrinks_only_behind_a_host_backed_pool() {
+        use KvCodecKind::{Fp16, Int8PerTokenHead};
+        assert_eq!(mtp_kv_codec(Fp16, 2, true), Int8PerTokenHead);
+        assert_eq!(mtp_kv_codec(Fp16, 2, false), Fp16);
+        assert_eq!(mtp_kv_codec(Fp16, 1, true), Fp16);
+        assert_eq!(mtp_kv_codec(Int8PerTokenHead, 2, true), Int8PerTokenHead);
+    }
+
+    /// Qwen 3.8 Flash-Next on four V100-32GB with 120 GB of host RAM: the GPUs bound the pool.
+    #[test]
+    fn the_smaller_draft_kv_enlarges_a_pool_that_the_gpus_bound() {
+        let host_kv = HostKvPlan {
+            mode: HostKvTierMode::UnifiedActiveSparse,
+            active_host_bytes_per_rank: 24_159_191_040,
+            total_virtual_blocks: 245_760,
+            ..HostKvPlan::default()
+        };
+        let blocks = |draft: KvCodecKind| {
+            let page = compact_kv_page_bytes(16, 1, 256, draft);
+            compute_qwen4_tiered_kv_geometry(
+                &host_kv,
+                3_331 << 20,
+                30_000,
+                12,
+                16,
+                1,
+                256,
+                KvCodecKind::Fp16,
+                2,
+                4 * 128 * 2,
+                1,
+                page / 2,
+            )
+            .unwrap()
+            .0
+        };
+        let (fp16, int8) = (
+            blocks(KvCodecKind::Fp16),
+            blocks(KvCodecKind::Int8PerTokenHead),
+        );
+        assert!(int8 * 100 > fp16 * 122, "{fp16} to {int8} blocks");
+    }
+
+    // Qwen 3.8 Flash-Next: 6,968 hot slots, 81 of them for the pass's own writes, 129 pages a query.
+    const AVAIL: usize = 6_887;
+    const TOPK: usize = 129;
+
+    #[test]
+    fn a_prompt_whose_blocks_all_fit_is_read_in_one_call() {
+        assert_eq!(prefill_sub_queries(AVAIL, TOPK, 1, 2_048, 650), None);
+        assert_eq!(prefill_sub_queries(AVAIL, TOPK, 1, 2_048, AVAIL), None);
+        assert_eq!(prefill_sub_queries(AVAIL, TOPK, 4, 2_048, 1_700), None);
+    }
+
+    #[test]
+    fn prompts_that_fit_alone_but_not_together_are_read_one_by_one() {
+        assert_eq!(
+            prefill_sub_queries(AVAIL, TOPK, 4, 2_048, 1_800),
+            Some(2_048)
+        );
+    }
+
+    #[test]
+    fn a_longer_prompt_is_cut_so_that_its_queries_fit() {
+        for (avail, topk) in [(AVAIL, TOPK), (40_000, TOPK), (1_000, TOPK), (6_887, 33)] {
+            let n = prefill_sub_queries(avail, topk, 1, 4_096, avail + 1).unwrap();
+            assert!((1..=256).contains(&n) && n * topk <= avail, "{n} queries");
+        }
+        assert_eq!(prefill_sub_queries(AVAIL, TOPK, 1, 48, 60_000), None);
     }
 }

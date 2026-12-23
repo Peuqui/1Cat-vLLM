@@ -16,14 +16,18 @@ use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 
 #[path = "accel_context.rs"]
 mod accel_context;
+#[path = "accel_draft_dir.rs"]
+mod accel_draft_dir;
 #[path = "accel_spec.rs"]
 mod accel_spec;
 
 use accel_context::AccelContext;
+pub(crate) use accel_context::has_nvlink_p2p_topology;
+pub use accel_draft_dir::locate_draft_dir;
 #[cfg(test)]
 pub(crate) use accel_spec::DenseFp16Tensors;
 pub(crate) use accel_spec::resolve_glm_drafter;
-pub use accel_spec::{ONECW_TP_SIZE_OFFSET, locate_draft_dir, pack_has_dflash2};
+pub use accel_spec::{ONECW_TP_SIZE_OFFSET, pack_has_dflash2};
 pub(crate) use accel_spec::{OnecwPackProbe, probe_onecw_pack, spec_dynamic_active};
 
 macro_rules! impl_display_from_as_str {
@@ -758,6 +762,10 @@ fn resolve_comm(
         )
     }
 }
+
+#[cfg(test)]
+#[path = "accel_draft_dir_tests.rs"]
+mod draft_dir_tests;
 
 #[cfg(test)]
 #[path = "accel_tests.rs"]

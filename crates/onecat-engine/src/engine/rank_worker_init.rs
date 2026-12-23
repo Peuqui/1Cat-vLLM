@@ -67,6 +67,66 @@ pub(super) struct ActiveRankState {
     pub(super) captured_overflow_mtp_tiers: HashSet<(usize, usize)>,
     pub(super) failed_overflow_mtp_tiers: HashSet<(usize, usize)>,
     pub(super) lockstep_gen: u64,
+    /// Minimum SM count assumed when capturing decode/MTP CUDA Graphs on this rank
+    /// (`0` = full-GPU graphs, incompatible with restricted Green Context replay).
+    pub(super) captured_sm_floor: i32,
+}
+
+/// Returns `true` iff a complementary Green Context partition with `granted_sms`
+/// satisfies the SM floor assumed when the rank's decode/MTP graphs were captured.
+#[inline]
+pub(super) fn validate_restricted_partition_sm_floor(
+    captured_sm_floor: i32,
+    granted_sms: i32,
+) -> bool {
+    captured_sm_floor > 0 && granted_sms >= captured_sm_floor
+}
+
+/// Validates a complementary Green Context partition against `captured_sm_floor`,
+/// returning `Some(mp)` if safe for restricted graph replay or `None` otherwise.
+pub(super) fn validate_or_reject_restricted_partition(
+    rank: usize,
+    captured_sm_floor: i32,
+    part: Option<onecat_ops::SmPartition>,
+) -> Option<onecat_ops::SmPartition> {
+    let mp = part?;
+    match mp.info() {
+        Ok(info) if validate_restricted_partition_sm_floor(captured_sm_floor, info.granted_sms) => {
+            info!(
+                rank,
+                captured_sm_floor,
+                granted_sms = info.granted_sms,
+                total_sms = info.total_sms,
+                "validated Main Decode complementary Green Context partition against captured graph SM floor"
+            );
+            Some(mp)
+        }
+        Ok(info) => {
+            let reason = if captured_sm_floor <= 0 {
+                "graphs captured without restricted SM floor (ineligible for restricted replay)"
+            } else {
+                "granted_sms < captured_sm_floor"
+            };
+            warn!(
+                rank,
+                captured_sm_floor,
+                granted_sms = info.granted_sms,
+                total_sms = info.total_sms,
+                reason,
+                "rejecting restricted replay partition (keeping primary stream)"
+            );
+            None
+        }
+        Err(e) => {
+            warn!(
+                rank,
+                captured_sm_floor,
+                error = %e,
+                "rejecting restricted replay partition: failed to query partition info (keeping primary stream)"
+            );
+            None
+        }
+    }
 }
 
 /// Resolves the sorted-descending discrete draft widths (`1..=max_k`) eligible for CUDA Graph
@@ -323,7 +383,12 @@ pub(super) fn rank_worker_init(
 
         // Start optional rank-local sidecar page-cache warm-up BEFORE WeightArena loading
         // so large host sidecar warm-up overlaps 100% with parallel `.1cw` H2D load.
-        start_rank_sidecar_prefetch(&ctx.model_cfg, &ctx.config.pack_dir, ctx.rank);
+        start_rank_sidecar_prefetch(
+            &ctx.model_cfg,
+            &ctx.config.pack_dir,
+            ctx.rank,
+            ctx.plan.host_kv.total_host_ram_bytes,
+        );
 
         let load_opts = LoadOptions {
             loader_threads: ctx.config.loader_threads,
@@ -387,15 +452,12 @@ pub(super) fn rank_worker_init(
         let max_rows =
             max_batch.max(runner.mtp_max_batch().max(16) * (runner.mtp_steps().max(7) + 1));
         let overlap = OverlapRankState::alloc(&ctx.sess, max_batch, stream)?;
-        let has_recurrent_prefix_state = ctx
-            .model_cfg
-            .has_recurrent_prefix_state(runner.num_gdn_prefix_slots());
         let hicache_host = RankHiCacheHost::alloc(
             &ctx.sess,
             ctx.rank,
             ctx.world_size,
             &ctx.plan,
-            has_recurrent_prefix_state,
+            &ctx.model_cfg,
             runner.as_mut(),
             Some(ctx.shared_host_kv.as_ref()),
             stream,
@@ -404,7 +466,7 @@ pub(super) fn rank_worker_init(
             &ctx.sess,
             ctx.rank,
             &ctx.plan,
-            has_recurrent_prefix_state,
+            &ctx.model_cfg,
             runner.as_mut(),
             stream,
         )?;
@@ -455,6 +517,16 @@ pub(super) fn rank_worker_init(
         max_batch,
     ) = init_res?;
     let stream = ctx.sess.compute_stream();
+    // When Same-GPU Mini-PD is enabled, captured decode graphs replay on the complementary
+    // Green Context (`decode_reserved_sms`). Advertise that SM cap before capture so every
+    // cooperative-barrier kernel (QSA CoopMerge, NVLink fused collectives) sizes its grid
+    // to stay 100% co-resident and deadlock-free on the complementary partition.
+    let exec_sm_cap = if ctx.plan.prefill_lane.enabled {
+        ctx.plan.prefill_lane.decode_reserved_sms()
+    } else {
+        0
+    };
+    ctx.sess.set_exec_sm_cap(exec_sm_cap)?;
     // Eagerly initialize rank-lockstep P2P collective pools (e.g. Qwen4 HcPeerPool) at boot/wake
     // before any concurrent Mini-PD Prefill Lane starts, eliminating runtime cudaMalloc/cudaMemset.
     runner.warmup_comm(&ctx.sess, ctx.comm.as_ref(), stream)?;
@@ -510,10 +582,15 @@ pub(super) fn rank_worker_init(
         .filter(|&b| b <= mtp_max_b)
         .collect();
     let mut mtp_aborted = false;
-    if ctx.plan.enable_cudagraph && runner.has_mtp() && !spec_capture_widths.is_empty() {
-        let eager_mtp =
-            GraphBucketPolicy::priority_eager_with_lazy(mtp_max_b).select_eager_buckets(&all_mtp);
-        let mut eager_ok = false;
+    let plan_mtp = ctx.plan.enable_cudagraph && runner.has_mtp();
+    let replay_mtp = plan_mtp && runner.can_replay_mtp_graphs(ctx.comm.as_ref());
+    if plan_mtp && !spec_capture_widths.is_empty() {
+        // Keep the scheduler's draft widths even when the runner always executes eagerly.
+        let eager_mtp = if replay_mtp {
+            GraphBucketPolicy::priority_eager_with_lazy(mtp_max_b).select_eager_buckets(&all_mtp)
+        } else {
+            Vec::new()
+        };
         let widths_for = |r: &dyn ModelRunner, b: usize| {
             let ws = r.spec_capture_widths_for_bucket(b);
             resolve_spec_capture_widths(max_k, ctx.plan.spec_dynamic, ws)
@@ -552,12 +629,11 @@ pub(super) fn rank_worker_init(
                 if ok_ks.contains(&primary_k) {
                     mtp_captured_buckets.push(bucket);
                 }
-                eager_ok = true;
                 captured_spec_ks.push((bucket, ok_ks));
             }
         }
         runner.set_mtp_capture_width(max_k);
-        if !mtp_aborted && eager_ok {
+        if !mtp_aborted {
             for &bucket in &all_mtp {
                 if !eager_mtp.contains(&bucket) {
                     let lazy_ks = widths_for(runner.as_ref(), bucket);
@@ -568,7 +644,7 @@ pub(super) fn rank_worker_init(
             }
         }
     }
-    let mtp_lazy_buckets = if ctx.plan.enable_cudagraph && runner.has_mtp() && !mtp_aborted {
+    let mtp_lazy_buckets = if replay_mtp && !mtp_aborted {
         all_mtp
     } else {
         mtp_captured_buckets.clone()
@@ -610,6 +686,7 @@ pub(super) fn rank_worker_init(
         prefix_hicache_bytes_per_rank: super::host_kv_slab::effective_prefix_hicache_bytes(
             &ctx.plan,
             ctx.world_size,
+            runner.l1_hot_kv_blocks() < runner.usable_kv_blocks(),
         ),
         l2_state_slots: state_slab.as_ref().map_or(0, HostStateSlab::max_slots),
         supports_embeddings: runner.supports_embeddings(),
@@ -632,6 +709,7 @@ pub(super) fn rank_worker_init(
         captured_overflow_mtp_tiers: HashSet::new(),
         failed_overflow_mtp_tiers: HashSet::new(),
         lockstep_gen: 0,
+        captured_sm_floor: exec_sm_cap,
     };
     Ok((state, report))
 }
@@ -639,7 +717,21 @@ pub(super) fn rank_worker_init(
 #[cfg(test)]
 mod tests {
     use super::super::host_kv_slab::should_clear_gdn_buf_on_evict;
-    use super::resolve_spec_capture_widths;
+    use super::{resolve_spec_capture_widths, validate_restricted_partition_sm_floor};
+
+    #[test]
+    fn restricted_partition_replay_enforces_captured_sm_floor() {
+        // Full-GPU graphs (floor=0) must never replay on a restricted Green Context.
+        assert!(!validate_restricted_partition_sm_floor(0, 28));
+        assert!(!validate_restricted_partition_sm_floor(0, 64));
+        // Smaller-than-planned partition must be rejected.
+        assert!(!validate_restricted_partition_sm_floor(28, 24));
+        assert!(!validate_restricted_partition_sm_floor(28, 0));
+        // Exact or larger partition is safe for replay.
+        assert!(validate_restricted_partition_sm_floor(28, 28));
+        assert!(validate_restricted_partition_sm_floor(28, 32));
+        assert!(validate_restricted_partition_sm_floor(64, 64));
+    }
 
     #[test]
     fn gdn_host_buf_cleared_only_when_l2_slot_reassigned_to_different_hash() {

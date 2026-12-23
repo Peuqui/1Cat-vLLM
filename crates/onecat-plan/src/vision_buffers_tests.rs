@@ -17,6 +17,7 @@ pub(crate) fn glm_dims() -> VisionWorkspaceDims {
         projector_hidden_size: 10240,
         text_hidden_size: 4096,
         rows_per_chunk: VISION_ROWS_PER_CHUNK,
+        gated_blocks: true,
         gated_merger: true,
         has_pos_embed: false,
     }
@@ -83,6 +84,20 @@ fn the_merger_chunk_follows_the_width_of_the_mlp_buffers() {
     wide.projector_hidden_size *= 4;
     let small = wide.buffer_bytes(1600, 1, 0, VisionDequantBytes::default());
     assert_eq!(small.mlp_mid, 400 * 40960 * 2);
+}
+
+/// The two further SwiGLU buffers exist only where a SwiGLU runs: in the blocks or in the merger.
+#[test]
+fn the_swiglu_buffers_follow_the_gated_parts_of_the_tower() {
+    let mut dims = glm_dims();
+    for (gated_blocks, gated_merger) in [(false, false), (false, true), (true, false)] {
+        (dims.gated_blocks, dims.gated_merger) = (gated_blocks, gated_merger);
+        let bytes = dims.buffer_bytes(1600, 1, 0, VisionDequantBytes::default());
+        let gated = usize::from(gated_blocks || gated_merger);
+        assert_eq!(bytes.mlp_aux, gated * bytes.mlp_mid);
+        assert_eq!(bytes.mlp_gate_up, gated * bytes.mlp_mid * 2);
+        assert!(bytes.mlp_mid > 0);
+    }
 }
 
 /// The tower's buffers are all accounted for: the named list covers every field.

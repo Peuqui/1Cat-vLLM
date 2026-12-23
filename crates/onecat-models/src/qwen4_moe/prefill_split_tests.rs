@@ -35,7 +35,7 @@ fn half_b_reads_the_ple_rows_of_the_whole_chunk_lookup_from_row_a() {
     let path = std::env::temp_dir().join(format!("onecat_ple_split_{}.bin", std::process::id()));
     let bytes: Vec<u8> = (0..num_rows * row_dim).map(|i| (i % 251) as u8).collect();
     std::fs::write(&path, &bytes).unwrap();
-    let mmap = MmapReadOnly::open_random(&path).unwrap();
+    let mmap = std::sync::Arc::new(MmapReadOnly::open_random(&path).unwrap());
     let _ = std::fs::remove_file(&path);
     let sess = Session::new(0).unwrap();
     let stream = sess.compute_stream();
@@ -140,15 +140,22 @@ fn the_split_reserve_counts_the_copy_path_stage_of_both_communicators() {
     // 4096-row chunks on TP2: halves of at most 2112 rows; each of the two communicators stages
     // 2 copies of 2112 x 2048 FP16 values on the card.
     let lane = onecat_plan::lane::estimate_qwen4_lane_reserve_bytes(2, &cfg, 2112, true);
-    assert_eq!(split_reserve(2, &cfg, 4096) - lane, 2 * 2 * 2112 * 2048 * 2);
+    assert_eq!(
+        split_reserve(2048, 2, &cfg, 4096) - lane,
+        2 * 2 * 2112 * 2048 * 2
+    );
 }
 
 #[test]
 fn the_split_runs_on_tensor_parallel_hyper_connection_models_without_dflash2() {
-    assert!(split_blockers(2, true, false, false).is_empty());
+    assert!(split_blockers(2, true, false, false, false).is_empty());
     assert_eq!(
-        resolve_split_min_tokens(2048, "Qwen4-MoE", &split_blockers(2, true, false, false))
-            .unwrap(),
+        resolve_split_min_tokens(
+            2048,
+            "Qwen4-MoE",
+            &split_blockers(2, true, false, false, false)
+        )
+        .unwrap(),
         2048
     );
 }
@@ -157,20 +164,24 @@ fn the_split_runs_on_tensor_parallel_hyper_connection_models_without_dflash2() {
 fn each_blocker_is_named_and_aborts_a_switch_that_is_on() {
     for (blockers, reason) in [
         (
-            split_blockers(1, true, false, false),
+            split_blockers(1, true, false, false, false),
             "tensor parallel size is 1",
         ),
         (
-            split_blockers(2, false, false, false),
+            split_blockers(2, false, false, false, false),
             "no hyper-connection layers",
         ),
         (
-            split_blockers(2, true, true, false),
+            split_blockers(2, true, true, false, false),
             "DFlash2 speculation is active",
         ),
         (
-            split_blockers(2, true, false, true),
+            split_blockers(2, true, false, true, false),
             "active-sparse tiered host KV is on",
+        ),
+        (
+            split_blockers(2, true, false, false, true),
+            "the QSA index is sharded",
         ),
     ] {
         assert_eq!(blockers.len(), 1, "{reason}");

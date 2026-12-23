@@ -20,7 +20,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceMutPtr, DevicePtr, DeviceView, OnecatStream, Session};
 use onecat_plan::{VisionBufferBytes, VisionBuffers, VisionWorkspaceDims};
 
-use crate::tower_types::{VisionTowerConfig, VisionTowerWeights};
+use crate::tower_types::{VisionMlpWeights, VisionTowerConfig, VisionTowerWeights};
 
 /// The workspace's buffers, as device views.
 pub type VisionBufferViews = VisionBuffers<DeviceView>;
@@ -75,6 +75,10 @@ impl VisionTowerConfig {
             projector_hidden_size: self.projector_hidden_size,
             text_hidden_size: self.text_hidden_size,
             rows_per_chunk: self.rows_per_chunk,
+            gated_blocks: weights
+                .blocks
+                .iter()
+                .any(|b| matches!(b.mlp, VisionMlpWeights::SwiGlu { .. })),
             gated_merger: weights.has_gated_merger(),
             has_pos_embed: weights.pos_embed.is_some(),
         }

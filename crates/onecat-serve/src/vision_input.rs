@@ -15,7 +15,7 @@ use futures::future::try_join_all;
 use onecat_engine::VisionImageInput;
 use onecat_vision::{
     MAX_IMAGE_PIXELS, RgbImage, VisionAdapterConfig, VisionModelMetadata, build_mrope_3d_positions,
-    decode_base64_data_url, decode_image_bytes, fnv1a_64_image,
+    decode_base64_data_url, decode_image_bytes,
 };
 use tokio::sync::Semaphore;
 
@@ -28,8 +28,10 @@ use crate::media_policy::{
 
 #[path = "audio_input.rs"]
 mod audio_input;
+#[path = "vision_cache.rs"]
+mod vision_cache;
 #[path = "vision_expand.rs"]
-mod vision_expand;
+pub(crate) mod vision_expand;
 
 pub use crate::chat_template::{
     MediaPart, VIDEO_PLACEHOLDER, VISION_PLACEHOLDER, VisionPixelBounds, extract_content_and_media,
@@ -40,6 +42,8 @@ pub use audio_input::{
     parse_audio_part, parse_audio_url, unsupported_audio_encoder_error,
 };
 pub use onecat_vision::{AudioFeatures, AudioMelConfig, MAX_AUDIO_BYTES};
+pub use vision_cache::{PictureCache, PreparedPicture};
+use vision_cache::{PictureDesk, decode_media_part_bounded};
 
 /// Safety cap on fetched/decoded single media frame payloads & max concurrent CPU decode tasks.
 /// Note: there is intentionally NO cap on the number of images or frames per prompt.
@@ -152,6 +156,8 @@ pub enum DecodedMedia {
         bounds: VisionPixelBounds,
     },
     Audio(AudioFeatures),
+    /// A picture that came inside the request, prepared now or for an earlier one.
+    Prepared(Arc<PreparedPicture>),
 }
 
 /// Fully expanded multimodal prompt ready for `OnecatEngine::submit_multimodal_mrope_with_delta`.
@@ -422,7 +428,7 @@ async fn decode_image_part_bounded(
     Ok(img)
 }
 
-async fn decode_media_part_bounded(
+async fn decode_media_part_unprepared(
     part: &MediaPart,
     http: &reqwest::Client,
     policy: &MediaSecurityPolicy,
@@ -485,6 +491,16 @@ pub async fn decode_media_parts_with_budget(
     policy: &MediaSecurityPolicy,
     max_decoded_bytes: usize,
 ) -> Result<Vec<DecodedMedia>> {
+    decode_media_parts(media_parts, http, policy, max_decoded_bytes, None).await
+}
+
+async fn decode_media_parts(
+    media_parts: &[MediaPart],
+    http: &reqwest::Client,
+    policy: &MediaSecurityPolicy,
+    max_decoded_bytes: usize,
+    desk: Option<PictureDesk<'_>>,
+) -> Result<Vec<DecodedMedia>> {
     let fetch_sem = Semaphore::new(MEDIA_FETCH_CONCURRENCY);
     let decoded_budget = AtomicUsize::new(0);
     try_join_all(media_parts.iter().map(|p| {
@@ -495,6 +511,7 @@ pub async fn decode_media_parts_with_budget(
             &fetch_sem,
             &decoded_budget,
             max_decoded_bytes,
+            desk,
         )
     }))
     .await
@@ -520,6 +537,7 @@ pub async fn decode_media_part_with_policy(
         &fetch_sem,
         &decoded_budget,
         MAX_REQUEST_DECODED_BYTES,
+        None,
     )
     .await
 }
@@ -542,7 +560,9 @@ where
     let mut media_spans: Vec<(usize, [i32; 3])> = Vec::with_capacity(decoded_media.len());
 
     if decoded_media.is_empty() {
-        prompt_tokens.extend(encode_segment(rendered_text)?);
+        prompt_tokens.extend(encode_segment(
+            &vision_expand::unescape_literal_media_placeholders(rendered_text),
+        )?);
     } else {
         let segments = vision_expand::split_media_placeholders(rendered_text);
         let placeholder_count = segments.len().saturating_sub(1);
@@ -554,40 +574,36 @@ where
         }
         for (idx, item) in decoded_media.into_iter().enumerate() {
             if !segments[idx].is_empty() {
-                prompt_tokens.extend(encode_segment(segments[idx])?);
+                prompt_tokens.extend(encode_segment(
+                    &vision_expand::unescape_literal_media_placeholders(segments[idx]),
+                )?);
             }
-            let (is_video, frames, bounds) = match item {
-                DecodedMedia::Image { image, bounds } => (false, vec![image], bounds),
-                DecodedMedia::Video { frames, bounds } => (true, frames, bounds),
+            let prepare = |is_video, frames, bounds: VisionPixelBounds| {
+                let eff = bounds.or(request_bounds).apply_to(meta)?;
+                vision_expand::prepare_media_item(is_video, frames, &eff).map(Arc::new)
+            };
+            let picture = match item {
+                DecodedMedia::Prepared(picture) => picture,
+                DecodedMedia::Image { image, bounds } => prepare(false, vec![image], bounds)?,
+                DecodedMedia::Video { frames, bounds } => prepare(true, frames, bounds)?,
                 DecodedMedia::Audio(feat) => {
                     return Err(unsupported_audio_encoder_error(None, &feat));
                 }
             };
-            let Some(first) = frames.first() else {
-                bail!("video media item contains zero frames");
-            };
-            let eff = bounds.or(request_bounds).apply_to(meta)?;
-            let base_hash = if is_video {
-                vision_expand::hash_video_frames(&frames)
-            } else {
-                fnv1a_64_image(first)
-            };
-            let (entry, token_offset, grid_thw) = vision_expand::expand_single_media_item(
-                is_video,
-                frames,
-                &eff,
-                base_hash,
-                &mut prompt_tokens,
-            )?;
-            vision_images.push(entry);
-            if eff.image_token_id != onecat_vision::INKLING2_IMAGE_TOKEN_ID {
-                media_spans.push((token_offset, grid_thw));
+            let mut entry = picture.input.clone();
+            entry.token_offset += prompt_tokens.len();
+            prompt_tokens.extend_from_slice(&picture.tokens);
+            if meta.image_token_id != onecat_vision::INKLING2_IMAGE_TOKEN_ID {
+                media_spans.push((entry.token_offset, picture.grid_thw));
             }
+            vision_images.push(entry);
         }
         if let Some(tail) = segments.last()
             && !tail.is_empty()
         {
-            prompt_tokens.extend(encode_segment(tail)?);
+            prompt_tokens.extend(encode_segment(
+                &vision_expand::unescape_literal_media_placeholders(tail),
+            )?);
         }
     }
     let (mrope_positions, mrope_position_delta) =
@@ -631,7 +647,7 @@ async fn expand_decoded_media_async(
 ) -> Result<PreparedMultimodalPrompt> {
     if let Some(feat) = decoded_media.iter().find_map(|item| match item {
         DecodedMedia::Audio(f) => Some(f),
-        DecodedMedia::Image { .. } | DecodedMedia::Video { .. } => None,
+        DecodedMedia::Image { .. } | DecodedMedia::Video { .. } | DecodedMedia::Prepared(_) => None,
     }) {
         return Err(unsupported_audio_encoder_error(
             Some(&state.served_name),
@@ -659,8 +675,7 @@ pub async fn prepare_multimodal_prompt_async(
     prepare_media_prompt_async(state, &media_parts, rendered_text, request_bounds).await
 }
 
-/// Rejects image/video media parts upfront when the running model did not load a vision tower
-/// (avoids unnecessary fetches/decodes and prevents invalid multimodal inputs from reaching PP/TP workers).
+/// Rejects image/video media parts when the running model has no vision tower.
 pub fn validate_media_support(
     media_parts: &[MediaPart],
     has_vision_tower: bool,
@@ -677,9 +692,7 @@ pub fn validate_media_support(
     Ok(())
 }
 
-/// Non-blocking async preparation for mixed `MediaPart` lists (static images + multi-frame videos)
-/// with bounded fetch concurrency, `MAX_REQUEST_DECODED_BYTES` OOM protection, and zero hardcoded
-/// cap on image/frame count.
+/// Non-blocking async preparation for mixed `MediaPart` lists with bounded fetch concurrency.
 pub async fn prepare_media_prompt_async(
     state: &ServeState,
     media_parts: &[MediaPart],
@@ -692,18 +705,23 @@ pub async fn prepare_media_prompt_async(
         &state.served_name,
     )?;
     let policy = &state.ops.config.media_policy;
-    let decoded_media = decode_media_parts_with_budget(
+    let desk = PictureDesk {
+        cache: &state.pictures,
+        meta: &state.vision_meta,
+        request_bounds,
+    };
+    let decoded_media = decode_media_parts(
         media_parts,
         &state.http_client,
         policy,
         MAX_REQUEST_DECODED_BYTES,
+        Some(desk),
     )
     .await?;
     expand_decoded_media_async(state, decoded_media, rendered_text, request_bounds).await
 }
 
-/// Backward-compatible wrapper returning `(prompt_tokens, Vec<VisionImageInput>)`, backed by
-/// the bounded async decode/resize pool (`prepare_multimodal_prompt_async`).
+/// Backward-compatible wrapper returning `(prompt_tokens, Vec<VisionImageInput>)`.
 pub async fn prepare_multimodal_prompt(
     state: &ServeState,
     msgs: &[TemplateMessage],
@@ -715,6 +733,9 @@ pub async fn prepare_multimodal_prompt(
     Ok((p.prompt_tokens, p.vision_images))
 }
 
+#[cfg(test)]
+#[path = "picture_cache_tests.rs"]
+mod picture_cache_tests;
 #[cfg(test)]
 #[path = "vision_input_tests.rs"]
 mod tests;

@@ -9,6 +9,29 @@ use super::tests::{full_mesh_v100s, inkling2_cfg};
 use super::*;
 use crate::backend::ArchBackend;
 
+/// Plan for V100 fixtures on the sm_70 backend library, whatever library is linked.
+pub(crate) fn resolve_on_volta(
+    config: &EngineConfig,
+    hw_infos: &[DeviceInfo],
+    model_cfg: &ModelConfig,
+) -> Result<SM70ExecutionPlan> {
+    SM70ExecutionPlan::resolve_for_arch(ArchBackend::Sm70, config, hw_infos, model_cfg)
+}
+
+/// Like [`resolve_on_volta`], with an explicit DCP choice and scheduler policy.
+pub(crate) fn resolve_on_volta_with(
+    config: &EngineConfig,
+    hw_infos: &[DeviceInfo],
+    model_cfg: &ModelConfig,
+    enable_dcp: bool,
+    scheduler: SchedulerPolicyConfig,
+) -> Result<SM70ExecutionPlan> {
+    let volta = ArchBackend::Sm70.backend_info();
+    SM70ExecutionPlan::resolve_for_backend(
+        config, hw_infos, model_cfg, enable_dcp, scheduler, &volta,
+    )
+}
+
 fn resolve_on(
     cfg: &EngineConfig,
     hw: &[DeviceInfo],

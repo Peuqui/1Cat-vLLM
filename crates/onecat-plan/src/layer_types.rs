@@ -53,35 +53,23 @@ pub(crate) fn parse_layer_types(
     }
 
     let interval = get_usize(text, "full_attention_interval", 4).max(1);
-    let mut out = Vec::with_capacity(num_layers);
-    for i in 0..num_layers {
-        let kind = match family {
-            ModelFamily::Qwen35Dense if is_hybrid_qwen35 => {
-                if (i + 1) % interval == 0 {
-                    LayerKind::FullAttention
-                } else {
+    (0..num_layers)
+        .map(|i| {
+            let is_full = (i + 1).is_multiple_of(interval);
+            Ok(match family {
+                ModelFamily::Qwen35Dense if is_hybrid_qwen35 && !is_full => {
                     LayerKind::LinearAttention
                 }
-            }
-            ModelFamily::Qwen35Dense => LayerKind::FullAttention,
-            ModelFamily::Qwen4Moe | ModelFamily::Mistral5 => {
-                if (i + 1) % interval == 0 {
-                    LayerKind::QsaAttention
-                } else {
-                    LayerKind::LinearAttention
+                ModelFamily::Qwen4Moe | ModelFamily::Mistral5 if is_full => LayerKind::QsaAttention,
+                ModelFamily::Qwen4Moe | ModelFamily::Mistral5 => LayerKind::LinearAttention,
+                ModelFamily::DeepseekV41 => LayerKind::MlaAttention,
+                ModelFamily::Glm5Next => {
+                    bail!("Glm5Next config.json without layer_types (KDA / sparse MLA pattern unknown)")
                 }
-            }
-            ModelFamily::DeepseekV41 => LayerKind::MlaAttention,
-            ModelFamily::Inkling2 | ModelFamily::Gemma4 | ModelFamily::MuseGlimmer => {
-                LayerKind::FullAttention
-            }
-            ModelFamily::Glm5Next => {
-                bail!("Glm5Next config.json without layer_types (KDA / sparse MLA pattern unknown)")
-            }
-        };
-        out.push(kind);
-    }
-    Ok(out)
+                _ => LayerKind::FullAttention,
+            })
+        })
+        .collect()
 }
 
 /// Per layer `true` when its feed-forward block is dense (`mlp_layer_types`, listed by GLM-5.3 for

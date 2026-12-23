@@ -6,7 +6,6 @@ use anyhow::{Result, bail};
 use onecat_ops::DeviceInfo;
 
 use super::SM70ExecutionPlan;
-use crate::backend::ArchBackend;
 use crate::config::EngineConfig;
 use crate::model_config::{ModelConfig, ModelFamily};
 use crate::scheduler_config::SchedulerPolicyConfig;
@@ -109,34 +108,6 @@ impl SM70ExecutionPlan {
         model_cfg: &ModelConfig,
     ) -> Result<Self> {
         Self::resolve_with_dcp(config, hw_infos, model_cfg, model_cfg.dcp_enabled)
-    }
-
-    /// [`Self::resolve`] for the backend library of `arch`, instead of the loaded one.
-    pub fn resolve_for_arch(
-        arch: ArchBackend,
-        config: &EngineConfig,
-        hw_infos: &[DeviceInfo],
-        model_cfg: &ModelConfig,
-    ) -> Result<Self> {
-        Self::resolve_for_arch_with_dcp(arch, config, hw_infos, model_cfg, model_cfg.dcp_enabled)
-    }
-
-    /// [`Self::resolve_with_dcp`] for the backend library of `arch`.
-    pub fn resolve_for_arch_with_dcp(
-        arch: ArchBackend,
-        config: &EngineConfig,
-        hw_infos: &[DeviceInfo],
-        model_cfg: &ModelConfig,
-        enable_dcp: bool,
-    ) -> Result<Self> {
-        Self::resolve_for_backend(
-            config,
-            hw_infos,
-            model_cfg,
-            enable_dcp,
-            SchedulerPolicyConfig::default(),
-            &arch.backend_info(),
-        )
     }
 
     /// Same as [`Self::resolve`], with an explicit override for Decode Context Parallelism.

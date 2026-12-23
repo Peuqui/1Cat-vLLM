@@ -21,6 +21,13 @@ impl ContinuousScheduler {
         self
     }
 
+    /// Saves a prompt checkpoint inside the pass that runs over it, up to `max_rows` tokens past it,
+    /// instead of cutting the pass there.
+    pub fn with_split_saves(mut self, max_rows: usize) -> Self {
+        self.split_saves = max_rows;
+        self
+    }
+
     /// `(src_active_slot, dst_prefix_slot, token_count)` copies queued since the last dispatch.
     /// They must run on the workers before the same dispatch's released slots are freed.
     pub(crate) fn take_tail_saves(&mut self) -> Vec<(i32, i32, i32)> {
@@ -105,7 +112,7 @@ impl ContinuousScheduler {
             {
                 let (_, hash) = self.pending_tail_save_pins.remove(pos);
                 if let Some(ref mut hc) = self.hybrid_cache {
-                    let _ = hc.unpin(hash);
+                    let _ = hc.unpin_saved(hash);
                 }
             }
         }
@@ -122,7 +129,7 @@ impl ContinuousScheduler {
                 .is_some_and(|hc| holds(hc, hash, dst))
             {
                 if let Some(ref mut hc) = self.hybrid_cache {
-                    let _ = hc.pin(hash);
+                    let _ = hc.pin_for_save(hash);
                     self.pending_tail_save_pins.push((dst, hash));
                 }
                 self.pending_tail_saves.push((src, dst, tokens));
@@ -172,6 +179,14 @@ impl ContinuousScheduler {
             end,
             &seq.req.vision_images,
         );
+        // The prompt's own checkpoint already extended the state this turn started from. A second
+        // child would make that state look like a fork shared by two conversations.
+        let prompt_end = (seq.req.prompt_tokens.len().saturating_sub(1) / bs) * bs;
+        let twin = (prompt_end > 0)
+            .then(|| self.checkpoint_hash(&seq.req, prompt_end))
+            .flatten()
+            .filter(|&h| Some(h) != seq.restored_prefix_hash)
+            .filter(|&h| self.hybrid_cache.as_ref().is_some_and(|hc| hc.contains(h)));
         self.commit_lane_gdn_checkpoint(
             boundary_hash,
             end,
@@ -179,16 +194,19 @@ impl ContinuousScheduler {
             CheckpointTier::Endpoint,
             &seq.split_checkpoints,
             &seq.checkpoint_targets,
-            seq.restored_prefix_hash,
+            seq.restored_prefix_hash.filter(|_| twin.is_none()),
             seq.req.sampling.session_id,
         );
+        if let (Some(hc), Some(twin)) = (self.hybrid_cache.as_mut(), twin) {
+            hc.pair_turn_checkpoints(twin, boundary_hash);
+        }
         if self
             .hybrid_cache
             .as_ref()
             .is_some_and(|hc| holds(hc, boundary_hash, dst_prefix_slot))
         {
             if let Some(ref mut hc) = self.hybrid_cache {
-                let _ = hc.pin(boundary_hash);
+                let _ = hc.pin_for_save(boundary_hash);
                 self.pending_tail_save_pins
                     .push((dst_prefix_slot, boundary_hash));
             }

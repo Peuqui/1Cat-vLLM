@@ -9,7 +9,7 @@ use onecat_plan::DraftRingLayout;
 /// Page layout of the draft ring (`onecat_plan::DraftRingLayout`, shared with the planner).
 pub(super) type Layout = DraftRingLayout;
 
-/// Token slots of a prefill chunk: only the last `window` positions of each sequence are written.
+/// Token slots of a prefill chunk: only the last ring of positions of each sequence is written.
 fn prefill_slots(
     layout: Layout,
     input: &StepInput,
@@ -27,8 +27,9 @@ fn prefill_slots(
             slot < layout.slots && start <= end && end <= slots.len() && len >= end - start,
             "invalid draft prefill range"
         );
-        // Never let multiple CTAs race for the same slot in a long chunk.
-        let count = (end - start).min(layout.window);
+        // Never let multiple CTAs race for the same slot in a long chunk. All pages, not only the
+        // window: a snapshot up to `spare` tokens back from the end needs the older ones.
+        let count = (end - start).min(layout.pages * layout.page);
         for (j, x) in slots[end - count..end].iter_mut().enumerate() {
             *x = layout.token(slot, len - count + j);
         }
@@ -129,6 +130,23 @@ impl Ring {
 use super::{Qwen4MoeRank, types::Qwen4DFlash2Shared};
 use crate::blocks::HybridGdnPool;
 use onecat_ops::{HostMutPtr, HostPtr, mem};
+use onecat_plan::KvCodecKind;
+
+use super::buffers::effective_df_kv_codec;
+
+/// Data and scale bytes of one DFlash2 K or V block when the main KV uses `kv_codec`.
+#[inline]
+pub(super) fn df_block_bytes(
+    block_size: usize,
+    df_local_kv: usize,
+    df_head_dim: usize,
+    kv_codec: KvCodecKind,
+) -> (usize, usize) {
+    let codec = effective_df_kv_codec(kv_codec);
+    let rows = block_size * df_local_kv;
+    let scale = usize::from(codec.has_scales()) * rows * std::mem::size_of::<f32>();
+    (rows * df_head_dim * codec.bytes_per_elem_x2() / 2, scale)
+}
 
 fn physical(pool: &HybridGdnPool, slot: i32) -> Result<usize> {
     let phys = pool.translate_slot(slot) as usize;
@@ -272,5 +290,39 @@ impl Qwen4MoeRank {
         })?;
         ensure!(host == total, "incomplete draft checkpoint");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn holds_every_state_a_pass_may_run_past() {
+        let past = onecat_plan::ModelFamily::Qwen4Moe.max_rows_after_saved_state();
+        for k in 1..=8 {
+            let spare = Layout::new(2048, 16, 1, k).unwrap().spare();
+            assert!(
+                past <= spare,
+                "{past} tokens past a save, {spare} spare at k={k}"
+            );
+        }
+    }
+    #[test]
+    fn blocks_use_the_drafter_codec_and_tile_their_buffer() {
+        use super::super::buffers::df_kv_buffer_layout;
+        // QFN TP4: two 128-dim KV heads per rank.
+        let block = |codec| df_block_bytes(16, 2, 128, codec);
+        assert_eq!(block(KvCodecKind::Fp16), (8_192, 0));
+        assert_eq!(block(KvCodecKind::Int8PerTokenHead), (4_096, 128));
+        assert_eq!(block(KvCodecKind::Fp8E4m3), (4_096, 128));
+        assert_eq!(block(KvCodecKind::Tq4Nc), (4_096, 128));
+        for codec in [KvCodecKind::Fp16, KvCodecKind::Tq4Nc] {
+            let (data, scale) = block(codec);
+            let (total, at, scales) =
+                df_kv_buffer_layout(521, 16, 2, 128, effective_df_kv_codec(codec));
+            assert_eq!(scales, 521 * scale);
+            assert_eq!(total, if scale == 0 { 521 * data } else { at + scales });
+            assert!(scale == 0 || at == (521 * data).next_multiple_of(256));
+        }
     }
 }

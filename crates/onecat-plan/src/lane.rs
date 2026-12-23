@@ -19,6 +19,8 @@ pub const SPACIOUS_CHUNK_FULL: usize = 4096;
 pub const SPACIOUS_LANE_MIN_FREE_VRAM_BYTES: u64 = 12 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_CONCURRENT_JOBS: usize = 4;
 pub const DEFAULT_RESTRICTED_SM_PCT: i32 = 60;
+/// Smallest Qwen4 lane partition worth running beside the 64-SM HC Main Decode partition.
+pub const MIN_QWEN4_LANE_SMS: i32 = 32;
 pub const MIN_KV_HEADROOM_BYTES: usize = 2 * 1024 * 1024 * 1024;
 pub const LANE_ACTIVATION_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
 pub const LANE_COMM_STAGING_BYTES: usize = 96 * 1024 * 1024;
@@ -316,11 +318,22 @@ impl PrefillLanePlan {
                         "insufficient SMs ({}) for 64-SM Qwen4 HC Main Decode + Prefill Lane split",
                         plan.full_sms
                     ));
+                } else if max_lane_aligned < MIN_QWEN4_LANE_SMS {
+                    // V100-80SM leaves 16 SMs for the lane. 4x V100-SXM2-32GB, Qwen4-35B-A3B +
+                    // DFlash2, replayed agent traffic: a cold long prompt's first token went from
+                    // p50 7.9 s / p95 21 s (16-SM lane, 512-token chunks) to p50 3.1 s / p95 7.5 s
+                    // on the main stream (4096-token chunks, decode yields); streams 380-418 ->
+                    // 401-457 tok/s (decode cells -5%..+2%); KV pool 1.64M -> 2.25M tokens (lane
+                    // reserve returned, DFlash2 2048 ring on). Prompts under the lane threshold
+                    // wait longer (p95 0.2 s -> 2.3 s).
+                    // Flash-Next (H=2560) the same way: first token p95 over all requests
+                    // 60-103 s -> 16.5-17.3 s, and the pool 299K -> 358K tokens.
+                    plan.disable(format!(
+                        "{max_lane_aligned} SMs left beside the 64-SM Qwen4 HC Main Decode partition \
+                         (< {MIN_QWEN4_LANE_SMS}): main-stream chunked prefill is faster"
+                    ));
                 } else if plan.restricted_sms > max_lane_aligned {
                     plan.restricted_sms = max_lane_aligned;
-                    if plan.restricted_sms < 32 {
-                        plan.chunk_restricted = plan.chunk_restricted.min(512);
-                    }
                 }
             }
         } else if plan.enabled && model_cfg.family == ModelFamily::Mistral5 {

@@ -426,6 +426,7 @@ pub(crate) fn emit_mxfp4_experts_streaming(
     src_lp: &str,
     dst_lp: &str,
     num_experts: usize,
+    checksum: bool,
 ) -> Result<()> {
     let tp = writers.len();
     let ep0 = format!("{src_lp}.ffn.experts.0");
@@ -466,6 +467,7 @@ pub(crate) fn emit_mxfp4_experts_streaming(
             w13_nbytes,
             false,
             1.0,
+            checksum,
         )?;
     }
     run_ordered_pipeline(
@@ -547,7 +549,7 @@ pub(crate) fn emit_mxfp4_experts_streaming(
         },
     )?;
     write_ranks_parallel(writers, |r, w| {
-        w.end_streamed_tensor(0)?;
+        w.end_streamed_tensor()?;
         w.add_tensor(
             format!("{dst_lp}.ffn.experts.w13.scale"),
             Some(&w13_scales[r]),
@@ -561,7 +563,7 @@ pub(crate) fn emit_mxfp4_experts_streaming(
             w13_scales[r].len() as u64,
             false,
             1.0,
-            false,
+            checksum,
         )
     })?;
 
@@ -579,6 +581,7 @@ pub(crate) fn emit_mxfp4_experts_streaming(
             w2_nbytes,
             false,
             1.0,
+            checksum,
         )?;
     }
     run_ordered_pipeline(
@@ -632,7 +635,7 @@ pub(crate) fn emit_mxfp4_experts_streaming(
         },
     )?;
     write_ranks_parallel(writers, |r, w| {
-        w.end_streamed_tensor(0)?;
+        w.end_streamed_tensor()?;
         w.add_tensor(
             format!("{dst_lp}.ffn.experts.w2.scale"),
             Some(&w2_scales[r]),
@@ -642,7 +645,7 @@ pub(crate) fn emit_mxfp4_experts_streaming(
             w2_scales[r].len() as u64,
             false,
             1.0,
-            false,
+            checksum,
         )
     })
 }

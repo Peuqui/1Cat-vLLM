@@ -11,6 +11,8 @@ mod lora;
 mod pd_api;
 mod pp_loop;
 pub(crate) mod prefill_partner;
+#[cfg(test)]
+mod prefix_state_reuse_tests;
 mod rank_worker;
 mod rank_worker_init;
 pub(crate) mod sampler;
@@ -19,6 +21,7 @@ pub use lora::LoraAdapter;
 mod single_node;
 mod single_node_control;
 mod single_node_dispatch;
+pub(crate) mod teardown_watchdog;
 pub mod telemetry;
 pub(crate) mod types;
 
@@ -39,6 +42,7 @@ use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{info, warn};
 
 use crate::pd_disagg::PdOrchestrator;
+use crate::prompt_token_cache::PromptTokenCache;
 use crate::request::{
     CancellationToken, GenerateRequest, GenerationHandle, SamplingParams, TokenMaskProvider,
     VisionImageInput,
@@ -51,6 +55,7 @@ use self::pd_api::intersect_captured_spec_ks;
 use self::prefill_partner::{create_prefill_partners, create_sessions};
 use self::rank_worker::rank_worker_main;
 use self::single_node::coordinator_loop;
+use self::teardown_watchdog::{StartingRanks, shutdown_engine};
 pub use self::telemetry::{
     RadixDigestInfo, ResidentKvSummary, SpecGpuTimingSample, SpecGpuTimingSummary, SpecRoundSample,
     SpecSteadySummary, SpecTelemetryStats, StartupBreakdown,
@@ -68,27 +73,6 @@ pub(crate) use self::submit::build_ngram_seed_step;
 const DEFAULT_SLEEP_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
 
-/// Own TP threads during all fallible boot operations. On failure the CUDA resources
-/// must be released before the caller can retry or the process starts unloading CUDA.
-#[derive(Default)]
-struct StartingRanks {
-    txs: Vec<std_mpsc::Sender<WorkerCmd>>,
-    handles: Vec<JoinHandle<()>>,
-}
-fn stop_ranks(txs: &[std_mpsc::Sender<WorkerCmd>], handles: &mut Vec<JoinHandle<()>>) {
-    for tx in txs {
-        let _ = tx.send(WorkerCmd::Shutdown);
-    }
-    for worker in handles.drain(..) {
-        let _ = worker.join();
-    }
-}
-impl Drop for StartingRanks {
-    fn drop(&mut self) {
-        stop_ranks(&self.txs, &mut self.handles);
-    }
-}
-
 pub struct OnecatEngine {
     loras: lora::Registry,
     config: EngineConfig,
@@ -96,6 +80,7 @@ pub struct OnecatEngine {
     plan: SM70ExecutionPlan,
     startup: StartupBreakdown,
     tokenizer: Arc<OnecatTokenizer>,
+    prompt_tokens: PromptTokenCache,
     eos_token_ids: Vec<i32>,
     shared: Arc<SharedState>,
     pd_orchestrator: Arc<PdOrchestrator>,
@@ -119,10 +104,10 @@ impl OnecatEngine {
         let t_total = Instant::now();
         let t_boot = Instant::now();
 
-        let abi = verify_abi_version()?;
         if config.pp_size() <= 1 {
             onecat_ops::ensure_eager_cuda_module_loading();
         }
+        let abi = verify_abi_version()?;
         let hw_infos = SM70ExecutionPlan::probe_devices(&config)?;
         let model_cfg = ModelConfig::from_engine_config(&config)?;
         let mut plan = SM70ExecutionPlan::resolve_with_scheduler_config(
@@ -214,7 +199,11 @@ impl OnecatEngine {
         // The ranks are threads of this process: a host tensor they all hold alike is pinned once.
         let host_shared = Arc::new(SharedHostTensors::default());
         let (init_tx, init_rx) = std_mpsc::channel::<Result<RankInitReport>>();
-        let mut starting = StartingRanks::default();
+        let mut starting = StartingRanks {
+            pp_stage: config.pp_stage(),
+            txs: Vec::with_capacity(world_size),
+            handles: Vec::with_capacity(world_size),
+        };
         let mut worker_done_rxs = Vec::with_capacity(world_size);
         // On a spawn error the guard unlocks before StartingRanks drops. No partial
         // group may enter a collective or wait at a full-world barrier.
@@ -291,7 +280,17 @@ impl OnecatEngine {
         reports.sort_by_key(|r| r.rank);
         let total_ready_s = t_total.elapsed().as_secs_f64();
         let lazy_buckets = reports[0].lazy_buckets.clone();
-        let active_mtp_steps = reports.iter().map(|r| r.mtp_steps).min().unwrap_or(0);
+        let reported_mtp_steps = reports.iter().map(|r| r.mtp_steps).min().unwrap_or(0);
+        // Worker-reported mtp_steps is the pack-native draft width (`max_spec_steps`).
+        // Clamp to the configured `--mtp-steps` (`plan.mtp_steps`, pre-overwrite) when
+        // non-zero so CLI widths below pack-native are honored; default configs
+        // (`configured >= reported` or `0`) remain unchanged.
+        let configured_mtp_steps = plan.mtp_steps;
+        let active_mtp_steps = if configured_mtp_steps > 0 {
+            reported_mtp_steps.min(configured_mtp_steps)
+        } else {
+            reported_mtp_steps
+        };
         if let Some(accel) = &reports[0].accel {
             plan.accel = accel.clone();
         }
@@ -315,7 +314,8 @@ impl OnecatEngine {
             .min()
             .unwrap_or(usable_kv_blocks)
             .min(usable_kv_blocks);
-        let prefix_hicache_bytes = effective_prefix_hicache_bytes(&plan, world_size);
+        let prefix_hicache_bytes =
+            effective_prefix_hicache_bytes(&plan, world_size, l1_hot_kv_blocks < usable_kv_blocks);
         plan.reconcile_context(&config, usable_kv_blocks)?;
         let usable_gdn_slots = reports
             .iter()
@@ -383,9 +383,9 @@ impl OnecatEngine {
             ..EngineStats::default()
         }));
 
-        // Enable bit-exact RadixAttention prefix caching for pure-attention, DeepSeek-V4.1, and
-        // hybrid GDN/SConv models when dedicated recurrent prefix-snapshot slots are available.
-        let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state(num_gdn_prefix_slots);
+        // Enable bit-exact RadixAttention prefix caching for pure-attention models, and for
+        // DeepSeek-V4.1 and hybrid GDN/SConv models only when dedicated prefix-snapshot slots exist.
+        let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state();
         let uses_ngram_drafter =
             plan.accel.spec.policy == SpecAccelPolicy::NgramLookup && plan.accel.spec.active;
         let sched_cfg = SchedulerRebuildConfig {
@@ -400,6 +400,9 @@ impl OnecatEngine {
             model_family: model_cfg.family,
             hicache_cpu_gb: plan.hicache_cpu_gb,
             spec_dynamic: plan.spec_dynamic,
+            // Configured width captured before clamping `plan.mtp_steps`; mirrored
+            // on the wake path via `min(worker_reported, configured_mtp_steps)`.
+            configured_mtp_steps,
             uses_ngram_drafter,
             tp_size: world_size,
             dcp_size: plan.dcp_size,
@@ -471,6 +474,7 @@ impl OnecatEngine {
             model_cfg,
             plan,
             startup,
+            prompt_tokens: PromptTokenCache::new(&tokenizer),
             tokenizer,
             eos_token_ids,
             shared,
@@ -483,7 +487,7 @@ impl OnecatEngine {
     }
 
     pub fn encode_raw(&self, text: &str) -> Result<Vec<i32>> {
-        let ids = self.tokenizer.encode_prompt(text)?;
+        let ids = self.prompt_tokens.encode_prompt(&self.tokenizer, text)?;
         Ok(ids.into_iter().map(|id| id as i32).collect())
     }
 
@@ -506,7 +510,9 @@ impl OnecatEngine {
 
     pub fn encode(&self, text: &str) -> Result<Vec<i32>> {
         let formatted = self.model_cfg.family.format_prompt(text);
-        let ids = self.tokenizer.encode_prompt(formatted.as_ref())?;
+        let ids = self
+            .prompt_tokens
+            .encode_prompt(&self.tokenizer, formatted.as_ref())?;
         Ok(ids.into_iter().map(|id| id as i32).collect())
     }
 
@@ -647,6 +653,16 @@ impl OnecatEngine {
             && !self.shared.shutdown.load(Ordering::Acquire)
     }
 
+    /// Monotonic counter incremented on every completed coordinator step, MTP round, or lane chunk.
+    pub fn step_progress_counter(&self) -> u64 {
+        self.shared.step_counter.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when work is pending/running yet no GPU step has completed for `max_stall`.
+    pub fn is_stalled(&self, max_stall: Duration) -> bool {
+        self.shared.is_stalled(max_stall)
+    }
+
     pub fn sleep_state(&self) -> SleepState {
         *self.shared.sleep_state.read()
     }
@@ -732,16 +748,15 @@ impl OnecatEngine {
     }
 
     pub fn shutdown(&mut self) {
-        if self.shared.shutdown.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        // Shut down cross-cluster PD IB RDMA workers before dropping stage VRAM!
-        self.pd_orchestrator.shutdown_transport();
-        self.shared.wake.notify_all();
-        if let Some(coord) = self.coordinator.take() {
-            let _ = coord.join();
-        }
-        stop_ranks(&self.worker_txs, &mut self.workers);
+        shutdown_engine(
+            &self.shared,
+            self.config.pp_stage(),
+            // Shut down cross-cluster PD IB RDMA workers before dropping stage VRAM!
+            || self.pd_orchestrator.shutdown_transport(),
+            &mut self.coordinator,
+            &self.worker_txs,
+            &mut self.workers,
+        );
     }
 }
 

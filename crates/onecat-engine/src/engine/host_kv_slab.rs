@@ -8,7 +8,7 @@
 //   - Single-process `kv_replica_group` host RAM deduplication & leader-only D2H writes
 //   - Linux NUMA interleave guard preventing Socket-0 exhaustion on multi-socket nodes
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -21,7 +21,9 @@ use onecat_models::blocks::PagedKvArena;
 use onecat_ops::host::{reset_thread_numa_policy, set_thread_numa_interleave};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Event, HostMutPtr, HostPtr, OnecatStream, PinnedBuf, Session, Stream};
-use onecat_plan::{ModelFamily, PrefillLanePlan, SM70ExecutionPlan, SchedulerPolicyConfig};
+use onecat_plan::{
+    ModelConfig, ModelFamily, PdRole, PrefillLanePlan, SM70ExecutionPlan, SchedulerPolicyConfig,
+};
 use parking_lot::Mutex;
 use tracing::info;
 
@@ -44,6 +46,73 @@ pub(super) fn hicache_effective_block_bytes(kv_bpb: usize, gdn_bps: usize) -> us
     }
 }
 
+/// Shared cap on concurrent pinned host GDN/SWA snapshot buffers per rank, used identically by
+/// `SchedulerRebuildConfig` (`L2HostHiCache`) and `RankHiCacheHost` so metadata and buffers stay
+/// strictly in lockstep.
+#[inline]
+pub(super) fn hicache_max_gdn_host_bufs(per_rank_bytes: usize, gdn_slot_bytes: usize) -> usize {
+    (per_rank_bytes / 2)
+        .checked_div(gdn_slot_bytes)
+        .map_or(0, |n| n.max(16))
+}
+
+/// A prefix hit must restore the per-sequence state a model keeps outside the KV blocks, and only a
+/// prefix snapshot slot holds it; a model without such state has nothing to restore.
+#[inline]
+pub(super) fn prefix_state_restorable(
+    has_recurrent_prefix_state: bool,
+    num_prefix_state_slots: usize,
+) -> bool {
+    !has_recurrent_prefix_state || num_prefix_state_slots > 0
+}
+
+/// An L2 HiCache block of a model with per-sequence state must carry that state to the host.
+#[inline]
+pub(super) fn hicache_carries_prefix_state(
+    has_recurrent_prefix_state: bool,
+    state_host_bytes_per_slot: usize,
+) -> bool {
+    !has_recurrent_prefix_state || state_host_bytes_per_slot > 0
+}
+
+/// Whether a rank pins an L2 HiCache slab: only where `build_tiered` can enable the HiCache, so no
+/// pinned host RAM is held while prefix reuse is off for lack of state snapshot slots.
+pub(super) fn rank_hicache_slab_enabled(
+    plan: &SM70ExecutionPlan,
+    model_cfg: &ModelConfig,
+    num_prefix_state_slots: usize,
+    state_host_bytes_per_slot: usize,
+) -> bool {
+    let has_state = model_cfg.has_recurrent_prefix_state();
+    plan.enable_prefix_cache
+        && plan.hicache_cpu_gb > 0.0
+        && prefix_state_restorable(has_state, num_prefix_state_slots)
+        && hicache_carries_prefix_state(has_state, state_host_bytes_per_slot)
+}
+
+/// Startup note when the prefix cache is off because the model keeps per-sequence state outside the
+/// KV blocks and has no snapshot slot to restore it. A PD decode node resolves 0 slots by design and
+/// keeps its radix cache; GDN models report 0 slots in the tight-capacity warning with a VRAM fix.
+pub(super) fn prefix_state_restore_note(
+    model_cfg: &ModelConfig,
+    plan: &SM70ExecutionPlan,
+    num_prefix_state_slots: usize,
+) -> Option<String> {
+    let has_state = model_cfg.has_recurrent_prefix_state();
+    if !plan.enable_prefix_cache
+        || plan.scheduler.pd_role == PdRole::Decode
+        || model_cfg.num_gdn_layers() > 0
+        || prefix_state_restorable(has_state, num_prefix_state_slots)
+    {
+        return None;
+    }
+    Some(format!(
+        "Prefix cache is off for {}: 0 prefix state snapshot slots are available, so a prefix hit \
+         could not restore the per-sequence state this family keeps outside the KV blocks",
+        model_cfg.family.as_str()
+    ))
+}
+
 #[derive(Clone)]
 pub(super) struct SchedulerRebuildConfig {
     pub(super) block_size: usize,
@@ -57,6 +126,10 @@ pub(super) struct SchedulerRebuildConfig {
     pub(super) model_family: ModelFamily,
     pub(super) hicache_cpu_gb: f32,
     pub(super) spec_dynamic: bool,
+    /// Configured scheduler draft width (`--mtp-steps`, reconciled at boot).
+    /// When non-zero, clamps the pack-native worker-reported width to
+    /// `min(reported, configured_mtp_steps)`. `0` disables clamping.
+    pub(super) configured_mtp_steps: usize,
     pub(super) uses_ngram_drafter: bool,
     pub(super) tp_size: usize,
     pub(super) dcp_size: usize,
@@ -66,6 +139,16 @@ pub(super) struct SchedulerRebuildConfig {
 }
 
 impl SchedulerRebuildConfig {
+    /// Clamps pack-native worker-reported `mtp_steps` to `configured_mtp_steps` when non-zero.
+    #[inline]
+    pub(super) fn clamp_mtp_steps(&self, reported: usize) -> usize {
+        if self.configured_mtp_steps > 0 {
+            reported.min(self.configured_mtp_steps)
+        } else {
+            reported
+        }
+    }
+
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build(
@@ -107,8 +190,8 @@ impl SchedulerRebuildConfig {
         kv_host_bytes_per_block: usize,
         gdn_host_bytes_per_slot: usize,
     ) -> ContinuousScheduler {
-        let allow_prefix_reuse =
-            self.allow_prefix_reuse_base && (!self.has_gdn || num_gdn_prefix_slots > 0);
+        let allow_prefix_reuse = self.allow_prefix_reuse_base
+            && prefix_state_restorable(self.has_gdn, num_gdn_prefix_slots);
         let kv_pool = PagedKvPool::new(usable_kv_blocks, self.block_size, allow_prefix_reuse)
             .with_dcp_size(self.dcp_size)
             .with_l1_hot_blocks(l1_hot_kv_blocks);
@@ -133,12 +216,13 @@ impl SchedulerRebuildConfig {
             scheduler = scheduler
                 .with_hybrid_prefix_cache(gdn_prefix_slot_start, num_gdn_prefix_slots)
                 .with_tail_snapshots(self.model_family.snapshots_window_at_request_end())
+                .with_split_saves(self.model_family.max_rows_after_saved_state())
                 .with_sparse_checkpoint_policy(policy);
         }
         scheduler = scheduler.with_scheduler_policy_config(&self.scheduler_policy);
         let eff_bpb =
             hicache_effective_block_bytes(kv_host_bytes_per_block, gdn_host_bytes_per_slot);
-        let supports_hicache = !self.has_gdn || gdn_host_bytes_per_slot > 0;
+        let supports_hicache = hicache_carries_prefix_state(self.has_gdn, gdn_host_bytes_per_slot);
         if allow_prefix_reuse
             && supports_hicache
             && prefix_hicache_bytes_per_rank > 0
@@ -146,6 +230,13 @@ impl SchedulerRebuildConfig {
             && prefix_hicache_bytes_per_rank >= eff_bpb
         {
             scheduler.enable_hicache(prefix_hicache_bytes_per_rank, eff_bpb);
+            if gdn_host_bytes_per_slot > 0 {
+                let cap = hicache_max_gdn_host_bufs(
+                    prefix_hicache_bytes_per_rank,
+                    gdn_host_bytes_per_slot,
+                );
+                scheduler.set_hicache_max_gdn_snapshots(cap);
+            }
         }
         if let Some(ref lane_plan) = self.prefill_lane {
             scheduler = scheduler.with_prefill_lane(lane_plan.clone());
@@ -218,10 +309,15 @@ impl SharedHostKvRegistry {
 
 /// Resolves the per-rank L2 Prefix HiCache CPU RAM budget (bytes) from the unified `HostKvPlan`
 /// (or falls back to `hicache_per_rank_bytes` if `HostKvPlan` was left default in unit tests).
+/// `host_backed`: the KV pool itself lives in host RAM (`l1_hot < usable`).
 #[inline]
-pub(super) fn effective_prefix_hicache_bytes(plan: &SM70ExecutionPlan, world_size: usize) -> usize {
+pub(super) fn effective_prefix_hicache_bytes(
+    plan: &SM70ExecutionPlan,
+    world_size: usize,
+    host_backed: bool,
+) -> usize {
     if plan.host_kv.total_host_ram_bytes > 0 {
-        plan.host_kv.prefix_hicache_bytes_per_rank as usize
+        plan.host_kv.prefix_kv_bytes_per_rank(host_backed) as usize
     } else {
         hicache_per_rank_bytes(plan.hicache_cpu_gb, world_size)
     }
@@ -238,6 +334,7 @@ pub(super) struct RankHiCacheHost {
     is_replica_leader: bool,
     slot_hashes: HashMap<usize, u64>,
     gdn_bufs: HashMap<usize, PinnedBuf<u8>>,
+    gdn_buf_order: VecDeque<usize>,
     gdn_free_bufs: Vec<PinnedBuf<u8>>,
     dma_stream: Stream,
     compute_ready_ev: Event,
@@ -251,20 +348,19 @@ impl RankHiCacheHost {
         rank: usize,
         world_size: usize,
         plan: &SM70ExecutionPlan,
-        has_recurrent_prefix_state: bool,
+        model_cfg: &ModelConfig,
         runner: &mut dyn ModelRunner,
         shared_registry: Option<&SharedHostKvRegistry>,
         stream: OnecatStream,
     ) -> Result<Option<Self>> {
-        if !plan.enable_prefix_cache || plan.hicache_cpu_gb <= 0.0 {
+        let gdn_slot_bytes = runner.gdn_host_bytes_per_slot();
+        let num_prefix_state_slots = runner.num_gdn_prefix_slots();
+        if !rank_hicache_slab_enabled(plan, model_cfg, num_prefix_state_slots, gdn_slot_bytes) {
             return Ok(None);
         }
         let kv_block_bytes = runner.kv_host_bytes_per_block();
-        let gdn_slot_bytes = runner.gdn_host_bytes_per_slot();
-        if has_recurrent_prefix_state && gdn_slot_bytes == 0 {
-            return Ok(None);
-        }
-        let per_rank_bytes = effective_prefix_hicache_bytes(plan, world_size);
+        let host_backed = runner.l1_hot_kv_blocks() < runner.usable_kv_blocks();
+        let per_rank_bytes = effective_prefix_hicache_bytes(plan, world_size, host_backed);
         let eff_bpb = hicache_effective_block_bytes(kv_block_bytes, gdn_slot_bytes);
         if per_rank_bytes == 0 || eff_bpb == 0 || per_rank_bytes < eff_bpb {
             return Ok(None);
@@ -313,9 +409,7 @@ impl RankHiCacheHost {
             gdn_slot_kb = format_args!("{:.1}", gdn_slot_bytes as f64 / 1024.0),
             "allocated unified L2 pinned CPU host HiCache slab (batched page_first DMA)"
         );
-        let max_gdn_host_bufs = (per_rank_bytes / 2)
-            .checked_div(gdn_slot_bytes)
-            .map_or(0, |n| n.max(16));
+        let max_gdn_host_bufs = hicache_max_gdn_host_bufs(per_rank_bytes, gdn_slot_bytes);
         Ok(Some(Self {
             kv_slab,
             kv_block_bytes,
@@ -326,6 +420,7 @@ impl RankHiCacheHost {
             is_replica_leader,
             slot_hashes: HashMap::new(),
             gdn_bufs: HashMap::new(),
+            gdn_buf_order: VecDeque::new(),
             gdn_free_bufs: Vec::new(),
             dma_stream,
             compute_ready_ev,
@@ -336,6 +431,73 @@ impl RankHiCacheHost {
     #[inline]
     pub(super) fn replica_group_size(&self) -> usize {
         self.replica_group_size
+    }
+
+    /// True if capturing `src_state_slab_slot` snapshots may invoke `cudaHostAlloc` (`PinnedBuf`).
+    pub(super) fn needs_state_slab_capture_alloc(&self, evict_ops: &[HiCacheEvictOp]) -> bool {
+        if self.gdn_slot_bytes == 0 || !self.gdn_free_bufs.is_empty() {
+            return false;
+        }
+        evict_ops.iter().any(|op| {
+            op.src_state_slab_slot.is_some()
+                && !self.gdn_bufs.contains_key(&op.l2_slot_id)
+                && self.gdn_bufs.len() < self.max_gdn_host_bufs
+        })
+    }
+
+    fn alloc_or_reuse_gdn_buf(&mut self, l2_slot_id: usize) -> Result<&mut PinnedBuf<u8>> {
+        if !self.gdn_bufs.contains_key(&l2_slot_id) {
+            if self.gdn_bufs.len() >= self.max_gdn_host_bufs {
+                while let Some(oldest_slot) = self.gdn_buf_order.pop_front() {
+                    if let Some(recycled) = self.gdn_bufs.remove(&oldest_slot) {
+                        self.gdn_free_bufs.push(recycled);
+                        break;
+                    }
+                }
+            }
+            let fresh = match self.gdn_free_bufs.pop() {
+                Some(b) => b,
+                None => PinnedBuf::zeroed(self.gdn_slot_bytes)?,
+            };
+            self.gdn_bufs.insert(l2_slot_id, fresh);
+            self.gdn_buf_order.push_back(l2_slot_id);
+        }
+        self.gdn_bufs
+            .get_mut(&l2_slot_id)
+            .ok_or_else(|| anyhow::anyhow!("HiCache gdn_buf missing for l2_slot_id {l2_slot_id}"))
+    }
+
+    /// Copies host-resident hybrid state snapshots from `HostStateSlab` into `RankHiCacheHost`
+    /// BEFORE `HostStateSlab::execute_demotes` overwrites the evicted `src_state_slab_slot`.
+    pub(super) fn capture_state_slab_snapshots(
+        &mut self,
+        state_slab: &super::host_state_slab::HostStateSlab,
+        evict_ops: &[HiCacheEvictOp],
+    ) -> Result<()> {
+        if self.gdn_slot_bytes == 0 || !evict_ops.iter().any(|op| op.src_state_slab_slot.is_some())
+        {
+            return Ok(());
+        }
+        // Finish any prior async D2H into `state_slab` and any prior H2D reading recycled `gdn_bufs`.
+        state_slab.sync_stream()?;
+        self.dma_stream.sync()?;
+        let slot_bytes = self.gdn_slot_bytes;
+        for op in evict_ops {
+            let Some(slab_slot) = op.src_state_slab_slot else {
+                continue;
+            };
+            if op.l2_slot_id >= self.max_slots {
+                bail!(
+                    "HiCache state-slab capture l2_slot_id {} >= max_slots {}",
+                    op.l2_slot_id,
+                    self.max_slots
+                );
+            }
+            let buf = self.alloc_or_reuse_gdn_buf(op.l2_slot_id)?;
+            state_slab.copy_slot_to_slice(slab_slot, &mut buf[..slot_bytes])?;
+            self.slot_hashes.insert(op.l2_slot_id, op.block_hash);
+        }
+        Ok(())
     }
 
     pub(super) fn execute_ops(
@@ -383,21 +545,15 @@ impl RankHiCacheHost {
         // 2. Evict any hybrid GDN/QSA-ring/PLE checkpoint slots (per-rank sharded state).
         for op in evict_ops {
             let prev_hash = self.slot_hashes.get(&op.l2_slot_id).copied();
+            if op.src_state_slab_slot.is_some() {
+                // Already captured host-to-host from `HostStateSlab` before demotes overwrote it.
+                self.slot_hashes.insert(op.l2_slot_id, op.block_hash);
+                continue;
+            }
             if let Some(gdn_slot) = op.gdn_snapshot_slot
                 && self.gdn_slot_bytes > 0
-                && (self.gdn_bufs.contains_key(&op.l2_slot_id)
-                    || self.gdn_bufs.len() < self.max_gdn_host_bufs)
             {
-                let buf = match self.gdn_bufs.entry(op.l2_slot_id) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(v) => {
-                        let fresh = match self.gdn_free_bufs.pop() {
-                            Some(b) => b,
-                            None => PinnedBuf::zeroed(self.gdn_slot_bytes)?,
-                        };
-                        v.insert(fresh)
-                    }
-                };
+                let buf = self.alloc_or_reuse_gdn_buf(op.l2_slot_id)?;
                 runner.evict_gdn_slot_to_host_async(
                     gdn_slot,
                     buf.as_host_mut_ptr(),

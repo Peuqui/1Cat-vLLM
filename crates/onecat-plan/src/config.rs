@@ -254,7 +254,7 @@ impl EngineConfig {
                 .iter()
                 .filter_map(|&id| hw_infos.iter().find(|h| h.device_id == id))
                 .collect();
-            crate::device_probe::has_nvlink_p2p_topology(&members, group)
+            crate::accel::has_nvlink_p2p_topology(&members, group)
         })
     }
 

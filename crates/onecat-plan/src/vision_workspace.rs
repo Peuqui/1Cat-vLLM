@@ -307,6 +307,7 @@ impl VisionWorkspaceCapacity {
             projector_hidden_size: projector_hidden,
             text_hidden_size: out_hidden,
             rows_per_chunk: VISION_ROWS_PER_CHUNK,
+            gated_blocks: true,
             gated_merger: true,
             has_pos_embed: false,
         };

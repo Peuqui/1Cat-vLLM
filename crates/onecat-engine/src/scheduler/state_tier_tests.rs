@@ -154,6 +154,69 @@ fn premix_l1_to_l2_demotion_preserves_l1_kv_and_promotes_with_zero_unit_eviction
     );
 }
 
+/// A conversation whose state left the GPU first and whose KV blocks followed later has one half in
+/// each host tier (`L2StateCache` and HiCache). Its next turn must find both.
+#[test]
+fn a_prefix_with_its_state_in_one_host_tier_and_its_kv_in_the_other_is_found_again() {
+    let tok = TestTok;
+    let bpb = 4096usize;
+    // 12 KV blocks of 4 tokens and 2 state slots on the GPU, ample room for both on the host.
+    let kv = PagedKvPool::new(12, 4, true);
+    let mut sched = ContinuousScheduler::new(kv, 8, 4, 32, 128, true, 0, 0, vec![999])
+        .with_hybrid_prefix_cache(9, 2)
+        .with_hicache(64 * bpb, bpb)
+        .with_l2_state_cache(8);
+
+    let mut rxs = Vec::new();
+    let mut run = |sched: &mut ContinuousScheduler, id: u64, prompt: Vec<i32>| {
+        let (req, rx) = make_req(id, prompt, 1);
+        rxs.push(rx);
+        sched.enqueue(req);
+        let (mut demotes, mut promotes, mut fetched) = (Vec::new(), Vec::new(), Vec::new());
+        while let Some(ScheduledWork::Standard(step)) = sched.schedule_next() {
+            demotes.extend_from_slice(&step.state_l2_demote_ops);
+            promotes.extend_from_slice(&step.state_l2_promote_ops);
+            fetched.extend_from_slice(&step.hicache_prefetch_ops);
+            let tokens = vec![99i32; step.seqs.len()];
+            sched.commit_step(&step, &tokens, &tok);
+        }
+        (demotes, promotes, fetched)
+    };
+
+    let p1: Vec<i32> = (100..113).collect();
+    run(&mut sched, 1, p1.clone());
+    // Other prompts take p1's state slot first and then its KV blocks.
+    let mut state_left = false;
+    for (id, first) in [(2, 200), (3, 300), (4, 400), (5, 500)] {
+        let (demotes, _, _) = run(&mut sched, id, (first..first + 13).collect());
+        state_left |= !demotes.is_empty();
+    }
+    assert!(
+        state_left,
+        "p1's state must have moved to the host state tier"
+    );
+    assert!(
+        sched.l2_cached_blocks() >= 3,
+        "p1's KV blocks must have moved to HiCache"
+    );
+
+    let hit_before = sched.prefix_cache_hit_tokens();
+    let (_, promotes, fetched) = run(&mut sched, 6, p1);
+    assert_eq!(sched.prefix_cache_hit_tokens() - hit_before, 12);
+    assert_eq!(
+        fetched.len(),
+        3,
+        "all three KV blocks come back from HiCache"
+    );
+    assert!(fetched.iter().all(|op| op.dst_gdn_snapshot_slot.is_none()));
+    assert_eq!(
+        promotes.len(),
+        1,
+        "the state comes back from the host state tier"
+    );
+    assert_eq!(promotes[0].block_hash, fetched[2].block_hash);
+}
+
 #[test]
 fn l2_overflow_triggers_unit_eviction_only_when_l2_is_full_and_protects_promoted_hash() {
     let tok = TestTok;
@@ -312,4 +375,43 @@ fn reasoning_turn_prompt_checkpoint_survives_via_l2_when_turn2_strips_thought_to
         0,
         "Premix L2 must preserve GPU L1 KV with zero unit evictions"
     );
+}
+
+#[test]
+fn a_step_never_writes_the_host_slot_one_of_its_promotions_reads() {
+    let tok = TestTok;
+    // Two GPU state slots, three host ones: p4 and p5 end on the GPU, p1, p2 and p3 on the host.
+    let kv = PagedKvPool::new(128, 4, true);
+    let mut sched = ContinuousScheduler::new(kv, 8, 4, 32, 128, true, 0, 0, vec![999])
+        .with_hybrid_prefix_cache(9, 2)
+        .with_l2_state_cache(3);
+    let prompt = |n: i32| (100 * n..100 * n + 12).collect::<Vec<i32>>();
+    let (mut demotes, mut promotes, mut rxs) = (Vec::new(), Vec::new(), Vec::new());
+    for n in 1..=5 {
+        let (req, rx) = make_req(n as u64, prompt(n), 1);
+        rxs.push(rx);
+        sched.enqueue(req);
+        run_to_completion(&mut sched, &tok, &mut demotes, &mut promotes);
+    }
+    assert_eq!(sched.l2_state_metrics().used, 3);
+
+    // p1 and p3 come back in one step. A worker runs its demotions before its promotions, so the
+    // room made for p3 must not be the slot p1's state is still read from.
+    for (id, n) in [(6, 1), (7, 3)] {
+        let (req, rx) = make_req(id, prompt(n), 1);
+        rxs.push(rx);
+        sched.enqueue(req);
+    }
+    let Some(ScheduledWork::Standard(step)) = sched.schedule_next() else {
+        panic!("expected Standard step");
+    };
+    assert_eq!(step.state_l2_promote_ops.len(), 2);
+    for up in &step.state_l2_promote_ops {
+        for down in &step.state_l2_demote_ops {
+            assert!(
+                down.l2_state_slot != up.l2_state_slot,
+                "{down:?} overwrites what {up:?} reads"
+            );
+        }
+    }
 }

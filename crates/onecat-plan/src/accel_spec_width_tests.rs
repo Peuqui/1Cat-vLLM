@@ -27,7 +27,7 @@ fn a_glm_drafter_pack_cut_for_another_width_than_the_last_stage_is_refused() {
     let sidecar = root.0.join("dflash2");
     fs::create_dir_all(&sidecar).unwrap();
     // The header written here names four cards.
-    write_onecw_manifest(&sidecar.join("rank0.1cw"), dflash2_manifest(&[]));
+    write_onecw_manifest(&sidecar.join("rank0.1cw"), &dflash2_manifest(&[]));
     assert_eq!(probe_onecw_pack(&sidecar).unwrap().tp_size, 4);
 
     let model_cfg = glm_config().unwrap();

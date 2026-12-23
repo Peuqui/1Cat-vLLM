@@ -257,7 +257,7 @@ pub(super) struct PhaseBudgetConfig {
     /// Opportunistic zero-bubble yield threshold on `produces_output` (`PP>1`: 4 chunks / 1500ms).
     opportunistic_yield_chunks: usize,
     opportunistic_yield_time: Duration,
-    /// Single-node (`PP=1`) mixed-load target stall ceiling (200ms) and tile alignment (256 tok).
+    /// Single-node (`PP=1`) mixed-load target stall ceiling (500ms) and tile alignment (256 tok).
     pp1_stall_seconds: f64,
     pp1_tile_granularity: usize,
 }
@@ -285,7 +285,11 @@ impl PhaseBudgetConfig {
                 min_chunks_before_time_yield: 1,
                 opportunistic_yield_chunks: 1,
                 opportunistic_yield_time: Duration::ZERO,
-                pp1_stall_seconds: 0.200,
+                // 500 ms, not 200: on 4x V100 with Flash-Next under replayed agent traffic a 200 ms
+                // cap cut mixed chunks to about 1.5K tokens and doubled cold first-token times against
+                // vLLM's 8K mixed batches; 500 ms lets the default 4096-token chunk through while the
+                // gaps between stream chunks stayed at p99 43 ms.
+                pp1_stall_seconds: 0.500,
                 pp1_tile_granularity: 256,
             }
         }
@@ -664,7 +668,7 @@ impl StepBudgetController {
         if self.pp_stages > 1 || !mixed {
             return configured;
         }
-        // Single-node PP=1: bound mixed-load prefill stall to ~200ms without collapsing onto 512-tok cliffs.
+        // Single-node PP=1: bound mixed-load prefill stall to ~500ms without collapsing onto 512-tok cliffs.
         let predicted = self.seconds_per_token.map_or(512, |cost| {
             (self.budget_cfg.pp1_stall_seconds / cost) as usize
         });
@@ -687,7 +691,8 @@ pub(super) fn aging_srpt_score(remaining_uncached: usize, age_secs: f64) -> f64 
 }
 
 /// Returns indices of prefilling sequences in scheduling priority order:
-/// - Preserves FIFO order when `preserve_fifo` is true (`PP=1`, `FCFS`, or symmetric tail-pack).
+/// - Preserves FIFO order when `preserve_fifo` is true (`FCFS`, symmetric tail-pack, or `PP=1` while
+///   every prompt left fits in the step's budget).
 /// - Otherwise orders by Uncached-Token Aging-SRPT so warm-cache / short deltas finish ahead of
 ///   cold long prompts with zero starvation.
 pub(super) fn order_prefill_indices(
@@ -862,10 +867,18 @@ impl ContinuousScheduler {
             let all_greedy = rows
                 .iter()
                 .all(|&i| self.running[i].req.sampling.is_greedy());
-            if rows
-                .iter()
-                .any(|&i| self.running[i].req.token_mask.is_some())
-            {
+            let max_k = allowed.iter().copied().max().unwrap_or(self.mtp_steps);
+            let any_active_mask = rows.iter().any(|&i| {
+                let seq = &self.running[i];
+                seq.req.token_mask.as_ref().is_some_and(|m| {
+                    let prefix = self
+                        .detok_states
+                        .get(&seq.req.id)
+                        .map_or("", |d| d.decoded_text.as_str());
+                    !m.is_unconstrained_for_next(prefix, max_k + 1)
+                })
+            });
+            if any_active_mask {
                 self.adaptive_spec.active_k_for_batch_in(&ids, &allowed)
             } else if all_greedy {
                 self.adaptive_spec.deterministic_width_in(&ids, &allowed)

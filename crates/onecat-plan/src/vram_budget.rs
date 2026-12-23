@@ -18,6 +18,7 @@ use crate::lane_policy::LanePolicy;
 use crate::mistral5_config::evaluate_mistral5_single;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::pp_stages::{PpStagePlan, StageCard, StageShare, plan_pp_stages};
+use crate::qsa_index::QsaIndexMode;
 use crate::qwen4_budget::evaluate_qwen4_single;
 use crate::spec_drafter::SpecBudget;
 
@@ -29,6 +30,9 @@ pub(crate) const TIGHT_POST_BASE_BYTES: u64 = 6 * GIB;
 const MIN_128K_CTX: usize = 131_072;
 /// Fewest KV blocks a plan accepts (`SM70ExecutionPlan::resolve` fails below it).
 pub(crate) const MIN_PLANNED_KV_BLOCKS: usize = 16;
+
+/// Prefix-state VRAM ratio and storage of the QSA index.
+pub(crate) type CachePolicy = (f32, QsaIndexMode);
 
 pub(crate) struct BudgetResolution {
     pub(crate) max_concurrency: usize,
@@ -65,7 +69,7 @@ pub(crate) fn resolve_budget_and_concurrency(
     first_gpu: &DeviceInfo,
     lane_policy: LanePolicy,
     spec_budget: SpecBudget<'_>,
-    prefix_ratio: f32,
+    cache_policy: CachePolicy,
     dcp_size: usize,
     prefill_overlap: bool,
     total_vram_bytes: u64,
@@ -89,7 +93,7 @@ pub(crate) fn resolve_budget_and_concurrency(
             first_gpu,
             lane_policy,
             spec_budget,
-            prefix_ratio,
+            cache_policy,
             dcp_size,
             prefill_overlap,
             total_vram_bytes,
@@ -117,7 +121,7 @@ pub(crate) fn resolve_budget_and_concurrency(
         first_gpu,
         lane_policy,
         spec_budget,
-        prefix_ratio,
+        cache_policy,
         dcp_size,
         prefill_overlap,
         total_vram_bytes,
@@ -150,7 +154,7 @@ pub(crate) fn resolve_budget_and_concurrency(
                 first_gpu,
                 lane_policy,
                 spec_budget,
-                prefix_ratio,
+                cache_policy,
                 dcp_size,
                 prefill_overlap,
                 total_vram_bytes,
@@ -223,7 +227,7 @@ fn evaluate_for_concurrency(
     first_gpu: &DeviceInfo,
     lane_policy: LanePolicy,
     spec_budget: SpecBudget<'_>,
-    prefix_ratio: f32,
+    cache_policy: CachePolicy,
     dcp_size: usize,
     prefill_overlap: bool,
     total_vram_bytes: u64,
@@ -246,7 +250,7 @@ fn evaluate_for_concurrency(
         first_gpu,
         lane_policy,
         spec_budget,
-        prefix_ratio,
+        cache_policy,
         dcp_size,
         prefill_overlap,
         chunk,
@@ -266,7 +270,7 @@ fn evaluate_for_concurrency(
             first_gpu,
             lane_policy,
             spec_budget,
-            prefix_ratio,
+            cache_policy,
             dcp_size,
             prefill_overlap,
             chunk,
@@ -289,7 +293,7 @@ fn evaluate_single(
     first_gpu: &DeviceInfo,
     lane_policy: LanePolicy,
     spec_budget: SpecBudget<'_>,
-    prefix_ratio: f32,
+    cache_policy: CachePolicy,
     dcp_size: usize,
     prefill_overlap: bool,
     prefill_chunk: usize,
@@ -305,7 +309,7 @@ fn evaluate_single(
             first_gpu,
             lane_policy,
             spec_budget,
-            prefix_ratio,
+            cache_policy,
             dcp_size,
             prefill_chunk,
             total_vram_bytes,
@@ -327,7 +331,7 @@ fn evaluate_single(
             hw,
             args,
             pack_probe,
-            prefix_ratio,
+            cache_policy.0,
         ));
     }
     // GLM-5.3 has one budget, the one of its pipeline stages; the generic estimate below knows
@@ -338,6 +342,7 @@ fn evaluate_single(
              stage); a plan without stages has no GLM budget"
         );
     }
+    let (prefix_ratio, _) = cache_policy;
     let (vram, non_gdn_prefix_slots, pp_stages) = if config.pp_size() > 1 {
         let (plan, bottleneck, prefix_slots) = plan_pp_stages(
             config,

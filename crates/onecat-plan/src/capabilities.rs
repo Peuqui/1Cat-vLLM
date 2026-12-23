@@ -39,8 +39,8 @@ pub struct ModelCapabilities {
     /// Whether the pipeline stages of the family can run a long prefill step in two overlapping
     /// halves (`--prefill-overlap-min-tokens` with `--pp > 1`), through the block sequence.
     pub pp_stage_splits_prefill: bool,
-    /// Whether this family maintains non-GDN recurrent prefix state (e.g. SConv) when
-    /// `num_gdn_prefix_slots > 0`.
+    /// Whether this family maintains non-GDN recurrent prefix state (e.g. SConv), which prefix
+    /// reuse can only restore from snapshot slots.
     pub has_non_gdn_recurrent_prefix_state: bool,
     /// Additional EOS token IDs required beyond `config.json` / `generation_config.json`.
     pub extra_eos_token_ids: &'static [i32],
@@ -278,6 +278,18 @@ impl ModelFamily {
         matches!(self, Self::MuseGlimmer)
     }
 
+    /// How many tokens a prompt pass may run past a prefix checkpoint whose recurrent state it saves
+    /// on the way through. 0: the family saves only at the end of a pass, so a checkpoint cuts it.
+    pub const fn max_rows_after_saved_state(self) -> usize {
+        match self {
+            Self::Mistral5 => usize::MAX,
+            // The draft window is saved after the pass, from a ring with at least one 16-token block
+            // to spare: `dflash2_ring::Layout::spare`.
+            Self::Qwen4Moe => 16,
+            _ => 0,
+        }
+    }
+
     pub const fn has_non_gdn_recurrent_prefix_state(self) -> bool {
         self.capabilities().has_non_gdn_recurrent_prefix_state
     }
@@ -437,12 +449,12 @@ impl ModelConfig {
         Ok((true, None))
     }
 
-    /// Returns `true` when this model maintains recurrent prefix-cache snapshot state
-    /// (GDN linear-attention layers or family-declared non-GDN recurrent state such as SConv).
+    /// Returns `true` when this model keeps per-sequence state outside the KV blocks (GDN
+    /// linear-attention layers or family-declared non-GDN state such as SConv), so a reused prefix
+    /// must restore that state from a snapshot slot. This holds whatever the snapshot slot count.
     #[inline]
-    pub fn has_recurrent_prefix_state(&self, num_gdn_prefix_slots: usize) -> bool {
-        self.num_gdn_layers() > 0
-            || (self.family.has_non_gdn_recurrent_prefix_state() && num_gdn_prefix_slots > 0)
+    pub fn has_recurrent_prefix_state(&self) -> bool {
+        self.num_gdn_layers() > 0 || self.family.has_non_gdn_recurrent_prefix_state()
     }
 }
 

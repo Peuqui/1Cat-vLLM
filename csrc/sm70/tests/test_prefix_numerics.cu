@@ -357,6 +357,9 @@ bool test_paged_attn_v37_vs_bm96_for_heads(OnecatSession sess,
   EXPECT_CUDA(cudaMemcpy(d_sl, &sl, 4, cudaMemcpyHostToDevice));
   EXPECT_CUDA(cudaMemcpy(d_qsl_b, qsl_b, 8, cudaMemcpyHostToDevice));
   EXPECT_CUDA(cudaMemcpy(d_qsl_s, qsl_s, 8, cudaMemcpyHostToDevice));
+  // Stream-0 pageable H2D may still be in flight when launching on the
+  // non-blocking session compute stream; drain stream 0 before launching.
+  EXPECT_CUDA(cudaDeviceSynchronize());
 
   bool ok = true;
   for (OnecatKvCodec codec :

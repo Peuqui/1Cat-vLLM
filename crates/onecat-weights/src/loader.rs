@@ -22,7 +22,8 @@ use crate::format::{ONECW_FLAG_REPLICATED_OMITTED, OnecwHeader, OnecwManifest};
 use crate::host_resident::HostResidentLayout;
 use crate::host_shared::SharedHostTensors;
 use crate::loader_io::{
-    infer_wna16_group_sizes, repack_nvfp4_in_arena, repack_wna16_in_arena, should_evict_page_cache,
+    PayloadChecks, infer_wna16_group_sizes, repack_nvfp4_in_arena, repack_wna16_in_arena,
+    should_evict_page_cache,
 };
 use crate::loader_stream::{EvictPolicy, SkippedRuns, host_buffers, stream_payload};
 use crate::onecw_writer::OnecwFile;
@@ -184,6 +185,8 @@ impl WeightArena {
         let file_data_bytes = header.data_bytes as usize;
         let layout = HostResidentLayout::resolve(&manifest, &opts.host_resident, opts.load_vision)?;
         let segments = layout.segments(manifest.file_data_offset_in_arena, file_data_bytes)?;
+        // Built on the manifest as the file has it: its offsets are payload positions.
+        let checks = PayloadChecks::new(&manifest, &[], header.data_bytes, &path)?;
         let n_threads = opts.loader_threads.clamp(1, 32);
         let low_ram = should_evict_page_cache() || is_low_ram_cgroup();
         let host_buffers = host_buffers(&layout, &opts.host_shared, pack_dir, n_threads, low_ram)?;
@@ -234,6 +237,7 @@ impl WeightArena {
             opts,
             policy,
             &skipped,
+            checks,
         )?;
         let pread_h2d_s = t_io.elapsed().as_secs_f64();
 

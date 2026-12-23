@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
@@ -14,6 +15,7 @@ use onecat_ops::{Comm, GraphCache, Session, device_free_vram, stream_sync};
 use onecat_plan::vision_switch::vision_switched_on;
 use onecat_plan::{
     EngineConfig, ModelConfig, ModelFamily, PpStagePlan, SM70ExecutionPlan, StageLayers,
+    locate_draft_dir,
 };
 use onecat_weights::{LoadOptions, LoadTimings, SharedHostTensors, WeightArena};
 use tracing::{info, warn};
@@ -24,6 +26,33 @@ use super::stage_bufs::{PinnedI32Buf, StageSamplerBufs};
 use super::stage_spec_access::{has_draft, max_verify_k, require_speculator};
 use super::stage_transport::StageTransport;
 use super::stage_worker::StageRankInit;
+
+/// Resolves a DSpark5 sidecar pack directory, accepting flat (`dir/rank0.1cw`) as well as
+/// nested `stage0/` (`dir/stage0/rank0.1cw`) and paired `dsv41_dspark/` layouts (#2016).
+pub(super) fn resolve_dspark_candidate(dir: &Path) -> Option<PathBuf> {
+    [
+        dir.to_path_buf(),
+        dir.join("stage0"),
+        dir.join("dsv41_dspark"),
+    ]
+    .into_iter()
+    .find(|cand| cand.join("rank0.1cw").is_file())
+}
+
+/// The directory the last stage loads its drafter pack from: the sidecar the plan found
+/// (`locate_draft_dir`), descended to where its `rank0.1cw` lies.
+pub(super) fn locate_draft_pack(family: ModelFamily, pack_dir: &Path) -> Option<PathBuf> {
+    let found = locate_draft_dir(family, pack_dir)?;
+    let resolved = resolve_dspark_candidate(&found)?;
+    if resolved != found {
+        info!(
+            found = %found.display(),
+            resolved = %resolved.display(),
+            "auto-resolved nested DSpark5 sidecar layout"
+        );
+    }
+    Some(resolved)
+}
 
 /// The plan with the KV blocks this stage can carry on its own card after loading. The plan's
 /// `vram` is the budget of the bottleneck stage and only an estimate; the real arena is larger

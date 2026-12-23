@@ -981,7 +981,7 @@ bool run_paged_attn_case(OnecatSession sess, OnecatStream st, const char* label,
                          const std::vector<int32_t>& q_lens,
                          const std::vector<int32_t>& kv_lens,
                          int32_t sliding_window, OnecatKvCodec codec,
-                         bool with_workspace) {
+                         bool with_workspace, bool drop_mid_block = false) {
   const int32_t num_seqs = static_cast<int32_t>(q_lens.size());
   const int32_t num_q_heads = 8;
   const int32_t num_kv_heads = 2;
@@ -1009,6 +1009,9 @@ bool run_paged_attn_case(OnecatSession sess, OnecatStream st, const char* label,
     const int32_t nb = (kv_lens[s] + block_size - 1) / block_size;
     for (int32_t b = 0; b < nb; ++b) {
       h_bt[s * max_blocks + b] = perm[p_idx++];
+    }
+    if (drop_mid_block && nb >= 3) {
+      h_bt[s * max_blocks + nb / 2] = -1;
     }
   }
 
@@ -1577,6 +1580,35 @@ bool test_paged_attention_all(OnecatSession sess, OnecatStream st) {
     return false;
   if (!run_paged_attn_case(sess, st, "prefill D=128 FP16 sliding=12", 128, 16,
                            {29}, {45}, 12, ONECAT_KV_FP16, false))
+    return false;
+  // q_len >= 128 and bs=16 take the d128 v5 prefill kernel: ragged tail tiles,
+  // a cached prefix, multi-seq, and a sliding window.
+  if (!run_paged_attn_case(sess, st, "prefill D=128 FP16 bs=16 q=257", 128, 16,
+                           {257, 130}, {257, 130}, 0, ONECAT_KV_FP16, false))
+    return false;
+  if (!run_paged_attn_case(sess, st, "prefill D=128 FP16 bs=16 prefix", 128, 16,
+                           {200, 150}, {712, 481}, 0, ONECAT_KV_FP16, false))
+    return false;
+  if (!run_paged_attn_case(sess, st, "prefill D=128 FP16 bs=16 sliding=100",
+                           128, 16, {300}, {620}, 100, ONECAT_KV_FP16, false))
+    return false;
+  if (!run_paged_attn_case(sess, st, "prefill D=128 FP16 bs=16 q=127", 128, 16,
+                           {127}, {127}, 0, ONECAT_KV_FP16, false))
+    return false;
+  if (!run_paged_attn_case(sess, st, "prefill D=128 FP16 bs=16 q=128", 128, 16,
+                           {128}, {128}, 0, ONECAT_KV_FP16, false))
+    return false;
+  if (!run_paged_attn_case(sess, st, "prefill D=128 FP16 bs=16 q=129 kv=193",
+                           128, 16, {129}, {193}, 0, ONECAT_KV_FP16, false))
+    return false;
+  if (!run_paged_attn_case(sess, st, "prefill D=128 FP16 bs=16 mixed", 128, 16,
+                           {200, 17}, {200, 97}, 0, ONECAT_KV_FP16, false))
+    return false;
+  if (!run_paged_attn_case(sess, st, "prefill D=128 FP16 bs=16 sliding=32",
+                           128, 16, {200}, {288}, 32, ONECAT_KV_FP16, false))
+    return false;
+  if (!run_paged_attn_case(sess, st, "prefill D=128 FP16 bs=16 bt-hole", 128,
+                           16, {200}, {288}, 0, ONECAT_KV_FP16, false, true))
     return false;
   if (!run_paged_attn_case(sess, st, "decode Split-K D=128 FP16 kv=520", 128,
                            32, {1, 1}, {520, 310}, 0, ONECAT_KV_FP16, true))
@@ -7204,12 +7236,271 @@ bool test_sampler_edge_temps_and_rejection_guard(OnecatSession sess,
   return true;
 }
 
+// B-2.1/B-2.2: onecat_spec_scatter_draft_tokens_stepmajor — direct-launch
+// correctness across shapes (incl. non-multiple-of-64 totals) plus CUDA-graph
+// capture/replay through the production graph-cache API. This kernel is node
+// #0 of the captured Inkling2 DSpark Verify graph (B-2.2), so both the raw
+// launch and the capture/replay pointer semantics are gated here.
+bool test_spec_scatter_draft_tokens_stepmajor(OnecatSession sess,
+                                              OnecatStream st) {
+  std::printf("[RUN ] test_spec_scatter_draft_tokens_stepmajor "
+              "(step-major scatter + graph capture/replay)\n");
+  const int32_t seqs_list[] = {1, 4, 5, 16};
+  const int32_t ks[] = {1, 3, 7};
+  for (int32_t num_seqs : seqs_list) {
+    for (int32_t k : ks) {
+      const int32_t total = num_seqs * k;
+      const int32_t ver_len = num_seqs * (k + 1);
+      // Step-major source: draft_ids[j * num_seqs + s] (Markov loop layout).
+      std::vector<int32_t> h_draft(static_cast<size_t>(total));
+      for (int32_t j = 0; j < k; ++j) {
+        for (int32_t s = 0; s < num_seqs; ++s) {
+          h_draft[static_cast<size_t>(j) * num_seqs + s] =
+              1000 * j + 10 * s + (j % 7);
+        }
+      }
+      // Seq-major destination with anchor sentinels: the kernel owns only
+      // slots [seq*(k+1)+1 .. seq*(k+1)+k]; anchors (j=0) stay caller-owned.
+      std::vector<int32_t> h_ver(static_cast<size_t>(ver_len), -12345);
+      for (int32_t s = 0; s < num_seqs; ++s) {
+        h_ver[static_cast<size_t>(s) * (k + 1)] = 777 + s;
+      }
+      DevBuf<int32_t> d_draft(sess, static_cast<size_t>(total));
+      DevBuf<int32_t> d_ver(sess, static_cast<size_t>(ver_len));
+      CHECK_TRUE(d_draft.upload(h_draft, st) && d_ver.upload(h_ver, st),
+                 "ul scatter stepmajor");
+      CHECK_OK(onecat_spec_scatter_draft_tokens_stepmajor(
+          d_draft.ptr, d_ver.ptr, num_seqs, k, st));
+      std::vector<int32_t> h_out;
+      CHECK_TRUE(d_ver.download(h_out, st), "dl scatter stepmajor");
+      CHECK_TRUE(static_cast<int32_t>(h_out.size()) == ver_len,
+                 "scatter output length");
+      for (int32_t s = 0; s < num_seqs; ++s) {
+        CHECK_TRUE(h_out[static_cast<size_t>(s) * (k + 1)] == 777 + s,
+                   "scatter anchor slot untouched");
+        for (int32_t j = 0; j < k; ++j) {
+          const int32_t got =
+              h_out[static_cast<size_t>(s) * (k + 1) + 1 + j];
+          const int32_t want =
+              h_draft[static_cast<size_t>(j) * num_seqs + s];
+          CHECK_TRUE(got == want, "scatter step-major -> seq-major mapping");
+        }
+      }
+    }
+  }
+
+  // Graph capture/replay via the production cache API (B-2.2 Verify node #0):
+  // capture the launch once, then replay with UPDATED draft-buffer content and
+  // verify the graph reads the new values (pointer-capture semantics, no
+  // stale copy) — exactly how execute_dspark_round_graph_impl replays it.
+  {
+    const int32_t num_seqs = 4, k = 7;
+    const int32_t total = num_seqs * k, ver_len = num_seqs * (k + 1);
+    DevBuf<int32_t> d_draft(sess, static_cast<size_t>(total));
+    DevBuf<int32_t> d_ver(sess, static_cast<size_t>(ver_len));
+    std::vector<int32_t> h_draft(static_cast<size_t>(total), -1);
+    for (size_t i = 0; i < h_draft.size(); ++i) {
+      h_draft[i] = 500 + static_cast<int32_t>(i);
+    }
+    std::vector<int32_t> h_ver0(static_cast<size_t>(ver_len), 0);
+    for (int32_t s = 0; s < num_seqs; ++s) {
+      h_ver0[static_cast<size_t>(s) * (k + 1)] = 42 + s;
+    }
+    CHECK_TRUE(d_draft.upload(h_draft, st) && d_ver.upload(h_ver0, st),
+               "ul scatter graph");
+    OnecatGraphCache cache = nullptr;
+    CHECK_OK(onecat_graph_cache_create(sess, &cache));
+    const uint64_t key = 0xB2C0DE0000000001ull;
+    CHECK_OK(onecat_graph_begin_capture(cache, st));
+    CHECK_OK(onecat_spec_scatter_draft_tokens_stepmajor(
+        d_draft.ptr, d_ver.ptr, num_seqs, k, st));
+    CHECK_OK(onecat_graph_end_capture(cache, key, st));
+    CHECK_TRUE(onecat_graph_has(cache, key), "scatter graph captured");
+    // Replay 1: unchanged buffers.
+    CHECK_OK(onecat_graph_launch(cache, key, st));
+    CHECK_OK(onecat_stream_sync(st));
+    std::vector<int32_t> h_out;
+    CHECK_TRUE(d_ver.download(h_out, st), "dl scatter graph r1");
+    for (int32_t s = 0; s < num_seqs; ++s) {
+      CHECK_TRUE(h_out[static_cast<size_t>(s) * (k + 1)] == 42 + s,
+                 "graph replay anchor untouched");
+      for (int32_t j = 0; j < k; ++j) {
+        CHECK_TRUE(
+            h_out[static_cast<size_t>(s) * (k + 1) + 1 + j] ==
+                h_draft[static_cast<size_t>(j) * num_seqs + s],
+            "graph replay r1 mapping");
+      }
+    }
+    // Replay 2: overwrite the draft buffer, replay, expect the graph to read
+    // the updated content (the Markov sampler writes d_draft_out in-graph).
+    for (size_t i = 0; i < h_draft.size(); ++i) {
+      h_draft[i] = 9000 + static_cast<int32_t>(i) * 3;
+    }
+    CHECK_TRUE(d_draft.upload(h_draft, st), "ul scatter graph r2");
+    CHECK_OK(onecat_graph_launch(cache, key, st));
+    CHECK_OK(onecat_stream_sync(st));
+    CHECK_TRUE(d_ver.download(h_out, st), "dl scatter graph r2");
+    for (int32_t s = 0; s < num_seqs; ++s) {
+      for (int32_t j = 0; j < k; ++j) {
+        CHECK_TRUE(
+            h_out[static_cast<size_t>(s) * (k + 1) + 1 + j] ==
+                h_draft[static_cast<size_t>(j) * num_seqs + s],
+            "graph replay r2 reads updated draft buffer");
+      }
+    }
+    onecat_graph_cache_destroy(cache);
+  }
+
+  std::printf("       Step-major scatter (12 shapes) + graph capture/replay "
+              "PASSED!\n");
+  return true;
+}
+
+// ============================================================================
+// Test: Sub-step 1A Batched AttnRes Message Mixing — PRODUCTION GEOMETRY.
+//
+// The earlier fixture used H=256 and compared Q=48 against individual Q=1
+// queries. Legacy actually issues Q=4 groups and Inkling-2 uses H=2304, so this
+// gate compares one batched Q=48 launch against twelve dedicated Q=4 calls at
+// the production hidden size, requires the 4 streams within each core layer to
+// be distinct, and requires successive loop passes with different bank contents
+// to produce different (but individually bitwise-correct) outputs.
+// ============================================================================
+bool run_attn_res_1a_bank(OnecatSession sess, OnecatStream st,
+                          const std::vector<__half>& h_bank, int32_t T,
+                          std::vector<float>* out_batched) {
+  constexpr int32_t H = 2304;
+  constexpr int32_t max_tokens = 16;
+  constexpr int32_t num_core = 12;         // 12 core layers
+  constexpr int32_t Q = num_core * 4;      // 48 message queries per pass
+  constexpr int32_t num_stack = 4;         // bank: 4 stack blocks + last
+  const size_t block_elems = (size_t)max_tokens * H;
+  const size_t bank_elems = (size_t)(num_stack + 1) * block_elems;
+  const size_t q_elems = (size_t)Q * H;
+
+  std::mt19937 rng(2304 + T * 7);
+  std::uniform_real_distribution<float> qdist(-0.15f, 0.15f);
+  std::vector<float> h_queries(q_elems);
+  for (auto& v : h_queries) v = qdist(rng);
+
+  DevBuf<__half> d_bank(sess, bank_elems);
+  DevBuf<float> d_queries(sess, q_elems);
+  DevBuf<float> d_batched(sess, (size_t)Q * max_tokens * H);
+  DevBuf<float> d_quartet(sess, (size_t)4 * max_tokens * H);
+  CHECK_TRUE(d_bank.ptr && d_queries.ptr && d_batched.ptr && d_quartet.ptr,
+             "alloc 1A production buffers");
+  CHECK_TRUE(d_bank.upload(h_bank, st), "upload bank");
+  CHECK_TRUE(d_queries.upload(h_queries, st), "upload queries");
+
+  const float sentinel = -12345.0f;
+  const size_t batched_cap = (size_t)Q * max_tokens * H;
+  std::vector<float> h_sentinel(batched_cap, sentinel);
+  std::vector<float> h_batch(batched_cap);
+  CHECK_TRUE(d_batched.upload(h_sentinel, st), "reset batched sentinel");
+
+  OnecatAttnResStackDesc batch{};
+  batch.stack = d_bank.ptr;
+  batch.last = d_bank.ptr + (size_t)num_stack * block_elems;
+  batch.addend = nullptr;
+  batch.queries_fp32 = d_queries.ptr;
+  batch.norm_weight = nullptr;  // FP32 message output, matches loop_ctrl usage
+  batch.output = d_batched.ptr;
+  batch.num_tokens = T;
+  batch.num_stack = num_stack;
+  batch.num_queries = Q;
+  batch.hidden_size = H;
+  batch.stack_stride_tokens = max_tokens;
+  batch.eps = 1e-6f;
+  batch.norm_eps = 1e-5f;
+  batch.normalize_values = true;
+  CHECK_OK(onecat_attn_res_stack_mix(&batch, st));
+  CHECK_TRUE(d_batched.download(h_batch, st), "download batched");
+
+  // Compare each Q=4 group against a dedicated Q=4 call (the legacy path issues
+  // Q=4 groups), and require the 4 streams within a group to be distinct.
+  std::vector<float> h_quartet((size_t)4 * max_tokens * H);
+  for (int32_t g = 0; g < num_core; ++g) {
+    OnecatAttnResStackDesc quart{};
+    quart.stack = d_bank.ptr;
+    quart.last = batch.last;
+    quart.addend = nullptr;
+    quart.queries_fp32 = d_queries.ptr + (size_t)(g * 4) * H;
+    quart.norm_weight = nullptr;
+    quart.output = d_quartet.ptr;
+    quart.num_tokens = T;
+    quart.num_stack = num_stack;
+    quart.num_queries = 4;
+    quart.hidden_size = H;
+    quart.stack_stride_tokens = max_tokens;
+    quart.eps = 1e-6f;
+    quart.norm_eps = 1e-5f;
+    quart.normalize_values = true;
+    CHECK_OK(onecat_attn_res_stack_mix(&quart, st));
+    CHECK_TRUE(d_quartet.download(h_quartet, st), "download Q=4 group");
+    for (int32_t s = 0; s < 4; ++s) {
+      const float* got = h_batch.data() + ((size_t)(g * 4 + s) * T * H);
+      const float* ref = h_quartet.data() + ((size_t)s * T * H);
+      CHECK_TRUE(std::memcmp(got, ref, (size_t)T * H * sizeof(float)) == 0,
+                 "batched Q slice differs from dedicated Q=4 group call");
+      if (s > 0) {
+        const float* prev =
+            h_batch.data() + ((size_t)(g * 4 + s - 1) * T * H);
+        CHECK_TRUE(std::memcmp(got, prev, (size_t)T * H * sizeof(float)) != 0,
+                   "streams within a core layer must be distinct");
+      }
+    }
+  }
+  // Trailing scratch beyond the [Q, T, H] extent must stay untouched.
+  for (size_t i = (size_t)Q * T * H; i < batched_cap; ++i) {
+    CHECK_TRUE(h_batch[i] == sentinel,
+               "1A batched write overran [Q, T, H] output extent");
+  }
+  *out_batched = std::move(h_batch);
+  return true;
+}
+
+bool test_attn_res_batched_messages_1a_production(OnecatSession sess,
+                                                  OnecatStream st) {
+  std::printf("[RUN ] test_attn_res_batched_messages_1a_production "
+              "(H=2304 Q=48 batched vs 12xQ=4, distinct streams, distinct banks)\n");
+  constexpr int32_t H = 2304;
+  constexpr int32_t max_tokens = 16;
+  constexpr int32_t num_stack = 4;
+  const size_t bank_elems = (size_t)(num_stack + 1) * max_tokens * H;
+
+  std::mt19937 rng(90210);
+  std::uniform_real_distribution<float> hdist(-1.5f, 1.5f);
+  std::vector<__half> h_bank_a(bank_elems), h_bank_b(bank_elems);
+  for (auto& v : h_bank_a) v = __float2half(hdist(rng));
+  for (auto& v : h_bank_b) v = __float2half(hdist(rng));
+  CHECK_TRUE(std::memcmp(h_bank_a.data(), h_bank_b.data(),
+                         bank_elems * sizeof(__half)) != 0,
+             "test banks must differ");
+
+  // Batched cap is T=16; also exercise a sub-cap T so the stride path is checked.
+  for (int32_t T : {1, 8, 16}) {
+    std::vector<float> out_a, out_b;
+    CHECK_TRUE(run_attn_res_1a_bank(sess, st, h_bank_a, T, &out_a),
+               "1A production bank A");
+    CHECK_TRUE(run_attn_res_1a_bank(sess, st, h_bank_b, T, &out_b),
+               "1A production bank B");
+    // Successive loop passes with different bank contents must differ.
+    const size_t used = (size_t)48 * T * H;
+    CHECK_TRUE(std::memcmp(out_a.data(), out_b.data(),
+                           used * sizeof(float)) != 0,
+               "different bank contents must change batched message output");
+  }
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   const bool tq4_only = (argc > 1 && std::strcmp(argv[1], "--tq4-only") == 0);
   const bool dcp_sparse_only =
       (argc > 1 && std::strcmp(argv[1], "--dcp-sparse-only") == 0);
+  const bool scatter_only =
+      (argc > 1 && std::strcmp(argv[1], "--scatter-only") == 0);
   int32_t dev_count = 0;
   if (onecat_device_count(&dev_count) != ONECAT_OK || dev_count <= 0) {
     std::printf("[SKIP] No CUDA GPU detected; skipping test_attn_ssm_spec.\n");
@@ -7229,6 +7520,8 @@ int main(int argc, char** argv) {
     ok &= test_tq4_nc_kv_and_qsa_attention(sess, st);
   } else if (dcp_sparse_only) {
     ok &= test_dcp_token_sparse_mqa_d256(sess, st);
+  } else if (scatter_only) {
+    ok &= test_spec_scatter_draft_tokens_stepmajor(sess, st);
   } else {
     ok &= test_rope_init_fp64_cache(sess, st);
     ok &= test_rope_fill_fp64_rows(sess, st);
@@ -7250,9 +7543,11 @@ int main(int argc, char** argv) {
     ok &= test_qsa_batched_b1_to_16_and_dflash_g4(sess, st);
     ok &= test_dcp_sharded_attention_and_lse_combine(sess, st);
     ok &= test_seeds_minp_and_full_vocab_logprobs(sess, st);
+    ok &= test_attn_res_batched_messages_1a_production(sess, st);
     ok &= test_tq4_nc_kv_and_qsa_attention(sess, st);
     ok &= test_dcp_token_sparse_mqa_d256(sess, st);
     ok &= test_sampler_edge_temps_and_rejection_guard(sess, st);
+    ok &= test_spec_scatter_draft_tokens_stepmajor(sess, st);
   }
 
   onecat_session_destroy(sess);

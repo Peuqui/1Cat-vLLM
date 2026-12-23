@@ -35,6 +35,11 @@ impl DraftRingLayout {
         })
     }
 
+    /// Tokens the ring keeps beyond one window.
+    pub fn spare(self) -> usize {
+        self.pages * self.page - self.window
+    }
+
     /// Physical pages of the cache: every slot's ring and one dummy page for idle rows.
     pub fn blocks(self) -> usize {
         self.pages * self.slots + 1

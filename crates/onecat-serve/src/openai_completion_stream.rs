@@ -30,6 +30,7 @@ pub(crate) struct CompletionSseMeta {
     pub(crate) continuous_usage_stats: bool,
     pub(crate) want_logprobs: bool,
     pub(crate) return_token_ids: bool,
+    pub(crate) return_tokens_as_token_ids: bool,
     pub(crate) echo_prefix: Option<String>,
     pub(crate) t_submit: Instant,
     pub(crate) prompt_len: usize,
@@ -51,6 +52,7 @@ pub(crate) fn stream_completion_sse(
         continuous_usage_stats,
         want_logprobs,
         return_token_ids,
+        return_tokens_as_token_ids,
         echo_prefix,
         t_submit,
         prompt_len,
@@ -69,11 +71,12 @@ pub(crate) fn stream_completion_sse(
         continuous_usage_stats: bool,
         want_logprobs: bool,
         return_token_ids: bool,
+        return_tokens_as_token_ids: bool,
         pending_echo: Option<String>,
         offset_tracker: CompletionOffsetTracker,
         pending: VecDeque<Event>,
         t_submit: Instant,
-        deadline: tokio::time::Instant,
+        request_timeout: Duration,
         first_tok_t: Option<Instant>,
         last_tok_t: Option<Instant>,
         sent_done: bool,
@@ -94,11 +97,12 @@ pub(crate) fn stream_completion_sse(
         continuous_usage_stats,
         want_logprobs,
         return_token_ids,
+        return_tokens_as_token_ids,
         pending_echo: echo_prefix.filter(|s| !s.is_empty()),
         offset_tracker: CompletionOffsetTracker::with_initial_offset(initial_offset),
         pending: VecDeque::new(),
         t_submit,
-        deadline: tokio::time::Instant::now() + request_timeout,
+        request_timeout,
         first_tok_t: None,
         last_tok_t: None,
         sent_done: false,
@@ -116,7 +120,13 @@ pub(crate) fn stream_completion_sse(
             if st.sent_done {
                 return None;
             }
-            match tokio::time::timeout_at(st.deadline, st.handle.next_token()).await {
+            match crate::progress_timeout::next_token_with_progress(
+                &mut st.handle,
+                st.request_timeout,
+                || st.engine.step_progress_counter(),
+            )
+            .await
+            {
                 Ok(Some(tok)) => {
                     let now = Instant::now();
                     match st.last_tok_t {
@@ -179,6 +189,7 @@ pub(crate) fn stream_completion_sse(
                                 &st.engine,
                                 &tok,
                                 &mut st.offset_tracker,
+                                st.return_tokens_as_token_ids,
                             )
                         })
                         .flatten();
@@ -281,7 +292,9 @@ pub(crate) fn stream_completion_sse(
         }
     });
 
-    Sse::new(sse_stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-        .into_response()
+    crate::progress_timeout::with_sse_headers(
+        Sse::new(sse_stream)
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+            .into_response(),
+    )
 }

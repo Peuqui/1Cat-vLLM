@@ -213,10 +213,11 @@ __global__ __launch_bounds__(128, 4) void dense_flash_sdpa_generic_sm86_kernel(
 
 namespace onecat::vision_detail {
 
-// Every head dimension the caller offers is served here (64, 128 and 256 by the tiled kernel,
-// any other by the generic one), so unlike the Volta/Turing library nothing needs the cuBLAS route.
-bool dense_flash_fits_target(int32_t dim) {
+// Both head dimensions the caller accepts (64 and 128) are served here, so unlike the
+// Volta/Turing library nothing needs the cuBLAS route.
+bool dense_flash_fits_target(int32_t dim, bool causal) {
   (void)dim;
+  (void)causal;
   return true;
 }
 
@@ -250,6 +251,15 @@ OnecatStatus launch_dense_flash_sdpa(const __half* q, const __half* k,
                                          cu>>>(q, k, v, out, seq, dim, causal,
                                                scale);
   return check_kernel_launch("dense_flash_sdpa_generic_sm86");
+}
+
+// No HMMA kernel for the variable-length ViT attention here yet: the caller
+// keeps its generic one.
+OnecatStatus launch_varlen_flash_sdpa(const __half*, const __half*,
+                                      const __half*, const int32_t*, __half*,
+                                      int32_t, int32_t, int32_t, int32_t,
+                                      float, int32_t, cudaStream_t) {
+  return ONECAT_ERR_UNSUPPORTED;
 }
 
 }  // namespace onecat::vision_detail

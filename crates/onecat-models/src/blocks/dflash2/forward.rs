@@ -96,12 +96,40 @@ pub(crate) fn silu_mul_with_row_scales(
 }
 
 impl SharedDFlash2Engine {
-    /// Runs DFlash2 parallel-block draft forward for `eff_b * (active_k + 1)` tokens
-    /// (`[anchor, mask_1..mask_{active_k}]` per sequence) -> draft `lm_head` + greedy argmax into
-    /// `self.d_draft_out_ids` (`[eff_b * active_k]`).
-    ///
-    /// Cleanly handles both Track A Fixed-K (`active_k == self.steps`) and Track B Adaptive
-    /// Dynamic-K (`1 <= active_k <= self.steps`), all 3 KV codecs, and `G=4` long contexts.
+    /// Runs DFlash2 parallel-block draft backbone (`[anchor, mask_1..mask_{active_k}]`) and
+    /// gathers the `[eff_b * active_k, hidden_size]` mask hidden states, returning their pointer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_draft_backbone(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        embed_tokens: DevicePtr,
+        lm_head: &UnifiedLmHead,
+        d_block_table: &DeviceBuffer,
+        d_workspace: &DeviceBuffer,
+        eff_b: usize,
+        active_k: usize,
+        max_kv_len: i32,
+        max_blocks_per_seq: i32,
+        stream: OnecatStream,
+    ) -> Result<DevicePtr> {
+        let pass = self.draft_backbone_pass(
+            sess,
+            comm,
+            embed_tokens,
+            lm_head,
+            d_block_table,
+            d_workspace,
+            eff_b,
+            active_k,
+            max_kv_len,
+            max_blocks_per_seq,
+            stream,
+        )?;
+        self.draft_mask_rows(&pass)
+    }
+
+    /// Runs DFlash2 parallel-block draft forward + greedy draft LM head into `self.d_draft_out_ids`.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_draft(
         &self,
@@ -117,6 +145,40 @@ impl SharedDFlash2Engine {
         max_blocks_per_seq: i32,
         stream: OnecatStream,
     ) -> Result<()> {
+        let pass = self.draft_backbone_pass(
+            sess,
+            comm,
+            embed_tokens,
+            lm_head,
+            d_block_table,
+            d_workspace,
+            eff_b,
+            active_k,
+            max_kv_len,
+            max_blocks_per_seq,
+            stream,
+        )?;
+        let mask_rows = self.draft_mask_rows(&pass)?;
+        self.draft_head(&pass, lm_head, mask_rows)
+    }
+
+    /// Embedding and every layer of one draft forward; the outputs of its rows are left in
+    /// `d_draft_hidden`.
+    #[allow(clippy::too_many_arguments)]
+    fn draft_backbone_pass<'a>(
+        &self,
+        sess: &'a Session,
+        comm: Option<&'a Comm>,
+        embed_tokens: DevicePtr,
+        lm_head: &'a UnifiedLmHead,
+        d_block_table: &'a DeviceBuffer,
+        d_workspace: &DeviceBuffer,
+        eff_b: usize,
+        active_k: usize,
+        max_kv_len: i32,
+        max_blocks_per_seq: i32,
+        stream: OnecatStream,
+    ) -> Result<DraftPass<'a>> {
         let p2p_ll = lm_head.ensure_p2p_ll_ready(comm, false)?;
         let pass = self.draft_pass(
             sess,
@@ -134,7 +196,7 @@ impl SharedDFlash2Engine {
         for d in 0..self.shared.layers.len() {
             self.draft_layer(&pass, d)?;
         }
-        self.draft_head(&pass, lm_head)
+        Ok(pass)
     }
 
     /// One DFlash2 layer (BF16-RNE residual + grouped conv + paged GQA + SwiGLU); leaves the next

@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Speculative drafter presence detection and Axis-5 routing consistency.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -9,14 +10,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
-use tracing::warn;
 
 use crate::config::EngineConfig;
-use crate::glm_weights::GLM5_DRAFTER_SIDECAR;
 use crate::glm_weights::{GLM5_DRAFTER_EMBEDDING, ONECW_TENSOR_ALIGN};
 use crate::model_config::{ModelConfig, ModelFamily};
+use crate::qsa_index::QsaIndexer;
 
-use super::{AccelDecision, SpecAccelPolicy};
+use super::{AccelDecision, SpecAccelPolicy, locate_draft_dir};
 use crate::spec_drafter::{
     DRAFTER_KV_PARTS, DRAFTER_LAYER_PREFIX, DraftRowProjection, DrafterPlan, dense_part,
 };
@@ -80,7 +80,7 @@ pub(crate) struct OnecwPackProbe {
     /// Layers of the drafter whose K and whose V projection is dense FP16.
     pub(crate) df_kv_fp16_layers: [usize; DRAFTER_KV_PARTS.len()],
     pub(crate) use_hc: bool,
-    pub(crate) has_qsa_indexer: bool,
+    pub(crate) qsa_indexer: QsaIndexer,
     pub(crate) mtp_kv_layers: usize,
     pub(crate) has_raw_nvfp4_moe: bool,
     pub(crate) has_fp8_block_moe: bool,
@@ -162,7 +162,9 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
     let mut has_mtp_fc = false;
     let mut has_dspark_meta = false;
     let mut use_hc = false;
-    let mut has_qsa_indexer = false;
+    // QSA projection rows and norm width by main layer.
+    let mut qsa_rows = BTreeMap::<usize, usize>::new();
+    let mut qsa_dims = BTreeMap::<usize, usize>::new();
     let mut mtp_layer_mask: u16 = 0;
     let mut has_raw_nvfp4_moe = false;
     let mut has_fp8_block_moe = false;
@@ -230,11 +232,17 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
             "hyper_connection_mixer.hc_norm.weight" => use_hc = true,
             _ => {}
         }
-        if name.contains(".indexer.index_qk_proj.")
-            || name.contains(".indexer.k_proj.")
-            || name.contains(".indexer.wk.")
+        if let Some((layer, part)) = name
+            .strip_prefix("layers.")
+            .and_then(|rest| rest.split_once(".self_attn.indexer."))
+            && let Ok(layer) = layer.parse::<usize>()
         {
-            has_qsa_indexer = true;
+            let outer = t.shape.first().map_or(0, |&d| d.max(0) as usize);
+            if part.starts_with("index_qk_proj.") {
+                qsa_rows.insert(layer, outer);
+            } else if part == "q_layernorm.weight" {
+                qsa_dims.insert(layer, outer);
+            }
         }
         if let Some(rest) = name.strip_prefix("mtp.layers.")
             && let Some((idx_str, suffix)) = rest.split_once('.')
@@ -313,7 +321,11 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         df_row_fp16,
         df_kv_fp16_layers,
         use_hc,
-        has_qsa_indexer,
+        qsa_indexer: QsaIndexer::from_last_layer(
+            qsa_rows
+                .last_key_value()
+                .map(|(layer, &rows)| (rows, qsa_dims.get(layer).copied().unwrap_or(0))),
+        ),
         mtp_kv_layers,
         has_raw_nvfp4_moe,
         has_fp8_block_moe,
@@ -442,47 +454,6 @@ fn config_has_num_mtp_layers(config: &EngineConfig, model_cfg: &ModelConfig) -> 
         .or_else(|| root.get("num_mtp_layers"))
         .and_then(Value::as_u64)
         .is_some_and(|n| n > 0)
-}
-
-/// Directory names a family's sidecar drafter pack goes by.
-fn draft_sidecar_names(family: ModelFamily) -> &'static [&'static str] {
-    match family {
-        ModelFamily::Glm5Next => &[GLM5_DRAFTER_SIDECAR],
-        _ => &["dspark", "dsv41_dspark"],
-    }
-}
-
-/// Directory of the sidecar drafter pack next to a target pack: `ONECAT_DSPARK_DIR` when it holds a
-/// `rank0.1cw`, else the family's sidecar name inside `pack_dir` or beside it. The one place that
-/// knows where drafter packs live; the plan and the PP stage loader both ask it.
-pub fn locate_draft_dir(family: ModelFamily, pack_dir: &Path) -> Option<PathBuf> {
-    let explicit = std::env::var_os("ONECAT_DSPARK_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    locate_draft_dir_with(family, pack_dir, explicit)
-}
-
-/// [`locate_draft_dir`] with the explicit directory given instead of read from the environment.
-pub(super) fn locate_draft_dir_with(
-    family: ModelFamily,
-    pack_dir: &Path,
-    explicit: Option<PathBuf>,
-) -> Option<PathBuf> {
-    if let Some(dir) = explicit {
-        if dir.join("rank0.1cw").is_file() {
-            return Some(dir);
-        }
-        warn!(
-            dir = %dir.display(),
-            "ONECAT_DSPARK_DIR does not contain rank0.1cw; falling back to relative drafter paths"
-        );
-    }
-    let names = draft_sidecar_names(family);
-    let mut dirs: Vec<PathBuf> = names.iter().map(|name| pack_dir.join(name)).collect();
-    if let Some(parent) = pack_dir.parent() {
-        dirs.extend(names.iter().map(|name| parent.join(name)));
-    }
-    dirs.into_iter().find(|d| d.join("rank0.1cw").is_file())
 }
 
 /// The probed drafter sidecar of a GLM pipeline run, when it sits beside or inside the pack root.

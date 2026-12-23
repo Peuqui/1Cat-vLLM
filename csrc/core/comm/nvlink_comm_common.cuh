@@ -23,6 +23,9 @@ namespace onecat::comm {
 // device total). Fails when the device cannot be queried.
 OnecatStatus query_stream_sm_count(int32_t device_id, cudaStream_t cu_stream,
                                    int32_t* out_sms);
+OnecatStatus query_onecat_stream_sm_count(int32_t device_id,
+                                          OnecatStream stream,
+                                          int32_t* out_sms);
 
 // 1-shot direct NVLink P2P threshold (131,072 elems = 256 KiB FP16 / 512 KiB
 // FP32). Above this, 2-stage RS+AG halves NVLink traffic and runs in a SINGLE
@@ -154,10 +157,23 @@ struct AgreeingBarrier {
   uint64_t generation = 0;
   int32_t round_failed_rank = -1;  // lowest failed rank of the open round, -1 if none
   int32_t last_failed_rank = -1;   // the same for the last completed round
+  bool aborted = false;
+  int32_t abort_rank = -1;
+
+  // Wakes any rank waiting at a copy-path rendezvous when the TP group aborts.
+  void abort(int32_t rank) {
+    std::lock_guard<std::mutex> lk(mu);
+    if (!aborted) {
+      aborted = true;
+      abort_rank = rank;
+    }
+    cv.notify_all();
+  }
 
   // Returns -1 if every rank arrived with `ok`, else the lowest rank that did not.
   int32_t arrive_and_agree(int32_t world_size, int32_t rank, bool ok) {
     std::unique_lock<std::mutex> lk(mu);
+    if (aborted) return (abort_rank >= 0) ? abort_rank : 0;
     const uint64_t my_gen = generation;
     if (!ok && (round_failed_rank < 0 || rank < round_failed_rank)) {
       round_failed_rank = rank;
@@ -169,8 +185,9 @@ struct AgreeingBarrier {
       ++generation;
       cv.notify_all();
     } else {
-      cv.wait(lk, [&]() { return generation != my_gen; });
+      cv.wait(lk, [&]() { return generation != my_gen || aborted; });
     }
+    if (aborted) return (abort_rank >= 0) ? abort_rank : 0;
     // The next round cannot complete before this rank arrives at it, so the value is this round's.
     return last_failed_rank;
   }
@@ -1013,6 +1030,16 @@ inline int32_t choose_ar_blocks(size_t count, int elems_per_thread_step) {
                         static_cast<size_t>(kThreadsPerBlock);
   return static_cast<int32_t>(
       std::max<size_t>(1, std::min<size_t>(blocks, kPartitionSafeMaxBlocks)));
+}
+
+// Caps P2P barrier block count to the active stream's SM budget (4 CTAs/SM at
+// <=64 regs, 0B SMEM) so even <16-SM Green Context partitions stay 1-wave
+// co-resident and deadlock-free; identical to `choose_ar_blocks` for >=16 SMs.
+inline int32_t choose_ar_blocks_for_sms(size_t count, int elems_per_thread_step,
+                                        int32_t stream_sms) {
+  const int32_t base = choose_ar_blocks(count, elems_per_thread_step);
+  if (stream_sms <= 0) return base;
+  return std::min<int32_t>(base, std::max<int32_t>(1, stream_sms * 4));
 }
 
 inline int32_t choose_norm_threads(int32_t hidden_size, bool vec16) {

@@ -18,8 +18,8 @@
 #include <string>
 
 int main() {
-  static_assert(ONECAT_ABI_VERSION == 20322u,
-                "expected 1CatRT 2.0.0 ABI 20322");
+  static_assert(ONECAT_ABI_VERSION == 20323u,
+                "expected 1CatRT 2.0.0 ABI 20323");
   static_assert(sizeof(OnecatMoeSkinnyW2Desc) == 144);
   static_assert(sizeof(OnecatMoeSkinnyNvfp4W2Desc) == 168);
   static_assert(ONECAT_NVFP4_SCALES_FP8 == 0 && ONECAT_NVFP4_SCALES_S6_PLANES == 1,
@@ -117,8 +117,8 @@ int main() {
     return 1;
   }
 
-  if (num_structs != 155u) {
-    std::fprintf(stderr, "[FAIL] expected 155 guarded ABI structs, got %zu\n",
+  if (num_structs != 160u) {
+    std::fprintf(stderr, "[FAIL] expected 160 guarded ABI structs, got %zu\n",
                  num_structs);
     return 1;
   }
@@ -172,6 +172,10 @@ int main() {
       "OnecatTieredKvResolveDesc",
       "OnecatAuxCaptureDesc",
       "OnecatLmHeadFp8TopkDesc",
+      "OnecatTemporalGnSiluDesc",
+      "OnecatPad3dIm2colDesc",
+      "OnecatAudioConv1dDesc",
+      "OnecatAudioConvTranspose1dDesc",
   };
   for (const char* req : kRequiredStructs) {
     if (seen_structs.find(req) == seen_structs.end()) {
@@ -192,7 +196,7 @@ int main() {
                     offsetof(OnecatMoeSkinnyW2Desc, top_k),
                 "OnecatMoeSkinnyW2Desc::num_experts must follow top_k");
   static_assert(sizeof(OnecatCommRmsNormDesc) > 0, "empty desc");
-  static_assert(sizeof(OnecatCommSegmentRmsDesc) == 64,
+  static_assert(sizeof(OnecatCommSegmentRmsDesc) == 72,
                 "OnecatCommSegmentRmsDesc size");
   static_assert(sizeof(OnecatCommSandwichNormDesc) == 64,
                 "OnecatCommSandwichNormDesc size");
@@ -227,6 +231,10 @@ int main() {
   static_assert(offsetof(OnecatSconvStepDesc, replay_capacity) >
                     offsetof(OnecatSconvStepDesc, kernel_size),
                 "OnecatSconvStepDesc::replay_capacity must follow kernel_size");
+  static_assert(sizeof(OnecatTemporalGnSiluDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatPad3dIm2colDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatAudioConv1dDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatAudioConvTranspose1dDesc) > 0, "empty desc");
 
   std::printf(
       "[PASS] test_abi_layout: verified %zu ABI structs "
