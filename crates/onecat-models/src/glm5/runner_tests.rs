@@ -362,6 +362,8 @@ fn last_stage_runner_matches_stage_and_head() -> Result<()> {
             lm_head_policy: runner_config.lm_head_policy,
             top1_policy: runner_config.top1_policy,
         },
+        &super::stage_tests::whole_stage(&cfg),
+        0,
         stream,
     )?;
 

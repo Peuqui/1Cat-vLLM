@@ -5,8 +5,10 @@
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use onecat_ops::DeviceView;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatStream, Session};
@@ -14,7 +16,9 @@ use onecat_plan::{
     GlmStageLayers, INDEXER_SCORES_BUDGET_BYTES, IndexerOwned, ModelConfig, PersistentScratch,
     PlaceFn, hc_scratch_bytes, kda_scratch_bytes, mla_scratch_bytes, moe_scratch_bytes, test_env,
 };
-use onecat_weights::{Glm5PackOptions, WeightArena, f32_to_f16, pack_glm5_stage};
+use onecat_weights::{
+    Glm5PackOptions, WeightArena, f32_to_f16, pack_glm5_drafter, pack_glm5_stage,
+};
 use rayon::prelude::*;
 
 use super::layer::Glm5ScratchPlan;
@@ -297,6 +301,75 @@ pub(crate) fn on_cards<T: Send>(
     })
 }
 
+/// A test run again in a child process: how it ended, and what it printed.
+pub(crate) struct ChildRun {
+    pub(crate) status: ExitStatus,
+    /// Standard output and standard error together.
+    pub(crate) output: String,
+}
+
+/// Runs `test` (the full path of an `#[ignore]`d test of this binary) in a child process with `env`
+/// set. For a run that ends a card's CUDA context on purpose (a kernel that traps): the context is
+/// unusable afterwards, so the rest of the tests must not share the process. A child that has not
+/// ended within `timeout` is killed and is an error.
+pub(crate) fn run_test_in_child(
+    test: &str,
+    env: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<ChildRun> {
+    let mut child = Command::new(std::env::current_exe()?)
+        .args([
+            "--include-ignored",
+            "--exact",
+            test,
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .envs(env.iter().copied())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // The pipes are drained while the child runs, or a chatty child would block on a full pipe.
+    let readers: Vec<_> = [
+        child
+            .stdout
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn std::io::Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn std::io::Read + Send>),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = std::io::Read::read_to_string(&mut pipe, &mut text);
+            text
+        })
+    })
+    .collect();
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed() > timeout {
+            child.kill()?;
+            child.wait()?;
+            bail!("the child process of {test} did not end within {timeout:?}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let output = readers
+        .into_iter()
+        .map(|reader| reader.join().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(ChildRun { status, output })
+}
+
 /// Packs `layer_split` stage `stage` of `checkpoint` into `pack_dir` unless a pack is already there.
 pub(crate) fn ensure_pack(
     checkpoint: &Path,
@@ -329,6 +402,43 @@ pub(crate) fn ensure_pack_for_width(
     Ok(())
 }
 
+/// Runs `rank_fn(rank, session, communicator)` on one thread per card of a stage of `width` cards
+/// (`GLM5_TEST_TP_GPUS`) and returns what each rank returned. The ranks meet
+/// in the all-reduces of the code they run, so every rank must make the same calls.
+pub(crate) fn on_cards<T: Send>(
+    width: usize,
+    rank_fn: impl Fn(usize, &Session, &Comm) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    let sessions = tp_devices(width)?
+        .into_iter()
+        .map(|device| Ok(Session::new(device)?))
+        .collect::<Result<Vec<_>>>()?;
+    let comms = Comm::create_local_p2p(&sessions)?;
+    std::thread::scope(|scope| {
+        let rank_fn = &rank_fn;
+        let handles: Vec<_> = sessions
+            .into_iter()
+            .zip(comms)
+            .enumerate()
+            .map(|(rank, (sess, comm))| {
+                scope.spawn(move || -> Result<T> {
+                    sess.bind_thread()?;
+                    rank_fn(rank, &sess, &comm)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .enumerate()
+            .map(|(rank, handle)| {
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("rank {rank} panicked"))?
+            })
+            .collect()
+    })
+}
+
 /// The pack of stage `stage` of `layer_split` for a stage of `width` cards, made on demand in
 /// `GLM5_TEST_TP_PACKS_DIR` (a directory of its own for every split, stage and width).
 pub(crate) fn tp_pack(
@@ -342,6 +452,21 @@ pub(crate) fn tp_pack(
         layer_split.replace(',', "-")
     ));
     ensure_pack_for_width(checkpoint, &dir, layer_split, stage, width)?;
+    Ok(dir)
+}
+
+/// The drafter pack for a last stage of `width` cards, made on demand from the drafter checkpoint
+/// (`GLM_DFLASH2_DRAFTER_DIR`) and the embedding of `checkpoint` in `GLM5_TEST_TP_PACKS_DIR`.
+pub(crate) fn drafter_pack(checkpoint: &Path, width: usize) -> Result<PathBuf> {
+    let dir = test_env::require_path("GLM5_TEST_TP_PACKS_DIR")?.join(format!("drafter-tp{width}"));
+    if !dir.join(format!("rank{}.1cw", width - 1)).is_file() {
+        pack_glm5_drafter(
+            &test_env::require_path("GLM_DFLASH2_DRAFTER_DIR")?,
+            checkpoint,
+            &dir,
+            width,
+        )?;
+    }
     Ok(dir)
 }
 

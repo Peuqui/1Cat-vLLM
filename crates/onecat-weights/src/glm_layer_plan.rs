@@ -8,7 +8,9 @@
 use std::collections::HashMap;
 
 use anyhow::{Result, bail, ensure};
-use onecat_plan::{GlmPackedTensor, GlmTpDims, ModelConfig, TpSplit, glm_layer_tensors};
+use onecat_plan::{
+    GlmPackedTensor, GlmTpDims, ModelConfig, TpSplit, glm_head_tensors, glm_layer_tensors,
+};
 
 use crate::glm_tp_cut::CutEntry;
 use crate::pack_qwen4::pack_qwen4_moe::PreparedMoePayload;
@@ -21,24 +23,39 @@ pub(crate) enum Phase {
     Sliced,
 }
 
+/// The plan of one decoder layer, or of the final norm and the LM head of the last stage
+/// (`LayerPlan::head`): the same checks apply to both.
 pub(crate) struct LayerPlan {
     width: usize,
-    /// `layers.<i>`.
+    /// `layers.<i>`, or `head`.
     canon: String,
     tensors: HashMap<String, GlmPackedTensor>,
 }
 
 impl LayerPlan {
     pub(crate) fn new(cfg: &ModelConfig, dims: &GlmTpDims, layer: usize) -> Result<Self> {
-        let tensors = glm_layer_tensors(cfg, dims, layer)?
-            .into_iter()
-            .map(|t| (t.name.clone(), t))
-            .collect();
-        Ok(Self {
+        Ok(Self::listing(
+            dims,
+            format!("layers.{layer}"),
+            glm_layer_tensors(cfg, dims, layer)?,
+        ))
+    }
+
+    /// The final norm and the LM head, which the last stage writes.
+    pub(crate) fn head(cfg: &ModelConfig, dims: &GlmTpDims) -> Result<Self> {
+        Ok(Self::listing(
+            dims,
+            "head".to_string(),
+            glm_head_tensors(cfg, dims)?,
+        ))
+    }
+
+    fn listing(dims: &GlmTpDims, canon: String, tensors: Vec<GlmPackedTensor>) -> Self {
+        Self {
             width: dims.width,
-            canon: format!("layers.{layer}"),
-            tensors,
-        })
+            canon,
+            tensors: tensors.into_iter().map(|t| (t.name.clone(), t)).collect(),
+        }
     }
 
     pub(crate) fn width(&self) -> usize {

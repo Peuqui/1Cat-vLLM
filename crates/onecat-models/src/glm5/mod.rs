@@ -14,6 +14,8 @@ mod feed_forward;
 mod feed_forward_tests;
 mod hc;
 mod head;
+#[cfg(test)]
+mod head_shard_tests;
 mod indexer;
 #[cfg(test)]
 mod indexer_chunk_tests;
@@ -78,7 +80,11 @@ mod scratch_overlap_tests;
 mod single_stream_tests;
 #[cfg(test)]
 mod spec_rollback_tests;
+#[cfg(test)]
+mod spec_round_timing_tests;
 mod spec_state;
+#[cfg(test)]
+mod spec_tp_tests;
 mod stage;
 #[cfg(test)]
 mod stage_tests;
@@ -86,6 +92,8 @@ mod stage_tests;
 mod tap_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(test)]
+mod verify_graph_tests;
 
 pub use hc::{Glm5HcScratch, Glm5HcSpec, Glm5HyperConn};
 pub use head::{Glm5Head, Glm5HeadCapacity};

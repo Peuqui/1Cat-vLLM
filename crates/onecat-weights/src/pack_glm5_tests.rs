@@ -286,7 +286,10 @@ fn planned_tensors(
         tensors.push(onecat_plan::glm_embedding_tensor(&cfg));
     }
     if head {
-        tensors.extend(onecat_plan::glm_head_tensors(&cfg).unwrap());
+        tensors.extend(
+            onecat_plan::glm_head_tensors(&cfg, &onecat_plan::GlmTpDims::new(&cfg, 1).unwrap())
+                .unwrap(),
+        );
     }
     for layer in layers {
         tensors.extend(

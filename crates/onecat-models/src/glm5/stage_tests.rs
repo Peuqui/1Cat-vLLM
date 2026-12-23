@@ -276,6 +276,8 @@ fn last_stage_matches_the_cpu_logits() -> Result<()> {
             lm_head_policy: LmHeadAccelPolicy::Fp8LmHead,
             top1_policy: LmHeadTop1Policy::DeviceArgmax,
         },
+        &whole_stage(&cfg),
+        0,
         stream,
     )?;
 

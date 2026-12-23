@@ -21,7 +21,9 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail, ensure};
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DeviceBuffer, DevicePtr, Event, GraphCache, OnecatStream, PinnedBuf, Session};
+use onecat_ops::{
+    Comm, DeviceBuffer, DevicePtr, Event, GraphCache, OnecatStream, PinnedBuf, Session,
+};
 use onecat_plan::{
     DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DraftRingLayout, GLM5_DRAFTER_EMBEDDING, KvCodecKind,
     ModelFamily, blocks_for_context,
@@ -53,6 +55,18 @@ pub(super) struct DraftSetup {
     /// The tensors of the pack the loader keeps in mapped host RAM
     /// (`DrafterPlan::host_resident_tensors`).
     pub(super) host_tensors: Vec<String>,
+    /// The rank of the card in its stage and the stage's width: the drafter pack is cut for that
+    /// width and every rank loads its own file.
+    pub(super) rank: usize,
+    pub(super) width: usize,
+}
+
+/// The token a draft round starts from: the anchor of a sequence in ring slot `ring_slot`.
+#[derive(Clone, Copy)]
+struct Anchor {
+    ring_slot: usize,
+    token: i32,
+    pos: i32,
 }
 
 /// A verify step whose context the drafter commits after its forward.
@@ -108,8 +122,8 @@ impl Glm5Draft {
             sess,
             None,
             dir,
-            0,
-            1,
+            setup.rank,
+            setup.width,
             &drafter_load_options(&setup.host_tensors),
         )?;
         let meta = detect_dflash2_meta(&arena, stream)?
@@ -137,8 +151,8 @@ impl Glm5Draft {
             rms_eps: setup.rms_eps,
             gemma_rms_norm: false,
             rope_theta,
-            tp_size: 1,
-            rank: 0,
+            tp_size: setup.width,
+            rank: setup.rank,
             kv_codec: KvCodecKind::Fp16,
             block_size: DRAFT_RING_PAGE as i32,
             total_kv_blocks: layout.blocks(),
@@ -227,17 +241,22 @@ impl Glm5Draft {
         Ok(())
     }
 
-    /// One draft round for the sequence in ring slot `ring_slot` whose anchor token sits at
-    /// position `anchor_pos`: the ids land in the engine's `d_draft_out_ids`.
+    /// One draft round for the sequence of `anchor`: the ids land in the engine's
+    /// `d_draft_out_ids`. The draft head reads the LM head of the stage, which a stage of several
+    /// cards holds in slices: `comm` is the stage's communicator the slices meet over.
     fn run_round(
         &mut self,
         sess: &Session,
+        comm: Option<&Comm>,
         lm_head: &crate::blocks::UnifiedLmHead,
-        ring_slot: usize,
-        anchor_token: i32,
-        anchor_pos: i32,
+        anchor: Anchor,
         stream: OnecatStream,
     ) -> Result<()> {
+        let Anchor {
+            ring_slot,
+            token: anchor_token,
+            pos: anchor_pos,
+        } = anchor;
         let k = self.setup.draft_steps;
         let k1 = k + 1;
         let base = usize::try_from(anchor_pos)
@@ -284,7 +303,7 @@ impl Glm5Draft {
         )?;
         self.engine.forward_draft(
             sess,
-            None,
+            comm,
             self.embed,
             lm_head,
             &self.block_table,
@@ -364,6 +383,46 @@ impl Glm5Runner {
             .as_ref()
             .and_then(|spec| spec.draft.as_ref())
             .context("this GLM stage holds no drafter")
+    }
+
+    /// The FP16 hidden states `[draft_steps, hidden]` of the mask rows the last draft round fed the
+    /// head, as raw bits: what the head picks its drafts from.
+    #[cfg(test)]
+    pub(super) fn draft_mask_hidden(&self, stream: OnecatStream) -> Result<Vec<u16>> {
+        let draft = self.draft_ref()?;
+        let hidden = draft.setup.hidden_size as usize;
+        let mut rows = vec![0u16; (draft.setup.draft_steps + 1) * hidden];
+        draft
+            .engine
+            .d_draft_hidden
+            .copy_to_host_slice(&mut rows, stream)?;
+        ops_mem::stream_sync(stream)?;
+        Ok(rows.split_off(hidden))
+    }
+
+    /// The drafts the draft head of this stage picks after `anchor` from mask rows that
+    /// `draft_mask_hidden` read, of this runner or of another one.
+    #[cfg(test)]
+    pub(super) fn drafts_from_mask_hidden(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        anchor: i32,
+        mask_hidden: &[u16],
+        stream: OnecatStream,
+    ) -> Result<Vec<i32>> {
+        let draft = self.draft_ref()?;
+        let head = self.head.as_ref().context("this GLM stage holds no head")?;
+        draft.engine.draft_head_over(
+            sess,
+            comm,
+            &head.lm_head,
+            &draft.block_table,
+            &draft.workspace,
+            anchor,
+            mask_hidden,
+            stream,
+        )
     }
 
     fn draft_mut(&mut self) -> Result<&mut Glm5Draft> {
@@ -491,6 +550,7 @@ impl Glm5Runner {
     pub(super) fn draft_from_anchor(
         &mut self,
         sess: &Session,
+        comm: Option<&Comm>,
         anchor_token: i32,
         anchor_pos: i32,
         state_slot: i32,
@@ -507,10 +567,13 @@ impl Glm5Runner {
             .context("this GLM stage holds no drafter")?;
         draft.run_round(
             sess,
+            comm,
             &head.lm_head,
-            ring_slot,
-            anchor_token,
-            anchor_pos,
+            Anchor {
+                ring_slot,
+                token: anchor_token,
+                pos: anchor_pos,
+            },
             stream,
         )
     }
@@ -518,6 +581,7 @@ impl Glm5Runner {
     pub(super) fn draft_blocking(
         &mut self,
         sess: &Session,
+        comm: Option<&Comm>,
         anchor_tokens: &[i32],
         anchor_positions: &[i32],
         state_slots: &[i32],
@@ -530,6 +594,7 @@ impl Glm5Runner {
         );
         self.draft_from_anchor(
             sess,
+            comm,
             anchor_tokens[0],
             anchor_positions[0],
             state_slots[0],
@@ -563,6 +628,7 @@ impl Glm5Runner {
     pub(super) fn draft_after_verify(
         &mut self,
         sess: &Session,
+        comm: Option<&Comm>,
         verify_tokens: &DeviceBuffer,
         verify_k: usize,
         stream: OnecatStream,
@@ -593,7 +659,17 @@ impl Glm5Runner {
             .as_mut()
             .and_then(|spec| spec.draft.as_mut())
             .context("this GLM stage holds no drafter")?;
-        draft.run_round(sess, &head.lm_head, ring_slot, anchor, anchor_pos, stream)?;
+        draft.run_round(
+            sess,
+            comm,
+            &head.lm_head,
+            Anchor {
+                ring_slot,
+                token: anchor,
+                pos: anchor_pos,
+            },
+            stream,
+        )?;
         draft.ticket(sess, &output, stream)
     }
 }

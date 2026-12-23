@@ -26,12 +26,13 @@ const BLOCKS_PP5: usize = 105_842;
 /// Blocks of the model's whole context of 1 048 576 tokens (16 per block) and the padding block.
 const FULL_CONTEXT_BLOCKS: usize = 65_537;
 /// Weights, workspace with recurrent state, and blocks of one rank of each stage of `1,2,2`:
-/// 27.85, 27.09 and 41.23 GiB of weights on cards of 32, 32 and 48 GiB. The workspace of a rank
-/// of stages 1 and 2 holds the 94 422 016 bytes of its collective group.
+/// 27.85, 27.09 and 40.92 GiB of weights on cards of 32, 32 and 48 GiB (the last stage holds half
+/// of the LM head on each of its cards). The workspace of a rank of stages 1 and 2 holds the
+/// 94 422 016 bytes of its collective group.
 const RANKS_1_2_2: [(u64, u64, usize); 3] = [
     (29_899_666_688, 1_193_943_040, 105_842),
     (29_084_478_976, 1_180_664_832, 75_317),
-    (44_268_453_120, 1_207_111_200, 81_251),
+    (43_941_346_560, 1_207_266_088, 88_321),
 ];
 
 const REFUSED_ATTENTION_HEADS: &str =

@@ -710,8 +710,9 @@ pub struct GlmHeadScratchBytes {
     pub picked: usize,
     /// The normalised stream average, `[rows, hidden]` FP16.
     pub normed: usize,
-    /// What `UnifiedLmHead` allocates for a single-device head: the last-hidden rows, the FP16
-    /// logits and the local and gathered argmax buffers.
+    /// What `UnifiedLmHead` allocates: the last-hidden rows, the FP16 logits of the rank's
+    /// vocabulary slice, the local and gathered argmax buffers of every rank and, for a head divided
+    /// over several cards, the buffer the full logits of the rows are gathered into.
     pub lm_head: usize,
 }
 
@@ -721,12 +722,25 @@ impl GlmHeadScratchBytes {
     }
 }
 
-pub fn glm_head_scratch_bytes(rows: usize, hidden: usize, vocab: usize) -> GlmHeadScratchBytes {
+/// Scratch of one rank of the last stage's head, `tp` its stage and `vocab` the whole vocabulary.
+/// The head runtime sizes the full-logit gather buffer for the same `rows`.
+pub fn glm_head_scratch_bytes(
+    rows: usize,
+    hidden: usize,
+    vocab: usize,
+    tp: &GlmTpDims,
+) -> GlmHeadScratchBytes {
+    // Local maximum values and ids of the rank, then the same two of every rank of the stage.
+    let argmax_buffers = 2 + 2 * tp.width;
+    let full_logits = if tp.width > 1 { rows * vocab * 2 } else { 0 };
     GlmHeadScratchBytes {
         quarter: rows * GLM_HC_STREAMS * 4,
         picked: rows * GLM_HC_STREAMS * hidden * 4,
         normed: rows * hidden * 2,
-        lm_head: rows * hidden * 2 + rows * vocab * 2 + 4 * rows * 4,
+        lm_head: rows * hidden * 2
+            + rows * tp.vocab_local * 2
+            + full_logits
+            + argmax_buffers * rows * 4,
     }
 }
 

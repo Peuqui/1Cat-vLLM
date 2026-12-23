@@ -19,6 +19,8 @@ mod generic_budget;
 mod glimmer_budget;
 mod glm_budget;
 #[cfg(test)]
+mod glm_c1_plan_tests;
+#[cfg(test)]
 mod glm_drafter_budget_tests;
 #[cfg(test)]
 mod glm_int8_budget_tests;

@@ -457,7 +457,7 @@ impl StageSpeculator for Glm5Runner {
     fn draft_enqueue_greedy(
         &mut self,
         sess: &Session,
-        _tp_comm: Option<&Comm>,
+        tp_comm: Option<&Comm>,
         vtoks_external: Option<&DeviceBuffer>,
         actual_b: usize,
         verify_k: usize,
@@ -476,14 +476,14 @@ impl StageSpeculator for Glm5Runner {
         if staged_ctx_count > 0 {
             self.commit_staged_context(sess, staged_ctx_count, stream)?;
         }
-        self.draft_after_verify(sess, verify_tokens, verify_k, stream)
+        self.draft_after_verify(sess, tp_comm, verify_tokens, verify_k, stream)
             .map(Some)
     }
 
     fn draft_enqueue(
         &mut self,
         sess: &Session,
-        _tp_comm: Option<&Comm>,
+        tp_comm: Option<&Comm>,
         anchor_tokens: &[i32],
         anchor_positions: &[i32],
         state_slots: &[i32],
@@ -500,6 +500,7 @@ impl StageSpeculator for Glm5Runner {
         }
         self.draft_from_anchor(
             sess,
+            tp_comm,
             anchor_tokens[0],
             anchor_positions[0],
             state_slots[0],
@@ -512,12 +513,19 @@ impl StageSpeculator for Glm5Runner {
     fn draft_block(
         &mut self,
         sess: &Session,
-        _tp_comm: Option<&Comm>,
+        tp_comm: Option<&Comm>,
         anchor_tokens: &[i32],
         anchor_positions: &[i32],
         state_slots: &[i32],
         stream: OnecatStream,
     ) -> Result<Vec<i32>> {
-        self.draft_blocking(sess, anchor_tokens, anchor_positions, state_slots, stream)
+        self.draft_blocking(
+            sess,
+            tp_comm,
+            anchor_tokens,
+            anchor_positions,
+            state_slots,
+            stream,
+        )
     }
 }

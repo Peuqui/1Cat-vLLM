@@ -81,6 +81,56 @@ fn a_sparse_mla_layer_assembles_from_two_cards() {
     check_layer(3);
 }
 
+/// The final norm and the LM head of the checkpoint (0.65 GB from one shard file) cut for one card
+/// and for two: the slices of the two are the tensors of one card, and a rank holds half the head.
+#[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR: the GLM-5.3-Flash NVFP4 checkpoint (reads the 0.65 GB head)"]
+fn the_real_lm_head_assembles_from_two_cards() {
+    let model = checkpoint();
+    let spec = parse_glm5_spec(&model).unwrap();
+    let cfg = ModelConfig::from_model_dir(&model).unwrap();
+    let store = RawSafetensorsStore::open(&model).unwrap();
+    let head_entries = |width: usize| {
+        let plan = LayerPlan::head(&cfg, &GlmTpDims::new(&cfg, width).unwrap()).unwrap();
+        let mut entries = Vec::new();
+        for phase in [Phase::Whole, Phase::Sliced] {
+            entries.extend(prepare_glm5_head_entries(&store, &spec, &plan, phase).unwrap());
+        }
+        (entries, plan)
+    };
+    let (one, _) = head_entries(1);
+    let (two, plan) = head_entries(2);
+    let by_name: HashMap<&str, &CutEntry> = two.iter().map(|e| (e.name.as_str(), e)).collect();
+    let mut names: Vec<&str> = one.iter().map(|e| e.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        ["lm_head.weight", "lm_head.weight_scale_inv", "norm.weight"]
+    );
+    for whole in &one {
+        let RankBytes::Whole(full) = &whole.bytes else {
+            panic!("{}: a stage of one card cuts nothing", whole.name);
+        };
+        let cut = by_name[whole.name.as_str()];
+        let split = plan.split_of(&whole.name).unwrap();
+        let (rows, cols) = rows_cols(&whole.shape);
+        let element = full.len() / (rows * cols);
+        let slices: Vec<Vec<u8>> = (0..2).map(|r| cut.bytes.of(r).unwrap().to_vec()).collect();
+        assert_eq!(
+            &assemble(&slices, (rows, cols), element, split, 1),
+            full,
+            "{}",
+            whole.name
+        );
+        let expected_rank_bytes = if split == TpSplit::Rows {
+            full.len() / 2
+        } else {
+            full.len()
+        };
+        assert_eq!(cut.bytes.nbytes(), expected_rank_bytes, "{}", whole.name);
+    }
+}
+
 /// Experts 0..4 of layer 5 cut for two cards. The first four experts are enough: every expert
 /// goes through the same code, and a whole layer is 2 GiB of reads from the checkpoint disk.
 #[test]

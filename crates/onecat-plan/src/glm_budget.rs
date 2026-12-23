@@ -310,7 +310,7 @@ pub(crate) fn glm_stage_budget(
     // A verify step keeps a logit row for every token of every sequence.
     let head_rows = verify_step_tokens(max_batch, mtp_steps);
     let head_bytes = if share.is_last {
-        glm_head_scratch_bytes(head_rows, model_cfg.hidden_size, model_cfg.vocab_size).total()
+        glm_head_scratch_bytes(head_rows, model_cfg.hidden_size, model_cfg.vocab_size, &tp).total()
     } else {
         0
     };

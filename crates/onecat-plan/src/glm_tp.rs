@@ -30,6 +30,9 @@ pub struct GlmTpDims {
     pub shared_inter: usize,
     /// Intermediate width of every routed expert of one rank.
     pub moe_inter: usize,
+    /// Vocabulary rows of the LM head one rank holds: the head divides by rows, so the stage that
+    /// holds it has each of its cards read a slice of the vocabulary.
+    pub vocab_local: usize,
 }
 
 impl GlmTpDims {
@@ -50,6 +53,7 @@ impl GlmTpDims {
                 "shared-expert intermediate size",
             )?,
             moe_inter: divide(cfg.moe_intermediate_size, "routed-expert intermediate size")?,
+            vocab_local: divide(cfg.vocab_size, "vocabulary")?,
         })
     }
 }
@@ -77,6 +81,7 @@ mod tests {
         let half = GlmTpDims::new(&cfg, 2).unwrap();
         assert_eq!(half.width, 2);
         assert_eq!(counts(half), (32, 32, 6144, 1024, 1024));
+        assert_eq!((whole.vocab_local, half.vocab_local), (154_880, 77_440));
     }
 
     #[test]
@@ -89,7 +94,8 @@ mod tests {
     #[test]
     fn every_dimension_a_width_does_not_divide_is_named() {
         type Field = fn(&mut ModelConfig) -> &mut usize;
-        let cases: [(Field, &str); 5] = [
+        let cases: [(Field, &str); 6] = [
+            (|c| &mut c.vocab_size, "vocabulary 63"),
             (|c| &mut c.linear_num_value_heads, "KDA value heads 63"),
             (|c| &mut c.num_attention_heads, "attention heads 63"),
             (|c| &mut c.intermediate_size, "dense intermediate size 63"),

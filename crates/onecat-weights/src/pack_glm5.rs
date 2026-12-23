@@ -20,7 +20,7 @@ use crate::glm_layer_plan::{LayerPlan, Phase};
 use crate::glm_tp_cut::{CutEntry, RankBytes};
 use crate::pack_dsv41::{compute_stage_layer_range, resolve_pp_partition};
 use crate::pack_dsv41_layers::{emit_rep_bytes, emit_rep_fp16, finalize_and_verify};
-use crate::pack_glm5_layers::{prepare_fp8_linear, prepare_glm5_layer_entries};
+use crate::pack_glm5_layers::{prepare_glm5_head_entries, prepare_glm5_layer_entries};
 use crate::pack_glm5_vision::{GlmVisionSpec, emit_vision_tensors};
 use crate::pack_qwen4::pack_qwen4_moe::{prepare_moe_or_dense_mlp, write_moe_payload_for_rank};
 use crate::pack_qwen4_aux::{packer_threads, run_ordered_pipeline, write_ranks_parallel};
@@ -268,29 +268,14 @@ pub fn pack_glm5_stage(
     }
     // The vision tower lives on stage 0 only; the planner returns nothing for the other stages.
     emit_vision_tensors(&mut writers, &store, &spec, stage, opts.checksum)?;
-    if is_last {
-        let norm_key = format!("{}.norm.weight", spec.prefix);
-        emit_rep_fp16(
-            &mut writers,
-            &store,
-            &norm_key,
-            "norm.weight",
-            opts.checksum,
-        )?;
-        for e in prepare_fp8_linear(&store, "lm_head", "lm_head")? {
-            emit_rep_bytes(
-                &mut writers,
-                &e.name,
-                &e.bytes,
-                e.dtype,
-                e.layout,
-                e.shape,
-                opts.checksum,
-            )?;
-        }
-    }
     let layers = end_layer - start_layer;
+    let head_plan = LayerPlan::head(&cfg, &dims)?;
     for phase in [Phase::Whole, Phase::Sliced] {
+        if is_last {
+            for entry in &prepare_glm5_head_entries(&store, &spec, &head_plan, phase)? {
+                emit_cut_entry(&mut writers, entry, opts.checksum)?;
+            }
+        }
         run_ordered_pipeline(
             layers,
             4,
