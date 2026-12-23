@@ -492,9 +492,11 @@ impl SM70ExecutionPlan {
         //    (`config.max_concurrency == 0` auto-sizes down from 64 only when tight VRAM would
         //    starve context or GDN prefix snapshots; explicit `--max-concurrency N` is honored).
         let first = selected_hw[0];
-        let drafter = (mtp_steps > 0)
-            .then(|| resolve_glm_drafter(config, model_cfg))
-            .flatten();
+        let drafter = if mtp_steps > 0 {
+            resolve_glm_drafter(config, model_cfg)?
+        } else {
+            None
+        };
         if let Some(drafter) = &drafter {
             drafter.check_rounds(mtp_steps)?;
         }

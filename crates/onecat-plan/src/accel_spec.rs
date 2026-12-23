@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use anyhow::Result;
 use serde::Deserialize;
 use serde_json::Value;
 use tracing::warn;
@@ -443,13 +444,15 @@ fn glm_sidecar_probe(
     probe.drafters.has_dflash2.then_some((dir, probe))
 }
 
-/// The drafter of a GLM pipeline run.
+/// The drafter of a GLM pipeline run; `None` without a drafter sidecar.
 pub(crate) fn resolve_glm_drafter(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
-) -> Option<DrafterPlan> {
-    let (dir, probe) = glm_sidecar_probe(config, model_cfg)?;
-    DrafterPlan::from_probe(dir, &probe)
+) -> Result<Option<DrafterPlan>> {
+    let Some((dir, probe)) = glm_sidecar_probe(config, model_cfg) else {
+        return Ok(None);
+    };
+    DrafterPlan::from_probe(dir, &probe).map(Some)
 }
 
 /// The pack root a drafter is looked up from.

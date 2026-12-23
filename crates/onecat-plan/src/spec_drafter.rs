@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
@@ -50,29 +51,46 @@ pub struct DrafterPlan {
 }
 
 impl DrafterPlan {
-    /// The plan of the drafter described by `probe`, found in `dir`; `None` when the manifest
-    /// carries no complete DFlash2 geometry.
-    pub(crate) fn from_probe(dir: PathBuf, probe: &OnecwPackProbe) -> Option<Self> {
-        let meta = probe.df_meta?;
-        let dim = |index: usize| usize::try_from(meta[index]).ok().filter(|&v| v > 0);
+    /// The plan of the drafter described by `probe`, found in `dir`. A manifest without a
+    /// complete DFlash2 geometry is an error that names the pack and what is wrong with it.
+    pub(crate) fn from_probe(dir: PathBuf, probe: &OnecwPackProbe) -> Result<Self> {
+        let pack = dir.display().to_string();
+        let meta = probe.df_meta.with_context(|| {
+            format!("the drafter in {pack} has no readable DFlash2 metadata (`dflash2.meta`)")
+        })?;
+        let dim = |index: usize, what: &str| {
+            usize::try_from(meta[index])
+                .ok()
+                .filter(|&v| v > 0)
+                .with_context(|| format!("the drafter in {pack} states {} {what}", meta[index]))
+        };
         let taps = usize::try_from(meta[11])
             .ok()
-            .filter(|&n| (1..=8).contains(&n))?;
+            .filter(|&n| (1..=8).contains(&n))
+            .with_context(|| {
+                format!(
+                    "the drafter in {pack} states {} taps, the planner reads 1 to 8",
+                    meta[11]
+                )
+            })?;
         let tap_layers: Vec<usize> = meta[12..12 + taps]
             .iter()
-            .map(|&layer| usize::try_from(layer).ok())
-            .collect::<Option<_>>()?;
-        Some(Self {
+            .map(|&layer| {
+                usize::try_from(layer)
+                    .with_context(|| format!("the drafter in {pack} taps layer {layer}"))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
             dir,
             arena_bytes: probe.arena_bytes,
             embedding_bytes: probe.df_embedding_bytes,
-            num_layers: dim(0)?,
-            hidden_size: dim(1)?,
-            intermediate_size: dim(2)?,
-            num_heads: dim(3)?,
-            num_kv_heads: dim(4)?,
-            head_dim: dim(5)?,
-            block_size: dim(6)?,
+            num_layers: dim(0, "layers")?,
+            hidden_size: dim(1, "hidden values")?,
+            intermediate_size: dim(2, "intermediate values")?,
+            num_heads: dim(3, "attention heads")?,
+            num_kv_heads: dim(4, "key-value heads")?,
+            head_dim: dim(5, "values per head")?,
+            block_size: dim(6, "block positions")?,
             sliding_window: meta[10].max(0),
             tap_layers,
             selector_rank: probe.df_selector_rank,
