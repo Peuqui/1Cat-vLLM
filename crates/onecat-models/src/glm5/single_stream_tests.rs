@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+// A scan of the source, not a run: that the shared layout changes no bit of a stage's output is
+// what `scratch_overlap_tests` shows (it needs the checkpoint).
+//
 // Guard of the stage scratch arena: `onecat-plan/src/scratch_layout.rs` lets buffers of different
 // phases (KDA, MLA, dense MLP, MoE) share memory, which is only sound while the layers run strictly
 // one after another on ONE stream. This test turns red when a second stream or an event appears
