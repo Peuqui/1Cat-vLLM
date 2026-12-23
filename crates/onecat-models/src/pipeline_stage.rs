@@ -56,7 +56,8 @@ pub trait PipelineStage: ModelRunner {
     fn stage_layers(&self) -> Range<usize>;
     /// Bytes of upstream handover per token (0 on the first stage or without PP).
     fn handover_recv_bytes_per_token(&self) -> usize;
-    /// Bytes received from the upstream stage for `num_tokens` tokens.
+    /// Bytes received from the upstream stage for `num_tokens` tokens. The transport sizes its
+    /// lanes from one token: `n` tokens take `n` times the bytes of one, here and on the send side.
     fn handover_recv_nbytes(&self, num_tokens: i32) -> usize;
     /// Bytes sent to the downstream stage for `num_tokens` tokens.
     fn handover_send_nbytes(&self, num_tokens: i32) -> usize;
