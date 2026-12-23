@@ -12,7 +12,7 @@
 #include <atomic>
 #include <cfloat>
 #include "comm/nvlink_comm_common.cuh"
-#include "paged_attn_common.cuh"
+#include "paged_attn_prefill_d256_v37_common.cuh"
 #include "paged_attn_prefill_d256_v37_splits.h"
 #include "runtime/internal.hpp"
 
@@ -43,56 +43,6 @@ static __device__ __forceinline__ void v37_store_half8_u4(__half* p, uint4 v) {
     const __half* s = reinterpret_cast<const __half*>(&v);
 #pragma unroll
     for (int32_t j = 0; j < 8; ++j) p[j] = s[j];
-  }
-}
-
-// 16B (8-half) XOR swizzle for [128][32] half SMEM tiles (c8 in 0..3):
-// 0-way bank conflicts for STS.128 and Q/K LDS.128 on Volta SM70.
-static __device__ __forceinline__ int32_t v37_swizzle_p8_32(int32_t row,
-                                                            int32_t c8) {
-  return c8 ^ (((row >> 1) & 3) ^ ((row >> 2) & 2));
-}
-
-// Bijective 3-bit XOR mask for [128][128] half P tile (c8 in 0..15):
-// 0-way bank conflicts on PV LDS.128 across all 8 rows r_a0 + {0..7};
-// invariant under +8 row strides so one mask serves all 4 M-tiles.
-static __device__ __forceinline__ int32_t v37_swizzle_p128_mask(int32_t row) {
-  return ((row & 1) << 2) | ((row >> 1) & 3);
-}
-
-// Exact 10-instruction SM70 branchless INT8x8 -> FP16x8 / 64.0 in [-2, 127/64].
-// FP16 exponent 0x4C00 = 16.0 has ULP = 2^-6 = 1/64, so (0x4C00 | (i8^0x80))
-// equals 18.0 + i8/64 bit-exact; subtracting 18.0 (0x4C80) yields i8/64 with
-// zero HMUL2 and zero F2F conversions. v_scale*64 <= 33,010 never overflows
-// FP16 when folded into P before PV.
-static __device__ __forceinline__ uint4 v37_unpack_int8x8_div64(uint2 r) {
-  const uint32_t wx = r.x ^ 0x80808080u;
-  const uint32_t wy = r.y ^ 0x80808080u;
-  const uint32_t c = 0x4C804C80u;
-  const half2 hc = *reinterpret_cast<const half2*>(&c);
-  const uint32_t b0 = __byte_perm(wx, 0x4C4C4C4Cu, 0x4140u);
-  const uint32_t b1 = __byte_perm(wx, 0x4C4C4C4Cu, 0x4342u);
-  const uint32_t b2 = __byte_perm(wy, 0x4C4C4C4Cu, 0x4140u);
-  const uint32_t b3 = __byte_perm(wy, 0x4C4C4C4Cu, 0x4342u);
-  const half2 h0 = __hsub2(*reinterpret_cast<const half2*>(&b0), hc);
-  const half2 h1 = __hsub2(*reinterpret_cast<const half2*>(&b1), hc);
-  const half2 h2 = __hsub2(*reinterpret_cast<const half2*>(&b2), hc);
-  const half2 h3 = __hsub2(*reinterpret_cast<const half2*>(&b3), hc);
-  return make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
-                    *reinterpret_cast<const uint32_t*>(&h1),
-                    *reinterpret_cast<const uint32_t*>(&h2),
-                    *reinterpret_cast<const uint32_t*>(&h3));
-}
-
-template <OnecatKvCodec kCodec>
-static __device__ __forceinline__ uint4 v37_unpack_kv_div(uint2 raw) {
-  if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
-    return v37_unpack_int8x8_div64(raw);
-  } else {
-    return make_uint4(e4m3x2_to_half2_div256(raw.x, 0x4140u),
-                      e4m3x2_to_half2_div256(raw.x, 0x4342u),
-                      e4m3x2_to_half2_div256(raw.y, 0x4140u),
-                      e4m3x2_to_half2_div256(raw.y, 0x4342u));
   }
 }
 
@@ -195,51 +145,6 @@ __global__ __launch_bounds__(256, 4) void sm70_v37_extract_q_head_kernel(
 // ============================================================================
 // Stage 1: Fused SM70 FlashAttention-2 128x128 D=256 (Direct Paged KV)
 // ============================================================================
-// 65,072 B <= 64 KiB dynamic SMEM -> Volta runs with 64 KiB SMEM + 64 KiB L1!
-// Q[128][256] (64 KiB) stays resident in each SM's private 64 KiB L1 while
-// K/V stream through L2 via __ldcg (bypassing L1 so Q is never evicted).
-// In FP16, staggering L1 Q prefetch to c8 == 3 (after K STS frees 2 uint4
-// quads) + stashing o30.v4..v7/o31/o32/o33 achieves STACK == 0B, LOCAL == 0B
-// across all 3 codecs (FP16, INT8, FP8) with kb == 6 overlapped KV resolution.
-
-struct __align__(16) V37Fa2D256Smem {
-  union {
-    struct {
-      __half q[2][128][32];  // 16,384 B
-      __half k[2][128][32];  // 16,384 B
-    } qk;
-    __half p[128][128];      // 32,768 B
-    float o[32][256];        // 32,768 B (4-pass FP32 epilogue)
-  } u;
-  union {
-    __half v[2][16][256];    // 16,384 B (BK=16 double-buffered V)
-    struct {
-      float o31[8][256];     //  8,192 B (stashes o31 for FP16 during QK)
-      float o33[8][256];     //  8,192 B (stashes o33 during QK + Softmax)
-    } s;
-  } v_u;
-  float o32[8][256];         //  8,192 B (stashes o32 during QK + Softmax)
-  float m_cur[128];          //    512 B
-  float l_cur[128];          //    512 B
-  float alpha[128];          //    512 B
-  union {
-    float m_tile[128][2];    //  1,024 B (Phase 2 max reduction)
-    float l_tile[128][2];    //  1,024 B (Phase 2 exp-sum reduction)
-  } ml;
-  int32_t kv_sh[128];        //    512 B (branchless paged KV slot-head indices)
-  union {
-    struct {
-      float k_sc[128];       //    512 B (INT8/FP8 K scale * kDiv * scale_log2)
-      float v_sc[128];       //    512 B (INT8/FP8 V scale * kDiv, folded in P)
-    } sc;
-    float o30_tail[4][256];  //  4,096 B (FP16 o30.v4..v7 stash during QK)
-  } extra;
-  int32_t row_kv_hi[128];    //    512 B (per-row causal/seq KV upper bound)
-  int32_t meta[12];          //     48 B (CTA-wide scalar metadata)
-};
-static_assert(sizeof(V37Fa2D256Smem) <= 65536u,
-              "V37Fa2D256Smem must fit in 64 KiB SMEM to keep 64 KiB L1");
-
 template <OnecatKvCodec kCodec>
 __global__ __launch_bounds__(256, 1) void flash_v100_v37_fa2_d256_128x128_kernel(
     const __half* __restrict__ q,
@@ -274,29 +179,9 @@ __global__ __launch_bounds__(256, 1) void flash_v100_v37_fa2_d256_128x128_kernel
       __ldg(query_start_loc + 1) - __ldg(query_start_loc + 0);
   const int32_t prefix_len = max(0, akv_init - q_len_dev);
 
-  if (tid < 128) {
-    sm.m_cur[tid] = -1e20f;
-    sm.l_cur[tid] = 0.0f;
-    const int32_t g_row = m_base_init + tid;
-    int32_t hi = 0;
-    if (g_row < m_rows) {
-      hi = is_causal ? min(akv_init, prefix_len + (g_row / gqa_ratio) + 1)
-                     : akv_init;
-    }
-    sm.row_kv_hi[tid] = hi;
-  }
-  if (tid == 0) {
-    const int32_t pblk0 =
-        (max_blocks_per_seq > 0) ? max(0, __ldg(block_table + 0)) : 0;
-    sm.meta[0] = akv_init;
-    sm.meta[2] = (pblk0 << block_size_shift) * num_kv_heads + kv_head;
-    sm.meta[3] = m_base_init;
-    sm.meta[4] = block_size_shift;
-    sm.meta[5] = (1 << block_size_shift) - 1;
-    sm.meta[6] = num_kv_heads;
-    sm.meta[7] = kv_head;
-    sm.meta[8] = max_blocks_per_seq;
-  }
+  v37_init_cta(sm, tid, m_base_init, akv_init, prefix_len, block_table, m_rows,
+               gqa_ratio, kv_head, num_kv_heads, max_blocks_per_seq,
+               block_size_shift, is_causal);
   __syncthreads();
 
   const int32_t last_valid_r = min(127, m_rows - 1 - m_base_init);
@@ -323,36 +208,8 @@ __global__ __launch_bounds__(256, 1) void flash_v100_v37_fa2_d256_128x128_kernel
   }
 
   auto resolve_kv_tile = [&](int32_t kv_t_idx) {
-    if (tid < 128) {
-      const int32_t kv_pos = (kv_t_idx << 7) + tid;
-      const int32_t akv = sm.meta[0];
-      const int32_t bsh = sm.meta[4];
-      const int32_t bmk = sm.meta[5];
-      const int32_t nhkv = sm.meta[6];
-      const int32_t kvh = sm.meta[7];
-      const int32_t maxb = sm.meta[8];
-      int32_t sh = sm.meta[2];
-      bool valid = false;
-      if (kv_pos < akv) {
-        const int32_t lblk = kv_pos >> bsh;
-        const int32_t boff = kv_pos & bmk;
-        const int32_t pblk = (lblk < maxb) ? __ldcg(block_table + lblk) : -1;
-        if (pblk >= 0) {
-          sh = ((pblk << bsh) + boff) * nhkv + kvh;
-          valid = true;
-        }
-      }
-      sm.kv_sh[tid] = sh;
-      if constexpr (kCodec != ONECAT_KV_FP16) {
-        constexpr float kScMul =
-            (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD)
-                ? 64.0f
-                : ((kCodec == ONECAT_KV_TQ4_NC) ? 1.0f : 256.0f);
-        sm.extra.sc.k_sc[tid] =
-            valid ? (__ldcg(k_scales + sh) * kScMul * scale_log2) : 0.0f;
-        sm.extra.sc.v_sc[tid] = valid ? (__ldcg(v_scales + sh) * kScMul) : 0.0f;
-      }
-    }
+    v37_resolve_kv_tile<kCodec>(sm, tid, kv_t_idx, block_table, k_scales,
+                                v_scales, scale_log2);
   };
 
   // Pre-resolve first KV tile before entering the loop (zero extra barrier).
@@ -397,7 +254,6 @@ __global__ __launch_bounds__(256, 1) void flash_v100_v37_fa2_d256_128x128_kernel
   const __half* gq_base =
       q + (static_cast<int64_t>(m_base_init + r_ld0) << 8) + (c8_ld << 3);
 
-  constexpr bool kTq4 = (kCodec == ONECAT_KV_TQ4_NC);
   // The FP16 instance needs the staggered Q prefetch on every architecture. The
   // INT8 and FP8 instances fit the 255 registers without it on Volta and keep
   // their code there; the Turing backend allocates one more value and spills to
@@ -410,43 +266,17 @@ __global__ __launch_bounds__(256, 1) void flash_v100_v37_fa2_d256_128x128_kernel
 #else
   constexpr bool kStaggerQPrefetch = kFp16;
 #endif
-  constexpr int kRowShift = kTq4 ? 7 : 8;
-  constexpr int kColShift = kTq4 ? 2 : 3;
-  constexpr int kStepInc = kTq4 ? 16 : 32;
+  using Kv = V37Kv<kCodec>;
+  using KVStorageT = typename Kv::Storage;
+  using KVLoadT = typename Kv::Raw;
+  constexpr int kRowShift = Kv::kRowShift;
+  constexpr int kColShift = Kv::kColShift;
+  constexpr int kStepInc = Kv::kStepInc;
 
-  using KVStorageT =
-      typename std::conditional<kFp16, __half, uint8_t>::type;
-  using KVLoadT = typename std::conditional<
-      kFp16, uint4,
-      typename std::conditional<kTq4, uint32_t, uint2>::type>::type;
-
-  auto ld_kv_raw = [](const KVStorageT* p) -> KVLoadT {
-    if constexpr (kFp16) {
-      return __ldcg(reinterpret_cast<const uint4*>(p));
-    } else if constexpr (kTq4) {
-      return __ldcg(reinterpret_cast<const uint32_t*>(p));
-    } else {
-      return __ldcg(reinterpret_cast<const uint2*>(p));
-    }
-  };
-  const uint32_t tq4_lut =
-      kTq4 ? static_cast<uint32_t>(onecat::tq4::kCentroidsH16[lane & 15]) : 0u;
+  auto ld_kv_raw = [](const KVStorageT* p) -> KVLoadT { return Kv::load(p); };
+  const uint32_t tq4_lut = Kv::lut(lane);
   auto to_kv_u4 = [tq4_lut](KVLoadT raw) -> uint4 {
-    if constexpr (kFp16) {
-      return raw;
-    } else if constexpr (kTq4) {
-      auto pair_u32 = [tq4_lut](uint32_t lo_nib, uint32_t hi_nib) -> uint32_t {
-        uint32_t lo = __shfl_sync(0xffffffffu, tq4_lut, lo_nib & 15u);
-        uint32_t hi = __shfl_sync(0xffffffffu, tq4_lut, hi_nib & 15u);
-        return lo | (hi << 16);
-      };
-      return make_uint4(pair_u32(raw >> 0, raw >> 4),
-                        pair_u32(raw >> 8, raw >> 12),
-                        pair_u32(raw >> 16, raw >> 20),
-                        pair_u32(raw >> 24, raw >> 28));
-    } else {
-      return v37_unpack_kv_div<kCodec>(raw);
-    }
+    return Kv::unpack(raw, tq4_lut);
   };
 
   __syncthreads();
@@ -969,21 +799,7 @@ __global__ __launch_bounds__(256, 1) void flash_v100_v37_fa2_d256_128x128_kernel
     *reinterpret_cast<float2*>(&sm.u.o[ro][cb + 4]) = make_float2(t.v6, t.v7);
   };
   auto fl_o = [&](int32_t mi_off) {
-    const int32_t r_sub = tid >> 6;
-    const int32_t col4 = tid & 63;
-#pragma unroll
-    for (int32_t p = 0; p < 8; ++p) {
-      const int32_t sr = (p << 2) + r_sub;
-      const int32_t cta_r = ((sr >> 3) << 5) + mi_off + (sr & 7);
-      const int32_t g_row = m_base + cta_r;
-      if (g_row < m_rows) {
-        __stcs(reinterpret_cast<float4*>(
-                   o_partial +
-                   (static_cast<int64_t>(split_id) * m_rows + g_row) * 256 +
-                   (col4 << 2)),
-               *reinterpret_cast<const float4*>(&sm.u.o[sr][col4 << 2]));
-      }
-    }
+    v37_flush_o(sm, tid, mi_off, m_base, m_rows, split_id, o_partial);
   };
   st_o(r_e_ep, r_e_ep + 2, c_n_ep + 0, o00);
   st_o(r_e_ep, r_e_ep + 2, c_n_ep + 32, o01);
