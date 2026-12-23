@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Tests of the aligned-canvas preprocessing against golden values that were generated once from the
-// V1 GLM image processor (CPU) on the synthetic images defined below; the `note` of
-// `preprocess_golden.json` holds the recipe.
+// Tests of the aligned-canvas preprocessing against golden values that were generated once from a
+// reference image processor (CPU) on the synthetic images defined below; the `note` of
+// `preprocess_golden.json` names it and holds the recipe.
 
 use serde_json::Value;
 
@@ -51,7 +51,7 @@ fn dim(case: &Value, key: &str) -> usize {
 }
 
 #[test]
-fn glm_plan_matches_v1_grid_and_token_count() {
+fn glm_plan_matches_the_golden_grid_and_token_count() {
     let cfg = glm_config();
     let cases = golden_cases();
     assert_eq!(cases.len(), 10);
@@ -88,7 +88,7 @@ fn glm_plan_matches_v1_grid_and_token_count() {
 }
 
 #[test]
-fn glm_canvas_matches_v1_pixels() {
+fn glm_canvas_matches_the_golden_pixels() {
     let cfg = glm_config();
     for case in &golden_cases() {
         let name = case["name"].as_str().unwrap();
