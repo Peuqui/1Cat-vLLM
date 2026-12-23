@@ -452,8 +452,8 @@ impl Glm5Runner {
         Ok(verify_k)
     }
 
-    /// Copies the first `count` rows of every tap the stage holds into the drafter's tap buffers
-    /// and projects them into its KV with the staged positions and rows.
+    /// Projects the first `count` rows of every tap the stage holds into the drafter's KV with
+    /// the staged positions and rows.
     pub(super) fn commit_staged_context(
         &self,
         sess: &Session,
@@ -465,7 +465,7 @@ impl Glm5Runner {
             .scratch
             .aux_taps()
             .context("the last stage holds no taps")?;
-        // The drafter reads the stage's own tap buffers: no copy of the first `count` rows.
+        // The drafter reads the stage's own tap buffers in place.
         let tap_buffers = (0..taps.plan().held())
             .map(|slot| taps.slot(slot))
             .collect::<Result<Vec<_>>>()?;
