@@ -23,8 +23,8 @@ use anyhow::{Context, Result, bail, ensure};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DevicePtr, Event, GraphCache, OnecatStream, PinnedBuf, Session};
 use onecat_plan::{
-    DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DraftRingLayout, GLM5_DRAFTER_EMBEDDING, KvCodecKind,
-    ModelFamily, blocks_for_context,
+    DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DraftRingLayout, GLM_DRAFTER_ENGINE_BATCH,
+    GLM5_DRAFTER_EMBEDDING, KvCodecKind, ModelFamily, blocks_for_context,
 };
 use onecat_weights::{LoadOptions, WeightArena};
 
@@ -147,12 +147,12 @@ impl Glm5Draft {
             total_kv_blocks: layout.blocks(),
             max_pos: setup.max_context,
             max_step_tokens: setup.max_step_tokens,
-            max_batch: 1,
+            max_batch: GLM_DRAFTER_ENGINE_BATCH,
             max_blocks_per_seq_cap: max_blocks,
             dummy_kv_block: layout.dummy(),
             dummy_gdn_slot: 0,
             phys_dummy_gdn_slot: 0,
-            df_max_batch: 1,
+            df_max_batch: GLM_DRAFTER_ENGINE_BATCH,
             df_steps: setup.draft_steps,
             target_layer_ids: None,
             mask_token_id: None,
