@@ -18,8 +18,8 @@ use onecat_weights::{LoadOptions, WeightArena};
 
 use super::moe::route_trace;
 use super::test_support::{
-    Gpu, activations, bind_prepacked_for, checkpoint, ensure_pack, f16_to_f32, f32s, rel_rms,
-    session, stage_comms, tp_devices, tp_pack, upload,
+    Gpu, activations, bind_prepacked_for, checkpoint, copy_path_requested, ensure_pack, f16_to_f32,
+    f32s, rel_rms, session, stage_comms, tp_devices, tp_pack, upload,
 };
 use super::{
     Glm5Exec, Glm5LayerScratch, Glm5LayerSpec, Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec,
@@ -200,10 +200,7 @@ fn run_stage(
         .map(|&device| Ok(Session::new(device)?))
         .collect::<Result<Vec<_>>>()?;
     let comms: Vec<Option<Comm>> = if width > 1 {
-        stage_comms(&sessions)?
-            .into_iter()
-            .map(Some)
-            .collect()
+        stage_comms(&sessions)?.into_iter().map(Some).collect()
     } else {
         vec![None]
     };
@@ -536,8 +533,9 @@ fn moe_in_row_chunks_stays_within_rounding_of_one_block() -> Result<()> {
             }
             // The runner's own choice is the chunk count the constants name for this size.
             // The measured sizes, spelled out here and not read from the table: V100 cuts from
-            // 3072 rows, RTX from 2048, a single card never.
-            let expected = match (architecture, two_cards, tokens) {
+            // 3072 rows, RTX from 2048, a single card and the default all-reduce path never.
+            let overlaps = two_cards && copy_path_requested();
+            let expected = match (architecture, overlaps, tokens) {
                 (ArchBackend::Sm70, true, 3072..) | (ArchBackend::Sm75, true, 2048..) => 2,
                 _ => 1,
             };

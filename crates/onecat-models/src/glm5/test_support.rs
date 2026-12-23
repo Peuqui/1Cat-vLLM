@@ -365,10 +365,15 @@ pub(crate) fn ensure_pack_for_width(
     Ok(())
 }
 
-/// The communicators of a stage; `GLM5_TEST_COPY_PATH=1` runs their all-reduces on the copy engines.
+/// Whether the card tests run their all-reduces on the copy engines (`GLM5_TEST_COPY_PATH=1`).
+pub(crate) fn copy_path_requested() -> bool {
+    std::env::var("GLM5_TEST_COPY_PATH").is_ok_and(|value| value == "1")
+}
+
+/// The communicators of a stage, on the path `copy_path_requested` names.
 pub(crate) fn stage_comms(sessions: &[Session]) -> Result<Vec<Comm>> {
     let comms = Comm::create_local_p2p(sessions)?;
-    let copy_path = std::env::var("GLM5_TEST_COPY_PATH").is_ok_and(|value| value == "1");
+    let copy_path = copy_path_requested();
     comms.iter().try_for_each(|c| c.set_copy_path(copy_path))?;
     Ok(comms)
 }

@@ -83,7 +83,8 @@ impl Glm5FeedForward {
         comm: Option<&Comm>,
         stream: OnecatStream,
     ) -> Result<()> {
-        let chunks = scratch.overlap.chunks(num_tokens, comm.is_some());
+        let copy_path = comm.is_some_and(Comm::has_copy_path);
+        let chunks = scratch.overlap.chunks(num_tokens, copy_path);
         self.forward_in_chunks(sess, scratch, num_tokens, hidden, comm, stream, chunks)
     }
 

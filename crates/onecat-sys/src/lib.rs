@@ -6,6 +6,7 @@ pub mod ffi;
 pub(crate) mod loader;
 pub mod os;
 
+use std::cell::Cell;
 use std::ffi::{CStr, CString, c_void};
 use std::ptr;
 
@@ -951,11 +952,19 @@ impl Drop for AbortCoord {
 
 pub struct Comm {
     raw: ffi::OnecatComm,
+    copy_path: Cell<bool>,
 }
 
 unsafe impl Send for Comm {}
 
 impl Comm {
+    fn from_raw(raw: ffi::OnecatComm) -> Self {
+        Self {
+            raw,
+            copy_path: Cell::new(false),
+        }
+    }
+
     pub fn create_local_p2p(sessions: &[Session]) -> Result<Vec<Self>> {
         if sessions.is_empty() {
             return Err(OnecatError::InvalidArg("sessions must not be empty".into()));
@@ -969,7 +978,7 @@ impl Comm {
                 raw_comms.as_mut_ptr(),
             )
         })?;
-        Ok(raw_comms.into_iter().map(|raw| Self { raw }).collect())
+        Ok(raw_comms.into_iter().map(Self::from_raw).collect())
     }
 
     pub fn new(
@@ -1001,7 +1010,7 @@ impl Comm {
                 &mut raw,
             )
         })?;
-        Ok(Self { raw })
+        Ok(Self::from_raw(raw))
     }
 
     #[inline]
@@ -1027,7 +1036,15 @@ impl Comm {
     /// Routes this communicator's all-reduces through the copy engines; see
     /// `onecat_comm_set_copy_path`. Every rank of the group switches at the same point.
     pub fn set_copy_path(&self, enabled: bool) -> Result<()> {
-        check(unsafe { ffi::onecat_comm_set_copy_path(self.raw, enabled) })
+        check(unsafe { ffi::onecat_comm_set_copy_path(self.raw, enabled) })?;
+        self.copy_path.set(enabled);
+        Ok(())
+    }
+
+    /// Whether `set_copy_path` sent this communicator's all-reduces to the copy engines.
+    #[inline]
+    pub fn has_copy_path(&self) -> bool {
+        self.copy_path.get()
     }
 
     /// # Safety

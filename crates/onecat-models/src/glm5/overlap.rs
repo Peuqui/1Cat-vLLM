@@ -2,33 +2,29 @@
 // 1Cat-vLLM 2.3.0 — When the MoE block of a GLM-5.3 layer is cut into row chunks so that the
 // all-reduce of one chunk runs under the experts of the next (`Glm5FeedForward::forward`).
 //
-// Why the gain is small below a few thousand rows (profile of the 2048-row MoE half on two RTX
-// 8000, measured on int7 (21.12.2026)): the stream and event dependencies work. The all-reduce of
-// chunk 0 starts within 10 us of its experts' end and runs under the first projection of chunk 1.
-// But the experts of a call read every weight of the layer whatever the row count (w13 4.7 ms at
-// 2048 rows, 3.3 ms at 1024), so the second chunk pays a weight pass of about 3.5 ms for hiding an
-// all-reduce of 3.8 ms, and the all-reduce of the last chunk (3.5 ms, bound by the PCIe Gen3 x4
-// host staging: 1 MiB per 375 us) is never hidden. The overlap pays when a chunk has enough rows
-// that the weight pass is small against its compute.
+// Only with the all-reduces on the copy engines (`Comm::has_copy_path`). The SM kernels of the
+// default path take the compute units the next chunk needs, and every cut is slower than one block
+// at every size measured (MoE 4096 rows: sm70 39.18 -> 44.75 ms, sm75 32.49 -> 34.68 ms).
 //
-// The size from which it pays was measured per architecture on the whole MoE half
-// (`moe_half_time_in_row_chunks`; two cards of one PCIe Gen3 x4 host, 1-min host load 7 to 9),
-// measured on int7 (21.12.2026), where an all-reduce of this size went over the copy engines; the
-// sizes are not measured with the SM kernels that are the default path of a host-mapped group
-// here. ms of rank 0, lower is better, one block -> two chunks:
+// Why the gain is small below a few thousand rows: the experts of a call read every weight of the
+// layer whatever the row count, so the second chunk pays a weight pass of its own for hiding the
+// all-reduce of the first, and the all-reduce of the last chunk is never hidden. The overlap pays
+// when a chunk has enough rows that the weight pass is small against its compute.
 //
-//   rows      512    1024    1536    2048    3072    4096
-//   sm70     7.53    13.40   16.83   20.61   28.29   36.08
-//    2 chunks 9.67   13.07   20.63   22.93   28.11   33.97
-//   sm75     6.97    10.01   13.32   16.74   23.99   31.12
-//    2 chunks 12.00  12.11   14.28   16.35   21.67   26.81
+// Whole MoE half (`moe_half_time_in_row_chunks`, GLM5_TEST_COPY_PATH=1) on two cards of one PCIe
+// Gen3 x4 host, ms of rank 0, median of 15 rounds, lower is better:
 //
-// On Volta two chunks lose up to 22 % at 1536 and 2048 rows and win from 3072; on Turing they win
-// from 2048 (by 2 %, 10 % at 3072). Three or four chunks are never better than two.
-// The overlap is not bit-equal to the one-block run (4e-5 to 5.5e-5 of the streams' RMS, the
-// kernels sum by the row count of a call), which the end-to-end acceptance of a model run has
-// to cover.
+//   rows          512    1024    1536    2048    3072    4096
+//   sm70 1 chunk  7.49   13.43   16.95   20.76   28.35   36.19
+//        2 chunks 8.36   13.01   20.67   22.92   28.36   34.33
+//   sm75 1 chunk  6.34    9.32   12.60   16.08   23.00   30.49
+//        2 chunks 9.09   11.04   13.24   15.30   20.70   25.52
 //
+// On Volta two chunks win 3 % at 1024 rows, lose 22 % at 1536 and 10 % at 2048, are equal at 3072
+// and win 5 % at 4096 (one threshold: the 3 % at 1024 are left); on Turing they win from 2048
+// (5 %, 10 % at 3072, 16 % at 4096). Three or four chunks are never the fastest.
+// The overlap is not bit-equal to the one-block run (the kernels sum by the row count of a call;
+// `moe_in_row_chunks_stays_within_rounding_of_one_block` bounds the difference).
 //
 // A chunk never reaches the skinny decode route of the expert kernels (and with it the split of
 // that route into two halves): the smallest chunk has half of the smallest overlapped block,
@@ -38,27 +34,23 @@
 // projections that collapse the streams run over all rows, then the attention runs per row chunk
 // and the all-reduce of a chunk's output rows runs under the attention of the next chunk. Rows of
 // the attention are independent. What can make them depend on the chunk is the choice of a GEMM
-// variant by the row count (measured on int7 (21.12.2026): on Volta the GEMM algorithm is fixed,
-// on Turing cuBLAS' heuristic for the FP8 projections is the same for chunks of 512, 1024 and 1536
-// rows and not for 384, 640, 704 and 768, hence `ATTENTION_ROW_ALIGN`) and the windows of the KDA
-// chunk kernel, which start at the first row of a call. Bit equality of the cut to the one-block
-// run was measured on int7, with the recurrent KDA kernel and its GEMMs; with the kernels of this
-// tree it is to be proven on the cards
-// (`the_attention_of_a_kda_layer_in_row_chunks_is_bit_equal`).
+// variant by the row count (on Volta the GEMM algorithm is fixed, on Turing cuBLAS' heuristic for
+// the FP8 projections is the same for chunks of 512, 1024 and 1536 rows and not for 384, 640, 704
+// and 768, hence `ATTENTION_ROW_ALIGN`). The cut is bit-equal to the one-block run on both
+// architectures (`the_attention_of_a_kda_layer_in_row_chunks_is_bit_equal`).
 //
-// An MLA layer is not cut: on int7 its output was not bit-equal to the one-block run for any cut,
-// on either architecture, even in the rows of the first chunk (6e-4 to 2.4e-3 of what the layer
-// adds; a repeat of the same cut was bit-equal).
+// An MLA layer is not cut: its output was not bit-equal to the one-block run for any cut, on
+// either architecture, even in the rows of the first chunk (6e-4 to 2.4e-3 of what the layer adds;
+// a repeat of the same cut was bit-equal).
 //
-// Whole KDA attention half (collapse, attention, all-reduce, expand), ms of rank 0, lower is
-// better, one block -> 2 / 3 / 4 chunks, measured on int7 (21.12.2026), all-reduce over the copy
-// engines (V100 at 1-min host load 8.1 to 8.8, RTX 8000 at 1.8 to 3.7):
+// Whole KDA attention half (`attention_half_time_of_a_kda_layer_in_row_chunks`, same setup), ms of
+// rank 0, one block -> 2 / 3 / 4 chunks:
 //
-//   rows        1024               2048               3072               4096
-//   sm70    7.25 6.62 7.06 9.95  13.37 11.68 12.12 12.09  19.35 16.93 16.55 16.70  25.59 21.96 21.58 21.36
-//   sm75    6.92 6.06 6.40 9.44  12.88 11.00 11.03 10.86  18.87 15.92 15.54 15.34  25.05 20.90 20.19 19.69
-//
-// A chunk of 1024 rows or more gains; 512 rows (the fourth chunk of 2048) cost more than they hide.
+//   rows  sm70                             sm75
+//   1024   7.69 ->  7.01 /  7.05 /  6.99     8.39 ->  7.26 /  7.26 /  7.26
+//   2048  14.46 -> 12.18 / 12.21 / 12.49    15.97 -> 13.32 / 13.32 / 12.73
+//   3072  21.03 -> 17.70 / 17.30 / 17.33    23.55 -> 19.27 / 18.36 / 18.35
+//   4096  27.87 -> 23.08 / 22.80 / 22.31    31.27 -> 25.29 / 23.33 / 23.29
 
 use anyhow::{Result, bail};
 use onecat_ops::device_query;
@@ -117,15 +109,15 @@ impl Glm5Overlap {
     }
 
     /// Row chunks of the attention of a KDA layer over `num_tokens` rows: 1 below the measured
-    /// size, without a collective, for anything but one plain sequence (`Glm5Batch`), and for a
+    /// size, without the copy path, for anything but one plain sequence (`Glm5Batch`), and for a
     /// row count that is no multiple of `ATTENTION_ROW_ALIGN`; else two at the least.
     pub(super) fn kda_attention_chunks(
         self,
         num_tokens: i32,
         one_plain_sequence: bool,
-        has_comm: bool,
+        copy_path: bool,
     ) -> i32 {
-        if !(has_comm && one_plain_sequence)
+        if !(copy_path && one_plain_sequence)
             || num_tokens < self.attention_min_tokens
             || num_tokens % ATTENTION_ROW_ALIGN != 0
         {
@@ -139,10 +131,10 @@ impl Glm5Overlap {
         Self::for_architecture(architecture_of(device_id)?)
     }
 
-    /// Row chunks of a MoE block of `num_tokens` rows: 1 below the measured size and without a
-    /// collective (a stage of one card).
-    pub(super) fn chunks(self, num_tokens: i32, has_comm: bool) -> i32 {
-        if has_comm && num_tokens >= self.min_tokens {
+    /// Row chunks of a MoE block of `num_tokens` rows: 1 below the measured size and unless the
+    /// stage's all-reduces run on the copy engines.
+    pub(super) fn chunks(self, num_tokens: i32, copy_path: bool) -> i32 {
+        if copy_path && num_tokens >= self.min_tokens {
             OVERLAP_CHUNKS
         } else {
             1
@@ -238,7 +230,7 @@ mod tests {
         assert_eq!(turing.chunks(1024, true), 1);
         assert_eq!(turing.chunks(2047, true), 1);
         assert_eq!(turing.chunks(2048, true), 2);
-        // A stage of one card has no collective to hide.
+        // One card, or all-reduces on the compute units: one block.
         assert_eq!(volta.chunks(4096, false), 1);
         // Decode and verification rows stay one block.
         assert_eq!(volta.chunks(8, true), 1);
@@ -284,8 +276,8 @@ mod tests {
             assert_eq!(stage.kda_attention_chunks(3072, true, true), 3);
             assert_eq!(stage.kda_attention_chunks(4096, true, true), 4);
             assert_eq!(stage.kda_attention_chunks(8192, true, true), 4);
-            // Below 1024 rows, with no collective, for several sequences or a KDA replay, and for
-            // a row count that is no multiple of 512: one block.
+            // Below 1024 rows, without the copy path, for several sequences or a KDA replay, and
+            // for a row count that is no multiple of 512: one block.
             assert_eq!(stage.kda_attention_chunks(512, true, true), 1);
             assert_eq!(stage.kda_attention_chunks(2048, true, false), 1);
             assert_eq!(stage.kda_attention_chunks(2048, false, true), 1);

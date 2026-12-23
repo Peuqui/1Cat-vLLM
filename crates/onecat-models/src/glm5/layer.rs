@@ -418,7 +418,7 @@ impl Glm5Layer {
             Glm5Attention::Kda(_) => scratch.overlap.kda_attention_chunks(
                 batch.num_tokens,
                 batch.is_one_plain_sequence(),
-                comm.is_some(),
+                comm.is_some_and(Comm::has_copy_path),
             ),
             Glm5Attention::Mla(_) => 1,
         };
