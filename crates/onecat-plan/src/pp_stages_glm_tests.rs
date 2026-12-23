@@ -89,6 +89,10 @@ fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
             .all(|s| s.num_kv_blocks.is_some_and(|b| b >= BLOCKS_4096))
     );
     assert!(plan.to_string().contains(SUMMARY_STAGE));
+    // The plan names the head of the pack, which is MXFP8 and not FP16.
+    let head = &plan.accel.lm_head;
+    assert_eq!(head.policy, crate::LmHeadAccelPolicy::Fp8LmHead);
+    assert!(head.reason.contains("MXFP8"), "{}", head.reason);
     assert!(plan.to_string().contains("<- bottleneck"));
 }
 
