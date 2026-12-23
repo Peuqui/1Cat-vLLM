@@ -31,6 +31,9 @@ mod glm_scratch_layout_tests;
 mod glm_scratch_steps;
 #[cfg(test)]
 mod glm_scratch_steps_tests;
+mod glm_split_scratch;
+#[cfg(test)]
+mod glm_split_scratch_tests;
 #[cfg(test)]
 mod glm_step_budget_tests;
 mod glm_tp;
@@ -121,6 +124,7 @@ pub use glm_scratch::{
     indexer_row_width, indexer_scores_bytes, indexer_scratch_bytes, indexer_topk_pools,
     kda_bfg_width, kda_scratch_bytes, mla_scratch_bytes, mlp_scratch_bytes, moe_scratch_bytes,
 };
+pub use glm_split_scratch::{GlmScratchBytes, GlmSplitScratchLayout, glm_split_rows};
 pub use glm_tp::GlmTpDims;
 pub use glm_weights::{
     GLM5_DRAFTER_EMBEDDING, GLM5_DRAFTER_SIDECAR, GlmPackedTensor, ONECW_TENSOR_ALIGN,

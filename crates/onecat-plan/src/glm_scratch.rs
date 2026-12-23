@@ -632,12 +632,13 @@ impl GlmStageScratchBytes {
 
     fn layout_of(&self, share: bool) -> GlmStageScratchLayout {
         let mut persistent = PersistentScratch::new();
+        // First: the streams sit at the same place in every partition (`glm_split_scratch.rs`).
+        let streams = persistent.place("streams", self.streams);
         let hc = self
             .hc
             .place(&mut |name, bytes, _| persistent.place(name, bytes));
         let block_in = persistent.place("block_in", self.block_row);
         let block_out = persistent.place("block_out", self.block_row);
-        let streams = persistent.place("streams", self.streams);
         // The projected rows wait for the scatter, after the layers' memory was reused: no sharing.
         let vision_persistent = self
             .vision
