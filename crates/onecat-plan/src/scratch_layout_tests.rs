@@ -106,8 +106,8 @@ fn glm_stage_scratch_shares_memory_only_between_buffers_never_alive_together() {
     }
 }
 
-/// The old total was the sum of every buffer; the layout is smaller as soon as a stage holds two
-/// kinds of attention or FFN, which is what gives the KV cache its memory back.
+/// The layout is smaller than the sum of its buffers as soon as a stage holds two kinds of
+/// attention or FFN, which is what leaves that memory to the KV cache.
 #[test]
 fn glm_stage_scratch_is_smaller_than_the_sum_of_its_buffers() {
     let cfg = glm_config().unwrap();

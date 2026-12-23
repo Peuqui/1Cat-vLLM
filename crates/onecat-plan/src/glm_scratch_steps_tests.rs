@@ -51,7 +51,7 @@ fn buffers_of_one_phase_share_memory_only_in_different_steps() {
     assert_eq!(layout.total(), 1024 + 512);
 }
 
-/// A buffer without steps is alive in all of them: the old behaviour of a phase group.
+/// A buffer without steps is alive in all of them, so no buffer of its phase shares its memory.
 #[test]
 fn a_buffer_without_steps_gets_memory_of_its_own_in_its_phase() {
     let phase = ScratchPhase(0);

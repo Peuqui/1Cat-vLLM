@@ -619,6 +619,7 @@ impl GlmStageScratchBytes {
 
     /// The same buffers, none of them sharing memory with another: the reference the tests run the
     /// shared layout against (the results must be bit for bit the same).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn layout_disjoint(&self) -> GlmStageScratchLayout {
         self.layout_of(false)
     }
