@@ -140,7 +140,7 @@ struct Rng {
   }
 };
 
-// Exact E8M0 -> FP32 as the packer wrote it before the byte format:
+// Exact E8M0 -> FP32, the reference for the byte scales:
 // 2^(e - 127), the subnormal 2^-127 for e == 0, NaN for e == 255.
 float e8m0_to_f32_host(uint8_t e) {
   const uint32_t bits =
