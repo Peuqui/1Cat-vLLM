@@ -4,7 +4,11 @@
 // `ONECAT_LAYOUT_FP8_MX32` keeps the E8M0 scale of every 1 x 32 block as one
 // exponent byte (scale = 2^(e - 127)); `ONECAT_LAYOUT_FP8_BLOCK32` with block 1
 // x 32 reads the same scales as FP32. Both layouts go through `onecat_gemm_fp8`
-// and must give identical FP16 output bytes:
+// and must give identical FP16 output bytes wherever they run the same kernel.
+// The direct path of two rows or more does not: the tensor-core GEMM
+// (fp8_dense_tc.h) reads FP32 scales only. There every row of a byte-scale call
+// must have the bytes of a call of that row alone, whose kernel the layouts
+// share:
 //
 //   T1  every E8M0 value 0..255 (2^-127 subnormal, 2^127, NaN) at M = 1 and
 //       M = 64
@@ -278,6 +282,49 @@ std::vector<__half> check_equal(const Ctx& c, const Weight& w,
   return byte;
 }
 
+// Whether the FP32-scale layout may take the tensor-core GEMM where the byte
+// scales keep the GEMV: M >= 2 on the direct path (M <= 16 or no workspace).
+bool layouts_may_differ(const GemmArgs& a) {
+  return a.m >= 2 && (a.m <= 16 || a.workspace == nullptr);
+}
+
+// Every row of a byte-scale call against a call of that row alone, byte for
+// byte; returns the output of the call. Outputs whose sum leaves the FP32 range
+// (a scale of 2^126 or 2^127) only have to be non-finite in both: whether it
+// ends as an infinity or as Inf - Inf = NaN depends on how the products are
+// grouped, which the kernels of one row and of several do not share.
+std::vector<__half> check_rows_alone(const Ctx& c, const Weight& w,
+                                     const std::vector<__half>& input,
+                                     const GemmArgs& a, const char* label) {
+  const size_t count = static_cast<size_t>(a.m) * w.n;
+  DevBuf d_out(c.sess, count * sizeof(__half));
+  MUST_OK(run_gemm(c, w, true, a, d_out));
+  const auto out = download<__half>(c, d_out, count);
+  DevBuf d_row_out(c.sess, static_cast<size_t>(w.n) * sizeof(__half));
+  size_t diff = 0;
+  for (int r = 0; r < a.m; ++r) {
+    const auto begin = input.begin() + static_cast<size_t>(r) * w.k;
+    DevBuf d_row = make_dev(c, std::vector<__half>(begin, begin + w.k));
+    GemmArgs row = a;
+    row.m = 1;
+    row.input = &d_row;
+    MUST_OK(run_gemm(c, w, true, row, d_row_out));
+    const auto alone = download<__half>(c, d_row_out, w.n);
+    for (int j = 0; j < w.n; ++j) {
+      const __half batched = out[static_cast<size_t>(r) * w.n + j];
+      const bool overflowed = !std::isfinite(__half2float(alone[j])) &&
+                              !std::isfinite(__half2float(batched));
+      diff += !overflowed &&
+              std::memcmp(&alone[j], &batched, sizeof(__half)) != 0;
+    }
+  }
+  EXPECT(diff == 0, "%s: %zu of %zu outputs differ from their row alone", label,
+         diff, count);
+  std::printf("[%s] %-46s %zu outputs identical to their row alone\n",
+              diff == 0 ? " OK " : "FAIL", label, count);
+  return out;
+}
+
 // Both paths accumulate in FP32 and round to FP16 at the end: the decode
 // kernels multiply the E4M3 code, its power-of-two scale and the FP16 input in
 // FP32, the prefill path dequantises the weight to FP16 (exact for a scale of
@@ -303,7 +350,7 @@ void check_reference(const Weight& w, int m, const std::vector<__half>& input,
   for (int i = 0; i < 96; ++i)
     cols.push_back(static_cast<int>(rng.next() % w.n));
   // Results at an edge scale (NaN, 2^127) are not comparable in FP16; they are
-  // covered by the byte equality of the two layouts.
+  // covered by the byte comparisons.
   const auto comparable = [](double v) {
     return std::isfinite(v) && std::fabs(v) <= 6.0e4;
   };
@@ -438,7 +485,10 @@ void test_glm_shapes(const Ctx& c) {
           const std::string label =
               std::string(s.name) + " M=" + std::to_string(m) +
               (with_ws ? " ws" : " direct") + (with_bias ? " bias" : "");
-          const auto out = check_equal(c, w, a, label.c_str());
+          const auto out =
+              layouts_may_differ(a)
+                  ? check_rows_alone(c, w, input, a, label.c_str())
+                  : check_equal(c, w, a, label.c_str());
           if (with_ws == 0 && with_bias == 1 && (m == 1 || m == 7)) {
             check_reference(w, m, input, &bias, out, label.c_str());
           }
