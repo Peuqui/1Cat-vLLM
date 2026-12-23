@@ -169,12 +169,20 @@ fn planned_workspaces_give_the_streams_of_large_workspaces() -> Result<()> {
     Ok(())
 }
 
-/// Every workspace is handed to its block at half its planned size, followed by a guard of the
-/// whole planned size: the kernels cut their work up, and one that is handed more than its slot
-/// writes into the guard.
+/// Every workspace is followed by a guard of its whole planned size. Handed half the planned size
+/// the kernels cut their work up, and one that is handed more than its slot writes into the guard;
+/// handed the planned size, as in serving, none needs a byte behind it.
 #[test]
 #[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR"]
 fn no_block_writes_past_the_workspace_it_is_handed() -> Result<()> {
+    for divisor in [2, 1] {
+        guarded_step(divisor)?;
+    }
+    Ok(())
+}
+
+/// A step of 1024 rows with every workspace handed `1 / divisor` of its planned size.
+fn guarded_step(divisor: usize) -> Result<()> {
     const PATTERN: u8 = 0xA5;
     let sess = session()?;
     let stream = sess.compute_stream();
@@ -186,8 +194,8 @@ fn no_block_writes_past_the_workspace_it_is_handed() -> Result<()> {
         |spec, layers| {
             let mut plan = plan_of(spec, layers);
             let planned = plan.bytes;
-            let half = |bytes: usize| (bytes / 2).next_multiple_of(SCRATCH_ALIGN);
-            map_workspaces(&mut plan.bytes, |bytes| half(bytes) + bytes);
+            let handed = |bytes: usize| (bytes / divisor).next_multiple_of(SCRATCH_ALIGN);
+            map_workspaces(&mut plan.bytes, |bytes| handed(bytes) + bytes);
             let mut layout = plan.bytes.layout_disjoint();
             let slots = &mut layout.slots;
             for (name, slot, bytes) in [
@@ -197,7 +205,7 @@ fn no_block_writes_past_the_workspace_it_is_handed() -> Result<()> {
                 ("moe", &mut slots.moe.workspace, planned.moe.workspace),
             ] {
                 assert!(bytes > 0, "{name}: the stage has no such workspace");
-                slot.bytes = half(bytes);
+                slot.bytes = handed(bytes);
                 let offset = slot.offset + slot.bytes;
                 guards
                     .borrow_mut()
@@ -217,7 +225,10 @@ fn no_block_writes_past_the_workspace_it_is_handed() -> Result<()> {
                 let view = scratch.arena.view(guard)?;
                 let bytes = copy_out(&sess, view.ptr(), guard.bytes)?;
                 let first = bytes.iter().position(|&b| b != PATTERN);
-                assert_eq!(first, None, "{name}: written behind its workspace");
+                assert_eq!(
+                    first, None,
+                    "{name} at 1/{divisor}: written behind its workspace"
+                );
             }
             Ok(())
         },
