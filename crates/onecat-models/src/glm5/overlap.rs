@@ -29,9 +29,36 @@
 // kernels sum by the row count of a call), which the end-to-end acceptance of a model run has
 // to cover.
 //
+//
 // A chunk never reaches the skinny decode route of the expert kernels (and with it the split of
 // that route into two halves): the smallest chunk has half of the smallest overlapped block,
 // above `nvfp4_skinny_max_tokens` (`an_overlapped_chunk_is_above_the_skinny_route`).
+//
+// The attention of a KDA layer is cut the same way (`Glm5Layer::forward_attention`): the
+// projections that collapse the streams run over all rows, then the attention runs per row chunk
+// and the all-reduce of a chunk's output rows runs under the attention of the next chunk. Rows of
+// the attention are independent. What can make them depend on the chunk is the choice of a GEMM
+// variant by the row count (measured on int7 (21.12.2026): on Volta the GEMM algorithm is fixed,
+// on Turing cuBLAS' heuristic for the FP8 projections is the same for chunks of 512, 1024 and 1536
+// rows and not for 384, 640, 704 and 768, hence `ATTENTION_ROW_ALIGN`) and the windows of the KDA
+// chunk kernel, which start at the first row of a call. Bit equality of the cut to the one-block
+// run was measured on int7, with the recurrent KDA kernel and its GEMMs; with the kernels of this
+// tree it is to be proven on the cards
+// (`the_attention_of_a_kda_layer_in_row_chunks_is_bit_equal`).
+//
+// An MLA layer is not cut: on int7 its output was not bit-equal to the one-block run for any cut,
+// on either architecture, even in the rows of the first chunk (6e-4 to 2.4e-3 of what the layer
+// adds; a repeat of the same cut was bit-equal).
+//
+// Whole KDA attention half (collapse, attention, all-reduce, expand), ms of rank 0, lower is
+// better, one block -> 2 / 3 / 4 chunks, measured on int7 (21.12.2026), all-reduce over the copy
+// engines (V100 at 1-min host load 8.1 to 8.8, RTX 8000 at 1.8 to 3.7):
+//
+//   rows        1024               2048               3072               4096
+//   sm70    7.25 6.62 7.06 9.95  13.37 11.68 12.12 12.09  19.35 16.93 16.55 16.70  25.59 21.96 21.58 21.36
+//   sm75    6.92 6.06 6.40 9.44  12.88 11.00 11.03 10.86  18.87 15.92 15.54 15.34  25.05 20.90 20.19 19.69
+//
+// A chunk of 1024 rows or more gains; 512 rows (the fourth chunk of 2048) cost more than they hide.
 
 use anyhow::{Result, bail};
 use onecat_ops::device_query;
@@ -45,26 +72,66 @@ pub(super) const OVERLAP_CHUNKS: i32 = 2;
 const OVERLAP_MIN_TOKENS: [(ArchBackend, i32); 2] =
     [(ArchBackend::Sm70, 3072), (ArchBackend::Sm75, 2048)];
 
+/// The most row chunks the attention of a KDA layer is cut into: the size of the chunk bounds the
+/// layer scratch keeps (`Glm5LayerScratch`).
+pub(super) const MAX_ATTENTION_CHUNKS: usize = 4;
+
+/// The rows a step is a multiple of when its attention is cut, and every chunk but the last with
+/// it: the chunk sizes for which the GEMM variant of the projections did not change (header).
+const ATTENTION_ROW_ALIGN: i32 = 512;
+
+/// From how many rows of a step the attention of a KDA layer is cut, per architecture of the
+/// stage, measured like `OVERLAP_MIN_TOKENS`
+/// (`attention_half_time_of_a_kda_layer_in_row_chunks`). It is also the size a chunk has when
+/// there are more than two.
+const ATTENTION_MIN_TOKENS: [(ArchBackend, i32); 2] =
+    [(ArchBackend::Sm70, 1024), (ArchBackend::Sm75, 1024)];
+
 /// The decision of one stage, made once when it loads. Every rank of a stage must make the same
 /// one, or their all-reduces do not match and hang: `require_uniform_architecture` guarantees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Glm5Overlap {
     min_tokens: i32,
+    attention_min_tokens: i32,
 }
 
 impl Glm5Overlap {
     /// The decision for a stage that runs on `architecture`.
     pub fn for_architecture(architecture: ArchBackend) -> Result<Self> {
-        let Some(&(_, min_tokens)) = OVERLAP_MIN_TOKENS
+        let moe = OVERLAP_MIN_TOKENS
             .iter()
-            .find(|(measured, _)| *measured == architecture)
-        else {
+            .find(|(measured, _)| *measured == architecture);
+        let attention = ATTENTION_MIN_TOKENS
+            .iter()
+            .find(|(measured, _)| *measured == architecture);
+        let (Some(&(_, min_tokens)), Some(&(_, attention_min_tokens))) = (moe, attention) else {
             bail!(
-                "the MoE overlap of a GLM stage is measured on sm70 and sm75, not on {}",
+                "the overlap of a GLM stage is measured on sm70 and sm75, not on {}",
                 architecture.arch_name()
             );
         };
-        Ok(Self { min_tokens })
+        Ok(Self {
+            min_tokens,
+            attention_min_tokens,
+        })
+    }
+
+    /// Row chunks of the attention of a KDA layer over `num_tokens` rows: 1 below the measured
+    /// size, without a collective, for anything but one plain sequence (`Glm5Batch`), and for a
+    /// row count that is no multiple of `ATTENTION_ROW_ALIGN`; else two at the least.
+    pub(super) fn kda_attention_chunks(
+        self,
+        num_tokens: i32,
+        one_plain_sequence: bool,
+        has_comm: bool,
+    ) -> i32 {
+        if !(has_comm && one_plain_sequence)
+            || num_tokens < self.attention_min_tokens
+            || num_tokens % ATTENTION_ROW_ALIGN != 0
+        {
+            return 1;
+        }
+        (num_tokens / self.attention_min_tokens).clamp(2, MAX_ATTENTION_CHUNKS as i32)
     }
 
     /// The decision for the stage on the card `device_id`.
@@ -81,6 +148,19 @@ impl Glm5Overlap {
             1
         }
     }
+}
+
+/// The row ranges `(first row, rows)` of `chunks` chunks of `num_tokens` rows, every chunk but the
+/// last a multiple of `ATTENTION_ROW_ALIGN` (so also of the 64 rows of the KDA kernel's blocks).
+/// Fewer ranges come back when the rows run out.
+pub(super) fn row_ranges(num_tokens: i32, chunks: i32) -> Vec<(i32, i32)> {
+    let per_chunk = (num_tokens + chunks - 1) / chunks;
+    let per_chunk =
+        (per_chunk + ATTENTION_ROW_ALIGN - 1) / ATTENTION_ROW_ALIGN * ATTENTION_ROW_ALIGN;
+    (0..num_tokens)
+        .step_by(per_chunk as usize)
+        .map(|first| (first, per_chunk.min(num_tokens - first)))
+        .collect()
 }
 
 fn architecture_of(device_id: i32) -> Result<ArchBackend> {
@@ -162,6 +242,55 @@ mod tests {
         assert_eq!(volta.chunks(4096, false), 1);
         // Decode and verification rows stay one block.
         assert_eq!(volta.chunks(8, true), 1);
+    }
+
+    #[test]
+    fn the_row_ranges_cover_the_rows_in_aligned_chunks() {
+        assert_eq!(row_ranges(2048, 2), [(0, 1024), (1024, 1024)]);
+        // 683 rows a chunk round up to 1024: two chunks are enough.
+        assert_eq!(row_ranges(2048, 3), [(0, 1024), (1024, 1024)]);
+        assert_eq!(row_ranges(3072, 3), [(0, 1024), (1024, 1024), (2048, 1024)]);
+        assert_eq!(row_ranges(2560, 2), [(0, 1536), (1536, 1024)]);
+        // The rows run out before the chunks do.
+        assert_eq!(row_ranges(100, 4), [(0, 100)]);
+        assert_eq!(row_ranges(3, 2), [(0, 3)]);
+        for tokens in [1, 63, 512, 1000, 2048, 2560, 4096, 4097] {
+            for chunks in 1..=MAX_ATTENTION_CHUNKS as i32 {
+                let ranges = row_ranges(tokens, chunks);
+                assert!(ranges.len() <= chunks as usize);
+                let mut next = 0;
+                for &(first, rows) in &ranges {
+                    assert_eq!(first, next);
+                    assert!(rows > 0);
+                    assert!(first % ATTENTION_ROW_ALIGN == 0);
+                    // Every chunk of a multiple of the alignment is one itself.
+                    assert!(tokens % ATTENTION_ROW_ALIGN != 0 || rows % ATTENTION_ROW_ALIGN == 0);
+                    next = first + rows;
+                }
+                assert_eq!(next, tokens);
+            }
+        }
+    }
+
+    #[test]
+    fn the_attention_is_cut_from_the_measured_size_in_aligned_steps() {
+        for architecture in [ArchBackend::Sm70, ArchBackend::Sm75] {
+            let stage = Glm5Overlap::for_architecture(architecture).unwrap();
+            // The 1024 rows of a short-prompt chunk in two chunks of 512, the 2048 rows of a
+            // prefill chunk in two of 1024, 3072 in three, 4096 in four, and never more.
+            assert_eq!(stage.kda_attention_chunks(1024, true, true), 2);
+            assert_eq!(stage.kda_attention_chunks(1536, true, true), 2);
+            assert_eq!(stage.kda_attention_chunks(2048, true, true), 2);
+            assert_eq!(stage.kda_attention_chunks(3072, true, true), 3);
+            assert_eq!(stage.kda_attention_chunks(4096, true, true), 4);
+            assert_eq!(stage.kda_attention_chunks(8192, true, true), 4);
+            // Below 1024 rows, with no collective, for several sequences or a KDA replay, and for
+            // a row count that is no multiple of 512: one block.
+            assert_eq!(stage.kda_attention_chunks(512, true, true), 1);
+            assert_eq!(stage.kda_attention_chunks(2048, true, false), 1);
+            assert_eq!(stage.kda_attention_chunks(2048, false, true), 1);
+            assert_eq!(stage.kda_attention_chunks(2100, true, true), 1);
+        }
     }
 
     #[test]

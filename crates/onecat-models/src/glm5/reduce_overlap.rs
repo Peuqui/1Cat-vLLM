@@ -9,12 +9,13 @@
 // (`block_out_is_persistent_and_shares_no_byte`, `onecat-plan/src/glm_scratch_steps_tests.rs`),
 // and the compute of chunk B uses the scratch of its phase and the rows of chunk B.
 //
-// The MoE block uses it (`forward_in_chunks`: the experts of chunk B). A chunk's sum is started
-// with `start_reduce` as soon as its rows are written, and `finish_reduce` waits for all of them
-// before the rows are read.
+// Two blocks use it: the MoE block (`forward_in_chunks`: the experts of chunk B) and the
+// attention of a KDA layer (`Glm5Layer::forward_attention_in_chunks`: the attention of chunk B).
+// Both start the sum of a chunk with `start_reduce` as soon as its rows are written and wait for
+// all of them with `finish_reduce` before the rows are read.
 //
-// Whether the sum leaves the compute units to the experts depends on the collective's path. On a
-// host-mapped PCIe group the SM kernels occupy the card while they move the data; the copy path
+// Whether the sum leaves the compute units to the next chunk depends on the collective's path. On
+// a host-mapped PCIe group the SM kernels occupy the card while they move the data; the copy path
 // (`--comm-copy-path`) moves it with the copy engines and only sums on the SMs.
 
 use anyhow::Result;

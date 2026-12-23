@@ -9,8 +9,11 @@
 
 use anyhow::{Result, bail};
 use onecat_ops::comm as ops_comm;
-use onecat_ops::ssm::KdaChunkCount;
-use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, DeviceView, OnecatDtype, OnecatStream, Session};
+use onecat_ops::mem as ops_mem;
+use onecat_ops::ssm::{self as ops_ssm, KdaChunkCount};
+use onecat_ops::{
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, DeviceView, OnecatDtype, OnecatStream, Session,
+};
 use onecat_plan::{
     GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, GlmStageScratchSlots, GlmTpDims,
     INDEXER_SCORES_BUDGET_BYTES, IndexerOwned, LayerKind, ModelConfig, glm_stage_scratch_bytes,
@@ -18,8 +21,8 @@ use onecat_plan::{
 use onecat_weights::WeightArena;
 
 use super::feed_forward::Glm5FeedForward;
-use super::overlap::Glm5Overlap;
-use super::reduce_overlap::Glm5ReduceHandoff;
+use super::overlap::{Glm5Overlap, MAX_ATTENTION_CHUNKS, row_ranges};
+use super::reduce_overlap::{self, Glm5ReduceHandoff};
 use super::spec_state::KdaReplayRows;
 use super::{
     Glm5Exec, Glm5HcScratch, Glm5HcSpec, Glm5HyperConn, Glm5KdaBatch, Glm5KdaLayer, Glm5KdaScratch,
@@ -98,6 +101,34 @@ impl Glm5Batch {
             chunks: self.kda_chunks,
             replay: self.kda_replay,
         }
+    }
+
+    /// Whether the attention may be cut into row chunks: one sequence, no KDA replay, so the rows
+    /// of the step are one run of that sequence and a chunk is a shorter run of it.
+    pub(super) fn is_one_plain_sequence(&self) -> bool {
+        self.num_seqs == 1 && self.kda_replay.is_none()
+    }
+
+    /// The rows `first..first + rows` of a batch of one sequence as a batch of their own: the
+    /// sequence goes on where the rows before them left it (the KDA state, the KV cache and the
+    /// positions carry it), as in a prefill split into engine chunks. `query_start_loc` is the
+    /// `[0, rows]` of that chunk. A step whose KDA chunk kernel has chunks to compute counts them
+    /// again for the rows of the chunk; a step without keeps every token on the recurrent kernel.
+    fn rows(&self, first: i32, rows: i32, query_start_loc: DevicePtr) -> Result<Self> {
+        let offset = first as usize * std::mem::size_of::<i32>();
+        let kda_chunks = if self.kda_chunks.chunks > 0 {
+            ops_ssm::kda_chunk_count(&[0, rows], 1)?
+        } else {
+            KdaChunkCount::default()
+        };
+        Ok(Self {
+            query_start_loc,
+            token_to_seq: self.token_to_seq.byte_add(offset),
+            positions: self.positions.byte_add(offset),
+            num_tokens: rows,
+            kda_chunks,
+            ..*self
+        })
     }
 
     fn mla(&self) -> Glm5MlaBatch {
@@ -181,6 +212,10 @@ pub struct Glm5LayerScratch {
     /// Hand-over between the compute stream and the comm stream while the all-reduce of one row
     /// chunk of the MoE output runs under the experts of the next (`reduce_overlap.rs`).
     pub(super) handoff: Glm5ReduceHandoff,
+    /// `[0, rows]` of every row chunk of the attention, `MAX_ATTENTION_CHUNKS` pairs: the
+    /// `query_start_loc` of the one sequence a chunk holds (`Glm5Layer::forward_attention_in_chunks`).
+    /// Written on the compute stream before the chunks, so the layers share it in stream order.
+    row_bounds: DeviceBuffer,
 }
 
 impl Glm5LayerScratch {
@@ -223,6 +258,7 @@ impl Glm5LayerScratch {
             moe: Glm5MoeScratch::from_slots(arena, max_tokens, &slots.moe)?,
             overlap: Glm5Overlap::for_device(sess.device_id())?,
             handoff: Glm5ReduceHandoff::new(sess)?,
+            row_bounds: sess.alloc_buffer(MAX_ATTENTION_CHUNKS * 2 * std::mem::size_of::<i32>())?,
         })
     }
 }
@@ -364,7 +400,9 @@ impl Glm5Layer {
             .forward(sess, scratch, batch.num_tokens, hidden, comm, stream)
     }
 
-    /// First half: collapse, attention, sum over the stage's cards, expand.
+    /// First half: collapse, attention, sum over the stage's cards, expand. The attention of a KDA
+    /// layer is cut into row chunks where the stage's rule says so
+    /// (`Glm5Overlap::kda_attention_chunks`); an MLA layer is not cut (`overlap.rs`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_attention(
         &self,
@@ -375,6 +413,33 @@ impl Glm5Layer {
         hidden: DeviceMutPtr,
         comm: Option<&Comm>,
         stream: OnecatStream,
+    ) -> Result<()> {
+        let chunks = match self.attention {
+            Glm5Attention::Kda(_) => scratch.overlap.kda_attention_chunks(
+                batch.num_tokens,
+                batch.is_one_plain_sequence(),
+                comm.is_some(),
+            ),
+            Glm5Attention::Mla(_) => 1,
+        };
+        self.forward_attention_in_chunks(sess, scratch, state, batch, hidden, comm, stream, chunks)
+    }
+
+    /// `forward_attention` with the attention cut into `chunks` row chunks (1 = one block, one
+    /// all-reduce): the all-reduce of a chunk runs on the comm stream under the attention of the
+    /// next (`reduce_overlap.rs`). More than one chunk needs a KDA layer and
+    /// `Glm5Batch::is_one_plain_sequence`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_attention_in_chunks(
+        &self,
+        sess: &Session,
+        scratch: &Glm5LayerScratch,
+        state: &Glm5LayerState,
+        batch: &Glm5Batch,
+        hidden: DeviceMutPtr,
+        comm: Option<&Comm>,
+        stream: OnecatStream,
+        chunks: i32,
     ) -> Result<()> {
         let num_tokens = batch.num_tokens;
         let exec = Glm5Exec {
@@ -394,26 +459,65 @@ impl Glm5Layer {
             num_tokens,
             stream,
         )?;
-        self.attend(
-            &exec,
-            scratch,
-            state,
-            batch,
-            scratch.block_in.ptr(),
-            block_out,
-            comm,
-        )?;
-        sum_over_stage(
-            &self.spec,
-            comm,
-            match self.attention {
-                Glm5Attention::Kda(_) => "GLM KDA output all_reduce",
-                Glm5Attention::Mla(_) => "GLM MLA output all_reduce",
-            },
-            block_out,
-            num_tokens,
-            stream,
-        )?;
+        let what = match self.attention {
+            Glm5Attention::Kda(_) => "GLM KDA output all_reduce",
+            Glm5Attention::Mla(_) => "GLM MLA output all_reduce",
+        };
+        if chunks > 1 {
+            if !(matches!(self.attention, Glm5Attention::Kda(_)) && batch.is_one_plain_sequence()) {
+                bail!(
+                    "only the attention of a KDA layer over one plain sequence is cut into chunks"
+                );
+            }
+            let ranges = row_ranges(num_tokens, chunks);
+            let mut bounds = [0i32; MAX_ATTENTION_CHUNKS * 2];
+            for (index, &(_, rows)) in ranges.iter().enumerate() {
+                bounds[index * 2 + 1] = rows;
+            }
+            ops_mem::memcpy_h2d_slice_async(
+                DeviceMutPtr::from_buf(&scratch.row_bounds),
+                &bounds,
+                stream,
+            )?;
+            let row_bytes = self.spec.hc.hidden_size as usize * 2;
+            for (index, &(first, rows)) in ranges.iter().enumerate() {
+                let offset = first as usize * row_bytes;
+                let chunk_out = block_out.byte_add(offset);
+                let bounds = DevicePtr::from_buf(&scratch.row_bounds)
+                    .byte_add(index * 2 * std::mem::size_of::<i32>());
+                self.attend(
+                    &exec,
+                    scratch,
+                    state,
+                    &batch.rows(first, rows, bounds)?,
+                    scratch.block_in.ptr().byte_add(offset),
+                    chunk_out,
+                    comm,
+                )?;
+                reduce_overlap::start_reduce(
+                    &self.spec,
+                    sess,
+                    &scratch.handoff,
+                    comm,
+                    what,
+                    chunk_out,
+                    rows,
+                    stream,
+                )?;
+            }
+            reduce_overlap::finish_reduce(sess, &scratch.handoff, stream)?;
+        } else {
+            self.attend(
+                &exec,
+                scratch,
+                state,
+                batch,
+                scratch.block_in.ptr(),
+                block_out,
+                comm,
+            )?;
+            sum_over_stage(&self.spec, comm, what, block_out, num_tokens, stream)?;
+        }
         scratch.hc.expand(
             &self.spec.hc,
             scratch.block_out.ptr(),

@@ -256,7 +256,7 @@ fn the_first_stage_scratch_breakdown_is_what_the_plan_reserves() {
     assert_eq!((mib(totals[0]), mib(totals[1])), (560, 881));
 }
 
-/// The MoE overlap (`onecat-models/src/glm5/moe_overlap.rs`) runs the all-reduce of one row chunk
+/// The MoE overlap (`onecat-models/src/glm5/reduce_overlap.rs`) runs the all-reduce of one row chunk
 /// of `block_out` beside the experts of the next chunk. That is sound because `block_out` shares
 /// no byte with any other buffer of the shared layout, whichever phase it belongs to.
 #[test]
