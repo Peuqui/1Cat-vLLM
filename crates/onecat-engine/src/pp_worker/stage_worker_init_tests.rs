@@ -155,7 +155,8 @@ mod drafter_dir {
     /// The last stage loads the pack the plan sized its budget for, not one it finds itself.
     #[test]
     fn the_last_glm_stage_loads_the_drafter_the_plan_budgeted() {
-        let pack = std::env::temp_dir().join(format!("onecat-stage-drafter-{}", std::process::id()));
+        let pack =
+            std::env::temp_dir().join(format!("onecat-stage-drafter-{}", std::process::id()));
         std::fs::create_dir_all(pack.join("dflash2")).unwrap();
         std::fs::write(pack.join("dflash2").join("rank0.1cw"), b"other pack").unwrap();
         let config = EngineConfig {
