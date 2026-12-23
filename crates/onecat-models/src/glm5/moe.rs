@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — GLM-5.3-Flash MoE block: sigmoid router with `noaux_tc` bias, one gated-free
+// 1Cat-vLLM 2.0.0 — GLM-5.3-Flash MoE block: sigmoid router with `noaux_tc` bias, one SwiGLU
 // shared expert (FP8) and 288 routed NVFP4 experts (top-8, renormalised, scaled by 2.5).
 
 use anyhow::{Context, Result, bail};

@@ -101,8 +101,9 @@ pub struct Glm5Exec<'a> {
     pub stream: OnecatStream,
 }
 
-/// Scratch memory of the FP8 / NVFP4 GEMMs and the grouped expert kernel. The blocks of a layer run
-/// one after another, so a stage owns one workspace and hands it to each block.
+/// Scratch memory of the FP8 / NVFP4 GEMMs and the grouped expert kernel. A block holds it only
+/// while it runs; the caller places it in the stage's scratch allocation, where buffers of phases
+/// that never overlap share memory.
 pub struct Glm5Workspace(DeviceView);
 
 impl Glm5Workspace {
