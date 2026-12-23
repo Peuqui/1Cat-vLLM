@@ -4,8 +4,9 @@
 cmake_minimum_required(VERSION 3.20)
 
 # One library per architecture: ONECAT_SM_ARCH=70 builds lib1cat_sm70.so (Volta, the default),
-# ONECAT_SM_ARCH=75 builds lib1cat_sm75.so (Turing) from the same sources. Both export the same
-# C ABI. The AOT target is locked here, before project() initializes the CUDA language flags.
+# ONECAT_SM_ARCH=75 builds lib1cat_sm75.so (Turing) from the same sources; *_sm75.cu kernels go
+# into this one only. Both export the same C ABI. The AOT target is locked here, before project()
+# initializes the CUDA language flags.
 set(ONECAT_SM_ARCH "70" CACHE STRING "Target architecture of this build: 70 (Volta) or 75 (Turing)")
 set_property(CACHE ONECAT_SM_ARCH PROPERTY STRINGS 70 75)
 if(NOT ONECAT_SM_ARCH MATCHES "^(70|75)$")
@@ -70,20 +71,50 @@ file(GLOB ONECAT_COMM_SRCS CONFIGURE_DEPENDS
   "${ONECAT_CORE_DIR}/comm/*.cpp"
 )
 
-# L2 Portable Core + Volta/Turing AOT kernel sources. The sm_75 library compiles the Volta
-# kernels for sm_75 (ptxas translates mma.m8n8k4 to HMMA.884).
+# L2 Portable Core + Volta/Turing AOT kernel sources. Kernels with an architecture suffix
+# (`<op>_sm75.cu`) are the native implementations of that architecture: they are built only
+# into the library of that architecture, as their own object library. Every other kernel is
+# the generic Volta implementation; the sm_75 library compiles it for sm_75 (ptxas translates
+# mma.m8n8k4 to HMMA.884).
 file(GLOB_RECURSE ONECAT_CORE_KERNEL_SRCS CONFIGURE_DEPENDS
   "${ONECAT_CORE_DIR}/kernels/*.cu"
 )
 file(GLOB_RECURSE ONECAT_SM70_KERNEL_SRCS CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/kernels/*.cu"
 )
+file(GLOB_RECURSE ONECAT_KERNEL_SM75_SRCS CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/*_sm75.cu"
+)
+if(ONECAT_KERNEL_SM75_SRCS)
+  list(REMOVE_ITEM ONECAT_SM70_KERNEL_SRCS ${ONECAT_KERNEL_SM75_SRCS})
+endif()
+
+set(ONECAT_LIB_EXTRA_OBJECTS "")
+if(ONECAT_SM_ARCH STREQUAL "75" AND ONECAT_KERNEL_SM75_SRCS)
+  add_library(1cat_kernels_sm75 OBJECT ${ONECAT_KERNEL_SM75_SRCS})
+  set_target_properties(1cat_kernels_sm75 PROPERTIES
+    CUDA_ARCHITECTURES "75"
+    CUDA_SEPARABLE_COMPILATION OFF
+    POSITION_INDEPENDENT_CODE ON
+  )
+  target_include_directories(1cat_kernels_sm75 PRIVATE
+    "${ONECAT_CORE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${ONECAT_CORE_DIR}"
+  )
+  target_compile_definitions(1cat_kernels_sm75 PRIVATE ONECAT_TARGET_SM75=1)
+  target_compile_options(1cat_kernels_sm75 PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets -Xcompiler=-fPIC --expt-relaxed-constexpr>
+  )
+  set(ONECAT_LIB_EXTRA_OBJECTS $<TARGET_OBJECTS:1cat_kernels_sm75>)
+endif()
 
 add_library(${ONECAT_LIB} SHARED
   ${ONECAT_RUNTIME_SRCS}
   ${ONECAT_COMM_SRCS}
   ${ONECAT_CORE_KERNEL_SRCS}
   ${ONECAT_SM70_KERNEL_SRCS}
+  ${ONECAT_LIB_EXTRA_OBJECTS}
 )
 
 set_target_properties(${ONECAT_LIB} PROPERTIES
