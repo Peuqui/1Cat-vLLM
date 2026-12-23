@@ -430,6 +430,15 @@ OnecatStatus onecat_moe_skinny_nvfp4_w2(
 // (num_experts * 10 / top_k, at most 512). Both arguments must be at least 1.
 int32_t onecat_moe_nvfp4_skinny_max_tokens(int32_t num_experts, int32_t top_k);
 
+// Workspace bytes with which onecat_moe_nvfp4_grouped_forward runs `num_tokens` tokens as with
+// any larger workspace: the single-pass kernels keep their route and W2 runs in one strip on
+// both paths. It grows with num_tokens, so a size asked for the largest step serves every shorter
+// one. It holds for the architectures of the library that answers (the Volta library also covers
+// the Turing tiles). 0 for an argument that is not positive.
+size_t onecat_moe_nvfp4_grouped_workspace_bytes(int32_t num_tokens, int32_t num_experts,
+                                                int32_t top_k, int32_t hidden_size,
+                                                int32_t intermediate_size);
+
 typedef struct OnecatMoeNvfp4GroupedDesc {
   const void* hidden_states;      // [num_tokens, hidden_size] FP16
   const void* w13_codes;          // [E, ...] RAW or QPN2 (or VEC4) NVFP4 codes

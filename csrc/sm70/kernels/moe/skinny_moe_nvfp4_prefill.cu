@@ -17,12 +17,15 @@
 //   - 4-deep rolling-load TopK reduction (specialized K=8 & K=10 + generic K<=32)
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero getenv(). lmem == 0.
 
+#include "skinny_moe_fp8_prefill_sm75.h"
 #include "skinny_moe_nvfp4_common.cuh"
 #include "skinny_moe_nvfp4_prefill_s6.cuh"
+#include "skinny_moe_nvfp4_split.cuh"
 #if defined(ONECAT_TARGET_SM75)
 #include "skinny_moe_nvfp4_prefill_sm75.h"
 #endif
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <mutex>
@@ -455,7 +458,63 @@ static OnecatStatus launch_w2_slice(
 
 #endif  // !ONECAT_TARGET_SM75
 
+// Sizes the prefill carves its workspace into: the tile tables and the W13 output of the whole
+// call, then the W2 partials, one column strip at a time. The launcher and
+// onecat_moe_nvfp4_grouped_workspace_bytes read them from here.
+struct PrefillWorkspaceLayout {
+  size_t cnt_b, offs_b, perm_b, tile_b, nt_b, inter_b;
+  size_t fixed_b;       // tables and W13 output
+  size_t one_slice_b;   // least W2 strip: one slice of 128 columns
+  size_t all_slices_b;  // W2 in one strip
+  int32_t max_tiles, n_slices;
+};
+
+PrefillWorkspaceLayout prefill_workspace_layout(int32_t S, int32_t E, int32_t H,
+                                                int32_t I, int32_t tile_rows) {
+  PrefillWorkspaceLayout l{};
+  l.max_tiles = ceil_div(S, tile_rows) + E;
+  l.n_slices = ceil_div(H, 128);
+  l.cnt_b = align256(static_cast<size_t>(E) * sizeof(int32_t));
+  l.offs_b = align256(static_cast<size_t>(E + 1) * sizeof(int32_t));
+  l.perm_b = align256(static_cast<size_t>(S) * sizeof(int32_t));
+  l.tile_b = align256(static_cast<size_t>(l.max_tiles) * sizeof(int32_t));
+  l.nt_b = align256(sizeof(int32_t));
+  l.inter_b = align256(static_cast<size_t>(S) * I * sizeof(half));
+  l.fixed_b = l.cnt_b + l.offs_b + l.cnt_b + 2u * l.perm_b + 3u * l.tile_b +
+              l.nt_b + l.inter_b;
+  const size_t min_slice_cols = static_cast<size_t>(std::min<int32_t>(H, 128));
+  l.one_slice_b = static_cast<size_t>(S) * min_slice_cols * sizeof(half);
+  l.all_slices_b =
+      l.n_slices == 1
+          ? l.one_slice_b
+          : static_cast<size_t>(S) * 128u * sizeof(half) * l.n_slices;
+  return l;
+}
+
 }  // namespace
+
+extern "C" size_t onecat_moe_nvfp4_grouped_workspace_bytes(
+    int32_t num_tokens, int32_t num_experts, int32_t top_k, int32_t hidden_size,
+    int32_t intermediate_size) {
+  if (num_tokens <= 0 || num_experts <= 0 || top_k <= 0 || hidden_size <= 0 ||
+      intermediate_size <= 0) {
+    return 0;
+  }
+  using onecat::sm70::nvfp4_moe_detail::decode_workspace_layout;
+  const int32_t S = num_tokens * top_k;
+  // The planner asks one library for the stages of every architecture: size the
+  // tile tables for the smallest tile (the Turing one), which has the most.
+  const PrefillWorkspaceLayout prefill = prefill_workspace_layout(
+      S, num_experts, hidden_size, intermediate_size,
+      onecat::sm75::kPrefillTileRows);
+  // Path B (skinny): its plan arrays and W13 output, then W2 in one strip.
+  const size_t skinny =
+      decode_workspace_layout(S, num_experts, std::min(S, num_experts),
+                              intermediate_size)
+          .w2 +
+      align256(static_cast<size_t>(S) * hidden_size * sizeof(half));
+  return std::max(skinny, prefill.fixed_b + prefill.all_slices_b);
+}
 
 namespace onecat {
 namespace sm70 {
@@ -479,21 +538,9 @@ OnecatStatus launch_moe_nvfp4_prefill(const OnecatMoeNvfp4GroupedDesc* d,
   const int32_t H = d->hidden_size;
   const int32_t I = d->intermediate_size;
   const int32_t S = M * tk;
-  const int32_t max_tiles = ceil_div(S, kNvfp4PfTileM) + E;
-  const int32_t n_slices = ceil_div(H, 128);
-
-  const size_t cnt_b = align256(static_cast<size_t>(E) * sizeof(int32_t));
-  const size_t offs_b = align256(static_cast<size_t>(E + 1) * sizeof(int32_t));
-  const size_t perm_b = align256(static_cast<size_t>(S) * sizeof(int32_t));
-  const size_t tile_b =
-      align256(static_cast<size_t>(max_tiles) * sizeof(int32_t));
-  const size_t nt_b = align256(sizeof(int32_t));
-  const size_t inter_b = align256(static_cast<size_t>(S) * I * sizeof(half));
-  const size_t fixed_b =
-      cnt_b + offs_b + cnt_b + 2u * perm_b + 3u * tile_b + nt_b + inter_b;
-  const size_t min_slice_cols = static_cast<size_t>(std::min<int32_t>(H, 128));
-  const size_t one_slice_b =
-      static_cast<size_t>(S) * min_slice_cols * sizeof(half);
+  const auto [cnt_b, offs_b, perm_b, tile_b, nt_b, inter_b, fixed_b,
+              one_slice_b, all_slices_b, max_tiles, n_slices] =
+      prefill_workspace_layout(S, E, H, I, kNvfp4PfTileM);
   if (d->workspace_bytes < fixed_b + one_slice_b) {
     onecat::detail::set_last_error("nvfp4_grouped(PF): workspace too small");
     return ONECAT_ERR_OOM;

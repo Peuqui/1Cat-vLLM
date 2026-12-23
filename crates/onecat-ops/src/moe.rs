@@ -108,6 +108,28 @@ pub fn nvfp4_skinny_max_tokens(num_experts: i32, top_k: i32) -> i32 {
     unsafe { ffi::onecat_moe_nvfp4_skinny_max_tokens(num_experts, top_k) }
 }
 
+/// Workspace bytes with which `moe_nvfp4_grouped_forward` runs `num_tokens` tokens as with any
+/// larger workspace (route and strips unchanged), on every architecture. It grows with every
+/// argument. 0 for an argument that is not positive, and when the loaded library has no such entry.
+#[inline]
+pub fn moe_nvfp4_grouped_workspace_bytes(
+    num_tokens: i32,
+    num_experts: i32,
+    top_k: i32,
+    hidden_size: i32,
+    intermediate_size: i32,
+) -> usize {
+    unsafe {
+        ffi::onecat_moe_nvfp4_grouped_workspace_bytes(
+            num_tokens,
+            num_experts,
+            top_k,
+            hidden_size,
+            intermediate_size,
+        )
+    }
+}
+
 #[inline]
 pub fn moe_nvfp4_grouped_forward(
     sess: &Session,

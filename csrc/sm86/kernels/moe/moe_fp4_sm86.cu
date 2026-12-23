@@ -599,6 +599,11 @@ bool nvfp4_layout_supported(OnecatQuantLayout layout, const char* entry) {
   return false;
 }
 
+// The workspace of the grouped forward holds the W13 output and nothing else.
+size_t grouped_inter_bytes(int32_t num_tokens, int32_t top_k, int32_t intermediate_size) {
+  return static_cast<size_t>(num_tokens) * top_k * intermediate_size * sizeof(half);
+}
+
 }  // namespace
 
 // ============================================================================
@@ -613,6 +618,16 @@ extern "C" int32_t onecat_moe_nvfp4_skinny_max_tokens(int32_t num_experts,
   (void)num_experts;
   (void)top_k;
   return 512;
+}
+
+extern "C" size_t onecat_moe_nvfp4_grouped_workspace_bytes(
+    int32_t num_tokens, int32_t num_experts, int32_t top_k, int32_t hidden_size,
+    int32_t intermediate_size) {
+  if (num_tokens <= 0 || num_experts <= 0 || top_k <= 0 || hidden_size <= 0 ||
+      intermediate_size <= 0) {
+    return 0;
+  }
+  return grouped_inter_bytes(num_tokens, top_k, intermediate_size);
 }
 
 extern "C" OnecatStatus onecat_moe_nvfp4_qpn_prepack(
@@ -796,7 +811,7 @@ extern "C" OnecatStatus onecat_moe_nvfp4_grouped_forward(
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const int32_t S = desc->num_tokens * desc->top_k;
   const size_t inter_bytes =
-      static_cast<size_t>(S) * desc->intermediate_size * sizeof(half);
+      grouped_inter_bytes(desc->num_tokens, desc->top_k, desc->intermediate_size);
   half* inter_buf = static_cast<half*>(desc->workspace);
   bool alloc_tmp = false;
   if (inter_buf == nullptr || desc->workspace_bytes < inter_bytes) {
