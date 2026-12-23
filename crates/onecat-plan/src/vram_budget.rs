@@ -234,42 +234,46 @@ fn evaluate_for_concurrency(
     } else {
         512
     };
-    let mut chunk = cfg.prefill_chunk.max(1);
-    let mut cur = evaluate_single(
-        &cfg,
-        model_cfg,
-        first_gpu,
-        lane_policy,
-        spec_budget,
-        prefix_ratio,
-        dcp_size,
-        chunk,
-        total_vram_bytes,
-        free_vram_bytes,
-        pack_probe,
-        stage_cards,
-    )?;
-    // Halve down to 512 until the minimum fits. A step that frees too little for one more block
-    // does not end the search: the next halving may (GLM PP5 has 0 blocks at 4096 and 2048 and
-    // fits at 1024). Of equal block counts the larger chunk is kept.
-    while cur.vram.num_kv_blocks < min_kv_blocks && chunk > 512 {
+    halve_prefill_chunk(
+        cfg.prefill_chunk.max(1),
+        min_kv_blocks,
+        |eval: &CandidateEval| eval.vram.num_kv_blocks,
+        |chunk| {
+            evaluate_single(
+                &cfg,
+                model_cfg,
+                first_gpu,
+                lane_policy,
+                spec_budget,
+                prefix_ratio,
+                dcp_size,
+                chunk,
+                total_vram_bytes,
+                free_vram_bytes,
+                pack_probe,
+                stage_cards,
+            )
+        },
+    )
+}
+
+/// Halves the prefill chunk down to 512 until `min_kv_blocks` fit; of equal block counts the
+/// larger chunk is kept. A halving that gains nothing ends the search, unless no block fits yet:
+/// then the next one may still make room (GLM PP5 has 0 blocks at 4096 and 2048 and fits at 1024).
+fn halve_prefill_chunk<T>(
+    mut chunk: usize,
+    min_kv_blocks: usize,
+    kv_blocks: impl Fn(&T) -> usize,
+    mut evaluate: impl FnMut(usize) -> Result<T>,
+) -> Result<T> {
+    let mut cur = evaluate(chunk)?;
+    while kv_blocks(&cur) < min_kv_blocks && chunk > 512 {
         chunk = (chunk / 2).max(512);
-        let cand = evaluate_single(
-            &cfg,
-            model_cfg,
-            first_gpu,
-            lane_policy,
-            spec_budget,
-            prefix_ratio,
-            dcp_size,
-            chunk,
-            total_vram_bytes,
-            free_vram_bytes,
-            pack_probe,
-            stage_cards,
-        )?;
-        if cand.vram.num_kv_blocks > cur.vram.num_kv_blocks {
+        let cand = evaluate(chunk)?;
+        if kv_blocks(&cand) > kv_blocks(&cur) {
             cur = cand;
+        } else if kv_blocks(&cur) > 0 {
+            break;
         }
     }
     Ok(cur)
