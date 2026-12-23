@@ -24,12 +24,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use anyhow::{Context, Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, Event, OnecatStream, Session};
+use onecat_plan::{split_head_rows, split_stage_bytes};
 
 use crate::StepInput;
 use crate::blocks::LayerCancelPacer;
 
-/// Rows of the first half are rounded down to this multiple (GDN chunk and cblock alignment).
-const SPLIT_ROW_ALIGN: usize = 64;
+pub(crate) use onecat_plan::partner_capacity;
 
 /// Host-side description of a split chunk, prepared by `prepare_step` and consumed by the forward.
 pub(crate) struct SplitPlan {
@@ -44,30 +44,15 @@ pub(crate) struct SplitPlan {
     pub(crate) max_blocks_per_seq: i32,
 }
 
-/// Communicators whose copy path stages the all-reduces of a split: the main one (half A) and the
-/// partner's (half B).
-const SPLIT_COPY_PATH_COMMS: usize = 2;
-
-/// Row capacity the partner runner of half B needs for chunks of up to `max_step_tokens` rows.
-pub(crate) fn partner_capacity(max_step_tokens: usize) -> usize {
-    max_step_tokens.div_ceil(2) + SPLIT_ROW_ALIGN
-}
-
 /// VRAM the split takes from the KV pool: the partner's lane (`lane_reserve_bytes`) and the device
-/// stage of the copy path of each communicator, which holds `tp_size` copies of its largest
-/// all-reduce, a half's rows of `hidden_size` FP16 values.
+/// stages of the copy path (`split_stage_bytes`).
 pub(crate) fn split_reserve_bytes(
     lane_reserve_bytes: usize,
     tp_size: usize,
     max_step_tokens: usize,
     hidden_size: usize,
 ) -> usize {
-    let stage_bytes = SPLIT_COPY_PATH_COMMS
-        * tp_size
-        * partner_capacity(max_step_tokens)
-        * hidden_size
-        * std::mem::size_of::<u16>();
-    lane_reserve_bytes + stage_bytes
+    lane_reserve_bytes + split_stage_bytes(tp_size, max_step_tokens, hidden_size)
 }
 
 /// Cuts `input` into halves if it is a plain single-sequence prefill of at least `min_tokens` rows
@@ -93,7 +78,7 @@ pub(crate) fn plan_split(
     if !plain || n < min_tokens {
         return None;
     }
-    let tokens_a = (n / 2) / SPLIT_ROW_ALIGN * SPLIT_ROW_ALIGN;
+    let tokens_a = split_head_rows(n);
     let tokens_b = n - tokens_a;
     if tokens_a == 0 || tokens_b > partner_max_tokens {
         return None;

@@ -8,10 +8,11 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use super::{
-    ComputeHandover, Half, Pacing, PartnerHome, PartnerLease, SPLIT_ROW_ALIGN, alternate_blocks,
-    partner_capacity, plan_split, resolve_split_min_tokens, then_always,
+    ComputeHandover, Half, Pacing, PartnerHome, PartnerLease, alternate_blocks, partner_capacity,
+    plan_split, resolve_split_min_tokens, then_always,
 };
 use crate::{StepInput, VisionStepInput};
+use onecat_plan::SPLIT_ROW_ALIGN;
 use onecat_vision::RgbImage;
 
 /// A single-sequence prefill chunk of `n` rows at KV positions `start..start + n`.
@@ -289,6 +290,29 @@ fn the_block_sequence_aborts_between_blocks_and_before_the_head() {
             .filter(|e| e.contains("compute"))
             .count();
         assert_eq!(computes, 2 * blocks_issued, "abort at {abort_at}");
+    }
+}
+
+/// Every step from the switch's minimum on is split, and both halves fit the rows the planner and
+/// the partner hold (`partner_capacity`); a shorter rest of a long prompt stays whole.
+#[test]
+fn every_step_the_switch_takes_gives_halves_within_the_planned_rows() {
+    let min_tokens = 192;
+    for max_step in [192, 1024, 2048] {
+        let rows = partner_capacity(max_step);
+        for n in 1..=max_step {
+            let plan = plan_split(&prefill_step(n, 0), min_tokens, rows, true);
+            let Some(plan) = plan else {
+                assert!(n < min_tokens, "{n} of {max_step} was not split");
+                continue;
+            };
+            assert!(n >= min_tokens, "{n} was split");
+            assert!(
+                plan.tokens_a <= rows && plan.tokens_b <= rows,
+                "{n} of {max_step}"
+            );
+            assert_eq!(plan.tokens_a + plan.tokens_b, n);
+        }
     }
 }
 
