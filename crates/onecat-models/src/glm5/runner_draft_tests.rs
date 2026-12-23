@@ -14,12 +14,34 @@ use onecat_plan::{
 };
 use onecat_weights::WeightArena;
 
-use super::runner_draft::drafter_load_options;
+use super::runner_draft::{drafter_load_options, drafts_per_anchor};
 use super::test_support::session;
 
 use crate::blocks::{
     DEFAULT_SELECTOR_TOP_K, DFlash2Meta, SelectorBufferBytes, df_kv_bytes_per_block,
 };
+
+/// Two short prompts that finish prefill in one step reach the drafter as two anchors.
+#[test]
+fn every_anchor_of_a_step_gets_its_own_draft_round_in_anchor_order() -> Result<()> {
+    let mut rounds = Vec::new();
+    let drafts = drafts_per_anchor(
+        &[11, 22],
+        &[5, 9],
+        &[1, 0],
+        3,
+        |token, position, slot, out| {
+            rounds.push((token, position, slot));
+            for (i, id) in out.iter_mut().enumerate() {
+                *id = token * 100 + i32::try_from(i)?;
+            }
+            Ok(())
+        },
+    )?;
+    assert_eq!(rounds, [(11, 5, 1), (22, 9, 0)]);
+    assert_eq!(drafts, [1100, 1101, 1102, 2200, 2201, 2202]);
+    Ok(())
+}
 
 /// The DFlash2 drafter of GLM-5.3-Flash.
 fn glm_drafter() -> (DrafterPlan, DFlash2Meta) {

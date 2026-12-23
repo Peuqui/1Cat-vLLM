@@ -358,6 +358,32 @@ fn window_rows(
     Ok(rows)
 }
 
+/// The drafts of several sequences whose prefill ends in the same step: one `round` per anchor,
+/// which fills the `draft_steps` drafts of that sequence, behind each other in anchor order.
+pub(super) fn drafts_per_anchor(
+    anchor_tokens: &[i32],
+    anchor_positions: &[i32],
+    state_slots: &[i32],
+    draft_steps: usize,
+    mut round: impl FnMut(i32, i32, i32, &mut [i32]) -> Result<()>,
+) -> Result<Vec<i32>> {
+    let anchors = anchor_tokens.len();
+    ensure!(
+        anchor_positions.len() == anchors && state_slots.len() == anchors,
+        "{anchors} anchor tokens, {} positions and {} state slots",
+        anchor_positions.len(),
+        state_slots.len()
+    );
+    let mut out = vec![0i32; anchors * draft_steps];
+    let sequences = anchor_tokens.iter().zip(anchor_positions).zip(state_slots);
+    for (((&token, &position), &state_slot), drafts) in
+        sequences.zip(out.chunks_exact_mut(draft_steps))
+    {
+        round(token, position, state_slot, drafts)?;
+    }
+    Ok(out)
+}
+
 impl Glm5Runner {
     fn draft_ref(&self) -> Result<&Glm5Draft> {
         self.spec
@@ -523,26 +549,23 @@ impl Glm5Runner {
         state_slots: &[i32],
         stream: OnecatStream,
     ) -> Result<Vec<i32>> {
-        ensure!(
-            anchor_tokens.len() == 1,
-            "the GLM drafter drafts for one sequence, got {}",
-            anchor_tokens.len()
-        );
-        self.draft_from_anchor(
-            sess,
-            anchor_tokens[0],
-            anchor_positions[0],
-            state_slots[0],
-            stream,
-        )?;
-        let draft = self.draft_mut()?;
-        let mut out = vec![0i32; draft.setup.draft_steps];
-        draft
-            .engine
-            .d_draft_out_ids
-            .copy_to_host_slice(&mut out, stream)?;
-        ops_mem::stream_sync(stream)?;
-        Ok(out)
+        let draft_steps = self.draft_ref()?.setup.draft_steps;
+        drafts_per_anchor(
+            anchor_tokens,
+            anchor_positions,
+            state_slots,
+            draft_steps,
+            |token, position, state_slot, drafts| {
+                self.draft_from_anchor(sess, token, position, state_slot, stream)?;
+                self.draft_mut()?
+                    .engine
+                    .d_draft_out_ids
+                    .copy_to_host_slice(drafts, stream)?;
+                // The next round reuses the engine's buffers and staging.
+                ops_mem::stream_sync(stream)?;
+                Ok(())
+            },
+        )
     }
 
     /// The ticket of a draft round that `draft_from_anchor` ran from host anchors, the way the
