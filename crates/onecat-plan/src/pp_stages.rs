@@ -515,27 +515,69 @@ pub(crate) fn plan_pp_stages(
         );
     }
     let wanted = floor.max(DEFAULT_PREFIX_SNAPSHOT_SLOTS);
-    let ceiling = wanted.max(MAX_PREFIX_SNAPSHOT_SLOTS);
+    most_snapshot_slots(
+        floor,
+        wanted,
+        wanted.max(MAX_PREFIX_SNAPSHOT_SLOTS),
+        (config.max_context > 0).then(|| blocks_for_context(config.max_context, config.block_size)),
+        blocks_for_context(native_context_tokens(model_cfg), config.block_size),
+        |plan: &(PpStagePlan, VramBudget, usize)| plan.0.num_kv_blocks(),
+        plan_with,
+    )
+}
+
+/// A split the search for more snapshot slots cannot use: one of its stages has no KDA layer.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "pipeline stage {stage} (layers {first_layer}..{end}) holds no KDA layer, so the prefix cache \
+     has no snapshot slots on it; use fewer stages or --no-prefix-cache"
+)]
+struct StageWithoutKda {
+    stage: usize,
+    first_layer: usize,
+    end: usize,
+}
+
+/// `None` for a slot count whose split leaves a stage without KDA layer; other errors stay errors.
+fn unless_without_kda<T>(plan: Result<T>) -> Result<Option<T>> {
+    match plan {
+        Ok(plan) => Ok(Some(plan)),
+        Err(error) if error.is::<StageWithoutKda>() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The plan with the most snapshot slots in `floor..=ceiling` that keeps the context: the
+/// `requested_blocks`, or else what `wanted` slots leave of the `native_blocks`. The plan at
+/// `floor` must exist; a larger count whose layer split has a stage without KDA layer is no
+/// candidate.
+fn most_snapshot_slots<T>(
+    floor: usize,
+    wanted: usize,
+    ceiling: usize,
+    requested_blocks: Option<usize>,
+    native_blocks: usize,
+    kv_blocks: impl Fn(&T) -> usize,
+    plan_with: impl Fn(usize) -> Result<T>,
+) -> Result<T> {
     let mut best = plan_with(floor)?;
-    let target_blocks = if config.max_context > 0 {
-        blocks_for_context(config.max_context, config.block_size)
-    } else {
-        let at_wanted = plan_with(wanted)?;
-        at_wanted.0.num_kv_blocks().min(blocks_for_context(
-            native_context_tokens(model_cfg),
-            config.block_size,
-        ))
+    let target_blocks = match requested_blocks {
+        Some(blocks) => blocks,
+        None => {
+            let at_wanted = unless_without_kda(plan_with(wanted))?;
+            kv_blocks(at_wanted.as_ref().unwrap_or(&best)).min(native_blocks)
+        }
     };
     // Blocks never grow with more slots, so the largest count that keeps the target is a bisection.
     let (mut low, mut high) = (floor, ceiling);
     while low < high {
         let mid = (low + high).div_ceil(2);
-        let candidate = plan_with(mid)?;
-        if candidate.0.num_kv_blocks() >= target_blocks {
-            low = mid;
-            best = candidate;
-        } else {
-            high = mid - 1;
+        match unless_without_kda(plan_with(mid))? {
+            Some(candidate) if kv_blocks(&candidate) >= target_blocks => {
+                low = mid;
+                best = candidate;
+            }
+            _ => high = mid - 1,
         }
     }
     Ok(best)
@@ -607,11 +649,12 @@ fn plan_stages(
         // A stage without KDA layers has no snapshot to hold and would report zero slots, which
         // switches the cache off for the whole pipeline.
         if snapshot_slots > 0 && share.kda_layers(model_cfg) == 0 {
-            bail!(
-                "pipeline stage {stage} (layers {first_layer}..{}) holds no KDA layer, so the prefix \
-                 cache has no snapshot slots on it; use fewer stages or --no-prefix-cache",
-                first_layer + num_layers
-            );
+            return Err(StageWithoutKda {
+                stage,
+                first_layer,
+                end: first_layer + num_layers,
+            }
+            .into());
         }
         stages.push(PpStage {
             stage,

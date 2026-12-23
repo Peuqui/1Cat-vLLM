@@ -309,3 +309,53 @@ fn glm_floor_of_one_slot_per_sequence_must_fit_the_pool_limit() {
                 .contains("slots a pool holds")
     );
 }
+
+/// Fake plans `(slots, blocks)`: counts above 40 split a stage off without KDA layer.
+fn split_without_kda_above_40(slots: usize) -> anyhow::Result<(usize, usize)> {
+    if slots > 40 {
+        return Err(super::StageWithoutKda {
+            stage: 1,
+            first_layer: 3,
+            end: 4,
+        }
+        .into());
+    }
+    Ok((slots, 1000 - slots))
+}
+
+#[test]
+fn a_slot_count_without_kda_stage_is_no_candidate_of_the_search() {
+    let search = |wanted: usize, requested: Option<usize>| {
+        super::most_snapshot_slots(
+            4,
+            wanted,
+            256,
+            requested,
+            100_000,
+            |plan: &(usize, usize)| plan.1,
+            split_without_kda_above_40,
+        )
+    };
+    // With a requested context: the largest count that has a KDA layer on every stage.
+    assert_eq!(search(64, Some(100)).unwrap(), (40, 960));
+    // Without one and `wanted` itself unusable, the context of the floor is kept.
+    assert_eq!(search(64, None).unwrap(), (4, 996));
+}
+
+#[test]
+fn the_slot_search_passes_other_errors_on() {
+    let error = super::most_snapshot_slots(
+        4,
+        64,
+        256,
+        Some(100),
+        100_000,
+        |&blocks: &usize| blocks,
+        |slots| {
+            anyhow::ensure!(slots <= 40, "out of memory");
+            Ok(500)
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("out of memory"), "{error}");
+}
