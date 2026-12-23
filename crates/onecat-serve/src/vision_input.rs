@@ -14,8 +14,8 @@ use base64::Engine as _;
 use futures::future::try_join_all;
 use onecat_engine::VisionImageInput;
 use onecat_vision::{
-    MAX_IMAGE_PIXELS, RgbImage, VisionAdapterConfig, VisionModelMetadata, build_mrope_3d_positions,
-    decode_base64_data_url, decode_image_bytes, fnv1a_64_image,
+    MAX_IMAGE_PIXELS, RgbImage, VisionAdapterConfig, VisionArch, VisionModelMetadata,
+    build_mrope_3d_positions, decode_base64_data_url, decode_image_bytes, fnv1a_64_image,
 };
 use tokio::sync::Semaphore;
 
@@ -111,10 +111,17 @@ impl VisionPixelBounds {
             .checked_mul(out.merge_size)
             .context("factor overflow")?;
         let floor_px = factor.checked_mul(factor).context("floor_px overflow")?;
-        let ceil_px = meta
-            .max_pixels
-            .max(MAX_CLIENT_PIXELS_CEILING)
-            .min(MAX_IMAGE_PIXELS as usize);
+        // GLM's canvas budget counts temporal patch x height x width and its upper end is the
+        // checkpoint's token budget; a client means the pixels of the image.
+        let (pixel_factor, ceil_px) = if meta.arch == VisionArch::GlmVl {
+            (meta.temporal_patch_size, meta.max_pixels)
+        } else {
+            let ceil_px = meta
+                .max_pixels
+                .max(MAX_CLIENT_PIXELS_CEILING)
+                .min(MAX_IMAGE_PIXELS as usize);
+            (1, ceil_px)
+        };
         if let (Some(lo), Some(hi)) = (self.min_pixels, self.max_pixels)
             && lo > hi
         {
@@ -124,10 +131,10 @@ impl VisionPixelBounds {
             if lo < floor_px {
                 bail!("min_pixels ({lo}) must be >= {floor_px} (patch_size * merge_size)^2");
             }
-            out.min_pixels = lo.min(ceil_px);
+            out.min_pixels = lo.saturating_mul(pixel_factor).min(ceil_px);
         }
         if let Some(hi) = self.max_pixels {
-            out.max_pixels = hi.min(ceil_px);
+            out.max_pixels = hi.saturating_mul(pixel_factor).min(ceil_px);
         }
         if out.min_pixels > out.max_pixels {
             bail!(
