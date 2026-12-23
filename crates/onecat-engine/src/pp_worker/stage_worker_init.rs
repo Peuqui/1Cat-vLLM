@@ -37,7 +37,7 @@ pub(super) fn stage_draft_dir(
     if config.mtp_steps == 0 || config.pp_stage + 1 != config.pp_size {
         return None;
     }
-    if family == ModelFamily::Glm5Next {
+    if family.plans_its_drafter() {
         return planned.map(|drafter| drafter.dir.clone());
     }
     locate_draft_dir(family, &config.pack_dir)

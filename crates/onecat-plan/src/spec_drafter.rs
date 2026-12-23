@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::draft_ring::DraftRingLayout;
+use crate::model_config::ModelFamily;
 
 /// Tokens per page of the drafter's KV ring.
 pub const DRAFT_RING_PAGE: usize = 16;
@@ -188,6 +189,14 @@ impl DrafterPlan {
             h * (taps * h) + self.num_layers * per_layer + self.num_layers * 2 * kv_dim * h;
         (tap_bytes + kv_tmp + activations + int8_copies + (64 << 20) + DRAFT_WORKSPACE_BYTES) as u64
             + self.selector_bytes(max_batch)
+    }
+}
+
+impl ModelFamily {
+    /// Whether the plan names the drafter pack a pipeline stage loads
+    /// (`SM70ExecutionPlan::spec_drafter`).
+    pub fn plans_its_drafter(self) -> bool {
+        self == Self::Glm5Next
     }
 }
 
