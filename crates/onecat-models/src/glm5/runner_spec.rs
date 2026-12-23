@@ -28,7 +28,7 @@ use crate::{DraftTicket, GraphCaptureDims, SpecProfile, StageSpeculator, StepInp
 
 /// Round cost per verified draft token relative to the fixed round cost, the value for
 /// GLM-5.3-Flash with its DFlash2 drafter on PP5 (rho = 0.119). The throughput rule picks each
-/// sequence's verify length from it. V2 measures the same: with the verify length pinned to
+/// sequence's verify length from it. A measurement gives the same: with the verify length pinned to
 /// 1..6 (a measurement build; the tree has no switch for it) the round time over the verified
 /// drafts is a straight line (largest deviation 0.4 ms), t = 36.8 to 37.4 ms plus 4.3 to 4.5 ms
 /// per draft, rho 0.115 to 0.123 across greedy and sampled, plain and chat prompts.
