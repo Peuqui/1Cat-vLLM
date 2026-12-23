@@ -33,7 +33,9 @@ pub(crate) const MAX_PREFIX_SNAPSHOT_SLOTS: usize = 16;
 
 /// Most snapshot slots a `HybridGdnPool` holds, the hard limit of its slot count whatever budget it
 /// is given. The planner's own cap above is a default and only the GLM floor of one slot per
-/// sequence may exceed it, so that floor has to stay within this limit.
+/// sequence may exceed it, so that floor has to stay within this limit. It is a limit of its own,
+/// not `MAX_L1_LARGE_STATE_SLOTS`: that one bounds the slot count the unified estimate of
+/// `state_pool_budget.rs` hands out, and has the same value.
 pub const MAX_PREFIX_POOL_SLOTS: usize = 256;
 
 const _: () = assert!(MAX_PREFIX_SNAPSHOT_SLOTS <= MAX_PREFIX_POOL_SLOTS);
