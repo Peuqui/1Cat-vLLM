@@ -394,7 +394,7 @@ impl MuseGlimmerRank {
                     mask_token_id: None,
                     external_aux_taps: false,
                     draft_head_mode: DFlash2DraftHeadMode::QpnOrCertify,
-                    mlp_down_row_scale_floor: model_cfg.family.dflash2_mlp_down_row_scale_floor(),
+                    mlp_down_row_scale_floor: 1.0,
                 },
                 stream,
             )?)

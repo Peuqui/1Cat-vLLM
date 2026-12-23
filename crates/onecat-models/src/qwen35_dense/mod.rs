@@ -522,7 +522,7 @@ impl Qwen35DenseRank {
                 mask_token_id: None,
                 external_aux_taps: false,
                 draft_head_mode: DFlash2DraftHeadMode::HotNvfp4OrFp16,
-                mlp_down_row_scale_floor: model_cfg.family.dflash2_mlp_down_row_scale_floor(),
+                mlp_down_row_scale_floor: 1.0,
             };
             Some(SharedDFlash2Engine::init(
                 sess, &arena, df_meta, df_host, stream,

@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, GraphCache, Session};
-use onecat_plan::{KvCodecKind, ModelFamily};
+use onecat_plan::KvCodecKind;
 use onecat_weights::{LoadOptions, WeightArena, f32_to_f16};
 
 use super::draft_pass::DraftPass;
@@ -28,6 +28,7 @@ use super::{
     DFlash2DraftHeadMode, DFlash2HostConfig, DFlash2Meta, SharedDFlash2Engine, detect_dflash2_meta,
 };
 use crate::MtpRoundInput;
+use crate::glm5::DFLASH2_MLP_DOWN_ROW_SCALE_FLOOR;
 use crate::glm5::test_support::{Gpu, Lcg, download, f16_to_f32};
 
 pub(super) const HIDDEN: usize = 4096;
@@ -526,11 +527,7 @@ fn check_case(index: usize) -> Result<()> {
         &sess,
         &arena,
         &meta,
-        host_config(
-            case.k1,
-            KvCodecKind::Fp16,
-            ModelFamily::Glm5Next.dflash2_mlp_down_row_scale_floor(),
-        ),
+        host_config(case.k1, KvCodecKind::Fp16, DFLASH2_MLP_DOWN_ROW_SCALE_FLOOR),
         sess.compute_stream(),
     )?;
     fill_context(&rig, &engine, &taps, case.ctx_len)?;
@@ -542,7 +539,7 @@ fn check_case(index: usize) -> Result<()> {
     Ok(())
 }
 
-/// Negative control of the GLM `dflash2_mlp_down_row_scale_floor` capability: at a floor of 1 (the Qwen setting) the `down_proj`
+/// Negative control of `DFLASH2_MLP_DOWN_ROW_SCALE_FLOOR`: at a floor of 1 (the Qwen setting) the `down_proj`
 /// output of layer 0 overflows FP16 on the window-cut case.
 #[test]
 #[ignore = "needs GLM_DFLASH2_PACK_DIR and GLM_CHECKPOINT_DIR (packed GLM drafter and target checkpoint); run with --ignored"]

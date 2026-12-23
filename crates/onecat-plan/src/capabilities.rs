@@ -19,7 +19,7 @@ const MUSE_GLIMMER_EXTRA_EOS: &[i32] = &[200_001, 200_008];
 ///
 /// Upper runtime layers (`onecat-engine`) query these capabilities instead of branching
 /// directly on concrete `ModelFamily::*` variants.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelCapabilities {
     /// Whether the family's runner runs the vision tower its packs carry. For a family that does
     /// not, a load leaves the vision tensors out of the weight arena, as `ONECAT_VISION=0` does for
@@ -63,10 +63,6 @@ pub struct ModelCapabilities {
     /// Whether the rank runner only gathers rows from the token embedding (no GEMM, copy or tied
     /// LM head reads it), so the table may sit in host RAM and be read over UVA (`--embed-on-host`).
     pub supports_host_embedding: bool,
-    /// Smallest per-row transport scale of the SwiGLU output of the family's DFlash2 drafter (the
-    /// `mlp_down_row_scale_floor` of its `DFlash2HostConfig`). The drafter carries the `down_proj`
-    /// output in FP16 as `actual / scale`; a floor of 1 is the plain value.
-    pub dflash2_mlp_down_row_scale_floor: f32,
 }
 
 impl ModelFamily {
@@ -90,7 +86,6 @@ impl ModelFamily {
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
                 supports_host_embedding: false,
-                dflash2_mlp_down_row_scale_floor: 1.0,
             },
             Self::Gemma4 => ModelCapabilities {
                 runs_vision_tower: true,
@@ -108,7 +103,6 @@ impl ModelFamily {
                 supports_l2_hicache: true,
                 supports_l2_state_offload: false,
                 supports_host_embedding: false,
-                dflash2_mlp_down_row_scale_floor: 1.0,
             },
             Self::Qwen4Moe => ModelCapabilities {
                 runs_vision_tower: true,
@@ -126,7 +120,6 @@ impl ModelFamily {
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
                 supports_host_embedding: false,
-                dflash2_mlp_down_row_scale_floor: 1.0,
             },
             Self::DeepseekV41 => ModelCapabilities {
                 runs_vision_tower: true,
@@ -146,7 +139,6 @@ impl ModelFamily {
                 supports_l2_state_offload: true,
                 // The first stage only gathers rows (`embedding_lookup_fp16`); no GEMM, copy or head reads it.
                 supports_host_embedding: true,
-                dflash2_mlp_down_row_scale_floor: 1.0,
             },
             Self::Glm5Next => ModelCapabilities {
                 // The packer writes the tower into the stage 0 pack; no stage runs it yet.
@@ -170,10 +162,6 @@ impl ModelFamily {
                 supports_l2_state_offload: false,
                 // The first stage only gathers rows (`embedding_lookup_fp16`); no GEMM or head reads it.
                 supports_host_embedding: true,
-                // Layer 0 writes massive activations: the `down_proj` output reaches 5e4 at a row
-                // scale of 1 (and 2.3e5 with a window cut) while FP16 ends at 65504. 16 leaves that
-                // headroom.
-                dflash2_mlp_down_row_scale_floor: 16.0,
             },
             Self::Inkling2 => ModelCapabilities {
                 runs_vision_tower: true,
@@ -191,7 +179,6 @@ impl ModelFamily {
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
                 supports_host_embedding: false,
-                dflash2_mlp_down_row_scale_floor: 1.0,
             },
             Self::Mistral5 => ModelCapabilities {
                 runs_vision_tower: true,
@@ -209,7 +196,6 @@ impl ModelFamily {
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
                 supports_host_embedding: false,
-                dflash2_mlp_down_row_scale_floor: 1.0,
             },
             Self::MuseGlimmer => ModelCapabilities {
                 runs_vision_tower: true,
@@ -229,7 +215,6 @@ impl ModelFamily {
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
                 supports_host_embedding: false,
-                dflash2_mlp_down_row_scale_floor: 1.0,
             },
         }
     }
@@ -268,11 +253,6 @@ impl ModelFamily {
 
     pub const fn has_non_gdn_recurrent_prefix_state(self) -> bool {
         self.capabilities().has_non_gdn_recurrent_prefix_state
-    }
-
-    #[inline]
-    pub const fn dflash2_mlp_down_row_scale_floor(self) -> f32 {
-        self.capabilities().dflash2_mlp_down_row_scale_floor
     }
 
     #[inline]
@@ -531,20 +511,6 @@ mod tests {
         assert!(dsv.uses_deepseek_prompt_format);
         assert_eq!(dsv.fixed_kv_codec, Some(KvCodecKind::Int8PerTokenHead));
         assert!(!dsv.supports_l2_hicache);
-        // The GLM drafter needs headroom for its massive layer-0 activations, every other family
-        // carries the plain value.
-        assert_eq!(
-            ModelFamily::Glm5Next.dflash2_mlp_down_row_scale_floor(),
-            16.0
-        );
-        assert_eq!(
-            ModelFamily::Qwen4Moe.dflash2_mlp_down_row_scale_floor(),
-            1.0
-        );
-        assert_eq!(
-            ModelFamily::Qwen35Dense.dflash2_mlp_down_row_scale_floor(),
-            1.0
-        );
 
         let ink = ModelFamily::Inkling2.capabilities();
         assert!(ink.supports_decode_lookahead);
