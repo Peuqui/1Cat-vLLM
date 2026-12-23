@@ -363,6 +363,7 @@ fn check_mla_rollback_of_rank(width: usize, rank: usize) -> Result<()> {
             },
             DevicePtr::from_buf(&x),
             DeviceMutPtr::from_buf(&out),
+            None,
         )?;
         download(&sess, DevicePtr::from_buf(&out), 2 * count * hidden)
     };

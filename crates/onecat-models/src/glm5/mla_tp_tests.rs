@@ -155,6 +155,7 @@ impl<'a> Rig<'a> {
             },
             DevicePtr::from_buf(&x),
             DeviceMutPtr::from_buf(&out),
+            None,
         )?;
         let row_width = self.spec.indexer.row_width() as usize;
         Ok(StepOut {

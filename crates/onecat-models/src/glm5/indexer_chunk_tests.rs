@@ -98,7 +98,7 @@ fn select_rows(sess: &Session, budget_bytes: u64) -> Result<(i32, Vec<i32>)> {
         workspace: &workspace,
         stream,
     };
-    pick_topk(&exec, &SPEC, &scratch, &cache, &batch)?;
+    pick_topk(&exec, &SPEC, &scratch, &cache, &batch, None)?;
     let rows = download::<i32>(sess, &scratch.topk, tokens * SPEC.row_width() as usize)?;
     Ok((scratch.score_rows, rows))
 }

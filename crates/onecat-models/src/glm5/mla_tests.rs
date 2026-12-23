@@ -262,6 +262,7 @@ fn mla_layer_matches_the_cpu_reference() -> Result<()> {
             &batch,
             DevicePtr::from_buf(&x_buf),
             DeviceMutPtr::from_buf(&out_buf),
+            None,
         )?;
         let got = f16s(&gpu.copy_out(DevicePtr::from_buf(&out_buf), tokens * hidden * 2)?);
 

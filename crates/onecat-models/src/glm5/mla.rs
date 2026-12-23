@@ -15,7 +15,7 @@ use onecat_ops::linear as ops_linear;
 use onecat_ops::mla as ops_mla;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::{
-    DeviceBuffer, DeviceMutPtr, DevicePtr, DeviceView, OnecatGemmFp16HeadBatchedDesc,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, DeviceView, OnecatGemmFp16HeadBatchedDesc,
     OnecatMlaLatentInt8Desc, OnecatRmsNormDesc, OnecatStream, Session,
 };
 use onecat_plan::{
@@ -48,7 +48,7 @@ pub struct Glm5MlaSpec {
 
 impl Glm5MlaSpec {
     /// The numbers of one rank of a stage of `tp.width` cards: `num_heads` is the rank's share of
-    /// the attention heads; the latent KV heads and the indexer stay whole.
+    /// the attention heads; the latent KV heads and the indexer's weights stay whole.
     pub fn from_model_config(cfg: &ModelConfig, tp: &GlmTpDims) -> Self {
         Self {
             hidden_size: cfg.hidden_size as i32,
@@ -194,6 +194,13 @@ pub struct Glm5MlaScratch {
 }
 
 impl Glm5MlaScratch {
+    /// The per-head attention output `[tokens, heads * v_head_dim]` FP16 of the last step: what
+    /// the tests compare before the output projection sums the heads.
+    #[cfg(test)]
+    pub(super) fn o_heads(&self) -> DevicePtr {
+        self.o_heads.ptr()
+    }
+
     /// Cuts the buffers at `slots` (all zero-sized for a stage without MLA layer); `owned` is what
     /// the indexer's owned-block lists were sized for.
     pub fn from_slots(
@@ -283,6 +290,9 @@ impl Glm5MlaLayer {
 
     /// `out = o_proj(attention(...))` for `x`, `out` of `[num_tokens, hidden]` FP16. Writes the
     /// tokens' latent rows into `cache` first, so a token sees itself and its predecessors.
+    ///
+    /// `comm`: the stage's communicator for the indexer's rows, `None` for one card.
+    #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
         exec: &Glm5Exec,
@@ -291,6 +301,7 @@ impl Glm5MlaLayer {
         batch: &Glm5MlaBatch,
         x: DevicePtr,
         out: DeviceMutPtr,
+        comm: Option<&Comm>,
     ) -> Result<()> {
         let Glm5Exec {
             sess,
@@ -312,6 +323,7 @@ impl Glm5MlaLayer {
             &batch.indexer(),
             x,
             scratch.q_a_normed.ptr(),
+            comm,
         )?;
         self.write_latent(scratch, cache, batch, stream)?;
         self.attend(sess, scratch, cache, batch, stream)?;

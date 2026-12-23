@@ -121,6 +121,29 @@ pub fn indexer_score_rows(max_tokens: usize, max_pools: usize, budget_bytes: u64
     ((budget_bytes / row_bytes) as usize).clamp(1, max_tokens.max(1))
 }
 
+/// Fewest rows of a step whose indexer the ranks of a stage share. Measured on int7 (21.12.) with
+/// `split_time_against_whole_time` (indexer time of a step on two cards, split against whole, less
+/// is better): a step of 512 rows takes 0.92 (V100 pair) and 0.82 (RTX pair) of the whole time at
+/// 2 048 tokens of context, 0.54 and 0.52 at 497 000; a step of 256 rows is slower split on the
+/// V100 pair below 131 072 tokens of context (2.1 at 2 048) and on the RTX pair below 32 768 (1.5
+/// at 2 048), because the swap of the selected pools costs 0.06 to 0.6 ms for such steps and does
+/// not shrink with the context. Steps of fewer rows (decode, verify, the tail of a prompt) stay
+/// whole.
+pub const INDEXER_SPLIT_MIN_ROWS: usize = 512;
+/// Shortest context (block-table width in tokens) the split was measured at: the time of a
+/// 512-row step does not fall with a shorter context (it is set by the rows), the swap does not
+/// either.
+pub const INDEXER_SPLIT_MIN_CONTEXT_TOKENS: usize = 2048;
+
+/// Whether the `width` ranks of a stage share the indexer rows of a step: each scores `1 / width`
+/// of them and the ranks swap their selected pools (the result is the one of the whole step on one
+/// card, byte for byte), instead of every rank scoring all rows.
+pub fn indexer_rows_split(rows: usize, context_tokens: usize, width: usize) -> bool {
+    width > 1
+        && rows >= INDEXER_SPLIT_MIN_ROWS
+        && context_tokens >= INDEXER_SPLIT_MIN_CONTEXT_TOKENS
+}
+
 /// Sequences of the largest step, the one source of the parallelism the planner and the runner size
 /// the state slots, the scratch (step tokens, owned-block lists) and the LM-head rows with. The
 /// plan's graph buckets never exceed its concurrency, so they add nothing to it.

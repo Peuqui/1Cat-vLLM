@@ -14,20 +14,24 @@
 // pool. The pooled keys live in an INT8 paged cache (one FP32 scale per 64 values) next to the
 // latent cache; the scorer is the INT8 kernel in its Mode A, which writes FP16 scores.
 
+use std::ops::Range;
+
 use anyhow::{Result, bail};
+use onecat_ops::comm as ops_comm;
 use onecat_ops::linear as ops_linear;
 use onecat_ops::mla as ops_mla;
 use onecat_ops::vision as ops_vision;
 use onecat_ops::{
-    DeviceBuffer, DevicePtr, DeviceView, OnecatGemmFp16Desc, OnecatHadamard128Desc,
-    OnecatMlaIndexInt8Desc, OnecatMlaTopkCausalDesc, OnecatPagedLatentInt8WriteDesc,
-    OnecatPooledKeyDesc, OnecatPooledKeyExpandDesc, OnecatStream, OnecatVisionLayerNormDesc,
-    Session,
+    Comm, DeviceBuffer, DevicePtr, DeviceView, OnecatDtype, OnecatGemmFp16Desc,
+    OnecatHadamard128Desc, OnecatMlaIndexInt8Desc, OnecatMlaTopkCausalDesc,
+    OnecatPagedLatentInt8WriteDesc, OnecatPooledKeyDesc, OnecatPooledKeyExpandDesc, OnecatStream,
+    OnecatVisionLayerNormDesc, Session,
 };
 use onecat_plan::{
     IndexerDims, IndexerOwned, IndexerScratchBytes, IndexerScratchSlots, ModelConfig,
     check_kv_scale_width, glm_kv_scale_bytes, glm_kv_value_bytes, indexer_row_width,
-    indexer_score_rows, indexer_scores_bytes, indexer_scratch_bytes, indexer_topk_pools,
+    indexer_rows_split, indexer_score_rows, indexer_scores_bytes, indexer_scratch_bytes,
+    indexer_topk_pools,
 };
 use onecat_weights::WeightArena;
 
@@ -215,7 +219,7 @@ pub struct Glm5IndexerScratch {
     scores: DeviceView,
     owned_lb: DeviceView,
     owned_counts: DeviceView,
-    pool_topk: DeviceView,
+    pub(super) pool_topk: DeviceView,
     pub(super) topk: DeviceView,
 }
 
@@ -322,6 +326,11 @@ impl Glm5IndexerLayer {
     /// layer input `[num_tokens, hidden]` and `q_a_normed` the normed low-rank query
     /// `[num_tokens, q_lora_rank]`, both FP16. Stores the step's pooled keys in `cache` first, so
     /// a token sees the pool it closes.
+    ///
+    /// `comm`: the stage's communicator, `None` for one card. The ranks of a stage hold the same
+    /// indexer, so a step with many rows over a long context shares them (`indexer_rows_split`);
+    /// every rank of the stage must pass its communicator then.
+    #[allow(clippy::too_many_arguments)]
     pub fn select(
         &self,
         exec: &Glm5Exec,
@@ -330,11 +339,20 @@ impl Glm5IndexerLayer {
         batch: &Glm5IndexerBatch,
         x: DevicePtr,
         q_a_normed: DevicePtr,
+        comm: Option<&Comm>,
     ) -> Result<()> {
         scratch.check_batch(batch)?;
         self.project(exec, scratch, x, q_a_normed, batch.num_tokens)?;
         self.store_pools(exec.stream, scratch, cache, batch)?;
-        pick_topk(exec, &self.spec, scratch, cache, batch)
+        let context_tokens = batch.max_blocks_per_seq as usize * cache.block_size as usize;
+        let split = comm.filter(|comm| {
+            indexer_rows_split(
+                batch.num_tokens as usize,
+                context_tokens,
+                comm.world_size() as usize,
+            )
+        });
+        pick_topk(exec, &self.spec, scratch, cache, batch, split)
     }
 
     fn gemm(&self, sess: &Session, stream: OnecatStream, desc: OnecatGemmFp16Desc) -> Result<()> {
@@ -535,19 +553,107 @@ pub(super) fn score_passes(score_rows: i32, num_tokens: i32) -> Result<Vec<(i32,
 ///
 /// The rows are independent, so they are scored in passes of `scratch.score_rows` through the
 /// one score buffer; only the expansion runs once over all rows. This bounds the buffer by the
-/// planner's budget instead of `max_tokens x max_context`. The first pass compacts the logical
-/// blocks each sequence owns into the owned-block lists; the later passes reuse them.
+/// planner's budget instead of `max_tokens x max_context`.
+///
+/// `split`: the communicator of the stage's cards when its ranks share the rows: every rank must
+/// pass it, with the same batch. Each rank then scores its `1 / width` of the rows and the ranks
+/// swap their selected pools, so the result on every rank is the one of the whole batch on one
+/// card, byte for byte.
 pub(super) fn pick_topk(
     exec: &Glm5Exec,
     spec: &Glm5IndexerSpec,
     scratch: &Glm5IndexerScratch,
     cache: &Glm5IndexerCache,
     batch: &Glm5IndexerBatch,
+    split: Option<&Comm>,
+) -> Result<()> {
+    match split {
+        None => rank_rows(
+            exec,
+            spec,
+            scratch,
+            cache,
+            batch,
+            0..batch.num_tokens,
+            false,
+        )?,
+        Some(comm) => rank_share(exec, spec, scratch, cache, batch, comm)?,
+    }
+    ops_mla::pooled_key_expand_topk(
+        &OnecatPooledKeyExpandDesc {
+            pool_topk: scratch.pool_topk.as_ptr().cast(),
+            positions: batch.positions.as_ptr().cast(),
+            out_topk: scratch.topk.as_mut_ptr().cast(),
+            num_rows: batch.num_tokens,
+            topk_pools: spec.topk_pools(),
+            pool_size: spec.pool,
+        },
+        exec.stream,
+    )
+}
+
+/// This rank's `1 / width` of the rows, then the swap of every rank's pools: rank `r` ranks the
+/// rows `r * per .. (r + 1) * per` and all-gathers them in place; the fewer than `width` rows
+/// after them every rank ranks itself, so the gather stays equal slices.
+fn rank_share(
+    exec: &Glm5Exec,
+    spec: &Glm5IndexerSpec,
+    scratch: &Glm5IndexerScratch,
+    cache: &Glm5IndexerCache,
+    batch: &Glm5IndexerBatch,
+    comm: &Comm,
+) -> Result<()> {
+    let width = comm.world_size();
+    let per_rank = batch.num_tokens / width;
+    let own = comm.rank() * per_rank;
+    rank_rows(
+        exec,
+        spec,
+        scratch,
+        cache,
+        batch,
+        own..own + per_rank,
+        false,
+    )?;
+    rank_rows(
+        exec,
+        spec,
+        scratch,
+        cache,
+        batch,
+        width * per_rank..batch.num_tokens,
+        per_rank > 0,
+    )?;
+    let topk_pools = spec.topk_pools() as usize;
+    ops_comm::all_gather(
+        comm,
+        scratch
+            .pool_topk
+            .ptr()
+            .byte_add(own as usize * topk_pools * std::mem::size_of::<i32>()),
+        scratch.pool_topk.mut_ptr(),
+        per_rank as usize * topk_pools,
+        OnecatDtype::ONECAT_DTYPE_INT32,
+        exec.stream,
+    )
+}
+
+/// Scores and ranks the rows `range` of the batch into `scratch.pool_topk`. The first pass of a
+/// batch on a card compacts the logical blocks each sequence owns into the owned-block lists; the
+/// later passes reuse them, as does the first one here when `owned_ready` says they are built.
+fn rank_rows(
+    exec: &Glm5Exec,
+    spec: &Glm5IndexerSpec,
+    scratch: &Glm5IndexerScratch,
+    cache: &Glm5IndexerCache,
+    batch: &Glm5IndexerBatch,
+    range: Range<i32>,
+    owned_ready: bool,
 ) -> Result<()> {
     /// `q_is_ag_layout` bit: take the owned-block lists of an earlier pass.
     const REUSE_OWNED_BLOCKS: i32 = 0x10;
     let Glm5Exec { sess, stream, .. } = *exec;
-    let passes = score_passes(scratch.score_rows, batch.num_tokens)?;
+    let passes = score_passes(scratch.score_rows, range.len() as i32)?;
     let page_size_comp = cache.block_size / spec.pool;
     let q_row_bytes = (spec.num_heads * spec.head_dim) as usize * 2;
     let weights_row_bytes = spec.num_heads as usize * 4;
@@ -555,8 +661,9 @@ pub(super) fn pick_topk(
     let q_rotated = scratch.q_rotated.ptr();
     let weights = scratch.weights.ptr();
     let pool_topk = scratch.pool_topk.ptr();
-    for (first, rows) in passes {
-        let first_row = first as usize;
+    for (offset, rows) in passes {
+        let first_row = (range.start + offset) as usize;
+        let reuse = owned_ready || offset > 0;
         let row_ints = |ptr: DevicePtr| ptr.elem_add::<i32>(first_row).as_ptr().cast();
         let token_to_seq = row_ints(batch.token_to_seq);
         let positions = row_ints(batch.positions);
@@ -592,7 +699,7 @@ pub(super) fn pick_topk(
                 dcp_rank: 0,
                 virtual_dummy_block: NO_DUMMY_BLOCK,
                 phys_dummy_block: NO_DUMMY_BLOCK,
-                q_is_ag_layout: if first > 0 { REUSE_OWNED_BLOCKS } else { 0 },
+                q_is_ag_layout: if reuse { REUSE_OWNED_BLOCKS } else { 0 },
             },
             stream,
         )?;
@@ -614,15 +721,5 @@ pub(super) fn pick_topk(
             stream,
         )?;
     }
-    ops_mla::pooled_key_expand_topk(
-        &OnecatPooledKeyExpandDesc {
-            pool_topk: scratch.pool_topk.as_ptr().cast(),
-            positions: batch.positions.as_ptr().cast(),
-            out_topk: scratch.topk.as_mut_ptr().cast(),
-            num_rows: batch.num_tokens,
-            topk_pools: spec.topk_pools(),
-            pool_size: spec.pool,
-        },
-        stream,
-    )
+    Ok(())
 }

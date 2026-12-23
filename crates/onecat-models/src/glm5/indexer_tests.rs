@@ -292,6 +292,7 @@ fn indexer_matches_the_cpu_reference() -> Result<()> {
             &batch,
             DevicePtr::from_buf(&x_buf),
             DevicePtr::from_buf(&q_a_buf),
+            None,
         )?;
         let width = spec.row_width() as usize;
         let rows: Vec<i32> = gpu

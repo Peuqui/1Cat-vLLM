@@ -181,6 +181,12 @@ impl Glm5LayerScratch {
         &self.hc
     }
 
+    /// The MLA block's scratch, for the tests that look inside a step of an MLA layer.
+    #[cfg(test)]
+    pub(super) fn mla(&self) -> &Glm5MlaScratch {
+        &self.mla
+    }
+
     /// Cuts the buffers at `slots`; a layer kind the stage does not hold gets none.
     pub fn from_slots(
         arena: &ScratchArena,
@@ -385,6 +391,7 @@ impl Glm5Layer {
             batch,
             scratch.block_in.ptr(),
             block_out,
+            comm,
         )?;
         sum_over_stage(
             &self.spec,
@@ -406,6 +413,7 @@ impl Glm5Layer {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attend(
         &self,
         exec: &Glm5Exec,
@@ -414,13 +422,15 @@ impl Glm5Layer {
         batch: &Glm5Batch,
         input: DevicePtr,
         output: DeviceMutPtr,
+        comm: Option<&Comm>,
     ) -> Result<()> {
         match (&self.attention, state) {
             (Glm5Attention::Kda(layer), Glm5LayerState::Kda(state)) => {
                 layer.forward(exec, &scratch.kda, state, &batch.kda(), input, output)
             }
             (Glm5Attention::Mla(layer), Glm5LayerState::Mla(cache)) => {
-                layer.forward(exec, &scratch.mla, cache, &batch.mla(), input, output)
+                let comm = collective_comm(self.spec.tp.width, comm, "GLM indexer all_gather")?;
+                layer.forward(exec, &scratch.mla, cache, &batch.mla(), input, output, comm)
             }
             _ => bail!("the layer's state does not belong to its attention"),
         }

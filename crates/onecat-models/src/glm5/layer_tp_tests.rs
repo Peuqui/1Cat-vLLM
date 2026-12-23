@@ -3,7 +3,7 @@
 // (collapse, KDA or sparse MLA, `sum_over_stage`, expand) and the whole layer, one thread per card
 // with the real all-reduce of the layer, against the same layer on one card. The packs are made on
 // demand in `GLM5_TEST_TP_PACKS_DIR`; the cards are `GLM5_TEST_TP_GPUS`, and the one-card run takes
-// the first visible card. The tests are `#[ignore]`d: they need the checkpoint and two cards.
+// the first of them. The tests are `#[ignore]`d: they need the checkpoint and two cards.
 //
 // The two kinds of layer of a stage: layer 0 (KDA with the dense MLP, pack `1,1,43` stage 0) and
 // layer 3 (sparse MLA with the MoE, pack `3,1,41` stage 1). The streams `[T, 4, hidden]` FP32 the
@@ -19,8 +19,8 @@ use onecat_plan::{GlmStageLayers, GlmTpDims, ModelConfig, glm_indexer_owned};
 use super::layer_tests::STREAMS;
 use super::stage_tests::load_rank_pack;
 use super::test_support::{
-    activations, bind_prepacked_for, checkpoint, download, kda_state, on_cards, rel_rms, session,
-    tp_pack, upload,
+    activations, bind_prepacked_for, checkpoint, download, kda_state, on_cards, rel_rms,
+    tp_devices, tp_pack, upload,
 };
 use super::{
     Glm5Batch, Glm5HcScratch, Glm5Layer, Glm5LayerScratch, Glm5LayerSpec, Glm5LayerState,
@@ -40,6 +40,8 @@ const TOLERANCE: f32 = 1e-3;
 /// The least the layer moves the streams, as a share of their RMS: a layer that did nothing would
 /// pass the comparison with any rank count.
 const MIN_EFFECT: f32 = 1e-4;
+/// Cards of the stage.
+const WIDTH: usize = 2;
 
 struct Case {
     layer: usize,
@@ -69,6 +71,11 @@ enum Part {
 struct RankRun {
     inputs: Vec<Vec<f32>>,
     outputs: Vec<Vec<f32>>,
+    /// Of an MLA layer's attention half, per step: the positions its indexer selected `[tokens,
+    /// row_width]` and the heads' attention output `[tokens, rank heads * v_head_dim]` FP16, before
+    /// the output projection sums the heads. Empty for the other runs.
+    selected: Vec<Vec<i32>>,
+    head_outputs: Vec<Vec<u16>>,
 }
 
 /// Rank `rank` of a stage of `width` cards: runs `part` of the layer on every step of `STEPS` over
@@ -130,7 +137,10 @@ fn run_rank(
     let mut run = RankRun {
         inputs: Vec::new(),
         outputs: Vec::new(),
+        selected: Vec::new(),
+        head_outputs: Vec::new(),
     };
+    let look_inside = part == Part::Attention && matches!(state, Glm5LayerState::Mla(_));
     let mut consumed = 0;
     for &tokens in &STEPS {
         let rows = &embeddings[consumed * hidden..(consumed + tokens) * hidden];
@@ -181,6 +191,19 @@ fn run_rank(
             }
         }
         ops_mem::stream_sync(stream)?;
+        if look_inside {
+            let mla = scratch.mla();
+            run.selected.push(download(
+                sess,
+                mla.indexer.topk_indices(),
+                tokens * spec.mla.indexer.row_width() as usize,
+            )?);
+            run.head_outputs.push(download(
+                sess,
+                mla.o_heads(),
+                tokens * (spec.mla.num_heads * spec.mla.v_head_dim) as usize,
+            )?);
+        }
         run.outputs.push(download::<f32>(
             sess,
             DevicePtr::from_buf(&streams),
@@ -191,20 +214,21 @@ fn run_rank(
     Ok(run)
 }
 
-/// The layer on one card, and on the two cards of a stage: the ranks agree with each other bit for
-/// bit and with the one card within `TOLERANCE`, and the layer changes the streams by far more
-/// than that.
-fn check_layer(case: &Case, part: Part) -> Result<()> {
+/// The same steps on one card and on the two cards of the stage (`GLM5_TEST_TP_GPUS`); the one card
+/// is the first of them, so the reference is of the kind of the stage's cards.
+fn run_one_and_two_cards(case: &Case, part: Part) -> Result<(RankRun, Vec<RankRun>)> {
     let checkpoint = checkpoint()?;
     let cfg = ModelConfig::from_model_dir(&checkpoint)?;
     let one_pack = tp_pack(&checkpoint, case.split, case.stage, 1)?;
-    let two_pack = tp_pack(&checkpoint, case.split, case.stage, 2)?;
+    let two_pack = tp_pack(&checkpoint, case.split, case.stage, WIDTH)?;
     let total: usize = STEPS.iter().sum();
     let embeddings = activations(total, cfg.hidden_size);
 
-    let sess = session()?;
+    // A V100 reference against an RTX pair (or the reverse) would compare two architectures.
+    let sess = Session::new(tp_devices(WIDTH)?[0])?;
+    sess.bind_thread()?;
     let one = run_rank(&cfg, case, &one_pack, part, &sess, None, 0, 1, &embeddings)?;
-    let ranks = on_cards(2, |rank, sess, comm| {
+    let ranks = on_cards(WIDTH, |rank, sess, comm| {
         run_rank(
             &cfg,
             case,
@@ -213,10 +237,18 @@ fn check_layer(case: &Case, part: Part) -> Result<()> {
             sess,
             Some(comm),
             rank,
-            2,
+            WIDTH,
             &embeddings,
         )
     })?;
+    Ok((one, ranks))
+}
+
+/// The layer on one card, and on the two cards of a stage: the ranks agree with each other bit for
+/// bit and with the one card within `TOLERANCE`, and the layer changes the streams by far more
+/// than that.
+fn check_layer(case: &Case, part: Part) -> Result<()> {
+    let (one, ranks) = run_one_and_two_cards(case, part)?;
     for (step, tokens) in STEPS.iter().enumerate() {
         assert!(
             ranks[0].outputs[step] == ranks[1].outputs[step],
@@ -271,4 +303,61 @@ fn a_kda_layer_with_a_dense_mlp_on_two_cards_matches_one_card() -> Result<()> {
 #[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_TP_PACKS_DIR, GLM5_TEST_TP_GPUS: the checkpoint and two cards"]
 fn an_mla_layer_with_experts_on_two_cards_matches_one_card() -> Result<()> {
     check_layer(&MLA_MOE, Part::WholeLayer)
+}
+
+/// The positions the indexer of a token selected that the token may attend to (up to its own
+/// position), sorted. A row of the indexer's output also holds entries the attention ignores: the
+/// padding, and the pools of a short context that are not there yet, whose content is whatever the
+/// score buffer held.
+fn visible_positions(row: &[i32], position: usize) -> Vec<i32> {
+    let mut visible: Vec<i32> = row
+        .iter()
+        .copied()
+        .filter(|&p| (0..=position as i32).contains(&p))
+        .collect();
+    visible.sort_unstable();
+    visible
+}
+
+/// What of the two-card MLA attention is exactly the one-card one: the indexer selects the same
+/// positions, and each rank's heads give bit for bit what the same heads give on one card. So
+/// what the two-card layer adds differently (`TOLERANCE`) comes from the sum of the two FP16
+/// partial output projections alone.
+#[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_TP_PACKS_DIR, GLM5_TEST_TP_GPUS: the checkpoint and two cards"]
+fn the_heads_of_an_mla_layer_on_two_cards_are_those_of_one_card() -> Result<()> {
+    let (one, ranks) = run_one_and_two_cards(&MLA_MOE, Part::Attention)?;
+    let cfg = ModelConfig::from_model_dir(&checkpoint()?)?;
+    let heads_per_rank = cfg.num_attention_heads / ranks.len();
+    let width = heads_per_rank * cfg.mla_v_head_dim as usize;
+    let mut first_position = 0;
+    for (step, &tokens) in STEPS.iter().enumerate() {
+        let row_width = one.selected[step].len() / tokens;
+        for (rank, run) in ranks.iter().enumerate() {
+            for token in 0..tokens {
+                let row = |selected: &[i32]| {
+                    visible_positions(
+                        &selected[token * row_width..(token + 1) * row_width],
+                        first_position + token,
+                    )
+                };
+                assert!(
+                    row(&run.selected[step]) == row(&one.selected[step]),
+                    "step {step} token {token}: rank {rank} selects other positions than one card"
+                );
+                let got = &run.head_outputs[step][token * width..(token + 1) * width];
+                let at = token * width * ranks.len() + rank * width;
+                assert!(
+                    got == &one.head_outputs[step][at..at + width],
+                    "step {step} token {token}: the heads of rank {rank} differ from the same heads on one card"
+                );
+            }
+            eprintln!(
+                "step {step} ({tokens} tokens) rank {rank}: the selected positions and all {} head outputs equal those of one card",
+                tokens * width
+            );
+        }
+        first_position += tokens;
+    }
+    Ok(())
 }

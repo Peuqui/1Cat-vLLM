@@ -24,6 +24,8 @@ mod indexer_chunk_tests;
 #[cfg(test)]
 mod indexer_kernel_tests;
 #[cfg(test)]
+mod indexer_split_tests;
+#[cfg(test)]
 mod indexer_tests;
 mod kda;
 #[cfg(test)]

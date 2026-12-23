@@ -179,6 +179,28 @@ fn a_kda_geometry_with_a_zero_is_refused() {
     }
 }
 
+/// The ranks of a stage share the indexer rows of a big step only: a prefill chunk, not decode or
+/// the verify step, and not on one card.
+#[test]
+fn the_indexer_rows_are_shared_by_big_steps_of_a_stage_of_two_cards() {
+    let split = glm_budget::indexer_rows_split;
+    assert!(split(2048, 959_504, 2));
+    assert!(split(1024, 16_384, 2));
+    assert!(split(glm_budget::INDEXER_SPLIT_MIN_ROWS, 2048, 2));
+    assert!(!split(glm_budget::INDEXER_SPLIT_MIN_ROWS - 1, 959_504, 2));
+    assert!(!split(1, 959_504, 2), "decode stays whole");
+    assert!(!split(8, 959_504, 2), "a verify step stays whole");
+    assert!(
+        !split(2048, 959_504, 1),
+        "one card has nobody to share with"
+    );
+    assert!(!split(
+        2048,
+        glm_budget::INDEXER_SPLIT_MIN_CONTEXT_TOKENS - 1,
+        2
+    ));
+}
+
 /// The parallelism of the plan is one function of its concurrency: at least one sequence.
 #[test]
 fn max_batch_is_the_concurrency_with_a_floor_of_one() {
