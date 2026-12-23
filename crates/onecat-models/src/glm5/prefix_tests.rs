@@ -117,7 +117,7 @@ fn execute(
     )
 }
 
-/// The latent rows and pooled keys of `blocks` in every MLA layer of the stage.
+/// The latent rows and pooled keys of `blocks`, with their scales, in every MLA layer of the stage.
 fn kv_blocks(runner: &Glm5Runner, sess: &Session, blocks: &[i32]) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     for state in &runner.state.layers {
@@ -125,7 +125,12 @@ fn kv_blocks(runner: &Glm5Runner, sess: &Session, blocks: &[i32]) -> Result<Vec<
             continue;
         };
         let total = cache.num_blocks as usize;
-        for buffer in [&cache.latent, &cache.indexer.pools] {
+        for buffer in [
+            &cache.latent,
+            &cache.latent_scales,
+            &cache.indexer.pools,
+            &cache.indexer.pool_scales,
+        ] {
             let all = download::<u8>(sess, buffer, buffer.len())?;
             let per_block = buffer.len() / total;
             for &block in blocks {
@@ -386,6 +391,11 @@ fn run_stage(split: &str, stage: usize) -> Result<()> {
                 one_piece.rel
             );
             clean += 1;
+        } else {
+            println!(
+                "A {a} + B {b} not compared, the router picked other experts at (layer, token) {:?}",
+                one_piece.flips
+            );
         }
     }
     assert!(
