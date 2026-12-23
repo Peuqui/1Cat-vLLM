@@ -26,7 +26,7 @@ use super::{Glm5KdaBatch, Glm5KdaReplay, Glm5LayerSpec, Glm5Runner, Glm5Stage, K
 use crate::blocks::{GdnPoolConfig, HybridGdnPool};
 use crate::{DraftTicket, GraphCaptureDims, SpecProfile, StageSpeculator, StepInput, VerifyWidths};
 
-/// Round cost per verified draft token relative to the fixed round cost, the V1 value for
+/// Round cost per verified draft token relative to the fixed round cost, the value for
 /// GLM-5.3-Flash with its DFlash2 drafter on PP5 (rho = 0.119). The throughput rule picks each
 /// sequence's verify length from it. V2 measures the same: with the verify length pinned to
 /// 1..6 (a measurement build; the tree has no switch for it) the round time over the verified
@@ -52,7 +52,7 @@ pub(super) fn ensure_coupled_kda_slots(pool: &GdnPoolConfig) -> Result<()> {
 }
 
 /// What the PP speculation machine needs to know about the GLM speculator: verify length
-/// `1 + draft_block`, one sequence per round, the length rule of V1.
+/// `1 + draft_block`, one sequence per round, the length from `VerifyLengthConfig`.
 pub fn glm_spec_profile(draft_block: usize) -> Result<SpecProfile> {
     let params = VerifyLengthConfig {
         verify_cost_ratio: Some(GLM_VERIFY_COST_RATIO),
