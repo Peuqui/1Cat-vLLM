@@ -514,11 +514,11 @@ bool test_stream_slots_and_failures() {
 bool test_too_large_for_the_staging() {
   Group g;
   if (!g.create() || !g.set_copy_path(true)) return false;
-  OnecatDeviceInfo info[kRanks] = {};
   size_t big_bytes = SIZE_MAX;
   for (int32_t r = 0; r < kRanks; ++r) {
-    EXPECT_OK(onecat_device_query(r, &info[r]));
-    big_bytes = std::min<size_t>(big_bytes, info[r].free_vram_bytes / 5u * 3u);
+    uint64_t free_bytes = 0;
+    EXPECT_OK(onecat_device_free_vram(r, &free_bytes));
+    big_bytes = std::min<size_t>(big_bytes, free_bytes / 5u * 3u);
   }
   // The staging holds kRanks copies, more than is left beside the input.
   RankBuf big[kRanks];
