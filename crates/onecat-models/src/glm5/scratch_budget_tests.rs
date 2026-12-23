@@ -4,19 +4,25 @@
 // for the numbers of the real GLM-5.3-Flash `config.json` and compares the bytes with the planner's
 // layout total, for a stage with and without a dense layer and for stages missing the other layer kinds.
 // A buffer that is added or resized on one side only turns the test red. Needs one GPU
-// (`GLM5_TEST_GPU`, default 0); no checkpoint.
+// (`GLM5_TEST_GPU`, default 0); no checkpoint. `the_kda_chunk_workspace_costs_no_runner_a_byte`
+// compares layouts only and needs neither.
 
 use anyhow::Result;
-use onecat_plan::fixtures::glm_config;
+use onecat_ops::ssm as ops_ssm;
+use onecat_plan::fixtures::{glm_config, pp_config, rtx8000, v100};
 use onecat_plan::{
-    GlmScratchDims, GlmStageLayers, INDEXER_SCORES_BUDGET_BYTES, ModelConfig,
+    EngineConfig, GLM_KDA_CHUNK_MIN_WINDOW, GlmScratchDims, GlmStageLayers, GlmStageScratchBytes,
+    INDEXER_SCORES_BUDGET_BYTES, KdaScratchBytes, ModelConfig, SM70ExecutionPlan,
     glm_head_scratch_bytes, glm_stage_scratch_bytes, glm_state_slots, indexer_score_rows,
     indexer_scores_bytes, kda_slot_bytes,
 };
 
 use super::head::lm_head_config;
 use super::test_support::session;
-use super::{Glm5HeadCapacity, Glm5LayerSpec, Glm5StageCapacity, Glm5StageScratch};
+use super::{
+    Glm5HeadCapacity, Glm5LayerSpec, Glm5RunnerConfig, Glm5ScratchPlan, Glm5StageCapacity,
+    Glm5StageScratch,
+};
 use crate::blocks::{HybridGdnPool, LmHeadWeight, UnifiedLmHead};
 
 const MAX_TOKENS: i32 = 64;
@@ -191,5 +197,153 @@ fn state_slots_match_the_planner() -> Result<()> {
         (layer.conv_state.len() + layer.ssm_state.len()) as u64,
         glm_state_slots(max_batch) * kda_slot_bytes(&cfg)
     );
+    Ok(())
+}
+
+/// The scratch a runner cuts for `layers` and `capacity` (`Glm5ScratchPlan`, with the indexer's
+/// score buffer and owned-block lists of that capacity) is no byte larger than without the
+/// workspace of the chunked KDA prefill. Returns the window of the slot in chunks.
+fn chunk_window_of_a_free_workspace(
+    spec: &Glm5LayerSpec,
+    layers: &GlmStageLayers,
+    capacity: &Glm5StageCapacity,
+) -> i32 {
+    let what = format!("{layers:?}, {capacity:?}");
+    let plan = Glm5ScratchPlan::new(
+        spec,
+        layers,
+        capacity.max_tokens,
+        capacity.max_context,
+        capacity.owned(),
+    );
+    let without = GlmStageScratchBytes {
+        kda: KdaScratchBytes {
+            chunk: 0,
+            ..plan.bytes.kda
+        },
+        ..plan.bytes
+    };
+    let layout = plan.bytes.layout();
+    assert_eq!(
+        layout.layout.total(),
+        without.layout().layout.total(),
+        "{what}"
+    );
+    let slot = layout.slots.kda.chunk;
+    assert!(slot.bytes >= plan.bytes.kda.chunk, "{what}");
+    let window = ops_ssm::kda_chunk_window_chunks(slot.bytes, spec.kda.num_heads);
+    // Chunks of the longest sequence the chunk kernel can take in a step: none below its shortest.
+    let full = ops_ssm::kda_chunk_count(&[0, capacity.max_tokens], 1)
+        .unwrap()
+        .chunks;
+    assert!(
+        window >= GLM_KDA_CHUNK_MIN_WINDOW.min(full),
+        "{what}: a window of {window} chunks"
+    );
+    window
+}
+
+/// The workspace of the chunked KDA prefill costs no runner a byte: with the sizes a runner really
+/// asks for (the score buffer of its context, the owned-block lists of its sequences), not only
+/// with the planner's upper bounds, every stage shape with KDA layers keeps the scratch it has
+/// without that workspace and runs a window of at least `GLM_KDA_CHUNK_MIN_WINDOW` chunks. The
+/// stages of the five-card plan are among them, with the config the runner takes from the plan.
+/// No GPU.
+#[test]
+fn the_kda_chunk_workspace_costs_no_runner_a_byte() -> Result<()> {
+    const STEP_TOKENS: [i32; 8] = [1, 64, 256, 512, 1024, 2048, 4096, 8192];
+    const CONTEXTS: [i32; 4] = [256, 8192, 65_536, 1_048_576];
+    const SEQUENCES: [i32; 3] = [1, 4, 64];
+    let cfg = glm_config()?;
+    let spec = Glm5LayerSpec::from_model_config(&cfg);
+    let mut smallest: Option<(i32, String)> = None;
+    let mut note = |window: i32, max_tokens: i32, what: String| {
+        if max_tokens >= GLM_KDA_CHUNK_MIN_WINDOW * ops_ssm::KDA_CHUNK_TOKENS
+            && smallest.as_ref().is_none_or(|(least, _)| window < *least)
+        {
+            smallest = Some((window, what));
+        }
+    };
+    let mut shapes = 0;
+    for flags in 0u8..32 {
+        let held = |bit: u8| flags & (1 << bit) != 0;
+        let layers = GlmStageLayers {
+            is_first: held(0),
+            has_kda: true,
+            has_mla: held(1),
+            has_dense: held(2),
+            has_moe: held(3),
+            is_last: held(4),
+        };
+        for max_tokens in STEP_TOKENS {
+            for max_context in CONTEXTS {
+                for max_seqs in SEQUENCES {
+                    let capacity = Glm5StageCapacity {
+                        max_tokens: max_tokens.max(max_seqs),
+                        max_context,
+                        max_seqs,
+                        block_size: 16,
+                        num_blocks: 2,
+                        indexer_ring: 4,
+                    };
+                    let window = chunk_window_of_a_free_workspace(&spec, &layers, &capacity);
+                    note(
+                        window,
+                        capacity.max_tokens,
+                        format!("{layers:?}, {capacity:?}"),
+                    );
+                    shapes += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        shapes,
+        32 * STEP_TOKENS.len() * CONTEXTS.len() * SEQUENCES.len()
+    );
+
+    let cards = [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)];
+    let config = EngineConfig {
+        max_concurrency: 4,
+        gpu_memory_util: 0.97,
+        // One planner prices the V100 and the RTX stages, which no single backend library serves.
+        strict_plan: false,
+        ..pp_config(&cards)
+    };
+    let plan = SM70ExecutionPlan::resolve(&config, &cards, &cfg)?;
+    let runner = Glm5RunnerConfig::from_plan(&plan)?;
+    let stages = &plan.pp_stages.as_ref().expect("pipeline plan").stages;
+    let mut with_kda = 0;
+    for planned in stages {
+        let layers = stage(
+            &cfg,
+            planned.first_layer..planned.first_layer + planned.num_layers,
+        );
+        if !layers.has_kda {
+            continue;
+        }
+        with_kda += 1;
+        let capacity = Glm5StageCapacity {
+            max_tokens: runner.max_step_tokens as i32,
+            max_context: runner.max_context as i32,
+            max_seqs: runner.max_batch as i32,
+            block_size: runner.block_size as i32,
+            num_blocks: runner.kv_blocks as i32,
+            indexer_ring: 4,
+        };
+        let window = chunk_window_of_a_free_workspace(&spec, &layers, &capacity);
+        eprintln!(
+            "stage {} of the five-card plan ({} tokens per step, context {}): window of {window} chunks",
+            planned.stage, capacity.max_tokens, capacity.max_context
+        );
+        note(
+            window,
+            capacity.max_tokens,
+            format!("stage {} of the five-card plan", planned.stage),
+        );
+    }
+    assert!(with_kda > 0, "no stage of the five-card plan holds KDA");
+    let (window, what) = smallest.expect("no step of a minimum window");
+    eprintln!("smallest window of a step of at least the minimum window: {window} chunks ({what})");
     Ok(())
 }

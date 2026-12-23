@@ -7,7 +7,8 @@ use std::collections::HashMap;
 
 use crate::glm_scratch::{
     GLM_PHASE_DENSE, GLM_PHASE_EMBED, GLM_PHASE_HEAD, GLM_PHASE_KDA, GLM_PHASE_MLA, GLM_PHASE_MOE,
-    GlmStageScratchBytes, KdaScratchSlots, MlaScratchSlots, MlpScratchSlots, MoeScratchSlots,
+    GlmStageScratchBytes, KDA_CHUNK_BUFFER, KdaScratchSlots, MlaScratchSlots, MlpScratchSlots,
+    MoeScratchSlots,
 };
 use crate::glm_scratch_steps::DENSE;
 use crate::scratch_layout::{
@@ -80,6 +81,40 @@ pub(crate) fn place_phases(
         head_workspace,
         embedded,
     }
+}
+
+/// The buffers that take the largest hole of the arena instead of a place of their own size
+/// (`PhasedScratch::place_in_hole`), by name: a kernel workspace whose size only trades memory for
+/// launches. `bytes` of such a request is the least it needs.
+pub(crate) const HOLE_BUFFERS: [&str; 1] = [KDA_CHUNK_BUFFER];
+
+/// The phase buffers of a stage as requests: those of a fixed size, which `packing_order` orders,
+/// and the hole buffers, which are placed after them and so move none of them.
+pub(crate) struct PhaseRequests {
+    pub(crate) sized: Vec<PhaseRequest>,
+    pub(crate) holes: Vec<PhaseRequest>,
+}
+
+pub(crate) fn phase_requests(bytes: &GlmStageScratchBytes) -> PhaseRequests {
+    let mut requests = PhaseRequests {
+        sized: Vec::new(),
+        holes: Vec::new(),
+    };
+    place_phases(bytes, &mut |phase, name, bytes, steps| {
+        let request = PhaseRequest {
+            phase,
+            name,
+            bytes,
+            steps,
+        };
+        if HOLE_BUFFERS.contains(&name) {
+            requests.holes.push(request);
+        } else {
+            requests.sized.push(request);
+        }
+        ScratchSlot::default()
+    });
+    requests
 }
 
 /// How many of a phase's largest buffers the order search permutes (`packing_order`): 4 are 24
@@ -192,28 +227,35 @@ pub(crate) fn packing_order(requests: &[PhaseRequest]) -> Vec<usize> {
     order
 }
 
-/// Places `requests` in `packing_order` (the order the blocks declare their buffers in packed the
-/// KDA phase of the first stage into 836 MiB where its steps keep 553 MiB alive at once). Without
-/// `share` every buffer gets memory of its own, largest first
+/// Places the sized `requests` in `packing_order` (the order the blocks declare their buffers in
+/// packed the KDA phase of the first stage into 836 MiB where its steps keep 553 MiB alive at
+/// once), then every hole buffer into the largest hole that leaves. Without `share` every buffer
+/// gets memory of its own, largest first, a hole buffer its least size
 /// (`GlmStageScratchBytes::layout_disjoint`). Returns the slot of each buffer by name.
 pub(crate) fn place_packed(
     phased: &mut PhasedScratch,
-    requests: Vec<PhaseRequest>,
+    requests: PhaseRequests,
     share: bool,
 ) -> HashMap<&'static str, ScratchSlot> {
+    let PhaseRequests { sized, holes } = requests;
     let order = if share {
-        packing_order(&requests)
+        packing_order(&sized)
     } else {
-        let mut order: Vec<usize> = (0..requests.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(requests[i].bytes));
+        let mut order: Vec<usize> = (0..sized.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(sized[i].bytes));
         order
     };
-    let mut slots = HashMap::with_capacity(requests.len());
-    for request in order.into_iter().map(|i| &requests[i]) {
-        let slot = if share {
-            phased.place_during(request.phase, request.name, request.bytes, request.steps)
-        } else {
-            phased.place(GLM_PHASE_KDA, request.name, request.bytes)
+    let mut slots = HashMap::with_capacity(sized.len() + holes.len());
+    let placed = order.into_iter().map(|i| (&sized[i], false));
+    for (request, hole) in placed.chain(holes.iter().map(|request| (request, true))) {
+        let slot = match (share, hole) {
+            (true, false) => {
+                phased.place_during(request.phase, request.name, request.bytes, request.steps)
+            }
+            (true, true) => {
+                phased.place_in_hole(request.phase, request.name, request.bytes, request.steps)
+            }
+            (false, _) => phased.place(GLM_PHASE_KDA, request.name, request.bytes),
         };
         let previous = slots.insert(request.name, slot);
         assert!(

@@ -8,6 +8,7 @@
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
+use onecat_ops::ssm as ops_ssm;
 use onecat_ops::{DeviceMutPtr, DevicePtr};
 use onecat_plan::{GlmStageLayers, ModelConfig, glm_indexer_owned, test_env};
 use onecat_weights::{LoadOptions, WeightArena};
@@ -205,7 +206,8 @@ fn kda_layer_with_mhc_and_dense_mlp_matches_the_cpu_reference() -> Result<()> {
             tokens as i32,
             stream,
         )?;
-        let offsets = upload(&sess, &[0, tokens as i32])?;
+        let host_offsets = [0, tokens as i32];
+        let offsets = upload(&sess, &host_offsets)?;
         let sequences = upload(&sess, &vec![0i32; tokens])?;
         let positions = upload(
             &sess,
@@ -224,6 +226,7 @@ fn kda_layer_with_mhc_and_dense_mlp_matches_the_cpu_reference() -> Result<()> {
                 num_seqs: 1,
                 num_tokens: tokens as i32,
                 max_blocks_per_seq: 1,
+                kda_chunks: ops_ssm::kda_chunk_count(&host_offsets, 1)?,
                 kda_replay: None,
             },
             DeviceMutPtr::from_buf(&streams_buf),

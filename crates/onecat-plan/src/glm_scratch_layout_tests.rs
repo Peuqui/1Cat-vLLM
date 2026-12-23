@@ -8,32 +8,37 @@
 //   packed         what `packing_order` packs
 // The rule is `bound <= packed <= largest first` for every stage; `--nocapture` prints the table.
 
+use std::collections::BTreeMap;
+
+use onecat_ops::ssm as ops_ssm;
+
 use crate::fixtures::glm_config;
 use crate::glm_budget::INDEXER_SCORES_BUDGET_BYTES;
 use crate::glm_scratch::{
-    GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, IndexerOwned, glm_stage_scratch_bytes,
+    GLM_KDA_CHUNK_MIN_WINDOW, GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, IndexerOwned,
+    KDA_CHUNK_BUFFER, KdaScratchBytes, glm_stage_scratch_bytes,
 };
 use crate::glm_scratch_layout::{
-    ORDER_SEARCH_BUFFERS, PhaseRequest, live_bytes, packing_order, place_phases,
+    ORDER_SEARCH_BUFFERS, PhaseRequest, live_bytes, packing_order, phase_requests,
 };
-use crate::scratch_layout::{PersistentScratch, ScratchPhase, ScratchSlot, ScratchSteps};
+use crate::scratch_layout::{PersistentScratch, ScratchPhase, ScratchSteps};
 
 const MIB: usize = 1024 * 1024;
 /// Step sizes of a stage: the prefill chunks a plan can take, from decode-only to twice the default.
 const TOKENS: [usize; 7] = [8, 256, 512, 1024, 2048, 4096, 8192];
+/// Step size -> window of the chunked KDA prefill in chunks -> stage shapes that run with it.
+const EXPECTED_WINDOWS: [(usize, &[(i32, usize)]); 6] = [
+    (256, &[(30, 32)]),
+    (512, &[(28, 32)]),
+    (1024, &[(25, 32)]),
+    (2048, &[(19, 32)]),
+    (4096, &[(7, 32)]),
+    (8192, &[(15, 16), (24, 16)]),
+];
 
+/// The buffers of a fixed size, which the order search places; the hole buffers come after them.
 fn requests_of(bytes: &GlmStageScratchBytes) -> Vec<PhaseRequest> {
-    let mut requests = Vec::new();
-    place_phases(bytes, &mut |phase, name, bytes, steps| {
-        requests.push(PhaseRequest {
-            phase,
-            name,
-            bytes,
-            steps,
-        });
-        ScratchSlot::default()
-    });
-    requests
+    phase_requests(bytes).sized
 }
 
 fn largest_first(requests: &[PhaseRequest]) -> Vec<usize> {
@@ -60,8 +65,9 @@ fn bound(requests: &[PhaseRequest]) -> usize {
         .unwrap_or(0)
 }
 
-/// Every combination of what a stage can hold, at every step size.
-fn stages() -> Vec<(String, GlmStageScratchBytes)> {
+/// Every combination of what a stage can hold, at every step size: the layers, the tokens of a
+/// step and the buffers.
+fn stages() -> Vec<(GlmStageLayers, usize, GlmStageScratchBytes)> {
     let cfg = glm_config().unwrap();
     let dims = GlmScratchDims::from_model_config(&cfg);
     let mut stages = Vec::new();
@@ -86,7 +92,7 @@ fn stages() -> Vec<(String, GlmStageScratchBytes)> {
                     blocks_per_seq: 65_537,
                 },
             );
-            stages.push((format!("{layers:?}, {tokens} tokens"), bytes));
+            stages.push((layers, tokens, bytes));
         }
     }
     stages
@@ -97,7 +103,8 @@ fn stages() -> Vec<(String, GlmStageScratchBytes)> {
 #[test]
 fn no_stage_packs_worse_than_largest_first_or_below_its_fullest_step() {
     let (mut smaller, mut at_bound, mut total) = (0, 0, 0);
-    for (what, bytes) in stages() {
+    for (layers, tokens, bytes) in stages() {
+        let what = format!("{layers:?}, {tokens} tokens");
         let requests = requests_of(&bytes);
         let before = first_fit(&requests, &largest_first(&requests));
         let packed = first_fit(&requests, &packing_order(&requests));
@@ -122,6 +129,97 @@ fn no_stage_packs_worse_than_largest_first_or_below_its_fullest_step() {
     // 560.05 MiB), and 232 stages need exactly what their fullest step keeps alive. A change of a
     // buffer size, a lifetime table or the search moves the counts and has to state them here.
     assert_eq!((total, smaller, at_bound), (64 * TOKENS.len(), 32, 232));
+}
+
+/// The workspace of the chunked KDA prefill (`kda.chunk`) is placed after every other buffer, into
+/// the largest hole the scratch has while the delta rule runs. So it costs no stage shape a byte
+/// and moves no other buffer, and the window a stage runs with is what its hole holds. A step of
+/// T tokens has at most T / 64 full chunks, whatever its sequences; `EXPECTED_WINDOWS` names the
+/// window of every step size, at least `GLM_KDA_CHUNK_MIN_WINDOW` chunks or all the step has.
+#[test]
+fn the_chunk_workspace_of_the_kda_block_takes_a_hole_and_costs_no_stage_a_byte() {
+    let heads =
+        i32::try_from(GlmScratchDims::from_model_config(&glm_config().unwrap()).kda_heads).unwrap();
+    let mut with_kda = 0;
+    // Step size -> window in chunks -> stage shapes.
+    let mut windows: BTreeMap<usize, BTreeMap<i32, usize>> = BTreeMap::new();
+    for (layers, tokens, bytes) in stages() {
+        let what = format!("{layers:?}, {tokens} tokens");
+        let without = GlmStageScratchBytes {
+            kda: KdaScratchBytes {
+                chunk: 0,
+                ..bytes.kda
+            },
+            ..bytes
+        };
+        let (with, reference) = (bytes.layout(), without.layout());
+        assert_eq!(with.layout.total(), reference.layout.total(), "{what}");
+        for placement in reference.layout.placements() {
+            if placement.name == KDA_CHUNK_BUFFER {
+                continue;
+            }
+            let same = with
+                .layout
+                .placements()
+                .iter()
+                .find(|other| other.name == placement.name);
+            assert_eq!(same, Some(placement), "{what}: {}", placement.name);
+        }
+        let slot = with.slots.kda.chunk;
+        if bytes.kda.chunk == 0 {
+            assert_eq!(slot.bytes, 0, "{what}");
+            continue;
+        }
+        with_kda += 1;
+        // The hole holds no buffer that is alive during the delta rule.
+        let chunk = with
+            .layout
+            .placements()
+            .iter()
+            .find(|placement| placement.name == KDA_CHUNK_BUFFER)
+            .unwrap();
+        for other in with.layout.placements() {
+            if other.name != KDA_CHUNK_BUFFER && other.slot.bytes > 0 && chunk.conflicts_with(other)
+            {
+                assert!(
+                    other.slot.end() <= slot.offset || slot.end() <= other.slot.offset,
+                    "{what}: {} overlaps the chunk workspace",
+                    other.name
+                );
+            }
+        }
+        assert!(slot.end() <= with.layout.total(), "{what}");
+        // Chunks of the longest step the chunk kernel can take: the least size is never sized
+        // beyond them.
+        let tokens_i32 = i32::try_from(tokens).unwrap();
+        let full = ops_ssm::kda_chunk_count(&[0, tokens_i32], 1)
+            .unwrap()
+            .chunks;
+        assert!(full > 0, "{what}");
+        let window = ops_ssm::kda_chunk_window_chunks(slot.bytes, heads);
+        assert!(
+            window >= GLM_KDA_CHUNK_MIN_WINDOW.min(full),
+            "{what}: {window}"
+        );
+        *windows
+            .entry(tokens)
+            .or_default()
+            .entry(window)
+            .or_default() += 1;
+    }
+    // Half of the stage shapes hold KDA layers; a step size of 8 tokens is too short for the chunk
+    // kernel and takes no workspace.
+    assert_eq!(with_kda, 32 * (TOKENS.len() - 1));
+    for (tokens, by_window) in &windows {
+        eprintln!("{tokens} tokens: window in chunks -> stage shapes {by_window:?}");
+    }
+    let windows: Vec<(usize, Vec<(i32, usize)>)> = windows
+        .into_iter()
+        .map(|(tokens, by_window)| (tokens, by_window.into_iter().collect()))
+        .collect();
+    // With today's buffers. A change of a buffer size, a lifetime table or the search moves the
+    // holes and has to state the windows here.
+    assert_eq!(windows, EXPECTED_WINDOWS.map(|(t, w)| (t, w.to_vec())));
 }
 
 /// The buffers of a block whose delta rule takes a workspace of its own (sizes in MiB, steps as

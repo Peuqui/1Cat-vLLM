@@ -2,10 +2,16 @@
 // 1Cat-vLLM 2.3.0 — Tests of the scratch layout (`scratch_layout.rs`) and of the GLM-5.3 stage
 // scratch placed with it (`glm_scratch.rs`), without a GPU.
 
+use onecat_ops::ssm as ops_ssm;
+
 use crate::fixtures::glm_config;
-use crate::glm_scratch::{GlmScratchDims, GlmStageLayers, IndexerOwned, glm_stage_scratch_bytes};
+use crate::glm_scratch::{
+    GLM_KDA_CHUNK_MIN_WINDOW, GlmScratchDims, GlmStageLayers, IndexerOwned,
+    glm_stage_scratch_bytes, kda_scratch_bytes,
+};
 use crate::scratch_layout::{
-    PersistentScratch, SCRATCH_ALIGN, ScratchLayout, ScratchLife, ScratchPhase, scratch_aligned,
+    PersistentScratch, SCRATCH_ALIGN, ScratchLayout, ScratchLife, ScratchPhase, ScratchSteps,
+    scratch_aligned,
 };
 
 const MIB: usize = 1024 * 1024;
@@ -195,6 +201,118 @@ fn kda_workspace_shares_memory_with_the_other_phases() {
             (persistent.slot.offset, persistent.slot.end())
         ));
     }
+}
+
+/// The workspace of the chunked KDA prefill is sized by the kernel's own formula. A stage runs with
+/// the window its slot holds (the least size, or the hole it got), and that slot holds every step
+/// the chunk kernel takes with that window: the kernel sizes its workspace by the tokens of the
+/// step alone, whatever the sequences. The least size is that of the minimum window, so it stops
+/// growing where a step is longer than that window.
+#[test]
+fn kda_chunk_workspace_holds_every_chunked_step() {
+    const HEADS: usize = 64;
+    let heads = HEADS as i32;
+    // A measured number, not a free choice: below it the chunked prefill of a step of many
+    // sequences was slower than the recurrent kernel (`GLM_KDA_CHUNK_MIN_WINDOW`).
+    assert_eq!(GLM_KDA_CHUNK_MIN_WINDOW, 7);
+    // The shortest sequence the chunk kernel takes, by the library's own count.
+    let chunks_of = |tokens: usize| {
+        ops_ssm::kda_chunk_count(&[0, tokens as i32], 1)
+            .unwrap()
+            .chunks
+    };
+    let shortest = (1..=1024).find(|&tokens| chunks_of(tokens) > 0).unwrap();
+    assert_eq!(shortest % ops_ssm::KDA_CHUNK_TOKENS as usize, 0);
+    for max_tokens in [shortest, shortest + 72, 1024, 4096] {
+        let least = kda_scratch_bytes(max_tokens, HEADS, 128).chunk;
+        assert!(least > 0, "{max_tokens}");
+        // Full chunks of the longest sequence of a step.
+        let full = chunks_of(max_tokens);
+        for slot in [least, least + least / 2, 3 * least] {
+            let window = ops_ssm::kda_chunk_window_chunks(slot, heads);
+            assert!(
+                window >= GLM_KDA_CHUNK_MIN_WINDOW.min(full),
+                "{max_tokens}: a slot of {slot} bytes holds a window of {window} chunks"
+            );
+            for tokens in [shortest, max_tokens / 2, max_tokens - 1, max_tokens] {
+                let tokens = tokens as i32;
+                let needed = ops_ssm::kda_chunk_workspace_bytes(tokens, heads, window);
+                assert!(
+                    needed <= slot,
+                    "{tokens} tokens in windows of {window} chunks need {needed} of {slot} bytes"
+                );
+                // Below the shortest sequence the kernel takes it has nothing to do and needs no
+                // workspace.
+                assert_eq!(needed > 0, tokens as usize >= shortest, "{tokens}");
+            }
+        }
+    }
+    for too_short in [0, 8, 64, shortest - 1] {
+        assert_eq!(kda_scratch_bytes(too_short, HEADS, 128).chunk, 0);
+    }
+    let min_window_tokens = (GLM_KDA_CHUNK_MIN_WINDOW * ops_ssm::KDA_CHUNK_TOKENS) as usize;
+    assert_eq!(
+        kda_scratch_bytes(8192, HEADS, 128).chunk,
+        kda_scratch_bytes(min_window_tokens, HEADS, 128).chunk
+    );
+    assert!(
+        kda_scratch_bytes(min_window_tokens - 1, HEADS, 128).chunk
+            < kda_scratch_bytes(min_window_tokens, HEADS, 128).chunk
+    );
+    assert_eq!(
+        kda_scratch_bytes(8192, HEADS, 128).chunk,
+        ops_ssm::kda_chunk_workspace_bytes(8192, heads, GLM_KDA_CHUNK_MIN_WINDOW)
+    );
+}
+
+/// A hole buffer takes the largest hole its steps leave, whole, and grows the arena only where no
+/// hole holds its least size.
+#[test]
+fn a_hole_buffer_takes_the_largest_hole_and_grows_the_arena_only_without_one() {
+    let phase = ScratchPhase(0);
+    let at = ScratchSteps::at;
+    let build = || {
+        let mut persistent = PersistentScratch::new();
+        persistent.place("keep", 3 * SCRATCH_ALIGN);
+        let mut phased = persistent.into_phases();
+        // Step 1 keeps [4, 6) and [10, 12) of the 16 units of the arena, step 0 all of it.
+        phased.place_during(phase, "whole", 16 * SCRATCH_ALIGN, at(0));
+        phased.place_during(phase, "head", 4 * SCRATCH_ALIGN, at(2));
+        phased.place_during(phase, "low", 2 * SCRATCH_ALIGN, at(1).or(at(2)));
+        phased.place_during(phase, "gap", 4 * SCRATCH_ALIGN, at(2));
+        phased.place_during(phase, "high", 2 * SCRATCH_ALIGN, at(1).or(at(2)));
+        phased
+    };
+    let start = 3 * SCRATCH_ALIGN;
+    // Holes of step 1: [0, 4), [6, 10) and [12, 16). The first of the largest is taken, whole.
+    let mut phased = build();
+    let hole = phased.place_in_hole(phase, "hole", SCRATCH_ALIGN + 1, at(1));
+    assert_eq!((hole.offset, hole.bytes), (start, 4 * SCRATCH_ALIGN));
+    // A second one works around the first and takes the next.
+    let second = phased.place_in_hole(phase, "second", 1, at(1));
+    assert_eq!(
+        (second.offset, second.bytes),
+        (start + 6 * SCRATCH_ALIGN, 4 * SCRATCH_ALIGN)
+    );
+    let layout = phased.finish();
+    assert_eq!(layout.arena_bytes(), 16 * SCRATCH_ALIGN);
+    assert_sound(&layout, "holes");
+    // A phase of its own is free everywhere: the hole is the arena.
+    let mut phased = build();
+    let other = phased.place_in_hole(ScratchPhase(1), "other", 1, at(1));
+    assert_eq!((other.offset, other.bytes), (start, 16 * SCRATCH_ALIGN));
+    // No hole of step 1 holds 5 units: the buffer is placed like any other and the arena grows.
+    let mut phased = build();
+    let grown = phased.place_in_hole(phase, "large", 5 * SCRATCH_ALIGN, at(1));
+    assert_eq!(
+        (grown.offset, grown.bytes),
+        (start + 12 * SCRATCH_ALIGN, 5 * SCRATCH_ALIGN)
+    );
+    assert_eq!(phased.finish().arena_bytes(), 17 * SCRATCH_ALIGN);
+    // A buffer that needs nothing gets nothing.
+    let mut phased = build();
+    assert_eq!(phased.place_in_hole(phase, "none", 0, at(1)).bytes, 0);
+    assert_eq!(phased.finish().arena_bytes(), 16 * SCRATCH_ALIGN);
 }
 
 #[test]

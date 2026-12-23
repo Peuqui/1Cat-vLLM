@@ -7,21 +7,27 @@
 //
 // Two sequences run through several steps, so the convolution history and the delta-rule state are
 // carried across calls, and the slots are not the first ones. `kda_layer_matches_the_cpu_reference`
-// takes short steps; `kda_layer_long_prefill_matches_the_cpu_reference` prefills 150 and 70 tokens
-// through the recurrent kernel and continues from the state it left.
+// stays below 64 tokens per step (the recurrent kernel);
+// `kda_layer_chunked_prefill_matches_the_cpu_reference` mixes steps of both kernels, and pins which
+// kernels each step takes (on a library without the chunk kernel: the recurrent one throughout).
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
+use onecat_ops::ssm as ops_ssm;
 use onecat_ops::{DeviceMutPtr, DevicePtr};
 use onecat_plan::{ModelConfig, test_env};
 use onecat_weights::{LoadOptions, WeightArena};
 use rayon::prelude::*;
 
+use super::kda::KdaRecurrence;
+use super::spec_state::KdaReplayRows;
 use super::test_support::{
     Fp8Linear, Gpu, activations, checkpoint, ensure_pack, f16_to_f32, f16s, f32s, kda_state,
     session, sigmoid, silu, upload,
 };
-use super::{Glm5Exec, Glm5KdaBatch, Glm5KdaLayer, Glm5KdaScratch, Glm5KdaSpec, Glm5Workspace};
+use super::{
+    Glm5Batch, Glm5Exec, Glm5KdaBatch, Glm5KdaLayer, Glm5KdaScratch, Glm5KdaSpec, Glm5Workspace,
+};
 
 const LAYER: usize = 0;
 const SPLIT: &str = "1,1,43";
@@ -179,21 +185,206 @@ impl Reference {
     }
 }
 
-/// One step of two sequences: the tokens of each.
-type Step = [usize; 2];
+/// One step of two sequences: tokens of each, and the kernel the step must take.
+type Step = ([usize; 2], KdaRecurrence);
 
 #[test]
 #[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_KDA_PACK_DIR: the GLM-5.3-Flash checkpoint and its stage 0 pack (1,1,43, made on demand)"]
 fn kda_layer_matches_the_cpu_reference() -> Result<()> {
-    check_against_reference(&[[20, 3], [1, 1], [3, 2]])
+    use KdaRecurrence::Recurrent;
+    check_against_reference(&[
+        ([20, 3], Recurrent),
+        ([1, 1], Recurrent),
+        ([3, 2], Recurrent),
+    ])
 }
 
-/// Prefill of 150 and 70 tokens, a decode token each, then 65 and 3 tokens and 70 and 64 tokens
-/// that continue from the state the steps before left.
+/// Prefill of 534 and 70 tokens (eight chunks and 22 tokens behind them; the second sequence has a
+/// single chunk and is the recurrent kernel's alone), a decode token each, 100 and 64 tokens (no
+/// sequence of two chunks) and 130 and 3 tokens (a mixed step below eight chunks): the recurrent
+/// kernel alone. Then 130 and 128 tokens (the chunk kernel resumes from the state the other kernel
+/// left), then 128 tokens each (nothing is left for the recurrent kernel).
 #[test]
 #[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_KDA_PACK_DIR: the GLM-5.3-Flash checkpoint and its stage 0 pack (1,1,43, made on demand)"]
-fn kda_layer_long_prefill_matches_the_cpu_reference() -> Result<()> {
-    check_against_reference(&[[150, 70], [1, 1], [65, 3], [70, 64]])
+fn kda_layer_chunked_prefill_matches_the_cpu_reference() -> Result<()> {
+    use KdaRecurrence::{Chunked, ChunkedThenRecurrent, Recurrent};
+    check_against_reference(&[
+        ([534, 70], ChunkedThenRecurrent),
+        ([1, 1], Recurrent),
+        ([100, 64], Recurrent),
+        ([130, 3], Recurrent),
+        ([130, 128], ChunkedThenRecurrent),
+        ([128, 128], Chunked),
+    ])
+}
+
+/// The token offsets of sequences of `lens` tokens.
+fn offsets_of(lens: &[i32]) -> Vec<i32> {
+    let mut offsets = vec![0i32];
+    for &len in lens {
+        offsets.push(offsets[offsets.len() - 1] + len);
+    }
+    offsets
+}
+
+/// What the chunk kernel takes of a step of sequences of `lens` tokens, as a runner counts it.
+fn chunk_count(lens: &[i32]) -> Result<ops_ssm::KdaChunkCount> {
+    ops_ssm::kda_chunk_count(&offsets_of(lens), lens.len() as i32)
+}
+
+/// Which kernels a step takes. The chunk kernel runs where the count of the step has a chunk for
+/// it, that is where a sequence has two full chunks and, next to a shorter sequence, the longest
+/// one has eight, and the recurrent kernel follows it where a token lies outside those chunks:
+/// neither is launched for nothing. Decode steps and steps of short sequences stay on the recurrent kernel
+/// alone, and so does every step with replay rows (a verify or its flush), every step without a
+/// count and every step of a library without the chunk kernel, whatever its length.
+#[test]
+fn kda_recurrence_follows_the_chunk_count_and_the_replay() -> Result<()> {
+    use KdaRecurrence::{Chunked, ChunkedThenRecurrent, Recurrent};
+    let step = |lens: &[i32],
+                chunks: ops_ssm::KdaChunkCount,
+                replay: Option<KdaReplayRows>,
+                available: bool| {
+        KdaRecurrence::for_step(
+            &Glm5KdaBatch {
+                state_slots: DevicePtr::null(),
+                query_start_loc: DevicePtr::null(),
+                num_seqs: lens.len() as i32,
+                num_tokens: lens.iter().sum(),
+                chunks,
+                replay,
+            },
+            available,
+        )
+    };
+    let many = |len: i32| vec![len; 64];
+    let mut among_decodes = vec![1i32; 32];
+    among_decodes[0] = 1000;
+    for (lens, counted, expected) in [
+        (vec![1], (0, 0), Recurrent),
+        (vec![64], (0, 0), Recurrent),
+        (vec![127], (0, 0), Recurrent),
+        (vec![128], (1, 2), Chunked),
+        (vec![129], (1, 2), ChunkedThenRecurrent),
+        (vec![4096], (1, 64), Chunked),
+        (vec![4097], (1, 64), ChunkedThenRecurrent),
+        // Two sequences: none of two chunks, both of two, one of three and one of one, one of
+        // two and a short one, and two of a whole number of chunks that differ.
+        (vec![127, 127], (0, 0), Recurrent),
+        (vec![128, 128], (2, 4), Chunked),
+        (vec![192, 64], (0, 0), Recurrent),
+        (vec![128, 92], (0, 0), Recurrent),
+        (vec![511, 1], (0, 0), Recurrent),
+        (vec![512, 1], (1, 8), ChunkedThenRecurrent),
+        (vec![511], (1, 7), ChunkedThenRecurrent),
+        (vec![128, 0], (1, 2), Chunked),
+        (vec![128, 192], (2, 5), Chunked),
+        (vec![1984, 64], (1, 31), ChunkedThenRecurrent),
+        // Many sequences: a decode step, single chunks with tokens behind them, two chunks each,
+        // a long prefill among decode tokens, and no sequence at all.
+        (many(1), (0, 0), Recurrent),
+        (many(127), (0, 0), Recurrent),
+        (many(128), (64, 128), Chunked),
+        (among_decodes, (1, 15), ChunkedThenRecurrent),
+        (Vec::new(), (0, 0), Recurrent),
+    ] {
+        let chunks = chunk_count(&lens)?;
+        assert_eq!((chunks.seqs, chunks.chunks), counted, "{lens:?}");
+        assert_eq!(step(&lens, chunks, None, true), expected, "{lens:?}");
+        assert_eq!(
+            step(&lens, chunks, None, false),
+            Recurrent,
+            "{lens:?} without the chunk kernel"
+        );
+        assert_eq!(
+            step(&lens, ops_ssm::KdaChunkCount::default(), None, true),
+            Recurrent,
+            "{lens:?} without a count"
+        );
+    }
+    let rows = KdaReplayRows {
+        lens: DevicePtr::null(),
+        sides: DevicePtr::null(),
+        tokens: 64,
+    };
+    let verify = [128, 128];
+    assert_eq!(
+        step(&verify, chunk_count(&verify)?, Some(rows), true),
+        Recurrent
+    );
+    assert_eq!(
+        step(&[0, 0], chunk_count(&[0, 0])?, Some(rows), true),
+        Recurrent
+    );
+    Ok(())
+}
+
+/// A stage hands its KDA layers the chunk count of the step as it got it: the count decides the
+/// kernel, not the token count (three sequences of 100 tokens are a step of the recurrent kernel
+/// alone, although the step has more tokens than the shortest sequence the chunk kernel takes).
+#[test]
+fn a_stage_batch_hands_the_kda_layers_its_chunk_count() -> Result<()> {
+    let lens = [100, 100, 100];
+    let stage_batch = |kda_chunks| Glm5Batch {
+        block_table: DevicePtr::null(),
+        state_slots: DevicePtr::null(),
+        query_start_loc: DevicePtr::null(),
+        token_to_seq: DevicePtr::null(),
+        positions: DevicePtr::null(),
+        num_seqs: 3,
+        num_tokens: 300,
+        max_blocks_per_seq: 1,
+        kda_chunks,
+        kda_replay: None,
+    };
+    let kda = stage_batch(chunk_count(&lens)?).kda();
+    assert_eq!((kda.num_seqs, kda.num_tokens), (3, 300));
+    assert_eq!(kda.chunks, ops_ssm::KdaChunkCount::default());
+    assert_eq!(
+        KdaRecurrence::for_step(&kda, true),
+        KdaRecurrence::Recurrent
+    );
+    let counted = ops_ssm::KdaChunkCount { seqs: 1, chunks: 3 };
+    let kda = stage_batch(counted).kda();
+    assert_eq!(kda.chunks, counted);
+    assert_eq!(
+        KdaRecurrence::for_step(&kda, true),
+        KdaRecurrence::ChunkedThenRecurrent
+    );
+    Ok(())
+}
+
+/// The count and the workspace size are the library's and agree on the shortest sequence the
+/// chunk kernel takes: no workspace and no chunk below it, both from there on. A table that is
+/// too short for its sequences is refused before the library reads it.
+#[test]
+fn the_chunk_count_is_the_librarys() -> Result<()> {
+    let shortest = (1..=1024)
+        .find(|&tokens| ops_ssm::kda_chunk_workspace_bytes(tokens, 64, 1) > 0)
+        .expect("a sequence of 1024 tokens has a workspace");
+    assert_eq!(shortest % ops_ssm::KDA_CHUNK_TOKENS, 0);
+    assert_eq!(
+        chunk_count(&[shortest - 1])?,
+        ops_ssm::KdaChunkCount::default()
+    );
+    let counted = chunk_count(&[shortest])?;
+    assert_eq!(
+        (counted.seqs, counted.chunks),
+        (1, shortest / ops_ssm::KDA_CHUNK_TOKENS)
+    );
+    assert_eq!(counted.rest_tokens(shortest), 0);
+    assert_eq!(
+        chunk_count(&[8 * shortest + 5, 7])?.rest_tokens(8 * shortest + 12),
+        12
+    );
+    assert!(ops_ssm::kda_chunk_count(&[0, 200], 2).is_err());
+    assert!(ops_ssm::kda_chunk_count(&[0, 200], -1).is_err());
+    assert!(ops_ssm::kda_chunk_count(&[0, 200, 100], 2).is_err());
+    assert_eq!(
+        ops_ssm::kda_chunk_count(&[], 0)?,
+        ops_ssm::KdaChunkCount::default()
+    );
+    Ok(())
 }
 
 fn check_against_reference(steps: &[Step]) -> Result<()> {
@@ -229,7 +420,7 @@ fn check_against_reference(steps: &[Step]) -> Result<()> {
     let reference = Reference::load(&gpu, &spec, &format!("layers.{LAYER}.self_attn"))?;
     let max_tokens = steps
         .iter()
-        .map(|counts| counts.iter().sum::<usize>())
+        .map(|(counts, _)| counts.iter().sum::<usize>())
         .max()
         .unwrap_or(0) as i32;
     let scratch = Glm5KdaScratch::new(&sess, &spec, max_tokens)?;
@@ -239,7 +430,7 @@ fn check_against_reference(steps: &[Step]) -> Result<()> {
 
     // (sequence, state slot, token counts per step); sequence B starts after A's rows.
     const SLOTS: [i32; 2] = [0, 2];
-    let total: [usize; 2] = [0, 1].map(|s| steps.iter().map(|counts| counts[s]).sum());
+    let total: [usize; 2] = [0, 1].map(|s| steps.iter().map(|(counts, _)| counts[s]).sum());
     let all = activations(total[0] + total[1], hidden);
     let rows = |sequence: usize, from: usize, count: usize| -> Vec<u16> {
         let base = if sequence == 0 { 0 } else { total[0] };
@@ -249,7 +440,14 @@ fn check_against_reference(steps: &[Step]) -> Result<()> {
     let mut consumed = [0usize; 2];
     let slots = upload(&sess, &SLOTS)?;
 
-    for (step, counts) in steps.iter().enumerate() {
+    // The chunk kernel's workspace starts zeroed: its first value (a gate sum, never 0) shows that
+    // a step ran the chunk kernel, and a recurrent step leaves it alone. A scratch for steps below
+    // one chunk has no such workspace.
+    let probe = scratch.chunk.len().min(512);
+    ops_mem::memset_async(scratch.chunk.mut_ptr(), 0, scratch.chunk.len(), stream)?;
+    let chunk_available = ops_ssm::kda_chunk_prefill_available();
+    let mut chunk_ran = false;
+    for (step, (counts, expected_kernel)) in steps.iter().enumerate() {
         let mut host_x = Vec::new();
         let mut offsets = vec![0i32];
         for (sequence, &count) in counts.iter().enumerate() {
@@ -265,8 +463,15 @@ fn check_against_reference(steps: &[Step]) -> Result<()> {
             query_start_loc: DevicePtr::from_buf(&offsets_buf),
             num_seqs: 2,
             num_tokens: tokens as i32,
+            chunks: ops_ssm::kda_chunk_count(&offsets, 2)?,
             replay: None,
         };
+        let kernel = KdaRecurrence::for_step(&batch, chunk_available);
+        if chunk_available {
+            assert_eq!(kernel, *expected_kernel, "step {step}");
+        } else {
+            assert_eq!(kernel, KdaRecurrence::Recurrent, "step {step}");
+        }
         layer.forward(
             &Glm5Exec {
                 sess: &sess,
@@ -280,6 +485,13 @@ fn check_against_reference(steps: &[Step]) -> Result<()> {
             DeviceMutPtr::from_buf(&out_buf),
         )?;
         ops_mem::stream_sync(stream)?;
+        chunk_ran |= kernel != KdaRecurrence::Recurrent;
+        let first_gate_sums = gpu.copy_out(scratch.chunk.ptr(), probe)?;
+        assert_eq!(
+            first_gate_sums.iter().any(|&byte| byte != 0),
+            chunk_ran,
+            "step {step}: the chunk workspace shows the wrong kernel ran"
+        );
         let gpu_out = f16s(&gpu.copy_out(DevicePtr::from_buf(&out_buf), tokens * hidden * 2)?);
 
         let mut expected = Vec::with_capacity(tokens * hidden);

@@ -6,12 +6,14 @@
 // * metadata: what `prepare_step`, `prepare_graph_capture` and `prepare_graph_replay` leave on the
 //   device (tokens, positions, block table, slots, token-to-sequence map) and the slot reset.
 // * first stage: the runner (embedding, four layers, three steps of 20, 1 and 3 tokens) against the
-//   reference `Glm5Stage` path on the same weights, compared on the streams the stage hands over.
+//   reference `Glm5Stage` path on the same weights, compared on the streams the stage hands over;
+//   a prefill of 150 tokens shows that the runner hands its KDA layers the chunk count of the step.
 // * last stage: the runner (layer 44, LM head) fed through the handover buffer against the
 //   reference `Glm5Stage` followed by `Glm5Head`, compared on the logits; greedy argmax on top.
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
+use onecat_ops::ssm as ops_ssm;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Session};
 use onecat_plan::{LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig};
 
@@ -281,6 +283,7 @@ fn first_stage_runner_matches_the_stage() -> Result<()> {
             num_seqs: 1,
             num_tokens: tokens as i32,
             max_blocks_per_seq: BLOCK_TABLE.len() as i32,
+            kda_chunks: ops_ssm::kda_chunk_count(&step.query_start_loc, 1)?,
             kda_replay: None,
         };
         reference.forward(
@@ -319,6 +322,118 @@ fn first_stage_runner_matches_the_stage() -> Result<()> {
         );
         consumed += tokens;
     }
+    Ok(())
+}
+
+/// A runner counts what the KDA chunk kernel takes of the step it prepares and hands the count
+/// to the one forward of that step: a first stage (three KDA layers) over a prefill of 150 tokens
+/// gives the bits of the reference stage with the count of the step and, where the library has
+/// the chunk kernel, not those of the reference stage without a count, whose KDA layers run the
+/// recurrent kernel alone. A graph capture drops the count of a step whose forward did not run.
+#[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
+fn a_runner_stages_the_kda_chunk_count_of_a_step_for_its_forward() -> Result<()> {
+    const TOKENS: usize = 150;
+    const CONTEXT: usize = 256;
+    let checkpoint = checkpoint()?;
+    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let spec = Glm5LayerSpec::from_model_config(&cfg);
+    let hidden = spec.hc.hidden_size as usize;
+    let sess = session()?;
+    let stream = sess.compute_stream();
+    let table: Vec<i32> = (0..(CONTEXT / BLOCK_SIZE) as i32).collect();
+    let ids = token_ids(TOKENS, cfg.vocab_size);
+    let step = StepInput {
+        block_table: table.clone(),
+        max_blocks_per_seq: table.len() as i32,
+        ..single_sequence_step(&ids, 0, true)
+    };
+    let counted = ops_ssm::kda_chunk_count(&step.query_start_loc, step.num_seqs)?;
+    assert_eq!((counted.seqs, counted.chunks), (1, 2));
+    let none = ops_ssm::KdaChunkCount::default();
+
+    // Reference: the stage on the same metadata, uploaded by hand, from a fresh state.
+    let reference_arena = load_arena(&sess, &checkpoint, "4,41", 0)?;
+    let reference = Glm5Stage::resolve(&sess, &reference_arena, &cfg, &spec, 0..4)?;
+    let cap = Glm5StageCapacity {
+        max_tokens: TOKENS as i32,
+        max_context: CONTEXT as i32,
+        max_seqs: MAX_BATCH as i32,
+        block_size: BLOCK_SIZE as i32,
+        num_blocks: table.len() as i32,
+        indexer_ring: 16,
+    };
+    let scratch = Glm5StageScratch::new(&sess, &reference, &cap, stream)?;
+    let positions = upload(&sess, &step.positions)?;
+    let (ref_tokens, d_table, slots, offsets, sequences) = (
+        upload(&sess, &step.token_ids)?,
+        upload(&sess, &table)?,
+        upload(&sess, &[SLOT])?,
+        upload(&sess, &step.query_start_loc)?,
+        upload(&sess, &[0i32; TOKENS])?,
+    );
+    let reference_streams = |kda_chunks: ops_ssm::KdaChunkCount| -> Result<_> {
+        let pool = HybridGdnPool::alloc(&sess, &reference.kda_pool_config(MAX_BATCH, 0), stream)?;
+        let state = Glm5StageState::new(&sess, &reference, &cap, &pool, stream)?;
+        reference.forward(
+            &sess,
+            &scratch,
+            &state,
+            &super::Glm5Batch {
+                block_table: DevicePtr::from_buf(&d_table),
+                state_slots: DevicePtr::from_buf(&slots),
+                query_start_loc: DevicePtr::from_buf(&offsets),
+                token_to_seq: DevicePtr::from_buf(&sequences),
+                positions: DevicePtr::from_buf(&positions),
+                num_seqs: 1,
+                num_tokens: TOKENS as i32,
+                max_blocks_per_seq: table.len() as i32,
+                kda_chunks,
+                kda_replay: None,
+            },
+            DevicePtr::from_buf(&ref_tokens),
+            stream,
+        )?;
+        ops_mem::stream_sync(stream)?;
+        read_streams(&sess, scratch.streams().ptr(), TOKENS, hidden)
+    };
+
+    let mut runner = Glm5Runner::new(
+        &sess,
+        load_arena(&sess, &checkpoint, "4,41", 0)?,
+        &cfg,
+        &Glm5RunnerConfig {
+            max_step_tokens: TOKENS,
+            max_context: CONTEXT,
+            kv_blocks: table.len() + 1,
+            ..config()
+        },
+    )?;
+    let (egress, _) = runner.handover_egress();
+    runner.prepare_step(&sess, &step, stream)?;
+    assert_eq!(runner.staged_kda_chunks, counted);
+    runner.forward_prepared(&sess, None, step.forward_dims(), None, stream)?;
+    ops_mem::stream_sync(stream)?;
+    assert_eq!(runner.staged_kda_chunks, none, "the forward took the count");
+    let got = read_streams(&sess, egress, TOKENS, hidden)?;
+    assert!(
+        got == reference_streams(counted)?,
+        "runner and stage with the count of the step differ"
+    );
+    let recurrent = reference_streams(none)?;
+    if ops_ssm::kda_chunk_prefill_available() {
+        assert!(
+            got != recurrent,
+            "the runner's KDA layers ran the recurrent kernel alone"
+        );
+    } else {
+        assert!(got == recurrent, "a library without the chunk kernel");
+    }
+
+    runner.prepare_step(&sess, &step, stream)?;
+    assert_eq!(runner.staged_kda_chunks, counted);
+    runner.prepare_graph_capture(&sess, MAX_BATCH, stream)?;
+    assert_eq!(runner.staged_kda_chunks, none, "a capture keeps no count");
     Ok(())
 }
 
@@ -408,6 +523,7 @@ fn last_stage_runner_matches_stage_and_head() -> Result<()> {
         num_seqs: 1,
         num_tokens: TOKENS as i32,
         max_blocks_per_seq: BLOCK_TABLE.len() as i32,
+        kda_chunks: ops_ssm::kda_chunk_count(&step.query_start_loc, 1)?,
         kda_replay: None,
     };
     reference.forward(

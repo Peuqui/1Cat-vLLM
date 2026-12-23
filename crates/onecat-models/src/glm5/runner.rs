@@ -15,6 +15,7 @@
 use std::ops::Range;
 
 use anyhow::{Result, bail};
+use onecat_ops::ssm as ops_ssm;
 use onecat_ops::{DeviceMutPtr, DevicePtr, Session, device_free_vram};
 use onecat_plan::{
     LayerKind, LmHeadAccelPolicy, LmHeadTop1Policy, MIN_KV_BLOCKS, ModelConfig, ModelFamily,
@@ -22,7 +23,7 @@ use onecat_plan::{
     indexer_ring_tokens,
 };
 use onecat_weights::WeightArena;
-use tracing::info;
+use tracing::{info, warn};
 
 use super::kv_copy::KvCopyBuffers;
 use super::runner_draft::DraftSetup;
@@ -123,6 +124,10 @@ pub struct Glm5Runner {
     pub(super) spec_profile: SpecProfile,
     pub(super) head: Option<Glm5Head>,
     pub(super) step_io: StepDeviceStaging,
+    /// What the KDA chunk kernel takes of the step `prepare_step` uploaded, counted from its token
+    /// offsets, until its forward runs. The capture of a graph finds the default: every KDA token
+    /// of a graph is the recurrent kernel's.
+    pub(super) staged_kda_chunks: ops_ssm::KdaChunkCount,
     /// The device lists of the block copies of `PipelineStage::copy_kv_blocks`.
     pub(super) kv_copy: KvCopyBuffers,
     /// Owns the memory the stage's weight pointers point into.
@@ -277,6 +282,14 @@ impl Glm5Runner {
             step_io_bytes = vram.take()?,
             "GLM stage runner VRAM"
         );
+        // The library of this card's architecture may lack the chunked KDA prefill; its KDA layers
+        // then prefill token by token (`KdaRecurrence::for_step`).
+        if stage.kda_layer_count() > 0 && !ops_ssm::kda_chunk_prefill_available() {
+            warn!(
+                device = sess.device_id(),
+                "the KDA layers of this stage prefill token by token: the loaded library has no chunked KDA prefill for the architecture of this card"
+            );
+        }
         Ok(Self {
             stage,
             scratch,
@@ -289,6 +302,7 @@ impl Glm5Runner {
             spec_profile: glm_spec_profile(config.spec_tokens.max(1))?,
             head,
             step_io,
+            staged_kda_chunks: ops_ssm::KdaChunkCount::default(),
             kv_copy: KvCopyBuffers::alloc(sess, stream)?,
             _arena: arena,
             layers,
@@ -302,8 +316,9 @@ impl Glm5Runner {
         })
     }
 
-    /// The step's metadata on the device, as the layers read it.
-    pub(super) fn batch(&self, dims: GraphCaptureDims) -> Glm5Batch {
+    /// The step's metadata on the device, as the layers read it, with the chunk count
+    /// `prepare_step` staged for this one forward.
+    pub(super) fn batch(&mut self, dims: GraphCaptureDims) -> Glm5Batch {
         Glm5Batch {
             block_table: DevicePtr::from_buf(&self.step_io.d_block_table),
             state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots),
@@ -313,6 +328,7 @@ impl Glm5Runner {
             num_seqs: dims.num_seqs,
             num_tokens: dims.num_tokens,
             max_blocks_per_seq: dims.max_blocks_per_seq,
+            kda_chunks: std::mem::take(&mut self.staged_kda_chunks),
             kda_replay: None,
         }
     }

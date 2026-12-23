@@ -17,6 +17,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
+use onecat_ops::ssm::KdaChunkCount;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Session};
 use onecat_plan::{ModelConfig, glm_indexer_owned, indexer_ring_tokens, test_env};
 use onecat_weights::{LoadOptions, WeightArena};
@@ -178,6 +179,8 @@ fn run_kda(replay: bool) -> Result<KdaRun> {
                 query_start_loc: DevicePtr::from_buf(&offsets),
                 num_seqs: 2,
                 num_tokens: 2 * count as i32,
+                // Steps of at most `CONTEXT` tokens a sequence: below one chunk.
+                chunks: KdaChunkCount::default(),
                 replay: replay_rows,
             };
             layer.forward(
@@ -218,6 +221,7 @@ fn run_kda(replay: bool) -> Result<KdaRun> {
                 query_start_loc: DevicePtr::from_buf(&offsets),
                 num_seqs: 2,
                 num_tokens: 0,
+                chunks: KdaChunkCount::default(),
                 replay: Some(rows),
             },
             stream,
