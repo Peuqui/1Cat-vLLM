@@ -512,8 +512,8 @@ void test_slot_bytes() {
 int main() {
   int32_t dev_count = 0;
   if (onecat_device_count(&dev_count) != ONECAT_OK || dev_count <= 0) {
-    std::printf("[SKIP] No CUDA GPU detected; skipping test_kda_spec.\n");
-    return 0;
+    std::fprintf(stderr, "no CUDA device: %s\n", onecat_last_error());
+    return 1;
   }
   OnecatSession sess = nullptr;
   if (onecat_session_create(0, &sess) != ONECAT_OK) {
