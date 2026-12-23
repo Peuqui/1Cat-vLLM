@@ -24,6 +24,9 @@ pub struct SkinnyMoeCommonArgs {
     pub sw_packed: DevicePtr,
     /// `[num_tokens, num_experts]` FP16 router logits buffer (used when `M >= 9` or non-flagship).
     pub router_logits: DeviceMutPtr,
+    /// Router scratch of this runner (`moe_router_scratch_bytes`, zero at allocation).
+    pub router_scratch: DeviceMutPtr,
+    pub router_scratch_bytes: usize,
     /// `[num_tokens, shared_inter]` FP16 shared-expert SwiGLU activations.
     pub shared_act: DeviceMutPtr,
     /// `[hidden_size, shared_inter]` FP16 shared-expert down weight.
@@ -106,6 +109,8 @@ fn run_router_plan_shared_up(args: &SkinnyMoeCommonArgs, stream: OnecatStream) -
             hidden_size: args.hidden_size,
             shared_inter: args.shared_inter,
             top_k: args.top_k,
+            scratch: args.router_scratch.as_mut_ptr(),
+            scratch_bytes: args.router_scratch_bytes,
         },
         stream,
     )

@@ -132,6 +132,8 @@ impl Qwen4ExecView<'_> {
             rw_packed: rw_ptr,
             sw_packed: sw_ptr,
             router_logits: DeviceMutPtr::from_buf(&sc.d_router_logits),
+            router_scratch: DeviceMutPtr::from_buf(&sc.d_router_scratch),
+            router_scratch_bytes: sc.d_router_scratch.len(),
             shared_act: DeviceMutPtr::from_buf(&sc.d_mlp_mid),
             shared_down_w: sh_down_w,
             shared_gate_w: sh_gate_w,

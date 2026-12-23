@@ -151,6 +151,14 @@ OnecatStatus onecat_router_pack_fp16_weights(const void* src_rw, void* dst_rw,
                                              const void* src_sw, void* dst_sw,
                                              OnecatStream stream);
 
+/* Bytes of caller scratch onecat_moe_router_plan_shared_up needs for this model shape (0: none), enough
+ * for every num_tokens. The scratch is zero at allocation and holds the arrival counter of the
+ * launches that end in one merging block; every completed launch leaves the counter at zero, so it needs
+ * no clearing between calls. The op keeps no global state: every stream or session that can run it
+ * concurrently on a card passes its own scratch. */
+size_t onecat_moe_router_scratch_bytes(int32_t num_experts, int32_t hidden_size,
+                                       int32_t shared_inter, int32_t top_k);
+
 typedef struct OnecatMoeRouterPlanDesc {
   const void* x;
   const void* rw_packed;
@@ -166,6 +174,8 @@ typedef struct OnecatMoeRouterPlanDesc {
   int32_t hidden_size;   // <= 0 defaults to 2048
   int32_t shared_inter;  // <= 0 defaults to 128
   int32_t top_k;         // <= 0 defaults to 8
+  void* scratch;         // onecat_moe_router_scratch_bytes, zero at allocation, 16-byte aligned
+  size_t scratch_bytes;
 } OnecatMoeRouterPlanDesc;
 
 OnecatStatus onecat_moe_router_plan_shared_up(

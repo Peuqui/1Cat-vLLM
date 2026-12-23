@@ -3406,6 +3406,8 @@ pub struct OnecatMoeRouterPlanDesc {
     pub hidden_size: i32,
     pub shared_inter: i32,
     pub top_k: i32,
+    pub scratch: *mut c_void,
+    pub scratch_bytes: usize,
 }
 
 impl Default for OnecatMoeRouterPlanDesc {
@@ -3425,6 +3427,8 @@ impl Default for OnecatMoeRouterPlanDesc {
             hidden_size: 0,
             shared_inter: 0,
             top_k: 0,
+            scratch: std::ptr::null_mut(),
+            scratch_bytes: 0,
         }
     }
 }
@@ -7783,6 +7787,12 @@ crate::onecat_ffi_dispatch! {
         dst_sw: *mut c_void,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_moe_router_scratch_bytes(
+        num_experts: i32,
+        hidden_size: i32,
+        shared_inter: i32,
+        top_k: i32,
+    ) -> usize;
     pub fn onecat_moe_router_plan_shared_up(
         desc: *const OnecatMoeRouterPlanDesc,
         stream: OnecatStream,

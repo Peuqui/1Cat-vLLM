@@ -489,6 +489,7 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatMoeRouterPlanDesc, goff), ONECAT_ABI_FIELD(OnecatMoeRouterPlanDesc, num_tokens),
     ONECAT_ABI_FIELD(OnecatMoeRouterPlanDesc, num_experts), ONECAT_ABI_FIELD(OnecatMoeRouterPlanDesc, hidden_size),
     ONECAT_ABI_FIELD(OnecatMoeRouterPlanDesc, shared_inter), ONECAT_ABI_FIELD(OnecatMoeRouterPlanDesc, top_k),
+    ONECAT_ABI_FIELD(OnecatMoeRouterPlanDesc, scratch), ONECAT_ABI_FIELD(OnecatMoeRouterPlanDesc, scratch_bytes),
     ONECAT_ABI_SIZE(OnecatMoeMxfp4PrepackDesc),
     ONECAT_ABI_FIELD(OnecatMoeMxfp4PrepackDesc, codes_inout), ONECAT_ABI_FIELD(OnecatMoeMxfp4PrepackDesc, scales_inout),
     ONECAT_ABI_FIELD(OnecatMoeMxfp4PrepackDesc, gscales_out), ONECAT_ABI_FIELD(OnecatMoeMxfp4PrepackDesc, workspace),

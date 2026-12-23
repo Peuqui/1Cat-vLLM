@@ -4283,6 +4283,16 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatMoeRouterPlanDesc, top_k),
     ),
     (
+        "OnecatMoeRouterPlanDesc",
+        Some("scratch"),
+        offset_of!(ffi::OnecatMoeRouterPlanDesc, scratch),
+    ),
+    (
+        "OnecatMoeRouterPlanDesc",
+        Some("scratch_bytes"),
+        offset_of!(ffi::OnecatMoeRouterPlanDesc, scratch_bytes),
+    ),
+    (
         "OnecatMoeMxfp4PrepackDesc",
         None,
         size_of::<ffi::OnecatMoeMxfp4PrepackDesc>(),

@@ -252,6 +252,19 @@ pub fn router_pack_fp16_weights(
     Ok(())
 }
 
+/// Scratch bytes `moe_router_plan_shared_up` needs for a model shape (0: none), enough for every row
+/// count (the one formula, owned by the kernel). Allocate it zeroed, one per stream that can run the
+/// op concurrently on a card.
+#[inline]
+pub fn moe_router_scratch_bytes(
+    num_experts: i32,
+    hidden_size: i32,
+    shared_inter: i32,
+    top_k: i32,
+) -> usize {
+    unsafe { ffi::onecat_moe_router_scratch_bytes(num_experts, hidden_size, shared_inter, top_k) }
+}
+
 #[inline]
 pub fn moe_router_plan_shared_up(
     desc: &OnecatMoeRouterPlanDesc,
