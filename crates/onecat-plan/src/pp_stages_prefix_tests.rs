@@ -300,14 +300,7 @@ fn glm_floor_of_one_slot_per_sequence_must_fit_the_pool_limit() {
         .to_string();
     assert!(error.contains("slots a pool holds"), "{error}");
     // Without the prefix cache no snapshot slot is asked for.
-    let cacheless = five_card_plan(0, crate::MAX_PREFIX_POOL_SLOTS + 1, false);
-    assert!(
-        cacheless.is_ok()
-            || !cacheless
-                .unwrap_err()
-                .to_string()
-                .contains("slots a pool holds")
-    );
+    five_card_plan(0, crate::MAX_PREFIX_POOL_SLOTS + 1, false).unwrap();
 }
 
 /// Fake plans `(slots, blocks)`: counts above 40 split a stage off without KDA layer.
