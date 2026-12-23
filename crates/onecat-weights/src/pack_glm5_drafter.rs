@@ -17,6 +17,7 @@ use anyhow::{Context, Result};
 use onecat_plan::GLM5_DRAFTER_EMBEDDING;
 
 use crate::auto_pack::PackSummary;
+use crate::fp8_block128::ensure_fp16_finite;
 use crate::onecw_writer::OnecwWriter;
 use crate::pack_dflash2::{
     emit_rep_raw, inspect_dflash2_spec, pack_dflash2_replicated_phase, pack_dflash2_sharded_phase,
@@ -56,6 +57,7 @@ pub fn pack_glm5_drafter(drafter_dir: &Path, model_dir: &Path, out_dir: &Path) -
         .meta(&key)
         .with_context(|| format!("the checkpoint has no '{key}'"))?;
     let fp16 = bytes_to_fp16_raw(meta.dtype, &store.read_tensor(&key)?)?;
+    ensure_fp16_finite(&key, &fp16)?;
     let shape: Vec<i64> = meta.shape.iter().map(|&d| d as i64).collect();
     emit_rep_raw(&mut writers, GLM5_DRAFTER_EMBEDDING, &fp16, "fp16", shape)?;
     pack_dflash2_sharded_phase(drafter_dir, &mut writers, 1)?;

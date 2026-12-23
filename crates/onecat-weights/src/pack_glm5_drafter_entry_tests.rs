@@ -245,3 +245,21 @@ fn a_model_on_one_stage_gets_its_drafter_and_a_second_run_reuses_both() {
     assert_eq!(sources.auto_pack(&options), entry);
     assert_eq!(fs::metadata(&sidecar).unwrap().modified().unwrap(), written);
 }
+
+#[test]
+fn an_embedding_value_outside_fp16_is_refused() {
+    let sources = Sources::write("entry-inf");
+    let key = "model.language_model.embed_tokens.weight";
+    // 65536 is finite in BF16 (0x4780) and above the largest FP16 value, 65504.
+    let mut table = vec![0u8; 4 * HIDDEN * 2];
+    table[..2].copy_from_slice(&0x4780u16.to_le_bytes());
+    write_safetensors(
+        &sources.target.dir().join("model.safetensors"),
+        &[(key.to_string(), vec![4, HIDDEN], table)],
+    );
+    let drafter = sources.root.join("drafter");
+    let err = pack_glm5_drafter(&drafter, sources.target.dir(), &sources.root.join("out"))
+        .expect_err("an infinite embedding was packed")
+        .to_string();
+    assert!(err.contains(key), "{err}");
+}
