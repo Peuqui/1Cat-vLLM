@@ -5,8 +5,8 @@
 use anyhow::Result;
 use onecat_sys::ffi::{
     OnecatAttnResStackDesc, OnecatGdnSplitDesc, OnecatGdnStepDesc, OnecatGdnVerify3In1Desc,
-    OnecatGdpStepDesc, OnecatKdaRecurrentDesc, OnecatLoopControllerDesc, OnecatSconvDynamicDesc,
-    OnecatSconvResidualDesc, OnecatSconvStepDesc, OnecatStream,
+    OnecatGdpStepDesc, OnecatKdaChunkDesc, OnecatKdaRecurrentDesc, OnecatLoopControllerDesc,
+    OnecatSconvDynamicDesc, OnecatSconvResidualDesc, OnecatSconvStepDesc, OnecatStream,
 };
 use onecat_sys::{Session, check, ffi};
 
@@ -198,6 +198,96 @@ pub fn kda_recurrent_forward(desc: &OnecatKdaRecurrentDesc, stream: OnecatStream
 #[inline]
 pub fn kda_replay_slot_bytes(num_heads: i32, capacity: i32) -> usize {
     unsafe { ffi::onecat_kda_replay_slot_bytes(num_heads, capacity) }
+}
+
+/// Tokens of one chunk of the chunked KDA prefill (the kernel's chunk length). The chunk kernel
+/// computes the full chunks of every sequence of a step that has enough of them (`kda_chunk_count`);
+/// the tokens behind them, and every token of a shorter sequence, are the recurrent kernel's
+/// (`OnecatKdaRecurrentDesc::chunk_tokens`).
+pub const KDA_CHUNK_TOKENS: i32 = ffi::ONECAT_KDA_CHUNK_TOKENS;
+
+/// Whether the loaded library has the chunked KDA prefill: its recurrence needs more shared memory
+/// per block than some target architectures have. Without it every token is the recurrent
+/// kernel's.
+#[inline]
+pub fn kda_chunk_prefill_available() -> bool {
+    unsafe { ffi::onecat_kda_chunk_prefill_available() == 1 }
+}
+
+/// What the chunk kernel takes of a step: the sequences with enough full chunks and the full
+/// chunks of those sequences in total (`OnecatKdaChunkDesc::num_chunk_seqs` and `num_chunks`).
+/// The default is a step it takes nothing of.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KdaChunkCount {
+    pub seqs: i32,
+    pub chunks: i32,
+}
+
+impl KdaChunkCount {
+    /// Tokens of a step of `num_tokens` tokens that are not in those chunks: the recurrent
+    /// kernel's.
+    pub fn rest_tokens(self, num_tokens: i32) -> i64 {
+        i64::from(num_tokens) - i64::from(self.chunks) * i64::from(KDA_CHUNK_TOKENS)
+    }
+}
+
+/// Counts what the chunk kernel takes of a step from the host copy of its token offsets
+/// (`query_start_loc`, the first `num_seqs + 1` entries; a step without sequences needs none).
+/// The library applies its own rule, so the caller launches the chunk kernel exactly where it has
+/// a chunk to compute, with grids of that size, and the recurrent kernel exactly where a token is
+/// left for it.
+pub fn kda_chunk_count(query_start_loc: &[i32], num_seqs: i32) -> Result<KdaChunkCount> {
+    // The library reads an entry behind every sequence and none without one; a negative count is
+    // the library's to refuse.
+    let needed = if num_seqs > 0 {
+        num_seqs as usize + 1
+    } else {
+        0
+    };
+    if query_start_loc.len() < needed {
+        anyhow::bail!(
+            "kda_chunk_count: {num_seqs} sequences need {needed} offsets, got {}",
+            query_start_loc.len()
+        );
+    }
+    let mut count = KdaChunkCount::default();
+    check(unsafe {
+        ffi::onecat_kda_chunk_count(
+            query_start_loc.as_ptr(),
+            num_seqs,
+            &mut count.seqs,
+            &mut count.chunks,
+        )
+    })?;
+    Ok(count)
+}
+
+/// Chunked KDA prefill: the maths and the state update of `kda_recurrent_forward` for the full
+/// chunks of 64 tokens of every sequence `kda_chunk_count` counts, on the tensor cores.
+/// `desc.num_chunk_seqs` and `desc.num_chunks` must not be below that count, `desc.workspace` must
+/// hold `kda_chunk_workspace_bytes`, the gate floor must be at least -5.4 and the library must have
+/// the kernel (`kda_chunk_prefill_available`); otherwise the call fails (there is no fallback to
+/// the recurrent kernel).
+#[inline]
+pub fn kda_chunk_prefill_forward(desc: &OnecatKdaChunkDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_kda_chunk_prefill_forward(desc, stream) })?;
+    Ok(())
+}
+
+/// Workspace bytes `kda_chunk_prefill_forward` needs for `num_tokens` tokens (over all sequences)
+/// in windows of `window_chunks` chunks (`desc.window_chunks`): the kernel works through a call
+/// window by window, so the size stops growing where the call is longer than the window. The
+/// window changes no bit of the result. 0 where a sequence of `num_tokens` tokens is too short for
+/// the kernel to take it.
+#[inline]
+pub fn kda_chunk_workspace_bytes(num_tokens: i32, num_heads: i32, window_chunks: i32) -> usize {
+    unsafe { ffi::onecat_kda_chunk_workspace_bytes(num_tokens, num_heads, window_chunks) }
+}
+
+/// The largest window, in chunks, a workspace of `workspace_bytes` holds; 0 when it holds no chunk.
+#[inline]
+pub fn kda_chunk_window_chunks(workspace_bytes: usize, num_heads: i32) -> i32 {
+    unsafe { ffi::onecat_kda_chunk_window_chunks(workspace_bytes, num_heads) }
 }
 
 #[inline]

@@ -494,6 +494,7 @@ impl Glm5KdaLayer {
                 qkv_row_stride: 3 * spec.inner(),
                 beta_row_stride: spec.bfg_width(),
                 replay_capacity: replay.map_or(0, |(layer, _)| layer.capacity),
+                chunk_tokens: 0,
                 lower_bound: spec.gate_lower_bound,
                 scale: (spec.head_dim as f32).powf(-0.5),
             },
