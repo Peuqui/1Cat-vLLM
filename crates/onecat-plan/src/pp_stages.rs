@@ -89,19 +89,17 @@ pub(crate) struct StageCard {
     pub total_vram_bytes: u64,
 }
 
-/// The card of each pipeline stage, in stage order: stage `s` runs on devices `s * tp ..
-/// (s + 1) * tp` of the selected list and is limited by the smallest of them. A process that sees
-/// only its own `tp` cards (one stage per node) cannot know the other stages' cards and plans every
-/// stage on the cards it has. Empty without pipeline parallelism.
+/// The card of each pipeline stage, in stage order: stage `s` runs on the cards the stage layout
+/// gives it out of the selected list and is limited by the smallest of them. A process that sees
+/// only its own stage's cards (one stage per node) cannot know the other stages' cards and plans
+/// every stage on the cards it has. Empty without pipeline parallelism.
 pub(crate) fn stage_cards(config: &EngineConfig, selected: &[&DeviceInfo]) -> Vec<StageCard> {
-    if config.pp_size <= 1 {
+    if config.pp_size() <= 1 {
         return Vec::new();
     }
-    let per_stage: Vec<&[&DeviceInfo]> = if config.lists_all_stages() {
-        selected.chunks(config.tp_size).collect()
-    } else {
-        vec![selected; config.pp_size]
-    };
+    let per_stage = config
+        .stage_groups(selected)
+        .unwrap_or_else(|| vec![selected; config.pp_size()]);
     per_stage
         .into_iter()
         .filter_map(|cards| {
@@ -179,8 +177,9 @@ impl PpStage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StageLayers {
     AsPlanned,
-    /// The pack holds other layers than the plan's split gives this stage; the plan's numbers for
-    /// the stage are then only an estimate.
+    /// The pack holds other layers than the plan's split gives this stage: it records no split the
+    /// plan could follow (`StageLayout::layer_split`), or its tensors contradict the record. The
+    /// plan's numbers for the stage are then only an estimate.
     Differs {
         planned: Range<usize>,
     },
@@ -205,6 +204,14 @@ impl PpStagePlan {
         counts.join(",")
     }
 
+    /// The `--layer-split` a pack for this plan needs: `None` where the packer's own default is the
+    /// plan's split already ([`pipeline_layer_split`]), so the pack of a family without a split by
+    /// card keeps its cache entry.
+    pub fn pack_layer_split(&self, model_cfg: &ModelConfig) -> Result<Option<String>> {
+        let default = pipeline_layer_split(model_cfg, self.stages.len())?;
+        Ok((self.layer_counts() != default).then(|| self.layer_split()))
+    }
+
     fn stage_of(&self, stage: usize) -> Result<&PpStage> {
         self.stages.get(stage).ok_or_else(|| {
             anyhow::anyhow!(
@@ -216,8 +223,9 @@ impl PpStagePlan {
 
     /// Checks the layers a stage's weights hold against the plan. The layers a stage runs are the
     /// layers its pack holds, so a pack made with another `--layer-split` is the user's choice and
-    /// stays valid ([`StageLayers::Differs`]); only a range outside the model is refused. Other
-    /// stages' ranges are not known to this process, so overlaps between stages are not checked.
+    /// stays valid ([`StageLayers::Differs`]); a plan bound to the split the pack records does not
+    /// differ from it. A range outside the model is refused. Other stages' packs are not known to
+    /// this process, so overlaps between stages are not checked.
     pub fn check_stage_layers(&self, stage: usize, held: &Range<usize>) -> Result<StageLayers> {
         let planned = self.stage_of(stage)?;
         let planned = planned.first_layer..planned.first_layer + planned.num_layers;
@@ -319,8 +327,8 @@ impl PpStagePlan {
 ///
 /// GLM-5.3 is the exception: its stages differ in cost and its cards in memory, so the plan splits it
 /// by what each card can hold (`optimal_layer_split`). A GLM pack is made with the plan's
-/// `--layer-split` (`PpStagePlan::layer_split`); a pack with another split loads as
-/// [`StageLayers::Differs`].
+/// `--layer-split` (`PpStagePlan::pack_layer_split`) and records it; every later plan follows the
+/// record (`StageLayout::layer_split`).
 pub fn pipeline_layer_split(model_cfg: &ModelConfig, num_stages: usize) -> Result<Vec<usize>> {
     let num_layers = model_cfg.num_hidden_layers;
     if num_stages == 0 || num_layers < num_stages {
@@ -488,13 +496,13 @@ pub(crate) fn plan_pp_stages(
     cards: &[StageCard],
 ) -> Result<(PpStagePlan, VramBudget, usize)> {
     let glm_weights = (model_cfg.family == ModelFamily::Glm5Next)
-        .then(|| GlmWeightLayout::new(model_cfg))
+        .then(|| GlmWeightLayout::per_stage(model_cfg, &config.stage_layout))
         .transpose()?;
     let plan_with = |snapshot_slots: usize| {
         plan_stages(
             config,
             model_cfg,
-            glm_weights.as_ref(),
+            glm_weights.as_deref(),
             spec_budget,
             dcp_size,
             prefill_chunk,
@@ -542,11 +550,13 @@ pub(crate) fn plan_pp_stages(
 }
 
 /// The layer split and budgets of `plan_pp_stages` for a fixed number of snapshot slots.
+/// `glm_weights` holds one layout per stage, each sized for the width of its stage
+/// (`GlmWeightLayout::per_stage`).
 #[allow(clippy::too_many_arguments)]
 fn plan_stages(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
-    glm_weights: Option<&GlmWeightLayout>,
+    glm_weights: Option<&[GlmWeightLayout]>,
     spec_budget: SpecBudget<'_>,
     dcp_size: usize,
     prefill_chunk: usize,
@@ -555,6 +565,10 @@ fn plan_stages(
     snapshot_slots: usize,
 ) -> Result<(PpStagePlan, VramBudget, usize)> {
     let num_stages = cards.len();
+    // Every stage is priced with the width of its own stage.
+    let stage_configs: Vec<EngineConfig> = (0..num_stages)
+        .map(|stage| config.for_stage(stage))
+        .collect::<Result<_>>()?;
     let share_of = |first_layer: usize, num_layers: usize, stage: usize| StageShare {
         first_layer,
         num_layers,
@@ -563,9 +577,9 @@ fn plan_stages(
     };
     let budget_of = |first_layer: usize, num_layers: usize, stage: usize| {
         stage_budget(
-            config,
+            &stage_configs[stage],
             model_cfg,
-            glm_weights,
+            glm_weights.map(|layouts| &layouts[stage]),
             spec_budget,
             dcp_size,
             prefill_chunk,
@@ -575,11 +589,19 @@ fn plan_stages(
             &cards[stage],
         )
     };
-    let counts = if glm_weights.is_some() {
+    let counts = if let Some(bound) = config.stage_layout.layer_split() {
+        let total: usize = bound.iter().sum();
+        if total != model_cfg.num_hidden_layers {
+            bail!(
+                "the weight pack's layer split {bound:?} has {total} layers, the model {}",
+                model_cfg.num_hidden_layers
+            );
+        }
+        bound.to_vec()
+    } else if glm_weights.is_some() {
         // GLM's layers differ (KDA or sparse MLA, dense or routed feed-forward, the embedding and
         // the head on the end stages) and so do the cards of a mixed host, so the even split would
-        // leave the smallest card without KV. `PpStagePlan::layer_split` is what `onecat pack`
-        // takes as `--layer-split`.
+        // leave the smallest card without KV.
         optimal_layer_split(
             model_cfg.num_hidden_layers,
             num_stages,
@@ -642,6 +664,9 @@ fn plan_stages(
     ))
 }
 
+#[cfg(test)]
+#[path = "pp_stages_bound_tests.rs"]
+mod bound_tests;
 #[cfg(test)]
 #[path = "pp_stages_glm_tests.rs"]
 mod glm_tests;

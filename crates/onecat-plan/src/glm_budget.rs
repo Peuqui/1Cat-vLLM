@@ -149,10 +149,11 @@ pub fn mla_slot_bytes(model_cfg: &ModelConfig, mtp_steps: usize) -> u64 {
     (2 * indexer_ring_tokens(model_cfg, mtp_steps) * model_cfg.index_head_dim * 2) as u64
 }
 
-/// Per-sequence-slot bytes of one KDA layer: short-convolution history (FP16) and the delta-rule
-/// matrices (FP32), `[heads, head_dim, head_dim]`.
-pub fn kda_slot_bytes(model_cfg: &ModelConfig) -> u64 {
-    let heads = model_cfg.linear_num_value_heads as u64;
+/// Per-sequence-slot bytes of one KDA layer on a rank that holds `heads` of its value heads
+/// (`GlmTpDims::kda_heads`): short-convolution history (FP16) and the delta-rule matrices (FP32),
+/// `[heads, head_dim, head_dim]`.
+pub fn kda_slot_bytes(model_cfg: &ModelConfig, heads: usize) -> u64 {
+    let heads = heads as u64;
     let head_dim = model_cfg.linear_value_head_dim as u64;
     let conv = 3 * heads * head_dim * (model_cfg.linear_conv_kernel_dim as u64 - 1) * 2;
     conv + heads * head_dim * head_dim * 4
@@ -170,12 +171,13 @@ pub fn glm_indexer_owned(max_seqs: usize, max_context: usize, block_size: usize)
 /// Per-sequence-slot bytes one KDA layer records in a speculative verify step: the raw inputs of the
 /// `1 + mtp_steps` verify tokens for the short convolution and for the delta rule, which the next
 /// step replays for the accepted ones (`Glm5KdaReplay` in `onecat-models`). Zero without
-/// speculation. The kernels own the layout, so the bytes come from them.
-pub fn kda_replay_slot_bytes(model_cfg: &ModelConfig, mtp_steps: usize) -> u64 {
+/// speculation. The kernels own the layout, so the bytes come from them. `heads` are the value
+/// heads of the rank (`GlmTpDims::kda_heads`).
+pub fn kda_replay_slot_bytes(model_cfg: &ModelConfig, heads: usize, mtp_steps: usize) -> u64 {
     if mtp_steps == 0 {
         return 0;
     }
-    let heads = model_cfg.linear_num_value_heads as i32;
+    let heads = heads as i32;
     let channels = 3 * heads * model_cfg.linear_value_head_dim as i32;
     let capacity = (1 + mtp_steps) as i32;
     (ops_ssm::kda_replay_slot_bytes(heads, capacity)
@@ -184,8 +186,10 @@ pub fn kda_replay_slot_bytes(model_cfg: &ModelConfig, mtp_steps: usize) -> u64 {
 
 /// Bytes a stage spends on speculation with `drafter`: `(weights, runtime)`. Every stage that holds
 /// taps keeps their `[tokens, hidden]` copies (`AuxTaps`); the last stage also holds the drafter:
-/// its pack, the KV ring of every state slot and the engine's scratch. With `embed_on_host` the
-/// pack's embedding table stays in host RAM (`Glm5Draft::load`) and is not counted on the card.
+/// its pack, the KV ring of every state slot and the engine's scratch, each as one card of that
+/// stage holds it (`DrafterPlan::rank`; `resolve_glm_drafter` admits only a pack cut for the
+/// stage's cards). With `embed_on_host` the pack's embedding table stays in host RAM
+/// (`Glm5Draft::load`) and is not counted on the card.
 fn glm_drafter_bytes(
     drafter: &DrafterPlan,
     embed_on_host: bool,
@@ -219,6 +223,10 @@ fn glm_drafter_bytes(
 /// Budget of the GLM stage `share` on a card with `total` / `free` bytes, with `prefix_slots`
 /// snapshot slots of the KDA state. Activations and workspaces come from the generic estimate;
 /// weights (the pack's tensor sizes in `weights`), recurrent state and KV blocks are GLM's.
+///
+/// The budget is that of ONE rank of the stage, whose width `weights` carries (`GlmTpDims`):
+/// weights, KDA state and scratch follow the heads and widths the rank holds, while the KV bytes
+/// of a block do not: every rank holds the whole latent cache of its stage.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn glm_stage_budget(
     config: &EngineConfig,
@@ -233,6 +241,7 @@ pub(crate) fn glm_stage_budget(
     free_vram_bytes: u64,
 ) -> VramBudget {
     let mtp_steps = spec_budget.mtp_steps;
+    let tp = *weights.tp();
     let max_batch = glm_max_batch(config.max_concurrency);
     // Only the usable bytes of the generic estimate are kept; it plans no prefix-state slots for
     // this family, so the ratio has no effect here.
@@ -263,10 +272,12 @@ pub(crate) fn glm_stage_budget(
         .count() as u64;
     let kda_layers = kinds.len() as u64 - mla_layers;
     let slot_bytes = mla_layers * mla_slot_bytes(model_cfg, mtp_steps)
-        + kda_layers * (kda_slot_bytes(model_cfg) + kda_replay_slot_bytes(model_cfg, mtp_steps));
+        + kda_layers
+            * (kda_slot_bytes(model_cfg, tp.kda_heads)
+                + kda_replay_slot_bytes(model_cfg, tp.kda_heads, mtp_steps));
     // A snapshot is the KDA state of one slot; the indexer rings need none (see
     // `Glm5IndexerCache`: its tail is empty at every block boundary).
-    let prefix_bytes = prefix_slots as u64 * kda_layers * kda_slot_bytes(model_cfg);
+    let prefix_bytes = prefix_slots as u64 * kda_layers * kda_slot_bytes(model_cfg, tp.kda_heads);
     let state_bytes = glm_state_slots(max_batch) * slot_bytes + prefix_bytes;
 
     // The workspace is what the runner allocates for the stage (`glm_stage_scratch_bytes`), the LM
@@ -275,7 +286,7 @@ pub(crate) fn glm_stage_budget(
     // are unknown here). It sits in `activation_workspace_bytes`, where every post-load recount
     // finds it.
     let scratch = glm_stage_scratch_bytes(
-        &GlmScratchDims::from_model_config(model_cfg),
+        &GlmScratchDims::from_model_config(model_cfg, &tp),
         &layers,
         glm_step_tokens(prefill_chunk, max_batch, mtp_steps),
         INDEXER_SCORES_BUDGET_BYTES as usize,

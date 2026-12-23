@@ -10,21 +10,22 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use onecat_ops::{BackendInfo, DeviceInfo};
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, SchedulerPolicyConfig};
+use onecat_plan::{
+    EngineConfig, ModelConfig, SM70ExecutionPlan, SchedulerPolicyConfig, StageLayout,
+};
 use onecat_weights::{
     ExternalDraftKind, SourceFormat, WeightArena, synthesize_gguf_config_json,
     validate_onecw_pack_for_plan, validate_overlays_for_source,
 };
 
-use crate::cache_cmd::{PackOverlayArgs, resolve_mtp_steps};
+use crate::cache_cmd::{PackOverlayArgs, bind_layout_to_pack, resolve_mtp_steps};
 
 /// Read-only preflight input shared across `plan`, `serve`, and `bench`.
 pub(crate) struct PreflightInput<'a> {
     pub(crate) model: &'a Path,
     pub(crate) pack_dir: Option<&'a Path>,
-    pub(crate) tp: usize,
-    pub(crate) pp: usize,
-    pub(crate) pp_stage: usize,
+    /// The pipeline shape, seen from the stage this process runs (stage 0 for `plan`).
+    pub(crate) layout: &'a StageLayout,
     /// `false` for `plan` (no `--pp-stage` CLI flag), `true` for `serve`/`bench`.
     pub(crate) strict_stage: bool,
     pub(crate) overlays: &'a PackOverlayArgs,
@@ -43,13 +44,6 @@ pub(crate) struct PreflightModel {
 ///
 /// Never creates `.1cw` packs, never touches `~/.cache/1cat/packs`, and never allocates GPU memory.
 pub(crate) fn preflight_model_and_overlays(input: &PreflightInput<'_>) -> Result<PreflightModel> {
-    if !matches!(input.tp, 1 | 2 | 4 | 8) {
-        bail!("tp_size must be 1, 2, 4, or 8 (got {})", input.tp);
-    }
-    if input.pp == 0 {
-        bail!("pp_size must be >= 1 (got 0)");
-    }
-
     if let Some(pack_dir) = input.pack_dir {
         if !pack_dir.exists() {
             bail!(
@@ -155,7 +149,7 @@ pub(crate) fn preflight_model_and_overlays(input: &PreflightInput<'_>) -> Result
             })
         }
         SourceFormat::Gguf => {
-            let cfg_val = synthesize_gguf_config_json(input.model, input.tp)?;
+            let cfg_val = synthesize_gguf_config_json(input.model, input.layout.own_width())?;
             let mut model_cfg = ModelConfig::from_json_value(&cfg_val)?;
             let validated = validate_overlays_for_source(
                 input.model,
@@ -174,6 +168,15 @@ pub(crate) fn preflight_model_and_overlays(input: &PreflightInput<'_>) -> Result
             })
         }
     }
+}
+
+/// The preflight of a process that runs the model (`serve`, `bench`): the shared checks, then the
+/// layout against what the family's runner serves, so a layout that cannot start is refused before
+/// a pack is made for it.
+pub(crate) fn preflight_for_run(input: &PreflightInput<'_>) -> Result<PreflightModel> {
+    let pre = preflight_model_and_overlays(input)?;
+    pre.model_cfg.family.check_runner_serves(input.layout)?;
+    Ok(pre)
 }
 
 /// Resolves an `SM70ExecutionPlan` against preflighted model metadata without packing or loading GPU weights.
@@ -211,6 +214,9 @@ pub(crate) fn resolve_preflight_plan_with_scheduler(
     cfg.mtp_steps = resolve_mtp_steps(requested_mtp_steps, &pre.existing_pack_dir, default_k)?;
     cfg.model_path = pre.effective_model_dir.clone();
     cfg.pack_dir = pre.existing_pack_dir.clone();
+    if !cfg.pack_dir.as_os_str().is_empty() {
+        cfg.stage_layout = bind_layout_to_pack(cfg.stage_layout, &cfg.pack_dir, &pre.model_cfg)?;
+    }
     SM70ExecutionPlan::resolve_for_backend(
         &cfg,
         hw,
@@ -222,10 +228,12 @@ pub(crate) fn resolve_preflight_plan_with_scheduler(
 }
 
 fn validate_pack_headers(pack_dir: &Path, input: &PreflightInput<'_>) -> Result<()> {
+    let layout = input.layout;
+    let (tp, pp) = (layout.own_width(), layout.num_stages());
     if input.strict_stage {
-        WeightArena::validate_pack(pack_dir, input.tp, input.pp, input.pp_stage)
+        WeightArena::validate_pack(pack_dir, tp, pp, layout.own_stage())
     } else {
-        validate_onecw_pack_for_plan(pack_dir, input.tp, input.pp)
+        validate_onecw_pack_for_plan(pack_dir, tp, pp)
     }
 }
 
@@ -251,7 +259,7 @@ fn apply_validated_overlays(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs::{self, File};
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -457,9 +465,7 @@ mod tests {
         let pre_ok = preflight_model_and_overlays(&PreflightInput {
             model: &tp2_pack,
             pack_dir: None,
-            tp: auto_tp,
-            pp: 1,
-            pp_stage: 0,
+            layout: &onecat_plan::StageLayout::uniform(auto_tp, 1).unwrap(),
             strict_stage: false,
             overlays: &no_overlays,
         })
@@ -467,7 +473,7 @@ mod tests {
         let plan_ok = resolve_preflight_plan(
             &pre_ok,
             EngineConfig {
-                tp_size: auto_tp,
+                stage_layout: onecat_plan::StageLayout::uniform(auto_tp, 1).unwrap(),
                 max_context: 0,
                 kv_codec: KvCodecKind::Fp16,
                 ..EngineConfig::default()
@@ -476,16 +482,14 @@ mod tests {
             &hw4,
         )
         .unwrap();
-        assert_eq!(plan_ok.tp_size, 2);
+        assert_eq!(plan_ok.tp_size(), 2);
         let max_runnable_ctx = plan_ok.vram.kv_capacity_tokens;
 
         // 2. Positive control: raw HF directory plans cleanly without creating packs.
         let pre_raw = preflight_model_and_overlays(&PreflightInput {
             model: &raw_7b,
             pack_dir: None,
-            tp: 4,
-            pp: 1,
-            pp_stage: 0,
+            layout: &onecat_plan::StageLayout::uniform(4, 1).unwrap(),
             strict_stage: false,
             overlays: &no_overlays,
         })
@@ -494,7 +498,7 @@ mod tests {
         let plan_raw = resolve_preflight_plan(
             &pre_raw,
             EngineConfig {
-                tp_size: 4,
+                stage_layout: onecat_plan::StageLayout::uniform(4, 1).unwrap(),
                 max_context: 0,
                 ..EngineConfig::default()
             },
@@ -502,15 +506,13 @@ mod tests {
             &hw4,
         )
         .unwrap();
-        assert_eq!(plan_raw.tp_size, 4);
+        assert_eq!(plan_raw.tp_size(), 4);
 
         // 3. Negative case `wrongtp`: TP2 pack with `--tp 4` fails before loading weights.
         let wrong_tp_err = preflight_model_and_overlays(&PreflightInput {
             model: &tp2_pack,
             pack_dir: None,
-            tp: 4,
-            pp: 1,
-            pp_stage: 0,
+            layout: &onecat_plan::StageLayout::uniform(4, 1).unwrap(),
             strict_stage: false,
             overlays: &no_overlays,
         })
@@ -527,9 +529,7 @@ mod tests {
         let absent_err = preflight_model_and_overlays(&PreflightInput {
             model: &raw_7b,
             pack_dir: None,
-            tp: 4,
-            pp: 1,
-            pp_stage: 0,
+            layout: &onecat_plan::StageLayout::uniform(4, 1).unwrap(),
             strict_stage: false,
             overlays: &absent_overlays,
         })
@@ -543,7 +543,7 @@ mod tests {
         let excessive_err = resolve_preflight_plan(
             &pre_ok,
             EngineConfig {
-                tp_size: 2,
+                stage_layout: onecat_plan::StageLayout::uniform(2, 1).unwrap(),
                 max_context: 1_048_576,
                 strict_plan: true,
                 ..EngineConfig::default()
@@ -558,7 +558,7 @@ mod tests {
             resolve_preflight_plan(
                 &pre_ok,
                 EngineConfig {
-                    tp_size: 2,
+                    stage_layout: onecat_plan::StageLayout::uniform(2, 1).unwrap(),
                     max_context: max_runnable_ctx,
                     strict_plan: true,
                     ..EngineConfig::default()
@@ -572,7 +572,7 @@ mod tests {
             resolve_preflight_plan(
                 &pre_ok,
                 EngineConfig {
-                    tp_size: 2,
+                    stage_layout: onecat_plan::StageLayout::uniform(2, 1).unwrap(),
                     max_context: 1_048_576,
                     strict_plan: false,
                     ..EngineConfig::default()
@@ -591,9 +591,7 @@ mod tests {
         let prepack_df_err = preflight_model_and_overlays(&PreflightInput {
             model: &tp2_pack,
             pack_dir: None,
-            tp: 2,
-            pp: 1,
-            pp_stage: 0,
+            layout: &onecat_plan::StageLayout::uniform(2, 1).unwrap(),
             strict_stage: false,
             overlays: &valid_df_overlay,
         })
@@ -608,9 +606,7 @@ mod tests {
         let pre_df_ok = preflight_model_and_overlays(&PreflightInput {
             model: &raw_27b,
             pack_dir: None,
-            tp: 4,
-            pp: 1,
-            pp_stage: 0,
+            layout: &onecat_plan::StageLayout::uniform(4, 1).unwrap(),
             strict_stage: false,
             overlays: &valid_df_overlay,
         })
@@ -619,7 +615,7 @@ mod tests {
         let plan_df_ok = resolve_preflight_plan(
             &pre_df_ok,
             EngineConfig {
-                tp_size: 4,
+                stage_layout: onecat_plan::StageLayout::uniform(4, 1).unwrap(),
                 max_context: 0,
                 ..EngineConfig::default()
             },
@@ -632,6 +628,87 @@ mod tests {
             plan_df_ok.accel.spec.policy,
             SpecAccelPolicy::DFlash2Parallel
         );
+    }
+
+    /// A raw GLM-5.3 checkpoint directory: the config and one tensor, enough for the preflight.
+    pub(crate) fn write_glm_raw(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        let cfg = json!({
+            "architectures": ["Glm5NextForConditionalGeneration"],
+            "model_type": "glm5_next",
+            "text_config": {
+                "model_type": "glm5_next_text", "vocab_size": 512, "hidden_size": 256,
+                "intermediate_size": 512, "num_hidden_layers": 4, "num_attention_heads": 8,
+                "num_key_value_heads": 8, "head_dim": 0,
+                "layer_types": ["linear_attention", "linear_attention", "linear_attention",
+                    "deepseek_sparse_attention"],
+                "mlp_layer_types": ["dense", "sparse", "sparse", "sparse"],
+                "n_routed_experts": 8, "n_shared_experts": 1, "num_experts_per_tok": 2,
+                "moe_intermediate_size": 128, "q_lora_rank": 64, "kv_lora_rank": 32,
+                "qk_nope_head_dim": 32, "v_head_dim": 32, "index_n_heads": 4,
+                "index_head_dim": 32, "index_topk": 64, "index_kpool": 4,
+                "linear_attn_config": {"num_heads": 8, "head_dim": 32,
+                    "short_conv_kernel_size": 4, "gate_lower_bound": -5.0},
+                "eos_token_id": [1]
+            }
+        });
+        fs::write(dir.join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
+        write_min_st(
+            &dir.join("model.safetensors"),
+            &[("model.language_model.norm.weight", vec![256])],
+        );
+    }
+
+    /// `serve` and `bench` refuse a GLM layout with a stage of two cards from every stage of it,
+    /// before a pack exists and without making one; the shared preflight, all `plan` runs, still
+    /// takes the layout.
+    #[test]
+    fn a_run_refuses_a_glm_layout_its_runner_does_not_serve_before_any_pack() {
+        let tmp = TmpGuard::new("glm_wide");
+        let raw = tmp.0.join("GLM-5.3-Flash");
+        write_glm_raw(&raw);
+        let entries = || {
+            let mut names: Vec<_> = fs::read_dir(&raw)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = entries();
+        let overlays = PackOverlayArgs::default();
+        let wide = StageLayout::parse("1,2,2").unwrap();
+        for stage in 0..3 {
+            let layout = wide.clone().at_stage(stage).unwrap();
+            let input = PreflightInput {
+                model: &raw,
+                pack_dir: None,
+                layout: &layout,
+                strict_stage: true,
+                overlays: &overlays,
+            };
+            let planned = preflight_model_and_overlays(&input).unwrap();
+            assert_eq!(planned.model_cfg.family, onecat_plan::ModelFamily::Glm5Next);
+            assert!(planned.existing_pack_dir.as_os_str().is_empty());
+            let error = preflight_for_run(&input).err().unwrap().to_string();
+            assert_eq!(
+                error,
+                "the GLM runner serves one device per pipeline stage, pipeline stage 1 of the \
+                 plan has 2 cards",
+                "seen from stage {stage}"
+            );
+        }
+        let narrow = StageLayout::uniform(1, 3).unwrap();
+        let run = preflight_for_run(&PreflightInput {
+            model: &raw,
+            pack_dir: None,
+            layout: &narrow,
+            strict_stage: true,
+            overlays: &overlays,
+        })
+        .unwrap();
+        assert!(run.existing_pack_dir.as_os_str().is_empty());
+        assert_eq!(entries(), before);
     }
 
     #[test]
@@ -675,9 +752,7 @@ mod tests {
         let pre = preflight_model_and_overlays(&PreflightInput {
             model: &gguf_path,
             pack_dir: None,
-            tp: 2,
-            pp: 1,
-            pp_stage: 0,
+            layout: &onecat_plan::StageLayout::uniform(2, 1).unwrap(),
             strict_stage: false,
             overlays: &PackOverlayArgs::default(),
         })
@@ -695,9 +770,7 @@ mod tests {
             preflight_model_and_overlays(&PreflightInput {
                 model: &gguf_path,
                 pack_dir: None,
-                tp: 2,
-                pp: 1,
-                pp_stage: 0,
+                layout: &onecat_plan::StageLayout::uniform(2, 1).unwrap(),
                 strict_stage: false,
                 overlays: &bad_ov,
             })

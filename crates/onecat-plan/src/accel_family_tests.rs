@@ -88,7 +88,7 @@ fn deepseek_mxfp4() -> ModelConfig {
 
 fn tp_config(tp_size: usize, devices: Vec<i32>) -> EngineConfig {
     EngineConfig {
-        tp_size,
+        stage_layout: crate::StageLayout::uniform(tp_size, 1).unwrap(),
         devices,
         strict_plan: false,
         ..EngineConfig::default()
@@ -158,7 +158,7 @@ fn mixed_pp5_pool_resolves_for_all_selected_cards() {
         })
         .collect();
     let cfg = EngineConfig {
-        pp_size: 5,
+        stage_layout: crate::StageLayout::uniform(1, 5).unwrap(),
         ..tp_config(1, vec![1, 3, 4, 0, 2])
     };
     let p = AccelerationRegistry::resolve(&cfg, &hw, &qwen4_nvfp4());

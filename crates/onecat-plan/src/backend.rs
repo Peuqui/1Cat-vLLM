@@ -317,7 +317,7 @@ pub fn ensure_backend_serves_stage(
     config: &EngineConfig,
     hw_infos: &[DeviceInfo],
 ) -> anyhow::Result<()> {
-    for card in config.stage_devices()? {
+    for card in config.stage_devices() {
         if let Some(info) = hw_infos.iter().find(|info| info.device_id == card)
             && let Some(reason) = backend_mismatch(backend, info)
         {

@@ -481,6 +481,10 @@ mod tests {
     use super::*;
     use crate::format::{ONECW_DATA_ALIGN, ONECW_HEADER_BYTES, ONECW_MAGIC, ONECW_VERSION};
 
+    /// Cache name of stage 2 of a five-stage pipeline of single cards over a model directory
+    /// holding only `config.json` = `{}`, as the code before the stage width computed it.
+    const PP5_STAGE2_WIDTH1_NAME: &str = "0d9e4b66ceed016d0a4ebcd9fc1fdcb8";
+
     struct TempRoot(PathBuf);
     impl TempRoot {
         fn new(tag: &str) -> Self {
@@ -662,5 +666,46 @@ mod tests {
 
         let _lock = cache.acquire_lock(&key).unwrap();
         assert!(cache.check_disk_space(&model_dir).is_ok());
+    }
+    /// The identity of a stage's pack: the width of the stage, the pipeline and the stage, and
+    /// nothing of the runtime flags.
+    fn stage_key(model: &Path, width: u32, pp_size: u32, pp_stage: u32) -> PackCacheKey {
+        PackCacheKey {
+            model_path: model.to_path_buf(),
+            tp_size: width,
+            pp_size,
+            pp_stage,
+            quant_tag: pack_tag("auto_v2_st", &HfPackOptions::default()).unwrap(),
+            format_version: ONECW_VERSION,
+        }
+    }
+
+    #[test]
+    fn every_stage_count_stage_and_width_has_its_own_pack_and_a_standard_pack_keeps_its_name() {
+        let tmp = TempRoot::new("identity");
+        fs::write(tmp.0.join("config.json"), b"{}").unwrap();
+        assert_eq!(
+            pack_tag("auto_v2_st", &HfPackOptions::default()).unwrap(),
+            "auto_v2_st"
+        );
+        let mut seen = std::collections::HashMap::new();
+        for pp_size in 1..=8u32 {
+            for pp_stage in 0..pp_size {
+                for width in [1u32, 2, 4] {
+                    let hex = stage_key(&tmp.0, width, pp_size, pp_stage)
+                        .fingerprint_hex()
+                        .unwrap();
+                    let clash = seen.insert(hex, (pp_size, pp_stage, width));
+                    assert_eq!(clash, None, "pp {pp_size} stage {pp_stage} width {width}");
+                }
+            }
+        }
+        assert_eq!(seen.len(), 36 * 3);
+        // The pack of a stage of one card in a five-stage pipeline keeps the name it had when
+        // the stage had no width: that name is pinned here.
+        assert_eq!(
+            stage_key(&tmp.0, 1, 5, 2).fingerprint_hex().unwrap(),
+            PP5_STAGE2_WIDTH1_NAME
+        );
     }
 }

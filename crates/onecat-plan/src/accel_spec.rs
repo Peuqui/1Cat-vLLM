@@ -6,11 +6,13 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use anyhow::{Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
 use tracing::warn;
 
 use crate::config::EngineConfig;
+use crate::glm_weights::GLM5_DRAFTER_SIDECAR;
 use crate::glm_weights::{GLM5_DRAFTER_EMBEDDING, ONECW_TENSOR_ALIGN};
 use crate::model_config::{ModelConfig, ModelFamily};
 
@@ -20,6 +22,9 @@ use crate::spec_drafter::DrafterPlan;
 const ONECW_MAGIC: &[u8; 8] = b"1CW00001";
 const ONECW_VERSION: u32 = 1;
 const ONECW_HEADER_BYTES: u32 = 80;
+/// Byte offset of the `u32` `tp_size` in the fixed `.1cw` header: the one place that says it, for
+/// this probe and for the header's reader and writer in `onecat-weights`.
+pub const ONECW_TP_SIZE_OFFSET: usize = 64;
 const MAX_ONECW_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -61,6 +66,8 @@ pub(crate) struct DrafterPresence {
 pub(crate) struct OnecwPackProbe {
     pub(crate) drafters: DrafterPresence,
     pub(crate) arena_bytes: u64,
+    /// Cards of the stage the pack was cut for (`tp_size` of the fixed header).
+    pub(crate) tp_size: usize,
     /// Arena bytes of the target embedding a GLM drafter pack carries (`GLM5_DRAFTER_EMBEDDING`,
     /// padded to the tensor alignment); 0 for a pack without one.
     pub(crate) df_embedding_bytes: u64,
@@ -112,6 +119,12 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
     let data_offset = u64::from_le_bytes([
         hdr[32], hdr[33], hdr[34], hdr[35], hdr[36], hdr[37], hdr[38], hdr[39],
     ]);
+    let tp_size = u32::from_le_bytes([
+        hdr[ONECW_TP_SIZE_OFFSET],
+        hdr[ONECW_TP_SIZE_OFFSET + 1],
+        hdr[ONECW_TP_SIZE_OFFSET + 2],
+        hdr[ONECW_TP_SIZE_OFFSET + 3],
+    ]) as usize;
     if manifest_bytes == 0 || manifest_bytes > MAX_ONECW_MANIFEST_BYTES {
         return None;
     }
@@ -257,6 +270,7 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
                 manifest.tensors.iter().map(|t| (t.name.as_str(), t.nbytes)),
             ),
         ),
+        tp_size,
         df_embedding_bytes,
         use_hc,
         has_qsa_indexer,
@@ -392,7 +406,7 @@ fn config_has_num_mtp_layers(config: &EngineConfig, model_cfg: &ModelConfig) -> 
 /// Directory names a family's sidecar drafter pack goes by.
 fn draft_sidecar_names(family: ModelFamily) -> &'static [&'static str] {
     match family {
-        ModelFamily::Glm5Next => &["dflash2"],
+        ModelFamily::Glm5Next => &[GLM5_DRAFTER_SIDECAR],
         _ => &["dspark", "dsv41_dspark"],
     }
 }
@@ -443,13 +457,26 @@ fn glm_sidecar_probe(
     probe.drafters.has_dflash2.then_some((dir, probe))
 }
 
-/// The drafter of a GLM pipeline run.
+/// The drafter of a GLM pipeline run. It runs on the last stage, whose cards each load one rank of
+/// its pack: a pack cut for another number of cards is refused, not recounted.
 pub(crate) fn resolve_glm_drafter(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
-) -> Option<DrafterPlan> {
-    let (dir, probe) = glm_sidecar_probe(config, model_cfg)?;
-    DrafterPlan::from_probe(dir, &probe)
+) -> Result<Option<DrafterPlan>> {
+    let Some((dir, probe)) = glm_sidecar_probe(config, model_cfg) else {
+        return Ok(None);
+    };
+    let layout = &config.stage_layout;
+    let last_width = layout.width(layout.num_stages() - 1)?;
+    if probe.tp_size != last_width {
+        bail!(
+            "the drafter pack in '{}' is cut for {} card(s), but the last pipeline stage runs on \
+             {last_width}",
+            dir.display(),
+            probe.tp_size
+        );
+    }
+    DrafterPlan::from_probe(dir, &probe).transpose()
 }
 
 /// The pack root a drafter is looked up from.

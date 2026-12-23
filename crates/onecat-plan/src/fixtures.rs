@@ -9,6 +9,7 @@ use serde_json::json;
 
 use crate::config::EngineConfig;
 use crate::model_config::ModelConfig;
+use crate::stage_layout::StageLayout;
 
 const MIB: u64 = 1024 * 1024;
 
@@ -36,13 +37,13 @@ pub fn rtx8000(id: i32) -> DeviceInfo {
     device(id, 5, 48404, 48404, "Quadro RTX 8000")
 }
 
-pub fn pp_config(devices: &[DeviceInfo]) -> EngineConfig {
-    EngineConfig {
-        tp_size: 1,
-        pp_size: devices.len(),
+/// A pipeline of one card per stage on `devices`, in their order.
+pub fn pp_config(devices: &[DeviceInfo]) -> Result<EngineConfig> {
+    Ok(EngineConfig {
+        stage_layout: StageLayout::uniform(1, devices.len())?,
         devices: devices.iter().map(|d| d.device_id).collect(),
         ..EngineConfig::default()
-    }
+    })
 }
 
 pub fn deepseek_config() -> Result<ModelConfig> {

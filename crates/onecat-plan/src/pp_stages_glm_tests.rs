@@ -31,14 +31,17 @@ fn glm_kv_and_state_bytes_follow_the_cache_layouts() {
     assert_eq!(glm_budget::mla_slot_bytes(&cfg, 5), 2 * 12 * 128 * 2);
     // KDA: conv history 3 x (64 x 128) x 3 columns FP16, delta-rule matrices 64 x 128 x 128 FP32.
     assert_eq!(
-        glm_budget::kda_slot_bytes(&cfg),
+        glm_budget::kda_slot_bytes(&cfg, cfg.linear_num_value_heads),
         3 * 64 * 128 * 3 * 2 + 64 * 128 * 128 * 4
     );
     // Verify recordings of 1 + 6 tokens: two sides of k | g | beta and one of v for the delta
     // rule, the pre-convolution inputs of all 3 x 8192 channels; nothing without speculation.
-    assert_eq!(glm_budget::kda_replay_slot_bytes(&cfg, 0), 0);
     assert_eq!(
-        glm_budget::kda_replay_slot_bytes(&cfg, 6),
+        glm_budget::kda_replay_slot_bytes(&cfg, cfg.linear_num_value_heads, 0),
+        0
+    );
+    assert_eq!(
+        glm_budget::kda_replay_slot_bytes(&cfg, cfg.linear_num_value_heads, 6),
         (2 * 7 * (2 * 8192 + 64) + 7 * 8192) * 2 + 7 * 3 * 8192 * 2
     );
 }
@@ -53,7 +56,7 @@ fn glm_pp5_on_three_v100_then_two_rtx_balances_layers_by_card_memory() {
         enable_prefix_cache: false,
         // One planner prices the V100 and the RTX stages, which no single backend library serves.
         strict_plan: false,
-        ..pp_config(&cards)
+        ..pp_config(&cards).unwrap()
     };
     let plan = SM70ExecutionPlan::resolve(&config, &cards, &glm_config().unwrap()).unwrap();
     let pp = plan.pp_stages.as_ref().expect("pipeline plan");
@@ -97,12 +100,12 @@ fn glm_stage_without_mla_layer_never_limits_the_block_pool() {
     let cfg = glm_config().unwrap();
     let config = EngineConfig {
         max_concurrency: 4,
-        ..pp_config(&[v100(0), v100(1)])
+        ..pp_config(&[v100(0), v100(1)]).unwrap()
     };
     let budget = glm_budget::glm_stage_budget(
         &config,
         &cfg,
-        &crate::glm_weights::GlmWeightLayout::new(&cfg).unwrap(),
+        &crate::glm_weights::GlmWeightLayout::new(&cfg, 1).unwrap(),
         crate::spec_drafter::SpecBudget::new(crate::accel::SpecAccelPolicy::None, 0),
         1,
         4096,
@@ -126,12 +129,12 @@ fn glm_stage_budget_reserves_the_indexer_score_buffer() {
     let cfg = glm_config().unwrap();
     let config = EngineConfig {
         max_concurrency: 4,
-        ..pp_config(&[v100(0), v100(1)])
+        ..pp_config(&[v100(0), v100(1)]).unwrap()
     };
     let budget = glm_budget::glm_stage_budget(
         &config,
         &cfg,
-        &crate::glm_weights::GlmWeightLayout::new(&cfg).unwrap(),
+        &crate::glm_weights::GlmWeightLayout::new(&cfg, 1).unwrap(),
         crate::spec_drafter::SpecBudget::new(crate::accel::SpecAccelPolicy::None, 0),
         1,
         4096,
@@ -184,7 +187,7 @@ fn five_card_plan(prefill_chunk: usize) -> anyhow::Result<SM70ExecutionPlan> {
             embed_on_host: true,
             ..crate::config::HostMemory::default()
         },
-        ..pp_config(&cards)
+        ..pp_config(&cards).unwrap()
     };
     SM70ExecutionPlan::resolve(&config, &cards, &glm_config()?)
 }
@@ -218,7 +221,7 @@ fn glm_pp5_halves_the_prefill_chunk_past_a_step_that_frees_no_block() {
             prefill_chunk,
             enable_prefix_cache: false,
             strict_plan: false,
-            ..pp_config(&cards)
+            ..pp_config(&cards).unwrap()
         };
         SM70ExecutionPlan::resolve(&config, &cards, &model).unwrap()
     };
@@ -240,8 +243,7 @@ fn a_model_whose_halvings_all_gain_stops_at_the_first_chunk_that_fits() {
     let model = crate::fixtures::deepseek_config().unwrap();
     let resolve = |prefill_chunk, max_context| {
         let config = EngineConfig {
-            tp_size: 4,
-            pp_size: 4,
+            stage_layout: crate::StageLayout::uniform(4, 4).unwrap(),
             mtp_steps: 0,
             max_concurrency: 4,
             // Little enough memory that the requested context below stays under the ceiling.
@@ -280,9 +282,9 @@ fn glm_without_pipeline_stages_is_refused() {
     let config = EngineConfig {
         enable_prefix_cache: false,
         strict_plan: false,
-        ..pp_config(&cards)
+        ..pp_config(&cards).unwrap()
     };
-    assert_eq!(config.pp_size, 1);
+    assert_eq!(config.pp_size(), 1);
     let err = SM70ExecutionPlan::resolve(&config, &cards, &glm_config().unwrap()).unwrap_err();
     assert!(format!("{err:#}").contains("pipeline stages"), "{err:#}");
 }
@@ -297,7 +299,7 @@ fn a_plan_without_room_for_kv_names_the_stage_and_its_card() {
         gpu_memory_util: 0.93,
         enable_prefix_cache: false,
         strict_plan: false,
-        ..pp_config(&cards)
+        ..pp_config(&cards).unwrap()
     };
     let err = SM70ExecutionPlan::resolve(&config, &cards, &glm_config().unwrap())
         .unwrap_err()
@@ -352,7 +354,7 @@ fn glm_stage_budget_counts_the_kda_verify_recordings() {
     let cfg = glm_config().unwrap();
     let config = EngineConfig {
         max_concurrency: 4,
-        ..pp_config(&[v100(0), v100(1)])
+        ..pp_config(&[v100(0), v100(1)]).unwrap()
     };
     let share = StageShare {
         first_layer: 10,
@@ -363,7 +365,7 @@ fn glm_stage_budget_counts_the_kda_verify_recordings() {
     let budget = glm_budget::glm_stage_budget(
         &config,
         &cfg,
-        &crate::glm_weights::GlmWeightLayout::new(&cfg).unwrap(),
+        &crate::glm_weights::GlmWeightLayout::new(&cfg, 1).unwrap(),
         crate::spec_drafter::SpecBudget::new(crate::accel::SpecAccelPolicy::DFlash2Parallel, 6),
         1,
         4096,
@@ -372,9 +374,11 @@ fn glm_stage_budget_counts_the_kda_verify_recordings() {
         32768 * MIB,
         32495 * MIB,
     );
-    let kda = glm_budget::kda_slot_bytes(&cfg) + glm_budget::kda_replay_slot_bytes(&cfg, 6);
+    let kda = glm_budget::kda_slot_bytes(&cfg, cfg.linear_num_value_heads)
+        + glm_budget::kda_replay_slot_bytes(&cfg, cfg.linear_num_value_heads, 6);
     let slot_bytes = 2 * glm_budget::mla_slot_bytes(&cfg, 6) + 5 * kda;
     // Prefix snapshots hold the KDA state alone: they never verify, so no recordings.
-    let snapshot_bytes = PREFIX_SLOTS as u64 * 5 * glm_budget::kda_slot_bytes(&cfg);
+    let snapshot_bytes =
+        PREFIX_SLOTS as u64 * 5 * glm_budget::kda_slot_bytes(&cfg, cfg.linear_num_value_heads);
     assert_eq!(budget.gdn_state_bytes, 5 * slot_bytes + snapshot_bytes);
 }

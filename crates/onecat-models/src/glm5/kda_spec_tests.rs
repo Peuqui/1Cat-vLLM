@@ -442,7 +442,7 @@ fn kda_replay_bytes_match_the_planner() -> Result<()> {
     // The planner's formula (`kda_replay_slot_bytes`) is the bytes the layer allocates per slot.
     let cfg = glm_config()?;
     assert_eq!(
-        kda_replay_slot_bytes(&cfg, CAPACITY as usize - 1),
+        kda_replay_slot_bytes(&cfg, cfg.linear_num_value_heads, CAPACITY as usize - 1),
         (conv + recurrent) as u64
     );
     Ok(())

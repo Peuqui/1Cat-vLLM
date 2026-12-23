@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — PP Stage Rank Initialization, Weight Loading & CUDA Graph Capture.
 
 use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
@@ -11,7 +12,9 @@ use anyhow::{Result, bail};
 use onecat_models::{PipelineStage, PipelineStageConfig, StageBuilder};
 use onecat_ops::{Comm, GraphCache, Session, device_free_vram, stream_sync};
 use onecat_plan::vision_switch::vision_loaded;
-use onecat_plan::{EngineConfig, ModelConfig, ModelFamily, SM70ExecutionPlan, StageLayers};
+use onecat_plan::{
+    EngineConfig, ModelConfig, ModelFamily, PpStagePlan, SM70ExecutionPlan, StageLayers,
+};
 use onecat_weights::{LoadOptions, LoadTimings, SharedHostTensors, WeightArena};
 use tracing::{info, warn};
 
@@ -77,6 +80,36 @@ fn plan_after_load<'a>(
     plan_for_loaded_stage(plan, pp_stage, arena_bytes, free_after_load()?).map(Cow::Owned)
 }
 
+/// The stage runs the layers its pack holds. A plan bound to the split the pack records gives the
+/// stage the same layers. Without a record, a pack made with another `--layer-split` than the
+/// plan's is the user's choice: say so, because the plan's numbers for this stage are then
+/// estimates. A family whose stages recount their KV blocks from exactly these numbers is refused.
+fn check_held_layers(
+    stages: &PpStagePlan,
+    family: ModelFamily,
+    pp_stage: usize,
+    held: &Range<usize>,
+) -> Result<()> {
+    let StageLayers::Differs { planned } = stages.check_stage_layers(pp_stage, held)? else {
+        return Ok(());
+    };
+    if family.capabilities().pp_stage_recounts_kv {
+        bail!(
+            "stage {pp_stage}: the weight pack holds layers {held:?} but the plan's split {} \
+             gives the stage {planned:?}; the pack's record of its split does not match its tensors",
+            stages.layer_split()
+        );
+    }
+    warn!(
+        stage = pp_stage,
+        held = ?held,
+        planned = ?planned,
+        "the weight pack holds other layers than the plan's split {} gives this stage; running the pack's layers",
+        stages.layer_split()
+    );
+    Ok(())
+}
+
 /// How a rank of this stage loads its pack. The vision tensors go into the arena only for a
 /// family whose runner runs the tower (`vision_loaded`): what the loader holds is what the plan
 /// counted.
@@ -90,7 +123,7 @@ fn stage_load_options(
         loader_threads: config.loader_threads,
         repack_qpn2: config.repack_qpn2_on_load,
         strict_plan: config.strict_plan,
-        host_resident: plan.host_resident_tensors(config.pp_stage),
+        host_resident: plan.host_resident_tensors(config.pp_stage()),
         host_shared: Arc::clone(host_shared),
         load_vision: vision_loaded(model_cfg.family),
         ..LoadOptions::default()
@@ -117,7 +150,7 @@ fn load_stage_runner<R: PipelineStage>(
     // card, that its own card really has what the plan gave it.
     if let Some(stages) = &plan.pp_stages {
         let device = sess.device_id();
-        stages.check_card_free(config.pp_stage, device, device_free_vram(device)?)?;
+        stages.check_card_free(config.pp_stage(), device, device_free_vram(device)?)?;
     }
     let _evictor = RankCacheEvictor::maybe_start(&config.pack_dir, rank, world_size);
     let arena = WeightArena::load_rank(
@@ -129,37 +162,28 @@ fn load_stage_runner<R: PipelineStage>(
         &load_opts,
     )?;
     drop(_evictor);
-    // The stage runs the layers its pack holds. A pack made with another `--layer-split` than the
-    // plan's is the user's choice; say so, because the plan's numbers for this stage are then
-    // estimates (the runner still sizes its KV from the memory it finds free after loading).
     if let Some(stages) = &plan.pp_stages {
-        let held = arena.layer_range()?;
-        if let StageLayers::Differs { planned } =
-            stages.check_stage_layers(config.pp_stage, &held)?
-        {
-            warn!(
-                stage = config.pp_stage,
-                held = ?held,
-                planned = ?planned,
-                "the weight pack holds other layers than the plan's split {} gives this stage; running the pack's layers",
-                stages.layer_split()
-            );
-        }
+        check_held_layers(
+            stages,
+            model_cfg.family,
+            config.pp_stage(),
+            &arena.layer_range()?,
+        )?;
     }
     let timings = arena.timings.clone();
 
     let stage_plan = plan_after_load(
         plan,
         model_cfg.family,
-        config.pp_stage,
+        config.pp_stage(),
         arena.manifest.arena_bytes,
         || Ok(device_free_vram(sess.device_id())?),
     )?;
 
     let stage = PipelineStageConfig {
         dcp_comm,
-        pp_stage: config.pp_stage,
-        pp_size: config.pp_size,
+        pp_stage: config.pp_stage(),
+        pp_size: config.pp_size(),
     };
     let runner = build(sess, arena, model_cfg, &stage_plan, rank, stage)?;
     Ok((runner, timings))
@@ -202,7 +226,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     )?;
     // Boot milestones of a stage: a stage that stalls during init is located by its last line.
     info!(
-        pp_stage = config.pp_stage,
+        pp_stage = config.pp_stage(),
         rank,
         free_vram_bytes = device_free_vram(sess.device_id())?,
         "stage runner built"
@@ -213,8 +237,8 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         &runner,
         rank,
         world_size,
-        config.pp_stage,
-        config.pp_size,
+        config.pp_stage(),
+        config.pp_size(),
     )?;
 
     let stream = sess.compute_stream();
@@ -227,7 +251,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     }
     tp_barrier.wait();
     info!(
-        pp_stage = config.pp_stage,
+        pp_stage = config.pp_stage(),
         rank, "stage transport and comm warmup ready"
     );
 
@@ -241,7 +265,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
             spec.capture_draft_graphs(sess, tp_comm, &verify_buckets, Some(tp_barrier), stream)?;
         if rank == 0 {
             info!(
-                pp_stage = config.pp_stage,
+                pp_stage = config.pp_stage(),
                 dir = %draft_dir.display(),
                 draft_buckets = ?draft_buckets,
                 "speculative drafter ready on final PP stage"
@@ -317,7 +341,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
 
             if let Err(e) = cap_res {
                 warn!(
-                    pp_stage = config.pp_stage,
+                    pp_stage = config.pp_stage(),
                     rank,
                     bucket,
                     error = %e,
@@ -395,7 +419,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
 
             if let Err(e) = cap_res {
                 warn!(
-                    pp_stage = config.pp_stage,
+                    pp_stage = config.pp_stage(),
                     rank,
                     verify_batch = vb,
                     verify_k = vk,
@@ -415,7 +439,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     }
     let graph_s = t_graph.elapsed().as_secs_f64();
     info!(
-        pp_stage = config.pp_stage,
+        pp_stage = config.pp_stage(),
         rank,
         graph_s = format!("{graph_s:.3}"),
         buckets = ?captured_buckets,

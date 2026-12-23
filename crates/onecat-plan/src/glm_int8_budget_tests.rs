@@ -10,6 +10,7 @@ use crate::glm_budget;
 use crate::glm_scratch::{
     GLM_PHASE_MLA, GlmScratchDims, GlmStageLayers, IndexerOwned, glm_stage_scratch_bytes,
 };
+use crate::glm_tp::GlmTpDims;
 use crate::model_config::ModelFamily;
 use crate::plan::SM70ExecutionPlan;
 use crate::scratch_layout::ScratchLife;
@@ -70,7 +71,7 @@ fn scores_are_fp16_and_fit_twice_the_rows_of_fp32() {
 #[test]
 fn owned_block_lists_live_in_the_mla_phase() {
     let cfg = glm_config().unwrap();
-    let dims = GlmScratchDims::from_model_config(&cfg);
+    let dims = GlmScratchDims::from_model_config(&cfg, &GlmTpDims::new(&cfg, 1).unwrap());
     let layers = GlmStageLayers::from_model_config(&cfg, 3, 4, false).unwrap();
     let owned = glm_budget::glm_indexer_owned(4, 480_000, 16);
     assert_eq!(
@@ -116,7 +117,7 @@ fn glm_pp5_block_counts_on_three_v100_and_two_rtx_cards() {
             enable_prefix_cache: false,
             // One planner prices the V100 and the RTX stages, which no single backend library serves.
             strict_plan: false,
-            ..pp_config(&cards)
+            ..pp_config(&cards).unwrap()
         };
         SM70ExecutionPlan::resolve(&config, &cards, &cfg).unwrap()
     };

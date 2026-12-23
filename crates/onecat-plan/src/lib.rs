@@ -27,6 +27,13 @@ mod glm_scratch_steps;
 mod glm_scratch_steps_tests;
 #[cfg(test)]
 mod glm_step_budget_tests;
+mod glm_tp;
+#[cfg(test)]
+mod glm_tp_budget_tests;
+#[cfg(test)]
+mod glm_tp_plan_tests;
+#[cfg(test)]
+mod glm_tp_weights_tests;
 mod glm_weights;
 pub mod host_kv_budget;
 mod host_resident;
@@ -53,14 +60,16 @@ mod spec_drafter;
 mod spec_policy;
 #[cfg(test)]
 mod spec_policy_tests;
+pub mod stage_layout;
 pub mod state_pool_budget;
+mod tp_split;
 pub mod vision_switch;
 mod vram_budget;
 
 pub use accel::{
     AccelDecision, AccelerationProfile, AccelerationRegistry, CommAccelPolicy, GemmAccelPolicy,
-    LmHeadAccelPolicy, LmHeadTop1Policy, MoeAccelPolicy, SpecAccelPolicy, locate_draft_dir,
-    pack_has_dflash2,
+    LmHeadAccelPolicy, LmHeadTop1Policy, MoeAccelPolicy, ONECW_TP_SIZE_OFFSET, SpecAccelPolicy,
+    locate_draft_dir, pack_has_dflash2,
 };
 pub use backend::{
     ArchBackend, BackendCapabilities, backend_mismatch, ensure_backend_serves_stage,
@@ -94,6 +103,7 @@ pub use glm_scratch::{
     indexer_topk_pools, kda_bfg_width, kda_scratch_bytes, mla_scratch_bytes, mlp_scratch_bytes,
     moe_scratch_bytes,
 };
+pub use glm_tp::GlmTpDims;
 pub use glm_weights::{
     GLM5_DRAFTER_EMBEDDING, GLM5_DRAFTER_SIDECAR, GlmPackedTensor, ONECW_TENSOR_ALIGN,
     glm_arena_bytes, glm_embedding_tensor, glm_expert_scale_shape, glm_head_tensors,
@@ -124,12 +134,16 @@ pub use scratch_layout::{
     PersistentScratch, PhasedScratch, SCRATCH_ALIGN, ScratchLayout, ScratchLife, ScratchPhase,
     ScratchPlacement, ScratchSlot, ScratchSteps, scratch_aligned,
 };
-pub use spec_drafter::{DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DrafterPlan, SELECTOR_TOP_K};
+pub use spec_drafter::{
+    DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DrafterPlan, DrafterRankDims, SELECTOR_TOP_K,
+};
 pub use spec_policy::{ThroughputRule, VerifyLengthConfig, VerifyLengthParams};
+pub use stage_layout::{DEFAULT_TP_WIDTH, StageLayout, VALID_TP_WIDTHS};
 pub use state_pool_budget::{
     MAX_L1_LARGE_STATE_SLOTS, MAX_L1_SMALL_STATE_SLOTS, MAX_L2_HOST_STATE_SLOTS, PrefixStateBudget,
     PrefixStateKind, SWA_HOST_META_HEADER_BYTES, compute_safe_host_ram_bytes,
     compute_unified_prefix_state_slots, estimate_prefix_state_slot_bytes,
     probe_safe_host_ram_bytes, resolve_l2_state_pool_budget,
 };
+pub use tp_split::{TpSplit, split_extent};
 pub use vram_budget::{DEFAULT_AUTO_MAX_CONCURRENCY, format_tight_capacity_warning};

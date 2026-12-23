@@ -41,8 +41,7 @@ fn cards(count: i32) -> Vec<DeviceInfo> {
 /// `onecat plan --tp 4 --pp 4 --max-concurrency 4 --mtp-steps 0`, with or without the switch.
 fn pp4_config(embed_on_host: bool) -> EngineConfig {
     EngineConfig {
-        tp_size: 4,
-        pp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 4).unwrap(),
         mtp_steps: 0,
         max_concurrency: 4,
         host_memory: HostMemory {
@@ -151,8 +150,7 @@ fn a_pipeline_with_the_switch_plans_more_blocks_and_names_the_placement() {
 fn a_two_stage_pipeline_gains_its_bottleneck_stage_blocks_and_keeps_its_split() {
     let (cards, model) = (cards(8), deepseek_config().unwrap());
     let config = |embed_on_host: bool| EngineConfig {
-        tp_size: 4,
-        pp_size: 2,
+        stage_layout: crate::StageLayout::uniform(4, 2).unwrap(),
         mtp_steps: 0,
         host_memory: HostMemory {
             embed_on_host,
@@ -182,8 +180,7 @@ fn a_pipeline_bound_by_a_later_stage_keeps_its_pool_with_the_switch() {
     for pp_size in [3, 4] {
         let cards = cards(4 * pp_size as i32);
         let config = |embed_on_host: bool| EngineConfig {
-            tp_size: 4,
-            pp_size,
+            stage_layout: crate::StageLayout::uniform(4, pp_size).unwrap(),
             mtp_steps: 0,
             host_memory: HostMemory {
                 embed_on_host,

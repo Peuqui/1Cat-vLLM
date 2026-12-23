@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — SM70ExecutionPlan entry points: the resolve wrappers and small plan accessors.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use onecat_ops::DeviceInfo;
 
 use super::SM70ExecutionPlan;
@@ -12,6 +12,25 @@ use crate::model_config::{ModelConfig, ModelFamily};
 use crate::scheduler_config::SchedulerPolicyConfig;
 
 impl SM70ExecutionPlan {
+    /// Tensor-parallel width of the stage this plan was resolved for.
+    pub fn tp_size(&self) -> usize {
+        self.stage_layout.own_width()
+    }
+
+    /// Number of pipeline stages.
+    pub fn pp_size(&self) -> usize {
+        self.stage_layout.num_stages()
+    }
+
+    /// The `--layer-split` a pack made for this plan needs, `None` where the packer's default is the
+    /// plan's split (always without pipeline stages).
+    pub fn pack_layer_split(&self, model_cfg: &ModelConfig) -> Result<Option<String>> {
+        match &self.pp_stages {
+            Some(stages) => stages.pack_layer_split(model_cfg),
+            None => Ok(None),
+        }
+    }
+
     /// Resolves default Decode Context Parallelism (`dcp_size`) for MoE/MLA models whose
     /// `num_key_value_heads < tp_size` (e.g. Qwen4-35B with 2 KV heads on TP=4 -> `dcp_size = 2`;
     /// DeepSeek-V4.1 MLA on TP=4 -> `dcp_size = 4`, TP=8 dual-island -> intra-island `dcp_size = 4`;
@@ -46,6 +65,25 @@ impl SM70ExecutionPlan {
             }
         }
         1
+    }
+
+    /// The decode-context-parallel size of the plan: one value for the whole pipeline, so every
+    /// stage has to resolve to the same one (it follows the stage's width for some families).
+    pub(super) fn stage_dcp_size(config: &EngineConfig, model_cfg: &ModelConfig) -> Result<usize> {
+        let widths = config.stage_layout.widths();
+        let first = Self::resolve_default_dcp_size(model_cfg, widths[0]);
+        for (stage, &tp) in widths.iter().enumerate().skip(1) {
+            let dcp = Self::resolve_default_dcp_size(model_cfg, tp);
+            if dcp != first {
+                bail!(
+                    "pipeline stage {stage} (TP{tp}) needs decode context parallelism {dcp} but \
+                     stage 0 (TP{}) needs {first}: the plan has one DCP size, so stages of \
+                     different widths cannot be combined for this model",
+                    widths[0]
+                );
+            }
+        }
+        Ok(first)
     }
 
     /// Returns this rank's DCP shard index (`rank % dcp_size`, or `0` when DCP is disabled).

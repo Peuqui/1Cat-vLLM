@@ -7,13 +7,14 @@
 
 use std::path::PathBuf;
 
-use crate::accel::SpecAccelPolicy;
+use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::config::EngineConfig;
 use crate::fixtures::{glm_config, pp_config, v100};
 use crate::glm_budget;
 use crate::glm_weights::GlmWeightLayout;
 use crate::pp_stages::StageShare;
-use crate::spec_drafter::{DrafterPlan, SpecBudget};
+use crate::spec_drafter::{DrafterPlan, DrafterRankDims, SpecBudget};
+use crate::stage_layout::StageLayout;
 use crate::{ModelConfig, VramBudget};
 
 const MIB: u64 = 1024 * 1024;
@@ -25,8 +26,13 @@ const PACK_BYTES: u64 = 3_610_938_368;
 const EMBEDDING_BYTES: u64 = 154_880 * 4096 * 2;
 
 /// The GLM-5.3-Flash drafter: 5 layers, hidden 4096, FFN 12288, 32 query and 8 KV heads of 128,
-/// a block of 8, a window of 2048 and taps after layers 5, 14, 24, 33 and 42.
+/// a block of 8, a window of 2048 and taps after layers 5, 14, 24, 33 and 42. Cut for one card.
 fn drafter() -> DrafterPlan {
+    drafter_cut_for(1)
+}
+
+/// The same drafter as a pack cut for the `width` cards of a last stage.
+fn drafter_cut_for(width: usize) -> DrafterPlan {
     DrafterPlan {
         dir: PathBuf::from("/packs/dflash2"),
         arena_bytes: PACK_BYTES,
@@ -41,7 +47,76 @@ fn drafter() -> DrafterPlan {
         sliding_window: 2048,
         tap_layers: vec![5, 14, 24, 33, 42],
         selector_rank: 256,
+        rank: DrafterRankDims::new(32, 8, 12288, 128, width).unwrap(),
     }
+}
+
+/// The cut per card is the DFlash2 packer's: query heads and the FFN width divide by the cards,
+/// the KV heads divide by them or every card holds one. A width that fits neither is refused with
+/// the dimension named and not counted with a rounded share.
+#[test]
+fn the_cut_per_card_divides_or_names_what_does_not() {
+    let dims = |heads, kv_heads, ffn, width| DrafterRankDims::new(heads, kv_heads, ffn, 128, width);
+    let cut = |width, q_dim, kv_dim, intermediate| DrafterRankDims {
+        width,
+        q_dim,
+        kv_dim,
+        intermediate,
+    };
+    assert_eq!(dims(32, 8, 12288, 1).unwrap(), cut(1, 4096, 1024, 12288));
+    assert_eq!(dims(32, 8, 12288, 2).unwrap(), cut(2, 2048, 512, 6144));
+    // As many cards as KV heads, and more: one head on every card.
+    assert_eq!(dims(32, 8, 12288, 8).unwrap(), cut(8, 512, 128, 1536));
+    assert_eq!(dims(32, 8, 12288, 16).unwrap(), cut(16, 256, 128, 768));
+    assert_eq!(dims(32, 1, 12288, 2).unwrap(), cut(2, 2048, 128, 6144));
+
+    let refused = |heads, kv_heads, ffn, width| dims(heads, kv_heads, ffn, width).unwrap_err();
+    assert_eq!(
+        refused(6, 4, 12288, 4).to_string(),
+        "drafter query heads 6 do not divide into 4 equal slices"
+    );
+    assert_eq!(
+        refused(32, 8, 12289, 2).to_string(),
+        "drafter FFN width 12289 do not divide into 2 equal slices"
+    );
+    assert_eq!(
+        refused(32, 3, 12288, 2).to_string(),
+        "drafter KV heads 3 do not divide into 2 equal slices, and 2 cards are not a multiple of \
+         them"
+    );
+    assert_eq!(
+        refused(32, 8, 12288, 0).to_string(),
+        "drafter query heads 32 do not divide into 0 equal slices"
+    );
+}
+
+/// The plan of a pack is cut for the cards its header names: a pack of two ranks plans half the
+/// heads, and a header whose cards do not fit the manifest's heads fails with the pack's place.
+#[test]
+fn the_plan_of_a_pack_is_cut_for_the_cards_its_header_names() {
+    let probe = |tp_size: usize, kv_heads: i32| {
+        let mut meta = [0i32; 22];
+        meta[..7].copy_from_slice(&[5, 4096, 12288, 32, kv_heads, 128, 8]);
+        meta[10..17].copy_from_slice(&[2048, 5, 5, 14, 24, 33, 42]);
+        OnecwPackProbe {
+            tp_size,
+            df_meta: Some(meta),
+            ..OnecwPackProbe::default()
+        }
+    };
+    let plan = |tp_size, kv_heads| {
+        DrafterPlan::from_probe(PathBuf::from("/packs/dflash2"), &probe(tp_size, kv_heads))
+            .expect("the manifest carries the whole geometry")
+    };
+    assert_eq!(plan(1, 8).unwrap().rank, drafter().rank);
+    let two = plan(2, 8).unwrap();
+    assert_eq!(two.rank, drafter_cut_for(2).rank);
+    assert_eq!((two.num_heads, two.num_kv_heads), (32, 8));
+    assert_eq!(
+        format!("{:#}", plan(2, 3).unwrap_err()),
+        "the drafter pack in '/packs/dflash2': drafter KV heads 3 do not divide into 2 equal \
+         slices, and 2 cards are not a multiple of them"
+    );
 }
 
 #[test]
@@ -78,18 +153,29 @@ fn stage_budget_embed(
     plan: Option<&DrafterPlan>,
     embed_on_host: bool,
 ) -> (VramBudget, ModelConfig) {
+    stage_budget_at(1, share, plan, embed_on_host)
+}
+
+/// The budget of `share` on one card of a stage of `width` cards.
+fn stage_budget_at(
+    width: usize,
+    share: StageShare,
+    plan: Option<&DrafterPlan>,
+    embed_on_host: bool,
+) -> (VramBudget, ModelConfig) {
     let cfg = glm_config().unwrap();
     let mut config = EngineConfig {
         max_concurrency: 1,
         max_context: 8192,
-        ..pp_config(&[v100(0), v100(1)])
+        stage_layout: StageLayout::uniform(width, 2).unwrap(),
+        ..pp_config(&[v100(0), v100(1)]).unwrap()
     };
     config.host_memory.embed_on_host = embed_on_host;
     let spec = SpecBudget::new(SpecAccelPolicy::DFlash2Parallel, MTP_STEPS).with_drafter(plan);
     let budget = glm_budget::glm_stage_budget(
         &config,
         &cfg,
-        &GlmWeightLayout::new(&cfg).unwrap(),
+        &GlmWeightLayout::new(&cfg, width).unwrap(),
         spec,
         1,
         PREFILL_CHUNK,
@@ -171,6 +257,53 @@ fn the_last_stage_pays_for_the_drafters_pack_ring_scratch_and_taps() {
     assert!(lost > 0);
 }
 
+/// One card of a last stage of two holds half the drafter's heads and FFN width (16 query and 4
+/// KV heads of 128, FFN 6144): the ring, the context K/V, the activations and the INT8 copies of
+/// the divided projections follow that, the taps, the tap projection, the workspace and the margin
+/// do not. The pack counts as the arena of the rank's own file says.
+#[test]
+fn a_card_of_a_last_stage_of_two_pays_for_its_share_of_the_drafter() {
+    let (without, cfg) = stage_budget_at(2, last_stage(), None, false);
+    let (with, _) = stage_budget_at(2, last_stage(), Some(&drafter_cut_for(2)), false);
+    let hidden = cfg.hidden_size as u64;
+    assert_eq!(
+        with.estimated_weights_bytes - without.estimated_weights_bytes,
+        PACK_BYTES
+    );
+
+    let taps = 5 * STEP_TOKENS * hidden * 2;
+    // The same 261 ring pages as on one card, with 4 KV heads.
+    let ring = 261 * (5 * 2 * 16 * 4 * 128 * 2);
+    let (h, kv, q, ffn) = (4096u64, 512u64, 2048u64, 6144u64);
+    // The lists the two cards exchange: the card's own packed list, one of each card, and the
+    // merged values and ids.
+    let exchanged = (1 + 2) * 7 * 16 * 8 + 2 * 7 * 16 * 4;
+    let engine = 6 * STEP_TOKENS * h * 2
+        + (STEP_TOKENS * kv * 4 + 8 * 5 * 2 * kv * 2)
+        + 8 * (h * 12 + q * 4 + ffn * 6)
+        + (h * 5 * h + 5 * ((q + 2 * kv) * h + 2 * kv * h + h * q + 3 * ffn * h) + 5 * 2 * kv * h)
+        + SELECTOR_BYTES
+        + exchanged
+        + 128 * MIB
+        + 64 * MIB;
+    assert_eq!(
+        with.activation_workspace_bytes - without.activation_workspace_bytes,
+        taps + ring + engine
+    );
+
+    // Against one card alone: the ring halves, the engine's scratch shrinks by the divided parts.
+    let (alone_without, _) = stage_budget_at(1, last_stage(), None, false);
+    let (alone_with, _) = stage_budget_at(1, last_stage(), Some(&drafter()), false);
+    let alone = alone_with.activation_workspace_bytes - alone_without.activation_workspace_bytes;
+    let saved = 261 * (5 * 2 * 16 * 4 * 128 * 2)
+        + (STEP_TOKENS * 512 * 4 + 8 * 5 * 2 * 512 * 2)
+        + 8 * (2048 * 4 + 6144 * 6)
+        + 5 * ((2048 + 2 * 512) * h + 2 * 512 * h + h * 2048 + 3 * 6144 * h)
+        + 5 * 2 * 512 * h
+        - exchanged;
+    assert_eq!(alone - (taps + ring + engine), saved);
+}
+
 #[test]
 fn the_selector_is_counted_only_when_the_pack_carries_one() {
     let plain = DrafterPlan {
@@ -224,12 +357,12 @@ fn without_a_drafter_the_budget_is_unchanged() {
     let config = EngineConfig {
         max_concurrency: 1,
         max_context: 8192,
-        ..pp_config(&[v100(0), v100(1)])
+        ..pp_config(&[v100(0), v100(1)]).unwrap()
     };
     let again = glm_budget::glm_stage_budget(
         &config,
         &cfg,
-        &GlmWeightLayout::new(&cfg).unwrap(),
+        &GlmWeightLayout::new(&cfg, 1).unwrap(),
         SpecBudget::new(SpecAccelPolicy::DFlash2Parallel, MTP_STEPS),
         1,
         PREFILL_CHUNK,

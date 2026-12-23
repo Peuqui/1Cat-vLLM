@@ -22,7 +22,7 @@ fn resolve_on(
 fn strict_plan_requires_the_gpus_to_match_the_linked_backend_library() {
     let model = inkling2_cfg();
     let mut cfg = EngineConfig {
-        tp_size: 2,
+        stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
         strict_plan: true,
         min_sm_clock_mhz: 1400,
         ..EngineConfig::default()
@@ -79,9 +79,10 @@ fn a_pipeline_stage_is_checked_against_the_cards_of_its_own_stage() {
         card.name = "Quadro RTX 8000".to_string();
     }
     let stage = |pp_stage: usize| EngineConfig {
-        tp_size: 4,
-        pp_size: 2,
-        pp_stage,
+        stage_layout: crate::StageLayout::uniform(4, 2)
+            .unwrap()
+            .at_stage(pp_stage)
+            .unwrap(),
         mtp_steps: 0,
         strict_plan: true,
         min_sm_clock_mhz: 1400,
@@ -116,7 +117,6 @@ fn a_pipeline_stage_is_checked_against_the_cards_of_its_own_stage() {
     // A process that lists only its own stage's cards behaves as before.
     let own_list = EngineConfig {
         devices: (4..8).collect(),
-        pp_stage: 1,
         ..stage(1)
     };
     let err = resolve_on(&own_list, &cards, &model, ArchBackend::Sm70)
@@ -139,9 +139,10 @@ fn the_engine_check_holds_a_stage_to_its_own_cards_only() {
         card.name = "Quadro RTX 8000".to_string();
     }
     let stage = |pp_stage: usize| EngineConfig {
-        tp_size: 1,
-        pp_size: 5,
-        pp_stage,
+        stage_layout: crate::StageLayout::uniform(1, 5)
+            .unwrap()
+            .at_stage(pp_stage)
+            .unwrap(),
         devices: (0..5).collect(),
         ..EngineConfig::default()
     };
@@ -168,7 +169,7 @@ fn the_engine_check_holds_a_stage_to_its_own_cards_only() {
 
     // Without pipeline stages every listed card belongs to the process.
     let all_in_one = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         devices: (0..4).collect(),
         ..EngineConfig::default()
     };

@@ -14,6 +14,7 @@ use crate::pack_dsv41::{
 };
 use crate::pack_gemma4::{Gemma4PackOptions, pack_gemma4_to_onecw};
 use crate::pack_glm5::{Glm5PackOptions, pack_glm5_stage};
+use crate::pack_glm5_drafter::pack_glm5_drafter;
 use crate::pack_inkling2::{Inkling2PackOptions, pack_inkling2_to_onecw};
 use crate::pack_mistral5::{Mistral5PackOptions, is_mistral5_params_json, pack_mistral5_to_onecw};
 use crate::pack_muse_glimmer::{MuseGlimmerPackOptions, pack_muse_glimmer_to_onecw};
@@ -258,6 +259,39 @@ fn opt_usize(v: &Value, key: &str) -> Option<usize> {
     v.get(key).and_then(Value::as_u64).map(|x| x as usize)
 }
 
+/// Lower-cased first architecture and model type of a `config.json`.
+fn architecture_and_model_type(root: &Value) -> (String, String) {
+    let text = root.get("text_config").unwrap_or(root);
+    let lower = |value: Option<&str>| value.unwrap_or("").to_ascii_lowercase();
+    let arch = lower(
+        root.get("architectures")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_str),
+    );
+    let mt = lower(
+        text.get("model_type")
+            .or_else(|| root.get("model_type"))
+            .and_then(Value::as_str),
+    );
+    (arch, mt)
+}
+
+fn is_glm5(arch: &str, model_type: &str) -> bool {
+    arch.contains("glm5") || model_type.contains("glm5")
+}
+
+/// Whether `cfg_dir` holds a GLM-5.3-Flash checkpoint, whose drafter is a pack of its own.
+pub(super) fn is_glm5_checkpoint(cfg_dir: &Path) -> Result<bool> {
+    let cfg_path = cfg_dir.join("config.json");
+    if !cfg_path.is_file() {
+        return Ok(false);
+    }
+    let (arch, mt) =
+        architecture_and_model_type(&serde_json::from_str(&fs::read_to_string(&cfg_path)?)?);
+    Ok(is_glm5(&arch, &mt))
+}
+
 fn dispatch_mistral5(cfg_dir: &Path, out_dir: &Path, opts: &HfPackOptions) -> Result<PackSummary> {
     if opts.pp_size != 1 {
         bail!("Mistral 5 packer requires pp_size=1 (got {})", opts.pp_size);
@@ -290,19 +324,7 @@ pub(super) fn dispatch_specialized_family(
     }
     let root: Value = serde_json::from_str(&fs::read_to_string(&cfg_path)?)?;
     let text = root.get("text_config").unwrap_or(&root);
-    let arch = root
-        .get("architectures")
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let mt = text
-        .get("model_type")
-        .or_else(|| root.get("model_type"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let (arch, mt) = architecture_and_model_type(&root);
     if arch.contains("mistral5")
         || mt.contains("mistral5")
         || arch.contains("nemochonk")
@@ -340,14 +362,21 @@ pub(super) fn dispatch_specialized_family(
         };
         return Ok(Some(pack_deepseek_v41_stage(cfg_dir, out_dir, &v41_opts)?));
     }
-    if arch.contains("glm5") || mt.contains("glm5") {
-        if opts.tp_size != 1 {
-            bail!(
-                "the GLM packer makes one device per pipeline stage (--tp 1), got tp={}",
-                opts.tp_size
-            );
+    if is_glm5(&arch, &mt) {
+        if let Some(drafter_dir) = &opts.dflash2_dir {
+            // The drafter is a pack of its own, loaded beside the last stage's pack: a call with
+            // a drafter makes that pack and no stage, cut for the cards of the last stage (`tp`).
+            if opts.pp_size != 1 || opts.pp_stage != 0 || opts.layer_split.is_some() {
+                bail!(
+                    "the GLM drafter is a pack of its own, not a pipeline stage: leave out --pp, \
+                     --pp-stage and --layer-split with --dflash2-dir"
+                );
+            }
+            let summary = pack_glm5_drafter(drafter_dir, cfg_dir, out_dir, opts.tp_size)?;
+            return Ok(Some(summary));
         }
         let glm_opts = Glm5PackOptions {
+            tp: opts.tp_size,
             pp_size: opts.pp_size,
             pp_stage: opts.pp_stage,
             layer_split: opts.layer_split.clone(),

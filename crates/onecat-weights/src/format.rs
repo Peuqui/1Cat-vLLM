@@ -16,6 +16,8 @@ pub const ONECW_HEADER_BYTES: u32 = 80;
 pub const ONECW_DATA_ALIGN: u64 = 4096;
 /// Single source: the planner sizes the arena with the same alignment.
 pub use onecat_plan::ONECW_TENSOR_ALIGN;
+/// Single source: the planner's pack probe reads `tp_size` at the same offset.
+pub use onecat_plan::ONECW_TP_SIZE_OFFSET;
 
 /// Bit flags stored in `OnecwHeader::flags`.
 pub const ONECW_FLAG_REPLICATED_OMITTED: u32 = 1 << 0;
@@ -79,7 +81,7 @@ impl OnecwHeader {
         let manifest_fnv64 = read_u64(48);
         let rank = read_u32(56);
         let world_size = read_u32(60);
-        let tp_size = read_u32(64);
+        let tp_size = read_u32(ONECW_TP_SIZE_OFFSET);
         let pp_size = read_u32(68);
         let flags = read_u32(72);
         let reserved = read_u32(76);
@@ -148,7 +150,8 @@ impl OnecwHeader {
         buf[48..56].copy_from_slice(&self.manifest_fnv64.to_le_bytes());
         buf[56..60].copy_from_slice(&self.rank.to_le_bytes());
         buf[60..64].copy_from_slice(&self.world_size.to_le_bytes());
-        buf[64..68].copy_from_slice(&self.tp_size.to_le_bytes());
+        buf[ONECW_TP_SIZE_OFFSET..ONECW_TP_SIZE_OFFSET + 4]
+            .copy_from_slice(&self.tp_size.to_le_bytes());
         buf[68..72].copy_from_slice(&self.pp_size.to_le_bytes());
         buf[72..76].copy_from_slice(&self.flags.to_le_bytes());
         buf[76..80].copy_from_slice(&self.reserved.to_le_bytes());

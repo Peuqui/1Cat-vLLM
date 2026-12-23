@@ -6,6 +6,7 @@ use crate::fixtures::glm_config;
 use crate::glm_scratch::{
     GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, IndexerOwned, glm_stage_scratch_bytes,
 };
+use crate::glm_tp::GlmTpDims;
 use crate::scratch_layout::{
     PersistentScratch, ScratchLife, ScratchPhase, ScratchSteps, scratch_aligned,
 };
@@ -67,7 +68,7 @@ fn stage0_layers(cfg: &crate::ModelConfig) -> GlmStageLayers {
 fn stage0_bytes(tokens: usize) -> GlmStageScratchBytes {
     let cfg = glm_config().unwrap();
     glm_stage_scratch_bytes(
-        &GlmScratchDims::from_model_config(&cfg),
+        &GlmScratchDims::from_model_config(&cfg, &GlmTpDims::new(&cfg, 1).unwrap()),
         &stage0_layers(&cfg),
         tokens,
         64 * MIB,
@@ -154,7 +155,7 @@ fn the_dense_mlp_costs_nothing_at_the_full_chunk() {
     let cfg = glm_config().unwrap();
     let with_dense = stage0_bytes(4096);
     let without_dense = glm_stage_scratch_bytes(
-        &GlmScratchDims::from_model_config(&cfg),
+        &GlmScratchDims::from_model_config(&cfg, &GlmTpDims::new(&cfg, 1).unwrap()),
         &GlmStageLayers {
             has_dense: false,
             ..stage0_layers(&cfg)
@@ -174,7 +175,7 @@ fn the_dense_mlp_costs_nothing_at_the_full_chunk() {
 #[test]
 fn only_the_last_stage_holds_a_head_workspace() {
     let cfg = glm_config().unwrap();
-    let dims = GlmScratchDims::from_model_config(&cfg);
+    let dims = GlmScratchDims::from_model_config(&cfg, &GlmTpDims::new(&cfg, 1).unwrap());
     let owned = IndexerOwned {
         seqs: 4,
         blocks_per_seq: 1025,

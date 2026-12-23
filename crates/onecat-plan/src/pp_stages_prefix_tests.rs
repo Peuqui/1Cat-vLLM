@@ -20,7 +20,7 @@ fn glm_plan_keeps_the_prefix_cache_and_pays_for_it_in_blocks() {
         gpu_memory_util: 0.97,
         // The five cards mix Volta and Turing; the test library serves one architecture.
         strict_plan: false,
-        ..pp_config(&cards)
+        ..pp_config(&cards).unwrap()
     };
     assert!(config.enable_prefix_cache);
     let glm = SM70ExecutionPlan::resolve(&config, &cards, &glm_config().unwrap()).unwrap();
@@ -47,7 +47,7 @@ fn glm_stage_budget_has_no_snapshots_without_prefix_cache() {
     let cfg = glm_config().unwrap();
     let config = EngineConfig {
         max_concurrency: 4,
-        ..pp_config(&[v100(0), v100(1)])
+        ..pp_config(&[v100(0), v100(1)]).unwrap()
     };
     let share = StageShare {
         first_layer: 10,
@@ -59,7 +59,7 @@ fn glm_stage_budget_has_no_snapshots_without_prefix_cache() {
         glm_budget::glm_stage_budget(
             &config,
             &cfg,
-            &GlmWeightLayout::new(&cfg).unwrap(),
+            &GlmWeightLayout::new(&cfg, 1).unwrap(),
             SpecBudget::new(crate::accel::SpecAccelPolicy::None, 0),
             1,
             4096,
@@ -69,11 +69,12 @@ fn glm_stage_budget_has_no_snapshots_without_prefix_cache() {
             32495 * MIB,
         )
     };
-    let slot_bytes = 2 * glm_budget::mla_slot_bytes(&cfg, 0) + 5 * glm_budget::kda_slot_bytes(&cfg);
+    let slot_bytes = 2 * glm_budget::mla_slot_bytes(&cfg, 0)
+        + 5 * glm_budget::kda_slot_bytes(&cfg, cfg.linear_num_value_heads);
     assert_eq!(budget_with(0).gdn_state_bytes, 5 * slot_bytes);
     assert_eq!(
         budget_with(3).gdn_state_bytes,
-        5 * slot_bytes + 3 * 5 * glm_budget::kda_slot_bytes(&cfg)
+        5 * slot_bytes + 3 * 5 * glm_budget::kda_slot_bytes(&cfg, cfg.linear_num_value_heads)
     );
 }
 
@@ -104,7 +105,7 @@ fn five_card_config(
             ..Default::default()
         },
         enable_prefix_cache,
-        ..pp_config(&five_cards())
+        ..pp_config(&five_cards()).unwrap()
     }
 }
 
@@ -133,13 +134,13 @@ fn blocks_with_slots(slots: usize) -> usize {
             embed_on_host: true,
             ..Default::default()
         },
-        ..pp_config(&cards)
+        ..pp_config(&cards).unwrap()
     };
     let selected: Vec<&DeviceInfo> = cards.iter().collect();
     let (plan, _, _) = plan_stages(
         &config,
         &cfg,
-        Some(&GlmWeightLayout::new(&cfg).unwrap()),
+        Some(&GlmWeightLayout::per_stage(&cfg, &config.stage_layout).unwrap()),
         SpecBudget::new(crate::accel::SpecAccelPolicy::None, 0),
         1,
         1024,
@@ -228,14 +229,14 @@ fn glm_snapshot_slots_cost_the_stages_exactly_their_kda_state() {
             embed_on_host: true,
             ..Default::default()
         },
-        ..pp_config(&five_cards())
+        ..pp_config(&five_cards()).unwrap()
     };
     let cards = five_cards();
     let selected: Vec<&DeviceInfo> = cards.iter().collect();
     let (pp_zero, _, _) = plan_stages(
         &config,
         &cfg,
-        Some(&GlmWeightLayout::new(&cfg).unwrap()),
+        Some(&GlmWeightLayout::per_stage(&cfg, &config.stage_layout).unwrap()),
         SpecBudget::new(crate::accel::SpecAccelPolicy::None, 0),
         1,
         1024,
@@ -253,7 +254,9 @@ fn glm_snapshot_slots_cost_the_stages_exactly_their_kda_state() {
             .count() as u64;
         assert_eq!(
             with.reserved_bytes - without.reserved_bytes,
-            slots as u64 * kda_layers * glm_budget::kda_slot_bytes(&cfg),
+            slots as u64
+                * kda_layers
+                * glm_budget::kda_slot_bytes(&cfg, cfg.linear_num_value_heads),
             "stage {}",
             with.stage
         );
@@ -270,14 +273,14 @@ fn glm_stage_without_a_kda_layer_fails_loudly_with_the_prefix_cache() {
     let config = EngineConfig {
         max_concurrency: 1,
         gpu_memory_util: 0.97,
-        ..pp_config(&cards)
+        ..pp_config(&cards).unwrap()
     };
     let selected: Vec<&DeviceInfo> = cards.iter().collect();
     let plan_with = |prefix_slots: usize| {
         plan_stages(
             &config,
             &cfg,
-            Some(&GlmWeightLayout::new(&cfg).unwrap()),
+            Some(&GlmWeightLayout::per_stage(&cfg, &config.stage_layout).unwrap()),
             SpecBudget::new(crate::accel::SpecAccelPolicy::None, 0),
             1,
             1024,

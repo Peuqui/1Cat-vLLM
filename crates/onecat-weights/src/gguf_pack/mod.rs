@@ -9,6 +9,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use onecat_plan::StageLayout;
 use serde_json::{Map, Value, json};
 use tracing::info;
 
@@ -101,9 +102,7 @@ pub fn pack_gguf_to_onecw_with_dflash2(
     dflash2_dir: Option<&Path>,
 ) -> Result<PackSummary> {
     let t0 = Instant::now();
-    if !matches!(tp_size, 1 | 2 | 4 | 8) {
-        bail!("tp_size must be 1, 2, 4, or 8 (got {tp_size})");
-    }
+    StageLayout::check_width(tp_size)?;
     if pp_size != 1 {
         bail!("pure-Rust GGUF auto-packer currently supports pp_size=1 (got {pp_size})");
     }
@@ -664,9 +663,7 @@ pub(super) fn can_pack_native_gguf(
 /// Read-only GGUF metadata inspection that synthesizes HuggingFace `config.json` in memory
 /// without writing any `.1cw` pack files or loading tensor payloads (used by `onecat plan`).
 pub fn synthesize_gguf_config_json(gguf_path: &Path, tp_size: usize) -> Result<Value> {
-    if !matches!(tp_size, 1 | 2 | 4 | 8) {
-        bail!("tp_size must be 1, 2, 4, or 8 (got {tp_size})");
-    }
+    StageLayout::check_width(tp_size)?;
     let src = GgufSource::open(gguf_path)?;
     let spec = extract_gguf_spec(&src, tp_size)?;
     Ok(build_gguf_config_json(&spec))

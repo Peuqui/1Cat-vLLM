@@ -44,7 +44,7 @@ pub(crate) fn ring_split(
     let global = (layers / 4).max(1);
     let swa_main = layers.saturating_sub(global);
     let swa_draft = drafter_kv_layers as usize;
-    let local_kv = (model_cfg.num_key_value_heads / config.tp_size.max(1)).max(1);
+    let local_kv = (model_cfg.num_key_value_heads / config.tp_size().max(1)).max(1);
     let max_batch = config.max_concurrency.clamp(1, 64);
 
     // 1. Measure active-only SWA ring bytes (0 prefix slots) so prefix sizing sees exact free VRAM.

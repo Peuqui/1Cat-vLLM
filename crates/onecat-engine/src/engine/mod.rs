@@ -118,7 +118,7 @@ impl OnecatEngine {
         let t_boot = Instant::now();
 
         let abi = verify_abi_version()?;
-        if config.pp_size <= 1 {
+        if config.pp_size() <= 1 {
             onecat_ops::ensure_eager_cuda_module_loading();
         }
         let hw_infos = SM70ExecutionPlan::probe_devices(&config)?;
@@ -177,7 +177,7 @@ impl OnecatEngine {
         }
 
         // Multi-node Pipeline-Parallel path (PP > 1, Stage 0 coordinator).
-        if config.pp_size > 1 {
+        if config.pp_size() > 1 {
             return pd_api::start_pp_engine(config, model_cfg, plan, tokenizer, eos_token_ids);
         }
 
@@ -608,10 +608,10 @@ impl OnecatEngine {
         token_seqs: &[Vec<i32>],
         dimensions: Option<usize>,
     ) -> Result<Vec<(Vec<f32>, usize)>> {
-        if self.config.pp_size > 1 {
+        if self.config.pp_size() > 1 {
             bail!(
                 "embeddings_unsupported: pp_size={} does not support native embeddings",
-                self.config.pp_size
+                self.config.pp_size()
             );
         }
         if !self.is_alive() {
@@ -674,7 +674,7 @@ impl OnecatEngine {
         if !self.loras.is_empty() {
             bail!("lora_in_use: unload adapters before sleep");
         }
-        if self.config.pp_size > 1 {
+        if self.config.pp_size() > 1 {
             bail!("sleep/wake is only supported in single-node TP mode (pp_size == 1)");
         }
         if !self.is_alive() {
@@ -719,7 +719,7 @@ impl OnecatEngine {
     /// across all TP ranks in lockstep, and resumes serving.
     pub fn wake(&self) -> Result<WakeReport> {
         let _guard = self.shared.lifecycle_lock.lock();
-        if self.config.pp_size > 1 {
+        if self.config.pp_size() > 1 {
             bail!("sleep/wake is only supported in single-node TP mode (pp_size == 1)");
         }
         if !self.is_alive() {

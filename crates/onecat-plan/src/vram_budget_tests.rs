@@ -245,7 +245,7 @@ fn rsi_0094_flash_next_auto_concurrency_matches_exact_arena_and_preserves_overri
     //    preserves FP16 KV, full 262,144 context, Mini-PD chunk_full=4096, and exact ~300K KV!
     let auto_cfg = EngineConfig {
         pack_dir: tmp.clone(),
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         max_context: 0,
         max_concurrency: 0,
         kv_codec: KvCodecKind::Fp16,
@@ -329,7 +329,7 @@ fn rsi_0094_non_regression_7b_27b_35b_keep_default_64_concurrency() {
     let hw16_4 = v100_16gb(4);
 
     let auto_tp4 = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         max_context: 0,
         max_concurrency: 0,
         kv_codec: KvCodecKind::Fp16,
@@ -342,7 +342,7 @@ fn rsi_0094_non_regression_7b_27b_35b_keep_default_64_concurrency() {
     assert_eq!(p_7b_tp4.max_context, 32_768);
     let p_7b_tp2 = crate::plan::resolve_on_volta(
         &EngineConfig {
-            tp_size: 2,
+            stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
             ..auto_tp4.clone()
         },
         &hw32_2,
@@ -358,7 +358,7 @@ fn rsi_0094_non_regression_7b_27b_35b_keep_default_64_concurrency() {
     assert_eq!(p_27b_tp4.max_context, 262_144);
     let p_27b_tp2 = crate::plan::resolve_on_volta(
         &EngineConfig {
-            tp_size: 2,
+            stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
             ..auto_tp4.clone()
         },
         &hw32_2,
@@ -501,7 +501,7 @@ fn rsi_0094_dflash2_config_meta_kv_heads_prevent_fp16_prefix_starvation() {
     model.has_dflash2 = true;
     let cfg = EngineConfig {
         pack_dir: tmp.clone(),
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         max_context: 0,
         max_concurrency: 0,
         kv_codec: KvCodecKind::Fp16,
@@ -574,7 +574,7 @@ fn qwen4_budget_syncs_tq4_nc_dflash2_int8_and_sliding_ring() {
     let hw_nv = v100_ecc_on_32gb(4);
     let cfg_nv = EngineConfig {
         pack_dir: tmp.clone(),
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         max_context: 262_144,
         max_concurrency: 32,
         kv_codec: KvCodecKind::Tq4Nc,
@@ -593,7 +593,7 @@ fn qwen4_budget_syncs_tq4_nc_dflash2_int8_and_sliding_ring() {
     }
     let cfg_ring = EngineConfig {
         pack_dir: tmp.clone(),
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         max_context: 262_144,
         max_concurrency: 8,
         kv_codec: KvCodecKind::Tq4Nc,
@@ -614,7 +614,7 @@ fn issue_1930_4x16gb_pcie_plan_fits_and_occupied_vram_oom_reports_free_breakdown
         d.nvlink_peers_mask = 0;
     }
     let cfg = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         max_context: 32_768,
         max_concurrency: 4,
         kv_codec: KvCodecKind::Fp8E4m3,
@@ -647,7 +647,7 @@ fn issue_1930_4x16gb_pcie_plan_fits_and_occupied_vram_oom_reports_free_breakdown
         d.free_vram_bytes = Some(15_850 * MIB);
     }
     let nv16_cfg = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         max_context: 196_608,
         max_concurrency: 4,
         kv_codec: KvCodecKind::Int8PerTokenHead,
@@ -669,7 +669,7 @@ fn compact_lane_reclaims_kv_without_changing_main_chunk_or_topology() {
     let mut hw = v100_ecc_on_32gb(4);
     let model = flash_next_model_cfg();
     let cfg = EngineConfig {
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         max_concurrency: 8,
         max_context: 32768,
         gpu_memory_util: 0.956,
@@ -712,7 +712,7 @@ fn compact_lane_preserves_wider_restricted_chunks_and_explicit_small_caps() {
     let gpu = &v100_ecc_on_32gb(1)[0];
     let model = qwen35_27b_nvfp4_cfg();
     let cfg = EngineConfig {
-        tp_size: 1,
+        stage_layout: crate::StageLayout::uniform(1, 1).unwrap(),
         ..Default::default()
     };
     let policy = crate::lane_policy::LanePolicy {

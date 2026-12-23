@@ -9,8 +9,8 @@ use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DevicePtr, stream_sync};
 use onecat_plan::{
-    DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DrafterPlan, GLM5_DRAFTER_EMBEDDING, KvCodecKind,
-    test_env,
+    DRAFT_RING_PAGE, DRAFT_WORKSPACE_BYTES, DrafterPlan, DrafterRankDims, GLM5_DRAFTER_EMBEDDING,
+    KvCodecKind, test_env,
 };
 use onecat_weights::WeightArena;
 
@@ -21,8 +21,13 @@ use crate::blocks::{
     DEFAULT_SELECTOR_TOP_K, DFlash2Meta, SelectorBufferBytes, df_kv_bytes_per_block,
 };
 
-/// The DFlash2 drafter of GLM-5.3-Flash.
+/// The DFlash2 drafter of GLM-5.3-Flash on one card.
 fn glm_drafter() -> (DrafterPlan, DFlash2Meta) {
+    glm_drafter_cut_for(1)
+}
+
+/// The DFlash2 drafter of GLM-5.3-Flash as a pack cut for the `width` cards of a last stage.
+fn glm_drafter_cut_for(width: usize) -> (DrafterPlan, DFlash2Meta) {
     let tap_layers = vec![5, 14, 24, 33, 42];
     let plan = DrafterPlan {
         dir: PathBuf::new(),
@@ -38,6 +43,8 @@ fn glm_drafter() -> (DrafterPlan, DFlash2Meta) {
         sliding_window: 2048,
         tap_layers: tap_layers.clone(),
         selector_rank: 256,
+        rank: DrafterRankDims::new(32, 8, 12288, 128, width)
+            .expect("the packer cuts the GLM drafter for this width"),
     };
     let meta = DFlash2Meta {
         num_layers: 5,
@@ -60,24 +67,34 @@ fn glm_drafter() -> (DrafterPlan, DFlash2Meta) {
 
 #[test]
 fn the_planned_engine_scratch_is_the_engines_estimate_plus_its_workspace() {
-    let (plan, meta) = glm_drafter();
-    for (max_batch, max_step_tokens) in [(1, 64), (1, 1024), (2, 1024), (4, 2048)] {
-        assert_eq!(
-            plan.engine_scratch_bytes(max_batch, max_step_tokens),
-            (meta.estimate_scratch_vram_bytes(1, max_batch, max_step_tokens, true)
-                + DRAFT_WORKSPACE_BYTES
-                + SelectorBufferBytes::new(
-                    max_batch,
-                    meta.max_steps(),
-                    DEFAULT_SELECTOR_TOP_K,
-                    plan.selector_rank,
-                    1,
-                    false
-                )
-                .total()) as u64,
-            "batch {max_batch}, step tokens {max_step_tokens}"
-        );
+    // One card, stages of two and four cards, and more cards than the drafter has KV heads.
+    for width in [1, 2, 4, 16] {
+        let (plan, meta) = glm_drafter_cut_for(width);
+        for (max_batch, max_step_tokens) in [(1, 64), (1, 1024), (2, 1024), (4, 2048)] {
+            assert_eq!(
+                plan.engine_scratch_bytes(max_batch, max_step_tokens),
+                (meta.estimate_scratch_vram_bytes(width, max_batch, max_step_tokens, true)
+                    + DRAFT_WORKSPACE_BYTES
+                    + SelectorBufferBytes::new(
+                        max_batch,
+                        meta.max_steps(),
+                        DEFAULT_SELECTOR_TOP_K,
+                        plan.selector_rank,
+                        width,
+                        false
+                    )
+                    .total()) as u64,
+                "width {width}, batch {max_batch}, step tokens {max_step_tokens}"
+            );
+        }
     }
+    // A card of a stage of two holds less than one card alone, and more than half of it: the
+    // taps, the workspace and the margin do not divide.
+    let (whole, half) = (
+        glm_drafter().0.engine_scratch_bytes(1, 1024),
+        glm_drafter_cut_for(2).0.engine_scratch_bytes(1, 1024),
+    );
+    assert!(half < whole && 2 * half > whole, "{half} of {whole}");
 }
 
 #[test]
@@ -88,17 +105,28 @@ fn the_planned_ring_is_the_engines_block_size_times_the_ring_blocks() {
         .ring(slots, 7)
         .expect("the GLM window fits a ring")
         .blocks();
-    let per_block = df_kv_bytes_per_block(
-        meta.num_layers,
-        meta.num_key_value_heads,
-        meta.head_dim as usize,
-        1,
-        DRAFT_RING_PAGE,
-        KvCodecKind::Fp16,
-    );
+    for width in [1, 2, 4, 16] {
+        let per_block = df_kv_bytes_per_block(
+            meta.num_layers,
+            meta.num_key_value_heads,
+            meta.head_dim as usize,
+            width,
+            DRAFT_RING_PAGE,
+            KvCodecKind::Fp16,
+        );
+        assert_eq!(
+            glm_drafter_cut_for(width).0.ring_kv_bytes(slots, 7),
+            Some((blocks * per_block) as u64),
+            "width {width}"
+        );
+    }
+    // The ring holds the card's KV heads: 8 on one card, 4 on a card of two.
     assert_eq!(
         plan.ring_kv_bytes(slots, 7),
-        Some((blocks * per_block) as u64)
+        glm_drafter_cut_for(2)
+            .0
+            .ring_kv_bytes(slots, 7)
+            .map(|bytes| 2 * bytes)
     );
 }
 

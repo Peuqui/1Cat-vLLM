@@ -190,7 +190,7 @@ fn legacy_dflash2_pack_without_pack_meta_resolves_k7_fixed_dynamic_and_disabled(
         let cfg_fixed = EngineConfig {
             model_path: dir.clone(),
             pack_dir: dir.clone(),
-            tp_size: 4,
+            stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
             mtp_steps: 7,
             spec_dynamic: false,
             ..EngineConfig::default()
@@ -262,7 +262,7 @@ fn partial_or_stale_pack_meta_never_masks_onecw_drafters() {
     let cfg = EngineConfig {
         model_path: partial.0.clone(),
         pack_dir: partial.0.clone(),
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         mtp_steps: 7,
         spec_dynamic: false,
         ..EngineConfig::default()
@@ -301,7 +301,7 @@ fn partial_or_stale_pack_meta_never_masks_onecw_drafters() {
     let cfg_mo = EngineConfig {
         model_path: meta_only.0.clone(),
         pack_dir: meta_only.0.clone(),
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         mtp_steps: 7,
         spec_dynamic: false,
         ..EngineConfig::default()
@@ -332,7 +332,7 @@ fn legacy_mtp_only_coexisting_and_no_drafter_packs() {
     let cfg_mtp = EngineConfig {
         model_path: mtp_only.0.clone(),
         pack_dir: mtp_only.0.clone(),
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         mtp_steps: 4,
         spec_dynamic: false,
         ..EngineConfig::default()
@@ -362,7 +362,7 @@ fn legacy_mtp_only_coexisting_and_no_drafter_packs() {
     let cfg_both = EngineConfig {
         model_path: both.0.clone(),
         pack_dir: both.0.clone(),
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         mtp_steps: 7,
         spec_dynamic: true,
         ..EngineConfig::default()
@@ -385,7 +385,7 @@ fn legacy_mtp_only_coexisting_and_no_drafter_packs() {
     let cfg_none = EngineConfig {
         model_path: none_pack.0.clone(),
         pack_dir: none_pack.0.clone(),
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         mtp_steps: 4,
         spec_dynamic: false,
         ..EngineConfig::default()
@@ -423,7 +423,7 @@ fn rsi0083_distinguishes_dflash2_selector_greedy_fallback_native_mtp_and_k0() {
         let cfg = EngineConfig {
             model_path: sel_pack.0.clone(),
             pack_dir: sel_pack.0.clone(),
-            tp_size: 4,
+            stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
             mtp_steps: 7,
             spec_dynamic: dynamic,
             ..EngineConfig::default()
@@ -444,7 +444,7 @@ fn rsi0083_distinguishes_dflash2_selector_greedy_fallback_native_mtp_and_k0() {
     let cfg_k0 = EngineConfig {
         model_path: sel_pack.0.clone(),
         pack_dir: sel_pack.0.clone(),
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         mtp_steps: 0,
         spec_dynamic: false,
         ..EngineConfig::default()
@@ -471,7 +471,7 @@ fn rsi0083_distinguishes_dflash2_selector_greedy_fallback_native_mtp_and_k0() {
     let cfg_nosel = EngineConfig {
         model_path: no_sel_pack.0.clone(),
         pack_dir: no_sel_pack.0.clone(),
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         mtp_steps: 7,
         spec_dynamic: false,
         ..EngineConfig::default()
@@ -501,7 +501,7 @@ fn rsi0083_distinguishes_dflash2_selector_greedy_fallback_native_mtp_and_k0() {
     let cfg_mtp = EngineConfig {
         model_path: mtp_pack.0.clone(),
         pack_dir: mtp_pack.0.clone(),
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         mtp_steps: 5,
         spec_dynamic: false,
         ..EngineConfig::default()
@@ -579,7 +579,7 @@ fn qwen35_dense_dflash2_profile_names_the_selector_draft_only_for_packs_with_the
         let cfg = EngineConfig {
             model_path: pack.0.clone(),
             pack_dir: pack.0.clone(),
-            tp_size: 4,
+            stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
             mtp_steps: 7,
             spec_dynamic: false,
             ..EngineConfig::default()
@@ -731,7 +731,7 @@ fn a_glm_stage_pack_finds_its_dflash2_drafter_in_the_sidecar() {
     );
     let config = EngineConfig {
         pack_dir: stage.clone(),
-        ..crate::fixtures::pp_config(&[v100_32gb(0), v100_32gb(1)])
+        ..crate::fixtures::pp_config(&[v100_32gb(0), v100_32gb(1)]).unwrap()
     };
     let model_cfg = crate::fixtures::glm_config().unwrap();
     assert!(
@@ -759,3 +759,6 @@ fn the_probe_reads_the_arena_bytes_of_the_drafters_embedding() {
     write_onecw_manifest(&without.0.join("rank0.1cw"), dflash2_manifest(&[]));
     assert_eq!(probe_onecw_pack(&without.0).unwrap().df_embedding_bytes, 0);
 }
+
+#[path = "accel_spec_width_tests.rs"]
+mod width_tests;
