@@ -146,10 +146,10 @@ impl Reference {
 }
 
 /// The stage-1 pack with MLA layer 3, its spec, and a session on `GLM5_TEST_GPU` (default 0).
-pub(super) struct LayerEnv {
-    pub(super) spec: Glm5MlaSpec,
-    pub(super) sess: Session,
-    pub(super) arena: WeightArena,
+struct LayerEnv {
+    spec: Glm5MlaSpec,
+    sess: Session,
+    arena: WeightArena,
 }
 
 impl LayerEnv {

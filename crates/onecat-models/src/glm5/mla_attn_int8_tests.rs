@@ -95,7 +95,7 @@ fn build_caches(sess: &Session, rng: &mut Lcg, shape: &Shape) -> Result<Caches> 
 }
 
 /// Caches over the given FP16 source rows of each sequence (`shape.seq_len[s]` rows each).
-pub(super) fn build_caches_from_rows(
+fn build_caches_from_rows(
     sess: &Session,
     shape: &Shape,
     source: &[Vec<u16>],
@@ -198,7 +198,7 @@ impl Batch {
     }
 
     /// A batch over the given FP16 query `[tokens, heads, LATENT]`.
-    pub(super) fn with_query(
+    fn with_query(
         sess: &Session,
         heads: usize,
         tokens: Vec<Token>,
