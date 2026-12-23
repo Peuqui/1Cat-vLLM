@@ -19,7 +19,7 @@ use onecat_weights::{LoadOptions, WeightArena};
 use super::moe::route_trace;
 use super::test_support::{
     Gpu, activations, bind_prepacked_for, checkpoint, ensure_pack, f16_to_f32, f32s, rel_rms,
-    session, tp_devices, tp_pack, upload,
+    session, stage_comms, tp_devices, tp_pack, upload,
 };
 use super::{
     Glm5Exec, Glm5LayerScratch, Glm5LayerSpec, Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec,
@@ -200,7 +200,7 @@ fn run_stage(
         .map(|&device| Ok(Session::new(device)?))
         .collect::<Result<Vec<_>>>()?;
     let comms: Vec<Option<Comm>> = if width > 1 {
-        Comm::create_local_p2p(&sessions)?
+        stage_comms(&sessions)?
             .into_iter()
             .map(Some)
             .collect()

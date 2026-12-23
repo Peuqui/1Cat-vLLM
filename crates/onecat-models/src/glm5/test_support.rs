@@ -365,6 +365,14 @@ pub(crate) fn ensure_pack_for_width(
     Ok(())
 }
 
+/// The communicators of a stage; `GLM5_TEST_COPY_PATH=1` runs their all-reduces on the copy engines.
+pub(crate) fn stage_comms(sessions: &[Session]) -> Result<Vec<Comm>> {
+    let comms = Comm::create_local_p2p(sessions)?;
+    let copy_path = std::env::var("GLM5_TEST_COPY_PATH").is_ok_and(|value| value == "1");
+    comms.iter().try_for_each(|c| c.set_copy_path(copy_path))?;
+    Ok(comms)
+}
+
 /// Runs `rank_fn(rank, session, communicator)` on one thread per card of a stage of `width` cards
 /// (`GLM5_TEST_TP_GPUS`) and returns what each rank returned. The ranks meet
 /// in the all-reduces of the code they run, so every rank must make the same calls.
@@ -376,7 +384,7 @@ pub(crate) fn on_cards<T: Send>(
         .into_iter()
         .map(|device| Ok(Session::new(device)?))
         .collect::<Result<Vec<_>>>()?;
-    let comms = Comm::create_local_p2p(&sessions)?;
+    let comms = stage_comms(&sessions)?;
     std::thread::scope(|scope| {
         let rank_fn = &rank_fn;
         let handles: Vec<_> = sessions
