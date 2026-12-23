@@ -186,23 +186,6 @@ impl DrafterPlan {
         (tap_bytes + kv_tmp + activations + int8_copies + (64 << 20) + DRAFT_WORKSPACE_BYTES) as u64
             + self.selector_bytes(max_batch)
     }
-
-    /// Everything the drafter takes on the last stage beyond the target's own: its pack, the
-    /// ring for `slots` sequence slots and the engine's scratch. `None` when the ring is not
-    /// representable.
-    pub fn last_stage_bytes(
-        &self,
-        slots: usize,
-        verify_tokens: usize,
-        max_batch: usize,
-        max_step_tokens: usize,
-    ) -> Option<u64> {
-        Some(
-            self.arena_bytes
-                + self.ring_kv_bytes(slots, verify_tokens)?
-                + self.engine_scratch_bytes(max_batch, max_step_tokens),
-        )
-    }
 }
 
 /// What a budget needs of the speculative setup: the policy, the drafts per round and, for a
