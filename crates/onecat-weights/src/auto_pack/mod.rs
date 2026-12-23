@@ -28,8 +28,8 @@ mod detect;
 mod entry;
 mod pack;
 
-use entry::pack_safetensors_entry;
 use detect::{build_hf_spec, dispatch_specialized_family};
+use entry::pack_safetensors_entry;
 use pack::{create_hf_writer, emit_hf_replicated_phase, emit_hf_sharded_phase, pack_hf_rank};
 
 /// Extended options for pure-Rust HuggingFace Safetensors -> `.1cw` packing across all families.

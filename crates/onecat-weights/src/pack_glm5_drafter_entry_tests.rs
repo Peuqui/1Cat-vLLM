@@ -173,12 +173,9 @@ fn a_call_with_a_drafter_makes_the_drafter_pack_and_no_stage() {
     let entry = sources.root.join("entry");
     let drafter = sources.root.join("drafter");
     pack_glm5_drafter(&drafter, sources.target.dir(), &direct).unwrap();
-    let summary = pack_hf_safetensors_with_options(
-        sources.target.dir(),
-        &entry,
-        &sources.options(1, 0),
-    )
-    .unwrap();
+    let summary =
+        pack_hf_safetensors_with_options(sources.target.dir(), &entry, &sources.options(1, 0))
+            .unwrap();
 
     let file = rank_file(&entry);
     assert!(file == rank_file(&direct));

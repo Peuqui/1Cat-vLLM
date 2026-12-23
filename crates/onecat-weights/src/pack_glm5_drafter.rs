@@ -28,7 +28,11 @@ use crate::stream_writer::bytes_to_fp16_raw;
 
 /// Packs the drafter checkpoint `drafter_dir` and the embedding of the GLM checkpoint `model_dir`
 /// into `out_dir/rank0.1cw`, the sidecar the last pipeline stage loads.
-pub fn pack_glm5_drafter(drafter_dir: &Path, model_dir: &Path, out_dir: &Path) -> Result<PackSummary> {
+pub fn pack_glm5_drafter(
+    drafter_dir: &Path,
+    model_dir: &Path,
+    out_dir: &Path,
+) -> Result<PackSummary> {
     let t0 = Instant::now();
     fs::create_dir_all(out_dir)?;
     let spec = parse_glm5_spec(model_dir)?;
