@@ -9,7 +9,7 @@ use std::sync::{Arc, Barrier};
 use std::time::Instant;
 
 use anyhow::{Result, bail};
-use onecat_models::{PipelineStage, PipelineStageConfig, StageBuilder};
+use onecat_models::{PipelineStage, PipelineStageConfig, PrefillPartnerHome, StageBuilder};
 use onecat_ops::{Comm, GraphCache, Session, device_free_vram, stream_sync};
 use onecat_plan::vision_switch::vision_switched_on;
 use onecat_plan::{
@@ -136,6 +136,7 @@ fn load_stage_runner<R: PipelineStage>(
     sess: &Session,
     tp_comm: Option<&Comm>,
     dcp_comm: Option<Comm>,
+    prefill_partner: Option<&PrefillPartnerHome>,
     config: &EngineConfig,
     model_cfg: &ModelConfig,
     plan: &SM70ExecutionPlan,
@@ -181,6 +182,7 @@ fn load_stage_runner<R: PipelineStage>(
 
     let stage = PipelineStageConfig {
         dcp_comm,
+        prefill_partner: prefill_partner.map(|home| home.lease()).transpose()?,
         pp_stage: config.pp_stage(),
         pp_size: config.pp_size(),
     };
@@ -195,6 +197,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     sess: &Session,
     tp_comm: Option<&Comm>,
     dcp_comm: Option<Comm>,
+    prefill_partner: Option<&PrefillPartnerHome>,
     config: &EngineConfig,
     draft_dir: Option<&std::path::Path>,
     model_cfg: &ModelConfig,
@@ -215,6 +218,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         sess,
         tp_comm,
         dcp_comm,
+        prefill_partner,
         config,
         model_cfg,
         plan,

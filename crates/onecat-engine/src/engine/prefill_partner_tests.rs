@@ -3,7 +3,7 @@
 // and that a switch that cannot take effect aborts instead of being ignored. These cases return
 // before any device is touched, so they run without a GPU.
 
-use super::create_prefill_partners;
+use super::{create_prefill_partners, create_stage_prefill_partners};
 
 #[test]
 fn no_partner_is_built_while_the_switch_is_off() {
@@ -29,4 +29,12 @@ fn the_switch_for_a_family_without_the_overlap_aborts_the_boot_with_the_reason()
         .unwrap();
     let msg = err.to_string();
     assert!(msg.contains("no effect") && msg.contains("Gemma4"), "{msg}");
+}
+
+/// The switch holds for every stage of a pipeline; a stage of one card boots without a partner.
+#[test]
+fn a_stage_of_one_card_gets_no_partner_while_the_switch_is_on() {
+    let partners = create_stage_prefill_partners(&[0], "Glm5Next", true, 256).unwrap();
+    assert_eq!(partners.len(), 1);
+    assert!(partners[0].is_none());
 }

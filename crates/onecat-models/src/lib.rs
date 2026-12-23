@@ -594,8 +594,9 @@ pub fn uses_prefill_partner(model_cfg: &ModelConfig) -> bool {
         | ModelFamily::DeepseekV41
         | ModelFamily::Gemma4
         | ModelFamily::Mistral5
-        | ModelFamily::MuseGlimmer
-        | ModelFamily::Glm5Next => false,
+        | ModelFamily::MuseGlimmer => false,
+        // Its runner is a pipeline stage; the planner accepts the switch by the same fact.
+        ModelFamily::Glm5Next => model_cfg.family.capabilities().pp_stage_splits_prefill,
     }
 }
 

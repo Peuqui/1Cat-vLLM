@@ -10,7 +10,7 @@ mod lane_worker;
 mod lora;
 mod pd_api;
 mod pp_loop;
-mod prefill_partner;
+pub(crate) mod prefill_partner;
 mod rank_worker;
 mod rank_worker_init;
 pub(crate) mod sampler;

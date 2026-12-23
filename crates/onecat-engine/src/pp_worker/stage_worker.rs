@@ -11,14 +11,15 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use onecat_models::deepseek_v41::PdStageKvView;
 use onecat_models::{
-    DraftTicket, PP_RING_SLOTS, PipelineStage, PipelineStageVisitor, SpecProfile, StageBuilder,
-    check_stage_devices, visit_pipeline_stage,
+    DraftTicket, PP_RING_SLOTS, PipelineStage, PipelineStageVisitor, PrefillPartnerHome,
+    SpecProfile, StageBuilder, check_stage_devices, uses_prefill_partner, visit_pipeline_stage,
 };
 use onecat_ops::{Comm, DeviceMutPtr, ONECAT_NCCL_ID_BYTES, Session, Stream, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, locate_draft_dir};
 use onecat_weights::{LoadTimings, SharedHostTensors, WeightArena};
 use tracing::{error, info};
 
+use crate::engine::prefill_partner::create_stage_prefill_partners;
 use crate::request::TokenLogprobInfo;
 
 use super::adaptive_verify::resolve_step_graph_and_xfer;
@@ -174,11 +175,13 @@ impl StageReplyCollector {
 /// A rank whose step failed releases its peers before it reports: they may wait inside collectives
 /// of the same step for data this rank will never send, and those kernels trap once the group is
 /// aborted. Every step error ends the stage, so the group is not needed afterwards.
-fn abort_tp_group(rank: usize, tp_comm: Option<&Comm>) {
-    if let Some(comm) = tp_comm
-        && let Err(error) = onecat_ops::comm::abort(comm)
-    {
-        tracing::warn!(rank, error = %error, "could not abort the TP group after a failed step");
+/// `comms` are the TP group and, on a stage that splits its prefill steps, the group of the second
+/// half; each is aborted even if the other cannot be.
+fn abort_tp_group(rank: usize, comms: [Option<&Comm>; 2]) {
+    for comm in comms.into_iter().flatten() {
+        if let Err(error) = onecat_ops::comm::abort(comm) {
+            tracing::warn!(rank, error = %error, "could not abort the TP group after a failed step");
+        }
     }
 }
 
@@ -267,6 +270,14 @@ impl LocalPpStagePool {
             );
         }
 
+        // After the copy-path switch and before any rank thread: one group over all partners.
+        let mut partners = create_stage_prefill_partners(
+            &devices,
+            &format!("{:?}", model_cfg.family),
+            uses_prefill_partner(model_cfg),
+            plan.prefill_overlap_min_tokens,
+        )?;
+
         // Rank 0 initializes dedicated per-link 2-rank IB NCCL communicators on dedicated
         // high-priority `pp_recv_stream` and `pp_send_stream` (100% full-duplex IB overlap!).
         let dev0 = sessions[0].device_id();
@@ -324,6 +335,7 @@ impl LocalPpStagePool {
             let sess = sessions.remove(0);
             let tp_comm = tp_comms.remove(0);
             let dcp_comm = dcp_comms.remove(0);
+            let prefill_partner = partners.remove(0);
             let send_comm = pp_send_comms.remove(0);
             let send_stream = pp_send_streams.remove(0);
             let recv_shared = ib_recv_shared.clone();
@@ -334,6 +346,7 @@ impl LocalPpStagePool {
                 sess,
                 tp_comm,
                 dcp_comm,
+                prefill_partner,
                 send_comm,
                 send_stream,
                 recv_shared,
@@ -594,6 +607,7 @@ struct SpawnRank {
     sess: Session,
     tp_comm: Option<Comm>,
     dcp_comm: Option<Comm>,
+    prefill_partner: Option<PrefillPartnerHome>,
     send_comm: Option<Comm>,
     send_stream: Option<Stream>,
     recv_shared: Option<Arc<PpIbRecvShared>>,
@@ -627,6 +641,7 @@ impl PipelineStageVisitor for SpawnRank {
                     self.sess,
                     self.tp_comm,
                     self.dcp_comm,
+                    self.prefill_partner,
                     self.send_comm,
                     self.send_stream,
                     self.recv_shared,
@@ -654,6 +669,7 @@ fn stage_rank_worker_main<R: PipelineStage>(
     sess: Session,
     tp_comm: Option<Comm>,
     dcp_comm: Option<Comm>,
+    prefill_partner: Option<PrefillPartnerHome>,
     pp_send_comm: Option<Comm>,
     pp_send_stream: Option<Stream>,
     ib_recv_shared: Option<Arc<PpIbRecvShared>>,
@@ -676,6 +692,7 @@ fn stage_rank_worker_main<R: PipelineStage>(
         &sess,
         tp_comm.as_ref(),
         dcp_comm,
+        prefill_partner.as_ref(),
         &config,
         draft_dir.as_deref(),
         &model_cfg,
@@ -743,7 +760,7 @@ fn stage_rank_worker_main<R: PipelineStage>(
                     raw_send_stream,
                 );
                 if res.is_err() {
-                    abort_tp_group(rank, tp_comm.as_ref());
+                    abort_tp_group(rank, [tp_comm.as_ref(), runner.prefill_partner_comm()]);
                 }
                 if done_tx.send((rank, res)).is_err() {
                     break;

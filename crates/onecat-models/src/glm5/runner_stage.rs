@@ -12,11 +12,16 @@ use anyhow::Result;
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatStream};
 
 use super::kv_copy::BlockPairs;
+use super::prefill_split::Glm5PrefillSplit;
 use super::{Glm5LayerState, Glm5MlaCache, Glm5Runner};
 use crate::blocks::AuxTaps;
 use crate::{HandoverLane, PipelineStage, StageSpeculator};
 
 impl PipelineStage for Glm5Runner {
+    fn prefill_partner_comm(&self) -> Option<&Comm> {
+        self.split.as_ref().and_then(Glm5PrefillSplit::comm_b)
+    }
+
     fn is_first_stage(&self) -> bool {
         self.is_first()
     }

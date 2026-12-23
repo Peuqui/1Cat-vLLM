@@ -15,6 +15,7 @@ use onecat_plan::{ModelConfig, ModelFamily, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
 
 use crate::DraftTicket;
+use crate::PrefillPartnerLease;
 use crate::deepseek_v41::PdStageKvView;
 use crate::glm5::Glm5Runner;
 use crate::{DeepseekV41Rank, GraphCaptureDims, ModelRunner, SpecProfile, StepInput};
@@ -129,6 +130,12 @@ pub trait PipelineStage: ModelRunner {
     /// before it launches (see [`PipelineStage::graph_split_layer`]).
     fn before_graph_head_launch(&self, _stream: OnecatStream) -> Result<()> {
         Ok(())
+    }
+
+    /// The second communicator of a stage that splits its prefill steps: a rank that fails must
+    /// abort it beside the TP group, its peers may wait in a collective of either.
+    fn prefill_partner_comm(&self) -> Option<&Comm> {
+        None
     }
 
     /// Completes the remaining asynchronous host work that must be on the stream before the graph
@@ -314,9 +321,12 @@ pub trait StageSpeculator {
 
 /// Position of a rank's pipeline stage. The inter-stage transfer is owned by the engine; the
 /// optional `dcp_comm` holds the 4-GPU intra-island full-mesh communicator for TP8 (`DCP=4`) MLA
-/// attention and indexer collectives.
+/// attention and indexer collectives, and `prefill_partner` the session and communicator of the
+/// second half of split prefill steps (only for families of `uses_prefill_partner`, on stages of
+/// two or more cards).
 pub struct PipelineStageConfig {
     pub dcp_comm: Option<Comm>,
+    pub prefill_partner: Option<PrefillPartnerLease>,
     pub pp_stage: usize,
     pub pp_size: usize,
 }
@@ -351,8 +361,12 @@ pub fn visit_pipeline_stage<V: PipelineStageVisitor>(
         })),
         // The layers of a GLM stage are the ones its weight pack holds, so the stage position is
         // not needed to build the runner.
-        ModelFamily::Glm5Next => Ok(visitor.visit(|sess, arena, cfg, plan, rank, _stage| {
-            Glm5Runner::from_plan(sess, arena, cfg, plan, rank)
+        ModelFamily::Glm5Next => Ok(visitor.visit(|sess, arena, cfg, plan, rank, stage| {
+            let mut runner = Glm5Runner::from_plan(sess, arena, cfg, plan, rank)?;
+            if let Some(partner) = stage.prefill_partner {
+                runner.attach_prefill_partner(sess, partner, plan.prefill_overlap_min_tokens)?;
+            }
+            Ok(runner)
         })),
         other => bail!("model family {other:?} has no pipeline stage runner"),
     }

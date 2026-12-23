@@ -566,10 +566,12 @@ fn the_block_sequence_hands_over_the_compute_on_the_streams_of_a_card() {
     }
 }
 
-/// GLM has no model side of the split yet, so the engine must refuse the switch for it instead of
-/// building a partner that no runner uses.
+/// The engine builds a partner for the families whose runner uses one. A pipeline family does so
+/// exactly if the planner lets its stages split.
 #[test]
-fn glm_gets_no_prefill_partner() {
+fn a_pipeline_family_gets_a_prefill_partner_exactly_if_its_stages_split() {
     let glm = onecat_plan::fixtures::glm_config().unwrap();
-    assert!(!crate::uses_prefill_partner(&glm));
+    assert!(crate::uses_prefill_partner(&glm));
+    let deepseek = onecat_plan::fixtures::deepseek_config().unwrap();
+    assert!(!crate::uses_prefill_partner(&deepseek));
 }

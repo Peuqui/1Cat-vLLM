@@ -45,6 +45,11 @@ pub(super) struct HalfRows {
 }
 
 impl Glm5PrefillSplit {
+    /// The communicator of half B.
+    pub(super) fn comm_b(&self) -> Option<&Comm> {
+        self.sync.comm_b()
+    }
+
     /// The cut of the prepared step, if it has one; the step is no longer armed after it.
     pub(super) fn take_armed(&mut self) -> Option<HalfRows> {
         self.armed.take()
