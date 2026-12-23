@@ -22,7 +22,7 @@ use super::layer_tests::STREAMS;
 use super::overlap::row_ranges;
 use super::stage_tests::load_rank_pack;
 use super::test_support::{
-    activations, bind_prepacked_for, checkpoint, download, kda_state, on_cards, rel_rms,
+    activations, bind_prepacked_for, checkpoint, download, halves, kda_state, on_cards, rel_rms,
     tp_devices, tp_pack, upload,
 };
 use super::{
@@ -43,6 +43,14 @@ const STEPS: [usize; 4] = [100, 1, 1, 3];
 /// of the two halves are rounded to FP16 before they are added. Measured on the layers: about 4e-4
 /// of what the layer adds to the streams. A missing or doubled partial moves it by about half.
 const TOLERANCE: f32 = 1e-3;
+/// The most rows a call of the head-batched GEMM may have for the tensor-core kernel to take it.
+/// From two rows up to here a smaller head count can leave the kernel's range (Volta: 64 heads of
+/// the value projection are in it, the 32 of a rank are not) and run on cuBLAS, which sums in
+/// another order. Those steps agree within `HEADS_TOLERANCE`, all others bit for bit.
+const FEW_ROWS: usize = 16;
+/// Relative RMS of two FP16 roundings of the same FP32 sum taken in two orders: at most one FP16
+/// step (2^-10) in the few outputs near a rounding boundary.
+const HEADS_TOLERANCE: f32 = 1e-4;
 /// The least the layer moves the streams, as a share of their RMS: a layer that did nothing would
 /// pass the comparison with any rank count.
 const MIN_EFFECT: f32 = 1e-4;
@@ -434,9 +442,10 @@ fn visible_positions(row: &[i32], position: usize) -> Vec<i32> {
 }
 
 /// What of the two-card MLA attention is exactly the one-card one: the indexer selects the same
-/// positions, and each rank's heads give bit for bit what the same heads give on one card. So
-/// what the two-card layer adds differently (`TOLERANCE`) comes from the sum of the two FP16
-/// partial output projections alone.
+/// positions, and each rank's heads give bit for bit what the same heads give on one card (steps
+/// of a few rows: within the rounding of another order of the sum, see `FEW_ROWS`). So what the
+/// two-card layer adds differently (`TOLERANCE`) comes from the sum of the two FP16 partial output
+/// projections, in those steps also from that rounding.
 #[test]
 #[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_TP_PACKS_DIR, GLM5_TEST_TP_GPUS: the checkpoint and two cards"]
 fn the_heads_of_an_mla_layer_on_two_cards_are_those_of_one_card() -> Result<()> {
@@ -461,15 +470,17 @@ fn the_heads_of_an_mla_layer_on_two_cards_are_those_of_one_card() -> Result<()> 
                 );
                 let got = &run.head_outputs[step][token * width..(token + 1) * width];
                 let at = token * width * ranks.len() + rank * width;
+                let want = &one.head_outputs[step][at..at + width];
+                let rel = rel_rms(&halves(got), &halves(want));
                 assert!(
-                    got == &one.head_outputs[step][at..at + width],
-                    "step {step} token {token}: the heads of rank {rank} differ from the same heads on one card"
+                    got == want || ((2..=FEW_ROWS).contains(&tokens) && rel <= HEADS_TOLERANCE),
+                    "step {step} token {token}: the heads of rank {rank} differ from the same heads on one card by {rel:e} relative RMS"
+                );
+                let differing = got.iter().zip(want).filter(|(a, b)| a != b).count();
+                eprintln!(
+                    "step {step} token {token} rank {rank}: same positions, {differing} of {width} head outputs differ from one card ({rel:e} relative RMS)"
                 );
             }
-            eprintln!(
-                "step {step} ({tokens} tokens) rank {rank}: the selected positions and all {} head outputs equal those of one card",
-                tokens * width
-            );
         }
         first_position += tokens;
     }
