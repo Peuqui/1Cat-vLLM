@@ -4,7 +4,7 @@
 
 use std::ptr;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, bail};
 use onecat_ops::attention as ops_attn;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::linear as ops_linear;
@@ -570,9 +570,8 @@ impl Qwen4MoeRank {
                 && (s.inter_local % 32) == 0
                 && s.inter_local <= 8192
                 && (k % 64) == 0
-                && ws_bytes >= gu_ws_need
+                && s.takes_fused_gate_up(ws_bytes, gu_ws_need)?
             {
-                ensure_unfloored_gate_up(s.mlp_down_row_scale_floor)?;
                 ops_spec::spec_gate_up_silu_fp16(
                     &OnecatSpecGateUpSiluDesc {
                         x: df.d_draft_conv_out.as_ptr(),
@@ -797,27 +796,5 @@ impl Qwen4MoeRank {
             row_off += chunk;
         }
         Ok(())
-    }
-}
-
-/// `spec_gate_up_silu_fp16` picks its row scales without a floor, so a drafter that needs one
-/// cannot take that kernel.
-fn ensure_unfloored_gate_up(floor: f32) -> Result<()> {
-    ensure!(
-        floor == 1.0,
-        "the fused gate/up SiLU kernel has no row-scale floor, got a floor of {floor}"
-    );
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_fused_gate_up_kernel_takes_no_row_scale_floor() {
-        assert!(ensure_unfloored_gate_up(1.0).is_ok());
-        let err = ensure_unfloored_gate_up(16.0).unwrap_err().to_string();
-        assert!(err.contains("floor of 16"), "{err}");
     }
 }

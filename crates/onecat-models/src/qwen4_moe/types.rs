@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use onecat_ops::mem::MmapReadOnly;
 use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatDtype, OnecatGgmlType, OnecatQuantLayout,
@@ -558,4 +558,38 @@ pub(super) struct TargetStepPtrs {
     pub(super) gdn_replay_lens: DevicePtr,
     pub(super) gdn_rmap: DevicePtr,
     pub(super) out_state_slots: DevicePtr,
+}
+
+impl Qwen4DFlash2Shared {
+    /// Whether a gate/up pass needing `need` workspace bytes takes the fused SiLU kernel.
+    pub(super) fn takes_fused_gate_up(&self, have: usize, need: usize) -> Result<bool> {
+        fused_gate_up(self.mlp_down_row_scale_floor, have, need)
+    }
+}
+
+/// `spec_gate_up_silu_fp16` picks its row scales without a floor, so a drafter that needs one
+/// cannot take that kernel.
+fn fused_gate_up(floor: f32, have: usize, need: usize) -> Result<bool> {
+    if have < need {
+        return Ok(false);
+    }
+    ensure!(
+        floor == 1.0,
+        "the fused gate/up SiLU kernel has no row-scale floor, got a floor of {floor}"
+    );
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fused_gate_up_kernel_takes_no_row_scale_floor() {
+        assert!(fused_gate_up(1.0, 64, 64).unwrap());
+        // Too little workspace takes the path that knows the floor.
+        assert!(!fused_gate_up(16.0, 63, 64).unwrap());
+        let err = fused_gate_up(16.0, 64, 64).unwrap_err().to_string();
+        assert!(err.contains("floor of 16"), "{err}");
+    }
 }
