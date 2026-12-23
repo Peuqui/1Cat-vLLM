@@ -46,7 +46,7 @@ bash tools/v2/check_v2_hygiene.sh --check-elf crates/target/release
 
 ### Turing (`sm_75`)
 
-Turing hosts build a second library, `lib1cat_sm75.so`, from the same sources, in its own build directory (one directory per architecture), and run the same checks on it. `onecat audit-ptx` takes the architecture from the library name (`--arch auto`) and expects exactly that cubin:
+Turing hosts build a second library, `lib1cat_sm75.so`, from the same sources, in its own build directory (one directory per architecture), and run the same checks on it. Kernels in `*_sm75.cu` files are built into this library only. `onecat audit-ptx` takes the architecture from the library name (`--arch auto`) and expects exactly that cubin:
 
 ```bash
 cmake -S csrc/sm70 -B build/sm75 -G Ninja -DCMAKE_BUILD_TYPE=Release -DONECAT_SM_ARCH=75
