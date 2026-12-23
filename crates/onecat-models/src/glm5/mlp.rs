@@ -8,7 +8,7 @@ use onecat_ops::{DevicePtr, DeviceView};
 use onecat_plan::MlpScratchSlots;
 use onecat_weights::WeightArena;
 
-use super::{Glm5Exec, Glm5Workspace};
+use super::Glm5Exec;
 use crate::blocks::scratch_arena::ScratchArena;
 use onecat_weights::LinearWeight;
 
@@ -81,7 +81,7 @@ impl Glm5GatedMlp {
             scratch.gate_up.as_mut_ptr(),
             num_tokens,
             workspace.ptr().as_mut_ptr(),
-            Glm5Workspace::BYTES,
+            workspace.bytes(),
             stream,
         )?;
         ops_norm::silu_and_mul_fp16(
@@ -98,7 +98,7 @@ impl Glm5GatedMlp {
             scratch.out.as_mut_ptr(),
             num_tokens,
             workspace.ptr().as_mut_ptr(),
-            Glm5Workspace::BYTES,
+            workspace.bytes(),
             stream,
         )
     }

@@ -28,7 +28,7 @@ use super::indexer::{Int8Rows, store_int8_rows};
 use super::kv_copy::{BlockBytes, DevicePairs, copy_block_bytes};
 use super::{
     Glm5Exec, Glm5IndexerBatch, Glm5IndexerCache, Glm5IndexerLayer, Glm5IndexerScratch,
-    Glm5IndexerSpec, Glm5Workspace,
+    Glm5IndexerSpec,
 };
 use crate::blocks::scratch_arena::ScratchArena;
 use onecat_weights::LinearWeight;
@@ -333,7 +333,7 @@ impl Glm5MlaLayer {
             out.as_mut_ptr(),
             num_tokens,
             workspace.ptr().as_mut_ptr(),
-            Glm5Workspace::BYTES,
+            workspace.bytes(),
             stream,
         )
     }
@@ -353,6 +353,7 @@ impl Glm5MlaLayer {
         } = *exec;
         let spec = &self.spec;
         let ws = workspace.ptr();
+        let ws_bytes = workspace.bytes();
         let rms = |input: &DeviceView, weight: DevicePtr, output: &DeviceView, width: i32| {
             ops_norm::rms_norm_fp16(
                 &OnecatRmsNormDesc {
@@ -374,7 +375,7 @@ impl Glm5MlaLayer {
             scratch.q_a.as_mut_ptr(),
             num_tokens,
             ws.as_mut_ptr(),
-            Glm5Workspace::BYTES,
+            ws_bytes,
             stream,
         )?;
         rms(
@@ -389,7 +390,7 @@ impl Glm5MlaLayer {
             scratch.kv_c.as_mut_ptr(),
             num_tokens,
             ws.as_mut_ptr(),
-            Glm5Workspace::BYTES,
+            ws_bytes,
             stream,
         )?;
         rms(&scratch.kv_c, self.kv_a_norm, &scratch.kv_c, spec.latent)?;
@@ -399,7 +400,7 @@ impl Glm5MlaLayer {
             scratch.q.as_mut_ptr(),
             num_tokens,
             ws.as_mut_ptr(),
-            Glm5Workspace::BYTES,
+            ws_bytes,
             stream,
         )?;
         ops_linear::gemm_fp16_head_batched(

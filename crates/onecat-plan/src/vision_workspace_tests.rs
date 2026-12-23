@@ -12,6 +12,7 @@ use crate::glm_budget::glm_stage_budget;
 use crate::glm_scratch::{
     GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, IndexerOwned, glm_stage_scratch_bytes,
 };
+use crate::glm_scratch_layout::HOLE_BUFFERS;
 use crate::glm_tp::GlmTpDims;
 use crate::glm_weights::GlmWeightLayout;
 use crate::pp_stages::StageShare;
@@ -185,7 +186,8 @@ fn the_buffers_of_a_tower_launch_are_alive_together() {
 
 /// The tower moves no buffer of the layers: their persistent buffers keep their offsets, and the
 /// buffers of their phases keep theirs from the start of the arena, which the tower's two persistent
-/// buffers push back.
+/// buffers push back. The hole buffers are not compared: their slot is what the arena leaves idle,
+/// which a tower larger than the layers widens.
 #[test]
 fn the_tower_moves_no_buffer_of_the_layers() {
     let of_the_layers = |layout: &ScratchLayout| {
@@ -193,6 +195,7 @@ fn the_tower_moves_no_buffer_of_the_layers() {
             .placements()
             .iter()
             .filter(|placement| !placement.name.starts_with("vision."))
+            .filter(|placement| !HOLE_BUFFERS.contains(&placement.name))
             .map(|placement| {
                 let base = match placement.life {
                     ScratchLife::Persistent => 0,

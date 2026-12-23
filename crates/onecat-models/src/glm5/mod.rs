@@ -5,7 +5,6 @@
 // reference before the next is added.
 
 use onecat_ops::{DeviceMutPtr, DeviceView, OnecatStream, Session};
-use onecat_plan::GLM_WORKSPACE_BYTES;
 
 #[cfg(test)]
 mod budget_tp_tests;
@@ -108,6 +107,8 @@ mod vision_large_tests;
 mod vision_reference_tests;
 #[cfg(test)]
 mod vision_tests;
+#[cfg(test)]
+mod workspace_tests;
 
 pub use hc::{Glm5HcScratch, Glm5HcSpec, Glm5HyperConn};
 pub use head::{Glm5Head, Glm5HeadCapacity};
@@ -142,14 +143,17 @@ pub struct Glm5Exec<'a> {
 pub struct Glm5Workspace(DeviceView);
 
 impl Glm5Workspace {
-    pub const BYTES: usize = GLM_WORKSPACE_BYTES;
-
-    /// The workspace at its place in the stage's scratch allocation (`Self::BYTES` long).
+    /// The workspace at its place in the stage's scratch allocation, as long as the planner
+    /// reserved it (`onecat_plan`, `glm_workspace.rs`).
     pub fn from_view(view: DeviceView) -> Self {
         Self(view)
     }
 
     pub(crate) fn ptr(&self) -> DeviceMutPtr {
         self.0.mut_ptr()
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.0.len()
     }
 }

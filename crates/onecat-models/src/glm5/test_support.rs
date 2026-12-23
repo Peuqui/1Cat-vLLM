@@ -8,24 +8,21 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use onecat_ops::DeviceView;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatStream, Session};
 use onecat_plan::{
-    GlmStageLayers, INDEXER_SCORES_BUDGET_BYTES, IndexerOwned, ModelConfig, PersistentScratch,
-    PlaceFn, hc_scratch_bytes, kda_scratch_bytes, mla_scratch_bytes, moe_scratch_bytes, test_env,
+    INDEXER_SCORES_BUDGET_BYTES, IndexerOwned, ModelConfig, PersistentScratch, PlaceFn,
+    hc_scratch_bytes, kda_scratch_bytes, mla_scratch_bytes, moe_scratch_bytes, test_env,
 };
 use onecat_weights::{
     Glm5PackOptions, WeightArena, f32_to_f16, pack_glm5_drafter, pack_glm5_stage,
 };
 use rayon::prelude::*;
 
-use super::layer::Glm5ScratchPlan;
 use super::layer_tests::STREAMS;
 use super::{
     Glm5HcScratch, Glm5IndexerScratch, Glm5IndexerSpec, Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState,
-    Glm5LayerScratch, Glm5LayerSpec, Glm5MlaCache, Glm5MlaScratch, Glm5MlaSpec, Glm5MoeScratch,
-    Glm5MoeSpec, Glm5Workspace,
+    Glm5MlaCache, Glm5MlaScratch, Glm5MlaSpec, Glm5MoeScratch, Glm5MoeSpec,
 };
 use crate::blocks::scratch_arena::ScratchArena;
 use crate::blocks::{HybridGdnPool, Nvfp4ExpertsPrepack};
@@ -481,15 +478,6 @@ impl ScratchArena {
     }
 }
 
-impl Glm5Workspace {
-    /// A workspace with an allocation of its own.
-    pub(crate) fn new(sess: &Session) -> Result<Self> {
-        Ok(Self(DeviceView::of(std::sync::Arc::new(
-            sess.alloc_buffer(Self::BYTES)?,
-        ))))
-    }
-}
-
 impl Glm5HcScratch {
     pub(crate) fn new(sess: &Session, max_tokens: i32) -> Result<Self> {
         let bytes = hc_scratch_bytes(max_tokens as usize);
@@ -506,6 +494,7 @@ impl Glm5MoeScratch {
             spec.num_experts as usize,
             spec.top_k as usize,
             spec.shared_inter as usize,
+            spec.moe_inter as usize,
         );
         let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
         Self::from_slots(&arena, max_tokens, &slots)
@@ -518,6 +507,7 @@ impl Glm5KdaScratch {
             max_tokens as usize,
             spec.num_heads as usize,
             spec.head_dim as usize,
+            spec.hidden_size as usize,
         );
         let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
         Self::from_slots(&arena, max_tokens, &slots)
@@ -537,7 +527,12 @@ impl Glm5MlaScratch {
         let (max_pools, score_rows, indexer_bytes) =
             spec.indexer
                 .scratch_bytes(max_tokens, max_context, INDEXER_SCORES_BUDGET_BYTES, owned);
-        let bytes = mla_scratch_bytes(max_tokens as usize, &spec.dims(), indexer_bytes);
+        let bytes = mla_scratch_bytes(
+            max_tokens as usize,
+            spec.hidden_size as usize,
+            &spec.dims(),
+            indexer_bytes,
+        );
         let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
         Self::from_slots(&arena, max_tokens, max_pools, score_rows, owned, &slots)
     }
@@ -577,26 +572,6 @@ impl Glm5IndexerScratch {
             spec.scratch_bytes(max_tokens, max_context, scores_budget_bytes, owned);
         let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
         Self::from_slots(&arena, max_tokens, max_pools, score_rows, owned, &slots)
-    }
-}
-
-impl Glm5LayerScratch {
-    /// Without the stage's streams and embedded rows. `max_context` bounds the positions the
-    /// indexer of the MLA layers scores.
-    pub(crate) fn new(
-        sess: &Session,
-        spec: &Glm5LayerSpec,
-        max_tokens: i32,
-        max_context: i32,
-        layers: &GlmStageLayers,
-        owned: IndexerOwned,
-    ) -> Result<Self> {
-        let mut plan = Glm5ScratchPlan::new(spec, layers, max_tokens, max_context, owned);
-        plan.bytes.streams = 0;
-        plan.bytes.embedded = 0;
-        let layout = plan.bytes.layout();
-        let arena = ScratchArena::alloc(sess, &layout.layout)?;
-        Self::from_slots(sess, &arena, &plan, &layout.slots)
     }
 }
 

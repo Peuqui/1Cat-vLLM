@@ -17,8 +17,8 @@ use crate::scratch_layout::ScratchLife;
 
 const PP5_SPLIT: [usize; 5] = [9, 7, 7, 11, 11];
 const PP5_BOTTLENECK: usize = 4;
-const PP5_BLOCKS_1024: usize = 68_054;
-const PP5_BLOCKS_512: usize = 70_800;
+const PP5_BLOCKS_1024: usize = 71_120;
+const PP5_BLOCKS_512: usize = 73_542;
 
 #[test]
 fn block_bytes_per_mla_layer_are_9248() {

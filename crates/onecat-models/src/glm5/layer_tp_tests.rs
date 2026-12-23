@@ -25,9 +25,10 @@ use super::test_support::{
     activations, bind_prepacked_for, checkpoint, download, halves, kda_state, on_cards, rel_rms,
     tp_devices, tp_pack, upload,
 };
+use super::workspace_tests::map_workspaces;
 use super::{
     Glm5Batch, Glm5HcScratch, Glm5Layer, Glm5LayerScratch, Glm5LayerSpec, Glm5LayerState,
-    Glm5MlaCache,
+    Glm5MlaCache, Glm5Workspace,
 };
 
 const BLOCK_SIZE: i32 = 16;
@@ -103,6 +104,8 @@ struct RunPlan<'a> {
     chunks: Option<i32>,
     bench: &'a [usize],
     bench_chunks: &'a [i32],
+    /// Every kernel workspace at the size of the block tests instead of the planned one.
+    large_workspaces: bool,
 }
 
 /// The steps of the comparison with one card.
@@ -112,6 +115,7 @@ const PLAN: RunPlan = RunPlan {
     chunks: None,
     bench: &[],
     bench_chunks: &[],
+    large_workspaces: false,
 };
 
 /// The attention half of `layer` on the rows of one step.
@@ -161,13 +165,18 @@ fn run_rank(
         |prepack, stream| Glm5Layer::resolve(&arena, cfg, &spec, case.layer, prepack, stream),
     )?;
     let max_tokens = *plan.steps.iter().chain(plan.bench).max().unwrap_or(&1) as i32;
-    let scratch = Glm5LayerScratch::new(
+    let scratch = Glm5LayerScratch::resized(
         sess,
         &spec,
         max_tokens,
         plan.max_context,
         &GlmStageLayers::from_model_config(cfg, case.layer, 1, false)?,
         glm_indexer_owned(1, plan.max_context as usize, BLOCK_SIZE as usize),
+        |bytes| {
+            if plan.large_workspaces {
+                map_workspaces(bytes, |_| Glm5Workspace::BYTES);
+            }
+        },
     )?;
     let blocks = plan.max_context / BLOCK_SIZE;
     // The pool of the KDA state lives as long as its state.
@@ -515,6 +524,7 @@ fn check_attention_chunks(case: &Case) -> Result<()> {
             chunks: Some(chunks),
             bench: &[],
             bench_chunks: &[],
+            large_workspaces: false,
         };
         runs.push(on_cards(2, |rank, sess, comm| {
             run_rank(
@@ -597,6 +607,7 @@ fn time_attention_chunks(case: &Case) -> Result<()> {
         chunks: None,
         bench: &ATTENTION_BENCH,
         bench_chunks: &ATTENTION_CHUNKS,
+        large_workspaces: false,
     };
     let load = || {
         std::fs::read_to_string("/proc/loadavg")
@@ -655,4 +666,57 @@ fn the_attention_of_a_kda_layer_in_row_chunks_is_bit_equal() -> Result<()> {
 #[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_TP_PACKS_DIR, GLM5_TEST_TP_GPUS: the checkpoint and two cards"]
 fn attention_half_time_of_a_kda_layer_in_row_chunks() -> Result<()> {
     time_attention_chunks(&KDA_DENSE)
+}
+
+/// Steps long enough to fill the workspaces planned for them.
+const WORKSPACE_STEPS: [usize; 2] = [1024, 576];
+
+/// The planned workspaces give two cards the streams that far larger ones give them.
+#[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR and two cards"]
+fn planned_workspaces_give_two_cards_the_streams_of_large_workspaces() -> Result<()> {
+    let checkpoint = checkpoint()?;
+    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let embeddings = activations(WORKSPACE_STEPS.iter().sum(), cfg.hidden_size);
+    for case in [&KDA_DENSE, &MLA_MOE] {
+        let two_pack = tp_pack(&checkpoint, case.split, case.stage, 2)?;
+        for max_context in [SHORT_CONTEXT.max(2048), LONG_CONTEXT] {
+            let mut streams = Vec::new();
+            for large_workspaces in [false, true] {
+                let plan = RunPlan {
+                    max_context,
+                    steps: &WORKSPACE_STEPS,
+                    chunks: None,
+                    bench: &[],
+                    bench_chunks: &[],
+                    large_workspaces,
+                };
+                let ranks = on_cards(2, |rank, sess, comm| {
+                    run_rank(
+                        &cfg,
+                        case,
+                        &two_pack,
+                        Part::WholeLayer,
+                        sess,
+                        Some(comm),
+                        rank,
+                        2,
+                        &embeddings,
+                        &plan,
+                    )
+                })?;
+                let bits: Vec<u32> = ranks
+                    .iter()
+                    .flat_map(|run| run.outputs.iter().flatten().map(|v| v.to_bits()))
+                    .collect();
+                streams.push(bits);
+            }
+            assert!(
+                streams[0] == streams[1],
+                "layer {} at context {max_context}: the streams differ",
+                case.layer
+            );
+        }
+    }
+    Ok(())
 }

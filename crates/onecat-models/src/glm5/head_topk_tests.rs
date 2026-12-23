@@ -14,7 +14,9 @@ use anyhow::{Context, Result};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatLocalTopkDesc, OnecatStream, Session};
-use onecat_plan::{LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig, test_env};
+use onecat_plan::{
+    DRAFT_WORKSPACE_BYTES, LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig, test_env,
+};
 use onecat_weights::{LoadOptions, WeightArena};
 use rayon::prelude::*;
 
@@ -23,7 +25,7 @@ use super::test_support::{
     Gpu, activations, checkpoint, download, e4m3_to_f32, e8m0_to_f32s, f16_round, f16_to_f32,
     session, upload,
 };
-use super::{Glm5Head, Glm5HeadCapacity, Glm5LayerSpec, Glm5Workspace};
+use super::{Glm5Head, Glm5HeadCapacity, Glm5LayerSpec};
 use crate::blocks::{DEFAULT_SELECTOR_TOP_K, SpecCandidateSelector};
 
 /// Draft rows of one DFlash2 round (six positions) plus three: a second kernel row group of one row.
@@ -304,12 +306,12 @@ fn fp8_head_topk_matches_the_exact_scores() -> Result<()> {
     Ok(())
 }
 
-/// The largest call of the kernel fits the head workspace of the plan, which the draft pass hands
+/// The largest call of the kernel fits the draft workspace of the plan, which the draft pass hands
 /// to the selector: the route takes no memory of its own.
 #[test]
-fn the_head_workspace_holds_the_largest_fp8_topk_call() -> Result<()> {
+fn the_draft_workspace_holds_the_largest_fp8_topk_call() -> Result<()> {
     let need = crate::blocks::fp8_topk_max_workspace_bytes()?;
-    assert!(need <= Glm5Workspace::BYTES, "{need}");
+    assert!(need <= DRAFT_WORKSPACE_BYTES, "{need}");
     Ok(())
 }
 
@@ -368,7 +370,7 @@ fn the_selector_takes_its_candidates_from_the_fp8_head() -> Result<()> {
     // The verified tokens of the sequence; the first is the anchor of the walk.
     let d_anchors = upload(&sess, &token_ids(DRAFT_STEPS + 1, cfg.vocab_size))?;
     let d_drafts = sess.alloc_buffer(DRAFT_STEPS * 4)?;
-    let d_ws = sess.alloc_buffer(Glm5Workspace::BYTES)?;
+    let d_ws = sess.alloc_buffer(DRAFT_WORKSPACE_BYTES)?;
     let select = |ws_bytes: usize| {
         selector.select_greedy(
             &sess,
@@ -385,7 +387,7 @@ fn the_selector_takes_its_candidates_from_the_fp8_head() -> Result<()> {
             stream,
         )
     };
-    select(Glm5Workspace::BYTES)?;
+    select(DRAFT_WORKSPACE_BYTES)?;
     ops_mem::stream_sync(stream)?;
     let (d_vals, d_ids) = selector.local_candidates();
     let got_vals: Vec<f32> = download(&sess, d_vals, DRAFT_STEPS * TOP_K)?;

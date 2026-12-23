@@ -13,8 +13,8 @@ const MIB: u64 = 1024 * 1024;
 const FULL_CONTEXT_BLOCKS: usize = 65_537;
 const SPLIT: [usize; 5] = [9, 7, 7, 11, 11];
 const BOTTLENECK: usize = 4;
-const BLOCKS_4096: usize = 49_932;
-const BLOCKS_512: usize = 70_800;
+const BLOCKS_4096: usize = 50_233;
+const BLOCKS_512: usize = 73_542;
 const SUMMARY_STAGE: &str = "s4=GPU2 layers 34..45";
 
 #[test]
@@ -208,7 +208,7 @@ fn the_first_stage_reaches_the_full_context_at_prefill_chunk_4096() -> anyhow::R
     Ok(())
 }
 
-/// From the default chunk 4096 the last stage holds no KV at 4096 and none at 2048 either; the
+/// From the default chunk 4096 there is no room for KV at 4096 and none at 2048 either; the
 /// planner keeps halving and resolves 1024 instead of giving up after one step that frees nothing.
 #[test]
 fn glm_pp5_halves_the_prefill_chunk_past_a_step_that_frees_no_block() {
@@ -217,7 +217,7 @@ fn glm_pp5_halves_the_prefill_chunk_past_a_step_that_frees_no_block() {
     let resolve = |prefill_chunk| {
         let config = EngineConfig {
             max_concurrency: 4,
-            gpu_memory_util: 0.935,
+            gpu_memory_util: 0.933,
             prefill_chunk,
             enable_prefix_cache: false,
             strict_plan: false,
@@ -227,7 +227,7 @@ fn glm_pp5_halves_the_prefill_chunk_past_a_step_that_frees_no_block() {
     };
     let plan = resolve(4096);
     assert_eq!(plan.prefill_chunk, 1024);
-    assert_eq!(plan.vram.num_kv_blocks, 4_024);
+    assert_eq!(plan.vram.num_kv_blocks, 3_431);
     // Started at 2048 the search lands on the same plan.
     let from_2048 = resolve(2048);
     assert_eq!(from_2048.prefill_chunk, 1024);
@@ -296,7 +296,7 @@ fn a_plan_without_room_for_kv_names_the_stage_and_its_card() {
     let cards = [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)];
     let config = EngineConfig {
         max_concurrency: 4,
-        gpu_memory_util: 0.93,
+        gpu_memory_util: 0.92,
         enable_prefix_cache: false,
         strict_plan: false,
         ..pp_config(&cards).unwrap()

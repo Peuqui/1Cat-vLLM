@@ -21,8 +21,8 @@ const SPLIT_1_2_2: [usize; 3] = [10, 14, 21];
 const SPLIT_PP5: [usize; 5] = [10, 7, 7, 11, 10];
 /// The two V100 of stage 1 hold the fewest blocks.
 const BOTTLENECK_1_2_2: usize = 1;
-const BLOCKS_1_2_2: usize = 75_317;
-const BLOCKS_PP5: usize = 105_842;
+const BLOCKS_1_2_2: usize = 79_054;
+const BLOCKS_PP5: usize = 109_470;
 /// Blocks of the model's whole context of 1 048 576 tokens (16 per block) and the padding block.
 const FULL_CONTEXT_BLOCKS: usize = 65_537;
 /// Weights, workspace with recurrent state, and blocks of one rank of each stage of `1,2,2`:
@@ -30,9 +30,9 @@ const FULL_CONTEXT_BLOCKS: usize = 65_537;
 /// of the LM head on each of its cards). The workspace of a rank of stages 1 and 2 holds the
 /// 94 422 016 bytes of its collective group.
 const RANKS_1_2_2: [(u64, u64, usize); 3] = [
-    (29_899_666_688, 1_193_943_040, 105_842),
-    (29_084_478_976, 1_180_664_832, 75_317),
-    (43_941_346_560, 1_207_266_088, 88_321),
+    (29_899_666_688, 1_126_834_176, 109_470),
+    (29_084_478_976, 1_042_417_152, 79_054),
+    (43_941_346_560, 1_069_018_408, 91_311),
 ];
 
 const REFUSED_ATTENTION_HEADS: &str =

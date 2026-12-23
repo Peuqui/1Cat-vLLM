@@ -312,11 +312,10 @@ impl Glm5KdaLayer {
                 scratch.max_tokens
             );
         }
-        let ws = workspace.ptr();
-        self.project(sess, scratch, x, num_tokens, ws, stream)?;
+        self.project(sess, scratch, x, num_tokens, workspace, stream)?;
         self.convolve(sess, scratch, state, batch, stream)?;
         self.recur(scratch, state, batch, stream)?;
-        self.project_gate(sess, scratch, num_tokens, ws, stream)?;
+        self.project_gate(sess, scratch, num_tokens, workspace, stream)?;
         let spec = &self.spec;
         ops_ssm::kda_gated_rmsnorm(
             scratch.recurrent.ptr(),
@@ -332,8 +331,8 @@ impl Glm5KdaLayer {
             scratch.normed.as_ptr(),
             out.as_mut_ptr(),
             num_tokens,
-            ws.as_mut_ptr(),
-            Glm5Workspace::BYTES,
+            workspace.ptr().as_mut_ptr(),
+            workspace.bytes(),
             stream,
         )
     }
@@ -346,7 +345,7 @@ impl Glm5KdaLayer {
         scratch: &Glm5KdaScratch,
         x: DevicePtr,
         num_tokens: i32,
-        ws: DeviceMutPtr,
+        workspace: &Glm5Workspace,
         stream: OnecatStream,
     ) -> Result<()> {
         let spec = &self.spec;
@@ -355,8 +354,8 @@ impl Glm5KdaLayer {
             x.as_ptr(),
             scratch.qkv.as_mut_ptr(),
             num_tokens,
-            ws.as_mut_ptr(),
-            Glm5Workspace::BYTES,
+            workspace.ptr().as_mut_ptr(),
+            workspace.bytes(),
             stream,
         )?;
         self.in_proj_bfg_a.forward(
@@ -364,8 +363,8 @@ impl Glm5KdaLayer {
             x.as_ptr(),
             scratch.bfg.as_mut_ptr(),
             num_tokens,
-            ws.as_mut_ptr(),
-            Glm5Workspace::BYTES,
+            workspace.ptr().as_mut_ptr(),
+            workspace.bytes(),
             stream,
         )?;
         // The two low-rank branches feed GEMMs, so they need contiguous rows.
@@ -392,8 +391,8 @@ impl Glm5KdaLayer {
             scratch.f_a.as_ptr(),
             scratch.g_raw.as_mut_ptr(),
             num_tokens,
-            ws.as_mut_ptr(),
-            Glm5Workspace::BYTES,
+            workspace.ptr().as_mut_ptr(),
+            workspace.bytes(),
             stream,
         )
     }
@@ -405,7 +404,7 @@ impl Glm5KdaLayer {
         sess: &Session,
         scratch: &Glm5KdaScratch,
         num_tokens: i32,
-        ws: DeviceMutPtr,
+        workspace: &Glm5Workspace,
         stream: OnecatStream,
     ) -> Result<()> {
         self.g_b.forward(
@@ -413,8 +412,8 @@ impl Glm5KdaLayer {
             scratch.g_a.as_ptr(),
             scratch.gate.as_mut_ptr(),
             num_tokens,
-            ws.as_mut_ptr(),
-            Glm5Workspace::BYTES,
+            workspace.ptr().as_mut_ptr(),
+            workspace.bytes(),
             stream,
         )
     }

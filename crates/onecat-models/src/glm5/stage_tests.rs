@@ -123,6 +123,7 @@ pub(super) struct StepBuffers {
     block_table: onecat_ops::DeviceBuffer,
     slots: onecat_ops::DeviceBuffer,
     offsets: onecat_ops::DeviceBuffer,
+    blocks: usize,
     sequences: onecat_ops::DeviceBuffer,
     positions: onecat_ops::DeviceBuffer,
     /// What the KDA chunk kernel takes of the step, counted as a runner counts it.
@@ -131,11 +132,22 @@ pub(super) struct StepBuffers {
 
 impl StepBuffers {
     pub(super) fn new(sess: &Session, ids: &[i32], start: usize) -> Result<Self> {
+        Self::with_block_table(sess, ids, start, &BLOCK_TABLE)
+    }
+
+    /// `new` for a sequence whose blocks are `table`, for steps longer than `BLOCK_TABLE` holds.
+    pub(super) fn with_block_table(
+        sess: &Session,
+        ids: &[i32],
+        start: usize,
+        table: &[i32],
+    ) -> Result<Self> {
         let tokens = ids.len();
         let offsets = [0, tokens as i32];
         Ok(Self {
             tokens: upload(sess, ids)?,
-            block_table: upload(sess, &BLOCK_TABLE)?,
+            block_table: upload(sess, table)?,
+            blocks: table.len(),
             slots: upload(sess, &[SLOT])?,
             offsets: upload(sess, &offsets)?,
             kda_chunks: ops_ssm::kda_chunk_count(&offsets, 1)?,
@@ -156,7 +168,7 @@ impl StepBuffers {
             positions: DevicePtr::from_buf(&self.positions),
             num_seqs: 1,
             num_tokens: tokens as i32,
-            max_blocks_per_seq: BLOCK_TABLE.len() as i32,
+            max_blocks_per_seq: self.blocks as i32,
             kda_chunks: self.kda_chunks,
             kda_replay: None,
         }

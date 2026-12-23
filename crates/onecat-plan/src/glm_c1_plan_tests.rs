@@ -15,12 +15,12 @@ use crate::stage_layout::StageLayout;
 const BLOCK_TOKENS: usize = 16;
 
 /// The last stage's cache with the head replicated on both of its cards (the weight cut of the
-/// commit before this one, which the negative control of this test puts back): 909 408 tokens at
+/// commit before this one, which the negative control of this test puts back): 967 904 tokens at
 /// utilisation 0.97.
-const LAST_STAGE_TOKENS_WITH_REPLICATED_HEAD: usize = 909_408;
+const LAST_STAGE_TOKENS_WITH_REPLICATED_HEAD: usize = 967_904;
 /// The same with the head divided by vocabulary rows: the two cards share the weight and the
 /// logits of the rows each of them projects, 113 184 tokens (7 074 blocks) more.
-const LAST_STAGE_TOKENS_WITH_DIVIDED_HEAD: usize = 1_022_592;
+const LAST_STAGE_TOKENS_WITH_DIVIDED_HEAD: usize = 1_081_088;
 
 fn c1_plan(util: f32) -> PpStagePlan {
     let devices = [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)];

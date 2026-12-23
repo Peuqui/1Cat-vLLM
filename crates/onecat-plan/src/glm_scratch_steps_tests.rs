@@ -116,7 +116,9 @@ fn the_disjoint_layout_shares_nothing_and_holds_the_same_buffers() {
     assert_eq!(found.len(), least.len());
     for (least, found) in least.iter().zip(&found) {
         assert_eq!(least.0, found.0);
-        assert!(least.1 > 0 && least.1 <= found.1, "{least:?} {found:?}");
+        // A stage without the block of a hole buffer has none, in both layouts.
+        assert_eq!(least.1 == 0, found.1 == 0, "{least:?} {found:?}");
+        assert!(least.1 <= found.1, "{least:?} {found:?}");
     }
     let sum: usize = disjoint
         .placements()
@@ -200,7 +202,8 @@ fn only_the_last_stage_holds_a_head_workspace() {
         )
     };
     assert_eq!(bytes(0, 10).head_workspace, 0);
-    assert_eq!(bytes(35, 10).head_workspace, crate::GLM_WORKSPACE_BYTES);
+    // The least the head's GEMM computes in chunks with: 8 columns of the hidden size in FP16.
+    assert_eq!(bytes(35, 10).head_workspace, 8 * cfg.hidden_size * 2);
     let last = GlmStageLayers::from_model_config(&cfg, 35, 10, false).unwrap();
     assert!(last.is_last);
 }
@@ -249,11 +252,11 @@ fn the_first_stage_scratch_breakdown_is_what_the_plan_reserves() {
         }
         totals.push(layout.total());
     }
-    // The packed totals of the first stage, to the MiB: 560 MiB at 2048 tokens and 881 MiB at 4096.
+    // The packed totals of the first stage, to the MiB: 496 MiB at 2048 tokens and 873 MiB at 4096.
     // A change of a buffer size, a lifetime table or the placement order moves them and has to
     // state the new numbers here.
     let mib = |bytes: usize| (bytes as f64 / MIB as f64).round() as usize;
-    assert_eq!((mib(totals[0]), mib(totals[1])), (560, 881));
+    assert_eq!((mib(totals[0]), mib(totals[1])), (496, 873));
 }
 
 /// The MoE overlap (`onecat-models/src/glm5/reduce_overlap.rs`) runs the all-reduce of one row chunk

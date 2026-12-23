@@ -259,7 +259,7 @@ pub struct Glm5StageScratch {
     vision: Option<VisionBufferViews>,
     allocated_bytes: usize,
     #[cfg(test)]
-    arena: ScratchArena,
+    pub(super) arena: ScratchArena,
 }
 
 impl Glm5StageScratch {
@@ -313,7 +313,7 @@ impl Glm5StageScratch {
 
     /// The scratch with a layout of its own choosing: the tests run a stage in the shared layout
     /// against one in `GlmStageScratchBytes::layout_disjoint`.
-    fn from_layout(
+    pub(super) fn from_layout(
         sess: &Session,
         plan: &Glm5ScratchPlan,
         layout: GlmStageScratchLayout,

@@ -41,6 +41,9 @@ mod glm_tp_plan_tests;
 #[cfg(test)]
 mod glm_tp_weights_tests;
 mod glm_weights;
+mod glm_workspace;
+#[cfg(test)]
+mod glm_workspace_tests;
 pub mod host_kv_budget;
 mod host_resident;
 pub mod inkling2_layout;
@@ -107,16 +110,15 @@ pub use glm_budget::{
 };
 pub use glm_scratch::{
     GLM_ATTN_WORKSPACE_BYTES, GLM_HC_MIX_COLS, GLM_HC_SCALES, GLM_HC_STREAMS,
-    GLM_INDEXER_SCORE_BYTES, GLM_KDA_CHUNK_MIN_WINDOW, GLM_KDA_GATE_RANK, GLM_PHASE_DENSE,
-    GLM_PHASE_EMBED, GLM_PHASE_HEAD, GLM_PHASE_KDA, GLM_PHASE_MLA, GLM_PHASE_MOE,
-    GLM_WORKSPACE_BYTES, GlmHeadScratchBytes, GlmScratchDims, GlmStageLayers, GlmStageScratchBytes,
-    GlmStageScratchLayout, GlmStageScratchSlots, HcScratchBytes, HcScratchSlots, IndexerDims,
-    IndexerOwned, IndexerScratchBytes, IndexerScratchSlots, KdaScratchBytes, KdaScratchSlots,
-    MlaDims, MlaScratchBytes, MlaScratchSlots, MlpScratchBytes, MlpScratchSlots, MoeScratchBytes,
-    MoeScratchSlots, PlaceFn, aux_taps_bytes, glm_head_scratch_bytes, glm_stage_scratch_bytes,
-    hc_scratch_bytes, indexer_row_width, indexer_scores_bytes, indexer_scratch_bytes,
-    indexer_topk_pools, kda_bfg_width, kda_scratch_bytes, mla_scratch_bytes, mlp_scratch_bytes,
-    moe_scratch_bytes,
+    GLM_INDEXER_SCORE_BYTES, GLM_KDA_GATE_RANK, GLM_PHASE_DENSE, GLM_PHASE_EMBED, GLM_PHASE_HEAD,
+    GLM_PHASE_KDA, GLM_PHASE_MLA, GLM_PHASE_MOE, GlmHeadScratchBytes, GlmScratchDims,
+    GlmStageLayers, GlmStageScratchBytes, GlmStageScratchLayout, GlmStageScratchSlots,
+    HcScratchBytes, HcScratchSlots, IndexerDims, IndexerOwned, IndexerScratchBytes,
+    IndexerScratchSlots, KdaScratchBytes, KdaScratchSlots, MlaDims, MlaScratchBytes,
+    MlaScratchSlots, MlpScratchBytes, MlpScratchSlots, MoeScratchBytes, MoeScratchSlots, PlaceFn,
+    aux_taps_bytes, glm_head_scratch_bytes, glm_stage_scratch_bytes, hc_scratch_bytes,
+    indexer_row_width, indexer_scores_bytes, indexer_scratch_bytes, indexer_topk_pools,
+    kda_bfg_width, kda_scratch_bytes, mla_scratch_bytes, mlp_scratch_bytes, moe_scratch_bytes,
 };
 pub use glm_tp::GlmTpDims;
 pub use glm_weights::{
@@ -124,6 +126,7 @@ pub use glm_weights::{
     glm_arena_bytes, glm_embedding_tensor, glm_expert_scale_shape, glm_head_tensors,
     glm_layer_tensors,
 };
+pub use glm_workspace::GLM_KDA_CHUNK_MIN_WINDOW;
 pub use host_kv_budget::{
     HostKvPlan, HostKvTierMode, compact_kv_page_bytes, kv_replica_group_size,
     qsa_idx_bytes_per_virtual_block,

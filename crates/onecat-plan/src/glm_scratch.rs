@@ -10,11 +10,14 @@
 // `Default`), like the embedding buffer of a stage that is not the first.
 
 use anyhow::Result;
-use onecat_ops::ssm as ops_ssm;
 
 use crate::glm_scratch_layout::{PhaseSlots, phase_requests, place_packed, place_phases};
 use crate::glm_scratch_steps::{MlpSteps, kda, mla, moe};
 use crate::glm_tp::GlmTpDims;
+use crate::glm_workspace::{
+    head_workspace_least_bytes, kda_chunk_bytes, kda_workspace_bytes, mla_workspace_bytes,
+    mlp_workspace_bytes, moe_workspace_bytes,
+};
 use crate::model_config::{LayerKind, ModelConfig};
 use crate::scratch_layout::{
     PersistentScratch, ScratchLayout, ScratchPhase, ScratchSlot, ScratchSteps,
@@ -34,9 +37,6 @@ pub const GLM_HC_MIX_COLS: usize = 24;
 pub const GLM_HC_SCALES: usize = 3;
 /// Width of one low-rank gate branch of the KDA block (`f_a`, `g_a`).
 pub const GLM_KDA_GATE_RANK: usize = 128;
-/// Scratch of the FP8 / NVFP4 GEMMs and the grouped expert kernel, one per block kind of a stage
-/// (the blocks of a layer run one after another and each one's lives in its own phase).
-pub const GLM_WORKSPACE_BYTES: usize = 256 * 1024 * 1024;
 /// Scratch of the split-K decode attention (at most 8 tokens: 4096 slots of m, l and a FP32 row).
 pub const GLM_ATTN_WORKSPACE_BYTES: usize = 4096 * (512 * 4 + 2 * 4) + 512;
 
@@ -142,32 +142,12 @@ pub fn kda_bfg_width(heads: usize) -> usize {
 /// (`ops_ssm::kda_chunk_window_chunks` of the slot).
 pub(crate) const KDA_CHUNK_BUFFER: &str = "kda.chunk";
 
-/// The smallest window, in chunks, a stage runs the chunked prefill with: a stage whose scratch
-/// has no hole for it grows by the difference (no stage shape does today,
-/// `glm_scratch_layout_tests` and, with the sizes a runner asks for, `scratch_plan_tests` of the
-/// GLM runner). Every window boundary costs a launch pair and a round trip of the state through
-/// its slot, and with a window of 4 chunks the chunked prefill of a step of many sequences was
-/// slower than the recurrent kernel; from 7 chunks on no measured step is (`test_kda_chunk --bench`
-/// times the windows next to the recurrent kernel).
-pub const GLM_KDA_CHUNK_MIN_WINDOW: i32 = 7;
-
-/// The least bytes of the chunked prefill kernel's workspace for steps of up to `tokens` tokens:
-/// the kernel owns the layout and the rule, sized for a window of `GLM_KDA_CHUNK_MIN_WINDOW`
-/// chunks (or the full chunks of `tokens`, when those are fewer), and nothing where no step is
-/// long enough for a sequence that kernel takes. The size does not grow with the step beyond the
-/// window, so a token count past `i32` saturates without changing it; a head count past `i32` is
-/// far past any device's memory, and its saturated size makes the allocation fail instead of
-/// sizing a smaller buffer. A stage whose library has no chunk kernel gets the buffer too: it lies
-/// in a hole and takes no byte.
-fn kda_chunk_bytes(tokens: usize, heads: usize) -> usize {
-    ops_ssm::kda_chunk_workspace_bytes(
-        i32::try_from(tokens).unwrap_or(i32::MAX),
-        i32::try_from(heads).unwrap_or(i32::MAX),
-        GLM_KDA_CHUNK_MIN_WINDOW,
-    )
-}
-
-pub fn kda_scratch_bytes(tokens: usize, heads: usize, head_dim: usize) -> KdaScratchBytes {
+pub fn kda_scratch_bytes(
+    tokens: usize,
+    heads: usize,
+    head_dim: usize,
+    hidden: usize,
+) -> KdaScratchBytes {
     let inner = heads * head_dim;
     KdaScratch {
         qkv: tokens * 3 * inner * 2,
@@ -180,7 +160,7 @@ pub fn kda_scratch_bytes(tokens: usize, heads: usize, head_dim: usize) -> KdaScr
         recurrent: tokens * inner * 4,
         normed: tokens * inner * 2,
         chunk: kda_chunk_bytes(tokens, heads),
-        workspace: GLM_WORKSPACE_BYTES,
+        workspace: kda_workspace_bytes(heads, head_dim, hidden),
     }
 }
 
@@ -395,6 +375,7 @@ pub struct MlaDims {
 
 pub fn mla_scratch_bytes(
     tokens: usize,
+    hidden: usize,
     dims: &MlaDims,
     indexer: IndexerScratchBytes,
 ) -> MlaScratchBytes {
@@ -409,7 +390,7 @@ pub fn mla_scratch_bytes(
         o_heads: t * dims.heads * dims.v_head_dim * 2,
         attn_workspace: GLM_ATTN_WORKSPACE_BYTES,
         indexer,
-        workspace: GLM_WORKSPACE_BYTES,
+        workspace: mla_workspace_bytes(dims, hidden),
     }
 }
 
@@ -453,13 +434,21 @@ pub fn moe_scratch_bytes(
     num_experts: usize,
     top_k: usize,
     shared_inter: usize,
+    expert_inter: usize,
 ) -> MoeScratchBytes {
     MoeScratch {
         router_logits: tokens * num_experts * 4,
         expert_ids: tokens * top_k * 4,
         expert_weights: tokens * top_k * 4,
         shared: mlp_scratch_bytes(tokens, hidden, shared_inter),
-        workspace: GLM_WORKSPACE_BYTES,
+        workspace: moe_workspace_bytes(
+            tokens,
+            hidden,
+            num_experts,
+            top_k,
+            shared_inter,
+            expert_inter,
+        ),
     }
 }
 
@@ -476,6 +465,7 @@ pub struct GlmScratchDims {
     pub num_experts: usize,
     pub top_k: usize,
     pub shared_inter: usize,
+    pub expert_inter: usize,
     pub dense_inter: usize,
     pub vision: Option<VisionWorkspaceCapacity>, // the first stage's tower, when the model has one
 }
@@ -502,6 +492,7 @@ impl GlmScratchDims {
             num_experts: cfg.num_experts,
             top_k: cfg.num_experts_per_tok,
             shared_inter: tp.shared_inter,
+            expert_inter: tp.moe_inter,
             dense_inter: tp.dense_inter,
             vision: cfg.vision_workspace,
         }
@@ -576,7 +567,8 @@ pub struct GlmStageScratchBytes {
     pub embedded: usize,
     /// The vision tower's encode on the first stage.
     pub vision: VisionBufferBytes,
-    /// Scratch of the LM head's GEMM, on the last stage.
+    /// Scratch of the LM head's GEMM, on the last stage. As bytes: the least it needs. As slot: the
+    /// whole arena, idle after the last layer (`glm_scratch_layout::HOLE_BUFFERS`).
     pub head_workspace: usize,
 }
 
@@ -697,13 +689,14 @@ pub fn glm_stage_scratch_bytes(
         hc: hc_scratch_bytes(tokens),
         block_row: tokens * hidden * 2,
         kda: if layers.has_kda {
-            kda_scratch_bytes(tokens, dims.kda_heads, dims.kda_head_dim)
+            kda_scratch_bytes(tokens, dims.kda_heads, dims.kda_head_dim, hidden)
         } else {
             KdaScratchBytes::default()
         },
         mla: if layers.has_mla {
             mla_scratch_bytes(
                 tokens,
+                hidden,
                 &dims.mla,
                 indexer_scratch_bytes(tokens, &dims.indexer, scores_bytes, owned),
             )
@@ -716,7 +709,7 @@ pub fn glm_stage_scratch_bytes(
             MlpScratchBytes::default()
         },
         dense_workspace: if layers.has_dense {
-            GLM_WORKSPACE_BYTES
+            mlp_workspace_bytes(hidden, dims.dense_inter)
         } else {
             0
         },
@@ -727,6 +720,7 @@ pub fn glm_stage_scratch_bytes(
                 dims.num_experts,
                 dims.top_k,
                 dims.shared_inter,
+                dims.expert_inter,
             )
         } else {
             MoeScratchBytes::default()
@@ -742,7 +736,7 @@ pub fn glm_stage_scratch_bytes(
             _ => VisionBufferBytes::default(),
         },
         head_workspace: if layers.is_last {
-            GLM_WORKSPACE_BYTES
+            head_workspace_least_bytes(hidden)
         } else {
             0
         },

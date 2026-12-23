@@ -4,10 +4,10 @@
 
 use onecat_ops::ssm as ops_ssm;
 
+use crate::GLM_KDA_CHUNK_MIN_WINDOW;
 use crate::fixtures::glm_config;
 use crate::glm_scratch::{
-    GLM_KDA_CHUNK_MIN_WINDOW, GlmScratchDims, GlmStageLayers, IndexerOwned,
-    glm_stage_scratch_bytes, kda_scratch_bytes,
+    GlmScratchDims, GlmStageLayers, IndexerOwned, glm_stage_scratch_bytes, kda_scratch_bytes,
 };
 use crate::glm_tp::GlmTpDims;
 use crate::scratch_layout::{
@@ -225,7 +225,7 @@ fn kda_chunk_workspace_holds_every_chunked_step() {
     let shortest = (1..=1024).find(|&tokens| chunks_of(tokens) > 0).unwrap();
     assert_eq!(shortest % ops_ssm::KDA_CHUNK_TOKENS as usize, 0);
     for max_tokens in [shortest, shortest + 72, 1024, 4096] {
-        let least = kda_scratch_bytes(max_tokens, HEADS, 128).chunk;
+        let least = kda_scratch_bytes(max_tokens, HEADS, 128, 4096).chunk;
         assert!(least > 0, "{max_tokens}");
         // Full chunks of the longest sequence of a step.
         let full = chunks_of(max_tokens);
@@ -249,19 +249,19 @@ fn kda_chunk_workspace_holds_every_chunked_step() {
         }
     }
     for too_short in [0, 8, 64, shortest - 1] {
-        assert_eq!(kda_scratch_bytes(too_short, HEADS, 128).chunk, 0);
+        assert_eq!(kda_scratch_bytes(too_short, HEADS, 128, 4096).chunk, 0);
     }
     let min_window_tokens = (GLM_KDA_CHUNK_MIN_WINDOW * ops_ssm::KDA_CHUNK_TOKENS) as usize;
     assert_eq!(
-        kda_scratch_bytes(8192, HEADS, 128).chunk,
-        kda_scratch_bytes(min_window_tokens, HEADS, 128).chunk
+        kda_scratch_bytes(8192, HEADS, 128, 4096).chunk,
+        kda_scratch_bytes(min_window_tokens, HEADS, 128, 4096).chunk
     );
     assert!(
-        kda_scratch_bytes(min_window_tokens - 1, HEADS, 128).chunk
-            < kda_scratch_bytes(min_window_tokens, HEADS, 128).chunk
+        kda_scratch_bytes(min_window_tokens - 1, HEADS, 128, 4096).chunk
+            < kda_scratch_bytes(min_window_tokens, HEADS, 128, 4096).chunk
     );
     assert_eq!(
-        kda_scratch_bytes(8192, HEADS, 128).chunk,
+        kda_scratch_bytes(8192, HEADS, 128, 4096).chunk,
         ops_ssm::kda_chunk_workspace_bytes(8192, heads, GLM_KDA_CHUNK_MIN_WINDOW)
     );
 }

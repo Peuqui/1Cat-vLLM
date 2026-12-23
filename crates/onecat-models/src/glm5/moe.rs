@@ -14,7 +14,7 @@ use onecat_plan::{GlmTpDims, ModelConfig, MoeScratchSlots};
 use onecat_weights::WeightArena;
 
 use super::hc::{FP16, FP32, bind_tensor};
-use super::{Glm5Exec, Glm5GatedMlp, Glm5MlpScratch, Glm5Workspace};
+use super::{Glm5Exec, Glm5GatedMlp, Glm5MlpScratch};
 use crate::blocks::moe_dispatch::{MoeExpertDims, MoeExperts, MoeForwardArgs};
 use crate::blocks::scratch_arena::ScratchArena;
 use crate::blocks::{Nvfp4ExpertPtrs, Nvfp4ExpertsPrepack};
@@ -187,7 +187,7 @@ impl Glm5MoeLayer {
                 expert_weights: scratch.expert_weights.ptr(),
                 output: out,
                 workspace: workspace.ptr(),
-                workspace_bytes: Glm5Workspace::BYTES,
+                workspace_bytes: workspace.bytes(),
                 num_tokens,
                 top_k: spec.top_k,
                 swiglu_limit: spec.swiglu_limit,

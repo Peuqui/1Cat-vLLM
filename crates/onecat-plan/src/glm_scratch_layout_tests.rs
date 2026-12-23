@@ -12,28 +12,29 @@ use std::collections::BTreeMap;
 
 use onecat_ops::ssm as ops_ssm;
 
+use crate::GLM_KDA_CHUNK_MIN_WINDOW;
 use crate::fixtures::glm_config;
 use crate::glm_budget::INDEXER_SCORES_BUDGET_BYTES;
 use crate::glm_scratch::{
-    GLM_KDA_CHUNK_MIN_WINDOW, GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, IndexerOwned,
-    KDA_CHUNK_BUFFER, KdaScratchBytes, glm_stage_scratch_bytes,
+    GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, IndexerOwned, KDA_CHUNK_BUFFER,
+    KdaScratchBytes, glm_stage_scratch_bytes,
 };
 use crate::glm_scratch_layout::{
     ORDER_SEARCH_BUFFERS, PhaseRequest, live_bytes, packing_order, phase_requests,
 };
 use crate::glm_tp::GlmTpDims;
-use crate::scratch_layout::{PersistentScratch, ScratchPhase, ScratchSteps};
+use crate::scratch_layout::{PersistentScratch, SCRATCH_ALIGN, ScratchPhase, ScratchSteps};
 
 const MIB: usize = 1024 * 1024;
 /// Step sizes of a stage: the prefill chunks a plan can take, from decode-only to twice the default.
 const TOKENS: [usize; 7] = [8, 256, 512, 1024, 2048, 4096, 8192];
 /// Step size -> window of the chunked KDA prefill in chunks -> stage shapes that run with it.
 const EXPECTED_WINDOWS: [(usize, &[(i32, usize)]); 6] = [
-    (256, &[(30, 32)]),
-    (512, &[(28, 32)]),
-    (1024, &[(25, 32)]),
-    (2048, &[(19, 32)]),
-    (4096, &[(7, 32)]),
+    (256, &[(22, 16), (23, 16)]),
+    (512, &[(20, 16), (22, 16)]),
+    (1024, &[(17, 16), (20, 16)]),
+    (2048, &[(11, 32)]),
+    (4096, &[(7, 16), (12, 16)]),
     (8192, &[(15, 16), (24, 16)]),
 ];
 
@@ -112,7 +113,13 @@ fn no_stage_packs_worse_than_largest_first_or_below_its_fullest_step() {
         let fullest = bound(&requests);
         assert!(packed <= before, "{what}: {packed} > {before}");
         assert!(fullest <= packed, "{what}: {packed} < {fullest}");
-        assert_eq!(bytes.layout().layout.arena_bytes(), packed, "{what}");
+        // A hole buffer larger than everything else grows the arena to its least size.
+        let least_head = bytes.head_workspace.next_multiple_of(SCRATCH_ALIGN);
+        assert_eq!(
+            bytes.layout().layout.arena_bytes(),
+            packed.max(least_head),
+            "{what}"
+        );
         total += 1;
         smaller += usize::from(packed < before);
         at_bound += usize::from(packed == fullest);
@@ -126,10 +133,11 @@ fn no_stage_packs_worse_than_largest_first_or_below_its_fullest_step() {
         }
     }
     eprintln!("{total} stages: {smaller} smaller than largest first, {at_bound} at the bound");
-    // With today's buffers: the 32 stages that hold MLA layers at 4096 tokens shrink (640.00 to
-    // 560.05 MiB), and 232 stages need exactly what their fullest step keeps alive. A change of a
-    // buffer size, a lifetime table or the search moves the counts and has to state them here.
-    assert_eq!((total, smaller, at_bound), (64 * TOKENS.len(), 32, 232));
+    // With today's buffers: the 16 stages that hold MLA layers and no dense MLP at 2048 tokens shrink
+    // (320.00 MiB to 280.06, with KDA layers to 289.75), and 252 stages need exactly what their
+    // fullest step keeps alive. A change of a buffer size, a lifetime table or the search moves the
+    // counts and has to state them here.
+    assert_eq!((total, smaller, at_bound), (64 * TOKENS.len(), 16, 252));
 }
 
 /// The workspace of the chunked KDA prefill (`kda.chunk`) is placed after every other buffer, into

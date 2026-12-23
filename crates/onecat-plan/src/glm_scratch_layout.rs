@@ -95,7 +95,7 @@ pub(crate) fn place_phases(
 /// The buffers that take the largest hole of the arena instead of a place of their own size
 /// (`PhasedScratch::place_in_hole`), by name: a kernel workspace whose size only trades memory for
 /// launches. `bytes` of such a request is the least it needs.
-pub(crate) const HOLE_BUFFERS: [&str; 1] = [KDA_CHUNK_BUFFER];
+pub(crate) const HOLE_BUFFERS: [&str; 2] = [KDA_CHUNK_BUFFER, "head.workspace"];
 
 /// The phase buffers of a stage as requests: those of a fixed size, which `packing_order` orders,
 /// and the hole buffers, which are placed after them and so move none of them.
@@ -219,9 +219,9 @@ fn search_phase_order(
 
 /// The order the requests are placed in: largest first, which first-fit packs tight in most phases,
 /// and for the phase that sets the size of the arena the best order `search_phase_order` finds
-/// (first-fit is not optimal: with the buffers of the MLA block at 4096 tokens, largest first puts
+/// (first-fit is not optimal: with the buffers of the MLA block at 2048 tokens, largest first puts
 /// the GEMM workspace at the start of the arena, which leaves the per-head output no hole, and
-/// packs 640 MiB where placing that output first packs 560 MiB). The search runs only while the
+/// packs 320 MiB where placing that output first packs 280 MiB). The search runs only while the
 /// largest phase is above its lower bound, each phase at most once: a smaller phase cannot shrink
 /// the arena.
 pub(crate) fn packing_order(requests: &[PhaseRequest]) -> Vec<usize> {

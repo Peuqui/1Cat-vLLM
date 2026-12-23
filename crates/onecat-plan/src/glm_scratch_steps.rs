@@ -50,11 +50,8 @@ pub(crate) mod kda {
     pub const NORMED: ScratchSteps = span(GATED_NORM, O_PROJ);
     // The chunked prefill kernel's workspace lives only while the delta rule runs.
     pub const CHUNK: ScratchSteps = at(DELTA_RULE);
-    pub const WORKSPACE: ScratchSteps = at(QKV_GEMM)
-        .or(at(BFG_GEMM))
-        .or(at(F_B_GEMM))
-        .or(at(G_B_GEMM))
-        .or(at(O_PROJ));
+    // The FP8 linears; the gate projections in between are FP16 and take no workspace.
+    pub const WORKSPACE: ScratchSteps = at(QKV_GEMM).or(at(O_PROJ));
 }
 
 /// Launches of `Glm5MlaLayer::forward`, its indexer's `select` as one step.

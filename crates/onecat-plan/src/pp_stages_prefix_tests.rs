@@ -157,26 +157,26 @@ fn blocks_with_slots(slots: usize) -> usize {
 #[test]
 fn glm_snapshot_slots_cost_the_same_blocks_each_on_five_cards() {
     let blocks: Vec<usize> = (0..=4).map(blocks_with_slots).collect();
-    assert_eq!(blocks, vec![114_470, 112_592, 110_714, 108_836, 106_958]);
+    assert_eq!(blocks, vec![118_098, 116_220, 114_342, 112_464, 110_586]);
 }
 
 /// The context request comes first; the memory it leaves becomes snapshot slots (at most the
 /// shared cap), and without a request the model's own context is kept and the rest is slots.
 #[test]
 fn glm_snapshot_slots_are_what_the_requested_context_leaves() {
-    // 1 700 000 tokens need 106 251 blocks: four slots fit (106 958), the fifth (105 080) would not.
-    let at_1700k = five_card_plan(1_700_000, 1, true).unwrap();
-    assert_eq!(slots_blocks_context(&at_1700k), (4, 106_958, 1_700_000));
-    // 1 800 000 tokens need 112 501 blocks: one slot fits (112 592), the floor for one sequence.
-    let at_1800k = five_card_plan(1_800_000, 1, true).unwrap();
-    assert_eq!(slots_blocks_context(&at_1800k), (1, 112_592, 1_800_000));
+    // 1 750 000 tokens need 109 376 blocks: four slots fit (110 586), the fifth (108 708) would not.
+    let at_1750k = five_card_plan(1_750_000, 1, true).unwrap();
+    assert_eq!(slots_blocks_context(&at_1750k), (4, 110_586, 1_750_000));
+    // 1 850 000 tokens need 115 626 blocks: one slot fits (116 220), the floor for one sequence.
+    let at_1850k = five_card_plan(1_850_000, 1, true).unwrap();
+    assert_eq!(slots_blocks_context(&at_1850k), (1, 116_220, 1_850_000));
     // The fixture's model holds 262 144 tokens: three slots are reserved first, and the memory
     // beyond that context becomes more slots, up to the shared cap.
     let auto = five_card_plan(0, 1, true).unwrap();
-    assert_eq!(slots_blocks_context(&auto), (16, 84_423, 262_144));
+    assert_eq!(slots_blocks_context(&auto), (16, 88_051, 262_144));
     // Without prefix cache the stages keep all the memory as blocks and have no slots.
     let off = five_card_plan(0, 1, false).unwrap();
-    assert_eq!(slots_blocks_context(&off), (0, 114_470, 262_144));
+    assert_eq!(slots_blocks_context(&off), (0, 118_098, 262_144));
 }
 
 /// A context the pool cannot hold even with one snapshot slot per sequence stays unmet by the
@@ -214,7 +214,7 @@ fn glm_context_beyond_the_floor_of_one_slot_per_sequence_stays_unmet() {
 #[test]
 fn glm_snapshot_slots_cost_the_stages_exactly_their_kda_state() {
     let cfg = glm_config().unwrap();
-    let on = five_card_plan(1_700_000, 1, true).unwrap();
+    let on = five_card_plan(1_750_000, 1, true).unwrap();
     let pp_on = on.pp_stages.as_ref().unwrap();
     let slots = on.prefix_state.l1_gpu_slots;
     assert_eq!(slots, 4);
@@ -224,7 +224,7 @@ fn glm_snapshot_slots_cost_the_stages_exactly_their_kda_state() {
         prefill_chunk: 1024,
         gpu_memory_util: 0.97,
         strict_plan: false,
-        max_context: 1_700_000,
+        max_context: 1_750_000,
         host_memory: crate::config::HostMemory {
             embed_on_host: true,
             ..Default::default()

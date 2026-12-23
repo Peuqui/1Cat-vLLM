@@ -190,7 +190,7 @@ impl Glm5Head {
             DevicePtr::from_buf(&self.normed),
             num_rows,
             workspace.ptr(),
-            Glm5Workspace::BYTES,
+            workspace.bytes(),
             0,
             0,
             stream,
