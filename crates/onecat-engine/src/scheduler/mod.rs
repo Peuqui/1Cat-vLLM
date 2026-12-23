@@ -454,10 +454,8 @@ impl ContinuousScheduler {
             HybridCheckpointLevelKind::Chunked => HybridCheckpointLevel::Chunked,
         };
         self.short_prompt_chunking = cfg.short_prompt_chunking;
-        self = self
-            .with_radix_eviction_policy(evict)
-            .with_hybrid_checkpoint_level(level);
-        self
+        self.with_radix_eviction_policy(evict)
+            .with_hybrid_checkpoint_level(level)
     }
 
     /// Largest prefill chunk a prompt of `prompt_len` tokens may use in one step.
