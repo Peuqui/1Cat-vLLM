@@ -171,6 +171,7 @@ int main() {
       "OnecatTieredKvWriteDesc",
       "OnecatTieredKvResolveDesc",
       "OnecatAuxCaptureDesc",
+      "OnecatLmHeadFp8TopkDesc",
   };
   for (const char* req : kRequiredStructs) {
     if (seen_structs.find(req) == seen_structs.end()) {

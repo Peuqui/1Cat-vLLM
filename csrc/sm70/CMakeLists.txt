@@ -240,6 +240,7 @@ if(TEST test_comm_allgather_stress)
 endif()
 onecat_add_test_if_exists(test_fp16_gemm_accuracy "tests/test_fp16_gemm_accuracy")
 onecat_add_test_if_exists(test_fp8_block_prefill_accuracy "tests/test_fp8_block_prefill_accuracy")
+onecat_add_test_if_exists(test_lm_head_fp8_topk "tests/test_lm_head_fp8_topk")
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_local_topk.cu")
   add_executable(bench_local_topk tests/bench_local_topk.cu)
@@ -253,6 +254,18 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_local_topk.cu")
 endif()
 onecat_add_test_if_exists(test_aux_capture "tests/test_aux_capture")
 onecat_add_test_if_exists(test_kda_spec "tests/test_kda_spec")
+
+# Benchmark (not a CTest): Top-K of an MXFP8 LM head, direct against FP16 logits + local Top-K.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_lm_head_topk.cu")
+  add_executable(bench_lm_head_topk tests/bench_lm_head_topk.cu)
+  target_include_directories(bench_lm_head_topk PRIVATE
+    "${ONECAT_CORE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}" "${ONECAT_CORE_DIR}")
+  target_compile_options(bench_lm_head_topk PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
+  set_target_properties(bench_lm_head_topk PROPERTIES
+    CUDA_ARCHITECTURES "${ONECAT_SM_ARCH}" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_lm_head_topk PRIVATE ${ONECAT_LIB} CUDA::cudart pthread)
+endif()
 
 # Benchmark (not a CTest): MoE prefill NVFP4 vs FP8 vs cuBLAS, with --dump for byte-wise A/B.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_moe_sm75_gap.cu")
