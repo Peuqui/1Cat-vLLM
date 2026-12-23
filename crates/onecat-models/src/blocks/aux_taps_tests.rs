@@ -70,7 +70,7 @@ fn taps_land_on_the_stages_that_run_their_layers() -> Result<()> {
 #[test]
 fn one_stage_holds_all_taps_without_receiving() -> Result<()> {
     let plan = AuxTapPlan::new(&TAP_LAYERS, 0..TOTAL_LAYERS, TOTAL_LAYERS)?;
-    assert_eq!((plan.received(), plan.held(), plan.total_taps()), (0, 5, 5));
+    assert_eq!((plan.received(), plan.held()), (0, 5));
     Ok(())
 }
 

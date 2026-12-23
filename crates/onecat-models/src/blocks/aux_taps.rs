@@ -51,11 +51,6 @@ impl AuxTapPlan {
         })
     }
 
-    /// Taps of the model.
-    pub fn total_taps(&self) -> usize {
-        self.tap_layers.len()
-    }
-
     /// Taps taken by earlier stages; they arrive through the handover.
     pub fn received(&self) -> usize {
         self.tap_layers
