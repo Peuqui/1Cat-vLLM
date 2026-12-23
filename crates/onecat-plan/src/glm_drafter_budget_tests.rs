@@ -142,8 +142,9 @@ fn the_last_stage_pays_for_the_drafters_pack_ring_scratch_and_taps() {
     let block_bytes = 5 * 2 * 16 * 8 * 128 * 2;
     let ring = blocks * block_bytes;
     // Engine scratch: 6 tap-sized buffers (the five taps concatenated per row and the projected
-    // context; the taps themselves are the stage's, counted above), the context K/V of a step, the draft activations of 8
-    // rows, the INT8 copies of every projection, the candidate selector's buffers (7 draft rows:
+    // context; the taps themselves are the stage's, counted above), the context K/V of a step,
+    // the draft activations of 8 rows, the INT8 copies of every projection, the candidate
+    // selector's buffers (7 draft rows:
     // two Top-16 lists of FP32, the FP16 projection to rank 256 and the 16 x 16 FP32 edge scores),
     // a 128 MiB workspace and a 64 MiB margin.
     let (h, kv, q, ffn) = (4096u64, 1024u64, 4096u64, 12288u64);
