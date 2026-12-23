@@ -131,6 +131,7 @@ impl Glm5MoeLayer {
     }
 
     /// Layout of the routed experts the forward reads.
+    #[cfg(test)]
     pub fn expert_layout(&self) -> Option<OnecatQuantLayout> {
         match self.experts {
             MoeExperts::Nvfp4 { layout, .. } => Some(layout),
