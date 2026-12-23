@@ -134,7 +134,8 @@ fn glm_extreme_aspect_ratio_keeps_grid_and_rope_tables() {
             (2, 14_286)
         );
         assert_eq!(plan.num_merged_tokens(), 7_143);
-        // The rotary tables follow the real grid, so a side far beyond any fixed table size works.
+        // The rotary tables follow the real grid, so a side far beyond any fixed table size works in
+        // the planner. A client image with such a side is refused when decoded (`MAX_IMAGE_DIM`).
         let rope =
             build_rope_2d_tables(&[(plan.grid_h, plan.grid_w)], 64, 2, 10_000.0, true).unwrap();
         assert_eq!(rope.total_tokens, 2 * 14_286);

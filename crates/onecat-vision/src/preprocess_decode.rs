@@ -26,8 +26,9 @@ pub(crate) fn validate_image_dims(width: usize, height: usize) -> Result<()> {
     validate_pixel_count(width, height)
 }
 
-/// Validates only the total pixel budget (`MAX_IMAGE_PIXELS`), without the per-side cap: extreme
-/// aspect ratios such as 20x200000 are legal for processors that pad onto an aligned canvas.
+/// Validates only the total pixel budget (`MAX_IMAGE_PIXELS`), without the per-side cap, for sizes
+/// derived from a source image (a canvas rounded up to its alignment, a resize target). Images
+/// from a client are still refused above `MAX_IMAGE_DIM` per side when they are decoded.
 pub(crate) fn validate_pixel_count(width: usize, height: usize) -> Result<()> {
     let pixels = (width as u64)
         .checked_mul(height as u64)
