@@ -20,8 +20,9 @@ use std::ops::Range;
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DevicePtr, Session};
-use onecat_plan::ModelConfig;
+use onecat_plan::{ModelConfig, test_env};
 
+use super::runner_draft::accepted_count;
 use super::runner_tests::{BLOCK_SIZE, STREAMS, config, empty_step};
 use super::stage_tests::{load_arena, token_ids};
 use super::test_support::{activations, checkpoint, download, f16_to_f32, session};
@@ -307,4 +308,149 @@ fn first_stage_forgets_the_rejected_draft_of_a_verify() -> Result<()> {
 #[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
 fn last_stage_forgets_the_rejected_draft_of_a_verify() -> Result<()> {
     run_stage("43,2", 1)
+}
+
+/// Tap layers of the GLM-5.3-Flash drafter.
+const DRAFTER_TAP_LAYERS: [usize; 5] = [5, 14, 24, 33, 42];
+
+/// The calls a speculative request makes on the last stage with its drafter, through the trait the
+/// stage process calls: the prefill of two sequences with the commit of their context, one draft
+/// round per anchor, a verify with the commit of its taps, the drafts that follow from the accepted
+/// anchor, and a draft round from that anchor again.
+#[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR, GLM_DFLASH2_PACK_DIR: the checkpoint, a folder next to which the stage packs are made and the packed drafter"]
+fn the_last_stage_drafts_after_a_prefill_and_after_a_verify() -> Result<()> {
+    let checkpoint = checkpoint()?;
+    let drafter = test_env::require_path("GLM_DFLASH2_PACK_DIR")?;
+    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let sess = session()?;
+    let stream = sess.compute_stream();
+    let config = Glm5RunnerConfig {
+        tap_layers: DRAFTER_TAP_LAYERS.to_vec(),
+        ..runner_config()
+    };
+    let mut runner = Glm5Runner::new(
+        &sess,
+        load_arena(&sess, &checkpoint, "43,2", 1)?,
+        &cfg,
+        &config,
+    )?;
+    assert!(runner.load_draft(&sess, None, &drafter, 1)?, "no drafter");
+    let prompt = prompt_of(&runner, &cfg, PROMPT_ROWS);
+    let steps = VERIFY_TOKENS - 1;
+    let places: Vec<Place> = (0..MAX_BATCH)
+        .map(|slot| {
+            let first = (slot * TABLE_BLOCKS) as i32;
+            Place {
+                slot: slot as i32,
+                table: (first..first + TABLE_BLOCKS as i32).collect(),
+            }
+        })
+        .collect();
+    let step_of = |tokens: &[i32], start: usize, slot: i32| StepInput {
+        token_ids: tokens.to_vec(),
+        positions: (start as i32..(start + tokens.len()) as i32).collect(),
+        query_start_loc: vec![0, tokens.len() as i32],
+        state_slots: vec![slot],
+        num_seqs: 1,
+        num_tokens: tokens.len() as i32,
+        ..empty_step()
+    };
+    let tokens_buf = sess.alloc_zeroed(VERIFY_TOKENS * 4, stream)?;
+
+    // Prefill: the drafter commits the taps of each chunk.
+    let mut anchors = Vec::new();
+    for place in &places {
+        let input = step_of(&prompt.tokens[..PREFIX_TOKENS], 0, place.slot);
+        let (slots, positions) = runner.draft_prepare_prefill_aux(&input, stream)?;
+        let begin = StepKind::Plain { reset: true };
+        execute_as(&mut runner, &sess, &prompt, 0..PREFIX_TOKENS, place, begin)?;
+        runner.greedy_argmax_prepared(None, 1, tokens_buf.as_mut_ptr().cast(), stream)?;
+        runner.draft_commit_context(&sess, None, &slots, &positions, stream)?;
+        let mut first = vec![0i32; VERIFY_TOKENS];
+        tokens_buf.copy_to_host_slice(&mut first, stream)?;
+        ops_mem::stream_sync(stream)?;
+        anchors.push(first[0]);
+    }
+
+    // One round per anchor, behind each other in anchor order.
+    let positions = vec![PREFIX_TOKENS as i32; MAX_BATCH];
+    let slots: Vec<i32> = places.iter().map(|place| place.slot).collect();
+    let both = runner.draft_block(&sess, None, &anchors, &positions, &slots, stream)?;
+    assert_eq!(both.len(), MAX_BATCH * steps);
+    for (seq, drafts) in both.chunks_exact(steps).enumerate() {
+        let alone = runner.draft_block(
+            &sess,
+            None,
+            &anchors[seq..=seq],
+            &positions[seq..=seq],
+            &slots[seq..=seq],
+            stream,
+        )?;
+        assert_eq!(drafts, alone, "sequence {seq}");
+    }
+
+    // Verify of the first sequence: its anchor and drafts.
+    let verify: Vec<i32> = std::iter::once(anchors[0])
+        .chain(both[..steps].iter().copied())
+        .collect();
+    let rows = PREFIX_TOKENS..PREFIX_TOKENS + VERIFY_TOKENS;
+    let mut tokens = prompt.tokens.clone();
+    tokens[rows.clone()].copy_from_slice(&verify);
+    let drafted = Prompt {
+        tokens,
+        streams: prompt.streams.clone(),
+        ..prompt
+    };
+    let input = step_of(&verify, PREFIX_TOKENS, places[0].slot);
+    let staged = runner.draft_stage_verify_ctx_meta(&input, VERIFY_TOKENS, stream)?;
+    execute_as(
+        &mut runner,
+        &sess,
+        &drafted,
+        rows,
+        &places[0],
+        StepKind::Verify,
+    )?;
+    runner.greedy_argmax_prepared(
+        None,
+        VERIFY_TOKENS as i32,
+        tokens_buf.as_mut_ptr().cast(),
+        stream,
+    )?;
+    runner.draft_record_verify_done(stream)?;
+    runner.draft_launch_staged_ctx_commit(&sess, None, staged, stream)?;
+    let (output, next) = runner
+        .draft_enqueue_greedy(
+            &sess,
+            None,
+            Some(&tokens_buf),
+            1,
+            VERIFY_TOKENS,
+            steps,
+            0,
+            stream,
+        )?
+        .expect("the drafter returns a ticket")
+        .finish_with_vtoks()?;
+    let mut read = vec![0i32; VERIFY_TOKENS];
+    tokens_buf.copy_to_host_slice(&mut read, stream)?;
+    ops_mem::stream_sync(stream)?;
+    assert_eq!(output, read, "the ticket's verify tokens");
+    assert_eq!(next.len(), steps);
+    let accepted = accepted_count(&verify, &output);
+    runner.verify_commit_accept(
+        &[places[0].slot],
+        &[accepted as i32 - 1],
+        VERIFY_TOKENS as i32,
+        stream,
+    )?;
+
+    // The next anchor: the drafts of the ticket are those of a round from it.
+    let anchor = [output[accepted - 1]];
+    let position = [(PREFIX_TOKENS + accepted) as i32];
+    let slot = [places[0].slot];
+    let again = runner.draft_block(&sess, None, &anchor, &position, &slot, stream)?;
+    assert_eq!(again, next, "drafts from the accepted anchor");
+    Ok(())
 }
