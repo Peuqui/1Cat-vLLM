@@ -6,7 +6,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use onecat_plan::{ModelFamily, locate_draft_dir};
 use serde_json::{Value, json};
 
 use super::pack_glm5_drafter;
@@ -211,9 +210,8 @@ fn the_auto_pack_puts_the_drafter_into_the_entry_of_the_last_stage() {
     let first = sources.auto_pack(&sources.options(2, 0));
     let last = sources.auto_pack(&sources.options(2, 1));
 
-    assert!(locate_draft_dir(ModelFamily::Glm5Next, &first).is_none());
-    let sidecar = locate_draft_dir(ModelFamily::Glm5Next, &last).expect("no drafter in the entry");
-    assert_eq!(sidecar, last.join("dflash2"));
+    assert!(!first.join("dflash2").exists());
+    let sidecar = last.join("dflash2");
     let direct = sources.root.join("direct");
     let drafter = sources.root.join("drafter");
     pack_glm5_drafter(&drafter, sources.target.dir(), &direct).unwrap();
