@@ -33,7 +33,7 @@ use super::{
 use crate::blocks::HybridGdnPool;
 
 pub(super) const SLOT: i32 = 1;
-/// Twelve blocks of 16 tokens: room for a chunked KDA step (64 tokens or more) and the steps after.
+/// Twelve blocks of 16 tokens: room for a first step of 64 tokens or more and the steps after.
 pub(super) const BLOCK_TABLE: [i32; 12] = [3, 1, 2, 0, 5, 4, 7, 6, 9, 8, 11, 10];
 
 pub(super) fn capacity(max_tokens: i32) -> Glm5StageCapacity {

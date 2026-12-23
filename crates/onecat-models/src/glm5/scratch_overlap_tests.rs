@@ -2,8 +2,8 @@
 // GPU test of the stage scratch arena (`onecat-plan/src/scratch_layout.rs`): buffers of different
 // phases (KDA, MLA, dense MLP, MoE) share memory, so a layer must not read what an earlier layer
 // left there. Layers 0..4 of the real checkpoint (three KDA layers with a dense MLP, one MLA layer
-// with a MoE) run as one stage over steps of 66, 1, 3 and 64 tokens (the chunked KDA prefill and
-// the recurrence step both run), and the whole scratch except the streams is overwritten with
+// with a MoE) run as one stage over steps of 66, 1, 3 and 64 tokens (long and short steps, all
+// through the KDA recurrent kernel), and the whole scratch except the streams is overwritten with
 // NaN (0xFF bytes) or with huge finite values (0x7F bytes) before every layer. The streams after
 // every step must equal those of the run that left the scratch alone, bit for bit. The blocks
 // themselves are checked against CPU references by their own tests (`kda_tests`, `moe_tests`,
