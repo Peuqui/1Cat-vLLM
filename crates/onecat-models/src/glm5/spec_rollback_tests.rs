@@ -136,7 +136,7 @@ fn check_round(out: &[u16], hidden: usize, accept: usize, what: &str) {
 type KdaRun = (Vec<Vec<u16>>, [Vec<u8>; 2]);
 
 /// Runs the context and the verify rounds through the KDA block of layer 0; `replay` false runs the
-/// verify steps as plain steps (the old behaviour). Returns the outputs per round and the final
+/// verify steps as plain steps (the control: no replay). Returns the outputs per round and the final
 /// state of both slots.
 fn run_kda(replay: bool) -> Result<KdaRun> {
     let checkpoint = checkpoint()?;
