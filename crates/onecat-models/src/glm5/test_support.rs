@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Shared helpers of the GLM-5.3-Flash GPU tests: the test environment (checkpoint, packs, card),
-// number formats, arena readback, an FP8 CPU reference linear, deterministic activations and the
-// stage pack.
+// Shared helpers of the GLM-5.3-Flash GPU tests: environment (checkpoint, packs, card), number
+// formats, arena readback, FP8 CPU reference linear, deterministic activations, stage pack.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
