@@ -543,8 +543,8 @@ fn check_case(index: usize) -> Result<()> {
     Ok(())
 }
 
-/// Negative control of the GLM `dflash2_mlp_down_row_scale_floor` capability: at a floor of 1 (the Qwen setting) the `down_proj`
-/// output of layer 0 overflows FP16 on the window-cut case.
+/// Negative control of the GLM `dflash2_mlp_down_row_scale_floor` capability: at a floor of 1
+/// (the Qwen setting) the `down_proj` output of layer 0 overflows FP16 on the window-cut case.
 #[test]
 #[ignore = "needs GLM_DFLASH2_PACK_DIR and GLM_CHECKPOINT_DIR (packed GLM drafter and target checkpoint); run with --ignored"]
 fn down_output_overflows_without_headroom() -> Result<()> {
