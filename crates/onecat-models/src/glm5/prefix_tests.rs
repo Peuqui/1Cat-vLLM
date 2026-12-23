@@ -60,7 +60,7 @@ const DECODE_STEPS: usize = 2;
 /// experts is 1.4e-3 (RTX 8000, last stage, A 64 + B 17).
 const ONE_PIECE_REL_RMS: f32 = 2e-3;
 /// Cases of one stage (A tokens cached, B tokens after them); A is a multiple of the block size.
-/// Chunked prefill resuming from chunked, from the recurrent kernel, and the other way round.
+/// Long and short first steps, each followed by long or short second steps.
 const ONE_PIECE_CASES: [(usize, usize); 6] =
     [(64, 80), (16, 100), (64, 17), (32, 96), (48, 32), (16, 128)];
 /// Cases that must show no router flip, or the stage compared nothing.
@@ -136,7 +136,8 @@ fn kv_blocks(runner: &Glm5Runner, sess: &Session, blocks: &[i32]) -> Result<Vec<
     Ok(bytes)
 }
 
-/// The pooled-key row of `pool` in `block` of the first MLA layer: 128 FP16 values.
+/// The pooled-key row of `pool` in `block` of the first MLA layer: 128 INT8 values, without
+/// their scales.
 fn pooled_key(runner: &Glm5Runner, sess: &Session, block: i32, pool: usize) -> Result<Vec<u8>> {
     for state in &runner.state.layers {
         let Glm5LayerState::Mla(cache) = state else {
