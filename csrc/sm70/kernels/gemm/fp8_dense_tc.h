@@ -73,12 +73,16 @@ constexpr bool fp8_tc_sizes_served(int m, int k, int block_k) {
          fp8_tc_kb_shift(k, block_k) >= 0;
 }
 
-// Whether the tensor-core GEMM reads a call of the two row-major layouts (the
-// QPN8 layout has left launch_fp8_direct_kernel before it asks): the sizes
-// above and 16-byte aligned codes and input (the kernel loads 16-byte
-// vectors). `block_k` is the resolved block size of the call. Everything else
-// keeps the CUDA-core GEMV.
+// Whether the tensor-core GEMM reads a call: one of the two row-major layouts
+// with FP32 scales (MX32 has the same codes with one E8M0 byte per scale, which
+// the kernel does not read), the sizes above and 16-byte aligned codes and
+// input (the kernel loads 16-byte vectors). `block_k` is the resolved block
+// size of the call. Everything else keeps the CUDA-core GEMV.
 inline bool fp8_tc_decode_served(const OnecatGemmFp8Desc* desc, int block_k) {
+  if (desc->layout != ONECAT_LAYOUT_FP8_BLOCK32 &&
+      desc->layout != ONECAT_LAYOUT_ROW_MAJOR) {
+    return false;
+  }
   const bool aligned16 =
       ((reinterpret_cast<uintptr_t>(desc->weight_codes) & 15u) == 0u) &&
       ((reinterpret_cast<uintptr_t>(desc->input) & 15u) == 0u);
