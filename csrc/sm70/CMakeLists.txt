@@ -280,7 +280,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_copy_allreduce.cpp")
   target_include_directories(bench_copy_allreduce PRIVATE "${ONECAT_CORE_DIR}/include")
   target_compile_options(bench_copy_allreduce PRIVATE -O3)
   set_target_properties(bench_copy_allreduce PROPERTIES BUILD_RPATH "\$ORIGIN")
-  target_link_libraries(bench_copy_allreduce PRIVATE 1cat_sm70 pthread)
+  target_link_libraries(bench_copy_allreduce PRIVATE ${ONECAT_LIB} pthread)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_local_topk.cu")
@@ -328,8 +328,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_moe_skinny_decode.cu")
   target_compile_options(bench_moe_skinny_decode PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
   set_target_properties(bench_moe_skinny_decode PROPERTIES
-    CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
-  target_link_libraries(bench_moe_skinny_decode PRIVATE 1cat_sm70 CUDA::cudart pthread)
+    CUDA_ARCHITECTURES "${ONECAT_SM_ARCH}" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_moe_skinny_decode PRIVATE ${ONECAT_LIB} CUDA::cudart pthread)
 endif()
 
 # ---- Build-Time Hygiene & SM70 Silicon Audit Target ----
