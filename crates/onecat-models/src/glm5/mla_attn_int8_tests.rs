@@ -95,11 +95,7 @@ fn build_caches(sess: &Session, rng: &mut Lcg, shape: &Shape) -> Result<Caches> 
 }
 
 /// Caches over the given FP16 source rows of each sequence (`shape.seq_len[s]` rows each).
-fn build_caches_from_rows(
-    sess: &Session,
-    shape: &Shape,
-    source: &[Vec<u16>],
-) -> Result<Caches> {
+fn build_caches_from_rows(sess: &Session, shape: &Shape, source: &[Vec<u16>]) -> Result<Caches> {
     let seqs = shape.seq_len.len();
     let (blocks, max_blocks) = (seqs * shape.max_blocks, shape.max_blocks);
     // Physical block of logical block `b` of sequence `s`: reversed inside the sequence's range.
