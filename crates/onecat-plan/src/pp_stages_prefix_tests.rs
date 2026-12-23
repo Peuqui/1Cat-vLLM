@@ -299,8 +299,15 @@ fn glm_floor_of_one_slot_per_sequence_must_fit_the_pool_limit() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("slots a pool holds"), "{error}");
-    // Without the prefix cache no snapshot slot is asked for.
-    five_card_plan(0, crate::MAX_PREFIX_POOL_SLOTS + 1, false).unwrap();
+    // Without the prefix cache no snapshot slot is asked for. The cards are four times as large,
+    // so that the KV cache and states of that many sequences fit and nothing else refuses them.
+    let large = five_cards().map(|mut card| {
+        card.total_vram_bytes *= 4;
+        card.free_vram_bytes = card.free_vram_bytes.map(|bytes| bytes * 4);
+        card
+    });
+    let config = five_card_config(0, crate::MAX_PREFIX_POOL_SLOTS + 1, false);
+    SM70ExecutionPlan::resolve(&config, &large, &glm_config().unwrap()).unwrap();
 }
 
 /// Fake plans `(slots, blocks)`: counts above 40 split a stage off without KDA layer.
