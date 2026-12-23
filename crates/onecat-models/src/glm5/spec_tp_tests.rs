@@ -18,10 +18,12 @@
 // `GLM5_TEST_TP_GPUS`; the tests are `#[ignore]`d.
 
 use std::path::{Path, PathBuf};
+use std::sync::Barrier;
+use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{Comm, Session};
+use onecat_ops::{Comm, Event, Session};
 use onecat_plan::{GlmTpDims, LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig};
 
 use super::runner_draft::accepted_count;
@@ -30,19 +32,20 @@ use super::stage_tests::{load_rank_pack, token_ids};
 use super::test_support::{
     activations, checkpoint, drafter_pack, f16_to_f32, on_cards, rel_rms, session, tp_pack,
 };
+use super::verify_graph_tests::capture;
 use super::{Glm5Runner, Glm5RunnerConfig};
 use crate::{ModelRunner, PipelineStage, StepInput};
 
 const SPLIT: &str = "44,1";
 const STAGE: usize = 1;
 /// Drafts per round, as the drafter's block of the engine (a verify has one token more).
-const DRAFTS: usize = 6;
+pub(super) const DRAFTS: usize = 6;
 /// Layer boundaries after which the drafter takes its taps.
-const TAP_LAYERS: [usize; 5] = [5, 14, 24, 33, 42];
-const PROMPT: usize = 40;
+pub(super) const TAP_LAYERS: [usize; 5] = [5, 14, 24, 33, 42];
+pub(super) const PROMPT: usize = 40;
 const ROUNDS: usize = 3;
-/// Blocks of the one sequence.
-const TABLE_BLOCKS: usize = 16;
+/// Blocks of one sequence.
+pub(super) const TABLE_BLOCKS: usize = 16;
 const MAX_STEP_TOKENS: usize = 64;
 /// How far two cards may be from one card, in units of the one-card run's own noise: the hidden
 /// states of a run whose taps differ in the last mantissa bit.
@@ -53,14 +56,14 @@ const MIN_TAP_EFFECT: f32 = 0.1;
 
 /// The numbers the earlier stages would hand over, by position: the four streams of every token
 /// (`[position][4][hidden]` FP32) and one FP16 tap per drafter layer (`[tap][position][hidden]`).
-struct Synthetic {
+pub(super) struct Synthetic {
     hidden: usize,
     streams: Vec<f32>,
     taps: Vec<Vec<u16>>,
 }
 
 impl Synthetic {
-    fn new(hidden: usize, positions: usize, tap_order: &[usize], flip: u16) -> Self {
+    pub(super) fn new(hidden: usize, positions: usize, tap_order: &[usize], flip: u16) -> Self {
         let streams = activations(positions * STREAMS, hidden)
             .into_iter()
             .map(f16_to_f32)
@@ -84,7 +87,7 @@ impl Synthetic {
     }
 
     /// Puts the streams and taps of `positions` where the stage takes them over.
-    fn hand_over(
+    pub(super) fn hand_over(
         &self,
         runner: &Glm5Runner,
         positions: std::ops::Range<usize>,
@@ -117,7 +120,7 @@ impl Synthetic {
 }
 
 /// What the stage and its drafter produced, round by round.
-struct Trace {
+pub(super) struct Trace {
     /// The token after the prompt.
     first: i32,
     /// The token every draft round started from, the first after the prefill; its drafts; and the
@@ -127,18 +130,24 @@ struct Trace {
     hidden: Vec<Vec<u16>>,
     /// The tokens every verify round predicted.
     verified: Vec<Vec<i32>>,
+    pub(super) timings: Vec<RoundTiming>,
 }
 
-fn runner_config(cfg: &ModelConfig, width: usize) -> Result<Glm5RunnerConfig> {
+pub(super) fn runner_config(
+    cfg: &ModelConfig,
+    width: usize,
+    spec_tokens: usize,
+    max_batch: usize,
+) -> Result<Glm5RunnerConfig> {
     Ok(Glm5RunnerConfig {
         tp: GlmTpDims::new(cfg, width)?,
         max_step_tokens: MAX_STEP_TOKENS,
-        max_batch: 1,
+        max_batch,
         prefix_slots: 0,
         max_context: TABLE_BLOCKS * BLOCK_SIZE,
         block_size: BLOCK_SIZE,
-        kv_blocks: TABLE_BLOCKS + 1,
-        spec_tokens: DRAFTS,
+        kv_blocks: max_batch * TABLE_BLOCKS + 1,
+        spec_tokens,
         tap_layers: TAP_LAYERS.to_vec(),
         drafter_host_tensors: Vec::new(),
         lm_head_policy: LmHeadAccelPolicy::Fp8LmHead,
@@ -146,18 +155,19 @@ fn runner_config(cfg: &ModelConfig, width: usize) -> Result<Glm5RunnerConfig> {
     })
 }
 
-/// One step of the sequence in state slot 0.
-fn step(tokens: &[i32], start: usize, reset: bool) -> StepInput {
+/// One step of the sequence in state slot `slot`, whose blocks are the `TABLE_BLOCKS` after those of
+/// the slots before it.
+pub(super) fn step(tokens: &[i32], start: usize, reset: bool, slot: i32) -> StepInput {
     let n = tokens.len();
     StepInput {
         token_ids: tokens.to_vec(),
         positions: (start as i32..(start + n) as i32).collect(),
-        block_table: (0..TABLE_BLOCKS as i32).collect(),
+        block_table: (slot * TABLE_BLOCKS as i32..(slot + 1) * TABLE_BLOCKS as i32).collect(),
         max_blocks_per_seq: TABLE_BLOCKS as i32,
         seq_lens: vec![(start + n) as i32],
         query_start_loc: vec![0, n as i32],
-        state_slots: vec![0],
-        reset_state_slots: if reset { vec![0] } else { Vec::new() },
+        state_slots: vec![slot],
+        reset_state_slots: if reset { vec![slot] } else { Vec::new() },
         num_seqs: 1,
         num_tokens: n as i32,
         max_q_len: n as i32,
@@ -165,6 +175,35 @@ fn step(tokens: &[i32], start: usize, reset: bool) -> StepInput {
         is_pure_decode: n == 1,
         ..empty_step()
     }
+}
+
+/// How the verify rounds run: eagerly, or by the graph of their length (captured with the ranks in
+/// lockstep at the barrier), and how many of them.
+#[derive(Clone, Copy)]
+pub(super) struct Mode<'a> {
+    pub(super) graph: Option<&'a Barrier>,
+    pub(super) rounds: usize,
+}
+
+/// Where the time of one verify round went on this rank. The `gpu` times are on the stream (events
+/// around the part, so a part the host feeds too slowly counts its gaps); the `wall` times on the
+/// host.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct RoundTiming {
+    /// The host work before the launch: the metadata upload and the drafter's staging.
+    pub(super) host_prepare_ms: f64,
+    /// The verify forward and its argmax.
+    pub(super) verify_gpu_ms: f64,
+    /// The drafter's context commit.
+    pub(super) commit_gpu_ms: f64,
+    /// The draft round and the copy of its drafts.
+    pub(super) draft_gpu_ms: f64,
+    /// The call that reads the verify tokens back and runs the draft round.
+    pub(super) enqueue_wall_ms: f64,
+    /// The wait for the drafts on the host.
+    pub(super) finish_wall_ms: f64,
+    /// From the start of the round to the drafts on the host.
+    pub(super) round_wall_ms: f64,
 }
 
 /// One rank of the last stage with its drafter.
@@ -177,7 +216,7 @@ fn load(
     rank: usize,
     width: usize,
 ) -> Result<Glm5Runner> {
-    let config = runner_config(cfg, width)?;
+    let config = runner_config(cfg, width, DRAFTS, 1)?;
     let mut runner = Glm5Runner::new(
         sess,
         load_rank_pack(sess, comm, pack, rank, width)?,
@@ -195,11 +234,11 @@ fn load(
     Ok(runner)
 }
 
-/// One rank of the last stage: the prefill, then `ROUNDS` verify rounds, every call the engine
+/// One rank of the last stage: the prefill, then `mode.rounds` verify rounds, every call the engine
 /// makes on this stage. The rounds verify `verify_drafts` (one list per round), or else the
 /// stage's own drafts.
 #[allow(clippy::too_many_arguments)]
-fn drive(
+pub(super) fn drive(
     sess: &Session,
     comm: Option<&Comm>,
     cfg: &ModelConfig,
@@ -208,9 +247,14 @@ fn drive(
     synthetic: &Synthetic,
     rank: usize,
     width: usize,
+    mode: Mode<'_>,
     verify_drafts: Option<&[Vec<i32>]>,
 ) -> Result<Trace> {
     let mut runner = load(sess, comm, cfg, pack, drafter, rank, width)?;
+    let graphs = mode
+        .graph
+        .map(|barrier| capture(&mut runner, sess, comm, barrier, [DRAFTS + 1], false))
+        .transpose()?;
     let stream = sess.compute_stream();
     let tokens_buf = sess.alloc_zeroed(8 * 4, stream)?;
     let read_tokens = |rows: usize| -> Result<Vec<i32>> {
@@ -224,7 +268,7 @@ fn drive(
     // Prefill: the drafter commits the taps of the chunk, then drafts from the first token.
     let input = StepInput {
         logit_token_indices: vec![PROMPT as i32 - 1],
-        ..step(&prompt, 0, true)
+        ..step(&prompt, 0, true, 0)
     };
     let spec = runner.speculator().context("no speculator")?;
     let (slots, positions) = spec.draft_prepare_prefill_aux(&input, stream)?;
@@ -254,35 +298,77 @@ fn drive(
     )?];
     let mut hidden = vec![runner.draft_mask_hidden(stream)?];
     let mut verified = Vec::new();
+    let mut timings = Vec::new();
 
     // Verify rounds: the anchor and its drafts, the drafter's commit and its next drafts.
     let mut anchors = vec![first];
     let (mut anchor, mut position) = (first, PROMPT);
-    for round in 0..ROUNDS {
+    for round in 0..mode.rounds {
         let verify: Vec<i32> = std::iter::once(anchor)
             .chain(verify_drafts.unwrap_or(&drafts)[round].iter().copied())
             .collect();
         let n = verify.len();
-        let input = step(&verify, position, false);
-        runner
-            .speculator()
-            .context("no speculator")?
-            .set_verify_save_rollback_state(true);
+        let input = step(&verify, position, false, 0);
+        let started = Instant::now();
+        let spec = runner.speculator().context("no speculator")?;
+        spec.set_verify_save_rollback_state(graphs.is_none());
         synthetic.hand_over(&runner, position..position + n, stream)?;
-        runner.prepare_step(sess, &input, stream)?;
+        if graphs.is_some() {
+            runner
+                .speculator()
+                .context("no speculator")?
+                .prepare_verify_replay(sess, &input, 1, n, stream)?;
+        } else {
+            runner.prepare_step(sess, &input, stream)?;
+        }
         let staged = runner
             .speculator()
             .context("no speculator")?
             .draft_stage_verify_ctx_meta(&input, n, stream)?;
-        runner.forward_prepared(sess, comm, input.forward_dims(), None, stream)?;
+        let host_prepare = started.elapsed();
+        let [e_start, e_verified, e_committed, e_drafted] =
+            [(); 4].map(|()| Event::new(sess, true));
+        let (e_start, e_verified, e_committed, e_drafted) =
+            (e_start?, e_verified?, e_committed?, e_drafted?);
+        e_start.record(stream)?;
+        match &graphs {
+            Some(graphs) => {
+                runner.before_graph_launch(stream)?;
+                graphs.launch(n as u64, stream)?;
+            }
+            None => {
+                runner.forward_prepared(sess, comm, input.forward_dims(), None, stream)?;
+            }
+        }
         runner.greedy_argmax_prepared(comm, n as i32, tokens_buf.as_mut_ptr().cast(), stream)?;
+        e_verified.record(stream)?;
         let spec = runner.speculator().context("no speculator")?;
         spec.draft_record_verify_done(stream)?;
         spec.draft_launch_staged_ctx_commit(sess, comm, staged, stream)?;
+        e_committed.record(stream)?;
+        let enqueued = Instant::now();
         let ticket = spec
             .draft_enqueue_greedy(sess, comm, Some(&tokens_buf), 1, n, DRAFTS, 0, stream)?
             .context("the drafter returned no ticket")?;
+        e_drafted.record(stream)?;
+        let enqueue_wall = enqueued.elapsed();
+        let finishing = Instant::now();
         let (output, next_drafts) = ticket.finish_with_vtoks()?;
+        let finish_wall = finishing.elapsed();
+        let round_wall = started.elapsed();
+        e_drafted.sync()?;
+        let gpu_ms = |from: &Event, to: &Event| -> Result<f64> {
+            Ok(f64::from(Event::elapsed_us(from, to)?) / 1000.0)
+        };
+        timings.push(RoundTiming {
+            host_prepare_ms: host_prepare.as_secs_f64() * 1000.0,
+            verify_gpu_ms: gpu_ms(&e_start, &e_verified)?,
+            commit_gpu_ms: gpu_ms(&e_verified, &e_committed)?,
+            draft_gpu_ms: gpu_ms(&e_committed, &e_drafted)?,
+            enqueue_wall_ms: enqueue_wall.as_secs_f64() * 1000.0,
+            finish_wall_ms: finish_wall.as_secs_f64() * 1000.0,
+            round_wall_ms: round_wall.as_secs_f64() * 1000.0,
+        });
         ensure!(
             output == read_tokens(n)?,
             "the ticket's verify tokens differ from the stage's"
@@ -306,6 +392,7 @@ fn drive(
         drafts,
         hidden,
         verified,
+        timings,
     })
 }
 
@@ -319,7 +406,7 @@ fn synthetic_for(cfg: &ModelConfig, tap_order: &[usize], flip: u16) -> Synthetic
 }
 
 /// The packs of the stage and of its drafter for `width` cards, made when they are missing.
-fn packs(width: usize) -> Result<(PathBuf, PathBuf)> {
+pub(super) fn packs(width: usize) -> Result<(PathBuf, PathBuf)> {
     let checkpoint = checkpoint()?;
     Ok((
         tp_pack(&checkpoint, SPLIT, STAGE, width)?,
@@ -344,6 +431,10 @@ fn one_card(
         &synthetic_for(cfg, tap_order, flip),
         0,
         1,
+        Mode {
+            graph: None,
+            rounds: ROUNDS,
+        },
         verify_drafts,
     )
 }
@@ -366,6 +457,10 @@ fn two_cards(
             &synthetic,
             rank,
             2,
+            Mode {
+                graph: None,
+                rounds: ROUNDS,
+            },
             Some(verify_drafts),
         )
     })
