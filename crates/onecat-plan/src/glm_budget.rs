@@ -110,8 +110,8 @@ pub fn indexer_ring_tokens(model_cfg: &ModelConfig, mtp_steps: usize) -> usize {
 /// of `GLM_INDEXER_SCORE_BYTES` (FP16); unbounded they grow with `max_tokens x max_context` (about
 /// 0.97 GiB at 4096 tokens and 511k context with 4-token pools), which the planner never saw. The
 /// planner takes this budget off every stage's KV memory, so each MiB here is context on the
-/// bottleneck stage. 64 MiB is the logits cap V1 ran its sparse indexers with on the same cards; at
-/// 511k context it scores 262 rows per pass, and short contexts still take a whole chunk in one pass.
+/// bottleneck stage. At 511k context
+/// 64 MiB score 262 rows per pass, and short contexts still take a whole chunk in one pass.
 pub const INDEXER_SCORES_BUDGET_BYTES: u64 = 64 << 20;
 
 /// Rows the indexer scores per pass, the one formula the planner and `Glm5IndexerScratch` size the

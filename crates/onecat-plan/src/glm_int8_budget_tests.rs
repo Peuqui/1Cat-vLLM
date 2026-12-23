@@ -3,7 +3,6 @@
 // fixes, the indexer scratch and the block count of the PP5 plan on three V100 and two RTX 8000, as
 // fixed numbers.
 
-use crate::capabilities::ModelCapabilities;
 use crate::config::{EngineConfig, KvCodecKind};
 use crate::fixtures::{glm_config, pp_config, rtx8000, v100};
 use crate::glm_budget;
@@ -51,7 +50,6 @@ fn glm_stores_int8_and_rejects_every_other_codec() {
     ] {
         assert!(glm.resolve_kv_codec(codec).is_err(), "{}", codec.as_str());
     }
-    let _: ModelCapabilities = glm.capabilities();
 }
 
 #[test]
