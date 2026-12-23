@@ -195,8 +195,8 @@ impl LinearWeight {
                 bail!(
                     "FP8 weight '{weight_name}': scales of block {block_n} x {block_k} do not match \
                      layout {:?}; 1 x 32 scales must be E8M0 bytes in layout fp8_mx32 and \
-                     fp8_mx32 holds nothing else (a pack that stores 1 x 32 scales as FP32 was \
-                     written before the byte format and has to be packed again)",
+                     fp8_mx32 holds nothing else (a pack that stores 1 x 32 scales as FP32 has \
+                     to be packed again)",
                     w_meta.layout
                 );
             }

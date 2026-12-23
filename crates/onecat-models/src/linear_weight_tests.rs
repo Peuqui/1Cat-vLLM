@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — GPU test of the MXFP8 byte-scale linear (device 0; pick the card with
 // CUDA_VISIBLE_DEVICES): a pack with E8M0 scale bytes in `fp8_mx32` resolves and multiplies, a pack
-// that still holds MXFP8 scales as FP32 (made before the byte format) is refused, block-128
+// that holds MXFP8 scales as FP32 is refused, block-128
 // weights keep their FP32 scales.
 
 use std::path::PathBuf;
