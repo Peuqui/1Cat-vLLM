@@ -823,9 +823,8 @@ fn a_glm_sidecar_without_a_usable_drafter_stops_the_plan() {
         ..crate::fixtures::pp_config(&cards)
     };
     let model_cfg = crate::fixtures::glm_config().unwrap();
-    let plan = |config: &EngineConfig| {
-        crate::plan::SM70ExecutionPlan::resolve(config, &cards, &model_cfg)
-    };
+    let plan =
+        |config: &EngineConfig| crate::plan::SM70ExecutionPlan::resolve(config, &cards, &model_cfg);
     let refusal = || {
         let err = format!("{:#}", plan(&config).unwrap_err());
         assert!(err.contains(&sidecar.display().to_string()), "{err}");
@@ -834,7 +833,10 @@ fn a_glm_sidecar_without_a_usable_drafter_stops_the_plan() {
 
     fs::write(sidecar.join("rank0.1cw"), b"not a pack").unwrap();
     assert!(refusal().contains("cannot be read"));
-    write_minimal_onecw(&sidecar.join("rank0.1cw"), &["model.layers.0.mlp.gate.weight"]);
+    write_minimal_onecw(
+        &sidecar.join("rank0.1cw"),
+        &["model.layers.0.mlp.gate.weight"],
+    );
     assert!(refusal().contains("holds no DFlash2 drafter"));
 
     let without_drafts = EngineConfig {

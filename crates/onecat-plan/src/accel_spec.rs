@@ -320,8 +320,7 @@ pub(crate) fn resolve_drafter_presence(
 
     // A GLM pipeline pack keeps its drafter in a sidecar next to the stage directories; each stage
     // directory has its own `rank0.1cw` without drafter tensors, so the sidecar counts either way.
-    let glm_sidecar =
-        glm_sidecar_dir(config, model_cfg).and_then(|dir| probe_onecw_drafters(&dir));
+    let glm_sidecar = glm_sidecar_dir(config, model_cfg).and_then(|dir| probe_onecw_drafters(&dir));
     let has_dflash2 = glm_sidecar.is_some_and(|d| d.has_dflash2)
         || if let Some(p) = onecw {
             model_cfg.has_dflash2 || p.has_dflash2
