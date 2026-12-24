@@ -173,13 +173,16 @@ OnecatStatus launch_v41_mhc_transition_proj80(
 // minus 1152.0 (0xE480), times FP16 scale (the scale is rounded to FP16 first).
 // Scales with |scale| outside [1e-4, 511.75] take the exact variant above.
 // Used by the INT8 indexer and the INT8 latent attention, not by the DCP attention.
+inline constexpr float kHalfScaleMin = 1e-4f;
+inline constexpr float kHalfScaleMax = 511.75f;
+
 static __device__ __forceinline__ bool scale_fits_half(float scale) {
   const float asc = fabsf(scale);
-  return asc >= 1e-4f && asc <= 511.75f;
+  return asc >= kHalfScaleMin && asc <= kHalfScaleMax;
 }
 
-static __device__ __forceinline__ uint4 dequant_i8x8_half(uint2 raw8,
-                                                         half2 sc2) {
+// The eight bytes as FP16 pairs 1024 + (byte + 128), before bias and scale.
+static __device__ __forceinline__ uint4 unpack_i8x8_exp1024(uint2 raw8) {
   const uint32_t u0 = raw8.x ^ 0x80808080u;
   const uint32_t u1 = raw8.y ^ 0x80808080u;
   const uint32_t exp1024 = 0x64006400u;
@@ -188,26 +191,40 @@ static __device__ __forceinline__ uint4 dequant_i8x8_half(uint2 raw8,
   asm("prmt.b32 %0, %1, %2, 0x7372;" : "=r"(p1) : "r"(u0), "r"(exp1024));
   asm("prmt.b32 %0, %1, %2, 0x7170;" : "=r"(p2) : "r"(u1), "r"(exp1024));
   asm("prmt.b32 %0, %1, %2, 0x7372;" : "=r"(p3) : "r"(u1), "r"(exp1024));
+  return make_uint4(p0, p1, p2, p3);
+}
+
+static __device__ __forceinline__ uint4 scale_i8x8_exp1024(uint4 p, half2 sc2) {
   const half2 bias = __half2half2(__ushort_as_half(0xE480u));
   const half2 h0 =
-      __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p0), bias), sc2);
+      __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p.x), bias), sc2);
   const half2 h1 =
-      __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p1), bias), sc2);
+      __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p.y), bias), sc2);
   const half2 h2 =
-      __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p2), bias), sc2);
+      __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p.z), bias), sc2);
   const half2 h3 =
-      __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p3), bias), sc2);
+      __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p.w), bias), sc2);
   return make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
                     *reinterpret_cast<const uint32_t*>(&h1),
                     *reinterpret_cast<const uint32_t*>(&h2),
                     *reinterpret_cast<const uint32_t*>(&h3));
 }
 
+static __device__ __forceinline__ uint4 dequant_i8x8_half(uint2 raw8,
+                                                         half2 sc2) {
+  return scale_i8x8_exp1024(unpack_i8x8_exp1024(raw8), sc2);
+}
+
 static __device__ __forceinline__ uint4 dequant_i8x8_fast(uint2 raw8,
                                                          float scale) {
-  return scale_fits_half(scale)
-             ? dequant_i8x8_half(raw8, __float2half2_rn(scale))
-             : dequant_i8x8_exact(raw8, scale);
+  // Not through `scale_fits_half`, and the scale is converted after the bytes
+  // are unpacked: both change the branches and the schedule of the kernels.
+  const float asc = fabsf(scale);
+  if (asc >= kHalfScaleMin && asc <= kHalfScaleMax) {
+    const uint4 p = unpack_i8x8_exp1024(raw8);
+    return scale_i8x8_exp1024(p, __float2half2_rn(scale));
+  }
+  return dequant_i8x8_exact(raw8, scale);
 }
 
 }  // namespace onecat::mla_detail
