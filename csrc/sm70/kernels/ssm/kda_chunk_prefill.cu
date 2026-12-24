@@ -27,6 +27,9 @@
 #include "kernels/common/target_arch.hpp"
 #include "kernels/ssm/chunk_wy_volta.cuh"
 #include "kernels/ssm/kda_chunk_recurrent_common.cuh"
+#if defined(ONECAT_TARGET_SM75)
+#include "kernels/ssm/kda_chunk_recurrent_sm75.h"
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -602,6 +605,7 @@ __global__ __launch_bounds__(kWyThreads, 3) void kda_chunk_prep_kernel(const Pre
   store_a_bar(tile, s_beta, a.a_bar, head_tok, tid);
 }
 
+#if !defined(ONECAT_TARGET_SM75)
 // ---- Recurrence over the chunks of one (head, V slice): mma.m8n8k4 fragments ----
 //
 // The chunk loop, the operand prefetch and the staging are in kda_chunk_recurrent_common.cuh; this policy
@@ -614,6 +618,8 @@ __global__ __launch_bounds__(kWyThreads, 3) void kda_chunk_prep_kernel(const Pre
 // the FP32 sums are joined outside the tensor cores. u and vd are pairs as well, and so is the scaled
 // state. Shared memory: 86656 bytes, index [0] of every tile the high halves and [1] the low ones.
 struct VoltaMma {
+  using TilePrefetch = onecat::kda_chunk::TilePrefetch;
+
   struct __align__(16) Smem {
     __half s_a[2][64][136];  // K~, then Q~, then Kg (136 = 128 + 8 halves of padding against bank conflicts)
     __half s_ap[2][64][72];  // A_bar, then P
@@ -637,6 +643,26 @@ struct VoltaMma {
   template <class Half>
   __device__ __forceinline__ static Half* tile_at(Half (*tile)[32], int32_t row, int32_t col) {
     return &tile[row][col ^ swz(row)];
+  }
+
+  __device__ __forceinline__ static void stage_chunk_head(Smem& sm, const TilePrefetch& kt,
+                                                          const SquarePrefetch& av) {
+    stage_tile(sm.s_a[0], kt.hi);
+    stage_tile(sm.s_a[1], kt.lo);
+    stage_square(sm.s_ap[0], av.hi);
+    stage_square(sm.s_ap[1], av.lo);
+  }
+
+  __device__ __forceinline__ static void stage_output(Smem& sm, const TilePrefetch& qt, const SquarePrefetch& pp) {
+    stage_square(sm.s_ap[0], pp.hi);
+    stage_square(sm.s_ap[1], pp.lo);
+    stage_tile(sm.s_a[0], qt.hi);
+    stage_tile(sm.s_a[1], qt.lo);
+  }
+
+  __device__ __forceinline__ static void stage_gate(Smem& sm, const TilePrefetch& kg) {
+    stage_tile(sm.s_a[0], kg.hi);
+    stage_tile(sm.s_a[1], kg.lo);
   }
 
   // V of the CTA's 32 columns for token row tid >> 2: two 8-byte halves, because the swizzle can swap them.
@@ -852,7 +878,7 @@ struct VoltaMma {
 
   using VdAcc = GdnMma8x32;
 
-  __device__ __forceinline__ static VdAcc vd_step(const Smem& sm, const Lane& l) {
+  __device__ __forceinline__ static VdAcc vd_step(const Smem& sm, const Lane& l, const SquarePrefetch&) {
     return times_chunk(sm, l, sm.s_v);
   }
 
@@ -863,7 +889,8 @@ struct VoltaMma {
   using OAcc = GdnMma8x32;
 
   // O = s_scale (Q~ H_old) + P vd.
-  __device__ __forceinline__ static OAcc o_step(const Smem& sm, const Scales& sc, const Lane& l) {
+  __device__ __forceinline__ static OAcc o_step(const Smem& sm, const Scales& sc, const Lane& l,
+                                                const TilePrefetch&) {
     OAcc o;
     o.zero();
     if (sc.has_h) {
@@ -913,9 +940,8 @@ struct VoltaMma {
   }
 };
 
-// The target architecture has the shared memory per block the recurrence needs (Volta: 96 KiB; not
-// Turing: 64 KiB).
-constexpr bool kRecurrenceFits = sizeof(VoltaMma::Smem) <= onecat::sm70::kMaxSmemPerBlockBytes;
+static_assert(sizeof(VoltaMma::Smem) <= onecat::sm70::kMaxSmemPerBlockBytes,
+              "the recurrence must fit the shared memory of a Volta block");
 
 __global__ __launch_bounds__(kRecThreads, 1) void kda_chunk_recurrent_kernel(const RecurrentArgs args) {
   extern __shared__ __align__(16) char raw_smem[];
@@ -933,12 +959,15 @@ OnecatStatus launch_recurrence(const RecurrentArgs& args, dim3 grid, cudaStream_
   kda_chunk_recurrent_kernel<<<grid, kRecThreads, sizeof(VoltaMma::Smem), stream>>>(args);
   return onecat::detail::check_cuda(cudaGetLastError(), "onecat_kda_chunk_prefill_forward");
 }
+#else
+using onecat::sm75::launch_recurrence;
+#endif  // !ONECAT_TARGET_SM75
 
 }  // namespace
 
 extern "C" {
 
-int32_t onecat_kda_chunk_prefill_available(void) { return kRecurrenceFits ? 1 : 0; }
+int32_t onecat_kda_chunk_prefill_available(void) { return 1; }
 
 OnecatStatus onecat_kda_chunk_count(const int32_t* query_start_loc, int32_t num_seqs, int32_t* num_chunk_seqs,
                                     int32_t* num_chunks) {
@@ -1006,12 +1035,6 @@ OnecatStatus onecat_kda_chunk_prefill_forward(const OnecatKdaChunkDesc* desc,
   if (desc == nullptr) {
     onecat::detail::set_last_error("onecat_kda_chunk_prefill_forward: null desc");
     return ONECAT_ERR_INVALID_ARG;
-  }
-  if (!kRecurrenceFits) {
-    onecat::detail::set_last_error(
-        "onecat_kda_chunk_prefill_forward: the recurrence needs more shared memory per block than the target "
-        "architecture of this library has (onecat_kda_chunk_prefill_available)");
-    return ONECAT_ERR_UNSUPPORTED;
   }
   if (desc->head_dim != kHeadDim || desc->num_heads <= 0 ||
       desc->num_seqs < 0 || desc->num_tokens < 0 || desc->window_chunks <= 0 ||

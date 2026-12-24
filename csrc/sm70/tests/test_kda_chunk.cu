@@ -26,9 +26,6 @@
 //    in several, a sequence in one step or cut into steps at multiples of 64 tokens. A cut elsewhere is
 //    measured and bounded.
 // 7. The recurrent kernel with OnecatKdaRecurrentDesc::chunk_tokens against the plain kernel.
-// A library without the chunk forward (onecat_kda_chunk_prefill_available) runs 0, 1 and 7 and checks that
-// the forward refuses.
-//
 // `--bench` runs the micro-benchmark instead: the recurrent kernel alone (A) against the chunked prefill (B),
 // interleaved A B B A in one process (64 heads).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups.
@@ -57,11 +54,20 @@
 
 namespace {
 
-constexpr int kHeads = 64;
 constexpr int kDim = 128;
-constexpr int kInner = kHeads * kDim;
-constexpr int kQkvStride = 3 * kInner;  // glm5/kda.rs: qkv_row_stride = 3 * inner
-constexpr int kBetaStride = kHeads + 2 * kDim;  // glm5 bfg_width: beta | f_a | g_a
+// Heads of the calls: GLM-5.3 runs its 64 KDA heads whole (TP1) or 32 per rank (TP2). Every check and the
+// benchmark run once for each count.
+constexpr int kHeadCounts[] = {64, 32};
+int g_heads = 0, g_inner = 0;
+int g_qkv_stride = 0;   // glm5/kda.rs: qkv_row_stride = 3 * inner
+int g_beta_stride = 0;  // glm5 bfg_width: beta | f_a | g_a
+
+void set_heads(int heads) {
+  g_heads = heads;
+  g_inner = heads * kDim;
+  g_qkv_stride = 3 * g_inner;
+  g_beta_stride = heads + 2 * kDim;
+}
 constexpr float kLowerBound = -5.0f;
 constexpr int kChunk = 64;
 
@@ -111,11 +117,11 @@ struct Dev {
 // ---- inputs of a whole test sequence of tokens, shared by GPU and CPU ----
 struct Inputs {
   int tokens = 0;
-  std::vector<__half> qkv;       // [T, kQkvStride]
-  std::vector<__half> g_raw;     // [T, kInner]
-  std::vector<__half> beta_raw;  // [T, kBetaStride]
+  std::vector<__half> qkv;       // [T, g_qkv_stride]
+  std::vector<__half> g_raw;     // [T, g_inner]
+  std::vector<__half> beta_raw;  // [T, g_beta_stride]
   std::vector<float> a_log;      // [H]
-  std::vector<float> dt_bias;    // [kInner]
+  std::vector<float> dt_bias;    // [g_inner]
 };
 
 Inputs make_inputs(int tokens, uint32_t seed) {
@@ -124,15 +130,15 @@ Inputs make_inputs(int tokens, uint32_t seed) {
   std::uniform_real_distribution<float> unit(0.0f, 1.0f);
   Inputs in;
   in.tokens = tokens;
-  in.qkv.resize(static_cast<size_t>(tokens) * kQkvStride);
-  in.g_raw.resize(static_cast<size_t>(tokens) * kInner);
-  in.beta_raw.resize(static_cast<size_t>(tokens) * kBetaStride);
+  in.qkv.resize(static_cast<size_t>(tokens) * g_qkv_stride);
+  in.g_raw.resize(static_cast<size_t>(tokens) * g_inner);
+  in.beta_raw.resize(static_cast<size_t>(tokens) * g_beta_stride);
   for (auto& v : in.qkv) v = __float2half(u(rng));
   for (auto& v : in.g_raw) v = __float2half(u(rng));
   for (auto& v : in.beta_raw) v = __float2half(u(rng));
-  in.a_log.resize(kHeads);
+  in.a_log.resize(g_heads);
   for (auto& v : in.a_log) v = std::log(1.0f + 15.0f * unit(rng));  // KDA init: log U(1, 16)
-  in.dt_bias.resize(kInner);
+  in.dt_bias.resize(g_inner);
   for (auto& v : in.dt_bias) v = u(rng) * 0.5f;
   return in;
 }
@@ -147,7 +153,7 @@ Inputs make_m6_inputs(int tokens, uint32_t seed, GateKind gate, bool similar_key
   std::mt19937 rng(seed + 1);
   std::uniform_real_distribution<float> u(-1.0f, 1.0f);
   std::fill(in.g_raw.begin(), in.g_raw.end(), __float2half(0.0f));
-  for (int h = 0; h < kHeads; ++h) {
+  for (int h = 0; h < g_heads; ++h) {
     for (int c = 0; c < kDim; ++c) {
       float bias = 0.0f;
       switch (gate) {
@@ -161,13 +167,13 @@ Inputs make_m6_inputs(int tokens, uint32_t seed, GateKind gate, bool similar_key
   }
   if (similar_keys) {
     // k_i ~ k_j for every pair: one base vector per head, 1e-3 noise; beta ~ 1 (raw +10)
-    std::vector<float> base(static_cast<size_t>(kHeads) * kDim);
+    std::vector<float> base(static_cast<size_t>(g_heads) * kDim);
     for (auto& v : base) v = u(rng);
     for (int t = 0; t < tokens; ++t) {
-      __half* row = in.qkv.data() + static_cast<size_t>(t) * kQkvStride;
-      for (int i = 0; i < kInner; ++i) row[kInner + i] = __float2half(base[i] + 1e-3f * u(rng));
-      for (int h = 0; h < kHeads; ++h) {
-        in.beta_raw[static_cast<size_t>(t) * kBetaStride + h] = __float2half(10.0f);
+      __half* row = in.qkv.data() + static_cast<size_t>(t) * g_qkv_stride;
+      for (int i = 0; i < g_inner; ++i) row[g_inner + i] = __float2half(base[i] + 1e-3f * u(rng));
+      for (int h = 0; h < g_heads; ++h) {
+        in.beta_raw[static_cast<size_t>(t) * g_beta_stride + h] = __float2half(10.0f);
       }
     }
   }
@@ -187,12 +193,12 @@ void cpu_recurrent(const Inputs& in, int t0, int t1, std::vector<double>& state,
       double* h = state.data() + static_cast<size_t>(head) * kDim * kDim;
       const double gate_scale = std::exp(static_cast<double>(in.a_log[head]));
       for (int t = t0; t < t1; ++t) {
-        const __half* row = in.qkv.data() + static_cast<size_t>(t) * kQkvStride;
+        const __half* row = in.qkv.data() + static_cast<size_t>(t) * g_qkv_stride;
         double q[kDim], k[kDim], decay[kDim];
         double q_sq = 0, k_sq = 0;
         for (int c = 0; c < kDim; ++c) {
           q[c] = h2d(row[head * kDim + c]);
-          k[c] = h2d(row[kInner + head * kDim + c]);
+          k[c] = h2d(row[g_inner + head * kDim + c]);
           q_sq += q[c] * q[c];
           k_sq += k[c] * k[c];
         }
@@ -201,24 +207,24 @@ void cpu_recurrent(const Inputs& in, int t0, int t1, std::vector<double>& state,
         for (int c = 0; c < kDim; ++c) {
           q[c] *= qn;
           k[c] *= kn;
-          const double g = h2d(in.g_raw[static_cast<size_t>(t) * kInner + head * kDim + c]);
+          const double g = h2d(in.g_raw[static_cast<size_t>(t) * g_inner + head * kDim + c]);
           decay[c] = std::exp(kLowerBound * sigmoid64(gate_scale * (g + in.dt_bias[head * kDim + c])));
         }
-        const double beta = sigmoid64(h2d(in.beta_raw[static_cast<size_t>(t) * kBetaStride + head]));
+        const double beta = sigmoid64(h2d(in.beta_raw[static_cast<size_t>(t) * g_beta_stride + head]));
         for (int r = 0; r < kDim; ++r) {
           double hk = 0;
           for (int c = 0; c < kDim; ++c) {
             h[r * kDim + c] *= decay[c];
             hk += h[r * kDim + c] * k[c];
           }
-          const double v = h2d(row[2 * kInner + head * kDim + r]);
+          const double v = h2d(row[2 * g_inner + head * kDim + r]);
           const double v_new = beta * (v - hk);
           double o = 0;
           for (int c = 0; c < kDim; ++c) {
             h[r * kDim + c] += v_new * k[c];
             o += h[r * kDim + c] * q[c];
           }
-          out[(static_cast<size_t>(t) * kHeads + head) * kDim + r] = o;
+          out[(static_cast<size_t>(t) * g_heads + head) * kDim + r] = o;
         }
       }
     }
@@ -226,7 +232,7 @@ void cpu_recurrent(const Inputs& in, int t0, int t1, std::vector<double>& state,
   const int n_threads = 8;
   std::vector<std::thread> pool;
   for (int i = 0; i < n_threads; ++i) {
-    pool.emplace_back(worker, i * kHeads / n_threads, (i + 1) * kHeads / n_threads);
+    pool.emplace_back(worker, i * g_heads / n_threads, (i + 1) * g_heads / n_threads);
   }
   for (auto& th : pool) th.join();
 }
@@ -276,15 +282,15 @@ struct GpuInputs {
 // Pointers to token `first` of the inputs, as a caller continuing a sequence would pass them.
 template <typename Desc>
 void bind_inputs(Desc& d, const GpuInputs& g, int first) {
-  d.qkv = g.qkv.p + static_cast<size_t>(first) * kQkvStride;
-  d.g_raw = g.g_raw.p + static_cast<size_t>(first) * kInner;
-  d.beta_raw = g.beta_raw.p + static_cast<size_t>(first) * kBetaStride;
+  d.qkv = g.qkv.p + static_cast<size_t>(first) * g_qkv_stride;
+  d.g_raw = g.g_raw.p + static_cast<size_t>(first) * g_inner;
+  d.beta_raw = g.beta_raw.p + static_cast<size_t>(first) * g_beta_stride;
   d.a_log = g.a_log.p;
   d.dt_bias = g.dt_bias.p;
   d.head_dim = kDim;
-  d.num_heads = kHeads;
-  d.qkv_row_stride = kQkvStride;
-  d.beta_row_stride = kBetaStride;
+  d.num_heads = g_heads;
+  d.qkv_row_stride = g_qkv_stride;
+  d.beta_row_stride = g_beta_stride;
   d.lower_bound = kLowerBound;
   d.scale = static_cast<float>(std::pow(static_cast<double>(kDim), -0.5));
 }
@@ -306,7 +312,7 @@ OnecatKdaRecurrentDesc recurrent_desc(const GpuInputs& g, int first, const Batch
 // Setup copies run on the legacy stream; the session stream must not start before they are done.
 void settle() { CUDA_OK(cudaDeviceSynchronize()); }
 
-size_t state_elems_per_slot() { return static_cast<size_t>(kHeads) * kDim * kDim; }
+size_t state_elems_per_slot() { return static_cast<size_t>(g_heads) * kDim * kDim; }
 
 // ---- CPU FP64 model of the chunked WY form (kda_chunk_ref.h), used per sequence segment ----
 // Tokens [t0, t1) form one sequence; chunks restart at t0. state/out layouts as cpu_recurrent.
@@ -325,34 +331,34 @@ void cpu_chunked(const Inputs& in, int t0, int t1, std::vector<double>& state, s
         std::vector<double> v(static_cast<size_t>(len) * kDim), running(kDim, 0.0);
         for (int i = 0; i < len; ++i) {
           const int t = c0 + i;
-          const __half* row = in.qkv.data() + static_cast<size_t>(t) * kQkvStride;
+          const __half* row = in.qkv.data() + static_cast<size_t>(t) * g_qkv_stride;
           double q_sq = 0, k_sq = 0;
           for (int c = 0; c < kDim; ++c) {
             q_sq += h2d(row[head * kDim + c]) * h2d(row[head * kDim + c]);
-            k_sq += h2d(row[kInner + head * kDim + c]) * h2d(row[kInner + head * kDim + c]);
+            k_sq += h2d(row[g_inner + head * kDim + c]) * h2d(row[g_inner + head * kDim + c]);
           }
           const double qn = scale / std::sqrt(q_sq + 1e-6), kn = 1.0 / std::sqrt(k_sq + 1e-6);
           for (int c = 0; c < kDim; ++c) {
             const size_t at = static_cast<size_t>(i) * kDim + c;
             op.q[at] = h2d(row[head * kDim + c]) * qn;
-            op.k[at] = h2d(row[kInner + head * kDim + c]) * kn;
-            v[at] = h2d(row[2 * kInner + head * kDim + c]);
-            const double g = h2d(in.g_raw[static_cast<size_t>(t) * kInner + head * kDim + c]);
+            op.k[at] = h2d(row[g_inner + head * kDim + c]) * kn;
+            v[at] = h2d(row[2 * g_inner + head * kDim + c]);
+            const double g = h2d(in.g_raw[static_cast<size_t>(t) * g_inner + head * kDim + c]);
             running[c] += kLowerBound * sigmoid64(gate_scale * (g + in.dt_bias[head * kDim + c]));
             op.g[at] = running[c] / std::log(2.0);
           }
-          op.beta[i] = sigmoid64(h2d(in.beta_raw[static_cast<size_t>(t) * kBetaStride + head]));
+          op.beta[i] = sigmoid64(h2d(in.beta_raw[static_cast<size_t>(t) * g_beta_stride + head]));
         }
         const kda_ref::ChunkTerms terms = kda_ref::chunk_terms(op);
         kda_ref::chunk_apply(terms, v.data(), state.data() + static_cast<size_t>(head) * kDim * kDim,
-                             out.data() + (static_cast<size_t>(c0) * kHeads + head) * kDim,
-                             static_cast<size_t>(kHeads) * kDim);
+                             out.data() + (static_cast<size_t>(c0) * g_heads + head) * kDim,
+                             static_cast<size_t>(g_heads) * kDim);
       }
     }
   };
   const int n_threads = 8;
   std::vector<std::thread> pool;
-  for (int i = 0; i < n_threads; ++i) pool.emplace_back(worker, i * kHeads / n_threads, (i + 1) * kHeads / n_threads);
+  for (int i = 0; i < n_threads; ++i) pool.emplace_back(worker, i * g_heads / n_threads, (i + 1) * g_heads / n_threads);
   for (auto& th : pool) th.join();
 }
 
@@ -375,7 +381,7 @@ void run_algebra_case(const char* label, const Inputs& in, const std::vector<std
                       bool random_state) {
   std::mt19937 rng(5);
   std::uniform_real_distribution<double> u(-0.3, 0.3);
-  std::vector<double> out_rec(static_cast<size_t>(in.tokens) * kInner, 0.0), out_chunk = out_rec;
+  std::vector<double> out_rec(static_cast<size_t>(in.tokens) * g_inner, 0.0), out_chunk = out_rec;
   double worst_out = 0, worst_state = 0;
   size_t chunks = 0;
   for (const auto& chain : chains) {
@@ -458,7 +464,7 @@ void test_oracle(OnecatStream st) {
     const GpuInputs g(in);
     Dev<float> state(state_elems_per_slot());
     CUDA_OK(cudaMemset(state.p, 0, state.n * sizeof(float)));
-    Dev<float> out(static_cast<size_t>(1024) * kInner);
+    Dev<float> out(static_cast<size_t>(1024) * g_inner);
     const Batch b{{1024}, {0}};
     const Dev<int32_t> slots(b.slots), qsl(query_start(b));
     auto d = recurrent_desc(g, 0, b, 1024, state.p, slots.p, qsl.p, out.p);
@@ -478,12 +484,12 @@ void test_oracle(OnecatStream st) {
     const GpuInputs g(in);
     Dev<float> state(state_elems_per_slot());
     CUDA_OK(cudaMemset(state.p, 0, state.n * sizeof(float)));
-    Dev<float> out(static_cast<size_t>(450) * kInner);
+    Dev<float> out(static_cast<size_t>(450) * g_inner);
     const Batch b1{{300}, {0}}, b2{{150}, {0}};
     const Dev<int32_t> slots(b1.slots), qsl1(query_start(b1)), qsl2(query_start(b2));
     auto d1 = recurrent_desc(g, 0, b1, 300, state.p, slots.p, qsl1.p, out.p);
     auto d2 = recurrent_desc(g, 300, b2, 150, state.p, slots.p, qsl2.p,
-                             out.p + static_cast<size_t>(300) * kInner);
+                             out.p + static_cast<size_t>(300) * g_inner);
     settle();
     CHECK(onecat_kda_recurrent_forward(&d1, st) == ONECAT_OK, "recurrent M4a");
     CHECK(onecat_kda_recurrent_forward(&d2, st) == ONECAT_OK, "recurrent M4b");
@@ -494,7 +500,7 @@ void test_oracle(OnecatStream st) {
     const auto got_state = state.get();
     expect_close("M4 output (all 450)", compare(got_out, ref_out, 0, got_out.size()), kRms, kCos);
     expect_close("M4 output (last 150)",
-                 compare(got_out, ref_out, static_cast<size_t>(300) * kInner, got_out.size()), kRms, kCos);
+                 compare(got_out, ref_out, static_cast<size_t>(300) * g_inner, got_out.size()), kRms, kCos);
     expect_close("M4 final state", compare(got_state, ref_state, 0, got_state.size()), kRms, kCos);
   }
 }
@@ -550,7 +556,7 @@ size_t workspace_row(size_t entries, int head, size_t entry, int i) {
 
 Layout expected_layout(int tokens, int window) {
   const size_t entries = chunk_entries(tokens, window);
-  const size_t rows = entries * kChunk * kHeads;
+  const size_t rows = entries * kChunk * g_heads;
   size_t next = 0;
   const auto section = [&next](size_t bytes) {
     const size_t at = next;
@@ -562,7 +568,7 @@ Layout expected_layout(int tokens, int window) {
     return std::array<size_t, 2>{hi, section(bytes)};
   };
   Layout l{};
-  l.g_cum = section(entries * kHeads * kDim * 4);
+  l.g_cum = section(entries * g_heads * kDim * 4);
   l.a_bar = pair(rows * kChunk * 2);
   l.p_mat = pair(rows * kChunk * 2);
   l.k_tilde = pair(rows * kDim * 2);
@@ -599,8 +605,8 @@ struct ChunkCall {
         slots(batch.slots),
         qsl(query_start(batch)),
         state(state_elems_per_slot() * (std::max(*std::max_element(batch.slots.begin(), batch.slots.end()), 0) + 1)),
-        out(static_cast<size_t>(tokens) * kInner),
-        ws(onecat_kda_chunk_workspace_bytes(tokens, kHeads, window)) {
+        out(static_cast<size_t>(tokens) * g_inner),
+        ws(onecat_kda_chunk_workspace_bytes(tokens, g_heads, window)) {
     CUDA_OK(cudaMemset(state.p, 0, state.n * sizeof(float)));
     CUDA_OK(cudaMemset(out.p, 0, out.n * sizeof(float)));
     if (ws.n > 0) CUDA_OK(cudaMemset(ws.p, 0xFF, ws.n));  // 0xFF bytes are NaN as FP32 and as FP16
@@ -667,7 +673,7 @@ bool matrices_untouched(const std::vector<uint8_t>& ws, const Layout& L, size_t 
   };
   const Section sections[] = {{L.a_bar, kChunk * 2}, {L.p_mat, kChunk * 2},   {L.k_tilde, kDim * 2},
                               {L.q_tilde, kDim * 2}, {L.k_gate, kDim * 2}};
-  for (int head = 0; head < kHeads; ++head) {
+  for (int head = 0; head < g_heads; ++head) {
     for (const Section& sec : sections) {
       const size_t at = workspace_row(entries, head, entry, 0) * sec.row_bytes;
       for (size_t offset : sec.offsets) {
@@ -713,7 +719,7 @@ void check_prep_tiles(const char* label, const std::vector<uint8_t>& ws, const L
   const double* beta = ref_in.beta.data();
   const PairView a_bar = pair_view(ws, L.a_bar), p_mat = pair_view(ws, L.p_mat);
   const PairView tiles[3] = {pair_view(ws, L.k_tilde), pair_view(ws, L.q_tilde), pair_view(ws, L.k_gate)};
-  std::vector<PrepErrors> per_head(kHeads);
+  std::vector<PrepErrors> per_head(g_heads);
   auto worker = [&](int head_lo, int head_hi) {
     for (int head = head_lo; head < head_hi; ++head) {
       PrepErrors& e = per_head[head];
@@ -730,9 +736,9 @@ void check_prep_tiles(const char* label, const std::vector<uint8_t>& ws, const L
           op.beta.resize(kChunk);
           for (int i = 0; i < kChunk; ++i) {
             const size_t ti = static_cast<size_t>(seq_begin + c0 + i);
-            op.beta[i] = beta[ti * kHeads + head];
+            op.beta[i] = beta[ti * g_heads + head];
             for (int c = 0; c < kDim; ++c) {
-              const size_t src = (ti * kHeads + head) * kDim + c, dst = static_cast<size_t>(i) * kDim + c;
+              const size_t src = (ti * g_heads + head) * kDim + c, dst = static_cast<size_t>(i) * kDim + c;
               op.q[dst] = q[src];
               op.k[dst] = k[src];
               op.g[dst] = g[src];
@@ -789,7 +795,7 @@ void check_prep_tiles(const char* label, const std::vector<uint8_t>& ws, const L
   };
   const int n_threads = 8;
   std::vector<std::thread> pool;
-  for (int i = 0; i < n_threads; ++i) pool.emplace_back(worker, i * kHeads / n_threads, (i + 1) * kHeads / n_threads);
+  for (int i = 0; i < n_threads; ++i) pool.emplace_back(worker, i * g_heads / n_threads, (i + 1) * g_heads / n_threads);
   for (auto& th : pool) th.join();
   PrepErrors all;
   for (const PrepErrors& e : per_head) {
@@ -820,7 +826,7 @@ void run_prep_case(OnecatStream st, const char* label, const Inputs& in, const G
   ChunkCall call(g, first, b);
   const int num_seqs = static_cast<int>(b.lens.size());
   const Layout L = expected_layout(call.tokens, kWindowChunks);
-  const size_t ws_bytes = onecat_kda_chunk_workspace_bytes(call.tokens, kHeads, kWindowChunks);
+  const size_t ws_bytes = onecat_kda_chunk_workspace_bytes(call.tokens, g_heads, kWindowChunks);
   CHECK(ws_bytes == L.total, "%s: workspace_bytes %zu, documented formula %zu", label, ws_bytes, L.total);
   if (ws_bytes != L.total) return;  // the section offsets below would be wrong
   // The workspace is read back below, and after a call it holds the last window: one window per case.
@@ -835,7 +841,7 @@ void run_prep_case(OnecatStream st, const char* label, const Inputs& in, const G
 
   const auto ws = call.ws.get();
   const auto out = call.out.get();
-  const size_t rows = call.tokens * static_cast<size_t>(kHeads);
+  const size_t rows = call.tokens * static_cast<size_t>(g_heads);
   PrepReference ref;
   ref.g_cum.assign(rows * kDim, 0.0);
   ref.beta.assign(rows, 0.0);
@@ -847,7 +853,7 @@ void run_prep_case(OnecatStream st, const char* label, const Inputs& in, const G
   size_t checked = 0, skipped_tokens = 0, rest_tokens = 0, rest_written = 0;
   int rel_begin = 0;
   // g_cum entry bytes of one chunk (all heads); a chunk is written iff its sequence is not skipped.
-  const size_t entry_bytes = static_cast<size_t>(kHeads) * kDim * 4;
+  const size_t entry_bytes = static_cast<size_t>(g_heads) * kDim * 4;
   const size_t entries = chunk_entries(call.tokens, kWindowChunks);
   std::vector<int> entry_owner(entries, -1);  // sequence whose chunk uses the entry; -1: nobody
   // The entry of a chunk is its number in the call: the chunks of the sequences before it (those of a
@@ -860,8 +866,8 @@ void run_prep_case(OnecatStream st, const char* label, const Inputs& in, const G
     // The tokens behind the chunks are the recurrent kernel's: the chunk forward leaves their output rows.
     for (int i = chunk_tokens; i < len; ++i) {
       ++rest_tokens;
-      const float* row = out.data() + static_cast<size_t>(rel_begin + i) * kInner;
-      rest_written += std::any_of(row, row + kInner, [](float v) { return v != 0.0f; }) ? 1 : 0;
+      const float* row = out.data() + static_cast<size_t>(rel_begin + i) * g_inner;
+      rest_written += std::any_of(row, row + g_inner, [](float v) { return v != 0.0f; }) ? 1 : 0;
     }
     if (b.slots[s] < 0) {
       skipped_tokens += static_cast<size_t>(len);
@@ -880,24 +886,24 @@ void run_prep_case(OnecatStream st, const char* label, const Inputs& in, const G
             label, s, chunk, e, e < entries ? entry_owner[e] : -2);
       if (e < entries) entry_owner[e] = static_cast<int>(s);
     }
-    for (int head = 0; head < kHeads; ++head) {
+    for (int head = 0; head < g_heads; ++head) {
       const double gate_scale = std::exp(static_cast<double>(in.a_log[head]));
       std::vector<double> run(kDim, 0.0);
       for (int i = 0; i < chunk_tokens; ++i) {
         if (i % kChunk == 0) std::fill(run.begin(), run.end(), 0.0);
         const size_t t_in = static_cast<size_t>(first + rel_begin + i);
-        const size_t row = (static_cast<size_t>(rel_begin + i) * kHeads + head);
+        const size_t row = (static_cast<size_t>(rel_begin + i) * g_heads + head);
         // The kernel stores g_cum only for the last token of a chunk; the rest is covered by the tiles.
         const bool chunk_end = i % kChunk == kChunk - 1;
         for (int c = 0; c < kDim; ++c) {
-          const double gr = h2d(in.g_raw[t_in * kInner + head * kDim + c]);
+          const double gr = h2d(in.g_raw[t_in * g_inner + head * kDim + c]);
           run[c] += kLowerBound * sigmoid64(gate_scale * (gr + in.dt_bias[head * kDim + c]));
           const double expected = run[c] / std::log(2.0);
           ref.g_cum[row * kDim + c] = expected;
           if (chunk_end) {
             float got = 0;
             const size_t entry = seq_chunk0 + static_cast<size_t>(i / kChunk);
-            std::memcpy(&got, ws.data() + L.g_cum + ((entry * kHeads + head) * kDim + c) * 4, 4);
+            std::memcpy(&got, ws.data() + L.g_cum + ((entry * g_heads + head) * kDim + c) * 4, 4);
             g_rel_max = std::max(g_rel_max, std::fabs(got - expected) / (std::fabs(expected) + 1e-30));
             // The gate steps are FP32, their sum is FP64 (measured: 8e-8 relative). A gate close to 0 is the
             // sigmoid of a large negative FP32 argument and carries the rounding of that argument as a
@@ -907,17 +913,17 @@ void run_prep_case(OnecatStream st, const char* label, const Inputs& in, const G
                   "%s: g_cum seq %zu tok %d head %d ch %d got %.9e ref %.9e", label, s, i, head, c, got, expected);
           }
         }
-        ref.beta[row] = sigmoid64(h2d(in.beta_raw[t_in * kBetaStride + head]));
-        const __half* qkv_row = in.qkv.data() + t_in * kQkvStride;
+        ref.beta[row] = sigmoid64(h2d(in.beta_raw[t_in * g_beta_stride + head]));
+        const __half* qkv_row = in.qkv.data() + t_in * g_qkv_stride;
         double q_sq = 0, k_sq = 0;
         for (int c = 0; c < kDim; ++c) {
           q_sq += h2d(qkv_row[head * kDim + c]) * h2d(qkv_row[head * kDim + c]);
-          k_sq += h2d(qkv_row[kInner + head * kDim + c]) * h2d(qkv_row[kInner + head * kDim + c]);
+          k_sq += h2d(qkv_row[g_inner + head * kDim + c]) * h2d(qkv_row[g_inner + head * kDim + c]);
         }
         const double qn = scale / std::sqrt(q_sq + 1e-6), kn = 1.0 / std::sqrt(k_sq + 1e-6);
         for (int c = 0; c < kDim; ++c) {
           ref.q[row * kDim + c] = h2d(qkv_row[head * kDim + c]) * qn;
-          ref.k[row * kDim + c] = h2d(qkv_row[kInner + head * kDim + c]) * kn;
+          ref.k[row * kDim + c] = h2d(qkv_row[g_inner + head * kDim + c]) * kn;
         }
         ++checked;
       }
@@ -1055,7 +1061,7 @@ void run_output_case(OnecatStream st, const OutputCase& c) {
     for (auto& v : init) v = n(rng);
   }
   Dev<float> state_chunk(init), state_rec(init);
-  Dev<float> out_chunk(static_cast<size_t>(c.in.tokens) * kInner), out_rec(out_chunk.n);
+  Dev<float> out_chunk(static_cast<size_t>(c.in.tokens) * g_inner), out_rec(out_chunk.n);
   CUDA_OK(cudaMemset(out_chunk.p, 0, out_chunk.n * sizeof(float)));
   CUDA_OK(cudaMemset(out_rec.p, 0, out_rec.n * sizeof(float)));
 
@@ -1070,14 +1076,14 @@ void run_output_case(OnecatStream st, const OutputCase& c) {
   for (const CallSpec& call : c.calls) {
     const int tokens = std::accumulate(call.batch.lens.begin(), call.batch.lens.end(), 0);
     const Dev<int32_t> slots(call.batch.slots), qsl(query_start(call.batch));
-    const Dev<uint8_t> ws(onecat_kda_chunk_workspace_bytes(tokens, kHeads, kWindowChunks));
+    const Dev<uint8_t> ws(onecat_kda_chunk_workspace_bytes(tokens, g_heads, kWindowChunks));
     settle();
     OnecatKdaChunkDesc d{};
     bind_inputs(d, g, call.first);
     d.ssm_state = state_chunk.p;
     d.state_slots = slots.p;
     d.query_start_loc = qsl.p;
-    d.output = out_chunk.p + static_cast<size_t>(call.first) * kInner;
+    d.output = out_chunk.p + static_cast<size_t>(call.first) * g_inner;
     d.workspace = ws.p;
     d.workspace_bytes = ws.n;
     d.num_seqs = static_cast<int32_t>(call.batch.lens.size());
@@ -1086,7 +1092,7 @@ void run_output_case(OnecatStream st, const OutputCase& c) {
     count_chunks(d, query_start(call.batch));
     CHECK(prefill_forward(d, st) == ONECAT_OK, "%s: chunked prefill: %s", c.label.c_str(), onecat_last_error());
     auto r = recurrent_desc(g, call.first, call.batch, tokens, state_rec.p, slots.p, qsl.p,
-                            out_rec.p + static_cast<size_t>(call.first) * kInner);
+                            out_rec.p + static_cast<size_t>(call.first) * g_inner);
     CHECK(onecat_kda_recurrent_forward(&r, st) == ONECAT_OK, "%s: recurrent forward: %s", c.label.c_str(),
           onecat_last_error());
     CHECK(onecat_stream_sync(st) == ONECAT_OK, "%s: sync", c.label.c_str());
@@ -1156,8 +1162,8 @@ void run_output_case(OnecatStream st, const OutputCase& c) {
   }
   for (int t = 0; t < c.in.tokens; ++t) {
     if (!skipped_row[t]) continue;
-    for (int i = 0; i < kInner; ++i) {
-      if (got_out[static_cast<size_t>(t) * kInner + i] != 0.0f) {
+    for (int i = 0; i < g_inner; ++i) {
+      if (got_out[static_cast<size_t>(t) * g_inner + i] != 0.0f) {
         CHECK(false, "%s: output row %d of a skipped sequence was written", c.label.c_str(), t);
         break;
       }
@@ -1172,6 +1178,10 @@ void test_chunk_output(OnecatStream st) {
   run_output_case(st, {"M1 1x1024, state 0", main_in, {one(1024, 0)}, 1, 0.0f});
   for (int len : {64, 127, 128, 129, 191, 1000}) {
     run_output_case(st, {"M2 1x" + std::to_string(len) + ", state 0", main_in, {one(len, 0)}, 1, 0.0f});
+  }
+  const Inputs long_in = make_inputs(2049, 9);
+  for (int len : {511, 512, 513, 1023, 1025, 2047, 2048, 2049}) {
+    run_output_case(st, {"M2 1x" + std::to_string(len) + ", state 0", long_in, {one(len, 0)}, 1, 0.0f});
   }
   run_output_case(st, {"M3 [200,64,333,70] slots 5,0,2,-1, random state", main_in,
                        {CallSpec{0, Batch{{200, 64, 333, 70}, {5, 0, 2, -1}}}}, 6, 0.1f});
@@ -1246,7 +1256,7 @@ void test_batch_invariance(OnecatStream st) {
     CHECK(prefill_forward(alone.d, st) == ONECAT_OK, "single forward: %s", onecat_last_error());
     CHECK(onecat_stream_sync(st) == ONECAT_OK, "sync");
     const auto out = alone.out.get(), state = alone.state.get();
-    const bool same_out = std::memcmp(out.data(), batch_out.data() + static_cast<size_t>(first) * kInner,
+    const bool same_out = std::memcmp(out.data(), batch_out.data() + static_cast<size_t>(first) * g_inner,
                                       out.size() * sizeof(float)) == 0;
     const bool same_state =
         std::memcmp(state.data(), batch_state.data() + sq * slot_elems, slot_elems * sizeof(float)) == 0;
@@ -1292,14 +1302,14 @@ void run_window_case(OnecatStream st, const GpuInputs& g, const char* label, con
   const int chunks = chunk_capacity(tokens);
   // A window of at least `chunks` chunks is the whole call, and sizes its workspace as that one does.
   const int past = std::numeric_limits<int>::max();
-  CHECK(onecat_kda_chunk_workspace_bytes(tokens, kHeads, past) == onecat_kda_chunk_workspace_bytes(tokens, kHeads, chunks),
+  CHECK(onecat_kda_chunk_workspace_bytes(tokens, g_heads, past) == onecat_kda_chunk_workspace_bytes(tokens, g_heads, chunks),
         "%s: a window past the call changes the workspace size", label);
   const Run whole = run_windowed(st, g, label, b, chunks, init);
   std::printf("  %s (launched for %d chunks), windows", label, chunks);
   for (int window : {1, 2, 3, 7, 16, 32, past}) {
     CHECK(window < chunks || window == past, "%s: window %d does not cut the call", label, window);
     // The workspace is the documented one of the window, not of the call.
-    CHECK(onecat_kda_chunk_workspace_bytes(tokens, kHeads, window) == expected_layout(tokens, window).total,
+    CHECK(onecat_kda_chunk_workspace_bytes(tokens, g_heads, window) == expected_layout(tokens, window).total,
           "%s: workspace_bytes of window %d is not the documented formula", label, window);
     const Run cut = run_windowed(st, g, label, b, window, init);
     const bool same_out = same_bits(cut.out, whole.out), same_state = same_bits(cut.state, whole.state);
@@ -1347,20 +1357,20 @@ constexpr double kCutRmsMax = 5e-7;
 
 // The steps [0, ends[0]), [ends[0], ends[1]), ... of one sequence in slot 0.
 Run run_in_steps(OnecatStream st, const GpuInputs& g, const std::vector<int>& ends, const std::vector<float>& init) {
-  Dev<float> state(init), out(static_cast<size_t>(ends.back()) * kInner);
+  Dev<float> state(init), out(static_cast<size_t>(ends.back()) * g_inner);
   CUDA_OK(cudaMemset(out.p, 0, out.n * sizeof(float)));
   int first = 0;
   for (int end : ends) {
     const Batch b{{end - first}, {0}};
     const Dev<int32_t> slots(b.slots), qsl(query_start(b));
-    const Dev<uint8_t> ws(onecat_kda_chunk_workspace_bytes(end - first, kHeads, kWindowChunks));
+    const Dev<uint8_t> ws(onecat_kda_chunk_workspace_bytes(end - first, g_heads, kWindowChunks));
     settle();
     OnecatKdaChunkDesc d{};
     bind_inputs(d, g, first);
     d.ssm_state = state.p;
     d.state_slots = slots.p;
     d.query_start_loc = qsl.p;
-    d.output = out.p + static_cast<size_t>(first) * kInner;
+    d.output = out.p + static_cast<size_t>(first) * g_inner;
     d.workspace = ws.p;
     d.workspace_bytes = ws.n;
     d.num_seqs = 1;
@@ -1497,7 +1507,7 @@ void test_recurrent_rest(OnecatStream st) {
   std::mt19937 rng(1357);
   std::normal_distribution<float> n(0.0f, 0.1f);
   for (auto& v : init) v = n(rng);
-  Dev<float> state_ref(init), out_ref(static_cast<size_t>(tokens) * kInner);
+  Dev<float> state_ref(init), out_ref(static_cast<size_t>(tokens) * g_inner);
   CUDA_OK(cudaMemset(out_ref.p, 0xFF, out_ref.n * sizeof(float)));
   // One plain call per sequence over tokens [from, to) of the batch.
   const auto plain = [&](size_t seq, int from, int to) {
@@ -1506,7 +1516,7 @@ void test_recurrent_rest(OnecatStream st) {
     const Dev<int32_t> slots(one.slots), qsl(query_start(one));
     settle();
     auto d = recurrent_desc(g, from, one, to - from, state_ref.p, slots.p, qsl.p,
-                            out_ref.p + static_cast<size_t>(from) * kInner);
+                            out_ref.p + static_cast<size_t>(from) * g_inner);
     CHECK(onecat_kda_recurrent_forward(&d, st) == ONECAT_OK, "plain recurrent [%d, %d): %s", from, to,
           onecat_last_error());
     CHECK(onecat_stream_sync(st) == ONECAT_OK, "sync");
@@ -1534,16 +1544,16 @@ void test_recurrent_rest(OnecatStream st) {
   for (size_t s = 0; s < batch.lens.size(); ++s) {
     const int rest_begin = starts[s] + sequence_chunks(batch.lens[s]) * kChunk;
     for (int t = starts[s]; t < starts[s + 1]; ++t) {
-      const size_t at = static_cast<size_t>(t) * kInner * sizeof(float);
+      const size_t at = static_cast<size_t>(t) * g_inner * sizeof(float);
       const auto* got_row = reinterpret_cast<const uint8_t*>(got_out.data()) + at;
       const bool is_rest = t >= rest_begin && batch.slots[s] >= 0;
       if (is_rest) {
         ++rest_rows;
         rest_wrong += std::memcmp(got_row, reinterpret_cast<const uint8_t*>(want_out.data()) + at,
-                                  kInner * sizeof(float)) == 0 ? 0 : 1;
+                                  g_inner * sizeof(float)) == 0 ? 0 : 1;
       } else {
         ++other_rows;
-        other_written += std::all_of(got_row, got_row + kInner * sizeof(float), [](uint8_t v) { return v == 0xFF; }) ? 0 : 1;
+        other_written += std::all_of(got_row, got_row + g_inner * sizeof(float), [](uint8_t v) { return v == 0xFF; }) ? 0 : 1;
       }
     }
   }
@@ -1653,16 +1663,16 @@ void test_launcher_contract(OnecatStream st) {
   output_shifted.output = static_cast<float*>(call.d.output) + 1;
   CHECK(onecat_kda_chunk_prefill_forward(&output_shifted, st) == ONECAT_ERR_INVALID_ARG,
         "output + 1 float accepted");
-  CHECK(onecat_kda_chunk_workspace_bytes(0, kHeads, 1) == 0 && onecat_kda_chunk_workspace_bytes(640, 0, 1) == 0 &&
-            onecat_kda_chunk_workspace_bytes(640, kHeads, 0) == 0,
+  CHECK(onecat_kda_chunk_workspace_bytes(0, g_heads, 1) == 0 && onecat_kda_chunk_workspace_bytes(640, 0, 1) == 0 &&
+            onecat_kda_chunk_workspace_bytes(640, g_heads, 0) == 0,
         "workspace_bytes of an empty call is not 0");
   // A call too short for a sequence of ONECAT_KDA_CHUNK_MIN_CHUNKS chunks needs no workspace. A call whose
   // sequences all have fewer chunks counts none and launches nothing (it passes without a workspace); with
   // the bounds of its token count instead it is launched and does nothing. Its tokens are the recurrent
   // kernel's either way.
   const int kBelow = ONECAT_KDA_CHUNK_MIN_CHUNKS * kChunk - 1;
-  CHECK(onecat_kda_chunk_workspace_bytes(kBelow, kHeads, 1) == 0, "a call of %d tokens asks for a workspace", kBelow);
-  CHECK(onecat_kda_chunk_workspace_bytes(kBelow + 1, kHeads, 1) > 0, "a call of %d tokens has no workspace", kBelow + 1);
+  CHECK(onecat_kda_chunk_workspace_bytes(kBelow, g_heads, 1) == 0, "a call of %d tokens asks for a workspace", kBelow);
+  CHECK(onecat_kda_chunk_workspace_bytes(kBelow + 1, g_heads, 1) > 0, "a call of %d tokens has no workspace", kBelow + 1);
   for (const bool bounds : {false, true}) {
     for (const Batch& shorts_batch : {Batch{{kBelow}, {0}}, Batch{{kBelow, kBelow, 5}, {0, 1, 2}}}) {
       ChunkCall shorts(g, 0, shorts_batch);
@@ -1719,7 +1729,7 @@ void test_launcher_contract(OnecatStream st) {
   // The rows of a window are indexed in 32 bits: a window whose num_heads * chunks * 64 rows do not fit is
   // rejected before anything is read (the buffers of `call` are far too small for this call).
   OnecatKdaChunkDesc huge = call.d;
-  huge.num_tokens = std::numeric_limits<int32_t>::max() / kHeads + kChunk;
+  huge.num_tokens = std::numeric_limits<int32_t>::max() / g_heads + kChunk;
   huge.window_chunks = std::numeric_limits<int32_t>::max();
   huge.workspace_bytes = std::numeric_limits<size_t>::max();
   CHECK(onecat_kda_chunk_prefill_forward(&huge, st) == ONECAT_ERR_INVALID_ARG &&
@@ -1728,35 +1738,18 @@ void test_launcher_contract(OnecatStream st) {
   // onecat_kda_chunk_window_chunks() is the inverse of the workspace size: the largest window that fits.
   size_t inverse_wrong = 0;
   for (int window = 1; window <= 2 * kChunk; ++window) {
-    const size_t bytes = onecat_kda_chunk_workspace_bytes(std::max(window, ONECAT_KDA_CHUNK_MIN_CHUNKS) * kChunk, kHeads, window);
-    inverse_wrong += onecat_kda_chunk_window_chunks(bytes, kHeads) == window &&
-                             onecat_kda_chunk_window_chunks(bytes - 1, kHeads) == window - 1 ? 0 : 1;
+    const size_t bytes = onecat_kda_chunk_workspace_bytes(std::max(window, ONECAT_KDA_CHUNK_MIN_CHUNKS) * kChunk, g_heads, window);
+    inverse_wrong += onecat_kda_chunk_window_chunks(bytes, g_heads) == window &&
+                             onecat_kda_chunk_window_chunks(bytes - 1, g_heads) == window - 1 ? 0 : 1;
   }
   CHECK(inverse_wrong == 0, "window_chunks() is not the largest window that fits for %zu of %d sizes", inverse_wrong,
         2 * kChunk);
-  CHECK(onecat_kda_chunk_window_chunks(0, kHeads) == 0 && onecat_kda_chunk_window_chunks(1 << 30, 0) == 0,
+  CHECK(onecat_kda_chunk_window_chunks(0, g_heads) == 0 && onecat_kda_chunk_window_chunks(1 << 30, 0) == 0,
         "window_chunks() of no workspace or no head is not 0");
   OnecatKdaChunkDesc edge = call.d;
   edge.lower_bound = -5.4f;
   CHECK(onecat_kda_chunk_prefill_forward(&edge, st) == ONECAT_OK, "lower_bound -5.4 must pass admission");
   CHECK(onecat_stream_sync(st) == ONECAT_OK, "sync");
-}
-
-// A library whose target architecture lacks the shared memory of the recurrence says so and computes
-// nothing; the caller then runs the recurrent kernel for every token.
-void test_unavailable(OnecatStream st) {
-  std::printf("[unavailable] the chunk forward is not built into this library\n");
-  const Inputs in = make_inputs(70, 3);
-  const GpuInputs g(in);
-  ChunkCall call(g, 0, Batch{{70}, {0}});
-  CHECK(onecat_kda_chunk_prefill_forward(&call.d, st) == ONECAT_ERR_UNSUPPORTED &&
-            std::strstr(onecat_last_error(), "onecat_kda_chunk_prefill_available") != nullptr,
-        "the chunk forward does not answer UNSUPPORTED: %s", onecat_last_error());
-  CHECK(onecat_stream_sync(st) == ONECAT_OK, "sync");
-  const auto out = call.out.get(), state = call.state.get();
-  CHECK(std::all_of(out.begin(), out.end(), [](float v) { return v == 0.0f; }) &&
-            std::all_of(state.begin(), state.end(), [](float v) { return v == 0.0f; }),
-        "the refused chunk forward wrote state or output");
 }
 
 // ---- 4. micro-benchmark: recurrent kernel against the chunked prefill ----
@@ -1803,13 +1796,14 @@ void bench_forwards(OnecatSession sess, OnecatStream st) {
               "counts (a captured graph), and B in windows of w chunks, every window that cuts the call, timed up and "
               "down the list (w: ms). A step without a sequence of %d full chunks counts no chunk and is the "
               "recurrent kernel alone\n",
-              kHeads, kBenchRuns, kBenchWarmup, ONECAT_KDA_CHUNK_MIN_CHUNKS);
+              g_heads, kBenchRuns, kBenchWarmup, ONECAT_KDA_CHUNK_MIN_CHUNKS);
   const int kMax = 12800;
   // One sequence from the shortest the chunk forward takes to many chunks, batches from a few long sequences
   // to many of two and of three chunks (with and without tokens behind them), steps a caller does not serve,
   // and one sequence the chunk forward takes next to many it leaves to the recurrent kernel.
   const std::pair<int, int> uniform[] = {
-      {1, 64},   {1, 127},  {1, 128},  {1, 129},  {1, 191},  {1, 192},  {1, 1024}, {1, 4096}, {1, 8687},
+      {1, 64},   {1, 127},  {1, 128},  {1, 129},  {1, 191},  {1, 192},  {1, 512},  {1, 1024}, {1, 2048},
+      {1, 4096}, {1, 8687},
       {4, 1024}, {8, 512},  {16, 256}, {16, 128}, {64, 128}, {16, 129}, {32, 129}, {63, 129}, {64, 160},
       {16, 193}, {32, 193}, {42, 193}, {64, 192}, {64, 200}, {64, 64},  {64, 127}, {2, 40}};
   std::vector<BenchShape> shapes;
@@ -1844,7 +1838,7 @@ void bench_forwards(OnecatSession sess, OnecatStream st) {
   const GpuInputs g(in);
   Dev<float> state(state_elems_per_slot() * kMaxSeqs);
   CUDA_OK(cudaMemset(state.p, 0, state.n * sizeof(float)));
-  Dev<float> out(static_cast<size_t>(kMax) * kInner);
+  Dev<float> out(static_cast<size_t>(kMax) * g_inner);
   OnecatEvent e0 = nullptr, e1 = nullptr;
   CHECK(onecat_event_create(sess, true, &e0) == ONECAT_OK && onecat_event_create(sess, true, &e1) == ONECAT_OK,
         "event create");
@@ -1949,35 +1943,32 @@ int main(int argc, char** argv) {
   cudaDeviceProp prop{};
   const int32_t device = onecat_session_device_id(sess);
   CUDA_OK(cudaGetDeviceProperties(&prop, device));
-  const bool available = onecat_kda_chunk_prefill_available() != 0;
-  std::printf("[device] %s sm_%d%d, chunk forward %s\n", prop.name, prop.major, prop.minor,
-              available ? "available" : "not available in this library");
-  if (!available) {
-    test_chunk_algebra();
-    test_oracle(st);
-    test_recurrent_rest(st);
-    test_chunk_count();
-    test_unavailable(st);
-  } else if (bench) {
-    bench_forwards(sess, st);
-  } else {
-    test_chunk_algebra();
-    test_oracle(st);
-    test_prep(st);
-    test_chunk_output(st);
-    test_batch_invariance(st);
-    test_window_invariance(st);
-    test_step_cuts(st);
-    test_graph_replay(sess, st);
-    test_recurrent_rest(st);
-    test_chunk_count();
-    test_launcher_contract(st);
+  std::printf("[device] %s sm_%d%d\n", prop.name, prop.major, prop.minor);
+  CHECK(onecat_kda_chunk_prefill_available() == 1, "the library has no chunk forward");
+  for (const int heads : kHeadCounts) {
+    set_heads(heads);
+    std::printf("[heads] %d\n", heads);
+    if (bench) {
+      bench_forwards(sess, st);
+    } else {
+      test_chunk_algebra();
+      test_oracle(st);
+      test_prep(st);
+      test_chunk_output(st);
+      test_batch_invariance(st);
+      test_window_invariance(st);
+      test_step_cuts(st);
+      test_graph_replay(sess, st);
+      test_recurrent_rest(st);
+      test_chunk_count();
+      test_launcher_contract(st);
+    }
   }
   onecat_session_destroy(sess);
   if (g_failures != 0) {
     std::fprintf(stderr, "[FAIL] test_kda_chunk: %d failed checks\n", g_failures);
     return 1;
   }
-  std::printf("[PASS] test_kda_chunk%s\n", bench && available ? " --bench" : "");
+  std::printf("[PASS] test_kda_chunk%s\n", bench ? " --bench" : "");
   return 0;
 }
