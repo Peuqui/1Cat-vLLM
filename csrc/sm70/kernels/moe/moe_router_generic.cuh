@@ -400,6 +400,90 @@ __device__ __forceinline__ void router_gen_store_warp_tile(float* s_warp_row,
   }
 }
 
+#if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750)
+// Tensor step of the generic kernel on Volta; moe_router_sm75.cuh holds the Turing one.
+struct RouterGenDual {
+  // acc1 before acc0: the member order picks the registers, and this one leaves the Volta code unchanged.
+  float acc1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float acc0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+  __device__ __forceinline__ void add(const uint4& x, const uint4& w0, const uint4& w1) {
+    router_gen_mma_8n8k4(acc0, x.x, x.y, w0.x, w0.y);
+    router_gen_mma_8n8k4(acc1, x.x, x.y, w1.x, w1.y);
+    router_gen_mma_8n8k4(acc0, x.z, x.w, w0.z, w0.w);
+    router_gen_mma_8n8k4(acc1, x.z, x.w, w1.z, w1.w);
+  }
+  // Only the Turing step splits its sums.
+  __device__ __forceinline__ void park(float*, float*, int32_t, int32_t) {}
+  __device__ __forceinline__ void store(float* tile0, float* tile1, int32_t lane, int32_t qp) {
+    router_gen_store_warp_tile(tile0, acc0, lane, qp);
+    router_gen_store_warp_tile(tile1, acc1, lane, qp);
+  }
+};
+
+struct RouterGenSingle {
+  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+  __device__ __forceinline__ void add(const uint4& x, const uint4& w) {
+    router_gen_mma_8n8k4(acc, x.x, x.y, w.x, w.y);
+    router_gen_mma_8n8k4(acc, x.z, x.w, w.z, w.w);
+  }
+  __device__ __forceinline__ void park(float*, int32_t, int32_t) {}
+  __device__ __forceinline__ void store(float* tile, int32_t lane, int32_t qp) {
+    router_gen_store_warp_tile(tile, acc, lane, qp);
+  }
+};
+#endif
+
+// The tensor loops of the generic kernel run in sections. On Turing the accumulator parks its first
+// section in front of add number park_at of a lane (every iteration adds twice): half of the adds
+// that have k groups, from 1 to max_iters. The iteration holding that boundary is a section of its
+// own between the two others, so that their loops do not test for it. Volta does not split; its
+// bounds are spelled out as tokens because a section loop or a helper call changes its code.
+
+// Loads the second half of the dual loop's step at k group kg into a1, w01 and w11, or zeroes them
+// past the last group. A macro, because a helper changes the Volta code; the Turing loop, which
+// loads from two places, wraps it in a lambda.
+#define ROUTER_GEN_LOAD_SECOND_HALF(kg)                                  \
+  if (kHiddenStatic > 0 || kg < n_groups) {                              \
+    const int32_t k_off = (kg) * 16;                                     \
+    a1 = __ldg(reinterpret_cast<const uint4*>(x_row + k_off + 8));       \
+    w01 = __ldcs(reinterpret_cast<const uint4*>(w0_row + k_off + 8));    \
+    w11 = __ldcs(reinterpret_cast<const uint4*>(w1_row + k_off + 8));    \
+  } else {                                                               \
+    a1 = make_uint4(0u, 0u, 0u, 0u);                                     \
+    w01 = a1;                                                            \
+    w11 = a1;                                                            \
+  }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+__device__ __forceinline__ int32_t router_gen_park_at(int32_t n_groups) {
+  return max(1, (n_groups + 16) >> 5);
+}
+#define ROUTER_GEN_SECTIONS _Pragma("unroll") for (int section = 0; section < 3; ++section)
+#define ROUTER_GEN_BEGIN (section == 0 ? 0 : (router_gen_park_at(n_groups) >> 1) + section - 1)
+#define ROUTER_GEN_END (section == 2 ? max_iters : (router_gen_park_at(n_groups) >> 1) + section)
+#define ROUTER_GEN_PARK (section == 1 ? router_gen_park_at(n_groups) & 1 : -1)
+// The dual loop loads both halves of a step one step ahead, in the registers the shorter Turing
+// accumulator leaves free; Volta loads the second half at the start of its step.
+#define ROUTER_GEN_AHEAD_OF_LOOP                                                          \
+  uint4 a1, w01, w11;                                                                     \
+  const auto load_second_half = [&](int32_t kg) { ROUTER_GEN_LOAD_SECOND_HALF(kg) };      \
+  load_second_half(qp_id);
+#define ROUTER_GEN_AT_STEP
+#define ROUTER_GEN_AFTER_STEP \
+  if (it + 1 < max_iters) load_second_half(kg + 32);
+#else
+#define ROUTER_GEN_AHEAD_OF_LOOP
+#define ROUTER_GEN_AT_STEP \
+  uint4 a1, w01, w11;      \
+  ROUTER_GEN_LOAD_SECOND_HALF(kg)
+#define ROUTER_GEN_AFTER_STEP
+#define ROUTER_GEN_SECTIONS
+#define ROUTER_GEN_BEGIN 0
+#define ROUTER_GEN_END max_iters
+#define ROUTER_GEN_PARK -1
+#endif
+
 // Single-launch HMMA884 fused Router Logits + SharedUp+SiLU for arbitrary
 // non-flagship shapes with (H % 16 == 0, E % 8 == 0, shared_inter % 8 == 0),
 // e.g. Flash-Next (H=2560, E=512, shared_inter=160).
@@ -423,9 +507,15 @@ __global__ __launch_bounds__(256, 4) void moe_router_shared_up_hmma_generic_kern
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid >> 5;
   const int32_t lane = tid & 31;
-  const int32_t qp = (lane >> 2) & 3;
-  const int32_t qp_id = warp * 4 + qp;
+  // A lane loads 16 values of row r from k group qp of its warp's four groups per step.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  const int32_t qp = lane & 3;  // m16n8k8: lane = 4 r + qp
+  const int32_t r = lane >> 2;
+#else
+  const int32_t qp = (lane >> 2) & 3;  // m8n8k4
   const int32_t r = (lane & 3) + ((lane & 16) ? 4 : 0);
+#endif
+  const int32_t qp_id = warp * 4 + qp;
 
   const int32_t tok_base = static_cast<int32_t>(blockIdx.y) * 8;
   const int32_t rows = min(8, num_tokens - tok_base);
@@ -450,8 +540,7 @@ __global__ __launch_bounds__(256, 4) void moe_router_shared_up_hmma_generic_kern
     const half* w1_row =
         is_shared ? (sw + static_cast<size_t>(shared_inter + col_base + r) * H)
                   : (rw + static_cast<size_t>(e0_base + 8 + r) * H);
-    float acc0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    float acc1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    RouterGenDual acc;
 
     uint4 a0, w00, w10;
     if (kHiddenStatic > 0 || qp_id < n_groups) {
@@ -464,46 +553,37 @@ __global__ __launch_bounds__(256, 4) void moe_router_shared_up_hmma_generic_kern
       w00 = a0;
       w10 = a0;
     }
+    ROUTER_GEN_AHEAD_OF_LOOP
+    ROUTER_GEN_SECTIONS
+    {
+      const int32_t park = ROUTER_GEN_PARK;
 #pragma unroll 1
-    for (int32_t it = 0; it < max_iters; ++it) {
-      const int32_t kg = it * 32 + qp_id;
-      const int32_t k_off = kg * 16;
-      uint4 a1, w01, w11;
-      if (kHiddenStatic > 0 || kg < n_groups) {
-        a1 = __ldg(reinterpret_cast<const uint4*>(x_row + k_off + 8));
-        w01 = __ldcs(reinterpret_cast<const uint4*>(w0_row + k_off + 8));
-        w11 = __ldcs(reinterpret_cast<const uint4*>(w1_row + k_off + 8));
-      } else {
-        a1 = make_uint4(0u, 0u, 0u, 0u);
-        w01 = a1;
-        w11 = a1;
-      }
-      router_gen_mma_8n8k4(acc0, a0.x, a0.y, w00.x, w00.y);
-      router_gen_mma_8n8k4(acc1, a0.x, a0.y, w10.x, w10.y);
-      router_gen_mma_8n8k4(acc0, a0.z, a0.w, w00.z, w00.w);
-      router_gen_mma_8n8k4(acc1, a0.z, a0.w, w10.z, w10.w);
+      for (int32_t it = ROUTER_GEN_BEGIN; it < ROUTER_GEN_END; ++it) {
+        const int32_t kg = it * 32 + qp_id;
+        ROUTER_GEN_AT_STEP
+        if (park == 0) acc.park(s_p0[warp], s_p1[warp], lane, qp);
+        acc.add(a0, w00, w10);
 
-      if (it + 1 < max_iters) {
-        const int32_t kg_n = kg + 32;
-        if (kHiddenStatic > 0 || kg_n < n_groups) {
-          const int32_t k_off_n = kg_n * 16;
-          a0 = __ldg(reinterpret_cast<const uint4*>(x_row + k_off_n));
-          w00 = __ldcs(reinterpret_cast<const uint4*>(w0_row + k_off_n));
-          w10 = __ldcs(reinterpret_cast<const uint4*>(w1_row + k_off_n));
-        } else {
-          a0 = make_uint4(0u, 0u, 0u, 0u);
-          w00 = a0;
-          w10 = a0;
+        if (it + 1 < max_iters) {
+          const int32_t kg_n = kg + 32;
+          if (kHiddenStatic > 0 || kg_n < n_groups) {
+            const int32_t k_off_n = kg_n * 16;
+            a0 = __ldg(reinterpret_cast<const uint4*>(x_row + k_off_n));
+            w00 = __ldcs(reinterpret_cast<const uint4*>(w0_row + k_off_n));
+            w10 = __ldcs(reinterpret_cast<const uint4*>(w1_row + k_off_n));
+          } else {
+            a0 = make_uint4(0u, 0u, 0u, 0u);
+            w00 = a0;
+            w10 = a0;
+          }
         }
+        if (park == 1) acc.park(s_p0[warp], s_p1[warp], lane, qp);
+        acc.add(a1, w01, w11);
+        ROUTER_GEN_AFTER_STEP
       }
-      router_gen_mma_8n8k4(acc0, a1.x, a1.y, w01.x, w01.y);
-      router_gen_mma_8n8k4(acc1, a1.x, a1.y, w11.x, w11.y);
-      router_gen_mma_8n8k4(acc0, a1.z, a1.w, w01.z, w01.w);
-      router_gen_mma_8n8k4(acc1, a1.z, a1.w, w11.z, w11.w);
     }
 
-    router_gen_store_warp_tile(s_p0[warp], acc0, lane, qp);
-    router_gen_store_warp_tile(s_p1[warp], acc1, lane, qp);
+    acc.store(s_p0[warp], s_p1[warp], lane, qp);
     __syncthreads();
 
     const int32_t elem = tid >> 2;
@@ -537,7 +617,7 @@ __global__ __launch_bounds__(256, 4) void moe_router_shared_up_hmma_generic_kern
   const int32_t e_base = (pair_ctas * 2 + sidx) * 8;
   if (e_base >= num_experts) return;
   const half* w_row = rw + static_cast<size_t>(e_base + r) * H;
-  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  RouterGenSingle acc;
 
   uint4 a0, a1, b0, b1;
   if (kHiddenStatic > 0 || qp_id < n_groups) {
@@ -552,30 +632,34 @@ __global__ __launch_bounds__(256, 4) void moe_router_shared_up_hmma_generic_kern
     b0 = a0;
     b1 = a0;
   }
+  ROUTER_GEN_SECTIONS
+  {
+    const int32_t park = ROUTER_GEN_PARK;
 #pragma unroll 1
-  for (int32_t it = 0; it < max_iters; ++it) {
-    uint4 a0_n = make_uint4(0u, 0u, 0u, 0u), a1_n = a0_n, b0_n = a0_n,
-          b1_n = a0_n;
-    if (it + 1 < max_iters) {
-      const int32_t kg_n = (it + 1) * 32 + qp_id;
-      if (kHiddenStatic > 0 || kg_n < n_groups) {
-        const int32_t k_off_n = kg_n * 16;
-        a0_n = __ldg(reinterpret_cast<const uint4*>(x_row + k_off_n));
-        a1_n = __ldg(reinterpret_cast<const uint4*>(x_row + k_off_n + 8));
-        b0_n = __ldcs(reinterpret_cast<const uint4*>(w_row + k_off_n));
-        b1_n = __ldcs(reinterpret_cast<const uint4*>(w_row + k_off_n + 8));
+    for (int32_t it = ROUTER_GEN_BEGIN; it < ROUTER_GEN_END; ++it) {
+      uint4 a0_n = make_uint4(0u, 0u, 0u, 0u), a1_n = a0_n, b0_n = a0_n,
+            b1_n = a0_n;
+      if (it + 1 < max_iters) {
+        const int32_t kg_n = (it + 1) * 32 + qp_id;
+        if (kHiddenStatic > 0 || kg_n < n_groups) {
+          const int32_t k_off_n = kg_n * 16;
+          a0_n = __ldg(reinterpret_cast<const uint4*>(x_row + k_off_n));
+          a1_n = __ldg(reinterpret_cast<const uint4*>(x_row + k_off_n + 8));
+          b0_n = __ldcs(reinterpret_cast<const uint4*>(w_row + k_off_n));
+          b1_n = __ldcs(reinterpret_cast<const uint4*>(w_row + k_off_n + 8));
+        }
       }
+      if (park == 0) acc.park(s_p0[warp], lane, qp);
+      acc.add(a0, b0);
+      if (park == 1) acc.park(s_p0[warp], lane, qp);
+      acc.add(a1, b1);
+      a0 = a0_n;
+      a1 = a1_n;
+      b0 = b0_n;
+      b1 = b1_n;
     }
-    router_gen_mma_8n8k4(acc, a0.x, a0.y, b0.x, b0.y);
-    router_gen_mma_8n8k4(acc, a0.z, a0.w, b0.z, b0.w);
-    router_gen_mma_8n8k4(acc, a1.x, a1.y, b1.x, b1.y);
-    router_gen_mma_8n8k4(acc, a1.z, a1.w, b1.z, b1.w);
-    a0 = a0_n;
-    a1 = a1_n;
-    b0 = b0_n;
-    b1 = b1_n;
   }
-  router_gen_store_warp_tile(s_p0[warp], acc, lane, qp);
+  acc.store(s_p0[warp], lane, qp);
   __syncthreads();
 
   const int32_t elem = tid >> 2;

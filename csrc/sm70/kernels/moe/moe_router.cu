@@ -9,6 +9,7 @@
 
 #include "../common/sm70_common.cuh"
 #include "../common/target_arch.hpp"
+#include "moe_router_sm75.cuh"
 
 #include <algorithm>
 #include <cstdint>
@@ -84,8 +85,8 @@ __device__ __forceinline__ int rsp_atom_add_acq_rel(int* p, int v) {
   return r;
 }
 
-__device__ __forceinline__ void rsp_mma_k16(float acc[8], uint4 a, uint4 b,
-                                            uint4 lo, uint4 hi) {
+[[maybe_unused]] __device__ __forceinline__ void rsp_mma_k16(float acc[8], uint4 a, uint4 b,
+                                                             uint4 lo, uint4 hi) {
   ROUTER_MMA_8N8K4(acc, a.x, a.y, lo.x, lo.y);
   ROUTER_MMA_8N8K4(acc, a.z, a.w, lo.z, lo.w);
   ROUTER_MMA_8N8K4(acc, b.x, b.y, hi.x, hi.y);
@@ -455,14 +456,14 @@ __global__ __launch_bounds__(256, 4) void skinny_moe_router_80cta_m8_kernel(
     half* __restrict__ shared_out, float* __restrict__ weights,
     int* __restrict__ perm, int* __restrict__ gids, int* __restrict__ goff,
     int m, RouterScratch* __restrict__ scratch) {
-  constexpr int K = 2048;
+  [[maybe_unused]] constexpr int K = 2048;
   constexpr int HALF_TILES = kInter / 32;
   constexpr int ROUTER_N = 256;
   constexpr int kGroups = 128;
   constexpr int kSplitGroups = 16;
-  constexpr int kQuadGroups = 4;
-  constexpr int kQuadK = 512;
-  constexpr int kRQuadGroups = 32;
+  [[maybe_unused]] constexpr int kQuadGroups = 4;
+  [[maybe_unused]] constexpr int kQuadK = 512;
+  [[maybe_unused]] constexpr int kRQuadGroups = 32;
 
   __shared__ __align__(16) union {
     struct {
@@ -483,14 +484,20 @@ __global__ __launch_bounds__(256, 4) void skinny_moe_router_80cta_m8_kernel(
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const int q_split = (lane >> 2) & 3;
+  [[maybe_unused]] const int q_split = (lane >> 2) & 3;
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
-  const int safe_r = (r < m) ? r : 0;
+  [[maybe_unused]] const int safe_r = (r < m) ? r : 0;
 
   if (blockIdx.x < 64) {
     const int col_tile = static_cast<int>(blockIdx.x) & 31;
     const int kh = static_cast<int>(blockIdx.x) >> 5;
     const int g_begin = kh * 16 + warp * 2;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    const int g = lane >> 2, t = lane & 3;
+    float c[4] = {};
+    rsp_sm75_router_rows<2, true>(c, x, rw, col_tile, g_begin, 0, m, g, t);
+    rsp_sm75_put_cols(&sm.gemm.g[warp][0][0], c[0], c[1], g, t);
+#else
     const half* x_row = x + static_cast<size_t>(safe_r) * K + q_split * kQuadK;
     const half* p0 =
         rw + (col_tile * kRQuadGroups * 64 + g_begin * 64 + q_split * 8 + r) * 8;
@@ -520,6 +527,7 @@ __global__ __launch_bounds__(256, 4) void skinny_moe_router_80cta_m8_kernel(
       v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 8));
       if (q_split == 0) sm.gemm.g[warp][rr][cc] = v;
     }
+#endif
     sm.plan.counts[tid] = 0;
     __syncthreads();
 
@@ -656,6 +664,17 @@ __global__ __launch_bounds__(256, 4) void skinny_moe_router_80cta_m8_kernel(
     const int su_idx = static_cast<int>(blockIdx.x) - 64;
     const int tile = su_idx >> 2;
     const int target_quad = su_idx & 3;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    const int g = lane >> 2, t = lane & 3;
+    const int g_first = warp * kSplitGroups;
+    const uint4* sw4 = reinterpret_cast<const uint4*>(sw) + target_quad * 8 + g;
+    float c[4] = {};
+    rsp_sm75_shared_m8(c, x, sw4 + (static_cast<size_t>(tile) * kGroups + g_first) * 64,
+                       sw4 + (static_cast<size_t>(tile + HALF_TILES) * kGroups + g_first) * 64,
+                       g_first, m, g, t);
+    rsp_sm75_put_rows(&sm.gemm.g[warp][0][0], c[0], c[1], g, t);
+    rsp_sm75_put_rows(&sm.gemm.u[warp][0][0], c[2], c[3], g, t);
+#else
     const int col = target_quad * 8 + r;
     const half* x_row = x + static_cast<size_t>(safe_r) * K;
     float acc_g[8] = {}, acc_u[8] = {};
@@ -719,6 +738,7 @@ __global__ __launch_bounds__(256, 4) void skinny_moe_router_80cta_m8_kernel(
         sm.gemm.u[warp][rr][cc] = vu;
       }
     }
+#endif
     __syncthreads();
     if (tid < 64) {
       const int rr_t = tid >> 3, cc_t = tid & 7;
@@ -764,6 +784,10 @@ void skinny_moe_router_shared_up_plan_m64_kernel(
   constexpr int kRQuadGroups = kQuadK / 16;       // 32
   constexpr int kRWarpGroups = kRQuadGroups / 8;  // 4
   constexpr int kRowTile = Groups * 8;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  // More than two blocks per SM leave a thread 80 registers: read half a k group at a time there.
+  constexpr int kSm75Step = MinBlocks > 2 ? kRspChunks / 2 : kRspChunks;
+#endif
 
   __shared__ union {
     struct {
@@ -785,7 +809,7 @@ void skinny_moe_router_shared_up_plan_m64_kernel(
   const int lane = tid & 31;
   const int q_split = (lane >> 2) & 3;
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
-  const int base = lane & ~12;
+  [[maybe_unused]] const int base = lane & ~12;
   const int row_stride = static_cast<int>(gridDim.y) * kRowTile;
 
   if (blockIdx.x < 32) {
@@ -793,6 +817,13 @@ void skinny_moe_router_shared_up_plan_m64_kernel(
     const int g_begin = warp * kRWarpGroups;
     for (int row_base = static_cast<int>(blockIdx.y) * kRowTile; row_base < m;
          row_base += row_stride) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+      static_assert(Groups == 2, "one instruction covers two blocks of 8 rows");
+      const int g = lane >> 2, t = lane & 3;
+      float c[4] = {};
+      rsp_sm75_router_rows<kRWarpGroups, DoPlan, kSm75Step>(c, x, rw, col_tile, g_begin, row_base,
+                                                            m, g, t);
+#else
       float acc[Groups][8] = {};
 #pragma unroll
       for (int kg = 0; kg < kRWarpGroups; ++kg) {
@@ -817,10 +848,14 @@ void skinny_moe_router_shared_up_plan_m64_kernel(
           rsp_mma_k16(acc[p], a, b, lo, hi);
         }
       }
+#endif
 #pragma unroll
       for (int p = 0; p < Groups; ++p) {
         const int gm = min(8, m - (row_base + p * 8));
         if (gm <= 0) break;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+        rsp_sm75_put_cols(&sm.gemm.g[warp][0][0], c[2 * p], c[2 * p + 1], g, t);
+#else
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
           const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
@@ -833,6 +868,7 @@ void skinny_moe_router_shared_up_plan_m64_kernel(
           }
           if (q_split == 0) sm.gemm.g[warp][rr][cc] = value;
         }
+#endif
         __syncthreads();
         if (tid < 64) {
           const int rr = tid >> 3, cc = tid & 7;
@@ -954,10 +990,20 @@ void skinny_moe_router_shared_up_plan_m64_kernel(
     const int su_idx = static_cast<int>(blockIdx.x) - 32;
     const int tile = su_idx >> 2;
     const int target_quad = su_idx & 3;
-    const int col = target_quad * 8 + r;
-    const int g_begin = warp * kSplitGroups + q_split * kQuadGroups;
+    [[maybe_unused]] const int col = target_quad * 8 + r;
+    [[maybe_unused]] const int g_begin = warp * kSplitGroups + q_split * kQuadGroups;
     for (int row_base = static_cast<int>(blockIdx.y) * kRowTile; row_base < m;
          row_base += row_stride) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+      const int g = lane >> 2, t = lane & 3;
+      const int g_first = warp * kSplitGroups;
+      const uint4* sw4 = reinterpret_cast<const uint4*>(sw) + target_quad * 8 + g;
+      float c[Groups][4] = {};
+      rsp_sm75_shared_rows<Groups, DoPlan, kSm75Step>(
+          c, x, sw4 + (static_cast<size_t>(tile) * kGroups + g_first) * 64,
+          sw4 + (static_cast<size_t>(tile + HALF_TILES) * kGroups + g_first) * 64, g_first,
+          row_base, m, g, t);
+#else
       float acc_g[Groups][8] = {};
       float acc_u[Groups][8] = {};
 #pragma unroll
@@ -993,10 +1039,15 @@ void skinny_moe_router_shared_up_plan_m64_kernel(
           rsp_mma_k16(acc_u[p], a, b, lo_u, hi_u);
         }
       }
+#endif
 #pragma unroll
       for (int p = 0; p < Groups; ++p) {
         const int gm = min(8, m - (row_base + p * 8));
         if (gm <= 0) break;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+        rsp_sm75_put_rows(&sm.gemm.g[warp][0][0], c[p][0], c[p][1], g, t);
+        rsp_sm75_put_rows(&sm.gemm.u[warp][0][0], c[p][2], c[p][3], g, t);
+#else
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
           const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
@@ -1015,6 +1066,7 @@ void skinny_moe_router_shared_up_plan_m64_kernel(
             sm.gemm.u[warp][rr][cc] = vu;
           }
         }
+#endif
         __syncthreads();
         if (tid < 64) {
           const int rr_t = tid >> 3, cc_t = tid & 7;
@@ -1331,8 +1383,11 @@ OnecatStatus onecat_moe_router_plan_shared_up(
     const int32_t sh_blocks = shared_inter >> 3;
     const int32_t rt_tiles = num_experts >> 3;
     const int32_t raw_ctas = sh_blocks + rt_tiles;
+    int32_t sms = 0;
+    st = onecat::detail::device_sm_count(onecat::detail::unwrap_stream_device(stream), &sms);
+    if (st != ONECAT_OK) return st;
     const int32_t pair_ctas =
-        (raw_ctas > 80) ? std::min(rt_tiles >> 1, raw_ctas - 80) : 0;
+        (raw_ctas > sms) ? std::min(rt_tiles >> 1, raw_ctas - sms) : 0;
     const dim3 fused_grid(static_cast<unsigned>(raw_ctas - pair_ctas),
                           static_cast<unsigned>(ceil_div(num_tokens, 8)));
     if (hidden_size == 2560) {

@@ -26,7 +26,7 @@ void skinny_moe_router_shared_up_gemm_m512_kernel(
   constexpr int kQuadGroups = kSplitGroups / 4;
   constexpr int kRQuadGroups = kGroups / 4;
   constexpr int kRWarpGroups = kRQuadGroups / 8;
-  constexpr int kQuadK = K / 4;
+  [[maybe_unused]] constexpr int kQuadK = K / 4;
   constexpr int kRowTile = Groups * 8;
 
   __shared__ struct {
@@ -39,7 +39,7 @@ void skinny_moe_router_shared_up_gemm_m512_kernel(
   const int lane = tid & 31;
   const int q_split = (lane >> 2) & 3;
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
-  const int base = lane & ~12;
+  [[maybe_unused]] const int base = lane & ~12;
   const int row_stride = static_cast<int>(gridDim.y) * kRowTile;
 
   if (blockIdx.x < 32) {
@@ -47,6 +47,12 @@ void skinny_moe_router_shared_up_gemm_m512_kernel(
     const int g_begin = warp * kRWarpGroups;
     for (int row_base = static_cast<int>(blockIdx.y) * kRowTile; row_base < m;
          row_base += row_stride) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+      static_assert(Groups == 2, "one instruction covers two blocks of 8 rows");
+      const int g = lane >> 2, t = lane & 3;
+      float c[4] = {};
+      rsp_sm75_router_rows<kRWarpGroups, false>(c, x, rw, col_tile, g_begin, row_base, m, g, t);
+#else
       float acc[Groups][8] = {};
 #pragma unroll
       for (int kg = 0; kg < kRWarpGroups; ++kg) {
@@ -71,10 +77,14 @@ void skinny_moe_router_shared_up_gemm_m512_kernel(
           ROUTER_MMA_8N8K4(acc[p], b.z, b.w, hi.z, hi.w);
         }
       }
+#endif
 #pragma unroll
       for (int p = 0; p < Groups; ++p) {
         const int gm = min(8, m - (row_base + p * 8));
         if (gm <= 0) break;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+        rsp_sm75_put_cols(&sm.g[warp][0][0], c[2 * p], c[2 * p + 1], g, t);
+#else
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
           const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
@@ -87,6 +97,7 @@ void skinny_moe_router_shared_up_gemm_m512_kernel(
           }
           if (q_split == 0) sm.g[warp][rr][cc] = value;
         }
+#endif
         __syncthreads();
         if (tid < 64) {
           const int rr = tid >> 3, cc = tid & 7;
@@ -105,10 +116,20 @@ void skinny_moe_router_shared_up_gemm_m512_kernel(
     const int su_idx = static_cast<int>(blockIdx.x) - 32;
     const int tile = su_idx >> 2;
     const int target_quad = su_idx & 3;
-    const int col = target_quad * 8 + r;
-    const int g_begin = warp * kSplitGroups + q_split * kQuadGroups;
+    [[maybe_unused]] const int col = target_quad * 8 + r;
+    [[maybe_unused]] const int g_begin = warp * kSplitGroups + q_split * kQuadGroups;
     for (int row_base = static_cast<int>(blockIdx.y) * kRowTile; row_base < m;
          row_base += row_stride) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+      const int g = lane >> 2, t = lane & 3;
+      const int g_first = warp * kSplitGroups;
+      const uint4* sw4 = reinterpret_cast<const uint4*>(sw) + target_quad * 8 + g;
+      float c[Groups][4] = {};
+      rsp_sm75_shared_rows<Groups, false>(
+          c, x, sw4 + (static_cast<size_t>(tile) * kGroups + g_first) * 64,
+          sw4 + (static_cast<size_t>(tile + HALF_TILES) * kGroups + g_first) * 64, g_first,
+          row_base, m, g, t);
+#else
       float acc_g[Groups][8] = {};
       float acc_u[Groups][8] = {};
 #pragma unroll
@@ -141,10 +162,15 @@ void skinny_moe_router_shared_up_gemm_m512_kernel(
           ROUTER_MMA_8N8K4(acc_u[p], b.z, b.w, hi_u.z, hi_u.w);
         }
       }
+#endif
 #pragma unroll
       for (int p = 0; p < Groups; ++p) {
         const int gm = min(8, m - (row_base + p * 8));
         if (gm <= 0) break;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+        rsp_sm75_put_rows(&sm.g[warp][0][0], c[p][0], c[p][1], g, t);
+        rsp_sm75_put_rows(&sm.u[warp][0][0], c[p][2], c[p][3], g, t);
+#else
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
           const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
@@ -163,6 +189,7 @@ void skinny_moe_router_shared_up_gemm_m512_kernel(
             sm.u[warp][rr][cc] = vu;
           }
         }
+#endif
         __syncthreads();
         if (tid < 64) {
           const int rr_t = tid >> 3, cc_t = tid & 7;
