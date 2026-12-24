@@ -341,7 +341,7 @@ pub fn backend_mismatch(backend: &BackendInfo, card: &DeviceInfo) -> Option<Stri
     if backend.min_sm == 0 && backend.max_sm == 0 {
         return None;
     }
-    let sm = u32::try_from(card.sm_major * 10 + card.sm_minor).ok()?;
+    let sm = card.sm_major.max(0) as u32 * 10 + card.sm_minor.max(0) as u32;
     if (backend.min_sm..=backend.max_sm).contains(&sm) {
         return None;
     }
