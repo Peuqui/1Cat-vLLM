@@ -90,6 +90,18 @@ inline bool fp8_tc_scale_words(const OnecatGemmFp8Desc* desc) {
          (reinterpret_cast<uintptr_t>(desc->weight_scales) & 3u) == 0u;
 }
 
+// Turing: whether every step of a call loads the scales of a weight row in one
+// access, a word of E8M0 bytes (fp8_tc_scale_words) or, for FP32 scales of 32-K
+// blocks, a vector of the four of a step (two of half a step): whole steps, so
+// that every row holds a multiple of four scales and no vector reaches past
+// it, and a scale base on a 16-byte boundary.
+inline bool fp8_tc_sm75_wide_scales(const OnecatGemmFp8Desc* desc,
+                                    int block_k) {
+  if (desc->layout == ONECAT_LAYOUT_FP8_MX32) return fp8_tc_scale_words(desc);
+  return block_k == kFp8TcKBlock && desc->k % kFp8TcStepK == 0 &&
+         (reinterpret_cast<uintptr_t>(desc->weight_scales) & 15u) == 0u;
+}
+
 // Whether the tensor-core GEMM reads a call: one of the row-major layouts, the
 // sizes above and 16-byte aligned codes and input (the kernel loads 16-byte
 // vectors). `block_k` is the resolved block size of the call. Everything else

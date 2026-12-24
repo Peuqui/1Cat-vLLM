@@ -19,6 +19,8 @@
 //    [16t, 16t + 16) of a 64-K pair of blocks in one load, four lanes read 64
 //    contiguous bytes of a row; the two halves of the load are two MMA groups
 //    that each span the pair.
+//  * wide scales (fp8_tc_sm75_wide_scales): narrow loads of the codes, the
+//    scales of a weight row and step in one access.
 // The K loop advances in whole 128-K steps without a mask; what K leaves
 // behind the last whole step is one tail step with narrow loads, in which a
 // lane behind the end of K loads nothing (K ends on a 16-K chunk, so the last
@@ -74,9 +76,12 @@ __device__ __forceinline__ void mma_block(float (&block)[4],
   mma_m16n8k8_f16_f32(block, row_g.pair[3], row_g8.pair[3], x.w);
 }
 
-// The factors of the `Blocks` groups of a stage for one weight row: FP32 or
-// single E8M0 scales are converted as they are loaded.
-template <typename ScaleT, int Blocks, bool kWords>
+// What the whole steps of a kernel load wide (see the head).
+enum class WideLoad { kNone, kCodes, kScales };
+
+// The factors of the `Blocks` groups of a stage for one weight row: single
+// scales, converted as they are loaded.
+template <typename ScaleT, int Blocks, bool kWideScales>
 struct StageFactors {
   float value[Blocks];
 
@@ -93,7 +98,7 @@ struct StageFactors<uint8_t, Blocks, true> {
   static_assert(Blocks == kBlocksPerStep);
   uint32_t word;
 
-  __device__ __forceinline__ void load_word(const uint8_t* row, int kb) {
+  __device__ __forceinline__ void load_step(const uint8_t* row, int kb) {
     word = __ldg(reinterpret_cast<const uint32_t*>(row + kb));
   }
   __device__ __forceinline__ float operator[](int u) const {
@@ -101,13 +106,34 @@ struct StageFactors<uint8_t, Blocks, true> {
   }
 };
 
-// Warps: warps splitting K; TokenGroups: 8-token groups per CTA; kWide: wide
-// loads in the whole steps, of the codes for FP32 scales (see the head; needs a
-// scale per 64 K or more) and of the scales for E8M0 (needs
-// fp8_tc_scale_words); ScaleT: float or uint8_t (E8M0). `scales` is the grid
-// with `scale_cols` columns, a scale row per `block_n` weight rows; `kb_shift`
-// as fp8_tc_kb_shift.
-template <int Warps, int TokenGroups, bool kWide, typename ScaleT>
+// The FP32 scales of the 32-K blocks of a stage as one vector.
+template <int Blocks>
+struct StageFactors<float, Blocks, true> {
+  static_assert(Blocks == 2 || Blocks == 4);
+  float value[Blocks];
+
+  __device__ __forceinline__ void load_step(const float* row, int kb) {
+    if constexpr (Blocks == 4) {
+      const float4 s = __ldg(reinterpret_cast<const float4*>(row + kb));
+      value[0] = s.x * kFp8UnscaledGain;
+      value[1] = s.y * kFp8UnscaledGain;
+      value[2] = s.z * kFp8UnscaledGain;
+      value[3] = s.w * kFp8UnscaledGain;
+    } else {
+      const float2 s = __ldg(reinterpret_cast<const float2*>(row + kb));
+      value[0] = s.x * kFp8UnscaledGain;
+      value[1] = s.y * kFp8UnscaledGain;
+    }
+  }
+  __device__ __forceinline__ float operator[](int u) const { return value[u]; }
+};
+
+// Warps: warps splitting K; TokenGroups: 8-token groups per CTA; kWide: what
+// the whole steps load wide, the codes (FP32 scales, which need a scale per
+// 64 K or more) or the scales (needs fp8_tc_sm75_wide_scales); ScaleT: float
+// or uint8_t (E8M0). `scales` is the grid with `scale_cols` columns, a scale
+// row per `block_n` weight rows; `kb_shift` as fp8_tc_kb_shift.
+template <int Warps, int TokenGroups, WideLoad kWide, typename ScaleT>
 __global__ __launch_bounds__(Warps * 32, kFp8TcSm75WarpsPerSm / Warps) void
 fp8_block_tc_sm75_kernel(const uint8_t* __restrict__ codes,
                          const ScaleT* __restrict__ scales,
@@ -122,8 +148,9 @@ fp8_block_tc_sm75_kernel(const uint8_t* __restrict__ codes,
   // the registers of the other half (128 per thread under the launch bounds).
   // The groups of a step are summed in the same order either way. Scale words
   // leave the registers for the whole step.
-  constexpr bool kScaleWords = kWide && std::is_same_v<ScaleT, uint8_t>;
-  constexpr bool kWideCodes = kWide && !kScaleWords;
+  constexpr bool kWideCodes = kWide == WideLoad::kCodes;
+  constexpr bool kWideScales = kWide == WideLoad::kScales;
+  constexpr bool kScaleWords = kWideScales && std::is_same_v<ScaleT, uint8_t>;
   constexpr int kStageBlocks =
       kScaleWords ? kBlocksPerStep : kBlocksPerStep / TokenGroups;
   __shared__ float partials[Warps][kTokens][kRows + 1];
@@ -177,12 +204,12 @@ fp8_block_tc_sm75_kernel(const uint8_t* __restrict__ codes,
     // load stays zero.
     struct Stage {
       uint2 q_lo[kStageBlocks], q_hi[kStageBlocks];
-      StageFactors<ScaleT, kStageBlocks, kScaleWords> f_lo, f_hi;
+      StageFactors<ScaleT, kStageBlocks, kWideScales> f_lo, f_hi;
     };
     auto load_stage = [&](Stage& stage, int kb) {
-      if constexpr (kScaleWords) {  // no tail step
-        stage.f_lo.load_word(s_lo, kb);
-        stage.f_hi.load_word(s_hi, kb);
+      if constexpr (kWideScales) {  // no tail step
+        stage.f_lo.load_step(s_lo, kb);
+        stage.f_hi.load_step(s_hi, kb);
 #pragma unroll
         for (int u = 0; u < kStageBlocks; ++u) {
           const int at = 4 * (kb + u) + t;
@@ -242,7 +269,7 @@ fp8_block_tc_sm75_kernel(const uint8_t* __restrict__ codes,
         // Wide: the two 8-K halves of lane t's 16 K of a pair are adjacent.
         const int wide_at = 8 * (block >> 1) + 2 * t + (block & 1);
         const int narrow_at = 4 * block + t;
-        const bool whole = kScaleWords || kb < whole_blocks;
+        const bool whole = kWideScales || kb < whole_blocks;
         const int at = (kWideCodes && whole) ? wide_at : narrow_at;
         const bool lane_in_k = whole || 8 * narrow_at < k;
 #pragma unroll
@@ -321,7 +348,7 @@ fp8_block_tc_sm75_kernel(const uint8_t* __restrict__ codes,
   }
 }
 
-template <int Warps, int TokenGroups, bool kWide, typename ScaleT>
+template <int Warps, int TokenGroups, WideLoad kWide, typename ScaleT>
 OnecatStatus launch_variant(const OnecatGemmFp8Desc* desc, int block_n,
                             int block_k, int sm_count, cudaStream_t stream) {
   const int token_columns =
@@ -342,17 +369,34 @@ OnecatStatus launch_variant(const OnecatGemmFp8Desc* desc, int block_n,
   return onecat::sm70::check_kernel_launch("fp8_block_tc_sm75_kernel");
 }
 
-// Byte scales cover 32 K each: never wide loads of the codes, but the scales of
-// a step as one word where they allow it.
+// Wide loads of the codes need FP32 scales of 64 K or more; byte scales cover
+// 32 K each. The other calls load the scales of a step wide where they can, but
+// FP32 scales with two token groups only on a grid of more than two tiles per
+// SM: on smaller grids the vectors of half a step took up to 6 % longer than
+// single scales.
 template <int Warps, int TokenGroups, typename ScaleT>
 OnecatStatus launch_by_loads(const OnecatGemmFp8Desc* desc, int block_n,
-                             int block_k, int sm_count, bool wide_loads,
+                             int block_k, int sm_count, bool wide_codes,
                              cudaStream_t stream) {
-  if (std::is_same_v<ScaleT, uint8_t> ? fp8_tc_scale_words(desc) : wide_loads) {
-    return launch_variant<Warps, TokenGroups, true, ScaleT>(
-        desc, block_n, block_k, sm_count, stream);
+  if constexpr (std::is_same_v<ScaleT, float>) {
+    if (wide_codes) {
+      return launch_variant<Warps, TokenGroups, WideLoad::kCodes, ScaleT>(
+          desc, block_n, block_k, sm_count, stream);
+    }
   }
-  return launch_variant<Warps, TokenGroups, false, ScaleT>(
+  // Grids that large run with 4 warps, so 8 warps and two token groups of FP32
+  // scales need no kernel with wide scales.
+  if constexpr (std::is_same_v<ScaleT, uint8_t> || Warps == 4 ||
+                TokenGroups == 1) {
+    const bool vectors_pay =
+        std::is_same_v<ScaleT, uint8_t> || TokenGroups == 1 ||
+        fp8_tc_sm75_tiles(desc->n) > kFp8TcSm75WaveTilesPerSm * sm_count;
+    if (vectors_pay && fp8_tc_sm75_wide_scales(desc, block_k)) {
+      return launch_variant<Warps, TokenGroups, WideLoad::kScales, ScaleT>(
+          desc, block_n, block_k, sm_count, stream);
+    }
+  }
+  return launch_variant<Warps, TokenGroups, WideLoad::kNone, ScaleT>(
       desc, block_n, block_k, sm_count, stream);
 }
 
