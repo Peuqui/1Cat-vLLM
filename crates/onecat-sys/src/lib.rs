@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1CatRT V2 — Safe RAII wrappers around native lib1cat_<arch>.so C ABI.
 
+pub mod compiled;
 pub mod ffi;
 pub(crate) mod loader;
 pub mod os;
@@ -9,56 +10,62 @@ pub mod os;
 use std::ffi::{CStr, CString, c_void};
 use std::ptr;
 
-pub use loader::library_for_capability;
-
+pub use compiled::{
+    CompiledBackendInfo, CompiledCreateParams, CompiledDpBatch, CompiledKvTransfer, CompiledRunner,
+    CompiledStepOutcome, CompiledStepRequest,
+};
 pub use ffi::{
     ONECAT_ABI_VERSION, ONECAT_NCCL_ID_BYTES, OnecatAbiLayoutEntry, OnecatAttnResStackDesc,
     OnecatAudioConv1dDesc, OnecatAudioConvTranspose1dDesc, OnecatBackendCaps, OnecatBackendInfo,
     OnecatBoundedLmHeadDesc, OnecatC2PoolNormDesc, OnecatCommMoeRouteSumRmsNormDesc,
     OnecatCommRmsNormDesc, OnecatCommSandwichNormDesc, OnecatCommSegmentRmsDesc,
-    OnecatCommWideResDesc, OnecatConcat5WayDesc, OnecatDcpLseCombineDesc, OnecatDcpMqaKvWriteDesc,
-    OnecatDcpPagedLseDesc, OnecatDcpSlotMapDesc, OnecatDcpTokenSparseMqaDesc,
-    OnecatDecodeRingAdvanceDesc, OnecatDenseLinearExDesc, OnecatDequantNvfp4Desc,
-    OnecatDequantWna16Desc, OnecatDeviceInfo, OnecatDsaIndexerPrepDesc, OnecatDtype,
-    OnecatGdnSplitDesc, OnecatGdnStepDesc, OnecatGdnVerify3In1Desc, OnecatGdpStepDesc,
-    OnecatGemmBf16Desc, OnecatGemmFp8Desc, OnecatGemmFp16Desc, OnecatGemmFp16HmmaDesc,
-    OnecatGemmFp16M8PackedDesc, OnecatGemmFp16MultiDesc, OnecatGemmGgufDesc,
-    OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc, OnecatGgmlType,
-    OnecatHc1HopDesc, OnecatHcCollapseExpandDesc, OnecatHcCombineDesc, OnecatHcMixesDesc,
-    OnecatHcNormDesc, OnecatHcPack1HopDesc, OnecatHcPeerReduceDesc, OnecatHcPeerUpMixDesc,
-    OnecatHcTransitionDesc, OnecatKvClipNormWriteDesc, OnecatKvCodec, OnecatLayerNormDesc,
-    OnecatLmHeadQpnDesc, OnecatLocalTopkDesc, OnecatLogitSoftcapDesc, OnecatLoopControllerDesc,
-    OnecatLoraBgmvDesc, OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc,
-    OnecatMlaIndexInt8Desc, OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaPrepDesc,
-    OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc,
-    OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc, OnecatMoeActivation, OnecatMoeDenseDesc,
-    OnecatMoeDenseSoftcapDesc, OnecatMoeFusedDesc, OnecatMoeGgufDesc, OnecatMoeMxfp4ForwardDesc,
-    OnecatMoeMxfp4LatentDesc, OnecatMoeMxfp4PrepackDesc, OnecatMoeNvfp4GroupedDesc,
-    OnecatMoeNvfp4PrepackDesc, OnecatMoeNvfp4SoftcapDesc, OnecatMoeRouterDesc,
-    OnecatMoeRouterPlanDesc, OnecatMoeRouterSqrtSpDesc, OnecatMoeSigmoidTopkDesc,
-    OnecatMoeSkinnyNvfp4W2Desc, OnecatMoeSkinnyNvfp4W13Desc, OnecatMoeSkinnyPrefillDesc,
-    OnecatMoeSkinnyW2Desc, OnecatMoeSkinnyW13Desc, OnecatMoeWna16Desc, OnecatMtpAdvanceDesc,
-    OnecatMtpCommitSyncDesc, OnecatMtpPrepRoundDesc, OnecatNgramDilatedConvDesc,
-    OnecatNgramGateDesc, OnecatNvfp4ArgmaxRemapDesc, OnecatNvfp4DirectPushDesc,
-    OnecatNvfp4QkvzBaDesc, OnecatNvfp4Qpn2ExDesc, OnecatNvfp4Qpn2Split4Desc,
-    OnecatP2pArConvRmsNormDesc, OnecatPad3dIm2colDesc, OnecatPagedAttnDesc,
-    OnecatPagedLatentInt8WriteDesc, OnecatPagedLatentWriteDesc, OnecatPenaltyMaskDesc,
-    OnecatQkNormMropeKvDesc, OnecatQkNormRopeKvDesc, OnecatQrClipScaleDesc,
-    OnecatQsaDenseDecodeDesc, OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc, OnecatQsaScorerDesc,
-    OnecatQsaShardSelectDesc, OnecatQsaSparseAttnDesc, OnecatQsaTopkPagesDesc, OnecatQuantLayout,
-    OnecatQuantizeNvfp4Desc, OnecatRelPagedAttnDesc, OnecatRmsNormDesc, OnecatRopeTailDesc,
-    OnecatSampleDesc, OnecatSconvDynamicDesc, OnecatSconvResidualDesc, OnecatSconvStepDesc,
-    OnecatSliceCopyDesc, OnecatSmPartitionInfo, OnecatSpecConvPrepareDesc,
-    OnecatSpecCtxKvWriteDesc, OnecatSpecDraftAttnDesc, OnecatSpecDraftPrepDesc,
-    OnecatSpecGateUpSiluDesc, OnecatSpecGemmWmmaDesc, OnecatSpecGroupedConvDesc,
-    OnecatSpecMarkovDesc, OnecatSpecMixRmsNormDesc, OnecatSpecPagedGqaDesc,
-    OnecatSpecRejectionTopkDesc, OnecatSpecRmsNormResDesc, OnecatSpecRnnMarkovDesc,
-    OnecatSpecSelectorDesc, OnecatSplit4WayDesc, OnecatStatus, OnecatStream,
-    OnecatTemporalGnSiluDesc, OnecatTieredKvLayerDesc, OnecatTieredKvPackDesc,
-    OnecatTieredKvResolveDesc, OnecatTieredKvWriteDesc, OnecatTpMergeSampleDesc,
-    OnecatVisionLayerNormDesc, OnecatVisionPatchifyDesc, OnecatVisionRope2dDesc,
-    OnecatVisionSdpaDesc, OnecatVisionSpatialMergeDesc, OnecatVramPoolStats, OnecatWideResDesc,
+    OnecatCommWideResDesc, OnecatCompiledCreateDesc, OnecatCompiledInfo, OnecatCompiledRunner,
+    OnecatCompiledStepDesc, OnecatCompiledStepKind, OnecatCompiledStepResult, OnecatConcat5WayDesc,
+    OnecatDcpLseCombineDesc, OnecatDcpMqaKvWriteDesc, OnecatDcpPagedLseDesc, OnecatDcpSlotMapDesc,
+    OnecatDcpTokenSparseMqaDesc, OnecatDecodeRingAdvanceDesc, OnecatDenseLinearExDesc,
+    OnecatDequantNvfp4Desc, OnecatDequantWna16Desc, OnecatDeviceInfo, OnecatDpBatchDesc,
+    OnecatDpSeqDesc, OnecatDpSeqOutput, OnecatDsaIndexerPrepDesc, OnecatDtype, OnecatGdnSplitDesc,
+    OnecatGdnStepDesc, OnecatGdnVerify3In1Desc, OnecatGdpStepDesc, OnecatGemmBf16Desc,
+    OnecatGemmFp8Desc, OnecatGemmFp16Desc, OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc,
+    OnecatGemmFp16MultiDesc, OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc,
+    OnecatGemmWna16Desc, OnecatGgmlType, OnecatHc1HopDesc, OnecatHcCollapseExpandDesc,
+    OnecatHcCombineDesc, OnecatHcMixesDesc, OnecatHcNormDesc, OnecatHcPack1HopDesc,
+    OnecatHcPeerReduceDesc, OnecatHcPeerUpMixDesc, OnecatHcTransitionDesc,
+    OnecatKvClipNormWriteDesc, OnecatKvCodec, OnecatKvTransferKind, OnecatKvTransferOp,
+    OnecatLayerNormDesc, OnecatLmHeadQpnDesc, OnecatLocalTopkDesc, OnecatLogitSoftcapDesc,
+    OnecatLoopControllerDesc, OnecatLoraBgmvDesc, OnecatMacroBlockKind, OnecatMlaAttnDesc,
+    OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc, OnecatMlaIndexInt8Desc,
+    OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaPrepDesc, OnecatMlaRingCommitDesc,
+    OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc, OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc,
+    OnecatMoeActivation, OnecatMoeDenseDesc, OnecatMoeDenseSoftcapDesc, OnecatMoeFusedDesc,
+    OnecatMoeGgufDesc, OnecatMoeMxfp4ForwardDesc, OnecatMoeMxfp4LatentDesc,
+    OnecatMoeMxfp4PrepackDesc, OnecatMoeNvfp4GroupedDesc, OnecatMoeNvfp4PrepackDesc,
+    OnecatMoeNvfp4SoftcapDesc, OnecatMoeRouterDesc, OnecatMoeRouterPlanDesc,
+    OnecatMoeRouterSqrtSpDesc, OnecatMoeSigmoidTopkDesc, OnecatMoeSkinnyNvfp4W2Desc,
+    OnecatMoeSkinnyNvfp4W13Desc, OnecatMoeSkinnyPrefillDesc, OnecatMoeSkinnyW2Desc,
+    OnecatMoeSkinnyW13Desc, OnecatMoeWna16Desc, OnecatMtpAdvanceDesc, OnecatMtpCommitSyncDesc,
+    OnecatMtpPrepRoundDesc, OnecatNgramDilatedConvDesc, OnecatNgramGateDesc,
+    OnecatNvfp4ArgmaxRemapDesc, OnecatNvfp4DirectPushDesc, OnecatNvfp4QkvzBaDesc,
+    OnecatNvfp4Qpn2ExDesc, OnecatNvfp4Qpn2Split4Desc, OnecatP2pArConvRmsNormDesc,
+    OnecatPad3dIm2colDesc, OnecatPagedAttnDesc, OnecatPagedLatentInt8WriteDesc,
+    OnecatPagedLatentWriteDesc, OnecatPenaltyMaskDesc, OnecatQkNormMropeKvDesc,
+    OnecatQkNormRopeKvDesc, OnecatQrClipScaleDesc, OnecatQsaDenseDecodeDesc,
+    OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc, OnecatQsaScorerDesc, OnecatQsaShardSelectDesc,
+    OnecatQsaSparseAttnDesc, OnecatQsaTopkPagesDesc, OnecatQuantLayout, OnecatQuantizeNvfp4Desc,
+    OnecatRelPagedAttnDesc, OnecatRmsNormDesc, OnecatRopeTailDesc, OnecatSampleDesc,
+    OnecatSconvDynamicDesc, OnecatSconvResidualDesc, OnecatSconvStepDesc, OnecatSliceCopyDesc,
+    OnecatSmPartitionInfo, OnecatSpecConvPrepareDesc, OnecatSpecCtxKvWriteDesc,
+    OnecatSpecDraftAttnDesc, OnecatSpecDraftPrepDesc, OnecatSpecGateUpSiluDesc,
+    OnecatSpecGemmWmmaDesc, OnecatSpecGroupedConvDesc, OnecatSpecMarkovDesc,
+    OnecatSpecMixRmsNormDesc, OnecatSpecPagedGqaDesc, OnecatSpecRejectionTopkDesc,
+    OnecatSpecRmsNormResDesc, OnecatSpecRnnMarkovDesc, OnecatSpecSelectorDesc, OnecatSplit4WayDesc,
+    OnecatStatus, OnecatStream, OnecatTemporalGnSiluDesc, OnecatTieredKvLayerDesc,
+    OnecatTieredKvPackDesc, OnecatTieredKvResolveDesc, OnecatTieredKvWriteDesc,
+    OnecatTpMergeSampleDesc, OnecatVisionLayerNormDesc, OnecatVisionPatchifyDesc,
+    OnecatVisionRope2dDesc, OnecatVisionSdpaDesc, OnecatVisionSpatialMergeDesc,
+    OnecatVramPoolStats, OnecatWideResDesc,
 };
+pub use loader::library_for_capability;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OnecatError {
@@ -933,6 +940,7 @@ impl Drop for AbortCoord {
 
 pub struct Comm {
     raw: ffi::OnecatComm,
+    local_p2p: bool,
 }
 
 unsafe impl Send for Comm {}
@@ -951,7 +959,13 @@ impl Comm {
                 raw_comms.as_mut_ptr(),
             )
         })?;
-        Ok(raw_comms.into_iter().map(|raw| Self { raw }).collect())
+        Ok(raw_comms
+            .into_iter()
+            .map(|raw| Self {
+                raw,
+                local_p2p: true,
+            })
+            .collect())
     }
 
     pub fn new(
@@ -983,7 +997,10 @@ impl Comm {
                 &mut raw,
             )
         })?;
-        Ok(Self { raw })
+        Ok(Self {
+            raw,
+            local_p2p: false,
+        })
     }
 
     #[inline]
@@ -1004,6 +1021,14 @@ impl Comm {
     #[inline]
     pub fn has_nvlink_p2p(&self) -> bool {
         unsafe { ffi::onecat_comm_has_nvlink_p2p(self.raw) }
+    }
+
+    /// Returns `true` when this communicator was created via local P2P (NVLink, direct PCIe P2P,
+    /// or SM70 host-mapped zero-copy PCIe LL), where on-device `all_gather`/`broadcast` kernels
+    /// are CUDA-Graph capture safe without host barriers.
+    #[inline]
+    pub fn is_local_p2p(&self) -> bool {
+        self.local_p2p
     }
 
     /// Routes this communicator's all-reduces through the copy engines; see

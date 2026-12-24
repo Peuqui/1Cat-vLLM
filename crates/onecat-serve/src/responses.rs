@@ -7,13 +7,18 @@ use std::time::Instant;
 
 use crate::json_extract::ApiJson;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use onecat_engine::FinishReason;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+/// Emitted on `/v1/responses` replies so multi-worker routers pin follow-up `previous_response_id`
+/// turns to the owning worker immediately from response headers without buffering SSE streams.
+pub(crate) static X_ONECAT_RESPONSE_ID: HeaderName =
+    HeaderName::from_static("x-onecat-response-id");
 
 #[path = "responses_store.rs"]
 pub(crate) mod responses_store;
@@ -469,7 +474,11 @@ pub async fn responses_handler(
             }
         } else {
             let t_tok = Instant::now();
-            match state.engine.encode(&rendered.text) {
+            match vision_input::vision_expand::encode_rendered_text_safe(
+                &state.engine,
+                &rendered.text,
+                true,
+            ) {
                 Ok(toks) => {
                     span.record_tokenize(t_tok.elapsed());
                     (toks, Vec::new(), None, 0)
@@ -558,7 +567,7 @@ pub async fn responses_handler(
                 .with_items(storable_items)
         });
         let driver = ResponsesStreamDriver::new(
-            resp_id,
+            resp_id.clone(),
             model,
             created_at,
             prompt_len,
@@ -573,7 +582,7 @@ pub async fn responses_handler(
         .with_previous_response_id(resolved_prev_id)
         .with_store(should_store)
         .with_strict_constraint(constraint);
-        return stream_responses_sse(
+        let mut resp = stream_responses_sse(
             handle,
             guard,
             driver,
@@ -584,6 +593,10 @@ pub async fn responses_handler(
             span,
             store_commit,
         );
+        if should_store && let Ok(hv) = HeaderValue::from_str(&resp_id) {
+            resp.headers_mut().insert(X_ONECAT_RESPONSE_ID.clone(), hv);
+        }
+        return resp;
     }
 
     let (guard, collected) = match collect_responses_nonstream_with_progress(
@@ -623,6 +636,16 @@ pub async fn responses_handler(
     .with_buffered_tool_calls();
     let mut events = parser.push(&full_text);
     events.extend(parser.finish_with_stop(finish, matched_stop.as_deref()));
+    if let Some(resp) = responses_invalid_tool_call_response(
+        parser.invalid_tool_call(finish, matched_stop.as_deref()),
+        &resp_id,
+        &model,
+        finish,
+        matched_stop.as_deref(),
+    ) {
+        guard.finish_err();
+        return resp;
+    }
     let had_truncated_tool_call = parser.had_truncated_tool_call();
     let mut parsed = collect_parsed_events(parser_family, events);
     let stop_truncated_strict = matched_stop.is_some()
@@ -650,6 +673,7 @@ pub async fn responses_handler(
         completion_tokens,
     );
     body.previous_response_id = resolved_prev_id;
+    let resp_id_hdr = resp_id.clone();
     let commit = should_store.then(|| {
         ResponseStoreCommit::new(scope, resp_id, conversation_turns).with_items(storable_items)
     });
@@ -662,7 +686,36 @@ pub async fn responses_handler(
             }
         };
     guard.finish_ok();
-    Json(body).into_response()
+    let mut resp = Json(body).into_response();
+    if should_store && let Ok(hv) = HeaderValue::from_str(&resp_id_hdr) {
+        resp.headers_mut().insert(X_ONECAT_RESPONSE_ID.clone(), hv);
+    }
+    resp
+}
+
+pub(crate) fn responses_invalid_tool_call_response(
+    invalid_tool_call: bool,
+    req_id: &str,
+    model: &str,
+    finish: FinishReason,
+    matched_stop: Option<&str>,
+) -> Option<Response> {
+    if !invalid_tool_call {
+        return None;
+    }
+    tracing::warn!(
+        req_id = %req_id,
+        model = %model,
+        finish = ?finish,
+        matched_stop = ?matched_stop,
+        "model emitted a malformed tool call; no complete call was produced"
+    );
+    let err = crate::openai_multi_stream::MultiChoiceError::INVALID_TOOL_CALL;
+    Some(openai_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        err.err_type,
+        err.message,
+    ))
 }
 
 #[cfg(test)]

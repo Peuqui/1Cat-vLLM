@@ -89,3 +89,24 @@ fn strict_plan_requires_the_gpus_to_match_the_linked_backend_library() {
     cfg.strict_plan = false;
     assert!(resolve_on(&cfg, &turing, &model, ArchBackend::Sm70).is_ok());
 }
+
+#[test]
+fn a_non_cuda_backend_plans_its_own_devices() {
+    let model = inkling2_cfg();
+    let cfg = EngineConfig {
+        tp_size: 2,
+        strict_plan: true,
+        min_sm_clock_mhz: 1400,
+        ..EngineConfig::default()
+    };
+    let mut gaudi = full_mesh_v100s(2);
+    for card in &mut gaudi {
+        card.sm_major = 0;
+        card.sm_minor = 0;
+        card.name = "HL-225".to_string();
+    }
+    let plan = resolve_on(&cfg, &gaudi, &model, ArchBackend::Gaudi2).unwrap();
+    assert_eq!(plan.sm_version, "compiled");
+    // A CUDA library does not serve them.
+    assert!(resolve_on(&cfg, &gaudi, &model, ArchBackend::Sm70).is_err());
+}

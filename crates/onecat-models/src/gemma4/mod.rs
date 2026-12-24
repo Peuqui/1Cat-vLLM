@@ -68,6 +68,7 @@ pub struct Gemma4Rank {
     bufs: Gemma4Buffers,
     pub(super) step_io: StepDeviceStaging,
     pub(super) lm_head: UnifiedLmHead,
+    pub(super) capture_spec_k: usize,
     gemma4_mtp: Option<Gemma4MtpState>,
     pub(super) ngram_drafter: Option<NgramLookupDrafter>,
     pub(super) vision_bridge: Option<VisionBridge>,
@@ -184,7 +185,8 @@ impl Gemma4Rank {
                 weight: LmHeadWeight::Linear(resolved.lm_head),
             },
             stream,
-        )?;
+        )?
+        .with_final_logit_softcapping(meta.final_logit_softcapping);
 
         let gemma4_mtp = match resolved.mtp {
             Some(mtp_w) if spec_k > 0 => Some(Gemma4MtpState::alloc(
@@ -264,6 +266,7 @@ impl Gemma4Rank {
             bufs,
             step_io,
             lm_head,
+            capture_spec_k: spec_k,
             gemma4_mtp,
             ngram_drafter,
             vision_bridge,

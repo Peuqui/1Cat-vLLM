@@ -43,24 +43,6 @@ impl ModelRunner for Qwen4MoeRank {
         let num_seqs = input.num_seqs as usize;
         let num_tokens = input.num_tokens as usize;
 
-        if let (Some(ple), Some(ple_scratch)) =
-            (self.shared.ple.as_deref(), self.ple_scratch.as_mut())
-        {
-            // Overlap async pinned PCIe DMA of PLE embeddings on copy_stream with Layer 0!
-            ple.prepare_batch_embeddings(
-                ple_scratch,
-                &input.token_ids,
-                &input.query_start_loc,
-                &input.state_slots,
-                None,
-                num_seqs,
-                num_tokens,
-                stream,
-                sess.copy_stream(),
-                true,
-            )?;
-        }
-
         let phys_slots = self
             .shared
             .gdn_pool
@@ -111,6 +93,23 @@ impl ModelRunner for Qwen4MoeRank {
             .copy_from_host_slice(&self.h_seq_lens_cblocks[..num_seqs], stream)?;
         self.d_gdn_state_slots
             .copy_from_host_slice(&self.h_pad_gdn_state_slots[..num_seqs], stream)?;
+        if let (Some(ple), Some(ple_scratch)) =
+            (self.shared.ple.as_deref(), self.ple_scratch.as_mut())
+        {
+            // Last, so that Layer 0 overlaps this DMA: an upload behind it would wait for all of it.
+            ple.prepare_batch_embeddings(
+                ple_scratch,
+                &input.token_ids,
+                &input.query_start_loc,
+                &input.state_slots,
+                None,
+                num_seqs,
+                num_tokens,
+                stream,
+                sess.copy_stream(),
+                true,
+            )?;
+        }
         Ok(())
     }
 
@@ -267,6 +266,17 @@ impl ModelRunner for Qwen4MoeRank {
             mtp.sync_launched_in_round = false;
         }
         Ok(())
+    }
+
+    fn prepare_ahead(&mut self, input: &StepInput, next: &[i32]) -> Result<()> {
+        match (
+            self.shared.ple.as_deref(),
+            self.ple_scratch.as_mut(),
+            input.state_slots.first(),
+        ) {
+            (Some(ple), Some(scratch), Some(&slot)) => ple.prepare_ahead(scratch, slot, next),
+            _ => Ok(()),
+        }
     }
 
     fn forward_prepared(
@@ -587,6 +597,10 @@ impl ModelRunner for Qwen4MoeRank {
             || self.mtp.as_ref().is_some_and(|m| m.sync_launched_in_round)
     }
 
+    fn take_last_draft_dist(&mut self) -> Option<crate::DraftTopKDist> {
+        self.mtp.as_mut().and_then(|m| m.last_draft_dist.take())
+    }
+
     fn set_spec_gpu_timing(&mut self, enabled: bool) {
         self.spec_timer.set_enabled(enabled);
     }
@@ -706,6 +720,15 @@ impl ModelRunner for Qwen4MoeRank {
         self.embed_tokens_impl(sess, comm, token_ids, pooling, dimensions, stream)
     }
 
+    fn max_rows_after_saved_state(&self) -> Option<usize> {
+        Some(
+            self.dflash2
+                .as_ref()
+                .and_then(|d| d.ring.as_ref())
+                .map_or(usize::MAX, |r| r.layout.spare()),
+        )
+    }
+
     fn has_vision_tower(&self) -> bool {
         self.vision.has_vision()
     }
@@ -716,6 +739,13 @@ impl ModelRunner for Qwen4MoeRank {
         comm: Option<&Comm>,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.lm_head
+            .reconcile_optional_packs_lockstep(sess, comm, stream)?;
+        if let Some(ref mut mtp) = self.mtp
+            && let Some(ref mut own) = mtp.own_lm_head
+        {
+            own.reconcile_optional_packs_lockstep(sess, comm, stream)?;
+        }
         let sh = &self.shared;
         if sh.use_hc
             && sh.tp_size == 4

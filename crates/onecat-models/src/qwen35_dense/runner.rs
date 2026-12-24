@@ -454,7 +454,13 @@ impl ModelRunner for Qwen35DenseRank {
         self.spec_timer.take_last()
     }
 
-    crate::delegate_kv_arena_hicache!(shared.kv_arena);
+    crate::delegate_kv_arena_hicache!(
+        shared.kv_arena;
+        draft_bytes = |this| this.paged_draft_kv_bytes(),
+        draft_evict = |this, bid, dst, st| this.evict_paged_draft_kv_async(bid, dst, st),
+        draft_prefetch = |this, src, bid, st| this.prefetch_paged_draft_kv_async(src, bid, st),
+        extra_init = |_this, _sess, _stream| Ok(())
+    );
 
     #[inline]
     fn gdn_host_bytes_per_slot(&self) -> usize {
@@ -521,6 +527,8 @@ impl ModelRunner for Qwen35DenseRank {
         comm: Option<&Comm>,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.lm_head
+            .reconcile_optional_packs_lockstep(sess, comm, stream)?;
         if self.lm_head.is_sharded() || self.dflash2.is_some() {
             let _ = self.lm_head.ensure_p2p_ll_ready(comm, false)?;
         }
@@ -532,7 +540,21 @@ impl ModelRunner for Qwen35DenseRank {
                 stream,
             )?;
         }
+        if self.mtp.is_some() {
+            crate::blocks::init_qpn8_qpn4_lockstep_if_headroom(
+                sess,
+                comm,
+                &mut self.lm_head,
+                1024 * 1024 * 1024,
+                false,
+                stream,
+            )?;
+        }
         Ok(())
+    }
+
+    fn take_last_draft_dist(&mut self) -> Option<crate::DraftTopKDist> {
+        self.mtp.as_mut().and_then(|m| m.last_draft_dist.take())
     }
 
     fn create_prefill_lane_runner(

@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — Single-Process Multi-Thread TP1/TP2/TP4 Engine with Fixed-Bucket CUDA Graphs
 // and Full MTP k=1..4 Speculative Decoding.
 
+mod compiled_loop;
 mod host_kv_slab;
 mod host_state_slab;
 mod lane_boot;
@@ -35,8 +36,8 @@ use onecat_ops::{
     Comm, Session, SmPartition, probe_all_devices, query_backend_info, verify_abi_version,
 };
 use onecat_plan::{
-    EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan, SchedulerPolicyConfig, SpecAccelPolicy,
-    backend_mismatch,
+    BackendCapabilities, EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan,
+    SchedulerPolicyConfig, SpecAccelPolicy,
 };
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{info, warn};
@@ -139,13 +140,8 @@ impl OnecatEngine {
         }
         plan.print_manifest();
         let backend_info = query_backend_info()?;
-        for &dev in &plan.devices {
-            if let Some(hw) = hw_infos.iter().find(|h| h.device_id == dev)
-                && let Some(reason) = backend_mismatch(&backend_info, hw)
-            {
-                bail!("{reason}");
-            }
-        }
+        let backend_caps = BackendCapabilities::from_backend_info(&backend_info);
+        compiled_loop::validate_backend_sm_range(&backend_info, &plan.devices, &hw_infos)?;
         info!(
             abi_version = abi,
             backend = %backend_info.backend_lib,
@@ -166,6 +162,18 @@ impl OnecatEngine {
             if !eos_token_ids.contains(&id) {
                 eos_token_ids.push(id);
             }
+        }
+
+        // Whole-step compiled graph & lockstep DPxEP backend path (e.g. Gaudi 2).
+        if backend_caps.is_compiled_graph_backend() {
+            return compiled_loop::start_compiled_engine(
+                config,
+                model_cfg,
+                plan,
+                tokenizer,
+                eos_token_ids,
+                t_total,
+            );
         }
 
         // Multi-node Pipeline-Parallel path (PP > 1, Stage 0 coordinator).
@@ -425,7 +433,11 @@ impl OnecatEngine {
             prefill_lane: plan.prefill_lane.enabled.then(|| plan.prefill_lane.clone()),
             scheduler_policy: plan.scheduler,
         };
-        let scheduler = sched_cfg
+        let split_saves_override = reports
+            .iter()
+            .filter_map(|r| r.max_rows_after_saved_state)
+            .min();
+        let mut scheduler = sched_cfg
             .build_tiered(
                 usable_kv_blocks,
                 l1_hot_kv_blocks,
@@ -441,6 +453,9 @@ impl OnecatEngine {
             .with_l2_state_cache(l2_state_slots)
             .with_mtp_prefix_next(model_cfg.family.uses_shifted_mtp_prefix(Some(&plan.accel)))
             .with_captured_spec_ks(captured_spec_ks);
+        if let Some(max_rows) = split_saves_override {
+            scheduler = scheduler.with_split_saves(max_rows);
+        }
 
         let coord_shared = Arc::clone(&shared);
         let coord_tok = Arc::clone(&tokenizer);
@@ -506,47 +521,44 @@ impl OnecatEngine {
         Ok(ids.into_iter().map(|id| id as i32).collect())
     }
 
+    pub fn encode_ordinary(&self, text: &str) -> Result<Vec<i32>> {
+        let ids = self.tokenizer.encode_ordinary(text)?;
+        Ok(ids.into_iter().map(|id| id as i32).collect())
+    }
+
     pub fn eos_token_ids(&self) -> &[i32] {
         &self.eos_token_ids
     }
 
     pub fn vocab_pieces(&self) -> Vec<String> {
-        let vs = self.model_cfg.vocab_size;
-        let mut pieces = Vec::with_capacity(vs);
-        for id in 0..vs {
-            pieces.push(
+        (0..self.model_cfg.vocab_size)
+            .map(|id| {
                 self.tokenizer
                     .decode(&[id as u32], false)
-                    .unwrap_or_default(),
-            );
-        }
-        pieces
+                    .unwrap_or_default()
+            })
+            .collect()
     }
 
     pub fn encode(&self, text: &str) -> Result<Vec<i32>> {
         let formatted = self.model_cfg.family.format_prompt(text);
-        let ids = self
-            .prompt_tokens
-            .encode_prompt(&self.tokenizer, formatted.as_ref())?;
-        Ok(ids.into_iter().map(|id| id as i32).collect())
+        self.encode_raw(formatted.as_ref())
+    }
+
+    fn decode_inner(&self, token_ids: &[i32], skip_special: bool) -> Result<String> {
+        let ids: Vec<u32> = token_ids
+            .iter()
+            .filter_map(|&t| u32::try_from(t).ok())
+            .collect();
+        self.tokenizer.decode(&ids, skip_special)
     }
 
     pub fn decode(&self, token_ids: &[i32]) -> Result<String> {
-        let ids: Vec<u32> = token_ids
-            .iter()
-            .filter(|&&t| t >= 0)
-            .map(|&t| t as u32)
-            .collect();
-        self.tokenizer.decode(&ids, true)
+        self.decode_inner(token_ids, true)
     }
 
     pub fn decode_raw(&self, token_ids: &[i32]) -> Result<String> {
-        let ids: Vec<u32> = token_ids
-            .iter()
-            .filter(|&&t| t >= 0)
-            .map(|&t| t as u32)
-            .collect();
-        self.tokenizer.decode(&ids, false)
+        self.decode_inner(token_ids, false)
     }
 
     pub fn decode_token_with_raw_bytes(&self, token_id: i32) -> (String, Option<Vec<u8>>) {
@@ -597,18 +609,18 @@ impl OnecatEngine {
         self.config.effective_served_name()
     }
 
-    /// Returns a lightweight digest of this worker's KV / RadixCache / L2 HiCache block state.
     pub fn radix_digest_info(&self) -> RadixDigestInfo {
         let st = self.stats();
-        let l1_blocks = st.kv_blocks_total.saturating_sub(st.kv_blocks_free);
-        let hot_hashes = self.shared.radix_digest_hashes.read().clone();
+        let fam = self.model_cfg.family;
         RadixDigestInfo {
             worker_id: self.served_name(),
             block_size: self.plan.block_size,
             hash_kind: "token_chain_v1".to_string(),
-            l1_blocks,
+            l1_blocks: st.kv_blocks_total.saturating_sub(st.kv_blocks_free),
             l2_blocks: st.hicache_l2_blocks,
-            hot_hashes,
+            hot_hashes: self.shared.radix_digest_hashes.read().clone(),
+            uses_shifted_mtp_prefix: fam.uses_shifted_mtp_prefix(Some(&self.plan.accel)),
+            lora_prefix_seeds: self.loras.prefix_seeds(),
         }
     }
 
@@ -654,7 +666,7 @@ impl OnecatEngine {
     ) -> Result<Vec<(Vec<f32>, usize)>> {
         let mut token_seqs = Vec::with_capacity(inputs.len());
         for text in inputs {
-            token_seqs.push(self.encode_raw(text)?);
+            token_seqs.push(self.encode(text)?);
         }
         self.embed_token_sequences(&token_seqs, dimensions)
     }

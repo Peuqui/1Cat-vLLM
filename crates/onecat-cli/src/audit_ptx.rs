@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 /// >128 registers while keeping zero local/stack spill (`lmem == 0`).
 const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "nvfp4_qpn",
+    "nvfp4_rows",
     "fp8_qpn",
     "flash_v100",
     // Turing form of the flash_v100_v37 paged prefill: its 128x128 tile keeps 128 accumulator and
@@ -36,6 +37,7 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "skinny_moe",
     "v41",
     "gdn_chunk",
+    "mla_index_score_int8_h4",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

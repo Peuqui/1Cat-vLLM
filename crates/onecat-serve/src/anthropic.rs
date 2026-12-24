@@ -143,6 +143,9 @@ pub(crate) fn prepare_anthropic_prompt(
         && input.parallel_tool_calls.unwrap_or(true);
     let parse_tools = has_tools && tool_choice != ToolChoice::None;
 
+    if input.messages.is_empty() {
+        return Err("messages must not be empty".to_string());
+    }
     let mut tmpl_msgs = try_anthropic_to_template_messages(input.system, input.messages)?;
     validate_tool_result_references(&tmpl_msgs)?;
     if let Some(ref c) = constraint {
@@ -334,7 +337,11 @@ pub async fn anthropic_messages_handler(
             }
         } else {
             let t_tok = Instant::now();
-            match state.engine.encode(&rendered.text) {
+            match vision_input::vision_expand::encode_rendered_text_safe(
+                &state.engine,
+                &rendered.text,
+                true,
+            ) {
                 Ok(toks) => {
                     span.record_tokenize(t_tok.elapsed());
                     (toks, Vec::new(), None, 0)
@@ -487,6 +494,16 @@ pub async fn anthropic_messages_handler(
         matched_stop.as_deref(),
         tool_schemas,
     );
+    if let Some(resp) = anthropic_invalid_tool_call_response(
+        &parsed,
+        &msg_id,
+        &model,
+        finish,
+        matched_stop.as_deref(),
+    ) {
+        guard.finish_err();
+        return resp;
+    }
     if let Some(ref c) = constraint {
         finalize_structured_content(
             c,
@@ -506,6 +523,31 @@ pub async fn anthropic_messages_handler(
     );
     guard.finish_ok();
     Json(resp).into_response()
+}
+
+pub(crate) fn anthropic_invalid_tool_call_response(
+    parsed: &crate::parsers::ParsedOutput,
+    req_id: &str,
+    model: &str,
+    finish: FinishReason,
+    matched_stop: Option<&str>,
+) -> Option<Response> {
+    if !parsed.invalid_tool_call {
+        return None;
+    }
+    tracing::warn!(
+        req_id = %req_id,
+        model = %model,
+        finish = ?finish,
+        matched_stop = ?matched_stop,
+        "model emitted a malformed tool call; no complete call was produced"
+    );
+    let err = crate::openai_multi_stream::MultiChoiceError::INVALID_TOOL_CALL;
+    Some(anthropic_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        err.err_type,
+        err.message,
+    ))
 }
 
 pub(crate) struct CollectedAnthropic {

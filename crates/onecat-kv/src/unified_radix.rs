@@ -144,13 +144,9 @@ impl PrefixKey {
         block_size: usize,
         lora_adapter_hash: u64,
     ) -> Self {
-        Self::from_tokens_with_images_impl(
-            tokens,
-            image_spans,
-            block_size,
-            lora_adapter_hash,
-            false,
-        )
+        let mut key = Self::default();
+        key.extend(tokens, image_spans, block_size, lora_adapter_hash, false);
+        key
     }
 
     /// Keys for KV blocks whose final row also depends on the next raw token ID (shifted MTP).
@@ -161,26 +157,27 @@ impl PrefixKey {
         block_size: usize,
         lora_adapter_hash: u64,
     ) -> Self {
-        Self::from_tokens_with_images_impl(tokens, image_spans, block_size, lora_adapter_hash, true)
+        let mut key = Self::default();
+        key.extend(tokens, image_spans, block_size, lora_adapter_hash, true);
+        key
     }
 
-    fn from_tokens_with_images_impl(
+    /// Adds the keys of the blocks after the ones already here. `tokens` and `image_spans` are the
+    /// whole prompt, from its start; `with_next` as in [`Self::from_tokens_with_next`].
+    pub fn extend(
+        &mut self,
         tokens: &[i32],
         image_spans: &[(usize, usize, u64)],
         block_size: usize,
         lora_adapter_hash: u64,
         with_next: bool,
-    ) -> Self {
-        if block_size == 0 || tokens.len() < block_size {
-            return Self::default();
-        }
-        if !with_next && image_spans.is_empty() {
-            return Self::from_tokens_for_lora(tokens, block_size, lora_adapter_hash);
-        }
-        let full = (tokens.len() - usize::from(with_next)) / block_size;
-        let mut block_hashes = Vec::with_capacity(full);
-        let mut parent = root_prefix_seed(lora_adapter_hash);
-        for b in 0..full {
+    ) {
+        let rows = tokens.len().saturating_sub(usize::from(with_next));
+        let full = rows.checked_div(block_size).unwrap_or(0);
+        self.block_hashes.reserve(full.saturating_sub(self.len()));
+        let root = root_prefix_seed(lora_adapter_hash);
+        let mut parent = self.block_hashes.last().copied().unwrap_or(root);
+        for b in self.len()..full {
             let base = b * block_size;
             let mut h = parent;
             for off in 0..block_size {
@@ -197,9 +194,8 @@ impl PrefixKey {
                 h = hash_next_token(h, tokens[base + block_size]);
             }
             parent = h;
-            block_hashes.push(parent);
+            self.block_hashes.push(parent);
         }
-        Self { block_hashes }
     }
 
     #[inline]
@@ -1013,6 +1009,28 @@ impl UnifiedRadixCache {
             adopted,
             canonical,
         )
+    }
+
+    /// Pins the RadixTree node (and its ancestors) holding `block_hash` against KV eviction.
+    pub fn pin_hash(&mut self, block_hash: u64) -> bool {
+        let Some(&nid) = self.hash_to_node.get(&block_hash) else {
+            return false;
+        };
+        if nid == ROOT_ID || self.node(nid).is_none() {
+            return false;
+        }
+        self.inc_lock_ref(nid);
+        true
+    }
+
+    /// Releases one eviction pin acquired via [`Self::pin_hash`].
+    pub fn unpin_hash(&mut self, block_hash: u64) {
+        if let Some(&nid) = self.hash_to_node.get(&block_hash)
+            && nid != ROOT_ID
+            && self.node(nid).is_some()
+        {
+            self.dec_lock_ref(nid);
+        }
     }
 
     pub fn inc_lock_ref(&mut self, leaf_id: NodeId) {

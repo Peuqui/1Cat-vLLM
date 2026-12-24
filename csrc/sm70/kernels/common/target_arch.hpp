@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // Architecture of the library being built. Every lib1cat_sm<NN>.so is compiled
 // for exactly one architecture. Two mechanisms tell the sources which one:
 //   - device code uses __CUDA_ARCH__ (nvcc compiles each .cu for the target

@@ -20,17 +20,41 @@ use super::adaptive_verify::{engram_pre_graph_key, verify_capture_shapes, verify
 use super::stage_worker::{PinnedI32Buf, StageRankInit, StageSamplerBufs};
 use super::wire::VERIFY_BATCH_BUCKETS;
 
+/// Resolves a DSpark5 sidecar pack directory, accepting flat (`dir/rank0.1cw`) as well as
+/// nested `stage0/` (`dir/stage0/rank0.1cw`) and paired `dsv41_dspark/` layouts (#2016).
+pub(super) fn resolve_dspark_candidate(dir: &std::path::Path) -> Option<PathBuf> {
+    [
+        dir.to_path_buf(),
+        dir.join("stage0"),
+        dir.join("dsv41_dspark"),
+    ]
+    .into_iter()
+    .find(|cand| cand.join("rank0.1cw").is_file())
+}
+
 pub(super) fn locate_dspark_dir(pack_dir: &std::path::Path) -> Option<PathBuf> {
     let explicit = std::env::var_os("ONECAT_DSPARK_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     if let Some(dir) = explicit {
-        if dir.join("rank0.1cw").is_file() {
-            return Some(dir);
+        if let Some(resolved) = resolve_dspark_candidate(&dir) {
+            if resolved != dir {
+                info!(
+                    configured = %dir.display(),
+                    resolved = %resolved.display(),
+                    "auto-resolved nested DSpark5 sidecar layout"
+                );
+            }
+            return Some(resolved);
         }
         warn!(
             dir = %dir.display(),
-            "ONECAT_DSPARK_DIR does not contain rank0.1cw; falling back to relative DSpark paths"
+            checked_flat = %dir.join("rank0.1cw").display(),
+            checked_stage0 = %dir.join("stage0").join("rank0.1cw").display(),
+            checked_sidecar = %dir.join("dsv41_dspark").join("rank0.1cw").display(),
+            "ONECAT_DSPARK_DIR contains no rank0.1cw (checked root, stage0/, and dsv41_dspark/); \
+             pack standalone with `onecat pack --model <dspark_src> --embed-from <main_model> --out <dspark_out> --tp <N>` \
+             or point ONECAT_DSPARK_DIR at the packed directory — falling back to relative DSpark paths"
         );
     }
     let mut dirs = vec![pack_dir.join("dspark"), pack_dir.join("dsv41_dspark")];
@@ -38,7 +62,7 @@ pub(super) fn locate_dspark_dir(pack_dir: &std::path::Path) -> Option<PathBuf> {
         dirs.push(parent.join("dspark"));
         dirs.push(parent.join("dsv41_dspark"));
     }
-    dirs.into_iter().find(|d| d.join("rank0.1cw").is_file())
+    dirs.into_iter().find_map(|d| resolve_dspark_candidate(&d))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -56,49 +80,64 @@ pub(super) fn stage_rank_init(
     tp_barrier: &Barrier,
     graph_abort: &AtomicBool,
 ) -> Result<(DeepseekV41Rank, GraphCache, StageSamplerBufs, StageRankInit)> {
-    sess.bind_thread()?;
-    let load_opts = LoadOptions {
-        loader_threads: config.loader_threads,
-        ring_slots: 4,
-        chunk_bytes: 16 * 1024 * 1024,
-        repack_qpn2: config.repack_qpn2_on_load,
-        strict_plan: config.strict_plan,
-    };
-    let _evictor = RankCacheEvictor::maybe_start(&config.pack_dir, rank, world_size);
-    let arena = WeightArena::load_rank(
-        sess,
-        tp_comm,
-        &config.pack_dir,
-        rank,
-        world_size,
-        &load_opts,
-    )?;
-    drop(_evictor);
-    let timings = arena.timings.clone();
+    let prep_res = (|| -> Result<(DeepseekV41Rank, onecat_weights::LoadTimings, onecat_ops::OnecatStream)> {
+        sess.bind_thread()?;
+        let load_opts = LoadOptions {
+            loader_threads: config.loader_threads,
+            ring_slots: 4,
+            chunk_bytes: 16 * 1024 * 1024,
+            repack_qpn2: config.repack_qpn2_on_load,
+            strict_plan: config.strict_plan,
+        };
+        let _evictor = RankCacheEvictor::maybe_start(&config.pack_dir, rank, world_size);
+        let arena = WeightArena::load_rank(
+            sess,
+            tp_comm,
+            &config.pack_dir,
+            rank,
+            world_size,
+            &load_opts,
+        )?;
+        drop(_evictor);
+        let timings = arena.timings.clone();
 
-    let pp_cfg = PipelineStageConfig {
-        pp_recv_comm: None,
-        pp_send_comm,
-        dcp_comm,
-        pp_recv_peer: 0,
-        pp_send_peer: 1,
-        pp_stage: config.pp_stage,
-        pp_size: config.pp_size,
-    };
-    let mut runner =
-        DeepseekV41Rank::new_with_pp(sess, arena, model_cfg, plan, rank, Some(pp_cfg))?;
-    // External PP I/O: local stage forward executes inside CUDA Graphs while IB send/recv stays outside!
-    runner.set_pp_external_io(true);
+        let pp_cfg = PipelineStageConfig {
+            pp_recv_comm: None,
+            pp_send_comm,
+            dcp_comm,
+            pp_recv_peer: 0,
+            pp_send_peer: 1,
+            pp_stage: config.pp_stage,
+            pp_size: config.pp_size,
+        };
+        let mut runner =
+            DeepseekV41Rank::new_with_pp(sess, arena, model_cfg, plan, rank, Some(pp_cfg))?;
+        // External PP I/O: local stage forward executes inside CUDA Graphs while IB send/recv stays outside!
+        runner.set_pp_external_io(true);
 
-    let stream = sess.compute_stream();
-    // Pre-warm NVLink P2P-LL handles, preload fused LL AR+mHC module, & pin Direct-P2P MLA
-    // peer pointers in lockstep BEFORE any DSpark or stage graph capture (prevents CUDA 12
-    // lazy module loading deadlock under concurrent cross-GPU spin-wait).
-    runner.warmup_comm(sess, tp_comm, stream)?;
-    if runner.is_last_stage() {
-        super::stage_step_spec::preinit_sparse_state_tls(sess, world_size, model_cfg.vocab_size)?;
+        let stream = sess.compute_stream();
+        // Pre-warm NVLink P2P-LL handles, preload fused LL AR+mHC module, & pin Direct-P2P MLA
+        // peer pointers in lockstep BEFORE any DSpark or stage graph capture (prevents CUDA 12
+        // lazy module loading deadlock under concurrent cross-GPU spin-wait).
+        runner.warmup_comm(sess, tp_comm, stream)?;
+        if runner.is_last_stage() {
+            super::stage_step_spec::preinit_sparse_state_tls(sess, world_size, model_cfg.vocab_size)?;
+        }
+        Ok((runner, timings, stream))
+    })();
+    if prep_res.is_err() {
+        graph_abort.store(true, Ordering::Release);
+        if let Some(c) = tp_comm {
+            let _ = onecat_ops::comm::abort(c);
+        }
     }
     tp_barrier.wait();
+    if graph_abort.load(Ordering::Acquire) {
+        return Err(prep_res
+            .err()
+            .unwrap_or_else(|| anyhow::anyhow!("peer TP rank failed during PP stage init")));
+    }
+    let (mut runner, timings, stream) = prep_res?;
 
     let enable_dspark_cfg = config.mtp_steps > 0;
     if let Some(dspark_dir) = dspark_dir
@@ -156,12 +195,14 @@ pub(super) fn stage_rank_init(
             let cap_res = (|| -> Result<()> {
                 if let Some(split_li) = split_engram_li {
                     graph_cache.begin_capture(stream)?;
-                    let _ = runner.forward_prepared_layer_range(
+                    let r1 = runner.forward_prepared_layer_range(
                         sess, tp_comm, dims, None, 0, split_li, true, false, None, stream,
-                    )?;
-                    graph_cache.end_capture(engram_pre_graph_key(gkey), stream)?;
+                    );
+                    let e1 = graph_cache.end_capture(engram_pre_graph_key(gkey), stream);
+                    r1?;
+                    e1?;
                     graph_cache.begin_capture(stream)?;
-                    let _ = runner.forward_prepared_layer_range(
+                    let r2 = runner.forward_prepared_layer_range(
                         sess,
                         tp_comm,
                         dims,
@@ -172,12 +213,16 @@ pub(super) fn stage_rank_init(
                         true,
                         None,
                         stream,
-                    )?;
-                    graph_cache.end_capture(gkey, stream)?;
+                    );
+                    let e2 = graph_cache.end_capture(gkey, stream);
+                    r2?;
+                    e2?;
                 } else {
                     graph_cache.begin_capture(stream)?;
-                    runner.forward_prepared(sess, tp_comm, dims, None, stream)?;
-                    graph_cache.end_capture(gkey, stream)?;
+                    let r = runner.forward_prepared(sess, tp_comm, dims, None, stream);
+                    let e = graph_cache.end_capture(gkey, stream);
+                    r?;
+                    e?;
                 }
                 Ok(())
             })();
@@ -223,12 +268,14 @@ pub(super) fn stage_rank_init(
             let cap_res = (|| -> Result<()> {
                 if let Some(split_li) = split_engram_li {
                     graph_cache.begin_capture(stream)?;
-                    let _ = runner.forward_prepared_layer_range(
+                    let r1 = runner.forward_prepared_layer_range(
                         sess, tp_comm, dims, None, 0, split_li, true, false, None, stream,
-                    )?;
-                    graph_cache.end_capture(engram_pre_graph_key(gkey), stream)?;
+                    );
+                    let e1 = graph_cache.end_capture(engram_pre_graph_key(gkey), stream);
+                    r1?;
+                    e1?;
                     graph_cache.begin_capture(stream)?;
-                    let _ = runner.forward_prepared_layer_range(
+                    let r2 = runner.forward_prepared_layer_range(
                         sess,
                         tp_comm,
                         dims,
@@ -239,12 +286,16 @@ pub(super) fn stage_rank_init(
                         true,
                         None,
                         stream,
-                    )?;
-                    graph_cache.end_capture(gkey, stream)?;
+                    );
+                    let e2 = graph_cache.end_capture(gkey, stream);
+                    r2?;
+                    e2?;
                 } else {
                     graph_cache.begin_capture(stream)?;
-                    runner.forward_prepared(sess, tp_comm, dims, None, stream)?;
-                    graph_cache.end_capture(gkey, stream)?;
+                    let r = runner.forward_prepared(sess, tp_comm, dims, None, stream);
+                    let e = graph_cache.end_capture(gkey, stream);
+                    r?;
+                    e?;
                 }
                 Ok(())
             })();
@@ -311,4 +362,42 @@ pub(super) fn stage_rank_init(
         pd_kv_view,
     };
     Ok((runner, graph_cache, sampler_bufs, report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_dspark_candidate;
+
+    #[test]
+    fn resolve_dspark_candidate_accepts_flat_stage0_and_sidecar_layouts() {
+        let base =
+            std::env::temp_dir().join(format!("onecat_dspark_resolve_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let stage0 = base.join("nested").join("stage0");
+        std::fs::create_dir_all(&stage0).expect("mkdir stage0");
+        std::fs::write(stage0.join("rank0.1cw"), b"ok").expect("write rank0");
+        assert_eq!(
+            resolve_dspark_candidate(&base.join("nested")).as_deref(),
+            Some(stage0.as_path())
+        );
+
+        let sidecar = base.join("paired").join("dsv41_dspark");
+        std::fs::create_dir_all(&sidecar).expect("mkdir sidecar");
+        std::fs::write(sidecar.join("rank0.1cw"), b"ok").expect("write rank0");
+        assert_eq!(
+            resolve_dspark_candidate(&base.join("paired")).as_deref(),
+            Some(sidecar.as_path())
+        );
+
+        let flat = base.join("flat");
+        std::fs::create_dir_all(&flat).expect("mkdir flat");
+        std::fs::write(flat.join("rank0.1cw"), b"ok").expect("write rank0");
+        assert_eq!(
+            resolve_dspark_candidate(&flat).as_deref(),
+            Some(flat.as_path())
+        );
+
+        assert!(resolve_dspark_candidate(&base.join("missing")).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
