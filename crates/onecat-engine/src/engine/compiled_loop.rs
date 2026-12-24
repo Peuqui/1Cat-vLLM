@@ -23,6 +23,7 @@ use crate::scheduler::{DpLockstepScheduler, DpSchedulerConfig, DpSotaPolicyConfi
 use crate::tokenizer::OnecatTokenizer;
 
 use super::OnecatEngine;
+use super::prefill_partner::reject_prefill_overlap_on_compiled_backend;
 use super::telemetry::{ResidentKvSummary, StartupBreakdown};
 use super::types::{EngineStats, SharedState};
 
@@ -69,6 +70,7 @@ pub(super) fn start_compiled_engine(
     let t_boot = Instant::now();
     let topo = plan.scheduler.topology;
     topo.validate(plan.tp_size)?;
+    reject_prefill_overlap_on_compiled_backend(plan.prefill_overlap_min_tokens)?;
 
     let recipe = ModelRecipe::from_model_config(&model_cfg);
     let recipe_json = recipe.to_json()?;

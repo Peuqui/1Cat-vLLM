@@ -41,6 +41,17 @@ pub(super) fn create_prefill_partners(
         .collect()
 }
 
+/// A compiled-graph backend runs the whole step itself and reads no partner: the switch would be
+/// ignored, so it aborts the boot.
+pub(super) fn reject_prefill_overlap_on_compiled_backend(min_tokens: usize) -> Result<()> {
+    if min_tokens > 0 {
+        bail!(
+            "--prefill-overlap-min-tokens {min_tokens} has no effect on a compiled-graph backend"
+        );
+    }
+    Ok(())
+}
+
 /// One session per device; created in parallel when there are several, because the context setup of
 /// each device is slow and independent.
 pub(super) fn create_sessions(devices: &[i32]) -> Result<Vec<Session>> {
