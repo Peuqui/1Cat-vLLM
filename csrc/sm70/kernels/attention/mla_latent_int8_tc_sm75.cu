@@ -25,11 +25,29 @@ namespace {
 
 using onecat::sm75::ldmatrix_x4;
 using onecat::sm75::mma_m16n8k8_f16_f32;
-using onecat::sm75::movmatrix_trans;
 
 constexpr int kPld = kTcKeys + 8;  // probability row stride (16-byte rows)
 using Smem = TcSmem<kPld, 1, 0>;
 constexpr float kLog2e = 1.4426950408889634f;
+
+// Transpose of an 8x8 b16 matrix that each lane holds as one fragment register
+// (lane l: row l / 4, columns 2 * (l % 4), +1): lane l receives
+// (row 2 * (l % 4), +1, column l / 4).
+__device__ __forceinline__ uint32_t movmatrix_trans(uint32_t x) {
+  uint32_t r = 0u;
+#if defined(__CUDA_ARCH__)
+#if __CUDA_ARCH__ < 750
+#error "mla_latent_int8_tc_sm75.cu: movmatrix needs sm_75 or newer; compile *_sm75.cu for arch 75 only"
+#endif
+  asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;\n"
+               : "=r"(r)
+               : "r"(x));
+#else
+  // Host compilation pass only; a device pass below sm_75 stops at the #error.
+  (void)x;
+#endif
+  return r;
+}
 
 // Column of key `key` in partial-score row `row`: the stores of a half-warp
 // (rows r .. r + 3, eight columns) land on distinct banks.
