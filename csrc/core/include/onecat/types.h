@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define ONECAT_ABI_VERSION 20308u
+#define ONECAT_ABI_VERSION 20400u
 
 typedef enum OnecatStatus {
   ONECAT_OK = 0,
@@ -122,6 +122,7 @@ typedef struct OnecatTracerImpl* OnecatTracer;
 typedef struct OnecatCommImpl* OnecatComm;
 typedef struct OnecatHcPeerPoolImpl* OnecatHcPeerPool;
 typedef struct OnecatSmPartitionImpl* OnecatSmPartition;
+typedef struct OnecatCompiledRunnerImpl* OnecatCompiledRunner;
 
 // Returns ABI version compiled into the backend library.
 uint32_t onecat_abi_version(void);

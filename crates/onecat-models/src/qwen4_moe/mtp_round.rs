@@ -8,6 +8,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, GraphCache, OnecatStream, Session};
 
+use crate::blocks::should_run_stochastic_draft;
 use crate::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, MtpRoundInput, spec_graph_key,
 };
@@ -35,6 +36,9 @@ pub(super) struct MtpRoundMetaOffsets {
     pub(super) d_pos: usize,
     pub(super) d_slot: usize,
     pub(super) d_seq: usize,
+    // Behind what the kernels read (`fill_rope_positions`).
+    pub(super) v_rope: usize,
+    pub(super) d_rope: usize,
     pub(super) total_len: usize,
 }
 
@@ -54,7 +58,9 @@ pub(super) fn mtp_round_meta_offsets(eff_b: usize, k: usize) -> MtpRoundMetaOffs
     let d_pos = seq_slots + eff_b;
     let d_slot = d_pos + draft_stride;
     let d_seq = d_slot + draft_stride;
-    let total_len = d_seq + draft_stride;
+    let v_rope = d_seq + draft_stride;
+    let d_rope = v_rope + verify_toks;
+    let total_len = d_rope + draft_stride;
     MtpRoundMetaOffsets {
         verify_toks,
         v_tok,
@@ -68,7 +74,32 @@ pub(super) fn mtp_round_meta_offsets(eff_b: usize, k: usize) -> MtpRoundMetaOffs
         d_pos,
         d_slot,
         d_seq,
+        v_rope,
+        d_rope,
         total_len,
+    }
+}
+
+/// Writes the rotary positions of a round: of the tokens to verify, then of the inputs of draft
+/// steps `1..k`. Behind a picture they differ from the KV positions by the request's entry in
+/// `deltas`, which is empty without pictures. Rows past `base_kv_lens` belong to no request.
+pub(super) fn fill_rope_positions(
+    meta: &mut [i32],
+    off: &MtpRoundMetaOffsets,
+    eff_b: usize,
+    k: usize,
+    base_kv_lens: &[i32],
+    deltas: &[i32],
+) {
+    for b in 0..eff_b {
+        let base = base_kv_lens.get(b).copied();
+        let start = base.map(|len| len + deltas.get(b).copied().unwrap_or(0));
+        for j in 0..=k {
+            meta[off.v_rope + b * (k + 1) + j] = (start.unwrap_or(0) + j as i32).max(0);
+        }
+        for step in 0..k.saturating_sub(1) {
+            meta[off.d_rope + step * eff_b + b] = start.map_or(0, |p| (p + step as i32).max(0));
+        }
     }
 }
 
@@ -178,9 +209,6 @@ impl Qwen4MoeRank {
         stream: OnecatStream,
     ) -> Result<(Vec<i32>, Vec<i32>)> {
         self.step_io.has_active_mrope = false;
-        let has_rope_delta = round.rope_pos_deltas.iter().any(|&d| d != 0);
-        self.has_rope_pos_delta = has_rope_delta;
-
         let actual_b = round.num_seqs as usize;
         if actual_b == 0 {
             return Ok((Vec::new(), Vec::new()));
@@ -193,8 +221,7 @@ impl Qwen4MoeRank {
         let k1 = k + 1;
         let graph_bit = self.active_graph_key_bit();
         let sub_bit = self.active_sub_key_bit();
-        let use_graph = !has_rope_delta
-            && self.can_capture_mtp_lm_head(comm)
+        let use_graph = self.can_capture_mtp_lm_head(comm)
             && bucket_size.is_some_and(|b| {
                 b <= max_batch_mtp
                     && graph_cache
@@ -233,17 +260,6 @@ impl Qwen4MoeRank {
         let phys_dummy_gdn = self.shared.gdn_pool.phys_dummy_slot;
 
         // 1. Incremental per-row active-prefix block_table diff + coalesced round/verify/draft H2D
-        let mut draft_rope_steps = if has_rope_delta && k > 1 {
-            Some(vec![vec![0i32; eff_b]; k - 1])
-        } else {
-            None
-        };
-        let mut verify_rope_pos = if has_rope_delta {
-            Some(vec![0i32; verify_tokens])
-        } else {
-            None
-        };
-
         let use_gdn_replay = self.shared.gdn_pool.verify_replay_enabled()
             && eff_b <= self.shared.gdn_pool.rbuf_nmax()
             && k1 <= 8;
@@ -312,7 +328,6 @@ impl Qwen4MoeRank {
                     "mtp_seq_slots[{b}]={slot} out of 0..{max_batch_mtp}"
                 );
                 let base = round.base_kv_lens[b];
-                let delta = round.rope_pos_deltas.get(b).copied().unwrap_or(0);
                 let v_seq = base + (k1 as i32);
                 mtp.h_round_meta[off.v_seq + b] = v_seq;
                 mtp.h_round_meta[off.v_qs + b] = (b * k1) as i32;
@@ -341,9 +356,6 @@ impl Qwen4MoeRank {
                     mtp.h_round_meta[off.v_slot + idx] = round.verify_slot_mapping[idx];
                     mtp.h_round_meta[off.v_out_ss + idx] = round.out_state_slots[idx];
                     mtp.h_ver_tok_to_seq[idx] = b as i32;
-                    if let Some(ref mut v_rope) = verify_rope_pos {
-                        v_rope[idx] = (base + delta + (j as i32)).max(0);
-                    }
                 }
             }
             for b in actual_b..eff_b {
@@ -364,9 +376,6 @@ impl Qwen4MoeRank {
                         dummy_slot + (j as i32).min(block_size_i32 - 1);
                     mtp.h_round_meta[off.v_out_ss + idx] = dummy_gdn;
                     mtp.h_ver_tok_to_seq[idx] = b as i32;
-                    if let Some(ref mut v_rope) = verify_rope_pos {
-                        v_rope[idx] = j as i32;
-                    }
                 }
             }
             mtp.h_round_meta[off.v_qs + eff_b] = verify_tokens as i32;
@@ -375,7 +384,6 @@ impl Qwen4MoeRank {
                 let s_off = (step - 1) * eff_b;
                 for b in 0..actual_b {
                     let base = round.base_kv_lens[b];
-                    let delta = round.rope_pos_deltas.get(b).copied().unwrap_or(0);
                     let pos = (base + (step as i32) - 1).max(0);
                     let sl = base + (step as i32);
                     mtp.h_round_meta[off.d_pos + s_off + b] = pos;
@@ -389,9 +397,6 @@ impl Qwen4MoeRank {
                         round.out_state_slots[b * k1 + (step - 2)]
                     };
                     mtp.h_draft_out_ss[s_off + b] = round.out_state_slots[b * k1 + (step - 1)];
-                    if let Some(ref mut steps_rope) = draft_rope_steps {
-                        steps_rope[step - 1][b] = (base + delta + (step as i32) - 1).max(0);
-                    }
                 }
                 for b in actual_b..eff_b {
                     mtp.h_round_meta[off.d_pos + s_off + b] = 0;
@@ -400,11 +405,16 @@ impl Qwen4MoeRank {
                     mtp.h_draft_seq_lens_cb[s_off + b] = 0;
                     mtp.h_draft_in_ss[s_off + b] = dummy_gdn;
                     mtp.h_draft_out_ss[s_off + b] = -1;
-                    if let Some(ref mut steps_rope) = draft_rope_steps {
-                        steps_rope[step - 1][b] = 0;
-                    }
                 }
             }
+            fill_rope_positions(
+                &mut mtp.h_round_meta,
+                &off,
+                eff_b,
+                k,
+                &round.base_kv_lens[..actual_b],
+                &round.rope_pos_deltas,
+            );
 
             mtp.d_round_meta
                 .copy_from_host_slice(&mtp.h_round_meta[..off.total_len], stream)?;
@@ -432,7 +442,16 @@ impl Qwen4MoeRank {
             }
         }
 
-        let use_split_verify = use_graph
+        let use_stochastic = {
+            let mtp = self.mtp_ref()?;
+            let active_lm = mtp.own_lm_head.as_ref().unwrap_or(&self.lm_head);
+            should_run_stochastic_draft(round.materialize_logits, &round.draft_sampling, active_lm)
+        };
+        if let Some(ref mut mtp) = self.mtp {
+            mtp.last_draft_dist = None;
+        }
+        let use_split_verify = !use_stochastic
+            && use_graph
             && self.shared.use_hc
             && self.shared.ple.as_ref().is_some_and(|p| p.layer_idx == 1)
             && self.shared.layers.len() > 1
@@ -449,7 +468,20 @@ impl Qwen4MoeRank {
         // 2. Draft + Target Verify (zero mid-round host sync when PLE is absent or Split-Verify active!)
         let mut drafts_on_host = false;
         self.spec_timer.mark_start(sess, stream)?;
-        if use_graph {
+        if use_stochastic {
+            self.run_mtp_draft_steps_stochastic_dmtp(
+                sess,
+                comm,
+                actual_b,
+                eff_b,
+                k,
+                round.max_kv_len,
+                dst_stride as i32,
+                &round.draft_sampling,
+                stream,
+            )?;
+            drafts_on_host = true;
+        } else if use_graph {
             graph_cache.launch(draft_key, stream)?;
         } else {
             self.run_mtp_draft_steps_dmtp(
@@ -460,15 +492,10 @@ impl Qwen4MoeRank {
                 round.max_kv_len,
                 dst_stride as i32,
                 false,
-                draft_rope_steps.as_deref(),
                 stream,
             )?;
         }
         self.spec_timer.mark_after_draft(stream)?;
-
-        if let Some(ref v_rope) = verify_rope_pos {
-            self.d_rope_positions.copy_from_host_slice(v_rope, stream)?;
-        }
 
         if use_split_verify {
             let copy_stream = sess.copy_stream();
@@ -520,7 +547,7 @@ impl Qwen4MoeRank {
             }
         } else {
             if self.shared.ple.is_some() {
-                {
+                if !drafts_on_host {
                     let mtp = self.mtp_mut()?;
                     ops_mem::memcpy_d2h_slice_async(
                         &mut mtp.h_round_out[..actual_b * k],
@@ -528,8 +555,8 @@ impl Qwen4MoeRank {
                         stream,
                     )?;
                     ops_mem::stream_sync(stream)?;
+                    drafts_on_host = true;
                 }
-                drafts_on_host = true;
                 let mut v_tokens = vec![0i32; verify_tokens];
                 {
                     let mtp = self.mtp_ref()?;

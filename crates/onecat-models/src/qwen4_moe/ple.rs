@@ -24,8 +24,8 @@ use super::ple_lock::{lock_table_when_warm, open_shared_table};
 use super::shared::Qwen4ExecView;
 use super::types::{PleScratch, PleShared, PleTable};
 use super::{
-    PlePrefetchYieldGuard, decode_ple_rows_parallel, decode_ple_rows_serial, prefetch_ple_row,
-    start_ple_prefetch_if_cold,
+    PlePrefetchYieldGuard, decode_ple_rows_parallel, decode_ple_rows_serial, decodes_in_parallel,
+    prefetch_ple_row, start_ple_prefetch_if_cold,
 };
 
 // ============================================================================
@@ -302,7 +302,8 @@ impl PleShared {
         let emb_dim = 16 * self.table.row_dim;
         let slot_idx = {
             let ple_yield = PlePrefetchYieldGuard::enter();
-            let use_parallel = (ple_yield.is_active() && num_tokens > 16) || num_tokens >= 256;
+            let use_parallel =
+                decodes_in_parallel(&self.table.mmap, num_tokens, ple_yield.is_active());
             let (slot_idx, h_buf) = ops_mem::pinned_ring_acquire_slice::<u16>(
                 &mut scratch.pinned_ring,
                 num_tokens * emb_dim,

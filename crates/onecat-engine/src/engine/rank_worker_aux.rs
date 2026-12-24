@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
+use std::collections::HashSet;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use onecat_kv::{HiCacheEvictOp, HiCachePrefetchOp, StateL2DemoteOp, StateL2PromoteOp};
 use onecat_models::blocks::TIERED_OVERFLOW_GRAPH_BIT;
 use onecat_models::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, StepInput, spec_graph_key,
 };
-use onecat_ops::OnecatStream;
+use onecat_ops::{OnecatStream, device_query};
 use onecat_plan::SpecAccelPolicy;
+use tracing::warn;
 
 use super::super::rank_worker_init::{
     ActiveRankState, RankCtx, capture_decode_bucket_lockstep, capture_mtp_bucket_lockstep,
@@ -49,6 +51,41 @@ pub(super) fn run_lockstep_cuda_alloc<T>(
         }
         Ok(v) => Ok(v),
     }
+}
+
+/// GPU memory that a graph recorded while serving leaves free. Pictures, the sampler and the
+/// communicator allocate at their first use too: a failure there ends the engine, while a round
+/// without its graph only takes longer.
+const FREE_BESIDE_GRAPHS_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Has every rank the memory for one more graph?
+fn all_ranks_can_record(ctx: &RankCtx, lockstep_gen: &mut u64, streams: usize) -> bool {
+    let room = run_lockstep_cuda_alloc(
+        ctx.world_size,
+        &ctx.graph_barrier,
+        &ctx.lockstep_failed_gen,
+        lockstep_gen,
+        || {
+            let free = device_query(ctx.sess.device_id())?.free_vram_bytes;
+            ensure!(
+                free >= FREE_BESIDE_GRAPHS_BYTES,
+                "only {} MiB of GPU memory are free",
+                free >> 20
+            );
+            Ok(())
+        },
+    );
+    if let Err(e) = &room {
+        warn!(rank = ctx.rank, streams, error = %e, "no graph recorded for this number of streams");
+    }
+    room.is_ok()
+}
+
+/// A round whose number of streams has no graph replays the next larger one of its width.
+fn recorded_streams(recorded: &HashSet<(usize, usize)>, streams: usize, k: usize) -> usize {
+    let fits = |&&(b, width): &&(usize, usize)| width == k && b >= streams;
+    let sizes = recorded.iter().filter(fits).map(|&(b, _)| b);
+    sizes.min().unwrap_or(streams)
 }
 
 pub(super) fn sync_tiered_kv_lockstep(
@@ -115,15 +152,16 @@ pub(super) fn resolve_decode_graph_key(
         && !captured.contains(&bucket)
         && !failed.contains(&bucket)
     {
-        let ok = capture_decode_bucket_lockstep(
-            ctx,
-            st.runner.as_mut(),
-            &st.graph_cache,
-            bucket,
-            key_bit,
-            false,
-            stream,
-        )?;
+        let ok = all_ranks_can_record(ctx, &mut st.lockstep_gen, bucket)
+            && capture_decode_bucket_lockstep(
+                ctx,
+                st.runner.as_mut(),
+                &st.graph_cache,
+                bucket,
+                key_bit,
+                false,
+                stream,
+            )?;
         if ok {
             captured.insert(bucket);
         } else {
@@ -175,24 +213,26 @@ pub(super) fn resolve_mtp_graph_bucket(
         && !captured.contains(&(b, k))
         && !failed.contains(&(b, k))
     {
-        let ok = capture_mtp_bucket_lockstep(
-            ctx,
-            st.runner.as_mut(),
-            &st.graph_cache,
-            b,
-            k,
-            max_k,
-            key_bit,
-            false,
-            stream,
-        )?;
+        let ok = all_ranks_can_record(ctx, &mut st.lockstep_gen, b)
+            && capture_mtp_bucket_lockstep(
+                ctx,
+                st.runner.as_mut(),
+                &st.graph_cache,
+                b,
+                k,
+                max_k,
+                key_bit,
+                false,
+                stream,
+            )?;
         if ok {
             captured.insert((b, k));
         } else {
             failed.insert((b, k));
         }
     }
-    Ok(bucket.filter(|&b| {
+    let replayed = bucket.map(|b| recorded_streams(captured, b, k));
+    Ok(replayed.filter(|&b| {
         k_graph_eligible
             && captured.contains(&(b, k))
             && st
@@ -273,48 +313,52 @@ pub(super) fn execute_state_l2_promotes_lockstep(
     slab.execute_promotes(runner, promote_ops, stream)
 }
 
-pub(super) fn execute_hicache_lockstep(
+/// Runs L1 -> L2 HiCache D2H evictions under a TP lockstep barrier BEFORE `save_state_tails`
+/// and `release_gdn_slots` so newly saved window/GDN tails can never overwrite an evicted GPU
+/// prefix slot before its snapshot is read into host RAM.
+pub(super) fn execute_hicache_evicts_lockstep(
     ctx: &RankCtx,
     st: &mut ActiveRankState,
     evict_ops: &[HiCacheEvictOp],
-    prefetch_ops: &[HiCachePrefetchOp],
     stream: OnecatStream,
 ) -> Result<()> {
-    if evict_ops.is_empty() && prefetch_ops.is_empty() {
+    if evict_ops.is_empty() {
         return Ok(());
     }
     let Some(ref mut hc) = st.hicache_host else {
         return Ok(());
     };
-    let split_shared_replica =
-        hc.replica_group_size() > 1 && !evict_ops.is_empty() && !prefetch_ops.is_empty();
     let runner = st.runner.as_ref();
-    if split_shared_replica {
-        // When TP ranks share a deduplicated host slab, complete leader D2H evictions across
-        // a lockstep barrier BEFORE any follower rank reads prefetches from that shared slab.
-        run_lockstep_cuda_alloc(
-            ctx.world_size,
-            &ctx.graph_barrier,
-            &ctx.lockstep_failed_gen,
-            &mut st.lockstep_gen,
-            || hc.execute_ops(runner, evict_ops, &[], stream),
-        )?;
-        run_lockstep_cuda_alloc(
-            ctx.world_size,
-            &ctx.graph_barrier,
-            &ctx.lockstep_failed_gen,
-            &mut st.lockstep_gen,
-            || hc.execute_ops(runner, &[], prefetch_ops, stream),
-        )
-    } else {
-        run_lockstep_cuda_alloc(
-            ctx.world_size,
-            &ctx.graph_barrier,
-            &ctx.lockstep_failed_gen,
-            &mut st.lockstep_gen,
-            || hc.execute_ops(runner, evict_ops, prefetch_ops, stream),
-        )
+    run_lockstep_cuda_alloc(
+        ctx.world_size,
+        &ctx.graph_barrier,
+        &ctx.lockstep_failed_gen,
+        &mut st.lockstep_gen,
+        || hc.execute_ops(runner, evict_ops, &[], stream),
+    )
+}
+
+/// Runs L2 -> L1 HiCache H2D prefetches under a TP lockstep barrier AFTER evictions and tail saves.
+pub(super) fn execute_hicache_prefetches_lockstep(
+    ctx: &RankCtx,
+    st: &mut ActiveRankState,
+    prefetch_ops: &[HiCachePrefetchOp],
+    stream: OnecatStream,
+) -> Result<()> {
+    if prefetch_ops.is_empty() {
+        return Ok(());
     }
+    let Some(ref mut hc) = st.hicache_host else {
+        return Ok(());
+    };
+    let runner = st.runner.as_ref();
+    run_lockstep_cuda_alloc(
+        ctx.world_size,
+        &ctx.graph_barrier,
+        &ctx.lockstep_failed_gen,
+        &mut st.lockstep_gen,
+        || hc.execute_ops(runner, &[], prefetch_ops, stream),
+    )
 }
 
 pub(super) fn prepare_step_lockstep(
@@ -389,11 +433,22 @@ pub(super) fn run_mtp_prefill_sync(
 
 #[cfg(test)]
 mod tests {
-    use super::run_lockstep_cuda_alloc;
+    use super::{recorded_streams, run_lockstep_cuda_alloc};
     use anyhow::bail;
+    use std::collections::HashSet;
     use std::sync::atomic::AtomicU64;
     use std::sync::{Arc, Barrier};
     use std::thread;
+
+    #[test]
+    fn a_round_without_a_graph_replays_the_next_larger_one_of_its_width() {
+        let recorded = HashSet::from([(4, 3), (8, 3), (6, 1), (16, 3)]);
+        assert_eq!(recorded_streams(&recorded, 4, 3), 4);
+        assert_eq!(recorded_streams(&recorded, 5, 3), 8);
+        assert_eq!(recorded_streams(&recorded, 5, 1), 6);
+        // No larger one: the round runs its passes directly, as it would without graphs.
+        assert_eq!(recorded_streams(&recorded, 17, 3), 17);
+    }
 
     #[test]
     fn lockstep_cuda_alloc_both_ranks_succeed() {

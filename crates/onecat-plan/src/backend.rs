@@ -32,6 +32,8 @@ pub enum ArchBackend {
     Sm89,
     /// NVIDIA Hopper (`sm_90`, e.g., H100 / H200).
     Sm90,
+    /// Intel Habana Gaudi 2 (`hl225`, whole-step compiled graph backend).
+    Gaudi2,
 }
 
 impl ArchBackend {
@@ -80,6 +82,7 @@ impl ArchBackend {
             Self::Sm86 => "sm86",
             Self::Sm89 => "sm89",
             Self::Sm90 => "sm90",
+            Self::Gaudi2 => "gaudi2",
         }
     }
 
@@ -93,6 +96,7 @@ impl ArchBackend {
             Self::Sm86 => "lib1cat_sm86.so",
             Self::Sm89 => "lib1cat_sm89.so",
             Self::Sm90 => "lib1cat_sm90.so",
+            Self::Gaudi2 => "lib1cat_gaudi2.so",
         }
     }
 
@@ -104,11 +108,12 @@ impl ArchBackend {
             Self::Sm70 => Some("ONECAT_SM70_LIB_DIR"),
             Self::Sm75 => Some("ONECAT_SM75_LIB_DIR"),
             Self::Sm86 => Some("ONECAT_SM86_LIB_DIR"),
+            Self::Gaudi2 => Some("ONECAT_GAUDI2_LIB_DIR"),
             Self::Sm80 | Self::Sm89 | Self::Sm90 => None,
         }
     }
 
-    /// Minimum SM version supported by this backend (`major * 10 + minor`).
+    /// Minimum SM version supported by this backend (`major * 10 + minor`, `0` for non-CUDA).
     #[inline]
     pub const fn min_sm(self) -> u32 {
         match self {
@@ -118,10 +123,11 @@ impl ArchBackend {
             Self::Sm86 => 86,
             Self::Sm89 => 89,
             Self::Sm90 => 90,
+            Self::Gaudi2 => 0,
         }
     }
 
-    /// Maximum SM version supported by this backend (`major * 10 + minor`).
+    /// Maximum SM version supported by this backend (`major * 10 + minor`, `0` for non-CUDA).
     #[inline]
     pub const fn max_sm(self) -> u32 {
         match self {
@@ -131,6 +137,7 @@ impl ArchBackend {
             Self::Sm86 => 86,
             Self::Sm89 => 89,
             Self::Sm90 => 90,
+            Self::Gaudi2 => 0,
         }
     }
 }
@@ -158,6 +165,12 @@ impl BackendCapabilities {
     pub const MOE_GEGLU: u32 = OnecatBackendCaps::ONECAT_CAP_MOE_GEGLU as u32;
     pub const GREEN_CTX_LANE: u32 = OnecatBackendCaps::ONECAT_CAP_GREEN_CTX_LANE as u32;
     pub const KV_TQ4_QSA_D256: u32 = OnecatBackendCaps::ONECAT_CAP_KV_TQ4_QSA_D256 as u32;
+    pub const COMPILED_GRAPH_BACKEND: u32 =
+        OnecatBackendCaps::ONECAT_CAP_COMPILED_GRAPH_BACKEND as u32;
+    pub const LOCKSTEP_DP_EP: u32 = OnecatBackendCaps::ONECAT_CAP_LOCKSTEP_DP_EP as u32;
+    pub const PHASE_SEPARATED_ONLY: u32 = OnecatBackendCaps::ONECAT_CAP_PHASE_SEPARATED_ONLY as u32;
+    pub const L3_NVME_KV: u32 = OnecatBackendCaps::ONECAT_CAP_L3_NVME_KV as u32;
+    pub const CROSS_DP_KV_MIGRATE: u32 = OnecatBackendCaps::ONECAT_CAP_CROSS_DP_KV_MIGRATE as u32;
 
     #[inline]
     pub const fn from_bits(bits: u32) -> Self {
@@ -239,6 +252,15 @@ impl BackendCapabilities {
                     | Self::LORA_BGMV
                     | Self::MOE_GEGLU
             }
+            ArchBackend::Gaudi2 => {
+                Self::FP8_NATIVE_TC
+                    | Self::BF16_NATIVE
+                    | Self::COMPILED_GRAPH_BACKEND
+                    | Self::LOCKSTEP_DP_EP
+                    | Self::PHASE_SEPARATED_ONLY
+                    | Self::L3_NVME_KV
+                    | Self::CROSS_DP_KV_MIGRATE
+            }
         };
         Self { bits }
     }
@@ -282,13 +304,43 @@ impl BackendCapabilities {
     pub const fn has_moe_geglu(self) -> bool {
         self.contains(Self::MOE_GEGLU)
     }
+
+    #[inline]
+    pub const fn is_compiled_graph_backend(self) -> bool {
+        self.contains(Self::COMPILED_GRAPH_BACKEND)
+    }
+
+    #[inline]
+    pub const fn has_lockstep_dp_ep(self) -> bool {
+        self.contains(Self::LOCKSTEP_DP_EP)
+    }
+
+    #[inline]
+    pub const fn requires_phase_separation(self) -> bool {
+        self.contains(Self::PHASE_SEPARATED_ONLY)
+    }
+
+    #[inline]
+    pub const fn has_l3_nvme_kv(self) -> bool {
+        self.contains(Self::L3_NVME_KV)
+    }
+
+    #[inline]
+    pub const fn has_cross_dp_kv_migrate(self) -> bool {
+        self.contains(Self::CROSS_DP_KV_MIGRATE)
+    }
 }
 
 /// Why `card` cannot run on the native library described by `backend`, or `None` when it can.
 ///
 /// One library serves one architecture (`min_sm..=max_sm` of `onecat_query_backend_info`), so the
 /// card's compute capability must lie in that range. The reason names the library the card needs.
+/// A backend without a compute capability (`min_sm == max_sm == 0`, non-CUDA) serves every device
+/// it reports.
 pub fn backend_mismatch(backend: &BackendInfo, card: &DeviceInfo) -> Option<String> {
+    if backend.min_sm == 0 && backend.max_sm == 0 {
+        return None;
+    }
     let sm = u32::try_from(card.sm_major * 10 + card.sm_minor).ok()?;
     if (backend.min_sm..=backend.max_sm).contains(&sm) {
         return None;
@@ -318,8 +370,8 @@ pub fn backend_mismatch(backend: &BackendInfo, card: &DeviceInfo) -> Option<Stri
 /// 1. Caller-provided `search_dirs` (in order)
 /// 2. `ONECAT_BACKEND_LIB_DIR` environment variable
 /// 3. The architecture's own directory variable, `ArchBackend::lib_dir_env` (`ONECAT_SM70_LIB_DIR`
-///    for `Sm70`, `ONECAT_SM75_LIB_DIR` for `Sm75`, `ONECAT_SM86_LIB_DIR` for `Sm86`; the others
-///    have none)
+///    for `Sm70`, `ONECAT_SM75_LIB_DIR` for `Sm75`, `ONECAT_SM86_LIB_DIR` for `Sm86`,
+///    `ONECAT_GAUDI2_LIB_DIR` for `Gaudi2`; the others have none)
 /// 4. Directory containing the running executable
 pub fn resolve_backend_library(arch: ArchBackend, search_dirs: &[PathBuf]) -> Option<PathBuf> {
     let backend_dir = std::env::var_os("ONECAT_BACKEND_LIB_DIR")
@@ -480,6 +532,10 @@ mod tests {
         assert_eq!(ArchBackend::Sm75.max_sm(), 75);
         assert_eq!(ArchBackend::Sm75.lib_dir_env(), Some("ONECAT_SM75_LIB_DIR"));
         assert_eq!(ArchBackend::Sm90.lib_dir_env(), None);
+        assert_eq!(
+            ArchBackend::Gaudi2.lib_dir_env(),
+            Some("ONECAT_GAUDI2_LIB_DIR")
+        );
 
         assert_eq!(ArchBackend::Sm80.backend_lib_name(), "lib1cat_sm80.so");
         assert_eq!(ArchBackend::Sm86.backend_lib_name(), "lib1cat_sm86.so");

@@ -30,6 +30,24 @@ struct OnecatGraphCacheImpl {
   }
 };
 
+static bool is_fatal_sticky_cuda_error(cudaError_t err) {
+  switch (err) {
+    case cudaErrorIllegalAddress:
+    case cudaErrorIllegalInstruction:
+    case cudaErrorMisalignedAddress:
+    case cudaErrorHardwareStackError:
+    case cudaErrorLaunchFailure:
+    case cudaErrorAssert:
+    case cudaErrorECCUncorrectable:
+    case cudaErrorDeviceUninitialized:
+    case cudaErrorDevicesUnavailable:
+    case cudaErrorUnknown:
+      return true;
+    default:
+      return false;
+  }
+}
+
 extern "C" {
 
 OnecatStatus onecat_graph_cache_create(OnecatSession sess,
@@ -113,6 +131,9 @@ OnecatStatus onecat_graph_end_capture(OnecatGraphCache cache,
     if (graph != nullptr) {
       (void)cudaGraphDestroy(graph);
     }
+    if (!is_fatal_sticky_cuda_error(end_err)) {
+      (void)cudaGetLastError();
+    }
     return onecat::detail::check_cuda(end_err, __FILE__, __LINE__);
   }
   if (graph == nullptr) {
@@ -125,6 +146,9 @@ OnecatStatus onecat_graph_end_capture(OnecatGraphCache cache,
   cudaError_t inst_err = cudaGraphInstantiateWithFlags(&exec, graph, 0);
   (void)cudaGraphDestroy(graph);
   if (inst_err != cudaSuccess) {
+    if (!is_fatal_sticky_cuda_error(inst_err)) {
+      (void)cudaGetLastError();
+    }
     return onecat::detail::check_cuda(inst_err, __FILE__, __LINE__);
   }
 
@@ -170,8 +194,32 @@ OnecatStatus onecat_graph_launch(OnecatGraphCache cache, uint64_t bucket_key,
 
   onecat::detail::ScopedDevice sd(cache->device_id);
   ONECAT_CUDA_CHECK(sd.err);
-  ONECAT_CUDA_CHECK(
-      cudaGraphLaunch(exec, onecat::detail::unwrap_stream(stream)));
+  // Circuit-breaker (#2085): NVIDIA driver 580 can SIGSEGV inside cuGraphLaunch
+  // if the CUDA context or stream already carries an unconsumed fatal sticky
+  // error (e.g. Xid 31 / illegal memory access). Clear benign recoverable
+  // thread-local errors (e.g. handled capture OOM) so healthy buckets keep
+  // replaying in TP lockstep without falsely aborting one rank.
+  cudaError_t sticky = cudaPeekAtLastError();
+  if (sticky != cudaSuccess) {
+    if (is_fatal_sticky_cuda_error(sticky)) {
+      onecat::detail::set_last_error(
+          "onecat_graph_launch: aborted before cudaGraphLaunch(0x%" PRIx64
+          ") due to fatal CUDA error: %s (%d)",
+          bucket_key, cudaGetErrorString(sticky), static_cast<int>(sticky));
+      return ONECAT_ERR_CUDA;
+    }
+    (void)cudaGetLastError();
+  }
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  cudaError_t q_err = cudaStreamQuery(cu_stream);
+  if (q_err != cudaSuccess && q_err != cudaErrorNotReady) {
+    onecat::detail::set_last_error(
+        "onecat_graph_launch: aborted before cudaGraphLaunch(0x%" PRIx64
+        ") due to poisoned stream: %s (%d)",
+        bucket_key, cudaGetErrorString(q_err), static_cast<int>(q_err));
+    return ONECAT_ERR_CUDA;
+  }
+  ONECAT_CUDA_CHECK(cudaGraphLaunch(exec, cu_stream));
   return ONECAT_OK;
 }
 

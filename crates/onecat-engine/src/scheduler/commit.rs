@@ -282,6 +282,7 @@ impl ContinuousScheduler {
             self.unpin_hybrid_hash(pin_hash);
         }
         self.release_tail_save_pins(&scheduled.tail_saves);
+        self.drain_deferred_gdn_slot_recycles();
         if let Some(ref mut hc) = self.hybrid_cache {
             for &(_, _, dst_prefix_slot, _, _) in &scheduled.pending_gdn_saves {
                 hc.recycle_gdn_slot(dst_prefix_slot);
@@ -527,6 +528,7 @@ impl ContinuousScheduler {
             self.unpin_hybrid_hash(pin_hash);
         }
         self.release_tail_save_pins(&scheduled.tail_saves);
+        self.drain_deferred_gdn_slot_recycles();
 
         for (i, meta) in scheduled.seqs.iter().enumerate() {
             let Some(seq) = self.running.iter_mut().find(|s| s.req.id == meta.seq_id) else {
@@ -560,6 +562,7 @@ impl ContinuousScheduler {
                 if seq.req.sampling.stop_strings.is_empty() {
                     super::vision_prefix::commit_decode_kv_prefix(
                         &mut self.kv_pool,
+                        &self.prompt_keys,
                         hybrid_active,
                         seq,
                     );
@@ -576,6 +579,7 @@ impl ContinuousScheduler {
                 stats.prefill_tokens += meta.chunk_tokens;
                 super::vision_prefix::commit_prefill_kv_prefix(
                     &mut self.kv_pool,
+                    &self.prompt_keys,
                     hybrid_active,
                     seq,
                     &scheduled.pending_gdn_saves,
@@ -606,7 +610,12 @@ impl ContinuousScheduler {
             let next_tok = sampled_tokens[i];
             let lp = logprobs.and_then(|arr| arr.get(i).cloned().flatten());
             let item = Self::stage_token_for_seq(seq, next_tok, lp, &self.eos_token_ids, max_ctx);
-            super::vision_prefix::commit_decode_kv_prefix(&mut self.kv_pool, hybrid_active, seq);
+            super::vision_prefix::commit_decode_kv_prefix(
+                &mut self.kv_pool,
+                &self.prompt_keys,
+                hybrid_active,
+                seq,
+            );
 
             if item.finish_reason.is_some() {
                 finished_ids.push(seq.req.id);
@@ -702,6 +711,8 @@ impl ContinuousScheduler {
             self.kv_pool
                 .unpin_hicache_prefetch_ops(&scheduled.hicache_prefetch_ops);
         }
+        self.release_tail_save_pins(&scheduled.tail_saves);
+        self.drain_deferred_gdn_slot_recycles();
 
         for (i, meta) in scheduled.seqs.iter().enumerate() {
             let Some(idx) = self.running.iter().position(|s| s.req.id == meta.seq_id) else {
@@ -756,6 +767,7 @@ impl ContinuousScheduler {
             if finished {
                 super::vision_prefix::commit_decode_kv_prefix(
                     &mut self.kv_pool,
+                    &self.prompt_keys,
                     self.hybrid_cache.is_some(),
                     &self.running[idx],
                 );
@@ -842,6 +854,7 @@ impl ContinuousScheduler {
                 if let Some(seq) = self.running.iter().find(|s| s.req.id == seq_id) {
                     super::vision_prefix::commit_decode_kv_prefix(
                         &mut self.kv_pool,
+                        &self.prompt_keys,
                         self.hybrid_cache.is_some(),
                         seq,
                     );
@@ -898,6 +911,7 @@ impl ContinuousScheduler {
                 .unpin_hicache_prefetch_ops(&scheduled.hicache_prefetch_ops);
         }
         self.release_tail_save_pins(&scheduled.tail_saves);
+        self.drain_deferred_gdn_slot_recycles();
 
         for i in 0..b {
             let cand_slice = &scheduled.round.out_state_slots[i * k1..(i + 1) * k1];
@@ -980,6 +994,7 @@ impl ContinuousScheduler {
             }
             super::vision_prefix::commit_decode_kv_prefix(
                 &mut self.kv_pool,
+                &self.prompt_keys,
                 self.hybrid_cache.is_some(),
                 seq,
             );
@@ -1088,6 +1103,7 @@ impl ContinuousScheduler {
                 .unpin_hicache_prefetch_ops(&scheduled.hicache_prefetch_ops);
         }
         self.release_tail_save_pins(&scheduled.tail_saves);
+        self.drain_deferred_gdn_slot_recycles();
 
         for i in 0..b {
             let cand_slice = &scheduled.round.out_state_slots[i * k1..(i + 1) * k1];
@@ -1171,6 +1187,7 @@ impl ContinuousScheduler {
             }
             super::vision_prefix::commit_decode_kv_prefix(
                 &mut self.kv_pool,
+                &self.prompt_keys,
                 self.hybrid_cache.is_some(),
                 seq,
             );

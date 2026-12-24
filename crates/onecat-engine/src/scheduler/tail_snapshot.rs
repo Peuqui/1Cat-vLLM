@@ -108,9 +108,12 @@ impl ContinuousScheduler {
             if let Some(pos) = self
                 .pending_tail_save_pins
                 .iter()
-                .position(|&(slot, _)| slot == dst)
+                .position(|&(slot, _, _)| slot == dst)
             {
-                let (_, hash) = self.pending_tail_save_pins.remove(pos);
+                let (_, hash, pinned_kv) = self.pending_tail_save_pins.remove(pos);
+                if pinned_kv {
+                    self.kv_pool.unpin_prefix_hash(hash);
+                }
                 if let Some(ref mut hc) = self.hybrid_cache {
                     let _ = hc.unpin_saved(hash);
                 }
@@ -118,9 +121,23 @@ impl ContinuousScheduler {
         }
     }
 
+    /// Lets KV eviction take the blocks of copies that are still to be made: a copy is worth less
+    /// than the request that would end for want of them. Returns whether any were held.
+    pub(super) fn unpin_tail_save_blocks(&mut self) -> bool {
+        let mut held = false;
+        for (_, hash, pinned_kv) in &mut self.pending_tail_save_pins {
+            if std::mem::take(pinned_kv) {
+                self.kv_pool.unpin_prefix_hash(*hash);
+                held = true;
+            }
+        }
+        held
+    }
+
     /// Queues the copies of a finished step's prompt checkpoints that were registered.
-    /// Pins each target hash until the next step finishes `save_state_tails` so Premix L2
-    /// demotion or slot reuse can never read or overwrite an unmaterialized GPU tail slot.
+    /// Pins each target hash in BOTH `HybridPrefixCache` and `UnifiedRadixCache` until the next
+    /// step finishes `save_state_tails` so KV eviction, Premix L2 demotion, or slot reuse can
+    /// never read or overwrite an unmaterialized GPU tail slot.
     pub(super) fn queue_prompt_tail_saves(&mut self, deferred: &[(i32, i32, i32, u64)]) {
         for &(src, dst, tokens, hash) in deferred {
             if self
@@ -128,9 +145,12 @@ impl ContinuousScheduler {
                 .as_ref()
                 .is_some_and(|hc| holds(hc, hash, dst))
             {
+                let pinned_kv = self.kv_pool.pin_prefix_hash(hash);
                 if let Some(ref mut hc) = self.hybrid_cache {
                     let _ = hc.pin_for_save(hash);
-                    self.pending_tail_save_pins.push((dst, hash));
+                    self.pending_tail_save_pins.push((dst, hash, pinned_kv));
+                } else if pinned_kv {
+                    self.kv_pool.unpin_prefix_hash(hash);
                 }
                 self.pending_tail_saves.push((src, dst, tokens));
             }
@@ -147,17 +167,14 @@ impl ContinuousScheduler {
         if end <= seq.req.prompt_tokens.len() {
             return;
         }
-        let Some(boundary_hash) = super::vision_prefix::prefix_key_for_end(
-            &seq.all_tokens,
+        let Some(boundary_hash) = self.prompt_keys.with(
+            &seq.all_tokens[..end],
             &seq.req.vision_images,
             seq.req.lora_hash(),
             bs,
-            end,
             false,
-        )
-        .as_slice()
-        .last()
-        .copied() else {
+            |keys| keys.last().copied(),
+        ) else {
             return;
         };
         let allocated = match self.hybrid_cache.as_mut() {
@@ -174,6 +191,7 @@ impl ContinuousScheduler {
         };
         super::vision_prefix::commit_kv_prefix(
             &mut self.kv_pool,
+            &self.prompt_keys,
             seq.req.id,
             &seq.all_tokens,
             end,
@@ -205,10 +223,13 @@ impl ContinuousScheduler {
             .as_ref()
             .is_some_and(|hc| holds(hc, boundary_hash, dst_prefix_slot))
         {
+            let pinned_kv = self.kv_pool.pin_prefix_hash(boundary_hash);
             if let Some(ref mut hc) = self.hybrid_cache {
                 let _ = hc.pin_for_save(boundary_hash);
                 self.pending_tail_save_pins
-                    .push((dst_prefix_slot, boundary_hash));
+                    .push((dst_prefix_slot, boundary_hash, pinned_kv));
+            } else if pinned_kv {
+                self.kv_pool.unpin_prefix_hash(boundary_hash);
             }
             self.pending_tail_saves
                 .push((seq.gdn_slot, dst_prefix_slot, end as i32));

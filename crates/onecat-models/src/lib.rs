@@ -12,6 +12,7 @@ pub mod mistral5;
 pub mod muse_glimmer;
 pub mod qwen35_dense;
 pub mod qwen4_moe;
+pub mod recipe;
 mod runner_io;
 
 use std::ffi::c_void;
@@ -35,6 +36,7 @@ pub use mistral5::Mistral5Rank;
 pub use muse_glimmer::MuseGlimmerRank;
 pub use qwen4_moe::{PleWarmupSnapshot, Qwen4MoeRank, ple_warmup_status};
 pub use qwen35_dense::Qwen35DenseRank;
+pub use recipe::{AttentionKind, MacroBlockDesc, ModelRecipe, ResidualKind, SpecDraftKind};
 pub use runner_io::{
     DraftSamplingSpec, DraftTopKDist, GraphCaptureDims, LoraAdapterSummary, MtpRoundInput,
     MtpSyncInput, PrefillLaneChunkInput, PrefillLaneRunner, StepInput, VisionStepInput,
@@ -173,6 +175,12 @@ pub trait ModelRunner: Send {
     /// `(src_active_log, dst_prefix)` via async D2D copies AFTER forward completes.
     fn save_gdn_states(&mut self, _copies: &[(i32, i32)], _stream: OnecatStream) -> Result<()> {
         Ok(())
+    }
+
+    /// Runtime override for `max_rows_after_saved_state` (tokens a prefill chunk may run past an
+    /// inline `split_save` checkpoint). `None` inherits `ModelFamily::max_rows_after_saved_state`.
+    fn max_rows_after_saved_state(&self) -> Option<usize> {
+        None
     }
 
     /// Makes the next forward pass copy the recurrent state of `slots[0]` into the prefix slot

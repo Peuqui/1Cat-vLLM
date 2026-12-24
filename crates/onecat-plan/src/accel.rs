@@ -20,7 +20,6 @@ mod accel_context;
 mod accel_spec;
 
 use accel_context::AccelContext;
-pub(crate) use accel_context::has_nvlink_p2p_topology;
 pub use accel_spec::pack_has_dflash2;
 pub(crate) use accel_spec::{OnecwPackProbe, probe_onecw_pack, spec_dynamic_active};
 

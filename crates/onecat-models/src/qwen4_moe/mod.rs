@@ -58,8 +58,8 @@ use onecat_weights::WeightArena;
 use tracing::info;
 
 use self::ple_prefetch::{
-    PlePrefetchYieldGuard, decode_ple_rows_parallel, decode_ple_rows_serial, prefetch_ple_row,
-    start_ple_prefetch_if_cold,
+    PlePrefetchYieldGuard, decode_ple_rows_parallel, decode_ple_rows_serial, decodes_in_parallel,
+    prefetch_ple_row, start_ple_prefetch_if_cold,
 };
 pub use self::ple_prefetch::{
     PleWarmupSnapshot, join_ple_prefetch, ple_warmup_status, start_ple_prefetch_for_pack_dir,
@@ -130,7 +130,6 @@ impl Qwen4MoeRank {
             d_block_table: &self.step_io.d_block_table,
             max_step_tokens: self.step_io.max_step_tokens,
             has_active_mrope: self.step_io.has_active_mrope,
-            has_rope_pos_delta: self.has_rope_pos_delta,
             mrope_positions_ptr: self.step_io.mrope_positions_ptr(),
             vision: Some(&self.vision),
             d_embed_local_ids: None,
@@ -527,7 +526,7 @@ impl Qwen4MoeRank {
                 max_logit_rows,
                 max_full_logit_rows: max_batch.max(1),
                 max_last_hidden_rows: max_logit_rows,
-                alloc_packed_argmax: tp_size == 2 || tp_size == 4,
+                alloc_packed_argmax: matches!(tp_size, 1 | 2 | 4),
                 alloc_verify_tokens: 0,
                 lm_head_policy: plan.accel.lm_head.policy,
                 top1_policy: plan.accel.lm_head_top1.policy,

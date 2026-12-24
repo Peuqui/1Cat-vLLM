@@ -8,8 +8,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::accel::{
-    AccelerationProfile, AccelerationRegistry, SpecAccelPolicy, has_nvlink_p2p_topology,
-    spec_dynamic_active,
+    AccelerationProfile, AccelerationRegistry, SpecAccelPolicy, spec_dynamic_active,
 };
 #[cfg(test)]
 use crate::backend::ArchBackend;
@@ -259,10 +258,10 @@ impl SM70ExecutionPlan {
         let mut min_clock = i32::MAX;
         let mut min_total_vram = u64::MAX;
         let mut min_free_vram = u64::MAX;
-        let target_arch = crate::backend::ArchBackend::from_compute_capability(
-            selected_hw[0].sm_major,
-            selected_hw[0].sm_minor,
-        );
+        let first_sm = (selected_hw[0].sm_major, selected_hw[0].sm_minor);
+        let is_non_sm = first_sm == (0, 0);
+        let target_arch =
+            crate::backend::ArchBackend::from_compute_capability(first_sm.0, first_sm.1);
         for info in &selected_hw {
             let gpu_arch =
                 crate::backend::ArchBackend::from_compute_capability(info.sm_major, info.sm_minor);
@@ -738,7 +737,11 @@ impl SM70ExecutionPlan {
             dcp_size,
             devices: selected_ids,
             gpu_name: first.name.clone(),
-            sm_version: format!("SM{}{}", first.sm_major, first.sm_minor),
+            sm_version: if is_non_sm {
+                "compiled".to_string()
+            } else {
+                format!("SM{}{}", first.sm_major, first.sm_minor)
+            },
             min_observed_sm_clock_mhz: min_clock,
             nvlink_full_mesh,
             kv_codec,
@@ -764,6 +767,8 @@ impl SM70ExecutionPlan {
         })
     }
 }
+
+pub(crate) use crate::topology::has_nvlink_p2p_topology;
 
 #[cfg(test)]
 #[path = "plan_backend_tests.rs"]
