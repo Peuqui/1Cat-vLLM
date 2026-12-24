@@ -16,7 +16,7 @@
 //       misaligned weight pointer (scalar kernels); sampled columns against an
 //       f64 reference within the rounding bound of the output
 //   T3  edges of the tensor-core GEMM: N off its 8- and 16-row tiles, K off its
-//       128-K step, one block of K, byte scales off a word boundary; nothing
+//       128-K step, one block of K, scales off their word or vector boundary; nothing
 //       written behind the output, nothing used from behind the scales, and an
 //       input off a 16-byte boundary
 //   T4  a row has the same bytes at every M from 2 on (2 to 16, 17 and 35);
@@ -214,15 +214,17 @@ struct Weight {
 // its grid would turn the output into NaN.
 constexpr size_t kScaleGuardBytes = 4096;
 
-// `scale_pad` shifts the byte scales inside their allocation to misalign the
-// pointer on purpose.
+// `scale_pad` shifts the scales inside their allocation by that many of them,
+// to misalign the pointer on purpose: bytes of the byte scales, floats of the
+// FP32 scales.
 void upload_scales(const Ctx& c, Weight& w, size_t scale_pad) {
   std::vector<uint8_t> bytes(scale_pad + w.e8m0.size() + kScaleGuardBytes, 255);
   std::copy(w.e8m0.begin(), w.e8m0.end(), bytes.begin() + scale_pad);
   w.d_e8m0 = make_dev(c, bytes);
-  std::vector<float> floats(w.fp32);
-  floats.resize(w.fp32.size() + kScaleGuardBytes / sizeof(float),
-                e8m0_to_f32_host(255));
+  std::vector<float> floats(scale_pad + w.fp32.size() +
+                                kScaleGuardBytes / sizeof(float),
+                            e8m0_to_f32_host(255));
+  std::copy(w.fp32.begin(), w.fp32.end(), floats.begin() + scale_pad);
   w.d_fp32 = make_dev(c, floats);
 }
 
@@ -265,7 +267,8 @@ OnecatStatus run_gemm(const Ctx& c, const Weight& w, bool byte_scales,
   d.weight_codes = static_cast<const uint8_t*>(w.d_codes.ptr) + a.code_pad;
   d.weight_scales =
       byte_scales ? static_cast<const uint8_t*>(w.d_e8m0.ptr) + a.scale_pad
-                  : w.d_fp32.ptr;
+                  : static_cast<const void*>(
+                        static_cast<const float*>(w.d_fp32.ptr) + a.scale_pad);
   d.bias = (a.bias != nullptr) ? a.bias->ptr : nullptr;
   d.output = out.ptr;
   d.workspace = (a.workspace != nullptr) ? a.workspace->ptr : nullptr;
@@ -555,7 +558,8 @@ void test_edges(const Ctx& c) {
                       label.c_str());
     }
   }
-  // Whole K steps whose four scale bytes do not share an aligned word.
+  // Whole K steps whose four scales of a row do not share an aligned word
+  // (byte scales) or 16-byte vector (FP32 scales).
   for (size_t pad = 1; pad < 4; ++pad) {
     const Weight w = make_weight(c, 2320, 2048, seed += 7, 0, pad);
     for (int m : {2, 16}) {
