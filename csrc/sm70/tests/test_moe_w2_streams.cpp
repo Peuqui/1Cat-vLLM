@@ -368,23 +368,27 @@ void check_tight_grouped_workspace(OnecatSession session, OnecatStream stream, c
 int main() {
   return run("test_moe_w2_streams", [](OnecatSession session, OnecatStream first,
                                        OnecatStream second) {
-    const Shape h2048{2048, 128, 8}, h2560{2560, 160, 10};
+    const Shape h2048{2048, 128, 8};
+    [[maybe_unused]] const Shape h2560{2560, 160, 10};
     constexpr int kRounds = 40;
     for (int inter : {128, 256, 512})
       check_streams(session, first, second, Op::kFp8, {2048, inter, 8}, 8, kRounds);
     check_streams(session, first, second, Op::kFp8, h2048, 3, kRounds);
+    for (int rows : {3, 8}) check_arguments(session, first, Op::kFp8, h2048, rows);
+#if !defined(ONECAT_TARGET_SM75)
+    // The native Turing kernels read FRAG75 and have no one-launch NVFP4 W2 with arrival counters.
     for (Op op : {Op::kNvfp4Qpn2, Op::kNvfp4Vec4, Op::kNvfp4Grouped}) {
       check_streams(session, first, second, op, h2048, 8, kRounds);
       check_streams(session, first, second, op, h2560, 8, kRounds);
       check_streams(session, first, second, op, h2560, 3, kRounds);
     }
     for (int rows : {3, 8}) {
-      check_arguments(session, first, Op::kFp8, h2048, rows);
       check_arguments(session, first, Op::kNvfp4Vec4, h2048, rows);
       check_arguments(session, first, Op::kNvfp4Vec4, h2560, rows);
       check_tight_grouped_workspace(session, first, h2048, rows);
       check_tight_grouped_workspace(session, first, h2560, rows);
     }
+#endif
     EXPECT(onecat_moe_skinny_w2_counter_bytes(1024, 128, 8) == 0,
            "a shape without the one-launch route needs no counters");
     EXPECT(onecat_moe_skinny_w2_counter_bytes(0, 0, 0) ==
