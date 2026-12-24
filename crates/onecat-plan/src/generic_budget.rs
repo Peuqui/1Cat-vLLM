@@ -362,7 +362,8 @@ pub(crate) fn compute_generic_vram_budget(
     // achievable ceiling `c_lo = kv_cap(c_hi)` independent of `config.max_context` (bounded by
     // `max_rope_ctx = native_ctx.max(1_048_576)` so huge `--max-context` requests still reach
     // `validate_requested_max_context`, and `cap` vs `cap + 1` stays strictly monotonic across
-    // `strict_plan` and `--no-strict`).
+    // `strict_plan` and `--no-strict`). A pipeline stage can hold more tokens than `c_hi`, so the
+    // table of a request beyond `c_hi` stays bounded by it as well.
     let kv_blocks_for_ctx = |ctx: usize| -> (usize, u64) {
         let extra = family_aux_bytes(ctx).saturating_sub(family_aux_bytes(ctx_est0));
         let blks = eff_kv_bytes
@@ -382,7 +383,7 @@ pub(crate) fn compute_generic_vram_budget(
         .saturating_sub(1)
         .saturating_mul(config.block_size);
     let rope_ctx = if config.max_context > 0 {
-        if config.max_context <= c_lo {
+        if config.max_context <= c_lo.min(c_hi) {
             config.max_context
         } else {
             c_hi

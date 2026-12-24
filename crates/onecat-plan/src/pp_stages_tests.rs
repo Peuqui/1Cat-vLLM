@@ -97,7 +97,7 @@ fn stage_devices_are_the_own_section_of_a_list_of_all_stages() {
 }
 
 #[test]
-fn the_tuned_deepseek_split_is_the_plan_of_four_stages_and_the_others_are_even() {
+fn deepseek_has_a_default_split_only_where_every_cut_is_legal() {
     let model = deepseek_config().unwrap();
     let plan = SM70ExecutionPlan::resolve_for_arch(
         ArchBackend::Sm70,
@@ -112,13 +112,13 @@ fn the_tuned_deepseek_split_is_the_plan_of_four_stages_and_the_others_are_even()
     assert_eq!(stages.stages[0].first_layer, 0);
     assert_eq!(stages.stages[3].first_layer, 32);
 
-    for (pp_size, expected) in [
-        (2, vec![20, 20]),
-        (3, vec![14, 13, 13]),
-        (5, vec![8, 8, 8, 8, 8]),
-        (8, vec![5; 8]),
-    ] {
+    for (pp_size, expected) in [(2, vec![20, 20]), (3, vec![14, 14, 12])] {
         assert_eq!(pipeline_layer_split(&model, pp_size).unwrap(), expected);
+    }
+    // The even split would start a stage at a layer the runtime refuses.
+    for pp_size in 5..=8 {
+        let err = pipeline_layer_split(&model, pp_size).unwrap_err();
+        assert!(err.to_string().contains("--layer-split"), "{err}");
     }
     assert!(pipeline_layer_split(&model, 0).is_err());
     assert!(pipeline_layer_split(&model, 41).is_err());
@@ -129,7 +129,7 @@ fn the_tuned_deepseek_split_is_the_plan_of_four_stages_and_the_others_are_even()
 #[test]
 fn the_layer_split_does_not_depend_on_runtime_flags_or_cards() {
     let model = deepseek_config().unwrap();
-    for pp_size in [3, 4, 5, 8] {
+    for pp_size in [2, 3, 4] {
         let split = |config: &EngineConfig, hw: &[DeviceInfo]| {
             SM70ExecutionPlan::resolve_for_arch(ArchBackend::Sm70, config, hw, &model)
                 .unwrap()

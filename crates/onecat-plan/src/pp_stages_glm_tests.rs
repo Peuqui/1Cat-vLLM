@@ -270,9 +270,12 @@ fn a_model_whose_halvings_all_gain_stops_at_the_first_chunk_that_fits() {
         })
         .collect();
     assert!(blocks.windows(2).all(|w| w[0] < w[1]), "{blocks:?}");
-    // A context that 2048 misses by one block and 1024 holds: the search from 4096 ends at 1024.
+    // A request beyond the longest priced context reserves the whole rotary table, the same number
+    // of blocks on every chunk.
+    let table = blocks[3] - resolve(512, 100_000_000).vram.num_kv_blocks;
+    // A context that 2048 just misses and 1024 holds: the search from 4096 ends at 1024.
     let block_size = EngineConfig::default().block_size;
-    let plan = resolve(4096, blocks[1] * block_size);
+    let plan = resolve(4096, (blocks[1] - table + 1) * block_size);
     assert_eq!(plan.prefill_chunk, 1024);
 }
 

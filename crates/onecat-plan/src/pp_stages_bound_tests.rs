@@ -8,11 +8,22 @@ use crate::config::EngineConfig;
 use crate::fixtures::{deepseek_config, glm_config, pp_config, rtx8000, v100};
 use crate::model_config::ModelConfig;
 use crate::plan::SM70ExecutionPlan;
+use crate::stage_layout::StageLayout;
 
 /// One stage per card, bound to `split` when one is given.
 fn plan_of(
     model: &ModelConfig,
     cards: &[DeviceInfo],
+    split: Option<&[usize]>,
+) -> Result<SM70ExecutionPlan> {
+    plan_on(model, cards, pp_config(cards)?.stage_layout, split)
+}
+
+/// The stages of `layout` on `cards`, bound to `split` when one is given.
+fn plan_on(
+    model: &ModelConfig,
+    cards: &[DeviceInfo],
+    layout: StageLayout,
     split: Option<&[usize]>,
 ) -> Result<SM70ExecutionPlan> {
     let mut config = EngineConfig {
@@ -22,6 +33,7 @@ fn plan_of(
         enable_prefix_cache: false,
         // The planner prices RTX stages here, which the default backend library does not serve.
         strict_plan: false,
+        stage_layout: layout,
         ..pp_config(cards)?
     };
     if let Some(split) = split {
@@ -70,13 +82,14 @@ fn a_glm_plan_prices_the_layers_the_pack_holds() {
 #[test]
 fn a_recorded_split_binds_the_plan_of_every_family() {
     let model = deepseek_config().unwrap();
-    let cards = rtx_cards(6);
+    let cards = rtx_cards(8);
     let layers = |split| {
-        let plan = plan_of(&model, &cards, split).unwrap();
+        let layout = StageLayout::uniform(2, 4).unwrap();
+        let plan = plan_on(&model, &cards, layout, split).unwrap();
         plan.pp_stages.unwrap().layer_counts()
     };
-    assert_eq!(layers(None), [7, 7, 7, 7, 6, 6]);
-    assert_eq!(layers(Some(&[6, 6, 7, 7, 7, 7])), [6, 6, 7, 7, 7, 7]);
+    assert_eq!(layers(None), [8, 12, 12, 8]);
+    assert_eq!(layers(Some(&[14, 6, 8, 12])), [14, 6, 8, 12]);
 }
 
 #[test]
@@ -103,8 +116,8 @@ fn a_pack_is_told_the_split_only_where_the_default_differs() {
         Some("9,7,7,11,11")
     );
     assert_eq!(split_for(&glm, &rtx_cards(5), Some(&[9; 5])), None);
-    assert_eq!(
-        split_for(&deepseek_config().unwrap(), &rtx_cards(6), None),
-        None
-    );
+    let deepseek = deepseek_config().unwrap();
+    let layout = StageLayout::uniform(2, 4).unwrap();
+    let plan = plan_on(&deepseek, &rtx_cards(8), layout, None).unwrap();
+    assert_eq!(plan.pack_layer_split(&deepseek).unwrap(), None);
 }

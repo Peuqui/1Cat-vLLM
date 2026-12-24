@@ -15,7 +15,7 @@ use onecat_weights::{LoadOptions, WeightArena};
 use crate::{ModelRunner, StepInput};
 
 use super::DeepseekV41Rank;
-use super::types::{dsv41_compress_ratio, dsv41_is_kv_source};
+use super::types::{dsv41_compress_ratio, dsv41_cut_is_legal, dsv41_is_kv_source};
 use super::weights::StageKvTopology;
 
 fn run_stage_verify6_and_dspark_bench(stage_name: &str, stage: usize, dspark: bool) -> Result<()> {
@@ -335,10 +335,10 @@ fn bench_stage0_verify6() -> Result<()> {
 
 /// The planner sizes a stage's KV from `dsv41_stage_comp_cache_ratios`; the runner allocates the
 /// caches `StageKvTopology` (the imported one) and `bind_stage_layers` (one per KV source in range)
-/// name. Both must agree for every stage the layers can be cut into.
+/// name. Both must agree for every stage that starts at a legal cut (the runner refuses the others).
 #[test]
 fn planner_and_runner_agree_on_the_compressed_caches_of_every_stage() {
-    for first in 0..40 {
+    for first in (0..40).filter(|&layer| dsv41_cut_is_legal(layer)) {
         for end in first + 1..=40 {
             let mut runner = StageKvTopology::resolve(first, end, 40)
                 .unwrap()

@@ -737,6 +737,7 @@ mod tests {
         }))
         .unwrap();
         let cfg = EngineConfig {
+            stage_layout: crate::StageLayout::uniform(1, 1).unwrap(),
             pack_dir: tmp.clone(),
             kv_codec: KvCodecKind::Int8PerTokenHead,
             max_concurrency: 0,

@@ -12,7 +12,9 @@ use crate::capacity::{
     MIN_KV_BLOCKS, VramBudget, blocks_for_context, loaded_kv_bytes, native_context_tokens,
 };
 use crate::config::{DEFAULT_PREFIX_SNAPSHOT_SLOTS, EngineConfig};
-use crate::deepseek_layout::{dsv41_default_pp_split, dsv41_stage_comp_cache_ratios};
+use crate::deepseek_layout::{
+    dsv41_default_pp_split, dsv41_pp_layout_problem, dsv41_stage_comp_cache_ratios,
+};
 use crate::generic_budget::{
     MAX_PREFIX_POOL_SLOTS, MAX_PREFIX_SNAPSHOT_SLOTS, compute_generic_vram_budget,
 };
@@ -320,10 +322,11 @@ impl PpStagePlan {
 /// every stage process, every plan and every pack made without `--layer-split` agree, and a flag
 /// change cannot invalidate a pack.
 ///
-/// DeepSeek-V4.1 on four stages has a tuned split; every other case is the even split with the
+/// DeepSeek-V4.1 has its own split on two to four stages; every other case is the even split with the
 /// earlier stages one layer longer, which keeps the compute of the stages as equal as layers allow.
-/// `onecat_weights::resolve_pp_partition(.., None)` computes the same split; the two crates cannot
-/// see each other, so a test in onecat-cli pins them against each other for every stage count.
+/// Where that split cuts DeepSeek-V4.1 at a layer the runtime refuses, there is no default.
+/// `onecat_weights::resolve_pp_partition(.., None)` must give the same split; a test in onecat-cli
+/// pins the two against each other for every stage count.
 ///
 /// GLM-5.3 is the exception: its stages differ in cost and its cards in memory, so the plan splits it
 /// by what each card can hold (`optimal_layer_split`). A GLM pack is made with the plan's
@@ -338,12 +341,23 @@ pub fn pipeline_layer_split(model_cfg: &ModelConfig, num_stages: usize) -> Resul
         ModelFamily::DeepseekV41 => dsv41_default_pp_split(num_layers, num_stages),
         _ => None,
     };
-    Ok(tuned.unwrap_or_else(|| {
-        let (base, extra) = (num_layers / num_stages, num_layers % num_stages);
-        (0..num_stages)
-            .map(|stage| base + usize::from(stage < extra))
-            .collect()
-    }))
+    if let Some(counts) = tuned {
+        return Ok(counts);
+    }
+    let (base, extra) = (num_layers / num_stages, num_layers % num_stages);
+    let counts: Vec<usize> = (0..num_stages)
+        .map(|stage| base + usize::from(stage < extra))
+        .collect();
+    if model_cfg.family == ModelFamily::DeepseekV41
+        && num_layers == 40
+        && let Some(problem) = dsv41_pp_layout_problem(&counts)
+    {
+        bail!(
+            "no legal default split of DeepSeek-V4.1 over {num_stages} pipeline stages \
+             ({counts:?}): {problem}; pack the model with --layer-split"
+        );
+    }
+    Ok(counts)
 }
 
 /// Splits `num_layers` into `num_stages` contiguous, non-empty groups so that the smallest

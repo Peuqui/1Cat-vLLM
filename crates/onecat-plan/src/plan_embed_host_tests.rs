@@ -144,8 +144,8 @@ fn a_pipeline_with_the_switch_plans_more_blocks_and_names_the_placement() {
 
 /// TP4 PP2 on eight V100 with the default config without speculation (64 sequences): the first stage of the even split [20,20] holds the embedding and is the
 /// bottleneck, so the switch is the only thing that enlarges the shared KV pool there (the
-/// figures of `--embed-on-host` in the pull request text: 155 440 -> 489 641 blocks). The split
-/// itself does not move.
+/// budget reserves the rotary table of the whole context range as soon as that range would not fit,
+/// so the plan without the switch halves the prefill chunk once). The split itself does not move.
 #[test]
 fn a_two_stage_pipeline_gains_its_bottleneck_stage_blocks_and_keeps_its_split() {
     let (cards, model) = (cards(8), deepseek_config().unwrap());
@@ -168,8 +168,9 @@ fn a_two_stage_pipeline_gains_its_bottleneck_stage_blocks_and_keeps_its_split() 
     assert_eq!(stages(&plain).layer_counts(), vec![20, 20]);
     assert_eq!(stages(&host).layer_counts(), vec![20, 20]);
     assert_eq!(stages(&plain).bottleneck_stage, 0);
-    assert_eq!(plain.vram.num_kv_blocks, 155_440);
-    assert_eq!(host.vram.num_kv_blocks, 489_641);
+    assert_eq!((plain.prefill_chunk, host.prefill_chunk), (2048, 4096));
+    assert_eq!(plain.vram.num_kv_blocks, 277_390);
+    assert_eq!(host.vram.num_kv_blocks, 483_473);
 }
 
 /// PP3 and PP4 are bound by a stage that holds no embedding, so the switch does not enlarge their

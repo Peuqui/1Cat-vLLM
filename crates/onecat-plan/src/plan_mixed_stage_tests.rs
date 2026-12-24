@@ -212,11 +212,11 @@ fn every_wide_stage_needs_its_own_nvlink_mesh() {
 fn a_uniform_layout_prints_the_width_once() {
     let model = small_deepseek(64);
     let config = EngineConfig {
-        stage_layout: StageLayout::uniform(1, 5).unwrap(),
-        ..mixed_config("1", (0..5).collect())
+        stage_layout: StageLayout::uniform(1, 4).unwrap(),
+        ..mixed_config("1", (0..4).collect())
     };
     let plan = plan_without_dcp(&config, &model).unwrap();
-    assert!(plan.manifest_string().contains("TP=1 PP=5"));
+    assert!(plan.manifest_string().contains("TP=1 PP=4"));
 }
 
 #[test]

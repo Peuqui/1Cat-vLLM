@@ -42,10 +42,44 @@ pub fn dsv41_kv_source_of(layer: usize) -> Option<usize> {
     }
 }
 
-/// The hand-tuned layer split of the 40-layer checkpoint on four stages, which the packer also uses
-/// without `--layer-split` (`onecat_weights::resolve_pp_partition`); other stage counts have none.
+/// The layer split of the 40-layer checkpoint on two to four stages, for the plan and for the packer
+/// without `--layer-split` (`onecat_weights::resolve_pp_partition`). Every cut is legal
+/// (`dsv41_pp_layout_problem`); other stage counts have no default.
 pub fn dsv41_default_pp_split(num_layers: usize, pp_size: usize) -> Option<Vec<usize>> {
-    (num_layers == 40 && pp_size == 4).then(|| vec![8, 12, 12, 8])
+    match (num_layers, pp_size) {
+        (40, 2) => Some(vec![20, 20]),
+        (40, 3) => Some(vec![14, 14, 12]),
+        (40, 4) => Some(vec![8, 12, 12, 8]),
+        _ => None,
+    }
+}
+
+/// DeepSeek-V4.1-Flash layer schedule contract (40-layer checkpoint): KV sources and the
+/// index sources that compute their own top-k selection.
+const DSV41_KV_SOURCES: [usize; 4] = [2, 8, 14, 20];
+const DSV41_INDEX_SOURCES: [usize; 8] = [2, 8, 14, 20, 24, 28, 32, 36];
+/// Layers `>= 20` compress at ratio 1 (only a ratio-1 source may be mirrored).
+const DSV41_RATIO1_FROM: usize = 20;
+
+/// Returns why a per-stage layer count vector of a 40-layer DeepSeek-V4.1 pack violates the
+/// legal-cut contract, or `None` when every cut is legal.
+pub fn dsv41_pp_layout_problem(counts: &[usize]) -> Option<String> {
+    let mut start = 0usize;
+    for (stage, &n) in counts.iter().enumerate() {
+        if stage > 0 {
+            let owns_source = DSV41_KV_SOURCES.contains(&start);
+            let mirrors_ratio1 = start >= DSV41_RATIO1_FROM;
+            if !DSV41_INDEX_SOURCES.contains(&start) || !(owns_source || mirrors_ratio1) {
+                return Some(format!(
+                    "stage {stage} starts at layer {start}, not a legal DeepSeek-V4.1 cut \
+                     (index source 2/8/14/20/24/28/32/36 owning a KV source or mirroring the \
+                     ratio-1 source 20)"
+                ));
+            }
+        }
+        start += n;
+    }
+    None
 }
 
 /// Ratios of the compressed KV caches the stage running layers `first_layer..end_layer` holds, in

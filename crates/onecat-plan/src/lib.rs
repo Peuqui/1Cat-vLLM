@@ -110,7 +110,7 @@ pub use capacity::{
 pub use config::{DEFAULT_PREFIX_SNAPSHOT_SLOTS, EngineConfig, HostMemory, KvCodecKind};
 pub use deepseek_layout::{
     dsv41_compress_ratio, dsv41_default_pp_split, dsv41_is_kv_source, dsv41_kv_source_of,
-    dsv41_stage_comp_cache_ratios,
+    dsv41_pp_layout_problem, dsv41_stage_comp_cache_ratios,
 };
 pub use draft_ring::DraftRingLayout;
 pub use generic_budget::{MAX_PREFIX_POOL_SLOTS, verify_step_tokens};

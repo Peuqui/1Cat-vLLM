@@ -763,10 +763,10 @@ mod tests {
         );
     }
 
-    /// The plan's layer split and the packer's default are one fact kept in two crates, which
-    /// cannot see each other. A pack made without `--layer-split` (and the auto-pack cache entry,
+    /// The plan's layer split and the packer's default are computed in two crates. A pack made without `--layer-split` (and the auto-pack cache entry,
     /// whose name only ignores the split while none is given) must be the plan's split for every
-    /// stage count and layer count, not only the tuned one.
+    /// stage count and layer count, not only the tuned one, and where one has no default (no legal
+    /// cut) the other has none either.
     #[test]
     fn the_packer_default_split_is_the_one_the_plan_prescribes() {
         let deepseek = onecat_plan::fixtures::deepseek_config().unwrap();
@@ -777,8 +777,8 @@ mod tests {
             };
             for pp_size in 1..=8 {
                 assert_eq!(
-                    onecat_plan::pipeline_layer_split(&model, pp_size).unwrap(),
-                    onecat_weights::resolve_pp_partition(num_layers, pp_size, None).unwrap(),
+                    onecat_plan::pipeline_layer_split(&model, pp_size).ok(),
+                    onecat_weights::resolve_pp_partition(num_layers, pp_size, None).ok(),
                     "{num_layers} layers over {pp_size} stages"
                 );
             }
