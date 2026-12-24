@@ -161,12 +161,12 @@ constexpr bool same_shape(Fp8TcShapeSm75 a, int warps, int token_groups,
   return a.warps == warps && a.token_groups == token_groups &&
          a.wide_loads == wide_loads;
 }
-// Turing, 72 SMs: a grid below two 16-row tiles per SM (N < 2289) splits K
+// Turing, 72 SMs: a grid of at most one 16-row tile per SM (N < 1153) splits K
 // over 8 warps; wide loads need a scale per 64 K or more, with or without a K
 // tail; two token groups from M = 9.
-static_assert(same_shape(select_fp8_tc_shape_sm75(2, 2288, 2048, 128, 72), 8, 1,
+static_assert(same_shape(select_fp8_tc_shape_sm75(2, 1152, 2048, 128, 72), 8, 1,
                          true));
-static_assert(same_shape(select_fp8_tc_shape_sm75(2, 2289, 2048, 128, 72), 4, 1,
+static_assert(same_shape(select_fp8_tc_shape_sm75(2, 1153, 2048, 128, 72), 4, 1,
                          true));
 static_assert(same_shape(select_fp8_tc_shape_sm75(8, 4096, 2048, 64, 72), 4, 1,
                          true));
@@ -216,39 +216,29 @@ static_assert(turing_grid_is_resident_and_even(8, 72));
 static_assert(turing_grid_is_resident_and_even(4, 68));
 
 // The weights the Turing kernel serves follow the SMs of the device: more
-// than two 16-row tiles per SM at every K, or up to one tile per SM from
-// K 2048 on. 72 SMs: N from 2305, or N up to 1152 from K 2048.
+// than two 16-row tiles per SM at every K, and every N from K 2048 on. 72 SMs:
+// N from 2305, or K from 2048.
 static_assert(fp8_tc_sm75_tiles(2304) == 144 && fp8_tc_sm75_tiles(2305) == 145);
 static_assert(fp8_tc_sm75_weight_served(2305, 16, 72));
 static_assert(!fp8_tc_sm75_weight_served(2304, 16, 72));
-static_assert(!fp8_tc_sm75_weight_served(2304, 14336, 72));
+static_assert(!fp8_tc_sm75_weight_served(2304, 2047, 72));
+static_assert(fp8_tc_sm75_weight_served(2304, 2048, 72));
 static_assert(fp8_tc_sm75_weight_served(1, 2048, 72));
-static_assert(fp8_tc_sm75_weight_served(1152, 2048, 72));
-static_assert(!fp8_tc_sm75_weight_served(1153, 2048, 72));
-static_assert(!fp8_tc_sm75_weight_served(1152, 2047, 72));
-static_assert(!fp8_tc_sm75_weight_served(1, 16, 72));
-// 40 SMs: N from 1281, or N up to 640 from K 2048. A weight between the
-// bounds of one device is beyond those of the other.
+static_assert(!fp8_tc_sm75_weight_served(1, 2047, 72));
+// 40 SMs: N from 1281 at every K. A weight between the bounds of two devices is
+// beyond those of the smaller one only.
 static_assert(fp8_tc_sm75_weight_served(1281, 16, 40));
 static_assert(!fp8_tc_sm75_weight_served(1280, 16, 40));
-static_assert(fp8_tc_sm75_weight_served(640, 2048, 40));
-static_assert(!fp8_tc_sm75_weight_served(641, 2048, 40));
-static_assert(!fp8_tc_sm75_weight_served(640, 2047, 40));
-static_assert(fp8_tc_sm75_weight_served(2048, 2048, 40));
-static_assert(!fp8_tc_sm75_weight_served(2048, 2048, 72));
-static_assert(fp8_tc_sm75_weight_served(1024, 2048, 72));
-static_assert(!fp8_tc_sm75_weight_served(1024, 2048, 40));
-// The kernel a served weight gets: 4 warps beyond two tiles per SM, 8 up to
-// one tile per SM.
+static_assert(!fp8_tc_sm75_weight_served(1281, 16, 72));
 static_assert(select_fp8_tc_shape_sm75(2, 2305, 16, 128, 72).warps == 4);
 static_assert(select_fp8_tc_shape_sm75(2, 1152, 2048, 128, 72).warps == 8);
 static_assert(select_fp8_tc_shape_sm75(2, 1281, 16, 128, 40).warps == 4);
 static_assert(select_fp8_tc_shape_sm75(2, 640, 2048, 128, 40).warps == 8);
 // The Volta library serves a weight of any size, the Turing library those.
 #if defined(ONECAT_TARGET_SM75)
-static_assert(!fp8_tc_weight_served(2048, 2048, 72));
+static_assert(!fp8_tc_weight_served(2048, 512, 72));
 #else
-static_assert(fp8_tc_weight_served(2048, 2048, 72));
+static_assert(fp8_tc_weight_served(2048, 512, 72));
 #endif
 
 // Neither the route nor the warps (nor, on Turing, the load width) depend on

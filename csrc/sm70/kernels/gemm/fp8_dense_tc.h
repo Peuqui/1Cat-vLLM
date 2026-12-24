@@ -114,22 +114,15 @@ constexpr int fp8_tc_sm75_tiles(int n) {
 
 // Turing: the weights the m16n8k8 kernel serves at every M (the route must not
 // depend on M, see above), by the 16-row tiles a weight gives every SM of the
-// device. Timed against the GEMV on 72 SMs at M = 2, where it gains least, the
-// kernel was ahead
-//  * from more than two tiles per SM on, at every K (at most 0.98 of the GEMV
-//    time);
-//  * up to one tile per SM from K 2048 on (at most 0.95).
-// Between the two the ratio swings with N from 0.86 to 1.07 (K from 2048 on);
-// below K 2048 an earlier state of the kernel took up to 1.23 times the GEMV
-// (N 8, K 256). Those weights keep the GEMV at every M.
+// device and by K. Timed against the GEMV on 72 SMs at M = 2, where it gains
+// least, the kernel was ahead from more than two tiles per SM on at every K, and
+// from K 2048 on at every N. Below K 2048 and up to two tiles per SM it was
+// slower for some sizes; those weights keep the GEMV at every M.
 inline constexpr int kFp8TcSm75WaveTilesPerSm = 2;
-inline constexpr int kFp8TcSm75NarrowTilesPerSm = 1;
-inline constexpr int kFp8TcSm75NarrowMinK = 2048;
+inline constexpr int kFp8TcSm75SmallMinK = 2048;
 constexpr bool fp8_tc_sm75_weight_served(int n, int k, int sm_count) {
-  const int tiles = fp8_tc_sm75_tiles(n);
-  return tiles > kFp8TcSm75WaveTilesPerSm * sm_count ||
-         (k >= kFp8TcSm75NarrowMinK &&
-          tiles <= kFp8TcSm75NarrowTilesPerSm * sm_count);
+  return k >= kFp8TcSm75SmallMinK ||
+         fp8_tc_sm75_tiles(n) > kFp8TcSm75WaveTilesPerSm * sm_count;
 }
 
 // The Volta kernel serves a weight of any size, the Turing kernel those above.
@@ -201,15 +194,18 @@ struct Fp8TcShapeSm75 {
 
 // The Turing CTA shape for a call of M tokens, N outputs and K inputs with
 // scale blocks of `block_k` on a device with `sm_count` SMs.
-//  * warps: 4 when the 16-row weight tiles give every SM two CTAs, else 8 (as
-//    select_fp8_tc_shape).
+//  * warps: 8 while the 16-row weight tiles give every SM at most one CTA, so
+//    that two warps of a CTA share each half of the K range; from more than one
+//    tile per SM on 4. Unlike select_fp8_tc_shape the bound is one tile, not
+//    two: with 4 warps an SM runs two CTAs beside each other, and between one
+//    and two tiles per SM that was faster than 8 warps in one CTA on each SM.
 //  * wide loads: when a scale covers at least the 64-K pair a wide load spans.
 //  * token groups: two per CTA from M = 9 on.
 // Warps and load width fix the summation order and do not depend on M.
 constexpr Fp8TcShapeSm75 select_fp8_tc_shape_sm75(int m, int n, int k,
                                                   int block_k, int sm_count) {
   const int tiles = fp8_tc_sm75_tiles(n);
-  return {tiles < 2 * sm_count ? 8 : 4, m > kFp8TcTokenGroup ? 2 : 1,
+  return {tiles <= sm_count ? 8 : 4, m > kFp8TcTokenGroup ? 2 : 1,
           fp8_tc_kb_shift(k, block_k) >= 1};
 }
 
