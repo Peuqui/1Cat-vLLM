@@ -25,6 +25,7 @@
 #include <atomic>
 #include <type_traits>
 
+#include "../common/target_arch.hpp"
 #include "nvfp4_rows_sm70.cuh"
 
 namespace onecat::sm70::dense_detail {
@@ -43,6 +44,13 @@ constexpr int cmax(int a, int b) { return a > b ? a : b; }
 // a column tile, and a block has at most 96 KB.
 constexpr int sum_tiles(int row_tiles, int warps, bool gated) {
   return cmin(row_tiles, (gated ? 32 : 96) / warps);
+}
+
+// Shared memory of a block: two chunks of activations, later the warps' sums.
+constexpr int block_smem_bytes(int row_tiles, int warps, bool gated) {
+  return cmax(
+      2 * kPieces * row_tiles * 8 * 16,
+      sum_tiles(row_tiles, warps, gated) * warps * (gated ? 2 : 1) * 1024);
 }
 
 // Eight E2M1 weights in QPN2 order to four pairs in FP16, times their scale. A
@@ -348,9 +356,7 @@ struct RowsCall {
 template <int RT, int Units, int S, bool Gated>
 OnecatStatus launch(const RowsCall& call) {
   constexpr int kWarps = Units * S;
-  constexpr int kSmem =
-      cmax(2 * kPieces * RT * 8 * 16,
-           sum_tiles(RT, kWarps, Gated) * kWarps * (Gated ? 2 : 1) * 1024);
+  constexpr int kSmem = block_smem_bytes(RT, kWarps, Gated);
   static_assert(kSmem <= 96 * 1024);
   // The limit belongs to the kernel on one device: set once on each.
   static std::atomic<uint32_t> devices{0u};
@@ -375,7 +381,13 @@ OnecatStatus launch(const RowsCall& call) {
 // More rows would need more slices, each of which reads all weights again.
 bool covers(int tiles, int m, bool gated) {
   if (gated) return tiles > 80 && tiles <= 160 && m >= 17 && m <= 512;
-  if (tiles > 160) return tiles <= 240 && m >= 17 && m <= 128;
+  if (tiles > 160) {
+    // 12 warps and 8 row tiles take 96 KB, more than Turing allows a block.
+    // There the older path keeps these shapes.
+    constexpr bool kFits =
+        block_smem_bytes(kMaxRows / 8, 12, false) <= kMaxSmemPerBlockBytes;
+    return kFits && tiles <= 240 && m >= 17 && m <= 128;
+  }
   if (tiles > 80) return m >= 41 && m <= 56;
   return tiles >= 40 && m >= 17 && m <= 48;
 }
