@@ -36,6 +36,11 @@ pub(super) struct PrefillSplit {
 }
 
 impl PrefillSplit {
+    /// The group half B reduces through.
+    pub(super) fn partner_comm(&self) -> Option<&Comm> {
+        self.sync.comm_b()
+    }
+
     /// The split of one rank, `None` when the switch is off (`min_tokens == 0`).
     pub(super) fn for_rank(
         sess: &Session,

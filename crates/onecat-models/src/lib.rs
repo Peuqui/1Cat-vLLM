@@ -609,6 +609,12 @@ pub trait ModelRunner: Send {
     ) -> Result<Option<Box<dyn PrefillLaneRunner>>> {
         Ok(None)
     }
+
+    /// The group half B of the prefill micro-batch overlap reduces through, `None` without the
+    /// overlap. A rank whose step fails aborts it next to its main group.
+    fn prefill_partner_comm(&self) -> Option<&Comm> {
+        None
+    }
 }
 
 /// Starts optional rank-local sidecar prefetch (e.g., PLE n-gram page-cache warm-up)

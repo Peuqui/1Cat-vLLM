@@ -772,6 +772,10 @@ impl ModelRunner for Qwen4MoeRank {
         Ok(())
     }
 
+    fn prefill_partner_comm(&self) -> Option<&Comm> {
+        self.overlap.as_ref().and_then(|split| split.partner_comm())
+    }
+
     fn create_prefill_lane_runner(
         &self,
         lane_sess: &Session,

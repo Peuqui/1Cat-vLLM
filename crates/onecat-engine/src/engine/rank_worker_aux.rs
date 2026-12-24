@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 use std::collections::HashSet;
-use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Barrier, mpsc as std_mpsc};
 
 use anyhow::{Result, bail, ensure};
 use onecat_kv::{HiCacheEvictOp, HiCachePrefetchOp, StateL2DemoteOp, StateL2PromoteOp};
@@ -10,7 +10,7 @@ use onecat_models::blocks::TIERED_OVERFLOW_GRAPH_BIT;
 use onecat_models::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, StepInput, spec_graph_key,
 };
-use onecat_ops::{OnecatStream, device_query};
+use onecat_ops::{Comm, OnecatStream, device_query};
 use onecat_plan::SpecAccelPolicy;
 use tracing::warn;
 
@@ -18,7 +18,7 @@ use super::super::rank_worker_init::{
     ActiveRankState, RankCtx, capture_decode_bucket_lockstep, capture_mtp_bucket_lockstep,
 };
 use super::super::submit::build_ngram_seed_step;
-use super::super::types::StepDispatch;
+use super::super::types::{StepDispatch, WorkerResult};
 
 /// Runs a potentially driver-synchronizing operation (e.g. `cudaMalloc`, `cudaFree`,
 /// `cudaMallocHost`, `cudaFreeHost`) in TP lockstep so no rank takes `libcuda`'s process-global
@@ -431,6 +431,31 @@ pub(super) fn run_mtp_prefill_sync(
         .draft_prefix_sync(&step.input, &saves, false, stream)
 }
 
+/// Reports the result of a rank's command. A rank that failed releases its peers first.
+pub(super) fn send_worker_res(
+    ctx: &RankCtx,
+    active: Option<&ActiveRankState>,
+    tx: &std_mpsc::Sender<Result<WorkerResult>>,
+    res: Result<WorkerResult>,
+) -> bool {
+    if res.is_err() {
+        let partner = active.and_then(|st| st.runner.prefill_partner_comm());
+        release_peers(ctx.comm.as_ref(), partner);
+    }
+    tx.send(res).is_err()
+}
+
+/// Aborts every group a peer may wait in for this rank: the main one and the one half B of the
+/// prefill overlap reduces through. Wherever the step failed, a peer may be waiting in either, and
+/// the abort of one does not reach the other. The failed step ends the engine, so neither group is
+/// needed afterwards.
+fn release_peers(main: Option<&Comm>, partner: Option<&Comm>) {
+    for comm in [main, partner].into_iter().flatten() {
+        // The step's error is the one to report; a group that cannot abort has none.
+        let _ = onecat_ops::comm::abort(comm);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{recorded_streams, run_lockstep_cuda_alloc};
@@ -499,5 +524,61 @@ mod tests {
         assert!(out[1].0.as_deref().unwrap().contains("simulated rank 1"));
         assert_eq!(out[0].1, 100);
         assert_eq!(out[1].1, 101);
+    }
+
+    /// A rank whose step fails outside half B never reaches the reductions its peer waits for in
+    /// the partner group. Needs two GPUs without peer access:
+    /// `cargo test -p onecat-engine -- --ignored a_failed_rank_releases`.
+    #[test]
+    #[ignore = "needs two GPUs without peer access"]
+    fn a_failed_rank_releases_the_peer_in_the_partner_group() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        use onecat_ops::comm::all_reduce;
+        use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatDtype, Session};
+
+        // Twice the size from which an all-reduce takes the copy path.
+        const ELEMENTS: usize = 1 << 20;
+        let group = || {
+            let sessions = [Session::new(0).unwrap(), Session::new(1).unwrap()];
+            let comms = Comm::create_local_p2p(&sessions).unwrap();
+            (sessions, comms)
+        };
+        let (_main_sessions, main) = group();
+        let (partner_sessions, partner) = group();
+        for comm in &partner {
+            comm.set_copy_path(true).unwrap();
+        }
+        // Every communicator is dropped before the session it was created from.
+        let [_failing_sess, peer_sess] = partner_sessions;
+        let mut partner = partner.into_iter();
+        let failing_comm = partner.next().unwrap();
+        let peer = (peer_sess, partner.next().unwrap());
+
+        let (done, waited) = mpsc::channel();
+        thread::spawn(move || {
+            let (peer_sess, peer_comm) = peer;
+            let stream = peer_sess.compute_stream();
+            let buf = peer_sess.alloc_zeroed(ELEMENTS * 2, stream).unwrap();
+            let reduced = all_reduce(
+                &peer_comm,
+                DevicePtr::from_buf(&buf),
+                DeviceMutPtr::from_buf(&buf),
+                ELEMENTS,
+                OnecatDtype::ONECAT_DTYPE_FP16,
+                stream,
+            );
+            done.send(reduced.is_err()).unwrap();
+        });
+
+        // Time for the peer to reach the rendezvous of the reduction.
+        thread::sleep(Duration::from_millis(500));
+        super::release_peers(main.first(), Some(&failing_comm));
+        let peer_got_an_error = waited
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the peer still waits in the partner group");
+        assert!(peer_got_an_error);
     }
 }
