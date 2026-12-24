@@ -566,6 +566,8 @@ OnecatStatus launch_paged_gqa_decode_impl(const OnecatPagedAttnDesc* desc,
 #if defined(ONECAT_TARGET_SM75)
   const bool turing_kernel =
       onecat::sm75::paged_gqa_decode_takes(desc->q, kCodec, max_group_queries);
+  const bool turing_wide =
+      turing_kernel && onecat::sm75::paged_gqa_decode_wide(max_group_queries);
 #else
   constexpr bool turing_kernel = false;
 #endif
@@ -605,7 +607,24 @@ OnecatStatus launch_paged_gqa_decode_impl(const OnecatPagedAttnDesc* desc,
   }
 
   if (desc->workspace != nullptr && eff_kv >= 64) {
-    const int32_t target_ctas = 240;  // 3 waves x 80 SMs
+    int32_t target_ctas = 240;  // 3 waves x 80 SMs
+#if defined(ONECAT_TARGET_SM75)
+    if (turing_wide) {
+      int cur_dev = 0;
+      const cudaError_t dev_err = cudaGetDevice(&cur_dev);
+      if (dev_err != cudaSuccess) {
+        return onecat::detail::check_cuda(
+            dev_err, "onecat_paged_attention(gqa_decode, cudaGetDevice)");
+      }
+      int32_t sms = 0;
+      const OnecatStatus sms_status =
+          onecat::detail::device_sm_count(cur_dev, &sms);
+      if (sms_status != ONECAT_OK) {
+        return sms_status;
+      }
+      target_ctas = onecat::sm75::kPagedGqaDecodeWideCtasPerSm * sms;
+    }
+#endif
     int32_t desired = static_cast<int32_t>(
         (target_ctas + base_ctas - 1) / (base_ctas > 0 ? base_ctas : 1));
     const int32_t max_by_len = (eff_kv + 31) / 32;
@@ -660,8 +679,8 @@ OnecatStatus launch_paged_gqa_decode_impl(const OnecatPagedAttnDesc* desc,
         desc->softmax_scale,
         desc->is_causal,
         num_splits};
-    st = onecat::sm75::launch_paged_gqa_decode<kHeadDim, kCodec>(grid, args,
-                                                                 cu_stream);
+    st = onecat::sm75::launch_paged_gqa_decode<kHeadDim, kCodec>(
+        grid, args, turing_wide, cu_stream);
   } else
 #endif
   {

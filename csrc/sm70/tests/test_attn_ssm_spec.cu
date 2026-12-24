@@ -1359,11 +1359,13 @@ bool run_paged_attn_gqa_verify_case(
     const std::vector<int32_t>& q_lens, const std::vector<int32_t>& kv_lens,
     int32_t sliding_window, OnecatKvCodec codec, bool with_workspace,
     bool with_gate, bool misaligned_q = false, bool misaligned_out = false,
-    double max_err_bound = 5e-3) {
+    double max_err_bound = 5e-3, bool is_causal = true,
+    bool q_word_aligned = false) {
   const int32_t num_seqs = static_cast<int32_t>(q_lens.size());
   // `misaligned_*`: Q / the output start one half past an allocation (2-byte
-  // aligned pointer).
-  const size_t q_off = misaligned_q ? 1u : 0u;
+  // aligned pointer). `q_word_aligned`: Q starts two halves past it (4-byte
+  // aligned, not 16).
+  const size_t q_off = misaligned_q ? 1u : (q_word_aligned ? 2u : 0u);
   const size_t out_off = misaligned_out ? 1u : 0u;
   std::vector<int32_t> q_start(num_seqs + 1, 0);
   int32_t max_q_len = 0;
@@ -1460,7 +1462,7 @@ bool run_paged_attn_gqa_verify_case(
   auto ref = cpu_paged_attention_ref(
       h_q, h_k_deq, h_v_deq, h_bt, kv_lens, q_start, num_seqs, max_blocks,
       num_q_heads, num_kv_heads, head_dim, block_size, sliding_window, scale,
-      true);
+      is_causal);
   if (with_gate) {
     for (size_t i = 0; i < ref.size(); ++i) {
       const double g = static_cast<double>(__half2float(h_gate[i]));
@@ -1479,7 +1481,11 @@ bool run_paged_attn_gqa_verify_case(
   DevBuf<int32_t> d_bt(sess, h_bt.size());
   DevBuf<int32_t> d_sl(sess, kv_lens.size());
   DevBuf<int32_t> d_qs(sess, q_start.size());
-  DevBuf<__half> d_out(sess, h_q.size() + out_off);
+  // Guard rows behind the output: a kernel that writes rows the call does not
+  // have must not go unseen.
+  const size_t guard = size_t{8} * num_q_heads * head_dim;
+  const __half sentinel = __float2half(12345.0f);
+  DevBuf<__half> d_out(sess, h_q.size() + out_off + guard);
   const size_t ws_bytes = with_workspace ? (8u * 1024u * 1024u) : 0u;
   DevBuf<uint8_t> d_ws(sess, ws_bytes);
 
@@ -1492,6 +1498,15 @@ bool run_paged_attn_gqa_verify_case(
   CHECK_TRUE(d_bt.upload(h_bt, st), "upload bt");
   CHECK_TRUE(d_sl.upload(kv_lens, st), "upload sl");
   CHECK_TRUE(d_qs.upload(q_start, st), "upload qs");
+  CHECK_TRUE(d_out.upload(std::vector<__half>(h_q.size() + out_off + guard,
+                                              sentinel),
+                          st),
+             "upload out");
+  // A workspace holds anything on entry.
+  if (with_workspace) {
+    CHECK_TRUE(d_ws.upload(std::vector<uint8_t>(ws_bytes, 0x5a), st),
+               "upload ws");
+  }
 
   OnecatPagedAttnDesc desc{};
   desc.q = d_q.ptr + q_off;
@@ -1517,7 +1532,7 @@ bool run_paged_attn_gqa_verify_case(
   desc.sliding_window = sliding_window;
   desc.softmax_scale = scale;
   desc.kv_codec = codec;
-  desc.is_causal = true;
+  desc.is_causal = is_causal;
 
   if (with_gate) {
     CHECK_OK(onecat_paged_attention_gated_fp16(sess, &desc, d_gate.ptr, st));
@@ -1527,7 +1542,11 @@ bool run_paged_attn_gqa_verify_case(
 
   std::vector<__half> h_out;
   CHECK_TRUE(d_out.download(h_out, st), "download gqa_verify out");
-  std::vector<double> got(h_out.size() - out_off);
+  for (size_t i = h_out.size() - guard; i < h_out.size(); ++i) {
+    CHECK_TRUE(__half2float(h_out[i]) == __half2float(sentinel),
+               "gqa_verify wrote behind the output");
+  }
+  std::vector<double> got(h_out.size() - out_off - guard);
   for (size_t i = 0; i < got.size(); ++i)
     got[i] = __half2float(h_out[i + out_off]);
 
@@ -1540,23 +1559,26 @@ bool run_paged_attn_gqa_verify_case(
 }
 
 #if defined(ONECAT_TARGET_SM75)
-// The Turing grouped decode kernel takes a 4-byte aligned Q with up to 16
+// The Turing grouped decode kernel takes a 4-byte aligned Q with up to 32
 // (FP16 KV) or 8 (INT8 / FP8 KV) grouped queries per KV head; anything else
 // keeps the Volta kernel.
 bool test_paged_gqa_decode_sm75_route() {
   using onecat::sm75::paged_gqa_decode_takes;
   alignas(16) static const __half q[4] = {};
-  CHECK_TRUE(paged_gqa_decode_takes(q, ONECAT_KV_FP16, 16), "FP16 16");
-  CHECK_TRUE(!paged_gqa_decode_takes(q, ONECAT_KV_FP16, 17), "FP16 17");
+  CHECK_TRUE(paged_gqa_decode_takes(q, ONECAT_KV_FP16, 32), "FP16 32");
+  CHECK_TRUE(!paged_gqa_decode_takes(q, ONECAT_KV_FP16, 33), "FP16 33");
   for (const OnecatKvCodec codec :
        {ONECAT_KV_INT8_PER_TOKEN_HEAD, ONECAT_KV_FP8_E4M3}) {
     CHECK_TRUE(paged_gqa_decode_takes(q, codec, 8), "INT8 / FP8 8");
     CHECK_TRUE(!paged_gqa_decode_takes(q, codec, 9), "INT8 / FP8 9");
   }
   CHECK_TRUE(!paged_gqa_decode_takes(q + 1, ONECAT_KV_FP16, 4), "2-byte Q");
+  using onecat::sm75::paged_gqa_decode_wide;
+  CHECK_TRUE(!paged_gqa_decode_wide(16), "16 queries read Q from global");
+  CHECK_TRUE(paged_gqa_decode_wide(17), "17 queries are wide");
   std::printf(
-      "[PASS] paged GQA decode route: FP16 16 / 17, INT8 and FP8 8 / 9 "
-      "queries, 2-byte Q\n");
+      "[PASS] paged GQA decode route: FP16 32 / 33, INT8 and FP8 8 / 9 "
+      "queries, wide from 17, 2-byte Q\n");
   return true;
 }
 #endif
@@ -1682,7 +1704,7 @@ bool test_paged_attention_all(OnecatSession sess, OnecatStream st) {
 
   // Grouped split-K decode/verify for D=64/128
   // (flash_v100_paged_gqa_decode_kernel; on Turing paged_gqa_decode_sm75_kernel
-  // for a 4-byte aligned Q and at most 16 (FP16 KV) or 8 (INT8 / FP8 KV)
+  // for a 4-byte aligned Q and at most 32 (FP16 KV) or 8 (INT8 / FP8 KV)
   // grouped queries): q_len 1..8, 4 to 16 grouped queries, three codecs,
   // gate, sliding window, several sequences, one split without workspace, a
   // KV shorter than one split tile, an output that is only 2-byte aligned
@@ -1750,6 +1772,71 @@ bool test_paged_attention_all(OnecatSession sess, OnecatStream st) {
   if (!run_paged_attn_gqa_verify_case(
           sess, st, "GQA Q=8 H=8/1 (64) D=128 FP8 kv=3000+g", 8, 1, 128, 32,
           {8}, {3000}, 0, ONECAT_KV_FP8_E4M3, true, true, false, false,
+          kGqaMaxErr))
+    return false;
+
+  // FP16 KV with 17 to 32 grouped queries (on Turing the wide form of the
+  // same kernel): a drafter's query block of 5 .. 8 rows with four query heads
+  // per KV head, causal, and bidirectional with a window as the GLM-5.3 drafter
+  // runs it (several sequences); other group ratios; D=64; a Q that is only
+  // 4-byte aligned; a KV no longer than the query block; several splits over a
+  // long KV; a block size that is no power of two; an element-wise output.
+  // Over 7 keys the outputs reach the FP16 range [0.5, 1), where rounding alone
+  // costs up to 2.4e-4: that case is bounded at 3e-4.
+  for (int32_t m = 5; m <= 8; ++m) {
+    char label[64];
+    std::snprintf(label, sizeof(label), "GQA wide Q=%d H=16/4 causal", m);
+    if (!run_paged_attn_gqa_verify_case(
+            sess, st, label, 16, 4, 128, 16, {m}, {3000 + m}, 0,
+            ONECAT_KV_FP16, true, false, false, false, kGqaMaxErr))
+      return false;
+    std::snprintf(label, sizeof(label), "GQA wide Q=%d H=16/4 B=3 sw=2048", m);
+    if (!run_paged_attn_gqa_verify_case(
+            sess, st, label, 16, 4, 128, 16, {m, m, m}, {700, 2100, 9000},
+            2048, ONECAT_KV_FP16, true, false, false, false, kGqaMaxErr,
+            false))
+      return false;
+  }
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "GQA wide Q=3 H=16/2 (24) B=2 gate", 16, 2, 128, 16,
+          {3, 3}, {1500, 33}, 0, ONECAT_KV_FP16, true, true, false, false,
+          kGqaMaxErr))
+    return false;
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "GQA wide Q={2,4} H=16/2 (32) uneven", 16, 2, 128, 16,
+          {2, 4}, {900, 901}, 0, ONECAT_KV_FP16, true, false, false, false,
+          kGqaMaxErr))
+    return false;
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "GQA wide Q=1 H=32/1 (32)", 32, 1, 128, 16, {1}, {2000}, 0,
+          ONECAT_KV_FP16, true, false, false, false, kGqaMaxErr))
+    return false;
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "GQA wide Q=7 H=16/4 D=64 sw=256", 16, 4, 64, 16, {7},
+          {2000}, 256, ONECAT_KV_FP16, true, false, false, false, kGqaMaxErr,
+          false))
+    return false;
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "GQA wide Q=7 H=16/4 Q 4-byte", 16, 4, 128, 16, {7},
+          {1234}, 2048, ONECAT_KV_FP16, true, false, false, false, kGqaMaxErr,
+          false, true))
+    return false;
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "GQA wide Q=7 H=16/4 kv=7", 16, 4, 128, 16, {7}, {7}, 2048,
+          ONECAT_KV_FP16, true, false, false, false, 3e-4, false))
+    return false;
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "GQA wide Q=7 H=16/4 kv=40000", 16, 4, 128, 16, {7},
+          {40000}, 0, ONECAT_KV_FP16, true, false, false, false, kGqaMaxErr))
+    return false;
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "GQA wide Q=6 H=4/1 B=8 page=24", 4, 1, 128, 24,
+          {6, 6, 6, 6, 6, 6, 6, 6}, {100, 200, 300, 400, 500, 600, 700, 800},
+          64, ONECAT_KV_FP16, true, false, false, false, kGqaMaxErr))
+    return false;
+  if (!run_paged_attn_gqa_verify_case(
+          sess, st, "GQA wide Q=5 H=16/4 out 2-byte no ws", 16, 4, 128, 16,
+          {5}, {1200}, 0, ONECAT_KV_FP16, false, false, false, true,
           kGqaMaxErr))
     return false;
 

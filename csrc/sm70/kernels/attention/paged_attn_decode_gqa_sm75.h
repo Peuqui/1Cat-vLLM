@@ -40,12 +40,23 @@ struct PagedGqaDecodeArgs {
 
 // Grouped queries per KV head (max_q_len x q_heads / kv_heads) up to which
 // this kernel beats the Volta kernel on Turing, per KV codec (A/B on a Quadro
-// RTX 8000, time against the Volta kernel): FP16 KV 0.75 to 0.90 up to 16;
-// INT8 / FP8 KV 0.83 to 0.98 up to 8, but 1.006 to 1.027 in four of ten
-// cells at 16; 1.04 to 1.17 at 32 and 64 (FP16, INT8).
+// RTX 8000, time against the Volta kernel): FP16 KV 0.75 to 0.90 up to 16 and
+// 0.72 to 0.96 from 17 to 32 (wide form); INT8 / FP8 KV 0.83 to 0.98 up to 8,
+// but 1.006 to 1.027 in four of ten cells at 16. Without the wide form 1.04 to
+// 1.17 at 32 and 64 (FP16, INT8).
 constexpr int32_t paged_gqa_decode_max_group_queries(OnecatKvCodec codec) {
-  return codec == ONECAT_KV_FP16 ? 16 : 8;
+  return codec == ONECAT_KV_FP16 ? 32 : 8;
 }
+
+// Above 16 grouped queries all four warps of a CTA work. Its "wide" form
+// stages Q in shared memory once instead of reading it from global memory in
+// every KV tile, and takes its own split-K target.
+constexpr bool paged_gqa_decode_wide(int32_t max_group_queries) {
+  return max_group_queries > 16;
+}
+
+// CTAs per SM the split-K of the wide form aims for.
+constexpr int32_t kPagedGqaDecodeWideCtasPerSm = 2;
 
 // Whether a call takes this kernel: it reads Q fragments as 32-bit words, so Q
 // must be 4-byte aligned, and it runs at most
@@ -57,10 +68,10 @@ inline bool paged_gqa_decode_takes(const void* q, OnecatKvCodec codec,
 }
 
 // kHeadDim 64 or 128; kCodec FP16, INT8_PER_TOKEN_HEAD or FP8_E4M3
-// (instantiated for exactly these). 128 threads per CTA on the grid of the
-// Volta launch.
+// (instantiated for exactly these; the wide form for FP16). 128 threads per
+// CTA on the grid of the Volta launch.
 template <int kHeadDim, OnecatKvCodec kCodec>
 OnecatStatus launch_paged_gqa_decode(dim3 grid, const PagedGqaDecodeArgs& args,
-                                     cudaStream_t stream);
+                                     bool wide, cudaStream_t stream);
 
 }  // namespace onecat::sm75

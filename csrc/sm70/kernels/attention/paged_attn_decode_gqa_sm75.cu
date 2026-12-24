@@ -10,8 +10,9 @@
 // split-K combine, element-wise output stores for an output that is not 16-byte
 // aligned. Q must be 4-byte aligned; the launcher in paged_attn_decode_gqa.cu
 // keeps the Volta kernel for any other Q. The route (paged_gqa_decode_takes)
-// sends at most 16 grouped queries, so rows 16 to 31 of a tile and a second
-// query tile are not reached. The math runs on mma.sync.m16n8k8 +
+// sends at most 32 grouped queries, so a second query tile is not reached.
+// Above 16 (paged_gqa_decode_wide, FP16 KV) Q is staged in shared memory,
+// below it is read from global memory. The math runs on mma.sync.m16n8k8 +
 // ldmatrix instead of the emulated m8n8k4:
 //   S^T = K . Q^T: M = 16 keys (A from K through ldmatrix),
 //                  N = 8 queries of the warp, k = head_dim
@@ -110,13 +111,19 @@ __device__ __forceinline__ void load_tile(__half* s_tile, const void* cache,
   }
 }
 
-// Q^T fragment (d = 8 j + 2t, +1) of the lane's query; zero for rows beyond the
-// tile. Q is 4-byte aligned (the launcher keeps the Volta kernel otherwise):
-// element-wise loads in the QK loop cost the INT8 / FP8 head_dim 128 instances
-// a spill at their 128-register budget.
+// Q^T fragment (d = 8 j + 2t, +1) of the lane's query. kShared reads the shared
+// copy of Q, which holds zeros for rows beyond the tile; otherwise ptr is in
+// global memory and null for those rows. Q is 4-byte aligned (the launcher
+// keeps the Volta kernel otherwise): element-wise loads in the QK loop cost the
+// INT8 / FP8 head_dim 128 instances a spill at their 128-register budget.
+template <bool kShared>
 __device__ __forceinline__ uint32_t q_frag(const __half* ptr, int j) {
-  if (ptr == nullptr) return 0u;
-  return __ldg(reinterpret_cast<const uint32_t*>(ptr + j * 8));
+  if constexpr (kShared) {
+    return *reinterpret_cast<const uint32_t*>(ptr + j * 8);
+  } else {
+    if (ptr == nullptr) return 0u;
+    return __ldg(reinterpret_cast<const uint32_t*>(ptr + j * 8));
+  }
 }
 
 // Eight FP16 values to global memory: one 16-byte store, element by element
@@ -138,7 +145,7 @@ __device__ __forceinline__ void store_row8(__half* dst, uint4 val) {
   }
 }
 
-template <int kHeadDim, OnecatKvCodec kCodec>
+template <int kHeadDim, OnecatKvCodec kCodec, bool kWide>
 __global__ __launch_bounds__(128, 4) void paged_gqa_decode_sm75_kernel(
     PagedGqaDecodeArgs a) {
   constexpr int kLd = kHeadDim + 8;
@@ -146,8 +153,10 @@ __global__ __launch_bounds__(128, 4) void paged_gqa_decode_sm75_kernel(
   constexpr int kDBlocks = kHeadDim / 16;  // 16-row blocks of O^T
 
   // One 32 x kLd tile serves as the K / V tile in the loop and as the epilogue
-  // staging area (Q is read from global memory into registers): 4 CTAs per SM.
+  // staging area; the wide form adds a tile for Q (s_q, not referenced and so
+  // not allocated otherwise).
   __shared__ alignas(16) __half s_kv[kBn * kLd];
+  __shared__ alignas(16) __half s_q[kBm * kLd];
   __shared__ alignas(16) __half s_p[kBm * kPLd];
   __shared__ int64_t s_slot_head[kBn];
   __shared__ int64_t s_q_row[kBm];
@@ -241,15 +250,40 @@ __global__ __launch_bounds__(128, 4) void paged_gqa_decode_sm75_kernel(
   }
   __syncthreads();
 
+  if constexpr (kWide) {
+#pragma unroll 1
+    for (int32_t i = tid; i < kQTotal8; i += 128) {
+      const int32_t r = i / kQCols8;
+      const int32_t c8 = i - r * kQCols8;
+      const int64_t q_row = s_q_row[r];
+      uint4 v = make_uint4(0u, 0u, 0u, 0u);
+      if (q_row >= 0) {
+        // Four word loads: Q is only 4-byte aligned.
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(
+            a.q + q_row * kHeadDim + c8 * 8);
+        v = make_uint4(__ldg(src), __ldg(src + 1), __ldg(src + 2),
+                       __ldg(src + 3));
+      }
+      *reinterpret_cast<uint4*>(s_q + r * kLd + c8 * 8) = v;
+    }
+    __syncthreads();
+  }
+
   const int32_t sp_kv_begin = tile_kv_lo + sp_tile_begin * kBn;
   const int32_t sp_kv_end = min(tile_kv_hi, tile_kv_lo + sp_tile_end * kBn);
 
-  // B fragments of Q^T (query g of this warp, d = 8 j + 2 t, +1) come straight
-  // from global memory (L1 resident after the first tile): keeping them in
-  // registers would not fit 128 registers.
-  const int64_t q_frag_row = s_q_row[warp * 8 + g];
-  const __half* q_frag_ptr =
-      (q_frag_row >= 0) ? (a.q + q_frag_row * kHeadDim + 2 * t) : nullptr;
+  // B fragments of Q^T (query g of this warp, d = 8 j + 2 t, +1): from the
+  // shared copy of the wide form, else straight from global memory (L1
+  // resident after the first tile). Keeping them in registers would not fit 128
+  // registers.
+  const __half* q_frag_ptr;
+  if constexpr (kWide) {
+    q_frag_ptr = s_q + (warp * 8 + g) * kLd + 2 * t;
+  } else {
+    const int64_t q_frag_row = s_q_row[warp * 8 + g];
+    q_frag_ptr =
+        (q_frag_row >= 0) ? (a.q + q_frag_row * kHeadDim + 2 * t) : nullptr;
+  }
 
   // This lane's two queries (even / odd) of the warp's eight.
   const int32_t row_e = warp * 8 + 2 * t;
@@ -342,8 +376,10 @@ __global__ __launch_bounds__(128, 4) void paged_gqa_decode_sm75_kernel(
           uint32_t r[4];
           ldmatrix_x4(r, s_kv + (mb * 16 + lm + (lmi & 1) * 8) * kLd +
                              (j + (lmi >> 1)) * 8);
-          mma_m16n8k8_f16_f32(s_acc[mb], r[0], r[1], q_frag(q_frag_ptr, j));
-          mma_m16n8k8_f16_f32(s_acc[mb], r[2], r[3], q_frag(q_frag_ptr, j + 1));
+          mma_m16n8k8_f16_f32(s_acc[mb], r[0], r[1],
+                              q_frag<kWide>(q_frag_ptr, j));
+          mma_m16n8k8_f16_f32(s_acc[mb], r[2], r[3],
+                              q_frag<kWide>(q_frag_ptr, j + 1));
         }
       }
 
@@ -498,25 +534,32 @@ __global__ __launch_bounds__(128, 4) void paged_gqa_decode_sm75_kernel(
 
 template <int kHeadDim, OnecatKvCodec kCodec>
 OnecatStatus launch_paged_gqa_decode(dim3 grid, const PagedGqaDecodeArgs& args,
-                                     cudaStream_t stream) {
-  paged_gqa_decode_sm75_kernel<kHeadDim, kCodec>
+                                     bool wide, cudaStream_t stream) {
+  if constexpr (kCodec == ONECAT_KV_FP16) {
+    if (wide) {
+      paged_gqa_decode_sm75_kernel<kHeadDim, kCodec, true>
+          <<<grid, 128, 0, stream>>>(args);
+      return onecat::sm70::check_kernel_launch("paged_gqa_decode_sm75_kernel");
+    }
+  }
+  paged_gqa_decode_sm75_kernel<kHeadDim, kCodec, false>
       <<<grid, 128, 0, stream>>>(args);
   return onecat::sm70::check_kernel_launch("paged_gqa_decode_sm75_kernel");
 }
 
 template OnecatStatus launch_paged_gqa_decode<64, ONECAT_KV_FP16>(
-    dim3, const PagedGqaDecodeArgs&, cudaStream_t);
+    dim3, const PagedGqaDecodeArgs&, bool, cudaStream_t);
 template OnecatStatus
 launch_paged_gqa_decode<64, ONECAT_KV_INT8_PER_TOKEN_HEAD>(
-    dim3, const PagedGqaDecodeArgs&, cudaStream_t);
+    dim3, const PagedGqaDecodeArgs&, bool, cudaStream_t);
 template OnecatStatus launch_paged_gqa_decode<64, ONECAT_KV_FP8_E4M3>(
-    dim3, const PagedGqaDecodeArgs&, cudaStream_t);
+    dim3, const PagedGqaDecodeArgs&, bool, cudaStream_t);
 template OnecatStatus launch_paged_gqa_decode<128, ONECAT_KV_FP16>(
-    dim3, const PagedGqaDecodeArgs&, cudaStream_t);
+    dim3, const PagedGqaDecodeArgs&, bool, cudaStream_t);
 template OnecatStatus
 launch_paged_gqa_decode<128, ONECAT_KV_INT8_PER_TOKEN_HEAD>(
-    dim3, const PagedGqaDecodeArgs&, cudaStream_t);
+    dim3, const PagedGqaDecodeArgs&, bool, cudaStream_t);
 template OnecatStatus launch_paged_gqa_decode<128, ONECAT_KV_FP8_E4M3>(
-    dim3, const PagedGqaDecodeArgs&, cudaStream_t);
+    dim3, const PagedGqaDecodeArgs&, bool, cudaStream_t);
 
 }  // namespace onecat::sm75
