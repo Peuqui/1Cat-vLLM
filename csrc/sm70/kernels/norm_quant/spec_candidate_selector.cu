@@ -5,12 +5,18 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
 #include "hc_common.cuh"
+#include "spec_candidate_selector_edges.cuh"
+#if defined(ONECAT_TARGET_SM75)
+#include "spec_candidate_selector_sm75.h"
+#endif
 
 namespace {
 
 using onecat::sm70::ceil_div;
 using onecat::sm70::check_kernel_launch;
 using onecat::sm70::warp_reduce_sum;
+using onecat::spec_selector::sel_hmul_u4;
+using onecat::spec_selector::sel_load_edges_k16_r256;
 
 constexpr float kSelNegInf = -3.402823466e+38f;
 constexpr int kSelMergeMaxCands = 256;  // Up to TP8 x top-32
@@ -18,21 +24,6 @@ constexpr int kSelMergeMaxCands = 256;  // Up to TP8 x top-32
 __device__ __forceinline__ bool sel_better(float va, int32_t ia, float vb,
                                            int32_t ib) {
   return (va > vb) || (va == vb && ia < ib);
-}
-
-__device__ __forceinline__ uint4 sel_hmul_u4(uint4 a, uint4 b) {
-  const half2 h0 = __hmul2(*reinterpret_cast<const half2*>(&a.x),
-                           *reinterpret_cast<const half2*>(&b.x));
-  const half2 h1 = __hmul2(*reinterpret_cast<const half2*>(&a.y),
-                           *reinterpret_cast<const half2*>(&b.y));
-  const half2 h2 = __hmul2(*reinterpret_cast<const half2*>(&a.z),
-                           *reinterpret_cast<const half2*>(&b.z));
-  const half2 h3 = __hmul2(*reinterpret_cast<const half2*>(&a.w),
-                           *reinterpret_cast<const half2*>(&b.w));
-  return make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
-                    *reinterpret_cast<const uint32_t*>(&h1),
-                    *reinterpret_cast<const uint32_t*>(&h2),
-                    *reinterpret_cast<const uint32_t*>(&h3));
 }
 
 // ============================================================================
@@ -172,6 +163,7 @@ __global__ __launch_bounds__(256, 4) void spec_selector_lookup_sharded_kernel(
 //    score[b, l, p, c] = unary[b, l, c] + fp16(dot(pred[b,l,p]*h[b,l], succ[b,l,c]))
 // ============================================================================
 
+#if !defined(ONECAT_TARGET_SM75)
 // Volta SM70 HMMA m8n8k4 fast path for canonical top_k == 16, rank_dim == 256.
 // 16 KiB static SMEM -> 4 CTAs/SM, 128 threads, ZERO local memory spills.
 template <bool kSharded>
@@ -193,66 +185,11 @@ __global__ __launch_bounds__(128, 4) void spec_selector_score_edges_k16_r256_ker
   const int32_t warp = tid >> 5;
   const int32_t lane = tid & 31;
 
-  const uint4 h_vec = __ldg(
-      reinterpret_cast<const uint4*>(hidden_proj + static_cast<int64_t>(bl) * 256) +
-      lane);
-
-  const int32_t rows_succ_per_b = steps * 16;
-  const int32_t rows_pred_per_b = 1 + (steps - 1) * 16;
-  const int32_t rows_per_b = rows_succ_per_b + rows_pred_per_b;
-
-#pragma unroll
-  for (int iter = 0; iter < 4; ++iter) {
-    const int32_t c = iter * 4 + warp;
-    const half* src = nullptr;
-    if constexpr (kSharded) {
-      src = lookup_reduced +
-            static_cast<int64_t>(b * rows_per_b + l * 16 + c) * 256;
-    } else {
-      int32_t cid = __ldg(candidate_ids + static_cast<int64_t>(bl) * 16 + c);
-      cid = (cid < 0) ? 0 : ((cid >= vocab_size) ? (vocab_size - 1) : cid);
-      src = succ_table + static_cast<int64_t>(cid) * 256;
-    }
-    *reinterpret_cast<uint4*>(&s_succ[c][lane * 8]) =
-        __ldg(reinterpret_cast<const uint4*>(src) + lane);
-  }
-
-  if (l == 0) {
-    const half* src = nullptr;
-    if constexpr (kSharded) {
-      src = lookup_reduced +
-            static_cast<int64_t>(b * rows_per_b + rows_succ_per_b) * 256;
-    } else {
-      int32_t aid = __ldg(anchor_ids + static_cast<int64_t>(b) * anchor_stride);
-      aid = (aid < 0) ? 0 : ((aid >= vocab_size) ? (vocab_size - 1) : aid);
-      src = pred_table + static_cast<int64_t>(aid) * 256;
-    }
-    const uint4 pv_scaled = sel_hmul_u4(
-        __ldg(reinterpret_cast<const uint4*>(src) + lane), h_vec);
-#pragma unroll
-    for (int iter = 0; iter < 4; ++iter) {
-      *reinterpret_cast<uint4*>(&s_pred[iter * 4 + warp][lane * 8]) = pv_scaled;
-    }
-  } else {
-#pragma unroll
-    for (int iter = 0; iter < 4; ++iter) {
-      const int32_t p = iter * 4 + warp;
-      const half* src = nullptr;
-      if constexpr (kSharded) {
-        src = lookup_reduced +
-              static_cast<int64_t>(b * rows_per_b + rows_succ_per_b + 1 +
-                                   (l - 1) * 16 + p) *
-                  256;
-      } else {
-        int32_t pid =
-            __ldg(candidate_ids + static_cast<int64_t>(bl - 1) * 16 + p);
-        pid = (pid < 0) ? 0 : ((pid >= vocab_size) ? (vocab_size - 1) : pid);
-        src = pred_table + static_cast<int64_t>(pid) * 256;
-      }
-      const uint4 pv = __ldg(reinterpret_cast<const uint4*>(src) + lane);
-      *reinterpret_cast<uint4*>(&s_pred[p][lane * 8]) = sel_hmul_u4(pv, h_vec);
-    }
-  }
+  sel_load_edges_k16_r256<kSharded>(s_pred, s_succ, hidden_proj,
+                                    lookup_reduced, pred_table, succ_table,
+                                    candidate_ids, anchor_ids, steps,
+                                    vocab_size, anchor_stride, bl, b, l, warp,
+                                    lane);
   __syncthreads();
 
   if (warp == 0) {
@@ -287,6 +224,7 @@ __global__ __launch_bounds__(128, 4) void spec_selector_score_edges_k16_r256_ker
     }
   }
 }
+#endif  // !ONECAT_TARGET_SM75
 
 // Generic fallback for any `top_k in 1..=32` and `rank_dim % 8 == 0`.
 template <bool kSharded>
@@ -525,6 +463,21 @@ OnecatStatus onecat_spec_selector_score_and_walk_greedy(
   const int32_t total_bl = desc->batch_size * desc->steps;
 
   if (desc->top_k == 16 && desc->rank_dim == 256) {
+#if defined(ONECAT_TARGET_SM75)
+    const onecat::sm75::ScoreEdgesArgs args{
+        desc->out_scores,
+        static_cast<const half*>(desc->hidden_proj),
+        desc->unary_logits,
+        static_cast<const half*>(desc->lookup_reduced),
+        static_cast<const half*>(desc->pred_table),
+        static_cast<const half*>(desc->succ_table),
+        desc->candidate_ids,
+        desc->anchor_ids,
+        desc->steps,
+        desc->vocab_size,
+        desc->anchor_stride};
+    onecat::sm75::launch_score_edges_k16_r256(args, total_bl, cu_stream);
+#else
     if (sharded) {
       spec_selector_score_edges_k16_r256_kernel<true>
           <<<total_bl, 128, 0, cu_stream>>>(
@@ -543,6 +496,7 @@ OnecatStatus onecat_spec_selector_score_and_walk_greedy(
               desc->anchor_ids, desc->steps, desc->vocab_size,
               desc->anchor_stride);
     }
+#endif
   } else {
     const dim3 grid(static_cast<unsigned int>(desc->top_k),
                     static_cast<unsigned int>(total_bl));
