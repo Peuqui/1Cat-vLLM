@@ -118,7 +118,6 @@ static_assert(same_shape(select_fp8_tc_shape(9, 1024, 80), 8, 1, 2));
 static_assert(same_shape(select_fp8_tc_shape(9, 2544, 80), 4, 1, 2));
 static_assert(same_shape(select_fp8_tc_shape(9, 2545, 80), 4, 2, 2));
 static_assert(same_shape(select_fp8_tc_shape(16, 10240, 80), 4, 2, 2));
-// 72 SMs move the bounds with the device.
 // Byte scales: two row tiles for one token group on full waves (320 CTAs of
 // 4 warps on 80 SMs) and from 64 tiles per SM on.
 static_assert(same_shape(select_fp8_tc_shape_mx32(8, 4592, 80), 4, 1, 1));
@@ -129,6 +128,13 @@ static_assert(same_shape(select_fp8_tc_shape_mx32(8, 38720, 80), 4, 1, 1));
 static_assert(same_shape(select_fp8_tc_shape_mx32(8, 42240, 80), 4, 2, 1));
 static_assert(same_shape(select_fp8_tc_shape_mx32(8, 1024, 80), 8, 1, 1));
 static_assert(same_shape(select_fp8_tc_shape_mx32(9, 1024, 80), 8, 1, 2));
+// 72 SMs move the bounds with the device.
+static_assert(same_shape(select_fp8_tc_shape_mx32(8, 4144, 72), 4, 1, 1));
+static_assert(same_shape(select_fp8_tc_shape_mx32(8, 4145, 72), 4, 2, 1));
+static_assert(same_shape(select_fp8_tc_shape_mx32(8, 5056, 72), 4, 2, 1));
+static_assert(same_shape(select_fp8_tc_shape_mx32(8, 5057, 72), 4, 1, 1));
+static_assert(same_shape(select_fp8_tc_shape_mx32(8, 36000, 72), 4, 1, 1));
+static_assert(same_shape(select_fp8_tc_shape_mx32(8, 38720, 72), 4, 2, 1));
 static_assert(same_shape(select_fp8_tc_shape(2, 1144, 72), 8, 1, 1));
 static_assert(same_shape(select_fp8_tc_shape(2, 1145, 72), 4, 1, 1));
 static_assert(same_shape(select_fp8_tc_shape(9, 2288, 72), 4, 1, 2));
@@ -139,8 +145,10 @@ static_assert(same_shape(select_fp8_tc_shape(9, 2289, 72), 4, 2, 2));
 constexpr bool eight_warps_never_hold_two_row_tiles(int sm_count) {
   for (int n = 1; n <= 64 * sm_count; ++n) {
     for (int m = 8; m <= 9; ++m) {
-      const Fp8TcShape shape = select_fp8_tc_shape(m, n, sm_count);
-      if (shape.warps == 8 && shape.row_tiles == 2) return false;
+      for (const Fp8TcShape shape : {select_fp8_tc_shape(m, n, sm_count),
+                                     select_fp8_tc_shape_mx32(m, n, sm_count)}) {
+        if (shape.warps == 8 && shape.row_tiles == 2) return false;
+      }
     }
   }
   return true;

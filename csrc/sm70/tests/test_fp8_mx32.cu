@@ -17,8 +17,11 @@
 //       f64 reference within the rounding bound of the output
 //   T3  edges of the tensor-core GEMM: N off its 8- and 16-row tiles, K off its
 //       128-K step, one block of K, byte scales off a word boundary; nothing
-//       written behind the output
-//   T4  a row has the same bytes at every M from 2 to 16
+//       written behind the output, nothing used from behind the scales, and an
+//       input off a 16-byte boundary
+//   T4  a row has the same bytes at every M from 2 on (2 to 16, 17 and 35);
+//       the weights the tensor-core GEMM serves take it: their one-row call,
+//       which the CUDA-core GEMV sums in its own order, differs somewhere
 //   T5  argument checks (block shape, k % 32)
 //
 // `test_fp8_mx32 --bench` prints the per-call microbenchmark FP32 scales
@@ -26,6 +29,7 @@
 // backward, median of 20 launches). STRICT HYGIENE: Zero Torch / ATen / c10 /
 // Python. Zero env lookups.
 
+#include "kernels/gemm/fp8_dense_tc.h"
 #include "onecat/ops.h"
 #include "onecat/runtime.h"
 #include "onecat/types.h"
@@ -43,6 +47,9 @@
 #include <vector>
 
 namespace {
+
+using onecat::sm70::fp8_detail::fp8_tc_sizes_served;
+using onecat::sm70::fp8_detail::fp8_tc_weight_served;
 
 int g_failures = 0;
 
@@ -72,6 +79,7 @@ constexpr int kBlockK = 32;
 struct Ctx {
   OnecatSession sess = nullptr;
   OnecatStream stream = nullptr;
+  int sm_count = 0;  // of the device of the session
 };
 
 struct DevBuf {
@@ -201,6 +209,23 @@ struct Weight {
   DevBuf d_codes, d_e8m0, d_fp32;
 };
 
+// Bytes behind the scales of a weight, all of them a NaN as a byte scale
+// (exponent 255) and as an FP32 scale: a kernel that used a scale from behind
+// its grid would turn the output into NaN.
+constexpr size_t kScaleGuardBytes = 4096;
+
+// `scale_pad` shifts the byte scales inside their allocation to misalign the
+// pointer on purpose.
+void upload_scales(const Ctx& c, Weight& w, size_t scale_pad) {
+  std::vector<uint8_t> bytes(scale_pad + w.e8m0.size() + kScaleGuardBytes, 255);
+  std::copy(w.e8m0.begin(), w.e8m0.end(), bytes.begin() + scale_pad);
+  w.d_e8m0 = make_dev(c, bytes);
+  std::vector<float> floats(w.fp32);
+  floats.resize(w.fp32.size() + kScaleGuardBytes / sizeof(float),
+                e8m0_to_f32_host(255));
+  w.d_fp32 = make_dev(c, floats);
+}
+
 Weight make_weight(const Ctx& c, int n, int k, uint64_t seed,
                    size_t code_pad = 0, size_t scale_pad = 0) {
   Weight w;
@@ -213,15 +238,12 @@ Weight make_weight(const Ctx& c, int n, int k, uint64_t seed,
   w.fp32.resize(w.e8m0.size());
   for (size_t i = 0; i < w.e8m0.size(); ++i)
     w.fp32[i] = e8m0_to_f32_host(w.e8m0[i]);
-  // `code_pad` and `scale_pad` shift the codes and the byte scales inside the
-  // allocation to misalign the pointer on purpose.
+  // `code_pad` shifts the codes inside the allocation to misalign the pointer
+  // on purpose.
   std::vector<uint8_t> padded(code_pad + w.codes.size() + 16, 0);
   std::copy(w.codes.begin(), w.codes.end(), padded.begin() + code_pad);
   w.d_codes = make_dev(c, padded);
-  std::vector<uint8_t> padded_scales(scale_pad + w.e8m0.size(), 0);
-  std::copy(w.e8m0.begin(), w.e8m0.end(), padded_scales.begin() + scale_pad);
-  w.d_e8m0 = make_dev(c, padded_scales);
-  w.d_fp32 = make_dev(c, w.fp32);
+  upload_scales(c, w, scale_pad);
   return w;
 }
 
@@ -233,12 +255,13 @@ struct GemmArgs {
       nullptr;  // nullptr: no prefill workspace (direct kernel only)
   size_t code_pad = 0;
   size_t scale_pad = 0;
+  size_t input_pad = 0;  // FP16 elements the input starts into its buffer
 };
 
 OnecatStatus run_gemm(const Ctx& c, const Weight& w, bool byte_scales,
                       const GemmArgs& a, DevBuf& out) {
   OnecatGemmFp8Desc d{};
-  d.input = a.input->ptr;
+  d.input = static_cast<const __half*>(a.input->ptr) + a.input_pad;
   d.weight_codes = static_cast<const uint8_t*>(w.d_codes.ptr) + a.code_pad;
   d.weight_scales =
       byte_scales ? static_cast<const uint8_t*>(w.d_e8m0.ptr) + a.scale_pad
@@ -413,8 +436,7 @@ void test_all_exponents(const Ctx& c) {
   for (size_t i = 0; i < w.e8m0.size(); ++i)
     w.fp32[i] = e8m0_to_f32_host(w.e8m0[i]);
   w.d_codes = make_dev(c, w.codes);
-  w.d_e8m0 = make_dev(c, w.e8m0);
-  w.d_fp32 = make_dev(c, w.fp32);
+  upload_scales(c, w, 0);
   DevBuf ws(c.sess, 8u << 20);
   for (int m : {1, 2, 8, 16, 64}) {
     const auto input = random_half(static_cast<size_t>(m) * kK, 17 + m);
@@ -549,6 +571,22 @@ void test_edges(const Ctx& c) {
       check_reference(w, m, input, nullptr, out, label.c_str());
     }
   }
+  // An input off a 16-byte boundary: the CUDA-core GEMV.
+  constexpr size_t kInputPad = 4;
+  const Weight w = make_weight(c, 4096, 2048, seed += 7);
+  for (int m : {2, 9, 16}) {
+    const auto input = random_half(static_cast<size_t>(m) * w.k, seed + m);
+    std::vector<__half> shifted(kInputPad, __float2half_rn(0.0f));
+    shifted.insert(shifted.end(), input.begin(), input.end());
+    DevBuf d_in = make_dev(c, shifted);
+    GemmArgs a;
+    a.m = m;
+    a.input = &d_in;
+    a.input_pad = kInputPad;
+    const std::string label = "input off 16 bytes M=" + std::to_string(m);
+    const auto out = check_equal(c, w, a, label.c_str());
+    check_reference(w, m, input, nullptr, out, label.c_str());
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -556,10 +594,13 @@ void test_edges(const Ctx& c) {
 // ---------------------------------------------------------------------------
 
 // The rows of an M = 16 call against calls of their first and of their last M
-// rows, for every M from 2 to 15. (One row alone runs on the CUDA-core GEMV,
-// which sums the K products in another order.)
+// rows, for every M from 2 to 15, and against the first rows of calls of 17 and
+// 35 rows. One row alone runs on the CUDA-core GEMV, which sums the K products
+// in another order: where the tensor-core GEMM serves the weight, some outputs
+// of one-row calls differ from the rows of the M = 16 call, and nowhere else.
 void test_row_invariance(const Ctx& c) {
   constexpr int kRows = 16;
+  constexpr int kOneRowCalls = 4;
   const Shape shapes[] = {{"kda_qkv half", 3 * 4096, 4096},
                           {"kda_o half", 4096, 4096},
                           {"kda_o quarter", 2048, 4096},
@@ -591,10 +632,45 @@ void test_row_invariance(const Ctx& c) {
         compared += part.size();
       }
     }
+    for (const int m : {17, 35}) {
+      std::vector<__half> rows = random_half(
+          static_cast<size_t>(m) * s.k, seed + 13 + static_cast<uint64_t>(m));
+      std::copy(input.begin(), input.end(), rows.begin());
+      DevBuf d_in = make_dev(c, rows);
+      a.m = m;
+      a.input = &d_in;
+      const auto more = run_guarded(c, w, true, a, s.name);
+      for (size_t i = 0; i < all.size(); ++i) {
+        diff += std::memcmp(&more[i], &all[i], sizeof(__half)) != 0;
+      }
+      compared += all.size();
+    }
     EXPECT(diff == 0, "%s: %zu of %zu outputs depend on the call", s.name, diff,
            compared);
-    std::printf("[%s] %-46s %zu outputs the same at M = 2..16\n",
+    std::printf("[%s] %-46s %zu outputs the same at M = 2..16, 17, 35\n",
                 diff == 0 ? " OK " : "FAIL", s.name, compared);
+
+    size_t other_order = 0;
+    for (int row = 0; row < kOneRowCalls; ++row) {
+      const auto begin = input.begin() + static_cast<size_t>(row) * s.k;
+      DevBuf d_in = make_dev(c, std::vector<__half>(begin, begin + s.k));
+      a.m = 1;
+      a.input = &d_in;
+      const auto one = run_guarded(c, w, true, a, s.name);
+      for (size_t i = 0; i < one.size(); ++i) {
+        other_order += std::memcmp(&one[i], &all[static_cast<size_t>(row) * s.n + i],
+                                   sizeof(__half)) != 0;
+      }
+    }
+    const bool tensor_cores = fp8_tc_sizes_served(2, s.k, kBlockK) &&
+                              fp8_tc_weight_served(s.n, s.k, c.sm_count);
+    const bool routed = tensor_cores == (other_order != 0);
+    EXPECT(routed, "%s: the rule gives %s, %zu outputs of one-row calls differ",
+           s.name, tensor_cores ? "the tensor cores" : "the GEMV", other_order);
+    std::printf("[%s] %-46s %s: %zu of %zu outputs of one-row calls differ\n",
+                routed ? " OK " : "FAIL", s.name,
+                tensor_cores ? "tensor cores" : "GEMV", other_order,
+                static_cast<size_t>(kOneRowCalls) * s.n);
   }
 }
 
@@ -726,6 +802,7 @@ int main(int argc, char** argv) {
     return 1;
   }
   c.stream = onecat_session_compute_stream(c.sess);
+  c.sm_count = info.sm_count;
 
   if (bench) {
     const Shape heads[] = {{"lm_head", 154880, 4096},

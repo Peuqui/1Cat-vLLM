@@ -11,7 +11,10 @@
 // price of one and the time of M = 2 and M = 8 is the weight traffic. The codes
 // are read in place (no repack, no workspace); the scale of a block is applied
 // as an FP32 factor to the FP32 sum of its MMAs and the result is rounded once,
-// to FP16. Volta: mma.m8n8k4 (kernel: fp8_dense_tc_kernels.cuh, launches:
+// to FP16. Limit: the factor is the scale times 256, so E8M0 exponents 247 to
+// 254 (FP32 scales from 2^120 on) make it infinite, and a block whose partial
+// sum is exactly zero then gives NaN instead of 0, as a zero code does on the
+// GEMV. Weights are nowhere near these scales. Volta: mma.m8n8k4 (kernel: fp8_dense_tc_kernels.cuh, launches:
 // fp8_dense_tc.cu). Turing: mma.m16n8k8 (fp8_dense_tc_sm75.cu). Each library
 // builds the kernel of its architecture; the selection point is the same.
 //
