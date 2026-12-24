@@ -16,6 +16,7 @@
 #include "kernels/vision/vision_attn_tc.h"
 
 #include "kernels/attention/paged_attn_common.cuh"
+#include "kernels/common/ldmatrix_sm75.cuh"
 #include "kernels/common/mma_sm75.cuh"
 #include "kernels/vision/vision_common.cuh"
 
@@ -37,6 +38,18 @@ constexpr int kKSteps = kHeadDim / 8;  // k8 steps of the QK product
 constexpr int kSTiles = kBn / 8;     // n8 tiles of S = k8 steps of the PV product
 constexpr int kOTiles = kHeadDim / 8;  // n8 tiles of O
 constexpr int kTileVecs = kBn * kHeadDim / 8 / kThreads;  // 16-byte loads per thread and matrix
+
+// Warp-wide max / sum over the four lanes that share g = lane >> 2 (lane bits 0..1), the lanes that
+// together hold one row of a C fragment.
+__device__ __forceinline__ float max_over_t(float v) {
+  v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 1));
+  return fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 2));
+}
+
+__device__ __forceinline__ float sum_over_t(float v) {
+  v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+  return v + __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+}
 
 __device__ __forceinline__ uint32_t pack_half2(float lo, float hi) {
   const __half2 h = __floats2half2_rn(lo, hi);

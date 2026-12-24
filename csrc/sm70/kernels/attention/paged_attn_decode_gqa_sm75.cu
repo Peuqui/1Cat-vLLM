@@ -26,6 +26,7 @@
 
 #include "paged_attn_decode_gqa_sm75.h"
 
+#include "../common/ldmatrix_sm75.cuh"
 #include "../common/mma_sm75.cuh"
 #include "paged_attn_common.cuh"
 

@@ -55,35 +55,4 @@ __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4],
 #endif
 }
 
-// As ldmatrix_x4, each 8x8 matrix transposed: lane l receives elements (row 2 * (l % 4), +1, column
-// l / 4). A row-major [k][n] tile in shared memory thereby yields m16n8k8 B fragments
-// (b0 = {B[2t][g], B[2t+1][g]}), and a [token][k] tile the A fragments of its transpose.
-__device__ __forceinline__ void ldmatrix_x4_trans(uint32_t (&r)[4],
-                                                  const void* smem_row_ptr) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
-  const uint32_t addr =
-      static_cast<uint32_t>(__cvta_generic_to_shared(smem_row_ptr));
-  asm volatile(
-      "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-      : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-      : "r"(addr));
-#else
-  // Host compilation pass only; a device pass below sm_75 stops at the #error.
-  (void)r;
-  (void)smem_row_ptr;
-#endif
-}
-
-// Warp-wide max / sum over the four lanes that share g = lane >> 2 (lane bits 0..1), the lanes that
-// together hold one row of a C fragment.
-__device__ __forceinline__ float max_over_t(float v) {
-  v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 1));
-  return fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 2));
-}
-
-__device__ __forceinline__ float sum_over_t(float v) {
-  v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
-  return v + __shfl_xor_sync(0xFFFFFFFFu, v, 2);
-}
-
 }  // namespace onecat::sm75
