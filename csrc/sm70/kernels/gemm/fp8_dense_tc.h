@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // Tensor-core decode GEMM for FP8 E4M3 weights stored row-major [N, K] with
-// FP32 block scales on a [ceil(N / block_n), ceil(K / block_k)] grid (layouts
-// ONECAT_LAYOUT_FP8_BLOCK32 and ONECAT_LAYOUT_ROW_MAJOR of onecat_gemm_fp8:
-// 128 x 128 and 32 x 32 blocks, per-row and per-tensor scales). The weight is
-// the MMA operand A (rows = output columns), the activations the operand B
-// (columns = tokens), so one warp instruction serves 8 tokens at the price of
-// one and the time of M = 2 and M = 8 is the weight traffic. The codes are read
-// in place (no repack, no workspace); the scale of a block is applied as an
-// FP32 factor to the FP32 sum of its MMAs and the result is rounded once, to
-// FP16.
-// Volta: mma.m8n8k4 (kernel: fp8_dense_tc_kernels.cuh, launches:
+// block scales on a [ceil(N / block_n), ceil(K / block_k)] grid: FP32 scales
+// (layouts ONECAT_LAYOUT_FP8_BLOCK32 and ONECAT_LAYOUT_ROW_MAJOR of
+// onecat_gemm_fp8: 128 x 128 and 32 x 32 blocks, per-row and per-tensor scales)
+// or the E8M0 bytes of 1 x 32 blocks (ONECAT_LAYOUT_FP8_MX32). The scale type
+// is a template parameter of the kernels; whatever fixes the summation order is
+// the same for both, so the two layouts of one weight give the same bytes. The
+// weight is the MMA operand A (rows = output columns), the activations the
+// operand B (columns = tokens), so one warp instruction serves 8 tokens at the
+// price of one and the time of M = 2 and M = 8 is the weight traffic. The codes
+// are read in place (no repack, no workspace); the scale of a block is applied
+// as an FP32 factor to the FP32 sum of its MMAs and the result is rounded once,
+// to FP16. Volta: mma.m8n8k4 (kernel: fp8_dense_tc_kernels.cuh, launches:
 // fp8_dense_tc.cu). Turing: mma.m16n8k8 (fp8_dense_tc_sm75.cu). Each library
 // builds the kernel of its architecture; the selection point is the same.
 //
@@ -73,14 +75,26 @@ constexpr bool fp8_tc_sizes_served(int m, int k, int block_k) {
          fp8_tc_kb_shift(k, block_k) >= 0;
 }
 
-// Whether the tensor-core GEMM reads a call: one of the two row-major layouts
-// with FP32 scales (MX32 has the same codes with one E8M0 byte per scale, which
-// the kernel does not read), the sizes above and 16-byte aligned codes and
-// input (the kernel loads 16-byte vectors). `block_k` is the resolved block
-// size of the call. Everything else keeps the CUDA-core GEMV.
+// K of one step of the kernels' K loop, and the 32-K blocks in it.
+inline constexpr int kFp8TcStepK = 128;
+inline constexpr int kFp8TcBlocksPerStep = kFp8TcStepK / kFp8TcKBlock;
+
+// Whether every step of an MX32 call finds its four scale bytes in one aligned
+// word: whole steps, and a scale base (a row then holds a multiple of four
+// bytes) on a word boundary.
+inline bool fp8_tc_scale_words(const OnecatGemmFp8Desc* desc) {
+  return desc->k % kFp8TcStepK == 0 &&
+         (reinterpret_cast<uintptr_t>(desc->weight_scales) & 3u) == 0u;
+}
+
+// Whether the tensor-core GEMM reads a call: one of the row-major layouts, the
+// sizes above and 16-byte aligned codes and input (the kernel loads 16-byte
+// vectors). `block_k` is the resolved block size of the call. Everything else
+// keeps the CUDA-core GEMV.
 inline bool fp8_tc_decode_served(const OnecatGemmFp8Desc* desc, int block_k) {
   if (desc->layout != ONECAT_LAYOUT_FP8_BLOCK32 &&
-      desc->layout != ONECAT_LAYOUT_ROW_MAJOR) {
+      desc->layout != ONECAT_LAYOUT_ROW_MAJOR &&
+      desc->layout != ONECAT_LAYOUT_FP8_MX32) {
     return false;
   }
   const bool aligned16 =
@@ -145,6 +159,32 @@ constexpr Fp8TcShape select_fp8_tc_shape(int m, int n, int sm_count) {
   const int row_tiles =
       (token_groups == 2 && (n + 15) / 16 >= 2 * sm_count) ? 2 : 1;
   return {warps, row_tiles, token_groups};
+}
+
+// CTAs of 4 warps an SM holds at once (the launch bounds of the Volta kernel).
+inline constexpr int kFp8TcFourWarpCtasPerSm = 4;
+// 8-row tiles per SM from which a grid counts as very large.
+inline constexpr int kFp8TcVeryLargeTilesPerSm = 64;
+
+// The Volta CTA shape for E8M0 scales: that of the FP32 scales, except that one
+// token group also takes two row tiles per CTA
+//  * when the halved grid fills whole waves of resident CTAs, the last one to
+//    within a tenth (a half-empty last wave loses more than the second tile
+//    saves);
+//  * on a very large grid, whose rows are then read in longer runs.
+// The warps, and with them the summation order, stay those of the FP32 scales.
+constexpr Fp8TcShape select_fp8_tc_shape_mx32(int m, int n, int sm_count) {
+  Fp8TcShape shape = select_fp8_tc_shape(m, n, sm_count);
+  if (shape.token_groups != 1) return shape;
+  const int wave = kFp8TcFourWarpCtasPerSm * sm_count;
+  const int halved = (n + 15) / 16;
+  const int last = halved % wave;
+  const bool fills_waves =
+      10 * halved >= 9 * wave && (10 * last <= wave || 10 * last >= 9 * wave);
+  if (fills_waves || (n + 7) / 8 >= kFp8TcVeryLargeTilesPerSm * sm_count) {
+    shape.row_tiles = 2;
+  }
+  return shape;
 }
 
 // CTA shape of a Turing launch: warps splitting K, 8-token groups per CTA, and

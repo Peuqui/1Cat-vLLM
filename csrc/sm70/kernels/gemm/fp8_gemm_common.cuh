@@ -29,6 +29,11 @@ __device__ __forceinline__ float block_scale_f32(uint8_t e8m0) {
   return onecat::sm70::e8m0_to_f32(e8m0);
 }
 
+// The factor of E8M0 byte `index` of a word of four.
+__device__ __forceinline__ float block_scale_f32(uint32_t e8m0x4, int index) {
+  return block_scale_f32(static_cast<uint8_t>(e8m0x4 >> (8 * index)));
+}
+
 // Scale block of weight row `row` / K element `k_index`. MX32 (byte scales) has
 // the fixed 1 x 32 block, so no integer division by the runtime block size is
 // needed.

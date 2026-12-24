@@ -56,6 +56,7 @@ using onecat::sm70::fp8_detail::Fp8TcShapeSm75;
 using onecat::sm70::fp8_detail::kFp8TcMaxTokens;
 using onecat::sm70::fp8_detail::kFp8TcSm75WarpsPerSm;
 using onecat::sm70::fp8_detail::select_fp8_tc_shape;
+using onecat::sm70::fp8_detail::select_fp8_tc_shape_mx32;
 using onecat::sm70::fp8_detail::select_fp8_tc_shape_sm75;
 
 int g_failures = 0;
@@ -118,6 +119,16 @@ static_assert(same_shape(select_fp8_tc_shape(9, 2544, 80), 4, 1, 2));
 static_assert(same_shape(select_fp8_tc_shape(9, 2545, 80), 4, 2, 2));
 static_assert(same_shape(select_fp8_tc_shape(16, 10240, 80), 4, 2, 2));
 // 72 SMs move the bounds with the device.
+// Byte scales: two row tiles for one token group on full waves (320 CTAs of
+// 4 warps on 80 SMs) and from 64 tiles per SM on.
+static_assert(same_shape(select_fp8_tc_shape_mx32(8, 4592, 80), 4, 1, 1));
+static_assert(same_shape(select_fp8_tc_shape_mx32(8, 4608, 80), 4, 2, 1));
+static_assert(same_shape(select_fp8_tc_shape_mx32(8, 5632, 80), 4, 2, 1));
+static_assert(same_shape(select_fp8_tc_shape_mx32(8, 5633, 80), 4, 1, 1));
+static_assert(same_shape(select_fp8_tc_shape_mx32(8, 38720, 80), 4, 1, 1));
+static_assert(same_shape(select_fp8_tc_shape_mx32(8, 42240, 80), 4, 2, 1));
+static_assert(same_shape(select_fp8_tc_shape_mx32(8, 1024, 80), 8, 1, 1));
+static_assert(same_shape(select_fp8_tc_shape_mx32(9, 1024, 80), 8, 1, 2));
 static_assert(same_shape(select_fp8_tc_shape(2, 1144, 72), 8, 1, 1));
 static_assert(same_shape(select_fp8_tc_shape(2, 1145, 72), 4, 1, 1));
 static_assert(same_shape(select_fp8_tc_shape(9, 2288, 72), 4, 1, 2));

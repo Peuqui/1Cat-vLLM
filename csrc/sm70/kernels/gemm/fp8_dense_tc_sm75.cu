@@ -36,12 +36,13 @@
 #include "../common/sm70_common.cuh"
 #include "../common/sm70_weight_loaders.cuh"
 #include "fp8_dense_tc.h"
+#include "fp8_gemm_common.cuh"
 
 namespace onecat::sm70::fp8_detail {
 namespace {
 
 // 32-K groups per iteration of the K loop of a warp (128 K).
-constexpr int kBlocksPerStep = 4;
+constexpr int kBlocksPerStep = kFp8TcBlocksPerStep;
 // Weight rows of one MMA tile.
 constexpr int kRowsPerTile = kFp8TcSm75TileRows;
 
@@ -73,14 +74,43 @@ __device__ __forceinline__ void mma_block(float (&block)[4],
   mma_m16n8k8_f16_f32(block, row_g.pair[3], row_g8.pair[3], x.w);
 }
 
+// The factors of the `Blocks` groups of a stage for one weight row: FP32 or
+// single E8M0 scales are converted as they are loaded.
+template <typename ScaleT, int Blocks, bool kWords>
+struct StageFactors {
+  float value[Blocks];
+
+  __device__ __forceinline__ void load(int u, const ScaleT* row, int col) {
+    value[u] = block_scale_f32(__ldg(row + col)) * kFp8UnscaledGain;
+  }
+  __device__ __forceinline__ float operator[](int u) const { return value[u]; }
+};
+
+// The four E8M0 bytes of a step as one word, converted where they are used: a
+// stage in flight holds one register per weight row instead of four.
+template <int Blocks>
+struct StageFactors<uint8_t, Blocks, true> {
+  static_assert(Blocks == kBlocksPerStep);
+  uint32_t word;
+
+  __device__ __forceinline__ void load_word(const uint8_t* row, int kb) {
+    word = __ldg(reinterpret_cast<const uint32_t*>(row + kb));
+  }
+  __device__ __forceinline__ float operator[](int u) const {
+    return block_scale_f32(word, u) * kFp8UnscaledGain;
+  }
+};
+
 // Warps: warps splitting K; TokenGroups: 8-token groups per CTA; kWide: wide
-// loads in the whole steps (see the head; needs a scale per 64 K or more).
-// `scales` is the FP32 grid with `scale_cols` columns, a scale row per
-// `block_n` weight rows; `kb_shift` as fp8_tc_kb_shift.
-template <int Warps, int TokenGroups, bool kWide>
+// loads in the whole steps, of the codes for FP32 scales (see the head; needs a
+// scale per 64 K or more) and of the scales for E8M0 (needs
+// fp8_tc_scale_words); ScaleT: float or uint8_t (E8M0). `scales` is the grid
+// with `scale_cols` columns, a scale row per `block_n` weight rows; `kb_shift`
+// as fp8_tc_kb_shift.
+template <int Warps, int TokenGroups, bool kWide, typename ScaleT>
 __global__ __launch_bounds__(Warps * 32, kFp8TcSm75WarpsPerSm / Warps) void
 fp8_block_tc_sm75_kernel(const uint8_t* __restrict__ codes,
-                         const float* __restrict__ scales,
+                         const ScaleT* __restrict__ scales,
                          const half* __restrict__ input,
                          const half* __restrict__ bias,
                          half* __restrict__ output, int m, int n, int k,
@@ -90,8 +120,12 @@ fp8_block_tc_sm75_kernel(const uint8_t* __restrict__ codes,
   // 32-K groups a lane loads and multiplies at a time: the step of one token
   // group, half a step of two, whose second set of activations and sums takes
   // the registers of the other half (128 per thread under the launch bounds).
-  // The groups of a step are summed in the same order either way.
-  constexpr int kStageBlocks = kBlocksPerStep / TokenGroups;
+  // The groups of a step are summed in the same order either way. Scale words
+  // leave the registers for the whole step.
+  constexpr bool kScaleWords = kWide && std::is_same_v<ScaleT, uint8_t>;
+  constexpr bool kWideCodes = kWide && !kScaleWords;
+  constexpr int kStageBlocks =
+      kScaleWords ? kBlocksPerStep : kBlocksPerStep / TokenGroups;
   __shared__ float partials[Warps][kTokens][kRows + 1];
 
   const int tid = static_cast<int>(threadIdx.x);
@@ -116,10 +150,12 @@ fp8_block_tc_sm75_kernel(const uint8_t* __restrict__ codes,
     const int row_hi = min(row0 + g + 8, n - 1);
     const uint8_t* w_lo = codes + static_cast<size_t>(row_lo) * k;
     const uint8_t* w_hi = codes + static_cast<size_t>(row_hi) * k;
-    const float* s_lo =
-        scales + static_cast<size_t>(row_lo / block_n) * scale_cols;
-    const float* s_hi =
-        scales + static_cast<size_t>(row_hi / block_n) * scale_cols;
+    const ScaleT* s_lo =
+        scales + static_cast<size_t>(scale_row_block<ScaleT>(row_lo, block_n)) *
+                     scale_cols;
+    const ScaleT* s_hi =
+        scales + static_cast<size_t>(scale_row_block<ScaleT>(row_hi, block_n)) *
+                     scale_cols;
     const uint4* x_ptr[TokenGroups];
 #pragma unroll
     for (int group = 0; group < TokenGroups; ++group) {
@@ -141,17 +177,26 @@ fp8_block_tc_sm75_kernel(const uint8_t* __restrict__ codes,
     // load stays zero.
     struct Stage {
       uint2 q_lo[kStageBlocks], q_hi[kStageBlocks];
-      float f_lo[kStageBlocks], f_hi[kStageBlocks];
+      StageFactors<ScaleT, kStageBlocks, kScaleWords> f_lo, f_hi;
     };
     auto load_stage = [&](Stage& stage, int kb) {
-      if (kb < whole_blocks) {
+      if constexpr (kScaleWords) {  // no tail step
+        stage.f_lo.load_word(s_lo, kb);
+        stage.f_hi.load_word(s_hi, kb);
+#pragma unroll
+        for (int u = 0; u < kStageBlocks; ++u) {
+          const int at = 4 * (kb + u) + t;
+          stage.q_lo[u] = __ldcs(reinterpret_cast<const uint2*>(w_lo) + at);
+          stage.q_hi[u] = __ldcs(reinterpret_cast<const uint2*>(w_hi) + at);
+        }
+      } else if (kb < whole_blocks) {
 #pragma unroll
         for (int u = 0; u < kStageBlocks; ++u) {
           const int scale_col = (kb + u) >> kb_shift;
-          stage.f_lo[u] = __ldg(s_lo + scale_col) * kFp8UnscaledGain;
-          stage.f_hi[u] = __ldg(s_hi + scale_col) * kFp8UnscaledGain;
+          stage.f_lo.load(u, s_lo, scale_col);
+          stage.f_hi.load(u, s_hi, scale_col);
         }
-        if constexpr (kWide) {
+        if constexpr (kWideCodes) {
 #pragma unroll
           for (int pair = 0; pair < kStageBlocks / 2; ++pair) {
             const int at = 4 * (kb / 2 + pair) + t;
@@ -176,8 +221,8 @@ fp8_block_tc_sm75_kernel(const uint8_t* __restrict__ codes,
           const int at = 4 * (kb + u) + t;
           if (kb + u < blocks_k) {
             const int scale_col = (kb + u) >> kb_shift;
-            stage.f_lo[u] = __ldg(s_lo + scale_col) * kFp8UnscaledGain;
-            stage.f_hi[u] = __ldg(s_hi + scale_col) * kFp8UnscaledGain;
+            stage.f_lo.load(u, s_lo, scale_col);
+            stage.f_hi.load(u, s_hi, scale_col);
           }
           if (8 * at < k) {
             stage.q_lo[u] = __ldcs(reinterpret_cast<const uint2*>(w_lo) + at);
@@ -197,8 +242,8 @@ fp8_block_tc_sm75_kernel(const uint8_t* __restrict__ codes,
         // Wide: the two 8-K halves of lane t's 16 K of a pair are adjacent.
         const int wide_at = 8 * (block >> 1) + 2 * t + (block & 1);
         const int narrow_at = 4 * block + t;
-        const bool whole = kb < whole_blocks;
-        const int at = (kWide && whole) ? wide_at : narrow_at;
+        const bool whole = kScaleWords || kb < whole_blocks;
+        const int at = (kWideCodes && whole) ? wide_at : narrow_at;
         const bool lane_in_k = whole || 8 * narrow_at < k;
 #pragma unroll
         for (int group = 0; group < TokenGroups; ++group) {
@@ -213,14 +258,16 @@ fp8_block_tc_sm75_kernel(const uint8_t* __restrict__ codes,
       for (int u = 0; u < kStageBlocks; ++u) {
         const BlockPairs lo = expand_block(stage.q_lo[u]);
         const BlockPairs hi = expand_block(stage.q_hi[u]);
+        const float f_lo = stage.f_lo[u];
+        const float f_hi = stage.f_hi[u];
 #pragma unroll
         for (int group = 0; group < TokenGroups; ++group) {
           float block[4] = {0.0f, 0.0f, 0.0f, 0.0f};
           mma_block(block, lo, hi, x[u][group]);
-          total[group][0] = fmaf(block[0], stage.f_lo[u], total[group][0]);
-          total[group][1] = fmaf(block[1], stage.f_lo[u], total[group][1]);
-          total[group][2] = fmaf(block[2], stage.f_hi[u], total[group][2]);
-          total[group][3] = fmaf(block[3], stage.f_hi[u], total[group][3]);
+          total[group][0] = fmaf(block[0], f_lo, total[group][0]);
+          total[group][1] = fmaf(block[1], f_lo, total[group][1]);
+          total[group][2] = fmaf(block[2], f_hi, total[group][2]);
+          total[group][3] = fmaf(block[3], f_hi, total[group][3]);
         }
       }
     };
@@ -274,7 +321,7 @@ fp8_block_tc_sm75_kernel(const uint8_t* __restrict__ codes,
   }
 }
 
-template <int Warps, int TokenGroups, bool kWide>
+template <int Warps, int TokenGroups, bool kWide, typename ScaleT>
 OnecatStatus launch_variant(const OnecatGemmFp8Desc* desc, int block_n,
                             int block_k, int sm_count, cudaStream_t stream) {
   const int token_columns =
@@ -283,10 +330,10 @@ OnecatStatus launch_variant(const OnecatGemmFp8Desc* desc, int block_n,
       static_cast<unsigned>(fp8_tc_sm75_grid(
           fp8_tc_sm75_tiles(desc->n), token_columns, Warps, sm_count)),
       static_cast<unsigned>(token_columns));
-  fp8_block_tc_sm75_kernel<Warps, TokenGroups, kWide>
+  fp8_block_tc_sm75_kernel<Warps, TokenGroups, kWide, ScaleT>
       <<<grid, Warps * 32, 0, stream>>>(
           static_cast<const uint8_t*>(desc->weight_codes),
-          static_cast<const float*>(desc->weight_scales),
+          static_cast<const ScaleT*>(desc->weight_scales),
           static_cast<const half*>(desc->input),
           static_cast<const half*>(desc->bias),
           static_cast<half*>(desc->output), desc->m, desc->n, desc->k, block_n,
@@ -295,14 +342,37 @@ OnecatStatus launch_variant(const OnecatGemmFp8Desc* desc, int block_n,
   return onecat::sm70::check_kernel_launch("fp8_block_tc_sm75_kernel");
 }
 
-template <int Warps, int TokenGroups>
+// Byte scales cover 32 K each: never wide loads of the codes, but the scales of
+// a step as one word where they allow it.
+template <int Warps, int TokenGroups, typename ScaleT>
 OnecatStatus launch_by_loads(const OnecatGemmFp8Desc* desc, int block_n,
                              int block_k, int sm_count, bool wide_loads,
                              cudaStream_t stream) {
-  return wide_loads ? launch_variant<Warps, TokenGroups, true>(
-                          desc, block_n, block_k, sm_count, stream)
-                    : launch_variant<Warps, TokenGroups, false>(
-                          desc, block_n, block_k, sm_count, stream);
+  if (std::is_same_v<ScaleT, uint8_t> ? fp8_tc_scale_words(desc) : wide_loads) {
+    return launch_variant<Warps, TokenGroups, true, ScaleT>(
+        desc, block_n, block_k, sm_count, stream);
+  }
+  return launch_variant<Warps, TokenGroups, false, ScaleT>(
+      desc, block_n, block_k, sm_count, stream);
+}
+
+template <typename ScaleT>
+OnecatStatus launch_by_shape(const OnecatGemmFp8Desc* desc, int block_n,
+                             int block_k, int sm_count, cudaStream_t stream) {
+  const Fp8TcShapeSm75 shape = select_fp8_tc_shape_sm75(
+      desc->m, desc->n, desc->k, block_k, sm_count);
+  if (shape.warps == 8) {
+    return shape.token_groups == 2
+               ? launch_by_loads<8, 2, ScaleT>(desc, block_n, block_k, sm_count,
+                                               shape.wide_loads, stream)
+               : launch_by_loads<8, 1, ScaleT>(desc, block_n, block_k, sm_count,
+                                               shape.wide_loads, stream);
+  }
+  return shape.token_groups == 2
+             ? launch_by_loads<4, 2, ScaleT>(desc, block_n, block_k, sm_count,
+                                             shape.wide_loads, stream)
+             : launch_by_loads<4, 1, ScaleT>(desc, block_n, block_k, sm_count,
+                                             shape.wide_loads, stream);
 }
 
 }  // namespace
@@ -310,20 +380,10 @@ OnecatStatus launch_by_loads(const OnecatGemmFp8Desc* desc, int block_n,
 OnecatStatus launch_fp8_tc_decode(const OnecatGemmFp8Desc* desc, int block_n,
                                   int block_k, int sm_count,
                                   cudaStream_t stream) {
-  const Fp8TcShapeSm75 shape = select_fp8_tc_shape_sm75(
-      desc->m, desc->n, desc->k, block_k, sm_count);
-  if (shape.warps == 8) {
-    return shape.token_groups == 2
-               ? launch_by_loads<8, 2>(desc, block_n, block_k, sm_count,
-                                       shape.wide_loads, stream)
-               : launch_by_loads<8, 1>(desc, block_n, block_k, sm_count,
-                                       shape.wide_loads, stream);
-  }
-  return shape.token_groups == 2
-             ? launch_by_loads<4, 2>(desc, block_n, block_k, sm_count,
-                                     shape.wide_loads, stream)
-             : launch_by_loads<4, 1>(desc, block_n, block_k, sm_count,
-                                     shape.wide_loads, stream);
+  return desc->layout == ONECAT_LAYOUT_FP8_MX32
+             ? launch_by_shape<uint8_t>(desc, block_n, block_k, sm_count,
+                                        stream)
+             : launch_by_shape<float>(desc, block_n, block_k, sm_count, stream);
 }
 
 }  // namespace onecat::sm70::fp8_detail
