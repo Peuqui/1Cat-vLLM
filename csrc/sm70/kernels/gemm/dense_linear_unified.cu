@@ -14,6 +14,7 @@
 
 #include <type_traits>
 
+#include "dense_fp8_qpn8_tiled_sm75.h"
 #include "dense_tiled_hmma.cuh"
 #include "nvfp4_rows_sm70.cuh"
 #include "onecat/ops_gemm.h"
@@ -296,7 +297,25 @@ OnecatStatus launch_dense_splitk_reduce(
   if (sk == 3) {
     return launch_sk(std::integral_constant<int, 3>{});
   }
-  return launch_sk(std::integral_constant<int, 2>{});
+  if (sk == 2) {
+    return launch_sk(std::integral_constant<int, 2>{});
+  }
+#if defined(ONECAT_TARGET_SM75)
+  // The further splits of the Turing tile (kFp8TileSplits).
+  if (sk == 5) {
+    return launch_sk(std::integral_constant<int, 5>{});
+  }
+  if (sk == 6) {
+    return launch_sk(std::integral_constant<int, 6>{});
+  }
+  if (sk == 12) {
+    return launch_sk(std::integral_constant<int, 12>{});
+  }
+  if (sk == 16) {
+    return launch_sk(std::integral_constant<int, 16>{});
+  }
+#endif
+  return ONECAT_ERR_UNSUPPORTED;
 }
 
 OnecatStatus launch_nvfp4_tiled_hmma(
@@ -354,6 +373,36 @@ OnecatStatus launch_int8_qpn8_tiled_hmma(
 }
 
 OnecatStatus launch_fp8_qpn8_dense(
+    const half* a_fp16, const half* a_k16, const MultiWeightPod& mw,
+    const MultiOutPod& mo, half* out_k16, const half* ba_fp16_weight,
+    half* out_ba, int32_t n_ba, void* workspace, size_t workspace_bytes,
+    DirectPushMailbox mb, int32_t push_world, bool fuse_silu_mul, int32_t m,
+    int32_t n_out, int32_t k, bool* ba_handled, cudaStream_t cu_stream) {
+#if defined(ONECAT_TARGET_SM75)
+  // Turing: the native mma.m16n8k8 tile with the same weights, scales, outputs and epilogues where
+  // fp8_qpn8_tile_takes picks it, else the kernels below. Like them above M = 8, it leaves the FP16
+  // BA tail to the caller.
+  if (onecat::sm75::fp8_qpn8_tile_eligible(a_fp16, m, k, mw.block_k)) {
+    bool use_tile = false;
+    const OnecatStatus plan = onecat::sm75::fp8_qpn8_tile_choice(
+        m, n_out, fuse_silu_mul, k, workspace, workspace_bytes, &use_tile);
+    if (plan != ONECAT_OK) return plan;
+    if (use_tile) {
+      if (ba_handled != nullptr) {
+        *ba_handled = false;
+      }
+      return onecat::sm75::launch_fp8_qpn8_tile(a_fp16, mw, mo, out_k16, workspace,
+                                                workspace_bytes, mb, push_world, fuse_silu_mul,
+                                                m, n_out, k, cu_stream);
+    }
+  }
+#endif
+  return launch_fp8_qpn8_dense_sm70(a_fp16, a_k16, mw, mo, out_k16, ba_fp16_weight, out_ba, n_ba,
+                                    workspace, workspace_bytes, mb, push_world, fuse_silu_mul, m,
+                                    n_out, k, ba_handled, cu_stream);
+}
+
+OnecatStatus launch_fp8_qpn8_dense_sm70(
     const half* a_fp16, const half* a_k16, const MultiWeightPod& mw,
     const MultiOutPod& mo, half* out_k16, const half* ba_fp16_weight,
     half* out_ba, int32_t n_ba, void* workspace, size_t workspace_bytes,

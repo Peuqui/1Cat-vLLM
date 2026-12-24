@@ -70,20 +70,50 @@ file(GLOB ONECAT_COMM_SRCS CONFIGURE_DEPENDS
   "${ONECAT_CORE_DIR}/comm/*.cpp"
 )
 
-# L2 Portable Core + Volta/Turing AOT kernel sources. The sm_75 library compiles the Volta
-# kernels for sm_75 (ptxas translates mma.m8n8k4 to HMMA.884).
+# L2 Portable Core + Volta/Turing AOT kernel sources. Kernels with an architecture suffix
+# (`<op>_sm75.cu`) are the native implementations of that architecture: they are built only
+# into the library of that architecture, as their own object library. Every other kernel is
+# the generic Volta implementation; the sm_75 library compiles it for sm_75 (ptxas translates
+# mma.m8n8k4 to HMMA.884).
 file(GLOB_RECURSE ONECAT_CORE_KERNEL_SRCS CONFIGURE_DEPENDS
   "${ONECAT_CORE_DIR}/kernels/*.cu"
 )
 file(GLOB_RECURSE ONECAT_SM70_KERNEL_SRCS CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/kernels/*.cu"
 )
+file(GLOB_RECURSE ONECAT_KERNEL_SM75_SRCS CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/*_sm75.cu"
+)
+if(ONECAT_KERNEL_SM75_SRCS)
+  list(REMOVE_ITEM ONECAT_SM70_KERNEL_SRCS ${ONECAT_KERNEL_SM75_SRCS})
+endif()
+
+set(ONECAT_LIB_EXTRA_OBJECTS "")
+if(ONECAT_SM_ARCH STREQUAL "75" AND ONECAT_KERNEL_SM75_SRCS)
+  add_library(1cat_kernels_sm75 OBJECT ${ONECAT_KERNEL_SM75_SRCS})
+  set_target_properties(1cat_kernels_sm75 PROPERTIES
+    CUDA_ARCHITECTURES "75"
+    CUDA_SEPARABLE_COMPILATION OFF
+    POSITION_INDEPENDENT_CODE ON
+  )
+  target_include_directories(1cat_kernels_sm75 PRIVATE
+    "${ONECAT_CORE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${ONECAT_CORE_DIR}"
+  )
+  target_compile_definitions(1cat_kernels_sm75 PRIVATE ONECAT_TARGET_SM75=1)
+  target_compile_options(1cat_kernels_sm75 PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets -Xcompiler=-fPIC --expt-relaxed-constexpr>
+  )
+  set(ONECAT_LIB_EXTRA_OBJECTS $<TARGET_OBJECTS:1cat_kernels_sm75>)
+endif()
 
 add_library(${ONECAT_LIB} SHARED
   ${ONECAT_RUNTIME_SRCS}
   ${ONECAT_COMM_SRCS}
   ${ONECAT_CORE_KERNEL_SRCS}
   ${ONECAT_SM70_KERNEL_SRCS}
+  ${ONECAT_LIB_EXTRA_OBJECTS}
 )
 
 set_target_properties(${ONECAT_LIB} PROPERTIES
@@ -170,6 +200,10 @@ onecat_add_test_if_exists(test_launch_validation "tests/test_launch_validation")
 onecat_add_test_if_exists(test_pinned_prefault "tests/test_pinned_prefault")
 onecat_add_test_if_exists(test_gemm_moe_norm "tests/test_gemm_moe_norm")
 onecat_add_test_if_exists(test_fp8_dense_decode "tests/test_fp8_dense_decode")
+if(ONECAT_SM_ARCH STREQUAL "75")
+  onecat_add_test_if_exists(test_fp8_qpn8_tiled_sm75 "tests/test_fp8_qpn8_tiled_sm75")
+endif()
+onecat_add_test_if_exists(test_fp8_qpn8_tile_select "tests/test_fp8_qpn8_tile_select")
 onecat_add_test_if_exists(test_skinny_moe_plan "tests/test_skinny_moe_plan")
 onecat_add_test_if_exists(test_moe_router_streams "tests/test_moe_router_streams")
 onecat_add_test_if_exists(test_moe_w2_streams "tests/test_moe_w2_streams")
@@ -253,6 +287,19 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_moe_skinny_decode.cu")
   set_target_properties(bench_moe_skinny_decode PROPERTIES
     CUDA_ARCHITECTURES "${ONECAT_SM_ARCH}" BUILD_RPATH "\$ORIGIN")
   target_link_libraries(bench_moe_skinny_decode PRIVATE ${ONECAT_LIB} CUDA::cudart pthread)
+endif()
+
+# Benchmark (not a CTest): the Turing FP8-QPN8 tile against the Volta kernels of the same GEMM, timed in
+# CUDA graphs.
+if(ONECAT_SM_ARCH STREQUAL "75" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_fp8_qpn8_tiled_sm75.cu")
+  add_executable(bench_fp8_qpn8_tiled_sm75 tests/bench_fp8_qpn8_tiled_sm75.cu)
+  target_include_directories(bench_fp8_qpn8_tiled_sm75 PRIVATE
+    "${ONECAT_CORE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}" "${ONECAT_CORE_DIR}")
+  target_compile_options(bench_fp8_qpn8_tiled_sm75 PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
+  set_target_properties(bench_fp8_qpn8_tiled_sm75 PROPERTIES
+    CUDA_ARCHITECTURES "${ONECAT_SM_ARCH}" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_fp8_qpn8_tiled_sm75 PRIVATE ${ONECAT_LIB} CUDA::cudart pthread)
 endif()
 
 # ---- Build-Time Hygiene & SM70 Silicon Audit Target ----
