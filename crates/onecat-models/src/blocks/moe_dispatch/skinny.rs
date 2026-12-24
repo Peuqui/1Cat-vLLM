@@ -48,7 +48,8 @@ pub struct SkinnyMoeCommonArgs {
     pub inter_slots: DeviceMutPtr,
     /// `[num_tokens, hidden_size]` FP16 output buffer.
     pub output: DeviceMutPtr,
-    /// Caller scratch workspace for zero-atomic W2 (`M > 8`, needs `M * top_k * H * 2` bytes).
+    /// Caller scratch workspace for W2: `M > 8` needs `M * top_k * H * 2` bytes, `M <= 8` always
+    /// `8 * (top_k + 1) * H * 2`.
     pub workspace: DeviceMutPtr,
     pub workspace_bytes: usize,
     /// Optional TP4 P2P-LL handle for DirectHcxPush (`M <= 64`, flagship shape only).

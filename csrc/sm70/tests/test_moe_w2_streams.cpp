@@ -4,13 +4,15 @@
 // on two streams of one card at the same time, each with its own workspace and arrival counters:
 // every call must equal the same call run alone. Counters shared by both streams are run too and
 // their wrong calls are only printed, as an indication of how sensitive the check is. Also: the
-// counters and the workspace are refused when missing or too small, and the size query applies the
-// descriptor defaults.
+// counters and the workspace are refused when missing or too small, the grouped forward takes its
+// other route when its workspace is too small and gives the same result there, and the size query
+// applies the descriptor defaults.
 
 #include "onecat/ops_moe.h"
 #include "two_stream_check.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <numeric>
 
 namespace {
@@ -64,8 +66,9 @@ struct Inputs {
   size_t counter_bytes;
 };
 
-size_t full_workspace_bytes(const Shape& s, int rows) {
-  return static_cast<size_t>(rows) * (s.top_k + 1) * s.hidden * 2;
+// What the ops need for 1..8 rows alike.
+size_t full_workspace_bytes(const Shape& s) {
+  return static_cast<size_t>(8) * (s.top_k + 1) * s.hidden * 2;
 }
 
 Inputs make_inputs(Pool& pool, const Shape& s, int rows, uint32_t seed, void* counters,
@@ -213,6 +216,14 @@ OnecatStatus launch(Op op, OnecatSession session, const Shape& s, const Weights&
   return onecat_moe_skinny_nvfp4_w2(&d, stream);
 }
 
+// The workspace starts out as NaN, so a slot that is never written makes the outputs of its row NaN.
+// Two equal calls would agree on that.
+size_t count_not_finite(const std::vector<uint16_t>& halves) {
+  return static_cast<size_t>(std::count_if(halves.begin(), halves.end(), [](uint16_t bits) {
+    return (bits & 0x7c00) == 0x7c00;
+  }));
+}
+
 void check_streams(OnecatSession session, OnecatStream first, OnecatStream second, Op op,
                    const Shape& s, int rows, int rounds) {
   Pool pool(session);
@@ -223,8 +234,8 @@ void check_streams(OnecatSession session, OnecatStream first, OnecatStream secon
   EXPECT(counter_bytes > 0, "%s: no counters", op_name(op));
   // The grouped forward keeps its plan, the W13 output and the counters in the workspace as well.
   const size_t workspace = op == Op::kNvfp4Grouped
-                               ? full_workspace_bytes(s, rows) + 1024 * 1024
-                               : full_workspace_bytes(s, rows);
+                               ? full_workspace_bytes(s) + 1024 * 1024
+                               : full_workspace_bytes(s);
   const auto side = [&](const Inputs& in, OnecatStream stream) -> Side {
     return {stream,
             [&, stream](int i) { return launch(op, session, s, w, in, rows, i, stream); },
@@ -239,6 +250,10 @@ void check_streams(OnecatSession session, OnecatStream first, OnecatStream secon
   };
   const Inputs a = make_inputs(pool, s, rows, 100, pool.zeroed(counter_bytes, first), workspace, first);
   const Inputs b = make_inputs(pool, s, rows, 200, pool.zeroed(counter_bytes, second), workspace, second);
+  REQUIRE_OK(launch(op, session, s, w, a, rows, 0, first));
+  const size_t not_finite = count_not_finite(download<uint16_t>(a.output[0], out_halves, first));
+  EXPECT(not_finite == 0, "%s H %d rows %d: %zu of %zu outputs are not finite", op_name(op), s.hidden,
+         rows, not_finite, out_halves);
   const WrongCalls own = count_wrong_calls(side(a, first), side(b, second), rounds);
   EXPECT(own.a == 0 && own.b == 0, "%s own memory: %d and %d wrong calls", op_name(op), own.a, own.b);
   std::printf("[w2] %s H %d I %d rows %d: own memory %d and %d wrong calls of %d", op_name(op),
@@ -252,15 +267,15 @@ void check_streams(OnecatSession session, OnecatStream first, OnecatStream secon
   std::printf("\n");
 }
 
-void check_arguments(OnecatSession session, OnecatStream stream, Op op, const Shape& s) {
+void check_arguments(OnecatSession session, OnecatStream stream, Op op, const Shape& s, int rows) {
   Pool pool(session);
   const Weights w = op == Op::kFp8 ? make_fp8_weights(pool, s, stream)
                                    : make_nvfp4_weights(pool, s, stream);
   const size_t counter_bytes = onecat_moe_skinny_w2_counter_bytes(s.hidden, s.inter, s.top_k);
-  const Inputs good = make_inputs(pool, s, 8, 100, pool.zeroed(counter_bytes, stream),
-                                  full_workspace_bytes(s, 8), stream);
+  const Inputs good = make_inputs(pool, s, rows, 100, pool.zeroed(counter_bytes, stream),
+                                  full_workspace_bytes(s), stream);
   const auto status = [&](const Inputs& in) {
-    const OnecatStatus st = launch(op, session, s, w, in, 8, 0, stream);
+    const OnecatStatus st = launch(op, session, s, w, in, rows, 0, stream);
     REQUIRE_OK(onecat_stream_sync(stream));
     return st;
   };
@@ -279,6 +294,75 @@ void check_arguments(OnecatSession session, OnecatStream stream, Op op, const Sh
   EXPECT(status(bad) == ONECAT_ERR_INVALID_ARG, "%s: workspace too small", op_name(op));
 }
 
+float half_value(uint16_t bits) {
+  const int exponent = (bits >> 10) & 0x1f;
+  const int mantissa = bits & 0x3ff;
+  const float magnitude = exponent == 0
+                              ? std::ldexp(static_cast<float>(mantissa), -24)
+                              : std::ldexp(static_cast<float>(mantissa + 1024), exponent - 25);
+  return (bits & 0x8000) != 0 ? -magnitude : magnitude;
+}
+
+// A workspace too small for the one-launch W2 sends the grouped forward down its prefill route; it
+// never reaches the W2 with less memory than that needs. Every size must be accepted and give the
+// result of the full workspace: bit for bit where the route is the same. The prefill route sums in
+// another order, so there the two may differ by rounding: they have to stay within the bound that
+// test_gemm_moe_norm puts on the NVFP4 MoE against its FP64 reference, 8e-3 of the largest magnitude
+// plus 2e-2.
+void check_tight_grouped_workspace(OnecatSession session, OnecatStream stream, const Shape& s, int rows) {
+  Pool pool(session);
+  const Weights w = make_nvfp4_weights(pool, s, stream);
+  const size_t largest = full_workspace_bytes(s) + 64 * 1024;
+  Inputs in = make_inputs(pool, s, rows, 100, nullptr, largest, stream);
+  const size_t out_halves = static_cast<size_t>(rows) * s.hidden;
+  const auto result = [&] {
+    return download<uint16_t>(in.output[0], out_halves, stream);
+  };
+  REQUIRE_OK(launch(Op::kNvfp4Grouped, session, s, w, in, rows, 0, stream));
+  REQUIRE_OK(onecat_stream_sync(stream));
+  const std::vector<uint16_t> want = result();
+  EXPECT(count_not_finite(want) == 0, "nvfp4 grouped H %d rows %d: full workspace not finite", s.hidden,
+         rows);
+  float scale = 1.0f;
+  for (uint16_t bits : want) scale = std::max(scale, std::fabs(half_value(bits)));
+  const float bound = 8e-3f * scale + 2e-2f;
+
+  int refused = 0, same = 0, other = 0, out_of_bound = 0;
+  float worst = 0.0f;
+  for (size_t bytes = 128 * 1024; bytes <= largest; bytes += 4096) {
+    in.workspace_bytes = bytes;
+    REQUIRE_OK(onecat_memset_async(in.output[0], 0xff, out_halves * 2, stream));
+    const OnecatStatus st = launch(Op::kNvfp4Grouped, session, s, w, in, rows, 0, stream);
+    REQUIRE_OK(onecat_stream_sync(stream));
+    if (st != ONECAT_OK) {
+      ++refused;
+      continue;
+    }
+    const std::vector<uint16_t> got = result();
+    if (got == want) {
+      ++same;
+      continue;
+    }
+    ++other;
+    bool within = count_not_finite(got) == 0;
+    for (size_t i = 0; within && i < out_halves; ++i) {
+      const float difference = std::fabs(half_value(got[i]) - half_value(want[i]));
+      worst = std::max(worst, difference);
+      within = difference <= bound;
+    }
+    out_of_bound += !within;
+  }
+  std::printf("[w2] grouped H %d rows %d workspace sweep: %d sizes bit-equal, %d on the other route, "
+              "worst difference %.6f of bound %.6f\n",
+              s.hidden, rows, same, other, worst, bound);
+  EXPECT(refused == 0, "nvfp4 grouped H %d rows %d: %d workspace sizes refused: %s", s.hidden, rows,
+         refused, onecat_last_error());
+  EXPECT(out_of_bound == 0, "nvfp4 grouped H %d rows %d: %d workspace sizes out of bound", s.hidden,
+         rows, out_of_bound);
+  EXPECT(same > 0 && other > 0, "nvfp4 grouped H %d rows %d: the sweep did not reach both routes",
+         s.hidden, rows);
+}
+
 }  // namespace
 
 int main() {
@@ -294,9 +378,13 @@ int main() {
       check_streams(session, first, second, op, h2560, 8, kRounds);
       check_streams(session, first, second, op, h2560, 3, kRounds);
     }
-    check_arguments(session, first, Op::kFp8, h2048);
-    check_arguments(session, first, Op::kNvfp4Vec4, h2048);
-    check_arguments(session, first, Op::kNvfp4Vec4, h2560);
+    for (int rows : {3, 8}) {
+      check_arguments(session, first, Op::kFp8, h2048, rows);
+      check_arguments(session, first, Op::kNvfp4Vec4, h2048, rows);
+      check_arguments(session, first, Op::kNvfp4Vec4, h2560, rows);
+      check_tight_grouped_workspace(session, first, h2048, rows);
+      check_tight_grouped_workspace(session, first, h2560, rows);
+    }
     EXPECT(onecat_moe_skinny_w2_counter_bytes(1024, 128, 8) == 0,
            "a shape without the one-launch route needs no counters");
     EXPECT(onecat_moe_skinny_w2_counter_bytes(0, 0, 0) ==

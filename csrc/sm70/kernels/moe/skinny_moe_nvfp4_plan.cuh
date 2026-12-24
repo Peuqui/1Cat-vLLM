@@ -59,14 +59,16 @@ __device__ __forceinline__ int warp_inclusive_scan(int v) {
 // Each window reads its own `gids + start`, `goff + start`; the order of the selections inside a
 // group and the summation order of the later stages do not depend on the split.
 //
-// `w2_counters` are the arrival counters of the one-launch W2 that follows in the same call (0 tiles:
-// none; at most kPlanThreads). They lie in the workspace, which other ops write, so every call clears
-// them here.
+// `kW2Tiles` > 0: the arrival counters of the one-launch W2 that follows in the same call lie directly
+// in front of `counts`. Other ops write that workspace, so every call clears them here: next to the
+// last writes of the plan, where the stores do not delay the call. As the first or the last thing the
+// kernel does they make it measurably slower.
+template <int kW2Tiles>
 __global__ __launch_bounds__(kPlanThreads, 2) void moe_nvfp4_compact_plan_kernel(
     const int32_t* __restrict__ expert_ids, int32_t* __restrict__ counts,
     int32_t* __restrict__ perm, int32_t* __restrict__ gids,
-    int32_t* __restrict__ goff, int S, int E, int max_groups, PlanLayout layout,
-    uint32_t* __restrict__ w2_counters, int w2_tiles) {
+    int32_t* __restrict__ goff, int S, int E, int max_groups, PlanLayout layout) {
+  static_assert(kW2Tiles <= kPlanThreads);
   __shared__ int s_warp_groups[kPlanThreads / 32];
   __shared__ int s_warp_selections[kPlanThreads / 32];
   __shared__ int s_second_begin;
@@ -75,7 +77,6 @@ __global__ __launch_bounds__(kPlanThreads, 2) void moe_nvfp4_compact_plan_kernel
   const int lane = tid & 31;
   const int warp = tid >> 5;
   for (int e = tid; e < E; e += kPlanThreads) counts[e] = 0;
-  if (tid < w2_tiles) w2_counters[tid * kTileCounterStride] = 0u;
   __syncthreads();
   for (int i = tid; i < S; i += kPlanThreads) {
     const int e = __ldg(expert_ids + i);
@@ -155,6 +156,9 @@ __global__ __launch_bounds__(kPlanThreads, 2) void moe_nvfp4_compact_plan_kernel
     group_base += pass_groups;
     selection_base += pass_selections;
     __syncthreads();  // the warp sums are rewritten by the next pass
+  }
+  if constexpr (kW2Tiles > 0) {
+    if (tid < kW2Tiles) reinterpret_cast<W2TileCounter*>(counts)[tid - kW2Tiles][0] = 0u;
   }
   // Groups that do not exist: the gap between the windows ends where the second window starts,
   // everything behind the last group ends at the total (the whole plan when nothing is split).

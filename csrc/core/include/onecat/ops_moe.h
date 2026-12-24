@@ -100,10 +100,11 @@ OnecatStatus onecat_moe_skinny_fp8_w13_silu(
 /* Bytes of the arrival counters the W2 of up to 8 rows (onecat_moe_skinny_fp8_w2_fused[_hcx],
  * onecat_moe_skinny_nvfp4_w2) needs for this model shape (0: the shape needs none). That route sums the
  * expert outputs in the launch that computes them: it keeps them in `workspace`, which must hold
- * num_tokens * (top_k + 1) * hidden_size halves, and the last block to arrive sums a tile. The counters are zero
- * at allocation; every completed launch leaves them at zero, so they need no clearing between calls. The
- * ops keep no global state: every stream or session that can run them concurrently on a card passes
- * its own workspace and counters. */
+ * 8 * (top_k + 1) * hidden_size halves for every num_tokens (without a shared expert 8 * top_k *
+ * hidden_size), and the last block to arrive sums a tile. The counters are zero at allocation; every
+ * completed launch leaves them at zero, so they need no clearing between calls. The ops keep no global
+ * state: every stream or session that can run them concurrently on a card passes its own workspace and
+ * counters. */
 size_t onecat_moe_skinny_w2_counter_bytes(int32_t hidden_size, int32_t inter_size,
                                           int32_t top_k);
 

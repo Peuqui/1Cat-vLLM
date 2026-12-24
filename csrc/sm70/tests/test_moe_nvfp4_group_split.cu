@@ -650,15 +650,19 @@ int run_shape(const Shape& s, OnecatSession sess, OnecatStream stream,
       fill_device(d_ws.ptr, workspace_fill, kWorkspace);
       fill_device(d_out.ptr, 0xFF, out_bytes);
     };
+    // The fused M8 route keeps its arrival counters in front of the plan.
+    const char* const plan_base =
+        static_cast<const char*>(d_ws.ptr) +
+        (w2_uses_fused_m8(rows, s.hidden, s.inter, s.top_k)
+             ? onecat_moe_skinny_w2_counter_bytes(s.hidden, s.inter, s.top_k)
+             : 0);
     const auto read_plan = [&] {
       PlanArrays p;
       p.gids.resize(max_groups);
       p.goff.resize(max_groups + 1);
-      CHECK_CU(cudaMemcpy(p.gids.data(),
-                          static_cast<const char*>(d_ws.ptr) + layout.gids,
+      CHECK_CU(cudaMemcpy(p.gids.data(), plan_base + layout.gids,
                           max_groups * 4, cudaMemcpyDeviceToHost));
-      CHECK_CU(cudaMemcpy(p.goff.data(),
-                          static_cast<const char*>(d_ws.ptr) + layout.goff,
+      CHECK_CU(cudaMemcpy(p.goff.data(), plan_base + layout.goff,
                           (max_groups + 1) * 4, cudaMemcpyDeviceToHost));
       return p;
     };

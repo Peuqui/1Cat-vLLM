@@ -25,11 +25,13 @@ using onecat::sm70::skinny_moe_detail::apply_swiglu_limit;
 using onecat::sm70::skinny_moe_detail::fp8_w2_one_launch_shape;
 using onecat::sm70::skinny_moe_detail::fp8x8_to_half2x4;
 using onecat::sm70::skinny_moe_detail::kOneLaunchW2MaxRows;
-using onecat::sm70::skinny_moe_detail::kTileCounterStride;
 using onecat::sm70::skinny_moe_detail::launch_skinny_moe_w2_ws_reduce;
 using onecat::sm70::skinny_moe_detail::one_launch_w2_memory;
 using onecat::sm70::skinny_moe_detail::OneLaunchW2Memory;
 using onecat::sm70::skinny_moe_detail::skinny_moe_w2_shared_expert_ws_block;
+using onecat::sm70::skinny_moe_detail::W2SharedTile;
+using onecat::sm70::skinny_moe_detail::W2SlotTile;
+using onecat::sm70::skinny_moe_detail::W2TileCounter;
 using onecat::sm70::skinny_moe_detail::w2_escape_sentinel_u4;
 using onecat::sm70::skinny_moe_detail::w2_fma8_u4;
 using onecat::sm70::skinny_moe_detail::w2_ld_cg_u4_novol;
@@ -54,7 +56,9 @@ void skinny_moe_fp8_w2_fused_1k_kernel(
     int max_groups, uint4* __restrict__ hcx_ar_p1,
     uint4* __restrict__ hcx_ar_p2, uint4* __restrict__ hcx_ar_p3,
     const uint32_t* __restrict__ hcx_seq, int hcx_rank,
-    OneLaunchW2Memory memory) {
+    W2SlotTile<8>* __restrict__ tile_slots,
+    W2SharedTile* __restrict__ tile_shared,
+    W2TileCounter* __restrict__ tile_counters) {
   constexpr int kHidden = 2048;
   constexpr int kNTiles = 64;
   constexpr int kWP = 4;
@@ -71,9 +75,7 @@ void skinny_moe_fp8_w2_fused_1k_kernel(
   const int qp = (lane >> 2) & 3;
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
   const int tile = static_cast<int>(blockIdx.x) * kWP + warp;
-  const int slots = tokens * kTopK;
-  half* const tile_slots = memory.slots + tile * slots * 32;
-  half* const tile_shared = memory.shared + tile * tokens * 32;
+  constexpr int kMaxSlots = kOneLaunchW2MaxRows * kTopK;
   unsigned my_inc = 0u;
 
   if (blockIdx.y == 0) {
@@ -162,7 +164,7 @@ void skinny_moe_fp8_w2_fused_1k_kernel(
     if (lane < tokens * 4) {
       const int tok = lane >> 2;
       const int c8 = (lane & 3) * 8;
-      w2_st_cg_u4(tile_shared + tok * 32 + c8,
+      w2_st_cg_u4(&tile_shared[tile][tok][c8],
                   *reinterpret_cast<const uint4*>(&s_y[warp][tok][c8]));
     }
     my_inc = 1u;
@@ -244,9 +246,9 @@ void skinny_moe_fp8_w2_fused_1k_kernel(
       const int out_row = lane >> 2;
       const int out_sl = __shfl_sync(0xffffffffu, my_slot,
                                      (out_row & 3) | ((out_row & 4) << 2));
-      if (out_row < cnt && out_sl >= 0 && out_sl < slots) {
+      if (out_row < cnt && out_sl >= 0 && out_sl < kMaxSlots) {
         const int c8 = (lane & 3) * 8;
-        w2_st_cg_u4(tile_slots + out_sl * 32 + c8,
+        w2_st_cg_u4(&tile_slots[tile][out_sl][c8],
                     *reinterpret_cast<const uint4*>(&s_y[warp][out_row][c8]));
       }
       __syncwarp();
@@ -261,7 +263,7 @@ void skinny_moe_fp8_w2_fused_1k_kernel(
   if (lane == 0) {
     const unsigned target_done =
         static_cast<unsigned>(__ldg(goff + max_groups)) + 1u;
-    unsigned* cptr = memory.counters + tile * kTileCounterStride;
+    unsigned* cptr = &tile_counters[tile][0];
     const unsigned prev = atomicAdd(cptr, my_inc);
     const bool last = (prev + my_inc == target_done);
     if (last) {
@@ -292,15 +294,15 @@ void skinny_moe_fp8_w2_fused_1k_kernel(
         __ldg(reinterpret_cast<const float4*>(topk_weights + sbase + 4));
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-    const uint4 y0 = w2_ld_cg_u4_novol(tile_slots + (sbase + 0) * 32 + c8);
-    const uint4 y1 = w2_ld_cg_u4_novol(tile_slots + (sbase + 1) * 32 + c8);
-    const uint4 y2 = w2_ld_cg_u4_novol(tile_slots + (sbase + 2) * 32 + c8);
-    const uint4 y3 = w2_ld_cg_u4_novol(tile_slots + (sbase + 3) * 32 + c8);
-    const uint4 y4 = w2_ld_cg_u4_novol(tile_slots + (sbase + 4) * 32 + c8);
-    const uint4 y5 = w2_ld_cg_u4_novol(tile_slots + (sbase + 5) * 32 + c8);
-    const uint4 y6 = w2_ld_cg_u4_novol(tile_slots + (sbase + 6) * 32 + c8);
-    const uint4 y7 = w2_ld_cg_u4_novol(tile_slots + (sbase + 7) * 32 + c8);
-    const uint4 sh4 = w2_ld_cg_u4_novol(tile_shared + tok * 32 + c8);
+    const uint4 y0 = w2_ld_cg_u4_novol(&tile_slots[tile][sbase + 0][c8]);
+    const uint4 y1 = w2_ld_cg_u4_novol(&tile_slots[tile][sbase + 1][c8]);
+    const uint4 y2 = w2_ld_cg_u4_novol(&tile_slots[tile][sbase + 2][c8]);
+    const uint4 y3 = w2_ld_cg_u4_novol(&tile_slots[tile][sbase + 3][c8]);
+    const uint4 y4 = w2_ld_cg_u4_novol(&tile_slots[tile][sbase + 4][c8]);
+    const uint4 y5 = w2_ld_cg_u4_novol(&tile_slots[tile][sbase + 5][c8]);
+    const uint4 y6 = w2_ld_cg_u4_novol(&tile_slots[tile][sbase + 6][c8]);
+    const uint4 y7 = w2_ld_cg_u4_novol(&tile_slots[tile][sbase + 7][c8]);
+    const uint4 sh4 = w2_ld_cg_u4_novol(&tile_shared[tile][tok][c8]);
     w2_fma8_u4(acc, y0, tw03.x);
     w2_fma8_u4(acc, y1, tw03.y);
     w2_fma8_u4(acc, y2, tw03.z);
@@ -576,7 +578,7 @@ OnecatStatus launch_fp8_w2_1k(const OnecatMoeSkinnyW2Desc* desc,
                               int32_t max_groups, bool direct_push,
                               uint4* ar_p1, uint4* ar_p2, uint4* ar_p3,
                               const uint32_t* hcx_seq, int rk,
-                              const OneLaunchW2Memory& memory,
+                              const OneLaunchW2Memory<8>& memory,
                               cudaStream_t cu_stream) {
   constexpr int kMinBlocks = (kInter == 128) ? 8 : 4;
   constexpr int kMaxGridY = (kInter == 128) ? 31 : 20;
@@ -596,14 +598,16 @@ OnecatStatus launch_fp8_w2_1k(const OnecatMoeSkinnyW2Desc* desc,
                                       desc->perm, desc->gids, desc->goff, hx,
                                       sa, sd, sg, out, desc->num_tokens,
                                       max_groups, ar_p1, ar_p2, ar_p3, hcx_seq,
-                                      rk, memory);
+                                      rk, memory.slots, memory.shared,
+                                      memory.counters);
   } else {
     skinny_moe_fp8_w2_fused_1k_kernel<false, kInter, kMinBlocks>
         <<<grid, 128, 0, cu_stream>>>(qc, sc, inter, desc->topk_weights,
                                       desc->perm, desc->gids, desc->goff, hx,
                                       sa, sd, sg, out, desc->num_tokens,
                                       max_groups, nullptr, nullptr, nullptr,
-                                      nullptr, 0, memory);
+                                      nullptr, 0, memory.slots, memory.shared,
+                                      memory.counters);
   }
   return check_kernel_launch("skinny_moe_fp8_w2_fused_1k_kernel");
 }
@@ -681,11 +685,10 @@ OnecatStatus onecat_moe_skinny_fp8_w2_fused_hcx(
   // expert.
   if (flagship_hcx && num_tokens <= kOneLaunchW2MaxRows && has_shared &&
       desc->hidden_x != nullptr && desc->shared_gate_w != nullptr) {
-    OneLaunchW2Memory memory{};
+    OneLaunchW2Memory<8> memory{};
     if (!one_launch_w2_memory(desc->workspace, desc->workspace_bytes,
                               desc->tile_counters, desc->tile_counter_bytes,
-                              num_tokens, hidden_size, top_k, has_shared,
-                              &memory)) {
+                              hidden_size, has_shared, &memory)) {
       return ONECAT_ERR_INVALID_ARG;
     }
     if (inter_size == 128) {
