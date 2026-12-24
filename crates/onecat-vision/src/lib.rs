@@ -33,6 +33,9 @@ mod tower_blocks;
 mod tower_types;
 mod workspace;
 
+#[cfg(test)]
+mod sdpa_select_tests;
+
 /// The ViT batcher can split between items, never inside a single image or video.
 pub const MAX_VIT_SUBBATCH_MERGED_TOKENS: usize = onecat_plan::VISION_BATCH_MERGED_TOKENS;
 
@@ -87,7 +90,5 @@ pub mod h3_video;
 mod glm_tower_layout_tests;
 #[cfg(test)]
 mod glm_tower_tests;
-#[cfg(test)]
-mod sdpa_select_tests;
 #[cfg(test)]
 mod vision_linear_tests;
