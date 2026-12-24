@@ -27,9 +27,16 @@ namespace onecat::lm_topk {
 
 constexpr int kWarps = 8;
 constexpr int kThreads = kWarps * 32;
-constexpr int kRows = 8;      // input rows per CTA (grid.y covers the rest)
-constexpr int kTileN = 64;    // vocabulary rows per CTA tile
-constexpr int kTilePad = 1;   // shared-memory padding of a partial-score row
+constexpr int kRows = 8;    // input rows per CTA (grid.y covers the rest)
+constexpr int kTileN = 64;  // vocabulary rows per CTA tile
+// Shared-memory padding of a partial-score row: the lanes of a warp store their
+// scores without a bank conflict (Volta: 4 rows x 8 columns per store, Turing:
+// lane (g, t) stores column g of row 2 t, bank g + 8 t).
+#if defined(ONECAT_TARGET_SM75)
+constexpr int kTilePad = 4;
+#else
+constexpr int kTilePad = 1;
+#endif
 constexpr int kKSlice = 32;   // K per E8M0 scale byte and per split-K step
 constexpr int kMaxTopK = 32;  // one list entry per lane
 constexpr int kMaxM = 64;

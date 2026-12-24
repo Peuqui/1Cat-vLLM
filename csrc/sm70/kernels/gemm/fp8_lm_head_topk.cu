@@ -138,7 +138,9 @@ __global__ __launch_bounds__(
 
 // One CTA per input row: each warp folds a strided share of the CTA lists into
 // its own list, warp 0 folds the eight warp lists and writes the result, best
-// first.
+// first. The candidates are read by rank, the best entry of every CTA first:
+// the lists are sorted, so the last entry of a warp's list is close to final
+// after the first ranks and few later candidates are inserted.
 __global__ __launch_bounds__(kThreads) void lm_head_fp8_topk_merge_kernel(
     const float* __restrict__ part_vals, const int32_t* __restrict__ part_ids,
     int32_t num_ctas, int32_t top_k, float* __restrict__ out_vals,
@@ -156,8 +158,9 @@ __global__ __launch_bounds__(kThreads) void lm_head_fp8_topk_merge_kernel(
   list.init();
   for (int base = warp * 32; base < total; base += kThreads) {
     const int i = base + lane;
-    const float cv = (i < total) ? vals[i] : -INFINITY;
-    const int32_t cid = (i < total) ? ids[i] : INT32_MAX;
+    const int slot = (i % num_ctas) * top_k + i / num_ctas;
+    const float cv = (i < total) ? vals[slot] : -INFINITY;
+    const int32_t cid = (i < total) ? ids[slot] : INT32_MAX;
     list.offer(cv, cid, top_k, lane);
   }
   s_v[warp][lane] = list.v;

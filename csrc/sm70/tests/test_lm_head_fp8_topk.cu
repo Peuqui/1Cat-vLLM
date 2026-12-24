@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // onecat_lm_head_fp8_topk on a card: exact full-vocabulary Top-K of an MXFP8 LM
 // head (E4M3 codes, one E8M0 scale byte per 32 K). Every case is checked twice:
 //   - values and order against a CPU reference in double precision (a swap is
@@ -418,6 +419,10 @@ void test_tail(const Device& dev) {
 void test_row_groups(const Device& dev) {
   run_and_check(dev, make_problem(20, 4224, 512, 32, 0, 23u), "T2 row groups",
                 false);
+  // 41 K slices: a warp ends inside a group of four slices, seven warps have
+  // one slice less than the first.
+  run_and_check(dev, make_problem(5, 1500, 1312, 16, 0, 31u),
+                "T2 partial slice group", true);
   run_and_check(dev, make_problem(7, 3011, 4096, 16, 0, 29u), "T2 wide K",
                 false);
 }

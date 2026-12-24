@@ -29,6 +29,10 @@ using onecat::lm_topk::word;
 using onecat::sm70::fp8x4_linear_to_half2x2_unscaled;
 
 constexpr int kBlocks = kTileN / 16;
+// Slices of a warp whose scale bytes are loaded together, one per lane t of a
+// quad: a warp takes every eighth byte of a scale row, so four of them share a
+// 32-byte sector and one load instruction per code row fetches it once.
+constexpr int kScaleGroup = 4;
 
 __device__ __forceinline__ uint32_t as_u32(half2 h) {
   return *reinterpret_cast<const uint32_t*>(&h);
@@ -68,46 +72,68 @@ __global__ __launch_bounds__(
         s_off[b][h] = vocab_row * num_slices;
       }
     }
-    // Two slices per pass keep twice the code bytes in flight (kCtasPerSm).
-#pragma unroll 2
-    for (int slice = warp; slice < num_slices; slice += kWarps) {
-      const int k0 = slice * kKSlice;
-      const uint4 xq = (x_row != nullptr)
-                           ? __ldg(reinterpret_cast<const uint4*>(x_row + k0))
-                           : uint4{};
+    for (int first = warp; first < num_slices; first += kScaleGroup * kWarps) {
+      float group_scale[kBlocks][2];
+      const int own = first + t * kWarps;
 #pragma unroll
       for (int b = 0; b < kBlocks; ++b) {
-        uint2 wc[2] = {};
-        float sc[2] = {0.0f, 0.0f};
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-          if (valid[b][h]) {
-            wc[h] = __ldg(reinterpret_cast<const uint2*>(
-                w_base + (2 * b + h) * w_step + k0));
-            sc[h] = onecat::lm_topk::slice_scale(
-                __ldg(a.scales + s_off[b][h] + slice));
+          group_scale[b][h] = (valid[b][h] && own < num_slices)
+                                  ? onecat::lm_topk::slice_scale(
+                                        __ldg(a.scales + s_off[b][h] + own))
+                                  : 0.0f;
+        }
+      }
+      // Two slices per pass keep twice the code bytes in flight. All four of a
+      // group in one pass are faster at K 3072 and 5120 but lose the lead over
+      // the Volta stage at K 1024 with one or two rows.
+#pragma unroll 2
+      for (int q = 0; q < kScaleGroup; ++q) {
+        const int slice = first + q * kWarps;
+        if (slice >= num_slices) break;
+        const int k0 = slice * kKSlice;
+        const uint4 xq = (x_row != nullptr)
+                             ? __ldg(reinterpret_cast<const uint4*>(x_row + k0))
+                             : uint4{};
+#pragma unroll
+        for (int b = 0; b < kBlocks; ++b) {
+          uint2 wc[2] = {};
+#pragma unroll
+          for (int h = 0; h < 2; ++h) {
+            if (valid[b][h]) {
+              wc[h] = __ldg(reinterpret_cast<const uint2*>(
+                  w_base + (2 * b + h) * w_step + k0));
+            }
           }
-        }
-        half2 lo[2][4];
+          const int src = (lane & 28) | q;
+          const float sc0 =
+              __shfl_sync(onecat::lm_topk::kFull, group_scale[b][0], src);
+          const float sc1 =
+              __shfl_sync(onecat::lm_topk::kFull, group_scale[b][1], src);
+          half2 lo[2][4];
 #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          fp8x4_linear_to_half2x2_unscaled(wc[h].x, lo[h][0], lo[h][1]);
-          fp8x4_linear_to_half2x2_unscaled(wc[h].y, lo[h][2], lo[h][3]);
-        }
-        float blk[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+          for (int h = 0; h < 2; ++h) {
+            fp8x4_linear_to_half2x2_unscaled(wc[h].x, lo[h][0], lo[h][1]);
+            fp8x4_linear_to_half2x2_unscaled(wc[h].y, lo[h][2], lo[h][3]);
+          }
+          float blk[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-        for (int s = 0; s < 4; ++s) {
-          mma_m16n8k8_f16_f32(blk, as_u32(lo[0][s]), as_u32(lo[1][s]),
-                              word(xq, s));
+          for (int s = 0; s < 4; ++s) {
+            mma_m16n8k8_f16_f32(blk, as_u32(lo[0][s]), as_u32(lo[1][s]),
+                                word(xq, s));
+          }
+          using onecat::lm_topk::add_slice;
+          total[b][0] = add_slice(total[b][0], blk[0], sc0);
+          total[b][1] = add_slice(total[b][1], blk[1], sc0);
+          total[b][2] = add_slice(total[b][2], blk[2], sc1);
+          total[b][3] = add_slice(total[b][3], blk[3], sc1);
         }
-        using onecat::lm_topk::add_slice;
-        total[b][0] = add_slice(total[b][0], blk[0], sc[0]);
-        total[b][1] = add_slice(total[b][1], blk[1], sc[0]);
-        total[b][2] = add_slice(total[b][2], blk[2], sc[1]);
-        total[b][3] = add_slice(total[b][3], blk[3], sc[1]);
       }
     }
     // C: c0, c1 = (code row g, input rows 2t, 2t + 1); c2, c3 = code row g + 8.
+    // Rows from m on have no list, so their scores are not stored.
+    if (row_base + 2 * t >= a.m) return;
 #pragma unroll
     for (int b = 0; b < kBlocks; ++b) {
       p[warp][2 * t][16 * b + g] = total[b][0];
