@@ -55,6 +55,9 @@ pub struct ServeOpsConfig {
     pub default_max_tokens: Option<usize>,
     /// When `true`, force greedy sampling (`temperature=0.0`) when clients omit sampling params instead of reading `generation_config.json`.
     pub default_greedy: bool,
+    /// When `true`, streaming responses always terminate with a usage chunk even if the client
+    /// omitted `stream_options.include_usage` (1Cat-vLLM v1 `--enable-force-include-usage` parity).
+    pub force_include_usage: bool,
     /// Optional default Jinja chat-template kwargs merged under per-request `chat_template_kwargs` (request wins).
     pub default_chat_template_kwargs: Option<serde_json::Map<String, serde_json::Value>>,
     /// Value for `Access-Control-Allow-Origin` (`Some("*")` by default; `None` disables CORS headers).
@@ -78,6 +81,7 @@ impl Default for ServeOpsConfig {
             otel_endpoint: None,
             default_max_tokens: None,
             default_greedy: false,
+            force_include_usage: false,
             default_chat_template_kwargs: None,
             cors_allow_origin: Some("*".to_string()),
             media_policy: MediaSecurityPolicy::default(),
@@ -98,6 +102,7 @@ pub struct OpsState {
     pub otel: OtelExporter,
     draining: Arc<AtomicBool>,
     sleeping: Arc<AtomicBool>,
+    sleep_in_progress: Arc<AtomicBool>,
     engine_unavailable: Arc<AtomicBool>,
     engine_alive_probe: Option<EngineAliveProbe>,
     drain_notify: Arc<Notify>,
@@ -123,6 +128,7 @@ impl OpsState {
             otel,
             draining: Arc::new(AtomicBool::new(false)),
             sleeping: Arc::new(AtomicBool::new(false)),
+            sleep_in_progress: Arc::new(AtomicBool::new(false)),
             engine_unavailable: Arc::new(AtomicBool::new(false)),
             engine_alive_probe: None,
             drain_notify: Arc::new(Notify::new()),
@@ -166,11 +172,15 @@ impl OpsState {
     }
 
     pub fn is_sleeping(&self) -> bool {
-        self.sleeping.load(Ordering::Acquire)
+        self.sleeping.load(Ordering::Acquire) || self.sleep_in_progress.load(Ordering::Acquire)
     }
 
     pub fn set_sleeping(&self, sleeping: bool) {
         self.sleeping.store(sleeping, Ordering::Release);
+    }
+
+    pub fn set_sleep_in_progress(&self, in_progress: bool) {
+        self.sleep_in_progress.store(in_progress, Ordering::Release);
     }
 
     pub fn begin_drain(&self) {
@@ -276,55 +286,27 @@ pub fn health_status(ops: &OpsState) -> (StatusCode, &'static str) {
 pub fn ready_response(ops: &OpsState, model: &str) -> Response {
     let inflight = ops.inflight();
     let sleeping = ops.is_sleeping();
-    if ops.is_draining() {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "status": "draining",
-                "ready": false,
-                "sleeping": sleeping,
-                "model": model,
-                "inflight": inflight
-            })),
-        )
-            .into_response()
+    let (code, status) = if ops.is_draining() {
+        (StatusCode::SERVICE_UNAVAILABLE, "draining")
     } else if !ops.is_engine_alive() {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "status": "unavailable",
-                "ready": false,
-                "sleeping": sleeping,
-                "model": model,
-                "inflight": inflight
-            })),
-        )
-            .into_response()
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
     } else if sleeping {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "status": "sleeping",
-                "ready": false,
-                "sleeping": true,
-                "model": model,
-                "inflight": inflight
-            })),
-        )
-            .into_response()
+        (StatusCode::SERVICE_UNAVAILABLE, "sleeping")
     } else {
-        (
-            StatusCode::OK,
-            Json(json!({
-                "status": "ready",
-                "ready": true,
-                "sleeping": false,
-                "model": model,
-                "inflight": inflight
-            })),
-        )
-            .into_response()
-    }
+        (StatusCode::OK, "ready")
+    };
+    let ready = code == StatusCode::OK;
+    (
+        code,
+        Json(json!({
+            "status": status,
+            "ready": ready,
+            "sleeping": sleeping,
+            "model": model,
+            "inflight": inflight
+        })),
+    )
+        .into_response()
 }
 
 /// Standard OpenAI-formatted `504 Gateway Timeout` response for expired generation requests.
@@ -386,6 +368,7 @@ fn is_inference_path(path: &str) -> bool {
             | "/v1/embeddings"
             | "/v1/responses"
             | "/v1/messages"
+            | "/v1/messages/count_tokens"
             | "/tokenize"
     )
 }
@@ -686,7 +669,7 @@ async fn ops_guard_middleware(
             "http request rejected (engine unavailable)"
         );
         return resp;
-    } else if ops.is_sleeping() && is_inference_path(&path) {
+    } else if ops.is_sleeping() && (is_inference_path(&path) || is_lora_control_path(&path)) {
         let mut resp = openai_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "engine_sleeping",

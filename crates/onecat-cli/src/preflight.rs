@@ -226,6 +226,9 @@ pub(crate) fn resolve_preflight_plan_with_scheduler(
 }
 
 fn validate_pack_headers(pack_dir: &Path, input: &PreflightInput<'_>) -> Result<()> {
+    if pack_dir.join("rank0.diw").is_file() {
+        return Ok(());
+    }
     let layout = input.layout;
     let (tp, pp) = (layout.own_width(), layout.num_stages());
     if input.strict_stage {

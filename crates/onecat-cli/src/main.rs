@@ -13,6 +13,7 @@ mod image;
 #[cfg(test)]
 mod pack_split_tests;
 mod preflight;
+mod stage_args;
 mod verify_ci;
 mod verify_prefix;
 mod verify_prefix_fixture;
@@ -424,6 +425,7 @@ async fn main() -> Result<()> {
             .await
         }
         Commands::Serve {
+            force_include_usage,
             pack_dir,
             cache_dir,
             dflash2_dir,
@@ -625,6 +627,7 @@ async fn main() -> Result<()> {
                 otel_endpoint: resolved_otel_endpoint,
                 default_max_tokens: default_max_tokens.filter(|&n| n > 0),
                 default_greedy,
+                force_include_usage,
                 default_chat_template_kwargs,
                 cors_allow_origin: cors_origin,
                 media_policy,

@@ -340,7 +340,9 @@ fn bench_stage0_verify6() -> Result<()> {
 fn planner_and_runner_agree_on_the_compressed_caches_of_every_stage() {
     for first in 0..40 {
         for end in first + 1..=40 {
-            let mut runner = StageKvTopology::resolve(first, end, 40).comp_cache_ratios;
+            let mut runner = StageKvTopology::resolve(first, end, 40)
+                .unwrap()
+                .comp_cache_ratios;
             runner.extend(
                 (first..end)
                     .filter(|&layer| dsv41_is_kv_source(layer))

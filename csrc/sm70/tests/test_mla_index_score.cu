@@ -636,8 +636,8 @@ int main() {
       {"A 32h r2 p8 dcp2/1 packed", false, 32, 2, 8, 2, 1, 2, true, {6000, 9008}, 0, 0, 0, false, 8},
       {"A 8h r2 p8 dcp2/0 packed", false, 8, 2, 8, 2, 0, 2, false, {6000, 9008}, 0, 0, 0, false, 9},
       {"A 8h r1 p8 dcp2/0 dummy blk_max", false, 8, 1, 8, 2, 0, 0, true, {7000, 3000}, 0, 0, 0, true, 18},
-      // 4 heads: the Volta H=4 kernel (flat Q/W, incl. its single-sequence path of up to 4 rows) and
-      // the general Volta kernel (all-gathered and packed Q/W).
+      // 4 heads: on Volta the H=4 kernel (flat Q/W without block maxima) and the general kernel
+      // (block maxima, all-gathered and packed Q/W); on Turing the native kernel for all of them.
       {"A 4h r1 p16 blk_max", false, 4, 1, 16, 1, 0, 0, true, {9008, 4000, 12000}, 0, 0, 0, false, 19},
       {"A 4h r1 p16 decode 1 blk_max", false, 4, 1, 16, 1, 0, 0, true, {12000}, 0, 0, 1, false, 20},
       {"A 4h r1 p16 decode 2", false, 4, 1, 16, 1, 0, 0, false, {12000}, 0, 0, 2, false, 21},

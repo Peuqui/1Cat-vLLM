@@ -11,8 +11,9 @@
 //     full-8-warp odd-tail 64+32 for odd half_tiles such as I=160)
 //   - Double-buffered SMEM HMMA884 Zero-Atomic Strip W2 (BM=96, BN=128, BK=32,
 //     band-striped wm + dynamic mb skipping + 32-row banded s_out flush):
-//     * Resident-As 4-slice/CTA fast path (K<=160, cur_slices>=4, 48,640 B SMEM
-//       -> 2 CTAs/SM @ 96 KiB, sl->sl+1 prefetch, 128 regs/thread -> lmem == 0B)
+//     * Resident-As 4-slice/CTA fast path (K<=160, cur_slices>=4, 49,152 B SMEM
+//       -> 2 CTAs/SM @ 96 KiB, weights 2-4 steps ahead across the slices,
+//       128 regs/thread -> lmem == 0B)
 //     * Streaming-As fallback (K>160 or cur_slices<4, 31,744 B SMEM -> 2 CTAs/SM)
 //   - 4-deep rolling-load TopK reduction (specialized K=8 & K=10 + generic K<=32)
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero getenv(). lmem == 0.
@@ -500,19 +501,28 @@ extern "C" size_t onecat_moe_nvfp4_grouped_workspace_bytes(
       intermediate_size <= 0) {
     return 0;
   }
+  using namespace onecat::sm70::skinny_moe_detail;
   using onecat::sm70::nvfp4_moe_detail::decode_workspace_layout;
+  using onecat::sm70::nvfp4_moe_detail::w2_uses_fused_m8;
   const int32_t S = num_tokens * top_k;
   // The planner asks one library for the stages of every architecture: size the
   // tile tables for the smallest tile (the Turing one), which has the most.
   const PrefillWorkspaceLayout prefill = prefill_workspace_layout(
       S, num_experts, hidden_size, intermediate_size,
       onecat::sm75::kPrefillTileRows);
-  // Path B (skinny): its plan arrays and W13 output, then W2 in one strip.
+  // Path B (skinny): its plan arrays and W13 output, then W2 in one strip. The
+  // one-launch W2 of the Volta library takes its counters and the tiles of the
+  // largest call instead.
+  size_t w2 = align256(static_cast<size_t>(S) * hidden_size * sizeof(half));
+  if (w2_uses_fused_m8(num_tokens, hidden_size, intermediate_size, top_k)) {
+    w2 = std::max(w2, tile_counter_bytes(hidden_size) +
+                          one_launch_w2_bytes(hidden_size, top_k, false));
+  }
   const size_t skinny =
       decode_workspace_layout(S, num_experts, std::min(S, num_experts),
                               intermediate_size)
           .w2 +
-      align256(static_cast<size_t>(S) * hidden_size * sizeof(half));
+      w2;
   return std::max(skinny, prefill.fixed_b + prefill.all_slices_b);
 }
 

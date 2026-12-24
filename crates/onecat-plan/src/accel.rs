@@ -22,7 +22,6 @@ mod accel_draft_dir;
 mod accel_spec;
 
 use accel_context::AccelContext;
-pub(crate) use accel_context::has_nvlink_p2p_topology;
 pub use accel_draft_dir::locate_draft_dir;
 #[cfg(test)]
 pub(crate) use accel_spec::DenseFp16Tensors;

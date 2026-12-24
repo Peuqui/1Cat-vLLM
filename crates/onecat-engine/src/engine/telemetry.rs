@@ -3,6 +3,8 @@
 // 1Cat-vLLM 2.3.0 — Post-load resident KV capacity summary (RSI-0048), per-tier speculative vs
 // regular decode accounting, active batch-width histograms, and optional GPU stage timing (RSI-0049).
 
+use std::collections::HashMap;
+
 use anyhow::Result;
 use onecat_models::{ModelRunner, SpecGpuTiming};
 use onecat_ops::{Event, OnecatStream, Session};
@@ -22,6 +24,8 @@ pub struct RadixDigestInfo {
     pub l1_blocks: usize,
     pub l2_blocks: usize,
     pub hot_hashes: Vec<u64>,
+    pub uses_shifted_mtp_prefix: bool,
+    pub lora_prefix_seeds: HashMap<String, u64>,
 }
 
 /// Maximum optional per-round GPU timing samples retained per engine session before oldest-drop.
@@ -67,7 +71,7 @@ impl StartupBreakdown {
             self.total_ready_s,
             self.captured_buckets,
             self.mtp_steps,
-            self.mtp_captured_buckets
+            self.mtp_captured_buckets,
         )
     }
 }
@@ -88,6 +92,7 @@ pub struct ResidentKvSummary {
     pub kv_full_ctx_slots: usize,
     pub usable_gdn_slots: usize,
     pub prefix_gdn_slots: usize,
+    pub has_recurrent_prefix_state: bool,
     pub per_rank_usable_kv_blocks: Vec<usize>,
 }
 
@@ -101,9 +106,6 @@ impl ResidentKvSummary {
         prefix_gdn_slots: usize,
     ) -> Self {
         let usable_kv_capacity_tokens = usable_kv_blocks.saturating_mul(plan.block_size);
-        let kv_full_ctx_slots = usable_kv_capacity_tokens
-            .checked_div(plan.max_context)
-            .unwrap_or(0);
         Self {
             block_size: plan.block_size,
             planned_kv_blocks: plan.vram.num_kv_blocks,
@@ -114,28 +116,33 @@ impl ResidentKvSummary {
             graph_padding_blocks_excluded: 1,
             effective_max_context: plan.max_context,
             configured_max_concurrency: plan.max_concurrency,
-            kv_full_ctx_slots,
+            kv_full_ctx_slots: usable_kv_capacity_tokens
+                .checked_div(plan.max_context)
+                .unwrap_or(0),
             usable_gdn_slots,
             prefix_gdn_slots,
+            has_recurrent_prefix_state: plan.prefix_state.kind.has_prefix_state()
+                || prefix_gdn_slots > 0,
             per_rank_usable_kv_blocks,
         }
     }
 
-    /// Sustainable concurrent independent warm-prefix streams (capped by dedicated GDN prefix
-    /// snapshot slots on hybrid GDN models, or by `configured_max_concurrency` on pure-attention).
+    /// Sustainable concurrent independent warm-prefix streams.
     #[inline]
     pub fn warm_prefix_streams(&self) -> usize {
-        if self.usable_gdn_slots > 0 {
+        if self.has_recurrent_prefix_state {
             self.prefix_gdn_slots.min(self.configured_max_concurrency)
         } else {
             self.configured_max_concurrency
         }
     }
 
-    /// Names the binding constraint on concurrent independent warm-prefix retention (RSI-0073).
+    /// Binding constraint on concurrent independent warm-prefix retention (RSI-0073).
     #[inline]
     pub fn warm_prefix_limited_by(&self) -> &'static str {
-        if self.usable_gdn_slots > 0 && self.prefix_gdn_slots < self.configured_max_concurrency {
+        if self.has_recurrent_prefix_state
+            && self.prefix_gdn_slots < self.configured_max_concurrency
+        {
             "gdn_prefix_slots"
         } else {
             "configured_max_conc"
@@ -143,7 +150,7 @@ impl ResidentKvSummary {
     }
 
     pub fn summary_line(&self) -> String {
-        let gdn_suffix = if self.usable_gdn_slots > 0 {
+        let gdn_suffix = if self.has_recurrent_prefix_state {
             format!(
                 " | prefix_gdn_slots={} | warm_prefix_streams={} ({})",
                 self.prefix_gdn_slots,
@@ -687,12 +694,8 @@ impl SpecGpuTimingSummary {
         let mut lane_overlap_samples = 0usize;
 
         for s in samples {
-            if s.fused_super_graph {
-                fused_samples += 1;
-            }
-            if s.overlapped_with_lane {
-                lane_overlap_samples += 1;
-            }
+            fused_samples += usize::from(s.fused_super_graph);
+            lane_overlap_samples += usize::from(s.overlapped_with_lane);
             if s.total_gpu_us.is_finite() && s.total_gpu_us >= 0.0 {
                 round_ms.push(s.total_gpu_us as f64 / 1000.0);
             }
@@ -709,10 +712,9 @@ impl SpecGpuTimingSummary {
                 verify_ms.push(v as f64 / 1000.0);
             }
         }
-        draft_ms.sort_by(f64::total_cmp);
-        verify_ms.sort_by(f64::total_cmp);
-        round_ms.sort_by(f64::total_cmp);
-        wall_ms.sort_by(f64::total_cmp);
+        for v in [&mut draft_ms, &mut verify_ms, &mut round_ms, &mut wall_ms] {
+            v.sort_by(f64::total_cmp);
+        }
         let wall_mean_ms =
             (!wall_ms.is_empty()).then(|| wall_ms.iter().sum::<f64>() / wall_ms.len() as f64);
 
@@ -741,21 +743,18 @@ impl SpecGpuTimingSummary {
         min_batch: usize,
         expected_k: Option<usize>,
     ) -> Self {
-        let filtered: Vec<SpecGpuTimingSample> = samples
-            .iter()
-            .copied()
-            .filter(|s| {
-                (s.active_batch as usize) >= min_batch.max(1)
-                    && expected_k.is_none_or(|k| (s.active_k as usize) == k)
-                    && !s.overlapped_with_lane
-                    && !s.had_trim
-            })
-            .collect();
+        let ok = |s: &&SpecGpuTimingSample| {
+            (s.active_batch as usize) >= min_batch.max(1)
+                && expected_k.is_none_or(|k| (s.active_k as usize) == k)
+                && !s.overlapped_with_lane
+                && !s.had_trim
+        };
+        let filtered: Vec<_> = samples.iter().filter(ok).copied().collect();
         Self::from_samples(&filtered)
     }
 }
 
-/// Fallback per-rank whole-round CUDA Event pair for speculative runners without internal split events.
+/// Fallback per-rank whole-round CUDA Event pair when a runner lacks split events.
 #[derive(Default)]
 pub(super) struct RankGpuTimer {
     events: Option<(Event, Event)>,

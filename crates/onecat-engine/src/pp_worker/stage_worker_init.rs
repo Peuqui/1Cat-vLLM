@@ -10,8 +10,10 @@ use std::sync::{Arc, Barrier};
 use std::time::Instant;
 
 use anyhow::{Result, bail};
-use onecat_models::{PipelineStage, PipelineStageConfig, PrefillPartnerHome, StageBuilder};
-use onecat_ops::{Comm, GraphCache, Session, device_free_vram, stream_sync};
+use onecat_models::{
+    GraphCaptureDims, PipelineStage, PipelineStageConfig, PrefillPartnerHome, StageBuilder,
+};
+use onecat_ops::{Comm, GraphCache, OnecatStream, Session, device_free_vram, stream_sync};
 use onecat_plan::vision_switch::vision_switched_on;
 use onecat_plan::{
     EngineConfig, ModelConfig, ModelFamily, PpStagePlan, SM70ExecutionPlan, StageLayers,
@@ -219,8 +221,10 @@ fn load_stage_runner<R: PipelineStage>(
     Ok((runner, timings))
 }
 
+/// Everything of a rank's init that runs before the first barrier of its group: weights, runner,
+/// handover transport and the warmup of the communicator.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn stage_rank_init<R: PipelineStage>(
+fn prepare_stage_runner<R: PipelineStage>(
     rank: usize,
     world_size: usize,
     sess: &Session,
@@ -228,20 +232,11 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     dcp_comm: Option<Comm>,
     prefill_partner: Option<&PrefillPartnerHome>,
     config: &EngineConfig,
-    draft_dir: Option<&std::path::Path>,
     model_cfg: &ModelConfig,
     plan: &SM70ExecutionPlan,
-    tp_barrier: &Barrier,
-    graph_abort: &AtomicBool,
     host_shared: &Arc<SharedHostTensors>,
     build_runner: StageBuilder<R>,
-) -> Result<(
-    R,
-    GraphCache,
-    StageSamplerBufs,
-    StageTransport,
-    StageRankInit,
-)> {
+) -> Result<(R, StageTransport, LoadTimings, OnecatStream)> {
     sess.bind_thread()?;
     let (mut runner, timings) = load_stage_runner(
         sess,
@@ -281,7 +276,92 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     if runner.is_last_stage() {
         super::stage_step_spec::preinit_sparse_state_tls(sess, world_size, model_cfg.vocab_size)?;
     }
+    Ok((runner, transport, timings, stream))
+}
+
+/// Records one step of the stage under `gkey`, in two graphs where the stage splits its layers. A
+/// capture is ended even when the forward failed: a stream left in capture mode refuses all work.
+fn capture_step<R: PipelineStage>(
+    graph_cache: &GraphCache,
+    runner: &mut R,
+    sess: &Session,
+    tp_comm: Option<&Comm>,
+    dims: GraphCaptureDims,
+    gkey: u64,
+    stream: OnecatStream,
+) -> Result<()> {
+    let Some(split_layer) = runner.graph_split_layer() else {
+        graph_cache.begin_capture(stream)?;
+        let recorded = runner.forward_prepared(sess, tp_comm, dims, None, stream);
+        let ended = graph_cache.end_capture(gkey, stream);
+        recorded?;
+        ended?;
+        return Ok(());
+    };
+    let local_layers = runner.stage_layers().len();
+    for (layers, first, last, key) in [
+        (0..split_layer, true, false, engram_pre_graph_key(gkey)),
+        (split_layer..local_layers, false, true, gkey),
+    ] {
+        graph_cache.begin_capture(stream)?;
+        let recorded =
+            runner.forward_graph_segment(sess, tp_comm, dims, layers, first, last, stream);
+        let ended = graph_cache.end_capture(key, stream);
+        recorded?;
+        ended?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stage_rank_init<R: PipelineStage>(
+    rank: usize,
+    world_size: usize,
+    sess: &Session,
+    tp_comm: Option<&Comm>,
+    dcp_comm: Option<Comm>,
+    prefill_partner: Option<&PrefillPartnerHome>,
+    config: &EngineConfig,
+    draft_dir: Option<&std::path::Path>,
+    model_cfg: &ModelConfig,
+    plan: &SM70ExecutionPlan,
+    tp_barrier: &Barrier,
+    graph_abort: &AtomicBool,
+    host_shared: &Arc<SharedHostTensors>,
+    build_runner: StageBuilder<R>,
+) -> Result<(
+    R,
+    GraphCache,
+    StageSamplerBufs,
+    StageTransport,
+    StageRankInit,
+)> {
+    let prepared = prepare_stage_runner(
+        rank,
+        world_size,
+        sess,
+        tp_comm,
+        dcp_comm,
+        prefill_partner,
+        config,
+        model_cfg,
+        plan,
+        host_shared,
+        build_runner,
+    );
+    if prepared.is_err() {
+        graph_abort.store(true, Ordering::Release);
+        if let Some(comm) = tp_comm {
+            let _ = onecat_ops::comm::abort(comm);
+        }
+    }
     tp_barrier.wait();
+    if graph_abort.load(Ordering::Acquire) {
+        return Err(prepared
+            .err()
+            .unwrap_or_else(|| anyhow::anyhow!("peer TP rank failed during PP stage init")));
+    }
+    let (mut runner, transport, timings, stream) = prepared?;
     info!(
         pp_stage = config.pp_stage(),
         rank, "stage transport and comm warmup ready"
@@ -322,8 +402,6 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     };
 
     // Capture local stage decode CUDA Graphs in lockstep across local TP4 GPUs.
-    let split_layer = runner.graph_split_layer();
-    let local_layers = runner.stage_layers().len();
     let t_graph = Instant::now();
     let mut captured_buckets = Vec::new();
     let is_pd_prefill = plan.scheduler.pd_role == onecat_plan::PdRole::Prefill;
@@ -335,37 +413,8 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
             tp_barrier.wait();
 
             let gkey = bucket as u64;
-            let cap_res = (|| -> Result<()> {
-                if let Some(split_li) = split_layer {
-                    graph_cache.begin_capture(stream)?;
-                    runner.forward_graph_segment(
-                        sess,
-                        tp_comm,
-                        dims,
-                        0..split_li,
-                        true,
-                        false,
-                        stream,
-                    )?;
-                    graph_cache.end_capture(engram_pre_graph_key(gkey), stream)?;
-                    graph_cache.begin_capture(stream)?;
-                    runner.forward_graph_segment(
-                        sess,
-                        tp_comm,
-                        dims,
-                        split_li..local_layers,
-                        false,
-                        true,
-                        stream,
-                    )?;
-                    graph_cache.end_capture(gkey, stream)?;
-                } else {
-                    graph_cache.begin_capture(stream)?;
-                    runner.forward_prepared(sess, tp_comm, dims, None, stream)?;
-                    graph_cache.end_capture(gkey, stream)?;
-                }
-                Ok(())
-            })();
+            let cap_res =
+                capture_step(&graph_cache, &mut runner, sess, tp_comm, dims, gkey, stream);
             if cap_res.is_err() {
                 graph_abort.store(true, Ordering::Release);
             }
@@ -412,37 +461,8 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
             tp_barrier.wait();
 
             let gkey = verify_graph_key(vb, vk);
-            let cap_res = (|| -> Result<()> {
-                if let Some(split_li) = split_layer {
-                    graph_cache.begin_capture(stream)?;
-                    runner.forward_graph_segment(
-                        sess,
-                        tp_comm,
-                        dims,
-                        0..split_li,
-                        true,
-                        false,
-                        stream,
-                    )?;
-                    graph_cache.end_capture(engram_pre_graph_key(gkey), stream)?;
-                    graph_cache.begin_capture(stream)?;
-                    runner.forward_graph_segment(
-                        sess,
-                        tp_comm,
-                        dims,
-                        split_li..local_layers,
-                        false,
-                        true,
-                        stream,
-                    )?;
-                    graph_cache.end_capture(gkey, stream)?;
-                } else {
-                    graph_cache.begin_capture(stream)?;
-                    runner.forward_prepared(sess, tp_comm, dims, None, stream)?;
-                    graph_cache.end_capture(gkey, stream)?;
-                }
-                Ok(())
-            })();
+            let cap_res =
+                capture_step(&graph_cache, &mut runner, sess, tp_comm, dims, gkey, stream);
             require_speculator(&mut runner)?.end_verify_capture();
             if cap_res.is_err() {
                 graph_abort.store(true, Ordering::Release);

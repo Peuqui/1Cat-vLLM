@@ -69,6 +69,7 @@ pub mod qsa_index;
 mod quantized_layers;
 mod qwen4_budget;
 mod qwen4_rope;
+pub mod recipe;
 pub mod scheduler_config;
 mod scratch_layout;
 #[cfg(test)]
@@ -80,6 +81,7 @@ mod spec_policy;
 mod spec_policy_tests;
 pub mod stage_layout;
 pub mod state_pool_budget;
+pub mod topology;
 mod tp_split;
 mod vision_buffers;
 #[cfg(test)]
@@ -161,6 +163,7 @@ pub use prefill_halves::{
 pub use qsa_index::{QSA_INDEX_DIM, QsaIndexLayout, QsaIndexMode, QsaIndexer, QsaSelectPlan};
 pub use quantized_layers::{FP8_BLOCK, LinearFormat, MXFP8_BLOCK_K, QuantizedLayers};
 pub use qwen4_rope::{Qwen4Rope, Qwen4RopeSource};
+pub use recipe::{AttentionKind, MacroBlockDesc, ModelRecipe, ResidualKind, SpecDraftKind};
 pub use scheduler_config::{
     DEFAULT_PREFILL_OVERLAP_MIN_TOKENS, DEFAULT_PREFIX_STATE_VRAM_RATIO,
     DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind, MAX_PREFIX_STATE_VRAM_RATIO,
@@ -184,6 +187,7 @@ pub use state_pool_budget::{
     compute_unified_prefix_state_slots, estimate_prefix_state_slot_bytes,
     probe_safe_host_ram_bytes, resolve_l2_state_pool_budget,
 };
+pub use topology::TopologyConfig;
 pub use tp_split::{TpSplit, split_extent};
 pub use vision_buffers::{
     VISION_BATCH_MERGED_TOKENS, VISION_ROWS_PER_CHUNK, VisionBufferBytes, VisionBuffers,

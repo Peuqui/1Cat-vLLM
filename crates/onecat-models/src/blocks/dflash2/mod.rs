@@ -41,7 +41,6 @@ use anyhow::Result;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatKvCodec, PinnedBuf, Session};
 use onecat_plan::KvCodecKind;
 
-use crate::DraftTopKDist;
 use onecat_weights::LinearWeight;
 
 pub use draft_row::DraftRowWeight;
@@ -495,9 +494,6 @@ pub struct SharedDFlash2Engine {
     pub draft_ring: Option<DFlash2DraftRing>,
     /// Ring slots the draft block writes this round (`eff_b * k1`), staged by the host model.
     pub draft_ring_slots: Vec<i32>,
-    /// Lazy scratch & last-round Top-32 draft distribution for lossless stochastic drafting (`T > 0`).
-    pub stochastic: Option<crate::blocks::SpecStochasticScratch>,
-    pub last_draft_dist: Option<DraftTopKDist>,
 }
 
 /// Where the drafter's KV lives when the host keeps it in a sliding-window ring: the ring's

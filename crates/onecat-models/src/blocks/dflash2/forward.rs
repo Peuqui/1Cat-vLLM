@@ -96,39 +96,6 @@ pub(crate) fn silu_mul_with_row_scales(
 }
 
 impl SharedDFlash2Engine {
-    /// Runs DFlash2 parallel-block draft backbone (`[anchor, mask_1..mask_{active_k}]`) and
-    /// gathers the `[eff_b * active_k, hidden_size]` mask hidden states, returning their pointer.
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_draft_backbone(
-        &self,
-        sess: &Session,
-        comm: Option<&Comm>,
-        embed_tokens: DevicePtr,
-        lm_head: &UnifiedLmHead,
-        d_block_table: &DeviceBuffer,
-        d_workspace: &DeviceBuffer,
-        eff_b: usize,
-        active_k: usize,
-        max_kv_len: i32,
-        max_blocks_per_seq: i32,
-        stream: OnecatStream,
-    ) -> Result<DevicePtr> {
-        let pass = self.draft_backbone_pass(
-            sess,
-            comm,
-            embed_tokens,
-            lm_head,
-            d_block_table,
-            d_workspace,
-            eff_b,
-            active_k,
-            max_kv_len,
-            max_blocks_per_seq,
-            stream,
-        )?;
-        self.draft_mask_rows(&pass)
-    }
-
     /// Runs DFlash2 parallel-block draft forward + greedy draft LM head into `self.d_draft_out_ids`.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_draft(

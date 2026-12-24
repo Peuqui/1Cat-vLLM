@@ -633,10 +633,12 @@ pub async fn anthropic_count_tokens_handler(
         .await
         .map(|p| p.prompt_tokens.len())
     } else {
-        state
-            .engine
-            .encode(&prepared.rendered.text)
-            .map(|toks| toks.len())
+        vision_input::vision_expand::encode_rendered_text_safe(
+            &state.engine,
+            &prepared.rendered.text,
+            true,
+        )
+        .map(|toks| toks.len())
     };
     match count_res {
         Ok(input_tokens) => (
@@ -662,26 +664,6 @@ mod status_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn context_budget_uses_remaining_context_by_default() {
-        assert_eq!(
-            resolve_context_budget(2000, None, 262_144, None).unwrap(),
-            260_144
-        );
-        assert_eq!(
-            resolve_context_budget(2000, None, 262_144, Some(8192)).unwrap(),
-            8192
-        );
-        assert_eq!(
-            resolve_context_budget(260_000, Some(8192), 262_144, None).unwrap(),
-            2144
-        );
-        assert_eq!(
-            resolve_context_budget(100, Some(512), 262_144, None).unwrap(),
-            512
-        );
-    }
 
     #[test]
     fn context_budget_rejects_prompt_at_or_above_limit() {

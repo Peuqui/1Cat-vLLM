@@ -345,11 +345,10 @@ pub(super) fn pack_hc_and_attn_weights(
     // startup and eager graph capture never OOM.
     let use_hc_1hop = tp_size == 4 && nvlink_full_mesh;
     let tight_vram = total_vram_bytes > 0 && total_vram_bytes < 24 * 1024 * 1024 * 1024;
-    let skip_opt_hc_m8 = !use_hc_1hop && tight_vram;
+    let live_free_init = onecat_ops::runtime::device_free_vram(sess.device_id())
+        .map_or(usize::MAX, |free| free as usize);
+    let skip_opt_hc_m8 = !use_hc_1hop && (tight_vram || live_free_init < 2 * 1024 * 1024 * 1024);
     let has_opt_m8_headroom = |needed_bytes: usize| -> bool {
-        if !tight_vram {
-            return true;
-        }
         onecat_ops::runtime::device_free_vram(sess.device_id())
             .ok()
             .is_none_or(|free| (free as usize) >= needed_bytes.saturating_add(512 * 1024 * 1024))

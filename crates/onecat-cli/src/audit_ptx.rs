@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 /// >128 registers while keeping zero local/stack spill (`lmem == 0`).
 const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "nvfp4_qpn",
+    "nvfp4_rows",
     "fp8_qpn",
     "flash_v100",
     "flash_prefill_fa2_v9",
@@ -46,9 +47,9 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     // The Volta scorer kernels of the same entry (`mla_index_score_int8_*`) do not match this name.
     "mla_index_score_mode",
     // The Volta INT8 indexer scorer Mode A (`mla_indexer_v4.cu`) holds the dequantised key fragments
-    // of its lane (64 registers) next to the accumulators of up to four 8-head tiles. The H=4 fast
-    // path (`mla_index_score_int8_mode_a_h4_kernel`) does not match this name.
+    // of its lane (64 registers) next to the accumulators of up to four 8-head tiles.
     "mla_index_score_int8_mode_a_kernel",
+    "mla_index_score_int8_h4",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

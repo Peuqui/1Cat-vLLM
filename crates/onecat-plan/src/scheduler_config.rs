@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::prefill_halves::{split_head_rows, split_reduces_on_copy_engines};
 use crate::qsa_index::QsaIndexMode;
 use crate::short_prompt_chunking::ShortPromptChunking;
+use crate::topology::TopologyConfig;
 use crate::{ModelConfig, StageLayout};
 
 /// Waiting-queue request ordering strategy (SGLang `--schedule-policy`).
@@ -190,6 +191,9 @@ pub struct SchedulerPolicyConfig {
     /// Smaller prefill chunks for short prompts (`None`: every prompt uses `--prefill-chunk`).
     #[serde(default)]
     pub short_prompt_chunking: Option<ShortPromptChunking>,
+    /// Lockstep Attention-DP x Global-EP and L3 NVMe topology knobs.
+    #[serde(default)]
+    pub topology: TopologyConfig,
     /// All-reduces of a pipeline stage over the copy engines (`onecat_comm_set_copy_path`)
     /// instead of the SM kernels.
     #[serde(default)]
@@ -248,6 +252,7 @@ impl Default for SchedulerPolicyConfig {
             short_prompt_chunking: None,
             comm_copy_path: false,
             prefill_overlap_min_tokens: DEFAULT_PREFILL_OVERLAP_MIN_TOKENS,
+            topology: TopologyConfig::default(),
         }
     }
 }

@@ -9,49 +9,11 @@ use onecat_plan::{
     DEFAULT_PREFILL_OVERLAP_MIN_TOKENS, DEFAULT_PREFIX_STATE_VRAM_RATIO,
     DEFAULT_SCHEDULE_CONSERVATIVENESS, EngineConfig, HybridCheckpointLevelKind, PdRole,
     QsaIndexMode, RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
-    ShortPromptChunking, StageLayout,
+    ShortPromptChunking, TopologyConfig,
 };
 
 use crate::cache_cmd::resolve_auto_tp;
-
-/// The shape of the run: `--tp N --pp M` for M equal stages of N cards, or `--stage-tp 1,2,2` for
-/// stages of different widths. Both end in one `StageLayout`, see `StageArgs::layout_with_tp`.
-#[derive(Args, Debug, Clone)]
-pub(crate) struct StageArgs {
-    /// Tensor parallel size of every stage (default: 4 for `pack`, otherwise auto-detected from
-    /// .1cw pack, --devices, or visible SM70 GPUs).
-    #[arg(long, conflicts_with = "stage_tp")]
-    pub(crate) tp: Option<usize>,
-    /// Number of pipeline stages.
-    #[arg(long, default_value_t = 1, conflicts_with = "stage_tp")]
-    pub(crate) pp: usize,
-    /// Tensor parallel width of every pipeline stage as a comma list, e.g. `1,2,2`: stage 0 on one
-    /// card, stages 1 and 2 on two cards each, taken from --devices in stage order.
-    #[arg(long, value_name = "WIDTHS", value_parser = StageLayout::parse)]
-    pub(crate) stage_tp: Option<StageLayout>,
-}
-
-impl StageArgs {
-    /// The layout these flags describe; `uniform_tp` supplies the width of `--tp N --pp M` and
-    /// is not asked for when `--stage-tp` names the widths. The one place that turns the two
-    /// flag spellings into a layout.
-    pub(crate) fn layout_with_tp(
-        &self,
-        uniform_tp: impl FnOnce(Option<usize>) -> usize,
-    ) -> anyhow::Result<StageLayout> {
-        match &self.stage_tp {
-            Some(layout) => Ok(layout.clone()),
-            None => StageLayout::uniform(uniform_tp(self.tp), self.pp),
-        }
-    }
-
-    /// Whether the run has a single pipeline stage, known from the flags alone.
-    pub(crate) fn is_single_stage(&self) -> bool {
-        self.stage_tp
-            .as_ref()
-            .map_or(self.pp == 1, |layout| layout.num_stages() == 1)
-    }
-}
+use crate::stage_args::StageArgs;
 
 /// SGLang-aligned scheduler & unified prefix-cache CLI knobs shared across `plan`, `bench`, and `serve`.
 #[derive(Args, Debug, Clone)]
@@ -109,6 +71,21 @@ pub(crate) struct SchedulerCliArgs {
     /// plus one more communicator per rank.
     #[arg(long, default_value_t = DEFAULT_PREFILL_OVERLAP_MIN_TOKENS)]
     pub(crate) prefill_overlap_min_tokens: usize,
+    /// Lockstep Attention Data-Parallel replica groups (`1` = standard TP, `2` = DP2xTP4).
+    #[arg(long, default_value_t = 1)]
+    pub(crate) dp: usize,
+    /// Global Expert-Parallel shard count spanning lockstep ranks (`1` = disabled, `8` = EP8).
+    #[arg(long, default_value_t = 1)]
+    pub(crate) ep: usize,
+    /// L3 NVMe KV cache capacity in GiB (`0.0` disables L3 NVMe tiering).
+    #[arg(long, default_value_t = 0.0)]
+    pub(crate) l3_nvme_gb: f32,
+    /// Disable fast intra-node cross-DP KV migration when running lockstep DP > 1.
+    #[arg(long)]
+    pub(crate) no_dp_kv_migrate: bool,
+    /// Enforce pure Prefill/Decode phase separation (disable mixed chunked-prefill steps).
+    #[arg(long)]
+    pub(crate) phase_separated_only: bool,
 }
 
 impl SchedulerCliArgs {
@@ -148,6 +125,14 @@ impl SchedulerCliArgs {
             )?,
             comm_copy_path: self.comm_copy_path,
             prefill_overlap_min_tokens: self.prefill_overlap_min_tokens,
+            topology: TopologyConfig {
+                dp_size: self.dp,
+                ep_size: self.ep,
+                dp_kv_migrate: !self.no_dp_kv_migrate,
+                dp_kv_migrate_min_tokens: 4096,
+                l3_nvme_gb: self.l3_nvme_gb,
+                phase_separated_only: self.phase_separated_only,
+            },
         };
         cfg.validate()?;
         Ok(cfg)
@@ -495,6 +480,9 @@ pub(crate) enum Commands {
 
     /// Launch OpenAI/Anthropic/Responses HTTP/SSE serving endpoint (/health, /ready, /v1/*, /metrics).
     Serve {
+        /// Always emit the terminal usage chunk in streaming responses even when the client omits stream_options.include_usage (1Cat-vLLM v1 --enable-force-include-usage parity).
+        #[arg(long)]
+        force_include_usage: bool,
         #[arg(long)]
         pack_dir: Option<PathBuf>,
         #[arg(long)]

@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock};
 
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
+use onecat_ops::moe as ops_moe;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, HcPeerPool, OnecatStream, Session};
 use onecat_plan::{AccelDecision, LmHeadAccelPolicy, QsaIndexLayout};
 use onecat_weights::WeightArena;
@@ -139,6 +140,10 @@ pub(super) struct Qwen4Scratch {
     pub(super) d_topk_pages: DeviceBuffer,
 
     pub(super) d_router_logits: DeviceBuffer,
+    /// Router scratch (`moe_router_scratch_bytes`), zero at allocation.
+    pub(super) d_router_scratch: DeviceBuffer,
+    /// Skinny W2 arrival counters (`moe_skinny_w2_counter_bytes`), zero at allocation.
+    pub(super) d_w2_counters: DeviceBuffer,
     pub(super) d_expert_ids: DeviceBuffer,
     pub(super) d_expert_weights: DeviceBuffer,
     pub(super) d_moe_out: DeviceBuffer,
@@ -217,6 +222,23 @@ impl Qwen4Scratch {
                 0
             })?,
             d_router_logits: sess.alloc_buffer(max_t * (cfg.num_experts as usize) * 2)?,
+            d_router_scratch: sess.alloc_zeroed(
+                ops_moe::moe_router_scratch_bytes(
+                    cfg.num_experts,
+                    cfg.hidden_size,
+                    cfg.shared_inter_local,
+                    cfg.top_k,
+                ),
+                stream,
+            )?,
+            d_w2_counters: sess.alloc_zeroed(
+                ops_moe::moe_skinny_w2_counter_bytes(
+                    cfg.hidden_size,
+                    cfg.moe_inter_local,
+                    cfg.top_k,
+                ),
+                stream,
+            )?,
             d_expert_ids: sess.alloc_buffer(max_t * (cfg.top_k as usize) * 4)?,
             d_expert_weights: sess.alloc_buffer(max_t * (cfg.top_k as usize) * 4)?,
             d_moe_out: sess.alloc_buffer(max_t * h * 2)?,
@@ -246,7 +268,6 @@ pub(super) struct Qwen4ExecView<'a> {
     pub(super) d_block_table: &'a DeviceBuffer,
     pub(super) max_step_tokens: usize,
     pub(super) has_active_mrope: bool,
-    pub(super) has_rope_pos_delta: bool,
     pub(super) mrope_positions_ptr: DevicePtr,
     pub(super) vision: Option<&'a VisionBridge>,
     pub(super) d_embed_local_ids: Option<&'a DeviceBuffer>,
@@ -271,7 +292,6 @@ impl Qwen4MoeRank {
             d_block_table: &self.step_io.d_block_table,
             max_step_tokens: self.step_io.max_step_tokens,
             has_active_mrope: self.step_io.has_active_mrope,
-            has_rope_pos_delta: self.has_rope_pos_delta,
             mrope_positions_ptr: self.step_io.mrope_positions_ptr(),
             vision: Some(&self.vision),
             d_embed_local_ids: None,

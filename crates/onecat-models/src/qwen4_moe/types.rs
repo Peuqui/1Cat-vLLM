@@ -16,6 +16,8 @@ use onecat_ops::{
 use crate::blocks::{BucketedGraphRunner, SpecCandidateSelector};
 use onecat_weights::LinearWeight;
 
+use super::ple_batch::AheadRows;
+
 /// SM70 Per-Row K=128 Signed-INT8 QPN8 decode weight (47 dB SQNR, cos > 0.99998 vs FP16).
 /// 1 byte/param (2x lower HBM2 traffic than FP16) covering `1 <= M <= 128` (C=1..16).
 pub(super) struct PackedM8Weight {
@@ -120,6 +122,8 @@ pub(super) struct PleScratch {
     pub(super) d_emb: DeviceBuffer,       // [max_tokens, 2048] FP16
     pub(super) d_gated_val: DeviceBuffer, // [max_tokens, 8192] FP16
     pub(super) pinned_ring: PinnedRing,   // 2x pinned DMA host staging [max_tokens * 2048 * 2]
+    pub(super) ahead_ring: PinnedRing,    // one slot: rows of the prompt chunk expected next
+    pub(super) ahead: Option<AheadRows>,  // the tokens `ahead_ring` holds rows for
     pub(super) h2d_done: Event,           // async copy_stream completion event for Layer-0 overlap
     pub(super) d_emb_safe: Event,         // compute_stream -> copy_stream fence protecting `d_emb`
     pub(super) pending_async_wait: Cell<bool>,
@@ -139,6 +143,8 @@ impl PleScratch {
             d_emb: sess.alloc_zeroed(d_emb_bytes, stream)?,
             d_gated_val: sess.alloc_buffer(max_tokens * (hyper_dim as usize) * 2)?,
             pinned_ring: PinnedRing::new(sess, 2, d_emb_bytes)?,
+            ahead_ring: PinnedRing::new(sess, 1, d_emb_bytes)?,
+            ahead: None,
             h2d_done: Event::new(sess, false)?,
             d_emb_safe: Event::new(sess, false)?,
             pending_async_wait: Cell::new(false),
@@ -498,8 +504,6 @@ pub(super) struct DFlash2State {
     pub(super) prev_round_synced_async: bool,
     pub(super) last_verify_eff_b: usize,
     pub(super) last_verify_k: usize,
-    pub(super) stochastic: Option<crate::blocks::SpecStochasticScratch>,
-    pub(super) last_draft_dist: Option<crate::DraftTopKDist>,
 }
 
 impl DFlash2State {
@@ -508,14 +512,8 @@ impl DFlash2State {
     pub(super) fn sync_slots(&self) -> DevicePtr {
         self.ver_slot_ptr(if self.ring.is_some() { 13 } else { 2 })
     }
-    pub(super) fn verify_slots(&self, rope: bool) -> usize {
-        if self.ring.is_some() {
-            14
-        } else if rope {
-            13
-        } else {
-            12
-        }
+    pub(super) fn verify_slots(&self) -> usize {
+        if self.ring.is_some() { 14 } else { 13 }
     }
     // Draft slab slots: 0=tokens, 1=positions, 2=slots, 3=seq_lens, 4=q_start
     #[inline]

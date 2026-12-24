@@ -6,9 +6,10 @@
 // (here exact normalized Top-32 QPN8 draft logits filtered with the request's T/min_p/top_k/top_p
 // and optional logit softcap) and verifying against target `p` with `accept w.p. min(1, p(d)/q(d))`,
 // residual `norm(max(0, p - q))` preserves the EXACT target output distribution `p` with
-// 0.000000 shift while lifting `T > 0` speculative acceptance across all V2 draft families:
+// 0.000000 shift while lifting `T > 0` speculative acceptance of drafters that see their own tokens:
 //   - Autoregressive 1-step MTP (`Mistral5`, `Qwen4`/`Flash-Next`, `Qwen3.5/3.8`, `Gemma4`)
-//   - Parallel-block DFlash2 (`Qwen4`, `Muse-Glimmer`, `Qwen3.8-27B`, `Inkling2`)
+// DFlash2 drafters keep their most likely tokens. They propose a whole block at once, so a token
+// drawn for one position is not seen by the later ones, and a block of drawn tokens is accepted less far.
 // Pure safe Rust (zero unsafe, zero production unwrap/expect).
 
 use std::ptr;
@@ -173,6 +174,7 @@ pub fn init_qpn8_qpn4_lockstep_if_headroom(
     if all_q8_ok {
         lm_head.init_qpn8_qpn4_heads(sess, all_q4_ok, stream)?;
         ops_mem::stream_sync(stream)?;
+        lm_head.reconcile_optional_packs_lockstep(sess, comm, stream)?;
     }
     Ok(())
 }
@@ -209,7 +211,9 @@ pub fn merge_filter_sample_draft_row(
                 let v = f32::from_bits(gathered[base + row * k + *cur]);
                 let id = gathered[base + num_rows * k + row * k + *cur] as i32;
                 if id < 0
+                    || id == i32::MAX
                     || !v.is_finite()
+                    || v <= -1.0e38
                     || (unpadded_vocab_size > 0 && id >= unpadded_vocab_size)
                 {
                     *cur += 1;
@@ -389,6 +393,7 @@ fn sample_qpn8_chunk(
             n: vocab_local,
             k: hidden,
             vocab_offset,
+            unpadded_vocab_size: unpadded,
             ..Default::default()
         };
         ops_lm_head::lm_head_int8_qpn8_topk_sm70(&desc, k_top as i32, stream)?;
@@ -494,63 +499,6 @@ pub fn sample_qpn8_draft_step(
         off += chunk;
     }
     Ok(())
-}
-
-/// Parallel-block stochastic draft sampling for DFlash2 (`actual_b * active_k` mask positions in
-/// row-major `[seq, step]` order). Projects `mask_hidden` in `<= 64`-row QPN8 Top-32 chunks,
-/// draws exact filtered `q_s`, uploads sampled draft IDs into `out_draft_ids_dev`, and returns
-/// the populated `DraftTopKDist` for exact Leviathan verification.
-#[allow(clippy::too_many_arguments)]
-pub fn sample_qpn8_draft_parallel(
-    scratch: &mut Option<SpecStochasticScratch>,
-    sess: &Session,
-    comm: Option<&Comm>,
-    lm_head: &UnifiedLmHead,
-    mask_hidden: DevicePtr,
-    specs: &[DraftSamplingSpec],
-    actual_b: usize,
-    active_k: usize,
-    logit_softcap: Option<f32>,
-    out_draft_ids_dev: DeviceMutPtr,
-    stream: OnecatStream,
-) -> Result<DraftTopKDist> {
-    ensure!(
-        specs.len() >= actual_b,
-        "draft_sampling len {} < actual_b {actual_b}",
-        specs.len()
-    );
-    let total_rows = actual_b * active_k;
-    let mut dist = DraftTopKDist {
-        draft_tokens: vec![0i32; total_rows],
-        ids: vec![-1i32; total_rows * STOCHASTIC_DRAFT_TOPK],
-        probs: vec![0.0f32; total_rows * STOCHASTIC_DRAFT_TOPK],
-        top_k: STOCHASTIC_DRAFT_TOPK,
-    };
-    let row_bytes = (lm_head.hidden_size as usize) * 2;
-    let mut off = 0usize;
-    while off < total_rows {
-        let chunk = (total_rows - off).min(STOCHASTIC_DRAFT_MAX_ROWS);
-        sample_qpn8_chunk(
-            scratch,
-            sess,
-            comm,
-            lm_head,
-            mask_hidden.byte_add(off * row_bytes),
-            chunk,
-            |r| {
-                let flat = off + r;
-                let seq = flat / active_k;
-                let step = flat % active_k;
-                (flat, specs[seq], step)
-            },
-            logit_softcap,
-            out_draft_ids_dev.byte_add(off * 4),
-            &mut dist,
-            stream,
-        )?;
-        off += chunk;
-    }
-    Ok(dist)
 }
 
 #[cfg(test)]

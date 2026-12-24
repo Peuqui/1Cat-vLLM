@@ -388,12 +388,6 @@ impl ModelRunner for MuseGlimmerRank {
         self.dflash2_prefill_sync(sess, input, stream)
     }
 
-    fn take_last_draft_dist(&mut self) -> Option<crate::DraftTopKDist> {
-        self.dflash2
-            .as_mut()
-            .and_then(SharedDFlash2Engine::take_last_draft_dist)
-    }
-
     fn execute_mtp_round(
         &mut self,
         sess: &Session,
@@ -528,5 +522,19 @@ impl ModelRunner for MuseGlimmerRank {
             )?);
         }
         Ok(copied)
+    }
+
+    fn warmup_comm(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.lm_head
+            .reconcile_optional_packs_lockstep(sess, comm, stream)?;
+        if self.lm_head.is_sharded() {
+            let _ = self.lm_head.ensure_p2p_ll_ready(comm, false)?;
+        }
+        Ok(())
     }
 }

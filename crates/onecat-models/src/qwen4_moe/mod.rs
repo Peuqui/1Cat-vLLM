@@ -32,6 +32,7 @@ mod mtp_sync;
 mod mtp_weights;
 mod pack;
 mod ple;
+mod ple_batch;
 mod ple_conv;
 mod ple_lock;
 mod ple_prefetch;
@@ -62,8 +63,8 @@ use onecat_weights::WeightArena;
 use tracing::info;
 
 use self::ple_prefetch::{
-    PlePrefetchYieldGuard, decode_ple_rows_parallel, decode_ple_rows_serial, prefetch_ple_row,
-    start_ple_prefetch_if_cold,
+    PlePrefetchYieldGuard, decode_ple_rows_parallel, decode_ple_rows_serial, decodes_in_parallel,
+    prefetch_ple_row, start_ple_prefetch_if_cold,
 };
 pub use self::ple_prefetch::{
     PleWarmupSnapshot, join_ple_prefetch, ple_warmup_status, start_ple_prefetch_for_pack_dir,
