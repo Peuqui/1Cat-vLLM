@@ -3,8 +3,9 @@
 // one card and on two, with the verify graph of seven tokens: the calls of the engine's round
 // (`spec_tp_tests.rs::drive`), timed on the host and with events on the stream. The inputs are
 // synthetic and the same for both widths. Reports the median of each part over the rounds after
-// the first few. The timings only count under a 1-minute load below `MAX_LOAD`; the test says so
-// and fails otherwise, with the load in its output.
+// the first few. The timings only count when the 1-minute load is below `MAX_LOAD` at the start; the
+// test fails otherwise. The load at the end is printed but not judged: it holds the threads that
+// read the packs of this test, which raise it by about five.
 //
 // Needs `GLM_CHECKPOINT_DIR`, `GLM_DFLASH2_DRAFTER_DIR`, `GLM5_TEST_TP_PACKS_DIR`,
 // `GLM5_TEST_TP_GPUS`; `#[ignore]`d.
@@ -22,7 +23,7 @@ use super::test_support::{checkpoint, on_cards, session};
 /// Rounds per run, and the first ones that do not count (first launches, lazy initialisation).
 const ROUNDS: usize = 16;
 const WARMUP: usize = 4;
-/// The 1-minute load average above which a timing is not a measurement.
+/// The 1-minute load average at the start above which a timing is not a measurement.
 const MAX_LOAD: f32 = 8.0;
 
 fn load_average() -> Result<f32> {
@@ -112,14 +113,14 @@ fn the_speculative_round_of_the_last_stage_on_two_cards_against_one() -> Result<
     let two = run(&cfg, 2)?;
     let load_after = load_average()?;
     eprintln!(
-        "1-minute load before {load_before}, after {load_after} (valid below {MAX_LOAD}); {ROUNDS} rounds, the first {WARMUP} not counted; seven-token verify graph, {DRAFTS} drafts"
+        "1-minute load at the start {load_before} (valid below {MAX_LOAD}), at the end {load_after} with the pack reads of this test; {ROUNDS} rounds, the first {WARMUP} not counted; seven-token verify graph, {DRAFTS} drafts"
     );
     report("one card   ", &one[0]);
     report("two cards, rank 0", &two[0]);
     report("two cards, rank 1", &two[1]);
     ensure!(
-        load_before < MAX_LOAD && load_after < MAX_LOAD,
-        "the load was {load_before} before and {load_after} after, the timings are not a measurement"
+        load_before < MAX_LOAD,
+        "the load was {load_before} at the start, the timings are not a measurement"
     );
     Ok(())
 }
