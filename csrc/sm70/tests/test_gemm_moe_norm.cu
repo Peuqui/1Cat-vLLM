@@ -31,6 +31,7 @@
 #include <memory>
 #include <numeric>
 #include <random>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -2522,13 +2523,17 @@ bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
     int n0, n1;  // n1==0 -> single output, else split-2
     int ba_n;    // >0 -> fused BA
     float alpha;
-    const char* label;
+    std::string label;
     // Weight amplitude 2^-3..2^3 per column and 128-K block, so every
     // column of a block has its own scale (uniform weights give all
     // columns nearly the same one).
     bool vary_amplitude = false;
+    // Offset of the activations / the b/a weight from a 16-byte boundary, in
+    // FP16 elements.
+    int a_shift = 0;
+    int ba_shift = 0;
   };
-  const WmmaCase cases[] = {
+  std::vector<WmmaCase> cases = {
       {16, 1024, 2560, 0, 0, 1.0f, "int8_qpn8_wmma M=16 Tile32 2560x1024"},
       {32, 1024, 1280, 0, 0, 0.5f, "int8_qpn8_wmma M=32 Tile16 1280x1024"},
       {16, 2048, 256, 0, 0, 1.0f, "int8_qpn8_wmma M=16 SplitK 256x2048"},
@@ -2558,7 +2563,39 @@ bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
       {3, 1920, 1024, 512, 0, 1.0f, "int8_qpn8_gen_k M=3 kb15 split2 amp",
        true},
       {7, 4096, 2048, 0, 0, 1.0f, "int8_qpn8_gen_k M=7 kb32 amp", true},
+      // K = 2048 / 2560: b/a projection in the same launch, alpha, splits,
+      // activations and b/a weight off the 16-byte boundary.
+      {4, 2048, 1024, 512, 64, 1.0f, "int8_qpn8_k2048 M=4 split2 ba", true},
+      {8, 2048, 2048, 0, 32, 0.5f, "int8_qpn8_k2048 M=8 alpha ba", true},
+      {3, 2048, 1024, 0, 6, 1.0f, "int8_qpn8_k2048 M=3 ba6", true},
+      {6, 2560, 2048, 512, 64, 1.0f, "int8_qpn8_k2560 M=6 split2 ba", true},
+      {1, 2560, 512, 0, 32, 0.5f, "int8_qpn8_k2560 M=1 alpha ba", true},
+      {4, 2560, 512, 0, 32, 1.0f, "int8_qpn8_k2560 M=4 ba shifted", true, 0, 4},
+      {8, 1024, 512, 0, 32, 1.0f, "int8_qpn8_k1024 M=8 ba", true},
+      {24, 2048, 1280, 512, 64, 0.5f, "int8_qpn8_k2048 M=24 split2 ba", true},
+      {48, 2560, 512, 512, 64, 0.5f, "int8_qpn8_k2560 M=48 split2 ba", true},
+      {16, 2048, 1536, 0, 0, 1.0f, "int8_qpn8_k2048 M=16 a shifted", true, 4},
   };
+  // Every fixed K with few and many columns per SM, M on both sides of 4 | 5.
+  for (const int k : {512, 1024, 1536, 2048, 2560, 10240}) {
+    for (const int n : {64, 576, 1024, 2048}) {
+      if (k == 10240 && n > 1024) continue;
+      for (const int m : {1, 4, 5, 8}) {
+        cases.push_back({m, k, n, 0, 0, 1.0f,
+                         "int8_qpn8 K=" + std::to_string(k) + " N=" +
+                             std::to_string(n) + " M=" + std::to_string(m),
+                         true});
+      }
+    }
+  }
+  for (const int k : {2048, 2560}) {
+    for (const int m : {9, 16, 33, 64}) {
+      cases.push_back({m, k, 1280, 0, 0, 1.0f,
+                       "int8_qpn8 K=" + std::to_string(k) + " N=1280 M=" +
+                           std::to_string(m),
+                       true});
+    }
+  }
 
   for (const auto& tc : cases) {
     const int total_n = tc.n0 + tc.n1;
@@ -2577,13 +2614,14 @@ bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
     fill_weights(h_w0);
     fill_weights(h_w1);
 
-    DevBuf d_a(sess, h_a.size() * sizeof(half));
+    DevBuf d_a(sess, (h_a.size() + tc.a_shift) * sizeof(half));
+    half* const a_ptr = static_cast<half*>(d_a.ptr) + tc.a_shift;
     DevBuf d_w0(sess, h_w0.size() * sizeof(half));
     DevBuf d_w1(sess, std::max<size_t>(1, h_w1.size()) * sizeof(half));
     DevBuf d_codes(sess, static_cast<size_t>(total_n) * tc.k);
     DevBuf d_scales(
         sess, static_cast<size_t>(tc.k / 128) * total_n * sizeof(half));
-    CHECK_OK(copy_h2d(d_a.ptr, h_a, stream));
+    CHECK_OK(copy_h2d(a_ptr, h_a, stream));
     CHECK_OK(copy_h2d(d_w0.ptr, h_w0, stream));
     if (tc.n1 > 0) CHECK_OK(copy_h2d(d_w1.ptr, h_w1, stream));
 
@@ -2614,8 +2652,10 @@ bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
     // `b_out` (`[M, ba_n/2]`) and `a_out` (`[M, ba_n/2]`).
     const int half_ba = tc.ba_n / 2;
     std::vector<half> h_ba;
-    DevBuf d_ba(sess, std::max<size_t>(1, static_cast<size_t>(tc.ba_n) * tc.k) *
+    DevBuf d_ba(sess, (std::max<size_t>(1, static_cast<size_t>(tc.ba_n) * tc.k) +
+                       tc.ba_shift) *
                           sizeof(half));
+    half* const ba_ptr = static_cast<half*>(d_ba.ptr) + tc.ba_shift;
     DevBuf d_bo(sess, std::max<size_t>(1, static_cast<size_t>(tc.m) * half_ba) *
                           sizeof(half));
     DevBuf d_ao(sess, std::max<size_t>(1, static_cast<size_t>(tc.m) * half_ba) *
@@ -2623,17 +2663,17 @@ bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
     if (tc.ba_n > 0) {
       h_ba.resize(static_cast<size_t>(tc.ba_n) * tc.k);
       for (auto& v : h_ba) v = f32_to_h(dist(rng));
-      CHECK_OK(copy_h2d(d_ba.ptr, h_ba, stream));
+      CHECK_OK(copy_h2d(ba_ptr, h_ba, stream));
     }
 
     OnecatGemmInt8Qpn8Desc desc{};
-    desc.a = d_a.ptr;
+    desc.a = a_ptr;
     desc.codes = d_codes.ptr;
     desc.scales_f16 = d_scales.ptr;
     desc.outputs = outs;
     desc.n_list = n_list;
     desc.num_outs = num_outs;
-    desc.ba_weight = (tc.ba_n > 0) ? d_ba.ptr : nullptr;
+    desc.ba_weight = (tc.ba_n > 0) ? ba_ptr : nullptr;
     desc.b_out = (tc.ba_n > 0) ? d_bo.ptr : nullptr;
     desc.a_out = (tc.ba_n > 0) ? d_ao.ptr : nullptr;
     desc.ba_n = tc.ba_n;
@@ -2693,10 +2733,10 @@ bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
     // cosine only to about 0.99996. INT8 with a per-128-K scale keeps the
     // cosine above 0.99998 (measured 0.999992 on Volta and Turing).
     constexpr double kQpn8MinCos = 0.99998;
-    if (!check_mat(h_w0, d_o0.ptr, tc.n0, tc.alpha, tc.label, 0.03,
+    if (!check_mat(h_w0, d_o0.ptr, tc.n0, tc.alpha, tc.label.c_str(), 0.03,
                    kQpn8MinCos))
       return false;
-    if (!check_guard(d_o0.ptr, tc.n0, tc.label)) return false;
+    if (!check_guard(d_o0.ptr, tc.n0, tc.label.c_str())) return false;
     if (tc.n1 > 0) {
       if (!check_mat(h_w1, d_o1.ptr, tc.n1, tc.alpha,
                      "int8_qpn8 split out1", 0.03, kQpn8MinCos))
@@ -2708,11 +2748,11 @@ bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
                              h_ba.begin() + static_cast<size_t>(half_ba) * tc.k);
       std::vector<half> h_wa(h_ba.begin() + static_cast<size_t>(half_ba) * tc.k,
                              h_ba.end());
-      if (!check_mat(h_wb, d_bo.ptr, half_ba, 1.0f,
-                     "int8_qpn8_wmma M=64 fused b_out", 0.01, 0.9999))
+      if (!check_mat(h_wb, d_bo.ptr, half_ba, tc.alpha,
+                     "int8_qpn8 fused b_out", 0.01, 0.9999))
         return false;
-      if (!check_mat(h_wa, d_ao.ptr, half_ba, 1.0f,
-                     "int8_qpn8_wmma M=64 fused a_out", 0.01, 0.9999))
+      if (!check_mat(h_wa, d_ao.ptr, half_ba, tc.alpha,
+                     "int8_qpn8 fused a_out", 0.01, 0.9999))
         return false;
     }
   }
@@ -2720,24 +2760,30 @@ bool test_int8_qpn8_wmma(OnecatSession sess, OnecatStream stream) {
 }
 
 #if defined(ONECAT_TARGET_SM75)
-// The Turing generic-K kernel covers 8 token rows per launch: any other M
-// must be refused before a launch (null buffers, so a launch would fault).
+// The Turing kernel covers 1..8 token rows per launch, with K 2048 and 2560 up
+// to 64: anything else must be refused before a launch (null buffers, so a
+// launch would fault).
 void test_int8_qpn8_gen_k_sm75_rejects_other_m() {
-  const onecat::sm70::fp8_detail::SplitOutPod pod{};
-  for (const int32_t m : {-1, 0, 9, 16, 64}) {
-    const OnecatStatus st = onecat::sm75::launch_int8_qpn8_gen_k(
-        nullptr, nullptr, nullptr, nullptr, pod, 1024, m, 4096, 1.0f, false,
-        nullptr);
+  for (const auto& [m, k] : std::initializer_list<std::pair<int32_t, int32_t>>{
+           {-1, 4096}, {0, 4096}, {9, 4096}, {64, 1024}, {0, 2048},
+           {65, 2048}, {128, 2560}}) {
+    onecat::sm75::QpnLaunch launch{};
+    launch.total_n = 1024;
+    launch.m = m;
+    launch.k = k;
+    launch.alpha = 1.0f;
+    const OnecatStatus st = onecat::sm75::launch_int8_qpn8_gen_k(launch);
     if (st != ONECAT_ERR_INVALID_ARG) {
       std::fprintf(stderr,
-                   "[FAIL] int8_qpn8_gen_k_sm75 m=%d: status %d, "
+                   "[FAIL] int8_qpn8_gen_k_sm75 m=%d k=%d: status %d, "
                    "expected INVALID_ARG\n",
-                   static_cast<int>(m), static_cast<int>(st));
+                   static_cast<int>(m), static_cast<int>(k),
+                   static_cast<int>(st));
       ++g_failures;
       return;
     }
   }
-  std::printf("[PASS] int8_qpn8_gen_k_sm75 refuses m outside 1..8\n");
+  std::printf("[PASS] int8_qpn8_gen_k_sm75 refuses uncovered m\n");
 }
 #endif
 

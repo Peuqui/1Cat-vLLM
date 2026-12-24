@@ -75,8 +75,8 @@ struct SplitOutPod {
   int32_t n0, n1, n2, n3, n4;
 };
 
-// Warps of a generic-K INT8-QPN8 CTA (Volta and Turing kernel): eight
-// from 16 128-K blocks on, four below.
+// Warps of a generic-K INT8-QPN8 CTA of the Volta kernel: eight from 16
+// 128-K blocks on, four below.
 constexpr int qpn8_gen_k_warps(int k_blocks) {
   return k_blocks >= 16 ? 8 : 4;
 }

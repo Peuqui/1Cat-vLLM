@@ -5,9 +5,8 @@
 
 #include "fp8_gemm_common.cuh"
 
-#if defined(ONECAT_TARGET_SM75)
-#include "fp8_qpn8_gen_k_sm75.h"
-#endif
+// The Turing library runs fp8_qpn8_gen_k_sm75.cu instead of every kernel here.
+#if !defined(ONECAT_TARGET_SM75)
 
 namespace {
 
@@ -1208,14 +1207,6 @@ OnecatStatus launch_int8_qpn8_non2048(const half* ah, const uint8_t* cw,
     return check_kernel_launch("int8_qpn8_splitk_cta_sm70_kernel(fc)");
   }
 
-#if defined(ONECAT_TARGET_SM75)
-  // Turing: the native mma.m16n8k8 kernel (same weight pre-pack, scales and
-  // outputs). The public launcher sends M >= 9 to the WMMA and tiled kernels
-  // before this point, so M is 1..8 here.
-  return onecat::sm75::launch_int8_qpn8_gen_k(ah, cw, sc, out0, pod, total_n,
-                                              m, k, alpha, split_out,
-                                              cu_stream);
-#else
   const bool use_w8 = (qpn8_gen_k_warps(k >> 7) == 8);
 #define LAUNCH_QPN8_GEN(RG, W)                                                \
   do {                                                                        \
@@ -1251,7 +1242,8 @@ OnecatStatus launch_int8_qpn8_non2048(const half* ah, const uint8_t* cw,
   }
 #undef LAUNCH_QPN8_GEN
   return check_kernel_launch("int8_qpn8_tile16_gen_k_kernel");
-#endif
 }
 
 }  // namespace onecat::sm70::fp8_detail
+
+#endif  // !ONECAT_TARGET_SM75

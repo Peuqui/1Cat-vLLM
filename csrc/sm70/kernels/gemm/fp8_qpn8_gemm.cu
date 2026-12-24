@@ -5,13 +5,18 @@
 
 #include "dense_tiled_hmma.cuh"
 #include "fp8_gemm_common.cuh"
+#if defined(ONECAT_TARGET_SM75)
+#include "fp8_qpn8_gen_k_sm75.h"
+#endif
 
 namespace {
 
 using onecat::sm70::check_kernel_launch;
 using onecat::sm70::fp8_detail::int8x8_to_u32x4_fast;
+#if !defined(ONECAT_TARGET_SM75)
 using onecat::sm70::fp8_detail::launch_int8_qpn8_k2560;
 using onecat::sm70::fp8_detail::launch_int8_qpn8_non2048;
+#endif
 using onecat::sm70::fp8_detail::PackConcatPod;
 using onecat::sm70::fp8_detail::qpn8_store_elem;
 using onecat::sm70::fp8_detail::SplitOutPod;
@@ -101,6 +106,8 @@ __global__ __launch_bounds__(128, 8) void int8_qpn8_quant_pack_concat_kernel(
   }
 }
 
+// The Turing library runs fp8_qpn8_gen_k_sm75.cu instead of the fixed-K kernels.
+#if !defined(ONECAT_TARGET_SM75)
 // Fast exact K=2048 M<=8 kernel specialized for 1 or 2 outputs with alpha=1.0
 // (zero SplitOutPod 80B param overhead -> exact v1.6.1 10.96 us speed!).
 template <bool FusedBA, bool Split2>
@@ -467,6 +474,8 @@ __global__ __launch_bounds__(256, onecat::sm70::min_blocks_per_sm(256, 5)) void 
   }
 }
 
+#endif  // !ONECAT_TARGET_SM75
+
 __global__ __launch_bounds__(256, 4) void ba_gemv_generic_kernel(
     const half* __restrict__ input, const half* __restrict__ ba_weight,
     half* __restrict__ b_output, half* __restrict__ a_output, int ba_n, int m,
@@ -558,7 +567,9 @@ __device__ __forceinline__ uint4 int8x8_scaled_to_u4_fast(uint2 q,
                     *reinterpret_cast<const unsigned*>(&h3));
 }
 
+#if !defined(ONECAT_TARGET_SM75)
 #include "fp8_qpn8_mbatch.cuh"
+#endif
 
 template <int TileCols>
 struct __align__(16) WmmaQpn8Smem {
@@ -1103,7 +1114,6 @@ extern "C" OnecatStatus onecat_gemm_int8_qpn8_sm70(
   const auto* sc = static_cast<const half*>(scales_f16);
   const auto* baw = static_cast<const half*>(ba_weight);
   const bool split_out = (num_outs > 1);
-  const unsigned int qpn_ctas = static_cast<unsigned int>(total_n >> 4);
   const int32_t ba_row_stride = (a_out == nullptr) ? ba_n : (ba_n >> 1);
 
   // Unified single-pass SMEM-staged Volta HMMA884 fast path for M = 17..512
@@ -1178,8 +1188,33 @@ extern "C" OnecatStatus onecat_gemm_int8_qpn8_sm70(
     }
     auto* out0 = pod.o0;
 
+#if defined(ONECAT_TARGET_SM75)
+    const bool native =
+        (reinterpret_cast<uintptr_t>(ah) & 15u) == 0u &&
+        (m <= 8 || (k == 2048 && total_n >= 1280) || k == 2560);
+    const bool ba_native =
+        native && fused_ba && (reinterpret_cast<uintptr_t>(baw) & 15u) == 0u;
+    OnecatStatus st =
+        native ? onecat::sm75::launch_int8_qpn8_gen_k(
+                     {ah, cw, sc, out0, pod, ba_native ? baw : nullptr, bo, ao,
+                      ba_n, total_n, m, k, alpha, split_out, cu_stream})
+               : launch_int8_qpn8_wmma_sm70(cw, sc, ah, out0, pod, baw, bo, ao,
+                                            ba_n, total_n, k, m, alpha,
+                                            split_out, fused_ba, cu_stream);
+    if (st != ONECAT_OK) return st;
+    if (native && fused_ba && !ba_native) {
+      const dim3 ba_grid(static_cast<unsigned int>(ba_n),
+                         static_cast<unsigned int>(m), 1u);
+      ba_gemv_generic_kernel<<<ba_grid, 256u, 0, cu_stream>>>(
+          ah, baw, bo, ao, ba_n, m, k, alpha);
+      st = check_kernel_launch("ba_gemv_generic_kernel");
+      if (st != ONECAT_OK) return st;
+    }
+#else
     if (k == 2048) {
       if (m <= 8) {
+        const unsigned int qpn_ctas =
+            static_cast<unsigned int>(total_n >> 4);
         const unsigned int ba_ctas =
             fused_ba ? static_cast<unsigned int>((ba_n + 1) >> 1) : 0u;
         const unsigned int gx = qpn_ctas + ba_ctas;
@@ -1282,6 +1317,7 @@ extern "C" OnecatStatus onecat_gemm_int8_qpn8_sm70(
       st = check_kernel_launch("ba_gemv_generic_kernel");
       if (st != ONECAT_OK) return st;
     }
+#endif
   }
   return ONECAT_OK;
 }
