@@ -16,10 +16,17 @@
 //     (the reference sums in double over the same FP16 key values);
 //   * `out_blk_max_fp16` is the max of its 8 cells, +inf for the newest 8-key block of a row;
 //   * Mode A with the owned-block lists of an earlier pass (flag 0x10) gives the same bits.
-// Which kernel runs is the entry point's choice; four heads take the H=4 kernel or the general one.
+// The bytes do not depend on which kernel the entry point picks. The choice between the two Mode A
+// scorers is therefore checked on its own, on captured (not run) graphs: kernel name and CTA rows
+// on both sides of every limit of the rule.
 // STRICT HYGIENE: no Torch, no getenv.
 
 #include "mla_index_score_ref.hpp"
+#include "runtime/internal.hpp"
+
+#include <cuda.h>
+#include <cuda_runtime.h>
+
 #include <cstring>
 #include <numeric>
 #include <random>
@@ -540,11 +547,12 @@ void run_spec(const Ctx& c, const Spec& spec) {
               p.score_stride, bad, bm_bad, reuse_bad == 0 ? "same" : "DIFF", worst);
 }
 
-// The grid of the Mode A scorer follows the row count: up to 64 rows (decode) one CTA column per
-// 128-key tile (512 above 656 tiles), above 64 rows at most 640 columns. A row does not depend on
-// the other rows, so the first `rows` rows of a 65-row batch must hold the same bytes whatever the
-// grid. Checks 1, 2 and 64 rows against the 65-row run of one sequence (32 heads, ratio 2, 8-key
-// pages, rows the tail of the sequence).
+// Kernel and grid of the Mode A scorer follow the row count: up to 64 rows (decode) one CTA column
+// per 128-key tile (512 above 656 tiles), above 64 rows at most 640 columns, and 1 or 2 rows of a
+// short context take the two-row kernel. A row does not depend on the other rows, so the first
+// `rows` rows of a 65-row batch must hold the same bytes whatever the kernel and grid. Checks 1, 2
+// and 64 rows against the 65-row run of one sequence (32 heads, ratio 2, 8-key pages, rows the tail
+// of the sequence).
 void run_decode_grid(const Ctx& c, int len) {
   constexpr int kHeads = 32, kRatio = 2, kPage = 8, kMaxRows = 65;
   constexpr int kBlockSize = kPage * kRatio;
@@ -616,6 +624,130 @@ void run_decode_grid(const Ctx& c, int len) {
   }
 }
 
+// The Mode A scorer node of one call, captured and never run (so the pointers need no data).
+struct Launch {
+  bool found = false, two_row = false;
+  unsigned cta_rows = 0;
+};
+
+Launch capture_scorer(const Ctx& c, const OnecatMlaIndexInt8Desc& d) {
+  Launch out;
+  const cudaStream_t cs = onecat::detail::unwrap_stream(c.stream);
+  cudaGraph_t graph = nullptr;
+  if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return out;
+  const OnecatStatus st = onecat_attn_mla_index_score_int8_dcp(c.sess, &d, c.stream);
+  if (cudaStreamEndCapture(cs, &graph) != cudaSuccess || st != ONECAT_OK) return out;
+  size_t n = 0;
+  cudaGraphGetNodes(graph, nullptr, &n);
+  std::vector<cudaGraphNode_t> nodes(n);
+  cudaGraphGetNodes(graph, nodes.data(), &n);
+  for (cudaGraphNode_t node : nodes) {
+    cudaGraphNodeType type;
+    cudaGraphNodeGetType(node, &type);
+    if (type != cudaGraphNodeTypeKernel) continue;
+    CUDA_KERNEL_NODE_PARAMS params{};
+    const char* name = nullptr;
+    if (cuGraphKernelNodeGetParams(reinterpret_cast<CUgraphNode>(node), &params) != CUDA_SUCCESS ||
+        cuFuncGetName(&name, params.func) != CUDA_SUCCESS) {
+      continue;
+    }
+    const std::string kernel(name);
+    if (kernel.find("mla_index_score_int8_mode_a") == std::string::npos) continue;
+    out.found = true;
+    out.two_row = kernel.find("grouped") == std::string::npos;
+    out.cta_rows = params.gridDimY;
+  }
+  cudaGraphDestroy(graph);
+  return out;
+}
+
+// Which Mode A scorer the entry point launches. The two-row kernel takes a step of at most 64 rows
+// whose sequences have at most as many key columns (128 keys of this rank) as the device has SMs,
+// all of them together at most twice as many, if the mean number of rows per sequence (rounded up)
+// is below the limit of the head count (32 heads: 21, 4 heads: 3, 8 heads: none) or, with 32 heads,
+// there are several sequences. Everything else takes the regrouped kernel.
+void run_kernel_choice(const Ctx& c, int sm_count) {
+  struct Choice {
+    int heads, dcp, key_columns, extra_keys, seqs, rows;
+    bool two_row;
+    unsigned cta_rows;
+  };
+  const int sms = sm_count;
+  const std::vector<Choice> choices = {
+      // Rows of one sequence (the two-row kernel takes them in one CTA row).
+      {32, 4, sms, 0, 1, 1, true, 1},
+      {32, 4, sms, 0, 1, 20, true, 1},
+      {32, 4, sms, 0, 1, 21, false, 2},
+      {4, 1, sms, 0, 1, 2, true, 1},
+      {4, 1, sms, 0, 1, 3, false, 1},
+      {8, 1, 1, 0, 1, 1, false, 1},
+      // A CTA row of the regrouped kernel takes at most 32 rows with 8 and 4 heads, 16 with 32.
+      {8, 1, 1, 0, 1, 32, false, 1},
+      {8, 1, 1, 0, 1, 33, false, 2},
+      {4, 1, 1, 0, 1, 33, false, 2},
+      {32, 4, 2, 0, 1, 32, false, 2},
+      {32, 4, 2, 0, 1, 33, false, 3},
+      // Several sequences: the mean number of rows, rounded up; with 32 heads any number.
+      {4, 1, 2, 0, 2, 4, true, 2},
+      {4, 1, 2, 0, 2, 5, false, 2},
+      {8, 1, 2, 0, 2, 2, false, 2},
+      {32, 4, 2, 0, 2, 48, true, 2},
+      // Key columns of one sequence against the SMs; one key more opens a column.
+      {32, 4, sms, 1, 1, 1, false, 1},
+      {4, 1, sms, 1, 1, 1, false, 1},
+      {32, 1, sms, 0, 1, 1, true, 1},
+      {32, 1, sms, 1, 1, 1, false, 1},
+      // All sequences together against twice the SMs.
+      {32, 4, sms / 2, 0, 4, 4, true, 4},
+      {32, 4, sms / 2 + 1, 0, 4, 4, false, 4},
+      // More than 64 rows never take the two-row kernel.
+      {32, 4, 2, 0, 4, 64, true, 4},
+      {32, 4, 2, 0, 5, 65, false, 5},
+  };
+  DevBuf dummy(c.sess, 16);
+  int bad = 0;
+  for (const Choice& k : choices) {
+    for (const bool emit_bm : {false, true}) {
+      OnecatMlaIndexInt8Desc d{};
+      d.q_idx_fp16 = dummy.ptr;
+      d.k_idx_cache_i8 = dummy.ptr;
+      d.k_idx_scales_fp32 = static_cast<const float*>(dummy.ptr);
+      d.q_weights_fp32 = static_cast<const float*>(dummy.ptr);
+      d.block_table = static_cast<const int32_t*>(dummy.ptr);
+      d.token_to_seq = static_cast<const int32_t*>(dummy.ptr);
+      d.positions = static_cast<const int32_t*>(dummy.ptr);
+      d.out_scores_fp16 = dummy.ptr;
+      d.out_blk_max_fp16 = emit_bm ? dummy.ptr : nullptr;
+      d.out_owned_lb = static_cast<int32_t*>(dummy.ptr);
+      d.out_owned_counts = static_cast<int32_t*>(dummy.ptr);
+      d.num_seqs = k.seqs;
+      d.num_rows = k.rows;
+      d.idx_heads = k.heads;
+      // Four heads without blk_max and a page that is no power of two: the general kernels.
+      d.page_size_comp = 12;
+      d.max_comp_len = k.key_columns * 128 * k.dcp + k.extra_keys;
+      d.max_blocks_per_seq = (d.max_comp_len + 11) / 12;
+      d.max_owned_blocks = d.max_blocks_per_seq;
+      d.ratio = 1;
+      d.score_stride = (d.max_comp_len + 7) / 8 * 8;
+      d.dcp_size = k.dcp;
+      d.virtual_dummy_block = -1;
+      d.phys_dummy_block = -1;
+      const Launch got = capture_scorer(c, d);
+      const bool ok = got.found && got.two_row == k.two_row && got.cta_rows == k.cta_rows;
+      EXPECT(ok,
+             "kernel choice: %d heads, %d key columns + %d keys (dcp %d), %d rows of %d sequences: "
+             "%s kernel, %u CTA rows (expected %s, %u)",
+             k.heads, k.key_columns, k.extra_keys, k.dcp, k.rows, k.seqs,
+             !got.found ? "no" : (got.two_row ? "two-row" : "regrouped"), got.cta_rows,
+             k.two_row ? "two-row" : "regrouped", k.cta_rows);
+      bad += ok ? 0 : 1;
+    }
+  }
+  std::printf("[%s] kernel choice: %zu launches on %d SMs, %d wrong\n", bad == 0 ? "ok" : "FAIL",
+              choices.size() * 2, sm_count, bad);
+}
+
 // `n` sequence lengths that end in different key tiles.
 std::vector<int> cycle_lens(int n) {
   std::vector<int> lens(n);
@@ -676,7 +808,7 @@ int main() {
        {6000, 9008, 3008, 4000, 5008, 2000}, 0, 0, 0, false, 34},
       {"A 4h r2 p8 dcp2/1 gathered decode 99", false, 4, 2, 8, 2, 1, 1, true, {12000}, 0, 0, 99, false,
        35},
-      // Decode steps of short contexts.
+      // Decode steps of short contexts that take the two-row kernel (32 and 4 heads).
       {"A 32h r2 p8 decode 3", false, 32, 2, 8, 1, 0, 0, false, {20000}, 0, 0, 3, false, 41},
       {"A 32h r1 p16 dcp4/2 gathered 2x2 blk_max", false, 32, 1, 16, 4, 2, 1, true, {9008, 4000},
        0, 0, 0, false, 42, 2},
@@ -710,6 +842,13 @@ int main() {
       {"B 4h r1 p16 65540 rows", true, 4, 1, 16, 1, 0, 0, false, {65600}, 0, 1, 65540, false, 29},
   };
   for (const Spec& spec : specs) run_spec(c, spec);
+
+  int sm_count = 0;
+  if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, 0) != cudaSuccess) {
+    std::fprintf(stderr, "no SM count\n");
+    return 1;
+  }
+  run_kernel_choice(c, sm_count);
 
   // Contexts of 2k, 62k, 168k, 283k and 480k tokens (480k: more than 656 tiles).
   for (const int k_tokens : {2, 62, 168, 283, 480}) run_decode_grid(c, k_tokens * 1024);

@@ -31,6 +31,10 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "v41",
     "gdn_chunk",
     "mla_index_score_int8_h4",
+    // The regrouped INT8 indexer scorer of Mode A (`mla_indexer_v4_grouped.cuh`) holds the
+    // dequantised key fragments of its lane (64 registers) next to the accumulators of up to
+    // four 8-head tiles.
+    "mla_index_score_int8_mode_a_grouped_kernel",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

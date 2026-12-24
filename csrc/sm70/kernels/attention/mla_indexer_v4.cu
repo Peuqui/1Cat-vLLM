@@ -6,29 +6,14 @@
 // STRICT HYGIENE: Zero Torch / Python / getenv, lmem == 0 on SM70.
 
 #include "kernels/attention/mla_common.cuh"
+#include "kernels/attention/mla_indexer_v4_common.cuh"
 #include <atomic>
 
 namespace {
 
-__host__ __device__ __forceinline__ int32_t idx_dcp_pow2_shift(int32_t x) {
-  int32_t s = 0;
-  while ((1 << s) < x && s < 16) {
-    ++s;
-  }
-  return s;
-}
-
-__device__ __forceinline__ int32_t idx_dcp_filter_block(
-    int32_t vb, int32_t dcp_mask, int32_t dcp_shift, int32_t dcp_rank,
-    int32_t virtual_dummy_block, int32_t phys_dummy_block) {
-  if (vb < 0) return -1;
-  if (virtual_dummy_block > 0 && vb == virtual_dummy_block) {
-    return phys_dummy_block;
-  }
-  if (dcp_mask == 0) return vb;
-  if ((vb & dcp_mask) == dcp_rank) return vb >> dcp_shift;
-  return -1;
-}
+using onecat::mla_index::idx_dcp_filter_block;
+using onecat::mla_index::idx_dcp_pow2_shift;
+using onecat::mla_index::idx_neg_inf_half;
 
 __device__ __forceinline__ uint4 idx_dequant_i8x8_to_h2x4(uint2 raw8,
                                                           float scale) {
@@ -89,10 +74,6 @@ __device__ __forceinline__ uint4 idx_dequant_i8x8_fast(uint2 raw8,
   return idx_scale_fits_half(scale)
              ? idx_dequant_i8x8_half(raw8, __float2half2_rn(scale))
              : idx_dequant_i8x8_to_h2x4(raw8, scale);
-}
-
-__device__ __forceinline__ __half idx_neg_inf_half() {
-  return __ushort_as_half(0xFC00u);
 }
 
 #define MLA_IDX4_MMA_8N8K4(C, A0, A1, B0, B1)                       \
@@ -199,6 +180,7 @@ __global__ __launch_bounds__(1024, 1) void mla_dcp_compact_blocks_kernel(
 // ============================================================================
 // 2. Mode A: Volta HMMA884 INT8 Full Local DCP Indexer Scorer (H=32, 8, or 4)
 //    Pre-resolved `s_row_idx[128]` + 4x uint4 16B loads + PRMT dequant.
+//    Two rows per pass, 8 warps per CTA: runs where `mode_a_two_row` picks it.
 //    Supports q_is_ag_layout: 0=flat, 1=separate AG Q/W, 2=packed Q+W AG.
 // ============================================================================
 
@@ -344,12 +326,7 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_a_kernel(
       out_scores[static_cast<int64_t>(tok_i) * score_stride + col0 + j] = hv;
     }
     if constexpr (EmitBlkMax) {
-      // Pin the newest (possibly partially filled) 8-token compressed block to +inf so
-      // downstream candidate-pruned layers (24/28/32/36) never drop the query's newest
-      // compressed context, matching official `select_candidate_blocks`.
-      const bool is_last_blk =
-          ok && (vis_i > 0) && ((gcol >> 3) == ((vis_i - 1) >> 3));
-      float bm = is_last_blk ? INFINITY : (ok ? __half2float(hv) : -INFINITY);
+      float bm = onecat::mla_index::blk_max_seed(ok, gcol, vis_i, hv);
       bm = fmaxf(bm, __shfl_xor_sync(0xFFFFFFFFu, bm, 1));
       bm = fmaxf(bm, __shfl_xor_sync(0xFFFFFFFFu, bm, 2));
       bm = fmaxf(bm, __shfl_xor_sync(0xFFFFFFFFu, bm, 4));
@@ -357,9 +334,7 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_a_kernel(
         const int32_t b_idx = (col0 >> 3) + (j >> 3);
         if (b_idx < (score_stride >> 3)) {
           out_blk_max[static_cast<int64_t>(tok_i) * (score_stride >> 3) + b_idx] =
-              (isinf(bm) && (bm > 0.0f))
-                  ? __ushort_as_half(0x7C00u)
-                  : (isfinite(bm) ? __float2half_rn(bm) : neg_inf);
+              onecat::mla_index::blk_max_half(bm);
         }
       }
     }
@@ -903,9 +878,35 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_b_kernel(
   }
 }
 
+// Mode A has two scorers that write the same bytes: the two-row kernel above puts 8 warps into a
+// CTA, the regrouped one (`mla_indexer_v4_grouped.cuh`) 4. Only CTA columns of 128 keys that this
+// rank owns have work, one set of them per sequence. A decode step (at most 64 rows) with little
+// such work, at most one column of a sequence per SM and two in all, leaves the SMs short of warps
+// with the regrouped kernel, unless the rows of a sequence bring enough work themselves: how many
+// that takes depends on the head count (with 8 heads the regrouped kernel wins at any row count).
+// With 32 heads and several sequences a step of little work always takes the two-row kernel: from 21
+// rows per sequence on the regrouped one was faster in 13 of the 15 measured shapes, but took up to
+// 1.14 times as long in the other two, and no limit on rows and key columns separates them.
+constexpr int32_t mode_a_regrouped_min_rows(int32_t heads) {
+  return heads == 32 ? 21 : (heads == 4 ? 3 : 1);
+}
+
+constexpr bool mode_a_two_row(int32_t heads, int32_t num_rows, int32_t num_seqs,
+                              int32_t max_comp_len, int32_t dcp_size, int32_t sm_count) {
+  const int32_t owned_keys = (max_comp_len + dcp_size - 1) / dcp_size;
+  const int32_t key_columns =
+      (owned_keys + onecat::mla_index::kKeyTile - 1) / onecat::mla_index::kKeyTile;
+  const bool little_work = num_rows <= 64 && key_columns <= sm_count &&
+                           static_cast<int64_t>(key_columns) * num_seqs <= 2 * sm_count;
+  const int32_t rows_per_seq = (num_rows + num_seqs - 1) / num_seqs;
+  return little_work && (rows_per_seq < mode_a_regrouped_min_rows(heads) ||
+                         (heads == 32 && num_seqs > 1));
+}
+
 }  // namespace
 
 #include "kernels/attention/mla_indexer_h4.cuh"
+#include "kernels/attention/mla_indexer_v4_grouped.cuh"
 
 #undef MLA_IDX4_MMA_8N8K4
 
@@ -1020,24 +1021,13 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
       (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
   if (dbit == 0u ||
       (mode_a_carve_mask.load(std::memory_order_relaxed) & dbit) == 0u) {
-    (void)cudaFuncSetAttribute(mla_index_score_int8_mode_a_kernel<32, true>,
-                               cudaFuncAttributePreferredSharedMemoryCarveout,
-                               cudaSharedmemCarveoutMaxShared);
-    (void)cudaFuncSetAttribute(mla_index_score_int8_mode_a_kernel<32, false>,
-                               cudaFuncAttributePreferredSharedMemoryCarveout,
-                               cudaSharedmemCarveoutMaxShared);
-    (void)cudaFuncSetAttribute(mla_index_score_int8_mode_a_kernel<8, true>,
-                               cudaFuncAttributePreferredSharedMemoryCarveout,
-                               cudaSharedmemCarveoutMaxShared);
-    (void)cudaFuncSetAttribute(mla_index_score_int8_mode_a_kernel<8, false>,
-                               cudaFuncAttributePreferredSharedMemoryCarveout,
-                               cudaSharedmemCarveoutMaxShared);
-    (void)cudaFuncSetAttribute(mla_index_score_int8_mode_a_kernel<4, true>,
-                               cudaFuncAttributePreferredSharedMemoryCarveout,
-                               cudaSharedmemCarveoutMaxShared);
-    (void)cudaFuncSetAttribute(mla_index_score_int8_mode_a_kernel<4, false>,
-                               cudaFuncAttributePreferredSharedMemoryCarveout,
-                               cudaSharedmemCarveoutMaxShared);
+    for (const auto two_row_kernel :
+         {mla_index_score_int8_mode_a_kernel<32, true>, mla_index_score_int8_mode_a_kernel<32, false>,
+          mla_index_score_int8_mode_a_kernel<4, true>,
+          mla_index_score_int8_mode_a_kernel<4, false>}) {
+      (void)cudaFuncSetAttribute(two_row_kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                 cudaSharedmemCarveoutMaxShared);
+    }
     // 64 KB for the queries of 56 rows, 64 KB left to the L1 cache.
     (void)cudaFuncSetAttribute(mla_index_score_int8_h4_kernel,
                                cudaFuncAttributePreferredSharedMemoryCarveout,
@@ -1073,12 +1063,20 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
         cudaGetLastError(), "onecat_attn_mla_index_score_int8_dcp(h4)");
   }
 
-  // Split Y per sequence for multi-seq decode (M<=64): each CTA loads `ks` ONCE.
+  onecat::mla_detail::V41DeviceCaps caps{};
+  const OnecatStatus caps_status = onecat::mla_detail::v41_device_caps_cached(target_dev, &caps);
+  if (caps_status != ONECAT_OK) return caps_status;
+  const bool two_row = mode_a_two_row(desc->idx_heads, desc->num_rows, desc->num_seqs,
+                                      desc->max_comp_len, dcp_size, caps.sm_count);
+  // Regrouped kernel: a CTA row takes about one sequence (the mean number of rows), so that it
+  // loads one key tile per column tile and batches of equal short sequences leave no CTA row partly
+  // empty. Longer sequences are cut into several CTA rows: more CTAs even out the SMs better than
+  // the extra key loads cost, with 32 heads (more work per row) at fewer rows than with 8 and 4.
+  const int32_t rows_per_seq = (desc->num_rows + desc->num_seqs - 1) / desc->num_seqs;
+  const int32_t max_tile_rows = desc->idx_heads == 32 ? 16 : 32;
   const int32_t t_tile =
-      (desc->num_rows <= 64 && desc->num_seqs > 1)
-          ? std::max<int32_t>(
-                1, (desc->num_rows + desc->num_seqs - 1) / desc->num_seqs)
-          : 64;
+      two_row ? (desc->num_seqs > 1 ? rows_per_seq : 64)
+              : std::min<int32_t>(max_tile_rows, rows_per_seq);
   const int32_t max_gx =
       std::max<int32_t>(1, (desc->score_stride + 127) / 128);
   const int32_t gx =
@@ -1088,28 +1086,45 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
   const int32_t gy = std::max<int32_t>(
       1, std::min<int32_t>((desc->num_rows + t_tile - 1) / t_tile, 65535));
   const dim3 grid(static_cast<unsigned int>(gx), static_cast<unsigned int>(gy));
-  auto launch_a = [&](auto fn, __half* bm_ptr) {
-    fn<<<grid, 256, 0, cu_stream>>>(
+  // A CTA of the two-row kernel is 8 warps, one of the regrouped kernel a thread per key of a tile.
+  const int threads = two_row ? 256 : onecat::mla_index::kKeyTile;
+  auto launch_a = [&](auto fn) {
+    fn<<<grid, threads, 0, cu_stream>>>(
         static_cast<const __half*>(desc->q_idx_fp16),
         static_cast<const int8_t*>(desc->k_idx_cache_i8),
         desc->k_idx_scales_fp32, desc->q_weights_fp32, desc->block_table,
         desc->token_to_seq, desc->positions, desc->out_owned_lb,
         desc->out_owned_counts, static_cast<__half*>(desc->out_scores_fp16),
-        bm_ptr, desc->num_rows, desc->page_size_comp, desc->max_blocks_per_seq,
-        desc->max_owned_blocks, desc->ratio, desc->score_stride, dcp_size,
-        dcp_mask, dcp_shift, desc->dcp_rank, desc->virtual_dummy_block,
-        desc->phys_dummy_block, q_layout, t_tile);
+        static_cast<__half*>(desc->out_blk_max_fp16), desc->num_rows,
+        desc->page_size_comp, desc->max_blocks_per_seq, desc->max_owned_blocks,
+        desc->ratio, desc->score_stride, dcp_size, dcp_mask, dcp_shift,
+        desc->dcp_rank, desc->virtual_dummy_block, desc->phys_dummy_block,
+        q_layout, t_tile);
   };
-  auto* bm_h = static_cast<__half*>(desc->out_blk_max_fp16);
+  auto launch_bm = [&](auto with_bm, auto without_bm) {
+    if (emit_bm) {
+      launch_a(with_bm);
+    } else {
+      launch_a(without_bm);
+    }
+  };
   if (desc->idx_heads == 32) {
-    if (emit_bm) launch_a(mla_index_score_int8_mode_a_kernel<32, true>, bm_h);
-    else launch_a(mla_index_score_int8_mode_a_kernel<32, false>, nullptr);
+    if (two_row) {
+      launch_bm(mla_index_score_int8_mode_a_kernel<32, true>,
+                mla_index_score_int8_mode_a_kernel<32, false>);
+    } else {
+      launch_bm(mla_index_score_int8_mode_a_grouped_kernel<32, true>,
+                mla_index_score_int8_mode_a_grouped_kernel<32, false>);
+    }
   } else if (desc->idx_heads == 8) {
-    if (emit_bm) launch_a(mla_index_score_int8_mode_a_kernel<8, true>, bm_h);
-    else launch_a(mla_index_score_int8_mode_a_kernel<8, false>, nullptr);
+    launch_bm(mla_index_score_int8_mode_a_grouped_kernel<8, true>,
+              mla_index_score_int8_mode_a_grouped_kernel<8, false>);
+  } else if (two_row) {
+    launch_bm(mla_index_score_int8_mode_a_kernel<4, true>,
+              mla_index_score_int8_mode_a_kernel<4, false>);
   } else {
-    if (emit_bm) launch_a(mla_index_score_int8_mode_a_kernel<4, true>, bm_h);
-    else launch_a(mla_index_score_int8_mode_a_kernel<4, false>, nullptr);
+    launch_bm(mla_index_score_int8_mode_a_grouped_kernel<4, true>,
+              mla_index_score_int8_mode_a_grouped_kernel<4, false>);
   }
   return onecat::detail::check_cuda(
       cudaGetLastError(), "onecat_attn_mla_index_score_int8_dcp(mode_a)");
