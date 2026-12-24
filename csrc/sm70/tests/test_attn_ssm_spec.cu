@@ -1279,7 +1279,8 @@ bool run_paged_attn_gqa_verify_case(
     int32_t sliding_window, OnecatKvCodec codec, bool with_workspace,
     bool with_gate, bool misaligned_q = false, bool misaligned_out = false,
     double max_err_bound = 5e-3, bool causal = true,
-    bool fp8_nan = false) {
+    bool fp8_nan = false, int32_t graph_kv_len = 0,
+    bool poison_before_window = false) {
   const int32_t num_seqs = static_cast<int32_t>(q_lens.size());
   // `misaligned_*`: Q / the output start one half past an allocation (2-byte
   // aligned pointer).
@@ -1294,7 +1295,10 @@ bool run_paged_attn_gqa_verify_case(
     max_kv_len = std::max(max_kv_len, kv_lens[s]);
   }
   const int32_t num_tokens = q_start[num_seqs];
-  const int32_t max_blocks = (max_kv_len + block_size - 1) / block_size;
+  // `graph_kv_len`: the call is recorded into a graph for sequences of this
+  // length and replayed, so that it splits the KV for that length.
+  const int32_t call_kv_len = std::max(max_kv_len, graph_kv_len);
+  const int32_t max_blocks = (call_kv_len + block_size - 1) / block_size;
   const int32_t total_blocks = num_seqs * max_blocks + 3;
 
   std::mt19937 rng(4242 + max_q_len * 37 + max_kv_len +
@@ -1407,6 +1411,32 @@ bool run_paged_attn_gqa_verify_case(
     }
   }
 
+  // `poison_before_window` (FP16 KV): the keys before a sequence's window are
+  // NaN in K and V, and the block table has no entry for a block that lies
+  // wholly before it. The reference above reads neither.
+  if (poison_before_window) {
+    CHECK_TRUE(codec == ONECAT_KV_FP16 && sliding_window > 0,
+               "poisoned keys need an FP16 window");
+    const uint16_t nan_half = 0x7E00u;
+    const size_t stride = static_cast<size_t>(num_kv_heads) * head_dim;
+    for (int32_t s = 0; s < num_seqs; ++s) {
+      const int32_t lo = kv_lens[s] - q_lens[s] - sliding_window + 1;
+      for (int32_t pos = 0; pos < lo; ++pos) {
+        const int32_t pb = h_bt[s * max_blocks + pos / block_size];
+        if (pb < 0) continue;
+        const size_t first =
+            (static_cast<size_t>(pb) * block_size + pos % block_size) * stride;
+        for (size_t i = first; i < first + stride; ++i) {
+          std::memcpy(&h_kc_bytes[i * 2], &nan_half, 2);
+          std::memcpy(&h_vc_bytes[i * 2], &nan_half, 2);
+        }
+      }
+      for (int32_t b = 0; (b + 1) * block_size <= lo; ++b) {
+        h_bt[s * max_blocks + b] = -1;
+      }
+    }
+  }
+
   std::vector<__half> h_q_dev(q_off, __float2half(0.0f));
   h_q_dev.insert(h_q_dev.end(), h_q.begin(), h_q.end());
   DevBuf<__half> d_q(sess, h_q_dev.size());
@@ -1447,7 +1477,7 @@ bool run_paged_attn_gqa_verify_case(
   desc.num_seqs = num_seqs;
   desc.num_tokens = num_tokens;
   desc.max_q_len = max_q_len;
-  desc.max_kv_len = max_kv_len;
+  desc.max_kv_len = call_kv_len;
   desc.max_blocks_per_seq = max_blocks;
   desc.num_q_heads = num_q_heads;
   desc.num_kv_heads = num_kv_heads;
@@ -1458,10 +1488,26 @@ bool run_paged_attn_gqa_verify_case(
   desc.kv_codec = codec;
   desc.is_causal = causal;
 
-  if (with_gate) {
-    CHECK_OK(onecat_paged_attention_gated_fp16(sess, &desc, d_gate.ptr, st));
+  const auto call = [&](OnecatStream on) {
+    return with_gate
+               ? onecat_paged_attention_gated_fp16(sess, &desc, d_gate.ptr, on)
+               : onecat_paged_attention(sess, &desc, on);
+  };
+  if (graph_kv_len > 0) {
+    OnecatStream capture = nullptr;
+    OnecatGraphCache cache = nullptr;
+    CHECK_OK(onecat_stream_sync(st));
+    CHECK_OK(onecat_stream_create(sess, 0, &capture));
+    CHECK_OK(onecat_graph_cache_create(sess, &cache));
+    CHECK_OK(onecat_graph_begin_capture(cache, capture));
+    CHECK_OK(call(capture));
+    CHECK_OK(onecat_graph_end_capture(cache, 1, capture));
+    CHECK_OK(onecat_graph_launch(cache, 1, capture));
+    CHECK_OK(onecat_stream_sync(capture));
+    onecat_graph_cache_destroy(cache);
+    onecat_stream_destroy(capture);
   } else {
-    CHECK_OK(onecat_paged_attention(sess, &desc, st));
+    CHECK_OK(call(st));
   }
 
   std::vector<__half> h_out;
@@ -1552,6 +1598,20 @@ bool test_paged_gqa_decode_d256(OnecatSession sess, OnecatStream st) {
        false, false, true},
       {"H=16/2 q={8,5} (64) kv={1200,500}+g", 16, 2, 16, {8, 5}, {1200, 500}, 0,
        true, true, false, true},
+      // One token of one sequence behind a sliding window: a split reads one
+      // tile, but a KV of up to 256 keys is a single split of several tiles.
+      {"H=8/1 q1 (8) kv=2000 sw=512", 8, 1, 16, {1}, {2000}, 512, true, false,
+       false, true},
+      {"H=8/1 q1 (8) kv=200 sw=4096", 8, 1, 16, {1}, {200}, 4096, true, false,
+       false, true},
+      {"H=8/1 q1 (8) kv=256 sw=300+g", 8, 1, 16, {1}, {256}, 300, true, true,
+       false, true},
+      {"H=8/1 q1 (8) kv=200 sw=100", 8, 1, 16, {1}, {200}, 100, true, false,
+       false, true},
+      {"H=8/1 q1 (8) kv=1029 sw=512 blocks of 32+g", 8, 1, 32, {1}, {1029},
+       512, true, true, false, true},
+      {"H=8/1 q1 (8) kv=1029 sw=512 non-causal", 8, 1, 16, {1}, {1029}, 512,
+       true, false, false, false},
   };
   const struct {
     OnecatKvCodec codec;
@@ -1575,6 +1635,40 @@ bool test_paged_gqa_decode_d256(OnecatSession sess, OnecatStream st) {
               codec.nan))
         return false;
       ++count;
+    }
+  }
+  // A graph recorded for a long sequence and replayed with a short one keeps
+  // the split count of the long one.
+  for (const auto& codec : codecs) {
+    char label[96];
+    std::snprintf(label, sizeof(label), "D256 %s %s", codec.name,
+                  "H=8/1 q1 (8) kv=200 sw=512, graph for 8192");
+    if (!run_paged_attn_gqa_verify_case(
+            sess, st, label, 8, 1, 256, 16, {1}, {200}, 512, codec.codec, true,
+            false, false, false, 1.5e-4, true, codec.nan, 8192))
+      return false;
+    ++count;
+  }
+  // Every place a window can start within a block of 16 keys, without and with
+  // NaN keys and missing blocks before it. Windows of more than 256 keys run
+  // the one-tile kernel on Turing.
+  const struct {
+    int32_t kv_len, window;
+  } window_shapes[] = {{200, 136}, {512, 400}, {1024, 512}, {2048, 1024}};
+  for (const auto& shape : window_shapes) {
+    for (int32_t shift = 0; shift < 16; ++shift) {
+      for (const bool poison : {false, true}) {
+        char label[96];
+        std::snprintf(label, sizeof(label), "D256 FP16 q1 kv=%d sw=%d%s+g",
+                      shape.kv_len, shape.window - shift,
+                      poison ? " poisoned" : "");
+        if (!run_paged_attn_gqa_verify_case(
+                sess, st, label, 8, 1, 256, 16, {1}, {shape.kv_len},
+                shape.window - shift, ONECAT_KV_FP16, true, true, false, false,
+                1.5e-4, true, false, 0, poison))
+          return false;
+        ++count;
+      }
     }
   }
   std::printf("[PASS] test_paged_gqa_decode_d256: %d cases\n", count);
@@ -1639,6 +1733,87 @@ bool test_paged_gqa_decode_window(OnecatSession sess, OnecatStream st) {
   }
   if (ok) std::printf("[PASS] test_paged_gqa_decode_window: %d cases\n", count);
   return ok;
+}
+
+// A captured graph runs head_dim 256 grouped decode with the split count of the
+// direct call, also when the capture is the first use of its stream. All inputs
+// are zero, so the split partials depend on the split count alone.
+bool test_paged_gqa_decode_d256_capture_splits(OnecatSession sess,
+                                               OnecatStream st) {
+  std::printf("[RUN ] test_paged_gqa_decode_d256_capture_splits\n");
+  constexpr int32_t kHeads = 8, kBlockSize = 16, kKvLen = 8192;
+  constexpr int32_t kBlocks = kKvLen / kBlockSize;
+  constexpr size_t kWsBytes = 8u * 1024u * 1024u;
+  const std::vector<__half> zeros_q(kHeads * 256, __float2half(0.0f));
+  const std::vector<__half> zeros_kv(static_cast<size_t>(kKvLen) * 256,
+                                     __float2half(0.0f));
+  std::vector<int32_t> block_table(kBlocks);
+  std::iota(block_table.begin(), block_table.end(), 0);
+  const std::vector<int32_t> seq_lens = {kKvLen};
+  const std::vector<int32_t> q_start = {0, 1};
+  const std::vector<uint8_t> sentinel(kWsBytes, 0xA5);
+
+  DevBuf<__half> d_q(sess, zeros_q.size()), d_kc(sess, zeros_kv.size()),
+      d_vc(sess, zeros_kv.size()), d_out(sess, zeros_q.size());
+  DevBuf<int32_t> d_bt(sess, block_table.size()), d_sl(sess, seq_lens.size()),
+      d_qs(sess, q_start.size());
+  DevBuf<uint8_t> d_ws_direct(sess, kWsBytes), d_ws_captured(sess, kWsBytes);
+  CHECK_TRUE(d_q.upload(zeros_q, st) && d_kc.upload(zeros_kv, st) &&
+                 d_vc.upload(zeros_kv, st) && d_bt.upload(block_table, st) &&
+                 d_sl.upload(seq_lens, st) && d_qs.upload(q_start, st) &&
+                 d_ws_direct.upload(sentinel, st) &&
+                 d_ws_captured.upload(sentinel, st),
+             "upload");
+  CHECK_OK(onecat_stream_sync(st));
+
+  OnecatPagedAttnDesc desc{};
+  desc.q = d_q.ptr;
+  desc.k_cache = d_kc.ptr;
+  desc.v_cache = d_vc.ptr;
+  desc.block_table = d_bt.ptr;
+  desc.seq_lens = d_sl.ptr;
+  desc.query_start_loc = d_qs.ptr;
+  desc.output = d_out.ptr;
+  desc.workspace = d_ws_direct.ptr;
+  desc.workspace_bytes = kWsBytes;
+  desc.num_seqs = 1;
+  desc.num_tokens = 1;
+  desc.max_q_len = 1;
+  desc.max_kv_len = kKvLen;
+  desc.max_blocks_per_seq = kBlocks;
+  desc.num_q_heads = kHeads;
+  desc.num_kv_heads = 1;
+  desc.head_dim = 256;
+  desc.block_size = kBlockSize;
+  desc.softmax_scale = 1.0f / 16.0f;
+  desc.kv_codec = ONECAT_KV_FP16;
+  desc.is_causal = true;
+
+  OnecatStream capture = nullptr;
+  OnecatGraphCache cache = nullptr;
+  CHECK_OK(onecat_stream_create(sess, 0, &capture));
+  CHECK_OK(onecat_graph_cache_create(sess, &cache));
+  OnecatPagedAttnDesc captured = desc;
+  captured.workspace = d_ws_captured.ptr;
+  CHECK_OK(onecat_graph_begin_capture(cache, capture));
+  CHECK_OK(onecat_paged_attention(sess, &captured, capture));
+  CHECK_OK(onecat_graph_end_capture(cache, 1, capture));
+  CHECK_OK(onecat_graph_launch(cache, 1, capture));
+  CHECK_OK(onecat_stream_sync(capture));
+  CHECK_OK(onecat_paged_attention(sess, &desc, st));
+  CHECK_OK(onecat_stream_sync(st));
+
+  std::vector<uint8_t> direct_ws, captured_ws;
+  CHECK_TRUE(d_ws_direct.download(direct_ws, st) &&
+                 d_ws_captured.download(captured_ws, st),
+             "download workspaces");
+  onecat_graph_cache_destroy(cache);
+  onecat_stream_destroy(capture);
+  CHECK_TRUE(direct_ws != sentinel, "the direct call splits the KV");
+  CHECK_TRUE(captured_ws == direct_ws,
+             "the captured graph splits like the direct call");
+  std::printf("[PASS] test_paged_gqa_decode_d256_capture_splits\n");
+  return true;
 }
 
 bool test_paged_attention_all(OnecatSession sess, OnecatStream st) {
@@ -7533,6 +7708,7 @@ int main(int argc, char** argv) {
     ok &= test_dcp_token_sparse_mqa_d256(sess, st);
   } else if (gqa_d256_only) {
     ok &= test_paged_gqa_decode_d256(sess, st);
+    ok &= test_paged_gqa_decode_d256_capture_splits(sess, st);
   } else if (scatter_only) {
     ok &= test_spec_scatter_draft_tokens_stepmajor(sess, st);
   } else if (gqa_window_only) {
@@ -7544,6 +7720,7 @@ int main(int argc, char** argv) {
     ok &= test_paged_attention_all(sess, st);
     ok &= test_paged_gqa_decode_window(sess, st);
     ok &= test_paged_gqa_decode_d256(sess, st);
+    ok &= test_paged_gqa_decode_d256_capture_splits(sess, st);
     ok &= test_qsa_index_score(sess, st);
     ok &= test_gdn_split_and_forward(sess, st);
     ok &= test_gdn_spec_verify(sess, st);

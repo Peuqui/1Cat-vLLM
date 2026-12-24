@@ -518,7 +518,7 @@ OnecatStatus launch_splitk_combine_fp16(
 OnecatStatus launch_paged_gqa_decode_2cta(const OnecatPagedAttnDesc* desc,
                                           const __half* gate,
                                           bool& gate_applied,
-                                          cudaStream_t cu_stream);
+                                          OnecatStream stream);
 
 OnecatStatus launch_paged_gqa_decode(const OnecatPagedAttnDesc* desc,
                                      const __half* gate, bool& gate_applied,

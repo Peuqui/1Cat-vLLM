@@ -419,6 +419,25 @@ __device__ __forceinline__ void hm_commit_scales(
   }
 }
 
+// The share of split `split_idx` of the 32-key tiles of the keys [kv_lo, kv_hi),
+// dealt out over `active_splits` splits.
+__device__ __forceinline__ void hm_split_tiles(int32_t kv_lo, int32_t kv_hi,
+                                               int32_t active_splits,
+                                               int32_t split_idx,
+                                               int32_t& sp_kv_begin,
+                                               int32_t& sp_kv_end) {
+  const int32_t total_tiles = (max(0, kv_hi - kv_lo) + 31) >> 5;
+  const int32_t base_tiles =
+      (active_splits > 0) ? (total_tiles / active_splits) : 0;
+  const int32_t rem_tiles = total_tiles - base_tiles * active_splits;
+  const int32_t sp_tile_begin =
+      split_idx * base_tiles + min(split_idx, rem_tiles);
+  const int32_t sp_tile_end =
+      sp_tile_begin + base_tiles + (split_idx < rem_tiles ? 1 : 0);
+  sp_kv_begin = kv_lo + (sp_tile_begin << 5);
+  sp_kv_end = min(kv_hi, kv_lo + (sp_tile_end << 5));
+}
+
 __device__ __forceinline__ void hm_compute_split_range(
     int32_t kv_len, int32_t q_len, int32_t q_tile_base, int32_t bm,
     int32_t num_group_queries, int32_t gqa_ratio, int32_t sliding_window,
@@ -441,16 +460,8 @@ __device__ __forceinline__ void hm_compute_split_range(
   }
   total_kv = max(0, tile_kv_hi - tile_kv_lo);
   active_splits = flash_v100_2cta_active_splits(total_kv, num_splits);
-  const int32_t total_tiles = (total_kv + 31) >> 5;
-  const int32_t base_tiles =
-      (active_splits > 0) ? (total_tiles / active_splits) : 0;
-  const int32_t rem_tiles = total_tiles - base_tiles * active_splits;
-  const int32_t sp_tile_begin =
-      split_idx * base_tiles + min(split_idx, rem_tiles);
-  const int32_t sp_tile_end =
-      sp_tile_begin + base_tiles + (split_idx < rem_tiles ? 1 : 0);
-  sp_kv_begin = tile_kv_lo + (sp_tile_begin << 5);
-  sp_kv_end = min(tile_kv_hi, tile_kv_lo + (sp_tile_end << 5));
+  hm_split_tiles(tile_kv_lo, tile_kv_hi, active_splits, split_idx, sp_kv_begin,
+                 sp_kv_end);
   q_hi_min = is_causal ? min(kv_len, q_pos_min + 1) : tile_kv_hi;
 }
 

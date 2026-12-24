@@ -36,6 +36,10 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "v41",
     "gdn_chunk",
     "mla_index_score_int8_h4",
+    // 32 and 48 query rows, Q in registers. 45 to 50 KiB of shared memory admit one CTA per SM
+    // on Turing, so the 128 registers that allow a second one buy nothing.
+    "paged_gqa_decode_2cta_qreg_sm75_kernelILi4E",
+    "paged_gqa_decode_2cta_qreg_sm75_kernelILi6E",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

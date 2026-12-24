@@ -1060,7 +1060,8 @@ OnecatStatus dispatch_paged_attn_dim_codec(OnecatSession sess,
                                            const OnecatPagedAttnDesc* desc,
                                            const __half* gate,
                                            bool& gate_applied,
-                                           cudaStream_t cu_stream) {
+                                           OnecatStream stream) {
+  const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   gate_applied = (gate == nullptr);
   const int32_t gqa_ratio = desc->num_q_heads / desc->num_kv_heads;
   const int64_t max_group_queries64 =
@@ -1080,7 +1081,7 @@ OnecatStatus dispatch_paged_attn_dim_codec(OnecatSession sess,
         (prefill_ctas <= 8) && (max_group_queries64 >= 4);
     if (use_2cta_tail_prefill) {
       return onecat::paged_attn_detail::launch_paged_gqa_decode_2cta(
-          desc, gate, gate_applied, cu_stream);
+          desc, gate, gate_applied, stream);
     }
   }
   if (desc->max_q_len <= 8) {
@@ -1089,7 +1090,7 @@ OnecatStatus dispatch_paged_attn_dim_codec(OnecatSession sess,
     if (max_group_queries >= 4) {
       if constexpr (kHeadDim == 256 && kCodec != ONECAT_KV_TQ4_NC) {
         return onecat::paged_attn_detail::launch_paged_gqa_decode_2cta(
-            desc, gate, gate_applied, cu_stream);
+            desc, gate, gate_applied, stream);
       } else if constexpr (kHeadDim != 256) {
         return onecat::paged_attn_detail::launch_paged_gqa_decode(
             desc, gate, gate_applied, cu_stream);
@@ -1201,7 +1202,8 @@ template <OnecatKvCodec kCodec>
 OnecatStatus dispatch_paged_attn_codec(OnecatSession sess,
                                        const OnecatPagedAttnDesc* desc,
                                        const __half* gate,
-                                       cudaStream_t cu_stream) {
+                                       OnecatStream stream) {
+  const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   bool gate_applied = (gate == nullptr);
   OnecatStatus st = ONECAT_OK;
   if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
@@ -1211,20 +1213,20 @@ OnecatStatus dispatch_paged_attn_codec(OnecatSession sess,
       return ONECAT_ERR_UNSUPPORTED;
     }
     st = dispatch_paged_attn_dim_codec<256, kCodec>(sess, desc, gate,
-                                                    gate_applied, cu_stream);
+                                                    gate_applied, stream);
   } else {
     switch (desc->head_dim) {
       case 64:
         st = dispatch_paged_attn_dim_codec<64, kCodec>(sess, desc, gate,
-                                                       gate_applied, cu_stream);
+                                                       gate_applied, stream);
         break;
       case 128:
         st = dispatch_paged_attn_dim_codec<128, kCodec>(
-            sess, desc, gate, gate_applied, cu_stream);
+            sess, desc, gate, gate_applied, stream);
         break;
       case 256:
         st = dispatch_paged_attn_dim_codec<256, kCodec>(
-            sess, desc, gate, gate_applied, cu_stream);
+            sess, desc, gate, gate_applied, stream);
         break;
       default: {
         const dim3 grid(static_cast<unsigned int>(desc->num_tokens),
@@ -1298,21 +1300,20 @@ OnecatStatus paged_attention_entry(OnecatSession sess,
                              ? onecat::detail::unwrap_device(sess)
                              : onecat::detail::unwrap_stream_device(stream);
   onecat::detail::ScopedDevice dev_guard(target_dev);
-  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const auto* gate_h = static_cast<const __half*>(gate);
   switch (desc->kv_codec) {
     case ONECAT_KV_FP16:
       return dispatch_paged_attn_codec<ONECAT_KV_FP16>(sess, desc, gate_h,
-                                                       cu_stream);
+                                                       stream);
     case ONECAT_KV_INT8_PER_TOKEN_HEAD:
       return dispatch_paged_attn_codec<ONECAT_KV_INT8_PER_TOKEN_HEAD>(
-          sess, desc, gate_h, cu_stream);
+          sess, desc, gate_h, stream);
     case ONECAT_KV_FP8_E4M3:
       return dispatch_paged_attn_codec<ONECAT_KV_FP8_E4M3>(sess, desc, gate_h,
-                                                           cu_stream);
+                                                           stream);
     case ONECAT_KV_TQ4_NC:
       return dispatch_paged_attn_codec<ONECAT_KV_TQ4_NC>(sess, desc, gate_h,
-                                                         cu_stream);
+                                                         stream);
     default:
       onecat::detail::set_last_error(
           "onecat_paged_attention: unsupported kv_codec");

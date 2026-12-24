@@ -3,8 +3,14 @@
 // 1Cat-vLLM 2.0.0 — L2 Attention: High-Occupancy 2-CTA / 3-CTA Pipelined D=256
 // GQA Decode/Verify Kernel (FP16 / INT8 / FP8 KV). Zero getenv, lmem == 0.
 
+#include "comm/nvlink_comm_common.cuh"
 #include "paged_attn_common.cuh"
+#include "paged_attn_decode_2cta_sm75.h"
+#include "runtime/internal.hpp"
 
+// The Turing library runs head_dim 256 on the mma.m16n8k8 kernels of
+// paged_attn_decode_2cta_sm75.cu instead of the kernels below.
+#if !defined(ONECAT_TARGET_SM75)
 namespace onecat::paged_attn_detail {
 
 template <OnecatKvCodec kCodec>
@@ -19,6 +25,11 @@ OnecatStatus launch_paged_gqa_decode_2cta_rt6(
     float* partial_lse, dim3 grid, int32_t block_size_shift, int32_t num_splits,
     cudaStream_t cu_stream);
 
+}  // namespace onecat::paged_attn_detail
+#endif  // !ONECAT_TARGET_SM75
+
+namespace onecat::paged_attn_detail {
+
 // paged_attn_decode_2cta_generic.cu: every head_dim other than 256.
 template <OnecatKvCodec kCodec>
 OnecatStatus launch_paged_gqa_decode_generic(const OnecatPagedAttnDesc* desc,
@@ -29,6 +40,7 @@ OnecatStatus launch_paged_gqa_decode_generic(const OnecatPagedAttnDesc* desc,
 
 namespace {
 
+#if !defined(ONECAT_TARGET_SM75)
 // ============================================================================
 // High-Occupancy 2-CTA / 3-CTA Pipelined D=256 GQA Decode/Verify Kernel
 // Holds full D=256 K/V tile in bank-conflict-free SMEM (17.4 KiB), uses
@@ -1214,13 +1226,14 @@ flash_v100_paged_gqa_decode_2cta_kernel(
     }
   }
 }
-
+#endif  // !ONECAT_TARGET_SM75
 
 template <OnecatKvCodec kCodec>
 OnecatStatus launch_paged_gqa_decode_2cta_impl(const OnecatPagedAttnDesc* desc,
                                                const __half* gate,
                                                bool& gate_applied,
-                                               cudaStream_t cu_stream) {
+                                               OnecatStream stream) {
+  const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   if (desc->head_dim != 256) {
     gate_applied = true;
     return onecat::paged_attn_detail::launch_paged_gqa_decode_generic<kCodec>(
@@ -1231,6 +1244,21 @@ OnecatStatus launch_paged_gqa_decode_2cta_impl(const OnecatPagedAttnDesc* desc,
   const int32_t gqa_ratio = desc->num_q_heads / desc->num_kv_heads;
   const int32_t max_group_queries = desc->max_q_len * gqa_ratio;
 
+#if defined(ONECAT_TARGET_SM75)
+  int cur_dev = 0;
+  int32_t sm_count = 0;
+  const OnecatStatus dev_status = onecat::detail::check_cuda(
+      cudaGetDevice(&cur_dev), "onecat_paged_attention(gqa_decode_2cta)");
+  if (dev_status != ONECAT_OK) return dev_status;
+  // The split count is chosen for speed, so it takes the SMs the launch runs
+  // on: the splits need not be co-resident, and the session's exec_sm_cap only
+  // says what captured graphs may be replayed on. The OnecatStream knows its
+  // partition, so a capture needs no query of the capturing CUDA stream.
+  const OnecatStatus sms_status =
+      onecat::comm::query_onecat_stream_run_sm_count(cur_dev, stream,
+                                                     &sm_count);
+  if (sms_status != ONECAT_OK) return sms_status;
+#else
   // High-Occupancy 2-CTA / 3-CTA Pipelined D=256 GQA Decode/Verify Path.
   static std::atomic<uint32_t> carveout_2cta_mask{0u};
   int cur_dev = 0;
@@ -1253,6 +1281,7 @@ OnecatStatus launch_paged_gqa_decode_2cta_impl(const OnecatPagedAttnDesc* desc,
     }
     carveout_2cta_mask.fetch_or(dev_bit, std::memory_order_relaxed);
   }
+#endif
 
   const int32_t gqa_bm =
       (max_group_queries <= 8)
@@ -1273,6 +1302,37 @@ OnecatStatus launch_paged_gqa_decode_2cta_impl(const OnecatPagedAttnDesc* desc,
   float* partial_lse = nullptr;
 
   if (desc->workspace != nullptr && desc->max_kv_len >= 64) {
+#if defined(ONECAT_TARGET_SM75)
+    constexpr int32_t max_splits_cap = 240;
+    const size_t split_bytes = static_cast<size_t>(base_rows) *
+                               (kHeadDim * sizeof(__half) + sizeof(float));
+    // 255 bytes align the second of the two partial arrays.
+    const size_t workspace_splits =
+        (desc->workspace_bytes > 255u && split_bytes > 0)
+            ? (desc->workspace_bytes - 255u) / split_bytes
+            : 0;
+    const size_t max_splits = std::min<size_t>(
+        {static_cast<size_t>(max_splits_cap),
+         static_cast<size_t>((desc->max_kv_len + 31) / 32), workspace_splits});
+    int32_t desired = onecat::sm75::paged_gqa_decode_2cta_splits(
+        base_ctas, base_rows, num_q_tiles, gqa_bm / 8,
+        kCodec != ONECAT_KV_FP16, desc->max_kv_len,
+        static_cast<int32_t>(max_splits), sm_count);
+    desired = onecat::sm75::paged_gqa_decode_2cta_window_splits(
+        desired,
+        onecat::sm75::paged_gqa_decode_2cta_keys(
+            desc->max_kv_len, desc->sliding_window, desc->max_q_len),
+        desc->max_kv_len);
+    // An aligned first key lengthens the range of a one-tile call: where its
+    // tiles are full, one split more holds them.
+    if (kCodec == ONECAT_KV_FP16 &&
+        desc->block_size == onecat::sm75::kOneTileKeyAlign &&
+        onecat::sm75::paged_gqa_decode_2cta_one_tile_align(
+            gqa_bm / 8, desc->num_seqs, desc->num_tokens, desc->max_kv_len,
+            desc->sliding_window, desc->block_size, desired) == 1) {
+      desired = std::min(desired + 1, static_cast<int32_t>(max_splits));
+    }
+#else
     // 1.0 exact GPU wave:
     //   - RT=4 (BM=32) & RT=6 (BM=48) all codecs: 80 CTAs (1 CTA/SM, Q-in-regs).
     //   - RT=1/2 (BM=8/16) INT8/FP8: 160 CTAs (2 CTAs/SM); FP16: 240 CTAs (3 CTAs/SM).
@@ -1286,6 +1346,7 @@ OnecatStatus launch_paged_gqa_decode_2cta_impl(const OnecatPagedAttnDesc* desc,
     constexpr int32_t max_splits_cap = 240;
     if (desired > max_splits_cap) desired = max_splits_cap;
     if (desired < 1) desired = 1;
+#endif
 
     while (desired > 1) {
       const size_t po_bytes =
@@ -1306,11 +1367,25 @@ OnecatStatus launch_paged_gqa_decode_2cta_impl(const OnecatPagedAttnDesc* desc,
   }
 
   const int32_t block_size_shift = compute_pow2_shift(desc->block_size);
+  OnecatStatus st = ONECAT_OK;
+  // The window whose splits the combine step counts: the kernel's.
+  int32_t combine_window = desc->sliding_window;
+#if defined(ONECAT_TARGET_SM75)
+  const int32_t one_tile_align =
+      kCodec == ONECAT_KV_FP16
+          ? onecat::sm75::paged_gqa_decode_2cta_one_tile_align(
+                gqa_bm / 8, desc->num_seqs, desc->num_tokens, desc->max_kv_len,
+                desc->sliding_window, desc->block_size, num_splits)
+          : 0;
+  combine_window += std::max(one_tile_align - 1, 0);
+  st = onecat::sm75::launch_paged_gqa_decode_2cta<kCodec>(
+      desc, gqa_bm / 8, num_q_tiles, gate, partial_o, partial_lse,
+      block_size_shift, num_splits, one_tile_align, cu_stream);
+#else
   const dim3 grid(
       static_cast<unsigned int>(desc->num_seqs * desc->num_kv_heads),
       static_cast<unsigned int>(num_q_tiles),
       static_cast<unsigned int>(num_splits));
-  OnecatStatus st = ONECAT_OK;
   if (gqa_bm == 48) {
     st = onecat::paged_attn_detail::launch_paged_gqa_decode_2cta_rt6<kCodec>(
         desc, gate, partial_o, partial_lse, grid, block_size_shift, num_splits,
@@ -1354,6 +1429,7 @@ OnecatStatus launch_paged_gqa_decode_2cta_impl(const OnecatPagedAttnDesc* desc,
     st = onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_paged_attention(gqa_decode_2cta)");
   }
+#endif
   if (st != ONECAT_OK) return st;
 
   gate_applied = true;
@@ -1363,7 +1439,7 @@ OnecatStatus launch_paged_gqa_decode_2cta_impl(const OnecatPagedAttnDesc* desc,
         partial_o, partial_lse, static_cast<__half*>(desc->output), gate,
         desc->num_tokens, desc->num_q_heads, kHeadDim, num_splits,
         desc->seq_lens, desc->query_start_loc, desc->num_seqs,
-        desc->num_kv_heads, desc->sliding_window, desc->is_causal, gqa_bm,
+        desc->num_kv_heads, combine_window, desc->is_causal, gqa_bm,
         combine_gz, cu_stream);
   }
   return ONECAT_OK;
@@ -1376,17 +1452,17 @@ namespace onecat::paged_attn_detail {
 OnecatStatus launch_paged_gqa_decode_2cta(const OnecatPagedAttnDesc* desc,
                                           const __half* gate,
                                           bool& gate_applied,
-                                          cudaStream_t cu_stream) {
+                                          OnecatStream stream) {
   switch (desc->kv_codec) {
     case ONECAT_KV_FP16:
       return launch_paged_gqa_decode_2cta_impl<ONECAT_KV_FP16>(
-          desc, gate, gate_applied, cu_stream);
+          desc, gate, gate_applied, stream);
     case ONECAT_KV_INT8_PER_TOKEN_HEAD:
       return launch_paged_gqa_decode_2cta_impl<ONECAT_KV_INT8_PER_TOKEN_HEAD>(
-          desc, gate, gate_applied, cu_stream);
+          desc, gate, gate_applied, stream);
     case ONECAT_KV_FP8_E4M3:
       return launch_paged_gqa_decode_2cta_impl<ONECAT_KV_FP8_E4M3>(
-          desc, gate, gate_applied, cu_stream);
+          desc, gate, gate_applied, stream);
     default:
       onecat::detail::set_last_error(
           "onecat_paged_attention: unsupported kv_codec");

@@ -4,6 +4,7 @@
 // RT=6 (BM=48, D=256) Unified 1-CTA/SM Q-in-Regs 2-Stage KV Single-Read GQA
 // Decode/Verify Kernel (FP16 / INT8 / FP8). Zero Torch/Python/getenv. lmem==0.
 
+#if !defined(ONECAT_TARGET_SM75)
 #include <atomic>
 #include <type_traits>
 
@@ -496,3 +497,4 @@ template OnecatStatus launch_paged_gqa_decode_2cta_rt6<ONECAT_KV_FP8_E4M3>(
     int32_t, cudaStream_t);
 
 }  // namespace onecat::paged_attn_detail
+#endif  // !ONECAT_TARGET_SM75
