@@ -27,9 +27,11 @@ OnecatStatus query_stream_sm_count(int32_t device_id, cudaStream_t cu_stream,
   using StreamGetGreenCtxFn = CUresult (*)(CUstream, CUgreenCtx*);
   using GreenCtxGetDevResourceFn =
       CUresult (*)(CUgreenCtx, CUdevResource*, CUdevResourceType);
+  using StreamGetIdFn = CUresult (*)(CUstream, unsigned long long*);
   struct GreenQueryApi {
     StreamGetGreenCtxFn stream_get_green_ctx = nullptr;
     GreenCtxGetDevResourceFn green_ctx_get_dev_resource = nullptr;
+    StreamGetIdFn stream_get_id = nullptr;
   };
   static std::once_flag once;
   static GreenQueryApi api;
@@ -44,20 +46,41 @@ OnecatStatus query_stream_sm_count(int32_t device_id, cudaStream_t cu_stream,
       api.green_ctx_get_dev_resource =
           reinterpret_cast<GreenCtxGetDevResourceFn>(
               dlsym(h, "cuGreenCtxGetDevResource"));
+      api.stream_get_id =
+          reinterpret_cast<StreamGetIdFn>(dlsym(h, "cuStreamGetId"));
     }
   });
   if (cu_stream != nullptr && api.stream_get_green_ctx != nullptr &&
-      api.green_ctx_get_dev_resource != nullptr) {
+      api.green_ctx_get_dev_resource != nullptr &&
+      api.stream_get_id != nullptr) {
     CUgreenCtx gctx = nullptr;
     if (api.stream_get_green_ctx(reinterpret_cast<CUstream>(cu_stream),
                                  &gctx) == CUDA_SUCCESS) {
       if (gctx != nullptr) {
+        // The resource query is the slow part (0.3 us) and a launcher asks on
+        // every call: each thread remembers the count of the last partition
+        // stream. The driver never reuses a stream id, unlike a handle, and a
+        // stream keeps its partition.
+        struct Known {
+          unsigned long long stream_id;
+          int32_t sms;  // 0: nothing remembered yet
+        };
+        static thread_local Known known{};
+        unsigned long long stream_id = 0;
+        const bool has_id =
+            api.stream_get_id(reinterpret_cast<CUstream>(cu_stream),
+                              &stream_id) == CUDA_SUCCESS;
+        if (has_id && known.sms > 0 && known.stream_id == stream_id) {
+          *out_sms = known.sms;
+          return ONECAT_OK;
+        }
         CUdevResource res{};
         if (api.green_ctx_get_dev_resource(gctx, &res,
                                            CU_DEV_RESOURCE_TYPE_SM) ==
                 CUDA_SUCCESS &&
             res.sm.smCount > 0u) {
           *out_sms = static_cast<int32_t>(res.sm.smCount);
+          if (has_id) known = {stream_id, *out_sms};
           return ONECAT_OK;
         }
         *out_sms = std::min<int32_t>(dev_sms, 16);

@@ -145,11 +145,91 @@ void test_v37_prefill_splits_follow_the_grid_schedule() {
   CHECK(v37_prefill_splits(256, 8192, 6, false, 8, 80) == 7, "equal CTAs fill idle SMs");
   // The last token of a causal row block reads one key more than those before it.
   CHECK(v37_prefill_splits(1604, 8193, 6, true, 8, 80) == 2, "a key past a tile counts");
+  // Row blocks are grouped by the tiles they read, each group ends at its last block.
+  CHECK(v37_prefill_splits(768, 16384, 6, true, 8, 80) == 7, "groups of equal row blocks");
   // The same query on other SM counts: 72 SMs take no split, 80 SMs take three.
   CHECK(v37_prefill_splits(1136, 4096, 8, true, 8, 80) == 3, "split for 80 SMs");
   CHECK(v37_prefill_splits(1136, 4096, 8, true, 8, 72) == 1, "split for 72 SMs");
   // 6 and 7 splits cost the same here.
   CHECK(v37_prefill_splits(4000, 31274, 8, false, 8, 80) == 6, "the smallest of equal costs");
+}
+
+// The launcher's variant remembers the last answer. Each step of the walk changes one argument or
+// none, so an argument missing from the comparison returns the answer of the step before.
+void test_v37_prefill_splits_of_launch_equals_the_function() {
+  using onecat::paged_attn_detail::v37_prefill_splits;
+  using onecat::paged_attn_detail::v37_prefill_splits_of_launch;
+  const int32_t values[6][4] = {{256, 1024, 1136, 4096}, {4096, 8192, 8193, 153600},
+                                {4, 6, 8, 12},           {0, 1, 0, 1},
+                                {2, 3, 4, 8},            {16, 48, 72, 80}};
+  std::mt19937 rng(11);
+  int32_t x[6];
+  for (int i = 0; i < 6; ++i) x[i] = values[i][0];
+  int changed_by[6] = {};  // steps on which the argument changed the split count
+  int wrong = 0;
+  int32_t before = 0;
+  for (int step = 0; step < 20000; ++step) {
+    const uint32_t field = rng() % 7u;  // 6: the same shape again
+    if (field < 6u) x[field] = values[field][rng() % 4u];
+    const int32_t want = v37_prefill_splits(x[0], x[1], x[2], x[3] != 0, x[4], x[5]);
+    if (v37_prefill_splits_of_launch(x[0], x[1], x[2], x[3] != 0, x[4], x[5]) != want) ++wrong;
+    if (field < 6u && step > 0 && want != before) ++changed_by[field];
+    before = want;
+  }
+  CHECK(wrong == 0, "the remembered split count is that of the shape asked for");
+  for (const int changes : changed_by) CHECK(changes > 0, "every argument matters in the walk");
+}
+
+// The SM count of a partition stream is remembered per stream: it must follow the stream when two
+// partitions are asked in turn and when a partition is destroyed and another one created.
+void test_sm_count_follows_the_partition(OnecatSession session, int device, int device_sms) {
+  bool supported = false;
+  CHECK(onecat_sm_partition_supported(device, nullptr, nullptr, &supported) == ONECAT_OK,
+        "onecat_sm_partition_supported");
+  if (!supported) {
+    std::printf("[SKIP] no SM partitions on device %d\n", device);
+    return;
+  }
+  const auto expect = [device](OnecatStream stream, int32_t want) {
+    int32_t sms = -1;
+    CHECK(onecat::comm::query_stream_sm_count(device, onecat::detail::unwrap_stream(stream),
+                                              &sms) == ONECAT_OK,
+          "query_stream_sm_count on a partition stream");
+    CHECK(sms == want, "query_stream_sm_count must return the count of its own stream");
+  };
+  const auto granted = [](OnecatSmPartition part) {
+    OnecatSmPartitionInfo info{};
+    CHECK(onecat_sm_partition_query(part, &info) == ONECAT_OK, "onecat_sm_partition_query");
+    CHECK(info.green_ctx_active, "the partition is a hardware partition");
+    return info.granted_sms;
+  };
+  const OnecatStream whole = onecat_session_compute_stream(session);
+
+  OnecatSmPartition primary = nullptr, remainder = nullptr;
+  CHECK(onecat_sm_partition_create_pair(session, 48, &primary, &remainder) == ONECAT_OK,
+        "onecat_sm_partition_create_pair");
+  if (primary == nullptr || remainder == nullptr) return;
+  CHECK(granted(primary) != granted(remainder), "the two partitions differ");
+  for (int i = 0; i < 3; ++i) {
+    for (OnecatSmPartition part : {primary, primary, remainder}) {
+      expect(onecat_sm_partition_stream(part), granted(part));
+    }
+    expect(whole, device_sms);
+  }
+  onecat_sm_partition_destroy(remainder);
+  onecat_sm_partition_destroy(primary);
+
+  for (const int32_t sms : {16, 48, 16, 48}) {
+    OnecatSmPartition part = nullptr;
+    CHECK(onecat_sm_partition_create(session, sms, &part) == ONECAT_OK,
+          "onecat_sm_partition_create");
+    if (part == nullptr) return;
+    const OnecatStream stream = onecat_sm_partition_stream(part);
+    expect(stream, granted(part));
+    expect(stream, granted(part));
+    onecat_sm_partition_destroy(part);
+  }
+  std::printf("device %d: the SM count follows the partition\n", device);
 }
 
 uint16_t bf16_bits(float value) {
@@ -279,6 +359,7 @@ void test_markov_multi_step(OnecatSession session) {
 
 int main() {
   test_v37_prefill_splits_follow_the_grid_schedule();
+  test_v37_prefill_splits_of_launch_equals_the_function();
   int32_t device_count = 0;
   if (onecat_device_count(&device_count) != ONECAT_OK || device_count <= 0) {
     std::printf("[SKIP] No CUDA GPU detected; skipping test_launch_validation.\n");
@@ -311,6 +392,7 @@ int main() {
               &session_stream_sms) == ONECAT_OK,
           "query_stream_sm_count on the session stream");
     CHECK(session_stream_sms == attr, "the session stream sees the whole SM count of its device");
+    test_sm_count_follows_the_partition(session, device, attr);
 
     // Verify exec_sm_cap clamping, reset, and fail-closed invalid arguments.
     OnecatStream comp = onecat_session_compute_stream(session);

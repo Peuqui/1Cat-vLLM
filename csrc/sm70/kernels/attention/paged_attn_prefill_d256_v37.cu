@@ -1004,15 +1004,19 @@ OnecatStatus try_launch_v37_prefill_d256_impl(const OnecatPagedAttnDesc* desc,
   const int32_t max_kv_splits = std::max<int32_t>(1, kv_tiles / 8);
   const int32_t max_sk = std::min<int32_t>({max_ws_splits, max_kv_splits, 8});
 
-  int device = 0;
-  OnecatStatus st = onecat::detail::check_cuda(
-      cudaGetDevice(&device), "onecat_paged_attention(prefill_d256_v37)");
-  if (st != ONECAT_OK) return st;
-  int32_t sms = 0;
-  st = onecat::comm::query_stream_sm_count(device, cu_stream, &sms);
-  if (st != ONECAT_OK) return st;
-  const int32_t split_k = onecat::paged_attn_detail::v37_prefill_splits(
-      q_len, kv_len, gqa_ratio, desc->is_causal, max_sk, sms);
+  OnecatStatus st = ONECAT_OK;
+  int32_t split_k = 1;
+  if (max_sk > 1) {
+    int device = 0;
+    st = onecat::detail::check_cuda(cudaGetDevice(&device),
+                                    "onecat_paged_attention(prefill_d256_v37)");
+    if (st != ONECAT_OK) return st;
+    int32_t sms = 0;
+    st = onecat::comm::query_stream_sm_count(device, cu_stream, &sms);
+    if (st != ONECAT_OK) return st;
+    split_k = onecat::paged_attn_detail::v37_prefill_splits_of_launch(
+        q_len, kv_len, gqa_ratio, desc->is_causal, max_sk, sms);
+  }
 
 #if !defined(ONECAT_TARGET_SM75)
   st = ensure_v37_fa2_smem_attr<kCodec>();

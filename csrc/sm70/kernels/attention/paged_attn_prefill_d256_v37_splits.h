@@ -80,26 +80,42 @@ inline int32_t v37_prefill_splits(int32_t q_len, int32_t kv_len,
     int32_t tiles;
     int32_t blocks;
   };
-  // Both keep their memory between calls: one launch per layer allocates nothing.
+  // Both keep their memory between calls.
   static thread_local std::vector<Run> runs;
   static thread_local V37SmSchedule schedule;
   runs.clear();
-  for (int32_t m = m_tiles - 1; m >= 0; --m) {
+  for (int32_t m = m_tiles - 1; m >= 0;) {
     const int32_t last_row = std::min(m * 128 + 127, m_rows - 1);
     const int32_t keys =
         is_causal ? kv_len - q_len + last_row / gqa_ratio + 1 : kv_len;
     const int32_t tiles = (keys + 127) >> 7;
-    if (!runs.empty() && runs.back().tiles == tiles) {
-      ++runs.back().blocks;
-    } else {
-      runs.push_back({tiles, 1});
-    }
+    // The first row block whose last token still reads a key of the last tile.
+    const int32_t first =
+        is_causal ? std::clamp(
+                        (gqa_ratio * ((tiles - 1) * 128 - (kv_len - q_len))) >> 7,
+                        0, m)
+                  : 0;
+    runs.push_back({tiles, m - first + 1});
+    m = first - 1;
   }
 
   int32_t split_k = 1;
   double best_cost = 0.0;
   for (int32_t sk = 1; sk <= max_splits; ++sk) {
     const int32_t per_split = (kv_tiles + sk - 1) / sk;
+    const double combine = kV37CombineTiles * sk * m_tiles;
+    // The grid takes at least as long as its longest CTA and as its work spread
+    // evenly over the SMs: a split count that loses even so needs no schedule.
+    if (sk > 1) {
+      double work = 0.0;
+      for (const Run& run : runs) {
+        const int32_t ctas = (run.tiles + per_split - 1) / per_split * run.blocks;
+        work += run.tiles * run.blocks + kV37CtaOverheadTiles * ctas;
+      }
+      const double longest =
+          std::min(runs.front().tiles, per_split) + kV37CtaOverheadTiles;
+      if (std::max(longest, work / sms) + combine >= best_cost) continue;
+    }
     schedule.reset(sms);
     int32_t blocks = 0;  // consecutive CTAs with `length` KV tiles each
     int32_t length = 0;
@@ -116,13 +132,35 @@ inline int32_t v37_prefill_splits(int32_t q_len, int32_t kv_len,
       }
     }
     schedule.run(blocks, length + kV37CtaOverheadTiles);
-    const double cost = schedule.end() + kV37CombineTiles * sk * m_tiles;
+    const double cost = schedule.end() + combine;
     if (sk == 1 || cost < best_cost) {
       best_cost = cost;
       split_k = sk;
     }
   }
   return split_k;
+}
+
+// v37_prefill_splits for a launch. Every layer of a prefill launches the same
+// shape, so each thread remembers its last answer.
+inline int32_t v37_prefill_splits_of_launch(int32_t q_len, int32_t kv_len,
+                                            int32_t gqa_ratio, bool is_causal,
+                                            int32_t max_splits, int32_t sms) {
+  struct Shape {
+    int32_t q_len, kv_len, gqa_ratio;
+    bool is_causal;
+    int32_t max_splits, sms;
+    bool operator==(const Shape&) const = default;
+  };
+  static thread_local Shape last{};  // no launch has a q_len of 0
+  static thread_local int32_t splits = 0;
+  const Shape shape{q_len, kv_len, gqa_ratio, is_causal, max_splits, sms};
+  if (!(shape == last)) {
+    splits = v37_prefill_splits(q_len, kv_len, gqa_ratio, is_causal, max_splits,
+                                sms);
+    last = shape;
+  }
+  return splits;
 }
 
 }  // namespace onecat::paged_attn_detail
