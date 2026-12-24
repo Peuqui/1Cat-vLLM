@@ -4,6 +4,7 @@
 // W4A16/W8A16 (AWQ/GPTQ QPN) & FP16/BF16 Dense Projections (M = 17..512).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero getenv(). lmem == 0.
 
+#include "dense_fp16_tiled_sm75.h"
 #include "dense_tiled_hmma.cuh"
 
 namespace onecat::sm70::dense_detail {
@@ -34,6 +35,20 @@ OnecatStatus launch_wna16_bf16_tiled_hmma(
         fuse_silu_mul, m, n_out, k, cu_stream);
   }
   if (weight_dtype == ONECAT_DTYPE_FP16) {
+#if defined(ONECAT_TARGET_SM75)
+    // Turing: the native mma.m16n8k8 kernel for FP16 outputs without a fused epilogue, except where
+    // fp16_tiled_plan keeps the kernel below.
+    if (!fuse_silu_mul && push_world != 2 && push_world != 4) {
+      onecat::sm75::Fp16TiledPlan plan;
+      const OnecatStatus status = onecat::sm75::fp16_tiled_plan(
+          m, n_out, k, workspace, workspace_bytes, &plan);
+      if (status != ONECAT_OK) return status;
+      if (plan.tokens != 0) {
+        return onecat::sm75::launch_fp16_tiled(a_fp16, mw, mo, workspace, plan, m,
+                                               n_out, k, cu_stream);
+      }
+    }
+#endif
     return launch_dense_tiled_hmma_typed<wload::Fp16Tag>(
         a_fp16, mw, mo, out_k16, workspace, workspace_bytes, mb, push_world,
         fuse_silu_mul, m, n_out, k, cu_stream);

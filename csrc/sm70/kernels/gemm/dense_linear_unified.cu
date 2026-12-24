@@ -291,6 +291,15 @@ OnecatStatus launch_dense_splitk_reduce(
     }
     return check_kernel_launch("dense_splitk_reduce_epilogue_kernel");
   };
+#if defined(ONECAT_TARGET_SM75)
+  // Slice counts of the Turing kernels only (fp16_tiled_plan_for).
+  if (sk == 9) {
+    return launch_sk(std::integral_constant<int, 9>{});
+  }
+  if (sk == 6) {
+    return launch_sk(std::integral_constant<int, 6>{});
+  }
+#endif
   if (sk == 8) {
     return launch_sk(std::integral_constant<int, 8>{});
   }
