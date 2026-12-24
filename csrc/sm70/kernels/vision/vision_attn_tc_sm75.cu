@@ -16,6 +16,7 @@
 #include "kernels/vision/vision_attn_tc.h"
 
 #include "kernels/attention/paged_attn_common.cuh"
+#include "kernels/common/ldmatrix_sm75.cuh"
 #include "kernels/common/mma_sm75.cuh"
 #include "kernels/vision/vision_common.cuh"
 

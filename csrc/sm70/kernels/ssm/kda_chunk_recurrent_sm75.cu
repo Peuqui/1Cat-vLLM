@@ -30,6 +30,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python headers. Zero env lookups. lmem == 0.
 
 #include "kernels/common/func_attr_once.hpp"
+#include "kernels/common/ldmatrix_sm75.cuh"
 #include "kernels/common/mma_sm75.cuh"
 #include "kernels/common/target_arch.hpp"
 #include "kernels/ssm/kda_chunk_recurrent_sm75.h"
