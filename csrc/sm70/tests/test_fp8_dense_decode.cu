@@ -623,7 +623,14 @@ const Shape kShapes[] = {
     {"N 2560, K 96 below block_k", 2560, 96, 128, 128, false, true},
     {"N 2330, K 48, 32x32", 2330, 48, 32, 32, false, true},
     {"N 2305, K 16", 2305, 16, 128, 128, true, true},
-    // 72 SMs: two tiles per SM (the GEMV of the Turing library) and one more.
+    // 72 SMs: one tile per SM and one more (8 and 4 warps on Turing), two per
+    // SM from K 2048 on, and two per SM below that K (the GEMV of the Turing
+    // library).
+    {"N 1152, K 2048", 1152, 2048, 128, 128, false, true},
+    {"N 1153, K 2048", 1153, 2048, 128, 128, false, true},
+    {"N 2304, K 2048", 2304, 2048, 128, 128, false, true},
+    {"N 2048, K 1920", 2048, 1920, 128, 128, false, true},
+    // Two tiles per SM and one more, below K 2048.
     {"N 2304, K 512", 2304, 512, 128, 128, false, true},
     {"N 2305, K 512", 2305, 512, 128, 128, false, true},
     // K or scale blocks the tensor cores do not read: the CUDA-core GEMV, at

@@ -20,8 +20,8 @@
 //       written behind the output, nothing used from behind the scales, and an
 //       input off a 16-byte boundary
 //   T4  a row has the same bytes at every M from 2 on (2 to 16, 17 and 35);
-//       the weights the tensor-core GEMM serves take it: their one-row call,
-//       which the CUDA-core GEMV sums in its own order, differs somewhere
+//       the weights the tensor-core GEMM serves take it: their output differs
+//       somewhere from that of the CUDA-core GEMV, which sums in its own order
 //   T5  argument checks (block shape, k % 32)
 //
 // `test_fp8_mx32 --bench` prints the per-call microbenchmark FP32 scales
@@ -595,17 +595,22 @@ void test_edges(const Ctx& c) {
 
 // The rows of an M = 16 call against calls of their first and of their last M
 // rows, for every M from 2 to 15, and against the first rows of calls of 17 and
-// 35 rows. One row alone runs on the CUDA-core GEMV, which sums the K products
-// in another order: where the tensor-core GEMM serves the weight, some outputs
-// of one-row calls differ from the rows of the M = 16 call, and nowhere else.
+// 35 rows. The CUDA-core GEMV sums the K products in another order than the
+// tensor-core GEMM: where the latter serves the weight, some outputs of the
+// M = 16 call differ from the same call on the GEMV, and nowhere else.
 void test_row_invariance(const Ctx& c) {
   constexpr int kRows = 16;
-  constexpr int kOneRowCalls = 4;
+  constexpr size_t kGemvCodesPad = 8;
   const Shape shapes[] = {{"kda_qkv half", 3 * 4096, 4096},
                           {"kda_o half", 4096, 4096},
                           {"kda_o quarter", 2048, 4096},
                           {"full waves of 80 SMs", 5113, 2048},
-                          {"N 1001, K off the step", 1001, 4128}};
+                          {"N 1001, K off the step", 1001, 4128},
+                          // 73 and 128 tiles of 16 rows: between one and two
+                          // per SM of 72, on the tensor cores from K 2048 on.
+                          {"N 1153, one tile past 72 SMs", 1153, 2048},
+                          {"N 2048, K 2048", 2048, 2048},
+                          {"N 2048, K 1920 (below K 2048)", 2048, 1920}};
   uint64_t seed = 7000;
   for (const Shape& s : shapes) {
     const Weight w = make_weight(c, s.n, s.k, seed += 7);
@@ -650,27 +655,26 @@ void test_row_invariance(const Ctx& c) {
     std::printf("[%s] %-46s %zu outputs the same at M = 2..16, 17, 35\n",
                 diff == 0 ? " OK " : "FAIL", s.name, compared);
 
+    // The same call on codes 8 bytes behind a 16-byte boundary, which the
+    // tensor cores refuse and the vectorised GEMV reads as the aligned codes.
+    const Weight behind = make_weight(c, s.n, s.k, seed, kGemvCodesPad);
+    a.m = kRows;
+    a.input = &d_all;
+    a.code_pad = kGemvCodesPad;
+    const auto gemv = run_guarded(c, behind, true, a, s.name);
     size_t other_order = 0;
-    for (int row = 0; row < kOneRowCalls; ++row) {
-      const auto begin = input.begin() + static_cast<size_t>(row) * s.k;
-      DevBuf d_in = make_dev(c, std::vector<__half>(begin, begin + s.k));
-      a.m = 1;
-      a.input = &d_in;
-      const auto one = run_guarded(c, w, true, a, s.name);
-      for (size_t i = 0; i < one.size(); ++i) {
-        other_order += std::memcmp(&one[i], &all[static_cast<size_t>(row) * s.n + i],
-                                   sizeof(__half)) != 0;
-      }
+    for (size_t i = 0; i < all.size(); ++i) {
+      other_order += std::memcmp(&gemv[i], &all[i], sizeof(__half)) != 0;
     }
     const bool tensor_cores = fp8_tc_sizes_served(2, s.k, kBlockK) &&
                               fp8_tc_weight_served(s.n, s.k, c.sm_count);
     const bool routed = tensor_cores == (other_order != 0);
-    EXPECT(routed, "%s: the rule gives %s, %zu outputs of one-row calls differ",
+    EXPECT(routed, "%s: the rule gives %s, %zu outputs differ from the GEMV",
            s.name, tensor_cores ? "the tensor cores" : "the GEMV", other_order);
-    std::printf("[%s] %-46s %s: %zu of %zu outputs of one-row calls differ\n",
+    std::printf("[%s] %-46s %s: %zu of %zu outputs differ from the GEMV\n",
                 routed ? " OK " : "FAIL", s.name,
                 tensor_cores ? "tensor cores" : "GEMV", other_order,
-                static_cast<size_t>(kOneRowCalls) * s.n);
+                all.size());
   }
 }
 
