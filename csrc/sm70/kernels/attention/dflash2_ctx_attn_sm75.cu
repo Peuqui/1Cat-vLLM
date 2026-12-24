@@ -18,6 +18,7 @@
 
 #include "dflash2_ctx_attn_sm75.h"
 
+#include "../common/ldmatrix_sm75.cuh"
 #include "../common/mma_sm75.cuh"
 
 namespace {
