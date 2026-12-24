@@ -18,6 +18,7 @@
 #include <cfloat>
 
 #include "../common/func_attr_once.hpp"
+#include "../common/ldmatrix_sm75.cuh"
 #include "../common/mma_sm75.cuh"
 #include "paged_attn_prefill_d256_v37_common.cuh"
 
