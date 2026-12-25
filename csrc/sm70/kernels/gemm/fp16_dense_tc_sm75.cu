@@ -308,6 +308,29 @@ static_assert(fp16_tc_rows_launch_groups_sm75(13, 9) == 7);
 static_assert(select_fp16_tc_rows_warps_sm75(3 * 13, 16, 12, 72) == 12);
 static_assert(select_fp16_tc_rows_warps_sm75(3 * 38, 16, 12, 72) == 8);
 
+namespace {
+
+// Launch of a call with K split over `slices` CTAs per tile. `slice_sums` holds tiles * slices *
+// kTcTileElems floats, `slices_done` one zeroed counter per tile.
+OnecatStatus launch_fp16_tc_splitk_kernel_sm75(const OnecatGemmFp16Desc* desc, int slices,
+                                               float* slice_sums, unsigned int* slices_done,
+                                               cudaStream_t stream) {
+  const dim3 grid(static_cast<unsigned>(onecat::sm70::ceil_div(desc->n, kTcRowTile)),
+                  static_cast<unsigned>(slices));
+  const auto* weight = static_cast<const half*>(desc->b);
+  const auto* input = static_cast<const half*>(desc->a);
+  if (desc->out_fp32) {
+    fp16_tc_splitk_kernel_sm75<true><<<grid, kTcSplitWarps * 32, 0, stream>>>(
+        weight, input, desc->c, slice_sums, slices_done, desc->m, desc->n, desc->k, desc->alpha);
+  } else {
+    fp16_tc_splitk_kernel_sm75<false><<<grid, kTcSplitWarps * 32, 0, stream>>>(
+        weight, input, desc->c, slice_sums, slices_done, desc->m, desc->n, desc->k, desc->alpha);
+  }
+  return onecat::sm70::check_kernel_launch("fp16_tc_splitk_kernel_sm75");
+}
+
+}  // namespace
+
 OnecatStatus launch_fp16_tc_decode(OnecatSession sess, const OnecatGemmFp16Desc* desc,
                                    cudaStream_t stream) {
   cudaError_t err = cudaSuccess;

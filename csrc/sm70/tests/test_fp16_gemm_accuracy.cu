@@ -108,6 +108,16 @@ const Shape kShapes[] = {
     {"vit mlp up", 4304, 1152, false, 1.0f, 0.0f},
     {"kda bfg_a accumulate", 320, 4096, false, 1.0f, 1.0f},
     {"dsv4 compressor accumulate", 512, 5120, false, 1.0f, 1.0f},
+    // Two to four tiles per SM of the RTX 8000: every CTA shape of
+    // select_fp16_tc_m8_band_shape_sm75, with and without c; K 1792 is 28 windows, which leaves a
+    // round of two-window steps not full.
+    {"m8 band, wq_b accumulate", 4096, 1536, false, 0.5f, 1.0f},
+    {"m8 band, K 1792", 4096, 1792, false, 0.5f, 0.0f},
+    {"m8 band, K 1792 accumulate", 4096, 1792, false, 1.0f, 1.0f},
+    {"m8 band, one window", 2368, 1600, false, 0.5f, 0.0f},
+    {"m8 band, one window accumulate", 2368, 1600, false, 1.0f, 1.0f},
+    {"m8 band, K 2048", 4096, 2048, false, 0.5f, 0.0f},
+    {"m8 band, K 2048 accumulate", 4096, 2048, false, 1.0f, 1.0f},
 };
 
 constexpr int kRows[] = {2, 5, 7, 8, 9, 16, 64, 512};

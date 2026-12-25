@@ -18,6 +18,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups.
 
 #include "kernels/gemm/fp16_dense_tc.h"
+#include "runtime/internal.hpp"
 #include "onecat/ops.h"
 #include "onecat/runtime.h"
 #include "onecat/types.h"
@@ -224,6 +225,113 @@ bool check_shape(const Ctx& c, const Shape& s, std::mt19937_64& rng) {
   return rows_on_tensor_cores;
 }
 
+#if defined(ONECAT_TARGET_SM75)
+
+// Turing, the band of tc_m8_band_sm75: its calls of 2..8 rows launch the band's kernel in the CTA
+// shape of their N, K and SM count (one CTA per 16-row tile, the four partial sums of a fragment
+// per warp in shared memory, which the m8 HMMA kernel does not have in this size), and a row has
+// the same bits at any of those row counts.
+constexpr int kBandRows = 8;
+constexpr int kBandParts[] = {2, 3, 5, 7};
+struct BandShape {
+  const char* name;
+  int n, k;
+};
+// On 72 SMs: two windows per step (with and without a round that is not full), one window and two
+// warps (K = 2048).
+const BandShape kBandShapes[] = {
+    {"m8 band, wq_b", 4096, 1536},
+    {"m8 band, K 1792", 4096, 1792},
+    {"m8 band, one window", 2368, 1600},
+    {"m8 band, K 2048", 4096, 2048},
+};
+
+// The one kernel the call launches, read from a graph of the call.
+cudaKernelNodeParams launched_kernel(const Ctx& c, const OnecatGemmFp16Desc& desc) {
+  const cudaStream_t stream = onecat::detail::unwrap_stream(c.stream);
+  cudaGraph_t graph = nullptr;
+  cudaGraphNode_t node = nullptr;
+  cudaKernelNodeParams params{};
+  size_t nodes = 0;
+  cudaError_t err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+  if (err == cudaSuccess) {
+    MUST_OK(onecat_gemm_fp16(c.sess, &desc, c.stream));
+    err = cudaStreamEndCapture(stream, &graph);
+  }
+  if (err == cudaSuccess) err = cudaGraphGetNodes(graph, nullptr, &nodes);
+  if (err == cudaSuccess && nodes == 1) err = cudaGraphGetNodes(graph, &node, &nodes);
+  if (err == cudaSuccess && nodes == 1) err = cudaGraphKernelNodeGetParams(node, &params);
+  if (err != cudaSuccess || nodes != 1) {
+    std::fprintf(stderr, "[FAIL] graph of a call: %s, %zu nodes\n", cudaGetErrorString(err), nodes);
+    std::exit(2);
+  }
+  cudaGraphDestroy(graph);
+  return params;
+}
+
+void check_m8_band(const Ctx& c, const BandShape& s, int sm_count, std::mt19937_64& rng) {
+  using onecat::sm70::fp16_detail::Fp16TcM8BandShapeSm75;
+  using onecat::sm70::fp16_detail::kTcRowTile;
+  const int tiles = s.n / kTcRowTile;
+  if (!onecat::sm70::fp16_detail::tc_m8_band_sm75(tiles, s.k, sm_count)) {
+    std::printf("%-40s N=%-5d K=%-5d not in the band of %d SMs: skipped\n", s.name, s.n, s.k,
+                sm_count);
+    return;
+  }
+  const size_t weights = static_cast<size_t>(s.n) * s.k;
+  const size_t inputs = static_cast<size_t>(kBandRows) * s.k;
+  const size_t outputs = static_cast<size_t>(kBandRows) * s.n;
+  std::normal_distribution<float> w_dist(0.0f, 1.0f / std::sqrt(static_cast<float>(s.k)));
+  std::normal_distribution<float> x_dist(0.0f, 1.0f);
+  std::vector<__half> w(weights), x(inputs), c0(outputs);
+  for (auto& v : w) v = __float2half_rn(w_dist(rng));
+  for (auto& v : x) v = __float2half_rn(x_dist(rng));
+  for (auto& v : c0) v = __float2half_rn(x_dist(rng));
+
+  DevBuf d_w(c.sess, weights * sizeof(__half));
+  DevBuf d_x(c.sess, inputs * sizeof(__half));
+  DevBuf d_out(c.sess, outputs * sizeof(__half) + kGuardBytes);
+  MUST_OK(onecat_memcpy_h2d_async(d_w.ptr, w.data(), weights * sizeof(__half), c.stream));
+  MUST_OK(onecat_memcpy_h2d_async(d_x.ptr, x.data(), inputs * sizeof(__half), c.stream));
+  MUST_OK(onecat_stream_sync(c.stream));
+  const Shape shape{s.name, s.n, s.k, false};
+  for (const float beta : {0.0f, 1.0f}) {
+    OnecatGemmFp16Desc desc =
+        make_desc(shape, d_w.ptr, static_cast<const __half*>(d_x.ptr), d_out.ptr, kBandRows);
+    desc.beta = beta;
+    const Fp16TcM8BandShapeSm75 cta =
+        onecat::sm70::fp16_detail::select_fp16_tc_m8_band_shape_sm75(tiles, s.k, sm_count);
+    const cudaKernelNodeParams node = launched_kernel(c, desc);
+    cudaFuncAttributes attributes{};
+    if (cudaFuncGetAttributes(&attributes, node.func) != cudaSuccess) {
+      std::fprintf(stderr, "[FAIL] cudaFuncGetAttributes of the launched kernel\n");
+      std::exit(2);
+    }
+    const bool launched = static_cast<int>(node.blockDim.x) == cta.warps * 32 &&
+                          static_cast<int>(node.gridDim.x) == tiles &&
+                          attributes.sharedSizeBytes == cta.warps * 4 * 32 * sizeof(float);
+    std::printf("%-40s N=%-5d K=%-5d beta %.0f  %u CTAs of %u threads, %zu B shared  %s\n", s.name,
+                s.n, s.k, beta, node.gridDim.x, node.blockDim.x, attributes.sharedSizeBytes,
+                launched ? "ok" : "FAIL");
+    if (!launched) ++g_failures;
+    // Each call starts from the same c.
+    const auto call = [&](int m) {
+      MUST_OK(onecat_memcpy_h2d_async(d_out.ptr, c0.data(), outputs * sizeof(__half), c.stream));
+      desc.m = m;
+      return run(c, desc);
+    };
+    const std::vector<uint8_t> reference = call(kBandRows);
+    for (const int m : kBandParts) {
+      const size_t differing = differing_elements(shape, call(m), reference, 0, m);
+      std::printf("    rows from the first     M=%-4d %7zu elements differ from M=%d  %s\n", m,
+                  differing, kBandRows, differing == 0 ? "ok" : "FAIL");
+      if (differing != 0) ++g_failures;
+    }
+  }
+}
+
+#endif  // ONECAT_TARGET_SM75
+
 }  // namespace
 
 int main() {
@@ -243,6 +351,15 @@ int main() {
   std::mt19937_64 rng(0x5EED);
   int shapes_on_tensor_cores = 0;
   for (const Shape& s : kShapes) shapes_on_tensor_cores += check_shape(c, s, rng) ? 1 : 0;
+#if defined(ONECAT_TARGET_SM75)
+  cudaError_t err = cudaSuccess;
+  const int sm_count = onecat::sm70::fp16_detail::fp16_tc_sm_count_of_current_device(&err);
+  if (err != cudaSuccess) {
+    std::fprintf(stderr, "SM count of the device: %s\n", cudaGetErrorString(err));
+    return 1;
+  }
+  for (const BandShape& s : kBandShapes) check_m8_band(c, s, sm_count, rng);
+#endif
   onecat_session_sync(c.sess);
   onecat_session_destroy(c.sess);
   // Turing serves the narrow shapes of the list with tensor cores at any number of rows; a build

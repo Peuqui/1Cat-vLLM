@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // The kernel of the FP16 tensor-core decode GEMM on Turing (design: fp16_dense_tc.h), with the CTA
-// shape as template parameters. Included by fp16_dense_tc_sm75.cu (the launches).
+// shape as template parameters. Included by fp16_dense_tc_sm75.cu (the launches) and, for the
+// walk over the K windows and one warp's products, by fp16_dense_tc_m8_band_sm75.cu.
 // STRICT HYGIENE: Zero Torch / Python / getenv. lmem == 0.
 //
 // Turing fragment mapping (mma.m16n8k8, helpers: ../common/mma_sm75.cuh): the weights are the
@@ -37,13 +38,48 @@ __device__ __forceinline__ void mma_k16_sm75(float (&acc)[4], const uint4 w_lo, 
   onecat::sm75::mma_m16n8k8_f16_f32(acc, w_lo.w, w_hi.w, x.w);
 }
 
-// The partial sums of one warp into the CTA's `partials[warp]`: the 16-row tile from `row0` times
-// the eight tokens over the K windows `first`, `first + stride`, ... below `end`, each step
-// kWindowsPerStep consecutive windows (the windows a warp loads before it computes: the
-// memory-level parallelism of the weight stream).
-template <int kWindowsPerStep>
-__device__ __forceinline__ void tc_warp_partials_sm75(
-    float (&partials)[kTcTokenGroup][kTcRowTile + 1], const half* __restrict__ weight,
+// Windows a warp keeps in flight, or kTcLoadPerStep: it loads the windows of a step, then
+// computes them.
+inline constexpr int kTcLoadPerStep = 0;
+
+// Walks the K windows of one chain in the order of the load steps (kWindowsPerStep consecutive
+// windows from `first`, then from `first + stride`, ... below `end`) with kInFlight of them in
+// flight: `load(slot, window)` starts the loads of a window, `multiply(slot)` uses them, and the
+// slot takes the next window at once.
+template <int kWindowsPerStep, int kInFlight, class Load, class Multiply>
+__device__ __forceinline__ void tc_roll_windows_sm75(int first, int end, int stride, Load load,
+                                                     Multiply multiply) {
+  // The j-th window of the chain.
+  const auto window_at = [&](int j) {
+    return first + (j / kWindowsPerStep) * stride + j % kWindowsPerStep;
+  };
+#pragma unroll
+  for (int slot = 0; slot < kInFlight; ++slot) {
+    if (window_at(slot) < end) load(slot, window_at(slot));
+  }
+  for (int j0 = 0; window_at(j0) < end; j0 += kInFlight) {
+#pragma unroll
+    for (int slot = 0; slot < kInFlight; ++slot) {
+      if (window_at(j0 + slot) < end) {
+        multiply(slot);
+        const int next = window_at(j0 + slot + kInFlight);
+        if (next < end) load(slot, next);
+      }
+    }
+  }
+}
+
+// Adds one warp's products to its accumulators: the 16-row tile from `row0` times the eight tokens
+// over the K windows `first`, `first + stride`, ... below `end`, each step kWindowsPerStep
+// consecutive windows. With kTcLoadPerStep the windows of a step are the ones a warp loads before
+// it computes (the memory-level parallelism of the weight stream), else kInFlight are in flight.
+// Both add the windows in the same order: the sums are the same bits.
+// Two accumulators (the two 16-byte loads of a window) so consecutive MMAs do not wait for each
+// other. Their C fragment: c0, c1 = rows g, tokens 2t, 2t + 1; c2, c3 = the same tokens of row
+// g + 8.
+template <int kWindowsPerStep, int kInFlight>
+__device__ __forceinline__ void tc_warp_accumulate_sm75(
+    float (&acc_a)[4], float (&acc_b)[4], const half* __restrict__ weight,
     const half* __restrict__ input, int m, int n, int k, int row0, int lane, int first, int end,
     int stride) {
   const int g = lane >> 2;
@@ -60,35 +96,61 @@ __device__ __forceinline__ void tc_warp_partials_sm75(
   const uint4* x_ptr =
       reinterpret_cast<const uint4*>(input + static_cast<size_t>(token) * k) + 2 * t;
 
-  // Two accumulators (the two 16-byte loads of a window) so consecutive MMAs do not wait for each
-  // other.
-  float acc_a[4] = {0.f, 0.f, 0.f, 0.f};
-  float acc_b[4] = {0.f, 0.f, 0.f, 0.f};
-  for (int window0 = first; window0 < end; window0 += stride) {
-    uint4 w_lo[kWindowsPerStep][2], w_hi[kWindowsPerStep][2], xv[kWindowsPerStep][2];
+  if constexpr (kInFlight != kTcLoadPerStep) {
+    uint4 w_lo[kInFlight][2], w_hi[kInFlight][2], xv[kInFlight][2];
+    tc_roll_windows_sm75<kWindowsPerStep, kInFlight>(
+        first, end, stride,
+        [&](int slot, int window) {
+          w_lo[slot][0] = __ldcs(w_lo_ptr + 8 * window);
+          w_lo[slot][1] = __ldcs(w_lo_ptr + 8 * window + 1);
+          w_hi[slot][0] = __ldcs(w_hi_ptr + 8 * window);
+          w_hi[slot][1] = __ldcs(w_hi_ptr + 8 * window + 1);
+          xv[slot][0] = __ldg(x_ptr + 8 * window);
+          xv[slot][1] = __ldg(x_ptr + 8 * window + 1);
+        },
+        [&](int slot) {
+          mma_k16_sm75(acc_a, w_lo[slot][0], w_hi[slot][0], xv[slot][0]);
+          mma_k16_sm75(acc_b, w_lo[slot][1], w_hi[slot][1], xv[slot][1]);
+        });
+  } else {
+    for (int window0 = first; window0 < end; window0 += stride) {
+      uint4 w_lo[kWindowsPerStep][2], w_hi[kWindowsPerStep][2], xv[kWindowsPerStep][2];
 #pragma unroll
-    for (int u = 0; u < kWindowsPerStep; ++u) {
-      const int window = window0 + u;
-      if (window < end) {
-        w_lo[u][0] = __ldcs(w_lo_ptr + 8 * window);
-        w_lo[u][1] = __ldcs(w_lo_ptr + 8 * window + 1);
-        w_hi[u][0] = __ldcs(w_hi_ptr + 8 * window);
-        w_hi[u][1] = __ldcs(w_hi_ptr + 8 * window + 1);
-        xv[u][0] = __ldg(x_ptr + 8 * window);
-        xv[u][1] = __ldg(x_ptr + 8 * window + 1);
-      } else {
-        w_lo[u][0] = w_lo[u][1] = w_hi[u][0] = w_hi[u][1] = make_uint4(0, 0, 0, 0);
-        xv[u][0] = xv[u][1] = make_uint4(0, 0, 0, 0);
+      for (int u = 0; u < kWindowsPerStep; ++u) {
+        const int window = window0 + u;
+        if (window < end) {
+          w_lo[u][0] = __ldcs(w_lo_ptr + 8 * window);
+          w_lo[u][1] = __ldcs(w_lo_ptr + 8 * window + 1);
+          w_hi[u][0] = __ldcs(w_hi_ptr + 8 * window);
+          w_hi[u][1] = __ldcs(w_hi_ptr + 8 * window + 1);
+          xv[u][0] = __ldg(x_ptr + 8 * window);
+          xv[u][1] = __ldg(x_ptr + 8 * window + 1);
+        } else {
+          w_lo[u][0] = w_lo[u][1] = w_hi[u][0] = w_hi[u][1] = make_uint4(0, 0, 0, 0);
+          xv[u][0] = xv[u][1] = make_uint4(0, 0, 0, 0);
+        }
+      }
+#pragma unroll
+      for (int u = 0; u < kWindowsPerStep; ++u) {
+        mma_k16_sm75(acc_a, w_lo[u][0], w_hi[u][0], xv[u][0]);
+        mma_k16_sm75(acc_b, w_lo[u][1], w_hi[u][1], xv[u][1]);
       }
     }
-#pragma unroll
-    for (int u = 0; u < kWindowsPerStep; ++u) {
-      mma_k16_sm75(acc_a, w_lo[u][0], w_hi[u][0], xv[u][0]);
-      mma_k16_sm75(acc_b, w_lo[u][1], w_hi[u][1], xv[u][1]);
-    }
   }
+}
 
-  // C fragment: c0, c1 = rows g, tokens 2t, 2t + 1; c2, c3 = the same tokens of row g + 8.
+// The partial sums of one warp into the CTA's `partials[warp]` (tc_warp_accumulate_sm75).
+template <int kWindowsPerStep>
+__device__ __forceinline__ void tc_warp_partials_sm75(
+    float (&partials)[kTcTokenGroup][kTcRowTile + 1], const half* __restrict__ weight,
+    const half* __restrict__ input, int m, int n, int k, int row0, int lane, int first, int end,
+    int stride) {
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  float acc_a[4] = {0.f, 0.f, 0.f, 0.f};
+  float acc_b[4] = {0.f, 0.f, 0.f, 0.f};
+  tc_warp_accumulate_sm75<kWindowsPerStep, kTcLoadPerStep>(
+      acc_a, acc_b, weight, input, m, n, k, row0, lane, first, end, stride);
   partials[2 * t][g] = acc_a[0] + acc_b[0];
   partials[2 * t + 1][g] = acc_a[1] + acc_b[1];
   partials[2 * t][g + 8] = acc_a[2] + acc_b[2];
@@ -190,26 +252,6 @@ __global__ __launch_bounds__(kTcSplitWarps * 32,
     static_cast<half*>(output)[static_cast<size_t>(out_token) * n + col] =
         __float2half_rn(alpha * total);
   }
-}
-
-// Launch of a call with K split over `slices` CTAs per tile. `slice_sums` holds tiles * slices *
-// kTcTileElems floats, `slices_done` one zeroed counter per tile.
-inline OnecatStatus launch_fp16_tc_splitk_kernel_sm75(const OnecatGemmFp16Desc* desc, int slices,
-                                                      float* slice_sums,
-                                                      unsigned int* slices_done,
-                                                      cudaStream_t stream) {
-  const dim3 grid(static_cast<unsigned>(onecat::sm70::ceil_div(desc->n, kTcRowTile)),
-                  static_cast<unsigned>(slices));
-  const auto* weight = static_cast<const half*>(desc->b);
-  const auto* input = static_cast<const half*>(desc->a);
-  if (desc->out_fp32) {
-    fp16_tc_splitk_kernel_sm75<true><<<grid, kTcSplitWarps * 32, 0, stream>>>(
-        weight, input, desc->c, slice_sums, slices_done, desc->m, desc->n, desc->k, desc->alpha);
-  } else {
-    fp16_tc_splitk_kernel_sm75<false><<<grid, kTcSplitWarps * 32, 0, stream>>>(
-        weight, input, desc->c, slice_sums, slices_done, desc->m, desc->n, desc->k, desc->alpha);
-  }
-  return onecat::sm70::check_kernel_launch("fp16_tc_splitk_kernel_sm75");
 }
 
 // Launches of a call (`desc` as OnecatGemmFp16Desc: a = activations, b = weights).

@@ -119,7 +119,8 @@ inline constexpr bool tc_beats_old_route(int tokens, int n, int k, bool out_fp32
 //  - The m8 HMMA kernel (FP16 output, fp16_hmma_m8_shape) streams the weights with tensor cores
 //    too. While the 16-row tiles fit one wave of the 16-warp CTAs (one per SM) the tensor-core
 //    GEMM takes 0.69 to 0.98; with more tiles both run at the memory roofline (0.86 to 1.05,
-//    slower in 39 of 220 calls), and the old route is kept.
+//    slower in 39 of 220 calls), and the old route is kept, except for the band that has a kernel
+//    of its own (tc_m8_band_sm75).
 //  - The skinny GEMV for up to four tokens streams the weights once with CUDA cores and pays per
 //    token. It is bound by one wave of tiles like the m8 HMMA kernel (0.47 to 0.96 up to half a
 //    wave and 0.76 to 1.00 up to a full one with three and four tokens; 0.80 to 1.13, mean 1.00,
@@ -142,6 +143,45 @@ inline constexpr bool tc_beats_old_route_sm75(int tokens, int n, int k, bool out
   if (tokens <= 4 && k > 128) return tokens == 2 ? 2 * tiles <= sm_count : tiles <= sm_count;
   return true;
 }
+
+// Turing, a band of the calls of the m8 HMMA kernel (FP16 output, fp16_hmma_m8_shape): more than
+// two and up to four 16-row tiles per SM, K from kTcM8BandMinK to kTcM8BandMaxK, and beyond three
+// tiles per SM only a K whose K windows are a multiple of four (K % 256 = 0). The wq_b projection
+// of GLM's indexer, 4096 x 1536, is in it on 72 SMs. The band has a tensor-core kernel of its own
+// (fp16_dense_tc_m8_band_sm75.cu) with the products of the kernels above and an epilogue in which
+// every lane adds the sums of its own MMA fragment, which saves the shared-memory transpose.
+// Measured on a Quadro RTX 8000 (72 SMs) against the m8 HMMA kernel: beyond K = 4096 the kernel
+// gains next to nothing and loses on some calls; beyond three tiles per SM and with K % 256 != 0
+// every shape of it loses on some calls, which therefore keep the m8 HMMA kernel. The band is a
+// bound in N, K and the device only, so every call of up to eight rows of a shape takes one
+// kernel.
+inline constexpr int kTcM8BandMinK = 1536;
+inline constexpr int kTcM8BandMaxK = 4096;
+inline constexpr bool tc_m8_band_sm75(int tiles, int k, int sm_count) {
+  return k >= kTcM8BandMinK && k <= kTcM8BandMaxK && tiles > 2 * sm_count &&
+         tiles <= 4 * sm_count && (tiles <= 3 * sm_count || k % (4 * kTcKWindow) == 0);
+}
+
+// Its shape: warps that split K, windows per step of a warp's chain, windows in flight. Where two
+// windows per step leave a last round of steps that is not full, the kernel deals its windows out
+// one per warp. The order of the sum over K depends on N, K and the device, not on the rows.
+// Four warps take every call of the band but those of K = 2048, which two take; up to three tiles
+// per SM a K that is no multiple of 512 takes single windows.
+struct Fp16TcM8BandShapeSm75 {
+  int warps;
+  int steps;
+  int in_flight;
+};
+inline constexpr Fp16TcM8BandShapeSm75 select_fp16_tc_m8_band_shape_sm75(int tiles, int k,
+                                                                         int sm_count) {
+  if (k == 2048) return {2, 1, 2};
+  if (k % 512 != 0 && tiles <= 3 * sm_count) return {4, 1, 1};
+  return {4, 2, 1};
+}
+
+// Whether the current device's band holds a call of the m8 HMMA kernel, and its launch there.
+bool fp16_tc_m8_band_served_sm75(const OnecatGemmFp16Desc* desc);
+OnecatStatus launch_fp16_tc_m8_band_sm75(const OnecatGemmFp16Desc* desc, cudaStream_t stream);
 
 // Whether the tensor-core GEMM serves the call: M >= 2, K a multiple of the K step, 16-byte
 // aligned operands, beta 0 and no bias (the epilogue is alpha times the product). M = 1 stays on

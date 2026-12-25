@@ -1191,6 +1191,10 @@ OnecatStatus try_launch_fp16_decode(OnecatSession sess,
       desc->bias == nullptr && (desc->beta == 0.0f || desc->beta == 1.0f) &&
       fp16_hmma_m8_shape(desc->n, desc->k) && aligned16) {
     *handled = true;
+#if defined(ONECAT_TARGET_SM75)
+    // Turing: one band of these calls has a tensor-core kernel of its own.
+    if (fp16_tc_m8_band_served_sm75(desc)) return launch_fp16_tc_m8_band_sm75(desc, cu_stream);
+#endif
     return launch_fp16_hmma_m8_decode(sess, desc, cu_stream);
   }
 
