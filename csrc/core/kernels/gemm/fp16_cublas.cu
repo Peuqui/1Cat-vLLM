@@ -354,8 +354,9 @@ extern "C" OnecatStatus onecat_gemm_fp16(OnecatSession sess,
   }
 
   // At decode rows Volta's tensor-core kernel (fp16_dense_tc.h) accumulates in FP32 whatever
-  // the caller asked for. The Turing library does not build it, and FP16 accumulation in
-  // cuBLAS is up to 378 times the rounding bound there (bench_fp16_dense_tc).
+  // the caller asked for. The Turing tensor-core route does not take every such call, and
+  // FP16 accumulation in cuBLAS is up to 378 times the rounding bound there
+  // (bench_fp16_dense_tc).
 #if defined(ONECAT_TARGET_SM75)
   constexpr int kFp32AccumRows = 8;
 #else

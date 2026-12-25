@@ -92,42 +92,91 @@ inline constexpr bool tc_beats_old_route(int tokens, int n, int k, bool out_fp32
 // device with `sm_count` SMs. Measured on a Quadro RTX 8000 (72 SMs): both libraries in one
 // process, the old routes against the tensor cores forced for every admissible call (1944 timed
 // calls per output type, FP16 and FP32: M = 2..8 x N = 16..65536 x K = 128..8192), each call timed
-// in a CUDA graph over rotating copies of the weights. The tensor-core kernel takes the same time
-// for 2 and for 8 tokens; what it is compared with depends on the kernel the old route has for the
-// call (the times below are the tensor cores' as a share of the old route's):
+// in a CUDA graph over rotating copies of the weights; the calls served by these bounds then again
+// on a dense grid (M = 2..8 x N = 8..16384 x K = 64..34560), from which the bounds on a long K and
+// on a short FP32 K come. The tensor-core kernel takes the same time for 2 and for 8 tokens; what
+// it is compared with depends on the kernel the old route has for the call (the times below are
+// the tensor cores' as a share of the old route's):
 //  - The tiny-N GEMV (fp16_gemv_tiny_n_shape) is bound by its launch like the tensor-core kernel.
-//    Two tokens cost it no more than the tensor cores on average (0.80 to 1.42, mean 1.04; only
-//    K = 8192 wins throughout): kept. From three tokens it depends on the kernel: above
-//    kFp16GemvTinyNmMaxRows rows the GEMV has one CTA per row and pays per token (0.70 to 0.98
-//    with three tokens, 0.30 to 0.84 with four to eight). Up to that many rows it has one CTA per
-//    output element, and its CUDA cores cost with the products M * N * K: the tensor cores win
-//    from kTcTinyNMinProducts products (0.41 to 0.91); the next products below are mixed (0.74 to
-//    1.09 down to 393216 products) and fewer are slower (0.89 to 1.49, mean 1.15).
+//    Two tokens cost it no more than the tensor cores on average (0.80 to 1.42): kept. From three
+//    tokens it depends on the kernel. Above kFp16GemvTinyNmMaxRows rows the GEMV has one CTA per
+//    row and pays per token; with three tokens it is ahead again for K between
+//    kTcTinyNThreeTokensMaxK and 2048, where the unsplit tensor-core CTA does the work of a full
+//    load step for a K that does not fill it (up to 1.13). Up to that many rows it has a CTA per
+//    row below 48 output elements and one CTA per output element from there, and its CUDA cores
+//    cost with the products M * N * K: the tensor cores win from kTcTinyNMinProducts products,
+//    below them they are up to 1.12 behind.
 //  - The m8 HMMA kernel (FP16 output, fp16_hmma_m8_shape) streams the weights with tensor cores
 //    too. While the 16-row tiles fit one wave of the 16-warp CTAs (one per SM) the tensor-core
-//    GEMM takes 0.69 to 0.98; with more tiles both run at the memory roofline (0.86 to 1.05,
-//    slower in 39 of 220 calls), and the old route is kept.
+//    GEMM is ahead up to K = kTcM8MaxK; with more tiles, or a longer K, both run at the memory
+//    roofline, and the old route is kept.
 //  - The skinny GEMV for up to four tokens streams the weights once with CUDA cores and pays per
-//    token. It is bound by one wave of tiles like the m8 HMMA kernel (0.47 to 0.96 up to half a
-//    wave and 0.76 to 1.00 up to a full one with three and four tokens; 0.80 to 1.13, mean 1.00,
-//    beyond), and two tokens reach the roofline at half a wave already (0.51 to 1.00 up to there,
-//    0.84 to 1.04 and slower in 28 of 92 calls in the second half). On a K of at most 128 the
-//    GEMV pays per row and the tensor cores win at every N (0.56 to 0.97).
-//  - Every other call (five and more tokens on the skinny GEMV, or cuBLAS) pays per token or two
-//    kernels and a split-K reduction: served, 0.15 to 0.99. No call of 5..8 tokens is left to
-//    cuBLAS, which accumulates in FP16 when the caller does not ask for accumulate_fp32.
-inline constexpr long long kTcTinyNMinProducts = 655360;
+//    token. It is bound by one wave of tiles like the m8 HMMA kernel; two tokens reach the
+//    roofline at half a wave already, and three tokens with a long K at two thirds of one (up to
+//    1.02 behind above). On a K of at most 128 the GEMV pays per row and the tensor cores win at
+//    every N. On few rows there are bands of K where they are level or behind (up to 1.025):
+//    two tokens with K of 256..448 (N up to kTcTwoTokensShortKMaxN) and of 640..768, three
+//    tokens with K = 448 (N up to kTcFewRowsMaxN); and two tokens at exactly half a wave with K
+//    of 960..1216 (1.01). Cells near 1 were judged over 15 random placements of the buffers,
+//    against which a copy of the old library reads 0.995 to 1.002.
+//  - Every other call pays per token (the GEMV of 5..8 tokens), or two kernels and a split-K
+//    reduction: served, but for a long K where the old route is cuBLAS (5..8 tokens,
+//    fp16_cublas_shape). cuBLAS splits such a K over many blocks, while the tensor cores walk it
+//    in the CTAs of their tiles. So they keep it up to kTcCublasMaxK (beyond: up to 1.16 with 16
+//    tiles), and less far when a further wave of CTAs fills at most a quarter of the SMs, since
+//    that wave takes as long as a full one: a second wave up to kTcSecondWaveMaxK (beyond: up to
+//    1.22 with 73 tiles), a third one up to kTcThirdWaveMaxK (beyond: up to 1.11 with 145).
+//    Calls that stay with cuBLAS accumulate in FP32 (try_launch_fp16_decode).
+inline constexpr long long kTcTinyNMinProducts = 786432;
+inline constexpr int kTcTinyNThreeTokensMaxK = 1664;
+inline constexpr int kTcTwoTokensShortKMaxN = 56;
+inline constexpr int kTcFewRowsMaxN = 48;
+inline constexpr int kTcFiveSixTokensMaxN = 100000;
+inline constexpr int kTcThreeTokensWaveThirdsMaxK = 1536;
+inline constexpr int kTcM8MaxK = 32768;
+inline constexpr int kTcCublasMaxK = 16384;
+inline constexpr int kTcSecondWaveMaxK = 8192;
+inline constexpr int kTcThirdWaveMaxK = 2048;
+// The calls of 5..8 tokens without an m8 HMMA shape that try_launch_fp16_decode gives to cuBLAS.
+inline constexpr bool fp16_cublas_shape(int tokens, int n, int k) {
+  return tokens > 4 && n >= 256 && n <= 4096 && k >= 1024;
+}
 inline constexpr bool tc_beats_old_route_sm75(int tokens, int n, int k, bool out_fp32,
                                               int sm_count) {
   const int tiles = (n + 15) / 16;
   if (fp16_gemv_tiny_n_shape(n, k)) {
     if (tokens < 3) return false;
-    return n > kFp16GemvTinyNmMaxRows ||
-           static_cast<long long>(tokens) * n * k >= kTcTinyNMinProducts;
+    if (n > kFp16GemvTinyNmMaxRows) {
+      return !(tokens == 3 && k > kTcTinyNThreeTokensMaxK && k < 2048);
+    }
+    return static_cast<long long>(tokens) * n * k >= kTcTinyNMinProducts;
   }
-  if (!out_fp32 && fp16_hmma_m8_shape(n, k)) return tiles <= sm_count;
-  if (tokens <= 4 && k > 128) return tokens == 2 ? 2 * tiles <= sm_count : tiles <= sm_count;
-  return true;
+  if (!out_fp32 && fp16_hmma_m8_shape(n, k)) return tiles <= sm_count && k <= kTcM8MaxK;
+  // 5 and 6 tokens with FP32 output lose by up to 3% to the old route at N 151936 from K 2048.
+  if (out_fp32 && (tokens == 5 || tokens == 6) && k >= 2048 && n > kTcFiveSixTokensMaxN) {
+    return false;
+  }
+  if (tokens <= 4 && k > 128) {
+    if (tokens == 4) return tiles <= sm_count;
+    if (tokens == 3) {
+      if (n <= kTcFewRowsMaxN && k >= 448 && k < 512) return false;
+      if (k >= kTcThreeTokensWaveThirdsMaxK) return 3 * tiles <= 2 * sm_count;
+      return tiles <= sm_count;
+    }
+    if (n <= kTcTwoTokensShortKMaxN && k >= 256 && k < 512) return false;
+    if (n <= kTcFewRowsMaxN && k >= 640 && k < 832) return false;
+    if (2 * tiles == sm_count && k >= 960 && k < 1280) return false;
+    return 2 * tiles <= sm_count;
+  }
+  // FP16 output of an N that is no multiple of 8: cuBLAS takes it through cublasGemmEx
+  // (gemm_fp16_tn_fp32acc), which reduces a split K in FP16, so it is served whatever it costs.
+  if (!fp16_cublas_shape(tokens, n, k) || (!out_fp32 && n % 8 != 0)) return true;
+  // Waves of one CTA per SM; `last` = the tiles of the last one.
+  const int waves = (tiles + sm_count - 1) / sm_count;
+  const int last = tiles - (waves - 1) * sm_count;
+  if (4 * last <= sm_count && waves == 2) return k <= kTcSecondWaveMaxK;
+  if (4 * last <= sm_count && waves == 3) return k <= kTcThirdWaveMaxK;
+  return k <= kTcCublasMaxK;
 }
 
 // Whether the tensor-core GEMM serves the call: 2 <= M <= kTcMaxTokens, K a multiple of the
@@ -147,7 +196,8 @@ int fp16_tc_sm_count_of_current_device(cudaError_t* err);
 // a step costs the latency of the weight memory, about 0.9 us, however few tiles the call has:
 // the streams of a few tiles leave most of the memory bandwidth unused. Such a call is latency
 // bound, and K is split over CTAs instead: slices of K of one load step each (kTcSplitWarps warps
-// x kTcSplitWindowsPerStep windows) on their own CTAs, summed per tile in a fixed order
+// x kTcSplitWindowsPerStep windows; longer slices where the scratch does not hold that many) on
+// their own CTAs, summed per tile in a fixed order
 // (fp16_tc_splitk_kernel_sm75). A slice costs a CTA and its share of the reduction, so the split
 // pays for a call of at least one unsplit load step with at most a quarter as many tiles as K
 // windows (measured: up to 9 tiles at 32 and 40 windows, 12 at 48, 16 at 64) and at most a fifth

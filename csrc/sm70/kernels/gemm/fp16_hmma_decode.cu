@@ -1193,8 +1193,7 @@ OnecatStatus try_launch_fp16_decode(OnecatSession sess,
   }
 
   const bool use_skinny =
-      desc->m <= 8 &&
-      (desc->m <= 4 || desc->n < 256 || desc->n > 4096 || desc->k < 1024);
+      desc->m <= 8 && !fp16_cublas_shape(desc->m, desc->n, desc->k);
   if (use_skinny && (desc->k & 7) == 0 && aligned16) {
     if (desc->out_fp32) {
       launch_skinny_gemv<true>(desc, cu_stream);

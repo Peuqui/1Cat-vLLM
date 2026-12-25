@@ -186,6 +186,9 @@ const Shape kShapes[] = {
     {"N 1000 (last 16-row tile half empty)", 1000, 1536, false, 1.0f},
     {"N 1001, accumulate_fp32 off", 1001, 1536, false, 1.0f, false},
     {"N 1017 (not a multiple of 8), K 3072", 1017, 3072, false, 1.0f},
+    // A second wave of CTAs that fills a quarter of the SMs or less and K beyond the bound of the
+    // route rule: with a multiple of 8 for N this call goes to cuBLAS, here it must not.
+    {"N 1201 (not a multiple of 8), K 8256", 1201, 8256, false, 1.0f},
     {"long K 16384, accumulate_fp32 off", 320, 16384, false, 1.0f, false},
     {"fp32 output, N 1001, alpha 0.5", 1001, 1536, true, 0.5f},
     // Turing splits K over CTAs for a few tiles on a long K: FP32 output, and a last tile and a
