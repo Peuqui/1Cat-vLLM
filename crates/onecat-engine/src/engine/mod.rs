@@ -52,7 +52,7 @@ use crate::request::{
 use crate::scheduler::ContinuousScheduler;
 use crate::tokenizer::OnecatTokenizer;
 
-use self::host_kv_slab::{SharedHostKvRegistry, effective_prefix_hicache_bytes};
+use self::host_kv_slab::SharedHostKvRegistry;
 use self::pd_api::intersect_captured_spec_ks;
 use self::rank_worker::rank_worker_main;
 use self::single_node::coordinator_loop;
@@ -342,19 +342,15 @@ impl OnecatEngine {
             .min()
             .unwrap_or(usable_kv_blocks)
             .min(usable_kv_blocks);
-        let prefix_hicache_bytes =
-            effective_prefix_hicache_bytes(&plan, world_size, l1_hot_kv_blocks < usable_kv_blocks);
         plan.reconcile_context(&config, usable_kv_blocks)?;
         let usable_gdn_slots = reports
             .iter()
             .map(|r| r.usable_gdn_slots)
             .min()
             .unwrap_or(plan.max_concurrency);
-        let num_gdn_prefix_slots = reports
-            .iter()
-            .map(|r| r.num_gdn_prefix_slots)
-            .min()
-            .unwrap_or(0);
+        let min_of = |f: fn(&RankInitReport) -> usize| reports.iter().map(f).min().unwrap_or(0);
+        let prefix_hicache_bytes = min_of(|r| r.prefix_hicache_bytes_per_rank);
+        let num_gdn_prefix_slots = min_of(|r| r.num_gdn_prefix_slots);
         let gdn_prefix_slot_start = reports
             .first()
             .map_or((usable_gdn_slots + 1) as i32, |r| r.gdn_prefix_slot_start);
@@ -363,17 +359,9 @@ impl OnecatEngine {
             .map(|r| r.graph_max_kv_len)
             .min()
             .unwrap_or(0);
-        let kv_host_bytes_per_block = reports
-            .iter()
-            .map(|r| r.kv_host_bytes_per_block)
-            .min()
-            .unwrap_or(0);
-        let gdn_host_bytes_per_slot = reports
-            .iter()
-            .map(|r| r.gdn_host_bytes_per_slot)
-            .min()
-            .unwrap_or(0);
-        let l2_state_slots = reports.iter().map(|r| r.l2_state_slots).min().unwrap_or(0);
+        let kv_host_bytes_per_block = min_of(|r| r.kv_host_bytes_per_block);
+        let gdn_host_bytes_per_slot = min_of(|r| r.gdn_host_bytes_per_slot);
+        let l2_state_slots = min_of(|r| r.l2_state_slots);
         let _supports_embeddings = reports.iter().all(|r| r.supports_embeddings);
         let has_vision_tower = reports.iter().all(|r| r.has_vision_tower);
 
@@ -442,6 +430,10 @@ impl OnecatEngine {
             .iter()
             .filter_map(|r| r.max_rows_after_saved_state)
             .min();
+        let decode_frontier = !reports.is_empty()
+            && reports
+                .iter()
+                .all(|r| r.supports_decode_frontier_checkpoints);
         let mut scheduler = sched_cfg
             .build_tiered(
                 usable_kv_blocks,
@@ -457,6 +449,7 @@ impl OnecatEngine {
             )
             .with_l2_state_cache(l2_state_slots)
             .with_mtp_prefix_next(model_cfg.family.uses_shifted_mtp_prefix(Some(&plan.accel)))
+            .with_decode_frontier_checkpoints(decode_frontier)
             .with_captured_spec_ks(captured_spec_ks);
         if let Some(max_rows) = split_saves_override {
             scheduler = scheduler.with_split_saves(max_rows);
