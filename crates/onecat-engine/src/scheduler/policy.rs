@@ -357,6 +357,10 @@ pub(super) struct StepBudgetController {
     ordinary_due: bool,
     pp_stages: usize,
     interactive_pp: bool,
+    /// Fixed yield quantum (`--decode-yield-rounds`); `None` follows the number of running answers.
+    decode_yield_rounds: Option<usize>,
+    /// Fixed burst length (`--prefill-burst-chunks`); `None` applies the bounds of `budget_cfg`.
+    prefill_burst_chunks: Option<usize>,
     burst_phase: BurstPhase,
     /// When the last prefill chunk ran while answers were being generated (`PP>1`).
     decode_interrupted_at: Option<Instant>,
@@ -381,6 +385,8 @@ impl Default for StepBudgetController {
             ordinary_due: false,
             pp_stages: 0,
             interactive_pp: false,
+            decode_yield_rounds: None,
+            prefill_burst_chunks: None,
             burst_phase: BurstPhase::DecodeCoalescing,
             decode_interrupted_at: None,
             pp_tail_hold_steps: 0,
@@ -438,6 +444,31 @@ impl StepBudgetController {
         self.pp_stages = stages;
         self.rebuild_budget_cfg();
         self.burst_phase = BurstPhase::DecodeCoalescing;
+    }
+
+    pub(super) fn set_mixed_load_quanta(
+        &mut self,
+        yield_rounds: Option<usize>,
+        burst_chunks: Option<usize>,
+    ) {
+        self.decode_yield_rounds = yield_rounds;
+        self.prefill_burst_chunks = burst_chunks;
+    }
+
+    /// Whether a burst of `chunks` that has run for `elapsed` must yield to running answers. A set
+    /// burst (`--prefill-burst-chunks`) counts chunks only.
+    fn burst_is_over(&self, chunks: usize, elapsed: Duration) -> bool {
+        let cfg = &self.budget_cfg;
+        self.prefill_burst_chunks.map_or(
+            chunks >= cfg.max_burst_chunks
+                || (chunks >= cfg.min_chunks_before_time_yield && elapsed >= cfg.max_burst_time),
+            |set| chunks >= set,
+        )
+    }
+
+    fn yield_rounds(&self, active_decoders: usize) -> usize {
+        self.decode_yield_rounds
+            .unwrap_or_else(|| adaptive_decode_yield_rounds(active_decoders))
     }
 
     #[inline]
@@ -588,14 +619,10 @@ impl StepBudgetController {
             BurstPhase::PrefillBurst { started_at, chunks } => {
                 let active_decoders = running.iter().filter(|s| !s.is_prefilling()).count();
                 let elapsed = now.saturating_duration_since(started_at);
-                if active_decoders > 0
-                    && (chunks >= cfg.max_burst_chunks
-                        || (chunks >= cfg.min_chunks_before_time_yield
-                            && elapsed >= cfg.max_burst_time))
-                {
+                if active_decoders > 0 && self.burst_is_over(chunks, elapsed) {
                     self.burst_phase = BurstPhase::DecodeYield {
                         rounds_done: 0,
-                        target_rounds: adaptive_decode_yield_rounds(active_decoders),
+                        target_rounds: self.yield_rounds(active_decoders),
                     };
                     return true;
                 }
@@ -659,8 +686,7 @@ impl StepBudgetController {
         } else {
             0
         };
-        let hit_hard_quantum = chunks >= cfg.max_burst_chunks
-            || (chunks >= cfg.min_chunks_before_time_yield && elapsed >= cfg.max_burst_time);
+        let hit_hard_quantum = self.burst_is_over(chunks, elapsed);
         let hit_zero_bubble_yield = produces_output
             && (chunks >= cfg.opportunistic_yield_chunks
                 || (chunks >= cfg.min_chunks_before_time_yield
@@ -668,7 +694,7 @@ impl StepBudgetController {
         if mixed && eff_decoders > 0 && (hit_hard_quantum || hit_zero_bubble_yield) {
             self.burst_phase = BurstPhase::DecodeYield {
                 rounds_done: 0,
-                target_rounds: adaptive_decode_yield_rounds(eff_decoders),
+                target_rounds: self.yield_rounds(eff_decoders),
             };
         } else {
             self.burst_phase = BurstPhase::PrefillBurst { started_at, chunks };

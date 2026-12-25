@@ -63,3 +63,48 @@ fn a_long_prompt_does_not_wait_for_a_longer_one() {
     // Bodies no longer than a refill of the pipeline still end in one packed step.
     assert_eq!(last_steps([4096, 4096]), [4, 4]);
 }
+
+#[test]
+fn a_set_yield_quantum_replaces_the_adaptive_one() {
+    let t0 = Instant::now();
+    let mut c = StepBudgetController::default();
+    c.set_pp_stages(3);
+    c.set_mixed_load_quanta(Some(16), None);
+    let running = vec![make_seq(1, 4096, 4096, t0), make_seq(2, 60_000, 0, t0)];
+
+    assert!(!c.decode_due(&running, 2048, t0));
+    for _ in 0..8 {
+        c.after_prefill(true, false, 1, t0);
+    }
+    for round in 0..16 {
+        assert!(
+            c.decode_due(&running, 2048, t0),
+            "round {round}/16 must decode"
+        );
+        c.after_decode_yield_at(t0);
+    }
+    assert!(!c.decode_due(&running, 2048, t0));
+}
+
+#[test]
+fn a_set_burst_counts_chunks_and_not_time() {
+    let t0 = Instant::now();
+    let running = vec![make_seq(1, 4096, 4096, t0), make_seq(2, 60_000, 0, t0)];
+    let burst = |set| {
+        let mut c = StepBudgetController::default();
+        c.set_pp_stages(3);
+        c.set_mixed_load_quanta(None, set);
+        assert!(!c.decode_due(&running, 2048, t0));
+        (1..)
+            .find(|&chunk| {
+                let now = t0 + Duration::from_millis(900 * chunk);
+                c.after_prefill(true, false, 1, now);
+                c.decode_due(&running, 2048, now)
+            })
+            .unwrap()
+    };
+    assert_eq!(burst(None), 3);
+    assert_eq!(burst(Some(1)), 1);
+    assert_eq!(burst(Some(4)), 4);
+    assert_eq!(burst(Some(12)), 12);
+}

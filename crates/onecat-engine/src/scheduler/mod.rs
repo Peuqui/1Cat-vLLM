@@ -475,6 +475,8 @@ impl ContinuousScheduler {
             .set_schedule_policy(SchedulePolicy::from(cfg.schedule_policy));
         self.policy
             .set_conservativeness(cfg.schedule_conservativeness);
+        self.policy
+            .set_mixed_load_quanta(cfg.decode_yield_rounds, cfg.prefill_burst_chunks);
         let evict = match cfg.radix_eviction_policy {
             RadixEvictionPolicyKind::StateCost => RadixEvictionPolicy::StateCost,
             RadixEvictionPolicyKind::Lru => RadixEvictionPolicy::Lru,
