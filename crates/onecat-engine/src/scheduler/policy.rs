@@ -248,8 +248,9 @@ pub(super) struct PhaseBudgetConfig {
     coalesce_tokens: usize,
     /// Small uncached-token threshold that flushes immediately without coalescing delay (`PP>1`).
     immediate_tokens: usize,
-    /// Maximum time a small prefill waits while Decode runs before coalesced flush (`PP>1`).
-    coalesce_max_wait: Duration,
+    /// Least time between two interruptions of Decode by small prefills (`PP>1`): prompts that arrive
+    /// sooner are collected.
+    coalesce_interval: Duration,
     /// Maximum uninterrupted prefill chunks in a single mixed-load burst (`PP>1`: 8×4096 = 32K).
     max_burst_chunks: usize,
     /// Wall-clock ceiling on a mixed-load prefill burst (`PP>1`: 2500ms).
@@ -273,7 +274,7 @@ impl PhaseBudgetConfig {
             Self {
                 coalesce_tokens: 4096,
                 immediate_tokens: 0,
-                coalesce_max_wait: Duration::from_millis(200),
+                coalesce_interval: Duration::from_millis(200),
                 max_burst_chunks: 2,
                 max_burst_time: Duration::from_millis(700),
                 min_chunks_before_time_yield: 1,
@@ -286,7 +287,7 @@ impl PhaseBudgetConfig {
             Self {
                 coalesce_tokens: 4096,
                 immediate_tokens: 0,
-                coalesce_max_wait: Duration::from_millis(1500),
+                coalesce_interval: Duration::from_millis(1500),
                 max_burst_chunks: 8,
                 max_burst_time: Duration::from_millis(2500),
                 min_chunks_before_time_yield: 2,
@@ -299,7 +300,7 @@ impl PhaseBudgetConfig {
             Self {
                 coalesce_tokens: 0,
                 immediate_tokens: 0,
-                coalesce_max_wait: Duration::ZERO,
+                coalesce_interval: Duration::ZERO,
                 max_burst_chunks: 1,
                 max_burst_time: Duration::ZERO,
                 min_chunks_before_time_yield: 1,
@@ -357,6 +358,8 @@ pub(super) struct StepBudgetController {
     pp_stages: usize,
     interactive_pp: bool,
     burst_phase: BurstPhase,
+    /// When the last prefill chunk ran while answers were being generated (`PP>1`).
+    decode_interrupted_at: Option<Instant>,
     pp_tail_hold_steps: usize,
     pub(super) prefill_yields: u64,
     preemptions_total: u64,
@@ -379,6 +382,7 @@ impl Default for StepBudgetController {
             pp_stages: 0,
             interactive_pp: false,
             burst_phase: BurstPhase::DecodeCoalescing,
+            decode_interrupted_at: None,
             pp_tail_hold_steps: 0,
             prefill_yields: 0,
             preemptions_total: 0,
@@ -415,7 +419,7 @@ impl StepBudgetController {
         let mut cfg = PhaseBudgetConfig::for_pp_stages(self.pp_stages);
         if self.interactive_pp && self.pp_stages > 1 {
             cfg.immediate_tokens = 128;
-            cfg.coalesce_max_wait = Duration::from_millis(75);
+            cfg.coalesce_interval = Duration::from_millis(75);
             cfg.max_burst_chunks = 2;
             cfg.min_chunks_before_time_yield = 1;
             cfg.max_burst_time = Duration::from_millis(180);
@@ -599,29 +603,19 @@ impl StepBudgetController {
             }
             BurstPhase::DecodeCoalescing => {
                 let threshold = configured_chunk.clamp(1024, cfg.coalesce_tokens.max(1024));
-                let mut total_uncached = 0usize;
-                let mut oldest_wait = Duration::ZERO;
-                for seq in running {
-                    if !seq.is_prefilling() {
-                        continue;
-                    }
-                    let rem = seq
-                        .req
-                        .prompt_tokens
-                        .len()
-                        .saturating_sub(seq.prompt_processed);
-                    total_uncached = total_uncached.saturating_add(rem);
-                    let waited = now.saturating_duration_since(seq.admitted_at);
-                    if waited > oldest_wait {
-                        oldest_wait = waited;
-                    }
-                }
+                let total_uncached: usize = running
+                    .iter()
+                    .map(|s| s.req.prompt_tokens.len().saturating_sub(s.prompt_processed))
+                    .sum();
                 if total_uncached == 0 {
                     return true;
                 }
+                let answers_ran = self
+                    .decode_interrupted_at
+                    .is_none_or(|at| now.saturating_duration_since(at) >= cfg.coalesce_interval);
                 if total_uncached <= cfg.immediate_tokens
                     || total_uncached >= threshold
-                    || oldest_wait >= cfg.coalesce_max_wait
+                    || answers_ran
                 {
                     self.burst_phase = BurstPhase::PrefillBurst {
                         started_at: now,
@@ -646,6 +640,9 @@ impl StepBudgetController {
         if self.pp_stages <= 1 {
             self.decode_due = mixed;
             return;
+        }
+        if mixed {
+            self.decode_interrupted_at = Some(now);
         }
         let cfg = self.budget_cfg;
         let (started_at, chunks) = match self.burst_phase {
