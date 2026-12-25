@@ -28,6 +28,7 @@ bool is_aligned16(const void* ptr) {
   return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u;
 }
 
+#if !defined(ONECAT_TARGET_SM75)
 using onecat::vision::image_span_of_token;
 
 constexpr int32_t kHeadDim = kVarlenSdpaTcHeadDim;
@@ -218,14 +219,19 @@ __global__ __launch_bounds__(kThreads, 2) void vision_flash_v100_varlen_kernel(
     }
   }
 }
+#endif  // !ONECAT_TARGET_SM75
 
 OnecatStatus launch_varlen_sdpa_tc(const VarlenSdpaTcArgs& args,
                                    cudaStream_t stream) {
+#if defined(ONECAT_TARGET_SM75)
+  return onecat::sm75::launch_vision_varlen_sdpa_tc(args, stream);
+#else
   const dim3 grid(
       static_cast<unsigned int>(onecat::sm70::ceil_div(args.total_tokens, kBM)),
       static_cast<unsigned int>(args.num_heads), 1u);
   vision_flash_v100_varlen_kernel<<<grid, kThreads, 0, stream>>>(args);
   return onecat::sm70::check_kernel_launch("vision_flash_v100_varlen_kernel");
+#endif
 }
 
 }  // namespace

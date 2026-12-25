@@ -32,3 +32,13 @@ struct VarlenSdpaTcArgs {
 inline constexpr int32_t kVarlenSdpaTcHeadDim = 64;
 
 }  // namespace onecat::vision
+
+#if defined(ONECAT_TARGET_SM75)
+namespace onecat::sm75 {
+
+// Turing launcher: grid (ceil(total_tokens / 64), num_heads), 128 threads.
+OnecatStatus launch_vision_varlen_sdpa_tc(
+    const onecat::vision::VarlenSdpaTcArgs& args, cudaStream_t stream);
+
+}  // namespace onecat::sm75
+#endif  // ONECAT_TARGET_SM75
