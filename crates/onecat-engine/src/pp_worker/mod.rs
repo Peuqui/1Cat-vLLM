@@ -118,9 +118,10 @@ pub fn run_pp_worker_with_scheduler_config(
         "booting multi-node PP worker"
     );
 
-    // Everything that can refuse this stage is checked before it says hello, and it plans with the
-    // values all stages agree on before the master hands out the link ids: from then on, the
-    // neighbour stages build their links to this one and wait for it.
+    // The packs are checked before this stage says hello, and it plans with the values all stages
+    // agree on before the master hands out the link ids: from then on, the neighbour stages build
+    // their links to this one and wait for it. The device session, the free memory of the card and
+    // the family checks only come after the ids.
     let dspark_dir = validate_stage_packs(&config, config.stage_devices().len())?;
     let hello = handshake::StageHello::of(&config, &plan)?;
     let mut master = connect_with_retry(master_str, Duration::from_secs(120))?;
