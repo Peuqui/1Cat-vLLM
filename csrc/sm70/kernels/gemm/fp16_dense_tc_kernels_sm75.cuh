@@ -18,6 +18,7 @@
 
 #include <cstdint>
 
+#include "../common/atomic_sm75.cuh"
 #include "../common/mma_sm75.cuh"
 #include "../common/sm70_common.cuh"
 #include "fp16_dense_tc.h"
@@ -172,11 +173,13 @@ __global__ __launch_bounds__(kTcSplitWarps * 32,
   for (int w = 0; w < kTcSplitWarps; ++w) sum += partials[w][out_token][row];
   float* tile_sums = slice_sums + static_cast<size_t>(tile) * slices * kTcTileElems;
   tile_sums[slice * kTcTileElems + tid] = sum;
-  // The sums of this CTA are visible to the other CTAs of the tile before it counts itself.
-  __threadfence();
+  // The CTA that completes the count reads the sums of the other CTAs of the tile, so every count
+  // is a release and an acquire. One thread's does for its CTA: the barrier before it orders the
+  // stores of all threads before the release, the barrier after it the loads after the acquire.
   __syncthreads();
   if (tid == 0) {
-    const bool last = atomicAdd(&slices_done[tile], 1u) == static_cast<unsigned int>(slices - 1);
+    const bool last = onecat::sm75::atom_add_acq_rel_u32(&slices_done[tile], 1u) ==
+                      static_cast<unsigned int>(slices - 1);
     if (last) slices_done[tile] = 0u;
     completes_tile = last ? 1u : 0u;
   }
