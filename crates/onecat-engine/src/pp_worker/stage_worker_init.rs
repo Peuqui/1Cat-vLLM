@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use onecat_models::{PipelineStage, PipelineStageConfig, StageBuilder};
+use onecat_ops::linear::load_gemm_code;
 use onecat_ops::{Comm, GraphCache, Session, device_query, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, StageLayers};
 use onecat_weights::{LoadOptions, LoadTimings, WeightArena};
@@ -158,6 +159,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
 )> {
     let prep_res = (|| -> Result<(R, LoadTimings, StageTransport, onecat_ops::OnecatStream)> {
         sess.bind_thread()?;
+        load_gemm_code(sess, sess.compute_stream())?;
         let (mut runner, timings) = load_stage_runner(
             sess,
             tp_comm,

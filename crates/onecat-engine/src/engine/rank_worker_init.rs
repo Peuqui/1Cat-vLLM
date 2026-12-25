@@ -15,6 +15,7 @@ use onecat_models::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, ModelRunner,
     build_model_runner, spec_graph_key, start_rank_sidecar_prefetch,
 };
+use onecat_ops::linear::load_gemm_code;
 use onecat_ops::{Comm, GraphCache, OnecatStream, Session, device_query, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadOptions, WeightArena};
@@ -377,6 +378,7 @@ pub(super) fn capture_mtp_bucket_lockstep(
 pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankInitReport)> {
     let init_res = (|| -> Result<_> {
         ctx.sess.bind_thread()?;
+        load_gemm_code(&ctx.sess, ctx.sess.compute_stream())?;
 
         // Start optional rank-local sidecar page-cache warm-up BEFORE WeightArena loading
         // so large host sidecar warm-up overlaps 100% with parallel `.1cw` H2D load.
@@ -414,6 +416,12 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         );
         let mut runner =
             build_model_runner(&ctx.sess, arena, &ctx.model_cfg, &rank_plan, ctx.rank)?;
+        // Sparse prefill uses the hot budget to split collectives. Agree on the
+        // tightest rank across the existing init barrier, before warmup or capture.
+        if ctx.plan.host_kv.active_sparse_enabled() {
+            ctx.shared_host_kv
+                .register_capacity(runner.l1_hot_kv_blocks(), runner.usable_kv_blocks());
+        }
         // Different ranks may downsize the draft batch differently. Capture exactly the same
         // set of graphs on every rank or a larger rank can deadlock at its next barrier.
         ctx.spec_batch_limit.fetch_min(
@@ -503,6 +511,20 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         sampler_bufs,
         max_batch,
     ) = init_res?;
+    let mut usable_kv_blocks = runner.usable_kv_blocks();
+    if ctx.plan.host_kv.active_sparse_enabled() {
+        let (hot, usable) = ctx
+            .shared_host_kv
+            .rank_limits(runner.l1_hot_kv_blocks(), usable_kv_blocks);
+        runner.limit_tiered_prefill(hot);
+        if usable < usable_kv_blocks {
+            warn!(
+                rank = ctx.rank,
+                usable, "a peer kept GPU-only KV; limiting capacity to hot blocks"
+            );
+            usable_kv_blocks = usable;
+        }
+    }
     let stream = ctx.sess.compute_stream();
     // When Same-GPU Mini-PD is enabled, captured decode graphs replay on the complementary
     // Green Context (`decode_reserved_sms`). Advertise that SM cap before capture so every
@@ -660,7 +682,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         mtp_lazy_buckets,
         captured_spec_ks,
         free_after_capture: after_graph.free_vram_bytes,
-        usable_kv_blocks: runner.usable_kv_blocks(),
+        usable_kv_blocks,
         l1_hot_kv_blocks: runner.l1_hot_kv_blocks(),
         usable_gdn_slots: runner.usable_gdn_slots(),
         num_gdn_prefix_slots: runner.num_gdn_prefix_slots(),
