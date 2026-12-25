@@ -705,6 +705,11 @@ impl ModelRunner for DeepseekV41Rank {
     }
 
     #[inline]
+    fn supports_decode_frontier_checkpoints(&self) -> bool {
+        true
+    }
+
+    #[inline]
     fn gdn_host_bytes_per_slot(&self) -> usize {
         self.prefix_state_host_bytes_per_slot()
     }
