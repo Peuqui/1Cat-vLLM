@@ -2,10 +2,14 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // Prefill attention at head_dim = 128: answers against FP64, and the split-KV kernel against
 // the general one (reached by naming a longest query that is not the only one) in answers and in time.
+// Where the target cannot hold the split kernel's tile, both calls run the general kernel: the
+// answers are still compared, the speed factors are not required.
 
 #include "onecat/ops.h"
 #include "onecat/runtime.h"
 #include "onecat/types.h"
+
+#include "kernels/attention/paged_attn_prefill_d128_smem.cuh"
 
 #include <cuda_fp16.h>
 
@@ -245,7 +249,8 @@ void speed(OnecatSession s, OnecatStream st, const Case& c, size_t ws_bytes, dou
   std::printf("  speed %-4s q=%-5d kv=%-6d window=%-4d general %8.3f ms (%5.1f TF)  split %8.3f ms (%5.1f TF)  x%.2f  diff %.1e\n",
               name(c.codec), c.q_len, c.kv_len, c.window, was, flop / was * 1e-9, now, flop / now * 1e-9, was / now, worst);
   CHECK(worst < 2e-3, "the two kernels disagree");
-  CHECK(was >= want * now, "not faster than the general kernel by the wanted factor");
+  if (onecat::paged_attn_detail::kPrefillD128FitsTarget)
+    CHECK(was >= want * now, "not faster than the general kernel by the wanted factor");
 }
 
 }  // namespace
@@ -283,6 +288,10 @@ int main(int argc, char** argv) {
       exact(s, st, {513, 4700, 8, 1, 16, codec, peak, 0, true}, kWs);
       exact(s, st, {900, 5000, 8, 2, 16, codec, peak, 300, true}, kWs);
     }
+  }
+  if (!onecat::paged_attn_detail::kPrefillD128FitsTarget) {
+    std::printf("  speed factors not required: the split kernel's tile (%zu B) exceeds this target's %zu B per block\n",
+                onecat::paged_attn_detail::kPrefillD128SmemBytes, onecat::sm70::kMaxSmemPerBlockBytes);
   }
   for (auto codec : {I, F}) {
     if (!part(name(codec))) continue;

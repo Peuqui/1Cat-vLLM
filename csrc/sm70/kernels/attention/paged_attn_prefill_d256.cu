@@ -6,6 +6,7 @@
 // STRICT HYGIENE: Zero Torch / Python / getenv. Zero local-memory spill (lmem == 0).
 
 #include "paged_attn_common.cuh"
+#include "../common/target_arch.hpp"
 
 #include <cublasLt.h>
 
@@ -1164,7 +1165,7 @@ static void launch_online_softmax_d256(
 }
 
 template <bool kFirstBlock>
-__global__ __launch_bounds__(256, 6) void flash_v100_o_accum_d256_kernel(
+__global__ __launch_bounds__(256, onecat::sm70::min_blocks_per_sm(256, 6)) void flash_v100_o_accum_d256_kernel(
     float* __restrict__ o_acc, const __half* __restrict__ o_part,
     const float* __restrict__ alpha, int32_t num_rows) {
   const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;
@@ -1424,6 +1425,12 @@ OnecatStatus try_launch_paged_prefill_d256_impl(OnecatSession sess,
   }
   if (ran_fast) {
     handled = true;
+    return ONECAT_OK;
+  }
+
+  // The BM=96 kernel needs 93 KB of dynamic shared memory; Turing (sm_75)
+  // allows at most 64 KB per block. There the general prefill kernel takes over.
+  if (sizeof(FlashPrefillD256Bm96Smem) > onecat::sm70::kMaxSmemPerBlockBytes) {
     return ONECAT_OK;
   }
 

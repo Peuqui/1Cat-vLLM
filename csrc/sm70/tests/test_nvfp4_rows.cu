@@ -11,6 +11,7 @@
 #include "onecat/ops.h"
 #include "onecat/runtime.h"
 #include "kernels/common/core_common.cuh"
+#include "kernels/common/target_arch.hpp"
 #include "runtime/internal.hpp"
 
 #include <cuda_fp16.h>
@@ -51,6 +52,7 @@ struct Shape {
   int k;
   bool gated;
   int same_from, same_to;  // row counts that give a row the same bits
+  bool one_launch = true;  // this target runs the kernel of nvfp4_rows_sm70.cu
 };
 
 // The exact sums over K and the sums of the magnitudes. The weights are decoded
@@ -306,13 +308,18 @@ void run(const Shape& shape, OnecatSession sess, std::mt19937_64& rng) {
           "%s, %d rows: %zu of %zu values are wrong, the worst by %.1f times "
           "what is allowed",
           shape.name, m, wrong, got.size(), worst);
-    if (m >= shape.same_from && m <= shape.same_to) {
+    if (shape.one_launch && m >= shape.same_from && m <= shape.same_to) {
       size_t other = 0;
       for (size_t i = 0; i < got.size(); ++i) other += got[i] != same[i];
       CHECK(other == 0,
             "%s: %zu of %zu values depend on the number of rows (%d or %d)",
             shape.name, other, got.size(), m, shape.same_to);
     }
+  }
+
+  if (!shape.one_launch) {
+    std::printf("%-46s %zu row counts, older path\n", shape.name, rows.size());
+    return;
   }
 
   // The same rows in the opposite order.
@@ -345,11 +352,21 @@ int main() {
     return 1;
   }
   std::mt19937_64 rng(20261224);
+  // Forms of more than 160 column tiles take up to 96 KB of shared memory a
+  // block. Where the target allows less (Turing), the older path serves them;
+  // its values meet the same bound, but the last bit may depend on other rows.
+  constexpr bool kWide = onecat::sm70::kMaxSmemPerBlockBytes >= 96u * 1024u;
   const Shape shapes[] = {
       {"gate and up", {4992}, 6656, true, 17, 512},
       {"gate and up, odd tiles, half a chunk", {4960}, 3456, true, 17, 512},
-      {"down projection", {6656}, 4992, false, 17, 128},
-      {"output projection of the attention", {6656}, 1024, false, 17, 128},
+      {"down projection", {6656}, 4992, false, 17, 128, kWide},
+      {"output projection of the attention",
+       {6656},
+       1024,
+       false,
+       17,
+       128,
+       kWide},
       {"query, gate, key and value",
        {1024, 1024, 128, 128},
        6656,

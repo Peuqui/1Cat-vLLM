@@ -11,12 +11,13 @@ namespace {
 
 using namespace onecat::mla_detail;
 
-constexpr int kDynSmem64 = static_cast<int>(
-    sizeof(half) * ((64 + 16) * 512) + sizeof(float) * (64 * 20) +
-    sizeof(half) * (64 * 24));
 constexpr int kDynSmem32 = static_cast<int>(
     sizeof(half) * ((32 + 32) * 512) + sizeof(float) * (32 * 20) +
     sizeof(half) * (32 * 24));
+// Whether the target can give the 32-head (LocalH=8) fused kernel its shared memory; the H8
+// split-K kernel (kDynSmemH8, 29 KB) fits every target.
+constexpr bool kFused32Fits =
+    static_cast<size_t>(kDynSmem32) <= onecat::sm70::kMaxSmemPerBlockBytes;
 constexpr int kDynSmemH8 = static_cast<int>(
     sizeof(half) * ((8 + 16) * 512) + sizeof(float) * (8 * 8 * 16) +
     sizeof(half) * (8 * 24));
@@ -948,14 +949,18 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
   if (desc->num_tokens <= 0) {
     if (comm != nullptr && desc->q_fp16 != nullptr &&
         desc->out_local_fp16 != nullptr) {
-      mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, false, 16>,
-                          smem_mask_p2p, dev_bit, kDynSmem64);
-      mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, true, 16>,
-                          smem_mask_p2p_sk, dev_bit, kDynSmem64);
-      mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, false, 8>,
-                          smem_mask_p2p_h8, dev_bit, kDynSmem32);
-      mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, true, 8>,
-                          smem_mask_p2p_sk_h8, dev_bit, kDynSmem32);
+      if (kFused64Fits) {
+        mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, false, 16>,
+                            smem_mask_p2p, dev_bit, kDynSmem64);
+        mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, true, 16>,
+                            smem_mask_p2p_sk, dev_bit, kDynSmem64);
+      }
+      if (kFused32Fits) {
+        mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, false, 8>,
+                            smem_mask_p2p_h8, dev_bit, kDynSmem32);
+        mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, true, 8>,
+                            smem_mask_p2p_sk_h8, dev_bit, kDynSmem32);
+      }
       mla_ensure_max_smem(mla_h8_1grp_sota_kernel, smem_mask_h8_sota, dev_bit,
                           kDynSmemH8);
       onecat::mla_detail::preload_mla_dcp_hmma_p2p_smem(target_dev);
@@ -1000,13 +1005,15 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
   // Set SMEM attributes BEFORE any cross-GPU barrier (no-op if pre-registered).
   const bool is_h8 = (desc->local_q_heads == 8);
   if (is_h8) {
-    mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, false, 8>,
-                        smem_mask_p2p_h8, dev_bit, kDynSmem32);
-    mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, true, 8>,
-                        smem_mask_p2p_sk_h8, dev_bit, kDynSmem32);
+    if (kFused32Fits) {
+      mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, false, 8>,
+                          smem_mask_p2p_h8, dev_bit, kDynSmem32);
+      mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, true, 8>,
+                          smem_mask_p2p_sk_h8, dev_bit, kDynSmem32);
+    }
     mla_ensure_max_smem(mla_h8_1grp_sota_kernel, smem_mask_h8_sota, dev_bit,
                         kDynSmemH8);
-  } else {
+  } else if (kFused64Fits) {
     mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, false, 16>,
                         smem_mask_p2p, dev_bit, kDynSmem64);
     mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, true, 16>,
@@ -1118,6 +1125,17 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
       if (st != ONECAT_OK) return st;
       return onecat::comm::p2p_barrier(comm, stream);
     }
+  }
+
+  // Everything below launches the fused kernel of this head count; a target that cannot give it
+  // its shared memory (Turing: 64 KB) only serves the paths above.
+  if (is_h8 ? !kFused32Fits : !kFused64Fits) {
+    onecat::detail::set_last_error(
+        "onecat_attn_mla_dcp_int8_p2p: this call needs the fused kernel's dynamic shared "
+        "memory, which this architecture does not have (supported here: LocalH=8 split-K "
+        "with ratio > 0, at most 16 tokens and a workspace, or LocalH=16 with ratio > 0, "
+        "at most 32 tokens and a workspace)");
+    return ONECAT_ERR_UNSUPPORTED;
   }
 
   // Split-K for M <= 28 (fills more SMs while keeping NVLink Q pulls small);

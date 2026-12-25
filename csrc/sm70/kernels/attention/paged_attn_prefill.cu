@@ -5,6 +5,7 @@
 
 #include "paged_attn_common.cuh"
 #include "paged_attn_prefill_d128_v5.cuh"
+#include "../common/target_arch.hpp"
 
 namespace {
 
@@ -444,8 +445,12 @@ OnecatStatus launch_paged_prefill(const OnecatPagedAttnDesc* desc, int cur_dev,
                                   cudaStream_t cu_stream) {
   switch (desc->kv_codec) {
     case ONECAT_KV_FP16:
+      // The d128 FP16 tile needs 92 KB of dynamic shared memory; Turing
+      // (sm_75) allows 64 KB per block and keeps the general kernel.
       if (desc->head_dim == 128 && desc->block_size == 16 &&
-          desc->max_q_len >= 128) {
+          desc->max_q_len >= 128 &&
+          prefill_d128_v5_smem_bytes<8, 3, 1>() <=
+              onecat::sm70::kMaxSmemPerBlockBytes) {
         return launch_paged_prefill_d128_v5<8, 3, 1, false>(desc, cu_stream);
       }
       return launch_paged_prefill_codec<ONECAT_KV_FP16>(desc, cur_dev,

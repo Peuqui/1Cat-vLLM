@@ -15,10 +15,11 @@
 #include <type_traits>
 
 #include "paged_attn_common.cuh"
+#include "paged_attn_prefill_d128_smem.cuh"
 
 namespace {
 
-constexpr int32_t kD = 128;
+constexpr int32_t kD = onecat::paged_attn_detail::kPrefillD128Dim;
 
 __device__ __forceinline__ uint4 load_half8(const __half* p) {
   if ((reinterpret_cast<uintptr_t>(p) & 15u) == 0u) {
@@ -73,11 +74,9 @@ __device__ __forceinline__ uint4 unpack_int8x8_div64(uint2 r) {
                     *reinterpret_cast<const uint32_t*>(&h3));
 }
 
-constexpr int32_t kRows = 128;  // query rows of a CTA; each of its 8 warps owns two groups of 8
-constexpr int32_t kKeys = 96;   // KV rows held in SMEM at a time
-constexpr size_t kSmemBytes = (kRows * (kD + 8) + 2 * kKeys * kD + kRows * 40) * sizeof(__half) +
-                              2 * kKeys + 16 + 2 * kKeys * sizeof(float);
-static_assert(kSmemBytes <= 98304u, "SM70 allows 96 KiB of SMEM");
+constexpr int32_t kRows = onecat::paged_attn_detail::kPrefillD128Rows;
+constexpr int32_t kKeys = onecat::paged_attn_detail::kPrefillD128Keys;
+constexpr size_t kSmemBytes = onecat::paged_attn_detail::kPrefillD128SmemBytes;
 
 template <OnecatKvCodec kCodec>
 __global__ __launch_bounds__(256, 1) void fa2_prefill_d128_kernel(
@@ -570,6 +569,10 @@ OnecatStatus try_launch(const OnecatPagedAttnDesc* desc, int cur_dev,
   if (desc->num_seqs != 1 || (desc->sliding_window > 0 && !desc->is_causal) || bsh < 0 ||
       desc->num_tokens != desc->max_q_len || desc->max_q_len <= 8 ||
       desc->max_kv_len < desc->max_q_len) {
+    return ONECAT_OK;
+  }
+  // Where the tile does not fit, the general prefill kernel takes over.
+  if (!onecat::paged_attn_detail::kPrefillD128FitsTarget) {
     return ONECAT_OK;
   }
 

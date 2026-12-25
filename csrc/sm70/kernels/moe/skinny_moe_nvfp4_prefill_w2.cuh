@@ -13,9 +13,15 @@
 // results (s_out[32][136], 8,704 B) goes over the buffer of the slice's last step
 // and the 512 B between the two buffers, so the other buffer already holds the
 // next slice's first step. 49,152 B -> 2 CTAs/SM @ 96 KiB, 128 regs/thread
-// budget -> guaranteed lmem == 0B.
+// budget -> guaranteed lmem == 0B. Turing holds one such block per SM, so there
+// the registers are sized for one: sized for two, its code spills to the stack.
+constexpr size_t kW2ResidentAsSmemBytes = 49152;
+constexpr int kW2ResidentAsBlocksPerSm =
+    2 * kW2ResidentAsSmemBytes <= onecat::sm70::kMaxSmemPerBlockBytes ? 2 : 1;
+
 template <bool Vec4, int kMaxK>
-__global__ __launch_bounds__(256, 2) void nvfp4_pf_w2_resident_as_kernel(
+__global__ __launch_bounds__(256, kW2ResidentAsBlocksPerSm) void
+nvfp4_pf_w2_resident_as_kernel(
     const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
     const float* __restrict__ gscales, float gscale_host,
     const float* __restrict__ per_expert_scale,
@@ -67,7 +73,7 @@ __global__ __launch_bounds__(256, 2) void nvfp4_pf_w2_resident_as_kernel(
     uint4 rest[1056];        // 16,896 B: BStep, 512 B, BStep
   };
   static_assert(sizeof(BStep) == 8192 && sizeof(OutBand) == 8704);
-  static_assert(sizeof(SharedW2ResidentAs) == 49152,
+  static_assert(sizeof(SharedW2ResidentAs) == kW2ResidentAsSmemBytes,
                 "SharedW2ResidentAs must be 48 KiB -> 2 CTAs/SM @ 96 KiB");
   __shared__ __align__(16) SharedW2ResidentAs smem;
   auto step_buf = [&](int buf) -> BStep& {

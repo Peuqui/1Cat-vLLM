@@ -18,6 +18,7 @@
 //   - 4-deep rolling-load TopK reduction (specialized K=8 & K=10 + generic K<=32)
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero getenv(). lmem == 0.
 
+#include "../common/target_arch.hpp"
 #include "skinny_moe_nvfp4_common.cuh"
 
 #include <array>

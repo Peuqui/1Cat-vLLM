@@ -213,6 +213,14 @@ __global__ __launch_bounds__(128, 4) void dense_flash_sdpa_generic_sm86_kernel(
 
 namespace onecat::vision_detail {
 
+// Both head dimensions the caller accepts (64 and 128) are served here, so unlike the
+// Volta/Turing library nothing needs the cuBLAS route.
+bool dense_flash_fits_target(int32_t dim, bool causal) {
+  (void)dim;
+  (void)causal;
+  return true;
+}
+
 OnecatStatus launch_dense_flash_sdpa(const __half* q, const __half* k,
                                      const __half* v, __half* out,
                                      int32_t batch, int32_t seq, int32_t heads,

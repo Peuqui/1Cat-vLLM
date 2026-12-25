@@ -3,19 +3,27 @@
 // 1Cat-vLLM 2.3.0 — Multi-Architecture Native Backend Plugin Boundary.
 
 //! Architecture-aware native backend selection, dynamic library resolution, and
-//! capability discovery for `lib1cat_<arch>.so` plugins (`sm70`, `sm80`, `sm89`, `sm90`).
+//! capability discovery for `lib1cat_<arch>.so` plugins (`sm70`, `sm75`, `sm80`, `sm86`, `sm89`, `sm90`).
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use onecat_ops::{BackendInfo, OnecatBackendCaps};
+use anyhow::Result;
+use onecat_ops::{BackendInfo, DeviceInfo, OnecatBackendCaps};
 use serde::{Deserialize, Serialize};
+
+use crate::config::EngineConfig;
+use crate::model_config::ModelConfig;
+use crate::plan::SM70ExecutionPlan;
+use crate::scheduler_config::SchedulerPolicyConfig;
 
 /// Supported NVIDIA GPU architecture backend plugins.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ArchBackend {
     /// NVIDIA Volta (`sm_70`, e.g., V100).
     Sm70,
+    /// NVIDIA Turing (`sm_75`, e.g., Quadro RTX 8000).
+    Sm75,
     /// NVIDIA Ampere datacenter (`sm_80`, e.g., A100).
     Sm80,
     /// NVIDIA Ampere workstation/GeForce (`sm_86`, e.g., RTX 3090 / A40 / A10).
@@ -34,6 +42,7 @@ impl ArchBackend {
     pub const fn from_compute_capability(major: i32, minor: i32) -> Option<Self> {
         match (major, minor) {
             (7, 0) => Some(Self::Sm70),
+            (7, 5) => Some(Self::Sm75),
             (8, 0) => Some(Self::Sm80),
             (8, 6) => Some(Self::Sm86),
             (8, 9) => Some(Self::Sm89),
@@ -42,11 +51,33 @@ impl ArchBackend {
         }
     }
 
+    /// True when this backend is built from the SM70 kernel sources (`lib1cat_sm70.so` for Volta,
+    /// `lib1cat_sm75.so` for Turing) and so shares the planner's SM70 kernel paths; every other
+    /// architecture needs its own plugin.
+    #[inline]
+    pub const fn is_sm70_family(self) -> bool {
+        matches!(self, Self::Sm70 | Self::Sm75)
+    }
+
+    /// The `onecat_query_backend_info` a library built for this architecture reports. Lets
+    /// callers (tests, offline planning) name the backend instead of reading the loaded library.
+    pub fn backend_info(self) -> BackendInfo {
+        BackendInfo {
+            abi_version: onecat_ops::ONECAT_ABI_VERSION,
+            min_sm: self.min_sm(),
+            max_sm: self.max_sm(),
+            caps_mask: BackendCapabilities::baseline_for_arch(self).bits(),
+            arch_name: self.arch_name().to_string(),
+            backend_lib: self.backend_lib_name().to_string(),
+        }
+    }
+
     /// Canonical lowercase architecture identifier (e.g., `"sm70"`).
     #[inline]
     pub const fn arch_name(self) -> &'static str {
         match self {
             Self::Sm70 => "sm70",
+            Self::Sm75 => "sm75",
             Self::Sm80 => "sm80",
             Self::Sm86 => "sm86",
             Self::Sm89 => "sm89",
@@ -60,6 +91,7 @@ impl ArchBackend {
     pub const fn backend_lib_name(self) -> &'static str {
         match self {
             Self::Sm70 => "lib1cat_sm70.so",
+            Self::Sm75 => "lib1cat_sm75.so",
             Self::Sm80 => "lib1cat_sm80.so",
             Self::Sm86 => "lib1cat_sm86.so",
             Self::Sm89 => "lib1cat_sm89.so",
@@ -68,11 +100,25 @@ impl ArchBackend {
         }
     }
 
+    /// Environment variable naming the directory of this backend's library (searched by the loader
+    /// and the `onecat` binary's RPATH), for the architectures that have one.
+    #[inline]
+    pub const fn lib_dir_env(self) -> Option<&'static str> {
+        match self {
+            Self::Sm70 => Some("ONECAT_SM70_LIB_DIR"),
+            Self::Sm75 => Some("ONECAT_SM75_LIB_DIR"),
+            Self::Sm86 => Some("ONECAT_SM86_LIB_DIR"),
+            Self::Gaudi2 => Some("ONECAT_GAUDI2_LIB_DIR"),
+            Self::Sm80 | Self::Sm89 | Self::Sm90 => None,
+        }
+    }
+
     /// Minimum SM version supported by this backend (`major * 10 + minor`, `0` for non-CUDA).
     #[inline]
     pub const fn min_sm(self) -> u32 {
         match self {
             Self::Sm70 => 70,
+            Self::Sm75 => 75,
             Self::Sm80 => 80,
             Self::Sm86 => 86,
             Self::Sm89 => 89,
@@ -86,6 +132,7 @@ impl ArchBackend {
     pub const fn max_sm(self) -> u32 {
         match self {
             Self::Sm70 => 70,
+            Self::Sm75 => 75,
             Self::Sm80 => 80,
             Self::Sm86 => 86,
             Self::Sm89 => 89,
@@ -147,7 +194,9 @@ impl BackendCapabilities {
         }
     }
 
-    /// Expected baseline capabilities for a given GPU architecture plugin.
+    /// Static baseline of the capabilities a given GPU architecture plugin reports. For the
+    /// architectures that have a library (`Sm70`, `Sm75`, `Sm86`) the test
+    /// `baseline_matches_the_linked_library` checks it against `onecat_query_backend_info`.
     #[inline]
     pub const fn baseline_for_arch(arch: ArchBackend) -> Self {
         let bits = match arch {
@@ -157,14 +206,35 @@ impl BackendCapabilities {
                     | Self::FP8_EMULATED
                     | Self::LORA_BGMV
                     | Self::MOE_GEGLU
+                    | Self::GREEN_CTX_LANE
+                    | Self::KV_TQ4_QSA_D256
             }
-            ArchBackend::Sm80 | ArchBackend::Sm86 => {
+            // The NVLink LL collectives have no Turing CTest, so Turing does not claim them.
+            ArchBackend::Sm75 => {
+                Self::WMMA_FP16
+                    | Self::FP8_EMULATED
+                    | Self::LORA_BGMV
+                    | Self::MOE_GEGLU
+                    | Self::GREEN_CTX_LANE
+                    | Self::KV_TQ4_QSA_D256
+            }
+            ArchBackend::Sm80 => {
                 Self::WMMA_FP16
                     | Self::NVLINK_P2P_LL
                     | Self::FP8_EMULATED
                     | Self::BF16_NATIVE
                     | Self::LORA_BGMV
                     | Self::MOE_GEGLU
+            }
+            ArchBackend::Sm86 => {
+                Self::WMMA_FP16
+                    | Self::NVLINK_P2P_LL
+                    | Self::FP8_EMULATED
+                    | Self::BF16_NATIVE
+                    | Self::LORA_BGMV
+                    | Self::MOE_GEGLU
+                    | Self::GREEN_CTX_LANE
+                    | Self::KV_TQ4_QSA_D256
             }
             ArchBackend::Sm89 => {
                 Self::WMMA_FP16
@@ -261,24 +331,57 @@ impl BackendCapabilities {
     }
 }
 
+/// Why `card` cannot run on the native library described by `backend`, or `None` when it can.
+///
+/// One library serves one architecture (`min_sm..=max_sm` of `onecat_query_backend_info`), so the
+/// card's compute capability must lie in that range. The reason names the library the card needs.
+/// A backend without a compute capability (`min_sm == max_sm == 0`, non-CUDA) serves every device
+/// it reports.
+pub fn backend_mismatch(backend: &BackendInfo, card: &DeviceInfo) -> Option<String> {
+    if backend.min_sm == 0 && backend.max_sm == 0 {
+        return None;
+    }
+    let sm = card.sm_major.max(0) as u32 * 10 + card.sm_minor.max(0) as u32;
+    if (backend.min_sm..=backend.max_sm).contains(&sm) {
+        return None;
+    }
+    let needed = match ArchBackend::from_compute_capability(card.sm_major, card.sm_minor) {
+        Some(arch) => format!(
+            "it needs {}; the loader takes the library of the first visible card, so start the process with CUDA_VISIBLE_DEVICES naming only cards of one architecture",
+            arch.backend_lib_name()
+        ),
+        None => "no backend library exists for this architecture".to_string(),
+    };
+    Some(format!(
+        "GPU {} ({}) is SM{}{} but the loaded backend {} serves SM{}..SM{}; {}",
+        card.device_id,
+        card.name,
+        card.sm_major,
+        card.sm_minor,
+        backend.backend_lib,
+        backend.min_sm,
+        backend.max_sm,
+        needed
+    ))
+}
+
 /// Resolve the on-disk shared library path for `arch` using deterministic search priority:
 ///
 /// 1. Caller-provided `search_dirs` (in order)
 /// 2. `ONECAT_BACKEND_LIB_DIR` environment variable
-/// 3. `ONECAT_SM70_LIB_DIR` environment variable (when `arch == ArchBackend::Sm70`)
+/// 3. The architecture's own directory variable, `ArchBackend::lib_dir_env` (`ONECAT_SM70_LIB_DIR`
+///    for `Sm70`, `ONECAT_SM75_LIB_DIR` for `Sm75`, `ONECAT_SM86_LIB_DIR` for `Sm86`,
+///    `ONECAT_GAUDI2_LIB_DIR` for `Gaudi2`; the others have none)
 /// 4. Directory containing the running executable
 pub fn resolve_backend_library(arch: ArchBackend, search_dirs: &[PathBuf]) -> Option<PathBuf> {
     let backend_dir = std::env::var_os("ONECAT_BACKEND_LIB_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let arch_dir = match arch {
-        ArchBackend::Sm70 => std::env::var_os("ONECAT_SM70_LIB_DIR"),
-        ArchBackend::Sm86 => std::env::var_os("ONECAT_SM86_LIB_DIR"),
-        ArchBackend::Gaudi2 => std::env::var_os("ONECAT_GAUDI2_LIB_DIR"),
-        _ => None,
-    }
-    .filter(|v| !v.is_empty())
-    .map(PathBuf::from);
+    let arch_dir = arch
+        .lib_dir_env()
+        .and_then(std::env::var_os)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
@@ -296,29 +399,54 @@ pub fn resolve_backend_library_with_env(
     arch: ArchBackend,
     search_dirs: &[PathBuf],
     backend_dir_env: Option<&Path>,
-    sm70_dir_env: Option<&Path>,
+    arch_dir_env: Option<&Path>,
     exe_dir: Option<&Path>,
 ) -> Option<PathBuf> {
     let lib_name = arch.backend_lib_name();
-    let sm70_dir = sm70_dir_env.filter(|_| {
-        matches!(
-            arch,
-            ArchBackend::Sm70 | ArchBackend::Sm86 | ArchBackend::Gaudi2
-        )
-    });
+    let arch_dir = arch_dir_env.filter(|_| arch.lib_dir_env().is_some());
     for dir in search_dirs.iter().map(PathBuf::as_path) {
         let candidate = dir.join(lib_name);
         if candidate.is_file() {
             return Some(candidate);
         }
     }
-    for dir in [backend_dir_env, sm70_dir, exe_dir].into_iter().flatten() {
+    for dir in [backend_dir_env, arch_dir, exe_dir].into_iter().flatten() {
         let candidate = dir.join(lib_name);
         if candidate.is_file() {
             return Some(candidate);
         }
     }
     None
+}
+
+impl SM70ExecutionPlan {
+    /// [`Self::resolve`] for the backend library of `arch`, instead of the loaded one.
+    pub fn resolve_for_arch(
+        arch: ArchBackend,
+        config: &EngineConfig,
+        hw_infos: &[DeviceInfo],
+        model_cfg: &ModelConfig,
+    ) -> Result<Self> {
+        Self::resolve_for_arch_with_dcp(arch, config, hw_infos, model_cfg, model_cfg.dcp_enabled)
+    }
+
+    /// [`Self::resolve_with_dcp`] for the backend library of `arch`.
+    pub fn resolve_for_arch_with_dcp(
+        arch: ArchBackend,
+        config: &EngineConfig,
+        hw_infos: &[DeviceInfo],
+        model_cfg: &ModelConfig,
+        enable_dcp: bool,
+    ) -> Result<Self> {
+        Self::resolve_for_backend(
+            config,
+            hw_infos,
+            model_cfg,
+            enable_dcp,
+            SchedulerPolicyConfig::default(),
+            &arch.backend_info(),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -336,6 +464,29 @@ mod tests {
         let dir = std::env::temp_dir().join(name);
         fs::create_dir_all(&dir).expect("create temp test dir");
         dir
+    }
+
+    #[test]
+    fn sm70_family_is_volta_and_turing() {
+        for (major, minor, family) in [
+            (7, 0, Some(ArchBackend::Sm70)),
+            (7, 5, Some(ArchBackend::Sm75)),
+            (8, 0, None),
+            (8, 6, None),
+            (8, 9, None),
+            (9, 0, None),
+            (6, 1, None),
+            (7, 2, None),
+        ] {
+            assert_eq!(
+                ArchBackend::from_compute_capability(major, minor)
+                    .filter(|backend| backend.is_sm70_family()),
+                family,
+                "({major}, {minor})"
+            );
+        }
+        assert!(BackendCapabilities::baseline_for_arch(ArchBackend::Sm70).has_nvlink_p2p_ll());
+        assert!(!BackendCapabilities::baseline_for_arch(ArchBackend::Sm75).has_nvlink_p2p_ll());
     }
 
     #[test]
@@ -361,7 +512,11 @@ mod tests {
             Some(ArchBackend::Sm90)
         );
         assert_eq!(ArchBackend::from_compute_capability(6, 1), None);
-        assert_eq!(ArchBackend::from_compute_capability(7, 5), None);
+        assert_eq!(
+            ArchBackend::from_compute_capability(7, 5),
+            Some(ArchBackend::Sm75)
+        );
+        assert_eq!(ArchBackend::from_compute_capability(7, 2), None);
     }
 
     #[test]
@@ -371,12 +526,47 @@ mod tests {
         assert_eq!(ArchBackend::Sm70.min_sm(), 70);
         assert_eq!(ArchBackend::Sm70.max_sm(), 70);
 
+        assert_eq!(ArchBackend::Sm75.arch_name(), "sm75");
+        assert_eq!(ArchBackend::Sm75.backend_lib_name(), "lib1cat_sm75.so");
+        assert_eq!(ArchBackend::Sm75.min_sm(), 75);
+        assert_eq!(ArchBackend::Sm75.max_sm(), 75);
+        assert_eq!(ArchBackend::Sm75.lib_dir_env(), Some("ONECAT_SM75_LIB_DIR"));
+        assert_eq!(ArchBackend::Sm90.lib_dir_env(), None);
+        assert_eq!(
+            ArchBackend::Gaudi2.lib_dir_env(),
+            Some("ONECAT_GAUDI2_LIB_DIR")
+        );
+
         assert_eq!(ArchBackend::Sm80.backend_lib_name(), "lib1cat_sm80.so");
         assert_eq!(ArchBackend::Sm86.backend_lib_name(), "lib1cat_sm86.so");
         assert_eq!(ArchBackend::Sm86.min_sm(), 86);
         assert_eq!(ArchBackend::Sm86.max_sm(), 86);
         assert_eq!(ArchBackend::Sm89.backend_lib_name(), "lib1cat_sm89.so");
         assert_eq!(ArchBackend::Sm90.backend_lib_name(), "lib1cat_sm90.so");
+    }
+
+    #[test]
+    fn loader_table_and_arch_backend_agree_on_every_capability() {
+        for major in 0..=12 {
+            for minor in 0..=9 {
+                assert_eq!(
+                    onecat_ops::library_for_capability(major, minor),
+                    ArchBackend::from_compute_capability(major, minor)
+                        .map(ArchBackend::backend_lib_name),
+                    "capability {major}.{minor}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn baseline_matches_the_linked_library() {
+        let linked = onecat_ops::query_backend_info().expect("query_backend_info");
+        let arch = [ArchBackend::Sm70, ArchBackend::Sm75, ArchBackend::Sm86]
+            .into_iter()
+            .find(|arch| arch.arch_name() == linked.arch_name)
+            .unwrap_or_else(|| panic!("unknown linked architecture {}", linked.arch_name));
+        assert_eq!(arch.backend_info(), linked);
     }
 
     #[test]
@@ -477,5 +667,20 @@ mod tests {
         let _ = fs::remove_dir_all(&dir_backend);
         let _ = fs::remove_dir_all(&dir_sm70);
         let _ = fs::remove_dir_all(&dir_exe);
+    }
+
+    #[test]
+    fn resolve_backend_library_uses_the_turing_library_name_and_directory() {
+        let dir_sm75 = make_temp_dir("sm75");
+        let lib_sm75 = dir_sm75.join("lib1cat_sm75.so");
+        fs::write(&lib_sm75, b"sm75").expect("write sm75 lib");
+        let got =
+            resolve_backend_library_with_env(ArchBackend::Sm75, &[], None, Some(&dir_sm75), None);
+        assert_eq!(got, Some(lib_sm75));
+        // The Volta library name is not found in the Turing directory.
+        let got_sm70 =
+            resolve_backend_library_with_env(ArchBackend::Sm70, &[], None, Some(&dir_sm75), None);
+        assert_eq!(got_sm70, None);
+        let _ = fs::remove_dir_all(&dir_sm75);
     }
 }

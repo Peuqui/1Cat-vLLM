@@ -83,6 +83,13 @@ cmake --build "$BUILD/cpp" -j"$(nproc)"
 echo "--- [C] ELF Hygiene Gate (0 libtorch, 0 libpython) ---"
 bash "$SRC/tools/v2/check_v2_hygiene.sh" --check-elf "$BUILD/cpp"
 
+echo "--- [C2] sm_75 library (lib1cat_sm75.so, same sources) ---"
+cmake -S "$SRC/csrc/sm70" -B "$BUILD/sm75" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DONECAT_SM_ARCH=75
+cmake --build "$BUILD/sm75" -j"$(nproc)"
+bash "$SRC/tools/v2/check_v2_hygiene.sh" --all "$SRC" "$BUILD/sm75"
+
 echo "--- [D] Rust 2024 Workspace Build (onecat binary) ---"
 export ONECAT_SM70_LIB_DIR="$BUILD/cpp"
 export CARGO_TARGET_DIR="$BUILD/cargo-target"
@@ -93,6 +100,9 @@ echo "--- [E] Build-Time SM70 Silicon Audit (lmem == 0, pure-Rust onecat audit-p
 LD_LIBRARY_PATH="$BUILD/cpp:${LD_LIBRARY_PATH:-}" \
   "$BUILD/cargo-target/release/onecat" audit-ptx "$BUILD/cpp/lib1cat_sm70.so" --strict \
   --json-out "$BUILD/sm70_ptx_audit.json"
+LD_LIBRARY_PATH="$BUILD/cpp:${LD_LIBRARY_PATH:-}" \
+  "$BUILD/cargo-target/release/onecat" audit-ptx "$BUILD/sm75/lib1cat_sm75.so" --strict \
+  --json-out "$BUILD/sm75_ptx_audit.json"
 
 echo "--- [F] CTest Real-V100 Silicon Suite ---"
 ctest --test-dir "$BUILD/cpp" --output-on-failure

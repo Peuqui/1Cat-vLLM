@@ -6,7 +6,7 @@ use onecat_ops::DeviceInfo;
 use serde_json::json;
 
 use super::SM70ExecutionPlan;
-use crate::{EngineConfig, KvCodecKind, ModelConfig};
+use crate::{ArchBackend, EngineConfig, KvCodecKind, ModelConfig};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -94,7 +94,7 @@ fn qwen25_fp16_cfg() -> ModelConfig {
 }
 
 fn dsv41_plan(cfg: &EngineConfig) -> anyhow::Result<SM70ExecutionPlan> {
-    SM70ExecutionPlan::resolve(cfg, &full_mesh_v100s(4), &deepseek_v41_cfg())
+    crate::plan::resolve_on_volta(cfg, &full_mesh_v100s(4), &deepseek_v41_cfg())
 }
 
 fn dsv41_pp4_tp4_cfg() -> EngineConfig {
@@ -156,7 +156,7 @@ fn dsv41_reports_the_fixed_int8_kv_codec_and_rejects_other_codecs() {
     }
 
     // A family with a selectable codec keeps echoing the request.
-    let q4_int8 = SM70ExecutionPlan::resolve(
+    let q4_int8 = crate::plan::resolve_on_volta(
         &EngineConfig {
             tp_size: 4,
             kv_codec: KvCodecKind::Int8PerTokenHead,
@@ -197,7 +197,7 @@ fn dsv41_drops_the_hicache_budget_and_reports_zero() {
     );
 
     // A family with a host offload path keeps the requested budget untouched.
-    let q4_hicache = SM70ExecutionPlan::resolve(
+    let q4_hicache = crate::plan::resolve_on_volta(
         &EngineConfig {
             tp_size: 4,
             hicache_cpu_gb: 64.0,
@@ -234,7 +234,7 @@ fn max_context_error_only_suggests_a_kv_codec_switch_while_fp16() {
         strict_plan: true,
         ..EngineConfig::default()
     };
-    let fp16_err = SM70ExecutionPlan::resolve(&million, &hw2, &qwen25_fp16_cfg())
+    let fp16_err = crate::plan::resolve_on_volta(&million, &hw2, &qwen25_fp16_cfg())
         .expect_err("a 1M FP16 context must exceed the hard ceiling")
         .to_string();
     assert!(
@@ -246,7 +246,7 @@ fn max_context_error_only_suggests_a_kv_codec_switch_while_fp16() {
         "got: {fp16_err}"
     );
     assert!(
-        SM70ExecutionPlan::resolve(
+        crate::plan::resolve_on_volta(
             &EngineConfig {
                 kv_codec: KvCodecKind::Int8PerTokenHead,
                 ..million
@@ -264,7 +264,7 @@ fn max_context_error_only_suggests_a_kv_codec_switch_while_fp16() {
         strict_plan: true,
         ..EngineConfig::default()
     };
-    let int8_err = SM70ExecutionPlan::resolve(
+    let int8_err = crate::plan::resolve_on_volta(
         &EngineConfig {
             kv_codec: KvCodecKind::Int8PerTokenHead,
             ..impossible
@@ -370,7 +370,7 @@ fn muse_glimmer_plan_resolves_nvfp4_and_bf16_defaults() {
         mtp_steps: 7,
         ..EngineConfig::default()
     };
-    let plan = SM70ExecutionPlan::resolve(&cfg, &hw4, &nvfp4).unwrap();
+    let plan = crate::plan::resolve_on_volta(&cfg, &hw4, &nvfp4).unwrap();
     assert_eq!(plan.dcp_size, 1);
     assert_eq!(plan.accel.comm.policy, CommAccelPolicy::DirectPushArRmsNorm);
     assert_eq!(plan.accel.spec.policy, SpecAccelPolicy::DFlash2Parallel);
@@ -380,7 +380,7 @@ fn muse_glimmer_plan_resolves_nvfp4_and_bf16_defaults() {
         kv_codec: KvCodecKind::Tq4Nc,
         ..cfg.clone()
     };
-    assert!(SM70ExecutionPlan::resolve(&bad_kv, &hw4, &nvfp4).is_err());
+    assert!(crate::plan::resolve_on_volta(&bad_kv, &hw4, &nvfp4).is_err());
 
     let bf16 = ModelConfig::from_json_value(&json!({
         "architectures": ["MuseGlimmerForCausalLM"],
@@ -395,7 +395,7 @@ fn muse_glimmer_plan_resolves_nvfp4_and_bf16_defaults() {
     }))
     .unwrap();
     assert_eq!(bf16.quant_scheme, QuantScheme::Fp16);
-    let plan_bf16 = SM70ExecutionPlan::resolve(&cfg, &hw4, &bf16).unwrap();
+    let plan_bf16 = crate::plan::resolve_on_volta(&cfg, &hw4, &bf16).unwrap();
     assert_eq!(
         plan_bf16.accel.comm.policy,
         CommAccelPolicy::DirectPushArRmsNorm
@@ -443,7 +443,7 @@ fn sm86_tp2_nvlink_plan_and_mixed_sm_rejection() {
         strict_plan: true,
         ..EngineConfig::default()
     };
-    let plan = SM70ExecutionPlan::resolve(&cfg, &hw2, &model).unwrap();
+    let plan = SM70ExecutionPlan::resolve_for_arch(ArchBackend::Sm86, &cfg, &hw2, &model).unwrap();
     assert_eq!(plan.sm_version, "SM86");
     assert!(plan.kernels.gemm.contains("sm86"));
     assert_eq!(plan.accel.gemm.policy, GemmAccelPolicy::Fp8Qpn8);
@@ -453,7 +453,7 @@ fn sm86_tp2_nvlink_plan_and_mixed_sm_rejection() {
     let mut mixed = hw2;
     mixed[1].sm_major = 7;
     mixed[1].sm_minor = 0;
-    assert!(SM70ExecutionPlan::resolve(&cfg, &mixed, &model).is_err());
+    assert!(SM70ExecutionPlan::resolve_for_arch(ArchBackend::Sm86, &cfg, &mixed, &model).is_err());
 }
 
 #[test]
@@ -475,7 +475,7 @@ fn sharded_qsa_needs_the_sm70_scorer_on_every_rank() {
             qsa_index,
             ..Default::default()
         };
-        SM70ExecutionPlan::resolve_with_scheduler_config(&cfg, devices, &model, true, policy)
+        crate::plan::resolve_on_volta_with(&cfg, devices, &model, true, policy)
     };
     use crate::QsaIndexMode::{ReplicatedFp16, ShardedFp16, ShardedInt8};
     plan(&hw, ShardedFp16).unwrap();
@@ -494,7 +494,7 @@ fn sharded_qsa_needs_the_sm70_scorer_on_every_rank() {
 #[test]
 fn a_host_backed_kv_pool_leaves_its_prefix_share_to_the_states() {
     let q4 = |hicache_cpu_gb: f32| {
-        SM70ExecutionPlan::resolve(
+        crate::plan::resolve_on_volta(
             &EngineConfig {
                 tp_size: 4,
                 hicache_cpu_gb,

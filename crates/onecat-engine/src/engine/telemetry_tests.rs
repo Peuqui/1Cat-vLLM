@@ -7,7 +7,7 @@ use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use onecat_ops::DeviceInfo;
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
+use onecat_plan::{ArchBackend, EngineConfig, ModelConfig, SM70ExecutionPlan};
 
 use super::{
     ResidentKvSummary, SpecGpuTimingSample, SpecGpuTimingSummary, SpecRoundSample,
@@ -77,7 +77,7 @@ fn mock_qwen4_plan_16gb() -> SM70ExecutionPlan {
         ..EngineConfig::default()
     };
     let hw: Vec<DeviceInfo> = (0..4).map(mock_v100_16gb).collect();
-    SM70ExecutionPlan::resolve(&cfg, &hw, &model).unwrap()
+    SM70ExecutionPlan::resolve_for_arch(ArchBackend::Sm70, &cfg, &hw, &model).unwrap()
 }
 
 #[test]

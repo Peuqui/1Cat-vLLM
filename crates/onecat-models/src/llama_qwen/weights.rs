@@ -204,6 +204,7 @@ pub(super) fn resolve_llama_qwen_kv_blocks(
 mod tests {
     use super::resolve_llama_qwen_kv_blocks;
     use onecat_ops::DeviceInfo;
+    use onecat_plan::ArchBackend;
     use onecat_plan::{EngineConfig, KvCodecKind, ModelConfig, SM70ExecutionPlan};
     use serde_json::json;
 
@@ -239,7 +240,7 @@ mod tests {
             kv_codec: KvCodecKind::Fp16,
             ..EngineConfig::default()
         };
-        SM70ExecutionPlan::resolve(&cfg, &hw, &model).unwrap()
+        SM70ExecutionPlan::resolve_for_arch(ArchBackend::Sm70, &cfg, &hw, &model).unwrap()
     }
 
     #[test]

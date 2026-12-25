@@ -44,6 +44,22 @@ bash tools/v2/check_v2_hygiene.sh --all --strict-fmt . build/cpp
 bash tools/v2/check_v2_hygiene.sh --check-elf crates/target/release
 ```
 
+### Turing (`sm_75`)
+
+Turing hosts build a second library, `lib1cat_sm75.so`, from the same sources, in its own build directory (one directory per architecture), and run the same checks on it. `onecat audit-ptx` takes the architecture from the library name (`--arch auto`) and expects exactly that cubin:
+
+```bash
+cmake -S csrc/sm70 -B build/sm75 -G Ninja -DCMAKE_BUILD_TYPE=Release -DONECAT_SM_ARCH=75
+cmake --build build/sm75 -j"$(nproc)"
+ctest --test-dir build/sm75 --output-on-failure
+crates/target/release/onecat audit-ptx build/sm75/lib1cat_sm75.so --strict   # sms=['75']
+bash tools/v2/check_v2_hygiene.sh --all --strict-fmt . build/sm75
+# Rust tests against the Turing library (the loader takes the library of the first visible card):
+ONECAT_SM75_LIB_DIR="$PWD/build/sm75" cargo test --manifest-path crates/Cargo.toml --workspace --locked
+```
+
+The loader picks the library by the compute capability of the first visible GPU (`CUDA_VISIBLE_DEVICES` applies) and the planner checks every GPU against it: a Turing card needs `lib1cat_sm75.so`, a V100 needs `lib1cat_sm70.so`. The planner tests name their backend, so `cargo test --workspace` passes against either library.
+
 ## Non-Negotiable CI Gates
 
 Every pull request must pass `.github/workflows/v2-ci.yml`:
@@ -52,7 +68,7 @@ Every pull request must pass `.github/workflows/v2-ci.yml`:
 - **Zero Tracked Python**: `git ls-files '*.py'` must be empty.
 - **Shellcheck**: `shellcheck -s bash --severity=error tools/v2/*.sh`.
 - **Rust Quality**: `cargo fmt --all -- --check` and `cargo clippy --workspace --locked --all-targets -- -D warnings`.
-- **ABI & Silicon Audit**: `test_abi_layout`, `onecat-sys` ABI layout tests, ELF `DT_NEEDED` check (`0 libtorch`, `0 libpython`), and `onecat audit-ptx --strict` (`sms=['70']`, `max_lmem == 0B`).
+- **ABI & Silicon Audit**: `test_abi_layout`, `onecat-sys` ABI layout tests, ELF `DT_NEEDED` check (`0 libtorch`, `0 libpython`), and `onecat audit-ptx --strict` per library (`lib1cat_sm70.so`: `sms=['70']`, `lib1cat_sm75.so`: `sms=['75']`, `max_lmem == 0B`).
 
 ## Pull requests, licensing and AI disclosure
 

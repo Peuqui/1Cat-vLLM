@@ -19,7 +19,7 @@
        |                                       Zero-Unsafe Modular Model Recipes (default <= 800 LOC) + Shared blocks/*)
 [L2.5] crates/onecat-ops -> onecat-sys        (Safe typed GPU/Host/Pinned/P2P-LL wrappers; single-source dlopen FFI)
        |  pure C ABI: csrc/core/include/onecat/*.h (386 symbols, ABI 20305 layout-checked structs, zero CUDA/Torch headers)
-[L2] csrc/{core,sm70,sm86}/kernels/{common,   (Portable core + orthogonal AOT sm_70 / sm_86 kernels across 8 families;
+[L2] csrc/{core,sm70,sm86}/kernels/{common,   (Portable core + orthogonal AOT sm_70 / sm_75 / sm_86 kernels across 8 families;
        gemm,attention,moe,norm_quant,ssm,      max_lmem == 0B; SM86 enforces shared <= 99 KiB)
        spec_decode,vision}
        |
@@ -44,7 +44,7 @@ Dependencies strictly flow top-down (`L5 -> L4 -> L3 -> L2.5 -> L2/L1/L0`). Neve
    - CUDA `.cu` / `.cuh` files under `csrc/sm70/{kernels,comm}`: **`<= 1,500 LOC`**
    - Public C ABI headers under `csrc/sm70/include/onecat/*.h`: **`<= 800 LOC`**
 6. **Zero Panic / Zero Env-Var Zoo**: Zero production `.unwrap()` / `.expect()` across `crates/onecat-{kv,weights,vision,plan,models,engine,serve,cli}/src/` (allowed inside `#[cfg(test)]`). Zero `getenv()` in `csrc/sm70/kernels/`. All runtime knobs flow through `onecat-plan::EngineConfig` (**`<= 25` typed fields**) into `SM70ExecutionPlan`.
-7. **Compile-Time Silicon Hygiene**: `onecat audit-ptx --strict` (`--arch sm70` / `--arch sm86`) requires single-arch cubins, **`max_lmem == 0B`** (zero local/stack spill, even for allowlisted kernels), `regs <= 128` outside explicitly allowlisted WMMA prefill/GDN kernels, and `shared <= 99 KiB` on SM86.
+7. **Compile-Time Silicon Hygiene**: `onecat audit-ptx --strict` (`--arch sm70` / `--arch sm86`) requires single-arch cubins (with `--arch auto` the architecture of the library: `lib1cat_sm70.so`: `sms=['70']`, `lib1cat_sm75.so`: `sms=['75']`, built from the same sources with `-DONECAT_SM_ARCH=70|75`), **`max_lmem == 0B`** (zero local/stack spill, even for allowlisted kernels), `regs <= 128` outside explicitly allowlisted WMMA prefill/GDN kernels, and `shared <= 99 KiB` on SM86.
 8. **Zero-Config Commercial Defaults & Dual-Track SpecDecode Benchmarking**:
    - `onecat serve` defaults to Vision ON (unlimited images), Tool Calling ON, Prefix Cache ON, Adaptive Speculative Decoding ON (`--spec-dynamic`).
    - Always benchmark speed regressions on **Track A (`--no-spec-dynamic`, fixed-K raw `ms/round`)** and report **Track B (default dynamic)** separately on real workloads. Never mask verify latency regressions behind high acceptance rates.

@@ -8,6 +8,7 @@
 // MMAs and P needs no barrier across the block.
 
 #include "../common/sm70_common.cuh"
+#include "../common/target_arch.hpp"
 
 #include <atomic>
 #include <cfloat>
@@ -358,6 +359,12 @@ OnecatStatus launch(const __half* q, const __half* k, const __half* v,
                     const int32_t* cu_seqlens, __half* output,
                     int32_t total_tokens, int32_t num_images, int32_t num_heads,
                     float softmax_scale, int32_t cur_dev, cudaStream_t cu) {
+  // The tile needs 76 to 92 KiB of dynamic shared memory (head_dim 64 to 128);
+  // Turing (sm_75) allows 64 KiB per block. UNSUPPORTED makes the caller use
+  // the 8-row kernels instead.
+  if (sizeof(VarlenSmem<kD>) > onecat::sm70::kMaxSmemPerBlockBytes) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   static std::atomic<uint32_t> prepared{0u};
   const uint32_t dev_bit = 1u << (cur_dev & 31);
   if ((prepared.load(std::memory_order_relaxed) & dev_bit) == 0u) {
@@ -380,7 +387,8 @@ OnecatStatus launch(const __half* q, const __half* k, const __half* v,
 
 }  // namespace
 
-// ONECAT_ERR_UNSUPPORTED (nothing launched) for a head_dim without a kernel.
+// ONECAT_ERR_UNSUPPORTED (nothing launched) for a head_dim without a kernel
+// and where the tile does not fit the target's shared memory.
 OnecatStatus launch_varlen_flash_sdpa(
     const __half* q, const __half* k, const __half* v,
     const int32_t* cu_seqlens, __half* output, int32_t total_tokens,

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use onecat_models::ModelRecipe;
 use onecat_ops::{BackendInfo, CompiledCreateParams, CompiledRunner, DeviceInfo};
-use onecat_plan::{EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan};
+use onecat_plan::{EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan, backend_mismatch};
 use tracing::{error, info};
 
 use crate::pd_disagg::PdOrchestrator;
@@ -34,23 +34,11 @@ pub(super) fn validate_backend_sm_range(
     devices: &[i32],
     hw_infos: &[DeviceInfo],
 ) -> Result<()> {
-    if backend_info.min_sm == 0 && backend_info.max_sm == 0 {
-        return Ok(());
-    }
     for &dev in devices {
-        if let Some(hw) = hw_infos.iter().find(|h| h.device_id == dev) {
-            let sm = (hw.sm_major.max(0) as u32) * 10 + (hw.sm_minor.max(0) as u32);
-            if sm < backend_info.min_sm || sm > backend_info.max_sm {
-                bail!(
-                    "GPU {} ({}) is SM{}, outside loaded backend {} range SM{}..=SM{}",
-                    hw.device_id,
-                    hw.name,
-                    sm,
-                    backend_info.backend_lib,
-                    backend_info.min_sm,
-                    backend_info.max_sm
-                );
-            }
+        if let Some(hw) = hw_infos.iter().find(|h| h.device_id == dev)
+            && let Some(reason) = backend_mismatch(backend_info, hw)
+        {
+            bail!("{reason}");
         }
     }
     Ok(())

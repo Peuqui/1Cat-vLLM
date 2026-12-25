@@ -104,7 +104,7 @@ __global__ __launch_bounds__(128, 8) void int8_qpn8_quant_pack_concat_kernel(
 // Fast exact K=2048 M<=8 kernel specialized for 1 or 2 outputs with alpha=1.0
 // (zero SplitOutPod 80B param overhead -> exact v1.6.1 10.96 us speed!).
 template <bool FusedBA, bool Split2>
-__global__ __launch_bounds__(256, 5) void int8_qpn8_tile16_k2048_m8_fast2_kernel(
+__global__ __launch_bounds__(256, onecat::sm70::min_blocks_per_sm(256, 5)) void int8_qpn8_tile16_k2048_m8_fast2_kernel(
     const uint8_t* __restrict__ codes, const half* __restrict__ group_scales,
     const half* __restrict__ input, half* __restrict__ output,
     half* __restrict__ out1, const half* __restrict__ ba_weight,
@@ -290,7 +290,7 @@ __global__ __launch_bounds__(256, 5) void int8_qpn8_tile16_k2048_m8_fast2_kernel
 
 // Fast exact K=2048 M<=8 kernel (Tile=16, Warps=8, SplitK=16, 5 CTAs/SM, ~10.5 us)
 template <bool FusedBA, bool kSplitOut>
-__global__ __launch_bounds__(256, 5) void int8_qpn8_tile16_k2048_m8_kernel(
+__global__ __launch_bounds__(256, onecat::sm70::min_blocks_per_sm(256, 5)) void int8_qpn8_tile16_k2048_m8_kernel(
     const uint8_t* __restrict__ codes, const half* __restrict__ group_scales,
     const half* __restrict__ input, half* __restrict__ output,
     SplitOutPod split_pod, const half* __restrict__ ba_weight,

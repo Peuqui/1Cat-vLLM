@@ -375,16 +375,44 @@ static int fp16_lt_speed_bucket(int m) {
   return (m <= mid) ? mid : hi;
 }
 
+// Fewest parts the K products of a call without row invariance are added up in. On Turing the
+// heuristic runs a long K in one part, whose FP32 sum is less exact than the FP16 output needs:
+// 3.32 times the rounding bound for K = 17408 (test_fp8_block_prefill_accuracy, limit 2).
+static int fp16_lt_min_parts(int k) {
+#if defined(ONECAT_TARGET_SM75)
+  constexpr int kMaxPartK = 6144;
+  return (k + kMaxPartK - 1) / kMaxPartK;
+#else
+  (void)k;
+  return 1;
+#endif
+}
+
+// Rows of one such call whose FP32 partial sums fit the workspace: the largest row bucket that
+// does, because the algorithm is chosen for the upper bound of the bucket.
+static int fp16_lt_max_rows(int parts, int n, size_t ws_bytes) {
+  if (parts <= 1) {
+    return 1 << 30;
+  }
+  const size_t fit = ws_bytes / (static_cast<size_t>(parts) * n * sizeof(float));
+  int rows = fp16_lt_speed_bucket(1);
+  for (int next = fp16_lt_speed_bucket(rows + 1); static_cast<size_t>(next) <= fit;
+       next = fp16_lt_speed_bucket(rows + 1)) {
+    rows = next;
+  }
+  return rows;
+}
+
 // The first algorithm of the unrestricted cuBLASLt heuristic for a call, with its split-K
 // partial sums in FP32 instead of the FP16 output type. `bucket` describes the call with
 // `m_bucket` rows, the upper bound of its row bucket: the heuristic is asked for that row count
 // and every candidate must fit the workspace for it, so the choice holds for every row count of
 // the bucket (the FP32 partials take parts x M x N x 4 bytes) and does not depend on which one
 // came first. Tile and split stay where cuBLAS accepts them with FP32 partials; otherwise see
-// below.
+// below. The split is never below `min_parts`.
 static bool try_init_default_lt_algo_fp32_partials(
     cublasLtHandle_t lt, const Fp16LtCachedDescs& bucket, int m_bucket,
-    size_t ws_bytes, cublasLtMatmulAlgo_t* out_algo) {
+    int min_parts, size_t ws_bytes, cublasLtMatmulAlgo_t* out_algo) {
   cublasLtMatmulHeuristicResult_t first{};
   int found = 0;
   cublasLtMatmulPreference_t pref = nullptr;
@@ -409,7 +437,7 @@ static bool try_init_default_lt_algo_fp32_partials(
   cublasLtMatmulAlgoConfigGetAttribute(&first.algo,
                                        CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
                                        &split_k, sizeof(split_k), &sz);
-  split_k = std::max(split_k, 1);
+  split_k = std::max(split_k, min_parts);
   // `base` with `sk` parts and FP32 partial sums, when cuBLAS accepts it and it fits.
   const auto fp32_partials = [&](cublasLtMatmulAlgo_t base, int sk) {
     const uint32_t red = (sk > 1) ? CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE
@@ -456,7 +484,7 @@ static bool try_init_default_lt_algo_fp32_partials(
       fp32_partials(hmma, split_k)) {
     return true;
   }
-  for (int sk = split_k - 1; sk >= 1; --sk) {
+  for (int sk = split_k - 1; sk >= min_parts; --sk) {
     if (fp32_partials(first.algo, sk)) {
       return true;
     }
@@ -561,7 +589,8 @@ static OnecatStatus try_fp16_cublaslt_tn(OnecatSession sess, int dev, int n,
     cached.valid = true;
   }
   if (!cached.valid && !row_invariant &&
-      try_init_default_lt_algo_fp32_partials(lt, sel, m_bucket, ws_bytes,
+      try_init_default_lt_algo_fp32_partials(lt, sel, m_bucket,
+                                             fp16_lt_min_parts(k), ws_bytes,
                                              &cached.algo)) {
     cached.valid = true;
   }
@@ -768,6 +797,24 @@ OnecatStatus onecat::sm70::fp16_detail::gemm_fp16_tn_fp32acc(
           return st;
         }
         row += rows;
+      }
+      return ONECAT_OK;
+    }
+  }
+  if (use_lt && !row_invariant) {
+    size_t ws_bytes = 0;
+    onecat::detail::unwrap_cublas_ws(sess, &ws_bytes);
+    const int max_rows = fp16_lt_max_rows(fp16_lt_min_parts(k), n, ws_bytes);
+    if (m > max_rows) {
+      for (int row = 0; row < m; row += max_rows) {
+        const OnecatStatus st = gemm_fp16_tn_fp32acc(
+            sess, cublas, dev, std::min(m - row, max_rows), n, k, alpha, beta,
+            static_cast<const __half*>(a) + static_cast<size_t>(row) * k, b,
+            static_cast<__half*>(c) + static_cast<size_t>(row) * ldc, ldc,
+            out_fp32, row_invariant, caller, cu_stream);
+        if (st != ONECAT_OK) {
+          return st;
+        }
       }
       return ONECAT_OK;
     }

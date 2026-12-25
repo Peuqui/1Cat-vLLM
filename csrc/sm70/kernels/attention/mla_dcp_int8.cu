@@ -1100,7 +1100,10 @@ OnecatStatus onecat_attn_mla_dcp_int8(OnecatSession sess,
       num_splits = desired;
   }
   const uint32_t dev_bit = (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
-  if (num_splits == 1 && desc->local_q_heads == 16 && dcp_size == 4 && desc->num_tokens >= 16) {
+  // The 64-head kernel needs more dynamic shared memory than Turing offers; there
+  // the 16-head kernel below (also used for fewer than 16 tokens) takes over.
+  if (num_splits == 1 && desc->local_q_heads == 16 && dcp_size == 4 && desc->num_tokens >= 16 &&
+      kFused64Fits) {
     return launch_mla_dcp_fused64_local(desc, target_dev, dcp_size, dcp_mask,
                                         dcp_shift, cu_stream);
   }

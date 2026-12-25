@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — Pure-Rust Build-Time SM70 Silicon Hygiene Audit Gate (`onecat audit-ptx`).
+// 1Cat-vLLM 2.0.0 — Pure-Rust Build-Time Silicon Hygiene Audit Gate (`onecat audit-ptx`).
 //
-// Runs `cuobjdump --dump-resource-usage` and `cuobjdump --list-elf` on compiled SM70
-// artifacts (`lib1cat_sm70.so` or `.o` files) and enforces hard Volta silicon invariants:
+// Runs `cuobjdump --dump-resource-usage` and `cuobjdump --list-elf` on compiled artifacts
+// (`lib1cat_sm70.so`, `lib1cat_sm75.so`, `.o` files) and enforces hard silicon invariants:
 //   1. Zero local/stack memory spills (`stack + local <= max_lmem`, default 0B).
-//   2. Register count within SM70 occupancy ceiling (`regs <= max_regs`, default 128;
+//   2. Register count within the occupancy ceiling (`regs <= max_regs`, default 128;
 //      allowlisted high-tile WMMA/GDN/paged-prefill/skinny-MoE kernels up to 255).
-//   3. Target ELF architecture strictly `sm_70` cubin (zero PTX-only JIT or foreign SM arch).
+//   3. Target ELF architecture strictly the expected cubin (`sm_70` in `lib1cat_sm70.so`, `sm_75`
+//      in `lib1cat_sm75.so`; zero PTX-only JIT or foreign SM arch).
+//
+// The `[sm70_ptx_audit]` log prefix and the `sm70_ptx_audit.json` file name are the tool's
+// historic name, not the audited architecture: every line names that in `sms=[...]`.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -59,7 +63,7 @@ pub(crate) const SM86_MAX_SHARED_BYTES: u64 = 99 * 1024;
 
 fn infer_sm_from_artifact_name(artifact: &Path) -> Option<&'static str> {
     let name = artifact.file_name()?.to_string_lossy().to_ascii_lowercase();
-    for sm in ["70", "80", "86", "89", "90"] {
+    for sm in ["70", "75", "80", "86", "89", "90"] {
         if name.contains(&format!("sm{sm}")) || name.contains(&format!("sm_{sm}")) {
             return Some(sm);
         }
@@ -89,12 +93,15 @@ pub(crate) fn resolve_expected_sm(
             }
         }
         "sm70" | "70" => Ok("70".to_string()),
+        "sm75" | "75" => Ok("75".to_string()),
         "sm80" | "80" => Ok("80".to_string()),
         "sm86" | "86" => Ok("86".to_string()),
         "sm89" | "89" => Ok("89".to_string()),
         "sm90" | "90" => Ok("90".to_string()),
         other => {
-            bail!("unsupported --arch '{other}' (expected auto, sm70, sm80, sm86, sm89, sm90)")
+            bail!(
+                "unsupported --arch '{other}' (expected auto, sm70, sm75, sm80, sm86, sm89, sm90)"
+            )
         }
     }
 }
@@ -507,7 +514,7 @@ Resource usage:
     }
 
     #[test]
-    fn extracts_sm_arches_and_enforces_sm70_only_strict_gate() {
+    fn extracts_sm_arches_and_enforces_strict_gate_per_architecture() {
         let elf_ok = "ELF file    1: lib1cat_sm70.1.sm_70.cubin\nELF file    2: lib1cat_sm70.2.sm_70.cubin\n";
         let sms = extract_sm_arches(elf_ok);
         assert_eq!(sms, vec!["70"]);
@@ -525,6 +532,31 @@ Resource usage:
         let mixed_sms = vec!["70".to_string(), "80".to_string()];
         assert!(validate_strict_gates(&mixed_sms, &mixed_sms, &clean_rows).is_err());
         assert!(validate_strict_gates(&sms, &sms, &[]).is_err());
+
+        // Each library carries only its own architecture: sm_75 is rejected in the sm_70
+        // library and sm_70 in the sm_75 one.
+        let turing = vec!["75".to_string()];
+        assert!(validate_strict_gates_for_sm("75", &turing, &turing, &clean_rows).is_ok());
+        assert!(validate_strict_gates(&turing, &turing, &clean_rows).is_err());
+        assert!(validate_strict_gates_for_sm("75", &sms, &sms, &clean_rows).is_err());
+        let both = vec!["70".to_string(), "75".to_string()];
+        assert!(validate_strict_gates(&both, &both, &clean_rows).is_err());
+        assert!(validate_strict_gates_for_sm("75", &both, &both, &clean_rows).is_err());
+
+        // `--arch auto` binds each library name to its own architecture.
+        let sm75_path = Path::new("/build/sm75/lib1cat_sm75.so");
+        assert_eq!(
+            resolve_expected_sm("auto", sm75_path, &turing).unwrap(),
+            "75"
+        );
+        assert_eq!(
+            resolve_expected_sm("sm75", sm75_path, &turing).unwrap(),
+            "75"
+        );
+        assert_eq!(
+            resolve_expected_sm("auto", Path::new("/build/cpp/lib1cat_sm70.so"), &turing).unwrap(),
+            "70"
+        );
     }
 
     #[test]
