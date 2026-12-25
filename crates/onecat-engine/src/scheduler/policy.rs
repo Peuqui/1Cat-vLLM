@@ -803,9 +803,15 @@ pub(super) fn order_prefill_indices(
 }
 
 impl ContinuousScheduler {
+    /// Tokens to hold back at the end of each of several long prompts, so that one packed step
+    /// finishes them together, and whether to hold at all.
+    ///
+    /// Every step that finishes a prompt empties the pipeline once, so packing saves each later
+    /// prompt a refill of about `pp_stages` chunks and costs each earlier one the bodies of those
+    /// after it. It is done while no body is longer than `pp_stages` chunks. The exact refill is one
+    /// chunk less; the limit is set above it so that prompts of that length still end in one step.
     pub(super) fn pp_prefill_tail_reserve(&self, budget: usize) -> (usize, bool) {
         const MAX_PP_TAIL_PACK_SEQS: usize = 8;
-        const MAX_PP_TAIL_HOLD_BODY_TOKENS: usize = 160_000;
         const MAX_PP_TAIL_HOLD_STEPS: usize = 36;
         if self.policy.pp_stages() <= 1 || self.policy.pp_tail_hold_steps >= MAX_PP_TAIL_HOLD_STEPS
         {
@@ -828,17 +834,21 @@ impl ContinuousScheduler {
         }
         let raw = (budget / long_cnt).min(budget / 2).max(1);
         let res = if raw >= 64 { (raw / 64) * 64 } else { raw };
+        let longest_body = self.policy.pp_stages() * budget;
         let mut total_body_rem = 0usize;
         for s in &self.running {
             if !s.is_prefilling() {
                 continue;
+            }
+            if s.initial_uncached_tokens - res > longest_body {
+                return (0, false);
             }
             let left = s.req.prompt_tokens.len().saturating_sub(s.prompt_processed);
             if left > res && self.can_ensure_kv(s.req.id, s.prompt_processed, 1) {
                 total_body_rem = total_body_rem.saturating_add(left - res);
             }
         }
-        if total_body_rem == 0 || total_body_rem > MAX_PP_TAIL_HOLD_BODY_TOKENS {
+        if total_body_rem == 0 {
             return (0, false);
         }
         (res, true)
