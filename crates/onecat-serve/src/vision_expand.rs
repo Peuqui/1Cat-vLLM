@@ -510,8 +510,8 @@ fn expand_single_media_item(
             eff.patch_size,
             eff.merge_size,
             eff.min_pixels,
-            eff.max_image_tokens.max(1024),
-            None,
+            eff.max_image_tokens,
+            eff.max_wh_ratio,
         )?;
         let gthw = [1i32, dg.n_llm_h as i32, dg.n_llm_w as i32];
         let chash = salt_content_hash(base_hash, dg.best_width, dg.best_height, gthw);
@@ -688,6 +688,7 @@ mod tests {
             vision_end_token_id: 13,
             image_token_id: 10,
             image_break_token_id: 12,
+            max_wh_ratio: None,
         };
         let bounds = VisionPixelBounds::default();
         let img = DecodedMedia::Image {
