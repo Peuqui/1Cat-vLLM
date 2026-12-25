@@ -20,17 +20,19 @@ use onecat_weights::LinearWeight;
 // Which calls the kernel serves: those it is the faster route for. It reads the head's codes once
 // per `FP8_TOPK_ROWS_PER_PASS` input rows begun, so its time is a step function of the passes. The
 // logits route reads the head once per chunk of rows its logit buffer holds; one read is a GEMM
-// (a matrix-vector product for one row, a dequantised cuBLAS product above 16 rows) plus the
-// local Top-K. Two rules follow, both from `bench_lm_head_topk` (every row count 1..=64 at top-1,
+// (a matrix-vector product for one row, the tensor-core decode kernel for 2 to 16 rows, a
+// dequantised cuBLAS product above) plus the local Top-K. Two rules follow, both from `bench_lm_head_topk` (every row count 1..=64 at top-1,
 // 8, 16 and 32, heads [154 880, 4096] and [77 440, 4096] with random MXFP8 codes, one CUDA graph
 // per route, rounds alternating the route order):
 //
 // 1. Against a logits route that takes all rows in one read, the kernel is faster inside a row
-//    range per architecture: not for the first rows, where one pass costs more than the small
-//    GEMM, and not above the pass count that costs more than the cuBLAS product.
+//    range per architecture: not up to 16 rows, which the decode kernel serves in one read of
+//    about the time of one pass (up to 8 rows this kernel took 1.08 to 1.21 times as long on a
+//    Tesla V100 and 0.97 to 1.03 times on a Quadro RTX 8000, from 9 rows on about twice as
+//    long), and not above the pass count that costs more than the cuBLAS product.
 // 2. A logits route that needs at least `FP8_TOPK_HEAD_READS_PER_PASS` reads per kernel pass is
-//    slower at every row count: a pass costs less than that many single-row reads (at most 1.34
-//    of them on a Tesla V100 and 1.18 on a Quadro RTX 8000, over both heads and the four
+//    slower at every row count: a pass costs less than that many single-row reads (at most 1.29
+//    of them on a Tesla V100 and 1.06 on a Quadro RTX 8000, over both heads and the four
 //    candidate counts), and a read of more rows costs more than one of a single row.
 //
 // Both rules hold with the same row ranges at each of the four candidate counts, and they cover
@@ -50,10 +52,10 @@ const FP8_TOPK_MAX_ROWS: usize = 64;
 const FP8_TOPK_MAX_TOP_K: i32 = 32;
 /// Head reads of the logits route per kernel pass from which the kernel is faster (rule 2).
 const FP8_TOPK_HEAD_READS_PER_PASS: usize = 2;
-/// Rule 1 on Volta (Tesla V100): from two rows to six passes.
-const FP8_TOPK_ROWS_VOLTA: RangeInclusive<usize> = 2..=48;
-/// Rule 1 on Turing (Quadro RTX 8000): from five rows to four passes.
-const FP8_TOPK_ROWS_TURING: RangeInclusive<usize> = 5..=32;
+/// Rule 1 on Volta (Tesla V100): above the decode kernel's 16 rows, to six passes.
+const FP8_TOPK_ROWS_VOLTA: RangeInclusive<usize> = 17..=48;
+/// Rule 1 on Turing (Quadro RTX 8000): above the decode kernel's 16 rows, to five passes.
+const FP8_TOPK_ROWS_TURING: RangeInclusive<usize> = 17..=40;
 
 /// Rule 1 for the library `info` describes, or `None` for an architecture without a measurement.
 fn fp8_topk_rows_of(info: &BackendInfo) -> Option<RangeInclusive<usize>> {
@@ -317,9 +319,9 @@ mod tests {
     #[test]
     fn the_served_rows_follow_the_architecture_of_the_library() {
         let volta = fp8_topk_rows_of(&ArchBackend::Sm70.backend_info());
-        assert_eq!(volta, Some(2..=48));
+        assert_eq!(volta, Some(17..=48));
         let turing = fp8_topk_rows_of(&ArchBackend::Sm75.backend_info());
-        assert_eq!(turing, Some(5..=32));
+        assert_eq!(turing, Some(17..=40));
         // No measurement, no route: the logits route keeps every other architecture.
         for arch in [
             ArchBackend::Sm80,
@@ -346,16 +348,16 @@ mod tests {
 
     #[test]
     fn the_kernel_is_taken_only_where_it_is_the_faster_route() {
-        let (volta, turing) = (2..=48, 5..=32);
+        let (volta, turing) = (17..=48, 17..=40);
         // Rule 1: the logits route takes all rows in one read.
         let one_read = |served, rows| kernel_is_faster(served, rows, 64);
         assert_eq!(
-            [1, 2, 48, 49].map(|rows| one_read(&volta, rows)),
-            [false, true, true, false]
+            [1, 16, 17, 48, 49].map(|rows| one_read(&volta, rows)),
+            [false, false, true, true, false]
         );
         assert_eq!(
-            [4, 5, 32, 33].map(|rows| one_read(&turing, rows)),
-            [false, true, true, false]
+            [1, 16, 17, 40, 41].map(|rows| one_read(&turing, rows)),
+            [false, false, true, true, false]
         );
         // Rule 2: a logit buffer of one row costs a head read per row, two reads per pass from two
         // rows on, whatever the row count.
@@ -374,7 +376,7 @@ mod tests {
 
     #[test]
     fn the_kernel_takes_only_calls_inside_its_limits() {
-        let volta = Some(2..=48);
+        let volta = Some(17..=48);
         let takes = |served: &Option<RangeInclusive<usize>>, rows, top_k, vocab_rows| {
             kernel_takes(served.as_ref(), rows, top_k, vocab_rows, 1)
         };
