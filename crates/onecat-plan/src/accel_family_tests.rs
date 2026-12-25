@@ -137,10 +137,11 @@ fn rtx_pair_with_nvlink_mesh_lacks_ll_capability() {
     // Mesh bits address device ids 0 and 1.
     let hw = vec![device(0, 5, 0b10), device(1, 5, 0b01)];
     let p = AccelerationRegistry::resolve(&tp_config(2, vec![0, 1]), &hw, &qwen4_fp8());
-    assert_eq!(p.comm.policy, CommAccelPolicy::NcclRing);
-    assert!(!p.comm.active);
+    assert_eq!(p.comm.policy, CommAccelPolicy::PcieLl);
+    assert!(p.comm.active);
     assert!(p.comm.reason.contains("sm75"));
     assert!(p.comm.reason.contains("NVLINK_P2P_LL"));
+    assert!(p.comm.reason.contains("host-mapped"));
     assert_eq!(p.lm_head_top1.policy, LmHeadTop1Policy::DeviceArgmax);
     assert_eq!(p.moe.policy, MoeAccelPolicy::FusedFp8);
 }

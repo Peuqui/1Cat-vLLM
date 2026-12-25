@@ -3,8 +3,9 @@
 // 1CatRT V2 — Lockstep Attention-DP x Global-EP & L3 NVMe Topology Configuration.
 
 use anyhow::{Result, bail};
-use onecat_ops::DeviceInfo;
+use onecat_ops::{BackendInfo, DeviceInfo, OnecatBackendCaps};
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 /// Strongly-typed Copy-friendly topology & storage tier policy nested inside
 /// [`crate::SchedulerPolicyConfig`] so [`crate::EngineConfig`] stays strictly within `<= 25` fields.
@@ -87,6 +88,42 @@ impl TopologyConfig {
         }
         Ok(())
     }
+}
+
+/// Whether the planner may use NVLink across `selected_ids`: the links must exist and the loaded
+/// library must claim `NVLINK_P2P_LL`, as the communicator requires. Warns with the reason if not.
+pub(crate) fn usable_nvlink_mesh(
+    selected_hw: &[&DeviceInfo],
+    selected_ids: &[i32],
+    tp_size: usize,
+    backend: &BackendInfo,
+) -> bool {
+    if has_nvlink_link(selected_hw, selected_ids)
+        && !backend.has_cap(OnecatBackendCaps::ONECAT_CAP_NVLINK_P2P_LL)
+    {
+        warn!(
+            "TP{tp_size} devices {selected_ids:?} are NVLink-linked, but {} does not claim NVLINK_P2P_LL; NVLink is not used and the collectives run host-mapped over PCIe",
+            backend.backend_lib
+        );
+        return false;
+    }
+    let mesh = has_nvlink_p2p_topology(selected_hw, selected_ids);
+    if !mesh {
+        warn!(
+            "NVLink full-mesh or 2x4 dual-island bridge not detected across TP{tp_size} devices {selected_ids:?}; probing direct PCIe P2P at communicator initialization with host-mapped fallback"
+        );
+    }
+    mesh
+}
+
+/// Whether at least one pair of the selected devices is linked by NVLink.
+pub(crate) fn has_nvlink_link(selected_hw: &[&DeviceInfo], selected_ids: &[i32]) -> bool {
+    selected_hw.iter().any(|info| {
+        selected_ids.iter().any(|&peer| {
+            peer != info.device_id
+                && (info.nvlink_peers_mask & 1u32.checked_shl(peer as u32).unwrap_or(0)) != 0
+        })
+    })
 }
 
 /// Returns `true` when `selected_hw` forms either a full-mesh NVLink clique or an 8-GPU

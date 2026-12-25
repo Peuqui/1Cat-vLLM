@@ -37,7 +37,7 @@ pub(super) fn full_mesh_v100s(n: usize) -> Vec<DeviceInfo> {
         .collect()
 }
 
-fn qwen35_dense_cfg() -> ModelConfig {
+pub(super) fn qwen35_dense_cfg() -> ModelConfig {
     ModelConfig::from_json_value(&json!({
         "architectures": ["Qwen3_5ForConditionalGeneration"],
         "quantization_config": {"quant_method": "compressed-tensors", "format": "nvfp4-pack-quantized"},

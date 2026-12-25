@@ -23,6 +23,7 @@ use crate::state_pool_budget::{
     PrefixStateBudget, estimate_prefix_state_slot_bytes, probe_safe_host_ram_bytes,
     resolve_l2_state_pool_budget,
 };
+use crate::topology::usable_nvlink_mesh;
 use crate::vram_budget::{format_tight_capacity_warning, resolve_budget_and_concurrency};
 
 pub const DEFAULT_GRAPH_BUCKETS: [usize; 9] = [1, 2, 4, 8, 12, 16, 32, 64, 128];
@@ -54,6 +55,7 @@ pub struct SM70ExecutionPlan {
     pub gpu_name: String,
     pub sm_version: String,
     pub min_observed_sm_clock_mhz: i32,
+    /// NVLink is linked across the group and the library claims it (TP 1: `true`).
     pub nvlink_full_mesh: bool,
     pub kv_codec: KvCodecKind,
     pub block_size: usize,
@@ -308,18 +310,8 @@ impl SM70ExecutionPlan {
         }
 
         // 2. Validate NVLink topology for TP > 1 (full-mesh, or 8-GPU 2x4 dual-island bridge)
-        let nvlink_full_mesh = if config.tp_size > 1 {
-            let ok = has_nvlink_p2p_topology(&selected_hw, &selected_ids);
-            if !ok {
-                warn!(
-                    "NVLink full-mesh or 2x4 dual-island bridge not detected across TP{} devices {:?}; probing direct PCIe P2P at communicator initialization with host-mapped fallback",
-                    config.tp_size, selected_ids
-                );
-            }
-            ok
-        } else {
-            true
-        };
+        let nvlink_full_mesh = config.tp_size <= 1
+            || usable_nvlink_mesh(&selected_hw, &selected_ids, config.tp_size, backend);
 
         // 3. Validate model head & FFN sharding divisibility
         if !model_cfg.num_attention_heads.is_multiple_of(config.tp_size) {
@@ -767,8 +759,6 @@ impl SM70ExecutionPlan {
         })
     }
 }
-
-pub(crate) use crate::topology::has_nvlink_p2p_topology;
 
 #[cfg(test)]
 #[path = "plan_backend_tests.rs"]

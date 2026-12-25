@@ -10,7 +10,7 @@ use onecat_ops::DeviceInfo;
 use crate::backend::{ArchBackend, BackendCapabilities};
 use crate::config::EngineConfig;
 use crate::model_config::{ModelConfig, ModelFamily};
-use crate::topology::has_nvlink_p2p_topology;
+use crate::topology::{has_nvlink_link, has_nvlink_p2p_topology};
 
 pub(super) struct AccelContext {
     /// All selected devices are served by one native kernel set: the SM70 family library (Volta
@@ -26,6 +26,8 @@ pub(super) struct AccelContext {
     /// Every selected backend advertises `NVLINK_P2P_LL`.
     pub nvlink_ll: bool,
     pub nvlink_full_mesh: bool,
+    /// At least one pair of the selected devices is linked by NVLink.
+    pub nvlink_linked: bool,
     pub is_tp4_nvlink: bool,
     pub is_tp2_or_4_nvlink: bool,
     pub is_llama_qwen: bool,
@@ -87,6 +89,7 @@ impl AccelContext {
             has_turing,
             nvlink_ll,
             nvlink_full_mesh,
+            nvlink_linked: has_nvlink_link(&selected_hw, &selected_ids),
             is_tp4_nvlink: nvlink_paths && matches!(config.tp_size, 4 | 8),
             is_tp2_or_4_nvlink: nvlink_paths && (config.tp_size == 2 || config.tp_size == 4),
             is_llama_qwen: model_cfg.family == ModelFamily::Qwen35Dense

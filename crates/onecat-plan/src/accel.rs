@@ -685,6 +685,15 @@ fn resolve_comm(
         };
         return AccelDecision::fallback(CommAccelPolicy::SingleGpu, reason);
     }
+    if ctx.is_native && !ctx.nvlink_ll && ctx.nvlink_linked {
+        return AccelDecision::active(
+            CommAccelPolicy::PcieLl,
+            format!(
+                "{} lacks NVLINK_P2P_LL; NVLink is not used, TP{tp} LL collectives run host-mapped over PCIe",
+                ctx.backends_without_ll
+            ),
+        );
+    }
     if !ctx.nvlink_full_mesh {
         if ctx.is_native {
             return AccelDecision::active(
@@ -698,15 +707,6 @@ fn resolve_comm(
         return AccelDecision::fallback(
             CommAccelPolicy::NcclRing,
             format!("NVLink full-mesh absent across TP{tp}; falling back to NCCL Ring AllReduce"),
-        );
-    }
-    if ctx.is_native && !ctx.nvlink_ll {
-        return AccelDecision::fallback(
-            CommAccelPolicy::NcclRing,
-            format!(
-                "{} lacks NVLINK_P2P_LL; NVLink LL collectives disabled, falling back to NCCL Ring AllReduce",
-                ctx.backends_without_ll
-            ),
         );
     }
     if ctx.is_tp2_or_4_nvlink

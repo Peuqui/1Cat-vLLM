@@ -5,8 +5,9 @@
 
 use onecat_ops::DeviceInfo;
 
-use super::tests::{full_mesh_v100s, inkling2_cfg};
+use super::tests::{full_mesh_v100s, inkling2_cfg, qwen35_dense_cfg};
 use super::*;
+use crate::accel::CommAccelPolicy;
 use crate::backend::ArchBackend;
 
 /// Plan for V100 fixtures on the sm_70 backend library, whatever library is linked.
@@ -109,4 +110,44 @@ fn a_non_cuda_backend_plans_its_own_devices() {
     assert_eq!(plan.sm_version, "compiled");
     // A CUDA library does not serve them.
     assert!(resolve_on(&cfg, &gaudi, &model, ArchBackend::Sm70).is_err());
+}
+
+#[test]
+fn an_nvlink_pair_is_used_only_if_the_library_claims_it() {
+    let model = qwen35_dense_cfg();
+    let cfg = EngineConfig {
+        tp_size: 2,
+        max_concurrency: 16,
+        ..EngineConfig::default()
+    };
+    let lane_on = SchedulerPolicyConfig {
+        prefill_lane: true,
+        ..SchedulerPolicyConfig::default()
+    };
+    let v100s = full_mesh_v100s(2);
+    let mut turing = full_mesh_v100s(2);
+    for card in &mut turing {
+        card.sm_minor = 5;
+    }
+    let plan = |hw: &[DeviceInfo], arch: ArchBackend| {
+        let backend = arch.backend_info();
+        SM70ExecutionPlan::resolve_for_backend(&cfg, hw, &model, false, lane_on, &backend).unwrap()
+    };
+
+    let claimed = plan(&v100s, ArchBackend::Sm70);
+    assert!(claimed.nvlink_full_mesh);
+    assert!(claimed.prefill_lane.enabled, "{:?}", claimed.prefill_lane);
+    assert!(!claimed.accel.comm.reason.contains("NVLINK_P2P_LL"));
+
+    // lib1cat_sm75 does not claim NVLINK_P2P_LL.
+    let unclaimed = plan(&turing, ArchBackend::Sm75);
+    assert!(!unclaimed.nvlink_full_mesh);
+    assert!(!unclaimed.prefill_lane.enabled);
+    assert_eq!(unclaimed.kernels.comm, "pcie_ll_sm70");
+    assert_eq!(unclaimed.accel.comm.policy, CommAccelPolicy::PcieLl);
+    let reason = &unclaimed.accel.comm.reason;
+    assert!(
+        reason.contains("NVLINK_P2P_LL") && reason.contains("host-mapped"),
+        "{reason}"
+    );
 }
