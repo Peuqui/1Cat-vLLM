@@ -16,7 +16,7 @@ use crate::prefill_split::{
     PrefillPartnerLease, SplitPlan, SplitSync, partner_capacity, plan_split,
     resolve_split_min_tokens, save_rows, split_reserve_bytes, with_main_copy_path,
 };
-use crate::{PrefillLaneRunner, StepInput};
+use crate::{GraphCaptureDims, PrefillLaneRunner, StepInput};
 
 use super::Qwen4MoeRank;
 use super::layer_pass::LayerFlow;
@@ -180,6 +180,53 @@ impl Qwen4MoeRank {
         match self.overlap.as_mut() {
             Some(split) => save_rows(&mut split.pending, rows, num_tokens),
             None => (rows, num_tokens),
+        }
+    }
+
+    /// The pass of a step over all layers: the armed split, or one pass on `stream`.
+    /// Returns `Ok(false)` when cooperatively aborted via `cancel`.
+    pub(super) fn forward_prompt_pass(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        dims: GraphCaptureDims,
+        cancel: Option<crate::StepCancelContext<'_>>,
+        stream: OnecatStream,
+    ) -> Result<bool> {
+        let GraphCaptureDims {
+            num_seqs,
+            num_tokens,
+            max_q_len,
+            max_kv_len,
+            max_blocks_per_seq,
+        } = dims;
+        let save = self.split.take();
+        if self.split_armed() {
+            let _ = self.lm_head.ensure_p2p_ll_ready(comm, true)?;
+            self.forward_split(sess, comm, save, cancel, stream)
+        } else {
+            let ptrs = self.resolve_target_step_ptrs(false, DevicePtr::null())?;
+            let p2p_ll = self.lm_head.ensure_p2p_ll_ready(comm, true)?;
+            let sp_hc_graph_safe = self.dflash2.is_some() || self.mtp.is_some();
+            let mut view = self.exec_view(sp_hc_graph_safe);
+            view.split = save;
+            view.forward_target_layers_range_with_ptrs(
+                sess,
+                comm,
+                p2p_ll,
+                &ptrs,
+                0,
+                self.shared.layers.len(),
+                true,
+                true,
+                num_seqs,
+                num_tokens,
+                max_q_len,
+                max_kv_len,
+                max_blocks_per_seq,
+                cancel,
+                stream,
+            )
         }
     }
 

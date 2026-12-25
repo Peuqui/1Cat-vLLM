@@ -8,7 +8,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, Event, GraphCache, HostMutPtr, HostPtr, OnecatStream, Session,
+    Comm, DeviceMutPtr, Event, GraphCache, HostMutPtr, HostPtr, OnecatStream, Session,
 };
 use onecat_plan::AccelerationProfile;
 
@@ -313,38 +313,9 @@ impl ModelRunner for Qwen4MoeRank {
         let GraphCaptureDims {
             num_seqs,
             num_tokens,
-            max_q_len,
-            max_kv_len,
-            max_blocks_per_seq,
+            ..
         } = dims;
-        let save = self.split.take();
-        let completed = if self.split_armed() {
-            let _ = self.lm_head.ensure_p2p_ll_ready(comm, true)?;
-            self.forward_split(sess, comm, save, cancel, stream)?
-        } else {
-            let ptrs = self.resolve_target_step_ptrs(false, DevicePtr::null())?;
-            let p2p_ll = self.lm_head.ensure_p2p_ll_ready(comm, true)?;
-            let sp_hc_graph_safe = self.dflash2.is_some() || self.mtp.is_some();
-            let mut view = self.exec_view(sp_hc_graph_safe);
-            view.split = save;
-            view.forward_target_layers_range_with_ptrs(
-                sess,
-                comm,
-                p2p_ll,
-                &ptrs,
-                0,
-                self.shared.layers.len(),
-                true,
-                true,
-                num_seqs,
-                num_tokens,
-                max_q_len,
-                max_kv_len,
-                max_blocks_per_seq,
-                cancel,
-                stream,
-            )?
-        };
+        let completed = self.forward_prompt_pass(sess, comm, dims, cancel, stream)?;
         self.vision.clear_pending();
         if !completed {
             return Ok(crate::ForwardOutcome::Aborted);
@@ -416,6 +387,12 @@ impl ModelRunner for Qwen4MoeRank {
         self.usable_kv_blocks_impl()
     }
 
+    fn limit_tiered_prefill(&mut self, blocks: usize) {
+        if let Some(tkv) = &self.shared.tiered_kv {
+            tkv.limit_prefill(blocks);
+        }
+    }
+
     fn l1_hot_kv_blocks(&self) -> usize {
         self.l1_hot_kv_blocks_impl()
     }
@@ -434,6 +411,13 @@ impl ModelRunner for Qwen4MoeRank {
 
     fn save_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
         self.save_gdn_states_impl(copies, stream)
+    }
+
+    #[inline]
+    fn supports_decode_frontier_checkpoints(&self) -> bool {
+        !self.shared.gdn_pool.verify_replay_enabled()
+            && self.dflash2.as_ref().is_none_or(|df| df.ring.is_none())
+            && self.mtp.is_none()
     }
 
     fn plan_split_save(
