@@ -4,7 +4,9 @@
 //   T1  onecat_hadamard128_fp16 against a double precision host transform.
 //   T2  onecat_pooled_key_update_fp16 over chunks that start inside a pool, a chunk longer than the
 //       ring, decode tokens and two sequences with ring slots that are not the sequence numbers:
-//       every closed pool against a host reference computed from the complete history.
+//       every closed pool against a host reference computed from the complete history. Discarded
+//       positions written again at the bound ring_size = pool_size - 1 + discarded tokens, and a
+//       sequence with a negative ring slot (nothing stored, pools that need the ring untouched).
 //   T3  onecat_pooled_key_expand_topk: pool ids to token positions, the tail after the last pool,
 //       an idle row.
 //   T4  onecat_gemm_fp16_head_batched against a host reference (64 and 12 heads, the two
@@ -157,29 +159,47 @@ struct Run {
   int seq, start, len;
 };
 
-bool test_pooled_keys(OnecatSession sess, OnecatStream stream) {
-  std::mt19937 rng(2);
-  const int total[2] = {61, 40};
-  std::vector<__half> keys[2], gates[2];
-  for (int s = 0; s < 2; ++s) {
-    keys[s] = random_half(rng, static_cast<size_t>(total[s]) * kDim);
-    gates[s] = random_half(rng, static_cast<size_t>(total[s]) * kDim);
-  }
-  const auto ape = random_half(rng, static_cast<size_t>(kPool) * kDim);
-  Dev d_ape(sess, ape.size() * 2), d_slots(sess, 2 * 4);
-  upload(d_ape, ape, stream);
-  upload(d_slots, std::vector<int32_t>{1, 0}, stream);  // ring slots are not the sequence numbers
-  Dev d_ring_k(sess, 2 * kRing * kDim * 2), d_ring_g(sess, 2 * kRing * kDim * 2);
-  // Chunks that start inside a pool, a long chunk beyond the ring, decode tokens, and a chunk of
-  // one sequence next to a decode token of the other.
-  const std::vector<std::vector<Run>> steps = {
-      {{0, 0, 10}, {1, 0, 6}}, {{0, 10, 6}, {1, 6, 1}},  {{0, 16, 40}},
-      {{0, 56, 3}, {1, 7, 30}}, {{0, 59, 1}, {1, 37, 1}}, {{0, 60, 1}, {1, 38, 2}}};
+// Key and gate history per sequence, the per-slot bias and the rings of two slots. The first ring of
+// the allocation is a guard in front of slot 0: a negative slot would address it.
+constexpr float kUntouched = -7.0f;
+constexpr size_t kRingValues = static_cast<size_t>(kRing) * kDim;
+
+struct Pools {
+  OnecatSession sess;
+  OnecatStream stream;
+  std::vector<std::vector<__half>> keys, gates;
+  std::vector<__half> ape;
+  Dev d_ape, d_slots, d_ring_k, d_ring_g;
   int compared = 0;
-  for (size_t step = 0; step < steps.size(); ++step) {
+  int skipped = 0;
+
+  Pools(OnecatSession s, OnecatStream st, std::mt19937& rng, const std::vector<int>& total,
+        const std::vector<int32_t>& slots)
+      : sess(s),
+        stream(st),
+        ape(random_half(rng, static_cast<size_t>(kPool) * kDim)),
+        d_ape(s, ape.size() * 2),
+        d_slots(s, slots.size() * 4),
+        d_ring_k(s, 3 * kRingValues * 2),
+        d_ring_g(s, 3 * kRingValues * 2) {
+    for (int len : total) {
+      keys.push_back(random_half(rng, static_cast<size_t>(len) * kDim));
+      gates.push_back(random_half(rng, static_cast<size_t>(len) * kDim));
+    }
+    upload(d_ape, ape, stream);
+    upload(d_slots, slots, stream);
+    const std::vector<__half> fill(3 * kRingValues, __float2half_rn(kUntouched));
+    upload(d_ring_k, fill, stream);
+    upload(d_ring_g, fill, stream);
+    onecat_stream_sync(stream);
+  }
+
+  // One update over the given runs. Every closed pool is compared with the reference; a pool that
+  // starts before its run of a sequence without ring must keep the fill value.
+  bool update(const std::vector<Run>& runs, const std::vector<int32_t>& slots) {
     std::vector<__half> key_rows, gate_rows;
-    std::vector<int32_t> positions, token_to_seq;
-    for (const Run& run : steps[step]) {
+    std::vector<int32_t> positions, token_to_seq, run_start;
+    for (const Run& run : runs) {
       for (int pos = run.start; pos < run.start + run.len; ++pos) {
         const auto k0 = keys[run.seq].begin() + static_cast<long>(pos) * kDim;
         const auto g0 = gates[run.seq].begin() + static_cast<long>(pos) * kDim;
@@ -187,16 +207,19 @@ bool test_pooled_keys(OnecatSession sess, OnecatStream stream) {
         gate_rows.insert(gate_rows.end(), g0, g0 + kDim);
         positions.push_back(pos);
         token_to_seq.push_back(run.seq);
+        run_start.push_back(run.start);
       }
     }
     const int tokens = static_cast<int>(positions.size());
+    const size_t pooled_values = static_cast<size_t>(tokens) * kDim;
     Dev d_k(sess, key_rows.size() * 2), d_g(sess, gate_rows.size() * 2),
         d_pos(sess, positions.size() * 4), d_seq(sess, token_to_seq.size() * 4),
-        d_pooled(sess, static_cast<size_t>(tokens) * kDim * 2);
+        d_pooled(sess, pooled_values * 2);
     upload(d_k, key_rows, stream);
     upload(d_g, gate_rows, stream);
     upload(d_pos, positions, stream);
     upload(d_seq, token_to_seq, stream);
+    upload(d_pooled, std::vector<__half>(pooled_values, __float2half_rn(kUntouched)), stream);
     OnecatPooledKeyDesc desc{};
     desc.k_fp16 = d_k.ptr;
     desc.gate_fp16 = d_g.ptr;
@@ -204,31 +227,103 @@ bool test_pooled_keys(OnecatSession sess, OnecatStream stream) {
     desc.positions = static_cast<const int32_t*>(d_pos.ptr);
     desc.token_to_seq = static_cast<const int32_t*>(d_seq.ptr);
     desc.state_slots = static_cast<const int32_t*>(d_slots.ptr);
-    desc.ring_k_fp16 = d_ring_k.ptr;
-    desc.ring_gate_fp16 = d_ring_g.ptr;
+    desc.ring_k_fp16 = static_cast<__half*>(d_ring_k.ptr) + kRingValues;
+    desc.ring_gate_fp16 = static_cast<__half*>(d_ring_g.ptr) + kRingValues;
     desc.pooled_fp16 = d_pooled.ptr;
     desc.num_tokens = tokens;
     desc.pool_size = kPool;
     desc.ring_size = kRing;
     REQUIRE_OK(onecat_pooled_key_update_fp16(&desc, stream));
-    const auto got = download<__half>(d_pooled, static_cast<size_t>(tokens) * kDim, stream);
+    const auto got = download<__half>(d_pooled, pooled_values, stream);
     for (int t = 0; t < tokens; ++t) {
       if ((positions[t] + 1) % kPool != 0) continue;
       const int seq = token_to_seq[t];
+      const auto row = to_double(&got[static_cast<size_t>(t) * kDim], kDim);
+      if (slots[seq] < 0 && positions[t] - (kPool - 1) < run_start[t]) {
+        if (row != std::vector<double>(kDim, kUntouched)) {
+          std::fprintf(stderr, "[FAIL] sequence %d position %d: written without a ring\n", seq,
+                       positions[t]);
+          return false;
+        }
+        ++skipped;
+        continue;
+      }
       const auto want = pooled_reference(keys[seq], gates[seq], ape, positions[t]);
-      const double err = rel_rms(to_double(&got[static_cast<size_t>(t) * kDim], kDim), want);
+      const double err = rel_rms(row, want);
       if (!(err < 1e-3)) {
-        std::fprintf(stderr, "[FAIL] step %zu sequence %d position %d: error %.2e\n", step, seq,
-                     positions[t], err);
+        std::fprintf(stderr, "[FAIL] sequence %d position %d: error %.2e\n", seq, positions[t], err);
         return false;
       }
       ++compared;
     }
+    return true;
   }
-  std::printf("pooled keys: %d pools match the reference\n", compared);
+};
+
+bool test_pooled_keys(OnecatSession sess, OnecatStream stream) {
+  std::mt19937 rng(2);
+  const std::vector<int32_t> slots = {1, 0};  // ring slots are not the sequence numbers
+  Pools pools(sess, stream, rng, {61, 40}, slots);
+  // Chunks that start inside a pool, a long chunk beyond the ring, decode tokens, and a chunk of
+  // one sequence next to a decode token of the other.
+  const std::vector<std::vector<Run>> steps = {
+      {{0, 0, 10}, {1, 0, 6}}, {{0, 10, 6}, {1, 6, 1}},  {{0, 16, 40}},
+      {{0, 56, 3}, {1, 7, 30}}, {{0, 59, 1}, {1, 37, 1}}, {{0, 60, 1}, {1, 38, 2}}};
+  for (const auto& runs : steps)
+    if (!pools.update(runs, slots)) return false;
+  std::printf("pooled keys: %d pools match the reference\n", pools.compared);
   // Sequence 0 closes pools at 3, 7, .. 59 (15), sequence 1 at 3, 7, .. 39 (10).
-  if (compared != 25) {
-    std::fprintf(stderr, "[FAIL] expected 25 closed pools, compared %d\n", compared);
+  if (pools.compared != 25) {
+    std::fprintf(stderr, "[FAIL] expected 25 closed pools, compared %d\n", pools.compared);
+    return false;
+  }
+  return true;
+}
+
+// Positions 27..39 are discarded and written again with other keys. The pool that ends at 27 needs
+// the positions 24..26 from the ring, the oldest ones it still holds after position 39: the bound
+// ring_size >= pool_size - 1 + discarded tokens with equality.
+bool test_pooled_keys_rewritten(OnecatSession sess, OnecatStream stream) {
+  constexpr int written = 40, discarded = kRing - (kPool - 1), restart = written - discarded;
+  static_assert((restart + 1) % kPool == 0, "the first rewritten position closes a pool");
+  std::mt19937 rng(6);
+  const std::vector<int32_t> slots = {0};
+  Pools pools(sess, stream, rng, {written}, slots);
+  if (!pools.update({{0, 0, written}}, slots)) return false;
+  const size_t tail = static_cast<size_t>(written - restart) * kDim;
+  for (auto* history : {&pools.keys[0], &pools.gates[0]}) {
+    const auto other = random_half(rng, tail);
+    std::copy(other.begin(), other.end(), history->begin() + static_cast<long>(restart) * kDim);
+  }
+  for (const Run run : {Run{0, restart, 1}, Run{0, restart + 1, 1}, Run{0, restart + 2, 3}})
+    if (!pools.update({run}, slots)) return false;
+  std::printf("pooled keys, rewritten positions: %d pools match the reference\n", pools.compared);
+  // 10 pools of the first chunk, then the pools ending at 27 and 31.
+  if (pools.compared != 12) {
+    std::fprintf(stderr, "[FAIL] expected 12 closed pools, compared %d\n", pools.compared);
+    return false;
+  }
+  return true;
+}
+
+// Sequence 0 has no ring slot, sequence 1 has slot 0; the guard in front of slot 0 stays as filled.
+bool test_pooled_keys_without_ring(OnecatSession sess, OnecatStream stream) {
+  std::mt19937 rng(7);
+  const std::vector<int32_t> slots = {-1, 0};
+  Pools pools(sess, stream, rng, {16, 8}, slots);
+  if (!pools.update({{0, 0, 10}, {1, 0, 6}}, slots)) return false;
+  if (!pools.update({{0, 10, 6}, {1, 6, 2}}, slots)) return false;
+  for (const Dev* ring : {&pools.d_ring_k, &pools.d_ring_g}) {
+    const auto guard = download<__half>(*ring, kRingValues, stream);
+    if (to_double(guard.data(), guard.size()) != std::vector<double>(kRingValues, kUntouched)) {
+      std::fprintf(stderr, "[FAIL] a negative ring slot wrote in front of the ring\n");
+      return false;
+    }
+  }
+  std::printf("pooled keys without ring: %d pools match, %d skipped\n", pools.compared, pools.skipped);
+  // Sequence 0 writes the pools at 3, 7 and 15 and skips 11; sequence 1 writes 3 and 7.
+  if (pools.compared != 5 || pools.skipped != 1) {
+    std::fprintf(stderr, "[FAIL] expected 5 compared and 1 skipped pool\n");
     return false;
   }
   return true;
@@ -385,6 +480,7 @@ int main() {
   }
   const OnecatStream stream = onecat_session_compute_stream(sess);
   const bool ok = test_hadamard(sess, stream) && test_pooled_keys(sess, stream) &&
+                  test_pooled_keys_rewritten(sess, stream) && test_pooled_keys_without_ring(sess, stream) &&
                   test_expand(sess, stream) && test_head_batched(sess, stream) && test_ratio4_write(sess, stream);
   onecat_session_sync(sess);
   onecat_session_destroy(sess);

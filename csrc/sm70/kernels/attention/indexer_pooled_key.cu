@@ -39,7 +39,8 @@ __global__ __launch_bounds__(128, 8) void hadamard128_fp16_kernel(
 }
 
 // Slots of the pool come from the batch when the preceding tokens are
-// contiguous in it, otherwise from the sequence's ring.
+// contiguous in it, otherwise from the sequence's ring. A sequence with a
+// negative state slot has no ring: a pool that would need it is not written.
 template <int32_t kPool>
 __global__ __launch_bounds__(128, 8) void pooled_key_compress_kernel(
     const __half* __restrict__ k, const __half* __restrict__ gate,
@@ -56,8 +57,8 @@ __global__ __launch_bounds__(128, 8) void pooled_key_compress_kernel(
   if (seq < 0 || pos < 0 || ((pos + 1) % kPool) != 0) {
     return;
   }
-  const int64_t ring_base =
-      static_cast<int64_t>(__ldg(state_slots + seq)) * ring_size;
+  const int32_t state_slot = __ldg(state_slots + seq);
+  const int64_t ring_base = static_cast<int64_t>(state_slot) * ring_size;
 
   float max_score = -INFINITY;
   float scores[kPool];
@@ -73,6 +74,8 @@ __global__ __launch_bounds__(128, 8) void pooled_key_compress_kernel(
     if (in_batch) {
       g = __half2float(gate[static_cast<int64_t>(j) * kDim + d]);
       values[slot] = __half2float(k[static_cast<int64_t>(j) * kDim + d]);
+    } else if (state_slot < 0) {
+      return;
     } else {
       const int64_t r = (ring_base + (q % ring_size)) * kDim + d;
       g = __half2float(ring_gate[r]);
@@ -110,13 +113,17 @@ __global__ __launch_bounds__(128, 8) void pooled_key_ring_write_kernel(
   if (seq < 0 || pos < 0) {
     return;
   }
+  const int32_t state_slot = __ldg(state_slots + seq);
+  if (state_slot < 0) {
+    return;
+  }
   const int32_t next = tok + ring_size;
   if (next < num_tokens && __ldg(token_to_seq + next) == seq &&
       __ldg(positions + next) == pos + ring_size) {
     return;
   }
   const int64_t dst =
-      (static_cast<int64_t>(__ldg(state_slots + seq)) * ring_size +
+      (static_cast<int64_t>(state_slot) * ring_size +
        (pos % ring_size)) *
           kDim +
       d;

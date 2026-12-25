@@ -31,6 +31,8 @@ OnecatStatus onecat_hadamard128_fp16(const OnecatHadamard128Desc* desc,
 // Earlier tokens of a pool that are not contiguous in the batch come from the
 // sequence's ring ([state_slots[seq], position % ring_size]); afterwards the
 // last ring_size tokens of each sequence in the batch are stored there. A
+// sequence with a negative state slot has no ring: nothing is stored for it,
+// and only the pools that lie entirely in the batch are written. A
 // caller that discards tokens and writes their positions again needs
 // ring_size >= pool_size - 1 + the number of discarded tokens, else the ring
 // no longer holds the earlier tokens of a pool. Write the rows to the pool
@@ -41,7 +43,7 @@ typedef struct OnecatPooledKeyDesc {
   const void* ape_fp16;   // [pool_size, 128]
   const int32_t* positions;
   const int32_t* token_to_seq;
-  const int32_t* state_slots;  // ring slot per sequence
+  const int32_t* state_slots;  // ring slot per sequence, negative: none
   void* ring_k_fp16;           // [slots, ring_size, 128]
   void* ring_gate_fp16;        // [slots, ring_size, 128]
   void* pooled_fp16;           // [num_tokens, 128]
