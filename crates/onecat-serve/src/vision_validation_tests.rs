@@ -518,3 +518,33 @@ fn a_checkpoints_small_deepseek_token_cap_holds_in_serve() {
     let (reserved, encoded) = deepseek_tokens(2000, 2000, None);
     assert_eq!(reserved, encoded);
 }
+
+/// These towers encode one frame; a clip would reserve the tokens of all of them.
+#[test]
+fn a_video_is_refused_before_it_reaches_a_single_frame_tower() {
+    use onecat_vision::VisionArch;
+    for arch in [
+        VisionArch::DeepSeekVl,
+        VisionArch::Inkling2,
+        VisionArch::MistralPixtral,
+        VisionArch::MuseGlimmer,
+    ] {
+        let meta = onecat_vision::VisionModelMetadata {
+            arch,
+            ..onecat_vision::VisionModelMetadata::default()
+        };
+        let frame = onecat_vision::RgbImage::solid(420, 420, [9, 9, 9]).unwrap();
+        let result = crate::vision_input::expand_media_prompt_with(
+            crate::vision_input::VIDEO_PLACEHOLDER,
+            vec![crate::vision_input::DecodedMedia::Video {
+                frames: vec![frame.clone(), frame],
+                bounds: crate::vision_input::VisionPixelBounds::default(),
+            }],
+            &meta,
+            crate::vision_input::VisionPixelBounds::default(),
+            |_| Ok(Vec::new()),
+        );
+        let error = result.map(|_| ()).expect_err(&format!("{arch:?}"));
+        assert!(error.to_string().contains("video"), "{arch:?}: {error:#}");
+    }
+}
