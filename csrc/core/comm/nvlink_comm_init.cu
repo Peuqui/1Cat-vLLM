@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.0.0 — L1 Full-Mesh NVLink P2P Group Init, Barrier, Broadcast & Send/Recv.
 // SILICON HYGIENE: Zero local-memory spill (lmem == 0), <= 64 regs, 100% AOT sm_70.
 #include "comm/nvlink_comm_common.cuh"
+#include "comm/peer_access.hpp"
 
 #include <cstdio>
 
@@ -1122,11 +1123,18 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
   // peer atomics qualify the NVLink fast paths independently of transport.
   // On 8-GPU hybrid cube-mesh (two 4-GPU NVLink islands {0..3},{4..7} joined
   // by 4 NVLink bridges i<->i^4), route strictly over NVLink via bridge8.
-  const bool nvlink_allowed = !onecat::detail::is_nvlink_disabled_by_env();
-  bool all_p2p = nvlink_allowed;
-  bool native_atomic_mesh = nvlink_allowed;
+  // NVLink is used only if the loaded library claims NVLINK_P2P_LL.
+  OnecatBackendInfo backend{};
+  if (const OnecatStatus st = onecat_query_backend_info(&backend);
+      st != ONECAT_OK) {
+    return st;
+  }
+  const bool env_disabled = onecat::detail::is_nvlink_disabled_by_env();
+  bool all_p2p = !env_disabled;
+  bool native_atomic_mesh = !env_disabled;
+  bool has_nvlink_link = false;
   bool nvlink_mat[onecat::comm::kMaxP2PRanks][onecat::comm::kMaxP2PRanks] = {};
-  for (int32_t i = 0; i < world_size && nvlink_allowed; ++i) {
+  for (int32_t i = 0; i < world_size && !env_disabled; ++i) {
     for (int32_t j = 0; j < world_size; ++j) {
       if (i == j) continue;
       int can_access = 0, native_atomic = 0;
@@ -1144,11 +1152,18 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
       if (can_access == 0) all_p2p = false;
       const bool nvl = (can_access != 0 && native_atomic != 0);
       nvlink_mat[i][j] = nvl;
+      has_nvlink_link |= nvl;
       native_atomic_mesh &= nvl;
     }
   }
+  const onecat::comm::PeerAccessBlock block = onecat::comm::peer_access_block(
+      env_disabled,
+      (backend.caps_mask & ONECAT_CAP_NVLINK_P2P_LL) != 0u, has_nvlink_link);
+  const bool peer_access = block == onecat::comm::PeerAccessBlock::kNone;
+  all_p2p &= peer_access;
+  native_atomic_mesh &= peer_access;
   bool dual_island_p2p = false;
-  if (world_size == 8 && nvlink_allowed && !(all_p2p && native_atomic_mesh)) {
+  if (world_size == 8 && peer_access && !(all_p2p && native_atomic_mesh)) {
     dual_island_p2p = true;
     for (int32_t i = 0; i < 8 && dual_island_p2p; ++i) {
       const int32_t ib0 = i & ~3;
@@ -1218,14 +1233,8 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     }
     host_mapped = all_can_map;
     if (host_mapped) {
-      std::fprintf(
-          stderr,
-          "[1cat-comm] TP=%d using SM70 host-mapped zero-copy PCIe LL comm "
-          "(CUDA Graphs supported; direct P2P %s)\n",
-          world_size,
-          onecat::detail::is_nvlink_disabled_by_env()
-              ? "disabled via ONECAT_DISABLE_NVLINK"
-              : "not detected");
+      onecat::comm::log_host_mapped_group(world_size, block,
+                                          backend.backend_lib);
     }
   }
   group->all_p2p = all_p2p;
