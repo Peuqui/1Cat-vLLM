@@ -341,8 +341,7 @@ fn resolves_tp4_dcp4_mxfp4_nvfp4_mtp3_minipd_and_kv_codecs() {
         ..Default::default()
     };
     let lane_plan =
-        SM70ExecutionPlan::resolve_with_scheduler_config(&auto_cfg, &hw4, &mxfp4, true, lane_sched)
-            .unwrap();
+        crate::plan::resolve_on_volta_with(&auto_cfg, &hw4, &mxfp4, true, lane_sched).unwrap();
     assert!(lane_plan.prefill_lane.enabled);
     assert_eq!(lane_plan.prefill_lane.chunk_full, 4096);
     assert_eq!(lane_plan.prefill_lane.chunk_restricted, 2048);
