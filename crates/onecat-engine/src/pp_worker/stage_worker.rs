@@ -19,7 +19,7 @@ use onecat_ops::{
     stream_sync,
 };
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
-use onecat_weights::{LoadTimings, WeightArena};
+use onecat_weights::LoadTimings;
 use tracing::{error, info};
 
 use crate::request::TokenLogprobInfo;
@@ -30,7 +30,7 @@ use super::pd_xfer::PdStageXferPool;
 use super::radix_sync::StageRadixReplica;
 use super::stage_cmd_bus::{StageCmdBus, StageRankCmd};
 use super::stage_step::execute_pp_rank_step;
-use super::stage_worker_init::{locate_dspark_dir, stage_rank_init};
+use super::stage_worker_init::{stage_rank_init, validate_stage_packs};
 use super::wire::{PpWireFrame, StageReadyReport, StageStepReply};
 
 pub(super) type RecvRingInfo = ([DeviceMutPtr; PP_RING_SLOTS], DeviceMutPtr, usize, usize);
@@ -256,21 +256,7 @@ impl LocalPpStagePool {
         // The plan lists the cards of all stages; this stage runs on its own.
         let devices = config.stage_devices();
         let world_size = devices.len();
-        WeightArena::validate_pack(
-            &config.pack_dir,
-            world_size,
-            config.pp_size(),
-            config.pp_stage(),
-        )?;
-        // All TP ranks must agree on the same sidecar before entering collectives.
-        let dspark_dir = if config.mtp_steps > 0 && config.pp_stage() + 1 == config.pp_size() {
-            locate_dspark_dir(&config.pack_dir)
-        } else {
-            None
-        };
-        if let Some(dir) = &dspark_dir {
-            WeightArena::validate_pack(dir, world_size, 1, 0)?;
-        }
+        let dspark_dir = validate_stage_packs(config, world_size)?;
         let mut sessions = Vec::with_capacity(world_size);
         for &dev_id in &devices {
             sessions.push(Session::new(dev_id)?);

@@ -22,6 +22,22 @@ use super::stage_transport::StageTransport;
 use super::stage_worker::{PinnedI32Buf, StageRankInit, StageSamplerBufs};
 use super::wire::VERIFY_BATCH_BUCKETS;
 
+/// Checks the headers of the packs a stage loads before any card is touched: the stage's own pack
+/// holds one file per rank of the stage (`width` ranks) for this stage of this pipeline, and so does
+/// the DSpark pack of the last stage. Returns the DSpark directory, which all ranks of the stage
+/// must agree on before they enter collectives.
+pub(super) fn validate_stage_packs(config: &EngineConfig, width: usize) -> Result<Option<PathBuf>> {
+    let stage = config.pp_stage();
+    WeightArena::validate_pack(&config.pack_dir, width, config.pp_size(), stage)?;
+    let dspark_dir = (config.mtp_steps > 0 && stage + 1 == config.pp_size())
+        .then(|| locate_dspark_dir(&config.pack_dir))
+        .flatten();
+    if let Some(dir) = &dspark_dir {
+        WeightArena::validate_pack(dir, width, 1, 0)?;
+    }
+    Ok(dspark_dir)
+}
+
 /// Resolves a DSpark5 sidecar pack directory, accepting flat (`dir/rank0.1cw`) as well as
 /// nested `stage0/` (`dir/stage0/rank0.1cw`) and paired `dsv41_dspark/` layouts (#2016).
 pub(super) fn resolve_dspark_candidate(dir: &std::path::Path) -> Option<PathBuf> {
@@ -34,7 +50,7 @@ pub(super) fn resolve_dspark_candidate(dir: &std::path::Path) -> Option<PathBuf>
     .find(|cand| cand.join("rank0.1cw").is_file())
 }
 
-pub(super) fn locate_dspark_dir(pack_dir: &std::path::Path) -> Option<PathBuf> {
+fn locate_dspark_dir(pack_dir: &std::path::Path) -> Option<PathBuf> {
     let explicit = std::env::var_os("ONECAT_DSPARK_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
