@@ -796,3 +796,7 @@ fn stage_rank_worker_main<R: PipelineStage>(
 #[cfg(test)]
 #[path = "reply_collector_tests.rs"]
 mod reply_collector_tests;
+
+#[cfg(test)]
+#[path = "sim_pool.rs"]
+mod sim_pool;
