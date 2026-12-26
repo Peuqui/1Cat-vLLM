@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 PP stage topology queries and handover payload pack/unpack.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mla as ops_mla;
 use onecat_ops::tensor as ops_tensor;
@@ -10,6 +10,38 @@ use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatPagedLatentInt8WriteDesc, Onecat
 
 use super::DeepseekV41Rank;
 use super::types::DSV41_CAND_TOPK_BLOCKS;
+
+/// Fail-closed stage boundary validation so a mis-packed or mis-rebalanced PP stage fails
+/// immediately with an actionable message instead of producing a corrupted PP ring topology.
+pub(super) fn validate_pp_stage_boundaries(
+    pp_stage: usize,
+    pp_size: usize,
+    has_embed_tokens: bool,
+    has_lm_head: bool,
+) -> Result<()> {
+    if pp_size <= 1 {
+        return Ok(());
+    }
+    if pp_stage == 0 && !has_embed_tokens {
+        bail!("PP stage 0 pack is missing embed_tokens.weight");
+    }
+    if pp_stage > 0 && has_embed_tokens {
+        bail!(
+            "PP stage {pp_stage} pack unexpectedly contains embed_tokens.weight (corrupts PP ring topology); re-pack or re-run `onecat rebalance-pp` without `--keep-non-layer-from 0`"
+        );
+    }
+    if pp_stage + 1 == pp_size && !has_lm_head {
+        bail!(
+            "final PP stage {pp_stage} (pp_size={pp_size}) pack is missing lm_head.weight; re-pack or re-run `onecat rebalance-pp` without overriding `--keep-non-layer-from`"
+        );
+    }
+    if pp_stage + 1 < pp_size && has_lm_head {
+        bail!(
+            "non-final PP stage {pp_stage} (pp_size={pp_size}) pack unexpectedly contains lm_head.weight; re-pack or re-run `onecat rebalance-pp` without overriding `--keep-non-layer-from`"
+        );
+    }
+    Ok(())
+}
 
 impl DeepseekV41Rank {
     #[inline]
