@@ -23,6 +23,13 @@ namespace onecat::comm {
 // device total). Fails when the device cannot be queried.
 OnecatStatus query_stream_sm_count(int32_t device_id, cudaStream_t cu_stream,
                                    int32_t* out_sms);
+// SMs the kernels of `stream` run on: the partition it is limited to, else the device total. Unlike
+// query_onecat_stream_sm_count it leaves out the session's exec_sm_cap, which only says what captured
+// graphs may be replayed on. Kernel choices that are made for speed use this count.
+OnecatStatus query_onecat_stream_run_sm_count(int32_t device_id,
+                                              OnecatStream stream,
+                                              int32_t* out_sms);
+// That count, limited to the session's exec_sm_cap: for grids whose CTAs must be co-resident.
 OnecatStatus query_onecat_stream_sm_count(int32_t device_id,
                                           OnecatStream stream,
                                           int32_t* out_sms);

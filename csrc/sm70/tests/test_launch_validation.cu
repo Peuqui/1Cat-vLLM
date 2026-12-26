@@ -295,6 +295,10 @@ int main() {
     CHECK(onecat::comm::query_onecat_stream_sm_count(device, comp, &capped_sms) == ONECAT_OK,
           "query_onecat_stream_sm_count with cap");
     CHECK(capped_sms == cap, "query_onecat_stream_sm_count must clamp to exec_sm_cap");
+    int32_t run_sms = -1;
+    CHECK(onecat::comm::query_onecat_stream_run_sm_count(device, comp, &run_sms) == ONECAT_OK,
+          "query_onecat_stream_run_sm_count with cap");
+    CHECK(run_sms == attr, "exec_sm_cap must not limit the SMs a launch runs on");
     // Cap larger than device SM count must not inflate above hardware SM count.
     CHECK(onecat_session_set_exec_sm_cap(session, attr + 64) == ONECAT_OK,
           "set exec_sm_cap above device SMs");

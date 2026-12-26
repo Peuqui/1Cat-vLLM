@@ -133,9 +133,9 @@ OnecatStatus query_stream_sm_count(int32_t device_id, cudaStream_t cu_stream,
   return ONECAT_OK;
 }
 
-OnecatStatus query_onecat_stream_sm_count(int32_t device_id,
-                                          OnecatStream stream,
-                                          int32_t* out_sms) {
+OnecatStatus query_onecat_stream_run_sm_count(int32_t device_id,
+                                              OnecatStream stream,
+                                              int32_t* out_sms) {
   int32_t dev_sms = 0;
   const OnecatStatus dev_st =
       onecat::detail::device_sm_count(device_id, &dev_sms);
@@ -150,6 +150,16 @@ OnecatStatus query_onecat_stream_sm_count(int32_t device_id,
         device_id, onecat::detail::unwrap_stream(stream), &sms);
     if (st != ONECAT_OK) return st;
   }
+  *out_sms = sms;
+  return ONECAT_OK;
+}
+
+OnecatStatus query_onecat_stream_sm_count(int32_t device_id,
+                                          OnecatStream stream,
+                                          int32_t* out_sms) {
+  int32_t sms = 0;
+  const OnecatStatus st = query_onecat_stream_run_sm_count(device_id, stream, &sms);
+  if (st != ONECAT_OK) return st;
   const int32_t cap = onecat::detail::unwrap_stream_exec_sm_cap(stream);
   if (cap > 0 && cap < sms) sms = cap;
   *out_sms = sms;
