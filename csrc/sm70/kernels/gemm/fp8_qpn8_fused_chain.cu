@@ -79,8 +79,17 @@ __device__ __forceinline__ MmaAcc8 c2_fp8_qpn8_m8_kslice(
       code_ptr, scale_row, a_ptr, g_begin, g_end, groups_per_kb);
 }
 
+// Resident blocks per SM the register budget of the wo_a -> wo_b chain kernels
+// is sized for. Turing has 72 SMs: at three blocks each the 160-block grid and
+// the 64-block reserve of the entry do not fit, so it takes four (64 registers).
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+constexpr int kChain2MinBlocks = 4;
+#else
+constexpr int kChain2MinBlocks = 3;
+#endif
+
 template <bool SplitK2>
-__global__ __launch_bounds__(256, 3) void fp8_qpn8_chain2_m8_sm70_kernel(
+__global__ __launch_bounds__(256, kChain2MinBlocks) void fp8_qpn8_chain2_m8_sm70_kernel(
     const half* __restrict__ a_fp16,
     const void* __restrict__ w1_codes, const float* __restrict__ w1_scales,
     const void* __restrict__ w2_codes, const float* __restrict__ w2_scales,
@@ -279,7 +288,7 @@ inline int chain2_max_resident_cached(int dev_id) {
 //     free SMs for concurrent high-priority PP IB NCCL streams!
 // ============================================================================
 template <int SK1>
-__global__ __launch_bounds__(256, 3) void fp8_qpn8_chain2_coal32_m8_sm70_kernel(
+__global__ __launch_bounds__(256, kChain2MinBlocks) void fp8_qpn8_chain2_coal32_m8_sm70_kernel(
     const half* __restrict__ a_fp16,
     const void* __restrict__ w1_codes, const float* __restrict__ w1_scales,
     const void* __restrict__ w2_codes, const float* __restrict__ w2_scales,
