@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # Copyright (c) 2025-2026 1CatAI and contributors
-# 1CatRT 2.0.1 — Pure C++20 / CUDA 12.8 SM70 Build (Zero Torch, Zero Python).
+# 1CatRT 2.1.0 — Pure C++20 / CUDA 12.8 SM70 Build (Zero Torch, Zero Python).
 cmake_minimum_required(VERSION 3.20)
 
 # One library per architecture: ONECAT_SM_ARCH=70 builds lib1cat_sm70.so (Volta, the default),
@@ -20,7 +20,7 @@ if(DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT CMAKE_CUDA_ARCHITECTURES STREQUAL ON
 endif()
 set(CMAKE_CUDA_ARCHITECTURES ${ONECAT_SM_ARCH} CACHE STRING "Target CUDA architectures (one per library)" FORCE)
 
-project(onecat_sm70 VERSION 2.0.1 LANGUAGES CXX CUDA)
+project(onecat_sm70 VERSION 2.1.0 LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -165,10 +165,23 @@ function(onecat_add_test_if_exists target_name base_relpath)
 endfunction()
 
 onecat_add_test_if_exists(test_abi_layout "tests/test_abi_layout")
+onecat_add_test_if_exists(test_comm_abort_rendezvous "tests/test_comm_abort_rendezvous")
 onecat_add_test_if_exists(test_runtime_comm "tests/test_runtime_comm")
+onecat_add_test_if_exists(test_allreduce_load_reduce "tests/test_allreduce_load_reduce")
+if(TEST test_allreduce_load_reduce)
+  set_tests_properties(test_allreduce_load_reduce PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+# Host-mapped group: with direct peer access the aligned calls take the LL kernels instead.
+onecat_add_test_if_exists(test_allreduce_own_share "tests/test_allreduce_own_share")
+if(TEST test_allreduce_own_share)
+  set_tests_properties(test_allreduce_own_share PROPERTIES
+    ENVIRONMENT "ONECAT_DISABLE_NVLINK=1" SKIP_RETURN_CODE 77)
+endif()
 onecat_add_test_if_exists(test_launch_validation "tests/test_launch_validation")
 onecat_add_test_if_exists(test_pinned_prefault "tests/test_pinned_prefault")
 onecat_add_test_if_exists(test_copy_to_host "tests/test_copy_to_host")
+onecat_add_test_if_exists(test_dflash_ar_conv "tests/test_dflash_ar_conv")
+onecat_add_test_if_exists(test_gemm_load_code "tests/test_gemm_load_code")
 onecat_add_test_if_exists(test_gemm_moe_norm "tests/test_gemm_moe_norm")
 onecat_add_test_if_exists(test_fp8_dense_decode "tests/test_fp8_dense_decode")
 onecat_add_test_if_exists(test_skinny_moe_plan "tests/test_skinny_moe_plan")
@@ -199,6 +212,7 @@ onecat_add_test_if_exists(test_dsa_indexer_prep "tests/test_dsa_indexer_prep")
 onecat_add_test_if_exists(test_mla_index_h4 "tests/test_mla_index_h4")
 onecat_add_test_if_exists(test_wave10_megafused "tests/test_wave10_megafused")
 onecat_add_test_if_exists(test_wave10c_tp8_sharded "tests/test_wave10c_tp8_sharded")
+onecat_add_test_if_exists(test_wave10_tp4_sharded "tests/test_wave10_tp4_sharded")
 onecat_add_test_if_exists(test_tp8_bridge8_pruned "tests/test_tp8_bridge8_pruned")
 onecat_add_test_if_exists(test_qsa_fused_prep_index "tests/test_qsa_fused_prep_index")
 onecat_add_test_if_exists(test_qsa_index_shard "tests/test_qsa_index_shard")
@@ -223,6 +237,7 @@ endif()
 onecat_add_test_if_exists(test_fp16_gemm_accuracy "tests/test_fp16_gemm_accuracy")
 onecat_add_test_if_exists(test_fp8_block_prefill_accuracy "tests/test_fp8_block_prefill_accuracy")
 onecat_add_test_if_exists(test_moe_nvfp4_group_split "tests/test_moe_nvfp4_group_split")
+onecat_add_test_if_exists(test_moe_prefill_tiles "tests/test_moe_prefill_tiles")
 
 # Benchmark (not a CTest): all-reduce of a host-mapped pair on the kernels and on the copy path.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_copy_allreduce.cpp")
@@ -264,10 +279,10 @@ find_program(ONECAT_BIN
     "${ONECAT_REPO_ROOT}/crates/target/release"
     "${ONECAT_REPO_ROOT}/target/release"
     "${CMAKE_BINARY_DIR}/../cargo-target/release"
-  DOC "Path to compiled 1CatRT 2.0.1 pure-Rust onecat binary"
+  DOC "Path to compiled 1CatRT 2.1.0 pure-Rust onecat binary"
 )
 if(NOT ONECAT_BIN)
-  set(ONECAT_BIN "onecat" CACHE FILEPATH "Path to compiled 1CatRT 2.0.1 pure-Rust onecat binary" FORCE)
+  set(ONECAT_BIN "onecat" CACHE FILEPATH "Path to compiled 1CatRT 2.1.0 pure-Rust onecat binary" FORCE)
 endif()
 
 add_custom_target(v2_audit
