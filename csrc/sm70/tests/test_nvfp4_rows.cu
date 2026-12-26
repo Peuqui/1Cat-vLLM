@@ -352,10 +352,10 @@ int main() {
     return 1;
   }
   std::mt19937_64 rng(20261224);
-  // Forms of more than 160 column tiles take up to 96 KB of shared memory a
+  // Forms of more than 160 column tiles take up to 84 KB of shared memory a
   // block. Where the target allows less (Turing), the older path serves them;
   // its values meet the same bound, but the last bit may depend on other rows.
-  constexpr bool kWide = onecat::sm70::kMaxSmemPerBlockBytes >= 96u * 1024u;
+  constexpr bool kWide = onecat::sm70::kMaxSmemPerBlockBytes >= 84u * 1024u;
   const Shape shapes[] = {
       {"gate and up", {4992}, 6656, true, 17, 512},
       {"gate and up, odd tiles, half a chunk", {4960}, 3456, true, 17, 512},

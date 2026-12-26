@@ -254,6 +254,15 @@ fn parses_all_five_model_families_and_generation_config_eos() {
     }))
     .unwrap();
     assert_eq!(ct_fp8.quant_scheme, QuantScheme::Fp8Block);
+    let mixed = ModelConfig::from_json_value(&json!({
+        "architectures": ["Qwen3_5ForConditionalGeneration"], "model_type": "qwen3_5", "num_hidden_layers": 4,
+        "quantization_config": { "quant_method": "compressed-tensors", "format": "mixed-precision", "config_groups": {
+            "group_0": { "format": "float-quantized", "weights": { "num_bits": 8, "type": "float" } },
+            "group_1": { "format": "nvfp4-pack-quantized", "weights": { "num_bits": 4, "type": "float" } }
+        } }
+    })).unwrap();
+    assert_eq!(mixed.quant_scheme, QuantScheme::Nvfp4);
+    assert!((mixed.quant_bits_per_weight - 5.8).abs() < 1e-4);
 
     // Invalid layer_types length and unknown variant rejected.
     assert!(
@@ -538,6 +547,10 @@ fn qwen4_fp8_int8_and_default_dcp_scale_budgeted_kv_blocks() {
         tp_size: 4,
         ..EngineConfig::default()
     };
+    let resolve = |cfg: &EngineConfig, model: &ModelConfig, dcp: bool| {
+        SM70ExecutionPlan::resolve_for_arch_with_dcp(ArchBackend::Sm70, cfg, &hw, model, dcp)
+            .unwrap()
+    };
     // Default DCP=2 for Qwen4-MoE (2 KV heads on TP=4) on both 4x32GB and 4x16GB V100:
     // +61% KV/prefix-cache capacity (>1.48M tokens at C=32) + 0.5x KV HBM reads!
     let p_fp16_dcp = crate::plan::resolve_on_volta(&cfg, &hw, &q4).unwrap();
@@ -569,18 +582,14 @@ fn qwen4_fp8_int8_and_default_dcp_scale_budgeted_kv_blocks() {
 
     // Explicit DCP disable matches exact unsharded block sizes (215_040 / 114_560)
     cfg.kv_codec = KvCodecKind::Fp16;
-    let p_fp16_nodcp =
-        SM70ExecutionPlan::resolve_for_arch_with_dcp(ArchBackend::Sm70, &cfg, &hw, &q4, false)
-            .unwrap();
+    let p_fp16_nodcp = resolve(&cfg, &q4, false);
     assert_eq!(p_fp16_nodcp.dcp_size, 1);
     assert!(!p_fp16_nodcp.manifest_string().contains("DCP="));
     assert_eq!(p_fp16_nodcp.vram.kv_block_bytes, 215_040);
     assert!(p_fp16_dcp.vram.num_kv_blocks > p_fp16_nodcp.vram.num_kv_blocks * 15 / 10);
 
     cfg.kv_codec = KvCodecKind::Fp8E4m3;
-    let p_fp8_nodcp =
-        SM70ExecutionPlan::resolve_for_arch_with_dcp(ArchBackend::Sm70, &cfg, &hw, &q4, false)
-            .unwrap();
+    let p_fp8_nodcp = resolve(&cfg, &q4, false);
     assert_eq!(p_fp8_nodcp.vram.kv_block_bytes, 114_560);
 
     cfg.kv_codec = KvCodecKind::Nvfp4Planar;
@@ -624,12 +633,8 @@ fn qwen4_fp8_int8_and_default_dcp_scale_budgeted_kv_blocks() {
     cfg.kv_codec = KvCodecKind::Fp16;
     cfg.max_concurrency = 16;
     cfg.mtp_steps = 4;
-    let q35_dcp =
-        SM70ExecutionPlan::resolve_for_arch_with_dcp(ArchBackend::Sm70, &cfg, &hw, &q35_moe, true)
-            .unwrap();
-    let q35_nodcp =
-        SM70ExecutionPlan::resolve_for_arch_with_dcp(ArchBackend::Sm70, &cfg, &hw, &q35_moe, false)
-            .unwrap();
+    let q35_dcp = resolve(&cfg, &q35_moe, true);
+    let q35_nodcp = resolve(&cfg, &q35_moe, false);
     assert_eq!(q35_dcp.dcp_size, 2);
     assert_eq!(
         q35_dcp.vram.kv_block_bytes * 2,
