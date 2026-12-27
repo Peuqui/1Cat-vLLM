@@ -670,8 +670,7 @@ __global__ __launch_bounds__(256, 1) void gdn_chunk_recurrent_sm70_kernel(
   const int32_t sr2 = sr0 + 2;
 
   auto clamp_f2h2 = [](float a, float b) -> half2 {
-    return __floats2half2_rn(fminf(fmaxf(a, -65504.0f), 65504.0f),
-                             fminf(fmaxf(b, -65504.0f), 65504.0f));
+    return __floats2half2_rn(clamp_fp16(a), clamp_fp16(b));
   };
 
   for (int32_t i_s = 0; i_s < num_iters; ++i_s) {

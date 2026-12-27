@@ -1582,6 +1582,47 @@ void test_recurrent_rest(OnecatStream st) {
         "a verify step with chunk_tokens is not rejected for it: %s", onecat_last_error());
 }
 
+// A NaN of one token stays a NaN: where the recurrent kernel puts one out, so does the chunk forward.
+// A clamp that returns its bound for a NaN turns it into a large finite value instead.
+void test_nan_stays_nan(OnecatStream st) {
+  std::printf("[nan] a NaN of one token reaches the output as NaN\n");
+  constexpr int kTokens = 140, kBadToken = 70;
+  const struct {
+    const char* what;
+    std::vector<__half> Inputs::* values;
+    size_t at;
+  } cases[] = {
+      {"beta", &Inputs::beta_raw, static_cast<size_t>(kBadToken) * g_beta_stride},
+      {"q", &Inputs::qkv, static_cast<size_t>(kBadToken) * g_qkv_stride},
+      {"k", &Inputs::qkv, static_cast<size_t>(kBadToken) * g_qkv_stride + g_inner},
+      {"v", &Inputs::qkv, static_cast<size_t>(kBadToken) * g_qkv_stride + 2 * static_cast<size_t>(g_inner)},
+  };
+  for (const auto& c : cases) {
+    Inputs in = make_inputs(kTokens, 41);
+    (in.*c.values)[c.at] = __float2half(std::nanf(""));
+    const GpuInputs g(in);
+    ChunkCall call(g, 0, Batch{{kTokens}, {0}});
+    Dev<float> state(call.state.n), out(call.out.n);
+    CUDA_OK(cudaMemset(state.p, 0, state.n * sizeof(float)));
+    OnecatKdaRecurrentDesc rec = recurrent_desc(g, 0, call.b, kTokens, state.p, call.slots.p, call.qsl.p, out.p);
+    settle();
+    CHECK(onecat_kda_recurrent_forward(&rec, st) == ONECAT_OK, "%s: recurrent: %s", c.what, onecat_last_error());
+    CHECK(prefill_forward(call.d, st) == ONECAT_OK, "%s: chunked prefill: %s", c.what, onecat_last_error());
+    CHECK(onecat_stream_sync(st) == ONECAT_OK, "sync");
+    const auto want = out.get(), got = call.out.get();
+    size_t nan_rec = 0, lost = 0;
+    for (size_t i = 0; i < want.size(); ++i) {
+      if (!std::isnan(want[i])) continue;
+      ++nan_rec;
+      if (!std::isnan(got[i])) ++lost;
+    }
+    std::printf("  NaN in %-4s: %zu NaN outputs of the recurrent kernel, %zu of them finite from the chunks\n",
+                c.what, nan_rec, lost);
+    CHECK(nan_rec > 0, "%s: the NaN did not reach the recurrent kernel's output", c.what);
+    CHECK(lost == 0, "%s: %zu NaN outputs came out finite", c.what, lost);
+  }
+}
+
 // ---- the caller's count and the launcher contract ----
 // onecat_kda_chunk_count() is how a caller learns what the chunk forward takes of a step: the sequences
 // with at least ONECAT_KDA_CHUNK_MIN_CHUNKS full chunks and their full chunks.
@@ -1961,6 +2002,7 @@ int main(int argc, char** argv) {
       test_step_cuts(st);
       test_graph_replay(sess, st);
       test_recurrent_rest(st);
+      test_nan_stays_nan(st);
       test_chunk_count();
       test_launcher_contract(st);
     }

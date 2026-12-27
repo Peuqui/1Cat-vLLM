@@ -47,6 +47,8 @@
 
 namespace onecat::kda_chunk {
 
+using onecat::chunk_wy::clamp_fp16;
+
 constexpr int kHeadDim = 128;
 constexpr int kChunk = ONECAT_KDA_CHUNK_TOKENS;
 constexpr int kMinChunks = ONECAT_KDA_CHUNK_MIN_CHUNKS;
@@ -145,8 +147,6 @@ __device__ __forceinline__ void list_window_sequences(const int32_t* query_start
 // ---- Operand pairs ----
 constexpr float kLoScale = 2048.0f;
 constexpr float kLoInv = 1.0f / kLoScale;
-
-__device__ __forceinline__ float clamp_fp16(float v) { return fminf(fmaxf(v, -65504.0f), 65504.0f); }
 
 __device__ __forceinline__ void split_pair(float v, float& hi, float& lo) {
   hi = __half2float(__float2half_rn(v));

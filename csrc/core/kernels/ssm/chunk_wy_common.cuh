@@ -21,6 +21,12 @@ namespace onecat::chunk_wy {
 // walks of the merge stages hit 0 bank conflicts.
 constexpr int32_t kInvStride = 65;
 
+// Clamp to the finite FP16 range. A NaN stays NaN: fminf / fmaxf would return the bound instead and
+// hand it on as a large finite value.
+__device__ __forceinline__ float clamp_fp16(float v) {
+  return fabsf(v) > 65504.0f ? copysignf(65504.0f, v) : v;
+}
+
 // In-place inverse of the unit lower-triangular 64x64 tile `s_A` (1 on the diagonal, the strictly
 // lower part holds A, the rest is never read). 256 threads, all of them must call this. `s_tmp`
 // is a 32 x kInvStride scratch tile; it may alias memory that is dead at the call (the GDN prep
@@ -147,7 +153,7 @@ __device__ __forceinline__ void store_a_bar(const float (*s_inv)[kInvStride],
     if (r < chunk_len) {
       auto eval_ab = [&](int32_t c) -> float {
         const float v = (r >= c && c < chunk_len) ? (s_inv[r][c] * s_beta[c]) : 0.0f;
-        return fminf(fmaxf(v, -65504.0f), 65504.0f);
+        return clamp_fp16(v);
       };
       const half2 h01 = __floats2half2_rn(eval_ab(c0 + 0), eval_ab(c0 + 1));
       const half2 h23 = __floats2half2_rn(eval_ab(c0 + 2), eval_ab(c0 + 3));
