@@ -2,7 +2,8 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // DCP paged LSE: rank r owns the virtual blocks with (block & (dcp - 1)) == r
 // and stores each as a full block at local index block >> log2(dcp). Every rank
-// attends every sub-rank's queries over its own blocks. Host reference in FP64.
+// attends every sub-rank's queries over its own blocks, and over the dummy block
+// every rank holds at phys_dummy_block. Host reference in FP64.
 
 #include "onecat/ops_attention.h"
 
@@ -19,16 +20,18 @@ namespace {
 constexpr int kBlock = 16;
 constexpr int kMaxBlocks = 8;
 constexpr int kVirtBlocks = 24;
+constexpr int kDummyBlock = kVirtBlocks;  // virtual block id of the dummy block
 constexpr int kQHeads = 4;
 constexpr int kKvHeads = 2;
 constexpr int kDim = 64;
 constexpr int kSeqs = 2;
 constexpr int kTopk = 3;
 
+// With `dummy` the first page of every sequence is the dummy block.
 bool run_case(const Session& s, int dcp, bool sparse, OnecatKvCodec codec,
-              int len0, int len1) {
+              int len0, int len1, bool dummy) {
   Rng rng{uint64_t(dcp * 100 + len0 * 7 + len1 + (sparse ? 1 : 0) +
-                   int(codec) * 1000)};
+                   int(codec) * 1000 + (dummy ? 10000 : 0))};
   const int lens[kSeqs] = {len0, len1};
   const int qlens[kSeqs] = {std::min(3, len0), std::min(2, len1)};
   const std::vector<int32_t> seq_lens(lens, lens + kSeqs);
@@ -42,10 +45,10 @@ bool run_case(const Session& s, int dcp, bool sparse, OnecatKvCodec codec,
   std::vector<int32_t> table(kSeqs * kMaxBlocks, -1);
   for (int q = 0, next = 0; q < kSeqs; ++q)
     for (int p = 0; p * kBlock < lens[q]; ++p)
-      table[q * kMaxBlocks + p] = virt[next++];
+      table[q * kMaxBlocks + p] = dummy && p == 0 ? kDummyBlock : virt[next++];
 
   // Virtual cache as integers (INT8 range), scaled by 1/32.
-  const size_t slots = size_t(kVirtBlocks) * kBlock * kKvHeads;
+  const size_t slots = size_t(kVirtBlocks + 1) * kBlock * kKvHeads;
   std::vector<int> kv_k(slots * kDim), kv_v(slots * kDim);
   for (auto& x : kv_k) x = rng.next(-32, 32);
   for (auto& x : kv_v) x = rng.next(-32, 32);
@@ -66,15 +69,19 @@ bool run_case(const Session& s, int dcp, bool sparse, OnecatKvCodec codec,
 
   for (int rank = 0; rank < dcp; ++rank) {
     const int shift = dcp == 2 ? 1 : 2;
-    const size_t phys = size_t(kVirtBlocks) / dcp * kBlock * kKvHeads;
+    // The dummy block leaves one unused block behind the sharded ones, so that
+    // its local index is not virtual block >> log2(dcp).
+    const int phys_dummy = kVirtBlocks / dcp + 1;
+    const size_t phys = size_t(phys_dummy + 1) * kBlock * kKvHeads;
     const int elem = codec == ONECAT_KV_FP16 ? 2 : 1;
     std::vector<uint8_t> kc(phys * kDim * elem), vc(phys * kDim * elem);
     std::vector<float> scales(phys, 1.0f / 32.0f);
-    for (int vb = 0; vb < kVirtBlocks; ++vb) {
-      if ((vb & (dcp - 1)) != rank) continue;
+    for (int vb = 0; vb <= kDummyBlock; ++vb) {
+      if (vb != kDummyBlock && (vb & (dcp - 1)) != rank) continue;
       for (int e = 0; e < kBlock * kKvHeads * kDim; ++e) {
         const size_t src = size_t(vb) * kBlock * kKvHeads * kDim + e;
-        const size_t dst = size_t(vb >> shift) * kBlock * kKvHeads * kDim + e;
+        const int local = vb == kDummyBlock ? phys_dummy : vb >> shift;
+        const size_t dst = size_t(local) * kBlock * kKvHeads * kDim + e;
         if (codec == ONECAT_KV_FP16) {
           reinterpret_cast<half*>(kc.data())[dst] = __float2half(kv_k[src] / 32.0f);
           reinterpret_cast<half*>(vc.data())[dst] = __float2half(kv_v[src] / 32.0f);
@@ -109,6 +116,10 @@ bool run_case(const Session& s, int dcp, bool sparse, OnecatKvCodec codec,
     desc.topk_num_pages = sparse ? kTopk : 0;
     desc.dcp_size = dcp;
     desc.dcp_rank = rank;
+    if (dummy) {
+      desc.virtual_dummy_block = kDummyBlock;
+      desc.phys_dummy_block = phys_dummy;
+    }
     desc.local_q_heads = kQHeads;
     desc.num_kv_heads = kKvHeads;
     desc.head_dim = kDim;
@@ -140,7 +151,7 @@ bool run_case(const Session& s, int dcp, bool sparse, OnecatKvCodec codec,
             std::vector<size_t> where;
             for (int p : pages) {
               const int vb = table[sq * kMaxBlocks + p];
-              if ((vb & (dcp - 1)) != rank) continue;
+              if (vb != kDummyBlock && (vb & (dcp - 1)) != rank) continue;
               for (int off = 0; off < kBlock && p * kBlock + off < end; ++off) {
                 const size_t at =
                     ((size_t(vb) * kBlock + off) * kKvHeads + h / 2) * kDim;
@@ -167,9 +178,9 @@ bool run_case(const Session& s, int dcp, bool sparse, OnecatKvCodec codec,
           }
     if (!(worst <= 4e-3f && worst_lse <= 2e-3f)) {
       std::fprintf(stderr,
-                   "dcp=%d rank=%d sparse=%d codec=%d len=%d,%d: out %g lse %g\n",
-                   dcp, rank, int(sparse), int(codec), len0, len1, worst,
-                   worst_lse);
+                   "dcp=%d rank=%d sparse=%d codec=%d len=%d,%d dummy=%d: out %g lse %g\n",
+                   dcp, rank, int(sparse), int(codec), len0, len1, int(dummy),
+                   worst, worst_lse);
       ok = false;
     }
   }
@@ -185,10 +196,12 @@ int main() {
     for (bool sparse : {false, true})
       for (OnecatKvCodec codec : {ONECAT_KV_FP16, ONECAT_KV_INT8_PER_TOKEN_HEAD})
         for (const auto& len : {std::pair<int, int>{128, 77}, std::pair<int, int>{16, 1},
-                                std::pair<int, int>{49, 112}}) {
-          ++cases;
-          if (!run_case(s, dcp, sparse, codec, len.first, len.second)) ++fails;
-        }
+                                std::pair<int, int>{49, 112}})
+          for (bool dummy : {false, true}) {
+            ++cases;
+            if (!run_case(s, dcp, sparse, codec, len.first, len.second, dummy))
+              ++fails;
+          }
   std::printf("dcp paged lse: %d of %d cases passed\n", cases - fails, cases);
   return fails ? 1 : 0;
 }
