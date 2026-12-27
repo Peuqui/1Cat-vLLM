@@ -2,7 +2,6 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 implementation of the model-neutral PP stage and speculation traits.
 
-use std::ffi::c_void;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Barrier;
@@ -49,20 +48,6 @@ impl PipelineStage for DeepseekV41Rank {
 
     fn handover_egress(&self) -> (DevicePtr, usize) {
         (DevicePtr::from_buf(&self.d_pp_send), self.d_pp_send.len())
-    }
-
-    fn lm_head_max_full_logit_rows(&self) -> usize {
-        DeepseekV41Rank::lm_head_max_full_logit_rows(self)
-    }
-
-    fn gather_full_logits_range(
-        &self,
-        comm: Option<&Comm>,
-        row_start: usize,
-        num_rows: usize,
-        stream: OnecatStream,
-    ) -> Result<*const c_void> {
-        DeepseekV41Rank::gather_full_logits_range(self, comm, row_start, num_rows, stream)
     }
 
     fn pd_stage_kv_view(&self) -> Result<PdStageKvView> {

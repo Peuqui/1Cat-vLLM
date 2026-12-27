@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
+// 1Cat-vLLM 2.0.0 — Type-erased rank step of the pipeline stages driven through `PipelineStage`.
+
+use std::sync::Barrier;
+use std::sync::atomic::AtomicBool;
+
+use anyhow::Result;
+use onecat_models::{PipelineStage, PipelineStageVisitor, StageBuilder};
+use onecat_ops::{Comm, GraphCache, OnecatStream, Session};
+use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
+
+use super::ib_ring::PpIbRecvShared;
+use super::stage_step::execute_pp_rank_step;
+use super::stage_transport::StageTransport;
+use super::stage_worker::{StageAsyncState, StageRankInit, StageRankReply, StageSamplerBufs};
+use super::stage_worker_init::stage_rank_init;
+use super::wire::PpWireFrame;
+
+/// One rank's step on a stage driven through [`PipelineStage`], with the model type erased so the
+/// rank worker names no family.
+pub(super) trait TraitStageStep {
+    #[allow(clippy::too_many_arguments)]
+    fn execute_step(
+        &mut self,
+        rank: usize,
+        world_size: usize,
+        sess: &Session,
+        tp_comm: Option<&Comm>,
+        graph_cache: &GraphCache,
+        sb: &mut StageSamplerBufs,
+        async_state: &mut StageAsyncState,
+        tp_barrier: &Barrier,
+        recv_ok: &AtomicBool,
+        step_seq: u64,
+        async_recv_gen: Option<u64>,
+        ib_recv_shared: Option<&PpIbRecvShared>,
+        frame: &PpWireFrame,
+        vocab_size: i32,
+        stream: OnecatStream,
+        pp_send_stream: Option<OnecatStream>,
+    ) -> Result<StageRankReply>;
+}
+
+struct TraitStage<R: PipelineStage> {
+    runner: R,
+    transport: StageTransport,
+}
+
+impl<R: PipelineStage> TraitStageStep for TraitStage<R> {
+    fn execute_step(
+        &mut self,
+        rank: usize,
+        world_size: usize,
+        sess: &Session,
+        tp_comm: Option<&Comm>,
+        graph_cache: &GraphCache,
+        sb: &mut StageSamplerBufs,
+        async_state: &mut StageAsyncState,
+        tp_barrier: &Barrier,
+        recv_ok: &AtomicBool,
+        step_seq: u64,
+        async_recv_gen: Option<u64>,
+        ib_recv_shared: Option<&PpIbRecvShared>,
+        frame: &PpWireFrame,
+        vocab_size: i32,
+        stream: OnecatStream,
+        pp_send_stream: Option<OnecatStream>,
+    ) -> Result<StageRankReply> {
+        execute_pp_rank_step(
+            rank,
+            world_size,
+            sess,
+            tp_comm,
+            &mut self.runner,
+            &self.transport,
+            graph_cache,
+            sb,
+            async_state,
+            tp_barrier,
+            recv_ok,
+            step_seq,
+            async_recv_gen,
+            ib_recv_shared,
+            frame,
+            vocab_size,
+            stream,
+            pp_send_stream,
+        )
+    }
+}
+
+type TraitStageInit = (
+    Box<dyn TraitStageStep>,
+    GraphCache,
+    StageSamplerBufs,
+    StageRankInit,
+);
+
+/// Loads and captures one rank of whatever stage runner the model family maps to.
+pub(super) struct InitTraitStage<'a> {
+    pub(super) rank: usize,
+    pub(super) world_size: usize,
+    pub(super) sess: &'a Session,
+    pub(super) tp_comm: Option<&'a Comm>,
+    pub(super) dcp_comm: Option<Comm>,
+    pub(super) pp_send_comm: Option<Comm>,
+    pub(super) config: &'a EngineConfig,
+    pub(super) dspark_dir: Option<&'a std::path::Path>,
+    pub(super) model_cfg: &'a ModelConfig,
+    pub(super) plan: &'a SM70ExecutionPlan,
+    pub(super) tp_barrier: &'a Barrier,
+    pub(super) graph_abort: &'a AtomicBool,
+}
+
+impl PipelineStageVisitor for InitTraitStage<'_> {
+    type Output = Result<TraitStageInit>;
+
+    fn visit<R: PipelineStage + 'static>(self, build: StageBuilder<R>) -> Self::Output {
+        let (runner, graph_cache, sampler_bufs, transport, report) = stage_rank_init(
+            self.rank,
+            self.world_size,
+            self.sess,
+            self.tp_comm,
+            self.dcp_comm,
+            self.pp_send_comm,
+            self.config,
+            self.dspark_dir,
+            self.model_cfg,
+            self.plan,
+            self.tp_barrier,
+            self.graph_abort,
+            build,
+        )?;
+        let stage = Box::new(TraitStage { runner, transport });
+        Ok((stage, graph_cache, sampler_bufs, report))
+    }
+}

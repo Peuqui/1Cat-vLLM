@@ -10,6 +10,7 @@ pub mod config;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixtures;
 mod glimmer_budget;
+pub mod glm_loop_config;
 pub mod host_kv_budget;
 pub mod inkling2_layout;
 pub mod lane;
@@ -42,6 +43,7 @@ pub use capacity::{
     VISION_WORKSPACE_HEADROOM_BYTES, dflash2_rope_table_bytes, post_kv_aux_headroom_bytes,
 };
 pub use config::{EngineConfig, KvCodecKind};
+pub use glm_loop_config::GlmLoopConfig;
 pub use host_kv_budget::{
     HostKvPlan, HostKvTierMode, compact_kv_page_bytes, kv_replica_group_size,
     resolve_dflash2_draft_kv_codec, resolve_mtp_draft_kv_codec,

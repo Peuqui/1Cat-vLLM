@@ -6,8 +6,6 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Barrier;
 
-use std::ffi::c_void;
-
 use anyhow::{Result, bail};
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatStream, Session};
 
@@ -32,7 +30,8 @@ pub fn handover_ring_slot_bytes(bytes_per_token: usize, buffer_capacity: usize) 
 }
 
 /// One pipeline-parallel stage of a model: stage role, inter-stage handover and the optional
-/// split of the stage graph. The engine drives every PP model through this trait.
+/// split of the stage graph. The engine drives its PP stages through this trait; the looped
+/// GLM-5.4 pipeline (two passes per middle stage, loop link) has its own step path.
 pub trait PipelineStage: ModelRunner {
     /// Whether this stage embeds tokens (no upstream handover to receive).
     fn is_first_stage(&self) -> bool;
@@ -51,18 +50,6 @@ pub trait PipelineStage: ModelRunner {
     fn handover_ingress(&self) -> (DeviceMutPtr, usize);
     /// Fixed graph-egress buffer (pointer, capacity in bytes); empty on the last stage and without PP.
     fn handover_egress(&self) -> (DevicePtr, usize);
-
-    /// Maximum rows one `gather_full_logits_range` call can return.
-    fn lm_head_max_full_logit_rows(&self) -> usize;
-    /// Gathers exact `[num_rows, vocab_size]` FP16 logits starting at `row_start` of the
-    /// already-computed logits (chunked non-greedy sampling).
-    fn gather_full_logits_range(
-        &self,
-        comm: Option<&Comm>,
-        row_start: usize,
-        num_rows: usize,
-        stream: OnecatStream,
-    ) -> Result<*const c_void>;
 
     /// Pointer view of the stage's persistent KV caches and states for prefill/decode disaggregation transfers.
     fn pd_stage_kv_view(&self) -> Result<PdStageKvView> {
@@ -307,8 +294,8 @@ pub type StageBuilder<R> = fn(
 ) -> Result<R>;
 
 /// Receives the concrete stage runner type of a model family. The engine runs the same
-/// monomorphised stage worker for every family; this is how it learns the type without naming a
-/// family or a runner.
+/// monomorphised stage init and step for every family behind this trait; this is how it learns the
+/// type without naming a family or a runner.
 pub trait PipelineStageVisitor {
     type Output;
 
