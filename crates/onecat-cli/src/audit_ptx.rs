@@ -24,6 +24,7 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "nvfp4_rows",
     "fp8_qpn",
     "fp8_rows",
+    "int8_qpn8_rows_sm75",
     "moe_fp4_qpn2_tc_sm75",
     "flash_v100",
     "flash_prefill_fa2_v9",
