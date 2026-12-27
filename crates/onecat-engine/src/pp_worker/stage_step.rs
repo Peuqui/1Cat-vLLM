@@ -228,10 +228,11 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
     let t_after_prep = prof.then(Instant::now);
 
     // 2. Upstream IB recv via Rank-0 non-blocking `PpIbRecvWorker` (`pp_recv_stream` + double-
-    //    buffered `d_pp_recv_ring[2]`) -> NVLink P2P broadcast (`compute_stream`).
+    //    buffered `recv_ring[2]`) -> NVLink P2P broadcast (`compute_stream`).
     //    Zero CPU sync on CUDA-Graph steps: GPU hardware waits on `ev_recv_done[slot]`, copies
-    //    `ring[slot] -> d_pp_recv` (~1 us), and signals `ev_recv_consumed[slot]` so `PpIbRecvWorker`
-    //    immediately posts `ncclRecv` for micro-batch `m+2` into `slot` while `m` computes!
+    //    `ring[slot]` into the graph ingress buffer (~1 us), and signals
+    //    `ev_recv_consumed[slot]` so `PpIbRecvWorker` immediately posts `ncclRecv` for
+    //    micro-batch `m+2` into `slot` while `m` computes!
     if !runner.is_first_stage() {
         if rank == 0 {
             let res = (|| -> Result<()> {
@@ -322,7 +323,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
     let t_after_fwd = prof.then(Instant::now);
 
     // 4. Downstream full-duplex IB send on dedicated `pp_send_stream` + double-buffered
-    //    `d_pp_send_ring[2]` (Stages `0..PP-2`) OR sampling + DSpark5 (last stage).
+    //    `send_ring[2]` (Stages `0..PP-2`) OR sampling + DSpark5 (last stage).
     if !runner.is_last_stage() {
         let mut used_send_ring = false;
         if rank == 0 {
