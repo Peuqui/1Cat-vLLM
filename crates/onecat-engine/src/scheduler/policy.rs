@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use onecat_plan::SchedulePolicyKind;
 
+use super::decode_interruption::DecodeInterruption;
 use super::{ActiveSequence, ContinuousScheduler, GenerateRequest, ScheduledWork};
 
 /// Waiting-queue request ordering policy (`--schedule-policy lpm|fcfs`).
@@ -248,9 +249,12 @@ pub(super) struct PhaseBudgetConfig {
     coalesce_tokens: usize,
     /// Small uncached-token threshold that flushes immediately without coalescing delay (`PP>1`).
     immediate_tokens: usize,
-    /// Least time between two interruptions of Decode by small prefills (`PP>1`): prompts that arrive
-    /// sooner are collected.
+    /// Most time Decode gets after an interruption by a prefill before a small prefill may
+    /// interrupt it again (`PP>1`): prompts that arrive sooner are collected.
     coalesce_interval: Duration,
+    /// That time as a multiple of what the interruption took (`PP>1`), so that prompts of a few
+    /// tokens do not wait as long as ones that fill a chunk.
+    decode_time_per_prefill: u32,
     /// Maximum uninterrupted prefill chunks in a single mixed-load burst (`PP>1`: 8×4096 = 32K).
     max_burst_chunks: usize,
     /// Wall-clock ceiling on a mixed-load prefill burst (`PP>1`: 2500ms).
@@ -275,6 +279,7 @@ impl PhaseBudgetConfig {
                 coalesce_tokens: 4096,
                 immediate_tokens: 0,
                 coalesce_interval: Duration::from_millis(200),
+                decode_time_per_prefill: 3,
                 max_burst_chunks: 2,
                 max_burst_time: Duration::from_millis(700),
                 min_chunks_before_time_yield: 1,
@@ -288,6 +293,7 @@ impl PhaseBudgetConfig {
                 coalesce_tokens: 4096,
                 immediate_tokens: 0,
                 coalesce_interval: Duration::from_millis(1500),
+                decode_time_per_prefill: 3,
                 max_burst_chunks: 8,
                 max_burst_time: Duration::from_millis(2500),
                 min_chunks_before_time_yield: 2,
@@ -301,6 +307,7 @@ impl PhaseBudgetConfig {
                 coalesce_tokens: 0,
                 immediate_tokens: 0,
                 coalesce_interval: Duration::ZERO,
+                decode_time_per_prefill: 0,
                 max_burst_chunks: 1,
                 max_burst_time: Duration::ZERO,
                 min_chunks_before_time_yield: 1,
@@ -362,8 +369,8 @@ pub(super) struct StepBudgetController {
     /// Fixed burst length (`--prefill-burst-chunks`); `None` applies the bounds of `budget_cfg`.
     prefill_burst_chunks: Option<usize>,
     burst_phase: BurstPhase,
-    /// When the last prefill chunk ran while answers were being generated (`PP>1`).
-    decode_interrupted_at: Option<Instant>,
+    /// The last prefill chunk, if answers were being generated when it started (`PP>1`).
+    decode_interruption: Option<DecodeInterruption>,
     pp_tail_hold_steps: usize,
     pub(super) prefill_yields: u64,
     preemptions_total: u64,
@@ -388,7 +395,7 @@ impl Default for StepBudgetController {
             decode_yield_rounds: None,
             prefill_burst_chunks: None,
             burst_phase: BurstPhase::DecodeCoalescing,
-            decode_interrupted_at: None,
+            decode_interruption: None,
             pp_tail_hold_steps: 0,
             prefill_yields: 0,
             preemptions_total: 0,
@@ -517,6 +524,14 @@ impl StepBudgetController {
             self.decode_time_us = self.decode_time_us.saturating_add(step_us);
         } else {
             self.prefill_time_us = self.prefill_time_us.saturating_add(step_us);
+            if let Some(interruption) = &mut self.decode_interruption {
+                let cfg = &self.budget_cfg;
+                interruption.observe_prefill(
+                    Duration::from_micros(step_us),
+                    cfg.decode_time_per_prefill,
+                    cfg.coalesce_interval,
+                );
+            }
         }
     }
 
@@ -638,8 +653,8 @@ impl StepBudgetController {
                     return true;
                 }
                 let answers_ran = self
-                    .decode_interrupted_at
-                    .is_none_or(|at| now.saturating_duration_since(at) >= cfg.coalesce_interval);
+                    .decode_interruption
+                    .is_none_or(|i| i.answers_had_their_time(now, cfg.coalesce_interval));
                 if total_uncached <= cfg.immediate_tokens
                     || total_uncached >= threshold
                     || answers_ran
@@ -668,10 +683,8 @@ impl StepBudgetController {
             self.decode_due = mixed;
             return;
         }
-        if mixed {
-            self.decode_interrupted_at = Some(now);
-        }
         let cfg = self.budget_cfg;
+        self.decode_interruption = mixed.then(|| DecodeInterruption::new(now));
         let (started_at, chunks) = match self.burst_phase {
             BurstPhase::PrefillBurst { started_at, chunks } => {
                 (started_at, chunks.saturating_add(1))

@@ -19,6 +19,48 @@ fn a_short_prompt_beside_an_undisturbed_answer_starts_at_once() {
     assert!(!c.decode_due(&running, 2048, now));
 }
 
+#[test]
+fn running_answers_get_three_times_the_length_of_an_interruption_before_the_next() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let running = vec![make_seq(1, 1024, 1024, start), make_seq(2, 30, 0, start)];
+    let interrupted = |step_us| {
+        let mut c = StepBudgetController::default();
+        c.set_pp_stages(3);
+        c.after_prefill(true, true, 1, start);
+        c.observe_step_timing(false, step_us);
+        c.observe_step_timing(true, 13_000);
+        c.clear_prefill_turn();
+        c
+    };
+    let mut short = interrupted(60_000);
+    assert!(short.decode_due(&running, 2048, at(239)));
+    assert!(!short.decode_due(&running, 2048, at(240)));
+    // After a long one they get the fixed 1.5 s, counted from its end.
+    let mut long = interrupted(700_000);
+    assert!(long.decode_due(&running, 2048, at(2199)));
+    assert!(!long.decode_due(&running, 2048, at(2200)));
+    let mut longer = interrupted(2_000_000);
+    assert!(longer.decode_due(&running, 2048, at(3499)));
+    assert!(!longer.decode_due(&running, 2048, at(3500)));
+}
+
+#[test]
+fn a_jump_forward_step_does_not_shorten_the_wait_after_a_prefill() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let running = vec![make_seq(1, 1024, 1024, start), make_seq(2, 30, 0, start)];
+    let mut c = StepBudgetController::default();
+    c.set_pp_stages(3);
+    c.after_prefill(true, true, 1, start);
+    c.observe_step_timing(false, 700_000);
+    // Timed like a prefill: a jump-forward step is not a pure Decode step.
+    c.observe_step_timing(false, 20_000);
+    c.clear_prefill_turn();
+    assert!(c.decode_due(&running, 2048, at(2199)));
+    assert!(!c.decode_due(&running, 2048, at(2200)));
+}
+
 /// The step in which each of two prompts of these lengths ends, on three stages with 2048-token chunks.
 fn last_steps(lengths: [usize; 2]) -> [usize; 2] {
     let kv = PagedKvPool::new(32768, 16, false);

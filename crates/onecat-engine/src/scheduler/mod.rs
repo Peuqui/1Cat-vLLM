@@ -7,6 +7,7 @@
 mod adaptive_spec;
 mod batch;
 mod commit;
+mod decode_interruption;
 mod decode_snapshot;
 mod detokenizer;
 mod dp_commit;
