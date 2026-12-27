@@ -95,6 +95,17 @@ pub enum OnecatQuantLayout {
 }
 
 #[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum OnecatCommTransport {
+    ONECAT_COMM_TRANSPORT_SINGLE_GPU = 0,
+    ONECAT_COMM_TRANSPORT_NVLINK_MESH = 1,
+    ONECAT_COMM_TRANSPORT_NVLINK_DUAL_ISLAND = 2,
+    ONECAT_COMM_TRANSPORT_PCIE_DIRECT_P2P = 3,
+    ONECAT_COMM_TRANSPORT_PCIE_HOST_MAPPED = 4,
+    ONECAT_COMM_TRANSPORT_NCCL = 5,
+}
+
+#[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default)]
 pub enum OnecatMoeActivation {
     #[default]
@@ -6470,6 +6481,7 @@ crate::onecat_ffi_dispatch! {
     pub fn onecat_comm_rank(comm: OnecatComm) -> i32;
     pub fn onecat_comm_world_size(comm: OnecatComm) -> i32;
     pub fn onecat_comm_has_nvlink_p2p(comm: OnecatComm) -> bool;
+    pub fn onecat_comm_transport(comm: OnecatComm) -> OnecatCommTransport;
     pub fn onecat_comm_set_copy_path(comm: OnecatComm, enabled: bool) -> OnecatStatus;
     pub fn onecat_comm_all_reduce(
         comm: OnecatComm,
@@ -6477,6 +6489,20 @@ crate::onecat_ffi_dispatch! {
         recv_buf: *mut c_void,
         count: usize,
         dtype: OnecatDtype,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_all_reduce_begin(
+        comm: OnecatComm,
+        send_buf: *const c_void,
+        recv_buf: *mut c_void,
+        count: usize,
+        dtype: OnecatDtype,
+        stream: OnecatStream,
+        out_token: *mut u64,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_all_reduce_end(
+        comm: OnecatComm,
+        token: u64,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_comm_broadcast(
@@ -6593,6 +6619,14 @@ crate::onecat_ffi_dispatch! {
         num_rows: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_top1x_argmax_split(
+        comm: OnecatComm,
+        local_vals: *const f32,
+        local_ids: *const i32,
+        out_ids: *mut i32,
+        num_rows: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_p2p_ll_init(comm: OnecatComm, out_handle: *mut *mut c_void) -> OnecatStatus;
     pub fn onecat_p2p_ll_release(handle: *mut c_void);
     pub fn onecat_p2p_ll_get_bufs(handle: *mut c_void, out_bufs: *mut c_void) -> OnecatStatus;
@@ -6653,6 +6687,13 @@ crate::onecat_ffi_dispatch! {
     pub fn onecat_gemm_nvfp4(
         sess: OnecatSession,
         desc: *const OnecatGemmNvfp4Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_gemm_nvfp4_cached(
+        sess: OnecatSession,
+        desc: *const OnecatGemmNvfp4Desc,
+        cache_mode: i32,
+        out_kept_bytes: *mut usize,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_repack_nvfp4_to_qpn2(
@@ -7253,6 +7294,18 @@ crate::onecat_ffi_dispatch! {
     ) -> OnecatStatus;
     pub fn onecat_hc_transition_fp32(
         desc: *const OnecatHcTransitionDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_hc_unpack_mixes_collapse_norm_fp16(
+        src_fp16: *const c_void,
+        src_scales: *const f32,
+        desc: *const OnecatHcTransitionDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_hc_expand_pack_fp16_scaled(
+        desc: *const OnecatHcCollapseExpandDesc,
+        dst_fp16: *mut c_void,
+        dst_scales: *mut f32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_comm_ll_ar_mhc_transition_fp32(
@@ -7884,6 +7937,12 @@ crate::onecat_ffi_dispatch! {
     ) -> OnecatStatus;
     pub fn onecat_moe_mxfp4_qpn_forward_overlap_fp32(
         sess: OnecatSession,
+        desc: *const OnecatMoeMxfp4ForwardDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_mxfp4_qpn_forward_overlap_ar_fp32(
+        sess: OnecatSession,
+        comm: OnecatComm,
         desc: *const OnecatMoeMxfp4ForwardDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
@@ -9647,6 +9706,17 @@ crate::onecat_ffi_dispatch! {
     pub fn onecat_comm_1stage_push_rms_norm_f32_in(
         comm: OnecatComm,
         desc: *const OnecatCommPushRmsNormF32Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_p2p_moe_route_sum_allreduce_fp32(
+        comm: OnecatComm,
+        down_slots_fp16: *const c_void,
+        inv_perm: *const i32,
+        shared_out_fp16: *const c_void,
+        out_fp32: *mut f32,
+        num_tokens: i32,
+        hidden_size: i32,
+        top_k: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
 }

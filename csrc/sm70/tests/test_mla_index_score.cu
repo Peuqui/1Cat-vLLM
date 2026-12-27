@@ -16,7 +16,7 @@
 //     (the reference sums in double over the same FP16 key values);
 //   * `out_blk_max_fp16` is the max of its 8 cells, +inf for the newest 8-key block of a row;
 //   * Mode A with the owned-block lists of an earlier pass (flag 0x10) gives the same bits.
-// The bytes do not depend on which kernel the entry point picks. The choice between the Mode A
+// The regrouped scorer writes the bytes of the scorer it replaces. The choice between the Mode A
 // scorers is therefore checked on its own, on captured (not run) graphs: kernel name on both sides
 // of every limit of the rule, and the CTA rows of the regrouped kernel.
 // STRICT HYGIENE: no Torch, no getenv.
@@ -550,29 +550,29 @@ void run_spec(const Ctx& c, const Spec& spec) {
 // Kernel and grid of the Mode A scorer follow the row count: with 32 heads up to 64 rows (decode) go
 // to the general kernel, more rows to the regrouped one. A row does not depend on the other rows, so
 // the first `rows` rows of a 65-row batch must hold the same bytes whatever the kernel and grid.
-// Checks 1, 2 and 64 rows against the 65-row run of one sequence (32 heads, ratio 2, 8-key pages, rows
-// the tail of the sequence).
-void run_decode_grid(const Ctx& c, int len) {
-  constexpr int kHeads = 32, kRatio = 2, kPage = 8, kMaxRows = 65;
-  constexpr int kBlockSize = kPage * kRatio;
-  const int blocks = len / kBlockSize;
-  const int max_pools = blocks * kPage;
+// Checks 1, 2, 8 and 64 rows against the 65-row run of one sequence (ratio 2, rows the tail of the
+// sequence). The page size keeps 32 heads off main's prefill scorer, whose sums differ.
+void run_decode_grid(const Ctx& c, int len, int heads, int page) {
+  constexpr int kRatio = 2, kMaxRows = 65;
+  const int block_size = page * kRatio;
+  const int blocks = len / block_size;
+  const int max_pools = blocks * page;
   const int stride = (max_pools + 7) / 8 * 8;
   std::mt19937_64 rng(static_cast<uint64_t>(len));
   std::normal_distribution<float> gauss(0.0f, 1.0f);
   std::vector<int32_t> block_table(blocks);
   std::iota(block_table.begin(), block_table.end(), 0);
   std::shuffle(block_table.begin(), block_table.end(), rng);
-  const size_t phys_rows = static_cast<size_t>(blocks) * kPage;
+  const size_t phys_rows = static_cast<size_t>(blocks) * page;
   std::vector<int8_t> codes(phys_rows * kDim);
   std::vector<float> scales(phys_rows * 2);
   std::uniform_int_distribution<int> code_dist(-127, 127);
   std::uniform_real_distribution<float> log_scale(-3.0f, -1.3f);
   for (auto& v : codes) v = static_cast<int8_t>(code_dist(rng));
   for (auto& v : scales) v = std::pow(10.0f, log_scale(rng));
-  std::vector<__half> q(static_cast<size_t>(kMaxRows) * kHeads * kDim);
+  std::vector<__half> q(static_cast<size_t>(kMaxRows) * heads * kDim);
   for (auto& v : q) v = __float2half_rn(gauss(rng));
-  std::vector<float> w(static_cast<size_t>(kMaxRows) * kHeads);
+  std::vector<float> w(static_cast<size_t>(kMaxRows) * heads);
   for (auto& v : w) v = 0.1f * gauss(rng);
   std::vector<int32_t> row_seq(kMaxRows, 0), row_pos(kMaxRows);
   for (int r = 0; r < kMaxRows; ++r) row_pos[r] = len - kMaxRows + r;
@@ -582,7 +582,7 @@ void run_decode_grid(const Ctx& c, int len) {
   DevBuf d_seq = upload(c, row_seq), d_pos = upload(c, row_pos);
   DevBuf d_lb(c.sess, static_cast<size_t>(blocks) * 4), d_cnt(c.sess, 4);
   std::vector<uint16_t> reference;
-  for (const int rows : {kMaxRows, 64, 2, 1}) {
+  for (const int rows : {kMaxRows, 64, 8, 2, 1}) {
     const size_t cells = static_cast<size_t>(rows) * stride;
     DevBuf d_out = upload(c, std::vector<uint16_t>(cells, kPoison));
     OnecatMlaIndexInt8Desc d{};
@@ -598,8 +598,8 @@ void run_decode_grid(const Ctx& c, int len) {
     d.out_owned_counts = static_cast<int32_t*>(d_cnt.ptr);
     d.num_seqs = 1;
     d.num_rows = rows;
-    d.idx_heads = kHeads;
-    d.page_size_comp = kPage;
+    d.idx_heads = heads;
+    d.page_size_comp = page;
     d.max_blocks_per_seq = blocks;
     d.max_owned_blocks = blocks;
     d.ratio = kRatio;
@@ -616,22 +616,23 @@ void run_decode_grid(const Ctx& c, int len) {
       continue;
     }
     const bool same = std::memcmp(got.data(), reference.data(), cells * 2) == 0;
-    EXPECT(same, "decode grid: %d rows at %d tokens differ from the first rows of the 65-row run",
-           rows, len);
-    std::printf("[%s] decode grid %2d rows, context %6d tokens, stride %6d: %s the 65-row run\n",
-                same ? "ok" : "FAIL", rows, len, stride, same ? "bytes equal to" : "DIFFER from");
+    EXPECT(same, "decode grid: %d heads, %d rows at %d tokens differ from the first rows of the 65-row run",
+           heads, rows, len);
+    std::printf("[%s] decode grid %2d heads %2d rows, context %6d tokens, stride %6d: %s the 65-row run\n",
+                same ? "ok" : "FAIL", heads, rows, len, stride, same ? "bytes equal to" : "DIFFER from");
   }
 }
 
-// The Mode A scorers the choice check tells apart: the regrouped one, the general one and the
-// page-16 ones for 32 heads without blk_max.
-enum class Scorer : uint8_t { kNone, kRegrouped, kGeneral, kP16 };
+// The Mode A scorers the choice check tells apart: the regrouped one, the general one, and the
+// prefill and the other page-16 ones for 32 heads.
+enum class Scorer : uint8_t { kNone, kRegrouped, kGeneral, kP16, kPrefill };
 
 const char* scorer_name(Scorer s) {
   switch (s) {
     case Scorer::kRegrouped: return "regrouped";
     case Scorer::kGeneral: return "general";
     case Scorer::kP16: return "page-16";
+    case Scorer::kPrefill: return "prefill";
     default: return "no";
   }
 }
@@ -668,6 +669,8 @@ Launch capture_scorer(const Ctx& c, const OnecatMlaIndexInt8Desc& d) {
       out.scorer = Scorer::kRegrouped;
     } else if (kernel.find("mla_index_score_int8_mode_a") != std::string::npos) {
       out.scorer = Scorer::kGeneral;
+    } else if (kernel.find("idx_p16_prefill") != std::string::npos) {
+      out.scorer = Scorer::kPrefill;
     } else if (kernel.find("idx_p16") != std::string::npos) {
       out.scorer = Scorer::kP16;
     } else {
@@ -691,24 +694,36 @@ void run_kernel_choice(const Ctx& c) {
     unsigned cta_rows;  // of the regrouped kernel
     int comp_len = 960;
   };
-  constexpr Scorer R = Scorer::kRegrouped, G = Scorer::kGeneral, P = Scorer::kP16;
+  constexpr Scorer R = Scorer::kRegrouped, G = Scorer::kGeneral, P = Scorer::kP16,
+                   F = Scorer::kPrefill;
   const std::vector<Choice> choices = {
-      // The row limit with 32 heads.
-      {32, 1, 0, 16, 1, 64, G, P, 0},
-      {32, 1, 0, 16, 1, 65, R, P, 5},
+      // The row limit with 32 heads, on a page only the general scorer takes.
       {32, 1, 0, 12, 1, 1, G, G, 0},
       {32, 1, 0, 12, 1, 64, G, G, 0},
       {32, 1, 0, 12, 1, 65, R, R, 5},
-      // What keeps a step on the page-16 scorers: page 16 and flat Q/W or one rank.
-      {32, 4, 0, 16, 1, 65, R, P, 5},
+      // Where main's prefill scorer applies a long sequence stays on it: page 16, page 8 without
+      // blk_max, flat Q/W or one rank, gathered Q/W of 4 ranks.
+      {32, 1, 0, 16, 1, 32, G, P, 0},
+      {32, 1, 0, 16, 1, 64, G, F, 0},
+      {32, 1, 0, 16, 1, 65, F, F, 0},
+      {32, 1, 0, 8, 1, 65, R, F, 5},
+      {32, 4, 0, 16, 1, 65, F, F, 0},
+      {32, 1, 1, 16, 1, 65, F, F, 0},
       {32, 4, 1, 16, 1, 64, G, G, 0},
-      {32, 4, 1, 16, 1, 65, R, R, 5},
+      {32, 4, 1, 16, 1, 65, F, F, 0},
+      {32, 2, 1, 16, 1, 65, R, R, 5},
       {32, 4, 2, 16, 1, 65, R, R, 5},
-      {32, 1, 1, 16, 1, 65, R, P, 5},
-      // Many short sequences with 32 heads: the context length decides.
+      // There the rows per sequence decide (fewer than 8 on average), at any context length.
+      {32, 1, 0, 16, 10, 79, R, R, 10},
+      {32, 1, 0, 16, 10, 80, F, F, 0},
+      {32, 4, 1, 16, 10, 79, R, R, 10},
+      {32, 4, 1, 16, 10, 80, F, F, 0},
+      {32, 1, 0, 8, 10, 80, R, F, 10},
+      {32, 1, 0, 16, 35, 70, R, R, 35, 65536},
+      {32, 1, 0, 16, 64, 64, G, P, 0},
+      // Against the general scorer the context length decides on many short sequences.
       {32, 1, 0, 12, 35, 70, R, R, 35, 32768},
       {32, 1, 0, 12, 35, 70, G, G, 0, 32769},
-      {32, 1, 0, 16, 35, 70, G, P, 0, 32769},
       {32, 1, 0, 12, 35, 71, R, R, 24, 65536},
       // 8 heads at any row count; 4 heads (without blk_max a page that is no power of two) except a
       // short decode step with blk_max: rows, sequences and keys on this rank.
@@ -871,7 +886,10 @@ int main() {
   run_kernel_choice(c);
 
   // Contexts of 2k, 62k, 168k, 283k and 480k tokens (480k: more than 656 tiles).
-  for (const int k_tokens : {2, 62, 168, 283, 480}) run_decode_grid(c, k_tokens * 1024);
+  for (const int k_tokens : {2, 62, 168, 283, 480}) {
+    run_decode_grid(c, k_tokens * 1024, 32, 4);
+    run_decode_grid(c, k_tokens * 1024, 8, 8);
+  }
 
   onecat_session_sync(c.sess);
   onecat_session_destroy(c.sess);
