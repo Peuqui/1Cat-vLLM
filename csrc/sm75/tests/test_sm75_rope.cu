@@ -203,6 +203,166 @@ void test_tail64() {
   }
 }
 
+// Host value of a stored window key: RMS norm, rounded to FP16, then the tail
+// pairs rotated. `scale` receives the size of the terms per element.
+std::vector<double> host_key(const __half* raw, const std::vector<__half>& w,
+                             const std::vector<float>& table, int row, float eps,
+                             std::vector<double>* scale) {
+  double sq = 0.0;
+  for (int d = 0; d < 512; ++d) sq += val(raw[d]) * val(raw[d]);
+  const double rstd = 1.0 / std::sqrt(sq / 512.0 + eps);
+  std::vector<double> key(512);
+  if (scale) scale->assign(512, 0.0);
+  for (int d = 0; d < 512; ++d) {
+    key[d] = val(__float2half(static_cast<float>(val(raw[d]) * rstd * val(w[d]))));
+    if (scale) (*scale)[d] = std::fabs(key[d]);
+  }
+  for (int k = 0; k < 32; ++k) {
+    const int i = 448 + 2 * k;
+    const Rot r = rotate(table, row, k, key[i], key[i + 1], 1.0);
+    key[i] = r.a;
+    key[i + 1] = r.b;
+    if (scale) (*scale)[i] = (*scale)[i + 1] = r.scale;
+  }
+  return key;
+}
+
+void test_ringprep() {
+  std::mt19937 rng(23);
+  const int tokens = 40, max_pos = 256, ring_len = 144, slots = 4;
+  const float eps = 1e-6f;
+  const auto table = host_table(max_pos, true);
+  Dev<float> d_table(table);
+  const auto w = random_half(rng, 512, 1.0f);
+  Dev<__half> d_w(w);
+  std::vector<int32_t> pos(tokens), t2s(tokens);
+  for (int t = 0; t < tokens; ++t) {
+    pos[t] = t;
+    t2s[t] = t % 4 - 1;  // -1: a row without a sequence
+  }
+  pos[5] = 150;           // wraps the ring
+  pos[7] = -1;            // in a sequence with a slot: must not be written
+  pos[9] = max_pos + 7;   // beyond the table: table row clamped, slot not
+  // state_slots[-1] exists and names slot 0, which must stay untouched.
+  Dev<int32_t> d_slots(std::vector<int32_t>{0, 1, -1, 2});
+  Dev<int32_t> d_pos(pos), d_t2s(t2s);
+  const int32_t slot_of_seq[3] = {1, -1, 2};
+  const __half sentinel = __float2half(-3.0f);
+  for (int heads : {1, 8, 16, 17}) {
+    for (int mode = 0; mode < 3; ++mode) {  // 0 direct, 1 deferred, 2 deferred in place
+      const auto q = random_half(rng, static_cast<size_t>(tokens) * heads * 512, 1.0f);
+      const auto kv = random_half(rng, static_cast<size_t>(tokens) * 512, 2.0f);
+      Dev<__half> d_q(q), d_kv(kv);
+      Dev<__half> d_out(std::vector<__half>(static_cast<size_t>(tokens) * 512, sentinel));
+      Dev<__half> d_ring(std::vector<__half>(static_cast<size_t>(slots) * ring_len * 512, sentinel));
+      OnecatMlaRingPrepDesc desc{};
+      desc.q_inout = d_q.p;
+      desc.kv_raw_fp16 = d_kv.p;
+      desc.kv_norm_w_fp16 = d_w.p;
+      desc.kv_normed_out_fp16 = mode == 1 ? d_out.p : mode == 2 ? d_kv.p : nullptr;
+      desc.win_ring_fp16 = mode == 0 ? d_ring.p : nullptr;
+      desc.cos_sin_cache = d_table.p;
+      desc.token_to_seq = d_t2s.p;
+      desc.state_slots = d_slots.p + 1;
+      desc.positions = d_pos.p;
+      desc.num_tokens = tokens;
+      desc.num_q_heads = heads;
+      desc.head_dim = 512;
+      desc.win_ring_len = ring_len;
+      desc.max_position = max_pos;
+      desc.norm_eps = eps;
+      desc.direct_ring_write = mode == 0;
+      MUST(onecat_attn_mla_ring_prep_fp16(&desc, g_stream));
+      const auto got_q = d_q.read();
+      const auto ring = d_ring.read();
+      const auto out = mode == 2 ? d_kv.read() : d_out.read();
+      int bad_q = 0, bad_key = 0, bad_other = 0;
+      std::vector<char> used(static_cast<size_t>(slots) * ring_len, 0);
+      for (int t = 0; t < tokens; ++t) {
+        const int row = clamp_pos(pos[t], max_pos);
+        for (int h = 0; h < heads; ++h) {
+          const size_t base = (static_cast<size_t>(t) * heads + h) * 512;
+          for (int d = 0; d < 448; ++d) bad_q += !same_bits(got_q[base + d], q[base + d]);
+          for (int k = 0; k < 32; ++k) {
+            const size_t i = base + 448 + 2 * k;
+            const Rot r = rotate(table, row, k, val(q[i]), val(q[i + 1]), 1.0);
+            bad_q += !close(got_q[i], r.a, r.scale) + !close(got_q[i + 1], r.b, r.scale);
+          }
+        }
+        std::vector<double> scale;
+        const auto key = host_key(&kv[static_cast<size_t>(t) * 512], w, table, row, eps, &scale);
+        const __half* dst = nullptr;
+        if (mode != 0) {
+          dst = &out[static_cast<size_t>(t) * 512];
+        } else if (t2s[t] >= 0 && slot_of_seq[t2s[t]] >= 0 && pos[t] >= 0) {
+          const size_t r = static_cast<size_t>(slot_of_seq[t2s[t]]) * ring_len + pos[t] % ring_len;
+          used[r] = 1;
+          dst = &ring[r * 512];
+        }
+        if (dst) {
+          for (int d = 0; d < 512; ++d) bad_key += !close(dst[d], key[d], 2.0 * scale[d]);
+        }
+      }
+      for (size_t r = 0; r < used.size(); ++r) {
+        if (used[r]) continue;
+        for (int d = 0; d < 512; ++d) bad_other += !same_bits(ring[r * 512 + d], sentinel);
+      }
+      std::string error;
+      if (bad_q || bad_key || bad_other) {
+        error = std::to_string(bad_q) + " query, " + std::to_string(bad_key) + " key, " +
+                std::to_string(bad_other) + " foreign ring elements wrong";
+      }
+      report("ringprep heads=" + std::to_string(heads) + " mode=" + std::to_string(mode), error);
+    }
+  }
+  {
+    Dev<__half> d_x(std::vector<__half>(16 * 512, sentinel));
+    OnecatMlaRingPrepDesc good{};
+    good.q_inout = d_x.p;
+    good.kv_raw_fp16 = d_x.p;
+    good.kv_norm_w_fp16 = d_w.p;
+    good.cos_sin_cache = d_table.p;
+    good.positions = d_pos.p;
+    good.num_tokens = 1;
+    good.num_q_heads = 1;
+    good.head_dim = 512;
+    good.max_position = max_pos;
+    int refused = 0, total = 0;
+    const auto expect = [&](OnecatMlaRingPrepDesc d) {
+      ++total;
+      refused += onecat_attn_mla_ring_prep_fp16(&d, g_stream) == ONECAT_ERR_INVALID_ARG;
+    };
+    ++total;
+    refused += onecat_attn_mla_ring_prep_fp16(nullptr, g_stream) == ONECAT_ERR_INVALID_ARG;
+    auto d = good;
+    d.head_dim = 256;
+    expect(d);
+    d = good;
+    d.q_inout = nullptr;
+    expect(d);
+    d = good;
+    d.kv_raw_fp16 = nullptr;
+    expect(d);
+    d = good;
+    d.kv_norm_w_fp16 = nullptr;
+    expect(d);
+    d = good;
+    d.max_position = 0;
+    expect(d);
+    d = good;
+    d.direct_ring_write = 1;  // without ring, slots and ring length
+    expect(d);
+    d = good;
+    d.num_tokens = 0;
+    const bool empty_ok = onecat_attn_mla_ring_prep_fp16(&d, g_stream) == ONECAT_OK;
+    report("ringprep invalid descriptors",
+           refused == total && empty_ok
+               ? ""
+               : std::to_string(refused) + " of " + std::to_string(total) + " refused");
+    MUST(cudaDeviceSynchronize());
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -214,6 +374,7 @@ int main(int argc, char** argv) {
   };
   run("init", test_init);
   run("tail64", test_tail64);
+  run("ringprep", test_ringprep);
   std::printf("%d of %d cases passed\n", g_cases - g_failed, g_cases);
   return g_failed == 0 && g_cases > 0 ? 0 : 1;
 }
