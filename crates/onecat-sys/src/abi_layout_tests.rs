@@ -7437,6 +7437,16 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
     ),
     (
         "OnecatSconvStepDesc",
+        Some("replay_inputs"),
+        offset_of!(ffi::OnecatSconvStepDesc, replay_inputs),
+    ),
+    (
+        "OnecatSconvStepDesc",
+        Some("replay_lens"),
+        offset_of!(ffi::OnecatSconvStepDesc, replay_lens),
+    ),
+    (
+        "OnecatSconvStepDesc",
         Some("num_seqs"),
         offset_of!(ffi::OnecatSconvStepDesc, num_seqs),
     ),
@@ -7454,6 +7464,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatSconvStepDesc",
         Some("kernel_size"),
         offset_of!(ffi::OnecatSconvStepDesc, kernel_size),
+    ),
+    (
+        "OnecatSconvStepDesc",
+        Some("replay_capacity"),
+        offset_of!(ffi::OnecatSconvStepDesc, replay_capacity),
     ),
     (
         "OnecatSconvStepDesc",
@@ -13974,6 +13989,21 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
     ),
     (
         "OnecatKdaRecurrentDesc",
+        Some("replay_inputs"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, replay_inputs),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("replay_lens"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, replay_lens),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("replay_sides"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, replay_sides),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
         Some("num_seqs"),
         offset_of!(ffi::OnecatKdaRecurrentDesc, num_seqs),
     ),
@@ -14001,6 +14031,16 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatKdaRecurrentDesc",
         Some("beta_row_stride"),
         offset_of!(ffi::OnecatKdaRecurrentDesc, beta_row_stride),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("replay_capacity"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, replay_capacity),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("replay_capacity"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, replay_capacity),
     ),
     (
         "OnecatKdaRecurrentDesc",

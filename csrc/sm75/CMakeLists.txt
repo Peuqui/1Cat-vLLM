@@ -135,6 +135,7 @@ endfunction()
 
 onecat_sm75_add_test(test_abi_layout "${ONECAT_CORE_DIR}/tests/test_abi_layout.cu")
 onecat_sm75_add_test(test_kda_recurrent "${ONECAT_CORE_DIR}/tests/test_kda_recurrent.cu")
+onecat_sm75_add_test(test_kda_spec "${ONECAT_CORE_DIR}/tests/test_kda_spec.cu")
 onecat_sm75_add_test(test_comm_abort_rendezvous "${ONECAT_CORE_DIR}/tests/test_comm_abort_rendezvous.cu")
 onecat_sm75_add_test(test_gemm_load_code "${ONECAT_CORE_DIR}/tests/test_gemm_load_code.cu")
 
