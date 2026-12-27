@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Barrier;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatStream, Session};
 
 use onecat_plan::{ModelConfig, ModelFamily, SM70ExecutionPlan};
@@ -31,7 +31,8 @@ pub fn handover_ring_slot_bytes(bytes_per_token: usize, buffer_capacity: usize) 
 
 /// One pipeline-parallel stage of a model: stage role, inter-stage handover and the optional
 /// split of the stage graph. The engine drives its PP stages through this trait; the looped
-/// GLM-5.4 pipeline (two passes per middle stage, loop link) has its own step path.
+/// GLM-5.4 pipeline (two passes per middle stage, loop link) runs through
+/// [`LoopedPpStage`](crate::looped_pp::LoopedPpStage).
 pub trait PipelineStage: ModelRunner {
     /// Whether this stage embeds tokens (no upstream handover to receive).
     fn is_first_stage(&self) -> bool;
@@ -302,6 +303,11 @@ pub trait PipelineStageVisitor {
     fn visit<R: PipelineStage + 'static>(self, build: StageBuilder<R>) -> Self::Output;
 }
 
+/// Rejection of a model family that a pipeline stage factory does not serve.
+pub(crate) fn unserved_family(family: ModelFamily) -> anyhow::Error {
+    anyhow!("model family {family:?} has no pipeline stage runner")
+}
+
 /// The one place that maps a model family to its pipeline stage runner.
 pub fn visit_pipeline_stage<V: PipelineStageVisitor>(
     model_cfg: &ModelConfig,
@@ -311,6 +317,6 @@ pub fn visit_pipeline_stage<V: PipelineStageVisitor>(
         ModelFamily::DeepseekV41 => Ok(visitor.visit(|sess, arena, cfg, plan, rank, stage| {
             DeepseekV41Rank::new_with_pp(sess, arena, cfg, plan, rank, Some(stage))
         })),
-        other => bail!("model family {other:?} has no pipeline stage runner"),
+        other => Err(unserved_family(other)),
     }
 }
