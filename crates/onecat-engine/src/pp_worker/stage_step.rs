@@ -218,16 +218,20 @@ pub(super) fn execute_pp_rank_step(
     }
 
     if let Some(slab) = state_slab.as_mut() {
-        slab.execute_pp_step_ops(
-            runner,
-            &step.state_l2_demote_ops,
-            &step.state_l2_promote_ops,
-            world_size,
-            tp_barrier,
-            lockstep_failed_gen,
-            lockstep_gen,
-            stream,
-        )?;
+        for delta in &frame.prefix_deltas {
+            if let PrefixControlDelta::StateTier(ops) = delta {
+                slab.execute_pp_step_ops(
+                    runner,
+                    &ops.demotes,
+                    &ops.promotes,
+                    world_size,
+                    tp_barrier,
+                    lockstep_failed_gen,
+                    lockstep_gen,
+                    stream,
+                )?;
+            }
+        }
     }
 
     if !step.restore_state_copies.is_empty() {
