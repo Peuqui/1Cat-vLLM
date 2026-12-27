@@ -24,6 +24,7 @@ mod prefill_pipe;
 mod radix_sync;
 mod stage_cmd_bus;
 mod stage_dispatch;
+mod stage_lockstep;
 mod stage_sparse_state;
 mod stage_spec_access;
 mod stage_step;

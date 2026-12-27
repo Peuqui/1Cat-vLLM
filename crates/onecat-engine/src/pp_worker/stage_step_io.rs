@@ -17,25 +17,19 @@ use super::wire::PpStepWire;
 pub(super) fn pp_profile_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("ONECAT_PP_PROFILE")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        std::env::var("ONECAT_PP_PROFILE").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
     })
 }
 
 static PP_PROF_COUNT: AtomicU64 = AtomicU64::new(0);
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn log_pp_prof(
     kind: &'static str,
     step: &PpStepWire,
-    t0: Option<Instant>,
-    tp: Option<Instant>,
-    tr: Option<Instant>,
-    tf: Option<Instant>,
+    ts: [Option<Instant>; 4],
     every: u64,
 ) {
-    if let (Some(t0), Some(tp), Some(tr), Some(tf)) = (t0, tp, tr, tf) {
+    if let [Some(t0), Some(tp), Some(tr), Some(tf)] = ts {
         let cnt = PP_PROF_COUNT.fetch_add(1, Ordering::Relaxed);
         if every <= 1 || cnt.is_multiple_of(every) {
             let now = Instant::now();

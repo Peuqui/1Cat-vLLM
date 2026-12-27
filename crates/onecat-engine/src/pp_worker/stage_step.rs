@@ -3,15 +3,18 @@
 // 1Cat-vLLM 2.0.0 — PP Stage Rank Step Execution (Full-Duplex IB Ring, CUDA Graph & Zero-Sync Stage 3).
 
 use std::sync::Barrier;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyhow::{Result, bail};
 use onecat_models::PipelineStage;
 use onecat_ops::{Comm, GraphCache, OnecatStream, Session, stream_sync, stream_wait_event};
 
+use crate::engine::host_state_slab::HostStateSlab;
+
 use super::adaptive_verify::{engram_pre_graph_key, resolve_step_graph_and_xfer, verify_graph_key};
 use super::ib_ring::PpIbRecvShared;
+use super::stage_lockstep::prepare_pp_step_maybe_vision_lockstep;
 use super::stage_spec_access::{
     clear_draft_aux_capture, has_draft, has_verify_rollback_state, max_verify_k,
     require_speculator, verify_tokens_buf,
@@ -38,9 +41,12 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
     transport: &StageTransport,
     graph_cache: &GraphCache,
     sb: &mut StageSamplerBufs,
+    state_slab: &mut Option<HostStateSlab>,
     async_state: &mut StageAsyncState,
     tp_barrier: &Barrier,
     recv_ok: &AtomicBool,
+    lockstep_failed_gen: &AtomicU64,
+    lockstep_gen: &mut u64,
     step_seq: u64,
     async_recv_gen: Option<u64>,
     ib_recv_shared: Option<&PpIbRecvShared>,
@@ -160,7 +166,18 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
                 runner.prepare_pipelined_graph_replay(sess, &step.input, bucket, stream)?;
             }
             None => {
-                runner.prepare_step(sess, &step.input, stream)?;
+                prepare_pp_step_maybe_vision_lockstep(
+                    rank,
+                    world_size,
+                    sess,
+                    runner,
+                    &step.input,
+                    tp_barrier,
+                    lockstep_failed_gen,
+                    lockstep_gen,
+                    stream,
+                    pp_send_stream,
+                )?;
                 if (is_prefill_dspark || is_prefill_dspark_ctx)
                     && runner.is_last_stage()
                     && has_draft(runner)
@@ -174,6 +191,19 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
                 }
             }
         }
+    }
+
+    if let Some(slab) = state_slab.as_mut() {
+        slab.execute_pp_step_ops(
+            runner,
+            &step.state_l2_demote_ops,
+            &step.state_l2_promote_ops,
+            world_size,
+            tp_barrier,
+            lockstep_failed_gen,
+            lockstep_gen,
+            stream,
+        )?;
     }
 
     if !step.restore_state_copies.is_empty() {
@@ -349,10 +379,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
                 "prefill_or_std"
             },
             step,
-            t_step0,
-            t_after_prep,
-            t_after_recv,
-            t_after_fwd,
+            [t_step0, t_after_prep, t_after_recv, t_after_fwd],
             if is_verify { 16 } else { 1 },
         );
         return Ok(StageRankReply::Ready(StageStepReply::Empty));
@@ -419,10 +446,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
             log_pp_prof(
                 "verify_last",
                 step,
-                t_step0,
-                t_after_prep,
-                t_after_recv,
-                t_after_fwd,
+                [t_step0, t_after_prep, t_after_recv, t_after_fwd],
                 16,
             );
             return Ok(if rank == 0 {
@@ -540,10 +564,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
         log_pp_prof(
             "verify_last",
             step,
-            t_step0,
-            t_after_prep,
-            t_after_recv,
-            t_after_fwd,
+            [t_step0, t_after_prep, t_after_recv, t_after_fwd],
             16,
         );
         return Ok(if rank == 0 {
@@ -585,10 +606,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
         log_pp_prof(
             "prefill_ctx",
             step,
-            t_step0,
-            t_after_prep,
-            t_after_recv,
-            t_after_fwd,
+            [t_step0, t_after_prep, t_after_recv, t_after_fwd],
             1,
         );
         return Ok(StageRankReply::Ready(if rank == 0 {
@@ -679,10 +697,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
         log_pp_prof(
             "prefill_last",
             step,
-            t_step0,
-            t_after_prep,
-            t_after_recv,
-            t_after_fwd,
+            [t_step0, t_after_prep, t_after_recv, t_after_fwd],
             1,
         );
         return Ok(StageRankReply::Ready(if rank == 0 {

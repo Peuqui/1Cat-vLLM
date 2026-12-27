@@ -15,6 +15,8 @@ use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadOptions, LoadTimings, WeightArena};
 use tracing::{info, warn};
 
+use crate::engine::host_state_slab::HostStateSlab;
+
 use super::RankCacheEvictor;
 use super::adaptive_verify::{engram_pre_graph_key, verify_capture_shapes, verify_graph_key};
 use super::stage_spec_access::{has_draft, max_verify_k, require_speculator};
@@ -128,6 +130,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     R,
     GraphCache,
     StageSamplerBufs,
+    Option<HostStateSlab>,
     StageTransport,
     StageRankInit,
 )> {
@@ -185,11 +188,33 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     let (mut runner, timings, transport, stream) = prep_res?;
 
     let enable_dspark_cfg = config.mtp_steps > 0;
-    if let Some(dspark_dir) = dspark_dir
+    let dspark_loaded = if let Some(dspark_dir) = dspark_dir
         && let Some(spec) = runner.speculator()
-        && spec.load_draft(sess, tp_comm, dspark_dir, config.loader_threads)?
     {
-        let draft_buckets = spec.capture_draft_graphs(
+        match spec.load_draft(sess, tp_comm, dspark_dir, config.loader_threads) {
+            Ok(loaded) => Ok(loaded),
+            Err(e) => {
+                graph_abort.store(true, Ordering::Release);
+                if let Some(c) = tp_comm {
+                    let _ = onecat_ops::comm::abort(c);
+                }
+                Err(e)
+            }
+        }
+    } else {
+        Ok(false)
+    };
+    // Lockstep barrier across all local TP ranks AFTER every rank finishes `cudaHostAlloc` /
+    // `PinnedBuf` allocations inside `load_draft` and BEFORE any rank launches an NVLink P2P
+    // spin-wait kernel during `capture_draft_graphs`.
+    tp_barrier.wait();
+    if graph_abort.load(Ordering::Acquire) {
+        return Err(dspark_loaded
+            .err()
+            .unwrap_or_else(|| anyhow::anyhow!("peer TP rank failed during DSpark5 load")));
+    }
+    if let (Some(dspark_dir), true) = (dspark_dir, dspark_loaded?) {
+        let draft_buckets = require_speculator(&mut runner)?.capture_draft_graphs(
             sess,
             tp_comm,
             &VERIFY_BATCH_BUCKETS,
@@ -205,22 +230,41 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
             );
         }
     }
+    tp_barrier.wait();
 
-    let graph_cache = GraphCache::new(sess)?;
-    let max_batch = plan
-        .graph_buckets
-        .iter()
-        .copied()
-        .max()
-        .unwrap_or(plan.max_concurrency)
-        .max(plan.max_concurrency)
-        .max(1);
     let verify_k_cap = max_verify_k(&runner);
-    let max_out_tokens = (max_batch * verify_k_cap).max(64);
-    let sampler_bufs = StageSamplerBufs {
-        d_out_tokens: sess.alloc_zeroed(max_out_tokens * 4, stream)?,
-        h_out_tokens: PinnedI32Buf::new_zeroed(max_out_tokens)?,
-    };
+    let sampler_res = (|| -> Result<(GraphCache, StageSamplerBufs)> {
+        let graph_cache = GraphCache::new(sess)?;
+        let max_batch = plan
+            .graph_buckets
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(plan.max_concurrency)
+            .max(plan.max_concurrency)
+            .max(1);
+        let max_out_tokens = (max_batch * verify_k_cap).max(64);
+        let sampler_bufs = StageSamplerBufs {
+            d_out_tokens: sess.alloc_zeroed(max_out_tokens * 4, stream)?,
+            h_out_tokens: PinnedI32Buf::new_zeroed(max_out_tokens)?,
+        };
+        Ok((graph_cache, sampler_bufs))
+    })();
+    if sampler_res.is_err() {
+        graph_abort.store(true, Ordering::Release);
+        if let Some(c) = tp_comm {
+            let _ = onecat_ops::comm::abort(c);
+        }
+    }
+    // Lockstep barrier AFTER `PinnedI32Buf::new_zeroed` (`cudaHostAlloc`) and BEFORE
+    // launching NVLink P2P spin-wait kernels in main stage graph capture.
+    tp_barrier.wait();
+    if graph_abort.load(Ordering::Acquire) {
+        return Err(sampler_res
+            .err()
+            .unwrap_or_else(|| anyhow::anyhow!("peer TP rank failed allocating sampler buffers")));
+    }
+    let (graph_cache, sampler_bufs) = sampler_res?;
 
     // Capture local stage decode CUDA Graphs in lockstep across local TP4 GPUs.
     let split_layer = runner.graph_split_layer();
@@ -393,6 +437,30 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         None
     };
 
+    // Synchronize all local TP ranks before and after startup L2 slab pre-pinning so no rank
+    // starts inference P2P spin-wait kernels while a peer is still inside `cudaHostAlloc`.
+    tp_barrier.wait();
+    if rank == 0 {
+        graph_abort.store(false, Ordering::Release);
+    }
+    tp_barrier.wait();
+    let state_slab_res =
+        HostStateSlab::alloc_prepinned(sess, rank, plan, model_cfg, &mut runner, stream);
+    if state_slab_res.is_err() {
+        graph_abort.store(true, Ordering::Release);
+        if let Some(c) = tp_comm {
+            let _ = onecat_ops::comm::abort(c);
+        }
+    }
+    tp_barrier.wait();
+    if graph_abort.load(Ordering::Acquire) {
+        return Err(state_slab_res.err().unwrap_or_else(|| {
+            anyhow::anyhow!("peer TP rank failed allocating PP L2 HostStateSlab")
+        }));
+    }
+    let state_slab = state_slab_res?;
+    let l2_state_slots = state_slab.as_ref().map_or(0, HostStateSlab::max_slots);
+
     let report = StageRankInit {
         rank,
         timings,
@@ -405,11 +473,19 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         usable_kv_blocks: runner.usable_kv_blocks(),
         usable_gdn_slots: runner.usable_gdn_slots(),
         num_prefix_slots: runner.num_gdn_prefix_slots(),
+        l2_state_slots,
         graph_max_kv_len: runner.graph_max_kv_len(),
         recv_ring_info,
         pd_kv_view,
     };
-    Ok((runner, graph_cache, sampler_bufs, transport, report))
+    Ok((
+        runner,
+        graph_cache,
+        sampler_bufs,
+        state_slab,
+        transport,
+        report,
+    ))
 }
 
 #[cfg(test)]

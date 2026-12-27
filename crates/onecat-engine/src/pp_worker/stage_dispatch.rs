@@ -3,12 +3,14 @@
 // 1Cat-vLLM 2.0.0 — Type-erased rank step of the pipeline stages driven through `PipelineStage`.
 
 use std::sync::Barrier;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 use anyhow::Result;
 use onecat_models::{PipelineStage, PipelineStageVisitor, StageBuilder};
 use onecat_ops::{Comm, GraphCache, OnecatStream, Session};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
+
+use crate::engine::host_state_slab::HostStateSlab;
 
 use super::ib_ring::PpIbRecvShared;
 use super::stage_step::execute_pp_rank_step;
@@ -29,9 +31,12 @@ pub(super) trait TraitStageStep {
         tp_comm: Option<&Comm>,
         graph_cache: &GraphCache,
         sb: &mut StageSamplerBufs,
+        state_slab: &mut Option<HostStateSlab>,
         async_state: &mut StageAsyncState,
         tp_barrier: &Barrier,
         recv_ok: &AtomicBool,
+        lockstep_failed_gen: &AtomicU64,
+        lockstep_gen: &mut u64,
         step_seq: u64,
         async_recv_gen: Option<u64>,
         ib_recv_shared: Option<&PpIbRecvShared>,
@@ -57,9 +62,12 @@ impl<R: PipelineStage> TraitStageStep for TraitStage<R> {
         tp_comm: Option<&Comm>,
         graph_cache: &GraphCache,
         sb: &mut StageSamplerBufs,
+        state_slab: &mut Option<HostStateSlab>,
         async_state: &mut StageAsyncState,
         tp_barrier: &Barrier,
         recv_ok: &AtomicBool,
+        lockstep_failed_gen: &AtomicU64,
+        lockstep_gen: &mut u64,
         step_seq: u64,
         async_recv_gen: Option<u64>,
         ib_recv_shared: Option<&PpIbRecvShared>,
@@ -77,9 +85,12 @@ impl<R: PipelineStage> TraitStageStep for TraitStage<R> {
             &self.transport,
             graph_cache,
             sb,
+            state_slab,
             async_state,
             tp_barrier,
             recv_ok,
+            lockstep_failed_gen,
+            lockstep_gen,
             step_seq,
             async_recv_gen,
             ib_recv_shared,
@@ -95,6 +106,7 @@ type TraitStageInit = (
     Box<dyn TraitStageStep>,
     GraphCache,
     StageSamplerBufs,
+    Option<HostStateSlab>,
     StageRankInit,
 );
 
@@ -118,7 +130,7 @@ impl PipelineStageVisitor for InitTraitStage<'_> {
     type Output = Result<TraitStageInit>;
 
     fn visit<R: PipelineStage + 'static>(self, build: StageBuilder<R>) -> Self::Output {
-        let (runner, graph_cache, sampler_bufs, transport, report) = stage_rank_init(
+        let (runner, graph_cache, sampler_bufs, state_slab, transport, report) = stage_rank_init(
             self.rank,
             self.world_size,
             self.sess,
@@ -134,6 +146,6 @@ impl PipelineStageVisitor for InitTraitStage<'_> {
             build,
         )?;
         let stage = Box::new(TraitStage { transport, runner });
-        Ok((stage, graph_cache, sampler_bufs, report))
+        Ok((stage, graph_cache, sampler_bufs, state_slab, report))
     }
 }
