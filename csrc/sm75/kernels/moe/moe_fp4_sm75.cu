@@ -444,6 +444,9 @@ void moe_fp4_w2_direct_sm75_kernel(
 #include "kernels/moe/moe_fp4_skinny_sm75.cuh"
 
 // Zero-malloc inline FP8 shared-down accumulation into FP32 output_fp32.
+// SCALES is the number of FP8 scale blocks per 64-column code tile: 2 and 4 for
+// block_k 32 and 16, 1 when the tile lies in one block.
+template <int SCALES>
 __global__ __launch_bounds__(128, 4)
 void moe_fp8_shared_down_add_fp32_sm75_kernel(
     const half* __restrict__ shared_mid, const void* __restrict__ dn_codes,
@@ -481,16 +484,26 @@ void moe_fp8_shared_down_add_fp32_sm75_kernel(
       const float2 f1 = __half22float2(__hmul2(h23, a23));
       return (f0.x + f0.y) + (f1.x + f1.y);
     };
+    const float* sc_row = dn_scales + static_cast<size_t>(sc_n) * nb_k;
     for (int32_t kt = 0; kt < k_tiles; ++kt) {
       const uint4 qw = ld_global_cs_u4(wp + static_cast<size_t>(kt) * 32u);
       const int32_t k_base = kt << 6;
-      const float sc =
-          __ldg(dn_scales + static_cast<size_t>(sc_n) * nb_k + (k_base / bk)) *
-          256.0f;
       const int32_t ko0 = k_base + t * 2;
-      const float acc = step16(qw.x, ko0) + step16(qw.y, ko0 + 16) +
-                        step16(qw.z, ko0 + 32) + step16(qw.w, ko0 + 48);
-      total = fmaf(acc, sc, total);
+      const float s0 = step16(qw.x, ko0);
+      const float s1 = step16(qw.y, ko0 + 16);
+      const float s2 = step16(qw.z, ko0 + 32);
+      const float s3 = step16(qw.w, ko0 + 48);
+      float acc;
+      if constexpr (SCALES == 4) {
+        acc = s0 * __ldg(sc_row + kt * 4) + s1 * __ldg(sc_row + kt * 4 + 1) +
+              s2 * __ldg(sc_row + kt * 4 + 2) + s3 * __ldg(sc_row + kt * 4 + 3);
+      } else if constexpr (SCALES == 2) {
+        acc = (s0 + s1) * __ldg(sc_row + kt * 2) +
+              (s2 + s3) * __ldg(sc_row + kt * 2 + 1);
+      } else {
+        acc = (s0 + s1 + s2 + s3) * __ldg(sc_row + k_base / bk);
+      }
+      total = fmaf(acc, 256.0f, total);
     }
   } else {
     const uint8_t* wr =
@@ -900,6 +913,11 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_overlap_ar_fp32(
       ONECAT_DTYPE_FP32, stream);
 }
 
+// Partial mode of the two sg4 entry points: `w2_part_out_fp32` is [4, M, H] and
+// the caller adds the four parts when it folds them into the next transition.
+// This backend computes the routed sum in one pass, so part 0 carries all of it
+// and parts 1..3 are zero. The pre-planned CSR route is not needed: the routed
+// ids and weights are read from the descriptor.
 extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_sg4_planned_fp32(
     OnecatSession sess, const OnecatMoeMxfp4ForwardDesc* desc,
     const int32_t* pre_perm, const int32_t* pre_gids, const int32_t* pre_goff,
@@ -907,8 +925,27 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_sg4_planned_fp32(
   (void)pre_perm;
   (void)pre_gids;
   (void)pre_goff;
-  (void)w2_part_out_fp32;
-  return onecat_moe_mxfp4_qpn_forward_fp32(sess, desc, stream);
+  if (!desc || !w2_part_out_fp32) {
+    return onecat_moe_mxfp4_qpn_forward_fp32(sess, desc, stream);
+  }
+  OnecatMoeMxfp4ForwardDesc part = *desc;
+  part.output_fp32 = w2_part_out_fp32;
+  // In partial mode the caller adds the shared expert itself.
+  part.shared_out_fp16 = nullptr;
+  part.shared_done_event = nullptr;
+  const OnecatStatus st = onecat_moe_mxfp4_qpn_forward_fp32(sess, &part, stream);
+  if (st != ONECAT_OK || desc->num_tokens == 0) return st;
+  onecat::detail::ScopedDevice dg(resolve_device(sess, stream));
+  if (dg.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dg.err, "sg4_w2_parts_sm75");
+  }
+  const size_t part_elems =
+      static_cast<size_t>(desc->num_tokens) * desc->hidden_size;
+  return onecat::detail::check_cuda(
+      cudaMemsetAsync(w2_part_out_fp32 + part_elems, 0,
+                      3 * part_elems * sizeof(float),
+                      onecat::detail::unwrap_stream(stream)),
+      "sg4_w2_parts_sm75");
 }
 
 extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_sg4_fused_shared_fp32(
@@ -917,11 +954,8 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_sg4_fused_shared_fp32(
     const void* shared_dn_codes, const float* shared_dn_scales,
     const void* shared_mid_fp16, int32_t shared_block_n, int32_t shared_block_k,
     float* w2_part_out_fp32, OnecatStream stream) {
-  (void)pre_perm;
-  (void)pre_gids;
-  (void)pre_goff;
-  (void)w2_part_out_fp32;
-  OnecatStatus st = onecat_moe_mxfp4_qpn_forward_fp32(sess, desc, stream);
+  OnecatStatus st = onecat_moe_mxfp4_qpn_forward_sg4_planned_fp32(
+      sess, desc, pre_perm, pre_gids, pre_goff, w2_part_out_fp32, stream);
   if (st != ONECAT_OK) return st;
   if (shared_dn_codes != nullptr && shared_dn_scales != nullptr &&
       shared_mid_fp16 != nullptr && desc->num_tokens > 0) {
@@ -929,14 +963,19 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_forward_sg4_fused_shared_fp32(
     if (dg.err != cudaSuccess) {
       return onecat::detail::check_cuda(dg.err, "sg4_fused_shared_sm75");
     }
+    // The shared down projection joins the routed sum: part 0 or the output.
+    float* sum_out =
+        w2_part_out_fp32 != nullptr ? w2_part_out_fp32 : desc->output_fp32;
     const dim3 grid(static_cast<unsigned>(ceil_div(desc->hidden_size, 32)),
                     static_cast<unsigned>(desc->num_tokens));
-    moe_fp8_shared_down_add_fp32_sm75_kernel<<<
-        grid, 128, 0, onecat::detail::unwrap_stream(stream)>>>(
+    const auto kernel =
+        shared_block_k == 16   ? moe_fp8_shared_down_add_fp32_sm75_kernel<4>
+        : shared_block_k == 32 ? moe_fp8_shared_down_add_fp32_sm75_kernel<2>
+                               : moe_fp8_shared_down_add_fp32_sm75_kernel<1>;
+    kernel<<<grid, 128, 0, onecat::detail::unwrap_stream(stream)>>>(
         static_cast<const half*>(shared_mid_fp16), shared_dn_codes,
-        shared_dn_scales, desc->output_fp32, desc->num_tokens,
-        desc->hidden_size, desc->intermediate_size, shared_block_n,
-        shared_block_k);
+        shared_dn_scales, sum_out, desc->num_tokens, desc->hidden_size,
+        desc->intermediate_size, shared_block_n, shared_block_k);
     return check_kernel_launch("moe_fp8_shared_down_add_fp32_sm75");
   }
   return ONECAT_OK;

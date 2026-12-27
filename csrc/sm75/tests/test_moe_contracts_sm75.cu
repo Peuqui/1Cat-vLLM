@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1CatRT V2 — SM75 MoE ABI contracts against FP64 host references.
-//   test_moe_contracts_sm75 [glm] [layout]     (no argument: all groups)
+//   test_moe_contracts_sm75 [glm] [layout] [sg4]     (no argument: all groups)
 
 #include "onecat/ops_gemm.h"
 #include "onecat/ops_moe.h"
@@ -150,6 +150,32 @@ struct Prepacked {
     d.k_cols = w.K;
     CHECK_OK(onecat_moe_mxfp4_qpn_prepack(g_sess, &d, g_stream));
     sync();
+  }
+};
+
+// FP8 QPN8 [N, K] through the backend's prepack, FP32 scales per block.
+struct SharedFp8 {
+  int N, K, bn, bk;
+  std::vector<uint8_t> raw;
+  std::vector<float> scales;
+  Dev<uint8_t> d_codes;
+  Dev<float> d_scales;
+  static std::vector<float> make_scales(int n, int k, int bn, int bk) {
+    std::vector<float> s(size_t((n + bn - 1) / bn) * ((k + bk - 1) / bk));
+    for (auto& v : s) v = std::ldexp(float(rand_int(8, 32)), -13);
+    return s;
+  }
+  SharedFp8(int n, int k, int block_n, int block_k)
+      : N(n), K(k), bn(block_n), bk(block_k), raw(random_fp8(size_t(n) * k)),
+        scales(make_scales(n, k, block_n, block_k)), d_codes(size_t(n) * k),
+        d_scales(scales) {
+    Dev<uint8_t> src(raw);
+    CHECK_OK(onecat_moe_fp8_qpn8_prepack(src.p, d_codes.p, 1, N, K, g_stream));
+    sync();
+  }
+  double at(int n, int k) const {
+    return fp8(raw[size_t(n) * K + k]) *
+           scales[size_t(n / bn) * ((K + bk - 1) / bk) + k / bk];
   }
 };
 
@@ -473,6 +499,112 @@ void group_layout() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// sg4 entry points: partial mode [4, M, H] and direct mode.
+// ---------------------------------------------------------------------------
+void group_sg4() {
+  const int H = 5120, E = 8, top_k = 6;
+  struct Shape {
+    int I, M, bk;
+  };
+  // I=576: TP4, I=288: TP8. bk 0 stands for one scale per output row.
+  const Shape shapes[] = {{576, 1, 32},  {576, 8, 32}, {576, 24, 32},
+                          {576, 4, 16},  {576, 4, 0},  {288, 1, 32},
+                          {288, 8, 32}};
+  for (const Shape& s : shapes) {
+    const int I = s.I, M = s.M;
+    const int bn = s.bk ? 32 : 1, bk = s.bk ? s.bk : I;
+    Mxfp4 w13(E, 2 * I, H), w2(E, H, I);
+    Prepacked p13(w13), p2(w2);
+    SharedFp8 dn(H, I, bn, bk);
+    const std::vector<half> x = random_half(size_t(M) * H, 0.5f);
+    const std::vector<half> mid = random_half(size_t(M) * I, 0.5f);
+    const std::vector<half> shared = random_half(size_t(M) * H, 0.5f);
+    const Route route(M, top_k, E);
+    Dev<half> d_x(x), d_mid(mid), d_sh(shared);
+    Dev<int32_t> d_ids(route.ids);
+    Dev<float> d_wts(route.wts);
+    Dev<uint8_t> d_ws(size_t(M) * top_k * I * 2);
+    Dev<int32_t> d_plan(size_t(M) * top_k + E + 1);
+
+    Ref routed(size_t(M) * H);
+    routed_ref(&routed, x, w13, w2, route.ids, route.wts, M, top_k, 10.0);
+    Ref with_shared_dn = routed;
+    for (int m = 0; m < M; ++m)
+      for (int h = 0; h < H; ++h)
+        for (int i = 0; i < I; ++i)
+          with_shared_dn.add(size_t(m) * H + h,
+                             __half2float(mid[size_t(m) * I + i]) * dn.at(h, i));
+    Ref with_shared_out = routed;
+    for (size_t i = 0; i < with_shared_out.val.size(); ++i)
+      with_shared_out.add(i, __half2float(shared[i]));
+
+    const size_t part = size_t(M) * H;
+    for (bool fused : {false, true}) {
+      for (bool parts : {true, false}) {
+        const std::vector<float> canary(part, 321.25f);
+        Dev<float> d_out(canary);
+        // Four parts, NaN-filled, plus a guard behind them.
+        std::vector<float> init(4 * part + 64, NAN);
+        std::fill(init.end() - 64, init.end(), 77.0f);
+        Dev<float> d_part(init);
+        OnecatMoeMxfp4ForwardDesc d{};
+        d.hidden_states = d_x.p;
+        d.w13_qcodes = p13.codes.p;
+        d.w13_qscales = p13.scales.p;
+        d.w13_gscales = p13.gscales.p;
+        d.w2_qcodes = p2.codes.p;
+        d.w2_qscales = p2.scales.p;
+        d.w2_gscales = p2.gscales.p;
+        d.expert_ids = d_ids.p;
+        d.expert_weights = d_wts.p;
+        // The planned call hands over the shared output it wants added by the
+        // caller (partial mode) or by the kernel (direct mode).
+        d.shared_out_fp16 = fused ? nullptr : d_sh.p;
+        d.output_fp32 = d_out.p;
+        d.workspace = d_ws.p;
+        d.workspace_bytes = d_ws.n;
+        d.num_tokens = M;
+        d.num_experts = E;
+        d.top_k = top_k;
+        d.hidden_size = H;
+        d.intermediate_size = I;
+        d.swiglu_limit = 10.0f;
+        const int32_t* perm = d_plan.p;
+        float* w2_part = parts ? d_part.p : nullptr;
+        const OnecatStatus st =
+            fused ? onecat_moe_mxfp4_qpn_forward_sg4_fused_shared_fp32(
+                        g_sess, &d, perm, perm, perm, dn.d_codes.p,
+                        dn.d_scales.p, d_mid.p, bn, bk, w2_part, g_stream)
+                  : onecat_moe_mxfp4_qpn_forward_sg4_planned_fp32(
+                        g_sess, &d, perm, perm, perm, w2_part, g_stream);
+        char name[96];
+        std::snprintf(name, sizeof(name), "sg4 %s %s I=%d M=%d bk=%d",
+                      fused ? "fused_shared" : "planned",
+                      parts ? "parts" : "direct", I, M, bk);
+        if (st != ONECAT_OK) {
+          report(name, false, onecat_last_error());
+          continue;
+        }
+        if (!parts) {
+          compare(name, d_out.get(),
+                  fused ? with_shared_dn : with_shared_out);
+          continue;
+        }
+        const auto p = d_part.get();
+        std::vector<float> folded(part);
+        for (size_t i = 0; i < part; ++i)
+          folded[i] = ((p[i] + p[part + i]) + p[2 * part + i]) + p[3 * part + i];
+        compare(name, folded, fused ? with_shared_dn : routed);
+        bool clean = d_out.get() == canary;
+        for (size_t i = 4 * part; i < p.size(); ++i) clean &= p[i] == 77.0f;
+        std::strncat(name, " bounds", sizeof(name) - std::strlen(name) - 1);
+        report(name, clean, "output untouched, nothing past the parts");
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -486,6 +618,7 @@ int main(int argc, char** argv) {
   };
   if (want("glm")) group_glm();
   if (want("layout")) group_layout();
+  if (want("sg4")) group_sg4();
   std::printf("passed=%d failed=%d\n", g_passed, g_failed);
   return g_failed == 0 ? 0 : 1;
 }
