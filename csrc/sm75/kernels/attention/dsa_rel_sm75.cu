@@ -884,11 +884,11 @@ __global__ __launch_bounds__(32, 8) void rope_apply_tail64_sm75_kernel(
   const float s =
       (inverse ? -1.0f : 1.0f) * cos_sin[static_cast<size_t>(pos) * 64 + 32 + pair];
   half* ptr = x + (static_cast<size_t>(tok) * num_heads + h) * head_dim +
-              (head_dim - 64);
-  const float x0 = __half2float(ptr[pair]);
-  const float x1 = __half2float(ptr[pair + 32]);
-  ptr[pair] = __float2half(fmaf(x0, c, -x1 * s));
-  ptr[pair + 32] = __float2half(fmaf(x1, c, x0 * s));
+              (head_dim - 64) + 2 * pair;
+  const float x0 = __half2float(ptr[0]);
+  const float x1 = __half2float(ptr[1]);
+  ptr[0] = __float2half(fmaf(x0, c, -x1 * s));
+  ptr[1] = __float2half(fmaf(x1, c, x0 * s));
 }
 
 __global__ __launch_bounds__(128, 4) void c2_pool_norm_sm75_kernel(

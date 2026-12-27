@@ -126,6 +126,83 @@ void test_init() {
   }
 }
 
+std::vector<__half> random_half(std::mt19937& rng, size_t n, float sigma) {
+  std::normal_distribution<float> gauss(0.0f, sigma);
+  std::vector<__half> v(n);
+  for (auto& x : v) x = __float2half(gauss(rng));
+  return v;
+}
+
+double val(__half h) { return static_cast<double>(__half2float(h)); }
+bool same_bits(__half a, __half b) { return std::memcmp(&a, &b, sizeof(a)) == 0; }
+
+// (x, y) rotated by the angle of pair k at position row; sign -1 is the inverse.
+// `scale` is the size of the terms, for the tolerance.
+struct Rot {
+  double a, b, scale;
+};
+Rot rotate(const std::vector<float>& t, int row, int k, double x, double y, double sign) {
+  const double c = t[static_cast<size_t>(row) * 64 + k];
+  const double s = sign * t[static_cast<size_t>(row) * 64 + 32 + k];
+  return {x * c - y * s, x * s + y * c, std::fabs(x) + std::fabs(y)};
+}
+
+int clamp_pos(int p, int max_pos) { return std::min(std::max(p, 0), max_pos - 1); }
+
+bool close(__half got, double want, double scale) {
+  return std::fabs(val(got) - want) <= scale / 512.0 + 1e-6;
+}
+
+void test_tail64() {
+  std::mt19937 rng(11);
+  const int max_pos = 300, tokens = 37;
+  const auto table = host_table(max_pos, true);
+  Dev<float> d_table(table);
+  std::vector<int32_t> pos(tokens);
+  for (int t = 0; t < tokens; ++t) pos[t] = t * 7 + 1;
+  pos[2] = -5;
+  pos[3] = max_pos + 10;
+  Dev<int32_t> d_pos(pos);
+  for (int head_dim : {64, 128, 512}) {
+    for (int heads : {1, 8, 17}) {
+      for (int offset : {0, 3}) {
+        for (int inverse = 0; inverse < 2; ++inverse) {
+          const auto x = random_half(rng, static_cast<size_t>(tokens) * heads * head_dim, 1.0f);
+          Dev<__half> d_x(x);
+          OnecatRopeTailDesc desc{};
+          desc.x_inout = d_x.p;
+          desc.cos_sin_cache = d_table.p;
+          desc.positions = d_pos.p;
+          desc.num_tokens = tokens;
+          desc.num_heads = heads;
+          desc.head_dim = head_dim;
+          desc.max_position = max_pos;
+          desc.pos_offset = offset;
+          desc.inverse = inverse != 0;
+          MUST(onecat_rope_apply_tail64_fp16(&desc, g_stream));
+          const auto got = d_x.read();
+          int bad = 0;
+          for (int t = 0; t < tokens; ++t) {
+            const int row = clamp_pos(pos[t] + offset, max_pos);
+            for (int h = 0; h < heads; ++h) {
+              const size_t base = (static_cast<size_t>(t) * heads + h) * head_dim;
+              for (int d = 0; d < head_dim - 64; ++d) bad += !same_bits(got[base + d], x[base + d]);
+              for (int k = 0; k < 32; ++k) {
+                const size_t i = base + head_dim - 64 + 2 * k;
+                const Rot r = rotate(table, row, k, val(x[i]), val(x[i + 1]), inverse ? -1.0 : 1.0);
+                bad += !close(got[i], r.a, r.scale) + !close(got[i + 1], r.b, r.scale);
+              }
+            }
+          }
+          report("tail64 head_dim=" + std::to_string(head_dim) + " heads=" + std::to_string(heads) +
+                     " offset=" + std::to_string(offset) + " inverse=" + std::to_string(inverse),
+                 bad ? std::to_string(bad) + " wrong elements" : "");
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -136,6 +213,7 @@ int main(int argc, char** argv) {
     if (only.empty() || only == name) fn();
   };
   run("init", test_init);
+  run("tail64", test_tail64);
   std::printf("%d of %d cases passed\n", g_cases - g_failed, g_cases);
   return g_failed == 0 && g_cases > 0 ? 0 : 1;
 }
