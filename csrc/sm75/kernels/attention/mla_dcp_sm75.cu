@@ -870,7 +870,9 @@ __global__ __launch_bounds__(128, 4) void mla_dcp_combine_invrope_sm75_kernel(
   }
   __syncthreads();
 
-  size_t dst_head_off = head_off;
+  // A chunked step writes its rows at out_token_offset in either layout.
+  size_t dst_head_off =
+      head_off + static_cast<size_t>(out_token_offset) * num_q_heads;
   if (group2_layout != 0) {
     const int32_t half_h = num_q_heads >> 1;
     const int32_t grp = (qh >= half_h) ? 1 : 0;

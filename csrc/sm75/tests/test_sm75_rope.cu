@@ -363,6 +363,86 @@ void test_ringprep() {
   }
 }
 
+void test_invrope() {
+  std::mt19937 rng(37);
+  const int tokens = 9, max_pos = 200, offset = 3;
+  const auto table = host_table(max_pos, true);
+  Dev<float> d_table(table);
+  std::vector<int32_t> pos{0, 1, 17, 64, 127, 199, 250, -3, 88};
+  Dev<int32_t> d_pos(pos);
+  for (int heads : {8, 16}) {
+    for (int shards : {1, 2, 4}) {
+      for (int variant = 2; variant < 4; ++variant) {  // bit 0: group layout, bit 1: no table
+        const bool grouped = variant & 1, rotated = !(variant & 2);
+        if (grouped && heads != 16) continue;
+        const size_t o_shard = static_cast<size_t>(tokens) * heads * 512;
+        const auto o = random_half(rng, o_shard * shards, 1.0f);
+        std::uniform_real_distribution<float> uni(-2.0f, 2.0f);
+        std::vector<float> lse(o_shard / 2 * shards, 0.0f), sink(heads);
+        for (int s = 0; s < shards; ++s) {
+          for (int i = 0; i < tokens * heads; ++i) lse[s * (o_shard / 2) + i] = uni(rng);
+        }
+        if (shards > 1) lse[1 * (o_shard / 2) + 5] = -INFINITY;  // a rank without keys
+        for (auto& x : sink) x = uni(rng);
+        Dev<__half> d_o(o);
+        Dev<float> d_lse(lse), d_sink(sink);
+        Dev<__half> d_out(std::vector<__half>(static_cast<size_t>(tokens + offset) * heads * 512,
+                                              __float2half(0.0f)));
+        OnecatMlaDcpCombineDesc desc{};
+        desc.out_partials_fp16 = d_o.p;
+        desc.lse_partials_fp32 = d_lse.p;
+        desc.attn_sink_fp32 = d_sink.p;
+        desc.cos_sin_cache = rotated ? d_table.p : nullptr;
+        desc.positions = rotated ? d_pos.p : nullptr;
+        desc.out_fp16 = d_out.p;
+        desc.peer_stride_bytes = static_cast<int64_t>(o_shard * sizeof(__half));
+        desc.num_tokens = tokens;
+        desc.num_q_heads = heads;
+        desc.head_dim = 512;
+        desc.num_shards = shards;
+        desc.max_position = max_pos;
+        desc.group2_layout = grouped;
+        desc.out_group_stride_tokens = tokens + offset;
+        desc.out_token_offset = offset;
+        MUST(onecat_attn_mla_dcp_combine_invrope(&desc, g_stream));
+        const auto got = d_out.read();
+        int bad = 0;
+        for (int t = 0; t < tokens; ++t) {
+          for (int h = 0; h < heads; ++h) {
+            const size_t head = static_cast<size_t>(t) * heads + h;
+            double m = sink[h];
+            for (int s = 0; s < shards; ++s) m = std::max(m, static_cast<double>(lse[s * (o_shard / 2) + head]));
+            double z = std::exp(sink[h] - m);
+            std::vector<double> v(512, 0.0);
+            for (int s = 0; s < shards; ++s) {
+              const float l = lse[s * (o_shard / 2) + head];
+              if (!std::isfinite(l)) continue;
+              const double wgt = std::exp(l - m);
+              z += wgt;
+              for (int d = 0; d < 512; ++d) v[d] += wgt * val(o[s * o_shard + head * 512 + d]);
+            }
+            for (auto& x : v) x /= z;
+            const size_t dst = grouped
+                ? (static_cast<size_t>(h / 8) * (tokens + offset) + offset + t) * 8 + h % 8
+                : static_cast<size_t>(offset + t) * heads + h;
+            for (int d = 0; d < (rotated ? 448 : 512); ++d) bad += !close(got[dst * 512 + d], v[d], std::fabs(v[d]) + 0.01);
+            if (!rotated) continue;
+            for (int k = 0; k < 32; ++k) {
+              const int i = 448 + 2 * k;
+              const Rot r = rotate(table, clamp_pos(pos[t], max_pos), k, v[i], v[i + 1], -1.0);
+              bad += !close(got[dst * 512 + i], r.a, r.scale + 0.01) +
+                     !close(got[dst * 512 + i + 1], r.b, r.scale + 0.01);
+            }
+          }
+        }
+        report("invrope heads=" + std::to_string(heads) + " shards=" + std::to_string(shards) +
+                   " group=" + std::to_string(grouped) + " rope=" + std::to_string(rotated),
+               bad ? std::to_string(bad) + " wrong elements" : "");
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -375,6 +455,7 @@ int main(int argc, char** argv) {
   run("init", test_init);
   run("tail64", test_tail64);
   run("ringprep", test_ringprep);
+  run("invrope", test_invrope);
   std::printf("%d of %d cases passed\n", g_cases - g_failed, g_cases);
   return g_failed == 0 && g_cases > 0 ? 0 : 1;
 }
