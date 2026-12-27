@@ -830,30 +830,29 @@ __global__ __launch_bounds__(128, 4) void mla_dcp_combine_invrope_sm75_kernel(
   const float inv_d = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
 
   extern __shared__ float s_v[];
-  for (int d = tid; d < head_dim; d += 128) {
-    float acc = 0.0f;
-    for (int s = 0; s < num_shards; ++s) {
-      const float* lp =
-          (peer_stride_bytes > 0)
-              ? reinterpret_cast<const float*>(
-                    reinterpret_cast<const uint8_t*>(lse_partials) +
-                    static_cast<int64_t>(s) * peer_stride_bytes)
-              : (lse_partials + static_cast<size_t>(s) * l_sub_stride);
-      const float lse = lp[head_off];
-      if (lse > kNegInf * 0.5f) {
-        const half* op =
-            (peer_stride_bytes > 0)
-                ? reinterpret_cast<const half*>(
-                      static_cast<const uint8_t*>(out_partials) +
-                      static_cast<int64_t>(s) * peer_stride_bytes)
-                : (static_cast<const half*>(out_partials) +
-                   static_cast<size_t>(s) * o_sub_stride);
-        acc = fmaf(__expf(lse - m_max),
-                   __half2float(op[head_off * head_dim + d]), acc);
-      }
+  for (int d = tid; d < head_dim; d += 128) s_v[d] = 0.0f;
+  for (int s = 0; s < num_shards; ++s) {
+    const float* lp =
+        (peer_stride_bytes > 0)
+            ? reinterpret_cast<const float*>(
+                  reinterpret_cast<const uint8_t*>(lse_partials) +
+                  static_cast<int64_t>(s) * peer_stride_bytes)
+            : (lse_partials + static_cast<size_t>(s) * l_sub_stride);
+    const float lse = lp[head_off];
+    if (!(lse > kNegInf * 0.5f)) continue;
+    const float weight = __expf(lse - m_max);
+    const half* op =
+        (peer_stride_bytes > 0)
+            ? reinterpret_cast<const half*>(
+                  static_cast<const uint8_t*>(out_partials) +
+                  static_cast<int64_t>(s) * peer_stride_bytes)
+            : (static_cast<const half*>(out_partials) +
+               static_cast<size_t>(s) * o_sub_stride);
+    for (int d = tid; d < head_dim; d += 128) {
+      s_v[d] = fmaf(weight, __half2float(op[head_off * head_dim + d]), s_v[d]);
     }
-    s_v[d] = acc * inv_d;
   }
+  for (int d = tid; d < head_dim; d += 128) s_v[d] *= inv_d;
   __syncthreads();
 
   if (cos_sin != nullptr && positions != nullptr && head_dim >= 64 && tid < 32) {
@@ -863,10 +862,11 @@ __global__ __launch_bounds__(128, 4) void mla_dcp_combine_invrope_sm75_kernel(
     const float c = cos_sin[static_cast<size_t>(pos) * 64 + tid];
     const float s = -cos_sin[static_cast<size_t>(pos) * 64 + 32 + tid];
     const int base = head_dim - 64;
-    const float x0 = s_v[base + tid];
-    const float x1 = s_v[base + tid + 32];
-    s_v[base + tid] = fmaf(x0, c, -x1 * s);
-    s_v[base + tid + 32] = fmaf(x1, c, x0 * s);
+    const int pair = base + 2 * tid;
+    const float x0 = s_v[pair];
+    const float x1 = s_v[pair + 1];
+    s_v[pair] = fmaf(x0, c, -x1 * s);
+    s_v[pair + 1] = fmaf(x1, c, x0 * s);
   }
   __syncthreads();
 

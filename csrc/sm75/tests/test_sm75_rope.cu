@@ -372,7 +372,7 @@ void test_invrope() {
   Dev<int32_t> d_pos(pos);
   for (int heads : {8, 16}) {
     for (int shards : {1, 2, 4}) {
-      for (int variant = 2; variant < 4; ++variant) {  // bit 0: group layout, bit 1: no table
+      for (int variant = 0; variant < 4; ++variant) {  // bit 0: group layout, bit 1: no table
         const bool grouped = variant & 1, rotated = !(variant & 2);
         if (grouped && heads != 16) continue;
         const size_t o_shard = static_cast<size_t>(tokens) * heads * 512;
@@ -443,6 +443,174 @@ void test_invrope() {
   }
 }
 
+// Table -> ring prep -> INT8 attention over the FP16 window -> combine with the
+// inverse rotation, as one decode step per sequence after its history.
+void test_chain() {
+  constexpr int kSeqs = 3, kRing = 144, kWindow = 128, kMaxPos = 4096, kChunk = 16;
+  const int length[kSeqs] = {200, 90, 1};
+  const float eps = 1e-6f, scale = 0.05f;
+  for (int compressed = 0; compressed < 2; ++compressed) {
+    for (int heads : {8, 16}) {
+      std::mt19937 rng(41 + heads + compressed);
+      const auto table = host_table(kMaxPos, compressed != 0);
+      Dev<float> d_table(std::vector<float>(static_cast<size_t>(kMaxPos) * 64, 0.0f));
+      MUST(onecat_rope_init_cache(d_table.p, kMaxPos, compressed != 0, g_stream));
+      const auto w = random_half(rng, 512, 1.0f);
+      Dev<__half> d_w(w);
+      Dev<__half> d_ring(std::vector<__half>(static_cast<size_t>(kSeqs) * kRing * 512, __float2half(0.0f)));
+      Dev<int32_t> d_slots(std::vector<int32_t>{2, 0, 1});
+      std::vector<std::vector<__half>> raw(kSeqs);
+      for (int s = 0; s < kSeqs; ++s) raw[s] = random_half(rng, static_cast<size_t>(length[s]) * 512, 1.0f);
+      const auto q = random_half(rng, static_cast<size_t>(kSeqs) * heads * 512, 1.0f);
+      Dev<__half> d_q(q);
+
+      OnecatMlaRingPrepDesc prep{};
+      prep.kv_norm_w_fp16 = d_w.p;
+      prep.win_ring_fp16 = d_ring.p;
+      prep.cos_sin_cache = d_table.p;
+      prep.state_slots = d_slots.p;
+      prep.num_q_heads = heads;
+      prep.head_dim = 512;
+      prep.win_ring_len = kRing;
+      prep.max_position = kMaxPos;
+      prep.norm_eps = eps;
+      prep.direct_ring_write = 1;
+      // History in steps of at most 16 positions, then one decode step.
+      for (int s = 0; s < kSeqs; ++s) {
+        for (int beg = 0; beg < length[s] - 1; beg += kChunk) {
+          const int n = std::min(kChunk, length[s] - 1 - beg);
+          Dev<__half> d_kv(std::vector<__half>(raw[s].begin() + static_cast<size_t>(beg) * 512,
+                                               raw[s].begin() + static_cast<size_t>(beg + n) * 512));
+          Dev<__half> d_scratch(std::vector<__half>(static_cast<size_t>(n) * heads * 512, __float2half(0.0f)));
+          std::vector<int32_t> p(n), t2s(n, s);
+          for (int i = 0; i < n; ++i) p[i] = beg + i;
+          Dev<int32_t> d_p(p), d_t2s(t2s);
+          prep.q_inout = d_scratch.p;
+          prep.kv_raw_fp16 = d_kv.p;
+          prep.token_to_seq = d_t2s.p;
+          prep.positions = d_p.p;
+          prep.num_tokens = n;
+          MUST(onecat_attn_mla_ring_prep_fp16(&prep, g_stream));
+          MUST(cudaDeviceSynchronize());
+        }
+      }
+      std::vector<__half> last;
+      std::vector<int32_t> pos(kSeqs), t2s{0, 1, 2}, qsl{0, 1, 2, 3};
+      for (int s = 0; s < kSeqs; ++s) {
+        pos[s] = length[s] - 1;
+        last.insert(last.end(), raw[s].end() - 512, raw[s].end());
+      }
+      Dev<__half> d_last(last);
+      Dev<int32_t> d_pos(pos), d_t2s(t2s), d_qsl(qsl);
+      prep.q_inout = d_q.p;
+      prep.kv_raw_fp16 = d_last.p;
+      prep.token_to_seq = d_t2s.p;
+      prep.positions = d_pos.p;
+      prep.num_tokens = kSeqs;
+      MUST(onecat_attn_mla_ring_prep_fp16(&prep, g_stream));
+
+      const size_t o_count = static_cast<size_t>(kSeqs) * heads * 512;
+      Dev<__half> d_o(std::vector<__half>(o_count, __float2half(0.0f)));
+      Dev<float> d_lse(std::vector<float>(o_count / 2, 0.0f));
+      Dev<uint8_t> d_work(std::vector<uint8_t>(64u << 20, 0));
+      OnecatMlaDcpInt8AttnDesc attn{};
+      attn.q_fp16 = d_q.p;
+      attn.win_ring_fp16 = d_ring.p;
+      attn.token_to_seq = d_t2s.p;
+      attn.query_start_loc = d_qsl.p;
+      attn.state_slots = d_slots.p;
+      attn.positions = d_pos.p;
+      attn.out_local_fp16 = d_o.p;
+      attn.lse_local_fp32 = d_lse.p;
+      attn.workspace = d_work.p;
+      attn.workspace_bytes = d_work.n;
+      attn.peer_stride_bytes = static_cast<int64_t>(o_count * sizeof(__half));
+      attn.num_tokens = kSeqs;
+      attn.local_q_heads = heads;
+      attn.head_dim = 512;
+      attn.block_size = 16;
+      attn.window_size = kWindow;
+      attn.win_ring_len = kRing;
+      attn.dcp_size = 1;
+      attn.softmax_scale = scale;
+      MUST(onecat_attn_mla_dcp_int8(g_sess, &attn, g_stream));
+
+      std::uniform_real_distribution<float> uni(-2.0f, 2.0f);
+      std::vector<float> sink(heads);
+      for (auto& x : sink) x = uni(rng);
+      Dev<float> d_sink(sink);
+      Dev<__half> d_out(std::vector<__half>(o_count, __float2half(0.0f)));
+      OnecatMlaDcpCombineDesc comb{};
+      comb.out_partials_fp16 = d_o.p;
+      comb.lse_partials_fp32 = d_lse.p;
+      comb.attn_sink_fp32 = d_sink.p;
+      comb.cos_sin_cache = d_table.p;
+      comb.positions = d_pos.p;
+      comb.out_fp16 = d_out.p;
+      comb.peer_stride_bytes = attn.peer_stride_bytes;
+      comb.num_tokens = kSeqs;
+      comb.num_q_heads = heads;
+      comb.head_dim = 512;
+      comb.num_shards = 1;
+      comb.max_position = kMaxPos;
+      comb.out_group_stride_tokens = kSeqs;
+      MUST(onecat_attn_mla_dcp_combine_invrope(&comb, g_stream));
+      const auto got = d_out.read();
+
+      std::string error;
+      double worst = 0.0;
+      for (int s = 0; s < kSeqs; ++s) {
+        const int first = std::max(0, pos[s] - kWindow + 1);
+        std::vector<std::vector<double>> keys;
+        for (int p = first; p <= pos[s]; ++p) {
+          keys.push_back(host_key(&raw[s][static_cast<size_t>(p) * 512], w, table, p, eps, nullptr));
+        }
+        for (int h = 0; h < heads; ++h) {
+          const size_t base = (static_cast<size_t>(s) * heads + h) * 512;
+          std::vector<double> query(512);
+          for (int d = 0; d < 512; ++d) query[d] = val(q[base + d]);
+          for (int k = 0; k < 32; ++k) {
+            const int i = 448 + 2 * k;
+            const Rot r = rotate(table, pos[s], k, query[i], query[i + 1], 1.0);
+            query[i] = r.a;
+            query[i + 1] = r.b;
+          }
+          std::vector<double> score(keys.size());
+          double m = sink[h];
+          for (size_t n = 0; n < keys.size(); ++n) {
+            double dot = 0.0;
+            for (int d = 0; d < 512; ++d) dot += query[d] * keys[n][d];
+            score[n] = dot * scale;
+            m = std::max(m, score[n]);
+          }
+          double z = std::exp(sink[h] - m);
+          std::vector<double> v(512, 0.0);
+          for (size_t n = 0; n < keys.size(); ++n) {
+            const double p = std::exp(score[n] - m);
+            z += p;
+            for (int d = 0; d < 512; ++d) v[d] += p * keys[n][d];
+          }
+          for (auto& x : v) x /= z;
+          for (int k = 0; k < 32; ++k) {
+            const int i = 448 + 2 * k;
+            const Rot r = rotate(table, pos[s], k, v[i], v[i + 1], -1.0);
+            v[i] = r.a;
+            v[i + 1] = r.b;
+          }
+          double peak = 0.0;
+          for (double x : v) peak = std::max(peak, std::fabs(x));
+          for (int d = 0; d < 512; ++d) {
+            worst = std::max(worst, std::fabs(val(got[base + d]) - v[d]) / peak);
+          }
+        }
+      }
+      if (!(worst <= 1.0 / 128.0)) error = "off by " + std::to_string(worst) + " of the peak";
+      std::printf("chain compressed=%d heads=%d largest error %.6f of the peak\n", compressed, heads, worst);
+      report("chain compressed=" + std::to_string(compressed) + " heads=" + std::to_string(heads), error);
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -456,6 +624,7 @@ int main(int argc, char** argv) {
   run("tail64", test_tail64);
   run("ringprep", test_ringprep);
   run("invrope", test_invrope);
+  run("chain", test_chain);
   std::printf("%d of %d cases passed\n", g_cases - g_failed, g_cases);
   return g_failed == 0 && g_cases > 0 ? 0 : 1;
 }
