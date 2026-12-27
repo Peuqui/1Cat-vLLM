@@ -5,9 +5,11 @@
 use anyhow::{Result, bail};
 use onecat_kv::{StateL2DemoteOp, StateL2PromoteOp};
 
+use crate::engine::host_state_slab::require_state_slab;
 use crate::request::TokenLogprobInfo;
 
 use super::block_table_sync::BlockTableDelta;
+use super::wire::PrefixControlDelta;
 use super::wire_codec::{PpStepWire, WireReader, WireWriter};
 
 const EXT_LOGIT_BIAS: u8 = 1 << 0;
@@ -48,6 +50,15 @@ pub(crate) fn widest_draft_count(verify_len_per_seq: &[usize]) -> usize {
 pub(crate) struct StateTierOps {
     pub(super) demotes: Vec<StateL2DemoteOp>,
     pub(super) promotes: Vec<StateL2PromoteOp>,
+}
+
+/// For a stage that reports no host state slots (the looped ones): a state copy sent to it is an error.
+pub(super) fn refuse_state_tier(deltas: &[PrefixControlDelta]) -> Result<()> {
+    let copies = |d: &PrefixControlDelta| matches!(d, PrefixControlDelta::StateTier(_));
+    if deltas.iter().any(copies) {
+        require_state_slab(None::<()>)?;
+    }
+    Ok(())
 }
 
 /// Wire size of one `StateL2DemoteOp` or `StateL2PromoteOp`.

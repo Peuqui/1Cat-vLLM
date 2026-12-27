@@ -11,7 +11,7 @@
 // `plan.prefix_state.l2_host_bytes_per_rank`. Pinned on the rank threads instead, a chunk of 172 MiB
 // stopped generation on all four GPUs for about half a second (Muse-Glimmer TP4, 4 slots a chunk).
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use onecat_kv::{StateL2DemoteOp, StateL2PromoteOp};
 use onecat_models::ModelRunner;
 use onecat_models::blocks::PagedKvArena;
@@ -180,6 +180,12 @@ impl HostChunkBuf {
             Self::Pageable(v) => v,
         }
     }
+}
+
+/// The host state slab a state copy needs. The scheduler plans copies only if every rank reported
+/// host slots, so a rank without a slab cannot skip one: the state would silently be lost.
+pub(crate) fn require_state_slab<T>(slab: Option<T>) -> Result<T> {
+    slab.context("host state copy on a rank without a host state slab")
 }
 
 /// Per-rank bounded, chunked L2 CPU host slab for Premix decoupled prefix states.
@@ -585,6 +591,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(Arc::strong_count(&chunk), 1);
+    }
+
+    #[test]
+    fn a_state_copy_without_a_slab_is_an_error() {
+        assert!(require_state_slab(None::<()>).is_err());
+        assert!(require_state_slab(Some(())).is_ok());
     }
 
     #[test]

@@ -6,6 +6,8 @@
 use onecat_kv::{StateL2DemoteOp, StateL2PromoteOp};
 
 use super::kv_copy_order_tests::{Cluster, StateOps};
+use crate::pp_worker::wire::PrefixControlDelta;
+use crate::pp_worker::wire_ext::{StateTierOps, refuse_state_tier};
 
 fn demote(block_hash: u64) -> StateOps {
     let op = StateL2DemoteOp {
@@ -103,4 +105,13 @@ fn a_waiting_promotion_travels_with_the_first_frame_of_a_new_sequence() {
     cluster.coord.release_finished_slot(1);
     cluster.prefill(2, 7);
     assert_eq!(received(&cluster), [promote(1)]);
+}
+
+#[test]
+fn a_stage_without_host_slots_refuses_state_copies() {
+    let (demotes, promotes) = demote(1);
+    let copies = PrefixControlDelta::StateTier(StateTierOps { demotes, promotes });
+    let release = PrefixControlDelta::ReleaseSlot { slot: 1 };
+    assert!(refuse_state_tier(std::slice::from_ref(&release)).is_ok());
+    assert!(refuse_state_tier(&[release, copies]).is_err());
 }
