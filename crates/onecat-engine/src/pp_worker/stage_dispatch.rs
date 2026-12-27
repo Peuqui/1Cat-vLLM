@@ -43,8 +43,9 @@ pub(super) trait TraitStageStep {
 }
 
 struct TraitStage<R: PipelineStage> {
-    runner: R,
+    // Declared first so its send communicator is destroyed before the runner's send buffer.
     transport: StageTransport,
+    runner: R,
 }
 
 impl<R: PipelineStage> TraitStageStep for TraitStage<R> {
@@ -132,7 +133,7 @@ impl PipelineStageVisitor for InitTraitStage<'_> {
             self.graph_abort,
             build,
         )?;
-        let stage = Box::new(TraitStage { runner, transport });
+        let stage = Box::new(TraitStage { transport, runner });
         Ok((stage, graph_cache, sampler_bufs, report))
     }
 }
