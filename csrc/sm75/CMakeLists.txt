@@ -133,6 +133,7 @@ function(onecat_sm75_add_test target_name src_path)
   endif()
 endfunction()
 
+onecat_sm75_add_test(test_mla_index_pool4 "${ONECAT_CORE_DIR}/tests/test_mla_index_pool4.cu")
 onecat_sm75_add_test(test_mla_latent_int8 "${ONECAT_CORE_DIR}/tests/test_mla_latent_int8.cu")
 onecat_sm75_add_test(test_mla_attn_scalar_fp16 "${ONECAT_CORE_DIR}/tests/test_mla_attn_scalar_fp16.cu")
 # The latent test knows which kernel the library of its architecture holds.
