@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1CatRT V2 — SM75 MoE ABI contracts against FP64 host references.
-//   test_moe_contracts_sm75 [glm]     (no argument: all groups)
+//   test_moe_contracts_sm75 [glm] [layout]     (no argument: all groups)
 
 #include "onecat/ops_gemm.h"
 #include "onecat/ops_moe.h"
@@ -89,6 +89,23 @@ std::vector<half> random_half(size_t n, float sigma) {
   std::normal_distribution<float> d(0.0f, sigma);
   std::vector<half> v(n);
   for (auto& x : v) x = __float2half(d(g_rng));
+  return v;
+}
+
+double fp8(uint8_t b) {
+  const int e = (b >> 3) & 15, m = b & 7;
+  const double v = e == 0 ? std::ldexp(m / 8.0, -6)
+                          : std::ldexp(1.0 + m / 8.0, e - 7);
+  return (b & 0x80) ? -v : v;
+}
+
+// Random FP8 E4M3 bytes without the two NaN encodings.
+std::vector<uint8_t> random_fp8(size_t n) {
+  std::vector<uint8_t> v(n);
+  for (auto& b : v) {
+    b = static_cast<uint8_t>(rand_int(0, 255));
+    if ((b & 0x7F) == 0x7F) b = 0x3C;
+  }
   return v;
 }
 
@@ -335,6 +352,127 @@ void group_glm() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// moe_fused_forward: only FP8 packings may reach the FP8 kernels.
+// ---------------------------------------------------------------------------
+void group_layout() {
+  const int H = 256, I = 128, E = 4, M = 3, top_k = 2;
+  const std::vector<half> x = random_half(size_t(M) * H, 0.5f);
+  const Route route(M, top_k, E);
+  const std::vector<uint8_t> c13 = random_fp8(size_t(E) * 2 * I * H);
+  const std::vector<uint8_t> c2 = random_fp8(size_t(E) * H * I);
+  Dev<half> d_x(x);
+  Dev<int32_t> d_ids(route.ids);
+  Dev<float> d_wts(route.wts);
+  Dev<uint8_t> d_ws(size_t(M) * top_k * I * 2);
+
+  auto run = [&](OnecatQuantLayout layout, int block, bool fp32,
+                 const uint8_t* w13, const float* s13, const uint8_t* w2,
+                 const float* s2, void* out) {
+    OnecatMoeFusedDesc d{};
+    d.hidden_states = d_x.p;
+    d.w13_codes = w13;
+    d.w13_scales = s13;
+    d.w2_codes = w2;
+    d.w2_scales = s2;
+    d.expert_ids = d_ids.p;
+    d.expert_weights = d_wts.p;
+    d.output = out;
+    d.workspace = d_ws.p;
+    d.workspace_bytes = d_ws.n;
+    d.num_tokens = M;
+    d.num_experts = E;
+    d.top_k = top_k;
+    d.hidden_size = H;
+    d.intermediate_size = I;
+    d.layout = layout;
+    d.block_n = block;
+    d.block_k = block;
+    return fp32 ? onecat_moe_fused_forward_fp32(g_sess, &d, g_stream)
+                : onecat_moe_fused_forward(g_sess, &d, g_stream);
+  };
+
+  Dev<uint8_t> d_c13(c13), d_c2(c2);
+  Dev<float> d_s(std::vector<float>(size_t(E) * 2 * I * H / (32 * 32), 0.01f));
+  const std::pair<OnecatQuantLayout, const char*> kForeign[] = {
+      {ONECAT_LAYOUT_NVFP4_RAW, "NVFP4_RAW"},
+      {ONECAT_LAYOUT_NVFP4_QPN2, "NVFP4_QPN2"},
+      {ONECAT_LAYOUT_NVFP4_TURBOMIND, "NVFP4_TURBOMIND"},
+      {ONECAT_LAYOUT_MXFP4_V41, "MXFP4_V41"},
+      {ONECAT_LAYOUT_AWQ_QPN, "AWQ_QPN"},
+      {ONECAT_LAYOUT_MARLIN, "MARLIN"},
+      {ONECAT_LAYOUT_GGUF_NATIVE, "GGUF_NATIVE"}};
+  for (const auto& f : kForeign) {
+    for (bool fp32 : {false, true}) {
+      const std::vector<float> canary(size_t(M) * H, 123.5f);
+      Dev<float> d_out(canary);
+      const OnecatStatus st = run(f.first, 32, fp32, d_c13.p, d_s.p, d_c2.p,
+                                  d_s.p, d_out.p);
+      char name[96];
+      std::snprintf(name, sizeof(name), "fused %s fp32=%d refused", f.second,
+                    int(fp32));
+      report(name, st == ONECAT_ERR_UNSUPPORTED && d_out.get() == canary, "");
+    }
+  }
+
+  // The FP8 packings keep computing.
+  const int block = 128;
+  const std::pair<OnecatQuantLayout, const char*> kFp8[] = {
+      {ONECAT_LAYOUT_ROW_MAJOR, "ROW_MAJOR"},
+      {ONECAT_LAYOUT_FP8_BLOCK32, "FP8_BLOCK32"},
+      {ONECAT_LAYOUT_FP8_QPN8, "FP8_QPN8"}};
+  const size_t sn13 = (2 * I + block - 1) / block, sk13 = H / block;
+  const size_t sn2 = H / block, sk2 = (I + block - 1) / block;
+  std::vector<float> s13(E * sn13 * sk13), s2(E * sn2 * sk2);
+  for (auto& v : s13) v = std::ldexp(float(rand_int(8, 32)), -13);
+  for (auto& v : s2) v = std::ldexp(float(rand_int(8, 32)), -13);
+  Ref ref(size_t(M) * H);
+  for (int m = 0; m < M; ++m) {
+    for (int ki = 0; ki < top_k; ++ki) {
+      const int e = route.ids[m * top_k + ki];
+      const double wt = route.wts[m * top_k + ki];
+      std::vector<double> act(I);
+      for (int i = 0; i < I; ++i) {
+        double g = 0.0, u = 0.0;
+        for (int k = 0; k < H; ++k) {
+          const double xv = __half2float(x[size_t(m) * H + k]);
+          g += xv * fp8(c13[(size_t(e) * 2 * I + i) * H + k]) *
+               s13[(e * sn13 + i / block) * sk13 + k / block];
+          u += xv * fp8(c13[(size_t(e) * 2 * I + i + I) * H + k]) *
+               s13[(e * sn13 + (i + I) / block) * sk13 + k / block];
+        }
+        act[i] = silu_swiglu(g, u, 0.0);
+      }
+      for (int h = 0; h < H; ++h) {
+        for (int i = 0; i < I; ++i) {
+          ref.add(size_t(m) * H + h,
+                  wt * act[i] * fp8(c2[(size_t(e) * H + h) * I + i]) *
+                      s2[(e * sn2 + h / block) * sk2 + i / block]);
+        }
+      }
+    }
+  }
+  Dev<float> d_s13(s13), d_s2(s2);
+  Dev<uint8_t> d_q13(c13.size()), d_q2(c2.size());
+  CHECK_OK(onecat_moe_fp8_qpn8_prepack(d_c13.p, d_q13.p, E, 2 * I, H, g_stream));
+  CHECK_OK(onecat_moe_fp8_qpn8_prepack(d_c2.p, d_q2.p, E, H, I, g_stream));
+  sync();
+  for (const auto& f : kFp8) {
+    const bool q = f.first == ONECAT_LAYOUT_FP8_QPN8;
+    Dev<float> d_out(size_t(M) * H);
+    const OnecatStatus st =
+        run(f.first, block, true, q ? d_q13.p : d_c13.p, d_s13.p,
+            q ? d_q2.p : d_c2.p, d_s2.p, d_out.p);
+    char name[96];
+    std::snprintf(name, sizeof(name), "fused %s value", f.second);
+    if (st != ONECAT_OK) {
+      report(name, false, onecat_last_error());
+      continue;
+    }
+    compare(name, d_out.get(), ref);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -347,6 +485,7 @@ int main(int argc, char** argv) {
     return false;
   };
   if (want("glm")) group_glm();
+  if (want("layout")) group_layout();
   std::printf("passed=%d failed=%d\n", g_passed, g_failed);
   return g_failed == 0 ? 0 : 1;
 }
