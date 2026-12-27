@@ -12,6 +12,35 @@ use super::{
     ObjectUnionSpec, ParamTypeHint, UnionKind, format_xml_param_value,
 };
 
+pub(super) fn collect_named_tools<'a>(tools: &'a [Value]) -> Vec<(String, &'a Value, &'a Value)> {
+    let mut out = Vec::new();
+    let trimmed = |v: &'a Value| {
+        v.get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    for tool in tools {
+        if tool.get("type").and_then(Value::as_str) == Some("namespace")
+            && let Some(ns) = trimmed(tool)
+            && let Some(sub_tools) = tool.get("tools").and_then(Value::as_array)
+        {
+            for sub in sub_tools {
+                let sub_fn = sub.get("function").unwrap_or(sub);
+                if let Some(sub_name) = trimmed(sub_fn) {
+                    out.push((format!("{ns}.{sub_name}"), sub, sub_fn));
+                }
+            }
+            continue;
+        }
+        let fn_obj = tool.get("function").unwrap_or(tool);
+        if let Some(name) = trimmed(fn_obj) {
+            out.push((name.to_string(), tool, fn_obj));
+        }
+    }
+    out
+}
+
 fn value_matches_json_mask(val: &Value, mask: u8) -> bool {
     match val {
         Value::Bool(_) => (mask & JSON_TYPE_BOOL) != 0,
@@ -51,9 +80,24 @@ fn normalize_python_or_scalar_for_mask(candidate: &str, mask: u8) -> Option<Stri
     if let Ok(parsed) = serde_json::from_str::<Value>(candidate)
         && value_matches_json_mask(&parsed, mask)
     {
-        return Some(candidate.to_string());
+        return Some(whole_number(&parsed, mask).unwrap_or_else(|| candidate.to_string()));
     }
     None
+}
+
+/// `120000.0` as `120000`: clients such as Codex read `number` arguments into integers.
+fn whole_number(value: &Value, mask: u8) -> Option<String> {
+    // `ANY_NON_STR` stands for no declared type: keep what the model wrote.
+    if mask == JSON_TYPE_ANY_NON_STR || mask & (JSON_TYPE_INT | JSON_TYPE_NUM) == 0 {
+        return None;
+    }
+    let Value::Number(number) = value else {
+        return None;
+    };
+    let float = number.as_f64().filter(|_| number.is_f64())?;
+    // Beyond 2^53 a float no longer holds the integer that was written.
+    (float.fract() == 0.0 && float.abs() < 9_007_199_254_740_992.0)
+        .then(|| (float as i64).to_string())
 }
 
 fn normalize_exact_python_literal(trimmed: &str) -> Option<&'static str> {
@@ -93,7 +137,7 @@ pub(super) fn format_xml_param_value_typed(raw_val: &str, hint: ParamTypeHint) -
                         trimmed.to_string()
                     }
                 }
-                Ok(_) => trimmed.to_string(),
+                Ok(parsed) => whole_number(&parsed, mask).unwrap_or_else(|| trimmed.to_string()),
                 Err(_) => normalize_python_or_scalar_for_mask(trimmed, mask).unwrap_or_else(|| {
                     serde_json::to_string(raw_val).unwrap_or_else(|_| "\"\"".to_string())
                 }),

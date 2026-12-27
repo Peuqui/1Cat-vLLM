@@ -9,14 +9,42 @@ use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K};
 
 use crate::request::TokenLogprobInfo;
 
-use super::adaptive_verify::DSPARK_MAX_CONCURRENCY;
+use super::adaptive_verify::{DSPARK_MAX_CONCURRENCY, resolve_glm_loop_verify_k};
 use super::coordinator::{InFlightMb, InFlightSeq, PpCoordinator};
-use super::radix_sync::plan_micro_batches;
+use super::prefill_pipe::prefill_step_conflicts_with_in_flight;
+use super::radix_sync::{MicroBatchSlice, plan_micro_batches};
 use super::wire::{
-    PpStepResult, PpStepWire, PpWireFrame, STEP_MODE_PREFILL_DSPARK,
-    STEP_MODE_PREFILL_DSPARK_CTX_ONLY, STEP_MODE_STANDARD, STEP_MODE_VERIFY6_DSPARK,
-    StageStepReply,
+    PpStepResult, PpStepWire, STEP_LOOP_OP_INTERLEAVE, STEP_LOOP_OP_PASS_A_ONLY,
+    STEP_MODE_PREFILL_DSPARK, STEP_MODE_PREFILL_DSPARK_CTX_ONLY, STEP_MODE_STANDARD,
+    STEP_MODE_VERIFY6_DSPARK, StageStepReply,
 };
+
+/// Plans verify micro-batches for PP decode. For looped PP4 (`uses_looped_pp && pp_size == 4`),
+/// splits `C = 2..=8` into 2 balanced micro-batches (run with `STEP_LOOP_OP_BOTH` so every
+/// micro-batch stays at `vb <= 4, M <= 16` with zero stash bubble), while `C >= 9` uses 4
+/// micro-batches with `STEP_LOOP_OP_INTERLEAVE`. Non-looped models delegate unchanged to
+/// `plan_micro_batches`.
+pub(super) fn plan_verify_micro_batches(
+    indices: &[usize],
+    pp_size: usize,
+    uses_looped_pp: bool,
+) -> Vec<MicroBatchSlice> {
+    let c = indices.len();
+    if uses_looped_pp && pp_size == 4 && c == 2 {
+        let first = c.div_ceil(2);
+        return vec![
+            MicroBatchSlice {
+                micro_batch_id: 0,
+                seq_indices: indices[..first].to_vec(),
+            },
+            MicroBatchSlice {
+                micro_batch_id: 1,
+                seq_indices: indices[first..].to_vec(),
+            },
+        ];
+    }
+    plan_micro_batches(indices, pp_size)
+}
 
 impl PpCoordinator {
     /// Executes one PP step and returns `PpStepResult` (`accepted_per_seq`, optional per-seq
@@ -48,12 +76,7 @@ impl PpCoordinator {
             // in flight (e.g. reused slot). Fresh concurrent sequences carry disjoint
             // slots and reset strictly in FIFO frame order on every stage, so draining
             // unconditionally would insert a ~0.75s 4-stage bubble per new sequence.
-            if step
-                .input
-                .reset_state_slots
-                .iter()
-                .any(|s| self.in_flight_prefill_slots.contains(s))
-            {
+            if prefill_step_conflicts_with_in_flight(&step, &self.in_flight_prefill_slots) {
                 self.drain_in_flight_prefill()?;
             }
             for &slot in &step.input.reset_state_slots {
@@ -65,11 +88,8 @@ impl PpCoordinator {
                 if slot >= 0 && (slot as usize) < self.spec_slots.len() {
                     let known = self.known_blocks_for_seq(&step, s);
                     let st = &mut self.spec_slots[slot as usize];
-                    st.drain_ready_copies(
-                        known,
-                        &mut self.pending_kv_copy_src,
-                        &mut self.pending_kv_copy_dst,
-                    );
+                    self.maintenance
+                        .queue_kv_copies(st.drain_ready_copies(known));
                     st.clear();
                 }
             }
@@ -83,9 +103,6 @@ impl PpCoordinator {
                 self.run_pipelined_prefill(&step, use_dspark)?
             } else {
                 self.drain_in_flight_prefill()?;
-                let (commit_slots, commit_accept_idx, kv_copy_src, kv_copy_dst) =
-                    self.take_maintenance();
-                let prefix_deltas = self.take_prefix_deltas();
                 let mode = if !is_output_step {
                     STEP_MODE_PREFILL_DSPARK_CTX_ONLY
                 } else if use_dspark {
@@ -93,16 +110,7 @@ impl PpCoordinator {
                 } else {
                     STEP_MODE_STANDARD
                 };
-                let frame = Arc::new(PpWireFrame {
-                    step: (*step).clone(),
-                    mode,
-                    micro_batch_id: 0,
-                    commit_slots,
-                    commit_accept_idx,
-                    kv_copy_src,
-                    kv_copy_dst,
-                    prefix_deltas,
-                });
+                let frame = self.next_frame((*step).clone(), mode, 0);
                 self.dispatch_frame(frame)?
             };
             match reply {
@@ -186,12 +194,8 @@ impl PpCoordinator {
             let slot = step.input.state_slots[i];
             if slot >= 0 && (slot as usize) < self.spec_slots.len() {
                 let known = self.known_blocks_for_seq(&step, i);
-                let st = &mut self.spec_slots[slot as usize];
-                st.drain_ready_copies(
-                    known,
-                    &mut self.pending_kv_copy_src,
-                    &mut self.pending_kv_copy_dst,
-                );
+                let copies = self.spec_slots[slot as usize].drain_ready_copies(known);
+                self.maintenance.queue_kv_copies(copies);
             }
         }
 
@@ -203,7 +207,12 @@ impl PpCoordinator {
         //    requesting grammar masks or logprobs are isolated per-sequence into `plain_indices`
         //    so the rest of the batch stays speculative.
         if use_dspark && b <= DSPARK_MAX_CONCURRENCY {
-            let active_verify_k = self.adaptive_verify.resolve_verify_k(b, self.spec_dynamic);
+            let active_verify_k = if self.uses_looped_pp {
+                resolve_glm_loop_verify_k(b, self.spec_dynamic)
+            } else {
+                self.adaptive_verify
+                    .resolve_verify_k(b, self.pp_size, self.spec_dynamic)
+            };
             let active_draft_k = active_verify_k.saturating_sub(1);
             let mut verify_indices = Vec::with_capacity(b);
             let mut plain_indices = Vec::new();
@@ -308,7 +317,9 @@ impl PpCoordinator {
                     .map(|m| m.micro_batch_id + 1)
                     .max()
                     .unwrap_or(0);
-                let planned = plan_micro_batches(&verify_indices, self.pp_size);
+                let planned =
+                    plan_verify_micro_batches(&verify_indices, self.pp_size, self.uses_looped_pp);
+                let total_mbs_planned = running_mbs.len() + planned.len();
                 for (mb_idx, mb_slice) in planned.iter().enumerate() {
                     let slice = &mb_slice.seq_indices;
                     let mb_id = base_mb_id + mb_slice.micro_batch_id;
@@ -337,27 +348,20 @@ impl PpCoordinator {
                         step.step_offset,
                         false,
                     )?;
-                    let (commit_slots, commit_accept_idx, kv_copy_src, kv_copy_dst) = if mb_idx == 0
-                    {
-                        self.take_maintenance()
+                    let use_loop_interleave = self.uses_looped_pp
+                        && self.pp_size == 4
+                        && (total_mbs_planned >= 3 || self.loop_b_pending);
+                    let frame_mode = if use_loop_interleave {
+                        if self.loop_b_pending {
+                            STEP_MODE_VERIFY6_DSPARK | STEP_LOOP_OP_INTERLEAVE
+                        } else {
+                            self.loop_b_pending = true;
+                            STEP_MODE_VERIFY6_DSPARK | STEP_LOOP_OP_PASS_A_ONLY
+                        }
                     } else {
-                        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                        STEP_MODE_VERIFY6_DSPARK
                     };
-                    let prefix_deltas = if mb_idx == 0 {
-                        self.take_prefix_deltas()
-                    } else {
-                        Vec::new()
-                    };
-                    let frame = Arc::new(PpWireFrame {
-                        step: verify_step,
-                        mode: STEP_MODE_VERIFY6_DSPARK,
-                        micro_batch_id: mb_id,
-                        commit_slots,
-                        commit_accept_idx,
-                        kv_copy_src,
-                        kv_copy_dst,
-                        prefix_deltas,
-                    });
+                    let frame = self.next_frame(verify_step, frame_mode, mb_id);
                     self.send_and_run_stage0(frame)?;
                     running_mbs.push(RunningMb {
                         micro_batch_id: mb_id,
@@ -391,7 +395,12 @@ impl PpCoordinator {
                         0
                     };
 
+                let total_running = running_mbs.len();
                 for (mb_idx, mb) in running_mbs.into_iter().enumerate() {
+                    let remaining_after = total_running - mb_idx - 1;
+                    if self.loop_b_pending && remaining_after + self.in_flight.len() == 0 {
+                        self.flush_loop_pending_b()?;
+                    }
                     let (reply_mb_id, accepted_counts, accepted_tokens, new_drafts) =
                         self.read_verify_reply()?;
                     if reply_mb_id != mb.micro_batch_id {
@@ -403,15 +412,20 @@ impl PpCoordinator {
                     let vb = mb.seqs.len();
                     let mb_vk = mb.verify_k.clamp(1, DSPARK_VERIFY_K);
                     if self.spec_dynamic {
-                        self.adaptive_verify
-                            .observe(b, mb_vk, &accepted_counts[..vb]);
+                        self.adaptive_verify.observe(
+                            b,
+                            self.pp_size,
+                            mb_vk,
+                            &accepted_counts[..vb],
+                        );
                     }
-                    let next_verify_k = self.adaptive_verify.resolve_verify_k(b, self.spec_dynamic);
+                    let next_verify_k = if self.uses_looped_pp {
+                        resolve_glm_loop_verify_k(b, self.spec_dynamic)
+                    } else {
+                        self.adaptive_verify
+                            .resolve_verify_k(b, self.pp_size, self.spec_dynamic)
+                    };
                     let mut tok_off = 0usize;
-                    let mut mb_commit_slots = Vec::with_capacity(vb);
-                    let mut mb_commit_accept_idx = Vec::with_capacity(vb);
-                    let mut mb_kv_src = Vec::new();
-                    let mut mb_kv_dst = Vec::new();
                     let mut next_specs = Vec::with_capacity(vb);
                     let mut next_in_flight_seqs = Vec::with_capacity(vb);
                     // Unlock cross-round continuous PP4 prelaunch for BOTH greedy and non-greedy
@@ -433,7 +447,8 @@ impl PpCoordinator {
                         {
                             let st = &mut self.spec_slots[slot as usize];
                             st.prune_unreached((pos as usize) + acc_cnt - 1, self.block_size);
-                            st.drain_ready_copies(known_blocks, &mut mb_kv_src, &mut mb_kv_dst);
+                            self.maintenance
+                                .queue_kv_copies(st.drain_ready_copies(known_blocks));
                             if new_drafts.len() == vb * DSPARK_BLOCK_SIZE {
                                 let mut d = [0i32; DSPARK_BLOCK_SIZE];
                                 d.copy_from_slice(
@@ -444,8 +459,7 @@ impl PpCoordinator {
                             }
                         }
 
-                        mb_commit_slots.push(slot);
-                        mb_commit_accept_idx.push((acc_cnt - 1) as i32);
+                        self.maintenance.queue_commit(slot, (acc_cnt - 1) as i32);
                         self.dspark_rounds += 1;
                         self.dspark_accepted_tokens += acc_cnt as u64;
 
@@ -478,39 +492,37 @@ impl PpCoordinator {
                             step.step_offset.wrapping_add(1),
                             true,
                         )?;
-                        let next_frame = Arc::new(PpWireFrame {
-                            step: next_step,
-                            mode: STEP_MODE_VERIFY6_DSPARK,
-                            micro_batch_id: mb.micro_batch_id,
-                            commit_slots: mb_commit_slots,
-                            commit_accept_idx: mb_commit_accept_idx,
-                            kv_copy_src: mb_kv_src,
-                            kv_copy_dst: mb_kv_dst,
-                            prefix_deltas: self.take_prefix_deltas(),
-                        });
+                        let next_mode = if self.uses_looped_pp
+                            && self.pp_size == 4
+                            && (total_running >= 3 || self.loop_b_pending)
+                        {
+                            if self.loop_b_pending {
+                                STEP_MODE_VERIFY6_DSPARK | STEP_LOOP_OP_INTERLEAVE
+                            } else {
+                                self.loop_b_pending = true;
+                                STEP_MODE_VERIFY6_DSPARK | STEP_LOOP_OP_PASS_A_ONLY
+                            }
+                        } else {
+                            STEP_MODE_VERIFY6_DSPARK
+                        };
+                        let next_frame = self.next_frame(next_step, next_mode, mb.micro_batch_id);
                         self.send_and_run_stage0(next_frame)?;
                         self.in_flight.push_back(InFlightMb {
                             micro_batch_id: mb.micro_batch_id,
                             verify_k: next_verify_k,
                             seqs: next_in_flight_seqs,
                         });
-                    } else {
-                        self.pending_commit_slots.extend(mb_commit_slots);
-                        self.pending_commit_accept_idx.extend(mb_commit_accept_idx);
-                        self.pending_kv_copy_src.extend(mb_kv_src);
-                        self.pending_kv_copy_dst.extend(mb_kv_dst);
-                        if can_prelaunch && !next_specs.is_empty() && defer_prelaunch {
-                            let owned_specs = next_specs
-                                .into_iter()
-                                .map(|(oi, sl, np, nt, kb)| (oi, sl, np, nt, kb.to_vec()))
-                                .collect();
-                            deferred_prelaunches.push(DeferredPrelaunch {
-                                micro_batch_id: mb.micro_batch_id,
-                                verify_k: next_verify_k,
-                                specs: owned_specs,
-                                seqs: next_in_flight_seqs,
-                            });
-                        }
+                    } else if can_prelaunch && !next_specs.is_empty() {
+                        let owned_specs = next_specs
+                            .into_iter()
+                            .map(|(oi, sl, np, nt, kb)| (oi, sl, np, nt, kb.to_vec()))
+                            .collect();
+                        deferred_prelaunches.push(DeferredPrelaunch {
+                            micro_batch_id: mb.micro_batch_id,
+                            verify_k: next_verify_k,
+                            specs: owned_specs,
+                            seqs: next_in_flight_seqs,
+                        });
                     }
                 }
             }
@@ -522,18 +534,7 @@ impl PpCoordinator {
                 } else {
                     let sub =
                         self.build_decode_subset_step(&step, &plain_indices, !resets_consumed);
-                    let (commit_slots, commit_accept_idx, kv_copy_src, kv_copy_dst) =
-                        self.take_maintenance();
-                    let frame = Arc::new(PpWireFrame {
-                        step: sub,
-                        mode: STEP_MODE_STANDARD,
-                        micro_batch_id: 0,
-                        commit_slots,
-                        commit_accept_idx,
-                        kv_copy_src,
-                        kv_copy_dst,
-                        prefix_deltas: self.take_prefix_deltas(),
-                    });
+                    let frame = self.next_frame(sub, STEP_MODE_STANDARD, 0);
                     match self.dispatch_frame(frame)? {
                         StageStepReply::Standard { tokens, logprobs } => {
                             (tokens, (!logprobs.is_empty()).then_some(logprobs))
@@ -566,18 +567,8 @@ impl PpCoordinator {
                     step.step_offset.wrapping_add(1),
                     true,
                 )?;
-                let (commit_slots, commit_accept_idx, kv_copy_src, kv_copy_dst) =
-                    self.take_maintenance();
-                let next_frame = Arc::new(PpWireFrame {
-                    step: next_step,
-                    mode: STEP_MODE_VERIFY6_DSPARK,
-                    micro_batch_id: def.micro_batch_id,
-                    commit_slots,
-                    commit_accept_idx,
-                    kv_copy_src,
-                    kv_copy_dst,
-                    prefix_deltas: self.take_prefix_deltas(),
-                });
+                let next_frame =
+                    self.next_frame(next_step, STEP_MODE_VERIFY6_DSPARK, def.micro_batch_id);
                 self.send_and_run_stage0(next_frame)?;
                 self.in_flight.push_back(InFlightMb {
                     micro_batch_id: def.micro_batch_id,
@@ -624,18 +615,7 @@ impl PpCoordinator {
                 } else {
                     self.build_decode_subset_step(&step, &standard_indices, !resets_consumed)
                 };
-                let (commit_slots, commit_accept_idx, kv_copy_src, kv_copy_dst) =
-                    self.take_maintenance();
-                let frame = Arc::new(PpWireFrame {
-                    step: sub,
-                    mode: STEP_MODE_STANDARD,
-                    micro_batch_id: 0,
-                    commit_slots,
-                    commit_accept_idx,
-                    kv_copy_src,
-                    kv_copy_dst,
-                    prefix_deltas: self.take_prefix_deltas(),
-                });
+                let frame = self.next_frame(sub, STEP_MODE_STANDARD, 0);
                 match self.dispatch_frame(frame)? {
                     StageStepReply::Standard { tokens, logprobs } => {
                         (tokens, (!logprobs.is_empty()).then_some(logprobs))
@@ -660,5 +640,38 @@ impl PpCoordinator {
             is_dspark_round: verify_lens.iter().any(|&len| len > 0),
             verify_len_per_seq: verify_lens,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_micro_batches_looped_pp4_vs_standard() {
+        let cases: &[(usize, &[usize], &[usize])] = &[
+            (0, &[], &[]),
+            (1, &[1], &[1]),
+            (2, &[1, 1], &[1, 1]),
+            (3, &[1, 1, 1], &[1, 1, 1]),
+            (4, &[1, 1, 1, 1], &[1, 1, 1, 1]),
+            (8, &[2, 2, 2, 2], &[2, 2, 2, 2]),
+            (9, &[3, 2, 2, 2], &[3, 2, 2, 2]),
+            (16, &[4, 4, 4, 4], &[4, 4, 4, 4]),
+        ];
+        for &(c, exp_looped, exp_std) in cases {
+            let idx: Vec<usize> = (0..c).collect();
+            let looped = plan_verify_micro_batches(&idx, 4, true);
+            let std_pp = plan_verify_micro_batches(&idx, 4, false);
+            let looped_lens: Vec<usize> = looped.iter().map(|s| s.seq_indices.len()).collect();
+            let std_lens: Vec<usize> = std_pp.iter().map(|s| s.seq_indices.len()).collect();
+            assert_eq!(looped_lens.as_slice(), exp_looped, "looped PP4 c={c}");
+            assert_eq!(std_lens.as_slice(), exp_std, "standard PP4 c={c}");
+            for (i, s) in looped.iter().enumerate() {
+                assert_eq!(s.micro_batch_id, i as u32);
+            }
+            let flat: Vec<usize> = looped.into_iter().flat_map(|s| s.seq_indices).collect();
+            assert_eq!(flat, idx, "looped PP4 preserves order for c={c}");
+        }
     }
 }

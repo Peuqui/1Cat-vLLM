@@ -291,7 +291,7 @@ impl DeepseekV41Rank {
         // `d_pre_a` holds the delayed pre-mix entering each layer (initially [1,0,0,0] or received).
         let mut attn_mhc_precomputed = false;
         let mut final_collapsed = false;
-        let mut precompact_valid_ratio = 0i32;
+        let mut precompact_valid_ratio = -1i32;
         let mut mode_a_compacted = false;
         let num_layers = self.layers.len();
         let end_clamped = end_li.min(num_layers);
@@ -398,7 +398,7 @@ impl DeepseekV41Rank {
                 && fuse_ll_ar_mhc
                 && num_tokens <= 24;
             let fuse_moe_ar = fuse_ll_ar_mhc;
-            let allow_defer_w2_sg4 = (can_fuse_next_attn || can_fuse_final) && fuse_ll_ar_mhc;
+            let allow_defer_w2_sg4 = fuse_ll_ar_mhc && num_tokens <= 24;
             let w2_defer = self.run_moe_block(
                 sess,
                 comm,
@@ -446,6 +446,7 @@ impl DeepseekV41Rank {
                     DevicePtr::from_buf(&self.d_block_out_fp32),
                     num_tokens,
                     true,
+                    w2_defer,
                     stream,
                 )?;
                 attn_mhc_precomputed = false;
@@ -677,6 +678,21 @@ impl ModelRunner for DeepseekV41Rank {
         self.lm_head.gather_full_logits(comm, num_rows, stream)
     }
 
+    fn lm_head_max_full_logit_rows(&self) -> usize {
+        self.lm_head.max_full_logit_rows()
+    }
+
+    fn gather_full_logits_range(
+        &self,
+        comm: Option<&Comm>,
+        row_start: usize,
+        num_rows: usize,
+        stream: OnecatStream,
+    ) -> Result<*const c_void> {
+        self.lm_head
+            .gather_full_logits_range(comm, row_start, num_rows, stream)
+    }
+
     fn graph_max_kv_len(&self) -> i32 {
         self.graph_max_kv_len
     }
@@ -703,6 +719,11 @@ impl ModelRunner for DeepseekV41Rank {
 
     fn save_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
         self.copy_prefix_state_slots(copies, stream)
+    }
+
+    #[inline]
+    fn supports_decode_frontier_checkpoints(&self) -> bool {
+        true
     }
 
     #[inline]
@@ -758,7 +779,7 @@ impl ModelRunner for DeepseekV41Rank {
                 },
                 stream,
             )?;
-            if tp_comm.world_size() == 8 {
+            if matches!(tp_comm.world_size(), 4 | 8) {
                 self.preload_tp8_sharded_modules(sess, tp_comm, stream)?;
             }
         }

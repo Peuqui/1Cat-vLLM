@@ -101,7 +101,11 @@ impl ContinuousScheduler {
 
     /// Unpins tail-save prefix checkpoints whose GPU `save_state_tails` copy has now executed.
     pub(super) fn release_tail_save_pins(&mut self, tail_saves: &[(i32, i32, i32)]) {
-        if tail_saves.is_empty() || self.pending_tail_save_pins.is_empty() {
+        if tail_saves.is_empty() {
+            return;
+        }
+        self.on_decode_tail_saves_completed(tail_saves);
+        if self.pending_tail_save_pins.is_empty() {
             return;
         }
         for &(_, dst, _) in tail_saves {
@@ -200,11 +204,13 @@ impl ContinuousScheduler {
         // The prompt's own checkpoint already extended the state this turn started from. A second
         // child would make that state look like a fork shared by two conversations.
         let prompt_end = (seq.req.prompt_tokens.len().saturating_sub(1) / bs) * bs;
-        let twin = (prompt_end > 0)
-            .then(|| self.checkpoint_hash(&seq.req, prompt_end))
-            .flatten()
-            .filter(|&h| Some(h) != seq.restored_prefix_hash)
-            .filter(|&h| self.hybrid_cache.as_ref().is_some_and(|hc| hc.contains(h)));
+        let twin = (seq.split_checkpoints.turn_end().into_iter())
+            .chain((prompt_end > 0).then_some(prompt_end))
+            .filter_map(|t| self.checkpoint_hash(&seq.req, t))
+            .find(|&h| {
+                Some(h) != seq.restored_prefix_hash
+                    && self.hybrid_cache.as_ref().is_some_and(|hc| hc.contains(h))
+            });
         self.commit_lane_gdn_checkpoint(
             boundary_hash,
             end,

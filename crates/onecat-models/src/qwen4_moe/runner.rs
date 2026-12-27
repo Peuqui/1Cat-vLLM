@@ -410,6 +410,12 @@ impl ModelRunner for Qwen4MoeRank {
         self.usable_kv_blocks_impl()
     }
 
+    fn limit_tiered_prefill(&mut self, blocks: usize) {
+        if let Some(tkv) = &self.shared.tiered_kv {
+            tkv.limit_prefill(blocks);
+        }
+    }
+
     fn l1_hot_kv_blocks(&self) -> usize {
         self.l1_hot_kv_blocks_impl()
     }
@@ -428,6 +434,13 @@ impl ModelRunner for Qwen4MoeRank {
 
     fn save_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
         self.save_gdn_states_impl(copies, stream)
+    }
+
+    #[inline]
+    fn supports_decode_frontier_checkpoints(&self) -> bool {
+        !self.shared.gdn_pool.verify_replay_enabled()
+            && self.dflash2.as_ref().is_none_or(|df| df.ring.is_none())
+            && self.mtp.is_none()
     }
 
     fn plan_split_save(

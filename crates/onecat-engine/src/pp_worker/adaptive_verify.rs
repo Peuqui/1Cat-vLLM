@@ -4,7 +4,9 @@
 
 use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, PP_ASYNC_MAX_TOKENS};
 
-use super::wire::{PpWireFrame, STEP_MODE_VERIFY6_DSPARK, VERIFY_GRAPH_KEY_BASE};
+use super::wire::{
+    PpWireFrame, STEP_MODE_BASE_MASK, STEP_MODE_VERIFY6_DSPARK, VERIFY_GRAPH_KEY_BASE,
+};
 
 /// Maximum decode concurrency eligible for DSpark5 PP4 pipelined speculative verify (`C=1..64`).
 pub(super) const DSPARK_MAX_CONCURRENCY: usize = 64;
@@ -17,6 +19,30 @@ pub(super) const STAGING_BLOCKS_PER_SLOT: usize = 8;
 /// `B=1: 5, B=2: 5, B=4: 4, B=8: 3, B=16: 2, B=32: 2, B=64: 1` (`verify_k = 1 + draft_k`).
 pub(super) const ADAPTIVE_DSPARK_WIDTHS: [(usize, usize); 7] =
     [(1, 5), (2, 5), (4, 4), (8, 3), (16, 2), (32, 2), (64, 1)];
+
+/// GLM-5.4 (`GlmLoop`) DFlash2 draft-width breakpoints `(min_total_batch, draft_k)`:
+/// `C1..4: 5, C5..11: 3, C12..63: 2, C64+: 1` (`verify_k = 1 + draft_k`).
+/// Preserves `C1:5, C2:5, C4:5, C8:3, C16:2` while eliminating `C=5..7` (`M=12`) and
+/// `C=12..15` (`M=16`) ramp/tail latency spikes.
+pub(super) const GLM_LOOP_DFLASH2_WIDTHS: [(usize, usize); 7] =
+    [(1, 5), (2, 5), (4, 5), (5, 3), (12, 2), (32, 2), (64, 1)];
+
+#[inline]
+pub(super) fn resolve_glm_loop_verify_k(total_batch: usize, spec_dynamic: bool) -> usize {
+    if !spec_dynamic {
+        return DSPARK_VERIFY_K;
+    }
+    let b = total_batch.max(1);
+    let mut chosen = GLM_LOOP_DFLASH2_WIDTHS[0].1;
+    for &(min_b, width) in &GLM_LOOP_DFLASH2_WIDTHS {
+        if b >= min_b {
+            chosen = width;
+        } else {
+            break;
+        }
+    }
+    chosen.clamp(1, DSPARK_BLOCK_SIZE) + 1
+}
 
 /// Resolves the active speculative draft width `k_draft` in `1..=DSPARK_BLOCK_SIZE`:
 /// - Track A (`spec_dynamic == false`, `--no-spec-dynamic`): exact Fixed-K (`5`).
@@ -125,19 +151,36 @@ impl AdaptiveVerifyController {
         }
     }
 
+    /// Returns `true` when promoting `base_draft -> base_draft + 1` stays within both the
+    /// `M <= 24` W2-SG4 MoE fusion ceiling and does not cross the Volta `M = 8` single-HMMA-tile /
+    /// `S = 48` W13 `NW=4` cliff (e.g. PP4 C=8 `mb_vb=2`: `M=8 -> M=10` adds +4.6 ms/round).
+    #[inline]
+    fn can_promote_width(total_batch: usize, pp_size: usize, base_draft: usize) -> bool {
+        if !(4..=8).contains(&total_batch) || base_draft >= DSPARK_BLOCK_SIZE {
+            return false;
+        }
+        let mb_vb = total_batch.div_ceil(pp_size.max(1));
+        let base_m = mb_vb * (base_draft + 1);
+        let promo_m = mb_vb * (base_draft + 2);
+        promo_m <= 24 && !(base_m <= 8 && promo_m > 8)
+    }
+
     /// Resolves the active verify width `verify_k = 1 + draft_k`.
     /// Track A (`spec_dynamic == false`) always returns exact `DSPARK_VERIFY_K`.
     #[inline]
-    pub(super) fn resolve_verify_k(&self, total_batch: usize, spec_dynamic: bool) -> usize {
+    pub(super) fn resolve_verify_k(
+        &self,
+        total_batch: usize,
+        pp_size: usize,
+        spec_dynamic: bool,
+    ) -> usize {
         if !spec_dynamic {
             return DSPARK_VERIFY_K;
         }
         let base_draft = resolve_dspark_draft_width(total_batch, true) as i32;
         let r = Self::regime(total_batch);
         let d = i32::from(self.delta[r]);
-        let mb_vb = total_batch.div_ceil(2);
-        let allow_promote =
-            (4..=8).contains(&total_batch) && mb_vb * ((base_draft as usize) + 2) <= 24;
+        let allow_promote = Self::can_promote_width(total_batch, pp_size, base_draft as usize);
         let max_d = if allow_promote {
             (base_draft + 1).min(DSPARK_BLOCK_SIZE as i32)
         } else {
@@ -151,7 +194,13 @@ impl AdaptiveVerifyController {
     /// Updates per-regime acceptance-fill EMA from one completed verify micro-batch and applies
     /// hysteresis-gated `±1` draft-width adaptation for high-acceptance code/JSON or low-acceptance
     /// high-temperature traffic.
-    pub(super) fn observe(&mut self, total_batch: usize, verify_k: usize, accepted_counts: &[i32]) {
+    pub(super) fn observe(
+        &mut self,
+        total_batch: usize,
+        pp_size: usize,
+        verify_k: usize,
+        accepted_counts: &[i32],
+    ) {
         let draft_k = verify_k.saturating_sub(1);
         if draft_k == 0 || accepted_counts.is_empty() {
             return;
@@ -170,11 +219,7 @@ impl AdaptiveVerifyController {
         }
         let ema = self.fill_ema[r];
         let base_draft = resolve_dspark_draft_width(total_batch, true);
-        // Never promote a micro-batch across the M <= 24 W2-SG4 fused-MoE cliff (`vb * vk <= 24`).
-        let mb_vb = total_batch.div_ceil(2);
-        let can_promote = (4..=8).contains(&total_batch)
-            && base_draft < DSPARK_BLOCK_SIZE
-            && mb_vb * (base_draft + 2) <= 24;
+        let can_promote = Self::can_promote_width(total_batch, pp_size, base_draft);
         let can_demote = total_batch >= 4 && base_draft >= 2;
         match self.delta[r] {
             0 => {
@@ -232,7 +277,7 @@ where
     FV: Fn(usize, usize) -> bool,
 {
     let step = &frame.step;
-    if frame.mode == STEP_MODE_VERIFY6_DSPARK {
+    if (frame.mode & STEP_MODE_BASE_MASK) == STEP_MODE_VERIFY6_DSPARK {
         let verify_k = (step.input.max_q_len as usize).clamp(1, DSPARK_VERIFY_K);
         if let Some(vb) = step.graph_bucket
             && has_verify(vb, verify_k)
@@ -353,26 +398,22 @@ impl SpecSlotState {
             .retain(|&(lblk, _)| last_accepted_pos >= lblk * bs);
     }
 
-    /// Emits GPU KV block copies (`sblk -> real_blk`) for every staged logical block that now has
-    /// a real physical block in `known_blocks`, immediately releasing the staging block.
-    pub(super) fn drain_ready_copies(
-        &mut self,
-        known_blocks: &[i32],
-        src_out: &mut Vec<i32>,
-        dst_out: &mut Vec<i32>,
-    ) {
+    /// The KV block copies `(staging block, real block)` of every staged logical block that now has
+    /// a real physical block in `known_blocks`; their staging blocks are free again.
+    pub(super) fn drain_ready_copies(&mut self, known_blocks: &[i32]) -> Vec<(i32, i32)> {
+        let mut copies = Vec::new();
         self.staged_blocks.retain(|&(lblk, sblk)| {
             if lblk < known_blocks.len() && known_blocks[lblk] >= 0 {
                 let real_blk = known_blocks[lblk];
                 if real_blk != sblk {
-                    src_out.push(sblk);
-                    dst_out.push(real_blk);
+                    copies.push((sblk, real_blk));
                 }
                 false
             } else {
                 true
             }
         });
+        copies
     }
 
     /// Returns `true` when enough free staging blocks exist to prelaunch `[next_pos .. next_pos + draft_k]`
@@ -399,5 +440,39 @@ impl SpecSlotState {
             needed += 1;
         }
         self.free_staging_blocks(cap) >= needed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glm_loop_verify_k_ramp_and_tail_breakpoints() {
+        let cases: &[(usize, usize)] = &[
+            (1, 6),
+            (2, 6),
+            (3, 6),
+            (4, 6),
+            (5, 4),
+            (6, 4),
+            (7, 4),
+            (8, 4),
+            (9, 4),
+            (11, 4),
+            (12, 3),
+            (15, 3),
+            (16, 3),
+            (32, 3),
+            (64, 2),
+        ];
+        for &(c, exp_vk) in cases {
+            assert_eq!(resolve_glm_loop_verify_k(c, true), exp_vk, "C={c}");
+            assert_eq!(
+                resolve_glm_loop_verify_k(c, false),
+                DSPARK_VERIFY_K,
+                "C={c} fixed"
+            );
+        }
     }
 }

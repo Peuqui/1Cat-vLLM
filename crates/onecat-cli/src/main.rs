@@ -107,15 +107,28 @@ async fn main() -> Result<()> {
             end_layer,
             tp,
             keep_non_layer_from,
-        } => run_rebalance_pp(RebalanceStageRequest {
-            sources,
-            out_dir: out,
-            pp_stage,
-            start_layer,
-            end_layer,
-            tp_size: tp,
-            keep_non_layer_from: (keep_non_layer_from >= 0).then_some(keep_non_layer_from as usize),
-        }),
+            shard_embed_tokens,
+            shard_dflash2_fc,
+            shard_dflash2_conv,
+        } => {
+            let resolved_keep = onecat_weights::resolve_rebalance_keep_non_layer_from(
+                &sources,
+                pp_stage,
+                keep_non_layer_from,
+            )?;
+            run_rebalance_pp(RebalanceStageRequest {
+                sources,
+                out_dir: out,
+                pp_stage,
+                start_layer,
+                end_layer,
+                tp_size: tp,
+                keep_non_layer_from: resolved_keep,
+                shard_embed_tokens,
+                shard_dflash2_fc,
+                shard_dflash2_conv,
+            })
+        }
         Commands::AuditPtx {
             artifact,
             strict,

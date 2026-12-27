@@ -28,6 +28,10 @@ struct MinimalOnecwManifest {
     #[serde(default)]
     tp_size: usize,
     #[serde(default)]
+    pp_size: usize,
+    #[serde(default)]
+    pp_stage: usize,
+    #[serde(default)]
     tensors: Vec<MinimalTensorMeta>,
 }
 
@@ -62,11 +66,18 @@ pub(crate) struct DrafterPresence {
 pub(crate) struct OnecwPackProbe {
     pub(crate) drafters: DrafterPresence,
     pub(crate) arena_bytes: u64,
+    pub(crate) tp_size: usize,
+    pub(crate) pp_size: usize,
+    pub(crate) pp_stage: usize,
     pub(crate) use_hc: bool,
     pub(crate) qsa_indexer: QsaIndexer,
     pub(crate) mtp_kv_layers: usize,
     pub(crate) has_raw_nvfp4_moe: bool,
     pub(crate) has_fp8_block_moe: bool,
+    /// True when `lm_head.weight` / `output.weight` is dense FP16/BF16 (eligible for QPN8/QPN4).
+    pub(crate) has_fp16_lm_head: bool,
+    /// True when `dflash2.fc.weight` is dense FP16/BF16 (eligible for FP16->INT8 M8 packing).
+    pub(crate) has_fp16_dflash2: bool,
     /// Optional `(df_num_layers, df_kv_heads_total, df_head_dim)` read from `dflash2.config_meta`.
     pub(crate) df_kv_geom: Option<(usize, usize, usize)>,
     /// Optional DFlash2 sliding window (`meta[10]`) read from `dflash2.config_meta` when >= 44 B.
@@ -75,6 +86,38 @@ pub(crate) struct OnecwPackProbe {
     pub(crate) vision_sidecar_bytes: u64,
     /// True when the main `rank0.1cw` pack contains active vision weights (vision enabled).
     pub(crate) has_vision_weights: bool,
+}
+
+impl OnecwPackProbe {
+    /// Returns `true` when this `.1cw` manifest matches the configured TP/PP topology and can
+    /// replace analytic weight formulas with exact `arena_bytes`.
+    #[inline]
+    pub(crate) fn matches_pp_stage(&self, config: &EngineConfig) -> bool {
+        if self.arena_bytes == 0 {
+            return false;
+        }
+        if self.tp_size > 0 && self.tp_size != config.tp_size {
+            return false;
+        }
+        if config.pp_size <= 1 {
+            self.pp_size <= 1
+        } else {
+            self.pp_size == config.pp_size && self.pp_stage < config.pp_size
+        }
+    }
+
+    /// On PP > 1 stages, external sidecar drafters (e.g. DeepSeek-V4.1 DSpark5 loaded separately
+    /// on the final stage) are not embedded in `rank0.1cw`, so add `mtp_weight_bytes` only on the
+    /// final stage when no drafter is already packed in `rank0.1cw`.
+    #[inline]
+    pub(crate) fn needs_pp_external_mtp(&self, config: &EngineConfig, mtp_steps: usize) -> bool {
+        config.pp_size > 1
+            && self.pp_stage + 1 == config.pp_size
+            && mtp_steps > 0
+            && !self.drafters.has_mtp
+            && !self.drafters.has_dflash2
+            && !self.drafters.has_dspark
+    }
 }
 
 /// Inspects `rank0.1cw`'s 80-byte fixed header + JSON manifest when present to detect actual
@@ -127,6 +170,13 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
     let mut mtp_layer_mask: u16 = 0;
     let mut has_raw_nvfp4_moe = false;
     let mut has_fp8_block_moe = false;
+    let mut has_fp16_lm_head = false;
+    let mut has_fp16_dflash2 = false;
+    let is_dense_f16 = |dtype: &str| {
+        dtype.eq_ignore_ascii_case("fp16")
+            || dtype.eq_ignore_ascii_case("f16")
+            || dtype.eq_ignore_ascii_case("bf16")
+    };
     for t in &manifest.tensors {
         let name = t.name.as_str();
         match name {
@@ -136,8 +186,17 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
                     df_meta_span = Some((t.offset, t.nbytes));
                 }
             }
-            "dflash2.fc.weight" | "dflash2.fc.weight_packed" | "dflash2.fc.qweight" => {
+            "dflash2.fc.weight" => {
                 has_df_fc = true;
+                if is_dense_f16(&t.dtype) {
+                    has_fp16_dflash2 = true;
+                }
+            }
+            "dflash2.fc.weight_packed" | "dflash2.fc.qweight" => {
+                has_df_fc = true;
+            }
+            "lm_head.weight" | "output.weight" if is_dense_f16(&t.dtype) => {
+                has_fp16_lm_head = true;
             }
             "dflash2.candidate_selector.hidden_projection.weight" => has_sel_hp = true,
             "dflash2.candidate_selector.predecessor_codebook" => has_sel_pred = true,
@@ -247,6 +306,9 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         },
         // With `ONECAT_VISION` off the loader leaves the vision tensors out of the arena.
         arena_bytes: manifest.arena_bytes.saturating_sub(vision_left_out),
+        tp_size: manifest.tp_size,
+        pp_size: manifest.pp_size,
+        pp_stage: manifest.pp_stage,
         use_hc,
         qsa_indexer: QsaIndexer::from_last_layer(
             qsa_rows
@@ -256,6 +318,8 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         mtp_kv_layers,
         has_raw_nvfp4_moe,
         has_fp8_block_moe,
+        has_fp16_lm_head,
+        has_fp16_dflash2,
         df_kv_geom,
         df_sliding_window,
         vision_sidecar_bytes,
@@ -553,6 +617,28 @@ pub(crate) fn resolve_spec(
                 )
             }
         }
+        ModelFamily::GlmLoop => {
+            if drafter.has_dflash2 {
+                let mode = spec_mode_label(config, model_cfg, k);
+                (
+                    AccelDecision::active(
+                        SpecAccelPolicy::DFlash2Parallel,
+                        format!(
+                            "DFlash2-{k} ({mode}) parallel block draft + PP4 loop verify ({n_layers}L/106eff)"
+                        ),
+                    ),
+                    k,
+                )
+            } else {
+                (
+                    AccelDecision::fallback(
+                        SpecAccelPolicy::None,
+                        "no DFlash2 sidecar drafter pack present",
+                    ),
+                    0,
+                )
+            }
+        }
         ModelFamily::Gemma4 if drafter.has_mtp => {
             let mk = k.min(5);
             let mode = spec_mode_label(config, model_cfg, mk);
@@ -651,7 +737,8 @@ pub(crate) fn resolve_spec(
 
 #[cfg(test)]
 mod tests {
-    use super::dspark_candidate_has_rank0;
+    use super::{DrafterPresence, OnecwPackProbe, dspark_candidate_has_rank0};
+    use crate::EngineConfig;
 
     #[test]
     fn dspark_candidate_detects_flat_stage0_and_sidecar_layouts() {
@@ -663,5 +750,45 @@ mod tests {
         assert!(dspark_candidate_has_rank0(&base.join("nested")));
         assert!(!dspark_candidate_has_rank0(&base.join("missing")));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pp_stage_probe_matches_tp_and_avoids_dspark_double_count() {
+        let cfg_pp4 = EngineConfig {
+            tp_size: 4,
+            pp_size: 4,
+            ..EngineConfig::default()
+        };
+        let mut p = OnecwPackProbe {
+            arena_bytes: 16 * 1024 * 1024 * 1024,
+            tp_size: 4,
+            pp_size: 4,
+            pp_stage: 3,
+            ..OnecwPackProbe::default()
+        };
+        assert!(p.matches_pp_stage(&cfg_pp4));
+        assert!(p.needs_pp_external_mtp(&cfg_pp4, 5));
+
+        // Non-final PP stages do not load the external sidecar drafter.
+        for stage in 0..3 {
+            p.pp_stage = stage;
+            assert!(p.matches_pp_stage(&cfg_pp4));
+            assert!(!p.needs_pp_external_mtp(&cfg_pp4, 5));
+        }
+        p.pp_stage = 3;
+
+        // Embedded DSpark in rank0.1cw must NOT double-count external mtp_weight_bytes!
+        p.drafters = DrafterPresence {
+            has_dspark: true,
+            ..DrafterPresence::default()
+        };
+        assert!(!p.needs_pp_external_mtp(&cfg_pp4, 5));
+
+        // Mismatched TP or PP stage must fall back cleanly to formula weights.
+        p.tp_size = 2;
+        assert!(!p.matches_pp_stage(&cfg_pp4));
+        p.tp_size = 4;
+        p.pp_stage = 4;
+        assert!(!p.matches_pp_stage(&cfg_pp4));
     }
 }

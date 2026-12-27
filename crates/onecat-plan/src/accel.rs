@@ -309,13 +309,9 @@ impl AccelerationRegistry {
 
         let cc = |h: &DeviceInfo| ArchBackend::from_compute_capability(h.sm_major, h.sm_minor);
         let first = selected_hw.first().copied().and_then(cc);
-        let is_native = matches!(first, Some(ArchBackend::Sm70 | ArchBackend::Sm86))
+        let is_native = first.is_some_and(ArchBackend::is_native_cuda)
             && selected_hw.iter().all(|h| cc(h) == first);
-        let arch = if first == Some(ArchBackend::Sm86) {
-            "SM86"
-        } else {
-            "SM70"
-        };
+        let arch = first.map_or("SM70", ArchBackend::upper_arch_name);
         let is_sm70_hcx = is_native && first == Some(ArchBackend::Sm70);
 
         let nvlink_full_mesh = config.tp_size <= 1
@@ -631,7 +627,7 @@ fn resolve_lm_head(
                 AccelDecision::fallback(LmHeadAccelPolicy::Fp16Sharded, "replicated FP16 LM head")
             }
         }
-        ModelFamily::DeepseekV41 => {
+        ModelFamily::DeepseekV41 | ModelFamily::GlmLoop => {
             if ctx.vocab_sharded {
                 AccelDecision::active(
                     LmHeadAccelPolicy::Fp16Sharded,
@@ -763,6 +759,7 @@ fn resolve_comm(
             model_cfg.family,
             ModelFamily::Qwen4Moe
                 | ModelFamily::DeepseekV41
+                | ModelFamily::GlmLoop
                 | ModelFamily::Mistral5
                 | ModelFamily::MuseGlimmer
         )

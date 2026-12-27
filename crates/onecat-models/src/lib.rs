@@ -5,6 +5,7 @@
 pub mod blocks;
 pub mod deepseek_v41;
 pub mod gemma4;
+pub mod glm_loop;
 pub mod inkling2;
 mod linear_weight;
 pub mod llama_qwen;
@@ -31,6 +32,7 @@ pub use blocks::{
 };
 pub use deepseek_v41::DeepseekV41Rank;
 pub use gemma4::Gemma4Rank;
+pub use glm_loop::GlmLoopRank;
 pub use inkling2::Inkling2Rank;
 pub use linear_weight::LinearWeight;
 pub use llama_qwen::LlamaQwenRank;
@@ -142,6 +144,22 @@ pub trait ModelRunner: Send {
         stream: OnecatStream,
     ) -> Result<*const c_void>;
 
+    /// Maximum rows per chunk supported by [`Self::gather_full_logits_range`].
+    fn lm_head_max_full_logit_rows(&self) -> usize {
+        1
+    }
+
+    /// Gathers full `[num_rows, vocab_size]` FP16 logits starting at `row_start`.
+    fn gather_full_logits_range(
+        &self,
+        _comm: Option<&Comm>,
+        _row_start: usize,
+        _num_rows: usize,
+        _stream: OnecatStream,
+    ) -> Result<*const c_void> {
+        Ok(self.logits_ptr())
+    }
+
     /// Maximum `max_kv_len` valid for captured decode CUDA Graphs.
     fn graph_max_kv_len(&self) -> i32;
 
@@ -153,6 +171,9 @@ pub trait ModelRunner: Send {
     fn l1_hot_kv_blocks(&self) -> usize {
         self.usable_kv_blocks()
     }
+
+    /// Cap sparse prefill splits by the common L1 budget, measured in virtual blocks.
+    fn limit_tiered_prefill(&mut self, _blocks: usize) {}
 
     /// Number of usable GDN recurrent state slots (excluding reserved dummy & prefix-snapshot slots).
     fn usable_gdn_slots(&self) -> usize;
@@ -205,14 +226,26 @@ pub trait ModelRunner: Send {
         anyhow::bail!("this model cannot save its state inside a pass")
     }
 
-    /// Saves the window tail of `src_active` as it stood at `token_count` into `dst_prefix`, for
-    /// each `(src_active, dst_prefix, token_count)`, before those slots are released.
-    fn save_state_tails(
-        &mut self,
-        _saves: &[(i32, i32, i32)],
-        _stream: OnecatStream,
-    ) -> Result<()> {
-        Ok(())
+    /// Whether [`Self::save_gdn_states`] alone captures a complete, self-contained recurrent
+    /// prefix checkpoint at any block-aligned decode boundary (enabling rolling decode-frontier
+    /// prefix caching across turns without extra prefill-only draft/ring syncs).
+    #[inline]
+    fn supports_decode_frontier_checkpoints(&self) -> bool {
+        false
+    }
+
+    /// Saves the state snapshot of `src_active` as it stood at `token_count` into `dst_prefix`,
+    /// for each `(src_active, dst_prefix, token_count)`, before those slots are released.
+    ///
+    /// - Sliding-window families (`MuseGlimmer`) override this to slice the ring tail at `token_count`.
+    /// - Recurrent families reporting [`Self::supports_decode_frontier_checkpoints`] delegate
+    ///   directly to [`Self::save_gdn_states`].
+    fn save_state_tails(&mut self, saves: &[(i32, i32, i32)], stream: OnecatStream) -> Result<()> {
+        if saves.is_empty() || !self.supports_decode_frontier_checkpoints() {
+            return Ok(());
+        }
+        let pairs: Vec<(i32, i32)> = saves.iter().map(|&(src, dst, _)| (src, dst)).collect();
+        self.save_gdn_states(&pairs, stream)
     }
 
     /// Releases physical recurrent-state slots owned by finished, cancelled, or preempted
@@ -649,6 +682,10 @@ pub fn build_model_runner(
         }
         ModelFamily::DeepseekV41 => {
             let runner = DeepseekV41Rank::new(sess, arena, model_cfg, plan, rank)?;
+            Ok(Box::new(runner))
+        }
+        ModelFamily::GlmLoop => {
+            let runner = GlmLoopRank::new_with_pp(sess, arena, model_cfg, plan, rank, None)?;
             Ok(Box::new(runner))
         }
         ModelFamily::Gemma4 => {

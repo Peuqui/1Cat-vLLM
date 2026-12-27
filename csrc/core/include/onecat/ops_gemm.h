@@ -33,6 +33,15 @@ OnecatStatus onecat_gemm_fp16(OnecatSession sess,
                               const OnecatGemmFp16Desc* desc,
                               OnecatStream stream);
 
+// Has cuBLAS load the code that these products need. It loads it when a call
+// first needs some, and with CUDA_MODULE_LOADING=EAGER that call waits until
+// every GPU of the process is idle. In a pass with exchanges they never are:
+// ranks with nine rows wait here, while one with eight, which don't go through
+// cuBLAS, has gone on and spins in the next exchange until its watchdog ends it
+// (error 719). So every rank calls this once, before the first exchange.
+OnecatStatus onecat_gemm_fp16_load_code(OnecatSession sess,
+                                        OnecatStream stream);
+
 typedef struct OnecatGemmNvfp4Desc {
   const void* input;         // [M, K] FP16
   const void* weight_codes;  // Packed NVFP4 (layout specified below)
@@ -615,6 +624,45 @@ typedef struct OnecatLoraBgmvDesc {
 
 OnecatStatus onecat_lora_bgmv_add_fp16(const OnecatLoraBgmvDesc* desc,
                                        OnecatStream stream);
+
+typedef struct OnecatGemmFp16StridedBatchedDesc {
+  const void* a;        // Batch of [M, K] FP16 (row stride lda, batch stride stride_a)
+  const void* b;        // Batch of [N, K] FP16 (row-major B, C = A @ B^T, stride ldb/stride_b)
+  void* c;              // Batch of [M, N] FP16 (row stride ldc, batch stride stride_c)
+  int64_t stride_a;     // Element stride between batches in A
+  int64_t stride_b;     // Element stride between batches in B
+  int64_t stride_c;     // Element stride between batches in C
+  int32_t m;
+  int32_t n;
+  int32_t k;
+  int32_t lda;          // Row stride of A in elements (<= 0 defaults to k)
+  int32_t ldb;          // Row stride of B in elements (<= 0 defaults to k)
+  int32_t ldc;          // Row stride of C in elements (<= 0 defaults to n)
+  int32_t batch_count;
+  float alpha;
+  float beta;
+} OnecatGemmFp16StridedBatchedDesc;
+
+OnecatStatus onecat_gemm_fp16_strided_batched(
+    OnecatSession sess, const OnecatGemmFp16StridedBatchedDesc* desc,
+    OnecatStream stream);
+
+
+typedef struct OnecatGemmFp8Qpn8StridedDpDesc {
+  const void* qpn8_codes;         // [N, K] per-channel FP8 QPN8
+  const float* w_scales;          // [N] FP32 per-channel scales
+  const void* input_fp16;         // [M, lda] FP16 (read starting at col_off)
+  void* local_out_fp16;           // [M, N] FP16 local escaped partial output
+  int32_t m;
+  int32_t n;
+  int32_t k;
+  int32_t lda;                    // Row stride of input_fp16 in elements (<= 0 defaults to k)
+  int32_t col_off;                // Starting K offset within each input row
+} OnecatGemmFp8Qpn8StridedDpDesc;
+
+OnecatStatus onecat_gemm_fp8_qpn8_strided_dp(
+    OnecatComm comm, const OnecatGemmFp8Qpn8StridedDpDesc* desc,
+    OnecatStream stream);
 
 #ifdef __cplusplus
 }

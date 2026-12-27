@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use crate::parsers::ParserFamily;
 
+use super::tool_grammar_args::write_json_args;
 use super::tool_grammar_atem::{append_muse_harmony_json_rules, build_muse_glimmer_atem_lark};
 use super::tool_grammar_dsml::{DSML_V32_TAGS, DSML_V41_TAGS, build_dsml_lark};
 use super::tool_grammar_glm::build_glm_xml_lark;
@@ -185,17 +186,16 @@ pub fn extract_tool_definitions(tools: &[Value]) -> Vec<ToolDefinition> {
 }
 
 /// Selects the active token-mask constraint across `tool_choice` and `response_format`.
-/// Mandatory tool choices (`Required` / `Named`) prioritize tool grammar; under `Auto` (even
-/// when `parallel_tool_calls: false`) or `None`, an explicit `response_format` grammar is kept.
+/// A tool grammar comes first: it holds mandatory calls or, under `Auto`, already allows the
+/// `response_format` answer. Without one, an explicit `response_format` grammar is kept.
 pub fn resolve_active_mask_constraint<'a>(
     tool_choice: &ToolChoice,
     tool_constraint: Option<&'a StructuredConstraint>,
     response_constraint: Option<&'a StructuredConstraint>,
 ) -> Option<&'a StructuredConstraint> {
     match tool_choice {
-        ToolChoice::Required | ToolChoice::Named(_) => tool_constraint.or(response_constraint),
-        ToolChoice::Auto => response_constraint.or(tool_constraint),
         ToolChoice::None => response_constraint,
+        _ => tool_constraint.or(response_constraint),
     }
 }
 
@@ -272,7 +272,12 @@ pub fn build_tool_lark(
         ParserFamily::Inkling2 => Ok(build_inkling2_lark(tools, require_call, opts)),
         ParserFamily::Gemma4 => Ok(build_gemma4_lark(tools, require_call, opts)),
         ParserFamily::Mistral5 => Ok(build_mistral5_lark(tools, require_call, opts)),
-        ParserFamily::MuseGlimmer => build_muse_glimmer_atem_lark(tools, require_call, opts),
+        ParserFamily::MuseGlimmer if require_call => {
+            build_muse_glimmer_atem_lark(tools, None, opts)
+        }
+        ParserFamily::MuseGlimmer => {
+            Err("the Muse-Glimmer tool grammar only supports mandatory tool calls".to_string())
+        }
         ParserFamily::Glm => build_glm_xml_lark(tools, require_call, opts),
     }
 }
@@ -341,14 +346,9 @@ fn append_json_wrapped_calls(
     let suffix_lit = lark_literal(suffix);
     for (i, tool) in tools.iter().enumerate() {
         let name_json = serde_json::to_string(&tool.name).unwrap_or_else(|_| "\"\"".to_string());
-        let prefix = make_prefix(tool, &name_json);
-        let schema_str =
-            serde_json::to_string(&tool.parameters).unwrap_or_else(|_| "{}".to_string());
-        let _ = writeln!(
-            g,
-            "{rule_prefix}_{i}: {} args_{i} {suffix_lit}\nargs_{i}: %json {schema_str}",
-            lark_literal(&prefix),
-        );
+        let prefix = lark_literal(&make_prefix(tool, &name_json));
+        let _ = writeln!(g, "{rule_prefix}_{i}: {prefix} args_{i} {suffix_lit}");
+        write_json_args(g, &i.to_string(), &tool.parameters);
     }
 }
 
@@ -544,13 +544,12 @@ fn build_mistral5_lark(
         let alts: Vec<String> = (0..tools.len()).map(|i| format!("call_{i}")).collect();
         let _ = writeln!(g, "tool_call: {}", alts.join(" | "));
         for (i, tool) in tools.iter().enumerate() {
-            let schema_str =
-                serde_json::to_string(&tool.parameters).unwrap_or_else(|_| "{}".to_string());
             let head = lark_literal(&tool.name);
             let _ = writeln!(
                 g,
-                "call_{i}: mistral_open {head} call_id_opt? \"[ARGS]\" args_{i}\nargs_{i}: %json {schema_str}"
+                "call_{i}: mistral_open {head} call_id_opt? \"[ARGS]\" args_{i}"
             );
+            write_json_args(&mut g, &i.to_string(), &tool.parameters);
         }
     } else {
         let open_esc = escape_lark_regex_literal("[TOOL_CALLS]");
@@ -560,13 +559,9 @@ fn build_mistral5_lark(
         let alts: Vec<String> = (0..tools.len()).map(|i| format!("tail_{i}")).collect();
         let _ = writeln!(g, "tool_call_tail: {}", alts.join(" | "));
         for (i, tool) in tools.iter().enumerate() {
-            let schema_str =
-                serde_json::to_string(&tool.parameters).unwrap_or_else(|_| "{}".to_string());
             let head = lark_literal(&tool.name);
-            let _ = writeln!(
-                g,
-                "tail_{i}: {head} call_id_opt? \"[ARGS]\" args_{i}\nargs_{i}: %json {schema_str}"
-            );
+            let _ = writeln!(g, "tail_{i}: {head} call_id_opt? \"[ARGS]\" args_{i}");
+            write_json_args(&mut g, &i.to_string(), &tool.parameters);
         }
     }
 

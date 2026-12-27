@@ -81,6 +81,10 @@ pub struct PrefixStateBudget {
     pub host_bytes_per_slot: u64,
     /// Planned L1 GPU hot prefix state slots.
     pub l1_gpu_slots: usize,
+    /// `true` once `SM70ExecutionPlan::resolve` explicitly evaluated `l1_gpu_slots` (so a genuine
+    /// tight-VRAM `0` is never mistaken for an unplanned synthetic test struct).
+    #[serde(default)]
+    pub l1_gpu_slots_resolved: bool,
     /// Planned L2 CPU warm prefix state slots (lazy chunk-pinned in `HostStateSlab`).
     pub l2_host_slots: usize,
     /// Hard byte ceiling per rank for `HostStateSlab` (always `l2_host_slots * host_bytes_per_slot`).
@@ -362,6 +366,12 @@ pub fn estimate_prefix_state_slot_bytes(
                 let ring_bytes = local_layers.saturating_mul(144 * 512 * 2);
                 let c2_bytes = local_layers.saturating_mul(2 * 512 * 4);
                 let slot = ring_bytes.saturating_add(c2_bytes);
+                (kind, slot, slot)
+            }
+            ModelFamily::GlmLoop => {
+                // Cycle-1 128-token 576-dim FP16 SWA ring per local loop layer (max 16 on Stage 1).
+                let max_loop = model_cfg.glm_loop.loop_layers.clamp(1, 16) as u64;
+                let slot = max_loop.saturating_mul(144 * 576 * 2);
                 (kind, slot, slot)
             }
             ModelFamily::Mistral5 => {

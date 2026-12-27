@@ -13,9 +13,14 @@ mod hermes;
 #[cfg(test)]
 mod hermes_tests;
 mod hermes_xml;
+mod inkling;
 mod mistral_tools;
 pub(crate) mod muse_glimmer;
 pub mod reasoning;
+#[cfg(test)]
+mod stream_contract_tests;
+mod stream_json;
+mod stream_kv;
 #[cfg(test)]
 mod stream_regression_tests;
 pub mod tool_schema;
@@ -117,7 +122,7 @@ impl ParserFamily {
             "gemma" | "gemma4" => Some(Self::Gemma4),
             "mistral" | "mistral5" | "nemochonk" | "tekken" => Some(Self::Mistral5),
             "muse_glimmer" | "muse-glimmer" | "museglimmer" | "atem" => Some(Self::MuseGlimmer),
-            "glm" | "glm4" | "glm45" | "glm47" | "glm5" => Some(Self::Glm),
+            "glm" | "glm4" | "glm45" | "glm47" | "glm5" | "glm54" | "glm_loop" => Some(Self::Glm),
             "generic" | "default" => Some(Self::Generic),
             _ => None,
         }

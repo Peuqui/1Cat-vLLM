@@ -4,11 +4,14 @@
 #include "runtime/internal.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <thread>
 #include <unordered_map>
 
 namespace {
@@ -21,6 +24,51 @@ constexpr bool is_power_of_two(size_t x) noexcept {
 
 constexpr size_t align_up(size_t val, size_t alignment) noexcept {
   return (val + (alignment - 1)) & ~(alignment - 1);
+}
+
+// The driver ends a copy to ordinary (pageable) memory inside the call, under a
+// lock that cudaMalloc and cudaFree take as well and that a launch holds while
+// it waits for room in its queue: one lock for each GPU, and with some drivers
+// (seen on 575.57.08) one for the whole process. Ranks of an exchange must not
+// meet there: the peer that a waiting launch or copy needs may be the one that
+// wants the lock now. Copies to page-locked memory don't take it, so the driver
+// is only asked for those: the result goes to page-locked memory of the stream,
+// is waited for out here, and goes on from there.
+bool is_ordinary_memory(const void* p, cudaError_t* err) {
+  cudaPointerAttributes host{};
+  *err = cudaPointerGetAttributes(&host, p);
+  return *err == cudaSuccess && host.type == cudaMemoryTypeUnregistered;
+}
+
+cudaError_t wait_outside_driver(cudaStream_t stream) {
+  using Clock = std::chrono::steady_clock;
+  const Clock::time_point start = Clock::now();
+  cudaError_t err;
+  while ((err = cudaStreamQuery(stream)) == cudaErrorNotReady) {
+    // A round ends within this time. What takes longer can wait a little more
+    // for the sake of the CPU.
+    if (Clock::now() - start < std::chrono::milliseconds(20)) {
+      std::this_thread::yield();
+    } else {
+      std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+  }
+  return err;
+}
+
+cudaError_t copy_to_ordinary_memory(void* dst, const void* src, size_t nbytes,
+                                    OnecatStreamImpl& s) {
+  const std::lock_guard<std::mutex> one_at_a_time(s.to_host_mu);
+  for (size_t at = 0; at < nbytes; at += onecat::detail::kToHostBytes) {
+    const size_t part = std::min(nbytes - at, onecat::detail::kToHostBytes);
+    cudaError_t err =
+        cudaMemcpyAsync(s.to_host, static_cast<const char*>(src) + at, part,
+                        cudaMemcpyDeviceToHost, s.stream);
+    if (err == cudaSuccess) err = wait_outside_driver(s.stream);
+    if (err != cudaSuccess) return err;
+    std::memcpy(static_cast<char*>(dst) + at, s.to_host, part);
+  }
+  return cudaSuccess;
 }
 
 struct LiveBlock {
@@ -156,9 +204,25 @@ OnecatStatus onecat_memcpy_d2h_async(void* dst_host, const void* src_dev,
   }
   onecat::detail::ScopedDevice sd(onecat::detail::unwrap_stream_device(stream));
   ONECAT_CUDA_CHECK(sd.err);
-  ONECAT_CUDA_CHECK(cudaMemcpyAsync(dst_host, src_dev, nbytes,
-                                    cudaMemcpyDeviceToHost,
-                                    onecat::detail::unwrap_stream(stream)));
+  cudaStream_t cs = onecat::detail::unwrap_stream(stream);
+  // A copy that is being recorded doesn't run yet.
+  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+  ONECAT_CUDA_CHECK(cudaStreamIsCapturing(cs, &capture));
+  cudaError_t err = cudaSuccess;
+  if (capture == cudaStreamCaptureStatusNone &&
+      is_ordinary_memory(dst_host, &err)) {
+    if (stream != nullptr && stream->to_host != nullptr) {
+      ONECAT_CUDA_CHECK(
+          copy_to_ordinary_memory(dst_host, src_dev, nbytes, *stream));
+      return ONECAT_OK;
+    }
+    // The default stream has no such memory. Its copy doesn't wait for the GPU
+    // inside the call at least.
+    err = wait_outside_driver(cs);
+  }
+  ONECAT_CUDA_CHECK(err);
+  ONECAT_CUDA_CHECK(
+      cudaMemcpyAsync(dst_host, src_dev, nbytes, cudaMemcpyDeviceToHost, cs));
   return ONECAT_OK;
 }
 
