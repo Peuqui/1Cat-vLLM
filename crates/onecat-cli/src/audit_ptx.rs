@@ -45,6 +45,9 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     // of 32 heads.
     "mla_index_score_mode",
     "mla_index_score_int8_h4",
+    // The KDA chunk recurrence keeps the 128 x 32 state slice in registers like gdn_chunk; the prep
+    // kernel of the same file (kda_chunk_prep) stays under the default ceiling.
+    "kda_chunk_recurrent",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

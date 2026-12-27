@@ -186,6 +186,9 @@ struct KdaReplayArgs {
   ReplayLayout layout;
 };
 
+// kAfterChunks: the step runs behind the chunked prefill (OnecatKdaRecurrentDesc::chunk_tokens). A
+// step without it keeps the code of a kernel that knows no chunks.
+template <bool kAfterChunks>
 __global__ __launch_bounds__(kWarpsPerBlock* kLanes) void kda_recurrent_kernel(
     const __half* __restrict__ qkv, const __half* __restrict__ g_raw,
     const __half* __restrict__ beta_raw, const float* __restrict__ a_log,
@@ -193,7 +196,7 @@ __global__ __launch_bounds__(kWarpsPerBlock* kLanes) void kda_recurrent_kernel(
     const int32_t* __restrict__ state_slots,
     const int32_t* __restrict__ query_start_loc, float* __restrict__ output,
     int32_t num_heads, int64_t qkv_row_stride, int64_t beta_row_stride,
-    float lower_bound, float scale) {
+    float lower_bound, float scale, int32_t chunk_tokens) {
   const int seq = blockIdx.z;
   const int head = blockIdx.y;
   const int lane = threadIdx.x & (kLanes - 1);
@@ -202,8 +205,19 @@ __global__ __launch_bounds__(kWarpsPerBlock* kLanes) void kda_recurrent_kernel(
   if (slot < 0) {
     return;
   }
-  const int64_t t_begin = query_start_loc[seq];
+  int64_t t_begin = query_start_loc[seq];
   const int64_t t_end = query_start_loc[seq + 1];
+  if constexpr (kAfterChunks) {
+    // Of a sequence the chunk kernel took (ONECAT_KDA_CHUNK_MIN_CHUNKS full chunks or more) only the
+    // tokens behind its last full chunk, and nothing where the chunks took them all.
+    const int64_t full_chunks = (t_end - t_begin) / chunk_tokens;
+    if (full_chunks >= ONECAT_KDA_CHUNK_MIN_CHUNKS) {
+      t_begin += full_chunks * chunk_tokens;
+    }
+    if (t_begin == t_end) {
+      return;
+    }
+  }
   const int64_t hd = static_cast<int64_t>(num_heads) * kHeadDim;
   const int row0 = blockIdx.x * kRowsPerBlock + warp * kRowsPerWarp;
 
@@ -472,6 +486,13 @@ OnecatStatus onecat_kda_recurrent_forward(const OnecatKdaRecurrentDesc* desc,
         "positive replay_capacity");
     return ONECAT_ERR_INVALID_ARG;
   }
+  if ((desc->chunk_tokens != 0 && desc->chunk_tokens != ONECAT_KDA_CHUNK_TOKENS) ||
+      (verify && desc->chunk_tokens != 0)) {
+    onecat::detail::set_last_error(
+        "onecat_kda_recurrent_forward: chunk_tokens must be 0 or ONECAT_KDA_CHUNK_TOKENS, and 0 in a "
+        "verify step (the chunked prefill records nothing to replay)");
+    return ONECAT_ERR_INVALID_ARG;
+  }
   // A verify step without tokens still replays (the flush before a non-verify step).
   if (desc->num_seqs == 0 || (desc->num_tokens == 0 && !verify)) {
     return ONECAT_OK;
@@ -538,8 +559,8 @@ OnecatStatus onecat_kda_recurrent_forward(const OnecatKdaRecurrentDesc* desc,
         desc->query_start_loc, static_cast<float*>(desc->output),
         desc->num_heads, desc->qkv_row_stride, desc->beta_row_stride,
         desc->lower_bound, desc->scale, replay);
-  } else {
-    kda_recurrent_kernel<<<grid, kWarpsPerBlock * kLanes, 0, cu_stream>>>(
+  } else if (desc->chunk_tokens > 0) {
+    kda_recurrent_kernel<true><<<grid, kWarpsPerBlock * kLanes, 0, cu_stream>>>(
         static_cast<const __half*>(desc->qkv),
         static_cast<const __half*>(desc->g_raw),
         static_cast<const __half*>(desc->beta_raw),
@@ -548,7 +569,18 @@ OnecatStatus onecat_kda_recurrent_forward(const OnecatKdaRecurrentDesc* desc,
         static_cast<float*>(desc->ssm_state), desc->state_slots,
         desc->query_start_loc, static_cast<float*>(desc->output),
         desc->num_heads, desc->qkv_row_stride, desc->beta_row_stride,
-        desc->lower_bound, desc->scale);
+        desc->lower_bound, desc->scale, desc->chunk_tokens);
+  } else {
+    kda_recurrent_kernel<false><<<grid, kWarpsPerBlock * kLanes, 0, cu_stream>>>(
+        static_cast<const __half*>(desc->qkv),
+        static_cast<const __half*>(desc->g_raw),
+        static_cast<const __half*>(desc->beta_raw),
+        static_cast<const float*>(desc->a_log),
+        static_cast<const float*>(desc->dt_bias),
+        static_cast<float*>(desc->ssm_state), desc->state_slots,
+        desc->query_start_loc, static_cast<float*>(desc->output),
+        desc->num_heads, desc->qkv_row_stride, desc->beta_row_stride,
+        desc->lower_bound, desc->scale, desc->chunk_tokens);
   }
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_kda_recurrent_forward");

@@ -173,9 +173,14 @@ __device__ __forceinline__ void slice_q_scale(const float (*warp_max)[4],
                   fmaxf(warp_max[2][quad], warp_max[3][quad])),
             fmaxf(fmaxf(warp_max[4][quad], warp_max[5][quad]),
                   fmaxf(warp_max[6][quad], warp_max[7][quad])));
-  sc = (qm > 1e-30f) ? (qm * (1.0f / 64.0f)) : 0.0f;
-  inv_sc = (qm > 1e-30f) ? (64.0f / qm) : 0.0f;
-  has_h = (__any_sync(0xFFFFFFFFu, qm > 1e-30f) != 0);
+  // Only an empty slice is skipped. fmaxf drops a NaN next to a number, so the maximum is NaN only
+  // for a slice of NaNs: that one is not empty, and any scale keeps its values NaN. A slice of NaNs and
+  // zeros still counts as empty.
+  const bool used = !(qm <= 1e-30f);
+  const float magnitude = (qm > 1e-30f) ? qm : 64.0f;
+  sc = used ? (magnitude * (1.0f / 64.0f)) : 0.0f;
+  inv_sc = used ? (64.0f / magnitude) : 0.0f;
+  has_h = (__any_sync(0xFFFFFFFFu, used) != 0);
 }
 
 }  // namespace onecat::chunk_wy
