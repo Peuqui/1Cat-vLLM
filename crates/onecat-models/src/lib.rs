@@ -9,6 +9,7 @@ pub mod glm_loop;
 pub mod inkling2;
 mod linear_weight;
 pub mod llama_qwen;
+pub mod looped_pp;
 pub mod mistral5;
 pub mod muse_glimmer;
 pub mod qwen35_dense;
@@ -36,6 +37,10 @@ pub use glm_loop::GlmLoopRank;
 pub use inkling2::Inkling2Rank;
 pub use linear_weight::LinearWeight;
 pub use llama_qwen::LlamaQwenRank;
+pub use looped_pp::{
+    LOOPED_PP_PASS_B_GRAPH_BIT, LoopedAltIoShape, LoopedExecEnv, LoopedPpConfig, LoopedPpPass,
+    LoopedPpStage, LoopedPpStageInfo, LoopedSpecVerifyCommit, init_looped_pp_stage,
+};
 pub use mistral5::Mistral5Rank;
 pub use muse_glimmer::MuseGlimmerRank;
 pub use qwen4_moe::{PleWarmupSnapshot, Qwen4MoeRank, ple_warmup_status};
@@ -265,6 +270,12 @@ pub trait ModelRunner: Send {
     /// Whether this runner actually loaded an executable vision tower / multimodal embedder.
     fn has_vision_tower(&self) -> bool {
         false
+    }
+
+    /// Bytes currently retained in lazy runtime vision scratch buffers (used to avoid double-counting
+    /// the post-KV vision headroom when gating lazy CUDA Graph capture).
+    fn vision_workspace_retained_bytes(&self) -> usize {
+        0
     }
 
     /// Number of speculative MTP draft tokens per round (0 when disabled).

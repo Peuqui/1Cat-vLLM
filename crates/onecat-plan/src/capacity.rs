@@ -34,9 +34,11 @@ pub struct VramBudget {
     pub kv_capacity_tokens: usize,
 }
 
-/// Conservative post-KV physical VRAM reserve for lazy `VisionWorkspace` scratch (`384 MiB`)
-/// when a checkpoint packs multimodal `VisionTower` weights. Text-only packs reserve `0 B`.
-pub const VISION_WORKSPACE_HEADROOM_BYTES: usize = 384 * 1024 * 1024;
+/// Conservative post-KV physical VRAM reserve for lazy `VisionWorkspace` scratch (`768 MiB`)
+/// when a checkpoint packs multimodal `VisionTower` weights. Sized to cover a full
+/// `MAX_VIT_SUBBATCH_MERGED_TOKENS` (4,096 merged tokens / 16,384 patches, ~653 MiB on Qwen4-VL)
+/// plus concurrent scatter embeds and allocator headroom. Text-only packs reserve `0 B`.
+pub const VISION_WORKSPACE_HEADROOM_BYTES: usize = 768 * 1024 * 1024;
 
 /// Physical VRAM bytes required for a DFlash2 FP32 RoPE cos/sin table allocated after KV arena
 /// sizing (`(max_context.max(4096) + 16) * df_head_dim * 4`, e.g. `512 MiB` at 1M context).
@@ -349,8 +351,13 @@ impl SM70ExecutionPlan {
             )
         });
         let ver = env!("CARGO_PKG_VERSION");
+        let arch = if self.sm_version.is_empty() {
+            "SM70".to_string()
+        } else {
+            self.sm_version.replace('_', "").to_ascii_uppercase()
+        };
         format!(
-            "=== 1Cat-vLLM {ver} SM70 Execution Plan ===\n\
+            "=== 1Cat-vLLM {ver} {arch} Execution Plan ===\n\
              [1] Model      : {} ({}, quant={})\n\
              [2] Hardware   : {}x {} ({}, min_sm_clk={} MHz, nvlink_mesh={})\n\
              [3] Parallel   : TP={} PP={}{dcp_str} devices={:?}\n\
@@ -646,7 +653,11 @@ mod tests {
         );
         let h_1m = super::post_kv_aux_headroom_bytes(1_048_576, Some(128), true);
         let h_256k = super::post_kv_aux_headroom_bytes(262_144, Some(128), true);
-        assert_eq!(h_1m, (1_048_576 + 16) * 128 * 4 + 384 * mib);
+        assert_eq!(
+            h_1m,
+            (1_048_576 + 16) * 128 * 4 + super::VISION_WORKSPACE_HEADROOM_BYTES
+        );
+        assert_eq!(super::VISION_WORKSPACE_HEADROOM_BYTES, 768 * mib);
         assert!(h_1m > h_256k + 380 * mib);
     }
 }
