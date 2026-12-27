@@ -217,7 +217,7 @@ struct VoltaLane {
   __device__ int key_slot() const { return qp * 8 + r; }
 };
 
-// Head sum of one 8-head tile for one key per lane: relu(c) * w over the lane's two head rows, then
+// Head sum over the 8 staged head rows for one key per lane: relu(c) * w over the lane's two head rows, then
 // the sum over the quad pair's other head rows (lane bits 0 and 4). The sums of the four keys
 // col_a + {0, 1, 4, 5} are exchanged so that every lane finishes one of them (3 shuffles instead
 // of an all-reduce of 4 values with 8). The additions are the ones of the all-reduce, in the same
@@ -254,17 +254,13 @@ __device__ __forceinline__ float head_sum_scatter(const float (&c)[8], float w0,
 //    tile stay in registers (one key per lane, B operand of m8n8k4, dequantised straight from
 //    the INT8 cache) for all rows of the tile; Q of a row is staged once per CTA in shared memory
 //    (A operand).
-//    The CTAs resident per SM bound the registers of a thread (mode_a_grouped_ctas_per_sm): with 4
-//    and 8 heads four CTAs fit (at most 128 registers), with 32 heads three (at most 168), whose 64
-//    key and 32 accumulator registers are fixed. The Q staging and the A fragments are addressed
-//    from one register each to leave the rest for fragments loaded ahead of their MMA.
+//    For 8 and 4 heads. Four CTAs are resident per SM (at most 128 registers per thread). The Q
+//    staging and the A fragments are addressed from one register each.
 //    Supports q_is_ag_layout: 0=flat, 1=separate AG Q/W, 2=packed Q+W AG.
 // ============================================================================
 
-constexpr int mode_a_grouped_ctas_per_sm(int heads) { return heads == 32 ? 3 : 4; }
-
 template <int kH, bool EmitBlkMax>
-__global__ __launch_bounds__(kKeyTile, mode_a_grouped_ctas_per_sm(kH)) void
+__global__ __launch_bounds__(kKeyTile, 4) void
 mla_index_score_int8_mode_a_grouped_kernel(
     const __half* __restrict__ q_idx_fp16,
     const int8_t* __restrict__ k_idx_cache_i8,
@@ -280,11 +276,9 @@ mla_index_score_int8_mode_a_grouped_kernel(
     int32_t score_stride, int32_t dcp_size, int32_t dcp_mask, int32_t dcp_shift,
     int32_t dcp_rank, int32_t virtual_dummy_block, int32_t phys_dummy_block,
     int32_t q_layout, int32_t t_tile) {
-  static_assert(kH == 32 || kH == 8 || kH == 4, "kH must be 32, 8, or 4");
-  constexpr int kNT = (kH + 7) / 8;                // 8-head tiles
-  constexpr int kQRows = kNT * 8;                  // staged head rows (4 heads: 4 zero rows)
+  static_assert(kH == 8 || kH == 4, "kH must be 8 or 4");
+  constexpr int kQRows = 8;                        // staged head rows (4 heads: 4 zero rows)
   constexpr int kChunks = kHeadDim / 8;            // 16-byte chunks (8 halves) of a Q row
-  constexpr int kStage = (kH >= 8) ? kH * kChunks / kKeyTile : 1;  // Q chunks a thread stages
   // Chunks between the staged rows of two heads: one more than a row holds, so that the same chunk
   // of the 8 head rows a lane group reads per k-step falls on 8 different bank groups (272 bytes
   // apart, 16 modulo the 128 bytes of the banks) and a lane reads all of it at constant offsets
@@ -310,18 +304,16 @@ mla_index_score_int8_mode_a_grouped_kernel(
   const QwLayout<kH> lay(num_rows, dcp_size, q_layout);
   const __half neg_inf = idx_neg_inf_half();
 
-  // Q staging: the thread stages chunk c0 of the heads h0 + 8 u (u < kStage). h0 < 8 and the heads
-  // of a rank block are a power of two, so head h0 + 8 u lies q_head(8 u) behind head h0 in the
-  // source and 8 u rows behind it in the buffer: the thread keeps one source and one destination
-  // offset in registers, not kStage of each. With 4 heads only the threads of heads 0..3 stage.
-  static_assert(kKeyTile == 8 * kChunks, "a thread stages one chunk of every eighth head");
+  // Q staging: thread tid stages chunk c0 of head h0. With 4 heads only the threads of heads 0..3
+  // stage.
+  static_assert(kKeyTile == 8 * kChunks, "a thread stages one chunk of one head");
   const int h0 = tid / kChunks, c0 = tid % kChunks;
   const bool stages_q = (h0 < kH);
   const int64_t q_src0 = stages_q ? lay.q_head(h0) + 8 * c0 : 0;
   const int q_dst0 = h0 * kRowChunks + c0;
   // The weight of head tid is staged by thread tid (kH <= kKeyTile).
   const int64_t w_src = (tid < kH) ? lay.w_head(tid) : 0;
-  // A fragments of the lane: chunk m of head row nt * 8 + r.
+  // A fragments of the lane: chunk m of head row r.
   const int a_base = geo.r * kRowChunks;
   if constexpr (kH < 8) {
     // The padding head rows 4..7 of both buffers are zero Q with zero weight for the whole launch.
@@ -363,17 +355,12 @@ mla_index_score_int8_mode_a_grouped_kernel(
 
   // The staged Q chunks and weight of the next row are fetched while the tensor cores work on this
   // one.
-  uint4 q_pre[kStage];
+  uint4 q_pre;
   float w_pre = 0.0f;
   int32_t q_pre_row = -1;
   auto fetch_row = [&](int32_t row) {
     const __half* q_tok = q_idx_fp16 + static_cast<int64_t>(row) * lay.q_tok_stride;
-    if (stages_q) {
-#pragma unroll
-      for (int u = 0; u < kStage; ++u) {
-        q_pre[u] = __ldg(reinterpret_cast<const uint4*>(q_tok + q_src0 + lay.q_head(8 * u)));
-      }
-    }
+    if (stages_q) q_pre = __ldg(reinterpret_cast<const uint4*>(q_tok + q_src0));
     if (tid < kH) {
       w_pre = __ldg(q_weights_fp32 + static_cast<int64_t>(row) * lay.w_tok_stride + w_src);
     }
@@ -384,38 +371,23 @@ mla_index_score_int8_mode_a_grouped_kernel(
     uint4* qb = qs[q_buf];
     float* wb = ws[q_buf];
     if (q_pre_row != row) fetch_row(row);
-    if (stages_q) {
-#pragma unroll
-      for (int u = 0; u < kStage; ++u) qb[q_dst0 + u * 8 * kRowChunks] = q_pre[u];
-    }
+    if (stages_q) qb[q_dst0] = q_pre;
     if (tid < kH) wb[tid] = w_pre;
     __syncthreads();
     if (next_row >= 0) fetch_row(next_row);
 
-    float acc[kNT][8];
+    float acc[8];
 #pragma unroll
-    for (int nt = 0; nt < kNT; ++nt)
-#pragma unroll
-      for (int e = 0; e < 8; ++e) acc[nt][e] = 0.0f;
+    for (int e = 0; e < 8; ++e) acc[e] = 0.0f;
 #pragma unroll
     for (int m = 0; m < kChunks; ++m) {
-#pragma unroll
-      for (int nt = 0; nt < kNT; ++nt) {
-        const uint4 a = qb[a_base + m + nt * 8 * kRowChunks];
-        MLA_IDX4_MMA_8N8K4(acc[nt], a.x, a.y, kb[m].x, kb[m].y);
-        MLA_IDX4_MMA_8N8K4(acc[nt], a.z, a.w, kb[m].z, kb[m].w);
-      }
+      const uint4 a = qb[a_base + m];
+      MLA_IDX4_MMA_8N8K4(acc, a.x, a.y, kb[m].x, kb[m].y);
+      MLA_IDX4_MMA_8N8K4(acc, a.z, a.w, kb[m].z, kb[m].w);
     }
     q_buf ^= 1;
 
-    float part[kNT];
-#pragma unroll
-    for (int nt = 0; nt < kNT; ++nt) {
-      part[nt] = head_sum_scatter<kH>(acc[nt], wb[nt * 8 + geo.row_a],
-                                      wb[nt * 8 + geo.row_a + 2], geo);
-    }
-    float tot = part[0];
-    if constexpr (kNT == 4) tot += part[1] + part[2] + part[3];
+    const float tot = head_sum_scatter<kH>(acc, wb[geo.row_a], wb[geo.row_a + 2], geo);
 
     const bool ok = (gcol_out >= 0) && (gcol_out < vis);
     const __half hv = ok ? __float2half_rn(tot) : neg_inf;
@@ -442,15 +414,20 @@ mla_index_score_int8_mode_a_grouped_kernel(
 }
 
 // Grid: at most 64 rows take a CTA column per 128 keys (512 beyond 656), longer steps at most 640.
-// A CTA row takes about one sequence (the mean number of rows), so that it loads one key tile per
-// column tile and batches of equal short sequences leave no CTA row partly empty. Longer sequences
-// are cut into several CTA rows: more CTAs even out the SMs better than the extra key loads cost,
-// with 32 heads (more work per row) at fewer rows than with 8 and 4.
+// A CTA row takes `num_rows / num_seqs` rows (rounded up, at most 32): about one sequence when the
+// call holds the whole step, so that it loads one key tile per column tile and batches of equal short
+// sequences leave no CTA row partly empty. Longer sequences are cut into several CTA rows: more CTAs
+// even out the SMs better than the extra key loads cost.
+// `num_seqs` counts the sequences of the step, of which a chunk holds only some, so the quotient can
+// be far below the rows a chunk has per sequence. Above 64 rows a CTA row therefore takes at least 4:
+// with 2 rows the key loads of a long context made the kernel slower than the general one. Up to 64
+// rows the general kernel splits by the same quotient.
 inline void launch_mla_index_mode_a_grouped(const OnecatMlaIndexInt8Desc* desc, int32_t dcp_size,
                                             int32_t dcp_mask, int32_t dcp_shift, int32_t q_layout,
                                             cudaStream_t stream) {
   const int32_t rows_per_seq = (desc->num_rows + desc->num_seqs - 1) / desc->num_seqs;
-  const int32_t t_tile = std::min<int32_t>(desc->idx_heads == 32 ? 16 : 32, rows_per_seq);
+  const int32_t min_rows = (desc->num_rows > 64) ? 4 : 1;
+  const int32_t t_tile = std::min<int32_t>(32, std::max<int32_t>(min_rows, rows_per_seq));
   const int32_t max_gx = std::max<int32_t>(1, (desc->score_stride + kKeyTile - 1) / kKeyTile);
   const int32_t gx = (desc->num_rows <= 64) ? ((max_gx <= 656) ? max_gx : 512)
                                             : std::min<int32_t>(max_gx, 640);
@@ -475,10 +452,7 @@ inline void launch_mla_index_mode_a_grouped(const OnecatMlaIndexInt8Desc* desc, 
       launch(without_bm);
     }
   };
-  if (desc->idx_heads == 32) {
-    launch_heads(mla_index_score_int8_mode_a_grouped_kernel<32, true>,
-                 mla_index_score_int8_mode_a_grouped_kernel<32, false>);
-  } else if (desc->idx_heads == 8) {
+  if (desc->idx_heads == 8) {
     launch_heads(mla_index_score_int8_mode_a_grouped_kernel<8, true>,
                  mla_index_score_int8_mode_a_grouped_kernel<8, false>);
   } else {

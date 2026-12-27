@@ -1142,38 +1142,21 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
         desc->phys_dummy_block, q_layout, t_tile);
   };
   auto* bm_h = static_cast<__half*>(desc->out_blk_max_fp16);
-  const bool pf_align_ok =
-      ((reinterpret_cast<uintptr_t>(desc->q_idx_fp16) & 15u) == 0u) &&
-      ((reinterpret_cast<uintptr_t>(desc->q_weights_fp32) & 15u) == 0u);
-  const bool pf_q_ok =
-      pf_align_ok &&
-      (q_layout == 0 || dcp_size <= 1 || (q_layout == 1 && dcp_size == 4));
-  const bool pf_p_ok = (desc->page_size_comp == 16) ||
-                       (desc->page_size_comp == 8 && !emit_bm);
-  const bool pf_shape_ok =
-      (desc->num_rows > 64) ||
-      (!emit_bm && desc->page_size_comp == 16 &&
-       (q_layout == 0 || dcp_size <= 1) && desc->num_rows > 32 &&
-       desc->num_rows > desc->num_seqs);
-  const bool prefill_h32 = pf_q_ok && pf_p_ok && pf_shape_ok;
-  // The regrouped scorer writes the bytes of the general one and takes the steps where it was not
-  // slower than the scorer it replaces.
-  //   32 heads, more than 64 rows. The prefill scorer cuts the rows into CTAs of 8 and loads the
-  //   keys again for every sequence in them: with fewer than 8 rows per sequence on average most of
-  //   that work is key loads. The general scorer keeps many short sequences (at most 2 rows each)
-  //   of a long context.
-  //   8 heads: all steps. 4 heads: all but a decode step with blk_max, at most one row per sequence
-  //   and a short context on this rank.
-  const bool grouped_h32 =
-      desc->num_rows > 64 &&
-      (prefill_h32 ? desc->num_rows < 8 * desc->num_seqs
-                   : (desc->num_rows > 2 * desc->num_seqs || desc->max_comp_len <= 32768));
-  const bool short_decode_h4 = emit_bm && desc->num_rows <= desc->num_seqs &&
-                               desc->max_comp_len / dcp_size <= 4096;
-  if (desc->idx_heads == 32 ? grouped_h32 : !(desc->idx_heads == 4 && short_decode_h4)) {
-    launch_mla_index_mode_a_grouped(desc, dcp_size, dcp_mask, dcp_shift, q_layout, cu_stream);
-  } else if (desc->idx_heads == 32) {
-    if (prefill_h32) {
+  if (desc->idx_heads == 32) {
+    const bool pf_align_ok =
+        ((reinterpret_cast<uintptr_t>(desc->q_idx_fp16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(desc->q_weights_fp32) & 15u) == 0u);
+    const bool pf_q_ok =
+        pf_align_ok &&
+        (q_layout == 0 || dcp_size <= 1 || (q_layout == 1 && dcp_size == 4));
+    const bool pf_p_ok = (desc->page_size_comp == 16) ||
+                         (desc->page_size_comp == 8 && !emit_bm);
+    const bool pf_shape_ok =
+        (desc->num_rows > 64) ||
+        (!emit_bm && desc->page_size_comp == 16 &&
+         (q_layout == 0 || dcp_size <= 1) && desc->num_rows > 32 &&
+         desc->num_rows > desc->num_seqs);
+    if (pf_q_ok && pf_p_ok && pf_shape_ok) {
       launch_mla_index_prefill_p16_h32(desc, est_owned_tiles, dcp_size,
                                        dcp_mask, dcp_shift, q_layout, emit_bm,
                                        cu_stream);
@@ -1187,7 +1170,18 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
       launch_a(mla_index_score_int8_mode_a_kernel<32, false>, nullptr);
     }
   } else {
-    launch_a(mla_index_score_int8_mode_a_kernel<4, true>, bm_h);
+    // The regrouped scorer (`mla_indexer_v4_grouped.cuh`) writes the bytes of the general one and
+    // takes all 8- and 4-head steps but one kind: 4 heads with blk_max, at most as many rows as
+    // sequences and a short context on this rank. A caller may hand over a chunk of a step:
+    // `num_rows` counts the rows of the chunk, `num_seqs` the sequences of the whole step.
+    const bool short_decode_h4 = desc->idx_heads == 4 && emit_bm &&
+                                 desc->num_rows <= desc->num_seqs &&
+                                 desc->max_comp_len / dcp_size <= 4096;
+    if (short_decode_h4) {
+      launch_a(mla_index_score_int8_mode_a_kernel<4, true>, bm_h);
+    } else {
+      launch_mla_index_mode_a_grouped(desc, dcp_size, dcp_mask, dcp_shift, q_layout, cu_stream);
+    }
   }
   return onecat::detail::check_cuda(
       cudaGetLastError(), "onecat_attn_mla_index_score_int8_dcp(mode_a)");

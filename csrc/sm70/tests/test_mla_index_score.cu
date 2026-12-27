@@ -6,7 +6,8 @@
 // `out_blk_max_fp16`) with a host reference of the contract:
 //   * Mode A and Mode B, 32, 8 and 4 heads, ratios 1/2, flat, all-gathered and packed Q/W
 //     layouts, DCP sharding (owned blocks, physical = virtual >> shift), the dummy block, several
-//     sequences, rows with a negative sequence or position, decode steps of 1 to 4 rows of one
+//     sequences, chunks of a longer step (`num_seqs` larger than the sequences with rows), rows
+//     with a negative sequence or position, decode steps of 1 to 4 rows of one
 //     sequence, steps of more than 64 rows (one sequence, many, and many of one or two rows), more
 //     rows than the grid has CTA rows, score_stride that is not a multiple of the 128-column tile
 //     or of 8, Mode B pages that are not a power of two and more candidates per CTA than one
@@ -31,6 +32,8 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -120,6 +123,9 @@ struct Spec {
   uint64_t seed;
   int tail_rows =
       0;  // > 0: the rows are the last `tail_rows` positions of every sequence
+  // Sequences of the step without rows in this call (a chunk of a longer step): `num_seqs` counts
+  // them.
+  int idle_seqs = 0;
 };
 
 enum class Kind : uint8_t { kUntouched, kNegInf, kScore };
@@ -476,14 +482,20 @@ void run_spec(const Ctx& c, const Spec& spec) {
   DevBuf d_q = upload(c, qw.q_halves);
   DevBuf d_w = qw.shared ? DevBuf() : upload(c, qw.w_floats);
   DevBuf d_codes = upload(c, p.codes), d_scales = upload(c, p.scales);
-  DevBuf d_bt = upload(c, p.block_table), d_seq = upload(c, p.row_seq), d_pos = upload(c, p.row_pos);
+  const size_t step_seqs = spec.lens.size() + static_cast<size_t>(spec.idle_seqs);
+  // The idle sequences come last and repeat the blocks of sequence 0: only the compaction reads them.
+  std::vector<int32_t> step_table = p.block_table;
+  for (int s = 0; s < spec.idle_seqs; ++s) {
+    step_table.insert(step_table.end(), p.block_table.begin(), p.block_table.begin() + p.max_blocks);
+  }
+  DevBuf d_bt = upload(c, step_table), d_seq = upload(c, p.row_seq), d_pos = upload(c, p.row_pos);
   DevBuf d_cand = spec.mode_b ? upload(c, p.cand) : DevBuf();
   const size_t cells = static_cast<size_t>(p.num_rows) * p.score_stride;
   const size_t blk_cells = static_cast<size_t>(p.num_rows) * (p.score_stride >> 3);
   const std::vector<uint16_t> poison(cells, kPoison), blk_poison(blk_cells, kPoison);
   DevBuf d_out = upload(c, poison), d_bm = upload(c, blk_poison);
-  DevBuf d_lb(c.sess, std::max<size_t>(1, spec.lens.size() * p.max_blocks) * 4);
-  DevBuf d_cnt(c.sess, spec.lens.size() * 4);
+  DevBuf d_lb(c.sess, std::max<size_t>(1, step_seqs * p.max_blocks) * 4);
+  DevBuf d_cnt(c.sess, step_seqs * 4);
 
   OnecatMlaIndexInt8Desc d{};
   d.q_idx_fp16 = d_q.ptr;
@@ -498,7 +510,7 @@ void run_spec(const Ctx& c, const Spec& spec) {
   d.out_blk_max_fp16 = spec.emit_bm ? d_bm.ptr : nullptr;
   d.out_owned_lb = spec.mode_b ? nullptr : static_cast<int32_t*>(d_lb.ptr);
   d.out_owned_counts = spec.mode_b ? nullptr : static_cast<int32_t*>(d_cnt.ptr);
-  d.num_seqs = static_cast<int32_t>(spec.lens.size());
+  d.num_seqs = static_cast<int32_t>(step_seqs);
   d.num_rows = p.num_rows;
   d.idx_heads = spec.heads;
   d.page_size_comp = spec.page;
@@ -547,13 +559,14 @@ void run_spec(const Ctx& c, const Spec& spec) {
               p.score_stride, bad, bm_bad, reuse_bad == 0 ? "same" : "DIFF", worst);
 }
 
-// Kernel and grid of the Mode A scorer follow the row count: with 32 heads up to 64 rows (decode) go
-// to the general kernel, more rows to the regrouped one. A row does not depend on the other rows, so
-// the first `rows` rows of a 65-row batch must hold the same bytes whatever the kernel and grid.
-// Checks 1, 2, 8 and 64 rows against the 65-row run of one sequence (ratio 2, rows the tail of the
-// sequence). The page size keeps 32 heads off main's prefill scorer, whose sums differ.
-void run_decode_grid(const Ctx& c, int len, int heads, int page) {
-  constexpr int kRatio = 2, kMaxRows = 65;
+// Kernel and grid of the Mode A scorer follow the row count and `num_seqs`, the sequences of the
+// step, of which a chunk holds only some. A row does not depend on the other rows, so the first
+// `rows` rows of a 128-row call must hold the same bytes whatever the kernel and grid. Checks 1, 2,
+// 8, 64, 65 and 128 rows of one sequence (ratio 2, rows the tail of the sequence), alone in the step
+// and, from 8 rows on, as a chunk of a step of 64 sequences, with 8 and 4 heads. The page sizes keep
+// 4 heads off the H=4 kernel, whose sums differ.
+void run_row_grid(const Ctx& c, int len, int heads, int page) {
+  constexpr int kRatio = 2, kMaxRows = 128, kStepSeqs = 64;
   const int block_size = page * kRatio;
   const int blocks = len / block_size;
   const int max_pools = blocks * page;
@@ -563,6 +576,9 @@ void run_decode_grid(const Ctx& c, int len, int heads, int page) {
   std::vector<int32_t> block_table(blocks);
   std::iota(block_table.begin(), block_table.end(), 0);
   std::shuffle(block_table.begin(), block_table.end(), rng);
+  // The other sequences of the step repeat the blocks of sequence 0: only the compaction reads them.
+  const std::vector<int32_t> one_table = block_table;
+  for (int s = 1; s < kStepSeqs; ++s) block_table.insert(block_table.end(), one_table.begin(), one_table.end());
   const size_t phys_rows = static_cast<size_t>(blocks) * page;
   std::vector<int8_t> codes(phys_rows * kDim);
   std::vector<float> scales(phys_rows * 2);
@@ -580,9 +596,12 @@ void run_decode_grid(const Ctx& c, int len, int heads, int page) {
   DevBuf d_q = upload(c, q), d_w = upload(c, w), d_codes = upload(c, codes);
   DevBuf d_scales = upload(c, scales), d_bt = upload(c, block_table);
   DevBuf d_seq = upload(c, row_seq), d_pos = upload(c, row_pos);
-  DevBuf d_lb(c.sess, static_cast<size_t>(blocks) * 4), d_cnt(c.sess, 4);
+  DevBuf d_lb(c.sess, static_cast<size_t>(blocks) * kStepSeqs * 4), d_cnt(c.sess, kStepSeqs * 4);
   std::vector<uint16_t> reference;
-  for (const int rows : {kMaxRows, 64, 8, 2, 1}) {
+  const std::vector<std::pair<int, int>> calls = {{kMaxRows, 1}, {65, 1}, {64, 1}, {8, 1}, {2, 1}, {1, 1},
+                                                  {kMaxRows, kStepSeqs}, {65, kStepSeqs},
+                                                  {64, kStepSeqs}, {8, kStepSeqs}};
+  for (const auto& [rows, step_seqs] : calls) {
     const size_t cells = static_cast<size_t>(rows) * stride;
     DevBuf d_out = upload(c, std::vector<uint16_t>(cells, kPoison));
     OnecatMlaIndexInt8Desc d{};
@@ -596,7 +615,7 @@ void run_decode_grid(const Ctx& c, int len, int heads, int page) {
     d.out_scores_fp16 = d_out.ptr;
     d.out_owned_lb = static_cast<int32_t*>(d_lb.ptr);
     d.out_owned_counts = static_cast<int32_t*>(d_cnt.ptr);
-    d.num_seqs = 1;
+    d.num_seqs = step_seqs;
     d.num_rows = rows;
     d.idx_heads = heads;
     d.page_size_comp = page;
@@ -611,15 +630,16 @@ void run_decode_grid(const Ctx& c, int len, int heads, int page) {
     MUST_OK(onecat_attn_mla_index_score_int8_dcp(c.sess, &d, c.stream));
     MUST_OK(onecat_stream_sync(c.stream));
     const std::vector<uint16_t> got = download<uint16_t>(c, d_out, cells);
-    if (rows == kMaxRows) {
+    if (reference.empty()) {
       reference = got;
       continue;
     }
     const bool same = std::memcmp(got.data(), reference.data(), cells * 2) == 0;
-    EXPECT(same, "decode grid: %d heads, %d rows at %d tokens differ from the first rows of the 65-row run",
-           heads, rows, len);
-    std::printf("[%s] decode grid %2d heads %2d rows, context %6d tokens, stride %6d: %s the 65-row run\n",
-                same ? "ok" : "FAIL", heads, rows, len, stride, same ? "bytes equal to" : "DIFFER from");
+    EXPECT(same, "row grid: %d heads, %d rows, %d sequences in the step, %d tokens differ from the first "
+                 "rows of the 128-row call", heads, rows, step_seqs, len);
+    std::printf("[%s] row grid %2d heads %3d rows, %2d sequences in the step, context %6d tokens, stride %6d: "
+                "%s the 128-row call\n",
+                same ? "ok" : "FAIL", heads, rows, step_seqs, len, stride, same ? "bytes equal to" : "DIFFER from");
   }
 }
 
@@ -682,11 +702,10 @@ Launch capture_scorer(const Ctx& c, const OnecatMlaIndexInt8Desc& d) {
   return out;
 }
 
-// Which Mode A scorer the entry point launches. 32 heads: the regrouped one takes more than 64 rows
-// that are not on the page-16 scorers (no blk_max, page 16, flat Q/W or one rank), unless there are
-// at most 2 rows per sequence on average and more than 32768 keys of context. 8 heads: always the
-// regrouped one. 4 heads: the regrouped one, except with blk_max, at most one row per sequence and
-// at most 4096 keys on this rank.
+// Which Mode A scorer the entry point launches. 32 heads: always one of main's. 8 heads: always the
+// regrouped one. 4 heads (where the H=4 kernel does not apply): the regrouped one, except with
+// blk_max, at most as many rows as `num_seqs` and at most 4096 keys on this rank. The CTA rows of the
+// regrouped kernel follow the rows per sequence of the step, with a floor of 4 above 64 rows.
 void run_kernel_choice(const Ctx& c) {
   struct Choice {
     int heads, dcp, q_layout, page, seqs, rows;
@@ -697,34 +716,18 @@ void run_kernel_choice(const Ctx& c) {
   constexpr Scorer R = Scorer::kRegrouped, G = Scorer::kGeneral, P = Scorer::kP16,
                    F = Scorer::kPrefill;
   const std::vector<Choice> choices = {
-      // The row limit with 32 heads, on a page only the general scorer takes.
+      // 32 heads never take the regrouped kernel: any row count, gathered and packed Q/W, long
+      // sequences and chunks of a step of many sequences.
       {32, 1, 0, 12, 1, 1, G, G, 0},
-      {32, 1, 0, 12, 1, 64, G, G, 0},
-      {32, 1, 0, 12, 1, 65, R, R, 5},
-      // Where main's prefill scorer applies a long sequence stays on it: page 16, page 8 without
-      // blk_max, flat Q/W or one rank, gathered Q/W of 4 ranks.
+      {32, 1, 0, 12, 1, 65, G, G, 0},
+      {32, 1, 0, 12, 35, 70, G, G, 0, 65536},
+      {32, 1, 0, 12, 64, 256, G, G, 0},
       {32, 1, 0, 16, 1, 32, G, P, 0},
-      {32, 1, 0, 16, 1, 64, G, F, 0},
       {32, 1, 0, 16, 1, 65, F, F, 0},
-      {32, 1, 0, 8, 1, 65, R, F, 5},
-      {32, 4, 0, 16, 1, 65, F, F, 0},
-      {32, 1, 1, 16, 1, 65, F, F, 0},
-      {32, 4, 1, 16, 1, 64, G, G, 0},
-      {32, 4, 1, 16, 1, 65, F, F, 0},
-      {32, 2, 1, 16, 1, 65, R, R, 5},
-      {32, 4, 2, 16, 1, 65, R, R, 5},
-      // There the rows per sequence decide (fewer than 8 on average), at any context length.
-      {32, 1, 0, 16, 10, 79, R, R, 10},
-      {32, 1, 0, 16, 10, 80, F, F, 0},
-      {32, 4, 1, 16, 10, 79, R, R, 10},
-      {32, 4, 1, 16, 10, 80, F, F, 0},
-      {32, 1, 0, 8, 10, 80, R, F, 10},
-      {32, 1, 0, 16, 35, 70, R, R, 35, 65536},
-      {32, 1, 0, 16, 64, 64, G, P, 0},
-      // Against the general scorer the context length decides on many short sequences.
-      {32, 1, 0, 12, 35, 70, R, R, 35, 32768},
-      {32, 1, 0, 12, 35, 70, G, G, 0, 32769},
-      {32, 1, 0, 12, 35, 71, R, R, 24, 65536},
+      {32, 1, 0, 8, 1, 65, G, F, 0},
+      {32, 4, 1, 16, 10, 79, F, F, 0},
+      {32, 4, 2, 16, 1, 65, G, G, 0},
+      {32, 4, 2, 16, 64, 256, G, G, 0},
       // 8 heads at any row count; 4 heads (without blk_max a page that is no power of two) except a
       // short decode step with blk_max: rows, sequences and keys on this rank.
       {8, 1, 0, 16, 1, 1, R, R, 1},
@@ -734,15 +737,21 @@ void run_kernel_choice(const Ctx& c) {
       {4, 1, 0, 12, 4, 5, R, R, 3, 4096},
       {4, 2, 1, 12, 1, 1, G, R, 1, 8192},
       {4, 2, 1, 12, 1, 1, R, R, 1, 8194},
-      // A CTA row of the regrouped kernel takes at most 32 rows with 8 and 4 heads, 16 with 32,
-      // and about one sequence (the mean number of rows, rounded up).
+      // A CTA row of the regrouped kernel takes at most 32 rows and about one sequence (the mean
+      // number of rows, rounded up).
       {8, 1, 0, 16, 1, 32, R, R, 1},
       {8, 1, 0, 16, 1, 33, R, R, 2},
       {4, 1, 0, 12, 1, 33, R, R, 2},
-      {32, 1, 0, 12, 1, 80, R, R, 5},
-      {32, 1, 0, 12, 1, 81, R, R, 6},
       {8, 1, 0, 16, 2, 9, R, R, 2},
-      {32, 1, 0, 12, 20, 65, R, R, 17},
+      // Above 64 rows it takes at least 4: many short sequences, and a chunk of a step of more
+      // sequences than it holds. Up to 64 rows there is no floor.
+      {8, 1, 0, 16, 64, 64, R, R, 64},
+      {8, 1, 0, 16, 64, 65, R, R, 17},
+      {8, 1, 0, 16, 70, 70, R, R, 18},
+      {8, 1, 0, 16, 33, 165, R, R, 33},
+      {8, 1, 0, 16, 64, 128, R, R, 32},
+      {4, 1, 0, 12, 64, 256, R, R, 64},
+      {4, 1, 0, 12, 33, 8, G, R, 8},
   };
   DevBuf dummy(c.sess, 16);
   int bad = 0;
@@ -865,6 +874,15 @@ int main() {
       // Several sequences of more rows than one CTA row takes.
       {"A 32h r1 p16 dcp4/1 gathered 3x40 blk_max", false, 32, 1, 16, 4, 1, 1,
        true, cycle_lens(3), 0, 0, 0, false, 40, 40},
+      // Chunks of a longer step: fewer sequences with rows than `num_seqs`.
+      {"A 8h r2 p8 139 rows, 40 in step blk_max", false, 8, 2, 8, 1, 0, 0, true, {16000}, 0, 0, 139, false,
+       45, 0, 39},
+      {"A 8h r1 p16 4x18 rows, 64 in step", false, 8, 1, 16, 1, 0, 0, false, {9008, 4000, 3008, 6000}, 0, 0,
+       0, false, 46, 18, 60},
+      {"A 4h r2 p8 dcp2/1 gathered 99 rows, 33 in step", false, 4, 2, 8, 2, 1, 1, true, {12000}, 0, 0, 99,
+       false, 47, 0, 32},
+      {"A 4h r1 p16 2x4 rows, 10 in step blk_max", false, 4, 1, 16, 1, 0, 0, true, {12000, 9008}, 0, 0, 0,
+       false, 48, 4, 8},
       // Mode B: 8-token candidate blocks, page a multiple of 8, ratios 1 and 2.
       {"B 32h r2 p16", true, 32, 2, 16, 1, 0, 0, false, {8000, 3008}, 0, 300, 0, false, 11},
       {"B 8h r1 p8", true, 8, 1, 8, 1, 0, 0, false, {4000, 9000}, 0, 100, 0, false, 12},
@@ -887,8 +905,8 @@ int main() {
 
   // Contexts of 2k, 62k, 168k, 283k and 480k tokens (480k: more than 656 tiles).
   for (const int k_tokens : {2, 62, 168, 283, 480}) {
-    run_decode_grid(c, k_tokens * 1024, 32, 4);
-    run_decode_grid(c, k_tokens * 1024, 8, 8);
+    run_row_grid(c, k_tokens * 1024, 8, 8);
+    run_row_grid(c, k_tokens * 1024, 4, 12);
   }
 
   onecat_session_sync(c.sess);
