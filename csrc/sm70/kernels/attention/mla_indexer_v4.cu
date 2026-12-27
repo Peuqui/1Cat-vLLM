@@ -1008,6 +1008,9 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
     (void)cudaFuncSetAttribute(mla_index_score_int8_mode_a_kernel<32, false>,
                                cudaFuncAttributePreferredSharedMemoryCarveout,
                                cudaSharedmemCarveoutMaxShared);
+    (void)cudaFuncSetAttribute(mla_index_score_int8_mode_a_kernel<4, true>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout,
+                               cudaSharedmemCarveoutMaxShared);
     // 64 KB for the queries of 56 rows, 64 KB left to the L1 cache.
     (void)cudaFuncSetAttribute(mla_index_score_int8_h4_kernel,
                                cudaFuncAttributePreferredSharedMemoryCarveout,
@@ -1077,13 +1080,21 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
         desc->phys_dummy_block, q_layout, t_tile);
   };
   auto* bm_h = static_cast<__half*>(desc->out_blk_max_fp16);
-  // 32 heads without blk_max on page 16 belong to the p16 scorers, the other decode steps with 32
-  // heads (at most 64 rows) to the general kernel above: the regrouped scorer was faster than these
-  // in part of the measured shapes only. With more than 64 rows and with 8 and 4 heads it was not
-  // slower than the general kernel.
+  // The regrouped scorer takes the steps where it was not slower than main's scorers in the
+  // measured shapes. 32 heads: more than 64 rows, not on the page-16 scorers (no blk_max, page 16,
+  // flat Q/W or one rank), and not many short sequences (at most 2 rows each on average) with a
+  // long context. 8 heads: all. 4 heads: all but a decode step with blk_max, at most one row per
+  // sequence and a short context on this rank.
   const bool p16_layout = page == 16 && (q_layout == 0 || dcp_size <= 1);
-  if (desc->idx_heads != 32 || (desc->num_rows > 64 && (emit_bm || !p16_layout))) {
+  const bool grouped_h32 =
+      desc->num_rows > 64 && (emit_bm || !p16_layout) &&
+      (desc->num_rows > 2 * desc->num_seqs || desc->max_comp_len <= 32768);
+  const bool short_decode_h4 = emit_bm && desc->num_rows <= desc->num_seqs &&
+                               desc->max_comp_len / dcp_size <= 4096;
+  if (desc->idx_heads == 32 ? grouped_h32 : !(desc->idx_heads == 4 && short_decode_h4)) {
     launch_mla_index_mode_a_grouped(desc, dcp_size, dcp_mask, dcp_shift, q_layout, cu_stream);
+  } else if (desc->idx_heads == 4) {
+    launch_a(mla_index_score_int8_mode_a_kernel<4, true>, bm_h);
   } else if (emit_bm) {
     launch_a(mla_index_score_int8_mode_a_kernel<32, true>, bm_h);
   } else if (p16_layout &&

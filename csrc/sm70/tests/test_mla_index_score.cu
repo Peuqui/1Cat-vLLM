@@ -679,14 +679,17 @@ Launch capture_scorer(const Ctx& c, const OnecatMlaIndexInt8Desc& d) {
   return out;
 }
 
-// Which Mode A scorer the entry point launches. 32 heads without blk_max on page 16 (flat Q/W, or
-// one rank) go to the page-16 scorers, the other steps of at most 64 rows with 32 heads to the
-// general kernel, everything else (more than 64 rows, 8 and 4 heads) to the regrouped one.
+// Which Mode A scorer the entry point launches. 32 heads: the regrouped one takes more than 64 rows
+// that are not on the page-16 scorers (no blk_max, page 16, flat Q/W or one rank), unless there are
+// at most 2 rows per sequence on average and more than 32768 keys of context. 8 heads: always the
+// regrouped one. 4 heads: the regrouped one, except with blk_max, at most one row per sequence and
+// at most 4096 keys on this rank.
 void run_kernel_choice(const Ctx& c) {
   struct Choice {
     int heads, dcp, q_layout, page, seqs, rows;
     Scorer with_bm, without_bm;
     unsigned cta_rows;  // of the regrouped kernel
+    int comp_len = 960;
   };
   constexpr Scorer R = Scorer::kRegrouped, G = Scorer::kGeneral, P = Scorer::kP16;
   const std::vector<Choice> choices = {
@@ -702,9 +705,20 @@ void run_kernel_choice(const Ctx& c) {
       {32, 4, 1, 16, 1, 65, R, R, 5},
       {32, 4, 2, 16, 1, 65, R, R, 5},
       {32, 1, 1, 16, 1, 65, R, P, 5},
-      // 8 and 4 heads at any row count (4 heads without blk_max and a page that is no power of two).
+      // Many short sequences with 32 heads: the context length decides.
+      {32, 1, 0, 12, 35, 70, R, R, 35, 32768},
+      {32, 1, 0, 12, 35, 70, G, G, 0, 32769},
+      {32, 1, 0, 16, 35, 70, G, P, 0, 32769},
+      {32, 1, 0, 12, 35, 71, R, R, 24, 65536},
+      // 8 heads at any row count; 4 heads (without blk_max a page that is no power of two) except a
+      // short decode step with blk_max: rows, sequences and keys on this rank.
       {8, 1, 0, 16, 1, 1, R, R, 1},
-      {4, 1, 0, 12, 1, 1, R, R, 1},
+      {4, 1, 0, 12, 1, 1, G, R, 1},
+      {4, 1, 0, 12, 4, 4, G, R, 4, 4096},
+      {4, 1, 0, 12, 4, 4, R, R, 4, 4097},
+      {4, 1, 0, 12, 4, 5, R, R, 3, 4096},
+      {4, 2, 1, 12, 1, 1, G, R, 1, 8192},
+      {4, 2, 1, 12, 1, 1, R, R, 1, 8194},
       // A CTA row of the regrouped kernel takes at most 32 rows with 8 and 4 heads, 16 with 32,
       // and about one sequence (the mean number of rows, rounded up).
       {8, 1, 0, 16, 1, 32, R, R, 1},
@@ -736,7 +750,7 @@ void run_kernel_choice(const Ctx& c) {
       d.idx_heads = k.heads;
       d.page_size_comp = k.page;
       d.q_is_ag_layout = k.q_layout;
-      d.max_comp_len = 960;
+      d.max_comp_len = k.comp_len;
       d.max_blocks_per_seq = (d.max_comp_len + k.page - 1) / k.page;
       d.max_owned_blocks = d.max_blocks_per_seq;
       d.ratio = 1;
