@@ -12,6 +12,7 @@ use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 
 use crate::engine::host_state_slab::HostStateSlab;
 
+use super::ib_gate::PpIbSendGateShared;
 use super::ib_ring::PpIbRecvShared;
 use super::stage_step::execute_pp_rank_step;
 use super::stage_transport::StageTransport;
@@ -40,6 +41,7 @@ pub(super) trait TraitStageStep {
         step_seq: u64,
         async_recv_gen: Option<u64>,
         ib_recv_shared: Option<&PpIbRecvShared>,
+        ib_send_gate: Option<&PpIbSendGateShared>,
         frame: &PpWireFrame,
         vocab_size: i32,
         stream: OnecatStream,
@@ -71,6 +73,7 @@ impl<R: PipelineStage> TraitStageStep for TraitStage<R> {
         step_seq: u64,
         async_recv_gen: Option<u64>,
         ib_recv_shared: Option<&PpIbRecvShared>,
+        ib_send_gate: Option<&PpIbSendGateShared>,
         frame: &PpWireFrame,
         vocab_size: i32,
         stream: OnecatStream,
@@ -94,6 +97,7 @@ impl<R: PipelineStage> TraitStageStep for TraitStage<R> {
             step_seq,
             async_recv_gen,
             ib_recv_shared,
+            ib_send_gate,
             frame,
             vocab_size,
             stream,
