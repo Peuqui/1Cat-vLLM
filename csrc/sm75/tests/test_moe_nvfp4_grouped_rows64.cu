@@ -5,7 +5,8 @@
 // layouts (QPN2 takes the 64-row kernels from 24 rows per expert on), tile
 // fillings around the 64-row tile and that dispatch limit, column counts that
 // end inside a 64-wide K stage or a 256-wide W2 output strip, the activations,
-// NaN in gate or up under the clamp, the scales and the chunked workspace.
+// NaN in gate or up under the clamp, the scales (also negative, subnormal and
+// zero ones) and the chunked workspace.
 // The same rows must also come out byte for byte whatever the prefill chunk
 // size, on both sides of the dispatch limit.
 
@@ -82,6 +83,7 @@ struct Case {
   bool one_expert;    // every slot routed to expert 0 (and 1, ...): full tiles
   int chunk_tokens;   // 0 = the whole batch fits the workspace
   NanIn nan = NanIn::kNone;
+  bool signed_scales = false;
 };
 
 // Device copy that is freed with the test case.
@@ -112,14 +114,21 @@ struct Buffers {
 // RAW weights of all experts, [experts, rows, cols].
 struct Weights {
   std::vector<uint8_t> codes, scales;
-  Weights(int experts, int rows, int cols, uint64_t seed)
+  Weights(int experts, int rows, int cols, uint64_t seed,
+          bool signed_scales = false)
       : codes(static_cast<size_t>(experts) * rows * cols / 2),
         scales(static_cast<size_t>(experts) * rows * cols / 16) {
     for (size_t i = 0; i < codes.size(); ++i)
       codes[i] = static_cast<uint8_t>(mix(seed + i));
-    // Positive E4M3 0x30..0x3F: 0.5 .. 1.875.
-    for (size_t i = 0; i < scales.size(); ++i)
-      scales[i] = static_cast<uint8_t>(0x30 | (mix(seed + 7777777 + i) & 15));
+    // Positive E4M3 0x30..0x3F: 0.5 .. 1.875. Signed: both signs, the even ones
+    // with every magnitude below 2 (also subnormals and zero), the odd ones with
+    // magnitudes below 2^-5 or 2 .. 7.5.
+    for (size_t i = 0; i < scales.size(); ++i) {
+      const uint32_t v = mix(seed + 7777777 + i);
+      const uint32_t mask = (i & 1) ? 0xCF : 0xBF;
+      scales[i] = static_cast<uint8_t>(signed_scales ? v & mask
+                                                     : 0x30 | (v & 15));
+    }
   }
   std::vector<double> matrix(int e, int rows, int cols, double gscale) const {
     const size_t base = static_cast<size_t>(e) * rows;
@@ -170,8 +179,8 @@ void prepack_qpn2(Buffers& buf, OnecatStream stream, void*& codes,
 void run_case(OnecatSession sess, OnecatStream stream, const Case& c,
               OnecatQuantLayout layout) {
   const int slots = c.m * c.top_k;
-  Weights w13(c.experts, 2 * c.inter, c.h, 1000);
-  const Weights w2(c.experts, c.h, c.inter, 2000);
+  Weights w13(c.experts, 2 * c.inter, c.h, 1000, c.signed_scales);
+  const Weights w2(c.experts, c.h, c.inter, 2000, c.signed_scales);
 
   std::vector<half> x(static_cast<size_t>(c.m) * c.h);
   for (size_t i = 0; i < x.size(); ++i)
@@ -350,11 +359,11 @@ void run_case(OnecatSession sess, OnecatStream stream, const Case& c,
 constexpr int kChunkSizes[] = {4096, 16, 112, 512, 1024, 2032};
 
 bool run_chunk_sizes(OnecatSession sess, OnecatStream stream, int h, int inter,
-                     int experts) {
+                     int experts, bool signed_scales = false) {
   constexpr int kTopK = 8;
   const int rows = kChunkSizes[0];
-  Weights w13(experts, 2 * inter, h, 1000);
-  Weights w2(experts, h, inter, 2000);
+  Weights w13(experts, 2 * inter, h, 1000, signed_scales);
+  Weights w2(experts, h, inter, 2000, signed_scales);
 
   std::vector<half> x(static_cast<size_t>(rows) * h);
   for (size_t i = 0; i < x.size(); ++i)
@@ -469,6 +478,7 @@ int main() {
       {"chunk and remainder", 4 * kRows64Limit + 50, 192, 128, 4, 1, kSwi, 0.0f, true, false, false, false, 4 * kRows64Limit},
       {"NaN in gate, clamped", 200, 192, 128, 4, 2, kSwi, 0.3f, true, false, false, false, 0, NanIn::kGate},
       {"NaN in up, clamped",   200, 192, 128, 4, 2, kSwi, 0.3f, true, false, false, false, 0, NanIn::kUp},
+      {"signed scales",        96, 192, 128, 4, 2, kSwi, 0.0f, true, false, false, false, 0, NanIn::kNone, true},
   };
   int passed = 0;
   for (const Case& c : cases) {
@@ -481,6 +491,8 @@ int main() {
   bool equal = run_chunk_sizes(sess, stream, 2048, 1536, 256);
   equal = run_chunk_sizes(sess, stream, 4096, 2048, 288) && equal;
   equal = run_chunk_sizes(sess, stream, 4096, 1024, 288) && equal;
+  // K stages and output strips that end early, signed and small scales.
+  equal = run_chunk_sizes(sess, stream, 160, 96, 64, true) && equal;
   if (!equal) {
     std::fprintf(stderr, "FAIL: rows depend on the prefill chunk size\n");
     return 1;

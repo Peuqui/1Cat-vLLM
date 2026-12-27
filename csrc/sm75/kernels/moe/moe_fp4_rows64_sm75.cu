@@ -7,8 +7,9 @@
 //   * Weights never touch shared memory. Every warp owns one 32-column weight
 //     tile and all 64 rows; it streams the tile's codes from global memory (a
 //     register ring, one group of 16 k per entry), brings them into the
-//     m16n8k8 B fragment order with warp shuffles and dequantizes them in
-//     registers, so each weight is read once per 64 tokens.
+//     m16n8k8 B fragment order with two warp shuffles per group and dequantizes
+//     them in registers, so each weight is read once per 64 tokens. The scales
+//     are exchanged once per K stage, for its four groups together.
 //   * One accumulator per output value, summed in ascending K like the 16-row
 //     kernels of moe_fp4_prefill_sm75.cu: a row has the same bits whichever of
 //     the two paths its chunk size selects.
@@ -28,7 +29,6 @@
 namespace onecat::sm75::moe_detail {
 namespace {
 
-using onecat::sm70::fp8_e4m3_to_half2_pow7_dup;
 using onecat::sm70::qpn2_lane_from_col;
 using onecat::sm75::ceil_div;
 using onecat::sm75::check_kernel_launch;
@@ -67,88 +67,160 @@ struct WeightArgs {
   const uint8_t* qscales;
 };
 
-__device__ __forceinline__ void load_a_fragment(
-    uint32_t (&fa)[4], const half (&a)[kRows][kStageK], int row0, int group,
-    int lane) {
-  const int row = row0 + (lane & 7) + ((lane >> 3) & 1) * 8;
-  const uint4 r = ldmatrix_x4<false>(
-      smem_u32_addr(&a[row][a_offset(row, group * 2 + (lane >> 4))]));
-  fa[0] = r.x;
-  fa[1] = r.y;
-  fa[2] = r.z;
-  fa[3] = r.w;
+// Hides from the compiler how `v` was computed, so that a value every group
+// needs stays in a register instead of being computed again for each of them.
+__device__ __forceinline__ uint32_t pin_register(uint32_t v) {
+#ifdef __CUDA_ARCH__
+  asm volatile("mov.b32 %0, %0;" : "+r"(v));
+#endif
+  return v;
 }
 
-// Two E2M1 values (nibbles `n` and `n + 4` of `word`, selected by
-// shift = 12 - 4 * n) as half2 times `sc7`.
-__device__ __forceinline__ uint32_t e2m1_pair_scaled(uint32_t word, int shift,
+// Bytes of {b, a} picked by the low three bits of each nibble of `sel`; with
+// bit 3 set the byte's sign fills the result byte.
+__device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t sel) {
+  uint32_t r = 0;
+#ifdef __CUDA_ARCH__
+  asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(sel));
+#endif
+  return r;
+}
+
+// (a & mask) | (b & ~mask) in one instruction.
+__device__ __forceinline__ uint32_t bit_select(uint32_t a, uint32_t b,
+                                               uint32_t mask) {
+#ifdef __CUDA_ARCH__
+  uint32_t r;
+  asm("lop3.b32 %0, %1, %2, %3, 0xE4;" : "=r"(r) : "r"(a), "r"(b), "r"(mask));
+  return r;
+#else
+  return (a & mask) | (b & ~mask);
+#endif
+}
+
+// Two E2M1 values, the upper nibbles of bytes `byte` and `byte + 2` of `codes`,
+// as half2 times `sc7`.
+__device__ __forceinline__ uint32_t e2m1_pair_scaled(uint32_t codes, int byte,
                                                      half2 sc7) {
-  const uint32_t u = word << shift;
-  const uint32_t v = (u & 0x80008000u) | ((u >> 3) & 0x0E000E00u);
+  // Every half: the byte, sign-extended; then sign, exponent and mantissa go to
+  // bits 15, 11..10 and 9.
+  const uint32_t v =
+      (prmt(codes, codes, 0xA280u + 0x1111u * byte) << 5) & 0x8E008E00u;
   const half2 r = __hmul2(*reinterpret_cast<const half2*>(&v), sc7);
   return *reinterpret_cast<const uint32_t*>(&r);
 }
 
-// Codes with nibble n = k 2t and nibble n + 4 = k 2t + 1 of column 8n + g, and
-// the four FP8 scales of those columns (byte n), into the mma B fragment.
-__device__ __forceinline__ void dequant_scaled(const uint2& q, uint32_t scale,
-                                               BFrag& b) {
-#pragma unroll
-  for (int n = 0; n < 4; ++n) {
-    const half2 sc7 = fp8_e4m3_to_half2_pow7_dup(
-        static_cast<uint8_t>(scale >> (8 * n)));
-    b.v[n][0] = e2m1_pair_scaled(q.x, 12 - 4 * n, sc7);
-    b.v[n][1] = e2m1_pair_scaled(q.y, 12 - 4 * n, sc7);
-  }
+// Two FP8 scales, sign-extended to 16 bits in `pair`, as half2 {s0, s1} * 2^7.
+__device__ __forceinline__ half2 fp8_pair_to_half2_pow7(uint32_t pair) {
+  const uint32_t v = (pair << 7) & 0xBF80BF80u;
+  constexpr uint32_t kPow15 = 0x78007800u;
+  return __hmul2(*reinterpret_cast<const half2*>(&v),
+                 *reinterpret_cast<const half2*>(&kPow15));
 }
 
-// Weight loading. Lane (g = lane >> 2, t = lane & 3) loads the 16 k of column
-// 8t + g and its scale; the four lanes of one g then exchange nibbles, so lane
-// (g, t) ends up with k = 2t, 2t+1 of the columns 8n + g, n = 0..3.
+// Codes and scale one lane loads for a group: 16 k of one weight column.
 struct Raw {
   uint2 q;
   uint32_t scale;
 };
 
-// QPN2 [tile, group, lane]: the nibbles of a word are k = 0,2,4,6,1,3,5,7.
-struct Qpn2Src {
-  const uint2* codes = nullptr;
-  const uint8_t* scales = nullptr;
+// The FP8 scales of a stage: byte j of column[n] belongs to group j of the
+// stage and column 8n + g.
+struct StageScales {
+  uint32_t column[4];
+};
 
+// QPN2 weights [tile, group, lane] of one 32-column tile as m16n8k8 fragments;
+// the nibbles of a code word are k = 0,2,4,6,1,3,5,7. Lane (g = lane >> 2,
+// t = lane & 3) loads the 16 k of column 8t + g and its scale; the four lanes
+// of one g then exchange nibbles, so lane (g, t) ends up with k = 2t, 2t+1 of
+// the columns 8n + g, n = 0..3.
+//
+// That exchange is a 4x4 transpose of nibbles in both halves of both code
+// words, done in two steps: with lane t ^ 2 in pairs of nibbles (bytes), then
+// with lane t ^ 1 in single nibbles. Each step sends half of the 64 bits, one
+// shuffle.
+class Qpn2Src {
+ public:
   __device__ Qpn2Src(const WeightArgs& w, int expert, int n_tiles, int tile,
                      int K, int lane, bool valid) {
+    const bool upper = (lane & 2) != 0;
+    const bool odd = (lane & 1) != 0;
+    send_bytes_ = pin_register(upper ? 0x6420u : 0x7531u);
+    merge_x_ = pin_register(upper ? 0x3514u : 0x5240u);
+    merge_y_ = pin_register(upper ? 0x3716u : 0x7260u);
+    own_nibbles_ = pin_register(odd ? 0xF0F0F0F0u : 0x0F0F0F0Fu);
+    rotation_ = pin_register(odd ? 28u : 4u);
     if (!valid) return;
     const size_t groups = static_cast<size_t>(K >> 4);
     const size_t tb = static_cast<size_t>(expert) * n_tiles + tile;
     const size_t off =
         tb * groups * 32 + qpn2_lane_from_col(8 * (lane & 3) + (lane >> 2));
-    codes = reinterpret_cast<const uint2*>(w.qcodes) + off;
-    scales = w.qscales + off;
+    codes_ = reinterpret_cast<const uint2*>(w.qcodes) + off;
+    scales_ = w.qscales + off;
   }
 
-  __device__ bool active() const { return codes != nullptr; }
+  __device__ bool active() const { return codes_ != nullptr; }
 
-  __device__ Raw load(int group) const {
-    return {__ldg(codes + static_cast<size_t>(group) * 32),
-            __ldg(scales + static_cast<size_t>(group) * 32)};
+  // Group j of the stage the source stands at.
+  __device__ Raw load(int j) const {
+    return {__ldg(codes_ + j * 32), __ldg(scales_ + j * 32)};
+  }
+
+  __device__ void next_stage() {
+    codes_ += kStageGroups * 32;
+    scales_ += kStageGroups * 32;
   }
 
   // Warp-collective.
-  __device__ void dequant(const Raw& raw, int lane, BFrag& b) const {
-    const int shift = 4 * (lane & 3);
-    uint2 q = make_uint2(0u, 0u);
-    uint32_t scale = 0u;
+  __device__ StageScales exchange_scales(const Raw (&raw)[kStageGroups],
+                                         int lane) const {
+    const uint32_t own = raw[0].scale | (raw[1].scale << 8) |
+                         (raw[2].scale << 16) | (raw[3].scale << 24);
+    StageScales s;
 #pragma unroll
-    for (int n = 0; n < 4; ++n) {
-      const int src = (lane & ~3) | n;
-      const uint32_t x = __shfl_sync(0xffffffffu, raw.q.x, src);
-      const uint32_t y = __shfl_sync(0xffffffffu, raw.q.y, src);
-      q.x |= ((x >> shift) & 0x000F000Fu) << (4 * n);
-      q.y |= ((y >> shift) & 0x000F000Fu) << (4 * n);
-      scale |= __shfl_sync(0xffffffffu, raw.scale, src) << (8 * n);
-    }
-    dequant_scaled(q, scale, b);
+    for (int n = 0; n < 4; ++n)
+      s.column[n] = __shfl_sync(0xffffffffu, own, (lane & ~3) | n);
+    return s;
   }
+
+  // Warp-collective: group j of a stage into the mma B fragment.
+  __device__ void dequant(const uint2& codes, const StageScales& scales, int j,
+                          int lane, BFrag& b) const {
+    uint32_t got = __shfl_sync(
+        0xffffffffu, __byte_perm(codes.x, codes.y, send_bytes_), lane ^ 2);
+    const uint32_t x = __byte_perm(codes.x, got, merge_x_);
+    const uint32_t y = __byte_perm(codes.y, got, merge_y_);
+    got = __shfl_sync(
+        0xffffffffu,
+        bit_select(__funnelshift_r(y, y, rotation_), x, own_nibbles_),
+        lane ^ 1);
+    // Nibble n = k 2t and nibble n + 4 = k 2t + 1 of column 8n + g; qx holds
+    // k 0..7 of the group, qy k 8..15.
+    const uint32_t qx =
+        bit_select(x, __funnelshift_l(got, got, rotation_), own_nibbles_);
+    const uint32_t qy = bit_select(y, got, own_nibbles_);
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+      const half2 sc = fp8_pair_to_half2_pow7(prmt(scales.column[2 * p],
+                                                   scales.column[2 * p + 1],
+                                                   0xC480u + 0x1111u * j));
+      const half2 sc7[2] = {__halves2half2(__low2half(sc), __low2half(sc)),
+                            __halves2half2(__high2half(sc), __high2half(sc))};
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const int n = 2 * p + i;
+        b.v[n][0] = e2m1_pair_scaled(i == 0 ? qx << 4 : qx, p, sc7[i]);
+        b.v[n][1] = e2m1_pair_scaled(i == 0 ? qy << 4 : qy, p, sc7[i]);
+      }
+    }
+  }
+
+ private:
+  const uint2* codes_ = nullptr;
+  const uint8_t* scales_ = nullptr;
+  // Of the exchange, by lane: byte selectors, nibbles kept, rotation in bits.
+  uint32_t send_bytes_, merge_x_, merge_y_, own_nibbles_, rotation_;
 };
 
 __device__ __forceinline__ float load_gscale(const float* gs, int e,
@@ -176,9 +248,11 @@ struct Nvfp4Act {
 
 // Shared K loop of both kernels. Every warp accumulates 64 rows x 32 columns
 // of its weight tile over all of K.
-__device__ __forceinline__ void mainloop(
-    ASmem& smem, const half* __restrict__ a_row_ptr, int a_row, int a_chunk0,
-    int K, const Qpn2Src& src, int rows, int lane, float (&acc)[4][4][4]) {
+__device__ __forceinline__ void mainloop(ASmem& smem,
+                                         const half* __restrict__ a_row_ptr,
+                                         int a_row, int a_chunk0, int K,
+                                         Qpn2Src& src, int rows, int lane,
+                                         float (&acc)[4][4][4]) {
   const int n_groups = K >> 4;
   const int n_stages = (K + kStageK - 1) / kStageK;
   const bool b_active = src.active();
@@ -200,15 +274,28 @@ __device__ __forceinline__ void mainloop(
           &smem.a[buf][a_row][a_offset(a_row, a_chunk0 + c)]) = a_reg[c];
     }
   };
-  auto group_of = [&](int stage, int j) { return stage * kStageGroups + j; };
-  auto load_b = [&](int group) {
-    return (b_active && group < n_groups) ? src.load(group) : Raw{};
+  // K is a multiple of 32, so a stage has two groups or all four. Groups past
+  // the end keep what the ring held: nothing reads them.
+  auto is_full = [&](int stage) {
+    return (stage + 1) * kStageGroups <= n_groups;
+  };
+  auto load_b = [&](Raw& entry, bool full, int j) {
+    if (j < kStageGroups / 2 || full) entry = src.load(j);
   };
 
-  Raw ring[kStageGroups];
+  // Shared-memory address of the lane's row in the first 16-row block of A:
+  // the chunk of group j is (2j + (lane >> 4)) ^ (row & 7), see a_offset.
+  const uint32_t a_row_addr = smem_u32_addr(&smem.a[0][lane & 15][0]);
+  constexpr uint32_t kChunkBytes = kChunkHalves * sizeof(half);
+  const uint32_t a_chunk =
+      pin_register(((lane >> 4) ^ (lane & 7)) * kChunkBytes);
+
+  Raw ring[kStageGroups] = {};
   load_a(0);
 #pragma unroll
-  for (int j = 0; j < kStageGroups; ++j) ring[j] = load_b(group_of(0, j));
+  for (int j = 0; j < kStageGroups; ++j) {
+    if (b_active) load_b(ring[j], is_full(0), j);
+  }
   store_a(0);
   __syncthreads();
 
@@ -217,25 +304,34 @@ __device__ __forceinline__ void mainloop(
     const bool has_next = stage + 1 < n_stages;
     if (has_next) load_a(stage + 1);
     if (b_active) {
+      const StageScales scales = src.exchange_scales(ring, lane);
+      const uint32_t a_stage =
+          pin_register(a_row_addr + cur * sizeof(smem.a[0]));
+      src.next_stage();
+      const bool full = is_full(stage);
+      const bool next_full = is_full(stage + 1);
 #pragma unroll
       for (int j = 0; j < kStageGroups; ++j) {
-        if (group_of(stage, j) < n_groups) {
+        if (j < kStageGroups / 2 || full) {
           BFrag b;
-          src.dequant(ring[j], lane, b);
-          ring[j] = load_b(group_of(stage + 1, j));
+          src.dequant(ring[j].q, scales, j, lane, b);
+          if (has_next) load_b(ring[j], next_full, j);
+          const uint32_t a_addr = a_stage + (a_chunk ^ (j * 2 * kChunkBytes));
 #pragma unroll
           for (int mblk = 0; mblk < 4; ++mblk) {
-            if (mblk * 16 < rows) {
-              uint32_t fa[4];
-              load_a_fragment(fa, smem.a[cur], mblk * 16, j, lane);
+            // A tile has at least one row: the first block needs no test, and
+            // the address above is shared by all four.
+            if (mblk == 0 || mblk * 16 < rows) {
+              const uint4 fa =
+                  ldmatrix_x4<false>(a_addr + mblk * 16 * sizeof(smem.a[0][0]));
 #pragma unroll
               for (int n = 0; n < 4; ++n) {
                 mma_m16n8k8_f16_f32(acc[mblk][n][0], acc[mblk][n][1],
-                                    acc[mblk][n][2], acc[mblk][n][3], fa[0],
-                                    fa[1], b.v[n][0]);
+                                    acc[mblk][n][2], acc[mblk][n][3], fa.x,
+                                    fa.y, b.v[n][0]);
                 mma_m16n8k8_f16_f32(acc[mblk][n][0], acc[mblk][n][1],
-                                    acc[mblk][n][2], acc[mblk][n][3], fa[2],
-                                    fa[3], b.v[n][1]);
+                                    acc[mblk][n][2], acc[mblk][n][3], fa.z,
+                                    fa.w, b.v[n][1]);
               }
             }
           }
@@ -296,8 +392,8 @@ __global__ __launch_bounds__(kThreads, 2) void nvfp4_rows64_w13_sm75_kernel(
       (a_row < rows)
           ? x + static_cast<size_t>(__ldg(perm + m_start + a_row) / top_k) * K
           : nullptr;
-  const Qpn2Src src(weights, td.expert, n_tiles,
-                gate_tile + (is_up ? half_tiles : 0), K, lane, valid);
+  Qpn2Src src(weights, td.expert, n_tiles, gate_tile + (is_up ? half_tiles : 0),
+              K, lane, valid);
 
   float acc[4][4][4] = {};
   mainloop(smem.stage, a_ptr, a_row, a_chunk0, K, src, rows, lane, acc);
@@ -377,7 +473,7 @@ __global__ __launch_bounds__(kThreads, 2) void nvfp4_rows64_w2_sm75_kernel(
   const half* a_ptr =
       (a_row < rows) ? act_sorted + static_cast<size_t>(m_start + a_row) * K
                      : nullptr;
-  const Qpn2Src src(weights, td.expert, n_tiles, tile, K, lane, valid);
+  Qpn2Src src(weights, td.expert, n_tiles, tile, K, lane, valid);
 
   float acc[4][4][4] = {};
   mainloop(smem, a_ptr, a_row, a_chunk0, K, src, rows, lane, acc);
