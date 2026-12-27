@@ -131,7 +131,9 @@ struct Shape {
 
 void run_case(const Shape& s, Fill fill, bool fp16, std::mt19937& rng) {
   const int cap = std::min(s.stride, s.pages_cap);
-  const std::vector<int> wanted = {0, 1, s.topk - 1, s.topk, s.topk + 1, cap, cap - 1, cap + 5};
+  // 255 to 257: around the row length up to which csrc/sm75 selects with one warp.
+  const std::vector<int> wanted = {0,   1,   s.topk - 1, s.topk, s.topk + 1, cap, cap - 1,
+                                   cap + 5, 255, 256,   257};
   std::vector<int32_t> pos(s.rows);
   for (int r = 0; r < s.rows; ++r) {
     const int vis = (r < static_cast<int>(wanted.size())) ? wanted[r]
@@ -195,6 +197,17 @@ void expect_status(OnecatStatus want, OnecatStatus got, const char* what) {
   }
 }
 
+// The error of a refused call names the entry point that was called.
+void expect_entry_named(bool fp16, const char* what) {
+  const char* entry = fp16 ? "onecat_attn_mla_index_topk_causal_fp16:"
+                           : "onecat_attn_mla_index_topk_causal:";
+  if (std::strstr(onecat_last_error(), entry) == nullptr) {
+    std::fprintf(stderr, "[FAIL] %s: error \"%s\" does not name %s\n", what, onecat_last_error(),
+                 entry);
+    ++g_failures;
+  }
+}
+
 // Argument checks: both entry points refuse what the kernel cannot run and take
 // an empty call without reading the pointers.
 void run_args() {
@@ -218,6 +231,7 @@ void run_args() {
       OnecatMlaTopkCausalDesc d = good;
       change(d);
       expect_status(ONECAT_ERR_INVALID_ARG, call(&d), what);
+      expect_entry_named(fp16, what);
     };
     expect_status(ONECAT_ERR_INVALID_ARG, call(nullptr), "null desc");
     refused("null scores", [](auto& d) { d.scores = nullptr; });
@@ -293,6 +307,21 @@ int main() {
       {4096, 512, kPooled, 1 << 30, 100, 0}, {33000, 512, kPooled, 1 << 30, 80, 0},
       {4099, 1, 1, 1 << 30, 24, 7},   {250008, 512, kPooled, 1 << 30, 12, 0},
       {250001, 2048, 1, 1 << 30, 10, 1},
+      // Short rows and small topk, at both sides of those bounds.
+      {257, 1, 1, 1 << 30, 40, 0},    {300, 8, kPooled, 1 << 30, 64, 3},
+      {300, 9, 1, 1 << 30, 64, 5},    {600, 2, 1, 256, 40, 1},
+      // Many rows, where csrc/sm75 runs narrower CTAs.
+      {12, 4, 1, 1 << 30, 2500, 0},   {300, 8, 1, 1 << 30, 2500, 3},
+      {2000, 16, kPooled, 1 << 30, 2500, 1},
+      // Both sides of the row count (on a card of 72 SMs) and of the topk where it changes.
+      {600, 512, 1, 1 << 30, 144, 0}, {600, 512, 1, 1 << 30, 145, 0},
+      {600, 513, 1, 1 << 30, 145, 0},
+      // Both sides of the bounds under which many rows run one warp each: row count,
+      // row length (as the stride and as the pages cap) and topk.
+      {256, 4, 1, 1 << 30, 144, 0},   {256, 4, 1, 1 << 30, 145, 0},
+      {256, 8, kPooled, 1 << 30, 300, 3},
+      {257, 8, 1, 1 << 30, 300, 3},   {600, 8, 1, 256, 300, 1},
+      {600, 8, 1, 257, 300, 1},       {256, 9, 1, 1 << 30, 300, 0},
   };
   for (const Shape& s : shapes) {
     for (int fill = 0; fill <= static_cast<int>(Fill::kSpecials); ++fill) {
