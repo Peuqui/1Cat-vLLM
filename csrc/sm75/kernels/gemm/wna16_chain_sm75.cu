@@ -725,6 +725,15 @@ extern "C" OnecatStatus onecat_dense_fp8_qpn8_chain2_m8(
     int32_t m, int32_t k1, int32_t n1, int32_t n2, int32_t block_n,
     int32_t block_k, OnecatStream stream) {
   if (m <= 0) return ONECAT_OK;
+  // [n1, k1] = [2048, 4096] is the two-group wo_a: group g reads its own 4096
+  // columns of A. One dense GEMM cannot express it; the caller then runs the
+  // two groups itself.
+  if (n1 == 2048 && k1 == 4096) {
+    onecat::detail::set_last_error(
+        "onecat_dense_fp8_qpn8_chain2_m8: two-group wo_a is not implemented on "
+        "sm75");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   OnecatStatus st = run_fp8_qpn8_gemm_sm75(sess, a_fp16, w1_codes, w1_scales,
                                            mid_fp16, ws_part_fp32, ws_bytes, m,
                                            n1, k1, block_n, block_k, stream);

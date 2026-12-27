@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1CatRT V2 — SM75 GEMM contract test against an FP64 host reference: the
-// FP8-QPN8 q/kv chain.
-// Usage: test_gemm_contract [qkv]   (no argument: all)
+// FP8-QPN8 q/kv chain and the two-group form of the two-step chain.
+// Usage: test_gemm_contract [qkv|chain2]   (no argument: all)
 
 #include "onecat/ops_gemm.h"
 #include "onecat/ops_moe.h"
@@ -275,6 +275,107 @@ void test_qkv(OnecatSession sess) {
   }
 }
 
+// ---- two-step chain -------------------------------------------------------
+
+OnecatStatus gemm_fp8(OnecatSession sess, const half* a,
+                      const uint8_t* codes, const float* scales, half* out,
+                      float* ws, size_t ws_bytes, int m, int n, int k) {
+  OnecatGemmFp8Desc d{};
+  d.input = a;
+  d.weight_codes = codes;
+  d.weight_scales = scales;
+  d.output = out;
+  d.workspace = ws;
+  d.workspace_bytes = ws_bytes;
+  d.m = m;
+  d.n = n;
+  d.k = k;
+  d.block_n = kBlockN;
+  d.block_k = kBlockK;
+  d.layout = ONECAT_LAYOUT_FP8_QPN8;
+  return onecat_gemm_fp8(sess, &d, OnecatStream{nullptr});
+}
+
+void test_chain2(OnecatSession sess) {
+  Dev<float> ws(4u * 1024u * 1024u);
+  const size_t ws_bytes = ws.count * sizeof(float);
+  constexpr int kN2 = 256;
+  // Two-group wo_a: n1 = 2 x 1024 rows, group g reads A[g][m, 4096].
+  {
+    constexpr int kN1 = 2048, kK1 = 4096;
+    Fp8Weight w1(kN1, kK1), w2(kN2, kN1);
+    for (int m : {1, 8, 12, 24}) {
+      const std::string tag = "chain2 two-group m=" + std::to_string(m) + " ";
+      const std::vector<half> a =
+          random_half(2u * static_cast<size_t>(m) * kK1, -1.0f, 1.0f);
+      std::vector<double> mid_ref(static_cast<size_t>(m) * kN1);
+      for (int g = 0; g < 2; ++g) {
+        ref_gemm(a.data() + static_cast<size_t>(g) * m * kK1, m, w1, g * 1024,
+                 1024, mid_ref.data() + g * 1024, kN1);
+      }
+      std::vector<half> mid_h(mid_ref.size());
+      for (size_t i = 0; i < mid_h.size(); ++i) {
+        mid_h[i] = __float2half(static_cast<float>(mid_ref[i]));
+      }
+      const std::vector<double> out_ref = ref_gemm(mid_h, m, w2);
+      Dev<half> d_a(a), mid(mid_ref.size()), out(out_ref.size());
+      const OnecatStatus st = onecat_dense_fp8_qpn8_chain2_m8(
+          sess, d_a.ptr, w1.codes.ptr, w1.scales.ptr, w2.codes.ptr,
+          w2.scales.ptr, mid.ptr, out.ptr, ws.ptr, ws_bytes, m, kK1, kN1, kN2,
+          kBlockN, kBlockK, OnecatStream{nullptr});
+      if (st == ONECAT_OK) {
+        expect_close(tag + "out", out.host(), out_ref, 5e-3);
+        continue;
+      }
+      const std::vector<half> untouched = out.host();
+      report(tag + "refusal",
+             st == ONECAT_ERR_UNSUPPORTED &&
+                 std::all_of(untouched.begin(), untouched.end(),
+                             [](half h) { return __half_as_ushort(h) == 0xA5A5; }),
+             "status " + std::to_string(st) + " or output written");
+      // The caller's way after a refusal: one GEMM per group, then concat.
+      std::vector<half> cat(mid_ref.size());
+      for (int g = 0; g < 2; ++g) {
+        Dev<half> part(static_cast<size_t>(m) * 1024);
+        CHECK_OK(gemm_fp8(sess, d_a.ptr + static_cast<size_t>(g) * m * kK1,
+                          w1.codes.ptr + static_cast<size_t>(g) * 1024 * kK1,
+                          w1.scales.ptr +
+                              static_cast<size_t>(g) * (1024 / kBlockN) *
+                                  (kK1 / kBlockK),
+                          part.ptr, ws.ptr, ws_bytes, m, 1024, kK1));
+        const std::vector<half> p = part.host();
+        for (int r = 0; r < m; ++r) {
+          std::copy_n(p.begin() + static_cast<size_t>(r) * 1024, 1024,
+                      cat.begin() + static_cast<size_t>(r) * kN1 + g * 1024);
+        }
+      }
+      Dev<half> d_cat(cat);
+      CHECK_OK(gemm_fp8(sess, d_cat.ptr, w2.codes.ptr, w2.scales.ptr, out.ptr,
+                        ws.ptr, ws_bytes, m, kN2, kN1));
+      expect_close(tag + "caller fallback", out.host(), out_ref, 5e-3);
+    }
+  }
+  // Plain chain (one group): stays served.
+  {
+    constexpr int kN1 = 1024, kK1 = 4096;
+    Fp8Weight w1(kN1, kK1), w2(kN2, kN1);
+    for (int m : {1, 8}) {
+      const std::string tag = "chain2 plain m=" + std::to_string(m) + " ";
+      const std::vector<half> a =
+          random_half(static_cast<size_t>(m) * kK1, -1.0f, 1.0f);
+      Dev<half> d_a(a), mid(static_cast<size_t>(m) * kN1),
+          out(static_cast<size_t>(m) * kN2);
+      CHECK_OK(onecat_dense_fp8_qpn8_chain2_m8(
+          sess, d_a.ptr, w1.codes.ptr, w1.scales.ptr, w2.codes.ptr,
+          w2.scales.ptr, mid.ptr, out.ptr, ws.ptr, ws_bytes, m, kK1, kN1, kN2,
+          kBlockN, kBlockK, OnecatStream{nullptr}));
+      const std::vector<half> mid_got = mid.host();
+      expect_close(tag + "mid", mid_got, ref_gemm(a, m, w1), 5e-3);
+      expect_close(tag + "out", out.host(), ref_gemm(mid_got, m, w2), 5e-3);
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -282,6 +383,7 @@ int main(int argc, char** argv) {
   OnecatSession sess = nullptr;
   CHECK_OK(onecat_session_create(0, &sess));
   if (part.empty() || part == "qkv") test_qkv(sess);
+  if (part.empty() || part == "chain2") test_chain2(sess);
   onecat_session_destroy(sess);
   std::printf("test_gemm_contract %s: %d checks, %d failed\n", part.c_str(),
               g_checked, g_failed);
