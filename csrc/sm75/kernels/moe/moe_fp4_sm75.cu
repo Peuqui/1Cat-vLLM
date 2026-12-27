@@ -510,6 +510,18 @@ void moe_fp8_shared_down_add_fp32_sm75_kernel(
   }
 }
 
+// Converts the FP32 MoE accumulator to FP16 and leaves it zeroed for the next
+// layer. Grid-stride: any element count and any alignment.
+__global__ __launch_bounds__(256, 4) void moe_f32_to_f16_zero_sm75_kernel(
+    float* __restrict__ in_f32, half* __restrict__ out_f16, int32_t numel) {
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < static_cast<size_t>(numel); i += stride) {
+    out_f16[i] = __float2half_rn(in_f32[i]);
+    in_f32[i] = 0.0f;
+  }
+}
+
 }  // namespace
 
 // ============================================================================
@@ -1259,11 +1271,19 @@ extern "C" OnecatStatus onecat_moe_fp8_qpn8gu_shared_atom_f32(
 
 extern "C" OnecatStatus onecat_moe_f32_to_f16_zero(
     float* moe_out_f32, void* out_f16, int32_t numel, OnecatStream stream) {
-  (void)moe_out_f32;
-  (void)out_f16;
-  (void)numel;
-  (void)stream;
-  onecat::detail::set_last_error(
-      "onecat_moe_f32_to_f16_zero: unsupported on SM75 backend");
-  return ONECAT_ERR_UNSUPPORTED;
+  if (numel == 0) return ONECAT_OK;
+  if (numel < 0 || !moe_out_f32 || !out_f16) {
+    onecat::detail::set_last_error("onecat_moe_f32_to_f16_zero: invalid args");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
+  if (dg.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dg.err, "onecat_moe_f32_to_f16_zero");
+  }
+  const unsigned blocks =
+      static_cast<unsigned>(std::min(ceil_div(numel, 256), 65535));
+  moe_f32_to_f16_zero_sm75_kernel<<<blocks, 256, 0,
+                                    onecat::detail::unwrap_stream(stream)>>>(
+      moe_out_f32, static_cast<half*>(out_f16), numel);
+  return check_kernel_launch("moe_f32_to_f16_zero_sm75");
 }
