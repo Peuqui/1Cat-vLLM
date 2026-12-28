@@ -19,3 +19,24 @@ pub fn deepseek_config() -> Result<ModelConfig> {
         "moe_intermediate_size": 1536, "shared_expert_intermediate_size": 1536
     }))
 }
+
+/// GLM-5.4: a looped pipeline family.
+pub fn glm54_config() -> Result<ModelConfig> {
+    ModelConfig::from_json_value(&json!({
+        "architectures": ["GlmLoopForConditionalGeneration"],
+        "model_type": "glm_loop",
+        "num_hidden_layers": 78,
+        "hidden_size": 6144,
+        "intermediate_size": 12288,
+        "moe_intermediate_size": 2048,
+        "shared_expert_intermediate_size": 2048,
+        "num_attention_heads": 64,
+        "num_key_value_heads": 64,
+        "head_dim": 256,
+        "vocab_size": 154_880,
+        "n_routed_experts": 256,
+        "num_experts_per_tok": 8,
+        "max_position_embeddings": 131_072,
+        "quantization_config": { "quant_method": "mxfp4" }
+    }))
+}

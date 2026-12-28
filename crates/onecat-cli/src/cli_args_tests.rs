@@ -694,3 +694,22 @@ fn invalid_short_prompt_flag_combinations_are_startup_errors() {
         }
     }
 }
+
+#[test]
+fn the_drain_timeout_of_a_stop_can_be_set() {
+    let args = [
+        "onecat",
+        "serve",
+        "--model",
+        "/m",
+        "--drain-timeout-s",
+        "12",
+    ];
+    let Commands::Serve {
+        drain_timeout_s, ..
+    } = Cli::try_parse_from(args).unwrap().command
+    else {
+        panic!("not a serve command");
+    };
+    assert_eq!(drain_timeout_s, 12);
+}
