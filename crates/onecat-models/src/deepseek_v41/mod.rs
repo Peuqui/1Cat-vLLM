@@ -36,6 +36,8 @@ mod verify;
 mod weights;
 
 #[cfg(test)]
+mod draft_ticket_tests;
+#[cfg(test)]
 mod tests;
 
 use std::sync::{Arc, Mutex};
@@ -51,6 +53,7 @@ pub use pd_kv::{PdCompCacheView, PdStageKvView};
 pub use types::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, DraftTicket};
 
 use engram_host::{EngramDmaRing, EngramTicket, SharedEngramHost};
+pub(crate) use types::DraftD2hRing;
 use types::{DeepseekV41Layer, DsparkDrafter};
 
 /// Each Engram layer owns its input and outstanding transfer, even when
