@@ -2,16 +2,19 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — PP Stage Rank Initialization, Weight Loading & CUDA Graph Capture.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use onecat_models::{PipelineStage, PipelineStageConfig, StageBuilder};
 use onecat_ops::linear::load_gemm_code;
 use onecat_ops::{Comm, GraphCache, Session, device_free_vram, stream_sync};
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, StageLayers};
+use onecat_plan::{
+    EngineConfig, ModelConfig, ModelFamily, PpStagePlan, SM70ExecutionPlan, StageLayers,
+};
 use onecat_weights::{LoadOptions, LoadTimings, SharedHostTensors, WeightArena};
 use tracing::{info, warn};
 
@@ -23,6 +26,92 @@ use super::stage_spec_access::{has_draft, max_verify_k, require_speculator};
 use super::stage_transport::StageTransport;
 use super::stage_worker::{PinnedI32Buf, StageRankInit, StageSamplerBufs};
 use super::wire::StageReadyReport;
+
+/// The plan with the KV blocks this stage can carry on its own card after loading. The plan's
+/// `vram` is the budget of the sizing stage, and the plan knows neither what the card holds
+/// by then nor what the arena really takes: the stage recounts from its own budget and the memory
+/// free now, and never takes more blocks than the plan. The master takes the minimum over all
+/// stages (`usable_kv_blocks`).
+/// Only for families whose stages recount (`ModelCapabilities::pp_stage_recounts_kv`).
+fn plan_for_loaded_stage(
+    plan: &SM70ExecutionPlan,
+    pp_stage: usize,
+    arena_bytes: u64,
+    free_after_load: u64,
+) -> Result<SM70ExecutionPlan> {
+    let mut stage_plan = plan.clone();
+    let Some(stage) = plan.pp_stages.as_ref().and_then(|s| s.stages.get(pp_stage)) else {
+        bail!("the plan has no pipeline stage {pp_stage} whose KV blocks could be recounted");
+    };
+    // A stage without KV layer allocates no blocks, whatever the plan says.
+    if stage.num_kv_blocks.is_none() {
+        return Ok(stage_plan);
+    }
+    let carriable = stage.for_loaded_stage(arena_bytes, free_after_load)?;
+    let blocks = plan.vram.num_kv_blocks.min(carriable);
+    // Logged for every stage, not only when it lowers: the numbers locate an allocation the
+    // stage budget misses (the plan held, yet the runner ran out of memory).
+    info!(
+        pp_stage,
+        plan_blocks = plan.vram.num_kv_blocks,
+        carriable_blocks = carriable,
+        blocks,
+        arena_bytes,
+        estimated_weights_bytes = stage.estimated_weights_bytes,
+        reserved_bytes = stage.reserved_bytes,
+        kv_block_bytes = stage.kv_block_bytes,
+        free_after_load,
+        "stage KV blocks after its weights load"
+    );
+    stage_plan.vram = stage.vram_with_blocks(&plan.vram, blocks, plan.block_size);
+    Ok(stage_plan)
+}
+
+/// The plan a stage builds its runner from once its weights are loaded: recounted
+/// (`plan_for_loaded_stage`) for a family whose stages recount, the plan itself for every other
+/// family, whose card is then not measured (`free_after_load` is not called).
+fn plan_after_load<'a>(
+    plan: &'a SM70ExecutionPlan,
+    family: ModelFamily,
+    pp_stage: usize,
+    arena_bytes: u64,
+    free_after_load: impl FnOnce() -> Result<u64>,
+) -> Result<Cow<'a, SM70ExecutionPlan>> {
+    if !family.capabilities().pp_stage_recounts_kv {
+        return Ok(Cow::Borrowed(plan));
+    }
+    plan_for_loaded_stage(plan, pp_stage, arena_bytes, free_after_load()?).map(Cow::Owned)
+}
+
+/// The stage runs the layers its pack holds. A plan bound to the split the pack records gives the
+/// stage the same layers. Without a record, a pack made with another `--layer-split` than the
+/// plan's is the user's choice: say so, because the plan's numbers for this stage are then
+/// estimates. A family whose stages recount their KV blocks from exactly these numbers is refused.
+fn check_held_layers(
+    stages: &PpStagePlan,
+    family: ModelFamily,
+    pp_stage: usize,
+    held: &Range<usize>,
+) -> Result<()> {
+    let StageLayers::Differs { planned } = stages.check_stage_layers(pp_stage, held)? else {
+        return Ok(());
+    };
+    if family.capabilities().pp_stage_recounts_kv {
+        bail!(
+            "stage {pp_stage}: the weight pack holds layers {held:?} but the plan's split {} \
+             gives the stage {planned:?}; the pack's record of its split does not match its tensors",
+            stages.layer_split()
+        );
+    }
+    warn!(
+        stage = pp_stage,
+        held = ?held,
+        planned = ?planned,
+        "the weight pack holds other layers than the plan's split {} gives this stage; running the pack's layers",
+        stages.layer_split()
+    );
+    Ok(())
+}
 
 /// Clears the abort flag of a stage's init for its next part. A rank that was quick to leave the
 /// last part must not take the flag back before the others have read it: they would go on with that
@@ -74,30 +163,28 @@ fn load_stage_runner<R: PipelineStage>(
         &load_opts,
     )?;
     drop(_evictor);
-    // The stage runs the layers its pack holds. A pack made with another `--layer-split` than the
-    // plan's is the user's choice; say so, because the plan's numbers for this stage are then
-    // estimates. Stage 0 checks that the layers of all stages make up the model.
+    // The stage runs the layers its pack holds; stage 0 checks that those of all stages make up
+    // the model.
     let held = arena.layer_range()?;
-    if let Some(stages) = &plan.pp_stages
-        && let StageLayers::Differs { planned } =
-            stages.check_stage_layers(config.pp_stage(), &held)?
-    {
-        warn!(
-            stage = config.pp_stage(),
-            held = ?held,
-            planned = ?planned,
-            "the weight pack holds other layers than the plan's split {} gives this stage; running the pack's layers",
-            stages.layer_split()
-        );
+    if let Some(stages) = &plan.pp_stages {
+        check_held_layers(stages, model_cfg.family, config.pp_stage(), &held)?;
     }
     let timings = arena.timings.clone();
+
+    let stage_plan = plan_after_load(
+        plan,
+        model_cfg.family,
+        config.pp_stage(),
+        arena.manifest.arena_bytes,
+        || Ok(device_free_vram(sess.device_id())?),
+    )?;
 
     let stage = PipelineStageConfig {
         dcp_comm,
         pp_stage: config.pp_stage(),
         pp_size: config.pp_size(),
     };
-    let runner = build(sess, arena, model_cfg, plan, rank, stage)?;
+    let runner = build(sess, arena, model_cfg, &stage_plan, rank, stage)?;
     Ok((runner, timings, held))
 }
 
@@ -558,6 +645,10 @@ pub(super) fn build_stage_ready_report(
         total_file_bytes: reports.iter().map(|r| r.timings.file_bytes_read).sum(),
     }
 }
+
+#[cfg(test)]
+#[path = "stage_worker_init_tests.rs"]
+mod recount_tests;
 
 #[cfg(test)]
 mod tests {

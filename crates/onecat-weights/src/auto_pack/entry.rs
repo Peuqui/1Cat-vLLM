@@ -21,6 +21,19 @@ fn entry_holds_drafter(opts: &HfPackOptions) -> bool {
     opts.pp_stage + 1 == opts.pp_size
 }
 
+/// What to say before an entry with a layer split of its own is packed; `None` for the packer's
+/// default split. Flags that change the planned split name another entry, so a start that looks
+/// like the last one can pack a whole set again.
+pub(super) fn new_split_notice(opts: &HfPackOptions) -> Option<String> {
+    let split = opts.layer_split.as_deref()?;
+    Some(format!(
+        "no cache entry holds stage {} of {} at the layer split {split}: packing it. The split is \
+         part of the cache key, so what changes the planned split (the cards, --max-concurrency, \
+         --prefill-chunk, --gpu-memory-util and other runtime flags) packs a new set",
+        opts.pp_stage, opts.pp_size
+    ))
+}
+
 /// The options that decide what the entry holds, which its cache key follows. A GLM drafter only
 /// goes into the last stage's entry, so switching it does not repack the other stages.
 pub(super) fn entry_key_options<'a>(
@@ -127,4 +140,24 @@ pub(super) fn pack_safetensors_entry(
         summary.has_dflash2 = true;
     }
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_entry_of_an_own_split_says_why_it_is_packed() {
+        assert_eq!(new_split_notice(&HfPackOptions::default()), None);
+        let opts = HfPackOptions {
+            pp_size: 3,
+            pp_stage: 2,
+            layer_split: Some("10,14,21".to_string()),
+            ..HfPackOptions::default()
+        };
+        let notice = new_split_notice(&opts).unwrap();
+        for said in ["stage 2 of 3", "layer split 10,14,21", "--max-concurrency"] {
+            assert!(notice.contains(said), "{notice}");
+        }
+    }
 }

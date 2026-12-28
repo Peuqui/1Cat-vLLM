@@ -19,7 +19,7 @@ use onecat_weights::{
     validate_overlays_for_source,
 };
 
-use crate::cache_cmd::{PackOverlayArgs, resolve_mtp_steps};
+use crate::cache_cmd::{PackOverlayArgs, bind_layout_to_pack, resolve_mtp_steps};
 
 /// Read-only preflight input shared across `plan`, `serve`, and `bench`.
 pub(crate) struct PreflightInput<'a> {
@@ -213,6 +213,9 @@ pub(crate) fn resolve_preflight_plan_with_scheduler(
     cfg.mtp_steps = resolve_mtp_steps(requested_mtp_steps, &pre.existing_pack_dir, default_k)?;
     cfg.model_path = pre.effective_model_dir.clone();
     cfg.pack_dir = pre.existing_pack_dir.clone();
+    if !cfg.pack_dir.as_os_str().is_empty() {
+        cfg.stage_layout = bind_layout_to_pack(cfg.stage_layout, &cfg.pack_dir, &pre.model_cfg)?;
+    }
     SM70ExecutionPlan::resolve_for_backend(
         &cfg,
         hw,
@@ -268,6 +271,10 @@ fn apply_validated_overlays(
 #[cfg(test)]
 #[path = "preflight_qsa_tests.rs"]
 mod qsa_tests;
+
+#[cfg(test)]
+#[path = "preflight_glm_tests.rs"]
+pub(crate) mod glm_tests;
 
 #[cfg(test)]
 mod tests {
