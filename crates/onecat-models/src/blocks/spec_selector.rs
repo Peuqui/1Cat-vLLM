@@ -248,7 +248,7 @@ impl SpecCandidateSelector {
         let (_, succ_ptr) = arena.get(SUCCESSOR_CODEBOOK)?;
         let hidden_proj =
             LinearWeight::resolve(arena, "dflash2.candidate_selector.hidden_projection")?;
-        let m8_hidden_proj = super::dflash2::weights::pack_m8_single(sess, &hidden_proj, stream)?;
+        let m8_hidden_proj = super::dflash2::linear::pack_m8_single(sess, &hidden_proj, stream)?;
         let top_k_usize = top_k_i32 as usize;
 
         let max_b = max_batch.max(1);
@@ -587,7 +587,7 @@ impl SpecCandidateSelector {
                 stream,
             )?;
         } else if self.head_scale != 1.0 {
-            super::dflash2::weights::linear_forward_fast(
+            super::dflash2::linear::linear_forward_fast(
                 &self.hidden_proj,
                 sess,
                 mask_hidden,
