@@ -5,6 +5,7 @@
 pub mod blocks;
 pub mod deepseek_v41;
 pub mod gemma4;
+pub mod glm5;
 pub mod glm_loop;
 pub mod inkling2;
 #[cfg(test)]

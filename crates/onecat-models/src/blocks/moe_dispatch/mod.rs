@@ -4,6 +4,7 @@
 // Resolves and executes MoE expert weights across FP8-Block, NVFP4 (RAW/QPN2/VEC4),
 // WNA16 (AWQ/GPTQ/W8A16), GGUF-Native (15 formats), FP16, and BF16 without `unsafe`.
 
+mod prepack;
 pub mod skinny;
 
 pub use skinny::{
