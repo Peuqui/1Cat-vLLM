@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 
+[features]
+# Environment of the tests that need external data or hardware (`test_env`), for other crates.
+test-support = []
+
 [dependencies]
 anyhow.workspace = true
 thiserror.workspace = true
