@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use onecat_models::StepInput;
+use onecat_models::{StepInput, VERIFY_REJECTED};
 
 use super::adaptive_verify::{PrefetchedVerifyResult, draft_block_of};
 use super::coordinator::PpCoordinator;
@@ -334,6 +334,35 @@ impl PpCoordinator {
         }
     }
 
+    /// Takes over or rejects the round a drain parked for `slot`; `None` when none is parked or it
+    /// is rejected. `takes` is the position and token a step continues the slot with and `None` for
+    /// a step that cannot use a verified round (grammar mask, logprobs, prefill, a reset or a
+    /// released slot). The commit goes to the stages with the next frame: all accepted tokens for a
+    /// round taken over, none for a rejected one. Until this decides, the slot's round stays
+    /// uncommitted on the stages, so every step that runs or drops the slot has to call it first.
+    pub(super) fn settle_parked_round(
+        &mut self,
+        slot: i32,
+        takes: Option<(i32, i32)>,
+    ) -> Option<PrefetchedVerifyResult> {
+        let index = usize::try_from(slot).ok()?;
+        let block_size = self.block_size;
+        let state = self.spec_slots.get_mut(index)?;
+        let round = state.prefetched_result.take()?;
+        if takes != Some((round.expected_pos, round.expected_tok)) {
+            self.maintenance.queue_commit(slot, VERIFY_REJECTED);
+            // Staged blocks past the last token the slot keeps hold nothing to copy back.
+            state.prune_unreached((round.expected_pos - 1).max(0) as usize, block_size);
+            state.pending_drafts = None;
+            return None;
+        }
+        let accepted = round.accepted_tokens.len();
+        self.maintenance.queue_commit(slot, accepted as i32 - 1);
+        self.spec_rounds += 1;
+        self.spec_accepted_tokens += accepted as u64;
+        Some(round)
+    }
+
     pub(super) fn drain_in_flight(&mut self) -> Result<()> {
         let verify_k_cap = self.spec_verify_k();
         while let Some(mb) = self.in_flight.pop_front() {
@@ -355,7 +384,6 @@ impl PpCoordinator {
                 let acc_cnt = (accepted_counts[s_idx] as usize).clamp(1, verify_k);
                 let acc_slice = &accepted_tokens[tok_off..tok_off + acc_cnt];
                 tok_off += acc_cnt;
-
                 let drafts_arr =
                     draft_block_of(&new_drafts, vb, verify_k_cap - 1, s_idx).map(<[i32]>::to_vec);
 
@@ -371,8 +399,6 @@ impl PpCoordinator {
                         verify_len: verify_k,
                     });
                 }
-                self.maintenance
-                    .queue_commit(seq.slot, (acc_cnt - 1) as i32);
             }
         }
         Ok(())

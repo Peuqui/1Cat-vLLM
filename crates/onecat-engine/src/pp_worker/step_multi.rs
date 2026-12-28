@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 
 use crate::request::TokenLogprobInfo;
 
-use super::adaptive_verify::draft_block_of;
+use super::adaptive_verify::{PrefetchedVerifyResult, draft_block_of};
 use super::coordinator::{InFlightMb, InFlightSeq, PpCoordinator};
 use super::prefill_pipe::prefill_step_conflicts_with_in_flight;
 use super::radix_sync::{MicroBatchSlice, plan_micro_batches};
@@ -82,11 +82,15 @@ impl PpCoordinator {
                 self.drain_in_flight_prefill()?;
             }
             for &slot in &step.input.reset_state_slots {
+                self.settle_parked_round(slot, None);
                 if slot >= 0 && (slot as usize) < self.spec_slots.len() {
                     self.spec_slots[slot as usize].clear();
                 }
             }
             for (s, &slot) in step.input.state_slots.iter().enumerate() {
+                // A prefill (also a jump-forward) cannot continue from a parked round; rejecting
+                // it first keeps its staged blocks out of the copies below.
+                self.settle_parked_round(slot, None);
                 if slot >= 0 && (slot as usize) < self.spec_slots.len() {
                     let known = self.known_blocks_for_seq(&step, s);
                     let st = &mut self.spec_slots[slot as usize];
@@ -165,6 +169,7 @@ impl PpCoordinator {
         }
 
         for &slot in &step.input.reset_state_slots {
+            self.settle_parked_round(slot, None);
             if slot >= 0 && (slot as usize) < self.spec_slots.len() {
                 self.spec_slots[slot as usize].clear();
             }
@@ -184,6 +189,19 @@ impl PpCoordinator {
                 }
             }
         }
+
+        // Take over or reject what a drain parked, before the width of this round is chosen and
+        // before the staged blocks are copied back.
+        let mut taken: Vec<Option<PrefetchedVerifyResult>> = (0..b)
+            .map(|i| {
+                let masked = step.token_mask_bitmasks.get(i).is_some_and(Option::is_some);
+                let wants_lp = step.want_logprobs.get(i).copied().unwrap_or(false)
+                    || step.top_logprobs.get(i).copied().unwrap_or(0) > 0;
+                let takes = (!masked && !wants_lp)
+                    .then(|| (step.input.positions[i], step.input.token_ids[i]));
+                self.settle_parked_round(step.input.state_slots[i], takes)
+            })
+            .collect();
 
         // Drain staged KV block allocations ONLY for sequences NOT currently executing in flight.
         for (i, &in_flight) in in_flight_orig_mask.iter().enumerate() {
@@ -227,30 +245,18 @@ impl PpCoordinator {
                 let pos = step.input.positions[i];
                 let tok = step.input.token_ids[i];
 
-                // Consume any already-computed result from a previously drained in-flight micro-batch.
-                if !seq_has_mask
-                    && !seq_wants_lp
-                    && slot >= 0
-                    && (slot as usize) < self.spec_slots.len()
-                {
-                    let prefetched = self.spec_slots[slot as usize]
-                        .prefetched_result
-                        .take()
-                        .filter(|pr| pr.expected_pos == pos && pr.expected_tok == tok);
-                    if let Some(pr) = prefetched {
-                        let acc_cnt = pr.accepted_tokens.len().clamp(1, verify_k_cap);
-                        let last_tok = pr.accepted_tokens[acc_cnt - 1];
-                        results[i] = pr.accepted_tokens;
-                        verify_lens[i] = pr.verify_len;
-                        if let Some(d) = pr.new_drafts {
-                            self.spec_slots[slot as usize].pending_drafts =
-                                Some((pos + (acc_cnt as i32), last_tok, d));
-                        }
-                        self.spec_rounds += 1;
-                        self.spec_accepted_tokens += acc_cnt as u64;
-                        ran_spec = true;
-                        continue;
+                // A round taken over from a drain answers this sequence; no step runs for it.
+                if let Some(round) = taken[i].take() {
+                    let accepted = round.accepted_tokens.len();
+                    if let Some(d) = round.new_drafts {
+                        let last_tok = round.accepted_tokens[accepted - 1];
+                        self.spec_slots[slot as usize].pending_drafts =
+                            Some((pos + (accepted as i32), last_tok, d));
                     }
+                    results[i] = round.accepted_tokens;
+                    verify_lens[i] = round.verify_len;
+                    ran_spec = true;
+                    continue;
                 }
 
                 let known_blocks = self.known_blocks_for_seq(&step, i);
@@ -592,23 +598,17 @@ impl PpCoordinator {
         }
 
         // 4. Standard decode path (high concurrency C > 16, top_k > 64, grammar mask, or logprobs):
-        // Consume any drained `prefetched_result` first, then pipeline remaining sequences.
+        // Rounds taken over from a drain answer their sequences; pipeline the remaining ones.
         let mut standard_indices = Vec::with_capacity(b);
         for (i, result) in results.iter_mut().enumerate() {
             let slot = step.input.state_slots[i];
-            let pos = step.input.positions[i];
-            let tok = step.input.token_ids[i];
             if slot >= 0 && (slot as usize) < self.spec_slots.len() {
-                let prefetched = self.spec_slots[slot as usize]
-                    .prefetched_result
-                    .take()
-                    .filter(|pr| pr.expected_pos == pos && pr.expected_tok == tok);
                 self.spec_slots[slot as usize].pending_drafts = None;
-                if let Some(pr) = prefetched {
-                    *result = pr.accepted_tokens;
-                    verify_lens[i] = pr.verify_len;
-                    continue;
-                }
+            }
+            if let Some(round) = taken[i].take() {
+                *result = round.accepted_tokens;
+                verify_lens[i] = round.verify_len;
+                continue;
             }
             standard_indices.push(i);
         }

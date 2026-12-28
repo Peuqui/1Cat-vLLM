@@ -18,6 +18,7 @@ use crate::blocks::{
 };
 use crate::{LinearWeight, PP_RING_SLOTS, PipelineStageConfig, handover_ring_slot_bytes};
 
+use super::c2_rounds::C2Rounds;
 use super::engram_host::{EngramDmaRing, load_shared_engram_host};
 use super::stage_impl::dspark_spec_profile;
 use super::types::{
@@ -283,9 +284,8 @@ impl DeepseekV41Rank {
         for _ in 0..num_c2_states {
             c2_verify_hists.push(sess.alloc_zeroed(max_verify_tokens * 2 * 512 * 4, stream)?);
             // Only active sequence slots `[0..=dummy_state_slot]` use verify rollback history.
-            c2_slot_hists.push(
-                sess.alloc_zeroed(active_state_slots * DSPARK_VERIFY_K * 2 * 512 * 4, stream)?,
-            );
+            c2_slot_hists
+                .push(sess.alloc_zeroed(C2Rounds::rows(active_state_slots) * 2 * 512 * 4, stream)?);
         }
         let max_kv_copy_pairs = (max_batch * 2).max(16);
         let d_kv_copy_src = sess.alloc_zeroed(max_kv_copy_pairs * 4, stream)?;
@@ -712,6 +712,7 @@ impl DeepseekV41Rank {
             c2_partial_states,
             c2_verify_hists,
             c2_slot_hists,
+            c2_rounds: C2Rounds::new(active_state_slots),
             d_kv_copy_src,
             d_kv_copy_dst,
             h_kv_copy_src,

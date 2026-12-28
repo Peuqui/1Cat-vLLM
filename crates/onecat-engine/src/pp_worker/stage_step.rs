@@ -25,6 +25,7 @@ use super::stage_step_io::{log_pp_prof, pp_profile_enabled, read_dev_i32, read_d
 use super::stage_step_spec::{
     record_output_tokens_tls, record_prompt_tokens_tls, reset_sparse_slots_tls,
     run_standard_sample, run_verify6_sparse_rejection, seed_penalty_slots_tls,
+    settle_penalty_rounds_tls,
 };
 use super::stage_transport::StageTransport;
 use super::stage_worker::{StageAsyncState, StageRankReply, StageSamplerBufs};
@@ -100,6 +101,10 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
             verify_k_cap as i32,
             stream,
         )?;
+        if runner.is_last_stage() {
+            // Before this step samples: a rejected round must not penalize its tokens.
+            settle_penalty_rounds_tls(&frame.commit_slots, &frame.commit_accept_idx);
+        }
         // `SharedEngramHost::commit_verify_accept` is serialized and deduplicated across
         // all TP ranks via monotonic `commit_seq` under `cache.lock()`, and every rank
         // runs it strictly before `prepare_engram_rows` on the same frame — no TP barrier needed.

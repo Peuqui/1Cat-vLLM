@@ -504,6 +504,7 @@ impl PpCoordinator {
             return;
         }
         self.bt_tx_sync.release_slot(slot);
+        self.settle_parked_round(slot, None);
         self.spec_slots[slot as usize].start_from_remote_drafts(pos, first_token, drafts);
     }
 
@@ -525,6 +526,7 @@ impl PpCoordinator {
         {
             let _ = self.drain_in_flight();
         }
+        self.settle_parked_round(slot, None);
         if slot >= 0 && (slot as usize) < self.spec_slots.len() {
             self.spec_slots[slot as usize].clear();
         }
@@ -638,6 +640,10 @@ mod kv_copy_order_tests;
 #[cfg(test)]
 #[path = "state_tier_order_tests.rs"]
 mod state_tier_order_tests;
+
+#[cfg(test)]
+#[path = "coordinator_sim_tests.rs"]
+mod sim_tests;
 
 #[cfg(test)]
 mod hello_tests {
