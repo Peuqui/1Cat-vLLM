@@ -888,6 +888,34 @@ impl Default for OnecatGemmFp16MultiDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatGemmFp16StackDesc {
+    pub a: *const c_void,
+    pub weights: [*const c_void; 5],
+    pub outputs: [*mut c_void; 5],
+    pub weight_rows: [i32; 5],
+    pub num_weights: i32,
+    pub m: i32,
+    pub k: i32,
+    pub shape: i32,
+}
+
+impl Default for OnecatGemmFp16StackDesc {
+    fn default() -> Self {
+        Self {
+            a: std::ptr::null(),
+            weights: [std::ptr::null(); 5],
+            outputs: [std::ptr::null_mut(); 5],
+            weight_rows: [0; 5],
+            num_weights: 0,
+            m: 0,
+            k: 0,
+            shape: -1,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatGemmFp16M8PackedDesc {
     pub a: *const c_void,
     pub w_packed: *const c_void,
@@ -6334,6 +6362,26 @@ crate::onecat_ffi_dispatch! {
         out_ptr: *mut *mut c_void,
     ) -> OnecatStatus;
     pub fn onecat_vram_free(sess: OnecatSession, ptr: *mut c_void);
+    pub fn onecat_vram_alloc_paged(
+        sess: OnecatSession,
+        nbytes: usize,
+        cuts: *const usize,
+        num_cuts: i32,
+        out_ptr: *mut *mut c_void,
+    ) -> OnecatStatus;
+    pub fn onecat_vram_release_pages(
+        ptr: *mut c_void,
+        nbytes: usize,
+        out_released: *mut usize,
+    ) -> OnecatStatus;
+    pub fn onecat_vram_share_pages(
+        bases: *const *mut c_void,
+        world: i32,
+        rank: i32,
+        offset: usize,
+        nbytes: usize,
+        out_released: *mut usize,
+    ) -> OnecatStatus;
     pub fn onecat_memcpy_h2d_async(
         dst_dev: *mut c_void,
         src_host: *const c_void,
@@ -6557,6 +6605,7 @@ crate::onecat_ffi_dispatch! {
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_comm_barrier(comm: OnecatComm, stream: OnecatStream) -> OnecatStatus;
+    pub fn onecat_comm_forget_buffers(comm: OnecatComm) -> OnecatStatus;
     pub fn onecat_comm_abort(comm: OnecatComm) -> OnecatStatus;
     pub fn onecat_comm_get_direct_push_mailbox(
         comm: OnecatComm,
@@ -6780,6 +6829,10 @@ crate::onecat_ffi_dispatch! {
     ) -> OnecatStatus;
     pub fn onecat_gemm_fp16_multi5_sm70(
         desc: *const OnecatGemmFp16MultiDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_gemm_fp16_stack(
+        desc: *const OnecatGemmFp16StackDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_fp16_pack_m8_concat(
@@ -7753,6 +7806,21 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatMlaTopkLocalDesc,
         blk_max_fp16: *const c_void,
         blk_max_stride: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_mla_index_topk_shared(
+        desc: *const OnecatMlaTopkLocalDesc,
+        stage: i32,
+        ranks: i32,
+        rank: i32,
+        all_hist: *const u16,
+        own_hist: *mut u16,
+        meta: *mut u32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_mla_index_topk_direct(
+        comm: OnecatComm,
+        desc: *const OnecatMlaTopkLocalDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_attn_mla_index_topk_merge(

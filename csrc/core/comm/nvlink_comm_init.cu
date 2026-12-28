@@ -282,6 +282,9 @@ __global__ __launch_bounds__(256, 4) void p2p_alltoall_chunked_kernel(
   const bool a16 = ((slice_bytes & 15u) == 0u) &&
                    ((reinterpret_cast<uintptr_t>(send_buf) & 15u) == 0u) &&
                    ((reinterpret_cast<uintptr_t>(recv_buf) & 15u) == 0u);
+  // A sender's place in a slot is the same in every turn, a short last one too. The barrier orders equal
+  // blocks only, so an early block of the last turn runs beside late ones that still read the slot.
+  const size_t place = max_chunk >> 4;
 
   for (size_t off = 0; off < slice_bytes; off += max_chunk) {
     const size_t chunk = (slice_bytes - off > max_chunk) ? max_chunk
@@ -302,11 +305,11 @@ __global__ __launch_bounds__(256, 4) void p2p_alltoall_chunked_kernel(
         const uint4* s3 = reinterpret_cast<const uint4*>(
             send_buf + static_cast<size_t>(p3) * slice_bytes + off);
         uint4* b1 = reinterpret_cast<uint4*>(tbl->stage_in[slot][p1]) +
-                    static_cast<size_t>(self) * n16;
+                    static_cast<size_t>(self) * place;
         uint4* b2 = reinterpret_cast<uint4*>(tbl->stage_in[slot][p2]) +
-                    static_cast<size_t>(self) * n16;
+                    static_cast<size_t>(self) * place;
         uint4* b3 = reinterpret_cast<uint4*>(tbl->stage_in[slot][p3]) +
-                    static_cast<size_t>(self) * n16;
+                    static_cast<size_t>(self) * place;
         // Simultaneous 3-link NVLink 2.0 push (all 3 NV2 peers active at once!).
         for (size_t i = tid; i < n16; i += stride) {
           const uint4 v1 = s1[i], v2 = s2[i], v3 = s3[i];
@@ -319,9 +322,9 @@ __global__ __launch_bounds__(256, 4) void p2p_alltoall_chunked_kernel(
                                       world_size, cur_gen);
         const uint4* my_box =
             reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
-        const uint4* r1 = my_box + static_cast<size_t>(p1) * n16;
-        const uint4* r2 = my_box + static_cast<size_t>(p2) * n16;
-        const uint4* r3 = my_box + static_cast<size_t>(p3) * n16;
+        const uint4* r1 = my_box + static_cast<size_t>(p1) * place;
+        const uint4* r2 = my_box + static_cast<size_t>(p2) * place;
+        const uint4* r3 = my_box + static_cast<size_t>(p3) * place;
         uint4* d1 = reinterpret_cast<uint4*>(
             recv_buf + static_cast<size_t>(p1) * slice_bytes + off);
         uint4* d2 = reinterpret_cast<uint4*>(
@@ -342,7 +345,7 @@ __global__ __launch_bounds__(256, 4) void p2p_alltoall_chunked_kernel(
           const uint4* src_p = reinterpret_cast<const uint4*>(
               send_buf + static_cast<size_t>(p) * slice_bytes + off);
           uint4* peer_box = reinterpret_cast<uint4*>(tbl->stage_in[slot][p]) +
-                            static_cast<size_t>(self) * n16;
+                            static_cast<size_t>(self) * place;
           for (size_t i = tid; i < n16; i += stride) {
             st_cg_v4_u32(peer_box + i, src_p[i]);
           }
@@ -353,7 +356,7 @@ __global__ __launch_bounds__(256, 4) void p2p_alltoall_chunked_kernel(
             reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
         for (int step = 1; step < W; ++step) {
           const int p = (self + step < W) ? (self + step) : (self + step - W);
-          const size_t base_v = static_cast<size_t>(p) * n16;
+          const size_t base_v = static_cast<size_t>(p) * place;
           uint4* dst_p = reinterpret_cast<uint4*>(
               recv_buf + static_cast<size_t>(p) * slice_bytes + off);
           for (size_t i = tid; i < n16; i += stride) {
@@ -447,8 +450,7 @@ void dispatch_alltoall_chunked(int world_size, int blocks, int threads,
 // ---- Kernel 5c: 1-RTT Zero-Fence LL + 32-CTA Pipelined 1-Hop NVLink P2P Pair Exchange ----
 __device__ __forceinline__ void p2p_pair_barrier(
     const P2PDevTable* __restrict__ tbl, uint32_t slot, int self, int peer, uint32_t gen) {
-  __threadfence_system();
-  __syncthreads();
+  __syncthreads();  // the release below covers every thread, see p2p_block_barrier
   if (threadIdx.x == 0) {
     st_release_sys_u32(&tbl->pair_flags[slot][peer][blockIdx.x], gen);
     const uint32_t* my_flag = &tbl->pair_flags[slot][self][blockIdx.x];
@@ -845,6 +847,13 @@ OnecatStatus p2p_recv(OnecatComm comm, void* buf, size_t nbytes,
   m.done_recorded = true;
   m.cv.notify_all();
   return ONECAT_OK;
+}
+
+void p2p_forget_buffers(OnecatComm comm) {
+  auto& g = *comm->p2p_group;
+  std::lock_guard<std::mutex> lk(g.ptr_cache_mu);
+  for (auto& entry : g.ptr_cache[comm->rank]) entry = {};
+  g.ptr_cache_next[comm->rank] = 0;
 }
 
 OnecatStatus p2p_abort(OnecatComm comm) {
@@ -1363,6 +1372,10 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
       if (st != ONECAT_OK) return st;
       ONECAT_CUDA_CHECK(cudaMalloc(&group->top1x_seq[r], sizeof(uint32_t)));
       ONECAT_CUDA_CHECK(cudaMemset(group->top1x_seq[r], 0, sizeof(uint32_t)));
+    }
+
+    if (all_p2p && world_size == onecat::comm::kTopkDirectRanks) {
+      ONECAT_CUDA_CHECK(group->make_topk_direct(r));
     }
 
     for (int32_t p = 0; p < world_size; ++p) {

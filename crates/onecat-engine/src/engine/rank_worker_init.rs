@@ -13,7 +13,7 @@ use anyhow::{Result, bail};
 use onecat_models::blocks::GraphBucketPolicy;
 use onecat_models::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, ModelRunner,
-    build_model_runner, spec_graph_key, start_rank_sidecar_prefetch,
+    build_model_runner, spec_graph_key, start_rank_sidecar_prefetch, tensors_freed_after_load,
 };
 use onecat_ops::linear::load_gemm_code;
 use onecat_ops::{Comm, GraphCache, OnecatStream, Session, device_query, stream_sync};
@@ -26,8 +26,9 @@ use super::host_state_slab::HostStateSlab;
 use super::sampler::SamplerBuffers;
 use super::types::{OverlapRankState, RankInitReport};
 
-pub(super) const MTP_GRAPH_BUCKETS: [usize; 16] =
-    [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 32, 64];
+pub(super) const MTP_GRAPH_BUCKETS: [usize; 20] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64,
+];
 
 /// Persistent per-rank CUDA session, NCCL comm, and synchronization primitives kept across Sleep/Wake.
 pub(super) struct RankCtx {
@@ -378,6 +379,10 @@ pub(super) fn capture_mtp_bucket_lockstep(
 pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankInitReport)> {
     let init_res = (|| -> Result<_> {
         ctx.sess.bind_thread()?;
+        // After a sleep the group is still the same, but all buffers are new.
+        if let Some(ref comm) = ctx.comm {
+            onecat_ops::comm::forget_buffers(comm)?;
+        }
         load_gemm_code(&ctx.sess, ctx.sess.compute_stream())?;
 
         // Start optional rank-local sidecar page-cache warm-up BEFORE WeightArena loading
@@ -395,6 +400,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             chunk_bytes: 16 * 1024 * 1024,
             repack_qpn2: ctx.config.repack_qpn2_on_load,
             strict_plan: ctx.config.strict_plan,
+            releasable: tensors_freed_after_load(&ctx.model_cfg),
         };
 
         let arena = WeightArena::load_rank(
@@ -409,11 +415,15 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
 
         let mut rank_plan = ctx.plan.clone();
         let after_load = device_query(ctx.sess.device_id())?;
-        rank_plan.vram = ctx.plan.vram.for_loaded_rank(
-            arena.manifest.arena_bytes,
-            after_load.free_vram_bytes,
-            ctx.plan.block_size,
-        );
+        rank_plan.vram = ctx
+            .plan
+            .vram
+            .for_loaded_rank(
+                arena.manifest.arena_bytes,
+                after_load.free_vram_bytes,
+                ctx.plan.block_size,
+            )
+            .with_freed_weights(arena.freed as u64, ctx.plan.block_size);
         let mut runner =
             build_model_runner(&ctx.sess, arena, &ctx.model_cfg, &rank_plan, ctx.rank)?;
         // Sparse prefill uses the hot budget to split collectives. Agree on the
@@ -734,7 +744,7 @@ mod tests {
     /// without a stream costs as much time as one with a stream.
     #[test]
     fn a_round_of_up_to_eight_streams_is_not_padded_and_a_larger_one_by_a_quarter_at_most() {
-        for n in 1..=24usize {
+        for n in 1..=64usize {
             let b = MTP_GRAPH_BUCKETS.into_iter().find(|&b| b >= n).unwrap();
             assert!(
                 if n <= 8 { b == n } else { 4 * b <= 5 * n },

@@ -207,12 +207,15 @@ impl PpCoordinator {
         //    requesting grammar masks or logprobs are isolated per-sequence into `plain_indices`
         //    so the rest of the batch stays speculative.
         if use_dspark && b <= DSPARK_MAX_CONCURRENCY {
-            let active_verify_k = if self.uses_looped_pp {
+            let base_verify_k = if self.uses_looped_pp {
                 resolve_looped_pp_verify_k(b, self.spec_dynamic)
             } else {
                 self.adaptive_verify
                     .resolve_verify_k(b, self.pp_size, self.spec_dynamic)
             };
+            let active_verify_k =
+                self.prices
+                    .select(b, base_verify_k, self.interactive_pp && self.spec_dynamic);
             let active_draft_k = active_verify_k.saturating_sub(1);
             let mut verify_indices = Vec::with_capacity(b);
             let mut plain_indices = Vec::new();
@@ -334,8 +337,7 @@ impl PpCoordinator {
                         specs.push((orig_i, slot, pos, tok, known_blocks));
                         seqs.push((orig_i, slot, pos, tok));
                     }
-                    let consume_ops = mb_idx == 0 && !resets_consumed;
-                    let resets = if consume_ops {
+                    let resets = if mb_idx == 0 && !resets_consumed {
                         resets_consumed = true;
                         step.input.reset_state_slots.clone()
                     } else {
@@ -346,7 +348,6 @@ impl PpCoordinator {
                         &specs,
                         active_verify_k,
                         resets,
-                        consume_ops,
                         step.step_offset,
                         false,
                     )?;
@@ -373,6 +374,20 @@ impl PpCoordinator {
                 }
             }
 
+            // Append one disjoint ordinary subset behind already-submitted verification.
+            // The reply FIFO is verify*, ordinary, next-verify*. Do not move maintenance
+            // across a reset or slot handoff.
+            let overlap = super::round_prices::overlap_standard(
+                self.interactive_pp,
+                running_mbs.len(),
+                plain_indices.len(),
+                step.input.reset_state_slots.is_empty(),
+            );
+            if overlap {
+                let sub = self.build_decode_subset_step(&step, &plain_indices, false);
+                let frame = self.next_frame(sub, STEP_MODE_STANDARD, 0);
+                self.send_and_run_stage0(frame)?;
+            }
             struct DeferredPrelaunch {
                 micro_batch_id: u32,
                 verify_k: usize,
@@ -389,7 +404,7 @@ impl PpCoordinator {
                 // or logprobs), defer sending the next verify wave until right after
                 // `plain_indices` completes so TCP frame order stays strictly FIFO while keeping
                 // the other speculative sequences continuously pipelined across rounds.
-                let defer_prelaunch = !plain_indices.is_empty();
+                let defer_prelaunch = !plain_indices.is_empty() && !overlap;
                 let prelaunch_limit =
                     if self.pp_size >= 2 && (1..=self.pp_size).contains(&running_mbs.len()) {
                         running_mbs.len()
@@ -421,12 +436,17 @@ impl PpCoordinator {
                             &accepted_counts[..vb],
                         );
                     }
-                    let next_verify_k = if self.uses_looped_pp {
+                    let base_next_verify_k = if self.uses_looped_pp {
                         resolve_looped_pp_verify_k(b, self.spec_dynamic)
                     } else {
                         self.adaptive_verify
                             .resolve_verify_k(b, self.pp_size, self.spec_dynamic)
                     };
+                    let next_verify_k = self.prices.select(
+                        b,
+                        base_next_verify_k,
+                        self.interactive_pp && self.spec_dynamic,
+                    );
                     let mut tok_off = 0usize;
                     let mut next_specs = Vec::with_capacity(vb);
                     let mut next_in_flight_seqs = Vec::with_capacity(vb);
@@ -491,7 +511,6 @@ impl PpCoordinator {
                             &next_specs,
                             next_verify_k,
                             Vec::new(),
-                            false,
                             step.step_offset.wrapping_add(1),
                             true,
                         )?;
@@ -532,7 +551,14 @@ impl PpCoordinator {
 
             let mut plain_logprobs: Option<Vec<Option<TokenLogprobInfo>>> = None;
             if !plain_indices.is_empty() {
-                let (toks, sub_lps) = if plain_indices.len() >= 4 && self.pp_size > 1 {
+                let (toks, sub_lps) = if overlap {
+                    match self.read_mixed_standard(plain_indices.len())? {
+                        StageStepReply::Standard { tokens, logprobs } => {
+                            (tokens, (!logprobs.is_empty()).then_some(logprobs))
+                        }
+                        _ => bail!("mixed decode expected ordinary subset"),
+                    }
+                } else if plain_indices.len() >= 4 && self.pp_size > 1 {
                     self.run_pipelined_standard_decode(&step, &plain_indices, !resets_consumed)?
                 } else {
                     let sub =
@@ -567,7 +593,6 @@ impl PpCoordinator {
                     &spec_refs,
                     def.verify_k,
                     Vec::new(),
-                    false,
                     step.step_offset.wrapping_add(1),
                     true,
                 )?;

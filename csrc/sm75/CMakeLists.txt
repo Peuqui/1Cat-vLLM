@@ -42,6 +42,7 @@ set(ONECAT_RUNTIME_SRCS
   "${ONECAT_CORE_DIR}/runtime/device_session.cpp"
   "${ONECAT_CORE_DIR}/runtime/sm_partition.cpp"
   "${ONECAT_CORE_DIR}/runtime/vram_pool.cpp"
+  "${ONECAT_CORE_DIR}/runtime/paged_vram.cpp"
   "${ONECAT_CORE_DIR}/runtime/pinned_ring.cpp"
   "${ONECAT_CORE_DIR}/runtime/graph_cache.cpp"
   "${ONECAT_CORE_DIR}/runtime/abort_coordinator.cpp"
@@ -134,6 +135,7 @@ endfunction()
 
 onecat_sm75_add_test(test_abi_layout "${ONECAT_CORE_DIR}/tests/test_abi_layout.cu")
 onecat_sm75_add_test(test_comm_abort_rendezvous "${ONECAT_CORE_DIR}/tests/test_comm_abort_rendezvous.cu")
+onecat_sm75_add_test(test_gemm_load_code "${ONECAT_CORE_DIR}/tests/test_gemm_load_code.cu")
 
 file(GLOB ONECAT_SM75_TEST_SRCS CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_*.cu"
