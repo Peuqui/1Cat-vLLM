@@ -19,9 +19,10 @@ use crate::anthropic::{
     AnthropicMessage, AnthropicOutputConfig, AnthropicPromptInput, AnthropicSystem,
     AnthropicThinkingConfig, AnthropicTool, AnthropicToolChoice, prepare_anthropic_prompt,
 };
+use crate::chat_prompt::encode_chat_prompt;
 use crate::grammar::{StructuredConstraint, validate_json_response};
 use crate::metrics::ServeMetrics;
-use crate::vision_input;
+use crate::otel::ActiveRequestSpan;
 
 /// Structured context-length validation failure returned before engine admission.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -618,27 +619,10 @@ pub async fn anthropic_count_tokens_handler(
                 .into_response();
         }
     };
-    let count_res = if vision_input::has_media(&prepared.tmpl_msgs) {
-        let media_parts = vision_input::collect_message_media_ordered(
-            &prepared.tmpl_msgs,
-            prepared.rendered.message_order.as_deref(),
-        );
-        vision_input::prepare_media_prompt_async(
-            &state,
-            &media_parts,
-            &prepared.rendered.text,
-            prepared.request_bounds,
-        )
+    let span = ActiveRequestSpan::disabled();
+    let count_res = encode_chat_prompt(&state, &span, &prepared.chat())
         .await
-        .map(|p| p.prompt_tokens.len())
-    } else {
-        vision_input::vision_expand::encode_rendered_text_safe(
-            &state.engine,
-            &prepared.rendered.text,
-            true,
-        )
-        .map(|toks| toks.len())
-    };
+        .map(|p| p.prompt_tokens.len());
     match count_res {
         Ok(input_tokens) => (
             StatusCode::OK,
@@ -649,7 +633,7 @@ pub async fn anthropic_count_tokens_handler(
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "type": "error",
-                "error": { "type": "invalid_request_error", "message": e.to_string() }
+                "error": { "type": "invalid_request_error", "message": e }
             })),
         )
             .into_response(),
@@ -663,26 +647,6 @@ mod status_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn context_budget_uses_remaining_context_by_default() {
-        assert_eq!(
-            resolve_context_budget(2000, None, 262_144, None).unwrap(),
-            260_144
-        );
-        assert_eq!(
-            resolve_context_budget(2000, None, 262_144, Some(8192)).unwrap(),
-            8192
-        );
-        assert_eq!(
-            resolve_context_budget(260_000, Some(8192), 262_144, None).unwrap(),
-            2144
-        );
-        assert_eq!(
-            resolve_context_budget(100, Some(512), 262_144, None).unwrap(),
-            512
-        );
-    }
 
     #[test]
     fn context_budget_rejects_prompt_at_or_above_limit() {

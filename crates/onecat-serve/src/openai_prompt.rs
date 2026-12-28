@@ -9,11 +9,12 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use onecat_engine::{FinishReason, VisionImageInput};
+use onecat_engine::FinishReason;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::ServeState;
+use crate::chat_prompt::{RenderedChat, encode_chat_prompt};
 use crate::chat_template::{
     ChatTemplateRenderer, RenderOptions, RenderedPrompt, TemplateMessage,
     validate_tool_result_references,
@@ -291,11 +292,14 @@ pub(crate) struct PreparedChatPrompt {
     pub request_bounds: vision_input::VisionPixelBounds,
 }
 
-pub(super) struct EncodedChatPrompt {
-    pub prompt_tokens: Vec<i32>,
-    pub vision_images: Vec<VisionImageInput>,
-    pub mrope_positions: Option<Vec<[i32; 3]>>,
-    pub mrope_position_delta: i32,
+impl PreparedChatPrompt {
+    pub fn chat(&self) -> RenderedChat<'_> {
+        RenderedChat {
+            messages: &self.tmpl_msgs,
+            rendered: &self.rendered,
+            request_bounds: self.request_bounds,
+        }
+    }
 }
 
 pub(crate) fn prepare_chat_prompt(
@@ -386,52 +390,6 @@ pub(crate) fn prepare_chat_prompt(
     })
 }
 
-pub(super) async fn encode_chat_prompt(
-    state: &ServeState,
-    span: &ActiveRequestSpan,
-    tmpl_msgs: &[TemplateMessage],
-    rendered: &RenderedPrompt,
-    request_bounds: vision_input::VisionPixelBounds,
-) -> Result<EncodedChatPrompt, String> {
-    if vision_input::has_media(tmpl_msgs) {
-        let t_media = Instant::now();
-        let media_parts = vision_input::collect_message_media_ordered(
-            tmpl_msgs,
-            rendered.message_order.as_deref(),
-        );
-        let p = vision_input::prepare_media_prompt_async(
-            state,
-            &media_parts,
-            &rendered.text,
-            request_bounds,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        span.record_vision_decode(t_media.elapsed());
-        Ok(EncodedChatPrompt {
-            prompt_tokens: p.prompt_tokens,
-            vision_images: p.vision_images,
-            mrope_positions: (!p.mrope_positions.is_empty()).then_some(p.mrope_positions),
-            mrope_position_delta: p.mrope_position_delta,
-        })
-    } else {
-        let t_tok = Instant::now();
-        let prompt_tokens = vision_input::vision_expand::encode_rendered_text_safe(
-            &state.engine,
-            &rendered.text,
-            true,
-        )
-        .map_err(|e| e.to_string())?;
-        span.record_tokenize(t_tok.elapsed());
-        Ok(EncodedChatPrompt {
-            prompt_tokens,
-            vision_images: Vec::new(),
-            mrope_positions: None,
-            mrope_position_delta: 0,
-        })
-    }
-}
-
 pub async fn tokenize_handler(
     State(state): State<ServeState>,
     ext_span: Option<Extension<ActiveRequestSpan>>,
@@ -476,15 +434,7 @@ pub async fn tokenize_handler(
                 Ok(p) => p,
                 Err(err) => return bad_request(guard, err),
             };
-            match encode_chat_prompt(
-                &state,
-                &span,
-                &prepared.tmpl_msgs,
-                &prepared.rendered,
-                prepared.request_bounds,
-            )
-            .await
-            {
+            match encode_chat_prompt(&state, &span, &prepared.chat()).await {
                 Ok(e) => e.prompt_tokens,
                 Err(err) => return bad_request(guard, err),
             }

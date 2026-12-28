@@ -6,6 +6,7 @@ pub mod anthropic;
 mod anthropic_stream;
 mod anthropic_types;
 pub mod audio_tower_worker;
+mod chat_prompt;
 pub mod chat_template;
 mod chat_template_lists;
 mod chat_template_pycompat;

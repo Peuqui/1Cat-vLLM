@@ -18,10 +18,11 @@ use uuid::Uuid;
 pub(crate) mod openai_prompt;
 
 use self::openai_prompt::{
-    ChatPromptInput, EncodedChatPrompt, PreparedChatPrompt, encode_chat_prompt,
-    openai_finish_reason_error, prepare_chat_prompt, validate_kv_capacity,
+    ChatPromptInput, PreparedChatPrompt, openai_finish_reason_error, prepare_chat_prompt,
+    validate_kv_capacity,
 };
 use crate::ServeState;
+use crate::chat_prompt::{EncodedChatPrompt, encode_chat_prompt};
 use crate::grammar::resolve_active_mask_constraint;
 use crate::lora_api::resolve_requested_lora;
 use crate::metrics::{ActiveRequestGuard, EndpointKind};
@@ -114,9 +115,17 @@ pub async fn chat_completions_handler(
         Ok(p) => p,
         Err(err) => return bad_request(guard, err),
     };
+    let encoded = match encode_chat_prompt(&state, &span, &prepared.chat()).await {
+        Ok(e) => e,
+        Err(err) => return bad_request(guard, err),
+    };
+    let EncodedChatPrompt {
+        prompt_tokens,
+        vision_images,
+        mrope_positions,
+        mrope_position_delta,
+    } = encoded;
     let PreparedChatPrompt {
-        tmpl_msgs,
-        rendered,
         constraint,
         tool_constraint,
         tools,
@@ -126,19 +135,9 @@ pub async fn chat_completions_handler(
         parse_tools,
         parse_reasoning,
         implicit_thinking,
-        request_bounds,
+        ..
     } = prepared;
     let tools_slice = tools.as_deref();
-
-    let EncodedChatPrompt {
-        prompt_tokens,
-        vision_images,
-        mrope_positions,
-        mrope_position_delta,
-    } = match encode_chat_prompt(&state, &span, &tmpl_msgs, &rendered, request_bounds).await {
-        Ok(e) => e,
-        Err(err) => return bad_request(guard, err),
-    };
 
     let prompt_len = prompt_tokens.len();
     span.record_tokens(prompt_len, 0);
