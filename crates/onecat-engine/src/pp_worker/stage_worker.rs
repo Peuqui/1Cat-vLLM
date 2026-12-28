@@ -19,6 +19,7 @@ use onecat_weights::{LoadTimings, WeightArena};
 use tracing::info;
 
 use super::adaptive_verify::resolve_step_graph_and_xfer;
+use super::cluster_failure::ClusterFailure;
 use super::ib_gate::{
     PpGateInit, PpIbSendGateShared, PpIbSendGateWorker, establish_pp_gate_links,
     should_gate_prefill_ib,
@@ -479,6 +480,13 @@ impl LocalPpStagePool {
         self.collector
             .take()
             .ok_or_else(|| anyhow::anyhow!("LocalPpStagePool reply collector already taken"))
+    }
+
+    /// Ends a step whose ranks do not reply once the cluster failed.
+    pub(super) fn end_steps_with(&mut self, cluster: ClusterFailure) {
+        if let Some(collector) = &mut self.collector {
+            collector.cluster = Some(cluster);
+        }
     }
 
     pub(super) fn ib_recv_shared(&self) -> Option<Arc<PpIbRecvShared>> {

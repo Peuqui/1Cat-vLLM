@@ -744,6 +744,15 @@ impl StageStepReply {
         }
     }
 
+    /// The frame of a stage that failed; it belongs to no micro-batch.
+    pub(super) fn encode_error(message: &str) -> Vec<u8> {
+        let mut w = WireWriter::with_capacity(8 + message.len());
+        w.u8(REPLY_STATUS_ERR);
+        w.u32(message.len() as u32);
+        w.buf.extend_from_slice(message.as_bytes());
+        w.buf
+    }
+
     pub(super) fn decode_tagged(buf: &[u8]) -> Result<(u32, Self)> {
         let mut r = WireReader::new(buf);
         let status = r.u8()?;
@@ -751,7 +760,7 @@ impl StageStepReply {
             let err_len = r.u32()? as usize;
             let err_bytes = r.take(err_len)?;
             let msg = String::from_utf8_lossy(err_bytes);
-            bail!("final PP stage step failed: {msg}");
+            bail!("PP stage step failed: {msg}");
         }
         let micro_batch_id = r.u32()?;
         let reply = match status {

@@ -223,7 +223,7 @@ impl PpCoordinator {
             recv_listener: None,
             next_stage_addr: peer_gate_addrs.get(1).copied().flatten(),
         };
-        let stage0_pool =
+        let mut stage0_pool =
             LocalPpStagePool::start(config, model_cfg, plan, &link_uids, stage0_gate, t_boot)?;
 
         // Collect StageReadyReport from Stages 1..PP-1.
@@ -394,6 +394,10 @@ impl PpCoordinator {
             lm_head_reason: plan.accel.lm_head.reason.clone(),
         };
 
+        let failure = ClusterFailure::default();
+        failure.watch_middle_stages(&peer_streams)?;
+        stage0_pool.end_steps_with(failure.clone());
+
         let stage0_has_vision_tower = stage0_pool.has_vision_tower;
         Ok((
             Self {
@@ -425,7 +429,7 @@ impl PpCoordinator {
                 bt_tx_sync: SlotBlockTableSync::default(),
                 spec_rounds: 0,
                 spec_accepted_tokens: 0,
-                failure: ClusterFailure::default(),
+                failure,
                 _dma_latency_guard: dma_latency_guard,
                 shutdown_sent: false,
             },
@@ -594,6 +598,7 @@ impl PpCoordinator {
                 "PP speculative summary"
             );
         }
+        self.failure.expect_closed_connections();
         for sock in &mut self.peer_streams {
             let _ = write_frame(sock, TAG_SHUTDOWN, &[]);
         }
@@ -610,6 +615,7 @@ impl PpCoordinator {
             return;
         }
         self.shutdown_sent = true;
+        self.failure.expect_closed_connections();
         let start = std::time::Instant::now();
         let peers = self.peer_streams.len().max(1) as u32;
         let per_peer_cap = (budget / peers).max(std::time::Duration::from_millis(200));
@@ -641,7 +647,7 @@ mod state_tier_order_tests;
 
 #[cfg(test)]
 #[path = "coordinator_sim_tests.rs"]
-mod sim_tests;
+pub(crate) mod sim_tests;
 
 #[cfg(test)]
 mod hello_tests {

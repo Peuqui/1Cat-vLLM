@@ -17,9 +17,8 @@ use anyhow::{Result, bail, ensure};
 use onecat_models::VERIFY_REJECTED;
 
 use crate::pp_worker::wire::{
-    PpWireFrame, REPLY_STATUS_ERR, STEP_MODE_PREFILL_CTX_ONLY, STEP_MODE_PREFILL_SPEC,
-    STEP_MODE_VERIFY_SPEC, SlotPenaltyHistory, StageStepReply, TAG_STEP, TAG_TOKENS, WireWriter,
-    read_frame, write_frame,
+    PpWireFrame, STEP_MODE_PREFILL_CTX_ONLY, STEP_MODE_PREFILL_SPEC, STEP_MODE_VERIFY_SPEC,
+    SlotPenaltyHistory, StageStepReply, TAG_STEP, TAG_TOKENS, read_frame, write_frame,
 };
 use crate::request::TokenLogprobInfo;
 
@@ -279,14 +278,7 @@ fn serve(mut sock: TcpStream, stage: &Mutex<SimStage>) -> Result<()> {
             .step(&frame);
         let bytes = match reply {
             Ok(reply) => reply.encode_tagged(frame.micro_batch_id),
-            Err(error) => {
-                let msg = format!("{error:#}");
-                let mut w = WireWriter::with_capacity(8 + msg.len());
-                w.u8(REPLY_STATUS_ERR);
-                w.u32(msg.len() as u32);
-                w.buf.extend_from_slice(msg.as_bytes());
-                w.buf
-            }
+            Err(error) => StageStepReply::encode_error(&format!("{error:#}")),
         };
         write_frame(&mut sock, TAG_TOKENS, &bytes)?;
     }

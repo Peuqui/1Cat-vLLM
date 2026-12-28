@@ -16,7 +16,7 @@ use crate::pp_worker::wire::PpStepResult;
 mod sim_stage;
 
 #[path = "cluster_failure_tests.rs"]
-mod cluster_failure_tests;
+pub(crate) mod cluster_failure_tests;
 
 use sim_stage::{SLOTS, SimStage, VOCAB};
 
@@ -72,12 +72,16 @@ struct Cluster {
 
 impl Cluster {
     fn new(speculate: bool, penalties: bool) -> Self {
+        Self::of_stages(2, speculate, penalties)
+    }
+
+    fn of_stages(pp_size: usize, speculate: bool, penalties: bool) -> Self {
         let profile = single_sequence_profile();
         let (sock, stage) = sim_stage::start(DRAFT_BLOCK).unwrap();
         let coord = PpCoordinator {
             stage0_pool: LocalPpStagePool::simulated(),
             peer_streams: vec![sock],
-            pp_size: 2,
+            pp_size,
             dcp_size: 1,
             vocab_size: VOCAB as usize,
             block_size: BLOCK_SIZE,

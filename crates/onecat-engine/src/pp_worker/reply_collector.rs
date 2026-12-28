@@ -4,12 +4,14 @@
 
 use std::collections::VecDeque;
 use std::sync::mpsc as std_mpsc;
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use onecat_models::DraftTicket;
 
 use crate::request::TokenLogprobInfo;
 
+use super::cluster_failure::ClusterFailure;
 use super::wire::StageStepReply;
 
 /// Per-rank execution result sent to `StageReplyCollector`; Stage 3 Rank 0 returns
@@ -34,11 +36,24 @@ pub(super) type RankDone = (usize, Result<StageRankReply>);
 
 /// Collects per-step replies across all local TP ranks in strict submission order.
 /// On Stages `1..PP-1`, moved to a dedicated reply thread so the TCP reader NEVER stalls on GPUs!
+///
+/// All ranks reply into one channel, so the first error of any rank ends the collection at once:
+/// the peers of a failed rank may never reply to that step (they wait for it inside a collective
+/// until the aborted group traps their kernels, or at a host barrier). A failed step ends the
+/// stage, and the replies of the ranks no longer line up after it, so every later collection fails.
+///
+/// The ranks of stage 0 may never reply either when another stage ended: they wait for it in a
+/// send. The collector of stage 0 therefore also ends with the cluster.
 pub(super) struct StageReplyCollector {
     done_rx: std_mpsc::Receiver<RankDone>,
     queued: Vec<VecDeque<StageRankReply>>,
     failed: Option<String>,
+    pub(super) cluster: Option<ClusterFailure>,
 }
+
+/// How often a collection of stage 0 that waits for its ranks looks for a failed cluster. A reply
+/// wakes it at once.
+const CLUSTER_CHECK: Duration = Duration::from_millis(200);
 
 impl StageReplyCollector {
     pub(super) fn new(done_rx: std_mpsc::Receiver<RankDone>, world_size: usize) -> Self {
@@ -46,6 +61,21 @@ impl StageReplyCollector {
             done_rx,
             queued: (0..world_size).map(|_| VecDeque::new()).collect(),
             failed: None,
+            cluster: None,
+        }
+    }
+
+    fn recv(&self) -> Result<RankDone> {
+        let ended = || anyhow::anyhow!("every PP stage rank worker ended");
+        let Some(cluster) = &self.cluster else {
+            return self.done_rx.recv().map_err(|_| ended());
+        };
+        loop {
+            match self.done_rx.recv_timeout(CLUSTER_CHECK) {
+                Ok(done) => return Ok(done),
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => return Err(ended()),
+                Err(std_mpsc::RecvTimeoutError::Timeout) => cluster.check()?,
+            }
         }
     }
 
@@ -54,13 +84,13 @@ impl StageReplyCollector {
             bail!("the PP stage failed in an earlier step: {first}");
         }
         while self.queued.iter().any(VecDeque::is_empty) {
-            let error = match self.done_rx.recv() {
+            let error = match self.recv() {
                 Ok((rank, Ok(reply))) => {
                     self.queued[rank].push_back(reply);
                     continue;
                 }
                 Ok((rank, Err(error))) => anyhow::anyhow!("PP stage rank {rank}: {error:#}"),
-                Err(_) => anyhow::anyhow!("every PP stage rank worker ended"),
+                Err(error) => error,
             };
             self.failed = Some(format!("{error:#}"));
             return Err(error);

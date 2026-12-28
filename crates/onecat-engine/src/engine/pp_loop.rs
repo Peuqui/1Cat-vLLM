@@ -519,3 +519,7 @@ pub(super) fn end_pp_coordinator(
     exit_guard.mark_exited_and_drain();
     teardown();
 }
+
+#[cfg(test)]
+#[path = "pp_loop_tests.rs"]
+mod tests;
