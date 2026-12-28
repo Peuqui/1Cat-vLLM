@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Barrier};
 
 use anyhow::{Result, bail};
-use onecat_models::deepseek_v41::DSPARK_BLOCK_SIZE;
+use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K};
 use onecat_models::{
     LOOPED_PP_PASS_B_GRAPH_BIT, LoopedExecEnv, LoopedPpPass, LoopedPpStage, LoopedSpecVerifyCommit,
 };
@@ -129,7 +129,7 @@ fn prepare_looped_frame(
             }
             None => {
                 runner.prepare_step(ctx.sess, &step.input, ctx.stream)?;
-                runner.set_spec_aux_capture(prep.is_prefill_dspark || prep.is_prefill_dspark_ctx);
+                runner.set_spec_aux_capture(prep.is_prefill_spec || prep.is_prefill_ctx_only);
             }
         }
     }
@@ -376,7 +376,7 @@ fn execute_stage3_full(
     apply_frame_maintenance(ctx, runner, async_state, frame)?;
     let prep = prepare_looped_frame(ctx, runner, async_state, frame, true)?;
     let step = &frame.step;
-    let logit_indices = if prep.is_prefill_dspark_ctx {
+    let logit_indices = if prep.is_prefill_ctx_only {
         Some(&[][..])
     } else if prep.is_verify || step.input.is_pure_decode || prep.use_graph_key.is_some() {
         None
@@ -422,7 +422,7 @@ fn execute_stage3_full(
         record_prompt_tokens_tls(ctx.sess, ctx.world_size, step, ctx.tp_barrier, ctx.stream)?;
     }
 
-    if prep.is_prefill_dspark_ctx {
+    if prep.is_prefill_ctx_only {
         let _ = runner.commit_spec_prefill_and_draft(
             ctx.env(),
             ctx.graph_cache,
@@ -494,14 +494,14 @@ fn execute_stage3_full(
         };
         return Ok(if ctx.rank == 0 {
             if let Some(ticket) = draft_ticket {
-                StageRankReply::PendingVerifyDspark {
+                StageRankReply::PendingVerifySpec {
                     accepted_counts,
                     accepted_tokens,
                     logprobs,
                     ticket,
                 }
             } else {
-                StageRankReply::Ready(StageStepReply::Verify6Dspark {
+                StageRankReply::Ready(StageStepReply::VerifySpec {
                     accepted_counts,
                     accepted_tokens,
                     new_drafts: Vec::new(),
@@ -524,7 +524,7 @@ fn execute_stage3_full(
         sb,
         async_state,
         step,
-        prep.is_prefill_dspark,
+        prep.is_prefill_spec,
         ctx.vocab_size,
         ctx.stream,
     )
@@ -635,6 +635,7 @@ pub(super) fn execute_looped_pp_rank_step(
                     {
                         let (_, prev_xfer, prev_async) = resolve_step_graph_and_xfer(
                             prev_frame,
+                            DSPARK_VERIFY_K,
                             |b| graph_cache.has(b as u64),
                             |vb, vk| graph_cache.has(verify_graph_key(vb, vk)),
                         );

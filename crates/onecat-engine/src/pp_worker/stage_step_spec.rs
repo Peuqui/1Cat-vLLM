@@ -9,7 +9,6 @@ use std::sync::Barrier;
 
 use anyhow::Result;
 use onecat_models::ModelRunner;
-use onecat_models::deepseek_v41::DSPARK_VERIFY_K;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::spec::{self as ops_spec, OnecatSpecRejectionTopkDesc, OnecatTpMergeSampleDesc};
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatSampleDesc, Session, stream_sync};
@@ -97,7 +96,8 @@ pub(super) fn run_verify6_sparse_rejection(
     stream: onecat_ops::OnecatStream,
 ) -> Result<VerifySampleOut> {
     let b = step.input.num_seqs as usize;
-    let vk = verify_k.clamp(1, DSPARK_VERIFY_K);
+    // The caller clamps `verify_k` to the verify length of the active profile.
+    let vk = verify_k.max(1);
     let sharded = runner.lm_head_is_sharded();
     let has_pen = step.has_penalties();
     let want_lp = step.requests_logprobs();

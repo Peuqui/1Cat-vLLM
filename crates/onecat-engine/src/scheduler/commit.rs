@@ -692,10 +692,10 @@ impl ContinuousScheduler {
         stats
     }
 
-    /// Commits synchronized multi-token speculative outputs (e.g. PP4 DSpark5 returning 1..=6
-    /// accepted tokens per sequence in one batched round). `verify_len_per_seq` holds the
-    /// positions each sequence's verify round checked (draft tokens plus the current one, `0` or
-    /// missing for a sequence that decoded without a round): the PP scheduler is built without
+    /// Commits synchronized multi-token speculative outputs (a PP speculator returning up to
+    /// `verify_k` accepted tokens per sequence in one batched round). `verify_len_per_seq` holds
+    /// the positions each sequence's verify round checked (draft tokens plus the current one, `0`
+    /// or missing for a sequence that decoded without a round): the PP scheduler is built without
     /// draft slots (`mtp_steps == 0`), so the draft counters come from the rounds the stages ran.
     pub fn commit_pp_spec_step<T: TokenizerDecode + ?Sized>(
         &mut self,
@@ -732,10 +732,10 @@ impl ContinuousScheduler {
             self.running[idx].last_token_at = Some(now);
 
             let verify_len = verify_len_per_seq.get(i).copied().unwrap_or(0);
-            let is_dspark_round = verify_len > 0;
+            let is_spec_round = verify_len > 0;
             let k_pp = verify_len.saturating_sub(1);
             let j_pp = toks.len().saturating_sub(1).min(k_pp);
-            if is_dspark_round {
+            if is_spec_round {
                 stats.mtp_rounds += 1;
                 stats.mtp_draft_proposed += k_pp;
                 stats.mtp_draft_accepted += j_pp;
@@ -744,7 +744,7 @@ impl ContinuousScheduler {
 
             let (mut emitted, mut finished) = (0usize, false);
             if let Some(detok) = self.detok_states.get_mut(&meta.seq_id) {
-                if is_dspark_round {
+                if is_spec_round {
                     detok.record_spec_round(k_pp, j_pp);
                 }
                 let seq = &mut self.running[idx];
@@ -762,7 +762,7 @@ impl ContinuousScheduler {
                     }
                 }
             }
-            if is_dspark_round {
+            if is_spec_round {
                 stats.mtp_accepted_tokens += emitted;
                 stats.mtp_draft_delivered += emitted.min(j_pp);
             }
