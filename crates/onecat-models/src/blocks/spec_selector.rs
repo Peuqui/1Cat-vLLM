@@ -22,7 +22,7 @@ use onecat_ops::{
 use onecat_weights::WeightArena;
 use tracing::info;
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 use super::{PackedM8Weight, UnifiedLmHead, require_comm};
 

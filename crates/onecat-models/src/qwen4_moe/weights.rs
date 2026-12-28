@@ -7,8 +7,8 @@ use onecat_ops::{DevicePtr, OnecatDtype, OnecatQuantLayout};
 use onecat_plan::{LayerKind, ModelConfig};
 use onecat_weights::WeightArena;
 
-use crate::LinearWeight;
 use crate::blocks::{LmHeadWeight, VocabParallelEmbed};
+use onecat_weights::LinearWeight;
 
 use super::types::{
     HcWeights, MoeExpertFormat, MoeExpertsWeights, MoeOrDenseMlp, QsaIndexerWeights,

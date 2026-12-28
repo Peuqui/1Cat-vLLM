@@ -11,11 +11,11 @@ use onecat_ops::{DevicePtr, OnecatDtype, OnecatQuantLayout, OnecatStream};
 use onecat_plan::{ModelConfig, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
 
-use crate::LinearWeight;
 use crate::blocks::{
     get_tensor_any, get_tensor_opt_any, resolve_dense_mlp, resolve_linear, resolve_linear_lm_head,
     resolve_linear_opt,
 };
+use onecat_weights::LinearWeight;
 
 use super::types::{
     Gemma4AttnKind, Gemma4AttnProj, Gemma4LayerWeights, Gemma4Meta, Gemma4MoeExperts,

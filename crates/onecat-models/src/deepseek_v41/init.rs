@@ -12,11 +12,11 @@ use onecat_plan::{AccelDecision, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy
 use onecat_weights::WeightArena;
 use tracing::info;
 
-use crate::LinearWeight;
 use crate::blocks::{
     LmHeadConfig, LmHeadWeight, StepDeviceStaging, StepStagingConfig, UnifiedLmHead,
     resolve_max_batch,
 };
+use onecat_weights::LinearWeight;
 
 use super::engram_host::{EngramDmaRing, load_shared_engram_host};
 use super::types::{

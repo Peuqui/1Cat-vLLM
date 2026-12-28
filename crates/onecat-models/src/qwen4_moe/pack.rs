@@ -12,7 +12,7 @@ use onecat_ops::{
 };
 use onecat_plan::ModelConfig;
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 use super::linear::{pack_m8_concat, pack_m8_single};
 use super::types::{
