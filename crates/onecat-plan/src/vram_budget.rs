@@ -319,6 +319,13 @@ fn evaluate_single(
     pack_probe: Option<OnecwPackProbe>,
     stage_cards: &[StageCard],
 ) -> Result<CandidateEval> {
+    // GLM-5.3 is recognised and its tensors are listed, but none of its layers has a budget: the
+    // generic estimate below would answer with numbers that mean nothing.
+    if model_cfg.family == ModelFamily::Glm5Next {
+        bail!(
+            "GLM-5.3 has no VRAM budget yet: this build reads the model but cannot plan or run it"
+        );
+    }
     if model_cfg.family == ModelFamily::Qwen4Moe {
         return Ok(evaluate_qwen4_single(
             config,

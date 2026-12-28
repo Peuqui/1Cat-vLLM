@@ -4,12 +4,10 @@
 // 128x128 block (HuggingFace blockwise FP8, e.g. the GLM-5.3 DFlash2 drafter checkpoint).
 
 use anyhow::{Result, bail};
+use onecat_plan::FP8_BLOCK;
 
 use crate::pack_ops::dequant_fp8_block_f32_to_fp16;
 use crate::st_reader::{RawSafetensorsStore, RawStDtype};
-
-/// Edge of a scale block, rows and columns.
-pub(crate) const FP8_BLOCK: usize = 128;
 
 /// FP16 exponent field (all ones = Inf/NaN).
 const F16_EXP_MASK: u16 = 0x7C00;

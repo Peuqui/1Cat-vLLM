@@ -165,7 +165,7 @@ impl ModelRecipe {
                 .unwrap_or(LayerKind::FullAttention);
 
             match layer_kind {
-                LayerKind::LinearAttention => {
+                LayerKind::LinearAttention | LayerKind::KdaAttention => {
                     blocks.push(MacroBlockDesc::LinearSsm {
                         layer_idx,
                         num_key_heads: cfg.linear_num_key_heads,
@@ -173,7 +173,7 @@ impl ModelRecipe {
                         key_head_dim: cfg.linear_key_head_dim,
                         value_head_dim: cfg.linear_value_head_dim,
                         conv_kernel: cfg.linear_conv_kernel_dim,
-                        per_key_decay: false,
+                        per_key_decay: layer_kind == LayerKind::KdaAttention,
                     });
                 }
                 LayerKind::MlaAttention => {
