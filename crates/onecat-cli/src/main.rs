@@ -26,7 +26,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use onecat_engine::OnecatEngine;
 use onecat_ops::query_backend_info;
-use onecat_plan::{DEFAULT_TP_WIDTH, EngineConfig, KvCodecKind, SM70ExecutionPlan};
+use onecat_plan::{DEFAULT_TP_WIDTH, EngineConfig, HostMemory, KvCodecKind, SM70ExecutionPlan};
 use onecat_weights::RebalanceStageRequest;
 use tracing_subscriber::EnvFilter;
 
@@ -216,6 +216,7 @@ async fn main() -> Result<()> {
             min_sm_clock,
             mtp_steps,
             hicache_gb,
+            embed_on_host,
             no_spec_dynamic,
             no_prefix_cache,
             no_strict,
@@ -253,7 +254,10 @@ async fn main() -> Result<()> {
                 gpu_memory_util,
                 strict_plan: !no_strict,
                 min_sm_clock_mhz: min_sm_clock.unwrap_or(0),
-                hicache_cpu_gb: hicache_gb,
+                host_memory: HostMemory {
+                    hicache_cpu_gb: hicache_gb,
+                    embed_on_host,
+                },
                 spec_dynamic: !no_spec_dynamic,
                 enable_prefix_cache: !no_prefix_cache,
                 ..defaults
@@ -298,6 +302,7 @@ async fn main() -> Result<()> {
             prompt,
             mtp_steps,
             hicache_gb,
+            embed_on_host,
             no_spec_dynamic,
             no_prefix_cache,
             no_cudagraph,
@@ -351,7 +356,10 @@ async fn main() -> Result<()> {
                     strict_plan: !no_strict,
                     enable_cudagraph: !no_cudagraph,
                     repack_qpn2_on_load: !no_repack_qpn2,
-                    hicache_cpu_gb: hicache_gb,
+                    host_memory: HostMemory {
+                        hicache_cpu_gb: hicache_gb,
+                        embed_on_host,
+                    },
                     spec_dynamic: !no_spec_dynamic,
                     enable_prefix_cache: !no_prefix_cache,
                     ..defaults.clone()
@@ -391,7 +399,10 @@ async fn main() -> Result<()> {
                 strict_plan: !no_strict,
                 enable_cudagraph: !no_cudagraph,
                 repack_qpn2_on_load: !no_repack_qpn2,
-                hicache_cpu_gb: hicache_gb,
+                host_memory: HostMemory {
+                    hicache_cpu_gb: hicache_gb,
+                    embed_on_host,
+                },
                 spec_dynamic: !no_spec_dynamic,
                 enable_prefix_cache: !no_prefix_cache,
                 ..defaults
@@ -455,6 +466,7 @@ async fn main() -> Result<()> {
             default_chat_template_kwargs,
             mtp_steps,
             hicache_gb,
+            embed_on_host,
             no_spec_dynamic,
             no_prefix_cache,
             no_cudagraph,
@@ -525,7 +537,10 @@ async fn main() -> Result<()> {
                     enable_cudagraph: !no_cudagraph,
                     min_sm_clock_mhz: min_sm_clock.unwrap_or(0),
                     repack_qpn2_on_load: !no_repack_qpn2,
-                    hicache_cpu_gb: hicache_gb,
+                    host_memory: HostMemory {
+                        hicache_cpu_gb: hicache_gb,
+                        embed_on_host,
+                    },
                     spec_dynamic: !no_spec_dynamic,
                     enable_prefix_cache: !no_prefix_cache,
                     ..defaults.clone()
@@ -569,7 +584,10 @@ async fn main() -> Result<()> {
                 host: host.clone(),
                 port,
                 repack_qpn2_on_load: !no_repack_qpn2,
-                hicache_cpu_gb: hicache_gb,
+                host_memory: HostMemory {
+                    hicache_cpu_gb: hicache_gb,
+                    embed_on_host,
+                },
                 spec_dynamic: !no_spec_dynamic,
                 enable_prefix_cache: !no_prefix_cache,
                 ..defaults

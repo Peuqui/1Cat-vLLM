@@ -6,7 +6,7 @@ use onecat_ops::DeviceInfo;
 use serde_json::json;
 
 use super::*;
-use crate::{EngineConfig, HostKvTierMode, KvCodecKind, SM70ExecutionPlan};
+use crate::{EngineConfig, HostKvTierMode, HostMemory, KvCodecKind, SM70ExecutionPlan};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -390,7 +390,10 @@ fn gpu_only_and_unified_plans_share_one_policy() {
         let gpu = resolve_on_volta(&engine_cfg(max_context), &v100s(), &model).unwrap();
         let unified = resolve_on_volta(
             &EngineConfig {
-                hicache_cpu_gb: 64.0,
+                host_memory: HostMemory {
+                    hicache_cpu_gb: 64.0,
+                    ..HostMemory::default()
+                },
                 ..engine_cfg(max_context)
             },
             &v100s(),
@@ -446,7 +449,10 @@ fn short_35b_plans_reject_undeclared_lengths_on_gpu_and_unified() {
         for hicache_cpu_gb in [0.0, 64.0] {
             let plan = |max_context| {
                 let cfg = EngineConfig {
-                    hicache_cpu_gb,
+                    host_memory: HostMemory {
+                        hicache_cpu_gb,
+                        ..HostMemory::default()
+                    },
                     ..engine_cfg(max_context)
                 };
                 resolve_on_volta(&cfg, &v100s(), &model)

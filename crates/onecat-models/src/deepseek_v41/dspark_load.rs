@@ -176,12 +176,11 @@ impl DeepseekV41Rank {
         }
         let load_opts = LoadOptions {
             loader_threads: loader_threads.max(2),
-            ring_slots: 4,
-            chunk_bytes: 16 * 1024 * 1024,
             repack_qpn2: false,
             strict_plan: false,
             releasable: |_| false,
             shareable: |_| false,
+            ..LoadOptions::default()
         };
         let arena = WeightArena::load_rank(
             sess,

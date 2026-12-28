@@ -17,6 +17,7 @@ use onecat_models::{
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, DevicePtr, GraphCache, OnecatStream, Session, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
+use onecat_weights::SharedHostTensors;
 use onecat_weights::{LoadOptions, LoadTimings, WeightArena};
 use tracing::{info, warn};
 
@@ -60,6 +61,7 @@ pub(super) fn init_pp_stage_runner(
     plan: &SM70ExecutionPlan,
     tp_barrier: &Barrier,
     graph_abort: &AtomicBool,
+    host_shared: &Arc<SharedHostTensors>,
 ) -> Result<(
     PpStageRunner,
     GraphCache,
@@ -98,6 +100,7 @@ pub(super) fn init_pp_stage_runner(
                 plan,
                 tp_barrier,
                 graph_abort,
+                host_shared,
             },
         )?
         .map(|(r, gc, sb, slab, rep)| (PpStageRunner::Stage(r), gc, sb, slab, rep))
@@ -251,12 +254,11 @@ pub(super) fn looped_stage_rank_init(
         onecat_ops::linear::load_gemm_code(sess, sess.compute_stream())?;
         let load_opts = LoadOptions {
             loader_threads: config.loader_threads,
-            ring_slots: 4,
-            chunk_bytes: 16 * 1024 * 1024,
             repack_qpn2: config.repack_qpn2_on_load,
             strict_plan: config.strict_plan,
             releasable: |_| false,
             shareable: |_| false,
+            ..LoadOptions::default()
         };
         let _evictor = RankCacheEvictor::maybe_start(&config.pack_dir, rank, world_size);
         let arena = WeightArena::load_rank(

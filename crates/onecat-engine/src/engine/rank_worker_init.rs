@@ -21,7 +21,7 @@ use onecat_ops::{
     Comm, GraphCache, OnecatStream, Session, device_free_vram, device_query, stream_sync,
 };
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
-use onecat_weights::{LoadOptions, WeightArena};
+use onecat_weights::{LoadOptions, SharedHostTensors, WeightArena};
 use tracing::{info, warn};
 
 use super::host_kv_slab::{RankHiCacheHost, SharedHostKvRegistry};
@@ -49,6 +49,7 @@ pub(super) struct RankCtx {
     pub(super) mtp_graph_abort: Arc<AtomicBool>,
     pub(super) lockstep_failed_gen: Arc<AtomicU64>,
     pub(super) shared_host_kv: Arc<SharedHostKvRegistry>,
+    pub(super) host_shared: Arc<SharedHostTensors>,
 }
 
 /// Per-rank active GPU resources dropped atomically on `WorkerCmd::Sleep` and rebuilt on `Wake`.
@@ -408,12 +409,14 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
 
         let load_opts = LoadOptions {
             loader_threads: ctx.config.loader_threads,
-            ring_slots: 4,
-            chunk_bytes: 16 * 1024 * 1024,
             repack_qpn2: ctx.config.repack_qpn2_on_load,
             strict_plan: ctx.config.strict_plan,
             releasable: tensors_freed_after_load(&ctx.model_cfg),
+            host_resident: ctx.plan.host_resident_tensors(ctx.config.pp_stage()),
+            // The ranks of this process share the host copy of a tensor they all hold alike.
+            host_shared: Arc::clone(&ctx.host_shared),
             shareable: tensors_kept_once(&ctx.model_cfg),
+            ..LoadOptions::default()
         };
 
         let arena = WeightArena::load_rank(
