@@ -71,7 +71,7 @@ pub(super) fn start_compiled_engine(
 ) -> Result<OnecatEngine> {
     let t_boot = Instant::now();
     let topo = plan.scheduler.topology;
-    topo.validate(plan.tp_size)?;
+    topo.validate(plan.tp_size())?;
 
     let recipe = ModelRecipe::from_model_config(&model_cfg);
     let recipe_json = recipe.to_json()?;
@@ -90,7 +90,7 @@ pub(super) fn start_compiled_engine(
     let l3_nvme_dir = (l3_nvme_kv_gib > 0).then(|| "/tmp/onecat_l3_nvme".to_owned());
     let create_params = CompiledCreateParams {
         dp_size,
-        tp_size: plan.tp_size.max(1) as u32,
+        tp_size: plan.tp_size().max(1) as u32,
         ep_size: topo.ep_size.max(1) as u32,
         kv_page_tokens: plan.block_size.max(1) as u32,
         max_concurrency_per_dp: max_conc_per_dp,
@@ -149,7 +149,7 @@ pub(super) fn start_compiled_engine(
 
     info!(
         dp = eff_dp,
-        tp = plan.tp_size,
+        tp = plan.tp_size(),
         ep = topo.ep_size,
         kv_page_tokens = eff_block_size,
         usable_pages_per_dp,
@@ -218,7 +218,7 @@ pub(super) fn start_compiled_engine(
         PdRole::Colocated,
         config.effective_served_name(),
         1,
-        plan.tp_size.saturating_mul(eff_dp),
+        plan.tp_size().saturating_mul(eff_dp),
         plan.dcp_size,
         eff_block_size,
         plan.max_context,

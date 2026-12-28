@@ -114,8 +114,8 @@ fn load_stage_runner<R: PipelineStage>(
 
     let stage = PipelineStageConfig {
         dcp_comm,
-        pp_stage: config.pp_stage,
-        pp_size: config.pp_size,
+        pp_stage: config.pp_stage(),
+        pp_size: config.pp_size(),
     };
     let runner = build(sess, arena, model_cfg, plan, rank, stage)?;
     Ok((runner, timings))
@@ -165,8 +165,8 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
             pp_send_comm,
             rank,
             world_size,
-            config.pp_stage,
-            config.pp_size,
+            config.pp_stage(),
+            config.pp_size(),
         )?;
 
         let stream = sess.compute_stream();
@@ -233,7 +233,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         )?;
         if rank == 0 {
             info!(
-                pp_stage = config.pp_stage,
+                pp_stage = config.pp_stage(),
                 dir = %dspark_dir.display(),
                 draft_buckets = ?draft_buckets,
                 "DSpark5 speculative drafter ready on final PP stage"
@@ -334,7 +334,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
 
             if let Err(e) = cap_res {
                 warn!(
-                    pp_stage = config.pp_stage,
+                    pp_stage = config.pp_stage(),
                     rank,
                     bucket,
                     error = %e,
@@ -414,7 +414,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
 
             if let Err(e) = cap_res {
                 warn!(
-                    pp_stage = config.pp_stage,
+                    pp_stage = config.pp_stage(),
                     rank,
                     verify_batch = vb,
                     verify_k = vk,
