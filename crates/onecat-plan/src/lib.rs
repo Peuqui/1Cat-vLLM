@@ -110,8 +110,8 @@ pub use glm_scratch::{
 };
 pub use glm_tp::GlmTpDims;
 pub use glm_weights::{
-    GLM5_DRAFTER_EMBEDDING, GLM5_DRAFTER_SIDECAR, GlmPackedTensor, ONECW_TENSOR_ALIGN,
-    glm_arena_bytes, glm_embedding_tensor, glm_head_tensors, glm_layer_tensors,
+    GLM5_DRAFTER_EMBEDDING, GLM5_DRAFTER_SIDECAR, GLM_HC_SCALES, GlmPackedTensor,
+    ONECW_TENSOR_ALIGN, glm_arena_bytes, glm_embedding_tensor, glm_head_tensors, glm_layer_tensors,
 };
 pub use glm_workspace::GLM_KDA_CHUNK_MIN_WINDOW;
 pub use host_kv_budget::{

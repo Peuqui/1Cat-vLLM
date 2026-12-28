@@ -13,8 +13,9 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use anyhow::{Result, bail, ensure};
-use onecat_models::{SpecProfile, StepInput, VERIFY_REJECTED};
+use anyhow::{Result, ensure};
+use onecat_models::glm5::KdaReplayTracker;
+use onecat_models::{SpecProfile, StepInput};
 
 use crate::pp_worker::stage_spec_access::commits_step_context;
 use crate::pp_worker::wire::{
@@ -31,44 +32,16 @@ pub(super) const VOCAB: i32 = 17;
 struct SlotState {
     /// Tokens the recurrent state holds.
     applied: Vec<i32>,
-    /// The tokens of a verify that is not committed yet.
-    verified: Option<Vec<i32>>,
-    /// The accepted tokens of the last committed verify, which the next forward replays.
-    pending: Vec<i32>,
+    /// The tokens a verify recorded, per side.
+    recorded: [Vec<i32>; 2],
     /// The token at every position the drafter's context holds.
     context: HashMap<i32, i32>,
-}
-
-impl SlotState {
-    /// `accept_idx + 1` tokens of the last verify stay; `VERIFY_REJECTED` keeps none.
-    fn commit(&mut self, accept_idx: i32) -> Result<()> {
-        let Some(mut tokens) = self.verified.take() else {
-            bail!("commit without a verify");
-        };
-        ensure!(
-            (VERIFY_REJECTED..tokens.len() as i32).contains(&accept_idx),
-            "accept index {accept_idx} outside the verify of {} tokens",
-            tokens.len()
-        );
-        tokens.truncate((accept_idx + 1) as usize);
-        self.pending = tokens;
-        Ok(())
-    }
-
-    /// Moves the accepted tokens into the state; every verify must be committed first.
-    fn replay(&mut self) -> Result<()> {
-        ensure!(
-            self.verified.is_none(),
-            "forward over an uncommitted verify"
-        );
-        self.applied.append(&mut self.pending);
-        Ok(())
-    }
 }
 
 pub(super) struct SimStage {
     slots: Vec<SlotState>,
     history: SlotPenaltyHistory,
+    tracker: KdaReplayTracker,
     /// The speculator it simulates.
     profile: SpecProfile,
     /// The mode of every frame received, in order.
@@ -107,6 +80,7 @@ impl SimStage {
         Self {
             slots: vec![SlotState::default(); SLOTS],
             history: SlotPenaltyHistory::default(),
+            tracker: KdaReplayTracker::new(SLOTS, profile.draft_block() as i32 + 1),
             profile,
             modes: Vec::new(),
             commits: Vec::new(),
@@ -123,9 +97,21 @@ impl SimStage {
     /// The tokens the state of `slot` holds once everything committed is replayed. Fails while a
     /// verify of the slot is uncommitted.
     pub(super) fn state(&self, slot: i32) -> Result<Vec<i32>> {
-        let mut s = self.slots[slot as usize].clone();
-        s.replay()?;
-        Ok(s.applied)
+        let mut tracker = self.tracker.clone();
+        let s = &self.slots[slot as usize];
+        let mut state = s.applied.clone();
+        if let Some(plan) = tracker.flush(&[slot])? {
+            state.extend_from_slice(&s.recorded[plan.sides[0] as usize][..plan.lens[0] as usize]);
+        }
+        Ok(state)
+    }
+
+    fn replay(&mut self, slots: &[i32], lens: &[i32], sides: &[i32]) {
+        for ((&slot, &len), &side) in slots.iter().zip(lens).zip(sides) {
+            let s = &mut self.slots[slot as usize];
+            let tokens = s.recorded[side as usize][..len as usize].to_vec();
+            s.applied.extend(tokens);
+        }
     }
 
     /// The drafter's context takes the tokens of sequence `seq` of a step, as the last stage does
@@ -171,9 +157,8 @@ impl SimStage {
     fn step(&mut self, frame: &PpWireFrame) -> Result<StageStepReply> {
         self.modes.push(frame.mode);
         if !frame.commit_slots.is_empty() {
-            for (&slot, &accept_idx) in frame.commit_slots.iter().zip(&frame.commit_accept_idx) {
-                self.slots[slot as usize].commit(accept_idx)?;
-            }
+            self.tracker
+                .commit(&frame.commit_slots, &frame.commit_accept_idx)?;
             self.history
                 .settle_verify(&frame.commit_slots, &frame.commit_accept_idx);
             self.commits.extend(
@@ -188,6 +173,7 @@ impl SimStage {
         let input = &step.input;
         if !input.reset_state_slots.is_empty() {
             self.history.reset_slots(&input.reset_state_slots);
+            self.tracker.reset(&input.reset_state_slots)?;
             for &slot in &input.reset_state_slots {
                 self.slots[slot as usize] = SlotState::default();
             }
@@ -195,8 +181,8 @@ impl SimStage {
         if frame.mode == STEP_MODE_VERIFY_SPEC {
             return self.verify(frame);
         }
-        for &slot in &input.state_slots {
-            self.slots[slot as usize].replay()?;
+        if let Some(plan) = self.tracker.flush(&input.state_slots)? {
+            self.replay(&input.state_slots, &plan.lens, &plan.sides);
         }
         for (s, &slot) in input.state_slots.iter().enumerate() {
             let beg = input.query_start_loc[s] as usize;
@@ -261,9 +247,8 @@ impl SimStage {
             self.profile.max_round_seqs()
         );
         let vk = input.max_q_len as usize;
-        for &slot in &input.state_slots {
-            self.slots[slot as usize].replay()?;
-        }
+        let plan = self.tracker.verify(&input.state_slots, vk as i32)?;
+        self.replay(&input.state_slots, &plan.lens, &plan.sides);
         let mut counts = Vec::new();
         let mut outputs = vec![0; input.state_slots.len() * vk];
         for (s, &slot) in input.state_slots.iter().enumerate() {
@@ -276,7 +261,7 @@ impl SimStage {
                 input.positions[s * vk]
             );
             self.commit_context(input, s);
-            self.slots[slot as usize].verified = Some(query.to_vec());
+            self.slots[slot as usize].recorded[plan.sides[s] as usize ^ 1] = query.to_vec();
             let mut history = self.counts(slot);
             let mut accepted = 0;
             for (j, &tok) in query.iter().enumerate() {
