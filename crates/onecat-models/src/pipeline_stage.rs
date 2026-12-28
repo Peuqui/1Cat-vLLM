@@ -15,7 +15,7 @@ use onecat_weights::WeightArena;
 use crate::deepseek_v41::{DraftTicket, PdStageKvView};
 use crate::{DeepseekV41Rank, GraphCaptureDims, ModelRunner, StepInput};
 
-/// Double-buffered ring depth shared by the engine's IB receive/send rings and the draft D2H rings.
+/// Depth of the double-buffered receive and send rings between the stages.
 pub const PP_RING_SLOTS: usize = 2;
 
 /// Largest PP micro-batch (tokens) handed over asynchronously through the transfer rings; larger

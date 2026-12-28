@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // The family-to-runner dispatch of the pipeline engine: which stage runner type a model config
 // selects. No GPU; only the selection, `build` is never called.
 
