@@ -76,7 +76,15 @@ impl Cluster {
     }
 
     fn of_stages(pp_size: usize, speculate: bool, penalties: bool) -> Self {
-        let profile = single_sequence_profile();
+        Self::with_profile(single_sequence_profile(), pp_size, speculate, penalties)
+    }
+
+    fn with_profile(
+        profile: SpecProfile,
+        pp_size: usize,
+        speculate: bool,
+        penalties: bool,
+    ) -> Self {
         let (sock, stage) = sim_stage::start(DRAFT_BLOCK).unwrap();
         let coord = PpCoordinator {
             stage0_pool: LocalPpStagePool::simulated(),
@@ -349,6 +357,42 @@ fn a_round_a_prefill_of_another_sequence_drained_is_taken_over() {
     }
 }
 
+/// The speculator of DeepSeek V4.1 verifies several sequences at once, so rounds of one sequence
+/// run ahead while another one joins, on every number of stages.
+#[test]
+fn several_sequences_that_speculate_ahead_decode_as_they_do_alone() {
+    for (pp_size, penalties) in [(2, false), (2, true), (3, false), (3, true)] {
+        for joining in 1..=3 {
+            let profile = onecat_models::deepseek_v41::dspark_spec_profile().unwrap();
+            let mut cluster = Cluster::with_profile(profile, pp_size, true, penalties);
+            let mut seqs = vec![Seq::new(0, 1)];
+            cluster.prefill(&mut seqs[0]);
+            cluster.run_ahead(&mut seqs[0]);
+            for slot in 1..=joining {
+                let mut seq = Seq::new(slot, 1 + slot);
+                cluster.prefill(&mut seq);
+                seqs.push(seq);
+            }
+            for _ in 0..6 {
+                let mut step: Vec<_> = seqs.iter_mut().map(|seq| (seq, Ask::Plain)).collect();
+                cluster.decode(&mut step);
+            }
+            // A step with logprobs takes the standard path and leaves no round uncommitted.
+            let mut step: Vec<_> = seqs.iter_mut().map(|seq| (seq, Ask::Logprobs)).collect();
+            cluster.decode(&mut step);
+            for (first, seq) in (1..).zip(&seqs) {
+                let (output, state, counts) =
+                    reference(first, seq.output.len(), usize::MAX, penalties);
+                let at = format!("{pp_size} stages, {} sequences", seqs.len());
+                assert_eq!(seq.output, output, "{at}");
+                let stage = cluster.stage();
+                assert_eq!(stage.state(seq.slot).unwrap(), state, "{at}");
+                assert_eq!(stage.counts(seq.slot), counts, "{at}");
+            }
+        }
+    }
+}
+
 /// Two sequences are more than the speculator verifies at once, so the step takes the standard
 /// path; it must not take a parked round for a sequence with a mask or logprobs.
 #[test]
@@ -439,4 +483,34 @@ fn every_path_that_drops_a_parked_round_rejects_it() {
             "path {path}"
         );
     }
+}
+
+/// `--interactive-pp` sends the ordinary subset behind the verify: here the sequence that asks for
+/// logprobs. Its reply is checked like every other one.
+#[test]
+fn a_broken_reply_to_the_ordinary_subset_behind_a_verify_ends_the_cluster() {
+    let profile = onecat_models::deepseek_v41::dspark_spec_profile().unwrap();
+    let mut cluster = Cluster::with_profile(profile, 2, true, false);
+    cluster.coord.interactive_pp = true;
+    let (mut a, mut b) = (Seq::new(0, 1), Seq::new(1, 2));
+    cluster.prefill(&mut a);
+    cluster.prefill(&mut b);
+    cluster.stage().short_standard_replies = true;
+    let mut step = wire_step(
+        vec![*a.output.last().unwrap(), *b.output.last().unwrap()],
+        vec![a.position() as i32, b.position() as i32],
+        vec![0, 1, 2],
+        vec![a.slot, b.slot],
+        true,
+    );
+    step.want_logprobs = vec![false, true];
+    step.top_logprobs = vec![0; 2];
+    step.step_offset = cluster.step_offset + 1;
+    let result = cluster.coord.execute_step_multi(Arc::new(step), true);
+    let error = result.err().unwrap().to_string();
+    assert!(
+        error.contains("unexpected mixed decode reply token count"),
+        "{error}"
+    );
+    assert!(cluster.coord.failure().is_some());
 }

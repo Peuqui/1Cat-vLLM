@@ -17,8 +17,9 @@ use anyhow::{Result, bail, ensure};
 use onecat_models::VERIFY_REJECTED;
 
 use crate::pp_worker::wire::{
-    PpWireFrame, STEP_MODE_PREFILL_CTX_ONLY, STEP_MODE_PREFILL_SPEC, STEP_MODE_VERIFY_SPEC,
-    SlotPenaltyHistory, StageStepReply, TAG_STEP, TAG_TOKENS, read_frame, write_frame,
+    PpWireFrame, STEP_MODE_PREFILL_CTX_ONLY, STEP_MODE_PREFILL_SPEC, STEP_MODE_STANDARD,
+    STEP_MODE_VERIFY_SPEC, SlotPenaltyHistory, StageStepReply, TAG_STEP, TAG_TOKENS, read_frame,
+    write_frame,
 };
 use crate::request::TokenLogprobInfo;
 
@@ -68,6 +69,8 @@ pub(super) struct SimStage {
     draft_block: usize,
     /// Every commit received: `(slot, accept index)`.
     pub(super) commits: Vec<(i32, i32)>,
+    /// Ordinary replies lose their last token, as from a broken stage.
+    pub(super) short_standard_replies: bool,
 }
 
 /// The token after `state`, under the penalty history and, if given, a grammar mask.
@@ -100,6 +103,7 @@ impl SimStage {
             history: SlotPenaltyHistory::default(),
             draft_block,
             commits: Vec::new(),
+            short_standard_replies: false,
         }
     }
 
@@ -200,6 +204,9 @@ impl SimStage {
                 }));
             }
             tokens.push(tok);
+        }
+        if frame.mode == STEP_MODE_STANDARD && self.short_standard_replies {
+            tokens.pop();
         }
         Ok(if frame.mode == STEP_MODE_PREFILL_SPEC {
             StageStepReply::PrefillSpec {
