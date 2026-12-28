@@ -399,6 +399,14 @@ impl SM70ExecutionPlan {
             .pp_stages
             .as_ref()
             .map_or_else(String::new, |pp| format!("{}\n", pp.summary()));
+        let embed_line = match (&self.embed_on_host_note, self.embed_on_host) {
+            (_, true) => format!(
+                "[8c] Embedding  : host RAM (first stage, mapped, gathered over UVA; {:.2} GiB less VRAM)\n",
+                self.embed_host_bytes as f64 / gib
+            ),
+            (Some(reason), false) => format!("[8c] Embedding  : VRAM ({reason})\n"),
+            (None, false) => String::new(),
+        };
         let ver = env!("CARGO_PKG_VERSION");
         let arch = if self.sm_version.is_empty() {
             "SM70".to_string()
@@ -415,7 +423,7 @@ impl SM70ExecutionPlan {
              [6] MoE        : {} | Comm: {}\n\
              [7] KV Codec   : {} (block={}, pre-load est {} blocks = {} tokens, {kv_gib:.2} GiB)\n\
              [8] VRAM/Rank  : total={tot_gib:.2} GiB usable={use_gib:.2} GiB weights~={w_gib:.2} GiB scratch={sc_gib:.2} GiB gdn={gdn_gib:.2} GiB\n\
-             {pp_line}[9] Runtime    : max_ctx={} max_conc={} prefill_chunk={} short_prompt_chunk={short_prompt_str} prefix_cache={}{rope_str}\n\
+             {pp_line}{embed_line}[9] Runtime    : max_ctx={} max_conc={} prefill_chunk={} short_prompt_chunk={short_prompt_str} prefix_cache={}{rope_str}\n\
              [10] Graphs    : buckets=[{buckets_str}] | Spec: {spec_str} | Sampler: {}\n\
              [11] Mini-PD   : {}\n\
              {}",

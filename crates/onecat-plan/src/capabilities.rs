@@ -52,6 +52,9 @@ pub struct ModelCapabilities {
     pub supports_l2_hicache: bool,
     /// Whether the family supports decoupled L2 CPU pinned prefix-state offload (`HostStateSlab`).
     pub supports_l2_state_offload: bool,
+    /// Whether the rank runner only gathers rows from the token embedding (no GEMM, copy or tied
+    /// LM head reads it), so the table may sit in host RAM and be read over UVA (`--embed-on-host`).
+    pub supports_host_embedding: bool,
 }
 
 impl ModelFamily {
@@ -72,6 +75,7 @@ impl ModelFamily {
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
+                supports_host_embedding: false,
             },
             Self::Gemma4 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -86,6 +90,7 @@ impl ModelFamily {
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
                 supports_l2_state_offload: false,
+                supports_host_embedding: false,
             },
             Self::Qwen4Moe => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -100,6 +105,7 @@ impl ModelFamily {
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
+                supports_host_embedding: false,
             },
             Self::DeepseekV41 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -115,6 +121,7 @@ impl ModelFamily {
                 fixed_kv_codec: Some(KvCodecKind::Int8PerTokenHead),
                 supports_l2_hicache: false,
                 supports_l2_state_offload: true,
+                supports_host_embedding: true,
             },
             Self::GlmLoop => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -129,6 +136,8 @@ impl ModelFamily {
                 fixed_kv_codec: Some(KvCodecKind::Int8PerTokenHead),
                 supports_l2_hicache: false,
                 supports_l2_state_offload: true,
+                // Its loader does not take host-resident tensors.
+                supports_host_embedding: false,
             },
             Self::Inkling2 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -143,6 +152,7 @@ impl ModelFamily {
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
+                supports_host_embedding: false,
             },
             Self::Mistral5 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -157,6 +167,7 @@ impl ModelFamily {
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
+                supports_host_embedding: false,
             },
             Self::MuseGlimmer => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -173,6 +184,7 @@ impl ModelFamily {
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
+                supports_host_embedding: false,
             },
         }
     }
@@ -296,6 +308,11 @@ impl ModelFamily {
         }
     }
 
+    #[inline]
+    pub const fn supports_host_embedding(self) -> bool {
+        self.capabilities().supports_host_embedding
+    }
+
     /// Resolves the L2 pinned-host HiCache budget (`--hicache-gb`) this family can actually use.
     ///
     /// Returns the effective budget plus the diagnostic to surface when a positive request is
@@ -348,6 +365,38 @@ impl ModelConfig {
             ModelFamily::MuseGlimmer => PrefixStateKind::SlidingWindow,
             ModelFamily::Inkling2 => PrefixStateKind::HybridRecurrentAndSwa,
         }
+    }
+
+    /// Resolves `--embed-on-host` for this model on a `pp_size`-stage pipeline.
+    ///
+    /// Returns whether the first stage's token embedding sits in host RAM, plus the reason when a
+    /// request cannot take effect. A family whose runner reads the table in ways other than a row
+    /// gather is an error (the request cannot be honored). A tied head on a single stage needs the
+    /// table in VRAM every step, so it stays there and the reason is reported.
+    pub fn resolve_embed_on_host(
+        &self,
+        requested: bool,
+        pp_size: usize,
+    ) -> Result<(bool, Option<String>)> {
+        if !requested {
+            return Ok((false, None));
+        }
+        if !self.family.supports_host_embedding() {
+            bail!(
+                "--embed-on-host is not enabled for the {} family",
+                self.family.as_str()
+            );
+        }
+        if self.tie_word_embeddings && pp_size <= 1 {
+            return Ok((
+                false,
+                Some(
+                    "the embedding stays in VRAM: the LM head is tied to it and reads it every step"
+                        .to_string(),
+                ),
+            ));
+        }
+        Ok((true, None))
     }
 
     /// Returns `true` when this model keeps per-sequence state outside the KV blocks (GDN

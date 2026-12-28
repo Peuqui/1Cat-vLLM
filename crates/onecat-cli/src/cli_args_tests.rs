@@ -650,3 +650,18 @@ fn the_drain_timeout_of_a_stop_can_be_set() {
     };
     assert_eq!(drain_timeout_s, 12);
 }
+
+#[test]
+fn embed_on_host_is_off_by_default_and_set_by_the_flag() {
+    let parse = |extra: &[&str]| {
+        let args = ["onecat", "plan", "--model", "/models/glm"]
+            .into_iter()
+            .chain(extra.iter().copied());
+        match Cli::try_parse_from(args).unwrap().command {
+            Commands::Plan { embed_on_host, .. } => embed_on_host,
+            other => panic!("expected Plan, got {other:?}"),
+        }
+    };
+    assert!(!parse(&[]));
+    assert!(parse(&["--embed-on-host"]));
+}

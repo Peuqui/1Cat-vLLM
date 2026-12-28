@@ -15,6 +15,7 @@ mod generic_budget;
 mod glimmer_budget;
 pub mod glm_loop_config;
 pub mod host_kv_budget;
+mod host_resident;
 pub mod inkling2_layout;
 pub mod lane;
 mod lane_policy;
@@ -52,7 +53,7 @@ pub use capabilities::ModelCapabilities;
 pub use capacity::{
     VISION_WORKSPACE_HEADROOM_BYTES, dflash2_rope_table_bytes, post_kv_aux_headroom_bytes,
 };
-pub use config::{EngineConfig, KvCodecKind};
+pub use config::{EngineConfig, HostMemory, KvCodecKind};
 pub use deepseek_layout::{
     dsv41_compress_ratio, dsv41_default_pp_split, dsv41_is_kv_source, dsv41_kv_source_of,
     dsv41_pp_layout_problem, dsv41_stage_comp_cache_ratios,

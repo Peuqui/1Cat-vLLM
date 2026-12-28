@@ -12,20 +12,22 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use onecat_ops::comm as ops_comm;
-use onecat_ops::mem as ops_mem;
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, OnecatDtype, OnecatGgmlType, OnecatQuantLayout, PinnedRing,
+    Comm, DeviceBuffer, DeviceMutPtr, OnecatDtype, OnecatGgmlType, OnecatQuantLayout, PinnedBuf,
     Session, stream_sync,
 };
 use tracing::info;
 
 use crate::format::{ONECW_FLAG_REPLICATED_OMITTED, OnecwHeader, OnecwManifest};
+use crate::host_resident::HostResidentLayout;
+use crate::host_shared::SharedHostTensors;
 use crate::loader_io::{
-    PayloadChecks, advise_dontneed, advise_sequential, infer_wna16_group_sizes, reader_threads,
-    repack_arena_weights, should_evict_page_cache,
+    infer_wna16_group_sizes, reader_threads, repack_arena_weights, should_evict_page_cache,
 };
 use crate::loader_pages::{alloc_arena, arena_cuts, share_embedding};
-use crate::loader_vision::{drop_for_load, next_read};
+use crate::loader_stream::{
+    EvictPolicy, SkippedRuns, host_buffers, payload_checks, stream_payload,
+};
 use crate::onecw_writer::OnecwFile;
 use crate::preflight::detect_ple_file_bytes;
 
@@ -74,6 +76,12 @@ pub struct LoadOptions {
     pub strict_plan: bool,
     /// Tensors the model may give back once loaded (`WeightArena::release`).
     pub releasable: fn(&str) -> bool,
+    /// Tensors (from `SM70ExecutionPlan::host_resident_tensors`) that stay in mapped host RAM
+    /// instead of the VRAM arena; `WeightArena::get` returns their device-visible address.
+    pub host_resident: Vec<String>,
+    /// Shared by the ranks of one process: a host-resident tensor that every rank holds alike is
+    /// pinned and read once for all of them. A load without other ranks can keep the default.
+    pub host_shared: Arc<SharedHostTensors>,
 }
 
 impl Default for LoadOptions {
@@ -85,6 +93,8 @@ impl Default for LoadOptions {
             repack_qpn2: true,
             strict_plan: true,
             releasable: |_| false,
+            host_resident: Vec::new(),
+            host_shared: Arc::default(),
         }
     }
 }
@@ -92,6 +102,8 @@ impl Default for LoadOptions {
 /// Owns the single contiguous 256B-aligned VRAM Weight Arena for one GPU rank.
 pub struct WeightArena {
     arena: DeviceBuffer,
+    /// Host-resident tensors by name; the arena holds none of their bytes.
+    pub(crate) host: HashMap<String, Arc<PinnedBuf<u8>>>,
     pack_dir: PathBuf,
     pub header: OnecwHeader,
     pub manifest: OnecwManifest,
@@ -169,8 +181,38 @@ impl WeightArena {
             );
         }
         let header_s = t_hdr.elapsed().as_secs_f64();
-        let skips = drop_for_load(&mut manifest, header.data_bytes, rank).skips;
-        let mut checks = PayloadChecks::new(&manifest, &skips, header.data_bytes, &path)?;
+
+        // 1. Stream this rank's payload: VRAM-bound stretches via the pinned ring, private
+        //    host-resident tensors straight into their mapped host buffers. A host-resident tensor
+        //    every rank holds alike is read once for all ranks of the process, from rank 0's file.
+        let file_data_bytes = header.data_bytes as usize;
+        let layout = HostResidentLayout::resolve(&manifest, &opts.host_resident)?;
+        let segments = layout.segments(manifest.file_data_offset_in_arena, file_data_bytes)?;
+        // The hash checks need the manifest as the file has it: its offsets are payload positions.
+        let file_manifest = manifest.clone();
+        let n_threads = reader_threads(opts.loader_threads, world_size);
+        let low_ram = should_evict_page_cache() || is_low_ram_cgroup();
+        // `pread_h2d_s` times filling the host buffers and the payload stream below, not the
+        // arena's allocation between them.
+        let t_host = Instant::now();
+        let (host_buffers, shared_read) =
+            host_buffers(&layout, &opts.host_shared, pack_dir, n_threads, low_ram)?;
+        let host_read_s = t_host.elapsed().as_secs_f64();
+        // Their entries stay addressable by name, with a zero offset: the bytes are not in the arena.
+        let host_metas: Vec<_> = manifest
+            .tensors
+            .iter()
+            .filter(|t| layout.spans().iter().any(|s| s.name == t.name))
+            .cloned()
+            .map(|mut meta| {
+                meta.offset = 0;
+                meta
+            })
+            .collect();
+        layout.apply(&mut manifest);
+        // A load without vision (loader_vision), on the manifest of the VRAM arena, after the host cut.
+        let skipped = SkippedRuns::drop_vision(&mut manifest, &segments, rank);
+        let checks = payload_checks(&file_manifest, &manifest, &layout, header.data_bytes, &path)?;
 
         let arena_bytes = manifest.arena_bytes as usize;
         let cuts = arena_cuts(&manifest, world_size, opts.releasable);
@@ -180,89 +222,36 @@ impl WeightArena {
                 arena_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
             )
         })?;
-
-        // 1. Stream this rank's contiguous file payload using multi-threaded pread + PinnedRing H2D
         let t_io = Instant::now();
-        let file = Arc::new(file);
-        let file_data_bytes = header.data_bytes as usize;
-        let arena_dst_base_offset = manifest.file_data_offset_in_arena as usize;
         let ple_evict_bytes = compute_ple_evict_bytes(pack_dir, world_size, file_data_bytes as u64);
         let ple_evict = ple_evict_bytes > 0;
-        let ple_retain_bytes = if ple_evict {
+        let retain_bytes = if ple_evict {
             let raw_retain_end = header
                 .data_offset
                 .saturating_add((file_data_bytes as u64).saturating_sub(ple_evict_bytes));
-            let aligned_retain_end = raw_retain_end & !4095u64;
-            aligned_retain_end.saturating_sub(header.data_offset) as usize
+            (raw_retain_end & !4095u64).saturating_sub(header.data_offset) as usize
         } else {
             file_data_bytes
         };
-        let mut actual_evict_bytes = 0u64;
-        if file_data_bytes > 0 {
-            let low_ram_evict = should_evict_page_cache() || is_low_ram_cgroup();
-            if !low_ram_evict {
-                // Enable aggressive kernel readahead throughout the sequential pread pass;
-                // when `ple_evict` is set we stream-drop only the over-budget tail past
-                // `ple_retain_bytes` so host-resident PLE tables keep full RAM headroom while
-                // preserving as much reusable `.1cw` page cache as fits safely (RSI-0072).
-                advise_sequential(&file, header.data_offset, file_data_bytes as u64);
-            }
-
-            let chunk_bytes = opts.chunk_bytes.max(1024 * 1024);
-            let ring = PinnedRing::new(sess, opts.ring_slots.max(2), chunk_bytes)?;
-            let copy_stream = sess.copy_stream();
-            let n_threads = reader_threads(opts.loader_threads, world_size);
-
-            let mut done = 0usize;
-            while done < file_data_bytes {
-                // ONECAT_VISION=0: this rank's vision runs are not read (loader_vision).
-                let Some((this_len, shift)) =
-                    next_read(&mut done, &skips, file_data_bytes, chunk_bytes)
-                else {
-                    continue;
-                };
-                let file_off = header.data_offset + done as u64;
-                let (slot_idx, host_ptr) = ring.acquire()?;
-
-                // Balanced pread directly into the acquired pinned host buffer, hashed on arrival.
-                checks.pread(&file, host_ptr, file_off, done, this_len, n_threads)?;
-                if low_ram_evict {
-                    // Low-RAM host/container (<32 GiB): drop each chunk immediately to avoid OOM pressure.
-                    advise_dontneed(&file, file_off, this_len as u64);
-                } else if ple_evict && done + this_len > ple_retain_bytes {
-                    // Stream-drop only the over-budget tail so reading large `.1cw` shards never
-                    // displaces resident PLE/Engram tables or retained weight pages mid-load.
-                    let evict_start = done.max(ple_retain_bytes);
-                    let evict_len = (done + this_len) - evict_start;
-                    advise_dontneed(
-                        &file,
-                        header.data_offset + evict_start as u64,
-                        evict_len as u64,
-                    );
-                }
-
-                let dst_off = arena_dst_base_offset + done - shift as usize;
-                let dst_dev = DeviceMutPtr::from_buf_offset(&arena, dst_off);
-                ops_mem::pinned_ring_submit_h2d(&ring, slot_idx, dst_dev, this_len, copy_stream)?;
-                done += this_len;
-            }
-            checks.finish()?;
-            ring.sync_all()?;
-            stream_sync(copy_stream)?;
-            if low_ram_evict {
-                actual_evict_bytes = file_data_bytes as u64;
-            } else if ple_evict {
-                if ple_retain_bytes == 0 {
-                    ops_mem::fadvise_dontneed(&file, 0, 0);
-                    actual_evict_bytes = file_data_bytes as u64;
-                } else {
-                    let tail_off = header.data_offset.saturating_add(ple_retain_bytes as u64);
-                    ops_mem::fadvise_dontneed(&file, tail_off as i64, 0);
-                    actual_evict_bytes = (file_data_bytes - ple_retain_bytes) as u64;
-                }
-            }
-        }
-        let pread_h2d_s = t_io.elapsed().as_secs_f64();
+        let policy = EvictPolicy {
+            low_ram,
+            ple_evict,
+            retain_bytes,
+        };
+        let (actual_evict_bytes, payload_read) = stream_payload(
+            sess,
+            &file,
+            &header,
+            &segments,
+            &arena,
+            &host_buffers,
+            opts,
+            policy,
+            &skipped,
+            checks,
+            n_threads,
+        )?;
+        let pread_h2d_s = host_read_s + t_io.elapsed().as_secs_f64();
 
         // 2. Replicate shared tensors [0..replicated_bytes) from rank 0 over NVLink P2P
         let t_bcast = Instant::now();
@@ -293,7 +282,7 @@ impl WeightArena {
 
         // 3. Build tensor lookup table
         let mut tensors = HashMap::with_capacity(manifest.tensors.len());
-        for tm in &manifest.tensors {
+        for tm in manifest.tensors.iter().chain(&host_metas) {
             let lt = LoadedTensor {
                 name: tm.name.clone(),
                 offset: tm.offset,
@@ -330,7 +319,7 @@ impl WeightArena {
             broadcast_s,
             repack_s,
             total_load_s: t_total.elapsed().as_secs_f64(),
-            file_bytes_read: header.data_bytes,
+            file_bytes_read: payload_read + shared_read,
             arena_bytes: manifest.arena_bytes,
             replicated_bytes: manifest.replicated_bytes,
             repacked_tensors,
@@ -349,13 +338,20 @@ impl WeightArena {
             ple_evict_gb = format_args!("{:.2}", actual_evict_bytes as f64 / 1e9),
             ple_retain_gb = format_args!(
                 "{:.2}",
-                timings.file_bytes_read.saturating_sub(actual_evict_bytes) as f64 / 1e9
+                header.data_bytes.saturating_sub(actual_evict_bytes) as f64 / 1e9
             ),
             "loaded .1cw weight arena"
         );
 
+        let host = layout
+            .spans()
+            .iter()
+            .map(|span| span.name.clone())
+            .zip(host_buffers)
+            .collect();
         Ok(Self {
             arena,
+            host,
             pack_dir: pack_dir.to_path_buf(),
             header,
             manifest,
@@ -374,14 +370,21 @@ impl WeightArena {
             .tensors
             .get(name)
             .ok_or_else(|| anyhow::anyhow!("missing tensor '{name}' in .1cw WeightArena"))?;
-        let ptr = self.arena.offset_ptr(meta.offset as usize);
-        Ok((meta, ptr))
+        Ok((meta, self.tensor_ptr(meta)))
+    }
+
+    /// Device-visible address of a tensor: its arena offset, or its host buffer.
+    fn tensor_ptr(&self, meta: &LoadedTensor) -> *const c_void {
+        match self.host.get(&meta.name) {
+            Some(buffer) => buffer.as_device_ptr().as_ptr(),
+            None => self.arena.offset_ptr(meta.offset as usize),
+        }
     }
 
     pub fn get_opt(&self, name: &str) -> Option<(&LoadedTensor, *const c_void)> {
         self.tensors
             .get(name)
-            .map(|meta| (meta, self.arena.offset_ptr(meta.offset as usize)))
+            .map(|meta| (meta, self.tensor_ptr(meta)))
     }
 
     pub fn has(&self, name: &str) -> bool {

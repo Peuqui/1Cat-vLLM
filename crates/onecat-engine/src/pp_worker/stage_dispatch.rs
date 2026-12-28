@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Type-erased rank step of the pipeline stages driven through `PipelineStage`.
 
+use std::sync::Arc;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
@@ -19,6 +20,7 @@ use super::stage_transport::StageTransport;
 use super::stage_worker::{StageAsyncState, StageRankInit, StageRankReply, StageSamplerBufs};
 use super::stage_worker_init::stage_rank_init;
 use super::wire::PpWireFrame;
+use onecat_weights::SharedHostTensors;
 
 /// One rank's step on a stage driven through [`PipelineStage`], with the model type erased so the
 /// rank worker names no family.
@@ -134,6 +136,7 @@ pub(super) struct InitTraitStage<'a> {
     pub(super) plan: &'a SM70ExecutionPlan,
     pub(super) tp_barrier: &'a Barrier,
     pub(super) graph_abort: &'a AtomicBool,
+    pub(super) host_shared: &'a Arc<SharedHostTensors>,
 }
 
 impl PipelineStageVisitor for InitTraitStage<'_> {
@@ -152,6 +155,7 @@ impl PipelineStageVisitor for InitTraitStage<'_> {
             self.plan,
             self.tp_barrier,
             self.graph_abort,
+            self.host_shared,
             build,
         )?;
         let stage = Box::new(TraitStage { transport, runner });

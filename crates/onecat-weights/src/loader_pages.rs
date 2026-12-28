@@ -8,6 +8,8 @@
 //! is cut only where one is shared or given back (`arena_cuts`). `ONECAT_SHARED_EMBED=0|off|false|no` keeps a full table on every rank;
 //! `ONECAT_PAGED_ARENA=0|...` allocates the arena in one piece, which turns both off.
 
+use std::collections::HashMap;
+
 use anyhow::{Context, Result};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::mem as ops_mem;
@@ -161,6 +163,31 @@ fn extent(t: &LoadedTensor) -> (u64, u64) {
     (t.offset, t.offset + t.nbytes)
 }
 
+/// Byte ranges `[from, to)` of the arena.
+type Extents = Vec<(u64, u64)>;
+
+/// Forgets `names` and returns the arena extents of those and of the tensors that stay. A tensor
+/// in host RAM (`in_host`) has no bytes in the arena, so it is in neither list: its entry carries
+/// offset 0, which would pin or free the start of the arena.
+fn release_extents(
+    tensors: &mut HashMap<String, LoadedTensor>,
+    names: &[String],
+    in_host: impl Fn(&str) -> bool,
+) -> (Extents, Extents) {
+    let dead = names
+        .iter()
+        .filter_map(|n| tensors.remove(n))
+        .filter(|t| !in_host(&t.name))
+        .map(|t| extent(&t))
+        .collect();
+    let live = tensors
+        .values()
+        .filter(|t| !in_host(&t.name))
+        .map(extent)
+        .collect();
+    (dead, live)
+}
+
 impl WeightArena {
     /// Bytes of the arena still in this rank's VRAM.
     pub fn resident_bytes(&self) -> usize {
@@ -170,12 +197,9 @@ impl WeightArena {
     /// Forgets `names` and frees the pages that held only them. The model must have copied what
     /// it needs, with that work finished on the GPU. Returns the bytes freed.
     pub fn release(&mut self, names: &[String]) -> Result<usize> {
-        let dead: Vec<(u64, u64)> = names
-            .iter()
-            .filter_map(|n| self.tensors.remove(n))
-            .map(|t| extent(&t))
-            .collect();
-        let live: Vec<(u64, u64)> = self.tensors.values().map(extent).collect();
+        let host = &self.host;
+        let (dead, live) =
+            release_extents(&mut self.tensors, names, |name| host.contains_key(name));
         let mut freed = 0;
         for (from, to) in dead_pages(self.arena_bytes() as u64, &dead, &live) {
             let (at, len) = ((from * PAGE) as usize, ((to - from) * PAGE) as usize);
@@ -188,6 +212,8 @@ impl WeightArena {
 
 #[cfg(test)]
 mod tests {
+    use onecat_ops::OnecatQuantLayout;
+
     use super::*;
 
     #[test]
@@ -201,6 +227,44 @@ mod tests {
         let live = [(0, mb), (5 * mb, 5 * mb + 256), (12 * mb, 13 * mb)];
         assert_eq!(dead_pages(20 * mb, &dead, &live), vec![(1, 2), (3, 6)]);
         assert!(dead_pages(20 * mb, &[], &live).is_empty());
+    }
+
+    #[test]
+    fn a_tensor_in_host_ram_neither_pins_nor_frees_arena_pages() {
+        let mb = 1 << 20;
+        let tensor = |name: &str, offset: u64, nbytes: u64| {
+            let entry = LoadedTensor {
+                name: name.to_string(),
+                offset,
+                nbytes,
+                dtype: OnecatDtype::ONECAT_DTYPE_FP16,
+                ggml_type: None,
+                layout: OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR,
+                shape: Vec::new(),
+                replicated: false,
+                global_scale: 1.0,
+                quant_group_size: 0,
+            };
+            (name.to_string(), entry)
+        };
+        let load = || {
+            HashMap::from([
+                tensor("embed", 0, 4 * mb),
+                tensor("first", 0, 4 * mb),
+                tensor("kept", 8 * mb, 4 * mb),
+            ])
+        };
+        let in_host = |name: &str| name == "embed";
+        let names = |n: &str| [n.to_string()];
+
+        let mut tensors = load();
+        let (dead, live) = release_extents(&mut tensors, &names("first"), in_host);
+        assert_eq!(dead_pages(16 * mb, &dead, &live), vec![(0, 2)]);
+
+        let mut tensors = load();
+        let (dead, live) = release_extents(&mut tensors, &names("embed"), in_host);
+        assert!(!tensors.contains_key("embed"));
+        assert!(dead_pages(16 * mb, &dead, &live).is_empty());
     }
 
     fn manifest(tensors: &[(&str, bool)]) -> OnecwManifest {
