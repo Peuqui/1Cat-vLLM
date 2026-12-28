@@ -206,6 +206,7 @@ async fn main() -> Result<()> {
             mtp_steps,
             hicache_gb,
             no_spec_dynamic,
+            no_prefix_cache,
             no_strict,
             json,
             scheduler,
@@ -243,6 +244,7 @@ async fn main() -> Result<()> {
                 min_sm_clock_mhz: min_sm_clock.unwrap_or(0),
                 hicache_cpu_gb: hicache_gb,
                 spec_dynamic: !no_spec_dynamic,
+                enable_prefix_cache: !no_prefix_cache,
                 ..defaults
             };
             let hw = probe_all_devices()?;
@@ -280,6 +282,7 @@ async fn main() -> Result<()> {
             mtp_steps,
             hicache_gb,
             no_spec_dynamic,
+            no_prefix_cache,
             no_cudagraph,
             no_repack_qpn2,
             no_strict,
@@ -334,6 +337,7 @@ async fn main() -> Result<()> {
                     repack_qpn2_on_load: !no_repack_qpn2,
                     hicache_cpu_gb: hicache_gb,
                     spec_dynamic: !no_spec_dynamic,
+                    enable_prefix_cache: !no_prefix_cache,
                     ..defaults.clone()
                 };
                 let hw = probe_all_devices()?;
@@ -370,6 +374,7 @@ async fn main() -> Result<()> {
                 repack_qpn2_on_load: !no_repack_qpn2,
                 hicache_cpu_gb: hicache_gb,
                 spec_dynamic: !no_spec_dynamic,
+                enable_prefix_cache: !no_prefix_cache,
                 ..defaults
             };
             if cfg.pp_size > 1 && cfg.pp_stage > 0 {
@@ -432,6 +437,7 @@ async fn main() -> Result<()> {
             mtp_steps,
             hicache_gb,
             no_spec_dynamic,
+            no_prefix_cache,
             no_cudagraph,
             no_repack_qpn2,
             no_strict,
@@ -502,6 +508,7 @@ async fn main() -> Result<()> {
                     repack_qpn2_on_load: !no_repack_qpn2,
                     hicache_cpu_gb: hicache_gb,
                     spec_dynamic: !no_spec_dynamic,
+                    enable_prefix_cache: !no_prefix_cache,
                     ..defaults.clone()
                 };
                 let hw = probe_all_devices()?;
@@ -542,6 +549,7 @@ async fn main() -> Result<()> {
                 repack_qpn2_on_load: !no_repack_qpn2,
                 hicache_cpu_gb: hicache_gb,
                 spec_dynamic: !no_spec_dynamic,
+                enable_prefix_cache: !no_prefix_cache,
                 ..defaults
             };
             if cfg.pp_size > 1 && cfg.pp_stage > 0 {
