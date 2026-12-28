@@ -217,7 +217,7 @@ impl PpCoordinator {
             }
         }
 
-        // Start Stage 0's local TP4 pool (runs per-link IB NCCL init + .1cw load + CUDA Graph
+        // Start Stage 0's local pool (runs per-link IB NCCL init + .1cw load + CUDA Graph
         // capture in parallel with Stages 1..PP-1!).
         let stage0_gate = PpGateInit {
             recv_listener: None,
@@ -523,7 +523,7 @@ impl PpCoordinator {
 
     /// Queues `ReleaseSeq` + `ReleaseSlot` deltas for a finished/cancelled/preempted PP slot,
     /// draining any in-flight micro-batch referencing `slot` and clearing its speculative state
-    /// so `StageRadixReplica` and Stage-3 `SlotPenaltyHistory` stay strictly isolated. A drain
+    /// so `StageRadixReplica` and the last stage's `SlotPenaltyHistory` stay strictly isolated. A drain
     /// that fails leaves its error in `failure()`.
     pub fn release_finished_slot(&mut self, slot: i32) {
         let slot_in_flight = self

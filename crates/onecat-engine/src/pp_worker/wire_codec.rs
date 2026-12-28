@@ -317,7 +317,7 @@ pub(crate) enum PrefixControlDelta {
     ReleaseSeq {
         seq_id: u64,
     },
-    /// Clears Stage-3 per-slot penalty history when a slot finishes, cancels, or is preempted.
+    /// Clears the last stage's per-slot penalty history when a slot finishes, cancels, or is preempted.
     ReleaseSlot {
         slot: i32,
     },
@@ -417,7 +417,7 @@ pub(super) struct PpWireFrame {
 }
 
 impl PpWireFrame {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn encode(&self) -> Vec<u8> {
         self.encode_with_bt_deltas(None)
     }
@@ -497,7 +497,7 @@ impl PpWireFrame {
         w.buf
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn decode(buf: &[u8]) -> Result<Self> {
         Self::decode_with_bt_deltas(buf).map(|(frame, _)| frame)
     }
@@ -684,11 +684,6 @@ impl PartialEq for StageStepReply {
 }
 
 impl StageStepReply {
-    #[allow(dead_code)]
-    pub(super) fn encode(&self) -> Vec<u8> {
-        self.encode_tagged(0)
-    }
-
     pub(super) fn encode_tagged(&self, micro_batch_id: u32) -> Vec<u8> {
         match self {
             Self::Empty => {

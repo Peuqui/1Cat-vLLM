@@ -351,7 +351,7 @@ impl SpecSlotState {
     }
 
     /// Returns `true` when enough free staging blocks exist to prelaunch `[next_pos .. next_pos + draft_k]`
-    /// across any 16-token KV block boundary without stalling the PP4 pipeline.
+    /// across any 16-token KV block boundary without stalling the pipeline.
     pub(super) fn can_prelaunch_blocks(
         &self,
         next_pos: usize,

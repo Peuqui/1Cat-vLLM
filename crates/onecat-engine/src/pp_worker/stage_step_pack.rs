@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — Pure-CPU Packing Helpers for PP Stage 3 Logit Bias, Bitmasks & Logprobs.
+// 1Cat-vLLM 2.0.0 — Pure-CPU Packing Helpers for the Last PP Stage's Logit Bias, Bitmasks & Logprobs.
 
 use crate::request::TokenLogprobInfo;
 
@@ -112,7 +112,7 @@ pub(super) fn expand_row_temperatures(temps: &[f32], verify_k: usize) -> Vec<f32
     out
 }
 
-/// Assembles per-sequence `Option<TokenLogprobInfo>` from Stage 3 GPU sparse Top-K outputs
+/// Assembles per-sequence `Option<TokenLogprobInfo>` from the last stage's GPU sparse Top-K outputs
 /// for a standard 1-token prefill/decode step (matching `engine/sampler/mod.rs`).
 pub(super) fn build_standard_logprobs(
     step: &PpStepWire,

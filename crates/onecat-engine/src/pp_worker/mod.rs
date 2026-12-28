@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — Multi-Node Pipeline-Parallel (PP4 x TP4) Stage Coordinator & Worker.
+// 1Cat-vLLM 2.0.0 — Pipeline-Parallel Stage Coordinator & Worker.
 //
 // Coordinates TCP per-link ncclUniqueId rendezvous + full-duplex non-blocking step dispatch +
-// double-buffered `[2]` rank-0 IB NCCL P2P activation handoff + local NVLink P2P TP4 broadcast
-// across 4 cluster nodes over 56G FDR IB.
+// double-buffered `[2]` rank-0 NCCL activation handoff + broadcast across the cards of a stage.
 
 mod adaptive_verify;
 mod block_table_sync;

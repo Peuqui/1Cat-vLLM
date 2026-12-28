@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — Local TP4 PP Stage Worker Pool, Dedicated IB Streams & Async Recv Queue.
+// 1Cat-vLLM 2.0.0 — Local PP Stage Worker Pool, Dedicated IB Streams & Async Recv Queue.
 
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Barrier, mpsc as std_mpsc};
@@ -92,7 +92,7 @@ pub(super) struct StageSamplerBufs {
 /// - `pp_recv_stream` (owned by `PpIbRecvWorker`) overlaps IB recv of micro-batch `m+1`
 /// - `compute_stream` computes micro-batch `m`
 /// - `pp_send_stream` (owned by Rank 0) overlaps IB send of micro-batch `m-1`
-/// - Stage 3 overlaps `ctx_commit` on `compute_stream` with `copy_stream` verify-token D2H!
+/// - the last stage overlaps `ctx_commit` on `compute_stream` with `copy_stream` verify-token D2H!
 pub(super) struct StageAsyncState {
     pub(super) ev_prep_done: Event,
     pub(super) ev_verify_done: Event,

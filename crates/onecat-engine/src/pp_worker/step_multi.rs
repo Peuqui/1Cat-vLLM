@@ -82,7 +82,7 @@ impl PpCoordinator {
             // Only drain in-flight prefill replies if a slot being reset is currently
             // in flight (e.g. reused slot). Fresh concurrent sequences carry disjoint
             // slots and reset strictly in FIFO frame order on every stage, so draining
-            // unconditionally would insert a ~0.75s 4-stage bubble per new sequence.
+            // unconditionally would insert a bubble across all stages per new sequence.
             if prefill_step_conflicts_with_in_flight(&step, &self.in_flight_prefill_slots) {
                 self.drain_in_flight_prefill()?;
             }
@@ -224,7 +224,7 @@ impl PpCoordinator {
         let mut resets_consumed = false;
 
         // 3. Synchronized speculative verify path (BOTH greedy AND exact full-vocab /
-        //    sparse Top-K stochastic rejection sampling on Stage 3, up to the speculator's
+        //    sparse Top-K stochastic rejection sampling on the last stage, up to the speculator's
         //    concurrency limit) with zero-bubble continuous PP pipelining and the speculator
         //    profile's verify widths. Sequences requesting grammar masks or logprobs are isolated
         //    per-sequence into `plain_indices` so the rest of the batch stays speculative.
@@ -437,8 +437,8 @@ impl PpCoordinator {
                     let mut tok_off = 0usize;
                     let mut next_specs = Vec::with_capacity(vb);
                     let mut next_in_flight_seqs = Vec::with_capacity(vb);
-                    // Unlock cross-round continuous PP4 prelaunch for BOTH greedy and non-greedy
-                    // (`temperature > 0` / penalties): Stage 3 already recorded round-r accepts into
+                    // Unlock cross-round continuous prelaunch for BOTH greedy and non-greedy
+                    // (`temperature > 0` / penalties): the last stage already recorded round-r accepts into
                     // `st.hist` before replying, and `step_offset.wrapping_add(1)` keeps RNG fresh!
                     let mut can_prelaunch = mb_idx < prelaunch_limit;
 

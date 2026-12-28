@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — PP Stage Rank Step Execution (Full-Duplex IB Ring, CUDA Graph & Zero-Sync Stage 3).
+// 1Cat-vLLM 2.0.0 — PP Stage Rank Step Execution (Full-Duplex IB Ring, CUDA Graph & Zero-Sync Last Stage).
 
 use std::ops::Range;
 use std::sync::Barrier;
@@ -131,11 +131,11 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
         |vb, vk| graph_cache.has(verify_graph_key(vb, vk)),
     );
 
-    // 1. Prepare step metadata, CPU Engram pread + H2D, & Stage-3 pre-staged verify ctx metadata
+    // 1. Prepare step metadata, CPU Engram pread + H2D, & the last stage's pre-staged verify ctx metadata
     //    (overlaps 100% with upstream stage compute and IB transfer!).
     //    On eager steps (`use_graph_key.is_none()`), `prepare_step` issues pageable metadata H2D;
     //    drain any prior async GPU compute first so pageable copies never race with in-flight
-    //    TP4 P2P-LL kernels under NVIDIA R575+/R580's process-global UVA rwlock.
+    //    the stage's P2P-LL kernels under NVIDIA R575+/R580's process-global UVA rwlock.
     if had_async_pending && use_graph_key.is_none() {
         stream_sync(stream)?;
     }
@@ -408,7 +408,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
         return Ok(StageRankReply::Ready(StageStepReply::Empty));
     }
 
-    // Last stage (Stage PP-1): snapshot C2 if any (no-op on Stage 3), save prefix tail states, then sample / draft.
+    // Last stage (Stage PP-1): snapshot C2 if any, save prefix tail states, then sample / draft.
     if is_verify && has_verify_rollback_state(runner) {
         require_speculator(runner)?.snapshot_verify_rollback_by_slot(
             &step.input.state_slots,
@@ -500,7 +500,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
                     stream,
                 )?;
             }
-            // Eliminate double hard CPU sync on Stage 3: launch pre-staged `ctx_commit` on
+            // Eliminate double hard CPU sync on the last stage: launch pre-staged `ctx_commit` on
             // `compute_stream` IMMEDIATELY after verify forward while `copy_stream` asynchronously
             // transfers `d_verify_tokens` to pinned host RAM and CPU prepares draft anchors!
             async_state.ev_verify_done.record(stream)?;

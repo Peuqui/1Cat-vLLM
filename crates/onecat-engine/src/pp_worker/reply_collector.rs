@@ -14,7 +14,7 @@ use crate::request::TokenLogprobInfo;
 use super::cluster_failure::ClusterFailure;
 use super::wire::StageStepReply;
 
-/// Per-rank execution result sent to `StageReplyCollector`; Stage 3 Rank 0 returns
+/// Per-rank execution result sent to `StageReplyCollector`; rank 0 of the last stage returns
 /// `PendingVerifySpec` immediately after enqueueing `copy_stream` D2H so Rank 0 can submit the
 /// next micro-batch onto `compute_stream` with zero CPU wait while the reply thread syncs D2H.
 pub(super) enum StageRankReply {
