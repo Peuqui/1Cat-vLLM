@@ -14,7 +14,7 @@ use crate::accel::SpecAccelPolicy;
 use crate::capacity::{VramBudget, blocks_for_context, requested_or_native_context};
 use crate::config::EngineConfig;
 use crate::generic_budget::{compute_generic_vram_budget, verify_step_tokens};
-use crate::glm_head_scratch::glm_head_scratch_bytes;
+use crate::glm_head_scratch::{aux_taps_bytes, glm_head_scratch_bytes};
 use crate::glm_scratch::{
     GLM_HC_STREAMS, GlmScratchDims, GlmStageLayers, IndexerOwned, glm_stage_scratch_bytes,
 };
@@ -22,6 +22,7 @@ use crate::glm_weights::GlmWeightLayout;
 use crate::handover_ring::{PP_RING_SLOTS, handover_ring_slot_bytes};
 use crate::model_config::{LayerKind, ModelConfig};
 use crate::pp_stages::StageShare;
+use crate::spec_drafter::RunDrafter;
 
 /// Values per scale of the INT8 GLM cache (latent rows and pooled indexer keys): 64 INT8 values
 /// share one FP32 scale, so the 512-wide latent has 8 and the 128-wide pooled key 2.
@@ -176,6 +177,47 @@ pub fn kda_replay_slot_bytes(model_cfg: &ModelConfig, heads: usize, mtp_steps: u
         + ops_ssm::sconv_replay_slot_bytes(channels, capacity)) as u64
 }
 
+/// Bytes a stage spends on speculation with `drafter`: `(weights, runtime)`. Every stage that holds
+/// taps keeps their `[tokens, hidden]` copies; the last stage also holds the drafter:
+/// its pack, the KV ring of every state slot and the engine's scratch, each as one card of that
+/// stage holds it (`DrafterPlan::rank`; `resolve_glm_drafter` admits only a pack cut for the
+/// stage's cards). What the loader keeps in host RAM is not counted on the card
+/// (`DrafterPlan::vram_arena_bytes`): the pack's embedding table with `embed_on_host`, and the
+/// FP16 of the projections no round reads. `max_context` bounds the positions the drafter's
+/// buffers are sized for.
+#[allow(clippy::too_many_arguments)]
+fn glm_drafter_bytes(
+    drafter: RunDrafter<'_>,
+    embed_on_host: bool,
+    share: StageShare,
+    max_batch: usize,
+    step_tokens: usize,
+    max_context: usize,
+    hidden: usize,
+) -> (u64, u64) {
+    let RunDrafter {
+        plan: drafter,
+        ring_bytes,
+    } = drafter;
+    let end = share.first_layer + share.num_layers;
+    let held = drafter
+        .tap_layers
+        .iter()
+        .filter(|&&layer| layer < end)
+        .count();
+    let taps = aux_taps_bytes(held, step_tokens, hidden) as u64;
+    if !share.is_last {
+        return (0, taps);
+    }
+    (
+        drafter.vram_arena_bytes(embed_on_host, max_batch),
+        taps + ring_bytes
+            + drafter
+                .engine_bytes(max_batch, step_tokens, max_context)
+                .total(),
+    )
+}
+
 /// Card memory a stage takes beside the buffers this module counts: the pools of its captured
 /// graphs, kernels loaded at their first call, the sampler, the short lists of a step, the partial
 /// 2 MiB pages of the small buffers, and on rank 0 of a later stage the session its receive thread
@@ -205,13 +247,30 @@ pub(crate) fn glm_stage_reserve_bytes(mla_layers: u64) -> u64 {
 
 /// Bytes of the transfer rings of the handover on rank 0 of the stage `share` (the engine's
 /// `StageTransport`; the other ranks hold none): `PP_RING_SLOTS` slots towards each neighbour. A
-/// message holds the mHC streams of its tokens. The plan sizes the KV cache of a stage for all its
-/// ranks alike, so rank 0 sets it.
-pub(crate) fn glm_handover_ring_bytes(share: StageShare, step_tokens: usize, hidden: usize) -> u64 {
-    let per_token = GLM_HC_STREAMS * hidden * 4;
-    let ring = PP_RING_SLOTS * handover_ring_slot_bytes(per_token, step_tokens * per_token);
-    let neighbours = usize::from(!share.is_first) + usize::from(!share.is_last);
-    (neighbours * ring) as u64
+/// message holds the mHC streams of its tokens and the taps taken before the boundary it crosses.
+/// The plan sizes the KV cache of a stage for all its ranks alike, so rank 0 sets it.
+pub(crate) fn glm_handover_ring_bytes(
+    share: StageShare,
+    tap_layers: &[usize],
+    step_tokens: usize,
+    hidden: usize,
+) -> u64 {
+    let ring = |boundary: usize| {
+        let taps = tap_layers.iter().filter(|&&layer| layer < boundary).count();
+        let per_token = GLM_HC_STREAMS * hidden * 4 + aux_taps_bytes(taps, 1, hidden);
+        PP_RING_SLOTS * handover_ring_slot_bytes(per_token, step_tokens * per_token)
+    };
+    let receive = if share.is_first {
+        0
+    } else {
+        ring(share.first_layer)
+    };
+    let send = if share.is_last {
+        0
+    } else {
+        ring(share.first_layer + share.num_layers)
+    };
+    (receive + send) as u64
 }
 
 /// Budget of the GLM stage `share` on a card with `total` / `free` bytes. Only the usable bytes
@@ -227,6 +286,7 @@ pub(crate) fn glm_stage_budget(
     model_cfg: &ModelConfig,
     weights: &GlmWeightLayout,
     spec_budget: (SpecAccelPolicy, usize),
+    drafter: Option<RunDrafter<'_>>,
     dcp_size: usize,
     prefill_chunk: usize,
     share: StageShare,
@@ -281,7 +341,10 @@ pub(crate) fn glm_stage_budget(
     let dims = GlmScratchDims::from_model_config(model_cfg, &tp);
     let owned = glm_indexer_owned(max_batch, context_bound, config.block_size);
     let scores = INDEXER_SCORES_BUDGET_BYTES as usize;
-    let scratch = glm_stage_scratch_bytes(&dims, &layers, step_tokens, scores, owned);
+    let mut scratch = glm_stage_scratch_bytes(&dims, &layers, step_tokens, scores, owned);
+    if let Some(drafter) = drafter.filter(|_| share.is_last) {
+        scratch.drafter = drafter.plan.scratch_bytes(max_batch, step_tokens);
+    }
     // A verify step keeps a logit row for every token of every sequence.
     let head_rows = verify_step_tokens(max_batch, mtp_steps);
     let head_bytes = if share.is_last {
@@ -289,9 +352,26 @@ pub(crate) fn glm_stage_budget(
     } else {
         0
     };
-    let ring_bytes = glm_handover_ring_bytes(share, step_tokens, model_cfg.hidden_size);
-    let workspace_bytes =
+    let tap_layers = drafter.map_or(&[][..], |drafter| &drafter.plan.tap_layers);
+    let ring_bytes = glm_handover_ring_bytes(share, tap_layers, step_tokens, model_cfg.hidden_size);
+    let mut workspace_bytes =
         (scratch.total() + head_bytes) as u64 + ring_bytes + glm_stage_reserve_bytes(mla_layers);
+    if let Some(drafter) = drafter {
+        let (weight_bytes, runtime_bytes) = glm_drafter_bytes(
+            drafter,
+            config.host_memory.embed_on_host,
+            share,
+            max_batch,
+            step_tokens,
+            context_bound,
+            model_cfg.hidden_size,
+        );
+        // The drafter's pack loads after the recount of a loaded stage
+        // (`PpStage::for_loaded_stage`) and is no part of the stage's arena: its bytes are kept
+        // back with what else is allocated then, so that the recount compares the arena with the
+        // weights of the stage alone.
+        workspace_bytes += weight_bytes + runtime_bytes;
+    }
     let kv_available = generic
         .usable_vram_bytes
         .saturating_sub(weights)

@@ -120,7 +120,7 @@ fn only_kda_layers_decay_per_key_in_the_recipe() {
 }
 
 #[test]
-fn the_acceleration_axes_name_no_drafter() {
+fn the_acceleration_axes_without_a_drafter_pack_name_no_drafter() {
     let config = EngineConfig {
         stage_layout: StageLayout::uniform(2, 1).unwrap(),
         devices: vec![0, 1],
@@ -131,7 +131,7 @@ fn the_acceleration_axes_name_no_drafter() {
         AccelerationRegistry::resolve(&config, &[v100(0), v100(1)], &glm_config().unwrap());
     assert_eq!(profile.spec.policy, SpecAccelPolicy::None);
     assert_eq!(profile.spec_draft_steps, 0);
-    assert!(profile.spec.reason.contains("GLM-5.3"), "{profile:?}");
+    assert!(profile.spec.reason.contains("DFlash2"), "{profile:?}");
 }
 
 /// The head the plan reports is the one the tensor list packs: FP8, one byte per weight.

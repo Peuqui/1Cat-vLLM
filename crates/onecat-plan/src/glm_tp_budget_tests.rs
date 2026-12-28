@@ -42,6 +42,7 @@ fn rank_budget(width: usize, share: StageShare, mtp_steps: usize) -> VramBudget 
         &cfg,
         &GlmWeightLayout::new(&cfg, width).unwrap(),
         (SpecAccelPolicy::None, mtp_steps),
+        None,
         1,
         PREFILL_CHUNK,
         share,
@@ -197,15 +198,16 @@ fn reserve_bytes(share: StageShare) -> u64 {
     (128 + 4 * 2 * mla_layers) * MIB
 }
 
-/// The transfer rings of rank 0 of `share`: two slots of a step of 2048 tokens
+/// The transfer rings of rank 0 of `share` without a drafter: two slots of a step of 2048 tokens
 /// of four FP32 streams of 4096 values towards each neighbour.
 fn ring_bytes(share: StageShare) -> u64 {
     let neighbours = u64::from(!share.is_first) + u64::from(!share.is_last);
     neighbours * 256 * MIB
 }
 
-/// The rings of GLM-5.3-Flash as C1 cuts it (10, 14 and 21 layers, steps of 2048 tokens): each of
-/// the two slots towards a neighbour holds 128 MiB of streams.
+/// The rings of GLM-5.3-Flash as C1 cuts it (10, 14 and 21 layers, steps of 2048 tokens, taps after
+/// layers 5, 14, 24, 33 and 42): each of two slots holds 128 MiB of streams and 16 MiB
+/// per tap before its boundary.
 #[test]
 fn rank_zero_of_a_stage_holds_a_ring_towards_each_neighbour() {
     let share = |first_layer, num_layers| StageShare {
@@ -214,10 +216,11 @@ fn rank_zero_of_a_stage_holds_a_ring_towards_each_neighbour() {
         is_first: first_layer == 0,
         is_last: first_layer + num_layers == 45,
     };
-    let rings = |share, step| glm_budget::glm_handover_ring_bytes(share, step, 4096);
-    assert_eq!(rings(share(0, 10), 2048), 256 * MIB);
-    assert_eq!(rings(share(10, 14), 2048), 512 * MIB);
-    assert_eq!(rings(share(24, 21), 2048), 256 * MIB);
+    let rings =
+        |share, step| glm_budget::glm_handover_ring_bytes(share, &[5, 14, 24, 33, 42], step, 4096);
+    assert_eq!(rings(share(0, 10), 2048), 288 * MIB);
+    assert_eq!(rings(share(10, 14), 2048), (288 + 320) * MIB);
+    assert_eq!(rings(share(24, 21), 2048), 320 * MIB);
     // A step longer than an asynchronous micro-batch keeps slots of one micro-batch.
     assert_eq!(rings(share(0, 10), 8192), 2 * rings(share(0, 10), 2048));
     // A model that is one stage hands nothing over.

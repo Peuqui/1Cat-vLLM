@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use onecat_ops::DeviceInfo;
 use serde_json::json;
 
-use super::{SpecAccelPolicy, pack_has_dflash2};
+use super::{SpecAccelPolicy, pack_has_dflash2, probe_onecw_pack};
 use crate::{EngineConfig, ModelConfig, QsaIndexer};
 
 fn v100_32gb(idx: i32) -> DeviceInfo {
@@ -641,3 +641,105 @@ fn a_packed_deepseek_target_finds_its_dspark_drafter_in_the_sidecar() {
     write_minimal_onecw(&sidecar.join("rank0.1cw"), &["dspark.config_meta"]);
     assert!(found());
 }
+
+/// Manifest entries of a DFlash2 pack: its meta and `fc`, and the selector tensors named in
+/// `selector` with their shapes.
+fn dflash2_manifest(selector: &[(&str, [i64; 2])]) -> Vec<serde_json::Value> {
+    let mut tensors = vec![
+        json!({ "name": "dflash2.meta" }),
+        json!({ "name": "dflash2.fc.weight" }),
+    ];
+    tensors.extend(
+        selector
+            .iter()
+            .map(|(name, shape)| json!({ "name": format!("dflash2.candidate_selector.{name}"), "shape": shape })),
+    );
+    tensors
+}
+
+#[test]
+fn the_probe_reads_the_selector_rank_from_the_hidden_projection_of_a_complete_selector() {
+    let complete = [
+        ("hidden_projection.weight", [256, 4096]),
+        ("predecessor_codebook", [154_880, 256]),
+        ("successor_codebook", [154_880, 256]),
+    ];
+    let with = TempDir::new("selector_rank_complete");
+    write_onecw_manifest(&with.0.join("rank0.1cw"), &dflash2_manifest(&complete));
+    let probe = probe_onecw_pack(&with.0).unwrap();
+    assert!(probe.drafters.has_dflash2_selector);
+    assert_eq!(probe.df_selector_rank, 256);
+
+    // One codebook missing: no selector, so no rank to count buffers for.
+    let partial = TempDir::new("selector_rank_partial");
+    write_onecw_manifest(
+        &partial.0.join("rank0.1cw"),
+        &dflash2_manifest(&complete[..2]),
+    );
+    let probe = probe_onecw_pack(&partial.0).unwrap();
+    assert!(!probe.drafters.has_dflash2_selector);
+    assert_eq!(probe.df_selector_rank, 0);
+
+    let without = TempDir::new("selector_rank_none");
+    write_onecw_manifest(&without.0.join("rank0.1cw"), &dflash2_manifest(&[]));
+    assert_eq!(probe_onecw_pack(&without.0).unwrap().df_selector_rank, 0);
+}
+
+/// A GLM pipeline stage loads its own pack (`<root>/stage<N>`, with a `rank0.1cw` of the target
+/// weights only) and keeps the DFlash2 drafter in the `dflash2` sidecar beside it. The stage's own
+/// manifest has no drafter tensors, so the presence must come from the sidecar; reading only the
+/// stage manifest left every stage without a speculator and the first speculative step failed.
+#[test]
+fn a_glm_stage_pack_finds_its_dflash2_drafter_in_the_sidecar() {
+    let root = TempDir::new("glm_stage_sidecar");
+    let stage = root.0.join("stage1");
+    fs::create_dir_all(&stage).unwrap();
+    write_minimal_onecw(
+        &stage.join("rank0.1cw"),
+        &["model.layers.10.mlp.gate.weight"],
+    );
+    let config = EngineConfig {
+        pack_dir: stage.clone(),
+        ..crate::fixtures::pp_config(&[v100_32gb(0), v100_32gb(1)]).unwrap()
+    };
+    let model_cfg = crate::fixtures::glm_config().unwrap();
+    assert!(
+        !super::accel_spec::resolve_drafter_presence(&config, &model_cfg).has_dflash2,
+        "no sidecar yet"
+    );
+
+    let sidecar = root.0.join("dflash2");
+    fs::create_dir_all(&sidecar).unwrap();
+    write_onecw_manifest(&sidecar.join("rank0.1cw"), &dflash2_manifest(&[]));
+    let presence = super::accel_spec::resolve_drafter_presence(&config, &model_cfg);
+    assert!(presence.has_dflash2 && !presence.has_dflash2_selector);
+
+    // A selector the sidecar holds is the run's selector.
+    write_onecw_manifest(
+        &sidecar.join("rank0.1cw"),
+        &dflash2_manifest(&[
+            ("hidden_projection.weight", [256, 4096]),
+            ("predecessor_codebook", [154_880, 256]),
+            ("successor_codebook", [154_880, 256]),
+        ]),
+    );
+    assert!(super::accel_spec::resolve_drafter_presence(&config, &model_cfg).has_dflash2_selector);
+}
+
+/// The probe reads the size of the target embedding a GLM drafter pack carries, padded to the
+/// tensor alignment, so the planner can leave it off the card with `--embed-on-host`.
+#[test]
+fn the_probe_reads_the_arena_bytes_of_the_drafters_embedding() {
+    let with = TempDir::new("drafter_embedding");
+    let mut tensors = dflash2_manifest(&[]);
+    tensors.push(json!({ "name": crate::glm_weights::GLM5_DRAFTER_EMBEDDING, "nbytes": 1000 }));
+    write_onecw_manifest(&with.0.join("rank0.1cw"), &tensors);
+    assert_eq!(probe_onecw_pack(&with.0).unwrap().df_embedding_bytes, 1024);
+
+    let without = TempDir::new("drafter_no_embedding");
+    write_onecw_manifest(&without.0.join("rank0.1cw"), &dflash2_manifest(&[]));
+    assert_eq!(probe_onecw_pack(&without.0).unwrap().df_embedding_bytes, 0);
+}
+
+#[path = "accel_spec_width_tests.rs"]
+mod width_tests;

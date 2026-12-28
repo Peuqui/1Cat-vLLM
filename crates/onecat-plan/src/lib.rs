@@ -10,12 +10,18 @@ pub mod config;
 mod config_detect;
 pub mod deepseek_layout;
 mod device_probe;
+mod draft_ring;
+#[cfg(test)]
+mod draft_row_fp16_tests;
+mod drafter_scratch;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixtures;
 mod generic_budget;
 mod glimmer_budget;
 mod glm_budget;
 mod glm_config_check;
+#[cfg(test)]
+mod glm_drafter_budget_tests;
 #[cfg(test)]
 mod glm_family_tests;
 mod glm_head_scratch;
@@ -33,6 +39,8 @@ mod glm_scratch_steps;
 mod glm_scratch_steps_tests;
 #[cfg(test)]
 mod glm_step_budget_tests;
+#[cfg(test)]
+mod glm_three_stage_plan_tests;
 mod glm_tp;
 #[cfg(test)]
 mod glm_tp_budget_tests;
@@ -54,6 +62,8 @@ mod layer_types;
 pub mod mistral5_config;
 pub mod model_config;
 mod nvfp4_scales;
+mod pack_manifest;
+pub use pack_manifest::{PackManifest, PackTensor};
 pub mod plan;
 mod plan_widths;
 mod pp_stages;
@@ -71,6 +81,7 @@ mod scratch_layout;
 #[cfg(test)]
 mod scratch_layout_tests;
 mod short_prompt_chunking;
+mod spec_drafter;
 mod spec_policy;
 #[cfg(test)]
 mod spec_policy_tests;

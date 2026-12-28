@@ -17,6 +17,7 @@ use crate::generic_budget::compute_generic_vram_budget;
 use crate::glm_budget::glm_stage_budget;
 use crate::glm_weights::GlmWeightLayout;
 use crate::model_config::{LayerKind, ModelConfig, ModelFamily};
+use crate::spec_drafter::RunDrafter;
 use crate::vram_budget::MIN_PLANNED_KV_BLOCKS;
 
 /// The slice of the model one pipeline stage holds.
@@ -126,7 +127,7 @@ pub struct PpStage {
     /// KV bytes of one block over all KV layers of this stage.
     pub kv_block_bytes: u64,
     /// Bytes the stage spends besides weights and KV: activation workspace (the indexer score
-    /// buffer included) and recurrent state.
+    /// buffer included), recurrent state and, on the last stage, the drafter with its weights.
     pub reserved_bytes: u64,
 }
 
@@ -439,6 +440,7 @@ fn stage_budget(
     model_cfg: &ModelConfig,
     glm_weights: Option<&GlmWeightLayout>,
     spec_budget: (SpecAccelPolicy, usize),
+    drafter: Option<RunDrafter<'_>>,
     dcp_size: usize,
     prefill_chunk: usize,
     prefix_ratio: f32,
@@ -452,6 +454,7 @@ fn stage_budget(
             model_cfg,
             glm_weights,
             spec_budget,
+            drafter,
             dcp_size,
             prefill_chunk,
             share,
@@ -487,6 +490,7 @@ pub(crate) fn plan_pp_stages(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
     spec_budget: (SpecAccelPolicy, usize),
+    drafter: Option<RunDrafter<'_>>,
     dcp_size: usize,
     prefill_chunk: usize,
     prefix_ratio: f32,
@@ -514,6 +518,7 @@ pub(crate) fn plan_pp_stages(
             model_cfg,
             glm_weights.as_ref().map(|layouts| &layouts[stage]),
             spec_budget,
+            drafter,
             dcp_size,
             prefill_chunk,
             prefix_ratio,

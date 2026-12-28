@@ -384,7 +384,8 @@ async fn main() -> Result<()> {
                 )?;
             let layout = bind_layout_to_pack(layout, &resolved_pack, &pre.model_cfg)?;
             let cfg = EngineConfig {
-                mtp_steps: resolve_mtp_steps(mtp_steps, &resolved_pack, defaults.mtp_steps)?,
+                mtp_steps: resolve_mtp_steps(mtp_steps, &resolved_pack, pre.default_mtp_steps())?,
+                drafter_manifest: pre.drafter_manifest.clone(),
                 model_path: effective_model_dir,
                 pack_dir: resolved_pack,
                 served_name: effective_served_name,
@@ -570,7 +571,8 @@ async fn main() -> Result<()> {
                 )?;
             let layout = bind_layout_to_pack(layout, &resolved_pack, &pre.model_cfg)?;
             let cfg = EngineConfig {
-                mtp_steps: resolve_mtp_steps(mtp_steps, &resolved_pack, defaults.mtp_steps)?,
+                mtp_steps: resolve_mtp_steps(mtp_steps, &resolved_pack, pre.default_mtp_steps())?,
+                drafter_manifest: pre.drafter_manifest.clone(),
                 model_path: effective_model_dir,
                 pack_dir: resolved_pack,
                 served_name: effective_served_name,
