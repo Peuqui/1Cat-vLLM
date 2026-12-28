@@ -33,6 +33,10 @@ pub struct ModelCapabilities {
     pub supports_decode_graph_with_rope_deltas: bool,
     /// Whether multi-node Pipeline Parallel (`pp_size > 1`) stage workers support this family.
     pub supports_pipeline_parallel: bool,
+    /// Whether a pipeline stage of the family recounts its KV blocks from its own card once its
+    /// weights are loaded (`PpStage::for_loaded_stage`) and runs with at most that many; the
+    /// other families run the plan's block count unchanged.
+    pub pp_stage_recounts_kv: bool,
     /// Whether this family maintains non-GDN recurrent prefix state (e.g. SConv), which prefix
     /// reuse can only restore from snapshot slots.
     pub has_non_gdn_recurrent_prefix_state: bool,
@@ -68,6 +72,7 @@ impl ModelFamily {
                 uses_physical_kv_positions: false,
                 supports_decode_graph_with_rope_deltas: true,
                 supports_pipeline_parallel: false,
+                pp_stage_recounts_kv: false,
                 has_non_gdn_recurrent_prefix_state: false,
                 extra_eos_token_ids: &[],
                 uses_deepseek_prompt_format: false,
@@ -83,6 +88,7 @@ impl ModelFamily {
                 uses_physical_kv_positions: false,
                 supports_decode_graph_with_rope_deltas: true,
                 supports_pipeline_parallel: false,
+                pp_stage_recounts_kv: false,
                 has_non_gdn_recurrent_prefix_state: false,
                 extra_eos_token_ids: &[],
                 uses_deepseek_prompt_format: false,
@@ -98,6 +104,7 @@ impl ModelFamily {
                 uses_physical_kv_positions: true,
                 supports_decode_graph_with_rope_deltas: false,
                 supports_pipeline_parallel: false,
+                pp_stage_recounts_kv: false,
                 has_non_gdn_recurrent_prefix_state: false,
                 extra_eos_token_ids: &[],
                 uses_deepseek_prompt_format: false,
@@ -113,6 +120,7 @@ impl ModelFamily {
                 uses_physical_kv_positions: false,
                 supports_decode_graph_with_rope_deltas: true,
                 supports_pipeline_parallel: true,
+                pp_stage_recounts_kv: false,
                 has_non_gdn_recurrent_prefix_state: true,
                 extra_eos_token_ids: DEEPSEEK_EXTRA_EOS,
                 uses_deepseek_prompt_format: true,
@@ -129,6 +137,7 @@ impl ModelFamily {
                 uses_physical_kv_positions: false,
                 supports_decode_graph_with_rope_deltas: true,
                 supports_pipeline_parallel: true,
+                pp_stage_recounts_kv: false,
                 has_non_gdn_recurrent_prefix_state: true,
                 extra_eos_token_ids: GLM_LOOP_EXTRA_EOS,
                 uses_deepseek_prompt_format: false,
@@ -145,6 +154,7 @@ impl ModelFamily {
                 uses_physical_kv_positions: false,
                 supports_decode_graph_with_rope_deltas: true,
                 supports_pipeline_parallel: false,
+                pp_stage_recounts_kv: false,
                 has_non_gdn_recurrent_prefix_state: true,
                 extra_eos_token_ids: &[],
                 uses_deepseek_prompt_format: false,
@@ -160,6 +170,7 @@ impl ModelFamily {
                 uses_physical_kv_positions: false,
                 supports_decode_graph_with_rope_deltas: true,
                 supports_pipeline_parallel: false,
+                pp_stage_recounts_kv: false,
                 has_non_gdn_recurrent_prefix_state: false,
                 extra_eos_token_ids: MISTRAL5_EXTRA_EOS,
                 uses_deepseek_prompt_format: false,
@@ -175,6 +186,7 @@ impl ModelFamily {
                 uses_physical_kv_positions: false,
                 supports_decode_graph_with_rope_deltas: true,
                 supports_pipeline_parallel: false,
+                pp_stage_recounts_kv: false,
                 // Its sliding layers keep a ring of their last window (`SwaRingManager`), so a
                 // prefix hit also needs that tail restored from a snapshot slot.
                 has_non_gdn_recurrent_prefix_state: true,
@@ -193,6 +205,7 @@ impl ModelFamily {
                 // NoPE MLA and KDA: positions never enter the attention, no rope deltas exist.
                 supports_decode_graph_with_rope_deltas: false,
                 supports_pipeline_parallel: true,
+                pp_stage_recounts_kv: true,
                 // KDA recurrent state and the indexer's pooled keys are not GDN snapshots.
                 has_non_gdn_recurrent_prefix_state: true,
                 extra_eos_token_ids: &[],

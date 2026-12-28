@@ -517,8 +517,19 @@ impl SM70ExecutionPlan {
             } else {
                 String::new()
             };
+            // With pipeline stages the budget is the sizing stage's, not the whole model's.
+            let scope = pp_stages
+                .as_ref()
+                .and_then(|plan| plan.stages.get(plan.sizing_stage))
+                .map(|stage| {
+                    format!(
+                        " on pipeline stage {} (GPU {})",
+                        stage.stage, stage.device_id
+                    )
+                })
+                .unwrap_or_default();
             bail!(
-                "insufficient VRAM for KV cache: only {} blocks ({} tokens) available after {weights_gib:.2} GiB weights \
+                "insufficient VRAM for KV cache{scope}: only {} blocks ({} tokens) available after {weights_gib:.2} GiB weights \
                  (usable={usable_gib:.2} GiB of {total_gib:.2} GiB total / {free_gib:.2} GiB free, \
                  scratch+reserves={scratch_gib:.2} GiB, gdn={gdn_gib:.2} GiB; \
                  try --kv-codec fp8/int8, lower --max-concurrency, or higher --gpu-memory-util){occupied_hint}",
@@ -558,7 +569,7 @@ impl SM70ExecutionPlan {
             0
         };
         let (state_kind, gpu_slot_bytes, host_slot_bytes) =
-            estimate_prefix_state_slot_bytes(model_cfg, &effective, kv_codec, mtp_kv_layers_est);
+            estimate_prefix_state_slot_bytes(model_cfg, &effective, kv_codec, mtp_kv_layers_est)?;
         let has_ple_mmap = matches!(
             model_cfg.family,
             ModelFamily::Qwen4Moe | ModelFamily::Gemma4

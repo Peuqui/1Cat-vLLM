@@ -14,9 +14,13 @@ mod device_probe;
 pub mod fixtures;
 mod generic_budget;
 mod glimmer_budget;
+mod glm_budget;
 mod glm_config_check;
 #[cfg(test)]
 mod glm_family_tests;
+mod glm_head_scratch;
+#[cfg(test)]
+mod glm_int8_budget_tests;
 pub mod glm_loop_config;
 mod glm_scratch;
 #[cfg(test)]
@@ -27,13 +31,20 @@ mod glm_scratch_layout_tests;
 mod glm_scratch_steps;
 #[cfg(test)]
 mod glm_scratch_steps_tests;
+#[cfg(test)]
+mod glm_step_budget_tests;
 mod glm_tp;
+#[cfg(test)]
+mod glm_tp_budget_tests;
+#[cfg(test)]
+mod glm_tp_plan_tests;
 #[cfg(test)]
 mod glm_tp_weights_tests;
 mod glm_weights;
 mod glm_workspace;
 #[cfg(test)]
 mod glm_workspace_tests;
+mod handover_ring;
 pub mod host_kv_budget;
 mod host_resident;
 pub mod inkling2_layout;
@@ -111,6 +122,7 @@ pub use glm_weights::{
     glm_arena_bytes, glm_embedding_tensor, glm_head_tensors, glm_layer_tensors,
 };
 pub use glm_workspace::GLM_KDA_CHUNK_MIN_WINDOW;
+pub use handover_ring::{PP_ASYNC_MAX_TOKENS, PP_RING_SLOTS, handover_ring_slot_bytes};
 pub use host_kv_budget::{
     HostKvPlan, HostKvTierMode, compact_kv_page_bytes, kv_replica_group_size,
     resolve_dflash2_draft_kv_codec, resolve_mtp_draft_kv_codec,
