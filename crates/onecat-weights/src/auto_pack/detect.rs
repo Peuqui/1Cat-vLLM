@@ -6,6 +6,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use onecat_plan::{ModelFamily, detect_family};
 use serde_json::Value;
 use tracing::info;
 
@@ -16,6 +17,7 @@ use crate::pack_dsv41::{
 };
 use crate::pack_gemma4::{Gemma4PackOptions, pack_gemma4_to_onecw};
 use crate::pack_glm_loop::{GlmLoopPackOptions, pack_glm_loop_stage};
+use crate::pack_glm5::{Glm5PackOptions, pack_glm5_stage};
 use crate::pack_inkling2::{Inkling2PackOptions, pack_inkling2_to_onecw};
 use crate::pack_mistral5::{Mistral5PackOptions, is_mistral5_params_json, pack_mistral5_to_onecw};
 use crate::pack_muse_glimmer::{MuseGlimmerPackOptions, pack_muse_glimmer_to_onecw};
@@ -270,6 +272,21 @@ fn opt_usize(v: &Value, key: &str) -> Option<usize> {
     v.get(key).and_then(Value::as_u64).map(|x| x as usize)
 }
 
+fn is_glm5(arch: &str, model_type: &str) -> bool {
+    detect_family(arch, model_type, 0) == ModelFamily::Glm5Next
+}
+
+/// Whether `cfg_dir` holds a GLM-5.3-Flash checkpoint.
+pub(super) fn is_glm5_checkpoint(cfg_dir: &Path) -> Result<bool> {
+    let cfg_path = cfg_dir.join("config.json");
+    if !cfg_path.is_file() {
+        return Ok(false);
+    }
+    let (arch, mt, _) =
+        read_arch_mt_experts(&serde_json::from_str(&fs::read_to_string(&cfg_path)?)?);
+    Ok(is_glm5(&arch, &mt))
+}
+
 fn dispatch_mistral5(cfg_dir: &Path, out_dir: &Path, opts: &HfPackOptions) -> Result<PackSummary> {
     if opts.pp_size != 1 {
         bail!("Mistral 5 packer requires pp_size=1 (got {})", opts.pp_size);
@@ -443,6 +460,30 @@ pub(super) fn dispatch_specialized_family(
             ..Dsv41PackOptions::default()
         };
         return Ok(Some(pack_deepseek_v41_stage(cfg_dir, out_dir, &v41_opts)?));
+    }
+    if is_glm5(&arch, &mt) {
+        for (given, flag) in [
+            (opts.dflash2_dir.is_some(), "--dflash2-dir"),
+            (opts.dspark_dir.is_some(), "--dspark-dir"),
+            (opts.embed_from.is_some(), "--embed-from"),
+            (opts.prepack_qpn2, "--qpn2"),
+            (!opts.dedup_replicated, "--no-dedup-replicated"),
+        ] {
+            if given {
+                bail!(
+                    "the GLM-5.3 packer takes no drafter, builds no QPN2 planes and writes the \
+                     replicated tensors into every rank file: leave out {flag}"
+                );
+            }
+        }
+        let glm_opts = Glm5PackOptions {
+            tp: opts.tp_size,
+            pp_size: opts.pp_size,
+            pp_stage: opts.pp_stage,
+            layer_split: opts.layer_split.clone(),
+            ..Glm5PackOptions::default()
+        };
+        return Ok(Some(pack_glm5_stage(cfg_dir, out_dir, &glm_opts)?));
     }
     if arch.contains("muse_glimmer")
         || arch.contains("museglimmer")

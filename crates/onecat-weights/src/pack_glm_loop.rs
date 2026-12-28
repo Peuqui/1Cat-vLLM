@@ -29,6 +29,7 @@ use crate::pack_qwen4_aux::{
     write_ranks_parallel,
 };
 use crate::st_reader::RawSafetensorsStore;
+use crate::stage_split::STAGE_INFO_FILE;
 use crate::stream_writer::{StreamingOnecwWriter, copy_support_files_with_compat};
 
 #[derive(Debug, Clone)]
@@ -496,7 +497,7 @@ pub fn pack_glm_loop_stage(
         "has_dflash2": attach_dflash2,
     });
     fs::write(
-        out_dir.join("stage_info.json"),
+        out_dir.join(STAGE_INFO_FILE),
         serde_json::to_string_pretty(&stage_info)?,
     )?;
     fs::write(

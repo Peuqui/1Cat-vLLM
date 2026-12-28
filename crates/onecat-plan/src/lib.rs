@@ -74,6 +74,7 @@ pub use backend::{
 pub use capabilities::ModelCapabilities;
 pub use capacity::VISION_WORKSPACE_HEADROOM_BYTES;
 pub use config::{EngineConfig, HostMemory, KvCodecKind};
+pub use config_detect::detect_family;
 pub use deepseek_layout::{
     dsv41_compress_ratio, dsv41_default_pp_split, dsv41_is_kv_source, dsv41_kv_source_of,
     dsv41_pp_layout_problem, dsv41_stage_comp_cache_ratios,

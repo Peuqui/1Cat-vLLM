@@ -227,6 +227,32 @@ fn read_nvfp4_eff_scale(store: &RawSafetensorsStore, prefix: &str, is_ct: bool) 
     }
 }
 
+/// Refuses NVFP4 experts whose `gate_proj` and `up_proj` differ in their global scale. The pack
+/// stores one per expert, and bringing the block scales of one to the other's rounds them; a packer
+/// that must be lossless calls this before it writes.
+pub(crate) fn ensure_gate_up_share_scale(
+    store: &RawSafetensorsStore,
+    src_mlp_prefix: &str,
+    num_experts: usize,
+) -> Result<()> {
+    let is_ct = matches!(
+        detect_moe_source_fmt(store, src_mlp_prefix),
+        Qwen4MoeSourceFmt::PerExpertNvfp4Ct
+    );
+    for expert in 0..num_experts {
+        let base = format!("{src_mlp_prefix}.experts.{expert}");
+        let gate = read_nvfp4_eff_scale(store, &format!("{base}.gate_proj"), is_ct)?;
+        let up = read_nvfp4_eff_scale(store, &format!("{base}.up_proj"), is_ct)?;
+        if gate.to_bits() != up.to_bits() {
+            bail!(
+                "'{base}': gate_proj has the global scale {gate}, up_proj {up}; the pack stores \
+                 one for both and would have to round the block scales of one of them"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn prepare_fp8_chunk(
     store: &RawSafetensorsStore,
     base: &str,

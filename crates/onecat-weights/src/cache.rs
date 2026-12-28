@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, bail};
+use tracing::warn;
 
 use crate::auto_pack::HfPackOptions;
 use crate::format::{OnecwHeader, fnv1a_64};
@@ -283,9 +284,10 @@ impl PackCache {
     /// targeting the same unpacked HF/GGUF model serialize cleanly and reuse the committed pack.
     pub fn acquire_lock(&self, key: &PackCacheKey) -> Result<PackCacheLock> {
         fs::create_dir_all(&self.root)?;
-        let file = self.lock_file(&key.fingerprint_hex()?)?;
+        let hex = key.fingerprint_hex()?;
+        let file = self.lock_file(&hex)?;
         file.lock()?;
-        Ok(PackCacheLock { _file: file })
+        Ok(PackCacheLock { _file: file, hex })
     }
 
     fn lock_file(&self, hex: &str) -> Result<File> {
@@ -354,43 +356,66 @@ impl PackCache {
     }
 
     /// Pre-flight free disk space check before writing a `.1cw` pack into `self.root`.
-    /// Requires `source_weight_bytes + 2 GiB` headroom so auto-packing never fills `/` silently.
-    pub fn check_disk_space(&self, model_path: &Path) -> Result<()> {
+    /// Requires `weight_bytes + 2 GiB` headroom so auto-packing never fills `/` silently.
+    pub fn check_disk_space(&self, weight_bytes: u64) -> Result<()> {
         fs::create_dir_all(&self.root)?;
         let Some(avail) = available_disk_bytes(&self.root) else {
             return Ok(());
         };
-        let src_bytes = estimate_source_weight_bytes(model_path);
         const HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-        let needed = src_bytes.saturating_add(HEADROOM_BYTES);
-        if src_bytes > 0 && avail < needed {
+        let needed = weight_bytes.saturating_add(HEADROOM_BYTES);
+        if weight_bytes > 0 && avail < needed {
             let gib = (1024u64 * 1024 * 1024) as f64;
             bail!(
                 "insufficient disk space in pack cache '{}': {:.2} GiB free, need ~{:.2} GiB ({:.2} GiB weights + 2.00 GiB headroom). Pass `--cache-dir /path/on/larger/disk` or set ONECAT_CACHE_DIR.",
                 self.root.display(),
                 avail as f64 / gib,
                 needed as f64 / gib,
-                src_bytes as f64 / gib,
+                weight_bytes as f64 / gib,
             );
         }
         Ok(())
     }
 
-    /// Creates a unique staging directory for writing `.1cw` rank files atomically.
-    pub fn begin_write(&self, key: &PackCacheKey) -> Result<TempPackDir> {
+    /// Creates the staging directory for the pack of the key `lock` holds, which atomically takes
+    /// the entry's place when committed. Staging and backup folders of that key that are there
+    /// already are removed: whoever made them held this lock, so their runs are over.
+    pub fn begin_write<'lock>(&self, lock: &'lock PackCacheLock) -> Result<TempPackDir<'lock>> {
+        let hex = &lock.hex;
         fs::create_dir_all(&self.root)?;
-        let hex = key.fingerprint_hex()?;
-        let target_dir = self.root.join(&hex);
+        self.remove_leftovers(hex)?;
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let temp_dir = self
-            .root
-            .join(format!(".tmp-{hex}-{}-{seq}", std::process::id()));
-        fs::create_dir_all(&temp_dir)?;
+        let temp_dir = self.root.join(format!(
+            "{}{}-{seq}",
+            transient_prefix(TEMP_KIND, hex),
+            std::process::id()
+        ));
+        fs::create_dir(&temp_dir)
+            .with_context(|| format!("failed to create '{}'", temp_dir.display()))?;
         Ok(TempPackDir {
+            lock,
             temp_dir,
-            target_dir,
+            target_dir: self.root.join(hex),
             committed: false,
         })
+    }
+
+    fn remove_leftovers(&self, hex: &str) -> Result<()> {
+        let prefixes = [TEMP_KIND, BACKUP_KIND].map(|kind| transient_prefix(kind, hex));
+        for entry in fs::read_dir(&self.root)
+            .with_context(|| format!("failed to scan '{}'", self.root.display()))?
+        {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if prefixes.iter().any(|prefix| name.starts_with(prefix)) {
+                let left = entry.path();
+                warn!(dir = %left.display(), "removing what an aborted pack left behind");
+                fs::remove_dir_all(&left)
+                    .with_context(|| format!("failed to remove '{}'", left.display()))?;
+            }
+        }
+        Ok(())
     }
 
     pub fn invalidate(&self, key: &PackCacheKey) -> Result<bool> {
@@ -407,6 +432,17 @@ impl PackCache {
 /// Exclusive cross-process lock guard held while packing a cache key into `.1cw`.
 pub struct PackCacheLock {
     _file: File,
+    /// Cache name of the key the lock is for.
+    hex: String,
+}
+
+/// The folders a pack of one key leaves in the cache root while it is written or replaces an entry.
+const TEMP_KIND: &str = "tmp";
+const BACKUP_KIND: &str = "old";
+
+/// Start of the names of those folders: `.<kind>-<cache name of the key>-`.
+fn transient_prefix(kind: &str, hex: &str) -> String {
+    format!(".{kind}-{hex}-")
 }
 
 #[cfg(unix)]
@@ -432,7 +468,8 @@ pub(crate) fn available_disk_bytes(_path: &Path) -> Option<u64> {
     None
 }
 
-fn estimate_source_weight_bytes(model_path: &Path) -> u64 {
+/// Bytes of the weight files of `model_path`, a file or a model directory.
+pub(crate) fn source_weight_bytes(model_path: &Path) -> u64 {
     if model_path.is_file() {
         if model_path
             .extension()
@@ -462,13 +499,15 @@ fn estimate_source_weight_bytes(model_path: &Path) -> u64 {
 }
 
 /// Staging directory returned by [`PackCache::begin_write`]; auto-cleaned on drop unless committed.
-pub struct TempPackDir {
+pub struct TempPackDir<'lock> {
+    /// Held for as long as the folder is written and published.
+    lock: &'lock PackCacheLock,
     temp_dir: PathBuf,
     target_dir: PathBuf,
     committed: bool,
 }
 
-impl TempPackDir {
+impl TempPackDir<'_> {
     pub fn path(&self) -> &Path {
         &self.temp_dir
     }
@@ -492,9 +531,11 @@ impl TempPackDir {
                 });
             }
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let backup = self
-                .target_dir
-                .with_file_name(format!(".old-{}-{seq}", std::process::id()));
+            let backup = self.target_dir.with_file_name(format!(
+                "{}{}-{seq}",
+                transient_prefix(BACKUP_KIND, &self.lock.hex),
+                std::process::id()
+            ));
             fs::rename(&self.target_dir, &backup)?;
             if let Err(e) = fs::rename(&self.temp_dir, &self.target_dir) {
                 let _ = fs::rename(&backup, &self.target_dir);
@@ -507,7 +548,7 @@ impl TempPackDir {
     }
 }
 
-impl Drop for TempPackDir {
+impl Drop for TempPackDir<'_> {
     fn drop(&mut self) {
         if !self.committed {
             let _ = fs::remove_dir_all(&self.temp_dir);
@@ -516,244 +557,9 @@ impl Drop for TempPackDir {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::format::{ONECW_DATA_ALIGN, ONECW_HEADER_BYTES, ONECW_MAGIC, ONECW_VERSION};
+#[path = "cache_tests.rs"]
+mod tests;
 
-    struct TempRoot(PathBuf);
-    impl TempRoot {
-        fn new(tag: &str) -> Self {
-            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let p = std::env::temp_dir()
-                .join(format!("onecat_cache_{tag}_{}_{seq}", std::process::id()));
-            let _ = fs::remove_dir_all(&p);
-            fs::create_dir_all(&p).unwrap();
-            Self(p)
-        }
-    }
-    impl Drop for TempRoot {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn write_dummy_1cw(path: &Path, rank: u32, tp_size: u32, pp_size: u32) {
-        let hdr = OnecwHeader {
-            magic: ONECW_MAGIC,
-            version: ONECW_VERSION,
-            header_bytes: ONECW_HEADER_BYTES,
-            manifest_offset: 80,
-            manifest_bytes: 2,
-            data_offset: ONECW_DATA_ALIGN,
-            data_bytes: 16,
-            manifest_fnv64: 0,
-            rank,
-            world_size: tp_size * pp_size,
-            tp_size,
-            pp_size,
-            flags: 0,
-            reserved: 0,
-        };
-        let mut buf = vec![0u8; (ONECW_DATA_ALIGN + 16) as usize];
-        buf[0..80].copy_from_slice(&hdr.to_bytes());
-        buf[80..82].copy_from_slice(b"{}");
-        fs::write(path, buf).unwrap();
-    }
-
-    #[test]
-    fn pack_preflight_identifies_the_offending_shard_before_tp_startup() {
-        let tmp = TempRoot::new("preflight");
-        let dir = &tmp.0;
-        let path = dir.join("rank1.1cw");
-        write_dummy_1cw(&dir.join("rank0.1cw"), 0, 2, 1);
-        let check = || WeightArena::validate_pack(dir, 2, 1, 0);
-        assert!(check().unwrap_err().to_string().contains("rank1.1cw"));
-        write_dummy_1cw(&path, 0, 2, 1);
-        assert!(check().unwrap_err().to_string().contains("expected rank 1"));
-        write_dummy_1cw(&path, 1, 2, 1);
-        check().unwrap();
-        assert!(WeightArena::validate_pack(dir, 2, 4, 1).is_err());
-        fs::OpenOptions::new()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .set_len(ONECW_DATA_ALIGN)
-            .unwrap();
-        assert!(check().unwrap_err().to_string().contains("truncated"));
-    }
-
-    #[test]
-    fn gguf_shard_one_cache_key_tracks_ple_shard() {
-        let tmp = TempRoot::new("gguf_ple");
-        let real = tmp.0.join("real");
-        fs::create_dir(&real).unwrap();
-        let target = real.join("test-00001-of-00002.gguf");
-        fs::write(&target, b"model").unwrap();
-        fs::write(real.join("test-00002-of-00002.gguf"), b"wrong ple").unwrap();
-        let model = tmp.0.join("test-00001-of-00002.gguf");
-        std::os::unix::fs::symlink(&target, &model).unwrap();
-        let table = tmp.0.join("test-00002-of-00002.gguf");
-        fs::write(&table, b"ple").unwrap();
-        let key = PackCacheKey {
-            model_path: model.clone(),
-            tp_size: 1,
-            pp_size: 1,
-            pp_stage: 0,
-            quant_tag: "auto_v23_gguf".into(),
-            format_version: ONECW_VERSION,
-        };
-        let old = key.fingerprint().unwrap();
-        assert_eq!(estimate_source_weight_bytes(&model), 8);
-        fs::write(&table, b"new ple").unwrap();
-        assert_ne!(old, key.fingerprint().unwrap());
-
-        let cache_dir = tmp.0.join("packs");
-        let pack = cache_dir.join(key.fingerprint_hex().unwrap());
-        fs::create_dir_all(&pack).unwrap();
-        write_dummy_1cw(&pack.join("rank0.1cw"), 0, 1, 1);
-        fs::write(pack.join("config.json"), "{}").unwrap();
-        fs::write(
-            pack.join("pack_meta.json"),
-            serde_json::json!({
-                "source_format": "gguf",
-                "gguf_tokenizer_schema": crate::gguf_pack::GGUF_TOKENIZER_SCHEMA_VERSION,
-                "has_ple": false
-            })
-            .to_string(),
-        )
-        .unwrap();
-        assert_eq!(
-            crate::auto_pack::resolve_or_prepare_pack_dir(&model, None, Some(&cache_dir), 1, 1, 0)
-                .unwrap(),
-            pack
-        );
-
-        fs::remove_file(table).unwrap();
-        assert!(key.fingerprint().is_err());
-    }
-
-    #[test]
-    fn overlays_and_packing_options_participate_in_cache_identity() {
-        let tmp = TempRoot::new("overlay");
-        let mut opts = HfPackOptions::default();
-        let tag = |o: &HfPackOptions| pack_tag("hf", o).unwrap();
-        assert_eq!(tag(&opts), "hf");
-        opts.shard_embed_tokens = true;
-        assert_ne!(tag(&opts), "hf");
-        opts.shard_embed_tokens = false;
-        assert_eq!(tag(&opts), "hf");
-        opts.dflash2_dir = Some(tmp.0.clone());
-        let shard = tmp.0.join("model.safetensors");
-        fs::write(&shard, b"v1").unwrap();
-        let original = tag(&opts);
-        fs::write(&shard, b"new weights").unwrap();
-        let updated = tag(&opts);
-        assert_ne!(original, updated);
-        assert_eq!(updated, tag(&opts));
-        opts.dspark_dir = opts.dflash2_dir.take();
-        assert_ne!(updated, tag(&opts));
-        let dspark = tag(&opts);
-        opts.layer_split = Some("10,12".into());
-        assert_ne!(dspark, tag(&opts));
-        fs::remove_file(&shard).unwrap();
-        opts.embed_from = Some(shard);
-        assert!(pack_tag("hf", &opts).is_err());
-    }
-
-    #[test]
-    fn clear_preserves_user_data_staging_and_busy_entries() {
-        let tmp = TempRoot::new("clear");
-        let cache = PackCache::new(&tmp.0);
-        let model = tmp.0.join("model");
-        fs::create_dir(&model).unwrap();
-        write_dummy_1cw(&model.join("rank0.1cw"), 0, 1, 1);
-        let fake = tmp.0.join("a".repeat(32));
-        fs::create_dir(&fake).unwrap();
-        fs::write(fake.join("rank0.1cw"), b"user data").unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&model, tmp.0.join("b".repeat(32))).unwrap();
-        let key = PackCacheKey {
-            model_path: model.clone(),
-            tp_size: 1,
-            pp_size: 1,
-            pp_stage: 0,
-            quant_tag: "test".into(),
-            format_version: ONECW_VERSION,
-        };
-        let lock = cache.acquire_lock(&key).unwrap();
-        let stage = cache.begin_write(&key).unwrap();
-        write_dummy_1cw(&stage.rank_path(0), 0, 1, 1);
-        let published = stage.commit().unwrap();
-        let staging = cache.begin_write(&key).unwrap();
-        assert_eq!(cache.entries().unwrap(), vec![published.clone()]);
-        assert_eq!(cache.clear().unwrap(), (0, 0, 1));
-        drop(lock);
-        assert_eq!(cache.clear().unwrap().0, 1);
-        assert!(!published.exists());
-        assert!(staging.path().exists() && fake.exists() && model.exists());
-    }
-
-    #[test]
-    fn pack_cache_roundtrip_atomic_commit_and_invalidation() {
-        let tmp = TempRoot::new("rt");
-        let model_dir = tmp.0.join("model");
-        fs::create_dir_all(&model_dir).unwrap();
-        fs::write(model_dir.join("config.json"), br#"{"hidden_size":4096}"#).unwrap();
-        fs::write(model_dir.join("model.safetensors"), b"dummy-shard-bytes").unwrap();
-
-        let cache = PackCache::new(tmp.0.join("packs"));
-        let key = PackCacheKey {
-            model_path: model_dir.clone(),
-            tp_size: 2,
-            pp_size: 1,
-            pp_stage: 0,
-            quant_tag: "fp16".into(),
-            format_version: ONECW_VERSION,
-        };
-        assert!(cache.lookup(&key).unwrap().is_none());
-
-        let aborted = {
-            let s = cache.begin_write(&key).unwrap();
-            write_dummy_1cw(&s.rank_path(0), 0, 2, 1);
-            s.path().to_path_buf()
-        };
-        assert!(!aborted.exists() && cache.lookup(&key).unwrap().is_none());
-
-        let s = cache.begin_write(&key).unwrap();
-        write_dummy_1cw(&s.rank_path(0), 0, 2, 1);
-        write_dummy_1cw(&s.rank_path(1), 1, 2, 1);
-        let published = s.commit().unwrap();
-        assert_eq!(cache.lookup(&key).unwrap(), Some(published.clone()));
-
-        let mut key_q = key.clone();
-        key_q.quant_tag = "nvfp4".into();
-        assert_ne!(key.fingerprint().unwrap(), key_q.fingerprint().unwrap());
-        assert!(cache.lookup(&key_q).unwrap().is_none());
-
-        fs::write(published.join("rank1.1cw"), b"BADMAGIC").unwrap();
-        assert!(cache.lookup(&key).unwrap().is_none());
-
-        let s2 = cache.begin_write(&key).unwrap();
-        write_dummy_1cw(&s2.rank_path(0), 0, 2, 1);
-        write_dummy_1cw(&s2.rank_path(1), 1, 2, 1);
-        s2.commit().unwrap();
-        assert!(cache.lookup(&key).unwrap().is_some());
-
-        let fp0 = key.fingerprint().unwrap();
-        fs::write(model_dir.join("config.json"), br#"{"hidden_size":5120}"#).unwrap();
-        assert_ne!(key.fingerprint().unwrap(), fp0);
-        assert!(cache.lookup(&key).unwrap().is_none());
-
-        assert_eq!(
-            PackCache::resolve_root(Some(Path::new("/tmp/custom")), Some(Path::new("/home/u"))),
-            PathBuf::from("/tmp/custom")
-        );
-        assert_eq!(
-            PackCache::resolve_root(None, Some(Path::new("/home/u"))),
-            PathBuf::from("/home/u/.cache/1cat/packs")
-        );
-
-        let _lock = cache.acquire_lock(&key).unwrap();
-        assert!(cache.check_disk_space(&model_dir).is_ok());
-    }
-}
+#[cfg(test)]
+#[path = "cache_leftover_tests.rs"]
+mod leftover_tests;
