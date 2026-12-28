@@ -74,13 +74,14 @@ OnecatStatus launch(const Arm& arm, const Shape& s, const Buffers& b, OnecatStre
   switch (arm.kind) {
     case Arm::kOld:
       return dflash2_silu_reference::launch(b.gate_up, b.out, b.scales, s.rows, s.n_cols, 32.0f,
-                                            stream);
+                                            1.0f, stream);
     case Arm::kAuto:
       return onecat_spec_silu_mul_sm70(b.gate_up, b.out, b.scales, b.scratch, b.scratch_bytes,
-                                       s.rows, s.n_cols, 32.0f, stream);
+                                       s.rows, s.n_cols, 32.0f, 1.0f, stream);
     case Arm::kForced:
       return onecat::sm70::dflash2_silu_mul_launch(arm.variant, b.gate_up, b.out, b.scales,
-                                                   b.scratch, s.rows, s.n_cols, 32.0f, stream);
+                                                   b.scratch, s.rows, s.n_cols, 32.0f, 1.0f,
+                                                   stream);
   }
   return ONECAT_ERR_INVALID_ARG;
 }

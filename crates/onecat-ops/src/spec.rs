@@ -153,6 +153,10 @@ pub fn spec_rmsnorm_f32_res(desc: &OnecatSpecRmsNormResDesc, stream: OnecatStrea
 
 /// Arguments of the BF16-RNE SwiGLU with a per-row power-of-2 transport scale.
 ///
+/// The row scale is at least `min_row_scale` (a power of 2, `>= 1`): a larger floor leaves the
+/// following GEMM `min_row_scale` times more FP16 headroom on its output at the price of resolution
+/// below `6e-5 * min_row_scale`.
+///
 /// `scratch` is the caller's own device memory of at least `silu_mul_scratch_bytes(num_tokens, n_cols)`
 /// bytes; the op keeps no global state, so every stream or session that can run it concurrently on a
 /// card passes its own.
@@ -166,10 +170,16 @@ pub struct SiluMulArgs {
     pub num_tokens: i32,
     pub n_cols: i32,
     pub gate_up_scale: f32,
+    pub min_row_scale: f32,
 }
 
+/// `SiluMulArgs::min_row_scale` of the plain scale: a row is scaled only as far as its own maximum
+/// needs.
+pub const SILU_PLAIN_ROW_SCALE: f32 = 1.0;
+
 impl SiluMulArgs {
-    /// The scratch is the whole of `scratch` (sized with `silu_mul_scratch_bytes`).
+    /// The scratch is the whole of `scratch` (sized with `silu_mul_scratch_bytes`), the row scale
+    /// the plain one.
     pub fn new(
         gate_up: DevicePtr,
         out: DeviceMutPtr,
@@ -188,6 +198,7 @@ impl SiluMulArgs {
             num_tokens,
             n_cols,
             gate_up_scale,
+            min_row_scale: SILU_PLAIN_ROW_SCALE,
         }
     }
 }
@@ -204,6 +215,7 @@ pub fn spec_silu_mul_sm70(args: &SiluMulArgs, stream: OnecatStream) -> Result<()
             args.num_tokens,
             args.n_cols,
             args.gate_up_scale,
+            args.min_row_scale,
             stream,
         )
     })?;

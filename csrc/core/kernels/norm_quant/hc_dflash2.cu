@@ -346,16 +346,24 @@ __device__ __forceinline__ float silu_mul_y(const __half* g_row, const __half* u
 }
 
 // Row scale of every SwiGLU variant (the single source): the smallest power of two that is at least
-// 1 and at least max / 32752, and its inverse. The maximum is a BF16 value, so max / 32752 never lies
-// on a power of two and the multiplication by the reciprocal rounds to the same power of two as the
-// division. A row whose maximum is infinite gets scale inf and inverse 0 (the exponent subtraction
-// would wrap to a negative number).
-__device__ __forceinline__ void silu_row_scale(float row_max, float* out_scale, float* out_inv_scale) {
-  const float ratio = fmaxf(row_max * (1.0f / 32752.0f), 1.0f);
+// `min_row_scale` and at least max / 32752, and its inverse. The maximum is a BF16 value, so
+// max / 32752 never lies on a power of two and the multiplication by the reciprocal rounds to the
+// same power of two as the division. A row whose maximum is infinite gets scale inf and inverse 0
+// (the exponent subtraction would wrap to a negative number).
+__device__ __forceinline__ void silu_row_scale(float row_max, float min_row_scale, float* out_scale,
+                                               float* out_inv_scale) {
+  const float ratio = fmaxf(row_max * (1.0f / 32752.0f), min_row_scale);
   const uint32_t pow2_bits = (__float_as_uint(ratio) + 0x007fffffu) & 0xff800000u;
   *out_scale = __uint_as_float(pow2_bits);
   *out_inv_scale = (pow2_bits >= 0x7f800000u) ? 0.0f : __uint_as_float(0x7f000000u - pow2_bits);
 }
+
+// The kernels that scale rows take the floor as a trailing parameter pack: the instance without it
+// (`<>`) has no such parameter and its 1.0 is an immediate of the row scale, the instance `<float>`
+// reads the floor. Reading it from the parameters cost up to 1.5 % on short rows, so a launch at
+// 1.0 takes the instance without.
+__device__ __forceinline__ float silu_floor() { return 1.0f; }
+__device__ __forceinline__ float silu_floor(float min_row_scale) { return min_row_scale; }
 
 // Maximum over the CTA, valid in thread 0 (one __syncthreads). `s_warp` holds kSiluWarps floats.
 __device__ __forceinline__ float silu_block_max(float local_max, float* s_warp) {
@@ -377,12 +385,12 @@ __device__ __forceinline__ float silu_block_max(float local_max, float* s_warp) 
 
 // Row scale of a one-CTA row: reduces the CTA maximum, thread 0 writes the scale and publishes
 // its inverse to the CTA. Returns the inverse scale (two __syncthreads in total).
-__device__ __forceinline__ float silu_row_inv_scale(float local_max,
+__device__ __forceinline__ float silu_row_inv_scale(float local_max, float min_row_scale,
                                                     float* s_warp, float* s_inv_scale,
                                                     float* out_row_scale) {
   const float row_max = silu_block_max(local_max, s_warp);
   if (threadIdx.x == 0) {
-    silu_row_scale(row_max, out_row_scale, s_inv_scale);
+    silu_row_scale(row_max, min_row_scale, out_row_scale, s_inv_scale);
   }
   __syncthreads();
   return *s_inv_scale;
@@ -390,11 +398,12 @@ __device__ __forceinline__ float silu_row_inv_scale(float local_max,
 
 // Compact dedicated vec8 BF16-RNE SwiGLU (fits inside Volta 12 KB L1I: ~5.6 KB SASS vs 33 KB
 // monolithic fallback). The row scale is the one of every other variant (`silu_row_inv_scale`).
+template <typename... Floor>
 __global__
 __launch_bounds__(kSiluThreads, 4) void qwen4_dflash2_silu_mul_vec8_sm70_kernel(
     const __half* __restrict__ gate_up, __half* __restrict__ out,
     float* __restrict__ out_row_scales, int32_t num_tokens, int32_t n_cols,
-    float gate_up_scale) {
+    float gate_up_scale, Floor... floor) {
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   if (row >= num_tokens) return;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
@@ -438,8 +447,8 @@ __launch_bounds__(kSiluThreads, 4) void qwen4_dflash2_silu_mul_vec8_sm70_kernel(
       local_max = fmaxf(local_max, fmaxf(fabsf(a0), fabsf(a1)));
     }
   }
-  const float inv_scale = silu_row_inv_scale(local_max, s_warp, &s_inv_scale,
-                                             out_row_scales + row);
+  const float inv_scale = silu_row_inv_scale(local_max, silu_floor(floor...), s_warp,
+                                             &s_inv_scale, out_row_scales + row);
   if (c8 < n_cols) {
     *reinterpret_cast<uint4*>(out + static_cast<int64_t>(row) * n_cols + c8) =
         pack_f32x8_to_u4(y0 * inv_scale, y1 * inv_scale, y2 * inv_scale,
@@ -450,10 +459,10 @@ __launch_bounds__(kSiluThreads, 4) void qwen4_dflash2_silu_mul_vec8_sm70_kernel(
 
 enum class SiluRowMode { kRegisters, kReread };
 
-template <SiluRowMode kMode>
+template <SiluRowMode kMode, typename... Floor>
 __global__ __launch_bounds__(kSiluThreads, 4) void qwen4_dflash2_silu_mul_row_kernel(
     const __half* __restrict__ gate_up, __half* __restrict__ out,
-    float* __restrict__ out_row_scales, int32_t n_cols, float gate_up_scale) {
+    float* __restrict__ out_row_scales, int32_t n_cols, float gate_up_scale, Floor... floor) {
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   __shared__ float s_warp[kSiluWarps];
@@ -492,8 +501,8 @@ __global__ __launch_bounds__(kSiluThreads, 4) void qwen4_dflash2_silu_mul_row_ke
       local_max = fmaxf(local_max, fabsf(silu_mul_y(g_row, u_row, c, gate_up_scale)));
     }
   }
-  const float inv_scale = silu_row_inv_scale(local_max, s_warp, &s_inv_scale,
-                                             out_row_scales + row);
+  const float inv_scale = silu_row_inv_scale(local_max, silu_floor(floor...), s_warp,
+                                             &s_inv_scale, out_row_scales + row);
 
   if constexpr (kMode == SiluRowMode::kRegisters) {
 #pragma unroll
@@ -512,9 +521,10 @@ __global__ __launch_bounds__(kSiluThreads, 4) void qwen4_dflash2_silu_mul_row_ke
 // out, n_cols <= kSiluSharedMaxCols). A thread handles 8 consecutive columns per step and issues
 // the loads of several steps before it computes, which the scalar loop (one dependent load pair
 // per step) cannot do.
+template <typename... Floor>
 __global__ __launch_bounds__(kSiluThreads, 4) void qwen4_dflash2_silu_mul_row_shared_vec8_kernel(
     const __half* __restrict__ gate_up, __half* __restrict__ out,
-    float* __restrict__ out_row_scales, int32_t n_cols, float gate_up_scale) {
+    float* __restrict__ out_row_scales, int32_t n_cols, float gate_up_scale, Floor... floor) {
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   extern __shared__ uint4 s_y_vec8[];  // y of the row, 8 bf16 bit patterns per uint4
@@ -542,8 +552,8 @@ __global__ __launch_bounds__(kSiluThreads, 4) void qwen4_dflash2_silu_mul_row_sh
     }
     s_y_vec8[v] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
   }
-  const float inv_scale = silu_row_inv_scale(local_max, s_warp, &s_inv_scale,
-                                             out_row_scales + row);
+  const float inv_scale = silu_row_inv_scale(local_max, silu_floor(floor...), s_warp,
+                                             &s_inv_scale, out_row_scales + row);
 
   __half* o_row = out + static_cast<int64_t>(row) * n_cols;
 #pragma unroll kSiluVecUnroll
@@ -583,10 +593,11 @@ __global__ __launch_bounds__(kSiluThreads, 4) void qwen4_dflash2_silu_mul_chunk_
   if (tid == 0) chunk_max[static_cast<int64_t>(row) * gridDim.y + chunk] = chunk_abs_max;
 }
 
+template <typename... Floor>
 __global__ __launch_bounds__(kSiluThreads, 4) void qwen4_dflash2_silu_mul_scale_kernel(
     const __half* __restrict__ gate_up, const float* __restrict__ chunk_max,
     __half* __restrict__ out, float* __restrict__ out_row_scales, int32_t n_cols,
-    float gate_up_scale) {
+    float gate_up_scale, Floor... floor) {
   const int32_t row = static_cast<int32_t>(blockIdx.x);  // x: rows (no 65535 grid limit)
   const int32_t chunk = static_cast<int32_t>(blockIdx.y);
   const int32_t num_chunks = static_cast<int32_t>(gridDim.y);
@@ -605,7 +616,7 @@ __global__ __launch_bounds__(kSiluThreads, 4) void qwen4_dflash2_silu_mul_scale_
     mx = onecat::sm70::warp_reduce_max(mx);
     if (tid == 0) {
       float row_scale;
-      silu_row_scale(mx, &row_scale, &s_inv_scale);
+      silu_row_scale(mx, silu_floor(floor...), &row_scale, &s_inv_scale);
       if (chunk == 0) out_row_scales[row] = row_scale;
     }
   }
@@ -853,9 +864,12 @@ OnecatStatus onecat_spec_silu_mul_sm70(const void* gate_up, void* out,
                                        void* out_row_scales, void* scratch,
                                        size_t scratch_bytes, int32_t num_tokens,
                                        int32_t n_cols, float gate_up_scale,
+                                       float min_row_scale,
                                        OnecatStream stream) {
-  if (num_tokens < 0 || n_cols <= 0) {
-    onecat::detail::set_last_error("onecat_spec_silu_mul_sm70: invalid dimensions");
+  // Above 2^126 the inverse of the row scale is no normal number any more and would be 0.
+  if (num_tokens < 0 || n_cols <= 0 || !(min_row_scale >= 1.0f && min_row_scale <= 0x1p126f)) {
+    onecat::detail::set_last_error(
+        "onecat_spec_silu_mul_sm70: invalid dimensions or min_row_scale not in [1, 2^126]");
     return ONECAT_ERR_INVALID_ARG;
   }
   if (num_tokens == 0) {
@@ -886,7 +900,7 @@ OnecatStatus onecat_spec_silu_mul_sm70(const void* gate_up, void* out,
   return onecat::sm70::dflash2_silu_mul_launch(
       onecat::sm70::select_silu_mul_variant(num_tokens, n_cols, sm_count, vec8_aligned),
       gate_up, out, out_row_scales, scratch, num_tokens, n_cols, gate_up_scale,
-      stream);
+      min_row_scale, stream);
 }
 
 OnecatStatus onecat_spec_scale_rows_fp16(void* x_inout, const void* row_scales,
@@ -1023,11 +1037,25 @@ OnecatStatus onecat_hc_stream_mean_fp16(const void* hyper_in, void* out_fp16,
 }  // extern "C"
 
 namespace onecat::sm70 {
+namespace {
+
+// Launches the instance without a floor at 1.0, the one with it above (the entry rejects less).
+template <typename Plain, typename Floored, typename... Args>
+void launch_row_scaling(Plain plain, Floored floored, dim3 grid, size_t shared_bytes,
+                        cudaStream_t cu_stream, float min_row_scale, Args... args) {
+  if (min_row_scale == 1.0f) {
+    plain<<<grid, kSiluThreads, shared_bytes, cu_stream>>>(args...);
+  } else {
+    floored<<<grid, kSiluThreads, shared_bytes, cu_stream>>>(args..., min_row_scale);
+  }
+}
+
+}  // namespace
 
 OnecatStatus dflash2_silu_mul_launch(SiluMulVariant variant, const void* gate_up, void* out,
                                      void* out_row_scales, void* scratch, int32_t num_tokens,
                                      int32_t n_cols, float gate_up_scale,
-                                     OnecatStream stream) {
+                                     float min_row_scale, OnecatStream stream) {
   if (!silu_variant_applies(variant, n_cols, silu_vec8_aligned(gate_up, out, n_cols))) {
     onecat::detail::set_last_error("dflash2_silu_mul_launch: variant cannot run this shape");
     return ONECAT_ERR_UNSUPPORTED;
@@ -1039,30 +1067,35 @@ OnecatStatus dflash2_silu_mul_launch(SiluMulVariant variant, const void* gate_up
   const unsigned int rows = static_cast<unsigned int>(num_tokens);
   switch (variant) {
     case SiluMulVariant::kVec8:
-      qwen4_dflash2_silu_mul_vec8_sm70_kernel<<<rows, kSiluThreads, 0, cu_stream>>>(
-          in, o, scales, num_tokens, n_cols, gate_up_scale);
+      launch_row_scaling(qwen4_dflash2_silu_mul_vec8_sm70_kernel<>,
+                         qwen4_dflash2_silu_mul_vec8_sm70_kernel<float>, rows, 0, cu_stream,
+                         min_row_scale, in, o, scales, num_tokens, n_cols, gate_up_scale);
       return onecat::detail::check_cuda(cudaGetLastError(), "onecat_spec_silu_mul_sm70(vec8)");
     case SiluMulVariant::kRowRegisters:
-      qwen4_dflash2_silu_mul_row_kernel<SiluRowMode::kRegisters>
-          <<<rows, kSiluThreads, 0, cu_stream>>>(in, o, scales, n_cols, gate_up_scale);
+      launch_row_scaling(qwen4_dflash2_silu_mul_row_kernel<SiluRowMode::kRegisters>,
+                         qwen4_dflash2_silu_mul_row_kernel<SiluRowMode::kRegisters, float>, rows, 0,
+                         cu_stream, min_row_scale, in, o, scales, n_cols, gate_up_scale);
       return onecat::detail::check_cuda(cudaGetLastError(), "onecat_spec_silu_mul_sm70(row)");
     case SiluMulVariant::kRowSharedVec8:
-      qwen4_dflash2_silu_mul_row_shared_vec8_kernel<<<rows, kSiluThreads,
-                                                      static_cast<size_t>(n_cols) * sizeof(uint16_t),
-                                                      cu_stream>>>(
-          in, o, scales, n_cols, gate_up_scale);
+      launch_row_scaling(qwen4_dflash2_silu_mul_row_shared_vec8_kernel<>,
+                         qwen4_dflash2_silu_mul_row_shared_vec8_kernel<float>, rows,
+                         static_cast<size_t>(n_cols) * sizeof(uint16_t), cu_stream, min_row_scale,
+                         in, o, scales, n_cols, gate_up_scale);
       return onecat::detail::check_cuda(cudaGetLastError(),
                                         "onecat_spec_silu_mul_sm70(shared vec8)");
     case SiluMulVariant::kRowReread:
-      qwen4_dflash2_silu_mul_row_kernel<SiluRowMode::kReread>
-          <<<rows, kSiluThreads, 0, cu_stream>>>(in, o, scales, n_cols, gate_up_scale);
+      launch_row_scaling(qwen4_dflash2_silu_mul_row_kernel<SiluRowMode::kReread>,
+                         qwen4_dflash2_silu_mul_row_kernel<SiluRowMode::kReread, float>, rows, 0,
+                         cu_stream, min_row_scale, in, o, scales, n_cols, gate_up_scale);
       return onecat::detail::check_cuda(cudaGetLastError(), "onecat_spec_silu_mul_sm70(reread)");
     case SiluMulVariant::kChunked: {
       const dim3 grid(rows, static_cast<unsigned int>(silu_num_chunks(n_cols)), 1u);
       qwen4_dflash2_silu_mul_chunk_max_kernel<<<grid, kSiluThreads, 0, cu_stream>>>(
           in, static_cast<float*>(scratch), n_cols, gate_up_scale);
-      qwen4_dflash2_silu_mul_scale_kernel<<<grid, kSiluThreads, 0, cu_stream>>>(
-          in, static_cast<const float*>(scratch), o, scales, n_cols, gate_up_scale);
+      launch_row_scaling(qwen4_dflash2_silu_mul_scale_kernel<>,
+                         qwen4_dflash2_silu_mul_scale_kernel<float>, grid, 0, cu_stream,
+                         min_row_scale, in, static_cast<const float*>(scratch), o, scales, n_cols,
+                         gate_up_scale);
       return onecat::detail::check_cuda(cudaGetLastError(), "onecat_spec_silu_mul_sm70(chunked)");
     }
   }

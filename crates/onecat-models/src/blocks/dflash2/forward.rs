@@ -430,6 +430,7 @@ impl SharedDFlash2Engine {
                 num_tokens,
                 n_cols: sh.inter_local,
                 gate_up_scale: DFLASH_SM70_GATE_UP_INPUT_SCALE,
+                min_row_scale: ops_spec::SILU_PLAIN_ROW_SCALE,
             },
             stream,
         )?;

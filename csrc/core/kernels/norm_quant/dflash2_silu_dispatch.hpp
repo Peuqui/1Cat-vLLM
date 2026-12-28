@@ -103,7 +103,7 @@ constexpr SiluMulVariant select_silu_mul_variant(int32_t rows, int32_t n_cols, i
 OnecatStatus dflash2_silu_mul_launch(SiluMulVariant variant, const void* gate_up, void* out,
                                      void* out_row_scales, void* scratch, int32_t num_tokens,
                                      int32_t n_cols, float gate_up_scale,
-                                     OnecatStream stream);
+                                     float min_row_scale, OnecatStream stream);
 
 // Whether `variant` can run this shape at all (vec8 needs alignment and n_cols % 8, the register
 // variant n_cols <= 2048, the shared variant n_cols <= kSiluSharedMaxCols).
