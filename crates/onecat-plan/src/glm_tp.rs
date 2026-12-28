@@ -31,18 +31,20 @@ pub struct GlmTpDims {
     pub shared_inter: usize,
     /// Intermediate width of every routed expert of one rank.
     pub moe_inter: usize,
+    /// Vocabulary rows of the LM head one rank holds: the head divides by rows, so the stage that
+    /// holds it has each of its cards read a slice of the vocabulary.
+    pub vocab_local: usize,
 }
 
 impl GlmTpDims {
     /// The dimensions of a stage of `width` cards. Fails for a width the stage layout does not
-    /// accept and for a model dimension `width` does not divide, naming it. The vocabulary is one
-    /// of them: the LM head divides by rows.
+    /// accept and for a model dimension `width` does not divide, naming it.
     pub fn new(cfg: &ModelConfig, width: usize) -> Result<Self> {
         StageLayout::check_width(width)?;
         let divide = |total: usize, what: &str| {
             split_extent(total, width, what).map_err(|err| anyhow!("TP{width}: {err}"))
         };
-        let dims = Self {
+        Ok(Self {
             width,
             kda_heads: divide(cfg.linear_num_value_heads, "KDA value heads")?,
             mla_heads: divide(cfg.num_attention_heads, "attention heads")?,
@@ -52,9 +54,8 @@ impl GlmTpDims {
                 "shared-expert intermediate size",
             )?,
             moe_inter: divide(cfg.moe_intermediate_size, "routed-expert intermediate size")?,
-        };
-        divide(cfg.vocab_size, "vocabulary")?;
-        Ok(dims)
+            vocab_local: divide(cfg.vocab_size, "vocabulary")?,
+        })
     }
 
     /// Cards of the stage.
@@ -86,6 +87,7 @@ mod tests {
         let half = GlmTpDims::new(&cfg, 2).unwrap();
         assert_eq!(half.width, 2);
         assert_eq!(counts(half), (32, 32, 6144, 1024, 1024));
+        assert_eq!((whole.vocab_local, half.vocab_local), (154_880, 77_440));
     }
 
     #[test]

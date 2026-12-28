@@ -7,11 +7,13 @@
 // eliminating per-model hardcoded `16`-slot caps and respecting `--prefix-state-vram-ratio`
 // without ever starving the minimum KV floor or host page cache (PLE/mmap).
 
+use anyhow::Result;
 use std::fs;
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::{EngineConfig, KvCodecKind};
+use crate::glm_tp::GlmTpDims;
 use crate::model_config::{ModelConfig, ModelFamily};
 use crate::scheduler_config::{
     DEFAULT_PREFIX_STATE_VRAM_RATIO, MAX_PREFIX_STATE_VRAM_RATIO, MIN_PREFIX_STATE_VRAM_RATIO,
@@ -353,11 +355,11 @@ pub fn estimate_prefix_state_slot_bytes(
     config: &EngineConfig,
     kv_codec: KvCodecKind,
     mtp_kv_layers: u64,
-) -> (PrefixStateKind, u64, u64) {
+) -> Result<(PrefixStateKind, u64, u64)> {
     let kind = model_cfg.prefix_state_kind();
     let tp = config.tp_size().max(1);
     let pp = config.pp_size().max(1);
-    match kind {
+    Ok(match kind {
         PrefixStateKind::None => (PrefixStateKind::None, 0, 0),
         PrefixStateKind::Recurrent => match model_cfg.family {
             ModelFamily::DeepseekV41 => {
@@ -378,6 +380,16 @@ pub fn estimate_prefix_state_slot_bytes(
                 let slot = crate::mistral5_config::mistral5_gdp_slot_bytes_per_rank(model_cfg, tp);
                 (kind, slot, slot)
             }
+            ModelFamily::Glm5Next => {
+                // A snapshot is the KDA state of a stage's layers (the mean over the stages; the
+                // pipeline plan budgets each stage with its own count) as one rank holds it: its
+                // share of the value heads. No host tier.
+                let local_layers = model_cfg.num_kda_layers().div_ceil(pp).max(1) as u64;
+                let rank_heads = GlmTpDims::new(model_cfg, config.tp_size())?.kda_heads;
+                let slot = local_layers
+                    .saturating_mul(crate::glm_budget::kda_slot_bytes(model_cfg, rank_heads));
+                (kind, slot, 0)
+            }
             _ => {
                 let slot = gdn_slot_bytes_per_rank(model_cfg, tp);
                 (kind, slot, slot)
@@ -388,7 +400,7 @@ pub fn estimate_prefix_state_slot_bytes(
             let ring_on =
                 std::env::var("ONECAT_GLIMMER_SWA_RING").map_or(true, |v| v.trim() != "0");
             if !ring_on {
-                return (PrefixStateKind::None, 0, 0);
+                return Ok((PrefixStateKind::None, 0, 0));
             }
             let total_layers = model_cfg.num_kv_layers();
             let global = (total_layers / 4).max(1);
@@ -440,7 +452,7 @@ pub fn estimate_prefix_state_slot_bytes(
             };
             (kind, gpu_slot, host_slot)
         }
-    }
+    })
 }
 
 #[cfg(test)]

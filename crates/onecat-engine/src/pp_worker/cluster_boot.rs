@@ -274,6 +274,8 @@ mod tests {
             usable_vram_bytes: 0,
             required_vram_bytes: 0,
             num_kv_blocks: None,
+            kv_block_bytes: 0,
+            reserved_bytes: 0,
         };
         PpStagePlan {
             stages: vec![stage(0, 0, 10), stage(1, 10, 14), stage(2, 24, 21)],

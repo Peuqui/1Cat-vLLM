@@ -3,36 +3,18 @@
 // What the planner makes of a GLM-5.3-Flash config: the family it reads, the facts that follow from
 // it, and the plan it refuses while its stages have no budget.
 
-use onecat_ops::DeviceInfo;
 use serde_json::json;
 
 use crate::accel::{AccelerationRegistry, LmHeadAccelPolicy, SpecAccelPolicy};
 use crate::config::{EngineConfig, KvCodecKind};
-use crate::fixtures::{glm_config, glm_config_json};
+use crate::fixtures::{glm_config, v100};
 use crate::glm_tp::GlmTpDims;
 use crate::glm_weights::glm_head_tensors;
 use crate::layer_types::parse_dense_mlp_layers;
 use crate::model_config::{LayerKind, ModelConfig, ModelFamily};
-use crate::plan::resolve_on_volta;
 use crate::recipe::{MacroBlockDesc, ModelRecipe};
 use crate::stage_layout::StageLayout;
 use crate::state_pool_budget::PrefixStateKind;
-
-fn v100(id: i32) -> DeviceInfo {
-    DeviceInfo {
-        device_id: id,
-        sm_major: 7,
-        sm_minor: 0,
-        sm_count: 80,
-        sm_clock_mhz: 1530,
-        mem_clock_mhz: 877,
-        total_vram_bytes: 32 << 30,
-        free_vram_bytes: Some(31 << 30),
-        nvlink_peers_mask: 0,
-        ecc_uncorrected: 0,
-        name: "Tesla V100-PCIE-32GB".to_string(),
-    }
-}
 
 #[test]
 fn the_layers_are_kda_and_latent_attention_with_dense_ffns_first() {
@@ -177,23 +159,18 @@ fn the_reported_lm_head_is_the_fp8_one_of_the_tensor_list() {
     }
 }
 
+/// The real checkpoint config (`GLM_CHECKPOINT_DIR`) parses to the same family and layer pattern.
 #[test]
-fn a_plan_is_refused_until_the_stages_have_a_budget() {
-    let model = ModelConfig::from_json_value(&glm_config_json()).unwrap();
-    let hw = [v100(0), v100(1), v100(2)];
-    for (width, stages) in [(1, 1), (1, 3), (2, 1)] {
-        let config = EngineConfig {
-            stage_layout: StageLayout::uniform(width, stages).unwrap(),
-            devices: (0..(width * stages) as i32).collect(),
-            ..EngineConfig::default()
-        };
-        let error = match resolve_on_volta(&config, &hw, &model) {
-            Ok(_) => "planned".to_string(),
-            Err(e) => format!("{e:#}"),
-        };
-        assert!(
-            error.contains("GLM-5.3 has no VRAM budget yet"),
-            "TP{width} PP{stages}: {error}"
-        );
-    }
+#[ignore = "needs GLM_CHECKPOINT_DIR: the GLM-5.3-Flash NVFP4 checkpoint"]
+fn glm5_next_real_config() {
+    let dir = crate::test_env::require_path("GLM_CHECKPOINT_DIR").unwrap();
+    let cfg = ModelConfig::from_model_dir(&dir).unwrap();
+    assert_eq!(cfg.family, ModelFamily::Glm5Next);
+    assert_eq!(cfg.num_hidden_layers, 45);
+    assert_eq!(cfg.num_kda_layers(), 34);
+    assert_eq!(cfg.num_full_attention_layers(), 11);
+    assert_eq!(cfg.num_experts, 288);
+    assert_eq!(cfg.num_experts_per_tok, 8);
+    assert_eq!(cfg.moe_intermediate_size, 2048);
+    assert_eq!(cfg.hidden_size, 4096);
 }
