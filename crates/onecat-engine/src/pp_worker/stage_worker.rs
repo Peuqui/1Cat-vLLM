@@ -15,7 +15,7 @@ use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, Event, ONECAT_NCCL_ID_BYTES, PinnedBuf, Session, Stream,
     stream_sync,
 };
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
+use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, locate_dspark_dir};
 use onecat_weights::{LoadTimings, SharedHostTensors, WeightArena};
 use tracing::{error, info};
 
@@ -34,7 +34,7 @@ use super::looped_pp_step::{PpStageRunner, execute_pp_stage_runner_step, init_pp
 use super::pd_xfer::PdStageXferPool;
 use super::radix_sync::StageRadixReplica;
 use super::stage_cmd_bus::{StageCmdBus, StageRankCmd};
-use super::stage_worker_init::{build_stage_ready_report, locate_dspark_dir};
+use super::stage_worker_init::build_stage_ready_report;
 use super::wire::{PpWireFrame, StageReadyReport, StageStepReply};
 
 pub(super) type RecvRingInfo = ([DeviceMutPtr; PP_RING_SLOTS], DeviceMutPtr, usize, usize);
