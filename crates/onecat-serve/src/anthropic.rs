@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::ServeState;
 use crate::anthropic_stream::stream_anthropic_sse;
-use crate::chat_prompt::{EncodedChatPrompt, RenderedChat, encode_chat_prompt};
+use crate::chat_prompt::{ChatPromptError, EncodedChatPrompt, RenderedChat, encode_chat_request};
 use crate::chat_template::{
     ChatTemplateRenderer, RenderOptions, RenderedPrompt, TemplateMessage,
     validate_tool_result_references,
@@ -115,6 +115,9 @@ pub(crate) struct PreparedAnthropicPrompt {
     pub parse_tools: bool,
     pub parse_reasoning: bool,
     pub implicit_thinking: bool,
+    pub enable_thinking: Option<bool>,
+    pub reasoning_effort: Option<String>,
+    pub chat_template_kwargs: Option<Map<String, Value>>,
     pub request_bounds: VisionPixelBounds,
 }
 
@@ -124,6 +127,19 @@ impl PreparedAnthropicPrompt {
             messages: &self.tmpl_msgs,
             rendered: &self.rendered,
             request_bounds: self.request_bounds,
+        }
+    }
+
+    /// The options the prompt was rendered with.
+    pub fn render_options(&self) -> RenderOptions<'_> {
+        RenderOptions {
+            add_generation_prompt: true,
+            enable_thinking: self.enable_thinking,
+            reasoning_effort: self.reasoning_effort.as_deref(),
+            tools: self
+                .tool_choice
+                .template_tools(self.openai_tools.as_deref()),
+            extra_kwargs: self.chat_template_kwargs.as_ref(),
         }
     }
 }
@@ -225,6 +241,9 @@ pub(crate) fn prepare_anthropic_prompt(
         parse_tools,
         parse_reasoning,
         implicit_thinking,
+        enable_thinking,
+        reasoning_effort,
+        chat_template_kwargs: input.chat_template_kwargs,
         request_bounds: VisionPixelBounds {
             min_pixels: input.min_pixels,
             max_pixels: input.max_pixels,
@@ -298,11 +317,17 @@ pub async fn anthropic_messages_handler(
             return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", err);
         }
     };
-    let encoded = match encode_chat_prompt(&state, &span, &prepared.chat()).await {
+    let encoded =
+        encode_chat_request(&state, &span, &prepared.chat(), &prepared.render_options()).await;
+    let (encoded, turn_start) = match encoded {
         Ok(e) => e,
-        Err(err) => {
+        Err(ChatPromptError::Request(err)) => {
             guard.finish_err();
             return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", err);
+        }
+        Err(ChatPromptError::Server(err)) => {
+            guard.finish_err();
+            return anthropic_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", err);
         }
     };
     let EncodedChatPrompt {
@@ -310,6 +335,7 @@ pub async fn anthropic_messages_handler(
         vision_images,
         mrope_positions,
         mrope_position_delta,
+        ..
     } = encoded;
     let PreparedAnthropicPrompt {
         constraint,
@@ -349,7 +375,7 @@ pub async fn anthropic_messages_handler(
         .as_ref()
         .and_then(|m| m.get("user_id"))
         .and_then(Value::as_str);
-    let sampling = build_sampling_params_with_defaults(
+    let mut sampling = build_sampling_params_with_defaults(
         &state.default_sampling,
         SamplingInput {
             temperature: req.temperature,
@@ -365,6 +391,7 @@ pub async fn anthropic_messages_handler(
             ..Default::default()
         },
     );
+    sampling.turn_start = turn_start;
 
     let active_mask_constraint =
         resolve_active_mask_constraint(&tool_choice, tool_constraint.as_ref(), constraint.as_ref());

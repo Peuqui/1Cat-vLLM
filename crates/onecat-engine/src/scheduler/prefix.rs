@@ -15,7 +15,8 @@ use crate::request::{GenerateRequest, VisionImageInput};
 #[cfg(test)]
 pub(crate) use super::prefix_boundaries::plan_multiscale_boundaries;
 pub(crate) use super::prefix_boundaries::{
-    DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS, SharedCheckpoints, checkpoint_rebuild_tokens,
+    DECODE_PATH_TOKENS, DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS, SMALL_STATE_POOL_SLOTS,
+    SharedCheckpoints, checkpoint_rebuild_tokens, picture_boundaries,
     plan_multiscale_boundaries_with_turn, touch_resident_ancestors, trailing_turn_boundary,
 };
 use super::vision_prefix::common_multimodal_prefix_len;
@@ -676,15 +677,7 @@ impl ContinuousScheduler {
             return splits;
         }
         for img in images {
-            let img_end = img.token_offset.saturating_add(img.num_vision_tokens);
-            let floor_b = (img_end.min(prompt_tokens.len() - 1) / bs) * bs;
-            if floor_b > 0 {
-                splits.push(floor_b);
-            }
-            let ceil_b = img_end.div_ceil(bs) * bs;
-            if ceil_b > floor_b && ceil_b < prompt_tokens.len() {
-                splits.push(ceil_b);
-            }
+            splits.extend(picture_boundaries(img, prompt_tokens.len(), bs));
         }
         let has_hybrid = self.hybrid_cache.is_some();
         let next = usize::from(self.mtp_prefix_next);
@@ -1143,10 +1136,10 @@ impl ContinuousScheduler {
             .endpoint_count()
             .saturating_add(usize::from(cached_tokens == 0))
             .max(self.running.len() + self.lane.jobs.len() + self.waiting.len() + 1);
-        let floor_docs = self.max_concurrency.max(4);
+        let floor_docs = self.prompts_sharing_pool();
         let effective_conc = if cap >= floor_docs.saturating_mul(2) && self.max_concurrency <= 8 {
             floor_docs
-        } else if cap >= 8 {
+        } else if cap >= SMALL_STATE_POOL_SLOTS {
             observed_docs.clamp(4, floor_docs)
         } else {
             observed_docs.clamp(1, cap.max(1))
@@ -1208,7 +1201,11 @@ impl ContinuousScheduler {
                     passed = Some(target);
                     continue;
                 }
-                chunk = target - start;
+                // Cut at the first and save this one on the way if else a tiny pass is left.
+                let cut = passed
+                    .take_if(|_| chunk == left && rows.1 <= DECODE_PATH_TOKENS)
+                    .unwrap_or(target);
+                chunk = cut - start;
                 break;
             }
         }
@@ -1223,20 +1220,25 @@ impl ContinuousScheduler {
         seq_idx: usize,
         start: usize,
         target: usize,
+        restore_pin: &mut Option<u64>,
         pending_gdn_saves: &mut Vec<(u64, usize, i32, u64, CheckpointTier)>,
     ) -> Option<(i32, i32, i32)> {
         let mut copies = Vec::new();
-        self.maybe_plan_gdn_save(seq_idx, target, &mut copies, pending_gdn_saves);
+        self.maybe_plan_gdn_save(seq_idx, target, restore_pin, &mut copies, pending_gdn_saves);
         let (src, dst) = copies.pop()?;
         Some((src, dst, (target - start) as i32))
     }
 
     /// Plans an async post-forward state snapshot D2D copy ONLY when a prefill chunk lands on a
     /// sparse checkpoint boundary (`checkpoint_targets`) not yet cached or queued in this step.
+    ///
+    /// `restore_pin` is the pin of the state this step restores for the sequence. It is cleared if
+    /// the new checkpoint takes the slot of that state: the step restores before it saves.
     pub(super) fn maybe_plan_gdn_save(
         &mut self,
         seq_idx: usize,
         end_len: usize,
+        restore_pin: &mut Option<u64>,
         save_gdn_copies: &mut Vec<(i32, i32)>,
         pending_gdn_saves: &mut Vec<(u64, usize, i32, u64, CheckpointTier)>,
     ) {
@@ -1271,15 +1273,48 @@ impl ContinuousScheduler {
         {
             return;
         }
-        let allocated = if let Some(ref mut hc) = self.hybrid_cache {
-            if hc.contains(boundary_hash) {
-                hc.touch(boundary_hash);
-                return;
+        if let Some(ref mut hc) = self.hybrid_cache
+            && hc.contains(boundary_hash)
+        {
+            hc.touch(boundary_hash);
+            return;
+        }
+        let predecessor = self.replaced_checkpoint(seq_idx, end_len, tier);
+        // With a host tier a periodic checkpoint need not give way to the states on the GPU: one of
+        // them moves to the host instead.
+        let demote_for_it = tier == CheckpointTier::Periodic && self.host_tier_backs_small_pool();
+        let mut tier = tier;
+        let mut allocated = if let Some(ref mut hc) = self.hybrid_cache {
+            // The end of a tool round takes the place of the one before it, whatever that holds.
+            // Unless another continuation has superseded that one meanwhile.
+            if tier == CheckpointTier::Periodic
+                && let Some(old) = predecessor.and_then(|h| hc.get(h))
+                && old.tier != CheckpointTier::Superseded
+            {
+                tier = old.tier;
             }
-            hc.alloc_checkpoint_slot_with_tier(tier)
+            match predecessor {
+                Some(old) => hc
+                    .alloc_successor_slot(tier, old, boundary_hash, *restore_pin == Some(old))
+                    .map(|(slot, taken)| {
+                        if taken && *restore_pin == Some(old) {
+                            *restore_pin = None;
+                        }
+                        slot
+                    }),
+                None => hc
+                    .alloc_checkpoint_slot_with_tier(tier)
+                    .or_else(|| demote_for_it.then(|| hc.alloc_checkpoint_slot()).flatten()),
+            }
         } else {
             return;
         };
+        if allocated.is_none()
+            && let Some(open_turn) = self.open_turn_tokens(&self.running[seq_idx].req, end_len)
+        {
+            allocated = self.turn_end_slot(boundary_hash, open_turn);
+            tier = CheckpointTier::Endpoint;
+        }
         self.sync_state_unit_evictions(true);
         if let Some(dst_prefix_slot) = allocated {
             save_gdn_copies.push((src_gdn_slot, dst_prefix_slot));
@@ -1305,7 +1340,13 @@ impl ContinuousScheduler {
         let cache = self.hybrid_cache.as_ref();
         let is_new = !cache.is_some_and(|hc| hc.contains(boundary_hash));
         self.commit_gdn_checkpoint(
-            (boundary_hash, token_count, dst_prefix_slot, tier),
+            (
+                boundary_hash,
+                token_count,
+                dst_prefix_slot,
+                tier,
+                usize::MAX,
+            ),
             is_new,
             shared,
             checkpoint_targets,
@@ -1315,10 +1356,16 @@ impl ContinuousScheduler {
         self.sync_state_unit_evictions(true);
     }
 
-    /// `wanted`: false gives the slot back.
+    /// `saves_at_most` bounds the tokens the checkpoint saves; `wanted`: false gives the slot back.
     fn commit_gdn_checkpoint(
         &mut self,
-        (boundary_hash, token_count, slot, tier): (u64, usize, i32, CheckpointTier),
+        (boundary_hash, token_count, slot, tier, saves_at_most): (
+            u64,
+            usize,
+            i32,
+            CheckpointTier,
+            usize,
+        ),
         wanted: bool,
         shared: &SharedCheckpoints,
         checkpoint_targets: &[usize],
@@ -1342,7 +1389,8 @@ impl ContinuousScheduler {
             HybridStateKind::GdnSlot(slot),
             tier,
             protected,
-            checkpoint_rebuild_tokens(token_count, tier, protected, checkpoint_targets),
+            checkpoint_rebuild_tokens(token_count, tier, protected, checkpoint_targets)
+                .min(saves_at_most),
         );
         if turn_end {
             hc.note_turn_end(boundary_hash);
@@ -1376,12 +1424,17 @@ impl ContinuousScheduler {
                 (
                     s.split_checkpoints.clone(),
                     s.checkpoint_targets.clone(),
-                    s.restored_prefix_hash,
+                    self.extended_checkpoint(&s.req, token_count, s.restored_prefix_hash),
                     s.req.sampling.session_id,
                 )
             });
+            // The end of a rewritten turn saves only that turn if its history is kept beside it.
+            let saves_at_most = seq
+                .filter(|s| s.periodic_checkpoints.contains(&token_count))
+                .and_then(|s| self.kept_beside_turn_start(&s.req, token_count))
+                .unwrap_or(usize::MAX);
             let wanted = seq.is_some();
-            let state = (boundary_hash, token_count, slot, tier);
+            let state = (boundary_hash, token_count, slot, tier, saves_at_most);
             self.commit_gdn_checkpoint(state, wanted, &shared, &targets, parent, session);
         }
         self.sync_state_unit_evictions(true);

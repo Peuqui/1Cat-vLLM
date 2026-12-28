@@ -123,6 +123,7 @@ impl ContinuousScheduler {
                 } else {
                     String::new()
                 };
+            let mut restore_pin = None;
             {
                 let seq = &mut self.running[idx];
                 let seq_step_base = token_ids.len();
@@ -185,7 +186,7 @@ impl ContinuousScheduler {
                 state_slots.push(seq.gdn_slot);
                 if let Some((src_prefix_slot, pin_hash)) = seq.pending_gdn_restore.take() {
                     restore_gdn_copies.push((src_prefix_slot, seq.gdn_slot));
-                    pinned_restore_hashes.push(pin_hash);
+                    restore_pin = Some(pin_hash);
                     seq.needs_gdn_reset = false;
                 } else if seq.needs_gdn_reset {
                     reset_state_slots.push(seq.gdn_slot);
@@ -253,10 +254,23 @@ impl ContinuousScheduler {
                 );
             } else {
                 if let Some(target) = passed {
-                    split_save = self.plan_split_save(idx, start, target, &mut pending_gdn_saves);
+                    split_save = self.plan_split_save(
+                        idx,
+                        start,
+                        target,
+                        &mut restore_pin,
+                        &mut pending_gdn_saves,
+                    );
                 }
-                self.maybe_plan_gdn_save(idx, end, &mut save_gdn_copies, &mut pending_gdn_saves);
+                self.maybe_plan_gdn_save(
+                    idx,
+                    end,
+                    &mut restore_pin,
+                    &mut save_gdn_copies,
+                    &mut pending_gdn_saves,
+                );
             }
+            pinned_restore_hashes.extend(restore_pin);
             let bt = self.kv_pool.block_table(seq_id).unwrap_or(&[]).to_vec();
             max_blocks = max_blocks.max(bt.len());
             block_tables_tmp.push(bt);

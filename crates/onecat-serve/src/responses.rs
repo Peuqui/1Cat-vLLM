@@ -29,7 +29,7 @@ use self::responses_store::{
     resolve_responses_conversation,
 };
 use crate::ServeState;
-use crate::chat_prompt::{EncodedChatPrompt, RenderedChat, encode_chat_prompt};
+use crate::chat_prompt::{ChatPromptError, EncodedChatPrompt, RenderedChat, encode_chat_request};
 use crate::chat_template::{RenderOptions, validate_tool_result_references_with_mode};
 use crate::grammar::{
     JsonSchemaCompiler, ResponseFormat, ToolChoice, ToolGrammarOptions,
@@ -38,7 +38,9 @@ use crate::grammar::{
 };
 use crate::lora_api::resolve_requested_lora;
 use crate::metrics::{ActiveRequestGuard, EndpointKind};
-use crate::openai::openai_prompt::{ReasoningParse, resolve_reasoning_parse, validate_kv_capacity};
+use crate::openai::openai_prompt::{
+    ReasoningParse, resolve_reasoning_parse, server_error, validate_kv_capacity,
+};
 use crate::openai::{
     SamplingInput, SamplingValidationInput, build_sampling_params_with_defaults,
     resolve_openai_thinking_controls, validate_sampling_input,
@@ -464,15 +466,18 @@ pub async fn responses_handler(
             max_pixels: req.max_pixels,
         },
     };
-    let encoded = match encode_chat_prompt(&state, &span, &chat).await {
-        Ok(e) => e,
-        Err(err) => return responses_bad_request(guard, err),
-    };
+    let (encoded, turn_start) =
+        match encode_chat_request(&state, &span, &chat, &render_options).await {
+            Ok(e) => e,
+            Err(ChatPromptError::Request(err)) => return responses_bad_request(guard, err),
+            Err(ChatPromptError::Server(err)) => return server_error(guard, err),
+        };
     let EncodedChatPrompt {
         prompt_tokens,
         vision_images,
         mrope_positions,
         mrope_position_delta,
+        ..
     } = encoded;
     let prompt_len = prompt_tokens.len();
     span.record_tokens(prompt_len, 0);
@@ -493,7 +498,7 @@ pub async fn responses_handler(
     if let Err(msg) = validate_kv_capacity(&state, prompt_len) {
         return responses_bad_request(guard, msg);
     }
-    let sampling = build_sampling_params_with_defaults(
+    let mut sampling = build_sampling_params_with_defaults(
         &state.default_sampling,
         SamplingInput {
             temperature: req.temperature,
@@ -510,6 +515,7 @@ pub async fn responses_handler(
             ..Default::default()
         },
     );
+    sampling.turn_start = turn_start;
 
     let active_mask_constraint =
         resolve_active_mask_constraint(&tool_choice, tool_constraint.as_ref(), constraint.as_ref());

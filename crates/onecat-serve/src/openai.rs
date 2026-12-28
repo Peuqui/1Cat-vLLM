@@ -19,10 +19,10 @@ pub(crate) mod openai_prompt;
 
 use self::openai_prompt::{
     ChatPromptInput, PreparedChatPrompt, openai_finish_reason_error, prepare_chat_prompt,
-    validate_kv_capacity,
+    server_error, validate_kv_capacity,
 };
 use crate::ServeState;
-use crate::chat_prompt::{EncodedChatPrompt, encode_chat_prompt};
+use crate::chat_prompt::{ChatPromptError, EncodedChatPrompt, encode_chat_request};
 use crate::grammar::resolve_active_mask_constraint;
 use crate::lora_api::resolve_requested_lora;
 use crate::metrics::{ActiveRequestGuard, EndpointKind};
@@ -115,15 +115,19 @@ pub async fn chat_completions_handler(
         Ok(p) => p,
         Err(err) => return bad_request(guard, err),
     };
-    let encoded = match encode_chat_prompt(&state, &span, &prepared.chat()).await {
+    let encoded =
+        encode_chat_request(&state, &span, &prepared.chat(), &prepared.render_options()).await;
+    let (encoded, turn_start) = match encoded {
         Ok(e) => e,
-        Err(err) => return bad_request(guard, err),
+        Err(ChatPromptError::Request(err)) => return bad_request(guard, err),
+        Err(ChatPromptError::Server(err)) => return server_error(guard, err),
     };
     let EncodedChatPrompt {
         prompt_tokens,
         vision_images,
         mrope_positions,
         mrope_position_delta,
+        ..
     } = encoded;
     let PreparedChatPrompt {
         constraint,
@@ -180,6 +184,7 @@ pub async fn chat_completions_handler(
         },
     );
     sampling.ignore_eos = req.ignore_eos.unwrap_or(false);
+    sampling.turn_start = turn_start;
     let seeds = derive_choice_seeds(req.seed, sampling.n);
     let active_mask_constraint =
         resolve_active_mask_constraint(&tool_choice, tool_constraint.as_ref(), constraint.as_ref());

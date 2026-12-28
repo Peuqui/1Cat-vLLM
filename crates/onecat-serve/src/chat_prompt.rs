@@ -4,11 +4,12 @@
 
 use std::time::Instant;
 
-use onecat_engine::VisionImageInput;
+use onecat_engine::{TurnStart, VisionImageInput};
 
 use crate::ServeState;
-use crate::chat_template::{RenderedPrompt, TemplateMessage};
+use crate::chat_template::{RenderOptions, RenderedPrompt, TemplateMessage};
 use crate::otel::ActiveRequestSpan;
+use crate::turn_start::find_turn_start;
 use crate::vision_input::{
     VisionPixelBounds, collect_message_media_ordered, has_media, prepare_media_prompt_async,
     vision_expand::encode_rendered_text_safe,
@@ -26,6 +27,8 @@ pub(crate) struct EncodedChatPrompt {
     pub vision_images: Vec<VisionImageInput>,
     pub mrope_positions: Option<Vec<[i32; 3]>>,
     pub mrope_position_delta: i32,
+    /// Prompt length after each media item, in prompt order.
+    pub media_ends: Vec<usize>,
 }
 
 pub(crate) async fn encode_chat_prompt(
@@ -51,6 +54,7 @@ pub(crate) async fn encode_chat_prompt(
             vision_images: p.vision_images,
             mrope_positions: (!p.mrope_positions.is_empty()).then_some(p.mrope_positions),
             mrope_position_delta: p.mrope_position_delta,
+            media_ends: p.media_ends,
         })
     } else {
         let prompt_tokens = encode_rendered_text_safe(&state.engine, &chat.rendered.text, true)
@@ -61,6 +65,30 @@ pub(crate) async fn encode_chat_prompt(
             vision_images: Vec::new(),
             mrope_positions: None,
             mrope_position_delta: 0,
+            media_ends: Vec::new(),
         })
     }
+}
+
+/// Why a chat gave no prompt: the request asks for something that cannot be encoded, or the server
+/// failed on a request that was in order.
+pub(crate) enum ChatPromptError {
+    Request(String),
+    Server(String),
+}
+
+/// The prompt of a request that generates, with its `SamplingParams::turn_start`. `opts` are the
+/// options `chat` was rendered with.
+pub(crate) async fn encode_chat_request(
+    state: &ServeState,
+    span: &ActiveRequestSpan,
+    chat: &RenderedChat<'_>,
+    opts: &RenderOptions<'_>,
+) -> Result<(EncodedChatPrompt, Option<TurnStart>), ChatPromptError> {
+    let prompt = encode_chat_prompt(state, span, chat)
+        .await
+        .map_err(ChatPromptError::Request)?;
+    let turn_start = find_turn_start(state, chat, opts, &prompt)
+        .map_err(|e| ChatPromptError::Server(e.to_string()))?;
+    Ok((prompt, turn_start))
 }

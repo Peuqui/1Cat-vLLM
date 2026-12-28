@@ -346,6 +346,17 @@ impl ChatTemplateRenderer {
                 }
             })
             .sum();
+        self.render_with_image_count(raw_messages, raw_opts, image_count)
+    }
+
+    /// [`Self::render`] for messages of a prompt with `image_count` pictures, whichever of its
+    /// messages hold them: their text is escaped as in that prompt.
+    pub(crate) fn render_with_image_count(
+        &self,
+        raw_messages: &[TemplateMessage],
+        raw_opts: &RenderOptions<'_>,
+        image_count: usize,
+    ) -> Result<RenderedPrompt, String> {
         let has_user_ctrl = self.control_tokens.found_in(raw_messages);
         let escaped_msgs_buf;
         let escaped_tools_buf;

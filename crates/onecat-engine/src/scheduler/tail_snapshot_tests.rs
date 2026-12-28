@@ -301,7 +301,7 @@ fn a_checkpoint_evicted_after_the_cut_was_chosen_is_not_saved_in_that_pass() {
     assert_eq!((chunk, passed), (150, Some(144)));
     let hash = s.checkpoint_hash(&s.running[0].req, 96).unwrap();
     s.hybrid_cache.as_mut().unwrap().invalidate_hash(hash);
-    let saved = s.plan_split_save(0, 0, passed.unwrap(), &mut Vec::new());
+    let saved = s.plan_split_save(0, 0, passed.unwrap(), &mut None, &mut Vec::new());
     assert_eq!(saved.map(|c| c.2), Some(144));
 }
 

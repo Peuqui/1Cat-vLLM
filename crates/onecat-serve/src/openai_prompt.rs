@@ -152,6 +152,11 @@ pub(crate) fn apply_default_kwargs_for_responses(
     (et, extra)
 }
 
+pub(crate) fn server_error(guard: ActiveRequestGuard, msg: String) -> Response {
+    guard.finish_err();
+    openai_error(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERR_TYPE, msg)
+}
+
 pub(crate) fn openai_error(
     status: StatusCode,
     err_type: &str,
@@ -289,6 +294,9 @@ pub(crate) struct PreparedChatPrompt {
     pub parse_tools: bool,
     pub parse_reasoning: bool,
     pub implicit_thinking: bool,
+    pub enable_thinking: Option<bool>,
+    pub reasoning_effort: Option<String>,
+    pub chat_template_kwargs: Option<Map<String, Value>>,
     pub request_bounds: vision_input::VisionPixelBounds,
 }
 
@@ -298,6 +306,17 @@ impl PreparedChatPrompt {
             messages: &self.tmpl_msgs,
             rendered: &self.rendered,
             request_bounds: self.request_bounds,
+        }
+    }
+
+    /// The options a generation prompt was rendered with.
+    pub fn render_options(&self) -> RenderOptions<'_> {
+        RenderOptions {
+            add_generation_prompt: true,
+            enable_thinking: self.enable_thinking,
+            reasoning_effort: self.reasoning_effort.as_deref(),
+            tools: self.tool_choice.template_tools(self.tools.as_deref()),
+            extra_kwargs: self.chat_template_kwargs.as_ref(),
         }
     }
 }
@@ -383,6 +402,9 @@ pub(crate) fn prepare_chat_prompt(
         parse_tools,
         parse_reasoning,
         implicit_thinking,
+        enable_thinking,
+        reasoning_effort: input.reasoning_effort,
+        chat_template_kwargs: input.chat_template_kwargs,
         request_bounds: vision_input::VisionPixelBounds {
             min_pixels: input.min_pixels,
             max_pixels: input.max_pixels,

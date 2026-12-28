@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
+// Turn starts of chats behind one system prompt, and the passes a turn start costs a prompt.
+
+use onecat_kv::CheckpointTier;
+
+use super::tests::{
+    BLOCK, Chat, Client, EOS, first_turn, request, run_turn, scheduler, text, tokenizer,
+};
+use crate::request::{TurnStart, VisionImageInput};
+use crate::scheduler::{ContinuousScheduler, ScheduledWork};
+use onecat_vision::RgbImage;
+
+const SYSTEM: usize = 5000;
+
+/// Runs a turn that starts after `start` tokens, the first one of a chat right behind `SYSTEM`, and
+/// returns its cached tokens.
+fn ask(sched: &mut ContinuousScheduler, id: &mut u64, prompt: &[i32], start: usize) -> usize {
+    let turn = TurnStart {
+        tokens: start,
+        after_answer: start > SYSTEM,
+    };
+    run_turn(sched, id, prompt, Some(turn))
+}
+
+/// The rank of the state at the last block boundary of `prompt`.
+fn rank_of_end(sched: &ContinuousScheduler, prompt: &[i32]) -> CheckpointTier {
+    let (request, _rx) = request(0, prompt, &[], None);
+    let end = (prompt.len() - 1) / BLOCK * BLOCK;
+    let hash = sched.checkpoint_hash(&request, end).unwrap();
+    sched.hybrid_cache.as_ref().unwrap().get(hash).unwrap().tier
+}
+
+#[test]
+fn a_chat_behind_a_shared_system_prompt_says_nothing_about_another_one() {
+    let (mut sched, mut id) = (scheduler(32), 0);
+    let system = text(99, SYSTEM);
+    let first = [system.clone(), text(1, 3000)].concat();
+    ask(&mut sched, &mut id, &first, SYSTEM);
+    // Too short to be remembered: it ends in the block its open turn starts in.
+    let short = [system, text(2, 5)].concat();
+    ask(&mut sched, &mut id, &short, SYSTEM);
+    let again = [short, text(3, 100)].concat();
+    let start = again.len();
+    ask(&mut sched, &mut id, &[again, text(4, 700)].concat(), start);
+    assert!(!sched.seen_turns.clients_rewrite);
+    assert_eq!(rank_of_end(&sched, &first), CheckpointTier::Endpoint);
+}
+
+#[test]
+fn clients_of_both_kinds_behind_one_system_prompt_are_told_apart() {
+    let (mut sched, mut id) = (scheduler(32), 0);
+    let mut rewritten = text(99, SYSTEM);
+    let mut repeated = rewritten.clone();
+    for turn in 0..5 {
+        let part = |n: usize, len| text(100 * (turn + 1) + n, len);
+        let start = rewritten.len();
+        let prompt = [rewritten.clone(), part(1, 40), part(2, 700)].concat();
+        let cached = ask(&mut sched, &mut id, &prompt, start);
+        assert!(turn == 0 || start - cached <= 1200 + BLOCK, "turn {turn}");
+        rewritten.extend([part(2, 700), part(3, 500)].concat());
+        if turn > 0 {
+            // `repeated` holds the prompt the other client sent last, and the answer to it.
+            let last = &repeated[..repeated.len() - 500];
+            assert_eq!(rank_of_end(&sched, last), CheckpointTier::Endpoint);
+        }
+
+        let start = repeated.len();
+        repeated.extend(part(4, 700));
+        let cached = ask(&mut sched, &mut id, &repeated, start);
+        assert!(turn == 0 || start - cached <= 500 + BLOCK, "turn {turn}");
+        repeated.extend(part(5, 500));
+    }
+}
+
+#[test]
+fn single_questions_behind_the_same_system_prompt_resume_behind_it() {
+    let (mut sched, mut id) = (scheduler(3), 0);
+    let system = text(99, 20_000);
+    let cached: Vec<usize> = (1..=10)
+        .map(|n| {
+            let prompt = [system.clone(), text(n, 5000)].concat();
+            run_turn(&mut sched, &mut id, &prompt, Some(first_turn(system.len())))
+        })
+        .collect();
+    // One of them may still have to compute it again, to show that the chats branch there.
+    assert!(cached[4..].iter().all(|&n| n == 20_000), "{cached:?}");
+}
+
+/// A pool with room for every state, on a runner that saves one of them inside a pass.
+fn roomy() -> ContinuousScheduler {
+    scheduler(112).with_split_saves(usize::MAX)
+}
+
+/// The tokens of each pass that `prompt` takes.
+fn passes(
+    sched: &mut ContinuousScheduler,
+    prompt: &[i32],
+    pictures: &[VisionImageInput],
+    turn_start: Option<usize>,
+) -> Vec<i32> {
+    let (request, _rx) = request(1, prompt, pictures, turn_start);
+    sched.enqueue(request);
+    let mut passes = Vec::new();
+    while let Some(ScheduledWork::Standard(step)) = sched.schedule_next() {
+        passes.push(step.input.num_tokens);
+        sched.commit_step(&step, &vec![7; step.seqs.len()], &tokenizer());
+    }
+    passes
+}
+
+/// A question as the client wraps it, the delimiter behind it and the header of the answer.
+fn open_turn(seed: usize) -> Vec<i32> {
+    [text(seed, 40), vec![EOS], text(98, 5)].concat()
+}
+
+#[test]
+fn another_answer_than_the_last_time_costs_the_next_turn_no_pass() {
+    let mut sched = roomy();
+    let first = text(1, 24_535);
+    let mut follow_up = |answer: usize| {
+        let prompt = [first.clone(), open_turn(2)].concat();
+        passes(&mut sched, &prompt, &[], Some(first.len()));
+        // Both answers begin alike: the prompts branch between the two turn starts.
+        let shared = [first.clone(), text(3, 60)].concat();
+        let history = [shared, text(answer, 126)].concat();
+        let prompt = [history.clone(), open_turn(5)].concat();
+        passes(&mut sched, &prompt, &[], Some(history.len()))
+    };
+    let (once, twice) = (follow_up(10), follow_up(11));
+    assert_eq!((once.len(), twice.len()), (1, 1), "{once:?} {twice:?}");
+}
+
+#[test]
+fn a_new_picture_is_read_in_the_same_passes_with_and_without_a_turn_start() {
+    let picture = VisionImageInput::new(RgbImage::solid(16, 16, [0; 3]).unwrap(), 5, 36, 196);
+    let prompt = [text(1, 36), vec![9; 196], text(2, 18)].concat();
+    let read = |start| passes(&mut roomy(), &prompt, std::slice::from_ref(&picture), start);
+    assert_eq!(read(Some(34)), read(None));
+}
+
+#[test]
+fn a_system_prompt_close_to_the_turn_start_keeps_its_state() {
+    // The shorter one also lies close to the start of the prompt.
+    for system in [200, 5000] {
+        let (mut sched, mut id) = (roomy(), 0);
+        // Chats that this server sees for the first time in their second turn.
+        let cached: Vec<usize> = (1..=3)
+            .map(|chat| {
+                let history = [text(99, system), text(chat, 150)].concat();
+                let prompt = [history.clone(), open_turn(10 + chat)].concat();
+                let turn = TurnStart {
+                    tokens: history.len(),
+                    after_answer: true,
+                };
+                run_turn(&mut sched, &mut id, &prompt, Some(turn))
+            })
+            .collect();
+        assert_eq!(cached, [0, 0, system / BLOCK * BLOCK]);
+    }
+}
+
+#[test]
+fn no_follow_up_behind_a_shared_system_prompt_resumes_earlier_than_without_a_turn_start() {
+    let pools = [(2, 3), (3, 3), (4, 3), (6, 3), (6, 8), (12, 8), (40, 32)];
+    for (chats, slots) in pools {
+        for client in [Client::Wraps, Client::Verbatim] {
+            let [told, untold] = [true, false]
+                .map(|told| behind_one_system_prompt(client, chats, slots, told, 6).concat());
+            // Every later turn resumes at the system prompt or behind it: a finished turn has 600 tokens.
+            for (n, &again) in told.iter().enumerate().skip(chats) {
+                assert!(again <= n / chats * 600 + BLOCK, "{n} of {told:?}");
+            }
+            let worse: Vec<_> = (0..told.len()).filter(|&n| told[n] > untold[n]).collect();
+            assert!(
+                worse.is_empty(),
+                "{chats} chats, {slots} slots: {worse:?} of {told:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn chats_with_the_same_system_prompt_keep_their_turn_starts() {
+    // The state behind the system prompt has a slot beside those of the chats.
+    for (chats, slots) in [(2, 3), (3, 4), (6, 8)] {
+        for system in [600, 5000] {
+            let (mut sched, mut id) = (scheduler(slots), 0);
+            let mut open: Vec<Chat> = (1..=chats)
+                .map(|c| Chat::behind_system_prompt(c, system))
+                .collect();
+            let mut again = Vec::new();
+            for _ in 0..12 {
+                for chat in &mut open {
+                    again.push(chat.ask(&mut sched, &mut id, Client::Wraps, 3000, 100, true));
+                }
+            }
+            assert!(
+                again[3 * chats..].iter().all(|&n| n <= 600 + 2 * BLOCK),
+                "{chats} chats, {slots} slots, system prompt {system}: {again:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_lost_state_behind_the_system_prompt_is_saved_again() {
+    let (mut sched, mut id) = (scheduler(3), 0);
+    let mut open: Vec<Chat> = (1..=6)
+        .map(|c| Chat::behind_system_prompt(c, SYSTEM))
+        .collect();
+    let mut round = |sched: &mut ContinuousScheduler| -> Vec<usize> {
+        open.iter_mut()
+            .map(|chat| chat.ask(sched, &mut id, Client::Wraps, 700, 100, true))
+            .collect()
+    };
+    round(&mut sched);
+    round(&mut sched);
+    // Longer chats of others take every slot.
+    for other in 50..56 {
+        passes(&mut sched, &text(other, 60_000), &[], None);
+    }
+    round(&mut sched);
+    let again = round(&mut sched);
+    assert!(again.iter().all(|&n| n < SYSTEM), "{again:?}");
+}
+
+/// Runs `turns` turns of `chats` chats behind one system prompt. Returns per turn and chat the
+/// tokens of finished turns that were computed again, `told` where the open turn starts or not.
+fn behind_one_system_prompt(
+    client: Client,
+    chats: usize,
+    slots: usize,
+    told: bool,
+    turns: usize,
+) -> Vec<Vec<usize>> {
+    let (mut sched, mut id) = (scheduler(slots), 0);
+    let mut open: Vec<Chat> = (1..=chats)
+        .map(|c| Chat::behind_system_prompt(c, SYSTEM))
+        .collect();
+    (0..turns)
+        .map(|_| {
+            open.iter_mut()
+                .map(|chat| chat.ask(&mut sched, &mut id, client, 700, 100, told))
+                .collect()
+        })
+        .collect()
+}
+
+/// The passes of a turn that starts `gap` tokens behind the state its prompt resumes from and is
+/// `question` tokens long, and the passes of the same prompt without a turn start.
+fn passes_of_turn(
+    pool: fn() -> ContinuousScheduler,
+    rewrites: bool,
+    gap: usize,
+    question: usize,
+) -> [Vec<i32>; 2] {
+    let history = text(1, 4000);
+    let prompt = [history.clone(), text(2, gap + question)].concat();
+    [Some(4000 + gap), None].map(|start| {
+        let mut sched = pool();
+        // The last 16 tokens lie behind the state that is saved at the end.
+        passes(&mut sched, &prompt[..4000 + BLOCK], &[], None);
+        sched.seen_turns.clients_rewrite = rewrites;
+        passes(&mut sched, &prompt, &[], start)
+    })
+}
+
+#[test]
+fn a_turn_start_close_to_the_resumed_state_costs_no_pass() {
+    let two_stages = || roomy().with_pp_stages(2);
+    // The state at the end of a pass, on several stages, and inside a pass with the end behind it.
+    for pool in [|| scheduler(112), two_stages, roomy] {
+        for (rewrites, question) in [(false, 40), (false, 1000), (true, 1000)] {
+            let [told, untold] = passes_of_turn(pool, rewrites, 240, question);
+            assert_eq!(told, untold, "rewrites {rewrites}, question {question}");
+        }
+    }
+    // A client that rewrites needs no state at the end of a short turn: a pass that can save one on
+    // its way saves the start. Where that takes a pass, the end stays.
+    assert_eq!(passes_of_turn(roomy, true, 240, 100)[0], [340]);
+    let few_rows = || scheduler(112).with_split_saves(32);
+    for pool in [|| scheduler(112), few_rows, two_stages] {
+        let [told, untold] = passes_of_turn(pool, true, 240, 100);
+        assert_eq!(told, untold);
+    }
+}
+
+#[test]
+fn a_runner_that_saves_states_behind_the_pass_keeps_a_close_turn_start() {
+    let (mut sched, mut id) = (scheduler(112).with_tail_snapshots(true), 0);
+    let history = [text(1, 4000), text(2, 240)].concat();
+    let mut edit = |seed, len: usize| {
+        let prompt = [&history[..len], &text(seed, 100)[..]].concat();
+        ask(&mut sched, &mut id, &prompt, len)
+    };
+    assert_eq!(
+        [edit(3, 4000), edit(4, 4240), edit(5, 4240)],
+        [0, 4000, 4240]
+    );
+}
+
+#[test]
+fn a_turn_start_is_worth_a_pass_from_the_smallest_checkpoint_distance_on() {
+    let saved = |gap: usize| {
+        let mut sched = scheduler(112);
+        let prompt = [text(1, 4000), text(2, gap + 1000)].concat();
+        passes(&mut sched, &prompt[..4000 + BLOCK], &[], None);
+        passes(&mut sched, &prompt, &[], Some(4000 + gap)).len()
+    };
+    assert_eq!((saved(255), saved(256)), (2, 3));
+}
+
+#[test]
+fn a_turn_start_close_to_the_resumed_state_costs_no_pass_beside_another_prompt() {
+    let steps = |start| {
+        let mut sched = roomy();
+        passes(&mut sched, &text(1, 4000 + BLOCK), &[], None);
+        let prompt = [text(1, 4000), text(2, 340)].concat();
+        let (first, _first) = request(1, &prompt, &[], start);
+        let (other, _other) = request(2, &text(3, 340), &[], None);
+        sched.seen_turns.clients_rewrite = true;
+        sched.enqueue(first);
+        sched.enqueue(other);
+        let mut rows = Vec::new();
+        while let Some(ScheduledWork::Standard(step)) = sched.schedule_next() {
+            rows.push(step.input.num_tokens);
+            sched.commit_step(&step, &vec![7; step.seqs.len()], &tokenizer());
+        }
+        rows
+    };
+    assert_eq!(steps(Some(4240)), steps(None));
+}
+
+#[test]
+fn two_states_in_one_pass_leave_no_pass_of_a_few_tokens() {
+    // The state at the end of the prompt lies 8 or 9 tokens before its last one.
+    for (rest, expected) in [(8, [3008, 1000]), (9, [4000, 9])] {
+        let prompt = text(1, 4000 + rest);
+        assert_eq!(passes(&mut roomy(), &prompt, &[], Some(3008)), expected);
+    }
+}
