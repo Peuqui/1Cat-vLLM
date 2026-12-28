@@ -340,13 +340,7 @@ impl PackCache {
                 }
                 Err(fs::TryLockError::Error(e)) => return Err(e.into()),
             }
-            let mut bytes = 0;
-            for entry in fs::read_dir(&dir)? {
-                let entry = entry?;
-                if entry.file_type()?.is_file() {
-                    bytes += entry.metadata()?.len();
-                }
-            }
+            let bytes = tree_file_bytes(&dir)?;
             fs::remove_dir_all(&dir)
                 .with_context(|| format!("failed to remove '{}'", dir.display()))?;
             removed += 1;
@@ -443,6 +437,20 @@ const BACKUP_KIND: &str = "old";
 /// Start of the names of those folders: `.<kind>-<cache name of the key>-`.
 fn transient_prefix(kind: &str, hex: &str) -> String {
     format!(".{kind}-{hex}-")
+}
+
+/// Bytes of the files under `dir`, the drafter pack in its subfolder included.
+pub fn tree_file_bytes(dir: &Path) -> Result<u64> {
+    let mut bytes = 0;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            bytes += tree_file_bytes(&entry.path())?;
+        } else {
+            bytes += entry.metadata()?.len();
+        }
+    }
+    Ok(bytes)
 }
 
 #[cfg(unix)]

@@ -12,7 +12,7 @@ use onecat_plan::{StageLayout, VALID_TP_WIDTHS, backend_mismatch};
 use onecat_weights::{
     GgufPackSidecars, HfPackOptions, OnecwHeader, PackCache, RebalanceStageRequest, SourceFormat,
     pack_gguf_to_onecw_with_sidecars, pack_hf_safetensors_with_options, rebalance_onecw_pp4,
-    refresh_gguf_tokenizer_in_pack, resolve_or_prepare_pack_dir_with_options,
+    refresh_gguf_tokenizer_in_pack, resolve_or_prepare_pack_dir_with_options, tree_file_bytes,
 };
 use serde_json::Value;
 
@@ -342,7 +342,7 @@ pub(crate) fn run_cache_ls(cache_dir: Option<&Path>) -> Result<()> {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let (bytes, ranks) = dir_pack_stats(&p);
+        let (bytes, ranks) = dir_pack_stats(&p)?;
         grand_total += bytes;
         let (arch, src) = read_pack_meta_info(&p);
         entries.push((name, bytes, ranks, arch, src));
@@ -401,26 +401,20 @@ pub(crate) fn run_cache_clear(cache_dir: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-fn dir_pack_stats(dir: &Path) -> (u64, usize) {
-    let mut bytes = 0u64;
+/// Bytes of a cache entry, counted as `cache clear` counts what it frees, and its rank files.
+fn dir_pack_stats(dir: &Path) -> Result<(u64, usize)> {
     let mut ranks = 0usize;
-    if let Ok(rd) = fs::read_dir(dir) {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.is_file() {
-                if let Ok(md) = p.metadata() {
-                    bytes += md.len();
-                }
-                if p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("1cw"))
-                {
-                    ranks += 1;
-                }
-            }
+    for entry in fs::read_dir(dir)? {
+        let p = entry?.path();
+        if p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("1cw"))
+        {
+            ranks += 1;
         }
     }
-    (bytes, ranks)
+    Ok((tree_file_bytes(dir)?, ranks))
 }
 
 fn read_pack_meta_info(dir: &Path) -> (String, String) {
@@ -545,6 +539,17 @@ mod tests {
             shard_embed: false,
             refresh_tokenizer: true,
         }
+    }
+
+    /// `cache ls` shows for an entry what `cache clear` reports as freed: the rank files and the
+    /// drafter pack in its subfolder.
+    #[test]
+    fn the_size_of_an_entry_counts_the_packs_in_its_subfolders() {
+        let entry = TempDirGuard::new("stats");
+        fs::write(entry.0.join("rank0.1cw"), [0u8; 100]).unwrap();
+        fs::create_dir(entry.0.join("dflash2")).unwrap();
+        fs::write(entry.0.join("dflash2").join("rank0.1cw"), [0u8; 40]).unwrap();
+        assert_eq!(dir_pack_stats(&entry.0).unwrap(), (140, 1));
     }
 
     #[test]

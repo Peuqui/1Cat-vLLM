@@ -31,7 +31,7 @@ mod pack;
 
 use detect::{build_hf_spec, dispatch_specialized_family, is_reusable, validate_pack_options};
 pub(crate) use entry::entry_weight_bytes;
-use entry::{base_cache_tag, config_dir, entry_options};
+use entry::{base_cache_tag, config_dir, entry_key_options, entry_options, pack_safetensors_entry};
 use pack::{create_hf_writer, emit_hf_replicated_phase, emit_hf_sharded_phase, pack_hf_rank};
 
 #[derive(Debug, Clone)]
@@ -165,7 +165,7 @@ pub fn resolve_or_prepare_pack_dir_with_options(
         tp_size: u32::try_from(tp_size)?,
         pp_size: u32::try_from(pp_size)?,
         pp_stage: u32::try_from(pp_stage)?,
-        quant_tag: pack_tag(base_tag, opts)?,
+        quant_tag: pack_tag(base_tag, &*entry_key_options(cfg_dir, opts)?)?,
         format_version: ONECW_VERSION,
     };
 
@@ -197,9 +197,7 @@ pub fn resolve_or_prepare_pack_dir_with_options(
         cache.root().display()
     );
     let summary = match fmt {
-        SourceFormat::Safetensors => {
-            pack_hf_safetensors_with_options(model_path, staging.path(), opts)?
-        }
+        SourceFormat::Safetensors => pack_safetensors_entry(model_path, staging.path(), opts)?,
         SourceFormat::Gguf => crate::gguf_pack::pack_gguf_to_onecw_with_sidecars(
             model_path,
             staging.path(),
