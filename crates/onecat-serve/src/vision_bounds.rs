@@ -27,19 +27,32 @@ impl VisionPixelBounds {
         {
             bail!("min_pixels ({lo}) must be <= max_pixels ({hi})");
         }
-        if let Some(lo) = self.min_pixels {
-            if lo < floor_px {
-                bail!("min_pixels ({lo}) must be >= {floor_px} (patch_size * merge_size)^2");
-            }
-            out.min_pixels = lo.min(ceil_px);
+        if let Some(lo) = self.min_pixels
+            && lo < floor_px
+        {
+            bail!("min_pixels ({lo}) must be >= {floor_px} (patch_size * merge_size)^2");
         }
         // The DeepSeek tower plans its grid from the checkpoint alone: other bounds would lay out
         // another number of tokens than it encodes.
         if meta.arch == VisionArch::DeepSeekVl {
-            return Ok(*meta);
+            return Ok(out);
+        }
+        // A request counts the pixels of one picture, GLM's budget counts them once per temporal
+        // frame; a request narrows the checkpoint's bounds and never widens them.
+        let within_checkpoint = meta.arch == VisionArch::GlmVl;
+        let bound = |px: usize| {
+            if within_checkpoint {
+                px.saturating_mul(meta.temporal_patch_size)
+                    .clamp(meta.min_pixels, meta.max_pixels)
+            } else {
+                px.min(ceil_px)
+            }
+        };
+        if let Some(lo) = self.min_pixels {
+            out.min_pixels = bound(lo);
         }
         if let Some(hi) = self.max_pixels {
-            out.max_pixels = hi.min(ceil_px);
+            out.max_pixels = bound(hi);
         }
         if out.min_pixels > out.max_pixels {
             bail!(
