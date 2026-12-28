@@ -41,6 +41,7 @@ mod pack_dsv41_layers;
 pub mod pack_engram;
 pub mod pack_gemma4;
 pub mod pack_glm5;
+mod pack_glm5_drafter;
 mod pack_glm5_layers;
 pub mod pack_glm_loop;
 mod pack_glm_loop_layers;
@@ -77,7 +78,7 @@ pub use auto_pack::{
     HfPackOptions, PackSummary, pack_hf_safetensors_to_onecw, pack_hf_safetensors_with_options,
     resolve_or_prepare_pack_dir, resolve_or_prepare_pack_dir_with_options,
 };
-pub use cache::{PackCache, PackCacheKey, TempPackDir};
+pub use cache::{PackCache, PackCacheKey, TempPackDir, tree_file_bytes};
 pub use format::{
     ONECW_DATA_ALIGN, ONECW_FLAG_QPN2_PREPACKED, ONECW_FLAG_REPLICATED_OMITTED, ONECW_HEADER_BYTES,
     ONECW_MAGIC, ONECW_TENSOR_ALIGN, ONECW_VERSION, OnecwHeader, OnecwManifest, OnecwTensorMeta,
@@ -122,6 +123,7 @@ pub use pack_engram::{
 };
 pub use pack_gemma4::{Gemma4PackMeta, Gemma4PackOptions, pack_gemma4_to_onecw};
 pub use pack_glm5::{Glm5PackOptions, pack_glm5_stage};
+pub use pack_glm5_drafter::pack_glm5_drafter;
 pub use pack_inkling2::{Inkling2PackOptions, pack_inkling2_to_onecw};
 pub use pack_mistral5::{Mistral5PackOptions, pack_mistral5_to_onecw, shard_gdp_householder_rows};
 pub use pack_muse_glimmer::{

@@ -78,8 +78,8 @@ pub use deepseek_layout::{
 pub use glm_loop_config::GlmLoopConfig;
 pub use glm_tp::GlmTpDims;
 pub use glm_weights::{
-    GlmPackedTensor, ONECW_TENSOR_ALIGN, glm_arena_bytes, glm_embedding_tensor, glm_head_tensors,
-    glm_layer_tensors,
+    GLM5_DRAFTER_EMBEDDING, GLM5_DRAFTER_SIDECAR, GlmPackedTensor, ONECW_TENSOR_ALIGN,
+    glm_arena_bytes, glm_embedding_tensor, glm_head_tensors, glm_layer_tensors,
 };
 pub use host_kv_budget::{
     HostKvPlan, HostKvTierMode, compact_kv_page_bytes, kv_replica_group_size,
