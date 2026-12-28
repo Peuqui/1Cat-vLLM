@@ -181,6 +181,9 @@ pub fn resolve_or_prepare_pack_dir_with_options(
         info!(pack_dir = %hit.display(), format = fmt.as_str(), tp = tp_size, "cache HIT after lock: reusing pre-packed .1cw weights");
         return Ok(hit);
     }
+    if let Some(notice) = entry::new_split_notice(opts) {
+        eprintln!("[onecat auto-pack] {notice}");
+    }
     // Before the space check: what an aborted run of this key left is removed here.
     let staging = cache.begin_write(&lock)?;
     cache.check_disk_space(match fmt {
