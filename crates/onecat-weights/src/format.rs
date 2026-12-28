@@ -14,7 +14,7 @@ pub const ONECW_MAGIC: [u8; 8] = *b"1CW00001";
 pub const ONECW_VERSION: u32 = 1;
 pub const ONECW_HEADER_BYTES: u32 = 80;
 pub const ONECW_DATA_ALIGN: u64 = 4096;
-pub const ONECW_TENSOR_ALIGN: u64 = 256;
+pub use onecat_plan::ONECW_TENSOR_ALIGN;
 
 /// Bit flags stored in `OnecwHeader::flags`.
 pub const ONECW_FLAG_REPLICATED_OMITTED: u32 = 1 << 0;

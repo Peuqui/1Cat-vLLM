@@ -7,18 +7,27 @@ pub mod backend;
 pub mod capabilities;
 mod capacity;
 pub mod config;
+mod config_detect;
 pub mod deepseek_layout;
 mod device_probe;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixtures;
 mod generic_budget;
 mod glimmer_budget;
+mod glm_config_check;
+#[cfg(test)]
+mod glm_family_tests;
 pub mod glm_loop_config;
+mod glm_tp;
+#[cfg(test)]
+mod glm_tp_weights_tests;
+mod glm_weights;
 pub mod host_kv_budget;
 mod host_resident;
 pub mod inkling2_layout;
 pub mod lane;
 mod lane_policy;
+mod layer_types;
 pub mod mistral5_config;
 pub mod model_config;
 mod nvfp4_scales;
@@ -30,6 +39,7 @@ mod prefix_budget;
 pub mod test_env;
 pub use prefix_budget::compute_dynamic_prefix_gdn_slots_plan;
 pub mod qsa_index;
+mod quantized_layers;
 mod qwen4_budget;
 mod qwen4_rope;
 pub mod recipe;
@@ -44,6 +54,7 @@ pub mod state_pool_budget;
 #[path = "test_pack_tests.rs"]
 mod test_pack;
 pub mod topology;
+mod tp_split;
 pub mod vision_switch;
 mod vram_budget;
 
@@ -64,6 +75,11 @@ pub use deepseek_layout::{
     dsv41_pp_layout_problem, dsv41_stage_comp_cache_ratios,
 };
 pub use glm_loop_config::GlmLoopConfig;
+pub use glm_tp::GlmTpDims;
+pub use glm_weights::{
+    GlmPackedTensor, ONECW_TENSOR_ALIGN, glm_arena_bytes, glm_embedding_tensor, glm_head_tensors,
+    glm_layer_tensors,
+};
 pub use host_kv_budget::{
     HostKvPlan, HostKvTierMode, compact_kv_page_bytes, kv_replica_group_size,
     resolve_dflash2_draft_kv_codec, resolve_mtp_draft_kv_codec,
@@ -80,6 +96,7 @@ pub use plan::{
 };
 pub use pp_stages::{PpStage, PpStagePlan, StageLayers, pipeline_layer_split};
 pub use qsa_index::{QSA_INDEX_DIM, QsaIndexLayout, QsaIndexMode, QsaIndexer, QsaSelectPlan};
+pub use quantized_layers::{FP8_BLOCK, LinearFormat, MXFP8_BLOCK_K, QuantizedLayers};
 pub use qwen4_budget::dflash2_ring_pages;
 pub use qwen4_rope::{Qwen4Rope, Qwen4RopeSource};
 pub use recipe::{AttentionKind, MacroBlockDesc, ModelRecipe, ResidualKind, SpecDraftKind};
@@ -98,4 +115,5 @@ pub use state_pool_budget::{
     probe_safe_host_ram_bytes, resolve_l2_state_pool_budget,
 };
 pub use topology::TopologyConfig;
+pub use tp_split::{TpSplit, split_extent};
 pub use vram_budget::{DEFAULT_AUTO_MAX_CONCURRENCY, format_tight_capacity_warning};
