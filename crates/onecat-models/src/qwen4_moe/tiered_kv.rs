@@ -300,7 +300,7 @@ impl Qwen4ExecView<'_> {
     ) -> Result<DevicePtr> {
         let (num_seqs, num_tokens, max_blocks_per_seq) = dims;
         let (pin_active_writes, tiered_active) = flags;
-        let virt_bt = DevicePtr::from_buf(self.d_block_table);
+        let virt_bt = self.block_table();
         if !tiered_active {
             return Ok(virt_bt);
         }
@@ -400,10 +400,9 @@ impl Qwen4ExecView<'_> {
             while q_off < s_end {
                 let cur_q = (s_end - q_off).min(safe_sub_q);
                 let q_off_u = q_off as usize;
-                let sub_bt_src = DevicePtr::from_buf_offset(
-                    self.d_block_table,
-                    s * (max_blocks_per_seq as usize) * 4,
-                );
+                let sub_bt_src = self
+                    .block_table()
+                    .byte_add(s * (max_blocks_per_seq as usize) * 4);
                 let sub_seq_lens = ptrs.seq_lens.byte_add(s * 4);
                 let sub_topk = DevicePtr::from_buf_offset(&sc.d_topk_pages, q_off_u * topk_num * 4);
                 let sub_pos = ptrs.positions.byte_add(q_off_u * 4);
