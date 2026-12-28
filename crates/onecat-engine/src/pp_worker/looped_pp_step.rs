@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, dspark_spec_profile};
 use onecat_models::{
     GraphCaptureDims, LOOPED_PP_PASS_B_GRAPH_BIT, LoopedExecEnv, LoopedPpConfig, LoopedPpPass,
@@ -51,14 +51,16 @@ const LOOPED_PP_SPEC_WIDTHS: [(usize, usize); 7] =
 /// graphs are those of the DSpark speculator, the widths and stop tokens its own.
 pub(super) fn looped_spec_profile() -> Result<SpecProfile> {
     let dspark = dspark_spec_profile()?;
-    let capture_shapes = &dspark.widths().capture_shapes;
+    let VerifyWidths::BatchBreakpoints { capture_shapes, .. } = dspark.widths() else {
+        bail!("the DSpark profile has no batch breakpoints");
+    };
     SpecProfile::new(
         dspark.verify_k(),
         dspark.max_concurrency(),
         dspark.verify_batch_buckets().to_vec(),
         LOOPED_STOP_TOKEN_IDS.to_vec(),
-        VerifyWidths {
-            by_batch: LOOPED_PP_SPEC_WIDTHS.to_vec(),
+        VerifyWidths::BatchBreakpoints {
+            widths: LOOPED_PP_SPEC_WIDTHS.to_vec(),
             capture_shapes: capture_shapes.clone(),
         },
     )

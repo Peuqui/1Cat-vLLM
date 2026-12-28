@@ -6,17 +6,26 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use onecat_models::StepInput;
-use onecat_models::{SpecProfile, VerifyWidths};
+use onecat_models::deepseek_v41::dspark_spec_profile;
+use onecat_models::{SpecProfile, StepInput, VerifyWidths};
+use onecat_plan::VerifyLengthConfig;
 
 use super::*;
-use crate::pp_worker::wire::PpStepResult;
+use crate::pp_worker::wire::{
+    PpStepResult, STEP_MODE_PREFILL_SPEC, STEP_MODE_STANDARD, STEP_MODE_VERIFY_SPEC,
+};
 
 #[path = "sim_stage.rs"]
 mod sim_stage;
 
 #[path = "cluster_failure_tests.rs"]
 pub(crate) mod cluster_failure_tests;
+
+#[path = "drafting_again_tests.rs"]
+mod drafting_again_tests;
+
+#[path = "verify_length_tests.rs"]
+mod verify_length_tests;
 
 use sim_stage::{SLOTS, SimStage, VOCAB};
 
@@ -25,13 +34,24 @@ const BLOCK_SIZE: usize = 16;
 /// Grammar mask that forbids every second token.
 const MASK: u32 = 0b1_0101_0101_0101_0101;
 
-/// A speculator that verifies one sequence at once and stops at none of the simulator's tokens.
-fn single_sequence_profile() -> SpecProfile {
-    let widths = VerifyWidths {
-        by_batch: vec![(1, DRAFT_BLOCK)],
-        capture_shapes: Vec::new(),
-    };
-    SpecProfile::new(DRAFT_BLOCK + 1, 1, vec![1], Vec::new(), widths).unwrap()
+/// A verify length per sequence, the policy at `cost_ratio`.
+fn per_sequence(cost_ratio: f64) -> VerifyWidths {
+    let params = VerifyLengthConfig {
+        verify_cost_ratio: Some(cost_ratio),
+        ..VerifyLengthConfig::default()
+    }
+    .resolve(DRAFT_BLOCK)
+    .unwrap();
+    VerifyWidths::PerSequence(params)
+}
+
+/// A speculator that verifies one sequence per round, takes any decode batch and is fed by every
+/// step.
+fn one_per_round_profile() -> SpecProfile {
+    let widths = per_sequence(0.119);
+    SpecProfile::new(DRAFT_BLOCK + 1, usize::MAX, vec![1], Vec::new(), widths)
+        .unwrap()
+        .with_context_of_every_step()
 }
 
 /// What the next step of a sequence asks for.
@@ -76,7 +96,7 @@ impl Cluster {
     }
 
     fn of_stages(pp_size: usize, speculate: bool, penalties: bool) -> Self {
-        Self::with_profile(single_sequence_profile(), pp_size, speculate, penalties)
+        Self::with_profile(one_per_round_profile(), pp_size, speculate, penalties)
     }
 
     fn with_profile(
@@ -85,7 +105,7 @@ impl Cluster {
         speculate: bool,
         penalties: bool,
     ) -> Self {
-        let (sock, stage) = sim_stage::start(DRAFT_BLOCK).unwrap();
+        let (sock, stage) = sim_stage::start(profile.clone()).unwrap();
         let coord = PpCoordinator {
             stage0_pool: LocalPpStagePool::simulated(),
             peer_streams: vec![sock],
@@ -96,7 +116,7 @@ impl Cluster {
             graph_max_kv_len: 1 << 20,
             captured_buckets: vec![1, 2, 4],
             captured_verify_shapes: (1..=DRAFT_BLOCK + 1).map(|vk| (1, vk)).collect(),
-            spec: speculate.then(|| SpecRuntime::new(profile, 2, false, false)),
+            spec: speculate.then(|| SpecRuntime::new(profile, pp_size, false, false)),
             staging_base: 10_000,
             staging_per_slot: STAGING_BLOCKS_PER_SLOT,
             spec_slots: vec![SpecSlotState::default(); SLOTS],
@@ -334,6 +354,57 @@ fn a_rejected_round_leaves_the_penalty_history_as_it_was() {
     a_round_the_next_step_cannot_use(Ask::Mask, true);
 }
 
+/// A single request sends the same frames in the same order and runs the same rounds ahead,
+/// whatever the decode batch limit is.
+#[test]
+fn a_single_request_keeps_its_step_sequence() {
+    let mut cluster = Cluster::new(true, false);
+    let mut seq = Seq::new(0, 1);
+    cluster.prefill(&mut seq);
+    let mut steps = Vec::new();
+    for ask in [
+        Ask::Plain,
+        Ask::Plain,
+        Ask::Plain,
+        Ask::Plain,
+        Ask::Mask,
+        Ask::Plain,
+    ] {
+        let result = cluster.decode(&mut [(&mut seq, ask)]);
+        steps.push((
+            result.accepted_per_seq[0].len(),
+            result.is_spec_round,
+            cluster.coord.in_flight.len(),
+        ));
+    }
+    cluster.coord.release_finished_slot(seq.slot);
+    assert_eq!(
+        steps,
+        [
+            (4, true, 1),
+            (5, true, 1),
+            (5, true, 1),
+            (5, true, 1),
+            (1, false, 0),
+            (1, false, 0)
+        ]
+    );
+    // Prefill, rounds, the masked step, then the step that drafts again.
+    assert_eq!(
+        cluster.stage().modes,
+        [
+            STEP_MODE_PREFILL_SPEC,
+            STEP_MODE_VERIFY_SPEC,
+            STEP_MODE_VERIFY_SPEC,
+            STEP_MODE_VERIFY_SPEC,
+            STEP_MODE_VERIFY_SPEC,
+            STEP_MODE_VERIFY_SPEC,
+            STEP_MODE_STANDARD,
+            STEP_MODE_PREFILL_SPEC,
+        ]
+    );
+}
+
 #[test]
 fn a_round_a_prefill_of_another_sequence_drained_is_taken_over() {
     for penalties in [false, true] {
@@ -346,6 +417,8 @@ fn a_round_a_prefill_of_another_sequence_drained_is_taken_over() {
         for _ in 0..6 {
             cluster.decode(&mut [(&mut a, Ask::Plain), (&mut b, Ask::Plain)]);
         }
+        assert!(cluster.stage().commits.iter().all(|&(_, idx)| idx >= 0));
+        settle(&mut cluster, &mut [&mut a, &mut b]);
         for (seq, first) in [(&a, 1), (&b, 2)] {
             let (output, state, counts) = reference(first, seq.output.len(), usize::MAX, penalties);
             assert_eq!(seq.output, output);
@@ -353,7 +426,6 @@ fn a_round_a_prefill_of_another_sequence_drained_is_taken_over() {
             assert_eq!(stage.state(seq.slot).unwrap(), state);
             assert_eq!(stage.counts(seq.slot), counts);
         }
-        assert!(cluster.stage().commits.iter().all(|&(_, idx)| idx >= 0));
     }
 }
 
@@ -393,19 +465,22 @@ fn several_sequences_that_speculate_ahead_decode_as_they_do_alone() {
     }
 }
 
-/// Two sequences are more than the speculator verifies at once, so the step takes the standard
-/// path; it must not take a parked round for a sequence with a mask or logprobs.
+/// Three sequences on two stages make a round of two, more than the speculator verifies at once,
+/// so the step takes the standard path; it must not take a parked round for a sequence with a mask
+/// or logprobs.
 #[test]
 fn the_standard_path_rejects_a_parked_round_a_sequence_cannot_use() {
     for ask in [Ask::Mask, Ask::Logprobs] {
         let mut cluster = Cluster::new(true, false);
-        let (mut a, mut b) = (Seq::new(0, 1), Seq::new(1, 2));
+        let (mut a, mut b, mut c) = (Seq::new(0, 1), Seq::new(1, 2), Seq::new(2, 3));
         cluster.prefill(&mut a);
         cluster.run_ahead(&mut a);
         cluster.prefill(&mut b);
+        cluster.prefill(&mut c);
         let from = a.output.len();
         for _ in 0..3 {
-            let result = cluster.decode(&mut [(&mut a, ask), (&mut b, Ask::Plain)]);
+            let result =
+                cluster.decode(&mut [(&mut a, ask), (&mut b, Ask::Plain), (&mut c, Ask::Plain)]);
             assert_eq!(result.accepted_per_seq[0].len(), 1);
             if ask == Ask::Logprobs {
                 assert!(result.logprobs.unwrap()[0].is_some());
@@ -513,4 +588,200 @@ fn a_broken_reply_to_the_ordinary_subset_behind_a_verify_ends_the_cluster() {
         "{error}"
     );
     assert!(cluster.coord.failure().is_some());
+}
+
+/// The sequence decoded as `seq` was, on its own and without speculation, ends the same.
+fn assert_as_alone(cluster: &Cluster, seq: &Seq, first: i32, masked_from: usize) {
+    let (output, state, counts) =
+        reference(first, seq.output.len(), masked_from, cluster.penalties);
+    assert_eq!(seq.output, output, "slot {}", seq.slot);
+    let stage = cluster.stage();
+    assert_eq!(stage.state(seq.slot).unwrap(), state, "slot {}", seq.slot);
+    assert_eq!(stage.counts(seq.slot), counts, "slot {}", seq.slot);
+}
+
+/// One logprobs step for every sequence: it rejects the rounds that run ahead and carries the
+/// commits still waiting for a frame, so the stage state can be read. The tokens do not change.
+fn settle(cluster: &mut Cluster, seqs: &mut [&mut Seq]) {
+    let mut batch: Vec<(&mut Seq, Ask)> = seqs
+        .iter_mut()
+        .map(|seq| (&mut **seq, Ask::Logprobs))
+        .collect();
+    cluster.decode(&mut batch);
+}
+
+fn decode_plain(cluster: &mut Cluster, seqs: &mut [Seq]) -> PpStepResult {
+    let mut batch: Vec<(&mut Seq, Ask)> = seqs.iter_mut().map(|s| (s, Ask::Plain)).collect();
+    cluster.decode(&mut batch)
+}
+
+/// One round per sequence runs ahead, each under its own micro-batch id.
+fn assert_rounds_ahead(cluster: &Cluster, sequences: usize) {
+    let ids: std::collections::HashSet<u32> = cluster
+        .coord
+        .in_flight
+        .iter()
+        .map(|mb| mb.micro_batch_id)
+        .collect();
+    assert_eq!(cluster.coord.in_flight.len(), sequences);
+    assert_eq!(ids.len(), sequences, "two rounds share a micro-batch id");
+}
+
+#[test]
+fn the_decode_batch_speculates_while_every_micro_batch_fits_one_round() {
+    // GLM verifies one sequence per round: as many sequences as the step has micro-batches.
+    for (pp_size, largest) in [(1, 1), (2, 2), (3, 3), (4, 4), (5, 4)] {
+        let cluster = Cluster::of_stages(pp_size, true, false);
+        assert!(cluster.coord.rounds_fit(largest), "PP{pp_size}");
+        assert!(!cluster.coord.rounds_fit(largest + 1), "PP{pp_size}");
+    }
+    // DSpark verifies 16 per round and takes 64 at most.
+    for (pp_size, largest) in [(1, 16), (2, 32), (3, 48), (4, 64), (8, 64)] {
+        let profile = dspark_spec_profile().unwrap();
+        let cluster = Cluster::with_profile(profile, pp_size, true, false);
+        assert!(
+            (1..=largest).all(|n| cluster.coord.rounds_fit(n)),
+            "PP{pp_size}"
+        );
+        assert!(!cluster.coord.rounds_fit(largest + 1), "PP{pp_size}");
+    }
+    assert!(!Cluster::new(false, false).coord.rounds_fit(1));
+}
+
+#[test]
+fn one_to_four_sequences_on_one_to_three_stages_decode_as_they_do_alone() {
+    for penalties in [false, true] {
+        for pp_size in 1..=3 {
+            for n in 1..=4 {
+                decode_batch_as_alone(pp_size, n, penalties);
+            }
+        }
+    }
+}
+
+/// `n` sequences speculate on `pp_size` stages exactly while each gets a micro-batch of its own,
+/// and each ends as it would alone.
+fn decode_batch_as_alone(pp_size: usize, n: i32, penalties: bool) {
+    let mut cluster = Cluster::of_stages(pp_size, true, penalties);
+    let mut seqs: Vec<Seq> = (0..n).map(|i| Seq::new(i, i + 1)).collect();
+    for seq in &mut seqs {
+        cluster.prefill(seq);
+    }
+    let speculates = n as usize <= pp_size;
+    let case = format!("PP{pp_size}, {n} sequences, penalties {penalties}");
+    for _ in 0..6 {
+        let before = cluster.coord.spec_rounds;
+        let result = decode_plain(&mut cluster, &mut seqs);
+        let rounds = cluster.coord.spec_rounds - before;
+        assert_eq!(result.is_spec_round, speculates, "{case}");
+        assert_eq!(rounds, if speculates { n as u64 } else { 0 }, "{case}");
+        if speculates && pp_size >= 2 {
+            assert_rounds_ahead(&cluster, n as usize);
+        } else {
+            assert!(cluster.coord.in_flight.is_empty(), "{case}");
+        }
+    }
+    settle(&mut cluster, &mut seqs.iter_mut().collect::<Vec<_>>());
+    for (seq, first) in seqs.iter().zip(1..) {
+        assert_as_alone(&cluster, seq, first, usize::MAX);
+    }
+}
+
+/// A sequence joins while the rounds of the others run ahead, and one ends while its own does.
+#[test]
+fn a_sequence_joins_and_one_ends_between_rounds_that_run_ahead() {
+    for penalties in [false, true] {
+        let mut cluster = Cluster::of_stages(3, true, penalties);
+        let (mut a, mut b, mut c) = (Seq::new(0, 1), Seq::new(1, 2), Seq::new(2, 3));
+        for seq in [&mut a, &mut b, &mut c] {
+            cluster.prefill(seq);
+        }
+        for _ in 0..3 {
+            cluster.decode(&mut [(&mut a, Ask::Plain), (&mut b, Ask::Plain)]);
+        }
+        assert_rounds_ahead(&cluster, 2);
+        for _ in 0..3 {
+            let before = cluster.coord.spec_rounds;
+            cluster.decode(&mut [
+                (&mut a, Ask::Plain),
+                (&mut b, Ask::Plain),
+                (&mut c, Ask::Plain),
+            ]);
+            assert_eq!(cluster.coord.spec_rounds - before, 3);
+            assert_rounds_ahead(&cluster, 3);
+        }
+        cluster.coord.release_finished_slot(a.slot);
+        for _ in 0..3 {
+            let result = cluster.decode(&mut [(&mut b, Ask::Plain), (&mut c, Ask::Plain)]);
+            assert!(result.is_spec_round);
+        }
+        assert_rounds_ahead(&cluster, 2);
+        settle(&mut cluster, &mut [&mut b, &mut c]);
+        assert_as_alone(&cluster, &b, 2, usize::MAX);
+        assert_as_alone(&cluster, &c, 3, usize::MAX);
+    }
+}
+
+/// The next rounds of the other sequences are sent after the masked one's plain step, so the
+/// replies keep the order of the frames.
+#[test]
+fn rounds_launched_after_a_masked_sequence_keep_the_reply_order() {
+    for penalties in [false, true] {
+        let mut cluster = Cluster::of_stages(3, true, penalties);
+        let (mut a, mut b, mut c) = (Seq::new(0, 1), Seq::new(1, 2), Seq::new(2, 3));
+        for seq in [&mut a, &mut b, &mut c] {
+            cluster.prefill(seq);
+        }
+        for _ in 0..3 {
+            cluster.decode(&mut [
+                (&mut a, Ask::Plain),
+                (&mut b, Ask::Plain),
+                (&mut c, Ask::Plain),
+            ]);
+        }
+        let from = b.output.len();
+        for step in 0..4 {
+            let result = cluster.decode(&mut [
+                (&mut a, Ask::Plain),
+                (&mut b, Ask::Mask),
+                (&mut c, Ask::Plain),
+            ]);
+            assert!(result.is_spec_round);
+            assert_eq!(result.accepted_per_seq[1].len(), 1);
+            // The first masked step drains and takes over; the later ones run ahead again.
+            if step > 0 {
+                assert_rounds_ahead(&cluster, 2);
+            }
+        }
+        cluster.decode(&mut [
+            (&mut a, Ask::Logprobs),
+            (&mut b, Ask::Mask),
+            (&mut c, Ask::Logprobs),
+        ]);
+        assert_as_alone(&cluster, &a, 1, usize::MAX);
+        assert_as_alone(&cluster, &b, 2, from);
+        assert_as_alone(&cluster, &c, 3, usize::MAX);
+    }
+}
+
+/// DSpark verifies 16 sequences per round: a seventeenth on one stage sends the step down the
+/// standard path instead of into a round the drafter cannot hold.
+#[test]
+fn a_decode_batch_over_one_draft_round_takes_the_standard_path() {
+    for n in [16, 17] {
+        let profile = dspark_spec_profile().unwrap();
+        let mut cluster = Cluster::with_profile(profile, 1, true, false);
+        let mut seqs: Vec<Seq> = (0..n).map(|i| Seq::new(i, i + 1)).collect();
+        for seq in &mut seqs {
+            cluster.prefill(seq);
+        }
+        for _ in 0..3 {
+            let result = decode_plain(&mut cluster, &mut seqs);
+            assert_eq!(result.is_spec_round, n == 16, "{n}");
+        }
+        settle(&mut cluster, &mut seqs.iter_mut().collect::<Vec<_>>());
+        for (seq, first) in seqs.iter().zip(1..) {
+            assert_as_alone(&cluster, seq, first, usize::MAX);
+        }
+    }
 }

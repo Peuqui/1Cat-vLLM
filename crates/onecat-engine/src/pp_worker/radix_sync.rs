@@ -21,6 +21,20 @@ pub(super) struct MicroBatchSlice {
     pub(super) seq_indices: Vec<usize>,
 }
 
+/// Micro-batches `plan_micro_batches` cuts `num_seqs` sequences into.
+fn micro_batch_count(num_seqs: usize, pp_size: usize) -> usize {
+    if pp_size > 1 && num_seqs >= 2 {
+        num_seqs.min(pp_size.min(4))
+    } else {
+        1
+    }
+}
+
+/// Sequences of the largest micro-batch `plan_micro_batches` cuts `num_seqs` sequences into.
+pub(super) fn largest_micro_batch(num_seqs: usize, pp_size: usize) -> usize {
+    num_seqs.div_ceil(micro_batch_count(num_seqs, pp_size))
+}
+
 /// Splits `indices` deterministically into balanced micro-batches when `pp_size > 1 && C >= 2`:
 /// `num_micro_batches = C.min(pp_size.min(4))` so `C=2,3` already overlap across PP stages and
 /// `C >= 4, PP=4` fills all 4 pipeline stages.
@@ -30,11 +44,7 @@ pub(super) fn plan_micro_batches(indices: &[usize], pp_size: usize) -> Vec<Micro
     if c == 0 {
         return Vec::new();
     }
-    let num_mb = if pp_size > 1 && c >= 2 {
-        c.min(pp_size.min(4))
-    } else {
-        1
-    };
+    let num_mb = micro_batch_count(c, pp_size);
     let base = c / num_mb;
     let rem = c % num_mb;
     let mut slices = Vec::with_capacity(num_mb);

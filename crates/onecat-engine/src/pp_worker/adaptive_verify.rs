@@ -4,7 +4,7 @@
 
 use onecat_models::{PP_ASYNC_MAX_TOKENS, SpecProfile};
 
-use super::verify_policy::VerifyWidthPolicy;
+use crate::scheduler::VerifyWidthPolicy;
 
 use super::wire::{PpWireFrame, STEP_MODE_BASE_MASK, STEP_MODE_VERIFY_SPEC, VERIFY_GRAPH_KEY_BASE};
 
@@ -93,18 +93,18 @@ impl AdaptiveVerifyController {
 
     /// Updates per-regime acceptance-fill EMA from one completed verify micro-batch and applies
     /// hysteresis-gated `±1` draft-width adaptation for high-acceptance code/JSON or low-acceptance
-    /// high-temperature traffic.
-    fn observe(&mut self, total_batch: usize, verify_k: usize, accepted_counts: &[i32]) {
-        let draft_k = verify_k.saturating_sub(1);
-        if draft_k == 0 || accepted_counts.is_empty() {
+    /// high-temperature traffic. `accepted_drafts` holds the drafts each sequence of the
+    /// micro-batch accepted out of the `draft_k` it verified.
+    fn observe(&mut self, total_batch: usize, draft_k: usize, accepted_drafts: &[(u64, usize)]) {
+        if draft_k == 0 || accepted_drafts.is_empty() {
             return;
         }
         let r = Self::regime(total_batch);
-        let sum_draft_acc: f32 = accepted_counts
+        let sum_draft_acc: f32 = accepted_drafts
             .iter()
-            .map(|&c| ((c.max(1) as usize).min(verify_k) - 1) as f32)
+            .map(|&(_, accepted)| accepted.min(draft_k) as f32)
             .sum();
-        let batch_fill = sum_draft_acc / ((accepted_counts.len() * draft_k) as f32);
+        let batch_fill = sum_draft_acc / ((accepted_drafts.len() * draft_k) as f32);
         self.fill_ema[r] =
             self.fill_ema[r] * (1.0 - Self::EMA_ALPHA) + batch_fill * Self::EMA_ALPHA;
         if self.cooldown[r] > 0 {
@@ -145,18 +145,23 @@ impl AdaptiveVerifyController {
 }
 
 impl VerifyWidthPolicy for AdaptiveVerifyController {
-    fn width_for_batch(&self, batch: usize) -> usize {
-        self.draft_width(batch)
+    fn width_for_batch(&self, seq_ids: &[u64]) -> usize {
+        self.draft_width(seq_ids.len())
     }
+
+    /// The regime estimate folds whole micro-batches (`observe_micro_batch`), not single rounds.
+    fn observe_round(&mut self, _seq_id: u64, _accepted_drafts: usize, _verified_drafts: usize) {}
 
     fn observe_micro_batch(
         &mut self,
         total_batch: usize,
-        verify_k: usize,
-        accepted_counts: &[i32],
+        verified_drafts: usize,
+        accepted_drafts: &[(u64, usize)],
     ) {
-        self.observe(total_batch, verify_k, accepted_counts);
+        self.observe(total_batch, verified_drafts, accepted_drafts);
     }
+
+    fn remove_seq(&mut self, _seq_id: u64) {}
 }
 
 /// The profile's batch-breakpoint widths as they are, without the `±1` adaptation: the looped
@@ -164,9 +169,13 @@ impl VerifyWidthPolicy for AdaptiveVerifyController {
 pub(super) struct BreakpointWidths(pub(super) SpecProfile);
 
 impl VerifyWidthPolicy for BreakpointWidths {
-    fn width_for_batch(&self, batch: usize) -> usize {
-        self.0.draft_width(batch, true)
+    fn width_for_batch(&self, seq_ids: &[u64]) -> usize {
+        self.0.draft_width(seq_ids.len(), true)
     }
+
+    fn observe_round(&mut self, _seq_id: u64, _accepted_drafts: usize, _verified_drafts: usize) {}
+
+    fn remove_seq(&mut self, _seq_id: u64) {}
 }
 
 /// Deterministic `GraphCache` key for `(verify_batch, verify_k)` verify CUDA Graphs.

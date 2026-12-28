@@ -13,8 +13,8 @@ use super::radix_sync::{
     StandardReassembled, plan_micro_batches, reassemble_standard_with_logprobs,
 };
 use super::wire::{
-    PpStepWire, PpWireFrame, STEP_LOOP_OP_FLUSH_B, STEP_MODE_STANDARD, STEP_MODE_VERIFY_SPEC,
-    StageStepReply, TAG_STEP, write_frame,
+    PpStepWire, PpWireFrame, STEP_LOOP_OP_FLUSH_B, STEP_MODE_PREFILL_SPEC, STEP_MODE_STANDARD,
+    STEP_MODE_VERIFY_SPEC, StageStepReply, TAG_STEP, write_frame,
 };
 
 /// Accepted counts, accepted tokens and new drafts of a verify micro-batch.
@@ -197,6 +197,57 @@ impl PpCoordinator {
         }
     }
 
+    /// Keeps the drafts a step returned with its tokens for the next verify of its sequences.
+    pub(super) fn keep_first_drafts(&mut self, input: &StepInput, tokens: &[i32], drafts: &[i32]) {
+        let draft_block = self.spec_verify_k().saturating_sub(1);
+        let b = input.num_seqs as usize;
+        for (s, &token) in tokens.iter().enumerate().take(b) {
+            let slot = input.state_slots[s];
+            if slot < 0 || (slot as usize) >= self.spec_slots.len() {
+                continue;
+            }
+            let Some(block) = draft_block_of(drafts, b, draft_block, s) else {
+                break;
+            };
+            let end = input.query_start_loc[s + 1] as usize;
+            let last_pos = if end > 0 { input.positions[end - 1] } else { 0 };
+            self.spec_slots[slot as usize].pending_drafts =
+                Some((last_pos + 1, token, block.to_vec()));
+        }
+    }
+
+    /// Whether a decode step of the sequence can end with new drafts: the drafter's context has
+    /// taken every step before it, and the next verify still fits the context.
+    pub(super) fn can_draft_again(&self, slot: i32, pos: i32) -> bool {
+        let Some(spec) = &self.spec else {
+            return false;
+        };
+        let profile = spec.profile();
+        profile.context_of_every_step()
+            && slot >= 0
+            && (slot as usize) < self.spec_slots.len()
+            && pos + 1 + (profile.draft_block() as i32) < self.graph_max_kv_len
+    }
+
+    /// One decode step of `indices`, sequences without drafts, that ends with new ones: their next
+    /// step verifies again.
+    pub(super) fn run_drafting_decode(
+        &mut self,
+        step: &PpStepWire,
+        indices: &[usize],
+        include_resets: bool,
+    ) -> Result<Vec<i32>> {
+        let sub = self.build_decode_subset_step(step, indices, include_resets);
+        let frame = self.next_frame(sub, STEP_MODE_PREFILL_SPEC, 0);
+        match self.dispatch_frame(Arc::clone(&frame))? {
+            StageStepReply::PrefillSpec { tokens, drafts, .. } => {
+                self.keep_first_drafts(&frame.step.input, &tokens, &drafts);
+                Ok(tokens)
+            }
+            other => bail!("unexpected reply {other:?} for a drafting decode step"),
+        }
+    }
+
     /// Runs concurrent decode requests (`C >= 4`, `pp_size > 1`) as
     /// `num_mb = C.min(pp_size.min(4))` balanced pipelined micro-batches across all PP
     /// stages simultaneously, reassembling sampled tokens in strict original sequence order.
@@ -328,6 +379,7 @@ impl PpCoordinator {
         }
         let accepted = round.accepted_tokens.len();
         self.maintenance.queue_commit(slot, accepted as i32 - 1);
+        self.observe_verify_round(slot, accepted, round.verify_len);
         self.spec_rounds += 1;
         self.spec_accepted_tokens += accepted as u64;
         Some(round)
