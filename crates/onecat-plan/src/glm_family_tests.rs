@@ -51,7 +51,7 @@ fn the_layers_are_kda_and_latent_attention_with_dense_ffns_first() {
     assert_eq!(cfg.linear_value_head_dim, 128);
     assert_eq!(cfg.shared_expert_intermediate_size, 2048);
     assert_eq!((cfg.head_dim, cfg.rotary_dim), (256, 0));
-    assert_eq!(cfg.mla_kv_lora_rank, 512);
+    assert_eq!((cfg.mla_kv_lora_rank, cfg.index_topk), (512, 2048));
     assert_eq!(cfg.prefix_state_kind(), PrefixStateKind::Recurrent);
     assert_eq!(
         cfg.family.resolve_kv_codec(KvCodecKind::Fp16).unwrap(),
