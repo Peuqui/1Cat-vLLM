@@ -25,6 +25,13 @@ pub(super) fn max_verify_k<R: PipelineStage>(runner: &R) -> usize {
         .map_or(1, |s| s.spec_profile().verify_k())
 }
 
+/// Most sequences one verify graph and one draft round hold; 0 on a stage without speculator.
+pub(super) fn max_round_seqs<R: PipelineStage>(runner: &R) -> usize {
+    runner
+        .speculator_ref()
+        .map_or(0, |s| s.spec_profile().max_round_seqs())
+}
+
 /// In-graph verify token buffer, when the stage has a speculator whose verify graph fuses the argmax.
 pub(super) fn verify_tokens_buf<R: PipelineStage>(runner: &R) -> Option<&DeviceBuffer> {
     runner.speculator_ref().and_then(|s| s.verify_tokens_buf())

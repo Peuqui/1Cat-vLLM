@@ -2,12 +2,13 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — PP Stage Rank Step Execution (Full-Duplex IB Ring, CUDA Graph & Zero-Sync Stage 3).
 
+use std::ops::Range;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyhow::{Result, bail};
-use onecat_models::PipelineStage;
+use onecat_models::{PipelineStage, SpecProfile};
 use onecat_ops::{Comm, GraphCache, OnecatStream, Session, stream_sync, stream_wait_event};
 
 use crate::engine::host_state_slab::{HostStateSlab, require_state_slab};
@@ -17,7 +18,7 @@ use super::ib_gate::{PpIbSendGateShared, should_gate_prefill_ib};
 use super::ib_ring::PpIbRecvShared;
 use super::stage_lockstep::prepare_pp_step_maybe_vision_lockstep;
 use super::stage_spec_access::{
-    clear_draft_aux_capture, has_draft, has_verify_rollback_state, max_verify_k,
+    clear_draft_aux_capture, has_draft, has_verify_rollback_state, max_round_seqs, max_verify_k,
     require_speculator, verify_tokens_buf,
 };
 use super::stage_step_io::{log_pp_prof, pp_profile_enabled, read_dev_i32, read_dev_i32_event};
@@ -223,7 +224,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
         && step.is_pure_greedy()
         && has_draft(runner)
         && b_seqs > 0
-        && b_seqs <= 16;
+        && b_seqs <= max_round_seqs(runner);
     if (!runner.is_last_stage() && (use_graph_key.is_some() || is_async_xfer))
         || zero_sync_greedy_last
     {
@@ -697,22 +698,24 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
             anc_pos.push(last_pos + 1);
             anc_slots.push(step.input.state_slots[s]);
         }
-        let mut drafts = Vec::new();
-        for chunk_start in (0..b).step_by(16) {
-            let chunk_end = (chunk_start + 16).min(b);
-            let sub = require_speculator(runner)?.draft_block(
-                sess,
-                tp_comm,
-                &host_tokens[chunk_start..chunk_end],
-                &anc_pos[chunk_start..chunk_end],
-                &anc_slots[chunk_start..chunk_end],
-                stream,
-            )?;
-            drafts.extend(sub);
-            if chunk_end < b {
+        let profile = require_speculator(runner)?.spec_profile().clone();
+        let drafts = draft_in_rounds(
+            &profile,
+            b,
+            |round| {
+                require_speculator(runner)?.draft_block(
+                    sess,
+                    tp_comm,
+                    &host_tokens[round.clone()],
+                    &anc_pos[round.clone()],
+                    &anc_slots[round],
+                    stream,
+                )
+            },
+            || {
                 tp_barrier.wait();
-            }
-        }
+            },
+        )?;
         clear_draft_aux_capture(runner);
         log_pp_prof(
             "prefill_last",
@@ -749,4 +752,22 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
         async_state.prep_pending = true;
         Ok(StageRankReply::Ready(StageStepReply::Empty))
     }
+}
+
+/// Drafts the anchors of a prefill step over `num_seqs` sequences in the rounds the speculator
+/// holds: `draft` returns the blocks of one round, `between` runs between two rounds.
+pub(super) fn draft_in_rounds(
+    profile: &SpecProfile,
+    num_seqs: usize,
+    mut draft: impl FnMut(Range<usize>) -> Result<Vec<i32>>,
+    mut between: impl FnMut(),
+) -> Result<Vec<i32>> {
+    let mut drafts = Vec::new();
+    for round in profile.draft_rounds(num_seqs) {
+        if round.start > 0 {
+            between();
+        }
+        drafts.extend(draft(round)?);
+    }
+    Ok(drafts)
 }

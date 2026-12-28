@@ -10,6 +10,7 @@ use super::adaptive_verify::{
     SpecSlotState, draft_block_of, resolve_step_graph_and_xfer, verify_graph_key,
 };
 use super::pipeline_tests::make_test_step;
+use super::stage_step::draft_in_rounds;
 use super::verify_policy::{SpecRuntime, cluster_spec_profile, spec_mtp_steps};
 use super::wire::{
     PpWireFrame, REPLY_STATUS_PREFILL_SPEC, REPLY_STATUS_VERIFY_SPEC, STEP_MODE_PREFILL_CTX_ONLY,
@@ -294,4 +295,39 @@ fn a_drafter_without_a_stage_zero_profile_is_not_silently_dropped() {
     assert!(cluster_spec_profile(6, true, None).is_err());
     assert_eq!(cluster_spec_profile(0, true, Some(&profile)).unwrap(), None);
     assert_eq!(cluster_spec_profile(6, false, None).unwrap(), None);
+}
+
+/// Several prompts can end in one prefill step; its anchors must reach the drafter in rounds it
+/// holds: up to 16 sequences for DSpark, 2 for the wide test speculator.
+#[test]
+fn the_anchors_of_a_prefill_step_are_drafted_in_rounds_the_speculator_holds() {
+    let wide = wide_profile();
+    assert_eq!(wide.max_round_seqs(), 2);
+    assert_eq!(wide.draft_rounds(1), vec![0..1]);
+    assert_eq!(wide.draft_rounds(5), vec![0..2, 2..4, 4..5]);
+    let dspark = dspark_spec_profile().unwrap();
+    assert_eq!(dspark.max_round_seqs(), 16);
+    assert_eq!(dspark.draft_rounds(3), vec![0..3]);
+    assert_eq!(dspark.draft_rounds(35), vec![0..16, 16..32, 32..35]);
+    assert!(dspark.draft_rounds(0).is_empty());
+}
+
+#[test]
+fn a_prefill_step_reaches_the_drafter_round_by_round() {
+    let events = std::cell::RefCell::new(Vec::new());
+    let drafts = draft_in_rounds(
+        &wide_profile(),
+        5,
+        |round| {
+            events.borrow_mut().push(format!("draft {round:?}"));
+            Ok(round.map(|seq| seq as i32).collect())
+        },
+        || events.borrow_mut().push("wait".to_string()),
+    )
+    .unwrap();
+    assert_eq!(drafts, [0, 1, 2, 3, 4]);
+    assert_eq!(
+        events.into_inner(),
+        ["draft 0..2", "wait", "draft 2..4", "wait", "draft 4..5"]
+    );
 }

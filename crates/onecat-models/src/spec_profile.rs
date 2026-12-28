@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Model-neutral description of a stage speculator for the PP speculation machine.
 
+use std::ops::Range;
+
 use anyhow::{Result, bail, ensure};
 
 /// How the verify length of a speculative round is chosen: draft tokens to verify by decode
@@ -98,6 +100,22 @@ impl SpecProfile {
     /// Batch sizes the verify graphs are captured for, ascending.
     pub fn verify_batch_buckets(&self) -> &[usize] {
         &self.verify_batch_buckets
+    }
+
+    /// Most sequences one verify graph and one draft round of the speculator hold.
+    pub fn max_round_seqs(&self) -> usize {
+        // `new()` guarantees non-empty ascending buckets.
+        self.verify_batch_buckets[self.verify_batch_buckets.len() - 1]
+    }
+
+    /// The draft rounds that cover `num_seqs` sequences: consecutive ranges of at most
+    /// `max_round_seqs` each.
+    pub fn draft_rounds(&self, num_seqs: usize) -> Vec<Range<usize>> {
+        let round = self.max_round_seqs();
+        (0..num_seqs)
+            .step_by(round)
+            .map(|start| start..(start + round).min(num_seqs))
+            .collect()
     }
 
     /// Whether `token` ends a sequence, so no further round is verified ahead of it.
