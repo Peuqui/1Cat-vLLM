@@ -21,11 +21,12 @@ use super::looped_pp_async::{
     send_loop_async,
 };
 use super::looped_pp_step::finish_looped_stage3_standard;
+use super::reply_collector::StageRankReply;
 use super::stage_step_spec::{
     record_prompt_tokens_tls, reset_sparse_slots_tls, run_verify6_sparse_rejection,
     seed_penalty_slots_tls,
 };
-use super::stage_worker::{StageAsyncState, StageRankReply, StageSamplerBufs};
+use super::stage_worker::{StageAsyncState, StageSamplerBufs};
 use super::wire::{
     PpWireFrame, PrefixControlDelta, STEP_LOOP_OP_BOTH, STEP_LOOP_OP_FLUSH_B,
     STEP_LOOP_OP_INTERLEAVE, STEP_LOOP_OP_MASK, STEP_LOOP_OP_PASS_A_ONLY, StageStepReply,

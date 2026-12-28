@@ -24,6 +24,7 @@ mod pipeline;
 mod pipeline_tests;
 mod prefill_pipe;
 mod radix_sync;
+mod reply_collector;
 pub(crate) mod round_prices;
 #[cfg(test)]
 mod spec_profile_tests;

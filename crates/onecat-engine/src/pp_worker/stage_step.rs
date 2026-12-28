@@ -16,6 +16,7 @@ use crate::engine::host_state_slab::{HostStateSlab, require_state_slab};
 use super::adaptive_verify::{engram_pre_graph_key, resolve_step_graph_and_xfer, verify_graph_key};
 use super::ib_gate::{PpIbSendGateShared, should_gate_prefill_ib};
 use super::ib_ring::PpIbRecvShared;
+use super::reply_collector::StageRankReply;
 use super::stage_lockstep::prepare_pp_step_maybe_vision_lockstep;
 use super::stage_spec_access::{
     clear_draft_aux_capture, has_draft, has_verify_rollback_state, max_round_seqs, max_verify_k,
@@ -28,7 +29,7 @@ use super::stage_step_spec::{
     settle_penalty_rounds_tls,
 };
 use super::stage_transport::StageTransport;
-use super::stage_worker::{StageAsyncState, StageRankReply, StageSamplerBufs};
+use super::stage_worker::{StageAsyncState, StageSamplerBufs};
 use super::wire::{
     PpWireFrame, PrefixControlDelta, STEP_MODE_PREFILL_CTX_ONLY, STEP_MODE_PREFILL_SPEC,
     STEP_MODE_VERIFY_SPEC, StageStepReply, pack_verify_accepts,
