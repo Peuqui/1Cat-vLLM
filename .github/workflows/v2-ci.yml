@@ -118,10 +118,30 @@ jobs:
           LD_LIBRARY_PATH="/build/cpp:${LD_LIBRARY_PATH:-}" \
             cargo test --manifest-path crates/Cargo.toml --workspace --locked
 
+      - name: Configure and build AOT sm_75 lib1cat_sm75.so (Turing)
+        run: |
+          cmake -S csrc/sm75 -B /build/sm75 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build /build/sm75 -j"$(nproc)"
+
+      - name: Check sm_75 build (ABI layout, ELF hygiene, no Volta HMMA in the Turing kernels)
+        run: |
+          ctest --test-dir /build/sm75 -R test_abi_layout --output-on-failure
+          bash tools/v2/check_v2_hygiene.sh --check-elf /build/sm75
+          bash tools/v2/check_v2_hygiene.sh --check-sm75-objects /build/sm75
+
+      - name: Run pure-Rust SM75 PTX/SASS zero-spill audit (lmem == 0)
+        run: |
+          LD_LIBRARY_PATH="/build/cpp:${LD_LIBRARY_PATH:-}" \
+            /build/cargo-target/release/onecat audit-ptx /build/sm75/lib1cat_sm75.so \
+            --strict --json-out /build/sm75_ptx_audit.json
+
       - name: Upload SM70 PTX audit JSON report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: sm70-ptx-audit-report
-          path: /build/sm70_ptx_audit.json
+          path: |
+            /build/sm70_ptx_audit.json
+            /build/sm75_ptx_audit.json
           if-no-files-found: warn
