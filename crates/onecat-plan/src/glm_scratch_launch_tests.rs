@@ -378,6 +378,11 @@ fn every_buffer_has_the_size_of_its_shape() {
                 placed.remove("head.workspace").unwrap() >= bytes.head_workspace,
                 "{what}"
             );
+            // Without a drafter its buffers take no byte.
+            for name in ["ctx_cat", "ctx_hidden", "k", "v", "workspace"] {
+                let slot = placed.remove(format!("draft.{name}").as_str());
+                assert_eq!(slot, Some(0), "{what}: draft.{name}");
+            }
             assert_eq!(placed, shapes(width, tokens), "{what}");
             // One chunk of 8 columns of the head's weight in FP16.
             assert_eq!(bytes.head_workspace, 8 * 4096 * 2, "{what}");

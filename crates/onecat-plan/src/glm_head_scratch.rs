@@ -48,3 +48,9 @@ pub fn glm_head_scratch_bytes(
             + argmax_buffers * rows * 4,
     }
 }
+
+/// Bytes of the aux tap buffer of a stage that holds `slots` taps (its own and the ones the
+/// handover brought): `[slots][tokens, hidden]` FP16.
+pub fn aux_taps_bytes(slots: usize, tokens: usize, hidden: usize) -> usize {
+    slots * tokens * hidden * 2
+}

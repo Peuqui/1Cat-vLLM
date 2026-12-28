@@ -3,13 +3,19 @@
 // 1Cat-vLLM 2.3.0 — Speculative drafter presence detection and Axis-5 routing consistency.
 
 use std::fs;
+use std::path::PathBuf;
 
+use anyhow::{Result, bail};
 use serde_json::Value;
 
 use crate::config::EngineConfig;
 use crate::model_config::{ModelConfig, ModelFamily};
+use crate::spec_drafter::DrafterPlan;
 
-use super::pack_probe::{DrafterPresence, pack_has_int8_qpn8, probe_onecw_drafters};
+use super::accel_draft_dir::locate_glm_draft_dir;
+use super::pack_probe::{
+    DrafterPresence, OnecwPackProbe, pack_has_int8_qpn8, probe_onecw_drafters, probe_onecw_pack,
+};
 use super::{AccelDecision, GemmAccelPolicy, SpecAccelPolicy, locate_dspark_dir};
 
 /// Resolves whether DFlash2, native/standalone MTP, or DSpark weights are actually present
@@ -38,11 +44,15 @@ pub(crate) fn resolve_drafter_presence(
         .and_then(|m| m.get("has_dspark"))
         .and_then(Value::as_bool);
 
-    let has_dflash2 = if let Some(p) = onecw {
-        model_cfg.has_dflash2 || p.has_dflash2
-    } else {
-        model_cfg.has_dflash2 || meta_has_dflash2.unwrap_or(false)
-    };
+    // A GLM pipeline pack keeps its drafter in a sidecar next to the stage directories; each stage
+    // directory has its own `rank0.1cw` without drafter tensors, so the sidecar counts either way.
+    let glm_sidecar = glm_sidecar_probe(config, model_cfg).map(|(_, probe)| probe.drafters);
+    let has_dflash2 = glm_sidecar.is_some_and(|d| d.has_dflash2)
+        || if let Some(p) = onecw {
+            model_cfg.has_dflash2 || p.has_dflash2
+        } else {
+            model_cfg.has_dflash2 || meta_has_dflash2.unwrap_or(false)
+        };
     let has_mtp = if let Some(p) = onecw {
         p.has_mtp
     } else {
@@ -76,7 +86,8 @@ pub(crate) fn resolve_drafter_presence(
 
     DrafterPresence {
         has_dflash2,
-        has_dflash2_selector: onecw.is_some_and(|p| p.has_dflash2_selector),
+        has_dflash2_selector: onecw.is_some_and(|p| p.has_dflash2_selector)
+            || glm_sidecar.is_some_and(|d| d.has_dflash2_selector),
         has_mtp,
         has_dspark,
     }
@@ -102,6 +113,59 @@ fn config_has_num_mtp_layers(config: &EngineConfig, model_cfg: &ModelConfig) -> 
         .or_else(|| root.get("num_mtp_layers"))
         .and_then(Value::as_u64)
         .is_some_and(|n| n > 0)
+}
+
+/// The probed drafter sidecar of a GLM pipeline run, when it sits beside or inside the pack root.
+fn glm_sidecar_probe(
+    config: &EngineConfig,
+    model_cfg: &ModelConfig,
+) -> Option<(PathBuf, OnecwPackProbe)> {
+    if model_cfg.family != ModelFamily::Glm5Next {
+        return None;
+    }
+    let (dir, probe) = match &config.drafter_manifest {
+        Some(manifest) => (
+            manifest.source.clone(),
+            OnecwPackProbe::from_manifest(manifest),
+        ),
+        None => {
+            let dir = locate_glm_draft_dir(&drafter_search_root(config, model_cfg))?;
+            let probe = probe_onecw_pack(&dir)?;
+            (dir, probe)
+        }
+    };
+    probe.drafters.has_dflash2.then_some((dir, probe))
+}
+
+/// The drafter of a GLM pipeline run. It runs on the last stage, whose cards each load one rank of
+/// its pack: a pack cut for another number of cards is refused, not recounted.
+pub(crate) fn resolve_glm_drafter(
+    config: &EngineConfig,
+    model_cfg: &ModelConfig,
+) -> Result<Option<DrafterPlan>> {
+    let Some((dir, probe)) = glm_sidecar_probe(config, model_cfg) else {
+        return Ok(None);
+    };
+    let layout = &config.stage_layout;
+    let last_width = layout.width(layout.num_stages() - 1)?;
+    if probe.tp_size != last_width {
+        bail!(
+            "the drafter pack in '{}' is cut for {} card(s), but the last pipeline stage runs on \
+             {last_width}",
+            dir.display(),
+            probe.tp_size
+        );
+    }
+    DrafterPlan::from_probe(dir, &probe).transpose()
+}
+
+/// The pack root a drafter is looked up from.
+fn drafter_search_root(config: &EngineConfig, model_cfg: &ModelConfig) -> PathBuf {
+    if config.pack_dir.as_os_str().is_empty() {
+        model_cfg.sources.pack_dir.clone()
+    } else {
+        config.pack_dir.clone()
+    }
 }
 
 /// Returns true iff adaptive dynamic-K speculative scheduling is active for width `k`.
@@ -235,6 +299,28 @@ pub(crate) fn resolve_spec(
                 )
             }
         }
+        ModelFamily::Glm5Next => {
+            if drafter.has_dflash2 {
+                let mode = spec_mode_label(config, model_cfg, k);
+                (
+                    AccelDecision::active(
+                        SpecAccelPolicy::DFlash2Parallel,
+                        format!(
+                            "DFlash2-{k} ({mode}) parallel block draft + {n_layers}L target verify"
+                        ),
+                    ),
+                    k,
+                )
+            } else {
+                (
+                    AccelDecision::fallback(
+                        SpecAccelPolicy::None,
+                        "no DFlash2 drafter weights present in model/pack",
+                    ),
+                    0,
+                )
+            }
+        }
         ModelFamily::DeepseekV41 => {
             if drafter.has_dspark {
                 let dk = k.min(5);
@@ -361,13 +447,6 @@ pub(crate) fn resolve_spec(
                 )
             }
         }
-        ModelFamily::Glm5Next => (
-            AccelDecision::fallback(
-                SpecAccelPolicy::None,
-                "GLM-5.3 has no speculative drafter yet",
-            ),
-            0,
-        ),
         ModelFamily::Inkling2 | ModelFamily::Qwen35Dense | ModelFamily::Gemma4 => {
             let mode = spec_mode_label(config, model_cfg, k);
             (

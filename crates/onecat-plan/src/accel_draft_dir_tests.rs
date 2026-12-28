@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{draft_pack_in, locate_dspark_dir_with};
+use super::{draft_pack_in, locate_dspark_dir_with, locate_glm_draft_dir_with};
 
 /// An empty directory, removed again when the test ends.
 struct Root(PathBuf);
@@ -89,5 +89,61 @@ fn an_explicit_directory_wins_only_when_it_holds_a_pack() {
     assert_eq!(
         locate_dspark_dir_with(&pack, Some(explicit.clone())),
         Some(explicit.join("stage0"))
+    );
+}
+
+/// GLM-5.3 keeps its drafter as a flat pack named `dflash2`; the staged and nested layouts of the
+/// DSpark families are not looked into.
+#[test]
+fn the_glm_drafter_is_the_flat_dflash2_sidecar_of_the_target_pack() {
+    let tmp = std::env::temp_dir().join(format!("onecat_glm_draft_dir_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let stage = tmp.join("stage2");
+    let pack = |dir: &Path| {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("rank0.1cw"), b"x").unwrap();
+    };
+    fs::create_dir_all(&stage).unwrap();
+    let find = |explicit: Option<PathBuf>| locate_glm_draft_dir_with(&stage, explicit);
+    assert_eq!(find(None), None);
+    pack(&stage.join("dspark"));
+    pack(&tmp.join("dflash2").join("stage0"));
+    assert_eq!(find(None), None, "neither a DSpark name nor a nested pack");
+    pack(&tmp.join("dflash2"));
+    assert_eq!(find(None), Some(tmp.join("dflash2")));
+    pack(&stage.join("dflash2"));
+    assert_eq!(find(None), Some(stage.join("dflash2")));
+    let explicit = tmp.join("elsewhere");
+    assert_eq!(find(Some(explicit.clone())), Some(stage.join("dflash2")));
+    pack(&explicit);
+    assert_eq!(find(Some(explicit.clone())), Some(explicit));
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Without a pack directory the sidecar is not looked for: `dflash2` would then name a directory
+/// of whatever the process was started in. The working directory is the process's, so the check
+/// runs in a process of its own that starts in a directory with such a sidecar.
+#[test]
+fn without_a_pack_directory_the_working_directory_holds_no_drafter() {
+    const CHILD: &str = "ONECAT_TEST_DRAFTER_CWD_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        assert!(Path::new("dflash2/rank0.1cw").is_file());
+        assert_eq!(locate_glm_draft_dir_with(Path::new(""), None), None);
+        return;
+    }
+    let tmp = std::env::temp_dir().join(format!("onecat_drafter_cwd_{}", std::process::id()));
+    write_rank0(&tmp.join("dflash2"));
+    let name = "accel::accel_draft_dir::tests::without_a_pack_directory_the_working_directory_holds_no_drafter";
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact"])
+        .env(CHILD, "1")
+        .current_dir(&tmp)
+        .output()
+        .unwrap();
+    fs::remove_dir_all(&tmp).unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "{text}"
     );
 }

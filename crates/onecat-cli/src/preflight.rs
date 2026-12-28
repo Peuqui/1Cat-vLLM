@@ -11,12 +11,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use onecat_ops::{BackendInfo, DeviceInfo};
 use onecat_plan::{
-    EngineConfig, ModelConfig, QsaIndexer, SM70ExecutionPlan, SchedulerPolicyConfig, StageLayout,
+    EngineConfig, ModelConfig, ModelFamily, PackManifest, QsaIndexer, SM70ExecutionPlan,
+    SchedulerPolicyConfig, StageLayout,
 };
 use onecat_weights::{
-    ExternalDraftKind, SourceFormat, WeightArena, probe_source_qsa_indexer,
-    synthesize_gguf_config_json, validate_mmproj_for_model, validate_onecw_pack_for_plan,
-    validate_overlays_for_source,
+    ExternalDraftKind, SourceFormat, WeightArena, planned_glm5_drafter_ranks,
+    probe_source_qsa_indexer, synthesize_gguf_config_json, validate_mmproj_for_model,
+    validate_onecw_pack_for_plan, validate_overlays_for_source,
 };
 
 use crate::cache_cmd::{PackOverlayArgs, bind_layout_to_pack, resolve_mtp_steps};
@@ -40,6 +41,20 @@ pub(crate) struct PreflightModel {
     pub(crate) existing_pack_dir: PathBuf,
     pub(crate) model_cfg: ModelConfig,
     pub(crate) external_dflash2: bool,
+    /// Rank 0 of the drafter pack a GLM-5.3 run with `--dflash2-dir` is going to use.
+    pub(crate) drafter_manifest: Option<PackManifest>,
+}
+
+impl PreflightModel {
+    /// The draft tokens of a run that does not name them and whose pack does not decide them. The only
+    /// drafter of GLM-5.3 is a DFlash2 pack of its own, which the target pack does not record.
+    pub(crate) fn default_mtp_steps(&self) -> usize {
+        if self.external_dflash2 || self.model_cfg.family == ModelFamily::Glm5Next {
+            7
+        } else {
+            EngineConfig::default().mtp_steps
+        }
+    }
 }
 
 /// Performs deterministic, read-only model/pack/overlay preflight validation.
@@ -85,6 +100,7 @@ pub(crate) fn preflight_model_and_overlays(input: &PreflightInput<'_>) -> Result
             existing_pack_dir: pack_dir.to_path_buf(),
             model_cfg,
             external_dflash2: false,
+            drafter_manifest: None,
         });
     }
 
@@ -120,6 +136,7 @@ pub(crate) fn preflight_model_and_overlays(input: &PreflightInput<'_>) -> Result
                 existing_pack_dir: pack_dir,
                 model_cfg,
                 external_dflash2: false,
+                drafter_manifest: None,
             })
         }
         SourceFormat::Safetensors => {
@@ -148,11 +165,13 @@ pub(crate) fn preflight_model_and_overlays(input: &PreflightInput<'_>) -> Result
             )?;
             let external_dflash2 = apply_validated_overlays(&mut model_cfg, validated);
             model_cfg.qsa_indexer = probe_qsa_indexer(&model_dir, fmt, &model_cfg);
+            let drafter_manifest = glm_drafter_manifest(input, &model_dir, &model_cfg)?;
             Ok(PreflightModel {
                 effective_model_dir: model_dir,
                 existing_pack_dir: PathBuf::new(),
                 model_cfg,
                 external_dflash2,
+                drafter_manifest,
             })
         }
         SourceFormat::Gguf => {
@@ -173,9 +192,30 @@ pub(crate) fn preflight_model_and_overlays(input: &PreflightInput<'_>) -> Result
                 existing_pack_dir: PathBuf::new(),
                 model_cfg,
                 external_dflash2,
+                drafter_manifest: None,
             })
         }
     }
+}
+
+/// A GLM-5.3 drafter is a pack of its own on the last stage, and the stages before it hold no
+/// drafter: given the checkpoint, every stage plans with what rank 0 of that pack will list, cut
+/// for the cards of the last stage.
+fn glm_drafter_manifest(
+    input: &PreflightInput<'_>,
+    model_dir: &Path,
+    model_cfg: &ModelConfig,
+) -> Result<Option<PackManifest>> {
+    let Some(drafter_dir) = input.overlays.dflash2_dir.as_deref() else {
+        return Ok(None);
+    };
+    if model_cfg.family != ModelFamily::Glm5Next {
+        return Ok(None);
+    }
+    let layout = input.layout;
+    let last_width = layout.width(layout.num_stages() - 1)?;
+    let ranks = planned_glm5_drafter_ranks(drafter_dir, model_dir, last_width)?;
+    Ok(ranks.into_iter().next())
 }
 
 /// Resolves an `SM70ExecutionPlan` against preflighted model metadata without packing or loading GPU weights.
@@ -205,12 +245,12 @@ pub(crate) fn resolve_preflight_plan_with_scheduler(
     scheduler_policy: SchedulerPolicyConfig,
     backend: &BackendInfo,
 ) -> Result<SM70ExecutionPlan> {
-    let default_k = if pre.external_dflash2 {
-        7
-    } else {
-        EngineConfig::default().mtp_steps
-    };
-    cfg.mtp_steps = resolve_mtp_steps(requested_mtp_steps, &pre.existing_pack_dir, default_k)?;
+    cfg.mtp_steps = resolve_mtp_steps(
+        requested_mtp_steps,
+        &pre.existing_pack_dir,
+        pre.default_mtp_steps(),
+    )?;
+    cfg.drafter_manifest = pre.drafter_manifest.clone();
     cfg.model_path = pre.effective_model_dir.clone();
     cfg.pack_dir = pre.existing_pack_dir.clone();
     if !cfg.pack_dir.as_os_str().is_empty() {
@@ -275,6 +315,10 @@ mod qsa_tests;
 #[cfg(test)]
 #[path = "preflight_glm_tests.rs"]
 pub(crate) mod glm_tests;
+
+#[cfg(test)]
+#[path = "preflight_drafter_tests.rs"]
+mod drafter_tests;
 
 #[cfg(test)]
 mod tests {

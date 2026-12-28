@@ -129,6 +129,7 @@ fn every_stage_of_1_2_2_is_the_budget_of_one_rank_of_its_width() {
                 &cfg,
                 layout,
                 (SpecAccelPolicy::None, 0),
+                None,
                 1,
                 plan.prefill_chunk,
                 share,

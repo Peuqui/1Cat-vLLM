@@ -82,6 +82,23 @@ fn only_a_family_that_needs_the_record_refuses_a_pack_without_it() {
 }
 
 #[test]
+fn a_glm_run_from_packs_drafts_as_many_tokens_as_one_given_the_checkpoint() {
+    let steps = |model_cfg: ModelConfig, external_dflash2: bool| {
+        PreflightModel {
+            effective_model_dir: PathBuf::new(),
+            existing_pack_dir: PathBuf::new(),
+            model_cfg,
+            external_dflash2,
+            drafter_manifest: None,
+        }
+        .default_mtp_steps()
+    };
+    assert_eq!(steps(glm_config().unwrap(), false), 7);
+    assert_eq!(steps(glm_config().unwrap(), true), 7);
+    assert_eq!(steps(deepseek_config().unwrap(), false), 4);
+}
+
+#[test]
 fn the_plan_of_an_existing_pack_follows_its_record() {
     let cards = [0, 1, 2, 3, 4].map(rtx8000);
     let layers = |pack_dir: &Path| {
@@ -90,6 +107,7 @@ fn the_plan_of_an_existing_pack_follows_its_record() {
             existing_pack_dir: pack_dir.to_path_buf(),
             model_cfg: glm_config().unwrap(),
             external_dflash2: false,
+            drafter_manifest: None,
         };
         let cfg = EngineConfig {
             max_concurrency: 4,
