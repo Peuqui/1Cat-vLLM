@@ -55,11 +55,16 @@ impl PpCoordinator {
     /// returning all `1..=verify_k` accepted tokens per sequence in strict original sequence order.
     /// Steps with active grammar masks or logprobs requests safely fall back to standard 1-token
     /// decode so bitmask enforcement and per-token logprobs stay exact.
+    /// An error is final for the cluster (`failure()`).
     pub(crate) fn execute_step_multi(
         &mut self,
         step: Arc<PpStepWire>,
         allow_spec: bool,
     ) -> Result<PpStepResult> {
+        self.run_unless_failed(|coord| coord.run_step_multi(step, allow_spec))
+    }
+
+    fn run_step_multi(&mut self, step: Arc<PpStepWire>, allow_spec: bool) -> Result<PpStepResult> {
         // Observe KV/MLA block allocations, prefix hits, and evictions on Stage 0 (piggybacked
         // onto outgoing `PpWireFrame` with ZERO extra network RTT).
         self.record_radix_step(&step);
@@ -104,7 +109,7 @@ impl PpCoordinator {
                 && step.input.num_seqs >= 1
                 && (step.input.num_tokens >= 2048
                     || !is_output_step
-                    || self.in_flight_prefill_replies > 0);
+                    || !self.in_flight_prefill_replies.is_empty());
             let reply = if should_pipeline {
                 self.run_pipelined_prefill(&step, use_spec)?
             } else {
@@ -419,14 +424,8 @@ impl PpCoordinator {
                     if self.loop_b_pending && remaining_after + self.in_flight.len() == 0 {
                         self.flush_loop_pending_b()?;
                     }
-                    let (reply_mb_id, accepted_counts, accepted_tokens, new_drafts) =
-                        self.read_verify_reply()?;
-                    if reply_mb_id != mb.micro_batch_id {
-                        bail!(
-                            "verify micro_batch_id mismatch: expected {}, got {reply_mb_id}",
-                            mb.micro_batch_id
-                        );
-                    }
+                    let (accepted_counts, accepted_tokens, new_drafts) =
+                        self.read_verify_reply(mb.micro_batch_id)?;
                     let vb = mb.seqs.len();
                     let mb_vk = mb.verify_k.clamp(1, verify_k_cap);
                     self.observe_verify_micro_batch(b, mb_vk, &accepted_counts[..vb]);

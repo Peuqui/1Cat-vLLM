@@ -9,6 +9,7 @@
 mod adaptive_verify;
 mod block_table_sync;
 mod cluster_boot;
+mod cluster_failure;
 mod coordinator;
 mod frame_maintenance;
 mod ib_gate;

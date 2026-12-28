@@ -42,6 +42,18 @@ pub(super) fn pp_coordinator_loop(
     let mut last_pd_sweep = Instant::now();
 
     loop {
+        // Also a drain between two steps can find the cluster broken. A requested shutdown ends the
+        // stages too and is no failure.
+        if !shared.shutdown.load(Ordering::Acquire)
+            && let Some(reason) = pp_coord.failure()
+        {
+            fail_fast_pp(
+                &exit_guard,
+                &mut scheduler,
+                &mut pp_coord,
+                &format!("PP cluster failed: {reason}"),
+            );
+        }
         while let Some(cmd) = take_control_cmd(&shared) {
             handle_pp_control_cmd(cmd, &mut scheduler, &mut pp_coord, &tokenizer);
         }

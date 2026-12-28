@@ -19,6 +19,7 @@ use crate::engine::StartupBreakdown;
 use super::adaptive_verify::{STAGING_BLOCKS_PER_SLOT, SpecSlotState};
 use super::block_table_sync::SlotBlockTableSync;
 use super::cluster_boot::collect_ready_reports;
+use super::cluster_failure::ClusterFailure;
 use super::frame_maintenance::FrameMaintenance;
 use super::ib_gate::{PpGateInit, encode_gate_addr};
 use super::pd_ctrl::PdClusterTransport;
@@ -27,8 +28,7 @@ use super::stage_worker::LocalPpStagePool;
 use super::verify_policy::{SpecRuntime, cluster_spec_profile, spec_mtp_steps};
 use super::wire::{
     PpStepWire, PpWireFrame, StageStepReply, TAG_CLUSTER_READY, TAG_HELLO, TAG_NCCL_INIT,
-    TAG_SHUTDOWN, TAG_STEP, TAG_TOKENS, WireReader, WireWriter, parse_master_port, read_frame,
-    write_frame,
+    TAG_SHUTDOWN, TAG_STEP, WireReader, WireWriter, parse_master_port, read_frame, write_frame,
 };
 
 #[derive(Debug, Clone)]
@@ -77,13 +77,15 @@ pub(crate) struct PpCoordinator {
     pub(super) staging_per_slot: usize,
     pub(super) spec_slots: Vec<SpecSlotState>,
     pub(super) in_flight: VecDeque<InFlightMb>,
-    pub(super) in_flight_prefill_replies: usize,
+    /// Micro-batch ids of the prefill frames without a reply yet, oldest first.
+    pub(super) in_flight_prefill_replies: VecDeque<u32>,
     pub(super) in_flight_prefill_slots: Vec<i32>,
     pub(super) maintenance: FrameMaintenance,
     pub(super) radix_tracker: DistributedRadixTracker,
     pub(super) bt_tx_sync: SlotBlockTableSync,
     pub(super) spec_rounds: u64,
     pub(super) spec_accepted_tokens: u64,
+    pub(super) failure: ClusterFailure,
     _dma_latency_guard: CpuDmaLatencyGuard,
     shutdown_sent: bool,
 }
@@ -416,13 +418,14 @@ impl PpCoordinator {
                 staging_per_slot,
                 spec_slots: vec![SpecSlotState::default(); num_spec_slots],
                 in_flight: VecDeque::new(),
-                in_flight_prefill_replies: 0,
+                in_flight_prefill_replies: VecDeque::new(),
                 in_flight_prefill_slots: Vec::new(),
                 maintenance: FrameMaintenance::default(),
                 radix_tracker: DistributedRadixTracker::new(plan.block_size.max(1)),
                 bt_tx_sync: SlotBlockTableSync::default(),
                 spec_rounds: 0,
                 spec_accepted_tokens: 0,
+                failure: ClusterFailure::default(),
                 _dma_latency_guard: dma_latency_guard,
                 shutdown_sent: false,
             },
@@ -516,16 +519,14 @@ impl PpCoordinator {
 
     /// Queues `ReleaseSeq` + `ReleaseSlot` deltas for a finished/cancelled/preempted PP slot,
     /// draining any in-flight micro-batch referencing `slot` and clearing its speculative state
-    /// so `StageRadixReplica` and Stage-3 `SlotPenaltyHistory` stay strictly isolated.
+    /// so `StageRadixReplica` and Stage-3 `SlotPenaltyHistory` stay strictly isolated. A drain
+    /// that fails leaves its error in `failure()`.
     pub fn release_finished_slot(&mut self, slot: i32) {
-        let _ = self.drain_in_flight_prefill();
-        if self
+        let slot_in_flight = self
             .in_flight
             .iter()
-            .any(|mb| mb.seqs.iter().any(|s| s.slot == slot))
-        {
-            let _ = self.drain_in_flight();
-        }
+            .any(|mb| mb.seqs.iter().any(|s| s.slot == slot));
+        self.drain_unless_failed(slot_in_flight);
         self.settle_parked_round(slot, None);
         if slot >= 0 && (slot as usize) < self.spec_slots.len() {
             self.spec_slots[slot as usize].clear();
@@ -540,10 +541,19 @@ impl PpCoordinator {
     }
 
     pub fn drain_in_flight_if_any(&mut self) {
-        if !self.in_flight.is_empty() {
-            let _ = self.drain_in_flight();
-        }
-        let _ = self.drain_in_flight_prefill();
+        self.drain_unless_failed(true);
+    }
+
+    /// Reads the outstanding prefill replies and, with `verify_rounds`, those of the rounds that
+    /// run ahead. The loop reads the error of a failed drain from `failure()`.
+    fn drain_unless_failed(&mut self, verify_rounds: bool) {
+        let _ = self.run_unless_failed(|coord| {
+            coord.drain_in_flight_prefill()?;
+            if verify_rounds {
+                coord.drain_in_flight()?;
+            }
+            Ok(())
+        });
     }
 
     /// Serializes `frame` for downstream PP stages `1..P-1` using lockstep per-slot `block_table`
@@ -566,16 +576,7 @@ impl PpCoordinator {
             }
         }
         let _ = self.stage0_pool.collect_local_step()?;
-        let last_sock = self
-            .peer_streams
-            .last_mut()
-            .ok_or_else(|| anyhow::anyhow!("PP coordinator has no downstream stage"))?;
-        let (tag, reply) =
-            read_frame(last_sock).context("failed reading TAG_TOKENS from final PP stage")?;
-        if tag != TAG_TOKENS {
-            bail!("expected TAG_TOKENS from final PP stage, got tag {tag}");
-        }
-        StageStepReply::decode(&reply)
+        self.read_reply(frame.micro_batch_id)
     }
 
     pub(crate) fn shutdown(&mut self) {
@@ -583,10 +584,7 @@ impl PpCoordinator {
             return;
         }
         self.shutdown_sent = true;
-        if !self.in_flight.is_empty() {
-            let _ = self.drain_in_flight();
-        }
-        let _ = self.drain_in_flight_prefill();
+        self.drain_in_flight_if_any();
         if self.spec_rounds > 0 {
             let avg = self.spec_accepted_tokens as f64 / self.spec_rounds as f64;
             info!(

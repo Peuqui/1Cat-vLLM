@@ -14,10 +14,11 @@ use super::radix_sync::{
 };
 use super::wire::{
     PpStepWire, PpWireFrame, STEP_LOOP_OP_FLUSH_B, STEP_MODE_STANDARD, STEP_MODE_VERIFY_SPEC,
-    StageStepReply, TAG_STEP, TAG_TOKENS, read_frame, write_frame,
+    StageStepReply, TAG_STEP, write_frame,
 };
 
-pub(super) type VerifyReplyTuple = (u32, Vec<i32>, Vec<i32>, Vec<i32>);
+/// Accepted counts, accepted tokens and new drafts of a verify micro-batch.
+pub(super) type VerifyReplyTuple = (Vec<i32>, Vec<i32>, Vec<i32>);
 
 impl PpCoordinator {
     pub(super) fn build_decode_subset_step(
@@ -234,21 +235,10 @@ impl PpCoordinator {
 
         // Collect tagged replies from final PP stage and reassemble in strict original seq order.
         let mut replies = Vec::with_capacity(actual_mbs);
-        let last_sock = self
-            .peer_streams
-            .last_mut()
-            .ok_or_else(|| anyhow::anyhow!("PP coordinator has no downstream stage"))?;
-        for mb_idx in 0..actual_mbs {
-            let (tag, reply) = read_frame(last_sock).with_context(|| {
-                format!("failed reading pipelined TAG_TOKENS for micro-batch {mb_idx}")
-            })?;
-            if tag != TAG_TOKENS {
-                bail!("expected TAG_TOKENS from final PP stage, got tag {tag}");
-            }
-            let (reply_mb_id, decoded) = StageStepReply::decode_tagged(&reply)?;
-            match decoded {
+        for slice in &slices {
+            match self.read_reply(slice.micro_batch_id)? {
                 StageStepReply::Standard { tokens, logprobs } => {
-                    replies.push((reply_mb_id, tokens, logprobs));
+                    replies.push((slice.micro_batch_id, tokens, logprobs));
                 }
                 other => bail!("unexpected reply variant {other:?} in pipelined standard decode"),
             }
@@ -295,41 +285,21 @@ impl PpCoordinator {
     }
 
     pub(super) fn read_mixed_standard(&mut self, count: usize) -> Result<StageStepReply> {
-        let sock = self
-            .peer_streams
-            .last_mut()
-            .ok_or_else(|| anyhow::anyhow!("missing final PP stage"))?;
-        let (tag, data) = read_frame(sock).context("reading mixed decode reply")?;
-        if tag != TAG_TOKENS {
-            bail!("expected mixed decode tokens, got tag {tag}");
-        }
-        let (id, reply) = StageStepReply::decode_tagged(&data)?;
-        if id != 0
-            || !matches!(&reply, StageStepReply::Standard { tokens, .. } if tokens.len() == count)
-        {
-            bail!("unexpected mixed decode reply id or token count");
+        let reply = self.read_reply(0)?;
+        if !matches!(&reply, StageStepReply::Standard { tokens, .. } if tokens.len() == count) {
+            bail!("unexpected mixed decode reply token count");
         }
         Ok(reply)
     }
 
-    pub(super) fn read_verify_reply(&mut self) -> Result<VerifyReplyTuple> {
-        let last_sock = self
-            .peer_streams
-            .last_mut()
-            .ok_or_else(|| anyhow::anyhow!("PP coordinator has no downstream stage"))?;
-        let (tag, reply) = read_frame(last_sock)
-            .context("failed reading speculative verify reply from final stage")?;
-        if tag != TAG_TOKENS {
-            bail!("expected TAG_TOKENS from final PP stage, got tag {tag}");
-        }
-        let (mb_id, decoded) = StageStepReply::decode_tagged(&reply)?;
-        match decoded {
+    pub(super) fn read_verify_reply(&mut self, micro_batch_id: u32) -> Result<VerifyReplyTuple> {
+        match self.read_reply(micro_batch_id)? {
             StageStepReply::VerifySpec {
                 accepted_counts,
                 accepted_tokens,
                 new_drafts,
                 ..
-            } => Ok((mb_id, accepted_counts, accepted_tokens, new_drafts)),
+            } => Ok((accepted_counts, accepted_tokens, new_drafts)),
             other => bail!("unexpected reply {other:?} for speculative verify step"),
         }
     }
@@ -369,14 +339,8 @@ impl PpCoordinator {
             if self.loop_b_pending && self.in_flight.is_empty() {
                 self.flush_loop_pending_b()?;
             }
-            let (reply_mb_id, accepted_counts, accepted_tokens, new_drafts) =
-                self.read_verify_reply()?;
-            if reply_mb_id != mb.micro_batch_id {
-                bail!(
-                    "in-flight verify micro_batch_id mismatch: expected {}, got {reply_mb_id}",
-                    mb.micro_batch_id
-                );
-            }
+            let (accepted_counts, accepted_tokens, new_drafts) =
+                self.read_verify_reply(mb.micro_batch_id)?;
             let vb = mb.seqs.len();
             let verify_k = mb.verify_k.clamp(1, verify_k_cap);
             let mut tok_off = 0usize;

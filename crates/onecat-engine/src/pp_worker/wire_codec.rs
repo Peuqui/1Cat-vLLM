@@ -744,10 +744,6 @@ impl StageStepReply {
         }
     }
 
-    pub(super) fn decode(buf: &[u8]) -> Result<Self> {
-        Self::decode_tagged(buf).map(|(_, reply)| reply)
-    }
-
     pub(super) fn decode_tagged(buf: &[u8]) -> Result<(u32, Self)> {
         let mut r = WireReader::new(buf);
         let status = r.u8()?;

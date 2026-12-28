@@ -15,6 +15,9 @@ use crate::pp_worker::wire::PpStepResult;
 #[path = "sim_stage.rs"]
 mod sim_stage;
 
+#[path = "cluster_failure_tests.rs"]
+mod cluster_failure_tests;
+
 use sim_stage::{SLOTS, SimStage, VOCAB};
 
 const DRAFT_BLOCK: usize = 5;
@@ -86,7 +89,7 @@ impl Cluster {
             staging_per_slot: STAGING_BLOCKS_PER_SLOT,
             spec_slots: vec![SpecSlotState::default(); SLOTS],
             in_flight: VecDeque::new(),
-            in_flight_prefill_replies: 0,
+            in_flight_prefill_replies: VecDeque::new(),
             in_flight_prefill_slots: Vec::new(),
             uses_looped_pp: false,
             loop_b_pending: false,
@@ -98,6 +101,7 @@ impl Cluster {
             bt_tx_sync: SlotBlockTableSync::default(),
             spec_rounds: 0,
             spec_accepted_tokens: 0,
+            failure: ClusterFailure::default(),
             _dma_latency_guard: CpuDmaLatencyGuard::acquire_zero_latency(),
             shutdown_sent: false,
         };
