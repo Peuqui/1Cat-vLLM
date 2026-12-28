@@ -7,6 +7,7 @@ use crate::accel::SpecAccelPolicy;
 use crate::capacity::{VramBudget, extra_mtp_kv_layers};
 use crate::config::EngineConfig;
 use crate::model_config::{ModelConfig, ModelFamily};
+use crate::pp_stages::{StageShare, deepseek_v41_comp_rows_per_block};
 use crate::vram_budget::{
     GIB, MIB, bytes_per_linear_param, estimate_dcp_scratch_bytes, gdn_slot_bytes_per_rank,
     target_min_kv_bytes,
@@ -21,6 +22,7 @@ pub(crate) fn compute_generic_vram_budget(
     spec_budget: (SpecAccelPolicy, usize),
     dcp_size: usize,
     prefill_chunk: usize,
+    share: StageShare,
     total_vram_bytes: u64,
     free_vram_bytes: u64,
     pack_probe: Option<OnecwPackProbe>,
@@ -32,21 +34,8 @@ pub(crate) fn compute_generic_vram_budget(
     let bpe = bytes_per_linear_param(model_cfg);
 
     let tp = config.tp_size() as f64;
-    let pp = config.pp_size().max(1) as f64;
     let h = model_cfg.hidden_size as f64;
-    let vocab_bytes = (model_cfg.vocab_size as f64) * h * 2.0;
-    let lm_head_bytes = if model_cfg.tie_word_embeddings {
-        0.0
-    } else if config.tp_size() > 1 && model_cfg.vocab_size.is_multiple_of(config.tp_size()) {
-        vocab_bytes / tp
-    } else {
-        vocab_bytes
-    };
-    let embed_and_lm_bytes = if config.pp_size() > 1 {
-        vocab_bytes.max(lm_head_bytes)
-    } else {
-        vocab_bytes + lm_head_bytes
-    };
+    let embed_and_lm_bytes = stage_embed_head_bytes(model_cfg, config.tp_size(), share);
 
     let n_gdn = model_cfg.num_gdn_layers() as f64;
     let n_full = model_cfg.num_full_attention_layers() as f64;
@@ -68,9 +57,11 @@ pub(crate) fn compute_generic_vram_budget(
     let total_linear_params = n_gdn * gdn_params_per_layer
         + n_full * full_params_per_layer
         + (model_cfg.num_hidden_layers as f64) * mlp_params_per_layer;
-    let sharded_linear_bytes = (total_linear_params / (tp * pp)) * bpe;
+    let layer_fraction = share.num_layers as f64 / model_cfg.num_hidden_layers as f64;
+    let sharded_linear_bytes = (total_linear_params * layer_fraction / tp) * bpe;
 
-    let mtp_weight_bytes = if mtp_steps > 0 {
+    // Only the last stage loads the drafter.
+    let mtp_weight_bytes = if mtp_steps > 0 && share.is_last {
         if model_cfg.family == ModelFamily::DeepseekV41 {
             2.0 * (GIB as f64)
         } else if model_cfg.family == ModelFamily::Inkling2 {
@@ -149,10 +140,7 @@ pub(crate) fn compute_generic_vram_budget(
         local_q,
         model_cfg.head_dim,
     );
-    let native_ctx = match model_cfg.max_position_embeddings {
-        0 => 32_768,
-        n => n,
-    };
+    let native_ctx = crate::capacity::native_context_tokens(model_cfg);
     let family_aux_bytes = |ctx_tokens: usize| -> u64 {
         crate::glimmer_budget::family_aux_headroom_bytes(
             model_cfg, config, pack_probe, mtp_steps, max_tokens, ctx_tokens,
@@ -205,7 +193,7 @@ pub(crate) fn compute_generic_vram_budget(
 
     let df_kv = pack_probe.and_then(|p| p.df_kv_geom);
     let mtp_kv_layers = extra_mtp_kv_layers(model_cfg, mtp_steps, config.tp_size(), df_kv);
-    let local_full_layers = model_cfg.num_kv_layers().div_ceil(config.pp_size().max(1));
+    let local_full_layers = share.kv_layers(model_cfg);
     let full_layers = (local_full_layers as u64 + mtp_kv_layers).max(1);
     let local_kv_heads = (model_cfg.num_key_value_heads / config.tp_size()).max(1) as u64;
     let head_dim = model_cfg.head_dim as u64;
@@ -230,19 +218,16 @@ pub(crate) fn compute_generic_vram_budget(
                 dcp_div,
             )
         } else {
-            let comp_rows = if config.pp_size() >= 4 && model_cfg.num_hidden_layers == 40 {
-                block_size
-            } else if config.pp_size() == 2 && model_cfg.num_hidden_layers == 40 {
-                (block_size * 3) / 2
-            } else {
-                (block_size * 5) / 2
-            };
-            let local_l = model_cfg
-                .num_hidden_layers
-                .div_ceil(config.pp_size().max(1));
+            // Per-64-group symmetric INT8 compressed KV (512B + 32B scales = 544B/row) +
+            // INT8 indexer K (128B + 8B scales = 136B/row) = 680B/comp_row, sharded across DCP.
+            // The 128-token FP16 sliding window lives in a fixed ~185 MiB ring (0
+            // bytes/KV-block). A stage owns the compressed caches of the KV sources inside its
+            // layers plus the one its first layer imports; a single stage holds 2.5
+            // comp_rows/token (3x ratio-2 + 1x ratio-1).
+            let comp_rows_per_block = deepseek_v41_comp_rows_per_block(share, block_size);
             (
-                (comp_rows * 680).div_ceil(dcp_div),
-                (local_l as u64).saturating_mul(144 * 512 * 2 + 2 * 512 * 4),
+                (comp_rows_per_block * 680).div_ceil(dcp_div),
+                (share.num_layers as u64).saturating_mul(144 * 512 * 2 + 2 * 512 * 4),
             )
         };
         let min_kv = target_min_kv_bytes(config, model_cfg, bpb, kv_cache_bytes);
@@ -373,13 +358,50 @@ pub(crate) fn compute_generic_vram_budget(
         .min(native_ctx.max(1_048_576))
         .max(config.block_size);
     let c_lo = cap_of(kv_blocks_for_ctx(c_hi).0);
-    let rope_ctx = match config.max_context {
-        0 => native_ctx.min(c_hi),
-        req if req <= c_lo => req,
-        _ => c_hi,
+    // A pipeline stage holds few KV rows per token for the size of its RoPE table, so the fixed point
+    // above can land on a table it cannot hold although a smaller one fits. A stage therefore sizes
+    // its table for the request when that fits, and otherwise for the largest context that fits
+    // next to its own table, below the request. The whole model keeps the fixed point.
+    let whole_model = share.num_layers == model_cfg.num_hidden_layers;
+    let fits = |ctx: usize| cap_of(kv_blocks_for_ctx(ctx).0) >= ctx;
+    let refused = !whole_model && config.max_context > 0 && !fits(config.max_context);
+    // A longer table never leaves more KV, so `fits` holds up to one context and fails beyond it.
+    let largest_fitting = |limit: usize| {
+        let (mut low, mut high) = (0, limit / config.block_size);
+        while low < high {
+            let mid = (low + high).div_ceil(2);
+            if fits(mid * config.block_size) {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        low * config.block_size
+    };
+    let fitted = !whole_model && (config.max_context == 0 || refused);
+    let fit_limit = native_ctx.min(c_hi);
+    let rope_ctx = if fitted {
+        largest_fitting(fit_limit)
+    } else if !whole_model {
+        config.max_context
+    } else {
+        match config.max_context {
+            0 => native_ctx.min(c_hi),
+            req if req <= c_lo => req,
+            _ => c_hi,
+        }
     }
     .max(config.block_size);
-    let (num_kv_blocks, extra_rope) = kv_blocks_for_ctx(rope_ctx);
+    let (blocks, extra_rope) = kv_blocks_for_ctx(rope_ctx);
+    // Where the table bounds the context, the pool counts no more than that context: the plan
+    // reports its capacity as the context, and a request for exactly that context must fit again.
+    let num_kv_blocks = if fitted && rope_ctx < fit_limit {
+        blocks.min(rope_ctx / config.block_size + 1)
+    } else if refused {
+        blocks.min((config.max_context - 1) / config.block_size + 1)
+    } else {
+        blocks
+    };
     let kv_capacity_tokens = cap_of(num_kv_blocks);
     let final_act_bytes = activation_workspace_bytes.saturating_add(extra_rope);
 
@@ -399,4 +421,29 @@ pub(crate) fn compute_generic_vram_budget(
         },
         non_gdn_prefix_slots,
     )
+}
+
+/// Embedding and LM head VRAM bytes a stage holds. The embedding sits on the first stage and the
+/// head on the last; a tied head is the embedding matrix again, so a last stage that is not also
+/// the first pays for its own copy.
+pub(crate) fn stage_embed_head_bytes(
+    model_cfg: &ModelConfig,
+    tp_size: usize,
+    share: StageShare,
+) -> f64 {
+    let vocab_bytes = (model_cfg.vocab_size as f64) * (model_cfg.hidden_size as f64) * 2.0;
+    let lm_head_bytes = if model_cfg.tie_word_embeddings {
+        0.0
+    } else if tp_size > 1 && model_cfg.vocab_size.is_multiple_of(tp_size) {
+        vocab_bytes / tp_size as f64
+    } else {
+        vocab_bytes
+    };
+    let embed = if share.is_first { vocab_bytes } else { 0.0 };
+    let head = match (model_cfg.tie_word_embeddings, share.is_first, share.is_last) {
+        (_, _, false) | (true, true, true) => 0.0,
+        (true, false, true) => vocab_bytes,
+        (false, _, true) => lm_head_bytes,
+    };
+    embed + head
 }

@@ -297,28 +297,8 @@ mod tests {
     use onecat_ops::DeviceInfo;
     use serde_json::json;
 
-    use crate::{EngineConfig, KvCodecKind, ModelConfig};
-
-    fn glm54_model_cfg() -> ModelConfig {
-        ModelConfig::from_json_value(&json!({
-            "architectures": ["GlmLoopForConditionalGeneration"],
-            "model_type": "glm_loop",
-            "num_hidden_layers": 78,
-            "hidden_size": 6144,
-            "intermediate_size": 12288,
-            "moe_intermediate_size": 2048,
-            "shared_expert_intermediate_size": 2048,
-            "num_attention_heads": 64,
-            "num_key_value_heads": 64,
-            "head_dim": 256,
-            "vocab_size": 154_880,
-            "n_routed_experts": 256,
-            "num_experts_per_tok": 8,
-            "max_position_embeddings": 131_072,
-            "quantization_config": { "quant_method": "mxfp4" }
-        }))
-        .unwrap()
-    }
+    use crate::fixtures::glm54_config;
+    use crate::{EngineConfig, KvCodecKind};
 
     fn v100_32gb_tp4() -> Vec<DeviceInfo> {
         let total = 34_069_626_880u64;
@@ -412,7 +392,7 @@ mod tests {
     #[test]
     fn glm54_pp4_stage0_and_stage3_keep_prefill_chunk_4096_with_128k_kv() {
         let hw = v100_32gb_tp4();
-        let model = glm54_model_cfg();
+        let model = glm54_config().unwrap();
         // Stage 0 on 4239 (`[25, 16, 17, 20]`): 28.56 GiB weights -> must keep prefill_chunk=4096.
         let s0_dir = write_stage_pack("s0", (28.56 * 1024.0 * 1024.0 * 1024.0) as u64, false);
         let cfg_s0 = EngineConfig {

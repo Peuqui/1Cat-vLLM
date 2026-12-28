@@ -1,21 +1,23 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// onecat-loc-exempt: Cohesive per-family pre-load VRAM and KV block budget (one branch per cache layout)
 // 1Cat-vLLM 2.3.0 — Exact pre-load VRAM budgeting, VRAM-aware default concurrency, and
 // tight-capacity startup diagnostics (pure Rust, zero FFI, zero unsafe).
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use onecat_ops::DeviceInfo;
 use tracing::info;
 
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy, probe_onecw_pack};
-use crate::capacity::VramBudget;
+use crate::capacity::{
+    VramBudget, blocks_for_context, native_context_tokens, requested_or_native_context,
+};
 use crate::config::{EngineConfig, KvCodecKind};
 use crate::generic_budget::compute_generic_vram_budget;
 use crate::lane::PrefillLanePlan;
 use crate::lane_policy::LanePolicy;
 use crate::mistral5_config::evaluate_mistral5_single;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
+use crate::pp_stages::{PpStagePlan, StageCard, StageShare, plan_pp_stages};
 use crate::qsa_index::QsaIndexMode;
 use crate::qwen4_budget::evaluate_qwen4_single;
 
@@ -25,6 +27,8 @@ pub(crate) const GIB: u64 = 1024 * 1024 * 1024;
 pub(crate) const MIB: u64 = 1024 * 1024;
 pub(crate) const TIGHT_POST_BASE_BYTES: u64 = 6 * GIB;
 const MIN_128K_CTX: usize = 131_072;
+/// Fewest KV blocks a plan accepts (`SM70ExecutionPlan::resolve` fails below it).
+pub(crate) const MIN_PLANNED_KV_BLOCKS: usize = 16;
 
 /// Prefix-state VRAM ratio and storage of the QSA index.
 pub(crate) type CachePolicy = (f32, QsaIndexMode);
@@ -36,6 +40,7 @@ pub(crate) struct BudgetResolution {
     pub(crate) prefill_lane: PrefillLanePlan,
     pub(crate) prefix_gdn_slots_est: usize,
     pub(crate) auto_concurrency: bool,
+    pub(crate) pp_stages: Option<PpStagePlan>,
 }
 
 #[derive(Clone)]
@@ -46,6 +51,7 @@ pub(crate) struct CandidateEval {
     pub(crate) prefill_lane: PrefillLanePlan,
     pub(crate) effective_kv_tokens: usize,
     pub(crate) prefix_gdn_slots: usize,
+    pub(crate) pp_stages: Option<PpStagePlan>,
 }
 
 use crate::prefix_budget::compute_dynamic_prefix_gdn_slots_plan;
@@ -66,6 +72,7 @@ pub(crate) fn resolve_budget_and_concurrency(
     dcp_size: usize,
     total_vram_bytes: u64,
     free_vram_bytes: u64,
+    stage_cards: &[StageCard],
 ) -> Result<BudgetResolution> {
     let pack_dir = if !config.pack_dir.as_os_str().is_empty() {
         config.pack_dir.as_path()
@@ -73,6 +80,9 @@ pub(crate) fn resolve_budget_and_concurrency(
         model_cfg.sources.pack_dir.as_path()
     };
     let pack_probe = probe_onecw_pack(pack_dir);
+    if config.pp_size() > 1 {
+        validate_pp_inputs(config, model_cfg, stage_cards)?;
+    }
 
     if config.max_concurrency > 0 {
         let eval = evaluate_for_concurrency(
@@ -86,8 +96,9 @@ pub(crate) fn resolve_budget_and_concurrency(
             total_vram_bytes,
             free_vram_bytes,
             pack_probe,
+            stage_cards,
             config.max_concurrency,
-        );
+        )?;
         return Ok(BudgetResolution {
             max_concurrency: eval.max_concurrency,
             prefill_chunk: eval.prefill_chunk,
@@ -95,6 +106,7 @@ pub(crate) fn resolve_budget_and_concurrency(
             prefill_lane: eval.prefill_lane,
             prefix_gdn_slots_est: eval.prefix_gdn_slots,
             auto_concurrency: false,
+            pp_stages: eval.pp_stages,
         });
     }
 
@@ -111,15 +123,10 @@ pub(crate) fn resolve_budget_and_concurrency(
         total_vram_bytes,
         free_vram_bytes,
         pack_probe,
+        stage_cards,
         4,
-    );
-    let native_ctx = if config.max_context > 0 {
-        config.max_context
-    } else if model_cfg.max_position_embeddings > 0 {
-        model_cfg.max_position_embeddings
-    } else {
-        32_768
-    };
+    )?;
+    let native_ctx = requested_or_native_context(config.max_context, model_cfg);
     let target_ctx = if config.max_context > 0 {
         config.max_context
     } else if ref4.effective_kv_tokens >= native_ctx {
@@ -148,18 +155,20 @@ pub(crate) fn resolve_budget_and_concurrency(
                 total_vram_bytes,
                 free_vram_bytes,
                 pack_probe,
+                stage_cards,
                 cand,
-            )
+            )?
         };
-        if eval.vram.num_kv_blocks >= 16
-            && (best_fallback.vram.num_kv_blocks < 16
+        if eval.vram.num_kv_blocks >= MIN_PLANNED_KV_BLOCKS
+            && (best_fallback.vram.num_kv_blocks < MIN_PLANNED_KV_BLOCKS
                 || eval.effective_kv_tokens > best_fallback.effective_kv_tokens
                 || (eval.effective_kv_tokens == best_fallback.effective_kv_tokens
                     && eval.prefix_gdn_slots > best_fallback.prefix_gdn_slots))
         {
             best_fallback = eval.clone();
         }
-        let ctx_ok = eval.vram.num_kv_blocks >= 16 && eval.effective_kv_tokens >= target_ctx;
+        let ctx_ok = eval.vram.num_kv_blocks >= MIN_PLANNED_KV_BLOCKS
+            && eval.effective_kv_tokens >= target_ctx;
         let prefix_ok = if !is_hybrid_prefix || ref4.prefix_gdn_slots == 0 {
             true
         } else {
@@ -202,6 +211,7 @@ pub(crate) fn resolve_budget_and_concurrency(
         prefill_lane: picked.prefill_lane,
         prefix_gdn_slots_est: picked.prefix_gdn_slots,
         auto_concurrency: true,
+        pp_stages: picked.pp_stages,
     })
 }
 
@@ -217,32 +227,18 @@ fn evaluate_for_concurrency(
     total_vram_bytes: u64,
     free_vram_bytes: u64,
     pack_probe: Option<OnecwPackProbe>,
+    stage_cards: &[StageCard],
     max_concurrency: usize,
-) -> CandidateEval {
+) -> Result<CandidateEval> {
     let mut cfg = config.clone();
     cfg.max_concurrency = max_concurrency.max(1);
     let min_kv_blocks = if cfg.max_context > 0 {
-        cfg.max_context.div_ceil(cfg.block_size).saturating_add(1)
+        blocks_for_context(cfg.max_context, cfg.block_size)
     } else {
         512
     };
-    let mut resolved_chunk = cfg.prefill_chunk.max(1);
-    let mut cur = evaluate_single(
-        &cfg,
-        model_cfg,
-        first_gpu,
-        lane_policy,
-        spec_budget,
-        cache_policy,
-        dcp_size,
-        resolved_chunk,
-        total_vram_bytes,
-        free_vram_bytes,
-        pack_probe,
-    );
-    while cur.vram.num_kv_blocks < min_kv_blocks && resolved_chunk > 512 {
-        let next_chunk = (resolved_chunk / 2).max(512);
-        let cand = evaluate_single(
+    let evaluate = |chunk: usize| {
+        evaluate_single(
             &cfg,
             model_cfg,
             first_gpu,
@@ -250,19 +246,62 @@ fn evaluate_for_concurrency(
             spec_budget,
             cache_policy,
             dcp_size,
-            next_chunk,
+            chunk,
             total_vram_bytes,
             free_vram_bytes,
             pack_probe,
-        );
-        if cand.vram.num_kv_blocks > cur.vram.num_kv_blocks {
+            stage_cards,
+        )
+    };
+    let mut resolved_chunk = cfg.prefill_chunk.max(1);
+    let mut cur = evaluate(resolved_chunk)?;
+    while cur.vram.num_kv_blocks < min_kv_blocks && resolved_chunk > 512 {
+        let next_chunk = (resolved_chunk / 2).max(512);
+        let cand = evaluate(next_chunk)?;
+        // The heaviest pipeline stage can leave no context at two chunk sizes in a row and still
+        // fit one at the next, so that does not end its ladder.
+        let still_no_context = cfg.plans_by_stage(model_cfg.family)
+            && cur.vram.num_kv_blocks < MIN_PLANNED_KV_BLOCKS
+            && cand.vram.num_kv_blocks == cur.vram.num_kv_blocks;
+        if cand.vram.num_kv_blocks > cur.vram.num_kv_blocks || still_no_context {
             resolved_chunk = next_chunk;
             cur = cand;
         } else {
             break;
         }
     }
-    cur
+    if cfg.plans_by_stage(model_cfg.family) && cfg.max_context == 0 {
+        let native_ctx = native_context_tokens(model_cfg);
+        cur = halve_chunk_for_stage_context(cur, resolved_chunk, native_ctx, evaluate)?;
+    }
+    Ok(cur)
+}
+
+/// A pipeline stage with an automatic context halves the prefill chunk on from `chunk`, where
+/// `cur` was evaluated, while the context is below `native_ctx` and a halving adds at least 5 % to
+/// it: context comes before prefill throughput, but not for a step that adds next to nothing.
+fn halve_chunk_for_stage_context(
+    mut cur: CandidateEval,
+    mut chunk: usize,
+    native_ctx: usize,
+    evaluate: impl Fn(usize) -> Result<CandidateEval>,
+) -> Result<CandidateEval> {
+    let context = |eval: &CandidateEval| {
+        if eval.vram.num_kv_blocks < MIN_PLANNED_KV_BLOCKS {
+            0
+        } else {
+            eval.vram.kv_capacity_tokens.min(native_ctx)
+        }
+    };
+    while context(&cur) > 0 && context(&cur) < native_ctx && chunk > 512 {
+        chunk = (chunk / 2).max(512);
+        let cand = evaluate(chunk)?;
+        if context(&cand) * 20 < context(&cur) * 21 {
+            break;
+        }
+        cur = cand;
+    }
+    Ok(cur)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -278,9 +317,10 @@ fn evaluate_single(
     total_vram_bytes: u64,
     free_vram_bytes: u64,
     pack_probe: Option<OnecwPackProbe>,
-) -> CandidateEval {
+    stage_cards: &[StageCard],
+) -> Result<CandidateEval> {
     if model_cfg.family == ModelFamily::Qwen4Moe {
-        return evaluate_qwen4_single(
+        return Ok(evaluate_qwen4_single(
             config,
             model_cfg,
             first_gpu,
@@ -292,25 +332,48 @@ fn evaluate_single(
             total_vram_bytes,
             free_vram_bytes,
             pack_probe,
-        );
+        ));
     }
     if model_cfg.family == ModelFamily::Mistral5 {
         let hw = (first_gpu, lane_policy, total_vram_bytes, free_vram_bytes);
         let args = (spec_budget.0, spec_budget.1, dcp_size, prefill_chunk);
-        return evaluate_mistral5_single(config, model_cfg, hw, args, pack_probe, cache_policy.0);
+        return Ok(evaluate_mistral5_single(
+            config,
+            model_cfg,
+            hw,
+            args,
+            pack_probe,
+            cache_policy.0,
+        ));
     }
     let (prefix_ratio, _) = cache_policy;
-    let (vram, non_gdn_prefix_slots) = compute_generic_vram_budget(
-        config,
-        model_cfg,
-        spec_budget,
-        dcp_size,
-        prefill_chunk,
-        total_vram_bytes,
-        free_vram_bytes,
-        pack_probe,
-        prefix_ratio,
-    );
+    let (vram, non_gdn_prefix_slots, pp_stages) = if config.plans_by_stage(model_cfg.family) {
+        let (plan, sizing, prefix_slots) = plan_pp_stages(
+            config,
+            model_cfg,
+            spec_budget,
+            dcp_size,
+            prefill_chunk,
+            prefix_ratio,
+            pack_probe,
+            stage_cards,
+        )?;
+        (sizing, prefix_slots, Some(plan))
+    } else {
+        let (vram, prefix_slots) = compute_generic_vram_budget(
+            config,
+            model_cfg,
+            spec_budget,
+            dcp_size,
+            prefill_chunk,
+            StageShare::whole(model_cfg),
+            total_vram_bytes,
+            free_vram_bytes,
+            pack_probe,
+            prefix_ratio,
+        );
+        (vram, prefix_slots, None)
+    };
     let prefill_lane = lane_policy.resolve(
         config,
         first_gpu,
@@ -355,14 +418,38 @@ fn evaluate_single(
     } else {
         (vram.kv_capacity_tokens, non_gdn_prefix_slots)
     };
-    CandidateEval {
+    Ok(CandidateEval {
         max_concurrency: config.max_concurrency,
         prefill_chunk,
         vram,
         prefill_lane,
         effective_kv_tokens,
         prefix_gdn_slots,
+        pp_stages,
+    })
+}
+
+/// A pipeline plan needs one card per stage and at least one layer per stage.
+fn validate_pp_inputs(
+    config: &EngineConfig,
+    model_cfg: &ModelConfig,
+    stage_cards: &[StageCard],
+) -> Result<()> {
+    if stage_cards.len() != config.pp_size() {
+        bail!(
+            "pipeline plan needs one card per stage ({}), got {}",
+            config.pp_size(),
+            stage_cards.len()
+        );
     }
+    if model_cfg.num_hidden_layers < config.pp_size() {
+        bail!(
+            "{} layers cannot fill {} pipeline stages",
+            model_cfg.num_hidden_layers,
+            config.pp_size()
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn target_min_kv_bytes(
@@ -372,20 +459,12 @@ pub(crate) fn target_min_kv_bytes(
     free_after_base: u64,
 ) -> u64 {
     let blk = config.block_size.max(1);
-    let native_ctx = if config.max_context > 0 {
-        config.max_context
-    } else if model_cfg.max_position_embeddings > 0 {
-        model_cfg.max_position_embeddings
-    } else {
-        32_768
-    };
-    let min_native =
-        (native_ctx.div_ceil(blk).saturating_add(1) as u64).saturating_mul(kv_block_bytes);
+    let native_ctx = requested_or_native_context(config.max_context, model_cfg);
+    let min_native = (blocks_for_context(native_ctx, blk) as u64).saturating_mul(kv_block_bytes);
     if config.max_context > 0 || free_after_base >= min_native {
         return min_native;
     }
-    let min_128k =
-        (MIN_128K_CTX.div_ceil(blk).saturating_add(1) as u64).saturating_mul(kv_block_bytes);
+    let min_128k = (blocks_for_context(MIN_128K_CTX, blk) as u64).saturating_mul(kv_block_bytes);
     if free_after_base >= min_128k {
         min_128k
     } else {
@@ -504,3 +583,7 @@ pub fn format_tight_capacity_warning(
 #[cfg(test)]
 #[path = "vram_budget_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "vram_budget_chunk_tests.rs"]
+mod chunk_tests;

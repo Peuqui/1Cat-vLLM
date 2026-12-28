@@ -70,6 +70,8 @@ use onecat_ops::{ONECAT_NCCL_ID_BYTES, query_backend_info, verify_abi_version};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, ensure_backend_serves_stage};
 use tracing::{error, info, warn};
 
+#[cfg(test)]
+pub(crate) use self::cluster_boot::SchedulerLimits;
 pub(crate) use self::coordinator::{PpClusterGeometry, PpCoordinator};
 pub use self::pd_ctrl::{PdClusterTransferReport, PdClusterTransport};
 #[allow(unused_imports)]
