@@ -15,9 +15,24 @@ pub enum VisionArch {
     Inkling2,
     MistralPixtral,
     MuseGlimmer,
+    /// GLM-5.3-Flash: aligned-canvas preprocessing, 1D text positions.
+    GlmVl,
 }
 
 impl VisionArch {
+    /// Whether the tower takes the frames of a video clip. The others encode one frame per item:
+    /// a clip would reserve the tokens of all of its frames.
+    pub fn encodes_clips(self) -> bool {
+        !matches!(
+            self,
+            Self::DeepSeekVl
+                | Self::Inkling2
+                | Self::MistralPixtral
+                | Self::MuseGlimmer
+                | Self::GlmVl
+        )
+    }
+
     /// Detects the vision adapter architecture from HuggingFace `model_type` or `architectures`.
     pub fn from_model_hint(hint: &str) -> Self {
         let lower = hint.to_ascii_lowercase();
@@ -30,6 +45,10 @@ impl VisionArch {
             Self::MistralPixtral
         } else if lower.contains("inkling") {
             Self::Inkling2
+        } else if lower.contains("glm5next") || lower.contains("glm5_next") {
+            // The same spelling `detect_model_family` asks for: other GLM generations have no
+            // aligned-canvas processor here and keep what they resolved to.
+            Self::GlmVl
         } else if lower.contains("deepseek") {
             Self::DeepSeekVl
         } else if lower.contains("siglip")
@@ -87,6 +106,28 @@ impl VisionArch {
             Self::Inkling2 => "inkling2_vision",
             Self::MistralPixtral => "mistral_pixtral",
             Self::MuseGlimmer => "muse_glimmer_vision",
+            Self::GlmVl => "glm_vl",
+        }
+    }
+}
+
+/// How the image content is placed on the aligned canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ResizeMode {
+    /// Distort the image onto the canvas.
+    #[default]
+    Stretch,
+    /// Keep the aspect ratio; the canvas is filled with zero pixels right and below the content.
+    Pad,
+}
+
+impl ResizeMode {
+    /// Parses the `resize_mode` value of a processor config.
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "resize" => Ok(Self::Stretch),
+            "pad" => Ok(Self::Pad),
+            other => bail!("unknown resize_mode '{other}' (expected 'resize' or 'pad')"),
         }
     }
 }
@@ -196,6 +237,23 @@ impl VisionAdapterConfig {
                 mrope_section: [0, 0, 0],
                 merge_grouped_patches: false,
             },
+            // Geometry and pixel budget of a GLM model come from its checkpoint alone
+            // (`VisionModelMetadata`); this entry only says which positions its text uses. The
+            // normalization is applied by the vision tower, which this crate does not have yet.
+            VisionArch::GlmVl => Self {
+                arch,
+                patch_size: 0,
+                temporal_patch_size: 0,
+                merge_size: 0,
+                min_pixels: 0,
+                max_pixels: 0,
+                image_mean: [0.0; 3],
+                image_std: [0.0; 3],
+                use_mrope_3d: false,
+                interleaved_mrope: false,
+                mrope_section: [0, 0, 0],
+                merge_grouped_patches: true,
+            },
         }
     }
 
@@ -301,6 +359,27 @@ mod tests {
             VisionArch::from_config_json(&json!({"architectures": ["DeepseekV4ForCausalLM"]})),
             VisionArch::DeepSeekVl
         );
+        assert_eq!(
+            VisionArch::from_config_json(
+                &json!({"architectures": ["Glm5NextForConditionalGeneration"]})
+            ),
+            VisionArch::GlmVl
+        );
+        assert_eq!(
+            VisionArch::from_config_json(
+                &json!({"vision_config": {"model_type": "glm5_next_vision"}})
+            ),
+            VisionArch::GlmVl
+        );
+        // Other GLM generations and families stay where they were.
+        for other in ["glm_loop", "chatglm", "glm4_moe", "glm4v"] {
+            assert_eq!(
+                VisionArch::from_config_json(&json!({"model_type": other})),
+                VisionArch::QwenVl,
+                "{other}"
+            );
+        }
+        assert!(!VisionAdapterConfig::for_arch(VisionArch::GlmVl).use_mrope_3d);
         assert_eq!(
             VisionArch::from_config_json(
                 &json!({"vision_config": {"model_type": "siglip_vision_model"}})

@@ -154,7 +154,7 @@ fn literal_placeholders_in_user_tool_and_schema_text_never_collide_with_real_med
         vision_end_token_id: 13,
         image_token_id: 10,
         image_break_token_id: 12,
-        max_wh_ratio: None,
+        ..VisionModelMetadata::default()
     };
     let bounds = VisionPixelBounds::default();
     let img = DecodedMedia::Image {
