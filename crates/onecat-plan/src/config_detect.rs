@@ -6,7 +6,9 @@ use serde_json::Value;
 
 use crate::model_config::{ModelFamily, QuantScheme};
 
-pub(crate) fn detect_family(arch: &str, model_type: &str, num_experts: usize) -> ModelFamily {
+/// The model family a `config.json` with this first architecture, model type and routed-expert
+/// count belongs to (either name in any case).
+pub fn detect_family(arch: &str, model_type: &str, num_experts: usize) -> ModelFamily {
     let a = arch.to_ascii_lowercase();
     let m = model_type.to_ascii_lowercase();
     if a.contains("mistral5")

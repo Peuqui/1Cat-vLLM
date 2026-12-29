@@ -103,7 +103,7 @@ fn write_pack(payload: &PreparedMoePayload, tmp: &TmpGuard) -> OnecwFile {
     let path = tmp.0.join("out.1cw");
     let mut writer =
         StreamingOnecwWriter::create(&path, 0, 1, 1, 1, 0, None, None, "test", false).unwrap();
-    write_moe_payload_for_rank(&mut writer, payload, 0).unwrap();
+    write_moe_payload_for_rank(&mut writer, payload, 0, false).unwrap();
     writer.finish().unwrap();
     OnecwFile::open(&path).unwrap()
 }
