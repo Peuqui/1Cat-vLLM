@@ -88,10 +88,29 @@ inline int32_t fp8_qpn8_tile_first_k(int32_t m, int32_t n_out,
   return m <= kThreeRows ? 3072 : 4608;
 }
 
+// block_n below 8 (a scale per weight row): the other path of these GEMMs is the
+// dequantisation with cuBLAS, which stays ahead on narrow ones, on plain GEMMs
+// of more than two rows of CTAs and on fused ones of four.
 inline bool fp8_qpn8_tile_serves(int32_t m, int32_t n_out, bool fuse_silu_mul,
-                                 int32_t k) {
-  return m >= kFp8TileFirstTokens && m <= kFp8TileLastTokens &&
-         k >= fp8_qpn8_tile_first_k(m, n_out, fuse_silu_mul);
+                                 int32_t k, int32_t block_n) {
+  if (m < kFp8TileFirstTokens || m > kFp8TileLastTokens) return false;
+  const int32_t per_row_first_n =
+      fuse_silu_mul ? kFp8TileFusedFirstN : kFp8TilePlainFirstN;
+  const int32_t per_row_last_m = (fuse_silu_mul ? 3 : 2) * kFp8TileTokens;
+  if (block_n < 8) {
+    if (m > per_row_last_m || n_out < per_row_first_n) return false;
+    // A fused GEMM of three rows is level with cuBLAS at short K between 1024
+    // and 1528 columns. It also stays on cuBLAS above 2048 columns up to the
+    // plain wide bound, and beyond it above 160 tokens.
+    if (fuse_silu_mul && m > 2 * kFp8TileTokens) {
+      if (n_out > 1024 && n_out < 1528 && k < 3072) return false;
+      if (n_out > 2048 &&
+          (n_out <= kFp8TilePlainWideN || m > per_row_last_m - 32)) {
+        return false;
+      }
+    }
+  }
+  return k >= fp8_qpn8_tile_first_k(m, n_out, fuse_silu_mul);
 }
 
 // Output columns of one CTA: 128, or 64 of a fused gate + up (128 weight rows).
