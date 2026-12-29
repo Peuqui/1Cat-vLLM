@@ -12,11 +12,11 @@ use std::thread;
 use anyhow::{Context, Result, ensure};
 use onecat_kv::{StateL2DemoteOp, StateL2PromoteOp};
 use onecat_models::StepInput;
-use onecat_models::deepseek_v41::DSPARK_BLOCK_SIZE;
+use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, dspark_spec_profile};
 
 use super::*;
 use crate::pp_worker::wire::{
-    PrefixControlDelta, REPLY_STATUS_ERR, STEP_MODE_PREFILL_DSPARK, STEP_MODE_VERIFY6_DSPARK,
+    PrefixControlDelta, REPLY_STATUS_ERR, STEP_MODE_PREFILL_SPEC, STEP_MODE_VERIFY_SPEC, TAG_TOKENS,
 };
 
 pub(super) const BLOCK_SIZE: usize = 16;
@@ -99,7 +99,7 @@ impl Stage {
                 let block = self.kv.entry(row[pos / BLOCK_SIZE]);
                 block.or_insert([-1; BLOCK_SIZE])[pos % BLOCK_SIZE] = input.token_ids[i];
             }
-            let answers = if frame.mode == STEP_MODE_VERIFY6_DSPARK {
+            let answers = if frame.mode == STEP_MODE_VERIFY_SPEC {
                 &input.positions[from..to]
             } else {
                 &input.positions[to - 1..to]
@@ -111,13 +111,13 @@ impl Stage {
         }
         let logprobs = Vec::new();
         Ok(match frame.mode {
-            STEP_MODE_VERIFY6_DSPARK => StageStepReply::Verify6Dspark {
+            STEP_MODE_VERIFY_SPEC => StageStepReply::VerifySpec {
                 accepted_counts: counts,
                 accepted_tokens: tokens,
                 new_drafts: drafts,
                 logprobs,
             },
-            STEP_MODE_PREFILL_DSPARK => StageStepReply::PrefillDspark {
+            STEP_MODE_PREFILL_SPEC => StageStepReply::PrefillSpec {
                 tokens,
                 drafts,
                 logprobs,
@@ -197,23 +197,28 @@ impl Cluster {
             graph_max_kv_len: 1 << 20,
             captured_buckets: vec![1, 2, 4],
             captured_verify_shapes: Vec::new(),
-            dspark_enabled: true,
+            spec: Some(SpecRuntime::new(
+                dspark_spec_profile().unwrap(),
+                3,
+                false,
+                false,
+            )),
             spec_dynamic: false,
-            adaptive_verify: AdaptiveVerifyController::default(),
             staging_base: STAGING_BASE,
             staging_per_slot: STAGING_BLOCKS_PER_SLOT,
             spec_slots: vec![SpecSlotState::default(); 4],
             in_flight: VecDeque::new(),
-            in_flight_prefill_replies: 0,
+            in_flight_prefill_replies: VecDeque::new(),
             in_flight_prefill_slots: Vec::new(),
             uses_looped_pp: false,
             loop_b_pending: false,
             maintenance: FrameMaintenance::default(),
             radix_tracker: DistributedRadixTracker::new(BLOCK_SIZE),
             bt_tx_sync: SlotBlockTableSync::default(),
-            dspark_rounds: 0,
-            dspark_accepted_tokens: 0,
+            spec_rounds: 0,
+            spec_accepted_tokens: 0,
             _dma_latency_guard: CpuDmaLatencyGuard::acquire_zero_latency(),
+            failure: ClusterFailure::default(),
             shutdown_sent: false,
         };
         Self {

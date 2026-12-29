@@ -1,16 +1,15 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — Multi-Node Pipeline-Parallel (PP4 x TP4) Stage Coordinator & Worker.
+// 1Cat-vLLM 2.0.0 — Pipeline-Parallel Stage Coordinator & Worker.
 //
 // Coordinates TCP per-link ncclUniqueId rendezvous + full-duplex non-blocking step dispatch +
-// double-buffered `[2]` rank-0 IB NCCL P2P activation handoff + local NVLink P2P TP4 broadcast
-// across 4 cluster nodes over 56G FDR IB.
+// double-buffered `[2]` rank-0 NCCL activation handoff + broadcast across the cards of a stage.
 
 mod adaptive_verify;
 mod block_table_sync;
 mod cluster_boot;
+mod cluster_failure;
 mod coordinator;
-mod dspark;
 mod frame_maintenance;
 mod ib_gate;
 mod ib_ring;
@@ -24,7 +23,10 @@ mod pipeline;
 mod pipeline_tests;
 mod prefill_pipe;
 mod radix_sync;
+mod reply_collector;
 pub(crate) mod round_prices;
+#[cfg(test)]
+mod spec_profile_tests;
 mod stage_cmd_bus;
 mod stage_dispatch;
 mod stage_lockstep;
@@ -37,10 +39,13 @@ mod stage_step_spec;
 mod stage_transport;
 mod stage_worker;
 mod stage_worker_init;
+mod step_multi;
+mod verify_policy;
 mod wire;
 mod wire_codec;
 mod wire_ext;
 
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Flush stdout/stderr after writing a synchronous stderr marker, then `_exit(code)`.
@@ -68,10 +73,13 @@ use anyhow::{Context, Result, bail};
 use onecat_ops::host::{CpuDmaLatencyGuard, set_tcp_busy_poll};
 use onecat_ops::{ONECAT_NCCL_ID_BYTES, query_backend_info, verify_abi_version};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, ensure_backend_serves_stage};
+use parking_lot::Mutex;
 use tracing::{error, info, warn};
 
 #[cfg(test)]
 pub(crate) use self::cluster_boot::SchedulerLimits;
+#[cfg(test)]
+pub(crate) use self::coordinator::sim_tests::cluster_failure_tests::coordinator_with_a_middle_stage;
 pub(crate) use self::coordinator::{PpClusterGeometry, PpCoordinator};
 pub use self::pd_ctrl::{PdClusterTransferReport, PdClusterTransport};
 #[allow(unused_imports)]
@@ -82,8 +90,8 @@ use crate::engine::teardown_watchdog::TeardownWatchdog;
 use self::block_table_sync::SlotBlockTableSync;
 use self::stage_worker::LocalPpStagePool;
 use self::wire::{
-    PpWireFrame, REPLY_STATUS_ERR, STEP_LOOP_OP_FLUSH_B, STEP_LOOP_OP_INTERLEAVE,
-    STEP_LOOP_OP_MASK, STEP_LOOP_OP_PASS_A_ONLY, TAG_CLUSTER_READY, TAG_HELLO, TAG_NCCL_INIT,
+    PpWireFrame, STEP_LOOP_OP_FLUSH_B, STEP_LOOP_OP_INTERLEAVE, STEP_LOOP_OP_MASK,
+    STEP_LOOP_OP_PASS_A_ONLY, StageStepReply, TAG_CLUSTER_READY, TAG_HELLO, TAG_NCCL_INIT,
     TAG_SHUTDOWN, TAG_STAGE_READY, TAG_STEP, TAG_TOKENS, WireWriter, connect_with_retry,
     read_frame, write_frame,
 };
@@ -224,15 +232,12 @@ pub fn run_pp_worker_with_scheduler_config(
     // compute of `m` and `ncclSend` of `m-1`) while the reply thread streams `TAG_TOKENS` full-duplex.
     let mut collector = pool.take_reply_collector()?;
     let reply_shared = pool.ib_recv_shared();
-    let mut master_tx = if is_last_stage {
-        Some(
-            master
-                .try_clone()
-                .context("failed cloning PP master TCP stream for full-duplex replies")?,
-        )
-    } else {
-        None
-    };
+    // The last stage sends its replies here, and every stage its error.
+    let master_tx =
+        Arc::new(Mutex::new(master.try_clone().context(
+            "failed cloning PP master TCP stream for full-duplex replies",
+        )?));
+    let reply_tx = Arc::clone(&master_tx);
     let master_wake = master.try_clone().ok();
     let (pending_tx, pending_rx) = std_mpsc::channel::<Option<u32>>();
     let worker_failed = Arc::new(AtomicBool::new(false));
@@ -243,9 +248,13 @@ pub fn run_pp_worker_with_scheduler_config(
             while let Ok(mb_opt) = pending_rx.recv() {
                 match collector.collect_next() {
                     Ok(reply) => {
-                        if let (Some(sock), Some(mb_id)) = (master_tx.as_mut(), mb_opt)
-                            && let Err(e) =
-                                write_frame(sock, TAG_TOKENS, &reply.encode_tagged(mb_id))
+                        if is_last_stage
+                            && let Some(mb_id) = mb_opt
+                            && let Err(e) = write_frame(
+                                &mut reply_tx.lock(),
+                                TAG_TOKENS,
+                                &reply.encode_tagged(mb_id),
+                            )
                         {
                             error!(
                                 pp_stage,
@@ -268,14 +277,7 @@ pub fn run_pp_worker_with_scheduler_config(
                         if let Some(ref shared) = reply_shared {
                             shared.abort(&e.to_string());
                         }
-                        if let Some(ref mut sock) = master_tx {
-                            let msg = e.to_string();
-                            let mut w = WireWriter::with_capacity(8 + msg.len());
-                            w.u8(REPLY_STATUS_ERR);
-                            w.u32(msg.len() as u32);
-                            w.buf.extend_from_slice(msg.as_bytes());
-                            let _ = write_frame(sock, TAG_TOKENS, &w.buf);
-                        }
+                        report_stage_error(&reply_tx, &e);
                         if let Some(ref wake) = master_wake {
                             let _ = wake.shutdown(std::net::Shutdown::Both);
                         }
@@ -366,6 +368,9 @@ pub fn run_pp_worker_with_scheduler_config(
     // Bound teardown on BOTH abnormal exit (5s) and TAG_SHUTDOWN (10s) so an in-flight
     // peer IB send (`ncclSend` -> dead downstream stage) can never hang `pool.shutdown()`.
     let _stays_armed = TeardownWatchdog::for_exit(pp_stage, abnormal_exit);
+    if let Some(error) = &loop_err {
+        report_stage_error(&master_tx, error);
+    }
     if reader_aborted {
         pool.abort_ib_recv("PP worker reader stopped");
     }
@@ -382,6 +387,12 @@ pub fn run_pp_worker_with_scheduler_config(
         bail!("PP stage {pp_stage} worker exited after step execution error");
     }
     Ok(())
+}
+
+/// Tells the coordinator why this stage ends. When the connection is gone it already knows.
+fn report_stage_error(master: &Mutex<TcpStream>, error: &anyhow::Error) {
+    let frame = StageStepReply::encode_error(&format!("{error:#}"));
+    let _ = write_frame(&mut master.lock(), TAG_TOKENS, &frame);
 }
 
 /// Prevents 62 GiB host page-cache LRU thrashing when 4 TP ranks stream ~70 GiB total:

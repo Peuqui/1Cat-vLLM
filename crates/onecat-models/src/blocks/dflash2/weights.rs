@@ -492,7 +492,7 @@ impl SharedDFlash2Engine {
             draft_ring: None,
             draft_ring_slots: Vec::new(),
             draft_only_graph: false,
-            draft_d2h_ring: crate::deepseek_v41::DraftD2hRing::alloc(
+            draft_d2h_ring: super::super::DraftD2hRing::alloc(
                 sess,
                 d2h_slots,
                 if is_rank0 {

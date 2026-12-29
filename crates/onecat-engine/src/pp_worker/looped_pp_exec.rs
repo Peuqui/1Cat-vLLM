@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Barrier};
 
 use anyhow::{Result, bail};
-use onecat_models::deepseek_v41::DSPARK_BLOCK_SIZE;
+use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K};
 use onecat_models::{
     LOOPED_PP_PASS_B_GRAPH_BIT, LoopedExecEnv, LoopedPpPass, LoopedPpStage, LoopedSpecVerifyCommit,
 };
@@ -21,11 +21,12 @@ use super::looped_pp_async::{
     send_loop_async,
 };
 use super::looped_pp_step::finish_looped_stage3_standard;
+use super::reply_collector::StageRankReply;
 use super::stage_step_spec::{
     record_prompt_tokens_tls, reset_sparse_slots_tls, run_verify6_sparse_rejection,
-    seed_penalty_slots_tls,
+    seed_penalty_slots_tls, settle_penalty_rounds_tls,
 };
-use super::stage_worker::{StageAsyncState, StageRankReply, StageSamplerBufs};
+use super::stage_worker::{StageAsyncState, StageSamplerBufs};
 use super::wire::{
     PpWireFrame, PrefixControlDelta, STEP_LOOP_OP_BOTH, STEP_LOOP_OP_FLUSH_B,
     STEP_LOOP_OP_INTERLEAVE, STEP_LOOP_OP_MASK, STEP_LOOP_OP_PASS_A_ONLY, StageStepReply,
@@ -58,6 +59,28 @@ impl<'a> LoopedExecCtx<'a> {
     }
 }
 
+/// The last stage's penalty history after a frame: released slots lose theirs, and a rejected
+/// verify round is taken back, so that it does not penalize its tokens.
+fn settle_last_stage_history(
+    prefix_deltas: &[PrefixControlDelta],
+    commit_slots: &[i32],
+    commit_accept_idx: &[i32],
+) {
+    let released: Vec<i32> = prefix_deltas
+        .iter()
+        .filter_map(|d| match *d {
+            PrefixControlDelta::ReleaseSlot { slot } => Some(slot),
+            _ => None,
+        })
+        .collect();
+    if !released.is_empty() {
+        reset_sparse_slots_tls(&released);
+    }
+    if !commit_slots.is_empty() {
+        settle_penalty_rounds_tls(commit_slots, commit_accept_idx);
+    }
+}
+
 fn apply_frame_maintenance(
     ctx: &LoopedExecCtx<'_>,
     runner: &mut dyn LoopedPpStage,
@@ -65,25 +88,18 @@ fn apply_frame_maintenance(
     frame: &PpWireFrame,
 ) -> Result<()> {
     refuse_state_tier(&frame.prefix_deltas)?;
-    if !frame.prefix_deltas.is_empty() {
-        if ctx.rank == 0 {
-            async_state
-                .radix_replica
-                .apply_deltas(&frame.prefix_deltas)?;
-        }
-        if runner.stage_info().is_last_stage {
-            let released: Vec<i32> = frame
-                .prefix_deltas
-                .iter()
-                .filter_map(|d| match *d {
-                    PrefixControlDelta::ReleaseSlot { slot } => Some(slot),
-                    _ => None,
-                })
-                .collect();
-            if !released.is_empty() {
-                reset_sparse_slots_tls(&released);
-            }
-        }
+    if ctx.rank == 0 && !frame.prefix_deltas.is_empty() {
+        async_state
+            .radix_replica
+            .apply_deltas(&frame.prefix_deltas)?;
+    }
+    if runner.stage_info().is_last_stage {
+        // Before this step samples.
+        settle_last_stage_history(
+            &frame.prefix_deltas,
+            &frame.commit_slots,
+            &frame.commit_accept_idx,
+        );
     }
     if !frame.kv_copy_src.is_empty() {
         if let Some(ref mut la) = async_state.looped_async {
@@ -129,7 +145,7 @@ fn prepare_looped_frame(
             }
             None => {
                 runner.prepare_step(ctx.sess, &step.input, ctx.stream)?;
-                runner.set_spec_aux_capture(prep.is_prefill_dspark || prep.is_prefill_dspark_ctx);
+                runner.set_spec_aux_capture(prep.is_prefill_spec || prep.is_prefill_ctx_only);
             }
         }
     }
@@ -376,7 +392,7 @@ fn execute_stage3_full(
     apply_frame_maintenance(ctx, runner, async_state, frame)?;
     let prep = prepare_looped_frame(ctx, runner, async_state, frame, true)?;
     let step = &frame.step;
-    let logit_indices = if prep.is_prefill_dspark_ctx {
+    let logit_indices = if prep.is_prefill_ctx_only {
         Some(&[][..])
     } else if prep.is_verify || step.input.is_pure_decode || prep.use_graph_key.is_some() {
         None
@@ -422,7 +438,7 @@ fn execute_stage3_full(
         record_prompt_tokens_tls(ctx.sess, ctx.world_size, step, ctx.tp_barrier, ctx.stream)?;
     }
 
-    if prep.is_prefill_dspark_ctx {
+    if prep.is_prefill_ctx_only {
         let _ = runner.commit_spec_prefill_and_draft(
             ctx.env(),
             ctx.graph_cache,
@@ -494,14 +510,14 @@ fn execute_stage3_full(
         };
         return Ok(if ctx.rank == 0 {
             if let Some(ticket) = draft_ticket {
-                StageRankReply::PendingVerifyDspark {
+                StageRankReply::PendingVerifySpec {
                     accepted_counts,
                     accepted_tokens,
                     logprobs,
                     ticket,
                 }
             } else {
-                StageRankReply::Ready(StageStepReply::Verify6Dspark {
+                StageRankReply::Ready(StageStepReply::VerifySpec {
                     accepted_counts,
                     accepted_tokens,
                     new_drafts: Vec::new(),
@@ -524,7 +540,7 @@ fn execute_stage3_full(
         sb,
         async_state,
         step,
-        prep.is_prefill_dspark,
+        prep.is_prefill_spec,
         ctx.vocab_size,
         ctx.stream,
     )
@@ -635,6 +651,7 @@ pub(super) fn execute_looped_pp_rank_step(
                     {
                         let (_, prev_xfer, prev_async) = resolve_step_graph_and_xfer(
                             prev_frame,
+                            DSPARK_VERIFY_K,
                             |b| graph_cache.has(b as u64),
                             |vb, vk| graph_cache.has(verify_graph_key(vb, vk)),
                         );
@@ -735,5 +752,45 @@ pub(super) fn execute_looped_pp_rank_step(
             other => bail!("unsupported looped PP stage 3 loop_op {other:#x}"),
         },
         s => bail!("unsupported looped PP4 stage {s}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pp_worker::stage_sparse_state::{preinit_sparse_state_tls, with_sparse_state};
+    use onecat_models::VERIFY_REJECTED;
+
+    fn penalized(slot: i32) -> Vec<(i32, i32)> {
+        with_sparse_state(|guard| {
+            let (_, ids, counts) = guard.as_ref().unwrap().hist.build_csr(&[slot]);
+            let mut entries: Vec<_> = ids.into_iter().zip(counts).collect();
+            entries.sort_unstable();
+            entries
+        })
+    }
+
+    /// The looped last stage takes a rejected round back before it samples and keeps a
+    /// committed one.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_rejected_round_leaves_the_looped_history_gpu() -> Result<()> {
+        let sess = Session::new(0)?;
+        sess.bind_thread()?;
+        preinit_sparse_state_tls(&sess, 1, 1024)?;
+        let round = |accept_idx: i32| {
+            with_sparse_state(|guard| {
+                let history = &mut guard.as_mut().unwrap().hist;
+                history.seed_slots(&[(0, vec![(7, 1)])]);
+                history.record_verify_accepts(&[0], &[2], &[9, 7], 2);
+            });
+            settle_last_stage_history(&[], &[0], &[accept_idx]);
+            penalized(0)
+        };
+        assert_eq!(round(VERIFY_REJECTED), vec![(7, 1)]);
+        assert_eq!(round(1), vec![(7, 2), (9, 1)]);
+        settle_last_stage_history(&[PrefixControlDelta::ReleaseSlot { slot: 0 }], &[], &[]);
+        assert_eq!(penalized(0), Vec::new());
+        Ok(())
     }
 }

@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — PP Stage Rank Step Execution (Full-Duplex IB Ring, CUDA Graph & Zero-Sync Stage 3).
+// 1Cat-vLLM 2.0.0 — PP Stage Rank Step Execution (Full-Duplex IB Ring, CUDA Graph & Zero-Sync Last Stage).
 
+use std::ops::Range;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyhow::{Result, bail};
-use onecat_models::PipelineStage;
+use onecat_models::{PipelineStage, SpecProfile};
 use onecat_ops::{Comm, GraphCache, OnecatStream, Session, stream_sync, stream_wait_event};
 
 use crate::engine::host_state_slab::{HostStateSlab, require_state_slab};
@@ -15,21 +16,23 @@ use crate::engine::host_state_slab::{HostStateSlab, require_state_slab};
 use super::adaptive_verify::{engram_pre_graph_key, resolve_step_graph_and_xfer, verify_graph_key};
 use super::ib_gate::{PpIbSendGateShared, should_gate_prefill_ib};
 use super::ib_ring::PpIbRecvShared;
+use super::reply_collector::StageRankReply;
 use super::stage_lockstep::prepare_pp_step_maybe_vision_lockstep;
 use super::stage_spec_access::{
-    clear_draft_aux_capture, has_draft, has_verify_rollback_state, max_verify_k,
-    require_speculator, verify_tokens_buf,
+    clear_draft_aux_capture, commit_step_context, commits_step_context, has_draft,
+    has_verify_rollback_state, max_round_seqs, max_verify_k, require_speculator, verify_tokens_buf,
 };
 use super::stage_step_io::{log_pp_prof, pp_profile_enabled, read_dev_i32, read_dev_i32_event};
 use super::stage_step_spec::{
     record_output_tokens_tls, record_prompt_tokens_tls, reset_sparse_slots_tls,
     run_standard_sample, run_verify6_sparse_rejection, seed_penalty_slots_tls,
+    settle_penalty_rounds_tls,
 };
 use super::stage_transport::StageTransport;
-use super::stage_worker::{StageAsyncState, StageRankReply, StageSamplerBufs};
+use super::stage_worker::{StageAsyncState, StageSamplerBufs};
 use super::wire::{
-    PpWireFrame, PrefixControlDelta, STEP_MODE_PREFILL_DSPARK, STEP_MODE_PREFILL_DSPARK_CTX_ONLY,
-    STEP_MODE_VERIFY6_DSPARK, StageStepReply, pack_verify_accepts,
+    PpWireFrame, PrefixControlDelta, STEP_MODE_PREFILL_CTX_ONLY, STEP_MODE_PREFILL_SPEC,
+    STEP_MODE_VERIFY_SPEC, StageStepReply, pack_verify_accepts,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -99,6 +102,10 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
             verify_k_cap as i32,
             stream,
         )?;
+        if runner.is_last_stage() {
+            // Before this step samples: a rejected round must not penalize its tokens.
+            settle_penalty_rounds_tls(&frame.commit_slots, &frame.commit_accept_idx);
+        }
         // `SharedEngramHost::commit_verify_accept` is serialized and deduplicated across
         // all TP ranks via monotonic `commit_seq` under `cache.lock()`, and every rank
         // runs it strictly before `prepare_engram_rows` on the same frame — no TP barrier needed.
@@ -108,9 +115,9 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
     }
 
     let step = &frame.step;
-    let is_verify = frame.mode == STEP_MODE_VERIFY6_DSPARK;
-    let is_prefill_dspark = frame.mode == STEP_MODE_PREFILL_DSPARK;
-    let is_prefill_dspark_ctx = frame.mode == STEP_MODE_PREFILL_DSPARK_CTX_ONLY;
+    let is_verify = frame.mode == STEP_MODE_VERIFY_SPEC;
+    let is_prefill_spec = frame.mode == STEP_MODE_PREFILL_SPEC;
+    let is_prefill_ctx_only = frame.mode == STEP_MODE_PREFILL_CTX_ONLY;
     let verify_k = if is_verify {
         (step.input.max_q_len as usize).clamp(1, verify_k_cap)
     } else {
@@ -119,19 +126,20 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
 
     let (use_graph_key, xfer_tokens, is_async_xfer) = resolve_step_graph_and_xfer(
         frame,
+        verify_k_cap,
         |b| graph_cache.has(b as u64),
         |vb, vk| graph_cache.has(verify_graph_key(vb, vk)),
     );
 
-    // 1. Prepare step metadata, CPU Engram pread + H2D, & Stage-3 pre-staged verify ctx metadata
+    // 1. Prepare step metadata, CPU Engram pread + H2D, & the last stage's pre-staged verify ctx metadata
     //    (overlaps 100% with upstream stage compute and IB transfer!).
     //    On eager steps (`use_graph_key.is_none()`), `prepare_step` issues pageable metadata H2D;
     //    drain any prior async GPU compute first so pageable copies never race with in-flight
-    //    TP4 P2P-LL kernels under NVIDIA R575+/R580's process-global UVA rwlock.
+    //    the stage's P2P-LL kernels under NVIDIA R575+/R580's process-global UVA rwlock.
     if had_async_pending && use_graph_key.is_none() {
         stream_sync(stream)?;
     }
-    let mut prefill_ctx_meta: Option<(Vec<i32>, Vec<i32>)> = None;
+    let mut step_ctx_meta: Option<(Vec<i32>, Vec<i32>)> = None;
     let mut staged_ctx_count = 0usize;
     if is_verify {
         match use_graph_key {
@@ -164,7 +172,6 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
         }
         match use_graph_key {
             Some((_, bucket)) => {
-                clear_draft_aux_capture(runner);
                 runner.prepare_pipelined_graph_replay(sess, &step.input, bucket, stream)?;
             }
             None => {
@@ -180,18 +187,16 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
                     stream,
                     pp_send_stream,
                 )?;
-                if (is_prefill_dspark || is_prefill_dspark_ctx)
-                    && runner.is_last_stage()
-                    && has_draft(runner)
-                {
-                    prefill_ctx_meta = Some(
-                        require_speculator(runner)?
-                            .draft_prepare_prefill_aux(&step.input, stream)?,
-                    );
-                } else {
-                    clear_draft_aux_capture(runner);
-                }
             }
+        }
+        let commits_context = runner.is_last_stage()
+            && has_draft(runner)
+            && commits_step_context(frame.mode, require_speculator(runner)?.spec_profile());
+        if commits_context {
+            step_ctx_meta =
+                Some(require_speculator(runner)?.draft_prepare_prefill_aux(&step.input, stream)?);
+        } else {
+            clear_draft_aux_capture(runner);
         }
     }
 
@@ -222,7 +227,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
         && step.is_pure_greedy()
         && has_draft(runner)
         && b_seqs > 0
-        && b_seqs <= 16;
+        && b_seqs <= max_round_seqs(runner);
     if (!runner.is_last_stage() && (use_graph_key.is_some() || is_async_xfer))
         || zero_sync_greedy_last
     {
@@ -327,7 +332,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
     let t_after_fwd = prof.then(Instant::now);
 
     // 4. Downstream full-duplex IB send on dedicated `pp_send_stream` + double-buffered
-    //    `send_ring[2]` (Stages `0..PP-2`) OR sampling + DSpark5 (last stage).
+    //    `send_ring[2]` (Stages `0..PP-2`) OR sampling + draft (last stage).
     if !runner.is_last_stage() {
         let mut used_send_ring = false;
         let send_nbytes = if rank == 0 {
@@ -400,7 +405,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
         return Ok(StageRankReply::Ready(StageStepReply::Empty));
     }
 
-    // Last stage (Stage PP-1): snapshot C2 if any (no-op on Stage 3), save prefix tail states, then sample / DSpark5.
+    // Last stage (Stage PP-1): snapshot C2 if any, save prefix tail states, then sample / draft.
     if is_verify && has_verify_rollback_state(runner) {
         require_speculator(runner)?.snapshot_verify_rollback_by_slot(
             &step.input.state_slots,
@@ -447,7 +452,9 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
                 )?;
             }
             require_speculator(runner)?.draft_record_verify_done(stream)?;
-            let draft_steps = verify_k.saturating_sub(1).clamp(1, 5);
+            let draft_steps = require_speculator(runner)?
+                .spec_profile()
+                .draft_steps_after(verify_k);
             let ticket = require_speculator(runner)?.draft_enqueue_greedy(
                 sess,
                 tp_comm,
@@ -466,7 +473,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
             );
             return Ok(if rank == 0 {
                 if let Some(ticket) = ticket {
-                    StageRankReply::PendingVerifyDsparkGreedy {
+                    StageRankReply::PendingVerifySpecGreedy {
                         verify_k,
                         input_token_ids: step.input.token_ids[..total_verify].to_vec(),
                         ticket,
@@ -490,7 +497,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
                     stream,
                 )?;
             }
-            // Eliminate double hard CPU sync on Stage 3: launch pre-staged `ctx_commit` on
+            // Eliminate double hard CPU sync on the last stage: launch pre-staged `ctx_commit` on
             // `compute_stream` IMMEDIATELY after verify forward while `copy_stream` asynchronously
             // transfers `d_verify_tokens` to pinned host RAM and CPU prepares draft anchors!
             async_state.ev_verify_done.record(stream)?;
@@ -557,7 +564,9 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
                     spec.draft_commit_context(sess, tp_comm, &ctx_slots, &ctx_pos, stream)?;
                 }
             }
-            let draft_steps = verify_k.saturating_sub(1).clamp(1, 5);
+            let draft_steps = require_speculator(runner)?
+                .spec_profile()
+                .draft_steps_after(verify_k);
             let ticket = require_speculator(runner)?.draft_enqueue(
                 sess,
                 tp_comm,
@@ -584,14 +593,14 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
         );
         return Ok(if rank == 0 {
             if let Some(ticket) = draft_ticket {
-                StageRankReply::PendingVerifyDspark {
+                StageRankReply::PendingVerifySpec {
                     accepted_counts: acc_counts,
                     accepted_tokens: acc_tokens,
                     logprobs: raw_logprobs,
                     ticket,
                 }
             } else {
-                StageRankReply::Ready(StageStepReply::Verify6Dspark {
+                StageRankReply::Ready(StageStepReply::VerifySpec {
                     accepted_counts: acc_counts,
                     accepted_tokens: acc_tokens,
                     new_drafts: Vec::new(),
@@ -603,19 +612,11 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
         });
     }
 
-    if is_prefill_dspark_ctx {
+    if is_prefill_ctx_only {
         if step.has_penalties() {
             record_prompt_tokens_tls(sess, world_size, step, tp_barrier, stream)?;
         }
-        if let Some((ctx_slots, ctx_positions)) = prefill_ctx_meta {
-            require_speculator(runner)?.draft_commit_context(
-                sess,
-                tp_comm,
-                &ctx_slots,
-                &ctx_positions,
-                stream,
-            )?;
-        }
+        commit_step_context(sess, tp_comm, runner, step_ctx_meta, stream)?;
         clear_draft_aux_capture(runner);
         stream_sync(stream)?;
         log_pp_prof(
@@ -634,11 +635,11 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
         }));
     }
 
-    // Standard or PrefillWithDspark sampling
+    // Standard or prefill-with-draft sampling
     let b_i32 = step.input.num_seqs;
     let has_pen = step.has_penalties();
-    let is_dspark_prefill = is_prefill_dspark && has_draft(runner);
-    let need_all_ranks_tokens = is_dspark_prefill || has_pen;
+    let is_spec_prefill = is_prefill_spec && has_draft(runner);
+    let need_all_ranks_tokens = is_spec_prefill || has_pen;
     let step_logprobs = if step.is_pure_greedy() {
         runner.greedy_argmax_prepared(
             tp_comm,
@@ -666,20 +667,12 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
         )?
     };
 
-    if is_dspark_prefill {
+    if is_spec_prefill {
         let host_tokens = read_dev_i32(&sb.d_out_tokens, &mut sb.h_out_tokens, b, stream)?;
         if has_pen {
             record_output_tokens_tls(&step.input.state_slots, &host_tokens);
         }
-        if let Some((ctx_slots, ctx_positions)) = prefill_ctx_meta {
-            require_speculator(runner)?.draft_commit_context(
-                sess,
-                tp_comm,
-                &ctx_slots,
-                &ctx_positions,
-                stream,
-            )?;
-        }
+        commit_step_context(sess, tp_comm, runner, step_ctx_meta, stream)?;
         let mut anc_pos = Vec::with_capacity(b);
         let mut anc_slots = Vec::with_capacity(b);
         for s in 0..b {
@@ -692,22 +685,24 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
             anc_pos.push(last_pos + 1);
             anc_slots.push(step.input.state_slots[s]);
         }
-        let mut drafts = Vec::new();
-        for chunk_start in (0..b).step_by(16) {
-            let chunk_end = (chunk_start + 16).min(b);
-            let sub = require_speculator(runner)?.draft_block(
-                sess,
-                tp_comm,
-                &host_tokens[chunk_start..chunk_end],
-                &anc_pos[chunk_start..chunk_end],
-                &anc_slots[chunk_start..chunk_end],
-                stream,
-            )?;
-            drafts.extend(sub);
-            if chunk_end < b {
+        let profile = require_speculator(runner)?.spec_profile().clone();
+        let drafts = draft_in_rounds(
+            &profile,
+            b,
+            |round| {
+                require_speculator(runner)?.draft_block(
+                    sess,
+                    tp_comm,
+                    &host_tokens[round.clone()],
+                    &anc_pos[round.clone()],
+                    &anc_slots[round],
+                    stream,
+                )
+            },
+            || {
                 tp_barrier.wait();
-            }
-        }
+            },
+        )?;
         clear_draft_aux_capture(runner);
         log_pp_prof(
             "prefill_last",
@@ -716,7 +711,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
             1,
         );
         return Ok(StageRankReply::Ready(if rank == 0 {
-            StageStepReply::PrefillDspark {
+            StageStepReply::PrefillSpec {
                 tokens: host_tokens,
                 drafts,
                 logprobs: step_logprobs,
@@ -726,22 +721,45 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
         }));
     }
 
-    if rank == 0 || has_pen {
+    let mut reply = StageStepReply::Empty;
+    let reads_tokens = rank == 0 || has_pen;
+    if reads_tokens {
         let host_tokens = read_dev_i32(&sb.d_out_tokens, &mut sb.h_out_tokens, b, stream)?;
         if has_pen {
             record_output_tokens_tls(&step.input.state_slots, &host_tokens);
         }
-        Ok(StageRankReply::Ready(if rank == 0 {
-            StageStepReply::Standard {
+        if rank == 0 {
+            reply = StageStepReply::Standard {
                 tokens: host_tokens,
                 logprobs: step_logprobs,
-            }
-        } else {
-            StageStepReply::Empty
-        }))
-    } else {
+            };
+        }
+    }
+    let commits_context = step_ctx_meta.is_some();
+    // After the head and the sampler: the drafter shares their scratch.
+    commit_step_context(sess, tp_comm, runner, step_ctx_meta, stream)?;
+    // The host did not wait for the step: the next one must not overwrite its pinned buffers.
+    if commits_context || !reads_tokens {
         async_state.ev_prep_done.record(stream)?;
         async_state.prep_pending = true;
-        Ok(StageRankReply::Ready(StageStepReply::Empty))
     }
+    Ok(StageRankReply::Ready(reply))
+}
+
+/// Drafts the anchors of a prefill step over `num_seqs` sequences in the rounds the speculator
+/// holds: `draft` returns the blocks of one round, `between` runs between two rounds.
+pub(super) fn draft_in_rounds(
+    profile: &SpecProfile,
+    num_seqs: usize,
+    mut draft: impl FnMut(Range<usize>) -> Result<Vec<i32>>,
+    mut between: impl FnMut(),
+) -> Result<Vec<i32>> {
+    let mut drafts = Vec::new();
+    for round in profile.draft_rounds(num_seqs) {
+        if round.start > 0 {
+            between();
+        }
+        drafts.extend(draft(round)?);
+    }
+    Ok(drafts)
 }

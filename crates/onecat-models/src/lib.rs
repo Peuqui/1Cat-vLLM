@@ -15,14 +15,18 @@ pub mod muse_glimmer;
 mod pipeline_stage;
 pub use pipeline_stage::{
     PP_ASYNC_MAX_TOKENS, PP_RING_SLOTS, PipelineStage, PipelineStageConfig, PipelineStageVisitor,
-    StageBuilder, StageSpeculator, handover_ring_slot_bytes, visit_pipeline_stage,
+    StageBuilder, StageSpeculator, VERIFY_REJECTED, handover_ring_slot_bytes, visit_pipeline_stage,
 };
 #[cfg(test)]
 mod pipeline_stage_tests;
+mod spec_profile;
+pub use spec_profile::{SpecProfile, VerifyWidths};
 pub mod qwen35_dense;
 pub mod qwen4_moe;
 pub mod recipe;
 mod runner_io;
+#[cfg(test)]
+mod spec_profile_tests;
 
 use std::ffi::c_void;
 use std::path::Path;
@@ -35,10 +39,11 @@ use onecat_plan::{AccelerationProfile, ModelConfig, ModelFamily, SM70ExecutionPl
 use onecat_weights::WeightArena;
 
 pub use blocks::{
-    CANCEL_PACER_MIN_TOKENS, ForwardOutcome, LayerCancelPacer, PoolingStrategy, SpecGpuTiming,
-    StepCancelContext, StepCancelGate, decode_f32_base64, encode_f32_base64, pool_and_normalize,
+    CANCEL_PACER_MIN_TOKENS, DraftTicket, ForwardOutcome, LayerCancelPacer, PoolingStrategy,
+    SpecGpuTiming, StepCancelContext, StepCancelGate, decode_f32_base64, encode_f32_base64,
+    pool_and_normalize,
 };
-pub use deepseek_v41::{DeepseekV41Rank, DraftTicket};
+pub use deepseek_v41::DeepseekV41Rank;
 pub use gemma4::Gemma4Rank;
 pub use glm_loop::GlmLoopRank;
 pub use inkling2::Inkling2Rank;

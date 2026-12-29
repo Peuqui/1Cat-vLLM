@@ -598,7 +598,7 @@ pub struct SharedDFlash2Engine {
     /// True when the host only captures `MTP_DRAFT_GRAPH_BASE` (e.g. PP4 Stage-last DFlash2).
     pub draft_only_graph: bool,
     /// Destinations of the draft rounds the reply thread has not read yet.
-    pub(crate) draft_d2h_ring: std::sync::Arc<crate::deepseek_v41::DraftD2hRing>,
+    pub(crate) draft_d2h_ring: std::sync::Arc<super::DraftD2hRing>,
     pub(crate) ev_draft_compute: Event,
     pub(crate) ev_prev_draft_d2h: Event,
     pub(crate) has_prev_draft_d2h: bool,

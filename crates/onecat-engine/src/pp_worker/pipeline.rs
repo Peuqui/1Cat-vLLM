@@ -5,20 +5,20 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use onecat_models::StepInput;
-use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K};
+use onecat_models::{StepInput, VERIFY_REJECTED};
 
-use super::adaptive_verify::{DSPARK_MAX_CONCURRENCY, PrefetchedVerifyResult};
-use super::coordinator::{PpCoordinator, is_dsv41_eos};
+use super::adaptive_verify::{PrefetchedVerifyResult, draft_block_of};
+use super::coordinator::PpCoordinator;
 use super::radix_sync::{
     StandardReassembled, plan_micro_batches, reassemble_standard_with_logprobs,
 };
 use super::wire::{
-    PpStepWire, PpWireFrame, STEP_LOOP_OP_FLUSH_B, STEP_MODE_STANDARD, STEP_MODE_VERIFY6_DSPARK,
-    StageStepReply, TAG_STEP, TAG_TOKENS, read_frame, write_frame,
+    PpStepWire, PpWireFrame, STEP_LOOP_OP_FLUSH_B, STEP_MODE_PREFILL_SPEC, STEP_MODE_STANDARD,
+    STEP_MODE_VERIFY_SPEC, StageStepReply, TAG_STEP, write_frame,
 };
 
-pub(super) type VerifyReplyTuple = (u32, Vec<i32>, Vec<i32>, Vec<i32>);
+/// Accepted counts, accepted tokens and new drafts of a verify micro-batch.
+pub(super) type VerifyReplyTuple = (Vec<i32>, Vec<i32>, Vec<i32>);
 
 impl PpCoordinator {
     pub(super) fn build_decode_subset_step(
@@ -197,6 +197,57 @@ impl PpCoordinator {
         }
     }
 
+    /// Keeps the drafts a step returned with its tokens for the next verify of its sequences.
+    pub(super) fn keep_first_drafts(&mut self, input: &StepInput, tokens: &[i32], drafts: &[i32]) {
+        let draft_block = self.spec_verify_k().saturating_sub(1);
+        let b = input.num_seqs as usize;
+        for (s, &token) in tokens.iter().enumerate().take(b) {
+            let slot = input.state_slots[s];
+            if slot < 0 || (slot as usize) >= self.spec_slots.len() {
+                continue;
+            }
+            let Some(block) = draft_block_of(drafts, b, draft_block, s) else {
+                break;
+            };
+            let end = input.query_start_loc[s + 1] as usize;
+            let last_pos = if end > 0 { input.positions[end - 1] } else { 0 };
+            self.spec_slots[slot as usize].pending_drafts =
+                Some((last_pos + 1, token, block.to_vec()));
+        }
+    }
+
+    /// Whether a decode step of the sequence can end with new drafts: the drafter's context has
+    /// taken every step before it, and the next verify still fits the context.
+    pub(super) fn can_draft_again(&self, slot: i32, pos: i32) -> bool {
+        let Some(spec) = &self.spec else {
+            return false;
+        };
+        let profile = spec.profile();
+        profile.context_of_every_step()
+            && slot >= 0
+            && (slot as usize) < self.spec_slots.len()
+            && pos + 1 + (profile.draft_block() as i32) < self.graph_max_kv_len
+    }
+
+    /// One decode step of `indices`, sequences without drafts, that ends with new ones: their next
+    /// step verifies again.
+    pub(super) fn run_drafting_decode(
+        &mut self,
+        step: &PpStepWire,
+        indices: &[usize],
+        include_resets: bool,
+    ) -> Result<Vec<i32>> {
+        let sub = self.build_decode_subset_step(step, indices, include_resets);
+        let frame = self.next_frame(sub, STEP_MODE_PREFILL_SPEC, 0);
+        match self.dispatch_frame(Arc::clone(&frame))? {
+            StageStepReply::PrefillSpec { tokens, drafts, .. } => {
+                self.keep_first_drafts(&frame.step.input, &tokens, &drafts);
+                Ok(tokens)
+            }
+            other => bail!("unexpected reply {other:?} for a drafting decode step"),
+        }
+    }
+
     /// Runs concurrent decode requests (`C >= 4`, `pp_size > 1`) as
     /// `num_mb = C.min(pp_size.min(4))` balanced pipelined micro-batches across all PP
     /// stages simultaneously, reassembling sampled tokens in strict original sequence order.
@@ -235,21 +286,10 @@ impl PpCoordinator {
 
         // Collect tagged replies from final PP stage and reassemble in strict original seq order.
         let mut replies = Vec::with_capacity(actual_mbs);
-        let last_sock = self
-            .peer_streams
-            .last_mut()
-            .ok_or_else(|| anyhow::anyhow!("PP coordinator has no downstream stage"))?;
-        for mb_idx in 0..actual_mbs {
-            let (tag, reply) = read_frame(last_sock).with_context(|| {
-                format!("failed reading pipelined TAG_TOKENS for micro-batch {mb_idx}")
-            })?;
-            if tag != TAG_TOKENS {
-                bail!("expected TAG_TOKENS from final PP stage, got tag {tag}");
-            }
-            let (reply_mb_id, decoded) = StageStepReply::decode_tagged(&reply)?;
-            match decoded {
+        for slice in &slices {
+            match self.read_reply(slice.micro_batch_id)? {
                 StageStepReply::Standard { tokens, logprobs } => {
-                    replies.push((reply_mb_id, tokens, logprobs));
+                    replies.push((slice.micro_batch_id, tokens, logprobs));
                 }
                 other => bail!("unexpected reply variant {other:?} in pipelined standard decode"),
             }
@@ -265,7 +305,7 @@ impl PpCoordinator {
         self.loop_b_pending = false;
         let frame = Arc::new(PpWireFrame {
             step: PpStepWire::empty_flush(),
-            mode: STEP_MODE_VERIFY6_DSPARK | STEP_LOOP_OP_FLUSH_B,
+            mode: STEP_MODE_VERIFY_SPEC | STEP_LOOP_OP_FLUSH_B,
             micro_batch_id: 0,
             commit_slots: Vec::new(),
             commit_accept_idx: Vec::new(),
@@ -296,75 +336,72 @@ impl PpCoordinator {
     }
 
     pub(super) fn read_mixed_standard(&mut self, count: usize) -> Result<StageStepReply> {
-        let sock = self
-            .peer_streams
-            .last_mut()
-            .ok_or_else(|| anyhow::anyhow!("missing final PP stage"))?;
-        let (tag, data) = read_frame(sock).context("reading mixed decode reply")?;
-        if tag != TAG_TOKENS {
-            bail!("expected mixed decode tokens, got tag {tag}");
-        }
-        let (id, reply) = StageStepReply::decode_tagged(&data)?;
-        if id != 0
-            || !matches!(&reply, StageStepReply::Standard { tokens, .. } if tokens.len() == count)
-        {
-            bail!("unexpected mixed decode reply id or token count");
+        let reply = self.read_reply(0)?;
+        if !matches!(&reply, StageStepReply::Standard { tokens, .. } if tokens.len() == count) {
+            bail!("unexpected mixed decode reply token count");
         }
         Ok(reply)
     }
 
-    pub(super) fn read_verify_reply(&mut self) -> Result<VerifyReplyTuple> {
-        let last_sock = self
-            .peer_streams
-            .last_mut()
-            .ok_or_else(|| anyhow::anyhow!("PP coordinator has no downstream stage"))?;
-        let (tag, reply) = read_frame(last_sock)
-            .context("failed reading DSpark5 verify reply from final stage")?;
-        if tag != TAG_TOKENS {
-            bail!("expected TAG_TOKENS from final PP stage, got tag {tag}");
-        }
-        let (mb_id, decoded) = StageStepReply::decode_tagged(&reply)?;
-        match decoded {
-            StageStepReply::Verify6Dspark {
+    pub(super) fn read_verify_reply(&mut self, micro_batch_id: u32) -> Result<VerifyReplyTuple> {
+        match self.read_reply(micro_batch_id)? {
+            StageStepReply::VerifySpec {
                 accepted_counts,
                 accepted_tokens,
                 new_drafts,
                 ..
-            } => Ok((mb_id, accepted_counts, accepted_tokens, new_drafts)),
-            other => bail!("unexpected reply {other:?} for DSpark5 verify step"),
+            } => Ok((accepted_counts, accepted_tokens, new_drafts)),
+            other => bail!("unexpected reply {other:?} for speculative verify step"),
         }
     }
 
+    /// Takes over or rejects the round a drain parked for `slot`; `None` when none is parked or it
+    /// is rejected. `takes` is the position and token a step continues the slot with and `None` for
+    /// a step that cannot use a verified round (grammar mask, logprobs, prefill, a reset or a
+    /// released slot). The commit goes to the stages with the next frame: all accepted tokens for a
+    /// round taken over, none for a rejected one. Until this decides, the slot's round stays
+    /// uncommitted on the stages, so every step that runs or drops the slot has to call it first.
+    pub(super) fn settle_parked_round(
+        &mut self,
+        slot: i32,
+        takes: Option<(i32, i32)>,
+    ) -> Option<PrefetchedVerifyResult> {
+        let index = usize::try_from(slot).ok()?;
+        let block_size = self.block_size;
+        let state = self.spec_slots.get_mut(index)?;
+        let round = state.prefetched_result.take()?;
+        if takes != Some((round.expected_pos, round.expected_tok)) {
+            self.maintenance.queue_commit(slot, VERIFY_REJECTED);
+            // Staged blocks past the last token the slot keeps hold nothing to copy back.
+            state.prune_unreached((round.expected_pos - 1).max(0) as usize, block_size);
+            state.pending_drafts = None;
+            return None;
+        }
+        let accepted = round.accepted_tokens.len();
+        self.maintenance.queue_commit(slot, accepted as i32 - 1);
+        self.observe_verify_round(slot, accepted, round.verify_len);
+        self.spec_rounds += 1;
+        self.spec_accepted_tokens += accepted as u64;
+        Some(round)
+    }
+
     pub(super) fn drain_in_flight(&mut self) -> Result<()> {
+        let verify_k_cap = self.spec_verify_k();
         while let Some(mb) = self.in_flight.pop_front() {
             if self.loop_b_pending && self.in_flight.is_empty() {
                 self.flush_loop_pending_b()?;
             }
-            let (reply_mb_id, accepted_counts, accepted_tokens, new_drafts) =
-                self.read_verify_reply()?;
-            if reply_mb_id != mb.micro_batch_id {
-                bail!(
-                    "in-flight verify micro_batch_id mismatch: expected {}, got {reply_mb_id}",
-                    mb.micro_batch_id
-                );
-            }
+            let (accepted_counts, accepted_tokens, new_drafts) =
+                self.read_verify_reply(mb.micro_batch_id)?;
             let vb = mb.seqs.len();
-            let verify_k = mb.verify_k.clamp(1, DSPARK_VERIFY_K);
+            let verify_k = mb.verify_k.clamp(1, verify_k_cap);
             let mut tok_off = 0usize;
             for (s_idx, seq) in mb.seqs.iter().enumerate() {
                 let acc_cnt = (accepted_counts[s_idx] as usize).clamp(1, verify_k);
                 let acc_slice = &accepted_tokens[tok_off..tok_off + acc_cnt];
                 tok_off += acc_cnt;
-
-                let drafts_arr = if new_drafts.len() == vb * DSPARK_BLOCK_SIZE {
-                    let mut d = [0i32; DSPARK_BLOCK_SIZE];
-                    d.copy_from_slice(
-                        &new_drafts[s_idx * DSPARK_BLOCK_SIZE..(s_idx + 1) * DSPARK_BLOCK_SIZE],
-                    );
-                    Some(d)
-                } else {
-                    None
-                };
+                let drafts_arr =
+                    draft_block_of(&new_drafts, vb, verify_k_cap - 1, s_idx).map(<[i32]>::to_vec);
 
                 if seq.slot >= 0 && (seq.slot as usize) < self.spec_slots.len() {
                     let st = &mut self.spec_slots[seq.slot as usize];
@@ -378,8 +415,6 @@ impl PpCoordinator {
                         verify_len: verify_k,
                     });
                 }
-                self.maintenance
-                    .queue_commit(seq.slot, (acc_cnt - 1) as i32);
             }
         }
         Ok(())
@@ -387,9 +422,9 @@ impl PpCoordinator {
 
     pub(super) fn in_flight_matches_step(&self, step: &PpStepWire) -> bool {
         let b = step.input.num_seqs as usize;
-        if !self.dspark_enabled
+        if self.spec.is_none()
             || !step.input.is_pure_decode
-            || b > DSPARK_MAX_CONCURRENCY
+            || b > self.spec_max_concurrency()
             || !step.input.reset_state_slots.is_empty()
         {
             return false;
@@ -434,10 +469,12 @@ impl PpCoordinator {
         if slot < 0 || (slot as usize) >= self.spec_slots.len() {
             return false;
         }
-        if acc_slice.iter().any(|&t| is_dsv41_eos(t)) {
+        if let Some(spec) = &self.spec
+            && acc_slice.iter().any(|&t| spec.profile().is_stop_token(t))
+        {
             return false;
         }
-        let draft_k = verify_k.clamp(1, DSPARK_VERIFY_K).saturating_sub(1);
+        let draft_k = verify_k.clamp(1, self.spec_verify_k()).saturating_sub(1);
         if next_pos + (draft_k as i32) >= self.graph_max_kv_len {
             return false;
         }
@@ -465,7 +502,7 @@ impl PpCoordinator {
         is_prelaunch: bool,
     ) -> Result<PpStepWire> {
         let vb = specs.len();
-        let vk = verify_k.clamp(1, DSPARK_VERIFY_K);
+        let vk = verify_k.clamp(1, self.spec_verify_k());
         let draft_k = vk - 1;
         let total_toks = vb * vk;
         let pure_greedy = base.is_pure_greedy();

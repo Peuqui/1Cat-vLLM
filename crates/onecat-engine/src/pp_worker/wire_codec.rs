@@ -9,7 +9,7 @@ use crate::request::{MAX_TOP_LOGPROBS, TokenLogprobInfo};
 
 use super::block_table_sync::BlockTableDelta;
 use super::wire::{
-    REPLY_STATUS_ERR, REPLY_STATUS_OK, REPLY_STATUS_PREFILL_DSPARK, REPLY_STATUS_VERIFY6_DSPARK,
+    REPLY_STATUS_ERR, REPLY_STATUS_OK, REPLY_STATUS_PREFILL_SPEC, REPLY_STATUS_VERIFY_SPEC,
 };
 use super::wire_ext::{
     StateTierOps, decode_logprobs, decode_step_extensions, encode_logprobs, encode_step_extensions,
@@ -317,7 +317,7 @@ pub(crate) enum PrefixControlDelta {
     ReleaseSeq {
         seq_id: u64,
     },
-    /// Clears Stage-3 per-slot penalty history when a slot finishes, cancels, or is preempted.
+    /// Clears the last stage's per-slot penalty history when a slot finishes, cancels, or is preempted.
     ReleaseSlot {
         slot: i32,
     },
@@ -417,7 +417,7 @@ pub(super) struct PpWireFrame {
 }
 
 impl PpWireFrame {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn encode(&self) -> Vec<u8> {
         self.encode_with_bt_deltas(None)
     }
@@ -497,7 +497,7 @@ impl PpWireFrame {
         w.buf
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn decode(buf: &[u8]) -> Result<Self> {
         Self::decode_with_bt_deltas(buf).map(|(frame, _)| frame)
     }
@@ -625,12 +625,12 @@ pub(super) enum StageStepReply {
         tokens: Vec<i32>,
         logprobs: Vec<Option<TokenLogprobInfo>>,
     },
-    PrefillDspark {
+    PrefillSpec {
         tokens: Vec<i32>,
         drafts: Vec<i32>,
         logprobs: Vec<Option<TokenLogprobInfo>>,
     },
-    Verify6Dspark {
+    VerifySpec {
         accepted_counts: Vec<i32>,
         accepted_tokens: Vec<i32>,
         new_drafts: Vec<i32>,
@@ -653,25 +653,25 @@ impl PartialEq for StageStepReply {
                 },
             ) => t1 == t2 && logprobs_bits_eq(l1, l2),
             (
-                Self::PrefillDspark {
+                Self::PrefillSpec {
                     tokens: t1,
                     drafts: d1,
                     logprobs: l1,
                 },
-                Self::PrefillDspark {
+                Self::PrefillSpec {
                     tokens: t2,
                     drafts: d2,
                     logprobs: l2,
                 },
             ) => t1 == t2 && d1 == d2 && logprobs_bits_eq(l1, l2),
             (
-                Self::Verify6Dspark {
+                Self::VerifySpec {
                     accepted_counts: c1,
                     accepted_tokens: t1,
                     new_drafts: d1,
                     logprobs: l1,
                 },
-                Self::Verify6Dspark {
+                Self::VerifySpec {
                     accepted_counts: c2,
                     accepted_tokens: t2,
                     new_drafts: d2,
@@ -684,11 +684,6 @@ impl PartialEq for StageStepReply {
 }
 
 impl StageStepReply {
-    #[allow(dead_code)]
-    pub(super) fn encode(&self) -> Vec<u8> {
-        self.encode_tagged(0)
-    }
-
     pub(super) fn encode_tagged(&self, micro_batch_id: u32) -> Vec<u8> {
         match self {
             Self::Empty => {
@@ -708,7 +703,7 @@ impl StageStepReply {
                 encode_logprobs(&mut w, logprobs);
                 w.buf
             }
-            Self::PrefillDspark {
+            Self::PrefillSpec {
                 tokens,
                 drafts,
                 logprobs,
@@ -716,14 +711,14 @@ impl StageStepReply {
                 let mut w = WireWriter::with_capacity(
                     20 + (tokens.len() + drafts.len()) * 4 + logprobs_wire_capacity(logprobs),
                 );
-                w.u8(REPLY_STATUS_PREFILL_DSPARK);
+                w.u8(REPLY_STATUS_PREFILL_SPEC);
                 w.u32(micro_batch_id);
                 w.vec_i32(tokens);
                 w.vec_i32(drafts);
                 encode_logprobs(&mut w, logprobs);
                 w.buf
             }
-            Self::Verify6Dspark {
+            Self::VerifySpec {
                 accepted_counts,
                 accepted_tokens,
                 new_drafts,
@@ -733,7 +728,7 @@ impl StageStepReply {
                     28 + (accepted_counts.len() + accepted_tokens.len() + new_drafts.len()) * 4
                         + logprobs_wire_capacity(logprobs),
                 );
-                w.u8(REPLY_STATUS_VERIFY6_DSPARK);
+                w.u8(REPLY_STATUS_VERIFY_SPEC);
                 w.u32(micro_batch_id);
                 w.vec_i32(accepted_counts);
                 w.vec_i32(accepted_tokens);
@@ -744,8 +739,13 @@ impl StageStepReply {
         }
     }
 
-    pub(super) fn decode(buf: &[u8]) -> Result<Self> {
-        Self::decode_tagged(buf).map(|(_, reply)| reply)
+    /// The frame of a stage that failed; it belongs to no micro-batch.
+    pub(super) fn encode_error(message: &str) -> Vec<u8> {
+        let mut w = WireWriter::with_capacity(8 + message.len());
+        w.u8(REPLY_STATUS_ERR);
+        w.u32(message.len() as u32);
+        w.buf.extend_from_slice(message.as_bytes());
+        w.buf
     }
 
     pub(super) fn decode_tagged(buf: &[u8]) -> Result<(u32, Self)> {
@@ -755,7 +755,7 @@ impl StageStepReply {
             let err_len = r.u32()? as usize;
             let err_bytes = r.take(err_len)?;
             let msg = String::from_utf8_lossy(err_bytes);
-            bail!("final PP stage step failed: {msg}");
+            bail!("PP stage step failed: {msg}");
         }
         let micro_batch_id = r.u32()?;
         let reply = match status {
@@ -764,22 +764,22 @@ impl StageStepReply {
                 let logprobs = decode_logprobs(&mut r)?;
                 Self::Standard { tokens, logprobs }
             }
-            REPLY_STATUS_PREFILL_DSPARK => {
+            REPLY_STATUS_PREFILL_SPEC => {
                 let tokens = r.vec_i32()?;
                 let drafts = r.vec_i32()?;
                 let logprobs = decode_logprobs(&mut r)?;
-                Self::PrefillDspark {
+                Self::PrefillSpec {
                     tokens,
                     drafts,
                     logprobs,
                 }
             }
-            REPLY_STATUS_VERIFY6_DSPARK => {
+            REPLY_STATUS_VERIFY_SPEC => {
                 let accepted_counts = r.vec_i32()?;
                 let accepted_tokens = r.vec_i32()?;
                 let new_drafts = r.vec_i32()?;
                 let logprobs = decode_logprobs(&mut r)?;
-                Self::Verify6Dspark {
+                Self::VerifySpec {
                     accepted_counts,
                     accepted_tokens,
                     new_drafts,

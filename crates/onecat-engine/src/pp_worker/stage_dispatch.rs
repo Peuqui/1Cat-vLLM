@@ -15,9 +15,10 @@ use crate::engine::host_state_slab::HostStateSlab;
 
 use super::ib_gate::PpIbSendGateShared;
 use super::ib_ring::PpIbRecvShared;
+use super::reply_collector::StageRankReply;
 use super::stage_step::execute_pp_rank_step;
 use super::stage_transport::StageTransport;
-use super::stage_worker::{StageAsyncState, StageRankInit, StageRankReply, StageSamplerBufs};
+use super::stage_worker::{StageAsyncState, StageRankInit, StageSamplerBufs};
 use super::stage_worker_init::stage_rank_init;
 use super::wire::PpWireFrame;
 use onecat_weights::SharedHostTensors;
@@ -131,7 +132,7 @@ pub(super) struct InitTraitStage<'a> {
     pub(super) tp_comm: Option<&'a Comm>,
     pub(super) dcp_comm: Option<Comm>,
     pub(super) config: &'a EngineConfig,
-    pub(super) dspark_dir: Option<&'a std::path::Path>,
+    pub(super) draft_dir: Option<&'a std::path::Path>,
     pub(super) model_cfg: &'a ModelConfig,
     pub(super) plan: &'a SM70ExecutionPlan,
     pub(super) tp_barrier: &'a Barrier,
@@ -150,7 +151,7 @@ impl PipelineStageVisitor for InitTraitStage<'_> {
             self.tp_comm,
             self.dcp_comm,
             self.config,
-            self.dspark_dir,
+            self.draft_dir,
             self.model_cfg,
             self.plan,
             self.tp_barrier,

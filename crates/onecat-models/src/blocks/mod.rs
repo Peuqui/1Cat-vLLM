@@ -7,6 +7,9 @@ pub mod dcp;
 pub mod dcp_block_copy;
 pub mod dense_ops;
 pub mod dflash2;
+mod draft_ticket;
+#[cfg(test)]
+mod draft_ticket_tests;
 pub mod embed_pool;
 pub mod gdn_pool;
 pub mod graph_runner;
@@ -45,6 +48,8 @@ pub use dflash2::{
     DFlash2Shared, PackedM8Weight, SharedDFlash2Engine, detect_dflash2_meta, df_kv_buffer_layout,
     df_kv_bytes_per_block, has_dflash2_weights, parse_dflash2_meta_slice,
 };
+pub(crate) use draft_ticket::DraftD2hRing;
+pub use draft_ticket::DraftTicket;
 pub use embed_pool::{
     PoolingStrategy, build_dummy_embed_step, decode_f32_base64, encode_f32_base64, f16_to_f32,
     l2_normalize_in_place, pool_and_normalize, pool_hidden, read_fp16_hidden_f32,

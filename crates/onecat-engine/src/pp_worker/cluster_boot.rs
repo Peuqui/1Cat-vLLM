@@ -127,7 +127,7 @@ mod tests {
             captured_buckets: Vec::new(),
             captured_verify_buckets: Vec::new(),
             captured_verify_shapes: Vec::new(),
-            has_dspark: false,
+            has_draft: false,
             boot_s: 0.0,
             pread_h2d_s: 0.0,
             broadcast_s: 0.0,
