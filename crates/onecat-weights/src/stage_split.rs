@@ -10,8 +10,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-/// What a stage packer writes next to the rank files.
-pub(crate) const STAGE_INFO_FILE: &str = "stage_info.json";
+pub(crate) use onecat_plan::STAGE_INFO_FILE;
 /// Key of the layer count of every stage, in stage order.
 pub(crate) const PP_PARTITION_KEY: &str = "pp_partition";
 

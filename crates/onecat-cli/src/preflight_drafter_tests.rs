@@ -7,33 +7,20 @@ use std::path::Path;
 
 use onecat_plan::StageLayout;
 use onecat_plan::fixtures::{glm_config_json, pp_config, rtx8000};
-use serde_json::{Value, json};
+use serde_json::json;
 
+use super::glm_tests::write_sparse_st;
 use super::tests::TmpGuard;
 use super::*;
 
 const VOCAB: usize = 154_880;
 const HIDDEN: usize = 4096;
 
-/// A safetensors file of BF16 tensors of the given shapes whose payload is a hole: the preflight
-/// reads headers only.
-fn write_sparse_st(path: &Path, tensors: &[(String, Vec<usize>)]) {
-    let mut header = serde_json::Map::new();
-    let mut end = 0usize;
-    for (name, shape) in tensors {
-        let start = end;
-        end += 2 * shape.iter().product::<usize>();
-        header.insert(
-            name.clone(),
-            json!({"dtype": "BF16", "shape": shape, "data_offsets": [start, end]}),
-        );
-    }
-    let header = serde_json::to_vec(&Value::Object(header)).unwrap();
-    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
-    bytes.extend_from_slice(&header);
-    fs::write(path, &bytes).unwrap();
-    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
-    file.set_len((bytes.len() + end) as u64).unwrap();
+fn bf16(tensors: Vec<(String, Vec<usize>)>) -> Vec<(String, &'static str, Vec<usize>)> {
+    tensors
+        .into_iter()
+        .map(|(name, shape)| (name, "BF16", shape))
+        .collect()
 }
 
 /// A drafter checkpoint of the real one's geometry.
@@ -82,7 +69,7 @@ fn write_drafter(dir: &Path) {
         add("mlp.up_proj.weight", vec![inter, HIDDEN]);
         add("mlp.down_proj.weight", vec![HIDDEN, inter]);
     }
-    write_sparse_st(&dir.join("model.safetensors"), &tensors);
+    write_sparse_st(&dir.join("model.safetensors"), &bf16(tensors));
 }
 
 /// Five stages of one card: the drafter takes room on the last one, so the layers are cut
@@ -98,10 +85,10 @@ fn every_stage_plans_with_the_drafter_checkpoint_before_packing() {
     fs::write(model.join("config.json"), config).unwrap();
     write_sparse_st(
         &model.join("model.safetensors"),
-        &[(
+        &bf16(vec![(
             "model.language_model.embed_tokens.weight".to_string(),
             vec![VOCAB, HIDDEN],
-        )],
+        )]),
     );
     write_drafter(&drafter);
     let cards = [0, 1, 2, 3, 4].map(rtx8000);

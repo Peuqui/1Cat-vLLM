@@ -186,6 +186,24 @@ fn a_glm_cache_entry_is_not_named_like_a_generic_safetensors_entry() {
     assert_ne!(name, generic.fingerprint_hex().unwrap());
 }
 
+/// An entry packed before the packer wrote the vision tower and its record in `stage_info.json`
+/// (tag `auto_glm5_v1`) is not taken for this one: a load with vision would refuse it.
+#[test]
+fn a_glm_cache_entry_of_before_the_vision_tower_is_packed_again() {
+    let sources = Sources::write("entry-v1");
+    let entry = sources.auto_pack(&sources.options(1, 1, 0));
+    let before = PackCacheKey {
+        model_path: fs::canonicalize(sources.target.dir()).unwrap(),
+        tp_size: 1,
+        pp_size: 1,
+        pp_stage: 0,
+        quant_tag: pack_tag("auto_glm5_v1", &sources.options(1, 1, 0)).unwrap(),
+        format_version: ONECW_VERSION,
+    };
+    let name = entry.file_name().unwrap().to_str().unwrap();
+    assert_ne!(name, before.fingerprint_hex().unwrap());
+}
+
 /// The space asked for an entry is what its stage's rank files hold, plus the drafter's on the
 /// last stage: not the whole checkpoint for every stage.
 #[test]
