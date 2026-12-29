@@ -388,9 +388,43 @@ enum DFlash2Backend {
     Gguf(GgufSource),
 }
 
+/// The token tables of the candidate selector, safetensors and GGUF name. A drafter may have none.
+const CODEBOOKS: [(&str, &str); 2] = [
+    (
+        "candidate_selector.predecessor_codebook",
+        "selector_predecessor.weight",
+    ),
+    (
+        "candidate_selector.successor_codebook",
+        "selector_successor.weight",
+    ),
+];
+
+/// Rows of every codebook the drafter has, from the tensor headers.
+pub(crate) fn dflash2_codebook_rows(p: &Path) -> Result<Vec<usize>> {
+    let r = DFlash2Reader::open(p)?;
+    CODEBOOKS
+        .iter()
+        .filter(|(st, gg)| r.has_pair(st, gg))
+        .map(|(st, gg)| {
+            r.shape(st, gg)?
+                .first()
+                .copied()
+                .with_context(|| format!("codebook '{st}' of the drafter is a scalar"))
+        })
+        .collect()
+}
+
+#[path = "pack_dflash2_list.rs"]
+mod list;
+pub(crate) use list::planned_dflash2_ranks;
+
 struct DFlash2Reader {
     backend: DFlash2Backend,
     spec: DFlash2Spec,
+    /// Reads zeros of the right size in place of the tensors' values, to size a pack; that takes
+    /// the memory of a pack, tensor by tensor.
+    headers_only: bool,
 }
 
 impl DFlash2Reader {
@@ -410,6 +444,7 @@ impl DFlash2Reader {
                 Ok(Self {
                     backend: DFlash2Backend::Safetensors { store, prefix },
                     spec,
+                    headers_only: false,
                 })
             }
             Some(DFlash2SourceKind::Gguf) => {
@@ -418,13 +453,29 @@ impl DFlash2Reader {
                 Ok(Self {
                     backend: DFlash2Backend::Gguf(gguf),
                     spec,
+                    headers_only: false,
                 })
             }
             None => bail!("'{}' is not a recognized DFlash2 source", path.display()),
         }
     }
 
+    fn shape(&self, st: &str, gg: &str) -> Result<Vec<usize>> {
+        let (shape, name) = match &self.backend {
+            DFlash2Backend::Safetensors { store, prefix } => {
+                let name = join_pfx(prefix, st);
+                (store.meta(&name).map(|meta| meta.shape.clone()), name)
+            }
+            DFlash2Backend::Gguf(g) => (g.meta(gg).map(|meta| meta.shape.clone()), gg.to_string()),
+        };
+        shape.with_context(|| format!("the drafter has no tensor '{name}'"))
+    }
+
     fn read_fp16(&self, st: &str, gg: &str) -> Result<(Vec<u8>, Vec<usize>)> {
+        if self.headers_only {
+            let shape = self.shape(st, gg)?;
+            return Ok((vec![0; shape.iter().product::<usize>() * 2], shape));
+        }
         match &self.backend {
             DFlash2Backend::Safetensors { store, prefix } => {
                 read_st_fp16(store, &join_pfx(prefix, st))
@@ -526,16 +577,7 @@ impl DFlash2Reader {
             let dst = format!("dflash2.layers.{d}.mlp.gate_up_proj.weight");
             emit_fused_gu_2d(ws, &dst, &g, &gs, &u, &us, tp)?;
         }
-        for (st, gg) in [
-            (
-                "candidate_selector.predecessor_codebook",
-                "selector_predecessor.weight",
-            ),
-            (
-                "candidate_selector.successor_codebook",
-                "selector_successor.weight",
-            ),
-        ] {
+        for (st, gg) in CODEBOOKS {
             if self.has_pair(st, gg) {
                 let (raw, sh) = self.read_fp16(st, gg)?;
                 emit_2d(ws, &format!("dflash2.{st}"), &raw, &sh, Shard2d::Axis0, tp)?;
@@ -673,7 +715,7 @@ fn read_gguf_fp16(g: &GgufSource, k: &str) -> Result<(Vec<u8>, Vec<usize>)> {
         .collect();
     Ok((bytes, m.shape.clone()))
 }
-fn emit_rep_raw<W: OnecwTensorSink>(
+pub(crate) fn emit_rep_raw<W: OnecwTensorSink>(
     ws: &mut [W],
     name: &str,
     data: &[u8],

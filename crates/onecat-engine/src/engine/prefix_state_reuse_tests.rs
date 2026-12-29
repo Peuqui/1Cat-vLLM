@@ -96,7 +96,7 @@ fn qwen2_dense_cfg() -> ModelConfig {
 }
 
 /// A resolved plan only supplies the scheduler sizes `build_pp_scheduler` reads.
-fn pp_plan(pd_role: PdRole) -> SM70ExecutionPlan {
+pub(crate) fn pp_plan(pd_role: PdRole) -> SM70ExecutionPlan {
     let gib = 1024u64 * 1024 * 1024;
     let device = DeviceInfo {
         device_id: 0,

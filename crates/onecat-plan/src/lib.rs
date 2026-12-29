@@ -10,13 +10,23 @@ pub mod config;
 mod config_detect;
 pub mod deepseek_layout;
 mod device_probe;
+mod draft_ring;
+#[cfg(test)]
+mod draft_row_fp16_tests;
+mod drafter_scratch;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixtures;
 mod generic_budget;
 mod glimmer_budget;
+mod glm_budget;
 mod glm_config_check;
 #[cfg(test)]
+mod glm_drafter_budget_tests;
+#[cfg(test)]
 mod glm_family_tests;
+mod glm_head_scratch;
+#[cfg(test)]
+mod glm_int8_budget_tests;
 pub mod glm_loop_config;
 mod glm_scratch;
 #[cfg(test)]
@@ -27,13 +37,22 @@ mod glm_scratch_layout_tests;
 mod glm_scratch_steps;
 #[cfg(test)]
 mod glm_scratch_steps_tests;
+#[cfg(test)]
+mod glm_step_budget_tests;
+#[cfg(test)]
+mod glm_three_stage_plan_tests;
 mod glm_tp;
+#[cfg(test)]
+mod glm_tp_budget_tests;
+#[cfg(test)]
+mod glm_tp_plan_tests;
 #[cfg(test)]
 mod glm_tp_weights_tests;
 mod glm_weights;
 mod glm_workspace;
 #[cfg(test)]
 mod glm_workspace_tests;
+mod handover_ring;
 pub mod host_kv_budget;
 mod host_resident;
 pub mod inkling2_layout;
@@ -43,6 +62,8 @@ mod layer_types;
 pub mod mistral5_config;
 pub mod model_config;
 mod nvfp4_scales;
+mod pack_manifest;
+pub use pack_manifest::{PackManifest, PackTensor};
 pub mod plan;
 mod plan_widths;
 mod pp_stages;
@@ -60,6 +81,7 @@ mod scratch_layout;
 #[cfg(test)]
 mod scratch_layout_tests;
 mod short_prompt_chunking;
+mod spec_drafter;
 mod spec_policy;
 #[cfg(test)]
 mod spec_policy_tests;
@@ -107,10 +129,11 @@ pub use glm_scratch::{
 };
 pub use glm_tp::GlmTpDims;
 pub use glm_weights::{
-    GLM_HC_SCALES, GlmPackedTensor, ONECW_TENSOR_ALIGN, glm_arena_bytes, glm_embedding_tensor,
-    glm_head_tensors, glm_layer_tensors,
+    GLM_HC_SCALES, GLM5_DRAFTER_EMBEDDING, GLM5_DRAFTER_SIDECAR, GlmPackedTensor,
+    ONECW_TENSOR_ALIGN, glm_arena_bytes, glm_embedding_tensor, glm_head_tensors, glm_layer_tensors,
 };
 pub use glm_workspace::GLM_KDA_CHUNK_MIN_WINDOW;
+pub use handover_ring::{PP_ASYNC_MAX_TOKENS, PP_RING_SLOTS, handover_ring_slot_bytes};
 pub use host_kv_budget::{
     HostKvPlan, HostKvTierMode, compact_kv_page_bytes, kv_replica_group_size,
     resolve_dflash2_draft_kv_codec, resolve_mtp_draft_kv_codec,

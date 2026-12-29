@@ -3,51 +3,17 @@
 // 1Cat-vLLM 2.3.0 — What the manifest of a `.1cw` pack says about its tensors, read without its payload.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use serde::Deserialize;
 use serde_json::Value;
 
 use crate::config::EngineConfig;
+use crate::glm_weights::{GLM5_DRAFTER_EMBEDDING, ONECW_TENSOR_ALIGN};
 use crate::host_resident::EMBED_TOKENS_TENSOR;
 use crate::model_config::ModelConfig;
+use crate::pack_manifest::{DF_META_ELEMS, PackManifest};
 use crate::qsa_index::QsaIndexer;
-
-const ONECW_MAGIC: &[u8; 8] = b"1CW00001";
-const ONECW_VERSION: u32 = 1;
-const ONECW_HEADER_BYTES: u32 = 80;
-const MAX_ONECW_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
-
-#[derive(Deserialize)]
-struct MinimalOnecwManifest {
-    #[serde(default)]
-    arena_bytes: u64,
-    #[serde(default)]
-    tp_size: usize,
-    #[serde(default)]
-    pp_size: usize,
-    #[serde(default)]
-    pp_stage: usize,
-    #[serde(default)]
-    tensors: Vec<MinimalTensorMeta>,
-}
-
-#[derive(Deserialize)]
-struct MinimalTensorMeta {
-    name: String,
-    #[serde(default)]
-    offset: u64,
-    #[serde(default)]
-    nbytes: u64,
-    #[serde(default)]
-    dtype: String,
-    #[serde(default)]
-    layout: String,
-    #[serde(default)]
-    shape: Vec<i64>,
-}
+use crate::spec_drafter::{DRAFTER_KV_PARTS, DRAFTER_LAYER_PREFIX, DraftRowProjection, dense_part};
 
 /// Resolved speculative drafter availability from `.1cw` manifests, pack metadata, model config,
 /// and sidecars.
@@ -68,6 +34,14 @@ pub(crate) struct OnecwPackProbe {
     pub(crate) tp_size: usize,
     pub(crate) pp_size: usize,
     pub(crate) pp_stage: usize,
+    /// Arena bytes of the target embedding a GLM drafter pack carries (`GLM5_DRAFTER_EMBEDDING`,
+    /// padded to the tensor alignment); 0 for a pack without one.
+    pub(crate) df_embedding_bytes: u64,
+    /// The dense FP16 tensors of each `DraftRowProjection` over the drafter's layers, in the order
+    /// of `DraftRowProjection::ALL`.
+    pub(crate) df_row_fp16: [DenseFp16Tensors; DraftRowProjection::COUNT],
+    /// Layers of the drafter whose K and whose V projection is dense FP16.
+    pub(crate) df_kv_fp16_layers: [usize; DRAFTER_KV_PARTS.len()],
     pub(crate) use_hc: bool,
     pub(crate) qsa_indexer: QsaIndexer,
     pub(crate) mtp_kv_layers: usize,
@@ -87,9 +61,30 @@ pub(crate) struct OnecwPackProbe {
     pub(crate) has_vision_weights: bool,
     /// Embedding table bytes in `arena_bytes`; `--embed-on-host` keeps them out of the arena.
     pub(crate) embed_bytes: u64,
+    /// Rank (rows of `hidden_projection`) of the DFlash2 candidate selector; 0 when the pack has no
+    /// complete selector.
+    pub(crate) df_selector_rank: usize,
+    /// The `dflash2.config_meta` tensor as `i32`s (layout of `DFlash2Meta`: layers, hidden, inter,
+    /// heads, kv heads, head dim, block, mask token, conv taps, group size, window, tap count,
+    /// tap layers ...); elements the pack does not carry are zero.
+    pub(crate) df_meta: Option<[i32; DF_META_ELEMS]>,
+}
+
+/// The dense FP16 tensors of one projection found over the layers of a drafter pack.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DenseFp16Tensors {
+    /// Layers that store the projection so.
+    pub(crate) layers: usize,
+    /// Their arena bytes, each tensor padded to the tensor alignment.
+    pub(crate) arena_bytes: u64,
 }
 
 impl OnecwPackProbe {
+    /// The probe of the pack `manifest` describes, without the sidecars of its directory.
+    pub(crate) fn from_manifest(manifest: &PackManifest) -> Self {
+        evaluate(manifest)
+    }
+
     /// Returns `true` when this `.1cw` manifest matches the configured TP/PP topology and can
     /// replace analytic weight formulas with exact `arena_bytes`.
     #[inline]
@@ -128,38 +123,22 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
     if pack_dir.as_os_str().is_empty() {
         return None;
     }
-    let mut file = fs::File::open(pack_dir.join("rank0.1cw")).ok()?;
-    let mut hdr = [0u8; 80];
-    file.read_exact(&mut hdr).ok()?;
-    if &hdr[0..8] != ONECW_MAGIC {
-        return None;
+    let manifest = PackManifest::read(&pack_dir.join("rank0.1cw"))?;
+    let mut probe = OnecwPackProbe::from_manifest(&manifest);
+    if crate::vision_switch::vision_switched_on() && manifest.tp_size > 0 {
+        let sidecar = pack_dir.join(format!("vision_tp{}/rank0.1cw", manifest.tp_size));
+        probe.vision_sidecar_bytes = PackManifest::read(&sidecar).map_or(0, |m| m.arena_bytes);
+        probe.has_vision_weights |= probe.vision_sidecar_bytes > 0;
     }
-    let version = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-    let header_bytes = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
-    if version != ONECW_VERSION || header_bytes != ONECW_HEADER_BYTES {
-        return None;
-    }
-    let manifest_offset = u64::from_le_bytes([
-        hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23],
-    ]);
-    let manifest_bytes = u64::from_le_bytes([
-        hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31],
-    ]);
-    let data_offset = u64::from_le_bytes([
-        hdr[32], hdr[33], hdr[34], hdr[35], hdr[36], hdr[37], hdr[38], hdr[39],
-    ]);
-    if manifest_bytes == 0 || manifest_bytes > MAX_ONECW_MANIFEST_BYTES {
-        return None;
-    }
-    file.seek(SeekFrom::Start(manifest_offset)).ok()?;
-    let mut buf = vec![0u8; manifest_bytes as usize];
-    file.read_exact(&mut buf).ok()?;
-    let manifest: MinimalOnecwManifest = serde_json::from_slice(&buf).ok()?;
+    Some(probe)
+}
 
+/// What a tensor list says about the pack it describes.
+fn evaluate(manifest: &PackManifest) -> OnecwPackProbe {
     let mut has_df_meta = false;
-    let mut df_meta_span: Option<(u64, u64)> = None;
     let mut has_df_fc = false;
     let mut has_sel_hp = false;
+    let mut sel_rank = 0usize;
     let mut has_sel_pred = false;
     let mut has_sel_succ = false;
     let mut has_mtp_fc = false;
@@ -179,15 +158,28 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
             || dtype.eq_ignore_ascii_case("f16")
             || dtype.eq_ignore_ascii_case("bf16")
     };
+    let mut df_embedding_bytes = 0u64;
+    let mut df_row_fp16 = [DenseFp16Tensors::default(); DraftRowProjection::COUNT];
+    let mut df_kv_fp16_layers = [0usize; DRAFTER_KV_PARTS.len()];
     for t in &manifest.tensors {
         let name = t.name.as_str();
-        match name {
-            "dflash2.meta" | "dflash2.config_meta" => {
-                has_df_meta = true;
-                if t.nbytes >= 24 && (df_meta_span.is_none() || name == "dflash2.config_meta") {
-                    df_meta_span = Some((t.offset, t.nbytes));
-                }
+        if let Some(rest) = name.strip_prefix(DRAFTER_LAYER_PREFIX)
+            && let Some((_, layer_tensor)) = rest.split_once('.')
+            && let Some(part) = dense_part(layer_tensor)
+            && t.dtype.eq_ignore_ascii_case("fp16")
+            // As the packers write a raw tensor; the loader takes no other into host RAM.
+            && (t.layout.is_empty() || t.layout.eq_ignore_ascii_case("row_major"))
+        {
+            if let Some(projection) = DraftRowProjection::of_part(part) {
+                let found = &mut df_row_fp16[projection as usize];
+                found.layers += 1;
+                found.arena_bytes += t.nbytes.next_multiple_of(ONECW_TENSOR_ALIGN);
+            } else if let Some(kv) = DRAFTER_KV_PARTS.iter().position(|&kv| kv == part) {
+                df_kv_fp16_layers[kv] += 1;
             }
+        }
+        match name {
+            "dflash2.meta" | "dflash2.config_meta" => has_df_meta = true,
             "dflash2.fc.weight" => {
                 has_df_fc = true;
                 if is_dense_f16(&t.dtype) {
@@ -200,7 +192,15 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
             "lm_head.weight" | "output.weight" if is_dense_f16(&t.dtype) => {
                 has_fp16_lm_head = true;
             }
-            "dflash2.candidate_selector.hidden_projection.weight" => has_sel_hp = true,
+            "dflash2.candidate_selector.hidden_projection.weight" => {
+                has_sel_hp = true;
+                sel_rank = t
+                    .shape
+                    .first()
+                    .copied()
+                    .and_then(|d| usize::try_from(d).ok())
+                    .unwrap_or(0);
+            }
             "dflash2.candidate_selector.predecessor_codebook" => has_sel_pred = true,
             "dflash2.candidate_selector.successor_codebook" => has_sel_succ = true,
             "mtp.fc.weight"
@@ -219,6 +219,9 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
             }
             "dspark.config_meta" => has_dspark_meta = true,
             EMBED_TOKENS_TENSOR => embed_bytes += t.nbytes,
+            GLM5_DRAFTER_EMBEDDING => {
+                df_embedding_bytes = t.nbytes.next_multiple_of(ONECW_TENSOR_ALIGN);
+            }
             "hyper_connection_mixer.hc_norm.weight" => use_hc = true,
             _ => {}
         }
@@ -260,31 +263,27 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         }
     }
     let has_dflash2 = has_df_meta && has_df_fc;
-    let (df_kv_geom, df_sliding_window) = if has_dflash2
-        && let Some((off, nbytes)) = df_meta_span
-        && let Some(pos) = data_offset.checked_add(off)
-    {
-        let read_len = (nbytes as usize).min(44);
-        let mut raw = [0u8; 44];
-        if read_len >= 24
-            && file.seek(SeekFrom::Start(pos)).is_ok()
-            && file.read_exact(&mut raw[..read_len]).is_ok()
-        {
-            let r = |i: usize| i32::from_le_bytes([raw[i], raw[i + 1], raw[i + 2], raw[i + 3]]);
-            let (layers, kv_heads, head_dim) = (r(0), r(16), r(20));
-            let geom = if layers > 0 && kv_heads > 0 && head_dim > 0 {
-                Some((layers as usize, kv_heads as usize, head_dim as usize))
-            } else {
-                None
-            };
-            let win = (read_len >= 44).then(|| r(40)).filter(|&w| w > 0);
-            (geom, win)
-        } else {
-            (None, None)
+    // Elements the pack does not carry are zero; fewer than six name no geometry.
+    let df_meta = (has_dflash2 && manifest.meta.len() >= 6).then(|| {
+        let mut meta = [0i32; DF_META_ELEMS];
+        for (value, &read) in meta.iter_mut().zip(&manifest.meta) {
+            *value = read;
         }
-    } else {
-        (None, None)
-    };
+        (meta, manifest.meta.len())
+    });
+    let df_kv_geom = df_meta.and_then(|(meta, _)| {
+        let (layers, kv_heads, head_dim) = (meta[0], meta[4], meta[5]);
+        (layers > 0 && kv_heads > 0 && head_dim > 0).then_some((
+            layers as usize,
+            kv_heads as usize,
+            head_dim as usize,
+        ))
+    });
+    let df_sliding_window = df_meta
+        .filter(|&(_, elements)| elements >= 11)
+        .map(|(meta, _)| meta[10])
+        .filter(|&window| window > 0);
+    let df_meta = df_meta.map(|(meta, _)| meta);
     let mtp_kv_layers = mtp_layer_mask.trailing_ones() as usize;
     let vision_left_out = crate::vision_switch::vision_bytes_left_out(
         manifest.tensors.iter().map(|t| (t.name.as_str(), t.nbytes)),
@@ -293,14 +292,7 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         .tensors
         .iter()
         .any(|t| crate::vision_switch::is_vision_tensor(&t.name));
-    let vision_sidecar_bytes = if crate::vision_switch::vision_switched_on() && manifest.tp_size > 0
-    {
-        probe_onecw_arena_bytes(&pack_dir.join(format!("vision_tp{}/rank0.1cw", manifest.tp_size)))
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    Some(OnecwPackProbe {
+    OnecwPackProbe {
         drafters: DrafterPresence {
             has_dflash2,
             has_dflash2_selector: has_dflash2 && has_sel_hp && has_sel_pred && has_sel_succ,
@@ -312,6 +304,9 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         tp_size: manifest.tp_size,
         pp_size: manifest.pp_size,
         pp_stage: manifest.pp_stage,
+        df_embedding_bytes,
+        df_row_fp16,
+        df_kv_fp16_layers,
         use_hc,
         qsa_indexer: QsaIndexer::from_last_layer(
             qsa_rows
@@ -325,34 +320,16 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         has_fp16_dflash2,
         df_kv_geom,
         df_sliding_window,
-        vision_sidecar_bytes,
-        has_vision_weights: (has_vision_in_manifest && vision_left_out == 0)
-            || vision_sidecar_bytes > 0,
+        vision_sidecar_bytes: 0,
+        has_vision_weights: has_vision_in_manifest && vision_left_out == 0,
+        df_selector_rank: if has_dflash2 && has_sel_hp && has_sel_pred && has_sel_succ {
+            sel_rank
+        } else {
+            0
+        },
+        df_meta,
         embed_bytes,
-    })
-}
-
-fn probe_onecw_arena_bytes(path: &Path) -> Option<u64> {
-    let mut file = fs::File::open(path).ok()?;
-    let mut hdr = [0u8; 80];
-    file.read_exact(&mut hdr).ok()?;
-    if &hdr[0..8] != ONECW_MAGIC {
-        return None;
     }
-    let manifest_offset = u64::from_le_bytes([
-        hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23],
-    ]);
-    let manifest_bytes = u64::from_le_bytes([
-        hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31],
-    ]);
-    if manifest_bytes == 0 || manifest_bytes > MAX_ONECW_MANIFEST_BYTES {
-        return None;
-    }
-    file.seek(SeekFrom::Start(manifest_offset)).ok()?;
-    let mut buf = vec![0u8; manifest_bytes as usize];
-    file.read_exact(&mut buf).ok()?;
-    let manifest: MinimalOnecwManifest = serde_json::from_slice(&buf).ok()?;
-    Some(manifest.arena_bytes)
 }
 
 pub(crate) fn probe_onecw_drafters(pack_dir: &Path) -> Option<DrafterPresence> {

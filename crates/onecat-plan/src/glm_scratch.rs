@@ -10,6 +10,7 @@
 
 use anyhow::Result;
 
+use crate::drafter_scratch::{DrafterScratchBytes, DrafterScratchSlots};
 use crate::glm_scratch_layout::{PhaseSlots, phase_requests, place_packed, place_phases};
 use crate::glm_scratch_steps::{MlpSteps, kda, mla, moe};
 use crate::glm_tp::GlmTpDims;
@@ -555,6 +556,8 @@ pub struct GlmStageScratchBytes {
     /// Scratch of the LM head's GEMM, on the last stage. As bytes: the least it needs. As slot: the
     /// whole arena, idle after the last layer (`glm_scratch_layout::HOLE_BUFFERS`).
     pub head_workspace: usize,
+    /// What the drafter works in on the last stage of a speculative run.
+    pub drafter: DrafterScratchBytes,
 }
 
 /// Phases of a stage's scratch: the groups of buffers that are alive one at a time. The layout
@@ -588,6 +591,7 @@ pub struct GlmStageScratchSlots {
     pub dense_workspace: ScratchSlot,
     pub moe: MoeScratchSlots,
     pub head_workspace: ScratchSlot,
+    pub drafter: DrafterScratchSlots,
 }
 
 /// The layout of a stage's scratch: the planner sums `layout.total()` and the runner allocates
@@ -623,6 +627,7 @@ impl GlmStageScratchBytes {
             dense_workspace,
             moe,
             head_workspace,
+            drafter,
             embedded,
         } = place_phases(self, &mut |_, name, _, _| by_name[name]);
         GlmStageScratchLayout {
@@ -638,6 +643,7 @@ impl GlmStageScratchBytes {
                 dense_workspace,
                 moe,
                 head_workspace,
+                drafter,
             },
             layout: phased.finish(),
         }
@@ -706,5 +712,6 @@ pub fn glm_stage_scratch_bytes(
         } else {
             0
         },
+        drafter: DrafterScratchBytes::default(),
     }
 }

@@ -9,6 +9,7 @@ use onecat_ops::{DeviceInfo, OnecatKvCodec};
 use serde::{Deserialize, Serialize};
 
 use crate::model_config::ModelFamily;
+use crate::pack_manifest::PackManifest;
 use crate::stage_layout::StageLayout;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +126,11 @@ pub struct EngineConfig {
     /// `false` forces fixed `mtp_steps` for historical regression benchmarks).
     #[serde(default = "default_true")]
     pub spec_dynamic: bool,
+    /// The tensor list of rank 0 of the drafter pack of a run that was given a GLM-5.3 drafter:
+    /// every stage plans with it, whether its pack holds the drafter or not. `None`: the planner
+    /// looks for the drafter pack beside the stage's pack.
+    #[serde(default)]
+    pub drafter_manifest: Option<PackManifest>,
 }
 
 impl Default for EngineConfig {
@@ -153,6 +159,7 @@ impl Default for EngineConfig {
             mtp_steps: 4,
             host_memory: HostMemory::default(),
             spec_dynamic: true,
+            drafter_manifest: None,
         }
     }
 }

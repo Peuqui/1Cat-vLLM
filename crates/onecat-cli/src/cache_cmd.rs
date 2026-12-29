@@ -8,11 +8,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use onecat_ops::{BackendInfo, DeviceInfo};
-use onecat_plan::{StageLayout, VALID_TP_WIDTHS, backend_mismatch};
+use onecat_plan::{ModelConfig, StageLayout, VALID_TP_WIDTHS, backend_mismatch};
 use onecat_weights::{
     GgufPackSidecars, HfPackOptions, OnecwHeader, PackCache, RebalanceStageRequest, SourceFormat,
     pack_gguf_to_onecw_with_sidecars, pack_hf_safetensors_with_options, rebalance_onecw_pp4,
-    refresh_gguf_tokenizer_in_pack, resolve_or_prepare_pack_dir_with_options,
+    recorded_layer_split, refresh_gguf_tokenizer_in_pack, resolve_or_prepare_pack_dir_with_options,
+    tree_file_bytes,
 };
 use serde_json::Value;
 
@@ -102,13 +103,16 @@ pub(crate) fn resolve_mtp_steps(
 }
 
 /// Resolves `(effective_model_dir, pack_dir, effective_served_name)` transparently across
-/// `.1cw` packs, raw HuggingFace Safetensors directories, and standalone `.gguf` files.
+/// `.1cw` packs, raw HuggingFace Safetensors directories, and standalone `.gguf` files. A pack made
+/// here holds the layout's own stage at that stage's width and the layers `layer_split` gives it
+/// (`None`: the packer's default split).
 pub(crate) fn resolve_model_and_pack(
     model: &Path,
     explicit_pack_dir: Option<&Path>,
     cache_dir: Option<&Path>,
     served_name: Option<String>,
     layout: &StageLayout,
+    layer_split: Option<String>,
     overlays: PackOverlayArgs,
 ) -> Result<(PathBuf, PathBuf, Option<String>)> {
     if let Some(pack_dir) = explicit_pack_dir
@@ -139,7 +143,7 @@ pub(crate) fn resolve_model_and_pack(
         tp_size: tp,
         pp_size: layout.num_stages(),
         pp_stage: layout.own_stage(),
-        layer_split: None,
+        layer_split,
         dflash2_dir: overlays.dflash2_dir,
         dspark_dir: overlays.dspark_dir,
         embed_from: overlays.embed_from,
@@ -176,6 +180,29 @@ pub(crate) fn resolve_model_and_pack(
         None
     };
     Ok((effective_model_dir, resolved_pack, effective_served_name))
+}
+
+/// `layout` with the layers of every stage as the pack at `pack_dir` records them, so the plan
+/// prices the layers the stages run. A family whose split only the pack knows (its stages recount
+/// their KV blocks from the plan's numbers for exactly these layers) cannot run from a pack without
+/// the record; for every other family the plan's split is the packer's default.
+pub(crate) fn bind_layout_to_pack(
+    layout: StageLayout,
+    pack_dir: &Path,
+    model_cfg: &ModelConfig,
+) -> Result<StageLayout> {
+    if layout.num_stages() == 1 {
+        return Ok(layout);
+    }
+    match recorded_layer_split(pack_dir)? {
+        Some(counts) => layout.with_layer_split(counts),
+        None if model_cfg.family.capabilities().pp_stage_recounts_kv => bail!(
+            "the weight pack '{}' does not record the layer split of its pipeline; pack the model \
+             again with this version",
+            pack_dir.display()
+        ),
+        None => Ok(layout),
+    }
 }
 
 pub(crate) struct PackCliArgs {
@@ -321,7 +348,7 @@ pub(crate) fn run_cache_ls(cache_dir: Option<&Path>) -> Result<()> {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let (bytes, ranks) = dir_pack_stats(&p);
+        let (bytes, ranks) = dir_pack_stats(&p)?;
         grand_total += bytes;
         let (arch, src) = read_pack_meta_info(&p);
         entries.push((name, bytes, ranks, arch, src));
@@ -380,26 +407,20 @@ pub(crate) fn run_cache_clear(cache_dir: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-fn dir_pack_stats(dir: &Path) -> (u64, usize) {
-    let mut bytes = 0u64;
+/// Bytes of a cache entry, counted as `cache clear` counts what it frees, and its rank files.
+fn dir_pack_stats(dir: &Path) -> Result<(u64, usize)> {
     let mut ranks = 0usize;
-    if let Ok(rd) = fs::read_dir(dir) {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.is_file() {
-                if let Ok(md) = p.metadata() {
-                    bytes += md.len();
-                }
-                if p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("1cw"))
-                {
-                    ranks += 1;
-                }
-            }
+    for entry in fs::read_dir(dir)? {
+        let p = entry?.path();
+        if p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("1cw"))
+        {
+            ranks += 1;
         }
     }
-    (bytes, ranks)
+    Ok((tree_file_bytes(dir)?, ranks))
 }
 
 fn read_pack_meta_info(dir: &Path) -> (String, String) {
@@ -522,6 +543,17 @@ mod tests {
             dedup_replicated: true,
             refresh_tokenizer: true,
         }
+    }
+
+    /// `cache ls` shows for an entry what `cache clear` reports as freed: the rank files and the
+    /// drafter pack in its subfolder.
+    #[test]
+    fn the_size_of_an_entry_counts_the_packs_in_its_subfolders() {
+        let entry = TempDirGuard::new("stats");
+        fs::write(entry.0.join("rank0.1cw"), [0u8; 100]).unwrap();
+        fs::create_dir(entry.0.join("dflash2")).unwrap();
+        fs::write(entry.0.join("dflash2").join("rank0.1cw"), [0u8; 40]).unwrap();
+        assert_eq!(dir_pack_stats(&entry.0).unwrap(), (140, 1));
     }
 
     #[test]
