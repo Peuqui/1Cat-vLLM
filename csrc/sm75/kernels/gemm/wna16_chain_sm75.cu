@@ -486,7 +486,8 @@ OnecatStatus launch_wna16_direct_sm75(const OnecatGemmWna16Desc* desc,
       const dim3 grid(static_cast<unsigned>(ceil_div(n_out, kTileN)), gy);
       auto* kernel = wna16_tc_qpn_sm75_kernel<B4, FS, LE8, FRAC_ZP>;
       // Chunks per loop of a warp: a whole group, or every fourth chunk of it
-      // with fewer groups than warps (FRAC_ZP only).
+      // with fewer groups than warps (FRAC_ZP only; without it such a launch
+      // runs one chunk per loop).
       const bool grouped = (eff_group & 7) == 0;
       const int loop_chunks = !grouped ? 0
                               : ng >= 4 ? eff_group >> 3
@@ -501,8 +502,11 @@ OnecatStatus launch_wna16_direct_sm75(const OnecatGemmWna16Desc* desc,
               kernel = wna16_tc_qpn_sm75_kernel<B4, FS, LE8, true, true, true>;
             }
           }
-        } else if (unroll) {
-          kernel = wna16_tc_qpn_sm75_kernel<B4, FS, LE8, true, false, true>;
+        }
+      }
+      if constexpr (kWna16TcUnrolls<B4, FS, LE8, false>) {
+        if (unroll && !(FRAC_ZP && ng < 4)) {
+          kernel = wna16_tc_qpn_sm75_kernel<B4, FS, LE8, FRAC_ZP, false, true>;
         }
       }
       kernel<<<grid, 128, 0, cu_stream>>>(

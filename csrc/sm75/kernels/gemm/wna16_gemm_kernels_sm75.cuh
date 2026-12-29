@@ -272,7 +272,7 @@ constexpr int kWna16TcUnrollBlocks =
 // under that residency; they are not unrolled by eight.
 template <bool IS_4BIT, bool FUSE_SILU, bool M_LE8, bool FEW_GROUPS>
 constexpr bool kWna16TcUnrolls =
-    !(FUSE_SILU && FEW_GROUPS);
+    !FUSE_SILU || (IS_4BIT ? !FEW_GROUPS : M_LE8);
 
 // FEW_GROUPS adds the loop for fewer groups than warps; it is an own instance
 // so that the code of the other one does not grow with it.

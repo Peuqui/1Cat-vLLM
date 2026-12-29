@@ -289,6 +289,8 @@ void test_wna16(OnecatSession sess) {
     test_wna16_case(sess, 4, 72, 1152, 576, zero, false);
     test_wna16_case(sess, 4, 72, 1152, -1, zero, false);
     test_wna16_case(sess, 8, 72, 256, 128, zero, false);
+    test_wna16_case(sess, 8, 72, 1024, 128, zero, false);
+    test_wna16_case(sess, 8, 144, 1024, 128, zero, true);
   }
 }
 
