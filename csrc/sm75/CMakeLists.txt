@@ -134,6 +134,7 @@ function(onecat_sm75_add_test target_name src_path)
 endfunction()
 
 onecat_sm75_add_test(test_abi_layout "${ONECAT_CORE_DIR}/tests/test_abi_layout.cu")
+onecat_sm75_add_test(test_qsa_topk_order "${ONECAT_CORE_DIR}/tests/test_qsa_topk_order.cu")
 onecat_sm75_add_test(test_comm_abort_rendezvous "${ONECAT_CORE_DIR}/tests/test_comm_abort_rendezvous.cu")
 onecat_sm75_add_test(test_gemm_load_code "${ONECAT_CORE_DIR}/tests/test_gemm_load_code.cu")
 onecat_sm75_add_test(test_qsa_union_plan "${ONECAT_CORE_DIR}/tests/test_qsa_union_plan.cu")

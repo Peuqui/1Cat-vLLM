@@ -208,6 +208,7 @@ onecat_add_test_if_exists(test_qsa_fused_prep_index "tests/test_qsa_fused_prep_i
 onecat_add_test_if_exists(test_qsa_index_shard "tests/test_qsa_index_shard")
 onecat_add_test_if_exists(test_qsa_union_plan "tests/test_qsa_union_plan")
 onecat_add_test_if_exists(test_qsa_decode_union "tests/test_qsa_decode_union")
+onecat_add_test_if_exists(test_qsa_topk_order "tests/test_qsa_topk_order")
 # Host-mapped group on any machine with two GPUs: the copy path only exists there.
 onecat_add_test_if_exists(test_copy_allreduce "tests/test_copy_allreduce")
 if(TEST test_copy_allreduce)
