@@ -15,8 +15,7 @@ extern "C" {
 // Family 3: Attention (RoPE FP64 Cache, KV Codecs, Flash-V100, QSA, MLA)
 // ============================================================================
 
-// Precomputes cos/sin cache in chunked FP64 to prevent 1M-context drift
-// (#1800).
+// Precomputes cos/sin cache in chunked FP64 to prevent 1M-context drift (#1800).
 OnecatStatus onecat_rope_init_fp64_cache(void* cos_sin_cache_fp32,
                                          int32_t max_position,
                                          int32_t rotary_dim, double rope_theta,
@@ -32,6 +31,12 @@ OnecatStatus onecat_rope_init_fp64_cache_ex(
     double rope_theta, double yarn_factor, int32_t yarn_original_max_position,
     OnecatStream stream);
 
+// `rows_fp32` [num_rows, rotary_dim]: row r is, bit for bit, row positions[r] of the `_ex` table above.
+OnecatStatus onecat_rope_fill_fp64_rows(
+    void* rows_fp32, const int32_t* positions, int32_t num_rows, int32_t max_position,
+    int32_t rotary_dim, double rope_theta, double yarn_factor, int32_t yarn_original_max_position,
+    OnecatStream stream);
+
 typedef struct OnecatQkNormRopeKvDesc {
   void* q;  // [num_tokens, num_q_heads, head_dim] FP16 (in-place norm+rope)
   void* k;  // [num_tokens, num_kv_heads, head_dim] FP16
@@ -43,15 +48,13 @@ typedef struct OnecatQkNormRopeKvDesc {
   const int32_t* slot_mapping;  // [num_tokens] physical slot index in KV cache
   void* k_cache;   // [num_blocks, block_size, num_kv_heads, head_dim]
   void* v_cache;   // [num_blocks, block_size, num_kv_heads, head_dim]
-  void* k_scales;  // Optional [num_blocks, block_size, num_kv_heads] FP32
-                   // (INT8/FP8 KV)
+  void* k_scales;  // Optional [num_blocks, block_size, num_kv_heads] FP32 (INT8/FP8 KV)
   void* v_scales;  // Optional [num_blocks, block_size, num_kv_heads] FP32
   int32_t num_tokens;
   int32_t num_q_heads;
   int32_t num_kv_heads;
   int32_t head_dim;
-  int32_t rotary_dim;  // <= head_dim (supports partial rotary factor, e.g. 64
-                       // of 256!)
+  int32_t rotary_dim;  // <= head_dim (partial rotary factor, e.g. 64 of 256)
   int32_t block_size;
   float rms_eps;
   bool gemma_norm;         // true for Qwen3.5/3.8/4 (1 + w)
@@ -101,8 +104,7 @@ typedef struct OnecatPagedAttnDesc {
   const void* k_scales;  // Optional FP32 per-token-head scales (for INT8 KV)
   const void* v_scales;  // Optional FP32 per-token-head scales
   const int32_t* block_table;  // [num_seqs, max_blocks_per_seq]
-  const int32_t* seq_lens;     // [num_seqs] total KV length per seq (including
-                               // current tokens)
+  const int32_t* seq_lens;     // [num_seqs] total KV length per seq (incl. current)
   const int32_t* query_start_loc;  // [num_seqs + 1] cumulative query offsets
   void* output;                    // [num_tokens, num_q_heads, head_dim] FP16
   void* workspace;                 // Scratch for Split-K / staged FP16 gather
