@@ -862,17 +862,6 @@ extern "C" OnecatStatus onecat_moe_nvfp4_grouped_forward(
     const auto layout =
         group_decode::workspace_layout(dims, desc->num_experts);
     if (desc->workspace_bytes >= layout.bytes) {
-      // These kernels load the FP8 raster only; planes read as a raster would
-      // give wrong results without any sign of it.
-      if (desc->scale_format != ONECAT_NVFP4_SCALES_FP8) {
-        onecat::detail::set_last_error(
-            "onecat_moe_nvfp4_grouped_forward: the expert-grouped decode "
-            "kernels (%d tokens) do not read scale_format %d (six-bit scale "
-            "planes) yet",
-            static_cast<int>(desc->num_tokens),
-            static_cast<int>(desc->scale_format));
-        return ONECAT_ERR_INVALID_ARG;
-      }
       return group_decode::grouped_forward(
           *desc, dims, layout,
           onecat::sm75::device_sm_count_cached(resolve_device(sess, stream)),
