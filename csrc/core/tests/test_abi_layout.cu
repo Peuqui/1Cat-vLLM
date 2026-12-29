@@ -118,8 +118,8 @@ int main() {
     return 1;
   }
 
-  if (num_structs != 175u) {
-    std::fprintf(stderr, "[FAIL] expected 175 guarded ABI structs, got %zu\n",
+  if (num_structs != 177u) {
+    std::fprintf(stderr, "[FAIL] expected 177 guarded ABI structs, got %zu\n",
                  num_structs);
     return 1;
   }
@@ -251,6 +251,17 @@ int main() {
   static_assert(sizeof(OnecatGemmFp8Qpn8StridedDpDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatCommQkvRecvSplitRmsNormDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatCommPushRmsNormF32Desc) > 0, "empty desc");
+  static_assert(offsetof(OnecatKdaRecurrentDesc, replay_lens) ==
+                        offsetof(OnecatKdaRecurrentDesc, replay_inputs) + sizeof(void*) &&
+                    offsetof(OnecatKdaRecurrentDesc, replay_sides) ==
+                        offsetof(OnecatKdaRecurrentDesc, replay_lens) + sizeof(void*),
+                "OnecatKdaRecurrentDesc: replay_inputs, replay_lens, replay_sides are consecutive");
+  static_assert(offsetof(OnecatSconvStepDesc, replay_lens) ==
+                    offsetof(OnecatSconvStepDesc, replay_inputs) + sizeof(void*),
+                "OnecatSconvStepDesc::replay_lens must follow replay_inputs");
+  static_assert(offsetof(OnecatSconvStepDesc, replay_capacity) ==
+                    offsetof(OnecatSconvStepDesc, kernel_size) + sizeof(int32_t),
+                "OnecatSconvStepDesc::replay_capacity must follow kernel_size");
 
   std::printf(
       "[PASS] test_abi_layout: verified %zu ABI structs "
