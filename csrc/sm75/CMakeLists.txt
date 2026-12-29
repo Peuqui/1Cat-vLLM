@@ -146,6 +146,7 @@ onecat_sm75_add_test(test_kda_spec "${ONECAT_CORE_DIR}/tests/test_kda_spec.cu")
 onecat_sm75_add_test(test_kda_chunk "${ONECAT_CORE_DIR}/tests/test_kda_chunk.cu")
 onecat_sm75_add_test(test_comm_abort_rendezvous "${ONECAT_CORE_DIR}/tests/test_comm_abort_rendezvous.cu")
 onecat_sm75_add_test(test_gemm_load_code "${ONECAT_CORE_DIR}/tests/test_gemm_load_code.cu")
+onecat_sm75_add_test(test_fp8_mx32 "${ONECAT_CORE_DIR}/tests/test_fp8_mx32.cu")
 
 file(GLOB ONECAT_SM75_TEST_SRCS CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_*.cu"
