@@ -5,13 +5,15 @@
 use anyhow::{Context, Result};
 use onecat_sys::ffi::{
     OnecatC2PoolNormDesc, OnecatDcpMqaKvWriteDesc, OnecatDsaIndexerPrepDesc, OnecatDtype,
-    OnecatKvBlockTransferDesc, OnecatLayerNormDesc, OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc,
-    OnecatMlaDcpInt8AttnDesc, OnecatMlaDcpLatent576AttnDesc, OnecatMlaDcpTopkCoalDesc,
-    OnecatMlaIdxHadamardPrepDesc, OnecatMlaIdxWkWprojDesc, OnecatMlaIndexInt8Desc,
-    OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaLatent576PrepDesc,
-    OnecatMlaLatentInt8Desc, OnecatMlaPrepDesc, OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc,
-    OnecatMlaTopkCausalDesc, OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc,
-    OnecatPagedLatentInt8WriteDesc, OnecatPagedLatentWriteDesc, OnecatRopeTailDesc, OnecatStream,
+    OnecatHadamard128Desc, OnecatKvBlockTransferDesc, OnecatLayerNormDesc, OnecatMlaAttnDesc,
+    OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc, OnecatMlaDcpLatent576AttnDesc,
+    OnecatMlaDcpTopkCoalDesc, OnecatMlaIdxHadamardPrepDesc, OnecatMlaIdxWkWprojDesc,
+    OnecatMlaIndexInt8Desc, OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc,
+    OnecatMlaLatent576PrepDesc, OnecatMlaLatentInt8Desc, OnecatMlaPrepDesc,
+    OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc,
+    OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc, OnecatPagedLatentInt8WriteDesc,
+    OnecatPagedLatentWriteDesc, OnecatPooledKeyDesc, OnecatPooledKeyExpandDesc, OnecatRopeTailDesc,
+    OnecatStream,
 };
 use onecat_sys::{Comm, Session, check, ffi};
 
@@ -614,5 +616,26 @@ pub fn attn_mla_latent_int8(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_attn_mla_latent_int8(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn hadamard128_fp16(desc: &OnecatHadamard128Desc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_hadamard128_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn pooled_key_update_fp16(desc: &OnecatPooledKeyDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_pooled_key_update_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn pooled_key_expand_topk(
+    desc: &OnecatPooledKeyExpandDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_pooled_key_expand_topk(desc, stream) })?;
     Ok(())
 }
