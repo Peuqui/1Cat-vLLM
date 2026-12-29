@@ -2,10 +2,11 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // Bytes of the GLM-5.3 (Glm5Next) weights in a `.1cw` pack, tensor by tensor.
 //
-// The one tensor list of a GLM-5.3 pack: whatever writes a pack has to write exactly these
-// tensors (same names, shapes, dtypes and layouts); this build has no GLM packer yet. Each tensor
-// is sized in its own format (`LinearFormat`, from the checkpoint's `quantized_layers`); the
-// writer aligns every tensor to `ONECW_TENSOR_ALIGN` bytes in the arena.
+// The one tensor list of a GLM-5.3 pack: `onecat-weights/src/pack_glm5*.rs` writes exactly these
+// tensors (same names, shapes, dtypes and layouts) and checks every layer, the head and the
+// embedding it writes against it. Each tensor is sized in its own format (`LinearFormat`, from the
+// checkpoint's `quantized_layers`); the writer aligns every tensor to `ONECW_TENSOR_ALIGN` bytes in
+// the arena.
 //
 // Sizes are those of ONE rank of a tensor-parallel stage: every tensor names its `TpSplit`
 // (`tp_split.rs`) and is sized from the slice a rank holds; width 1 is the whole tensor.
@@ -426,6 +427,14 @@ pub fn glm_layer_tensors(
     }
     Ok(t.out)
 }
+
+/// Name of the target's embedding table inside the drafter pack: the checkpoint's own
+/// `embed_tokens`, in FP16, for the drafter's anchor and mask rows.
+pub const GLM5_DRAFTER_EMBEDDING: &str = "dflash2.target_embed_tokens.weight";
+
+/// Directory name of the GLM drafter pack, inside the last stage's pack or beside the stage packs
+/// (`onecat pack` and the auto-pack write it there).
+pub const GLM5_DRAFTER_SIDECAR: &str = "dflash2";
 
 /// The token embedding of the first stage's pack (FP16, `[vocab, hidden]`).
 pub fn glm_embedding_tensor(cfg: &ModelConfig) -> GlmPackedTensor {

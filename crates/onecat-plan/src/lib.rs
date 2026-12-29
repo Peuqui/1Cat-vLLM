@@ -88,6 +88,7 @@ pub use backend::{
 pub use capabilities::ModelCapabilities;
 pub use capacity::{VISION_WORKSPACE_HEADROOM_BYTES, post_kv_aux_headroom_bytes};
 pub use config::{EngineConfig, HostMemory, KvCodecKind};
+pub use config_detect::detect_family;
 pub use deepseek_layout::{
     dsv41_compress_ratio, dsv41_default_pp_split, dsv41_is_kv_source, dsv41_kv_source_of,
     dsv41_pp_layout_problem, dsv41_stage_comp_cache_ratios,
@@ -106,8 +107,8 @@ pub use glm_scratch::{
 };
 pub use glm_tp::GlmTpDims;
 pub use glm_weights::{
-    GlmPackedTensor, ONECW_TENSOR_ALIGN, glm_arena_bytes, glm_embedding_tensor, glm_head_tensors,
-    glm_layer_tensors,
+    GLM5_DRAFTER_EMBEDDING, GLM5_DRAFTER_SIDECAR, GlmPackedTensor, ONECW_TENSOR_ALIGN,
+    glm_arena_bytes, glm_embedding_tensor, glm_head_tensors, glm_layer_tensors,
 };
 pub use glm_workspace::GLM_KDA_CHUNK_MIN_WINDOW;
 pub use host_kv_budget::{

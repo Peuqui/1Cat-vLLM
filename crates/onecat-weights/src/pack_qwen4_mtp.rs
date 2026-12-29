@@ -420,7 +420,7 @@ pub(crate) fn emit_mtp_sharded(
             QWEN4_EXPERT_SCALES,
         )?;
         write_ranks_parallel(writers, |r, w| {
-            write_moe_payload_for_rank(w, &mlp_payload, r)
+            write_moe_payload_for_rank(w, &mlp_payload, r, false)
         })?;
 
         let sh_g = format!("{lp}.mlp.shared_expert.gate_proj.weight");

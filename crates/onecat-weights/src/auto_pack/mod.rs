@@ -12,7 +12,7 @@ use onecat_plan::StageLayout;
 use serde_json::json;
 use tracing::info;
 
-use crate::cache::{PackCache, PackCacheKey, pack_tag};
+use crate::cache::{PackCache, PackCacheKey, pack_tag, source_weight_bytes};
 use crate::format::ONECW_VERSION;
 use crate::gguf_pack::GgufPackSidecars;
 use crate::hf_linear::RankCtx;
@@ -26,9 +26,12 @@ use crate::safetensors::SafetensorsSource;
 use crate::source::{SourceFormat, WeightSource};
 
 mod detect;
+mod entry;
 mod pack;
 
 use detect::{build_hf_spec, dispatch_specialized_family, is_reusable};
+pub(crate) use entry::entry_weight_bytes;
+use entry::{base_cache_tag, entry_key_options, entry_options, pack_safetensors_entry};
 use pack::{create_hf_writer, emit_hf_replicated_phase, emit_hf_sharded_phase, pack_hf_rank};
 
 /// Extended options for pure-Rust HuggingFace Safetensors -> `.1cw` packing across all families.
@@ -153,18 +156,14 @@ pub fn resolve_or_prepare_pack_dir_with_options(
     } else {
         model_path
     };
-    let base_tag = match fmt {
-        SourceFormat::Safetensors if detect_wna16_config(cfg_dir)?.is_some() => "auto_v21_wna16",
-        SourceFormat::Safetensors => "auto_v2_st",
-        SourceFormat::Gguf => "auto_v22_gguf",
-        SourceFormat::Onecw => unreachable!(),
-    };
+    let opts = &*entry_options(fmt, cfg_dir, opts)?;
+    let base_tag = base_cache_tag(fmt, cfg_dir)?;
     let key = PackCacheKey {
         model_path: canonical_model,
         tp_size: u32::try_from(tp_size)?,
         pp_size: u32::try_from(pp_size)?,
         pp_stage: u32::try_from(pp_stage)?,
-        quant_tag: pack_tag(base_tag, opts)?,
+        quant_tag: pack_tag(base_tag, &*entry_key_options(cfg_dir, opts)?)?,
         format_version: ONECW_VERSION,
     };
 
@@ -175,14 +174,19 @@ pub fn resolve_or_prepare_pack_dir_with_options(
         return Ok(hit);
     }
 
-    let _lock = cache.acquire_lock(&key)?;
+    let lock = cache.acquire_lock(&key)?;
     if let Some(hit) = cache.lookup(&key)?
         && is_reusable(&hit, fmt)
     {
         info!(pack_dir = %hit.display(), format = fmt.as_str(), tp = tp_size, "cache HIT after lock: reusing pre-packed .1cw weights");
         return Ok(hit);
     }
-    cache.check_disk_space(model_path)?;
+    // Before the space check: what an aborted run of this key left is removed here.
+    let staging = cache.begin_write(&lock)?;
+    cache.check_disk_space(match fmt {
+        SourceFormat::Safetensors => entry_weight_bytes(model_path, opts)?,
+        _ => source_weight_bytes(model_path),
+    })?;
     eprintln!(
         "[onecat auto-pack] stage=packing progress=5% model={} format={} tp={} cache={}",
         model_path.display(),
@@ -190,11 +194,8 @@ pub fn resolve_or_prepare_pack_dir_with_options(
         tp_size,
         cache.root().display()
     );
-    let staging = cache.begin_write(&key)?;
     let summary = match fmt {
-        SourceFormat::Safetensors => {
-            pack_hf_safetensors_with_options(model_path, staging.path(), opts)?
-        }
+        SourceFormat::Safetensors => pack_safetensors_entry(model_path, staging.path(), opts)?,
         SourceFormat::Gguf => crate::gguf_pack::pack_gguf_to_onecw_with_sidecars(
             model_path,
             staging.path(),
