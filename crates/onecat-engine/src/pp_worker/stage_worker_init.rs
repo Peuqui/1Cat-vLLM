@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — PP Stage Rank Initialization, Weight Loading & CUDA Graph Capture.
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
@@ -32,8 +33,8 @@ pub(super) fn reset_graph_abort(graph_abort: &AtomicBool, ranks: &Barrier) {
     ranks.wait();
 }
 
-/// Loads one rank's weights and builds its stage runner with `build`; returns the runner and the
-/// load timings.
+/// Loads one rank's weights and builds its stage runner with `build`; returns the runner, the load
+/// timings and the decoder layers the weights hold.
 #[allow(clippy::too_many_arguments)]
 fn load_stage_runner<R: PipelineStage>(
     sess: &Session,
@@ -46,7 +47,7 @@ fn load_stage_runner<R: PipelineStage>(
     world_size: usize,
     host_shared: &Arc<SharedHostTensors>,
     build: StageBuilder<R>,
-) -> Result<(R, LoadTimings)> {
+) -> Result<(R, LoadTimings, Range<usize>)> {
     let load_opts = LoadOptions {
         loader_threads: config.loader_threads,
         repack_qpn2: config.repack_qpn2_on_load,
@@ -74,20 +75,19 @@ fn load_stage_runner<R: PipelineStage>(
     drop(_evictor);
     // The stage runs the layers its pack holds. A pack made with another `--layer-split` than the
     // plan's is the user's choice; say so, because the plan's numbers for this stage are then
-    // estimates.
-    if let Some(stages) = &plan.pp_stages {
-        let held = arena.layer_range()?;
-        if let StageLayers::Differs { planned } =
+    // estimates. Stage 0 checks that the layers of all stages make up the model.
+    let held = arena.layer_range()?;
+    if let Some(stages) = &plan.pp_stages
+        && let StageLayers::Differs { planned } =
             stages.check_stage_layers(config.pp_stage(), &held)?
-        {
-            warn!(
-                stage = config.pp_stage(),
-                held = ?held,
-                planned = ?planned,
-                "the weight pack holds other layers than the plan's split {} gives this stage; running the pack's layers",
-                stages.layer_split()
-            );
-        }
+    {
+        warn!(
+            stage = config.pp_stage(),
+            held = ?held,
+            planned = ?planned,
+            "the weight pack holds other layers than the plan's split {} gives this stage; running the pack's layers",
+            stages.layer_split()
+        );
     }
     let timings = arena.timings.clone();
 
@@ -97,7 +97,7 @@ fn load_stage_runner<R: PipelineStage>(
         pp_size: config.pp_size(),
     };
     let runner = build(sess, arena, model_cfg, plan, rank, stage)?;
-    Ok((runner, timings))
+    Ok((runner, timings, held))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -123,10 +123,16 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     StageTransport,
     StageRankInit,
 )> {
-    let prep_res = (|| -> Result<(R, LoadTimings, StageTransport, onecat_ops::OnecatStream)> {
+    let prep_res = (|| -> Result<(
+        R,
+        LoadTimings,
+        Range<usize>,
+        StageTransport,
+        onecat_ops::OnecatStream,
+    )> {
         sess.bind_thread()?;
         load_gemm_code(sess, sess.compute_stream())?;
-        let (mut runner, timings) = load_stage_runner(
+        let (mut runner, timings, layers) = load_stage_runner(
             sess,
             tp_comm,
             dcp_comm,
@@ -167,7 +173,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
                 model_cfg.vocab_size,
             )?;
         }
-        Ok((runner, timings, transport, stream))
+        Ok((runner, timings, layers, transport, stream))
     })();
     if prep_res.is_err() {
         graph_abort.store(true, Ordering::Release);
@@ -181,7 +187,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
             .err()
             .unwrap_or_else(|| anyhow::anyhow!("peer TP rank failed during PP stage init")));
     }
-    let (mut runner, timings, transport, stream) = prep_res?;
+    let (mut runner, timings, layers, transport, stream) = prep_res?;
     info!(
         pp_stage = config.pp_stage(),
         rank, "stage transport and comm warmup ready"
@@ -482,6 +488,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         usable_gdn_slots: runner.usable_gdn_slots(),
         num_prefix_slots: runner.num_gdn_prefix_slots(),
         l2_state_slots,
+        layers,
         graph_max_kv_len: runner.graph_max_kv_len(),
         recv_ring_info,
         pd_kv_view,
@@ -520,6 +527,7 @@ pub(super) fn build_stage_ready_report(
             .min()
             .unwrap_or(0),
         l2_state_slots: reports.iter().map(|r| r.l2_state_slots).min().unwrap_or(0),
+        layers: reports[0].layers.clone(),
         graph_max_kv_len: reports
             .iter()
             .map(|r| r.graph_max_kv_len)
