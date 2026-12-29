@@ -20,6 +20,7 @@ mod hf_linear;
 mod host_resident;
 mod host_shared;
 mod layer_range;
+mod linear_weight;
 pub mod loader;
 mod loader_checksum;
 mod loader_io;
@@ -87,6 +88,7 @@ pub use gguf_pack::{
     synthesize_gguf_tokenizer_json,
 };
 pub use host_shared::SharedHostTensors;
+pub use linear_weight::LinearWeight;
 pub use loader::{
     LoadOptions, LoadTimings, LoadedTensor, WeightArena, resolve_local_ple_sidecar_path,
     validate_local_ple_sidecar,

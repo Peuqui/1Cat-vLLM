@@ -17,7 +17,7 @@ use onecat_ops::{
 use onecat_weights::WeightArena;
 use tracing::info;
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 use super::linear::{linear_forward_fast, pack_m8_concat};
 use super::ple_lock::{lock_table_when_warm, open_shared_table};

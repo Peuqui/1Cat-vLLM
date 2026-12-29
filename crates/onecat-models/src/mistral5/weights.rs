@@ -16,8 +16,8 @@ use onecat_plan::{ModelConfig, SM70ExecutionPlan, SpecAccelPolicy};
 use onecat_weights::{LoadedTensor, WeightArena};
 use tracing::info;
 
-use crate::LinearWeight;
 use crate::blocks::{LmHeadWeight, VocabParallelEmbed, resolve_max_batch};
+use onecat_weights::LinearWeight;
 
 use super::m8_pack::pack_mistral5_static_m8;
 use super::types::{

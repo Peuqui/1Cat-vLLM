@@ -12,7 +12,7 @@ use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatStream, Session, device_free_vram,
 };
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 use super::m8_pack::{
     MIN_FREE_AFTER_STATIC_M8, estimate_static_m8_bytes, has_static_m8, pack_m8_pair,
