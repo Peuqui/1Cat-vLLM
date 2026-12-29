@@ -194,7 +194,7 @@ pub(super) fn start_compiled_engine(
     let coord_shared = Arc::clone(&shared);
     let coord_tok = Arc::clone(&tokenizer);
     let vision_bridge =
-        CompiledVisionBridge::new(info.vision_ready, &config.model_path, &config.pack_dir);
+        CompiledVisionBridge::new(info.vision_ready, &config.model_path, &config.pack_dir)?;
     let coordinator = thread::Builder::new()
         .name("onecat-compiled-dp-coord".to_owned())
         .spawn(move || {

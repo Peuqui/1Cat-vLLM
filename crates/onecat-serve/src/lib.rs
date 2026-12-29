@@ -18,6 +18,7 @@ pub mod grammar;
 mod grammar_tok;
 mod json_extract;
 pub mod lora_api;
+mod media_order;
 mod media_parse;
 pub mod media_policy;
 pub mod metrics;
@@ -61,7 +62,7 @@ pub mod vision_input;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -162,7 +163,12 @@ impl ServeState {
             .map_err(anyhow::Error::msg)?,
         );
         let parser_family = ParserFamily::detect(arch_hint, &served_name);
-        let vision_meta = VisionModelMetadata::from_model_dirs(&cfg.model_path, &cfg.pack_dir);
+        let vision_meta = VisionModelMetadata::from_model_dirs(
+            &cfg.model_path,
+            &cfg.pack_dir,
+            engine.has_vision_tower(),
+        )
+        .context("failed to resolve the vision metadata of the model")?;
         let audio_tower = match (
             ops_cfg.audio_bridge.whisper_dir.clone(),
             ops_cfg.audio_bridge.projector_dir.clone(),

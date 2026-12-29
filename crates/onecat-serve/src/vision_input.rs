@@ -14,7 +14,7 @@ use base64::Engine as _;
 use futures::future::try_join_all;
 use onecat_engine::VisionImageInput;
 use onecat_vision::{
-    RgbImage, VisionAdapterConfig, VisionModelMetadata, build_mrope_3d_positions,
+    RgbImage, VisionAdapterConfig, VisionArch, VisionModelMetadata, build_mrope_3d_positions,
     decode_base64_data_url, decode_image_bytes,
 };
 use tokio::sync::Semaphore;
@@ -38,6 +38,8 @@ mod vision_cache;
 pub(crate) mod vision_expand;
 
 pub(crate) use self::vision_expand::build_vision_cache_warm_input;
+
+const VIDEO_UNSUPPORTED: &str = "video input is not supported for this model; send pictures";
 
 pub use crate::chat_template::{
     MediaPart, VIDEO_PLACEHOLDER, VISION_PLACEHOLDER, VisionPixelBounds, extract_content_and_media,
@@ -702,6 +704,7 @@ pub async fn prepare_multimodal_prompt_async(
 pub fn validate_media_support(
     media_parts: &[MediaPart],
     has_vision_tower: bool,
+    arch: VisionArch,
     served_name: &str,
 ) -> Result<()> {
     let has_visual_media = media_parts
@@ -711,6 +714,14 @@ pub fn validate_media_support(
         bail!(
             "vision_unsupported: model '{served_name}' does not have a loaded vision tower; image/video inputs are not supported"
         );
+    }
+    // Before anything is fetched or decoded.
+    if !arch.encodes_clips()
+        && media_parts
+            .iter()
+            .any(|p| matches!(p, MediaPart::Video { .. }))
+    {
+        bail!(VIDEO_UNSUPPORTED);
     }
     Ok(())
 }
@@ -725,6 +736,7 @@ pub async fn prepare_media_prompt_async(
     validate_media_support(
         media_parts,
         state.engine.has_vision_tower(),
+        state.vision_meta.arch,
         &state.served_name,
     )?;
     let policy = &state.ops.config.media_policy;
@@ -768,3 +780,7 @@ mod picture_cache_tests;
 #[cfg(test)]
 #[path = "vision_input_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "vision_glm_tests.rs"]
+mod glm_tests;
