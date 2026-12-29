@@ -21,7 +21,7 @@ fn full_mesh_v100s(n: usize) -> Vec<DeviceInfo> {
             sm_clock_mhz: 1530,
             mem_clock_mhz: 877,
             total_vram_bytes: 32 * GIB,
-            free_vram_bytes: 31 * GIB,
+            free_vram_bytes: Some(31 * GIB),
             nvlink_peers_mask: all_bits & !(1u32 << id),
             ecc_uncorrected: 0,
             name: "Tesla V100-SXM2-32GB".to_string(),
@@ -399,7 +399,7 @@ fn sm86_tp2_nvlink_plan_and_mixed_sm_rejection() {
             sm_clock_mhz: 1695,
             mem_clock_mhz: 9751,
             total_vram_bytes: 48 * GIB,
-            free_vram_bytes: 47 * GIB,
+            free_vram_bytes: Some(47 * GIB),
             nvlink_peers_mask: 0b11 & !(1u32 << id),
             ecc_uncorrected: 0,
             name: "NVIDIA GeForce RTX 3090".to_string(),
@@ -451,7 +451,7 @@ fn sm80_a100_plan_and_mixed_sm_rejection() {
         sm_clock_mhz: 1410,
         mem_clock_mhz: 1593,
         total_vram_bytes: 80 * GIB,
-        free_vram_bytes: 79 * GIB,
+        free_vram_bytes: Some(79 * GIB),
         nvlink_peers_mask: 0,
         ecc_uncorrected: 0,
         name: "NVIDIA A100-SXM4-80GB".to_string(),
@@ -509,7 +509,7 @@ fn sm75_tp2_nvlink_plan_and_mixed_sm_rejection() {
             sm_clock_mhz: 1545,
             mem_clock_mhz: 7000,
             total_vram_bytes: 22 * GIB,
-            free_vram_bytes: 21 * GIB,
+            free_vram_bytes: Some(21 * GIB),
             nvlink_peers_mask: 0b11 & !(1u32 << id),
             ecc_uncorrected: 0,
             name: "NVIDIA GeForce RTX 2080 Ti".to_string(),
@@ -623,4 +623,19 @@ fn a_host_backed_kv_pool_leaves_its_prefix_share_to_the_states() {
         small.prefix_state.l2_host_bytes_per_rank * 2
             <= small.host_kv.prefix_hicache_bytes_per_rank
     );
+}
+
+#[test]
+fn a_card_whose_free_vram_was_not_measured_is_refused() {
+    let mut cards = full_mesh_v100s(4);
+    cards[2].free_vram_bytes = None;
+    let config = EngineConfig {
+        devices: vec![0, 1, 2, 3],
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
+        ..EngineConfig::default()
+    };
+    let err = SM70ExecutionPlan::resolve(&config, &cards, &deepseek_v41_cfg())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("free VRAM of GPU 2 was not measured"), "{err}");
 }
