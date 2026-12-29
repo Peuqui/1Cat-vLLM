@@ -15,7 +15,7 @@ pub(crate) mod mfu;
 mod pd_api;
 mod pp_loop;
 #[cfg(test)]
-mod prefix_state_reuse_tests;
+pub(crate) mod prefix_state_reuse_tests;
 mod rank_worker;
 mod rank_worker_init;
 pub(crate) mod sampler;
