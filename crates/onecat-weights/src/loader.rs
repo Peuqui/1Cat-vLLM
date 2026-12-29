@@ -136,7 +136,7 @@ impl WeightArena {
         //    host-resident tensors straight into their mapped host buffers. A host-resident tensor
         //    every rank holds alike is read once for all ranks of the process, from rank 0's file.
         let file_data_bytes = header.data_bytes as usize;
-        let layout = HostResidentLayout::resolve(&manifest, &opts.host_resident)?;
+        let layout = HostResidentLayout::resolve(&manifest, &opts.host_resident, opts.load_vision)?;
         let segments = layout.segments(manifest.file_data_offset_in_arena, file_data_bytes)?;
         // The hash checks need the manifest as the file has it: its offsets are payload positions.
         let file_manifest = manifest.clone();
@@ -161,7 +161,7 @@ impl WeightArena {
             .collect();
         layout.apply(&mut manifest);
         // A load without vision (loader_vision), on the manifest of the VRAM arena, after the host cut.
-        let skipped = SkippedRuns::drop_vision(&mut manifest, &segments, rank);
+        let skipped = SkippedRuns::drop_vision(&mut manifest, &segments, rank, opts.load_vision);
         let checks = payload_checks(&file_manifest, &manifest, &layout, header.data_bytes, &path)?;
 
         let arena_bytes = manifest.arena_bytes as usize;

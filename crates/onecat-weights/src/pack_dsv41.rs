@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use onecat_plan::{StageLayout, dsv41_default_pp_split, dsv41_pp_layout_problem};
+use onecat_plan::{STAGE_INFO_STAGE, StageLayout, dsv41_default_pp_split, dsv41_pp_layout_problem};
 use serde_json::{Value, json};
 use tracing::info;
 
@@ -561,7 +561,7 @@ pub fn pack_deepseek_v41_stage(
         "model_dir": model_dir.display().to_string(),
         "pp_size": pp,
         "tp_size": tp,
-        "pp_stage": stage,
+        STAGE_INFO_STAGE: stage,
         (PP_PARTITION_KEY): pp_counts,
         "start_layer": start_layer,
         "end_layer": end_layer,

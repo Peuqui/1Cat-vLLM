@@ -40,7 +40,7 @@ const EXPECTED_WINDOWS: [(usize, &[(i32, usize)]); 6] = [
 
 /// The buffers of a fixed size, which the order search places; the hole buffers come after them.
 fn requests_of(bytes: &GlmStageScratchBytes) -> Vec<PhaseRequest> {
-    phase_requests(bytes).sized
+    phase_requests(bytes, [Default::default(); 2]).sized
 }
 
 fn largest_first(requests: &[PhaseRequest]) -> Vec<usize> {

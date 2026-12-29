@@ -16,6 +16,7 @@ use crate::glm_scratch_steps::DENSE;
 use crate::scratch_layout::{
     PersistentScratch, PhasedScratch, ScratchPhase, ScratchSlot, ScratchSteps, scratch_aligned,
 };
+use crate::vision_workspace::{GLM_PHASE_VISION, VisionBufferSlots};
 
 /// A buffer of a phase, as a `place` method asks for it.
 pub(crate) struct PhaseRequest {
@@ -36,12 +37,15 @@ pub(crate) struct PhaseSlots {
     pub(crate) head_workspace: ScratchSlot,
     pub(crate) drafter: DrafterScratchSlots,
     pub(crate) embedded: ScratchSlot,
+    pub(crate) vision: VisionBufferSlots,
 }
 
-/// Places the buffers of the phases: the one list of which buffer lives in which phase, run once to
-/// record the requests and once to hand each block its slot.
+/// Places the buffers of the phases (the vision tower's encode buffers get the two persistent slots
+/// `GlmStageScratchBytes::layout` placed for them): the one list of which buffer lives in which
+/// phase, run once to record the requests and once to hand each block its slot.
 pub(crate) fn place_phases(
     bytes: &GlmStageScratchBytes,
+    vision_persistent: [ScratchSlot; 2],
     place: &mut dyn FnMut(ScratchPhase, &'static str, usize, ScratchSteps) -> ScratchSlot,
 ) -> PhaseSlots {
     let kda = bytes
@@ -79,6 +83,10 @@ pub(crate) fn place_phases(
         bytes.embedded,
         ScratchSteps::ALL,
     );
+    let vision = bytes.vision.place_transient(
+        &mut |name, size, steps| place(GLM_PHASE_VISION, name, size, steps),
+        vision_persistent,
+    );
     PhaseSlots {
         kda,
         mla,
@@ -88,6 +96,7 @@ pub(crate) fn place_phases(
         head_workspace,
         drafter,
         embedded,
+        vision,
     }
 }
 
@@ -101,28 +110,40 @@ pub(crate) const HOLE_BUFFERS: [&str; 3] =
 /// and the hole buffers, which are placed after them and so move none of them.
 pub(crate) struct PhaseRequests {
     pub(crate) sized: Vec<PhaseRequest>,
+    /// The vision tower's buffers, outside the order search (see `place_packed`).
+    pub(crate) declared: Vec<PhaseRequest>,
     pub(crate) holes: Vec<PhaseRequest>,
 }
 
-pub(crate) fn phase_requests(bytes: &GlmStageScratchBytes) -> PhaseRequests {
+pub(crate) fn phase_requests(
+    bytes: &GlmStageScratchBytes,
+    vision_persistent: [ScratchSlot; 2],
+) -> PhaseRequests {
     let mut requests = PhaseRequests {
         sized: Vec::new(),
+        declared: Vec::new(),
         holes: Vec::new(),
     };
-    place_phases(bytes, &mut |phase, name, bytes, steps| {
-        let request = PhaseRequest {
-            phase,
-            name,
-            bytes,
-            steps,
-        };
-        if HOLE_BUFFERS.contains(&name) {
-            requests.holes.push(request);
-        } else {
-            requests.sized.push(request);
-        }
-        ScratchSlot::default()
-    });
+    place_phases(
+        bytes,
+        vision_persistent,
+        &mut |phase, name, bytes, steps| {
+            let request = PhaseRequest {
+                phase,
+                name,
+                bytes,
+                steps,
+            };
+            if HOLE_BUFFERS.contains(&name) {
+                requests.holes.push(request);
+            } else if phase == GLM_PHASE_VISION {
+                requests.declared.push(request);
+            } else {
+                requests.sized.push(request);
+            }
+            ScratchSlot::default()
+        },
+    );
     requests
 }
 
@@ -240,14 +261,24 @@ pub(crate) fn packing_order(requests: &[PhaseRequest]) -> Vec<usize> {
 /// packed the KDA phase of the first stage into 836 MiB where its steps keep 553 MiB alive at
 /// once), then every hole buffer into the largest hole that leaves. Returns the slot of each buffer
 /// by name.
+///
+/// The vision tower's buffers keep the order the tower declares them in, after the layers': it
+/// orders them by its launches (`VisionBufferBytes::place_transient`), which packs its phase into
+/// the largest launch where largest first leaves a hole. The phases share no step, so the order
+/// between them changes no offset.
 pub(crate) fn place_packed(
     phased: &mut PhasedScratch,
     requests: PhaseRequests,
 ) -> HashMap<&'static str, ScratchSlot> {
-    let PhaseRequests { sized, holes } = requests;
+    let PhaseRequests {
+        sized,
+        declared,
+        holes,
+    } = requests;
     let order = packing_order(&sized);
-    let mut slots = HashMap::with_capacity(sized.len() + holes.len());
+    let mut slots = HashMap::with_capacity(sized.len() + declared.len() + holes.len());
     let placed = order.into_iter().map(|i| (&sized[i], false));
+    let placed = placed.chain(declared.iter().map(|request| (request, false)));
     for (request, hole) in placed.chain(holes.iter().map(|request| (request, true))) {
         let slot = if hole {
             phased.place_in_hole(request.phase, request.name, request.bytes, request.steps)

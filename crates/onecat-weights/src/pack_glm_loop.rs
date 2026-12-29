@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use onecat_plan::GlmLoopConfig;
+use onecat_plan::{GlmLoopConfig, STAGE_INFO_STAGE};
 use serde_json::{Value, json};
 use tracing::info;
 
@@ -486,7 +486,7 @@ pub fn pack_glm_loop_stage(
     let stage_info = json!({
         "family": "glm_loop",
         "pp_size": opts.pp_size,
-        "pp_stage": opts.pp_stage,
+        STAGE_INFO_STAGE: opts.pp_stage,
         "tp_size": tp,
         "layer_start": layer_start,
         "layer_end": layer_end,

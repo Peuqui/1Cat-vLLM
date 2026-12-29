@@ -2,11 +2,13 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // The buffers of a vision tower's encode and the one formula that sizes them.
 //
-// The runtime (`onecat-vision`, whose `VisionWorkspace` is a `VisionBuffers` of device views)
-// sizes every buffer by `VisionWorkspaceDims::buffer_bytes`, and a caller that places the buffers
-// itself sizes them by the same formula. The activations of the blocks' norms, QKV projection and
+// The runtime (`onecat-vision`, whose `VisionWorkspace` is a `VisionBuffers` of device views) and
+// the planner (`vision_workspace.rs`, which places them in a stage's scratch) size every buffer by
+// `VisionWorkspaceDims::buffer_bytes`. The activations of the blocks' norms, QKV projection and
 // MLP and of the gated merger are chunks of rows, so they do not grow with the image; what holds
 // the whole batch is the residual stream, q, k, v, the attention's output and the encode's output.
+
+use serde::{Deserialize, Serialize};
 
 /// Patch rows per chunk of the norms, the QKV projection and the MLP of a block: the activation
 /// buffers of those stay at this many rows however large the image is. The gated merger takes the
@@ -18,13 +20,13 @@ pub const VISION_ROWS_PER_CHUNK: usize = 4096;
 pub const VISION_BATCH_MERGED_TOKENS: usize = 4096;
 
 /// Bytes of the workspace a quantized linear `[out, inn]` is dequantized into for its GEMM: the
-/// weight in FP16.
+/// weight in FP16. The runtime asks for the linears it binds, the planner for those it reserves.
 pub const fn dequant_workspace_bytes(out: usize, inn: usize) -> usize {
     out * inn * 2
 }
 
-/// Every buffer of the encode, by role; `VisionBufferBytes` sizes them and the runtime's workspace
-/// holds device views of them.
+/// Every buffer of the encode, by role; `VisionBufferBytes` sizes them, `VisionBufferSlots` places
+/// them and the runtime's workspace holds device views of them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VisionBuffers<T> {
     pub rgb_u8: T,
@@ -75,7 +77,7 @@ pub struct VisionBuffers<T> {
 
 /// Dequantization workspaces of a tower, in bytes. The blocks and the projector never run
 /// together, and the projector's linears are far larger, so each part has its own.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisionDequantBytes {
     /// The largest quantized linear of the patch embedding and the blocks.
     pub blocks: usize,
@@ -92,6 +94,10 @@ macro_rules! vision_fields {
         impl<T> VisionBuffers<T> {
             /// The buffers' names, in the order of `fields`.
             pub const NAMES: &'static [&'static str] = &[$(stringify!($field)),+];
+            /// The names in a placement listing (`vision.<buffer>`).
+            pub const PLACEMENT_NAMES: &'static [&'static str] =
+                &[$(concat!("vision.", stringify!($field))),+];
+
             pub fn fields(&self) -> Vec<&T> {
                 vec![$(&self.$field),+]
             }
@@ -150,7 +156,7 @@ impl VisionBufferBytes {
 }
 
 /// The shape of a tower's encode, from which every buffer is sized.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisionWorkspaceDims {
     pub hidden_size: usize,
     pub intermediate_size: usize,

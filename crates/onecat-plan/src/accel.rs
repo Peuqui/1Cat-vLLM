@@ -759,3 +759,7 @@ mod tests;
 #[cfg(test)]
 #[path = "accel_spec_tests.rs"]
 mod spec_tests;
+
+#[cfg(test)]
+#[path = "accel_spec_vision_tests.rs"]
+mod spec_vision_tests;
