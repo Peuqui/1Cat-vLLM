@@ -6654,6 +6654,18 @@ crate::onecat_ffi_dispatch! {
         stream: OnecatStream,
         out_token: *mut u64,
     ) -> OnecatStatus;
+    pub fn onecat_comm_sandwich_norm_begin(
+        comm: OnecatComm,
+        desc: *const OnecatCommSandwichNormDesc,
+        residual_out: *mut c_void,
+        stream: OnecatStream,
+        out_token: *mut u64,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_sandwich_norm_finish(
+        comm: OnecatComm,
+        token: u64,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_comm_all_reduce_end(
         comm: OnecatComm,
         token: u64,
@@ -8232,6 +8244,13 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatMoeSkinnyNvfp4W2Desc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_moe_nvfp4_grouped_workspace_bytes(
+        num_tokens: i32,
+        num_experts: i32,
+        top_k: i32,
+        hidden_size: i32,
+        intermediate_size: i32,
+    ) -> usize;
     pub fn onecat_moe_nvfp4_grouped_forward(
         sess: OnecatSession,
         desc: *const OnecatMoeNvfp4GroupedDesc,
