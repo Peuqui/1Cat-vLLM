@@ -74,15 +74,7 @@ using onecat::sm75::ld_global_cs_u4;
 using onecat::sm75::resolve_device;
 using onecat::sm75::warp_reduce_sum;
 using onecat::sm75::moe_detail::apply_gated_act;
-using onecat::sm75::moe_detail::moe_nvfp4_prepack_s6_scales_sm75_kernel;
-using onecat::sm75::moe_detail::kS6ChunkGroups;
-using onecat::sm75::moe_detail::kS6StepBits;
-using onecat::sm75::moe_detail::S6GateUpChunks;
-using onecat::sm75::moe_detail::s6_reads_ahead;
-using onecat::sm75::moe_detail::nvfp4_scale_format_supported;
-using onecat::sm75::moe_detail::s6_k_cols_supported;
-using onecat::sm75::moe_detail::S6ScaleSrc;
-using onecat::sm75::moe_detail::with_s6;
+using namespace onecat::sm75::moe_detail::scale_planes;
 
 static __device__ __forceinline__ uint32_t pack_qpn2_word(uint32_t raw_w) {
   const uint32_t n0 = (raw_w >> 0) & 0x0Fu;
@@ -330,7 +322,6 @@ __global__ __launch_bounds__(128, 4) void moe_fp4_w13_direct_sm75_kernel(
     const size_t tu_s = static_cast<size_t>(tile + n_tiles_inter) *
                             (IS_MXFP4 ? g32_cnt : g16_cnt) * 32u +
                         lane;
-    // Six-bit planes of the gate and the up tile.
     [[maybe_unused]] S6ScaleSrc planes_g{}, planes_u{};
     if constexpr (S6) {
       const size_t gate_tile = static_cast<size_t>(e) * n_tiles_full + tile;
@@ -658,18 +649,11 @@ extern "C" OnecatStatus onecat_moe_nvfp4_qpn_prepack(
         static_cast<uint8_t*>(desc->dst_qscales), desc->num_experts,
         desc->n_rows, desc->k_cols);
   });
-  OnecatStatus st = check_kernel_launch("moe_nvfp4_prepack_sm75");
+  const OnecatStatus st = check_kernel_launch("moe_nvfp4_prepack_sm75");
   if (st != ONECAT_OK || desc->scale_format != ONECAT_NVFP4_SCALES_S6_PLANES) {
     return st;
   }
-  const size_t lanes =
-      static_cast<size_t>(desc->num_experts) * (desc->n_rows >> 5) * 32u;
-  moe_nvfp4_prepack_s6_scales_sm75_kernel<<<
-      static_cast<unsigned>(std::min<size_t>((lanes + 255u) / 256u, 65535u)),
-      256, 0, cu_stream>>>(static_cast<const uint8_t*>(desc->raw_scales),
-                           static_cast<uint8_t*>(desc->dst_qscales),
-                           desc->num_experts, desc->n_rows, desc->k_cols >> 4);
-  return check_kernel_launch("moe_nvfp4_prepack_s6_scales_sm75");
+  return launch_nvfp4_prepack_s6_scales(*desc, cu_stream);
 }
 
 extern "C" OnecatStatus onecat_moe_mxfp4_qpn_prepack(
