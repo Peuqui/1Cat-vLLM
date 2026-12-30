@@ -3,9 +3,9 @@
 // VRAM budget of one GLM-5.3 (Glm5Next) pipeline stage: KDA and sparse-MLA
 // layers with their weights, recurrent state, latent KV cache and indexer pools.
 //
-// The byte counts are those of the GLM layers (MLA cache, indexer cache, KDA state). The GLM
-// runner is a follow-up; `onecat-models` depends on this crate, so the formulas live here for the
-// runner to size its allocations with.
+// The byte counts are those of the GLM layers (MLA cache, indexer cache, KDA state).
+// `onecat-models` depends on this crate, so the formulas live here: the planner and the GLM runner
+// size their allocations with the same ones.
 
 use anyhow::{Result, bail};
 use onecat_ops::ssm as ops_ssm;

@@ -270,14 +270,36 @@ impl Glm5StageScratch {
         capacity: &Glm5StageCapacity,
         stream: OnecatStream,
     ) -> Result<Self> {
-        let plan = Glm5ScratchPlan::new(
+        let plan = Self::scratch_plan(spec, layers, capacity);
+        Self::from_layout(sess, &plan, plan.bytes.layout(), stream)
+    }
+
+    /// The scratch in `GlmStageScratchBytes::layout_disjoint`: no buffer shares memory with another,
+    /// the reference a stage in the shared layout must equal bit for bit.
+    #[cfg(test)]
+    pub(super) fn for_layers_disjoint(
+        sess: &Session,
+        spec: &Glm5LayerSpec,
+        layers: &GlmStageLayers,
+        capacity: &Glm5StageCapacity,
+        stream: OnecatStream,
+    ) -> Result<Self> {
+        let plan = Self::scratch_plan(spec, layers, capacity);
+        Self::from_layout(sess, &plan, plan.bytes.layout_disjoint(), stream)
+    }
+
+    fn scratch_plan(
+        spec: &Glm5LayerSpec,
+        layers: &GlmStageLayers,
+        capacity: &Glm5StageCapacity,
+    ) -> Glm5ScratchPlan {
+        Glm5ScratchPlan::new(
             spec,
             layers,
             capacity.max_tokens,
             capacity.max_context,
             capacity.owned(),
-        );
-        Self::from_layout(sess, &plan, plan.bytes.layout(), stream)
+        )
     }
 
     /// The scratch with a layout of its own choosing: the tests move buffers apart and put guards
@@ -321,6 +343,19 @@ impl Glm5StageScratch {
     /// Scratch of the LM head's GEMM: zero-sized on a stage that does not hold the last layer.
     pub fn workspace(&self) -> &Glm5Workspace {
         &self.head_workspace
+    }
+
+    /// Bytes of the one allocation, for the comparison with the planner's formula.
+    #[cfg(test)]
+    pub(super) fn allocated_bytes(&self) -> usize {
+        self.arena.allocated_bytes()
+    }
+
+    /// Sets every byte of the scratch to `value` except the streams, which carry the stage's
+    /// state from layer to layer.
+    #[cfg(test)]
+    pub(super) fn poison_except_streams(&self, value: i32, stream: OnecatStream) -> Result<()> {
+        self.arena.fill_except(&self.streams, value, stream)
     }
 
     fn layer_hc(&self) -> &super::Glm5HcScratch {

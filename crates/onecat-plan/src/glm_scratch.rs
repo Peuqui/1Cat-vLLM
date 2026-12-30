@@ -624,7 +624,8 @@ impl GlmStageScratchBytes {
     }
 
     /// The same buffers, none of them sharing memory with another: the card tests read what a block
-    /// left behind in them, which the shared layout lets a later phase overwrite.
+    /// left behind in them, which the shared layout lets a later phase overwrite, and compare the
+    /// shared layout with this one.
     pub fn layout_disjoint(&self) -> GlmStageScratchLayout {
         self.layout_of(false)
     }

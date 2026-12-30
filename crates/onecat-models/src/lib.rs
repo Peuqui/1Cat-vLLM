@@ -762,7 +762,9 @@ pub fn build_model_runner(
             let runner = GlmLoopRank::new_with_pp(sess, arena, model_cfg, plan, rank, None)?;
             Ok(Box::new(runner))
         }
-        ModelFamily::Glm5Next => bail!("GLM-5.3 has no model runner yet"),
+        ModelFamily::Glm5Next => {
+            bail!("Glm5Next runs only as a pipeline stage (`--pp`), not as a single-process rank")
+        }
         ModelFamily::Gemma4 => {
             let runner = Gemma4Rank::new(sess, arena, model_cfg, plan, rank)?;
             Ok(Box::new(runner))

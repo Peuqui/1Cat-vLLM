@@ -28,4 +28,29 @@ impl ScratchArena {
     pub fn view(&self, slot: ScratchSlot) -> Result<DeviceView> {
         self.whole.sub(slot.offset, slot.bytes)
     }
+
+    /// Bytes of the allocation.
+    #[cfg(test)]
+    pub fn allocated_bytes(&self) -> usize {
+        self.whole.len()
+    }
+
+    /// Sets every byte of the allocation to `value` except the range of `keep` (a view of this
+    /// arena), to show that nothing reads memory it did not write first.
+    #[cfg(test)]
+    pub fn fill_except(
+        &self,
+        keep: &DeviceView,
+        value: i32,
+        stream: onecat_ops::OnecatStream,
+    ) -> Result<()> {
+        let keep_start = keep.ptr().as_u64() - self.whole.ptr().as_u64();
+        let keep_end = keep_start + keep.len() as u64;
+        let fill = |view: DeviceView| {
+            onecat_ops::mem::memset_async(view.mut_ptr(), value, view.len(), stream)
+        };
+        fill(self.whole.sub(0, keep_start as usize)?)?;
+        let rest = self.whole.len() - keep_end as usize;
+        fill(self.whole.sub(keep_end as usize, rest)?)
+    }
 }

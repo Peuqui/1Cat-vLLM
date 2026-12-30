@@ -25,7 +25,7 @@ pub struct ContextCapacityBounds {
 /// formula for "does this context fit" and for the block-table entries per sequence, shared by the
 /// planner and the concurrency search; `kv_capacity_tokens` is the inverse
 /// (`(blocks - 1) * block_size`).
-pub(crate) fn blocks_for_context(tokens: usize, block_size: usize) -> usize {
+pub fn blocks_for_context(tokens: usize, block_size: usize) -> usize {
     tokens.div_ceil(block_size).saturating_add(1)
 }
 
@@ -49,7 +49,7 @@ pub(crate) fn requested_or_native_context(max_context: usize, model_cfg: &ModelC
 }
 
 /// One usable block and the reserved padding block that graph replay points idle rows at.
-pub(crate) const MIN_KV_BLOCKS: usize = 2;
+pub const MIN_KV_BLOCKS: usize = 2;
 
 /// The one formula for the KV bytes a card can still spend once its weight arena is loaded, shared
 /// by the single-process rank budget and every pipeline stage's own budget. Returns the usable

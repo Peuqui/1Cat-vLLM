@@ -4,7 +4,7 @@
 // selects. No GPU; only the selection, `build` is never called.
 
 use anyhow::Result;
-use onecat_plan::fixtures::deepseek_config;
+use onecat_plan::fixtures::{deepseek_config, glm_config};
 use onecat_plan::{ModelConfig, ModelFamily};
 
 use crate::{PipelineStage, PipelineStageVisitor, StageBuilder, visit_pipeline_stage};
@@ -24,6 +24,13 @@ impl PipelineStageVisitor for TypeName {
 fn deepseek_selects_the_deepseek_runner() -> Result<()> {
     let name = visit_pipeline_stage(&deepseek_config()?, TypeName)?;
     assert!(name.ends_with("DeepseekV41Rank"), "{name}");
+    Ok(())
+}
+
+#[test]
+fn glm_selects_the_glm_runner() -> Result<()> {
+    let name = visit_pipeline_stage(&glm_config()?, TypeName)?;
+    assert!(name.ends_with("glm5::runner::Glm5Runner"), "{name}");
     Ok(())
 }
 

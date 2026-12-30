@@ -165,6 +165,16 @@ impl Gpu<'_> {
     }
 }
 
+/// The streams `[tokens, 4, hidden]` FP32 at `src` as their bytes, for bit-for-bit comparisons.
+pub(crate) fn read_streams(
+    sess: &Session,
+    src: DevicePtr,
+    tokens: usize,
+    hidden: usize,
+) -> Result<Vec<u8>> {
+    download(sess, src, tokens * super::hc::STREAMS * hidden * 4)
+}
+
 /// The streams `[tokens, 4, hidden]` FP32 at `src`, read back on the compute stream.
 pub(crate) fn read_streams_f32(
     sess: &Session,

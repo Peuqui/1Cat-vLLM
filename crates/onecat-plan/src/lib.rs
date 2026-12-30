@@ -108,7 +108,9 @@ pub use backend::{
     resolve_backend_library, resolve_backend_library_with_env,
 };
 pub use capabilities::ModelCapabilities;
-pub use capacity::{VISION_WORKSPACE_HEADROOM_BYTES, post_kv_aux_headroom_bytes};
+pub use capacity::{
+    MIN_KV_BLOCKS, VISION_WORKSPACE_HEADROOM_BYTES, blocks_for_context, post_kv_aux_headroom_bytes,
+};
 pub use config::{EngineConfig, HostMemory, KvCodecKind};
 pub use config_detect::detect_family;
 pub use deepseek_layout::{
@@ -117,9 +119,10 @@ pub use deepseek_layout::{
 };
 pub use glm_budget::{
     GLM_KV_SCALE_GROUP, INDEXER_SCORES_BUDGET_BYTES, INDEXER_SPLIT_MIN_CONTEXT_TOKENS,
-    INDEXER_SPLIT_MIN_ROWS, check_kv_scale_width, glm_indexer_owned, glm_kv_scale_bytes,
-    glm_kv_value_bytes, indexer_ring_tokens, indexer_rows_split, indexer_score_rows,
-    mla_kv_bytes_per_block, mla_slot_bytes,
+    INDEXER_SPLIT_MIN_ROWS, check_kv_scale_width, glm_indexer_owned, glm_kv_page_bytes,
+    glm_kv_scale_bytes, glm_kv_value_bytes, glm_max_batch, glm_state_slots, glm_step_tokens,
+    indexer_ring_tokens, indexer_rows_split, indexer_score_rows, kda_replay_slot_bytes,
+    kda_slot_bytes, mla_kv_bytes_per_block, mla_slot_bytes,
 };
 pub use glm_head_scratch::{aux_taps_bytes, glm_head_scratch_bytes};
 pub use glm_loop_config::GlmLoopConfig;

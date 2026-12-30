@@ -7,6 +7,10 @@
 
 use onecat_ops::{DeviceMutPtr, DeviceView, OnecatStream, Session};
 
+#[cfg(test)]
+mod budget_on_card_tests;
+#[cfg(test)]
+mod budget_tp_tests;
 mod feed_forward;
 #[cfg(test)]
 mod feed_forward_tests;
@@ -61,6 +65,21 @@ mod mlp_tests;
 mod moe;
 #[cfg(test)]
 mod moe_tests;
+mod runner;
+#[cfg(test)]
+mod runner_batch_tests;
+#[cfg(test)]
+mod runner_graph_tests;
+mod runner_model;
+#[cfg(test)]
+mod runner_plan_tests;
+mod runner_stage;
+#[cfg(test)]
+mod runner_tests;
+#[cfg(test)]
+mod scratch_budget_tests;
+#[cfg(test)]
+mod scratch_overlap_tests;
 #[cfg(test)]
 mod single_stream_tests;
 #[cfg(test)]
@@ -87,6 +106,7 @@ pub use layer::{
 pub use mla::{Glm5MlaBatch, Glm5MlaCache, Glm5MlaLayer, Glm5MlaScratch, Glm5MlaSpec};
 pub use mlp::{Glm5GatedMlp, Glm5MlpScratch};
 pub use moe::{Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec};
+pub use runner::{Glm5Runner, Glm5RunnerConfig};
 pub use spec_state::{
     Glm5KdaReplay, KdaReplayLayer, KdaReplayPlan, KdaReplayRows, KdaReplayTracker,
 };
