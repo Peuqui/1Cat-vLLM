@@ -181,6 +181,30 @@ impl EngineConfig {
         }
     }
 
+    /// The selected cards: as many as this process's stage or all stages need, each at most once per
+    /// tensor-parallel group.
+    pub(crate) fn validated_devices(&self) -> Result<Vec<i32>> {
+        let selected_ids = self.resolved_devices();
+        if selected_ids.len() != self.tp_size() && selected_ids.len() != self.world_size() {
+            anyhow::bail!(
+                "selected devices ({:?}) count {} != local tp_size ({}) or world_size ({})",
+                selected_ids,
+                selected_ids.len(),
+                self.tp_size(),
+                self.world_size()
+            );
+        }
+
+        for group in self.tp_groups() {
+            for (i, id) in group.iter().enumerate() {
+                if group[..i].contains(id) {
+                    anyhow::bail!("duplicate GPU device {id} in TP group {group:?}");
+                }
+            }
+        }
+        Ok(selected_ids)
+    }
+
     /// The cards of every stage out of `all` when it lists the cards of all stages of a pipeline,
     /// `None` without pipeline parallelism or when `all` holds only this process's stage.
     pub(crate) fn stage_groups<'a, T>(&self, all: &'a [T]) -> Option<Vec<&'a [T]>> {

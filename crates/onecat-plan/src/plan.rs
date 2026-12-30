@@ -200,7 +200,7 @@ impl SM70ExecutionPlan {
         scheduler: SchedulerPolicyConfig,
         backend: &BackendInfo,
     ) -> Result<Self> {
-        scheduler.validate()?;
+        scheduler.validate_for_stages(config.pp_size())?;
         // Fixed before any capacity decision so every KV backend gets the same positions.
         let qwen4_rope = model_cfg.resolve_qwen4_rope(config.max_context)?;
         if config.pp_size() > 1 && !model_cfg.family.supports_pipeline_parallel() {
@@ -239,17 +239,7 @@ impl SM70ExecutionPlan {
             );
         }
 
-        let selected_ids = config.resolved_devices();
-        if selected_ids.len() != config.tp_size() && selected_ids.len() != config.world_size() {
-            bail!(
-                "selected devices ({:?}) count {} != local tp_size ({}) or world_size ({})",
-                selected_ids,
-                selected_ids.len(),
-                config.tp_size(),
-                config.world_size()
-            );
-        }
-
+        let selected_ids = config.validated_devices()?;
         let mut selected_hw = Vec::with_capacity(selected_ids.len());
         for &dev_id in &selected_ids {
             let info = hw_infos

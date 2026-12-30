@@ -7,6 +7,7 @@ mod compiled_loop;
 mod compiled_vision;
 mod host_kv_slab;
 pub(crate) mod host_state_slab;
+mod http_admission;
 mod lane_boot;
 mod lane_worker;
 mod lora;
@@ -52,6 +53,7 @@ use crate::scheduler::ContinuousScheduler;
 use crate::tokenizer::OnecatTokenizer;
 
 use self::host_kv_slab::SharedHostKvRegistry;
+pub use self::http_admission::HttpAdmissionTicket;
 pub use self::mfu::MfuCounters;
 use self::pd_api::intersect_captured_spec_ks;
 use self::rank_worker::rank_worker_main;
@@ -442,8 +444,8 @@ impl OnecatEngine {
                 active_mtp_max_batch,
                 kv_host_bytes_per_block,
                 gdn_host_bytes_per_slot,
+                l2_state_slots,
             )
-            .with_l2_state_cache(l2_state_slots)
             .with_drafter(model_cfg.family, Some(&plan.accel), split_saves)
             .with_decode_frontier_checkpoints(decode_frontier)
             .with_captured_spec_ks(captured_spec_ks);
