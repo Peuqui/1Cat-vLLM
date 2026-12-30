@@ -95,7 +95,11 @@ mod tp_split;
 mod vision_buffers;
 #[cfg(test)]
 mod vision_buffers_tests;
+mod vision_pack;
 pub mod vision_switch;
+mod vision_workspace;
+#[cfg(test)]
+mod vision_workspace_tests;
 mod vram_budget;
 
 pub use accel::{
@@ -187,5 +191,12 @@ pub use tp_split::{TpSplit, split_extent};
 pub use vision_buffers::{
     VISION_BATCH_MERGED_TOKENS, VISION_ROWS_PER_CHUNK, VisionBufferBytes, VisionBuffers,
     VisionDequantBytes, VisionWorkspaceDims, dequant_workspace_bytes,
+};
+pub use vision_pack::{
+    STAGE_INFO_FILE, STAGE_INFO_STAGE, STAGE_INFO_VISION_TOWER, VisionTowerInPack,
+    vision_tower_of_tensors,
+};
+pub use vision_workspace::{
+    GLM_PHASE_VISION, VISION_TOWER_PREFIX, VisionBufferSlots, VisionWorkspaceCapacity,
 };
 pub use vram_budget::{DEFAULT_AUTO_MAX_CONCURRENCY, format_tight_capacity_warning};

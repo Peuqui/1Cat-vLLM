@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `ONECAT_VISION=0|off|false|no`: load a model without its vision tower, for every model family.
 //!
-//! The switch is read here, once, by the `.1cw` loader. With vision off the loader drops every
-//! vision tensor from the lookup table, so each model's tower finds no weights and stays unloaded
-//! (`has_vision_tower()` is false, pictures are refused with `vision_unsupported`). Each run of
-//! the arena that holds only vision tensors (the packers write the replicated ones and the sharded
-//! ones as runs) is also left out of the GPU arena and not read from disk, so its memory goes to
-//! the KV pool.
+//! A load says whether it takes the vision tensors (`LoadOptions::load_vision`, by default the
+//! switch `vision_switched_on`). Without them the loader drops every vision tensor from the lookup
+//! table, so each model's tower finds no weights and stays unloaded (`has_vision_tower()` is
+//! false, pictures are refused with `vision_unsupported`). Each run of the arena that holds only
+//! vision tensors (the packers write the replicated ones and the sharded ones as runs) is also
+//! left out of the GPU arena and not read from disk, so its memory goes to the KV pool.
 
 use crate::format::{ONECW_TENSOR_ALIGN, OnecwManifest};
 
@@ -86,9 +86,14 @@ pub(crate) fn drop_vision(m: &mut OnecwManifest, data_bytes: u64) -> VisionDrop 
     out
 }
 
-/// `drop_vision` when `ONECAT_VISION` switches vision off (logged), else nothing.
-pub(crate) fn drop_for_load(m: &mut OnecwManifest, data_bytes: u64, rank: usize) -> VisionDrop {
-    if vision_switched_on() {
+/// `drop_vision` for a load without vision (`load_vision` false; logged), else nothing.
+pub(crate) fn drop_for_load(
+    m: &mut OnecwManifest,
+    data_bytes: u64,
+    rank: usize,
+    load_vision: bool,
+) -> VisionDrop {
+    if load_vision {
         return VisionDrop::default();
     }
     let d = drop_vision(m, data_bytes);
@@ -99,7 +104,7 @@ pub(crate) fn drop_for_load(m: &mut OnecwManifest, data_bytes: u64, rank: usize)
             tensor_gb = format_args!("{:.3}", d.tensor_bytes as f64 / 1e9),
             freed_gb = format_args!("{:.3}", d.freed as f64 / 1e9),
             runs_skipped = d.skips.len(),
-            "vision off (ONECAT_VISION): vision tensors left out of the weight arena"
+            "vision off (LoadOptions::load_vision, by default ONECAT_VISION): vision tensors left out of the weight arena"
         );
     }
     d
@@ -295,5 +300,53 @@ mod tests {
         assert!(!pack_left_vision_out(text_model));
         assert!(!pack_left_vision_out(glimmer));
         assert!(!pack_left_vision_out("not json"));
+    }
+
+    /// A load on device 0 (pick the card with `CUDA_VISIBLE_DEVICES`) takes the vision tensors
+    /// into the arena exactly when `LoadOptions::load_vision` says so; without them the arena is
+    /// smaller by their bytes.
+    #[test]
+    #[ignore = "requires SM70"]
+    fn load_rank_takes_the_vision_tensors_exactly_when_asked() -> anyhow::Result<()> {
+        use crate::loader::{LoadOptions, WeightArena};
+        use crate::stream_writer::StreamingOnecwWriter;
+
+        let dir = std::env::temp_dir().join(format!("onecat-load-vision-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("rank0.1cw");
+        let mut writer =
+            StreamingOnecwWriter::create(&path, 0, 1, 1, 1, 0, None, None, "test", false)?;
+        for (name, len) in [("visual.patch_embed.proj.weight", 1024), ("embed", 512)] {
+            writer.add_tensor(
+                name,
+                Some(&vec![7u8; len]),
+                "uint8",
+                "row_major",
+                vec![len as i64],
+                len as u64,
+                false,
+                1.0,
+                false,
+            )?;
+        }
+        writer.finish()?;
+
+        let session = onecat_ops::Session::new(0)?;
+        session.bind_thread()?;
+        let load = |load_vision| {
+            let opts = LoadOptions {
+                repack_qpn2: false,
+                load_vision,
+                ..LoadOptions::default()
+            };
+            WeightArena::load_rank(&session, None, &dir, 0, 1, &opts)
+        };
+        let with = load(true)?;
+        let without = load(false)?;
+        assert!(with.has("visual.patch_embed.proj.weight") && with.has("embed"));
+        assert!(!without.has("visual.patch_embed.proj.weight") && without.has("embed"));
+        assert_eq!(with.arena_bytes() - without.arena_bytes(), 1024);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }

@@ -169,11 +169,134 @@ pub fn glm_config_json() -> serde_json::Value {
     })
 }
 
+/// Transformer blocks of the real checkpoint's vision tower.
+pub const GLM_TOWER_BLOCKS: usize = 24;
+
+/// Arena bytes of the real checkpoint's packed vision tower (`visual.*` of stage 0, every tensor
+/// padded to the arena alignment).
+pub const GLM_TOWER_BYTES: u64 = 390_635_520;
+
 /// `vision_config` of the real GLM-5.3-Flash checkpoint (24 blocks).
 pub fn glm_vision_config_json() -> serde_json::Value {
     json!({
-        "depth": 24, "hidden_size": 1024, "intermediate_size": 4096, "num_heads": 16,
+        "depth": GLM_TOWER_BLOCKS, "hidden_size": 1024, "intermediate_size": 4096, "num_heads": 16,
         "out_hidden_size": 4096, "patch_size": 14, "projection_intermediate_size": 10240,
         "spatial_merge_size": 2, "temporal_patch_size": 2, "in_channels": 3
     })
+}
+
+/// The vision tower's workspace shape of the real GLM-5.3-Flash checkpoint (`vision_config` of
+/// `config.json` and `image_processor` of `processor_config.json`).
+pub fn glm_vision_capacity() -> Result<crate::VisionWorkspaceCapacity> {
+    let config = json!({"vision_config": glm_vision_config_json()});
+    crate::VisionWorkspaceCapacity::glm_from_json(&config, &glm_processor_config_json())
+}
+
+/// Name, element type and shape of every `model.visual.*` tensor of the real checkpoint.
+pub fn glm_vision_tower_headers() -> Vec<(String, &'static str, Vec<usize>)> {
+    let (hidden, inter, head, out, proj) = (1024, 4096, 64, 4096, 10240);
+    let mut tensors: Vec<(String, &'static str, Vec<usize>)> = Vec::new();
+    let mut add = |name: String, dtype, shape| {
+        tensors.push((format!("model.visual.{name}"), dtype, shape));
+    };
+    add(
+        "patch_embed.proj.weight".into(),
+        "BF16",
+        vec![hidden, 3, 2, 14, 14],
+    );
+    add("patch_embed.proj.bias".into(), "BF16", vec![hidden]);
+    for i in 0..GLM_TOWER_BLOCKS {
+        let b = format!("blocks.{i}");
+        for (rel, len) in [
+            ("norm1", hidden),
+            ("norm2", hidden),
+            ("attn.q_norm", head),
+            ("attn.k_norm", head),
+        ] {
+            add(format!("{b}.{rel}.weight"), "BF16", vec![len]);
+        }
+        for (rel, rows) in [("attn.qkv", 3 * hidden), ("attn.proj", hidden)] {
+            add(format!("{b}.{rel}.weight"), "F8_E4M3", vec![rows, hidden]);
+            add(
+                format!("{b}.{rel}.weight_scale"),
+                "U8",
+                vec![rows, hidden / 32],
+            );
+            add(format!("{b}.{rel}.bias"), "BF16", vec![rows]);
+        }
+        for (rel, rows, cols) in [
+            ("mlp.gate_proj", inter, hidden),
+            ("mlp.up_proj", inter, hidden),
+            ("mlp.down_proj", hidden, inter),
+        ] {
+            add(format!("{b}.{rel}.weight"), "U8", vec![rows, cols / 2]);
+            add(
+                format!("{b}.{rel}.weight_scale"),
+                "F8_E4M3",
+                vec![rows, cols / 16],
+            );
+            add(format!("{b}.{rel}.weight_scale_2"), "F32", vec![]);
+            add(format!("{b}.{rel}.bias"), "BF16", vec![rows]);
+        }
+    }
+    add("post_layernorm.weight".into(), "BF16", vec![hidden]);
+    add("downsample.weight".into(), "BF16", vec![out, hidden, 2, 2]);
+    add("downsample.bias".into(), "BF16", vec![out]);
+    for rel in ["weight", "bias"] {
+        add(
+            format!("merger.post_projection_norm.{rel}"),
+            "BF16",
+            vec![out],
+        );
+    }
+    for (rel, rows, cols) in [
+        ("merger.proj", out, out),
+        ("merger.gate_proj", proj, out),
+        ("merger.up_proj", proj, out),
+        ("merger.down_proj", out, proj),
+    ] {
+        add(format!("{rel}.weight"), "U8", vec![rows, cols / 2]);
+        add(
+            format!("{rel}.weight_scale"),
+            "F8_E4M3",
+            vec![rows, cols / 16],
+        );
+        add(format!("{rel}.weight_scale_2"), "F32", vec![]);
+    }
+    tensors
+}
+
+/// `glm_config_json` of the checkpoint with its vision tower: `vision_config` and the quantized
+/// linears of `glm_vision_tower_headers` (W4A16-NVFP4 where a `weight_scale_2` is stored, MXFP8
+/// for the other linears with scales).
+pub fn glm_config_with_tower_json() -> serde_json::Value {
+    let mut config = glm_config_json();
+    config["vision_config"] = glm_vision_config_json();
+    let headers = glm_vision_tower_headers();
+    let has = |name: String| headers.iter().any(|(tensor, _, _)| *tensor == name);
+    for (name, _, _) in &headers {
+        let Some(module) = name.strip_suffix(".weight_scale") else {
+            continue;
+        };
+        config["quantization_config"]["quantized_layers"][module] =
+            if has(format!("{module}.weight_scale_2")) {
+                json!({"quant_algo": "W4A16_NVFP4", "group_size": 16})
+            } else {
+                json!({"quant_algo": "MXFP8", "group_size": 32})
+            };
+    }
+    config
+}
+
+/// `processor_config.json` of the real checkpoint, the part the planner reads.
+pub fn glm_processor_config_json() -> serde_json::Value {
+    json!({"image_processor": {"min_image_tokens": 16, "max_image_tokens": 8000}})
+}
+
+/// `glm_config` for a checkpoint with its vision tower packed on stage 0.
+pub fn glm_config_with_tower() -> Result<ModelConfig> {
+    let mut cfg = glm_config()?;
+    cfg.vision_tower_bytes = GLM_TOWER_BYTES;
+    cfg.vision_workspace = Some(glm_vision_capacity()?);
+    Ok(cfg)
 }

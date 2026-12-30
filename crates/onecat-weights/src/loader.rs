@@ -20,7 +20,6 @@ use tracing::info;
 
 use crate::format::{ONECW_FLAG_REPLICATED_OMITTED, OnecwHeader, OnecwManifest};
 use crate::host_resident::HostResidentLayout;
-use crate::host_shared::SharedHostTensors;
 use crate::loader_io::{
     infer_wna16_group_sizes, reader_threads, repack_arena_weights, should_evict_page_cache,
 };
@@ -30,6 +29,10 @@ use crate::loader_stream::{
 };
 use crate::onecw_writer::OnecwFile;
 use crate::preflight::detect_ple_file_bytes;
+
+#[path = "loader_options.rs"]
+mod options;
+pub use options::{LoadOptions, LoadTimings};
 
 #[derive(Debug, Clone)]
 pub struct LoadedTensor {
@@ -43,60 +46,6 @@ pub struct LoadedTensor {
     pub replicated: bool,
     pub global_scale: f32,
     pub quant_group_size: i32,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct LoadTimings {
-    pub header_s: f64,
-    pub pread_h2d_s: f64,
-    pub broadcast_s: f64,
-    pub repack_s: f64,
-    pub total_load_s: f64,
-    pub file_bytes_read: u64,
-    pub arena_bytes: u64,
-    pub replicated_bytes: u64,
-    pub repacked_tensors: usize,
-}
-
-impl LoadTimings {
-    pub fn gb_per_s(&self) -> f64 {
-        if self.pread_h2d_s > 0.0 {
-            (self.file_bytes_read as f64) / 1e9 / self.pread_h2d_s
-        } else {
-            0.0
-        }
-    }
-}
-
-pub struct LoadOptions {
-    pub loader_threads: usize,
-    pub ring_slots: u32,
-    pub chunk_bytes: usize,
-    pub repack_qpn2: bool,
-    pub strict_plan: bool,
-    /// Tensors the model may give back once loaded (`WeightArena::release`).
-    pub releasable: fn(&str) -> bool,
-    /// Tensors (from `SM70ExecutionPlan::host_resident_tensors`) that stay in mapped host RAM
-    /// instead of the VRAM arena; `WeightArena::get` returns their device-visible address.
-    pub host_resident: Vec<String>,
-    /// Shared by the ranks of one process: a host-resident tensor that every rank holds alike is
-    /// pinned and read once for all of them. A load without other ranks can keep the default.
-    pub host_shared: Arc<SharedHostTensors>,
-}
-
-impl Default for LoadOptions {
-    fn default() -> Self {
-        Self {
-            loader_threads: 2,
-            ring_slots: 4,
-            chunk_bytes: 16 * 1024 * 1024, // 16 MiB per pinned ring slot
-            repack_qpn2: true,
-            strict_plan: true,
-            releasable: |_| false,
-            host_resident: Vec::new(),
-            host_shared: Arc::default(),
-        }
-    }
 }
 
 /// Owns the single contiguous 256B-aligned VRAM Weight Arena for one GPU rank.
@@ -186,7 +135,7 @@ impl WeightArena {
         //    host-resident tensors straight into their mapped host buffers. A host-resident tensor
         //    every rank holds alike is read once for all ranks of the process, from rank 0's file.
         let file_data_bytes = header.data_bytes as usize;
-        let layout = HostResidentLayout::resolve(&manifest, &opts.host_resident)?;
+        let layout = HostResidentLayout::resolve(&manifest, &opts.host_resident, opts.load_vision)?;
         let segments = layout.segments(manifest.file_data_offset_in_arena, file_data_bytes)?;
         // The hash checks need the manifest as the file has it: its offsets are payload positions.
         let file_manifest = manifest.clone();
@@ -211,7 +160,7 @@ impl WeightArena {
             .collect();
         layout.apply(&mut manifest);
         // A load without vision (loader_vision), on the manifest of the VRAM arena, after the host cut.
-        let skipped = SkippedRuns::drop_vision(&mut manifest, &segments, rank);
+        let skipped = SkippedRuns::drop_vision(&mut manifest, &segments, rank, opts.load_vision);
         let checks = payload_checks(&file_manifest, &manifest, &layout, header.data_bytes, &path)?;
 
         let arena_bytes = manifest.arena_bytes as usize;
