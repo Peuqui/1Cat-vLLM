@@ -6,6 +6,7 @@
 //! The chat template decides which text belongs to finished messages. The prompt is therefore rendered
 //! a second time with another message in place of the open turn; what both texts share is the answer.
 
+use anyhow::Context;
 use onecat_engine::TurnStart;
 
 use crate::ServeState;
@@ -67,7 +68,7 @@ fn text_before_open_turn<'a>(
         .take_while(|(a, b)| a == b)
         .map(|(a, _)| a.len_utf8())
         .sum();
-    (shared > 0).then(|| &rendered.text[..shared])
+    (shared > 0).then(|| rendered.text.get(..shared)).flatten()
 }
 
 /// How many tokens of `prompt` stand for `text`, a leading part of its rendered text. The text holds one
@@ -84,12 +85,20 @@ fn count_leading_tokens(
         return Ok(common_prefix(&encode(text)?, prompt));
     }
     let segments = split_media_placeholders(text);
-    let known = match segments.len() - 1 {
+    let (tail, items) = segments
+        .split_last()
+        .context("the split of a text left no segment")?;
+    let known = match items.len() {
         0 => 0,
-        items => media_ends[items - 1],
+        items => *media_ends
+            .get(items - 1)
+            .with_context(|| format!("the prompt holds no media item {items}"))?,
     };
-    let tail = unescape_literal_media_placeholders(segments[segments.len() - 1]);
-    Ok(known + common_prefix(&encode(&tail)?, &prompt[known..]))
+    let behind = prompt
+        .get(known..)
+        .with_context(|| format!("media item ends behind the {} prompt tokens", prompt.len()))?;
+    let tail = unescape_literal_media_placeholders(tail);
+    Ok(known + common_prefix(&encode(&tail)?, behind))
 }
 
 /// Where the open turn of `prompt` starts; `None` for models without a recurrent prefix state, which

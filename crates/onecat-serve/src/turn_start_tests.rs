@@ -366,3 +366,12 @@ fn chat_messages_and_responses_find_the_same_turn_start() {
         );
     }
 }
+
+#[test]
+fn a_prompt_without_the_tokens_of_its_media_is_an_error() {
+    let text = format!("a{VISION_PLACEHOLDER}b{VISION_PLACEHOLDER}c");
+    // One item of two is missing, then an item ends behind the prompt.
+    for media_ends in [&[3][..], &[3, 90][..]] {
+        assert!(count_leading_tokens(&text, &[1, 2, 3, 4], media_ends, chars).is_err());
+    }
+}
