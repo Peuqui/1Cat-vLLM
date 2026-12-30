@@ -127,6 +127,10 @@ fn overlays_and_packing_options_participate_in_cache_identity() {
     let mut opts = HfPackOptions::default();
     let tag = |o: &HfPackOptions| pack_tag("hf", o).unwrap();
     assert_eq!(tag(&opts), "hf");
+    opts.shard_embed_tokens = true;
+    assert_ne!(tag(&opts), "hf");
+    opts.shard_embed_tokens = false;
+    assert_eq!(tag(&opts), "hf");
     opts.dflash2_dir = Some(tmp.0.clone());
     let shard = tmp.0.join("model.safetensors");
     fs::write(&shard, b"v1").unwrap();
