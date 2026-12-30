@@ -11,6 +11,8 @@
 //! an earlier one, or it only shares what came before an open turn that followed an answer, which the
 //! third turn of a chat is the first to show. Until then both are planned,
 //! the turn start as a checkpoint that costs no other one its slot, unless chats branch off there.
+//! Only the turns whose history a prompt contains are asked: what one chat does says nothing about
+//! another, which may come from another client.
 
 use std::collections::VecDeque;
 
@@ -45,8 +47,6 @@ struct SeenTurn {
 #[derive(Default)]
 pub(super) struct SeenTurns {
     turns: VecDeque<SeenTurn>,
-    /// What the last chat that was recognised did: the best guess for a chat not seen before.
-    clients_rewrite: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,7 +97,7 @@ impl SeenTurns {
         let history = if repeated {
             left_out.clear();
             History::Repeated
-        } else if rewritten || self.clients_rewrite {
+        } else if rewritten {
             History::Rewritten
         } else {
             History::Unknown
@@ -127,11 +127,6 @@ impl SeenTurns {
         end: Boundary,
         seen: &Recognised,
     ) {
-        match seen.history {
-            History::Repeated => self.clients_rewrite = false,
-            History::Rewritten => self.clients_rewrite = true,
-            History::Unknown => {}
-        }
         // A prompt that is planned again, or the choices of one request, continues nothing: only a
         // longer prompt of the turn shows that it is a loop.
         let continued = seen.continues.is_some_and(|entry| {
@@ -179,15 +174,15 @@ impl ContinuousScheduler {
         (at > 0).then_some(at)
     }
 
-    /// Adds the start of the open turn to the checkpoints of a newly admitted prompt, as far as the
-    /// client is known to need it.
+    /// Adds the start of the open turn to the checkpoints of a newly admitted prompt, as far as its
+    /// chat is known to need it.
     ///
-    /// A client that repeats its prompts needs nothing but their ends. For one that rewrites the open
+    /// A chat that repeats its prompts needs nothing but their ends. For one that rewrites the open
     /// turn, the end only serves another prompt of the same turn: it is left out if that saves less
     /// than the smallest checkpoint distance, and otherwise takes no slot from a turn start, however
     /// long the open turn is ([`Self::turn_end_slot`] has the one exception). It stays all the same
-    /// if the turn start is skipped because saving it would cost a pass. While neither kind of
-    /// client is known, the end stays as it is and the turn start gives way to every other
+    /// if the turn start is skipped because saving it would cost a pass. While the chat has
+    /// shown neither, the end stays as it is and the turn start gives way to every other
     /// checkpoint, unless other chats branch off there.
     ///
     /// A request that `resumed` after a preemption ends with the answer it had got so far. It is not
@@ -248,7 +243,7 @@ impl ContinuousScheduler {
                 &seen,
             );
         }
-        // The ends saved before this client was known, or in a tool loop that is over by now.
+        // The ends saved before this chat had shown how it goes on, or in a tool loop that is over.
         if let Some(hc) = self.hybrid_cache.as_mut() {
             // This prompt resumes at the state behind the system prompt, so nothing else shows that
             // chats branch off there. The next turn of one of them must not take its slot.

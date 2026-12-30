@@ -378,24 +378,6 @@ fn a_document_longer_than_the_history_does_not_push_the_turn_start_out() {
     }
 }
 
-#[test]
-fn a_new_chat_of_a_known_client_has_nothing_to_learn() {
-    let (mut sched, mut id) = (scheduler(3), 0);
-    let mut open: Vec<Chat> = (1..=3).map(|c| Chat::new(c, 1000 * c)).collect();
-    for _ in 0..2 {
-        open[0].ask(&mut sched, &mut id, Client::Wraps, 20_000, 100, true);
-    }
-    for turn in 0..4 {
-        for chat in &mut open {
-            let again = chat.ask(&mut sched, &mut id, Client::Wraps, 20_000, 100, true);
-            assert!(
-                chat.turn == 1 || again <= 600 + 2 * BLOCK,
-                "{turn}: {again}"
-            );
-        }
-    }
-}
-
 /// Tokens that each round of a tool loop computed again of the prompt before it, in the last of
 /// `chats` chats that wrap their question in a document of 20 000 tokens.
 fn tool_rounds(chats: usize) -> Vec<usize> {
@@ -741,11 +723,10 @@ fn the_end_of_a_tool_round_does_not_inherit_that_its_predecessor_is_superseded()
     let first = [text(1, 20_000), text(2, 3009)].concat();
     run(&mut sched, &mut id, &first, Some(20_000));
     let first_end = hash_at(&mut sched, &first, 23_008);
-    // Another chat shows that the client rewrites; then the tool round after the first one.
-    let mut other = Chat::new(7, 1000);
-    for _ in 0..2 {
-        other.next(&mut sched, &mut id, Client::Wraps, 100, true);
-    }
+    // A turn of this chat that it does not send back shows that its client rewrites; then the tool
+    // round after the first one.
+    let left_out = [text(1, 15_000), text(9, 100)].concat();
+    run(&mut sched, &mut id, &left_out, Some(15_000));
     let prompt = [first.clone(), text(3, 10_000)].concat();
     let (round, _rx) = request(100, &prompt, &[], Some(20_000));
     sched.enqueue(round);

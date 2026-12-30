@@ -23,12 +23,67 @@ fn ask(sched: &mut ContinuousScheduler, id: &mut u64, prompt: &[i32], start: usi
     run_turn(sched, id, prompt, Some(turn))
 }
 
-/// The rank of the state at the last block boundary of `prompt`.
-fn rank_of_end(sched: &ContinuousScheduler, prompt: &[i32]) -> CheckpointTier {
+/// The rank of the state at the last block boundary of `prompt`, if it is kept.
+fn rank_of_end(sched: &ContinuousScheduler, prompt: &[i32]) -> Option<CheckpointTier> {
     let (request, _rx) = request(0, prompt, &[], None);
     let end = (prompt.len() - 1) / BLOCK * BLOCK;
     let hash = sched.checkpoint_hash(&request, end).unwrap();
-    sched.hybrid_cache.as_ref().unwrap().get(hash).unwrap().tier
+    let kept = sched.hybrid_cache.as_ref().unwrap().get(hash);
+    kept.map(|entry| entry.tier)
+}
+
+/// The client of a chat rewrites its open turns (`true`) or repeats them.
+type Rewrites = bool;
+
+/// Chats of `clients` on one server with room for every state, their turns taken by turns. Each chat
+/// has a history of its own. Returns per client, for every turn of its chats, the tokens taken from
+/// the cache and what is kept at the end of the prompt.
+fn served(clients: &[Rewrites]) -> Vec<Vec<(usize, Option<CheckpointTier>)>> {
+    let (mut sched, mut id) = (scheduler(112), 0);
+    let mut kept = vec![Vec::new(); clients.len()];
+    for chat in 1..=3 {
+        let seed = |rewrites: Rewrites| 1000 * chat + 100 * usize::from(rewrites);
+        let mut histories: Vec<_> = clients.iter().map(|&c| text(seed(c), 4000)).collect();
+        for turn in 0..3 {
+            for (n, &rewrites) in clients.iter().enumerate() {
+                let part = |p: usize, len| text(seed(rewrites) + 10 * turn + p, len);
+                let history = &mut histories[n];
+                let start = TurnStart {
+                    tokens: history.len(),
+                    after_answer: turn > 0,
+                };
+                let mut prompt = history.clone();
+                if rewrites {
+                    prompt.extend(part(1, 40));
+                }
+                prompt.extend(part(2, 100));
+                let cached = run_turn(&mut sched, &mut id, &prompt, Some(start));
+                kept[n].push((cached, rank_of_end(&sched, &prompt)));
+                if rewrites {
+                    history.extend(part(2, 100));
+                } else {
+                    *history = prompt;
+                }
+                history.extend(part(3, 500));
+            }
+        }
+    }
+    kept
+}
+
+#[test]
+fn a_client_that_rewrites_and_one_that_repeats_do_not_change_each_other() {
+    let alone = [served(&[true]).remove(0), served(&[false]).remove(0)];
+    assert_eq!(served(&[true, false]), alone);
+    let [rewriting, repeating] = alone;
+    assert_eq!(served(&[false, true]), [repeating, rewriting]);
+}
+
+/// A turn of the chat `history` that it does not send back: the next prompt of the chat that starts
+/// its turn behind it shows a client that rewrites.
+fn leave_out_a_turn(sched: &mut ContinuousScheduler, history: &[i32]) {
+    let prompt = [history, &text(50, 100)[..]].concat();
+    passes(sched, &prompt, &[], Some(history.len()));
 }
 
 #[test]
@@ -43,8 +98,7 @@ fn a_chat_behind_a_shared_system_prompt_says_nothing_about_another_one() {
     let again = [short, text(3, 100)].concat();
     let start = again.len();
     ask(&mut sched, &mut id, &[again, text(4, 700)].concat(), start);
-    assert!(!sched.seen_turns.clients_rewrite);
-    assert_eq!(rank_of_end(&sched, &first), CheckpointTier::Endpoint);
+    assert_eq!(rank_of_end(&sched, &first), Some(CheckpointTier::Endpoint));
 }
 
 #[test]
@@ -62,7 +116,7 @@ fn clients_of_both_kinds_behind_one_system_prompt_are_told_apart() {
         if turn > 0 {
             // `repeated` holds the prompt the other client sent last, and the answer to it.
             let last = &repeated[..repeated.len() - 500];
-            assert_eq!(rank_of_end(&sched, last), CheckpointTier::Endpoint);
+            assert_eq!(rank_of_end(&sched, last), Some(CheckpointTier::Endpoint));
         }
 
         let start = repeated.len();
@@ -261,7 +315,9 @@ fn passes_of_turn(
         let mut sched = pool();
         // The last 16 tokens lie behind the state that is saved at the end.
         passes(&mut sched, &prompt[..4000 + BLOCK], &[], None);
-        sched.seen_turns.clients_rewrite = rewrites;
+        if rewrites {
+            leave_out_a_turn(&mut sched, &prompt[..2000]);
+        }
         passes(&mut sched, &prompt, &[], start)
     })
 }
@@ -317,9 +373,9 @@ fn a_turn_start_close_to_the_resumed_state_costs_no_pass_beside_another_prompt()
         let mut sched = roomy();
         passes(&mut sched, &text(1, 4000 + BLOCK), &[], None);
         let prompt = [text(1, 4000), text(2, 340)].concat();
+        leave_out_a_turn(&mut sched, &prompt[..2000]);
         let (first, _first) = request(1, &prompt, &[], start);
         let (other, _other) = request(2, &text(3, 340), &[], None);
-        sched.seen_turns.clients_rewrite = true;
         sched.enqueue(first);
         sched.enqueue(other);
         let mut rows = Vec::new();
