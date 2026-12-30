@@ -32,7 +32,7 @@ pub(crate) fn entry_weight_bytes(model_path: &Path, opts: &HfPackOptions) -> Res
     planned_stage_bytes(cfg_dir, &stage)
 }
 
-fn config_dir(model_path: &Path) -> &Path {
+pub(super) fn config_dir(model_path: &Path) -> &Path {
     if model_path.is_file() {
         model_path.parent().unwrap_or_else(|| Path::new("."))
     } else {
@@ -63,7 +63,7 @@ pub(super) fn base_cache_tag(fmt: SourceFormat, cfg_dir: &Path) -> Result<&'stat
         SourceFormat::Safetensors if detect_wna16_config(cfg_dir)?.is_some() => "auto_v21_wna16",
         SourceFormat::Safetensors if is_glm5_checkpoint(cfg_dir)? => GLM5_PACK_CACHE_TAG,
         SourceFormat::Safetensors => "auto_v2_st",
-        SourceFormat::Gguf => "auto_v22_gguf",
+        SourceFormat::Gguf => "auto_v23_gguf",
         SourceFormat::Onecw => unreachable!(),
     })
 }
