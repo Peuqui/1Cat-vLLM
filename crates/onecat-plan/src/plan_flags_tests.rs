@@ -30,23 +30,7 @@ fn full_mesh_v100s(n: usize) -> Vec<DeviceInfo> {
 }
 
 fn deepseek_v41_cfg() -> ModelConfig {
-    ModelConfig::from_json_value(&json!({
-        "architectures": ["DeepseekV41ForCausalLM"],
-        "model_type": "deepseek_v41",
-        "quantization_config": {"quant_method": "mxfp4", "scale_fmt": "ue8m0"},
-        "vocab_size": 129280,
-        "hidden_size": 5120,
-        "intermediate_size": 12288,
-        "num_hidden_layers": 40,
-        "num_attention_heads": 64,
-        "num_key_value_heads": 64,
-        "head_dim": 192,
-        "n_routed_experts": 384,
-        "num_experts_per_tok": 8,
-        "moe_intermediate_size": 1536,
-        "shared_expert_intermediate_size": 1536
-    }))
-    .unwrap()
+    crate::fixtures::deepseek_config().unwrap()
 }
 
 fn qwen4_moe_cfg() -> ModelConfig {
@@ -640,4 +624,30 @@ fn a_host_backed_kv_pool_leaves_its_prefix_share_to_the_states() {
         small.prefix_state.l2_host_bytes_per_rank * 2
             <= small.host_kv.prefix_hicache_bytes_per_rank
     );
+}
+
+#[test]
+fn rejects_duplicate_devices_within_a_tp_group() {
+    let hw = full_mesh_v100s(2);
+    let model = qwen25_fp16_cfg();
+    let mut cfg = EngineConfig {
+        tp_size: 2,
+        max_context: 4096,
+        devices: vec![1, 0],
+        ..EngineConfig::default()
+    };
+    SM70ExecutionPlan::resolve(&cfg, &hw, &model).unwrap();
+    cfg.devices = vec![0, 0];
+    let err = SM70ExecutionPlan::resolve(&cfg, &hw, &model).unwrap_err();
+    assert!(err.to_string().contains("duplicate GPU device 0"));
+}
+
+#[test]
+fn pipeline_stages_can_reuse_local_device_ids() {
+    let mut cfg = dsv41_pp4_tp4_cfg();
+    cfg.devices = [0, 1, 2, 3].repeat(4);
+    dsv41_plan(&cfg).unwrap();
+    cfg.devices[7] = 0;
+    let err = dsv41_plan(&cfg).unwrap_err();
+    assert!(err.to_string().contains("duplicate GPU device 0"));
 }
