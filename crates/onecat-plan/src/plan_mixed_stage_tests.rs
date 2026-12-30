@@ -9,7 +9,8 @@ use crate::AgreedPlanValues;
 use crate::model_config::ModelConfig;
 use crate::plan::{resolve_on_volta, resolve_on_volta_with};
 use crate::pp_stages::stage_cards;
-use crate::scheduler_config::PdRole;
+use crate::scheduler_config::{PdRole, SchedulerPolicyConfig};
+use crate::short_prompt_chunking::ShortPromptChunking;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -126,23 +127,22 @@ fn a_mixed_layout_resolves_to_a_plan_that_reports_every_stage_width() {
 }
 
 #[test]
-fn a_stage_plans_with_the_memory_of_its_own_cards_only() {
+fn a_stage_plans_without_the_free_memory_of_any_card() {
     let model = small_deepseek(64);
-    let mut config = mixed_config("1,2,2", DEVICE_ORDER.to_vec());
+    let config = mixed_config("1,2,2", DEVICE_ORDER.to_vec());
     let plan = |config: &EngineConfig, cards: &[DeviceInfo]| {
         SM70ExecutionPlan::resolve_with_dcp(config, cards, &model, false)
     };
     let expected = plan(&config, &cards(5)).unwrap().vram.num_kv_blocks;
-    // Stage 0 runs on card 1. The other stages are smaller, busy or not measured at all.
+    // A stage measures its own cards only, and the plan of a pipeline counts total memory.
     let mut hw = cards(5);
-    for card in hw.iter_mut().filter(|card| card.device_id != 1) {
+    for card in hw.iter_mut() {
         card.free_vram_bytes = None;
-        card.total_vram_bytes = 1;
     }
-    assert_eq!(plan(&config, &hw).unwrap().vram.num_kv_blocks, expected);
-    config = config.for_stage(1).unwrap();
-    let error = plan(&config, &hw).unwrap_err().to_string();
-    assert!(error.contains("was not measured"), "{error}");
+    for stage in 0..3 {
+        let own = config.for_stage(stage).unwrap();
+        assert_eq!(plan(&own, &hw).unwrap().vram.num_kv_blocks, expected);
+    }
 }
 
 #[test]
@@ -477,4 +477,58 @@ fn a_stage_outside_the_layout_cannot_become_a_config() {
         err.contains("pipeline stage 3") && err.contains("1,2,2"),
         "{err}"
     );
+}
+
+/// GLM-5.4 keeps the budget of its own config: a list with the cards of all stages is measured and
+/// sized on the own stage's cards only.
+#[test]
+fn a_looped_pipeline_counts_the_own_cards_out_of_all_listed_ones() {
+    let model = crate::fixtures::glm54_config().unwrap();
+    let hw: Vec<DeviceInfo> = (0..16)
+        .map(|id| v100(id, 32, 0xffff & !(1 << id)))
+        .collect();
+    let config = EngineConfig {
+        stage_layout: StageLayout::uniform(4, 4).unwrap(),
+        devices: (0..16).collect(),
+        max_concurrency: 4,
+        mtp_steps: 0,
+        ..EngineConfig::default()
+    };
+    let blocks = |cards: &[DeviceInfo]| {
+        resolve_on_volta(&config, cards, &model).map(|plan| plan.vram.num_kv_blocks)
+    };
+    let expected = blocks(&hw).unwrap();
+    // The other stages' cards are neither measured nor large enough.
+    let mut others = hw.clone();
+    for card in &mut others[4..] {
+        card.free_vram_bytes = None;
+        card.total_vram_bytes = 1;
+    }
+    assert_eq!(blocks(&others).unwrap(), expected);
+    let mut own = hw;
+    own[1].free_vram_bytes = None;
+    let err = blocks(&own).unwrap_err().to_string();
+    assert!(err.contains("free VRAM of GPU 1 was not measured"), "{err}");
+}
+
+/// Every process whose plan came to more than the agreed chunk plans again with it, and that plan
+/// holds the short-prompt chunk against the chunk it really gets.
+#[test]
+fn planning_again_with_the_agreed_chunk_checks_the_short_prompt_chunk() {
+    let model = small_deepseek(64);
+    let config = mixed_config("1,2,2", DEVICE_ORDER.to_vec());
+    let scheduler = SchedulerPolicyConfig {
+        short_prompt_chunking: ShortPromptChunking::from_flags(Some(2048), Some(4096)).unwrap(),
+        ..SchedulerPolicyConfig::default()
+    };
+    let resolve =
+        |config: &EngineConfig| resolve_on_volta_with(config, &cards(5), &model, false, scheduler);
+    let planned = AgreedPlanValues::of(&resolve(&config).unwrap());
+    let mut agreed = planned.values().to_vec();
+    agreed[3] = 1024;
+    let agreed = AgreedPlanValues::from_wire(agreed).unwrap();
+    let error = resolve(&agreed.applied_to(&config).unwrap())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("--short-prompt-chunk 2048"), "{error}");
 }

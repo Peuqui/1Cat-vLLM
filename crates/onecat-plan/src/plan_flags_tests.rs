@@ -649,9 +649,9 @@ fn rejects_duplicate_devices_within_a_tp_group() {
         devices: vec![1, 0],
         ..EngineConfig::default()
     };
-    SM70ExecutionPlan::resolve(&cfg, &hw, &model).unwrap();
+    resolve_on_volta(&cfg, &hw, &model).unwrap();
     cfg.devices = vec![0, 0];
-    let err = SM70ExecutionPlan::resolve(&cfg, &hw, &model).unwrap_err();
+    let err = resolve_on_volta(&cfg, &hw, &model).unwrap_err();
     assert!(err.to_string().contains("duplicate GPU device 0"));
 }
 
