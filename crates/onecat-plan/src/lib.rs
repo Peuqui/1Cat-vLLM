@@ -118,17 +118,23 @@ pub use deepseek_layout::{
     dsv41_pp_layout_problem, dsv41_stage_comp_cache_ratios,
 };
 pub use engram_graft::EngramGraftConfig;
+pub use glm_budget::{
+    GLM_KV_SCALE_GROUP, INDEXER_SCORES_BUDGET_BYTES, INDEXER_SPLIT_MIN_CONTEXT_TOKENS,
+    INDEXER_SPLIT_MIN_ROWS, check_kv_scale_width, glm_indexer_owned, glm_kv_scale_bytes,
+    glm_kv_value_bytes, indexer_ring_tokens, indexer_rows_split, indexer_score_rows,
+    mla_kv_bytes_per_block,
+};
 pub use glm_loop_config::GlmLoopConfig;
 pub use glm_scratch::{
-    GLM_ATTN_WORKSPACE_BYTES, GLM_HC_MIX_COLS, GLM_HC_STREAMS, GLM_KDA_GATE_RANK, GLM_PHASE_DENSE,
-    GLM_PHASE_EMBED, GLM_PHASE_HEAD, GLM_PHASE_KDA, GLM_PHASE_MLA, GLM_PHASE_MOE, GlmScratchDims,
-    GlmStageLayers, GlmStageScratchBytes, GlmStageScratchLayout, GlmStageScratchSlots,
-    HcScratchBytes, HcScratchSlots, IndexerDims, IndexerOwned, IndexerScratchBytes,
-    IndexerScratchSlots, KdaScratchBytes, KdaScratchSlots, MlaDims, MlaScratchBytes,
-    MlaScratchSlots, MlpScratchBytes, MlpScratchSlots, MoeScratchBytes, MoeScratchSlots, PlaceFn,
-    glm_stage_scratch_bytes, hc_scratch_bytes, indexer_row_width, indexer_scratch_bytes,
-    indexer_topk_pools, kda_bfg_width, kda_scratch_bytes, mla_scratch_bytes, mlp_scratch_bytes,
-    moe_scratch_bytes,
+    GLM_ATTN_WORKSPACE_BYTES, GLM_HC_MIX_COLS, GLM_HC_STREAMS, GLM_INDEXER_SCORE_BYTES,
+    GLM_KDA_GATE_RANK, GLM_PHASE_DENSE, GLM_PHASE_EMBED, GLM_PHASE_HEAD, GLM_PHASE_KDA,
+    GLM_PHASE_MLA, GLM_PHASE_MOE, GlmScratchDims, GlmStageLayers, GlmStageScratchBytes,
+    GlmStageScratchLayout, GlmStageScratchSlots, HcScratchBytes, HcScratchSlots, IndexerDims,
+    IndexerOwned, IndexerScratchBytes, IndexerScratchSlots, KdaScratchBytes, KdaScratchSlots,
+    MlaDims, MlaScratchBytes, MlaScratchSlots, MlpScratchBytes, MlpScratchSlots, MoeScratchBytes,
+    MoeScratchSlots, PlaceFn, glm_stage_scratch_bytes, hc_scratch_bytes, indexer_row_width,
+    indexer_scores_bytes, indexer_scratch_bytes, indexer_topk_pools, kda_bfg_width,
+    kda_scratch_bytes, mla_scratch_bytes, mlp_scratch_bytes, moe_scratch_bytes,
 };
 pub use glm_tp::GlmTpDims;
 pub use glm_weights::{

@@ -5,25 +5,31 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, DeviceView, OnecatDtype, OnecatQuantLayout,
     OnecatStream, Session,
 };
 use onecat_plan::{
-    MlpScratchSlots, PersistentScratch, PlaceFn, ScratchSteps, hc_scratch_bytes, kda_scratch_bytes,
-    mlp_scratch_bytes, moe_scratch_bytes, test_env,
+    GlmTpDims, INDEXER_SCORES_BUDGET_BYTES, IndexerOwned, MlpScratchSlots, ModelConfig,
+    PersistentScratch, PlaceFn, ScratchSteps, hc_scratch_bytes, kda_scratch_bytes,
+    mla_scratch_bytes, mlp_scratch_bytes, moe_scratch_bytes, test_env,
 };
 use onecat_weights::{Glm5PackOptions, LoadOptions, WeightArena, f32_to_f16, pack_glm5_stage};
 use rayon::prelude::*;
 
 use super::{
-    Glm5HcScratch, Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState, Glm5MlpScratch, Glm5MoeScratch,
-    Glm5MoeSpec, Glm5Workspace,
+    Glm5HcScratch, Glm5IndexerScratch, Glm5IndexerSpec, Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState,
+    Glm5MlaScratch, Glm5MlaSpec, Glm5MlpScratch, Glm5MoeScratch, Glm5MoeSpec, Glm5Workspace,
 };
 use crate::blocks::scratch_arena::ScratchArena;
 use crate::blocks::{HybridGdnPool, Nvfp4ExpertsPrepack};
+
+/// The dimensions of a stage of one card.
+pub(crate) fn whole_stage(cfg: &ModelConfig) -> Result<GlmTpDims> {
+    GlmTpDims::new(cfg, 1)
+}
 
 /// The GLM-5.3-Flash checkpoint (`GLM_CHECKPOINT_DIR`); a test that calls it is `#[ignore]`d.
 pub(crate) fn checkpoint() -> Result<PathBuf> {
@@ -372,6 +378,67 @@ pub(crate) fn mid_activation(gate_up: &[f32], limit: f32) -> Vec<f32> {
         .collect()
 }
 
+impl Glm5MlaScratch {
+    /// `max_context` bounds the positions the indexer scores, `owned` sizes its owned-block lists;
+    /// the indexer's buffers are included.
+    pub(crate) fn new(
+        sess: &Session,
+        spec: &Glm5MlaSpec,
+        max_tokens: i32,
+        max_context: i32,
+        owned: IndexerOwned,
+    ) -> Result<Self> {
+        let (max_pools, score_rows, indexer_bytes) =
+            spec.indexer
+                .scratch_bytes(max_tokens, max_context, INDEXER_SCORES_BUDGET_BYTES, owned);
+        let bytes = mla_scratch_bytes(
+            max_tokens as usize,
+            spec.hidden_size as usize,
+            &spec.dims(),
+            indexer_bytes,
+        );
+        let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
+        Self::from_slots(&arena, max_tokens, max_pools, score_rows, owned, &slots)
+    }
+}
+
+impl Glm5IndexerScratch {
+    /// The score buffer takes `INDEXER_SCORES_BUDGET_BYTES`, the share the planner reserved;
+    /// `owned` sizes the owned-block lists for the sequences and context the scratch serves.
+    pub(crate) fn new(
+        sess: &Session,
+        spec: &Glm5IndexerSpec,
+        max_tokens: i32,
+        max_context: i32,
+        owned: IndexerOwned,
+    ) -> Result<Self> {
+        Self::with_scores_budget(
+            sess,
+            spec,
+            max_tokens,
+            max_context,
+            INDEXER_SCORES_BUDGET_BYTES,
+            owned,
+        )
+    }
+
+    /// Like `new` with an explicit byte budget for the pool scores; `pick_topk` scores that many rows
+    /// per pass.
+    pub(crate) fn with_scores_budget(
+        sess: &Session,
+        spec: &Glm5IndexerSpec,
+        max_tokens: i32,
+        max_context: i32,
+        scores_budget_bytes: u64,
+        owned: IndexerOwned,
+    ) -> Result<Self> {
+        let (max_pools, score_rows, bytes) =
+            spec.scratch_bytes(max_tokens, max_context, scores_budget_bytes, owned);
+        let (arena, slots) = ScratchArena::standalone(sess, |place| bytes.place(place))?;
+        Self::from_slots(&arena, max_tokens, max_pools, score_rows, owned, &slots)
+    }
+}
+
 /// Deterministic pseudo-random numbers for test inputs.
 pub(crate) struct Lcg(pub(crate) u64);
 
@@ -388,6 +455,20 @@ impl Lcg {
     pub(crate) fn unit(&mut self) -> f32 {
         (self.next() % 1_000_000) as f32 / 1_000_000.0 - 0.5
     }
+
+    pub(crate) fn below(&mut self, bound: usize) -> usize {
+        (self.next() as usize) % bound
+    }
+
+    pub(crate) fn shuffle<T>(&mut self, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            items.swap(i, self.below(i + 1));
+        }
+    }
+}
+
+pub(crate) fn halves(bits: &[u16]) -> Vec<f32> {
+    bits.iter().map(|&b| f16_to_f32(b)).collect()
 }
 
 pub(crate) fn random_f16(rng: &mut Lcg, count: usize) -> Vec<u16> {
@@ -407,6 +488,94 @@ pub(crate) fn rel_rms(got: &[f32], want: &[f32]) -> f32 {
 #[should_panic(expected = "all zeros")]
 fn rel_rms_against_zeros_fails() {
     rel_rms(&[1.0, -2.0], &[0.0, 0.0]);
+}
+
+/// A value as the device holds it after the FP16 rounding of a block boundary.
+pub(crate) fn f16_round(x: f32) -> f32 {
+    f16_to_f32(f32_to_f16(x))
+}
+
+/// `f16_round` of every value.
+pub(crate) fn f16_rounded(values: Vec<f32>) -> Vec<f32> {
+    values.into_iter().map(f16_round).collect()
+}
+
+/// `y = W x` for `W` of `[n, k]` row-major, a row per rayon task.
+pub(crate) fn matvec(w: &[f32], x: &[f32], k: usize) -> Vec<f32> {
+    w.par_chunks(k)
+        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+        .collect()
+}
+
+/// Whether the card tests run their all-reduces on the copy engines, as the library does for a PCIe
+/// group; `GLM5_TEST_COPY_PATH=0` puts them on the kernels.
+pub(crate) fn copy_path_requested() -> bool {
+    !std::env::var("GLM5_TEST_COPY_PATH").is_ok_and(|value| value == "0")
+}
+
+/// The communicators of a stage, on the path `copy_path_requested` names.
+pub(crate) fn stage_comms(sessions: &[Session]) -> Result<Vec<Comm>> {
+    let comms = Comm::create_local_p2p(sessions)?;
+    if !copy_path_requested() {
+        comms.iter().try_for_each(|c| c.set_copy_path(false))?;
+    }
+    Ok(comms)
+}
+
+/// Runs `rank_fn(rank, session, communicator)` on one thread per card of a stage of `width` cards
+/// (`GLM5_TEST_TP_GPUS`) and returns what each rank returned. The ranks meet
+/// in the all-reduces of the code they run, so every rank must make the same calls.
+pub(crate) fn on_cards<T: Send>(
+    width: usize,
+    rank_fn: impl Fn(usize, &Session, &Comm) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    let sessions = tp_devices(width)?
+        .into_iter()
+        .map(|device| Ok(Session::new(device)?))
+        .collect::<Result<Vec<_>>>()?;
+    let comms = stage_comms(&sessions)?;
+    std::thread::scope(|scope| {
+        let rank_fn = &rank_fn;
+        let handles: Vec<_> = sessions
+            .into_iter()
+            .zip(comms)
+            .enumerate()
+            .map(|(rank, (sess, comm))| {
+                scope.spawn(move || -> Result<T> {
+                    sess.bind_thread()?;
+                    rank_fn(rank, &sess, &comm)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .enumerate()
+            .map(|(rank, handle)| {
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("rank {rank} panicked"))?
+            })
+            .collect()
+    })
+}
+
+/// The cards of a tensor-parallel test, one per rank: `GLM5_TEST_TP_GPUS`, e.g. `1,3`.
+pub(crate) fn tp_devices(width: usize) -> Result<Vec<i32>> {
+    let devices = test_env::require("GLM5_TEST_TP_GPUS")?
+        .split(',')
+        .map(|device| {
+            device
+                .trim()
+                .parse::<i32>()
+                .context("GLM5_TEST_TP_GPUS is a list of device indices")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    anyhow::ensure!(
+        devices.len() >= width,
+        "GLM5_TEST_TP_GPUS names {} cards, the test needs {width}",
+        devices.len()
+    );
+    Ok(devices[..width].to_vec())
 }
 
 /// Reads `len` elements of a device buffer back to the host.

@@ -10,6 +10,15 @@ use onecat_ops::{DeviceMutPtr, DeviceView, OnecatStream, Session};
 mod hc;
 #[cfg(test)]
 mod hc_tests;
+mod indexer;
+#[cfg(test)]
+mod indexer_chunk_tests;
+#[cfg(test)]
+mod indexer_kernel_tests;
+#[cfg(test)]
+mod indexer_split_tests;
+#[cfg(test)]
+mod indexer_tests;
 mod kda;
 #[cfg(test)]
 mod kda_reference;
@@ -17,6 +26,18 @@ mod kda_reference;
 mod kda_spec_tests;
 #[cfg(test)]
 mod kda_tests;
+mod kv_copy;
+#[cfg(test)]
+mod kv_copy_tests;
+#[cfg(test)]
+mod latent_rows;
+mod mla;
+#[cfg(test)]
+mod mla_attn_int8_tests;
+#[cfg(test)]
+mod mla_attn_tests;
+#[cfg(test)]
+mod mla_tests;
 mod mlp;
 #[cfg(test)]
 mod mlp_tests;
@@ -28,7 +49,10 @@ mod spec_state;
 pub(crate) mod test_support;
 
 pub use hc::{Glm5HcScratch, Glm5HcSpec, Glm5HyperConn};
+pub use indexer::{Glm5IndexerCache, Glm5IndexerLayer, Glm5IndexerScratch, Glm5IndexerSpec};
 pub use kda::{Glm5KdaBatch, Glm5KdaLayer, Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState};
+pub use kv_copy::{BlockPairs, DevicePairs, KvCopyBuffers};
+pub use mla::{Glm5MlaBatch, Glm5MlaCache, Glm5MlaLayer, Glm5MlaScratch, Glm5MlaSpec};
 pub use mlp::{Glm5GatedMlp, Glm5MlpScratch};
 pub use moe::{Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec};
 pub use spec_state::{
@@ -42,6 +66,9 @@ pub struct Glm5Exec<'a> {
     pub workspace: &'a Glm5Workspace,
     pub stream: OnecatStream,
 }
+
+/// Block ids that mean "no DCP dummy block" to the KV kernels (GLM runs without DCP).
+const NO_DUMMY_BLOCK: i32 = -1;
 
 /// Scratch memory of the FP8 / NVFP4 GEMMs and the grouped expert kernel: a view into the stage's
 /// scratch allocation. Each block kind has its own in the memory of its phase.

@@ -16,7 +16,8 @@ use crate::config::EngineConfig;
 use crate::generic_budget::{compute_generic_vram_budget, verify_step_tokens};
 use crate::glm_head_scratch::{aux_taps_bytes, glm_head_scratch_bytes};
 use crate::glm_scratch::{
-    GLM_HC_STREAMS, GlmScratchDims, GlmStageLayers, IndexerOwned, glm_stage_scratch_bytes,
+    GLM_HC_STREAMS, GLM_INDEXER_SCORE_BYTES, GlmScratchDims, GlmStageLayers, IndexerOwned,
+    glm_stage_scratch_bytes,
 };
 use crate::glm_weights::GlmWeightLayout;
 use crate::handover_ring::{PP_RING_SLOTS, handover_ring_slot_bytes};
@@ -114,6 +115,41 @@ pub fn indexer_ring_tokens(model_cfg: &ModelConfig, mtp_steps: usize) -> usize {
 /// sizing stage. With 64 MiB a pass scores 262 rows at 511k context, and short contexts still
 /// take a whole chunk in one pass.
 pub const INDEXER_SCORES_BUDGET_BYTES: u64 = 64 << 20;
+
+/// Rows the indexer scores per pass, the formula `Glm5IndexerScratch` sizes the score buffer with:
+/// as many as fit `budget_bytes`, at least one, at most `max_tokens`. The planner reserves the whole
+/// budget.
+pub fn indexer_score_rows(max_tokens: usize, max_pools: usize, budget_bytes: u64) -> usize {
+    let row_bytes = (max_pools * GLM_INDEXER_SCORE_BYTES).max(1) as u64;
+    ((budget_bytes / row_bytes) as usize).clamp(1, max_tokens.max(1))
+}
+
+/// Fewest rows of a step whose indexer the ranks of a stage share, and the shortest context they
+/// share it at; both hold for both architectures. Measured with `split_time_against_whole_time` on
+/// a pair of V100 and a pair of Quadro RTX 8000 (indexer time of a step on two cards, split against
+/// whole, less is better, V100 pair / RTX pair):
+///
+///   context        2 048       8 192      16 384      32 768      65 536     497 000
+///   512 rows    0.95 / 0.93 0.94 / 1.00 0.87 / 0.99 0.83 / 0.93 0.71 / 0.77 0.53 / 0.54
+///   2 048 rows  0.99 / 1.06 0.97 / 1.05 0.88 / 1.03 0.83 / 0.97 0.69 / 0.76 0.52 / 0.54
+///
+/// Steps of 256 rows are slower split on the RTX pair at 8 192 and 16 384 tokens (1.09 and 1.07) and
+/// steps of 128 rows up to 32 768 (1.25 to 1.52 there): the swap of the selected pools does not
+/// shrink with the context.
+/// Steps below `INDEXER_SPLIT_MIN_ROWS` (decode, verify, the tail of a prompt) stay whole.
+pub const INDEXER_SPLIT_MIN_ROWS: usize = 512;
+/// Shortest context (block-table width in tokens) at which no measured step of
+/// `INDEXER_SPLIT_MIN_ROWS` rows or more is slower split.
+pub const INDEXER_SPLIT_MIN_CONTEXT_TOKENS: usize = 32_768;
+
+/// Whether the `width` ranks of a stage share the indexer rows of a step: each scores `1 / width`
+/// of them and the ranks swap their selected pools (the result is the one of the whole step on one
+/// card, byte for byte), instead of every rank scoring all rows.
+pub fn indexer_rows_split(rows: usize, context_tokens: usize, width: usize) -> bool {
+    width > 1
+        && rows >= INDEXER_SPLIT_MIN_ROWS
+        && context_tokens >= INDEXER_SPLIT_MIN_CONTEXT_TOKENS
+}
 
 /// Sequences of the largest step, the one source of the parallelism of planner and runner, which size
 /// the state slots, the scratch (step tokens, owned-block lists) and the LM-head rows with. The
