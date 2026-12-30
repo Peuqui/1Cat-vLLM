@@ -167,6 +167,8 @@ onecat_sm75_add_test(test_gemm_head_batched_skinny "${ONECAT_CORE_DIR}/tests/tes
 onecat_sm75_add_test(test_pooled_key_head_batched "${ONECAT_CORE_DIR}/tests/test_pooled_key_head_batched.cu")
 onecat_sm75_add_test(test_gemm_load_code "${ONECAT_CORE_DIR}/tests/test_gemm_load_code.cu")
 onecat_sm75_add_test(test_fp8_mx32 "${ONECAT_CORE_DIR}/tests/test_fp8_mx32.cu")
+onecat_sm75_add_test(test_mla_topk_causal "${ONECAT_CORE_DIR}/tests/test_mla_topk_causal.cu")
+target_compile_definitions(test_mla_topk_causal PRIVATE ONECAT_TEST_TOPK_CAUSAL_RATIO4)
 
 file(GLOB ONECAT_SM75_TEST_SRCS CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_*.cu"
