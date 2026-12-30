@@ -225,8 +225,8 @@ impl EngineConfig {
     }
 
     /// The cards this process's pipeline stage runs on: its own stage's entries when the list
-    /// covers all stages, the whole list otherwise. A process plans its memory from these cards
-    /// only; the layer split depends only on the number of stages.
+    /// covers all stages, the whole list otherwise. Free memory is measured on these cards only;
+    /// the layer split depends only on the number of stages.
     pub fn stage_devices(&self) -> Vec<i32> {
         let all = self.resolved_devices();
         match self.stage_groups(&all) {
