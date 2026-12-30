@@ -27,6 +27,7 @@ pub use ffi::{
     OnecatDequantNvfp4Desc, OnecatDequantWna16Desc, OnecatDeviceInfo, OnecatDpBatchDesc,
     OnecatDpSeqDesc, OnecatDpSeqOutput, OnecatDsaIndexerPrepDesc, OnecatDtype, OnecatGdnSplitDesc,
     OnecatGdnStepDesc, OnecatGdnVerify3In1Desc, OnecatGdpStepDesc, OnecatGemmBf16Desc,
+<<<<<<< HEAD
     OnecatGemmFp8Desc, OnecatGemmFp8Qpn8StridedDpDesc, OnecatGemmFp16Desc, OnecatGemmFp16HmmaDesc,
     OnecatGemmFp16M8PackedDesc, OnecatGemmFp16MultiDesc, OnecatGemmFp16StackDesc,
     OnecatGemmFp16StridedBatchedDesc, OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc,
@@ -55,6 +56,37 @@ pub use ffi::{
     OnecatNvfp4Qpn2ExDesc, OnecatNvfp4Qpn2Split4Desc, OnecatP2pArConvRmsNormDesc,
     OnecatPad3dIm2colDesc, OnecatPagedAttnDesc, OnecatPagedLatentInt8WriteDesc,
     OnecatPagedLatentWriteDesc, OnecatPenaltyMaskDesc, OnecatQkNormMropeKvDesc,
+=======
+    OnecatGemmFp8Desc, OnecatGemmFp8Qpn8StridedDpDesc, OnecatGemmFp16Desc,
+    OnecatGemmFp16HeadBatchedDesc, OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc,
+    OnecatGemmFp16MultiDesc, OnecatGemmFp16StackDesc, OnecatGemmFp16StridedBatchedDesc,
+    OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc,
+    OnecatGgmlType, OnecatHadamard128Desc, OnecatHc1HopDesc, OnecatHcCollapseExpandDesc,
+    OnecatHcCombineDesc, OnecatHcMixesDesc, OnecatHcNormDesc, OnecatHcPack1HopDesc,
+    OnecatHcPeerReduceDesc, OnecatHcPeerUpMixDesc, OnecatHcTransitionDesc,
+    OnecatKvClipNormWriteDesc, OnecatKvCodec, OnecatKvTransferKind, OnecatKvTransferOp,
+    OnecatLayerNormDesc, OnecatLmHeadQpnDesc, OnecatLocalTopkDesc, OnecatLogitSoftcapDesc,
+    OnecatLoopControllerDesc, OnecatLoraBgmvDesc, OnecatMacroBlockKind, OnecatMlaAttnDesc,
+    OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc, OnecatMlaDcpLatent576AttnDesc,
+    OnecatMlaDcpTopkCoalDesc, OnecatMlaIdxHadamardPrepDesc, OnecatMlaIdxWkWprojDesc,
+    OnecatMlaIndexInt8Desc, OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc,
+    OnecatMlaLatent576PrepDesc, OnecatMlaPrepDesc, OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc,
+    OnecatMlaTopkCausalDesc, OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc, OnecatMoeActivation,
+    OnecatMoeDenseDesc, OnecatMoeDenseSoftcapDesc, OnecatMoeFp8Qpn8GuRepackDesc,
+    OnecatMoeFp8Qpn8GuSharedDesc, OnecatMoeFusedDesc, OnecatMoeGgufDesc, OnecatMoeMxfp4ForwardDesc,
+    OnecatMoeMxfp4LatentDesc, OnecatMoeMxfp4PrepackDesc, OnecatMoeMxfp4QpnGuForwardDesc,
+    OnecatMoeMxfp4QpnGuRepackDesc, OnecatMoeNvfp4GroupedDesc, OnecatMoeNvfp4PrepackDesc,
+    OnecatMoeNvfp4SoftcapDesc, OnecatMoeRouterCoopPlanDesc, OnecatMoeRouterDesc,
+    OnecatMoeRouterPlanDesc, OnecatMoeRouterSqrtSpDesc, OnecatMoeSigmoidTopkDesc,
+    OnecatMoeSkinnyNvfp4W2Desc, OnecatMoeSkinnyNvfp4W13Desc, OnecatMoeSkinnyPrefillDesc,
+    OnecatMoeSkinnyW2Desc, OnecatMoeSkinnyW13Desc, OnecatMoeWna16Desc, OnecatMtpAdvanceDesc,
+    OnecatMtpCommitSyncDesc, OnecatMtpPrepRoundDesc, OnecatNgramDilatedConvDesc,
+    OnecatNgramGateDesc, OnecatNvfp4ArgmaxRemapDesc, OnecatNvfp4DirectPushDesc,
+    OnecatNvfp4QkvzBaDesc, OnecatNvfp4Qpn2ExDesc, OnecatNvfp4Qpn2Split4Desc,
+    OnecatP2pArConvRmsNormDesc, OnecatPad3dIm2colDesc, OnecatPagedAttnDesc,
+    OnecatPagedLatentInt8WriteDesc, OnecatPagedLatentWriteDesc, OnecatPenaltyMaskDesc,
+    OnecatPooledKeyDesc, OnecatPooledKeyExpandDesc, OnecatQkNormMropeKvDesc,
+>>>>>>> origin/main
     OnecatQkNormRopeKvDesc, OnecatQrClipScaleDesc, OnecatQsaDenseDecodeDesc,
     OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc, OnecatQsaScorerDesc, OnecatQsaShardSelectDesc,
     OnecatQsaSparseAttnDesc, OnecatQsaTopkPagesDesc, OnecatQuantLayout, OnecatQuantizeNvfp4Desc,
@@ -147,7 +179,10 @@ pub struct DeviceInfo {
     pub sm_clock_mhz: i32,
     pub mem_clock_mhz: i32,
     pub total_vram_bytes: u64,
-    pub free_vram_bytes: u64,
+    /// Free VRAM right now; `None` until `measure_free` ran. Measuring creates a CUDA context on
+    /// the card in this process, so `probe_all_devices` leaves it unset and only the cards a
+    /// process runs on are measured.
+    pub free_vram_bytes: Option<u64>,
     pub nvlink_peers_mask: u32,
     pub ecc_uncorrected: u64,
     pub name: String,
@@ -166,7 +201,7 @@ impl From<OnecatDeviceInfo> for DeviceInfo {
             sm_clock_mhz: raw.sm_clock_mhz,
             mem_clock_mhz: raw.mem_clock_mhz,
             total_vram_bytes: raw.total_vram_bytes,
-            free_vram_bytes: raw.free_vram_bytes,
+            free_vram_bytes: None,
             nvlink_peers_mask: raw.nvlink_peers_mask,
             ecc_uncorrected: raw.ecc_uncorrected,
             name,
@@ -180,6 +215,24 @@ pub fn device_count() -> Result<i32> {
     Ok(count)
 }
 
+impl DeviceInfo {
+    /// Reads the free VRAM of this card; creates its CUDA context in the calling process.
+    pub fn measure_free(&mut self) -> Result<u64> {
+        let free = device_free_vram(self.device_id)?;
+        self.free_vram_bytes = Some(free);
+        Ok(free)
+    }
+}
+
+/// Free VRAM of card `device_id` right now. Creates the card's CUDA context in the calling
+/// process: ask only for cards this process runs on.
+pub fn device_free_vram(device_id: i32) -> Result<u64> {
+    let mut free = 0u64;
+    check(unsafe { ffi::onecat_device_free_vram(device_id, &mut free) })?;
+    Ok(free)
+}
+
+/// Static properties of a card; never creates a CUDA context (see `DeviceInfo::free_vram_bytes`).
 pub fn device_query(device_id: i32) -> Result<DeviceInfo> {
     let mut raw = OnecatDeviceInfo::default();
     check(unsafe { ffi::onecat_device_query(device_id, &mut raw) })?;
@@ -1348,6 +1401,9 @@ pub unsafe fn concat_2way_fp16(
 
 #[cfg(test)]
 mod abi_layout_tests;
+
+#[cfg(test)]
+mod device_probe_tests;
 
 #[cfg(test)]
 mod comm_wide_res_layout_tests {

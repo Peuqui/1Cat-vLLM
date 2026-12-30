@@ -888,7 +888,7 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatDeviceInfo, device_id), ONECAT_ABI_FIELD(OnecatDeviceInfo, sm_major),
     ONECAT_ABI_FIELD(OnecatDeviceInfo, sm_minor), ONECAT_ABI_FIELD(OnecatDeviceInfo, sm_count),
     ONECAT_ABI_FIELD(OnecatDeviceInfo, sm_clock_mhz), ONECAT_ABI_FIELD(OnecatDeviceInfo, mem_clock_mhz),
-    ONECAT_ABI_FIELD(OnecatDeviceInfo, total_vram_bytes), ONECAT_ABI_FIELD(OnecatDeviceInfo, free_vram_bytes),
+    ONECAT_ABI_FIELD(OnecatDeviceInfo, total_vram_bytes),
     ONECAT_ABI_FIELD(OnecatDeviceInfo, nvlink_peers_mask), ONECAT_ABI_FIELD(OnecatDeviceInfo, ecc_uncorrected),
     ONECAT_ABI_FIELD(OnecatDeviceInfo, name),
     ONECAT_ABI_SIZE(OnecatVramPoolStats),
@@ -1548,6 +1548,7 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatCommPushRmsNormF32Desc, residual_inout_fp16), ONECAT_ABI_FIELD(OnecatCommPushRmsNormF32Desc, norm_weight_fp16),
     ONECAT_ABI_FIELD(OnecatCommPushRmsNormF32Desc, num_tokens), ONECAT_ABI_FIELD(OnecatCommPushRmsNormF32Desc, hidden_size),
     ONECAT_ABI_FIELD(OnecatCommPushRmsNormF32Desc, eps), ONECAT_ABI_FIELD(OnecatCommPushRmsNormF32Desc, zero_src_f32),
+<<<<<<< HEAD
     ONECAT_ABI_SIZE(OnecatKdaRecurrentDesc),
     ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, qkv), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, g_raw),
     ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, beta_raw), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, a_log),
@@ -1560,6 +1561,19 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, beta_row_stride),
     ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, lower_bound),
     ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, scale),
+=======
+    ONECAT_ABI_SIZE(OnecatGemmFp16HeadBatchedDesc),
+    ONECAT_ABI_FIELD(OnecatGemmFp16HeadBatchedDesc, x), ONECAT_ABI_FIELD(OnecatGemmFp16HeadBatchedDesc, w),
+    ONECAT_ABI_FIELD(OnecatGemmFp16HeadBatchedDesc, out), ONECAT_ABI_FIELD(OnecatGemmFp16HeadBatchedDesc, m),
+    ONECAT_ABI_FIELD(OnecatGemmFp16HeadBatchedDesc, heads), ONECAT_ABI_FIELD(OnecatGemmFp16HeadBatchedDesc, k),
+    ONECAT_ABI_FIELD(OnecatGemmFp16HeadBatchedDesc, n),
+    ONECAT_ABI_SIZE(OnecatHadamard128Desc),
+    ONECAT_ABI_FIELD(OnecatHadamard128Desc, input_fp16), ONECAT_ABI_FIELD(OnecatHadamard128Desc, output_fp16), ONECAT_ABI_FIELD(OnecatHadamard128Desc, num_rows), ONECAT_ABI_FIELD(OnecatHadamard128Desc, scale),
+    ONECAT_ABI_SIZE(OnecatPooledKeyDesc),
+    ONECAT_ABI_FIELD(OnecatPooledKeyDesc, k_fp16), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, gate_fp16), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, ape_fp16), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, positions), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, token_to_seq), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, state_slots), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, ring_k_fp16), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, ring_gate_fp16), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, pooled_fp16), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, num_tokens), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, pool_size), ONECAT_ABI_FIELD(OnecatPooledKeyDesc, ring_size),
+    ONECAT_ABI_SIZE(OnecatPooledKeyExpandDesc),
+    ONECAT_ABI_FIELD(OnecatPooledKeyExpandDesc, pool_topk), ONECAT_ABI_FIELD(OnecatPooledKeyExpandDesc, positions), ONECAT_ABI_FIELD(OnecatPooledKeyExpandDesc, out_topk), ONECAT_ABI_FIELD(OnecatPooledKeyExpandDesc, num_rows), ONECAT_ABI_FIELD(OnecatPooledKeyExpandDesc, topk_pools), ONECAT_ABI_FIELD(OnecatPooledKeyExpandDesc, pool_size),
+>>>>>>> origin/main
 };
 
 }  // namespace
