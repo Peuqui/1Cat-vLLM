@@ -4848,6 +4848,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatMoeNvfp4PrepackDesc, is_w13),
     ),
     (
+        "OnecatMoeNvfp4PrepackDesc",
+        Some("scale_format"),
+        offset_of!(ffi::OnecatMoeNvfp4PrepackDesc, scale_format),
+    ),
+    (
         "OnecatMoeSkinnyNvfp4W13Desc",
         None,
         size_of::<ffi::OnecatMoeSkinnyNvfp4W13Desc>(),
@@ -4931,6 +4936,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatMoeSkinnyNvfp4W13Desc",
         Some("vec4_interleaved"),
         offset_of!(ffi::OnecatMoeSkinnyNvfp4W13Desc, vec4_interleaved),
+    ),
+    (
+        "OnecatMoeSkinnyNvfp4W13Desc",
+        Some("scale_format"),
+        offset_of!(ffi::OnecatMoeSkinnyNvfp4W13Desc, scale_format),
     ),
     (
         "OnecatMoeSkinnyNvfp4W2Desc",
@@ -5061,6 +5071,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatMoeSkinnyNvfp4W2Desc",
         Some("tile_counter_bytes"),
         offset_of!(ffi::OnecatMoeSkinnyNvfp4W2Desc, tile_counter_bytes),
+    ),
+    (
+        "OnecatMoeSkinnyNvfp4W2Desc",
+        Some("scale_format"),
+        offset_of!(ffi::OnecatMoeSkinnyNvfp4W2Desc, scale_format),
     ),
     (
         "OnecatMoeNvfp4GroupedDesc",
@@ -5196,6 +5211,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatMoeNvfp4GroupedDesc",
         Some("activation"),
         offset_of!(ffi::OnecatMoeNvfp4GroupedDesc, activation),
+    ),
+    (
+        "OnecatMoeNvfp4GroupedDesc",
+        Some("scale_format"),
+        offset_of!(ffi::OnecatMoeNvfp4GroupedDesc, scale_format),
     ),
     (
         "OnecatMoeDenseDesc",
@@ -7021,6 +7041,16 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatTpMergeSampleDesc, seeds),
     ),
     (
+        "OnecatTpMergeSampleDesc",
+        Some("out_merged_probs"),
+        offset_of!(ffi::OnecatTpMergeSampleDesc, out_merged_probs),
+    ),
+    (
+        "OnecatTpMergeSampleDesc",
+        Some("gathered_rows"),
+        offset_of!(ffi::OnecatTpMergeSampleDesc, gathered_rows),
+    ),
+    (
         "OnecatSpecRejectionTopkDesc",
         None,
         size_of::<ffi::OnecatSpecRejectionTopkDesc>(),
@@ -7915,11 +7945,6 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatDeviceInfo",
         Some("total_vram_bytes"),
         offset_of!(ffi::OnecatDeviceInfo, total_vram_bytes),
-    ),
-    (
-        "OnecatDeviceInfo",
-        Some("free_vram_bytes"),
-        offset_of!(ffi::OnecatDeviceInfo, free_vram_bytes),
     ),
     (
         "OnecatDeviceInfo",
@@ -14012,7 +14037,265 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         Some("zero_src_f32"),
         offset_of!(ffi::OnecatCommPushRmsNormF32Desc, zero_src_f32),
     ),
+    (
+        "OnecatGemmFp16HeadBatchedDesc",
+        None,
+        size_of::<ffi::OnecatGemmFp16HeadBatchedDesc>(),
+    ),
+    (
+        "OnecatGemmFp16HeadBatchedDesc",
+        Some("x"),
+        offset_of!(ffi::OnecatGemmFp16HeadBatchedDesc, x),
+    ),
+    (
+        "OnecatGemmFp16HeadBatchedDesc",
+        Some("w"),
+        offset_of!(ffi::OnecatGemmFp16HeadBatchedDesc, w),
+    ),
+    (
+        "OnecatGemmFp16HeadBatchedDesc",
+        Some("out"),
+        offset_of!(ffi::OnecatGemmFp16HeadBatchedDesc, out),
+    ),
+    (
+        "OnecatGemmFp16HeadBatchedDesc",
+        Some("m"),
+        offset_of!(ffi::OnecatGemmFp16HeadBatchedDesc, m),
+    ),
+    (
+        "OnecatGemmFp16HeadBatchedDesc",
+        Some("heads"),
+        offset_of!(ffi::OnecatGemmFp16HeadBatchedDesc, heads),
+    ),
+    (
+        "OnecatGemmFp16HeadBatchedDesc",
+        Some("k"),
+        offset_of!(ffi::OnecatGemmFp16HeadBatchedDesc, k),
+    ),
+    (
+        "OnecatGemmFp16HeadBatchedDesc",
+        Some("n"),
+        offset_of!(ffi::OnecatGemmFp16HeadBatchedDesc, n),
+    ),
+    (
+        "OnecatHadamard128Desc",
+        None,
+        size_of::<ffi::OnecatHadamard128Desc>(),
+    ),
+    (
+        "OnecatHadamard128Desc",
+        Some("input_fp16"),
+        offset_of!(ffi::OnecatHadamard128Desc, input_fp16),
+    ),
+    (
+        "OnecatHadamard128Desc",
+        Some("output_fp16"),
+        offset_of!(ffi::OnecatHadamard128Desc, output_fp16),
+    ),
+    (
+        "OnecatHadamard128Desc",
+        Some("num_rows"),
+        offset_of!(ffi::OnecatHadamard128Desc, num_rows),
+    ),
+    (
+        "OnecatHadamard128Desc",
+        Some("scale"),
+        offset_of!(ffi::OnecatHadamard128Desc, scale),
+    ),
+    (
+        "OnecatPooledKeyDesc",
+        None,
+        size_of::<ffi::OnecatPooledKeyDesc>(),
+    ),
+    (
+        "OnecatPooledKeyDesc",
+        Some("k_fp16"),
+        offset_of!(ffi::OnecatPooledKeyDesc, k_fp16),
+    ),
+    (
+        "OnecatPooledKeyDesc",
+        Some("gate_fp16"),
+        offset_of!(ffi::OnecatPooledKeyDesc, gate_fp16),
+    ),
+    (
+        "OnecatPooledKeyDesc",
+        Some("ape_fp16"),
+        offset_of!(ffi::OnecatPooledKeyDesc, ape_fp16),
+    ),
+    (
+        "OnecatPooledKeyDesc",
+        Some("positions"),
+        offset_of!(ffi::OnecatPooledKeyDesc, positions),
+    ),
+    (
+        "OnecatPooledKeyDesc",
+        Some("token_to_seq"),
+        offset_of!(ffi::OnecatPooledKeyDesc, token_to_seq),
+    ),
+    (
+        "OnecatPooledKeyDesc",
+        Some("state_slots"),
+        offset_of!(ffi::OnecatPooledKeyDesc, state_slots),
+    ),
+    (
+        "OnecatPooledKeyDesc",
+        Some("ring_k_fp16"),
+        offset_of!(ffi::OnecatPooledKeyDesc, ring_k_fp16),
+    ),
+    (
+        "OnecatPooledKeyDesc",
+        Some("ring_gate_fp16"),
+        offset_of!(ffi::OnecatPooledKeyDesc, ring_gate_fp16),
+    ),
+    (
+        "OnecatPooledKeyDesc",
+        Some("pooled_fp16"),
+        offset_of!(ffi::OnecatPooledKeyDesc, pooled_fp16),
+    ),
+    (
+        "OnecatPooledKeyDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatPooledKeyDesc, num_tokens),
+    ),
+    (
+        "OnecatPooledKeyDesc",
+        Some("pool_size"),
+        offset_of!(ffi::OnecatPooledKeyDesc, pool_size),
+    ),
+    (
+        "OnecatPooledKeyDesc",
+        Some("ring_size"),
+        offset_of!(ffi::OnecatPooledKeyDesc, ring_size),
+    ),
+    (
+        "OnecatPooledKeyExpandDesc",
+        None,
+        size_of::<ffi::OnecatPooledKeyExpandDesc>(),
+    ),
+    (
+        "OnecatPooledKeyExpandDesc",
+        Some("pool_topk"),
+        offset_of!(ffi::OnecatPooledKeyExpandDesc, pool_topk),
+    ),
+    (
+        "OnecatPooledKeyExpandDesc",
+        Some("positions"),
+        offset_of!(ffi::OnecatPooledKeyExpandDesc, positions),
+    ),
+    (
+        "OnecatPooledKeyExpandDesc",
+        Some("out_topk"),
+        offset_of!(ffi::OnecatPooledKeyExpandDesc, out_topk),
+    ),
+    (
+        "OnecatPooledKeyExpandDesc",
+        Some("num_rows"),
+        offset_of!(ffi::OnecatPooledKeyExpandDesc, num_rows),
+    ),
+    (
+        "OnecatPooledKeyExpandDesc",
+        Some("topk_pools"),
+        offset_of!(ffi::OnecatPooledKeyExpandDesc, topk_pools),
+    ),
+    (
+        "OnecatPooledKeyExpandDesc",
+        Some("pool_size"),
+        offset_of!(ffi::OnecatPooledKeyExpandDesc, pool_size),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        None,
+        size_of::<ffi::OnecatKdaRecurrentDesc>(),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("qkv"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, qkv),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("g_raw"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, g_raw),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("beta_raw"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, beta_raw),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("a_log"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, a_log),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("dt_bias"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, dt_bias),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("ssm_state"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, ssm_state),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("state_slots"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, state_slots),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("query_start_loc"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, query_start_loc),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("output"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, output),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("num_seqs"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, num_seqs),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, num_tokens),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("num_heads"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, num_heads),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("head_dim"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, head_dim),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("qkv_row_stride"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, qkv_row_stride),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("beta_row_stride"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, beta_row_stride),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("lower_bound"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, lower_bound),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("scale"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, scale),
+    ),
 ];
+
+/// The `scale_format` values are ABI: the C header pins the same numbers in `test_abi_layout.cu`.
+const _: () = assert!(ffi::ONECAT_NVFP4_SCALES_FP8 == 0 && ffi::ONECAT_NVFP4_SCALES_S6_PLANES == 1);
 
 #[test]
 fn test_abi_layout() {

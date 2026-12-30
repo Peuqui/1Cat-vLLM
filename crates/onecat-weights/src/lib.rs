@@ -50,6 +50,7 @@ pub mod preflight;
 mod qsa_probe;
 pub mod rebalance_pp;
 pub mod safetensors;
+pub mod scale_planes;
 mod slice_io;
 pub mod source;
 mod st_reader;
@@ -131,3 +132,6 @@ pub use safetensors::{
 };
 pub use source::{SourceDtype, SourceFormat, SourceTensorMeta, WeightSource};
 pub use st_reader::{RawSafetensorsStore, RawStDtype, RawStMeta};
+
+#[cfg(test)]
+mod auto_pack_nvfp4_lm_head_tests;

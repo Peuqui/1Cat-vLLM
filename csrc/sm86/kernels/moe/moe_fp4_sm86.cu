@@ -599,6 +599,10 @@ extern "C" OnecatStatus onecat_moe_nvfp4_qpn_prepack(
     onecat::detail::set_last_error("onecat_moe_nvfp4_qpn_prepack: invalid");
     return ONECAT_ERR_INVALID_ARG;
   }
+  if (!onecat::detail::nvfp4_scales_are_fp8(desc->scale_format,
+                                            "onecat_moe_nvfp4_qpn_prepack")) {
+    return ONECAT_ERR_INVALID_ARG;
+  }
   onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
   if (dg.err != cudaSuccess) {
     return onecat::detail::check_cuda(dg.err, "moe_nvfp4_qpn_prepack");
@@ -672,7 +676,9 @@ extern "C" OnecatStatus onecat_moe_skinny_nvfp4_w13_swiglu(
     const OnecatMoeSkinnyNvfp4W13Desc* desc, OnecatStream stream) {
   if (!desc || !desc->x || !desc->w13_qcodes || !desc->w13_qscales ||
       !desc->perm || !desc->gids || !desc->goff || !desc->inter_slots ||
-      desc->num_tokens < 0) {
+      desc->num_tokens < 0 ||
+      !onecat::detail::nvfp4_scales_are_fp8(desc->scale_format,
+                                            "onecat_moe_skinny_nvfp4_w13_swiglu")) {
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->num_tokens == 0) return ONECAT_OK;
@@ -700,7 +706,9 @@ extern "C" OnecatStatus onecat_moe_skinny_nvfp4_w2(
     const OnecatMoeSkinnyNvfp4W2Desc* desc, OnecatStream stream) {
   if (!desc || !desc->inter_slots || !desc->w2_qcodes || !desc->w2_qscales ||
       !desc->topk_weights || !desc->perm || !desc->gids || !desc->goff ||
-      !desc->output || desc->num_tokens < 0) {
+      !desc->output || desc->num_tokens < 0 ||
+      !onecat::detail::nvfp4_scales_are_fp8(desc->scale_format,
+                                            "onecat_moe_skinny_nvfp4_w2")) {
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->p2p_ll_handle != nullptr) return ONECAT_ERR_UNSUPPORTED;
@@ -729,12 +737,26 @@ extern "C" OnecatStatus onecat_moe_skinny_nvfp4_w2(
   return check_kernel_launch("skinny_nvfp4_w2_sm86");
 }
 
+// The grouped forward keeps only the W13 output in the workspace.
+extern "C" size_t onecat_moe_nvfp4_grouped_workspace_bytes(int32_t num_tokens,
+                                                           int32_t num_experts, int32_t top_k,
+                                                           int32_t hidden_size,
+                                                           int32_t intermediate_size) {
+  if (num_tokens <= 0 || num_experts <= 0 || top_k <= 0 || hidden_size <= 0 ||
+      intermediate_size <= 0) {
+    return 0;
+  }
+  return static_cast<size_t>(num_tokens) * top_k * intermediate_size * sizeof(half);
+}
+
 extern "C" OnecatStatus onecat_moe_nvfp4_grouped_forward(
     OnecatSession sess, const OnecatMoeNvfp4GroupedDesc* desc,
     OnecatStream stream) {
   if (!desc || !desc->hidden_states || !desc->w13_codes || !desc->w13_scales ||
       !desc->w2_codes || !desc->w2_scales || !desc->expert_ids ||
-      !desc->expert_weights || !desc->output || desc->num_tokens < 0) {
+      !desc->expert_weights || !desc->output || desc->num_tokens < 0 ||
+      !onecat::detail::nvfp4_scales_are_fp8(desc->scale_format,
+                                            "onecat_moe_nvfp4_grouped_forward")) {
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->num_tokens == 0) return ONECAT_OK;

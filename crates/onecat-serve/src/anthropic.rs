@@ -2,7 +2,6 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.2.1 — Anthropic Messages API (/v1/messages) HTTP handler.
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::json_extract::ApiJson;
@@ -10,7 +9,6 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use onecat_engine::request::TokenMaskProvider;
 use onecat_engine::{FinishReason, GenerationHandle};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -41,7 +39,7 @@ use crate::parsers::{
     OutputStreamParser, ParserFamily, ToolParamSchemaIndex,
     parse_complete_with_finish_stop_and_tools,
 };
-use crate::sampling_defaults::{hash_session_key, wrap_thinking_budget};
+use crate::sampling_defaults::hash_session_key;
 use crate::status::{finalize_structured_content, resolve_context_budget};
 use crate::vision_input;
 
@@ -226,6 +224,7 @@ pub(crate) fn prepare_anthropic_prompt(
 pub async fn anthropic_messages_handler(
     State(state): State<ServeState>,
     ext_span: Option<Extension<ActiveRequestSpan>>,
+    ext_admit: Option<Extension<onecat_engine::HttpAdmissionTicket>>,
     ApiJson(req): ApiJson<AnthropicMessagesRequest>,
 ) -> Response {
     let span = ext_span.map_or_else(ActiveRequestSpan::disabled, |Extension(s)| s);
@@ -415,13 +414,7 @@ pub async fn anthropic_messages_handler(
             return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", err);
         }
     };
-    let token_mask: Option<Arc<dyn TokenMaskProvider>> = wrap_thinking_budget(
-        base_mask,
-        thinking_budget,
-        state.close_think_token,
-        state.open_think_token,
-        implicit_thinking,
-    );
+    let (token_mask, _) = state.budget_mask(base_mask, thinking_budget, implicit_thinking);
 
     let t_submit = Instant::now();
     let req_timeout = state.ops.request_timeout();
@@ -434,6 +427,7 @@ pub async fn anthropic_messages_handler(
         token_mask,
         lora_adapter,
     );
+    crate::release_admission(ext_admit);
     let msg_id = format!("msg_{}", Uuid::new_v4().simple());
     let parser_family = state.parser_family;
     let tool_schemas = parse_tools
@@ -683,3 +677,7 @@ pub(crate) async fn collect_anthropic_nonstream_with_progress(
 #[cfg(test)]
 #[path = "anthropic_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "anthropic_tool_reference_tests.rs"]
+mod tool_reference_tests;

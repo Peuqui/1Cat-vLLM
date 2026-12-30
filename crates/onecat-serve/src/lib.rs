@@ -5,6 +5,7 @@
 pub mod anthropic;
 mod anthropic_stream;
 mod anthropic_types;
+pub mod audio_tower_worker;
 pub mod chat_template;
 mod chat_template_lists;
 mod chat_template_pycompat;
@@ -12,10 +13,12 @@ mod chat_templates_builtin;
 mod chat_templates_deepseek;
 mod control_tokens;
 pub mod embeddings;
+mod glimmer_budget;
 pub mod grammar;
 mod grammar_tok;
 mod json_extract;
 pub mod lora_api;
+mod media_order;
 mod media_parse;
 pub mod media_policy;
 pub mod metrics;
@@ -33,6 +36,12 @@ pub mod pd_client;
 mod pd_wire_bin;
 mod port_reservation;
 mod progress_timeout;
+pub mod realtime;
+pub mod realtime_audio;
+mod realtime_locate;
+mod realtime_turn;
+mod realtime_types;
+mod realtime_video;
 pub mod responses;
 mod responses_stream;
 mod responses_tools;
@@ -47,6 +56,7 @@ pub mod status;
 mod text_scan;
 pub mod thinking_budget;
 mod tool_history;
+mod tool_reference;
 pub mod vision_input;
 
 use std::sync::{Arc, OnceLock};
@@ -110,12 +120,14 @@ pub struct ServeState {
     pub metrics: Arc<ServeMetrics>,
     pub ops: Arc<OpsState>,
     pub vision_meta: VisionModelMetadata,
+    pub audio_tower: Option<audio_tower_worker::AudioTowerHandle>,
     pictures: Arc<vision_input::PictureCache>,
     pub http_client: reqwest::Client,
     pub created_unix: u64,
     pub default_sampling: DefaultSamplingConfig,
     pub close_think_token: Option<(i32, &'static str)>,
     pub open_think_token: Option<i32>,
+    self_recipient: Option<usize>,
     vocab_pieces: Arc<Vec<String>>,
     eos_token_ids: Vec<u32>,
     grammar_factory: Arc<OnceLock<CachedGrammarFactory>>,
@@ -152,6 +164,39 @@ impl ServeState {
         );
         let parser_family = ParserFamily::detect(arch_hint, &served_name);
         let vision_meta = VisionModelMetadata::from_model_dirs(&cfg.model_path, &cfg.pack_dir);
+        let audio_tower = match (
+            ops_cfg.audio_bridge.whisper_dir.clone(),
+            ops_cfg.audio_bridge.projector_dir.clone(),
+        ) {
+            (Some(w_dir), Some(p_dir)) => {
+                let dev_id = ops_cfg
+                    .audio_bridge
+                    .audio_device_id
+                    .unwrap_or_else(|| engine.plan().devices.last().copied().unwrap_or(0));
+                match audio_tower_worker::AudioTowerHandle::spawn(
+                    dev_id,
+                    w_dir.clone(),
+                    p_dir.clone(),
+                ) {
+                    Ok(handle) => {
+                        info!(
+                            device = dev_id,
+                            whisper_dir = %w_dir.display(),
+                            projector_dir = %p_dir.display(),
+                            text_hidden = handle.config().text_hidden,
+                            stack_factor = handle.config().stack_factor,
+                            "loaded native GPU AudioTower"
+                        );
+                        Some(handle)
+                    }
+                    Err(err) => {
+                        tracing::error!(device = dev_id, error = %err, "failed to load native GPU AudioTower");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())
@@ -201,12 +246,14 @@ impl ServeState {
             metrics,
             ops,
             vision_meta,
+            audio_tower,
             pictures: Arc::default(),
             http_client,
             created_unix: unix_now(),
             default_sampling,
             close_think_token,
             open_think_token,
+            self_recipient: vocab_pieces.iter().position(|s| s == "=self"),
             vocab_pieces,
             eos_token_ids,
             grammar_factory: Arc::new(OnceLock::new()),
@@ -300,6 +347,12 @@ pub fn build_router_from_state(state: ServeState) -> Router {
         .route("/v1/completions", post(completions_handler))
         .route("/v1/embeddings", post(embeddings_handler))
         .route("/v1/responses", post(responses_handler))
+        .route("/v1/realtime", get(realtime::realtime_ws_handler))
+        .route("/api-ws/v1/realtime", get(realtime::realtime_ws_handler))
+        .route(
+            "/v1/realtime/sessions",
+            post(realtime::realtime_sessions_handler),
+        )
         .route("/v1/messages", post(anthropic_messages_handler))
         .route(
             "/v1/messages/count_tokens",
@@ -325,9 +378,40 @@ pub fn build_router_from_state(state: ServeState) -> Router {
         .route("/tokenize", post(tokenize_handler))
         .route("/metrics", get(metrics_handler))
         .with_state(state.clone())
-        .merge(pd_api::pd_routes(state))
+        .merge(pd_api::pd_routes(state.clone()))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state.engine),
+            http_admission_middleware,
+        ))
         .layer(axum::middleware::from_fn(pd_api::pd_peer_header_middleware));
     apply_ops_layers(router, ops)
+}
+
+#[inline]
+pub(crate) fn release_admission(ext: Option<axum::Extension<onecat_engine::HttpAdmissionTicket>>) {
+    if let Some(axum::Extension(ticket)) = ext {
+        ticket.release();
+    }
+}
+
+async fn http_admission_middleware(
+    axum::extract::State(engine): axum::extract::State<Arc<OnecatEngine>>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if req.method() == axum::http::Method::POST
+        && matches!(
+            req.uri().path(),
+            "/v1/chat/completions" | "/v1/completions" | "/v1/messages" | "/v1/responses"
+        )
+    {
+        let ticket = engine.begin_http_admission();
+        req.extensions_mut().insert(ticket.clone());
+        let resp = next.run(req).await;
+        ticket.release();
+        return resp;
+    }
+    next.run(req).await
 }
 
 pub fn build_router_with_name(engine: Arc<OnecatEngine>, served_name: String) -> Result<Router> {
@@ -389,7 +473,7 @@ pub async fn serve_http_with_ops(
         concat!(
             "[1Cat-vLLM ",
             env!("CARGO_PKG_VERSION"),
-            " SERVE] listening on http://{} (model={}, endpoints: /health, /ready, /v1/models, /v1/chat/completions, /v1/completions, /v1/embeddings, /v1/responses, /v1/messages, /v1/messages/count_tokens, /v1/1cat/status, /v1/sm70/acceleration, /v1/radix_digest, /v1/sleep, /v1/wake, /v1/sleep_status, /v1/load_lora_adapter, /v1/unload_lora_adapter, /tokenize, /metrics)"
+            " SERVE] listening on http://{} (model={}, endpoints: /health, /ready, /v1/models, /v1/chat/completions, /v1/completions, /v1/embeddings, /v1/responses, /v1/realtime, /v1/realtime/sessions, /v1/messages, /v1/messages/count_tokens, /v1/1cat/status, /v1/sm70/acceleration, /v1/radix_digest, /v1/sleep, /v1/wake, /v1/sleep_status, /v1/load_lora_adapter, /v1/unload_lora_adapter, /tokenize, /metrics)"
         ),
         addr, served_name
     );
@@ -588,11 +672,13 @@ async fn sleep_status_handler(State(state): State<ServeState>) -> Response {
 async fn models_handler(State(state): State<ServeState>) -> Json<ModelListResponse> {
     let max_model_len = state.engine.plan().max_context;
     let adapters = state.engine.list_lora_adapters();
-    let input_modalities = if state.engine.has_vision_tower() {
-        vec!["text", "image"]
-    } else {
-        vec!["text"]
-    };
+    let mut input_modalities = vec!["text"];
+    if state.engine.has_vision_tower() {
+        input_modalities.push("image");
+    }
+    if state.audio_tower.is_some() {
+        input_modalities.push("audio");
+    }
     let mut data = Vec::with_capacity(1 + adapters.len());
     data.push(ModelCard {
         id: state.served_name.clone(),

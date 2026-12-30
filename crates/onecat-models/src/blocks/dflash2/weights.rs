@@ -6,7 +6,6 @@ use std::ptr;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
-use onecat_ops::attention as ops_attn;
 use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{
@@ -20,8 +19,9 @@ use tracing::info;
 use crate::LinearWeight;
 
 use super::{
-    DFLASH2_MAX_TARGETS, DFlash2HostConfig, DFlash2LayerWeights, DFlash2Meta, DFlash2Shared,
-    PackedM8Weight, SharedDFlash2Engine, df_kv_buffer_layout,
+    DFLASH2_CTX_CHUNK_MAX, DFLASH2_MAX_TARGETS, DFlash2HostConfig, DFlash2LayerWeights,
+    DFlash2Meta, DFlash2Rope, DFlash2Shared, PackedM8Weight, RopeTableKey, SharedDFlash2Engine,
+    SharedDFlash2Rope, df_kv_buffer_layout,
 };
 
 pub use super::{detect_dflash2_meta, has_dflash2_weights, parse_dflash2_meta_slice};
@@ -54,15 +54,26 @@ impl SharedDFlash2Engine {
     }
 
     /// Phase 1 of two-phase "All-Fixed-First, Size-KV-Last" initialization: allocates ALL fixed
-    /// DFlash2 weights, optional FP16->INT8 M8 packs, RoPE table, auxiliary tap buffers, draft
+    /// DFlash2 weights, optional FP16->INT8 M8 packs, the RoPE row source, auxiliary tap buffers, draft
     /// scratch, candidate selector, and metadata slabs without allocating context KV caches yet.
     /// Call [`Self::attach_kv_caches`] once the host runner has sized `PagedKvArena` from live VRAM.
     pub fn init_without_kv(
         sess: &Session,
         arena: &WeightArena,
         meta: &DFlash2Meta,
+        host: DFlash2HostConfig,
+        stream: OnecatStream,
+    ) -> Result<Self> {
+        Self::init_without_kv_with_rope(sess, arena, meta, host, stream, None)
+    }
+
+    pub(crate) fn init_without_kv_with_rope(
+        sess: &Session,
+        arena: &WeightArena,
+        meta: &DFlash2Meta,
         mut host: DFlash2HostConfig,
         stream: OnecatStream,
+        shared_rope: Option<SharedDFlash2Rope>,
     ) -> Result<Self> {
         // Apply the canonical architecture-level draft KV codec policy (`Tq4Nc -> Int8PerTokenHead`).
         host.kv_codec = onecat_plan::resolve_dflash2_draft_kv_codec(host.kv_codec, true, false);
@@ -253,22 +264,25 @@ impl SharedDFlash2Engine {
         let conv_proj_is_n_sharded = conv_proj_sharded_count > 0;
 
         let rope_theta = meta.rope_theta.unwrap_or(host.rope_theta);
-        let df_cos_sin = sess.alloc_buffer(host.max_pos * (df_head_dim as usize) * 4)?;
-        ops_attn::rope_init_fp64_cache(
-            DeviceMutPtr::from_buf(&df_cos_sin),
-            host.max_pos as i32,
-            df_head_dim,
-            rope_theta,
-            1.0,
-            stream,
-        )?;
+        let rope_key =
+            RopeTableKey::new(sess.device_id(), host.max_pos, df_head_dim, rope_theta, 1.0);
+        let lent_table = shared_rope.and_then(|candidate| candidate.into_matching(rope_key));
+        if let Some(table) = &lent_table {
+            info!(
+                device = sess.device_id(),
+                max_pos = host.max_pos,
+                head_dim = df_head_dim,
+                shared_bytes = table.len(),
+                "DFlash2 reuses immutable target RoPE table"
+            );
+        }
 
         let mut d_aux_taps = Vec::with_capacity(target_layer_ids.len());
         for _ in 0..target_layer_ids.len() {
             d_aux_taps.push(sess.alloc_buffer(host.max_step_tokens * (df_hidden as usize) * 2)?);
         }
         // R3: sub-chunk `d_aux_cat` / `d_ctx_hidden` to <= 512 tokens (-252 MiB VRAM on H=6144).
-        let ctx_chunk_cap = host.max_step_tokens.clamp(1, 512);
+        let ctx_chunk_cap = host.max_step_tokens.clamp(1, DFLASH2_CTX_CHUNK_MAX);
         let aux_cat_cols = if fc_is_k_sharded {
             fc.in_features() as usize
         } else {
@@ -279,6 +293,18 @@ impl SharedDFlash2Engine {
 
         let k1 = df_steps + 1;
         let max_df_toks = df_max_batch * k1;
+        let rope = DFlash2Rope::init(
+            sess,
+            lent_table,
+            host.max_pos,
+            // A prefill lane's scratch may sub-chunk wider than the main path.
+            DFLASH2_CTX_CHUNK_MAX.max(max_df_toks),
+            df_head_dim,
+            rope_theta,
+            stream,
+        )?;
+        let d_ctx_rope_rows = rope.alloc_step_rows(sess, ctx_chunk_cap)?;
+        let d_draft_rope_rows = rope.alloc_step_rows(sess, max_df_toks)?;
         // Split-K counters of the draft attention: one per query head of the largest batch.
         let attn_split_counter_slots = i32::try_from(df_max_batch)? * df_local_q;
         let df_q_dim = (df_local_q * df_head_dim) as usize;
@@ -362,7 +388,7 @@ impl SharedDFlash2Engine {
             hidden_norm: DevicePtr::from_raw(hidden_norm),
             final_norm: DevicePtr::from_raw(df_final_norm),
             layers: df_layers,
-            cos_sin_cache: df_cos_sin,
+            rope,
             k_caches: Vec::new(),
             v_caches: Vec::new(),
             df_kv_bytes: 0,
@@ -404,6 +430,8 @@ impl SharedDFlash2Engine {
             d_ctx_hidden,
             d_ctx_kv_all,
             ctx_chunk_cap,
+            d_ctx_rope_rows,
+            d_draft_rope_rows,
             meta_slot_elems,
             d_df_meta_slab: sess.alloc_zeroed(5 * meta_slot_elems * 4, stream)?,
             h_df_meta_slab,
