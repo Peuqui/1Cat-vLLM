@@ -25,7 +25,34 @@ OnecatStatus launch_moe_mxfp4_latent_prefill_tc(
     cudaStream_t cu_stream);
 OnecatStatus launch_moe_nvfp4_grouped_prefill_tc(
     const OnecatMoeNvfp4GroupedDesc* desc, cudaStream_t cu_stream);
+// Workspace with which the tiled prefill runs `num_tokens` tokens in one chunk.
+size_t nvfp4_grouped_tiled_bytes(int32_t num_tokens, int32_t num_experts, int32_t top_k,
+                                 int32_t hidden_size, int32_t intermediate_size);
 }  // namespace onecat::sm75::moe_detail
+
+namespace {
+
+// The NVFP4 grouped forward hands a call to its tiled prefill from this many tokens on. The
+// forward and onecat_moe_nvfp4_grouped_workspace_bytes read it from here.
+constexpr int32_t kTiledPrefillMinTokens = 8;
+
+}  // namespace
+
+extern "C" size_t onecat_moe_nvfp4_grouped_workspace_bytes(int32_t num_tokens,
+                                                           int32_t num_experts, int32_t top_k,
+                                                           int32_t hidden_size,
+                                                           int32_t intermediate_size) {
+  if (num_tokens <= 0 || num_experts <= 0 || top_k <= 0 || hidden_size <= 0 ||
+      intermediate_size <= 0) {
+    return 0;
+  }
+  if (num_tokens >= kTiledPrefillMinTokens) {
+    return onecat::sm75::moe_detail::nvfp4_grouped_tiled_bytes(num_tokens, num_experts, top_k,
+                                                               hidden_size, intermediate_size);
+  }
+  // The direct kernels keep only the W13 output.
+  return static_cast<size_t>(num_tokens) * top_k * intermediate_size * sizeof(half);
+}
 
 namespace {
 
@@ -432,6 +459,12 @@ void moe_fp4_w2_direct_sm75_kernel(
 
 #include "kernels/moe/moe_fp4_skinny_sm75.cuh"
 
+}  // namespace
+
+#include "kernels/moe/moe_fp4_group_decode_sm75.cuh"
+
+namespace {
+
 // Zero-malloc inline FP8 shared-down accumulation into FP32 output_fp32.
 // SCALES is the number of FP8 scale blocks per 64-column code tile: 2 and 4 for
 // block_k 32 and 16, 1 when the tile lies in one block.
@@ -630,6 +663,23 @@ extern "C" OnecatStatus onecat_moe_skinny_nvfp4_w13_swiglu(
   if (dg.err != cudaSuccess) {
     return onecat::detail::check_cuda(dg.err, "skinny_nvfp4_w13");
   }
+  // The expert-grouped paths do not look at the VEC4 flags of the descriptors:
+  // this library's prepack writes plain QPN2 whether they are set or not, and
+  // all its kernels read that.
+  if (onecat::sm75::moe_detail::skinny_decode_takes(
+          desc->num_tokens, desc->top_k, max_groups, desc->hidden_size,
+          desc->inter_size) &&
+      group_decode::aligned_to(desc->x, 4) &&
+      group_decode::aligned_to(desc->inter_slots, 4)) {
+    const onecat::sm75::moe_detail::GroupDecodeDims dims{
+        desc->num_tokens, desc->top_k, max_groups, desc->hidden_size,
+        desc->inter_size};
+    return group_decode::skinny_w13(
+        *desc, dims,
+        onecat::sm75::device_sm_count_cached(
+            onecat::detail::unwrap_stream_device(stream)),
+        onecat::detail::unwrap_stream(stream));
+  }
   const dim3 grid(static_cast<unsigned>(desc->inter_size >> 5),
                   static_cast<unsigned>(max_groups));
   skinny_nvfp4_w13_sm75_kernel<<<grid, 256, 0,
@@ -667,15 +717,31 @@ extern "C" OnecatStatus onecat_moe_skinny_nvfp4_w2(
       sizeof(half);
   if (desc->workspace != nullptr && desc->workspace_bytes >= need_slots_bytes) {
     half* out_slots = static_cast<half*>(desc->workspace);
-    const dim3 gw2(static_cast<unsigned>(desc->hidden_size >> 5),
-                   static_cast<unsigned>(max_groups));
-    skinny_nvfp4_w2_grouped_sm75_kernel<<<gw2, 128, 0, cu_stream>>>(
-        static_cast<const half*>(desc->inter_slots),
-        static_cast<const uint2*>(desc->w2_qcodes),
-        static_cast<const uint8_t*>(desc->w2_qscales), desc->w2_gscales,
-        desc->w2_global_scale_host, desc->perm, desc->gids, desc->goff,
-        out_slots, desc->hidden_size, desc->inter_size, max_groups);
-    OnecatStatus st = check_kernel_launch("skinny_nvfp4_w2_grouped_sm75");
+    OnecatStatus st = ONECAT_OK;
+    if (onecat::sm75::moe_detail::skinny_decode_takes(
+            desc->num_tokens, desc->top_k, max_groups, desc->hidden_size,
+            desc->inter_size) &&
+        group_decode::aligned_to(desc->inter_slots, 4) &&
+        group_decode::aligned_to(out_slots, 16)) {
+      const onecat::sm75::moe_detail::GroupDecodeDims dims{
+          desc->num_tokens, desc->top_k, max_groups, desc->hidden_size,
+          desc->inter_size};
+      st = group_decode::skinny_w2(
+          *desc, dims, out_slots,
+          onecat::sm75::device_sm_count_cached(
+              onecat::detail::unwrap_stream_device(stream)),
+          cu_stream);
+    } else {
+      const dim3 gw2(static_cast<unsigned>(desc->hidden_size >> 5),
+                     static_cast<unsigned>(max_groups));
+      skinny_nvfp4_w2_grouped_sm75_kernel<<<gw2, 128, 0, cu_stream>>>(
+          static_cast<const half*>(desc->inter_slots),
+          static_cast<const uint2*>(desc->w2_qcodes),
+          static_cast<const uint8_t*>(desc->w2_qscales), desc->w2_gscales,
+          desc->w2_global_scale_host, desc->perm, desc->gids, desc->goff,
+          out_slots, desc->hidden_size, desc->inter_size, max_groups);
+      st = check_kernel_launch("skinny_nvfp4_w2_grouped_sm75");
+    }
     if (st != ONECAT_OK) return st;
 
     const dim3 gred(static_cast<unsigned>(desc->hidden_size >> 5),
@@ -734,8 +800,29 @@ extern "C" OnecatStatus onecat_moe_nvfp4_grouped_forward(
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
 
+  // Expert-grouped decode path (QPN2).
+  const int32_t slots = desc->num_tokens * K;
+  if (desc->layout == ONECAT_LAYOUT_NVFP4_QPN2 &&
+      onecat::sm75::moe_detail::decode_takes(desc->num_tokens, K,
+                                             desc->num_experts, H, I) &&
+      group_decode::aligned_to(desc->hidden_states, 4) &&
+      group_decode::aligned_to(desc->output, 16) &&
+      group_decode::aligned_to(desc->shared_out, 16) &&
+      group_decode::aligned_to(desc->workspace, 16)) {
+    const onecat::sm75::moe_detail::GroupDecodeDims dims{desc->num_tokens, K,
+                                                         slots, H, I};
+    const auto layout =
+        group_decode::workspace_layout(dims, desc->num_experts);
+    if (desc->workspace_bytes >= layout.bytes) {
+      return group_decode::grouped_forward(
+          *desc, dims, layout,
+          onecat::sm75::device_sm_count_cached(resolve_device(sess, stream)),
+          cu_stream);
+    }
+  }
+
   // Grouped Turing m16n8k8 TensorCore path for M >= 8 (C=8, DFlash2 verify & prefill)!
-  if (desc->num_tokens >= 8) {
+  if (desc->num_tokens >= kTiledPrefillMinTokens) {
     OnecatStatus tc_st =
         onecat::sm75::moe_detail::launch_moe_nvfp4_grouped_prefill_tc(
             desc, cu_stream);
