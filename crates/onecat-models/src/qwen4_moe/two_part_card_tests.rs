@@ -402,7 +402,7 @@ fn two_parts_leave_the_hidden_states_of_two_consecutive_passes() {
     let cfg = EngineConfig {
         model_path: pack.clone(),
         pack_dir: pack.clone(),
-        tp_size: 2,
+        stage_layout: onecat_plan::StageLayout::uniform(2, 1).unwrap(),
         max_context: 16384,
         max_concurrency: 4,
         prefill_chunk: TOKENS as usize,
@@ -427,6 +427,8 @@ fn two_parts_leave_the_hidden_states_of_two_consecutive_passes() {
                     repack_qpn2: false,
                     strict_plan: false,
                     releasable: crate::tensors_freed_after_load(model_cfg),
+                    host_resident: Vec::new(),
+                    host_shared: Default::default(),
                 };
                 let arena =
                     WeightArena::load_rank(&sess, Some(&comm), pack, rank, 2, &load).unwrap();
