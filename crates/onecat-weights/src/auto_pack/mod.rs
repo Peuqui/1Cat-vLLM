@@ -263,11 +263,7 @@ pub fn pack_hf_safetensors_with_options(
     if opts.mmproj.is_some() {
         bail!("--mmproj only applies to GGUF models; Safetensors carry their own visual.* tensors");
     }
-    let cfg_dir = if model_path.is_file() {
-        model_path.parent().unwrap_or_else(|| Path::new("."))
-    } else {
-        model_path
-    };
+    let cfg_dir = config_dir(model_path);
     validate_shard_embed_support(cfg_dir, SourceFormat::Safetensors, opts)?;
 
     // Route specialized MoE / MLA families (Qwen4-MoE, DeepSeek-V4.1, DSpark5) first.

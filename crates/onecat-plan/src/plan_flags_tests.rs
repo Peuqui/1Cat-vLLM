@@ -626,40 +626,26 @@ fn a_host_backed_kv_pool_leaves_its_prefix_share_to_the_states() {
     assert!(plan.host_kv.active_sparse_enabled());
     let share = plan.host_kv.prefix_hicache_bytes_per_rank;
     assert_eq!(share * 4, 30 * GIB, "a quarter of the budget");
-    assert_eq!(plan.host_kv.prefix_kv_bytes_per_rank(true), 0);
+    assert_eq!(plan.host_text_bytes_per_rank(true), 0);
     // The runner measures again and may keep the pool on the GPU: evicted text then needs its
     // copies, and has the share the pool would have taken.
-    assert_eq!(plan.host_kv.prefix_kv_bytes_per_rank(false) * 4, 90 * GIB);
+    assert_eq!(plan.host_text_bytes_per_rank(false) * 4, 90 * GIB);
     let state = &plan.prefix_state;
     assert!(state.l2_host_bytes_per_rank <= share);
     assert!(state.l2_host_bytes_per_rank + state.host_bytes_per_slot > share);
 
-    // A budget too small to back the pool keeps both kinds of entries in the prefix share.
+    // A budget too small to back the pool pays for both kinds of entries: what the states do not
+    // take is for text.
     let small = q4(2.0);
     assert!(!small.host_kv.active_sparse_enabled());
     assert_eq!(
-        small.host_kv.prefix_kv_bytes_per_rank(false),
+        small.host_text_bytes_per_rank(false) + small.prefix_state.l2_host_bytes_per_rank,
         small.host_kv.prefix_hicache_bytes_per_rank
     );
     assert!(
         small.prefix_state.l2_host_bytes_per_rank * 2
             <= small.host_kv.prefix_hicache_bytes_per_rank
     );
-}
-
-#[test]
-fn a_card_whose_free_vram_was_not_measured_is_refused() {
-    let mut cards = full_mesh_v100s(4);
-    cards[2].free_vram_bytes = None;
-    let config = EngineConfig {
-        devices: vec![0, 1, 2, 3],
-        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
-        ..EngineConfig::default()
-    };
-    let err = resolve_on_volta(&config, &cards, &deepseek_v41_cfg())
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("free VRAM of GPU 2 was not measured"), "{err}");
 }
 
 #[test]
@@ -686,4 +672,19 @@ fn pipeline_stages_can_reuse_local_device_ids() {
     cfg.devices[7] = 0;
     let err = dsv41_plan(&cfg).unwrap_err();
     assert!(err.to_string().contains("duplicate GPU device 0"));
+}
+
+#[test]
+fn a_card_whose_free_vram_was_not_measured_is_refused() {
+    let mut cards = full_mesh_v100s(4);
+    cards[2].free_vram_bytes = None;
+    let config = EngineConfig {
+        devices: vec![0, 1, 2, 3],
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
+        ..EngineConfig::default()
+    };
+    let err = resolve_on_volta(&config, &cards, &deepseek_v41_cfg())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("free VRAM of GPU 2 was not measured"), "{err}");
 }

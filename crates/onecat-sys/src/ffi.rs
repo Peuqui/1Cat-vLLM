@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20401;
+pub const ONECAT_ABI_VERSION: u32 = 20403;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -4777,6 +4777,8 @@ pub struct OnecatTpMergeSampleDesc {
     pub k: i32,
     pub top_logprobs_n: i32,
     pub seeds: *const u64,
+    pub out_merged_probs: *mut f32,
+    pub gathered_rows: i32,
 }
 
 impl Default for OnecatTpMergeSampleDesc {
@@ -4804,6 +4806,8 @@ impl Default for OnecatTpMergeSampleDesc {
             k: 64,
             top_logprobs_n: 0,
             seeds: std::ptr::null(),
+            out_merged_probs: std::ptr::null_mut(),
+            gathered_rows: 0,
         }
     }
 }
@@ -6833,6 +6837,18 @@ crate::onecat_ffi_dispatch! {
         dtype: OnecatDtype,
         stream: OnecatStream,
         out_token: *mut u64,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_sandwich_norm_begin(
+        comm: OnecatComm,
+        desc: *const OnecatCommSandwichNormDesc,
+        residual_out: *mut c_void,
+        stream: OnecatStream,
+        out_token: *mut u64,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_sandwich_norm_finish(
+        comm: OnecatComm,
+        token: u64,
+        stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_comm_all_reduce_end(
         comm: OnecatComm,
@@ -9267,6 +9283,8 @@ pub enum OnecatKvTransferKind {
     ONECAT_KV_XFER_L2_TO_L3 = 4,
     ONECAT_KV_XFER_L3_TO_L2 = 5,
     ONECAT_KV_XFER_CROSS_DP_MIGRATE = 6,
+    ONECAT_KV_XFER_PD_EXPORT = 7,
+    ONECAT_KV_XFER_PD_IMPORT = 8,
 }
 
 #[repr(C)]

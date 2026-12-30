@@ -639,3 +639,13 @@ pub fn pooled_key_expand_topk(
     check(unsafe { ffi::onecat_pooled_key_expand_topk(desc, stream) })?;
     Ok(())
 }
+
+#[inline]
+pub fn attn_mla_latent_int8(
+    sess: &Session,
+    desc: &OnecatMlaLatentInt8Desc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_latent_int8(sess.raw(), desc, stream) })?;
+    Ok(())
+}

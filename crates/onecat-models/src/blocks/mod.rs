@@ -22,6 +22,7 @@ pub mod lm_head_quant;
 pub mod lora;
 pub mod moe_dispatch;
 pub mod nvfp4_experts;
+pub mod sampled_draft;
 pub mod scratch_arena;
 mod slot_ring;
 #[cfg(test)]
@@ -35,6 +36,7 @@ pub mod step_io;
 mod step_io_ring;
 pub mod tiered_kv;
 pub mod two_part_prefill;
+pub mod two_part_rows;
 pub mod vision_bridge;
 
 pub(crate) use slot_ring::{SlotClaim, SlotRing};
@@ -72,6 +74,7 @@ pub use lm_head::{LmHeadConfig, LmHeadWeight, UnifiedLmHead, finish_ngram_verify
 pub use lm_head_quant::{BoundedW8A8State, HotNvfp4DraftHead, HotQpnDraftHead, PackedQpnWeight};
 pub use moe_dispatch::{MoeExpertDims, MoeExperts, MoeForwardArgs, forward_moe_experts};
 pub use nvfp4_experts::{Nvfp4ExpertPtrs, Nvfp4ExpertsPrepack};
+pub use sampled_draft::SampledDraft;
 pub use spec_driver::{NgramLookupDrafter, SpecRoundHelpers, SpecRoundOutcome, SpeculativeDriver};
 pub use spec_selector::{
     DEFAULT_SELECTOR_TOP_K, SelectorBufferBytes, SelectorLayout, SpecCandidateSelector,
@@ -92,6 +95,7 @@ pub use two_part_prefill::{
     PartSliceMeta, TwoPartDeviceMeta, TwoPartId, TwoPartMetaBuf, TwoPartPlan, TwoPartPolicy,
     TwoPartSublayer, TwoPartWsPartition, run_two_part_layers,
 };
+pub use two_part_rows::{OwnRows, own_rows_serve};
 pub use vision_bridge::{VisionBridge, VisionEmbedCacheHook};
 
 use anyhow::{Result, bail};

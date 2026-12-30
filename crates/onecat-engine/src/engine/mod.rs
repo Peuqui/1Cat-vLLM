@@ -7,6 +7,7 @@ mod compiled_loop;
 mod compiled_vision;
 mod host_kv_slab;
 pub(crate) mod host_state_slab;
+mod http_admission;
 mod lane_boot;
 mod lane_worker;
 mod lora;
@@ -19,6 +20,7 @@ mod rank_worker;
 mod rank_worker_init;
 pub(crate) mod sampler;
 mod submit;
+mod text_codec;
 pub use lora::LoraAdapter;
 mod single_node;
 mod single_node_control;
@@ -53,6 +55,7 @@ use crate::scheduler::ContinuousScheduler;
 use crate::tokenizer::OnecatTokenizer;
 
 use self::host_kv_slab::SharedHostKvRegistry;
+pub use self::http_admission::HttpAdmissionTicket;
 pub use self::mfu::MfuCounters;
 use self::pd_api::intersect_captured_spec_ks;
 use self::rank_worker::rank_worker_main;
@@ -446,8 +449,8 @@ impl OnecatEngine {
                 active_mtp_max_batch,
                 kv_host_bytes_per_block,
                 gdn_host_bytes_per_slot,
+                l2_state_slots,
             )
-            .with_l2_state_cache(l2_state_slots)
             .with_drafter(model_cfg.family, Some(&plan.accel), split_saves)
             .with_decode_frontier_checkpoints(decode_frontier)
             .with_captured_spec_ks(captured_spec_ks);
@@ -520,58 +523,6 @@ impl OnecatEngine {
             worker_txs: std::mem::take(&mut starting.txs),
             has_vision_tower,
         })
-    }
-
-    pub fn encode_raw(&self, text: &str) -> Result<Vec<i32>> {
-        let ids = self.prompt_tokens.encode_prompt(&self.tokenizer, text)?;
-        Ok(ids.into_iter().map(|id| id as i32).collect())
-    }
-
-    pub fn encode_ordinary(&self, text: &str) -> Result<Vec<i32>> {
-        let ids = self.tokenizer.encode_ordinary(text)?;
-        Ok(ids.into_iter().map(|id| id as i32).collect())
-    }
-
-    pub fn eos_token_ids(&self) -> &[i32] {
-        &self.eos_token_ids
-    }
-
-    pub fn vocab_pieces(&self) -> Vec<String> {
-        (0..self.model_cfg.vocab_size)
-            .map(|id| {
-                self.tokenizer
-                    .decode(&[id as u32], false)
-                    .unwrap_or_default()
-            })
-            .collect()
-    }
-
-    pub fn encode(&self, text: &str) -> Result<Vec<i32>> {
-        let formatted = self.model_cfg.family.format_prompt(text);
-        self.encode_raw(formatted.as_ref())
-    }
-
-    fn decode_inner(&self, token_ids: &[i32], skip_special: bool) -> Result<String> {
-        let ids: Vec<u32> = token_ids
-            .iter()
-            .filter_map(|&t| u32::try_from(t).ok())
-            .collect();
-        self.tokenizer.decode(&ids, skip_special)
-    }
-
-    pub fn decode(&self, token_ids: &[i32]) -> Result<String> {
-        self.decode_inner(token_ids, true)
-    }
-
-    pub fn decode_raw(&self, token_ids: &[i32]) -> Result<String> {
-        self.decode_inner(token_ids, false)
-    }
-
-    pub fn decode_token_with_raw_bytes(&self, token_id: i32) -> (String, Option<Vec<u8>>) {
-        if token_id < 0 {
-            return (String::new(), None);
-        }
-        crate::scheduler::decode_token_with_raw_bytes(&self.tokenizer, token_id as u32)
     }
 
     pub fn stats(&self) -> EngineStats {
