@@ -133,6 +133,13 @@ function(onecat_sm75_add_test target_name src_path)
   endif()
 endfunction()
 
+# one source for SM70 and SM75
+onecat_sm75_add_test(test_moe_nvfp4_workspace_path
+  "${ONECAT_CORE_DIR}/tests/test_moe_nvfp4_workspace_path.cu")
+if(TARGET test_moe_nvfp4_workspace_path)
+  # the names of the recorded kernels come from the driver
+  target_link_libraries(test_moe_nvfp4_workspace_path PRIVATE CUDA::cuda_driver)
+endif()
 onecat_sm75_add_test(test_abi_layout "${ONECAT_CORE_DIR}/tests/test_abi_layout.cu")
 onecat_sm75_add_test(test_qsa_topk_order "${ONECAT_CORE_DIR}/tests/test_qsa_topk_order.cu")
 onecat_sm75_add_test(test_comm_abort_rendezvous "${ONECAT_CORE_DIR}/tests/test_comm_abort_rendezvous.cu")
@@ -144,6 +151,7 @@ target_compile_definitions(test_mla_topk_causal PRIVATE ONECAT_TEST_TOPK_CAUSAL_
 onecat_sm75_add_test(test_hc_down_silu "${ONECAT_CORE_DIR}/tests/test_hc_down_silu.cu")
 onecat_sm75_add_test(test_qsa_union_plan "${ONECAT_CORE_DIR}/tests/test_qsa_union_plan.cu")
 target_compile_definitions(test_qsa_union_plan PRIVATE ONECAT_QSA_PLAN_G8)
+onecat_sm75_add_test(test_fp8_mx32 "${ONECAT_CORE_DIR}/tests/test_fp8_mx32.cu")
 
 file(GLOB ONECAT_SM75_TEST_SRCS CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_*.cu"

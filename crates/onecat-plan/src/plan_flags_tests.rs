@@ -21,7 +21,7 @@ fn full_mesh_v100s(n: usize) -> Vec<DeviceInfo> {
             sm_clock_mhz: 1530,
             mem_clock_mhz: 877,
             total_vram_bytes: 32 * GIB,
-            free_vram_bytes: 31 * GIB,
+            free_vram_bytes: Some(31 * GIB),
             nvlink_peers_mask: all_bits & !(1u32 << id),
             ecc_uncorrected: 0,
             name: "Tesla V100-SXM2-32GB".to_string(),
@@ -400,7 +400,7 @@ fn sm86_tp2_nvlink_plan_and_mixed_sm_rejection() {
             sm_clock_mhz: 1695,
             mem_clock_mhz: 9751,
             total_vram_bytes: 48 * GIB,
-            free_vram_bytes: 47 * GIB,
+            free_vram_bytes: Some(47 * GIB),
             nvlink_peers_mask: 0b11 & !(1u32 << id),
             ecc_uncorrected: 0,
             name: "NVIDIA GeForce RTX 3090".to_string(),
@@ -452,7 +452,7 @@ fn sm80_a100_plan_and_mixed_sm_rejection() {
         sm_clock_mhz: 1410,
         mem_clock_mhz: 1593,
         total_vram_bytes: 80 * GIB,
-        free_vram_bytes: 79 * GIB,
+        free_vram_bytes: Some(79 * GIB),
         nvlink_peers_mask: 0,
         ecc_uncorrected: 0,
         name: "NVIDIA A100-SXM4-80GB".to_string(),
@@ -510,7 +510,7 @@ fn sm75_tp2_nvlink_plan_and_mixed_sm_rejection() {
             sm_clock_mhz: 1545,
             mem_clock_mhz: 7000,
             total_vram_bytes: 22 * GIB,
-            free_vram_bytes: 21 * GIB,
+            free_vram_bytes: Some(21 * GIB),
             nvlink_peers_mask: 0b11 & !(1u32 << id),
             ecc_uncorrected: 0,
             name: "NVIDIA GeForce RTX 2080 Ti".to_string(),
@@ -605,19 +605,20 @@ fn a_host_backed_kv_pool_leaves_its_prefix_share_to_the_states() {
     assert!(plan.host_kv.active_sparse_enabled());
     let share = plan.host_kv.prefix_hicache_bytes_per_rank;
     assert_eq!(share * 4, 30 * GIB, "a quarter of the budget");
-    assert_eq!(plan.host_kv.prefix_kv_bytes_per_rank(true), 0);
+    assert_eq!(plan.host_text_bytes_per_rank(true), 0);
     // The runner measures again and may keep the pool on the GPU: evicted text then needs its
     // copies, and has the share the pool would have taken.
-    assert_eq!(plan.host_kv.prefix_kv_bytes_per_rank(false) * 4, 90 * GIB);
+    assert_eq!(plan.host_text_bytes_per_rank(false) * 4, 90 * GIB);
     let state = &plan.prefix_state;
     assert!(state.l2_host_bytes_per_rank <= share);
     assert!(state.l2_host_bytes_per_rank + state.host_bytes_per_slot > share);
 
-    // A budget too small to back the pool keeps both kinds of entries in the prefix share.
+    // A budget too small to back the pool pays for both kinds of entries: what the states do not
+    // take is for text.
     let small = q4(2.0);
     assert!(!small.host_kv.active_sparse_enabled());
     assert_eq!(
-        small.host_kv.prefix_kv_bytes_per_rank(false),
+        small.host_text_bytes_per_rank(false) + small.prefix_state.l2_host_bytes_per_rank,
         small.host_kv.prefix_hicache_bytes_per_rank
     );
     assert!(
@@ -650,4 +651,19 @@ fn pipeline_stages_can_reuse_local_device_ids() {
     cfg.devices[7] = 0;
     let err = dsv41_plan(&cfg).unwrap_err();
     assert!(err.to_string().contains("duplicate GPU device 0"));
+}
+
+#[test]
+fn a_card_whose_free_vram_was_not_measured_is_refused() {
+    let mut cards = full_mesh_v100s(4);
+    cards[2].free_vram_bytes = None;
+    let config = EngineConfig {
+        devices: vec![0, 1, 2, 3],
+        tp_size: 4,
+        ..EngineConfig::default()
+    };
+    let err = SM70ExecutionPlan::resolve(&config, &cards, &deepseek_v41_cfg())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("free VRAM of GPU 2 was not measured"), "{err}");
 }
