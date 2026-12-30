@@ -8,7 +8,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, Event, GraphCache, HostMutPtr, HostPtr, OnecatStream, Session,
+    Comm, DeviceMutPtr, Event, GraphCache, HostMutPtr, HostPtr, OnecatStream, Session,
 };
 use onecat_plan::AccelerationProfile;
 
@@ -59,7 +59,6 @@ impl ModelRunner for Qwen4MoeRank {
         }
 
         self.step_io.upload_step(input, |s| s, stream)?;
-        self.two_part.stage_step(input);
         if let (Some(tkv), Some(sc_tkv)) = (&self.shared.tiered_kv, &mut self.tiered_scratch) {
             sc_tkv.stage_sequences(tkv, input);
         }
@@ -121,7 +120,6 @@ impl ModelRunner for Qwen4MoeRank {
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
         self.vision.clear_pending();
-        self.two_part.clear();
         self.has_rope_pos_delta = false;
         let dummy_gdn = self.shared.gdn_pool.dummy_slot;
         let phys_dummy_gdn = self.shared.gdn_pool.phys_dummy_slot;
@@ -168,7 +166,6 @@ impl ModelRunner for Qwen4MoeRank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.vision.clear_pending();
-        self.two_part.clear();
         self.step_io.has_active_mrope = false;
         self.has_rope_pos_delta = false;
         let actual_b = input.num_seqs as usize;
@@ -312,50 +309,7 @@ impl ModelRunner for Qwen4MoeRank {
         cancel: Option<crate::StepCancelContext<'_>>,
         stream: OnecatStream,
     ) -> Result<crate::ForwardOutcome> {
-        let GraphCaptureDims {
-            num_seqs,
-            num_tokens,
-            ..
-        } = dims;
-        let ptrs = self.resolve_target_step_ptrs(false, DevicePtr::null())?;
-        let p2p_ll = self.lm_head.ensure_p2p_ll_ready(comm, true)?;
-        let sp_hc_graph_safe = self.dflash2.is_some() || self.mtp.is_some();
-        let split = self.split.take();
-        let per_pass_kv = self.tiered_scratch.is_some() || self.dcp.is_some();
-        let save = split.map(|s| (s, &mut self.split));
-        let two_part = &mut self.two_part;
-        let parts = two_part.prepare(&self.shared, per_pass_kv, comm, num_tokens, save, stream)?;
-        let mut view = self.exec_view(sp_hc_graph_safe);
-        view.split = split;
-        let parts = parts.as_ref();
-        let completed =
-            view.forward_prompt_pass(sess, comm, p2p_ll, &ptrs, parts, dims, cancel, stream)?;
-        self.vision.clear_pending();
-        if !completed {
-            return Ok(crate::ForwardOutcome::Aborted);
-        }
-
-        if self.lm_head.is_sharded() || self.shared.rank == 0 {
-            let (lm_input, lm_rows) = self.lm_head.select_lm_input(
-                &self.scratch.d_hidden,
-                num_seqs,
-                num_tokens,
-                logit_token_indices,
-                false,
-                stream,
-            )?;
-            self.lm_head.project_and_local_argmax(
-                sess,
-                lm_input,
-                lm_rows,
-                DeviceMutPtr::from_buf(&self.scratch.d_workspace),
-                self.scratch.d_workspace.len(),
-                8,
-                0,
-                stream,
-            )?;
-        }
-        Ok(crate::ForwardOutcome::Completed(self.lm_head.logits_ptr()))
+        self.forward_prepared_impl(sess, comm, dims, logit_token_indices, cancel, stream)
     }
 
     fn logits_ptr(&self) -> *const c_void {
@@ -461,11 +415,7 @@ impl ModelRunner for Qwen4MoeRank {
     }
 
     fn mtp_max_batch(&self) -> usize {
-        self.dflash2
-            .as_ref()
-            .map(|d| d.shared.max_batch)
-            .or_else(|| self.mtp.as_ref().map(|m| m.shared.max_batch))
-            .unwrap_or(0)
+        self.max_spec_batch()
     }
 
     fn can_replay_mtp_graphs(&self, comm: Option<&Comm>) -> bool {
@@ -498,6 +448,20 @@ impl ModelRunner for Qwen4MoeRank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.forward_mtp_draft_prepared_impl(sess, comm, bucket_size, stream)
+    }
+
+    fn has_sampled_mtp_draft(&self, bucket_size: usize) -> bool {
+        self.can_sample_draft_dmtp(bucket_size)
+    }
+
+    fn forward_sampled_mtp_draft_prepared(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        bucket_size: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.forward_mtp_draft_prepared_dmtp(sess, comm, bucket_size, true, stream)
     }
 
     fn prepare_mtp_verify_capture(
@@ -594,11 +558,19 @@ impl ModelRunner for Qwen4MoeRank {
         self.execute_mtp_sync_impl(sess, comm, graph_cache, sync, stream)
     }
 
+    fn launch_mtp_sync_in_round(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        graph_cache: &GraphCache,
+        sync: &MtpSyncInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.launch_sync_in_round(sess, comm, graph_cache, sync, stream)
+    }
+
     fn mtp_sync_launched_in_round(&self) -> bool {
-        self.dflash2
-            .as_ref()
-            .is_some_and(|df| df.sync_launched_in_round)
-            || self.mtp.as_ref().is_some_and(|m| m.sync_launched_in_round)
+        self.sync_launched_in_round()
     }
 
     fn take_last_draft_dist(&mut self) -> Option<crate::DraftTopKDist> {
