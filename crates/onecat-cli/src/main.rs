@@ -10,6 +10,7 @@ mod cli_args;
 mod doctor;
 mod engram_cmd;
 mod image;
+mod mixed_load_args;
 mod preflight;
 mod verify_ci;
 mod verify_prefix;
@@ -83,6 +84,7 @@ async fn main() -> Result<()> {
             mmproj,
             qpn2,
             no_dedup_replicated,
+            shard_embed,
             refresh_tokenizer,
         } => run_pack(PackCliArgs {
             model,
@@ -97,6 +99,7 @@ async fn main() -> Result<()> {
             mmproj,
             qpn2,
             dedup_replicated: !no_dedup_replicated,
+            shard_embed,
             refresh_tokenizer,
         }),
         Commands::RebalancePp {
@@ -194,6 +197,7 @@ async fn main() -> Result<()> {
             dspark_dir,
             embed_from,
             mmproj,
+            shard_embed,
             tp,
             pp,
             devices,
@@ -219,6 +223,7 @@ async fn main() -> Result<()> {
                 embed_from,
                 mmproj,
                 prepack_qpn2: true,
+                shard_embed,
             };
             let pre = preflight_model_and_overlays(&PreflightInput {
                 model: &model,
@@ -262,6 +267,7 @@ async fn main() -> Result<()> {
             dspark_dir,
             embed_from,
             mmproj,
+            shard_embed,
             model,
             tp,
             pp,
@@ -307,6 +313,7 @@ async fn main() -> Result<()> {
                 embed_from,
                 mmproj,
                 prepack_qpn2: !no_repack_qpn2,
+                shard_embed,
             };
             let pre = preflight_model_and_overlays(&PreflightInput {
                 model: &model,
@@ -412,6 +419,7 @@ async fn main() -> Result<()> {
             dspark_dir,
             embed_from,
             mmproj,
+            shard_embed,
             model,
             served_name,
             tp,
@@ -473,6 +481,7 @@ async fn main() -> Result<()> {
                 embed_from,
                 mmproj,
                 prepack_qpn2: !no_repack_qpn2,
+                shard_embed,
             };
             let pre = preflight_model_and_overlays(&PreflightInput {
                 model: &model,
