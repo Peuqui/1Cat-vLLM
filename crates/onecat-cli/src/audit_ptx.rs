@@ -34,6 +34,9 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "flash_prefill_fa2_d512_sm75",
     "flash_prefill_fa2_fp16_d128_sm75",
     "flash_prefill_fa2_fp16_d256_sm75",
+    // Grouped-query head_dim 256 paged prefill: its 128x128 tile keeps 128 accumulator and 64
+    // score registers per thread live, at one 256-thread CTA per SM.
+    "sm75_d256_prefill_kernel",
     "fa2_prefill_d128",
     "gqa_decode_tc_d128_sm75",
     "varlen_flash_sdpa",
@@ -46,6 +49,11 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     // of 32 heads.
     "mla_index_score_mode",
     "mla_index_score_int8_h4",
+    // The tensor-core prefill of the latent MLA attention keeps the 16 x 64 output tile and the
+    // query fragments of its 64-column slice in registers: the Volta kernel with one head group
+    // per CTA needs more than 128 (one CTA per SM), the two-group Volta kernel and the Turing
+    // kernel stay at or below it.
+    "mla_latent_int8_tc",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -518,6 +526,20 @@ Resource usage:
 
         assert_eq!(rows[2].status, "FAIL");
         assert!(rows[2].reason.contains("regs 256 > 128"));
+    }
+
+    #[test]
+    fn allowlists_the_latent_tensor_core_kernels_by_name() {
+        let dump = "\
+ Function _ZN6onecat10mla_detail12_GLOBAL__N_125mla_latent_int8_tc_kernelILi1EEEvNS0_15MlaLatentTcArgsE:
+  REG:147 STACK:0 SHARED:0 LOCAL:0
+ Function _ZN6onecat10mla_detail12_GLOBAL__N_128mla_other_latent_int8_kernelILi1EEEvNS0_15MlaLatentTcArgsE:
+  REG:147 STACK:0 SHARED:0 LOCAL:0
+";
+        let rows = parse_resource_usage(dump, 128, 0);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].status, "ALLOW");
+        assert_eq!(rows[1].status, "FAIL");
     }
 
     #[test]

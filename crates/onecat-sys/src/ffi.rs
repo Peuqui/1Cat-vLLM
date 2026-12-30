@@ -3089,6 +3089,52 @@ impl Default for OnecatMlaAttnDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatMlaLatentInt8Desc {
+    pub q_fp16: *const c_void,
+    pub comp_cache_i8: *const c_void,
+    pub comp_scales_fp32: *const f32,
+    pub block_table: *const i32,
+    pub token_to_seq: *const i32,
+    pub positions: *const i32,
+    pub topk_indices: *const i32,
+    pub out_fp16: *mut c_void,
+    pub workspace: *mut c_void,
+    pub workspace_bytes: usize,
+    pub num_tokens: i32,
+    pub num_q_heads: i32,
+    pub head_dim: i32,
+    pub max_blocks_per_seq: i32,
+    pub block_size: i32,
+    pub topk: i32,
+    pub softmax_scale: f32,
+}
+
+impl Default for OnecatMlaLatentInt8Desc {
+    fn default() -> Self {
+        Self {
+            q_fp16: std::ptr::null(),
+            comp_cache_i8: std::ptr::null(),
+            comp_scales_fp32: std::ptr::null(),
+            block_table: std::ptr::null(),
+            token_to_seq: std::ptr::null(),
+            positions: std::ptr::null(),
+            topk_indices: std::ptr::null(),
+            out_fp16: std::ptr::null_mut(),
+            workspace: std::ptr::null_mut(),
+            workspace_bytes: 0,
+            num_tokens: 0,
+            num_q_heads: 0,
+            head_dim: 512,
+            max_blocks_per_seq: 0,
+            block_size: 16,
+            topk: 0,
+            softmax_scale: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatMlaPrepDesc {
     pub q_inout: *mut c_void,
     pub kv_raw_fp16: *const c_void,
@@ -6432,6 +6478,52 @@ impl Default for OnecatSpecRnnMarkovDesc {
     }
 }
 
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatKdaRecurrentDesc {
+    pub qkv: *const c_void,
+    pub g_raw: *const c_void,
+    pub beta_raw: *const c_void,
+    pub a_log: *const c_void,
+    pub dt_bias: *const c_void,
+    pub ssm_state: *mut c_void,
+    pub state_slots: *const i32,
+    pub query_start_loc: *const i32,
+    pub output: *mut c_void,
+    pub num_seqs: i32,
+    pub num_tokens: i32,
+    pub num_heads: i32,
+    pub head_dim: i32,
+    pub qkv_row_stride: i32,
+    pub beta_row_stride: i32,
+    pub lower_bound: f32,
+    pub scale: f32,
+}
+
+impl Default for OnecatKdaRecurrentDesc {
+    fn default() -> Self {
+        Self {
+            qkv: std::ptr::null(),
+            g_raw: std::ptr::null(),
+            beta_raw: std::ptr::null(),
+            a_log: std::ptr::null(),
+            dt_bias: std::ptr::null(),
+            ssm_state: std::ptr::null_mut(),
+            state_slots: std::ptr::null(),
+            query_start_loc: std::ptr::null(),
+            output: std::ptr::null_mut(),
+            num_seqs: 0,
+            num_tokens: 0,
+            num_heads: 0,
+            head_dim: 0,
+            qkv_row_stride: 0,
+            beta_row_stride: 0,
+            lower_bound: 0.0,
+            scale: 0.0,
+        }
+    }
+}
+
 // ============================================================================
 // C ABI Functions (1:1 exact match with csrc/core/include/onecat/*.h)
 // ============================================================================
@@ -7645,6 +7737,17 @@ crate::onecat_ffi_dispatch! {
         yarn_original_max_position: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_rope_fill_fp64_rows(
+        rows_fp32: *mut c_void,
+        positions: *const i32,
+        num_rows: i32,
+        max_position: i32,
+        rotary_dim: i32,
+        rope_theta: f64,
+        yarn_factor: f64,
+        yarn_original_max_position: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_qk_norm_rope_kv_write(
         desc: *const OnecatQkNormRopeKvDesc,
         stream: OnecatStream,
@@ -7810,6 +7913,11 @@ crate::onecat_ffi_dispatch! {
     pub fn onecat_attn_mla_invrope_fp16(
         sess: OnecatSession,
         desc: *const OnecatMlaAttnDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_mla_latent_int8(
+        sess: OnecatSession,
+        desc: *const OnecatMlaLatentInt8Desc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_attn_mla_index_score_partial_fp16(
@@ -8686,6 +8794,19 @@ crate::onecat_ffi_dispatch! {
     ) -> OnecatStatus;
     pub fn onecat_tracer_flush_json(tracer: OnecatTracer, path: *const c_char) -> OnecatStatus;
     pub fn onecat_tracer_reset(tracer: OnecatTracer);
+    pub fn onecat_kda_recurrent_forward(
+        desc: *const OnecatKdaRecurrentDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_kda_gated_rmsnorm(
+        x_fp32: *const c_void,
+        gate: *const c_void,
+        weight: *const c_void,
+        out: *mut c_void,
+        num_rows: i32,
+        eps: f32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
 }
 
 #[repr(C)]
