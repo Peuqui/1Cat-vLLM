@@ -214,9 +214,9 @@ impl EngineConfig {
         self.stage_layout.split_cards(all).ok()
     }
 
-    /// The cards this process's pipeline stage runs on. When the list covers all stages, every
-    /// process plans from the whole list (so all arrive at the same layer split) and uses only
-    /// its own stage's entries here; without pipeline parallelism it is the whole list.
+    /// The cards this process's pipeline stage runs on: its own stage's entries when the list
+    /// covers all stages, the whole list otherwise. A process plans its memory from these cards
+    /// only; the layer split depends only on the number of stages.
     pub fn stage_devices(&self) -> Vec<i32> {
         let all = self.resolved_devices();
         match self.stage_groups(&all) {
