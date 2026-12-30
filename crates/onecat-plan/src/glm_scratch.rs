@@ -216,6 +216,14 @@ pub struct IndexerOwned {
     pub blocks_per_seq: usize,
 }
 
+/// Bytes of one pool score: the INT8 indexer kernel writes FP16.
+pub const GLM_INDEXER_SCORE_BYTES: usize = 2;
+
+/// Bytes of the pool-score buffer of `rows` rows over `max_pools` pools.
+pub fn indexer_scores_bytes(rows: usize, max_pools: usize) -> usize {
+    rows * max_pools * GLM_INDEXER_SCORE_BYTES
+}
+
 /// Activations of the sparse indexer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IndexerScratch<T> {
@@ -277,8 +285,9 @@ pub struct IndexerDims {
     pub pool: usize,
 }
 
-/// `scores_bytes` is the size of the pool-score buffer. It and the owned-block lists live in the
-/// MLA phase: the owned-block lists are written and read by the indexer of one layer.
+/// `scores_bytes` is the size of the pool-score buffer (`indexer_scores_bytes`). The score buffer
+/// and the owned-block lists live in the MLA phase: the lists are written and read by the indexer of
+/// one layer.
 pub fn indexer_scratch_bytes(
     tokens: usize,
     dims: &IndexerDims,
