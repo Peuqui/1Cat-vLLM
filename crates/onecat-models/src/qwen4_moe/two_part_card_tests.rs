@@ -425,6 +425,8 @@ fn two_parts_leave_the_hidden_states_of_two_consecutive_passes() {
                     repack_qpn2: false,
                     strict_plan: false,
                     releasable: crate::tensors_freed_after_load(model_cfg),
+                    host_resident: Vec::new(),
+                    host_shared: Default::default(),
                 };
                 let arena =
                     WeightArena::load_rank(&sess, Some(&comm), pack, rank, 2, &load).unwrap();
