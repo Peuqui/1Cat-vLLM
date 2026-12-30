@@ -68,4 +68,17 @@ __launch_bounds__(256, 4) void moe_nvfp4_prepack_s6_scales_sm75_kernel(
   }
 }
 
+// The scale planes of a QPN2 prepack, after its codes.
+inline OnecatStatus launch_nvfp4_prepack_s6_scales(
+    const OnecatMoeNvfp4PrepackDesc& desc, cudaStream_t stream) {
+  const size_t lanes =
+      static_cast<size_t>(desc.num_experts) * (desc.n_rows >> 5) * 32u;
+  moe_nvfp4_prepack_s6_scales_sm75_kernel<<<
+      static_cast<unsigned>(std::min<size_t>((lanes + 255u) / 256u, 65535u)),
+      256, 0, stream>>>(static_cast<const uint8_t*>(desc.raw_scales),
+                        static_cast<uint8_t*>(desc.dst_qscales),
+                        desc.num_experts, desc.n_rows, desc.k_cols >> 4);
+  return check_kernel_launch("moe_nvfp4_prepack_s6_scales_sm75");
+}
+
 }  // namespace onecat::sm75::moe_detail
