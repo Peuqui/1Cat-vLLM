@@ -13,10 +13,12 @@ mod chat_templates_builtin;
 mod chat_templates_deepseek;
 mod control_tokens;
 pub mod embeddings;
+mod glimmer_budget;
 pub mod grammar;
 mod grammar_tok;
 mod json_extract;
 pub mod lora_api;
+mod media_order;
 mod media_parse;
 pub mod media_policy;
 pub mod metrics;
@@ -54,6 +56,7 @@ pub mod status;
 mod text_scan;
 pub mod thinking_budget;
 mod tool_history;
+mod tool_reference;
 pub mod vision_input;
 
 use std::sync::{Arc, OnceLock};
@@ -124,6 +127,7 @@ pub struct ServeState {
     pub default_sampling: DefaultSamplingConfig,
     pub close_think_token: Option<(i32, &'static str)>,
     pub open_think_token: Option<i32>,
+    self_recipient: Option<usize>,
     vocab_pieces: Arc<Vec<String>>,
     eos_token_ids: Vec<u32>,
     grammar_factory: Arc<OnceLock<CachedGrammarFactory>>,
@@ -249,6 +253,7 @@ impl ServeState {
             default_sampling,
             close_think_token,
             open_think_token,
+            self_recipient: vocab_pieces.iter().position(|s| s == "=self"),
             vocab_pieces,
             eos_token_ids,
             grammar_factory: Arc::new(OnceLock::new()),

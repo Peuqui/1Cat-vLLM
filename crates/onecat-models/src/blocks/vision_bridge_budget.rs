@@ -52,7 +52,7 @@ pub(super) fn resolve_live_subbatch_limit(
     }
     let merge = vt.config().merge_size;
     let patches_per_token = (merge * merge).max(1);
-    let Ok(dev) = onecat_ops::device_query(sess.device_id()) else {
+    let Ok(free) = onecat_ops::device_free_vram(sess.device_id()) else {
         return max_merged_cap.max(1);
     };
     dynamic_vit_subbatch_token_limit(
@@ -60,7 +60,7 @@ pub(super) fn resolve_live_subbatch_limit(
             vt.encode_buffer_bytes(merged * patches_per_token, 1)
                 .total()
         },
-        dev.free_vram_bytes as usize,
+        free as usize,
         ws.encode_scratch_bytes(),
         max_merged_cap,
     )

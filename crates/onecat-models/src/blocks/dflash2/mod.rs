@@ -14,7 +14,9 @@
 pub mod capture;
 pub mod ctx_kv;
 pub mod forward;
+mod rope;
 pub mod round;
+pub(crate) use rope::{RopeTableKey, SharedDFlash2Rope};
 pub mod sharded;
 pub mod weights;
 
@@ -143,6 +145,12 @@ pub fn discrete_spec_capture_widths(max_k: usize) -> Vec<usize> {
         7 => vec![7, 3, 1],
         k => vec![k, (k / 2).max(1), 1],
     }
+}
+
+/// The most requests one round drafts for. With more of them running, rounds with drafts and rounds
+/// without take turns. A smaller card keeps the room for KV and states.
+pub const fn spec_batch_cap(total_vram_bytes: u64) -> usize {
+    if total_vram_bytes >= 24 << 30 { 64 } else { 32 }
 }
 
 /// Computes `(total_bytes, scale_byte_offset, scale_bytes)` for one DFlash2 K or V layer buffer.
@@ -437,7 +445,7 @@ pub struct DFlash2Shared {
     pub final_norm: DevicePtr,
     pub layers: Vec<DFlash2LayerWeights>,
 
-    pub cos_sin_cache: DeviceBuffer,
+    pub cos_sin_cache: Arc<DeviceBuffer>,
     pub k_caches: Vec<DeviceBuffer>,
     pub v_caches: Vec<DeviceBuffer>,
     pub df_kv_bytes: usize,
@@ -757,6 +765,13 @@ mod spec_graph_tests {
         assert!(!spec_paged_gqa_takes(1, 7, 128, 32, 8));
         assert!(!spec_paged_gqa_takes(1, 8, 64, 32, 8));
         assert!(!spec_paged_gqa_takes(1, 8, 128, 32, 16));
+    }
+
+    #[test]
+    fn a_32_gb_card_drafts_for_64_requests_at_once() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(super::spec_batch_cap(32 * GIB), 64);
+        assert_eq!(super::spec_batch_cap(16 * GIB), 32);
     }
 
     #[test]
