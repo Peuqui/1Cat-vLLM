@@ -163,8 +163,8 @@ pub(crate) fn reads(
 
 /// Reads the whole payload: `Segment::Arena` stretches through a pinned ring into `arena`,
 /// `Segment::Host` stretches straight into `host`; the vision runs in `skipped` are not read.
-/// Returns the payload bytes dropped from the page cache once the pass is over, and the payload
-/// bytes it read.
+/// Returns the payload bytes dropped from the page cache once the pass is over, the payload bytes
+/// it read, and the ring, which the caller frees (none for an empty payload).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stream_payload(
     sess: &Session,
@@ -178,10 +178,10 @@ pub(crate) fn stream_payload(
     skipped: &SkippedRuns,
     mut checks: PayloadChecks,
     n_threads: usize,
-) -> Result<(u64, u64)> {
+) -> Result<(u64, u64, Option<PinnedRing>)> {
     let payload_bytes = header.data_bytes as usize;
     if payload_bytes == 0 {
-        return Ok((0, 0));
+        return Ok((0, 0, None));
     }
     if !policy.low_ram {
         // Aggressive kernel readahead for the sequential pass; with `ple_evict` only the
@@ -239,7 +239,8 @@ pub(crate) fn stream_payload(
     checks.finish()?;
     ring.sync_all()?;
     stream_sync(copy_stream)?;
-    Ok((final_evict(file, header, policy, payload_bytes), read_bytes))
+    let evicted = final_evict(file, header, policy, payload_bytes);
+    Ok((evicted, read_bytes, Some(ring)))
 }
 
 /// One mapped host buffer per host-resident tensor of `layout`, in span order. A tensor every rank

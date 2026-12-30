@@ -22,10 +22,7 @@ OnecatStatus onecat_rope_init_fp64_cache(void* cos_sin_cache_fp32,
                                          double yarn_factor,
                                          OnecatStream stream);
 
-// Extended FP64 RoPE cache initializer honoring explicit YaRN
-// `original_max_position_embeddings` (`yarn_original_max_position > 0`) so
-// `--max-context` only sizes table rows without shifting the YaRN correction
-// range (#1935). Pass 0 to fall back to `max_position / yarn_factor`.
+// Extended FP64 RoPE cache honoring explicit YaRN original_max_position (#1935); 0 -> max_position / yarn_factor.
 OnecatStatus onecat_rope_init_fp64_cache_ex(
     void* cos_sin_cache_fp32, int32_t max_position, int32_t rotary_dim,
     double rope_theta, double yarn_factor, int32_t yarn_original_max_position,
@@ -124,8 +121,7 @@ typedef struct OnecatPagedAttnDesc {
   bool is_causal;
 } OnecatPagedAttnDesc;
 
-// Unified Flash-V100 Paged Attention (handles Prefill, Chunked Prefill, Verify
-// & Decode).
+// Unified Flash-V100 Paged Attention (Prefill, Chunked Prefill, Verify & Decode).
 OnecatStatus onecat_paged_attention(OnecatSession sess,
                                     const OnecatPagedAttnDesc* desc,
                                     OnecatStream stream);
@@ -135,8 +131,7 @@ OnecatStatus onecat_paged_attention_gated_fp16(OnecatSession sess,
                                                const void* gate,
                                                OnecatStream stream);
 
-// QSA Paged Indexer Scorer — 4-warp zero-spill SM70 kernel (#1789 fix baked
-// in!).
+// QSA Paged Indexer Scorer — 4-warp zero-spill SM70 kernel (#1789).
 typedef struct OnecatQsaScorerDesc {
   const void* q_idx;            // [num_rows, idx_heads, idx_dim] FP16
   const void* k_idx_cache;      // [num_blocks, page_size, 1, idx_dim] FP16
@@ -169,8 +164,7 @@ OnecatStatus onecat_qsa_index_score_sharded(OnecatSession sess,
                                             int32_t shard_count,
                                             OnecatStream stream);
 
-// Qwen4 QSA Sparse Paged Attention (attends over topk selected KV pages per
-// query).
+// Qwen4 QSA Sparse Paged Attention (attends over topk selected KV pages per query).
 typedef struct OnecatQsaSparseAttnDesc {
   const void* q;         // [num_tokens, num_q_heads, head_dim] FP16
   const void* k_cache;   // [num_blocks, block_size, num_kv_heads, head_dim]
@@ -242,10 +236,12 @@ typedef struct OnecatQsaTopkPagesDesc {
   const int32_t* token_to_seq;
   const int32_t* query_positions;
   const int32_t* seq_lens;
+  // Rows with more pages than topk_num_pages: page order descending, unused
+  // entries (-1) first; the bitonic merge (<= 544 candidates): by score, -1 last.
   int32_t* out_topk_pages;
   int32_t num_seqs;
   int32_t num_tokens;
-  int32_t max_pages;
+  int32_t max_pages;  // plain, gated and merge kernels: at most 277888
   int32_t page_size_idx;
   int32_t block_size;
   int32_t topk_num_pages;

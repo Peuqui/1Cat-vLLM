@@ -92,7 +92,7 @@ pub const VISION_WORKSPACE_HEADROOM_BYTES: usize = 768 * 1024 * 1024;
 /// Physical VRAM bytes of the FP32 RoPE cos/sin table of Qwen4's DFlash2 drafter, allocated after
 /// KV arena sizing (`(max_context.max(4096) + 16) * df_head_dim * 4`, e.g. `512 MiB` at 1M context).
 #[inline]
-fn dflash2_rope_table_bytes(max_context: usize, df_head_dim: Option<usize>) -> usize {
+pub fn dflash2_rope_table_bytes(max_context: usize, df_head_dim: Option<usize>) -> usize {
     df_head_dim.map_or(0, |d| {
         (max_context.max(4096) + 16)
             .saturating_mul(d)

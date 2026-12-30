@@ -242,7 +242,9 @@ impl WeightArena {
             ple_evict,
             retain_bytes,
         };
-        let (actual_evict_bytes, payload_read) = stream_payload(
+        // The ring is freed after the broadcast: under WSL2 freeing pinned memory waits for the kernels
+        // of all GPUs, and a peer's broadcast kernel waits for ours (#2366).
+        let (actual_evict_bytes, payload_read, ring) = stream_payload(
             sess,
             &file,
             &header,
@@ -282,6 +284,7 @@ impl WeightArena {
             stream_sync(comm_stream)?;
         }
         let shared = share_embedding(sess, comm, &arena, &manifest, rank, world_size)?;
+        drop(ring);
         let broadcast_s = t_bcast.elapsed().as_secs_f64();
 
         // 3. Build tensor lookup table
