@@ -32,7 +32,7 @@ pub(crate) fn entry_weight_bytes(model_path: &Path, opts: &HfPackOptions) -> Res
     planned_stage_bytes(cfg_dir, &stage)
 }
 
-fn config_dir(model_path: &Path) -> &Path {
+pub(super) fn config_dir(model_path: &Path) -> &Path {
     if model_path.is_file() {
         model_path.parent().unwrap_or_else(|| Path::new("."))
     } else {
