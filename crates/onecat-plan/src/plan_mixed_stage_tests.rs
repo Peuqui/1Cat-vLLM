@@ -313,3 +313,35 @@ fn a_stage_outside_the_layout_cannot_become_a_config() {
         "{err}"
     );
 }
+
+/// GLM-5.4 keeps the budget of its own config: a list with the cards of all stages is measured and
+/// sized on the own stage's cards only.
+#[test]
+fn a_looped_pipeline_counts_the_own_cards_out_of_all_listed_ones() {
+    let model = crate::fixtures::glm54_config().unwrap();
+    let hw: Vec<DeviceInfo> = (0..16)
+        .map(|id| v100(id, 32, 0xffff & !(1 << id)))
+        .collect();
+    let config = EngineConfig {
+        stage_layout: StageLayout::uniform(4, 4).unwrap(),
+        devices: (0..16).collect(),
+        max_concurrency: 4,
+        mtp_steps: 0,
+        ..EngineConfig::default()
+    };
+    let blocks = |cards: &[DeviceInfo]| {
+        resolve_on_volta(&config, cards, &model).map(|plan| plan.vram.num_kv_blocks)
+    };
+    let expected = blocks(&hw).unwrap();
+    // The other stages' cards are neither measured nor large enough.
+    let mut others = hw.clone();
+    for card in &mut others[4..] {
+        card.free_vram_bytes = None;
+        card.total_vram_bytes = 1;
+    }
+    assert_eq!(blocks(&others).unwrap(), expected);
+    let mut own = hw;
+    own[1].free_vram_bytes = None;
+    let err = blocks(&own).unwrap_err().to_string();
+    assert!(err.contains("free VRAM of GPU 1 was not measured"), "{err}");
+}
