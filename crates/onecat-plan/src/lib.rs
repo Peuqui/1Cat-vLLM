@@ -7,6 +7,9 @@ pub mod backend;
 pub mod capabilities;
 mod capacity;
 pub mod config;
+mod device_probe;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixtures;
 mod glimmer_budget;
 pub mod glm_loop_config;
 pub mod host_kv_budget;

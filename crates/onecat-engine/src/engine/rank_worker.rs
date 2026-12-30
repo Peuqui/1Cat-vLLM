@@ -17,6 +17,7 @@ use tracing::{error, info};
 use crate::request::TokenLogprobInfo;
 
 use super::host_kv_slab::SharedHostKvRegistry;
+use super::lane_boot::admits_decode_graph;
 use super::rank_worker_init::{ActiveRankState, RankCtx, query_used_vram, rank_worker_init};
 use super::sampler::{
     execute_sparse_spec_rejection, execute_sparse_spec_rejection_masked, sample_standard_step,
@@ -32,7 +33,8 @@ use rank_worker_aux::{
     execute_state_l2_demotes_lockstep, execute_state_l2_promotes_lockstep,
     execute_state_slab_to_hicache_handoff_lockstep, execute_warm_vision_cache,
     prepare_step_lockstep, resolve_decode_graph_key, resolve_mtp_graph_bucket,
-    run_mtp_prefill_sync, sync_in_round, sync_tiered_kv_lockstep,
+    run_mtp_prefill_sync, start_state_l2_demotes_ahead_lockstep, sync_in_round,
+    sync_tiered_kv_lockstep,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -396,9 +398,7 @@ fn execute_rank_embed_chunk(
     hicache_evict_ops: &[HiCacheEvictOp],
     stream: OnecatStream,
 ) -> Result<WorkerResult> {
-    if st.overlap.in_flight_slot.is_some() {
-        st.overlap.drain_streams(stream)?;
-    }
+    rank_worker_aux::settle_before_embed(st, stream)?;
     execute_state_slab_to_hicache_handoff_lockstep(ctx, st, hicache_evict_ops)?;
     execute_hicache_evicts_lockstep(ctx, st, hicache_evict_ops, stream)?;
     let hidden = st
@@ -446,6 +446,7 @@ fn execute_rank_mtp_round(
     }
     execute_hicache_prefetches_lockstep(ctx, st, &dispatch.hicache_prefetch_ops, stream)?;
     execute_state_l2_promotes_lockstep(ctx, st, &dispatch.state_l2_promote_ops, stream)?;
+    start_state_l2_demotes_ahead_lockstep(ctx, st, &dispatch.state_l2_demote_ops, stream)?;
     let k = dispatch.round.mtp_steps as usize;
     let max_k = st.runner.mtp_steps();
     let effective_bucket = resolve_mtp_graph_bucket(ctx, st, dispatch.bucket, k, max_k, stream)?;
@@ -567,15 +568,12 @@ fn execute_rank_step(
     }
     execute_hicache_prefetches_lockstep(ctx, st, &step.hicache_prefetch_ops, stream)?;
     execute_state_l2_promotes_lockstep(ctx, st, &step.state_l2_promote_ops, stream)?;
+    start_state_l2_demotes_ahead_lockstep(ctx, st, &step.state_l2_demote_ops, stream)?;
     if !step.restore_gdn_copies.is_empty() {
         st.runner
             .restore_gdn_states(&step.restore_gdn_copies, stream)?;
     }
-    let allow_decode_graph = ctx
-        .model_cfg
-        .family
-        .supports_decode_graph_with_rope_deltas()
-        || step.input.rope_pos_deltas.is_empty();
+    let allow_decode_graph = admits_decode_graph(&step.input, ctx.model_cfg.family);
 
     let replay_graph =
         resolve_decode_graph_key(ctx, st, allow_decode_graph, step.graph_bucket, stream)?;

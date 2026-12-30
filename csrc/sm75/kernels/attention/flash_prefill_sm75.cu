@@ -991,6 +991,9 @@ __global__ __launch_bounds__(kD, 2) void fa2_splitkv_combine_sm75_kernel(
 
 }  // namespace
 
+OnecatStatus launch_flash_prefill_d256_grouped_sm75(const OnecatPagedAttnDesc* desc,
+                                                    cudaStream_t stream, bool& ran);
+
 template <int kD>
 static OnecatStatus launch_fa2_splitkv_combine(const float* part_o, const float* part_lse,
                                                const half* gate, half* output,
@@ -1036,6 +1039,13 @@ OnecatStatus launch_flash_prefill_fa2_sm75(const OnecatPagedAttnDesc* desc,
   int dev = 0;
   cudaGetDevice(&dev);
   const auto* g_ptr = static_cast<const half*>(gate);
+
+  // head_dim 256: the grouped-query kernel takes the shapes it is faster on.
+  if (gate == nullptr) {
+    bool ran = false;
+    const OnecatStatus st = launch_flash_prefill_d256_grouped_sm75(desc, stream, ran);
+    if (st != ONECAT_OK || ran) return st;
+  }
 
   if (desc->kv_codec == ONECAT_KV_FP16 && desc->block_size == 16 &&
       (desc->head_dim == 128 || desc->head_dim == 256) &&
