@@ -30,7 +30,7 @@ use tracing::info;
 use crate::LinearWeight;
 use crate::blocks::dflash2::{
     DFlash2DraftHeadMode, DFlash2DraftRing, DFlash2HostConfig, DFlash2Meta, RopeTableKey,
-    SharedDFlash2Engine, SharedDFlash2Rope, detect_dflash2_meta,
+    SharedDFlash2Engine, SharedDFlash2Rope, detect_dflash2_meta, spec_batch_cap,
 };
 use crate::blocks::{
     ForwardOutcome, LmHeadConfig, LmHeadWeight, PagedKvArena, StepCancelContext, StepDeviceStaging,
@@ -43,7 +43,6 @@ pub use self::types::muse_glimmer_spec_widths_for_bucket;
 use self::types::{MuseGlimmerLayerWeights, MuseGlimmerScratch, MuseGlimmerShared, StepPtrs};
 
 const FP16_ONE_BITS: u16 = 0x3C00;
-const DFLASH2_MAX_BATCH_CAP: usize = 32;
 const DFLASH2_MAX_STEPS_CAP: usize = 7;
 
 pub struct MuseGlimmerRank {
@@ -169,7 +168,8 @@ impl MuseGlimmerRank {
                 .clamp(1, dm.max_steps())
         });
         let df_max_batch = if df_steps > 0 {
-            plan.max_concurrency.clamp(1, DFLASH2_MAX_BATCH_CAP)
+            let cap = spec_batch_cap(plan.vram.total_vram_bytes);
+            plan.max_concurrency.clamp(1, cap)
         } else {
             0
         };
@@ -549,8 +549,7 @@ impl MuseGlimmerRank {
             return Ok(());
         }
         let mult = self.shared.meta.output_multiplier;
-        let scaled_in = if !self.lm_head_scaled_in_weight && (mult - 1.0).abs() > 1e-6 && mult > 0.0
-        {
+        let scaled_in = if self.lm_input_needs_scaling() {
             let h = self.shared.hidden_size;
             let bytes = (num_rows as usize) * (h as usize) * 2;
             ops_mem::memcpy_d2d_async(
@@ -599,12 +598,9 @@ impl MuseGlimmerRank {
         )
     }
 
-    /// Whether `run_verify_greedy_argmax` leaves in `d_logits` what `project_exact_logits` would
-    /// project for the same rows.
-    pub(super) fn greedy_head_projects_exactly(&self) -> bool {
+    pub(super) fn lm_input_needs_scaling(&self) -> bool {
         let mult = self.shared.meta.output_multiplier;
-        let unscaled = !self.lm_head_scaled_in_weight && (mult - 1.0).abs() > 1e-6 && mult > 0.0;
-        !unscaled && self.lm_head.qpn4_draft().is_none() && self.lm_head.qpn8_target().is_none()
+        !self.lm_head_scaled_in_weight && (mult - 1.0).abs() > 1e-6 && mult > 0.0
     }
 
     #[inline]
