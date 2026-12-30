@@ -11,6 +11,7 @@ use onecat_plan::{
     ShortPromptChunking, TopologyConfig,
 };
 
+use crate::mixed_load_args::MixedLoadArgs;
 use crate::stage_args::StageArgs;
 
 /// SGLang-aligned scheduler & unified prefix-cache CLI knobs shared across `plan`, `bench`, and `serve`.
@@ -65,6 +66,8 @@ pub(crate) struct SchedulerCliArgs {
     /// pieces; needs --short-prompt-chunk.
     #[arg(long)]
     pub(crate) short_prompt_threshold: Option<usize>,
+    #[command(flatten)]
+    pub(crate) mixed_load: MixedLoadArgs,
     /// Lockstep Attention Data-Parallel replica groups (`1` = standard TP, `2` = DP2xTP4).
     #[arg(long, default_value_t = 1)]
     pub(crate) dp: usize,
@@ -118,6 +121,8 @@ impl SchedulerCliArgs {
                 self.short_prompt_chunk,
                 self.short_prompt_threshold,
             )?,
+            decode_yield_rounds: self.mixed_load.decode_yield_rounds,
+            prefill_burst_chunks: self.mixed_load.prefill_burst_chunks,
             topology: TopologyConfig {
                 dp_size: self.dp,
                 ep_size: self.ep,
@@ -239,6 +244,10 @@ pub(crate) enum Commands {
         /// llama.cpp `mmproj-*.gguf` vision projector packed with a GGUF `--model` (image input).
         #[arg(long)]
         mmproj: Option<PathBuf>,
+        /// Shard `embed_tokens.weight` across TP ranks (`[V/tp, H]`) when auto-packing supported
+        /// families (Mistral 5, Qwen4-MoE) to reduce per-GPU VRAM on tight TP setups.
+        #[arg(long)]
+        shard_embed: bool,
         #[command(flatten)]
         stage: StageArgs,
         /// Pipeline stage whose plan is printed (default: 0). When given, a pack has to be the
@@ -323,6 +332,10 @@ pub(crate) enum Commands {
         qpn2: bool,
         #[arg(long)]
         no_dedup_replicated: bool,
+        /// Shard `embed_tokens.weight` across TP ranks (`[V/tp, H]`) for supported families
+        /// (Mistral 5, Qwen4-MoE) to reduce per-GPU VRAM on tight TP setups.
+        #[arg(long)]
+        shard_embed: bool,
         /// Refresh only `tokenizer.json` / `tokenizer_config.json` / `pack_meta.json` in an
         /// existing GGUF `.1cw` pack directory without re-packing weights.
         #[arg(long)]
@@ -437,6 +450,10 @@ pub(crate) enum Commands {
         /// llama.cpp `mmproj-*.gguf` vision projector packed with a GGUF `--model` (image input).
         #[arg(long)]
         mmproj: Option<PathBuf>,
+        /// Shard `embed_tokens.weight` across TP ranks (`[V/tp, H]`) when auto-packing supported
+        /// families (Mistral 5, Qwen4-MoE) to reduce per-GPU VRAM on tight TP setups.
+        #[arg(long)]
+        shard_embed: bool,
         #[arg(long)]
         model: PathBuf,
         #[command(flatten)]
@@ -525,6 +542,10 @@ pub(crate) enum Commands {
         /// llama.cpp `mmproj-*.gguf` vision projector packed with a GGUF `--model` (image input).
         #[arg(long)]
         mmproj: Option<PathBuf>,
+        /// Shard `embed_tokens.weight` across TP ranks (`[V/tp, H]`) when auto-packing supported
+        /// families (Mistral 5, Qwen4-MoE) to reduce per-GPU VRAM on tight TP setups.
+        #[arg(long)]
+        shard_embed: bool,
         #[arg(long)]
         model: PathBuf,
         #[arg(long, alias = "served-model-name")]
