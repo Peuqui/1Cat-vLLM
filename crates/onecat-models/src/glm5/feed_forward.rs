@@ -69,7 +69,6 @@ impl Glm5FeedForward {
     }
 
     /// Whether the block is the dense MLP (a MoE otherwise).
-    #[cfg(test)]
     pub(super) fn is_dense(&self) -> bool {
         matches!(self.mlp, Glm5Mlp::Dense(_))
     }

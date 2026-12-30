@@ -36,6 +36,11 @@ pub struct Glm5HcSpec {
 }
 
 impl Glm5HcSpec {
+    /// Bytes of the streams of one token, `[4, hidden]` FP32: a row of the handover and of the head.
+    pub fn stream_row_bytes(&self) -> usize {
+        STREAMS * self.hidden_size as usize * 4
+    }
+
     pub fn from_model_config(cfg: &ModelConfig) -> Self {
         Self {
             hidden_size: cfg.hidden_size as i32,
@@ -70,8 +75,18 @@ impl Glm5HcScratch {
         })
     }
 
+    /// Refuses a step longer than the scratch: nothing of it may be written then.
+    pub fn check_tokens(&self, num_tokens: i32) -> Result<()> {
+        if num_tokens > self.max_tokens {
+            bail!(
+                "{num_tokens} tokens exceed the mHC scratch of {}",
+                self.max_tokens
+            );
+        }
+        Ok(())
+    }
+
     /// Streams `[T, 4, hidden]` FP32 with every stream set to the FP16 `embedding` row.
-    #[cfg(test)]
     pub fn init_streams(
         &self,
         spec: &Glm5HcSpec,
@@ -80,6 +95,7 @@ impl Glm5HcScratch {
         num_tokens: i32,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.check_tokens(num_tokens)?;
         ops_mhc::hc_init_fp32(
             embedding,
             hidden,
@@ -100,12 +116,7 @@ impl Glm5HcScratch {
         num_tokens: i32,
         stream: OnecatStream,
     ) -> Result<()> {
-        if num_tokens > self.max_tokens {
-            bail!(
-                "{num_tokens} tokens exceed the mHC scratch of {}",
-                self.max_tokens
-            );
-        }
+        self.check_tokens(num_tokens)?;
         ops_mhc::hc_expand_fp32(
             &OnecatHcCollapseExpandDesc {
                 block_out: block_out.as_ptr(),
@@ -156,12 +167,7 @@ impl Glm5HyperConn {
         num_tokens: i32,
         stream: OnecatStream,
     ) -> Result<()> {
-        if num_tokens > scratch.max_tokens {
-            bail!(
-                "{num_tokens} tokens exceed the mHC scratch of {}",
-                scratch.max_tokens
-            );
-        }
+        scratch.check_tokens(num_tokens)?;
         ops_mhc::hc_mixes_fp32(
             &OnecatHcMixesDesc {
                 hidden_fp32: hidden.as_typed_ptr::<f32>(),

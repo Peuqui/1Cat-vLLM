@@ -121,6 +121,7 @@ pub use glm_budget::{
     glm_kv_value_bytes, indexer_ring_tokens, indexer_rows_split, indexer_score_rows,
     mla_kv_bytes_per_block, mla_slot_bytes,
 };
+pub use glm_head_scratch::{aux_taps_bytes, glm_head_scratch_bytes};
 pub use glm_loop_config::GlmLoopConfig;
 pub use glm_scratch::{
     GLM_ATTN_WORKSPACE_BYTES, GLM_HC_MIX_COLS, GLM_HC_STREAMS, GLM_INDEXER_SCORE_BYTES,

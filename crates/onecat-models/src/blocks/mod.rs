@@ -2,6 +2,9 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Shared Zero-Unsafe Runtime Building Blocks & `ModelContext` Helpers.
 
+pub mod aux_taps;
+#[cfg(test)]
+mod aux_taps_tests;
 pub(crate) mod bind;
 pub mod cancel_gate;
 pub mod dcp;
@@ -41,6 +44,7 @@ pub mod vision_bridge;
 
 pub(crate) use slot_ring::{SlotClaim, SlotRing};
 
+pub use aux_taps::{AuxTapPlan, AuxTaps};
 pub use cancel_gate::{
     CANCEL_PACER_MIN_TOKENS, ForwardOutcome, LayerCancelPacer, StepCancelContext, StepCancelGate,
 };

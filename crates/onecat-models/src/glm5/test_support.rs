@@ -165,6 +165,26 @@ impl Gpu<'_> {
     }
 }
 
+/// The streams `[tokens, 4, hidden]` FP32 at `src`, read back on the compute stream.
+pub(crate) fn read_streams_f32(
+    sess: &Session,
+    src: DevicePtr,
+    tokens: usize,
+    hidden: usize,
+) -> Result<Vec<f32>> {
+    download(sess, src, tokens * super::hc::STREAMS * hidden)
+}
+
+/// `{base}/../stage{stage}-{split}` with commas as dashes, next to the pack directory that the
+/// environment variable `var` names.
+pub(crate) fn pack_dir_beside(var: &str, split: &str, stage: usize) -> Result<PathBuf> {
+    let base = test_env::require_path(var)?;
+    let parent = base
+        .parent()
+        .with_context(|| format!("{var} has no parent directory"))?;
+    Ok(parent.join(format!("stage{stage}-{}", split.replace(',', "-"))))
+}
+
 /// Loads a rank as the pack stores it, for the CPU references. The load that feeds the kernels
 /// rearranges FP8 and NVFP4 weights in place for the card.
 pub(crate) fn load_reference_rank(

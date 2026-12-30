@@ -215,6 +215,7 @@ onecat_add_test_if_exists(test_mhc_mixes_collapse "tests/test_mhc_mixes_collapse
 onecat_add_test_if_exists(test_mla_topk_local "tests/test_mla_topk_local")
 onecat_add_test_if_exists(test_dsa_indexer_prep "tests/test_dsa_indexer_prep")
 onecat_add_test_if_exists(test_mla_index_h4 "tests/test_mla_index_h4")
+onecat_add_test_if_exists(test_aux_capture "tests/test_aux_capture")
 onecat_add_test_if_exists(test_mla_latent_int8 "tests/test_mla_latent_int8")
 onecat_add_test_if_exists(test_mla_attn_scalar_fp16 "tests/test_mla_attn_scalar_fp16")
 onecat_add_test_if_exists(test_glm_kv_int8 "tests/test_glm_kv_int8")

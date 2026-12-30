@@ -13,6 +13,9 @@ mod feed_forward_tests;
 mod hc;
 #[cfg(test)]
 mod hc_tests;
+mod head;
+#[cfg(test)]
+mod head_shard_tests;
 mod indexer;
 #[cfg(test)]
 mod indexer_chunk_tests;
@@ -60,11 +63,21 @@ mod moe;
 mod moe_tests;
 #[cfg(test)]
 mod single_stream_tests;
+#[cfg(test)]
+mod spec_rollback_tests;
 mod spec_state;
+mod stage;
+#[cfg(test)]
+mod stage_tests;
+#[cfg(test)]
+mod tap_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(test)]
+mod workspace_tests;
 
 pub use hc::{Glm5HcScratch, Glm5HcSpec, Glm5HyperConn};
+pub use head::{Glm5Head, Glm5HeadCapacity};
 pub use indexer::{Glm5IndexerCache, Glm5IndexerLayer, Glm5IndexerScratch, Glm5IndexerSpec};
 pub use kda::{Glm5KdaBatch, Glm5KdaLayer, Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState};
 pub use kv_copy::{BlockPairs, DevicePairs, KvCopyBuffers};
@@ -77,6 +90,7 @@ pub use moe::{Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec};
 pub use spec_state::{
     Glm5KdaReplay, KdaReplayLayer, KdaReplayPlan, KdaReplayRows, KdaReplayTracker,
 };
+pub use stage::{Glm5Stage, Glm5StageCapacity, Glm5StageScratch, Glm5StageState};
 
 /// What a block needs to run on a stream: the session, the stage's workspace and the stream.
 #[derive(Clone, Copy)]

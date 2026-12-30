@@ -314,6 +314,11 @@ impl Glm5Layer {
         })
     }
 
+    /// Whether the feed-forward block is the dense MLP (a MoE otherwise).
+    pub(super) fn has_dense_mlp(&self) -> bool {
+        self.feed_forward.is_dense()
+    }
+
     /// Advances the streams `hidden` (`[T, 4, hidden]` FP32, in place) by this layer. `comm` joins
     /// the cards of the stage; a stage of one card needs none.
     #[allow(clippy::too_many_arguments)]

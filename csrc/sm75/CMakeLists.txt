@@ -165,6 +165,7 @@ onecat_sm75_add_test(test_kda_recurrent "${ONECAT_CORE_DIR}/tests/test_kda_recur
 onecat_sm75_add_test(test_kda_spec "${ONECAT_CORE_DIR}/tests/test_kda_spec.cu")
 onecat_sm75_add_test(test_kda_chunk "${ONECAT_CORE_DIR}/tests/test_kda_chunk.cu")
 onecat_sm75_add_test(test_comm_abort_rendezvous "${ONECAT_CORE_DIR}/tests/test_comm_abort_rendezvous.cu")
+onecat_sm75_add_test(test_aux_capture "${ONECAT_CORE_DIR}/tests/test_aux_capture.cu")
 onecat_sm75_add_test(test_gemm_head_batched_skinny "${ONECAT_CORE_DIR}/tests/test_gemm_head_batched_skinny.cu")
 onecat_sm75_add_test(test_pooled_key_head_batched "${ONECAT_CORE_DIR}/tests/test_pooled_key_head_batched.cu")
 onecat_sm75_add_test(test_gemm_load_code "${ONECAT_CORE_DIR}/tests/test_gemm_load_code.cu")
