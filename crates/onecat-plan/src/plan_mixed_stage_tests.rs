@@ -22,7 +22,7 @@ fn v100(id: i32, nvlink_peers_mask: u32) -> DeviceInfo {
         sm_clock_mhz: 1530,
         mem_clock_mhz: 877,
         total_vram_bytes: 32 * GIB,
-        free_vram_bytes: 31 * GIB,
+        free_vram_bytes: Some(31 * GIB),
         nvlink_peers_mask,
         ecc_uncorrected: 0,
         name: "Tesla V100-SXM2-32GB".to_string(),
@@ -81,6 +81,15 @@ fn stages_of_different_widths_take_their_cards_from_the_device_list_in_order() {
         assert_eq!(own.stage_devices(), expected);
         assert_eq!(own.tp_size(), expected.len());
     }
+}
+
+#[test]
+fn a_card_twice_in_one_stage_of_a_mixed_layout_is_refused() {
+    let model = small_deepseek(64);
+    // Stage 0 has one card, so groups of its width would never hold the repeated card twice.
+    let twice = mixed_config("1,2,2", vec![1, 3, 3, 0, 2]);
+    let error = plan_without_dcp(&twice, &model).unwrap_err().to_string();
+    assert!(error.contains("duplicate GPU device 3"), "{error}");
 }
 
 #[test]
