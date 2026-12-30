@@ -1312,43 +1312,8 @@ impl ContinuousScheduler {
             hc.touch(boundary_hash);
             return;
         }
-        let predecessor = self.replaced_checkpoint(seq_idx, end_len, tier);
-        // With a host tier a periodic checkpoint need not give way to the states on the GPU: one of
-        // them moves to the host instead.
-        let demote_for_it = tier == CheckpointTier::Periodic && self.host_tier_backs_small_pool();
-        let mut tier = tier;
-        let mut allocated = if let Some(ref mut hc) = self.hybrid_cache {
-            // The end of a tool round takes the place of the one before it, whatever that holds.
-            // Unless another continuation has superseded that one meanwhile.
-            if tier == CheckpointTier::Periodic
-                && let Some(old) = predecessor.and_then(|h| hc.get(h))
-                && old.tier != CheckpointTier::Superseded
-            {
-                tier = old.tier;
-            }
-            match predecessor {
-                Some(old) => hc
-                    .alloc_successor_slot(tier, old, boundary_hash, *restore_pin == Some(old))
-                    .map(|(slot, taken)| {
-                        if taken && *restore_pin == Some(old) {
-                            *restore_pin = None;
-                        }
-                        slot
-                    }),
-                None => hc
-                    .alloc_checkpoint_slot_with_tier(tier)
-                    .or_else(|| demote_for_it.then(|| hc.alloc_checkpoint_slot()).flatten()),
-            }
-        } else {
-            return;
-        };
-        if allocated.is_none()
-            && let Some(open_turn) = self.open_turn_tokens(&self.running[seq_idx].req, end_len)
-        {
-            allocated = self.turn_end_slot(boundary_hash, open_turn);
-            tier = CheckpointTier::Endpoint;
-        }
-        self.sync_state_unit_evictions(true);
+        let (allocated, tier) =
+            self.alloc_state_checkpoint(seq_idx, end_len, tier, boundary_hash, restore_pin);
         if let Some(dst_prefix_slot) = allocated {
             save_gdn_copies.push((src_gdn_slot, dst_prefix_slot));
             pending_gdn_saves.push((seq_id, end_len, dst_prefix_slot, boundary_hash, tier));

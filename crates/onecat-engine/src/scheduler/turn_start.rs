@@ -420,6 +420,56 @@ impl ContinuousScheduler {
             .then(|| hc.alloc_checkpoint_slot())?
     }
 
+    /// The slot for a new state checkpoint at `end_len` of this sequence, and the tier it is saved
+    /// with. `restore_pin`: see `maybe_plan_gdn_save`.
+    pub(super) fn alloc_state_checkpoint(
+        &mut self,
+        seq_idx: usize,
+        end_len: usize,
+        tier: CheckpointTier,
+        boundary_hash: u64,
+        restore_pin: &mut Option<u64>,
+    ) -> (Option<i32>, CheckpointTier) {
+        let predecessor = self.replaced_checkpoint(seq_idx, end_len, tier);
+        // With a host tier a periodic checkpoint need not give way to the states on the GPU: one of
+        // them moves to the host instead.
+        let demote_for_it = tier == CheckpointTier::Periodic && self.host_tier_backs_small_pool();
+        let mut tier = tier;
+        let mut allocated = if let Some(ref mut hc) = self.hybrid_cache {
+            // The end of a tool round takes the place of the one before it, whatever that holds.
+            // Unless another continuation has superseded that one meanwhile.
+            if tier == CheckpointTier::Periodic
+                && let Some(old) = predecessor.and_then(|h| hc.get(h))
+                && old.tier != CheckpointTier::Superseded
+            {
+                tier = old.tier;
+            }
+            match predecessor {
+                Some(old) => hc
+                    .alloc_successor_slot(tier, old, boundary_hash, *restore_pin == Some(old))
+                    .map(|(slot, taken)| {
+                        if taken && *restore_pin == Some(old) {
+                            *restore_pin = None;
+                        }
+                        slot
+                    }),
+                None => hc
+                    .alloc_checkpoint_slot_with_tier(tier)
+                    .or_else(|| demote_for_it.then(|| hc.alloc_checkpoint_slot()).flatten()),
+            }
+        } else {
+            None
+        };
+        if allocated.is_none()
+            && let Some(open_turn) = self.open_turn_tokens(&self.running[seq_idx].req, end_len)
+        {
+            allocated = self.turn_end_slot(boundary_hash, open_turn);
+            tier = CheckpointTier::Endpoint;
+        }
+        self.sync_state_unit_evictions(true);
+        (allocated, tier)
+    }
+
     /// The checkpoint that the one at `token_count` of `req` makes obsolete: for the start of a turn
     /// the start of the turn before it, whichever checkpoint the request itself was restored from.
     /// The end of a turn never replaces a turn start that is kept beside it.

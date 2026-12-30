@@ -9,12 +9,14 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use onecat_engine::FinishReason;
+use onecat_engine::{FinishReason, TurnStart};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::ServeState;
-use crate::chat_prompt::{RenderedChat, encode_chat_prompt};
+use crate::chat_prompt::{
+    ChatPromptError, EncodedChatPrompt, RenderedChat, encode_chat_prompt, encode_chat_request,
+};
 use crate::chat_template::{
     ChatTemplateRenderer, RenderOptions, RenderedPrompt, TemplateMessage,
     validate_tool_result_references,
@@ -155,6 +157,13 @@ pub(crate) fn apply_default_kwargs_for_responses(
 pub(crate) fn server_error(guard: ActiveRequestGuard, msg: String) -> Response {
     guard.finish_err();
     openai_error(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERR_TYPE, msg)
+}
+
+pub(crate) fn chat_prompt_error(guard: ActiveRequestGuard, err: ChatPromptError) -> Response {
+    match err {
+        ChatPromptError::Request(msg) => super::bad_request(guard, msg),
+        ChatPromptError::Server(msg) => server_error(guard, msg),
+    }
 }
 
 pub(crate) fn openai_error(
@@ -307,6 +316,15 @@ impl PreparedChatPrompt {
             rendered: &self.rendered,
             request_bounds: self.request_bounds,
         }
+    }
+
+    /// The prompt of this request, with its turn start.
+    pub async fn encode(
+        &self,
+        state: &ServeState,
+        span: &ActiveRequestSpan,
+    ) -> Result<(EncodedChatPrompt, Option<TurnStart>), ChatPromptError> {
+        encode_chat_request(state, span, &self.chat(), &self.render_options()).await
     }
 
     /// The options a generation prompt was rendered with.

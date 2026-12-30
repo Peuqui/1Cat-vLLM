@@ -19,10 +19,10 @@ pub(crate) mod openai_prompt;
 
 use self::openai_prompt::{
     ChatPromptInput, PreparedChatPrompt, openai_finish_reason_error, prepare_chat_prompt,
-    server_error, validate_kv_capacity,
+    validate_kv_capacity,
 };
 use crate::ServeState;
-use crate::chat_prompt::{ChatPromptError, EncodedChatPrompt, encode_chat_request};
+use crate::chat_prompt::EncodedChatPrompt;
 use crate::grammar::resolve_active_mask_constraint;
 use crate::lora_api::resolve_requested_lora;
 use crate::metrics::{ActiveRequestGuard, EndpointKind};
@@ -116,12 +116,9 @@ pub async fn chat_completions_handler(
         Ok(p) => p,
         Err(err) => return bad_request(guard, err),
     };
-    let encoded =
-        encode_chat_request(&state, &span, &prepared.chat(), &prepared.render_options()).await;
-    let (encoded, turn_start) = match encoded {
+    let (encoded, turn_start) = match prepared.encode(&state, &span).await {
         Ok(e) => e,
-        Err(ChatPromptError::Request(err)) => return bad_request(guard, err),
-        Err(ChatPromptError::Server(err)) => return server_error(guard, err),
+        Err(err) => return openai_prompt::chat_prompt_error(guard, err),
     };
     let EncodedChatPrompt {
         prompt_tokens,
