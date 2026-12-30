@@ -967,6 +967,52 @@ impl Default for OnecatGemmFp16M8PackedDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatGemmFp16RowsDesc {
+    pub a: *const c_void,
+    pub a1: *const c_void,
+    pub weights: [*const c_void; 3],
+    pub weight1: *const c_void,
+    pub outputs: [*mut c_void; 5],
+    pub weight_rows: [i32; 3],
+    pub n_list: [i32; 5],
+    pub num_outs: i32,
+    pub m: i32,
+    pub k: i32,
+    pub k0: i32,
+    pub split_a: i32,
+    pub a_row_stride: i32,
+    pub a1_row_stride: i32,
+    pub out_fp32: i32,
+    pub shape: i32,
+    pub clamp_limit: f32,
+}
+
+impl Default for OnecatGemmFp16RowsDesc {
+    fn default() -> Self {
+        Self {
+            a: std::ptr::null(),
+            a1: std::ptr::null(),
+            weights: [std::ptr::null(); 3],
+            weight1: std::ptr::null(),
+            outputs: [std::ptr::null_mut(); 5],
+            weight_rows: [0; 3],
+            n_list: [0; 5],
+            num_outs: 0,
+            m: 0,
+            k: 0,
+            k0: 0,
+            split_a: 0,
+            a_row_stride: 0,
+            a1_row_stride: 0,
+            out_fp32: 0,
+            shape: -1,
+            clamp_limit: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatNvfp4QkvzBaDesc {
     pub a_fp16: *const c_void,
     pub qkvz_codes: *const c_void,
@@ -3081,6 +3127,52 @@ impl Default for OnecatMlaAttnDesc {
             block_size: 0,
             ratio: 0,
             window_size: 0,
+            topk: 0,
+            softmax_scale: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMlaLatentInt8Desc {
+    pub q_fp16: *const c_void,
+    pub comp_cache_i8: *const c_void,
+    pub comp_scales_fp32: *const f32,
+    pub block_table: *const i32,
+    pub token_to_seq: *const i32,
+    pub positions: *const i32,
+    pub topk_indices: *const i32,
+    pub out_fp16: *mut c_void,
+    pub workspace: *mut c_void,
+    pub workspace_bytes: usize,
+    pub num_tokens: i32,
+    pub num_q_heads: i32,
+    pub head_dim: i32,
+    pub max_blocks_per_seq: i32,
+    pub block_size: i32,
+    pub topk: i32,
+    pub softmax_scale: f32,
+}
+
+impl Default for OnecatMlaLatentInt8Desc {
+    fn default() -> Self {
+        Self {
+            q_fp16: std::ptr::null(),
+            comp_cache_i8: std::ptr::null(),
+            comp_scales_fp32: std::ptr::null(),
+            block_table: std::ptr::null(),
+            token_to_seq: std::ptr::null(),
+            positions: std::ptr::null(),
+            topk_indices: std::ptr::null(),
+            out_fp16: std::ptr::null_mut(),
+            workspace: std::ptr::null_mut(),
+            workspace_bytes: 0,
+            num_tokens: 0,
+            num_q_heads: 0,
+            head_dim: 512,
+            max_blocks_per_seq: 0,
+            block_size: 16,
             topk: 0,
             softmax_scale: 0.0,
         }
@@ -7050,6 +7142,10 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatGemmFp16M8PackedDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_gemm_fp16_rows(
+        desc: *const OnecatGemmFp16RowsDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_nvfp4_gemm_qkvz_ba_m8(
         sess: OnecatSession,
         desc: *const OnecatNvfp4QkvzBaDesc,
@@ -7867,6 +7963,11 @@ crate::onecat_ffi_dispatch! {
     pub fn onecat_attn_mla_invrope_fp16(
         sess: OnecatSession,
         desc: *const OnecatMlaAttnDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_mla_latent_int8(
+        sess: OnecatSession,
+        desc: *const OnecatMlaLatentInt8Desc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_attn_mla_index_score_partial_fp16(
@@ -8694,6 +8795,12 @@ crate::onecat_ffi_dispatch! {
     ) -> OnecatStatus;
     pub fn onecat_vision_varlen_sdpa_fp16(
         desc: *const OnecatVisionSdpaDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_vision_varlen_sdpa_rows_fp16(
+        desc: *const OnecatVisionSdpaDesc,
+        first_row: i32,
+        num_rows: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_vision_varlen_sdpa_tc_fp16(
