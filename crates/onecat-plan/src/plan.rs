@@ -249,6 +249,8 @@ impl SM70ExecutionPlan {
         let mut min_clock = i32::MAX;
         let mut min_total_vram = u64::MAX;
         let mut min_free_vram = u64::MAX;
+        // The cards of the other stages belong to other processes; this one plans its own memory.
+        let own_cards = config.stage_devices();
         let first_sm = (selected_hw[0].sm_major, selected_hw[0].sm_minor);
         let is_non_sm = first_sm == (0, 0);
         let target_arch =
@@ -317,8 +319,10 @@ impl SM70ExecutionPlan {
                     "strict_plan=true",
                 )?;
             }
-            min_total_vram = min_total_vram.min(info.total_vram_bytes);
-            min_free_vram = min_free_vram.min(measured_free_vram(info)?);
+            if own_cards.contains(&info.device_id) {
+                min_total_vram = min_total_vram.min(info.total_vram_bytes);
+                min_free_vram = min_free_vram.min(measured_free_vram(info)?);
+            }
         }
         if min_clock == i32::MAX {
             min_clock = 0;

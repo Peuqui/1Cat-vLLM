@@ -107,6 +107,26 @@ fn a_mixed_layout_resolves_to_a_plan_that_reports_every_stage_width() {
 }
 
 #[test]
+fn a_stage_plans_with_the_memory_of_its_own_cards_only() {
+    let model = small_deepseek(64);
+    let mut config = mixed_config("1,2,2", DEVICE_ORDER.to_vec());
+    let plan = |config: &EngineConfig, cards: &[DeviceInfo]| {
+        SM70ExecutionPlan::resolve_with_dcp(config, cards, &model, false)
+    };
+    let expected = plan(&config, &cards(5)).unwrap().vram.num_kv_blocks;
+    // Stage 0 runs on card 1. The other stages are smaller, busy or not measured at all.
+    let mut hw = cards(5);
+    for card in hw.iter_mut().filter(|card| card.device_id != 1) {
+        card.free_vram_bytes = None;
+        card.total_vram_bytes = 1;
+    }
+    assert_eq!(plan(&config, &hw).unwrap().vram.num_kv_blocks, expected);
+    config = config.for_stage(1).unwrap();
+    let error = plan(&config, &hw).unwrap_err().to_string();
+    assert!(error.contains("was not measured"), "{error}");
+}
+
+#[test]
 fn every_stage_is_priced_with_its_own_width() {
     let model = small_deepseek(64);
     let mixed = mixed_config("1,2,2", DEVICE_ORDER.to_vec());
