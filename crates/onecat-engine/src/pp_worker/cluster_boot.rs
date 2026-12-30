@@ -88,10 +88,16 @@ pub(crate) struct SchedulerLimits {
 impl SchedulerLimits {
     /// Sets the limits in the coordinator's plan, from which the scheduler and the API take them.
     /// A stage has no tables for a position beyond its own context, and its kernels clamp there.
-    pub(crate) fn apply(&self, plan: &mut SM70ExecutionPlan) {
+    /// The short-prompt chunk was checked against the coordinator's own prefill chunk, so it is
+    /// checked again against the agreed one.
+    pub(crate) fn apply(&self, plan: &mut SM70ExecutionPlan) -> Result<()> {
         plan.prefill_chunk = self.prefill_chunk;
         plan.max_concurrency = self.max_concurrency;
         plan.max_context = self.max_context;
+        if let Some(short) = plan.scheduler.short_prompt_chunking {
+            short.validate(plan.prefill_chunk)?;
+        }
+        Ok(())
     }
 }
 
