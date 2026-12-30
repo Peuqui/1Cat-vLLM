@@ -31,7 +31,8 @@ const CASES: [&[i32]; 3] = [&[TOKENS], &[300, 724], &[512, 512]];
 type SavingPass = (&'static [i32], &'static [i32]);
 
 /// One state near the end, right behind the cut, inside the first part and on the cut; several of one
-/// sequence; one or more of several sequences.
+/// sequence; one or more of several sequences. No two of a sequence lie `NEXT_TOKENS` apart: what is
+/// read after the first would end in the second.
 const SAVING: [SavingPass; 8] = [
     (&[TOKENS], &[1008]),
     (&[TOKENS], &[516]),
@@ -40,7 +41,7 @@ const SAVING: [SavingPass; 8] = [
     (&[TOKENS], &[256, 768, 960, 1008]),
     (&[TOKENS], &[256, 512, 1008]),
     (&[300, 724], &[256, 1008]),
-    (&[200, 312, 512], &[128, 192, 496, 1008]),
+    (&[200, 312, 512], &[128, 176, 496, 1008]),
 ];
 
 /// What a prefix slot holds before a run: a part the run has to save and leaves like this was not
