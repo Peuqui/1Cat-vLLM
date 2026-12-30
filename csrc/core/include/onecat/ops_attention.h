@@ -169,8 +169,7 @@ OnecatStatus onecat_qsa_index_score_sharded(OnecatSession sess,
                                             int32_t shard_count,
                                             OnecatStream stream);
 
-// Qwen4 QSA Sparse Paged Attention (attends over topk selected KV pages per
-// query).
+// Qwen4 QSA Sparse Paged Attention (attends over topk selected KV pages per query).
 typedef struct OnecatQsaSparseAttnDesc {
   const void* q;         // [num_tokens, num_q_heads, head_dim] FP16
   const void* k_cache;   // [num_blocks, block_size, num_kv_heads, head_dim]
@@ -178,8 +177,7 @@ typedef struct OnecatQsaSparseAttnDesc {
   const void* k_scales;  // Optional FP32 per-token-head scales (INT8 KV)
   const void* v_scales;  // Optional FP32 per-token-head scales
   const int32_t* block_table;      // [num_seqs, max_blocks_per_seq]
-  const int32_t* topk_pages;       // [num_tokens, topk_num_pages] logical page
-                                   // indices (-1 padded)
+  const int32_t* topk_pages;       // [num_tokens, topk_num_pages] logical pages (-1 padded)
   const int32_t* token_to_seq;     // [num_tokens]
   const int32_t* seq_lens;         // [num_seqs]
   const int32_t* query_positions;  // [num_tokens] causal position per query
@@ -242,10 +240,12 @@ typedef struct OnecatQsaTopkPagesDesc {
   const int32_t* token_to_seq;
   const int32_t* query_positions;
   const int32_t* seq_lens;
+  // Rows with more pages than topk_num_pages: page order descending, unused
+  // entries (-1) first; the bitonic merge (<= 544 candidates): by score, -1 last.
   int32_t* out_topk_pages;
   int32_t num_seqs;
   int32_t num_tokens;
-  int32_t max_pages;
+  int32_t max_pages;  // plain, gated and merge kernels: at most 277888
   int32_t page_size_idx;
   int32_t block_size;
   int32_t topk_num_pages;
