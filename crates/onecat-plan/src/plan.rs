@@ -11,6 +11,7 @@ use crate::accel::{
     AccelerationProfile, AccelerationRegistry, SpecAccelPolicy, spec_dynamic_active,
 };
 use crate::config::{EngineConfig, KvCodecKind};
+use crate::device_probe::measured_free_vram;
 use crate::host_kv_budget::{HostKvPlan, resolve_host_kv_plan};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
@@ -183,7 +184,7 @@ impl SM70ExecutionPlan {
         enable_dcp: bool,
         scheduler: SchedulerPolicyConfig,
     ) -> Result<Self> {
-        scheduler.validate()?;
+        scheduler.validate_for_stages(config.pp_size())?;
         // Fixed before any capacity decision so every KV backend gets the same positions.
         let qwen4_rope = model_cfg.resolve_qwen4_rope(config.max_context)?;
         if config.pp_size() > 1 && !model_cfg.family.supports_pipeline_parallel() {
@@ -317,7 +318,7 @@ impl SM70ExecutionPlan {
                 )?;
             }
             min_total_vram = min_total_vram.min(info.total_vram_bytes);
-            min_free_vram = min_free_vram.min(info.free_vram_bytes);
+            min_free_vram = min_free_vram.min(measured_free_vram(info)?);
         }
         if min_clock == i32::MAX {
             min_clock = 0;
