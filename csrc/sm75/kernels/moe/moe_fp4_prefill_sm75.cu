@@ -770,15 +770,44 @@ OnecatStatus launch_moe_mxfp4_latent_prefill_tc(
 
 namespace {
 
-// Rows per expert from which QPN2 takes the kernels over 64-row tiles
-// (moe_fp4_rows64_sm75.cu). From here on the RAW path uses 64-row tiles too.
+// QPN2 takes the kernels over 64-row tiles (moe_fp4_rows64_sm75.cu) from this
+// many rows per expert on, and below it where covers_sms_with_rows64() holds.
 constexpr int32_t kRows64MinRowsPerExpert = 24;
+// Rows per expert from which the RAW path takes 64-row tiles.
+constexpr int32_t kRawTile64MinRowsPerExpert = 24;
 
-bool use_rows64(int32_t slots, int32_t experts) {
-  return slots >= kRows64MinRowsPerExpert * experts;
+// Whether the 64-row kernels are certain to fill the GPU. However the rows
+// spread over the experts, they fill at least ceil(slots / 64) tiles; W13 and W2
+// must each have as many CTAs for these as all SMs run at a time. With fewer,
+// the 16-row kernels, with up to four times the tiles and two CTAs where the
+// 64-row kernels have one, keep more SMs busy; with that many, the 64-row
+// kernels read each weight once for four times as many rows. Where a size is no
+// multiple of the columns of a CTA, part of the last CTA of every tile idles;
+// such sizes keep the 16-row kernels.
+bool covers_sms_with_rows64(int32_t slots, int32_t hidden, int32_t inter,
+                            int32_t sms) {
+  if (hidden % kRows64W2Columns != 0 || inter % kRows64W13Columns != 0) {
+    return false;
+  }
+  const int32_t ctas_per_tile =
+      std::min(inter / kRows64W13Columns, hidden / kRows64W2Columns);
+  return ceil_div(slots, kRows64TileRows) * ctas_per_tile >=
+         kRows64CtasPerSm * sms;
 }
 
 }  // namespace
+
+size_t nvfp4_grouped_tiled_bytes(int32_t num_tokens, int32_t num_experts, int32_t top_k,
+                                 int32_t hidden_size, int32_t intermediate_size) {
+  const size_t meta_fixed =
+      align_up_size(static_cast<size_t>(num_experts) * 8u + 256u, 256u) +
+      align_up_size(static_cast<size_t>(num_experts) * sizeof(MoeFp4TileDesc) + 256u, 256u) +
+      4096u;
+  const size_t per_token =
+      static_cast<size_t>(top_k) *
+      (2u * static_cast<size_t>(intermediate_size) + 2u * static_cast<size_t>(hidden_size) + 16u);
+  return meta_fixed + per_token * static_cast<size_t>(num_tokens);
+}
 
 OnecatStatus launch_moe_nvfp4_grouped_prefill_tc(
     const OnecatMoeNvfp4GroupedDesc* desc, cudaStream_t cu_stream) {
@@ -797,20 +826,24 @@ OnecatStatus launch_moe_nvfp4_grouped_prefill_tc(
     return ONECAT_ERR_UNSUPPORTED;
   }
 
-  const size_t meta_fixed =
-      align_up_size(static_cast<size_t>(E) * 8u + 256u, 256u) +
-      align_up_size(static_cast<size_t>(E) * sizeof(MoeFp4TileDesc) + 256u,
-                    256u);
-  const size_t per_tok_bytes =
-      static_cast<size_t>(K) *
-      (2u * static_cast<size_t>(I) + 2u * static_cast<size_t>(H) + 16u);
-  if (desc->workspace_bytes < meta_fixed + per_tok_bytes * 8u + 4096u) {
+  const size_t fixed_bytes = nvfp4_grouped_tiled_bytes(0, E, K, H, I);
+  const size_t per_tok_bytes = nvfp4_grouped_tiled_bytes(1, E, K, H, I) - fixed_bytes;
+  if (desc->workspace_bytes < nvfp4_grouped_tiled_bytes(8, E, K, H, I)) {
     return ONECAT_ERR_UNSUPPORTED;
   }
   const int32_t max_chunk = static_cast<int32_t>(std::min<size_t>(
-      static_cast<size_t>(M),
-      (desc->workspace_bytes - meta_fixed - 4096u) / per_tok_bytes));
-  if (max_chunk < 8) return ONECAT_ERR_UNSUPPORTED;
+      static_cast<size_t>(M), (desc->workspace_bytes - fixed_bytes) / per_tok_bytes));
+
+  // The caller has made the stream's device current.
+  int device = 0;
+  if (const cudaError_t err = cudaGetDevice(&device); err != cudaSuccess) {
+    return onecat::detail::check_cuda(err, "moe_nvfp4_grouped_prefill_tc");
+  }
+  int32_t sms = 0;
+  if (const OnecatStatus st = onecat::detail::device_sm_count(device, &sms);
+      st != ONECAT_OK) {
+    return st;
+  }
 
   uint8_t* ws_base = static_cast<uint8_t*>(desc->workspace);
   const half* x_all = static_cast<const half*>(desc->hidden_states);
@@ -825,11 +858,13 @@ OnecatStatus launch_moe_nvfp4_grouped_prefill_tc(
   for (int32_t m0 = 0; m0 < M; m0 += max_chunk) {
     const int32_t mc = std::min(max_chunk, M - m0);
     const int32_t S = mc * K;
-    const bool rows64 = !is_raw && use_rows64(S, E);
+    const bool many_rows = S >= kRows64MinRowsPerExpert * E;
+    const bool rows64 =
+        !is_raw && (many_rows || covers_sms_with_rows64(S, H, I, sms));
     // Rows per expert tile of the kernels in run_pair. QPN2 uses 16-row tiles
     // whenever it does not take the 64-row kernels.
     const int32_t bm = !is_raw ? 16
-                               : ((S / E >= kRows64MinRowsPerExpert)
+                               : ((S / E >= kRawTile64MinRowsPerExpert)
                                       ? 64
                                       : ((S / E >= 12) ? 32 : 16));
     const int32_t tile_rows = rows64 ? kRows64TileRows : bm;
@@ -898,7 +933,8 @@ OnecatStatus launch_moe_nvfp4_grouped_prefill_tc(
 
     if (rows64) {
       st = launch_nvfp4_rows64_w13(*desc, x_c, inter_sorted, perm, tiles,
-                                   num_tiles_dev, max_tiles, cu_stream);
+                                   num_tiles_dev, max_tiles,
+                                   /*skip_empty_blocks=*/!many_rows, cu_stream);
       if (st != ONECAT_OK) return st;
       st = launch_nvfp4_rows64_w2(*desc, inter_sorted, out_slots, perm, tiles,
                                   num_tiles_dev, max_tiles, cu_stream);
