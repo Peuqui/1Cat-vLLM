@@ -24,13 +24,14 @@ use super::lane_boot::{
 use super::lane_worker::LaneWorkerPool;
 use super::single_node_control::{
     CoordinatorExitGuard, PendingAck, PendingControls, absorb_awake_controls, drain_pending_acks,
-    process_awake_controls, recv_rank0_tokens, requeue_unexecuted_step_ops, run_sleeping_iteration,
+    process_awake_controls, recv_rank0_tokens, run_sleeping_iteration,
 };
 use super::single_node_dispatch::{
     DispatchOpts, InFlightWork, LookaheadCtx, RoundWakePacer, broadcast_cmd, commit_standard_step,
     dispatch_work, flush_deferred_sync, plan_lookahead, recv_rank0_mtp_round_paced,
     recv_rank0_tokens_with_adoption,
 };
+use super::submit::requeue_unexecuted_step_ops;
 use super::types::{
     BtRecyclePool, LoopMetrics, SchedulerRebuildConfig, SharedState, WorkerCmd, WorkerResult,
     drain_incoming_fast, reject_incoming_fast,
@@ -84,7 +85,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
     let mut pending_controls = PendingControls::default();
     let mut is_sleeping = false;
     let mut main_dirty = MainStreamDirty::default();
-    let mut captured_graphs = CapturedGraphTracker::default();
+    let mut captured_graphs = CapturedGraphTracker::new(sched_cfg.model_family);
     let mut last_kv_overflow_active = false;
     let mut fatal_exit = false;
     let world_size = worker_done_rxs.len();
