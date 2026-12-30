@@ -11,6 +11,7 @@ use onecat_plan::{
     ShortPromptChunking, TopologyConfig,
 };
 
+use crate::mixed_load_args::MixedLoadArgs;
 use crate::stage_args::StageArgs;
 
 /// SGLang-aligned scheduler & unified prefix-cache CLI knobs shared across `plan`, `bench`, and `serve`.
@@ -65,6 +66,8 @@ pub(crate) struct SchedulerCliArgs {
     /// pieces; needs --short-prompt-chunk.
     #[arg(long)]
     pub(crate) short_prompt_threshold: Option<usize>,
+    #[command(flatten)]
+    pub(crate) mixed_load: MixedLoadArgs,
     /// Lockstep Attention Data-Parallel replica groups (`1` = standard TP, `2` = DP2xTP4).
     #[arg(long, default_value_t = 1)]
     pub(crate) dp: usize,
@@ -118,6 +121,8 @@ impl SchedulerCliArgs {
                 self.short_prompt_chunk,
                 self.short_prompt_threshold,
             )?,
+            decode_yield_rounds: self.mixed_load.decode_yield_rounds,
+            prefill_burst_chunks: self.mixed_load.prefill_burst_chunks,
             topology: TopologyConfig {
                 dp_size: self.dp,
                 ep_size: self.ep,

@@ -11,6 +11,7 @@ mod cli_args;
 mod doctor;
 mod engram_cmd;
 mod image;
+mod mixed_load_args;
 #[cfg(test)]
 mod pack_split_tests;
 mod preflight;
