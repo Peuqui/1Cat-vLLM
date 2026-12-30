@@ -33,12 +33,8 @@ impl ModelRunner for Qwen4MoeRank {
         self.shared.gdn_pool.reclaim_abandoned_verify_round_shared();
         self.zero_recurrent_slots(&input.reset_state_slots, stream)?;
         self.flush_pending_gdn_replays(sess, &input.state_slots, stream)?;
-        let _ = self.vision.prepare_prefill(
-            sess,
-            input.is_pure_decode,
-            &input.vision_inputs,
-            stream,
-        )?;
+        self.vision
+            .stage_prefill(sess, input.is_pure_decode, &input.vision_inputs, stream)?;
 
         let num_seqs = input.num_seqs as usize;
         let num_tokens = input.num_tokens as usize;
@@ -59,6 +55,7 @@ impl ModelRunner for Qwen4MoeRank {
         }
 
         self.step_io.upload_step(input, |s| s, stream)?;
+        self.two_part.stage_step(input);
         if let (Some(tkv), Some(sc_tkv)) = (&self.shared.tiered_kv, &mut self.tiered_scratch) {
             sc_tkv.stage_sequences(tkv, input);
         }
@@ -120,6 +117,7 @@ impl ModelRunner for Qwen4MoeRank {
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
         self.vision.clear_pending();
+        self.two_part.clear();
         self.has_rope_pos_delta = false;
         let dummy_gdn = self.shared.gdn_pool.dummy_slot;
         let phys_dummy_gdn = self.shared.gdn_pool.phys_dummy_slot;
@@ -166,6 +164,7 @@ impl ModelRunner for Qwen4MoeRank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.vision.clear_pending();
+        self.two_part.clear();
         self.step_io.has_active_mrope = false;
         self.has_rope_pos_delta = false;
         let actual_b = input.num_seqs as usize;

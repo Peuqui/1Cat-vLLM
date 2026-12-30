@@ -3203,6 +3203,96 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatGemmFp16M8PackedDesc, a1_row_stride),
     ),
     (
+        "OnecatGemmFp16RowsDesc",
+        None,
+        size_of::<ffi::OnecatGemmFp16RowsDesc>(),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("a"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, a),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("a1"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, a1),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("weights"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, weights),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("weight1"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, weight1),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("outputs"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, outputs),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("weight_rows"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, weight_rows),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("n_list"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, n_list),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("num_outs"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, num_outs),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("m"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, m),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("k"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, k),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("k0"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, k0),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("split_a"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, split_a),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("a_row_stride"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, a_row_stride),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("a1_row_stride"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, a1_row_stride),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("out_fp32"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, out_fp32),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("shape"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, shape),
+    ),
+    (
+        "OnecatGemmFp16RowsDesc",
+        Some("clamp_limit"),
+        offset_of!(ffi::OnecatGemmFp16RowsDesc, clamp_limit),
+    ),
+    (
         "OnecatNvfp4QkvzBaDesc",
         None,
         size_of::<ffi::OnecatNvfp4QkvzBaDesc>(),
@@ -12751,6 +12841,96 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatKvTransferOp",
         Some("reserved"),
         offset_of!(ffi::OnecatKvTransferOp, reserved),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        None,
+        size_of::<ffi::OnecatMlaLatentInt8Desc>(),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("q_fp16"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, q_fp16),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("comp_cache_i8"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, comp_cache_i8),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("comp_scales_fp32"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, comp_scales_fp32),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("block_table"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, block_table),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("token_to_seq"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, token_to_seq),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("positions"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, positions),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("topk_indices"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, topk_indices),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("out_fp16"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, out_fp16),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("workspace"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, workspace),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("workspace_bytes"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, workspace_bytes),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, num_tokens),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("num_q_heads"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, num_q_heads),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("head_dim"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, head_dim),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("max_blocks_per_seq"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, max_blocks_per_seq),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("block_size"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, block_size),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("topk"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, topk),
+    ),
+    (
+        "OnecatMlaLatentInt8Desc",
+        Some("softmax_scale"),
+        offset_of!(ffi::OnecatMlaLatentInt8Desc, softmax_scale),
     ),
     (
         "OnecatGemmFp16StridedBatchedDesc",

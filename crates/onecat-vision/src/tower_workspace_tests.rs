@@ -208,7 +208,7 @@ fn encode(
     target: EncodeTarget,
 ) -> Result<Vec<u16>> {
     let stream = sess.compute_stream();
-    let out = tower.encode_prepared(sess, ws, batch, target, stream)?;
+    let out = tower.encode_prepared(sess, None, ws, batch, target, stream)?;
     read(out, batch.total_merged_tokens * TEXT, stream)
 }
 
@@ -274,7 +274,7 @@ fn chunks_and_views_match(gated: bool) -> Result<()> {
     // same bytes as the workspace that owns its buffers, and nothing allocated.
     let mut sizes = chunked.encode_buffer_bytes(batch.total_patches, batch.num_images);
     let merged = batch.total_merged_tokens;
-    sizes.step_embeds = merged * TEXT * 2;
+    sizes.step_embeds = sizes.vision_embeds;
     sizes.vision_positions = merged * 4;
     let mut fixed = workspace_on_views(&sess, &sizes)?;
     assert_eq!(
@@ -287,8 +287,8 @@ fn chunks_and_views_match(gated: bool) -> Result<()> {
     }
     assert_eq!(fixed.retained_bytes(), 0);
 
-    // One row less in the step's views: the encode keeps its own buffer.
-    sizes.step_embeds -= TEXT * 2;
+    // One row less than the batch in the step's views: the encode keeps its own buffer.
+    sizes.step_embeds = (merged - 1) * TEXT * 2;
     let mut short_step = workspace_on_views(&sess, &sizes)?;
     assert_eq!(
         chunked.encode_target(&short_step, &batch),
@@ -348,11 +348,14 @@ fn tower_workspace_gives_the_encode_scratch_back_before_the_step_rows_grow_gpu()
     let want = encode(&sess, &tower, &mut ws, &batch, EncodeTarget::EncodeBuffer)?;
     let scratch = ws.encode_scratch_bytes();
     assert!(scratch > 0);
-    assert_eq!(ws.retained_bytes(), scratch + merged * TEXT * 2);
+    let output = tower
+        .encode_buffer_bytes(batch.total_patches, batch.num_images)
+        .vision_embeds;
+    assert_eq!(ws.retained_bytes(), scratch + output);
 
     ws.ensure_step_rows(&sess, merged, TEXT, stream)?;
     assert_eq!(ws.encode_scratch_bytes(), 0, "the scratch was kept");
-    assert_eq!(ws.retained_bytes(), 2 * merged * TEXT * 2);
+    assert_eq!(ws.retained_bytes(), output + merged * TEXT * 2);
     let kept = ws.encode_output(EncodeTarget::EncodeBuffer).as_const();
     assert_eq!(read(kept, merged * TEXT, stream)?, want);
 

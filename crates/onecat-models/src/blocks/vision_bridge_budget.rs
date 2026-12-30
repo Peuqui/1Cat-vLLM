@@ -87,6 +87,8 @@ mod tests {
             gated_blocks,
             gated_merger: false,
             has_pos_embed: true,
+            qk_norm: false,
+            split_slack_rows: 256,
         };
         move |merged| {
             dims.buffer_bytes(merged * 4, 1, 0, VisionDequantBytes::default())

@@ -5,9 +5,10 @@
 // Sizes and roles are `onecat_plan::VisionBuffers`, the one formula the live sub-batch limit
 // also uses.
 // The scatter of a step reads `step_embeds`. The caller of an encode names where its output goes
-// (`EncodeTarget`): into `step_embeds` when they hold the batch, so a step whose images are all
-// fresh scatters the rows where the encode wrote them, without a copy; into the encode's own
-// buffer (`vision_embeds`) when they do not, and the rows of the step are copied out of it.
+// (`EncodeTarget`): into `step_embeds` when they hold the output (the batch, padded to the equal
+// shares of `tower_split`), so a step whose images are all fresh scatters the rows where the encode
+// wrote them, without a copy; into the encode's own buffer (`vision_embeds`) when they do not, and
+// the rows of the step are copied out of it.
 // A workspace either owns its buffers and grows them to the batch (`empty`, the families that
 // keep a tower of their own: their `step_embeds` always hold the batch), or is cut from views into
 // a caller's scratch arena (`from_views`): the intermediates may share that arena with whatever
@@ -21,6 +22,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceMutPtr, DevicePtr, DeviceView, OnecatStream, Session};
 use onecat_plan::{VisionBufferBytes, VisionBuffers, VisionWorkspaceDims};
 
+use crate::tower_split::SPLIT_SLACK_ROWS;
 use crate::tower_types::{VisionMlpWeights, VisionTowerConfig, VisionTowerWeights};
 
 /// The workspace's buffers, as device views.
@@ -101,6 +103,8 @@ impl VisionTowerConfig {
                 .any(|b| matches!(b.mlp, VisionMlpWeights::SwiGlu { .. })),
             gated_merger: weights.has_gated_merger(),
             has_pos_embed: weights.pos_embed.is_some(),
+            qk_norm: weights.blocks.iter().any(|b| b.qk_norm.is_some()),
+            split_slack_rows: SPLIT_SLACK_ROWS,
         }
     }
 }
@@ -303,21 +307,31 @@ impl VisionWorkspace {
         self.bufs.vision_positions.ptr()
     }
 
-    pub fn upload_vision_positions(
+    /// Makes `vision_positions` hold `count` positions.
+    pub fn ensure_vision_positions_capacity(
         &mut self,
         sess: &Session,
-        positions: &[i32],
+        count: usize,
         stream: OnecatStream,
     ) -> Result<()> {
         let have = self.bufs.map(DeviceView::len);
         self.ensure_bytes(
             sess,
             &VisionBufferBytes {
-                vision_positions: positions.len() * 4,
+                vision_positions: count * 4,
                 ..have
             },
             stream,
-        )?;
+        )
+    }
+
+    pub fn upload_vision_positions(
+        &mut self,
+        sess: &Session,
+        positions: &[i32],
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.ensure_vision_positions_capacity(sess, positions.len(), stream)?;
         ops_mem::memcpy_h2d_slice_async(self.bufs.vision_positions.mut_ptr(), positions, stream)
     }
 }

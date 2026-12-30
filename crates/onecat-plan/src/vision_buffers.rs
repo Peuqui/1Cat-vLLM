@@ -40,10 +40,12 @@ pub struct VisionBuffers<T> {
     pub normed: T,
     pub qkv: T,
     /// `[patches, hidden]`: the query, then the attention's output projection, which the second
-    /// norm of the block reads.
+    /// norm of the block reads. With a q/k norm it also takes the normalized key of the whole
+    /// batch, and is then padded as `k` is.
     pub q: T,
-    /// `[patches, hidden]`: the key; after the blocks, the post norm's output, which the merge
-    /// reads.
+    /// `[patches + split slack, hidden]`: the key; after the blocks, the post norm's output, which
+    /// the merge reads. `k` and `v` hold the keys and values of the whole batch, which the ranks of
+    /// a split batch exchange in equal shares.
     pub k: T,
     pub v: T,
     pub attn_out: T,
@@ -58,8 +60,9 @@ pub struct VisionBuffers<T> {
     pub block_workspace: T,
     /// Dequantization workspace of the projector.
     pub projector_workspace: T,
-    /// The projected rows `[merged tokens, text hidden]` of one encode batch: the encode's output
-    /// when `step_embeds` do not hold the batch.
+    /// The projected rows `[merged tokens, text hidden]` of one encode batch, padded to the equal
+    /// shares the ranks of a split batch exchange: the encode's output when `step_embeds` do not
+    /// hold it.
     pub vision_embeds: T,
     /// The rows a step scatters `[step rows, text hidden]`, in the order of `vision_positions`:
     /// the encode's output when they hold the batch, copies of the step's rows otherwise.
@@ -160,6 +163,11 @@ pub struct VisionWorkspaceDims {
     pub gated_merger: bool,
     /// The tower adds a learned position embedding (Qwen), a buffer of its own.
     pub has_pos_embed: bool,
+    /// The blocks normalize q and k per head.
+    pub qk_norm: bool,
+    /// Patches that the equal shares of a batch split over the ranks of a group can add to it, at
+    /// most: what the ranks exchange is padded by them.
+    pub split_slack_rows: usize,
 }
 
 impl VisionWorkspaceDims {
@@ -197,6 +205,10 @@ impl VisionWorkspaceDims {
             0
         });
         let hidden = patches * self.hidden_size * 2;
+        // What the ranks exchange comes in equal shares, the last one padded.
+        let gathered = patches + self.split_slack_rows;
+        let gathered_hidden = gathered * self.hidden_size * 2;
+        let gathered_merged = gathered.div_ceil(self.merge_size * self.merge_size);
         // Values the two further SwiGLU buffers hold: the blocks' or the gated merger's.
         let gated_values = if self.gated_blocks || self.gated_merger {
             mlp_values
@@ -214,9 +226,13 @@ impl VisionWorkspaceDims {
             hidden,
             normed: patch_chunk * self.hidden_size * 2,
             qkv: patch_chunk * self.hidden_size * 3 * 2,
-            q: hidden,
-            k: hidden,
-            v: hidden,
+            q: if self.qk_norm {
+                gathered_hidden
+            } else {
+                hidden
+            },
+            k: gathered_hidden,
+            v: gathered_hidden,
             attn_out: hidden,
             mlp_mid: mlp_values * 2,
             mlp_aux: gated_values * 2,
@@ -234,7 +250,7 @@ impl VisionWorkspaceDims {
             },
             block_workspace: dequant.blocks,
             projector_workspace: dequant.projector,
-            vision_embeds: merged * self.text_hidden_size * 2,
+            vision_embeds: gathered_merged * self.text_hidden_size * 2,
             step_embeds: step_rows * self.text_hidden_size * 2,
             vision_positions: step_rows * 4,
         }
