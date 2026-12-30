@@ -104,20 +104,34 @@ struct S6ScaleSrc {
     return static_cast<uint8_t>(base + ((token >> (8 * (group & 3))) & 63u));
   }
 
+  // The three bytes of a chunk that one warp needs, one of each word.
+  struct WarpWords {
+    uint32_t b0, b1, b2;
+  };
+
+  __device__ __forceinline__ WarpWords load_warp(int chunk, int warp) const {
+    const uint8_t* at =
+        reinterpret_cast<const uint8_t*>(
+            words + static_cast<size_t>(chunk) * (kS6ChunkWords * 32)) +
+        (warp & 3);
+    return {__ldg(at), __ldg(at + 32 * sizeof(uint32_t)),
+            __ldg(at + 2 * 32 * sizeof(uint32_t))};
+  }
+
   // For a kernel whose `kWarps` warps (4 or 8) take turns over the groups: the
   // scale bytes of the groups warp + kWarps * step of a chunk, the first in the
   // low byte, the next one kS6StepBits<kWarps> bits up. A warp needs one byte of
   // every quad: three byte loads, and one register holds the chunk.
   template <int kWarps>
   __device__ __forceinline__ uint32_t warp_scales(int chunk, int warp) const {
+    return warp_scales<kWarps>(load_warp(chunk, warp), warp);
+  }
+
+  template <int kWarps>
+  __device__ __forceinline__ uint32_t warp_scales(const WarpWords& w,
+                                                  int warp) const {
     static_assert(kWarps == 4 || kWarps == 8);
-    const uint8_t* at =
-        reinterpret_cast<const uint8_t*>(
-            words + static_cast<size_t>(chunk) * (kS6ChunkWords * 32)) +
-        (warp & 3);
-    const uint32_t b0 = __ldg(at);
-    const uint32_t b1 = __ldg(at + 32 * sizeof(uint32_t));
-    const uint32_t b2 = __ldg(at + 2 * 32 * sizeof(uint32_t));
+    const uint32_t b0 = w.b0, b1 = w.b1, b2 = w.b2;
     const uint32_t quad4 = (b0 >> 6) | ((b1 >> 6) << 2) | ((b2 >> 6) << 4);
     const uint32_t deltas =
         ((b0 | (b1 << 8) | (b2 << 16)) & 0x003F3F3Fu) | (quad4 << 24);
@@ -130,6 +144,53 @@ struct S6ScaleSrc {
 
 template <int kWarps>
 inline constexpr int kS6StepBits = 2 * kWarps;
+
+// The chunks of the gate and the up tile as a warp of the direct W13 kernel
+// reads them, in order. With kAhead the words of a chunk are loaded before the
+// chunk in front of it is used.
+template <bool kAhead>
+struct S6GateUpChunks {
+  S6ScaleSrc gate_planes, up_planes;
+  S6ScaleSrc::WarpWords gate_words{}, up_words{};
+
+  __device__ __forceinline__ void prime(int chunks, int warp) {
+    if constexpr (kAhead) {
+      if (chunks > 0) {
+        gate_words = gate_planes.load_warp(0, warp);
+        up_words = up_planes.load_warp(0, warp);
+      }
+    }
+  }
+
+  // As S6ScaleSrc::warp_scales, for `chunk` of `chunks` of both tiles.
+  template <int kWarps>
+  __device__ __forceinline__ void read(int chunk, int chunks, int warp,
+                                       uint32_t& gate, uint32_t& up) {
+    if constexpr (kAhead) {
+      gate = gate_planes.warp_scales<kWarps>(gate_words, warp);
+      up = up_planes.warp_scales<kWarps>(up_words, warp);
+      if (chunk + 1 < chunks) {
+        gate_words = gate_planes.load_warp(chunk + 1, warp);
+        up_words = up_planes.load_warp(chunk + 1, warp);
+      }
+    } else {
+      gate = gate_planes.warp_scales<kWarps>(chunk, warp);
+      up = up_planes.warp_scales<kWarps>(chunk, warp);
+    }
+  }
+};
+
+// Up to this many blocks of the direct W13 kernel per SM, its planes are read
+// ahead: with so few blocks the latency of each round of loads shows, with more
+// the registers that the words ahead take cost more than they save (measured on
+// a Quadro RTX 8000). A row of one chunk has nothing to load ahead.
+inline constexpr unsigned kS6AheadBlocksPerSm = 3;
+
+__host__ constexpr bool s6_reads_ahead(int hidden_size, unsigned blocks,
+                                       int sms) {
+  return hidden_size > 16 * kS6ChunkGroups &&
+         blocks <= kS6AheadBlocksPerSm * static_cast<unsigned>(sms);
+}
 
 // Six-bit planes for the tiled kernels, which use a group where they load it:
 // the word of the current quad stays in a register, and the spare bits of the

@@ -50,6 +50,8 @@ using onecat::sm75::moe_detail::apply_gated_act;
 using onecat::sm75::moe_detail::moe_nvfp4_prepack_s6_scales_sm75_kernel;
 using onecat::sm75::moe_detail::kS6ChunkGroups;
 using onecat::sm75::moe_detail::kS6StepBits;
+using onecat::sm75::moe_detail::S6GateUpChunks;
+using onecat::sm75::moe_detail::s6_reads_ahead;
 using onecat::sm75::moe_detail::nvfp4_scale_format_supported;
 using onecat::sm75::moe_detail::s6_k_cols_supported;
 using onecat::sm75::moe_detail::S6ScaleSrc;
@@ -233,7 +235,7 @@ __global__ __launch_bounds__(256, 4) void fill_ones_f32_sm75_kernel(
 // ============================================================================
 
 // S6: NVFP4 QPN2 scales as six-bit planes (scale_format 1).
-template <bool IS_MXFP4, bool IS_RAW, bool S6 = false>
+template <bool IS_MXFP4, bool IS_RAW, bool S6 = false, bool kAhead = false>
 __global__ __launch_bounds__(128, 4) void moe_fp4_w13_direct_sm75_kernel(
     const half* __restrict__ hidden_states, const void* __restrict__ w13_codes,
     const uint8_t* __restrict__ w13_scales,
@@ -242,6 +244,7 @@ __global__ __launch_bounds__(128, 4) void moe_fp4_w13_direct_sm75_kernel(
     int32_t num_tokens, int32_t top_k, int32_t hidden_size, int32_t inter_size,
     float swiglu_limit, OnecatMoeActivation act) {
   static_assert(!S6 || (!IS_MXFP4 && !IS_RAW));
+  static_assert(!kAhead || S6);
   constexpr int kWarps = 4;
   __shared__ float s_g[kWarps][32];
   __shared__ float s_u[kWarps][32];
@@ -311,9 +314,12 @@ __global__ __launch_bounds__(128, 4) void moe_fp4_w13_direct_sm75_kernel(
 
     // Planes come in whole chunks: the same groups in the same order as below.
     if constexpr (S6) {
-      for (int32_t c = 0; col_ok && c < g16_cnt / kS6ChunkGroups; ++c) {
-        uint32_t gate = planes_g.warp_scales<kWarps>(c, warp);
-        uint32_t up = planes_u.warp_scales<kWarps>(c, warp);
+      S6GateUpChunks<kAhead> scales{planes_g, planes_u};
+      const int32_t chunks = g16_cnt / kS6ChunkGroups;
+      if (col_ok) scales.prime(chunks, warp);
+      for (int32_t c = 0; col_ok && c < chunks; ++c) {
+        uint32_t gate, up;
+        scales.template read<kWarps>(c, chunks, warp, gate, up);
         // Unrolled, the loop takes so many registers that fewer blocks fit.
 #pragma unroll 1
         for (int step = 0; step < kS6ChunkGroups / kWarps; ++step) {
@@ -923,6 +929,16 @@ extern "C" OnecatStatus onecat_moe_nvfp4_grouped_forward(
           x_c, desc->w13_codes, static_cast<const uint8_t*>(desc->w13_scales),
           desc->w13_gscales, desc->w13_global_scale_host, ids_c, inter_buf, mc,
           K, H, I, desc->swiglu_limit, desc->activation);
+    } else if (desc->scale_format == ONECAT_NVFP4_SCALES_S6_PLANES &&
+               s6_reads_ahead(H, g13.x * g13.y,
+                              onecat::sm75::device_sm_count_cached(
+                                  resolve_device(sess, stream)))) {
+      moe_fp4_w13_direct_sm75_kernel<false, false, true, true>
+          <<<g13, 128, 0, cu_stream>>>(
+              x_c, desc->w13_codes,
+              static_cast<const uint8_t*>(desc->w13_scales), desc->w13_gscales,
+              desc->w13_global_scale_host, ids_c, inter_buf, mc, K, H, I,
+              desc->swiglu_limit, desc->activation);
     } else {
       with_s6(desc->scale_format, [&](auto s6) {
         moe_fp4_w13_direct_sm75_kernel<false, false, s6()>
