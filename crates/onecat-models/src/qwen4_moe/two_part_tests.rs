@@ -177,6 +177,7 @@ fn an_all_gather_in_the_attention_step_leaves_both_parts_exact() {
                     TOKENS,
                     &mut pacer,
                     stream,
+                    None,
                     |_, _| {
                         onecat_ops::comm::all_gather(
                             &comm,

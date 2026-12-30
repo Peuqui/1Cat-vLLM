@@ -133,7 +133,7 @@ fn run_pass(
     let hidden = runner.shared.hidden_size;
     let policy = TwoPartPolicy::PcieOnly;
     let meta = &runner.two_part.meta;
-    let plan = meta.try_plan(Some(comm), policy, 2, step.num_tokens, hidden);
+    let plan = meta.try_plan(Some(comm), policy, 2, step.num_tokens, hidden, &[]);
     runner
         .forward_prepared(sess, Some(comm), step.forward_dims(), None, stream)
         .unwrap();

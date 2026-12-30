@@ -201,6 +201,7 @@ impl TwoPartStaging {
             shared.tp_size,
             num_tokens,
             shared.hidden_size,
+            &[],
         ) else {
             return Ok(None);
         };
@@ -460,6 +461,7 @@ impl<'a> Qwen4ExecView<'a> {
             num_tokens,
             &mut pacer,
             stream,
+            None,
             |layer, id| parts[id as usize].attention(sess, comm, layer, &shape),
             |layer, id| parts[id as usize].mlp(sess, layer, &shape),
             |layer, sublayer, id| parts[id as usize].combine(sess, layer, sublayer, &shape),
