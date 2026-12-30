@@ -52,6 +52,11 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     // The KDA chunk recurrence keeps the 128 x 32 state slice in registers like gdn_chunk; the prep
     // kernel of the same file (kda_chunk_prep) stays under the default ceiling.
     "kda_chunk_recurrent",
+    // The tensor-core prefill of the latent MLA attention keeps the 16 x 64 output tile and the
+    // query fragments of its 64-column slice in registers: the Volta kernel with one head group
+    // per CTA needs more than 128 (one CTA per SM), the two-group Volta kernel and the Turing
+    // kernel stay at or below it.
+    "mla_latent_int8_tc",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -524,6 +529,20 @@ Resource usage:
 
         assert_eq!(rows[2].status, "FAIL");
         assert!(rows[2].reason.contains("regs 256 > 128"));
+    }
+
+    #[test]
+    fn allowlists_the_latent_tensor_core_kernels_by_name() {
+        let dump = "\
+ Function _ZN6onecat10mla_detail12_GLOBAL__N_125mla_latent_int8_tc_kernelILi1EEEvNS0_15MlaLatentTcArgsE:
+  REG:147 STACK:0 SHARED:0 LOCAL:0
+ Function _ZN6onecat10mla_detail12_GLOBAL__N_128mla_other_latent_int8_kernelILi1EEEvNS0_15MlaLatentTcArgsE:
+  REG:147 STACK:0 SHARED:0 LOCAL:0
+";
+        let rows = parse_resource_usage(dump, 128, 0);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].status, "ALLOW");
+        assert_eq!(rows[1].status, "FAIL");
     }
 
     #[test]
