@@ -609,8 +609,8 @@ int main() {
     count(moved_case(ctx, {64, 8, 4096, 129, 4, gated, Scores::kLevels}));
     count(moved_case(ctx, {4, 2, 20000, 129, 4, gated, Scores::kDistinct}));
   }
-  // Ties counted or ranked by radix select: both sides of the limit (48) and of a
-  // tile of 64, with one page, some pages and all but one of the ties taken.
+  // Ties counted or ranked by radix select: both sides of the limit (48), and some
+  // more, with one page, some pages and all but one of the ties taken.
   for (const bool gated : {false, true}) {
     for (const int ties : {47, 48, 49, 63, 64, 65}) {
       for (const int rem : {1, 30, ties - 1}) {
@@ -642,8 +642,7 @@ int main() {
     count(list_case(ctx, {8, 3, 1000, 512, 4, gated, Scores::kNonFinite}));
     count(list_case(ctx, {4, 2, 4096, 129, 4, gated, Scores::kNonFinite}));
   }
-  // Equal scores with more ties than are counted, topk on both sides of a tile of
-  // 256 threads.
+  // Equal scores with more ties than are counted, topk around 8 and around 256.
   for (const bool gated : {false, true}) {
     for (const int topk : {7, 8, 9, 255, 256, 257, 260}) {
       count(list_case(ctx, {4, 2, 512, topk, 4, gated, Scores::kEqual}));
