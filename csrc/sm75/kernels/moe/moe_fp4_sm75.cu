@@ -459,6 +459,12 @@ void moe_fp4_w2_direct_sm75_kernel(
 
 #include "kernels/moe/moe_fp4_skinny_sm75.cuh"
 
+}  // namespace
+
+#include "kernels/moe/moe_fp4_group_decode_sm75.cuh"
+
+namespace {
+
 // Zero-malloc inline FP8 shared-down accumulation into FP32 output_fp32.
 // SCALES is the number of FP8 scale blocks per 64-column code tile: 2 and 4 for
 // block_k 32 and 16, 1 when the tile lies in one block.
@@ -566,6 +572,10 @@ extern "C" OnecatStatus onecat_moe_nvfp4_qpn_prepack(
     onecat::detail::set_last_error("onecat_moe_nvfp4_qpn_prepack: invalid");
     return ONECAT_ERR_INVALID_ARG;
   }
+  if (!onecat::detail::nvfp4_scales_are_fp8(desc->scale_format,
+                                            "onecat_moe_nvfp4_qpn_prepack")) {
+    return ONECAT_ERR_INVALID_ARG;
+  }
   onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
   if (dg.err != cudaSuccess) {
     return onecat::detail::check_cuda(dg.err, "moe_nvfp4_qpn_prepack");
@@ -640,7 +650,9 @@ extern "C" OnecatStatus onecat_moe_skinny_nvfp4_w13_swiglu(
     const OnecatMoeSkinnyNvfp4W13Desc* desc, OnecatStream stream) {
   if (!desc || !desc->x || !desc->w13_qcodes || !desc->w13_qscales ||
       !desc->perm || !desc->gids || !desc->goff || !desc->inter_slots ||
-      desc->num_tokens < 0) {
+      desc->num_tokens < 0 ||
+      !onecat::detail::nvfp4_scales_are_fp8(desc->scale_format,
+                                            "onecat_moe_skinny_nvfp4_w13_swiglu")) {
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->num_tokens == 0) return ONECAT_OK;
@@ -650,6 +662,23 @@ extern "C" OnecatStatus onecat_moe_skinny_nvfp4_w13_swiglu(
   onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
   if (dg.err != cudaSuccess) {
     return onecat::detail::check_cuda(dg.err, "skinny_nvfp4_w13");
+  }
+  // The expert-grouped paths do not look at the VEC4 flags of the descriptors:
+  // this library's prepack writes plain QPN2 whether they are set or not, and
+  // all its kernels read that.
+  if (onecat::sm75::moe_detail::skinny_decode_takes(
+          desc->num_tokens, desc->top_k, max_groups, desc->hidden_size,
+          desc->inter_size) &&
+      group_decode::aligned_to(desc->x, 4) &&
+      group_decode::aligned_to(desc->inter_slots, 4)) {
+    const onecat::sm75::moe_detail::GroupDecodeDims dims{
+        desc->num_tokens, desc->top_k, max_groups, desc->hidden_size,
+        desc->inter_size};
+    return group_decode::skinny_w13(
+        *desc, dims,
+        onecat::sm75::device_sm_count_cached(
+            onecat::detail::unwrap_stream_device(stream)),
+        onecat::detail::unwrap_stream(stream));
   }
   const dim3 grid(static_cast<unsigned>(desc->inter_size >> 5),
                   static_cast<unsigned>(max_groups));
@@ -668,7 +697,9 @@ extern "C" OnecatStatus onecat_moe_skinny_nvfp4_w2(
     const OnecatMoeSkinnyNvfp4W2Desc* desc, OnecatStream stream) {
   if (!desc || !desc->inter_slots || !desc->w2_qcodes || !desc->w2_qscales ||
       !desc->topk_weights || !desc->perm || !desc->gids || !desc->goff ||
-      !desc->output || desc->num_tokens < 0) {
+      !desc->output || desc->num_tokens < 0 ||
+      !onecat::detail::nvfp4_scales_are_fp8(desc->scale_format,
+                                            "onecat_moe_skinny_nvfp4_w2")) {
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->p2p_ll_handle != nullptr) return ONECAT_ERR_UNSUPPORTED;
@@ -686,15 +717,31 @@ extern "C" OnecatStatus onecat_moe_skinny_nvfp4_w2(
       sizeof(half);
   if (desc->workspace != nullptr && desc->workspace_bytes >= need_slots_bytes) {
     half* out_slots = static_cast<half*>(desc->workspace);
-    const dim3 gw2(static_cast<unsigned>(desc->hidden_size >> 5),
-                   static_cast<unsigned>(max_groups));
-    skinny_nvfp4_w2_grouped_sm75_kernel<<<gw2, 128, 0, cu_stream>>>(
-        static_cast<const half*>(desc->inter_slots),
-        static_cast<const uint2*>(desc->w2_qcodes),
-        static_cast<const uint8_t*>(desc->w2_qscales), desc->w2_gscales,
-        desc->w2_global_scale_host, desc->perm, desc->gids, desc->goff,
-        out_slots, desc->hidden_size, desc->inter_size, max_groups);
-    OnecatStatus st = check_kernel_launch("skinny_nvfp4_w2_grouped_sm75");
+    OnecatStatus st = ONECAT_OK;
+    if (onecat::sm75::moe_detail::skinny_decode_takes(
+            desc->num_tokens, desc->top_k, max_groups, desc->hidden_size,
+            desc->inter_size) &&
+        group_decode::aligned_to(desc->inter_slots, 4) &&
+        group_decode::aligned_to(out_slots, 16)) {
+      const onecat::sm75::moe_detail::GroupDecodeDims dims{
+          desc->num_tokens, desc->top_k, max_groups, desc->hidden_size,
+          desc->inter_size};
+      st = group_decode::skinny_w2(
+          *desc, dims, out_slots,
+          onecat::sm75::device_sm_count_cached(
+              onecat::detail::unwrap_stream_device(stream)),
+          cu_stream);
+    } else {
+      const dim3 gw2(static_cast<unsigned>(desc->hidden_size >> 5),
+                     static_cast<unsigned>(max_groups));
+      skinny_nvfp4_w2_grouped_sm75_kernel<<<gw2, 128, 0, cu_stream>>>(
+          static_cast<const half*>(desc->inter_slots),
+          static_cast<const uint2*>(desc->w2_qcodes),
+          static_cast<const uint8_t*>(desc->w2_qscales), desc->w2_gscales,
+          desc->w2_global_scale_host, desc->perm, desc->gids, desc->goff,
+          out_slots, desc->hidden_size, desc->inter_size, max_groups);
+      st = check_kernel_launch("skinny_nvfp4_w2_grouped_sm75");
+    }
     if (st != ONECAT_OK) return st;
 
     const dim3 gred(static_cast<unsigned>(desc->hidden_size >> 5),
@@ -732,7 +779,9 @@ extern "C" OnecatStatus onecat_moe_nvfp4_grouped_forward(
       !desc->w2_codes || !desc->w2_scales || !desc->expert_ids ||
       !desc->expert_weights || !desc->output || desc->num_tokens < 0 ||
       desc->top_k <= 0 || desc->hidden_size <= 0 ||
-      desc->intermediate_size <= 0) {
+      desc->intermediate_size <= 0 ||
+      !onecat::detail::nvfp4_scales_are_fp8(desc->scale_format,
+                                            "onecat_moe_nvfp4_grouped_forward")) {
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->num_tokens == 0) return ONECAT_OK;
@@ -750,6 +799,27 @@ extern "C" OnecatStatus onecat_moe_nvfp4_grouped_forward(
     return onecat::detail::check_cuda(dg.err, "moe_nvfp4_grouped");
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+
+  // Expert-grouped decode path (QPN2).
+  const int32_t slots = desc->num_tokens * K;
+  if (desc->layout == ONECAT_LAYOUT_NVFP4_QPN2 &&
+      onecat::sm75::moe_detail::decode_takes(desc->num_tokens, K,
+                                             desc->num_experts, H, I) &&
+      group_decode::aligned_to(desc->hidden_states, 4) &&
+      group_decode::aligned_to(desc->output, 16) &&
+      group_decode::aligned_to(desc->shared_out, 16) &&
+      group_decode::aligned_to(desc->workspace, 16)) {
+    const onecat::sm75::moe_detail::GroupDecodeDims dims{desc->num_tokens, K,
+                                                         slots, H, I};
+    const auto layout =
+        group_decode::workspace_layout(dims, desc->num_experts);
+    if (desc->workspace_bytes >= layout.bytes) {
+      return group_decode::grouped_forward(
+          *desc, dims, layout,
+          onecat::sm75::device_sm_count_cached(resolve_device(sess, stream)),
+          cu_stream);
+    }
+  }
 
   // Grouped Turing m16n8k8 TensorCore path for M >= 8 (C=8, DFlash2 verify & prefill)!
   if (desc->num_tokens >= kTiledPrefillMinTokens) {
