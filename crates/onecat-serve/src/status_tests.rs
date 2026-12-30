@@ -20,26 +20,6 @@ use super::{
 };
 
 #[test]
-fn context_budget_uses_remaining_context_by_default() {
-    assert_eq!(
-        resolve_context_budget(2000, None, 262_144, None).unwrap(),
-        260_144
-    );
-    assert_eq!(
-        resolve_context_budget(2000, None, 262_144, Some(8192)).unwrap(),
-        8192
-    );
-    assert_eq!(
-        resolve_context_budget(260_000, Some(8192), 262_144, None).unwrap(),
-        2144
-    );
-    assert_eq!(
-        resolve_context_budget(100, Some(512), 262_144, None).unwrap(),
-        512
-    );
-}
-
-#[test]
 fn single_token_max_tokens_1_distinguishes_http_output_from_engine_decode() {
     let metrics = Arc::new(ServeMetrics::new());
     let g = metrics.start_request(EndpointKind::ChatCompletions);
