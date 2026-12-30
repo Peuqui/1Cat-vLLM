@@ -16,6 +16,7 @@ pub mod ctx_kv;
 pub mod forward;
 mod rope;
 pub mod round;
+pub use rope::{DFlash2Rope, StepRope};
 pub(crate) use rope::{RopeTableKey, SharedDFlash2Rope};
 pub mod sharded;
 pub mod weights;
@@ -35,6 +36,8 @@ use crate::LinearWeight;
 /// Canonical `dflash2.meta` / `dflash2.config_meta` `i32` length (22 elements = 88 bytes).
 /// Legacy 20-element packs are transparently accepted (`is_causal = true`, `rope_theta = None`).
 pub const DFLASH2_META_LEN: usize = 22;
+/// Most rows of one context chunk: the context KV scratch is sub-chunked to this.
+const DFLASH2_CTX_CHUNK_MAX: usize = 512;
 pub const DFLASH2_LEGACY_META_LEN: usize = 20;
 pub const DFLASH2_MAX_TARGETS: usize = 8;
 
@@ -147,6 +150,12 @@ pub fn discrete_spec_capture_widths(max_k: usize) -> Vec<usize> {
     }
 }
 
+/// The most requests one round drafts for. With more of them running, rounds with drafts and rounds
+/// without take turns. A smaller card keeps the room for KV and states.
+pub const fn spec_batch_cap(total_vram_bytes: u64) -> usize {
+    if total_vram_bytes >= 24 << 30 { 64 } else { 32 }
+}
+
 /// Computes `(total_bytes, scale_byte_offset, scale_bytes)` for one DFlash2 K or V layer buffer.
 /// For `Fp8E4m3` / `Int8PerTokenHead`, quantized KV elements occupy `[0..data_bytes)` and
 /// 256B-aligned per-token-head FP32 scales occupy `[scale_offset..total_bytes)` inside the buffer.
@@ -238,12 +247,6 @@ impl DFlash2Meta {
             block_size,
             eff_codec,
         )
-    }
-
-    /// Physical VRAM bytes required for DFlash2's FP32 RoPE cos/sin table allocated after KV sizing.
-    #[inline]
-    pub fn rope_table_bytes(&self, max_pos: usize) -> usize {
-        onecat_plan::dflash2_rope_table_bytes(max_pos, Some(self.head_dim as usize))
     }
 
     /// Conservative VRAM estimate for DFlash2 runtime scratch, aux tap buffers, and optional
@@ -439,7 +442,8 @@ pub struct DFlash2Shared {
     pub final_norm: DevicePtr,
     pub layers: Vec<DFlash2LayerWeights>,
 
-    pub cos_sin_cache: Arc<DeviceBuffer>,
+    /// Where the cos/sin rows of the drafter's positions come from.
+    pub rope: DFlash2Rope,
     pub k_caches: Vec<DeviceBuffer>,
     pub v_caches: Vec<DeviceBuffer>,
     pub df_kv_bytes: usize,
@@ -454,6 +458,8 @@ pub struct DFlash2CtxScratch {
     pub d_ctx_hidden: DeviceBuffer,
     pub d_draft_k: DeviceBuffer,
     pub d_draft_v: DeviceBuffer,
+    /// The cos/sin rows of a context chunk (`DFlash2Rope::fill_step`); empty with a lent table.
+    pub d_rope_rows: DeviceBuffer,
     pub ctx_chunk_cap: usize,
 }
 
@@ -464,6 +470,7 @@ pub struct DFlash2CtxScratchRef<'a> {
     pub d_ctx_hidden: &'a DeviceBuffer,
     pub d_draft_k: &'a DeviceBuffer,
     pub d_draft_v: &'a DeviceBuffer,
+    pub d_rope_rows: &'a DeviceBuffer,
     pub d_ctx_kv_all: Option<&'a DeviceBuffer>,
     pub ctx_chunk_cap: usize,
     /// `true` on Main Path (exclusive owner of decode-only global BSS GEMMs);
@@ -500,6 +507,7 @@ impl DFlash2CtxScratch {
             d_ctx_hidden: sess.alloc_buffer(chunk_cap * h * 2)?,
             d_draft_k: sess.alloc_buffer(chunk_cap * df_kv_dim * 2)?,
             d_draft_v: sess.alloc_buffer(chunk_cap * df_kv_dim * 2)?,
+            d_rope_rows: shared.rope.alloc_step_rows(sess, chunk_cap)?,
             ctx_chunk_cap: chunk_cap,
         })
     }
@@ -512,6 +520,7 @@ impl DFlash2CtxScratch {
             d_ctx_hidden: &self.d_ctx_hidden,
             d_draft_k: &self.d_draft_k,
             d_draft_v: &self.d_draft_v,
+            d_rope_rows: &self.d_rope_rows,
             d_ctx_kv_all: None,
             ctx_chunk_cap: self.ctx_chunk_cap,
             allow_global_bss: false,
@@ -529,6 +538,10 @@ pub struct SharedDFlash2Engine {
     pub d_ctx_hidden: DeviceBuffer,
     pub d_ctx_kv_all: DeviceBuffer,
     pub ctx_chunk_cap: usize,
+    /// The cos/sin rows of a context chunk and of a draft round (`DFlash2Rope::fill_step`); empty
+    /// with a lent table.
+    pub d_ctx_rope_rows: DeviceBuffer,
+    pub d_draft_rope_rows: DeviceBuffer,
 
     // Coalesced single-DMA i32 metadata slabs (5 draft slots & 13 verify slots, 256B-aligned)
     pub meta_slot_elems: usize,
@@ -619,6 +632,7 @@ impl SharedDFlash2Engine {
             d_ctx_hidden: &self.d_ctx_hidden,
             d_draft_k: &self.d_draft_k,
             d_draft_v: &self.d_draft_v,
+            d_rope_rows: &self.d_ctx_rope_rows,
             d_ctx_kv_all: Some(&self.d_ctx_kv_all),
             ctx_chunk_cap: self.ctx_chunk_cap,
             allow_global_bss: true,
@@ -759,6 +773,13 @@ mod spec_graph_tests {
         assert!(!spec_paged_gqa_takes(1, 7, 128, 32, 8));
         assert!(!spec_paged_gqa_takes(1, 8, 64, 32, 8));
         assert!(!spec_paged_gqa_takes(1, 8, 128, 32, 16));
+    }
+
+    #[test]
+    fn a_32_gb_card_drafts_for_64_requests_at_once() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(super::spec_batch_cap(32 * GIB), 64);
+        assert_eq!(super::spec_batch_cap(16 * GIB), 32);
     }
 
     #[test]
