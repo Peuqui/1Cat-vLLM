@@ -13,13 +13,14 @@ use onecat_ops::{
     Comm, DevicePtr, DeviceView, OnecatStream, Session, mem as ops_mem, tensor as ops_tensor,
 };
 use onecat_plan::{
-    GlmStageLayers, GlmStageScratchLayout, IndexerOwned, LayerKind, ModelConfig, glm_indexer_owned,
+    DrafterScratch, DrafterScratchBytes, GlmStageLayers, GlmStageScratchLayout, IndexerOwned,
+    LayerKind, ModelConfig, glm_indexer_owned,
 };
 use onecat_weights::WeightArena;
 
 use super::{
-    Glm5Batch, Glm5KdaState, Glm5Layer, Glm5LayerScratch, Glm5LayerSpec, Glm5LayerState,
-    Glm5MlaCache, Glm5ScratchPlan, Glm5Workspace,
+    Glm5Batch, Glm5KdaBatch, Glm5KdaReplay, Glm5KdaState, Glm5Layer, Glm5LayerScratch,
+    Glm5LayerSpec, Glm5LayerState, Glm5MlaCache, Glm5ScratchPlan, Glm5Workspace,
 };
 use crate::blocks::bind::{FP16, bind_tensor};
 use crate::blocks::scratch_arena::ScratchArena;
@@ -39,6 +40,9 @@ pub struct Glm5StageCapacity {
     pub num_blocks: i32,
     /// Tokens per indexer ring: a multiple of the pool size, at least pool + speculative length.
     pub indexer_ring: i32,
+    /// What the drafter works in, on the last stage of a speculative run with one
+    /// (`DrafterPlan::scratch_bytes`).
+    pub drafter: Option<DrafterScratchBytes>,
 }
 
 impl Glm5StageCapacity {
@@ -141,6 +145,22 @@ impl Glm5Stage {
         self.spec
             .kda
             .pool_config(self.kda_layer_count(), usable_slots)
+    }
+
+    /// Applies the tokens the last verify accepted on the slots of `batch` to every KDA layer:
+    /// before a step that is no verify (`Glm5KdaReplay::begin_flush` gives the rows).
+    pub fn flush_kda_replay(
+        &self,
+        sess: &Session,
+        scratch: &Glm5StageScratch,
+        state: &Glm5StageState,
+        batch: &Glm5KdaBatch,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        for (layer, state) in self.layer.iter().zip(&state.layers) {
+            layer.flush_kda_replay(sess, &scratch.layer, state, batch, stream)?;
+        }
+        Ok(())
     }
 
     /// Advances the streams in `scratch` by this stage's layers; the first stage starts from the
@@ -247,6 +267,8 @@ pub struct Glm5StageScratch {
     /// The drafter's taps of the stage, taken from the streams after the layers they name. `None`
     /// without speculation or before the first tap.
     taps: Option<AuxTaps>,
+    /// What the drafter works in, on a last stage that reserves it.
+    drafter: Option<DrafterScratch<DeviceView>>,
     #[cfg(test)]
     pub(super) arena: ScratchArena,
 }
@@ -300,6 +322,7 @@ impl Glm5StageScratch {
             capacity.max_context,
             capacity.owned(),
         )
+        .with_drafter(capacity.drafter)
     }
 
     /// The scratch with a layout of its own choosing: the tests move buffers apart and put guards
@@ -319,6 +342,15 @@ impl Glm5StageScratch {
             embedded: arena.view(layout.slots.embedded)?,
             head_workspace: Glm5Workspace::from_view(arena.view(layout.slots.head_workspace)?),
             taps: None,
+            drafter: (plan.bytes.drafter != DrafterScratchBytes::default())
+                .then(|| -> Result<_> {
+                    let slots = &layout.slots.drafter;
+                    Ok(DrafterScratch {
+                        step: slots.step.try_map(|slot| arena.view(*slot))?,
+                        workspace: arena.view(slots.workspace)?,
+                    })
+                })
+                .transpose()?,
             #[cfg(test)]
             arena,
         })
@@ -333,6 +365,13 @@ impl Glm5StageScratch {
     /// The taps the stage holds after its layers (`None` when it holds none).
     pub fn aux_taps(&self) -> Option<&AuxTaps> {
         self.taps.as_ref()
+    }
+
+    /// What the drafter works in: views into this scratch, where they share memory with the layers
+    /// and the head (`GLM_PHASE_DRAFT`), so it may only work behind a step and before the next one,
+    /// on the stream of the layers. `None` when the stage reserved nothing.
+    pub(super) fn drafter_views(&self) -> Option<DrafterScratch<DeviceView>> {
+        self.drafter.clone()
     }
 
     /// The streams the stage reads (non-first stage) and leaves behind: `[T, 4, hidden]` FP32.
@@ -418,5 +457,24 @@ impl Glm5StageState {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self { layers })
+    }
+
+    /// Lets the KDA layers record their verify steps into `replay` (one replay layer per KDA layer,
+    /// in order). `replay` must outlive the state.
+    pub fn attach_kda_replay(&mut self, replay: &Glm5KdaReplay) -> Result<()> {
+        let mut index = 0;
+        for layer in &mut self.layers {
+            if let Glm5LayerState::Kda(state) = layer {
+                state.set_replay(replay.layer(index)?);
+                index += 1;
+            }
+        }
+        if index != replay.num_layers() {
+            bail!(
+                "the stage has {index} KDA layers, the replay {}",
+                replay.num_layers()
+            );
+        }
+        Ok(())
     }
 }

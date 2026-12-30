@@ -7,7 +7,7 @@
 // the accepted ones before it runs its own tokens (`ops_ssm.h`, `OnecatKdaRecurrentDesc` and
 // `OnecatSconvStepDesc`). So accepting a draft costs no state copy and the state of a slot equals
 // the one of a run that only saw the accepted tokens, bit for bit; a step that is no verify flushes
-// the pending replay first (`Glm5KdaLayer::flush_replay`).
+// the pending replay first (`Glm5Stage::flush_kda_replay`).
 
 use anyhow::{Result, bail};
 use onecat_ops::ssm as ops_ssm;
@@ -231,6 +231,10 @@ impl Glm5KdaReplay {
             .sum()
     }
 
+    pub fn num_layers(&self) -> usize {
+        self.conv.len()
+    }
+
     /// The buffers of KDA layer `index` of the stage.
     pub fn layer(&self, index: usize) -> Result<KdaReplayLayer> {
         match (self.conv.get(index), self.recurrent.get(index)) {
@@ -260,6 +264,17 @@ impl Glm5KdaReplay {
         let rows = self.upload(&plan, tokens, stream)?;
         self.tracker = next;
         Ok(rows)
+    }
+
+    /// The rows a verify graph of `tokens` tokens per sequence reads, without touching the tracker.
+    /// The buffer has a fixed address, so the graph captured with these rows replays with whatever
+    /// `begin_verify` uploaded before the launch.
+    pub fn capture_rows(&self, tokens: i32) -> KdaReplayRows {
+        KdaReplayRows {
+            lens: DevicePtr::from_buf(&self.rows),
+            sides: DevicePtr::from_buf_offset(&self.rows, self.max_rows * 4),
+            tokens,
+        }
     }
 
     /// Records that `accept_idx[i] + 1` tokens of the last verify of `slots[i]` stay.

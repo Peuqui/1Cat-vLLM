@@ -11,6 +11,7 @@
 // `CUDA_VISIBLE_DEVICES`), stage `i` runs on the `i`-th. Two stages sharing a card would block each
 // other in NCCL's spinning kernels. The tests are `#[ignore]`d for that reason. On a mixed PCIe box
 // run them with `CUDA_DEVICE_ORDER=PCI_BUS_ID NCCL_P2P_DISABLE=1`: without it the first message hangs.
+// One more test is a stage of two cards: `PP_TAPS_TEST_TP_DEVICES` lists them.
 
 use std::ffi::c_void;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -138,9 +139,6 @@ impl PipelineStage for TapStage {
         } else {
             self.stream_bytes_per_token()
         }
-    }
-    fn handover_recv_nbytes(&self, num_tokens: i32) -> usize {
-        num_tokens as usize * self.handover_recv_bytes_per_token()
     }
     fn handover_send_nbytes(&self, num_tokens: i32) -> usize {
         if self.is_last_stage() {
@@ -531,5 +529,65 @@ fn the_send_gate_opens_when_the_taps_carry_the_message_over_its_threshold() -> R
         hidden: 4096,
         max_tokens: 64,
         messages: vec![52, 53, 58, 59, 63, 64, 1],
+    })
+}
+
+#[test]
+#[ignore = "needs PP_TAPS_TEST_TP_DEVICES: the two cards of one TP2 stage"]
+fn the_ranks_of_a_stage_receive_every_lane_from_rank_zero() -> Result<()> {
+    const HIDDEN: usize = 64;
+    const TOKENS: usize = 40;
+    // The second of two stages: it receives the streams and the taps of layers 5 and 14.
+    let layers = 24..TOTAL_LAYERS;
+    let sessions = test_env::require("PP_TAPS_TEST_TP_DEVICES")?
+        .split(',')
+        .map(|d| Ok(Session::new(d.parse().expect("PP_TAPS_TEST_TP_DEVICES"))?))
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(sessions.len(), 2, "one card per rank");
+    let comms = Comm::create_local_p2p(&sessions)?;
+    thread::scope(|scope| {
+        let ranks: Vec<_> = sessions
+            .into_iter()
+            .zip(comms)
+            .enumerate()
+            .map(|(rank, (sess, comm))| {
+                let layers = layers.clone();
+                scope.spawn(move || -> Result<()> {
+                    sess.bind_thread()?;
+                    let stream = sess.compute_stream();
+                    let plan = AuxTapPlan::new(&TAP_LAYERS, layers.clone(), TOTAL_LAYERS)?;
+                    let stage = TapStage {
+                        index: 1,
+                        pp_size: 2,
+                        layers: layers.clone(),
+                        hidden: HIDDEN,
+                        streams: sess.alloc_zeroed(TOKENS * STREAMS * HIDDEN * 4, stream)?,
+                        taps: AuxTaps::alloc(&sess, plan, HIDDEN as i32, TOKENS, stream)?,
+                    };
+                    let transport = StageTransport::new(&sess, &stage, rank, 2, 1, 2)?;
+                    // Only rank 0 holds the received message.
+                    if rank == 0 {
+                        let main = pattern(TOKENS * STREAMS * HIDDEN, layers.start - 1);
+                        ops_mem::memcpy_h2d_slice_async(
+                            DeviceMutPtr::from_buf(&stage.streams),
+                            &main,
+                            stream,
+                        )?;
+                        for (lane, &layer) in stage.handover_aux_ingress().iter().zip(&TAP_LAYERS) {
+                            let tap = reference_tap(layer, TOKENS, HIDDEN);
+                            ops_mem::memcpy_h2d_slice_async(lane.buffer, &tap, stream)?;
+                            // The copy reads `tap` until the stream gets there.
+                            stream_sync(stream)?;
+                        }
+                        stream_sync(stream)?;
+                    }
+                    transport.broadcast_recv_tp(&stage, Some(&comm), TOKENS as i32, stream)?;
+                    check_received(&stage, &layers, TOKENS, stream)
+                })
+            })
+            .collect();
+        ranks
+            .into_iter()
+            .try_for_each(|rank| rank.join().expect("a rank panicked"))
     })
 }

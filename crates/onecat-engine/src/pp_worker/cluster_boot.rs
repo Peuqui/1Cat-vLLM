@@ -258,6 +258,7 @@ mod tests {
         PpStagePlan {
             stages: vec![stage(0, 0, 10), stage(1, 10, 14), stage(2, 24, 21)],
             sizing_stage: 0,
+            drafter: None,
         }
     }
 

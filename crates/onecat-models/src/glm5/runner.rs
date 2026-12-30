@@ -19,19 +19,22 @@ use onecat_ops::ssm as ops_ssm;
 use onecat_ops::{DeviceMutPtr, DevicePtr, Session, device_free_vram};
 use onecat_plan::vision_switch::is_vision_tensor;
 use onecat_plan::{
-    GlmTpDims, LayerKind, LmHeadAccelPolicy, LmHeadTop1Policy, MIN_KV_BLOCKS, ModelConfig,
-    ModelFamily, SM70ExecutionPlan, VramBudget, blocks_for_context, glm_max_batch, glm_step_tokens,
-    indexer_ring_tokens,
+    DrafterScratchBytes, GlmTpDims, LayerKind, LmHeadAccelPolicy, LmHeadTop1Policy, MIN_KV_BLOCKS,
+    ModelConfig, ModelFamily, SM70ExecutionPlan, VramBudget, blocks_for_context, glm_max_batch,
+    glm_step_tokens, indexer_ring_tokens,
 };
 use onecat_weights::WeightArena;
 use tracing::{info, warn};
 
+use super::kv_copy::KvCopyBuffers;
+use super::runner_draft::DraftSetup;
+use super::runner_spec::{Glm5Spec, glm_spec_profile};
 use super::{
     Glm5Batch, Glm5Head, Glm5HeadCapacity, Glm5LayerSpec, Glm5Stage, Glm5StageCapacity,
     Glm5StageScratch, Glm5StageState,
 };
-use crate::GraphCaptureDims;
-use crate::blocks::{HybridGdnPool, StepDeviceStaging, StepStagingConfig};
+use crate::blocks::{AuxTapPlan, AuxTaps, HybridGdnPool, StepDeviceStaging, StepStagingConfig};
+use crate::{GraphCaptureDims, SpecProfile};
 
 /// Sizes and policies of a runner, from the execution plan.
 #[derive(Debug, Clone)]
@@ -48,30 +51,48 @@ pub struct Glm5RunnerConfig {
     /// Blocks of every MLA layer, the padding block included: the planner's `num_kv_blocks`, the
     /// bottleneck stage's count, so no stage allocates more than the plan budgeted for it.
     pub kv_blocks: usize,
+    /// Draft tokens per speculative round (the plan's `mtp_steps`); zero without speculation. A
+    /// verify step has `1 + spec_tokens` tokens per sequence, and the stage records them for the
+    /// KDA replay, adds them to the indexer ring and keeps their logit rows.
+    pub spec_tokens: usize,
+    /// Layers after whose block a drafter tap is taken (its `target_layer_ids`); empty without a
+    /// drafter. Each stage captures the taps of its own layers and hands every tap on.
+    pub tap_layers: Vec<usize>,
+    /// The tensors of the drafter's pack the loader keeps in host RAM
+    /// (`DrafterPlan::host_resident_tensors`); empty without a drafter.
+    pub drafter_host_tensors: Vec<String>,
+    /// What the drafter works in on the last stage (`DrafterPlan::scratch_bytes`), which reserves it in
+    /// its scratch; `None` without a drafter.
+    pub drafter_scratch: Option<DrafterScratchBytes>,
     pub lm_head_policy: LmHeadAccelPolicy,
     pub top1_policy: LmHeadTop1Policy,
 }
 
 impl Glm5RunnerConfig {
     /// The stage runs on `plan.tp_size()` cards; a model dimension that width does not divide is an
-    /// error naming it (`GlmTpDims`). The runner does not speculate, and a plan that drafts
-    /// tokens is refused rather than served without it.
+    /// error naming it (`GlmTpDims`). A plan with `mtp_steps` draft tokens makes a speculative
+    /// runner.
     pub fn from_plan(plan: &SM70ExecutionPlan, model_cfg: &ModelConfig) -> Result<Self> {
         let tp = GlmTpDims::new(model_cfg, plan.tp_size())?;
-        if plan.mtp_steps > 0 {
-            bail!(
-                "GLM-5.3 does not speculate yet, the plan drafts {} tokens; pass --mtp-steps 0",
-                plan.mtp_steps
-            );
-        }
         let max_batch = glm_max_batch(plan.max_concurrency);
+        let max_step_tokens = glm_step_tokens(plan.prefill_chunk, max_batch, plan.mtp_steps);
+        let drafter = plan.spec_drafter.as_ref();
         Ok(Self {
             tp,
-            max_step_tokens: glm_step_tokens(plan.prefill_chunk, max_batch, 0),
+            max_step_tokens,
             max_batch,
             max_context: plan.max_context,
             block_size: plan.block_size,
             kv_blocks: plan.vram.num_kv_blocks,
+            spec_tokens: plan.mtp_steps,
+            tap_layers: drafter
+                .map(|drafter| drafter.tap_layers.clone())
+                .unwrap_or_default(),
+            drafter_host_tensors: drafter
+                .map(|drafter| drafter.host_resident_tensors(plan.embed_on_host, max_batch))
+                .unwrap_or_default(),
+            drafter_scratch: drafter
+                .map(|drafter| drafter.scratch_bytes(max_batch, max_step_tokens)),
             lm_head_policy: plan.accel.lm_head.policy,
             top1_policy: plan.accel.lm_head_top1.policy,
         })
@@ -84,12 +105,19 @@ pub struct Glm5Runner {
     // The state views `kda_pool`, so it is declared (and dropped) first.
     pub(super) state: Glm5StageState,
     pub(super) kda_pool: HybridGdnPool,
+    /// Declared after `state`, which views the replay recordings, so it is dropped after it.
+    pub(super) spec: Option<Glm5Spec>,
+    /// What the speculation machine reads of a runner with speculation (`speculator()`); unread
+    /// without speculation.
+    pub(super) spec_profile: SpecProfile,
     pub(super) head: Option<Glm5Head>,
     pub(super) step_io: StepDeviceStaging,
     /// What the KDA chunk kernel takes of the step `prepare_step` uploaded, counted from its token
     /// offsets, until its forward runs. The capture of a graph finds the default: every KDA token
     /// of a graph is the recurrent kernel's.
     pub(super) staged_kda_chunks: ops_ssm::KdaChunkCount,
+    /// The device lists of the block copies of `PipelineStage::copy_kv_blocks`.
+    pub(super) kv_copy: KvCopyBuffers,
     /// Owns the memory the stage's weight pointers point into.
     _arena: WeightArena,
     pub(super) layers: Range<usize>,
@@ -176,11 +204,53 @@ impl Glm5Runner {
             max_seqs: config.max_batch as i32,
             block_size,
             num_blocks: total_kv_blocks as i32,
-            indexer_ring: indexer_ring_tokens(model_cfg, 0) as i32,
+            indexer_ring: indexer_ring_tokens(model_cfg, config.spec_tokens) as i32,
+            drafter: config
+                .drafter_scratch
+                .filter(|_| layers.end == model_cfg.num_hidden_layers),
         };
-        let scratch = Glm5StageScratch::new(sess, &stage, &capacity, stream)?;
+        let mut scratch = Glm5StageScratch::new(sess, &stage, &capacity, stream)?;
         let scratch_bytes = vram.take()?;
-        let state = Glm5StageState::new(sess, &stage, &capacity, &kda_pool, stream)?;
+        scratch.attach_aux_taps(AuxTaps::alloc(
+            sess,
+            AuxTapPlan::new(
+                &config.tap_layers,
+                layers.clone(),
+                model_cfg.num_hidden_layers,
+            )?,
+            spec.hc.hidden_size,
+            config.max_step_tokens,
+            stream,
+        )?);
+        let aux_tap_bytes = vram.take()?;
+        let mut state = Glm5StageState::new(sess, &stage, &capacity, &kda_pool, stream)?;
+        let spec_runtime = (config.spec_tokens > 0)
+            .then(|| {
+                Glm5Spec::new(
+                    sess,
+                    &stage,
+                    &spec,
+                    config.max_batch,
+                    DraftSetup {
+                        max_context: config.max_context,
+                        max_step_tokens: config.max_step_tokens,
+                        hidden_size: spec.hc.hidden_size,
+                        vocab_size: model_cfg.vocab_size as i32,
+                        rms_eps: model_cfg.rms_norm_eps,
+                        rank,
+                        width: config.tp.width(),
+                        // The sequence slots and the dummy slot.
+                        ring_slots: kda_pool.phys_dummy_slot as usize + 1,
+                        draft_steps: config.spec_tokens,
+                        host_tensors: config.drafter_host_tensors.clone(),
+                    },
+                    stream,
+                )
+            })
+            .transpose()?;
+        if let Some(spec_runtime) = &spec_runtime {
+            state.attach_kda_replay(spec_runtime.replay())?;
+        }
         let state_bytes = vram.take()?;
         let total_layers = model_cfg.num_hidden_layers;
         let head = (layers.end == total_layers)
@@ -191,7 +261,7 @@ impl Glm5Runner {
                     model_cfg,
                     &spec.hc,
                     &Glm5HeadCapacity {
-                        max_logit_rows: config.max_batch,
+                        max_logit_rows: config.max_batch * (1 + config.spec_tokens),
                         lm_head_policy: config.lm_head_policy,
                         top1_policy: config.top1_policy,
                     },
@@ -213,7 +283,7 @@ impl Glm5Runner {
             &StepStagingConfig {
                 max_step_tokens: config.max_step_tokens,
                 max_batch: config.max_batch,
-                max_pad_tokens: config.max_batch,
+                max_pad_tokens: config.max_batch * (1 + config.spec_tokens),
                 max_blocks_per_seq_cap: blocks_for_context(config.max_context, config.block_size),
                 dummy_kv_block,
                 dummy_state_slot,
@@ -235,6 +305,7 @@ impl Glm5Runner {
             stage_bytes,
             kda_pool_bytes,
             scratch_bytes,
+            aux_tap_bytes,
             state_bytes,
             head_bytes,
             step_io_bytes = vram.take()?,
@@ -253,9 +324,15 @@ impl Glm5Runner {
             scratch,
             state,
             kda_pool,
+            spec: spec_runtime,
+            // `StageSpeculator::spec_profile` returns a reference, so every runner holds a
+            // profile. A runner without speculation hands out no speculator (`speculator()`), so
+            // nothing reads its profile; it is built for the shortest block there is, one draft.
+            spec_profile: glm_spec_profile(config.spec_tokens.max(1))?,
             head,
             step_io,
             staged_kda_chunks: ops_ssm::KdaChunkCount::default(),
+            kv_copy: KvCopyBuffers::alloc(sess, stream)?,
             _arena: arena,
             layers,
             total_layers,
@@ -290,6 +367,12 @@ impl Glm5Runner {
     pub(super) fn streams(&self) -> (DeviceMutPtr, usize) {
         let streams = self.scratch.streams();
         (streams.mut_ptr(), streams.len())
+    }
+
+    /// The drafter taps the stage holds after its layers, tap `k` in slot `k` as FP16
+    /// `[tokens, hidden]`; `None` when it holds none. On the last stage these are all taps.
+    pub fn aux_taps(&self) -> Option<&AuxTaps> {
+        self.scratch.aux_taps()
     }
 
     pub(super) fn is_first(&self) -> bool {

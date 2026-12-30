@@ -47,10 +47,10 @@ fn runner_config_follows_the_pp5_plan_of_five_cards() -> Result<()> {
     Ok(())
 }
 
-/// The runner does not speculate: a plan that drafts tokens is refused, naming the switch that
-/// turns it off. A plan with the prefix cache on, the default, is served without reuse.
+/// A plan with draft tokens makes a speculative runner. A plan with the prefix cache on, the
+/// default, is served without reuse.
 #[test]
-fn runner_config_refuses_what_it_does_not_serve_yet() -> Result<()> {
+fn runner_config_takes_the_draft_tokens_of_the_plan() -> Result<()> {
     let cards = [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)];
     let config = EngineConfig {
         max_concurrency: 4,
@@ -61,12 +61,15 @@ fn runner_config_refuses_what_it_does_not_serve_yet() -> Result<()> {
     };
     let mut plan = SM70ExecutionPlan::resolve(&config, &cards, &glm_config()?)?;
     assert!(plan.enable_prefix_cache);
-    Glm5RunnerConfig::from_plan(&plan, &glm_config()?)?;
+    assert_eq!(
+        Glm5RunnerConfig::from_plan(&plan, &glm_config()?)?.spec_tokens,
+        0
+    );
     plan.mtp_steps = 3;
-    let error = Glm5RunnerConfig::from_plan(&plan, &glm_config()?)
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("--mtp-steps 0"), "{error}");
+    assert_eq!(
+        Glm5RunnerConfig::from_plan(&plan, &glm_config()?)?.spec_tokens,
+        3
+    );
     Ok(())
 }
 

@@ -16,7 +16,9 @@ use onecat_plan::{
     MlpScratchSlots, ModelConfig, PersistentScratch, PlaceFn, ScratchSteps, hc_scratch_bytes,
     kda_scratch_bytes, mla_scratch_bytes, mlp_scratch_bytes, moe_scratch_bytes, test_env,
 };
-use onecat_weights::{Glm5PackOptions, LoadOptions, WeightArena, f32_to_f16, pack_glm5_stage};
+use onecat_weights::{
+    Glm5PackOptions, LoadOptions, WeightArena, f32_to_f16, pack_glm5_drafter, pack_glm5_stage,
+};
 use rayon::prelude::*;
 
 use super::{
@@ -325,6 +327,21 @@ pub(crate) fn tp_pack(
         layer_split.replace(',', "-")
     ));
     ensure_pack_for_width(checkpoint, &dir, layer_split, stage, width)?;
+    Ok(dir)
+}
+
+/// The drafter pack for a last stage of `width` cards, made on demand from the drafter checkpoint
+/// (`GLM_DFLASH2_DRAFTER_DIR`) and the embedding of `checkpoint` in `GLM5_TEST_TP_PACKS_DIR`.
+pub(crate) fn drafter_pack(checkpoint: &Path, width: usize) -> Result<PathBuf> {
+    let dir = test_env::require_path("GLM5_TEST_TP_PACKS_DIR")?.join(format!("drafter-tp{width}"));
+    if !dir.join(format!("rank{}.1cw", width - 1)).is_file() {
+        pack_glm5_drafter(
+            &test_env::require_path("GLM_DFLASH2_DRAFTER_DIR")?,
+            checkpoint,
+            &dir,
+            width,
+        )?;
+    }
     Ok(dir)
 }
 

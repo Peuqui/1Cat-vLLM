@@ -112,15 +112,6 @@ impl DeepseekV41Rank {
     }
 
     #[inline]
-    pub fn pp_recv_nbytes(&self, num_tokens: i32) -> usize {
-        if num_tokens <= 0 {
-            0
-        } else {
-            (num_tokens as usize) * self.pp_recv_bytes_per_token()
-        }
-    }
-
-    #[inline]
     pub fn pp_send_nbytes(&self, num_tokens: i32) -> usize {
         if self.is_last_stage() || self.pp_size <= 1 || num_tokens <= 0 {
             return 0;

@@ -100,8 +100,8 @@ mod vram_budget;
 
 pub use accel::{
     AccelDecision, AccelerationProfile, AccelerationRegistry, CommAccelPolicy, GemmAccelPolicy,
-    LmHeadAccelPolicy, LmHeadTop1Policy, MoeAccelPolicy, SpecAccelPolicy, locate_dspark_dir,
-    pack_has_dflash2,
+    LmHeadAccelPolicy, LmHeadTop1Policy, MoeAccelPolicy, SpecAccelPolicy, locate_draft_dir,
+    locate_dspark_dir, pack_has_dflash2,
 };
 pub use backend::{
     ArchBackend, BackendCapabilities, backend_mismatch, ensure_backend_serves_stage,
@@ -116,7 +116,7 @@ pub use deepseek_layout::{
     dsv41_pp_layout_problem, dsv41_stage_comp_cache_ratios,
 };
 pub use draft_ring::DraftRingLayout;
-pub use drafter_scratch::DrafterStepScratch;
+pub use drafter_scratch::{DrafterScratch, DrafterScratchBytes, DrafterStepScratch};
 pub use glm_budget::{
     GLM_KV_SCALE_GROUP, INDEXER_SCORES_BUDGET_BYTES, INDEXER_SPLIT_MIN_CONTEXT_TOKENS,
     INDEXER_SPLIT_MIN_ROWS, check_kv_scale_width, glm_indexer_owned, glm_kv_page_bytes,
@@ -175,8 +175,8 @@ pub use scratch_layout::{
 };
 pub use short_prompt_chunking::ShortPromptChunking;
 pub use spec_drafter::{
-    ALL_LAYER_CTX_KV_HEAD_DIMS, DraftRowProjection, DrafterEngineBytes, DrafterPlan,
-    DrafterRankDims, qpn8_copy_bytes, qpn8_serves,
+    ALL_LAYER_CTX_KV_HEAD_DIMS, DRAFT_RING_PAGE, DraftRowProjection, DrafterEngineBytes,
+    DrafterPlan, DrafterRankDims, qpn8_copy_bytes, qpn8_serves,
 };
 pub use spec_policy::{ThroughputRule, VerifyLengthConfig, VerifyLengthParams};
 pub use stage_layout::{DEFAULT_TP_WIDTH, StageLayout, VALID_TP_WIDTHS};

@@ -210,10 +210,13 @@ fn a_drafter_list_plans_every_stage_as_the_sidecar_does() {
             };
             let plan = resolve_on_volta(&config, &cards, &glm_config().unwrap()).unwrap();
             let staged = serde_json::to_value(plan.pp_stages.expect("staged")).unwrap();
-            (plan.accel.spec_draft_steps, staged)
+            (plan.accel.spec_draft_steps, staged, plan.spec_drafter)
         };
         let beside = plan(&stage, None);
         assert_eq!(beside.0, 6, "stage {own}");
+        // The runner of the last stage is built from the drafter the stages were budgeted with.
+        let drafter = beside.2.as_ref().expect("the run's drafter");
+        assert_eq!(drafter.tap_layers, [5, 14, 24, 33, 42], "stage {own}");
         assert_eq!(plan(&lone, Some(list.clone())), beside, "stage {own}");
         assert_ne!(plan(&lone, None), beside, "stage {own}");
     }

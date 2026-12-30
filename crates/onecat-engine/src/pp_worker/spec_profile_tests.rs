@@ -4,6 +4,7 @@
 // DSpark's block of 5.
 
 use onecat_models::deepseek_v41::dspark_spec_profile;
+use onecat_models::glm5::glm_spec_profile;
 use onecat_models::{SpecProfile, VerifyWidths};
 
 use onecat_plan::VerifyLengthConfig;
@@ -423,4 +424,13 @@ fn per_sequence_profile_narrows_one_sequence_and_resets_with_its_slot() {
         SpecRuntime::slot_ids(&[5, -1]).is_err(),
         "a round over a sequence without state slot is a wiring error, not a smaller batch"
     );
+}
+
+/// The GLM layers capture the drafter's taps on every step, so a sequence that stopped drafting may
+/// draft again; its drafter takes one sequence per round.
+#[test]
+fn the_glm_profile_hands_the_drafter_context_on_every_step() {
+    let glm = glm_spec_profile(6).unwrap();
+    assert!(glm.context_of_every_step());
+    assert_eq!(glm.max_round_seqs(), 1);
 }

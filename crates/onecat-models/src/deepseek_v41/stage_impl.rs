@@ -93,10 +93,6 @@ impl PipelineStage for DeepseekV41Rank {
         self.pp_recv_bytes_per_token()
     }
 
-    fn handover_recv_nbytes(&self, num_tokens: i32) -> usize {
-        self.pp_recv_nbytes(num_tokens)
-    }
-
     fn handover_send_nbytes(&self, num_tokens: i32) -> usize {
         self.pp_send_nbytes(num_tokens)
     }

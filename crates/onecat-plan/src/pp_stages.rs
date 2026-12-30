@@ -17,7 +17,7 @@ use crate::generic_budget::compute_generic_vram_budget;
 use crate::glm_budget::glm_stage_budget;
 use crate::glm_weights::GlmWeightLayout;
 use crate::model_config::{LayerKind, ModelConfig, ModelFamily};
-use crate::spec_drafter::RunDrafter;
+use crate::spec_drafter::{DrafterPlan, RunDrafter};
 use crate::vram_budget::MIN_PLANNED_KV_BLOCKS;
 
 /// The slice of the model one pipeline stage holds.
@@ -191,6 +191,9 @@ pub struct PpStagePlan {
     /// so that estimates of the other stages cannot lower its numbers; otherwise the stage with the
     /// fewest KV blocks. The running pipeline takes the smallest pool of all stages either way.
     pub sizing_stage: usize,
+    /// The block drafter the stages were budgeted with; `None` without one.
+    #[serde(default)]
+    pub drafter: Option<DrafterPlan>,
 }
 
 impl PpStagePlan {
@@ -602,6 +605,7 @@ pub(crate) fn plan_pp_stages(
         PpStagePlan {
             stages,
             sizing_stage,
+            drafter: drafter.map(|run| run.plan.clone()),
         },
         sizing_budget,
         prefix_slots,

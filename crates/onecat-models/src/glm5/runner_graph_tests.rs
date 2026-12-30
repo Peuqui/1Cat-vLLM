@@ -133,6 +133,10 @@ fn run(stage_kind: Stage, mode: Mode, checkpoint: &std::path::Path) -> Result<Ve
         &cfg,
         &super::Glm5RunnerConfig {
             kv_blocks: blocks + 1,
+            spec_tokens: 0,
+            tap_layers: Vec::new(),
+            drafter_host_tensors: Vec::new(),
+            drafter_scratch: None,
             ..config(&cfg)
         },
         0,

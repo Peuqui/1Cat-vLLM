@@ -7,6 +7,16 @@ use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
 use crate::glm_weights::GLM5_DRAFTER_SIDECAR;
+use crate::model_config::ModelFamily;
+
+/// Directory of the drafter pack a run of `family` loads next to its target pack: the flat
+/// `dflash2` sidecar for GLM-5.3, else the DSpark layouts. The PP stage loader asks it.
+pub fn locate_draft_dir(family: ModelFamily, pack_dir: &Path) -> Option<PathBuf> {
+    match family {
+        ModelFamily::Glm5Next => locate_glm_draft_dir(pack_dir),
+        _ => locate_dspark_dir(pack_dir),
+    }
+}
 
 /// Directory of the drafter pack of a GLM-5.3 target pack: `ONECAT_DSPARK_DIR` when it holds one,
 /// else the flat sidecar `dflash2` inside `pack_dir` or beside it. Without a pack directory only

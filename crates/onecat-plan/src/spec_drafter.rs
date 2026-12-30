@@ -2,8 +2,8 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // The block drafter of a pipeline-parallel speculative run, as the planner sees
 // it: where its pack lives, its geometry, and what it costs on the last stage (weights, sliding-
-// window KV ring, runtime scratch). Resolved once from the pack's manifest; the GLM runner that
-// is to be built from the same value is a follow-up.
+// window KV ring, runtime scratch). Resolved once from the pack's manifest; the runner is built
+// from the same value, so planned and allocated bytes cannot drift apart.
 
 use std::path::PathBuf;
 
@@ -16,6 +16,7 @@ use crate::capacity::blocks_for_context;
 use crate::draft_ring::DraftRingLayout;
 use crate::drafter_scratch::DrafterScratchBytes;
 use crate::glm_budget::glm_state_slots;
+use crate::glm_weights::GLM5_DRAFTER_EMBEDDING;
 use crate::tp_split::split_extent;
 
 /// Tokens per page of the drafter's KV ring.
@@ -153,7 +154,7 @@ impl DrafterPlan {
     /// The projections whose FP16 tensors no GEMM of a round of `max_batch` sequences reads: the
     /// pack stores them as dense FP16, the engine makes an INT8 copy of them, and that copy serves
     /// every row count of a round (`qpn8_serves`). The loader keeps their FP16 off the card
-    /// and the engine is to pack the INT8 copy from the host.
+    /// (`host_resident_tensors`) and the engine packs the INT8 copy from there.
     pub fn int8_only(&self, max_batch: usize) -> Vec<DraftRowProjection> {
         let rows = self.round_rows(max_batch);
         DraftRowProjection::ALL
@@ -167,8 +168,25 @@ impl DrafterPlan {
             .collect()
     }
 
-    /// Bytes the pack takes on the card: its arena without what the loader keeps in host RAM, the
-    /// embedding table with `--embed-on-host` and the FP16 of the `int8_only` projections.
+    /// The tensors of the pack the loader keeps in host RAM (`LoadOptions::host_resident`): the
+    /// embedding table when the plan asked for `--embed-on-host`, which the drafter reads from
+    /// there, and the FP16 of the `int8_only` projections, which the engine gives up once it has
+    /// packed their INT8 copy. The one list the planner's bytes and the runner's load follow.
+    pub fn host_resident_tensors(&self, embed_on_host: bool, max_batch: usize) -> Vec<String> {
+        let embedding = self
+            .embedding_on_host(embed_on_host)
+            .then(|| GLM5_DRAFTER_EMBEDDING.to_string());
+        let int8_only = self.int8_only(max_batch);
+        let fp16 = (0..self.num_layers).flat_map(|layer| {
+            int8_only
+                .iter()
+                .map(move |projection| projection.fp16_tensor(layer))
+        });
+        embedding.into_iter().chain(fp16).collect()
+    }
+
+    /// Bytes the pack takes on the card: its arena without what `host_resident_tensors` keeps in
+    /// host RAM.
     pub fn vram_arena_bytes(&self, embed_on_host: bool, max_batch: usize) -> u64 {
         let embedding = if self.embedding_on_host(embed_on_host) {
             self.embedding_bytes

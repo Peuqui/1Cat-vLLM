@@ -5,7 +5,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{draft_pack_in, locate_dspark_dir_with, locate_glm_draft_dir_with};
+use super::{
+    draft_pack_in, locate_draft_dir, locate_dspark_dir, locate_dspark_dir_with,
+    locate_glm_draft_dir_with,
+};
+use crate::glm_weights::GLM5_DRAFTER_SIDECAR;
+use crate::model_config::ModelFamily;
 
 /// An empty directory, removed again when the test ends.
 struct Root(PathBuf);
@@ -145,5 +150,27 @@ fn without_a_pack_directory_the_working_directory_holds_no_drafter() {
     assert!(
         output.status.success() && text.contains("1 passed"),
         "{text}"
+    );
+}
+
+/// The PP stage loader asks for the drafter by family: GLM-5.3 takes its `dflash2` sidecar,
+/// DeepSeek the DSpark layout of the same pack directory.
+#[test]
+fn a_pp_stage_loads_the_drafter_pack_of_its_family() {
+    let root = Root::new();
+    let pack = root.0.join("pack");
+    write_rank0(&pack.join(GLM5_DRAFTER_SIDECAR));
+    write_rank0(&pack.join("dsv41_dspark"));
+    assert_eq!(
+        locate_draft_dir(ModelFamily::Glm5Next, &pack),
+        Some(pack.join(GLM5_DRAFTER_SIDECAR))
+    );
+    assert_eq!(
+        locate_draft_dir(ModelFamily::DeepseekV41, &pack),
+        locate_dspark_dir(&pack)
+    );
+    assert_ne!(
+        locate_draft_dir(ModelFamily::DeepseekV41, &pack),
+        Some(pack.join(GLM5_DRAFTER_SIDECAR))
     );
 }

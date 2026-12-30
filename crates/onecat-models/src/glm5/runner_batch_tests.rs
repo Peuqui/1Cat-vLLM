@@ -151,6 +151,10 @@ fn run(kind: Stage, members: &[usize], checkpoint: &Path) -> Result<Vec<Vec<Vec<
             max_step_tokens: STEP_TOKENS,
             max_context: CONTEXT,
             kv_blocks: SLOTS * BLOCKS_PER_SEQ + 1,
+            spec_tokens: 0,
+            tap_layers: Vec::new(),
+            drafter_host_tensors: Vec::new(),
+            drafter_scratch: None,
             ..config(&cfg)
         },
         0,

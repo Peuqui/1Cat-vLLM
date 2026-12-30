@@ -13,8 +13,9 @@ use onecat_ops::comm as ops_comm;
 use onecat_ops::ssm::KdaChunkCount;
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, DeviceView, OnecatDtype, OnecatStream, Session};
 use onecat_plan::{
-    GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, GlmStageScratchSlots, GlmTpDims,
-    INDEXER_SCORES_BUDGET_BYTES, IndexerOwned, LayerKind, ModelConfig, glm_stage_scratch_bytes,
+    DrafterScratchBytes, GlmScratchDims, GlmStageLayers, GlmStageScratchBytes,
+    GlmStageScratchSlots, GlmTpDims, INDEXER_SCORES_BUDGET_BYTES, IndexerOwned, LayerKind,
+    ModelConfig, glm_stage_scratch_bytes,
 };
 use onecat_weights::WeightArena;
 
@@ -263,6 +264,12 @@ impl Glm5ScratchPlan {
             owned,
         }
     }
+
+    /// Adds what the drafter of a last stage works in (`GlmScratchBytes::with_drafter`).
+    pub(super) fn with_drafter(mut self, drafter: Option<DrafterScratchBytes>) -> Self {
+        self.bytes.drafter = drafter.unwrap_or_default();
+        self
+    }
 }
 
 /// Recurrent or cached state of one layer's attention.
@@ -312,6 +319,25 @@ impl Glm5Layer {
                 kind => bail!("layer {layer} has attention {kind:?}, GLM has KDA and MLA"),
             },
         })
+    }
+
+    /// Applies the tokens the last verify accepted to a KDA layer's state (nothing for MLA, whose
+    /// caches are addressed by position); `batch` carries the replay rows and no tokens.
+    pub(super) fn flush_kda_replay(
+        &self,
+        sess: &Session,
+        scratch: &Glm5LayerScratch,
+        state: &Glm5LayerState,
+        batch: &Glm5KdaBatch,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        match (&self.attention, state) {
+            (Glm5Attention::Kda(layer), Glm5LayerState::Kda(state)) => {
+                layer.flush_replay(sess, &scratch.kda, state, batch, stream)
+            }
+            (Glm5Attention::Mla(_), Glm5LayerState::Mla(_)) => Ok(()),
+            _ => bail!("the layer's state does not belong to its attention"),
+        }
     }
 
     /// Whether the feed-forward block is the dense MLP (a MoE otherwise).

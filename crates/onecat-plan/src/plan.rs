@@ -20,6 +20,7 @@ use crate::plan_widths::{check_stage_widths, stage_dcp_size};
 use crate::pp_stages::{PpStagePlan, stage_cards};
 use crate::qwen4_rope::Qwen4Rope;
 use crate::scheduler_config::SchedulerPolicyConfig;
+use crate::spec_drafter::DrafterPlan;
 use crate::stage_layout::StageLayout;
 use crate::state_pool_budget::{
     PrefixStateBudget, estimate_prefix_state_slot_bytes, probe_safe_host_ram_bytes,
@@ -87,6 +88,10 @@ pub struct SM70ExecutionPlan {
     pub embed_on_host_note: Option<String>,
     pub spec_dynamic: bool,
     pub mtp_steps: usize,
+    /// The block drafter a pipeline run loads on its last stage (GLM DFlash2), with the geometry
+    /// the planner sized it by. `None` without one.
+    #[serde(default)]
+    pub spec_drafter: Option<DrafterPlan>,
     pub graph_buckets: Vec<usize>,
     pub kernels: KernelSelection,
     pub vram: VramBudget,
@@ -504,6 +509,7 @@ impl SM70ExecutionPlan {
         let vram = budget.vram;
         let prefill_lane = budget.prefill_lane;
         let pp_stages = budget.pp_stages;
+        let spec_drafter = pp_stages.as_ref().and_then(|plan| plan.drafter.clone());
         if vram.num_kv_blocks < MIN_PLANNED_KV_BLOCKS {
             let gib = 1024.0 * 1024.0 * 1024.0;
             let total_gib = min_total_vram as f64 / gib;
@@ -694,6 +700,7 @@ impl SM70ExecutionPlan {
             embed_on_host_note,
             spec_dynamic,
             mtp_steps,
+            spec_drafter,
             graph_buckets,
             kernels,
             vram,

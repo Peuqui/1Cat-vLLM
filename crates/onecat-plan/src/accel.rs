@@ -24,7 +24,7 @@ mod accel_spec;
 mod pack_probe;
 
 use accel_context::AccelContext;
-pub use accel_draft_dir::locate_dspark_dir;
+pub use accel_draft_dir::{locate_draft_dir, locate_dspark_dir};
 pub(crate) use accel_spec::{resolve_glm_drafter, spec_dynamic_active};
 #[cfg(test)]
 pub(crate) use pack_probe::DenseFp16Tensors;

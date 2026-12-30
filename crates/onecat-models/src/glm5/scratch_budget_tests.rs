@@ -38,6 +38,7 @@ fn capacity() -> Glm5StageCapacity {
         block_size: 16,
         num_blocks: 2,
         indexer_ring: 4,
+        drafter: None,
     }
 }
 
@@ -330,6 +331,7 @@ fn the_kda_chunk_workspace_costs_no_runner_a_byte() -> Result<()> {
                         block_size: 16,
                         num_blocks: 2,
                         indexer_ring: 4,
+                        drafter: None,
                     };
                     let window = chunk_window_of_a_free_workspace(&spec, &layers, &capacity);
                     note(
@@ -376,6 +378,7 @@ fn the_kda_chunk_workspace_costs_no_runner_a_byte() -> Result<()> {
             block_size: runner.block_size as i32,
             num_blocks: runner.kv_blocks as i32,
             indexer_ring: 4,
+            drafter: None,
         };
         let window = chunk_window_of_a_free_workspace(&spec, &layers, &capacity);
         eprintln!(

@@ -45,6 +45,10 @@ pub(super) fn config(cfg: &ModelConfig) -> Glm5RunnerConfig {
         max_context: MAX_CONTEXT,
         block_size: BLOCK_SIZE,
         kv_blocks: BLOCK_TABLE.len() + 1,
+        spec_tokens: 0,
+        tap_layers: Vec::new(),
+        drafter_host_tensors: Vec::new(),
+        drafter_scratch: None,
         lm_head_policy: LmHeadAccelPolicy::Fp8LmHead,
         top1_policy: LmHeadTop1Policy::DeviceArgmax,
     }
@@ -263,6 +267,7 @@ fn first_stage_runner_matches_the_stage() -> Result<()> {
         block_size: BLOCK_SIZE as i32,
         num_blocks: BLOCK_TABLE.len() as i32,
         indexer_ring: 16,
+        drafter: None,
     };
     let pool = HybridGdnPool::alloc(&sess, &reference.kda_pool_config(MAX_BATCH), stream)?;
     let scratch = Glm5StageScratch::new(&sess, &reference, &cap, stream)?;
@@ -387,6 +392,7 @@ fn a_runner_stages_the_kda_chunk_count_of_a_step_for_its_forward() -> Result<()>
         block_size: BLOCK_SIZE as i32,
         num_blocks: table.len() as i32,
         indexer_ring: 16,
+        drafter: None,
     };
     let scratch = Glm5StageScratch::new(&sess, &reference, &cap, stream)?;
     let positions = upload(&sess, &step.positions)?;
@@ -432,6 +438,10 @@ fn a_runner_stages_the_kda_chunk_count_of_a_step_for_its_forward() -> Result<()>
             max_step_tokens: TOKENS,
             max_context: CONTEXT,
             kv_blocks: table.len() + 1,
+            spec_tokens: 0,
+            tap_layers: Vec::new(),
+            drafter_host_tensors: Vec::new(),
+            drafter_scratch: None,
             ..config(&cfg)
         },
         0,
@@ -487,6 +497,7 @@ fn last_stage_runner_matches_stage_and_head() -> Result<()> {
         block_size: BLOCK_SIZE as i32,
         num_blocks: BLOCK_TABLE.len() as i32,
         indexer_ring: 16,
+        drafter: None,
     };
     let pool = HybridGdnPool::alloc(&sess, &reference.kda_pool_config(MAX_BATCH), stream)?;
     let scratch = Glm5StageScratch::new(&sess, &reference, &cap, stream)?;
@@ -515,10 +526,7 @@ fn last_stage_runner_matches_stage_and_head() -> Result<()> {
     )?;
     assert!(!runner.is_first_stage() && runner.is_last_stage());
     let bytes_per_token = STREAMS * hidden * 4;
-    assert_eq!(
-        runner.handover_recv_nbytes(TOKENS as i32),
-        TOKENS * bytes_per_token
-    );
+    assert_eq!(runner.handover_recv_bytes_per_token(), bytes_per_token);
     assert_eq!(runner.handover_send_nbytes(TOKENS as i32), 0);
     let (ingress, capacity) = runner.handover_ingress();
     assert_eq!(capacity, MAX_STEP_TOKENS * bytes_per_token);
