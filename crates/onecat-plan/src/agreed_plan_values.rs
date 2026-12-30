@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — The values of a plan that every pipeline stage must share with the master and
 // that no stage-ready report settles after loading. Every stage process plans on its own; in the
 // handshake, before any link between the stages is built, the master refuses a stage whose fixed
