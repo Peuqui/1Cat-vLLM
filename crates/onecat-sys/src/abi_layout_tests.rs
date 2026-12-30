@@ -14081,6 +14081,8 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatPooledKeyExpandDesc",
         Some("pool_size"),
         offset_of!(ffi::OnecatPooledKeyExpandDesc, pool_size),
+    ),
+    (
         "OnecatKdaRecurrentDesc",
         None,
         size_of::<ffi::OnecatKdaRecurrentDesc>(),
