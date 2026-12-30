@@ -211,6 +211,23 @@ impl ContinuousScheduler {
         }
     }
 
+    /// A GPU slot for a state that comes back from the host. The state that makes room for it can push
+    /// others down to HiCache and over its limit there, but never `keep`, the one to be restored.
+    fn alloc_restore_slot(&mut self, keep: Option<u64>) -> Option<i32> {
+        if let Some(hash) = keep {
+            self.kv_pool.pin_hicache(hash);
+        }
+        let slot = self
+            .hybrid_cache
+            .as_mut()
+            .and_then(HybridPrefixCache::alloc_checkpoint_slot);
+        self.sync_state_unit_evictions(true);
+        if let Some(hash) = keep {
+            self.kv_pool.unpin_hicache(hash);
+        }
+        slot
+    }
+
     pub(super) fn sync_hybrid_evictions(&mut self) {
         let evicted = self.kv_pool.take_evicted_hashes();
         if evicted.is_empty() {
@@ -763,12 +780,9 @@ impl ContinuousScheduler {
                     .count_unpinned_prefix_blocks(&l2_peek.hashes[..l2_peek.l1_blocks]);
                 let l2_needed = l2_total_blocks.saturating_sub(l2_peek.l1_blocks);
                 if newly_pinned + l2_needed < self.kv_pool.free_blocks()
-                    && let Some(dst_slot) = self
-                        .hybrid_cache
-                        .as_mut()
-                        .and_then(HybridPrefixCache::alloc_checkpoint_slot)
+                    && let Some(dst_slot) =
+                        self.alloc_restore_slot(with_kv.then_some(boundary_hash))
                 {
-                    self.sync_state_unit_evictions(true);
                     let promote_op = if !with_kv {
                         self.l2_state_cache
                             .as_mut()
@@ -1070,13 +1084,34 @@ impl ContinuousScheduler {
     ) -> (Vec<usize>, Vec<usize>, SharedCheckpoints) {
         let turn_boundary =
             trailing_turn_boundary(prompt_tokens, &self.eos_token_ids, bs, cached_tokens);
-        let (targets, periodic, planned) = self.plan_hybrid_checkpoints_inner(
+        let (mut targets, mut periodic, planned) = self.plan_hybrid_checkpoints_inner(
             prompt_tokens.len(),
             bs,
             cached_tokens,
             split_boundaries,
             turn_boundary,
         );
+        // An edited chat suffix can start one page before replay. Keep a low-priority
+        // SWA tail only with spare slots for all targets and the answer.
+        if self.tail_snapshots
+            && !periodic.is_empty()
+            && turn_boundary.is_none()
+            && let Some(&replay) = targets.last()
+            && prompt_tokens.len() - replay < bs
+            && prompt_tokens[replay..]
+                .iter()
+                .any(|t| self.eos_token_ids.contains(t))
+            && let Some(prev) = replay.checked_sub(bs)
+            && prev > cached_tokens
+            && targets.binary_search(&prev).is_err()
+            && self
+                .hybrid_cache
+                .as_ref()
+                .is_some_and(|hc| hc.free_gdn_slots() > targets.len() + 1)
+        {
+            targets.insert(targets.len() - 1, prev);
+            periodic.push(prev);
+        }
         let shared = SharedCheckpoints::new(planned, turn_boundary, split_boundaries);
         (targets, periodic, shared)
     }
@@ -1125,6 +1160,7 @@ impl ContinuousScheduler {
             hc.policy(),
             cap,
             effective_conc,
+            self.prefill_chunk,
         )
     }
 
@@ -1154,9 +1190,7 @@ impl ContinuousScheduler {
         let start = seq.prompt_processed;
         let planned_end = start + chunk;
         // The first checkpoint inside a pass of its own is saved on the way through.
-        // A native MTP drafter lags one token behind, so its state is saved at the end of a pass only.
-        let mut on_the_way = !self.mtp_prefix_next
-            && self.policy.pp_stages() <= 1
+        let mut on_the_way = self.policy.pp_stages() <= 1
             && self.running.iter().filter(|s| s.is_prefilling()).count() == 1;
 
         for &target in &seq.checkpoint_targets {

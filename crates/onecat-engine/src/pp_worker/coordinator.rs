@@ -19,15 +19,16 @@ use crate::engine::StartupBreakdown;
 
 use super::adaptive_verify::{AdaptiveVerifyController, STAGING_BLOCKS_PER_SLOT, SpecSlotState};
 use super::block_table_sync::SlotBlockTableSync;
+use super::cluster_boot::collect_ready_reports;
 use super::frame_maintenance::FrameMaintenance;
 use super::ib_gate::{PpGateInit, encode_gate_addr};
 use super::pd_ctrl::PdClusterTransport;
 use super::radix_sync::DistributedRadixTracker;
 use super::stage_worker::LocalPpStagePool;
 use super::wire::{
-    PpStepWire, PpWireFrame, StageReadyReport, StageStepReply, TAG_CLUSTER_READY, TAG_HELLO,
-    TAG_NCCL_INIT, TAG_SHUTDOWN, TAG_STAGE_READY, TAG_STEP, TAG_TOKENS, WireReader, WireWriter,
-    parse_master_port, read_frame, write_frame,
+    PpStepWire, PpWireFrame, StageStepReply, TAG_CLUSTER_READY, TAG_HELLO, TAG_NCCL_INIT,
+    TAG_SHUTDOWN, TAG_STEP, TAG_TOKENS, WireReader, WireWriter, parse_master_port, read_frame,
+    write_frame,
 };
 
 #[derive(Debug, Clone)]
@@ -71,9 +72,11 @@ pub(crate) struct PpCoordinator {
     pub(super) captured_buckets: Vec<usize>,
     pub(super) captured_verify_shapes: Vec<(usize, usize)>,
     pub(super) dspark_enabled: bool,
-    pub(super) spec_dynamic: bool,
+    pub(crate) spec_dynamic: bool,
     pub(super) uses_looped_pp: bool,
     pub(super) loop_b_pending: bool,
+    pub(crate) interactive_pp: bool,
+    pub(crate) prices: super::round_prices::RoundPrices,
     pub(super) adaptive_verify: AdaptiveVerifyController,
     pub(super) staging_base: i32,
     pub(super) staging_per_slot: usize,
@@ -217,25 +220,7 @@ impl PpCoordinator {
 
         // Collect StageReadyReport from Stages 1..PP-1.
         let mut all_reports = vec![stage0_pool.report.clone()];
-        for (idx, sock) in peer_streams.iter_mut().enumerate() {
-            let stage_id = idx + 1;
-            let (tag, payload) = read_frame(sock).with_context(|| {
-                format!("failed reading TAG_STAGE_READY from PP stage {stage_id}")
-            })?;
-            if tag != TAG_STAGE_READY {
-                bail!("expected TAG_STAGE_READY from stage {stage_id}, got tag {tag}");
-            }
-            let rep = StageReadyReport::decode(&payload)?;
-            info!(
-                stage = stage_id,
-                usable_kv_blocks = rep.usable_kv_blocks,
-                pread_h2d_s = format!("{:.3}", rep.pread_h2d_s),
-                graph_s = format!("{:.3}", rep.graph_s),
-                buckets = ?rep.captured_buckets,
-                "PP stage ready"
-            );
-            all_reports.push(rep);
-        }
+        all_reports.extend(collect_ready_reports(&mut peer_streams)?);
 
         let raw_usable_kv_blocks = all_reports
             .iter()
@@ -413,6 +398,8 @@ impl PpCoordinator {
                 spec_dynamic,
                 uses_looped_pp,
                 loop_b_pending: false,
+                interactive_pp: plan.scheduler.interactive_pp,
+                prices: super::round_prices::RoundPrices::default(),
                 adaptive_verify: AdaptiveVerifyController::default(),
                 staging_base,
                 staging_per_slot,
@@ -568,6 +555,30 @@ impl PpCoordinator {
         }
         self.stage0_pool.shutdown();
     }
+
+    /// Bounded fail-fast shutdown: write TAG_SHUTDOWN to each peer with a *per-peer* timeout
+    /// derived from the total budget (so a dead peer cannot starve a live one), then return
+    /// immediately. Does NOT drain in-flight frames or call `stage0_pool.shutdown()`, both of
+    /// which may block indefinitely on a dead downstream stage; the caller is expected to
+    /// `_exit(1)` right after so the OS reclaims VRAM and sockets.
+    pub(crate) fn shutdown_with_deadline(&mut self, budget: std::time::Duration) {
+        if self.shutdown_sent {
+            return;
+        }
+        self.shutdown_sent = true;
+        let start = std::time::Instant::now();
+        let peers = self.peer_streams.len().max(1) as u32;
+        let per_peer_cap = (budget / peers).max(std::time::Duration::from_millis(200));
+        for sock in &mut self.peer_streams {
+            let left = budget.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            let timeout = left.min(per_peer_cap);
+            let _ = sock.set_write_timeout(Some(timeout));
+            let _ = write_frame(sock, TAG_SHUTDOWN, &[]);
+        }
+    }
 }
 
 impl Drop for PpCoordinator {
@@ -579,3 +590,7 @@ impl Drop for PpCoordinator {
 #[cfg(test)]
 #[path = "kv_copy_order_tests.rs"]
 mod kv_copy_order_tests;
+
+#[cfg(test)]
+#[path = "state_tier_order_tests.rs"]
+mod state_tier_order_tests;

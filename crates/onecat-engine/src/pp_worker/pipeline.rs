@@ -190,16 +190,6 @@ impl PpCoordinator {
             top_logprobs,
             restore_state_copies: Vec::new(),
             save_state_copies: Vec::new(),
-            state_l2_demote_ops: if include_resets {
-                base.state_l2_demote_ops.clone()
-            } else {
-                Vec::new()
-            },
-            state_l2_promote_ops: if include_resets {
-                base.state_l2_promote_ops.clone()
-            } else {
-                Vec::new()
-            },
             penalty_history_seeds,
             all_greedy: sub_all_greedy,
             seeds: indices.iter().map(|&i| base.seeds[i]).collect(),
@@ -305,6 +295,24 @@ impl PpCoordinator {
         Ok(())
     }
 
+    pub(super) fn read_mixed_standard(&mut self, count: usize) -> Result<StageStepReply> {
+        let sock = self
+            .peer_streams
+            .last_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing final PP stage"))?;
+        let (tag, data) = read_frame(sock).context("reading mixed decode reply")?;
+        if tag != TAG_TOKENS {
+            bail!("expected mixed decode tokens, got tag {tag}");
+        }
+        let (id, reply) = StageStepReply::decode_tagged(&data)?;
+        if id != 0
+            || !matches!(&reply, StageStepReply::Standard { tokens, .. } if tokens.len() == count)
+        {
+            bail!("unexpected mixed decode reply id or token count");
+        }
+        Ok(reply)
+    }
+
     pub(super) fn read_verify_reply(&mut self) -> Result<VerifyReplyTuple> {
         let last_sock = self
             .peer_streams
@@ -383,8 +391,6 @@ impl PpCoordinator {
             || !step.input.is_pure_decode
             || b > DSPARK_MAX_CONCURRENCY
             || !step.input.reset_state_slots.is_empty()
-            || !step.state_l2_demote_ops.is_empty()
-            || !step.state_l2_promote_ops.is_empty()
         {
             return false;
         }
@@ -455,7 +461,6 @@ impl PpCoordinator {
         specs: &[(usize, i32, i32, i32, &[i32])],
         verify_k: usize,
         reset_state_slots: Vec<i32>,
-        include_state_ops: bool,
         step_offset: u64,
         is_prelaunch: bool,
     ) -> Result<PpStepWire> {
@@ -653,16 +658,6 @@ impl PpCoordinator {
             top_logprobs: Vec::new(),
             restore_state_copies: Vec::new(),
             save_state_copies: Vec::new(),
-            state_l2_demote_ops: if include_state_ops && !is_prelaunch {
-                base.state_l2_demote_ops.clone()
-            } else {
-                Vec::new()
-            },
-            state_l2_promote_ops: if include_state_ops && !is_prelaunch {
-                base.state_l2_promote_ops.clone()
-            } else {
-                Vec::new()
-            },
             penalty_history_seeds,
             all_greedy: verify_all_greedy,
             seeds: specs.iter().map(|s| base.seeds[s.0]).collect(),

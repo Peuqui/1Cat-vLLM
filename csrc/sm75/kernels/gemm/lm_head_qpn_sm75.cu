@@ -9,6 +9,8 @@
 
 #include "kernels/common/core_common.cuh"
 #include "kernels/common/sm75_mma.cuh"
+#include "kernels/gemm/int8_qpn8_sm75.h"
+#include "kernels/gemm/qpn_multi_out_sm75.cuh"
 #include "runtime/internal.hpp"
 
 #include <algorithm>
@@ -27,6 +29,8 @@ using onecat::sm75::ldmatrix_x2;
 using onecat::sm75::ldmatrix_x4;
 using onecat::sm75::mma_m16n8k8_pair_f16_f32;
 using onecat::sm75::mma_m8n8k16_s8_s32;
+using onecat::sm75::MultiOutPod;
+using onecat::sm75::qpn_store_multi_out;
 using onecat::sm75::smem_u32_addr;
 using onecat::sm75::warp_reduce_sum;
 
@@ -167,32 +171,36 @@ __global__ __launch_bounds__(64, 8) void int4_qpn4_quant_pack_sm75_kernel(
 // 3. Optional FP16 BA Tail (QPN8 / QPN4 GEMM kernels in lm_head_qpn_scan_sm75.cuh)
 // ============================================================================
 
+// The fused b/a projection, [m, ba_n] = alpha * a @ ba_weight^T in FP16. With
+// a_out the first ba_n / 2 columns go to b_out and the others to a_out. Grid
+// (m, ceil(ba_n / 4)): a block computes four columns of one row, so the rows run
+// side by side and a row has the same bits at any number of rows. Blocks start x
+// first, so blocks next to each other read the same weight columns.
 __global__ __launch_bounds__(128, 4) void ba_fp16_tail_sm75_kernel(
     const half* __restrict__ a, const half* __restrict__ ba_w,
-    half* __restrict__ b_out, half* __restrict__ a_out, int m, int ba_n, int k,
+    half* __restrict__ b_out, half* __restrict__ a_out, int ba_n, int k,
     float alpha) {
-  const int row_out = static_cast<int>(blockIdx.x) * 4 + (threadIdx.x >> 5);
+  const int row_out = static_cast<int>(blockIdx.y) * 4 + (threadIdx.x >> 5);
   const int lane = static_cast<int>(threadIdx.x) & 31;
   if (row_out >= ba_n) return;
+  const int mi = static_cast<int>(blockIdx.x);
   const int half_ba = ba_n >> 1;
   const half* w_row = ba_w + static_cast<size_t>(row_out) * k;
-  for (int mi = 0; mi < m; ++mi) {
-    const half* a_row = a + static_cast<size_t>(mi) * k;
-    float acc = 0.0f;
-    for (int i = lane; i < k; i += 32) {
-      acc = fmaf(__half2float(__ldg(a_row + i)),
-                 __half2float(__ldg(w_row + i)), acc);
-    }
-    acc = warp_reduce_sum(acc);
-    if (lane == 0) {
-      const half val = __float2half_rn(acc * alpha);
-      if (a_out == nullptr) {
-        if (b_out) b_out[static_cast<size_t>(mi) * ba_n + row_out] = val;
-      } else if (row_out < half_ba) {
-        if (b_out) b_out[static_cast<size_t>(mi) * half_ba + row_out] = val;
-      } else {
-        a_out[static_cast<size_t>(mi) * half_ba + (row_out - half_ba)] = val;
-      }
+  const half* a_row = a + static_cast<size_t>(mi) * k;
+  float acc = 0.0f;
+  for (int i = lane; i < k; i += 32) {
+    acc = fmaf(__half2float(__ldg(a_row + i)), __half2float(__ldg(w_row + i)),
+               acc);
+  }
+  acc = warp_reduce_sum(acc);
+  if (lane == 0) {
+    const half val = __float2half_rn(acc * alpha);
+    if (a_out == nullptr) {
+      if (b_out) b_out[static_cast<size_t>(mi) * ba_n + row_out] = val;
+    } else if (row_out < half_ba) {
+      if (b_out) b_out[static_cast<size_t>(mi) * half_ba + row_out] = val;
+    } else {
+      a_out[static_cast<size_t>(mi) * half_ba + (row_out - half_ba)] = val;
     }
   }
 }
@@ -862,6 +870,12 @@ static OnecatStatus dispatch_gemm_qpn_sm75(const OnecatGemmInt8Qpn8Desc* desc,
     onecat::detail::set_last_error("onecat_gemm_qpn_sm75: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
+  if (desc->ba_weight != nullptr && desc->ba_n > 0 && desc->a_out != nullptr &&
+      (desc->ba_n & 1) != 0) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_qpn_sm75: a split a_out requires an even ba_n");
+    return ONECAT_ERR_INVALID_ARG;
+  }
   if (desc->m == 0) return ONECAT_OK;
   MultiOutPod pod{};
   pod.num_outs = desc->num_outs;
@@ -899,7 +913,21 @@ static OnecatStatus dispatch_gemm_qpn_sm75(const OnecatGemmInt8Qpn8Desc* desc,
   const bool a_aligned16 =
       ((reinterpret_cast<uintptr_t>(desc->a) & 15u) == 0u) &&
       ((desc->k % 16) == 0);
-  if (desc->m == 1 && a_aligned16) {
+  // INT8 shapes with a kernel of their own; int4_qpn4 keeps the paths below.
+  const bool few_rows =
+      !is_int4 && onecat::sm75::int8_qpn8_few_rows_serves(desc->a, desc->m,
+                                                          total_n, desc->k);
+  const bool rows = !is_int4 && onecat::sm75::int8_qpn8_rows_serves(
+                                    desc->a, pod, desc->m, total_n, desc->k);
+  if (few_rows || rows) {
+    const auto launch = few_rows ? onecat::sm75::launch_int8_qpn8_few_rows
+                                 : onecat::sm75::launch_int8_qpn8_rows;
+    const OnecatStatus launched = launch(
+        static_cast<const half*>(desc->a), desc->codes,
+        static_cast<const half*>(desc->scales_f16), pod, desc->m, total_n,
+        desc->k, desc->alpha, stream);
+    if (launched != ONECAT_OK) return launched;
+  } else if (desc->m == 1 && a_aligned16) {
     if (is_int4) {
       gemm_qpn_m1_sm75_kernel<true><<<tiles_n, 128, 0, cu_stream>>>(
           static_cast<const half*>(desc->a), desc->codes,
@@ -982,12 +1010,13 @@ static OnecatStatus dispatch_gemm_qpn_sm75(const OnecatGemmInt8Qpn8Desc* desc,
   OnecatStatus st = check_kernel_launch("gemm_qpn_sm75");
   if (st != ONECAT_OK) return st;
   if (desc->ba_weight != nullptr && desc->ba_n > 0) {
-    const dim3 bg(static_cast<unsigned>(ceil_div(desc->ba_n, 4)));
+    const dim3 bg(static_cast<unsigned>(desc->m),
+                  static_cast<unsigned>(ceil_div(desc->ba_n, 4)));
     ba_fp16_tail_sm75_kernel<<<bg, 128, 0, cu_stream>>>(
         static_cast<const half*>(desc->a),
         static_cast<const half*>(desc->ba_weight),
         static_cast<half*>(desc->b_out), static_cast<half*>(desc->a_out),
-        desc->m, desc->ba_n, desc->k, desc->alpha);
+        desc->ba_n, desc->k, desc->alpha);
     return check_kernel_launch("ba_fp16_tail_sm75");
   }
   return ONECAT_OK;

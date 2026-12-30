@@ -22,8 +22,10 @@ use serde_json::{Value, json};
 const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "nvfp4_qpn",
     "nvfp4_rows",
+    "fp16_stack",
     "fp8_qpn",
     "fp8_rows",
+    "int8_qpn8_rows_sm75",
     "moe_fp4_qpn2_tc_sm75",
     "flash_v100",
     "flash_prefill_fa2_v9",
@@ -38,6 +40,10 @@ const HIGH_REG_ALLOWLIST_PATTERNS: &[&str] = &[
     "skinny_moe",
     "v41",
     "gdn_chunk",
+    // The Turing INT8 indexer scorer (`mla_indexer_int8_sm75.cu`) holds the dequantised key
+    // fragments of a 128-key tile (64 registers) next to the 32 accumulators and the Q fragments
+    // of 32 heads.
+    "mla_index_score_mode",
     "mla_index_score_int8_h4",
 ];
 

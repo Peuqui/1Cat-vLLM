@@ -59,8 +59,8 @@ impl ModelRunner for Qwen4MoeRank {
         }
 
         self.step_io.upload_step(input, |s| s, stream)?;
-        if let Some(ref mut sc_tkv) = self.tiered_scratch {
-            sc_tkv.stage_query_start_loc(&input.query_start_loc);
+        if let (Some(tkv), Some(sc_tkv)) = (&self.shared.tiered_kv, &mut self.tiered_scratch) {
+            sc_tkv.stage_sequences(tkv, input);
         }
         if !input.rope_pos_deltas.is_empty() && input.rope_pos_deltas.iter().any(|&d| d != 0) {
             for s in 0..num_seqs {
@@ -750,37 +750,22 @@ impl ModelRunner for Qwen4MoeRank {
         self.vision.workspace_retained_bytes()
     }
 
+    fn warm_vision_cache(
+        &mut self,
+        sess: &Session,
+        vision_inputs: &[crate::VisionStepInput],
+        stream: OnecatStream,
+    ) -> Result<usize> {
+        self.vision.warm_cache(sess, vision_inputs, stream)
+    }
+
     fn warmup_comm(
         &mut self,
         sess: &Session,
         comm: Option<&Comm>,
         stream: OnecatStream,
     ) -> Result<()> {
-        self.lm_head
-            .reconcile_optional_packs_lockstep(sess, comm, stream)?;
-        if let Some(ref mut mtp) = self.mtp
-            && let Some(ref mut own) = mtp.own_lm_head
-        {
-            own.reconcile_optional_packs_lockstep(sess, comm, stream)?;
-        }
-        let sh = &self.shared;
-        if sh.use_hc
-            && sh.tp_size == 4
-            && matches!(sh.hidden_size, 2048 | 2560)
-            && let Some(c) = comm
-        {
-            let _ = self.exec_view(false).ensure_hc_peer_pool(sess, c, stream);
-        }
-        if self.lm_head.is_sharded() || self.dflash2.is_some() || sh.use_hc {
-            let _ = self.lm_head.ensure_p2p_ll_ready(comm, false)?;
-        }
-        if let Some(ref mtp) = self.mtp
-            && let Some(ref own) = mtp.own_lm_head
-            && own.is_sharded()
-        {
-            let _ = own.ensure_p2p_ll_ready(comm, false)?;
-        }
-        Ok(())
+        self.warmup_comm_impl(sess, comm, stream)
     }
 
     fn create_prefill_lane_runner(

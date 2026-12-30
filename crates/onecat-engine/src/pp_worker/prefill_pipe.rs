@@ -6,7 +6,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, PP_ASYNC_MAX_TOKENS};
+use onecat_models::PP_ASYNC_MAX_TOKENS;
+use onecat_models::deepseek_v41::DSPARK_BLOCK_SIZE;
 use onecat_models::{StepInput, VisionStepInput};
 
 use crate::request::TokenLogprobInfo;
@@ -451,7 +452,7 @@ impl PpCoordinator {
                 )?;
             }
 
-            let sub = build_prefill_sub_step(step, item, bt_stride, c_idx == 0);
+            let sub = build_prefill_sub_step(step, item, bt_stride);
             let base_mode = if !item.emits_output {
                 STEP_MODE_PREFILL_DSPARK_CTX_ONLY
             } else if use_dspark {
@@ -530,7 +531,6 @@ pub(super) fn build_prefill_sub_step(
     step: &PpStepWire,
     item: &PrefillSubChunk,
     bt_stride: usize,
-    is_first_chunk: bool,
 ) -> PpStepWire {
     let s = item.seq_idx;
     let range = &item.range;
@@ -562,6 +562,7 @@ pub(super) fn build_prefill_sub_step(
                 content_hash: vi.content_hash,
                 grid_thw: vi.grid_thw,
                 step_token_positions: rebased,
+                precomputed_embeds_fp16: vi.precomputed_embeds_fp16.clone(),
             });
         }
     }
@@ -724,16 +725,6 @@ pub(super) fn build_prefill_sub_step(
         top_logprobs,
         restore_state_copies,
         save_state_copies,
-        state_l2_demote_ops: if is_first_chunk {
-            step.state_l2_demote_ops.clone()
-        } else {
-            Vec::new()
-        },
-        state_l2_promote_ops: if is_first_chunk {
-            step.state_l2_promote_ops.clone()
-        } else {
-            Vec::new()
-        },
         penalty_history_seeds,
         all_greedy: sub_greedy,
         seeds: vec![step.seeds.get(s).copied().unwrap_or(0)],

@@ -84,6 +84,7 @@ fn run_stage_verify6_and_dspark_bench(stage_name: &str, stage: usize, dspark: bo
                     chunk_bytes: 16 * 1024 * 1024,
                     repack_qpn2: false,
                     strict_plan: false,
+                    releasable: |_| false,
                 };
                 let arena = WeightArena::load_rank(
                     &sess,
@@ -95,8 +96,6 @@ fn run_stage_verify6_and_dspark_bench(stage_name: &str, stage: usize, dspark: bo
                 )?;
                 let mut runner =
                     DeepseekV41Rank::new_with_pp(&sess, arena, &model_cfg, &plan, rank, None)?;
-                // Same boundary as the PP worker. This isolated stage has no IB peer.
-                runner.set_pp_external_io(true);
                 if let Some(dp) = &dspark_path {
                     let loaded = runner.load_dspark(&sess, Some(&comm), dp, 4)?;
                     assert!(loaded, "DSpark5 sidecar must load on Stage 3");

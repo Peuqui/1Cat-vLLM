@@ -21,12 +21,13 @@ use minijinja::{Environment, Error as MiniJinjaError, ErrorKind, UndefinedBehavi
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use self::effort::known_off_efforts;
 pub(crate) use self::effort::turns_thinking_off;
+use self::effort::{known_off_efforts, knows_low_and_high_only};
 use self::load::load_hf_template_config;
 use self::mistral_chat::{is_mistral_ident, render_mistral5_chat};
 use self::muse_glimmer_chat::render_muse_glimmer_chat;
 use crate::control_tokens::ControlTokens;
+use crate::media_order::{carries_media, tag_media_placeholders, take_media_order};
 use crate::parsers::muse_glimmer::is_muse_glimmer_ident;
 use crate::text_scan::find_last;
 
@@ -211,8 +212,9 @@ pub struct RenderedPrompt {
     pub text: String,
     pub implicit_thinking: bool,
     pub image_count: usize,
-    /// Optional permutation of input `messages` indices when the active template reorders
-    /// turns (e.g. Qwen4 tool-response alignment), so multimodal extraction preserves placeholder order.
+    /// Input `messages` indices in the order the prompt prints them, when that order can differ
+    /// from the input (a template that reorders turns, such as tool results sorted by call id), so
+    /// multimodal extraction follows the placeholders.
     pub message_order: Option<Vec<usize>>,
 }
 
@@ -224,6 +226,8 @@ pub struct ChatTemplateRenderer {
     /// The thinking-off efforts a checkpoint's template knows; `None` for the built-in ones,
     /// which take them all.
     known_off_efforts: Option<HashSet<String>>,
+    /// See [`knows_low_and_high_only`].
+    knows_low_and_high_only: bool,
     control_tokens: ControlTokens,
     fallback_family: TemplateFamily,
     bos_token: String,
@@ -295,6 +299,7 @@ impl ChatTemplateRenderer {
             .is_some_and(|t| t.contains("tool_call_id"));
         let hf_template = hf_template.filter(|s| !s.trim().is_empty());
         let known_off_efforts = hf_template.as_deref().map(known_off_efforts);
+        let knows_low_and_high_only = hf_template.as_deref().is_some_and(knows_low_and_high_only);
         let hf_template = hf_template
             .map(|tpl| {
                 compile_hf(with_fast_lists(&tpl))
@@ -308,6 +313,7 @@ impl ChatTemplateRenderer {
             hf_template,
             hf_uses_tool_call_id,
             known_off_efforts,
+            knows_low_and_high_only,
             control_tokens: ControlTokens::default(),
             fallback_family,
             bos_token,
@@ -343,6 +349,9 @@ impl ChatTemplateRenderer {
             })
             .sum();
         let has_user_ctrl = self.control_tokens.found_in(raw_messages);
+        // With media in one message only, there is no order a template could change.
+        let tag_media = self.hf_template.is_some()
+            && raw_messages.iter().filter(|m| carries_media(m)).count() > 1;
         let escaped_msgs_buf;
         let escaped_tools_buf;
         let escaped_extra_buf;
@@ -355,6 +364,9 @@ impl ChatTemplateRenderer {
             };
             if has_user_ctrl {
                 self.control_tokens.escape_in_place(&mut msgs);
+            }
+            if tag_media {
+                tag_media_placeholders(&mut msgs);
             }
             escaped_msgs_buf = msgs;
             if image_count > 0 {
@@ -422,6 +434,12 @@ impl ChatTemplateRenderer {
                 )
         } else {
             text
+        };
+        let (text, message_order) = if tag_media {
+            let (text, order) = take_media_order(text, raw_messages)?;
+            (text, Some(order))
+        } else {
+            (text, message_order)
         };
         let implicit_thinking = detect_implicit_thinking(&text);
         Ok(RenderedPrompt {
@@ -502,6 +520,8 @@ impl ChatTemplateRenderer {
 
     /// Brings "thinking off" into the words the template understands. An effort it does not
     /// know would only make it refuse the request, so it gets `enable_thinking: false` instead.
+    /// A template that knows `low` and `high` only gets `low` for every request for less
+    /// thinking, `medium` included, since `high` would be more than was asked for.
     fn apply_thinking_off(&self, map: &mut Map<String, Value>) {
         let off_effort = map
             .get("reasoning_effort")
@@ -511,6 +531,16 @@ impl ChatTemplateRenderer {
         if self.fallback_family == TemplateFamily::MuseGlimmer && (disabled || off_effort.is_some())
         {
             map.insert("reasoning_effort".to_string(), Value::String("low".into()));
+            return;
+        }
+        if self.knows_low_and_high_only {
+            let lower = map
+                .get("reasoning_effort")
+                .and_then(Value::as_str)
+                .is_some_and(|effort| matches!(effort, "minimal" | "medium"));
+            if disabled || off_effort.is_some() || lower {
+                map.insert("reasoning_effort".to_string(), Value::String("low".into()));
+            }
             return;
         }
         if off_effort.is_some_and(|effort| !self.knows_off_effort(effort)) {

@@ -7,10 +7,11 @@ use std::ffi::c_void;
 use anyhow::{Result, bail};
 use onecat_sys::ffi::{
     OnecatDequantNvfp4Desc, OnecatDequantWna16Desc, OnecatGemmFp8Desc, OnecatGemmFp16Desc,
-    OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc, OnecatGemmFp16MultiDesc,
-    OnecatGemmFp16StridedBatchedDesc, OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc,
-    OnecatGemmNvfp4Desc, OnecatGemmWna16Desc, OnecatGgmlType, OnecatNvfp4DirectPushDesc,
-    OnecatNvfp4QkvzBaDesc, OnecatNvfp4Qpn2ExDesc, OnecatNvfp4Qpn2Split4Desc, OnecatStream,
+    OnecatGemmFp16HeadBatchedDesc, OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc,
+    OnecatGemmFp16MultiDesc, OnecatGemmFp16StackDesc, OnecatGemmFp16StridedBatchedDesc,
+    OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc,
+    OnecatGgmlType, OnecatNvfp4DirectPushDesc, OnecatNvfp4QkvzBaDesc, OnecatNvfp4Qpn2ExDesc,
+    OnecatNvfp4Qpn2Split4Desc, OnecatStatus, OnecatStream,
 };
 use onecat_sys::{Comm, Session, check, ffi};
 
@@ -54,6 +55,16 @@ pub fn gemm_fp16(sess: &Session, desc: &OnecatGemmFp16Desc, stream: OnecatStream
 /// before the first exchange.
 pub fn load_gemm_code(sess: &Session, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_gemm_fp16_load_code(sess.raw(), stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn gemm_fp16_head_batched(
+    sess: &Session,
+    desc: &OnecatGemmFp16HeadBatchedDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_gemm_fp16_head_batched(sess.raw(), desc, stream) })?;
     Ok(())
 }
 
@@ -537,6 +548,19 @@ pub fn gemm_fp16_hmma_sm70(
 pub fn gemm_fp16_multi5_sm70(desc: &OnecatGemmFp16MultiDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_gemm_fp16_multi5_sm70(desc, stream) })?;
     Ok(())
+}
+
+/// Up to five FP16 weights that read the same input, in one launch, for the 17 to 256 rows of a
+/// pass that checks drafts. Returns `false`, having done nothing, for a shape or a backend it is
+/// not made for.
+#[inline]
+pub fn gemm_fp16_stack(desc: &OnecatGemmFp16StackDesc, stream: OnecatStream) -> Result<bool> {
+    let status = unsafe { ffi::onecat_gemm_fp16_stack(desc, stream) };
+    if status == OnecatStatus::ONECAT_ERR_UNSUPPORTED {
+        return Ok(false);
+    }
+    check(status)?;
+    Ok(true)
 }
 
 #[inline]

@@ -170,7 +170,7 @@ impl SM70ExecutionPlan {
         enable_dcp: bool,
         scheduler: SchedulerPolicyConfig,
     ) -> Result<Self> {
-        scheduler.validate()?;
+        scheduler.validate_for_stages(config.pp_size)?;
         // Fixed before any capacity decision so every KV backend gets the same positions.
         let qwen4_rope = model_cfg.resolve_qwen4_rope(config.max_context)?;
         if !matches!(config.tp_size, 1 | 2 | 4 | 8) {
@@ -208,17 +208,7 @@ impl SM70ExecutionPlan {
             );
         }
 
-        let selected_ids = config.resolved_devices();
-        if selected_ids.len() != config.tp_size && selected_ids.len() != config.world_size() {
-            bail!(
-                "selected devices ({:?}) count {} != local tp_size ({}) or world_size ({})",
-                selected_ids,
-                selected_ids.len(),
-                config.tp_size,
-                config.world_size()
-            );
-        }
-
+        let selected_ids = config.validated_devices()?;
         let mut selected_hw = Vec::with_capacity(selected_ids.len());
         for &dev_id in &selected_ids {
             let info = hw_infos
@@ -408,28 +398,28 @@ impl SM70ExecutionPlan {
             QuantScheme::GgufNative => "sm70_gguf_dp4a_decode + cublaslt_fp16_prefill",
             QuantScheme::Fp16 => "cublas_fp16_fp32acc",
         };
-        if model_cfg.family == ModelFamily::Qwen4Moe
-            && !matches!(
-                config.kv_codec,
-                KvCodecKind::Fp16
-                    | KvCodecKind::Fp8E4m3
-                    | KvCodecKind::Int8PerTokenHead
-                    | KvCodecKind::Tq4Nc
-            )
-        {
+        if matches!(
+            model_cfg.family,
+            ModelFamily::Qwen4Moe | ModelFamily::Mistral5
+        ) && !matches!(
+            config.kv_codec,
+            KvCodecKind::Fp16
+                | KvCodecKind::Fp8E4m3
+                | KvCodecKind::Int8PerTokenHead
+                | KvCodecKind::Tq4Nc
+        ) {
             bail!(
                 "{} supports kv_codec fp16, fp8_e4m3, int8_per_token_head, or tq4_nc (got {})",
                 model_cfg.family.as_str(),
                 config.kv_codec.as_str()
             );
         }
-        if matches!(
-            model_cfg.family,
-            ModelFamily::Mistral5 | ModelFamily::MuseGlimmer
-        ) && !matches!(
-            config.kv_codec,
-            KvCodecKind::Fp16 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
-        ) {
+        if model_cfg.family == ModelFamily::MuseGlimmer
+            && !matches!(
+                config.kv_codec,
+                KvCodecKind::Fp16 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
+            )
+        {
             bail!(
                 "{} supports kv_codec fp16, fp8 (fp8_e4m3), or int8 (int8_per_token_head) (got {})",
                 model_cfg.family.as_str(),
@@ -485,9 +475,10 @@ impl SM70ExecutionPlan {
                 KvCodecKind::Fp16 => "flash_v100_paged_sm70 + dsa_sparse_nope_dcp",
                 KvCodecKind::Fp8E4m3 => "flash_v100_paged_sm70 + dsa_sparse_fp8_e4m3",
                 KvCodecKind::Int8PerTokenHead => "flash_v100_paged_sm70 + dsa_sparse_int8",
-                KvCodecKind::Nvfp4Planar | KvCodecKind::Tq4Nc => {
+                KvCodecKind::Tq4Nc => "flash_v100_paged_sm70 + dsa_sparse_tq4_nc_dcp",
+                KvCodecKind::Nvfp4Planar => {
                     bail!(
-                        "{} supports kv_codec fp16, fp8 (fp8_e4m3), or int8 (int8_per_token_head) (got {})",
+                        "{} supports kv_codec fp16, fp8 (fp8_e4m3), int8 (int8_per_token_head), or tq4_nc (got {})",
                         model_cfg.family.as_str(),
                         kv_codec.as_str()
                     );

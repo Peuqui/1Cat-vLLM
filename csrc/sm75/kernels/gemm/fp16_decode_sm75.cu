@@ -5,6 +5,7 @@
 
 #include "kernels/common/sm75_mma.cuh"
 #include "kernels/gemm/fp16_gemm_core.cuh"
+#include "kernels/gemm/fp16_tc_sm75.h"
 #include "onecat/ops_gemm.h"
 #include "runtime/internal.hpp"
 
@@ -693,6 +694,14 @@ OnecatStatus try_launch_fp16_decode(OnecatSession /*sess*/,
                                     const OnecatGemmFp16Desc* desc,
                                     cudaStream_t cu_stream, bool* handled) {
   if (handled) *handled = false;
+  if (desc) {
+    bool served = false;
+    const OnecatStatus tc = onecat::sm75::fp16_tc::try_launch(desc, cu_stream, &served);
+    if (served || tc != ONECAT_OK) {
+      if (handled) *handled = true;
+      return tc;
+    }
+  }
   if (!desc || desc->m <= 0 || desc->m > 8 || desc->n <= 0 || desc->k <= 0 ||
       (desc->k % 8) != 0 ||
       ((reinterpret_cast<uintptr_t>(desc->a) & 15u) != 0u) ||
@@ -1015,6 +1024,14 @@ OnecatStatus onecat_gemm_fp16_m8_packed_split(
     n_off += n_sub;
   }
   return ONECAT_OK;
+}
+
+// Not made for this architecture: the caller multiplies one weight after the other.
+OnecatStatus onecat_gemm_fp16_stack(const OnecatGemmFp16StackDesc* desc,
+                                    OnecatStream stream) {
+  (void)desc;
+  (void)stream;
+  return ONECAT_ERR_UNSUPPORTED;
 }
 
 }  // extern "C"
