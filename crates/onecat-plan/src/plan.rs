@@ -184,8 +184,8 @@ impl SM70ExecutionPlan {
         let mut min_total_vram = u64::MAX;
         let mut min_free_vram = u64::MAX;
         // Every pipeline stage is its own process with its own backend library, so only its own
-        // cards are held against that library; clocks, ECC and memory below still look at all
-        // listed cards.
+        // cards are held against that library, and it plans its own memory; clocks and ECC below still
+        // look at all listed cards.
         let own_cards = config.stage_devices();
         let first = *selected_hw
             .iter()
@@ -242,12 +242,14 @@ impl SM70ExecutionPlan {
                     "strict_plan=true",
                 )?;
             }
-            min_total_vram = min_total_vram.min(info.total_vram_bytes);
-            min_free_vram = min_free_vram.min(if config.plans_by_stage(model_cfg.family) {
-                info.total_vram_bytes
-            } else {
-                measured_free_vram(info)?
-            });
+            if own_cards.contains(&info.device_id) {
+                min_total_vram = min_total_vram.min(info.total_vram_bytes);
+                min_free_vram = min_free_vram.min(if config.plans_by_stage(model_cfg.family) {
+                    info.total_vram_bytes
+                } else {
+                    measured_free_vram(info)?
+                });
+            }
         }
         if min_clock == i32::MAX {
             min_clock = 0;
