@@ -624,3 +624,23 @@ fn scheduler_status_exposes_sglang_policy_phase_and_itl_quantiles() {
     assert!((sched["itl_p99_ms"].as_f64().unwrap() - 240.0).abs() < 1e-6);
     assert!((sched["prefill_time_share_pct"].as_f64().unwrap() - 25.0).abs() < 1e-6);
 }
+
+#[test]
+fn context_budget_uses_remaining_context_by_default() {
+    assert_eq!(
+        resolve_context_budget(2000, None, 262_144, None).unwrap(),
+        260_144
+    );
+    assert_eq!(
+        resolve_context_budget(2000, None, 262_144, Some(8192)).unwrap(),
+        8192
+    );
+    assert_eq!(
+        resolve_context_budget(260_000, Some(8192), 262_144, None).unwrap(),
+        2144
+    );
+    assert_eq!(
+        resolve_context_budget(100, Some(512), 262_144, None).unwrap(),
+        512
+    );
+}
