@@ -551,7 +551,7 @@ pub(super) fn looped_stage_rank_init(
         let (ring_ptrs, full_ptr, slot_bytes) = runner.pp_recv_ring_ptrs();
         Some((
             ring_ptrs,
-            full_ptr,
+            vec![(full_ptr, stage_info.recv_bytes_per_token)],
             slot_bytes,
             stage_info.recv_bytes_per_token,
         ))

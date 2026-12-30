@@ -5,7 +5,7 @@
 use std::sync::{Arc, Condvar, Mutex, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use onecat_models::PP_RING_SLOTS;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::{
@@ -372,7 +372,7 @@ impl PpIbRecvWorker {
         pp_recv_comm: Comm,
         pp_recv_stream: Stream,
         ring_ptrs: [DeviceMutPtr; PP_RING_SLOTS],
-        full_ptr: DeviceMutPtr,
+        full_lanes: Vec<(DeviceMutPtr, usize)>,
         async_slot_bytes: usize,
         recv_peer: i32,
         recv_gate: Option<PpIbRecvGate>,
@@ -391,7 +391,7 @@ impl PpIbRecvWorker {
                     pp_recv_comm,
                     pp_recv_stream,
                     ring_ptrs,
-                    full_ptr,
+                    full_lanes,
                     async_slot_bytes,
                     recv_peer,
                     recv_gate,
@@ -445,7 +445,7 @@ fn ib_recv_worker_main(
     pp_recv_comm: Comm,
     pp_recv_stream: Stream,
     ring_ptrs: [DeviceMutPtr; PP_RING_SLOTS],
-    full_ptr: DeviceMutPtr,
+    full_lanes: Vec<(DeviceMutPtr, usize)>,
     async_slot_bytes: usize,
     recv_peer: i32,
     mut recv_gate: Option<PpIbRecvGate>,
@@ -505,7 +505,19 @@ fn ib_recv_worker_main(
                             }
                             gate.wait_ready(step_seq)?;
                         }
-                        ops_comm::recv(&pp_recv_comm, full_ptr, nbytes, recv_peer, raw_stream)?;
+                        // The sender sends the runs one by one; `nbytes` is the whole message.
+                        let bytes_per_token: usize =
+                            full_lanes.iter().map(|(_, bytes)| bytes).sum();
+                        let num_tokens = direct_recv_tokens(nbytes, bytes_per_token)?;
+                        for (ptr, lane_bytes) in &full_lanes {
+                            ops_comm::recv(
+                                &pp_recv_comm,
+                                *ptr,
+                                num_tokens * lane_bytes,
+                                recv_peer,
+                                raw_stream,
+                            )?;
+                        }
                         stream_sync(raw_stream)?;
                     }
                     Ok(())
@@ -521,4 +533,14 @@ fn ib_recv_worker_main(
         }
     }
     let _ = stream_sync(raw_stream);
+}
+
+/// Tokens in a direct (ring-less) message of `nbytes`: the runs of every lane, `bytes_per_token`
+/// bytes together per token, so the size must be a whole number of tokens.
+pub(super) fn direct_recv_tokens(nbytes: usize, bytes_per_token: usize) -> Result<usize> {
+    ensure!(
+        bytes_per_token > 0 && nbytes.is_multiple_of(bytes_per_token),
+        "PP IB direct recv of {nbytes} bytes is not a whole number of tokens of {bytes_per_token} bytes"
+    );
+    Ok(nbytes / bytes_per_token)
 }

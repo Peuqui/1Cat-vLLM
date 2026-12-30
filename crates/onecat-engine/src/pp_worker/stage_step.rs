@@ -337,7 +337,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
     if !runner.is_last_stage() {
         let mut used_send_ring = false;
         let send_nbytes = if rank == 0 {
-            runner.handover_send_nbytes(xfer_tokens)
+            transport.send_nbytes(xfer_tokens)
         } else {
             0
         };

@@ -27,8 +27,8 @@ fn ranges(partition: &[usize]) -> Vec<std::ops::Range<usize>> {
         .collect()
 }
 
-/// The taps each stage holds, and the stage that takes each tap.
-type Assignment = (Vec<usize>, Vec<usize>);
+/// `(received, held)` of each stage, and the stage that takes each tap.
+type Assignment = (Vec<(usize, usize)>, Vec<usize>);
 
 /// The assignment the plans of a partition's stages make.
 fn assignment(partition: &[usize]) -> Result<Assignment> {
@@ -36,7 +36,7 @@ fn assignment(partition: &[usize]) -> Result<Assignment> {
         .into_iter()
         .map(|layers| AuxTapPlan::new(&TAP_LAYERS, layers, TOTAL_LAYERS))
         .collect::<Result<Vec<_>>>()?;
-    let counts = plans.iter().map(AuxTapPlan::held).collect();
+    let counts = plans.iter().map(|p| (p.received(), p.held())).collect();
     let owners = TAP_LAYERS
         .iter()
         .map(|&layer| {
@@ -55,30 +55,30 @@ fn taps_land_on_the_stages_that_run_their_layers() -> Result<()> {
     // each hold their own and everything before.
     let (counts, owners) = assignment(&[14, 7, 7, 7, 10])?;
     assert_eq!(owners, [0, 1, 2, 3, 4]);
-    assert_eq!(counts, [1, 2, 3, 4, 5]);
+    assert_eq!(counts, [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)]);
 
     // Stage 2 (layers 17..24) runs no tap layer: tap 24 is the first layer of stage 3.
     let (counts, owners) = assignment(&[10, 7, 7, 11, 10])?;
     assert_eq!(owners, [0, 1, 3, 3, 4]);
-    assert_eq!(counts, [1, 2, 2, 4, 5]);
+    assert_eq!(counts, [(0, 1), (1, 2), (2, 2), (2, 4), (4, 5)]);
 
     let (counts, owners) = assignment(&[9, 9, 9, 9, 9])?;
     assert_eq!(owners, [0, 1, 2, 3, 4]);
-    assert_eq!(counts, [1, 2, 3, 4, 5]);
+    assert_eq!(counts, [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)]);
     Ok(())
 }
 
 #[test]
 fn one_stage_holds_all_taps_without_receiving() -> Result<()> {
     let plan = AuxTapPlan::new(&TAP_LAYERS, 0..TOTAL_LAYERS, TOTAL_LAYERS)?;
-    assert_eq!(plan.held(), 5);
+    assert_eq!((plan.received(), plan.held()), (0, 5));
     Ok(())
 }
 
 #[test]
 fn a_stage_before_the_first_tap_holds_none() -> Result<()> {
     let plan = AuxTapPlan::new(&TAP_LAYERS, 0..5, TOTAL_LAYERS)?;
-    assert_eq!(plan.held(), 0);
+    assert_eq!((plan.received(), plan.held()), (0, 0));
     assert_eq!(plan.own_slot_after(4), None);
     Ok(())
 }
@@ -127,7 +127,8 @@ fn capture_writes_the_mean_of_the_streams_into_the_slot_of_the_layer() -> Result
     let plan = AuxTapPlan::new(&TAP_LAYERS, 10..17, TOTAL_LAYERS)?;
     let taps = AuxTaps::alloc(&sess, plan, hidden as i32, max_tokens, stream)?
         .expect("the stage holds taps");
-    assert_eq!(taps.plan().held(), 2);
+    assert_eq!(taps.ingress_lanes().len(), 1);
+    assert_eq!(taps.egress_lanes().len(), 2);
 
     let host_streams = pattern(tokens * 4 * hidden, 7);
     let streams = sess.alloc_buffer(host_streams.len() * 4)?;
@@ -160,7 +161,7 @@ fn capture_writes_the_mean_of_the_streams_into_the_slot_of_the_layer() -> Result
     );
     assert!(
         slot0.iter().all(|&bits| bits == 0),
-        "the slot of an earlier stage is not this stage's, capture must not write it"
+        "the received slot is the handover's, capture must not write it"
     );
     assert!(taps.slot(2).is_err());
 

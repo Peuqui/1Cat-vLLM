@@ -37,7 +37,12 @@ use super::stage_cmd_bus::{StageCmdBus, StageRankCmd};
 use super::stage_worker_init::build_stage_ready_report;
 use super::wire::{PpWireFrame, StageReadyReport, StageStepReply};
 
-pub(super) type RecvRingInfo = ([DeviceMutPtr; PP_RING_SLOTS], DeviceMutPtr, usize, usize);
+pub(super) type RecvRingInfo = (
+    [DeviceMutPtr; PP_RING_SLOTS],
+    Vec<(DeviceMutPtr, usize)>,
+    usize,
+    usize,
+);
 
 pub(super) struct StageRankInit {
     pub(super) rank: usize,
@@ -392,7 +397,7 @@ impl LocalPpStagePool {
 
         let (mut recv_bytes_per_tok, mut recv_async_slot_bytes) = (0usize, 0usize);
         let ib_recv_worker = if config.pp_stage() > 0 {
-            let (ring_ptrs, full_ptr, slot_bytes, bpt) = reports[0]
+            let (ring_ptrs, full_lanes, slot_bytes, bpt) = reports[0]
                 .recv_ring_info
                 .take()
                 .ok_or_else(|| anyhow::anyhow!("rank 0 missing PP recv ring info"))?;
@@ -411,7 +416,7 @@ impl LocalPpStagePool {
                 recv_comm,
                 pp_recv_stream,
                 ring_ptrs,
-                full_ptr,
+                full_lanes,
                 slot_bytes,
                 0,
                 recv_gate,

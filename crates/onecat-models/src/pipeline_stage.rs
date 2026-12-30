@@ -19,6 +19,18 @@ use crate::deepseek_v41::PdStageKvView;
 use crate::glm5::Glm5Runner;
 use crate::{DeepseekV41Rank, GraphCaptureDims, ModelRunner, SpecProfile, StepInput};
 
+/// One run of the handover message: `bytes_per_token` bytes for each token, kept in a fixed device
+/// buffer of `capacity` bytes. A message of `n` tokens is the stage's main run (`handover_ingress`
+/// / `handover_egress`) followed by its aux lanes in order, each run `n * bytes_per_token` long.
+/// The lanes of one stage's egress are, in number, size and order, the lanes of the next stage's
+/// ingress; every lane of a stage holds the same number of tokens.
+#[derive(Debug, Clone, Copy)]
+pub struct HandoverLane<P> {
+    pub bytes_per_token: usize,
+    pub buffer: P,
+    pub capacity: usize,
+}
+
 /// One pipeline-parallel stage of a model: stage role, inter-stage handover and the optional
 /// split of the stage graph. The engine drives its PP stages through this trait; the looped
 /// GLM-5.4 pipeline (two passes per middle stage, loop link) runs through
@@ -32,15 +44,27 @@ pub trait PipelineStage: ModelRunner {
     fn stage_layers(&self) -> Range<usize>;
     /// Bytes of upstream handover per token (0 on the first stage or without PP).
     fn handover_recv_bytes_per_token(&self) -> usize;
-    /// Bytes received from the upstream stage for `num_tokens` tokens.
+    /// Bytes of the main run received from the upstream stage for `num_tokens` tokens.
     fn handover_recv_nbytes(&self, num_tokens: i32) -> usize;
-    /// Bytes sent to the downstream stage for `num_tokens` tokens.
+    /// Bytes of the main run sent to the downstream stage for `num_tokens` tokens, without the aux
+    /// runs (`handover_aux_egress`).
     fn handover_send_nbytes(&self, num_tokens: i32) -> usize;
 
     /// Fixed graph-ingress buffer (pointer, capacity in bytes); empty on the first stage and without PP.
     fn handover_ingress(&self) -> (DeviceMutPtr, usize);
     /// Fixed graph-egress buffer (pointer, capacity in bytes); empty on the last stage and without PP.
     fn handover_egress(&self) -> (DevicePtr, usize);
+
+    /// Aux runs of the message received from the upstream stage, after the main run (none by
+    /// default). The stage reads them in place.
+    fn handover_aux_ingress(&self) -> Vec<HandoverLane<DeviceMutPtr>> {
+        Vec::new()
+    }
+    /// Aux runs of the message sent to the downstream stage, after the main run (none by default).
+    /// The stage writes them in place, so what it received and what it captured go on together.
+    fn handover_aux_egress(&self) -> Vec<HandoverLane<DevicePtr>> {
+        Vec::new()
+    }
 
     /// Pointer view of the stage's persistent KV caches and states for prefill/decode disaggregation transfers.
     fn pd_stage_kv_view(&self) -> Result<PdStageKvView> {

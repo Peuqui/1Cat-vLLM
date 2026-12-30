@@ -11,6 +11,8 @@ mod cluster_boot;
 mod cluster_failure;
 mod coordinator;
 mod frame_maintenance;
+#[cfg(test)]
+mod handover_invariant_tests;
 mod ib_gate;
 mod ib_ring;
 mod looped_pp_async;
@@ -37,6 +39,8 @@ mod stage_step_io;
 mod stage_step_pack;
 mod stage_step_spec;
 mod stage_transport;
+#[cfg(test)]
+mod stage_transport_tests;
 mod stage_worker;
 mod stage_worker_init;
 mod step_multi;

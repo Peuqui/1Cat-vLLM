@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // Aux taps of a pipeline stage: the target hidden states a drafter reads, captured
-// after chosen layers. A stage holds the taps of the earlier stages next to its own, so the last
-// stage of a pipeline has room for all of them.
+// after chosen layers and handed down the pipeline until the last stage holds all of them.
 //
 // A tap is the mean of the four mHC residual streams after a layer, as FP16 `[tokens, hidden]`.
 // Which stage captures which tap follows from the layer ranges of the stages (`AuxTapPlan`), never
 // from a stage number, so any partition works. The taps of a stage live in one buffer, tap `k` in
-// slot `k`; the slots before its own are those of the earlier stages, and the stage captures its
-// own after them, so it holds `[0, held)`.
+// slot `k`; slots `[0, received)` arrive through the handover, the stage captures its own into the
+// slots after them, and slots `[0, held)` go on to the next stage. The slots are
+// `HandoverLane`s of the stage's handover message, one run of bytes per tap.
 
 use std::ops::Range;
 
@@ -19,10 +19,12 @@ use onecat_ops::{
 };
 use onecat_plan::aux_taps_bytes;
 
+use crate::HandoverLane;
+
 /// Residual streams of a token, whose mean a tap is.
 const STREAMS_PER_TOKEN: usize = 4;
 
-/// Which taps a stage captures and holds, from the layers it runs.
+/// Which taps a stage receives, captures and hands on, from the layers it runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuxTapPlan {
     /// Global layer index after whose block each tap is captured, strictly ascending.
@@ -53,8 +55,14 @@ impl AuxTapPlan {
         })
     }
 
-    /// Taps this stage holds after its layers: those of earlier stages and its own. The last stage
-    /// holds every tap of the model.
+    /// Taps taken by earlier stages; they arrive through the handover.
+    pub fn received(&self) -> usize {
+        self.tap_layers
+            .partition_point(|layer| *layer < self.layers.start)
+    }
+
+    /// Taps this stage holds after its layers: the received ones and its own. The next stage gets
+    /// them all; the last stage holds every tap of the model.
     pub fn held(&self) -> usize {
         self.tap_layers
             .partition_point(|layer| *layer < self.layers.end)
@@ -126,6 +134,36 @@ impl AuxTaps {
             &self.buffer,
             slot * self.slot_bytes(),
         ))
+    }
+
+    /// The slots the previous stage's handover fills, one lane per tap.
+    pub fn ingress_lanes(&self) -> Vec<HandoverLane<DeviceMutPtr>> {
+        (0..self.plan.received())
+            .map(|slot| {
+                self.lane(slot, |offset| {
+                    DeviceMutPtr::from_buf_offset(&self.buffer, offset)
+                })
+            })
+            .collect()
+    }
+
+    /// The slots handed to the next stage, one lane per tap held.
+    pub fn egress_lanes(&self) -> Vec<HandoverLane<DevicePtr>> {
+        (0..self.plan.held())
+            .map(|slot| {
+                self.lane(slot, |offset| {
+                    DevicePtr::from_buf_offset(&self.buffer, offset)
+                })
+            })
+            .collect()
+    }
+
+    fn lane<P>(&self, slot: usize, pointer: impl Fn(usize) -> P) -> HandoverLane<P> {
+        HandoverLane {
+            bytes_per_token: self.row_bytes(),
+            buffer: pointer(slot * self.slot_bytes()),
+            capacity: self.slot_bytes(),
+        }
     }
 
     /// Takes the tap after global layer `layer` from the rows `rows` of `streams`
