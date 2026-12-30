@@ -72,15 +72,17 @@ inline bool skinny_in_range(int32_t m, int32_t heads, int32_t k, int32_t n) {
          int64_t{heads} * k * n <= kSkinny.max_weights;
 }
 
-// The weight load of a lane: 2 * kRegs columns of one weight row (8 or 16 bytes, aligned to their
-// size).
+// The weight load of a lane: 2 * kRegs columns of one weight row (4, 8 or 16 bytes, aligned to
+// their size).
 template <int kRegs>
 __device__ __forceinline__ void load_row(uint32_t (&dst)[kRegs], const half* src) {
-  static_assert(kRegs == 2 || kRegs == 4, "a load takes 8 or 16 bytes");
+  static_assert(kRegs == 1 || kRegs == 2 || kRegs == 4, "a load takes 4, 8 or 16 bytes");
   if constexpr (kRegs == 4) {
     *reinterpret_cast<uint4*>(dst) = __ldcs(reinterpret_cast<const uint4*>(src));
-  } else {
+  } else if constexpr (kRegs == 2) {
     *reinterpret_cast<uint2*>(dst) = __ldcs(reinterpret_cast<const uint2*>(src));
+  } else {
+    dst[0] = __ldcs(reinterpret_cast<const uint32_t*>(src));
   }
 }
 

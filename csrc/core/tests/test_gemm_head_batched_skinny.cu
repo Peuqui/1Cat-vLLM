@@ -146,12 +146,13 @@ constexpr Edge kVoltaEdges[] = {
 };
 
 // Shapes whose one-row call takes another CTA width or load order than a call of more rows:
-// Turing, both sides of "k <= 256 or at most 64 full-width CTAs"; Volta, k that does not divide
-// into whole rounds of the loads in flight.
+// Turing, both sides of "k <= 256 or at most 64 full-width CTAs"; Volta, the widths on both sides
+// of 64 and the band above 160 full-width CTAs, also with a k that does not divide into whole
+// rounds of the loads in flight.
 constexpr Shape kTuringRowShapes[] = {{16, 256, 512}, {16, 288, 512}, {8, 1024, 512},
                                       {9, 1024, 512}, {64, 256, 256}, {65, 288, 256}};
-constexpr Shape kVoltaRowShapes[] = {{64, 168, 256}, {96, 232, 512}, {64, 1016, 256},
-                                     {128, 192, 512}};
+constexpr Shape kVoltaRowShapes[] = {{64, 168, 256}, {65, 168, 256},  {96, 232, 512},
+                                     {64, 1016, 256}, {128, 192, 512}, {72, 1016, 256}};
 
 // What the loaded library must do: the last row it sends to its kernel, its edges and the further
 // shapes of T0.

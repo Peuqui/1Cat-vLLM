@@ -9,15 +9,18 @@
 //   * every quad pair owns its own 64 output columns, and mma number j of a k8 chunk takes
 //     column 8 * c + j of them: a lane therefore reads 8 consecutive columns (one 16-byte load)
 //     of 8 weight rows, and the four quad pairs together 512 contiguous bytes of each row (at
-//     half the CTA width: 32 columns, 4 columns, one 8-byte load and 256 bytes);
+//     half the CTA width: 32 columns, 4 columns, one 8-byte load and 256 bytes; at a quarter: 16,
+//     2, one 4-byte load and 128 bytes);
 //   * the k-pair of a B register is built from two such loads with one byte permute, so the
 //     weights go from global memory to the tensor core without shared memory.
 // The columns of one mma are interleaved (8 * c + j), which only relabels the output columns.
 // CTA = kCols output columns of one head; its kSplit warps take every kSplit-th k8 chunk and meet
 // in shared memory (a fixed order, so the result does not depend on scheduling). A call of one row
-// takes CTAs of half the width with several chunks of loads in flight (kOneRowDepth, and
-// kOneRowBandDepth for a CTA count of the full width in the band below), which is faster than the
-// full width there; a warp sums the same chunks in the same order, so the bytes are the same.
+// takes narrower CTAs with several chunks of loads in flight, which is faster than the full width
+// there: a quarter of it up to kQuarterUpToCtas CTAs of the full width (kQuarterDepth), half of it
+// above (kOneRowDepth, and kOneRowBandDepth for a CTA count in the band below). It passes only the
+// elements of row 0 through shared memory. A warp sums the same chunks in the same order, so the
+// bytes are the same.
 
 #include "kernels/gemm/fp16_head_batched.cuh"
 #include "kernels/common/sm70_weight_loaders.cuh"
@@ -40,7 +43,12 @@ constexpr int32_t kMidMaxK = 384;
 constexpr int kSplit = 4;       // warps per CTA, each on its own k8 chunks
 constexpr int kCols = 256;      // output columns per CTA
 constexpr int kChunk = 8;       // k rows per loop iteration (two mma k4 steps)
-constexpr int kOneRowCols = kCols / 2;  // output columns per CTA of a one-row call
+// A one-row call: up to kQuarterUpToCtas full-width CTAs a quarter of the width was the fastest
+// on a Tesla V100, above half of it.
+constexpr int kQuarterCols = kCols / 4;  // output columns per CTA up to kQuarterUpToCtas
+constexpr int kQuarterDepth = 4;         // chunks of loads in flight per warp there
+constexpr int64_t kQuarterUpToCtas = 64;
+constexpr int kOneRowCols = kCols / 2;  // output columns per CTA above
 constexpr int kOneRowDepth = 3;         // chunks of loads in flight per warp there
 // Above kOneRowBandAbove and up to kOneRowBandUpTo full-width CTAs kOneRowBandDepth was the
 // faster one on a Tesla V100, on both sides of the band kOneRowDepth.
@@ -68,11 +76,16 @@ __global__ __launch_bounds__(kSplit * 32) void head_batched_skinny_kernel(
     int heads, int k, int n) {
   constexpr int kPer = kWidth / 32;  // mmas of a quad pair: columns a lane reads of a weight row
   constexpr int kRegs = kPer / 2;
-  constexpr int kPerShift = kPer == 8 ? 3 : 2;  // log2 of kPer
+  constexpr int kPerShift = kPer == 8 ? 3 : kPer == 4 ? 2 : 1;  // log2 of kPer
   static_assert(1 << kPerShift == kPer);
-  // [warp][mma j * 8 + element i][lane], one padding word per row: the stores of a warp are
-  // consecutive, the reads of a row of the result (j changes fastest) hit different banks.
-  __shared__ float partial[kSplit][kPer * 8][33];
+  // The narrower widths serve one row (launch_skinny). Row 0 of a mma tile sits in the elements
+  // 0, 1, 4 and 5, so only these pass through shared memory there.
+  constexpr bool kOneRow = kWidth < kCols;
+  constexpr int kElements = kOneRow ? 4 : 8;  // of a mma that a lane stores
+  // [warp][mma j * kElements + slot of the element][lane], one padding word per row: the stores of
+  // a warp are consecutive, the reads of a row of the result (j changes fastest) hit different
+  // banks.
+  __shared__ float partial[kSplit][kPer * kElements][33];
 
   // One CTA per head and tile of kWidth output columns, both in blockIdx.x: the head count is
   // not bound by the grid's y extent.
@@ -134,7 +147,10 @@ __global__ __launch_bounds__(kSplit * 32) void head_batched_skinny_kernel(
 #pragma unroll
   for (int j = 0; j < kPer; ++j) {
 #pragma unroll
-    for (int i = 0; i < 8; ++i) partial[warp][j * 8 + i][lane] = acc[j][i];
+    for (int slot = 0; slot < kElements; ++slot) {
+      const int i = kOneRow ? (slot & 1) | ((slot & 2) << 1) : slot;
+      partial[warp][j * kElements + slot][lane] = acc[j][i];
+    }
   }
   __syncthreads();
   for (int idx = threadIdx.x; idx < m * kWidth; idx += kSplit * 32) {
@@ -146,9 +162,11 @@ __global__ __launch_bounds__(kSplit * 32) void head_batched_skinny_kernel(
     const int element = (tile_col & 5) | (row & 2);
     const int source =
         (row & 1) | (tile_col & 2) | (((col >> (kPerShift + 3)) & 3) << 2) | ((row >> 2) << 4);
-    float sum = partial[0][j * 8 + element][source];
+    const int slot = kOneRow ? (element & 1) | ((element & 4) >> 1) : element;
+    const int at = j * kElements + slot;
+    float sum = partial[0][at][source];
 #pragma unroll
-    for (int s = 1; s < kSplit; ++s) sum += partial[s][j * 8 + element][source];
+    for (int s = 1; s < kSplit; ++s) sum += partial[s][at][source];
     out[(static_cast<size_t>(row) * heads + head) * n + tile * kWidth + col] =
         __float2half_rn(sum);
   }
@@ -178,6 +196,9 @@ OnecatStatus launch_skinny(const half* x, const half* w, half* out, int32_t m, i
     return launch_width<kCols, 1>(x, w, out, m, heads, k, n, stream);
   }
   const int64_t ctas = int64_t{heads} * (n / kCols);
+  if (ctas <= kQuarterUpToCtas) {
+    return launch_width<kQuarterCols, kQuarterDepth>(x, w, out, m, heads, k, n, stream);
+  }
   if (ctas > kOneRowBandAbove && ctas <= kOneRowBandUpTo) {
     return launch_width<kOneRowCols, kOneRowBandDepth>(x, w, out, m, heads, k, n, stream);
   }
