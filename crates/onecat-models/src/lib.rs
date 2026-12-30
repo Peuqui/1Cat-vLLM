@@ -12,6 +12,13 @@ pub mod llama_qwen;
 pub mod looped_pp;
 pub mod mistral5;
 pub mod muse_glimmer;
+mod pipeline_stage;
+pub use pipeline_stage::{
+    PP_ASYNC_MAX_TOKENS, PP_RING_SLOTS, PipelineStage, PipelineStageConfig, PipelineStageVisitor,
+    StageBuilder, StageSpeculator, handover_ring_slot_bytes, visit_pipeline_stage,
+};
+#[cfg(test)]
+mod pipeline_stage_tests;
 pub mod qwen35_dense;
 pub mod qwen4_moe;
 pub mod recipe;
@@ -31,7 +38,7 @@ pub use blocks::{
     CANCEL_PACER_MIN_TOKENS, ForwardOutcome, LayerCancelPacer, PoolingStrategy, SpecGpuTiming,
     StepCancelContext, StepCancelGate, decode_f32_base64, encode_f32_base64, pool_and_normalize,
 };
-pub use deepseek_v41::DeepseekV41Rank;
+pub use deepseek_v41::{DeepseekV41Rank, DraftTicket};
 pub use gemma4::Gemma4Rank;
 pub use glm_loop::GlmLoopRank;
 pub use inkling2::Inkling2Rank;
@@ -55,6 +62,8 @@ pub use runner_io::{
 pub const MTP_DRAFT_GRAPH_BASE: u64 = 0x10000;
 pub const MTP_VERIFY_GRAPH_BASE: u64 = 0x20000;
 pub const MTP_SYNC_GRAPH_BASE: u64 = 0x30000;
+/// The MTP draft whose tokens are drawn on the GPU under each request's sampling parameters.
+pub const MTP_SAMPLED_DRAFT_GRAPH_BASE: u64 = 0x40000;
 
 /// Two-dimensional CUDA Graph cache key for `(bucket_size, k)` speculative tiers.
 /// Keeps `base + bucket_size` for `k == max_k` and separates secondary tiers `k < max_k`
@@ -341,6 +350,22 @@ pub trait ModelRunner: Send {
         _stream: OnecatStream,
     ) -> Result<()> {
         bail!("MTP draft forward not supported by this model runner")
+    }
+
+    /// Whether a draft of `bucket_size` rows can be sampled on the GPU. Its graph is then
+    /// captured beside the greedy one, after the same `prepare_mtp_draft_capture`.
+    fn has_sampled_mtp_draft(&self, _bucket_size: usize) -> bool {
+        false
+    }
+
+    fn forward_sampled_mtp_draft_prepared(
+        &mut self,
+        _sess: &Session,
+        _comm: Option<&Comm>,
+        _bucket_size: usize,
+        _stream: OnecatStream,
+    ) -> Result<()> {
+        bail!("sampled MTP draft not supported by this model runner")
     }
 
     fn prepare_mtp_verify_capture(

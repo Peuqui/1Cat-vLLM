@@ -10,12 +10,13 @@ use onecat_plan::{KvCodecKind, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
 use tracing::{info, warn};
 
+use crate::PP_ASYNC_MAX_TOKENS;
 use crate::blocks::{
     DEFAULT_DEFERRED_RUNTIME_BYTES, DFlash2DraftHeadMode, DFlash2HostConfig, PostKvDeferredReserve,
     SharedDFlash2Engine, StepDeviceStaging, StepStagingConfig, VocabParallelEmbed,
     default_graph_headroom_bytes, detect_dflash2_meta, query_live_kv_budget,
 };
-use crate::deepseek_v41::{DSPARK_VERIFY_K, PP_ASYNC_MAX_TOKENS};
+use crate::deepseek_v41::DSPARK_VERIFY_K;
 
 use super::GlmLoopRank;
 use super::types::{
@@ -478,7 +479,7 @@ impl GlmLoopRank {
             0,
         )?;
 
-        // Sync after all fixed GPU allocations so live `device_query` reflects 100% of physically
+        // Sync after all fixed GPU allocations so `device_free_vram` reflects 100% of physically
         // resident fixed VRAM (weights, LM head QPN, scratch, workspace, PP rings, SWA win_ring,
         // step_io, and DFlash2 Phase-1) before sizing KV caches (#2239 Size-KV-Last).
         ops_mem::stream_sync(stream)?;

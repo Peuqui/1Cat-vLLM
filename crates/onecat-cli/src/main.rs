@@ -10,6 +10,7 @@ mod cli_args;
 mod doctor;
 mod engram_cmd;
 mod image;
+mod mixed_load_args;
 mod preflight;
 mod verify_ci;
 mod verify_prefix;
@@ -21,8 +22,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::Parser;
 use onecat_engine::OnecatEngine;
-use onecat_ops::probe_all_devices;
-use onecat_plan::{EngineConfig, KvCodecKind};
+use onecat_plan::{EngineConfig, KvCodecKind, SM70ExecutionPlan};
 use onecat_weights::RebalanceStageRequest;
 use tracing_subscriber::EnvFilter;
 
@@ -83,6 +83,7 @@ async fn main() -> Result<()> {
             mmproj,
             qpn2,
             no_dedup_replicated,
+            shard_embed,
             refresh_tokenizer,
         } => run_pack(PackCliArgs {
             model,
@@ -97,6 +98,7 @@ async fn main() -> Result<()> {
             mmproj,
             qpn2,
             dedup_replicated: !no_dedup_replicated,
+            shard_embed,
             refresh_tokenizer,
         }),
         Commands::RebalancePp {
@@ -194,6 +196,7 @@ async fn main() -> Result<()> {
             dspark_dir,
             embed_from,
             mmproj,
+            shard_embed,
             tp,
             pp,
             devices,
@@ -219,6 +222,7 @@ async fn main() -> Result<()> {
                 embed_from,
                 mmproj,
                 prepack_qpn2: true,
+                shard_embed,
             };
             let pre = preflight_model_and_overlays(&PreflightInput {
                 model: &model,
@@ -245,7 +249,7 @@ async fn main() -> Result<()> {
                 spec_dynamic: !no_spec_dynamic,
                 ..defaults
             };
-            let hw = probe_all_devices()?;
+            let hw = SM70ExecutionPlan::probe_devices(&cfg)?;
             let plan =
                 resolve_preflight_plan_with_scheduler(&pre, cfg, mtp_steps, &hw, sched_policy)?;
             if json {
@@ -262,6 +266,7 @@ async fn main() -> Result<()> {
             dspark_dir,
             embed_from,
             mmproj,
+            shard_embed,
             model,
             tp,
             pp,
@@ -307,6 +312,7 @@ async fn main() -> Result<()> {
                 embed_from,
                 mmproj,
                 prepack_qpn2: !no_repack_qpn2,
+                shard_embed,
             };
             let pre = preflight_model_and_overlays(&PreflightInput {
                 model: &model,
@@ -336,7 +342,7 @@ async fn main() -> Result<()> {
                     spec_dynamic: !no_spec_dynamic,
                     ..defaults.clone()
                 };
-                let hw = probe_all_devices()?;
+                let hw = SM70ExecutionPlan::probe_devices(&pre_cfg)?;
                 resolve_preflight_plan_with_scheduler(&pre, pre_cfg, mtp_steps, &hw, sched_policy)?;
             }
             let (effective_model_dir, resolved_pack, effective_served_name) =
@@ -412,6 +418,7 @@ async fn main() -> Result<()> {
             dspark_dir,
             embed_from,
             mmproj,
+            shard_embed,
             model,
             served_name,
             tp,
@@ -473,6 +480,7 @@ async fn main() -> Result<()> {
                 embed_from,
                 mmproj,
                 prepack_qpn2: !no_repack_qpn2,
+                shard_embed,
             };
             let pre = preflight_model_and_overlays(&PreflightInput {
                 model: &model,
@@ -504,7 +512,7 @@ async fn main() -> Result<()> {
                     spec_dynamic: !no_spec_dynamic,
                     ..defaults.clone()
                 };
-                let hw = probe_all_devices()?;
+                let hw = SM70ExecutionPlan::probe_devices(&pre_cfg)?;
                 resolve_preflight_plan_with_scheduler(&pre, pre_cfg, mtp_steps, &hw, sched_policy)?;
             }
             let (effective_model_dir, resolved_pack, effective_served_name) =
