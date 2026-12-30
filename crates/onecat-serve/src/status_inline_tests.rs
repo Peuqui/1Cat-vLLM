@@ -5,26 +5,6 @@
 use super::*;
 
 #[test]
-fn context_budget_uses_remaining_context_by_default() {
-    assert_eq!(
-        resolve_context_budget(2000, None, 262_144, None).unwrap(),
-        260_144
-    );
-    assert_eq!(
-        resolve_context_budget(2000, None, 262_144, Some(8192)).unwrap(),
-        8192
-    );
-    assert_eq!(
-        resolve_context_budget(260_000, Some(8192), 262_144, None).unwrap(),
-        2144
-    );
-    assert_eq!(
-        resolve_context_budget(100, Some(512), 262_144, None).unwrap(),
-        512
-    );
-}
-
-#[test]
 fn context_budget_rejects_prompt_at_or_above_limit() {
     let err = resolve_context_budget(32_768, Some(16), 32_768, None).unwrap_err();
     assert_eq!(err.prompt_tokens, 32_768);

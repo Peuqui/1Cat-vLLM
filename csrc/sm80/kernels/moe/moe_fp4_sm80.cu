@@ -30,6 +30,9 @@ OnecatStatus launch_build_csr_plan_sm80(const int32_t* expert_ids,
                                         int32_t* goff, int32_t num_tokens,
                                         int32_t num_experts, int32_t top_k,
                                         cudaStream_t cu_stream);
+// Workspace with which the tiled prefill runs `num_tokens` tokens in one chunk.
+size_t nvfp4_grouped_tiled_bytes(int32_t num_tokens, int32_t num_experts, int32_t top_k,
+                                 int32_t hidden_size, int32_t intermediate_size);
 }  // namespace onecat::sm80::moe_detail
 
 namespace {
@@ -45,6 +48,20 @@ using onecat::sm70::resolve_device;
 using onecat::sm70::silu_f32;
 using onecat::sm70::warp_reduce_sum;
 using onecat::sm70::nvfp4_detail::load_u2_unaligned;
+
+// Bytes of the single pass of the NVFP4 grouped forward: the plan arrays, the W13 output and the
+// W2 slots. The forward and onecat_moe_nvfp4_grouped_workspace_bytes read them from here.
+struct SinglePassLayout {
+  size_t perm, gids, goff, inter, slots;
+};
+
+SinglePassLayout single_pass_layout(int32_t S, int32_t max_groups, int32_t H, int32_t I) {
+  return {align_up_size(static_cast<size_t>(S) * sizeof(int32_t), 256u),
+          align_up_size(static_cast<size_t>(max_groups) * sizeof(int32_t), 256u),
+          align_up_size(static_cast<size_t>(max_groups + 1) * sizeof(int32_t), 256u),
+          align_up_size(static_cast<size_t>(S) * I * sizeof(half), 256u),
+          static_cast<size_t>(S) * H * sizeof(half)};
+}
 
 static __device__ __forceinline__ uint32_t pack_qpn2_word(uint32_t raw_w) {
   const uint32_t n0 = (raw_w >> 0) & 0x0Fu;
@@ -610,6 +627,10 @@ extern "C" OnecatStatus onecat_moe_nvfp4_qpn_prepack(
     onecat::detail::set_last_error("onecat_moe_nvfp4_qpn_prepack: invalid");
     return ONECAT_ERR_INVALID_ARG;
   }
+  if (!onecat::detail::nvfp4_scales_are_fp8(desc->scale_format,
+                                            "onecat_moe_nvfp4_qpn_prepack")) {
+    return ONECAT_ERR_INVALID_ARG;
+  }
   onecat::detail::ScopedDevice dg(onecat::detail::unwrap_stream_device(stream));
   if (dg.err != cudaSuccess) {
     return onecat::detail::check_cuda(dg.err, "moe_nvfp4_qpn_prepack");
@@ -683,7 +704,9 @@ extern "C" OnecatStatus onecat_moe_skinny_nvfp4_w13_swiglu(
     const OnecatMoeSkinnyNvfp4W13Desc* desc, OnecatStream stream) {
   if (!desc || !desc->x || !desc->w13_qcodes || !desc->w13_qscales ||
       !desc->perm || !desc->gids || !desc->goff || !desc->inter_slots ||
-      desc->num_tokens < 0) {
+      desc->num_tokens < 0 ||
+      !onecat::detail::nvfp4_scales_are_fp8(desc->scale_format,
+                                            "onecat_moe_skinny_nvfp4_w13_swiglu")) {
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->num_tokens == 0) return ONECAT_OK;
@@ -731,7 +754,9 @@ extern "C" OnecatStatus onecat_moe_skinny_nvfp4_w2(
     const OnecatMoeSkinnyNvfp4W2Desc* desc, OnecatStream stream) {
   if (!desc || !desc->inter_slots || !desc->w2_qcodes || !desc->w2_qscales ||
       !desc->topk_weights || !desc->perm || !desc->gids || !desc->goff ||
-      !desc->output || desc->num_tokens < 0) {
+      !desc->output || desc->num_tokens < 0 ||
+      !onecat::detail::nvfp4_scales_are_fp8(desc->scale_format,
+                                            "onecat_moe_skinny_nvfp4_w2")) {
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->p2p_ll_handle != nullptr) return ONECAT_ERR_UNSUPPORTED;
@@ -812,12 +837,34 @@ extern "C" OnecatStatus onecat_moe_skinny_nvfp4_w2(
   return check_kernel_launch("skinny_nvfp4_w2_sm80");
 }
 
+extern "C" size_t onecat_moe_nvfp4_grouped_workspace_bytes(int32_t num_tokens,
+                                                           int32_t num_experts, int32_t top_k,
+                                                           int32_t hidden_size,
+                                                           int32_t intermediate_size) {
+  if (num_tokens <= 0 || num_experts <= 0 || top_k <= 0 || hidden_size <= 0 ||
+      intermediate_size <= 0) {
+    return 0;
+  }
+  const int32_t S = num_tokens * top_k;
+  const auto [perm_b, gids_b, goff_b, inter_b, slots_b] =
+      single_pass_layout(S, std::min(S, num_experts), hidden_size, intermediate_size);
+  size_t bytes = perm_b + gids_b + goff_b + inter_b + slots_b;
+  // The tiled prefill starts at 8 tokens at the earliest.
+  if (num_tokens >= 8) {
+    bytes = std::max(bytes, onecat::sm80::moe_detail::nvfp4_grouped_tiled_bytes(
+                                num_tokens, num_experts, top_k, hidden_size, intermediate_size));
+  }
+  return bytes;
+}
+
 extern "C" OnecatStatus onecat_moe_nvfp4_grouped_forward(
     OnecatSession sess, const OnecatMoeNvfp4GroupedDesc* desc,
     OnecatStream stream) {
   if (!desc || !desc->hidden_states || !desc->w13_codes || !desc->w13_scales ||
       !desc->w2_codes || !desc->w2_scales || !desc->expert_ids ||
-      !desc->expert_weights || !desc->output || desc->num_tokens < 0) {
+      !desc->expert_weights || !desc->output || desc->num_tokens < 0 ||
+      !onecat::detail::nvfp4_scales_are_fp8(desc->scale_format,
+                                            "onecat_moe_nvfp4_grouped_forward")) {
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->num_tokens == 0) return ONECAT_OK;
@@ -842,15 +889,8 @@ extern "C" OnecatStatus onecat_moe_nvfp4_grouped_forward(
   if (desc->layout == ONECAT_LAYOUT_NVFP4_QPN2 && desc->workspace != nullptr &&
       desc->num_experts > 0 && desc->num_experts <= 1024 &&
       (desc->hidden_size % 64) == 0 && (desc->intermediate_size % 64) == 0) {
-    const size_t perm_b = align_up_size(static_cast<size_t>(S) * sizeof(int32_t), 256u);
-    const size_t gids_b =
-        align_up_size(static_cast<size_t>(max_groups) * sizeof(int32_t), 256u);
-    const size_t goff_b =
-        align_up_size(static_cast<size_t>(max_groups + 1) * sizeof(int32_t), 256u);
-    const size_t inter_b = align_up_size(
-        static_cast<size_t>(S) * desc->intermediate_size * sizeof(half), 256u);
-    const size_t slots_b =
-        static_cast<size_t>(S) * desc->hidden_size * sizeof(half);
+    const auto [perm_b, gids_b, goff_b, inter_b, slots_b] =
+        single_pass_layout(S, max_groups, desc->hidden_size, desc->intermediate_size);
     if (desc->workspace_bytes >= perm_b + gids_b + goff_b + inter_b + slots_b) {
       auto* ws_p = static_cast<uint8_t*>(desc->workspace);
       auto* perm = reinterpret_cast<int32_t*>(ws_p);
