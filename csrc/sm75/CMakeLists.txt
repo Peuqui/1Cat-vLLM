@@ -138,6 +138,7 @@ onecat_sm75_add_test(test_comm_abort_rendezvous "${ONECAT_CORE_DIR}/tests/test_c
 onecat_sm75_add_test(test_gemm_head_batched_skinny "${ONECAT_CORE_DIR}/tests/test_gemm_head_batched_skinny.cu")
 onecat_sm75_add_test(test_pooled_key_head_batched "${ONECAT_CORE_DIR}/tests/test_pooled_key_head_batched.cu")
 onecat_sm75_add_test(test_gemm_load_code "${ONECAT_CORE_DIR}/tests/test_gemm_load_code.cu")
+onecat_sm75_add_test(test_hc_down_silu "${ONECAT_CORE_DIR}/tests/test_hc_down_silu.cu")
 
 file(GLOB ONECAT_SM75_TEST_SRCS CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_*.cu"
