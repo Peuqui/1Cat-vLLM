@@ -12,7 +12,7 @@ use onecat_plan::{
 };
 
 use super::layer::collective_comm;
-use super::runner::{check_rank_pack, vision_bytes};
+use super::runner::check_rank_pack;
 use super::{Glm5LayerSpec, Glm5RunnerConfig};
 use crate::blocks::resolve_max_batch;
 
@@ -190,17 +190,29 @@ fn a_rank_takes_only_its_own_slice_of_a_pack_of_its_width() {
     assert!(check_rank_pack((2, 2), 2, 2).is_err());
 }
 
-/// The warning about an unused vision tower counts the tower's tensors and no others.
+/// The first stage binds its vision tower for one card, so a first stage of two cards builds no
+/// runner for a load with a tower; a text-only load and a wider later stage do.
 #[test]
-fn only_vision_tensors_count_as_an_unused_tower() {
-    let pack = [
-        ("model.layers.0.input_layernorm.weight", 1),
-        ("visual.blocks.0.attn.qkv.weight", 20),
-        ("visual.merger.norm.weight", 300),
-        ("lm_head.weight", 4000),
-    ];
-    assert_eq!(vision_bytes(pack.iter().copied()), 320);
-    assert_eq!(vision_bytes(pack[..1].iter().copied()), 0);
+fn a_first_stage_of_two_cards_takes_no_vision_tower() -> Result<()> {
+    let cards = [v100(1), v100(3), v100(4), rtx8000(0), rtx8000(2)];
+    let text = glm_config()?;
+    let mut with_tower = glm_config()?;
+    with_tower.vision_workspace = Some(Default::default());
+    let config = wide_config("2,1,2", &cards)?;
+    let first = SM70ExecutionPlan::resolve(&config.for_stage(0)?, &cards, &text)?;
+    Glm5RunnerConfig::from_plan(&first, &text)?;
+    let error = Glm5RunnerConfig::from_plan(&first, &with_tower)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("first stage of one card")
+            && error.contains("TP2")
+            && error.contains("ONECAT_VISION=0"),
+        "{error}"
+    );
+    let later = SM70ExecutionPlan::resolve(&config.for_stage(2)?, &cards, &text)?;
+    Glm5RunnerConfig::from_plan(&later, &with_tower)?;
+    Ok(())
 }
 
 /// The planner sizes the stages with `glm_max_batch(config.max_concurrency)`, the runner with the

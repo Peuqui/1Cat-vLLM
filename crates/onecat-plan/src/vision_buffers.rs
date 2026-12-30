@@ -107,6 +107,12 @@ macro_rules! vision_fields {
                 VisionBuffers { $($field: f(&self.$field)),+ }
             }
 
+            pub fn try_map<U, E>(
+                &self,
+                mut f: impl FnMut(&T) -> Result<U, E>,
+            ) -> Result<VisionBuffers<U>, E> {
+                Ok(VisionBuffers { $($field: f(&self.$field)?),+ })
+            }
         }
     };
 }

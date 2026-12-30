@@ -18,6 +18,9 @@ mod glm_fixture;
 pub mod inkling2_vit;
 pub mod load;
 mod load_glm;
+mod load_glm_tower;
+pub use load_glm::GlmTowerParams;
+pub use load_glm_tower::has_glm_vision_weights;
 pub mod mrope;
 mod muse_glimmer_layout;
 pub mod muse_glimmer_vit;
@@ -36,6 +39,10 @@ mod whisper_decoder;
 mod whisper_decoder_load;
 mod workspace;
 
+#[cfg(test)]
+mod glm_tower_layout_tests;
+#[cfg(test)]
+mod glm_tower_tests;
 #[cfg(test)]
 mod sdpa_select_tests;
 #[cfg(test)]

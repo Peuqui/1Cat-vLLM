@@ -26,17 +26,38 @@ impl Glm5Runner {
     }
 }
 
+impl Glm5Runner {
+    /// Runs the tower over the images of the step, so that `forward_prepared` can scatter their
+    /// rows. A step with an image on a runner without a tower is refused.
+    fn prepare_vision(
+        &mut self,
+        sess: &Session,
+        input: &StepInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let Some(vision) = self.vision.as_mut() else {
+            if input.vision_inputs.is_empty() {
+                return Ok(());
+            }
+            bail!(
+                "the step carries images but layers {:?} hold no vision tower",
+                self.layers
+            );
+        };
+        vision.prepare_prefill(sess, input.is_pure_decode, &input.vision_inputs, stream)?;
+        Ok(())
+    }
+}
+
 impl ModelRunner for Glm5Runner {
     fn prepare_step(
         &mut self,
-        _sess: &Session,
+        sess: &Session,
         input: &StepInput,
         stream: OnecatStream,
     ) -> Result<()> {
         self.step_io.validate_step(input)?;
-        if !input.vision_inputs.is_empty() {
-            bail!("the step carries images and the GLM runner encodes none yet");
-        }
+        self.prepare_vision(sess, input, stream)?;
         self.kda_pool
             .zero_slots_shared(&input.reset_state_slots, stream)?;
         let pool = &self.kda_pool;
@@ -55,6 +76,10 @@ impl ModelRunner for Glm5Runner {
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
         self.staged_kda_chunks = ops_ssm::KdaChunkCount::default();
+        // A capture must not record the scatter of the last step with an image.
+        if let Some(vision) = self.vision.as_mut() {
+            vision.clear_pending();
+        }
         self.step_io.prepare_decode_graph_capture(
             bucket_size,
             self.dummy_kv_block,
@@ -96,7 +121,8 @@ impl ModelRunner for Glm5Runner {
     ) -> Result<*const c_void> {
         let batch = self.batch(dims);
         let token_ids = DevicePtr::from_buf(&self.step_io.d_token_ids);
-        self.stage.forward(
+        let vision = self.vision.as_ref();
+        self.stage.forward_with(
             sess,
             &self.scratch,
             &self.state,
@@ -104,6 +130,11 @@ impl ModelRunner for Glm5Runner {
             token_ids,
             comm,
             stream,
+            |embedded| match vision {
+                Some(vision) => vision.scatter_if_pending(embedded, dims.num_tokens, stream),
+                None => Ok(()),
+            },
+            |_| Ok(()),
         )?;
         match &self.head {
             Some(head) => head.run(
@@ -123,6 +154,10 @@ impl ModelRunner for Glm5Runner {
         self.head
             .as_ref()
             .is_some_and(|head| head.lm_head.is_sharded())
+    }
+
+    fn has_vision_tower(&self) -> bool {
+        self.vision.is_some()
     }
 
     fn logits_ptr(&self) -> *const c_void {

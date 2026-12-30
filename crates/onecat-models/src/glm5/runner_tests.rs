@@ -17,7 +17,7 @@ use onecat_ops::ssm as ops_ssm;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Session};
 use onecat_plan::{LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig};
 
-use super::stage_tests::{load_arena, token_ids};
+use super::stage_tests::{load_arena, pack_config, token_ids};
 use super::test_support::{
     activations, checkpoint, download, f16_to_f32, f32s, read_streams, session, upload, whole_stage,
 };
@@ -248,7 +248,7 @@ fn step_metadata_lands_on_the_device() -> Result<()> {
 #[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
 fn first_stage_runner_matches_the_stage() -> Result<()> {
     let checkpoint = checkpoint()?;
-    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let cfg = pack_config(&checkpoint, "4,41", 0)?;
     let spec = Glm5LayerSpec::from_model_config(&cfg, &whole_stage(&cfg)?);
     let hidden = spec.hc.hidden_size as usize;
     let sess = session()?;
@@ -361,7 +361,7 @@ fn a_runner_stages_the_kda_chunk_count_of_a_step_for_its_forward() -> Result<()>
     const TOKENS: usize = 150;
     const CONTEXT: usize = 256;
     let checkpoint = checkpoint()?;
-    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let cfg = pack_config(&checkpoint, "4,41", 0)?;
     let spec = Glm5LayerSpec::from_model_config(&cfg, &whole_stage(&cfg)?);
     let hidden = spec.hc.hidden_size as usize;
     let sess = session()?;
@@ -637,7 +637,7 @@ fn last_stage_runner_matches_stage_and_head() -> Result<()> {
 #[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
 fn a_stage_without_the_head_refuses_logit_calls() -> Result<()> {
     let checkpoint = checkpoint()?;
-    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let cfg = pack_config(&checkpoint, "4,41", 0)?;
     let sess = session()?;
     let mut runner = Glm5Runner::new(
         &sess,
@@ -661,7 +661,26 @@ fn a_stage_without_the_head_refuses_logit_calls() -> Result<()> {
     assert!(cfg.has_recurrent_prefix_state());
     assert_eq!(runner.num_gdn_prefix_slots(), 0);
     assert!(!runner.supports_decode_frontier_checkpoints());
-    // A step with an image is refused, not run without it.
+    Ok(())
+}
+
+/// Only the first stage's pack holds the vision tower: a later stage refuses a step with an image
+/// instead of running it without.
+#[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
+fn a_stage_without_a_tower_refuses_a_step_with_an_image() -> Result<()> {
+    let checkpoint = checkpoint()?;
+    let cfg = pack_config(&checkpoint, "44,1", 1)?;
+    let sess = session()?;
+    let mut runner = Glm5Runner::new(
+        &sess,
+        load_arena(&sess, &checkpoint, "44,1", 1)?,
+        &cfg,
+        &config(&cfg),
+        0,
+    )?;
+    let stream = sess.compute_stream();
+    assert!(!runner.has_vision_tower());
     let image = VisionStepInput {
         image: std::sync::Arc::new(onecat_vision::RgbImage {
             data: Vec::new(),
@@ -679,7 +698,7 @@ fn a_stage_without_the_head_refuses_logit_calls() -> Result<()> {
         ..single_sequence_step(&[1], 0, true)
     };
     let err = runner.prepare_step(&sess, &step, stream).unwrap_err();
-    assert!(err.to_string().contains("carries images"), "{err}");
+    assert!(err.to_string().contains("hold no vision tower"), "{err}");
     Ok(())
 }
 
