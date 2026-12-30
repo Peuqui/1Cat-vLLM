@@ -29,8 +29,8 @@ use tracing::info;
 
 use crate::LinearWeight;
 use crate::blocks::dflash2::{
-    DFlash2DraftHeadMode, DFlash2DraftRing, DFlash2HostConfig, DFlash2Meta, SharedDFlash2Engine,
-    detect_dflash2_meta,
+    DFlash2DraftHeadMode, DFlash2DraftRing, DFlash2HostConfig, DFlash2Meta, RopeTableKey,
+    SharedDFlash2Engine, SharedDFlash2Rope, detect_dflash2_meta,
 };
 use crate::blocks::{
     ForwardOutcome, LmHeadConfig, LmHeadWeight, PagedKvArena, StepCancelContext, StepDeviceStaging,
@@ -233,7 +233,7 @@ impl MuseGlimmerRank {
             .max_context
             .max(4096)
             .min(model_cfg.max_position_embeddings.max(4096));
-        let cos_sin_cache = sess.alloc_buffer(max_pos * (head_dim as usize) * 4)?;
+        let cos_sin_cache = Arc::new(sess.alloc_buffer(max_pos * (head_dim as usize) * 4)?);
         ops_attention::rope_init_fp64_cache(
             DeviceMutPtr::from_buf(&cos_sin_cache),
             max_pos as i32,
@@ -283,7 +283,7 @@ impl MuseGlimmerRank {
             None => (None, 0, 0),
         };
         let mut dflash2 = if let Some(ref dm) = df_meta {
-            Some(SharedDFlash2Engine::init_without_kv(
+            Some(SharedDFlash2Engine::init_without_kv_with_rope(
                 sess,
                 &arena,
                 dm,
@@ -313,6 +313,16 @@ impl MuseGlimmerRank {
                     draft_head_mode: DFlash2DraftHeadMode::QpnOrCertify,
                 },
                 stream,
+                Some(SharedDFlash2Rope {
+                    buffer: Arc::clone(&cos_sin_cache),
+                    key: RopeTableKey::new(
+                        sess.device_id(),
+                        max_pos,
+                        head_dim,
+                        meta.rope_theta,
+                        1.0,
+                    ),
+                }),
             )?)
         } else {
             None
@@ -539,8 +549,7 @@ impl MuseGlimmerRank {
             return Ok(());
         }
         let mult = self.shared.meta.output_multiplier;
-        let scaled_in = if !self.lm_head_scaled_in_weight && (mult - 1.0).abs() > 1e-6 && mult > 0.0
-        {
+        let scaled_in = if self.lm_input_needs_scaling() {
             let h = self.shared.hidden_size;
             let bytes = (num_rows as usize) * (h as usize) * 2;
             ops_mem::memcpy_d2d_async(
@@ -589,12 +598,9 @@ impl MuseGlimmerRank {
         )
     }
 
-    /// Whether `run_verify_greedy_argmax` leaves in `d_logits` what `project_exact_logits` would
-    /// project for the same rows.
-    pub(super) fn greedy_head_projects_exactly(&self) -> bool {
+    pub(super) fn lm_input_needs_scaling(&self) -> bool {
         let mult = self.shared.meta.output_multiplier;
-        let unscaled = !self.lm_head_scaled_in_weight && (mult - 1.0).abs() > 1e-6 && mult > 0.0;
-        !unscaled && self.lm_head.qpn4_draft().is_none() && self.lm_head.qpn8_target().is_none()
+        !self.lm_head_scaled_in_weight && (mult - 1.0).abs() > 1e-6 && mult > 0.0
     }
 
     #[inline]
