@@ -305,13 +305,13 @@ fn run_saved(
             (1 + place + seq as i32, dst, row, seq, read.end)
         })
         .collect();
-    let physical = |runner: &Qwen4MoeRank, src, dst| {
-        let pool = &runner.shared.gdn_pool;
-        pool.snapshot_slots(src, dst).unwrap()
+    // An active slot has a physical one only from the first step of its sequence on.
+    let physical = |runner: &Qwen4MoeRank, slot: i32| {
+        let physical = runner.shared.gdn_pool.translate_slot(slot);
+        usize::try_from(physical).expect("a slot in use")
     };
-    for &(src, dst, ..) in &saves {
-        let to = physical(runner, src, dst).1;
-        spoil_slot(runner, dst as usize, to, stream);
+    for &(_, dst, ..) in &saves {
+        spoil_slot(runner, dst as usize, physical(runner, dst), stream);
     }
     let mut stops: Vec<i32> = match reading {
         Reading::TwoParts | Reading::Whole => Vec::new(),
@@ -340,21 +340,21 @@ fn run_saved(
         from = to;
     }
     let mut states = Vec::new();
-    for &(src, dst, row, ..) in &saves {
-        let saved = slot_state(runner, dst as usize, physical(runner, src, dst).1, stream);
+    for &(_, dst, row, ..) in &saves {
+        let saved = slot_state(runner, dst as usize, physical(runner, dst), stream);
         let left = unwritten(&saved);
         assert!(left.is_empty(), "save after {row}: not written: {left:?}");
         states.push(saved);
     }
     for seq in 0..lengths.len() as i32 {
         let active = 1 + place + seq;
-        let at = physical(runner, active, prefix).0;
+        let at = physical(runner, active);
         states.push(slot_state(runner, active as usize, at, stream));
     }
     let mut resumed = Vec::new();
     for (&(src, dst, _, seq, read), saved) in saves.iter().zip(&states) {
         let device = |name: &String| recurrent(name) && name != "ple ngram context";
-        let at = physical(runner, src, dst).0;
+        let at = physical(runner, src);
         let before = slot_state(runner, src as usize, at, stream);
         runner.restore_gdn_states(&[(dst, src)], stream).unwrap();
         let restored = slot_state(runner, src as usize, at, stream);
