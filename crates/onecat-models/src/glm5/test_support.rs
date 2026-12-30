@@ -12,16 +12,17 @@ use onecat_ops::{
     OnecatStream, Session,
 };
 use onecat_plan::{
-    GlmTpDims, INDEXER_SCORES_BUDGET_BYTES, IndexerOwned, MlpScratchSlots, ModelConfig,
-    PersistentScratch, PlaceFn, ScratchSteps, hc_scratch_bytes, kda_scratch_bytes,
-    mla_scratch_bytes, mlp_scratch_bytes, moe_scratch_bytes, test_env,
+    GlmStageLayers, GlmStageScratchBytes, GlmTpDims, INDEXER_SCORES_BUDGET_BYTES, IndexerOwned,
+    MlpScratchSlots, ModelConfig, PersistentScratch, PlaceFn, ScratchSteps, hc_scratch_bytes,
+    kda_scratch_bytes, mla_scratch_bytes, mlp_scratch_bytes, moe_scratch_bytes, test_env,
 };
 use onecat_weights::{Glm5PackOptions, LoadOptions, WeightArena, f32_to_f16, pack_glm5_stage};
 use rayon::prelude::*;
 
 use super::{
     Glm5HcScratch, Glm5IndexerScratch, Glm5IndexerSpec, Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState,
-    Glm5MlaScratch, Glm5MlaSpec, Glm5MlpScratch, Glm5MoeScratch, Glm5MoeSpec, Glm5Workspace,
+    Glm5LayerScratch, Glm5LayerSpec, Glm5MlaScratch, Glm5MlaSpec, Glm5MlpScratch, Glm5MoeScratch,
+    Glm5MoeSpec, Glm5ScratchPlan, Glm5Workspace,
 };
 use crate::blocks::scratch_arena::ScratchArena;
 use crate::blocks::{HybridGdnPool, Nvfp4ExpertsPrepack};
@@ -41,6 +42,21 @@ pub(crate) fn session() -> Result<Session> {
     let sess = Session::new(test_env::gpu_device()?)?;
     sess.bind_thread()?;
     Ok(sess)
+}
+
+/// Runs `bind` (a `resolve` of layers) with the expert prepack of `sess`'s card and waits for it.
+/// The arena it binds is rewritten in place: read CPU references from a second, unbound arena.
+pub(crate) fn bind_prepacked<T>(
+    sess: &Session,
+    cfg: &ModelConfig,
+    bind: impl FnOnce(&mut Nvfp4ExpertsPrepack, OnecatStream) -> Result<T>,
+) -> Result<T> {
+    bind_prepacked_for(
+        sess,
+        cfg.hidden_size as i32,
+        cfg.moe_intermediate_size as i32,
+        bind,
+    )
 }
 
 /// Runs `bind` (a `resolve` of layers) with the expert prepack of `sess`'s card for a rank that
@@ -621,4 +637,91 @@ impl Glm5Workspace {
             sess.alloc_buffer(Self::BYTES)?,
         ))))
     }
+}
+
+/// How the stage's scratch is laid out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layout {
+    /// The planner's: buffers of other phases and buffers never alive together share memory.
+    Shared,
+    /// No two buffers share memory (`GlmStageScratchBytes::layout_disjoint`).
+    Disjoint,
+}
+
+impl Glm5LayerScratch {
+    /// Without the stage's streams and embedded rows. `max_context` bounds the positions the
+    /// indexer of the MLA layers scores.
+    pub(crate) fn new(
+        sess: &Session,
+        spec: &Glm5LayerSpec,
+        max_tokens: i32,
+        max_context: i32,
+        layers: &GlmStageLayers,
+        owned: IndexerOwned,
+    ) -> Result<Self> {
+        Self::resized(
+            sess,
+            spec,
+            max_tokens,
+            max_context,
+            layers,
+            owned,
+            Layout::Shared,
+            |_| {},
+        )
+    }
+
+    /// `new` with the planned sizes changed by `resize` before the scratch is laid out as `layout`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resized(
+        sess: &Session,
+        spec: &Glm5LayerSpec,
+        max_tokens: i32,
+        max_context: i32,
+        layers: &GlmStageLayers,
+        owned: IndexerOwned,
+        layout: Layout,
+        resize: impl FnOnce(&mut GlmStageScratchBytes),
+    ) -> Result<Self> {
+        let mut plan = Glm5ScratchPlan::new(spec, layers, max_tokens, max_context, owned);
+        resize(&mut plan.bytes);
+        plan.bytes.streams = 0;
+        plan.bytes.embedded = 0;
+        let layout = match layout {
+            Layout::Shared => plan.bytes.layout(),
+            Layout::Disjoint => plan.bytes.layout_disjoint(),
+        };
+        let arena = ScratchArena::alloc(sess, &layout.layout)?;
+        Self::from_slots(&arena, &plan, &layout.slots)
+    }
+}
+
+/// Sets every kernel workspace a stage has to `size` of its planned bytes.
+pub(super) fn map_workspaces(bytes: &mut GlmStageScratchBytes, size: impl Fn(usize) -> usize) {
+    for workspace in [
+        &mut bytes.kda.workspace,
+        &mut bytes.mla.workspace,
+        &mut bytes.dense_workspace,
+        &mut bytes.moe.workspace,
+        &mut bytes.head_workspace,
+    ] {
+        if *workspace > 0 {
+            *workspace = size(*workspace);
+        }
+    }
+}
+
+/// Rank `rank` of the pack of a stage of `width` cards in `dir`.
+pub(super) fn load_rank_pack(
+    sess: &Session,
+    comm: Option<&Comm>,
+    dir: &Path,
+    rank: usize,
+    width: usize,
+) -> Result<WeightArena> {
+    let load = LoadOptions {
+        strict_plan: false,
+        ..LoadOptions::default()
+    };
+    WeightArena::load_rank(sess, comm, dir, rank, width, &load)
 }

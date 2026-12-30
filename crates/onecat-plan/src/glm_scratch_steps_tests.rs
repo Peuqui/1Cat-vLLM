@@ -7,8 +7,11 @@ use crate::fixtures::glm_config;
 use crate::glm_scratch::{
     GlmScratchDims, GlmStageLayers, GlmStageScratchBytes, IndexerOwned, glm_stage_scratch_bytes,
 };
+use crate::glm_scratch_layout::HOLE_BUFFERS;
 use crate::glm_tp::GlmTpDims;
-use crate::scratch_layout::{PersistentScratch, ScratchLife, ScratchPhase, ScratchSteps};
+use crate::scratch_layout::{
+    PersistentScratch, ScratchLife, ScratchPhase, ScratchSteps, scratch_aligned,
+};
 use crate::scratch_layout_tests::MIB;
 
 #[test]
@@ -75,6 +78,55 @@ fn stage0_bytes(tokens: usize) -> GlmStageScratchBytes {
             blocks_per_seq: 65_537,
         },
     )
+}
+
+/// The disjoint layout is what the GPU tests read buffers from: no two non-empty buffers share a
+/// byte, and it holds the same buffers as the shared one.
+#[test]
+fn the_disjoint_layout_shares_nothing_and_holds_the_same_buffers() {
+    let bytes = stage0_bytes(4096);
+    let disjoint = bytes.layout_disjoint().layout;
+    let shared = bytes.layout().layout;
+    let mut all = disjoint.placements().to_vec();
+    all.sort_by_key(|p| p.slot.offset);
+    for pair in all.windows(2) {
+        assert!(
+            pair[0].slot.bytes == 0
+                || pair[1].slot.bytes == 0
+                || pair[0].slot.end() <= pair[1].slot.offset,
+            "{} and {} overlap",
+            pair[0].name,
+            pair[1].name
+        );
+    }
+    // A hole buffer has its least size in the disjoint layout and the hole it found in the shared one.
+    let names = |layout: &crate::ScratchLayout, holes: bool| {
+        let mut names: Vec<_> = layout
+            .placements()
+            .iter()
+            .filter(|p| HOLE_BUFFERS.contains(&p.name) == holes)
+            .map(|p| (p.name, p.slot.bytes))
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&disjoint, false), names(&shared, false));
+    let (least, found) = (names(&disjoint, true), names(&shared, true));
+    assert_eq!(least.len(), HOLE_BUFFERS.len());
+    assert_eq!(found.len(), least.len());
+    for (least, found) in least.iter().zip(&found) {
+        assert_eq!(least.0, found.0);
+        // A stage without the block of a hole buffer has none, in both layouts.
+        assert_eq!(least.1 == 0, found.1 == 0, "{least:?} {found:?}");
+        assert!(least.1 <= found.1, "{least:?} {found:?}");
+    }
+    let sum: usize = disjoint
+        .placements()
+        .iter()
+        .map(|p| scratch_aligned(p.slot.bytes))
+        .sum();
+    assert_eq!(disjoint.total(), sum);
+    assert!(shared.total() < disjoint.total());
 }
 
 /// No block keeps a workspace of its own alive for the whole step: every workspace sits in its

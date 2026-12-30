@@ -70,6 +70,26 @@ impl Glm5HcScratch {
         })
     }
 
+    /// Streams `[T, 4, hidden]` FP32 with every stream set to the FP16 `embedding` row.
+    #[cfg(test)]
+    pub fn init_streams(
+        &self,
+        spec: &Glm5HcSpec,
+        embedding: DevicePtr,
+        hidden: DeviceMutPtr,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        ops_mhc::hc_init_fp32(
+            embedding,
+            hidden,
+            self.pre.mut_ptr(),
+            num_tokens,
+            spec.hidden_size,
+            stream,
+        )
+    }
+
     /// `hidden = combᵀ · hidden + post ⊗ block_out` with the mixes of the last `collapse`;
     /// `block_out` is `[T, hidden]` FP16.
     pub fn expand(

@@ -7,6 +7,9 @@
 
 use onecat_ops::{DeviceMutPtr, DeviceView, OnecatStream, Session};
 
+mod feed_forward;
+#[cfg(test)]
+mod feed_forward_tests;
 mod hc;
 #[cfg(test)]
 mod hc_tests;
@@ -26,11 +29,20 @@ mod kda_reference;
 mod kda_spec_tests;
 #[cfg(test)]
 mod kda_tests;
+#[cfg(test)]
+mod kda_tp_tests;
 mod kv_copy;
 #[cfg(test)]
 mod kv_copy_tests;
 #[cfg(test)]
 mod latent_rows;
+mod layer;
+#[cfg(test)]
+mod layer_mla_tests;
+#[cfg(test)]
+mod layer_tests;
+#[cfg(test)]
+mod layer_tp_tests;
 mod mla;
 #[cfg(test)]
 mod mla_attn_int8_tests;
@@ -38,12 +50,16 @@ mod mla_attn_int8_tests;
 mod mla_attn_tests;
 #[cfg(test)]
 mod mla_tests;
+#[cfg(test)]
+mod mla_tp_tests;
 mod mlp;
 #[cfg(test)]
 mod mlp_tests;
 mod moe;
 #[cfg(test)]
 mod moe_tests;
+#[cfg(test)]
+mod single_stream_tests;
 mod spec_state;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -52,6 +68,9 @@ pub use hc::{Glm5HcScratch, Glm5HcSpec, Glm5HyperConn};
 pub use indexer::{Glm5IndexerCache, Glm5IndexerLayer, Glm5IndexerScratch, Glm5IndexerSpec};
 pub use kda::{Glm5KdaBatch, Glm5KdaLayer, Glm5KdaScratch, Glm5KdaSpec, Glm5KdaState};
 pub use kv_copy::{BlockPairs, DevicePairs, KvCopyBuffers};
+pub use layer::{
+    Glm5Batch, Glm5Layer, Glm5LayerScratch, Glm5LayerSpec, Glm5LayerState, Glm5ScratchPlan,
+};
 pub use mla::{Glm5MlaBatch, Glm5MlaCache, Glm5MlaLayer, Glm5MlaScratch, Glm5MlaSpec};
 pub use mlp::{Glm5GatedMlp, Glm5MlpScratch};
 pub use moe::{Glm5MoeLayer, Glm5MoeScratch, Glm5MoeSpec};

@@ -119,7 +119,7 @@ pub use glm_budget::{
     GLM_KV_SCALE_GROUP, INDEXER_SCORES_BUDGET_BYTES, INDEXER_SPLIT_MIN_CONTEXT_TOKENS,
     INDEXER_SPLIT_MIN_ROWS, check_kv_scale_width, glm_indexer_owned, glm_kv_scale_bytes,
     glm_kv_value_bytes, indexer_ring_tokens, indexer_rows_split, indexer_score_rows,
-    mla_kv_bytes_per_block,
+    mla_kv_bytes_per_block, mla_slot_bytes,
 };
 pub use glm_loop_config::GlmLoopConfig;
 pub use glm_scratch::{

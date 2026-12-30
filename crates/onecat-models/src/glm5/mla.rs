@@ -178,6 +178,13 @@ pub struct Glm5MlaScratch {
 }
 
 impl Glm5MlaScratch {
+    /// The per-head attention output `[tokens, heads * v_head_dim]` FP16 of the last step: what
+    /// the tests compare before the output projection sums the heads.
+    #[cfg(test)]
+    pub(super) fn o_heads(&self) -> DevicePtr {
+        self.o_heads.ptr()
+    }
+
     /// Cuts the buffers at `slots` (all zero-sized for a stage without MLA layer); `owned` is what
     /// the indexer's owned-block lists were sized for.
     pub fn from_slots(

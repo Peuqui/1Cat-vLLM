@@ -243,13 +243,22 @@ pub(crate) fn packing_order(requests: &[PhaseRequest]) -> Vec<usize> {
 pub(crate) fn place_packed(
     phased: &mut PhasedScratch,
     requests: PhaseRequests,
+    share: bool,
 ) -> HashMap<&'static str, ScratchSlot> {
     let PhaseRequests { sized, holes } = requests;
     let order = packing_order(&sized);
     let mut slots = HashMap::with_capacity(sized.len() + holes.len());
     let placed = order.into_iter().map(|i| (&sized[i], false));
     for (request, hole) in placed.chain(holes.iter().map(|request| (request, true))) {
-        let slot = if hole {
+        let slot = if !share {
+            // One phase for all and alive in every step of it: nothing meets another buffer.
+            phased.place_during(
+                GLM_PHASE_KDA,
+                request.name,
+                request.bytes,
+                ScratchSteps::ALL,
+            )
+        } else if hole {
             phased.place_in_hole(request.phase, request.name, request.bytes, request.steps)
         } else {
             phased.place_during(request.phase, request.name, request.bytes, request.steps)

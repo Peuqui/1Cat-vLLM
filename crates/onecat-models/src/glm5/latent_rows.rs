@@ -2,9 +2,15 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // Test helpers: the INT8 rows of the latent MLA cache as the attention reads them.
 
+use std::ops::Range;
+
+use anyhow::Result;
+
+use onecat_ops::{DevicePtr, Session};
 use onecat_weights::f32_to_f16;
 
-use super::test_support::f16_to_f32;
+use super::Glm5MlaCache;
+use super::test_support::{download, f16_to_f32};
 
 /// The scale the attention multiplies a code with: `dequant_i8x8_fast` rounds it to FP16 while it
 /// is within 1e-4 to 32768.
@@ -43,4 +49,40 @@ pub(super) fn int8_group64_roundtrip(row: &[f32]) -> Vec<f32> {
                 .collect::<Vec<_>>()
         })
         .collect()
+}
+
+/// The latent rows of positions `positions` of one sequence as the device cache holds them
+/// (dequantised the way the attention reads them): the device's own rows, not a host rounding of
+/// the reference. `block_table` maps a position's block of `block_size` rows to its cache block.
+pub(super) fn cached_latent_rows(
+    sess: &Session,
+    cache: &Glm5MlaCache,
+    block_table: &[i32],
+    block_size: usize,
+    positions: Range<usize>,
+) -> Result<Vec<Vec<f32>>> {
+    let width = onecat_plan::GLM_KV_SCALE_GROUP;
+    let total_rows = cache.num_blocks as usize * block_size;
+    let latent_width = cache.latent.len() / total_rows;
+    let codes: Vec<i8> = download(sess, DevicePtr::from_buf(&cache.latent), cache.latent.len())?;
+    let scales: Vec<f32> = download(
+        sess,
+        DevicePtr::from_buf(&cache.latent_scales),
+        cache.latent_scales.len() / 4,
+    )?;
+    let groups = latent_width / width;
+    Ok(positions
+        .map(|position| {
+            let row =
+                block_table[position / block_size] as usize * block_size + position % block_size;
+            (0..latent_width)
+                .map(|i| {
+                    dequantised(
+                        f32::from(codes[row * latent_width + i]),
+                        scales[row * groups + i / width],
+                    )
+                })
+                .collect()
+        })
+        .collect())
 }
