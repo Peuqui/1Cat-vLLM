@@ -6,7 +6,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, PP_ASYNC_MAX_TOKENS};
+use onecat_models::PP_ASYNC_MAX_TOKENS;
+use onecat_models::deepseek_v41::DSPARK_BLOCK_SIZE;
 use onecat_models::{StepInput, VisionStepInput};
 
 use crate::request::TokenLogprobInfo;
@@ -561,6 +562,7 @@ pub(super) fn build_prefill_sub_step(
                 content_hash: vi.content_hash,
                 grid_thw: vi.grid_thw,
                 step_token_positions: rebased,
+                precomputed_embeds_fp16: vi.precomputed_embeds_fp16.clone(),
             });
         }
     }
