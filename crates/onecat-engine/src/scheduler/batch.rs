@@ -43,7 +43,6 @@ impl ContinuousScheduler {
         let mut block_tables_tmp: Vec<Vec<i32>> = Vec::new();
 
         let mut remaining_budget = budget;
-        let mut only_prompts_that_fit = false;
         let mut max_q_len = 0i32;
         let mut max_kv_len = 0i32;
         let mut max_blocks = 1usize;
@@ -90,15 +89,13 @@ impl ContinuousScheduler {
             } else {
                 left
             };
-            if eff_left == 0 || (only_prompts_that_fit && eff_left > remaining_budget) {
+            if eff_left == 0 {
                 continue;
             }
             let (chunk, passed) = self.choose_prefill_chunk(idx, eff_left, remaining_budget);
             if !self.can_ensure_kv(seq_id, start, chunk) {
                 continue;
             }
-            only_prompts_that_fit |=
-                self.last_part_has_a_cut(idx, start + chunk, start + remaining_budget);
 
             let slots = match self.ensure_kv_slots(seq_id, start, chunk) {
                 Ok(s) => s,
