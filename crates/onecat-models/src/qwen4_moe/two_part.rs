@@ -202,7 +202,7 @@ impl TwoPartStaging {
         };
         let cut = plan.part_a.num_tokens;
         let split = match saves {
-            Some(saves) => saves.take([0..cut, cut..num_tokens], stream)?,
+            Some(saves) => saves.take([cut, num_tokens], stream)?,
             None => Default::default(),
         };
         let meta = self.meta.upload_plan(&plan, stream)?;

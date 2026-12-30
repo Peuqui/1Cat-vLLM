@@ -21,7 +21,7 @@ type Parts = (Vec<(Range<i32>, Range<usize>, Option<usize>)>, Vec<i32>);
 
 fn parts(query_starts: &[i32], rows: &[i32], window: Range<i32>) -> Parts {
     let mut starts = Vec::new();
-    let parts = parts_of(query_starts, &saves(rows), &window, &mut starts);
+    let parts = parts_of(query_starts, &saves(rows), window, &mut starts);
     let number = |save: Option<SavedSlots>| save.map(|s| s.logical.0);
     let parts = parts.into_iter().map(|(t, s, save)| (t, s, number(save)));
     (parts.collect(), starts)
@@ -56,11 +56,21 @@ fn each_part_of_a_split_pass_makes_the_saves_inside_it_and_at_its_end() {
     let (first, starts) = parts(&queries, &rows, 0..512);
     assert_eq!(first, [(0..256, 0..1, Some(0)), (256..512, 0..2, Some(1))]);
     assert_eq!(starts, [0, 256, 0, 44, 256]);
+    // The sequence that goes on in the second half is the first one there.
     let (second, starts) = parts(&queries, &rows, 512..1024);
-    assert_eq!(
-        second,
-        [(512..1008, 1..2, Some(2)), (1008..1024, 1..2, None)]
-    );
+    assert_eq!(second, [(0..496, 0..1, Some(2)), (496..512, 0..1, None)]);
+    assert_eq!(starts, [0, 496, 0, 16]);
+}
+
+#[test]
+fn the_second_half_counts_its_sequences_from_the_first_one_in_it() {
+    // It begins inside the second of four sequences and saves the third.
+    let (parts, starts) = parts(&[0, 200, 600, 900, 1024], &[128, 896], 512..1024);
+    assert_eq!(parts, [(0..384, 0..2, Some(1)), (384..512, 1..3, None)]);
+    assert_eq!(starts, [0, 88, 384, 0, 4, 128]);
+    // Here it begins with a sequence of its own.
+    let (parts, starts) = self::parts(&[0, 200, 512, 1024], &[1008], 512..1024);
+    assert_eq!(parts, [(0..496, 0..1, Some(0)), (496..512, 0..1, None)]);
     assert_eq!(starts, [0, 496, 0, 16]);
 }
 

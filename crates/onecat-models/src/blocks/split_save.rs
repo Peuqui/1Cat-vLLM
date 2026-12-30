@@ -28,7 +28,8 @@ struct StateSave {
 }
 
 /// Consecutive tokens that a recurrent step takes at once: the rest of one sequence, whole ones and
-/// the beginning of another.
+/// the beginning of another. Counted within the tokens and sequences the step runs over, which are
+/// those of one half when the pass runs in two.
 #[derive(Debug, Clone, Copy)]
 pub struct RecurrentPart {
     pub first_token: i32,
@@ -42,7 +43,7 @@ pub struct RecurrentPart {
 }
 
 impl RecurrentPart {
-    /// The entries of the part's sequences in a list with an `i32` for every sequence of the pass.
+    /// The entries of the part's sequences in a list with an `i32` for every sequence of the step.
     pub fn of_sequences(&self, list: DevicePtr) -> DevicePtr {
         list.byte_add(self.first_seq as usize * 4)
     }
@@ -80,15 +81,17 @@ impl RecurrentPart {
 type PartRange = (Range<i32>, Range<usize>, Option<SavedSlots>);
 
 /// The parts of the tokens `window` of a pass whose sequences begin at `query_starts`, or none if it
-/// saves no state. Appends the query starts of each to `starts`.
+/// saves no state. They count tokens and sequences from the first ones of the window, where the
+/// buffers and lists of its steps begin. Appends the query starts of each to `starts`.
 fn parts_of(
     query_starts: &[i32],
     saves: &[StateSave],
-    window: &Range<i32>,
+    window: Range<i32>,
     starts: &mut Vec<i32>,
 ) -> Vec<PartRange> {
     let mut parts = Vec::new();
     let mut from = window.start;
+    let seq_at = |token: i32| query_starts.partition_point(|&q| q <= token) - 1;
     let inside = saves
         .iter()
         .filter(|s| window.start < s.rows && s.rows <= window.end);
@@ -97,11 +100,19 @@ fn parts_of(
         stops.push((window.end, None));
     }
     for (to, save) in stops {
-        let first = query_starts.partition_point(|&q| q <= from) - 1;
-        let end = query_starts.partition_point(|&q| q < to);
-        starts.extend(query_starts[first..end].iter().map(|&q| q.max(from) - from));
+        let seqs = seq_at(from)..seq_at(to - 1) + 1;
+        starts.extend(
+            query_starts[seqs.clone()]
+                .iter()
+                .map(|&q| q.max(from) - from),
+        );
         starts.push(to - from);
-        parts.push((from..to, first..end, save));
+        let before = seq_at(window.start);
+        parts.push((
+            from - window.start..to - window.start,
+            seqs.start - before..seqs.end - before,
+            save,
+        ));
         from = to;
     }
     parts
@@ -164,15 +175,20 @@ impl SplitSavePlan {
         self.query_starts.clear();
     }
 
-    /// Uploads the planned saves as the parts of each of the `windows`, the token ranges of the pass
-    /// that run on their own. A window that saves nothing has none.
+    /// Uploads the planned saves as the parts of each window, the consecutive token ranges of the pass
+    /// that run on their own and stop at `ends`. A window that saves nothing has none.
     pub fn take<const N: usize>(
         &mut self,
-        windows: [Range<i32>; N],
+        ends: [i32; N],
         stream: OnecatStream,
     ) -> Result<[Vec<RecurrentPart>; N]> {
         let mut starts = Vec::new();
-        let ranges = windows.map(|w| parts_of(&self.query_starts, &self.saves, &w, &mut starts));
+        let mut from = 0;
+        let ranges = ends.map(|end| {
+            let window = from..end;
+            from = end;
+            parts_of(&self.query_starts, &self.saves, window, &mut starts)
+        });
         self.clear();
         if !starts.is_empty() {
             ensure!(

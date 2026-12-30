@@ -84,7 +84,7 @@ impl ModelRunner for Mistral5Rank {
         cancel: Option<StepCancelContext<'_>>,
         stream: OnecatStream,
     ) -> Result<ForwardOutcome> {
-        let [split] = self.split.take([0..dims.num_tokens], stream)?;
+        let [split] = self.split.take([dims.num_tokens], stream)?;
         let ev = Mistral5ExecView {
             split: &split,
             shared: &self.shared,

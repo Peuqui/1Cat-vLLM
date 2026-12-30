@@ -43,7 +43,7 @@ impl Qwen4MoeRank {
         let parts =
             two_part.prepare(&self.shared, per_pass_kv, comm, num_tokens, planned, stream)?;
         // The two parts of a pass have taken the saves already.
-        let [split] = saves.take([0..num_tokens], stream)?;
+        let [split] = saves.take([num_tokens], stream)?;
         let mut view = self.exec_view(sp_hc_graph_safe);
         view.split = &split;
         let parts = parts.as_ref();
