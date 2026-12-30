@@ -163,6 +163,51 @@ fn passes(
     passes
 }
 
+/// The tokens each pass takes of the prompts `lens`, asked at the same time, in the order of `lens`.
+fn passes_together(lens: &[usize], told: bool) -> Vec<Vec<usize>> {
+    let mut sched = roomy();
+    let _receivers: Vec<_> = (0..lens.len())
+        .map(|n| {
+            let prompt = text(n + 1, lens[n]);
+            let (request, rx) = request(n as u64, &prompt, &[], told.then_some(lens[n] - 300));
+            sched.enqueue(request);
+            rx
+        })
+        .collect();
+    let mut passes = Vec::new();
+    while let Some(ScheduledWork::Standard(step)) = sched.schedule_next() {
+        let mut pass = vec![0; lens.len()];
+        for seq in &step.seqs {
+            pass[seq.seq_id as usize] = seq.chunk_tokens;
+        }
+        passes.push(pass);
+        sched.commit_step(&step, &vec![7; step.seqs.len()], &tokenizer());
+    }
+    passes
+}
+
+#[test]
+fn a_turn_start_does_not_make_a_prompt_wait_for_the_others() {
+    // Tokens read until the last one of each prompt is, by all prompts together.
+    let read_until_done = |told| {
+        let passes = passes_together(&[9000, 10_000, 11_000], told);
+        [0, 1, 2].map(|n| {
+            let last = passes.iter().rposition(|pass| pass[n] > 0).unwrap();
+            passes[..=last].iter().flatten().sum::<usize>()
+        })
+    };
+    let told = read_until_done(true);
+    assert_eq!(told, [9000, 19_000, 30_000]);
+    assert_eq!(read_until_done(false), told);
+}
+
+#[test]
+fn short_prompts_with_turn_starts_still_share_their_passes() {
+    let passes = passes_together(&[900, 1000, 1100], true);
+    assert!(passes.len() <= 3, "{passes:?}");
+    assert!(passes[0].iter().all(|&tokens| tokens > 0), "{passes:?}");
+}
+
 /// A question as the client wraps it, the delimiter behind it and the header of the answer.
 fn open_turn(seed: usize) -> Vec<i32> {
     [text(seed, 40), vec![EOS], text(98, 5)].concat()

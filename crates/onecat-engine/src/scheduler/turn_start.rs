@@ -159,6 +159,18 @@ fn insert_sorted(targets: &mut Vec<usize>, at: usize) {
 }
 
 impl ContinuousScheduler {
+    /// Whether a checkpoint cuts what is left of a prompt, although it fits in one pass: the pass
+    /// that ends at `end` stops at one, or starts at one. Part of a longer prompt in the room that
+    /// the cut leaves would make the prompt wait for a full pass more.
+    pub(super) fn last_part_has_a_cut(&self, seq_idx: usize, end: usize, room_end: usize) -> bool {
+        let seq = &self.running[seq_idx];
+        let prompt_len = seq.req.prompt_tokens.len();
+        let is_cut = |at: usize| seq.checkpoint_targets.binary_search(&at).is_ok();
+        self.policy.pp_stages() <= 1
+            && prompt_len <= room_end
+            && (is_cut(seq.prompt_processed) || (end < prompt_len && is_cut(end)))
+    }
+
     /// The last block boundary at or before the open turn of `req`, if its state can be cached there.
     fn turn_start_checkpoint(&self, req: &GenerateRequest) -> Option<usize> {
         self.hybrid_cache.as_ref()?;
