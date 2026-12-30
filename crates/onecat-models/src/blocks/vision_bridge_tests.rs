@@ -5,6 +5,7 @@
 use onecat_vision::EncodeTarget;
 
 use super::rows::{RowCopy, encode_batches, precomputed_rows, rows_in_step, step_rows};
+use super::staged::StagedSize;
 use super::*;
 
 /// A step whose images are all fresh copies no row when its rows hold the encode batch: the
@@ -172,4 +173,24 @@ fn a_batch_holds_no_more_images_than_the_workspace() {
         std::slice::from_ref(&(0..1))
     );
     assert!(encode_batches(&[], 4096, 500).is_empty());
+}
+
+#[test]
+fn encoder_scratch_stays_while_768_mib_are_free() {
+    let mib = 1usize << 20;
+    assert!(keeps_scratch(10 * mib, 0));
+    assert!(keeps_scratch(330 * mib, 768 << 20));
+    assert!(!keeps_scratch(330 * mib, (768 << 20) - 1));
+}
+
+#[test]
+fn staged_size_is_the_largest_batch_the_encoder_gets() {
+    let mut s = StagedSize::default();
+    s.add(1024, 0);
+    s.add(300, 5);
+    assert_eq!((s.images, s.batch_tokens()), (6, 1324));
+    s.add(3000, 0);
+    assert_eq!(s.batch_tokens(), MAX_VIT_SUBBATCH_MERGED_TOKENS);
+    s.add(MAX_VIT_SUBBATCH_MERGED_TOKENS + 7, 0);
+    assert_eq!(s.batch_tokens(), MAX_VIT_SUBBATCH_MERGED_TOKENS + 7);
 }

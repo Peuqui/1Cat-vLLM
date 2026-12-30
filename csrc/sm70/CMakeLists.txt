@@ -190,6 +190,7 @@ onecat_add_test_if_exists(test_mla_topk_causal "../core/tests/test_mla_topk_caus
 onecat_add_test_if_exists(test_mla_index_pool4 "../core/tests/test_mla_index_pool4")
 onecat_add_test_if_exists(test_gdn_prompt_strips "tests/test_gdn_prompt_strips")
 onecat_add_test_if_exists(test_sampled_draft "tests/test_sampled_draft")
+onecat_add_test_if_exists(test_fp16_rows "tests/test_fp16_rows")
 onecat_add_test_if_exists(test_local_topk_ties "tests/test_local_topk_ties")
 onecat_add_test_if_exists(test_topk_shared "tests/test_topk_shared")
 onecat_add_test_if_exists(test_topk_direct "tests/test_topk_direct")
