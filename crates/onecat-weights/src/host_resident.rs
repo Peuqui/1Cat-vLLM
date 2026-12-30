@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // Tensors the plan keeps in host RAM instead of the VRAM weight arena.
 //
 // The `.1cw` format is unchanged: tensors sit 256B-aligned back to back and the file payload mirrors

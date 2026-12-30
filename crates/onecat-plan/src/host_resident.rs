@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // Which tensors the plan keeps in mapped host RAM instead of the VRAM arena.
 
 use crate::plan::SM70ExecutionPlan;
