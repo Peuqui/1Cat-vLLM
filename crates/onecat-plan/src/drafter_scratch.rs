@@ -56,6 +56,20 @@ impl DrafterStepScratch<usize> {
     }
 }
 
+impl<T> DrafterStepScratch<T> {
+    pub fn try_map<U, E>(
+        &self,
+        mut map: impl FnMut(&T) -> Result<U, E>,
+    ) -> Result<DrafterStepScratch<U>, E> {
+        Ok(DrafterStepScratch {
+            ctx_cat: map(&self.ctx_cat)?,
+            ctx_hidden: map(&self.ctx_hidden)?,
+            k: map(&self.k)?,
+            v: map(&self.v)?,
+        })
+    }
+}
+
 impl DrafterScratchBytes {
     /// For steps of up to `step_tokens` tokens and rounds of `round_rows` rows.
     pub fn new(

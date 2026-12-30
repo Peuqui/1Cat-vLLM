@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex, Weak};
 use anyhow::{Result, bail};
 use onecat_ops::PinnedBuf;
 
+use crate::loader::WeightArena;
+
 /// The mapped host buffers of tensors that are identical on every rank (the replicated prefix of
 /// a pack). The ranks of one process load on their own threads; a `PinnedBuf` is allocated
 /// `cudaHostAllocPortable | cudaHostAllocMapped`, so every rank's device reads the same pages. One
@@ -56,5 +58,25 @@ impl SharedHostTensors {
         let buffer = Arc::new(buffer);
         buffers.insert(name.to_string(), Arc::downgrade(&buffer));
         Ok(buffer)
+    }
+}
+
+impl WeightArena {
+    /// Whether `name` stays in mapped host RAM (`LoadOptions::host_resident`).
+    pub fn is_host_resident(&self, name: &str) -> bool {
+        self.host.contains_key(name)
+    }
+
+    /// Gives up the host-resident tensor `name`, for a consumer that has turned it into another
+    /// form on the card and reads it no more: the arena forgets the tensor, so a later `get` fails
+    /// by its name, and its host buffer is freed with the last arena that holds it. The caller
+    /// has waited for every kernel that reads the buffer. Fails for a tensor that is not
+    /// host-resident.
+    pub fn release_host_resident(&mut self, name: &str) -> Result<()> {
+        if self.host.remove(name).is_none() {
+            bail!("tensor '{name}' is not host-resident and cannot be given up");
+        }
+        self.tensors.remove(name);
+        Ok(())
     }
 }

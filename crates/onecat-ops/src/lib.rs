@@ -29,7 +29,7 @@ pub use host::{HostMutPtr, HostPtr, MmapReadOnly};
 pub use linear::Nvfp4CacheMode;
 pub use mem::{DeviceMutPtr, DevicePtr, PinnedBuf};
 pub use norm_hc::HcPeerPool;
-pub use view::DeviceView;
+pub use view::{DeviceView, KernelWorkspace};
 
 pub use runtime::{
     AbortCoord, BackendInfo, Comm, CompiledBackendInfo, CompiledCreateParams, CompiledDpBatch,

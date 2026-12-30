@@ -4,10 +4,11 @@
 
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Barrier;
+use std::sync::{Arc, Barrier};
 
 use anyhow::Result;
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatStream, Session};
+use onecat_weights::SharedHostTensors;
 
 use crate::{
     DraftTicket, GraphCaptureDims, PipelineStage, SpecProfile, StageSpeculator, StepInput,
@@ -271,6 +272,7 @@ impl StageSpeculator for DeepseekV41Rank {
         tp_comm: Option<&Comm>,
         dir: &Path,
         loader_threads: usize,
+        _host_shared: &Arc<SharedHostTensors>,
     ) -> Result<bool> {
         self.load_dspark(sess, tp_comm, dir, loader_threads)
     }

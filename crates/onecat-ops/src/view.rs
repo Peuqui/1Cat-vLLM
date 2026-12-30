@@ -72,6 +72,32 @@ impl DeviceView {
     }
 }
 
+/// The memory a kernel is handed to work in. The caller keeps the buffer or view it was made from
+/// alive as long as a kernel uses it.
+#[derive(Clone, Copy, Debug)]
+pub struct KernelWorkspace {
+    pub ptr: DeviceMutPtr,
+    pub bytes: usize,
+}
+
+impl From<&DeviceBuffer> for KernelWorkspace {
+    fn from(buffer: &DeviceBuffer) -> Self {
+        Self {
+            ptr: DeviceMutPtr::from_buf(buffer),
+            bytes: buffer.len(),
+        }
+    }
+}
+
+impl From<&DeviceView> for KernelWorkspace {
+    fn from(view: &DeviceView) -> Self {
+        Self {
+            ptr: view.mut_ptr(),
+            bytes: view.len(),
+        }
+    }
+}
+
 impl From<&DeviceView> for DevicePtr {
     fn from(view: &DeviceView) -> Self {
         view.ptr()

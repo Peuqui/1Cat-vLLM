@@ -4,18 +4,19 @@
 
 use std::ptr;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use onecat_ops::attention as ops_attn;
 use onecat_ops::linear as ops_linear;
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatGemmFp16MultiDesc, OnecatGemmInt8Qpn8Desc,
-    OnecatQkNormRopeKvDesc, OnecatStream, Session,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, KernelWorkspace, OnecatGemmFp16MultiDesc,
+    OnecatGemmInt8Qpn8Desc, OnecatQkNormRopeKvDesc, OnecatStream, Session,
 };
+use onecat_plan::qpn8_serves;
 
 use crate::blocks::dense_ops::{DenseLinearExCall, try_forward_dense_linear_ex};
 use onecat_weights::LinearWeight;
 
-use super::linear::{linear_forward_fast, qpn8_serves};
+use super::linear::linear_forward_fast;
 use super::{DFlash2CtxScratchRef, DFlash2Shared, SharedDFlash2Engine};
 
 /// Returns `true` when `gemm_int8_qpn8_sm70` can execute without cross-stream global BSS
@@ -69,7 +70,37 @@ impl DFlash2Shared {
         d_workspace: &DeviceBuffer,
         stream: OnecatStream,
     ) -> Result<()> {
-        let num_targets = scratch.d_aux_taps.len();
+        let taps: Vec<DevicePtr> = scratch.d_aux_taps.iter().map(DevicePtr::from_buf).collect();
+        self.populate_context_kv_from_taps(
+            sess,
+            comm,
+            &taps,
+            scratch,
+            num_tokens,
+            positions_ptr,
+            slot_mapping_ptr,
+            d_workspace,
+            stream,
+        )
+    }
+
+    /// `populate_context_kv_with_scratch_comm` with the tapped hidden states read from `taps` (one
+    /// `[num_tokens, H]` FP16 buffer per tapped layer, wherever the caller keeps them) instead of
+    /// from `scratch.d_aux_taps`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn populate_context_kv_from_taps(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        taps: &[DevicePtr],
+        scratch: &DFlash2CtxScratchRef<'_>,
+        num_tokens: i32,
+        positions_ptr: DevicePtr,
+        slot_mapping_ptr: DevicePtr,
+        workspace: impl Into<KernelWorkspace>,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let num_targets = taps.len();
         if num_tokens <= 0 || num_targets == 0 {
             return Ok(());
         }
@@ -82,8 +113,10 @@ impl DFlash2Shared {
         }
         let h = self.hidden_size;
         let tap_row_bytes = (h as usize) * 2;
-        let ws_ptr = DeviceMutPtr::from_buf(d_workspace);
-        let ws_bytes = d_workspace.len();
+        let KernelWorkspace {
+            ptr: ws_ptr,
+            bytes: ws_bytes,
+        } = workspace.into();
         let has_scales = self.host.kv_codec.has_scales();
         let total = num_tokens as usize;
         let chunk_cap = scratch.ctx_chunk_cap.max(1);
@@ -108,6 +141,7 @@ impl DFlash2Shared {
             self.project_aux_to_ctx_hidden(
                 sess,
                 comm,
+                taps,
                 scratch,
                 cur_toks,
                 tap_byte_off,
@@ -131,7 +165,7 @@ impl DFlash2Shared {
             {
                 self.project_all_ctx_kv_gemm(
                     pw,
-                    scratch.d_ctx_hidden,
+                    scratch.step.ctx_hidden.ptr(),
                     d_ctx_kv_all,
                     cur_toks_i32,
                     stream,
@@ -153,15 +187,12 @@ impl DFlash2Shared {
                 let mut kv_fused = false;
                 if dflash2_allow_qpn8_ctx_gemm(scratch.allow_global_bss, cur_toks_i32)
                     && let Some(ref pw) = l.m8_kv_ctx
-                    && qpn8_serves(cur_toks_i32, pw.n)
+                    && qpn8_serves(cur_toks, pw.n as usize)
                 {
-                    let outs_arr = [
-                        DeviceMutPtr::from_buf(scratch.d_draft_k),
-                        DeviceMutPtr::from_buf(scratch.d_draft_v),
-                    ];
+                    let outs_arr = [scratch.step.k.mut_ptr(), scratch.step.v.mut_ptr()];
                     ops_linear::gemm_int8_qpn8_sm70(
                         &OnecatGemmInt8Qpn8Desc {
-                            a: scratch.d_ctx_hidden.as_ptr(),
+                            a: scratch.step.ctx_hidden.as_ptr(),
                             codes: pw.codes.as_ptr(),
                             scales_f16: pw.scales_f16.as_ptr(),
                             outputs: DeviceMutPtr::slice_as_raw_ptrs(&outs_arr),
@@ -199,14 +230,11 @@ impl DFlash2Shared {
                     && (*vn % 16) == 0
                 {
                     let ws_arr = [*kw, *vw];
-                    let outs_arr = [
-                        DeviceMutPtr::from_buf(scratch.d_draft_k),
-                        DeviceMutPtr::from_buf(scratch.d_draft_v),
-                    ];
+                    let outs_arr = [scratch.step.k.mut_ptr(), scratch.step.v.mut_ptr()];
                     let ns_arr = [*kn, *vn];
                     ops_linear::gemm_fp16_multi5_sm70(
                         &OnecatGemmFp16MultiDesc {
-                            a: scratch.d_ctx_hidden.as_ptr(),
+                            a: scratch.step.ctx_hidden.as_ptr(),
                             weights: DevicePtr::slice_as_raw_ptrs(&ws_arr),
                             outputs: DeviceMutPtr::slice_as_raw_ptrs(&outs_arr),
                             n_list: ns_arr.as_ptr(),
@@ -223,19 +251,13 @@ impl DFlash2Shared {
                 if !kv_fused && (16..=512).contains(&cur_toks_i32) {
                     let ws = [&l.k_proj, &l.v_proj];
                     let outs = [
-                        (
-                            DeviceMutPtr::from_buf(scratch.d_draft_k),
-                            l.k_proj.out_features(),
-                        ),
-                        (
-                            DeviceMutPtr::from_buf(scratch.d_draft_v),
-                            l.v_proj.out_features(),
-                        ),
+                        (scratch.step.k.mut_ptr(), l.k_proj.out_features()),
+                        (scratch.step.v.mut_ptr(), l.v_proj.out_features()),
                     ];
                     let (ran, _) = try_forward_dense_linear_ex(
                         sess,
                         &DenseLinearExCall {
-                            a_fp16: DevicePtr::from_buf(scratch.d_ctx_hidden),
+                            a_fp16: scratch.step.ctx_hidden.ptr(),
                             a_k16: DevicePtr::null(),
                             weights: &ws,
                             outputs: &outs,
@@ -255,8 +277,8 @@ impl DFlash2Shared {
                     linear_forward_fast(
                         &l.k_proj,
                         sess,
-                        DevicePtr::from_buf(scratch.d_ctx_hidden),
-                        DeviceMutPtr::from_buf(scratch.d_draft_k),
+                        scratch.step.ctx_hidden.ptr(),
+                        scratch.step.k.mut_ptr(),
                         cur_toks_i32,
                         1.0,
                         ws_ptr,
@@ -266,8 +288,8 @@ impl DFlash2Shared {
                     linear_forward_fast(
                         &l.v_proj,
                         sess,
-                        DevicePtr::from_buf(scratch.d_ctx_hidden),
-                        DeviceMutPtr::from_buf(scratch.d_draft_v),
+                        scratch.step.ctx_hidden.ptr(),
+                        scratch.step.v.mut_ptr(),
                         cur_toks_i32,
                         1.0,
                         ws_ptr,
@@ -298,8 +320,8 @@ impl DFlash2Shared {
 
                 let qk_desc = OnecatQkNormRopeKvDesc {
                     q: ptr::null_mut(),
-                    k: scratch.d_draft_k.as_mut_ptr(),
-                    v: scratch.d_draft_v.as_ptr(),
+                    k: scratch.step.k.as_mut_ptr(),
+                    v: scratch.step.v.as_ptr(),
                     q_norm_w: ptr::null(),
                     k_norm_w: l.k_norm_w.as_ptr(),
                     cos_sin_cache: rope.cos_sin_cache.as_ptr(),
@@ -557,6 +579,36 @@ impl SharedDFlash2Engine {
         )
     }
 
+    /// Populates DFlash2's context KV caches across all draft layers from the taps the target holds
+    /// itself (`DFlash2HostConfig::external_aux_taps`): `taps` are their buffers, one per tapped layer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn populate_context_kv_from_external_taps(
+        &self,
+        sess: &Session,
+        taps: &[DevicePtr],
+        num_tokens: i32,
+        positions_ptr: DevicePtr,
+        slot_mapping_ptr: DevicePtr,
+        workspace: impl Into<KernelWorkspace>,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        ensure!(
+            self.shared.host.external_aux_taps,
+            "the engine owns its taps; populate_context_kv reads them"
+        );
+        self.shared.populate_context_kv_from_taps(
+            sess,
+            None,
+            taps,
+            &self.ctx_scratch_ref(),
+            num_tokens,
+            positions_ptr,
+            slot_mapping_ptr,
+            workspace,
+            stream,
+        )
+    }
+
     /// Phase-1 token-independent context KV projection (`aux_cat + fc + norm + fused 5L k/v_proj`)
     /// into `self.d_ctx_kv_all`. Returns `Ok(true)` when pre-projected, `Ok(false)` to fall back.
     pub fn prepare_ctx_kv_proj_comm(
@@ -583,9 +635,11 @@ impl SharedDFlash2Engine {
             return Ok(false);
         };
         let scratch = self.ctx_scratch_ref();
+        let taps: Vec<DevicePtr> = self.d_aux_taps.iter().map(DevicePtr::from_buf).collect();
         self.shared.project_aux_to_ctx_hidden(
             sess,
             comm,
+            &taps,
             &scratch,
             n,
             0,
@@ -595,7 +649,7 @@ impl SharedDFlash2Engine {
         )?;
         self.shared.project_all_ctx_kv_gemm(
             pw,
-            &self.d_ctx_hidden,
+            self.step.ctx_hidden.ptr(),
             &self.d_ctx_kv_all,
             num_tokens,
             stream,

@@ -6,7 +6,8 @@
 use anyhow::{Result, bail};
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatKvCodec, OnecatStream, P2pLlHandle, Session,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, KernelWorkspace, OnecatKvCodec, OnecatStream,
+    P2pLlHandle, Session,
 };
 
 use crate::blocks::{UnifiedLmHead, VocabParallelEmbed};
@@ -61,13 +62,14 @@ impl SharedDFlash2Engine {
         comm: Option<&'a Comm>,
         p2p_ll: Option<&'a P2pLlHandle>,
         d_block_table: &'a DeviceBuffer,
-        d_workspace: &DeviceBuffer,
+        workspace: impl Into<KernelWorkspace>,
         eff_b: usize,
         active_k: usize,
         max_kv_len: i32,
         max_blocks_per_seq: i32,
         stream: OnecatStream,
     ) -> DraftPass<'a> {
+        let workspace = workspace.into();
         let sh = &self.shared;
         let k1 = active_k + 1;
         let num_seqs = eff_b as i32;
@@ -97,8 +99,8 @@ impl SharedDFlash2Engine {
             sess,
             comm,
             d_block_table,
-            ws_ptr: DeviceMutPtr::from_buf(d_workspace),
-            ws_bytes: d_workspace.len(),
+            ws_ptr: workspace.ptr,
+            ws_bytes: workspace.bytes,
             num_seqs,
             num_tokens: (eff_b * k1) as i32,
             k1,

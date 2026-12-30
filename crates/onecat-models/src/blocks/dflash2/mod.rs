@@ -14,7 +14,20 @@
 pub mod capture;
 pub mod ctx_kv;
 mod draft_pass;
+mod draft_row;
 pub mod forward;
+#[cfg(test)]
+mod glm_bench;
+#[cfg(test)]
+mod glm_compare;
+#[cfg(test)]
+mod glm_fp16_tests;
+#[cfg(test)]
+mod glm_memory_tests;
+#[cfg(test)]
+mod glm_reference;
+#[cfg(test)]
+mod glm_tests;
 pub mod linear;
 mod meta;
 mod rope;
@@ -26,11 +39,14 @@ pub mod weights;
 use std::sync::Arc;
 
 use anyhow::Result;
-use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatKvCodec, PinnedBuf, Session};
-use onecat_plan::KvCodecKind;
+use onecat_ops::{
+    DeviceBuffer, DeviceMutPtr, DevicePtr, DeviceView, Event, OnecatKvCodec, PinnedBuf, Session,
+};
+use onecat_plan::{DrafterStepScratch, KvCodecKind};
 
 use onecat_weights::LinearWeight;
 
+pub use draft_row::DraftRowWeight;
 pub use meta::{DFlash2Meta, detect_dflash2_meta, has_dflash2_weights, parse_dflash2_meta_slice};
 
 /// Canonical `dflash2.meta` / `dflash2.config_meta` `i32` length (22 elements = 88 bytes).
@@ -148,6 +164,13 @@ pub struct DFlash2HostConfig {
     /// Optional override for DFlash2 mask token ID (`None` uses `meta.mask_token_id`).
     pub mask_token_id: Option<i32>,
     pub draft_head_mode: DFlash2DraftHeadMode,
+    /// The target keeps the tapped hidden states itself and hands their buffers to
+    /// `populate_context_kv_from_external_taps`: the engine allocates no tap buffers of its own.
+    pub external_aux_taps: bool,
+    /// Smallest per-row transport scale of the SwiGLU output (a power of 2, `>= 1`). The `down_proj`
+    /// output is carried in FP16 as `actual / scale`, so the floor is the extra range (65504 times it)
+    /// the MLP may reach before the FP16 transport overflows; `1.0` keeps the resolution of small values.
+    pub mlp_down_row_scale_floor: f32,
 }
 
 /// SM70 Per-Row K=128 Signed-INT8 QPN8 decode weight (2x lower HBM2 traffic than FP16 for `1 <= M <= 128`).
@@ -162,20 +185,20 @@ pub struct PackedM8Weight {
 pub struct DFlash2LayerWeights {
     pub input_layernorm: DevicePtr,
     pub post_attention_layernorm: DevicePtr,
-    pub q_proj: LinearWeight,
+    pub q_proj: DraftRowWeight,
     pub k_proj: LinearWeight,
     pub v_proj: LinearWeight,
-    pub o_proj: LinearWeight,
+    pub o_proj: DraftRowWeight,
     pub q_norm_w: DevicePtr,
     pub k_norm_w: DevicePtr,
     /// `[2, taps, hidden]` FP16 grouped convolution base kernel.
     pub attn_conv_base: DevicePtr,
     /// `[2 * taps * num_groups, hidden]` (or N-sharded `[..., hidden]`) FP16 dynamic kernel projection.
-    pub attn_conv_proj: LinearWeight,
+    pub attn_conv_proj: DraftRowWeight,
     pub mlp_conv_base: DevicePtr,
-    pub mlp_conv_proj: LinearWeight,
-    pub gate_up_proj: LinearWeight,
-    pub down_proj: LinearWeight,
+    pub mlp_conv_proj: DraftRowWeight,
+    pub gate_up_proj: DraftRowWeight,
+    pub down_proj: DraftRowWeight,
     pub m8_qkv: Option<PackedM8Weight>,
     pub m8_qkv_ns: [i32; 3],
     pub m8_kv_ctx: Option<PackedM8Weight>,
@@ -250,10 +273,7 @@ pub struct DFlash2Shared {
 /// Private per-lane scratch for tapping target hidden states and writing shared DFlash2 context KV.
 pub struct DFlash2CtxScratch {
     pub d_aux_taps: Vec<DeviceBuffer>,
-    pub d_aux_cat: DeviceBuffer,
-    pub d_ctx_hidden: DeviceBuffer,
-    pub d_draft_k: DeviceBuffer,
-    pub d_draft_v: DeviceBuffer,
+    pub step: DrafterStepScratch<DeviceView>,
     /// The cos/sin rows of a context chunk (`DFlash2Rope::fill_step`).
     pub d_rope_rows: DeviceBuffer,
     pub ctx_chunk_cap: usize,
@@ -262,10 +282,7 @@ pub struct DFlash2CtxScratch {
 /// Borrowed scratch view passed to `DFlash2Shared::populate_context_kv_with_scratch`.
 pub struct DFlash2CtxScratchRef<'a> {
     pub d_aux_taps: &'a [DeviceBuffer],
-    pub d_aux_cat: &'a DeviceBuffer,
-    pub d_ctx_hidden: &'a DeviceBuffer,
-    pub d_draft_k: &'a DeviceBuffer,
-    pub d_draft_v: &'a DeviceBuffer,
+    pub step: &'a DrafterStepScratch<DeviceView>,
     pub d_rope_rows: &'a DeviceBuffer,
     pub d_ctx_kv_all: Option<&'a DeviceBuffer>,
     pub ctx_chunk_cap: usize,
@@ -274,9 +291,30 @@ pub struct DFlash2CtxScratchRef<'a> {
     pub allow_global_bss: bool,
 }
 
+/// Allocates the buffers of a step, each an allocation of its own: the context rows of one pass
+/// with `aux_cat_cols` tap columns (the card's own where `dflash2.fc` is K-sharded), and K/V that
+/// also hold the `draft_rows` rows of a round.
+fn alloc_step_scratch(
+    sess: &Session,
+    ctx_rows: usize,
+    draft_rows: usize,
+    aux_cat_cols: usize,
+    hidden: usize,
+    kv_dim: usize,
+) -> Result<DrafterStepScratch<DeviceView>> {
+    let kv_bytes = ctx_rows.max(draft_rows) * kv_dim * 2;
+    let bytes = DrafterStepScratch {
+        ctx_cat: ctx_rows * aux_cat_cols * 2,
+        ctx_hidden: ctx_rows * hidden * 2,
+        k: kv_bytes,
+        v: kv_bytes,
+    };
+    bytes.try_map(|&len| Ok(DeviceView::of(Arc::new(sess.alloc_buffer(len)?))))
+}
+
 impl DFlash2CtxScratch {
     /// Allocates private DFlash2 context-KV tap & projection scratch sized for `max_tokens`,
-    /// sub-chunking `d_aux_cat`/`d_ctx_hidden`/`d_draft_{k,v}` to `ctx_chunk_cap` rows.
+    /// sub-chunking the buffers of `step` to `ctx_chunk_cap` rows.
     pub fn alloc(
         sess: &Session,
         shared: &DFlash2Shared,
@@ -299,10 +337,7 @@ impl DFlash2CtxScratch {
         }
         Ok(Self {
             d_aux_taps,
-            d_aux_cat: sess.alloc_buffer(chunk_cap * aux_cat_cols * 2)?,
-            d_ctx_hidden: sess.alloc_buffer(chunk_cap * h * 2)?,
-            d_draft_k: sess.alloc_buffer(chunk_cap * df_kv_dim * 2)?,
-            d_draft_v: sess.alloc_buffer(chunk_cap * df_kv_dim * 2)?,
+            step: alloc_step_scratch(sess, chunk_cap, 0, aux_cat_cols, h, df_kv_dim)?,
             d_rope_rows: shared.rope.alloc_step_rows(sess, chunk_cap)?,
             ctx_chunk_cap: chunk_cap,
         })
@@ -312,10 +347,7 @@ impl DFlash2CtxScratch {
     pub fn as_ref(&self) -> DFlash2CtxScratchRef<'_> {
         DFlash2CtxScratchRef {
             d_aux_taps: &self.d_aux_taps,
-            d_aux_cat: &self.d_aux_cat,
-            d_ctx_hidden: &self.d_ctx_hidden,
-            d_draft_k: &self.d_draft_k,
-            d_draft_v: &self.d_draft_v,
+            step: &self.step,
             d_rope_rows: &self.d_rope_rows,
             d_ctx_kv_all: None,
             ctx_chunk_cap: self.ctx_chunk_cap,
@@ -330,8 +362,9 @@ pub struct SharedDFlash2Engine {
 
     // Target hidden capture & context KV projection staging buffers (private to Main Path)
     pub d_aux_taps: Vec<DeviceBuffer>,
-    pub d_aux_cat: DeviceBuffer,
-    pub d_ctx_hidden: DeviceBuffer,
+    /// The buffers of one context commit or round: the engine's own (`init`) or a phase of the
+    /// target's scratch (`init_with_step_scratch`).
+    pub step: DrafterStepScratch<DeviceView>,
     pub d_ctx_kv_all: DeviceBuffer,
     pub ctx_chunk_cap: usize,
     /// The cos/sin rows of a context chunk and of a draft round (`DFlash2Rope::fill_step`).
@@ -365,8 +398,6 @@ pub struct SharedDFlash2Engine {
     pub d_draft_conv_gather: DeviceBuffer,
     pub d_draft_conv_out: DeviceBuffer,
     pub d_draft_q: DeviceBuffer,
-    pub d_draft_k: DeviceBuffer,
-    pub d_draft_v: DeviceBuffer,
     pub d_draft_attn_out: DeviceBuffer,
     pub d_draft_gate_up: DeviceBuffer,
     pub d_draft_mlp_mid: DeviceBuffer,
@@ -427,10 +458,7 @@ impl SharedDFlash2Engine {
     pub fn ctx_scratch_ref(&self) -> DFlash2CtxScratchRef<'_> {
         DFlash2CtxScratchRef {
             d_aux_taps: &self.d_aux_taps,
-            d_aux_cat: &self.d_aux_cat,
-            d_ctx_hidden: &self.d_ctx_hidden,
-            d_draft_k: &self.d_draft_k,
-            d_draft_v: &self.d_draft_v,
+            step: &self.step,
             d_rope_rows: &self.d_ctx_rope_rows,
             d_ctx_kv_all: Some(&self.d_ctx_kv_all),
             ctx_chunk_cap: self.ctx_chunk_cap,

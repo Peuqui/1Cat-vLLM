@@ -17,18 +17,19 @@ use onecat_ops::comm as ops_comm;
 use onecat_ops::linear as ops_linear;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmFp16MultiDesc,
-    OnecatGemmInt8Qpn8Desc, OnecatP2pArConvRmsNormDesc, OnecatPagedAttnDesc,
-    OnecatQkNormRopeKvDesc, OnecatSpecGroupedConvDesc, OnecatSpecPagedGqaDesc,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, KernelWorkspace, OnecatDtype,
+    OnecatGemmFp16MultiDesc, OnecatGemmInt8Qpn8Desc, OnecatP2pArConvRmsNormDesc,
+    OnecatPagedAttnDesc, OnecatQkNormRopeKvDesc, OnecatSpecGroupedConvDesc, OnecatSpecPagedGqaDesc,
     OnecatSpecRmsNormResDesc, OnecatStream, Session,
 };
+use onecat_plan::DraftRowProjection;
 
 use crate::blocks::dense_ops::{DenseLinearExCall, try_forward_dense_linear_ex};
 use crate::blocks::{UnifiedLmHead, VocabParallelEmbed, require_comm};
 use onecat_weights::LinearWeight;
 
 use super::draft_pass::DraftPass;
-use super::linear::{linear_forward_fast, linear_forward_m8_or_fast};
+use super::linear::linear_forward_fast;
 use super::{SharedDFlash2Engine, StepRope};
 
 /// Matches `v1.6.1` (`dflash2_fp16_m8_sm70.cu`): route small-batch long contexts (`> 16384`
@@ -79,7 +80,7 @@ impl SharedDFlash2Engine {
         vocab_embed: Option<&VocabParallelEmbed>,
         lm_head: &'a UnifiedLmHead,
         d_block_table: &'a DeviceBuffer,
-        d_workspace: &DeviceBuffer,
+        workspace: impl Into<KernelWorkspace>,
         eff_b: usize,
         active_k: usize,
         max_kv_len: i32,
@@ -93,7 +94,7 @@ impl SharedDFlash2Engine {
             comm,
             p2p_ll,
             d_block_table,
-            d_workspace,
+            workspace,
             eff_b,
             active_k,
             max_kv_len,
@@ -110,7 +111,7 @@ impl SharedDFlash2Engine {
     /// One DFlash2 layer (BF16-RNE residual + grouped conv + paged GQA + SwiGLU); leaves the next
     /// layer's (or the final) normed input in `d_draft_hidden` and the FP32 residual in
     /// `d_draft_residual`.
-    fn draft_layer(&self, p: &DraftPass<'_>, rope: StepRope, d: usize) -> Result<()> {
+    pub(super) fn draft_layer(&self, p: &DraftPass<'_>, rope: StepRope, d: usize) -> Result<()> {
         let sh = &self.shared;
         let l = &sh.layers[d];
         let &DraftPass {
@@ -147,6 +148,7 @@ impl SharedDFlash2Engine {
             sess,
             comm,
             p2p_ll,
+            DraftRowProjection::AttnConv,
             &l.attn_conv_proj,
             l.m8_attn_conv.as_ref(),
             num_tokens,
@@ -196,8 +198,8 @@ impl SharedDFlash2Engine {
 
         let qk_desc = OnecatQkNormRopeKvDesc {
             q: self.d_draft_q.as_mut_ptr(),
-            k: self.d_draft_k.as_mut_ptr(),
-            v: self.d_draft_v.as_ptr(),
+            k: self.step.k.as_mut_ptr(),
+            v: self.step.v.as_ptr(),
             q_norm_w: l.q_norm_w.as_ptr(),
             k_norm_w: l.k_norm_w.as_ptr(),
             cos_sin_cache: rope.cos_sin_cache.as_ptr(),
@@ -280,14 +282,14 @@ impl SharedDFlash2Engine {
         }
 
         // 2d. Range-preserving `o_proj` (alpha = 1/256 when FP16) + AllReduce + attn_conv.finish + norm.
-        let o_scaled = matches!(l.o_proj, LinearWeight::Fp16 { .. });
+        let o_scaled = l.o_proj.is_dense_fp16();
         let (attn_partial, attn_res_scale) = if o_scaled {
             (d_partial, DFLASH_SM70_WIDE_OUTPUT_SCALE)
         } else {
             (&self.d_draft_hidden, 1.0)
         };
-        linear_forward_m8_or_fast(
-            &l.o_proj,
+        l.o_proj.forward(
+            DraftRowProjection::O,
             l.m8_o.as_ref(),
             sess,
             DevicePtr::from_buf(&self.d_draft_attn_out),
@@ -381,6 +383,7 @@ impl SharedDFlash2Engine {
             sess,
             comm,
             p2p_ll,
+            DraftRowProjection::MlpConv,
             &l.mlp_conv_proj,
             l.m8_mlp_conv.as_ref(),
             num_tokens,
@@ -408,8 +411,8 @@ impl SharedDFlash2Engine {
             },
             stream,
         )?;
-        linear_forward_m8_or_fast(
-            &l.gate_up_proj,
+        l.gate_up_proj.forward(
+            DraftRowProjection::GateUp,
             l.m8_gate_up.as_ref(),
             sess,
             DevicePtr::from_buf(&self.d_draft_conv_out),
@@ -430,12 +433,12 @@ impl SharedDFlash2Engine {
                 num_tokens,
                 n_cols: sh.inter_local,
                 gate_up_scale: DFLASH_SM70_GATE_UP_INPUT_SCALE,
-                min_row_scale: ops_spec::SILU_PLAIN_ROW_SCALE,
+                min_row_scale: sh.host.mlp_down_row_scale_floor,
             },
             stream,
         )?;
-        linear_forward_m8_or_fast(
-            &l.down_proj,
+        l.down_proj.forward(
+            DraftRowProjection::Down,
             l.m8_down.as_ref(),
             sess,
             DevicePtr::from_buf(&self.d_draft_mlp_mid),
@@ -545,7 +548,7 @@ impl SharedDFlash2Engine {
         embed_tokens: DevicePtr,
         lm_head: &UnifiedLmHead,
         d_block_table: &DeviceBuffer,
-        d_workspace: &DeviceBuffer,
+        workspace: impl Into<KernelWorkspace>,
         eff_b: usize,
         active_k: usize,
         max_kv_len: i32,
@@ -559,7 +562,7 @@ impl SharedDFlash2Engine {
             None,
             lm_head,
             d_block_table,
-            d_workspace,
+            workspace,
             eff_b,
             active_k,
             max_kv_len,
@@ -583,8 +586,8 @@ impl SharedDFlash2Engine {
         {
             let outs_arr = [
                 DeviceMutPtr::from_buf(&self.d_draft_q),
-                DeviceMutPtr::from_buf(&self.d_draft_k),
-                DeviceMutPtr::from_buf(&self.d_draft_v),
+                self.step.k.mut_ptr(),
+                self.step.v.mut_ptr(),
             ];
             ops_linear::gemm_int8_qpn8_sm70(
                 &OnecatGemmInt8Qpn8Desc {
@@ -606,6 +609,7 @@ impl SharedDFlash2Engine {
             )?;
             return Ok(());
         }
+        let q_proj = l.q_proj.stored(DraftRowProjection::Q, num_tokens)?;
         if num_tokens <= 8
             && let (
                 LinearWeight::Fp16 {
@@ -623,7 +627,7 @@ impl SharedDFlash2Engine {
                     n: vn,
                     k: vk,
                 },
-            ) = (&l.q_proj, &l.k_proj, &l.v_proj)
+            ) = (q_proj, &l.k_proj, &l.v_proj)
             && *qk == *kk
             && *qk == *vk
             && (*qk % 64) == 0
@@ -634,8 +638,8 @@ impl SharedDFlash2Engine {
             let ws_arr = [*qw, *kw, *vw];
             let outs_arr = [
                 DeviceMutPtr::from_buf(&self.d_draft_q),
-                DeviceMutPtr::from_buf(&self.d_draft_k),
-                DeviceMutPtr::from_buf(&self.d_draft_v),
+                self.step.k.mut_ptr(),
+                self.step.v.mut_ptr(),
             ];
             let ns_arr = [*qn, *kn, *vn];
             ops_linear::gemm_fp16_multi5_sm70(
@@ -655,20 +659,14 @@ impl SharedDFlash2Engine {
             return Ok(());
         }
         if (16..=512).contains(&num_tokens) {
-            let ws = [&l.q_proj, &l.k_proj, &l.v_proj];
+            let ws = [q_proj, &l.k_proj, &l.v_proj];
             let outs = [
                 (
                     DeviceMutPtr::from_buf(&self.d_draft_q),
-                    l.q_proj.out_features(),
+                    q_proj.out_features(),
                 ),
-                (
-                    DeviceMutPtr::from_buf(&self.d_draft_k),
-                    l.k_proj.out_features(),
-                ),
-                (
-                    DeviceMutPtr::from_buf(&self.d_draft_v),
-                    l.v_proj.out_features(),
-                ),
+                (self.step.k.mut_ptr(), l.k_proj.out_features()),
+                (self.step.v.mut_ptr(), l.v_proj.out_features()),
             ];
             let (ran, _) = try_forward_dense_linear_ex(
                 sess,
@@ -692,7 +690,7 @@ impl SharedDFlash2Engine {
             }
         }
         linear_forward_fast(
-            &l.q_proj,
+            q_proj,
             sess,
             DevicePtr::from_buf(&self.d_draft_conv_out),
             DeviceMutPtr::from_buf(&self.d_draft_q),
@@ -706,7 +704,7 @@ impl SharedDFlash2Engine {
             &l.k_proj,
             sess,
             DevicePtr::from_buf(&self.d_draft_conv_out),
-            DeviceMutPtr::from_buf(&self.d_draft_k),
+            self.step.k.mut_ptr(),
             num_tokens,
             1.0,
             ws_ptr,
@@ -717,7 +715,7 @@ impl SharedDFlash2Engine {
             &l.v_proj,
             sess,
             DevicePtr::from_buf(&self.d_draft_conv_out),
-            DeviceMutPtr::from_buf(&self.d_draft_v),
+            self.step.v.mut_ptr(),
             num_tokens,
             1.0,
             ws_ptr,

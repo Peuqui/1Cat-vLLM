@@ -234,3 +234,17 @@ fn the_plan_of_a_pack_takes_only_projections_dense_in_every_layer() {
     assert_eq!(bytes([5; 6], [5, 4]), [5120, 0, 5120, 5120, 5120, 5120]);
     assert_eq!(bytes([5; 6], [0, 5]), [5120, 0, 5120, 5120, 5120, 5120]);
 }
+
+/// The engine resolves a projection by the names the planner reads it by.
+#[test]
+fn a_projection_is_named_after_its_layer_and_its_dense_tensor_reads_back() {
+    assert_eq!(Q.stem(3), "dflash2.layers.3.self_attn.q_proj");
+    assert_eq!(Down.fp16_tensor(0), "dflash2.layers.0.mlp.down_proj.weight");
+    for projection in DraftRowProjection::ALL {
+        let tensor = projection.fp16_tensor(4);
+        let part = tensor
+            .strip_prefix("dflash2.layers.4.")
+            .and_then(crate::spec_drafter::dense_part);
+        assert_eq!(part.and_then(DraftRowProjection::of_part), Some(projection));
+    }
+}

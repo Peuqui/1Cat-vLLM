@@ -4,19 +4,21 @@
 
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DevicePtr, Event, OnecatStream, PinnedBuf, Session};
-use onecat_plan::KvCodecKind;
+use onecat_ops::{DevicePtr, DeviceView, Event, OnecatStream, PinnedBuf, Session};
+use onecat_plan::{DraftRowProjection, DrafterStepScratch, KvCodecKind};
 use onecat_weights::WeightArena;
 use tracing::info;
 
 use onecat_weights::LinearWeight;
 
+use super::draft_row::DraftRowWeight;
 use super::linear::{pack_all_ctx_kv_qpn8, pack_m8_concat, pack_m8_single};
 use super::{
     DFLASH2_CTX_CHUNK_MAX, DFLASH2_MAX_TARGETS, DFlash2HostConfig, DFlash2LayerWeights,
-    DFlash2Meta, DFlash2Rope, DFlash2Shared, SharedDFlash2Engine, df_kv_buffer_layout,
+    DFlash2Meta, DFlash2Rope, DFlash2Shared, PackedM8Weight, SharedDFlash2Engine,
+    alloc_step_scratch, df_kv_buffer_layout,
 };
 
 impl SharedDFlash2Engine {
@@ -28,13 +30,34 @@ impl SharedDFlash2Engine {
         host: DFlash2HostConfig,
         stream: OnecatStream,
     ) -> Result<Self> {
-        let total_kv_blocks = host.total_kv_blocks;
-        let dummy_kv_block = host.dummy_kv_block;
-        let dummy_gdn_slot = host.dummy_gdn_slot;
-        let phys_dummy_gdn_slot = host.phys_dummy_gdn_slot;
-        let max_blocks_per_seq_cap = host.max_blocks_per_seq_cap;
         let mut engine = Self::init_without_kv(sess, arena, meta, host, stream)?;
-        engine.attach_kv_caches(
+        engine.attach_host_kv_caches(sess, stream)?;
+        Ok(engine)
+    }
+
+    /// `init` with the buffers of a commit and a round in memory of the caller's, which hold a
+    /// whole step of `host.max_step_tokens` rows. Nothing else may use that memory while a commit
+    /// or a round runs; between them the engine keeps nothing in it.
+    pub fn init_with_step_scratch(
+        sess: &Session,
+        arena: &WeightArena,
+        meta: &DFlash2Meta,
+        host: DFlash2HostConfig,
+        step: DrafterStepScratch<DeviceView>,
+        stream: OnecatStream,
+    ) -> Result<Self> {
+        let mut engine = Self::init_fixed(sess, arena, meta, host, stream, Some(step))?;
+        engine.attach_host_kv_caches(sess, stream)?;
+        Ok(engine)
+    }
+
+    /// `attach_kv_caches` with the sizes the host config already named.
+    fn attach_host_kv_caches(&mut self, sess: &Session, stream: OnecatStream) -> Result<()> {
+        let host = &self.shared.host;
+        let (total_kv_blocks, dummy_kv_block) = (host.total_kv_blocks, host.dummy_kv_block);
+        let (dummy_gdn_slot, phys_dummy_gdn_slot) = (host.dummy_gdn_slot, host.phys_dummy_gdn_slot);
+        let max_blocks_per_seq_cap = host.max_blocks_per_seq_cap;
+        self.attach_kv_caches(
             sess,
             total_kv_blocks,
             dummy_kv_block,
@@ -42,8 +65,7 @@ impl SharedDFlash2Engine {
             phys_dummy_gdn_slot,
             max_blocks_per_seq_cap,
             stream,
-        )?;
-        Ok(engine)
+        )
     }
 
     /// Phase 1 of two-phase "All-Fixed-First, Size-KV-Last" initialization: allocates ALL fixed
@@ -54,8 +76,21 @@ impl SharedDFlash2Engine {
         sess: &Session,
         arena: &WeightArena,
         meta: &DFlash2Meta,
+        host: DFlash2HostConfig,
+        stream: OnecatStream,
+    ) -> Result<Self> {
+        Self::init_fixed(sess, arena, meta, host, stream, None)
+    }
+
+    /// `init_without_kv` with the buffers of a commit and a round in the caller's `step` or in
+    /// the engine's own memory.
+    fn init_fixed(
+        sess: &Session,
+        arena: &WeightArena,
+        meta: &DFlash2Meta,
         mut host: DFlash2HostConfig,
         stream: OnecatStream,
+        step: Option<DrafterStepScratch<DeviceView>>,
     ) -> Result<Self> {
         // Apply the canonical architecture-level draft KV codec policy (`Tq4Nc -> Int8PerTokenHead`).
         host.kv_codec = onecat_plan::resolve_dflash2_draft_kv_codec(host.kv_codec, true, false);
@@ -130,22 +165,24 @@ impl SharedDFlash2Engine {
         } else {
             None
         };
+        let k1 = df_steps + 1;
+        let max_df_toks = df_max_batch * k1;
         let mut conv_proj_sharded_count = 0usize;
         let mut conv_proj_full_count = 0usize;
 
         let mut df_layers = Vec::with_capacity(df_num_layers);
         for d in 0..df_num_layers {
             let p = format!("dflash2.layers.{d}");
-            let q_proj = LinearWeight::resolve(arena, &format!("{p}.self_attn.q_proj"))?;
+            let draft_row =
+                |projection: DraftRowProjection| LinearWeight::resolve(arena, &projection.stem(d));
+            let q_proj = draft_row(DraftRowProjection::Q)?;
             let k_proj = LinearWeight::resolve(arena, &format!("{p}.self_attn.k_proj"))?;
             let v_proj = LinearWeight::resolve(arena, &format!("{p}.self_attn.v_proj"))?;
-            let o_proj = LinearWeight::resolve(arena, &format!("{p}.self_attn.o_proj"))?;
-            let attn_conv_proj =
-                LinearWeight::resolve(arena, &format!("{p}.attention_conv.kernel_projection"))?;
-            let mlp_conv_proj =
-                LinearWeight::resolve(arena, &format!("{p}.mlp_conv.kernel_projection"))?;
-            let gate_up_proj = LinearWeight::resolve(arena, &format!("{p}.mlp.gate_up_proj"))?;
-            let down_proj = LinearWeight::resolve(arena, &format!("{p}.mlp.down_proj"))?;
+            let o_proj = draft_row(DraftRowProjection::O)?;
+            let attn_conv_proj = draft_row(DraftRowProjection::AttnConv)?;
+            let mlp_conv_proj = draft_row(DraftRowProjection::MlpConv)?;
+            let gate_up_proj = draft_row(DraftRowProjection::GateUp)?;
+            let down_proj = draft_row(DraftRowProjection::Down)?;
 
             for cp in [&attn_conv_proj, &mlp_conv_proj] {
                 let n = cp.out_features();
@@ -198,6 +235,17 @@ impl SharedDFlash2Engine {
             let m8_gate_up = pack_m8_single(sess, &gate_up_proj, stream)?;
             let m8_down = pack_m8_single(sess, &down_proj, stream)?;
 
+            // What the card holds of each besides its INT8 copy (`DraftRowWeight::bind`).
+            let bind = |projection, stored, copy: &Option<PackedM8Weight>| {
+                DraftRowWeight::bind(arena, projection, d, stored, copy.as_ref(), max_df_toks)
+            };
+            let q_proj = bind(DraftRowProjection::Q, q_proj, &m8_qkv)?;
+            let o_proj = bind(DraftRowProjection::O, o_proj, &m8_o)?;
+            let attn_conv_proj = bind(DraftRowProjection::AttnConv, attn_conv_proj, &m8_attn_conv)?;
+            let mlp_conv_proj = bind(DraftRowProjection::MlpConv, mlp_conv_proj, &m8_mlp_conv)?;
+            let gate_up_proj = bind(DraftRowProjection::GateUp, gate_up_proj, &m8_gate_up)?;
+            let down_proj = bind(DraftRowProjection::Down, down_proj, &m8_down)?;
+
             df_layers.push(DFlash2LayerWeights {
                 input_layernorm: DevicePtr::from_raw(
                     arena.get(&format!("{p}.input_layernorm.weight"))?.1,
@@ -247,27 +295,33 @@ impl SharedDFlash2Engine {
 
         let rope_theta = meta.rope_theta.unwrap_or(host.rope_theta);
 
-        let mut d_aux_taps = Vec::with_capacity(target_layer_ids.len());
-        for _ in 0..target_layer_ids.len() {
+        let own_taps = if host.external_aux_taps {
+            0
+        } else {
+            target_layer_ids.len()
+        };
+        let mut d_aux_taps = Vec::with_capacity(own_taps);
+        for _ in 0..own_taps {
             d_aux_taps.push(sess.alloc_buffer(host.max_step_tokens * (df_hidden as usize) * 2)?);
         }
-        // R3: sub-chunk `d_aux_cat` / `d_ctx_hidden` to <= 512 tokens (-252 MiB VRAM on H=6144).
-        let ctx_chunk_cap = host.max_step_tokens.clamp(1, DFLASH2_CTX_CHUNK_MAX);
-        let aux_cat_cols = if fc_is_k_sharded {
-            fc.in_features() as usize
+        // R3: the engine's own scratch holds one pass of <= 512 rows (-252 MiB VRAM on H=6144); the
+        // caller's holds a whole step.
+        let ctx_chunk_cap = if step.is_some() {
+            host.max_step_tokens.max(1)
         } else {
-            target_layer_ids.len() * (df_hidden as usize)
+            host.max_step_tokens.clamp(1, DFLASH2_CTX_CHUNK_MAX)
         };
-        let d_aux_cat = sess.alloc_buffer(ctx_chunk_cap * aux_cat_cols * 2)?;
-        let d_ctx_hidden = sess.alloc_buffer(ctx_chunk_cap * (df_hidden as usize) * 2)?;
-
-        let k1 = df_steps + 1;
-        let max_df_toks = df_max_batch * k1;
+        // Rows of the longest step: a prefill lane's own scratch may sub-chunk wider than the main
+        // path, a caller's scratch holds `ctx_chunk_cap` rows.
+        let longest_step = if step.is_some() {
+            ctx_chunk_cap
+        } else {
+            DFLASH2_CTX_CHUNK_MAX
+        };
         let rope = DFlash2Rope::init(
             sess,
             host.max_pos,
-            // A prefill lane's scratch may sub-chunk wider than the main path.
-            DFLASH2_CTX_CHUNK_MAX.max(max_df_toks),
+            longest_step.max(max_df_toks),
             df_head_dim,
             rope_theta,
             stream,
@@ -278,6 +332,40 @@ impl SharedDFlash2Engine {
         let attn_split_counter_slots = i32::try_from(df_max_batch)? * df_local_q;
         let df_q_dim = (df_local_q * df_head_dim) as usize;
         let df_kv_dim = (df_local_kv * df_head_dim) as usize;
+        let step = match step {
+            Some(step) => {
+                ensure!(
+                    !fc_is_k_sharded && max_df_toks <= ctx_chunk_cap,
+                    "a caller's scratch holds the taps of whole rows and rounds no longer than a \
+                     step: dflash2.fc is K-sharded ({fc_is_k_sharded}) or a round has \
+                     {max_df_toks} rows, a step {ctx_chunk_cap}"
+                );
+                let taps = target_layer_ids.len();
+                let needed =
+                    DrafterStepScratch::new(ctx_chunk_cap, taps, df_hidden as usize, df_kv_dim);
+                let given = step.try_map(|view| anyhow::Ok(view.len()))?;
+                ensure!(
+                    given == needed,
+                    "the drafter works in {needed:?} bytes, its caller gave {given:?}"
+                );
+                step
+            }
+            None => {
+                let aux_cat_cols = if fc_is_k_sharded {
+                    fc.in_features() as usize
+                } else {
+                    target_layer_ids.len() * (df_hidden as usize)
+                };
+                alloc_step_scratch(
+                    sess,
+                    ctx_chunk_cap,
+                    max_df_toks,
+                    aux_cat_cols,
+                    df_hidden as usize,
+                    df_kv_dim,
+                )?
+            }
+        };
         let df_conv_delta_cols = expected_conv_n as usize;
         let df_conv_local_cols = if conv_proj_is_n_sharded {
             df_conv_delta_cols / tp_size
@@ -312,7 +400,8 @@ impl SharedDFlash2Engine {
         let m8_all_ctx_kv = if matches!(
             host.kv_codec,
             KvCodecKind::Fp16 | KvCodecKind::Int8PerTokenHead | KvCodecKind::Fp8E4m3
-        ) && (df_head_dim == 64 || df_head_dim == 128)
+        ) && onecat_plan::ALL_LAYER_CTX_KV_HEAD_DIMS
+            .contains(&(df_head_dim as usize))
             && (df_hidden % 128) == 0
             && total_ctx_kv_n.is_multiple_of(32)
         {
@@ -327,7 +416,6 @@ impl SharedDFlash2Engine {
         })?;
 
         let kv_codec = host.kv_codec.to_ffi();
-        let kv_scratch_rows = ctx_chunk_cap.max(max_df_toks);
         let is_rank0 = host.rank == 0;
         let shared = Arc::new(DFlash2Shared {
             host,
@@ -395,8 +483,7 @@ impl SharedDFlash2Engine {
         Ok(Self {
             shared,
             d_aux_taps,
-            d_aux_cat,
-            d_ctx_hidden,
+            step,
             d_ctx_kv_all,
             ctx_chunk_cap,
             d_ctx_rope_rows,
@@ -432,8 +519,6 @@ impl SharedDFlash2Engine {
             })?,
             d_draft_conv_out: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 2)?,
             d_draft_q: sess.alloc_buffer(max_df_toks * df_q_dim * 2)?,
-            d_draft_k: sess.alloc_buffer(kv_scratch_rows * df_kv_dim * 2)?,
-            d_draft_v: sess.alloc_buffer(kv_scratch_rows * df_kv_dim * 2)?,
             d_draft_attn_out: sess.alloc_buffer(max_df_toks * df_q_dim * 2)?,
             d_draft_gate_up: sess.alloc_buffer(max_df_toks * 2 * (df_inter_local as usize) * 2)?,
             d_draft_mlp_mid: sess.alloc_buffer(max_df_toks * (df_inter_local as usize) * 2)?,

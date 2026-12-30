@@ -422,6 +422,16 @@ impl DraftRowProjection {
         }
     }
 
+    /// Name of the projection of layer `layer` in the pack, without the suffix of its tensors.
+    pub fn stem(self, layer: usize) -> String {
+        format!("{DRAFTER_LAYER_PREFIX}{layer}.{}", self.part())
+    }
+
+    /// The tensor of the projection when the pack stores it as dense FP16.
+    pub fn fp16_tensor(self, layer: usize) -> String {
+        format!("{}{DENSE_WEIGHT_SUFFIX}", self.stem(layer))
+    }
+
     /// The projection named `part` inside a layer (`self_attn.q_proj`).
     pub(crate) fn of_part(part: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.part() == part)

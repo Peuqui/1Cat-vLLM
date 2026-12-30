@@ -57,6 +57,12 @@ impl DFlash2Rope {
         })
     }
 
+    /// Bytes the drafter itself holds on the card for the rows: the row numbers.
+    #[cfg(test)]
+    pub(super) fn device_bytes(&self) -> usize {
+        self.row_numbers.len()
+    }
+
     /// A buffer for the rows of steps of up to `rows` positions.
     pub(crate) fn alloc_step_rows(&self, sess: &Session, rows: usize) -> Result<DeviceBuffer> {
         ensure!(

@@ -462,6 +462,8 @@ impl GlmLoopRank {
                     target_layer_ids: None,
                     mask_token_id: None,
                     draft_head_mode: DFlash2DraftHeadMode::QpnOrCertify,
+                    external_aux_taps: false,
+                    mlp_down_row_scale_floor: model_cfg.family.dflash2_mlp_down_row_scale_floor(),
                 },
                 stream,
             )?;

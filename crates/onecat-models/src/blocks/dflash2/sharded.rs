@@ -12,20 +12,21 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, GraphCache, OnecatCommRmsNormDesc,
-    OnecatConcat5WayDesc, OnecatDtype, OnecatGemmInt8Qpn8Desc, OnecatKvCodec, OnecatSliceCopyDesc,
-    OnecatSpecCtxKvWriteDesc, OnecatSpecRmsNormResDesc, OnecatStream, P2pLlHandle, Session,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, GraphCache, KernelWorkspace,
+    OnecatCommRmsNormDesc, OnecatConcat5WayDesc, OnecatDtype, OnecatGemmInt8Qpn8Desc,
+    OnecatKvCodec, OnecatSliceCopyDesc, OnecatSpecCtxKvWriteDesc, OnecatSpecRmsNormResDesc,
+    OnecatStream, P2pLlHandle, Session,
 };
+use onecat_plan::DraftRowProjection;
 
 use crate::blocks::{UnifiedLmHead, VocabParallelEmbed, require_comm};
 use crate::{MTP_DRAFT_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, spec_graph_key};
-use onecat_weights::LinearWeight;
 
 use super::ctx_kv::dflash2_allow_qpn8_ctx_gemm;
 use super::linear::linear_forward_m8_or_fast;
 use super::{
-    DFlash2CtxScratchRef, DFlash2RoundLayout, DFlash2Shared, PackedM8Weight, SharedDFlash2Engine,
-    StepRope,
+    DFlash2CtxScratchRef, DFlash2RoundLayout, DFlash2Shared, DraftRowWeight, PackedM8Weight,
+    SharedDFlash2Engine, StepRope,
 };
 
 /// Looks up DFlash2 draft query token embeddings, transparently handling both TP vocab-sharded
@@ -138,7 +139,8 @@ impl SharedDFlash2Engine {
         sess: &Session,
         comm: Option<&Comm>,
         p2p_ll: Option<&P2pLlHandle>,
-        proj: &LinearWeight,
+        projection: DraftRowProjection,
+        weight: &DraftRowWeight,
         packed: Option<&PackedM8Weight>,
         num_tokens: i32,
         ws_ptr: DeviceMutPtr,
@@ -148,8 +150,8 @@ impl SharedDFlash2Engine {
         let sh = &self.shared;
         let tp = sh.host.tp_size;
         if !sh.conv_proj_is_n_sharded || tp <= 1 {
-            return linear_forward_m8_or_fast(
-                proj,
+            return weight.forward(
+                projection,
                 packed,
                 sess,
                 DevicePtr::from_buf(&self.d_draft_hidden),
@@ -162,11 +164,11 @@ impl SharedDFlash2Engine {
             );
         }
 
-        let n_local = proj.out_features();
-        let full_n = n_local * (tp as i32);
+        let full_n = 2 * sh.conv_taps * sh.conv_num_groups;
+        let n_local = full_n / (tp as i32);
         let count = (num_tokens as usize) * (n_local as usize);
-        linear_forward_m8_or_fast(
-            proj,
+        weight.forward(
+            projection,
             packed,
             sess,
             DevicePtr::from_buf(&self.d_draft_hidden),
@@ -242,7 +244,7 @@ impl SharedDFlash2Engine {
         vocab_embed: Option<&VocabParallelEmbed>,
         lm_head: &UnifiedLmHead,
         d_block_table: &DeviceBuffer,
-        d_workspace: &DeviceBuffer,
+        workspace: impl Into<KernelWorkspace>,
         eff_b: usize,
         active_k: usize,
         max_kv_len: i32,
@@ -256,7 +258,7 @@ impl SharedDFlash2Engine {
             vocab_embed,
             lm_head,
             d_block_table,
-            d_workspace,
+            workspace,
             eff_b,
             active_k,
             max_kv_len,
@@ -417,6 +419,7 @@ impl DFlash2Shared {
         &self,
         sess: &Session,
         comm: Option<&Comm>,
+        taps: &[DevicePtr],
         scratch: &DFlash2CtxScratchRef<'_>,
         cur_toks: usize,
         tap_byte_off: usize,
@@ -426,20 +429,20 @@ impl DFlash2Shared {
     ) -> Result<()> {
         let h = self.hidden_size;
         let cur_toks_i32 = cur_toks as i32;
-        let num_targets = scratch.d_aux_taps.len();
+        let num_targets = taps.len();
         if self.fc_is_k_sharded {
             let k_local = self.fc.in_features();
             let my_start = (self.host.rank as i32) * k_local;
             let my_end = my_start + k_local;
-            for (slot, tap) in scratch.d_aux_taps.iter().enumerate() {
+            for (slot, tap) in taps.iter().enumerate() {
                 let tap_start = (slot as i32) * h;
                 let lo = tap_start.max(my_start);
                 let hi = (tap_start + h).min(my_end);
                 if lo < hi {
                     ops_tensor::tensor_slice_copy_fp16(
                         &OnecatSliceCopyDesc {
-                            src: DevicePtr::from_buf_offset(tap, tap_byte_off).as_ptr(),
-                            dst: scratch.d_aux_cat.as_mut_ptr(),
+                            src: tap.byte_add(tap_byte_off).as_ptr(),
+                            dst: scratch.step.ctx_cat.as_mut_ptr(),
                             num_rows: cur_toks_i32,
                             copy_cols: hi - lo,
                             src_stride: h,
@@ -454,12 +457,12 @@ impl DFlash2Shared {
         } else if num_targets == 5 {
             ops_tensor::concat_5way_fp16(
                 &OnecatConcat5WayDesc {
-                    src0: DevicePtr::from_buf_offset(&scratch.d_aux_taps[0], tap_byte_off).as_ptr(),
-                    src1: DevicePtr::from_buf_offset(&scratch.d_aux_taps[1], tap_byte_off).as_ptr(),
-                    src2: DevicePtr::from_buf_offset(&scratch.d_aux_taps[2], tap_byte_off).as_ptr(),
-                    src3: DevicePtr::from_buf_offset(&scratch.d_aux_taps[3], tap_byte_off).as_ptr(),
-                    src4: DevicePtr::from_buf_offset(&scratch.d_aux_taps[4], tap_byte_off).as_ptr(),
-                    dst: scratch.d_aux_cat.as_mut_ptr(),
+                    src0: taps[0].byte_add(tap_byte_off).as_ptr(),
+                    src1: taps[1].byte_add(tap_byte_off).as_ptr(),
+                    src2: taps[2].byte_add(tap_byte_off).as_ptr(),
+                    src3: taps[3].byte_add(tap_byte_off).as_ptr(),
+                    src4: taps[4].byte_add(tap_byte_off).as_ptr(),
+                    dst: scratch.step.ctx_cat.as_mut_ptr(),
                     num_rows: cur_toks_i32,
                     cols_per_src: h,
                 },
@@ -467,11 +470,11 @@ impl DFlash2Shared {
             )?;
         } else {
             let dst_stride = (num_targets as i32) * h;
-            for (slot, tap) in scratch.d_aux_taps.iter().enumerate() {
+            for (slot, tap) in taps.iter().enumerate() {
                 ops_tensor::tensor_slice_copy_fp16(
                     &OnecatSliceCopyDesc {
-                        src: DevicePtr::from_buf_offset(tap, tap_byte_off).as_ptr(),
-                        dst: scratch.d_aux_cat.as_mut_ptr(),
+                        src: tap.byte_add(tap_byte_off).as_ptr(),
+                        dst: scratch.step.ctx_cat.as_mut_ptr(),
                         num_rows: cur_toks_i32,
                         copy_cols: h,
                         src_stride: h,
@@ -493,8 +496,8 @@ impl DFlash2Shared {
             &self.fc,
             m8_fc,
             sess,
-            DevicePtr::from_buf(scratch.d_aux_cat),
-            DeviceMutPtr::from_buf(scratch.d_ctx_hidden),
+            scratch.step.ctx_cat.ptr(),
+            scratch.step.ctx_hidden.mut_ptr(),
             cur_toks_i32,
             1.0,
             ws_ptr,
@@ -508,16 +511,13 @@ impl DFlash2Shared {
                 && (comm_ref.world_size() == 2 || comm_ref.world_size() == 4)
                 && cur_toks_i32 <= 64
                 && (h & 15) == 0
-                && ((DevicePtr::from_buf(scratch.d_ctx_hidden).as_u64()
-                    | self.hidden_norm.as_u64())
-                    & 15)
-                    == 0
+                && ((scratch.step.ctx_hidden.ptr().as_u64() | self.hidden_norm.as_u64()) & 15) == 0
                 && cur_toks * (h as usize) <= 1_310_720;
             if can_1stage {
                 return ops_comm::push_1stage_rms_norm_fp16(
                     comm_ref,
                     &OnecatCommRmsNormDesc {
-                        hidden_inout: scratch.d_ctx_hidden.as_mut_ptr(),
+                        hidden_inout: scratch.step.ctx_hidden.as_mut_ptr(),
                         residual_inout: ptr::null_mut(),
                         norm_weight: self.hidden_norm.as_ptr(),
                         k16_output: ptr::null_mut(),
@@ -532,8 +532,8 @@ impl DFlash2Shared {
             }
             ops_comm::all_reduce(
                 comm_ref,
-                DevicePtr::from_buf(scratch.d_ctx_hidden),
-                DeviceMutPtr::from_buf(scratch.d_ctx_hidden),
+                scratch.step.ctx_hidden.ptr(),
+                scratch.step.ctx_hidden.mut_ptr(),
                 cur_toks * (h as usize),
                 OnecatDtype::ONECAT_DTYPE_FP16,
                 stream,
@@ -541,10 +541,10 @@ impl DFlash2Shared {
         }
         ops_spec::spec_rmsnorm_f32_res(
             &OnecatSpecRmsNormResDesc {
-                x: scratch.d_ctx_hidden.as_ptr(),
+                x: scratch.step.ctx_hidden.as_ptr(),
                 residual_f32: ptr::null_mut(),
                 weight: self.hidden_norm.as_ptr(),
-                out: scratch.d_ctx_hidden.as_mut_ptr(),
+                out: scratch.step.ctx_hidden.as_mut_ptr(),
                 num_tokens: cur_toks_i32,
                 hidden_size: h,
                 eps: self.host.rms_eps,
@@ -558,7 +558,7 @@ impl DFlash2Shared {
     pub(super) fn project_all_ctx_kv_gemm(
         &self,
         pw: &super::PackedM8Weight,
-        d_ctx_hidden: &DeviceBuffer,
+        ctx_hidden: DevicePtr,
         d_ctx_kv_all: &DeviceBuffer,
         cur_toks_i32: i32,
         stream: OnecatStream,
@@ -567,7 +567,7 @@ impl DFlash2Shared {
         let ns_arr = [pw.n];
         ops_linear::gemm_int8_qpn8_sm70(
             &OnecatGemmInt8Qpn8Desc {
-                a: d_ctx_hidden.as_ptr(),
+                a: ctx_hidden.as_ptr(),
                 codes: pw.codes.as_ptr(),
                 scales_f16: pw.scales_f16.as_ptr(),
                 outputs: DeviceMutPtr::slice_as_raw_ptrs(&outs_arr),

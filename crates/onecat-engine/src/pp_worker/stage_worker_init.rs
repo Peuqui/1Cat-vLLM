@@ -285,7 +285,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     let draft_loaded = if let Some(draft_dir) = draft_dir
         && let Some(spec) = runner.speculator()
     {
-        match spec.load_draft(sess, tp_comm, draft_dir, config.loader_threads) {
+        match spec.load_draft(sess, tp_comm, draft_dir, config.loader_threads, host_shared) {
             Ok(loaded) => Ok(loaded),
             Err(e) => {
                 graph_abort.store(true, Ordering::Release);

@@ -158,7 +158,10 @@ fn loader_keeps_the_marked_tensor_in_host_ram_and_the_rest_in_vram() -> Result<(
         host_resident: vec![embed_name.to_string()],
         ..LoadOptions::default()
     };
-    let host = WeightArena::load_rank(&sess, None, &pack.dir, 0, 1, &host_opts)?;
+    let mut host = WeightArena::load_rank(&sess, None, &pack.dir, 0, 1, &host_opts)?;
+    assert!(host.is_host_resident(embed_name));
+    assert!(!host.is_host_resident("post.weight"));
+    assert!(!plain.is_host_resident(embed_name));
 
     // The VRAM arena is smaller by exactly the tensor's aligned span.
     let span = align_up(pack.embed.len() as u64, ONECW_TENSOR_ALIGN);
@@ -181,6 +184,14 @@ fn loader_keeps_the_marked_tensor_in_host_ram_and_the_rest_in_vram() -> Result<(
     let from_vram = gather_rows(&sess, DevicePtr::from_raw(vram_ptr), VOCAB)?;
     assert_eq!(from_host, pack.embed);
     assert_eq!(from_host, from_vram);
+
+    // A tensor on the card cannot be given up; a host-resident one is gone afterwards.
+    assert!(host.release_host_resident("post.weight").is_err());
+    assert!(host.get("post.weight").is_ok());
+    host.release_host_resident(embed_name)?;
+    assert!(!host.is_host_resident(embed_name));
+    assert!(host.get(embed_name).is_err());
+    assert!(host.release_host_resident(embed_name).is_err());
     Ok(())
 }
 

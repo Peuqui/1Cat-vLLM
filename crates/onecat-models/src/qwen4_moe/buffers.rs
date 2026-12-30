@@ -265,7 +265,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
             {
                 return None;
             }
-            super::dflash2_ring::Layout::new(
+            super::dflash2_ring::Layout::holding_saved_state(
                 *m.get(10)?,
                 block_size as usize,
                 spec_rbuf_nmax + phys_gdn_slots + 1 + budget.prefix_gdn_slots,

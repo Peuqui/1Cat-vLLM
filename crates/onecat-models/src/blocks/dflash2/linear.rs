@@ -12,33 +12,21 @@ use onecat_ops::{
     DeviceMutPtr, DevicePtr, OnecatGemmFp16Desc, OnecatGemmFp16HmmaDesc, OnecatGemmInt8Qpn8Desc,
     OnecatStream, Session,
 };
+use onecat_plan::{qpn8_copy_bytes, qpn8_serves};
 use onecat_weights::LinearWeight;
 
 use super::{DFlash2LayerWeights, PackedM8Weight};
-
-/// Rows up to which the INT8 (QPN8) GEMM serves a projection of any width.
-const QPN8_ROWS: i32 = 40;
-/// Rows up to which it serves a projection with a side of at least `QPN8_WIDE_SIDE`.
-const QPN8_WIDE_ROWS: i32 = 128;
-const QPN8_WIDE_SIDE: i32 = 4096;
-
-/// Whether a GEMM of `rows` rows goes through the INT8 (QPN8) copy of a projection when the copy
-/// exists. `wide_side` is what the caller counts as the width: the larger of outputs and inputs
-/// for the draft rows, the outputs alone for the per-layer context K/V.
-pub(super) fn qpn8_serves(rows: i32, wide_side: i32) -> bool {
-    rows <= QPN8_ROWS || (rows <= QPN8_WIDE_ROWS && wide_side >= QPN8_WIDE_SIDE)
-}
 
 impl PackedM8Weight {
     /// Whether a GEMM of `rows` draft rows goes through this copy: past the rows it serves for
     /// every shape, one wide dimension of the projection (outputs or inputs) is enough.
     pub(super) fn serves(&self, rows: i32) -> bool {
-        rows > 0 && qpn8_serves(rows, self.n.max(self.k))
+        rows > 0 && qpn8_serves(rows as usize, self.n.max(self.k) as usize)
     }
 }
 
 /// `c = alpha * a * W^T` for `m` rows through the INT8 copy `pw` of `W`.
-fn gemm_m8(
+pub(super) fn gemm_m8(
     pw: &PackedM8Weight,
     a: DevicePtr,
     c: DeviceMutPtr,
@@ -127,13 +115,17 @@ pub fn pack_m8_concat(
     k: i32,
     stream: OnecatStream,
 ) -> Result<Option<PackedM8Weight>> {
-    if slices.is_empty() || slices.len() > 5 || k <= 0 || (k % 128) != 0 {
+    if slices.is_empty() || slices.len() > 5 || k <= 0 {
         return Ok(None);
     }
     let total_n: i32 = slices.iter().map(|&(_, n)| n).sum();
-    if total_n <= 0 || (total_n % 32) != 0 {
+    if total_n <= 0 {
         return Ok(None);
     }
+    // The shapes that have a copy and its sizes are the planner's, which budgets the copies.
+    let Some(copy) = qpn8_copy_bytes(total_n as usize, k as usize) else {
+        return Ok(None);
+    };
     let count = slices.len();
     let mut srcs = [DevicePtr::null(); 5];
     let mut ns = [0i32; 5];
@@ -141,8 +133,8 @@ pub fn pack_m8_concat(
         srcs[i] = p;
         ns[i] = n;
     }
-    let codes = sess.alloc_buffer((total_n as usize) * (k as usize))?;
-    let scales_f16 = sess.alloc_buffer(((k / 128) as usize) * (total_n as usize) * 2)?;
+    let codes = sess.alloc_buffer(copy.codes as usize)?;
+    let scales_f16 = sess.alloc_buffer(copy.scales as usize)?;
     ops_linear::int8_qpn8_quant_pack_fp16(
         &srcs[..count],
         &ns[..count],
@@ -253,26 +245,4 @@ pub(in crate::blocks) fn linear_forward_fast(
         ws_bytes,
         stream,
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::qpn8_serves;
-
-    #[test]
-    fn qpn8_serves_forty_rows_of_any_width_and_128_of_a_wide_projection() {
-        for wide_side in [32, 4095, 4096, 12288] {
-            for rows in 1..=40 {
-                assert!(qpn8_serves(rows, wide_side), "{rows} x {wide_side}");
-            }
-            for rows in 41..=128 {
-                assert_eq!(
-                    qpn8_serves(rows, wide_side),
-                    wide_side >= 4096,
-                    "{rows} x {wide_side}"
-                );
-            }
-            assert!(!qpn8_serves(129, wide_side), "129 x {wide_side}");
-        }
-    }
 }

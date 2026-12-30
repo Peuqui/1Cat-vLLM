@@ -4,75 +4,37 @@
 use crate::{MtpRoundInput, StepInput};
 use anyhow::{Result, ensure};
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, PinnedBuf, Session};
+use onecat_plan::DraftRingLayout;
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Layout {
-    pub window: usize,
-    page: usize,
-    pages: usize,
-    slots: usize,
-}
+/// Page layout of the draft ring (`onecat_plan::DraftRingLayout`, shared with the planner).
+pub(super) type Layout = DraftRingLayout;
 
-impl Layout {
-    pub fn new(window: i32, page: usize, slots: usize, k: usize) -> Option<Self> {
-        if window <= 0 || page == 0 || slots == 0 || k >= page {
-            return None;
+/// Token slots of a prefill chunk: only the last ring of positions of each sequence is written.
+fn prefill_slots(
+    layout: Layout,
+    input: &StepInput,
+    pool: &crate::blocks::HybridGdnPool,
+    active: usize,
+    slots: &mut [i32],
+) -> Result<()> {
+    slots.fill(-1);
+    for i in 0..input.num_seqs as usize {
+        let slot = active_slot(input, i, pool, active)?;
+        let start = input.query_start_loc[i] as usize;
+        let end = input.query_start_loc[i + 1] as usize;
+        let len = input.seq_lens[i] as usize;
+        ensure!(
+            slot < layout.slots && start <= end && end <= slots.len() && len >= end - start,
+            "invalid draft prefill range"
+        );
+        // Never let multiple CTAs race for the same slot in a long chunk. All pages, not only the
+        // window: a snapshot up to `spare` tokens back from the end needs the older ones.
+        let count = (end - start).min(layout.pages * layout.page);
+        for (j, x) in slots[end - count..end].iter_mut().enumerate() {
+            *x = layout.token(slot, len - count + j);
         }
-        let pages = onecat_plan::dflash2_ring_pages(window as usize, k, page);
-        let blocks = pages.checked_mul(slots)?.checked_add(1)?;
-        if blocks.checked_mul(page)? > i32::MAX as usize {
-            return None;
-        }
-        Some(Self {
-            window: window as usize,
-            page,
-            pages,
-            slots,
-        })
     }
-    /// Tokens the ring keeps beyond one window.
-    pub fn spare(self) -> usize {
-        self.pages * self.page - self.window
-    }
-    pub fn blocks(self) -> usize {
-        self.pages * self.slots + 1
-    }
-    fn block(self, slot: usize, logical: usize) -> i32 {
-        (slot * self.pages + logical % self.pages) as i32
-    }
-    fn token(self, slot: usize, p: usize) -> i32 {
-        self.block(slot, p / self.page) * self.page as i32 + (p % self.page) as i32
-    }
-    fn dummy(self) -> i32 {
-        (self.blocks() - 1) as i32
-    }
-
-    fn prefill(
-        self,
-        input: &StepInput,
-        pool: &crate::blocks::HybridGdnPool,
-        active: usize,
-        slots: &mut [i32],
-    ) -> Result<()> {
-        slots.fill(-1);
-        for i in 0..input.num_seqs as usize {
-            let slot = active_slot(input, i, pool, active)?;
-            let start = input.query_start_loc[i] as usize;
-            let end = input.query_start_loc[i + 1] as usize;
-            let len = input.seq_lens[i] as usize;
-            ensure!(
-                slot < self.slots && start <= end && end <= slots.len() && len >= end - start,
-                "invalid draft prefill range"
-            );
-            // Never let multiple CTAs race for the same slot in a long chunk. All pages, not only the
-            // window: a snapshot up to `spare` tokens back from the end needs the older ones.
-            let count = (end - start).min(self.pages * self.page);
-            for (j, x) in slots[end - count..end].iter_mut().enumerate() {
-                *x = self.token(slot, len - count + j);
-            }
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 pub(super) struct Ring {
@@ -112,7 +74,7 @@ impl Ring {
         stream: OnecatStream,
     ) -> Result<DevicePtr> {
         let host = &mut self.prefill_host[..input.num_tokens as usize];
-        self.layout.prefill(input, pool, active, host)?;
+        prefill_slots(self.layout, input, pool, active, host)?;
         self.prefill_device.copy_from_host_slice(host, stream)?;
         Ok(DevicePtr::from_buf(&self.prefill_device))
     }
@@ -339,7 +301,9 @@ mod tests {
         let past = onecat_plan::ModelFamily::Qwen4Moe.max_rows_after_saved_state(None);
         for (window, page) in [(2048, 16), (2050, 16), (2048, 64), (512, 32)] {
             for k in 1..=8 {
-                let spare = Layout::new(window, page, 1, k).unwrap().spare();
+                let spare = Layout::holding_saved_state(window, page, 1, k)
+                    .unwrap()
+                    .spare();
                 assert!(
                     past <= spare,
                     "{past} tokens past a save, {spare} spare at k={k}, window {window}, block {page}"
@@ -349,7 +313,7 @@ mod tests {
     }
     #[test]
     fn wraps_and_rejects_without_overwriting_visible_tokens() {
-        let l = Layout::new(2048, 16, 4, 7).unwrap();
+        let l = Layout::holding_saved_state(2048, 16, 4, 7).unwrap();
         assert_eq!(l.blocks(), 521);
         let mut cache = vec![usize::MAX; l.blocks() * 16];
         for slot in [3, 0, 2, 1] {
@@ -375,10 +339,10 @@ mod tests {
     }
     #[test]
     fn absolute_page_table_covers_all_alignments() {
-        assert!(Layout::new(0, 16, 8, 7).is_none());
-        assert!(Layout::new(2048, 4, 8, 7).is_none());
+        assert!(Layout::holding_saved_state(0, 16, 8, 7).is_none());
+        assert!(Layout::holding_saved_state(2048, 4, 8, 7).is_none());
         for k in 1..=7 {
-            let l = Layout::new(2048, 16, 8, k).unwrap();
+            let l = Layout::holding_saved_state(2048, 16, 8, k).unwrap();
             for p in [0usize, 2047, 2048, 4096, 819200, 1024000] {
                 for b in p..p + 16 {
                     let lo = b.saturating_sub(2047) / 16;

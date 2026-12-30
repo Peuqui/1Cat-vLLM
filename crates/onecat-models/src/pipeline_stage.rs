@@ -4,6 +4,7 @@
 
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::Barrier;
 
 use anyhow::{Result, anyhow, bail};
@@ -11,7 +12,7 @@ use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatStrea
 
 use onecat_plan::{ModelConfig, ModelFamily, SM70ExecutionPlan};
 pub use onecat_plan::{PP_ASYNC_MAX_TOKENS, PP_RING_SLOTS, handover_ring_slot_bytes};
-use onecat_weights::WeightArena;
+use onecat_weights::{SharedHostTensors, WeightArena};
 
 use crate::DraftTicket;
 use crate::deepseek_v41::PdStageKvView;
@@ -175,13 +176,15 @@ pub trait StageSpeculator {
         stream: OnecatStream,
     ) -> Result<()>;
 
-    /// Loads the draft model from `dir`; `false` when the stage has no draft weights.
+    /// Loads the draft model from `dir`; `false` when the stage has no draft weights. `host_shared`
+    /// is the registry of host buffers of the ranks of this process.
     fn load_draft(
         &mut self,
         sess: &Session,
         tp_comm: Option<&Comm>,
         dir: &Path,
         loader_threads: usize,
+        host_shared: &Arc<SharedHostTensors>,
     ) -> Result<bool>;
     /// Captures the draft graphs for `buckets`; returns the buckets captured.
     fn capture_draft_graphs(

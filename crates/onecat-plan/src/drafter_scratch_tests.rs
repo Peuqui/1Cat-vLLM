@@ -37,6 +37,33 @@ fn the_buffers_of_a_step_grow_with_the_step_and_not_with_the_round() {
     assert_eq!(bytes(4096, 8).step.total(), 200 * MIB);
 }
 
+#[test]
+fn mapping_keeps_each_buffer_in_its_place_and_stops_at_the_first_error() {
+    let step = DrafterStepScratch {
+        ctx_cat: 1,
+        ctx_hidden: 2,
+        k: 3,
+        v: 4,
+    };
+    assert_eq!(
+        step.try_map(|&bytes| Ok::<_, ()>(bytes * 10)),
+        Ok(DrafterStepScratch {
+            ctx_cat: 10,
+            ctx_hidden: 20,
+            k: 30,
+            v: 40,
+        })
+    );
+
+    let mut mapped = Vec::new();
+    let failed = step.try_map(|&bytes| {
+        mapped.push(bytes);
+        if bytes < 2 { Ok(bytes) } else { Err(bytes) }
+    });
+    assert_eq!(failed, Err(2));
+    assert_eq!(mapped, [1, 2]);
+}
+
 /// Nine FP32 partial sums per output: of 512 rows of K and V, or of Q, K and V of a round.
 #[test]
 fn the_workspace_holds_the_partial_sums_of_the_longest_tiled_call() {
