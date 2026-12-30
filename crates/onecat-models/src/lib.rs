@@ -12,6 +12,13 @@ pub mod llama_qwen;
 pub mod looped_pp;
 pub mod mistral5;
 pub mod muse_glimmer;
+mod pipeline_stage;
+pub use pipeline_stage::{
+    PP_ASYNC_MAX_TOKENS, PP_RING_SLOTS, PipelineStage, PipelineStageConfig, PipelineStageVisitor,
+    StageBuilder, StageSpeculator, handover_ring_slot_bytes, visit_pipeline_stage,
+};
+#[cfg(test)]
+mod pipeline_stage_tests;
 pub mod qwen35_dense;
 pub mod qwen4_moe;
 pub mod recipe;
@@ -31,7 +38,7 @@ pub use blocks::{
     CANCEL_PACER_MIN_TOKENS, ForwardOutcome, LayerCancelPacer, PoolingStrategy, SpecGpuTiming,
     StepCancelContext, StepCancelGate, decode_f32_base64, encode_f32_base64, pool_and_normalize,
 };
-pub use deepseek_v41::DeepseekV41Rank;
+pub use deepseek_v41::{DeepseekV41Rank, DraftTicket};
 pub use gemma4::Gemma4Rank;
 pub use glm_loop::GlmLoopRank;
 pub use inkling2::Inkling2Rank;
@@ -276,6 +283,16 @@ pub trait ModelRunner: Send {
     /// the post-KV vision headroom when gating lazy CUDA Graph capture).
     fn vision_workspace_retained_bytes(&self) -> usize {
         0
+    }
+
+    /// Pre-encodes uncached images into the runner's `VisionEmbedCache` while idle.
+    fn warm_vision_cache(
+        &mut self,
+        _sess: &Session,
+        _vision_inputs: &[VisionStepInput],
+        _stream: OnecatStream,
+    ) -> Result<usize> {
+        Ok(0)
     }
 
     /// Number of speculative MTP draft tokens per round (0 when disabled).
