@@ -658,7 +658,7 @@ fn a_card_whose_free_vram_was_not_measured_is_refused() {
     cards[2].free_vram_bytes = None;
     let config = EngineConfig {
         devices: vec![0, 1, 2, 3],
-        tp_size: 4,
+        stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
         ..EngineConfig::default()
     };
     let err = SM70ExecutionPlan::resolve(&config, &cards, &deepseek_v41_cfg())
