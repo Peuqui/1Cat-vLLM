@@ -8,7 +8,7 @@
 #include "kernels/gemm/nvfp4_common.cuh"
 #include "kernels/moe/moe_fp4_scales_sm75.cuh"
 
-namespace onecat::sm75::moe_detail {
+namespace onecat::sm75::moe_detail::inline scale_planes {
 
 using onecat::sm70::qpn2_col_from_lane;
 using onecat::sm70::nvfp4_detail::load_u2_unaligned;
@@ -81,4 +81,4 @@ inline OnecatStatus launch_nvfp4_prepack_s6_scales(
   return check_kernel_launch("moe_nvfp4_prepack_s6_scales_sm75");
 }
 
-}  // namespace onecat::sm75::moe_detail
+}  // namespace onecat::sm75::moe_detail::inline scale_planes

@@ -38,7 +38,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace onecat::sm75::moe_detail {
+namespace onecat::sm75::moe_detail::inline scale_planes {
 
 inline constexpr int kS6ChunkGroups = 16;
 inline constexpr int kS6ChunkWords = 3;
@@ -252,4 +252,4 @@ inline void with_s6(int32_t scale_format, Launch&& launch) {
   }
 }
 
-}  // namespace onecat::sm75::moe_detail
+}  // namespace onecat::sm75::moe_detail::inline scale_planes
