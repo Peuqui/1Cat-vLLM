@@ -4,7 +4,7 @@
 //
 // Built on shared `blocks::{PagedKvArena, HybridGdnPool, StepDeviceStaging, UnifiedLmHead, VisionBridge, BucketedGraphRunner}`:
 //   - 4-stream mHC Hyper-Connections (`hc.rs`) + 1-hop TP4 HCX NVLink P2P
-//   - Layer-1 PLE Ngram Embedding with RAM-mmappable `ple_ngram_fp8.bin` (`ple.rs`)
+//   - PLE Ngram Embedding with memory-mapped FP8 or GGML rows (`ple.rs`)
 //   - 30 GDN linear-attention layers (`gdn.rs`) + 10 QSA sparse-attention layers (`qsa.rs`)
 //   - 256-choose-8 FP8 block-128 MoE + gated shared expert (`moe.rs`)
 //   - Vocab-parallel `UnifiedLmHead` + QPN4/QPN8 FR-Spec argmax + DFlash2 split verify (`dflash2_*.rs`)
@@ -41,6 +41,7 @@ mod prefill_lane;
 mod qsa;
 mod qsa_prefill;
 mod qsa_select;
+mod qsa_whole;
 mod row_stack;
 mod runner;
 mod shared;
@@ -61,7 +62,7 @@ use tracing::info;
 
 use self::ple_prefetch::{
     PlePrefetchYieldGuard, decode_ple_rows_parallel, decode_ple_rows_serial, decodes_in_parallel,
-    prefetch_ple_row, start_ple_prefetch_if_cold,
+    start_ple_prefetch_if_cold,
 };
 pub use self::ple_prefetch::{
     PleWarmupSnapshot, join_ple_prefetch, ple_warmup_status, start_ple_prefetch_for_pack_dir,
@@ -151,6 +152,14 @@ impl Qwen4MoeRank {
             .as_ref()
             .map(|d| d.shared.steps)
             .or_else(|| self.mtp.as_ref().map(|m| m.shared.steps))
+            .unwrap_or(0)
+    }
+
+    pub(super) fn max_spec_batch(&self) -> usize {
+        self.dflash2
+            .as_ref()
+            .map(|d| d.shared.max_batch)
+            .or_else(|| self.mtp.as_ref().map(|m| m.shared.max_batch))
             .unwrap_or(0)
     }
 
@@ -269,6 +278,8 @@ impl Qwen4MoeRank {
                 qsa_index.mode().as_str()
             );
         }
+        let index_dim = qsa_indexer_dim.max(0) as usize;
+        let whole_index = qsa_whole::WholeIndex::alloc(sess, &qsa_index, index_dim, stream)?;
 
         let max_batch = resolve_max_batch(plan);
         let has_dflash2_weights = crate::blocks::dflash2::has_dflash2_weights(&arena);
@@ -307,15 +318,9 @@ impl Qwen4MoeRank {
             quantize_draft_experts(sess, &mut arena, &layers, stream)?;
         }
         let spec_steps = df_steps.max(mtp_steps);
-        // Dynamic VRAM-aware speculative batch cap: up to 64 on >=24 GiB GPUs (e.g. 32GB V100),
-        // up to 32 on 16 GiB GPUs (fits GDN + KV cleanly without OOM).
-        let spec_batch_cap = if plan.vram.total_vram_bytes >= 24 * 1024 * 1024 * 1024 {
-            64
-        } else {
-            32
-        };
         let spec_max_batch = if spec_steps > 0 {
-            max_batch.clamp(1, spec_batch_cap)
+            let cap = crate::blocks::dflash2::spec_batch_cap(plan.vram.total_vram_bytes);
+            max_batch.clamp(1, cap)
         } else {
             0
         };
@@ -548,6 +553,17 @@ impl Qwen4MoeRank {
             spec_rbuf_nmax,
             df_meta_early.as_deref(),
             mtp_kv_layers,
+            mtp_weights::tier_min_hot_pages(
+                mtp_kv_layers,
+                mtp_steps > 0
+                    && plan.host_kv.active_sparse_enabled()
+                    && mtp_weights::has_mtp_indexer(&arena)?,
+                max_step_tokens,
+                block_size as usize,
+                spec_max_batch,
+                mtp_steps,
+                qsa_topk_num_pages as usize,
+            ),
             min_prepack_workspace_bytes,
             stream,
         )?;
@@ -622,6 +638,7 @@ impl Qwen4MoeRank {
                 block_size,
                 tiered_kv::mtp_kv_codec(plan.kv_codec, plan.dcp_size, tiered_kv.is_some()),
                 total_virtual_blocks + 1,
+                caches.mtp_tier_config.zip(tiered_kv.as_ref()),
                 &qsa_index,
                 caches.qsa_ring_slot_bytes,
                 gdn_pool.total_slots,
@@ -726,6 +743,7 @@ impl Qwen4MoeRank {
             qsa_page_size_idx,
             qsa_topk_num_pages,
             qsa_index,
+            whole_index,
             has_qsa_indexer,
             gdn_sigmoid_output_gate,
             qsa_ring_slot_bytes: caches.qsa_ring_slot_bytes,
