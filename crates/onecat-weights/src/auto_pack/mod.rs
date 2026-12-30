@@ -31,7 +31,7 @@ mod pack;
 
 use detect::{build_hf_spec, dispatch_specialized_family, is_reusable};
 pub(crate) use entry::entry_weight_bytes;
-use entry::{base_cache_tag, entry_key_options, entry_options, pack_safetensors_entry};
+use entry::{base_cache_tag, config_dir, entry_key_options, entry_options, pack_safetensors_entry};
 use pack::{create_hf_writer, emit_hf_replicated_phase, emit_hf_sharded_phase, pack_hf_rank};
 
 /// Extended options for pure-Rust HuggingFace Safetensors -> `.1cw` packing across all families.
@@ -150,16 +150,15 @@ pub fn resolve_or_prepare_pack_dir_with_options(
         Some(r) => PackCache::new(r),
         None => PackCache::default_location(),
     };
-    let canonical_model = fs::canonicalize(model_path).unwrap_or_else(|_| model_path.to_path_buf());
-    let cfg_dir = if model_path.is_file() {
-        model_path.parent().unwrap_or_else(|| Path::new("."))
-    } else {
-        model_path
-    };
+    let mut key_model = model_path.to_path_buf();
+    if fmt != SourceFormat::Gguf {
+        key_model = fs::canonicalize(model_path).unwrap_or_else(|_| model_path.to_path_buf());
+    }
+    let cfg_dir = config_dir(model_path);
     let opts = &*entry_options(fmt, cfg_dir, opts)?;
     let base_tag = base_cache_tag(fmt, cfg_dir)?;
     let key = PackCacheKey {
-        model_path: canonical_model,
+        model_path: key_model,
         tp_size: u32::try_from(tp_size)?,
         pp_size: u32::try_from(pp_size)?,
         pp_stage: u32::try_from(pp_stage)?,
