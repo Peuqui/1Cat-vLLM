@@ -45,6 +45,7 @@ mod row_stack;
 mod runner;
 mod shared;
 mod tiered_kv;
+mod two_part;
 mod types;
 mod weights;
 
@@ -84,6 +85,7 @@ use self::ple::init_ple_state;
 use self::shared::{
     Qwen4ExecView, Qwen4Scratch, Qwen4ScratchConfig, Qwen4Shared, resolve_loaded_spec_accel,
 };
+use self::two_part::{RowWindow, TwoPartStaging};
 use self::types::{DFlash2State, PleScratch};
 use self::weights::{resolve_embed_and_lm_head, resolve_hc_weights, resolve_target_layers};
 
@@ -119,6 +121,7 @@ pub struct Qwen4MoeRank {
     pub(super) h_pad_seq_lens_cb: Vec<i32>,
     pub(super) h_pad_gdn_state_slots: Vec<i32>,
     pub(super) split: SplitSavePlan,
+    two_part: TwoPartStaging,
 }
 
 impl Qwen4MoeRank {
@@ -141,6 +144,7 @@ impl Qwen4MoeRank {
             allow_verify_gdn_3in1: true,
             sp_hc_graph_safe,
             split: None,
+            window: RowWindow::default(),
         }
     }
 
@@ -150,6 +154,14 @@ impl Qwen4MoeRank {
             .as_ref()
             .map(|d| d.shared.steps)
             .or_else(|| self.mtp.as_ref().map(|m| m.shared.steps))
+            .unwrap_or(0)
+    }
+
+    pub(super) fn max_spec_batch(&self) -> usize {
+        self.dflash2
+            .as_ref()
+            .map(|d| d.shared.max_batch)
+            .or_else(|| self.mtp.as_ref().map(|m| m.shared.max_batch))
             .unwrap_or(0)
     }
 
@@ -405,6 +417,7 @@ impl Qwen4MoeRank {
         let d_seq_lens_cblocks = sess.alloc_zeroed(max_batch * 4, stream)?;
         let d_gdn_state_slots = sess.alloc_zeroed(max_batch * 4, stream)?;
         let split = SplitSavePlan::alloc(sess, stream)?;
+        let two_part = TwoPartStaging::alloc(sess, max_step_tokens, max_batch, stream)?;
         let d_rope_positions = sess.alloc_zeroed(max_step_tokens * 4, stream)?;
 
         let gdn_sigmoid_output_gate = use_hc;
@@ -779,6 +792,7 @@ impl Qwen4MoeRank {
             h_pad_seq_lens_cb: vec![0; max_batch],
             h_pad_gdn_state_slots: vec![phys_dummy_gdn_slot; max_batch],
             split,
+            two_part,
         })
     }
 }
