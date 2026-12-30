@@ -88,7 +88,7 @@ pub use gguf_pack::{
     synthesize_gguf_tokenizer_json,
 };
 pub use host_shared::SharedHostTensors;
-pub use linear_weight::LinearWeight;
+pub use linear_weight::{LinearWeight, fp8_scale_offset};
 pub use loader::{
     LoadOptions, LoadTimings, LoadedTensor, WeightArena, resolve_local_ple_sidecar_path,
     validate_local_ple_sidecar,
