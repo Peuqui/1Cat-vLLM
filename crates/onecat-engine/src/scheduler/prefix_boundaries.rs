@@ -23,9 +23,6 @@ const MAX_CHECKPOINT_SLOTS_PER_PROMPT: usize = 16;
 /// tail chunks and avoiding wasted slots adjacent to existing boundaries).
 pub(super) const MIN_PERIODIC_BOUNDARY_GAP_TOKENS: usize = 256;
 
-/// Runners compute a pass of up to this many tokens on the path of a decode step.
-pub(crate) const DECODE_PATH_TOKENS: usize = 8;
-
 /// State pools with fewer slots than this hold hardly more than the ends of the running chats.
 pub(crate) const SMALL_STATE_POOL_SLOTS: usize = 8;
 

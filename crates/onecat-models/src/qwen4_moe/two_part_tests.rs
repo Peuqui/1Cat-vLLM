@@ -23,16 +23,6 @@ fn a_tap_behind_the_last_layer_does_not_hold_back_the_final_mix() {
 }
 
 #[test]
-fn a_state_is_saved_by_the_part_that_runs_past_it() {
-    assert_eq!(saving_part(16, 1024, 2048), Some((TwoPartId::A, 0, 1024)));
-    assert_eq!(
-        saving_part(1025, 1024, 1536),
-        Some((TwoPartId::B, 1024, 512))
-    );
-    assert_eq!(saving_part(1024, 1024, 2048), None);
-}
-
-#[test]
 fn the_later_part_numbers_its_tokens_from_its_own_first_sequence() {
     let mut out = [-1; 7];
     part_token_to_seq(&[0, 3, 7], &mut out);

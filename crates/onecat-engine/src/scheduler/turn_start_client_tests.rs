@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // Turn starts of chats behind one system prompt, and the passes a turn start costs a prompt.
 
-use onecat_kv::CheckpointTier;
+use onecat_kv::{CheckpointTier, PagedKvPool};
 
 use super::tests::{
     BLOCK, Chat, Client, EOS, first_turn, request, run_turn, scheduler, text, tokenizer,
@@ -141,7 +141,7 @@ fn single_questions_behind_the_same_system_prompt_resume_behind_it() {
     assert!(cached[4..].iter().all(|&n| n == 20_000), "{cached:?}");
 }
 
-/// A pool with room for every state, on a runner that saves one of them inside a pass.
+/// A pool with room for every state, on a runner that saves them inside a pass.
 fn roomy() -> ContinuousScheduler {
     scheduler(112).with_split_saves(usize::MAX)
 }
@@ -161,6 +161,70 @@ fn passes(
         sched.commit_step(&step, &vec![7; step.seqs.len()], &tokenizer());
     }
     passes
+}
+
+/// Prompts of the lengths `lens` that start together, their open turns 57 and 27 tokens long by
+/// turns: the tokens that each pass takes of every one, in the order of `lens`, and the states saved.
+fn passes_together(lens: &[usize], told: bool, max_rows: usize) -> (Vec<Vec<usize>>, usize) {
+    let kv = PagedKvPool::new(65_536, BLOCK, true);
+    let mut sched = ContinuousScheduler::new(kv, 64, 64, 4096, 262_144, true, 0, 0, vec![EOS])
+        .with_hybrid_prefix_cache(64, 112)
+        .with_split_saves(max_rows);
+    let _receivers: Vec<_> = (0..lens.len())
+        .map(|n| {
+            let start = told.then_some(lens[n] - if n % 2 == 0 { 57 } else { 27 });
+            let (request, rx) = request(n as u64, &text(n + 1, lens[n]), &[], start);
+            sched.enqueue(request);
+            rx
+        })
+        .collect();
+    let (mut passes, mut saved) = (Vec::new(), 0);
+    while let Some(ScheduledWork::Standard(step)) = sched.schedule_next() {
+        let mut pass = vec![0; lens.len()];
+        for seq in &step.seqs {
+            pass[seq.seq_id as usize] = seq.chunk_tokens;
+        }
+        passes.push(pass);
+        saved += step.pending_gdn_saves.len();
+        sched.commit_step(&step, &vec![7; step.seqs.len()], &tokenizer());
+    }
+    (passes, saved)
+}
+
+/// Chats that start together: how many passes they take is up to their tokens alone, the states at the
+/// turn starts and the ends of the prompts included, and none waits for a pass that is not its own.
+#[test]
+fn prompts_that_start_together_save_their_states_without_a_pass_of_their_own() {
+    let eight = [1815, 2722, 3916, 5437, 5677, 5875, 6497, 7259];
+    for lens in [
+        &[17_000][..],
+        &[17_000, 18_000],
+        &[17_000, 18_000, 19_000],
+        &eight,
+    ] {
+        let tokens: usize = lens.iter().sum();
+        let (passes, saved) = passes_together(lens, true, usize::MAX);
+        assert_eq!(passes.len(), tokens.div_ceil(4096), "{passes:?}");
+        for (n, len) in lens.iter().enumerate() {
+            // The shorter ones go first: a prompt is done in the pass that reaches its last token.
+            let last = passes.iter().rposition(|pass| pass[n] > 0).unwrap();
+            let before: usize = lens[..n].iter().sum();
+            assert_eq!(last, (before + len - 1) / 4096, "prompt {n}: {passes:?}");
+        }
+        let (_, ends) = passes_together(lens, false, usize::MAX);
+        assert_eq!(saved, ends + lens.len());
+    }
+}
+
+/// Where a pass can only save close to its end, or not at all, prompts are cut as before.
+#[test]
+fn a_turn_start_costs_prompts_that_start_together_at_most_one_pass() {
+    for max_rows in [0, 32] {
+        for lens in [&[17_000, 18_000][..], &[17_000, 18_000, 19_000]] {
+            let passes = |told| passes_together(lens, told, max_rows).0.len();
+            assert!(passes(true) <= passes(false) + 1, "{max_rows} {lens:?}");
+        }
+    }
 }
 
 /// A question as the client wraps it, the delimiter behind it and the header of the answer.
@@ -389,10 +453,15 @@ fn a_turn_start_close_to_the_resumed_state_costs_no_pass_beside_another_prompt()
 }
 
 #[test]
-fn two_states_in_one_pass_leave_no_pass_of_a_few_tokens() {
-    // The state at the end of the prompt lies 8 or 9 tokens before its last one.
-    for (rest, expected) in [(8, [3008, 1000]), (9, [4000, 9])] {
-        let prompt = text(1, 4000 + rest);
-        assert_eq!(passes(&mut roomy(), &prompt, &[], Some(3008)), expected);
-    }
+fn one_pass_saves_the_start_and_the_end_of_the_open_turn() {
+    let prompt = text(1, 4009);
+    assert_eq!(passes(&mut roomy(), &prompt, &[], Some(3008)), [4009]);
+    // A runner that can only go back 1000 tokens cuts at the end and saves the start on its way there.
+    let mut few_rows = scheduler(112).with_split_saves(1000);
+    assert_eq!(passes(&mut few_rows, &prompt, &[], Some(3008)), [4000, 9]);
+    let mut fewer_rows = scheduler(112).with_split_saves(991);
+    assert_eq!(
+        passes(&mut fewer_rows, &prompt, &[], Some(3008)),
+        [3008, 1001]
+    );
 }

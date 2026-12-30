@@ -269,10 +269,9 @@ impl ContinuousScheduler {
         let resumed_at = plan.cached_tokens;
         let close = |t: usize| t < resumed_at + MIN_PERIODIC_BOUNDARY_GAP_TOKENS;
         let far_enough = at >= resumed_at + 2 * block_size;
-        let dropped = end_left_out.then_some(end);
         let left_out = far_enough
             && close(at)
-            && self.costs_a_pass(req.prompt_tokens.len(), plan, at, dropped, saves_inside);
+            && self.costs_a_pass(req.prompt_tokens.len(), resumed_at, at, saves_inside);
         if far_enough && !left_out {
             if resumed_at > 0 {
                 plan.checkpoint_targets.retain(|&t| t >= at || !close(t));
@@ -309,22 +308,17 @@ impl ContinuousScheduler {
         }
     }
 
-    /// Whether the state at `at`, inside the first pass of a prompt, cuts that pass: one that
-    /// `saves_inside` saves a single state on its way, so no other but `left_out` may lie behind it.
+    /// Whether the state at `at`, inside the first pass of a prompt that resumes at `resumed_at`, cuts
+    /// that pass, also if it `saves_inside`.
     fn costs_a_pass(
         &self,
         prompt_len: usize,
-        plan: &AdmittedPrefixPlan,
+        resumed_at: usize,
         at: usize,
-        left_out: Option<usize>,
         saves_inside: bool,
     ) -> bool {
-        let pass_end = prompt_len.min(plan.cached_tokens + self.prefill_chunk_limit(prompt_len));
-        let saved_too = |&t: &usize| at < t && t < pass_end && Some(t) != left_out;
-        !self.tail_snapshots
-            && (!saves_inside
-                || pass_end.saturating_sub(at) > self.split_saves
-                || plan.checkpoint_targets.iter().any(saved_too))
+        let pass_end = prompt_len.min(resumed_at + self.prefill_chunk_limit(prompt_len));
+        !self.tail_snapshots && (!saves_inside || pass_end.saturating_sub(at) > self.split_saves)
     }
 
     /// Prompts whose checkpoints the state pool should hold at the same time.

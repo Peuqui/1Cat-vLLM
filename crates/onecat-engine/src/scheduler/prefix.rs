@@ -15,9 +15,9 @@ use crate::request::{GenerateRequest, VisionImageInput};
 #[cfg(test)]
 pub(crate) use super::prefix_boundaries::plan_multiscale_boundaries;
 pub(crate) use super::prefix_boundaries::{
-    DECODE_PATH_TOKENS, DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS, SMALL_STATE_POOL_SLOTS,
-    SharedCheckpoints, checkpoint_rebuild_tokens, picture_boundaries,
-    plan_multiscale_boundaries_with_turn, touch_resident_ancestors, trailing_turn_boundary,
+    DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS, SMALL_STATE_POOL_SLOTS, SharedCheckpoints,
+    checkpoint_rebuild_tokens, picture_boundaries, plan_multiscale_boundaries_with_turn,
+    touch_resident_ancestors, trailing_turn_boundary,
 };
 use super::vision_prefix::common_multimodal_prefix_len;
 use super::{ContinuousScheduler, SchedulePolicy};
@@ -1193,73 +1193,69 @@ impl ContinuousScheduler {
     /// Selects the prefill chunk length for `seq_idx` using sparse checkpoint scheduling:
     /// batches across discarded intermediate blocks at full `prefill_chunk` GEMM efficiency and
     /// stops ONLY at uncached `checkpoint_targets` (detected RadixTree splits & replay boundary).
-    /// The second value is the checkpoint the chunk runs over, to be saved on the way through.
+    /// The second value is the checkpoints the chunk runs over, to be saved on the way through.
     pub(super) fn choose_prefill_chunk(
         &self,
         seq_idx: usize,
         left: usize,
         remaining_budget: usize,
-    ) -> (usize, Option<usize>) {
+    ) -> (usize, Vec<usize>) {
         let seq = &self.running[seq_idx];
         // The cap depends on the whole prompt length, so a long prompt with a large cached part
         // stays long. Checkpoint targets below only ever shorten the chunk further.
-        let mut chunk = left
+        let chunk = left
             .min(remaining_budget)
             .min(self.prefill_chunk_limit(seq.req.prompt_tokens.len()));
-        let mut passed = None;
         let Some(ref hc) = self.hybrid_cache else {
-            return (chunk, passed);
+            return (chunk, Vec::new());
         };
         if self.tail_snapshots {
-            return (chunk, passed);
+            return (chunk, Vec::new());
         }
         let start = seq.prompt_processed;
         let planned_end = start + chunk;
-        // The first checkpoint inside a pass of its own is saved on the way through.
-        let mut on_the_way = self.policy.pp_stages() <= 1
-            && self.running.iter().filter(|s| s.is_prefilling()).count() == 1;
-
-        for &target in &seq.checkpoint_targets {
-            if target <= start {
-                continue;
-            }
-            if target >= planned_end {
-                break;
-            }
-            if let Some(h) = self.checkpoint_hash(&seq.req, target)
-                && !hc.contains(h)
-            {
-                let rows = (target - start, planned_end - target);
-                if std::mem::take(&mut on_the_way) && rows.0 >= 2 && rows.1 <= self.split_saves {
-                    passed = Some(target);
-                    continue;
-                }
-                // Cut at the first and save this one on the way if else a tiny pass is left.
-                let cut = passed
-                    .take_if(|_| chunk == left && rows.1 <= DECODE_PATH_TOKENS)
-                    .unwrap_or(target);
-                chunk = cut - start;
-                break;
-            }
-        }
-        (chunk, passed)
+        let mut inside = seq.checkpoint_targets.clone();
+        inside.retain(|&t| {
+            let hash = || self.checkpoint_hash(&seq.req, t);
+            start < t && t < planned_end && hash().is_some_and(|h| !hc.contains(h))
+        });
+        let Some(&first) = inside.first() else {
+            return (chunk, inside);
+        };
+        // The first one is the furthest back, so it limits how far the pass may run.
+        let saves_inside = self.policy.pp_stages() <= 1 && first - start >= 2;
+        let reach = first.saturating_add(if saves_inside { self.split_saves } else { 0 });
+        let end = if planned_end <= reach {
+            planned_end
+        } else {
+            // Cut at the last one that the first can still be saved from.
+            inside.iter().rfind(|&&t| t <= reach).map_or(first, |&t| t)
+        };
+        inside.retain(|&t| t < end);
+        (end - start, inside)
     }
 
-    /// Plans the save of the checkpoint `target` that [`Self::choose_prefill_chunk`] ran the chunk
-    /// from `start` over: `(src_active, dst_prefix, rows before it)`. Only that one: making room for
-    /// the chunk may have evicted another it counted as cached, further back than a pass may save.
-    pub(super) fn plan_split_save(
+    /// Plans the saves of the checkpoints `passed` that [`Self::choose_prefill_chunk`] ran the chunk
+    /// from `start` over, whose first token is the `first_row`-th of the pass: `(src_active,
+    /// dst_prefix, rows before it)`. Only those: making room for the chunk may have evicted others it
+    /// counted as cached, further back than a pass may save.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn plan_split_saves(
         &mut self,
         seq_idx: usize,
         start: usize,
-        target: usize,
+        first_row: usize,
+        passed: &[usize],
         restore_pin: &mut Option<u64>,
+        split_saves: &mut Vec<(i32, i32, i32)>,
         pending_gdn_saves: &mut Vec<(u64, usize, i32, u64, CheckpointTier)>,
-    ) -> Option<(i32, i32, i32)> {
-        let mut copies = Vec::new();
-        self.maybe_plan_gdn_save(seq_idx, target, restore_pin, &mut copies, pending_gdn_saves);
-        let (src, dst) = copies.pop()?;
-        Some((src, dst, (target - start) as i32))
+    ) {
+        for &target in passed {
+            let mut copies = Vec::new();
+            self.maybe_plan_gdn_save(seq_idx, target, restore_pin, &mut copies, pending_gdn_saves);
+            let rows = (first_row + target - start) as i32;
+            split_saves.extend(copies.into_iter().map(|(src, dst)| (src, dst, rows)));
+        }
     }
 
     /// Plans an async post-forward state snapshot D2D copy ONLY when a prefill chunk lands on a

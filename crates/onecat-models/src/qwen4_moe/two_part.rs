@@ -6,8 +6,6 @@
 //! The two parts are two consecutive prompt chunks, interleaved per layer. What a part keeps beyond
 //! one call lies in row-indexed buffers, which a view reaches through its [`RowWindow`].
 
-use std::cmp::Ordering;
-
 use anyhow::{Result, anyhow};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::norm_hc as ops_hc;
@@ -17,8 +15,8 @@ use onecat_ops::{
 };
 
 use crate::blocks::{
-    LayerCancelPacer, SplitSave, SplitSavePlan, StepCancelContext, TwoPartDeviceMeta, TwoPartId,
-    TwoPartMetaBuf, TwoPartPlan, TwoPartPolicy, TwoPartSublayer, run_two_part_layers,
+    LayerCancelPacer, RecurrentPart, SplitSavePlan, StepCancelContext, TwoPartDeviceMeta,
+    TwoPartId, TwoPartMetaBuf, TwoPartPlan, TwoPartPolicy, TwoPartSublayer, run_two_part_layers,
 };
 use crate::{GraphCaptureDims, StepInput};
 
@@ -94,16 +92,6 @@ pub(super) fn layout_allows_two_part(
     !(sharded_index || per_pass_kv || use_hc && tp_size == 4)
 }
 
-/// The part that saves the state after `rows` tokens of a pass cut behind `cut`, with its first token
-/// and length: the one that runs past that point. A state on the cut lies inside neither part.
-pub(super) fn saving_part(rows: i32, cut: i32, num_tokens: i32) -> Option<(TwoPartId, i32, i32)> {
-    match rows.cmp(&cut) {
-        Ordering::Less => Some((TwoPartId::A, 0, cut)),
-        Ordering::Greater => Some((TwoPartId::B, cut, num_tokens - cut)),
-        Ordering::Equal => None,
-    }
-}
-
 /// Whether the mix of the layer behind an MLP can run right after that MLP's combine: not when the
 /// PLE layer or a hidden-state mean tap changes or reads the streams first. Behind the last layer
 /// comes the final mixer, which no tap precedes.
@@ -138,8 +126,8 @@ pub(super) struct TwoPartStep {
     meta: TwoPartDeviceMeta,
     token_to_seq_b: DevicePtr,
     seq_lens_cb: [DevicePtr; 2],
-    /// The state save that part A or part B makes on its way.
-    split: [Option<SplitSave>; 2],
+    /// The parts of the recurrent steps of part A and part B, where they save states on their way.
+    split: [Vec<RecurrentPart>; 2],
 }
 
 /// Per-runner metadata of the two parts.
@@ -149,9 +137,10 @@ pub(super) struct TwoPartStaging {
     host: PinnedBuf<i32>,
     device: DeviceBuffer,
     /// What the last `prepare` decided, for the card test: `None` for a pass that stays whole,
-    /// else the length of the first part and the row at which the later part saves.
+    /// else the length of the first part and in how many parts the recurrent steps of each one run
+    /// (0: at once, without a state to save).
     #[cfg(test)]
-    pub(super) prepared: Option<(i32, Option<i32>)>,
+    pub(super) prepared: Option<(i32, [usize; 2])>,
 }
 
 impl TwoPartStaging {
@@ -181,8 +170,8 @@ impl TwoPartStaging {
     }
 
     /// Plans and uploads the staged step's two parts, or `None` when the step runs as one pass.
-    /// `save` is the state save armed for this pass, with the plan that rewrites it for the part
-    /// that makes it.
+    /// The two parts then take over the states planned in `saves`; one on the cut is saved at the end
+    /// of part A, whose layers run before those of part B.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare(
         &mut self,
@@ -190,7 +179,7 @@ impl TwoPartStaging {
         per_pass_kv: bool,
         comm: Option<&Comm>,
         num_tokens: i32,
-        save: Option<(SplitSave, &mut SplitSavePlan)>,
+        saves: Option<&mut SplitSavePlan>,
         stream: OnecatStream,
     ) -> Result<Option<TwoPartStep>> {
         #[cfg(test)]
@@ -212,13 +201,10 @@ impl TwoPartStaging {
             return Ok(None);
         };
         let cut = plan.part_a.num_tokens;
-        let mut split = [None, None];
-        if let Some((s, split_plan)) = save {
-            let Some((id, first, tokens)) = saving_part(s.rows(), cut, num_tokens) else {
-                return Ok(None);
-            };
-            split[id as usize] = Some(split_plan.rebase(s, first, tokens, stream)?);
-        }
+        let split = match saves {
+            Some(saves) => saves.take([0..cut, cut..num_tokens], stream)?,
+            None => Default::default(),
+        };
         let meta = self.meta.upload_plan(&plan, stream)?;
         let tokens_b = plan.part_b.num_tokens as usize;
         let cb_a = tokens_b;
@@ -233,7 +219,7 @@ impl TwoPartStaging {
         self.device.copy_from_host_slice(&host[..end], stream)?;
         #[cfg(test)]
         {
-            self.prepared = Some((cut, split.iter().flatten().next().map(SplitSave::rows)));
+            self.prepared = Some((cut, [split[0].len(), split[1].len()]));
         }
         Ok(Some(TwoPartStep {
             plan,
@@ -296,7 +282,7 @@ struct PassShape {
 impl<'a> Qwen4ExecView<'a> {
     fn part(
         &self,
-        step: &TwoPartStep,
+        step: &'a TwoPartStep,
         id: TwoPartId,
         whole: &TargetStepPtrs,
         max_q_len: i32,
@@ -325,7 +311,7 @@ impl<'a> Qwen4ExecView<'a> {
         Part {
             view: Qwen4ExecView {
                 window,
-                split: step.split[id as usize],
+                split: &step.split[id as usize],
                 ..*self
             },
             ptrs: part_ptrs(
@@ -390,7 +376,7 @@ impl<'a> Qwen4ExecView<'a> {
         comm: Option<&Comm>,
         p2p_ll: Option<&P2pLlHandle>,
         ptrs: &TargetStepPtrs,
-        step: Option<&TwoPartStep>,
+        step: Option<&'a TwoPartStep>,
         dims: GraphCaptureDims,
         cancel: Option<StepCancelContext<'_>>,
         stream: OnecatStream,
@@ -432,7 +418,7 @@ impl<'a> Qwen4ExecView<'a> {
         &self,
         sess: &Session,
         comm: &Comm,
-        step: &TwoPartStep,
+        step: &'a TwoPartStep,
         ptrs: &TargetStepPtrs,
         max_q_len: i32,
         max_blocks_per_seq: i32,

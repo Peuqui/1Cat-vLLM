@@ -34,7 +34,7 @@ impl ContinuousScheduler {
         let mut has_mrope = false;
         let mut restore_gdn_copies = Vec::new();
         let mut save_gdn_copies = Vec::new();
-        let mut split_save = None;
+        let mut split_saves = Vec::new();
         let mut pinned_restore_hashes = Vec::new();
         let mut pending_gdn_saves = Vec::new();
         let mut deferred_tail_saves = Vec::new();
@@ -253,15 +253,15 @@ impl ContinuousScheduler {
                     &mut deferred_tail_saves,
                 );
             } else {
-                if let Some(target) = passed {
-                    split_save = self.plan_split_save(
-                        idx,
-                        start,
-                        target,
-                        &mut restore_pin,
-                        &mut pending_gdn_saves,
-                    );
-                }
+                self.plan_split_saves(
+                    idx,
+                    start,
+                    token_ids.len() - (end - start),
+                    &passed,
+                    &mut restore_pin,
+                    &mut split_saves,
+                    &mut pending_gdn_saves,
+                );
                 self.maybe_plan_gdn_save(
                     idx,
                     end,
@@ -332,7 +332,7 @@ impl ContinuousScheduler {
             penalty_csr,
             restore_gdn_copies,
             save_gdn_copies,
-            split_save,
+            split_saves,
             released_gdn_slots: self.take_released_gdn_slots(),
             tail_saves: self.take_tail_saves(),
             hicache_evict_ops,
@@ -580,7 +580,7 @@ impl ContinuousScheduler {
             penalty_csr: None,
             restore_gdn_copies: Vec::new(),
             save_gdn_copies: Vec::new(),
-            split_save: None,
+            split_saves: Vec::new(),
             released_gdn_slots: self.take_released_gdn_slots(),
             tail_saves: self.take_tail_saves(),
             hicache_evict_ops,
@@ -765,7 +765,7 @@ impl ContinuousScheduler {
             penalty_csr,
             restore_gdn_copies: Vec::new(),
             save_gdn_copies,
-            split_save: None,
+            split_saves: Vec::new(),
             released_gdn_slots: self.take_released_gdn_slots(),
             tail_saves: self.take_tail_saves(),
             hicache_evict_ops,
