@@ -29,7 +29,7 @@ const NEXT_TOKENS: i32 = 64;
 const CASES: [&[i32]; 3] = [&[TOKENS], &[300, 724], &[512, 512]];
 
 /// Rows after which the pass over one prompt saves its state: near the end and right behind the cut
-/// (both in the later part), inside the first part and on the cut (both keep the pass whole).
+/// (both in the later part), inside the first part, and on the cut, which keeps the pass whole.
 const SAVE_ROWS: [i32; 4] = [1008, 516, 256, 512];
 
 /// What a prefix slot holds before a run: a part the run has to save and leaves like this was not
@@ -270,7 +270,7 @@ enum Reading {
     TwoParts,
     /// One step over the whole prompt.
     Whole,
-    /// Two steps cut behind token 512, the state saved by the second one.
+    /// Two steps cut behind token 512, the state saved by the one that runs past its row.
     Chunks,
 }
 
@@ -293,11 +293,13 @@ fn run_saved(
     let mut pass = Vec::new();
     let mut prepared = None;
     if reading == Reading::Chunks {
-        let step = prompt_step(block_size, place, &[(0, 0..512)]);
-        run_pass(runner, on, &step, false, None, &mut pass);
-        let step = prompt_step(block_size, place, &[(0, 512..TOKENS)]);
-        let save = Some(([active, prefix], rows - 512));
-        run_pass(runner, on, &step, false, save, &mut pass);
+        for part in [0..512, 512..TOKENS] {
+            let step = prompt_step(block_size, place, &[(0, part.clone())]);
+            let save = part
+                .contains(&rows)
+                .then(|| ([active, prefix], rows - part.start));
+            run_pass(runner, on, &step, false, save, &mut pass);
+        }
     } else {
         let step = prompt_step(block_size, place, &[(0, 0..TOKENS)]);
         let split = reading == Reading::TwoParts;
@@ -335,8 +337,8 @@ fn run_saved(
     }
 }
 
-/// A state saved on the way through a split pass is the one two consecutive chunks save, and so is
-/// everything read after it. A save inside the first part or on the cut keeps the pass whole.
+/// A state saved on the way through a split pass, by either part, is the one two consecutive chunks
+/// save, and so is everything read after it. A save on the cut keeps the pass whole.
 fn saved_states(
     runner: &mut Qwen4MoeRank,
     on: (&Session, &Comm, OnecatStream),
@@ -347,9 +349,10 @@ fn saved_states(
     // One prefix slot for the split run and one for its reference; every run overwrites its slot first.
     let prefix = (runner.shared.gdn_pool.usable_slots + 1) as i32;
     for rows in SAVE_ROWS {
-        let splits = rows > 512;
+        let splits = rows != 512;
         let got = run_saved(runner, on, block_size, 0, prefix, rows, Reading::TwoParts);
-        let expected_plan = splits.then_some((512, Some(rows - 512)));
+        let in_part = if rows > 512 { rows - 512 } else { rows };
+        let expected_plan = splits.then_some((512, Some(in_part)));
         if got.prepared != expected_plan {
             failures.push(format!("save after {rows}: prepared {:?}", got.prepared));
         }

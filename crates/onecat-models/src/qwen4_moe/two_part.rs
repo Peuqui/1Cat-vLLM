@@ -6,6 +6,8 @@
 //! The two parts are two consecutive prompt chunks, interleaved per layer. What a part keeps beyond
 //! one call lies in row-indexed buffers, which a view reaches through its [`RowWindow`].
 
+use std::cmp::Ordering;
+
 use anyhow::{Result, anyhow};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::norm_hc as ops_hc;
@@ -92,10 +94,14 @@ pub(super) fn layout_allows_two_part(
     !(sharded_index || per_pass_kv || use_hc && tp_size == 4)
 }
 
-/// The state is saved inside a pass after `save_rows` tokens. The first part of a split pass cannot
-/// save it: the later part takes its recurrent state over from the first one.
-pub(super) fn save_allows_cut(save_rows: Option<i32>, cut: i32) -> bool {
-    save_rows.is_none_or(|rows| rows > cut)
+/// The part that saves the state after `rows` tokens of a pass cut behind `cut`, with its first token
+/// and length: the one that runs past that point. A state on the cut lies inside neither part.
+pub(super) fn saving_part(rows: i32, cut: i32, num_tokens: i32) -> Option<(TwoPartId, i32, i32)> {
+    match rows.cmp(&cut) {
+        Ordering::Less => Some((TwoPartId::A, 0, cut)),
+        Ordering::Greater => Some((TwoPartId::B, cut, num_tokens - cut)),
+        Ordering::Equal => None,
+    }
 }
 
 /// Whether the mix of the layer behind an MLP can run right after that MLP's combine: not when the
@@ -132,8 +138,8 @@ pub(super) struct TwoPartStep {
     meta: TwoPartDeviceMeta,
     token_to_seq_b: DevicePtr,
     seq_lens_cb: [DevicePtr; 2],
-    /// The state save the later part makes on its way.
-    split_b: Option<SplitSave>,
+    /// The state save that part A or part B makes on its way.
+    split: [Option<SplitSave>; 2],
 }
 
 /// Per-runner metadata of the two parts.
@@ -175,8 +181,8 @@ impl TwoPartStaging {
     }
 
     /// Plans and uploads the staged step's two parts, or `None` when the step runs as one pass.
-    /// `save` is the state save armed for this pass, with the plan that rewrites it for the later
-    /// part.
+    /// `save` is the state save armed for this pass, with the plan that rewrites it for the part
+    /// that makes it.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare(
         &mut self,
@@ -206,15 +212,13 @@ impl TwoPartStaging {
             return Ok(None);
         };
         let cut = plan.part_a.num_tokens;
-        if !save_allows_cut(save.as_ref().map(|(s, _)| s.rows()), cut) {
-            return Ok(None);
+        let mut split = [None, None];
+        if let Some((s, split_plan)) = save {
+            let Some((id, first, tokens)) = saving_part(s.rows(), cut, num_tokens) else {
+                return Ok(None);
+            };
+            split[id as usize] = Some(split_plan.rebase(s, first, tokens, stream)?);
         }
-        let split_b = match save {
-            Some((s, split_plan)) => {
-                Some(split_plan.rebase(s, cut, plan.part_b.num_tokens, stream)?)
-            }
-            None => None,
-        };
         let meta = self.meta.upload_plan(&plan, stream)?;
         let tokens_b = plan.part_b.num_tokens as usize;
         let cb_a = tokens_b;
@@ -229,7 +233,7 @@ impl TwoPartStaging {
         self.device.copy_from_host_slice(&host[..end], stream)?;
         #[cfg(test)]
         {
-            self.prepared = Some((cut, split_b.as_ref().map(SplitSave::rows)));
+            self.prepared = Some((cut, split.iter().flatten().next().map(SplitSave::rows)));
         }
         Ok(Some(TwoPartStep {
             plan,
@@ -239,7 +243,7 @@ impl TwoPartStaging {
                 DevicePtr::from_buf_offset(&self.device, cb_a * 4),
                 DevicePtr::from_buf_offset(&self.device, cb_b * 4),
             ],
-            split_b,
+            split,
         }))
     }
 }
@@ -298,14 +302,13 @@ impl<'a> Qwen4ExecView<'a> {
         max_q_len: i32,
         max_blocks_per_seq: i32,
     ) -> Part<'a> {
-        let (meta, q_start, seq_lens, seq_lens_cb, tok_to_seq, split) = match id {
+        let (meta, q_start, seq_lens, seq_lens_cb, tok_to_seq) = match id {
             TwoPartId::A => (
                 &step.plan.part_a,
                 step.meta.q_start_a,
                 step.meta.seq_lens_a,
                 step.seq_lens_cb[0],
                 whole.tok_to_seq,
-                None,
             ),
             TwoPartId::B => (
                 &step.plan.part_b,
@@ -313,7 +316,6 @@ impl<'a> Qwen4ExecView<'a> {
                 step.meta.seq_lens_b,
                 step.seq_lens_cb[1],
                 step.token_to_seq_b,
-                step.split_b,
             ),
         };
         let window = RowWindow {
@@ -323,7 +325,7 @@ impl<'a> Qwen4ExecView<'a> {
         Part {
             view: Qwen4ExecView {
                 window,
-                split,
+                split: step.split[id as usize],
                 ..*self
             },
             ptrs: part_ptrs(

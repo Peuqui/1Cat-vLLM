@@ -23,11 +23,13 @@ fn a_tap_behind_the_last_layer_does_not_hold_back_the_final_mix() {
 }
 
 #[test]
-fn a_state_saved_in_the_first_part_keeps_the_pass_whole() {
-    assert!(save_allows_cut(None, 1024));
-    assert!(save_allows_cut(Some(1025), 1024));
-    assert!(!save_allows_cut(Some(1024), 1024));
-    assert!(!save_allows_cut(Some(16), 1024));
+fn a_state_is_saved_by_the_part_that_runs_past_it() {
+    assert_eq!(saving_part(16, 1024, 2048), Some((TwoPartId::A, 0, 1024)));
+    assert_eq!(
+        saving_part(1025, 1024, 1536),
+        Some((TwoPartId::B, 1024, 512))
+    );
+    assert_eq!(saving_part(1024, 1024, 2048), None);
 }
 
 #[test]
