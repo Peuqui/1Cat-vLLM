@@ -9,6 +9,8 @@
 //   x      = rms_norm(Σ_s pre_s * hidden_s) * norm_weight               (collapse)
 //   hidden = combᵀ · hidden + post ⊗ block_out                          (expand)
 
+use std::ops::Range;
+
 use anyhow::{Result, bail};
 use onecat_ops::mhc as ops_mhc;
 use onecat_ops::{
@@ -17,6 +19,7 @@ use onecat_ops::{
 };
 use onecat_plan::{
     GLM_HC_MIX_COLS as MIX_COLS, GLM_HC_SCALES, GLM_HC_STREAMS, HcScratchSlots, ModelConfig,
+    hc_scratch_bytes,
 };
 use onecat_weights::WeightArena;
 
@@ -72,6 +75,19 @@ impl Glm5HcScratch {
             pre: arena.view(slots.pre)?,
             post: arena.view(slots.post)?,
             comb: arena.view(slots.comb)?,
+        })
+    }
+
+    /// The mixes of the rows `rows` of a step, as a scratch whose row 0 is `rows.start`.
+    pub(super) fn rows(&self, rows: Range<usize>) -> Result<Self> {
+        let at = hc_scratch_bytes(rows.start);
+        let len = hc_scratch_bytes(rows.len());
+        Ok(Self {
+            max_tokens: rows.len() as i32,
+            mixes: self.mixes.sub(at.mixes, len.mixes)?,
+            pre: self.pre.sub(at.pre, len.pre)?,
+            post: self.post.sub(at.post, len.post)?,
+            comb: self.comb.sub(at.comb, len.comb)?,
         })
     }
 

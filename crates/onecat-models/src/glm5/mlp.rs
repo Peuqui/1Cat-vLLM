@@ -5,7 +5,7 @@
 
 use anyhow::{Result, bail};
 use onecat_ops::norm_hc as ops_norm;
-use onecat_ops::{DevicePtr, DeviceView};
+use onecat_ops::{DeviceMutPtr, DevicePtr, DeviceView};
 use onecat_plan::MlpScratchSlots;
 use onecat_weights::{LinearWeight, WeightArena};
 
@@ -64,7 +64,7 @@ impl Glm5GatedMlp {
         })
     }
 
-    /// `scratch.out = down(swiglu(gate_up(x)))` for `x` of `[num_tokens, hidden]` FP16. A rank of
+    /// `out = down(swiglu(gate_up(x)))` for `x` of `[num_tokens, hidden]` FP16. A rank of
     /// a wider stage computes its partial sum; the reduction is the caller's.
     pub fn forward(
         &self,
@@ -72,6 +72,7 @@ impl Glm5GatedMlp {
         scratch: &Glm5MlpScratch,
         x: DevicePtr,
         num_tokens: i32,
+        out: DeviceMutPtr,
     ) -> Result<()> {
         let Glm5Exec {
             sess,
@@ -105,7 +106,7 @@ impl Glm5GatedMlp {
         self.down.forward_rows(
             sess,
             scratch.mid.as_ptr(),
-            scratch.out.as_mut_ptr(),
+            out.as_mut_ptr(),
             num_tokens,
             workspace.ptr().as_mut_ptr(),
             workspace.bytes(),

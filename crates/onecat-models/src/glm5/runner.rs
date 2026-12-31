@@ -29,6 +29,7 @@ use tracing::{info, warn};
 use super::kv_copy::KvCopyBuffers;
 use super::runner_draft::DraftSetup;
 use super::runner_spec::{Glm5Spec, glm_spec_profile};
+use super::two_part::{GLM_TWO_PART_MIN_TOKENS, Glm5TwoPart};
 use super::{
     Glm5Batch, Glm5Head, Glm5HeadCapacity, Glm5LayerSpec, Glm5Stage, Glm5StageCapacity,
     Glm5StageScratch, Glm5StageState,
@@ -69,6 +70,9 @@ pub struct Glm5RunnerConfig {
     pub drafter_scratch: Option<DrafterScratchBytes>,
     pub lm_head_policy: LmHeadAccelPolicy,
     pub top1_policy: LmHeadTop1Policy,
+    /// Shortest prompt pass that runs in two parts on a stage of several PCIe cards; `None` keeps
+    /// every pass whole.
+    pub two_part_min_tokens: Option<usize>,
 }
 
 impl Glm5RunnerConfig {
@@ -111,6 +115,7 @@ impl Glm5RunnerConfig {
                 .map(|drafter| drafter.scratch_bytes(max_batch, max_step_tokens)),
             lm_head_policy: plan.accel.lm_head.policy,
             top1_policy: plan.accel.lm_head_top1.policy,
+            two_part_min_tokens: Some(GLM_TWO_PART_MIN_TOKENS),
         })
     }
 }
@@ -132,6 +137,10 @@ pub struct Glm5Runner {
     /// offsets, until its forward runs. The capture of a graph finds the default: every KDA token
     /// of a graph is the recurrent kernel's.
     pub(super) staged_kda_chunks: ops_ssm::KdaChunkCount,
+    /// The two parts of a long prompt pass; `None` on one card and where every pass stays whole.
+    pub(super) two_part: Option<Glm5TwoPart>,
+    /// What one rank of the stage holds.
+    pub(super) tp_width: usize,
     /// The device lists of the block copies of `PipelineStage::copy_kv_blocks`.
     pub(super) kv_copy: KvCopyBuffers,
     /// Owns the memory the stage's weight pointers point into.
@@ -347,6 +356,20 @@ impl Glm5Runner {
             head,
             step_io,
             staged_kda_chunks: ops_ssm::KdaChunkCount::default(),
+            two_part: config
+                .two_part_min_tokens
+                .filter(|_| config.tp.width() > 1)
+                .map(|min_tokens| {
+                    Glm5TwoPart::alloc(
+                        sess,
+                        min_tokens,
+                        config.max_step_tokens,
+                        config.max_batch,
+                        stream,
+                    )
+                })
+                .transpose()?,
+            tp_width: config.tp.width(),
             kv_copy: KvCopyBuffers::alloc(sess, stream)?,
             _arena: arena,
             layers,

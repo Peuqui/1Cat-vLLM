@@ -8,8 +8,11 @@
 // The attention is KDA (recurrent state) or sparse MLA (paged latent cache and indexer), as
 // `layer_types` says.
 
+use std::ops::Range;
+
 use anyhow::{Result, bail};
 use onecat_ops::comm as ops_comm;
+use onecat_ops::ssm as ops_ssm;
 use onecat_ops::ssm::KdaChunkCount;
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, DeviceView, OnecatDtype, OnecatStream, Session};
 use onecat_plan::{
@@ -28,7 +31,7 @@ use super::{
 };
 use crate::blocks::bind::{FP16, bind_tensor};
 use crate::blocks::scratch_arena::ScratchArena;
-use crate::blocks::{Nvfp4ExpertsPrepack, require_comm};
+use crate::blocks::{Nvfp4ExpertsPrepack, PartSliceMeta, require_comm};
 
 /// Model-level numbers of a decoder layer of one rank, taken from `config.json` and divided by the
 /// stage's width (`GlmTpDims`, the one place that says what a rank holds).
@@ -114,6 +117,67 @@ impl Glm5Batch {
     }
 }
 
+impl Glm5Batch {
+    /// The part of a two-part step that `meta` describes (`TwoPartPlan`): its tokens and its
+    /// sequences. A sequence cut in two continues in the later part from the state and the caches
+    /// the earlier one wrote for the same layer, as in two consecutive steps.
+    pub(super) fn part(
+        &self,
+        meta: &PartSliceMeta,
+        query_start_loc: DevicePtr,
+        token_to_seq: DevicePtr,
+    ) -> Result<Self> {
+        let token = meta.tok_offset as usize * 4;
+        let sequence = meta.seq_offset as usize;
+        Ok(Self {
+            block_table: self
+                .block_table
+                .byte_add(sequence * self.max_blocks_per_seq as usize * 4),
+            state_slots: self.state_slots.byte_add(sequence * 4),
+            query_start_loc,
+            token_to_seq,
+            positions: self.positions.byte_add(token),
+            num_seqs: meta.num_seqs,
+            num_tokens: meta.num_tokens,
+            max_blocks_per_seq: self.max_blocks_per_seq,
+            kda_chunks: ops_ssm::kda_chunk_count(&meta.query_start_loc, meta.num_seqs)?,
+            // A step that replays verify rows is never cut (`Glm5Runner::forward_prepared`).
+            kda_replay: None,
+        })
+    }
+}
+
+/// The rows of a step a layer works on: their part of every buffer that keeps one row per token
+/// from one launch of a block to another, so that two parts of a step can be under way at once.
+/// Every other scratch buffer is used and left by the launches of one block on one part.
+pub(super) struct Glm5Rows {
+    hc: Glm5HcScratch,
+    block_in: DeviceView,
+    block_out: DeviceView,
+    /// The streams `[T, 4, hidden]` FP32 of these rows.
+    hidden: DeviceMutPtr,
+    pub(super) num_tokens: i32,
+}
+
+impl Glm5Rows {
+    /// Where a block of the part sums its output over the cards, unless it writes its own buffer.
+    pub(super) fn block_out(&self) -> DeviceMutPtr {
+        self.block_out.mut_ptr()
+    }
+
+    pub(super) fn block_in(&self) -> DeviceMutPtr {
+        self.block_in.mut_ptr()
+    }
+
+    pub(super) fn hc(&self) -> &Glm5HcScratch {
+        &self.hc
+    }
+
+    pub(super) fn hidden(&self) -> DeviceMutPtr {
+        self.hidden
+    }
+}
+
 /// The communicator a block that sums its output over a stage of `width` cards launches on:
 /// `None` for one card (no collective starts), an error naming `what` when a wider stage has
 /// none.
@@ -159,7 +223,8 @@ enum Glm5Attention {
 /// Activations of the layers of a stage, reused by every layer one after another. The buffers are
 /// views into the stage's one scratch allocation (`GlmStageScratchLayout`): those of different
 /// phases (KDA, MLA, dense MLP, MoE) share memory, which is sound because the layers run
-/// strictly one after another on ONE stream. Giving a block its own stream or an event, or
+/// strictly one after another on ONE stream (the all-reduce a two-part prompt pass runs beside
+/// them touches `block_out` alone, `two_part.rs`). Giving a block its own stream or an event, or
 /// capturing a prefill graph that overlaps two layers, breaks that and needs the buffers of the
 /// overlapping phases to be persistent (`onecat-plan/src/scratch_layout.rs`).
 pub struct Glm5LayerScratch {
@@ -188,6 +253,29 @@ impl Glm5LayerScratch {
     #[cfg(test)]
     pub(super) fn mla(&self) -> &Glm5MlaScratch {
         &self.mla
+    }
+
+    /// Where the blocks sum their output over the cards, `[T, hidden]` FP16: it shares no memory
+    /// with any other buffer of the stage.
+    pub(super) fn block_out(&self) -> DeviceMutPtr {
+        self.block_out.mut_ptr()
+    }
+
+    /// The rows `rows` of the step whose streams start at `hidden`.
+    pub(super) fn rows(
+        &self,
+        spec: &Glm5HcSpec,
+        hidden: DeviceMutPtr,
+        rows: Range<usize>,
+    ) -> Result<Glm5Rows> {
+        let row = spec.hidden_size as usize * 2;
+        Ok(Glm5Rows {
+            hc: self.hc.rows(rows.clone())?,
+            block_in: self.block_in.sub(rows.start * row, rows.len() * row)?,
+            block_out: self.block_out.sub(rows.start * row, rows.len() * row)?,
+            hidden: hidden.byte_add(rows.start * spec.stream_row_bytes()),
+            num_tokens: rows.len() as i32,
+        })
     }
 
     /// Cuts the buffers at `slots`; a layer kind the stage does not hold gets none.
@@ -375,26 +463,66 @@ impl Glm5Layer {
         comm: Option<&Comm>,
         stream: OnecatStream,
     ) -> Result<()> {
-        let num_tokens = batch.num_tokens;
-        self.collapse_attention(scratch, hidden, num_tokens, stream)?;
+        let rows = scratch.rows(&self.spec.hc, hidden, 0..batch.num_tokens as usize)?;
+        let indexer_comm = collective_comm(self.spec.tp.width(), comm, self.attention_sum_name())?;
+        self.compute_attention(sess, scratch, state, batch, &rows, indexer_comm, stream)?;
+        sum_over_stage(
+            &self.spec,
+            comm,
+            self.attention_sum_name(),
+            rows.block_out(),
+            rows.num_tokens,
+            stream,
+        )?;
+        self.expand_attention(&rows, stream)
+    }
+
+    /// The attention of `rows` up to its all-reduce: the partial sums of this card are in
+    /// `rows.block_out()`. `indexer_comm` joins the ranks that share the rows of a sparse layer's
+    /// indexer; with `None` each rank ranks all of them.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn compute_attention(
+        &self,
+        sess: &Session,
+        scratch: &Glm5LayerScratch,
+        state: &Glm5LayerState,
+        batch: &Glm5Batch,
+        rows: &Glm5Rows,
+        indexer_comm: Option<&Comm>,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.hc_attn.collapse(
+            &rows.hc,
+            rows.hidden.as_const(),
+            self.input_norm,
+            rows.block_in.mut_ptr(),
+            rows.num_tokens,
+            stream,
+        )?;
         self.attend(
             &self.attention_exec(sess, scratch, stream),
             scratch,
             state,
             batch,
-            scratch.block_in.ptr(),
-            scratch.block_out.mut_ptr(),
-            comm,
-        )?;
-        sum_over_stage(
-            &self.spec,
-            comm,
-            self.attention_sum_name(),
-            scratch.block_out.mut_ptr(),
-            num_tokens,
+            rows.block_in.ptr(),
+            rows.block_out(),
+            indexer_comm,
+        )
+    }
+
+    /// Adds the summed attention output to the streams.
+    pub(super) fn expand_attention(&self, rows: &Glm5Rows, stream: OnecatStream) -> Result<()> {
+        rows.hc.expand(
+            &self.spec.hc,
+            rows.block_out.ptr(),
+            rows.hidden,
+            rows.num_tokens,
             stream,
-        )?;
-        self.expand_attention(scratch, hidden, num_tokens, stream)
+        )
+    }
+
+    pub(super) fn feed_forward(&self) -> &Glm5FeedForward {
+        &self.feed_forward
     }
 
     fn attention_exec<'a>(
@@ -420,40 +548,6 @@ impl Glm5Layer {
         }
     }
 
-    fn collapse_attention(
-        &self,
-        scratch: &Glm5LayerScratch,
-        hidden: DeviceMutPtr,
-        num_tokens: i32,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        self.hc_attn.collapse(
-            &scratch.hc,
-            hidden.as_const(),
-            self.input_norm,
-            scratch.block_in.mut_ptr(),
-            num_tokens,
-            stream,
-        )
-    }
-
-    /// Adds the summed attention output to the streams.
-    fn expand_attention(
-        &self,
-        scratch: &Glm5LayerScratch,
-        hidden: DeviceMutPtr,
-        num_tokens: i32,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        scratch.hc.expand(
-            &self.spec.hc,
-            scratch.block_out.ptr(),
-            hidden,
-            num_tokens,
-            stream,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn attend(
         &self,
@@ -463,15 +557,23 @@ impl Glm5Layer {
         batch: &Glm5Batch,
         input: DevicePtr,
         output: DeviceMutPtr,
-        comm: Option<&Comm>,
+        indexer_comm: Option<&Comm>,
     ) -> Result<()> {
         match (&self.attention, state) {
             (Glm5Attention::Kda(layer), Glm5LayerState::Kda(state)) => {
                 layer.forward(exec, &scratch.kda, state, &batch.kda(), input, output)
             }
             (Glm5Attention::Mla(layer), Glm5LayerState::Mla(cache)) => {
-                let comm = collective_comm(self.spec.tp.width(), comm, "GLM indexer all_gather")?;
-                layer.forward(exec, &scratch.mla, cache, &batch.mla(), input, output, comm)
+                let batch = &batch.mla();
+                layer.forward(
+                    exec,
+                    &scratch.mla,
+                    cache,
+                    batch,
+                    input,
+                    output,
+                    indexer_comm,
+                )
             }
             _ => bail!("the layer's state does not belong to its attention"),
         }

@@ -184,7 +184,9 @@ impl Glm5MoeLayer {
         self.route(sess, scratch, x, num_tokens, stream)?;
         #[cfg(test)]
         route_trace::record(scratch, num_tokens, spec.top_k, stream)?;
-        self.shared.forward(exec, &scratch.shared, x, num_tokens)?;
+        let shared_out = scratch.shared.out.mut_ptr();
+        self.shared
+            .forward(exec, &scratch.shared, x, num_tokens, shared_out)?;
         self.experts.forward(
             sess,
             &MoeForwardArgs {

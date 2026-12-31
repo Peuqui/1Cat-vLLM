@@ -64,7 +64,8 @@ fn dense_mlp_matches_the_cpu_reference() -> Result<()> {
             .map(|bits| bits + (shift << 10))
             .collect();
         let x = upload(&sess, &host_x)?;
-        mlp.forward(&exec, &scratch, DevicePtr::from_buf(&x), tokens as i32)?;
+        let x = DevicePtr::from_buf(&x);
+        mlp.forward(&exec, &scratch, x, tokens as i32, scratch.out.mut_ptr())?;
         ops_mem::stream_sync(stream)?;
         let got = f16s(&gpu.copy_out(scratch.out.ptr(), tokens * hidden * 2)?);
 
@@ -92,6 +93,7 @@ fn dense_mlp_matches_the_cpu_reference() -> Result<()> {
             &scratch,
             DevicePtr::from_buf(&too_long),
             max_tokens + 1,
+            scratch.out.mut_ptr(),
         )
         .err()
         .map(|e| e.to_string())
