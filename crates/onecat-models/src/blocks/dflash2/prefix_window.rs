@@ -196,6 +196,7 @@ impl PrefixWindows {
 
     /// Writes the window of `snapshot` to `dst` (`host_bytes` long). Only the host reads and
     /// writes this part of a snapshot in the host tier, so the call order is the order of the copies.
+    /// Waits on the host for the copy from the card into the window if that is still running.
     pub fn demote(&self, snapshot: usize, dst: HostMutPtr) -> Result<()> {
         let window = self.window(snapshot)?;
         dst.copy_from_slice(&window.rows.to_header());

@@ -188,7 +188,7 @@ pub fn compute_unified_prefix_state_slots(
 
 /// What the host says about its RAM, read once; the ceilings of the host pools follow from it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HostRamReading {
+pub(crate) struct HostRamReading {
     pub total_bytes: u64,
     /// `MemAvailable`, within what a cgroup v2 limit leaves.
     pub available_bytes: u64,

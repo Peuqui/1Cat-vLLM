@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// Which tokens of a stage the router sent to other experts in two runs of the same tokens, and the
-// comparison of the two runs without the rows such a token changes.
+// Test code: which tokens of a stage the router sent to other experts in two runs of the same
+// tokens, and the comparison of the two runs without the rows such a token changes.
 
 use super::test_support::rel_rms;
 

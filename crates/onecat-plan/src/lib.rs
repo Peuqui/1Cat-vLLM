@@ -111,7 +111,7 @@ pub use backend::{
 };
 pub use capabilities::ModelCapabilities;
 pub use capacity::{MIN_KV_BLOCKS, VISION_WORKSPACE_HEADROOM_BYTES, blocks_for_context};
-pub use config::{DEFAULT_PREFIX_SNAPSHOT_SLOTS, EngineConfig, HostMemory, KvCodecKind};
+pub use config::{EngineConfig, HostMemory, KvCodecKind};
 pub use config_detect::detect_family;
 pub use deepseek_layout::{
     dsv41_compress_ratio, dsv41_default_pp_split, dsv41_is_kv_source, dsv41_kv_source_of,
@@ -185,8 +185,8 @@ pub use spec_drafter::{
 pub use spec_policy::{ThroughputRule, VerifyLengthConfig, VerifyLengthParams};
 pub use stage_layout::{DEFAULT_TP_WIDTH, StageLayout, VALID_TP_WIDTHS};
 pub use state_pool_budget::{
-    HostRamReading, MAX_L1_LARGE_STATE_SLOTS, MAX_L1_SMALL_STATE_SLOTS, MAX_L2_HOST_STATE_SLOTS,
-    PrefixStateBudget, PrefixStateKind, SWA_HOST_META_HEADER_BYTES, compute_safe_host_ram_bytes,
+    MAX_L1_LARGE_STATE_SLOTS, MAX_L1_SMALL_STATE_SLOTS, MAX_L2_HOST_STATE_SLOTS, PrefixStateBudget,
+    PrefixStateKind, SWA_HOST_META_HEADER_BYTES, compute_safe_host_ram_bytes,
     compute_unified_prefix_state_slots, estimate_prefix_state_slot_bytes,
     probe_safe_host_ram_bytes, resolve_l2_state_pool_budget,
 };

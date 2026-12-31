@@ -696,7 +696,7 @@ impl SM70ExecutionPlan {
         ) {
             warn!("{msg}");
         }
-        if model_cfg.family == ModelFamily::Glm5Next && prefix_state.l1_gpu_slots > 0 {
+        if state_on_request && prefix_state.l1_gpu_slots > 0 {
             info!(
                 max_context = resolved_max_context,
                 requested_max_context = config.max_context,

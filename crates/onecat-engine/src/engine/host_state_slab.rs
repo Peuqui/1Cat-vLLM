@@ -265,7 +265,7 @@ impl HostStateSlab {
                         rank,
                         chunk_mb = chunk_bytes / (1024 * 1024),
                         error = %e,
-                        "HostStateSlab pinned alloc failed (check ulimit -l); degrading chunk to pageable host RAM"
+                        "HostStateSlab pinned alloc failed; degrading chunk to pageable host RAM"
                     );
                     Ok(HostChunkBuf::Pageable(vec![0u8; chunk_bytes]))
                 }
@@ -288,7 +288,7 @@ impl HostStateSlab {
     /// Initializes an L2 CPU state slab with all chunks eagerly pre-pinned at startup (inside
     /// the PP rank-init barrier window before any NVLink P2P spin-wait kernels run), avoiding
     /// runtime `cudaHostAlloc` and pageable `cudaMemcpyAsync` stalls under the UVA rwlock.
-    /// Truncates cleanly to successfully pre-pinned chunks if `RLIMIT_MEMLOCK` is reached.
+    /// Truncates cleanly to the chunks pinned so far when pinning one fails.
     pub(crate) fn alloc_prepinned(
         sess: &Session,
         rank: usize,
@@ -329,7 +329,7 @@ impl HostStateSlab {
                             pinned_chunks = chunks.len(),
                             chunk_mb = chunk_bytes / (1024 * 1024),
                             error = %e,
-                            "HostStateSlab startup pre-pin stopped at RLIMIT_MEMLOCK/pin ceiling; truncating L2 slab to pre-pinned chunks (0 pageable fallback)"
+                            "HostStateSlab startup pre-pin failed; truncating L2 slab to pre-pinned chunks (0 pageable fallback)"
                         );
                         break;
                     }

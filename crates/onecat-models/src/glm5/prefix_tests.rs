@@ -512,8 +512,7 @@ fn last_stage_resumes_from_a_snapshot_like_the_uninterrupted_sequence() -> Resul
 }
 
 /// A stage of two cards with only KDA layers (layer 0: KDA and the dense MLP): each rank keeps the
-/// snapshot of its own heads and resumes from it like the uninterrupted sequence. The stages with
-/// sparse MLA and experts follow with their TP (T8, T9).
+/// snapshot of its own heads and resumes from it like the uninterrupted sequence.
 #[test]
 #[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_TP_PACKS_DIR, GLM5_TEST_TP_GPUS: the checkpoint and two cards"]
 fn a_kda_stage_of_two_cards_resumes_from_a_snapshot_like_the_uninterrupted_sequence() -> Result<()>
