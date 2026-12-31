@@ -8,9 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session, probe_all_devices,
-};
+use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadOptions, WeightArena};
 
@@ -408,7 +406,7 @@ fn two_parts_leave_the_hidden_states_of_two_consecutive_passes() {
         prefill_chunk: TOKENS as usize,
         ..EngineConfig::default()
     };
-    let hw = probe_all_devices().unwrap();
+    let hw = SM70ExecutionPlan::probe_devices(&cfg).unwrap();
     let model_cfg = ModelConfig::from_engine_config(&cfg).unwrap();
     let plan = SM70ExecutionPlan::resolve(&cfg, &hw, &model_cfg).unwrap();
     let sessions: Vec<Session> = (0..2).map(|dev| Session::new(dev).unwrap()).collect();
