@@ -218,6 +218,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
 
     if !step.restore_state_copies.is_empty() {
         runner.restore_gdn_states(&step.restore_state_copies, stream)?;
+        runner.draft_prefix_sync(&step.input, &step.restore_state_copies, true, stream)?;
     }
 
     // Record completion of pinned host->device metadata copies BEFORE forward so the next
@@ -617,7 +618,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
         if step.has_penalties() {
             record_prompt_tokens_tls(sess, world_size, step, tp_barrier, stream)?;
         }
-        commit_step_context(sess, tp_comm, runner, step_ctx_meta, stream)?;
+        commit_step_context(sess, tp_comm, runner, step, step_ctx_meta, stream)?;
         clear_draft_aux_capture(runner);
         stream_sync(stream)?;
         log_pp_prof(
@@ -676,7 +677,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
                 record_output_tokens_tls(&out_slots, &out_tokens);
             }
         }
-        commit_step_context(sess, tp_comm, runner, step_ctx_meta, stream)?;
+        commit_step_context(sess, tp_comm, runner, step, step_ctx_meta, stream)?;
         let mut anc_pos = Vec::with_capacity(b);
         let mut anc_slots = Vec::with_capacity(b);
         for s in 0..b {
@@ -744,7 +745,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
     }
     let commits_context = step_ctx_meta.is_some();
     // After the head and the sampler: the drafter shares their scratch.
-    commit_step_context(sess, tp_comm, runner, step_ctx_meta, stream)?;
+    commit_step_context(sess, tp_comm, runner, step, step_ctx_meta, stream)?;
     // The host did not wait for the step: the next one must not overwrite its pinned buffers.
     if commits_context || !reads_tokens {
         async_state.ev_prep_done.record(stream)?;

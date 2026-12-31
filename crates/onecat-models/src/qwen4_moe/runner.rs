@@ -500,7 +500,7 @@ impl ModelRunner for Qwen4MoeRank {
     }
 
     fn draft_prefix_sync(
-        &self,
+        &mut self,
         input: &StepInput,
         copies: &[(i32, i32)],
         restore: bool,

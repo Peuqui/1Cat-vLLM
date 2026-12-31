@@ -6,7 +6,9 @@ use anyhow::{Result, anyhow};
 use onecat_models::{PipelineStage, SpecProfile, StageSpeculator};
 use onecat_ops::{Comm, DeviceBuffer, OnecatStream, Session};
 
-use super::wire::{STEP_MODE_PREFILL_CTX_ONLY, STEP_MODE_PREFILL_SPEC, STEP_MODE_VERIFY_SPEC};
+use super::wire::{
+    PpStepWire, STEP_MODE_PREFILL_CTX_ONLY, STEP_MODE_PREFILL_SPEC, STEP_MODE_VERIFY_SPEC,
+};
 
 /// Whether the stage has a loaded draft model.
 pub(super) fn has_draft<R: PipelineStage>(runner: &R) -> bool {
@@ -23,19 +25,22 @@ pub(super) fn commits_step_context(mode: u8, profile: &SpecProfile) -> bool {
     }
 }
 
-/// Feeds the taps of a step to the drafter, whose `(state slots, positions)` are `meta`; a step
-/// that captured none has no `meta`.
+/// Feeds the taps of a step to the drafter, whose `(state slots, positions)` are `meta`, and saves
+/// the drafter's window with the state snapshots of the step; a step that captured none has no
+/// `meta`, and its snapshots get no window.
 pub(super) fn commit_step_context<R: PipelineStage>(
     sess: &Session,
     tp_comm: Option<&Comm>,
     runner: &mut R,
+    step: &PpStepWire,
     meta: Option<(Vec<i32>, Vec<i32>)>,
     stream: OnecatStream,
 ) -> Result<()> {
     let Some((slots, positions)) = meta else {
         return Ok(());
     };
-    require_speculator(runner)?.draft_commit_context(sess, tp_comm, &slots, &positions, stream)
+    require_speculator(runner)?.draft_commit_context(sess, tp_comm, &slots, &positions, stream)?;
+    runner.draft_prefix_sync(&step.input, &step.save_state_copies, false, stream)
 }
 
 /// Whether the stage keeps verify rollback state that must be snapshotted.

@@ -415,9 +415,10 @@ pub trait ModelRunner: Send {
         bail!("MTP sync forward not supported by this model runner")
     }
 
-    /// Restore before and snapshot after the draft consumes the target's prefill taps.
+    /// Restore before and snapshot after the draft consumes the target's prefill taps. `copies` are
+    /// those of the target's state: `(prefix, sequence)` to restore, `(sequence, prefix)` to save.
     fn draft_prefix_sync(
-        &self,
+        &mut self,
         _input: &StepInput,
         _copies: &[(i32, i32)],
         _restore: bool,
