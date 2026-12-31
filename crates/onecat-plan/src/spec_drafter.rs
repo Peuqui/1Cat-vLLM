@@ -19,6 +19,8 @@ use crate::glm_budget::glm_state_slots;
 use crate::glm_weights::GLM5_DRAFTER_EMBEDDING;
 use crate::tp_split::split_extent;
 
+/// Bytes in front of the ring in a prefix window: the positions of the sequence it holds.
+pub const DRAFT_WINDOW_HEADER_BYTES: usize = 16;
 /// Tokens per page of the drafter's KV ring.
 pub const DRAFT_RING_PAGE: usize = 16;
 
@@ -243,6 +245,13 @@ impl DrafterPlan {
     /// Bytes of one ring page on one card: FP16 K and V of the card's KV heads, every layer.
     fn kv_page_bytes(&self) -> u64 {
         (self.num_layers * 2 * DRAFT_RING_PAGE * self.rank.kv_dim * 2) as u64
+    }
+
+    /// Host bytes of the drafter's share of one prefix snapshot on one card of the last stage: the
+    /// ring of the sequence and which positions it holds (`PrefixWindows` in `onecat-models`).
+    pub fn prefix_window_bytes(&self, verify_tokens: usize) -> Option<u64> {
+        let pages = self.ring(1, verify_tokens)?.pages as u64;
+        Some(DRAFT_WINDOW_HEADER_BYTES as u64 + pages * self.kv_page_bytes())
     }
 
     /// Bytes of the candidate selector's buffers on one card of the last stage for `max_batch`

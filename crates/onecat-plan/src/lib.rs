@@ -178,8 +178,8 @@ pub use scratch_layout::{
 };
 pub use short_prompt_chunking::ShortPromptChunking;
 pub use spec_drafter::{
-    ALL_LAYER_CTX_KV_HEAD_DIMS, DRAFT_RING_PAGE, DraftRowProjection, DrafterEngineBytes,
-    DrafterPlan, DrafterRankDims, qpn8_copy_bytes, qpn8_serves,
+    ALL_LAYER_CTX_KV_HEAD_DIMS, DRAFT_RING_PAGE, DRAFT_WINDOW_HEADER_BYTES, DraftRowProjection,
+    DrafterEngineBytes, DrafterPlan, DrafterRankDims, qpn8_copy_bytes, qpn8_serves,
 };
 pub use spec_policy::{ThroughputRule, VerifyLengthConfig, VerifyLengthParams};
 pub use stage_layout::{DEFAULT_TP_WIDTH, StageLayout, VALID_TP_WIDTHS};

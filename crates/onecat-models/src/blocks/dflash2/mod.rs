@@ -30,6 +30,7 @@ mod glm_reference;
 mod glm_tests;
 pub mod linear;
 mod meta;
+pub mod prefix_window;
 mod rope;
 pub mod round;
 pub use rope::{DFlash2Rope, StepRope};
