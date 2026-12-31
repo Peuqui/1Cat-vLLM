@@ -116,7 +116,7 @@ pub(super) struct StageAsyncState {
 }
 
 impl StageAsyncState {
-    fn new(sess: &Session, is_looped_pp: bool) -> Result<Self> {
+    pub(super) fn new(sess: &Session, is_looped_pp: bool) -> Result<Self> {
         Ok(Self {
             ev_prep_done: Event::new(sess, false)?,
             ev_verify_done: Event::new(sess, false)?,

@@ -32,6 +32,8 @@ mod spec_profile_tests;
 mod stage_cmd_bus;
 mod stage_dispatch;
 mod stage_lockstep;
+#[cfg(test)]
+mod stage_prefix_tests;
 mod stage_sparse_state;
 mod stage_spec_access;
 mod stage_step;

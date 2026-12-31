@@ -15,6 +15,8 @@ mod budget_tp_tests;
 mod drafter_prefix_tests;
 #[cfg(test)]
 mod drafter_scratch_tests;
+#[cfg(test)]
+mod drafter_window_copy_tests;
 mod feed_forward;
 #[cfg(test)]
 mod feed_forward_tests;

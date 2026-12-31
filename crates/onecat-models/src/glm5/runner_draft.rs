@@ -71,6 +71,32 @@ struct Anchor {
     pos: i32,
 }
 
+/// The inputs of the draft round of `anchor` over `blocks`, the KV blocks of its sequence up to the
+/// last row the round writes, one block table entry per ring page. The first `hidden` pages are not
+/// the sequence's: the table, the lengths and the keys the attention may see count from behind
+/// them, the RoPE positions do not.
+fn round_input(anchor: Anchor, slots: Vec<i32>, blocks: &[i32], hidden: usize) -> MtpRoundInput {
+    let drafts = slots.len() - 1;
+    let hidden_rows = (hidden * DRAFT_RING_PAGE) as i32;
+    MtpRoundInput {
+        num_seqs: 1,
+        mtp_steps: drafts as i32,
+        last_accepted_tokens: vec![anchor.token],
+        base_kv_lens: vec![anchor.pos - hidden_rows],
+        verify_slot_mapping: slots,
+        block_table: blocks[hidden..].to_vec(),
+        max_blocks_per_seq: (blocks.len() - hidden) as i32,
+        max_kv_len: anchor.pos - hidden_rows + drafts as i32 + 1,
+        state_slots: vec![anchor.ring_slot as i32],
+        out_state_slots: vec![0; drafts + 1],
+        mtp_seq_slots: vec![0],
+        materialize_logits: false,
+        rope_pos_deltas: vec![hidden_rows],
+        draft_sampling: Vec::new(),
+        plain: false,
+    }
+}
+
 /// A verify step whose context the drafter commits after its forward.
 struct StagedVerify {
     /// The input tokens of the step's rows (anchor and drafts).
@@ -293,8 +319,8 @@ impl Glm5Draft {
     ) -> Result<()> {
         let Anchor {
             ring_slot,
-            token: anchor_token,
             pos: anchor_pos,
+            ..
         } = anchor;
         let k = self.setup.draft_steps;
         let k1 = k + 1;
@@ -316,28 +342,10 @@ impl Glm5Draft {
         for (b, entry) in table.iter_mut().enumerate().take(end).skip(first) {
             *entry = layout.block(ring_slot, b);
         }
-        // The attention starts at the first page the sequence owns: without the pages before it the
-        // table, the lengths and the keys it may see all count from there, only RoPE does not.
+        // The attention starts at the first page the sequence owns.
         self.rows[ring_slot].settle(base);
         let hidden = self.rows[ring_slot].hidden_pages(layout, base);
-        let hidden_rows = (hidden * page) as i32;
-        let round = MtpRoundInput {
-            num_seqs: 1,
-            mtp_steps: k as i32,
-            last_accepted_tokens: vec![anchor_token],
-            base_kv_lens: vec![anchor_pos - hidden_rows],
-            verify_slot_mapping: slots,
-            block_table: table[hidden..end].to_vec(),
-            max_blocks_per_seq: (end - hidden) as i32,
-            max_kv_len: anchor_pos - hidden_rows + k1 as i32,
-            state_slots: vec![ring_slot as i32],
-            out_state_slots: vec![0; k1],
-            mtp_seq_slots: vec![0],
-            materialize_logits: false,
-            rope_pos_deltas: vec![hidden_rows],
-            draft_sampling: Vec::new(),
-            plain: false,
-        };
+        let round = round_input(anchor, slots, &table[..end], hidden);
         let layout = self.engine.prepare_draft_round(
             sess,
             &self.graphs,
@@ -783,3 +791,7 @@ pub(super) fn accepted_count(input_tokens: &[i32], output_tokens: &[i32]) -> usi
     }
     accepted
 }
+
+#[cfg(test)]
+#[path = "runner_draft_round_tests.rs"]
+mod round_tests;
