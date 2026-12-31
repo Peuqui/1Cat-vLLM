@@ -186,20 +186,54 @@ pub fn compute_unified_prefix_state_slots(
     (slots, (slots as u64).saturating_mul(slot_bytes))
 }
 
-/// Probes container-aware (cgroup v2), `RLIMIT_MEMLOCK` (`/proc/self/limits`), and host
-/// (`/proc/meminfo`) available RAM in bytes, deducting OS headroom and weight/PLE mmap
-/// page-cache reserve so pinned L2 slabs never evict PLE tables or fail `cudaHostRegister`.
-pub fn probe_safe_host_ram_bytes(estimated_weights_bytes: u64, has_ple_mmap: bool) -> u64 {
-    let Some((total_ram, avail_ram)) = read_linux_ram_bounds() else {
-        return 0;
-    };
-    let ram_safe =
-        compute_safe_host_ram_bytes(total_ram, avail_ram, estimated_weights_bytes, has_ple_mmap);
-    match read_linux_memlock_limit_bytes() {
-        // Reserve 25% of finite `RLIMIT_MEMLOCK` for CUDA/NCCL/IB/pinned I/O buffers.
-        Some(limit) => ram_safe.min((limit / 4).saturating_mul(3)),
-        None => ram_safe,
+/// What the host says about its RAM, read once; the ceilings of the host pools follow from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostRamReading {
+    pub total_bytes: u64,
+    /// `MemAvailable`, within what a cgroup v2 limit leaves.
+    pub available_bytes: u64,
+    /// Soft `RLIMIT_MEMLOCK`; `None` when unlimited or unknown.
+    pub memlock_limit_bytes: Option<u64>,
+}
+
+impl HostRamReading {
+    pub fn probe() -> Option<Self> {
+        let (total_bytes, available_bytes) = read_linux_ram_bounds()?;
+        Some(Self {
+            total_bytes,
+            available_bytes,
+            memlock_limit_bytes: read_linux_memlock_limit_bytes(),
+        })
     }
+
+    /// Ceiling for pages that CUDA pins (`cudaHostAlloc`, `cudaHostRegister`), after OS headroom
+    /// and the page-cache reserve of weights and PLE tables. `RLIMIT_MEMLOCK` is no part of it:
+    /// the driver does not charge these pages to the limit, which binds `mlock` alone.
+    pub fn cuda_pinnable_bytes(&self, estimated_weights_bytes: u64, has_ple_mmap: bool) -> u64 {
+        compute_safe_host_ram_bytes(
+            self.total_bytes,
+            self.available_bytes,
+            estimated_weights_bytes,
+            has_ple_mmap,
+        )
+    }
+
+    /// Ceiling of the automatic state pool: additionally within 3/4 of a finite
+    /// `RLIMIT_MEMLOCK`. A pool nobody asked for stays off where that limit is small.
+    pub fn auto_state_pool_bytes(&self, estimated_weights_bytes: u64, has_ple_mmap: bool) -> u64 {
+        let ram_safe = self.cuda_pinnable_bytes(estimated_weights_bytes, has_ple_mmap);
+        match self.memlock_limit_bytes {
+            Some(limit) => ram_safe.min((limit / 4).saturating_mul(3)),
+            None => ram_safe,
+        }
+    }
+}
+
+/// [`HostRamReading::auto_state_pool_bytes`] of this host; 0 when it cannot be read.
+pub fn probe_safe_host_ram_bytes(estimated_weights_bytes: u64, has_ple_mmap: bool) -> u64 {
+    HostRamReading::probe().map_or(0, |ram| {
+        ram.auto_state_pool_bytes(estimated_weights_bytes, has_ple_mmap)
+    })
 }
 
 /// Reads the soft `RLIMIT_MEMLOCK` limit (`Max locked memory`) from `/proc/self/limits` in pure

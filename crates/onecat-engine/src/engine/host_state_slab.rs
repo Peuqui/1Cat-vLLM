@@ -149,8 +149,8 @@ impl<T: Send + 'static> ChunkFeeder<T> {
 }
 
 /// Host memory chunk for `HostStateSlab`: prefers prefaulted pinned RAM, and degrades
-/// cleanly to pageable heap RAM when `RLIMIT_MEMLOCK` or host pin quota is exhausted mid-run
-/// (`[V-P0-2]`), so L2 caching never kills an active serving engine.
+/// cleanly to pageable heap RAM when pinning one fails mid-run (`[V-P0-2]`), so L2 caching
+/// never kills an active serving engine.
 enum HostChunkBuf {
     Pinned(PinnedBuf<u8>),
     Pageable(Vec<u8>),
