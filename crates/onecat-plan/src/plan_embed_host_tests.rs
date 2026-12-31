@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // Planner tests of `--embed-on-host`: the embedding leaves the VRAM budget of the stage that holds
 // it, the layer split and block count see that, and a tied head keeps it in VRAM.
 

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // The reads of one load: host-resident stretches and vision runs left out.
 //
 // Every expected value is derived by hand from the rule, not read off `reads()`: a payload byte
