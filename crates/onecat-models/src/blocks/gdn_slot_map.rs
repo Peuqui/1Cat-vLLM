@@ -7,6 +7,7 @@
 // scheduler protocol changes.
 
 use anyhow::{Result, bail};
+use onecat_plan::MAX_PREFIX_POOL_SLOTS;
 use tracing::warn;
 
 /// Computes dedicated GDN prefix-cache snapshot slot count within `budget_bytes`.
@@ -23,7 +24,7 @@ pub fn compute_prefix_gdn_slots(
     let per_slot = num_gdn_layers.saturating_mul(conv_slot_bytes.saturating_add(ssm_slot_bytes));
     budget_bytes
         .checked_div(per_slot)
-        .map_or(16, |slots| slots.min(256))
+        .map_or(16, |slots| slots.min(MAX_PREFIX_POOL_SLOTS))
 }
 
 /// Dynamically sizes the dedicated GDN prefix-cache snapshot pool from available post-base VRAM.
