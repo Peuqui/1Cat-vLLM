@@ -20,7 +20,6 @@ use tracing::info;
 
 use crate::format::{ONECW_FLAG_REPLICATED_OMITTED, OnecwHeader, OnecwManifest};
 use crate::host_resident::HostResidentLayout;
-use crate::host_shared::SharedHostTensors;
 use crate::loader_io::{
     infer_wna16_group_sizes, reader_threads, repack_arena_weights, should_evict_page_cache,
 };
