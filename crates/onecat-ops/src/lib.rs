@@ -60,6 +60,7 @@ pub fn ensure_eager_cuda_module_loading() {
     });
 }
 
+pub use onecat_sys::ffi::ONECAT_QSA_RING_SLOT_BYTES;
 pub use onecat_sys::ffi::{
     ONECAT_NCCL_ID_BYTES, OnecatAttnResStackDesc, OnecatAudioConv1dDesc,
     OnecatAudioConvTranspose1dDesc, OnecatBoundedLmHeadDesc, OnecatC2PoolNormDesc,

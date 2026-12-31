@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20403;
+pub const ONECAT_ABI_VERSION: u32 = 20404;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -2505,6 +2505,17 @@ impl Default for OnecatQsaSparseAttnDesc {
     }
 }
 
+/// One slot of the raw-K ring of the QSA index (`ops_attention_qsa_index.h`).
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatQsaRingSlot {
+    pub rows: [u16; 4 * 128],
+    pub group_start: [i32; 4],
+    pub pad: [u8; 16],
+}
+
+pub const ONECAT_QSA_RING_SLOT_BYTES: usize = std::mem::size_of::<OnecatQsaRingSlot>();
+
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct OnecatQsaPreIndexDesc {
@@ -2534,6 +2545,12 @@ pub struct OnecatQsaPreIndexDesc {
     pub idx_codec: i32,
     pub idx_shard_rank: i32,
     pub idx_shard_count: i32,
+    /// Rotary positions where they differ from `positions` (behind a picture);
+    /// `mrope_positions` ([T, H, W] per token) wins over `rope_positions`.
+    pub rope_positions: *const i32,
+    pub mrope_positions: *const i32,
+    pub mrope_section: [i32; 3],
+    pub interleaved_mrope: bool,
 }
 
 impl Default for OnecatQsaPreIndexDesc {
@@ -2564,6 +2581,10 @@ impl Default for OnecatQsaPreIndexDesc {
             idx_codec: 0,
             idx_shard_rank: 0,
             idx_shard_count: 0,
+            rope_positions: std::ptr::null(),
+            mrope_positions: std::ptr::null(),
+            mrope_section: [0; 3],
+            interleaved_mrope: false,
         }
     }
 }
@@ -2741,6 +2762,8 @@ pub struct OnecatQsaFusedPrepDesc {
     pub idx_shard_count: i32,
     /// Places in the rotary tables, where a picture makes them differ from `positions` (null: the same).
     pub rope_positions: *const i32,
+    pub mrope_section: [i32; 3],
+    pub interleaved_mrope: bool,
 }
 
 impl Default for OnecatQsaFusedPrepDesc {
@@ -2780,6 +2803,8 @@ impl Default for OnecatQsaFusedPrepDesc {
             idx_shard_rank: 0,
             idx_shard_count: 0,
             rope_positions: std::ptr::null(),
+            mrope_section: [0; 3],
+            interleaved_mrope: false,
         }
     }
 }
