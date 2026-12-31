@@ -21,6 +21,7 @@ use crate::scratch_layout::{
     ScratchLayout, ScratchLife, ScratchSlot, ScratchSteps, scratch_aligned,
 };
 use crate::scratch_layout_tests::{MIB, TOKENS, assert_sound, overlap};
+use crate::vision_buffers::VisionWorkspaceDims;
 use crate::vision_buffers_tests::{GLM_DEQUANT, glm_dims};
 use crate::vision_workspace::GLM_PHASE_VISION;
 
@@ -385,16 +386,19 @@ fn the_mlp_buffers_take_the_place_of_the_attention_buffers() {
 #[test]
 fn the_capacity_follows_the_real_checkpoint_configs() {
     let capacity = glm_vision_capacity().unwrap();
-    assert_eq!(capacity.dims, glm_dims());
+    // The GLM blocks normalize q and k, and the planner's views are never split among ranks.
+    let tower = VisionWorkspaceDims {
+        qk_norm: true,
+        split_slack_rows: 0,
+        ..glm_dims()
+    };
+    assert_eq!(capacity.dims, tower);
     assert_eq!(capacity.dequant, GLM_DEQUANT);
     assert_eq!(capacity.max_batch_merged_tokens(), 8000);
     // A step's buffers: the batch of the largest image (or of 500 smallest), and the rows of the
     // step's own tokens.
     let bytes = capacity.buffer_bytes(1024);
-    assert_eq!(
-        bytes,
-        glm_dims().buffer_bytes(32000, 500, 1024, GLM_DEQUANT)
-    );
+    assert_eq!(bytes, tower.buffer_bytes(32000, 500, 1024, GLM_DEQUANT));
     assert_eq!(bytes.step_embeds, 1024 * 4096 * 2);
 }
 
