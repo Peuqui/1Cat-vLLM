@@ -10,11 +10,16 @@ use onecat_ops::DeviceInfo;
 use serde::{Deserialize, Serialize};
 
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
-use crate::capacity::{MIN_KV_BLOCKS, VramBudget, loaded_kv_bytes};
-use crate::config::EngineConfig;
+use crate::capacity::{
+    MIN_KV_BLOCKS, VramBudget, blocks_for_context, loaded_kv_bytes, native_context_tokens,
+};
+use crate::config::{DEFAULT_PREFIX_SNAPSHOT_SLOTS, EngineConfig};
 use crate::deepseek_layout::{dsv41_default_pp_split, dsv41_stage_comp_cache_ratios};
-use crate::generic_budget::compute_generic_vram_budget;
-use crate::glm_budget::glm_stage_budget;
+use crate::draft_staging::draft_staging_blocks;
+use crate::generic_budget::{
+    MAX_PREFIX_POOL_SLOTS, MAX_PREFIX_SNAPSHOT_SLOTS, compute_generic_vram_budget,
+};
+use crate::glm_budget::{glm_max_batch, glm_stage_budget};
 use crate::glm_weights::GlmWeightLayout;
 use crate::model_config::{LayerKind, ModelConfig, ModelFamily};
 use crate::spec_drafter::{DrafterPlan, RunDrafter};
@@ -436,7 +441,7 @@ pub(crate) fn optimal_layer_split(
 }
 
 /// Budget of one stage on its card, with the estimator of the model family, and the prefix-state
-/// slots the stage can hold next to it (none for GLM-5.3, whose snapshots are not planned yet).
+/// slots the stage can hold next to it (for GLM-5.3 the count `plan_pp_stages` asks for).
 #[allow(clippy::too_many_arguments)]
 fn stage_budget(
     config: &EngineConfig,
@@ -447,11 +452,14 @@ fn stage_budget(
     dcp_size: usize,
     prefill_chunk: usize,
     prefix_ratio: f32,
+    snapshot_slots: usize,
     share: StageShare,
     card: &StageCard,
     own_pack: Option<OnecwPackProbe>,
 ) -> (VramBudget, usize) {
     if let Some(glm_weights) = glm_weights {
+        // GLM's snapshot slots are a count `plan_pp_stages` fixes for every stage, not a share of
+        // this stage's memory: the stage pays for them and reports the count back.
         let budget = glm_stage_budget(
             config,
             model_cfg,
@@ -460,11 +468,12 @@ fn stage_budget(
             drafter,
             dcp_size,
             prefill_chunk,
+            snapshot_slots,
             share,
             card.total_vram_bytes,
             card.total_vram_bytes,
         );
-        (budget, 0)
+        (budget, snapshot_slots)
     } else {
         compute_generic_vram_budget(
             config,
@@ -486,6 +495,15 @@ fn stage_budget(
 /// prefix-state slots to plan with: those of the own stage when its weights come from its pack,
 /// otherwise the fewest of all stages (every stage keeps its part of a cached prefix's state).
 ///
+/// GLM with prefix cache sizes its snapshot slots of the KDA state here, one count for all stages
+/// (returned as the prefix-state slots, so it becomes `PrefixStateBudget::l1_gpu_slots`): at
+/// least one per sequence and by default `DEFAULT_PREFIX_SNAPSHOT_SLOTS`.
+/// - With `--max-context`, that context comes first: its blocks are kept, and every block beyond
+///   becomes snapshot slots, up to `MAX_PREFIX_SNAPSHOT_SLOTS`. A request the floor of one slot per
+///   sequence cannot carry stays unmet here and fails in the plan's capacity check.
+/// - Without it, the context is what remains after the default count (the model's own context at
+///   most): there is no request to protect, so the slots are reserved first.
+///
 /// `pack` is the manifest of this process's pack. It prices the own stage when it matches the
 /// stage's TP width, the pipeline and the stage number, as for a plan without stages.
 #[allow(clippy::too_many_arguments)]
@@ -499,6 +517,79 @@ pub(crate) fn plan_pp_stages(
     prefix_ratio: f32,
     pack: Option<OnecwPackProbe>,
     cards: &[StageCard],
+) -> Result<(PpStagePlan, VramBudget, usize)> {
+    let plan_with = |snapshot_slots: usize| {
+        plan_stages(
+            config,
+            model_cfg,
+            spec_budget,
+            drafter,
+            dcp_size,
+            prefill_chunk,
+            prefix_ratio,
+            pack,
+            cards,
+            snapshot_slots,
+        )
+    };
+    if model_cfg.family != ModelFamily::Glm5Next || !config.enable_prefix_cache {
+        return plan_with(0);
+    }
+    let floor = glm_max_batch(config.max_concurrency);
+    if floor > MAX_PREFIX_POOL_SLOTS {
+        bail!(
+            "the prefix cache needs one snapshot slot per sequence, but max_concurrency {floor} \
+             exceeds the {MAX_PREFIX_POOL_SLOTS} slots a pool holds; lower the concurrency or \
+             disable the prefix cache"
+        );
+    }
+    let wanted = floor.max(DEFAULT_PREFIX_SNAPSHOT_SLOTS);
+    let ceiling = wanted.max(MAX_PREFIX_SNAPSHOT_SLOTS);
+    let mut best = plan_with(floor)?;
+    // A context needs its own blocks and those the coordinator keeps back for drafts.
+    let staging = if spec_budget.1 > 0 {
+        draft_staging_blocks(floor)
+    } else {
+        0
+    };
+    let blocks_of = |context| blocks_for_context(context, config.block_size) + staging;
+    let target_blocks = if config.max_context > 0 {
+        blocks_of(config.max_context)
+    } else {
+        let at_wanted = plan_with(wanted)?;
+        at_wanted
+            .0
+            .num_kv_blocks()
+            .min(blocks_of(native_context_tokens(model_cfg)))
+    };
+    // Blocks never grow with more slots, so the largest count that keeps the target is a bisection.
+    let (mut low, mut high) = (floor, ceiling);
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        let candidate = plan_with(mid)?;
+        if candidate.0.num_kv_blocks() >= target_blocks {
+            low = mid;
+            best = candidate;
+        } else {
+            high = mid - 1;
+        }
+    }
+    Ok(best)
+}
+
+/// The layer split and budgets of `plan_pp_stages` for a fixed number of snapshot slots.
+#[allow(clippy::too_many_arguments)]
+fn plan_stages(
+    config: &EngineConfig,
+    model_cfg: &ModelConfig,
+    spec_budget: (SpecAccelPolicy, usize),
+    drafter: Option<RunDrafter<'_>>,
+    dcp_size: usize,
+    prefill_chunk: usize,
+    prefix_ratio: f32,
+    pack: Option<OnecwPackProbe>,
+    cards: &[StageCard],
+    snapshot_slots: usize,
 ) -> Result<(PpStagePlan, VramBudget, usize)> {
     let num_stages = cards.len();
     // Every stage is priced with the width of its own stage.
@@ -525,6 +616,7 @@ pub(crate) fn plan_pp_stages(
             dcp_size,
             prefill_chunk,
             prefix_ratio,
+            snapshot_slots,
             share_of(first_layer, num_layers, stage),
             &cards[stage],
             own_pack,
@@ -570,6 +662,17 @@ pub(crate) fn plan_pp_stages(
             && own_pack.is_some_and(|p| p.matches_pp_stage(&stage_configs[stage]));
         let (budget, stage_prefix_slots) = budget_of(first_layer, num_layers, stage, own_pack);
         prefix_slots.push(stage_prefix_slots);
+        // A stage without KDA layers has no snapshot to hold and would report zero slots, which
+        // the plan reads as "no prefix cache" and the runner refuses.
+        if snapshot_slots > 0
+            && !model_cfg.layer_types[first_layer..first_layer + num_layers]
+                .contains(&LayerKind::KdaAttention)
+        {
+            bail!(
+                "pipeline stage {stage} holds no KDA layer and no state to snapshot, so the prefix \
+                 cache has no snapshot slots on it; use fewer stages or --no-prefix-cache"
+            );
+        }
         let kv_layers = share.kv_layers(model_cfg);
         stages.push(PpStage {
             stage,
@@ -618,6 +721,9 @@ mod bound_tests;
 #[cfg(test)]
 #[path = "pp_stages_glm_tests.rs"]
 mod glm_tests;
+#[cfg(test)]
+#[path = "pp_stages_prefix_tests.rs"]
+mod prefix_tests;
 #[cfg(test)]
 #[path = "pp_stages_split_tests.rs"]
 mod split_tests;

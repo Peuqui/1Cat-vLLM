@@ -150,6 +150,7 @@ fn run(kind: Stage, members: &[usize], checkpoint: &Path) -> Result<Vec<Vec<Vec<
         &Glm5RunnerConfig {
             max_step_tokens: STEP_TOKENS,
             max_context: CONTEXT,
+            prefix_slots: 0,
             kv_blocks: SLOTS * BLOCKS_PER_SEQ + 1,
             spec_tokens: 0,
             tap_layers: Vec::new(),

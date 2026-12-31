@@ -121,6 +121,7 @@ fn load(
     let config = Glm5RunnerConfig {
         max_step_tokens: MAX_STEP,
         max_context,
+        prefix_slots: 0,
         kv_blocks: sequences * TABLE_BLOCKS + 1,
         drafter_scratch: Some(
             glm_drafter_cut_for(WIDTH)

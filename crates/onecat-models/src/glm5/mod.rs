@@ -12,6 +12,8 @@ mod budget_on_card_tests;
 #[cfg(test)]
 mod budget_tp_tests;
 #[cfg(test)]
+mod drafter_prefix_tests;
+#[cfg(test)]
 mod drafter_scratch_tests;
 mod feed_forward;
 #[cfg(test)]
@@ -22,6 +24,8 @@ mod hc_tests;
 mod head;
 #[cfg(test)]
 mod head_shard_tests;
+#[cfg(test)]
+mod host_tier_tests;
 mod indexer;
 #[cfg(test)]
 mod indexer_chunk_tests;
@@ -67,10 +71,15 @@ mod mlp_tests;
 mod moe;
 #[cfg(test)]
 mod moe_tests;
+#[cfg(test)]
+mod prefix_tests;
+#[cfg(test)]
+mod router_flips;
 mod runner;
 #[cfg(test)]
 mod runner_batch_tests;
 mod runner_draft;
+mod runner_draft_prefix;
 #[cfg(test)]
 mod runner_draft_tests;
 #[cfg(test)]

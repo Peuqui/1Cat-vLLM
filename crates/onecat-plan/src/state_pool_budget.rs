@@ -417,7 +417,7 @@ pub fn estimate_prefix_state_slot_bytes(
             ModelFamily::Glm5Next => {
                 // A snapshot is the KDA state of a stage's layers (the mean over the stages; the
                 // pipeline plan budgets each stage with its own count) as one rank holds it: its
-                // share of the value heads. No host tier.
+                // share of the value heads. The host tier is planned by `requested_state_pool`.
                 let local_layers = model_cfg.num_kda_layers().div_ceil(pp).max(1) as u64;
                 let rank_heads = GlmTpDims::new(model_cfg, config.tp_size())?.kda_heads;
                 let slot = local_layers

@@ -185,6 +185,7 @@ fn run(
 ) -> Result<Run> {
     let config = Glm5RunnerConfig {
         max_context: MAX_CONTEXT,
+        prefix_slots: 0,
         kv_blocks: 2 * SEQ_BLOCKS + 1,
         ..runner_config(cfg, width, SPEC_TOKENS, 2)?
     };

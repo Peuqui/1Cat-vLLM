@@ -101,8 +101,8 @@ impl SchedulerCliArgs {
         {
             anyhow::bail!("--hicache-gb must be a finite non-negative value, got {v}");
         }
-        // Omitting `--hicache-gb` keeps lazy-pinned State-Only L2 auto-enabled; passing
-        // `--hicache-gb 0` explicitly disables ALL L2 offload (both KV and prefix state).
+        // Omitting `--hicache-gb` keeps lazy-pinned State-Only L2 auto-enabled, except for GLM,
+        // whose state tier exists only on request; `--hicache-gb 0` disables ALL L2 offload.
         let auto_l2_state_pool = !matches!(hicache_gb, Some(v) if v <= 0.0);
         let cfg = SchedulerPolicyConfig {
             interactive_pp: self.interactive_pp,

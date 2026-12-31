@@ -83,7 +83,8 @@ fn kda_budget_formula_matches_the_allocation() -> Result<()> {
     let sess = session()?;
     for width in WIDTHS {
         let (spec, heads) = rank_spec(&cfg, width)?;
-        let pool = HybridGdnPool::alloc(&sess, &spec.kda.pool_config(1, 4), sess.compute_stream())?;
+        let pool =
+            HybridGdnPool::alloc(&sess, &spec.kda.pool_config(1, 4, 0), sess.compute_stream())?;
         let layer = &pool.layers[0];
         assert_eq!(
             ((layer.conv_state.len() + layer.ssm_state.len()) / pool.phys_total_slots) as u64,

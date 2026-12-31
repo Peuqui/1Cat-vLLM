@@ -139,12 +139,12 @@ impl Glm5Stage {
             .count()
     }
 
-    /// Geometry of the pool that holds the recurrent state of this stage's KDA layers for
-    /// `usable_slots` sequence slots.
-    pub fn kda_pool_config(&self, usable_slots: usize) -> GdnPoolConfig {
+    /// Geometry of the pool that holds the recurrent state of this stage's KDA layers: `usable_slots`
+    /// sequence slots and `prefix_slots` snapshot slots.
+    pub fn kda_pool_config(&self, usable_slots: usize, prefix_slots: usize) -> GdnPoolConfig {
         self.spec
             .kda
-            .pool_config(self.kda_layer_count(), usable_slots)
+            .pool_config(self.kda_layer_count(), usable_slots, prefix_slots)
     }
 
     /// Applies the tokens the last verify accepted on the slots of `batch` to every KDA layer:

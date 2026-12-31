@@ -5,7 +5,7 @@
 use anyhow::{Context, Result, bail};
 use onecat_ops::{BackendInfo, DeviceInfo};
 use serde::{Deserialize, Serialize};
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::accel::{
     AccelerationProfile, AccelerationRegistry, SpecAccelPolicy, spec_dynamic_active,
@@ -19,11 +19,12 @@ use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::plan_widths::{check_stage_widths, stage_dcp_size};
 use crate::pp_stages::{PpStagePlan, stage_cards};
 use crate::qwen4_rope::Qwen4Rope;
+use crate::requested_state_tier::{requestable_host_ram_bytes, requested_state_pool};
 use crate::scheduler_config::SchedulerPolicyConfig;
 use crate::spec_drafter::DrafterPlan;
 use crate::stage_layout::StageLayout;
 use crate::state_pool_budget::{
-    PrefixStateBudget, estimate_prefix_state_slot_bytes, probe_safe_host_ram_bytes,
+    HostRamReading, PrefixStateBudget, estimate_prefix_state_slot_bytes, probe_safe_host_ram_bytes,
     resolve_l2_state_pool_budget,
 };
 use crate::vram_budget::{
@@ -604,21 +605,46 @@ impl SM70ExecutionPlan {
         } else {
             0
         };
-        let (l2_host_slots, l2_host_bytes_per_rank, l2_auto_enabled) = resolve_l2_state_pool_budget(
-            state_kind,
-            model_cfg.family.supports_l2_state_offload(),
-            model_cfg.family.supports_l2_hicache() && !host_kv.active_sparse_enabled(),
-            config.enable_prefix_cache,
-            host_slot_bytes,
-            config.tp_size(),
-            explicit_state_host_bytes,
-            scheduler.auto_l2_state_pool,
-            safe_host_ram,
-        );
+        let state_on_request = model_cfg.family.capabilities().l2_state_on_request;
+        let (l2_host_slots, l2_host_bytes_per_rank, l2_auto_enabled) = if state_on_request {
+            let requested_gb = if config.enable_prefix_cache && budget.prefix_gdn_slots_est > 0 {
+                config.host_memory.hicache_cpu_gb
+            } else {
+                0.0
+            };
+            let pinnable =
+                requestable_host_ram_bytes(HostRamReading::probe(), has_ple_mmap, embed_host_bytes);
+            let (slots, bytes) = requested_state_pool(
+                requested_gb,
+                config,
+                model_cfg,
+                pp_stages.as_ref(),
+                spec_drafter.as_ref().map(|d| (d, mtp_steps)),
+                budget.prefix_gdn_slots_est,
+                pinnable,
+            )?;
+            (slots, bytes, false)
+        } else {
+            resolve_l2_state_pool_budget(
+                state_kind,
+                model_cfg.family.supports_l2_state_offload(),
+                model_cfg.family.supports_l2_hicache() && !host_kv.active_sparse_enabled(),
+                config.enable_prefix_cache,
+                host_slot_bytes,
+                config.tp_size(),
+                explicit_state_host_bytes,
+                scheduler.auto_l2_state_pool,
+                safe_host_ram,
+            )
+        };
         let prefix_state = PrefixStateBudget {
             kind: state_kind,
             gpu_bytes_per_slot: gpu_slot_bytes,
-            host_bytes_per_slot: host_slot_bytes,
+            host_bytes_per_slot: if state_on_request && l2_host_slots > 0 {
+                l2_host_bytes_per_rank / l2_host_slots as u64
+            } else {
+                host_slot_bytes
+            },
             l1_gpu_slots: if state_kind.has_prefix_state() && config.enable_prefix_cache {
                 budget.prefix_gdn_slots_est
             } else {
@@ -669,6 +695,15 @@ impl SM70ExecutionPlan {
             effective.kv_codec,
         ) {
             warn!("{msg}");
+        }
+        if model_cfg.family == ModelFamily::Glm5Next && prefix_state.l1_gpu_slots > 0 {
+            info!(
+                max_context = resolved_max_context,
+                requested_max_context = config.max_context,
+                snapshot_slots = prefix_state.l1_gpu_slots,
+                kv_blocks = vram.num_kv_blocks,
+                "prefix cache: snapshot slots planned after the requested context"
+            );
         }
         Ok(Self {
             model_family: model_cfg.family,

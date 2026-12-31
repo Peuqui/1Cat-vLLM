@@ -56,6 +56,9 @@ pub struct ModelCapabilities {
     pub supports_l2_hicache: bool,
     /// Whether the family supports decoupled L2 CPU pinned prefix-state offload (`HostStateSlab`).
     pub supports_l2_state_offload: bool,
+    /// Whether that state tier exists only when `--hicache-gb` asks for it, with the budget counted
+    /// over all ranks of the pipeline. Without a request no host RAM is taken.
+    pub l2_state_on_request: bool,
     /// Whether the rank runner only gathers rows from the token embedding (no GEMM, copy or tied
     /// LM head reads it), so the table may sit in host RAM and be read over UVA (`--embed-on-host`).
     pub supports_host_embedding: bool,
@@ -84,6 +87,7 @@ impl ModelFamily {
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
+                l2_state_on_request: false,
                 supports_host_embedding: false,
                 dflash2_mlp_down_row_scale_floor: 1.0,
             },
@@ -101,6 +105,7 @@ impl ModelFamily {
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
                 supports_l2_state_offload: false,
+                l2_state_on_request: false,
                 supports_host_embedding: false,
                 dflash2_mlp_down_row_scale_floor: 1.0,
             },
@@ -118,6 +123,7 @@ impl ModelFamily {
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
+                l2_state_on_request: false,
                 supports_host_embedding: false,
                 dflash2_mlp_down_row_scale_floor: 1.0,
             },
@@ -136,6 +142,7 @@ impl ModelFamily {
                 fixed_kv_codec: Some(KvCodecKind::Int8PerTokenHead),
                 supports_l2_hicache: false,
                 supports_l2_state_offload: true,
+                l2_state_on_request: false,
                 supports_host_embedding: true,
                 dflash2_mlp_down_row_scale_floor: 1.0,
             },
@@ -153,6 +160,7 @@ impl ModelFamily {
                 fixed_kv_codec: Some(KvCodecKind::Int8PerTokenHead),
                 supports_l2_hicache: false,
                 supports_l2_state_offload: true,
+                l2_state_on_request: false,
                 // Its loader does not take host-resident tensors.
                 supports_host_embedding: false,
                 dflash2_mlp_down_row_scale_floor: 1.0,
@@ -171,6 +179,7 @@ impl ModelFamily {
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
+                l2_state_on_request: false,
                 supports_host_embedding: false,
                 dflash2_mlp_down_row_scale_floor: 1.0,
             },
@@ -188,6 +197,7 @@ impl ModelFamily {
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
+                l2_state_on_request: false,
                 supports_host_embedding: false,
                 dflash2_mlp_down_row_scale_floor: 1.0,
             },
@@ -207,6 +217,7 @@ impl ModelFamily {
                 fixed_kv_codec: None,
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
+                l2_state_on_request: false,
                 supports_host_embedding: false,
                 dflash2_mlp_down_row_scale_floor: 1.0,
             },
@@ -228,6 +239,7 @@ impl ModelFamily {
                 fixed_kv_codec: Some(KvCodecKind::Int8PerTokenHead),
                 supports_l2_hicache: false,
                 supports_l2_state_offload: true,
+                l2_state_on_request: true,
                 // The first stage only gathers rows (`embedding_lookup_fp16`); no GEMM or head reads it.
                 supports_host_embedding: true,
                 // Layer 0 writes massive activations: the `down_proj` output reaches 5e4 at a row
@@ -378,9 +390,15 @@ impl ModelFamily {
         (
             0.0,
             Some(format!(
-                "L2 HiCache is not supported by {}, so --hicache-gb {requested_gb} is ignored \
-                 (this family has no host KV offload path)",
-                self.as_str()
+                "L2 HiCache of KV blocks is not supported by {}, so --hicache-gb {requested_gb} \
+                 {}",
+                self.as_str(),
+                if self.supports_l2_state_offload() {
+                    "budgets only the host tier of the recurrent prefix state (nothing with \
+                     --no-prefix-cache)"
+                } else {
+                    "is ignored (this family has no host offload path)"
+                }
             )),
         )
     }
@@ -671,14 +689,19 @@ mod tests {
 
     #[test]
     fn hicache_budget_is_dropped_with_a_diagnostic_only_without_host_offload() {
+        // A family that offloads only its recurrent state says what the budget still does.
         let (gb, note) = ModelFamily::DeepseekV41.resolve_hicache_cpu_gb(64.0);
         assert_eq!(gb, 0.0);
         let note = note.expect("a dropped --hicache-gb budget must be diagnosed");
         assert!(
-            note.contains("L2 HiCache is not supported by deepseek_v41"),
+            note.contains("L2 HiCache of KV blocks is not supported by deepseek_v41"),
             "got: {note}"
         );
-        assert!(note.contains("--hicache-gb 64 is ignored"), "got: {note}");
+        assert!(
+            note.contains("budgets only the host tier of the recurrent prefix state"),
+            "got: {note}"
+        );
+        assert!(!note.contains("ignored"), "got: {note}");
 
         // A disabled request is not a dropped one.
         assert_eq!(
@@ -696,6 +719,13 @@ mod tests {
         ] {
             assert_eq!(family.resolve_hicache_cpu_gb(2.5), (2.5, None));
         }
+    }
+
+    #[test]
+    fn only_glm_keeps_its_state_tier_on_request() {
+        let glm = ModelFamily::Glm5Next.capabilities();
+        assert!(glm.supports_l2_state_offload && glm.l2_state_on_request);
+        assert!(!ModelFamily::DeepseekV41.capabilities().l2_state_on_request);
     }
 
     #[test]

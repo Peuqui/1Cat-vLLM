@@ -20,8 +20,10 @@ use anyhow::Result;
 const DRAFTS_AFTER_THE_LAYERS: &str = "runner_draft.rs";
 
 /// Files that only name the `Event` type, in the signature of a trait method they implement (the
-/// engine hands the event in). Every other token stays forbidden there.
-const NAMES_THE_EVENT_TYPE: [&str; 1] = ["runner_spec.rs"];
+/// engine hands the event in; the file never creates or records one): the drafter's methods of
+/// `StageSpeculator`, and the host tier of the KDA snapshots in `ModelRunner`, whose copies touch
+/// only the state pool, which is persistent. Every other token stays forbidden there.
+const NAMES_THE_EVENT_TYPE: [&str; 2] = ["runner_spec.rs", "runner_model.rs"];
 
 /// What creates, orders or synchronises a stream other than the compute stream the layers run on.
 const FORBIDDEN: [&str; 10] = [

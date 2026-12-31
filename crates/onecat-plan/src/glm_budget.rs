@@ -309,9 +309,10 @@ pub(crate) fn glm_handover_ring_bytes(
     (receive + send) as u64
 }
 
-/// Budget of the GLM stage `share` on a card with `total` / `free` bytes. Only the usable bytes
-/// come from the generic estimate; weights (the pack's tensor sizes in `weights`), workspace,
-/// recurrent state and KV blocks are GLM's.
+/// Budget of the GLM stage `share` on a card with `total` / `free` bytes, with `prefix_slots`
+/// snapshot slots of the KDA state. Only the usable bytes come from the generic estimate;
+/// weights (the pack's tensor sizes in `weights`), workspace, recurrent state and KV blocks are
+/// GLM's.
 ///
 /// The budget is that of ONE rank of the stage, whose width `weights` carries (`GlmTpDims`):
 /// weights, KDA state and scratch follow the heads and widths the rank holds, while the KV bytes
@@ -325,6 +326,7 @@ pub(crate) fn glm_stage_budget(
     drafter: Option<RunDrafter<'_>>,
     dcp_size: usize,
     prefill_chunk: usize,
+    prefix_slots: usize,
     share: StageShare,
     total_vram_bytes: u64,
     free_vram_bytes: u64,
@@ -363,7 +365,10 @@ pub(crate) fn glm_stage_budget(
         + kda_layers
             * (kda_slot_bytes(model_cfg, tp.kda_heads)
                 + kda_replay_slot_bytes(model_cfg, tp.kda_heads, mtp_steps));
-    let state_bytes = glm_state_slots(max_batch) * slot_bytes;
+    // A snapshot is the KDA state of one slot; the indexer rings need none (see
+    // `Glm5IndexerCache`: its tail is empty at every block boundary).
+    let prefix_bytes = prefix_slots as u64 * kda_layers * kda_slot_bytes(model_cfg, tp.kda_heads);
+    let state_bytes = glm_state_slots(max_batch) * slot_bytes + prefix_bytes;
 
     // The workspace is what a loaded stage allocates (`glm_stage_scratch_bytes`), the LM
     // head on the last stage, the transfer rings and the stage's reserve. The indexer's

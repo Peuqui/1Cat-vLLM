@@ -46,6 +46,9 @@ pub struct Glm5RunnerConfig {
     /// Most sequences in flight; each gets one KDA and indexer-ring slot.
     pub max_batch: usize,
     pub max_context: usize,
+    /// Snapshots of the KDA state the prefix cache restores a sequence from
+    /// (`PrefixStateBudget::l1_gpu_slots`); zero without prefix cache.
+    pub prefix_slots: usize,
     /// Tokens per latent-cache block.
     pub block_size: usize,
     /// Blocks of every MLA layer, the padding block included: the planner's `num_kv_blocks`, the
@@ -70,18 +73,31 @@ pub struct Glm5RunnerConfig {
 
 impl Glm5RunnerConfig {
     /// The stage runs on `plan.tp_size()` cards; a model dimension that width does not divide is an
-    /// error naming it (`GlmTpDims`). A plan with `mtp_steps` draft tokens makes a speculative
-    /// runner.
+    /// error naming it (`GlmTpDims`). The prefix cache needs the snapshot slots of the pipeline
+    /// plan, and a plan without them is refused rather than served wrongly. A plan with
+    /// `mtp_steps` draft tokens makes a speculative runner.
     pub fn from_plan(plan: &SM70ExecutionPlan, model_cfg: &ModelConfig) -> Result<Self> {
         let tp = GlmTpDims::new(model_cfg, plan.tp_size())?;
         let max_batch = glm_max_batch(plan.max_concurrency);
         let max_step_tokens = glm_step_tokens(plan.prefill_chunk, max_batch, plan.mtp_steps);
+        let prefix_slots = if plan.enable_prefix_cache {
+            plan.prefix_state.l1_gpu_slots
+        } else {
+            0
+        };
+        if plan.enable_prefix_cache && prefix_slots == 0 {
+            bail!(
+                "the plan holds no snapshot slots for the prefix cache (only the pipeline plan sizes \
+                 them); pass --no-prefix-cache"
+            );
+        }
         let drafter = plan.spec_drafter.as_ref();
         Ok(Self {
             tp,
             max_step_tokens,
             max_batch,
             max_context: plan.max_context,
+            prefix_slots,
             block_size: plan.block_size,
             kv_blocks: plan.vram.num_kv_blocks,
             spec_tokens: plan.mtp_steps,
@@ -139,11 +155,6 @@ impl Glm5Runner {
         plan: &SM70ExecutionPlan,
         rank: usize,
     ) -> Result<Self> {
-        // The runner holds no state snapshots (`num_gdn_prefix_slots` stays 0), and without them
-        // the engine reuses no prefix of a model with recurrent state.
-        if plan.enable_prefix_cache {
-            warn!("GLM-5.3 does not reuse prefixes yet: every prompt is computed from its start");
-        }
         Self::new(
             sess,
             arena,
@@ -193,8 +204,11 @@ impl Glm5Runner {
         let stage = Glm5Stage::resolve(sess, &arena, model_cfg, &spec, layers.clone())?;
         let stage_bytes = vram.take()?;
 
-        let kda_pool =
-            HybridGdnPool::alloc(sess, &stage.kda_pool_config(config.max_batch), stream)?;
+        let kda_pool = HybridGdnPool::alloc(
+            sess,
+            &stage.kda_pool_config(config.max_batch, config.prefix_slots),
+            stream,
+        )?;
         let kda_pool_bytes = vram.take()?;
         let total_kv_blocks = kv_blocks(&layers, model_cfg, config)?;
         let block_size = config.block_size as i32;
@@ -239,8 +253,9 @@ impl Glm5Runner {
                         rms_eps: model_cfg.rms_norm_eps,
                         rank,
                         width: config.tp.width(),
-                        // The sequence slots and the dummy slot.
+                        // The sequence slots and the dummy slot; snapshots never verify.
                         ring_slots: kda_pool.phys_dummy_slot as usize + 1,
+                        prefix_slots: kda_pool.prefix_slots,
                         draft_steps: config.spec_tokens,
                         host_tensors: config.drafter_host_tensors.clone(),
                     },

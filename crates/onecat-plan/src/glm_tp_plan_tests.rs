@@ -132,6 +132,7 @@ fn every_stage_of_1_2_2_is_the_budget_of_one_rank_of_its_width() {
                 None,
                 1,
                 plan.prefill_chunk,
+                0,
                 share,
                 cards[stage.stage],
                 cards[stage.stage],

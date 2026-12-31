@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // `ModelRunner` of `Glm5Runner`: step metadata, eager forward and the LM head.
-// What the runner does not support yet (state snapshots, KV host offload, embeddings,
-// LoRA) keeps the trait's defaults; the GLM-specific refusals are below.
+// What the runner does not support yet (KV host offload, embeddings, LoRA) keeps the
+// trait's defaults; the GLM-specific refusals are below.
 
 use std::ffi::c_void;
 use std::ptr;
 
 use anyhow::{Result, bail};
 use onecat_ops::ssm as ops_ssm;
-use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatStream, Session};
+use onecat_ops::{
+    Comm, DeviceMutPtr, DevicePtr, Event, HostMutPtr, HostPtr, OnecatStream, Session,
+};
 
 use super::Glm5Runner;
+use crate::blocks::dflash2::prefix_window::PrefixWindows;
 use crate::{GraphCaptureDims, ModelRunner, StepInput};
 
 impl Glm5Runner {
@@ -204,5 +207,88 @@ impl ModelRunner for Glm5Runner {
 
     fn usable_gdn_slots(&self) -> usize {
         self.kda_pool.usable_slots
+    }
+
+    fn num_gdn_prefix_slots(&self) -> usize {
+        self.kda_pool.prefix_slots
+    }
+
+    #[inline]
+    fn gdn_host_bytes_per_slot(&self) -> usize {
+        let draft = self.draft_windows().map_or(0, PrefixWindows::host_bytes);
+        self.kda_pool.host_bytes_per_slot() + draft
+    }
+
+    fn evict_gdn_slot_to_host_async(
+        &self,
+        slot: usize,
+        dst_host_buf: HostMutPtr,
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        let state =
+            self.kda_pool
+                .evict_slot_to_host_async(slot, dst_host_buf, dma_stream, done_event)?;
+        let Some(windows) = self.draft_windows() else {
+            return Ok(state);
+        };
+        windows.demote(
+            self.snapshot_index(slot as i32)?,
+            dst_host_buf.byte_add(state),
+        )?;
+        Ok(state + windows.host_bytes())
+    }
+
+    fn prefetch_gdn_slot_from_host_async(
+        &self,
+        src_host_buf: HostPtr,
+        slot: usize,
+        dma_stream: OnecatStream,
+        done_event: &Event,
+    ) -> Result<usize> {
+        let state = self.kda_pool.prefetch_slot_from_host_async(
+            src_host_buf,
+            slot,
+            dma_stream,
+            done_event,
+        )?;
+        let Some(windows) = self.draft_windows() else {
+            return Ok(state);
+        };
+        windows.promote(
+            src_host_buf.byte_add(state),
+            self.snapshot_index(slot as i32)?,
+        )?;
+        Ok(state + windows.host_bytes())
+    }
+
+    fn restore_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
+        self.kda_pool.restore_prefix_states_main(copies, stream)?;
+        // A prefix hit sends no reset for the slot. The restored state is the new sequence's;
+        // the tokens the slot's last verify accepted belong to the sequence before it and must
+        // not be replayed into it. Its rows in the drafter's ring come with `draft_prefix_sync`.
+        let restored: Vec<i32> = copies.iter().map(|&(_, slot)| slot).collect();
+        self.forget_sequences(&restored)
+    }
+
+    fn save_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
+        self.kda_pool.save_prefix_states(copies, stream)?;
+        // The snapshot has no drafter window until `draft_prefix_sync` saves one.
+        if let Some(windows) = self.draft_windows() {
+            for &(_, prefix) in copies {
+                windows.forget(self.snapshot_index(prefix)?)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn draft_prefix_sync(
+        &mut self,
+        _input: &StepInput,
+        copies: &[(i32, i32)],
+        restore: bool,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.sync_draft_windows(copies, restore, stream)
     }
 }

@@ -169,6 +169,7 @@ pub(super) fn runner_config(
         max_step_tokens: MAX_STEP_TOKENS,
         max_batch,
         max_context: TABLE_BLOCKS * BLOCK_SIZE,
+        prefix_slots: 0,
         block_size: BLOCK_SIZE,
         kv_blocks: max_batch * TABLE_BLOCKS + 1,
         spec_tokens,

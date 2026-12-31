@@ -23,8 +23,9 @@ const BLOCK_TOKENS: usize = 16;
 /// utilisation 0.97.
 const LAST_STAGE_TOKENS_WITH_REPLICATED_HEAD: usize = 967_904;
 /// The same with the head divided by vocabulary rows: the two cards share the weight and the
-/// logits of the rows each of them projects. This planner reserves no prefix snapshot slot and no
-/// card memory for the collective group, which the recount of a loaded stage measures.
+/// logits of the rows each of them projects. These counts are those of a plan without prefix
+/// snapshot slots; the planner reserves no card memory for the collective group, which the recount
+/// of a loaded stage measures.
 const LAST_STAGE_TOKENS_WITH_DIVIDED_HEAD: usize = 1_125_024;
 /// What the drafter worked in beside the scratch of the last stage: per token of a step the five
 /// taps, the context (FP16, hidden 4096) and K and V of 4 heads of 128, and a workspace of 128 MiB.
@@ -72,6 +73,8 @@ fn three_stage_plan_with(
         gpu_memory_util: util,
         mtp_steps: 6,
         prefill_chunk: chunk,
+        // The recorded token counts are those of the layers, the head and the drafter alone.
+        enable_prefix_cache: false,
         strict_plan: false,
         host_memory: HostMemory {
             embed_on_host: true,

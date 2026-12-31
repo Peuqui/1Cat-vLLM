@@ -43,6 +43,7 @@ pub(super) fn config(cfg: &ModelConfig) -> Glm5RunnerConfig {
         max_step_tokens: MAX_STEP_TOKENS,
         max_batch: MAX_BATCH,
         max_context: MAX_CONTEXT,
+        prefix_slots: 0,
         block_size: BLOCK_SIZE,
         kv_blocks: BLOCK_TABLE.len() + 1,
         spec_tokens: 0,
@@ -269,7 +270,7 @@ fn first_stage_runner_matches_the_stage() -> Result<()> {
         indexer_ring: 16,
         drafter: None,
     };
-    let pool = HybridGdnPool::alloc(&sess, &reference.kda_pool_config(MAX_BATCH), stream)?;
+    let pool = HybridGdnPool::alloc(&sess, &reference.kda_pool_config(MAX_BATCH, 0), stream)?;
     let scratch = Glm5StageScratch::new(&sess, &reference, &cap, stream)?;
     let state = Glm5StageState::new(&sess, &reference, &cap, &pool, stream)?;
 
@@ -404,7 +405,7 @@ fn a_runner_stages_the_kda_chunk_count_of_a_step_for_its_forward() -> Result<()>
         upload(&sess, &[0i32; TOKENS])?,
     );
     let reference_streams = |kda_chunks: ops_ssm::KdaChunkCount| -> Result<_> {
-        let pool = HybridGdnPool::alloc(&sess, &reference.kda_pool_config(MAX_BATCH), stream)?;
+        let pool = HybridGdnPool::alloc(&sess, &reference.kda_pool_config(MAX_BATCH, 0), stream)?;
         let state = Glm5StageState::new(&sess, &reference, &cap, &pool, stream)?;
         reference.forward(
             &sess,
@@ -437,6 +438,7 @@ fn a_runner_stages_the_kda_chunk_count_of_a_step_for_its_forward() -> Result<()>
         &Glm5RunnerConfig {
             max_step_tokens: TOKENS,
             max_context: CONTEXT,
+            prefix_slots: 0,
             kv_blocks: table.len() + 1,
             spec_tokens: 0,
             tap_layers: Vec::new(),
@@ -499,7 +501,7 @@ fn last_stage_runner_matches_stage_and_head() -> Result<()> {
         indexer_ring: 16,
         drafter: None,
     };
-    let pool = HybridGdnPool::alloc(&sess, &reference.kda_pool_config(MAX_BATCH), stream)?;
+    let pool = HybridGdnPool::alloc(&sess, &reference.kda_pool_config(MAX_BATCH, 0), stream)?;
     let scratch = Glm5StageScratch::new(&sess, &reference, &cap, stream)?;
     let state = Glm5StageState::new(&sess, &reference, &cap, &pool, stream)?;
     let head = Glm5Head::new(

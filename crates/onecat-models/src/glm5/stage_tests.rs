@@ -18,7 +18,7 @@ use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::ssm as ops_ssm;
 use onecat_ops::{DevicePtr, OnecatStream, Session};
-use onecat_plan::{LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig};
+use onecat_plan::{EngineConfig, LmHeadAccelPolicy, LmHeadTop1Policy, ModelConfig};
 use onecat_weights::WeightArena;
 
 use super::kda_reference::{Reference as KdaReference, SequenceState};
@@ -83,6 +83,22 @@ pub(super) fn load_reference_arena(
     let dir = pack_dir(split, stage)?;
     ensure_pack(checkpoint, &dir, split, stage)?;
     load_reference_rank(sess, None, &dir, 0, 1)
+}
+
+/// The model config of pack `split` / `stage`, made first if it is not there.
+pub(super) fn pack_config(checkpoint: &Path, split: &str, stage: usize) -> Result<ModelConfig> {
+    let pack_dir = pack_dir(split, stage)?;
+    ensure_pack(checkpoint, &pack_dir, split, stage)?;
+    config_of_pack(checkpoint, &pack_dir)
+}
+
+/// `pack_config` for a pack that is already there, such as one of a stage of several cards.
+pub(super) fn config_of_pack(checkpoint: &Path, pack_dir: &Path) -> Result<ModelConfig> {
+    ModelConfig::from_engine_config(&EngineConfig {
+        model_path: checkpoint.to_owned(),
+        pack_dir: pack_dir.to_owned(),
+        ..EngineConfig::default()
+    })
 }
 
 /// Token ids spread over the vocabulary.
@@ -172,7 +188,7 @@ pub(super) fn stage_of(
     stream: OnecatStream,
 ) -> Result<TestStage> {
     let stage = Glm5Stage::resolve(sess, arena, cfg, spec, layers)?;
-    let pool = HybridGdnPool::alloc(sess, &stage.kda_pool_config(SLOT as usize + 1), stream)?;
+    let pool = HybridGdnPool::alloc(sess, &stage.kda_pool_config(SLOT as usize + 1, 0), stream)?;
     let scratch = Glm5StageScratch::new(sess, &stage, cap, stream)?;
     let state = Glm5StageState::new(sess, &stage, cap, &pool, stream)?;
     Ok(TestStage {

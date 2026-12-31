@@ -16,6 +16,9 @@
 // The indexer rings of the runner hold a whole verify besides the unfinished pool before it: after a
 // verify of seven tokens, the latent cache and the pooled keys do not depend on which drafts it
 // rejected.
+//
+// The step harness (`Prompt`, `Place`, `StepKind`, `execute_as`) is shared with the prefix-cache
+// tests (`prefix_tests.rs`).
 
 use std::ops::Range;
 
@@ -49,38 +52,41 @@ const PROMPT_ROWS: usize = 32;
 /// A prompt's tokens and, for a stage without embedding, the streams the previous stage hands
 /// over for each token.
 #[derive(Clone)]
-struct Prompt {
-    tokens: Vec<i32>,
-    streams: Vec<f32>,
-    row_floats: usize,
+pub(super) struct Prompt {
+    pub(super) tokens: Vec<i32>,
+    pub(super) streams: Vec<f32>,
+    pub(super) row_floats: usize,
     /// Bytes of one row of logits (FP16 over the vocabulary).
-    logits_bytes: usize,
+    pub(super) logits_bytes: usize,
 }
 
 /// What a step leaves behind that the next stage or the sampler reads.
 #[derive(Default)]
-struct Output {
-    streams: Vec<u8>,
-    logits: Vec<u8>,
+pub(super) struct Output {
+    pub(super) streams: Vec<u8>,
+    pub(super) logits: Vec<u8>,
 }
 
 /// Where a sequence lives: its KDA slot and its block table.
 #[derive(Clone)]
-struct Place {
-    slot: i32,
-    table: Vec<i32>,
+pub(super) struct Place {
+    pub(super) slot: i32,
+    pub(super) table: Vec<i32>,
 }
 
 /// What the stage process does around the forward of a step (`pp_worker/stage_step.rs`).
 #[derive(Clone, Copy)]
-enum StepKind {
+pub(super) enum StepKind {
     /// A plain step; `reset` starts a new sequence in the slot.
     Plain { reset: bool },
     /// An eager verify step: its tokens are drafts until the next frame commits them.
     Verify,
+    /// The first step after a prefix hit: no reset, the snapshot is restored into the slot
+    /// between `prepare_step` and the forward.
+    Restored { snapshot: i32 },
 }
 
-fn prompt_of(runner: &Glm5Runner, cfg: &ModelConfig, rows: usize) -> Prompt {
+pub(super) fn prompt_of(runner: &Glm5Runner, cfg: &ModelConfig, rows: usize) -> Prompt {
     let spec = Glm5LayerSpec::from_model_config(cfg, &whole_stage(cfg).expect("one card"));
     let hidden = spec.hc.hidden_size as usize;
     let row_floats = STREAMS * hidden;
@@ -103,7 +109,7 @@ fn prompt_of(runner: &Glm5Runner, cfg: &ModelConfig, rows: usize) -> Prompt {
 /// Runs `range` of `prompt` as one step of `place` and reads what the step produced: the handover
 /// streams of its tokens (stages that hand on) and the logits of its last token (the last stage).
 /// `comm` joins the cards of a stage of several; a stage of one card passes `None`.
-fn execute_as(
+pub(super) fn execute_as(
     runner: &mut Glm5Runner,
     sess: &Session,
     comm: Option<&Comm>,
@@ -129,7 +135,7 @@ fn execute_as(
         logit_token_indices: match kind {
             _ if !is_last => Vec::new(),
             StepKind::Verify => (0..n as i32).collect(),
-            StepKind::Plain { .. } => vec![n as i32 - 1],
+            StepKind::Plain { .. } | StepKind::Restored { .. } => vec![n as i32 - 1],
         },
         num_seqs: 1,
         num_tokens: n as i32,
@@ -146,6 +152,9 @@ fn execute_as(
     runner.prepare_step(sess, &step, stream)?;
     match kind {
         StepKind::Plain { .. } => {}
+        StepKind::Restored { snapshot } => {
+            runner.restore_gdn_states(&[(snapshot, place.slot)], stream)?;
+        }
         StepKind::Verify => runner.set_verify_save_rollback_state(true),
     }
     let logits = runner.forward_prepared(
@@ -173,7 +182,7 @@ fn execute_as(
 }
 
 /// The KDA state (convolution history and delta-rule matrices of every KDA layer) of `slot`.
-fn kda_state(runner: &Glm5Runner, sess: &Session, slot: i32) -> Result<Vec<u8>> {
+pub(super) fn kda_state(runner: &Glm5Runner, sess: &Session, slot: i32) -> Result<Vec<u8>> {
     let pool = &runner.kda_pool;
     let slot = pool.translate_slot(slot) as usize;
     let mut bytes = Vec::new();
@@ -186,7 +195,7 @@ fn kda_state(runner: &Glm5Runner, sess: &Session, slot: i32) -> Result<Vec<u8>> 
     Ok(bytes)
 }
 
-fn assert_same(what: &str, got: &[u8], want: &[u8]) {
+pub(super) fn assert_same(what: &str, got: &[u8], want: &[u8]) {
     assert_eq!(got.len(), want.len(), "{what}: lengths");
     assert!(
         got == want,
@@ -200,6 +209,7 @@ fn runner_config(cfg: &ModelConfig) -> Glm5RunnerConfig {
         max_step_tokens: PROMPT_ROWS,
         max_batch: MAX_BATCH,
         max_context: TABLE_BLOCKS * BLOCK_SIZE,
+        prefix_slots: 0,
         kv_blocks: MAX_BATCH * TABLE_BLOCKS + 1,
         spec_tokens: VERIFY_TOKENS - 1,
         ..config(cfg)

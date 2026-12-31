@@ -31,6 +31,7 @@ fn stage_workspace(max_context: usize, prefill_chunk: usize, max_concurrency: us
         None,
         1,
         prefill_chunk,
+        0,
         share,
         32768 * MIB,
         32495 * MIB,

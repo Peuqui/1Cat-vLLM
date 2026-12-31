@@ -140,16 +140,29 @@ impl Glm5Runner {
 
     /// Forgets the recordings of the slots a step resets (a new sequence in the slot).
     pub(super) fn reset_replay(&mut self, input: &StepInput) -> Result<()> {
-        let Some(spec) = &mut self.spec else {
+        self.forget_sequences(&input.reset_state_slots)
+    }
+
+    /// Forgets what the sequences that ran in `slots` (logical state slots) before left there: the
+    /// recordings their last verify wants replayed and their rows in the drafter's ring.
+    pub(super) fn forget_sequences(&mut self, slots: &[i32]) -> Result<()> {
+        if slots.is_empty() {
             return Ok(());
-        };
+        }
         let pool = &self.kda_pool;
-        let slots: Vec<i32> = input
-            .reset_state_slots
+        let slots: Vec<i32> = slots
             .iter()
             .map(|&slot| pool.translate_slot(slot))
             .collect();
-        spec.replay.reset(&slots)
+        match &mut self.spec {
+            Some(spec) => {
+                if let Some(draft) = &mut spec.draft {
+                    draft.forget_rows(&slots)?;
+                }
+                spec.replay.reset(&slots)
+            }
+            None => Ok(()),
+        }
     }
 
     /// Remembers the slots of a step `prepare_step` uploaded; whether it verifies or flushes is

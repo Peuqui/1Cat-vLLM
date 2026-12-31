@@ -10,3 +10,8 @@ pub const STAGING_BLOCKS_PER_SLOT: usize = 8;
 pub fn draft_staging_slots(sequences: usize) -> usize {
     sequences.max(16) + 2
 }
+
+/// Blocks the coordinator takes off the pool for the drafts of `sequences` sequences.
+pub(crate) fn draft_staging_blocks(sequences: usize) -> usize {
+    draft_staging_slots(sequences) * STAGING_BLOCKS_PER_SLOT
+}

@@ -68,7 +68,7 @@ fn stage_taps_equal_the_mean_of_the_streams_after_their_layers() -> Result<()> {
     let stage = Glm5Stage::resolve(&sess, &arena, &cfg, &spec, LAYERS)?;
     let pool = HybridGdnPool::alloc(
         &sess,
-        &stage.kda_pool_config(super::stage_tests::SLOT as usize + 1),
+        &stage.kda_pool_config(super::stage_tests::SLOT as usize + 1, 0),
         stream,
     )?;
     let mut scratch = Glm5StageScratch::new(&sess, &stage, &cap, stream)?;

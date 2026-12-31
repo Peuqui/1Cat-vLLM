@@ -45,6 +45,7 @@ fn rank_budget(width: usize, share: StageShare, mtp_steps: usize) -> VramBudget 
         None,
         1,
         PREFILL_CHUNK,
+        0,
         share,
         TOTAL,
         TOTAL,
