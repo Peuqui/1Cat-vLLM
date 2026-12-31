@@ -13,6 +13,7 @@ use anyhow::{Context, Result, ensure};
 use onecat_kv::{StateL2DemoteOp, StateL2PromoteOp};
 use onecat_models::StepInput;
 use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, dspark_spec_profile};
+use onecat_plan::STAGING_BLOCKS_PER_SLOT;
 
 use super::*;
 use crate::pp_worker::wire::{

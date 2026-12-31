@@ -8,10 +8,6 @@ use crate::scheduler::VerifyWidthPolicy;
 
 use super::wire::{PpWireFrame, STEP_MODE_BASE_MASK, STEP_MODE_VERIFY_SPEC, VERIFY_GRAPH_KEY_BASE};
 
-/// Number of reserved physical staging blocks per sequence slot (multiple of DCP=4 so each slot
-/// owns 2 staging blocks per DCP shard for zero-broadcast local copy on 16-token boundary crossings).
-pub(super) const STAGING_BLOCKS_PER_SLOT: usize = 8;
-
 /// The draft block of sequence `seq` out of the `batch * block` drafts a reply carries, or `None`
 /// when the reply carries no full block per sequence.
 pub(super) fn draft_block_of(

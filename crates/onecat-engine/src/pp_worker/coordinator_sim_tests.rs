@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use onecat_models::deepseek_v41::dspark_spec_profile;
 use onecat_models::{SpecProfile, StepInput, VerifyWidths};
-use onecat_plan::VerifyLengthConfig;
+use onecat_plan::{STAGING_BLOCKS_PER_SLOT, VerifyLengthConfig};
 
 use super::*;
 use crate::engine::sampler::derive_seq_seed;

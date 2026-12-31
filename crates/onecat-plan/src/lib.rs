@@ -13,6 +13,7 @@ mod device_probe;
 mod draft_ring;
 #[cfg(test)]
 mod draft_row_fp16_tests;
+mod draft_staging;
 mod drafter_scratch;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixtures;
@@ -116,6 +117,7 @@ pub use deepseek_layout::{
     dsv41_pp_layout_problem, dsv41_stage_comp_cache_ratios,
 };
 pub use draft_ring::DraftRingLayout;
+pub use draft_staging::{STAGING_BLOCKS_PER_SLOT, draft_staging_slots};
 pub use drafter_scratch::{DrafterScratch, DrafterScratchBytes, DrafterStepScratch};
 pub use generic_budget::MAX_PREFIX_POOL_SLOTS;
 pub use glm_budget::{

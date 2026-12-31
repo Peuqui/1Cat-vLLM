@@ -11,12 +11,15 @@ use anyhow::{Context, Result, bail};
 use onecat_ops::ONECAT_NCCL_ID_BYTES;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::host::{CpuDmaLatencyGuard, set_tcp_busy_poll};
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, StageLayout};
+use onecat_plan::{
+    EngineConfig, ModelConfig, SM70ExecutionPlan, STAGING_BLOCKS_PER_SLOT, StageLayout,
+    draft_staging_slots,
+};
 use tracing::info;
 
 use crate::engine::StartupBreakdown;
 
-use super::adaptive_verify::{STAGING_BLOCKS_PER_SLOT, SpecSlotState};
+use super::adaptive_verify::SpecSlotState;
 use super::block_table_sync::SlotBlockTableSync;
 use super::cluster_boot::{SchedulerLimits, collect_cluster_reports, scheduler_limits};
 use super::cluster_failure::ClusterFailure;
@@ -280,7 +283,7 @@ impl PpCoordinator {
             all_reports.last().is_some_and(|r| r.has_draft),
             stage0_pool.spec_profile.as_ref(),
         )?;
-        let num_spec_slots = usable_gdn_slots.max(max_concurrency).max(16) + 2;
+        let num_spec_slots = draft_staging_slots(usable_gdn_slots.max(max_concurrency));
         let (staging_per_slot, staging_reserve) = if spec_profile.is_some() {
             let ideal = num_spec_slots * STAGING_BLOCKS_PER_SLOT;
             let fallback = num_spec_slots * dcp_size.max(2);

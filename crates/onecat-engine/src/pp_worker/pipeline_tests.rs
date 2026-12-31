@@ -4,12 +4,11 @@
 
 use onecat_models::StepInput;
 use onecat_models::deepseek_v41::dspark_spec_profile;
+use onecat_plan::STAGING_BLOCKS_PER_SLOT;
 
 use crate::request::TokenLogprobInfo;
 
-use super::adaptive_verify::{
-    STAGING_BLOCKS_PER_SLOT, SpecSlotState, resolve_step_graph_and_xfer, verify_graph_key,
-};
+use super::adaptive_verify::{SpecSlotState, resolve_step_graph_and_xfer, verify_graph_key};
 use super::ib_ring::PpRingSlotTracker;
 use super::radix_sync::{
     DistributedRadixTracker, StageRadixReplica, StandardMbReply, plan_micro_batches,
