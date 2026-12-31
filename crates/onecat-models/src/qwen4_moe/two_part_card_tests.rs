@@ -8,9 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session, probe_all_devices,
-};
+use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadOptions, WeightArena};
 
@@ -402,13 +400,13 @@ fn two_parts_leave_the_hidden_states_of_two_consecutive_passes() {
     let cfg = EngineConfig {
         model_path: pack.clone(),
         pack_dir: pack.clone(),
-        tp_size: 2,
+        stage_layout: onecat_plan::StageLayout::uniform(2, 1).unwrap(),
         max_context: 16384,
         max_concurrency: 4,
         prefill_chunk: TOKENS as usize,
         ..EngineConfig::default()
     };
-    let hw = probe_all_devices().unwrap();
+    let hw = SM70ExecutionPlan::probe_devices(&cfg).unwrap();
     let model_cfg = ModelConfig::from_engine_config(&cfg).unwrap();
     let plan = SM70ExecutionPlan::resolve(&cfg, &hw, &model_cfg).unwrap();
     let sessions: Vec<Session> = (0..2).map(|dev| Session::new(dev).unwrap()).collect();
@@ -427,6 +425,8 @@ fn two_parts_leave_the_hidden_states_of_two_consecutive_passes() {
                     repack_qpn2: false,
                     strict_plan: false,
                     releasable: crate::tensors_freed_after_load(model_cfg),
+                    host_resident: Vec::new(),
+                    host_shared: Default::default(),
                 };
                 let arena =
                     WeightArena::load_rank(&sess, Some(&comm), pack, rank, 2, &load).unwrap();

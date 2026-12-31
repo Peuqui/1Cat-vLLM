@@ -612,7 +612,7 @@ fn a_stage_accepts_the_context_it_planned_without_a_request() {
 }
 
 /// More memory never costs an automatic context half or more of its size: a stage gives up a
-/// large prefill chunk when the smaller one at least doubles the context.
+/// large prefill chunk when a halving adds at least 5 % to the context.
 #[test]
 fn an_automatic_context_does_not_collapse_with_more_memory() {
     let contexts: Vec<usize> = [0.90, 0.92, 0.94, 0.96, 0.98]
