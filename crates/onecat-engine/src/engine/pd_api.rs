@@ -85,7 +85,7 @@ pub(super) fn start_pp_engine(
             pd_transport,
         },
     ) = PpCoordinator::start(&config, &model_cfg, &plan)?;
-    limits.apply(&mut plan);
+    limits.apply(&mut plan)?;
     plan.reconcile_context(&config, usable_kv_blocks)?;
     startup.kv_resident = ResidentKvSummary::from_post_load(
         &plan,
