@@ -36,6 +36,13 @@ pub(super) fn cut_by_waves(rows: i32, middle: i32, matrices: &[(i32, i32)]) -> i
         .unwrap_or(middle)
 }
 
+/// The sequence of each token of a part, numbered from the part's first sequence.
+pub(crate) fn part_token_to_seq(query_start_loc: &[i32], out: &mut [i32]) {
+    for (seq, bounds) in query_start_loc.windows(2).enumerate() {
+        out[bounds[0] as usize..bounds[1] as usize].fill(seq as i32);
+    }
+}
+
 /// The norms behind an exchange, for a rank that finishes only its own rows, and where the finished
 /// residual of all rows goes (null: nowhere).
 type NormsBehind<'a> =

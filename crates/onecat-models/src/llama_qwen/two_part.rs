@@ -111,7 +111,7 @@ impl LlamaQwenRank {
         let done = run_two_part_layers(
             comm_ref,
             num_layers,
-            &self.d_hidden,
+            DeviceMutPtr::from_buf(&self.d_hidden),
             self.hidden_size,
             plan.part_a.num_tokens,
             num_tokens,
