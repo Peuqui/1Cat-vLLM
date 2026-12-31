@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2025-2026 1CatAI and contributors
 // CPU tests of the host-resident tensor layout (cut spans, shifted offsets, payload
 // segments). The GPU tests of the loader itself are in `host_resident_gpu_tests.rs`.
 
