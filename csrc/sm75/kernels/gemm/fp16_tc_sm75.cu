@@ -92,7 +92,6 @@ inline constexpr Fp16TcShape select_fp16_tc_shape_sm75(int tiles, int k, int sm_
 //   N from 512 to 1024 with K from 1024 to 2048.
 // Elsewhere from N = 256, five to eight rows are taken (N up to 8192, K from 512 to 4096).
 inline constexpr int kTcRowsAboveMainStep = 5;  // fp16_decode_sm75.cu takes another kernel from here
-inline constexpr int kTcMainStepMinN = 256;     // ... for N from here on
 inline constexpr int kTcMaxN = 8192;
 inline constexpr int kTcMinK = 512;
 inline constexpr int kTcMaxK = 4096;
@@ -300,7 +299,7 @@ OnecatStatus launch_fp16_tc_kernel_sm75(const OnecatGemmFp16Desc* desc, cudaStre
 
 // One tile of kTcRowTile weight rows and the eight tokens of one MMA per CTA, `Warps` warps
 // splitting K. The four values of a lane's MMA fragment are added over the warps by the same lane:
-// a warp takes 4 / Warps of them. N is a multiple of 32 (try_launch), so every
+// a warp takes 4 / Warps of them. N is a multiple of 32 (launch_rows), so every
 // row of the tile is a column of the output.
 template <int Warps, int kWindowsPerStep, int kInFlight>
 __global__ __launch_bounds__(Warps * 32,
@@ -384,11 +383,15 @@ OnecatStatus try_launch(const OnecatGemmFp16Desc* desc, cudaStream_t stream, boo
       desc->bias != nullptr || !served(desc->m, desc->n, desc->k)) {
     return ONECAT_OK;
   }
+  *handled = true;
+  return launch_rows(desc, stream);
+}
+
+OnecatStatus launch_rows(const OnecatGemmFp16Desc* desc, cudaStream_t stream) {
   int dev = 0;
   const cudaError_t queried = cudaGetDevice(&dev);
   if (queried != cudaSuccess) return onecat::detail::check_cuda(queried, "fp16_tc cudaGetDevice");
   const int sm_count = device_sm_count_cached(dev);
-  *handled = true;
   if (!desc->out_fp32 && desc->n % 32 == 0 &&
       tc_m8_band_sm75(desc->n / kTcRowTile, desc->k, sm_count)) {
     return launch_band(desc, sm_count, stream);

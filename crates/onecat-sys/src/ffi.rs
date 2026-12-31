@@ -545,6 +545,7 @@ pub struct OnecatGemmFp16Desc {
     pub beta: f32,
     pub out_fp32: bool,
     pub accumulate_fp32: bool,
+    pub row_invariant: bool,
 }
 
 impl Default for OnecatGemmFp16Desc {
@@ -561,6 +562,7 @@ impl Default for OnecatGemmFp16Desc {
             beta: 0.0,
             out_fp32: false,
             accumulate_fp32: false,
+            row_invariant: false,
         }
     }
 }
