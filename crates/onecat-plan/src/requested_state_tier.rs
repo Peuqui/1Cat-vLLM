@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-//! The host tier of the recurrent prefix state of a family that keeps one only on request.
+//! The host RAM of GLM's prefix snapshots. GLM is the only family with
+//! `l2_state_on_request`, and the sizes here are those of its KDA state.
 //!
-//! `--hicache-gb` is the budget of all ranks of the pipeline together: every checkpoint is one
-//! snapshot on each of them, under the same slot number. On the cards of the last stage it carries the
-//! drafter's window as well.
+//! On the cards of the last stage every snapshot slot has a drafter window in pinned host RAM,
+//! with or without a host tier. The tier itself exists only when `--hicache-gb` asks for it: that
+//! is the budget of all ranks of the pipeline together, every checkpoint being one snapshot on
+//! each of them under the same slot number.
 
 use anyhow::{Context, Result, bail};
+use tracing::info;
 
 use crate::config::EngineConfig;
 use crate::glm_budget::kda_slot_bytes;
@@ -67,10 +70,55 @@ pub(crate) fn requestable_host_ram_bytes(
         .saturating_sub(embed_host_bytes)
 }
 
+/// `(bytes of one drafter window, cards of the last stage)`; nothing without a drafter.
+fn drafter_window(drafter: Option<(&DrafterPlan, usize)>) -> Result<(u64, usize)> {
+    let Some((plan, steps)) = drafter else {
+        return Ok((0, 0));
+    };
+    let bytes = plan
+        .prefix_window_bytes(1 + steps)
+        .context("the drafter keeps no KV ring")?;
+    Ok((bytes, plan.rank.width))
+}
+
+/// The ranks of the last stage pin `windows` bytes of drafter windows when they start. Only the
+/// process of that stage holds them, so only it checks them against the RAM of its host.
+fn check_drafter_windows(
+    config: &EngineConfig,
+    windows: u64,
+    card_slots: usize,
+    safe_host_ram_bytes: u64,
+) -> Result<()> {
+    if windows == 0 || config.pp_stage() + 1 != config.stage_layout.num_stages() {
+        return Ok(());
+    }
+    if windows > safe_host_ram_bytes {
+        bail!(
+            "the drafter windows of {card_slots} prefix snapshots need {:.0} MiB of pinned host \
+             RAM, only {:.0} MiB can safely be pinned (available RAM less the system reserve and \
+             a host-resident embedding); free host RAM, raise --max-context (fewer snapshot \
+             slots) or pass --no-prefix-cache",
+            windows as f64 / MIB,
+            safe_host_ram_bytes as f64 / MIB
+        );
+    }
+    info!(
+        "prefix cache: {:.0} MiB of host RAM pinned for the drafter windows of {card_slots} \
+         snapshots on the cards of this stage",
+        windows as f64 / MIB
+    );
+    Ok(())
+}
+
 /// `(slots, bytes per rank of this process)` of the host state tier for a budget of `requested_gb`.
 /// No request means no tier. A budget too small for one snapshot, or larger than the host RAM
 /// that can safely be pinned, is an error. `drafter` comes with its drafts per round; its runner pins
-/// one window for each of the `card_slots` snapshots on a card before the tier takes anything.
+/// one window for each of the `card_slots` snapshots on a card before the tier takes anything, also
+/// without a tier, and windows that do not fit that RAM are an error too.
+///
+/// Every process plans before any process of the pipeline pins (the stages wait for each other
+/// in between), so all of them read the host RAM with nothing of the pipeline pinned yet. The tier
+/// of all ranks is held against the RAM of one host, which is stricter than needed on several.
 pub(crate) fn requested_state_pool(
     requested_gb: f32,
     config: &EngineConfig,
@@ -80,21 +128,14 @@ pub(crate) fn requested_state_pool(
     card_slots: usize,
     safe_host_ram_bytes: u64,
 ) -> Result<(usize, u64)> {
+    let (window, cards) = drafter_window(drafter)?;
+    let windows = (card_slots * cards) as u64 * window;
+    check_drafter_windows(config, windows, card_slots, safe_host_ram_bytes)?;
     if requested_gb <= 0.0 {
         return Ok((0, 0));
     }
     let budget = (f64::from(requested_gb) * 1024.0 * MIB) as u64;
-    let (window, cards) = match drafter {
-        Some((plan, steps)) => {
-            let bytes = plan
-                .prefix_window_bytes(1 + steps)
-                .context("the drafter keeps no KV ring")?;
-            (bytes, plan.rank.width)
-        }
-        None => (0, 0),
-    };
-    let safe_host_ram_bytes =
-        safe_host_ram_bytes.saturating_sub((card_slots * cards) as u64 * window);
+    let safe_host_ram_bytes = safe_host_ram_bytes.saturating_sub(windows);
     let (own, all) = snapshot_bytes(config, model_cfg, stages, window)?;
     let slots = budget
         .checked_div(all)
@@ -129,8 +170,8 @@ mod tests {
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
-    /// The config of the rank of `stage` in pipeline C1 (stage widths 1, 2 and 2).
-    fn c1_config(stage: usize) -> EngineConfig {
+    /// The config of the rank of `stage` in a pipeline with stage widths 1, 2 and 2.
+    fn three_stage_config(stage: usize) -> EngineConfig {
         EngineConfig {
             stage_layout: StageLayout::parse("1,2,2").unwrap(),
             ..EngineConfig::default()
@@ -145,7 +186,7 @@ mod tests {
         let pool = |stage| {
             requested_state_pool(
                 2.0,
-                &c1_config(stage),
+                &three_stage_config(stage),
                 &model,
                 Some(&plan),
                 None,
@@ -174,7 +215,7 @@ mod tests {
         let window = 130 * 16 * 2 * 4 * 128 * 2 * 5 + 16;
         assert_eq!(drafter.prefix_window_bytes(7), Some(window));
         let pool = |stage, drafter, card_slots, ram| {
-            let config = c1_config(stage);
+            let config = three_stage_config(stage);
             requested_state_pool(2.0, &config, &model, Some(&plan), drafter, card_slots, ram)
         };
         let per_slot = |stage, drafter| {
@@ -199,17 +240,60 @@ mod tests {
     #[test]
     fn no_request_takes_no_host_memory() {
         let (model, plan) = (glm_config().unwrap(), five_card_plan(0.97));
-        let pool = requested_state_pool(0.0, &c1_config(0), &model, Some(&plan), None, 0, 8 * GIB);
+        let pool = requested_state_pool(
+            0.0,
+            &three_stage_config(0),
+            &model,
+            Some(&plan),
+            None,
+            0,
+            8 * GIB,
+        );
         assert_eq!(pool.unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn the_drafter_windows_must_fit_the_host_ram_without_a_request() {
+        let (model, plan) = (glm_config().unwrap(), five_card_plan(0.97));
+        let drafter = drafter_cut_for(2);
+        let windows = 16 * 2 * drafter.prefix_window_bytes(7).unwrap();
+        let pool = |stage, ram| {
+            let config = three_stage_config(stage);
+            requested_state_pool(
+                0.0,
+                &config,
+                &model,
+                Some(&plan),
+                Some((&drafter, 6)),
+                16,
+                ram,
+            )
+        };
+        assert_eq!(pool(2, windows).unwrap(), (0, 0));
+        let short = pool(2, windows - 1).unwrap_err().to_string();
+        assert!(short.contains("windows of 16 prefix snapshots"), "{short}");
+        assert!(short.contains("--no-prefix-cache"), "{short}");
+        // The other stages pin none of them, whatever their hosts have left.
+        for stage in [0, 1] {
+            assert_eq!(pool(stage, 0).unwrap(), (0, 0), "stage {stage}");
+        }
     }
 
     #[test]
     fn a_budget_without_a_slot_or_without_the_ram_stops_the_start() {
         let (model, plan) = (glm_config().unwrap(), five_card_plan(0.97));
         let fail = |gb, ram| {
-            requested_state_pool(gb, &c1_config(0), &model, Some(&plan), None, 0, ram)
-                .unwrap_err()
-                .to_string()
+            requested_state_pool(
+                gb,
+                &three_stage_config(0),
+                &model,
+                Some(&plan),
+                None,
+                0,
+                ram,
+            )
+            .unwrap_err()
+            .to_string()
         };
         let small = fail(0.01, 8 * GIB);
         assert!(small.contains("holds no recurrent state"), "{small}");
@@ -220,8 +304,8 @@ mod tests {
         );
     }
 
-    /// The llama-swap service: 30 GiB of RAM, 23 GiB free, an 8 MiB memlock limit and the GLM
-    /// embedding in host RAM.
+    /// A service with 30 GiB of RAM, 23 GiB free, an 8 MiB memlock limit and the GLM embedding
+    /// in host RAM.
     #[test]
     fn a_requested_pool_does_not_count_the_memlock_limit() {
         let (model, plan) = (glm_config().unwrap(), five_card_plan(0.97));
@@ -233,8 +317,16 @@ mod tests {
         let embed = GIB * 118 / 100;
         let cap = requestable_host_ram_bytes(Some(ram), false, embed);
         assert_eq!(cap, 23 * GIB - 8 * GIB - embed);
-        let (slots, _) =
-            requested_state_pool(2.0, &c1_config(0), &model, Some(&plan), None, 0, cap).unwrap();
+        let (slots, _) = requested_state_pool(
+            2.0,
+            &three_stage_config(0),
+            &model,
+            Some(&plan),
+            None,
+            0,
+            cap,
+        )
+        .unwrap();
         assert!(slots > 0);
         // The automatic pool of the other families stays as small as the limit made it.
         assert_eq!(ram.auto_state_pool_bytes(0, false), 6 * 1024 * 1024);

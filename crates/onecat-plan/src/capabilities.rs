@@ -57,7 +57,8 @@ pub struct ModelCapabilities {
     /// Whether the family supports decoupled L2 CPU pinned prefix-state offload (`HostStateSlab`).
     pub supports_l2_state_offload: bool,
     /// Whether that state tier exists only when `--hicache-gb` asks for it, with the budget counted
-    /// over all ranks of the pipeline. Without a request no host RAM is taken.
+    /// over all ranks of the pipeline. Without a request there is no tier; the drafter windows of
+    /// the snapshots on the cards take host RAM all the same (`requested_state_pool`).
     pub l2_state_on_request: bool,
     /// Whether the rank runner only gathers rows from the token embedding (no GEMM, copy or tied
     /// LM head reads it), so the table may sit in host RAM and be read over UVA (`--embed-on-host`).
