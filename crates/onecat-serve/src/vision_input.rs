@@ -14,8 +14,8 @@ use base64::Engine as _;
 use futures::future::try_join_all;
 use onecat_engine::VisionImageInput;
 use onecat_vision::{
-    RgbImage, Transparency, VisionAdapterConfig, VisionArch, VisionModelMetadata,
-    build_mrope_3d_positions, decode_base64_data_url, decode_image_bytes,
+    RgbImage, Transparency, VisionAdapterConfig, VisionModelMetadata, build_mrope_3d_positions,
+    decode_base64_data_url, decode_image_bytes,
 };
 use tokio::sync::Semaphore;
 
@@ -39,7 +39,10 @@ pub(crate) mod vision_expand;
 
 pub(crate) use self::vision_expand::build_vision_cache_warm_input;
 
-const VIDEO_UNSUPPORTED: &str = "video input is not supported for this model; send pictures";
+#[path = "vision_support.rs"]
+mod vision_support;
+use self::vision_support::VIDEO_UNSUPPORTED;
+pub use self::vision_support::validate_media_support;
 
 pub use crate::chat_template::{
     MediaPart, VIDEO_PLACEHOLDER, VISION_PLACEHOLDER, VisionPixelBounds, extract_content_and_media,
@@ -714,32 +717,6 @@ pub async fn prepare_multimodal_prompt_async(
 ) -> Result<PreparedMultimodalPrompt> {
     let media_parts = collect_message_media(msgs);
     prepare_media_prompt_async(state, &media_parts, rendered_text, request_bounds).await
-}
-
-/// Rejects image/video media parts when the running model has no vision tower.
-pub fn validate_media_support(
-    media_parts: &[MediaPart],
-    has_vision_tower: bool,
-    arch: VisionArch,
-    served_name: &str,
-) -> Result<()> {
-    let has_visual_media = media_parts
-        .iter()
-        .any(|p| matches!(p, MediaPart::Image { .. } | MediaPart::Video { .. }));
-    if has_visual_media && !has_vision_tower {
-        bail!(
-            "vision_unsupported: model '{served_name}' does not have a loaded vision tower; image/video inputs are not supported"
-        );
-    }
-    // Before anything is fetched or decoded.
-    if !arch.encodes_clips()
-        && media_parts
-            .iter()
-            .any(|p| matches!(p, MediaPart::Video { .. }))
-    {
-        bail!(VIDEO_UNSUPPORTED);
-    }
-    Ok(())
 }
 
 /// Non-blocking async preparation for mixed `MediaPart` lists with bounded fetch concurrency.
