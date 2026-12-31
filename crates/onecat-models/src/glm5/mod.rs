@@ -115,6 +115,9 @@ mod tap_tests;
 mod test_child;
 #[cfg(test)]
 pub(crate) mod test_support;
+mod two_part;
+#[cfg(test)]
+mod two_part_tests;
 #[cfg(test)]
 mod verify_graph_tests;
 #[cfg(test)]

@@ -10,7 +10,8 @@ use std::ops::Range;
 
 use anyhow::{Result, anyhow, bail};
 use onecat_ops::{
-    Comm, DevicePtr, DeviceView, OnecatStream, Session, mem as ops_mem, tensor as ops_tensor,
+    Comm, DeviceMutPtr, DevicePtr, DeviceView, OnecatStream, Session, mem as ops_mem,
+    tensor as ops_tensor,
 };
 use onecat_plan::{
     DrafterScratch, DrafterScratchBytes, GlmStageLayers, GlmStageScratchLayout, IndexerOwned,
@@ -196,16 +197,40 @@ impl Glm5Stage {
         stream: OnecatStream,
         mut before_layer: impl FnMut(usize) -> Result<()>,
     ) -> Result<()> {
-        // Before the embedding: the first stage writes `num_tokens` rows ahead of its first layer.
-        scratch.layer_hc().check_tokens(batch.num_tokens)?;
-        self.start_streams(scratch, token_ids, batch.num_tokens, stream)?;
-        let streams = scratch.streams.mut_ptr();
+        let streams = self.begin_step(scratch, token_ids, batch.num_tokens, stream)?;
         for (index, (layer, state)) in self.layer.iter().zip(&state.layers).enumerate() {
             before_layer(index)?;
             layer.forward(sess, &scratch.layer, state, batch, streams, comm, stream)?;
             self.capture_tap(scratch, index, 0..batch.num_tokens as usize, stream)?;
         }
         Ok(())
+    }
+
+    /// Checks that a step of `num_tokens` rows fits the scratch and starts its streams; returns
+    /// where they are.
+    pub(super) fn begin_step(
+        &self,
+        scratch: &Glm5StageScratch,
+        token_ids: DevicePtr,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<DeviceMutPtr> {
+        // Before the embedding: the first stage writes `num_tokens` rows ahead of its first layer.
+        scratch.layer_hc().check_tokens(num_tokens)?;
+        self.start_streams(scratch, token_ids, num_tokens, stream)?;
+        Ok(scratch.streams.mut_ptr())
+    }
+
+    pub(super) fn spec(&self) -> &Glm5LayerSpec {
+        &self.spec
+    }
+
+    /// The stage's layers with their state.
+    pub(super) fn layers_with_state<'a>(
+        &'a self,
+        state: &'a Glm5StageState,
+    ) -> Vec<(&'a Glm5Layer, &'a Glm5LayerState)> {
+        self.layer.iter().zip(&state.layers).collect()
     }
 
     /// Fills the streams of a step from the embeddings of its tokens; nothing to do on a later
@@ -240,7 +265,7 @@ impl Glm5Stage {
 
     /// Takes the drafter's tap after the stage-local layer `index` from the rows `rows` of the
     /// step, if the stage takes one there.
-    fn capture_tap(
+    pub(super) fn capture_tap(
         &self,
         scratch: &Glm5StageScratch,
         index: usize,
@@ -274,6 +299,11 @@ pub struct Glm5StageScratch {
 }
 
 impl Glm5StageScratch {
+    /// The scratch the layers of the stage work in.
+    pub(super) fn layers(&self) -> &Glm5LayerScratch {
+        &self.layer
+    }
+
     pub fn new(
         sess: &Session,
         stage: &Glm5Stage,

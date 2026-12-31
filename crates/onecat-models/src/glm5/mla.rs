@@ -268,7 +268,8 @@ impl Glm5MlaLayer {
     /// `out = o_proj(attention(...))` for `x`, `out` of `[num_tokens, hidden]` FP16. Writes the
     /// tokens' latent rows into `cache` first, so a token sees itself and its predecessors.
     ///
-    /// `comm`: the stage's communicator for the indexer's rows, `None` for one card.
+    /// `comm`: the stage's communicator for the indexer's rows, `None` for one card and where each
+    /// rank ranks all rows.
     #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,

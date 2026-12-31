@@ -325,9 +325,10 @@ impl Glm5IndexerLayer {
     /// `[num_tokens, q_lora_rank]`, both FP16. Stores the step's pooled keys in `cache` first, so
     /// a token sees the pool it closes.
     ///
-    /// `comm`: the stage's communicator, `None` for one card. The ranks of a stage hold the same
-    /// indexer, so a step with many rows over a long context shares them (`indexer_rows_split`);
-    /// every rank of the stage must pass its communicator then.
+    /// `comm`: the stage's communicator. The ranks of a stage hold the same indexer, so a step with
+    /// many rows over a long context shares them (`indexer_rows_split`). With `None` (one card, or
+    /// no all-gather possible at this point) each rank ranks all rows, with the same result. All
+    /// ranks of a stage must pass alike.
     #[allow(clippy::too_many_arguments)]
     pub fn select(
         &self,
