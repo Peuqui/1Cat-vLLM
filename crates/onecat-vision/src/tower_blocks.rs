@@ -4,20 +4,33 @@
 // the MLP half of an encoder block, and the GLM gated merger.
 
 use anyhow::{Result, bail};
+use onecat_ops::comm as ops_comm;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::vision as ops_vision;
 use onecat_ops::{
-    DeviceMutPtr, DevicePtr, DeviceView, OnecatRmsNormDesc, OnecatSplit4WayDesc, OnecatStream,
-    OnecatVisionLayerNormDesc, OnecatVisionRope2dDesc, OnecatVisionSdpaDesc, Session,
+    Comm, DeviceMutPtr, DevicePtr, DeviceView, OnecatDtype, OnecatRmsNormDesc, OnecatSplit4WayDesc,
+    OnecatStream, OnecatVisionLayerNormDesc, OnecatVisionRope2dDesc, OnecatVisionSdpaDesc, Session,
 };
 
 use crate::tower::{VisionTower, apply_vision_norm};
+use crate::tower_split::PatchShare;
 use crate::tower_types::{
     VisionBlockWeights, VisionGatedMerger, VisionLinear, VisionMlpWeights, VisionProjector,
     VisionTowerConfig,
 };
 use crate::workspace::VisionWorkspace;
+
+/// The rows of an encode batch that a block runs on this rank.
+#[derive(Clone, Copy)]
+pub(crate) struct BatchRows<'a> {
+    /// Patches and images of the whole batch: what the attention reads.
+    pub total_patches: i32,
+    pub num_images: i32,
+    /// The patches this rank runs, and the group the batch is split over, if it is.
+    pub share: PatchShare,
+    pub group: Option<&'a Comm>,
+}
 
 impl VisionTower {
     /// Attention half of one block: in row chunks the first norm and the QKV projection, then the
@@ -26,6 +39,10 @@ impl VisionTower {
     /// reads before the next chunk: no buffer of the whole batch holds the normalized rows.
     /// `add_pos_embed` (the first block of a tower with a position embedding) fuses
     /// `hidden += pos_embed` into the norm.
+    ///
+    /// Every buffer holds this rank's rows from its start, but `k` and `v` hold those of the whole
+    /// batch: a rank of a split batch writes its share at its place, gathers the others' and
+    /// attends with its own queries.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_attention(
         &self,
@@ -33,15 +50,24 @@ impl VisionTower {
         ws: &VisionWorkspace,
         blk: &VisionBlockWeights,
         add_pos_embed: bool,
-        total_patches: i32,
-        num_images: i32,
+        batch: BatchRows<'_>,
         stream: OnecatStream,
     ) -> Result<()> {
+        let BatchRows {
+            total_patches,
+            num_images,
+            share,
+            group,
+        } = batch;
+        let own_patches = share.rows as i32;
         let hidden = self.config.hidden_size as i32;
         let num_heads = self.config.num_heads as i32;
         let head_dim = self.config.head_dim as i32;
         let row_bytes = self.config.hidden_size * 2;
-        for (start, rows) in row_chunks(total_patches, self.config.rows_per_chunk) {
+        let own_offset = share.first * row_bytes;
+        let own_k = DeviceMutPtr::from(&ws.bufs.k).byte_add(own_offset);
+        let own_v = DeviceMutPtr::from(&ws.bufs.v).byte_add(own_offset);
+        for (start, rows) in row_chunks(own_patches, self.config.rows_per_chunk) {
             let residual = DeviceMutPtr::from(&ws.bufs.hidden).byte_add(start * row_bytes);
             let (res_in, res_out) = if add_pos_embed {
                 (
@@ -77,12 +103,8 @@ impl VisionTower {
                     out0: DeviceMutPtr::from(&ws.bufs.q)
                         .byte_add(start * row_bytes)
                         .as_mut_ptr(),
-                    out1: DeviceMutPtr::from(&ws.bufs.k)
-                        .byte_add(start * row_bytes)
-                        .as_mut_ptr(),
-                    out2: DeviceMutPtr::from(&ws.bufs.v)
-                        .byte_add(start * row_bytes)
-                        .as_mut_ptr(),
+                    out1: own_k.byte_add(start * row_bytes).as_mut_ptr(),
+                    out2: own_v.byte_add(start * row_bytes).as_mut_ptr(),
                     out3: DeviceMutPtr::null().as_mut_ptr(),
                     num_tokens: rows,
                     d0: hidden,
@@ -98,17 +120,23 @@ impl VisionTower {
         // `attn_out`, the normalized k to `q` (dead once its norm has read it), the attention
         // output to `k`. Without it, q and k stay put and the attention output goes to
         // `attn_out`. Either way the output projection writes `q`, whose content is dead by then.
-        let (q_buf, k_buf, out_buf) = if let Some(qk) = &blk.qk_norm {
+        // `k_buf` holds the keys of the whole batch, `own_k_buf` is this rank's place in it.
+        let (q_buf, k_buf, own_k_buf, out_buf) = if let Some(qk) = &blk.qk_norm {
+            let normed_k = DeviceMutPtr::from(&ws.bufs.q).byte_add(own_offset);
             for (gamma, src, dst) in [
-                (qk.q, &ws.bufs.q, &ws.bufs.attn_out),
-                (qk.k, &ws.bufs.k, &ws.bufs.q),
+                (
+                    qk.q,
+                    DevicePtr::from(&ws.bufs.q),
+                    DeviceMutPtr::from(&ws.bufs.attn_out),
+                ),
+                (qk.k, own_k.as_const(), normed_k),
             ] {
                 ops_norm::rms_norm_fp16(
                     &OnecatRmsNormDesc {
                         input: src.as_ptr(),
                         weight: gamma.as_ptr(),
                         output: dst.as_mut_ptr(),
-                        num_tokens: total_patches * num_heads,
+                        num_tokens: own_patches * num_heads,
                         hidden_size: head_dim,
                         eps: qk.eps,
                         gemma_style: false,
@@ -117,43 +145,55 @@ impl VisionTower {
                     stream,
                 )?;
             }
-            (&ws.bufs.attn_out, &ws.bufs.q, &ws.bufs.k)
+            (&ws.bufs.attn_out, &ws.bufs.q, normed_k, &ws.bufs.k)
         } else {
-            (&ws.bufs.q, &ws.bufs.k, &ws.bufs.attn_out)
+            (&ws.bufs.q, &ws.bufs.k, own_k, &ws.bufs.attn_out)
         };
         ops_vision::rope_2d_fp16(
             &OnecatVisionRope2dDesc {
                 q_inout: q_buf.as_mut_ptr(),
-                k_inout: k_buf.as_mut_ptr(),
+                k_inout: own_k_buf.as_mut_ptr(),
                 rotary_pos_cos: DevicePtr::from(&ws.bufs.rope_cos).as_typed_ptr::<f32>(),
                 rotary_pos_sin: DevicePtr::from(&ws.bufs.rope_sin).as_typed_ptr::<f32>(),
-                total_tokens: total_patches,
+                total_tokens: own_patches,
                 num_heads,
                 head_dim,
                 neox_style: self.config.neox_rope,
             },
             stream,
         )?;
-        ops_vision::varlen_sdpa(
-            &OnecatVisionSdpaDesc {
-                q: q_buf.as_ptr(),
-                k: k_buf.as_ptr(),
-                v: ws.bufs.v.as_ptr(),
-                cu_seqlens: DevicePtr::from(&ws.bufs.cu_seqlens).as_typed_ptr::<i32>(),
-                output: out_buf.as_mut_ptr(),
-                total_tokens: total_patches,
-                num_images,
-                num_heads,
-                head_dim,
-                softmax_scale: 1.0f32 / (head_dim as f32).sqrt(),
-            },
-            stream,
-        )?;
+        let sdpa = OnecatVisionSdpaDesc {
+            q: q_buf.as_ptr(),
+            k: k_buf.as_ptr(),
+            v: ws.bufs.v.as_ptr(),
+            cu_seqlens: DevicePtr::from(&ws.bufs.cu_seqlens).as_typed_ptr::<i32>(),
+            output: out_buf.as_mut_ptr(),
+            total_tokens: total_patches,
+            num_images,
+            num_heads,
+            head_dim,
+            softmax_scale: 1.0f32 / (head_dim as f32).sqrt(),
+        };
+        if let Some(c) = group {
+            for (own, all) in [(own_k_buf, k_buf), (own_v, &ws.bufs.v)] {
+                ops_comm::all_gather(
+                    c,
+                    own.as_const(),
+                    DeviceMutPtr::from(all),
+                    share.stride * self.config.hidden_size,
+                    OnecatDtype::ONECAT_DTYPE_FP16,
+                    stream,
+                )?;
+            }
+            ops_vision::varlen_sdpa_rows_fp16(&sdpa, share.first as i32, own_patches, stream)?;
+        } else {
+            ops_vision::varlen_sdpa(&sdpa, stream)?;
+        }
         blk.out_proj.forward(
             sess,
             DevicePtr::from(out_buf),
             DeviceMutPtr::from(&ws.bufs.q),
-            total_patches,
+            own_patches,
             0.0,
             &ws.bufs.block_workspace,
             stream,
@@ -169,13 +209,13 @@ impl VisionTower {
         sess: &Session,
         ws: &VisionWorkspace,
         blk: &VisionBlockWeights,
-        total_patches: i32,
+        patches: i32,
         stream: OnecatStream,
     ) -> Result<()> {
         let row_bytes = self.config.hidden_size * 2;
         let inter = self.config.intermediate_size as i32;
         let workspace = &ws.bufs.block_workspace;
-        for (start, rows) in row_chunks(total_patches, self.config.rows_per_chunk) {
+        for (start, rows) in row_chunks(patches, self.config.rows_per_chunk) {
             let accum = DeviceMutPtr::from(&ws.bufs.hidden).byte_add(start * row_bytes);
             let scratch = DeviceMutPtr::from(&ws.bufs.normed);
             let input = scratch.as_const();

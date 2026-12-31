@@ -21,6 +21,8 @@ pub(crate) fn glm_dims() -> VisionWorkspaceDims {
         gated_blocks: true,
         gated_merger: true,
         has_pos_embed: false,
+        qk_norm: false,
+        split_slack_rows: 256,
     }
 }
 
@@ -41,7 +43,7 @@ fn the_tower_buffers_follow_the_real_checkpoint_numbers() {
     assert_eq!(bytes.rope_cos, 32000 * 32 * 4);
     // The encode's output holds the batch; the rows a step keeps are its own tokens at most,
     // however many rows the images it cuts have.
-    assert_eq!(bytes.vision_embeds, 8000 * 4096 * 2);
+    assert_eq!(bytes.vision_embeds, (8000 + 64) * 4096 * 2);
     assert_eq!(bytes.step_embeds, 4096 * 4096 * 2);
     assert_eq!(bytes.vision_positions, 4096 * 4);
     let step_1024 = dims.buffer_bytes(32000, 1, 1024, GLM_DEQUANT);
@@ -98,6 +100,22 @@ fn the_swiglu_buffers_follow_the_gated_parts_of_the_tower() {
         assert_eq!(bytes.mlp_aux, gated * bytes.mlp_mid);
         assert_eq!(bytes.mlp_gate_up, gated * bytes.mlp_mid * 2);
         assert!(bytes.mlp_mid > 0);
+    }
+}
+
+/// The ranks of a split batch exchange keys, values and projected rows in equal shares: those
+/// buffers hold the padded shares, and `q` does too where the normalized keys are built in it.
+#[test]
+fn what_the_ranks_exchange_is_padded_to_equal_shares() {
+    let mut dims = glm_dims();
+    let padded = (1600 + 256) * 1024 * 2;
+    for qk_norm in [false, true] {
+        dims.qk_norm = qk_norm;
+        let bytes = dims.buffer_bytes(1600, 1, 0, VisionDequantBytes::default());
+        assert_eq!((bytes.k, bytes.v), (padded, padded));
+        assert_eq!(bytes.q, if qk_norm { padded } else { bytes.hidden });
+        assert_eq!(bytes.attn_out, bytes.hidden);
+        assert_eq!(bytes.vision_embeds, (400 + 64) * 4096 * 2);
     }
 }
 
