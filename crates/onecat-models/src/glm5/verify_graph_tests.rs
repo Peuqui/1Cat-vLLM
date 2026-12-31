@@ -32,7 +32,6 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, GraphCache, Session};
 use onecat_plan::ModelConfig;
 
-use super::runner_tests::STREAMS;
 use super::spec_tp_tests::{PROMPT, Synthetic, TAP_LAYERS, runner_config, step};
 use super::stage_tests::token_ids;
 use super::test_child::run_test_in_child;
@@ -104,9 +103,9 @@ pub(super) struct Handover {
     /// The streams a stage passes on, its tap lanes and, on the last stage, the logits of every row
     /// over the whole vocabulary (gathered from the ranks' slices) and the greedy tokens.
     pub(super) streams: Vec<u8>,
-    lanes: Vec<Vec<u8>>,
+    pub(super) lanes: Vec<Vec<u8>>,
     pub(super) logits: Vec<u8>,
-    tokens: Vec<i32>,
+    pub(super) tokens: Vec<i32>,
 }
 
 /// One round of one rank: the same inputs run eagerly in slot 0 and by graph in slot 1.
@@ -522,7 +521,6 @@ fn check_case(case: &Case, width: usize) -> Result<()> {
             a.length
         );
     }
-    let _ = STREAMS;
     Ok(())
 }
 

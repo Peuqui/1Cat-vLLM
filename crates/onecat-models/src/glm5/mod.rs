@@ -109,6 +109,8 @@ mod verify_graph_tests;
 #[cfg(test)]
 mod verify_mixed_tests;
 #[cfg(test)]
+mod verify_rows_tests;
+#[cfg(test)]
 mod workspace_tests;
 
 pub use hc::{Glm5HcScratch, Glm5HcSpec, Glm5HyperConn};
@@ -135,6 +137,18 @@ pub struct Glm5Exec<'a> {
     pub sess: &'a Session,
     pub workspace: &'a Glm5Workspace,
     pub stream: OnecatStream,
+}
+
+/// Most rows of a step whose FP16 GEMMs take one route for every row count
+/// (`OnecatGemmFp16Desc::row_invariant`): a plain step of one request and its verify rounds lie
+/// within it, so a row has the same bytes in both (MTP=0 == MTP_K). The library computes such a
+/// call in groups of this many rows.
+const ROW_INVARIANT_MAX_ROWS: i32 = 8;
+
+/// Whether the FP16 GEMMs of a step of `rows` rows are row invariant. A longer prompt chunk keeps
+/// the batched kernels, which are far faster there.
+fn row_invariant(rows: i32) -> bool {
+    rows <= ROW_INVARIANT_MAX_ROWS
 }
 
 /// Block ids that mean "no DCP dummy block" to the KV kernels (GLM runs without DCP).

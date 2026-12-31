@@ -37,6 +37,7 @@ use onecat_plan::{
 use onecat_weights::WeightArena;
 
 use super::kv_copy::{BlockBytes, DevicePairs, copy_block_bytes};
+use super::row_invariant;
 use super::{Glm5Exec, Glm5MlaBatch, NO_DUMMY_BLOCK};
 use crate::blocks::bind::{FP16, bind_tensor};
 use crate::blocks::scratch_arena::ScratchArena;
@@ -206,11 +207,11 @@ pub struct Glm5IndexerScratch {
     max_pools: i32,
     /// Rows the score buffer holds, i.e. the rows `pick_topk` scores per pass.
     pub(super) score_rows: i32,
-    q: DeviceView,
+    pub(super) q: DeviceView,
     pub(super) q_rotated: DeviceView,
-    k: DeviceView,
+    pub(super) k: DeviceView,
     k_normed: DeviceView,
-    gate: DeviceView,
+    pub(super) gate: DeviceView,
     pub(super) weights: DeviceView,
     pooled: DeviceView,
     scores: DeviceView,
@@ -364,7 +365,7 @@ impl Glm5IndexerLayer {
     }
 
     /// Query, key, gate and head weights of every token.
-    fn project(
+    pub(super) fn project(
         &self,
         exec: &Glm5Exec,
         scratch: &Glm5IndexerScratch,
@@ -385,6 +386,7 @@ impl Glm5IndexerLayer {
                 k,
                 alpha: 1.0,
                 beta: 0.0,
+                row_invariant: row_invariant(num_tokens),
                 ..Default::default()
             };
         self.gemm(

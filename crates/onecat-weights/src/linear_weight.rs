@@ -443,6 +443,36 @@ impl LinearWeight {
             workspace,
             workspace_bytes,
             false,
+            false,
+            stream,
+        )
+    }
+
+    /// [`Self::forward`] with the choice of `OnecatGemmFp16Desc::row_invariant` for an FP16
+    /// weight: a row then has the same bytes whatever `m` is. The other formats ignore it.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn forward_rows(
+        &self,
+        sess: &Session,
+        input: *const c_void,
+        output: *mut c_void,
+        m: i32,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        row_invariant: bool,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.forward_impl(
+            sess,
+            input,
+            ptr::null(),
+            output,
+            m,
+            workspace,
+            workspace_bytes,
+            false,
+            row_invariant,
             stream,
         )
     }
@@ -468,6 +498,7 @@ impl LinearWeight {
             m,
             workspace,
             workspace_bytes,
+            false,
             false,
             stream,
         )
@@ -503,6 +534,7 @@ impl LinearWeight {
                 workspace,
                 workspace_bytes,
                 true,
+                false,
                 stream,
             )?;
             return Ok(true);
@@ -522,6 +554,7 @@ impl LinearWeight {
         workspace: *mut c_void,
         workspace_bytes: usize,
         fuse_silu_mul: bool,
+        row_invariant: bool,
         stream: OnecatStream,
     ) -> Result<()> {
         match *self {
@@ -539,7 +572,7 @@ impl LinearWeight {
                     beta: 0.0,
                     out_fp32: false,
                     accumulate_fp32: true,
-                    row_invariant: false,
+                    row_invariant,
                 },
                 stream,
             )?,

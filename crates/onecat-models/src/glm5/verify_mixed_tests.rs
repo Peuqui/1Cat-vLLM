@@ -35,10 +35,10 @@ use super::verify_graph_tests::{
 use super::{Glm5LayerState, Glm5Runner, Glm5RunnerConfig};
 use crate::StepInput;
 
-const MAX_CONTEXT: usize = 49_152;
+pub(super) const MAX_CONTEXT: usize = 49_152;
 /// Blocks of one sequence; sequence `slot` owns the blocks from `slot * SEQ_BLOCKS` on.
-const SEQ_BLOCKS: usize = 192;
-const LONG_PROMPT: usize = 2_600;
+pub(super) const SEQ_BLOCKS: usize = 192;
+pub(super) const LONG_PROMPT: usize = 2_600;
 const REJECTED_SHIFT: usize = 64;
 const EAGER_SLOT: i32 = 0;
 const MIXED_SLOT: i32 = 1;
@@ -68,7 +68,7 @@ const ROUNDS: [(usize, usize, StepPath); 12] = [
 ];
 
 /// Named bytes a sequence left in the stage.
-type State = Vec<(String, Vec<u8>)>;
+pub(super) type State = Vec<(String, Vec<u8>)>;
 
 /// What one rank saw of both sequences.
 struct Run {
@@ -79,7 +79,7 @@ struct Run {
 }
 
 /// The step of `tokens` at `start` in `slot`, with a block table as wide as the blocks in use.
-fn sequence_step(cfg: &ModelConfig, start: usize, count: usize, slot: i32) -> StepInput {
+pub(super) fn sequence_step(cfg: &ModelConfig, start: usize, count: usize, slot: i32) -> StepInput {
     let tokens = token_ids(start + count, cfg.vocab_size);
     let blocks = (start + count).div_ceil(BLOCK_SIZE);
     let first = slot as usize * SEQ_BLOCKS;
@@ -92,7 +92,7 @@ fn sequence_step(cfg: &ModelConfig, start: usize, count: usize, slot: i32) -> St
 
 /// The KDA state of the slot of a sequence and, of every MLA layer, what its tokens before `end`
 /// left: latent rows, pooled keys of the complete pools and the ring entries of the open one.
-fn state_of(
+pub(super) fn state_of(
     runner: &Glm5Runner,
     sess: &Session,
     cfg: &ModelConfig,

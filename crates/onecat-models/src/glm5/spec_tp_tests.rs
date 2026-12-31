@@ -115,6 +115,10 @@ impl Synthetic {
         first_row: usize,
         stream: onecat_ops::OnecatStream,
     ) -> Result<()> {
+        // The first stage takes token ids only.
+        if runner.is_first_stage() {
+            return Ok(());
+        }
         let row = STREAMS * self.hidden;
         let (ingress, _) = runner.handover_ingress();
         ops_mem::memcpy_h2d_slice_async(

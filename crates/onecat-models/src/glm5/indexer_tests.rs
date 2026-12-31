@@ -12,6 +12,9 @@
 // below it, so it keeps every visible pool. Chunk lengths that do not divide the pool exercise the
 // tail ring. A token's row must list the tokens of its best pools (up to ties between nearly equal
 // scores) followed by the tokens after its last complete pool.
+//
+// A second test holds the four FP16 projections to their single steps: a row of a verify round has
+// the bytes of the same token projected alone (MTP=0 == MTP_K).
 
 use anyhow::Result;
 use onecat_ops::DevicePtr;
@@ -22,7 +25,7 @@ use rayon::prelude::*;
 use super::indexer_kernel_tests::{DIM, History, POOL, hadamard, pooled_reference};
 use super::latent_rows::int8_group64_roundtrip;
 use super::test_support::{
-    Gpu, Lcg, activations, checkpoint, ensure_pack, f16_round, f16_to_f32, f16s,
+    Gpu, Lcg, activations, checkpoint, download, ensure_pack, f16_round, f16_to_f32, f16s,
     load_reference_rank, matvec, session, upload,
 };
 use super::{
@@ -393,4 +396,78 @@ fn the_score_rows_start_16_byte_aligned() {
     assert_eq!(spec.pools_for(959_504), 239_880);
     assert_eq!(spec.pools_for(1024), 256);
     assert_eq!(spec.pools_for(4), 8);
+}
+
+#[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and its stage 1 pack (3,1,41, made on demand)"]
+fn each_projection_gives_a_row_the_bytes_of_its_single_step() -> Result<()> {
+    const ROWS: usize = 8;
+    let checkpoint = checkpoint()?;
+    let pack_dir = test_env::require_path("GLM5_TEST_PACK_DIR")?;
+    ensure_pack(&checkpoint, &pack_dir, SPLIT, 1)?;
+    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let spec = Glm5IndexerSpec::from_model_config(&cfg);
+    let sess = session()?;
+    let load = LoadOptions {
+        strict_plan: false,
+        ..LoadOptions::default()
+    };
+    let arena = WeightArena::load_rank(&sess, None, &pack_dir, 0, 1, &load)?;
+    let layer = Glm5IndexerLayer::resolve(&arena, &spec, LAYER)?;
+    let scratch = Glm5IndexerScratch::new(
+        &sess,
+        &spec,
+        ROWS as i32,
+        MAX_CONTEXT,
+        glm_indexer_owned(1, MAX_CONTEXT as usize, BLOCK_SIZE as usize),
+    )?;
+    let workspace = Glm5Workspace::new(&sess)?;
+    let exec = Glm5Exec {
+        sess: &sess,
+        workspace: &workspace,
+        stream: sess.compute_stream(),
+    };
+    let (hidden, q_rank) = (spec.hidden_size as usize, spec.q_lora_rank as usize);
+    let (heads, dim) = (spec.num_heads as usize, spec.head_dim as usize);
+    let x = upload(&sess, &activations(ROWS, hidden))?;
+    let q_a = upload(&sess, &activations(ROWS, q_rank))?;
+    // The query, the key before its norm, the gate and the FP32 head weights of `rows` tokens from
+    // token `first` on, as bytes, one token after the other in each.
+    let project = |first: usize, rows: usize| -> Result<[Vec<u8>; 4]> {
+        layer.project(
+            &exec,
+            &scratch,
+            DevicePtr::from_buf_offset(&x, first * hidden * 2),
+            DevicePtr::from_buf_offset(&q_a, first * q_rank * 2),
+            rows as i32,
+        )?;
+        Ok([
+            download(&sess, scratch.q.ptr(), rows * heads * dim * 2)?,
+            download(&sess, scratch.k.ptr(), rows * dim * 2)?,
+            download(&sess, scratch.gate.ptr(), rows * dim * 2)?,
+            download(&sess, scratch.weights.ptr(), rows * heads * 4)?,
+        ])
+    };
+    let singles = (0..ROWS)
+        .map(|row| project(row, 1))
+        .collect::<Result<Vec<_>>>()?;
+    let mut differences = Vec::new();
+    for rows in 2..=ROWS {
+        let all = project(0, rows)?;
+        for (part, name) in ["query", "key", "gate", "weights"].into_iter().enumerate() {
+            let width = all[part].len() / rows;
+            for (row, bytes) in all[part].chunks(width).enumerate() {
+                if bytes != singles[row][part] {
+                    differences.push(format!("{rows} rows, row {row}: {name}"));
+                }
+            }
+        }
+    }
+    assert!(
+        differences.is_empty(),
+        "{} differences from the single steps:\n{}",
+        differences.len(),
+        differences.join("\n")
+    );
+    Ok(())
 }
