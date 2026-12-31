@@ -267,36 +267,78 @@ fn glm_snapshot_slots_cost_the_stages_exactly_their_kda_state() {
     }
 }
 
-/// A stage that holds no KDA layer has no snapshot slots, and the engine takes the smallest slot
-/// count over the stages: the planner refuses such a split instead of leaving the cache off.
-#[test]
-fn glm_stage_without_a_kda_layer_fails_loudly_with_the_prefix_cache() {
+/// The plan of the stages on `count` V100 with `prefix_slots` snapshot slots.
+fn plan_on_v100(count: i32, prefix_slots: usize) -> Result<(PpStagePlan, VramBudget, usize)> {
     let cfg = glm_config().unwrap();
-    // 22 stages over 45 layers leave one stage with a single MLA layer.
-    let cards: Vec<DeviceInfo> = (0..22).map(v100).collect();
+    let cards: Vec<DeviceInfo> = (0..count).map(v100).collect();
     let config = EngineConfig {
         max_concurrency: 1,
         gpu_memory_util: 0.97,
         ..pp_config(&cards).unwrap()
     };
     let selected: Vec<&DeviceInfo> = cards.iter().collect();
-    let plan_with = |prefix_slots: usize| {
-        plan_stages(
-            &config,
-            &cfg,
-            (crate::accel::SpecAccelPolicy::None, 0),
-            None,
-            1,
-            1024,
-            crate::DEFAULT_PREFIX_STATE_VRAM_RATIO,
-            None,
-            &stage_cards(&config, &selected),
-            prefix_slots,
-        )
+    plan_stages(
+        &config,
+        &cfg,
+        (crate::accel::SpecAccelPolicy::None, 0),
+        None,
+        1,
+        1024,
+        crate::DEFAULT_PREFIX_STATE_VRAM_RATIO,
+        None,
+        &stage_cards(&config, &selected),
+        prefix_slots,
+    )
+}
+
+/// A stage that holds no KDA layer has no snapshot slots, and the engine takes the smallest slot
+/// count over the stages. The split therefore keeps a KDA layer on every stage.
+#[test]
+fn glm_split_keeps_a_kda_layer_on_every_stage_with_the_prefix_cache() {
+    let cfg = glm_config().unwrap();
+    // The split without snapshots leaves one of 22 stages with a single MLA layer.
+    let kda_on = |plan: &PpStagePlan| {
+        plan.stages.iter().all(|stage| {
+            cfg.layer_types[stage.first_layer..stage.first_layer + stage.num_layers]
+                .contains(&LayerKind::KdaAttention)
+        })
     };
-    let error = plan_with(1).unwrap_err().to_string();
+    assert!(!kda_on(&plan_on_v100(22, 0).unwrap().0));
+    assert!(kda_on(&plan_on_v100(22, 1).unwrap().0));
+}
+
+/// 45 layers with 34 KDA layers cannot give each of 40 stages one: the planner refuses the split
+/// instead of leaving the cache off.
+#[test]
+fn glm_stage_without_a_kda_layer_fails_loudly_with_the_prefix_cache() {
+    let error = plan_on_v100(40, 1).unwrap_err().to_string();
     assert!(error.contains("holds no KDA layer"), "{error}");
-    plan_with(0).unwrap();
+    plan_on_v100(40, 0).unwrap();
+}
+
+#[test]
+fn glm_drafter_with_the_prefix_cache_needs_blocks_of_whole_ring_pages() {
+    let cards = five_cards();
+    let drafter = crate::glm_drafter_budget_tests::drafter_cut_for(2);
+    let config = EngineConfig {
+        block_size: 8,
+        ..five_card_config(0, 1, true)
+    };
+    let selected: Vec<&DeviceInfo> = cards.iter().collect();
+    let error = plan_pp_stages(
+        &config,
+        &glm_config().unwrap(),
+        (crate::accel::SpecAccelPolicy::None, 0),
+        Some(drafter.for_run(1, 6).unwrap()),
+        1,
+        1024,
+        crate::DEFAULT_PREFIX_STATE_VRAM_RATIO,
+        None,
+        &stage_cards(&config, &selected),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("multiple of 16 tokens"), "{error}");
 }
 
 /// The floor of one snapshot slot per sequence cannot exceed what a pool holds: the planner refuses

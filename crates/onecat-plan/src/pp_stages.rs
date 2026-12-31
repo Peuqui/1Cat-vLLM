@@ -22,7 +22,7 @@ use crate::generic_budget::{
 use crate::glm_budget::{glm_max_batch, glm_stage_budget};
 use crate::glm_weights::GlmWeightLayout;
 use crate::model_config::{LayerKind, ModelConfig, ModelFamily};
-use crate::spec_drafter::{DrafterPlan, RunDrafter};
+use crate::spec_drafter::{DRAFT_RING_PAGE, DrafterPlan, RunDrafter};
 use crate::vram_budget::MIN_PLANNED_KV_BLOCKS;
 
 /// The slice of the model one pipeline stage holds.
@@ -543,6 +543,15 @@ pub(crate) fn plan_pp_stages(
              disable the prefix cache"
         );
     }
+    // A snapshot covers whole KV blocks. The drafter hides foreign rows by whole ring pages, so a
+    // hit has to resume on one.
+    if drafter.is_some() && !config.block_size.is_multiple_of(DRAFT_RING_PAGE) {
+        bail!(
+            "the prefix cache with a drafter needs KV blocks of a multiple of {DRAFT_RING_PAGE} \
+             tokens, got {}; use such a block size or --no-prefix-cache",
+            config.block_size
+        );
+    }
     let wanted = floor.max(DEFAULT_PREFIX_SNAPSHOT_SLOTS);
     let ceiling = wanted.max(MAX_PREFIX_SNAPSHOT_SLOTS);
     let mut best = plan_with(floor)?;
@@ -622,6 +631,13 @@ fn plan_stages(
             own_pack,
         )
     };
+    // With snapshot slots a stage needs a KDA layer: without one it reports zero slots, which
+    // the plan reads as "no prefix cache" and the runner refuses.
+    let holds_snapshots = |first_layer: usize, num_layers: usize| {
+        snapshot_slots == 0
+            || model_cfg.layer_types[first_layer..first_layer + num_layers]
+                .contains(&LayerKind::KdaAttention)
+    };
     let counts = if let Some(bound) = config.stage_layout.layer_split() {
         let total: usize = bound.iter().sum();
         if total != model_cfg.num_hidden_layers {
@@ -638,7 +654,13 @@ fn plan_stages(
         optimal_layer_split(
             model_cfg.num_hidden_layers,
             num_stages,
-            &|first, n, stage| budget_of(first, n, stage, None).0.num_kv_blocks,
+            &|first, n, stage| {
+                if holds_snapshots(first, n) {
+                    budget_of(first, n, stage, None).0.num_kv_blocks
+                } else {
+                    0
+                }
+            },
         )
         .with_context(|| {
             format!(
@@ -662,12 +684,7 @@ fn plan_stages(
             && own_pack.is_some_and(|p| p.matches_pp_stage(&stage_configs[stage]));
         let (budget, stage_prefix_slots) = budget_of(first_layer, num_layers, stage, own_pack);
         prefix_slots.push(stage_prefix_slots);
-        // A stage without KDA layers has no snapshot to hold and would report zero slots, which
-        // the plan reads as "no prefix cache" and the runner refuses.
-        if snapshot_slots > 0
-            && !model_cfg.layer_types[first_layer..first_layer + num_layers]
-                .contains(&LayerKind::KdaAttention)
-        {
+        if !holds_snapshots(first_layer, num_layers) {
             bail!(
                 "pipeline stage {stage} holds no KDA layer and no state to snapshot, so the prefix \
                  cache has no snapshot slots on it; use fewer stages or --no-prefix-cache"
