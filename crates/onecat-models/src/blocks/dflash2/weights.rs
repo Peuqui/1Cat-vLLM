@@ -465,6 +465,8 @@ impl SharedDFlash2Engine {
             last_verify_k: df_steps,
             spec_timer: crate::blocks::SpecGpuTimer::default(),
             candidate_selector,
+            tree: None,
+            trees: None,
             draft_ring: None,
             draft_ring_slots: Vec::new(),
             draft_only_graph: false,
@@ -756,6 +758,7 @@ pub(in crate::blocks) fn linear_forward_fast(
                 beta: 0.0,
                 out_fp32: false,
                 accumulate_fp32: true,
+                row_invariant: false,
             };
             ops_linear::gemm_fp16(sess, &desc, stream)?;
             return Ok(());
