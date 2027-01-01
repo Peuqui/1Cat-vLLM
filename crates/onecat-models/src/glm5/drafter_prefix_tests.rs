@@ -5,7 +5,9 @@
 // starts from a snapshot in a slot another sequence has used must draft what it drafts without the
 // hit, bit for bit, also when the snapshot went through host memory. Without the drafter's window
 // the drafts must not depend on what the slot held before. A step of two sequences, one behind a
-// hit and one new, must leave each what it gets in a step of its own.
+// hit and one new, must leave each what it gets when the first one computed its prefix itself. The
+// row count of a step selects GEMM shapes, so that step is compared with such a step and not with
+// the steps of each sequence alone; how far those are is printed.
 //
 // Environment as in `drafter_scratch_tests.rs`; `#[ignore]`d.
 
@@ -24,7 +26,7 @@ use super::runner_tests::BLOCK_SIZE;
 use super::spec_tp_tests::{DRAFTS, Synthetic, TAP_LAYERS, packs, runner_config};
 use super::stage_tests::token_ids;
 use super::test_support::load_rank_pack;
-use super::test_support::{checkpoint, on_cards};
+use super::test_support::{checkpoint, f16_to_f32, on_cards, rel_rms};
 use super::{Glm5Runner, Glm5RunnerConfig};
 use crate::{ModelRunner, PipelineStage};
 
@@ -109,12 +111,12 @@ impl Bench<'_> {
         Ok((drafts, runner.draft_mask_hidden(stream)?))
     }
 
-    /// One step of two sequences: `REST[0]` tokens behind the hit on `snapshot` in slot 1, on
-    /// the blocks of sequence 0, and the first `NEW` tokens of a new sequence in slot 0.
+    /// One step of two sequences: `REST[0]` tokens behind the prefix in slot 1, on the blocks of
+    /// sequence 0, and the first `NEW` tokens of a new sequence in slot 0.
     fn together(
         &self,
         runner: &mut Glm5Runner,
-        snapshot: i32,
+        from: Start,
         offset: usize,
     ) -> Result<[Sequence; 2]> {
         let stream = self.sess.compute_stream();
@@ -140,9 +142,13 @@ impl Bench<'_> {
         self.synthetic
             .hand_over_at(runner, data(parts[1]), REST[0], stream)?;
         runner.prepare_step(self.sess, &input, stream)?;
-        let copies = [(snapshot, 1)];
-        runner.restore_gdn_states(&copies, stream)?;
-        runner.draft_prefix_sync(&input, &copies, true, stream)?;
+        if let Start::Hit { snapshot, window } = from {
+            let copies = [(snapshot, 1)];
+            runner.restore_gdn_states(&copies, stream)?;
+            if window {
+                runner.draft_prefix_sync(&input, &copies, true, stream)?;
+            }
+        }
         runner.forward_prepared(
             self.sess,
             Some(self.comm),
@@ -303,7 +309,29 @@ fn run(bench: &Bench<'_>, cfg: &ModelConfig, rank: usize) -> Result<()> {
     Ok(())
 }
 
-/// The hit and the new sequence each alone, then both in one step.
+/// Drafts, hidden rows and state of `got` that differ from `want`, for the log.
+fn difference(got: &Sequence, want: &Sequence) -> String {
+    let ((drafts, hidden), state) = got;
+    let ((want_drafts, want_hidden), want_state) = want;
+    let count = |same: &mut dyn Iterator<Item = bool>| same.filter(|same| !same).count();
+    let floats = |bits: &[u16]| bits.iter().map(|&b| f16_to_f32(b)).collect::<Vec<_>>();
+    format!(
+        "drafts {}, hidden values {} of {} (relative RMS {:.1e}), state bytes {} of {}",
+        if drafts == want_drafts {
+            "equal"
+        } else {
+            "differ"
+        },
+        count(&mut hidden.iter().zip(want_hidden).map(|(a, b)| a == b)),
+        hidden.len(),
+        rel_rms(&floats(hidden), &floats(want_hidden)),
+        count(&mut state.iter().zip(want_state).map(|(a, b)| a == b)),
+        state.len(),
+    )
+}
+
+/// The resumed sequence and a new one, each alone and both in one step. The resumed one has
+/// computed the prefix in slot 1 itself, or comes to it from the snapshot.
 fn run_together(bench: &Bench<'_>, cfg: &ModelConfig, rank: usize) -> Result<()> {
     let sess = bench.sess;
     let stream = sess.compute_stream();
@@ -315,34 +343,53 @@ fn run_together(bench: &Bench<'_>, cfg: &ModelConfig, rank: usize) -> Result<()>
     runner.save_gdn_states(&save, stream)?;
     runner.draft_prefix_sync(&step(&[]), &save, false, stream)?;
 
-    bench.other(runner, OTHERS[0])?;
     let hit = Start::Hit {
         snapshot,
         window: true,
     };
-    let resumed = bench.chunk(runner, (1, 0, 0), (PREFIX, REST[0]), hit)?;
-    let resumed = (resumed, kda_state(runner, sess, 1)?);
-    let new = bench.chunk(runner, (0, 1, OTHERS[1]), (0, NEW), Start::Cold)?;
-    let new = (new, kda_state(runner, sess, 0)?);
-
-    bench.other(runner, OTHERS[0])?;
-    let [first, second] = bench.together(runner, snapshot, OTHERS[1])?;
-    for (name, got, want) in [("hit", first, resumed), ("new", second, new)] {
-        let ((drafts, hidden), state) = got;
-        let ((want_drafts, want_hidden), want_state) = want;
-        assert_eq!(
-            drafts, want_drafts,
-            "rank {rank}: drafts of the {name} sequence"
-        );
-        assert!(
-            hidden == want_hidden,
-            "rank {rank}: hidden rows of the {name} sequence differ from its own step"
-        );
-        assert!(
-            state == want_state,
-            "rank {rank}: KDA state of the {name} sequence differs from its own step"
+    let mut steps = Vec::new();
+    for (name, from) in [("computed", Start::Cold), ("hit", hit)] {
+        // Before a hit slot 1 holds another sequence.
+        let fill = |runner: &mut Glm5Runner| match from {
+            Start::Cold => bench
+                .chunk(runner, (1, 0, 0), (0, PREFIX), Start::Cold)
+                .map(drop),
+            Start::Hit { .. } => bench.other(runner, OTHERS[0]),
+        };
+        fill(runner)?;
+        let resumed = bench.chunk(runner, (1, 0, 0), (PREFIX, REST[0]), from)?;
+        let resumed = (resumed, kda_state(runner, sess, 1)?);
+        let new = bench.chunk(runner, (0, 1, OTHERS[1]), (0, NEW), Start::Cold)?;
+        let new = (new, kda_state(runner, sess, 0)?);
+        fill(runner)?;
+        let mixed = bench.together(runner, from, OTHERS[1])?;
+        for (sequence, got, alone) in [("resumed", &mixed[0], &resumed), ("new", &mixed[1], &new)] {
+            eprintln!(
+                "rank {rank}, {name}: {sequence} sequence in one step against alone: {}",
+                difference(got, alone)
+            );
+        }
+        steps.push(
+            [("resumed alone", resumed), ("new alone", new)]
+                .into_iter()
+                .chain(
+                    ["resumed in one step", "new in one step"]
+                        .into_iter()
+                        .zip(mixed),
+                )
+                .collect::<Vec<_>>(),
         );
     }
+    let mut failed = Vec::new();
+    for ((name, computed), (_, resumed)) in steps[0].iter().zip(&steps[1]) {
+        if computed != resumed {
+            failed.push(format!("{name}: {}", difference(resumed, computed)));
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "rank {rank}: the hit differs from the computed prefix: {failed:?}"
+    );
     Ok(())
 }
 
@@ -374,6 +421,6 @@ fn the_drafts_of_two_cards_behind_a_prefix_hit_are_those_without_it() -> Result<
 
 #[test]
 #[ignore = "needs GLM_CHECKPOINT_DIR, GLM_DFLASH2_DRAFTER_DIR, GLM5_TEST_TP_PACKS_DIR, GLM5_TEST_TP_GPUS: the checkpoint, the drafter and two cards"]
-fn a_hit_and_a_new_sequence_in_one_step_get_what_they_get_alone() -> Result<()> {
+fn a_step_with_a_hit_is_the_step_with_its_prefix_computed() -> Result<()> {
     on_the_last_stage(run_together)
 }
