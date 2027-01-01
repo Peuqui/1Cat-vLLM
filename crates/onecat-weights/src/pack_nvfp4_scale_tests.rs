@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Scale format of packed NVFP4 experts: GLM writes six-bit planes, Qwen4 keeps the FP8 raster.
 //
 // A synthetic per-expert checkpoint (compressed-tensors names, two experts, 64 x 64) goes through
