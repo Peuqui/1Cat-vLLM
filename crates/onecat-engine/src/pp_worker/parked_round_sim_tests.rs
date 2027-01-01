@@ -4,6 +4,50 @@
 
 use super::*;
 
+/// Runs ahead, then asks `ask` of the sequence: the parked round must leave no trace in the
+/// tokens, the state or the penalty history.
+fn a_round_the_next_step_cannot_use(ask: Ask, penalties: bool) {
+    for extra in 0..4 {
+        let mut cluster = Cluster::new(true, penalties);
+        let mut seq = Seq::new(0, 1);
+        cluster.prefill(&mut seq);
+        cluster.run_ahead(&mut seq);
+        for _ in 0..extra {
+            cluster.decode(&mut [(&mut seq, Ask::Plain)]);
+        }
+        let from = seq.output.len();
+        let taken = cluster.coord.spec_rounds;
+        for _ in 0..3 {
+            let result = cluster.decode(&mut [(&mut seq, ask)]);
+            assert_eq!(result.accepted_per_seq[0].len(), 1);
+            assert_eq!(result.logprobs.is_some(), ask == Ask::Logprobs);
+        }
+        assert_eq!(cluster.coord.spec_rounds, taken, "a rejected round counted");
+        let masked_from = if ask == Ask::Mask { from } else { usize::MAX };
+        let (output, state, counts) = reference(1, seq.output.len(), masked_from, penalties);
+        assert_eq!(seq.output, output);
+        let stage = cluster.stage();
+        assert_eq!(stage.state(0).unwrap(), state);
+        assert_eq!(stage.counts(0), counts);
+        assert!(stage.commits.contains(&(0, -1)));
+    }
+}
+
+#[test]
+fn a_grammar_mask_rejects_the_round_that_ran_ahead() {
+    a_round_the_next_step_cannot_use(Ask::Mask, false);
+}
+
+#[test]
+fn a_logprobs_request_rejects_the_round_that_ran_ahead() {
+    a_round_the_next_step_cannot_use(Ask::Logprobs, false);
+}
+
+#[test]
+fn a_rejected_round_leaves_the_penalty_history_as_it_was() {
+    a_round_the_next_step_cannot_use(Ask::Mask, true);
+}
+
 /// What the step that finds the parked round of its sequence brings with it.
 #[derive(Clone, Copy, Debug)]
 enum Continuation {
