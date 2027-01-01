@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Format of the block scales of NVFP4 expert tensors, one source for the packer (which writes
 // them) and the loader (which reads them back from the pack).
 
