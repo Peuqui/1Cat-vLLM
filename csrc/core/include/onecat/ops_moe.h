@@ -363,9 +363,10 @@ OnecatStatus onecat_moe_gguf_forward(OnecatSession sess,
 // Scale format of the NVFP4 expert block scales (`scale_format` field of the
 // descriptors below). 0 = FP8 E4M3 raster, one byte per 16 weights (default).
 // 1 = six-bit planes in the card order (base + 6-bit delta per row; as many
-// bytes per expert as the raw planes, about a quarter fewer than the FP8 raster,
-// see kernels/moe/skinny_moe_nvfp4_s6.cuh). A kernel that cannot read
-// a format returns ONECAT_ERR_INVALID_ARG.
+// bytes per expert as the raw planes, about a quarter fewer than the FP8
+// raster; layouts: sm70 kernels/moe/skinny_moe_nvfp4_s6.cuh, sm75
+// kernels/moe/moe_fp4_scales_sm75.cuh). A kernel that cannot read a format
+// returns ONECAT_ERR_INVALID_ARG.
 #define ONECAT_NVFP4_SCALES_FP8 0
 #define ONECAT_NVFP4_SCALES_S6_PLANES 1
 
@@ -379,11 +380,13 @@ typedef struct OnecatMoeNvfp4PrepackDesc {
   int32_t k_cols;
   bool vec4_interleaved;   // true = gate+up VEC4 (W13) or K-pair VEC4 (W2)
   bool is_w13;             // Only used when vec4_interleaved=true
-  int32_t scale_format;  // ONECAT_NVFP4_SCALES_*: format of raw_scales AND of
-                         // dst_qscales. 0 = FP8 raster; 1 = raw six-bit planes
-                         // (crates/onecat-weights/src/scale_planes.rs) in,
-                         // card-order planes out (same size per expert as the
-                         // raw planes); needs the VEC4 layout
+  int32_t scale_format;    // ONECAT_NVFP4_SCALES_*: format of raw_scales AND of
+                           // dst_qscales. 0 = FP8 raster; 1 = raw six-bit planes
+                           // (crates/onecat-weights/src/scale_planes.rs) in,
+                           // card-order planes out (same size per expert as the
+                           // raw planes); sm70 needs the VEC4 layout, sm75
+                           // writes the QPN2 lane order and needs
+                           // k_cols % 256 == 0
 } OnecatMoeNvfp4PrepackDesc;
 
 OnecatStatus onecat_moe_nvfp4_qpn_prepack(
@@ -602,10 +605,37 @@ typedef struct OnecatMoeMxfp4LatentDesc {
   int32_t* out_expert_ids;          // Required [M, top_k] when router_logits_fp32 != NULL
   float* out_expert_weights;        // Required [M, top_k] when router_logits_fp32 != NULL
   float routed_scale;               // Applied when router_logits_fp32 != NULL
+  const void* trellis_codebooks;    // scale_mode=2: fp16 [4096] LUT for this layer's rate
+  int32_t trellis_rate_id;          // scale_mode=2: 0=rtr2 .. 4=rtr3
+  int32_t trellis_words_per_sg;     // scale_mode=2: uint32 words per 32-column group
+  int32_t trellis_w2_bit_offset;    // scale_mode=2: TP bit offset into W2 row streams
+  const void* trellis_inter_gathered;  // scale_mode=2 phase 2: [tp][S][I_local] FP16 blocks
+  int32_t trellis_phase;            // scale_mode=2: 0=full (TP=1), 1=W1 phase, 2=W2 phase
+  int32_t trellis_tp_rank;          // scale_mode=2 phase 2: rank slice to emit
+  int32_t trellis_tp_size;          // scale_mode=2 phase 2: gathered block count
 } OnecatMoeMxfp4LatentDesc;
 
 OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
     const OnecatMoeMxfp4LatentDesc* desc, OnecatStream stream);
+
+// ---- LookAtMyQuant 32GB Row-Trellis 2..3 bit -> QPN lane prepack ----
+typedef struct OnecatMoeTrellisPrepackDesc {
+  const void* raw_w1_codes;    // [E, I, words_per_row] int32
+  const void* raw_w1_scales;   // [E, I] fp16
+  const void* raw_w2_codes;    // [E, H, words_per_row] int32
+  const void* raw_w2_scales;   // [E, H] fp16
+  void* dst_w1_codes;          // [E, I/32, K/32, 32, W] int32
+  void* dst_w1_scales;         // [E, I/32, 32] fp16
+  void* dst_w2_codes;          // [E, H/32, I/32, 32, W] int32
+  void* dst_w2_scales;         // [E, H/32, 32] fp16
+  int32_t num_experts;
+  int32_t hidden_size;         // H (latent)
+  int32_t intermediate_size;   // I (per-rank)
+  int32_t rate_id;             // 0..4
+} OnecatMoeTrellisPrepackDesc;
+
+OnecatStatus onecat_moe_trellis_qpn_prepack(
+    const OnecatMoeTrellisPrepackDesc* desc, OnecatStream stream);
 
 
 // ---- Interleaved Gate/Up QPN_GU Repack, Cooperative Router & Fused AtomF32 MoE ----

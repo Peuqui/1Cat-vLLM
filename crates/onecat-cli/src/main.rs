@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Single-binary Rust CLI (`onecat doctor | plan | pack | engram | rebalance-pp | audit-ptx | verify | cache | bench | serve | router`).
 
+mod audio_args;
 mod audit_ptx;
 mod backend_card;
 mod bench;
@@ -219,6 +220,7 @@ async fn main() -> Result<()> {
             hicache_gb,
             embed_on_host,
             no_spec_dynamic,
+            no_prefix_cache,
             no_strict,
             json,
             scheduler,
@@ -259,6 +261,7 @@ async fn main() -> Result<()> {
                     embed_on_host,
                 },
                 spec_dynamic: !no_spec_dynamic,
+                enable_prefix_cache: !no_prefix_cache,
                 ..defaults
             };
             let hw = SM70ExecutionPlan::probe_devices(&cfg)?;
@@ -303,6 +306,7 @@ async fn main() -> Result<()> {
             hicache_gb,
             embed_on_host,
             no_spec_dynamic,
+            no_prefix_cache,
             no_cudagraph,
             no_repack_qpn2,
             no_strict,
@@ -364,6 +368,7 @@ async fn main() -> Result<()> {
                         embed_on_host,
                     },
                     spec_dynamic: !no_spec_dynamic,
+                    enable_prefix_cache: !no_prefix_cache,
                     ..defaults.clone()
                 };
                 let hw = SM70ExecutionPlan::probe_devices(&pre_cfg)?;
@@ -412,6 +417,7 @@ async fn main() -> Result<()> {
                     embed_on_host,
                 },
                 spec_dynamic: !no_spec_dynamic,
+                enable_prefix_cache: !no_prefix_cache,
                 ..defaults
             };
             if cfg.pp_stage() > 0 {
@@ -475,6 +481,7 @@ async fn main() -> Result<()> {
             hicache_gb,
             embed_on_host,
             no_spec_dynamic,
+            no_prefix_cache,
             no_cudagraph,
             no_repack_qpn2,
             no_strict,
@@ -553,6 +560,7 @@ async fn main() -> Result<()> {
                         embed_on_host,
                     },
                     spec_dynamic: !no_spec_dynamic,
+                    enable_prefix_cache: !no_prefix_cache,
                     ..defaults.clone()
                 };
                 let hw = SM70ExecutionPlan::probe_devices(&pre_cfg)?;
@@ -605,6 +613,7 @@ async fn main() -> Result<()> {
                     embed_on_host,
                 },
                 spec_dynamic: !no_spec_dynamic,
+                enable_prefix_cache: !no_prefix_cache,
                 ..defaults
             };
             if cfg.pp_stage() > 0 {

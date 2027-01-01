@@ -17,7 +17,6 @@ pub mod forward;
 mod rope;
 pub mod round;
 pub use rope::{DFlash2Rope, StepRope};
-pub(crate) use rope::{RopeTableKey, SharedDFlash2Rope};
 pub mod sharded;
 pub mod weights;
 
@@ -458,7 +457,7 @@ pub struct DFlash2CtxScratch {
     pub d_ctx_hidden: DeviceBuffer,
     pub d_draft_k: DeviceBuffer,
     pub d_draft_v: DeviceBuffer,
-    /// The cos/sin rows of a context chunk (`DFlash2Rope::fill_step`); empty with a lent table.
+    /// The cos/sin rows of a context chunk (`DFlash2Rope::fill_step`).
     pub d_rope_rows: DeviceBuffer,
     pub ctx_chunk_cap: usize,
 }
@@ -538,8 +537,7 @@ pub struct SharedDFlash2Engine {
     pub d_ctx_hidden: DeviceBuffer,
     pub d_ctx_kv_all: DeviceBuffer,
     pub ctx_chunk_cap: usize,
-    /// The cos/sin rows of a context chunk and of a draft round (`DFlash2Rope::fill_step`); empty
-    /// with a lent table.
+    /// The cos/sin rows of a context chunk and of a draft round (`DFlash2Rope::fill_step`).
     pub d_ctx_rope_rows: DeviceBuffer,
     pub d_draft_rope_rows: DeviceBuffer,
 
@@ -597,6 +595,10 @@ pub struct SharedDFlash2Engine {
     pub last_verify_k: usize,
     pub spec_timer: crate::blocks::SpecGpuTimer,
     pub candidate_selector: Option<crate::blocks::SpecCandidateSelector>,
+    /// Trees of drafts, if the target model can check them (it sets this).
+    pub tree: Option<crate::blocks::draft_tree::DraftTree>,
+    /// The last round's trees, if it checked them.
+    pub trees: Option<crate::DraftTrees>,
     /// Drafter KV kept in the host model's sliding-window ring (`None`: the host's paged blocks).
     pub draft_ring: Option<DFlash2DraftRing>,
     /// Ring slots the draft block writes this round (`eff_b * k1`), staged by the host model.

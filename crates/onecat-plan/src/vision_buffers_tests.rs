@@ -10,6 +10,7 @@ use crate::vision_buffers::{
 /// The tower of the GLM-5.3-Flash checkpoint (`vision_config` of its `config.json`).
 pub(crate) fn glm_dims() -> VisionWorkspaceDims {
     VisionWorkspaceDims {
+        fetched_block_bytes: 0,
         hidden_size: 1024,
         intermediate_size: 4096,
         head_dim: 64,

@@ -108,9 +108,7 @@ pub use backend::{
     resolve_backend_library, resolve_backend_library_with_env,
 };
 pub use capabilities::ModelCapabilities;
-pub use capacity::{
-    MIN_KV_BLOCKS, VISION_WORKSPACE_HEADROOM_BYTES, blocks_for_context, post_kv_aux_headroom_bytes,
-};
+pub use capacity::{MIN_KV_BLOCKS, VISION_WORKSPACE_HEADROOM_BYTES, blocks_for_context};
 pub use config::{EngineConfig, HostMemory, KvCodecKind};
 pub use config_detect::detect_family;
 pub use deepseek_layout::{

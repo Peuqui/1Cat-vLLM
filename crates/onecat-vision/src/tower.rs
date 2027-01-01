@@ -16,7 +16,7 @@ use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatRmsNormDesc, OnecatStream,
     OnecatVisionLayerNormDesc, OnecatVisionPatchifyDesc, OnecatVisionSpatialMergeDesc, Session,
 };
-use onecat_plan::VisionBufferBytes;
+use onecat_plan::{VisionBufferBytes, VisionWorkspaceDims};
 
 use crate::load::interpolate_pos_embed_rows_fp16;
 use crate::preprocess::{
@@ -24,6 +24,8 @@ use crate::preprocess::{
     prepare_step_vision_batch, prepare_video_batch, prepare_vision_batch,
 };
 use crate::tower_blocks::BatchRows;
+
+use crate::tower_fetch::BlockFetch;
 use crate::tower_split::{PatchShare, split_group};
 use crate::workspace::{EncodeTarget, VisionWorkspace};
 
@@ -37,6 +39,8 @@ pub use crate::tower_types::{
 pub struct VisionTower {
     pub(crate) config: VisionTowerConfig,
     pub(crate) weights: VisionTowerWeights,
+    /// Set when the ranks keep one copy of the blocks together.
+    pub(crate) fetch: Option<BlockFetch>,
 }
 
 impl VisionTower {
@@ -123,12 +127,22 @@ impl VisionTower {
             );
         }
         crate::tower_blocks::check_projector(&config, &weights.projector)?;
-        Ok(Self { config, weights })
+        Ok(Self {
+            config,
+            weights,
+            fetch: None,
+        })
     }
 
     #[inline]
     pub fn config(&self) -> &VisionTowerConfig {
         &self.config
+    }
+
+    /// Scratch for the block that runs, when the ranks keep one copy of the blocks together.
+    #[inline]
+    pub fn fetch_bytes(&self) -> usize {
+        self.fetch.as_ref().map_or(0, BlockFetch::bytes)
     }
 
     #[inline]
@@ -181,12 +195,11 @@ impl VisionTower {
 
     /// The buffers an encode of `patches` patches in `images` images needs, its output among them.
     pub fn encode_buffer_bytes(&self, patches: usize, images: usize) -> VisionBufferBytes {
-        self.config.workspace_dims(&self.weights).buffer_bytes(
-            patches,
-            images,
-            0,
-            self.weights.dequant_bytes(),
-        )
+        let dims = VisionWorkspaceDims {
+            fetched_block_bytes: self.fetch_bytes(),
+            ..self.config.workspace_dims(&self.weights)
+        };
+        dims.buffer_bytes(patches, images, 0, self.weights.dequant_bytes())
     }
 
     /// Runs the full Vision Tower on a prepared multi-image batch and returns a `DevicePtr`
@@ -217,8 +230,7 @@ impl VisionTower {
         }
         ws.ensure_capacity(
             sess,
-            &self.config,
-            &self.weights,
+            self,
             batch.total_patches,
             batch.num_images,
             target,
@@ -330,7 +342,15 @@ impl VisionTower {
             share,
             group,
         };
-        for blk in &self.weights.blocks {
+        if let Some(f) = &self.fetch {
+            f.prepare(&ws.bufs.fetched_block, stream)?;
+        }
+        for (i, kept) in self.weights.blocks.iter().enumerate() {
+            let here = match &self.fetch {
+                Some(f) => Some(f.fetch(i, kept, &ws.bufs.fetched_block, stream)?),
+                None => None,
+            };
+            let blk = here.as_ref().unwrap_or(kept);
             let add_pos_embed = std::mem::take(&mut pos_embed_pending);
             self.encode_attention(sess, ws, blk, add_pos_embed, rows, stream)?;
             self.encode_mlp(sess, ws, blk, own_patches, stream)?;
@@ -438,15 +458,7 @@ impl VisionTower {
     ) -> Result<()> {
         let output = self.encode_buffer_bytes(patches, images).vision_embeds;
         let target = EncodeTarget::for_output(output, ws.fixed_step_bytes());
-        ws.ensure_capacity(
-            sess,
-            &self.config,
-            &self.weights,
-            patches,
-            images,
-            target,
-            stream,
-        )
+        ws.ensure_capacity(sess, self, patches, images, target, stream)
     }
 
     /// Preprocesses raw RGB images on host and encodes them on GPU in one call.

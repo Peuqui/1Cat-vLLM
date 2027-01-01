@@ -13,6 +13,7 @@ use onecat_ops::{
 };
 use onecat_plan::AccelerationProfile;
 
+use super::decode_rows::DECODE_ROWS_MAX_TOKENS;
 use crate::blocks::{ForwardOutcome, PoolingStrategy, SpecGpuTiming, StepCancelContext};
 use crate::{
     GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, PrefillLaneRunner, StepInput,
@@ -28,7 +29,7 @@ impl ModelRunner for Mistral5Rank {
         input: &StepInput,
         stream: OnecatStream,
     ) -> Result<()> {
-        self.split.take();
+        self.split.clear();
         self.step_io.validate_step(input)?;
         self.vision
             .stage_prefill(input.is_pure_decode, &input.vision_inputs)?;
@@ -84,15 +85,16 @@ impl ModelRunner for Mistral5Rank {
         cancel: Option<StepCancelContext<'_>>,
         stream: OnecatStream,
     ) -> Result<ForwardOutcome> {
-        let split = self.split.take();
+        let [split] = self.split.take([dims.num_tokens], stream)?;
         let ev = Mistral5ExecView {
-            split,
+            split: &split,
             shared: &self.shared,
             scratch: &self.scratch,
             step_io: &self.step_io,
             d_gdn_state_slots: &self.d_gdn_state_slots,
             d_embed_local_ids: None,
             allow_fused_1stage_ar: true,
+            rows_max: DECODE_ROWS_MAX_TOKENS,
         };
         let completed = ev.forward_backbone(
             sess,
@@ -285,15 +287,9 @@ impl ModelRunner for Mistral5Rank {
         !self.shared.gdn_pool.verify_replay_enabled()
     }
 
-    fn plan_split_save(
-        &mut self,
-        slots: [i32; 2],
-        rows: i32,
-        input: &StepInput,
-        stream: OnecatStream,
-    ) -> Result<()> {
+    fn plan_split_saves(&mut self, saves: &[(i32, i32, i32)], input: &StepInput) -> Result<()> {
         let pool = &self.shared.gdn_pool;
-        self.split.set(pool, slots, rows, input.num_tokens, stream)
+        self.split.set(pool, saves, &input.query_start_loc)
     }
 
     fn release_gdn_slots(&mut self, slots: &[i32]) {
