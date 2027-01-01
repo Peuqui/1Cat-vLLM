@@ -19,8 +19,8 @@
 #include <string>
 
 int main() {
-  static_assert(ONECAT_ABI_VERSION == 20403u,
-                "expected 1CatRT 2.0.0 ABI 20403");
+  static_assert(ONECAT_ABI_VERSION == 20405u,
+                "expected 1CatRT 2.0.0 ABI 20405");
   static_assert(sizeof(OnecatMoeSkinnyW2Desc) == 160);
   static_assert(sizeof(OnecatMoeSkinnyNvfp4W2Desc) == 184);
   static_assert(ONECAT_NVFP4_SCALES_FP8 == 0 && ONECAT_NVFP4_SCALES_S6_PLANES == 1,
@@ -118,8 +118,8 @@ int main() {
     return 1;
   }
 
-  if (num_structs != 182u) {
-    std::fprintf(stderr, "[FAIL] expected 182 guarded ABI structs, got %zu\n",
+  if (num_structs != 184u) {
+    std::fprintf(stderr, "[FAIL] expected 184 guarded ABI structs, got %zu\n",
                  num_structs);
     return 1;
   }
@@ -213,7 +213,14 @@ int main() {
   static_assert(sizeof(OnecatLayerNormDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatDsaIndexerPrepDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatDcpMqaKvWriteDesc) > 0, "empty desc");
-  static_assert(sizeof(OnecatTieredKvPackDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatTieredKvPackDesc) == 80, "OnecatTieredKvPackDesc size");
+  static_assert(offsetof(OnecatTieredKvPackDesc, v_data_bytes_per_block) == 64,
+                "OnecatTieredKvPackDesc::v_data_bytes_per_block offset");
+  static_assert(offsetof(OnecatTieredKvPackDesc, v_scale_bytes_per_block) == 68,
+                "OnecatTieredKvPackDesc::v_scale_bytes_per_block offset");
+  static_assert(offsetof(OnecatTieredKvPackDesc, pack_to_staging) == 72,
+                "OnecatTieredKvPackDesc::pack_to_staging offset");
+  static_assert(ONECAT_KV_K8V4 == 5, "ONECAT_KV_K8V4 must be 5");
   static_assert(sizeof(OnecatTieredKvLayerDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatTieredKvWriteDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatTieredKvResolveDesc) > 0, "empty desc");
@@ -251,6 +258,17 @@ int main() {
   static_assert(sizeof(OnecatGemmFp8Qpn8StridedDpDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatCommQkvRecvSplitRmsNormDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatCommPushRmsNormF32Desc) > 0, "empty desc");
+  static_assert(offsetof(OnecatKdaRecurrentDesc, replay_lens) ==
+                        offsetof(OnecatKdaRecurrentDesc, replay_inputs) + sizeof(void*) &&
+                    offsetof(OnecatKdaRecurrentDesc, replay_sides) ==
+                        offsetof(OnecatKdaRecurrentDesc, replay_lens) + sizeof(void*),
+                "OnecatKdaRecurrentDesc: replay_inputs, replay_lens, replay_sides are consecutive");
+  static_assert(offsetof(OnecatSconvStepDesc, replay_lens) ==
+                    offsetof(OnecatSconvStepDesc, replay_inputs) + sizeof(void*),
+                "OnecatSconvStepDesc::replay_lens must follow replay_inputs");
+  static_assert(offsetof(OnecatSconvStepDesc, replay_capacity) ==
+                    offsetof(OnecatSconvStepDesc, kernel_size) + sizeof(int32_t),
+                "OnecatSconvStepDesc::replay_capacity must follow kernel_size");
 
   std::printf(
       "[PASS] test_abi_layout: verified %zu ABI structs "

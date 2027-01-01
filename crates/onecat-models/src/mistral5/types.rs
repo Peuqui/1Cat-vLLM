@@ -11,11 +11,12 @@ use onecat_weights::WeightArena;
 
 use onecat_plan::ModelConfig;
 
+use super::decode_rows::DECODE_ROWS_MAX_TOKENS;
 use crate::blocks::{
     HybridGdnPool, LmHeadWeight, ModelContext, SampledDraft, SpecGpuTimer, StepDeviceStaging,
     UnifiedLmHead, VocabParallelEmbed,
 };
-use crate::blocks::{SplitSave, SplitSavePlan};
+use crate::blocks::{RecurrentPart, SplitSavePlan};
 use crate::{DraftTopKDist, LinearWeight};
 
 /// Resolved decoder-block topology pairing each mixer (`M`=GDP, `*`=DSA) with its optional
@@ -630,13 +631,15 @@ pub(super) fn even_rows(num_tokens: i32, tp_size: usize) -> i32 {
 /// Zero-copy borrowed execution view uniting shared weights/arenas with per-lane private scratch
 /// (`Mistral5Rank` sets `allow_fused_1stage_ar = true`; `Mistral5PrefillLaneRunner` sets `false`).
 pub(super) struct Mistral5ExecView<'a> {
-    pub(super) split: Option<SplitSave>,
+    pub(super) split: &'a [RecurrentPart],
     pub(super) shared: &'a Mistral5Shared,
     pub(super) scratch: &'a Mistral5Scratch,
     pub(super) step_io: &'a StepDeviceStaging,
     pub(super) d_gdn_state_slots: &'a DeviceBuffer,
     pub(super) d_embed_local_ids: Option<&'a DeviceBuffer>,
     pub(super) allow_fused_1stage_ar: bool,
+    /// Most tokens whose FP16 GEMMs take `blocks::decode_rows` in this pass.
+    pub(super) rows_max: i32,
 }
 
 /// All rank-local runtime buffers, state pools, KV caches, and optional MTP3 state for Mistral 5.
@@ -686,13 +689,14 @@ impl Mistral5Rank {
     #[inline]
     pub(super) fn exec_view(&self) -> Mistral5ExecView<'_> {
         Mistral5ExecView {
-            split: None,
+            split: &[],
             shared: &self.shared,
             scratch: &self.scratch,
             step_io: &self.step_io,
             d_gdn_state_slots: &self.d_gdn_state_slots,
             d_embed_local_ids: None,
             allow_fused_1stage_ar: true,
+            rows_max: DECODE_ROWS_MAX_TOKENS,
         }
     }
 }
