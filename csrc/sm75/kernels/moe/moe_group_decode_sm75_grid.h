@@ -4,6 +4,8 @@
 // and the shape of their launches, as pure host functions a test can pin.
 #pragma once
 
+#include <cstddef>
+
 namespace onecat::sm75::moe_detail {
 
 // Geometry of a call. `groups` is the capacity of the expert groups of the plan.
@@ -37,6 +39,18 @@ constexpr bool decode_takes(int tokens, int top_k, int capacity, int hidden,
   }
   return tokens >= kDecodeMinTokens && tokens <= kDecodeMaxTokens &&
          static_cast<long long>(hidden) * inter >= kDecodeMinWeights;
+}
+
+// Scratch of a `row_invariant` call (moe_fp4_kq_sm75.cuh):
+// [W13 rows of the slots][W2 rows of the slots].
+struct KqScratch {
+  size_t ys, bytes;
+};
+
+constexpr KqScratch kq_scratch(int tokens, int top_k, int hidden, int inter) {
+  const size_t slots = static_cast<size_t>(tokens) * top_k;
+  const size_t ys = (slots * inter * 2 + 255u) & ~size_t{255};
+  return {ys, ys + ((slots * hidden * 2 + 255u) & ~size_t{255})};
 }
 
 // The skinny entry points have faster kernels of their own to compete with: the
