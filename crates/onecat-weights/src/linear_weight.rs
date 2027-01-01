@@ -65,6 +65,34 @@ pub enum LinearWeight {
 }
 
 impl LinearWeight {
+    /// The same weight with every device pointer sent through `at`: for a caller that has copied
+    /// the tensors elsewhere and keeps their places relative to one another.
+    pub fn rebased(&self, at: impl Fn(DevicePtr) -> DevicePtr) -> Self {
+        let mut to = *self;
+        match &mut to {
+            Self::Fp16 { weight, .. }
+            | Self::Bf16 { weight, .. }
+            | Self::GgufNative { weight, .. } => *weight = at(*weight),
+            Self::Nvfp4 { codes, scales, .. } | Self::Fp8 { codes, scales, .. } => {
+                (*codes, *scales) = (at(*codes), at(*scales));
+            }
+            Self::Wna16 {
+                qweight,
+                scales,
+                qzeros,
+                has_zero_point,
+                ..
+            } => {
+                (*qweight, *scales) = (at(*qweight), at(*scales));
+                // Without a zero point the pointer is no tensor.
+                if *has_zero_point {
+                    *qzeros = at(*qzeros);
+                }
+            }
+        }
+        to
+    }
+
     /// `None` where the arena holds no weight under `prefix`; a weight it holds but cannot bind is
     /// an error, never "not there".
     pub fn resolve_opt(arena: &WeightArena, prefix: &str) -> Result<Option<Self>> {
@@ -704,5 +732,42 @@ mod tests {
             fp8_scale_offset(ONECAT_LAYOUT_FP8_BLOCK32, 1024, 4096, 128, 128),
             8 * 32 * 4
         );
+    }
+
+    #[test]
+    fn a_rebased_weight_moves_every_tensor_it_has() {
+        let at = |a: usize| DevicePtr::from_raw(a as *const c_void);
+        let moved = |p: DevicePtr| p.byte_add(0x100);
+        let wna16 = |has_zero_point| LinearWeight::Wna16 {
+            qweight: at(0x1000),
+            scales: at(0x2000),
+            qzeros: if has_zero_point {
+                at(0x3000)
+            } else {
+                DevicePtr::null()
+            },
+            bits: 4,
+            group_size: 128,
+            has_zero_point,
+            zeros_are_fp16: false,
+            layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32,
+            n: 8,
+            k: 16,
+        };
+        for has_zero_point in [false, true] {
+            let LinearWeight::Wna16 {
+                qweight,
+                scales,
+                qzeros,
+                ..
+            } = wna16(has_zero_point).rebased(moved)
+            else {
+                panic!("another format");
+            };
+            assert_eq!(qweight.as_ptr() as usize, 0x1100);
+            assert_eq!(scales.as_ptr() as usize, 0x2100);
+            let zeros = if has_zero_point { 0x3100 } else { 0 };
+            assert_eq!(qzeros.as_ptr() as usize, zeros);
+        }
     }
 }

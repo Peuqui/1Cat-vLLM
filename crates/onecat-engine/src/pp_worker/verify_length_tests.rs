@@ -43,6 +43,7 @@ fn a_taken_over_round_counts_for_the_verify_length_of_its_slot() {
     let parked = || PrefetchedVerifyResult {
         expected_pos: 11,
         expected_tok: 3,
+        expected_seed: 17,
         accepted_tokens: vec![5],
         new_drafts: None,
         verify_len: DRAFT_BLOCK + 1,
@@ -57,7 +58,7 @@ fn a_taken_over_round_counts_for_the_verify_length_of_its_slot() {
     assert!(
         cluster
             .coord
-            .settle_parked_round(0, Some((11, 3)))
+            .settle_parked_round(0, Some((11, 3, None)))
             .is_some()
     );
     assert!(cluster.coord.resolve_verify_k(&[0]) < full);
