@@ -450,7 +450,8 @@ impl LinearWeight {
 
     /// [`Self::forward`] with the choice of the `row_invariant` field of the GEMM descriptors for
     /// an FP16 or FP8 weight: a row then has the same bytes whatever `m` is (FP8: 1 to 8 rows of a
-    /// QPN8 weight, the call fails otherwise). The other formats ignore it.
+    /// QPN8 weight, any other layout but MX32 fails; MX32 runs without the field). The other
+    /// formats ignore it.
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub fn forward_rows(
@@ -647,7 +648,10 @@ impl LinearWeight {
                     block_n,
                     block_k,
                     layout,
-                    row_invariant,
+                    // The field serves FP8_QPN8 only; the MX32 kernels give one row the bytes
+                    // of the same row in a longer call without it.
+                    row_invariant: row_invariant
+                        && layout != OnecatQuantLayout::ONECAT_LAYOUT_FP8_MX32,
                 },
                 stream,
             )?,
