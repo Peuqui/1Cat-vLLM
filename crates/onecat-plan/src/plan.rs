@@ -29,7 +29,7 @@ use crate::vram_budget::{
     MIN_PLANNED_KV_BLOCKS, format_tight_capacity_warning, resolve_budget_and_concurrency,
 };
 
-pub const DEFAULT_GRAPH_BUCKETS: [usize; 9] = [1, 2, 4, 8, 12, 16, 32, 64, 128];
+pub const DEFAULT_GRAPH_BUCKETS: [usize; 10] = [1, 2, 4, 6, 8, 12, 16, 32, 64, 128];
 
 use crate::capacity::native_context_tokens;
 pub use crate::capacity::{ContextCapacityBounds, VramBudget};
