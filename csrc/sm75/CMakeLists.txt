@@ -161,6 +161,7 @@ target_link_libraries(bench_mla_latent_tc PRIVATE 1cat_sm75 CUDA::cudart pthread
 
 onecat_sm75_add_test(test_abi_layout "${ONECAT_CORE_DIR}/tests/test_abi_layout.cu")
 onecat_sm75_add_test(test_qsa_topk_order "${ONECAT_CORE_DIR}/tests/test_qsa_topk_order.cu")
+onecat_sm75_add_test(test_qsa_index_rope "${ONECAT_CORE_DIR}/tests/test_qsa_index_rope.cu")
 onecat_sm75_add_test(test_kda_recurrent "${ONECAT_CORE_DIR}/tests/test_kda_recurrent.cu")
 onecat_sm75_add_test(test_kda_spec "${ONECAT_CORE_DIR}/tests/test_kda_spec.cu")
 onecat_sm75_add_test(test_kda_chunk "${ONECAT_CORE_DIR}/tests/test_kda_chunk.cu")
