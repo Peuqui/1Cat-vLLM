@@ -5,21 +5,26 @@
 use std::ops::Range;
 
 use anyhow::{Result, bail, ensure};
+use onecat_plan::VerifyLengthParams;
 
-/// How the verify length of a speculative round is chosen: draft tokens to verify by decode
-/// batch size.
+/// How the verify length of a speculative round is chosen from the sequences of the round.
 #[derive(Debug, Clone, PartialEq)]
-pub struct VerifyWidths {
-    /// `(min_total_batch, draft_width)` breakpoints in ascending batch order; a batch takes the
-    /// width of the last breakpoint it reaches.
-    pub by_batch: Vec<(usize, usize)>,
-    /// The `(verify_batch, verify_k)` graphs beyond the fixed-width ones that the dynamic widths
-    /// replay.
-    pub capture_shapes: Vec<(usize, usize)>,
+pub enum VerifyWidths {
+    /// Draft tokens to verify by decode batch size. `widths` holds `(min_total_batch, draft_width)`
+    /// breakpoints in ascending batch order; a batch takes the width of the last breakpoint it
+    /// reaches. `capture_shapes` are the `(verify_batch, verify_k)` graphs beyond the fixed-width
+    /// ones that the dynamic widths replay.
+    BatchBreakpoints {
+        widths: Vec<(usize, usize)>,
+        capture_shapes: Vec<(usize, usize)>,
+    },
+    /// The verify length follows each sequence's own acceptance (throughput rule); a decode batch
+    /// of several sequences verifies the full block, so only a batch of one runs shorter graphs.
+    PerSequence(VerifyLengthParams),
 }
 
-/// What the PP engine needs to know about the speculator of a stage, so the coordinator and the
-/// trait stages need no constants of a drafter.
+/// What the PP engine needs to know about the speculator of a stage. The speculator owns these
+/// numbers; the engine names no model and no draft width of its own.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpecProfile {
     verify_k: usize,
@@ -27,11 +32,13 @@ pub struct SpecProfile {
     verify_batch_buckets: Vec<usize>,
     stop_token_ids: Vec<i32>,
     widths: VerifyWidths,
+    context_of_every_step: bool,
 }
 
 impl SpecProfile {
     /// `verify_k` is the longest verify query per sequence (anchor token plus a full draft block);
-    /// `max_concurrency` the largest decode batch that speculates; `verify_batch_buckets` the
+    /// `max_concurrency` the most sequences of a decode batch that speculates, as far as its
+    /// micro-batches fit the buckets; `verify_batch_buckets` the
     /// verify graph batch sizes in ascending order; `stop_token_ids` the tokens after which a
     /// sequence must not be verified ahead.
     pub fn new(
@@ -50,28 +57,38 @@ impl SpecProfile {
             "verify batch buckets must be non-empty, positive and strictly ascending, got {verify_batch_buckets:?}"
         );
         let draft_block = verify_k - 1;
-        let VerifyWidths {
-            by_batch: breakpoints,
-            capture_shapes,
-        } = &widths;
-        ensure!(
-            breakpoints
-                .first()
-                .is_some_and(|&(min_batch, _)| min_batch == 1)
-                && breakpoints.windows(2).all(|w| w[0].0 < w[1].0),
-            "width breakpoints must start at batch 1 and ascend, got {breakpoints:?}"
-        );
-        if let Some(&(batch, width)) = breakpoints
-            .iter()
-            .find(|&&(_, width)| !(1..=draft_block).contains(&width))
-        {
-            bail!("width {width} at batch {batch} is outside the draft block 1..={draft_block}");
-        }
-        if let Some(&(batch, rows)) = capture_shapes
-            .iter()
-            .find(|&&(_, rows)| !(2..=verify_k).contains(&rows))
-        {
-            bail!("capture shape ({batch}, {rows}) is outside the verify length 2..={verify_k}");
+        match &widths {
+            VerifyWidths::BatchBreakpoints {
+                widths,
+                capture_shapes,
+            } => {
+                ensure!(
+                    widths.first().is_some_and(|&(min_batch, _)| min_batch == 1)
+                        && widths.windows(2).all(|w| w[0].0 < w[1].0),
+                    "width breakpoints must start at batch 1 and ascend, got {widths:?}"
+                );
+                if let Some(&(batch, width)) = widths
+                    .iter()
+                    .find(|&&(_, width)| !(1..=draft_block).contains(&width))
+                {
+                    bail!(
+                        "width {width} at batch {batch} is outside the draft block 1..={draft_block}"
+                    );
+                }
+                if let Some(&(batch, rows)) = capture_shapes
+                    .iter()
+                    .find(|&&(_, rows)| !(2..=verify_k).contains(&rows))
+                {
+                    bail!(
+                        "capture shape ({batch}, {rows}) is outside the verify length 2..={verify_k}"
+                    );
+                }
+            }
+            VerifyWidths::PerSequence(params) => ensure!(
+                params.max_tokens() == draft_block,
+                "verify length policy covers {} drafts but the draft block is {draft_block}",
+                params.max_tokens()
+            ),
         }
         Ok(Self {
             verify_k,
@@ -79,7 +96,22 @@ impl SpecProfile {
             verify_batch_buckets,
             stop_token_ids,
             widths,
+            context_of_every_step: false,
         })
+    }
+
+    /// The target features the drafter reads are there after every step, a plain decode step and
+    /// its graph included. The drafter's context then has no gap after steps without speculation,
+    /// and a sequence that lost its drafts can draft again.
+    pub fn with_context_of_every_step(mut self) -> Self {
+        self.context_of_every_step = true;
+        self
+    }
+
+    /// Whether the drafter's context takes the tokens of every step, not only of prefill and
+    /// verify steps.
+    pub fn context_of_every_step(&self) -> bool {
+        self.context_of_every_step
     }
 
     /// Longest verify query per sequence: the anchor token plus a full draft block.
@@ -92,7 +124,8 @@ impl SpecProfile {
         self.verify_k - 1
     }
 
-    /// Largest decode batch that speculates.
+    /// Most sequences of a decode batch that speculates; each micro-batch of it must also fit
+    /// `max_round_seqs`.
     pub fn max_concurrency(&self) -> usize {
         self.max_concurrency
     }
@@ -123,28 +156,39 @@ impl SpecProfile {
         self.stop_token_ids.contains(&token)
     }
 
-    /// The rule that picks the verified widths.
     pub fn widths(&self) -> &VerifyWidths {
         &self.widths
     }
 
     /// Draft tokens verified for a decode batch of `total_batch` sequences by the batch-size rule.
-    /// Without dynamic widths (`spec_dynamic == false`) every round verifies the full draft block.
+    /// Without dynamic widths (`spec_dynamic == false`) every round verifies the full draft block,
+    /// and so does a per-sequence policy: its width comes from the policy, not from the batch size.
     pub fn draft_width(&self, total_batch: usize, spec_dynamic: bool) -> usize {
         if !spec_dynamic {
             return self.draft_block();
         }
-        let widths = &self.widths.by_batch;
-        // `new()` guarantees the first breakpoint is batch 1 and every width is within the
-        // block, so at least one breakpoint is reached and its width needs no clamping.
-        let reached = widths.partition_point(|&(min_batch, _)| min_batch <= total_batch);
-        widths[reached.max(1) - 1].1
+        match &self.widths {
+            VerifyWidths::BatchBreakpoints { widths, .. } => {
+                // `new()` guarantees the first breakpoint is batch 1 and every width is within the
+                // block, so at least one breakpoint is reached and its width needs no clamping.
+                let reached = widths.partition_point(|&(min_batch, _)| min_batch <= total_batch);
+                widths[reached.max(1) - 1].1
+            }
+            VerifyWidths::PerSequence(_) => self.draft_block(),
+        }
     }
 
     /// Draft tokens the drafter draws after a round that verified `verify_k` query tokens per
-    /// sequence: as many as the round verified. A wider next round finds the rest filled with zeros.
+    /// sequence. Batch-breakpoint widths draw as many as the round verified; a wider next round
+    /// finds the rest filled with zeros. A per-sequence policy always needs the full block, because
+    /// its next round may verify any length up to it, including a longer one than this round.
     pub fn draft_steps_after(&self, verify_k: usize) -> usize {
-        verify_k.saturating_sub(1).clamp(1, self.draft_block())
+        match &self.widths {
+            VerifyWidths::BatchBreakpoints { .. } => {
+                verify_k.saturating_sub(1).clamp(1, self.draft_block())
+            }
+            VerifyWidths::PerSequence(_) => self.draft_block(),
+        }
     }
 
     /// `(verify_batch, verify_k)` graph shapes to capture: the full verify length for every
@@ -156,7 +200,19 @@ impl SpecProfile {
             .map(|&bucket| (bucket, self.verify_k))
             .collect();
         if spec_dynamic {
-            shapes.extend_from_slice(&self.widths.capture_shapes);
+            match &self.widths {
+                VerifyWidths::BatchBreakpoints { capture_shapes, .. } => {
+                    shapes.extend_from_slice(capture_shapes);
+                }
+                VerifyWidths::PerSequence(params) => {
+                    // Only a batch of one runs below the full length.
+                    shapes.extend(
+                        (params.min_tokens()..=params.max_tokens())
+                            .filter(|&n| n < self.draft_block())
+                            .map(|n| (1, n + 1)),
+                    );
+                }
+            }
         }
         shapes
     }
