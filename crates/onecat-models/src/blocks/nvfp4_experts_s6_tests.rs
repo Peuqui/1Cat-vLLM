@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Repack of raw six-bit scale planes into the card layouts, in place and expert by expert.
 //
 // The planes of the Rust codec (`onecat_weights::scale_planes`) go through the prepack; a host
