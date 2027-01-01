@@ -162,7 +162,9 @@ impl Cluster {
             step.top_ks = vec![1; n];
             step.min_ps = vec![0.0; n];
         }
-        self.coord.execute_step_multi(Arc::new(step), true).unwrap()
+        self.coord
+            .execute_step_multi(Arc::new(step), true, &[], &[])
+            .unwrap()
     }
 
     fn prefill(&mut self, seq: &mut Seq) {
@@ -581,7 +583,9 @@ fn a_broken_reply_to_the_ordinary_subset_behind_a_verify_ends_the_cluster() {
     step.want_logprobs = vec![false, true];
     step.top_logprobs = vec![0; 2];
     step.step_offset = cluster.step_offset + 1;
-    let result = cluster.coord.execute_step_multi(Arc::new(step), true);
+    let result = cluster
+        .coord
+        .execute_step_multi(Arc::new(step), true, &[], &[]);
     let error = result.err().unwrap().to_string();
     assert!(
         error.contains("unexpected mixed decode reply token count"),
