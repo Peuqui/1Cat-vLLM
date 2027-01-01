@@ -248,6 +248,10 @@ onecat_add_test_if_exists(test_comm_moe_route_sum_allreduce "tests/test_comm_moe
 if(TEST test_comm_moe_route_sum_allreduce)
   set_tests_properties(test_comm_moe_route_sum_allreduce PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+onecat_add_test_if_exists(test_tp8_nvswitch_prefill "tests/test_tp8_nvswitch_prefill")
+if(TEST test_tp8_nvswitch_prefill)
+  set_tests_properties(test_tp8_nvswitch_prefill PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 onecat_add_test_if_exists(test_comm_alltoall_turns "tests/test_comm_alltoall_turns")
 if(TEST test_comm_alltoall_turns)
   set_tests_properties(test_comm_alltoall_turns PROPERTIES SKIP_RETURN_CODE 77)
@@ -282,6 +286,7 @@ endif()
 onecat_add_test_if_exists(test_moe_prefill_tiles "tests/test_moe_prefill_tiles")
 onecat_add_test_if_exists(test_markov_vocab "tests/test_markov_vocab")
 onecat_add_test_if_exists(test_mla_latent576_damp_gate "tests/test_mla_latent576_damp_gate")
+onecat_add_test_if_exists(test_sm70_audit_fixes "tests/test_sm70_audit_fixes")
 
 # Benchmark (not a CTest): all-reduce of a host-mapped pair on the kernels and on the copy path.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_copy_allreduce.cpp")
