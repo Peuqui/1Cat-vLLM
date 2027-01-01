@@ -105,6 +105,7 @@ impl Qwen4MoeRank {
             && s.conv_group_size == 16
             && (h % 128) == 0
             && (s.conv_num_groups % 4) == 0;
+        let rope = df.fill_rope(num_tokens, stream)?;
         for d in 0..s.num_layers {
             let l = &s.layers[d];
 
@@ -307,8 +308,8 @@ impl Qwen4MoeRank {
                 v: df.d_draft_v.as_ptr(),
                 q_norm_w: l.q_norm_w.as_ptr(),
                 k_norm_w: l.k_norm_w.as_ptr(),
-                cos_sin_cache: s.cos_sin_cache.as_ptr(),
-                positions: df.df_slot_ptr(1).as_typed_ptr::<i32>(),
+                cos_sin_cache: rope.cos_sin_cache.as_ptr(),
+                positions: rope.positions.as_typed_ptr::<i32>(),
                 slot_mapping: df.df_slot_ptr(2).as_typed_ptr::<i32>(),
                 k_cache: s.k_caches[d].as_mut_ptr(),
                 v_cache: s.v_caches[d].as_mut_ptr(),
@@ -679,8 +680,7 @@ impl Qwen4MoeRank {
                     stream,
                 )?;
             } else {
-                // Rescale each rank's partial down_proj output by `row_scales_local / 256.0`
-                // BEFORE TP AllReduce so all ranks sum in identical 1/256-scaled coordinates!
+                // `row_scales_local / 256.0` before the TP AllReduce: all ranks sum in the same 1/256-scaled coordinates.
                 ops_spec::spec_scale_rows_fp16(
                     DeviceMutPtr::from_buf(&df.d_draft_hidden),
                     DevicePtr::from_buf(&df.d_draft_row_scales),
@@ -769,6 +769,7 @@ impl Qwen4MoeRank {
                 eff_b,
                 k,
                 DeviceMutPtr::from_buf(&df.d_draft_out_ids),
+                None,
                 ws_ptr,
                 ws_bytes,
                 stream,

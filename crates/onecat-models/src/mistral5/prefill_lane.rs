@@ -14,6 +14,7 @@ use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session};
 
+use super::decode_rows::DECODE_ROWS_MAX_TOKENS;
 use crate::blocks::{StepDeviceStaging, StepStagingConfig};
 use crate::{PrefillLaneChunkInput, PrefillLaneRunner};
 
@@ -118,13 +119,14 @@ impl Mistral5PrefillLaneRunner {
     #[inline]
     fn exec_view(&self) -> Mistral5ExecView<'_> {
         Mistral5ExecView {
-            split: None,
+            split: &[],
             shared: &self.shared,
             scratch: &self.scratch,
             step_io: &self.step_io,
             d_gdn_state_slots: &self.d_gdn_state_slots,
             d_embed_local_ids: self.d_embed_local_ids.as_ref(),
             allow_fused_1stage_ar: false,
+            rows_max: DECODE_ROWS_MAX_TOKENS,
         }
     }
 }

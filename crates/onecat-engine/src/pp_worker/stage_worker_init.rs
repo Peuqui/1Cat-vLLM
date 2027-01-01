@@ -144,6 +144,7 @@ fn load_stage_runner<R: PipelineStage>(
         releasable: |_| false,
         host_resident: plan.host_resident_tensors(config.pp_stage()),
         host_shared: Arc::clone(host_shared),
+        shareable: |_| false,
         ..LoadOptions::default()
     };
     // The stages plan from total VRAM alone, so each one proves here, before its weights fill the
