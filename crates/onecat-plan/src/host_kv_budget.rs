@@ -128,13 +128,7 @@ pub fn compact_kv_page_bytes(
     head_dim: usize,
     kv_codec: KvCodecKind,
 ) -> usize {
-    let data = (block_size * local_kv_heads * head_dim * kv_codec.bytes_per_elem_x2()) / 2;
-    let scales = if kv_codec.has_scales() {
-        block_size * local_kv_heads * std::mem::size_of::<f32>()
-    } else {
-        0
-    };
-    2 * (data + scales)
+    kv_codec.bytes_per_block(block_size, local_kv_heads, head_dim)
 }
 
 /// Canonical KV codec for autoregressive MTP draft layers (Qwen4 / Flash-Next).
@@ -151,6 +145,7 @@ pub const fn resolve_mtp_draft_kv_codec(
     match target {
         KvCodecKind::Tq4Nc => KvCodecKind::Int8PerTokenHead,
         KvCodecKind::Fp16 if host_backed && dcp_size > 1 => KvCodecKind::Int8PerTokenHead,
+        KvCodecKind::K8V4 => KvCodecKind::Fp16,
         _ => target,
     }
 }
@@ -174,6 +169,7 @@ pub const fn resolve_dflash2_draft_kv_codec(
     match target {
         KvCodecKind::Tq4Nc => KvCodecKind::Int8PerTokenHead,
         KvCodecKind::Fp16 if host_backed && !uses_sliding_ring => KvCodecKind::Int8PerTokenHead,
+        KvCodecKind::K8V4 => KvCodecKind::Fp16,
         _ => target,
     }
 }
@@ -387,8 +383,8 @@ impl crate::SM70ExecutionPlan {
             self.enable_prefix_cache,
             self.kv_codec,
             self.block_size,
-            self.tp_size,
-            self.pp_size,
+            self.tp_size(),
+            self.pp_size(),
             self.dcp_size,
             self.accel.spec.policy,
             mtp_steps,
@@ -401,6 +397,7 @@ impl crate::SM70ExecutionPlan {
         self.host_kv = new_host_kv;
         // Keep the explicit state reservation in step with the clamped KV share.
         // A zero cap must not enable the automatic state pool.
+        let tp_size = self.tp_size();
         let state = &mut self.prefix_state;
         (
             state.l2_host_slots,
@@ -412,7 +409,7 @@ impl crate::SM70ExecutionPlan {
             model_cfg.family.supports_l2_hicache() && !self.host_kv.active_sparse_enabled(),
             self.enable_prefix_cache,
             state.host_bytes_per_slot,
-            self.tp_size,
+            tp_size,
             self.host_kv.private_state_bytes_per_rank(),
             false,
             0,

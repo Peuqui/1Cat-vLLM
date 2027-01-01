@@ -1108,6 +1108,26 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatQsaPreIndexDesc, idx_shard_count),
     ),
     (
+        "OnecatQsaPreIndexDesc",
+        Some("rope_positions"),
+        offset_of!(ffi::OnecatQsaPreIndexDesc, rope_positions),
+    ),
+    (
+        "OnecatQsaPreIndexDesc",
+        Some("mrope_positions"),
+        offset_of!(ffi::OnecatQsaPreIndexDesc, mrope_positions),
+    ),
+    (
+        "OnecatQsaPreIndexDesc",
+        Some("mrope_section"),
+        offset_of!(ffi::OnecatQsaPreIndexDesc, mrope_section),
+    ),
+    (
+        "OnecatQsaPreIndexDesc",
+        Some("interleaved_mrope"),
+        offset_of!(ffi::OnecatQsaPreIndexDesc, interleaved_mrope),
+    ),
+    (
         "OnecatQsaTopkPagesDesc",
         None,
         size_of::<ffi::OnecatQsaTopkPagesDesc>(),
@@ -1541,6 +1561,36 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatQsaFusedPrepDesc",
         Some("rope_positions"),
         offset_of!(ffi::OnecatQsaFusedPrepDesc, rope_positions),
+    ),
+    (
+        "OnecatQsaFusedPrepDesc",
+        Some("mrope_section"),
+        offset_of!(ffi::OnecatQsaFusedPrepDesc, mrope_section),
+    ),
+    (
+        "OnecatQsaFusedPrepDesc",
+        Some("interleaved_mrope"),
+        offset_of!(ffi::OnecatQsaFusedPrepDesc, interleaved_mrope),
+    ),
+    (
+        "OnecatQsaRingSlot",
+        None,
+        size_of::<ffi::OnecatQsaRingSlot>(),
+    ),
+    (
+        "OnecatQsaRingSlot",
+        Some("rows"),
+        offset_of!(ffi::OnecatQsaRingSlot, rows),
+    ),
+    (
+        "OnecatQsaRingSlot",
+        Some("group_start"),
+        offset_of!(ffi::OnecatQsaRingSlot, group_start),
+    ),
+    (
+        "OnecatQsaRingSlot",
+        Some("pad"),
+        offset_of!(ffi::OnecatQsaRingSlot, pad),
     ),
     (
         "OnecatQsaShardSelectDesc",
@@ -7562,6 +7612,16 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
     ),
     (
         "OnecatSconvStepDesc",
+        Some("replay_inputs"),
+        offset_of!(ffi::OnecatSconvStepDesc, replay_inputs),
+    ),
+    (
+        "OnecatSconvStepDesc",
+        Some("replay_lens"),
+        offset_of!(ffi::OnecatSconvStepDesc, replay_lens),
+    ),
+    (
+        "OnecatSconvStepDesc",
         Some("num_seqs"),
         offset_of!(ffi::OnecatSconvStepDesc, num_seqs),
     ),
@@ -7579,6 +7639,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatSconvStepDesc",
         Some("kernel_size"),
         offset_of!(ffi::OnecatSconvStepDesc, kernel_size),
+    ),
+    (
+        "OnecatSconvStepDesc",
+        Some("replay_capacity"),
+        offset_of!(ffi::OnecatSconvStepDesc, replay_capacity),
     ),
     (
         "OnecatSconvStepDesc",
@@ -9997,6 +10062,182 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatSmPartitionInfo, green_ctx_active),
     ),
     (
+        "OnecatSpecTreeDesc",
+        None,
+        size_of::<ffi::OnecatSpecTreeDesc>(),
+    ),
+    (
+        "OnecatSpecTreeDesc",
+        Some("scores"),
+        offset_of!(ffi::OnecatSpecTreeDesc, scores),
+    ),
+    (
+        "OnecatSpecTreeDesc",
+        Some("candidate_ids"),
+        offset_of!(ffi::OnecatSpecTreeDesc, candidate_ids),
+    ),
+    (
+        "OnecatSpecTreeDesc",
+        Some("out_ids"),
+        offset_of!(ffi::OnecatSpecTreeDesc, out_ids),
+    ),
+    (
+        "OnecatSpecTreeDesc",
+        Some("out_sees"),
+        offset_of!(ffi::OnecatSpecTreeDesc, out_sees),
+    ),
+    (
+        "OnecatSpecTreeDesc",
+        Some("out_order"),
+        offset_of!(ffi::OnecatSpecTreeDesc, out_order),
+    ),
+    (
+        "OnecatSpecTreeDesc",
+        Some("out_chance"),
+        offset_of!(ffi::OnecatSpecTreeDesc, out_chance),
+    ),
+    (
+        "OnecatSpecTreeDesc",
+        Some("batch_size"),
+        offset_of!(ffi::OnecatSpecTreeDesc, batch_size),
+    ),
+    (
+        "OnecatSpecTreeDesc",
+        Some("steps"),
+        offset_of!(ffi::OnecatSpecTreeDesc, steps),
+    ),
+    (
+        "OnecatSpecTreeDesc",
+        Some("top_k"),
+        offset_of!(ffi::OnecatSpecTreeDesc, top_k),
+    ),
+    (
+        "OnecatSpecTreeDesc",
+        Some("score_scale"),
+        offset_of!(ffi::OnecatSpecTreeDesc, score_scale),
+    ),
+    (
+        "OnecatSpecTreeRowsDesc",
+        None,
+        size_of::<ffi::OnecatSpecTreeRowsDesc>(),
+    ),
+    (
+        "OnecatSpecTreeRowsDesc",
+        Some("chain_ids"),
+        offset_of!(ffi::OnecatSpecTreeRowsDesc, chain_ids),
+    ),
+    (
+        "OnecatSpecTreeRowsDesc",
+        Some("tree_ids"),
+        offset_of!(ffi::OnecatSpecTreeRowsDesc, tree_ids),
+    ),
+    (
+        "OnecatSpecTreeRowsDesc",
+        Some("tree_sees"),
+        offset_of!(ffi::OnecatSpecTreeRowsDesc, tree_sees),
+    ),
+    (
+        "OnecatSpecTreeRowsDesc",
+        Some("take_tree"),
+        offset_of!(ffi::OnecatSpecTreeRowsDesc, take_tree),
+    ),
+    (
+        "OnecatSpecTreeRowsDesc",
+        Some("tokens"),
+        offset_of!(ffi::OnecatSpecTreeRowsDesc, tokens),
+    ),
+    (
+        "OnecatSpecTreeRowsDesc",
+        Some("positions"),
+        offset_of!(ffi::OnecatSpecTreeRowsDesc, positions),
+    ),
+    (
+        "OnecatSpecTreeRowsDesc",
+        Some("rope_positions"),
+        offset_of!(ffi::OnecatSpecTreeRowsDesc, rope_positions),
+    ),
+    (
+        "OnecatSpecTreeRowsDesc",
+        Some("row_sees"),
+        offset_of!(ffi::OnecatSpecTreeRowsDesc, row_sees),
+    ),
+    (
+        "OnecatSpecTreeRowsDesc",
+        Some("num_seqs"),
+        offset_of!(ffi::OnecatSpecTreeRowsDesc, num_seqs),
+    ),
+    (
+        "OnecatSpecTreeRowsDesc",
+        Some("k"),
+        offset_of!(ffi::OnecatSpecTreeRowsDesc, k),
+    ),
+    (
+        "OnecatKvMoveLayer",
+        None,
+        size_of::<ffi::OnecatKvMoveLayer>(),
+    ),
+    (
+        "OnecatKvMoveLayer",
+        Some("k"),
+        offset_of!(ffi::OnecatKvMoveLayer, k),
+    ),
+    (
+        "OnecatKvMoveLayer",
+        Some("v"),
+        offset_of!(ffi::OnecatKvMoveLayer, v),
+    ),
+    (
+        "OnecatKvMoveLayer",
+        Some("k_scales"),
+        offset_of!(ffi::OnecatKvMoveLayer, k_scales),
+    ),
+    (
+        "OnecatKvMoveLayer",
+        Some("v_scales"),
+        offset_of!(ffi::OnecatKvMoveLayer, v_scales),
+    ),
+    (
+        "OnecatKvMoveLayer",
+        Some("token_bytes"),
+        offset_of!(ffi::OnecatKvMoveLayer, token_bytes),
+    ),
+    (
+        "OnecatKvMoveLayer",
+        Some("scales"),
+        offset_of!(ffi::OnecatKvMoveLayer, scales),
+    ),
+    (
+        "OnecatKvMoveLayer",
+        Some("list"),
+        offset_of!(ffi::OnecatKvMoveLayer, list),
+    ),
+    (
+        "OnecatKvMoveLayer",
+        Some("reserved"),
+        offset_of!(ffi::OnecatKvMoveLayer, reserved),
+    ),
+    ("OnecatKvMoveDesc", None, size_of::<ffi::OnecatKvMoveDesc>()),
+    (
+        "OnecatKvMoveDesc",
+        Some("layers"),
+        offset_of!(ffi::OnecatKvMoveDesc, layers),
+    ),
+    (
+        "OnecatKvMoveDesc",
+        Some("pairs"),
+        offset_of!(ffi::OnecatKvMoveDesc, pairs),
+    ),
+    (
+        "OnecatKvMoveDesc",
+        Some("num_layers"),
+        offset_of!(ffi::OnecatKvMoveDesc, num_layers),
+    ),
+    (
+        "OnecatKvMoveDesc",
+        Some("moves"),
+        offset_of!(ffi::OnecatKvMoveDesc, moves),
+    ),
+    (
         "OnecatSpecSelectorDesc",
         None,
         size_of::<ffi::OnecatSpecSelectorDesc>(),
@@ -10972,6 +11213,111 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatMoeMxfp4LatentDesc, routed_scale),
     ),
     (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("trellis_codebooks"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, trellis_codebooks),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("trellis_rate_id"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, trellis_rate_id),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("trellis_words_per_sg"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, trellis_words_per_sg),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("trellis_w2_bit_offset"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, trellis_w2_bit_offset),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("trellis_inter_gathered"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, trellis_inter_gathered),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("trellis_phase"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, trellis_phase),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("trellis_tp_rank"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, trellis_tp_rank),
+    ),
+    (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("trellis_tp_size"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, trellis_tp_size),
+    ),
+    (
+        "OnecatMoeTrellisPrepackDesc",
+        None,
+        size_of::<ffi::OnecatMoeTrellisPrepackDesc>(),
+    ),
+    (
+        "OnecatMoeTrellisPrepackDesc",
+        Some("raw_w1_codes"),
+        offset_of!(ffi::OnecatMoeTrellisPrepackDesc, raw_w1_codes),
+    ),
+    (
+        "OnecatMoeTrellisPrepackDesc",
+        Some("raw_w1_scales"),
+        offset_of!(ffi::OnecatMoeTrellisPrepackDesc, raw_w1_scales),
+    ),
+    (
+        "OnecatMoeTrellisPrepackDesc",
+        Some("raw_w2_codes"),
+        offset_of!(ffi::OnecatMoeTrellisPrepackDesc, raw_w2_codes),
+    ),
+    (
+        "OnecatMoeTrellisPrepackDesc",
+        Some("raw_w2_scales"),
+        offset_of!(ffi::OnecatMoeTrellisPrepackDesc, raw_w2_scales),
+    ),
+    (
+        "OnecatMoeTrellisPrepackDesc",
+        Some("dst_w1_codes"),
+        offset_of!(ffi::OnecatMoeTrellisPrepackDesc, dst_w1_codes),
+    ),
+    (
+        "OnecatMoeTrellisPrepackDesc",
+        Some("dst_w1_scales"),
+        offset_of!(ffi::OnecatMoeTrellisPrepackDesc, dst_w1_scales),
+    ),
+    (
+        "OnecatMoeTrellisPrepackDesc",
+        Some("dst_w2_codes"),
+        offset_of!(ffi::OnecatMoeTrellisPrepackDesc, dst_w2_codes),
+    ),
+    (
+        "OnecatMoeTrellisPrepackDesc",
+        Some("dst_w2_scales"),
+        offset_of!(ffi::OnecatMoeTrellisPrepackDesc, dst_w2_scales),
+    ),
+    (
+        "OnecatMoeTrellisPrepackDesc",
+        Some("num_experts"),
+        offset_of!(ffi::OnecatMoeTrellisPrepackDesc, num_experts),
+    ),
+    (
+        "OnecatMoeTrellisPrepackDesc",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatMoeTrellisPrepackDesc, hidden_size),
+    ),
+    (
+        "OnecatMoeTrellisPrepackDesc",
+        Some("intermediate_size"),
+        offset_of!(ffi::OnecatMoeTrellisPrepackDesc, intermediate_size),
+    ),
+    (
+        "OnecatMoeTrellisPrepackDesc",
+        Some("rate_id"),
+        offset_of!(ffi::OnecatMoeTrellisPrepackDesc, rate_id),
+    ),
+    (
         "OnecatDcpTokenSparseMqaDesc",
         None,
         size_of::<ffi::OnecatDcpTokenSparseMqaDesc>(),
@@ -11800,6 +12146,16 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatTieredKvPackDesc",
         Some("scale_bytes_per_block"),
         offset_of!(ffi::OnecatTieredKvPackDesc, scale_bytes_per_block),
+    ),
+    (
+        "OnecatTieredKvPackDesc",
+        Some("v_data_bytes_per_block"),
+        offset_of!(ffi::OnecatTieredKvPackDesc, v_data_bytes_per_block),
+    ),
+    (
+        "OnecatTieredKvPackDesc",
+        Some("v_scale_bytes_per_block"),
+        offset_of!(ffi::OnecatTieredKvPackDesc, v_scale_bytes_per_block),
     ),
     (
         "OnecatTieredKvPackDesc",
@@ -14349,6 +14705,21 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
     ),
     (
         "OnecatKdaRecurrentDesc",
+        Some("replay_inputs"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, replay_inputs),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("replay_lens"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, replay_lens),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("replay_sides"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, replay_sides),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
         Some("num_seqs"),
         offset_of!(ffi::OnecatKdaRecurrentDesc, num_seqs),
     ),
@@ -14379,6 +14750,16 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
     ),
     (
         "OnecatKdaRecurrentDesc",
+        Some("replay_capacity"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, replay_capacity),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
+        Some("chunk_tokens"),
+        offset_of!(ffi::OnecatKdaRecurrentDesc, chunk_tokens),
+    ),
+    (
+        "OnecatKdaRecurrentDesc",
         Some("lower_bound"),
         offset_of!(ffi::OnecatKdaRecurrentDesc, lower_bound),
     ),
@@ -14386,6 +14767,121 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatKdaRecurrentDesc",
         Some("scale"),
         offset_of!(ffi::OnecatKdaRecurrentDesc, scale),
+    ),
+    (
+        "OnecatKdaChunkDesc",
+        None,
+        size_of::<ffi::OnecatKdaChunkDesc>(),
+    ),
+    (
+        "OnecatKdaChunkDesc",
+        Some("qkv"),
+        offset_of!(ffi::OnecatKdaChunkDesc, qkv),
+    ),
+    (
+        "OnecatKdaChunkDesc",
+        Some("g_raw"),
+        offset_of!(ffi::OnecatKdaChunkDesc, g_raw),
+    ),
+    (
+        "OnecatKdaChunkDesc",
+        Some("beta_raw"),
+        offset_of!(ffi::OnecatKdaChunkDesc, beta_raw),
+    ),
+    (
+        "OnecatKdaChunkDesc",
+        Some("a_log"),
+        offset_of!(ffi::OnecatKdaChunkDesc, a_log),
+    ),
+    (
+        "OnecatKdaChunkDesc",
+        Some("dt_bias"),
+        offset_of!(ffi::OnecatKdaChunkDesc, dt_bias),
+    ),
+    (
+        "OnecatKdaChunkDesc",
+        Some("ssm_state"),
+        offset_of!(ffi::OnecatKdaChunkDesc, ssm_state),
+    ),
+    (
+        "OnecatKdaChunkDesc",
+        Some("state_slots"),
+        offset_of!(ffi::OnecatKdaChunkDesc, state_slots),
+    ),
+    (
+        "OnecatKdaChunkDesc",
+        Some("query_start_loc"),
+        offset_of!(ffi::OnecatKdaChunkDesc, query_start_loc),
+    ),
+    (
+        "OnecatKdaChunkDesc",
+        Some("output"),
+        offset_of!(ffi::OnecatKdaChunkDesc, output),
+    ),
+    (
+        "OnecatKdaChunkDesc",
+        Some("workspace"),
+        offset_of!(ffi::OnecatKdaChunkDesc, workspace),
+    ),
+    (
+        "OnecatKdaChunkDesc",
+        Some("workspace_bytes"),
+        offset_of!(ffi::OnecatKdaChunkDesc, workspace_bytes),
+    ),
+    (
+        "OnecatKdaChunkDesc",
+        Some("num_seqs"),
+        offset_of!(ffi::OnecatKdaChunkDesc, num_seqs),
+    ),
+    (
+        "OnecatKdaChunkDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatKdaChunkDesc, num_tokens),
+    ),
+    (
+        "OnecatKdaChunkDesc",
+        Some("num_heads"),
+        offset_of!(ffi::OnecatKdaChunkDesc, num_heads),
+    ),
+    (
+        "OnecatKdaChunkDesc",
+        Some("head_dim"),
+        offset_of!(ffi::OnecatKdaChunkDesc, head_dim),
+    ),
+    (
+        "OnecatKdaChunkDesc",
+        Some("qkv_row_stride"),
+        offset_of!(ffi::OnecatKdaChunkDesc, qkv_row_stride),
+    ),
+    (
+        "OnecatKdaChunkDesc",
+        Some("beta_row_stride"),
+        offset_of!(ffi::OnecatKdaChunkDesc, beta_row_stride),
+    ),
+    (
+        "OnecatKdaChunkDesc",
+        Some("window_chunks"),
+        offset_of!(ffi::OnecatKdaChunkDesc, window_chunks),
+    ),
+    (
+        "OnecatKdaChunkDesc",
+        Some("num_chunk_seqs"),
+        offset_of!(ffi::OnecatKdaChunkDesc, num_chunk_seqs),
+    ),
+    (
+        "OnecatKdaChunkDesc",
+        Some("num_chunks"),
+        offset_of!(ffi::OnecatKdaChunkDesc, num_chunks),
+    ),
+    (
+        "OnecatKdaChunkDesc",
+        Some("lower_bound"),
+        offset_of!(ffi::OnecatKdaChunkDesc, lower_bound),
+    ),
+    (
+        "OnecatKdaChunkDesc",
+        Some("scale"),
+        offset_of!(ffi::OnecatKdaChunkDesc, scale),
     ),
 ];
 
@@ -14450,4 +14946,19 @@ fn test_abi_layout() {
         expected.is_empty(),
         "Rust expects ABI layout entries missing from C table: {expected:?}"
     );
+}
+
+#[test]
+fn test_abi_layout_k8v4() {
+    assert_eq!(ffi::OnecatKvCodec::ONECAT_KV_K8V4 as i32, 5);
+    assert_eq!(size_of::<ffi::OnecatTieredKvPackDesc>(), 80);
+    assert_eq!(
+        offset_of!(ffi::OnecatTieredKvPackDesc, v_data_bytes_per_block),
+        64
+    );
+    assert_eq!(
+        offset_of!(ffi::OnecatTieredKvPackDesc, v_scale_bytes_per_block),
+        68
+    );
+    assert_eq!(offset_of!(ffi::OnecatTieredKvPackDesc, pack_to_staging), 72);
 }

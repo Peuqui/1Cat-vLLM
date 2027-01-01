@@ -38,7 +38,7 @@ pub(crate) fn family_aux_headroom_bytes(
                 .saturating_mul(4)
         }
         ModelFamily::MuseGlimmer => {
-            let local_v = (model_cfg.vocab_size as u64).div_ceil(config.tp_size.max(1) as u64);
+            let local_v = (model_cfg.vocab_size as u64).div_ceil(config.tp_size().max(1) as u64);
             // Keep conservative QPN8/QPN4 headroom when no `.1cw` manifest is available;
             // skip it when the manifest proves `lm_head` is quantized (NVFP4/FP8/INT8).
             let fp16_lm_head = pack_probe.is_none_or(|p| p.has_fp16_lm_head);
@@ -107,7 +107,7 @@ pub(crate) fn ring_split(
     let global = (layers / 4).max(1);
     let swa_main = layers.saturating_sub(global);
     let swa_draft = drafter_kv_layers as usize;
-    let local_kv = (model_cfg.num_key_value_heads / config.tp_size.max(1)).max(1);
+    let local_kv = (model_cfg.num_key_value_heads / config.tp_size().max(1)).max(1);
     let max_batch = config.max_concurrency.clamp(1, 64);
 
     // 1. Measure active-only SWA ring bytes (0 prefix slots) so prefix sizing sees exact free VRAM.
@@ -129,11 +129,12 @@ pub(crate) fn ring_split(
     let free_after_rings = kv_cache_bytes.saturating_sub(active_ring_bytes);
     let global_bpb = (base_layout.total_global_bytes_per_block as u64).max(1);
     let min_kv = target_min_kv_bytes(config, model_cfg, global_bpb, free_after_rings);
+    let aux_codec = config.kv_codec.aux_swa_codec();
     let aux_bpb = Inkling2CacheLayout::bytes_per_block_per_visit(
         config.block_size,
         local_kv,
         model_cfg.head_dim,
-        config.kv_codec,
+        aux_codec,
     ) as u64;
     let slot_bytes = ((swa_main + swa_draft) as u64)
         .saturating_mul(base_layout.tail_blocks as u64)
@@ -186,7 +187,7 @@ mod tests {
     #[test]
     fn issue_2228_nvfp4_glimmer_skips_phantom_fp16_lm_head_qpn_charge() {
         let cfg = EngineConfig {
-            tp_size: 1,
+            stage_layout: crate::StageLayout::uniform(1, 1).unwrap(),
             mtp_steps: 7,
             ..EngineConfig::default()
         };
@@ -242,5 +243,42 @@ mod tests {
             assert!(aux(65_536) > 0);
             assert_eq!(aux(1_048_576), aux(65_536));
         }
+    }
+
+    #[test]
+    fn k8v4_ring_split_smaller_kv_block_bytes_than_fp16_and_int8() {
+        // 52 layers -> global = 52/4 = 13, swa_main = 39; 2 KV heads @ TP=2 -> local_kv = 1.
+        let model = ModelConfig::from_json_value(&serde_json::json!({
+            "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "model_type": "muse_glimmer",
+            "text_config": {
+                "vocab_size": 262144, "hidden_size": 5120, "intermediate_size": 16384,
+                "num_hidden_layers": 52, "num_attention_heads": 32,
+                "num_key_value_heads": 2, "head_dim": 128, "tie_word_embeddings": false
+            }
+        }))
+        .expect("glimmer model config");
+        let split = |codec: crate::KvCodecKind| -> GlimmerRingSplit {
+            let cfg = EngineConfig {
+                stage_layout: crate::StageLayout::uniform(2, 1).unwrap(),
+                block_size: 16,
+                kv_codec: codec,
+                enable_prefix_cache: false,
+                ..EngineConfig::default()
+            };
+            ring_split(&model, &cfg, 2, 512, 8 * crate::vram_budget::MIB, 0.25)
+                .expect("ring_split for Muse-Glimmer")
+        };
+        let k8v4 = split(crate::KvCodecKind::K8V4);
+        let fp16 = split(crate::KvCodecKind::Fp16);
+        let int8 = split(crate::KvCodecKind::Int8PerTokenHead);
+        // 13 global layers at 3264 B/block (K8V4) vs 8192 (FP16) vs 4224 (Int8+scales).
+        assert_eq!(k8v4.kv_block_bytes, 13 * 3264);
+        assert_eq!(fp16.kv_block_bytes, 13 * 8192);
+        assert_eq!(int8.kv_block_bytes, 13 * 4224);
+        assert!(k8v4.kv_block_bytes < fp16.kv_block_bytes);
+        assert!(k8v4.kv_block_bytes < int8.kv_block_bytes);
+        // K8V4 aux visits stay FP16: identical SWA fixed bytes to FP16.
+        assert_eq!(k8v4.swa_fixed_bytes, fp16.swa_fixed_bytes);
     }
 }

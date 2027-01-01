@@ -10,6 +10,7 @@ mod dflash2;
 mod draft_ring;
 mod layers;
 mod runner;
+mod trees;
 mod two_part;
 mod types;
 mod vision;
@@ -80,7 +81,7 @@ impl MuseGlimmerRank {
         rank: usize,
     ) -> Result<Self> {
         let stream = sess.compute_stream();
-        let tp = plan.tp_size.max(1);
+        let tp = plan.tp_size().max(1);
         let meta = load_or_fallback_meta(&arena, model_cfg, tp, stream)?;
 
         let vocab_size = meta.vocab_size as i32;
@@ -287,6 +288,8 @@ impl MuseGlimmerRank {
             Some((v, scratch_bytes, weight_bytes)) => (Some(v), scratch_bytes, weight_bytes),
             None => (None, 0, 0),
         };
+        // K8V4 is global-only: SWA rings / drafter KV stay on the FP16 aux codec.
+        let aux_codec = plan.kv_codec.aux_swa_codec();
         let mut dflash2 = if let Some(ref dm) = df_meta {
             Some(SharedDFlash2Engine::init_without_kv(
                 sess,
@@ -300,7 +303,7 @@ impl MuseGlimmerRank {
                     rope_theta: meta.rope_theta,
                     tp_size: tp,
                     rank,
-                    kv_codec: plan.kv_codec,
+                    kv_codec: aux_codec,
                     block_size: block_size as i32,
                     total_kv_blocks: 0,
                     max_pos,
@@ -420,7 +423,7 @@ impl MuseGlimmerRank {
                 block_size,
                 local_kv_heads as usize,
                 head_dim as usize,
-                plan.kv_codec,
+                aux_codec,
                 usable_state_slots + 1 + num_prefix_state_slots,
                 usable_state_slots as i32,
                 (usable_state_slots + 1) as i32,
@@ -449,7 +452,7 @@ impl MuseGlimmerRank {
                     dm,
                     tp,
                     block_size,
-                    plan.kv_codec,
+                    aux_codec,
                     ring_total,
                     df_tail_blocks,
                     stream,
@@ -457,6 +460,9 @@ impl MuseGlimmerRank {
             }
         }
 
+        if let Some(df) = dflash2.as_mut().filter(|d| d.candidate_selector.is_some()) {
+            df.tree = trees::alloc(sess, df, &layers, &kv_arena, swa_ring.as_ref(), tp, stream)?;
+        }
         ops_mem::stream_sync(stream)?;
         let use_direct_push =
             plan.accel.comm.policy == CommAccelPolicy::DirectPushArRmsNorm && tp > 1;
@@ -478,6 +484,7 @@ impl MuseGlimmerRank {
                 dflash2_selector = dflash2
                     .as_ref()
                     .is_some_and(|d| d.candidate_selector.is_some()),
+                draft_trees = dflash2.as_ref().is_some_and(|d| d.tree.is_some()),
                 swa_ring = ring_on,
                 swa_ring_layers = if ring_on { num_swa_layers } else { 0 },
                 swa_rings = swa_layout.map_or(0, |l| l.num_active_rings),
@@ -639,6 +646,7 @@ impl MuseGlimmerRank {
             query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc),
             swa_slot_mapping: self.swa_slot_mapping_ptr(),
             swa_block_table: self.swa_block_table_ptr(),
+            row_sees: DevicePtr::null(),
         };
         let meta = &mut self.two_part_meta;
         let two_part = StagedParts::stage(meta, comm, &self.shared, num_tokens, stream)?;

@@ -123,7 +123,7 @@ pub(super) struct StepDispatch {
     pub(super) seeds: Vec<u64>,
     pub(super) restore_gdn_copies: Vec<(i32, i32)>,
     pub(super) save_gdn_copies: Vec<(i32, i32)>,
-    pub(super) split_save: Option<(i32, i32, i32)>,
+    pub(super) split_saves: Vec<(i32, i32, i32)>,
     pub(super) released_gdn_slots: Vec<i32>,
     pub(super) tail_saves: Vec<(i32, i32, i32)>,
     pub(super) hicache_evict_ops: Vec<HiCacheEvictOp>,
@@ -194,6 +194,7 @@ pub(super) enum WorkerCmd {
         use_restricted_stream: bool,
     },
     EmbedChunk {
+        tiered: Option<(Vec<(i32, u64)>, bool)>,
         step: Arc<StepInput>,
         hicache_evict_ops: Vec<HiCacheEvictOp>,
     },
@@ -215,6 +216,8 @@ pub(super) enum WorkerResult {
         drafts: Vec<i32>,
         verify: Vec<i32>,
         accepted_counts: Option<Vec<i32>>,
+        /// [`onecat_models::MtpSyncInput::kept_rows`] of this round, if a tree's side way was taken.
+        kept_rows: Vec<i32>,
         logprobs: Option<Vec<Option<TokenLogprobInfo>>>,
         gpu_timing: Option<onecat_models::SpecGpuTiming>,
         sync_launched_in_round: bool,

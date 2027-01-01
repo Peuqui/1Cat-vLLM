@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20406;
+pub const ONECAT_ABI_VERSION: u32 = 20407;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -77,6 +77,7 @@ pub enum OnecatKvCodec {
     ONECAT_KV_FP8_E4M3 = 2,
     ONECAT_KV_NVFP4_PLANAR = 3,
     ONECAT_KV_TQ4_NC = 4,
+    ONECAT_KV_K8V4 = 5,
 }
 
 #[repr(C)]
@@ -2110,6 +2111,58 @@ impl Default for OnecatSpecGemmWmmaDesc {
 }
 
 #[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatSpecTreeDesc {
+    pub scores: *const f32,
+    pub candidate_ids: *const i32,
+    pub out_ids: *mut i32,
+    pub out_sees: *mut u32,
+    pub out_order: *mut i32,
+    pub out_chance: *mut f32,
+    pub batch_size: i32,
+    pub steps: i32,
+    pub top_k: i32,
+    pub score_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatSpecTreeRowsDesc {
+    pub chain_ids: *const i32,
+    pub tree_ids: *const i32,
+    pub tree_sees: *const u32,
+    pub take_tree: *const i32,
+    pub tokens: *mut i32,
+    pub positions: *mut i32,
+    pub rope_positions: *mut i32,
+    pub row_sees: *mut u32,
+    pub num_seqs: i32,
+    pub k: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatKvMoveLayer {
+    pub k: *mut c_void,
+    pub v: *mut c_void,
+    pub k_scales: *mut f32,
+    pub v_scales: *mut f32,
+    pub token_bytes: i32,
+    pub scales: i32,
+    pub list: i32,
+    pub reserved: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatKvMoveDesc {
+    pub layers: *const OnecatKvMoveLayer,
+    pub pairs: *const i32,
+    pub num_layers: i32,
+    pub moves: i32,
+}
+
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct OnecatSpecSelectorDesc {
     pub hidden_proj: *const c_void,
@@ -2507,6 +2560,17 @@ impl Default for OnecatQsaSparseAttnDesc {
     }
 }
 
+/// One slot of the raw-K ring of the QSA index (`ops_attention_qsa_index.h`).
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatQsaRingSlot {
+    pub rows: [u16; 4 * 128],
+    pub group_start: [i32; 4],
+    pub pad: [u8; 16],
+}
+
+pub const ONECAT_QSA_RING_SLOT_BYTES: usize = std::mem::size_of::<OnecatQsaRingSlot>();
+
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct OnecatQsaPreIndexDesc {
@@ -2536,6 +2600,12 @@ pub struct OnecatQsaPreIndexDesc {
     pub idx_codec: i32,
     pub idx_shard_rank: i32,
     pub idx_shard_count: i32,
+    /// Rotary positions where they differ from `positions` (behind a picture);
+    /// `mrope_positions` ([T, H, W] per token) wins over `rope_positions`.
+    pub rope_positions: *const i32,
+    pub mrope_positions: *const i32,
+    pub mrope_section: [i32; 3],
+    pub interleaved_mrope: bool,
 }
 
 impl Default for OnecatQsaPreIndexDesc {
@@ -2566,6 +2636,10 @@ impl Default for OnecatQsaPreIndexDesc {
             idx_codec: 0,
             idx_shard_rank: 0,
             idx_shard_count: 0,
+            rope_positions: std::ptr::null(),
+            mrope_positions: std::ptr::null(),
+            mrope_section: [0; 3],
+            interleaved_mrope: false,
         }
     }
 }
@@ -2743,6 +2817,8 @@ pub struct OnecatQsaFusedPrepDesc {
     pub idx_shard_count: i32,
     /// Places in the rotary tables, where a picture makes them differ from `positions` (null: the same).
     pub rope_positions: *const i32,
+    pub mrope_section: [i32; 3],
+    pub interleaved_mrope: bool,
 }
 
 impl Default for OnecatQsaFusedPrepDesc {
@@ -2782,6 +2858,8 @@ impl Default for OnecatQsaFusedPrepDesc {
             idx_shard_rank: 0,
             idx_shard_count: 0,
             rope_positions: std::ptr::null(),
+            mrope_section: [0; 3],
+            interleaved_mrope: false,
         }
     }
 }
@@ -3690,6 +3768,14 @@ pub struct OnecatMoeMxfp4LatentDesc {
     pub out_expert_ids: *mut i32,
     pub out_expert_weights: *mut f32,
     pub routed_scale: f32,
+    pub trellis_codebooks: *const c_void,
+    pub trellis_rate_id: i32,
+    pub trellis_words_per_sg: i32,
+    pub trellis_w2_bit_offset: i32,
+    pub trellis_inter_gathered: *const c_void,
+    pub trellis_phase: i32,
+    pub trellis_tp_rank: i32,
+    pub trellis_tp_size: i32,
 }
 
 impl Default for OnecatMoeMxfp4LatentDesc {
@@ -3721,6 +3807,50 @@ impl Default for OnecatMoeMxfp4LatentDesc {
             out_expert_ids: std::ptr::null_mut(),
             out_expert_weights: std::ptr::null_mut(),
             routed_scale: 0.0,
+            trellis_codebooks: std::ptr::null(),
+            trellis_rate_id: 0,
+            trellis_words_per_sg: 0,
+            trellis_w2_bit_offset: 0,
+            trellis_inter_gathered: std::ptr::null(),
+            trellis_phase: 0,
+            trellis_tp_rank: 0,
+            trellis_tp_size: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeTrellisPrepackDesc {
+    pub raw_w1_codes: *const c_void,
+    pub raw_w1_scales: *const c_void,
+    pub raw_w2_codes: *const c_void,
+    pub raw_w2_scales: *const c_void,
+    pub dst_w1_codes: *mut c_void,
+    pub dst_w1_scales: *mut c_void,
+    pub dst_w2_codes: *mut c_void,
+    pub dst_w2_scales: *mut c_void,
+    pub num_experts: i32,
+    pub hidden_size: i32,
+    pub intermediate_size: i32,
+    pub rate_id: i32,
+}
+
+impl Default for OnecatMoeTrellisPrepackDesc {
+    fn default() -> Self {
+        Self {
+            raw_w1_codes: std::ptr::null(),
+            raw_w1_scales: std::ptr::null(),
+            raw_w2_codes: std::ptr::null(),
+            raw_w2_scales: std::ptr::null(),
+            dst_w1_codes: std::ptr::null_mut(),
+            dst_w1_scales: std::ptr::null_mut(),
+            dst_w2_codes: std::ptr::null_mut(),
+            dst_w2_scales: std::ptr::null_mut(),
+            num_experts: 0,
+            hidden_size: 0,
+            intermediate_size: 0,
+            rate_id: 0,
         }
     }
 }
@@ -4238,10 +4368,13 @@ pub struct OnecatSconvStepDesc {
     pub state_slots: *const i32,
     pub query_start_loc: *const i32,
     pub output: *mut c_void,
+    pub replay_inputs: *mut c_void,
+    pub replay_lens: *const i32,
     pub num_seqs: i32,
     pub num_tokens: i32,
     pub channels: i32,
     pub kernel_size: i32,
+    pub replay_capacity: i32,
     pub apply_silu: bool,
 }
 
@@ -4255,10 +4388,13 @@ impl Default for OnecatSconvStepDesc {
             state_slots: std::ptr::null(),
             query_start_loc: std::ptr::null(),
             output: std::ptr::null_mut(),
+            replay_inputs: std::ptr::null_mut(),
+            replay_lens: std::ptr::null(),
             num_seqs: 0,
             num_tokens: 0,
             channels: 0,
             kernel_size: 0,
+            replay_capacity: 0,
             apply_silu: false,
         }
     }
@@ -6538,12 +6674,17 @@ pub struct OnecatKdaRecurrentDesc {
     pub state_slots: *const i32,
     pub query_start_loc: *const i32,
     pub output: *mut c_void,
+    pub replay_inputs: *mut c_void,
+    pub replay_lens: *const i32,
+    pub replay_sides: *const i32,
     pub num_seqs: i32,
     pub num_tokens: i32,
     pub num_heads: i32,
     pub head_dim: i32,
     pub qkv_row_stride: i32,
     pub beta_row_stride: i32,
+    pub replay_capacity: i32,
+    pub chunk_tokens: i32,
     pub lower_bound: f32,
     pub scale: f32,
 }
@@ -6560,12 +6701,76 @@ impl Default for OnecatKdaRecurrentDesc {
             state_slots: std::ptr::null(),
             query_start_loc: std::ptr::null(),
             output: std::ptr::null_mut(),
+            replay_inputs: std::ptr::null_mut(),
+            replay_lens: std::ptr::null(),
+            replay_sides: std::ptr::null(),
             num_seqs: 0,
             num_tokens: 0,
             num_heads: 0,
             head_dim: 0,
             qkv_row_stride: 0,
             beta_row_stride: 0,
+            replay_capacity: 0,
+            chunk_tokens: 0,
+            lower_bound: 0.0,
+            scale: 0.0,
+        }
+    }
+}
+
+/// Tokens of one chunk of the chunked KDA prefill (`ONECAT_KDA_CHUNK_TOKENS` of `ops_ssm.h`).
+pub const ONECAT_KDA_CHUNK_TOKENS: i32 = 64;
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatKdaChunkDesc {
+    pub qkv: *const c_void,
+    pub g_raw: *const c_void,
+    pub beta_raw: *const c_void,
+    pub a_log: *const c_void,
+    pub dt_bias: *const c_void,
+    pub ssm_state: *mut c_void,
+    pub state_slots: *const i32,
+    pub query_start_loc: *const i32,
+    pub output: *mut c_void,
+    pub workspace: *mut c_void,
+    pub workspace_bytes: usize,
+    pub num_seqs: i32,
+    pub num_tokens: i32,
+    pub num_heads: i32,
+    pub head_dim: i32,
+    pub qkv_row_stride: i32,
+    pub beta_row_stride: i32,
+    pub window_chunks: i32,
+    pub num_chunk_seqs: i32,
+    pub num_chunks: i32,
+    pub lower_bound: f32,
+    pub scale: f32,
+}
+
+impl Default for OnecatKdaChunkDesc {
+    fn default() -> Self {
+        Self {
+            qkv: std::ptr::null(),
+            g_raw: std::ptr::null(),
+            beta_raw: std::ptr::null(),
+            a_log: std::ptr::null(),
+            dt_bias: std::ptr::null(),
+            ssm_state: std::ptr::null_mut(),
+            state_slots: std::ptr::null(),
+            query_start_loc: std::ptr::null(),
+            output: std::ptr::null_mut(),
+            workspace: std::ptr::null_mut(),
+            workspace_bytes: 0,
+            num_seqs: 0,
+            num_tokens: 0,
+            num_heads: 0,
+            head_dim: 0,
+            qkv_row_stride: 0,
+            beta_row_stride: 0,
+            window_chunks: 0,
+            num_chunk_seqs: 0,
+            num_chunks: 0,
             lower_bound: 0.0,
             scale: 0.0,
         }
@@ -7819,6 +8024,13 @@ crate::onecat_ffi_dispatch! {
         gate: *const c_void,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_spec_tree_attention(
+        sess: OnecatSession,
+        desc: *const OnecatPagedAttnDesc,
+        gate: *const c_void,
+        row_sees: *const u32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_qsa_index_score(
         sess: OnecatSession,
         desc: *const OnecatQsaScorerDesc,
@@ -8458,6 +8670,10 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatMoeMxfp4LatentDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_moe_trellis_qpn_prepack(
+        desc: *const OnecatMoeTrellisPrepackDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
 
     // --- ops_ssm.h ---
     pub fn onecat_gdn_forward(
@@ -8474,6 +8690,7 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatSconvStepDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_sconv_replay_slot_bytes(channels: i32, capacity: i32) -> usize;
     pub fn onecat_attn_res_blend_fp16(
         prev: *const c_void,
         cur: *const c_void,
@@ -8627,6 +8844,18 @@ crate::onecat_ffi_dispatch! {
     ) -> OnecatStatus;
     pub fn onecat_mtp_commit_sync(
         desc: *const OnecatMtpCommitSyncDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_spec_selector_tree(
+        desc: *const OnecatSpecTreeDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_spec_tree_rows(
+        desc: *const OnecatSpecTreeRowsDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_kv_move_tokens(
+        desc: *const OnecatKvMoveDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_spec_scatter_draft_tokens(
@@ -8856,6 +9085,24 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatKdaRecurrentDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_kda_replay_slot_bytes(num_heads: i32, capacity: i32) -> usize;
+    pub fn onecat_kda_chunk_prefill_forward(
+        desc: *const OnecatKdaChunkDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_kda_chunk_prefill_available() -> i32;
+    pub fn onecat_kda_chunk_count(
+        query_start_loc: *const i32,
+        num_seqs: i32,
+        num_chunk_seqs: *mut i32,
+        num_chunks: *mut i32,
+    ) -> OnecatStatus;
+    pub fn onecat_kda_chunk_workspace_bytes(
+        num_tokens: i32,
+        num_heads: i32,
+        window_chunks: i32,
+    ) -> usize;
+    pub fn onecat_kda_chunk_window_chunks(workspace_bytes: usize, num_heads: i32) -> i32;
     pub fn onecat_kda_gated_rmsnorm(
         x_fp32: *const c_void,
         gate: *const c_void,
@@ -8947,6 +9194,8 @@ pub struct OnecatTieredKvPackDesc {
     pub num_layers: i32,
     pub data_bytes_per_block: i32,
     pub scale_bytes_per_block: i32,
+    pub v_data_bytes_per_block: i32,
+    pub v_scale_bytes_per_block: i32,
     pub pack_to_staging: i32,
 }
 

@@ -4,7 +4,9 @@
 
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session};
+use onecat_ops::{
+    DeviceBuffer, DeviceMutPtr, DevicePtr, ONECAT_QSA_RING_SLOT_BYTES, OnecatStream, Session,
+};
 use onecat_plan::{KvCodecKind, QsaIndexLayout, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
 use tracing::info;
@@ -21,7 +23,7 @@ use crate::blocks::{
 use super::Qwen4MoeRank;
 pub(super) use super::kv_budget::{
     Qwen4KvBudgetArgs, Qwen4KvBudgetResult, compute_qwen4_gdn_slots, compute_qwen4_kv_budget,
-    detect_moe_prepack_workspace_bytes, df_kv_buffer_layout, effective_df_kv_codec,
+    df_kv_buffer_layout, effective_df_kv_codec,
 };
 use super::tiered_kv::alloc_qwen4_kv_arena_and_tiered;
 
@@ -187,7 +189,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
         0
     };
     let qsa_ring_est = if has_qsa_indexer {
-        num_kv_layers * (phys_gdn_slots + 256) * 4 * (qsa_indexer_dim as usize) * 2
+        num_kv_layers * (phys_gdn_slots + 256) * ONECAT_QSA_RING_SLOT_BYTES
     } else {
         0
     };
@@ -257,7 +259,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
     let df_ring = df_meta_early
         .and_then(|m| {
             if plan.prefill_lane.enabled
-                || plan.pp_size != 1
+                || plan.pp_size() != 1
                 || !has_qsa_indexer
                 || num_gdn_layers == 0
             {
@@ -387,7 +389,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
     } else {
         0
     };
-    let qsa_ring_slot_bytes = 4 * (qsa_indexer_dim as usize) * 2;
+    let qsa_ring_slot_bytes = ONECAT_QSA_RING_SLOT_BYTES;
     let mut k_idx_caches = Vec::with_capacity(num_kv_layers);
     let mut qsa_raw_k_rings = Vec::with_capacity(num_kv_layers);
     if has_qsa_indexer {

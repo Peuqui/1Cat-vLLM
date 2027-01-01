@@ -25,6 +25,7 @@ mod layers;
 mod linear;
 mod moe;
 mod moe_fp8;
+mod moe_prepack;
 mod mtp_experts;
 mod mtp_forward;
 mod mtp_round;
@@ -74,8 +75,9 @@ use crate::blocks::{
     UnifiedLmHead, VisionBridge, resolve_max_batch, verify_replay_dims_eligible,
 };
 
-use self::buffers::{alloc_kv_and_gdn_caches, detect_moe_prepack_workspace_bytes};
+use self::buffers::alloc_kv_and_gdn_caches;
 use self::dflash2_weights::{attach_dflash2_kv_caches, init_dflash2_fixed};
+use self::moe_prepack::detect_moe_prepack_workspace_bytes;
 use self::mtp_experts::quantize_draft_experts;
 use self::mtp_weights::{
     Qwen4MtpState, count_mtp_layers, has_standalone_mtp_weights, init_mtp_state,
@@ -143,7 +145,7 @@ impl Qwen4MoeRank {
             df_aux_taps: self.dflash2.as_ref().map(|d| d.d_aux_taps.as_slice()),
             allow_verify_gdn_3in1: true,
             sp_hc_graph_safe,
-            split: None,
+            split: &[],
             window: RowWindow::default(),
         }
     }
@@ -196,7 +198,7 @@ impl Qwen4MoeRank {
         plan: &SM70ExecutionPlan,
         rank: usize,
     ) -> Result<Self> {
-        let tp_size = plan.tp_size;
+        let tp_size = plan.tp_size();
         let hidden_size = model_cfg.hidden_size as i32;
         let vocab_size = model_cfg.vocab_size as i32;
         let inter_local = (model_cfg.intermediate_size / tp_size).max(1) as i32;
@@ -416,7 +418,7 @@ impl Qwen4MoeRank {
 
         let d_seq_lens_cblocks = sess.alloc_zeroed(max_batch * 4, stream)?;
         let d_gdn_state_slots = sess.alloc_zeroed(max_batch * 4, stream)?;
-        let split = SplitSavePlan::alloc(sess, stream)?;
+        let split = SplitSavePlan::alloc(sess, max_step_tokens, max_batch, stream)?;
         let two_part = TwoPartStaging::alloc(sess, max_step_tokens, max_batch, stream)?;
         let d_rope_positions = sess.alloc_zeroed(max_step_tokens * 4, stream)?;
 
@@ -478,7 +480,6 @@ impl Qwen4MoeRank {
         let _ = prepack_moe_nvfp4(
             sess,
             &mut layers,
-            &scratch.d_workspace,
             model_cfg,
             hidden_size,
             moe_inter_local,

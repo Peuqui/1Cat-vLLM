@@ -83,7 +83,9 @@ pub(super) fn resolve_dsa_kv_codec(kind: KvCodecKind) -> OnecatKvCodec {
         KvCodecKind::Fp8E4m3 => OnecatKvCodec::ONECAT_KV_FP8_E4M3,
         KvCodecKind::Int8PerTokenHead => OnecatKvCodec::ONECAT_KV_INT8_PER_TOKEN_HEAD,
         KvCodecKind::Tq4Nc => OnecatKvCodec::ONECAT_KV_TQ4_NC,
-        KvCodecKind::Fp16 | KvCodecKind::Nvfp4Planar => OnecatKvCodec::ONECAT_KV_FP16,
+        KvCodecKind::Fp16 | KvCodecKind::Nvfp4Planar | KvCodecKind::K8V4 => {
+            OnecatKvCodec::ONECAT_KV_FP16
+        }
     }
 }
 
@@ -399,7 +401,8 @@ pub(super) fn alloc_mistral5_scratch(
     let (n_exp, k_tok, lat, lat_loc) =
         (c.num_experts, c.top_k, c.moe_latent_dim, c.moe_latent_local);
     let (moe_inter, ffn_inter) = (c.moe_inter_local, c.ffn_inter_local);
-    let ws_bytes = ((mt * k_tok * (moe_inter + lat) * 2) + 8 * MIB).clamp(64 * MIB, 192 * MIB);
+    let ws_bytes = c.workspace_bytes();
+    let trellis = usize::from(c.trellis_experts) * (2 * mt * k_tok * moe_inter * (1 + tp) + 256);
     let b = |n: usize| sess.alloc_buffer(n);
     let z = |n: usize| sess.alloc_zeroed(n, stream);
     let opt = |on: bool, n: usize| b(if on { n } else { 0 });
@@ -442,6 +445,7 @@ pub(super) fn alloc_mistral5_scratch(
         d_topk_ids: b(mt * k_tok * 4)?,
         d_topk_weights: b(mt * k_tok * 4)?,
         d_workspace: b(ws_bytes)?,
+        d_trellis_inter: b(trellis)?,
     })
 }
 
@@ -504,7 +508,7 @@ pub(super) fn alloc_mistral5_runtime(
     stream: OnecatStream,
 ) -> Result<Mistral5RuntimeAlloc> {
     let (tp_size, hidden, has_mtp, max_batch) = (
-        plan.tp_size.max(1),
+        plan.tp_size().max(1),
         model_cfg.hidden_size.max(1),
         weights.mtp.is_some(),
         resolve_max_batch(plan),
@@ -568,7 +572,7 @@ pub(super) fn alloc_mistral5_runtime(
         }
     }
 
-    let sc_cfg = Mistral5ScratchCfg::from_model_cfg(
+    let mut sc_cfg = Mistral5ScratchCfg::from_model_cfg(
         model_cfg,
         [
             tp_size,
@@ -581,17 +585,12 @@ pub(super) fn alloc_mistral5_runtime(
         ],
         lkv,
     );
+    sc_cfg.trellis_experts = weights.has_trellis_experts();
     let scratch = alloc_mistral5_scratch(sess, &sc_cfg, stream)?;
 
-    let lane_extra_gdn = if plan.prefill_lane.enabled {
-        plan.prefill_lane.max_concurrent_jobs
-    } else {
-        0
-    };
-    let prefill_lane_res = if plan.prefill_lane.enabled {
-        plan.prefill_lane.estimated_vram_reserve_bytes
-    } else {
-        0
+    let (lane_extra_gdn, prefill_lane_res) = match &plan.prefill_lane {
+        p if p.enabled => (p.max_concurrent_jobs, p.estimated_vram_reserve_bytes),
+        _ => (0, 0),
     };
     let usable_gdn =
         max_batch + 4 + lane_extra_gdn + if has_mtp { mtp_mb * (mtp_steps + 1) } else { 0 };

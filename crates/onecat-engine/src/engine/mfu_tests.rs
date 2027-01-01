@@ -3,7 +3,7 @@
 // Unit tests for the analytic MFU estimation model (Issue #2315).
 
 use onecat_models::{MtpRoundInput, StepInput};
-use onecat_plan::{EngineConfig, KvCodecKind, ModelConfig};
+use onecat_plan::{EngineConfig, KvCodecKind, ModelConfig, StageLayout};
 use serde_json::json;
 
 use crate::request::{CancellationToken, SamplingParams};
@@ -59,8 +59,7 @@ fn qwen4_model() -> ModelConfig {
 
 fn engine_cfg(tp: usize, pp: usize, codec: KvCodecKind) -> EngineConfig {
     EngineConfig {
-        tp_size: tp,
-        pp_size: pp,
+        stage_layout: StageLayout::uniform(tp, pp).expect("test layout"),
         kv_codec: codec,
         ..EngineConfig::default()
     }
@@ -222,6 +221,7 @@ fn mtp_charges_all_target_rows_even_when_drafts_are_rejected() {
         materialize_logits: false,
         rope_pos_deltas: Vec::new(),
         draft_sampling: Vec::new(),
+        plain: false,
     };
     // No acceptance count is passed to the estimator, even zero acceptance costs K+1 rows.
     record_mtp_round(&mfu, &round);
@@ -271,6 +271,7 @@ fn empty_and_disabled_states_accumulate_nothing() {
         materialize_logits: false,
         rope_pos_deltas: Vec::new(),
         draft_sampling: Vec::new(),
+        plain: false,
     };
     record_mtp_round(&mfu, &empty_round);
     assert_eq!(mfu.snapshot(), Some(MfuCounters::default()));
