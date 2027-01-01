@@ -43,6 +43,8 @@ pub struct LoadOptions {
     /// Shared by the ranks of one process: a host-resident tensor that every rank holds alike is
     /// pinned and read once for all of them. A load without other ranks can keep the default.
     pub host_shared: Arc<SharedHostTensors>,
+    /// Tensors the ranks may share one copy of: the model copies them before use (`is_shared`).
+    pub shareable: fn(&str) -> bool,
     /// Takes the pack's vision tensors (`loader_vision`), by default as `ONECAT_VISION` says. The
     /// planner and Muse-Glimmer's sidecar follow the switch, not this: another value mismatches them.
     pub load_vision: bool,
@@ -59,6 +61,7 @@ impl Default for LoadOptions {
             releasable: |_| false,
             host_resident: Vec::new(),
             host_shared: Arc::default(),
+            shareable: |_| false,
             load_vision: crate::loader_vision::vision_switched_on(),
         }
     }

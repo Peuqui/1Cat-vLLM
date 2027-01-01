@@ -64,7 +64,7 @@ fn mock_wake_report(rank: usize) -> RankInitReport {
         gdn_prefix_slot_start: 33,
         graph_max_kv_len: 128,
         kv_host_bytes_per_block: 0,
-        gdn_host_bytes_per_slot: 0,
+        hicache_snapshot_slots: 0,
         prefix_hicache_bytes_per_rank: 0,
         l2_state_slots: 0,
         max_rows_after_saved_state: None,
@@ -118,6 +118,18 @@ fn collect_tokens(
         }
     }
     received
+}
+
+fn mtp_round(drafts: Vec<i32>, verify: Vec<i32>) -> WorkerResult {
+    WorkerResult::MtpRound {
+        drafts,
+        verify,
+        accepted_counts: None,
+        kept_rows: Vec::new(),
+        logprobs: None,
+        gpu_timing: None,
+        sync_launched_in_round: false,
+    }
 }
 
 #[test]
@@ -208,17 +220,7 @@ fn async_overlap_coordinator_tp2_standard_and_mtp_deterministic_output() {
                         } else {
                             (Vec::new(), Vec::new())
                         };
-                        if done_tx
-                            .send(Ok(WorkerResult::MtpRound {
-                                drafts,
-                                verify,
-                                accepted_counts: None,
-                                logprobs: None,
-                                gpu_timing: None,
-                                sync_launched_in_round: false,
-                            }))
-                            .is_err()
-                        {
+                        if done_tx.send(Ok(mtp_round(drafts, verify))).is_err() {
                             break;
                         }
                     }
@@ -376,14 +378,7 @@ fn sleep_drains_rejects_and_wake_resumes_exact_generation() {
                         } else {
                             (Vec::new(), Vec::new())
                         };
-                        let _ = done_tx.send(Ok(WorkerResult::MtpRound {
-                            drafts,
-                            verify,
-                            accepted_counts: None,
-                            logprobs: None,
-                            gpu_timing: None,
-                            sync_launched_in_round: false,
-                        }));
+                        let _ = done_tx.send(Ok(mtp_round(drafts, verify)));
                     }
                     WorkerCmd::MtpSync { .. }
                     | WorkerCmd::SyncTieredKv { .. }
@@ -742,14 +737,10 @@ fn mtp_sync_and_next_round_pipeline_without_blocking_and_publish_queue_wait() {
                         holding_sync = false;
                     }
                     let b = dispatch.round.num_seqs as usize;
-                    let _ = done_tx.send(Ok(WorkerResult::MtpRound {
-                        drafts: (0..b).flat_map(|_| [20, 21]).collect(),
-                        verify: (0..b).flat_map(|_| [20, 21, 22]).collect(),
-                        accepted_counts: None,
-                        logprobs: None,
-                        gpu_timing: None,
-                        sync_launched_in_round: false,
-                    }));
+                    let _ = done_tx.send(Ok(mtp_round(
+                        (0..b).flat_map(|_| [20, 21]).collect(),
+                        (0..b).flat_map(|_| [20, 21, 22]).collect(),
+                    )));
                 }
                 WorkerCmd::MtpSync { .. } => {
                     // Hold Synced ack briefly until next MtpRound arrives in the command queue.

@@ -688,15 +688,17 @@ OnecatStatus try_launch_fp16_strided_batched_decode(
   return ONECAT_OK;
 }
 
-// Handles decode rows (1 <= M <= 8) so M >= 9 stays 100% row-invariant via
-// cuBLASLt FP32-accum (and onecat_gemm_fp16_load_code preloads M=9 properly).
-OnecatStatus try_launch_fp16_decode(OnecatSession /*sess*/,
+// Handles decode rows (1 <= M <= 8) and, through fp16_tc_sm75.cu, the calls of
+// more rows with few output columns it takes. The other calls of more than
+// eight rows stay with cuBLASLt FP32-accum; onecat_gemm_fp16_load_code loads
+// their code.
+OnecatStatus try_launch_fp16_decode(OnecatSession sess,
                                     const OnecatGemmFp16Desc* desc,
                                     cudaStream_t cu_stream, bool* handled) {
   if (handled) *handled = false;
   if (desc) {
     bool served = false;
-    const OnecatStatus tc = onecat::sm75::fp16_tc::try_launch(desc, cu_stream, &served);
+    const OnecatStatus tc = onecat::sm75::fp16_tc::try_launch(sess, desc, cu_stream, &served);
     if (served || tc != ONECAT_OK) {
       if (handled) *handled = true;
       return tc;
@@ -721,6 +723,25 @@ OnecatStatus try_launch_fp16_decode(OnecatSession /*sess*/,
                                              desc->beta, cu_stream);
   if (handled) *handled = true;
   return st;
+}
+
+// Turing: below the N from which five rows take other kernels than one row
+// (256) every row count takes the CUDA-core GEMV, whose rows do not depend on
+// M; from there the tensor-core GEMM (fp16_tc_sm75.cu) takes every row count.
+OnecatStatus launch_fp16_row_invariant(const OnecatGemmFp16Desc* desc,
+                                       cudaStream_t cu_stream) {
+  if (desc->n >= onecat::sm75::fp16_tc::kTcMainStepMinN) {
+    return onecat::sm75::fp16_tc::launch_few_rows(desc, cu_stream);
+  }
+  const auto* a = static_cast<const half*>(desc->a);
+  const auto* b = static_cast<const half*>(desc->b);
+  return desc->out_fp32
+             ? dispatch_fp16_decode_sm75<true>(a, b, desc->c, nullptr, desc->m,
+                                               desc->n, desc->k, desc->alpha,
+                                               0.0f, cu_stream)
+             : dispatch_fp16_decode_sm75<false>(a, b, desc->c, nullptr, desc->m,
+                                                desc->n, desc->k, desc->alpha,
+                                                0.0f, cu_stream);
 }
 
 OnecatStatus launch_fp16_bk64_n32_m8_splitk(

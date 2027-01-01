@@ -7,7 +7,9 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python headers. Zero env-var
 // lookups. Zero local-memory stack spills (LOCAL == 0, STACK == 0) on SM70.
 
+#include "onecat/ops_spec_decode.h"
 #include "paged_attn_common.cuh"
+#include "kernels/attention/k8v4_codec.cuh"
 
 namespace {
 
@@ -36,6 +38,19 @@ struct RegVec<2> {
     const half2 h = *reinterpret_cast<const half2*>(ptr);
     v0 = __low2float(h);
     v1 = __high2float(h);
+  }
+
+  template <bool kIsV = false>
+  __device__ __forceinline__ void load_kv_k8v4(const void* base,
+                                               const void* scales,
+                                               int64_t slot_head_idx, int32_t d,
+                                               int32_t head_dim) {
+    const float2 p = kIsV ? onecat::k8v4::k8v4_load_v2_f32(
+                                base, scales, slot_head_idx, d, head_dim)
+                          : onecat::k8v4::k8v4_load_k2_f32(
+                                base, scales, slot_head_idx, d, head_dim);
+    v0 = p.x;
+    v1 = p.y;
   }
 
   template <OnecatKvCodec kCodec>
@@ -109,6 +124,21 @@ struct RegVec<4> {
     v1 = __high2float(h01);
     v2 = __low2float(h23);
     v3 = __high2float(h23);
+  }
+
+  template <bool kIsV = false>
+  __device__ __forceinline__ void load_kv_k8v4(const void* base,
+                                               const void* scales,
+                                               int64_t slot_head_idx, int32_t d,
+                                               int32_t head_dim) {
+    const float4 p = kIsV ? onecat::k8v4::k8v4_load_v4_f32(
+                                base, scales, slot_head_idx, d, head_dim)
+                          : onecat::k8v4::k8v4_load_k4_f32(
+                                base, scales, slot_head_idx, d, head_dim);
+    v0 = p.x;
+    v1 = p.y;
+    v2 = p.z;
+    v3 = p.w;
   }
 
   template <OnecatKvCodec kCodec>
@@ -223,6 +253,23 @@ struct RegVec<8> {
     v5 = __high2float(h45);
     v6 = __low2float(h67);
     v7 = __high2float(h67);
+  }
+
+  template <bool kIsV = false>
+  __device__ __forceinline__ void load_kv_k8v4(const void* base,
+                                               const void* scales,
+                                               int64_t slot_head_idx, int32_t d,
+                                               int32_t head_dim) {
+    const float4 lo = kIsV ? onecat::k8v4::k8v4_load_v4_f32(
+                                 base, scales, slot_head_idx, d, head_dim)
+                           : onecat::k8v4::k8v4_load_k4_f32(
+                                 base, scales, slot_head_idx, d, head_dim);
+    const float4 hi = kIsV ? onecat::k8v4::k8v4_load_v4_f32(
+                                 base, scales, slot_head_idx, d + 4, head_dim)
+                           : onecat::k8v4::k8v4_load_k4_f32(
+                                 base, scales, slot_head_idx, d + 4, head_dim);
+    v0 = lo.x; v1 = lo.y; v2 = lo.z; v3 = lo.w;
+    v4 = hi.x; v5 = hi.y; v6 = hi.z; v7 = hi.w;
   }
 
   template <OnecatKvCodec kCodec>
@@ -346,8 +393,8 @@ struct RegVec<8> {
 template <int kHeadDim, OnecatKvCodec kCodec>
 __global__ __launch_bounds__(128, 4) void flash_v100_paged_decode_kernel(
     const __half* __restrict__ q, const void* __restrict__ k_cache,
-    const void* __restrict__ v_cache, const float* __restrict__ k_scales,
-    const float* __restrict__ v_scales, const int32_t* __restrict__ block_table,
+    const void* __restrict__ v_cache, const void* __restrict__ k_scales,
+    const void* __restrict__ v_scales, const int32_t* __restrict__ block_table,
     const int32_t* __restrict__ seq_lens,
     const int32_t* __restrict__ query_start_loc, __half* __restrict__ output,
     float* __restrict__ partial_o, float* __restrict__ partial_lse,
@@ -423,29 +470,43 @@ __global__ __launch_bounds__(128, 4) void flash_v100_paged_decode_kernel(
         kv_head;
     const int64_t elem_off = slot_head * kHeadDim + lane * kElems;
 
-    float k_sc = 1.0f;
-    float v_sc = 1.0f;
-    if constexpr (kCodec != ONECAT_KV_FP16) {
-      k_sc = __ldg(k_scales + slot_head);
-      v_sc = __ldg(v_scales + slot_head);
+    if constexpr (kCodec == ONECAT_KV_K8V4) {
+      RegVec<kElems> k_reg;
+      k_reg.template load_kv_k8v4<false>(k_cache, k_scales, slot_head,
+                                         lane * kElems, kHeadDim);
+      const float qk = warp_reduce_sum(q_reg.dot(k_reg));
+      const float score = qk * softmax_scale;
+      const float m_new = fmaxf(m_val, score);
+      const float alpha = (l_val > 0.0f) ? __expf(m_val - m_new) : 0.0f;
+      const float p = __expf(score - m_new);
+      l_val = l_val * alpha + p;
+      o_reg.scale(alpha);
+      RegVec<kElems> v_reg;
+      v_reg.template load_kv_k8v4<true>(v_cache, v_scales, slot_head,
+                                        lane * kElems, kHeadDim);
+      o_reg.fma_into(p, v_reg);
+      m_val = m_new;
+    } else {
+      float k_sc = 1.0f;
+      float v_sc = 1.0f;
+      if constexpr (kCodec != ONECAT_KV_FP16) {
+        k_sc = __ldg(static_cast<const float*>(k_scales) + slot_head);
+        v_sc = __ldg(static_cast<const float*>(v_scales) + slot_head);
+      }
+      RegVec<kElems> k_reg;
+      k_reg.template load_kv<kCodec>(k_cache, elem_off, k_sc);
+      const float qk = warp_reduce_sum(q_reg.dot(k_reg));
+      const float score = qk * softmax_scale;
+      const float m_new = fmaxf(m_val, score);
+      const float alpha = (l_val > 0.0f) ? __expf(m_val - m_new) : 0.0f;
+      const float p = __expf(score - m_new);
+      l_val = l_val * alpha + p;
+      o_reg.scale(alpha);
+      RegVec<kElems> v_reg;
+      v_reg.template load_kv<kCodec>(v_cache, elem_off, v_sc);
+      o_reg.fma_into(p, v_reg);
+      m_val = m_new;
     }
-
-    RegVec<kElems> k_reg;
-    k_reg.template load_kv<kCodec>(k_cache, elem_off, k_sc);
-
-    const float qk = warp_reduce_sum(q_reg.dot(k_reg));
-    const float score = qk * softmax_scale;
-
-    const float m_new = fmaxf(m_val, score);
-    const float alpha = (l_val > 0.0f) ? __expf(m_val - m_new) : 0.0f;
-    const float p = __expf(score - m_new);
-    l_val = l_val * alpha + p;
-    o_reg.scale(alpha);
-
-    RegVec<kElems> v_reg;
-    v_reg.template load_kv<kCodec>(v_cache, elem_off, v_sc);
-    o_reg.fma_into(p, v_reg);
-    m_val = m_new;
   }
 
   // Merge the 4 warps in shared memory.
@@ -918,8 +979,8 @@ __global__ __launch_bounds__(256, 4) void flash_v100_splitk_combine_fp16_kernel(
 template <OnecatKvCodec kCodec>
 __global__ __launch_bounds__(128, 4) void flash_v100_paged_general_kernel(
     const __half* __restrict__ q, const void* __restrict__ k_cache,
-    const void* __restrict__ v_cache, const float* __restrict__ k_scales,
-    const float* __restrict__ v_scales, const int32_t* __restrict__ block_table,
+    const void* __restrict__ v_cache, const void* __restrict__ k_scales,
+    const void* __restrict__ v_scales, const int32_t* __restrict__ block_table,
     const int32_t* __restrict__ seq_lens,
     const int32_t* __restrict__ query_start_loc, __half* __restrict__ output,
     int32_t num_seqs, int32_t max_blocks_per_seq, int32_t num_q_heads,
@@ -987,15 +1048,18 @@ __global__ __launch_bounds__(128, 4) void flash_v100_paged_general_kernel(
     const int64_t base_off = slot_head * head_dim;
     float k_sc = 1.0f;
     float v_sc = 1.0f;
-    if constexpr (kCodec != ONECAT_KV_FP16) {
-      k_sc = __ldg(k_scales + slot_head);
-      v_sc = __ldg(v_scales + slot_head);
+    if constexpr (kCodec != ONECAT_KV_FP16 && kCodec != ONECAT_KV_K8V4) {
+      k_sc = __ldg(static_cast<const float*>(k_scales) + slot_head);
+      v_sc = __ldg(static_cast<const float*>(v_scales) + slot_head);
     }
 
     float partial = 0.0f;
     for (int32_t d = tid; d < head_dim; d += 128) {
       float kv = 0.0f;
-      if constexpr (kCodec == ONECAT_KV_FP16) {
+      if constexpr (kCodec == ONECAT_KV_K8V4) {
+        kv = onecat::k8v4::k8v4_load_k_f32(k_cache, k_scales, slot_head, d,
+                                            head_dim);
+      } else if constexpr (kCodec == ONECAT_KV_FP16) {
         kv = __half2float(
             __ldg(static_cast<const __half*>(k_cache) + base_off + d));
       } else if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
@@ -1026,7 +1090,10 @@ __global__ __launch_bounds__(128, 4) void flash_v100_paged_general_kernel(
 
     for (int32_t d = tid; d < head_dim; d += 128) {
       float vv = 0.0f;
-      if constexpr (kCodec == ONECAT_KV_FP16) {
+      if constexpr (kCodec == ONECAT_KV_K8V4) {
+        vv = onecat::k8v4::k8v4_load_v_f32(v_cache, v_scales, slot_head, d,
+                                            head_dim);
+      } else if constexpr (kCodec == ONECAT_KV_FP16) {
         vv = __half2float(
             __ldg(static_cast<const __half*>(v_cache) + base_off + d));
       } else if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
@@ -1065,7 +1132,8 @@ OnecatStatus dispatch_paged_attn_dim_codec(OnecatSession sess,
   const int32_t gqa_ratio = desc->num_q_heads / desc->num_kv_heads;
   const int64_t max_group_queries64 =
       static_cast<int64_t>(desc->max_q_len) * gqa_ratio;
-  if constexpr (kHeadDim == 256 && kCodec != ONECAT_KV_TQ4_NC) {
+  if constexpr (kHeadDim == 256 && kCodec != ONECAT_KV_TQ4_NC &&
+                kCodec != ONECAT_KV_K8V4) {
     // Route small-grid D=256 tail prefill chunks (e.g. 16-tok tail at 128K KV)
     // to multi-CTA Split-K GQA decode so all 80 V100 SMs stay saturated instead
     // of stalling on 1-8 prefill CTAs.
@@ -1087,7 +1155,8 @@ OnecatStatus dispatch_paged_attn_dim_codec(OnecatSession sess,
     const int32_t max_group_queries = static_cast<int32_t>(max_group_queries64);
 
     if (max_group_queries >= 4) {
-      if constexpr (kHeadDim == 256 && kCodec != ONECAT_KV_TQ4_NC) {
+      if constexpr (kHeadDim == 256 && kCodec != ONECAT_KV_TQ4_NC &&
+                    kCodec != ONECAT_KV_K8V4) {
         return onecat::paged_attn_detail::launch_paged_gqa_decode_2cta(
             desc, gate, gate_applied, cu_stream);
       } else if constexpr (kHeadDim != 256) {
@@ -1142,8 +1211,7 @@ OnecatStatus dispatch_paged_attn_dim_codec(OnecatSession sess,
     flash_v100_paged_decode_kernel<kHeadDim, kCodec>
         <<<grid, 128, 0, cu_stream>>>(
             static_cast<const __half*>(desc->q), desc->k_cache, desc->v_cache,
-            static_cast<const float*>(desc->k_scales),
-            static_cast<const float*>(desc->v_scales), desc->block_table,
+            desc->k_scales, desc->v_scales, desc->block_table,
             desc->seq_lens, desc->query_start_loc,
             static_cast<__half*>(desc->output), partial_o, partial_lse,
             desc->num_seqs, desc->max_blocks_per_seq, desc->num_q_heads,
@@ -1169,7 +1237,7 @@ OnecatStatus dispatch_paged_attn_dim_codec(OnecatSession sess,
   }
 
   // Fast Prefill Path (max_q_len > 8): Volta SM70 HMMA884 Flash-V100 Prefill.
-  if constexpr (kHeadDim == 256) {
+  if constexpr (kHeadDim == 256 && kCodec != ONECAT_KV_K8V4) {
     int cur_dev = 0;
     cudaGetDevice(&cur_dev);
     bool ran_fast_prefix = false;
@@ -1195,6 +1263,20 @@ OnecatStatus dispatch_paged_attn_dim_codec(OnecatSession sess,
     }
   }
   return onecat::paged_attn_detail::launch_paged_prefill(desc, 0, cu_stream);
+}
+
+// The gate for a path that has not applied it itself.
+OnecatStatus launch_gate_behind(const OnecatPagedAttnDesc* desc,
+                                const __half* gate, cudaStream_t cu_stream) {
+  const int64_t numel = static_cast<int64_t>(desc->num_tokens) *
+                        desc->num_q_heads * desc->head_dim;
+  const int64_t vec_n = numel >> 3;
+  const int blocks = static_cast<int>(
+      std::min<int64_t>(std::max<int64_t>(1, (vec_n + 255) / 256), 65535));
+  paged_attn_sigmoid_mul_fallback_kernel<<<blocks, 256, 0, cu_stream>>>(
+      static_cast<__half*>(desc->output), gate, numel);
+  return onecat::detail::check_cuda(
+      cudaGetLastError(), "onecat_paged_attention_gated_fp16(gate_fallback)");
 }
 
 template <OnecatKvCodec kCodec>
@@ -1234,8 +1316,7 @@ OnecatStatus dispatch_paged_attn_codec(OnecatSession sess,
         flash_v100_paged_general_kernel<kCodec>
             <<<grid, 128, smem_bytes, cu_stream>>>(
                 static_cast<const __half*>(desc->q), desc->k_cache,
-                desc->v_cache, static_cast<const float*>(desc->k_scales),
-                static_cast<const float*>(desc->v_scales), desc->block_table,
+                desc->v_cache, desc->k_scales, desc->v_scales, desc->block_table,
                 desc->seq_lens, desc->query_start_loc,
                 static_cast<__half*>(desc->output), desc->num_seqs,
                 desc->max_blocks_per_seq, desc->num_q_heads, desc->num_kv_heads,
@@ -1248,22 +1329,15 @@ OnecatStatus dispatch_paged_attn_codec(OnecatSession sess,
     }
   }
   if (st == ONECAT_OK && gate != nullptr && !gate_applied) {
-    const int64_t numel = static_cast<int64_t>(desc->num_tokens) *
-                          desc->num_q_heads * desc->head_dim;
-    const int64_t vec_n = numel >> 3;
-    const int blocks = static_cast<int>(
-        std::min<int64_t>(std::max<int64_t>(1, (vec_n + 255) / 256), 65535));
-    paged_attn_sigmoid_mul_fallback_kernel<<<blocks, 256, 0, cu_stream>>>(
-        static_cast<__half*>(desc->output), gate, numel);
-    st = onecat::detail::check_cuda(
-        cudaGetLastError(), "onecat_paged_attention_gated_fp16(gate_fallback)");
+    st = launch_gate_behind(desc, gate, cu_stream);
   }
   return st;
 }
 
 OnecatStatus paged_attention_entry(OnecatSession sess,
                                    const OnecatPagedAttnDesc* desc,
-                                   const void* gate, OnecatStream stream) {
+                                   const void* gate, OnecatStream stream,
+                                   const uint32_t* row_sees = nullptr) {
   if (desc == nullptr) {
     onecat::detail::set_last_error("onecat_paged_attention: null desc");
     return ONECAT_ERR_INVALID_ARG;
@@ -1300,6 +1374,22 @@ OnecatStatus paged_attention_entry(OnecatSession sess,
   onecat::detail::ScopedDevice dev_guard(target_dev);
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const auto* gate_h = static_cast<const __half*>(gate);
+  if (row_sees != nullptr) {
+    if (desc->max_q_len > 8 || !desc->is_causal ||
+        (desc->head_dim != 64 && desc->head_dim != 128) ||
+        desc->max_q_len * (desc->num_q_heads / desc->num_kv_heads) < 4) {
+      onecat::detail::set_last_error(
+          "onecat_spec_tree_attention: at most 8 rows a sequence, head_dim 64 "
+          "or 128, 4 grouped queries");
+      return ONECAT_ERR_UNSUPPORTED;
+    }
+    bool gate_applied = (gate_h == nullptr);
+    const OnecatStatus st = onecat::paged_attn_detail::launch_paged_gqa_decode(
+        desc, gate_h, gate_applied, cu_stream, row_sees);
+    return st == ONECAT_OK && !gate_applied
+               ? launch_gate_behind(desc, gate_h, cu_stream)
+               : st;
+  }
   switch (desc->kv_codec) {
     case ONECAT_KV_FP16:
       return dispatch_paged_attn_codec<ONECAT_KV_FP16>(sess, desc, gate_h,
@@ -1313,6 +1403,15 @@ OnecatStatus paged_attention_entry(OnecatSession sess,
     case ONECAT_KV_TQ4_NC:
       return dispatch_paged_attn_codec<ONECAT_KV_TQ4_NC>(sess, desc, gate_h,
                                                          cu_stream);
+    case ONECAT_KV_K8V4:
+      if ((desc->head_dim % 64) != 0) {
+        onecat::detail::set_last_error(
+            "onecat_paged_attention: ONECAT_KV_K8V4 requires "
+            "head_dim % 64 == 0");
+        return ONECAT_ERR_UNSUPPORTED;
+      }
+      return dispatch_paged_attn_codec<ONECAT_KV_K8V4>(sess, desc, gate_h,
+                                                       cu_stream);
     default:
       onecat::detail::set_last_error(
           "onecat_paged_attention: unsupported kv_codec");
@@ -1360,6 +1459,18 @@ OnecatStatus onecat_paged_attention_gated_fp16(OnecatSession sess,
                                                const void* gate,
                                                OnecatStream stream) {
   return paged_attention_entry(sess, desc, gate, stream);
+}
+
+OnecatStatus onecat_spec_tree_attention(OnecatSession sess,
+                                        const OnecatPagedAttnDesc* desc,
+                                        const void* gate,
+                                        const uint32_t* row_sees,
+                                        OnecatStream stream) {
+  if (row_sees == nullptr) {
+    onecat::detail::set_last_error("onecat_spec_tree_attention: no masks");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  return paged_attention_entry(sess, desc, gate, stream, row_sees);
 }
 
 }  // extern "C"

@@ -431,6 +431,10 @@ impl TieredKvShared {
         self.num_layers * self.compact_page_bytes
     }
 
+    pub(crate) fn host_bytes(&self) -> usize {
+        self.host_pages * self.host_bytes_per_virtual_block()
+    }
+
     /// How many KV pages these sequences have on the DCP rank that holds the most of them: all
     /// sequences together, and the one with the most.
     fn most_pages_of_a_rank(&self, step: &StepInput) -> (usize, usize) {
@@ -580,6 +584,8 @@ impl TieredKvShared {
                     num_layers: 1,
                     data_bytes_per_block: self.data_bytes_per_page as i32,
                     scale_bytes_per_block: self.scale_bytes_per_page as i32,
+                    v_data_bytes_per_block: 0,
+                    v_scale_bytes_per_block: 0,
                     pack_to_staging: 1,
                 },
                 stream,

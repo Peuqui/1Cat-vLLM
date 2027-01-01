@@ -14,12 +14,12 @@ use onecat_plan::AccelerationProfile;
 
 use crate::blocks::{SharedDFlash2Engine, SpecGpuTiming};
 use crate::{
-    ForwardOutcome, GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, StepCancelContext,
-    StepInput,
+    DraftTrees, ForwardOutcome, GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput,
+    StepCancelContext, StepInput,
 };
 
 use super::MuseGlimmerRank;
-use super::types::muse_glimmer_spec_widths_for_bucket;
+use super::types::{WHOLE_TREES, muse_glimmer_spec_widths_for_bucket};
 
 impl MuseGlimmerRank {
     /// Standard steps and DFlash-2 share step_io.d_block_table. Even a single
@@ -33,6 +33,48 @@ impl MuseGlimmerRank {
 }
 
 impl ModelRunner for MuseGlimmerRank {
+    fn supports_lora(&self) -> bool {
+        true
+    }
+
+    fn load_lora_adapter(
+        &mut self,
+        sess: &Session,
+        name: &str,
+        path: &std::path::Path,
+        stream: OnecatStream,
+    ) -> Result<crate::LoraAdapterSummary> {
+        let sh = &self.shared;
+        let dims = crate::blocks::lora::Geometry {
+            hidden: sh.hidden_size as usize,
+            head_dim: sh.head_dim as usize,
+            q: (sh.local_q_heads * sh.head_dim) as usize,
+            kv: (sh.local_kv_heads * sh.head_dim) as usize,
+            intermediate: sh.inter_local as usize,
+            max_tokens: self.scratch.d_hidden.len() / (2 * sh.hidden_size as usize),
+            attention: vec![Some(false); sh.layers.len()],
+            kv_heads: Some(sh.meta.num_key_value_heads),
+            attn_gate: true,
+        };
+        self.lora.load(
+            sess,
+            name,
+            path,
+            (sh.rank, sh.tp_size),
+            dims,
+            self.scratch.d_gate_up.len(),
+            stream,
+        )
+    }
+
+    fn unload_lora_adapter(&mut self, name: &str) -> Result<bool> {
+        Ok(self.lora.unload(name))
+    }
+
+    fn list_lora_adapters(&self) -> Vec<crate::LoraAdapterSummary> {
+        self.lora.list()
+    }
+
     fn prepare_step(
         &mut self,
         sess: &Session,
@@ -40,6 +82,7 @@ impl ModelRunner for MuseGlimmerRank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.step_io.validate_step(input)?;
+        self.lora.prepare(input, stream)?;
         self.two_part_meta.stage_step(input);
         self.invalidate_dflash2_block_table();
         if let Some(vis) = self.vision.as_mut() {
@@ -58,6 +101,7 @@ impl ModelRunner for MuseGlimmerRank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
+        self.lora.clear();
         self.two_part_meta.clear();
         self.invalidate_dflash2_block_table();
         if let Some(vis) = self.vision.as_mut() {
@@ -85,6 +129,7 @@ impl ModelRunner for MuseGlimmerRank {
         stream: OnecatStream,
     ) -> Result<()> {
         debug_assert!(input.is_pure_decode);
+        self.lora.clear();
         self.two_part_meta.clear();
         self.invalidate_dflash2_block_table();
         if let Some(vis) = self.vision.as_mut() {
@@ -314,7 +359,12 @@ impl ModelRunner for MuseGlimmerRank {
 
     #[inline]
     fn spec_capture_widths_for_bucket(&self, bucket_size: usize) -> Vec<usize> {
-        muse_glimmer_spec_widths_for_bucket(self.mtp_steps(), bucket_size)
+        let mut widths = muse_glimmer_spec_widths_for_bucket(self.mtp_steps(), bucket_size);
+        let tree = self.dflash2.as_ref().and_then(|df| df.tree.as_ref());
+        if bucket_size <= WHOLE_TREES && tree.is_some() {
+            widths.truncate(1);
+        }
+        widths
     }
 
     #[inline]
@@ -412,6 +462,10 @@ impl ModelRunner for MuseGlimmerRank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.execute_dflash2_sync(sess, graph_cache, sync, stream)
+    }
+
+    fn take_draft_trees(&mut self) -> Option<DraftTrees> {
+        self.dflash2.as_mut().and_then(|df| df.trees.take())
     }
 
     #[inline]

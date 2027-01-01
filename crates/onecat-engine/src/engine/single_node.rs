@@ -29,7 +29,7 @@ use super::single_node_control::{
 use super::single_node_dispatch::{
     DispatchOpts, InFlightWork, LookaheadCtx, RoundWakePacer, broadcast_cmd, commit_standard_step,
     dispatch_work, flush_deferred_sync, plan_lookahead, recv_rank0_mtp_round_paced,
-    recv_rank0_tokens_with_adoption,
+    recv_rank0_tokens_with_adoption, with_kept_rows,
 };
 use super::submit::requeue_unexecuted_step_ops;
 use super::types::{
@@ -285,6 +285,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 &mut metrics,
                 mtp_steps,
                 &mut is_sleeping,
+                &mut captured_graphs,
             ) {
                 continue;
             }
@@ -642,7 +643,8 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                     // Drain main stream before Prefill Lane reuses freshly-freed KV/GDN slots.
                     main_dirty.mark(true);
                 }
-                if let Some(sync_input) = maybe_sync {
+                let round = (active_seqs as i32, active_k as i32, cur.bucket);
+                if let Some(sync_input) = with_kept_rows(maybe_sync, reply.kept_rows, round) {
                     let sync_arc = Arc::new(sync_input);
                     let sync_restricted = lane_pool.is_some()
                         && (!cur.on_primary
@@ -771,29 +773,23 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
 }
 
 #[cfg(test)]
-#[path = "single_node_tests.rs"]
-mod tests;
-
+#[path = "single_node_cancel_tests.rs"]
+mod cancel_tests;
 #[cfg(test)]
 #[path = "single_node_control_tests.rs"]
 mod control_tests;
-
-#[cfg(test)]
-#[path = "single_node_cancel_tests.rs"]
-mod cancel_tests;
-
-#[cfg(test)]
-#[path = "single_node_lifecycle_tests.rs"]
-mod lifecycle_tests;
-
-#[cfg(test)]
-#[path = "single_node_lane_stats_tests.rs"]
-mod lane_stats_tests;
-
-#[cfg(test)]
-#[path = "single_node_lane_wake_tests.rs"]
-mod lane_wake_tests;
-
 #[cfg(test)]
 #[path = "single_node_lane_pool_tests.rs"]
 mod lane_pool_tests;
+#[cfg(test)]
+#[path = "single_node_lane_stats_tests.rs"]
+mod lane_stats_tests;
+#[cfg(test)]
+#[path = "single_node_lane_wake_tests.rs"]
+mod lane_wake_tests;
+#[cfg(test)]
+#[path = "single_node_lifecycle_tests.rs"]
+mod lifecycle_tests;
+#[cfg(test)]
+#[path = "single_node_tests.rs"]
+mod tests;
