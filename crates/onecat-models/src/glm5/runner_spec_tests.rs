@@ -29,7 +29,7 @@ use onecat_plan::{ModelConfig, indexer_ring_tokens};
 use onecat_weights::f32_to_f16;
 
 use super::runner_tests::{BLOCK_SIZE, STREAMS, config, empty_step};
-use super::stage_tests::{load_arena, token_ids};
+use super::stage_tests::{load_arena, pack_config, token_ids};
 use super::test_support::{activations, checkpoint, download, f16_to_f32, session, whole_stage};
 use super::{Glm5LayerSpec, Glm5LayerState, Glm5Runner, Glm5RunnerConfig};
 use crate::{ModelRunner, PipelineStage, StageSpeculator, StepInput};
@@ -273,7 +273,7 @@ fn verify_then_step(
 /// A runner of the first stage that verifies `WIDE_VERIFY_TOKENS` tokens per step.
 fn wide_runner(sess: &Session) -> Result<(Glm5Runner, ModelConfig)> {
     let checkpoint = checkpoint()?;
-    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let cfg = pack_config(&checkpoint, "4,41", 0)?;
     let config = Glm5RunnerConfig {
         spec_tokens: WIDE_VERIFY_TOKENS - 1,
         ..runner_config(&cfg)
@@ -377,7 +377,7 @@ fn a_stage_hands_on_its_tap_beside_the_streams() -> Result<()> {
     const TAP_LAYER: usize = 3;
     let sess = session()?;
     let checkpoint = checkpoint()?;
-    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let cfg = pack_config(&checkpoint, "4,41", 0)?;
     let config = Glm5RunnerConfig {
         tap_layers: vec![TAP_LAYER],
         ..runner_config(&cfg)
@@ -468,7 +468,7 @@ fn rejected_drafts_leave_no_trace_in_the_pooled_keys() -> Result<()> {
 
 fn run_stage(split: &str, stage: usize) -> Result<()> {
     let checkpoint = checkpoint()?;
-    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
+    let cfg = pack_config(&checkpoint, split, stage)?;
     let sess = session()?;
     let mut runner = Glm5Runner::new(
         &sess,
