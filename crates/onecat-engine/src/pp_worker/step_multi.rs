@@ -212,8 +212,8 @@ impl PpCoordinator {
         let pure_greedy = step.is_pure_greedy();
         let mut taken: Vec<Option<PrefetchedVerifyResult>> = (0..b)
             .map(|i| {
-                let usable = !seq_is_masked(&step, has_mask_provider, i)
-                    && !seq_requests_logprobs(&step, i);
+                let usable =
+                    !seq_is_masked(&step, has_mask_provider, i) && !seq_requests_logprobs(&step, i);
                 let takes = usable.then(|| {
                     let seed = (!pure_greedy).then(|| step.seeds.get(i).copied().unwrap_or(0));
                     (step.input.positions[i], step.input.token_ids[i], seed)
