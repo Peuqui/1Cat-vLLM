@@ -375,6 +375,8 @@ fn tool_reference_and_tool_call_ids_escape_media_placeholders_and_ctrl_prefix() 
         vision_end_token_id: 13,
         image_token_id: 10,
         image_break_token_id: 12,
+        patch_expand_factor: 1,
+        resize_mode: onecat_vision::ResizeMode::Stretch,
         max_wh_ratio: None,
     };
     let bounds = VisionPixelBounds::default();

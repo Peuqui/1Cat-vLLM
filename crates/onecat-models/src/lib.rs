@@ -194,6 +194,11 @@ pub trait ModelRunner: Send {
     /// Cap sparse prefill splits by the common L1 budget, measured in virtual blocks.
     fn limit_tiered_prefill(&mut self, _blocks: usize) {}
 
+    /// Pinned RAM already allocated to the active KV pool on this rank.
+    fn active_kv_host_bytes(&self) -> usize {
+        0
+    }
+
     /// Number of usable GDN recurrent state slots (excluding reserved dummy & prefix-snapshot slots).
     fn usable_gdn_slots(&self) -> usize;
 
@@ -227,21 +232,16 @@ pub trait ModelRunner: Send {
     }
 
     /// Runtime override for `max_rows_after_saved_state` (tokens a prefill chunk may run past an
-    /// inline `split_save` checkpoint). `None` inherits `ModelFamily::max_rows_after_saved_state`.
+    /// inline `split_saves` checkpoint). `None` inherits `ModelFamily::max_rows_after_saved_state`.
     fn max_rows_after_saved_state(&self) -> Option<usize> {
         None
     }
 
-    /// Makes the next forward pass copy the recurrent state of `slots[0]` into the prefix slot
-    /// `slots[1]` as it stands after the first `rows` tokens of `input`. Called after
-    /// `prepare_step(input)`, only for families whose `max_rows_after_saved_state` is not 0.
-    fn plan_split_save(
-        &mut self,
-        _slots: [i32; 2],
-        _rows: i32,
-        _input: &StepInput,
-        _stream: OnecatStream,
-    ) -> Result<()> {
+    /// Makes the next forward pass copy recurrent states into prefix slots on its way: for each
+    /// `(active slot, prefix slot, rows)`, in the order of their rows, the state as it stands after
+    /// the first `rows` tokens of `input`. Called after `prepare_step(input)`, only for families whose
+    /// `max_rows_after_saved_state` is not 0.
+    fn plan_split_saves(&mut self, _saves: &[(i32, i32, i32)], _input: &StepInput) -> Result<()> {
         anyhow::bail!("this model cannot save its state inside a pass")
     }
 
@@ -723,6 +723,15 @@ pub fn start_rank_sidecar_prefetch(
 pub fn tensors_freed_after_load(model_cfg: &ModelConfig) -> fn(&str) -> bool {
     match model_cfg.family {
         ModelFamily::Mistral5 => mistral5::is_fused_at_load,
+        _ => |_| false,
+    }
+}
+
+/// Which replicated tensors the ranks may keep one copy of together: the blocks of a picture encoder
+/// that copies each of them before it runs (`onecat_vision::VisionTower`).
+pub fn tensors_kept_once(model_cfg: &ModelConfig) -> fn(&str) -> bool {
+    match model_cfg.family {
+        ModelFamily::Qwen4Moe | ModelFamily::Qwen35Dense => onecat_vision::is_tower_block_tensor,
         _ => |_| false,
     }
 }

@@ -64,10 +64,14 @@ impl HostKvPlan {
             && self.total_virtual_blocks > self.l1_hot_virtual_blocks
     }
 
-    /// The part of the budget that may hold copies of evicted KV blocks: none when the KV pool
-    /// itself is backed by host RAM (`host_backed`, what the runner really built). The plan only
-    /// estimates that: when the runner finds the GPU pool as large and keeps it there, the share
-    /// planned for the host-backed pool is free, and the copies get it.
+    /// Only KV blocks are shared by replicas. Each rank owns its state slab.
+    pub(crate) fn private_state_bytes_per_rank(&self) -> u64 {
+        self.prefix_hicache_bytes_per_rank / self.kv_replica_group_size.max(1) as u64
+    }
+
+    /// Budget committed to evicted KV before measuring active RAM. When the pool fits
+    /// on the GPU, copies get the full active share. A host-backed pool reserves it
+    /// first and may return unused bytes after allocation.
     #[inline]
     pub fn prefix_kv_bytes_per_rank(&self, host_backed: bool) -> u64 {
         if !self.active_sparse_enabled() {
@@ -124,13 +128,7 @@ pub fn compact_kv_page_bytes(
     head_dim: usize,
     kv_codec: KvCodecKind,
 ) -> usize {
-    let data = (block_size * local_kv_heads * head_dim * kv_codec.bytes_per_elem_x2()) / 2;
-    let scales = if kv_codec.has_scales() {
-        block_size * local_kv_heads * std::mem::size_of::<f32>()
-    } else {
-        0
-    };
-    2 * (data + scales)
+    kv_codec.bytes_per_block(block_size, local_kv_heads, head_dim)
 }
 
 /// Canonical KV codec for autoregressive MTP draft layers (Qwen4 / Flash-Next).
@@ -147,6 +145,7 @@ pub const fn resolve_mtp_draft_kv_codec(
     match target {
         KvCodecKind::Tq4Nc => KvCodecKind::Int8PerTokenHead,
         KvCodecKind::Fp16 if host_backed && dcp_size > 1 => KvCodecKind::Int8PerTokenHead,
+        KvCodecKind::K8V4 => KvCodecKind::Fp16,
         _ => target,
     }
 }
@@ -170,6 +169,7 @@ pub const fn resolve_dflash2_draft_kv_codec(
     match target {
         KvCodecKind::Tq4Nc => KvCodecKind::Int8PerTokenHead,
         KvCodecKind::Fp16 if host_backed && !uses_sliding_ring => KvCodecKind::Int8PerTokenHead,
+        KvCodecKind::K8V4 => KvCodecKind::Fp16,
         _ => target,
     }
 }
@@ -395,6 +395,25 @@ impl crate::SM70ExecutionPlan {
         );
         self.hicache_cpu_gb = clamped_gb;
         self.host_kv = new_host_kv;
+        // Keep the explicit state reservation in step with the clamped KV share.
+        // A zero cap must not enable the automatic state pool.
+        let tp_size = self.tp_size();
+        let state = &mut self.prefix_state;
+        (
+            state.l2_host_slots,
+            state.l2_host_bytes_per_rank,
+            state.l2_auto_enabled,
+        ) = crate::resolve_l2_state_pool_budget(
+            state.kind,
+            model_cfg.family.supports_l2_state_offload(),
+            model_cfg.family.supports_l2_hicache() && !self.host_kv.active_sparse_enabled(),
+            self.enable_prefix_cache,
+            state.host_bytes_per_slot,
+            tp_size,
+            self.host_kv.private_state_bytes_per_rank(),
+            false,
+            0,
+        );
         let eff_cap = if self.host_kv.active_sparse_enabled() {
             self.host_kv
                 .total_capacity_tokens
