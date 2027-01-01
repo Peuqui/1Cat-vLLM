@@ -181,6 +181,7 @@ impl DeepseekV41Rank {
             releasable: |_| false,
             host_resident: opts.host_resident.clone(),
             host_shared: Arc::clone(&opts.host_shared),
+            shareable: |_| false,
             ..LoadOptions::default()
         };
         let arena = WeightArena::load_rank(
