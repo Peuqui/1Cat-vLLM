@@ -19,8 +19,8 @@
 #include <string>
 
 int main() {
-  static_assert(ONECAT_ABI_VERSION == 20403u,
-                "expected 1CatRT 2.0.0 ABI 20403");
+  static_assert(ONECAT_ABI_VERSION == 20407u,
+                "expected 1CatRT 2.0.0 ABI 20407");
   static_assert(sizeof(OnecatMoeSkinnyW2Desc) == 160);
   static_assert(sizeof(OnecatMoeSkinnyNvfp4W2Desc) == 184);
   static_assert(ONECAT_NVFP4_SCALES_FP8 == 0 && ONECAT_NVFP4_SCALES_S6_PLANES == 1,
@@ -118,8 +118,8 @@ int main() {
     return 1;
   }
 
-  if (num_structs != 183u) {
-    std::fprintf(stderr, "[FAIL] expected 183 guarded ABI structs, got %zu\n",
+  if (num_structs != 189u) {
+    std::fprintf(stderr, "[FAIL] expected 189 guarded ABI structs, got %zu\n",
                  num_structs);
     return 1;
   }
@@ -213,7 +213,14 @@ int main() {
   static_assert(sizeof(OnecatLayerNormDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatDsaIndexerPrepDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatDcpMqaKvWriteDesc) > 0, "empty desc");
-  static_assert(sizeof(OnecatTieredKvPackDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatTieredKvPackDesc) == 80, "OnecatTieredKvPackDesc size");
+  static_assert(offsetof(OnecatTieredKvPackDesc, v_data_bytes_per_block) == 64,
+                "OnecatTieredKvPackDesc::v_data_bytes_per_block offset");
+  static_assert(offsetof(OnecatTieredKvPackDesc, v_scale_bytes_per_block) == 68,
+                "OnecatTieredKvPackDesc::v_scale_bytes_per_block offset");
+  static_assert(offsetof(OnecatTieredKvPackDesc, pack_to_staging) == 72,
+                "OnecatTieredKvPackDesc::pack_to_staging offset");
+  static_assert(ONECAT_KV_K8V4 == 5, "ONECAT_KV_K8V4 must be 5");
   static_assert(sizeof(OnecatTieredKvLayerDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatTieredKvWriteDesc) > 0, "empty desc");
   static_assert(sizeof(OnecatTieredKvResolveDesc) > 0, "empty desc");

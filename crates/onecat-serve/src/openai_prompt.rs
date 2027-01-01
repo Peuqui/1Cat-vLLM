@@ -9,11 +9,14 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use onecat_engine::{FinishReason, VisionImageInput};
+use onecat_engine::{FinishReason, TurnStart};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::ServeState;
+use crate::chat_prompt::{
+    ChatPromptError, EncodedChatPrompt, RenderedChat, encode_chat_prompt, encode_chat_request,
+};
 use crate::chat_template::{
     ChatTemplateRenderer, RenderOptions, RenderedPrompt, TemplateMessage,
     validate_tool_result_references,
@@ -142,13 +145,20 @@ pub(crate) fn apply_default_kwargs_for_responses(
 ) -> (Option<bool>, Option<Map<String, Value>>) {
     let extra =
         merge_chat_template_kwargs(defaults, None, explicit_et.is_some(), has_explicit_effort);
-    let et = explicit_et.or_else(|| {
-        extra
-            .as_ref()
-            .and_then(|m| m.get("enable_thinking"))
-            .and_then(Value::as_bool)
-    });
+    let et = explicit_et.or_else(|| resolve_enable_thinking_from_kwargs(extra.as_ref()));
     (et, extra)
+}
+
+pub(crate) fn server_error(guard: ActiveRequestGuard, msg: String) -> Response {
+    guard.finish_err();
+    openai_error(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_ERR_TYPE, msg)
+}
+
+pub(crate) fn chat_prompt_error(guard: ActiveRequestGuard, err: ChatPromptError) -> Response {
+    match err {
+        ChatPromptError::Request(msg) => super::bad_request(guard, msg),
+        ChatPromptError::Server(msg) => server_error(guard, msg),
+    }
 }
 
 pub(crate) fn openai_error(
@@ -288,14 +298,40 @@ pub(crate) struct PreparedChatPrompt {
     pub parse_tools: bool,
     pub parse_reasoning: bool,
     pub implicit_thinking: bool,
+    pub enable_thinking: Option<bool>,
+    pub reasoning_effort: Option<String>,
+    pub chat_template_kwargs: Option<Map<String, Value>>,
     pub request_bounds: vision_input::VisionPixelBounds,
 }
 
-pub(super) struct EncodedChatPrompt {
-    pub prompt_tokens: Vec<i32>,
-    pub vision_images: Vec<VisionImageInput>,
-    pub mrope_positions: Option<Vec<[i32; 3]>>,
-    pub mrope_position_delta: i32,
+impl PreparedChatPrompt {
+    pub fn chat(&self) -> RenderedChat<'_> {
+        RenderedChat {
+            messages: &self.tmpl_msgs,
+            rendered: &self.rendered,
+            request_bounds: self.request_bounds,
+        }
+    }
+
+    /// The prompt of this request, with its turn start.
+    pub async fn encode(
+        &self,
+        state: &ServeState,
+        span: &ActiveRequestSpan,
+    ) -> Result<(EncodedChatPrompt, Option<TurnStart>), ChatPromptError> {
+        encode_chat_request(state, span, &self.chat(), &self.render_options()).await
+    }
+
+    /// The options a generation prompt was rendered with.
+    pub fn render_options(&self) -> RenderOptions<'_> {
+        RenderOptions {
+            add_generation_prompt: true,
+            enable_thinking: self.enable_thinking,
+            reasoning_effort: self.reasoning_effort.as_deref(),
+            tools: self.tool_choice.template_tools(self.tools.as_deref()),
+            extra_kwargs: self.chat_template_kwargs.as_ref(),
+        }
+    }
 }
 
 pub(crate) fn prepare_chat_prompt(
@@ -379,57 +415,14 @@ pub(crate) fn prepare_chat_prompt(
         parse_tools,
         parse_reasoning,
         implicit_thinking,
+        enable_thinking,
+        reasoning_effort: input.reasoning_effort,
+        chat_template_kwargs: input.chat_template_kwargs,
         request_bounds: vision_input::VisionPixelBounds {
             min_pixels: input.min_pixels,
             max_pixels: input.max_pixels,
         },
     })
-}
-
-pub(super) async fn encode_chat_prompt(
-    state: &ServeState,
-    span: &ActiveRequestSpan,
-    tmpl_msgs: &[TemplateMessage],
-    rendered: &RenderedPrompt,
-    request_bounds: vision_input::VisionPixelBounds,
-) -> Result<EncodedChatPrompt, String> {
-    if vision_input::has_media(tmpl_msgs) {
-        let t_media = Instant::now();
-        let media_parts = vision_input::collect_message_media_ordered(
-            tmpl_msgs,
-            rendered.message_order.as_deref(),
-        );
-        let p = vision_input::prepare_media_prompt_async(
-            state,
-            &media_parts,
-            &rendered.text,
-            request_bounds,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        span.record_vision_decode(t_media.elapsed());
-        Ok(EncodedChatPrompt {
-            prompt_tokens: p.prompt_tokens,
-            vision_images: p.vision_images,
-            mrope_positions: (!p.mrope_positions.is_empty()).then_some(p.mrope_positions),
-            mrope_position_delta: p.mrope_position_delta,
-        })
-    } else {
-        let t_tok = Instant::now();
-        let prompt_tokens = vision_input::vision_expand::encode_rendered_text_safe(
-            &state.engine,
-            &rendered.text,
-            true,
-        )
-        .map_err(|e| e.to_string())?;
-        span.record_tokenize(t_tok.elapsed());
-        Ok(EncodedChatPrompt {
-            prompt_tokens,
-            vision_images: Vec::new(),
-            mrope_positions: None,
-            mrope_position_delta: 0,
-        })
-    }
 }
 
 pub async fn tokenize_handler(
@@ -451,6 +444,12 @@ pub async fn tokenize_handler(
             }
         }
         (None, Some(msgs)) => {
+            let (enable_thinking, _thinking_budget) =
+                crate::sampling_defaults::resolve_openai_thinking_controls(
+                    req.enable_thinking,
+                    req.thinking_token_budget,
+                    req.thinking.as_ref(),
+                );
             let prepared = match prepare_chat_prompt(
                 &state.chat_renderer,
                 state.parser_family,
@@ -460,12 +459,12 @@ pub async fn tokenize_handler(
                     tool_choice: req.tool_choice,
                     parallel_tool_calls: req.parallel_tool_calls,
                     response_format: req.response_format,
-                    enable_thinking: req.enable_thinking,
+                    enable_thinking,
                     reasoning_effort: req.reasoning_effort.clone(),
                     chat_template_kwargs: merge_chat_template_kwargs(
                         state.ops.config.default_chat_template_kwargs.as_ref(),
                         req.chat_template_kwargs,
-                        req.enable_thinking.is_some(),
+                        enable_thinking.is_some(),
                         req.reasoning_effort.is_some(),
                     ),
                     add_generation_prompt: req.add_generation_prompt.unwrap_or(true),
@@ -476,15 +475,7 @@ pub async fn tokenize_handler(
                 Ok(p) => p,
                 Err(err) => return bad_request(guard, err),
             };
-            match encode_chat_prompt(
-                &state,
-                &span,
-                &prepared.tmpl_msgs,
-                &prepared.rendered,
-                prepared.request_bounds,
-            )
-            .await
-            {
+            match encode_chat_prompt(&state, &span, &prepared.chat()).await {
                 Ok(e) => e.prompt_tokens,
                 Err(err) => return bad_request(guard, err),
             }
@@ -496,7 +487,7 @@ pub async fn tokenize_handler(
     let token_strs = req.return_token_strs.unwrap_or(false).then(|| {
         tokens
             .iter()
-            .map(|&id| state.engine.decode(&[id]).unwrap_or_default())
+            .map(|&id| state.engine.decode_raw(&[id]).unwrap_or_default())
             .collect()
     });
 
@@ -510,6 +501,31 @@ pub async fn tokenize_handler(
     Json(resp).into_response()
 }
 
+pub(crate) fn resolve_enable_thinking_from_kwargs(
+    kwargs: Option<&Map<String, Value>>,
+) -> Option<bool> {
+    let m = kwargs?;
+    if let Some(mode) = m.get("thinking_mode").and_then(Value::as_str) {
+        let trimmed = mode.trim();
+        if !trimmed.is_empty() {
+            return Some(!trimmed.eq_ignore_ascii_case("chat"));
+        }
+    }
+    if let Some(b) = m.get("thinking").and_then(Value::as_bool) {
+        return Some(b);
+    }
+    if let Some(b) = m.get("enable_thinking").and_then(Value::as_bool) {
+        return Some(b);
+    }
+    if let Some(eff) = m.get("reasoning_effort").and_then(Value::as_str) {
+        let trimmed = eff.trim();
+        if !trimmed.is_empty() {
+            return Some(!crate::chat_template::turns_thinking_off(trimmed));
+        }
+    }
+    None
+}
+
 fn resolve_enable_thinking(
     explicit: Option<bool>,
     reasoning_effort: Option<&str>,
@@ -521,9 +537,7 @@ fn resolve_enable_thinking(
     if let Some(eff) = reasoning_effort {
         return Some(!crate::chat_template::turns_thinking_off(eff));
     }
-    kwargs
-        .and_then(|m| m.get("enable_thinking"))
-        .and_then(Value::as_bool)
+    resolve_enable_thinking_from_kwargs(kwargs)
 }
 
 /// How a request's output carries reasoning, shared by the chat, Anthropic and Responses paths.

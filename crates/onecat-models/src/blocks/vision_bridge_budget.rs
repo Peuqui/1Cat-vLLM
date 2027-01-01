@@ -76,6 +76,7 @@ mod tests {
     /// Bytes of an encode of `merged` tokens in the Qwen4-VL tower.
     fn qwen4_vl_encode_bytes(gated_blocks: bool) -> impl Fn(usize) -> usize {
         let dims = VisionWorkspaceDims {
+            fetched_block_bytes: 0,
             hidden_size: 1152,
             intermediate_size: 4304,
             head_dim: 72,
