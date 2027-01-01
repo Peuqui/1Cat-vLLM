@@ -67,10 +67,18 @@ impl PpCoordinator {
         has_mask_provider: &[bool],
         req_base_seeds: &[u64],
     ) -> Result<PpStepResult> {
-        self.run_unless_failed(|coord| coord.run_step_multi(step, allow_spec))
+        self.run_unless_failed(|coord| {
+            coord.run_step_multi(step, allow_spec, has_mask_provider, req_base_seeds)
+        })
     }
 
-    fn run_step_multi(&mut self, step: Arc<PpStepWire>, allow_spec: bool) -> Result<PpStepResult> {
+    fn run_step_multi(
+        &mut self,
+        step: Arc<PpStepWire>,
+        allow_spec: bool,
+        has_mask_provider: &[bool],
+        req_base_seeds: &[u64],
+    ) -> Result<PpStepResult> {
         // Observe KV/MLA block allocations, prefix hits, and evictions on Stage 0 (piggybacked
         // onto outgoing `PpWireFrame` with ZERO extra network RTT).
         self.record_radix_step(&step);
