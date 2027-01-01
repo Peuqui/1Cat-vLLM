@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20405;
+pub const ONECAT_ABI_VERSION: u32 = 20407;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -546,6 +546,7 @@ pub struct OnecatGemmFp16Desc {
     pub beta: f32,
     pub out_fp32: bool,
     pub accumulate_fp32: bool,
+    pub row_invariant: bool,
 }
 
 impl Default for OnecatGemmFp16Desc {
@@ -562,6 +563,7 @@ impl Default for OnecatGemmFp16Desc {
             beta: 0.0,
             out_fp32: false,
             accumulate_fp32: false,
+            row_invariant: false,
         }
     }
 }
@@ -2106,6 +2108,58 @@ impl Default for OnecatSpecGemmWmmaDesc {
             inv_input_scale: 1.0,
         }
     }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatSpecTreeDesc {
+    pub scores: *const f32,
+    pub candidate_ids: *const i32,
+    pub out_ids: *mut i32,
+    pub out_sees: *mut u32,
+    pub out_order: *mut i32,
+    pub out_chance: *mut f32,
+    pub batch_size: i32,
+    pub steps: i32,
+    pub top_k: i32,
+    pub score_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatSpecTreeRowsDesc {
+    pub chain_ids: *const i32,
+    pub tree_ids: *const i32,
+    pub tree_sees: *const u32,
+    pub take_tree: *const i32,
+    pub tokens: *mut i32,
+    pub positions: *mut i32,
+    pub rope_positions: *mut i32,
+    pub row_sees: *mut u32,
+    pub num_seqs: i32,
+    pub k: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatKvMoveLayer {
+    pub k: *mut c_void,
+    pub v: *mut c_void,
+    pub k_scales: *mut f32,
+    pub v_scales: *mut f32,
+    pub token_bytes: i32,
+    pub scales: i32,
+    pub list: i32,
+    pub reserved: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatKvMoveDesc {
+    pub layers: *const OnecatKvMoveLayer,
+    pub pairs: *const i32,
+    pub num_layers: i32,
+    pub moves: i32,
 }
 
 #[repr(C)]
@@ -3714,6 +3768,14 @@ pub struct OnecatMoeMxfp4LatentDesc {
     pub out_expert_ids: *mut i32,
     pub out_expert_weights: *mut f32,
     pub routed_scale: f32,
+    pub trellis_codebooks: *const c_void,
+    pub trellis_rate_id: i32,
+    pub trellis_words_per_sg: i32,
+    pub trellis_w2_bit_offset: i32,
+    pub trellis_inter_gathered: *const c_void,
+    pub trellis_phase: i32,
+    pub trellis_tp_rank: i32,
+    pub trellis_tp_size: i32,
 }
 
 impl Default for OnecatMoeMxfp4LatentDesc {
@@ -3745,6 +3807,50 @@ impl Default for OnecatMoeMxfp4LatentDesc {
             out_expert_ids: std::ptr::null_mut(),
             out_expert_weights: std::ptr::null_mut(),
             routed_scale: 0.0,
+            trellis_codebooks: std::ptr::null(),
+            trellis_rate_id: 0,
+            trellis_words_per_sg: 0,
+            trellis_w2_bit_offset: 0,
+            trellis_inter_gathered: std::ptr::null(),
+            trellis_phase: 0,
+            trellis_tp_rank: 0,
+            trellis_tp_size: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeTrellisPrepackDesc {
+    pub raw_w1_codes: *const c_void,
+    pub raw_w1_scales: *const c_void,
+    pub raw_w2_codes: *const c_void,
+    pub raw_w2_scales: *const c_void,
+    pub dst_w1_codes: *mut c_void,
+    pub dst_w1_scales: *mut c_void,
+    pub dst_w2_codes: *mut c_void,
+    pub dst_w2_scales: *mut c_void,
+    pub num_experts: i32,
+    pub hidden_size: i32,
+    pub intermediate_size: i32,
+    pub rate_id: i32,
+}
+
+impl Default for OnecatMoeTrellisPrepackDesc {
+    fn default() -> Self {
+        Self {
+            raw_w1_codes: std::ptr::null(),
+            raw_w1_scales: std::ptr::null(),
+            raw_w2_codes: std::ptr::null(),
+            raw_w2_scales: std::ptr::null(),
+            dst_w1_codes: std::ptr::null_mut(),
+            dst_w1_scales: std::ptr::null_mut(),
+            dst_w2_codes: std::ptr::null_mut(),
+            dst_w2_scales: std::ptr::null_mut(),
+            num_experts: 0,
+            hidden_size: 0,
+            intermediate_size: 0,
+            rate_id: 0,
         }
     }
 }
@@ -7918,6 +8024,13 @@ crate::onecat_ffi_dispatch! {
         gate: *const c_void,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_spec_tree_attention(
+        sess: OnecatSession,
+        desc: *const OnecatPagedAttnDesc,
+        gate: *const c_void,
+        row_sees: *const u32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_qsa_index_score(
         sess: OnecatSession,
         desc: *const OnecatQsaScorerDesc,
@@ -8557,6 +8670,10 @@ crate::onecat_ffi_dispatch! {
         desc: *const OnecatMoeMxfp4LatentDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_moe_trellis_qpn_prepack(
+        desc: *const OnecatMoeTrellisPrepackDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
 
     // --- ops_ssm.h ---
     pub fn onecat_gdn_forward(
@@ -8727,6 +8844,18 @@ crate::onecat_ffi_dispatch! {
     ) -> OnecatStatus;
     pub fn onecat_mtp_commit_sync(
         desc: *const OnecatMtpCommitSyncDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_spec_selector_tree(
+        desc: *const OnecatSpecTreeDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_spec_tree_rows(
+        desc: *const OnecatSpecTreeRowsDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_kv_move_tokens(
+        desc: *const OnecatKvMoveDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_spec_scatter_draft_tokens(
