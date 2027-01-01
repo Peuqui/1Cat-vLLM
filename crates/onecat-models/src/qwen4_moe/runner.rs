@@ -5,7 +5,7 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{
     Comm, DeviceMutPtr, Event, GraphCache, HostMutPtr, HostPtr, OnecatStream, Session,
@@ -27,7 +27,7 @@ impl ModelRunner for Qwen4MoeRank {
         input: &StepInput,
         stream: OnecatStream,
     ) -> Result<()> {
-        self.split.take();
+        self.split.clear();
         self.step_io.validate_step(input)?;
         self.vision.clear_pending();
         self.shared.gdn_pool.reclaim_abandoned_verify_round_shared();
@@ -364,6 +364,10 @@ impl ModelRunner for Qwen4MoeRank {
         self.l1_hot_kv_blocks_impl()
     }
 
+    fn active_kv_host_bytes(&self) -> usize {
+        self.active_kv_host_bytes_impl()
+    }
+
     fn usable_gdn_slots(&self) -> usize {
         self.shared.gdn_pool.usable_slots
     }
@@ -387,14 +391,8 @@ impl ModelRunner for Qwen4MoeRank {
             && self.mtp.is_none()
     }
 
-    fn plan_split_save(
-        &mut self,
-        slots: [i32; 2],
-        rows: i32,
-        input: &StepInput,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        self.plan_split_save_impl(slots, rows, input, stream)
+    fn plan_split_saves(&mut self, saves: &[(i32, i32, i32)], input: &StepInput) -> Result<()> {
+        self.plan_split_saves_impl(saves, input)
     }
 
     fn release_gdn_slots(&mut self, slots: &[i32]) {
@@ -742,5 +740,34 @@ impl ModelRunner for Qwen4MoeRank {
             max_chunk_tokens,
             stream,
         )?)))
+    }
+}
+
+impl Qwen4MoeRank {
+    /// Moves the [T, H, W] positions of the step's tokens `rows` to the rows `0..`,
+    /// where a pass over just those tokens reads them.
+    pub(super) fn compact_mrope_positions(
+        &mut self,
+        input: &StepInput,
+        rows: impl Iterator<Item = usize>,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let Some(mrope) = input.mrope_positions.as_deref() else {
+            return Ok(());
+        };
+        if !self.step_io.has_active_mrope {
+            return Ok(());
+        }
+        let picked = rows
+            .map(|row| mrope.get(row).copied())
+            .collect::<Option<Vec<_>>>()
+            .context("M-RoPE positions shorter than the step")?
+            .concat();
+        self.step_io
+            .d_mrope_positions
+            .as_ref()
+            .context("M-RoPE step without a position buffer")?
+            .copy_from_host_slice(&picked, stream)?;
+        Ok(())
     }
 }
