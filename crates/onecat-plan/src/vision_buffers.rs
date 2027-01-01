@@ -70,6 +70,9 @@ pub struct VisionBuffers<T> {
     /// the encode's output when they hold the batch, copies of the step's rows otherwise.
     pub step_embeds: T,
     pub vision_positions: T,
+    /// The block that runs, when the ranks keep one copy of the encoder's blocks together:
+    /// empty when every block lies on this GPU.
+    pub fetched_block: T,
 }
 
 /// Dequantization workspaces of a tower, in bytes. The blocks and the projector never run
@@ -137,6 +140,7 @@ vision_fields!(
     vision_embeds,
     step_embeds,
     vision_positions,
+    fetched_block,
 );
 
 impl VisionBufferBytes {
@@ -174,6 +178,9 @@ pub struct VisionWorkspaceDims {
     /// Patches that the equal shares of a batch split over the ranks of a group can add to it, at
     /// most: what the ranks exchange is padded by them.
     pub split_slack_rows: usize,
+    /// Bytes to which one block is fetched before it runs, when the ranks keep one copy of the
+    /// blocks together; 0 when every block lies on this GPU.
+    pub fetched_block_bytes: usize,
 }
 
 impl VisionWorkspaceDims {
@@ -259,6 +266,7 @@ impl VisionWorkspaceDims {
             vision_embeds: gathered_merged * self.text_hidden_size * 2,
             step_embeds: step_rows * self.text_hidden_size * 2,
             vision_positions: step_rows * 4,
+            fetched_block: self.fetched_block_bytes,
         }
     }
 }

@@ -22,6 +22,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceMutPtr, DevicePtr, DeviceView, OnecatStream, Session};
 use onecat_plan::{VisionBufferBytes, VisionBuffers, VisionWorkspaceDims};
 
+use crate::tower::VisionTower;
 use crate::tower_split::SPLIT_SLACK_ROWS;
 use crate::tower_types::{VisionMlpWeights, VisionTowerConfig, VisionTowerWeights};
 
@@ -105,6 +106,8 @@ impl VisionTowerConfig {
             has_pos_embed: weights.pos_embed.is_some(),
             qk_norm: weights.blocks.iter().any(|b| b.qk_norm.is_some()),
             split_slack_rows: SPLIT_SLACK_ROWS,
+            // A property of the loaded tower, not of its shape (`VisionTower::encode_buffer_bytes`).
+            fetched_block_bytes: 0,
         }
     }
 }
@@ -140,6 +143,7 @@ impl VisionWorkspace {
                 vision_embeds: empty()?,
                 step_embeds: empty()?,
                 vision_positions: empty()?,
+                fetched_block: empty()?,
             },
             fixed: false,
         })
@@ -202,23 +206,16 @@ impl VisionWorkspace {
 
     /// Makes the encode's buffers hold a batch of `num_patches` patches in `num_images` images
     /// whose output goes to `target`. The rows a step copies are sized by `ensure_step_rows`.
-    #[allow(clippy::too_many_arguments)]
     pub fn ensure_capacity(
         &mut self,
         sess: &Session,
-        cfg: &VisionTowerConfig,
-        weights: &VisionTowerWeights,
+        tower: &VisionTower,
         num_patches: usize,
         num_images: usize,
         target: EncodeTarget,
         stream: OnecatStream,
     ) -> Result<()> {
-        let mut needed = cfg.workspace_dims(weights).buffer_bytes(
-            num_patches,
-            num_images,
-            0,
-            weights.dequant_bytes(),
-        );
+        let mut needed = tower.encode_buffer_bytes(num_patches, num_images);
         if target == EncodeTarget::StepRows {
             // The output is written into the step's rows: the encode's own buffer is not used.
             needed.step_embeds = std::mem::take(&mut needed.vision_embeds);
