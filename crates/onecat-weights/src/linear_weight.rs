@@ -613,6 +613,7 @@ impl LinearWeight {
                     block_n,
                     block_k,
                     layout,
+                    row_invariant: false,
                 },
                 stream,
             )?,

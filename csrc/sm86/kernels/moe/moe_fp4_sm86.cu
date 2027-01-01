@@ -11,6 +11,7 @@
 #include "kernels/common/core_common.cuh"
 #include "kernels/gemm/nvfp4_common.cuh"
 #include "runtime/internal.hpp"
+#include "runtime/row_invariant.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -760,6 +761,9 @@ extern "C" OnecatStatus onecat_moe_nvfp4_grouped_forward(
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->num_tokens == 0) return ONECAT_OK;
+  if (desc->row_invariant) {
+    return onecat::detail::row_invariant_unserved("onecat_moe_nvfp4_grouped_forward");
+  }
   onecat::detail::ScopedDevice dg(resolve_device(sess, stream));
   if (dg.err != cudaSuccess) {
     return onecat::detail::check_cuda(dg.err, "moe_nvfp4_grouped");

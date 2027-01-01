@@ -167,6 +167,7 @@ onecat_add_test_if_exists(test_dflash_ar_conv "tests/test_dflash_ar_conv")
 onecat_add_test_if_exists(test_fp8_mx32 "tests/test_fp8_mx32")
 onecat_add_test_if_exists(test_fp16_row_invariant
   "tests/test_fp16_row_invariant")
+onecat_add_test_if_exists(test_row_invariant "../core/tests/test_row_invariant")
 onecat_add_test_if_exists(test_gemm_load_code "tests/test_gemm_load_code")
 onecat_add_test_if_exists(test_gemm_head_batched_skinny "../core/tests/test_gemm_head_batched_skinny")
 onecat_add_test_if_exists(test_pooled_key_head_batched "../core/tests/test_pooled_key_head_batched")
