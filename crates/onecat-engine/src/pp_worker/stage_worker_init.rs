@@ -118,6 +118,7 @@ fn load_stage_runner<R: PipelineStage>(
         repack_qpn2: config.repack_qpn2_on_load,
         strict_plan: config.strict_plan,
         releasable: |_| false,
+        shareable: |_| false,
     };
     // The stages plan from total VRAM alone, so each one proves here, before its weights fill the
     // card, that its own card has free what the stage cannot run without.

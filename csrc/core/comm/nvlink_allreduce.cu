@@ -5,6 +5,7 @@
 #include "comm/nvlink_comm_common.cuh"
 #include "comm/rs_ag_order.cuh"
 #include "comm/nvlink_allreduce_bulk.cuh"
+#include "comm/nvlink_allreduce_bulk_tp8.cuh"
 
 namespace onecat::comm {
 
@@ -785,7 +786,7 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
 
   if (comm->has_nvlink_p2p && g.all_p2p && (W == 2 || W == 4) && ptrs_vec16 &&
       (total_bytes & 15u) == 0u && (total_bytes >> 4) <= kLlArMaxPayloadU4 &&
-      stream_sms * 4 >= kLlArBlocks) {
+      stream_sms * kLlMinBlocksPerSm >= kLlArBlocks) {
     const int npack = static_cast<int>(total_bytes >> 4);
     const auto* in_v = static_cast<const uint4*>(send_buf);
     auto* out_v = static_cast<uint4*>(recv_buf);
@@ -877,6 +878,58 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
     return ONECAT_OK;
   }
 
+  if (g.all_p2p && comm->has_nvlink_p2p && W == 8 && ptrs_vec16 &&
+      ((dtype == ONECAT_DTYPE_FP16 && (count & 63u) == 0u && count >= 1048576u) ||
+       (dtype == ONECAT_DTYPE_FP32 && (count & 31u) == 0u && count >= 524288u))) {
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    const bool is_capturing =
+        (cudaStreamIsCapturing(cu_stream, &cap_st) == cudaSuccess &&
+         cap_st != cudaStreamCaptureStatusNone);
+    const void* p0[kMaxP2PRanks] = {};
+    void* p1[kMaxP2PRanks] = {};
+    void* p2[kMaxP2PRanks] = {};
+    bool direct_out = false;
+    if (!is_capturing &&
+        p2p_exchange_3ptrs(comm, nullptr, recv_buf, nullptr, p0, p1, p2)) {
+      direct_out = true;
+      for (int r = 0; r < 8; ++r) {
+        if (p1[r] == nullptr) {
+          direct_out = false;
+          break;
+        }
+      }
+    }
+    if (direct_out) {
+      constexpr size_t kMaxSliceU4_8 =
+          (((kStageSlotBytes / sizeof(uint4)) - 2u) / 7u) & ~size_t(7u);
+      const size_t total_per_rank =
+          (dtype == ONECAT_DTYPE_FP16) ? (count >> 6) : (count >> 5);
+      size_t num_chunks = (total_per_rank + kMaxSliceU4_8 - 1u) / kMaxSliceU4_8;
+      size_t step_u4 = (total_per_rank + num_chunks - 1u) / num_chunks;
+      if (num_chunks > 1u) {
+        step_u4 = std::min<size_t>(kMaxSliceU4_8, (step_u4 + 7u) & ~size_t(7u));
+      } else {
+        step_u4 = std::min<size_t>(kMaxSliceU4_8, step_u4);
+      }
+      const int blocks = std::max<int>(1, std::min<int>(64, stream_sms));
+      PeerDst8 pd{};
+      for (int r = 0; r < 8; ++r) pd.p[r] = static_cast<uint4*>(p1[r]);
+      const auto* src_u4 = static_cast<const uint4*>(send_buf);
+      auto* dst_u4 = static_cast<uint4*>(recv_buf);
+      if (dtype == ONECAT_DTYPE_FP16) {
+        p2p_allreduce_rs_ag_pipe8_direct_kernel<true>
+            <<<blocks, kThreadsPerBlock, 0, cu_stream>>>(
+                tbl, src_u4, dst_u4, pd, total_per_rank, step_u4, self);
+      } else {
+        p2p_allreduce_rs_ag_pipe8_direct_kernel<false>
+            <<<blocks, kThreadsPerBlock, 0, cu_stream>>>(
+                tbl, src_u4, dst_u4, pd, total_per_rank, step_u4, self);
+      }
+      ONECAT_CUDA_CHECK(cudaGetLastError());
+      return ONECAT_OK;
+    }
+  }
+
   if (dtype == ONECAT_DTYPE_FP16) {
     const size_t slice_elems = std::min<size_t>(count, kStageSlotBytes / sizeof(__half)) / static_cast<size_t>(W);
     const int blocks = choose_ar_blocks_for_sms(slice_elems, ptrs_vec16 ? 8 : 1, stream_sms);
@@ -922,7 +975,10 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
       (((reinterpret_cast<uintptr_t>(send_buf) |
          reinterpret_cast<uintptr_t>(recv_buf)) &
         15u) == 0u);
-  if (g.has_device_comm() &&
+  bool peer_copy = false;
+  const auto route = p2p_slice_copy_route(comm, slice_bytes, stream, &peer_copy);
+  if (route != ONECAT_OK) return route;
+  if (!peer_copy && g.has_device_comm() &&
       (slice_bytes <= kStageSlotBytes ||
        ((slice_bytes & 15u) == 0u && ptrs_a16))) {
     int32_t stream_sms = 0;
@@ -938,7 +994,7 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
         (dtype == ONECAT_DTYPE_FP16 || dtype == ONECAT_DTYPE_FP32) &&
         ptrs_a16 && (slice_bytes & 15u) == 0u &&
         (slice_bytes >> 4) <= kLlArMaxPayloadU4 &&
-        stream_sms * 4 >= kLlArBlocks) {
+        stream_sms * kLlMinBlocksPerSm >= kLlArBlocks) {
       const int npack = static_cast<int>(slice_bytes >> 4);
       const auto* iv = static_cast<const uint4*>(send_buf);
       auto* ov = static_cast<uint4*>(recv_buf);
@@ -997,29 +1053,7 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
         p2p_bridge8_all_gather(comm, send_buf, recv_buf, slice_bytes, stream);
     if (bst != ONECAT_ERR_UNSUPPORTED) return bst;
   }
-  uint64_t ggen = 0;
-  if (!g.gather_barrier.arrive_and_wait(W, &ggen)) return ONECAT_ERR_COMM;
-  const int ev_slot = static_cast<int>(ggen & 1u);
-  g.gather_send_ptrs[self] = send_buf;
-  ONECAT_CUDA_CHECK(cudaEventRecord(g.gather_ready_ev[ev_slot][self], cu_stream));
-  if (!g.gather_barrier.arrive_and_wait(W)) return ONECAT_ERR_COMM;
-  uint8_t* dst_base = static_cast<uint8_t*>(recv_buf);
-  for (int32_t p = 0; p < W; ++p) {
-    uint8_t* dst_slice = dst_base + static_cast<size_t>(p) * slice_bytes;
-    if (p == self) {
-      if (dst_slice != send_buf)
-        ONECAT_CUDA_CHECK(cudaMemcpyAsync(dst_slice, send_buf, slice_bytes, cudaMemcpyDeviceToDevice, cu_stream));
-    } else {
-      ONECAT_CUDA_CHECK(cudaStreamWaitEvent(cu_stream, g.gather_ready_ev[ev_slot][p], 0));
-      ONECAT_CUDA_CHECK(cudaMemcpyPeerAsync(dst_slice, comm->device_id, g.gather_send_ptrs[p],
-                                            g.device_ids[p], slice_bytes, cu_stream));
-    }
-  }
-  ONECAT_CUDA_CHECK(cudaEventRecord(g.gather_done_ev[ev_slot][self], cu_stream));
-  if (!g.gather_barrier.arrive_and_wait(W)) return ONECAT_ERR_COMM;
-  for (int32_t p = 0; p < W; ++p)
-    if (p != self) ONECAT_CUDA_CHECK(cudaStreamWaitEvent(cu_stream, g.gather_done_ev[ev_slot][p], 0));
-  return ONECAT_OK;
+  return p2p_copy_slices(comm, send_buf, recv_buf, slice_bytes, /*src_offset=*/0, stream);
 }
 
 void preload_comm_allreduce_module(int world_size) {
@@ -1061,6 +1095,10 @@ void preload_comm_allreduce_module(int world_size) {
     (void)cudaFuncGetAttributes(&attr, p2p_moe_route_sum_cta_dual_pipe4_kernel);
   } else if (world_size == 8) {
     touch.template operator()<8>();
+    (void)cudaFuncGetAttributes(&attr, p2p_allreduce_rs_ag_pipe8_direct_kernel<true>);
+    (void)cudaFuncGetAttributes(&attr, p2p_allreduce_rs_ag_pipe8_direct_kernel<false>);
+    (void)cudaFuncGetAttributes(&attr, p2p_moe_route_sum_rs_ag_fp32_pipe8_direct_kernel<6>);
+    (void)cudaFuncGetAttributes(&attr, p2p_moe_route_sum_rs_ag_fp32_pipe8_direct_kernel<0>);
   } else {
     touch.template operator()<0>();
   }
@@ -1085,7 +1123,7 @@ OnecatStatus p2p_moe_route_sum_allreduce_fp32(
   }
   if (comm->backend != CommBackend::LOCAL_P2P || !comm->p2p_group ||
       !comm->p2p_group->all_p2p || !comm->has_nvlink_p2p ||
-      comm->p2p_group->world_size != 4) {
+      (comm->p2p_group->world_size != 4 && comm->p2p_group->world_size != 8)) {
     return ONECAT_ERR_UNSUPPORTED;
   }
   if ((hidden_size & 3) != 0) {
@@ -1099,9 +1137,10 @@ OnecatStatus p2p_moe_route_sum_allreduce_fp32(
     return ONECAT_ERR_UNSUPPORTED;
   }
 
+  const int32_t W = comm->p2p_group->world_size;
   const int32_t h4 = hidden_size >> 2;
-  constexpr size_t kMaxSliceU4 =
-      ((kStageSlotBytes / sizeof(uint4)) - 2u) / 3u;
+  const size_t kMaxSliceU4 =
+      ((kStageSlotBytes / sizeof(uint4)) - 2u) / static_cast<size_t>(W - 1);
   if (static_cast<size_t>(h4) > kMaxSliceU4) {
     return ONECAT_ERR_UNSUPPORTED;
   }
@@ -1126,10 +1165,55 @@ OnecatStatus p2p_moe_route_sum_allreduce_fp32(
   void* p2[kMaxP2PRanks] = {};
   // Exchanged at every call, as in the all-gather above.
   if (!is_capturing &&
-      p2p_exchange_3ptrs(comm, nullptr, out_fp32, nullptr, p0, p1, p2) &&
-      p1[0] != nullptr && p1[1] != nullptr && p1[2] != nullptr &&
-      p1[3] != nullptr) {
+      p2p_exchange_3ptrs(comm, nullptr, out_fp32, nullptr, p0, p1, p2)) {
     direct_out = true;
+    for (int r = 0; r < W; ++r) {
+      if (p1[r] == nullptr) {
+        direct_out = false;
+        break;
+      }
+    }
+  }
+  if (W == 8) {
+    if (!direct_out) {
+      return ONECAT_ERR_UNSUPPORTED;
+    }
+    const int32_t max_tok_per_rank = (num_tokens + 7) / 8;
+    const int32_t max_step_tok = static_cast<int32_t>(std::min<size_t>(
+        static_cast<size_t>(max_tok_per_rank),
+        kMaxSliceU4 / static_cast<size_t>(h4)));
+    const int32_t num_chunks =
+        (max_tok_per_rank + max_step_tok - 1) / max_step_tok;
+    const int32_t step_tok = std::min<int32_t>(
+        max_step_tok, (max_tok_per_rank + num_chunks - 1) / num_chunks);
+    const int32_t num_col_tiles =
+        (h4 + kMoePipeWarpCols - 1) / kMoePipeWarpCols;
+    const size_t chunk_warps =
+        static_cast<size_t>(step_tok) * static_cast<size_t>(num_col_tiles);
+    const int32_t needed_blocks = static_cast<int32_t>((chunk_warps + 7u) / 8u);
+    const int blocks = std::max<int>(
+        1, std::min<int>(needed_blocks,
+                         std::min<int>(kMaxBarrierBlocks, stream_sms * 2)));
+    auto& g = *comm->p2p_group;
+    const P2PDevTable* tbl = g.dev_tables[comm->rank];
+    const auto* down_u2 = static_cast<const uint2*>(down_slots_fp16);
+    const auto* shared_u2 = static_cast<const uint2*>(shared_out_fp16);
+    auto* out_v = reinterpret_cast<uint4*>(out_fp32);
+    PeerDst8 pd{};
+    for (int r = 0; r < 8; ++r) pd.p[r] = static_cast<uint4*>(p1[r]);
+    if (top_k == 6) {
+      p2p_moe_route_sum_rs_ag_fp32_pipe8_direct_kernel<6>
+          <<<blocks, kThreadsPerBlock, 0, cu_stream>>>(
+              tbl, down_u2, inv_perm, shared_u2, out_v, pd, num_tokens, h4, 6,
+              step_tok, num_col_tiles, comm->rank);
+    } else {
+      p2p_moe_route_sum_rs_ag_fp32_pipe8_direct_kernel<0>
+          <<<blocks, kThreadsPerBlock, 0, cu_stream>>>(
+              tbl, down_u2, inv_perm, shared_u2, out_v, pd, num_tokens, h4,
+              top_k, step_tok, num_col_tiles, comm->rank);
+    }
+    ONECAT_CUDA_CHECK(cudaGetLastError());
+    return ONECAT_OK;
   }
 
   const int32_t max_tok_per_rank = (num_tokens + 3) / 4;
