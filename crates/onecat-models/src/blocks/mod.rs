@@ -11,6 +11,7 @@ pub mod dflash2;
 mod draft_ticket;
 #[cfg(test)]
 mod draft_ticket_tests;
+pub mod draft_tree;
 pub mod embed_pool;
 pub mod gdn_pool;
 pub mod graph_runner;
