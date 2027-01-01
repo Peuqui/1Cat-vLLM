@@ -9,7 +9,7 @@ use onecat_ops::{DevicePtr, DeviceView};
 use onecat_plan::MlpScratchSlots;
 use onecat_weights::{LinearWeight, WeightArena};
 
-use super::Glm5Exec;
+use super::{Glm5Exec, row_invariant};
 use crate::blocks::bind::bind_linear;
 use crate::blocks::scratch_arena::ScratchArena;
 
@@ -84,13 +84,14 @@ impl Glm5GatedMlp {
                 scratch.max_tokens
             );
         }
-        self.gate_up.forward(
+        self.gate_up.forward_rows(
             sess,
             x.as_ptr(),
             scratch.gate_up.as_mut_ptr(),
             num_tokens,
             workspace.ptr().as_mut_ptr(),
             workspace.bytes(),
+            row_invariant(num_tokens),
             stream,
         )?;
         ops_norm::silu_and_mul_fp16(
@@ -101,13 +102,14 @@ impl Glm5GatedMlp {
             self.swiglu_limit,
             stream,
         )?;
-        self.down.forward(
+        self.down.forward_rows(
             sess,
             scratch.mid.as_ptr(),
             scratch.out.as_mut_ptr(),
             num_tokens,
             workspace.ptr().as_mut_ptr(),
             workspace.bytes(),
+            row_invariant(num_tokens),
             stream,
         )
     }

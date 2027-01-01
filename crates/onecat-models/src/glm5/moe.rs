@@ -198,6 +198,7 @@ impl Glm5MoeLayer {
                 top_k: spec.top_k,
                 swiglu_limit: spec.swiglu_limit,
                 shared_out: scratch.shared.out.ptr(),
+                row_invariant: row_invariant(num_tokens),
                 ..Default::default()
             },
             stream,

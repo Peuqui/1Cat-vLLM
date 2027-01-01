@@ -121,6 +121,9 @@ pub struct MoeForwardArgs {
     pub shared_out: DevicePtr,
     /// Optional `[num_tokens]` FP16 shared-expert gate logits (null => ungated add).
     pub shared_gate_logits: DevicePtr,
+    /// A row of a step of 1 to 8 tokens gets the bytes it has alone (`Nvfp4` experts only, the
+    /// call fails outside the kernel's conditions).
+    pub row_invariant: bool,
     /// Emit FP32 output (supported on FP8Block, Fp16, and Bf16; rejected elsewhere).
     pub out_fp32: bool,
     /// Prefer FP8 128x128 cuBLAS-backed prefill kernel when `block_n == 128 && block_k == 128`.
@@ -141,6 +144,7 @@ impl Default for MoeForwardArgs {
             swiglu_limit: 0.0,
             shared_out: DevicePtr::null(),
             shared_gate_logits: DevicePtr::null(),
+            row_invariant: false,
             out_fp32: false,
             prefer_fp8_block128_prefill: true,
         }
@@ -593,6 +597,7 @@ impl MoeExperts {
                     layout,
                     vec4_interleaved,
                     scale_format: nvfp4_scale_format(scales),
+                    row_invariant: args.row_invariant,
                     ..Default::default()
                 };
                 ops_moe::moe_nvfp4_grouped_forward(sess, &desc, stream)

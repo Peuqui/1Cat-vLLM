@@ -27,6 +27,7 @@ use onecat_weights::WeightArena;
 
 use super::indexer::{Int8Rows, store_int8_rows};
 use super::kv_copy::{BlockBytes, DevicePairs, copy_block_bytes};
+use super::row_invariant;
 use super::{Glm5Exec, Glm5IndexerCache, Glm5IndexerLayer, Glm5IndexerScratch, Glm5IndexerSpec};
 use crate::blocks::bind::{FP16, bind_linear, bind_tensor};
 use crate::blocks::scratch_arena::ScratchArena;
@@ -303,13 +304,14 @@ impl Glm5MlaLayer {
         )?;
         self.write_latent(scratch, cache, batch, stream)?;
         self.attend(sess, scratch, cache, batch, stream)?;
-        self.o_proj.forward(
+        self.o_proj.forward_rows(
             sess,
             scratch.o_heads.as_ptr(),
             out.as_mut_ptr(),
             num_tokens,
             workspace.ptr().as_mut_ptr(),
             workspace.bytes(),
+            row_invariant(num_tokens),
             stream,
         )
     }
@@ -345,13 +347,14 @@ impl Glm5MlaLayer {
                 stream,
             )
         };
-        self.q_a_proj.forward(
+        self.q_a_proj.forward_rows(
             sess,
             x.as_ptr(),
             scratch.q_a.as_mut_ptr(),
             num_tokens,
             ws.as_mut_ptr(),
             ws_bytes,
+            row_invariant(num_tokens),
             stream,
         )?;
         rms(
@@ -360,23 +363,25 @@ impl Glm5MlaLayer {
             &scratch.q_a_normed,
             spec.q_lora_rank,
         )?;
-        self.kv_a_proj.forward(
+        self.kv_a_proj.forward_rows(
             sess,
             x.as_ptr(),
             scratch.kv_c.as_mut_ptr(),
             num_tokens,
             ws.as_mut_ptr(),
             ws_bytes,
+            row_invariant(num_tokens),
             stream,
         )?;
         rms(&scratch.kv_c, self.kv_a_norm, &scratch.kv_c, spec.latent)?;
-        self.q_b_proj.forward(
+        self.q_b_proj.forward_rows(
             sess,
             scratch.q_a_normed.as_ptr(),
             scratch.q.as_mut_ptr(),
             num_tokens,
             ws.as_mut_ptr(),
             ws_bytes,
+            row_invariant(num_tokens),
             stream,
         )?;
         ops_linear::gemm_fp16_head_batched(

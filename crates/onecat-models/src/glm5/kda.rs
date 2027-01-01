@@ -318,13 +318,14 @@ impl Glm5KdaLayer {
             spec.rms_eps,
             stream,
         )?;
-        self.o_proj.forward(
+        self.o_proj.forward_rows(
             sess,
             scratch.normed.as_ptr(),
             out.as_mut_ptr(),
             num_tokens,
             workspace.ptr().as_mut_ptr(),
             workspace.bytes(),
+            row_invariant(num_tokens),
             stream,
         )
     }
@@ -341,13 +342,14 @@ impl Glm5KdaLayer {
         stream: OnecatStream,
     ) -> Result<()> {
         let spec = &self.spec;
-        self.in_proj_qkv.forward(
+        self.in_proj_qkv.forward_rows(
             sess,
             x.as_ptr(),
             scratch.qkv.as_mut_ptr(),
             num_tokens,
             workspace.ptr().as_mut_ptr(),
             workspace.bytes(),
+            row_invariant(num_tokens),
             stream,
         )?;
         self.in_proj_bfg_a.forward_rows(

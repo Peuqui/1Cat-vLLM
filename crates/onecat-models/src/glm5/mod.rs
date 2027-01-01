@@ -139,13 +139,12 @@ pub struct Glm5Exec<'a> {
     pub stream: OnecatStream,
 }
 
-/// Most rows of a step whose FP16 GEMMs take one route for every row count
-/// (`OnecatGemmFp16Desc::row_invariant`): a plain step of one request and its verify rounds lie
-/// within it, so a row has the same bytes in both (MTP=0 == MTP_K). The library computes such a
-/// call in groups of this many rows.
+/// Most rows of a step whose FP16 and FP8 GEMMs and expert kernels take one route for every row count
+/// (the `row_invariant` field of their descriptors): a plain step of one request and its verify rounds lie
+/// within it, so a row has the same bytes in both (MTP=0 == MTP_K).
 const ROW_INVARIANT_MAX_ROWS: i32 = 8;
 
-/// Whether the FP16 GEMMs of a step of `rows` rows are row invariant. A longer prompt chunk keeps
+/// Whether the GEMMs and expert kernels of a step of `rows` rows are row invariant. A longer prompt chunk keeps
 /// the batched kernels, which are far faster there.
 fn row_invariant(rows: i32) -> bool {
     rows <= ROW_INVARIANT_MAX_ROWS

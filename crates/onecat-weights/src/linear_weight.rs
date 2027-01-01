@@ -448,8 +448,9 @@ impl LinearWeight {
         )
     }
 
-    /// [`Self::forward`] with the choice of `OnecatGemmFp16Desc::row_invariant` for an FP16
-    /// weight: a row then has the same bytes whatever `m` is. The other formats ignore it.
+    /// [`Self::forward`] with the choice of the `row_invariant` field of the GEMM descriptors for
+    /// an FP16 or FP8 weight: a row then has the same bytes whatever `m` is (FP8: 1 to 8 rows of a
+    /// QPN8 weight, the call fails otherwise). The other formats ignore it.
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub fn forward_rows(
@@ -646,7 +647,7 @@ impl LinearWeight {
                     block_n,
                     block_k,
                     layout,
-                    row_invariant: false,
+                    row_invariant,
                 },
                 stream,
             )?,
