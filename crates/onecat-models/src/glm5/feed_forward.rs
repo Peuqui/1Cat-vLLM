@@ -7,11 +7,11 @@
 // one all-reduce on the block output sums the ranks' partial results.
 
 use anyhow::Result;
-use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, DeviceView, OnecatStream, Session};
+use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatStream, Session};
 use onecat_plan::ModelConfig;
 use onecat_weights::WeightArena;
 
-use super::layer::{Glm5LayerScratch, Glm5LayerSpec, sum_over_stage};
+use super::layer::{Glm5LayerScratch, Glm5LayerSpec, Glm5Rows, sum_over_stage};
 use super::{Glm5Exec, Glm5GatedMlp, Glm5HyperConn, Glm5MoeLayer};
 use crate::blocks::Nvfp4ExpertsPrepack;
 use crate::blocks::bind::{FP16, bind_tensor};
@@ -84,32 +84,50 @@ impl Glm5FeedForward {
         comm: Option<&Comm>,
         stream: OnecatStream,
     ) -> Result<()> {
-        self.compute(sess, scratch, num_tokens, hidden, stream)?;
-        let out = self.output(scratch).mut_ptr();
-        sum_over_stage(&self.spec, comm, self.sum_name(), out, num_tokens, stream)?;
-        self.expand(scratch, num_tokens, hidden, stream)
+        let rows = &scratch.rows(&self.spec.hc, hidden, 0..num_tokens as usize)?;
+        // A dense MLP has a buffer of its own for its output, in the memory of its phase.
+        let out = match self.mlp {
+            Glm5Mlp::Dense(_) => scratch.dense.out.mut_ptr(),
+            Glm5Mlp::Moe(_) => rows.block_out(),
+        };
+        self.compute(sess, scratch, rows, out, stream)?;
+        sum_over_stage(
+            &self.spec,
+            comm,
+            self.sum_name(),
+            out,
+            rows.num_tokens,
+            stream,
+        )?;
+        self.expand(rows, out.as_const(), stream)
     }
 
-    /// The block up to its all-reduce: the partial sums of this card are in the block's output.
-    fn compute(
+    /// The block of `rows` up to its all-reduce: the partial sums of this card are in `out`
+    /// (`[rows, hidden]` FP16). Where the sum of one part of a step runs beside the block of the
+    /// other, `out` must share no memory with the scratch of any block: `rows.block_out()`.
+    pub(super) fn compute(
         &self,
         sess: &Session,
         scratch: &Glm5LayerScratch,
-        num_tokens: i32,
-        hidden: DeviceMutPtr,
+        rows: &Glm5Rows,
+        out: DeviceMutPtr,
         stream: OnecatStream,
     ) -> Result<()> {
         let exec = self.exec(sess, scratch, stream);
-        let input = scratch.block_in.ptr();
-        self.collapse(scratch, num_tokens, hidden, stream)?;
+        self.hc_ffn.collapse(
+            rows.hc(),
+            rows.hidden().as_const(),
+            self.post_attention_norm,
+            rows.block_in(),
+            rows.num_tokens,
+            stream,
+        )?;
+        let input = rows.block_in().as_const();
         match &self.mlp {
-            Glm5Mlp::Dense(mlp) => mlp.forward(&exec, &scratch.dense, input, num_tokens),
-            // The shared expert and the routed experts are summed into `block_out` before the
-            // one collective: both are partial sums of the rank's slice.
-            Glm5Mlp::Moe(moe) => {
-                let out = self.output(scratch).mut_ptr();
-                moe.forward(&exec, &scratch.moe, input, out, num_tokens)
-            }
+            Glm5Mlp::Dense(mlp) => mlp.forward(&exec, &scratch.dense, input, rows.num_tokens, out),
+            // The shared expert and the routed experts are summed into `out` before the one
+            // collective: both are partial sums of the rank's slice.
+            Glm5Mlp::Moe(moe) => moe.forward(&exec, &scratch.moe, input, out, rows.num_tokens),
         }
     }
 
@@ -136,42 +154,14 @@ impl Glm5FeedForward {
         }
     }
 
-    /// Where the block's output lies: a dense MLP writes its own buffer.
-    fn output<'a>(&self, scratch: &'a Glm5LayerScratch) -> &'a DeviceView {
-        match self.mlp {
-            Glm5Mlp::Dense(_) => &scratch.dense.out,
-            Glm5Mlp::Moe(_) => &scratch.block_out,
-        }
-    }
-
-    fn collapse(
+    /// Adds the summed output to the streams of `rows`.
+    pub(super) fn expand(
         &self,
-        scratch: &Glm5LayerScratch,
-        num_tokens: i32,
-        hidden: DeviceMutPtr,
+        rows: &Glm5Rows,
+        out: DevicePtr,
         stream: OnecatStream,
     ) -> Result<()> {
-        self.hc_ffn.collapse(
-            scratch.hc(),
-            hidden.as_const(),
-            self.post_attention_norm,
-            scratch.block_in.mut_ptr(),
-            num_tokens,
-            stream,
-        )
-    }
-
-    /// Adds the summed output to the streams.
-    fn expand(
-        &self,
-        scratch: &Glm5LayerScratch,
-        num_tokens: i32,
-        hidden: DeviceMutPtr,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        let out = self.output(scratch).ptr();
-        scratch
-            .hc()
-            .expand(&self.spec.hc, out, hidden, num_tokens, stream)
+        rows.hc()
+            .expand(&self.spec.hc, out, rows.hidden(), rows.num_tokens, stream)
     }
 }

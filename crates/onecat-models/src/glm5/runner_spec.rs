@@ -180,6 +180,9 @@ impl Glm5Runner {
     /// every KDA token on the recurrent kernel.)
     pub(super) fn clear_staged(&mut self) {
         self.staged_kda_chunks = ops_ssm::KdaChunkCount::default();
+        if let Some(two_part) = &mut self.two_part {
+            two_part.clear();
+        }
         if let Some(spec) = &mut self.spec {
             spec.staged_slots = None;
         }

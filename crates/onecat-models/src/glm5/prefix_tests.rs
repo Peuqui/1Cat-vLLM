@@ -109,6 +109,7 @@ pub(super) fn runner_config(cfg: &ModelConfig, width: usize) -> Result<Glm5Runne
         lm_head_policy: LmHeadAccelPolicy::Fp8LmHead,
         drafter_host_tensors: Vec::new(),
         top1_policy: LmHeadTop1Policy::DeviceArgmax,
+        two_part_min_tokens: None,
         drafter_scratch: None,
     })
 }

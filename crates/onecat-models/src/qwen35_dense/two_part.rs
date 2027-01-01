@@ -170,7 +170,7 @@ impl Qwen35ExecView<'_> {
         run_two_part_layers(
             comm,
             num_layers,
-            &sc.d_hidden,
+            DeviceMutPtr::from_buf(&sc.d_hidden),
             sh.hidden_size,
             plan.part_a.num_tokens,
             num_tokens,

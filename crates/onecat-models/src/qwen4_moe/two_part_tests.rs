@@ -163,7 +163,7 @@ fn an_all_gather_in_the_attention_step_leaves_both_parts_exact() {
                 let completed = run_two_part_layers(
                     &comm,
                     LAYERS,
-                    &d_hidden,
+                    DeviceMutPtr::from_buf(&d_hidden),
                     HIDDEN,
                     CUT,
                     TOKENS,

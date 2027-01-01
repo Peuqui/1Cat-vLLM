@@ -52,6 +52,7 @@ pub(super) fn config(cfg: &ModelConfig) -> Glm5RunnerConfig {
         drafter_scratch: None,
         lm_head_policy: LmHeadAccelPolicy::Fp8LmHead,
         top1_policy: LmHeadTop1Policy::DeviceArgmax,
+        two_part_min_tokens: None,
     }
 }
 

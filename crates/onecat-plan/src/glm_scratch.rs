@@ -579,10 +579,10 @@ pub struct GlmStageScratchBytes {
 /// takes the layers of a stage to run one after another, so the KDA attention of a layer is over
 /// before the next MLA attention starts and vice versa, and a layer has a dense MLP or a MoE,
 /// never both, and its FFN is over before the next layer's attention starts. The one thing it
-/// allows beside a layer's kernels is the all-reduce of a row chunk of `block_out` on a second
-/// stream while the next chunk computes, because `block_out` is persistent. A prefill step split
-/// into two halves needs a partition of its own, which this layout does not have. What crosses a
-/// phase (`block_in`, `block_out`, the mHC mixes, the streams) is persistent.
+/// allows beside a layer's kernels is an all-reduce of rows of `block_out`, because `block_out` is
+/// persistent: on a second stream while the next row chunk computes, or on the copy engines while
+/// the other part of a two-part prompt pass computes on its own rows. What crosses a phase
+/// (`block_in`, `block_out`, the mHC mixes, the streams) is persistent and has one row per token.
 pub const GLM_PHASE_KDA: ScratchPhase = ScratchPhase(0);
 pub const GLM_PHASE_MLA: ScratchPhase = ScratchPhase(1);
 pub const GLM_PHASE_DENSE: ScratchPhase = ScratchPhase(2);

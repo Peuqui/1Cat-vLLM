@@ -71,6 +71,9 @@ impl ModelRunner for Glm5Runner {
         // The token offsets are on the host here and nowhere later: what the KDA chunk kernel
         // takes of the step is counted now, so the forward launches it only where it has work.
         self.staged_kda_chunks = ops_ssm::kda_chunk_count(&input.query_start_loc, input.num_seqs)?;
+        if let Some(two_part) = &mut self.two_part {
+            two_part.stage_step(input);
+        }
         Ok(())
     }
 
@@ -131,21 +134,46 @@ impl ModelRunner for Glm5Runner {
         let mut batch = self.batch(dims);
         batch.kda_replay = replay;
         let token_ids = DevicePtr::from_buf(&self.step_io.d_token_ids);
+        // A verify records its rows for the KDA replay and is read row by row: it stays whole.
+        let whole = self.is_verify_forward() || batch.kda_replay.is_some();
+        let parts = match &mut self.two_part {
+            Some(two_part) if !whole => two_part.prepare(
+                &batch,
+                comm,
+                self.tp_width,
+                self.stage.spec().hc.hidden_size,
+                stream,
+            )?,
+            _ => None,
+        };
         let vision = self.vision.as_ref();
-        self.stage.forward_with(
-            sess,
-            &self.scratch,
-            &self.state,
-            &batch,
-            token_ids,
-            comm,
-            stream,
-            |embedded| match vision {
-                Some(vision) => vision.scatter_if_pending(embedded, dims.num_tokens, stream),
-                None => Ok(()),
-            },
-            |_| Ok(()),
-        )?;
+        let on_embedded = |embedded| match vision {
+            Some(vision) => vision.scatter_if_pending(embedded, dims.num_tokens, stream),
+            None => Ok(()),
+        };
+        match (parts, comm) {
+            (Some(parts), Some(comm)) => self.stage.forward_in_two_parts(
+                sess,
+                &self.scratch,
+                &self.state,
+                &parts,
+                token_ids,
+                comm,
+                stream,
+                on_embedded,
+            )?,
+            _ => self.stage.forward_with(
+                sess,
+                &self.scratch,
+                &self.state,
+                &batch,
+                token_ids,
+                comm,
+                stream,
+                on_embedded,
+                |_| Ok(()),
+            )?,
+        }
         // A verify wants a logit row for every token, a plain step one per sequence.
         let logit_rows = if self.is_verify_forward() {
             dims.num_tokens

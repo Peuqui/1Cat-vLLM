@@ -494,7 +494,10 @@ impl TwoPartWsPartition {
 ///   -> L[i] MLP_B  (overlapped with AR(MLP_A))  -> begin AR(MLP_B)  -> end AR(MLP_A)  + Norm_A
 ///
 /// Strict FIFO with at most 2 async AllReduce tokens in flight and 100% disjoint `H_A` / `H_B`
-/// halves of `d_hidden` and `d_residual`.
+/// halves of `sums` and of the residual.
+///
+/// `sums` holds `[num_tokens, hidden_size]` FP16: the rows each sublayer leaves its partial sums
+/// in.
 ///
 /// With `own_rows` every rank finishes a share of the rows with the norms it names and the peers get
 /// finished rows; `run_norm_add` and `on_layer_residual_slice` are not called then. Without it every
@@ -503,7 +506,7 @@ impl TwoPartWsPartition {
 pub fn run_two_part_layers<FA, FM, FN, FC>(
     comm: &Comm,
     num_layers: usize,
-    d_hidden: &DeviceBuffer,
+    sums: DeviceMutPtr,
     hidden_size: i32,
     split_tok: i32,
     num_tokens: i32,
@@ -533,8 +536,8 @@ where
         let at = first as usize * h * 2;
         ops_comm::all_reduce_begin(
             comm,
-            DevicePtr::from_buf_offset(d_hidden, at),
-            DeviceMutPtr::from_buf_offset(d_hidden, at),
+            sums.as_const().byte_add(at),
+            sums.byte_add(at),
             rows as usize * h,
             OnecatDtype::ONECAT_DTYPE_FP16,
             stream,

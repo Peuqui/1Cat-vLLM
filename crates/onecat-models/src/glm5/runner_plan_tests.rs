@@ -13,6 +13,7 @@ use onecat_plan::{
 
 use super::layer::collective_comm;
 use super::runner::check_rank_pack;
+use super::two_part::GLM_TWO_PART_MIN_TOKENS;
 use super::{Glm5LayerSpec, Glm5RunnerConfig};
 use crate::blocks::resolve_max_batch;
 
@@ -35,6 +36,7 @@ fn runner_config_follows_the_pp5_plan_of_five_cards() -> Result<()> {
     assert_eq!(runner.kv_blocks, stages.stages[4].num_kv_blocks.unwrap());
     assert_eq!(runner.block_size, plan.block_size);
     assert_eq!(runner.max_context, plan.max_context);
+    assert_eq!(runner.two_part_min_tokens, Some(GLM_TWO_PART_MIN_TOKENS));
     assert_eq!(
         runner.max_step_tokens,
         plan.prefill_chunk.max(runner.max_batch)

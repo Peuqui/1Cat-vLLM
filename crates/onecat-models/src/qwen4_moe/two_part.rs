@@ -16,7 +16,8 @@ use onecat_ops::{
 
 use crate::blocks::{
     LayerCancelPacer, RecurrentPart, SplitSavePlan, StepCancelContext, TwoPartDeviceMeta,
-    TwoPartId, TwoPartMetaBuf, TwoPartPlan, TwoPartPolicy, TwoPartSublayer, run_two_part_layers,
+    TwoPartId, TwoPartMetaBuf, TwoPartPlan, TwoPartPolicy, TwoPartSublayer, part_token_to_seq,
+    run_two_part_layers,
 };
 use crate::{GraphCaptureDims, StepInput};
 
@@ -102,13 +103,6 @@ pub(super) fn mix_follows_mlp(
     next_is_mean_tap: bool,
 ) -> bool {
     !(next_is_ple || next < num_layers && next_is_mean_tap)
-}
-
-/// The sequence of each token of a part, numbered from the part's first sequence.
-pub(super) fn part_token_to_seq(query_start_loc: &[i32], out: &mut [i32]) {
-    for (seq, bounds) in query_start_loc.windows(2).enumerate() {
-        out[bounds[0] as usize..bounds[1] as usize].fill(seq as i32);
-    }
 }
 
 /// The query length a part passes to its kernels. The attention kernels pick their path by it (a single
@@ -443,7 +437,7 @@ impl<'a> Qwen4ExecView<'a> {
         let completed = run_two_part_layers(
             comm,
             sh.layers.len(),
-            &sc.d_hidden,
+            DeviceMutPtr::from_buf(&sc.d_hidden),
             sh.hidden_size,
             step.plan.part_a.num_tokens,
             num_tokens,

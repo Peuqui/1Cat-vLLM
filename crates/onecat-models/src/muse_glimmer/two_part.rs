@@ -274,7 +274,7 @@ pub(super) fn run_layers_in_two_parts(
     run_two_part_layers(
         comm,
         sh.layers.len(),
-        &sc.d_hidden,
+        DeviceMutPtr::from_buf(&sc.d_hidden),
         sh.hidden_size,
         staged.plan.part_a.num_tokens,
         num_tokens,
