@@ -2718,6 +2718,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatGemmFp8Desc, layout),
     ),
     (
+        "OnecatGemmFp8Desc",
+        Some("row_invariant"),
+        offset_of!(ffi::OnecatGemmFp8Desc, row_invariant),
+    ),
+    (
         "OnecatQuantizeNvfp4Desc",
         None,
         size_of::<ffi::OnecatQuantizeNvfp4Desc>(),
@@ -5346,6 +5351,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatMoeNvfp4GroupedDesc",
         Some("vec4_interleaved"),
         offset_of!(ffi::OnecatMoeNvfp4GroupedDesc, vec4_interleaved),
+    ),
+    (
+        "OnecatMoeNvfp4GroupedDesc",
+        Some("row_invariant"),
+        offset_of!(ffi::OnecatMoeNvfp4GroupedDesc, row_invariant),
     ),
     (
         "OnecatMoeNvfp4GroupedDesc",
@@ -9650,6 +9660,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatDenseLinearExDesc",
         Some("zeros_are_fp16"),
         offset_of!(ffi::OnecatDenseLinearExDesc, zeros_are_fp16),
+    ),
+    (
+        "OnecatDenseLinearExDesc",
+        Some("row_invariant"),
+        offset_of!(ffi::OnecatDenseLinearExDesc, row_invariant),
     ),
     (
         "OnecatDcpSlotMapDesc",

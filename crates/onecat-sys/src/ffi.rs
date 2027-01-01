@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20407;
+pub const ONECAT_ABI_VERSION: u32 = 20409;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -650,6 +650,7 @@ pub struct OnecatGemmFp8Desc {
     pub block_n: i32,
     pub block_k: i32,
     pub layout: OnecatQuantLayout,
+    pub row_invariant: bool,
 }
 
 impl Default for OnecatGemmFp8Desc {
@@ -668,6 +669,7 @@ impl Default for OnecatGemmFp8Desc {
             block_n: 0,
             block_k: 0,
             layout: OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR,
+            row_invariant: false,
         }
     }
 }
@@ -1392,6 +1394,7 @@ pub struct OnecatDenseLinearExDesc {
     pub fuse_silu_mul: bool,
     pub has_zero_point: bool,
     pub zeros_are_fp16: bool,
+    pub row_invariant: bool,
 }
 
 impl Default for OnecatDenseLinearExDesc {
@@ -1432,6 +1435,7 @@ impl Default for OnecatDenseLinearExDesc {
             fuse_silu_mul: false,
             has_zero_point: false,
             zeros_are_fp16: false,
+            row_invariant: false,
         }
     }
 }
@@ -4173,6 +4177,7 @@ pub struct OnecatMoeNvfp4GroupedDesc {
     pub swiglu_limit: f32,
     pub layout: OnecatQuantLayout,
     pub vec4_interleaved: bool,
+    pub row_invariant: bool,
     pub per_expert_scale: *const f32,
     pub activation: OnecatMoeActivation,
     pub scale_format: i32,
@@ -4205,6 +4210,7 @@ impl Default for OnecatMoeNvfp4GroupedDesc {
             swiglu_limit: 0.0,
             layout: OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW,
             vec4_interleaved: false,
+            row_invariant: false,
             per_expert_scale: std::ptr::null(),
             activation: OnecatMoeActivation::ONECAT_MOE_ACT_SWIGLU,
             scale_format: ONECAT_NVFP4_SCALES_FP8,
