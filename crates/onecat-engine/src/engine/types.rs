@@ -440,7 +440,7 @@ pub(super) struct RankInitReport {
     pub(super) gdn_prefix_slot_start: i32,
     pub(super) graph_max_kv_len: i32,
     pub(super) kv_host_bytes_per_block: usize,
-    pub(super) gdn_host_bytes_per_slot: usize,
+    pub(super) hicache_snapshot_slots: usize,
     pub(super) prefix_hicache_bytes_per_rank: usize,
     pub(super) l2_state_slots: usize,
     pub(super) max_rows_after_saved_state: Option<usize>,
@@ -584,11 +584,13 @@ impl SharedState {
             return false;
         }
         let st = self.stats.read();
+        let gpu_active = usize::from(self.gpu_step_tokens.load(Ordering::Acquire) > 0);
         let active = st
             .running_reqs
             .saturating_add(st.waiting_reqs)
             .saturating_add(self.incoming_reqs.load(Ordering::Acquire))
-            .saturating_add(self.active_embeds.load(Ordering::Acquire));
+            .saturating_add(self.active_embeds.load(Ordering::Acquire))
+            .saturating_add(gpu_active);
         drop(st);
         if active == 0 {
             self.busy_since_ms.store(0, Ordering::Release);

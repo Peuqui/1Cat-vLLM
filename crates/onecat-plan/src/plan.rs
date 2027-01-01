@@ -23,7 +23,7 @@ use crate::state_pool_budget::{
 };
 use crate::vram_budget::{format_tight_capacity_warning, resolve_budget_and_concurrency};
 
-pub const DEFAULT_GRAPH_BUCKETS: [usize; 9] = [1, 2, 4, 8, 12, 16, 32, 64, 128];
+pub const DEFAULT_GRAPH_BUCKETS: [usize; 10] = [1, 2, 4, 6, 8, 12, 16, 32, 64, 128];
 
 pub use crate::capacity::{ContextCapacityBounds, VramBudget};
 
@@ -651,7 +651,7 @@ impl SM70ExecutionPlan {
         );
         let safe_host_ram = probe_safe_host_ram_bytes(vram.estimated_weights_bytes, has_ple_mmap);
         let explicit_state_host_bytes = if host_kv.prefix_hicache_bytes_per_rank > 0 {
-            host_kv.prefix_hicache_bytes_per_rank
+            host_kv.private_state_bytes_per_rank()
         } else if config.hicache_cpu_gb > 0.0
             && model_cfg.family.supports_l2_state_offload()
             && !model_cfg.family.supports_l2_hicache()

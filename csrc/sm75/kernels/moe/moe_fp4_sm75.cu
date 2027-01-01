@@ -40,22 +40,6 @@ constexpr int32_t kTiledPrefillMinTokens = 8;
 
 }  // namespace
 
-extern "C" size_t onecat_moe_nvfp4_grouped_workspace_bytes(int32_t num_tokens,
-                                                           int32_t num_experts, int32_t top_k,
-                                                           int32_t hidden_size,
-                                                           int32_t intermediate_size) {
-  if (num_tokens <= 0 || num_experts <= 0 || top_k <= 0 || hidden_size <= 0 ||
-      intermediate_size <= 0) {
-    return 0;
-  }
-  if (num_tokens >= kTiledPrefillMinTokens) {
-    return onecat::sm75::moe_detail::nvfp4_grouped_tiled_bytes(num_tokens, num_experts, top_k,
-                                                               hidden_size, intermediate_size);
-  }
-  // The direct kernels keep only the W13 output.
-  return static_cast<size_t>(num_tokens) * top_k * intermediate_size * sizeof(half);
-}
-
 namespace {
 
 using onecat::sm70::dequant_e2m1x8_qpn2;
@@ -457,6 +441,31 @@ __launch_bounds__(32 * kWarps, (kWarps <= 4) ? 4 : 3) void moe_fp4_w2_direct_sm7
 
 #include "kernels/moe/moe_fp4_group_decode_sm75.cuh"
 
+extern "C" size_t onecat_moe_nvfp4_grouped_workspace_bytes(int32_t num_tokens,
+                                                           int32_t num_experts, int32_t top_k,
+                                                           int32_t hidden_size,
+                                                           int32_t intermediate_size) {
+  using namespace onecat::sm75::moe_detail;
+  if (num_tokens <= 0 || num_experts <= 0 || top_k <= 0 || hidden_size <= 0 ||
+      intermediate_size <= 0) {
+    return 0;
+  }
+  // The direct kernels keep only the W13 output.
+  size_t bytes = num_tokens >= kTiledPrefillMinTokens
+                     ? nvfp4_grouped_tiled_bytes(num_tokens, num_experts, top_k, hidden_size,
+                                                 intermediate_size)
+                     : static_cast<size_t>(num_tokens) * top_k * intermediate_size * sizeof(half);
+  // The expert-grouped decode kernels also keep the plan and the W2 output of every slot, more
+  // than the kernels of a few tokens more. The size has to serve every shorter step too.
+  for (int32_t tokens = kDecodeMinTokens; tokens <= std::min(num_tokens, kDecodeMaxTokens);
+       ++tokens) {
+    if (!decode_takes(tokens, top_k, num_experts, hidden_size, intermediate_size)) continue;
+    const GroupDecodeDims dims{tokens, top_k, tokens * top_k, hidden_size, intermediate_size};
+    bytes = std::max(bytes, group_decode::workspace_layout(dims, num_experts).bytes);
+  }
+  return bytes;
+}
+
 namespace {
 
 // Zero-malloc inline FP8 shared-down accumulation into FP32 output_fp32.
@@ -818,6 +827,9 @@ extern "C" OnecatStatus onecat_moe_nvfp4_grouped_forward(
     const auto layout =
         group_decode::workspace_layout(dims, desc->num_experts);
     if (desc->workspace_bytes >= layout.bytes) {
+      if (!grouped_decode_reads_scales(desc->scale_format, desc->num_tokens)) {
+        return ONECAT_ERR_INVALID_ARG;
+      }
       return group_decode::grouped_forward(
           *desc, dims, layout,
           onecat::sm75::device_sm_count_cached(resolve_device(sess, stream)),
