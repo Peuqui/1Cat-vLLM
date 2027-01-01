@@ -6,7 +6,7 @@
 
 #include "onecat/comm.h"
 #include "onecat/compiled_runner.h"
-#include "onecat/ops.h"
+#include "onecat/ops.h"  // IWYU pragma: keep (umbrella: descriptor types for every op header)
 #include "onecat/runtime.h"
 #include "onecat/types.h"
 
@@ -855,9 +855,11 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatSconvStepDesc, input), ONECAT_ABI_FIELD(OnecatSconvStepDesc, weight),
     ONECAT_ABI_FIELD(OnecatSconvStepDesc, bias), ONECAT_ABI_FIELD(OnecatSconvStepDesc, conv_state),
     ONECAT_ABI_FIELD(OnecatSconvStepDesc, state_slots), ONECAT_ABI_FIELD(OnecatSconvStepDesc, query_start_loc),
-    ONECAT_ABI_FIELD(OnecatSconvStepDesc, output), ONECAT_ABI_FIELD(OnecatSconvStepDesc, num_seqs),
+    ONECAT_ABI_FIELD(OnecatSconvStepDesc, output), ONECAT_ABI_FIELD(OnecatSconvStepDesc, replay_inputs),
+    ONECAT_ABI_FIELD(OnecatSconvStepDesc, replay_lens), ONECAT_ABI_FIELD(OnecatSconvStepDesc, num_seqs),
     ONECAT_ABI_FIELD(OnecatSconvStepDesc, num_tokens), ONECAT_ABI_FIELD(OnecatSconvStepDesc, channels),
-    ONECAT_ABI_FIELD(OnecatSconvStepDesc, kernel_size), ONECAT_ABI_FIELD(OnecatSconvStepDesc, apply_silu),
+    ONECAT_ABI_FIELD(OnecatSconvStepDesc, kernel_size), ONECAT_ABI_FIELD(OnecatSconvStepDesc, replay_capacity),
+    ONECAT_ABI_FIELD(OnecatSconvStepDesc, apply_silu),
     ONECAT_ABI_SIZE(OnecatGdnVerify3In1Desc),
     ONECAT_ABI_FIELD(OnecatGdnVerify3In1Desc, qkv_ptr), ONECAT_ABI_FIELD(OnecatGdnVerify3In1Desc, z_ptr),
     ONECAT_ABI_FIELD(OnecatGdnVerify3In1Desc, b_ptr), ONECAT_ABI_FIELD(OnecatGdnVerify3In1Desc, a_ptr),
@@ -1232,6 +1234,17 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, defer_route_sum), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, router_logits_fp32),
     ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, router_biases), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, out_expert_ids),
     ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, out_expert_weights), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, routed_scale),
+    ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, trellis_codebooks), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, trellis_rate_id),
+    ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, trellis_words_per_sg), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, trellis_w2_bit_offset),
+    ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, trellis_inter_gathered), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, trellis_phase),
+    ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, trellis_tp_rank), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, trellis_tp_size),
+    ONECAT_ABI_SIZE(OnecatMoeTrellisPrepackDesc),
+    ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, raw_w1_codes), ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, raw_w1_scales),
+    ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, raw_w2_codes), ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, raw_w2_scales),
+    ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, dst_w1_codes), ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, dst_w1_scales),
+    ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, dst_w2_codes), ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, dst_w2_scales),
+    ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, num_experts), ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, hidden_size),
+    ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, intermediate_size), ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, rate_id),
     ONECAT_ABI_SIZE(OnecatDcpTokenSparseMqaDesc),
     ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, q), ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, k_cache),
     ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, v_cache), ONECAT_ABI_FIELD(OnecatDcpTokenSparseMqaDesc, k_scales),
@@ -1596,13 +1609,26 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, beta_raw), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, a_log),
     ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, dt_bias), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, ssm_state),
     ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, state_slots), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, query_start_loc),
-    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, output),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, output), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, replay_inputs),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, replay_lens), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, replay_sides),
     ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, num_seqs),
     ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, num_tokens), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, num_heads),
     ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, head_dim), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, qkv_row_stride),
-    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, beta_row_stride),
-    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, lower_bound),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, beta_row_stride), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, replay_capacity),
+    ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, chunk_tokens), ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, lower_bound),
     ONECAT_ABI_FIELD(OnecatKdaRecurrentDesc, scale),
+    ONECAT_ABI_SIZE(OnecatKdaChunkDesc),
+    ONECAT_ABI_FIELD(OnecatKdaChunkDesc, qkv), ONECAT_ABI_FIELD(OnecatKdaChunkDesc, g_raw),
+    ONECAT_ABI_FIELD(OnecatKdaChunkDesc, beta_raw), ONECAT_ABI_FIELD(OnecatKdaChunkDesc, a_log),
+    ONECAT_ABI_FIELD(OnecatKdaChunkDesc, dt_bias), ONECAT_ABI_FIELD(OnecatKdaChunkDesc, ssm_state),
+    ONECAT_ABI_FIELD(OnecatKdaChunkDesc, state_slots), ONECAT_ABI_FIELD(OnecatKdaChunkDesc, query_start_loc),
+    ONECAT_ABI_FIELD(OnecatKdaChunkDesc, output), ONECAT_ABI_FIELD(OnecatKdaChunkDesc, workspace),
+    ONECAT_ABI_FIELD(OnecatKdaChunkDesc, workspace_bytes), ONECAT_ABI_FIELD(OnecatKdaChunkDesc, num_seqs),
+    ONECAT_ABI_FIELD(OnecatKdaChunkDesc, num_tokens), ONECAT_ABI_FIELD(OnecatKdaChunkDesc, num_heads),
+    ONECAT_ABI_FIELD(OnecatKdaChunkDesc, head_dim), ONECAT_ABI_FIELD(OnecatKdaChunkDesc, qkv_row_stride),
+    ONECAT_ABI_FIELD(OnecatKdaChunkDesc, beta_row_stride), ONECAT_ABI_FIELD(OnecatKdaChunkDesc, window_chunks),
+    ONECAT_ABI_FIELD(OnecatKdaChunkDesc, num_chunk_seqs), ONECAT_ABI_FIELD(OnecatKdaChunkDesc, num_chunks),
+    ONECAT_ABI_FIELD(OnecatKdaChunkDesc, lower_bound), ONECAT_ABI_FIELD(OnecatKdaChunkDesc, scale),
 };
 
 }  // namespace
