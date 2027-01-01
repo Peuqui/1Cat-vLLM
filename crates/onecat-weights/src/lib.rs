@@ -28,6 +28,7 @@ mod loader_shared;
 mod loader_stream;
 pub mod loader_vision;
 pub mod lora;
+pub mod nvfp4_layout;
 pub mod onecw_writer;
 pub mod pack_dflash2;
 pub mod pack_dsv41;
