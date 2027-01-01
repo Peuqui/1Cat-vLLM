@@ -19,6 +19,7 @@ pub mod inkling2_vit;
 pub mod load;
 mod load_glm;
 mod load_glm_tower;
+mod load_infer;
 pub use load_glm::GlmTowerParams;
 pub use load_glm_tower::has_glm_vision_weights;
 pub mod mrope;
