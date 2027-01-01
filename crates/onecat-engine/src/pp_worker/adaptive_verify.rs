@@ -227,6 +227,7 @@ where
 pub(super) struct PrefetchedVerifyResult {
     pub(super) expected_pos: i32,
     pub(super) expected_tok: i32,
+    pub(super) expected_seed: u64,
     pub(super) accepted_tokens: Vec<i32>,
     pub(super) new_drafts: Option<Vec<i32>>,
     /// Positions the verify round that produced this result checked.

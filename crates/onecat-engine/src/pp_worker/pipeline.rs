@@ -7,6 +7,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use onecat_models::{StepInput, VERIFY_REJECTED};
 
+use crate::engine::sampler::SEED_STEP_MIX;
+
 use super::adaptive_verify::{PrefetchedVerifyResult, draft_block_of};
 use super::coordinator::PpCoordinator;
 use super::radix_sync::{
@@ -19,6 +21,39 @@ use super::wire::{
 
 /// Accepted counts, accepted tokens and new drafts of a verify micro-batch.
 pub(super) type VerifyReplyTuple = (Vec<i32>, Vec<i32>, Vec<i32>);
+
+pub(super) struct VerifySeqSpec<'a> {
+    pub(super) orig_i: usize,
+    pub(super) slot: i32,
+    pub(super) pos: i32,
+    pub(super) tok: i32,
+    pub(super) seed: u64,
+    pub(super) known_blocks: &'a [i32],
+}
+
+/// Returns `true` if sequence `idx` has either an active single-step bitmask or a deferred/latent
+/// `TokenMaskProvider` (such as `LlGuidanceConstraint` during `<think>`, `ThinkingBudgetMask`, or
+/// `SingleToolStopMask`) that must be evaluated per token and never skipped by DSpark5 verify.
+#[inline]
+pub(super) fn seq_is_masked(step: &PpStepWire, has_mask_provider: &[bool], i: usize) -> bool {
+    has_mask_provider.get(i).copied().unwrap_or(false)
+        || step.token_mask_bitmasks.get(i).is_some_and(Option::is_some)
+}
+
+#[inline]
+pub(super) fn seq_requests_logprobs(step: &PpStepWire, idx: usize) -> bool {
+    step.want_logprobs.get(idx).copied().unwrap_or(false)
+        || step.top_logprobs.get(idx).copied().unwrap_or(0) > 0
+}
+
+/// Advances a derived per-sequence seed (`req_base_seed ^ (s * SEED_STEP_MIX)`) by `acc_cnt`
+/// accepted tokens without double-XORing `req_base_seed`, matching
+/// `derive_seq_seed(req_base_seed, s + acc_cnt)` identically.
+#[inline]
+pub(super) fn advance_prelaunch_seed(cur_seed: u64, req_base_seed: u64, acc_cnt: usize) -> u64 {
+    let cur_off = cur_seed ^ req_base_seed;
+    req_base_seed ^ cur_off.wrapping_add((acc_cnt as u64).wrapping_mul(SEED_STEP_MIX))
+}
 
 impl PpCoordinator {
     pub(super) fn build_decode_subset_step(
@@ -305,21 +340,26 @@ impl PpCoordinator {
     }
 
     /// Takes over or rejects the round a drain parked for `slot`; `None` when none is parked or it
-    /// is rejected. `takes` is the position and token a step continues the slot with and `None` for
-    /// a step that cannot use a verified round (grammar mask, logprobs, prefill, a reset or a
-    /// released slot). The commit goes to the stages with the next frame: all accepted tokens for a
+    /// is rejected. `takes` is the position, token and seed a step continues the slot with (no seed
+    /// for a pure greedy step, whose tokens do not depend on it) and `None` for a step that cannot
+    /// use a verified round (mask provider, logprobs, prefill, a reset or a released slot). The commit goes to the stages with the next frame: all accepted tokens for a
     /// round taken over, none for a rejected one. Until this decides, the slot's round stays
     /// uncommitted on the stages, so every step that runs or drops the slot has to call it first.
     pub(super) fn settle_parked_round(
         &mut self,
         slot: i32,
-        takes: Option<(i32, i32)>,
+        takes: Option<(i32, i32, Option<u64>)>,
     ) -> Option<PrefetchedVerifyResult> {
         let index = usize::try_from(slot).ok()?;
         let block_size = self.block_size;
         let state = self.spec_slots.get_mut(index)?;
         let round = state.prefetched_result.take()?;
-        if takes != Some((round.expected_pos, round.expected_tok)) {
+        let continues = takes.is_some_and(|(pos, tok, seed)| {
+            pos == round.expected_pos
+                && tok == round.expected_tok
+                && seed.is_none_or(|seed| seed == round.expected_seed)
+        });
+        if !continues {
             self.maintenance.queue_commit(slot, VERIFY_REJECTED);
             // Staged blocks past the last token the slot keeps hold nothing to copy back.
             state.prune_unreached((round.expected_pos - 1).max(0) as usize, block_size);
@@ -358,6 +398,7 @@ impl PpCoordinator {
                     st.prefetched_result = Some(PrefetchedVerifyResult {
                         expected_pos: seq.pos,
                         expected_tok: seq.tok,
+                        expected_seed: seq.seed,
                         accepted_tokens: acc_slice.to_vec(),
                         new_drafts: drafts_arr,
                         verify_len: verify_k,
@@ -368,7 +409,11 @@ impl PpCoordinator {
         Ok(())
     }
 
-    pub(super) fn in_flight_matches_step(&self, step: &PpStepWire) -> bool {
+    pub(super) fn in_flight_matches_step(
+        &self,
+        step: &PpStepWire,
+        has_mask_provider: &[bool],
+    ) -> bool {
         let b = step.input.num_seqs as usize;
         if self.spec.is_none()
             || !step.input.is_pure_decode
@@ -377,15 +422,16 @@ impl PpCoordinator {
         {
             return false;
         }
+        let pure_greedy = step.is_pure_greedy();
         for mb in &self.in_flight {
             for seq in &mb.seqs {
                 let matched = (0..b).any(|i| {
                     step.input.state_slots[i] == seq.slot
                         && step.input.positions[i] == seq.pos
                         && step.input.token_ids[i] == seq.tok
-                        && step.token_mask_bitmasks.get(i).is_none_or(Option::is_none)
-                        && !step.want_logprobs.get(i).copied().unwrap_or(false)
-                        && step.top_logprobs.get(i).copied().unwrap_or(0) == 0
+                        && (pure_greedy || step.seeds.get(i).copied() == Some(seq.seed))
+                        && !seq_is_masked(step, has_mask_provider, i)
+                        && !seq_requests_logprobs(step, i)
                 });
                 if !matched {
                     return false;
@@ -443,7 +489,7 @@ impl PpCoordinator {
     pub(super) fn build_verify_from_specs(
         &mut self,
         base: &PpStepWire,
-        specs: &[(usize, i32, i32, i32, &[i32])],
+        specs: &[VerifySeqSpec<'_>],
         verify_k: usize,
         reset_state_slots: Vec<i32>,
         step_offset: u64,
@@ -455,9 +501,9 @@ impl PpCoordinator {
         let total_toks = vb * vk;
         let pure_greedy = base.is_pure_greedy();
         let mut verify_stride = 1usize;
-        for (_, _, pos, _, known_blocks) in specs {
-            let end_lblk = ((*pos as usize) + draft_k) / self.block_size;
-            verify_stride = verify_stride.max(known_blocks.len()).max(end_lblk + 1);
+        for spec in specs {
+            let end_lblk = ((spec.pos as usize) + draft_k) / self.block_size;
+            verify_stride = verify_stride.max(spec.known_blocks.len()).max(end_lblk + 1);
         }
 
         let mut token_ids = Vec::with_capacity(total_toks);
@@ -484,11 +530,12 @@ impl PpCoordinator {
         let mut penalty_history_seeds = Vec::new();
         let mut max_kv_len = 0i32;
 
-        for (s_idx, (orig_i, slot, pos, tok, known_blocks)) in specs.iter().enumerate() {
-            let orig_i = *orig_i;
-            let slot = *slot;
-            let pos = *pos;
-            let tok = *tok;
+        for (s_idx, spec) in specs.iter().enumerate() {
+            let orig_i = spec.orig_i;
+            let slot = spec.slot;
+            let pos = spec.pos;
+            let tok = spec.tok;
+            let known_blocks = spec.known_blocks;
             let (_, _, drafts) = self.spec_slots[slot as usize]
                 .pending_drafts
                 .take()
@@ -645,7 +692,7 @@ impl PpCoordinator {
             save_state_copies: Vec::new(),
             penalty_history_seeds,
             all_greedy: verify_all_greedy,
-            seeds: specs.iter().map(|s| base.seeds[s.0]).collect(),
+            seeds: specs.iter().map(|s| s.seed).collect(),
             step_offset,
         })
     }

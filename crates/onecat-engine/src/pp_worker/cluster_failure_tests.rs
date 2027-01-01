@@ -75,7 +75,7 @@ fn no_step_runs_after_the_cluster_failed() {
     stream_prefill_chunk(&mut cluster, &seq);
     cluster.coord.drain_in_flight_if_any();
     let step = wire_step(vec![1], vec![11], vec![0, 1], vec![0], true);
-    let result = cluster.coord.execute_step_multi(Arc::new(step), true);
+    let result = cluster.coord.execute_step_multi(Arc::new(step), true, &[], &[]);
     let error = result.err().unwrap().to_string();
     assert!(error.contains("micro-batch 5, expected 0"), "{error}");
     cluster.coord.peer_streams[0]
@@ -115,7 +115,7 @@ fn error_of_a_step(end: impl FnOnce(TcpStream) + Send + 'static) -> String {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let step = wire_step(vec![1], vec![11], vec![0, 1], vec![0], true);
-        let result = cluster.coord.execute_step_multi(Arc::new(step), true);
+        let result = cluster.coord.execute_step_multi(Arc::new(step), true, &[], &[]);
         let _ = tx.send(result.err().unwrap().to_string());
     });
     rx.recv_timeout(Duration::from_secs(5))
