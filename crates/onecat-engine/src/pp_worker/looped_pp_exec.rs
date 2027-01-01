@@ -393,7 +393,7 @@ fn execute_stage3_full(
     apply_frame_maintenance(ctx, runner, async_state, frame)?;
     let prep = prepare_looped_frame(ctx, runner, async_state, frame, true)?;
     let step = &frame.step;
-    let sanitized_logits = if !prep.is_prefill_dspark_ctx
+    let sanitized_logits = if !prep.is_prefill_ctx_only
         && !prep.is_verify
         && !step.input.is_pure_decode
         && prep.use_graph_key.is_none()
@@ -403,7 +403,7 @@ fn execute_stage3_full(
     } else {
         None
     };
-    let logit_indices = if prep.is_prefill_dspark_ctx {
+    let logit_indices = if prep.is_prefill_ctx_only {
         Some(&[][..])
     } else if prep.is_verify || step.input.is_pure_decode || prep.use_graph_key.is_some() {
         None
