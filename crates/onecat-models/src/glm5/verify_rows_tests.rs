@@ -21,6 +21,7 @@ use onecat_ops::{Comm, Session};
 use onecat_plan::ModelConfig;
 
 use super::spec_tp_tests::{Synthetic, runner_config};
+use super::stage_tests::config_of_pack;
 use super::test_support::{checkpoint, on_cards, session, tp_pack};
 use super::verify_graph_tests::{
     Case, Handover, LAST, MIDDLE, SPEC_TOKENS, Via, build, prefill, rank_of, run_step,
@@ -178,8 +179,8 @@ fn run(
 
 fn check_rows(case: &Case, width: usize) -> Result<()> {
     let checkpoint = checkpoint()?;
-    let cfg = ModelConfig::from_model_dir(&checkpoint)?;
     let pack = tp_pack(&checkpoint, case.split, case.stage, width)?;
+    let cfg = config_of_pack(&checkpoint, &pack)?;
     let per_rank = if width == 1 {
         vec![run(&session()?, None, &cfg, case, &pack, 0, 1)?]
     } else {
