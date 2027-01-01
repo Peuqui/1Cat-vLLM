@@ -194,6 +194,7 @@ pub(super) enum WorkerCmd {
         use_restricted_stream: bool,
     },
     EmbedChunk {
+        tiered: Option<(Vec<(i32, u64)>, bool)>,
         step: Arc<StepInput>,
         hicache_evict_ops: Vec<HiCacheEvictOp>,
     },
@@ -440,7 +441,7 @@ pub(super) struct RankInitReport {
     pub(super) gdn_prefix_slot_start: i32,
     pub(super) graph_max_kv_len: i32,
     pub(super) kv_host_bytes_per_block: usize,
-    pub(super) gdn_host_bytes_per_slot: usize,
+    pub(super) hicache_snapshot_slots: usize,
     pub(super) prefix_hicache_bytes_per_rank: usize,
     pub(super) l2_state_slots: usize,
     pub(super) max_rows_after_saved_state: Option<usize>,

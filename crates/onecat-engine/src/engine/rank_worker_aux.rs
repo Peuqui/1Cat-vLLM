@@ -5,7 +5,7 @@ use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, bail, ensure};
-use onecat_kv::{HiCacheEvictOp, HiCachePrefetchOp, StateL2DemoteOp, StateL2PromoteOp};
+use onecat_kv::{HiCacheEvictOp, HiCachePrefetchOp, StateL2DemoteOp};
 use onecat_models::blocks::{TIERED_OVERFLOW_GRAPH_BIT, step_io};
 use onecat_models::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, MtpRoundInput, MtpSyncInput,
@@ -21,7 +21,7 @@ use super::super::rank_worker_init::{
 };
 use super::super::sampler::SpecVerdict;
 use super::super::submit::build_ngram_seed_step;
-use super::super::types::{MtpRoundDispatch, StepDispatch};
+use super::super::types::{MtpRoundDispatch, StepDispatch, WorkerResult};
 
 /// Runs a potentially driver-synchronizing operation (e.g. `cudaMalloc`, `cudaFree`,
 /// `cudaMallocHost`, `cudaFreeHost`) in TP lockstep so no rank takes `libcuda`'s process-global
@@ -292,17 +292,15 @@ pub(super) fn execute_state_slab_to_hicache_handoff_lockstep(
     let (Some(hc), Some(slab)) = (&mut st.hicache_host, &st.state_slab) else {
         return Ok(());
     };
-    if hc.needs_state_slab_capture_alloc(evict_ops) {
-        run_lockstep_cuda_alloc(
-            ctx.world_size,
-            &ctx.graph_barrier,
-            &ctx.lockstep_failed_gen,
-            &mut st.lockstep_gen,
-            || hc.capture_state_slab_snapshots(slab, evict_ops),
-        )
-    } else {
-        hc.capture_state_slab_snapshots(slab, evict_ops)
-    }
+    // All ranks decide from the batch, not from their local free list. A single
+    // handoff may both free pinned buffers and allocate more than it recycled.
+    run_lockstep_cuda_alloc(
+        ctx.world_size,
+        &ctx.graph_barrier,
+        &ctx.lockstep_failed_gen,
+        &mut st.lockstep_gen,
+        || hc.capture_state_slab_snapshots(slab, evict_ops),
+    )
 }
 
 pub(super) fn execute_state_l2_demotes_lockstep(
@@ -362,19 +360,9 @@ fn run_state_l2_demotes(
     }
 }
 
-pub(super) fn execute_state_l2_promotes_lockstep(
-    _ctx: &RankCtx,
-    st: &mut ActiveRankState,
-    promote_ops: &[StateL2PromoteOp],
-    stream: OnecatStream,
-) -> Result<()> {
-    if promote_ops.is_empty() {
-        return Ok(());
-    }
-    let slab = require_state_slab(st.state_slab.as_mut())?;
-    let runner = st.runner.as_ref();
-    slab.execute_promotes(runner, promote_ops, stream)
-}
+#[path = "rank_prefix.rs"]
+mod rank_prefix;
+pub(super) use rank_prefix::execute_prefix_transfers;
 
 /// Runs L1 -> L2 HiCache D2H evictions under a TP lockstep barrier BEFORE `save_state_tails`
 /// and `release_gdn_slots` so newly saved window/GDN tails can never overwrite an evicted GPU
@@ -402,7 +390,7 @@ pub(super) fn execute_hicache_evicts_lockstep(
 }
 
 /// Runs L2 -> L1 HiCache H2D prefetches under a TP lockstep barrier AFTER evictions and tail saves.
-pub(super) fn execute_hicache_prefetches_lockstep(
+fn execute_hicache_prefetches_lockstep(
     ctx: &RankCtx,
     st: &mut ActiveRankState,
     prefetch_ops: &[HiCachePrefetchOp],
@@ -450,14 +438,31 @@ pub(super) fn prepare_step_lockstep(
 }
 
 /// An embedding pass uses state slots and the staging buffer of the copies to the host.
-pub(super) fn settle_before_embed(st: &mut ActiveRankState, stream: OnecatStream) -> Result<()> {
+pub(super) fn execute_rank_embed_chunk(
+    ctx: &RankCtx,
+    st: &mut ActiveRankState,
+    step: &StepInput,
+    hicache_evict_ops: &[HiCacheEvictOp],
+    tiered: Option<(Vec<(i32, u64)>, bool)>,
+    stream: OnecatStream,
+) -> Result<WorkerResult> {
     if st.overlap.in_flight_slot.is_some() {
         st.overlap.drain_streams(stream)?;
     }
     if let Some(ref mut slab) = st.state_slab {
         slab.finish_ahead()?;
     }
-    Ok(())
+    execute_state_slab_to_hicache_handoff_lockstep(ctx, st, hicache_evict_ops)?;
+    if let Some((dirty, overflow)) = tiered {
+        sync_tiered_kv_lockstep(ctx, st, &dirty, overflow, stream)?;
+    }
+    execute_hicache_evicts_lockstep(ctx, st, hicache_evict_ops, stream)?;
+    prepare_step_lockstep(ctx, st, step, stream)?;
+    let hidden = st
+        .runner
+        .embed_step(&ctx.sess, ctx.comm.as_ref(), step, stream)?;
+    onecat_ops::stream_sync(stream)?;
+    Ok(WorkerResult::EmbedHidden(hidden))
 }
 
 pub(super) fn drain_before_lane(
