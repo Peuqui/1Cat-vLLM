@@ -332,18 +332,43 @@ pub fn active_structured_prefix(
             tail
         }
     } else if implicit_thinking {
-        let close_candidates = [
-            ("</think>", false),
-            ("[/THINK]", false),
-            ("<channel|>", false),
-            ("<|content_text|>", false),
-            ("<|end_message|>", true),
-        ];
-        let (_, end_off, via_end_msg) = close_candidates
-            .into_iter()
-            .filter_map(|(tag, is_end)| prefix.find(tag).map(|i| (i, i + tag.len(), is_end)))
-            .min_by_key(|&(i, _, _)| i)?;
+        let allow_thinking_end = trimmed.starts_with("<thinking>");
+        let close_candidates: &[(&str, bool)] = if allow_thinking_end {
+            &[
+                ("</think>", false),
+                ("</thinking>", false),
+                ("[/THINK]", false),
+                ("<channel|>", false),
+                ("<|content_text|>", false),
+                ("<|end_message|>", true),
+            ]
+        } else {
+            &[
+                ("</think>", false),
+                ("[/THINK]", false),
+                ("<channel|>", false),
+                ("<|content_text|>", false),
+                ("<|end_message|>", true),
+            ]
+        };
+        let (_, end_off, matched_tag, via_end_msg) = close_candidates
+            .iter()
+            .copied()
+            .filter_map(|(tag, is_end)| prefix.find(tag).map(|i| (i, i + tag.len(), tag, is_end)))
+            .min_by_key(|&(i, _, _, _)| i)?;
         let tail = &prefix[end_off..];
+        let tail = if matched_tag == "</thinking>" {
+            let after_ws = tail.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            if let Some(after_close) = after_ws.strip_prefix("</think>") {
+                after_close
+            } else if after_ws.starts_with("</") && "</think>".starts_with(after_ws) {
+                return None;
+            } else {
+                tail
+            }
+        } else {
+            tail
+        };
         if via_end_msg {
             strip_leading_inkling_text_header(tail)
         } else {
