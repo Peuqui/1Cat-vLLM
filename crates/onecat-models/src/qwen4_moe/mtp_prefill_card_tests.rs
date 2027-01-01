@@ -184,7 +184,6 @@ fn draft_prompt_pass_turns_by_the_positions_behind_a_picture() {
                     host_shared: Default::default(),
                     load_vision: false,
                     shareable: crate::tensors_kept_once(model_cfg),
-                    load_vision: false,
                 };
                 let arena =
                     WeightArena::load_rank(&sess, Some(&comm), pack, rank, 2, &load).unwrap();

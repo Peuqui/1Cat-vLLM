@@ -14,7 +14,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::ssm as ops_ssm;
 use onecat_ops::{DevicePtr, GraphCache, Session};
 use onecat_plan::ModelConfig;
-use onecat_vision::{GlmTowerParams, VisionModelMetadata, VisionWorkspace};
+use onecat_vision::{GlmTowerParams, RgbImage, VisionModelMetadata, VisionWorkspace};
 use onecat_weights::WeightArena;
 
 use super::runner::glm_tower_bridge;
@@ -26,7 +26,7 @@ use super::test_support::{checkpoint, read_streams, session, upload, whole_stage
 use super::vision_tests::{IMAGE_TOKENS, SPLIT, image, other_image, step_input_cut};
 use super::{Glm5Batch, Glm5LayerSpec, Glm5Runner, Glm5RunnerConfig, Glm5StageCapacity};
 use crate::blocks::VisionBridge;
-use crate::{ModelRunner, PipelineStage, StepInput, VisionStepInput};
+use crate::{ModelRunner, PipelineStage, StageSpeculator, StepInput, VisionStepInput};
 
 /// Blocks of one sequence: all of its context.
 const BLOCKS_PER_SEQ: usize = MAX_CONTEXT / BLOCK_SIZE;
@@ -102,6 +102,7 @@ impl FirstStage {
             block_size: BLOCK_SIZE as i32,
             num_blocks: first.block_table.len() as i32,
             indexer_ring: 16,
+            drafter: None,
         };
         let stage = stage_of(sess, &self.arena, &self.cfg, &spec, 0..2, &cap, stream)?;
         let mut streams = Vec::new();
@@ -318,6 +319,62 @@ fn first_stage_graph_captured_after_a_picture_step_holds_no_scatter() -> Result<
     assert!(
         replay(false)? == want,
         "the graph captured after a picture step differs: it holds the scatter of that step"
+    );
+    Ok(())
+}
+
+/// A verify behind a picture scatters none of its rows into the draft tokens, and what it computes
+/// depends on the picture the prompt showed: the drafts are judged against it.
+#[test]
+#[ignore = "needs GLM_CHECKPOINT_DIR, GLM5_TEST_PACK_DIR: the GLM-5.3-Flash checkpoint and a folder next to which the stage packs are made"]
+fn first_stage_verify_behind_a_picture_scatters_nothing_and_depends_on_it() -> Result<()> {
+    const PROMPT: usize = 60;
+    const VERIFY: usize = 4;
+    let stage = FirstStage::load()?;
+    let ids = token_ids(PROMPT + VERIFY, stage.cfg.vocab_size);
+    let verify = single_sequence_step(&ids[PROMPT..], PROMPT, false);
+    let run = |picture: RgbImage, content_hash: u64, dropped_by_hand: bool| -> Result<Vec<u8>> {
+        // The picture starts the prompt: its rows would fall on the verify's if they stayed.
+        let prefill = StepInput {
+            vision_inputs: vec![VisionStepInput {
+                image: Arc::new(picture),
+                ..step_input_cut(content_hash, 0..IMAGE_TOKENS, 0)
+            }],
+            ..single_sequence_step(&ids[..PROMPT], 0, true)
+        };
+        let (sess, stream) = (&stage.sess, stage.sess.compute_stream());
+        let mut runner = Glm5Runner::new(
+            sess,
+            load_arena(sess, &stage.checkpoint, SPLIT, 0)?,
+            &stage.cfg,
+            &Glm5RunnerConfig {
+                max_step_tokens: PROMPT,
+                kv_blocks: BLOCKS_PER_SEQ + 1,
+                spec_tokens: VERIFY - 1,
+                ..config(&stage.cfg)
+            },
+            0,
+        )?;
+        stage.handed_over(&mut runner, &prefill)?;
+        if dropped_by_hand {
+            runner.vision.as_mut().context("no tower")?.clear_pending();
+        }
+        runner.prepare_step(sess, &verify, stream)?;
+        runner.set_verify_save_rollback_state(true);
+        runner.forward_prepared(sess, None, verify.forward_dims(), None, stream)?;
+        runner.set_verify_save_rollback_state(false);
+        ops_mem::stream_sync(stream)?;
+        let (egress, _) = runner.handover_egress();
+        read_streams(sess, egress, VERIFY, stage.hidden)
+    };
+    let want = run(image(), CONTENT_HASH, true)?;
+    assert!(
+        run(image(), CONTENT_HASH, false)? == want,
+        "the verify behind a picture differs: rows of the picture were scattered into its tokens"
+    );
+    assert!(
+        run(other_image(), CONTENT_HASH + 1, false)? != want,
+        "the verify does not depend on the picture of the prompt"
     );
     Ok(())
 }
