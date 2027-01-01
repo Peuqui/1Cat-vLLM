@@ -141,6 +141,7 @@ if(TARGET test_moe_nvfp4_workspace_path)
   target_link_libraries(test_moe_nvfp4_workspace_path PRIVATE CUDA::cuda_driver)
 endif()
 
+onecat_sm75_add_test(test_mla_index_pool4 "${ONECAT_CORE_DIR}/tests/test_mla_index_pool4.cu")
 onecat_sm75_add_test(test_mla_latent_int8 "${ONECAT_CORE_DIR}/tests/test_mla_latent_int8.cu")
 onecat_sm75_add_test(test_mla_attn_scalar_fp16 "${ONECAT_CORE_DIR}/tests/test_mla_attn_scalar_fp16.cu")
 # The latent test knows which kernel the library of its architecture holds.
@@ -160,6 +161,7 @@ target_link_libraries(bench_mla_latent_tc PRIVATE 1cat_sm75 CUDA::cudart pthread
 
 onecat_sm75_add_test(test_abi_layout "${ONECAT_CORE_DIR}/tests/test_abi_layout.cu")
 onecat_sm75_add_test(test_qsa_topk_order "${ONECAT_CORE_DIR}/tests/test_qsa_topk_order.cu")
+onecat_sm75_add_test(test_qsa_index_rope "${ONECAT_CORE_DIR}/tests/test_qsa_index_rope.cu")
 onecat_sm75_add_test(test_kda_recurrent "${ONECAT_CORE_DIR}/tests/test_kda_recurrent.cu")
 onecat_sm75_add_test(test_comm_abort_rendezvous "${ONECAT_CORE_DIR}/tests/test_comm_abort_rendezvous.cu")
 onecat_sm75_add_test(test_gemm_head_batched_skinny "${ONECAT_CORE_DIR}/tests/test_gemm_head_batched_skinny.cu")

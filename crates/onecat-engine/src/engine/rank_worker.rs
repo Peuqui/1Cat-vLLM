@@ -6,9 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, mpsc as std_mpsc};
 
 use anyhow::Result;
-use onecat_kv::HiCacheEvictOp;
 use onecat_models::blocks::step_io;
-use onecat_models::{ForwardOutcome, StepCancelContext, StepInput};
+use onecat_models::{ForwardOutcome, StepCancelContext};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::{Comm, DeviceMutPtr, OnecatStream, Session, SmPartition, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
@@ -29,8 +28,7 @@ use super::types::{
 #[path = "rank_worker_aux.rs"]
 mod rank_worker_aux;
 use rank_worker_aux::{
-    execute_hicache_evicts_lockstep, execute_hicache_prefetches_lockstep,
-    execute_state_l2_demotes_lockstep, execute_state_l2_promotes_lockstep,
+    execute_prefix_transfers, execute_state_l2_demotes_lockstep,
     execute_state_slab_to_hicache_handoff_lockstep, execute_warm_vision_cache,
     prepare_step_lockstep, resolve_decode_graph_key, resolve_mtp_graph_bucket,
     run_mtp_prefill_sync, start_state_l2_demotes_ahead_lockstep, sync_in_round,
@@ -362,14 +360,20 @@ pub(super) fn rank_worker_main(
                 }
             }
             WorkerCmd::EmbedChunk {
+                tiered,
                 step,
                 hicache_evict_ops,
             } => {
                 let stream = select_stream(main_restricted.as_ref(), &mut last_restricted, false);
                 let res = match active.as_mut() {
-                    Some(st) => {
-                        execute_rank_embed_chunk(&ctx, st, &step, &hicache_evict_ops, stream)
-                    }
+                    Some(st) => rank_worker_aux::execute_rank_embed_chunk(
+                        &ctx,
+                        st,
+                        &step,
+                        &hicache_evict_ops,
+                        tiered,
+                        stream,
+                    ),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
                 if send_worker_res(&ctx, &done_tx, res) {
@@ -389,24 +393,6 @@ fn send_worker_res(
         let _ = onecat_ops::comm::abort(c);
     }
     tx.send(res).is_err()
-}
-
-fn execute_rank_embed_chunk(
-    ctx: &RankCtx,
-    st: &mut ActiveRankState,
-    step: &StepInput,
-    hicache_evict_ops: &[HiCacheEvictOp],
-    stream: OnecatStream,
-) -> Result<WorkerResult> {
-    rank_worker_aux::settle_before_embed(st, stream)?;
-    execute_state_slab_to_hicache_handoff_lockstep(ctx, st, hicache_evict_ops)?;
-    execute_hicache_evicts_lockstep(ctx, st, hicache_evict_ops, stream)?;
-    prepare_step_lockstep(ctx, st, step, stream)?;
-    let hidden = st
-        .runner
-        .embed_step(&ctx.sess, ctx.comm.as_ref(), step, stream)?;
-    stream_sync(stream)?;
-    Ok(WorkerResult::EmbedHidden(hidden))
 }
 
 fn execute_rank_mtp_round(
@@ -438,15 +424,16 @@ fn execute_rank_mtp_round(
         dispatch.kv_overflow_active,
         stream,
     )?;
-    execute_hicache_evicts_lockstep(ctx, st, &dispatch.hicache_evict_ops, stream)?;
-    if !dispatch.tail_saves.is_empty() {
-        st.runner.save_state_tails(&dispatch.tail_saves, stream)?;
-    }
-    if !dispatch.released_gdn_slots.is_empty() {
-        st.runner.release_gdn_slots(&dispatch.released_gdn_slots);
-    }
-    execute_hicache_prefetches_lockstep(ctx, st, &dispatch.hicache_prefetch_ops, stream)?;
-    execute_state_l2_promotes_lockstep(ctx, st, &dispatch.state_l2_promote_ops, stream)?;
+    execute_prefix_transfers(
+        ctx,
+        st,
+        &dispatch.hicache_evict_ops,
+        &dispatch.hicache_prefetch_ops,
+        &dispatch.state_l2_promote_ops,
+        &dispatch.tail_saves,
+        &dispatch.released_gdn_slots,
+        stream,
+    )?;
     start_state_l2_demotes_ahead_lockstep(ctx, st, &dispatch.state_l2_demote_ops, stream)?;
     let k = dispatch.round.mtp_steps as usize;
     let max_k = st.runner.mtp_steps();
@@ -560,15 +547,16 @@ fn execute_rank_step(
         step.kv_overflow_active,
         stream,
     )?;
-    execute_hicache_evicts_lockstep(ctx, st, &step.hicache_evict_ops, stream)?;
-    if !step.tail_saves.is_empty() {
-        st.runner.save_state_tails(&step.tail_saves, stream)?;
-    }
-    if !step.released_gdn_slots.is_empty() {
-        st.runner.release_gdn_slots(&step.released_gdn_slots);
-    }
-    execute_hicache_prefetches_lockstep(ctx, st, &step.hicache_prefetch_ops, stream)?;
-    execute_state_l2_promotes_lockstep(ctx, st, &step.state_l2_promote_ops, stream)?;
+    execute_prefix_transfers(
+        ctx,
+        st,
+        &step.hicache_evict_ops,
+        &step.hicache_prefetch_ops,
+        &step.state_l2_promote_ops,
+        &step.tail_saves,
+        &step.released_gdn_slots,
+        stream,
+    )?;
     start_state_l2_demotes_ahead_lockstep(ctx, st, &step.state_l2_demote_ops, stream)?;
     if !step.restore_gdn_copies.is_empty() {
         st.runner
@@ -589,9 +577,8 @@ fn execute_rank_step(
         }
         None => {
             prepare_step_lockstep(ctx, st, &step.input, stream)?;
-            if let Some((src, dst, rows)) = step.split_save {
-                st.runner
-                    .plan_split_save([src, dst], rows, &step.input, stream)?;
+            if !step.split_saves.is_empty() {
+                st.runner.plan_split_saves(&step.split_saves, &step.input)?;
             }
             let caps = ctx.model_cfg.family.capabilities();
             let runner_accepts_empty_logits = ctx.model_cfg.num_gdn_layers() > 0

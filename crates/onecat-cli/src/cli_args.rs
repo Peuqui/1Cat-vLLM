@@ -262,6 +262,7 @@ pub(crate) enum Commands {
         max_concurrency: Option<usize>,
         #[arg(long, default_value_t = 4096)]
         prefill_chunk: usize,
+        /// KV codec: fp16, int8, fp8, nvfp4, tq4_nc, or k8v4 (K INT8 + V NVFP4, global layers only).
         #[arg(long, default_value = "fp16")]
         kv_codec: String,
         #[arg(long, default_value_t = 0.90)]
@@ -278,6 +279,9 @@ pub(crate) enum Commands {
         /// Disable adaptive dynamic speculative width (force fixed-K draft steps).
         #[arg(long)]
         no_spec_dynamic: bool,
+        /// Turn the prefix cache off.
+        #[arg(long)]
+        no_prefix_cache: bool,
         #[arg(long)]
         no_strict: bool,
         /// Emit machine-readable JSON execution plan (for 1Cat Studio preflight).
@@ -477,6 +481,7 @@ pub(crate) enum Commands {
         max_context: Option<usize>,
         #[arg(long, default_value_t = 4096)]
         prefill_chunk: usize,
+        /// KV codec: fp16, int8, fp8, nvfp4, tq4_nc, or k8v4 (K INT8 + V NVFP4, global layers only).
         #[arg(long, default_value = "fp16")]
         kv_codec: String,
         #[arg(long, default_value_t = 0.90)]
@@ -492,6 +497,9 @@ pub(crate) enum Commands {
         /// Disable adaptive dynamic speculative width (force fixed-K for regression benchmarks).
         #[arg(long)]
         no_spec_dynamic: bool,
+        /// Turn the prefix cache off.
+        #[arg(long)]
+        no_prefix_cache: bool,
         #[arg(long)]
         no_cudagraph: bool,
         #[arg(long)]
@@ -569,6 +577,7 @@ pub(crate) enum Commands {
         max_concurrency: Option<usize>,
         #[arg(long, default_value_t = 4096)]
         prefill_chunk: usize,
+        /// KV codec: fp16, int8, fp8, nvfp4, tq4_nc, or k8v4 (K INT8 + V NVFP4, global layers only).
         #[arg(long, default_value = "fp16")]
         kv_codec: String,
         #[arg(long, default_value_t = 0.90)]
@@ -591,6 +600,9 @@ pub(crate) enum Commands {
         /// Disable adaptive dynamic speculative width (default: enabled for serve).
         #[arg(long)]
         no_spec_dynamic: bool,
+        /// Turn the prefix cache off.
+        #[arg(long)]
+        no_prefix_cache: bool,
         #[arg(long)]
         no_cudagraph: bool,
         #[arg(long)]
