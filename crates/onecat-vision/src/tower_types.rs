@@ -306,6 +306,8 @@ pub struct VisionWorkspace {
     pub(crate) d_proj_mid: DeviceBuffer,
     pub(crate) d_vision_embeds: DeviceBuffer,
     pub(crate) d_vision_positions: DeviceBuffer,
+    /// The block that runs, when the ranks share the weights (`tower_fetch`).
+    pub(crate) d_block: DeviceBuffer,
 }
 
 impl VisionWorkspace {
@@ -332,6 +334,7 @@ impl VisionWorkspace {
             d_proj_mid: sess.alloc_buffer(0)?,
             d_vision_embeds: sess.alloc_buffer(0)?,
             d_vision_positions: sess.alloc_buffer(0)?,
+            d_block: sess.alloc_buffer(0)?,
         })
     }
 
@@ -369,6 +372,7 @@ impl VisionWorkspace {
             &self.d_mlp_gate_up,
             &self.d_merged,
             &self.d_proj_mid,
+            &self.d_block,
         ]
         .iter()
         .map(|buf| buf.len())
@@ -408,6 +412,7 @@ impl VisionWorkspace {
             &mut self.d_mlp_gate_up,
             &mut self.d_merged,
             &mut self.d_proj_mid,
+            &mut self.d_block,
         ] {
             if !buf.is_empty() {
                 *buf = sess.alloc_buffer(0)?;
@@ -587,6 +592,16 @@ impl VisionWorkspace {
             &mut synced,
         )?;
         Ok(())
+    }
+
+    pub(crate) fn ensure_block(
+        &mut self,
+        sess: &Session,
+        bytes: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let mut synced = false;
+        ensure_buf_stream(sess, &mut self.d_block, bytes, Some(stream), &mut synced)
     }
 
     /// The two further buffers of a gated MLP (`VisionMlpWeights::SwiGlu`).
