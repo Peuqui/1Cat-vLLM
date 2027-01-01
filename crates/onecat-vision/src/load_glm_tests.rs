@@ -178,3 +178,63 @@ fn a_packed_glm_directory_resolves_like_its_checkpoint() {
         format!("{:?}", crate::glm_fixture::metadata().unwrap())
     );
 }
+
+#[test]
+fn glm_tower_params_come_from_the_checkpoint_and_name_every_gap() {
+    let (config, processor) = (config_json().unwrap(), processor_config_json().unwrap());
+    let params = GlmTowerParams::from_json(&config, &processor).unwrap();
+    assert_eq!(params.depth, 24);
+    assert_eq!(params.rms_norm_eps, 1e-5);
+    assert_eq!(params.swiglu_limit, 10.0);
+    assert_eq!(params.image_mean, [0.48145466, 0.4578275, 0.40821073]);
+    assert_eq!(params.image_std, [0.26862954, 0.261_302_6, 0.275_777_1]);
+
+    for key in ["depth", "rms_norm_eps", "swiglu_limit"] {
+        let mut broken = config.clone();
+        broken["vision_config"].as_object_mut().unwrap().remove(key);
+        let err = GlmTowerParams::from_json(&broken, &processor)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(key), "{key}: {err}");
+    }
+    for key in ["image_mean", "image_std"] {
+        let mut broken = processor.clone();
+        broken["image_processor"]
+            .as_object_mut()
+            .unwrap()
+            .remove(key);
+        let err = GlmTowerParams::from_json(&config, &broken)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(key), "{key}: {err}");
+
+        let mut short = processor.clone();
+        short["image_processor"][key] = json!([0.5, 0.5]);
+        let err = GlmTowerParams::from_json(&config, &short)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("3 values"), "{key}: {err}");
+    }
+}
+
+/// The pixels are divided by `image_std`: a zero, a negative or a value that is not finite is an
+/// error naming the key. So is a mean that is not finite.
+#[test]
+fn glm_tower_params_refuse_a_normalisation_that_cannot_be_applied() {
+    let (config, processor) = (config_json().unwrap(), processor_config_json().unwrap());
+    for (key, values) in [
+        ("image_std", json!([0.5, 0.0, 0.5])),
+        ("image_std", json!([0.5, -0.5, 0.5])),
+        // Finite as JSON, infinite as f32.
+        ("image_std", json!([0.5, 0.5, 1e39])),
+        ("image_mean", json!([1e39, 0.5, 0.5])),
+    ] {
+        let mut broken = processor.clone();
+        broken["image_processor"][key] = values.clone();
+        let result = GlmTowerParams::from_json(&config, &broken);
+        let Err(err) = result else {
+            panic!("{key} {values} was accepted");
+        };
+        assert!(err.to_string().contains(key), "{key} {values}: {err}");
+    }
+}

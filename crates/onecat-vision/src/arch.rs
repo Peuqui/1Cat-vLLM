@@ -251,9 +251,9 @@ impl VisionAdapterConfig {
                 mrope_section: [0, 0, 0],
                 merge_grouped_patches: false,
             },
-            // Geometry and pixel budget of a GLM model come from its checkpoint alone
-            // (`VisionModelMetadata`); this entry only says which positions its text uses. The
-            // normalization is applied by the vision tower, which this crate does not have yet.
+            // Geometry, pixel budget and normalization of a GLM model come from its checkpoint
+            // alone (`VisionModelMetadata`, `GlmTowerParams`); this entry only says which
+            // positions its text uses.
             VisionArch::GlmVl => Self {
                 arch,
                 patch_size: 0,

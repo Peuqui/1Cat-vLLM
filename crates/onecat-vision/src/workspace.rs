@@ -155,6 +155,16 @@ impl VisionWorkspace {
         Self { bufs, fixed: true }
     }
 
+    /// The shape this workspace sizes its buffers from. Views the caller placed hold no padding
+    /// for the shares of a batch split over ranks: `encode_prepared` never splits on them.
+    pub(crate) fn dims(&self, tower: &VisionTower) -> VisionWorkspaceDims {
+        let mut dims = tower.workspace_dims();
+        if self.fixed {
+            dims.split_slack_rows = 0;
+        }
+        dims
+    }
+
     /// Most images one encode batch may hold: views carry per-image buffers of a fixed size; a
     /// workspace of its own grows.
     pub fn max_batch_images(&self) -> usize {
@@ -215,7 +225,12 @@ impl VisionWorkspace {
         target: EncodeTarget,
         stream: OnecatStream,
     ) -> Result<()> {
-        let mut needed = tower.encode_buffer_bytes(num_patches, num_images);
+        let mut needed = self.dims(tower).buffer_bytes(
+            num_patches,
+            num_images,
+            0,
+            tower.weights.dequant_bytes(),
+        );
         if target == EncodeTarget::StepRows {
             // The output is written into the step's rows: the encode's own buffer is not used.
             needed.step_embeds = std::mem::take(&mut needed.vision_embeds);

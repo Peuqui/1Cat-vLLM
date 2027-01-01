@@ -85,7 +85,8 @@ pub(super) fn load_reference_arena(
     load_reference_rank(sess, None, &dir, 0, 1)
 }
 
-/// The model config of pack `split` / `stage`, made first if it is not there.
+/// The model config of the stage's pack: what the engine plans and builds the stage from, the
+/// vision tower of the pack included. The pack is made first if it is not there.
 pub(super) fn pack_config(checkpoint: &Path, split: &str, stage: usize) -> Result<ModelConfig> {
     let pack_dir = pack_dir(split, stage)?;
     ensure_pack(checkpoint, &pack_dir, split, stage)?;

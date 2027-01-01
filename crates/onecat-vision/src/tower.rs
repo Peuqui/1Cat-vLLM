@@ -187,18 +187,23 @@ impl VisionTower {
     /// step scatters when `ws` holds the batch there, into the encode's own buffer when it does
     /// not (`EncodeTarget::for_output`).
     pub fn encode_target(&self, ws: &VisionWorkspace, batch: &PreparedVisionBatch) -> EncodeTarget {
-        let output = self
-            .encode_buffer_bytes(batch.total_patches, batch.num_images)
-            .vision_embeds;
-        EncodeTarget::for_output(output, ws.fixed_step_bytes())
+        let dims = ws.dims(self);
+        let dequant = self.weights.dequant_bytes();
+        let output = dims.buffer_bytes(batch.total_patches, batch.num_images, 0, dequant);
+        EncodeTarget::for_output(output.vision_embeds, ws.fixed_step_bytes())
+    }
+
+    /// The shape every buffer of this loaded tower is sized from.
+    pub(crate) fn workspace_dims(&self) -> VisionWorkspaceDims {
+        VisionWorkspaceDims {
+            fetched_block_bytes: self.fetch_bytes(),
+            ..self.config.workspace_dims(&self.weights)
+        }
     }
 
     /// The buffers an encode of `patches` patches in `images` images needs, its output among them.
     pub fn encode_buffer_bytes(&self, patches: usize, images: usize) -> VisionBufferBytes {
-        let dims = VisionWorkspaceDims {
-            fetched_block_bytes: self.fetch_bytes(),
-            ..self.config.workspace_dims(&self.weights)
-        };
+        let dims = self.workspace_dims();
         dims.buffer_bytes(patches, images, 0, self.weights.dequant_bytes())
     }
 
@@ -237,7 +242,7 @@ impl VisionTower {
             stream,
         )?;
         let output = ws.encode_output(target);
-        let group = split_group(&self.config, batch, comm);
+        let group = split_group(&self.config, batch, comm).filter(|_| !ws.is_fixed());
         let share = match group {
             Some(c) => PatchShare::of(
                 batch.total_patches,

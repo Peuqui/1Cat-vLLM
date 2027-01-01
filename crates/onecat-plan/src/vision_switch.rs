@@ -3,7 +3,10 @@
 //! which tensors it leaves out. Read by the planner (the weight arena it budgets) and by the
 //! `.1cw` loader (`onecat_weights::loader_vision`, the arena it allocates), so both agree.
 
-/// `false` when `ONECAT_VISION` is `0`, `off`, `false` or `no` (any case).
+/// `false` when `ONECAT_VISION` is `0`, `off`, `false` or `no` (any case). Whether a load puts the
+/// pack's vision tensors into the weight arena: the runner of every family runs the tower its
+/// packs carry (GLM on a first stage of one card, a wider one with a tower is refused), so the
+/// switch alone decides.
 pub fn vision_switched_on() -> bool {
     std::env::var("ONECAT_VISION").map_or(true, |v| {
         !matches!(

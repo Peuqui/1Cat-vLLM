@@ -17,14 +17,13 @@
 // to a tolerance.
 
 use super::runner_tests::{MAX_BATCH, Row, STREAMS, config, device_ints, sequences_step};
-use super::stage_tests::{load_arena, token_ids};
+use super::stage_tests::{load_arena, pack_config, token_ids};
 use super::test_support::{activations, checkpoint, f16_to_f32, session, whole_stage};
 use super::{Glm5LayerSpec, Glm5Runner};
 use crate::{ModelRunner, PipelineStage, StepInput};
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DevicePtr, GraphCache, Session};
-use onecat_plan::ModelConfig;
 
 const BUCKET: usize = 4;
 const PROMPTS: [usize; 3] = [5, 3, 4];
@@ -120,7 +119,7 @@ fn three_sequences(
 
 /// Prefills the three prompts, then decodes `DECODE_STEPS` steps in `mode`.
 fn run(stage_kind: Stage, mode: Mode, checkpoint: &std::path::Path) -> Result<Vec<Decoded>> {
-    let cfg = ModelConfig::from_model_dir(checkpoint)?;
+    let cfg = pack_config(checkpoint, stage_kind.pack().0, stage_kind.pack().1)?;
     let spec = Glm5LayerSpec::from_model_config(&cfg, &whole_stage(&cfg)?);
     let hidden = spec.hc.hidden_size as usize;
     let vocab = cfg.vocab_size;

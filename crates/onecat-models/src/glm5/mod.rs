@@ -122,6 +122,14 @@ mod verify_mixed_tests;
 #[cfg(test)]
 mod verify_rows_tests;
 #[cfg(test)]
+mod vision_large_tests;
+#[cfg(test)]
+mod vision_reference_tests;
+#[cfg(test)]
+mod vision_runner_tests;
+#[cfg(test)]
+mod vision_tests;
+#[cfg(test)]
 mod workspace_tests;
 
 pub use hc::{Glm5HcScratch, Glm5HcSpec, Glm5HyperConn};

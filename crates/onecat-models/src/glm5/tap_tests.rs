@@ -88,6 +88,7 @@ fn stage_taps_equal_the_mean_of_the_streams_after_their_layers() -> Result<()> {
         buffers.token_ids(),
         None,
         stream,
+        |_| Ok(()),
         |index| {
             // Before layer 2: the streams after layer 1.
             if index == 2 {

@@ -48,6 +48,9 @@ pub struct LoadOptions {
     pub load_vision: bool,
     /// Tensors the ranks may share one copy of: the model copies them before use (`is_shared`).
     pub shareable: fn(&str) -> bool,
+    /// Takes the pack's vision tensors (`loader_vision`), by default as `ONECAT_VISION` says. The
+    /// planner and Muse-Glimmer's sidecar follow the switch, not this: another value mismatches them.
+    pub load_vision: bool,
 }
 
 impl Default for LoadOptions {
@@ -63,6 +66,7 @@ impl Default for LoadOptions {
             host_shared: Arc::default(),
             load_vision: crate::loader_vision::vision_switched_on(),
             shareable: |_| false,
+            load_vision: crate::loader_vision::vision_switched_on(),
         }
     }
 }

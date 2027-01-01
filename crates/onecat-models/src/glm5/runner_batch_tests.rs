@@ -30,7 +30,7 @@ use onecat_plan::ModelConfig;
 
 use super::runner_graph_tests::Stage;
 use super::runner_tests::{Row, STREAMS, config, sequences_step};
-use super::stage_tests::{load_arena, token_ids};
+use super::stage_tests::{load_arena, pack_config, token_ids};
 use super::test_support::{activations, checkpoint, f16_to_f32, rel_rms, session, whole_stage};
 use super::{Glm5LayerSpec, Glm5Runner, Glm5RunnerConfig};
 use crate::{ModelRunner, PipelineStage};
@@ -135,14 +135,14 @@ impl Input {
 /// What every request got at every step it took part in, from a fresh runner that runs the steps
 /// of the schedule with the requests `members` only.
 fn run(kind: Stage, members: &[usize], checkpoint: &Path) -> Result<Vec<Vec<Vec<f32>>>> {
-    let cfg = ModelConfig::from_model_dir(checkpoint)?;
+    let (split, stage) = kind.pack();
+    let cfg = pack_config(checkpoint, split, stage)?;
     let hidden = Glm5LayerSpec::from_model_config(&cfg, &whole_stage(&cfg)?)
         .hc
         .hidden_size as usize;
     let vocab = cfg.vocab_size;
     let sess: Session = session()?;
     let stream = sess.compute_stream();
-    let (split, stage) = kind.pack();
     let mut runner = Glm5Runner::new(
         &sess,
         load_arena(&sess, checkpoint, split, stage)?,
