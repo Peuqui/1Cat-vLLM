@@ -22,6 +22,7 @@ use super::looped_pp_async::{
 };
 use super::looped_pp_step::finish_looped_stage3_standard;
 use super::reply_collector::StageRankReply;
+use super::stage_step_pack::forward_logit_indices;
 use super::stage_step_spec::{
     record_prompt_tokens_tls, reset_sparse_slots_tls, run_verify6_sparse_rejection,
     seed_penalty_slots_tls, settle_penalty_rounds_tls,
@@ -392,12 +393,22 @@ fn execute_stage3_full(
     apply_frame_maintenance(ctx, runner, async_state, frame)?;
     let prep = prepare_looped_frame(ctx, runner, async_state, frame, true)?;
     let step = &frame.step;
-    let logit_indices = if prep.is_prefill_ctx_only {
+    let sanitized_logits = if !prep.is_prefill_dspark_ctx
+        && !prep.is_verify
+        && !step.input.is_pure_decode
+        && prep.use_graph_key.is_none()
+        && !step.input.logit_token_indices.is_empty()
+    {
+        Some(forward_logit_indices(step))
+    } else {
+        None
+    };
+    let logit_indices = if prep.is_prefill_dspark_ctx {
         Some(&[][..])
     } else if prep.is_verify || step.input.is_pure_decode || prep.use_graph_key.is_some() {
         None
-    } else if !step.input.logit_token_indices.is_empty() {
-        Some(step.input.logit_token_indices.as_slice())
+    } else if let Some(ref indices) = sanitized_logits {
+        Some(indices.as_ref())
     } else {
         Some(&[][..])
     };
@@ -756,41 +767,5 @@ pub(super) fn execute_looped_pp_rank_step(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::pp_worker::stage_sparse_state::{preinit_sparse_state_tls, with_sparse_state};
-    use onecat_models::VERIFY_REJECTED;
-
-    fn penalized(slot: i32) -> Vec<(i32, i32)> {
-        with_sparse_state(|guard| {
-            let (_, ids, counts) = guard.as_ref().unwrap().hist.build_csr(&[slot]);
-            let mut entries: Vec<_> = ids.into_iter().zip(counts).collect();
-            entries.sort_unstable();
-            entries
-        })
-    }
-
-    /// The looped last stage takes a rejected round back before it samples and keeps a
-    /// committed one.
-    #[test]
-    #[ignore = "needs a GPU"]
-    fn a_rejected_round_leaves_the_looped_history_gpu() -> Result<()> {
-        let sess = Session::new(0)?;
-        sess.bind_thread()?;
-        preinit_sparse_state_tls(&sess, 1, 1024)?;
-        let round = |accept_idx: i32| {
-            with_sparse_state(|guard| {
-                let history = &mut guard.as_mut().unwrap().hist;
-                history.seed_slots(&[(0, vec![(7, 1)])]);
-                history.record_verify_accepts(&[0], &[2], &[9, 7], 2);
-            });
-            settle_last_stage_history(&[], &[0], &[accept_idx]);
-            penalized(0)
-        };
-        assert_eq!(round(VERIFY_REJECTED), vec![(7, 1)]);
-        assert_eq!(round(1), vec![(7, 2), (9, 1)]);
-        settle_last_stage_history(&[PrefixControlDelta::ReleaseSlot { slot: 0 }], &[], &[]);
-        assert_eq!(penalized(0), Vec::new());
-        Ok(())
-    }
-}
+#[path = "looped_pp_exec_tests.rs"]
+mod tests;
