@@ -90,7 +90,7 @@ fn run_stage_verify6_and_dspark_bench(stage_name: &str, stage: usize, dspark: bo
                     releasable: |_| false,
                     host_resident: Vec::new(),
                     host_shared: Default::default(),
-                    shareable: |_| false,
+                    ..LoadOptions::default()
                 };
                 let arena = WeightArena::load_rank(
                     &sess,

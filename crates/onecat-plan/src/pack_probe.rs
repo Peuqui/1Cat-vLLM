@@ -14,6 +14,7 @@ use crate::model_config::ModelConfig;
 use crate::pack_manifest::{DF_META_ELEMS, PackManifest};
 use crate::qsa_index::QsaIndexer;
 use crate::spec_drafter::{DRAFTER_KV_PARTS, DRAFTER_LAYER_PREFIX, DraftRowProjection, dense_part};
+use crate::vision_pack::{VisionTowerInPack, VisionTowerProbe};
 
 /// Resolved speculative drafter availability from `.1cw` manifests, pack metadata, model config,
 /// and sidecars.
@@ -55,6 +56,8 @@ pub(crate) struct OnecwPackProbe {
     pub(crate) df_kv_geom: Option<(usize, usize, usize)>,
     /// Optional DFlash2 sliding window (`meta[10]`) read from `dflash2.config_meta` when >= 44 B.
     pub(crate) df_sliding_window: Option<i32>,
+    /// The vision tower the pack holds (its vision tensors); empty for a pack without one.
+    pub(crate) vision_tower: VisionTowerInPack,
     /// Optional vision sidecar (`vision_tp{N}/rank0.1cw`) GPU arena bytes when vision is enabled.
     pub(crate) vision_sidecar_bytes: u64,
     /// True when the main `rank0.1cw` pack contains active vision weights (vision enabled).
@@ -161,8 +164,10 @@ fn evaluate(manifest: &PackManifest) -> OnecwPackProbe {
     let mut df_embedding_bytes = 0u64;
     let mut df_row_fp16 = [DenseFp16Tensors::default(); DraftRowProjection::COUNT];
     let mut df_kv_fp16_layers = [0usize; DRAFTER_KV_PARTS.len()];
+    let mut vision_tower = VisionTowerProbe::default();
     for t in &manifest.tensors {
         let name = t.name.as_str();
+        vision_tower.add(name, t.nbytes);
         if let Some(rest) = name.strip_prefix(DRAFTER_LAYER_PREFIX)
             && let Some((_, layer_tensor)) = rest.split_once('.')
             && let Some(part) = dense_part(layer_tensor)
@@ -320,6 +325,7 @@ fn evaluate(manifest: &PackManifest) -> OnecwPackProbe {
         has_fp16_dflash2,
         df_kv_geom,
         df_sliding_window,
+        vision_tower: vision_tower.finish(),
         vision_sidecar_bytes: 0,
         has_vision_weights: has_vision_in_manifest && vision_left_out == 0,
         df_selector_rank: if has_dflash2 && has_sel_hp && has_sel_pred && has_sel_succ {

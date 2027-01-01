@@ -12,7 +12,7 @@ use anyhow::{Result, bail};
 use onecat_ops::OnecatQuantLayout;
 
 use crate::format::{ONECW_TENSOR_ALIGN, OnecwManifest, align_up};
-use crate::loader_vision::{is_vision_tensor, vision_switched_on};
+use crate::loader_vision::is_vision_tensor;
 
 /// One tensor cut out of the arena.
 #[derive(Debug, Clone)]
@@ -59,15 +59,10 @@ pub(crate) struct HostResidentLayout {
 impl HostResidentLayout {
     /// Looks `names` up in the manifest and checks that each can be read as raw rows (no repack
     /// touches it). A tensor in the replicated prefix that this rank's file omits is marked
-    /// `in_file == false`; one that straddles the end of the prefix is refused.
-    pub(crate) fn resolve(manifest: &OnecwManifest, names: &[String]) -> Result<Self> {
-        Self::resolve_with_vision(manifest, names, vision_switched_on())
-    }
-
-    /// `resolve` for a given state of the `ONECAT_VISION` switch. With vision off the loader drops
-    /// every vision tensor, which cannot be done to a tensor that already stays in host RAM, so
-    /// naming one is refused.
-    pub(crate) fn resolve_with_vision(
+    /// `in_file == false`; one that straddles the end of the prefix is refused. A load without
+    /// vision (`vision_on` false, `LoadOptions::load_vision`) drops every vision tensor, which
+    /// cannot be done to a tensor that already stays in host RAM, so naming one is refused.
+    pub(crate) fn resolve(
         manifest: &OnecwManifest,
         names: &[String],
         vision_on: bool,
@@ -76,7 +71,7 @@ impl HostResidentLayout {
         for name in names {
             if !vision_on && is_vision_tensor(name) {
                 bail!(
-                    "host-resident tensor '{name}' is a vision tensor, which ONECAT_VISION=0 leaves out of the load"
+                    "host-resident tensor '{name}' is a vision tensor, which a load without vision (ONECAT_VISION=0 or LoadOptions::load_vision) leaves out"
                 );
             }
             let Some(meta) = manifest.tensors.iter().find(|t| &t.name == name) else {

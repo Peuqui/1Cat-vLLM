@@ -9,7 +9,6 @@
 
 use super::*;
 use crate::format::OnecwTensorMeta;
-use crate::loader_vision::drop_vision;
 
 const CHUNK: usize = 400;
 const BIG_CHUNK: usize = 4096;
@@ -224,18 +223,12 @@ fn cut_and_read_for(
     load_vision: bool,
 ) -> (OnecwManifest, Vec<Segment>) {
     let names: Vec<String> = host_resident.iter().map(|s| s.to_string()).collect();
-    let layout = HostResidentLayout::resolve_with_vision(&m, &names, load_vision).unwrap();
+    let layout = HostResidentLayout::resolve(&m, &names, load_vision).unwrap();
     let segments = layout
         .segments(m.file_data_offset_in_arena, m.data_bytes as usize)
         .unwrap();
     layout.apply(&mut m);
-    let skipped = SkippedRuns::from_drop(&mut m, &segments, |manifest, payload_bytes| {
-        if load_vision {
-            VisionDrop::default()
-        } else {
-            drop_vision(manifest, payload_bytes)
-        }
-    });
+    let skipped = SkippedRuns::drop_vision(&mut m, &segments, 0, load_vision);
     let got = reads(&segments, &skipped, BIG_CHUNK);
     (m, got)
 }
@@ -427,10 +420,10 @@ fn hashed_load() -> (
     let file = manifest(0, 3072, 0, 0, tensors);
     let mut after = file.clone();
     let names = vec!["embed".to_string()];
-    let layout = HostResidentLayout::resolve_with_vision(&after, &names, false).unwrap();
+    let layout = HostResidentLayout::resolve(&after, &names, false).unwrap();
     let segments = layout.segments(0, 3072).unwrap();
     layout.apply(&mut after);
-    let skipped = SkippedRuns::from_drop(&mut after, &segments, drop_vision);
+    let skipped = SkippedRuns::drop_vision(&mut after, &segments, 0, false);
     (image, file, after, layout, segments, skipped)
 }
 
@@ -484,4 +477,102 @@ fn a_kept_tensor_missing_from_the_reads_is_refused_by_name() {
         let message = format!("{error:#}");
         assert!(message.contains(&format!("tensor '{name}'")), "{message}");
     }
+}
+
+/// What a load puts on the card is what the plan counts. The GLM planner sizes the text tensors
+/// (`glm_arena_bytes` of what `GlmWeightLayout` lists) and, for a load that takes the vision tower
+/// of the stage 0 pack, the tower (`vision_tower_of_tensors` of the pack's tensors). A load
+/// without vision reads exactly the text bytes into an arena of exactly that size; a load with
+/// vision holds the tower on top, by the planner's count.
+#[test]
+fn a_glm_load_reads_exactly_the_bytes_the_plan_counts() {
+    use onecat_plan::{
+        GlmPackedTensor, ONECW_TENSOR_ALIGN, TpSplit, glm_arena_bytes, vision_tower_of_tensors,
+    };
+
+    // One card: the split of a tensor does not enter the bytes this test counts.
+    let tensor = |name: &str, nbytes: u64| GlmPackedTensor {
+        name: name.to_string(),
+        nbytes,
+        split: TpSplit::Replicated,
+    };
+    let planned = [
+        tensor("embed_tokens.weight", 1000),
+        tensor("layers.0.attn.q_proj.weight", 300),
+        tensor("layers.0.mlp.gate_proj.weight", 512),
+    ];
+    let tower = [
+        tensor("visual.patch_embed.proj.weight", 700),
+        tensor("visual.blocks.0.attn.qkv.weight", 256),
+    ];
+    // The pack: the embedding, the tower, the layer.
+    let in_pack = [&planned[0], &tower[0], &tower[1], &planned[1], &planned[2]];
+    let mut tensors = Vec::new();
+    let mut offset = 0;
+    for t in in_pack {
+        tensors.push(meta(&t.name, offset, t.nbytes, false));
+        offset += t.nbytes.next_multiple_of(ONECW_TENSOR_ALIGN);
+    }
+    let pack = manifest(0, offset, 0, 0, tensors);
+    let read_into_arena = |reads: &[Segment]| -> u64 {
+        reads
+            .iter()
+            .map(|read| match *read {
+                Segment::Arena { len, .. } => len as u64,
+                Segment::Host { .. } => 0,
+            })
+            .sum()
+    };
+    let names = |tensors: &[&GlmPackedTensor]| -> Vec<(String, u64)> {
+        tensors.iter().map(|t| (t.name.clone(), t.nbytes)).collect()
+    };
+    let text_counted = glm_arena_bytes(&planned);
+    let tower_counted =
+        vision_tower_of_tensors(in_pack.iter().map(|t| (t.name.as_str(), t.nbytes))).arena_bytes;
+    assert_eq!(tower_counted, 768 + 256);
+
+    let load = |load_vision: bool| {
+        let (loaded, reads) = cut_and_read_for(pack.clone(), &[], load_vision);
+        let held: Vec<(String, u64)> = loaded
+            .tensors
+            .iter()
+            .map(|t| (t.name.clone(), t.nbytes))
+            .collect();
+        (held, loaded.arena_bytes, read_into_arena(&reads))
+    };
+    let without = (
+        names(&[&planned[0], &planned[1], &planned[2]]),
+        text_counted,
+        text_counted,
+    );
+    let with = (
+        names(&in_pack),
+        text_counted + tower_counted,
+        text_counted + tower_counted,
+    );
+    assert_eq!(load(false), without);
+    assert_eq!(load(true), with);
+}
+
+/// A directory without a `rank0.1cw` is no pack. The planner counts no tower for it (the
+/// configuration of a checkpoint is read before the checkpoint is packed), and no load holds one
+/// either: a load starts by reading that file and fails with its name.
+#[test]
+fn a_directory_without_a_pack_plans_no_tower_and_loads_nothing() {
+    use crate::pack_glm5_layers::tests::Checkpoint;
+    use onecat_plan::VisionWorkspaceCapacity;
+
+    let dir = Checkpoint::new("no-pack", &[]);
+    let planned =
+        VisionWorkspaceCapacity::of_glm_pack(&serde_json::json!({}), &dir.0, &dir.0, true).unwrap();
+    assert_eq!(planned, (0, None));
+    let file = WeightArena::rank_file_path(&dir.0, 0);
+    let error = format!(
+        "{:#}",
+        WeightArena::read_header_and_manifest(&file).unwrap_err()
+    );
+    assert!(
+        error.contains("failed to open .1cw shard") && error.contains("rank0.1cw"),
+        "{error}"
+    );
 }

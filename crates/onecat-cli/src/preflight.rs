@@ -16,8 +16,8 @@ use onecat_plan::{
 };
 use onecat_weights::{
     ExternalDraftKind, SourceFormat, WeightArena, planned_glm5_drafter_ranks,
-    probe_source_qsa_indexer, synthesize_gguf_config_json, validate_mmproj_for_model,
-    validate_onecw_pack_for_plan, validate_overlays_for_source,
+    planned_glm5_vision_tower, probe_source_qsa_indexer, synthesize_gguf_config_json,
+    validate_mmproj_for_model, validate_onecw_pack_for_plan, validate_overlays_for_source,
 };
 
 use crate::cache_cmd::{PackOverlayArgs, bind_layout_to_pack, resolve_mtp_steps};
@@ -166,6 +166,13 @@ pub(crate) fn preflight_model_and_overlays(input: &PreflightInput<'_>) -> Result
             let external_dflash2 = apply_validated_overlays(&mut model_cfg, validated);
             model_cfg.qsa_indexer = probe_qsa_indexer(&model_dir, fmt, &model_cfg);
             let drafter_manifest = glm_drafter_manifest(input, &model_dir, &model_cfg)?;
+            // The pack holds the tower and is cut by this plan, whatever ONECAT_VISION says.
+            if model_cfg.family == ModelFamily::Glm5Next
+                && let Some((bytes, workspace)) = planned_glm5_vision_tower(&model_dir)?
+            {
+                model_cfg.vision_tower_bytes = bytes;
+                model_cfg.vision_workspace = Some(workspace);
+            }
             Ok(PreflightModel {
                 effective_model_dir: model_dir,
                 existing_pack_dir: PathBuf::new(),

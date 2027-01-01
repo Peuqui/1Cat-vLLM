@@ -18,6 +18,7 @@ use crate::glm_scratch::{
 use crate::glm_tp::GlmTpDims;
 use crate::scratch_layout::{ScratchLife, ScratchPhase, ScratchPlacement};
 use crate::scratch_layout_tests::{MIB, SCORES_BYTES, overlap, stage_kinds};
+use crate::vision_buffers::VisionBuffers;
 
 /// One kernel launch: the buffers it reads and writes, and the workspaces it is handed (their
 /// content does not outlive the launch).
@@ -383,6 +384,15 @@ fn every_buffer_has_the_size_of_its_shape() {
                 let slot = placed.remove(format!("draft.{name}").as_str());
                 assert_eq!(slot, Some(0), "{what}: draft.{name}");
             }
+            // Nor does a stage without the vision tower spend any on its buffers.
+            let before = placed.len();
+            placed.retain(|name, bytes| {
+                let tower = name.starts_with("vision.");
+                assert!(!tower || *bytes == 0, "{what}: {name}");
+                !tower
+            });
+            let towers = before - placed.len();
+            assert_eq!(towers, VisionBuffers::<usize>::NAMES.len(), "{what}");
             assert_eq!(placed, shapes(width, tokens), "{what}");
             // One chunk of 8 columns of the head's weight in FP16.
             assert_eq!(bytes.head_workspace, 8 * 4096 * 2, "{what}");

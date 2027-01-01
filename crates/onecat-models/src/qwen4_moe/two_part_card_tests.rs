@@ -471,6 +471,7 @@ fn two_parts_leave_the_hidden_states_of_two_consecutive_passes() {
                     releasable: crate::tensors_freed_after_load(model_cfg),
                     host_resident: Vec::new(),
                     host_shared: Default::default(),
+                    load_vision: false,
                     shareable: crate::tensors_kept_once(model_cfg),
                 };
                 let arena =

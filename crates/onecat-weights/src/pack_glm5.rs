@@ -12,8 +12,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use onecat_plan::{
-    GLM_EXPERT_SCALES, GlmTpDims, ModelConfig, glm_arena_bytes, glm_embedding_tensor,
-    glm_head_tensors, glm_layer_tensors,
+    GLM_EXPERT_SCALES, GlmTpDims, ModelConfig, STAGE_INFO_STAGE, STAGE_INFO_VISION_TOWER,
+    glm_arena_bytes, glm_embedding_tensor, glm_head_tensors, glm_layer_tensors,
 };
 use serde_json::json;
 use tracing::info;
@@ -25,6 +25,7 @@ use crate::glm_tp_cut::{CutEntry, RankBytes};
 use crate::pack_dsv41::{compute_stage_layer_range, resolve_pp_partition};
 use crate::pack_dsv41_layers::{emit_rep_bytes, finalize_and_verify};
 use crate::pack_glm5_layers::{prepare_glm5_head_entries, prepare_glm5_layer_entries};
+use crate::pack_glm5_vision::{GlmVisionSpec, emit_vision_tensors, planned_vision_tower};
 use crate::pack_qwen4::pack_qwen4_moe::{
     ensure_gate_up_share_scale, prepare_moe_or_dense_mlp, write_moe_payload_for_rank,
 };
@@ -39,7 +40,7 @@ use crate::stream_writer::{
 /// Base tag of the auto-pack cache entries of GLM checkpoints. Raise its number
 /// with every change of what the packer writes that a loader of this build does not read as before:
 /// older entries are then packed again instead of being refused at every start.
-pub(crate) const GLM5_PACK_CACHE_TAG: &str = "auto_glm5_v1";
+pub(crate) const GLM5_PACK_CACHE_TAG: &str = "auto_glm5_v2";
 
 /// Source tensor-name prefix of the checkpoint's text model.
 pub(crate) const GLM5_TEXT_PREFIX: &str = "model.language_model";
@@ -191,6 +192,9 @@ pub(crate) fn planned_stage_bytes(model_dir: &Path, opts: &Glm5PackOptions) -> R
     }
     if opts.pp_stage == 0 {
         rank += glm_arena_bytes(&[glm_embedding_tensor(&cfg)]);
+        let store = RawSafetensorsStore::open(model_dir)?;
+        let vision = GlmVisionSpec::of_model_dir(model_dir)?;
+        rank += planned_vision_tower(&store, vision.as_ref())?.arena_bytes;
     }
     if opts.pp_stage + 1 == opts.pp_size {
         rank += glm_arena_bytes(&glm_head_tensors(&cfg, &dims)?);
@@ -226,6 +230,9 @@ pub fn pack_glm5_stage(
     );
 
     let store = RawSafetensorsStore::open(model_dir)?;
+    // Every stage records the tower the first stage holds: each plans the first stage from it.
+    let vision = GlmVisionSpec::of_model_dir(model_dir)?;
+    let vision_tower = planned_vision_tower(&store, vision.as_ref())?;
     let mut moe_layers = Vec::new();
     for l in start_layer..end_layer {
         if !cfg.glm_dense_mlp(l)? {
@@ -258,6 +265,8 @@ pub fn pack_glm5_stage(
         )?;
         store.release_shard(&target_embedding_key());
     }
+    // The vision tower lives on stage 0 only; the planner returns nothing for the other stages.
+    emit_vision_tensors(&mut writers, &store, vision.as_ref(), stage, opts.checksum)?;
     let layers = end_layer - start_layer;
     let head_plan = LayerPlan::head(&cfg, &dims)?;
     for phase in [Phase::Whole, Phase::Sliced] {
@@ -322,11 +331,12 @@ pub fn pack_glm5_stage(
     let elapsed_s = t0.elapsed().as_secs_f64();
     let total_disk_bytes: u64 = stats.iter().map(|s| s.file_bytes).sum();
     let stage_meta = json!({
+        STAGE_INFO_VISION_TOWER: vision_tower,
         "model_arch": cfg.architecture,
         "model_dir": model_dir.display().to_string(),
         "pp_size": pp,
         "tp_size": opts.tp,
-        "pp_stage": stage,
+        STAGE_INFO_STAGE: stage,
         "start_layer": start_layer,
         "end_layer": end_layer,
         (PP_PARTITION_KEY): pp_counts,

@@ -18,6 +18,7 @@ mod glm_fixture;
 pub mod inkling2_vit;
 pub mod load;
 mod load_glm;
+mod load_shapes;
 pub mod mrope;
 mod muse_glimmer_layout;
 pub mod muse_glimmer_vit;

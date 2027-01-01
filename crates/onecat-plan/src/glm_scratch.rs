@@ -22,6 +22,8 @@ use crate::model_config::{LayerKind, ModelConfig};
 use crate::scratch_layout::{
     PersistentScratch, ScratchLayout, ScratchPhase, ScratchSlot, ScratchSteps,
 };
+use crate::vision_buffers::VisionBufferBytes;
+use crate::vision_workspace::{VisionBufferSlots, VisionWorkspaceCapacity};
 
 /// The placement callback of a `place` method: name, size and the steps of the buffer's phase it is
 /// alive in (`glm_scratch_steps.rs`); a persistent placement ignores the steps.
@@ -466,6 +468,7 @@ pub struct GlmScratchDims {
     pub shared_inter: usize,
     pub expert_inter: usize,
     pub dense_inter: usize,
+    pub vision: Option<VisionWorkspaceCapacity>, // the first stage's tower, when the model has one
 }
 
 impl GlmScratchDims {
@@ -492,6 +495,7 @@ impl GlmScratchDims {
             shared_inter: tp.shared_inter,
             expert_inter: tp.moe_inter,
             dense_inter: tp.dense_inter,
+            vision: cfg.vision_workspace,
         }
     }
 }
@@ -567,6 +571,8 @@ pub struct GlmStageScratchBytes {
     pub head_workspace: usize,
     /// What the drafter works in on the last stage of a speculative run.
     pub drafter: DrafterScratchBytes,
+    /// The vision tower's encode on the first stage.
+    pub vision: VisionBufferBytes,
 }
 
 /// Phases of a stage's scratch: the groups of buffers that are alive one at a time. The layout
@@ -601,6 +607,7 @@ pub struct GlmStageScratchSlots {
     pub moe: MoeScratchSlots,
     pub head_workspace: ScratchSlot,
     pub drafter: DrafterScratchSlots,
+    pub vision: VisionBufferSlots,
 }
 
 /// The layout of a stage's scratch: the planner sums `layout.total()` and the runner allocates
@@ -638,8 +645,12 @@ impl GlmStageScratchBytes {
             .place(&mut |name, bytes, _| persistent.place(name, bytes));
         let block_in = persistent.place("block_in", self.block_row);
         let block_out = persistent.place("block_out", self.block_row);
+        // The projected rows wait for the scatter, after the layers' memory was reused: no sharing.
+        let vision_persistent = self
+            .vision
+            .place_persistent(&mut |name, bytes| persistent.place(name, bytes));
         let mut phased = persistent.into_phases();
-        let by_name = place_packed(&mut phased, phase_requests(self), share);
+        let by_name = place_packed(&mut phased, phase_requests(self, vision_persistent), share);
         let PhaseSlots {
             kda,
             mla,
@@ -649,7 +660,8 @@ impl GlmStageScratchBytes {
             head_workspace,
             drafter,
             embedded,
-        } = place_phases(self, &mut |_, name, _, _| by_name[name]);
+            vision,
+        } = place_phases(self, vision_persistent, &mut |_, name, _, _| by_name[name]);
         GlmStageScratchLayout {
             slots: GlmStageScratchSlots {
                 hc,
@@ -657,6 +669,7 @@ impl GlmStageScratchBytes {
                 block_out,
                 streams,
                 embedded,
+                vision,
                 kda,
                 mla,
                 dense,
@@ -731,6 +744,10 @@ pub fn glm_stage_scratch_bytes(
             head_workspace_least_bytes(hidden)
         } else {
             0
+        },
+        vision: match dims.vision {
+            Some(capacity) if layers.is_first => capacity.buffer_bytes(tokens),
+            _ => VisionBufferBytes::default(),
         },
         drafter: DrafterScratchBytes::default(),
     }
