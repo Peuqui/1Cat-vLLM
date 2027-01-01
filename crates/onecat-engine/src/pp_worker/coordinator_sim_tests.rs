@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — The coordinator against simulated stages: what becomes of a verify round that
-// was launched ahead when the next step cannot use it.
+// was launched ahead when the next step can or cannot use it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -11,6 +11,7 @@ use onecat_models::{SpecProfile, StepInput, VerifyWidths};
 use onecat_plan::VerifyLengthConfig;
 
 use super::*;
+use crate::engine::sampler::derive_seq_seed;
 use crate::pp_worker::wire::{
     PpStepResult, STEP_MODE_PREFILL_SPEC, STEP_MODE_STANDARD, STEP_MODE_VERIFY_SPEC,
 };
@@ -27,10 +28,16 @@ mod drafting_again_tests;
 #[path = "verify_length_tests.rs"]
 mod verify_length_tests;
 
+#[path = "parked_round_sim_tests.rs"]
+mod parked_round_sim_tests;
+
 use sim_stage::{SLOTS, SimStage, VOCAB};
 
 const DRAFT_BLOCK: usize = 5;
 const BLOCK_SIZE: usize = 16;
+/// The seed of the simulated requests; a decode step carries the seed derived from it and from the
+/// tokens the sequence has generated, as the scheduler does.
+const REQUEST_SEED: u64 = 77;
 /// Grammar mask that forbids every second token.
 const MASK: u32 = 0b1_0101_0101_0101_0101;
 
@@ -149,7 +156,17 @@ impl Cluster {
         self.stage.lock().unwrap()
     }
 
-    fn step(&mut self, mut step: PpStepWire) -> PpStepResult {
+    fn step(&mut self, step: PpStepWire) -> PpStepResult {
+        self.step_with_providers(step, &[])
+    }
+
+    /// A step in which the scheduler holds a latent token mask provider for the marked sequences.
+    fn step_with_providers(
+        &mut self,
+        mut step: PpStepWire,
+        has_mask_provider: &[bool],
+    ) -> PpStepResult {
+        let base_seeds = vec![REQUEST_SEED; step.input.num_seqs as usize];
         self.step_offset += 1;
         step.step_offset = self.step_offset;
         if self.penalties {
@@ -163,7 +180,7 @@ impl Cluster {
             step.min_ps = vec![0.0; n];
         }
         self.coord
-            .execute_step_multi(Arc::new(step), true, &[], &[])
+            .execute_step_multi(Arc::new(step), true, has_mask_provider, &base_seeds)
             .unwrap()
     }
 
@@ -194,6 +211,10 @@ impl Cluster {
             seqs.iter().map(|(s, _)| s.slot).collect(),
             true,
         );
+        step.seeds = seqs
+            .iter()
+            .map(|(s, _)| derive_seq_seed(REQUEST_SEED, s.output.len() as u64))
+            .collect();
         if seqs.iter().any(|(_, ask)| *ask == Ask::Mask) {
             step.token_mask_bitmasks = seqs
                 .iter()
