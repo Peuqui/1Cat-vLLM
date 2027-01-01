@@ -6,9 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, mpsc as std_mpsc};
 
 use anyhow::Result;
-use onecat_kv::HiCacheEvictOp;
 use onecat_models::blocks::step_io;
-use onecat_models::{ForwardOutcome, StepCancelContext, StepInput};
+use onecat_models::{ForwardOutcome, StepCancelContext};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::{Comm, DeviceMutPtr, OnecatStream, Session, SmPartition, stream_sync};
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
@@ -19,9 +18,7 @@ use crate::request::TokenLogprobInfo;
 use super::host_kv_slab::SharedHostKvRegistry;
 use super::lane_boot::admits_decode_graph;
 use super::rank_worker_init::{ActiveRankState, RankCtx, query_used_vram, rank_worker_init};
-use super::sampler::{
-    execute_sparse_spec_rejection, execute_sparse_spec_rejection_masked, sample_standard_step,
-};
+use super::sampler::{execute_sparse_spec_rejection_masked, sample_standard_step};
 use super::types::{
     MtpRoundDispatch, OverlapRankState, RankInitReport, StepDispatch, WorkerCmd, WorkerResult,
 };
@@ -29,8 +26,7 @@ use super::types::{
 #[path = "rank_worker_aux.rs"]
 mod rank_worker_aux;
 use rank_worker_aux::{
-    execute_hicache_evicts_lockstep, execute_hicache_prefetches_lockstep,
-    execute_state_l2_demotes_lockstep, execute_state_l2_promotes_lockstep,
+    execute_prefix_transfers, execute_state_l2_demotes_lockstep,
     execute_state_slab_to_hicache_handoff_lockstep, execute_warm_vision_cache,
     prepare_step_lockstep, resolve_decode_graph_key, resolve_mtp_graph_bucket,
     run_mtp_prefill_sync, start_state_l2_demotes_ahead_lockstep, sync_in_round,
@@ -364,14 +360,20 @@ pub(super) fn rank_worker_main(
                 }
             }
             WorkerCmd::EmbedChunk {
+                tiered,
                 step,
                 hicache_evict_ops,
             } => {
                 let stream = select_stream(main_restricted.as_ref(), &mut last_restricted, false);
                 let res = match active.as_mut() {
-                    Some(st) => {
-                        execute_rank_embed_chunk(&ctx, st, &step, &hicache_evict_ops, stream)
-                    }
+                    Some(st) => rank_worker_aux::execute_rank_embed_chunk(
+                        &ctx,
+                        st,
+                        &step,
+                        &hicache_evict_ops,
+                        tiered,
+                        stream,
+                    ),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
                 if send_worker_res(&ctx, &done_tx, res) {
@@ -391,24 +393,6 @@ fn send_worker_res(
         let _ = onecat_ops::comm::abort(c);
     }
     tx.send(res).is_err()
-}
-
-fn execute_rank_embed_chunk(
-    ctx: &RankCtx,
-    st: &mut ActiveRankState,
-    step: &StepInput,
-    hicache_evict_ops: &[HiCacheEvictOp],
-    stream: OnecatStream,
-) -> Result<WorkerResult> {
-    rank_worker_aux::settle_before_embed(st, stream)?;
-    execute_state_slab_to_hicache_handoff_lockstep(ctx, st, hicache_evict_ops)?;
-    execute_hicache_evicts_lockstep(ctx, st, hicache_evict_ops, stream)?;
-    prepare_step_lockstep(ctx, st, step, stream)?;
-    let hidden = st
-        .runner
-        .embed_step(&ctx.sess, ctx.comm.as_ref(), step, stream)?;
-    stream_sync(stream)?;
-    Ok(WorkerResult::EmbedHidden(hidden))
 }
 
 fn execute_rank_mtp_round(
@@ -440,15 +424,16 @@ fn execute_rank_mtp_round(
         dispatch.kv_overflow_active,
         stream,
     )?;
-    execute_hicache_evicts_lockstep(ctx, st, &dispatch.hicache_evict_ops, stream)?;
-    if !dispatch.tail_saves.is_empty() {
-        st.runner.save_state_tails(&dispatch.tail_saves, stream)?;
-    }
-    if !dispatch.released_gdn_slots.is_empty() {
-        st.runner.release_gdn_slots(&dispatch.released_gdn_slots);
-    }
-    execute_hicache_prefetches_lockstep(ctx, st, &dispatch.hicache_prefetch_ops, stream)?;
-    execute_state_l2_promotes_lockstep(ctx, st, &dispatch.state_l2_promote_ops, stream)?;
+    execute_prefix_transfers(
+        ctx,
+        st,
+        &dispatch.hicache_evict_ops,
+        &dispatch.hicache_prefetch_ops,
+        &dispatch.state_l2_promote_ops,
+        &dispatch.tail_saves,
+        &dispatch.released_gdn_slots,
+        stream,
+    )?;
     start_state_l2_demotes_ahead_lockstep(ctx, st, &dispatch.state_l2_demote_ops, stream)?;
     let k = dispatch.round.mtp_steps as usize;
     let max_k = st.runner.mtp_steps();
@@ -466,7 +451,19 @@ fn execute_rank_mtp_round(
         effective_bucket,
         stream,
     )?;
+    let (n_seqs, k1) = (dispatch.round.num_seqs, dispatch.round.mtp_steps + 1);
+    let trees = st.runner.take_draft_trees();
     if dispatch.all_pure_greedy {
+        // Only rank 0's words are read.
+        let taken = trees.as_ref().filter(|_| ctx.rank == 0);
+        let (accepted_counts, verify) = match taken {
+            Some(trees) => {
+                let (counts, words) = trees.follow(&drafts, &verify);
+                (Some(counts), words)
+            }
+            None => (None, verify),
+        };
+        let kept_rows = taken.map_or_else(Vec::new, |trees| trees.kept_rows(&drafts, &verify));
         let gpu_timing = super::telemetry::finish_rank_spec_timing(
             want_timing,
             st.runner.as_mut(),
@@ -476,7 +473,8 @@ fn execute_rank_mtp_round(
         return Ok(WorkerResult::MtpRound {
             drafts,
             verify,
-            accepted_counts: None,
+            accepted_counts,
+            kept_rows,
             logprobs: None,
             gpu_timing,
             sync_launched_in_round: st.runner.mtp_sync_launched_in_round(),
@@ -484,47 +482,26 @@ fn execute_rank_mtp_round(
     }
     let draft_dist = st.runner.take_last_draft_dist();
     let (logits, sharded) = (st.runner.logits_ptr(), st.runner.lm_head_is_sharded());
-    let (n_seqs, k1) = (dispatch.round.num_seqs, dispatch.round.mtp_steps + 1);
-    let verdict = if dispatch.token_masks.is_empty() {
-        execute_sparse_spec_rejection(
-            &ctx.sess,
-            ctx.rank,
-            ctx.world_size,
-            ctx.comm.as_ref(),
-            logits,
-            sharded,
-            &st.sampler_bufs,
-            &drafts,
-            draft_dist.as_ref(),
-            &dispatch.sampling,
-            dispatch.penalty_csr.as_deref(),
-            n_seqs,
-            k1,
-            vocab_size,
-            &dispatch.seeds,
-            stream,
-        )?
-    } else {
-        execute_sparse_spec_rejection_masked(
-            &ctx.sess,
-            ctx.rank,
-            ctx.world_size,
-            ctx.comm.as_ref(),
-            logits,
-            sharded,
-            &st.sampler_bufs,
-            &drafts,
-            draft_dist.as_ref(),
-            &dispatch.sampling,
-            dispatch.penalty_csr.as_deref(),
-            &dispatch.token_masks,
-            n_seqs,
-            k1,
-            vocab_size,
-            &dispatch.seeds,
-            stream,
-        )?
-    };
+    let verdict = execute_sparse_spec_rejection_masked(
+        &ctx.sess,
+        ctx.rank,
+        ctx.world_size,
+        ctx.comm.as_ref(),
+        logits,
+        sharded,
+        &st.sampler_bufs,
+        &drafts,
+        draft_dist.as_ref(),
+        &dispatch.sampling,
+        dispatch.penalty_csr.as_deref(),
+        &dispatch.token_masks,
+        n_seqs,
+        k1,
+        vocab_size,
+        &dispatch.seeds,
+        trees.as_ref(),
+        stream,
+    )?;
     sync_in_round(ctx, st, dispatch, &verdict, stream)?;
     let ((counts, accepted_tokens, logprobs), _) = verdict;
     let gpu_timing = super::telemetry::finish_rank_spec_timing(
@@ -533,10 +510,15 @@ fn execute_rank_mtp_round(
         rank_gpu_timer,
         stream,
     );
+    let kept_rows = match trees.filter(|_| ctx.rank == 0) {
+        Some(trees) => trees.kept_rows(&drafts, &accepted_tokens),
+        None => Vec::new(),
+    };
     Ok(WorkerResult::MtpRound {
         drafts,
         verify: accepted_tokens,
         accepted_counts: Some(counts),
+        kept_rows,
         logprobs,
         gpu_timing,
         sync_launched_in_round: st.runner.mtp_sync_launched_in_round(),
@@ -562,15 +544,16 @@ fn execute_rank_step(
         step.kv_overflow_active,
         stream,
     )?;
-    execute_hicache_evicts_lockstep(ctx, st, &step.hicache_evict_ops, stream)?;
-    if !step.tail_saves.is_empty() {
-        st.runner.save_state_tails(&step.tail_saves, stream)?;
-    }
-    if !step.released_gdn_slots.is_empty() {
-        st.runner.release_gdn_slots(&step.released_gdn_slots);
-    }
-    execute_hicache_prefetches_lockstep(ctx, st, &step.hicache_prefetch_ops, stream)?;
-    execute_state_l2_promotes_lockstep(ctx, st, &step.state_l2_promote_ops, stream)?;
+    execute_prefix_transfers(
+        ctx,
+        st,
+        &step.hicache_evict_ops,
+        &step.hicache_prefetch_ops,
+        &step.state_l2_promote_ops,
+        &step.tail_saves,
+        &step.released_gdn_slots,
+        stream,
+    )?;
     start_state_l2_demotes_ahead_lockstep(ctx, st, &step.state_l2_demote_ops, stream)?;
     if !step.restore_gdn_copies.is_empty() {
         st.runner
@@ -591,9 +574,8 @@ fn execute_rank_step(
         }
         None => {
             prepare_step_lockstep(ctx, st, &step.input, stream)?;
-            if let Some((src, dst, rows)) = step.split_save {
-                st.runner
-                    .plan_split_save([src, dst], rows, &step.input, stream)?;
+            if !step.split_saves.is_empty() {
+                st.runner.plan_split_saves(&step.split_saves, &step.input)?;
             }
             let caps = ctx.model_cfg.family.capabilities();
             let runner_accepts_empty_logits = ctx.model_cfg.num_gdn_layers() > 0

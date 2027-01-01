@@ -10,6 +10,7 @@ mod dflash2;
 mod draft_ring;
 mod layers;
 mod runner;
+mod trees;
 mod two_part;
 mod types;
 mod vision;
@@ -18,7 +19,6 @@ use std::fs;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
-use onecat_ops::attention as ops_attention;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatStream, Session};
@@ -30,9 +30,10 @@ use serde_json::Value;
 use tracing::info;
 
 use crate::blocks::dflash2::{
-    DFlash2DraftHeadMode, DFlash2DraftRing, DFlash2HostConfig, DFlash2Meta, RopeTableKey,
-    SharedDFlash2Engine, SharedDFlash2Rope, detect_dflash2_meta, spec_batch_cap,
+    DFlash2DraftHeadMode, DFlash2DraftRing, DFlash2HostConfig, DFlash2Meta, DFlash2Rope,
+    SharedDFlash2Engine, detect_dflash2_meta, spec_batch_cap,
 };
+use crate::blocks::lora::LoraPool;
 use crate::blocks::{
     ForwardOutcome, LmHeadConfig, LmHeadWeight, PagedKvArena, StepCancelContext, StepDeviceStaging,
     StepStagingConfig, TwoPartMetaBuf, UnifiedLmHead, resolve_max_batch,
@@ -67,6 +68,8 @@ pub struct MuseGlimmerRank {
     df_tails: Option<self::draft_ring::DraftTails>,
     /// Picture tower and its cache (None: vision off or no sidecar).
     vision: Option<self::vision::MuseGlimmerVisionState>,
+    /// PEFT adapters in FP16 beside the weights, chosen by request.
+    lora: LoraPool,
 }
 
 impl MuseGlimmerRank {
@@ -215,8 +218,21 @@ impl MuseGlimmerRank {
             lm_head.init_qpn8_qpn4_heads(sess, true, stream)?;
         }
 
+        let max_pos = plan
+            .max_context
+            .max(4096)
+            .min(model_cfg.max_position_embeddings.max(4096));
+        let rope = DFlash2Rope::init(
+            sess,
+            max_pos,
+            max_step_tokens,
+            head_dim,
+            meta.rope_theta,
+            stream,
+        )?;
         let scratch = MuseGlimmerScratch::alloc(
             sess,
+            &rope,
             max_step_tokens,
             max_logit_rows,
             hidden_size,
@@ -232,20 +248,6 @@ impl MuseGlimmerRank {
         d_ones_h.copy_from_host_slice(&vec![FP16_ONE_BITS; hidden_size as usize], stream)?;
         let d_ones_d = sess.alloc_buffer((head_dim as usize) * 2)?;
         d_ones_d.copy_from_host_slice(&vec![FP16_ONE_BITS; head_dim as usize], stream)?;
-
-        let max_pos = plan
-            .max_context
-            .max(4096)
-            .min(model_cfg.max_position_embeddings.max(4096));
-        let cos_sin_cache = Arc::new(sess.alloc_buffer(max_pos * (head_dim as usize) * 4)?);
-        ops_attention::rope_init_fp64_cache(
-            DeviceMutPtr::from_buf(&cos_sin_cache),
-            max_pos as i32,
-            head_dim,
-            meta.rope_theta,
-            1.0,
-            stream,
-        )?;
 
         // Sliding layers keep only a modulo ring of their last window (+ one prefill chunk) per
         // running sequence, plus prefix-cache snapshots of that tail; the global layers keep
@@ -286,8 +288,10 @@ impl MuseGlimmerRank {
             Some((v, scratch_bytes, weight_bytes)) => (Some(v), scratch_bytes, weight_bytes),
             None => (None, 0, 0),
         };
+        // K8V4 is global-only: SWA rings / drafter KV stay on the FP16 aux codec.
+        let aux_codec = plan.kv_codec.aux_swa_codec();
         let mut dflash2 = if let Some(ref dm) = df_meta {
-            Some(SharedDFlash2Engine::init_without_kv_with_rope(
+            Some(SharedDFlash2Engine::init_without_kv(
                 sess,
                 &arena,
                 dm,
@@ -299,7 +303,7 @@ impl MuseGlimmerRank {
                     rope_theta: meta.rope_theta,
                     tp_size: tp,
                     rank,
-                    kv_codec: plan.kv_codec,
+                    kv_codec: aux_codec,
                     block_size: block_size as i32,
                     total_kv_blocks: 0,
                     max_pos,
@@ -317,16 +321,6 @@ impl MuseGlimmerRank {
                     draft_head_mode: DFlash2DraftHeadMode::QpnOrCertify,
                 },
                 stream,
-                Some(SharedDFlash2Rope {
-                    buffer: Arc::clone(&cos_sin_cache),
-                    key: RopeTableKey::new(
-                        sess.device_id(),
-                        max_pos,
-                        head_dim,
-                        meta.rope_theta,
-                        1.0,
-                    ),
-                }),
             )?)
         } else {
             None
@@ -429,7 +423,7 @@ impl MuseGlimmerRank {
                 block_size,
                 local_kv_heads as usize,
                 head_dim as usize,
-                plan.kv_codec,
+                aux_codec,
                 usable_state_slots + 1 + num_prefix_state_slots,
                 usable_state_slots as i32,
                 (usable_state_slots + 1) as i32,
@@ -458,7 +452,7 @@ impl MuseGlimmerRank {
                     dm,
                     tp,
                     block_size,
-                    plan.kv_codec,
+                    aux_codec,
                     ring_total,
                     df_tail_blocks,
                     stream,
@@ -466,6 +460,9 @@ impl MuseGlimmerRank {
             }
         }
 
+        if let Some(df) = dflash2.as_mut().filter(|d| d.candidate_selector.is_some()) {
+            df.tree = trees::alloc(sess, df, &layers, &kv_arena, swa_ring.as_ref(), tp, stream)?;
+        }
         ops_mem::stream_sync(stream)?;
         let use_direct_push =
             plan.accel.comm.policy == CommAccelPolicy::DirectPushArRmsNorm && tp > 1;
@@ -487,6 +484,7 @@ impl MuseGlimmerRank {
                 dflash2_selector = dflash2
                     .as_ref()
                     .is_some_and(|d| d.candidate_selector.is_some()),
+                draft_trees = dflash2.as_ref().is_some_and(|d| d.tree.is_some()),
                 swa_ring = ring_on,
                 swa_ring_layers = if ring_on { num_swa_layers } else { 0 },
                 swa_rings = swa_layout.map_or(0, |l| l.num_active_rings),
@@ -515,7 +513,7 @@ impl MuseGlimmerRank {
             embed_tokens: DevicePtr::from_raw(embed_raw),
             final_norm: DevicePtr::from_raw(norm_raw),
             layers,
-            cos_sin_cache,
+            rope,
             d_ones_h,
             d_ones_d,
             kv_arena,
@@ -523,6 +521,7 @@ impl MuseGlimmerRank {
             use_direct_push,
         });
         Ok(Self {
+            lora: LoraPool::default(),
             shared,
             scratch,
             accel: plan.accel.clone(),
@@ -640,12 +639,14 @@ impl MuseGlimmerRank {
         let ptrs = StepPtrs {
             token_ids: DevicePtr::from_buf(&self.step_io.d_token_ids),
             positions: DevicePtr::from_buf(&self.step_io.d_positions),
+            cos_sin_rows: DevicePtr::null(),
             slot_mapping: DevicePtr::from_buf(&self.step_io.d_slot_mapping),
             block_table: DevicePtr::from_buf(&self.step_io.d_block_table),
             seq_lens: DevicePtr::from_buf(&self.step_io.d_seq_lens),
             query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc),
             swa_slot_mapping: self.swa_slot_mapping_ptr(),
             swa_block_table: self.swa_block_table_ptr(),
+            row_sees: DevicePtr::null(),
         };
         let meta = &mut self.two_part_meta;
         let two_part = StagedParts::stage(meta, comm, &self.shared, num_tokens, stream)?;
@@ -667,6 +668,7 @@ impl MuseGlimmerRank {
             stream,
             self.vision.as_mut(),
             two_part.as_ref(),
+            Some(&self.lora),
         )?;
         if !completed {
             return Ok(ForwardOutcome::Aborted);

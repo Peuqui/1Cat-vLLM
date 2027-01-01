@@ -55,7 +55,7 @@ pub(super) fn write_kv_and_attend(
             v: sc.d_v.as_ptr(),
             q_norm_w: sh.d_ones_d.as_ptr(),
             k_norm_w: sh.d_ones_d.as_ptr(),
-            cos_sin_cache: sh.cos_sin_cache.as_ptr(),
+            cos_sin_cache: ptrs.cos_sin_rows.as_ptr(),
             positions: ptrs.positions.as_typed_ptr::<i32>(),
             slot_mapping: slot_mapping.as_typed_ptr::<i32>(),
             k_cache: kv.k_cache.as_mut_ptr(),
@@ -101,10 +101,10 @@ pub(super) fn write_kv_and_attend(
         kv_codec: arena.kv_codec,
         is_causal: true,
     };
-    ops_attention::paged_attention_gated_fp16(
-        sess,
-        &pa_desc,
-        DevicePtr::from_buf(&sc.d_gate),
-        stream,
-    )
+    let gate = DevicePtr::from_buf(&sc.d_gate);
+    if ptrs.row_sees.is_null() {
+        ops_attention::paged_attention_gated_fp16(sess, &pa_desc, gate, stream)
+    } else {
+        ops_attention::spec_tree_attention(sess, &pa_desc, gate, ptrs.row_sees, stream)
+    }
 }
