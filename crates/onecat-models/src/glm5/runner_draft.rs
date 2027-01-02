@@ -313,6 +313,7 @@ impl Glm5Draft {
             draft_sampling: Vec::new(),
             plain: false,
             lora_adapter_ids: Vec::new(),
+            override_draft_tokens: Vec::new(),
         };
         let layout = self.engine.prepare_draft_round(
             sess,

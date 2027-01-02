@@ -370,6 +370,7 @@ fn round_input(case: &Case) -> MtpRoundInput {
         draft_sampling: Vec::new(),
         plain: false,
         lora_adapter_ids: Vec::new(),
+        override_draft_tokens: Vec::new(),
     }
 }
 

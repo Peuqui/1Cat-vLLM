@@ -672,6 +672,7 @@ mod tests {
             draft_sampling: Vec::new(),
             plain: false,
             lora_adapter_ids: Vec::new(),
+            override_draft_tokens: Vec::new(),
         };
         // Stopped at the first draft, at the second, and not at all.
         let tokens = [11, 99, 99, 21, 22, 99, 31, 32, 33];
