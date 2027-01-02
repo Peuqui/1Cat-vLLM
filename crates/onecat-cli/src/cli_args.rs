@@ -25,6 +25,10 @@ pub(crate) struct SchedulerCliArgs {
     /// long-context recall beyond DSpark5's 256-token ring with zero extra GPU FLOPs).
     #[arg(long)]
     pub(crate) hybrid_suffix_draft: bool,
+    /// Draft from repeated, unambiguous suffixes on the CPU. Fall back to DFlash-2 or MTP
+    /// when any sequence lacks a confident match or is cooling down after rejected drafts.
+    #[arg(long)]
+    pub(crate) ngram_spec: bool,
     /// Waiting-queue scheduling policy: `lpm` (Longest Prefix Match, default) or `fcfs`.
     #[arg(long, default_value = "lpm")]
     pub(crate) schedule_policy: String,
@@ -91,11 +95,6 @@ pub(crate) struct SchedulerCliArgs {
 }
 
 impl SchedulerCliArgs {
-    #[cfg(test)]
-    pub(crate) fn into_policy_config(self) -> anyhow::Result<SchedulerPolicyConfig> {
-        self.into_policy_config_with_hicache(None)
-    }
-
     pub(crate) fn into_policy_config_with_hicache(
         self,
         hicache_gb: Option<f32>,
@@ -111,6 +110,7 @@ impl SchedulerCliArgs {
         let cfg = SchedulerPolicyConfig {
             interactive_pp: self.interactive_pp,
             hybrid_suffix_draft: self.hybrid_suffix_draft,
+            ngram_spec: self.ngram_spec,
             schedule_policy: SchedulePolicyKind::parse_str(&self.schedule_policy)?,
             radix_eviction_policy: RadixEvictionPolicyKind::parse_str(&self.radix_eviction_policy)?,
             hybrid_checkpoints_level: HybridCheckpointLevelKind::parse_str(
