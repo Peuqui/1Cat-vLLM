@@ -15,6 +15,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero getenv(). lmem == 0.
 
 #include "dense_tiled_hmma.cuh"
+#include "runtime/row_invariant.hpp"
 
 namespace {
 
@@ -1327,6 +1328,9 @@ OnecatStatus launch_fp8_qpn8_small_m(
 extern "C" OnecatStatus onecat_dense_linear_ex_rmsnorm(
     OnecatSession sess, const OnecatDenseLinearExDesc* desc,
     const void* norm_weight_fp16, float norm_eps, OnecatStream stream) {
+  if (desc != nullptr && desc->row_invariant && desc->m > 0) {
+    return onecat::detail::row_invariant_rmsnorm_unserved();
+  }
   return onecat::sm70::dense_detail::launch_dense_linear_ex_rmsnorm_impl(
       sess, desc, norm_weight_fp16, norm_eps, stream);
 }
@@ -1354,6 +1358,13 @@ extern "C" OnecatStatus onecat_gemm_fp8_grouped2_sm70(
     onecat::detail::set_last_error(
         "onecat_gemm_fp8_grouped2_sm70: requires FP8_QPN8, no bias");
     return ONECAT_ERR_UNSUPPORTED;
+  }
+  if (desc->row_invariant) {
+    const OnecatStatus served = onecat::detail::check_row_invariant_fp8(
+        "onecat_gemm_fp8_grouped2_sm70", desc->layout, desc->input,
+        desc->weight_codes, desc->bias, desc->m, desc->n / 2, desc->k,
+        desc->block_n, desc->block_k);
+    if (served != ONECAT_OK) return served;
   }
   if (desc->m > 48) {
     return onecat::sm70::fp8_detail::launch_fp8_qpn8_grouped2_prefill_sm70(
