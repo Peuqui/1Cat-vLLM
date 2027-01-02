@@ -443,7 +443,9 @@ impl Qwen4MoeRank {
             }
         }
 
-        let sampled = {
+        let use_override = !round.override_draft_tokens.is_empty()
+            && round.override_draft_tokens.len() == actual_b * k;
+        let sampled = !use_override && {
             let mtp = self.mtp_ref()?;
             let active_lm = mtp.own_lm_head.as_ref().unwrap_or(&self.lm_head);
             should_run_stochastic_draft(round.materialize_logits, &round.draft_sampling, active_lm)
@@ -474,22 +476,34 @@ impl Qwen4MoeRank {
         // 2. Draft + Target Verify (zero mid-round host sync when PLE is absent or Split-Verify active!)
         let mut drafts_on_host = false;
         self.spec_timer.mark_start(sess, stream)?;
-        let sampled_key = spec_graph_key(MTP_SAMPLED_DRAFT_GRAPH_BASE, eff_b, k, max_k) | graph_bit;
-        let draft_key = if sampled { sampled_key } else { draft_key };
-        if use_graph && graph_cache.has(draft_key) {
-            graph_cache.launch(draft_key, stream)?;
-        } else {
-            self.run_mtp_draft_steps_dmtp(
-                sess,
-                comm,
+        if use_override {
+            self.prep_override_draft_dmtp(
+                &round.override_draft_tokens,
+                actual_b,
                 eff_b,
                 k,
-                round.max_kv_len,
-                dst_stride as i32,
-                false,
-                sampled,
                 stream,
             )?;
+            drafts_on_host = true;
+        } else {
+            let sampled_key =
+                spec_graph_key(MTP_SAMPLED_DRAFT_GRAPH_BASE, eff_b, k, max_k) | graph_bit;
+            let draft_key = if sampled { sampled_key } else { draft_key };
+            if use_graph && graph_cache.has(draft_key) {
+                graph_cache.launch(draft_key, stream)?;
+            } else {
+                self.run_mtp_draft_steps_dmtp(
+                    sess,
+                    comm,
+                    eff_b,
+                    k,
+                    round.max_kv_len,
+                    dst_stride as i32,
+                    false,
+                    sampled,
+                    stream,
+                )?;
+            }
         }
         self.spec_timer.mark_after_draft(stream)?;
 
@@ -497,16 +511,20 @@ impl Qwen4MoeRank {
             let copy_stream = sess.copy_stream();
             {
                 let mtp = self.mtp_mut()?;
-                mtp.draft_ids_ready_ev.record(stream)?;
+                if !drafts_on_host {
+                    mtp.draft_ids_ready_ev.record(stream)?;
+                }
                 mtp.verify_l0_graphs.launch_bucket(sub_key, stream)?;
-                ops_mem::stream_wait_event(copy_stream, &mtp.draft_ids_ready_ev)?;
-                ops_mem::memcpy_d2h_slice_async(
-                    &mut mtp.h_round_out[..actual_b * k],
-                    DevicePtr::from_buf(&mtp.d_round_out),
-                    copy_stream,
-                )?;
-                if sampled {
-                    mtp.sampled.download(eff_b, k, copy_stream)?;
+                if !drafts_on_host {
+                    ops_mem::stream_wait_event(copy_stream, &mtp.draft_ids_ready_ev)?;
+                    ops_mem::memcpy_d2h_slice_async(
+                        &mut mtp.h_round_out[..actual_b * k],
+                        DevicePtr::from_buf(&mtp.d_round_out),
+                        copy_stream,
+                    )?;
+                    if sampled {
+                        mtp.sampled.download(eff_b, k, copy_stream)?;
+                    }
                 }
             }
             if let (Some(mtp), Some(ple), Some(ple_scratch)) = (
@@ -524,11 +542,13 @@ impl Qwen4MoeRank {
                     k,
                     copy_stream,
                     || {
-                        ops_mem::stream_sync(copy_stream)?;
+                        if !drafts_on_host {
+                            ops_mem::stream_sync(copy_stream)?;
+                        }
                         Ok(&mtp.h_round_out[..actual_b * k])
                     },
                 )?;
-            } else {
+            } else if !drafts_on_host {
                 ops_mem::stream_sync(copy_stream)?;
             }
             drafts_on_host = true;

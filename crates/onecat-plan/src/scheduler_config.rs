@@ -165,6 +165,9 @@ pub struct SchedulerPolicyConfig {
     /// Opt in to Stage-0 hybrid suffix / prompt-lookup drafting in front of DSpark5.
     #[serde(default)]
     pub hybrid_suffix_draft: bool,
+    /// CPU N-gram/Suffix speculative override (skips neural draft GPU pass).
+    #[serde(default)]
+    pub ngram_spec: bool,
     #[serde(default)]
     pub schedule_policy: SchedulePolicyKind,
     #[serde(default)]
@@ -245,6 +248,7 @@ impl Default for SchedulerPolicyConfig {
         Self {
             interactive_pp: false,
             hybrid_suffix_draft: false,
+            ngram_spec: false,
             schedule_policy: SchedulePolicyKind::Lpm,
             radix_eviction_policy: RadixEvictionPolicyKind::StateCost,
             hybrid_checkpoints_level: HybridCheckpointLevelKind::ForkEndpoint,
