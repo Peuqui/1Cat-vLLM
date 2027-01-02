@@ -180,7 +180,9 @@ impl DrafterPlan {
             .into_iter()
             .map(|projection| self.draft_row_fp16_bytes[projection as usize])
             .sum();
-        self.arena_bytes - embedding - int8_only
+        self.arena_bytes
+            .saturating_sub(embedding)
+            .saturating_sub(int8_only)
     }
 
     /// Drafts per round the checkpoint was trained for.
