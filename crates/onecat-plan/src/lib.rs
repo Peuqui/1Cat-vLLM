@@ -42,6 +42,9 @@ pub mod state_pool_budget;
 #[path = "test_pack_tests.rs"]
 mod test_pack;
 pub mod topology;
+mod vision_buffers;
+#[cfg(test)]
+mod vision_buffers_tests;
 pub mod vision_switch;
 mod vram_budget;
 
@@ -98,4 +101,8 @@ pub use state_pool_budget::{
     probe_safe_host_ram_bytes, resolve_l2_state_pool_budget,
 };
 pub use topology::TopologyConfig;
+pub use vision_buffers::{
+    VISION_BATCH_MERGED_TOKENS, VISION_ROWS_PER_CHUNK, VisionBufferBytes, VisionBuffers,
+    VisionDequantBytes, VisionWorkspaceDims, dequant_workspace_bytes,
+};
 pub use vram_budget::{DEFAULT_AUTO_MAX_CONCURRENCY, format_tight_capacity_warning};
