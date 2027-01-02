@@ -30,8 +30,8 @@ use crate::blocks::{
 };
 
 /// Shortest prompt pass that runs in two parts. The experts' weights are read once per part, so a
-/// short pass loses: with two stages of two PCIe cards each, passes of 279 to 447 tokens took longer
-/// in two parts, 510 tokens as long, and 637 tokens and more were faster.
+/// short pass loses: with two stages of two PCIe cards each, prompts of 279 to 447 tokens took
+/// longer in two parts, 510 tokens as long, and 637 tokens and more were faster.
 pub(super) const GLM_TWO_PART_MIN_TOKENS: usize = 640;
 
 /// One part of a step: its rows and what the layers read of it.
