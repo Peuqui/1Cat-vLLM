@@ -15,6 +15,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::prefix_policy::prefill_cost_units;
+use crate::prefix_state::lies_on;
 
 /// Async D2H operation demoting a GPU L1 prefix state slot into a bounded L2 CPU host state slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +63,10 @@ pub struct L2StateEntry {
     pub turn_end: bool,
     /// The next turn of its conversation has a state of its own: this one goes first.
     pub outdated: bool,
+    /// As [`crate::HybridPrefixEntry::twin`].
+    pub twin: Option<u64>,
+    /// One of the checkpoints inside a long prompt.
+    pub periodic: bool,
 }
 
 /// Bounded L2 CPU warm prefix-state directory decoupled from L2 KV eviction.
@@ -256,6 +261,8 @@ impl L2StateCache {
                 mirrored_in_l1: false,
                 turn_end: false,
                 outdated: false,
+                twin: None,
+                periodic: false,
             },
         );
         self.demotes = self.demotes.saturating_add(1);
@@ -312,6 +319,53 @@ impl L2StateCache {
             self.free_slots.len()
         };
         free + self.entries.values().filter(|e| e.outdated).count()
+    }
+
+    /// What is known of every state in the host tier.
+    pub fn entries(&self) -> impl Iterator<Item = &L2StateEntry> {
+        self.entries.values()
+    }
+
+    /// The states of turns on a prompt, as [`crate::HybridPrefixCache::turns_on`].
+    pub fn turns_on<'a>(
+        &'a self,
+        keys: &'a [u64],
+        block_size: usize,
+    ) -> impl Iterator<Item = (usize, u64)> + 'a {
+        let turns = self.entries.iter().filter(|(_, e)| !e.periodic);
+        turns
+            .map(|(&key, e)| (e.token_count, key))
+            .filter(move |&(tokens, key)| lies_on(keys, block_size, tokens, key))
+    }
+
+    /// As [`crate::HybridPrefixCache::outdate_turn`].
+    pub fn outdate_turn(&mut self, block_hash: u64, twin: bool) -> Option<Option<u64>> {
+        let e = self.entries.get_mut(&block_hash)?;
+        if (e.periodic && !twin) || (e.is_fork && !e.turn_end) {
+            return None;
+        }
+        e.outdated = true;
+        Some(e.twin)
+    }
+
+    /// What the GPU's entry for a state knew of its turn. One of `periodic` rank saves only its
+    /// `rebuild_tokens`, on top of another state.
+    pub fn note_turn(
+        &mut self,
+        block_hash: u64,
+        twin: Option<u64>,
+        periodic: bool,
+        rebuild_tokens: usize,
+    ) {
+        let clock = self.aging_clock;
+        if let Some(e) = self.entries.get_mut(&block_hash) {
+            (e.twin, e.periodic) = (twin, periodic);
+            if periodic && rebuild_tokens > 0 {
+                e.rebuild_tokens = rebuild_tokens;
+                e.cost_priority =
+                    clock + prefill_cost_units(rebuild_tokens, e.is_fork, e.hit_count);
+            }
+        }
     }
 
     /// Marks a state as outdated: the next turn of its conversation has its own.
