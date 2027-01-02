@@ -10,18 +10,19 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use crate::hf_linear::{
-    RankCtx, ShardMode, emit_fp16_tensor, emit_fused_gate_up, emit_sharded_linear, has_linear,
+    LinearFmt, RankCtx, ShardMode, detect_linear_fmt, emit_fp16_tensor, emit_fused_gate_up,
+    emit_sharded_linear, has_linear, resolve_nvfp4_keys,
 };
 use crate::onecw_writer::OnecwWriter;
 use crate::pack_dflash2::{
     DFlash2SourceKind, DFlash2Spec, detect_dflash2_source, pack_dflash2_replicated_phase,
     pack_dflash2_sharded_phase,
 };
-use crate::pack_ops::bytes_to_fp16;
+use crate::pack_ops::{bytes_to_fp16, qpn2_prepack_nvfp4};
 use crate::safetensors::SafetensorsSource;
 use crate::source::WeightSource;
 
-use super::{emit_rep_fp16_all, emit_rep_linear_all, emit_rep_raw_all};
+use super::{emit_rep_fp16_all, emit_rep_raw_all};
 
 const LAYER_REP_KEYS: [&str; 8] = [
     "input_layernorm.weight",
@@ -245,4 +246,65 @@ fn emit_padded_codebook_shard(
         &fp16,
         vec![vl as i64, rank_dim as i64],
     )
+}
+
+fn emit_rep_linear_all(
+    writers: &mut [OnecwWriter],
+    src: &dyn WeightSource,
+    hf_prefix: &str,
+    canon_prefix: &str,
+    prepack_qpn2: bool,
+) -> Result<()> {
+    match detect_linear_fmt(src, hf_prefix)? {
+        fmt @ (LinearFmt::Nvfp4Ct | LinearFmt::Nvfp4Modelopt) => {
+            let k = resolve_nvfp4_keys(src, hf_prefix, fmt)?;
+            let c_meta = src
+                .meta(&k.codes_key)
+                .ok_or_else(|| anyhow::anyhow!("missing '{}'", k.codes_key))?;
+            if c_meta.shape.len() != 2 {
+                bail!(
+                    "expected 2D NVFP4 '{}', got {:?}",
+                    k.codes_key,
+                    c_meta.shape
+                );
+            }
+            let (n, k_half) = (c_meta.shape[0], c_meta.shape[1]);
+            let k_full = k_half * 2;
+            let k_groups = k_full / 16;
+            let codes = src.read_tensor_vec(&k.codes_key)?;
+            let scales = src.read_tensor_vec(&k.scales_key)?;
+            let (fc, fs, layout) =
+                if prepack_qpn2 && n.is_multiple_of(32) && k_full.is_multiple_of(16) {
+                    let (qc, qs) = qpn2_prepack_nvfp4(&codes, &scales, n, k_full)?;
+                    (qc, qs, "nvfp4_qpn2")
+                } else {
+                    (codes, scales, "nvfp4_raw")
+                };
+            emit_rep_raw_all(
+                writers,
+                &format!("{canon_prefix}.weight_packed"),
+                &fc,
+                "nvfp4_e2m1",
+                layout,
+                vec![n as i64, k_half as i64],
+                k.eff_scale,
+            )?;
+            emit_rep_raw_all(
+                writers,
+                &format!("{canon_prefix}.weight_scale"),
+                &fs,
+                "fp8_e4m3",
+                layout,
+                vec![n as i64, k_groups as i64],
+                k.eff_scale,
+            )
+        }
+        LinearFmt::Dense => emit_rep_fp16_all(
+            writers,
+            src,
+            &format!("{hf_prefix}.weight"),
+            &format!("{canon_prefix}.weight"),
+        ),
+        other => bail!("unsupported replicated linear format {other:?} for '{hf_prefix}'"),
+    }
 }

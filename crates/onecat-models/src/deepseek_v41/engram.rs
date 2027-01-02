@@ -230,6 +230,7 @@ impl DeepseekV41Rank {
             block_n: 32,
             block_k: 32,
             layout: wkv_layout,
+            row_invariant: false,
         };
         ops_linear::gemm_fp8(sess, &wkv_desc, stream)?;
 
