@@ -55,6 +55,9 @@ pub mod state_pool_budget;
 mod test_pack;
 pub mod topology;
 mod tp_split;
+mod vision_buffers;
+#[cfg(test)]
+mod vision_buffers_tests;
 pub mod vision_switch;
 mod vram_budget;
 
@@ -117,4 +120,8 @@ pub use state_pool_budget::{
 };
 pub use topology::TopologyConfig;
 pub use tp_split::{TpSplit, split_extent};
+pub use vision_buffers::{
+    VISION_BATCH_MERGED_TOKENS, VISION_ROWS_PER_CHUNK, VisionBufferBytes, VisionBuffers,
+    VisionDequantBytes, VisionWorkspaceDims, dequant_workspace_bytes,
+};
 pub use vram_budget::{DEFAULT_AUTO_MAX_CONCURRENCY, format_tight_capacity_warning};
