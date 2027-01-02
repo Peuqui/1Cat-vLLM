@@ -9,8 +9,6 @@ use onecat_models::{SpecProfile, VerifyWidths};
 use crate::scheduler::{AdaptiveSpecController, ThroughputController, VerifyWidthPolicy};
 
 use super::adaptive_verify::{AdaptiveVerifyController, BreakpointWidths};
-use super::coordinator::PpCoordinator;
-use super::radix_sync::largest_micro_batch;
 
 /// The speculator profile a PP cluster runs with. The drafter sits on the final stage while the
 /// profile is read from stage 0, so a drafter without a profile there is a wiring error: it would
@@ -90,6 +88,11 @@ impl SpecRuntime {
         &self.profile
     }
 
+    /// Whether this speculator picks verify widths from batch breakpoints (not per sequence).
+    pub(super) fn uses_batch_breakpoints(&self) -> bool {
+        matches!(self.profile.widths(), VerifyWidths::BatchBreakpoints { .. })
+    }
+
     /// The policy ids of the sequences in the state slots `slots`. A round over a sequence without
     /// a state slot is a wiring error: it is reported here, before the round changes any state.
     pub(super) fn slot_ids(slots: &[i32]) -> Result<Vec<u64>> {
@@ -144,76 +147,6 @@ impl SpecRuntime {
     pub(super) fn reset_slot(&mut self, slot: i32) {
         if let Ok(id) = u64::try_from(slot) {
             self.policy.remove_seq(id);
-        }
-    }
-}
-
-impl PpCoordinator {
-    /// Longest verify query per sequence of the cluster's speculator (1 without speculation).
-    pub(super) fn spec_verify_k(&self) -> usize {
-        self.spec
-            .as_ref()
-            .map_or(1, |spec| spec.profile().verify_k())
-    }
-
-    /// Largest decode batch that speculates (0 without speculation).
-    pub(super) fn spec_max_concurrency(&self) -> usize {
-        self.spec
-            .as_ref()
-            .map_or(0, |spec| spec.profile().max_concurrency())
-    }
-
-    /// Whether `verifying` sequences of a decode step can speculate: every micro-batch they are cut
-    /// into has to fit one verify graph and one draft round of the speculator. The looped drafter
-    /// declines a larger round on its own (it returns no drafts), so its steps are left as they are.
-    pub(super) fn rounds_fit(&self, verifying: usize) -> bool {
-        self.spec.as_ref().is_some_and(|spec| {
-            self.uses_looped_pp
-                || largest_micro_batch(verifying, self.pp_size) <= spec.profile().max_round_seqs()
-        })
-    }
-
-    /// Verify query length of the next speculative round over the sequences `seq_ids` (1 without
-    /// speculation).
-    pub(super) fn resolve_verify_k(&self, seq_ids: &[u64]) -> usize {
-        self.spec
-            .as_ref()
-            .map_or(1, |spec| spec.verify_k_for(seq_ids))
-    }
-
-    /// Folds a finished verify round of the sequence in `slot` into the width policy.
-    pub(super) fn observe_verify_round(
-        &mut self,
-        slot: i32,
-        accepted_tokens: usize,
-        verify_k: usize,
-    ) {
-        if let Some(spec) = &mut self.spec {
-            spec.observe(slot, accepted_tokens, verify_k);
-        }
-    }
-
-    /// Folds a finished verify micro-batch of a decode step over `total_batch` sequences into the
-    /// width policy; `rounds` are `(sequence id, accepted tokens)` per sequence of the micro-batch.
-    pub(super) fn observe_verify_micro_batch(
-        &mut self,
-        total_batch: usize,
-        verify_k: usize,
-        rounds: &[(u64, usize)],
-    ) {
-        if let Some(spec) = &mut self.spec {
-            spec.observe_micro_batch(total_batch, verify_k, rounds);
-        }
-    }
-
-    /// A state slot starts a new sequence: drops its drafts, staged blocks and acceptance history.
-    pub(super) fn reset_spec_slot(&mut self, slot: i32) {
-        self.settle_parked_round(slot, None);
-        if slot >= 0 && (slot as usize) < self.spec_slots.len() {
-            self.spec_slots[slot as usize].clear();
-        }
-        if let Some(spec) = &mut self.spec {
-            spec.reset_slot(slot);
         }
     }
 }
