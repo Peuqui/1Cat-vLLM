@@ -6273,6 +6273,26 @@ impl Default for OnecatGdpStepDesc {
 }
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct OnecatGdpReplayDesc {
+    pub kept: *mut c_void,
+    pub plan: *const i32,
+    pub to_slots: *const i32,
+    pub seats: i32,
+}
+
+impl Default for OnecatGdpReplayDesc {
+    fn default() -> Self {
+        Self {
+            kept: std::ptr::null_mut(),
+            plan: std::ptr::null(),
+            to_slots: std::ptr::null(),
+            seats: 0,
+        }
+    }
+}
+
+#[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct OnecatWideResDesc {
     pub streams_in: *const c_void,
@@ -8492,6 +8512,11 @@ crate::onecat_ffi_dispatch! {
     pub fn onecat_gdp_forward(
         sess: OnecatSession,
         desc: *const OnecatGdpStepDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_gdp_verify(
+        desc: *const OnecatGdpStepDesc,
+        replay: *const OnecatGdpReplayDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_wide_res_init_fp16(
