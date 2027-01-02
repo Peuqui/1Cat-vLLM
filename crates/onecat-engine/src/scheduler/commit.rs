@@ -244,7 +244,30 @@ impl ContinuousScheduler {
             (samp, sds)
         };
         let lora_adapter_ids = self.round_adapter_ids(rows);
+        let mut override_draft_tokens = Vec::new();
+        if self.ngram_spec {
+            // One neural pass serves the entire batch on any miss. Keep every
+            // index current even if an earlier row already forced fallback.
+            let mut all_hit = true;
+            for &idx in rows {
+                let seq = &mut self.running[idx];
+                let index = seq.suffix_index.get_or_insert_with(Default::default);
+                index.advance(&seq.all_tokens);
+                all_hit = all_hit
+                    && index.append(
+                        &seq.all_tokens,
+                        k,
+                        seq.req.prompt_tokens.len(),
+                        &self.eos_token_ids,
+                        &mut override_draft_tokens,
+                    );
+            }
+            if !all_hit {
+                override_draft_tokens.clear();
+            }
+        }
         Some(ScheduledMtpRound {
+            used_ngram: !override_draft_tokens.is_empty(),
             round: MtpRoundInput {
                 num_seqs: num_seqs as i32,
                 mtp_steps: k as i32,
@@ -262,6 +285,7 @@ impl ContinuousScheduler {
                 draft_sampling: Vec::new(),
                 plain,
                 lora_adapter_ids,
+                override_draft_tokens,
             },
             seq_ids,
             old_gdn_slots,
@@ -598,6 +622,10 @@ impl ContinuousScheduler {
 
             if !scheduled.input.is_pure_decode {
                 seq.prompt_processed += meta.chunk_tokens;
+                if mtp_active && self.ngram_spec {
+                    let index = seq.suffix_index.get_or_insert_with(Default::default);
+                    index.advance(&seq.all_tokens[..seq.prompt_processed]);
+                }
                 stats.prefill_tokens += meta.chunk_tokens;
                 super::vision_prefix::commit_prefill_kv_prefix(
                     &mut self.kv_pool,
@@ -973,6 +1001,9 @@ impl ContinuousScheduler {
                 let old_kv_len = seq.kv_len;
                 let seq_id = seq.req.id;
                 self.adaptive_spec.observe_round(seq_id, j, k);
+                if let Some(index) = &mut seq.suffix_index {
+                    index.observe(scheduled.used_ngram, j, k);
+                }
                 stats.mtp_rounds += 1;
                 stats.mtp_draft_proposed += k;
                 stats.mtp_draft_accepted += j;
@@ -1181,6 +1212,9 @@ impl ContinuousScheduler {
                 let old_kv_len = seq.kv_len;
                 let seq_id = seq.req.id;
                 self.adaptive_spec.observe_round(seq_id, j, k);
+                if let Some(index) = &mut seq.suffix_index {
+                    index.observe(scheduled.used_ngram, j, k);
+                }
                 stats.mtp_rounds += 1;
                 stats.mtp_draft_proposed += k;
                 stats.mtp_draft_accepted += j;

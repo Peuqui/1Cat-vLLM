@@ -485,6 +485,7 @@ impl ContinuousScheduler {
             needs_gdn_reset: false,
             needs_engram_seed: true,
             needs_penalty_seed: has_penalties,
+            suffix_index: None,
             needs_ngram_prefix_seed: false,
             pending_gdn_restore: None,
             restored_prefix_hash: None,
