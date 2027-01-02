@@ -851,13 +851,14 @@ impl ContinuousScheduler {
                 &self.lane.jobs[pos].req.vision_images,
                 self.mtp_prefix_next,
             );
-            let (splits, targets, parent_hash, session_id) = {
+            let (splits, targets, parent_hash, session_id, left) = {
                 let job = &self.lane.jobs[pos];
                 (
                     job.split_checkpoints.clone(),
                     job.checkpoint_targets.clone(),
                     self.extended_checkpoint(&job.req, token_count, job.restored_prefix_hash),
                     job.req.sampling.session_id,
+                    self.turns_left_behind(&job.req, token_count),
                 )
             };
             self.commit_lane_gdn_checkpoint(
@@ -870,6 +871,7 @@ impl ContinuousScheduler {
                 parent_hash,
                 session_id,
             );
+            self.outdate_turns(left, parent_hash);
         }
 
         let reached_target =
