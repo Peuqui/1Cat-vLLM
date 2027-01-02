@@ -16,7 +16,8 @@ use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, dspark_spec_profile};
 
 use super::*;
 use crate::pp_worker::wire::{
-    PrefixControlDelta, REPLY_STATUS_ERR, STEP_MODE_PREFILL_SPEC, STEP_MODE_VERIFY_SPEC, TAG_TOKENS,
+    PrefixControlDelta, REPLY_STATUS_ERR, STEP_MODE_PREFILL_SPEC, STEP_MODE_VERIFY_SPEC,
+    TAG_TOKENS, read_frame,
 };
 
 pub(super) const BLOCK_SIZE: usize = 16;

@@ -17,7 +17,8 @@ use crate::pp_worker::adaptive_verify::PrefetchedVerifyResult;
 use crate::pp_worker::pipeline::advance_prelaunch_seed;
 use crate::pp_worker::suffix_draft::{DraftOrigin, HybridSuffixDrafter};
 use crate::pp_worker::wire::{
-    REPLY_STATUS_ERR, STEP_MODE_PREFILL_SPEC, STEP_MODE_STANDARD, STEP_MODE_VERIFY_SPEC, TAG_TOKENS,
+    REPLY_STATUS_ERR, STEP_MODE_PREFILL_SPEC, STEP_MODE_STANDARD, STEP_MODE_VERIFY_SPEC,
+    TAG_TOKENS, read_frame,
 };
 use crate::request::TokenLogprobInfo;
 

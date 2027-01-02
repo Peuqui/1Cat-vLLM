@@ -8,7 +8,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use super::*;
-use crate::pp_worker::wire::{StageStepReply, TAG_TOKENS};
+use crate::pp_worker::wire::{StageStepReply, TAG_TOKENS, read_frame};
 
 /// A connected pair of loopback sockets: the coordinator's end and the stage's.
 fn socket_pair() -> (TcpStream, TcpStream) {
