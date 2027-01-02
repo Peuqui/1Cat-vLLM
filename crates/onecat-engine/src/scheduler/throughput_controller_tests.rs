@@ -17,9 +17,8 @@
 
 use onecat_plan::VerifyLengthConfig;
 
-use super::adaptive_spec::AdaptiveSpecController;
-use super::throughput_controller::{ThroughputController, best_verify_length, expected_throughput};
-use super::verify_policy::VerifyWidthPolicy;
+use super::{ThroughputController, best_verify_length, expected_throughput};
+use crate::scheduler::{AdaptiveSpecController, VerifyWidthPolicy};
 
 const TABLE: &str = include_str!("throughput_value_table.txt");
 const SEQ: u64 = 1;
