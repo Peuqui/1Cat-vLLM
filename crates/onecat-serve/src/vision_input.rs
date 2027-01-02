@@ -38,6 +38,11 @@ pub(crate) mod vision_expand;
 
 pub(crate) use self::vision_expand::build_vision_cache_warm_input;
 
+#[path = "vision_support.rs"]
+mod vision_support;
+use self::vision_support::VIDEO_UNSUPPORTED;
+pub use self::vision_support::validate_media_support;
+
 pub use crate::chat_template::{
     MediaPart, VIDEO_PLACEHOLDER, VISION_PLACEHOLDER, VisionPixelBounds, extract_content_and_media,
     parse_video_part,
@@ -714,23 +719,6 @@ pub async fn prepare_multimodal_prompt_async(
     prepare_media_prompt_async(state, &media_parts, rendered_text, request_bounds).await
 }
 
-/// Rejects image/video media parts when the running model has no vision tower.
-pub fn validate_media_support(
-    media_parts: &[MediaPart],
-    has_vision_tower: bool,
-    served_name: &str,
-) -> Result<()> {
-    let has_visual_media = media_parts
-        .iter()
-        .any(|p| matches!(p, MediaPart::Image { .. } | MediaPart::Video { .. }));
-    if has_visual_media && !has_vision_tower {
-        bail!(
-            "vision_unsupported: model '{served_name}' does not have a loaded vision tower; image/video inputs are not supported"
-        );
-    }
-    Ok(())
-}
-
 /// Non-blocking async preparation for mixed `MediaPart` lists with bounded fetch concurrency.
 pub async fn prepare_media_prompt_async(
     state: &ServeState,
@@ -741,6 +729,7 @@ pub async fn prepare_media_prompt_async(
     validate_media_support(
         media_parts,
         state.engine.has_vision_tower(),
+        state.vision_meta.arch,
         &state.served_name,
     )?;
     let policy = &state.ops.config.media_policy;
@@ -785,3 +774,7 @@ mod picture_cache_tests;
 #[cfg(test)]
 #[path = "vision_input_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "vision_glm_tests.rs"]
+mod glm_tests;

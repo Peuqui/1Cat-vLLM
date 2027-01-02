@@ -11,8 +11,9 @@ use onecat_engine::VisionImageInput;
 use onecat_vision::deepseek_vit::plan_deepseek_v41_grid;
 use onecat_vision::{
     PIXTRAL_DEFAULT_IMAGE_BREAK_TOKEN_ID, PIXTRAL_DEFAULT_IMAGE_END_TOKEN_ID,
-    PIXTRAL_DEFAULT_MAX_IMAGE_EDGE, RgbImage, VisionArch, VisionModelMetadata, fnv1a_64_image,
-    plan_pixtral_grid, resize_rgb_bicubic, smart_resize_grid,
+    PIXTRAL_DEFAULT_MAX_IMAGE_EDGE, PadResizeConfig, RgbImage, VisionArch, VisionModelMetadata,
+    fnv1a_64_image, plan_pad_resize, plan_pixtral_grid, render_pad_canvas, resize_rgb_bicubic,
+    smart_resize_grid,
 };
 use serde_json::Value;
 
@@ -20,7 +21,7 @@ use crate::chat_template::TemplateMessage;
 use crate::text_scan::find_first;
 
 use super::vision_cache::PreparedPicture;
-use super::{AUDIO_PLACEHOLDER, VIDEO_PLACEHOLDER, VISION_PLACEHOLDER};
+use super::{AUDIO_PLACEHOLDER, VIDEO_PLACEHOLDER, VIDEO_UNSUPPORTED, VISION_PLACEHOLDER};
 
 const MEDIA_ESC_PREFIX: char = '\u{FDD0}';
 const MEDIA_ESC_LITERAL_PREFIX: &str = "\u{FDD0}\u{FDD2}";
@@ -322,15 +323,21 @@ fn hash_video_frames(frames: &[RgbImage]) -> u64 {
 }
 
 fn salt_content_hash(base_hash: u64, width: usize, height: usize, grid_thw: [i32; 3]) -> u64 {
+    mix_into_hash(
+        base_hash,
+        &[
+            width as u64,
+            height as u64,
+            grid_thw[0] as u64,
+            grid_thw[1] as u64,
+            grid_thw[2] as u64,
+        ],
+    )
+}
+
+fn mix_into_hash(mut h: u64, values: &[u64]) -> u64 {
     const PRIME: u64 = 1_099_511_628_211;
-    let mut h = base_hash;
-    for v in [
-        width as u64,
-        height as u64,
-        grid_thw[0] as u64,
-        grid_thw[1] as u64,
-        grid_thw[2] as u64,
-    ] {
+    for v in values {
         for b in v.to_le_bytes() {
             h ^= b as u64;
             h = h.wrapping_mul(PRIME);
@@ -385,6 +392,32 @@ fn push_vision_span(tokens: &mut Vec<i32>, meta: &VisionModelMetadata, count: us
     offset
 }
 
+/// GLM images: aligned canvas (bicubic, zero-padded), one span of `merged_h * merged_w` tokens.
+fn expand_aligned_canvas_image(
+    image: &RgbImage,
+    eff: &VisionModelMetadata,
+    base_hash: u64,
+    prompt_tokens: &mut Vec<i32>,
+) -> Result<(VisionImageInput, [i32; 3])> {
+    let plan = plan_pad_resize(
+        image.height,
+        image.width,
+        &PadResizeConfig::from_metadata(eff),
+    )?;
+    let canvas = render_pad_canvas(image, &plan)?;
+    let n_tok = plan.num_merged_tokens();
+    let gthw = [1i32, plan.merged_h as i32, plan.merged_w as i32];
+    // The content may fill the same canvas to different extents, depending on `min_pixels`.
+    let chash = mix_into_hash(
+        salt_content_hash(base_hash, canvas.width, canvas.height, gthw),
+        &[plan.content_w as u64, plan.content_h as u64],
+    );
+    let toff = push_vision_span(prompt_tokens, eff, n_tok);
+    let mut entry = VisionImageInput::new(canvas, chash, toff, n_tok);
+    entry.grid_thw = Some(gthw);
+    Ok((entry, gthw))
+}
+
 fn expand_single_media_item(
     is_video: bool,
     mut frames: Vec<RgbImage>,
@@ -395,18 +428,10 @@ fn expand_single_media_item(
     let first = frames
         .first()
         .context("video media item contains zero frames")?;
-    // These towers encode one frame per item: a clip would reserve the tokens of all of them.
-    anyhow::ensure!(
-        !is_video
-            || !matches!(
-                eff.arch,
-                VisionArch::DeepSeekVl
-                    | VisionArch::Inkling2
-                    | VisionArch::MistralPixtral
-                    | VisionArch::MuseGlimmer
-            ),
-        "video input is not supported for this model; send pictures"
-    );
+    anyhow::ensure!(!is_video || eff.arch.encodes_clips(), VIDEO_UNSUPPORTED);
+    if eff.arch == VisionArch::GlmVl {
+        return expand_aligned_canvas_image(first, eff, base_hash, prompt_tokens);
+    }
     if !is_video && eff.image_token_id == onecat_vision::INKLING2_IMAGE_TOKEN_ID {
         let tile = onecat_vision::INKLING2_TILE_SIZE;
         let max_toks = (eff.max_pixels / (tile * tile)).max(1);
@@ -537,6 +562,10 @@ fn check_item_tokens(tokens: usize, eff: &VisionModelMetadata) -> Result<()> {
         | VisionArch::MuseGlimmer => {
             return Ok(());
         }
+        // No tower encodes GLM pictures yet, and their path returns before this check: whether
+        // they go through that batcher, and how a picture over its limit is split or bounded, is
+        // decided with the tower.
+        VisionArch::GlmVl => return Ok(()),
     }
     anyhow::ensure!(
         tokens <= LIMIT,
