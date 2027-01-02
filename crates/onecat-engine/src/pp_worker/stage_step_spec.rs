@@ -24,7 +24,7 @@ use super::stage_sparse_state::{
 };
 pub(super) use super::stage_sparse_state::{
     preinit_sparse_state_tls, record_output_tokens_tls, record_prompt_tokens_tls,
-    reset_sparse_slots_tls, seed_penalty_slots_tls,
+    reset_sparse_slots_tls, seed_penalty_slots_tls, settle_penalty_rounds_tls,
 };
 use super::stage_step_pack::{
     build_standard_logprobs, build_verify_accepted_logprobs, clamp_masked_verify_counts,

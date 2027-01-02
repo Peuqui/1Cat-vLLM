@@ -636,6 +636,15 @@ pub(super) fn reset_sparse_slots_tls(slots: &[i32]) {
     });
 }
 
+/// Takes the penalty entries of rejected verify rounds back (`SlotPenaltyHistory::settle_verify`).
+pub(super) fn settle_penalty_rounds_tls(slots: &[i32], accept_idx: &[i32]) {
+    with_sparse_state(|guard| {
+        if let Some(st) = guard.as_mut() {
+            st.hist.settle_verify(slots, accept_idx);
+        }
+    });
+}
+
 pub(super) fn preinit_sparse_state_tls(
     sess: &Session,
     world_size: usize,

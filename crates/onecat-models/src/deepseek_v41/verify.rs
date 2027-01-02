@@ -14,6 +14,7 @@ use crate::blocks::{DcpBlockPool, DcpBlockRegion, DcpCopyStaging, copy_dcp_block
 use crate::{GraphCaptureDims, StepInput};
 
 use super::DeepseekV41Rank;
+use super::c2_rounds::accepted_len;
 use super::types::{
     DSPARK_RING_LEN, DSPARK_VERIFY_K, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES,
     DSV41_WIN_RING_LEN,
@@ -386,9 +387,9 @@ impl DeepseekV41Rank {
     }
 
     /// Snapshots per-batch C2 verify history (`c2_verify_hists[0..vb*verify_k]`) into per-slot
-    /// history (`c2_slot_hists[slot * DSPARK_VERIFY_K ..]`) right after verify forward so concurrent
-    /// pipelined PP4 micro-batches never overwrite each other's rollback state, even when `verify_k`
-    /// varies dynamically across rounds (`#1690` adaptive widths).
+    /// history (the half of the slot's rows that `C2Rounds` names) right after verify forward so
+    /// concurrent pipelined PP4 micro-batches never overwrite each other's rollback state, even when
+    /// `verify_k` varies dynamically across rounds (`#1690` adaptive widths).
     pub fn snapshot_verify_c2_by_slot(
         &self,
         state_slots: &[i32],
@@ -402,7 +403,6 @@ impl DeepseekV41Rank {
         let state_bytes = 2 * 512 * 4;
         let copy_bytes = verify_k.min(DSPARK_VERIFY_K) * state_bytes;
         let src_stride_bytes = verify_k * state_bytes;
-        let dst_stride_bytes = DSPARK_VERIFY_K * state_bytes;
         for c2_idx in 0..self.c2_slot_hists.len() {
             let src_buf = &self.c2_verify_hists[c2_idx];
             let dst_buf = &self.c2_slot_hists[c2_idx];
@@ -411,7 +411,7 @@ impl DeepseekV41Rank {
                     continue;
                 }
                 let src_off = s * src_stride_bytes;
-                let dst_off = (slot as usize) * dst_stride_bytes;
+                let dst_off = self.c2_rounds.snapshot_row(slot as usize) * state_bytes;
                 if src_off + copy_bytes <= src_buf.len() && dst_off + copy_bytes <= dst_buf.len() {
                     ops_mem::memcpy_d2d_async(
                         DeviceMutPtr::from_buf_offset(dst_buf, dst_off),
@@ -427,6 +427,7 @@ impl DeepseekV41Rank {
 
     /// Commits exact post-verify C2 partial compressor states and Engram 3-token histories
     /// after `accept_idx[s] in 0..verify_k` (`accept_len = accept_idx + 1`) tokens were accepted.
+    /// `VERIFY_REJECTED` restores both as they were before that verify.
     pub fn commit_verify_accept(
         &mut self,
         state_slots: &[i32],
@@ -442,22 +443,22 @@ impl DeepseekV41Rank {
             let max_slot = self.dummy_state_slot as usize;
             let max_acc = (verify_k as usize).min(DSPARK_VERIFY_K);
             let state_bytes = 2 * 512 * 4;
+            let mut restores = Vec::with_capacity(n);
+            for i in 0..n {
+                let slot = state_slots[i];
+                let acc = accept_idx[i];
+                if slot < 0 || (slot as usize) > max_slot || acc >= max_acc as i32 {
+                    continue;
+                }
+                let row = self.c2_rounds.commit(slot as usize, acc)?;
+                restores.push((slot as usize, row));
+            }
             for c2_idx in 0..self.c2_partial_states.len() {
                 let hist_buf = &self.c2_slot_hists[c2_idx];
                 let ps_buf = &self.c2_partial_states[c2_idx];
-                for i in 0..n {
-                    let slot = state_slots[i];
-                    let acc = accept_idx[i];
-                    if slot < 0
-                        || (slot as usize) > max_slot
-                        || acc < 0
-                        || (acc as usize) >= max_acc
-                    {
-                        continue;
-                    }
-                    let src_off =
-                        ((slot as usize) * DSPARK_VERIFY_K + (acc as usize)) * state_bytes;
-                    let dst_off = (slot as usize) * state_bytes;
+                for &(slot, row) in &restores {
+                    let src_off = row * state_bytes;
+                    let dst_off = slot * state_bytes;
                     if src_off + state_bytes <= hist_buf.len()
                         && dst_off + state_bytes <= ps_buf.len()
                     {
@@ -473,10 +474,7 @@ impl DeepseekV41Rank {
         }
         // Deduplicated across all TP ranks by monotonic commit_seq inside `SharedEngramHost`.
         if !self.engram_channels.is_empty() {
-            let acc_lens: Vec<usize> = accept_idx[..n]
-                .iter()
-                .map(|&a| (a.max(0) as usize) + 1)
-                .collect();
+            let acc_lens: Vec<usize> = accept_idx[..n].iter().map(|&a| accepted_len(a)).collect();
             for channel in &self.engram_channels {
                 channel
                     .host

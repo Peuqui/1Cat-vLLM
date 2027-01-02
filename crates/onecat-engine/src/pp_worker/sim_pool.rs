@@ -5,9 +5,8 @@
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::thread;
 
-use super::{
-    LocalPpStagePool, StageRankCmd, StageRankReply, StageReadyReport, StageReplyCollector,
-};
+use super::{LocalPpStagePool, StageRankCmd, StageReadyReport};
+use crate::pp_worker::reply_collector::{StageRankReply, StageReplyCollector};
 use crate::pp_worker::stage_cmd_bus::StageCmdBus;
 use crate::pp_worker::wire::StageStepReply;
 
