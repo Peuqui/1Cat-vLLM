@@ -10,7 +10,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use onecat_plan::{
     GLM_EXPERT_SCALES, GlmTpDims, ModelConfig, glm_arena_bytes, glm_embedding_tensor,
     glm_head_tensors, glm_layer_tensors,
@@ -19,10 +19,11 @@ use serde_json::json;
 use tracing::info;
 
 use crate::auto_pack::PackSummary;
+use crate::fp8_block128::ensure_fp16_finite;
 use crate::glm_layer_plan::{LayerPlan, Phase};
 use crate::glm_tp_cut::{CutEntry, RankBytes};
 use crate::pack_dsv41::{compute_stage_layer_range, resolve_pp_partition};
-use crate::pack_dsv41_layers::{emit_rep_bytes, emit_rep_fp16, finalize_and_verify};
+use crate::pack_dsv41_layers::{emit_rep_bytes, finalize_and_verify};
 use crate::pack_glm5_layers::{prepare_glm5_head_entries, prepare_glm5_layer_entries};
 use crate::pack_qwen4::pack_qwen4_moe::{
     ensure_gate_up_share_scale, prepare_moe_or_dense_mlp, write_moe_payload_for_rank,
@@ -31,7 +32,9 @@ use crate::pack_qwen4_aux::{packer_threads, run_ordered_pipeline, write_ranks_pa
 use crate::pack_staging::PackStaging;
 use crate::st_reader::RawSafetensorsStore;
 use crate::stage_split::{PP_PARTITION_KEY, STAGE_INFO_FILE};
-use crate::stream_writer::{StreamingOnecwWriter, copy_support_files_with_compat};
+use crate::stream_writer::{
+    StreamingOnecwWriter, bytes_to_fp16_raw, copy_support_files_with_compat,
+};
 
 /// Base tag of the auto-pack cache entries of GLM checkpoints. Raise its number
 /// with every change of what the packer writes that a loader of this build does not read as before:
@@ -66,6 +69,40 @@ impl Default for Glm5PackOptions {
             checksum: true,
         }
     }
+}
+
+/// Source name of the text model's token embedding.
+fn target_embedding_key() -> String {
+    format!("{GLM5_TEXT_PREFIX}.embed_tokens.weight")
+}
+
+/// The embedding is copied, not cut: its shape is checked against the config, which the tensor
+/// list sizes it and the head from.
+pub(crate) fn ensure_embedding_shape(store: &RawSafetensorsStore, cfg: &ModelConfig) -> Result<()> {
+    let key = target_embedding_key();
+    let shape = store.meta(&key).map(|meta| meta.shape.clone());
+    let listed = [cfg.vocab_size, cfg.hidden_size];
+    ensure!(
+        shape.as_deref() == Some(&listed[..]),
+        "'{key}' has the shape {shape:?}, the config states {listed:?}"
+    );
+    Ok(())
+}
+
+/// The target's token embedding in FP16 with its shape, as the first stage and the drafter pack
+/// store it. A value FP16 cannot hold is an error: it would reach every token as Inf.
+pub(crate) fn target_embedding_fp16(
+    store: &RawSafetensorsStore,
+    cfg: &ModelConfig,
+) -> Result<(Vec<u8>, Vec<i64>)> {
+    let key = target_embedding_key();
+    let meta = store
+        .meta(&key)
+        .with_context(|| format!("the checkpoint has no '{key}'"))?;
+    ensure_embedding_shape(store, cfg)?;
+    let fp16 = bytes_to_fp16_raw(meta.dtype, &store.read_tensor(&key)?)?;
+    ensure_fp16_finite(&key, &fp16)?;
+    Ok((fp16, meta.shape.iter().map(|&d| d as i64).collect()))
 }
 
 /// Where a stage sits in its pipeline and how wide it is: what every rank file's header records.
@@ -209,22 +246,17 @@ pub fn pack_glm5_stage(
 
     // The writer takes the tensors every rank holds whole first, then the sliced ones.
     if is_first {
-        let key = format!("{GLM5_TEXT_PREFIX}.embed_tokens.weight");
-        // The list sizes it from the config; the head has the same vocabulary.
-        let shape = store.meta(&key).map(|meta| meta.shape.clone());
-        let listed = [cfg.vocab_size, cfg.hidden_size];
-        ensure!(
-            shape.as_deref() == Some(&listed[..]),
-            "'{key}' has the shape {shape:?}, the config states {listed:?}"
-        );
-        emit_rep_fp16(
+        let (fp16, shape) = target_embedding_fp16(&store, &cfg)?;
+        emit_rep_bytes(
             &mut writers,
-            &store,
-            &key,
             "embed_tokens.weight",
+            &fp16,
+            "fp16",
+            "row_major",
+            shape,
             opts.checksum,
         )?;
-        store.release_shard(&key);
+        store.release_shard(&target_embedding_key());
     }
     let layers = end_layer - start_layer;
     let head_plan = LayerPlan::head(&cfg, &dims)?;
