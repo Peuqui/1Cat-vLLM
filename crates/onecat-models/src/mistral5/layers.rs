@@ -5,15 +5,15 @@
 
 use std::ptr;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::linear as ops_linear;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::ssm as ops_ssm;
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatCommWideResDesc, OnecatDtype,
-    OnecatGdpStepDesc, OnecatGemmFp16Desc, OnecatRmsNormDesc, OnecatStream, OnecatWideResDesc,
-    Session,
+    OnecatGdpReplayDesc, OnecatGdpStepDesc, OnecatGemmFp16Desc, OnecatRmsNormDesc, OnecatStream,
+    OnecatWideResDesc, Session,
 };
 
 use crate::GraphCaptureDims;
@@ -489,11 +489,10 @@ impl Mistral5ExecView<'_> {
         stream: OnecatStream,
     ) -> Result<()> {
         let sh = self.shared;
-        let state = sh
-            .gdn_pool
-            .layers
-            .get(gdp_layer_idx)
-            .ok_or_else(|| anyhow::anyhow!("GDP layer {gdp_layer_idx} out of bounds"))?;
+        ensure!(
+            gdp_layer_idx < sh.gdn_pool.layers.len(),
+            "GDP layer {gdp_layer_idx} out of bounds"
+        );
         let (sc, h, conv_dim) = (self.scratch, sh.ctx.hidden_size, sh.gdp_conv_dim_local);
         let out_dim = sh.local_v_heads * sh.gdp_v_dim;
         let qkv_gate_dim = conv_dim + out_dim;
@@ -537,13 +536,6 @@ impl Mistral5ExecView<'_> {
             gate_z: qkv(first, conv_dim),
             decay_raw: qkv(first, qkv_gate_dim),
             beta_raw: qkv(first, qkv_gate_dim + sh.local_v_heads),
-            conv_weight: gdp.conv1d_weight.as_ptr(),
-            conv_bias: gdp.conv1d_bias.as_ptr(),
-            a_log: gdp.a_log.as_ptr(),
-            dt_bias: gdp.dt_bias.as_ptr(),
-            o_norm_weight: gdp.o_norm.as_ptr(),
-            conv_state: state.conv_state.as_mut_ptr(),
-            ssm_state: state.ssm_state.as_mut_ptr(),
             state_slots: part.of_sequences(slots).as_typed_ptr::<i32>(),
             out_state_slots: DevicePtr::from_opt(out_state_slots).as_typed_ptr::<i32>(),
             query_start_loc: part.starts.as_typed_ptr::<i32>(),
@@ -552,29 +544,32 @@ impl Mistral5ExecView<'_> {
             output: from(&sc.d_gdp_out, first, out_dim),
             num_seqs: part.num_seqs,
             num_tokens: part.num_tokens,
-            num_k_heads: sh.local_k_heads,
-            num_v_heads: sh.local_v_heads,
-            k_head_dim: sh.gdp_k_dim,
-            v_head_dim: sh.gdp_v_dim,
-            householder_rank: sh.gdp_rank,
-            conv_kernel: sh.gdp_conv_kernel,
             qkv_row_stride: fused_stride,
             z_row_stride: fused_stride,
             decay_row_stride: fused_stride,
             beta_row_stride: fused_stride,
             out_row_stride: out_dim,
-            rms_eps: sh.ctx.rms_eps,
-            qk_l2_eps: 1e-6,
-            decay_lower_bound: 0.0,
-            dt_bias_fp32: true,
-            norm_before_gate: false,
-            per_channel_norm_weight: true,
+            ..sh.gdp_layer_desc(gdp, gdp_layer_idx)
         };
+        // A round stores what its drafts add to the states and plays back those that hold.
+        let kept = out_state_slots.zip(sh.gdn_pool.kept_inputs(gdp_layer_idx));
+        let replay = kept.map(|(plan, kept)| OnecatGdpReplayDesc {
+            kept: kept.as_mut_ptr(),
+            plan: plan.as_typed_ptr::<i32>(),
+            to_slots: ptr::null(),
+            seats: sh.gdn_pool.rbuf_nmax() as i32,
+        });
         RecurrentPart::run(
             self.split,
             [num_seqs, num_tokens],
             DevicePtr::from_buf(&self.step_io.d_query_start_loc),
-            |part| ops_ssm::gdp_forward(sess, &desc(part, part.first_token), stream),
+            |part| {
+                let step = desc(part, part.first_token);
+                match &replay {
+                    Some(replay) => ops_ssm::gdp_verify(&step, replay, stream),
+                    None => ops_ssm::gdp_forward(sess, &step, stream),
+                }
+            },
             |s| {
                 let (src, dst) = s.physical;
                 sh.gdn_pool.copy_layer_slot(gdp_layer_idx, src, dst, stream)
