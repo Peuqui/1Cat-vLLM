@@ -18,7 +18,7 @@ use crate::engine::StartupBreakdown;
 
 use super::adaptive_verify::{STAGING_BLOCKS_PER_SLOT, SpecSlotState};
 use super::block_table_sync::SlotBlockTableSync;
-use super::cluster_boot::collect_ready_reports;
+use super::cluster_boot::{SchedulerLimits, collect_ready_reports, scheduler_limits};
 use super::cluster_failure::ClusterFailure;
 use super::frame_maintenance::FrameMaintenance;
 use super::ib_gate::{PpGateInit, encode_gate_addr};
@@ -48,6 +48,7 @@ pub(super) struct InFlightMb {
 }
 
 pub(crate) struct PpClusterGeometry {
+    pub(crate) limits: SchedulerLimits,
     pub(crate) usable_kv_blocks: usize,
     pub(crate) usable_gdn_slots: usize,
     pub(crate) num_prefix_slots: usize,
@@ -233,6 +234,8 @@ impl PpCoordinator {
         let mut all_reports = vec![stage0_pool.report.clone()];
         all_reports.extend(collect_ready_reports(&mut peer_streams)?);
 
+        let limits = scheduler_limits(&all_reports).context("no stage reported ready")?;
+        let max_concurrency = limits.max_concurrency;
         let raw_usable_kv_blocks = all_reports
             .iter()
             .map(|r| r.usable_kv_blocks)
@@ -242,7 +245,7 @@ impl PpCoordinator {
             .iter()
             .map(|r| r.usable_gdn_slots)
             .min()
-            .unwrap_or(plan.max_concurrency);
+            .unwrap_or(max_concurrency);
         let num_prefix_slots = all_reports
             .iter()
             .map(|r| r.num_prefix_slots)
@@ -275,7 +278,7 @@ impl PpCoordinator {
             all_reports.last().is_some_and(|r| r.has_draft),
             stage0_pool.spec_profile.as_ref(),
         )?;
-        let num_spec_slots = usable_gdn_slots.max(plan.max_concurrency).max(16) + 2;
+        let num_spec_slots = usable_gdn_slots.max(max_concurrency).max(16) + 2;
         let (staging_per_slot, staging_reserve) = if spec_profile.is_some() {
             let ideal = num_spec_slots * STAGING_BLOCKS_PER_SLOT;
             let fallback = num_spec_slots * dcp_size.max(2);
@@ -441,6 +444,7 @@ impl PpCoordinator {
             },
             startup,
             PpClusterGeometry {
+                limits,
                 usable_kv_blocks,
                 usable_gdn_slots,
                 num_prefix_slots,
@@ -569,23 +573,21 @@ impl PpCoordinator {
         }
     }
 
-    /// Stores the block a prefill drafted for `slot` as its next round's drafts, refined when the
-    /// hybrid suffix index hits.
     pub(super) fn stage_initial_draft(
         &mut self,
         slot: i32,
         last_pos: i32,
         token: i32,
-        block: &[i32],
+        raw: &[i32],
     ) {
-        let mut drafts = block.to_vec();
+        let mut d = raw.to_vec();
         if last_pos >= 0 {
             self.suffix_drafter
                 .append_at(slot, (last_pos as usize) + 1, &[token]);
         }
-        let origin = self.suffix_drafter.refine_draft(slot, &mut drafts);
+        let origin = self.suffix_drafter.refine_draft_slice(slot, &mut d);
         let st = &mut self.spec_slots[slot as usize];
-        st.pending_drafts = Some((last_pos + 1, token, drafts));
+        st.pending_drafts = Some((last_pos + 1, token, d));
         st.pending_draft_origin = origin;
     }
 

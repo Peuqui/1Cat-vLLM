@@ -10,8 +10,8 @@ use std::time::Instant;
 use anyhow::Result;
 use onecat_models::{PipelineStage, PipelineStageConfig, StageBuilder};
 use onecat_ops::linear::load_gemm_code;
-use onecat_ops::{Comm, GraphCache, Session, stream_sync};
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
+use onecat_ops::{Comm, GraphCache, Session, device_free_vram, stream_sync};
+use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, StageLayers};
 use onecat_weights::{LoadOptions, LoadTimings, WeightArena};
 use tracing::{info, warn};
 
@@ -101,6 +101,12 @@ fn load_stage_runner<R: PipelineStage>(
         releasable: |_| false,
         shareable: |_| false,
     };
+    // The stages plan from total VRAM alone, so each one proves here, before its weights fill the
+    // card, that its own card has free what the stage cannot run without.
+    if let Some(stages) = &plan.pp_stages {
+        let device = sess.device_id();
+        stages.check_card_free(config.pp_stage(), device, device_free_vram(device)?)?;
+    }
     let _evictor = RankCacheEvictor::maybe_start(&config.pack_dir, rank, world_size);
     let arena = WeightArena::load_rank(
         sess,
@@ -111,6 +117,23 @@ fn load_stage_runner<R: PipelineStage>(
         &load_opts,
     )?;
     drop(_evictor);
+    // The stage runs the layers its pack holds. A pack made with another `--layer-split` than the
+    // plan's is the user's choice; say so, because the plan's numbers for this stage are then
+    // estimates.
+    if let Some(stages) = &plan.pp_stages {
+        let held = arena.layer_range()?;
+        if let StageLayers::Differs { planned } =
+            stages.check_stage_layers(config.pp_stage(), &held)?
+        {
+            warn!(
+                stage = config.pp_stage(),
+                held = ?held,
+                planned = ?planned,
+                "the weight pack holds other layers than the plan's split {} gives this stage; running the pack's layers",
+                stages.layer_split()
+            );
+        }
+    }
     let timings = arena.timings.clone();
 
     let stage = PipelineStageConfig {
@@ -129,7 +152,6 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     sess: &Session,
     tp_comm: Option<&Comm>,
     dcp_comm: Option<Comm>,
-    pp_send_comm: Option<Comm>,
     config: &EngineConfig,
     draft_dir: Option<&std::path::Path>,
     model_cfg: &ModelConfig,
@@ -160,10 +182,16 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
             build_runner,
         )?;
         // The handover transfer stays outside the stage forward so the forward can run inside CUDA Graphs.
+        // Boot milestones of a stage: a stage that stalls during init is located by its last line.
+        info!(
+            pp_stage = config.pp_stage(),
+            rank,
+            free_vram_bytes = device_free_vram(sess.device_id())?,
+            "stage runner built"
+        );
         let transport = StageTransport::new(
             sess,
             &runner,
-            pp_send_comm,
             rank,
             world_size,
             config.pp_stage(),
@@ -197,6 +225,10 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
             .unwrap_or_else(|| anyhow::anyhow!("peer TP rank failed during PP stage init")));
     }
     let (mut runner, timings, transport, stream) = prep_res?;
+    info!(
+        pp_stage = config.pp_stage(),
+        rank, "stage transport and comm warmup ready"
+    );
 
     let enable_spec_cfg = config.mtp_steps > 0;
     let draft_loaded = if let Some(draft_dir) = draft_dir
@@ -434,6 +466,14 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         }
     }
     let graph_s = t_graph.elapsed().as_secs_f64();
+    info!(
+        pp_stage = config.pp_stage(),
+        rank,
+        graph_s = format!("{graph_s:.3}"),
+        buckets = ?captured_buckets,
+        free_vram_bytes = device_free_vram(sess.device_id())?,
+        "stage graphs captured"
+    );
 
     let recv_ring_info = if rank == 0 && !runner.is_first_stage() {
         Some(transport.recv_ring_info(&runner))
@@ -502,9 +542,10 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
 /// Aggregates per-rank [`StageRankInit`] reports into a single stage-level [`StageReadyReport`].
 pub(super) fn build_stage_ready_report(
     reports: &[StageRankInit],
-    max_concurrency: usize,
+    plan: &SM70ExecutionPlan,
     boot_s: f64,
 ) -> StageReadyReport {
+    let max_concurrency = plan.max_concurrency;
     StageReadyReport {
         usable_kv_blocks: reports
             .iter()
@@ -531,6 +572,9 @@ pub(super) fn build_stage_ready_report(
         captured_verify_buckets: reports[0].captured_verify_buckets.clone(),
         captured_verify_shapes: reports[0].captured_verify_shapes.clone(),
         has_draft: reports.iter().all(|r| r.has_draft),
+        prefill_chunk: plan.prefill_chunk,
+        max_concurrency,
+        max_context: plan.max_context,
         boot_s,
         pread_h2d_s: reports
             .iter()

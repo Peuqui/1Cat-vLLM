@@ -16,7 +16,7 @@ use onecat_ops::{
 };
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadTimings, WeightArena};
-use tracing::info;
+use tracing::{error, info};
 
 use super::adaptive_verify::resolve_step_graph_and_xfer;
 use super::cluster_failure::ClusterFailure;
@@ -28,7 +28,7 @@ use super::ib_ring::{
     PpIbRecvShared, PpIbRecvWorker, PpRingSlotTracker, create_pp_link_comms, create_pp_loop_comm,
 };
 use super::looped_pp_async::{LoopedPpAsyncState, LoopedRecvPlanBus, LoopedRecvPlanner};
-use super::looped_pp_step::{execute_pp_stage_runner_step, init_pp_stage_runner};
+use super::looped_pp_step::{PpStageRunner, execute_pp_stage_runner_step, init_pp_stage_runner};
 use super::pd_xfer::PdStageXferPool;
 use super::radix_sync::StageRadixReplica;
 use super::reply_collector::{RankDone, StageReplyCollector};
@@ -453,7 +453,7 @@ impl LocalPpStagePool {
             None
         };
 
-        let report = build_stage_ready_report(&reports, plan.max_concurrency, boot_s);
+        let report = build_stage_ready_report(&reports, plan, boot_s);
 
         Ok(Self {
             cmd_bus,
@@ -584,14 +584,14 @@ impl Drop for LocalPpStagePool {
     }
 }
 
-fn stage_rank_worker_main(sp: StageRankSpawn) {
+fn stage_rank_worker_main(mut sp: StageRankSpawn) {
     let init_res = init_pp_stage_runner(
         sp.rank,
         sp.world_size,
         &sp.sess,
         sp.tp_comm.as_ref(),
         sp.dcp_comm,
-        sp.pp_send_comm,
+        &mut sp.pp_send_comm,
         sp.pp_loop_comm,
         &sp.config,
         sp.draft_dir.as_deref(),
@@ -600,27 +600,33 @@ fn stage_rank_worker_main(sp: StageRankSpawn) {
         &sp.tp_barrier,
         &sp.graph_abort,
     );
+    // A failed init is reported before the link communicator is dropped: destroying it blocks
+    // until the peer stage destroys its end too.
+    let report_failure = |e: anyhow::Error| {
+        error!(
+            pp_stage = sp.config.pp_stage(),
+            rank = sp.rank,
+            error = format!("{e:#}"),
+            "PP stage rank init failed"
+        );
+        if let Some(ref shared) = sp.ib_recv_shared {
+            shared.abort(&e.to_string());
+        }
+        let _ = sp.init_tx.send(Err(e));
+    };
     let (mut runner, graph_cache, mut sampler_bufs, mut state_slab, report) = match init_res {
         Ok(ok) => ok,
-        Err(e) => {
-            if let Some(ref shared) = sp.ib_recv_shared {
-                shared.abort(&e.to_string());
-            }
-            let _ = sp.init_tx.send(Err(e));
-            return;
-        }
+        Err(e) => return report_failure(e),
     };
+    // The runner is bound above, so it outlives the report of this failure as well.
     let mut async_state = match StageAsyncState::new(&sp.sess, sp.model_cfg.family.uses_looped_pp())
     {
-        Ok(st) => st,
-        Err(e) => {
-            if let Some(ref shared) = sp.ib_recv_shared {
-                shared.abort(&e.to_string());
-            }
-            let _ = sp.init_tx.send(Err(e));
-            return;
-        }
+        Ok(state) => state,
+        Err(e) => return report_failure(e),
     };
+    if let PpStageRunner::Stage(ref mut stage) = runner {
+        stage.attach_send_comm(sp.pp_send_comm.take());
+    }
     if sp.init_tx.send(Ok(report)).is_err() {
         return;
     }

@@ -17,6 +17,7 @@ pub mod gguf_pack;
 mod hf_attn;
 mod hf_fp8;
 mod hf_linear;
+mod layer_range;
 mod linear_weight;
 pub mod loader;
 mod loader_io;
