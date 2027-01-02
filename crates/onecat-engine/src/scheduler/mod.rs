@@ -19,6 +19,7 @@ mod dp_preemption;
 mod dp_recovery;
 mod dp_step_builder;
 mod dp_tiering;
+mod gathering;
 mod lane;
 mod loop_guard;
 mod pd_handoff;
@@ -494,6 +495,7 @@ impl ContinuousScheduler {
             .set_conservativeness(cfg.schedule_conservativeness);
         self.policy
             .set_mixed_load_quanta(cfg.decode_yield_rounds, cfg.prefill_burst_chunks);
+        self.policy.gathering.set_enabled(cfg.gather_prompts);
         let evict = match cfg.radix_eviction_policy {
             RadixEvictionPolicyKind::StateCost => RadixEvictionPolicy::StateCost,
             RadixEvictionPolicyKind::Lru => RadixEvictionPolicy::Lru,
@@ -795,6 +797,17 @@ impl ContinuousScheduler {
             .iter()
             .find(|s| s.req.id == seq_id)
             .map(|s| s.generated_tokens.len())
+    }
+
+    /// Borrows `(prompt_tokens, generated_tokens)` for an active sequence (`None` if absent).
+    #[inline]
+    pub fn active_seq_tokens(&self, seq_id: u64) -> Option<(&[i32], &[i32])> {
+        self.running.iter().find(|s| s.req.id == seq_id).map(|s| {
+            (
+                s.req.prompt_tokens.as_slice(),
+                s.generated_tokens.as_slice(),
+            )
+        })
     }
 
     #[inline]
@@ -1194,7 +1207,7 @@ impl ContinuousScheduler {
             };
             let resumed = !preempted_generated_tokens.is_empty();
             self.plan_turn_start(&req, &mut plan, resumed, self.policy.pp_stages() <= 1);
-            self.plan_tail_checkpoint(req.prompt_tokens.len(), &mut plan);
+            self.plan_tail_checkpoint(&req, &mut plan);
             if is_readmit {
                 self.rollback_prefix_lookup_stats(plan.cached_tokens, req.prompt_tokens.len());
             }
@@ -1244,6 +1257,7 @@ impl ContinuousScheduler {
                 )
                 .with_queued_at(enqueued_at)
             });
+            self.policy.gathering.arrived(enqueued_at);
             let initial_uncached_tokens =
                 req.prompt_tokens.len().saturating_sub(plan.cached_tokens);
             let restored_prefix_hash = plan.pending_gdn_restore.map(|(_, h)| h);
