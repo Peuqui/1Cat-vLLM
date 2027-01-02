@@ -69,3 +69,19 @@ fn out_of_range_values_are_rejected() {
     assert!(with(|c| c.verify_cost_ratio = Some(0.0)).is_err());
     assert!(with(|c| c.ema_alpha = Some(1.0)).is_ok());
 }
+
+#[test]
+fn non_finite_values_are_rejected() {
+    let ok = config_with_ratio(0.1);
+    let with = |f: fn(&mut VerifyLengthConfig)| {
+        let mut c = ok.clone();
+        f(&mut c);
+        c.resolve(6)
+    };
+    assert!(with(|c| c.prior_weight = Some(f64::INFINITY)).is_err());
+    assert!(with(|c| c.switch_margin = Some(f64::INFINITY)).is_err());
+    assert!(with(|c| c.verify_cost_ratio = Some(f64::INFINITY)).is_err());
+    assert!(with(|c| c.prior_weight = Some(f64::NAN)).is_err());
+    assert!(with(|c| c.switch_margin = Some(f64::NAN)).is_err());
+    assert!(with(|c| c.verify_cost_ratio = Some(f64::NAN)).is_err());
+}
