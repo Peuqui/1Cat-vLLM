@@ -597,8 +597,6 @@ impl ModelRunner for Qwen35DenseRank {
 
 impl Qwen35DenseRank {
     /// Zero-copy active-prefix `block_table` diff + overlapped DFlash2 draft & verify prep.
-    /// Avoids copying 32 KiB of `block_table` into pinned memory every round and skips
-    /// `d_draft_out_ids` D2H on non-zero ranks when `!need_draft_d2h`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn dflash2_prepare_draft_direct(
         &mut self,
@@ -752,6 +750,10 @@ impl Qwen35DenseRank {
             use_graph,
             has_rope_delta,
         };
+        let gdn = Some(&self.shared.gdn_pool);
+        if df.try_apply_override_draft_zero_bubble(sess, gdn, round, layout, true, stream)? {
+            return Ok(layout);
+        }
         df.ver_meta_safe_ev.record(stream)?;
         df.spec_timer.mark_start(sess, stream)?;
         if use_graph {

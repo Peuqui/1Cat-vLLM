@@ -252,7 +252,11 @@ impl Mistral5Rank {
         }
 
         let dst_stride = self.step_io.max_blocks_per_seq_cap as i32;
-        let sampled = round.materialize_logits
+        let n_drafts = actual_b * k;
+        let use_override = !round.override_draft_tokens.is_empty()
+            && round.override_draft_tokens.len() == n_drafts;
+        let sampled = !use_override
+            && round.materialize_logits
             && round.draft_sampling.iter().any(|s| s.temperature > 0.0)
             && self.can_sample_draft(eff_b);
         if sampled {
@@ -268,7 +272,28 @@ impl Mistral5Rank {
         };
         let draft_key = spec_graph_key(draft_base, eff_b, k, max_k);
         self.spec_timer.mark_start(sess, stream)?;
-        if use_graph && graph_cache.has(draft_key) {
+        if use_override {
+            let ctrl = self.mtp_ctrl_ptrs(eff_b)?;
+            let prep_desc = self.prep_round_desc(self.mtp_ref()?, &ctrl, eff_b, k);
+            ops_spec::mtp_prep_round(&prep_desc, stream)?;
+            let eff_drafts = eff_b * k;
+            let mtp = self.mtp_mut()?;
+            ensure!(
+                eff_drafts <= mtp.draft_out_cap && eff_drafts <= mtp.h_round_out.len(),
+                "Mistral5 MTP override draft overflow"
+            );
+            mtp.h_round_out[..n_drafts].copy_from_slice(&round.override_draft_tokens);
+            mtp.h_round_out[n_drafts..eff_drafts].fill(0);
+            mtp.d_round_out
+                .copy_from_host_slice(&mtp.h_round_out[..eff_drafts], stream)?;
+            ops_spec::spec_scatter_draft_tokens(
+                DevicePtr::from_buf(&mtp.d_round_out),
+                DeviceMutPtr::from_buf(&self.step_io.d_token_ids),
+                eff_b as i32,
+                k as i32,
+                stream,
+            )?;
+        } else if use_graph && graph_cache.has(draft_key) {
             graph_cache.launch(draft_key, stream)?;
         } else {
             let base_max_kv = round
@@ -294,8 +319,7 @@ impl Mistral5Rank {
 
         // Overlap non-greedy draft token (and distribution) D2H on `copy_stream` with the 7.5 ms
         // Target Verify pass so sampling starts without a blocking `stream_sync` before rejection.
-        let n_drafts = actual_b * k;
-        if round.materialize_logits {
+        if round.materialize_logits && !use_override {
             let copy_stream = sess.copy_stream();
             let overlap = !copy_stream.is_null() && copy_stream != stream;
             let d2h_stream = if overlap { copy_stream } else { stream };
@@ -353,8 +377,10 @@ impl Mistral5Rank {
             }
             self.spec_timer.mark_after_verify(stream)?;
             let mtp = self.mtp_mut()?;
-            mtp.draft_d2h_done_ev.sync()?;
-            mtp.draft_d2h_inflight = false;
+            if mtp.draft_d2h_inflight {
+                mtp.draft_d2h_done_ev.sync()?;
+                mtp.draft_d2h_inflight = false;
+            }
             let drafts = mtp.h_round_out[..n_drafts].to_vec();
             if sampled {
                 let dist = mtp.sampled.distribution(&drafts, actual_b, eff_b, k);

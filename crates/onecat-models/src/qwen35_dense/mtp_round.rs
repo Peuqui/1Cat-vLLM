@@ -436,15 +436,18 @@ impl Qwen35DenseRank {
             mtp.verify_done_ev.record(copy_stream)?;
             ops_mem::stream_wait_event(stream, &mtp.verify_done_ev)?;
         }
-        let use_stochastic = should_run_stochastic_draft(
-            round.materialize_logits,
-            &round.draft_sampling,
-            &self.lm_head,
-        );
+        let use_override = !round.override_draft_tokens.is_empty()
+            && round.override_draft_tokens.len() == actual_b * k;
+        let use_stochastic = !use_override
+            && should_run_stochastic_draft(
+                round.materialize_logits,
+                &round.draft_sampling,
+                &self.lm_head,
+            );
         if let Some(ref mut mtp) = self.mtp {
             mtp.last_draft_dist = None;
         }
-        if split_graphs.is_none() || use_stochastic {
+        if split_graphs.is_none() || use_stochastic || use_override {
             self.launch_mtp_prep_round(eff_b as i32, k as i32, stream)?;
         }
 
@@ -452,7 +455,23 @@ impl Qwen35DenseRank {
         // off, and reports exact CUDA-Graph `draft_p50`/`verify_p50` with `--spec-gpu-timing`.
         self.last_spec_fused = false;
         self.spec_timer.mark_start(sess, stream)?;
-        if use_stochastic {
+        if use_override {
+            let toks = &round.override_draft_tokens;
+            self.upload_override_draft_tokens(toks, actual_b, eff_b, k, stream)?;
+            self.spec_timer.mark_after_draft(stream)?;
+            match if use_graph { verify_key } else { None } {
+                Some(key) if graph_cache.has(key) => graph_cache.launch(key, stream)?,
+                _ => self.forward_mtp_verify_inner(
+                    sess,
+                    comm,
+                    eff_b,
+                    k,
+                    max_kv_len,
+                    dst_stride as i32,
+                    stream,
+                )?,
+            }
+        } else if use_stochastic {
             self.run_mtp_draft_steps_stochastic(
                 sess,
                 comm,
@@ -552,7 +571,7 @@ impl Qwen35DenseRank {
             )?;
             self.spec_timer.mark_after_verify(stream)?;
             let mtp = self.mtp_mut()?;
-            if !use_stochastic {
+            if !use_stochastic && !use_override {
                 ops_mem::memcpy_d2h_slice_async(
                     &mut mtp.h_round_out[..n_drafts],
                     DevicePtr::from_buf(&mtp.d_round_out),
