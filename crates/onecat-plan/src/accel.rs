@@ -6,7 +6,6 @@
 // `EngineConfig`, probed `DeviceInfo`, and `ModelConfig`, emitting an auditable
 // `AccelerationProfile` with explicit reasons for every active path or fallback.
 
-use crate::ArchBackend;
 use std::fmt;
 
 use onecat_ops::DeviceInfo;
@@ -15,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::EngineConfig;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 
+#[path = "accel_context.rs"]
+mod accel_context;
 #[path = "accel_draft_dir.rs"]
 mod accel_draft_dir;
 #[path = "accel_spec.rs"]
@@ -22,6 +23,7 @@ mod accel_spec;
 #[path = "pack_probe.rs"]
 mod pack_probe;
 
+use accel_context::AccelContext;
 pub use accel_draft_dir::locate_dspark_dir;
 pub(crate) use accel_spec::spec_dynamic_active;
 pub use pack_probe::pack_has_dflash2;
@@ -290,18 +292,6 @@ impl fmt::Display for AccelerationProfile {
 /// Deterministic resolver for `AccelerationProfile`.
 pub struct AccelerationRegistry;
 
-struct AccelContext {
-    is_native: bool,
-    is_sm70_hcx: bool,
-    arch: &'static str,
-    nvlink_full_mesh: bool,
-    is_tp4_nvlink: bool,
-    is_tp2_or_4_nvlink: bool,
-    is_llama_qwen: bool,
-    vocab_sharded: bool,
-    vocab_owned: bool,
-}
-
 impl AccelerationRegistry {
     /// Resolves every acceleration axis deterministically from typed config, hardware probe, and model metadata.
     pub fn resolve(
@@ -309,42 +299,7 @@ impl AccelerationRegistry {
         hw_infos: &[DeviceInfo],
         model_cfg: &ModelConfig,
     ) -> AccelerationProfile {
-        // The cards this process runs, so its own library: other pipeline stages may be of
-        // another architecture.
-        let selected_ids = config.stage_devices();
-        let selected_hw: Vec<&DeviceInfo> = selected_ids
-            .iter()
-            .filter_map(|&dev_id| hw_infos.iter().find(|h| h.device_id == dev_id))
-            .collect();
-
-        let cc = |h: &DeviceInfo| ArchBackend::from_compute_capability(h.sm_major, h.sm_minor);
-        let first = selected_hw.first().copied().and_then(cc);
-        let is_native = first.is_some_and(ArchBackend::is_native_cuda)
-            && selected_hw.iter().all(|h| cc(h) == first);
-        let arch = first.map_or("SM70", ArchBackend::upper_arch_name);
-        let is_sm70_hcx = is_native && first == Some(ArchBackend::Sm70);
-
-        let nvlink_full_mesh = config.tp_size() <= 1 || config.nvlink_full_mesh(hw_infos);
-
-        let vocab_sharded = config.tp_size() > 1
-            && !model_cfg.tie_word_embeddings
-            && model_cfg.vocab_size > 0
-            && model_cfg.vocab_size.is_multiple_of(config.tp_size());
-        let vocab_owned = vocab_sharded || (config.tp_size() == 1 && model_cfg.vocab_size > 0);
-        let ctx = AccelContext {
-            is_native,
-            is_sm70_hcx,
-            arch,
-            nvlink_full_mesh,
-            is_tp4_nvlink: is_native && matches!(config.tp_size(), 4 | 8) && nvlink_full_mesh,
-            is_tp2_or_4_nvlink: is_native
-                && (config.tp_size() == 2 || config.tp_size() == 4)
-                && nvlink_full_mesh,
-            is_llama_qwen: model_cfg.family == ModelFamily::Qwen35Dense
-                && model_cfg.num_gdn_layers() == 0,
-            vocab_sharded,
-            vocab_owned,
-        };
+        let ctx = AccelContext::probe(config, hw_infos, model_cfg);
 
         let drafter = accel_spec::resolve_drafter_presence(config, model_cfg);
         let gemm = resolve_gemm(config, model_cfg, &ctx);
@@ -629,6 +584,14 @@ fn resolve_lm_head(
             } else {
                 AccelDecision::fallback(LmHeadAccelPolicy::Fp16Sharded, "replicated FP16 LM head")
             }
+        }
+        ModelFamily::Glm5Next => {
+            let reason = if ctx.vocab_sharded {
+                format!("vocab-sharded FP8 LM head across TP{}", config.tp_size())
+            } else {
+                "FP8 LM head".to_string()
+            };
+            AccelDecision::active(LmHeadAccelPolicy::Fp8LmHead, reason)
         }
         ModelFamily::DeepseekV41 | ModelFamily::GlmLoop => {
             if ctx.vocab_sharded {

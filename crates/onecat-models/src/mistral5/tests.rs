@@ -569,3 +569,14 @@ fn only_the_last_row_of_a_finished_prompt_goes_through_the_draft_layer() {
     // A step that asks for no logits names no rows.
     assert_eq!(finished_prompts((1, 4096), &[false], &[0], &[], 24), []);
 }
+
+/// The match over the layer kinds is shared with other families: a kind Mistral5 does not have is
+/// an error, never a letter of its pattern.
+#[test]
+fn a_kimi_delta_layer_has_no_place_in_the_hybrid_pattern() {
+    let mut cfg = ModelConfig::from_json_value(&json!({"model_type": "mistral5"})).unwrap();
+    cfg.hybrid_layer_pattern.clear();
+    cfg.layer_types = vec![onecat_plan::LayerKind::KdaAttention];
+    let error = super::resolve_hybrid_pattern(&cfg).unwrap_err().to_string();
+    assert_eq!(error, "Mistral5 has no Kimi Delta Attention layers");
+}
