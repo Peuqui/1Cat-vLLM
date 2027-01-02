@@ -340,13 +340,36 @@ fn read_arch_mt_experts(root: &Value) -> (String, String, usize) {
     (arch, mt, num_experts)
 }
 
-/// Rejects `--shard-embed` before cache hashing or packing for sources/families that do not shard
-/// `embed_tokens.weight`.
-pub(super) fn validate_shard_embed_support(
+/// Rejects family-specific pack flags (`--shard-embed`, `--int8-qpn8`) before cache hashing or
+/// packing for unsupported sources/families.
+pub(super) fn validate_pack_options(
     cfg_dir: &Path,
     fmt: SourceFormat,
     opts: &HfPackOptions,
 ) -> Result<()> {
+    if opts.quant_int8_qpn8 {
+        if fmt != SourceFormat::Safetensors {
+            bail!(
+                "--int8-qpn8 is only supported for Muse-Glimmer Safetensors models (got {})",
+                fmt.as_str()
+            );
+        }
+        let cfg_path = cfg_dir.join("config.json");
+        if !cfg_path.is_file() {
+            bail!("--int8-qpn8 is only supported for Muse-Glimmer Safetensors models");
+        }
+        let root: Value = serde_json::from_str(&fs::read_to_string(&cfg_path)?)?;
+        let (arch, mt, _) = read_arch_mt_experts(&root);
+        let is_mg = arch.contains("muse_glimmer")
+            || arch.contains("museglimmer")
+            || mt.contains("muse_glimmer")
+            || mt.contains("museglimmer");
+        if !is_mg {
+            bail!(
+                "--int8-qpn8 is only supported for Muse-Glimmer models (got arch='{arch}', model_type='{mt}')"
+            );
+        }
+    }
     if !opts.shard_embed_tokens {
         return Ok(());
     }
@@ -478,6 +501,7 @@ pub(super) fn dispatch_specialized_family(
             dflash2_dir: opts.dflash2_dir.clone(),
             prepack_qpn2: opts.prepack_qpn2,
             dedup_replicated: opts.dedup_replicated,
+            quant_int8_qpn8: opts.quant_int8_qpn8,
         };
         return Ok(Some(pack_muse_glimmer_to_onecw(
             cfg_dir, out_dir, &mg_opts,
