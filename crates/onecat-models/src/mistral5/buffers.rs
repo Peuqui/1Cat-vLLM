@@ -23,12 +23,12 @@ use crate::blocks::{
     UnifiedLmHead, resolve_max_batch,
 };
 
-use super::moe::moe_normed_scratch_bytes;
 use super::types::{
     Mistral5DsaKvLayer, Mistral5DsaKvPool, Mistral5MtpState, Mistral5RuntimeAlloc, Mistral5Scratch,
     Mistral5ScratchCfg, Mistral5Weights,
 };
 use super::{compute_warmup_vram_reserve, qpn8_qpn4_bytes};
+use super::{kept_rounds::gdn_slots, moe::moe_normed_scratch_bytes};
 
 pub(super) const MIB: usize = 1024 * 1024;
 const GIB: usize = 1024 * 1024 * 1024;
@@ -592,8 +592,8 @@ pub(super) fn alloc_mistral5_runtime(
         p if p.enabled => (p.max_concurrent_jobs, p.estimated_vram_reserve_bytes),
         _ => (0, 0),
     };
-    let usable_gdn =
-        max_batch + 4 + lane_extra_gdn + if has_mtp { mtp_mb * (mtp_steps + 1) } else { 0 };
+    let own = max_batch + 4 + lane_extra_gdn;
+    let (usable_gdn, phys_gdn, kept_b) = gdn_slots(model_cfg, tp_size, own, mtp_mb, mtp_steps);
     let (conv_sb, ssm_sb) = (
         gdp_conv_dim * gdp_k.saturating_sub(1) * 2,
         lv * gdp_kd * gdp_vd * 4,
@@ -645,7 +645,7 @@ pub(super) fn alloc_mistral5_runtime(
         deferred_runtime_bytes: DEFAULT_DEFERRED_RUNTIME_BYTES,
         post_kv_fixed_bytes: step_io_res + mtp_res + warmup_res,
     };
-    let base_gdn_b = num_gdp_layers * (usable_gdn + 1) * (conv_sb + ssm_sb);
+    let base_gdn_b = num_gdp_layers * ((phys_gdn + 1) * (conv_sb + ssm_sb) + kept_b);
     let pre_gdn = query_live_kv_budget(sess, plan, deferred, plan.vram.kv_cache_bytes as usize);
     let free_after = pre_gdn.avail_bytes.saturating_sub(base_gdn_b);
     let (_, prefix_budget_bytes) = prefix_slots_with_ratio(
@@ -658,7 +658,7 @@ pub(super) fn alloc_mistral5_runtime(
         min_kv_b,
         plan.scheduler.prefix_state_vram_ratio,
     );
-    let gdn_pool = HybridGdnPool::alloc_with_conv_dim(
+    let mut gdn_pool = HybridGdnPool::alloc_with_conv_dim(
         sess,
         &GdnPoolConfig {
             num_layers: num_gdp_layers,
@@ -668,13 +668,14 @@ pub(super) fn alloc_mistral5_runtime(
             v_head_dim: gdp_vd as i32,
             conv_kernel: gdp_k as i32,
             usable_slots: usable_gdn,
-            phys_usable_slots: usable_gdn,
+            phys_usable_slots: phys_gdn,
             enable_prefix_cache: plan.enable_prefix_cache,
             prefix_budget_bytes,
         },
         gdp_conv_dim as i32,
         stream,
     )?;
+    gdn_pool.init_gdp_replay(sess, kept_b, mtp_mb, mtp_steps + 1, stream)?;
 
     let verify_out_cap = max_logit_rows.max(max_batch);
     let d_gdn_state_slots = sess.alloc_zeroed(max_batch * 4, stream)?;
@@ -764,7 +765,8 @@ pub(super) fn alloc_mistral5_runtime(
             vblocks = dsa_kv.usable_virtual_blocks,
             phys_blocks = dsa_kv.phys_blocks,
             kv_tokens = dsa_kv.usable_virtual_blocks * block_size,
-            gdp_slots = gdn_pool.usable_slots,
+            gdp_slots = gdn_pool.phys_usable_slots,
+            gdp_kept_mb = num_gdp_layers * kept_b / MIB,
             gdp_prefix = gdn_pool.prefix_slots,
             idx_stride,
             ws_mb = scratch.d_workspace.len() / MIB,
