@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::norm_hc as ops_hc;
+use onecat_ops::rowcache::maybe_open_shared_rowcache;
 use onecat_ops::{
     DeviceMutPtr, DevicePtr, OnecatGemmFp16MultiDesc, OnecatGemmInt8Qpn8Desc, OnecatHcNormDesc,
     OnecatNgramGateDesc, OnecatStream, PinnedRing, Session,
@@ -54,6 +55,7 @@ pub(super) fn init_ple_state(
     hyper_dim: i32,
     max_step_tokens: usize,
     total_gdn_slots: usize,
+    ple_rowcache_mb: usize,
     stream: OnecatStream,
 ) -> Result<Option<(Arc<PleShared>, PleScratch)>> {
     let mut found_meta = None;
@@ -150,7 +152,8 @@ pub(super) fn init_ple_state(
         ple_num_rows,
         ple_row_dim
     );
-    if rank == 0 {
+    let rowcache = maybe_open_shared_rowcache(&table_path, row_bytes, ple_rowcache_mb)?;
+    if rank == 0 && rowcache.is_none() {
         start_ple_prefetch_if_cold(&table_path, &mmap);
         lock_table_when_warm(&table_path, &mmap);
     }
@@ -228,6 +231,7 @@ pub(super) fn init_ple_state(
         conv_slot_bytes: ple_conv_slot_bytes,
         table: PleTable {
             mmap,
+            rowcache,
             num_rows: ple_num_rows,
             row_dim: ple_row_dim,
             eos_token_id,
@@ -282,6 +286,15 @@ impl PleTable {
     ) -> Result<()> {
         let mut row_offs = [0usize; 16];
         self.compute_token_row_offs(current, prev1, prev2, &mut row_offs);
+        if let Some(rc) = &self.rowcache {
+            return super::ple_rowcache::decode_rows_via_rowcache(
+                rc,
+                &row_offs,
+                self.row_dim,
+                &self.decoder,
+                dst,
+            );
+        }
         decode_ple_rows_serial(
             self.mmap.as_slice(),
             &row_offs,
@@ -363,17 +376,31 @@ impl PleShared {
             let draft_tokens = actual_b * k;
             if actual_b <= 64 && draft_tokens <= 512 {
                 let mut anchor_ctx = [[eos, eos]; 64];
-                for s in 0..actual_b {
-                    let ctx = self.ctx_at(state_slots[s]);
-                    let cur = anchor_tokens[s] as i64;
-                    let tok = s * k1;
-                    self.table.fill_token_embedding_into(
-                        &mut h_buf[tok * emb_dim..(tok + 1) * emb_dim],
-                        cur,
-                        ctx[1],
-                        ctx[0],
+                if let Some(rc) = &self.table.rowcache {
+                    super::ple_rowcache::fill_split_verify_anchors_via_rowcache(
+                        rc,
+                        &self.table,
+                        anchor_tokens,
+                        state_slots,
+                        |slot| self.ctx_at(slot),
+                        actual_b,
+                        k1,
+                        &mut anchor_ctx,
+                        h_buf,
                     )?;
-                    anchor_ctx[s] = [ctx[1], cur];
+                } else {
+                    for s in 0..actual_b {
+                        let ctx = self.ctx_at(state_slots[s]);
+                        let cur = anchor_tokens[s] as i64;
+                        let tok = s * k1;
+                        self.table.fill_token_embedding_into(
+                            &mut h_buf[tok * emb_dim..(tok + 1) * emb_dim],
+                            cur,
+                            ctx[1],
+                            ctx[0],
+                        )?;
+                        anchor_ctx[s] = [ctx[1], cur];
+                    }
                 }
                 for (s, &ctx) in anchor_ctx.iter().enumerate().take(actual_b) {
                     self.set_ctx(out_state_slots[s * k1], ctx);
@@ -410,16 +437,14 @@ impl PleShared {
                     }
                 }
 
-                for s in 0..actual_b {
-                    // Each sequence starts with an anchor already decoded above.
-                    decode_ple_rows_serial(
-                        self.table.mmap.as_slice(),
-                        &scratch.row_offs[s * k * 16..(s + 1) * k * 16],
-                        row_dim,
-                        &self.table.decoder,
-                        &mut h_buf[(s * k1 + 1) * emb_dim..(s + 1) * k1 * emb_dim],
-                    )?;
-                }
+                super::ple_rowcache::decode_split_verify_drafts(
+                    &self.table,
+                    &scratch.row_offs,
+                    actual_b,
+                    k,
+                    k1,
+                    h_buf,
+                )?;
             } else {
                 let draft_ids = wait_for_draft_ids()?;
                 for s in 0..eff_b {
@@ -726,6 +751,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let table = PleTable {
             mmap,
+            rowcache: None,
             num_rows,
             row_dim,
             eos_token_id: eos,
