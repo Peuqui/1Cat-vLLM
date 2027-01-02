@@ -221,6 +221,7 @@ async fn main() -> Result<()> {
             mtp_steps,
             hicache_gb,
             embed_on_host,
+            ple_rowcache_mb,
             no_spec_dynamic,
             no_prefix_cache,
             no_strict,
@@ -261,6 +262,7 @@ async fn main() -> Result<()> {
                 host_memory: HostMemory {
                     hicache_cpu_gb: hicache_gb,
                     embed_on_host,
+                    ple_rowcache_mb,
                 },
                 spec_dynamic: !no_spec_dynamic,
                 enable_prefix_cache: !no_prefix_cache,
@@ -307,6 +309,7 @@ async fn main() -> Result<()> {
             mtp_steps,
             hicache_gb,
             embed_on_host,
+            ple_rowcache_mb,
             no_spec_dynamic,
             no_prefix_cache,
             no_cudagraph,
@@ -368,6 +371,7 @@ async fn main() -> Result<()> {
                     host_memory: HostMemory {
                         hicache_cpu_gb: hicache_gb,
                         embed_on_host,
+                        ple_rowcache_mb,
                     },
                     spec_dynamic: !no_spec_dynamic,
                     enable_prefix_cache: !no_prefix_cache,
@@ -417,6 +421,7 @@ async fn main() -> Result<()> {
                 host_memory: HostMemory {
                     hicache_cpu_gb: hicache_gb,
                     embed_on_host,
+                    ple_rowcache_mb,
                 },
                 spec_dynamic: !no_spec_dynamic,
                 enable_prefix_cache: !no_prefix_cache,
@@ -482,6 +487,7 @@ async fn main() -> Result<()> {
             mtp_steps,
             hicache_gb,
             embed_on_host,
+            ple_rowcache_mb,
             no_spec_dynamic,
             no_prefix_cache,
             no_cudagraph,
@@ -560,6 +566,7 @@ async fn main() -> Result<()> {
                     host_memory: HostMemory {
                         hicache_cpu_gb: hicache_gb,
                         embed_on_host,
+                        ple_rowcache_mb,
                     },
                     spec_dynamic: !no_spec_dynamic,
                     enable_prefix_cache: !no_prefix_cache,
@@ -613,6 +620,7 @@ async fn main() -> Result<()> {
                 host_memory: HostMemory {
                     hicache_cpu_gb: hicache_gb,
                     embed_on_host,
+                    ple_rowcache_mb,
                 },
                 spec_dynamic: !no_spec_dynamic,
                 enable_prefix_cache: !no_prefix_cache,
