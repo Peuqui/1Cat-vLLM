@@ -144,6 +144,9 @@ pub struct MtpRoundInput {
     pub plain: bool,
     /// The adapter slot of every sequence, -1 without one. Empty: no request has an adapter.
     pub lora_adapter_ids: Vec<i32>,
+    /// CPU N-gram/Suffix draft override, row-major `[num_seqs, active_k]`.
+    /// Empty = run neural draft model normally; non-empty = skip neural draft GPU pass.
+    pub override_draft_tokens: Vec<i32>,
 }
 
 /// Host-side descriptor for post-verify MTP KV & hidden-state sync.

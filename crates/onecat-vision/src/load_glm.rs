@@ -11,10 +11,33 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use crate::arch::{ResizeMode, VisionArch};
-use crate::load::VisionModelMetadata;
+use crate::load::{VisionModelMetadata, read_json_either};
+
+/// Resolves a GLM checkpoint with a `vision_config` strictly from its config files when a vision
+/// tower is loaded; returns `Ok(None)` otherwise.
+pub(crate) fn try_load_glm_metadata(
+    model_dir: &Path,
+    pack_dir: &Path,
+    has_vision_tower: bool,
+) -> Result<Option<VisionModelMetadata>> {
+    if !has_vision_tower {
+        return Ok(None);
+    }
+    let Some(root) = read_json_either(model_dir, pack_dir, "config.json") else {
+        return Ok(None);
+    };
+    if VisionArch::from_config_json(&root) != VisionArch::GlmVl
+        || root.get("vision_config").is_none()
+    {
+        return Ok(None);
+    }
+    let dirs = [model_dir, pack_dir];
+    let processor = read_required_json(&dirs, "processor_config.json")?;
+    glm_metadata_from_json(&root, &processor).map(Some)
+}
 
 /// Reads `file` from the first of `dirs` that has it; a present but unparsable file is an error.
-pub(crate) fn read_required_json(dirs: &[&Path], file: &str) -> Result<Value> {
+fn read_required_json(dirs: &[&Path], file: &str) -> Result<Value> {
     for dir in dirs.iter().filter(|d| !d.as_os_str().is_empty()) {
         let path = dir.join(file);
         if path.is_file() {
