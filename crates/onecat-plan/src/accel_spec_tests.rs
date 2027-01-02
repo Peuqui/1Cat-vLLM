@@ -618,3 +618,26 @@ fn qwen35_dense_dflash2_profile_names_the_selector_draft_only_for_packs_with_the
         "{without_selector}"
     );
 }
+
+/// A packed target carries no DSpark tensors of its own: the drafter counts when its sidecar pack
+/// lies where `locate_dspark_dir` looks. That reads ONECAT_DSPARK_DIR, so run this with the
+/// variable unset.
+#[test]
+fn a_packed_deepseek_target_finds_its_dspark_drafter_in_the_sidecar() {
+    let root = TempDir::new("dspark_sidecar");
+    let pack = root.0.join("pack");
+    fs::create_dir_all(&pack).unwrap();
+    write_minimal_onecw(&pack.join("rank0.1cw"), &["embed_tokens.weight"]);
+    let config = EngineConfig {
+        pack_dir: pack.clone(),
+        ..EngineConfig::default()
+    };
+    let model_cfg = crate::fixtures::deepseek_config().unwrap();
+    let found = || super::accel_spec::resolve_drafter_presence(&config, &model_cfg).has_dspark;
+    assert!(!found(), "no sidecar yet");
+
+    let sidecar = pack.join("dspark");
+    fs::create_dir_all(&sidecar).unwrap();
+    write_minimal_onecw(&sidecar.join("rank0.1cw"), &["dspark.config_meta"]);
+    assert!(found());
+}
