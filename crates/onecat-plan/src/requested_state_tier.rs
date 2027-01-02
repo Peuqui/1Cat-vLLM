@@ -62,7 +62,7 @@ fn snapshot_bytes(
 /// Host RAM a requested state pool may pin. It registers its pages with CUDA, and unlike the
 /// automatic pool it leaves the page cache of the weights out: they can be read again from disk.
 /// An embedding held in host RAM is pinned at load, after this reading.
-pub(crate) fn requestable_host_ram_bytes(
+fn requestable_host_ram_bytes(
     ram: Option<HostRamReading>,
     has_ple_mmap: bool,
     embed_host_bytes: u64,
@@ -120,7 +120,7 @@ fn check_drafter_windows(
 /// Every process plans before any process of the pipeline pins (the stages wait for each other
 /// in between), so all of them read the host RAM with nothing of the pipeline pinned yet. The tier
 /// of all ranks is held against the RAM of one host, which is stricter than needed on several.
-pub(crate) fn requested_state_pool(
+fn requested_state_pool(
     requested_gb: f32,
     config: &EngineConfig,
     model_cfg: &ModelConfig,
@@ -159,6 +159,35 @@ pub(crate) fn requested_state_pool(
         );
     }
     Ok((slots, slots as u64 * own))
+}
+
+/// The tier of this process (see [`requested_state_pool`]) from the flags and the RAM of its host.
+/// Without the prefix cache or without a slot on the cards there is no snapshot to hold.
+pub(crate) fn plan_requested_state_tier(
+    config: &EngineConfig,
+    model_cfg: &ModelConfig,
+    stages: Option<&PpStagePlan>,
+    drafter: Option<(&DrafterPlan, usize)>,
+    card_slots: usize,
+    has_ple_mmap: bool,
+    embed_host_bytes: u64,
+) -> Result<(usize, u64)> {
+    let requested_gb = if config.enable_prefix_cache && card_slots > 0 {
+        config.host_memory.hicache_cpu_gb
+    } else {
+        0.0
+    };
+    let pinnable =
+        requestable_host_ram_bytes(HostRamReading::probe(), has_ple_mmap, embed_host_bytes);
+    requested_state_pool(
+        requested_gb,
+        config,
+        model_cfg,
+        stages,
+        drafter,
+        card_slots,
+        pinnable,
+    )
 }
 
 /// The snapshot slots on the cards are what the requested context leaves, so both are logged.

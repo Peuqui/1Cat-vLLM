@@ -8,6 +8,8 @@ mod attention;
 mod budget;
 mod dflash2;
 mod draft_ring;
+mod engram_graft;
+mod engram_graft_host;
 mod layers;
 mod runner;
 mod trees;
@@ -24,7 +26,8 @@ use onecat_ops::spec as ops_spec;
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatStream, Session};
 use onecat_plan::{AccelerationProfile, CommAccelPolicy, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{
-    MuseGlimmerPackMeta, WeightArena, muse_glimmer_padded_vocab, parse_muse_glimmer_meta,
+    LinearWeight, MuseGlimmerPackMeta, WeightArena, muse_glimmer_padded_vocab,
+    parse_muse_glimmer_meta,
 };
 use serde_json::Value;
 use tracing::info;
@@ -39,7 +42,6 @@ use crate::blocks::{
     StepStagingConfig, TwoPartMetaBuf, UnifiedLmHead, resolve_max_batch,
 };
 use crate::inkling2::swa_ring::SwaRingManager;
-use onecat_weights::LinearWeight;
 
 use self::layers::forward_backbone;
 use self::two_part::StagedParts;
@@ -70,6 +72,8 @@ pub struct MuseGlimmerRank {
     vision: Option<self::vision::MuseGlimmerVisionState>,
     /// PEFT adapters in FP16 beside the weights, chosen by request.
     lora: LoraPool,
+    /// Layer-1 Engram Graft (None: `sources.engram_graft` unset).
+    engram_graft: Option<self::engram_graft::MuseGlimmerEngramGraft>,
 }
 
 impl MuseGlimmerRank {
@@ -84,6 +88,14 @@ impl MuseGlimmerRank {
         let tp = plan.tp_size().max(1);
         let meta = load_or_fallback_meta(&arena, model_cfg, tp, stream)?;
 
+        let graft = plan
+            .scheduler
+            .engram_graft
+            .as_ref()
+            .or(model_cfg.sources.engram_graft.as_ref());
+        if graft.is_some() {
+            engram_graft::validate_hidden_size(model_cfg.hidden_size, meta.hidden_size)?;
+        }
         let vocab_size = meta.vocab_size as i32;
         let unpadded_vocab_size = meta.unpadded_vocab_size as i32;
         let hidden_size = meta.hidden_size as i32;
@@ -152,9 +164,7 @@ impl MuseGlimmerRank {
                     *global_scale *= mult;
                     true
                 }
-                // `pack_muse_glimmer` folds `output_multiplier` into dense FP16 `lm_head.weight`,
-                // so target logits need no scaling launch of their own. The DFlash-2 selector reads
-                // the same head and follows its scale (`follow_head_scale`).
+                // Folded into dense FP16 `lm_head.weight` by `pack_muse_glimmer`.
                 LinearWeight::Fp16 { .. } => true,
                 _ => false,
             }
@@ -275,8 +285,7 @@ impl MuseGlimmerRank {
         let paged_layers = meta.num_hidden_layers - if ring_on { num_swa_layers } else { 0 };
         let df_ring = draft_ring::enabled(ring_on, df_meta.as_ref(), swa_window);
 
-        // All-Fixed-First: load vision sidecar AND DFlash-2 Phase-1 (weights, M8 packs, RoPE,
-        // aux taps, draft scratch, candidate selector) BEFORE measuring live VRAM for KV!
+        // Load vision + DFlash-2 Phase-1 before measuring live VRAM for KV.
         let (vision, vision_scratch, vision_weights) = match vision::MuseGlimmerVisionState::load(
             sess,
             None,
@@ -333,6 +342,21 @@ impl MuseGlimmerRank {
         {
             selector.follow_head_scale(mult);
         }
+        // All fixed device buffers must be resident when live free VRAM is sampled.
+        let mut engram_graft = graft
+            .map(|cfg| {
+                self::engram_graft::MuseGlimmerEngramGraft::load(
+                    sess,
+                    cfg,
+                    &model_cfg.sources.model_dir,
+                    arena.pack_dir(),
+                    model_cfg.bos_token_id.unwrap_or(-1),
+                    model_cfg.hidden_size,
+                    max_step_tokens,
+                    stream,
+                )
+            })
+            .transpose()?;
         ops_mem::stream_sync(stream)?;
 
         let live_budget = budget::resolve_live_kv_and_swa_budget(
@@ -414,6 +438,9 @@ impl MuseGlimmerRank {
             Some(d) => max_batch + 2 + d.max_batch() * (d.max_steps() + 1),
             None => max_batch,
         };
+        if let Some(eg) = &mut engram_graft {
+            eg.init_host_slots(usable_state_slots + 1 + num_prefix_state_slots);
+        }
         let swa_ring = match swa_layout {
             Some(l) => Some(SwaRingManager::alloc(
                 sess,
@@ -462,7 +489,10 @@ impl MuseGlimmerRank {
             }
         }
 
-        if let Some(df) = dflash2.as_mut().filter(|d| d.candidate_selector.is_some()) {
+        // Engram stages a linear UTF-8 history. Never advance it through sibling drafts.
+        if !engram_graft.as_ref().is_some_and(|e| e.is_active())
+            && let Some(df) = dflash2.as_mut().filter(|d| d.candidate_selector.is_some())
+        {
             df.tree = trees::alloc(sess, df, &layers, &kv_arena, swa_ring.as_ref(), tp, stream)?;
         }
         ops_mem::stream_sync(stream)?;
@@ -539,11 +569,11 @@ impl MuseGlimmerRank {
             num_prefix_state_slots,
             df_tails,
             vision,
+            engram_graft,
         })
     }
 
-    /// Applies `output_multiplier` (for unscaled FP16 `lm_head`), projects logits, and applies
-    /// exact `final_logit_softcapping` + unpadded vocabulary tail mask.
+    /// Projects logits with `output_multiplier`, softcap, and tail mask.
     pub(super) fn project_exact_logits(
         &self,
         sess: &Session,
@@ -590,7 +620,7 @@ impl MuseGlimmerRank {
         self.finish_exact_logits(num_rows, run_local_argmax, stream)
     }
 
-    /// The part of `project_exact_logits` behind the projection.
+    /// Softcap/mask part of `project_exact_logits`.
     pub(super) fn finish_exact_logits(
         &self,
         num_rows: i32,
@@ -651,7 +681,11 @@ impl MuseGlimmerRank {
             row_sees: DevicePtr::null(),
         };
         let meta = &mut self.two_part_meta;
-        let two_part = StagedParts::stage(meta, comm, &self.shared, num_tokens, stream)?;
+        let two_part = if self.engram_graft.as_ref().is_some_and(|e| e.is_active()) {
+            None
+        } else {
+            StagedParts::stage(meta, comm, &self.shared, num_tokens, stream)?
+        };
         let completed = forward_backbone(
             sess,
             comm,
@@ -671,6 +705,7 @@ impl MuseGlimmerRank {
             self.vision.as_mut(),
             two_part.as_ref(),
             Some(&self.lora),
+            self.engram_graft.as_ref(),
         )?;
         if !completed {
             return Ok(ForwardOutcome::Aborted);

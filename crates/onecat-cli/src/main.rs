@@ -10,6 +10,7 @@ mod bench_report;
 mod cache_cmd;
 mod cli_args;
 mod doctor;
+mod engram_args;
 mod engram_cmd;
 mod image;
 mod mixed_load_args;
@@ -383,7 +384,7 @@ async fn main() -> Result<()> {
                     pre_cfg,
                     mtp_steps,
                     &hw,
-                    sched_policy,
+                    sched_policy.clone(),
                     &query_backend_info()?,
                 )?
                 .pack_layer_split(&pre.model_cfg)?
@@ -578,7 +579,7 @@ async fn main() -> Result<()> {
                     pre_cfg,
                     mtp_steps,
                     &hw,
-                    sched_policy,
+                    sched_policy.clone(),
                     &query_backend_info()?,
                 )?
                 .pack_layer_split(&pre.model_cfg)?

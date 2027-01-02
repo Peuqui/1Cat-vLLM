@@ -283,6 +283,7 @@ fn engram_pack_paths_and_parallel_rows_are_isolated() -> Result<()> {
     let sources = ModelSources {
         model_dir: root.join("model"),
         pack_dir: root.join("pack"),
+        engram_graft: None,
     };
     fs::create_dir(&root)?;
     fs::create_dir(&sources.model_dir)?;

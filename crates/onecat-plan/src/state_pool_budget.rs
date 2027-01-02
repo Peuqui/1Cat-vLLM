@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{EngineConfig, KvCodecKind};
 use crate::glm_tp::GlmTpDims;
+use crate::host_kv_budget::HostKvPlan;
 use crate::model_config::{ModelConfig, ModelFamily};
 use crate::scheduler_config::{
     DEFAULT_PREFIX_STATE_VRAM_RATIO, MAX_PREFIX_STATE_VRAM_RATIO, MIN_PREFIX_STATE_VRAM_RATIO,
@@ -317,6 +318,26 @@ fn parse_meminfo_kib(s: &str) -> u64 {
         .next()
         .and_then(|v| v.parse::<u64>().ok())
         .map_or(0, |kib| kib.saturating_mul(1024))
+}
+
+/// Host RAM per rank that `--hicache-gb` gives the state snapshots: the private share of a KV host
+/// tier, or all of it for a family that offloads states only.
+pub(crate) fn explicit_state_host_bytes(
+    config: &EngineConfig,
+    model_cfg: &ModelConfig,
+    host_kv: &HostKvPlan,
+) -> u64 {
+    if host_kv.prefix_hicache_bytes_per_rank > 0 {
+        host_kv.private_state_bytes_per_rank()
+    } else if config.host_memory.hicache_cpu_gb > 0.0
+        && model_cfg.family.supports_l2_state_offload()
+        && !model_cfg.family.supports_l2_hicache()
+    {
+        ((f64::from(config.host_memory.hicache_cpu_gb)) * (1024.0 * 1024.0 * 1024.0)
+            / (config.tp_size().max(1) as f64)) as u64
+    } else {
+        0
+    }
 }
 
 /// Resolves L2 CPU pinned state pool capacity `(l2_slots, l2_bytes_per_rank, auto_enabled)`.

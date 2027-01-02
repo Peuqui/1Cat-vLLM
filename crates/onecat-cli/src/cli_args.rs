@@ -92,6 +92,8 @@ pub(crate) struct SchedulerCliArgs {
     /// Enforce pure Prefill/Decode phase separation (disable mixed chunked-prefill steps).
     #[arg(long)]
     pub(crate) phase_separated_only: bool,
+    #[command(flatten)]
+    pub(crate) engram: crate::engram_args::EngramArgs,
 }
 
 impl SchedulerCliArgs {
@@ -138,6 +140,7 @@ impl SchedulerCliArgs {
                 l3_nvme_gb: self.l3_nvme_gb,
                 phase_separated_only: self.phase_separated_only,
             },
+            engram_graft: self.engram.into_config()?,
         };
         cfg.validate()?;
         Ok(cfg)

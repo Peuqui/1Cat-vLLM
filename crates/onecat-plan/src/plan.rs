@@ -19,15 +19,13 @@ use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::plan_widths::{check_stage_widths, stage_dcp_size};
 use crate::pp_stages::{PpStagePlan, stage_cards};
 use crate::qwen4_rope::Qwen4Rope;
-use crate::requested_state_tier::{
-    log_snapshot_slots, requestable_host_ram_bytes, requested_state_pool,
-};
+use crate::requested_state_tier::{log_snapshot_slots, plan_requested_state_tier};
 use crate::scheduler_config::SchedulerPolicyConfig;
 use crate::spec_drafter::DrafterPlan;
 use crate::stage_layout::StageLayout;
 use crate::state_pool_budget::{
-    HostRamReading, PrefixStateBudget, estimate_prefix_state_slot_bytes, probe_safe_host_ram_bytes,
-    resolve_l2_state_pool_budget,
+    PrefixStateBudget, estimate_prefix_state_slot_bytes, explicit_state_host_bytes,
+    probe_safe_host_ram_bytes, resolve_l2_state_pool_budget,
 };
 use crate::vram_budget::{
     MIN_PLANNED_KV_BLOCKS, format_tight_capacity_warning, resolve_budget_and_concurrency,
@@ -128,6 +126,22 @@ impl SM70ExecutionPlan {
         backend: &BackendInfo,
     ) -> Result<Self> {
         scheduler.validate_for_stages(config.pp_size())?;
+        // Preflight and startup must price the same optional weights and scratch.
+        let mut configured;
+        let model_cfg = if let Some(graft) = &scheduler.engram_graft {
+            configured = model_cfg.clone();
+            configured.with_engram_graft(graft.clone());
+            &configured
+        } else {
+            model_cfg
+        };
+        if model_cfg.sources.engram_graft.is_some() && model_cfg.family != ModelFamily::MuseGlimmer
+        {
+            bail!(
+                "--engram-graft requires MuseGlimmer, got {}",
+                model_cfg.family.as_str()
+            );
+        }
         // Fixed before any capacity decision so every KV backend gets the same positions.
         let qwen4_rope = model_cfg.resolve_qwen4_rope(config.max_context)?;
         if config.pp_size() > 1 && !model_cfg.family.supports_pipeline_parallel() {
@@ -623,34 +637,16 @@ impl SM70ExecutionPlan {
         // pool must not budget the same RAM.
         let safe_host_ram = probe_safe_host_ram_bytes(vram.estimated_weights_bytes, has_ple_mmap)
             .saturating_sub(embed_host_bytes);
-        let explicit_state_host_bytes = if host_kv.prefix_hicache_bytes_per_rank > 0 {
-            host_kv.private_state_bytes_per_rank()
-        } else if config.host_memory.hicache_cpu_gb > 0.0
-            && model_cfg.family.supports_l2_state_offload()
-            && !model_cfg.family.supports_l2_hicache()
-        {
-            ((f64::from(config.host_memory.hicache_cpu_gb)) * (1024.0 * 1024.0 * 1024.0)
-                / (config.tp_size().max(1) as f64)) as u64
-        } else {
-            0
-        };
         let state_on_request = model_cfg.family.capabilities().l2_state_on_request;
         let (l2_host_slots, l2_host_bytes_per_rank, l2_auto_enabled) = if state_on_request {
-            let requested_gb = if config.enable_prefix_cache && budget.prefix_gdn_slots_est > 0 {
-                config.host_memory.hicache_cpu_gb
-            } else {
-                0.0
-            };
-            let pinnable =
-                requestable_host_ram_bytes(HostRamReading::probe(), has_ple_mmap, embed_host_bytes);
-            let (slots, bytes) = requested_state_pool(
-                requested_gb,
+            let (slots, bytes) = plan_requested_state_tier(
                 config,
                 model_cfg,
                 pp_stages.as_ref(),
                 spec_drafter.as_ref().map(|d| (d, mtp_steps)),
                 budget.prefix_gdn_slots_est,
-                pinnable,
+                has_ple_mmap,
+                embed_host_bytes,
             )?;
             (slots, bytes, false)
         } else {
@@ -661,7 +657,7 @@ impl SM70ExecutionPlan {
                 config.enable_prefix_cache,
                 host_slot_bytes,
                 config.tp_size(),
-                explicit_state_host_bytes,
+                explicit_state_host_bytes(config, model_cfg, &host_kv),
                 scheduler.auto_l2_state_pool,
                 safe_host_ram,
             )
