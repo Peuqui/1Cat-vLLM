@@ -98,6 +98,84 @@ impl Qwen4MoeRank {
         )
     }
 
+    fn launch_mtp_prep_round_dmtp(
+        &self,
+        eff_b: usize,
+        k: usize,
+        stream: OnecatStream,
+    ) -> Result<usize> {
+        let mtp = self.mtp_ref()?;
+        let dim = mtp.shared.seq_hidden_dim;
+        ops_spec::mtp_prep_round(
+            &OnecatMtpPrepRoundDesc {
+                meta: DevicePtr::from_buf(&mtp.d_round_meta).as_typed_ptr::<i32>(),
+                d_token_ids: DeviceMutPtr::from_buf(&self.step_io.d_token_ids)
+                    .as_typed_mut_ptr::<i32>(),
+                d_positions: DeviceMutPtr::from_buf(&self.step_io.d_positions)
+                    .as_typed_mut_ptr::<i32>(),
+                d_slot_mapping: DeviceMutPtr::from_buf(&self.step_io.d_slot_mapping)
+                    .as_typed_mut_ptr::<i32>(),
+                d_seq_lens: DeviceMutPtr::from_buf(&self.step_io.d_seq_lens)
+                    .as_typed_mut_ptr::<i32>(),
+                d_query_start_loc: DeviceMutPtr::from_buf(&self.step_io.d_query_start_loc)
+                    .as_typed_mut_ptr::<i32>(),
+                d_state_slots: DeviceMutPtr::from_buf(&self.step_io.d_state_slots)
+                    .as_typed_mut_ptr::<i32>(),
+                mtp_d_out_state_slots: DeviceMutPtr::from_buf(&mtp.d_out_state_slots)
+                    .as_typed_mut_ptr::<i32>(),
+                mtp_d_token_ids: DeviceMutPtr::from_buf(&mtp.d_tokens).as_typed_mut_ptr::<i32>(),
+                mtp_d_positions: DeviceMutPtr::from_buf(&mtp.d_positions).as_typed_mut_ptr::<i32>(),
+                mtp_d_slot_mapping: DeviceMutPtr::from_buf(&mtp.d_slots).as_typed_mut_ptr::<i32>(),
+                mtp_d_seq_lens: DeviceMutPtr::from_buf(&mtp.d_seq_lens).as_typed_mut_ptr::<i32>(),
+                mtp_d_query_start_loc: DeviceMutPtr::from_buf(&mtp.d_q_start)
+                    .as_typed_mut_ptr::<i32>(),
+                mtp_d_draft_out: DeviceMutPtr::from_buf(&mtp.d_round_out).as_typed_mut_ptr::<i32>(),
+                mtp_d_seq_hidden: mtp.d_seq_hidden.as_ptr(),
+                mtp_d_seq_draft0: DevicePtr::from_buf(&mtp.d_seq_draft0).as_typed_ptr::<i32>(),
+                mtp_d_in_hidden: mtp.d_in_hidden.as_mut_ptr(),
+                actual_b: eff_b as i32,
+                eff_b: eff_b as i32,
+                k: k as i32,
+                hidden_size: dim,
+            },
+            stream,
+        )?;
+        Ok((dim as usize) * 2)
+    }
+
+    /// Runs `mtp_prep_round`, uploads CPU N-gram override drafts to `mtp.d_round_out`, and
+    /// scatters them into `step_io.d_token_ids`, skipping all GPU MTP draft steps.
+    pub(in crate::qwen4_moe) fn prep_override_draft_dmtp(
+        &mut self,
+        override_tokens: &[i32],
+        actual_b: usize,
+        eff_b: usize,
+        k: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let _ = self.launch_mtp_prep_round_dmtp(eff_b, k, stream)?;
+        let draft_count = actual_b * k;
+        let eff_count = eff_b * k;
+        let mtp = self.mtp_mut()?;
+        anyhow::ensure!(
+            override_tokens.len() == draft_count
+                && eff_count <= mtp.draft_out_cap
+                && eff_count <= mtp.h_round_out.len(),
+            "Qwen4 dMTP override draft count mismatch ({draft_count}/{eff_count})"
+        );
+        mtp.h_round_out[..draft_count].copy_from_slice(override_tokens);
+        mtp.h_round_out[draft_count..eff_count].fill(0);
+        mtp.d_round_out
+            .copy_from_host_slice(&mtp.h_round_out[..eff_count], stream)?;
+        ops_spec::spec_scatter_draft_tokens(
+            DevicePtr::from_buf(&mtp.d_round_out),
+            DeviceMutPtr::from_buf(&self.step_io.d_token_ids),
+            eff_b as i32,
+            k as i32,
+            stream,
+        )
+    }
+
     /// Runs GPU-orchestrated `mtp_prep_round` + `K-1` autoregressive draft steps +
     /// `mtp_advance_draft` (shared by both CUDA Graph capture and eager fallback). With `sampled`
     /// every token is drawn under its request's sampling parameters. The first is then drawn here
@@ -117,50 +195,7 @@ impl Qwen4MoeRank {
     ) -> Result<()> {
         let _ = self.lm_head.ensure_p2p_ll_ready(comm, false)?;
         let off = mtp_round_meta_offsets(eff_b, k);
-        let seq_h_bytes = {
-            let mtp = self.mtp_ref()?;
-            let dim = mtp.shared.seq_hidden_dim;
-            ops_spec::mtp_prep_round(
-                &OnecatMtpPrepRoundDesc {
-                    meta: DevicePtr::from_buf(&mtp.d_round_meta).as_typed_ptr::<i32>(),
-                    d_token_ids: DeviceMutPtr::from_buf(&self.step_io.d_token_ids)
-                        .as_typed_mut_ptr::<i32>(),
-                    d_positions: DeviceMutPtr::from_buf(&self.step_io.d_positions)
-                        .as_typed_mut_ptr::<i32>(),
-                    d_slot_mapping: DeviceMutPtr::from_buf(&self.step_io.d_slot_mapping)
-                        .as_typed_mut_ptr::<i32>(),
-                    d_seq_lens: DeviceMutPtr::from_buf(&self.step_io.d_seq_lens)
-                        .as_typed_mut_ptr::<i32>(),
-                    d_query_start_loc: DeviceMutPtr::from_buf(&self.step_io.d_query_start_loc)
-                        .as_typed_mut_ptr::<i32>(),
-                    d_state_slots: DeviceMutPtr::from_buf(&self.step_io.d_state_slots)
-                        .as_typed_mut_ptr::<i32>(),
-                    mtp_d_out_state_slots: DeviceMutPtr::from_buf(&mtp.d_out_state_slots)
-                        .as_typed_mut_ptr::<i32>(),
-                    mtp_d_token_ids: DeviceMutPtr::from_buf(&mtp.d_tokens)
-                        .as_typed_mut_ptr::<i32>(),
-                    mtp_d_positions: DeviceMutPtr::from_buf(&mtp.d_positions)
-                        .as_typed_mut_ptr::<i32>(),
-                    mtp_d_slot_mapping: DeviceMutPtr::from_buf(&mtp.d_slots)
-                        .as_typed_mut_ptr::<i32>(),
-                    mtp_d_seq_lens: DeviceMutPtr::from_buf(&mtp.d_seq_lens)
-                        .as_typed_mut_ptr::<i32>(),
-                    mtp_d_query_start_loc: DeviceMutPtr::from_buf(&mtp.d_q_start)
-                        .as_typed_mut_ptr::<i32>(),
-                    mtp_d_draft_out: DeviceMutPtr::from_buf(&mtp.d_round_out)
-                        .as_typed_mut_ptr::<i32>(),
-                    mtp_d_seq_hidden: mtp.d_seq_hidden.as_ptr(),
-                    mtp_d_seq_draft0: DevicePtr::from_buf(&mtp.d_seq_draft0).as_typed_ptr::<i32>(),
-                    mtp_d_in_hidden: mtp.d_in_hidden.as_mut_ptr(),
-                    actual_b: eff_b as i32,
-                    eff_b: eff_b as i32,
-                    k: k as i32,
-                    hidden_size: dim,
-                },
-                stream,
-            )?;
-            (dim as usize) * 2
-        };
+        let seq_h_bytes = self.launch_mtp_prep_round_dmtp(eff_b, k, stream)?;
         if sampled {
             let hidden = self.first_draft_hidden_dmtp(sess, eff_b, stream)?;
             self.sample_draft_token_dmtp(comm, hidden, eff_b, 0, stream)?;

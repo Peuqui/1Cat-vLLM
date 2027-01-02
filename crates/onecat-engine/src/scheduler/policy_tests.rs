@@ -42,6 +42,7 @@ fn make_seq(id: u64, prompt_len: usize, processed: usize, admitted_at: Instant) 
         needs_gdn_reset: false,
         needs_engram_seed: false,
         needs_penalty_seed: false,
+        suffix_index: None,
         needs_ngram_prefix_seed: false,
         pending_gdn_restore: None,
         restored_prefix_hash: None,
@@ -717,3 +718,53 @@ fn interactive_pp_bounds_the_mixed_chunk_at_every_context_length() {
 
 #[path = "mixed_load_tests.rs"]
 mod mixed_load;
+
+#[test]
+fn suffix_override_requires_every_row_and_is_opt_in() {
+    for (enabled, second_hits) in [(false, true), (true, false), (true, true)] {
+        let kv = PagedKvPool::new(128, 16, false);
+        let mut sched = ContinuousScheduler::new(kv, 32, 4, 1024, 2048, false, 4, 4, vec![63])
+            .with_spec_dynamic(false)
+            .with_scheduler_policy_config(&onecat_plan::SchedulerPolicyConfig {
+                ngram_spec: enabled,
+                ..Default::default()
+            });
+        let mut receivers = Vec::new();
+        for i in 1..=2 {
+            let (tx, rx) = mpsc::unbounded_channel();
+            receivers.push(rx);
+            let prompt = if i == 2 && !second_hits {
+                (3..35).collect()
+            } else {
+                vec![i as i32; 32]
+            };
+            let mut req = make_req(i, prompt, 64);
+            req.tx = tx;
+            req.sampling.temperature = 0.0;
+            sched.enqueue(req);
+        }
+        let Some(ScheduledWork::Standard(step)) = sched.schedule_next() else {
+            panic!("missing prefill")
+        };
+        let tokens: Vec<_> = step.seqs.iter().map(|r| r.seq_id as i32).collect();
+        assert_eq!(tokens.len(), 2);
+        sched.commit_step_fast(&step, &tokens);
+        let Some(ScheduledWork::MtpRound(mtp)) = sched.schedule_next() else {
+            panic!("missing draft round")
+        };
+        assert_eq!(mtp.used_ngram, enabled && second_hits);
+        let mut expected = Vec::new();
+        if mtp.used_ngram {
+            for &id in &mtp.seq_ids {
+                expected.extend(vec![id as i32; mtp.round.mtp_steps as usize]);
+            }
+        }
+        assert_eq!(mtp.round.override_draft_tokens, expected);
+        assert!(
+            sched
+                .running
+                .iter()
+                .all(|seq| seq.suffix_index.is_some() == enabled)
+        );
+    }
+}

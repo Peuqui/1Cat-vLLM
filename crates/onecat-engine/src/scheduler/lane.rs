@@ -286,6 +286,7 @@ impl ContinuousScheduler {
             needs_gdn_reset: job.needs_gdn_reset,
             needs_engram_seed: false,
             needs_penalty_seed: false,
+            suffix_index: None,
             needs_ngram_prefix_seed: self.uses_ngram_prefix_seed
                 && job.mtp_slot >= 0
                 && job.computed_tokens > 0,
