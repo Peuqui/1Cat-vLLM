@@ -11,19 +11,21 @@ use anyhow::{Context, Result, bail};
 use onecat_ops::ONECAT_NCCL_ID_BYTES;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::host::{CpuDmaLatencyGuard, set_tcp_busy_poll};
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, StageLayout};
+use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use tracing::info;
 
 use crate::engine::StartupBreakdown;
 
 use super::adaptive_verify::{STAGING_BLOCKS_PER_SLOT, SpecSlotState};
 use super::block_table_sync::SlotBlockTableSync;
-use super::cluster_boot::{SchedulerLimits, collect_cluster_reports, scheduler_limits};
+use super::cluster_boot::{
+    SchedulerLimits, check_peer_hello, collect_cluster_reports, scheduler_limits,
+};
 use super::cluster_failure::ClusterFailure;
 use super::frame_maintenance::FrameMaintenance;
 use super::ib_gate::{PpGateInit, encode_gate_addr};
 use super::pd_ctrl::PdClusterTransport;
-use super::radix_sync::DistributedRadixTracker;
+use super::radix_sync::{DistributedRadixTracker, largest_micro_batch};
 use super::stage_worker::LocalPpStagePool;
 use super::suffix_draft::{HybridSuffixDrafter, HybridSuffixStats};
 use super::verify_policy::{SpecRuntime, cluster_spec_profile, spec_mtp_steps};
@@ -92,28 +94,6 @@ pub(crate) struct PpCoordinator {
     pub(super) failure: ClusterFailure,
     _dma_latency_guard: CpuDmaLatencyGuard,
     shutdown_sent: bool,
-}
-
-/// Checks a downstream stage's HELLO against the layout this process plans with: the stage must
-/// be one of the layout's downstream stages and report that stage's width and the same stage count.
-fn check_peer_hello(
-    layout: &StageLayout,
-    peer_stage: usize,
-    peer_tp: usize,
-    peer_pp: usize,
-) -> Result<()> {
-    let pp_size = layout.num_stages();
-    if peer_stage == 0 || peer_stage >= pp_size || peer_pp != pp_size {
-        bail!(
-            "stage={peer_stage} pp={peer_pp} (expected 1..{} / {pp_size})",
-            pp_size - 1
-        );
-    }
-    let expected = layout.width(peer_stage)?;
-    if peer_tp != expected {
-        bail!("TP mismatch from stage {peer_stage}: got tp={peer_tp}, expected {expected}");
-    }
-    Ok(())
 }
 
 impl PpCoordinator {
@@ -461,6 +441,74 @@ impl PpCoordinator {
         ))
     }
 
+    /// Longest verify query per sequence of the cluster's speculator (1 without speculation).
+    pub(super) fn spec_verify_k(&self) -> usize {
+        self.spec
+            .as_ref()
+            .map_or(1, |spec| spec.profile().verify_k())
+    }
+
+    /// Largest decode batch that speculates (0 without speculation).
+    pub(super) fn spec_max_concurrency(&self) -> usize {
+        self.spec
+            .as_ref()
+            .map_or(0, |spec| spec.profile().max_concurrency())
+    }
+
+    /// Whether `verifying` sequences of a decode step can speculate: every micro-batch they are cut
+    /// into has to fit one verify graph and one draft round of the speculator. The looped drafter
+    /// declines a larger round on its own (it returns no drafts), so its steps are left as they are.
+    pub(super) fn rounds_fit(&self, verifying: usize) -> bool {
+        self.spec.as_ref().is_some_and(|spec| {
+            self.uses_looped_pp
+                || largest_micro_batch(verifying, self.pp_size) <= spec.profile().max_round_seqs()
+        })
+    }
+
+    /// Verify query length of the next speculative round over the sequences `seq_ids` (1 without
+    /// speculation).
+    pub(super) fn resolve_verify_k(&self, seq_ids: &[u64]) -> usize {
+        self.spec
+            .as_ref()
+            .map_or(1, |spec| spec.verify_k_for(seq_ids))
+    }
+
+    /// Folds a finished verify round of the sequence in `slot` into the width policy.
+    pub(super) fn observe_verify_round(
+        &mut self,
+        slot: i32,
+        accepted_tokens: usize,
+        verify_k: usize,
+    ) {
+        if let Some(spec) = &mut self.spec {
+            spec.observe(slot, accepted_tokens, verify_k);
+        }
+    }
+
+    /// Folds a finished verify micro-batch of a decode step over `total_batch` sequences into the
+    /// width policy; `rounds` are `(sequence id, accepted tokens)` per sequence of the micro-batch.
+    pub(super) fn observe_verify_micro_batch(
+        &mut self,
+        total_batch: usize,
+        verify_k: usize,
+        rounds: &[(u64, usize)],
+    ) {
+        if let Some(spec) = &mut self.spec {
+            spec.observe_micro_batch(total_batch, verify_k, rounds);
+        }
+    }
+
+    /// A state slot starts a new sequence: drops its drafts, staged blocks and acceptance history.
+    pub(super) fn reset_spec_slot(&mut self, slot: i32) {
+        self.settle_parked_round(slot, None);
+        if slot >= 0 && (slot as usize) < self.spec_slots.len() {
+            self.spec_slots[slot as usize].clear();
+        }
+        if let Some(spec) = &mut self.spec {
+            spec.reset_slot(slot);
+        }
+    }
+
     #[inline]
     pub(crate) fn vocab_size(&self) -> usize {
         self.vocab_size
@@ -724,32 +772,3 @@ pub(crate) mod sim_tests;
 #[cfg(test)]
 #[path = "dspark_mask_seed_tests.rs"]
 mod dspark_mask_seed_tests;
-
-#[cfg(test)]
-mod hello_tests {
-    use super::*;
-
-    #[test]
-    fn a_peer_must_report_the_width_of_its_own_stage() {
-        let layout = StageLayout::parse("1,2,2").unwrap();
-        check_peer_hello(&layout, 1, 2, 3).unwrap();
-        check_peer_hello(&layout, 2, 2, 3).unwrap();
-        let err = check_peer_hello(&layout, 2, 1, 3).unwrap_err().to_string();
-        assert!(
-            err.contains("stage 2") && err.contains("got tp=1, expected 2"),
-            "{err}"
-        );
-        // Equal stages keep the check they always had: every peer reports the one width.
-        let uniform = StageLayout::uniform(1, 3).unwrap();
-        check_peer_hello(&uniform, 2, 1, 3).unwrap();
-        assert!(check_peer_hello(&uniform, 1, 2, 3).is_err());
-    }
-
-    #[test]
-    fn a_peer_outside_the_layout_or_with_another_stage_count_is_rejected() {
-        let layout = StageLayout::parse("1,2,2").unwrap();
-        assert!(check_peer_hello(&layout, 0, 1, 3).is_err());
-        assert!(check_peer_hello(&layout, 3, 2, 3).is_err());
-        assert!(check_peer_hello(&layout, 1, 2, 4).is_err());
-    }
-}
