@@ -448,6 +448,9 @@ impl PpCoordinator {
         });
         if !continues {
             self.maintenance.queue_commit(slot, VERIFY_REJECTED);
+            // The suffix index took the rejected tokens at the drain; the engine seeds a cleared slot
+            // again from the sequence's own text.
+            self.suffix_drafter.clear_slot(slot);
             // Staged blocks past the last token the slot keeps hold nothing to copy back.
             state.prune_unreached((round.expected_pos - 1).max(0) as usize, block_size);
             state.pending_drafts = None;
