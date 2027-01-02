@@ -521,7 +521,7 @@ impl PpCoordinator {
             self.suffix_drafter
                 .append_at(slot, (last_pos as usize) + 1, &[token]);
         }
-        let origin = self.suffix_drafter.refine_draft_slice(slot, &mut d);
+        let origin = self.suffix_drafter.refine_draft(slot, &mut d);
         let st = &mut self.spec_slots[slot as usize];
         st.pending_drafts = Some((last_pos + 1, token, d));
         st.pending_draft_origin = origin;
