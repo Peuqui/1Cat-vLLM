@@ -119,3 +119,26 @@ fn a_batch_over_one_round_drafts_nothing() {
     let modes = cluster.stage().modes.clone();
     assert_eq!(modes[2..], [STEP_MODE_STANDARD; 3]);
 }
+
+/// Interactive PP batch-width calibration may narrow a batch-breakpoint speculator, never a
+/// per-sequence throughput policy.
+#[test]
+fn interactive_pp_calibration_only_overrides_batch_breakpoints() {
+    let mut per_seq = adapting_cluster(10.0);
+    per_seq.coord.interactive_pp = true;
+    per_seq.coord.spec_dynamic = true;
+    for _ in 0..12 {
+        per_seq.coord.prices.observe(&[6], 1, 0.06);
+    }
+    assert_eq!(per_seq.coord.select_verify_k(1, &[0]), 6);
+
+    let profile = dspark_spec_profile().unwrap();
+    let mut breakpoints = Cluster::with_profile(profile.clone(), 2, true, false);
+    breakpoints.coord.spec = Some(SpecRuntime::new(profile, 2, false, true));
+    breakpoints.coord.interactive_pp = true;
+    breakpoints.coord.spec_dynamic = true;
+    for _ in 0..12 {
+        breakpoints.coord.prices.observe(&[6], 1, 0.06);
+    }
+    assert_eq!(breakpoints.coord.select_verify_k(1, &[0]), 5);
+}
