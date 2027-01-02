@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Shared Zero-Unsafe Runtime Building Blocks & `ModelContext` Helpers.
 
+pub(crate) mod bind;
 pub mod cancel_gate;
 pub mod dcp;
 pub mod dcp_block_copy;
@@ -23,6 +24,7 @@ pub mod lora;
 pub mod moe_dispatch;
 pub mod nvfp4_experts;
 pub mod sampled_draft;
+pub mod scratch_arena;
 mod slot_ring;
 #[cfg(test)]
 mod slot_ring_tests;

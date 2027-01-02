@@ -167,6 +167,14 @@ pub struct ModelConfig {
     pub linear_key_head_dim: usize,
     pub linear_value_head_dim: usize,
     pub linear_conv_kernel_dim: usize,
+    /// mHC (`hc_eps`) epsilon and Sinkhorn iterations (`hc_sinkhorn_iters`); 0 without mHC.
+    #[serde(default)]
+    pub hc_eps: f32,
+    #[serde(default)]
+    pub hc_sinkhorn_iters: usize,
+    /// Floor of the KDA decay gate (`linear_attn_config.gate_lower_bound`; 0.0 for other families).
+    #[serde(default)]
+    pub kda_gate_lower_bound: f32,
     /// MLA geometry (`q_lora_rank`, `kv_lora_rank`, `qk_nope_head_dim`, `v_head_dim`; 0 for
     /// families without MLA).
     #[serde(default)]
@@ -194,6 +202,9 @@ pub struct ModelConfig {
     pub moe_intermediate_size: usize,
     pub shared_expert_intermediate_size: usize,
     pub norm_topk_prob: bool,
+    /// SwiGLU clamp limit of routed and shared experts (`swiglu_limit`; 0.0 = no clamp).
+    #[serde(default)]
+    pub swiglu_limit: f32,
     pub decoder_sparse_step: usize,
     /// Per layer: `true` when the feed-forward block is dense (`mlp_layer_types` of GLM-5.3 lists
     /// its first layers as dense). Read for GLM-5.3 only; empty for the other families, whose
@@ -499,6 +510,10 @@ impl ModelConfig {
         let linear_key_head_dim = get_usize(linear_source, dim_key, 128);
         let linear_value_head_dim = get_usize(linear_source, dim_value, 128);
         let linear_conv_kernel_dim = get_usize(linear_source, conv_key, 4);
+        let kda_gate_lower_bound = get_f64(linear_source, "gate_lower_bound", 0.0) as f32;
+        let hc_eps = get_f64(text, "hc_eps", 0.0) as f32;
+        let hc_sinkhorn_iters = get_usize(text, "hc_sinkhorn_iters", 0);
+        let swiglu_limit = get_f64(text, "swiglu_limit", 0.0) as f32;
         let mla_q_lora_rank = get_usize(text, "q_lora_rank", 0);
         let mla_kv_lora_rank = get_usize(text, "kv_lora_rank", 0);
         let mla_qk_nope_head_dim = get_usize(text, "qk_nope_head_dim", 0);
@@ -639,6 +654,9 @@ impl ModelConfig {
             linear_key_head_dim,
             linear_value_head_dim,
             linear_conv_kernel_dim,
+            hc_eps,
+            hc_sinkhorn_iters,
+            kda_gate_lower_bound,
             mla_q_lora_rank,
             mla_kv_lora_rank,
             mla_qk_nope_head_dim,
@@ -652,6 +670,7 @@ impl ModelConfig {
             moe_intermediate_size,
             shared_expert_intermediate_size,
             norm_topk_prob,
+            swiglu_limit,
             decoder_sparse_step,
             dense_mlp_layers,
             dcp_enabled,
@@ -676,6 +695,10 @@ impl ModelConfig {
             eos_token_ids,
         };
         crate::mistral5_config::apply_mistral5_json_overrides(&mut cfg, root, text);
+        // The overrides above read `moe_routed_scale` from the Mistral keys only.
+        if family == ModelFamily::Glm5Next {
+            cfg.moe_routed_scale = get_f64(text, "routed_scaling_factor", 1.0) as f32;
+        }
         Ok(cfg)
     }
 
