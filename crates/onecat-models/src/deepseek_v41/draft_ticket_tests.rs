@@ -6,7 +6,8 @@ use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Event, Session};
 
-use super::{DSPARK_BLOCK_SIZE, DraftD2hRing, DraftTicket};
+use super::DSPARK_BLOCK_SIZE;
+use crate::blocks::{DraftD2hRing, DraftTicket};
 
 const SEQS: usize = 2;
 const ROUNDS: usize = 3;
@@ -39,6 +40,7 @@ fn a_round_that_is_not_read_yet_keeps_its_drafts_while_later_rounds_are_queued()
             &ev_compute,
             &ev_prev_d2h,
             SEQS,
+            DSPARK_BLOCK_SIZE,
             DSPARK_BLOCK_SIZE,
             stream,
             sess.copy_stream(),
