@@ -15,11 +15,17 @@ use serde::{Deserialize, Serialize};
 use crate::config::EngineConfig;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 
+#[path = "accel_draft_dir.rs"]
+mod accel_draft_dir;
 #[path = "accel_spec.rs"]
 mod accel_spec;
+#[path = "pack_probe.rs"]
+mod pack_probe;
 
-pub use accel_spec::pack_has_dflash2;
-pub(crate) use accel_spec::{OnecwPackProbe, probe_onecw_pack, spec_dynamic_active};
+pub use accel_draft_dir::locate_dspark_dir;
+pub(crate) use accel_spec::spec_dynamic_active;
+pub use pack_probe::pack_has_dflash2;
+pub(crate) use pack_probe::{OnecwPackProbe, probe_onecw_pack};
 
 macro_rules! impl_display_from_as_str {
     ($($ty:ty),+ $(,)?) => {
