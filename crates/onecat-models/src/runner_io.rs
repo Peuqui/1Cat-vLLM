@@ -142,6 +142,8 @@ pub struct MtpRoundInput {
     /// What the target says to a row goes by that row alone: no request has penalties, a mask or
     /// log-probabilities. The drafts may then be trees ([`crate::DraftTrees`]).
     pub plain: bool,
+    /// The adapter slot of every sequence, -1 without one. Empty: no request has an adapter.
+    pub lora_adapter_ids: Vec<i32>,
 }
 
 /// Host-side descriptor for post-verify MTP KV & hidden-state sync.
