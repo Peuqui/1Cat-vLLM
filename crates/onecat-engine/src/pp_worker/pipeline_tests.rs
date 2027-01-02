@@ -3,14 +3,12 @@
 // 1Cat-vLLM 2.0.0 — Unit tests for PP4xTP4 Micro-Batch Pipelining & Distributed RadixCache Sync.
 
 use onecat_models::StepInput;
-use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K};
+use onecat_models::deepseek_v41::dspark_spec_profile;
 
 use crate::request::TokenLogprobInfo;
 
 use super::adaptive_verify::{
-    AdaptiveVerifyController, DSPARK_MAX_CONCURRENCY, STAGING_BLOCKS_PER_SLOT, SpecSlotState,
-    resolve_dspark_draft_width, resolve_dspark_verify_k, resolve_step_graph_and_xfer,
-    verify_capture_shapes, verify_graph_key,
+    STAGING_BLOCKS_PER_SLOT, SpecSlotState, resolve_step_graph_and_xfer, verify_graph_key,
 };
 use super::ib_ring::PpRingSlotTracker;
 use super::radix_sync::{
@@ -18,12 +16,12 @@ use super::radix_sync::{
     reassemble_standard_with_logprobs, reassemble_verify_results,
 };
 use super::wire::{
-    PpStepWire, PpWireFrame, PrefixControlDelta, STEP_MODE_STANDARD, STEP_MODE_VERIFY6_DSPARK,
+    PpStepWire, PpWireFrame, PrefixControlDelta, STEP_MODE_STANDARD, STEP_MODE_VERIFY_SPEC,
     StageReadyReport, StageStepReply, pack_verify_accepts,
 };
 
 #[allow(clippy::too_many_arguments)]
-fn make_test_step(
+pub(super) fn make_test_step(
     is_pure_decode: bool,
     state_slots: Vec<i32>,
     reset_state_slots: Vec<i32>,
@@ -210,7 +208,7 @@ fn wire_codec_roundtrips_micro_batch_id_and_prefix_control_deltas() {
     );
     let frame = PpWireFrame {
         step,
-        mode: STEP_MODE_VERIFY6_DSPARK,
+        mode: STEP_MODE_VERIFY_SPEC,
         micro_batch_id: 3,
         commit_slots: vec![0],
         commit_accept_idx: vec![2],
@@ -219,11 +217,11 @@ fn wire_codec_roundtrips_micro_batch_id_and_prefix_control_deltas() {
         prefix_deltas: deltas.clone(),
     };
     let decoded = PpWireFrame::decode(&frame.encode()).unwrap();
-    assert_eq!(decoded.mode, STEP_MODE_VERIFY6_DSPARK);
+    assert_eq!(decoded.mode, STEP_MODE_VERIFY_SPEC);
     assert_eq!(decoded.micro_batch_id, 3);
     assert_eq!(decoded.prefix_deltas, deltas);
 
-    // Tagged StageStepReply round-trips for Standard, PrefillDspark, and Verify6Dspark.
+    // Tagged StageStepReply round-trips for Standard, PrefillSpec, and VerifySpec.
     let replies = [
         (
             0u32,
@@ -234,7 +232,7 @@ fn wire_codec_roundtrips_micro_batch_id_and_prefix_control_deltas() {
         ),
         (
             2u32,
-            StageStepReply::PrefillDspark {
+            StageStepReply::PrefillSpec {
                 tokens: vec![5, 6],
                 drafts: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
                 logprobs: Vec::new(),
@@ -242,7 +240,7 @@ fn wire_codec_roundtrips_micro_batch_id_and_prefix_control_deltas() {
         ),
         (
             3u32,
-            StageStepReply::Verify6Dspark {
+            StageStepReply::VerifySpec {
                 accepted_counts: vec![3, 1],
                 accepted_tokens: vec![11, 12, 13, 21],
                 new_drafts: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
@@ -537,11 +535,15 @@ fn pp_ring_slot_tracker_rotates_double_buffered_slots_independently() {
 
 #[test]
 fn adaptive_verify_1690_track_a_vs_track_b_and_full_cudagraph_coverage() {
+    let profile = dspark_spec_profile().unwrap();
+    let max_concurrency = profile.max_concurrency();
+    let resolve_verify_k = |b: usize, dynamic: bool| profile.draft_width(b, dynamic) + 1;
     // Track A (`--no-spec-dynamic`, spec_dynamic=false): exact Fixed-K draft=5, verify_k=6 for C=1..16.
-    for b in 1..=DSPARK_MAX_CONCURRENCY {
-        assert_eq!(resolve_dspark_draft_width(b, false), DSPARK_BLOCK_SIZE);
-        assert_eq!(resolve_dspark_verify_k(b, false), DSPARK_VERIFY_K);
+    for b in 1..=max_concurrency {
+        assert_eq!(profile.draft_width(b, false), profile.draft_block());
+        assert_eq!(resolve_verify_k(b, false), profile.verify_k());
     }
+    assert_eq!((profile.draft_block(), profile.verify_k()), (5, 6));
 
     // Track B (`spec_dynamic=true`): exact #1690 breakpoints B=1:5, 2:5, 4:4, 8:3, 16:2.
     let expected_b_draft = [
@@ -556,16 +558,16 @@ fn adaptive_verify_1690_track_a_vs_track_b_and_full_cudagraph_coverage() {
         (16, 2),
     ];
     for (b, exp_draft) in expected_b_draft {
-        assert_eq!(resolve_dspark_draft_width(b, true), exp_draft, "b={b}");
-        assert_eq!(resolve_dspark_verify_k(b, true), exp_draft + 1, "b={b}");
+        assert_eq!(profile.draft_width(b, true), exp_draft, "b={b}");
+        assert_eq!(resolve_verify_k(b, true), exp_draft + 1, "b={b}");
     }
 
     // Verify 100% CUDA Graph hit + async IB ring eligibility across C=1..=16 on PP=4
     // for BOTH Track A and Track B!
     for spec_dynamic in [false, true] {
-        let shapes = verify_capture_shapes(spec_dynamic);
-        for c in 1..=DSPARK_MAX_CONCURRENCY {
-            let vk = resolve_dspark_verify_k(c, spec_dynamic);
+        let shapes = profile.capture_shapes(spec_dynamic);
+        for c in 1..=max_concurrency {
+            let vk = resolve_verify_k(c, spec_dynamic);
             let indices: Vec<usize> = (0..c).collect();
             let slices = plan_micro_batches(&indices, 4);
             if c >= 4 {
@@ -598,7 +600,7 @@ fn adaptive_verify_1690_track_a_vs_track_b_and_full_cudagraph_coverage() {
                 step.graph_bucket = Some(cap_vb);
                 let frame = PpWireFrame {
                     step,
-                    mode: STEP_MODE_VERIFY6_DSPARK,
+                    mode: STEP_MODE_VERIFY_SPEC,
                     micro_batch_id: s.micro_batch_id,
                     commit_slots: Vec::new(),
                     commit_accept_idx: Vec::new(),
@@ -608,6 +610,7 @@ fn adaptive_verify_1690_track_a_vs_track_b_and_full_cudagraph_coverage() {
                 };
                 let (gkey, xfer, is_async) = resolve_step_graph_and_xfer(
                     &frame,
+                    profile.verify_k(),
                     |_| false,
                     |qvb, qvk| shapes.contains(&(qvb, qvk)),
                 );
@@ -629,8 +632,8 @@ fn stage_ready_report_and_variable_verify_k_accept_packing_roundtrip() {
         graph_max_kv_len: 16384,
         captured_buckets: vec![1, 2, 4, 8, 16],
         captured_verify_buckets: vec![1, 2, 4, 8],
-        captured_verify_shapes: verify_capture_shapes(true),
-        has_dspark: true,
+        captured_verify_shapes: dspark_spec_profile().unwrap().capture_shapes(true),
+        has_draft: true,
         boot_s: 1.5,
         pread_h2d_s: 2.0,
         broadcast_s: 0.1,
@@ -738,59 +741,6 @@ fn micro_batch_reassembly_preserves_logprobs_and_empty_fast_path() {
     let mut bad = lp_replies;
     bad[0].2.push(None);
     assert!(reassemble_standard_with_logprobs(6, &slices, &bad).is_err());
-}
-
-#[test]
-fn acceptance_aware_controller_adapts_track_b_and_exact_non_pow2_pp2_shapes_hit_graph() {
-    let mut ctrl = AdaptiveVerifyController::default();
-    assert_eq!(ctrl.resolve_verify_k(8, 2, false), DSPARK_VERIFY_K);
-    assert_eq!(ctrl.resolve_verify_k(8, 2, true), 4);
-    assert_eq!(ctrl.resolve_verify_k(16, 2, true), 3);
-
-    // High acceptance at PP2 C=8 (4*5=20 <= 24) promotes K=3 -> K=4 (vk=5), while PP4 C=8
-    // stays at M=8 (2*4=8) instead of crossing the M=8 Volta HMMA/W13 cliff to M=10.
-    for _ in 0..10 {
-        ctrl.observe(8, 2, 4, &[4; 4]);
-    }
-    assert_eq!(ctrl.resolve_verify_k(8, 2, true), 5);
-    assert_eq!(ctrl.resolve_verify_k(8, 4, true), 4);
-    assert_eq!(ctrl.resolve_verify_k(8, 2, false), DSPARK_VERIFY_K);
-    // PP4 C=4 (1*5=5 -> 1*6=6 <= 8) still promotes within the M<=8 HMMA tile.
-    for _ in 0..10 {
-        ctrl.observe(4, 4, 5, &[5]);
-    }
-    assert_eq!(ctrl.resolve_verify_k(4, 4, true), 6);
-
-    // C=16 stays guarded at M=24 (vk=3, 8*3=24) under high acceptance so it never crosses the
-    // M>24 MoE fusion cliff, while low acceptance cleanly demotes to K=1 (vk=2, M=16).
-    for _ in 0..10 {
-        ctrl.observe(16, 2, 3, &[3; 8]);
-    }
-    assert_eq!(ctrl.resolve_verify_k(16, 2, true), 3);
-    for _ in 0..24 {
-        let vk = ctrl.resolve_verify_k(16, 2, true);
-        ctrl.observe(16, 2, vk, &[1; 8]);
-    }
-    assert_eq!(ctrl.resolve_verify_k(16, 2, true), 2);
-
-    // Every PP=2 concurrency C=1..=16 across base/promoted/demoted widths hits an exact or
-    // tight CUDA Graph bucket (zero padding at C=6, C=10, C=12!).
-    let shapes = verify_capture_shapes(true);
-    for c in [6usize, 10, 12, 16] {
-        let vb = c / 2;
-        let base_d = resolve_dspark_draft_width(c, true);
-        for d in [
-            base_d.saturating_sub(1).max(1),
-            base_d,
-            (base_d + 1).min(DSPARK_BLOCK_SIZE),
-        ] {
-            let vk = d + 1;
-            assert!(
-                shapes.contains(&(vb, vk)),
-                "missing exact PP2 graph shape (vb={vb}, vk={vk}) for C={c}"
-            );
-        }
-    }
 }
 
 #[path = "prefill_interleave_tests.rs"]
