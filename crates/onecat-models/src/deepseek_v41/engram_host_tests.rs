@@ -62,6 +62,7 @@ fn make_synthetic_host(tag: &str) -> (SharedEngramHost, TempFileGuard) {
         sources: Arc::new(ModelSources {
             model_dir: PathBuf::new(),
             pack_dir: PathBuf::new(),
+            engram_graft: None,
         }),
         channel: 0,
         row_file: Some(Arc::new(file)),
