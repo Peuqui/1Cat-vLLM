@@ -172,7 +172,8 @@ typedef struct OnecatQsaSparseAttnDesc {
   const void* k_scales;  // Optional FP32 per-token-head scales (INT8 KV)
   const void* v_scales;  // Optional FP32 per-token-head scales
   const int32_t* block_table;      // [num_seqs, max_blocks_per_seq]
-  const int32_t* topk_pages;       // [num_tokens, topk_num_pages] logical pages (-1 padded)
+  const int32_t* topk_pages;       // [num_tokens, topk_num_pages] logical page
+                                   // indices (-1 padded)
   const int32_t* token_to_seq;     // [num_tokens]
   const int32_t* seq_lens;         // [num_seqs]
   const int32_t* query_positions;  // [num_tokens] causal position per query
