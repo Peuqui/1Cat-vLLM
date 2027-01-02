@@ -256,6 +256,9 @@ pub(crate) enum Commands {
         /// Keep the first pipeline stage's token embedding in host RAM (read over UVA) instead of VRAM.
         #[arg(long)]
         embed_on_host: bool,
+        /// User-space PLE row-cache budget in MiB via O_DIRECT io_uring (`0` disables; Linux).
+        #[arg(long, default_value_t = 0)]
+        ple_rowcache_mb: usize,
         /// Disable adaptive dynamic speculative width (force fixed-K draft steps).
         #[arg(long)]
         no_spec_dynamic: bool,
@@ -477,6 +480,9 @@ pub(crate) enum Commands {
         /// Keep the first pipeline stage's token embedding in host RAM (read over UVA) instead of VRAM.
         #[arg(long)]
         embed_on_host: bool,
+        /// User-space PLE row-cache budget in MiB via O_DIRECT io_uring (`0` disables; Linux).
+        #[arg(long, default_value_t = 0)]
+        ple_rowcache_mb: usize,
         /// Disable adaptive dynamic speculative width (force fixed-K for regression benchmarks).
         #[arg(long)]
         no_spec_dynamic: bool,
@@ -580,6 +586,9 @@ pub(crate) enum Commands {
         /// Keep the first pipeline stage's token embedding in host RAM (read over UVA) instead of VRAM.
         #[arg(long)]
         embed_on_host: bool,
+        /// User-space PLE row-cache budget in MiB via O_DIRECT io_uring (`0` disables; Linux).
+        #[arg(long, default_value_t = 0)]
+        ple_rowcache_mb: usize,
         /// Disable adaptive dynamic speculative width (default: enabled for serve).
         #[arg(long)]
         no_spec_dynamic: bool,

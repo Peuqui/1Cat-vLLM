@@ -85,6 +85,9 @@ pub struct SM70ExecutionPlan {
     pub embed_host_bytes: u64,
     /// Why a requested `--embed-on-host` stays off (`None` when it is on or was not requested).
     pub embed_on_host_note: Option<String>,
+    /// User-space PLE row-cache budget in MiB (`0` disables `O_DIRECT` + `io_uring` row cache).
+    #[serde(default)]
+    pub ple_rowcache_mb: usize,
     pub spec_dynamic: bool,
     pub mtp_steps: usize,
     pub graph_buckets: Vec<usize>,
@@ -408,6 +411,7 @@ impl SM70ExecutionPlan {
             host_memory: HostMemory {
                 hicache_cpu_gb,
                 embed_on_host,
+                ple_rowcache_mb: config.host_memory.ple_rowcache_mb,
             },
             ..config.clone()
         };
@@ -704,6 +708,7 @@ impl SM70ExecutionPlan {
             embed_on_host,
             embed_host_bytes,
             embed_on_host_note,
+            ple_rowcache_mb: config.host_memory.ple_rowcache_mb,
             spec_dynamic,
             mtp_steps,
             graph_buckets,
