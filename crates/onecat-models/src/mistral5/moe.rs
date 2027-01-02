@@ -39,28 +39,50 @@ pub(super) fn moe_normed_scratch_bytes(max_tokens: usize, top_k: usize, latent: 
     fp16_bytes.max(route_sum_f32_bytes)
 }
 
-/// Returns `true` when SM70 LatentMoE can fuse Sigmoid+Bias Top-K + route planning (`M <= 64`).
+/// The most rows whose experts are chosen and run in one launch, and exchanged in one stage, on a
+/// GPU of compute capability `major.minor`. Only the V100's launch cuts more than 64 rows in pieces,
+/// of experts whose sides are multiples of 128.
+pub(super) fn one_launch_rows((major, minor): (i32, i32), latent: i32, inter: i32) -> i32 {
+    let pieces = (major, minor) == (7, 0) && (latent | inter) & 127 == 0;
+    if pieces { 128 } else { 64 }
+}
+
+/// Returns `true` when LatentMoE can fuse Sigmoid+Bias Top-K + route planning (`M <= most`, ten
+/// choices a row).
 #[inline]
-pub(super) fn can_fuse_router_plan(num_tokens: i32, num_experts: i32, top_k: i32) -> bool {
+pub(super) fn can_fuse_router_plan(
+    most: i32,
+    num_tokens: i32,
+    num_experts: i32,
+    top_k: i32,
+) -> bool {
     num_tokens > 0
-        && num_tokens <= 64
-        && num_tokens.saturating_mul(top_k) <= 640
+        && num_tokens <= most
+        && num_tokens.saturating_mul(top_k) <= most * 10
         && num_experts <= 512
         && top_k > 0
         && top_k <= 16
 }
 
+/// The most rows whose partial sums the launch leaves to the exchange. With the experts chosen before
+/// it (`!routes`) the launch does that for 64.
+pub(super) fn most_rows_that_leave_sums(routes: bool, one_launch_rows: i32) -> i32 {
+    if routes { one_launch_rows } else { 64 }
+}
+
 /// Returns `true` when LatentMoE W2 can defer FP32 partials into `d_moe_normed` for fused
-/// 1-stage NVLink route-sum + AllReduce + latent RMSNorm (`M <= 64`, `top_k <= 32`).
+/// 1-stage NVLink route-sum + AllReduce + latent RMSNorm (`M <= most`, `top_k <= 32`).
 #[inline]
 pub(super) fn can_fuse_route_sum_ar(
     fuse_routed_ar: bool,
+    most: i32,
     num_tokens: i32,
     top_k: i32,
     moe_latent_dim: i32,
     d_moe_normed_len: usize,
 ) -> bool {
-    if !fuse_routed_ar || num_tokens <= 0 || num_tokens > 64 || top_k <= 0 || top_k > 32 {
+    let rows_fit = (1..=most).contains(&num_tokens);
+    if !fuse_routed_ar || !rows_fit || top_k <= 0 || top_k > 32 {
         return false;
     }
     let down_f32_bytes = (num_tokens as usize)
@@ -116,7 +138,8 @@ impl Mistral5ExecView<'_> {
             bias_on_logits: false,
             ..Default::default()
         };
-        let fuse_router_plan = can_fuse_router_plan(num_tokens, sh.num_experts, sh.top_k);
+        let fuse_router_plan =
+            can_fuse_router_plan(sh.one_launch_rows, num_tokens, sh.num_experts, sh.top_k);
         let mut router_fused_in_moe = false;
         let mut shared_w1_done = false;
         let latent_in = if decode_rows_fit(num_tokens, h, self.rows_max)
@@ -200,8 +223,13 @@ impl Mistral5ExecView<'_> {
                     true,
                     stream,
                 )?;
-                r_desc.logits_fp32 = DevicePtr::from_buf(&sc.d_router_logits).as_typed_ptr::<f32>();
-                ops_norm::moe_sigmoid_bias_topk_fp32(&r_desc, stream)?;
+                if fuse_router_plan {
+                    router_fused_in_moe = true;
+                } else {
+                    r_desc.logits_fp32 =
+                        DevicePtr::from_buf(&sc.d_router_logits).as_typed_ptr::<f32>();
+                    ops_norm::moe_sigmoid_bias_topk_fp32(&r_desc, stream)?;
+                }
             }
 
             if decode_rows_fit(num_tokens, h, self.rows_max)
@@ -292,19 +320,8 @@ impl Mistral5ExecView<'_> {
         //    When 1-stage NVLink AR is active on decode (M <= 32, top_k <= 32), W2 writes FP32
         //    slots directly into unused `d_moe_normed` (`defer_route_sum = true`) and the fused
         //    NVLink push kernel executes deterministic FP32 route-sum + AR + RMSNorm in 1 launch!
-        let fuse_routed_ar = self.allow_fused_1stage_ar
-            && (tp == 2 || tp == 4)
-            && comm.is_some_and(|c| c.has_nvlink_p2p())
-            && num_tokens <= 64
-            && (sh.moe_latent_dim & 15) == 0
-            && sh.moe_latent_dim <= 6144;
-        let fuse_route_sum_ar = can_fuse_route_sum_ar(
-            fuse_routed_ar,
-            num_tokens,
-            sh.top_k,
-            sh.moe_latent_dim,
-            sc.d_moe_normed.len(),
-        );
+        let fuse_routed_ar = num_tokens <= 64 && self.exchanges_in_one_stage(comm);
+        let fuse_route_sum_ar = self.fuses_route_sum(comm, num_tokens, router_fused_in_moe);
         let final_out: *mut c_void = if fuse_route_sum_ar {
             sc.d_moe_normed.as_mut_ptr()
         } else {
@@ -365,6 +382,7 @@ impl Mistral5ExecView<'_> {
                 trellis_phase,
                 trellis_tp_rank: sh.ctx.rank as i32,
                 trellis_tp_size: tp as i32,
+                router_tickets: sc.d_router_tickets.as_mut_ptr(),
             }
         };
         // LookAtMyQuant trellis experts rotate the 4096-wide expert hidden state
@@ -589,5 +607,28 @@ impl Mistral5ExecView<'_> {
             )?;
         }
         Ok(())
+    }
+
+    /// Whether the ranks can exchange the experts' output in one stage.
+    fn exchanges_in_one_stage(&self, comm: Option<&Comm>) -> bool {
+        let sh = self.shared;
+        self.allow_fused_1stage_ar
+            && (sh.ctx.tp_size == 2 || sh.ctx.tp_size == 4)
+            && comm.is_some_and(|c| c.has_nvlink_p2p())
+            && (sh.moe_latent_dim & 15) == 0
+            && sh.moe_latent_dim <= 6144
+    }
+
+    /// Whether that exchange also adds up what the experts of a row gave. `routes`: the launch before
+    /// it chooses them.
+    fn fuses_route_sum(&self, comm: Option<&Comm>, num_tokens: i32, routes: bool) -> bool {
+        can_fuse_route_sum_ar(
+            self.exchanges_in_one_stage(comm),
+            most_rows_that_leave_sums(routes, self.shared.one_launch_rows),
+            num_tokens,
+            self.shared.top_k,
+            self.shared.moe_latent_dim,
+            self.scratch.d_moe_normed.len(),
+        )
     }
 }

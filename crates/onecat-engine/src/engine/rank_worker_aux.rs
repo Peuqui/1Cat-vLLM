@@ -671,6 +671,7 @@ mod tests {
             rope_pos_deltas: Vec::new(),
             draft_sampling: Vec::new(),
             plain: false,
+            lora_adapter_ids: Vec::new(),
         };
         // Stopped at the first draft, at the second, and not at all.
         let tokens = [11, 99, 99, 21, 22, 99, 31, 32, 33];
