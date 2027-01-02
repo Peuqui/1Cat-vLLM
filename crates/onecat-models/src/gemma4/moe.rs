@@ -21,7 +21,7 @@ use onecat_ops::{
     OnecatMoeWna16Desc, OnecatSliceCopyDesc, OnecatStream, Session,
 };
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 use super::Gemma4Rank;
 use super::types::{
@@ -400,6 +400,7 @@ fn gemm_fp16_raw(
             beta,
             out_fp32,
             accumulate_fp32: true,
+            row_invariant: false,
         },
         stream,
     )

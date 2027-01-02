@@ -23,7 +23,7 @@ use onecat_ops::{
 use onecat_plan::{LmHeadAccelPolicy, LmHeadTop1Policy};
 use tracing::warn;
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 use super::lm_head_quant::{
     BoundedW8A8State, HotNvfp4DraftHead, HotQpnDraftHead, PackedQpnWeight,
@@ -518,6 +518,7 @@ impl UnifiedLmHead {
                         beta: 0.0,
                         out_fp32: false,
                         accumulate_fp32: true,
+                        row_invariant: false,
                     };
                     ops_linear::gemm_fp16(sess, &desc, stream)
                 }

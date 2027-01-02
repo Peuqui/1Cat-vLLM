@@ -18,7 +18,8 @@ use onecat_ops::{
 };
 
 use crate::blocks::{UnifiedLmHead, VocabParallelEmbed, require_comm};
-use crate::{LinearWeight, MTP_DRAFT_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, spec_graph_key};
+use crate::{MTP_DRAFT_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, spec_graph_key};
+use onecat_weights::LinearWeight;
 
 use super::ctx_kv::dflash2_allow_qpn8_ctx_gemm;
 use super::weights::linear_forward_m8_or_fast;
@@ -279,6 +280,7 @@ impl SharedDFlash2Engine {
                 eff_b,
                 active_k,
                 out_draft_ptr,
+                self.tree.as_ref(),
                 ws_ptr,
                 ws_bytes,
                 stream,
