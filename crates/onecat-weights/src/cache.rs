@@ -80,6 +80,7 @@ pub(crate) fn pack_tag(base: &str, opts: &HfPackOptions) -> Result<String> {
         && opts.mmproj.is_none()
         && opts.dedup_replicated
         && !opts.shard_embed_tokens
+        && !opts.quant_int8_qpn8
         && opts.layer_split.is_none()
     {
         // Preserve the original cache identity for ordinary packs without overlays.
@@ -112,6 +113,9 @@ pub(crate) fn pack_tag(base: &str, opts: &HfPackOptions) -> Result<String> {
     // Hashed only when enabled, so existing overlay packs keep their identity.
     if opts.shard_embed_tokens {
         h.update(b"shard_embed\0");
+    }
+    if opts.quant_int8_qpn8 {
+        h.update(b"int8_qpn8\0");
     }
     Ok(format!("{base}_{:032x}", h.0))
 }

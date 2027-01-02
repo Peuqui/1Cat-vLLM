@@ -359,6 +359,7 @@ fn packs_nvfp4_and_dflash2_across_tp1_tp2_tp4_with_vocab_padding() {
                 dflash2_dir: Some(df.0.clone()),
                 prepack_qpn2: true,
                 dedup_replicated: true,
+                quant_int8_qpn8: false,
             },
         )
         .unwrap();
@@ -432,6 +433,7 @@ fn packs_bf16_to_fp16_and_bf16_dflash2_tp2() {
             dflash2_dir: Some(df.0.clone()),
             prepack_qpn2: false,
             dedup_replicated: true,
+            quant_int8_qpn8: false,
         },
     )
     .unwrap();
@@ -446,4 +448,344 @@ fn packs_bf16_to_fp16_and_bf16_dflash2_tp2() {
             .shape,
         vec![256, 128]
     );
+}
+
+fn f32_to_bf16_le(v: f32) -> [u8; 2] {
+    ((v.to_bits() >> 16) as u16).to_le_bytes()
+}
+
+#[test]
+fn int8_qpn8_quant_pack_roundtrip_sqnr_and_zero_row() {
+    use super::int8::{dequant_int8_qpn8_to_f32, quant_pack_int8_qpn8_parts};
+    use crate::gguf_dequant::{bf16_to_f32, f16_to_f32, f32_to_f16};
+    use crate::source::SourceDtype;
+
+    let (n0, n1, k) = (32usize, 32usize, 256usize);
+    let mut part0_bf16 = Vec::with_capacity(n0 * k * 2);
+    let mut part1_f16 = Vec::with_capacity(n1 * k * 2);
+    let mut expected = Vec::with_capacity((n0 + n1) * k);
+
+    for r in 0..n0 {
+        for c in 0..k {
+            // Row 0 is all zeros to verify zero-scale handling.
+            let v = if r == 0 {
+                0.0f32
+            } else {
+                let s = ((r * 37 + c * 13) as f32 * 0.17).sin();
+                s * (0.25 + (r % 5) as f32 * 0.5)
+            };
+            let b = f32_to_bf16_le(v);
+            part0_bf16.extend_from_slice(&b);
+            expected.push(bf16_to_f32(u16::from_le_bytes(b)));
+        }
+    }
+    for r in 0..n1 {
+        for c in 0..k {
+            let v = ((r * 19 + c * 7) as f32 * 0.11).cos() * 1.75;
+            let h = f32_to_f16(v);
+            part1_f16.extend_from_slice(&h.to_le_bytes());
+            expected.push(f16_to_f32(h));
+        }
+    }
+
+    let (codes, scales, total_n) = quant_pack_int8_qpn8_parts(
+        &[
+            (&part0_bf16, n0, SourceDtype::Bf16),
+            (&part1_f16, n1, SourceDtype::F16),
+        ],
+        k,
+    )
+    .unwrap();
+    assert_eq!(total_n, n0 + n1);
+    assert_eq!(codes.len(), total_n * k);
+    assert_eq!(scales.len(), (k / 128) * total_n * 2);
+
+    let deq = dequant_int8_qpn8_to_f32(&codes, &scales, total_n, k).unwrap();
+    assert!(deq[..k].iter().all(|&x| x == 0.0));
+
+    let (mut sig, mut err, mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for (&a, &b) in expected.iter().zip(deq.iter()) {
+        let (af, bf) = (f64::from(a), f64::from(b));
+        sig += af * af;
+        err += (af - bf) * (af - bf);
+        dot += af * bf;
+        na += af * af;
+        nb += bf * bf;
+    }
+    let sqnr_db = 10.0 * (sig / err.max(1e-30)).log10();
+    let cos = dot / (na.sqrt() * nb.sqrt());
+    assert!(sqnr_db > 45.0, "expected SQNR > 45 dB, got {sqnr_db:.2} dB");
+    assert!(cos > 0.99998, "expected cos > 0.99998, got {cos:.8}");
+}
+
+#[test]
+fn packs_bf16_muse_glimmer_to_int8_qpn8_tp2_and_rejects_nvfp4() {
+    use super::int8::dequant_int8_qpn8_to_f32;
+    use crate::gguf_dequant::bf16_to_f32;
+    use onecat_ops::{OnecatDtype, OnecatQuantLayout};
+
+    let (v, h, inter, hq, hkv, d, nl) = (200usize, 256usize, 512usize, 4usize, 2usize, 128usize, 2);
+    let model = TempDir::new("int8_qpn8_m");
+    let cfg = json!({
+        "architectures": ["MuseGlimmerForConditionalGeneration"],
+        "model_type": "muse_glimmer",
+        "text_config": {
+            "model_type": "muse_glimmer_text",
+            "vocab_size": v,
+            "hidden_size": h,
+            "intermediate_size": inter,
+            "num_hidden_layers": nl,
+            "num_attention_heads": hq,
+            "num_key_value_heads": hkv,
+            "head_dim": d,
+            "rms_norm_eps": 1e-5,
+            "post_norm_eps": 1e-8,
+            "qk_scale_factor": 1.0,
+            "output_multiplier": 0.25,
+            "final_logit_softcapping": 20.0,
+            "sliding_window": 2048,
+            "rope_parameters": { "rope_theta": 500000.0 },
+            "layer_types": ["sliding_attention", "full_attention"],
+            "layer_rope_theta": [500000.0, 0],
+            "tie_word_embeddings": false
+        }
+    });
+    fs::write(
+        model.0.join("config.json"),
+        serde_json::to_vec(&cfg).unwrap(),
+    )
+    .unwrap();
+
+    let make_bf16 = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+        let mut out = Vec::with_capacity(rows * cols * 2);
+        for i in 0..rows * cols {
+            let val = ((i + seed * 17) as f32 * 0.031).sin() * 0.5;
+            out.extend_from_slice(&f32_to_bf16_le(val));
+        }
+        out
+    };
+    let mut ts: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = vec![
+        (
+            "model.language_model.embed_tokens.weight".into(),
+            "BF16",
+            vec![v, h],
+            make_bf16(v, h, 1),
+        ),
+        (
+            "lm_head.weight".into(),
+            "BF16",
+            vec![v, h],
+            make_bf16(v, h, 2),
+        ),
+        (
+            "model.language_model.norm.weight".into(),
+            "BF16",
+            vec![h],
+            make_bf16(1, h, 3),
+        ),
+    ];
+    let mut ref_qkvg_rank0 = Vec::new();
+    for i in 0..nl {
+        let lp = format!("model.language_model.layers.{i}");
+        for ln in [
+            "input_layernorm",
+            "post_attention_layernorm",
+            "pre_feedforward_layernorm",
+            "post_feedforward_layernorm",
+        ] {
+            ts.push((
+                format!("{lp}.{ln}.weight"),
+                "BF16",
+                vec![h],
+                make_bf16(1, h, 4 + i),
+            ));
+        }
+        let q = make_bf16(hq * d, h, 10 + i);
+        let g = make_bf16(hq * d, h, 20 + i);
+        let k_w = make_bf16(hkv * d, h, 30 + i);
+        let v_w = make_bf16(hkv * d, h, 40 + i);
+        if i == 0 {
+            for (buf, rows) in [
+                (&q, hq * d / 2),
+                (&g, hq * d / 2),
+                (&k_w, hkv * d / 2),
+                (&v_w, hkv * d / 2),
+            ] {
+                for ch in buf[..rows * h * 2].chunks_exact(2) {
+                    ref_qkvg_rank0.push(bf16_to_f32(u16::from_le_bytes([ch[0], ch[1]])));
+                }
+            }
+        }
+        ts.push((
+            format!("{lp}.self_attn.q_proj.weight"),
+            "BF16",
+            vec![hq * d, h],
+            q,
+        ));
+        ts.push((
+            format!("{lp}.self_attn.gate_proj.weight"),
+            "BF16",
+            vec![hq * d, h],
+            g,
+        ));
+        ts.push((
+            format!("{lp}.self_attn.k_proj.weight"),
+            "BF16",
+            vec![hkv * d, h],
+            k_w,
+        ));
+        ts.push((
+            format!("{lp}.self_attn.v_proj.weight"),
+            "BF16",
+            vec![hkv * d, h],
+            v_w,
+        ));
+        ts.push((
+            format!("{lp}.self_attn.o_proj.weight"),
+            "BF16",
+            vec![h, hq * d],
+            make_bf16(h, hq * d, 50 + i),
+        ));
+        ts.push((
+            format!("{lp}.mlp.gate_proj.weight"),
+            "BF16",
+            vec![inter, h],
+            make_bf16(inter, h, 60 + i),
+        ));
+        ts.push((
+            format!("{lp}.mlp.up_proj.weight"),
+            "BF16",
+            vec![inter, h],
+            make_bf16(inter, h, 70 + i),
+        ));
+        ts.push((
+            format!("{lp}.mlp.down_proj.weight"),
+            "BF16",
+            vec![h, inter],
+            make_bf16(h, inter, 80 + i),
+        ));
+    }
+    let refs: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = ts
+        .iter()
+        .map(|(n, dt, sh, b)| (n.as_str(), *dt, sh.clone(), b.clone()))
+        .collect();
+    write_safetensors(&model.0.join("model.safetensors"), &refs);
+
+    let out_fp16 = TempDir::new("int8_cmp_fp16");
+    let sum_fp16 = pack_muse_glimmer_to_onecw(
+        &model.0,
+        &out_fp16.0,
+        &MuseGlimmerPackOptions {
+            tp_size: 2,
+            dflash2_dir: None,
+            prepack_qpn2: false,
+            dedup_replicated: true,
+            quant_int8_qpn8: false,
+        },
+    )
+    .unwrap();
+    let out_int8 = TempDir::new("int8_cmp_qpn8");
+    let sum_int8 = pack_muse_glimmer_to_onecw(
+        &model.0,
+        &out_int8.0,
+        &MuseGlimmerPackOptions {
+            tp_size: 2,
+            dflash2_dir: None,
+            prepack_qpn2: false,
+            dedup_replicated: true,
+            quant_int8_qpn8: true,
+        },
+    )
+    .unwrap();
+    assert!(
+        sum_int8.arena_bytes < sum_fp16.arena_bytes,
+        "INT8-QPN8 arena {} should be smaller than FP16 arena {}",
+        sum_int8.arena_bytes,
+        sum_fp16.arena_bytes
+    );
+
+    let pack_meta: Value =
+        serde_json::from_slice(&fs::read(out_int8.0.join("pack_meta.json")).unwrap()).unwrap();
+    assert_eq!(pack_meta["is_int8_qpn8"], true);
+
+    let f0 = OnecwFile::open(&out_int8.0.join("rank0.1cw")).unwrap();
+    assert_eq!(f0.tensor("embed_tokens.weight").unwrap().dtype, "fp16");
+    assert_eq!(f0.tensor("lm_head.weight").unwrap().dtype, "fp16");
+    for (name, exp_n, exp_k) in [
+        ("layers.0.self_attn.qkvg_proj", 768i64, 256i64),
+        ("layers.0.self_attn.o_proj", 256, 256),
+        ("layers.0.mlp.gate_up_proj", 512, 256),
+        ("layers.0.mlp.down_proj", 256, 256),
+    ] {
+        let wt = f0.tensor(&format!("{name}.weight")).unwrap();
+        assert_eq!(wt.dtype, "int8");
+        assert_eq!(wt.layout, "int8_qpn8");
+        assert_eq!(wt.parse_dtype().unwrap(), OnecatDtype::ONECAT_DTYPE_INT8);
+        assert_eq!(
+            wt.parse_layout().unwrap(),
+            OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8
+        );
+        assert_eq!(wt.shape, vec![exp_n, exp_k]);
+        let sc = f0.tensor(&format!("{name}.weight_scale")).unwrap();
+        assert_eq!(sc.dtype, "fp16");
+        assert_eq!(sc.layout, "row_major");
+        assert_eq!(sc.shape, vec![exp_k / 128, exp_n]);
+    }
+
+    let qkvg_codes = f0
+        .read_tensor_bytes("layers.0.self_attn.qkvg_proj.weight")
+        .unwrap()
+        .unwrap();
+    let qkvg_scales = f0
+        .read_tensor_bytes("layers.0.self_attn.qkvg_proj.weight_scale")
+        .unwrap()
+        .unwrap();
+    let deq = dequant_int8_qpn8_to_f32(&qkvg_codes, &qkvg_scales, 768, 256).unwrap();
+    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+    for (&a, &b) in ref_qkvg_rank0.iter().zip(deq.iter()) {
+        let (af, bf) = (f64::from(a), f64::from(b));
+        dot += af * bf;
+        na += af * af;
+        nb += bf * bf;
+    }
+    let cos = dot / (na.sqrt() * nb.sqrt());
+    assert!(cos > 0.99998, "qkvg roundtrip cos={cos:.8}");
+
+    // NVFP4 source must reject `--int8-qpn8`.
+    let nvfp4_model = TempDir::new("int8_reject_nvfp4");
+    write_synthetic_model(&nvfp4_model.0, true);
+    let nvfp4_out = TempDir::new("int8_reject_nvfp4_out");
+    let err = pack_muse_glimmer_to_onecw(
+        &nvfp4_model.0,
+        &nvfp4_out.0,
+        &MuseGlimmerPackOptions {
+            tp_size: 2,
+            dflash2_dir: None,
+            prepack_qpn2: true,
+            dedup_replicated: true,
+            quant_int8_qpn8: true,
+        },
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("NVFP4"), "{err:#}");
+
+    // Unaligned dense model (`q_local = 64 % 128 != 0` at TP2) must be rejected before writing.
+    let unaligned_model = TempDir::new("int8_reject_unaligned");
+    write_synthetic_model(&unaligned_model.0, false);
+    let unaligned_out = TempDir::new("int8_reject_unaligned_out");
+    let out_sub = unaligned_out.0.join("must_not_exist");
+    let err = pack_muse_glimmer_to_onecw(
+        &unaligned_model.0,
+        &out_sub,
+        &MuseGlimmerPackOptions {
+            tp_size: 2,
+            dflash2_dir: None,
+            prepack_qpn2: false,
+            dedup_replicated: true,
+            quant_int8_qpn8: true,
+        },
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("% 128 == 0"), "{err:#}");
+    assert!(!out_sub.exists(), "must fail before creating output dir");
 }

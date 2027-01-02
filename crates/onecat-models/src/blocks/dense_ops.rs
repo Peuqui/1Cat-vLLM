@@ -661,6 +661,19 @@ fn extract_weight_slot(
             );
             (m, weight, null, null, 1.0, n)
         }
+        LinearWeight::Int8Qpn8 {
+            codes,
+            scales_f16,
+            n,
+            k,
+        } => {
+            (m.dtype, m.layout, m.k) = (
+                OnecatDtype::ONECAT_DTYPE_INT8,
+                OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
+                k,
+            );
+            (m, codes, scales_f16, null, 1.0, n)
+        }
     }
 }
 
@@ -673,6 +686,13 @@ pub fn try_forward_dense_linear_ex(
 ) -> Result<(bool, bool)> {
     let (nw, no) = (call.weights.len(), call.outputs.len());
     if nw == 0 || nw > 4 || no == 0 || no > 4 || call.num_tokens <= 0 {
+        return Ok((false, false));
+    }
+    if call
+        .weights
+        .iter()
+        .any(|w| matches!(w, LinearWeight::Int8Qpn8 { .. }))
+    {
         return Ok((false, false));
     }
     let [mut w_codes, mut w_scales, mut w_zeros] = [[std::ptr::null(); 4]; 3];
