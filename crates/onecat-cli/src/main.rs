@@ -469,6 +469,7 @@ async fn main() -> Result<()> {
             max_body_mb,
             max_queue_depth,
             request_timeout_s,
+            drain_timeout_s,
             lora,
             pd_prefill,
             pd_min_prompt,
@@ -621,6 +622,7 @@ async fn main() -> Result<()> {
                 max_body_bytes: max_body_mb.max(1).saturating_mul(1024 * 1024),
                 max_queue_depth: max_queue_depth.max(1),
                 request_timeout_secs: request_timeout_s.max(1),
+                drain_timeout_secs: drain_timeout_s,
                 otel_endpoint: resolved_otel_endpoint,
                 default_max_tokens: default_max_tokens.filter(|&n| n > 0),
                 default_greedy,
@@ -631,7 +633,6 @@ async fn main() -> Result<()> {
                 pd_prefill_peers: pd_prefill,
                 pd_min_prompt_tokens: pd_min_prompt,
                 audio_bridge: audio.into_bridge_config(),
-                ..onecat_serve::ServeOpsConfig::default()
             };
             let reserved_port = reserved_port.context("only stage 0 serves HTTP")?;
             onecat_serve::serve_with_ops(engine, reserved_port, ops_cfg).await

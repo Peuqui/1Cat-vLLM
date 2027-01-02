@@ -639,6 +639,9 @@ pub(crate) enum Commands {
         /// Per-request generation timeout in seconds before HTTP 504 cancellation (default: 3000).
         #[arg(long, default_value_t = 3000)]
         request_timeout_s: u64,
+        /// Seconds a stop waits for open requests before it cuts them off.
+        #[arg(long, default_value_t = onecat_serve::ops_middleware::DEFAULT_DRAIN_TIMEOUT_SECS)]
+        drain_timeout_s: u64,
         /// Preload one or more LoRA adapters at startup (`NAME=PATH`, repeatable).
         #[arg(long = "lora", value_name = "NAME=PATH")]
         lora: Vec<String>,

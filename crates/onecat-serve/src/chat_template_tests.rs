@@ -753,3 +753,37 @@ fn pycompat_methods_handle_str_and_map_and_reject_unknown_methods() {
         .unwrap_err();
     assert!(error.contains("chat template failed"), "{error}");
 }
+
+#[test]
+fn sort_tool_schema_keys_opt_in_sorts_nested_objects_without_leaking_flag() {
+    let tpl = "{{ tools | tojson }}|{{ sort_tool_schema_keys is defined }}";
+    let renderer =
+        ChatTemplateRenderer::from_template_str(Some(tpl), "", "", TemplateFamily::Qwen4).unwrap();
+    let msgs = vec![TemplateMessage::simple("user", "hi")];
+    let tools = vec![
+        json!({
+            "type": "function",
+            "function": {
+                "parameters": {"required": ["z", "a"], "properties": {"z": 1, "a": 2}},
+                "name": "zeta",
+            },
+        }),
+        json!({"type": "function", "function": {"name": "alpha"}}),
+    ];
+    let extra = json!({"sort_tool_schema_keys": true});
+    let mut opts = RenderOptions {
+        tools: Some(&tools),
+        ..RenderOptions::default()
+    };
+    assert_eq!(
+        renderer.render(&msgs, &opts).unwrap().text,
+        r#"[{"type": "function", "function": {"parameters": {"required": ["z", "a"], "properties": {"z": 1, "a": 2}}, "name": "zeta"}}, {"type": "function", "function": {"name": "alpha"}}]|False"#
+    );
+    opts.extra_kwargs = extra.as_object();
+    let ctx = renderer.build_context(&msgs, &opts);
+    assert!(ctx.get("sort_tool_schema_keys").is_none());
+    assert_eq!(
+        renderer.render(&msgs, &opts).unwrap().text,
+        r#"[{"function": {"name": "zeta", "parameters": {"properties": {"a": 2, "z": 1}, "required": ["z", "a"]}}, "type": "function"}, {"function": {"name": "alpha"}, "type": "function"}]|False"#
+    );
+}

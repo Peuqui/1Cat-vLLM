@@ -17,6 +17,7 @@ use crate::host_kv_budget::{HostKvPlan, resolve_host_kv_plan};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::plan_widths::{check_stage_widths, stage_dcp_size};
+use crate::pp_stages::{PpStagePlan, stage_cards};
 use crate::qwen4_rope::Qwen4Rope;
 use crate::scheduler_config::SchedulerPolicyConfig;
 use crate::stage_layout::StageLayout;
@@ -24,11 +25,17 @@ use crate::state_pool_budget::{
     PrefixStateBudget, estimate_prefix_state_slot_bytes, probe_safe_host_ram_bytes,
     resolve_l2_state_pool_budget,
 };
-use crate::vram_budget::{format_tight_capacity_warning, resolve_budget_and_concurrency};
+use crate::vram_budget::{
+    MIN_PLANNED_KV_BLOCKS, format_tight_capacity_warning, resolve_budget_and_concurrency,
+};
 
 pub const DEFAULT_GRAPH_BUCKETS: [usize; 10] = [1, 2, 4, 6, 8, 12, 16, 32, 64, 128];
 
+use crate::capacity::native_context_tokens;
 pub use crate::capacity::{ContextCapacityBounds, VramBudget};
+
+#[path = "plan_entry.rs"]
+mod entry;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KernelSelection {
@@ -85,110 +92,11 @@ pub struct SM70ExecutionPlan {
     pub scheduler: SchedulerPolicyConfig,
     #[serde(default)]
     pub loop_blend: LoopBlendSelection,
+    /// Layer split and KV capacity of every pipeline stage; `None` without pipeline parallelism.
+    pub pp_stages: Option<PpStagePlan>,
 }
 
 impl SM70ExecutionPlan {
-    /// Tensor-parallel width of the stage this plan was resolved for.
-    pub fn tp_size(&self) -> usize {
-        self.stage_layout.own_width()
-    }
-
-    /// Number of pipeline stages.
-    pub fn pp_size(&self) -> usize {
-        self.stage_layout.num_stages()
-    }
-
-    /// Resolves default Decode Context Parallelism (`dcp_size`) for MoE/MLA models whose
-    /// `num_key_value_heads < tp_size` (e.g. Qwen4-35B with 2 KV heads on TP=4 -> `dcp_size = 2`;
-    /// DeepSeek-V4.1 MLA on TP=4 -> `dcp_size = 4`, TP=8 dual-island -> intra-island `dcp_size = 4`;
-    /// Mistral 5 MQA-1 on TP=4 -> `dcp_size = 4`).
-    pub fn resolve_default_dcp_size(model_cfg: &ModelConfig, tp_size: usize) -> usize {
-        if matches!(
-            model_cfg.family,
-            ModelFamily::DeepseekV41 | ModelFamily::GlmLoop
-        ) && tp_size > 1
-            && tp_size.is_power_of_two()
-            && tp_size <= 8
-        {
-            return tp_size.min(4);
-        }
-        if model_cfg.family == ModelFamily::Mistral5
-            && model_cfg.num_key_value_heads == 1
-            && tp_size > 1
-            && tp_size.is_power_of_two()
-            && tp_size <= 8
-        {
-            return tp_size;
-        }
-        if matches!(
-            model_cfg.family,
-            ModelFamily::Qwen4Moe | ModelFamily::Mistral5
-        ) && model_cfg.num_experts > 0
-            && model_cfg.num_key_value_heads > 0
-            && model_cfg.num_key_value_heads < tp_size
-            && tp_size.is_multiple_of(model_cfg.num_key_value_heads)
-        {
-            let ratio = tp_size / model_cfg.num_key_value_heads;
-            if ratio.is_power_of_two() && ratio <= 8 {
-                return ratio;
-            }
-        }
-        1
-    }
-
-    /// Returns this rank's DCP shard index (`rank % dcp_size`, or `0` when DCP is disabled).
-    #[inline]
-    pub fn dcp_rank(&self, rank: usize) -> usize {
-        if self.dcp_size > 1 {
-            rank % self.dcp_size
-        } else {
-            0
-        }
-    }
-
-    /// Pure deterministic planner: resolves exact SM70 kernels and VRAM budgets from
-    /// strongly-typed config, probed GPU info, and model config.
-    ///
-    /// Keeps Decode Context Parallelism (`dcp_size > 1`) enabled by default for MoE models
-    /// whose `num_key_value_heads < tp_size` (e.g., Qwen4-35B / Qwen3.5-35B-MoE with 2 KV heads
-    /// on TP=4 -> `DCP=2`): on 4×32GB V100 at C=32, `DCP=2` boosts KV/prefix-cache capacity by
-    /// +61% (1.48M–1.71M tokens vs 916K < 1M unsharded) and halves KV HBM read traffic.
-    pub fn resolve(
-        config: &EngineConfig,
-        hw_infos: &[DeviceInfo],
-        model_cfg: &ModelConfig,
-    ) -> Result<Self> {
-        Self::resolve_with_dcp(config, hw_infos, model_cfg, model_cfg.dcp_enabled)
-    }
-
-    /// Same as [`Self::resolve`], with an explicit override for Decode Context Parallelism.
-    pub fn resolve_with_dcp(
-        config: &EngineConfig,
-        hw_infos: &[DeviceInfo],
-        model_cfg: &ModelConfig,
-        enable_dcp: bool,
-    ) -> Result<Self> {
-        Self::resolve_with_scheduler_config(
-            config,
-            hw_infos,
-            model_cfg,
-            enable_dcp,
-            SchedulerPolicyConfig::default(),
-        )
-    }
-
-    /// Resolves an execution plan with explicit DCP override and SGLang-aligned scheduler/cache policy.
-    pub fn resolve_with_scheduler_config(
-        config: &EngineConfig,
-        hw_infos: &[DeviceInfo],
-        model_cfg: &ModelConfig,
-        enable_dcp: bool,
-        scheduler: SchedulerPolicyConfig,
-    ) -> Result<Self> {
-        let backend = onecat_ops::query_backend_info()?;
-        Self::resolve_for_backend(config, hw_infos, model_cfg, enable_dcp, scheduler, &backend)
-    }
-
     /// Like `resolve_with_scheduler_config`, for the native backend library described by `backend`
     /// (the loaded library's `onecat_query_backend_info`). Every card of the process's own
     /// pipeline stage must belong to the architecture of that library.
@@ -326,7 +234,11 @@ impl SM70ExecutionPlan {
             }
             if own_cards.contains(&info.device_id) {
                 min_total_vram = min_total_vram.min(info.total_vram_bytes);
-                min_free_vram = min_free_vram.min(measured_free_vram(info)?);
+                min_free_vram = min_free_vram.min(if config.plans_by_stage(model_cfg.family) {
+                    info.total_vram_bytes
+                } else {
+                    measured_free_vram(info)?
+                });
             }
         }
         if min_clock == i32::MAX {
@@ -563,6 +475,7 @@ impl SM70ExecutionPlan {
             dcp_size,
             min_total_vram,
             min_free_vram,
+            &stage_cards(&effective, &selected_hw),
         )?;
         let resolved_max_concurrency = budget.max_concurrency;
         let resolved_prefill_chunk = budget.prefill_chunk;
@@ -572,7 +485,8 @@ impl SM70ExecutionPlan {
         }
         let vram = budget.vram;
         let prefill_lane = budget.prefill_lane;
-        if vram.num_kv_blocks < 16 {
+        let pp_stages = budget.pp_stages;
+        if vram.num_kv_blocks < MIN_PLANNED_KV_BLOCKS {
             let gib = 1024.0 * 1024.0 * 1024.0;
             let total_gib = min_total_vram as f64 / gib;
             let free_gib = min_free_vram as f64 / gib;
@@ -686,11 +600,7 @@ impl SM70ExecutionPlan {
             Vec::new()
         };
 
-        let native_ctx = if model_cfg.max_position_embeddings > 0 {
-            model_cfg.max_position_embeddings
-        } else {
-            32_768
-        };
+        let native_ctx = native_context_tokens(model_cfg);
         let effective_kv_cap_tokens = if host_kv.active_sparse_enabled() {
             host_kv.total_capacity_tokens.max(vram.kv_capacity_tokens)
         } else {
@@ -753,6 +663,7 @@ impl SM70ExecutionPlan {
             prefix_state,
             scheduler,
             loop_blend: LoopBlendSelection::Auto,
+            pp_stages,
         })
     }
 }

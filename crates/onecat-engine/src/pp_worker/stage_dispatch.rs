@@ -23,6 +23,9 @@ use super::wire::PpWireFrame;
 /// One rank's step on a stage driven through [`PipelineStage`], with the model type erased so the
 /// rank worker names no family.
 pub(super) trait TraitStageStep {
+    /// Hands the stage the communicator to the next stage once its init succeeded.
+    fn attach_send_comm(&mut self, send_comm: Option<Comm>);
+
     #[allow(clippy::too_many_arguments)]
     fn execute_step(
         &mut self,
@@ -56,6 +59,10 @@ struct TraitStage<R: PipelineStage> {
 }
 
 impl<R: PipelineStage> TraitStageStep for TraitStage<R> {
+    fn attach_send_comm(&mut self, send_comm: Option<Comm>) {
+        self.transport.attach_send_comm(send_comm);
+    }
+
     fn execute_step(
         &mut self,
         rank: usize,
@@ -121,7 +128,6 @@ pub(super) struct InitTraitStage<'a> {
     pub(super) sess: &'a Session,
     pub(super) tp_comm: Option<&'a Comm>,
     pub(super) dcp_comm: Option<Comm>,
-    pub(super) pp_send_comm: Option<Comm>,
     pub(super) config: &'a EngineConfig,
     pub(super) draft_dir: Option<&'a std::path::Path>,
     pub(super) model_cfg: &'a ModelConfig,
@@ -140,7 +146,6 @@ impl PipelineStageVisitor for InitTraitStage<'_> {
             self.sess,
             self.tp_comm,
             self.dcp_comm,
-            self.pp_send_comm,
             self.config,
             self.draft_dir,
             self.model_cfg,

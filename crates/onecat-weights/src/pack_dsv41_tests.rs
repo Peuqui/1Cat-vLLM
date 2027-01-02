@@ -402,3 +402,10 @@ fn pp3_default_partition_is_legal_14_14_12() {
         vec![14, 13, 13]
     );
 }
+
+#[test]
+fn a_stage_count_without_a_legal_default_is_refused() {
+    // Eight layers each would start the second stage at layer 8 and the third at 16, which is no cut.
+    let err = resolve_pp_partition(40, 5, None).unwrap_err().to_string();
+    assert!(err.contains("layer 16"), "{err}");
+}
