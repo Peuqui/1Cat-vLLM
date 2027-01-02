@@ -11,6 +11,7 @@ use onecat_plan::{
     ShortPromptChunking, TopologyConfig,
 };
 
+use crate::audio_args::AudioCliArgs;
 use crate::mixed_load_args::MixedLoadArgs;
 use crate::stage_args::StageArgs;
 
@@ -186,38 +187,6 @@ impl BenchPrefixMode {
     }
 }
 
-/// Optional native GPU AudioTower & external ASR/TTS bridge CLI flags for `onecat serve`.
-#[derive(Args, Debug, Clone)]
-pub(crate) struct AudioCliArgs {
-    /// Optional external ASR bridge URL for `/v1/realtime` audio transcription (OpenAI `/v1/audio/transcriptions`).
-    #[arg(long)]
-    pub(crate) audio_asr_url: Option<String>,
-    /// Optional external TTS bridge URL for `/v1/realtime` audio output (OpenAI `/v1/audio/speech`).
-    #[arg(long)]
-    pub(crate) audio_tts_url: Option<String>,
-    /// Local Whisper encoder/decoder checkpoint directory for native GPU `AudioTower`.
-    #[arg(long)]
-    pub(crate) audio_whisper_dir: Option<PathBuf>,
-    /// Local Ultravox audio-to-LLM projector checkpoint directory for native GPU `AudioTower`.
-    #[arg(long)]
-    pub(crate) audio_projector_dir: Option<PathBuf>,
-    /// CUDA device ordinal for the dedicated GPU `AudioTower` worker (default: last engine device).
-    #[arg(long)]
-    pub(crate) audio_device: Option<i32>,
-}
-
-impl AudioCliArgs {
-    pub(crate) fn into_bridge_config(self) -> onecat_serve::realtime_audio::AudioBridgeConfig {
-        onecat_serve::realtime_audio::AudioBridgeConfig {
-            asr_url: self.audio_asr_url.filter(|s| !s.trim().is_empty()),
-            tts_url: self.audio_tts_url.filter(|s| !s.trim().is_empty()),
-            whisper_dir: self.audio_whisper_dir,
-            projector_dir: self.audio_projector_dir,
-            audio_device_id: self.audio_device,
-        }
-    }
-}
-
 #[derive(Subcommand, Debug)]
 pub(crate) enum Commands {
     /// Render MiniMax-H3-Image INT8 or NVFP4 prompts as PNG files on V100 GPUs.
@@ -284,6 +253,9 @@ pub(crate) enum Commands {
         /// Unified L2 pinned CPU RAM budget in GiB for HiCache + Active Sparse Host KV (omitted: auto lazy State-Only L2; 0 disables all L2 offload).
         #[arg(long)]
         hicache_gb: Option<f32>,
+        /// Keep the first pipeline stage's token embedding in host RAM (read over UVA) instead of VRAM.
+        #[arg(long)]
+        embed_on_host: bool,
         /// Disable adaptive dynamic speculative width (force fixed-K draft steps).
         #[arg(long)]
         no_spec_dynamic: bool,
@@ -498,6 +470,9 @@ pub(crate) enum Commands {
         /// Unified L2 pinned CPU RAM budget in GiB for HiCache + Active Sparse Host KV (omitted: auto lazy State-Only L2; 0 disables all L2 offload).
         #[arg(long)]
         hicache_gb: Option<f32>,
+        /// Keep the first pipeline stage's token embedding in host RAM (read over UVA) instead of VRAM.
+        #[arg(long)]
+        embed_on_host: bool,
         /// Disable adaptive dynamic speculative width (force fixed-K for regression benchmarks).
         #[arg(long)]
         no_spec_dynamic: bool,
@@ -598,6 +573,9 @@ pub(crate) enum Commands {
         /// Unified L2 pinned CPU RAM budget in GiB for HiCache + Active Sparse Host KV (omitted: auto lazy State-Only L2; 0 disables all L2 offload).
         #[arg(long)]
         hicache_gb: Option<f32>,
+        /// Keep the first pipeline stage's token embedding in host RAM (read over UVA) instead of VRAM.
+        #[arg(long)]
+        embed_on_host: bool,
         /// Disable adaptive dynamic speculative width (default: enabled for serve).
         #[arg(long)]
         no_spec_dynamic: bool,

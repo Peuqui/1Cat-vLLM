@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::config::EngineConfig;
+use crate::host_resident::EMBED_TOKENS_TENSOR;
 use crate::model_config::{ModelConfig, ModelFamily};
 use crate::qsa_index::QsaIndexer;
 
@@ -86,6 +87,8 @@ pub(crate) struct OnecwPackProbe {
     pub(crate) vision_sidecar_bytes: u64,
     /// True when the main `rank0.1cw` pack contains active vision weights (vision enabled).
     pub(crate) has_vision_weights: bool,
+    /// Embedding table bytes in `arena_bytes`; `--embed-on-host` keeps them out of the arena.
+    pub(crate) embed_bytes: u64,
 }
 
 impl OnecwPackProbe {
@@ -164,6 +167,7 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
     let mut has_mtp_fc = false;
     let mut has_dspark_meta = false;
     let mut use_hc = false;
+    let mut embed_bytes = 0;
     // QSA projection rows and norm width by main layer.
     let mut qsa_rows = BTreeMap::<usize, usize>::new();
     let mut qsa_dims = BTreeMap::<usize, usize>::new();
@@ -216,6 +220,7 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
                 has_mtp_fc = true;
             }
             "dspark.config_meta" => has_dspark_meta = true,
+            EMBED_TOKENS_TENSOR => embed_bytes += t.nbytes,
             "hyper_connection_mixer.hc_norm.weight" => use_hc = true,
             _ => {}
         }
@@ -325,6 +330,7 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         vision_sidecar_bytes,
         has_vision_weights: (has_vision_in_manifest && vision_left_out == 0)
             || vision_sidecar_bytes > 0,
+        embed_bytes,
     })
 }
 

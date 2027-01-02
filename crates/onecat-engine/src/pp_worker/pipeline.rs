@@ -395,44 +395,6 @@ impl PpCoordinator {
         }
     }
 
-    /// Takes over or rejects the round a drain parked for `slot`; `None` when none is parked or it
-    /// is rejected. `takes` is the position, token and seed a step continues the slot with (no seed
-    /// for a pure greedy step, whose tokens do not depend on it) and `None` for a step that cannot
-    /// use a verified round (mask provider, logprobs, prefill, a reset or a released slot). The commit goes to the stages with the next frame: all accepted tokens for a
-    /// round taken over, none for a rejected one. Until this decides, the slot's round stays
-    /// uncommitted on the stages, so every step that runs or drops the slot has to call it first.
-    pub(super) fn settle_parked_round(
-        &mut self,
-        slot: i32,
-        takes: Option<(i32, i32, Option<u64>)>,
-    ) -> Option<PrefetchedVerifyResult> {
-        let index = usize::try_from(slot).ok()?;
-        let block_size = self.block_size;
-        let state = self.spec_slots.get_mut(index)?;
-        let round = state.prefetched_result.take()?;
-        let continues = takes.is_some_and(|(pos, tok, seed)| {
-            pos == round.expected_pos
-                && tok == round.expected_tok
-                && seed.is_none_or(|seed| seed == round.expected_seed)
-        });
-        if !continues {
-            self.maintenance.queue_commit(slot, VERIFY_REJECTED);
-            // The suffix index took the rejected tokens at the drain; the engine seeds a cleared slot
-            // again from the sequence's own text.
-            self.suffix_drafter.clear_slot(slot);
-            // Staged blocks past the last token the slot keeps hold nothing to copy back.
-            state.prune_unreached((round.expected_pos - 1).max(0) as usize, block_size);
-            state.pending_drafts = None;
-            return None;
-        }
-        let accepted = round.accepted_tokens.len();
-        self.maintenance.queue_commit(slot, accepted as i32 - 1);
-        self.observe_verify_round(slot, accepted, round.verify_len);
-        self.spec_rounds += 1;
-        self.spec_accepted_tokens += accepted as u64;
-        Some(round)
-    }
-
     /// Observes a completed verify round for `slot`, appends its accepted tokens to the
     /// Stage-0 suffix index, and refines the next draft when hybrid suffix hits.
     pub(super) fn finalize_verify_seq_drafts(
@@ -463,6 +425,43 @@ impl PpCoordinator {
         })
     }
 
+    /// Takes over or rejects the round a drain parked for `slot`; `None` when none is parked or it
+    /// is rejected. `takes` is the position, token and seed a step continues the slot with (no seed
+    /// for a pure greedy step, whose tokens do not depend on it) and `None` for a step that cannot
+    /// use a verified round (mask provider, logprobs, prefill, a reset or a released slot). The
+    /// commit goes to the stages with the next frame: all accepted tokens for a round taken over,
+    /// none for a rejected one. Until this decides, the slot's round stays uncommitted on the
+    /// stages, so every step that runs or drops the slot has to call it first.
+    pub(super) fn settle_parked_round(
+        &mut self,
+        slot: i32,
+        takes: Option<(i32, i32, Option<u64>)>,
+    ) -> Option<PrefetchedVerifyResult> {
+        let index = usize::try_from(slot).ok()?;
+        let block_size = self.block_size;
+        let state = self.spec_slots.get_mut(index)?;
+        let round = state.prefetched_result.take()?;
+        let continues = takes.is_some_and(|(pos, tok, seed)| {
+            pos == round.expected_pos
+                && tok == round.expected_tok
+                && seed.is_none_or(|seed| seed == round.expected_seed)
+        });
+        if !continues {
+            self.maintenance.queue_commit(slot, VERIFY_REJECTED);
+            // Staged blocks past the last token the slot keeps hold nothing to copy back.
+            state.prune_unreached((round.expected_pos - 1).max(0) as usize, block_size);
+            state.pending_drafts = None;
+            state.pending_draft_origin = DraftOrigin::DsparkOnly;
+            return None;
+        }
+        let accepted = round.accepted_tokens.len();
+        self.maintenance.queue_commit(slot, accepted as i32 - 1);
+        self.observe_verify_round(slot, accepted, round.verify_len);
+        self.spec_rounds += 1;
+        self.spec_accepted_tokens += accepted as u64;
+        Some(round)
+    }
+
     pub(super) fn drain_in_flight(&mut self) -> Result<()> {
         let verify_k_cap = self.spec_verify_k();
         while let Some(mb) = self.in_flight.pop_front() {
@@ -478,7 +477,6 @@ impl PpCoordinator {
                 let acc_cnt = (accepted_counts[s_idx] as usize).clamp(1, verify_k);
                 let acc_slice = &accepted_tokens[tok_off..tok_off + acc_cnt];
                 tok_off += acc_cnt;
-
                 let raw_drafts = draft_block_of(&new_drafts, vb, verify_k_cap - 1, s_idx);
                 let refined = self
                     .finalize_verify_seq_drafts(seq.slot, seq.pos, verify_k, acc_slice, raw_drafts);
