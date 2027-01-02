@@ -3807,6 +3807,9 @@ impl Default for OnecatMoeMxfp4ForwardDesc {
     }
 }
 
+/// Bytes of `OnecatMoeMxfp4LatentDesc::router_tickets`.
+pub const ONECAT_LATENT_TICKETS_BYTES: usize = 256;
+
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct OnecatMoeMxfp4LatentDesc {
@@ -3844,6 +3847,7 @@ pub struct OnecatMoeMxfp4LatentDesc {
     pub trellis_phase: i32,
     pub trellis_tp_rank: i32,
     pub trellis_tp_size: i32,
+    pub router_tickets: *mut c_void,
 }
 
 impl Default for OnecatMoeMxfp4LatentDesc {
@@ -3883,6 +3887,7 @@ impl Default for OnecatMoeMxfp4LatentDesc {
             trellis_phase: 0,
             trellis_tp_rank: 0,
             trellis_tp_size: 0,
+            router_tickets: std::ptr::null_mut(),
         }
     }
 }

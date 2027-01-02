@@ -472,6 +472,7 @@ pub(super) fn dispatch_work(
                 rope_pos_deltas: std::mem::take(&mut scheduled_mtp.round.rope_pos_deltas),
                 draft_sampling,
                 plain: scheduled_mtp.round.plain,
+                lora_adapter_ids: scheduled_mtp.round.lora_adapter_ids.clone(),
             };
             let dispatch = Arc::new(MtpRoundDispatch {
                 round: round_for_workers,
