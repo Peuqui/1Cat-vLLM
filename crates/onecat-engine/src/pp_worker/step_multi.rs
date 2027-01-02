@@ -136,6 +136,9 @@ impl PpCoordinator {
             };
             match reply {
                 StageStepReply::Standard { tokens, logprobs } => {
+                    if is_output_step {
+                        self.record_suffix_step_tokens(&step, &tokens);
+                    }
                     return Ok(PpStepResult {
                         accepted_per_seq: tokens.into_iter().map(|t| vec![t]).collect(),
                         logprobs: (!logprobs.is_empty()).then_some(logprobs),
@@ -256,8 +259,9 @@ impl PpCoordinator {
                     let accepted = round.accepted_tokens.len();
                     if let Some(d) = round.new_drafts {
                         let last_tok = round.accepted_tokens[accepted - 1];
-                        self.spec_slots[slot as usize].pending_drafts =
-                            Some((pos + (accepted as i32), last_tok, d));
+                        let st = &mut self.spec_slots[slot as usize];
+                        st.pending_drafts = Some((pos + (accepted as i32), last_tok, d));
+                        st.pending_draft_origin = round.new_draft_origin;
                     }
                     results[i] = round.accepted_tokens;
                     verify_lens[i] = round.verify_len;
@@ -496,14 +500,17 @@ impl PpCoordinator {
                         let next_tok = acc_slice[acc_cnt - 1];
                         let known_blocks = self.known_blocks_for_seq(&step, orig_i);
 
+                        let raw_drafts = draft_block_of(&new_drafts, vb, draft_block, s_idx);
+                        let refined = self
+                            .finalize_verify_seq_drafts(slot, pos, mb_vk, acc_slice, raw_drafts);
                         {
                             let st = &mut self.spec_slots[slot as usize];
                             st.prune_unreached((pos as usize) + acc_cnt - 1, self.block_size);
                             self.maintenance
                                 .queue_kv_copies(st.drain_ready_copies(known_blocks));
-                            if let Some(block) = draft_block_of(&new_drafts, vb, draft_block, s_idx)
-                            {
-                                st.pending_drafts = Some((next_pos, next_tok, block.to_vec()));
+                            if let Some((d, origin)) = refined {
+                                st.pending_drafts = Some((next_pos, next_tok, d));
+                                st.pending_draft_origin = origin;
                             }
                         }
 
@@ -622,6 +629,7 @@ impl PpCoordinator {
                 };
                 resets_consumed = true;
                 for (&orig_i, tok) in plain_indices.iter().zip(toks) {
+                    self.record_suffix_decode_token(&step, orig_i, tok);
                     results[orig_i] = vec![tok];
                 }
                 if let Some(sub_lps) = sub_lps {
@@ -710,6 +718,7 @@ impl PpCoordinator {
                 }
             };
             for (&orig_i, tok) in standard_indices.iter().zip(decoded) {
+                self.record_suffix_decode_token(&step, orig_i, tok);
                 results[orig_i] = vec![tok];
             }
             if let Some(sub_lps) = sub_lps {
