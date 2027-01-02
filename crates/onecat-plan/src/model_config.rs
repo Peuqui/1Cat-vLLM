@@ -89,13 +89,12 @@ impl QuantScheme {
     }
 }
 
-/// Source locations shared by ranks of one engine, never serialized into model metadata.
 #[derive(Debug, Default)]
 pub struct ModelSources {
     pub model_dir: PathBuf,
     pub pack_dir: PathBuf,
+    pub engram_graft: Option<crate::EngramGraftConfig>,
 }
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelConfig {
     #[serde(skip)]
@@ -258,6 +257,7 @@ impl ModelConfig {
         cfg.sources = Arc::new(ModelSources {
             model_dir: model_dir.to_owned(),
             pack_dir: pack_dir.to_owned(),
+            engram_graft: None,
         });
         cfg.has_dflash2 = crate::accel::pack_has_dflash2(pack_dir);
 
