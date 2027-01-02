@@ -64,7 +64,17 @@ pub(crate) fn family_aux_headroom_bytes(
             } else {
                 0
             };
-            qpn_lm.saturating_add(vision_extra).saturating_add(df_extra)
+            let graft = if model_cfg.sources.engram_graft.is_some() {
+                // Allow up to 64 draft sequences, including the anchor of each.
+                let verify = config.max_concurrency.min(64) * (mtp_steps.min(7) + 1);
+                crate::EngramGraftConfig::device_bytes(h_u64, max_tokens.max(verify as u64))
+            } else {
+                0
+            };
+            qpn_lm
+                .saturating_add(vision_extra)
+                .saturating_add(df_extra)
+                .saturating_add(graft)
         }
         _ => {
             let rdim = model_cfg.rotary_dim.max(64) as u64;
