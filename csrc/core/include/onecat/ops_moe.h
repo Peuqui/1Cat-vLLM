@@ -578,6 +578,8 @@ OnecatStatus onecat_moe_dense_softcap_forward(
 // ---- Non-Gated 2-Matrix Clamped-ReLU^2 Latent MoE (QPN MXFP4 / NVFP4) ----
 // Exact activation: a = max(limit > 0 ? limit * tanh(y / limit) : y, 0)^2.
 // Computes out[t] = sum_k expert_weights[t, k] * (W2[e] @ a(W1[e] @ x[t])).
+#define ONECAT_LATENT_TICKETS_BYTES 256
+
 typedef struct OnecatMoeMxfp4LatentDesc {
   const void* hidden_states;    // [num_tokens, hidden_size] FP16
   const void* w1_qcodes;        // QPN [E, I/32, H/16, 32] uint2 (non-gated)
@@ -613,6 +615,11 @@ typedef struct OnecatMoeMxfp4LatentDesc {
   int32_t trellis_phase;            // scale_mode=2: 0=full (TP=1), 1=W1 phase, 2=W2 phase
   int32_t trellis_tp_rank;          // scale_mode=2 phase 2: rank slice to emit
   int32_t trellis_tp_size;          // scale_mode=2 phase 2: gathered block count
+  // Optional [ONECAT_LATENT_TICKETS_BYTES], 128-byte aligned: with it one launch may choose and run
+  // the experts, of up to 128 rows. All zero before the first call, then only the library writes it.
+  // Calls that share it must not overlap, as with the workspace. NULL: the router has a launch of its
+  // own, for up to 64 rows.
+  void* router_tickets;
 } OnecatMoeMxfp4LatentDesc;
 
 OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
