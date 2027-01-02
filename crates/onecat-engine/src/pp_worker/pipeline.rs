@@ -14,6 +14,7 @@ use super::coordinator::PpCoordinator;
 use super::radix_sync::{
     StandardReassembled, plan_micro_batches, reassemble_standard_with_logprobs,
 };
+use super::suffix_draft::DraftOrigin;
 use super::wire::{
     PpStepWire, PpWireFrame, STEP_LOOP_OP_FLUSH_B, STEP_MODE_STANDARD, STEP_MODE_VERIFY_SPEC,
     StageStepReply, TAG_STEP, TAG_TOKENS, read_frame, write_frame,
@@ -369,6 +370,36 @@ impl PpCoordinator {
         }
     }
 
+    /// Observes a completed verify round for `slot`, appends its accepted tokens to the
+    /// Stage-0 suffix index, and refines the next draft block when hybrid suffix hits.
+    pub(super) fn finalize_verify_seq_drafts(
+        &mut self,
+        slot: i32,
+        anchor_pos: i32,
+        verify_k: usize,
+        acc_slice: &[i32],
+        raw_drafts: Option<&[i32]>,
+    ) -> Option<(Vec<i32>, DraftOrigin)> {
+        let used_origin = if slot >= 0 && (slot as usize) < self.spec_slots.len() {
+            std::mem::take(&mut self.spec_slots[slot as usize].in_flight_draft_origin)
+        } else {
+            DraftOrigin::DsparkOnly
+        };
+        let proposed = verify_k.saturating_sub(1);
+        let accepted = acc_slice.len().saturating_sub(1).min(proposed);
+        self.suffix_drafter
+            .observe_round(slot, used_origin, proposed, accepted);
+        if slot >= 0 && anchor_pos >= 0 {
+            self.suffix_drafter
+                .append_at(slot, (anchor_pos as usize) + 1, acc_slice);
+        }
+        raw_drafts.map(|block| {
+            let mut drafts = block.to_vec();
+            let origin = self.suffix_drafter.refine_draft(slot, &mut drafts);
+            (drafts, origin)
+        })
+    }
+
     pub(super) fn drain_in_flight(&mut self) -> Result<()> {
         let verify_k_cap = self.spec_verify_k();
         while let Some(mb) = self.in_flight.pop_front() {
@@ -391,19 +422,26 @@ impl PpCoordinator {
                 let acc_slice = &accepted_tokens[tok_off..tok_off + acc_cnt];
                 tok_off += acc_cnt;
 
-                let drafts_arr =
-                    draft_block_of(&new_drafts, vb, verify_k_cap - 1, s_idx).map(<[i32]>::to_vec);
+                let raw_drafts = draft_block_of(&new_drafts, vb, verify_k_cap - 1, s_idx);
+                let refined = self
+                    .finalize_verify_seq_drafts(seq.slot, seq.pos, verify_k, acc_slice, raw_drafts);
+                let (drafts_arr, draft_origin) = match refined {
+                    Some((d, origin)) => (Some(d), origin),
+                    None => (None, DraftOrigin::DsparkOnly),
+                };
 
                 if seq.slot >= 0 && (seq.slot as usize) < self.spec_slots.len() {
                     let st = &mut self.spec_slots[seq.slot as usize];
                     st.prune_unreached((seq.pos as usize) + acc_cnt - 1, self.block_size);
                     st.pending_drafts = None;
+                    st.pending_draft_origin = DraftOrigin::DsparkOnly;
                     st.prefetched_result = Some(PrefetchedVerifyResult {
                         expected_pos: seq.pos,
                         expected_tok: seq.tok,
                         expected_seed: seq.seed,
                         accepted_tokens: acc_slice.to_vec(),
                         new_drafts: drafts_arr,
+                        new_draft_origin: draft_origin,
                         verify_len: verify_k,
                     });
                 }
@@ -541,12 +579,11 @@ impl PpCoordinator {
             let pos = spec.pos;
             let tok = spec.tok;
             let known_blocks = spec.known_blocks;
-            let (_, _, drafts) = self.spec_slots[slot as usize]
-                .pending_drafts
-                .take()
-                .ok_or_else(|| {
-                    anyhow::anyhow!("missing pending_drafts for PP verify spec slot {slot}")
-                })?;
+            let st = &mut self.spec_slots[slot as usize];
+            let (_, _, drafts) = st.pending_drafts.take().ok_or_else(|| {
+                anyhow::anyhow!("missing pending_drafts for PP verify spec slot {slot}")
+            })?;
+            st.in_flight_draft_origin = std::mem::take(&mut st.pending_draft_origin);
             token_ids.push(tok);
             positions.push(pos);
             for (j, &draft) in drafts.iter().enumerate().take(draft_k) {
