@@ -6,7 +6,6 @@ use onecat_models::{PP_ASYNC_MAX_TOKENS, SpecProfile};
 
 use super::suffix_draft::DraftOrigin;
 use crate::scheduler::VerifyWidthPolicy;
-
 use super::wire::{PpWireFrame, STEP_MODE_BASE_MASK, STEP_MODE_VERIFY_SPEC, VERIFY_GRAPH_KEY_BASE};
 
 /// The draft block of sequence `seq` out of the `batch * block` drafts a reply carries, or `None`
