@@ -22,15 +22,16 @@ inline constexpr int32_t kRowInvariantMoeStep = 256;
 constexpr bool moe_row_invariant_shape(int32_t tokens, int32_t top_k,
                                        int32_t hidden, int32_t inter) {
   return tokens >= 1 && tokens <= kRowInvariantMaxRows && top_k >= 1 &&
-         top_k <= kRowInvariantMaxTopK && hidden % kRowInvariantMoeStep == 0 &&
+         top_k <= kRowInvariantMaxTopK && hidden > 0 && inter > 0 &&
+         hidden % kRowInvariantMoeStep == 0 &&
          inter % kRowInvariantMoeStep == 0;
 }
 
 // `block_n`, `block_k`: the effective block sizes (the descriptor's 0 is 128).
 constexpr bool fp8_row_invariant_shape(int32_t m, int32_t n, int32_t k,
                                        int32_t block_n, int32_t block_k) {
-  return m >= 1 && m <= kRowInvariantMaxRows && n % 32 == 0 && k % 64 == 0 &&
-         block_n % 32 == 0 &&
+  return m >= 1 && m <= kRowInvariantMaxRows && n > 0 && k > 0 &&
+         n % 32 == 0 && k % 64 == 0 && block_n > 0 && block_n % 32 == 0 &&
          (block_k == 16 || block_k == 32 || block_k == 64 || block_k == 128);
 }
 
@@ -96,6 +97,10 @@ inline OnecatStatus check_row_invariant_dense(
   if (d.a_fp16 == nullptr || d.w_codes[0] == nullptr || d.w_scales == nullptr ||
       d.w_scales[0] == nullptr || d.outputs[0] == nullptr) {
     set_last_error("%s: null a_fp16, weight, scales or output", entry);
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (d.fuse_silu_mul && (d.w_n_list[0] & 1) != 0) {
+    set_last_error("%s: SiLU-Mul requires an even weight n", entry);
     return ONECAT_ERR_INVALID_ARG;
   }
   const int32_t out_n = d.fuse_silu_mul ? d.w_n_list[0] / 2 : d.w_n_list[0];
