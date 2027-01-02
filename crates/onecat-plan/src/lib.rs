@@ -16,6 +16,7 @@ mod draft_row_fp16_tests;
 mod drafter_scratch;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixtures;
+pub mod gdp_rounds;
 mod generic_budget;
 mod glimmer_budget;
 mod glm_budget;
