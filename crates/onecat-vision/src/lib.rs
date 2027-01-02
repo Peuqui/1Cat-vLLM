@@ -29,17 +29,23 @@ mod preprocess_decode;
 pub mod preprocess_pad;
 mod preprocess_video;
 pub mod tower;
+mod tower_blocks;
 mod tower_fetch;
 mod tower_split;
 mod tower_types;
 mod whisper_decoder;
 mod whisper_decoder_load;
+mod workspace;
 
 #[cfg(test)]
 mod sdpa_select_tests;
+#[cfg(test)]
+mod tower_workspace_tests;
+#[cfg(test)]
+mod vision_linear_tests;
 
 /// The ViT batcher can split between items, never inside a single image or video.
-pub const MAX_VIT_SUBBATCH_MERGED_TOKENS: usize = 4096;
+pub const MAX_VIT_SUBBATCH_MERGED_TOKENS: usize = onecat_plan::VISION_BATCH_MERGED_TOKENS;
 
 pub use arch::{ResizeMode, VisionAdapterConfig, VisionArch};
 pub use audio::{
@@ -76,10 +82,12 @@ pub use preprocess::{
 };
 pub use preprocess_pad::{PadResizeConfig, PadResizePlan, plan_pad_resize, render_pad_canvas};
 pub use tower::{
-    VisionBlockWeights, VisionLayerNormWeights, VisionLinear, VisionMlpWeights, VisionTower,
-    VisionTowerConfig, VisionTowerWeights, VisionWorkspace,
+    VISION_ROWS_PER_CHUNK, VISION_ROWS_UNCHUNKED, VisionBlockWeights, VisionGatedMerger,
+    VisionLayerNormWeights, VisionLinear, VisionMlpWeights, VisionProjector, VisionQkNormWeights,
+    VisionTower, VisionTowerConfig, VisionTowerWeights,
 };
 pub use tower_fetch::is_tower_block_tensor;
+pub use workspace::{EncodeTarget, VisionBufferViews, VisionWorkspace};
 pub mod h3_image;
 pub mod h3_video;
 
