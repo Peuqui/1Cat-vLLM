@@ -3,6 +3,7 @@
 // 1Cat-vLLM 2.3.1 — Looped PP4 Stage Init, CUDA Graph Capture & Step Execution.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
@@ -258,6 +259,14 @@ fn capture_looped_passes(
     Ok(())
 }
 
+/// A looped stage as one rank has loaded it, before the barrier of its ranks.
+type PreparedStage = (
+    Box<dyn LoopedPpStage>,
+    LoadTimings,
+    Range<usize>,
+    OnecatStream,
+);
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn looped_stage_rank_init(
     rank: usize,
@@ -278,7 +287,7 @@ pub(super) fn looped_stage_rank_init(
     StageSamplerBufs,
     StageRankInit,
 )> {
-    let prep_res = (|| -> Result<(Box<dyn LoopedPpStage>, LoadTimings, OnecatStream)> {
+    let prep_res = (|| -> Result<PreparedStage> {
         sess.bind_thread()?;
         onecat_ops::linear::load_gemm_code(sess, sess.compute_stream())?;
         let load_opts = LoadOptions {
@@ -300,6 +309,7 @@ pub(super) fn looped_stage_rank_init(
         )?;
         drop(_evictor);
         let timings = arena.timings.clone();
+        let layers = arena.layer_range()?;
 
         let pp_loop_peer = if config.pp_stage() == 2 { 1 } else { 0 };
         let pp_cfg = LoopedPpConfig {
@@ -320,7 +330,7 @@ pub(super) fn looped_stage_rank_init(
         if runner.stage_info().is_last_stage {
             preinit_sparse_state_tls(sess, world_size, model_cfg.vocab_size)?;
         }
-        Ok((runner, timings, stream))
+        Ok((runner, timings, layers, stream))
     })();
     if prep_res.is_err() {
         graph_abort.store(true, Ordering::Release);
@@ -334,7 +344,7 @@ pub(super) fn looped_stage_rank_init(
             anyhow::anyhow!("peer TP rank failed during looped PP stage init")
         }));
     }
-    let (mut runner, timings, stream) = prep_res?;
+    let (mut runner, timings, layers, stream) = prep_res?;
 
     let graph_cache = GraphCache::new(sess)?;
     let max_batch = plan
@@ -574,6 +584,7 @@ pub(super) fn looped_stage_rank_init(
         usable_gdn_slots: runner.usable_gdn_slots(),
         num_prefix_slots: runner.num_gdn_prefix_slots(),
         l2_state_slots: 0,
+        layers,
         graph_max_kv_len: runner.graph_max_kv_len(),
         recv_ring_info,
         pd_kv_view: None,
@@ -712,83 +723,5 @@ pub(super) fn finish_looped_stage3_standard(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn looped_pp_verify_k_ramp_and_tail_breakpoints() {
-        let profile = looped_spec_profile().expect("valid profile");
-        let verify_k = |batch, dynamic| profile.draft_width(batch, dynamic) + 1;
-        let cases: &[(usize, usize)] = &[
-            (1, 6),
-            (2, 6),
-            (3, 6),
-            (4, 6),
-            (5, 4),
-            (6, 4),
-            (7, 4),
-            (8, 4),
-            (9, 4),
-            (11, 4),
-            (12, 3),
-            (15, 3),
-            (16, 3),
-            (32, 3),
-            (64, 2),
-        ];
-        for &(c, exp_vk) in cases {
-            assert_eq!(verify_k(c, true), exp_vk, "C={c}");
-            assert_eq!(verify_k(c, false), DSPARK_VERIFY_K, "C={c} fixed");
-        }
-    }
-
-    #[test]
-    fn looped_stages_keep_the_verify_graphs_of_dspark_and_their_own_stop_tokens() {
-        let looped = looped_spec_profile().expect("valid profile");
-        let dspark = dspark_spec_profile().expect("valid profile");
-        for dynamic in [false, true] {
-            assert_eq!(
-                looped.capture_shapes(dynamic),
-                dspark.capture_shapes(dynamic)
-            );
-        }
-        for token in [154820, 154827, 154829] {
-            assert!(looped.is_stop_token(token) && !dspark.is_stop_token(token));
-        }
-        for token in [1, 128805] {
-            assert!(dspark.is_stop_token(token) && !looped.is_stop_token(token));
-        }
-    }
-
-    #[test]
-    fn spec_draft_capture_order_prioritizes_small_vb_active_dk() {
-        let raw = vec![
-            (1, 6),
-            (2, 6),
-            (4, 6),
-            (5, 6),
-            (8, 6),
-            (8, 4),
-            (16, 6),
-            (16, 3),
-            (1, 5),
-            (2, 4),
-            (4, 3),
-            (6, 4),
-            (8, 3),
-        ];
-        let ordered = order_spec_draft_capture_shapes(&raw);
-        let first_high = ordered
-            .iter()
-            .position(|&(vb, _)| vb > 4)
-            .unwrap_or(ordered.len());
-        assert_eq!(first_high, 6);
-        assert_eq!(&ordered[..5], &[(1, 6), (2, 6), (4, 6), (2, 4), (4, 3)]);
-        assert_eq!(ordered[5], (1, 5));
-        assert_eq!(ordered[6], (5, 6));
-        let pos = |shape: (usize, usize)| ordered.iter().position(|&s| s == shape);
-        assert!(matches!((pos((8, 4)), pos((8, 6))), (Some(a), Some(b)) if a < b));
-        assert!(matches!((pos((8, 3)), pos((8, 6))), (Some(a), Some(b)) if a < b));
-        assert!(matches!((pos((16, 3)), pos((16, 6))), (Some(a), Some(b)) if a < b));
-    }
-}
+#[path = "looped_pp_step_tests.rs"]
+mod tests;

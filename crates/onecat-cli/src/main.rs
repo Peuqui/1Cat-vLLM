@@ -14,6 +14,8 @@ mod engram_args;
 mod engram_cmd;
 mod image;
 mod mixed_load_args;
+#[cfg(test)]
+mod pack_split_tests;
 mod preflight;
 mod stage_args;
 mod verify_ci;
@@ -34,8 +36,8 @@ use tracing_subscriber::EnvFilter;
 use crate::audit_ptx::{AuditPtxArgs, run_audit_ptx};
 use crate::bench::{BenchOptions, run_bench};
 use crate::cache_cmd::{
-    PackCliArgs, PackOverlayArgs, resolve_auto_tp, resolve_model_and_pack, resolve_mtp_steps,
-    run_cache_clear, run_cache_ls, run_pack, run_rebalance_pp,
+    PackCliArgs, PackOverlayArgs, bind_layout_to_pack, resolve_auto_tp, resolve_model_and_pack,
+    resolve_mtp_steps, run_cache_clear, run_cache_ls, run_pack, run_rebalance_pp,
 };
 use crate::cli_args::{
     CacheAction, Cli, Commands, parse_lora_spec, resolve_bench_max_concurrency,
@@ -350,7 +352,12 @@ async fn main() -> Result<()> {
                 overlays: &overlays,
             })?;
             let defaults = EngineConfig::default();
-            if pre.existing_pack_dir.as_os_str().is_empty() && layout.own_stage() == 0 {
+            // Without a pack stage 0 plans before it packs: the plan is the check that the run
+            // fits. A family whose stages recount plans in every stage, because its split is what
+            // the pack of the stage is cut by.
+            let recounts = pre.model_cfg.family.capabilities().pp_stage_recounts_kv;
+            let plans_first = layout.own_stage() == 0 || recounts;
+            let layer_split = if pre.existing_pack_dir.as_os_str().is_empty() && plans_first {
                 let pre_cfg = EngineConfig {
                     stage_layout: layout.clone(),
                     devices: devices.clone(),
@@ -379,8 +386,11 @@ async fn main() -> Result<()> {
                     &hw,
                     sched_policy.clone(),
                     &query_backend_info()?,
-                )?;
-            }
+                )?
+                .pack_layer_split(&pre.model_cfg)?
+            } else {
+                None
+            };
             let (effective_model_dir, resolved_pack, effective_served_name) =
                 resolve_model_and_pack(
                     &model,
@@ -388,10 +398,13 @@ async fn main() -> Result<()> {
                     cache_dir.as_deref(),
                     None,
                     &layout,
+                    layer_split,
                     overlays,
                 )?;
+            let layout = bind_layout_to_pack(layout, &resolved_pack, &pre.model_cfg)?;
             let cfg = EngineConfig {
-                mtp_steps: resolve_mtp_steps(mtp_steps, &resolved_pack, defaults.mtp_steps)?,
+                mtp_steps: resolve_mtp_steps(mtp_steps, &resolved_pack, pre.default_mtp_steps())?,
+                drafter_manifest: pre.drafter_manifest.clone(),
                 model_path: effective_model_dir,
                 pack_dir: resolved_pack,
                 served_name: effective_served_name,
@@ -533,7 +546,12 @@ async fn main() -> Result<()> {
             })?;
             let resolved_max_concurrency = resolve_explicit_or_auto_concurrency(max_concurrency)?;
             let defaults = EngineConfig::default();
-            if pre.existing_pack_dir.as_os_str().is_empty() && layout.own_stage() == 0 {
+            // Without a pack stage 0 plans before it packs: the plan is the check that the run
+            // fits. A family whose stages recount plans in every stage, because its split is what
+            // the pack of the stage is cut by.
+            let recounts = pre.model_cfg.family.capabilities().pp_stage_recounts_kv;
+            let plans_first = layout.own_stage() == 0 || recounts;
+            let layer_split = if pre.existing_pack_dir.as_os_str().is_empty() && plans_first {
                 let pre_cfg = EngineConfig {
                     stage_layout: layout.clone(),
                     devices: devices.clone(),
@@ -563,8 +581,11 @@ async fn main() -> Result<()> {
                     &hw,
                     sched_policy.clone(),
                     &query_backend_info()?,
-                )?;
-            }
+                )?
+                .pack_layer_split(&pre.model_cfg)?
+            } else {
+                None
+            };
             let (effective_model_dir, resolved_pack, effective_served_name) =
                 resolve_model_and_pack(
                     &model,
@@ -572,10 +593,13 @@ async fn main() -> Result<()> {
                     cache_dir.as_deref(),
                     served_name,
                     &layout,
+                    layer_split,
                     overlays,
                 )?;
+            let layout = bind_layout_to_pack(layout, &resolved_pack, &pre.model_cfg)?;
             let cfg = EngineConfig {
-                mtp_steps: resolve_mtp_steps(mtp_steps, &resolved_pack, defaults.mtp_steps)?,
+                mtp_steps: resolve_mtp_steps(mtp_steps, &resolved_pack, pre.default_mtp_steps())?,
+                drafter_manifest: pre.drafter_manifest.clone(),
                 model_path: effective_model_dir,
                 pack_dir: resolved_pack,
                 served_name: effective_served_name,

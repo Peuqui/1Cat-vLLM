@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use crate::drafter_scratch::{DRAFT_WORKSPACE_BUFFER, DrafterScratchSlots, GLM_PHASE_DRAFT};
 use crate::glm_scratch::{
     GLM_PHASE_DENSE, GLM_PHASE_EMBED, GLM_PHASE_HEAD, GLM_PHASE_KDA, GLM_PHASE_MLA, GLM_PHASE_MOE,
     GlmStageScratchBytes, KDA_CHUNK_BUFFER, KdaScratchSlots, MlaScratchSlots, MlpScratchSlots,
@@ -33,6 +34,7 @@ pub(crate) struct PhaseSlots {
     pub(crate) dense_workspace: ScratchSlot,
     pub(crate) moe: MoeScratchSlots,
     pub(crate) head_workspace: ScratchSlot,
+    pub(crate) drafter: DrafterScratchSlots,
     pub(crate) embedded: ScratchSlot,
 }
 
@@ -68,6 +70,9 @@ pub(crate) fn place_phases(
         bytes.head_workspace,
         ScratchSteps::ALL,
     );
+    let drafter = bytes
+        .drafter
+        .place(&mut |name, size, steps| place(GLM_PHASE_DRAFT, name, size, steps));
     let embedded = place(
         GLM_PHASE_EMBED,
         "embedded",
@@ -81,6 +86,7 @@ pub(crate) fn place_phases(
         dense_workspace,
         moe,
         head_workspace,
+        drafter,
         embedded,
     }
 }
@@ -88,7 +94,8 @@ pub(crate) fn place_phases(
 /// The buffers that take the largest hole of the arena instead of a place of their own size
 /// (`PhasedScratch::place_in_hole`), by name: a kernel workspace whose size only trades memory for
 /// launches. `bytes` of such a request is the least it needs.
-pub(crate) const HOLE_BUFFERS: [&str; 2] = [KDA_CHUNK_BUFFER, "head.workspace"];
+pub(crate) const HOLE_BUFFERS: [&str; 3] =
+    [KDA_CHUNK_BUFFER, "head.workspace", DRAFT_WORKSPACE_BUFFER];
 
 /// The phase buffers of a stage as requests: those of a fixed size, which `packing_order` orders,
 /// and the hole buffers, which are placed after them and so move none of them.

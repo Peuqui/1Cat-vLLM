@@ -28,9 +28,11 @@ use crate::glm_tp::GlmTpDims;
 use crate::model_config::{LayerKind, ModelConfig};
 use crate::nvfp4_scales::GLM_EXPERT_SCALES;
 use crate::plan::EMBED_TOKENS_TENSOR;
+use crate::pp_stages::StageShare;
 use crate::quantized_layers::{
     FP8_BLOCK, LM_HEAD_MODULE, LinearFormat, MXFP8_BLOCK_K, TEXT_MODEL_PREFIX,
 };
+use crate::stage_layout::StageLayout;
 use crate::tp_split::TpSplit;
 
 /// Alignment of every tensor in the `.1cw` arena, in bytes (the writer pads each tensor to it).
@@ -469,6 +471,78 @@ pub fn glm_head_tensors(cfg: &ModelConfig, tp: &GlmTpDims) -> Result<Vec<GlmPack
         TpSplit::Rows,
     )?;
     Ok(t.out)
+}
+
+/// Arena bytes of every layer, the embedding and the head of a GLM-5.3 model on one rank of a stage
+/// of `tp.width()` cards, sized once so the stage planner can price thousands of candidate splits
+/// without re-listing tensors. It also carries the dimensions of its rank (`tp`), which the state
+/// and scratch formulas of the same stage follow.
+#[derive(Debug, Clone)]
+pub(crate) struct GlmWeightLayout {
+    tp: GlmTpDims,
+    layers: Vec<u64>,
+    /// Per layer what `ModelConfig::glm_dense_mlp` says, read once here where it can fail.
+    dense_mlp: Vec<bool>,
+    embedding: u64,
+    head: u64,
+}
+
+impl GlmWeightLayout {
+    pub(crate) fn new(cfg: &ModelConfig, width: usize) -> Result<Self> {
+        let tp = GlmTpDims::new(cfg, width)?;
+        let layers = (0..cfg.num_hidden_layers)
+            .map(|layer| Ok(glm_arena_bytes(&glm_layer_tensors(cfg, &tp, layer)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let dense_mlp = (0..cfg.num_hidden_layers)
+            .map(|layer| cfg.glm_dense_mlp(layer))
+            .collect::<Result<Vec<_>>>()?;
+        let head = glm_arena_bytes(&glm_head_tensors(cfg, &tp)?);
+        Ok(Self {
+            tp,
+            layers,
+            dense_mlp,
+            embedding: glm_arena_bytes(&[glm_embedding_tensor(cfg)]),
+            head,
+        })
+    }
+
+    /// Which layers of the stage have a dense feed-forward block (one flag per layer).
+    pub(crate) fn stage_dense_mlp(&self, share: StageShare) -> &[bool] {
+        &self.dense_mlp[share.first_layer..share.first_layer + share.num_layers]
+    }
+
+    /// The layout of every stage of `layout`, in stage order; a stage the model cannot divide into
+    /// its width is an error naming the stage.
+    pub(crate) fn per_stage(cfg: &ModelConfig, layout: &StageLayout) -> Result<Vec<Self>> {
+        layout
+            .widths()
+            .iter()
+            .enumerate()
+            .map(|(stage, &width)| {
+                Self::new(cfg, width).map_err(|err| anyhow!("pipeline stage {stage}: {err}"))
+            })
+            .collect()
+    }
+
+    /// The dimensions of one rank of this stage.
+    pub(crate) fn tp(&self) -> &GlmTpDims {
+        &self.tp
+    }
+
+    /// Bytes of the stage's weights on its card. The embedding of the first stage is not counted
+    /// with `embed_on_host`: it stays in host memory.
+    pub(crate) fn stage_vram_bytes(&self, share: StageShare, embed_on_host: bool) -> u64 {
+        let layers: u64 = self.layers[share.first_layer..share.first_layer + share.num_layers]
+            .iter()
+            .sum();
+        let embedding = if share.is_first && !embed_on_host {
+            self.embedding
+        } else {
+            0
+        };
+        let head = if share.is_last { self.head } else { 0 };
+        layers + embedding + head
+    }
 }
 
 #[cfg(test)]

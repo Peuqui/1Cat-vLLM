@@ -6,6 +6,42 @@ use std::path::{Path, PathBuf};
 
 use tracing::{info, warn};
 
+use crate::glm_weights::GLM5_DRAFTER_SIDECAR;
+
+/// Directory of the drafter pack of a GLM-5.3 target pack: `ONECAT_DSPARK_DIR` when it holds one,
+/// else the flat sidecar `dflash2` inside `pack_dir` or beside it. Without a pack directory only
+/// `ONECAT_DSPARK_DIR` counts: a relative path would name whatever the working directory holds.
+pub(super) fn locate_glm_draft_dir(pack_dir: &Path) -> Option<PathBuf> {
+    let explicit = std::env::var_os("ONECAT_DSPARK_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    locate_glm_draft_dir_with(pack_dir, explicit)
+}
+
+/// [`locate_glm_draft_dir`] with the explicit directory given instead of read from the environment.
+pub(super) fn locate_glm_draft_dir_with(
+    pack_dir: &Path,
+    explicit: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let holds_pack = |dir: &Path| dir.join("rank0.1cw").is_file();
+    if let Some(dir) = explicit {
+        if holds_pack(&dir) {
+            return Some(dir);
+        }
+        warn!(
+            dir = %dir.display(),
+            "ONECAT_DSPARK_DIR holds no drafter pack; falling back to relative drafter paths"
+        );
+    }
+    if pack_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let beside = pack_dir.parent().map(|p| p.join(GLM5_DRAFTER_SIDECAR));
+    std::iter::once(pack_dir.join(GLM5_DRAFTER_SIDECAR))
+        .chain(beside)
+        .find(|dir| holds_pack(dir))
+}
+
 /// The directory with the `rank0.1cw` of a drafter pack given as `dir`: `dir` itself, a nested
 /// `stage0/` or a paired `dsv41_dspark/` (#2016).
 fn draft_pack_in(dir: &Path) -> Option<PathBuf> {
