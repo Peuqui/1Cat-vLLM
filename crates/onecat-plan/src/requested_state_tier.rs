@@ -11,13 +11,14 @@
 use anyhow::{Context, Result, bail};
 use tracing::info;
 
+use crate::capacity::VramBudget;
 use crate::config::EngineConfig;
 use crate::glm_budget::kda_slot_bytes;
 use crate::glm_tp::GlmTpDims;
 use crate::model_config::{LayerKind, ModelConfig};
 use crate::pp_stages::PpStagePlan;
 use crate::spec_drafter::DrafterPlan;
-use crate::state_pool_budget::{HostRamReading, MAX_L2_HOST_STATE_SLOTS};
+use crate::state_pool_budget::{HostRamReading, MAX_L2_HOST_STATE_SLOTS, PrefixStateBudget};
 
 const MIB: f64 = 1024.0 * 1024.0;
 
@@ -158,6 +159,25 @@ pub(crate) fn requested_state_pool(
         );
     }
     Ok((slots, slots as u64 * own))
+}
+
+/// The snapshot slots on the cards are what the requested context leaves, so both are logged.
+pub(crate) fn log_snapshot_slots(
+    config: &EngineConfig,
+    max_context: usize,
+    prefix_state: &PrefixStateBudget,
+    vram: &VramBudget,
+) {
+    if prefix_state.l1_gpu_slots == 0 {
+        return;
+    }
+    info!(
+        max_context,
+        requested_max_context = config.max_context,
+        snapshot_slots = prefix_state.l1_gpu_slots,
+        kv_blocks = vram.num_kv_blocks,
+        "prefix cache: snapshot slots planned after the requested context"
+    );
 }
 
 #[cfg(test)]
