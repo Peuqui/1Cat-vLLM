@@ -102,6 +102,7 @@ fn refresh_args(model: PathBuf, out: PathBuf) -> PackCliArgs {
         embed_from: None,
         mmproj: None,
         qpn2: false,
+        int8_qpn8: false,
         dedup_replicated: true,
         shard_embed: false,
         refresh_tokenizer: true,
