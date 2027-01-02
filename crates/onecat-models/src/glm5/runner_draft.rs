@@ -312,6 +312,7 @@ impl Glm5Draft {
             rope_pos_deltas: vec![0],
             draft_sampling: Vec::new(),
             plain: false,
+            lora_adapter_ids: Vec::new(),
         };
         let layout = self.engine.prepare_draft_round(
             sess,
