@@ -18,6 +18,7 @@ mod hf_attn;
 mod hf_fp8;
 mod hf_linear;
 mod layer_range;
+mod linear_weight;
 pub mod loader;
 mod loader_io;
 mod loader_pages;
@@ -35,8 +36,10 @@ pub mod pack_glm_loop;
 mod pack_glm_loop_layers;
 pub mod pack_inkling2;
 pub mod pack_mistral5;
+mod pack_mistral5_gdp;
 mod pack_mistral5_layers;
 mod pack_mistral5_moe;
+mod pack_mistral5_trellis;
 mod pack_mistral5_vision;
 pub mod pack_muse_glimmer;
 pub mod pack_muse_glimmer_vision;
@@ -82,6 +85,7 @@ pub use gguf_pack::{
     pack_gguf_to_onecw_with_sidecars, refresh_gguf_tokenizer_in_pack, synthesize_gguf_config_json,
     synthesize_gguf_tokenizer_json,
 };
+pub use linear_weight::{LinearWeight, fp8_scale_offset};
 pub use loader::{
     LoadOptions, LoadTimings, LoadedTensor, WeightArena, resolve_local_ple_sidecar_path,
     validate_local_ple_sidecar,

@@ -7,6 +7,7 @@ pub mod dcp;
 pub mod dcp_block_copy;
 pub mod dense_ops;
 pub mod dflash2;
+pub mod draft_tree;
 pub mod embed_pool;
 pub mod gdn_pool;
 pub mod graph_runner;
@@ -101,7 +102,7 @@ use onecat_ops::{
 use onecat_plan::{AccelerationProfile, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
 
-use crate::LinearWeight;
+use onecat_weights::LinearWeight;
 
 /// Shared immutable rank/plan context carried by model runners.
 #[derive(Debug, Clone)]

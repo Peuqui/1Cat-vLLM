@@ -8,9 +8,9 @@ use anyhow::Result;
 use onecat_ops::{DeviceBuffer, DevicePtr, OnecatStream, Session};
 use onecat_weights::{MuseGlimmerPackMeta, WeightArena};
 
-use crate::LinearWeight;
 use crate::blocks::PagedKvArena;
 use crate::blocks::dflash2::DFlash2Rope;
+use onecat_weights::LinearWeight;
 
 /// Returns concurrency-aware Track B (`--spec-dynamic`) speculative draft widths (sorted
 /// descending) for a given decode batch bucket:
@@ -41,6 +41,10 @@ pub fn muse_glimmer_spec_widths_for_bucket(max_k: usize, bucket_size: usize) -> 
         k => vec![k, (k / 2).max(1), 1],
     }
 }
+
+/// Up to this many sequences a round over trees of drafts always checks as many as there are. How far
+/// a wide tree gets says little about a narrow one, so the scheduler would take too few.
+pub(super) const WHOLE_TREES: usize = 2;
 
 /// Device weight pointers for one Muse-Glimmer 1.5 decoder layer.
 pub(super) struct MuseGlimmerLayerWeights {
@@ -101,6 +105,8 @@ pub(super) struct StepPtrs {
     /// sliding layers when the ring is on; null otherwise.
     pub(super) swa_slot_mapping: DevicePtr,
     pub(super) swa_block_table: DevicePtr,
+    /// What each row sees of its own sequence's rows if they are a tree of drafts; null: all before it.
+    pub(super) row_sees: DevicePtr,
 }
 
 /// Pre-allocated activation and workspace scratch buffers (zero runtime `cudaMalloc`).

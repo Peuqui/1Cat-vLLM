@@ -21,6 +21,7 @@ pub mod runtime;
 pub mod spec;
 pub mod ssm;
 pub mod tensor;
+pub mod view;
 pub mod vision;
 
 pub use comm::{AsyncAllReduceToken, DirectPushMailbox, P2pLlHandle};
@@ -28,6 +29,7 @@ pub use host::{HostMutPtr, HostPtr, MmapReadOnly};
 pub use linear::Nvfp4CacheMode;
 pub use mem::{DeviceMutPtr, DevicePtr, PinnedBuf};
 pub use norm_hc::HcPeerPool;
+pub use view::DeviceView;
 
 pub use runtime::{
     AbortCoord, BackendInfo, Comm, CompiledBackendInfo, CompiledCreateParams, CompiledDpBatch,
@@ -78,11 +80,12 @@ pub use onecat_sys::ffi::{
     OnecatGemmFp16StridedBatchedDesc, OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc,
     OnecatGemmNvfp4Desc, OnecatGemmWna16Desc, OnecatGgmlType, OnecatHadamard128Desc,
     OnecatHc1HopDesc, OnecatHcCollapseExpandDesc, OnecatHcCombineDesc, OnecatHcMixesDesc,
-    OnecatHcNormDesc, OnecatHcPack1HopDesc, OnecatHcPeerReduceDesc, OnecatHcPeerUpMixDesc,
-    OnecatHcTransitionDesc, OnecatKdaChunkDesc, OnecatKdaRecurrentDesc, OnecatKvBlockTransferDesc,
-    OnecatKvClipNormWriteDesc, OnecatKvCodec, OnecatLayerNormDesc, OnecatLmHeadQpnDesc,
-    OnecatLocalTopkDesc, OnecatLogitSoftcapDesc, OnecatLoopControllerDesc, OnecatLoraBgmvDesc,
-    OnecatMgvNormDesc, OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc,
+    OnecatHcNormDesc, OnecatHcPack1HopDesc, OnecatHcPeerExchangeDesc, OnecatHcPeerReduceDesc,
+    OnecatHcPeerUpMixDesc, OnecatHcTransitionDesc, OnecatKdaChunkDesc, OnecatKdaRecurrentDesc,
+    OnecatKvBlockTransferDesc, OnecatKvClipNormWriteDesc, OnecatKvCodec, OnecatKvMoveDesc,
+    OnecatKvMoveLayer, OnecatLayerNormDesc, OnecatLmHeadQpnDesc, OnecatLocalTopkDesc,
+    OnecatLogitSoftcapDesc, OnecatLoopControllerDesc, OnecatLoraBgmvDesc, OnecatMgvNormDesc,
+    OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc,
     OnecatMlaDcpLatent576AttnDesc, OnecatMlaDcpTopkCoalDesc, OnecatMlaIdxHadamardPrepDesc,
     OnecatMlaIdxWkWprojDesc, OnecatMlaIndexInt8Desc, OnecatMlaIndexPartialDesc,
     OnecatMlaIndexerDesc, OnecatMlaLatent576PrepDesc, OnecatMlaLatentInt8Desc, OnecatMlaPrepDesc,
@@ -110,11 +113,12 @@ pub use onecat_sys::ffi::{
     OnecatSpecDraftAttnDesc, OnecatSpecDraftPrepDesc, OnecatSpecGateUpSiluDesc,
     OnecatSpecGemmWmmaDesc, OnecatSpecGroupedConvDesc, OnecatSpecMarkovDesc,
     OnecatSpecMixRmsNormDesc, OnecatSpecPagedGqaDesc, OnecatSpecRejectionTopkDesc,
-    OnecatSpecRmsNormResDesc, OnecatSpecRnnMarkovDesc, OnecatSpecSelectorDesc, OnecatSplit4WayDesc,
-    OnecatStatus, OnecatStream, OnecatTemporalGnSiluDesc, OnecatTieredKvLayerDesc,
-    OnecatTieredKvPackDesc, OnecatTieredKvResolveDesc, OnecatTieredKvWriteDesc,
-    OnecatTpMergeSampleDesc, OnecatVisionLayerNormDesc, OnecatVisionPatchifyDesc,
-    OnecatVisionRope2dDesc, OnecatVisionSdpaDesc, OnecatVisionSpatialMergeDesc, OnecatWideResDesc,
+    OnecatSpecRmsNormResDesc, OnecatSpecRnnMarkovDesc, OnecatSpecSelectorDesc, OnecatSpecTreeDesc,
+    OnecatSpecTreeRowsDesc, OnecatSplit4WayDesc, OnecatStatus, OnecatStream,
+    OnecatTemporalGnSiluDesc, OnecatTieredKvLayerDesc, OnecatTieredKvPackDesc,
+    OnecatTieredKvResolveDesc, OnecatTieredKvWriteDesc, OnecatTpMergeSampleDesc,
+    OnecatVisionLayerNormDesc, OnecatVisionPatchifyDesc, OnecatVisionRope2dDesc,
+    OnecatVisionSdpaDesc, OnecatVisionSpatialMergeDesc, OnecatWideResDesc,
 };
 
 #[cfg(test)]
