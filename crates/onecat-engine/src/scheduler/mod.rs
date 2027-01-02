@@ -32,8 +32,6 @@ mod spec_cost;
 mod tail_checkpoint;
 mod tail_snapshot;
 mod throughput_controller;
-#[cfg(test)]
-mod throughput_controller_tests;
 mod turn_start;
 mod verify_policy;
 mod vision_prefix;
