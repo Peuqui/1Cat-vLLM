@@ -189,8 +189,8 @@ impl SM70ExecutionPlan {
         let mut min_total_vram = u64::MAX;
         let mut min_free_vram = u64::MAX;
         // Every pipeline stage is its own process with its own backend library, so only its own
-        // cards are held against that library, and it plans its own memory; clocks and ECC below
-        // still look at all listed cards.
+        // cards are held against that library, and it plans its own memory; clocks and ECC below still
+        // look at all listed cards.
         let own_cards = config.stage_devices();
         let first = *selected_hw
             .iter()
