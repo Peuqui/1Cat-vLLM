@@ -18,6 +18,7 @@ use crate::pack_dsv41::{
 use crate::pack_gemma4::{Gemma4PackOptions, pack_gemma4_to_onecw};
 use crate::pack_glm_loop::{GlmLoopPackOptions, pack_glm_loop_stage};
 use crate::pack_glm5::{Glm5PackOptions, pack_glm5_stage};
+use crate::pack_glm5_drafter::pack_glm5_drafter;
 use crate::pack_inkling2::{Inkling2PackOptions, pack_inkling2_to_onecw};
 use crate::pack_mistral5::{Mistral5PackOptions, is_mistral5_params_json, pack_mistral5_to_onecw};
 use crate::pack_muse_glimmer::{MuseGlimmerPackOptions, pack_muse_glimmer_to_onecw};
@@ -276,7 +277,7 @@ fn is_glm5(arch: &str, model_type: &str) -> bool {
     detect_family(arch, model_type, 0) == ModelFamily::Glm5Next
 }
 
-/// Whether `cfg_dir` holds a GLM-5.3-Flash checkpoint.
+/// Whether `cfg_dir` holds a GLM-5.3-Flash checkpoint, whose drafter is a pack of its own.
 pub(super) fn is_glm5_checkpoint(cfg_dir: &Path) -> Result<bool> {
     let cfg_path = cfg_dir.join("config.json");
     if !cfg_path.is_file() {
@@ -463,7 +464,6 @@ pub(super) fn dispatch_specialized_family(
     }
     if is_glm5(&arch, &mt) {
         for (given, flag) in [
-            (opts.dflash2_dir.is_some(), "--dflash2-dir"),
             (opts.dspark_dir.is_some(), "--dspark-dir"),
             (opts.embed_from.is_some(), "--embed-from"),
             (opts.prepack_qpn2, "--qpn2"),
@@ -471,10 +471,22 @@ pub(super) fn dispatch_specialized_family(
         ] {
             if given {
                 bail!(
-                    "the GLM-5.3 packer takes no drafter, builds no QPN2 planes and writes the \
-                     replicated tensors into every rank file: leave out {flag}"
+                    "the GLM-5.3 packer builds no DSpark drafter and no QPN2 planes, takes no other \
+                     embedding and writes the replicated tensors into every rank file: leave out {flag}"
                 );
             }
+        }
+        if let Some(drafter_dir) = &opts.dflash2_dir {
+            // The drafter is a pack of its own, loaded beside the last stage's pack: a call with
+            // a drafter makes that pack and no stage, cut for the cards of the last stage (`tp`).
+            if opts.pp_size != 1 || opts.pp_stage != 0 || opts.layer_split.is_some() {
+                bail!(
+                    "the GLM drafter is a pack of its own, not a pipeline stage: leave out --pp, \
+                     --pp-stage and --layer-split with --dflash2-dir"
+                );
+            }
+            let summary = pack_glm5_drafter(drafter_dir, cfg_dir, out_dir, opts.tp_size)?;
+            return Ok(Some(summary));
         }
         let glm_opts = Glm5PackOptions {
             tp: opts.tp_size,

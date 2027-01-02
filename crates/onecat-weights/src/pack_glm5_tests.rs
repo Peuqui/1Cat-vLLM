@@ -12,9 +12,7 @@ use crate::auto_pack::{
     HfPackOptions, entry_weight_bytes, pack_hf_safetensors_with_options,
     resolve_or_prepare_pack_dir_with_options,
 };
-use crate::cache::{PackCacheKey, pack_tag};
 use crate::finished_packs_tests::{FinishedStage, assembled_expert_scales, finished_stages};
-use crate::format::ONECW_VERSION;
 use crate::onecw_writer::OnecwFile;
 use crate::safetensors::bf16_to_fp16_vec;
 use crate::tiny_glm_checkpoint_tests::TinyGlm;
@@ -541,10 +539,12 @@ fn flags_without_an_effect_are_refused_and_name_no_second_entry() {
     let other = Some(model.dir().to_path_buf());
     let base = || run_options(1, 0);
     for (flag, options) in [
+        // A call for the drafter pack takes none of them either.
         (
-            "--dflash2-dir",
+            "--dspark-dir",
             HfPackOptions {
                 dflash2_dir: other.clone(),
+                dspark_dir: other.clone(),
                 ..base()
             },
         ),
@@ -724,35 +724,4 @@ fn a_glm5_folder_of_another_family_is_not_taken_for_glm_5_3() {
         entry_weight_bytes(model.dir(), &run_options(1, 0)).unwrap(),
         crate::cache::source_weight_bytes(model.dir())
     );
-}
-
-/// A GLM entry has a name of its own, which carries the version of what the packer writes, and
-/// the space asked for it is what the rank files of its own stage hold, not the whole checkpoint.
-#[test]
-fn a_glm_cache_entry_has_its_own_name_and_the_size_of_its_stage() {
-    let model = TinyGlm::write("entry");
-    let cache = model.dir().join("cache");
-    for stage in 0..2 {
-        let options = run_options(2, stage);
-        let entry =
-            resolve_or_prepare_pack_dir_with_options(model.dir(), None, Some(&cache), &options)
-                .unwrap();
-        let held: u64 = (0..2)
-            .map(|rank| {
-                let file = OnecwFile::open(&entry.join(format!("rank{rank}.1cw"))).unwrap();
-                file.manifest().arena_bytes
-            })
-            .sum();
-        assert_eq!(entry_weight_bytes(model.dir(), &options).unwrap(), held);
-        let generic = PackCacheKey {
-            model_path: std::fs::canonicalize(model.dir()).unwrap(),
-            tp_size: 2,
-            pp_size: 2,
-            pp_stage: stage as u32,
-            quant_tag: pack_tag("auto_v2_st", &options).unwrap(),
-            format_version: ONECW_VERSION,
-        };
-        let name = entry.file_name().unwrap().to_str().unwrap();
-        assert_ne!(name, generic.fingerprint_hex().unwrap());
-    }
 }

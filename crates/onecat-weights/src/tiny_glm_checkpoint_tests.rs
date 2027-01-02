@@ -102,6 +102,20 @@ impl TinyGlm {
         write_safetensors(&dir.join("model.safetensors"), &tensors(up_share, scales));
         Self { dir }
     }
+
+    /// Sets the first value of the token embedding to BF16 infinity.
+    pub(crate) fn poison_embedding(&self) {
+        let path = self.dir.join("model.safetensors");
+        let mut file = fs::read(&path).unwrap();
+        let header_len = u64::from_le_bytes(file[..8].try_into().unwrap()) as usize;
+        let header: Value = serde_json::from_slice(&file[8..8 + header_len]).unwrap();
+        let start = header["model.language_model.embed_tokens.weight"]["data_offsets"][0]
+            .as_u64()
+            .unwrap() as usize;
+        let at = 8 + header_len + start;
+        file[at..at + 2].copy_from_slice(&0x7F80u16.to_le_bytes());
+        fs::write(&path, file).unwrap();
+    }
 }
 
 impl Drop for TinyGlm {
