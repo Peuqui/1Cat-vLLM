@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// Shapes the loader infers from tensor dimensions when `config.json` does not name them.
+// What the shapes of the tower tensors say: patch sizes and heads.
 
 use anyhow::{Result, bail};
 

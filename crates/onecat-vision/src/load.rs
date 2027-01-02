@@ -15,7 +15,7 @@ use tracing::info;
 
 use crate::arch::{ResizeMode, VisionArch};
 use crate::load_glm::{glm_metadata_from_json, read_required_json};
-use crate::load_infer::{infer_patch_embed_dims, infer_vision_heads, isqrt_exact};
+use crate::load_shapes::{infer_patch_embed_dims, infer_vision_heads, isqrt_exact};
 use crate::pil_resample::fill_rows;
 use crate::tower::{
     VISION_ROWS_UNCHUNKED, VisionBlockWeights, VisionLayerNormWeights, VisionLinear,
