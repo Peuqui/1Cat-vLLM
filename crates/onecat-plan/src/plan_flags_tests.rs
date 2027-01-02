@@ -639,3 +639,36 @@ fn k8v4_is_rejected_for_unsupported_families_and_bad_head_dims() {
     let plan = SM70ExecutionPlan::resolve(&k8v4_cfg, &hw, &good_glimmer).unwrap();
     assert_eq!(plan.kv_codec, KvCodecKind::K8V4);
 }
+
+#[test]
+fn ple_rowcache_mb_flows_from_host_memory_into_plan() {
+    let default_plan = resolve_on_volta(
+        &EngineConfig {
+            stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
+            ..EngineConfig::default()
+        },
+        &full_mesh_v100s(4),
+        &qwen4_moe_cfg(),
+    )
+    .unwrap();
+    assert_eq!(default_plan.ple_rowcache_mb, 0);
+
+    let with_rc = resolve_on_volta(
+        &EngineConfig {
+            stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
+            host_memory: HostMemory {
+                ple_rowcache_mb: 512,
+                ..HostMemory::default()
+            },
+            ..EngineConfig::default()
+        },
+        &full_mesh_v100s(4),
+        &qwen4_moe_cfg(),
+    )
+    .unwrap();
+    assert_eq!(with_rc.ple_rowcache_mb, 512);
+    assert_eq!(
+        serde_json::to_value(&with_rc).unwrap()["ple_rowcache_mb"],
+        512
+    );
+}
