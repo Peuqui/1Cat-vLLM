@@ -12,7 +12,7 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use onecat_models::ModelRecipe;
 use onecat_ops::{CompiledCreateParams, CompiledRunner};
 use onecat_plan::{EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan};
