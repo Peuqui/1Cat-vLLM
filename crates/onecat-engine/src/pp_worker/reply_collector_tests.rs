@@ -5,7 +5,7 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
-use super::{RankDone, StageRankReply, StageReplyCollector, StageStepReply};
+use super::{ClusterFailure, RankDone, StageRankReply, StageReplyCollector, StageStepReply};
 
 /// The longest a collection may take where the test expects it to return at once.
 const AT_ONCE: Duration = Duration::from_secs(5);
@@ -94,4 +94,21 @@ fn a_collector_whose_rank_workers_are_all_gone_fails() {
         .recv_timeout(AT_ONCE)
         .expect("a closed channel ends the collection");
     assert!(reply.is_err());
+}
+
+#[test]
+fn a_failed_cluster_ends_the_collection_of_ranks_that_do_not_reply() {
+    let (tx, rx) = mpsc::channel::<RankDone>();
+    let cluster = ClusterFailure::default();
+    let mut collector = StageReplyCollector::new(rx, 1);
+    collector.cluster = Some(cluster.clone());
+    let collection = collect_in_thread(collector);
+    assert!(collection.recv_timeout(STILL_WAITING).is_err());
+    cluster.record(&anyhow::anyhow!("PP stage 1 ended"));
+    let (_, reply) = collection
+        .recv_timeout(AT_ONCE)
+        .expect("the failed cluster ends the collection");
+    let message = reply.unwrap_err().to_string();
+    assert!(message.contains("PP stage 1 ended"), "{message}");
+    drop(tx);
 }

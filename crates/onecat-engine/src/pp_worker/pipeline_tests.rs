@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — Unit tests for PP4xTP4 Micro-Batch Pipelining & Distributed RadixCache Sync.
+// 1Cat-vLLM 2.0.0 — Unit tests for PP Micro-Batch Pipelining & Distributed RadixCache Sync.
 
 use onecat_models::StepInput;
 use onecat_models::deepseek_v41::dspark_spec_profile;
@@ -12,8 +12,8 @@ use super::adaptive_verify::{
 };
 use super::ib_ring::PpRingSlotTracker;
 use super::radix_sync::{
-    DistributedRadixTracker, StageRadixReplica, plan_micro_batches, reassemble_standard_results,
-    reassemble_standard_with_logprobs, reassemble_verify_results,
+    DistributedRadixTracker, StageRadixReplica, StandardMbReply, plan_micro_batches,
+    reassemble_standard_with_logprobs,
 };
 use super::wire::{
     PpStepWire, PpWireFrame, PrefixControlDelta, STEP_MODE_STANDARD, STEP_MODE_VERIFY_SPEC,
@@ -126,54 +126,37 @@ fn micro_batch_reassembly_is_strict_original_order_and_rejects_corruption() {
         let indices: Vec<usize> = (0..c).collect();
         let slices = plan_micro_batches(&indices, 4);
 
-        // Build per-micro-batch standard and verify replies, then deliver in REVERSED order
+        // Build per-micro-batch replies, then deliver in REVERSED order
         // to prove reassembly strictly restores original sequence indices 0..c!
-        let mut std_replies: Vec<(u32, Vec<i32>)> = slices
+        let mut std_replies: Vec<StandardMbReply> = slices
             .iter()
             .map(|s| {
                 let toks = s.seq_indices.iter().map(|&idx| 1000 + idx as i32).collect();
-                (s.micro_batch_id, toks)
+                (s.micro_batch_id, toks, Vec::new())
             })
             .collect();
         std_replies.reverse();
 
-        let assembled = reassemble_standard_results(c, &slices, &std_replies).unwrap();
+        let (assembled, logprobs) =
+            reassemble_standard_with_logprobs(c, &slices, &std_replies).unwrap();
         let expected: Vec<i32> = (0..c).map(|i| 1000 + i as i32).collect();
         assert_eq!(assembled, expected);
-
-        let mut ver_replies: Vec<(u32, Vec<Vec<i32>>)> = slices
-            .iter()
-            .map(|s| {
-                let seqs = s
-                    .seq_indices
-                    .iter()
-                    .map(|&idx| vec![200 + idx as i32, 300 + idx as i32])
-                    .collect();
-                (s.micro_batch_id, seqs)
-            })
-            .collect();
-        ver_replies.reverse();
-
-        let assembled_ver = reassemble_verify_results(c, &slices, &ver_replies).unwrap();
-        let expected_ver: Vec<Vec<i32>> = (0..c)
-            .map(|i| vec![200 + i as i32, 300 + i as i32])
-            .collect();
-        assert_eq!(assembled_ver, expected_ver);
+        assert!(logprobs.is_none());
 
         // Duplicate micro_batch_id MUST fail closed.
         let mut dup = std_replies.clone();
         dup[0].0 = dup[1].0;
-        assert!(reassemble_standard_results(c, &slices, &dup).is_err());
+        assert!(reassemble_standard_with_logprobs(c, &slices, &dup).is_err());
 
         // Unknown micro_batch_id MUST fail closed.
         let mut bad_id = std_replies.clone();
         bad_id[0].0 = 99;
-        assert!(reassemble_standard_results(c, &slices, &bad_id).is_err());
+        assert!(reassemble_standard_with_logprobs(c, &slices, &bad_id).is_err());
 
         // Truncated token slice MUST fail closed.
         let mut bad_len = std_replies;
         bad_len[0].1.pop();
-        assert!(reassemble_standard_results(c, &slices, &bad_len).is_err());
+        assert!(reassemble_standard_with_logprobs(c, &slices, &bad_len).is_err());
     }
 }
 
@@ -286,14 +269,11 @@ fn four_stage_cluster_multi_turn_prefix_hit_and_eviction_consistency() {
             assert_eq!(dec.micro_batch_id, mb_id);
             stage.apply_deltas(&dec.prefix_deltas).unwrap();
         }
-        let d0 = stages[0].state_digest();
         for (idx, st) in stages.iter().enumerate().skip(1) {
             assert_eq!(
-                st.state_digest(),
-                d0,
+                st, &stages[0],
                 "stage {idx} RadixCache diverged from Stage 0"
             );
-            assert_eq!(st, &stages[0]);
         }
         deltas
     };
@@ -402,7 +382,7 @@ fn four_stage_cluster_multi_turn_prefix_hit_and_eviction_consistency() {
         ]
     );
 
-    // Final invariant: all 4 stages have identical blocks, pin refcounts, seeds, and digests!
+    // Final invariant: all 4 stages have identical blocks, pin refcounts and seeds!
     for st in &stages {
         assert!(!st.seq_blocks.contains_key(&1));
         assert_eq!(st.seq_blocks.get(&2), Some(&vec![10, 11, 14]));

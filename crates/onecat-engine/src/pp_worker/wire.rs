@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use onecat_models::VERIFY_REJECTED;
 
 pub(crate) use super::wire_codec::{PpStepWire, PrefixControlDelta};
 pub(super) use super::wire_codec::{PpWireFrame, StageStepReply, WireReader, WireWriter};
@@ -153,10 +154,27 @@ pub(super) fn pad_slice<T: Copy>(src: &[T], len: usize, default: T) -> Vec<T> {
         .collect()
 }
 
-/// Per-slot unique token history (`0` = prompt-only, `> 0` = output count) for GPU penalties.
+/// Penalty history of one slot.
+#[derive(Default)]
+struct SlotHistory {
+    /// Unique tokens: `0` = prompt-only, `> 0` = output count.
+    counts: HashMap<i32, i32>,
+    /// What the uncommitted verify round added: each token with the count it had before, `None`
+    /// for a token that round added. Empty once the round is committed.
+    uncommitted: Vec<(i32, Option<i32>)>,
+}
+
+impl SlotHistory {
+    fn clear(&mut self) {
+        self.counts.clear();
+        self.uncommitted.clear();
+    }
+}
+
+/// Per-slot unique token history for GPU penalties.
 #[derive(Default)]
 pub(super) struct SlotPenaltyHistory {
-    slots: Vec<HashMap<i32, i32>>,
+    slots: Vec<SlotHistory>,
 }
 
 impl SlotPenaltyHistory {
@@ -168,11 +186,15 @@ impl SlotPenaltyHistory {
         }
     }
 
-    fn slot_map(&mut self, slot: usize) -> &mut HashMap<i32, i32> {
+    fn slot_history(&mut self, slot: usize) -> &mut SlotHistory {
         if self.slots.len() <= slot {
-            self.slots.resize_with(slot + 1, HashMap::new);
+            self.slots.resize_with(slot + 1, SlotHistory::default);
         }
         &mut self.slots[slot]
+    }
+
+    fn slot_map(&mut self, slot: usize) -> &mut HashMap<i32, i32> {
+        &mut self.slot_history(slot).counts
     }
 
     pub(super) fn seed_slots(&mut self, seeds: &[(i32, Vec<(i32, i32)>)]) {
@@ -180,11 +202,11 @@ impl SlotPenaltyHistory {
             if *slot < 0 {
                 continue;
             }
-            let map = self.slot_map(*slot as usize);
-            map.clear();
+            let history = self.slot_history(*slot as usize);
+            history.clear();
             for &(tok, cnt) in entries {
                 if tok >= 0 {
-                    map.insert(tok, cnt);
+                    history.counts.insert(tok, cnt);
                 }
             }
         }
@@ -233,10 +255,37 @@ impl SlotPenaltyHistory {
         for (s, &slot) in state_slots.iter().enumerate() {
             if slot >= 0 {
                 let cnt = (counts[s] as usize).clamp(1, verify_k);
-                let map = self.slot_map(slot as usize);
+                let history = self.slot_history(slot as usize);
+                history.uncommitted.clear();
                 for &tok in &tokens[s * verify_k..s * verify_k + cnt] {
-                    *map.entry(tok).or_insert(0) += 1;
+                    let before = history.counts.get(&tok).copied();
+                    history.uncommitted.push((tok, before));
+                    history.counts.insert(tok, before.unwrap_or(0) + 1);
                 }
+            }
+        }
+    }
+
+    /// Settles the last verify round of `slots`: a rejected round
+    /// (`accept_idx == VERIFY_REJECTED`) is taken back out of the history, any other stays.
+    pub(super) fn settle_verify(&mut self, slots: &[i32], accept_idx: &[i32]) {
+        for (&slot, &accepted) in slots.iter().zip(accept_idx) {
+            let Some(history) = usize::try_from(slot)
+                .ok()
+                .and_then(|index| self.slots.get_mut(index))
+            else {
+                continue;
+            };
+            let added = std::mem::take(&mut history.uncommitted);
+            if accepted != VERIFY_REJECTED {
+                continue;
+            }
+            // Newest first: a token accepted twice ends at the count it had before the round.
+            for (tok, before) in added.into_iter().rev() {
+                match before {
+                    Some(count) => history.counts.insert(tok, count),
+                    None => history.counts.remove(&tok),
+                };
             }
         }
     }
@@ -248,7 +297,7 @@ impl SlotPenaltyHistory {
         off.push(0);
         for &slot in state_slots {
             if slot >= 0 && (slot as usize) < self.slots.len() {
-                for (&tok, &cnt) in &self.slots[slot as usize] {
+                for (&tok, &cnt) in &self.slots[slot as usize].counts {
                     ids.push(tok);
                     cnts.push(cnt);
                 }
@@ -340,6 +389,32 @@ mod tests {
             mrope_positions: None,
             rope_pos_deltas: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_rejected_verify_round_leaves_no_penalty_entry() {
+        let mut history = SlotPenaltyHistory::default();
+        // 7 is from the prompt, 8 was generated once.
+        history.seed_slots(&[(0, vec![(7, 0), (8, 1)])]);
+        let before = history.build_csr(&[0]);
+        let sorted = |(_, ids, counts): (Vec<i32>, Vec<i32>, Vec<i32>)| {
+            let mut entries: Vec<_> = ids.into_iter().zip(counts).collect();
+            entries.sort_unstable();
+            entries
+        };
+        // A prompt token, a new one, and the new one a second time.
+        history.record_verify_accepts(&[0], &[4], &[7, 9, 9, 8, 0, 0], 6);
+        history.settle_verify(&[0], &[VERIFY_REJECTED]);
+        assert_eq!(sorted(history.build_csr(&[0])), sorted(before));
+
+        history.record_verify_accepts(&[0], &[2], &[7, 9, 0], 3);
+        history.settle_verify(&[0], &[1]);
+        // The committed round stays, also when a later commit of the slot rejects nothing new.
+        history.settle_verify(&[0], &[VERIFY_REJECTED]);
+        assert_eq!(
+            sorted(history.build_csr(&[0])),
+            vec![(7, 1), (8, 1), (9, 1)]
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — PP4xTP4 Micro-Batch Partitioning/Reassembly & Zero-RTT RadixCache Sync.
+// 1Cat-vLLM 2.0.0 — PP Micro-Batch Partitioning/Reassembly & Zero-RTT RadixCache Sync.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -48,58 +48,6 @@ pub(super) fn plan_micro_batches(indices: &[usize], pp_size: usize) -> Vec<Micro
         off += len;
     }
     slices
-}
-
-/// Reassembles sampled standard-decode tokens from tagged `(micro_batch_id, tokens)` replies
-/// into strict original sequence order `0..total_seqs` (order-independent over reply arrivals).
-#[allow(dead_code)]
-pub(super) fn reassemble_standard_results(
-    total_seqs: usize,
-    slices: &[MicroBatchSlice],
-    replies: &[(u32, Vec<i32>)],
-) -> Result<Vec<i32>> {
-    if slices.len() != replies.len() {
-        bail!(
-            "micro-batch reply count mismatch: expected {}, got {}",
-            slices.len(),
-            replies.len()
-        );
-    }
-    let mut out = vec![0i32; total_seqs];
-    let mut filled = vec![false; total_seqs];
-    let mut seen_mb = vec![false; slices.len()];
-
-    for (mb_id, toks) in replies {
-        let Some(pos) = slices.iter().position(|s| s.micro_batch_id == *mb_id) else {
-            bail!("unknown micro_batch_id {mb_id} in standard decode reply");
-        };
-        if seen_mb[pos] {
-            bail!("duplicate micro_batch_id {mb_id} in standard decode reply");
-        }
-        seen_mb[pos] = true;
-        let slice = &slices[pos];
-        if toks.len() != slice.seq_indices.len() {
-            bail!(
-                "micro-batch {mb_id} token count mismatch: expected {}, got {}",
-                slice.seq_indices.len(),
-                toks.len()
-            );
-        }
-        for (&orig_idx, &tok) in slice.seq_indices.iter().zip(toks.iter()) {
-            if orig_idx >= total_seqs {
-                bail!("micro-batch {mb_id} index {orig_idx} out of bounds ({total_seqs})");
-            }
-            if filled[orig_idx] {
-                bail!("duplicate sequence index {orig_idx} during micro-batch reassembly");
-            }
-            out[orig_idx] = tok;
-            filled[orig_idx] = true;
-        }
-    }
-    if filled.iter().any(|&ok| !ok) {
-        bail!("incomplete micro-batch reassembly: missing sequence result(s)");
-    }
-    Ok(out)
 }
 
 pub(super) type StandardMbReply = (u32, Vec<i32>, Vec<Option<TokenLogprobInfo>>);
@@ -170,60 +118,6 @@ pub(super) fn reassemble_standard_with_logprobs(
         bail!("incomplete micro-batch reassembly: missing sequence result(s)");
     }
     Ok((out_toks, has_any_lp.then_some(out_lps)))
-}
-
-/// Reassembles multi-token speculative verify outputs from tagged `(micro_batch_id, seq_tokens)`
-/// replies into strict original sequence order `0..total_seqs`.
-#[allow(dead_code)]
-pub(super) fn reassemble_verify_results(
-    total_seqs: usize,
-    slices: &[MicroBatchSlice],
-    replies: &[(u32, Vec<Vec<i32>>)],
-) -> Result<Vec<Vec<i32>>> {
-    if slices.len() != replies.len() {
-        bail!(
-            "verify micro-batch reply count mismatch: expected {}, got {}",
-            slices.len(),
-            replies.len()
-        );
-    }
-    let mut out: Vec<Option<Vec<i32>>> = vec![None; total_seqs];
-    let mut seen_mb = vec![false; slices.len()];
-
-    for (mb_id, seq_toks) in replies {
-        let Some(pos) = slices.iter().position(|s| s.micro_batch_id == *mb_id) else {
-            bail!("unknown micro_batch_id {mb_id} in verify reply");
-        };
-        if seen_mb[pos] {
-            bail!("duplicate micro_batch_id {mb_id} in verify reply");
-        }
-        seen_mb[pos] = true;
-        let slice = &slices[pos];
-        if seq_toks.len() != slice.seq_indices.len() {
-            bail!(
-                "verify micro-batch {mb_id} seq count mismatch: expected {}, got {}",
-                slice.seq_indices.len(),
-                seq_toks.len()
-            );
-        }
-        for (&orig_idx, toks) in slice.seq_indices.iter().zip(seq_toks.iter()) {
-            if orig_idx >= total_seqs {
-                bail!("verify micro-batch {mb_id} index {orig_idx} out of bounds ({total_seqs})");
-            }
-            if out[orig_idx].is_some() {
-                bail!("duplicate sequence index {orig_idx} during verify reassembly");
-            }
-            out[orig_idx] = Some(toks.clone());
-        }
-    }
-    let mut assembled = Vec::with_capacity(total_seqs);
-    for (idx, item) in out.into_iter().enumerate() {
-        let Some(toks) = item else {
-            bail!("missing verify result for sequence index {idx}");
-        };
-        assembled.push(toks);
-    }
-    Ok(assembled)
 }
 
 // ============================================================================
@@ -477,47 +371,5 @@ impl StageRadixReplica {
         }
         self.seq_cached_tokens.remove(&seq_id);
         self.seq_engram_seeds.remove(&seq_id);
-    }
-
-    /// Computes a deterministic 64-bit FNV-1a digest of the stage's entire RadixCache replica state.
-    #[allow(dead_code)]
-    pub(super) fn state_digest(&self) -> u64 {
-        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-        const FNV_PRIME: u64 = 0x0100_0000_01b3;
-        let mix = |h: &mut u64, bytes: &[u8]| {
-            for &b in bytes {
-                *h ^= u64::from(b);
-                *h = h.wrapping_mul(FNV_PRIME);
-            }
-        };
-        let mut h = FNV_OFFSET;
-        mix(&mut h, &(self.resident_blocks.len() as u64).to_le_bytes());
-        for &blk in &self.resident_blocks {
-            mix(&mut h, &blk.to_le_bytes());
-        }
-        mix(&mut h, &(self.block_pin_refs.len() as u64).to_le_bytes());
-        for (&blk, &rc) in &self.block_pin_refs {
-            mix(&mut h, &blk.to_le_bytes());
-            mix(&mut h, &rc.to_le_bytes());
-        }
-        mix(&mut h, &(self.seq_blocks.len() as u64).to_le_bytes());
-        for (&sid, blks) in &self.seq_blocks {
-            mix(&mut h, &sid.to_le_bytes());
-            mix(&mut h, &(blks.len() as u64).to_le_bytes());
-            for &blk in blks {
-                mix(&mut h, &blk.to_le_bytes());
-            }
-        }
-        for (&sid, &toks) in &self.seq_cached_tokens {
-            mix(&mut h, &sid.to_le_bytes());
-            mix(&mut h, &toks.to_le_bytes());
-        }
-        for (&sid, seeds) in &self.seq_engram_seeds {
-            mix(&mut h, &sid.to_le_bytes());
-            for &s in seeds {
-                mix(&mut h, &s.to_le_bytes());
-            }
-        }
-        h
     }
 }

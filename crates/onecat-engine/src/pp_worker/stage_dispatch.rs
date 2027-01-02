@@ -15,9 +15,10 @@ use crate::engine::host_state_slab::HostStateSlab;
 
 use super::ib_gate::PpIbSendGateShared;
 use super::ib_ring::PpIbRecvShared;
+use super::reply_collector::StageRankReply;
 use super::stage_step::execute_pp_rank_step;
 use super::stage_transport::StageTransport;
-use super::stage_worker::{StageAsyncState, StageRankInit, StageRankReply, StageSamplerBufs};
+use super::stage_worker::{StageAsyncState, StageRankInit, StageSamplerBufs};
 use super::stage_worker_init::stage_rank_init;
 use super::wire::PpWireFrame;
 use onecat_weights::SharedHostTensors;

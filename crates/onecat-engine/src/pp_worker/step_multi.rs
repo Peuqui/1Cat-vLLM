@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 
 use crate::request::TokenLogprobInfo;
 
-use super::adaptive_verify::draft_block_of;
+use super::adaptive_verify::{PrefetchedVerifyResult, draft_block_of};
 use super::coordinator::{InFlightMb, InFlightSeq, PpCoordinator};
 use super::pipeline::{
     VerifySeqSpec, advance_prelaunch_seed, seq_is_masked, seq_requests_logprobs,
@@ -59,7 +59,20 @@ impl PpCoordinator {
     /// returning all `1..=verify_k` accepted tokens per sequence in strict original sequence order.
     /// Steps with active grammar masks or logprobs requests safely fall back to standard 1-token
     /// decode so bitmask enforcement and per-token logprobs stay exact.
+    /// An error is final for the cluster (`failure()`).
     pub(crate) fn execute_step_multi(
+        &mut self,
+        step: Arc<PpStepWire>,
+        allow_spec: bool,
+        has_mask_provider: &[bool],
+        req_base_seeds: &[u64],
+    ) -> Result<PpStepResult> {
+        self.run_unless_failed(|coord| {
+            coord.run_step_multi(step, allow_spec, has_mask_provider, req_base_seeds)
+        })
+    }
+
+    fn run_step_multi(
         &mut self,
         step: Arc<PpStepWire>,
         allow_spec: bool,
@@ -83,16 +96,20 @@ impl PpCoordinator {
             // Only drain in-flight prefill replies if a slot being reset is currently
             // in flight (e.g. reused slot). Fresh concurrent sequences carry disjoint
             // slots and reset strictly in FIFO frame order on every stage, so draining
-            // unconditionally would insert a ~0.75s 4-stage bubble per new sequence.
+            // unconditionally would insert a bubble across all stages per new sequence.
             if prefill_step_conflicts_with_in_flight(&step, &self.in_flight_prefill_slots) {
                 self.drain_in_flight_prefill()?;
             }
             for &slot in &step.input.reset_state_slots {
+                self.settle_parked_round(slot, None);
                 if slot >= 0 && (slot as usize) < self.spec_slots.len() {
                     self.spec_slots[slot as usize].clear();
                 }
             }
             for (s, &slot) in step.input.state_slots.iter().enumerate() {
+                // A prefill (also a jump-forward) cannot continue from a parked round; rejecting
+                // it first keeps its staged blocks out of the copies below.
+                self.settle_parked_round(slot, None);
                 if slot >= 0 && (slot as usize) < self.spec_slots.len() {
                     let known = self.known_blocks_for_seq(&step, s);
                     let st = &mut self.spec_slots[slot as usize];
@@ -106,7 +123,7 @@ impl PpCoordinator {
                 && step.input.num_seqs >= 1
                 && (step.input.num_tokens >= 2048
                     || !is_output_step
-                    || self.in_flight_prefill_replies > 0);
+                    || !self.in_flight_prefill_replies.is_empty());
             let reply = if should_pipeline {
                 self.run_pipelined_prefill(&step, use_spec)?
             } else {
@@ -178,6 +195,7 @@ impl PpCoordinator {
         }
 
         for &slot in &step.input.reset_state_slots {
+            self.settle_parked_round(slot, None);
             if slot >= 0 && (slot as usize) < self.spec_slots.len() {
                 self.spec_slots[slot as usize].clear();
             }
@@ -198,6 +216,22 @@ impl PpCoordinator {
             }
         }
 
+        // Take over or reject what a drain parked, before the width of this round is chosen and
+        // before the staged blocks are copied back. A sequence with a mask provider or a logprobs
+        // request cannot use it, nor can one that continues with another seed.
+        let pure_greedy = step.is_pure_greedy();
+        let mut taken: Vec<Option<PrefetchedVerifyResult>> = (0..b)
+            .map(|i| {
+                let usable =
+                    !seq_is_masked(&step, has_mask_provider, i) && !seq_requests_logprobs(&step, i);
+                let takes = usable.then(|| {
+                    let seed = (!pure_greedy).then(|| step.seeds.get(i).copied().unwrap_or(0));
+                    (step.input.positions[i], step.input.token_ids[i], seed)
+                });
+                self.settle_parked_round(step.input.state_slots[i], takes)
+            })
+            .collect();
+
         // Drain staged KV block allocations ONLY for sequences NOT currently executing in flight.
         for (i, &in_flight) in in_flight_orig_mask.iter().enumerate() {
             if in_flight {
@@ -214,7 +248,7 @@ impl PpCoordinator {
         let mut resets_consumed = false;
 
         // 3. Synchronized speculative verify path (BOTH greedy AND exact full-vocab /
-        //    sparse Top-K stochastic rejection sampling on Stage 3, up to the speculator's
+        //    sparse Top-K stochastic rejection sampling on the last stage, up to the speculator's
         //    concurrency limit) with zero-bubble continuous PP pipelining and the speculator
         //    profile's verify widths. Sequences requesting grammar masks or logprobs are isolated
         //    per-sequence into `plain_indices` so the rest of the batch stays speculative.
@@ -229,7 +263,6 @@ impl PpCoordinator {
             let mut plain_indices = Vec::new();
             let mut ran_spec = false;
 
-            let pure_greedy = step.is_pure_greedy();
             for i in 0..b {
                 if in_flight_orig_mask[i] {
                     continue;
@@ -239,37 +272,20 @@ impl PpCoordinator {
                 let slot = step.input.state_slots[i];
                 let pos = step.input.positions[i];
                 let tok = step.input.token_ids[i];
-                let seed = step.seeds.get(i).copied().unwrap_or(0);
 
-                // Consume any already-computed result from a previously drained in-flight micro-batch.
-                if !seq_has_mask
-                    && !seq_wants_lp
-                    && slot >= 0
-                    && (slot as usize) < self.spec_slots.len()
-                {
-                    let prefetched = self.spec_slots[slot as usize]
-                        .prefetched_result
-                        .take()
-                        .filter(|pr| {
-                            pr.expected_pos == pos
-                                && pr.expected_tok == tok
-                                && (pure_greedy || pr.expected_seed == seed)
-                        });
-                    if let Some(pr) = prefetched {
-                        let acc_cnt = pr.accepted_tokens.len().clamp(1, verify_k_cap);
-                        let last_tok = pr.accepted_tokens[acc_cnt - 1];
-                        results[i] = pr.accepted_tokens;
-                        verify_lens[i] = pr.verify_len;
-                        if let Some(d) = pr.new_drafts {
-                            let st = &mut self.spec_slots[slot as usize];
-                            st.pending_drafts = Some((pos + (acc_cnt as i32), last_tok, d));
-                            st.pending_draft_origin = pr.new_draft_origin;
-                        }
-                        self.spec_rounds += 1;
-                        self.spec_accepted_tokens += acc_cnt as u64;
-                        ran_spec = true;
-                        continue;
+                // A round taken over from a drain answers this sequence; no step runs for it.
+                if let Some(round) = taken[i].take() {
+                    let accepted = round.accepted_tokens.len();
+                    if let Some(d) = round.new_drafts {
+                        let last_tok = round.accepted_tokens[accepted - 1];
+                        let st = &mut self.spec_slots[slot as usize];
+                        st.pending_drafts = Some((pos + (accepted as i32), last_tok, d));
+                        st.pending_draft_origin = round.new_draft_origin;
                     }
+                    results[i] = round.accepted_tokens;
+                    verify_lens[i] = round.verify_len;
+                    ran_spec = true;
+                    continue;
                 }
 
                 let known_blocks = self.known_blocks_for_seq(&step, i);
@@ -294,9 +310,6 @@ impl PpCoordinator {
                 } else {
                     if slot >= 0 && (slot as usize) < self.spec_slots.len() {
                         self.spec_slots[slot as usize].pending_drafts = None;
-                        if seq_has_mask || seq_wants_lp {
-                            self.spec_slots[slot as usize].prefetched_result = None;
-                        }
                     }
                     plain_indices.push(i);
                 }
@@ -451,14 +464,8 @@ impl PpCoordinator {
                     if self.loop_b_pending && remaining_after + self.in_flight.len() == 0 {
                         self.flush_loop_pending_b()?;
                     }
-                    let (reply_mb_id, accepted_counts, accepted_tokens, new_drafts) =
-                        self.read_verify_reply()?;
-                    if reply_mb_id != mb.micro_batch_id {
-                        bail!(
-                            "verify micro_batch_id mismatch: expected {}, got {reply_mb_id}",
-                            mb.micro_batch_id
-                        );
-                    }
+                    let (accepted_counts, accepted_tokens, new_drafts) =
+                        self.read_verify_reply(mb.micro_batch_id)?;
                     let vb = mb.seqs.len();
                     let mb_vk = mb.verify_k.clamp(1, verify_k_cap);
                     self.observe_verify_micro_batch(b, mb_vk, &accepted_counts[..vb]);
@@ -470,8 +477,8 @@ impl PpCoordinator {
                     let mut tok_off = 0usize;
                     let mut next_specs = Vec::with_capacity(vb);
                     let mut next_in_flight_seqs = Vec::with_capacity(vb);
-                    // Unlock cross-round continuous PP4 prelaunch for BOTH greedy and non-greedy
-                    // (`temperature > 0` / penalties): Stage 3 already recorded round-r accepts into
+                    // Unlock cross-round continuous prelaunch for BOTH greedy and non-greedy
+                    // (`temperature > 0` / penalties): the last stage already recorded round-r accepts into
                     // `st.hist` before replying, and `advance_prelaunch_seed` derives exact
                     // `derive_seq_seed(req_base_seed, s + acc_cnt)` with `step_offset == 0`.
                     let mut can_prelaunch = mb_idx < prelaunch_limit;
@@ -665,37 +672,17 @@ impl PpCoordinator {
         }
 
         // 4. Standard decode path (high concurrency C > 16, top_k > 64, grammar mask, or logprobs):
-        // Consume any drained `prefetched_result` only for unconstrained non-logprobs sequences,
-        // then pipeline remaining sequences.
-        let pure_greedy = step.is_pure_greedy();
+        // Rounds taken over from a drain answer their sequences; pipeline the remaining ones.
         let mut standard_indices = Vec::with_capacity(b);
         for (i, result) in results.iter_mut().enumerate() {
-            let seq_has_mask = seq_is_masked(&step, has_mask_provider, i);
-            let seq_wants_lp = seq_requests_logprobs(&step, i);
             let slot = step.input.state_slots[i];
-            let pos = step.input.positions[i];
-            let tok = step.input.token_ids[i];
-            let seed = step.seeds.get(i).copied().unwrap_or(0);
             if slot >= 0 && (slot as usize) < self.spec_slots.len() {
-                let prefetched = if !seq_has_mask && !seq_wants_lp {
-                    self.spec_slots[slot as usize]
-                        .prefetched_result
-                        .take()
-                        .filter(|pr| {
-                            pr.expected_pos == pos
-                                && pr.expected_tok == tok
-                                && (pure_greedy || pr.expected_seed == seed)
-                        })
-                } else {
-                    self.spec_slots[slot as usize].prefetched_result = None;
-                    None
-                };
                 self.spec_slots[slot as usize].pending_drafts = None;
-                if let Some(pr) = prefetched {
-                    *result = pr.accepted_tokens;
-                    verify_lens[i] = pr.verify_len;
-                    continue;
-                }
+            }
+            if let Some(round) = taken[i].take() {
+                *result = round.accepted_tokens;
+                verify_lens[i] = round.verify_len;
+                continue;
             }
             standard_indices.push(i);
         }

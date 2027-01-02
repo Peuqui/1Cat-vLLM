@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — PP Stage Rank Step Execution (Full-Duplex IB Ring, CUDA Graph & Zero-Sync Stage 3).
+// 1Cat-vLLM 2.0.0 — PP Stage Rank Step Execution (Full-Duplex IB Ring, CUDA Graph & Zero-Sync Last Stage).
 
 use std::ops::Range;
 use std::sync::Barrier;
@@ -16,6 +16,7 @@ use crate::engine::host_state_slab::{HostStateSlab, require_state_slab};
 use super::adaptive_verify::{engram_pre_graph_key, resolve_step_graph_and_xfer, verify_graph_key};
 use super::ib_gate::{PpIbSendGateShared, should_gate_prefill_ib};
 use super::ib_ring::PpIbRecvShared;
+use super::reply_collector::StageRankReply;
 use super::stage_lockstep::prepare_pp_step_maybe_vision_lockstep;
 use super::stage_spec_access::{
     clear_draft_aux_capture, has_draft, has_verify_rollback_state, max_round_seqs, max_verify_k,
@@ -26,9 +27,10 @@ use super::stage_step_pack::{filter_output_slot_tokens, forward_logit_indices};
 use super::stage_step_spec::{
     record_output_tokens_tls, record_prompt_tokens_tls, reset_sparse_slots_tls,
     run_standard_sample, run_verify6_sparse_rejection, seed_penalty_slots_tls,
+    settle_penalty_rounds_tls,
 };
 use super::stage_transport::StageTransport;
-use super::stage_worker::{StageAsyncState, StageRankReply, StageSamplerBufs};
+use super::stage_worker::{StageAsyncState, StageSamplerBufs};
 use super::wire::{
     PpWireFrame, PrefixControlDelta, STEP_MODE_PREFILL_CTX_ONLY, STEP_MODE_PREFILL_SPEC,
     STEP_MODE_VERIFY_SPEC, StageStepReply, pack_verify_accepts,
@@ -101,6 +103,10 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
             verify_k_cap as i32,
             stream,
         )?;
+        if runner.is_last_stage() {
+            // Before this step samples: a rejected round must not penalize its tokens.
+            settle_penalty_rounds_tls(&frame.commit_slots, &frame.commit_accept_idx);
+        }
         // `SharedEngramHost::commit_verify_accept` is serialized and deduplicated across
         // all TP ranks via monotonic `commit_seq` under `cache.lock()`, and every rank
         // runs it strictly before `prepare_engram_rows` on the same frame — no TP barrier needed.
@@ -126,11 +132,11 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
         |vb, vk| graph_cache.has(verify_graph_key(vb, vk)),
     );
 
-    // 1. Prepare step metadata, CPU Engram pread + H2D, & Stage-3 pre-staged verify ctx metadata
+    // 1. Prepare step metadata, CPU Engram pread + H2D, & the last stage's pre-staged verify ctx metadata
     //    (overlaps 100% with upstream stage compute and IB transfer!).
     //    On eager steps (`use_graph_key.is_none()`), `prepare_step` issues pageable metadata H2D;
     //    drain any prior async GPU compute first so pageable copies never race with in-flight
-    //    TP4 P2P-LL kernels under NVIDIA R575+/R580's process-global UVA rwlock.
+    //    the stage's P2P-LL kernels under NVIDIA R575+/R580's process-global UVA rwlock.
     if had_async_pending && use_graph_key.is_none() {
         stream_sync(stream)?;
     }
@@ -403,7 +409,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
         return Ok(StageRankReply::Ready(StageStepReply::Empty));
     }
 
-    // Last stage (Stage PP-1): snapshot C2 if any (no-op on Stage 3), save prefix tail states, then sample / draft.
+    // Last stage (Stage PP-1): snapshot C2 if any, save prefix tail states, then sample / draft.
     if is_verify && has_verify_rollback_state(runner) {
         require_speculator(runner)?.snapshot_verify_rollback_by_slot(
             &step.input.state_slots,
@@ -495,7 +501,7 @@ pub(super) fn execute_pp_rank_step<R: PipelineStage>(
                     stream,
                 )?;
             }
-            // Eliminate double hard CPU sync on Stage 3: launch pre-staged `ctx_commit` on
+            // Eliminate double hard CPU sync on the last stage: launch pre-staged `ctx_commit` on
             // `compute_stream` IMMEDIATELY after verify forward while `copy_stream` asynchronously
             // transfers `d_verify_tokens` to pinned host RAM and CPU prepares draft anchors!
             async_state.ev_verify_done.record(stream)?;
