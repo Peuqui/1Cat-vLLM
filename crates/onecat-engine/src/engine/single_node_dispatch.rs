@@ -440,22 +440,25 @@ pub(super) fn dispatch_work(
             // Move worker-only Vecs (especially 32 KiB-512 KiB `block_table` at 128K-256K ctx)
             // directly into `MtpRoundDispatch` with zero heap clone while keeping coordinator-side
             // commit & cost-model fields intact on `scheduled_mtp`.
-            let draft_sampling = if scheduled_mtp.all_pure_greedy {
-                Vec::new()
-            } else {
-                scheduled_mtp
-                    .sampling
-                    .iter()
-                    .zip(&scheduled_mtp.seeds)
-                    .map(|(sp, &seed)| onecat_models::DraftSamplingSpec {
-                        temperature: sp.temperature,
-                        top_p: sp.top_p,
-                        top_k: sp.top_k,
-                        min_p: sp.min_p,
-                        seed,
-                    })
-                    .collect()
-            };
+            let override_draft_tokens =
+                std::mem::take(&mut scheduled_mtp.round.override_draft_tokens);
+            let draft_sampling =
+                if scheduled_mtp.all_pure_greedy || !override_draft_tokens.is_empty() {
+                    Vec::new()
+                } else {
+                    scheduled_mtp
+                        .sampling
+                        .iter()
+                        .zip(&scheduled_mtp.seeds)
+                        .map(|(sp, &seed)| onecat_models::DraftSamplingSpec {
+                            temperature: sp.temperature,
+                            top_p: sp.top_p,
+                            top_k: sp.top_k,
+                            min_p: sp.min_p,
+                            seed,
+                        })
+                        .collect()
+                };
             let round_for_workers = onecat_models::MtpRoundInput {
                 num_seqs: scheduled_mtp.round.num_seqs,
                 mtp_steps: scheduled_mtp.round.mtp_steps,
@@ -473,6 +476,7 @@ pub(super) fn dispatch_work(
                 draft_sampling,
                 plain: scheduled_mtp.round.plain,
                 lora_adapter_ids: scheduled_mtp.round.lora_adapter_ids.clone(),
+                override_draft_tokens,
             };
             let dispatch = Arc::new(MtpRoundDispatch {
                 round: round_for_workers,

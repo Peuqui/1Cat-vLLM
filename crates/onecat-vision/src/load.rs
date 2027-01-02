@@ -14,8 +14,7 @@ use serde_json::Value;
 use tracing::info;
 
 use crate::arch::{ResizeMode, VisionArch};
-use crate::load_glm::{glm_metadata_from_json, read_required_json};
-use crate::load_shapes::{infer_patch_embed_dims, infer_vision_heads, isqrt_exact};
+use crate::load_glm::try_load_glm_metadata;
 use crate::pil_resample::fill_rows;
 use crate::tower::{
     VISION_ROWS_UNCHUNKED, VisionBlockWeights, VisionLayerNormWeights, VisionLinear,
@@ -507,14 +506,8 @@ impl VisionModelMetadata {
         pack_dir: &Path,
         has_vision_tower: bool,
     ) -> Result<Self> {
-        if has_vision_tower
-            && let Some(root) = read_json_either(model_dir, pack_dir, "config.json")
-            && VisionArch::from_config_json(&root) == VisionArch::GlmVl
-            && root.get("vision_config").is_some()
-        {
-            let dirs = [model_dir, pack_dir];
-            let processor = read_required_json(&dirs, "processor_config.json")?;
-            return glm_metadata_from_json(&root, &processor);
+        if let Some(meta) = try_load_glm_metadata(model_dir, pack_dir, has_vision_tower)? {
+            return Ok(meta);
         }
         Ok(Self::resolve_with_defaults(model_dir, pack_dir))
     }
@@ -699,7 +692,7 @@ impl VisionModelMetadata {
     }
 }
 
-fn read_json_either(primary: &Path, fallback: &Path, file: &str) -> Option<Value> {
+pub(crate) fn read_json_either(primary: &Path, fallback: &Path, file: &str) -> Option<Value> {
     for dir in [primary, fallback] {
         if dir.as_os_str().is_empty() {
             continue;
@@ -750,6 +743,53 @@ fn bind_linear(
         expected_out as i32,
         expected_in as i32,
     ))
+}
+
+fn infer_patch_embed_dims(shape: &[i64]) -> Result<(usize, usize, usize, usize)> {
+    match shape {
+        [out_c, in_c, t, ph, pw] if *in_c == 3 && ph == pw && *ph > 0 && *t > 0 => {
+            let (h, p, tp) = (*out_c as usize, *ph as usize, *t as usize);
+            Ok((h, p, tp, 3 * tp * p * p))
+        }
+        [out_c, in_c, ph, pw] if *in_c == 3 && ph == pw && *ph > 0 => {
+            let (h, p) = (*out_c as usize, *ph as usize);
+            Ok((h, p, 1, 3 * p * p))
+        }
+        [out_c, patch_dim] if *out_c > 0 && *patch_dim > 0 => {
+            let h = *out_c as usize;
+            let pd = *patch_dim as usize;
+            if pd.is_multiple_of(6)
+                && let Some(p) = isqrt_exact(pd / 6)
+            {
+                return Ok((h, p, 2, pd));
+            }
+            if pd.is_multiple_of(3)
+                && let Some(p) = isqrt_exact(pd / 3)
+            {
+                return Ok((h, p, 1, pd));
+            }
+            bail!("cannot infer (patch_size, temporal_patch_size) from patch_dim={pd}")
+        }
+        other => bail!("unsupported vision patch_embed.proj.weight shape {other:?}"),
+    }
+}
+
+fn infer_vision_heads(hidden_size: usize) -> Result<(usize, usize)> {
+    for &hd in &[72usize, 80, 64, 128] {
+        if hidden_size.is_multiple_of(hd) {
+            return Ok((hidden_size / hd, hd));
+        }
+    }
+    bail!("cannot infer vision num_heads/head_dim for hidden_size={hidden_size}")
+}
+
+fn isqrt_exact(n: usize) -> Option<usize> {
+    let s = (n as f64).sqrt().round() as usize;
+    if s.checked_mul(s) == Some(n) {
+        Some(s)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

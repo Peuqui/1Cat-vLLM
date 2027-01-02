@@ -199,6 +199,38 @@ impl Qwen35DenseRank {
         )
     }
 
+    /// Uploads CPU N-gram override draft tokens into `mtp.d_round_out` and scatters them into
+    /// `step_io.d_token_ids[b * (k + 1) + 1..=k]`, bypassing GPU MTP draft steps completely.
+    pub(super) fn upload_override_draft_tokens(
+        &mut self,
+        override_tokens: &[i32],
+        actual_b: usize,
+        eff_b: usize,
+        k: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let draft_count = actual_b * k;
+        let eff_count = eff_b * k;
+        let mtp = self.mtp_mut()?;
+        anyhow::ensure!(
+            override_tokens.len() == draft_count
+                && eff_count <= mtp.draft_out_cap
+                && eff_count <= mtp.h_round_out.len(),
+            "Qwen35 MTP override draft count mismatch ({draft_count}/{eff_count})"
+        );
+        mtp.h_round_out[..draft_count].copy_from_slice(override_tokens);
+        mtp.h_round_out[draft_count..eff_count].fill(0);
+        mtp.d_round_out
+            .copy_from_host_slice(&mtp.h_round_out[..eff_count], stream)?;
+        ops_spec::spec_scatter_draft_tokens(
+            DevicePtr::from_buf(&mtp.d_round_out),
+            DeviceMutPtr::from_buf(&self.step_io.d_token_ids),
+            eff_b as i32,
+            k as i32,
+            stream,
+        )
+    }
+
     /// Runs the lossless Target Verify greedy LM head (INT4-QPN4 coarse + exact FP16 Stage-2
     /// certification for `1 <= M <= 256`, `BoundedW8A8` fallback, else exact FP16) + TP reduction.
     pub(super) fn run_target_verify_lm_head_greedy(
