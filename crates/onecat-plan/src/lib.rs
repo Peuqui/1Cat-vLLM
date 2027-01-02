@@ -10,6 +10,7 @@ pub mod config;
 mod config_detect;
 pub mod deepseek_layout;
 mod device_probe;
+pub mod engram_graft;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixtures;
 pub mod gdp_rounds;
@@ -79,6 +80,7 @@ pub use deepseek_layout::{
     dsv41_compress_ratio, dsv41_default_pp_split, dsv41_is_kv_source, dsv41_kv_source_of,
     dsv41_pp_layout_problem, dsv41_stage_comp_cache_ratios,
 };
+pub use engram_graft::EngramGraftConfig;
 pub use glm_loop_config::GlmLoopConfig;
 pub use glm_tp::GlmTpDims;
 pub use glm_weights::{
