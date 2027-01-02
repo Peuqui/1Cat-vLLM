@@ -13,7 +13,8 @@ use onecat_weights::{WeightArena, f16_to_f32, f32_to_f16};
 use serde_json::Value;
 use tracing::info;
 
-use crate::arch::VisionArch;
+use crate::arch::{ResizeMode, VisionArch};
+use crate::load_glm::try_load_glm_metadata;
 use crate::pil_resample::fill_rows;
 use crate::tower::{
     VISION_ROWS_UNCHUNKED, VisionBlockWeights, VisionLayerNormWeights, VisionLinear,
@@ -465,6 +466,9 @@ pub struct VisionModelMetadata {
     pub vision_end_token_id: i32,
     pub image_token_id: i32,
     pub image_break_token_id: i32,
+    /// Extra multiplier on `patch_size * merge_size` for the canvas alignment (aligned-canvas mode).
+    pub patch_expand_factor: usize,
+    pub resize_mode: ResizeMode,
     /// DeepSeek: a picture wider than this many times its height is stretched onto its grid
     /// instead of padded, and planned as that wide at most.
     pub max_wh_ratio: Option<usize>,
@@ -485,13 +489,30 @@ impl Default for VisionModelMetadata {
             vision_end_token_id: DEFAULT_VISION_END_TOKEN_ID,
             image_token_id: DEFAULT_IMAGE_TOKEN_ID,
             image_break_token_id: -1,
+            patch_expand_factor: 1,
+            resize_mode: ResizeMode::Stretch,
             max_wh_ratio: None,
         }
     }
 }
 
 impl VisionModelMetadata {
-    pub fn from_model_dirs(model_dir: &Path, pack_dir: &Path) -> Self {
+    /// Resolves the metadata of the model in `model_dir` / `pack_dir`. With a loaded vision
+    /// tower, a GLM checkpoint with a `vision_config` is resolved strictly from its config files
+    /// (any gap is an error). The other families keep their defaults for absent keys, and so does
+    /// a server without a tower, which refuses pictures and so must not fail over their files.
+    pub fn from_model_dirs(
+        model_dir: &Path,
+        pack_dir: &Path,
+        has_vision_tower: bool,
+    ) -> Result<Self> {
+        if let Some(meta) = try_load_glm_metadata(model_dir, pack_dir, has_vision_tower)? {
+            return Ok(meta);
+        }
+        Ok(Self::resolve_with_defaults(model_dir, pack_dir))
+    }
+
+    fn resolve_with_defaults(model_dir: &Path, pack_dir: &Path) -> Self {
         let mut meta = Self::default();
         if let Some(root) = read_json_either(model_dir, pack_dir, "config.json") {
             meta.arch = VisionArch::from_config_json(&root);
@@ -671,7 +692,7 @@ impl VisionModelMetadata {
     }
 }
 
-fn read_json_either(primary: &Path, fallback: &Path, file: &str) -> Option<Value> {
+pub(crate) fn read_json_either(primary: &Path, fallback: &Path, file: &str) -> Option<Value> {
     for dir in [primary, fallback] {
         if dir.as_os_str().is_empty() {
             continue;

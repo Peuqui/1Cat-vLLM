@@ -17,6 +17,7 @@ use anyhow::{Context, Result, bail};
 use crate::format::{ONECW_FLAG_REPLICATED_OMITTED, OnecwTensorMeta};
 use crate::onecw_writer::OnecwFile;
 use crate::pack_dsv41::resolve_pp_partition;
+use crate::pack_ops::HF_AUX_FILES;
 use crate::stream_writer::StreamingOnecwWriter;
 
 const STREAM_COPY_BUF: usize = 8 * 1024 * 1024;
@@ -288,15 +289,7 @@ pub fn rebalance_onecw_pp4(req: &RebalanceStageRequest) -> Result<RebalanceSumma
     fs::create_dir_all(&req.out_dir)
         .with_context(|| format!("failed creating '{}'", req.out_dir.display()))?;
 
-    for fname in [
-        "config.json",
-        "generation_config.json",
-        "tokenizer.json",
-        "tokenizer_config.json",
-        "special_tokens_map.json",
-        "chat_template.jinja",
-        "pack_meta.json",
-    ] {
+    for &fname in HF_AUX_FILES.iter().chain(&["pack_meta.json"]) {
         let src_f = req.sources[0].join(fname);
         if src_f.is_file() {
             let dst_f = req.out_dir.join(fname);
