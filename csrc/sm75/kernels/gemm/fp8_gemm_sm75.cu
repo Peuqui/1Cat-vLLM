@@ -14,6 +14,7 @@
 #include "onecat/ops_moe.h"
 #include "onecat/ops_norm_quant.h"
 #include "runtime/internal.hpp"
+#include "runtime/row_invariant.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -304,6 +305,23 @@ onecat::sm75::gemm_detail::Fp8TileArgs fp8_tile_args(
   return t;
 }
 
+// A `row_invariant` call (runtime/row_invariant.hpp): the BN16 kernel serves
+// every row count, so that a row is summed in one order.
+template <bool FUSE_SILU, bool DIRECT_PUSH>
+OnecatStatus launch_fp8_row_invariant_sm75(
+    const void* input, const void* w_codes, const void* w_scales, void* output,
+    int32_t m, int32_t n, int32_t k, int32_t block_n, int32_t block_k,
+    const onecat::sm70::nvfp4_detail::DirectPushMailbox& mb,
+    int32_t push_world, cudaStream_t cu_stream) {
+  fp8_turing_k4_n16_m8_sm75_kernel<FUSE_SILU, DIRECT_PUSH>
+      <<<static_cast<unsigned>(n >> 4), 128, 0, cu_stream>>>(
+          static_cast<const half*>(input), static_cast<const uint4*>(w_codes),
+          static_cast<const float*>(w_scales), nullptr,
+          static_cast<half*>(output), m, n, k, block_n > 0 ? block_n : 128,
+          block_k > 0 ? block_k : 128, mb, push_world);
+  return check_kernel_launch("fp8_row_invariant_sm75");
+}
+
 OnecatStatus launch_fp8_single_sm75(OnecatSession sess, int dev,
                                     const void* input, const void* w_codes,
                                     const void* w_scales, const void* bias,
@@ -311,8 +329,14 @@ OnecatStatus launch_fp8_single_sm75(OnecatSession sess, int dev,
                                     size_t workspace_bytes, int32_t m,
                                     int32_t n, int32_t k, int32_t block_n,
                                     int32_t block_k, OnecatQuantLayout layout,
-                                    cudaStream_t cu_stream) {
+                                    cudaStream_t cu_stream,
+                                    bool row_invariant = false) {
   if (m == 0) return ONECAT_OK;
+  if (row_invariant) {
+    return launch_fp8_row_invariant_sm75<false, false>(
+        input, w_codes, w_scales, output, m, n, k, block_n, block_k, {}, 0,
+        cu_stream);
+  }
   // MX32 (E8M0 byte scales) has its own kernels; only the chunked cuBLAS
   // prefill below is shared with the FP32-scale layouts.
   const bool mx32 = layout == ONECAT_LAYOUT_FP8_MX32;
@@ -525,6 +549,38 @@ OnecatStatus launch_fp8_single_sm75(OnecatSession sess, int dev,
   return ONECAT_OK;
 }
 
+OnecatStatus launch_dense_row_invariant_sm75(OnecatSession sess,
+                                             const OnecatDenseLinearExDesc& d,
+                                             OnecatStream stream) {
+  const OnecatStatus served = onecat::detail::check_row_invariant_dense(
+      "onecat_dense_linear_ex", d);
+  if (served != ONECAT_OK) return served;
+  onecat::detail::ScopedDevice dg(resolve_device(sess, stream));
+  ONECAT_CUDA_CHECK(dg.err);
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  onecat::sm70::nvfp4_detail::DirectPushMailbox mb{};
+  if (d.fuse_silu_mul) {
+    return launch_fp8_row_invariant_sm75<true, false>(
+        d.a_fp16, d.w_codes[0], d.w_scales[0], d.outputs[0], d.m,
+        d.w_n_list[0] / 2, d.k, d.block_n, d.block_k, mb, 0, cu_stream);
+  }
+  if (onecat::detail::dense_pushes(d)) {
+    mb.slot0[0] = static_cast<uint4*>(d.slot0_peer0);
+    mb.slot0[1] = static_cast<uint4*>(d.slot0_peer1);
+    mb.slot0[2] = static_cast<uint4*>(d.slot0_peer2);
+    mb.slot1[0] = static_cast<uint4*>(d.slot1_peer0);
+    mb.slot1[1] = static_cast<uint4*>(d.slot1_peer1);
+    mb.slot1[2] = static_cast<uint4*>(d.slot1_peer2);
+    mb.push_gen = d.push_gen;
+    return launch_fp8_row_invariant_sm75<false, true>(
+        d.a_fp16, d.w_codes[0], d.w_scales[0], d.outputs[0], d.m, d.w_n_list[0],
+        d.k, d.block_n, d.block_k, mb, d.push_world_size, cu_stream);
+  }
+  return launch_fp8_row_invariant_sm75<false, false>(
+      d.a_fp16, d.w_codes[0], d.w_scales[0], d.outputs[0], d.m, d.w_n_list[0],
+      d.k, d.block_n, d.block_k, mb, 0, cu_stream);
+}
+
 }  // namespace
 
 extern "C" {
@@ -582,6 +638,12 @@ OnecatStatus onecat_gemm_fp8(OnecatSession sess, const OnecatGemmFp8Desc* desc,
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->m == 0) return ONECAT_OK;
+  if (desc->row_invariant) {
+    const OnecatStatus served = onecat::detail::check_row_invariant_fp8(
+        "onecat_gemm_fp8", desc->layout, desc->input, desc->weight_codes,
+        desc->bias, desc->m, desc->n, desc->k, desc->block_n, desc->block_k);
+    if (served != ONECAT_OK) return served;
+  }
   const int dev = resolve_device(sess, stream);
   onecat::detail::ScopedDevice dg(dev);
   ONECAT_CUDA_CHECK(dg.err);
@@ -589,7 +651,7 @@ OnecatStatus onecat_gemm_fp8(OnecatSession sess, const OnecatGemmFp8Desc* desc,
       sess, dev, desc->input, desc->weight_codes, desc->weight_scales,
       desc->bias, desc->output, desc->workspace, desc->workspace_bytes, desc->m,
       desc->n, desc->k, desc->block_n, desc->block_k, desc->layout,
-      onecat::detail::unwrap_stream(stream));
+      onecat::detail::unwrap_stream(stream), desc->row_invariant);
 }
 
 OnecatStatus onecat_gemm_fp8_grouped2_sm70(OnecatSession sess,
@@ -606,6 +668,13 @@ OnecatStatus onecat_gemm_fp8_grouped2_sm70(OnecatSession sess,
         "onecat_gemm_fp8_grouped2_sm70: ONECAT_LAYOUT_FP8_MX32 is not "
         "supported");
     return ONECAT_ERR_UNSUPPORTED;
+  }
+  if (desc->row_invariant) {
+    const OnecatStatus served = onecat::detail::check_row_invariant_fp8(
+        "onecat_gemm_fp8_grouped2_sm70", desc->layout, desc->input,
+        desc->weight_codes, desc->bias, desc->m, desc->n / 2, desc->k,
+        desc->block_n, desc->block_k);
+    if (served != ONECAT_OK) return served;
   }
   const int dev = resolve_device(sess, stream);
   onecat::detail::ScopedDevice dg(dev);
@@ -628,7 +697,7 @@ OnecatStatus onecat_gemm_fp8_grouped2_sm70(OnecatSession sess,
           sess, dev, in_h + static_cast<size_t>(g) * desc->k,
           wc + g * w_half_bytes, ws + g * s_half_elems, nullptr,
           out_h + g * half_n, desc->workspace, desc->workspace_bytes, 1, half_n,
-          desc->k, bn, bk, desc->layout, cu_stream);
+          desc->k, bn, bk, desc->layout, cu_stream, desc->row_invariant);
       if (st != ONECAT_OK) return st;
     }
     return ONECAT_OK;
@@ -646,7 +715,7 @@ OnecatStatus onecat_gemm_fp8_grouped2_sm70(OnecatSession sess,
         sess, dev, in_h + static_cast<size_t>(g) * desc->m * desc->k,
         wc + g * w_half_bytes, ws + g * s_half_elems, nullptr, tmp_out, sub_ws,
         sub_ws_bytes, desc->m, half_n, desc->k, bn, bk, desc->layout,
-        cu_stream);
+        cu_stream, desc->row_invariant);
     if (st != ONECAT_OK) return st;
     const dim3 grid(static_cast<unsigned>(ceil_div(half_n, 256)),
                     static_cast<unsigned>(desc->m));
@@ -668,6 +737,9 @@ OnecatStatus onecat_dense_linear_ex(OnecatSession sess,
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->m == 0) return ONECAT_OK;
+  if (desc->row_invariant) {
+    return launch_dense_row_invariant_sm75(sess, *desc, stream);
+  }
   // The fused and split paths read FP32 scales; MX32 only as one plain GEMM.
   if (desc->weight_dtype == ONECAT_DTYPE_FP8_E4M3 &&
       desc->layout == ONECAT_LAYOUT_FP8_MX32 &&
@@ -1131,6 +1203,9 @@ OnecatStatus onecat_dense_linear_ex_rmsnorm(
     const void* norm_weight_fp16, float norm_eps, OnecatStream stream) {
   if (!sess || !desc || !norm_weight_fp16) return ONECAT_ERR_INVALID_ARG;
   if (desc->m == 0) return ONECAT_OK;
+  if (desc->row_invariant) {
+    return onecat::detail::row_invariant_rmsnorm_unserved();
+  }
   const size_t x_bytes = align_up_size(
       static_cast<size_t>(desc->m) * desc->k * sizeof(half), 256u);
   if (!desc->workspace || desc->workspace_bytes < x_bytes) {
