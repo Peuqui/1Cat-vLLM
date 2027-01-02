@@ -5729,6 +5729,71 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatNgramGateDesc, eps),
     ),
     (
+        "OnecatNgramSparseGateDesc",
+        None,
+        size_of::<ffi::OnecatNgramSparseGateDesc>(),
+    ),
+    (
+        "OnecatNgramSparseGateDesc",
+        Some("hidden_inout"),
+        offset_of!(ffi::OnecatNgramSparseGateDesc, hidden_inout),
+    ),
+    (
+        "OnecatNgramSparseGateDesc",
+        Some("k_proj"),
+        offset_of!(ffi::OnecatNgramSparseGateDesc, k_proj),
+    ),
+    (
+        "OnecatNgramSparseGateDesc",
+        Some("v_proj"),
+        offset_of!(ffi::OnecatNgramSparseGateDesc, v_proj),
+    ),
+    (
+        "OnecatNgramSparseGateDesc",
+        Some("norm_h_w"),
+        offset_of!(ffi::OnecatNgramSparseGateDesc, norm_h_w),
+    ),
+    (
+        "OnecatNgramSparseGateDesc",
+        Some("norm_k_w"),
+        offset_of!(ffi::OnecatNgramSparseGateDesc, norm_k_w),
+    ),
+    (
+        "OnecatNgramSparseGateDesc",
+        Some("valid_mask"),
+        offset_of!(ffi::OnecatNgramSparseGateDesc, valid_mask),
+    ),
+    (
+        "OnecatNgramSparseGateDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatNgramSparseGateDesc, num_tokens),
+    ),
+    (
+        "OnecatNgramSparseGateDesc",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatNgramSparseGateDesc, hidden_size),
+    ),
+    (
+        "OnecatNgramSparseGateDesc",
+        Some("eps"),
+        offset_of!(ffi::OnecatNgramSparseGateDesc, eps),
+    ),
+    (
+        "OnecatNgramSparseGateDesc",
+        Some("gate_bias"),
+        offset_of!(ffi::OnecatNgramSparseGateDesc, gate_bias),
+    ),
+    (
+        "OnecatNgramSparseGateDesc",
+        Some("tau"),
+        offset_of!(ffi::OnecatNgramSparseGateDesc, tau),
+    ),
+    (
+        "OnecatNgramSparseGateDesc",
+        Some("scale"),
+        offset_of!(ffi::OnecatNgramSparseGateDesc, scale),
+    ),
+    (
         "OnecatNgramDilatedConvDesc",
         None,
         size_of::<ffi::OnecatNgramDilatedConvDesc>(),

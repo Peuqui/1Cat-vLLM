@@ -120,6 +120,22 @@ impl SM70ExecutionPlan {
         backend: &BackendInfo,
     ) -> Result<Self> {
         scheduler.validate_for_stages(config.pp_size())?;
+        // Preflight and startup must price the same optional weights and scratch.
+        let mut configured;
+        let model_cfg = if let Some(graft) = &scheduler.engram_graft {
+            configured = model_cfg.clone();
+            configured.with_engram_graft(graft.clone());
+            &configured
+        } else {
+            model_cfg
+        };
+        if model_cfg.sources.engram_graft.is_some() && model_cfg.family != ModelFamily::MuseGlimmer
+        {
+            bail!(
+                "--engram-graft requires MuseGlimmer, got {}",
+                model_cfg.family.as_str()
+            );
+        }
         // Fixed before any capacity decision so every KV backend gets the same positions.
         let qwen4_rope = model_cfg.resolve_qwen4_rope(config.max_context)?;
         if config.pp_size() > 1 && !model_cfg.family.supports_pipeline_parallel() {

@@ -92,6 +92,10 @@ impl ModelRunner for MuseGlimmerRank {
             swa.reset_slots(&input.reset_state_slots);
             swa.stage_step(input, stream)?;
         }
+        if let Some(ref mut eg) = self.engram_graft {
+            eg.reset_slots(&input.reset_state_slots);
+            eg.stage_step_and_upload(input, stream)?;
+        }
         self.step_io.upload_step(input, |s| s, stream)
     }
 
@@ -117,6 +121,9 @@ impl ModelRunner for MuseGlimmerRank {
         )?;
         if let Some(ref mut swa) = self.swa_ring {
             swa.stage_graph_capture(bucket_size, dims.max_blocks_per_seq as usize, stream)?;
+        }
+        if let Some(ref mut eg) = self.engram_graft {
+            eg.clear_staging(bucket_size, stream)?;
         }
         Ok(dims)
     }
@@ -155,6 +162,10 @@ impl ModelRunner for MuseGlimmerRank {
                 self.step_io.max_blocks_per_seq_cap,
                 stream,
             )?;
+        }
+        if let Some(ref mut eg) = self.engram_graft {
+            eg.reset_slots(&input.reset_state_slots);
+            eg.stage_step_and_upload_padded(input, bucket_size, stream)?;
         }
         Ok(())
     }
@@ -278,12 +289,18 @@ impl ModelRunner for MuseGlimmerRank {
                 }
             }
         }
+        if let Some(ref mut eg) = self.engram_graft {
+            eg.copy_states(copies);
+        }
         Ok(())
     }
 
     fn save_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
         if let Some(ref mut swa) = self.swa_ring {
             swa.save_prefix_tails(copies, false, stream)?;
+        }
+        if let Some(ref mut eg) = self.engram_graft {
+            eg.copy_states(copies);
         }
         Ok(())
     }
@@ -301,12 +318,18 @@ impl ModelRunner for MuseGlimmerRank {
             }
             swa.save_prefix_tails_at(saves, stream)?;
         }
+        if let Some(ref mut eg) = self.engram_graft {
+            eg.save_state_tails(saves);
+        }
         Ok(())
     }
 
     fn release_gdn_slots(&mut self, slots: &[i32]) {
         if let Some(ref mut swa) = self.swa_ring {
             swa.release_slots(slots);
+        }
+        if let Some(ref mut eg) = self.engram_graft {
+            eg.reset_slots(slots);
         }
     }
 
