@@ -723,6 +723,8 @@ pub struct Mistral5Rank {
     pub(super) d_gdn_state_slots: DeviceBuffer,
     pub(super) h_gdn_state_slots: PinnedBuf<i32>,
     pub(super) d_verify_out_gdn_slots: DeviceBuffer,
+    /// Slots and plans of states that are made outside a round (`kept_rounds.rs`).
+    pub(super) d_gdn_moves: DeviceBuffer,
     pub(super) split: SplitSavePlan,
     // Saved pre-KV free VRAM & post-warmup floor for TP-lockstep warmup_comm gates.
     pub(super) pre_kv_free_bytes: usize,

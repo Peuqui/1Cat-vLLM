@@ -18,6 +18,7 @@ use crate::{
 };
 
 use super::decode_rows::{VERIFY_ROWS_MAX_TOKENS, decode_rows_fit, forward_decode_rows};
+use super::kept_rounds::plan_of;
 use super::mtp::{MtpCtrlPtrs, MtpStepArgs, MtpStepScratch};
 use super::types::{Mistral5MtpState, Mistral5Rank};
 
@@ -82,6 +83,7 @@ impl Mistral5Rank {
         block_size: i32,
         dummy_slot: i32,
         phys_dummy_gdn: i32,
+        unused_out: i32,
     ) {
         let k1 = k + 1;
         for b in actual_b..eff_b {
@@ -94,7 +96,7 @@ impl Mistral5Rank {
                 mtp.h_round_meta[off.v_tok + idx] = 0;
                 mtp.h_round_meta[off.v_pos + idx] = j as i32;
                 mtp.h_round_meta[off.v_slot + idx] = dummy_slot + (j as i32).min(block_size - 1);
-                mtp.h_round_meta[off.v_out_ss + idx] = phys_dummy_gdn;
+                mtp.h_round_meta[off.v_out_ss + idx] = unused_out;
             }
         }
         mtp.h_round_meta[off.v_qs + eff_b] = off.vt as i32;
@@ -149,14 +151,33 @@ impl Mistral5Rank {
             self.shared.dsa_kv.virtual_dummy_block * block_size,
             self.shared.gdn_pool.phys_dummy_slot,
         );
-        let phys_in = self
-            .shared
-            .gdn_pool
-            .map_logical_slots_to_phys(&round.state_slots[..actual_b])?;
-        let phys_out = self
-            .shared
-            .gdn_pool
-            .map_logical_slots_to_phys(&round.out_state_slots[..actual_verify])?;
+        // Where the states are, and for every token where the one after it goes; or, if a round keeps
+        // its inputs instead, the plan of each sequence and nothing behind them.
+        let pool = &self.shared.gdn_pool;
+        let (phys_in, phys_out, unused_out) = if pool.verify_replay_enabled() {
+            pool.begin_verify_round_shared(k1);
+            let seats = pool.rbuf_nmax() as i32;
+            let (mut from, mut plans) = (Vec::with_capacity(actual_b), vec![0; actual_verify]);
+            for (b, plan) in plans.iter_mut().take(actual_b).enumerate() {
+                let (seat, rows) = (round.mtp_seq_slots[b], b * k1..(b + 1) * k1);
+                ensure!((0..seats).contains(&seat), "mtp_seq_slots[{b}]={seat} OOB");
+                let (phys, held, rmap) = pool.prepare_verify_seq_shared(
+                    round.state_slots[b],
+                    seat,
+                    &round.out_state_slots[rows],
+                    true,
+                );
+                from.push(phys);
+                *plan = plan_of(held, rmap);
+            }
+            (from, plans, 0)
+        } else {
+            (
+                pool.map_logical_slots_to_phys(&round.state_slots[..actual_b])?,
+                pool.map_logical_slots_to_phys(&round.out_state_slots[..actual_verify])?,
+                phys_dummy_gdn,
+            )
+        };
 
         self.upload_mtp_bt_and_t2s(
             Some((
@@ -220,6 +241,7 @@ impl Mistral5Rank {
                 block_size,
                 dummy_slot,
                 phys_dummy_gdn,
+                unused_out,
             );
             // Host-only trailer consumed by execute_mtp_sync_impl (never uploaded beyond off.total_len).
             mtp.h_round_meta[cap - 3] = eff_b as i32;
@@ -417,6 +439,12 @@ impl Mistral5Rank {
         let (max_k, max_batch_mtp) = self.mtp_ref().map(|m| (m.steps, m.max_batch))?;
         let k = (sync.mtp_steps as usize).clamp(1, max_k);
         let k1 = k + 1;
+        self.shared.gdn_pool.commit_verify_accept_shared(
+            &sync.accept_indices,
+            &sync.mtp_seq_slots,
+            actual_b,
+            true,
+        );
 
         let (eff_b, max_kv_len, verify_used_graph) = {
             let mtp = self.mtp_mut()?;
@@ -479,6 +507,8 @@ impl Mistral5Rank {
         self.upload_mtp_bt_and_t2s(None, 0, b, k + 1, false, st)?;
         let bs = self.shared.dsa_kv.block_size.max(1);
         let dummy_gdn = self.shared.gdn_pool.phys_dummy_slot;
+        let keeps_rounds = self.shared.gdn_pool.verify_replay_enabled();
+        let unused_out = if keeps_rounds { 0 } else { dummy_gdn };
         let row_b = (self.shared.ctx.hidden_size as usize) * 2;
         let (dummy_slot, off) = (
             self.shared.dsa_kv.virtual_dummy_block * bs,
@@ -489,7 +519,7 @@ impl Mistral5Rank {
             off.total_len + 3 <= mtp.h_round_meta.len(),
             "capture h_round_meta overflow"
         );
-        Self::fill_dummy_round_meta_tail(mtp, off, 0, b, k, bs, dummy_slot, dummy_gdn);
+        Self::fill_dummy_round_meta_tail(mtp, off, 0, b, k, bs, dummy_slot, dummy_gdn, unused_out);
         mtp.d_round_meta
             .copy_from_host_slice(&mtp.h_round_meta[..off.total_len], st)?;
         ops_mem::memset_async(DeviceMutPtr::from_buf(&mtp.d_draft_h_in), 0, b * row_b, st)
