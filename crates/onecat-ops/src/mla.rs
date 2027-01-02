@@ -610,16 +610,6 @@ pub fn attn_mla_index_topk_dcp_coal(
 }
 
 #[inline]
-pub fn attn_mla_latent_int8(
-    sess: &Session,
-    desc: &OnecatMlaLatentInt8Desc,
-    stream: OnecatStream,
-) -> Result<()> {
-    check(unsafe { ffi::onecat_attn_mla_latent_int8(sess.raw(), desc, stream) })?;
-    Ok(())
-}
-
-#[inline]
 pub fn hadamard128_fp16(desc: &OnecatHadamard128Desc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_hadamard128_fp16(desc, stream) })?;
     Ok(())
@@ -637,5 +627,15 @@ pub fn pooled_key_expand_topk(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_pooled_key_expand_topk(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn attn_mla_latent_int8(
+    sess: &Session,
+    desc: &OnecatMlaLatentInt8Desc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_latent_int8(sess.raw(), desc, stream) })?;
     Ok(())
 }
