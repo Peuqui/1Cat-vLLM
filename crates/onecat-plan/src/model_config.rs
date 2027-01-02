@@ -162,8 +162,10 @@ pub struct ModelConfig {
     pub mla_qk_nope_head_dim: usize,
     #[serde(default)]
     pub mla_v_head_dim: usize,
-    /// Sparse indexer of the MLA layers (`index_head_dim`, `index_n_heads`, `index_kpool`:
-    /// tokens per pooled key; 0 when absent).
+    /// Sparse indexer of the MLA layers (`index_topk`, `index_head_dim`, `index_n_heads`,
+    /// `index_kpool`: tokens per pooled key; 0 when absent).
+    #[serde(default)]
+    pub index_topk: usize,
     #[serde(default)]
     pub index_head_dim: usize,
     #[serde(default)]
@@ -476,6 +478,7 @@ impl ModelConfig {
         let mla_kv_lora_rank = get_usize(text, "kv_lora_rank", 0);
         let mla_qk_nope_head_dim = get_usize(text, "qk_nope_head_dim", 0);
         let mla_v_head_dim = get_usize(text, "v_head_dim", 0);
+        let index_topk = get_usize(text, "index_topk", 0);
         let index_head_dim = get_usize(text, "index_head_dim", 0);
         let index_n_heads = get_usize(text, "index_n_heads", 0);
         let index_kpool = get_usize(text, "index_kpool", 0);
@@ -613,6 +616,7 @@ impl ModelConfig {
             mla_kv_lora_rank,
             mla_qk_nope_head_dim,
             mla_v_head_dim,
+            index_topk,
             index_head_dim,
             index_n_heads,
             index_kpool,

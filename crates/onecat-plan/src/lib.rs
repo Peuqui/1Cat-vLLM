@@ -20,10 +20,22 @@ mod glm_config_check;
 #[cfg(test)]
 mod glm_family_tests;
 pub mod glm_loop_config;
+mod glm_scratch;
+#[cfg(test)]
+mod glm_scratch_launch_tests;
+mod glm_scratch_layout;
+#[cfg(test)]
+mod glm_scratch_layout_tests;
+mod glm_scratch_steps;
+#[cfg(test)]
+mod glm_scratch_steps_tests;
 mod glm_tp;
 #[cfg(test)]
 mod glm_tp_weights_tests;
 mod glm_weights;
+mod glm_workspace;
+#[cfg(test)]
+mod glm_workspace_tests;
 pub mod host_kv_budget;
 mod host_resident;
 pub mod inkling2_layout;
@@ -46,6 +58,9 @@ mod qwen4_budget;
 mod qwen4_rope;
 pub mod recipe;
 pub mod scheduler_config;
+mod scratch_layout;
+#[cfg(test)]
+mod scratch_layout_tests;
 mod short_prompt_chunking;
 mod spec_policy;
 #[cfg(test)]
@@ -82,11 +97,23 @@ pub use deepseek_layout::{
 };
 pub use engram_graft::EngramGraftConfig;
 pub use glm_loop_config::GlmLoopConfig;
+pub use glm_scratch::{
+    GLM_ATTN_WORKSPACE_BYTES, GLM_HC_MIX_COLS, GLM_HC_STREAMS, GLM_KDA_GATE_RANK, GLM_PHASE_DENSE,
+    GLM_PHASE_EMBED, GLM_PHASE_HEAD, GLM_PHASE_KDA, GLM_PHASE_MLA, GLM_PHASE_MOE, GlmScratchDims,
+    GlmStageLayers, GlmStageScratchBytes, GlmStageScratchLayout, GlmStageScratchSlots,
+    HcScratchBytes, HcScratchSlots, IndexerDims, IndexerOwned, IndexerScratchBytes,
+    IndexerScratchSlots, KdaScratchBytes, KdaScratchSlots, MlaDims, MlaScratchBytes,
+    MlaScratchSlots, MlpScratchBytes, MlpScratchSlots, MoeScratchBytes, MoeScratchSlots, PlaceFn,
+    glm_stage_scratch_bytes, hc_scratch_bytes, indexer_row_width, indexer_scratch_bytes,
+    indexer_topk_pools, kda_bfg_width, kda_scratch_bytes, mla_scratch_bytes, mlp_scratch_bytes,
+    moe_scratch_bytes,
+};
 pub use glm_tp::GlmTpDims;
 pub use glm_weights::{
     GlmPackedTensor, ONECW_TENSOR_ALIGN, glm_arena_bytes, glm_embedding_tensor, glm_head_tensors,
     glm_layer_tensors,
 };
+pub use glm_workspace::GLM_KDA_CHUNK_MIN_WINDOW;
 pub use host_kv_budget::{
     HostKvPlan, HostKvTierMode, compact_kv_page_bytes, kv_replica_group_size,
     resolve_dflash2_draft_kv_codec, resolve_mtp_draft_kv_codec,
@@ -111,6 +138,10 @@ pub use scheduler_config::{
     DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind,
     MAX_PREFIX_STATE_VRAM_RATIO, MAX_SCHEDULE_CONSERVATIVENESS, MIN_PREFIX_STATE_VRAM_RATIO,
     PdRole, RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
+};
+pub use scratch_layout::{
+    PersistentScratch, PhasedScratch, SCRATCH_ALIGN, ScratchLayout, ScratchLife, ScratchPhase,
+    ScratchPlacement, ScratchSlot, ScratchSteps, scratch_aligned,
 };
 pub use short_prompt_chunking::ShortPromptChunking;
 pub use spec_policy::{ThroughputRule, VerifyLengthConfig, VerifyLengthParams};

@@ -468,8 +468,10 @@ fn deepseek_tokens(width: usize, height: usize, min_pixels: Option<usize>) -> (u
     ));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
-    let meta = onecat_vision::VisionModelMetadata::from_model_dirs(&dir, std::path::Path::new(""));
+    let meta =
+        onecat_vision::VisionModelMetadata::from_model_dirs(&dir, std::path::Path::new(""), true);
     std::fs::remove_dir_all(&dir).unwrap();
+    let meta = meta.unwrap();
 
     let tower = DeepseekV41VisionConfig::from_config_json(&config).unwrap();
     let planned = plan_deepseek_v41_grid(
@@ -528,6 +530,7 @@ fn a_video_is_refused_before_it_reaches_a_single_frame_tower() {
         VisionArch::Inkling2,
         VisionArch::MistralPixtral,
         VisionArch::MuseGlimmer,
+        VisionArch::GlmVl,
     ] {
         let meta = onecat_vision::VisionModelMetadata {
             arch,
@@ -547,4 +550,24 @@ fn a_video_is_refused_before_it_reaches_a_single_frame_tower() {
         let error = result.map(|_| ()).expect_err(&format!("{arch:?}"));
         assert!(error.to_string().contains("video"), "{arch:?}: {error:#}");
     }
+}
+
+/// The same refusal before anything of the clip is fetched or decoded.
+#[test]
+fn a_video_is_refused_before_it_is_decoded() {
+    use crate::chat_template::{MediaPart, VisionPixelBounds};
+    use crate::vision_input::validate_media_support;
+    use onecat_vision::VisionArch;
+    let clip = [MediaPart::Video {
+        frames: vec![crate::media_parse::parse_image_url(
+            "https://example.com/f0.png",
+        )],
+        bounds: VisionPixelBounds::default(),
+    }];
+    assert!(validate_media_support(&clip, true, VisionArch::QwenVl, "vlm-model").is_ok());
+    let error = validate_media_support(&clip, true, VisionArch::GlmVl, "vlm-model").unwrap_err();
+    assert!(
+        error.to_string().contains("video input is not supported"),
+        "{error:#}"
+    );
 }

@@ -29,8 +29,9 @@ pub(super) struct CompiledVisionBridge {
 }
 
 impl CompiledVisionBridge {
-    pub(super) fn new(enabled: bool, model_dir: &Path, pack_dir: &Path) -> Self {
-        let meta = VisionModelMetadata::from_model_dirs(model_dir, pack_dir);
+    pub(super) fn new(enabled: bool, model_dir: &Path, pack_dir: &Path) -> Result<Self> {
+        let meta = VisionModelMetadata::from_model_dirs(model_dir, pack_dir, enabled)
+            .context("failed to resolve the vision metadata of the model")?;
         let cfg = DeepseekV41VisionConfig {
             patch_size: meta.patch_size.max(1),
             downsample_ratio: meta.merge_size.max(1),
@@ -39,14 +40,14 @@ impl CompiledVisionBridge {
             image_token_id: meta.image_token_id,
             ..DeepseekV41VisionConfig::default()
         };
-        Self {
+        Ok(Self {
             enabled,
             cfg,
             cached: HashMap::with_capacity(VISION_CACHE_CAP),
             lru: VecDeque::with_capacity(VISION_CACHE_CAP),
             tick: 1,
             next_step_id: 1u64 << 60,
-        }
+        })
     }
 
     fn mark_cached(&mut self, hash: u64) {

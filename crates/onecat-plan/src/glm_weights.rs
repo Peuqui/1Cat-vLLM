@@ -23,6 +23,7 @@
 
 use anyhow::{Result, anyhow, bail};
 
+use crate::glm_scratch::{GLM_HC_MIX_COLS, GLM_HC_STREAMS, GLM_KDA_GATE_RANK};
 use crate::glm_tp::GlmTpDims;
 use crate::model_config::{LayerKind, ModelConfig};
 use crate::nvfp4_scales::GLM_EXPERT_SCALES;
@@ -35,14 +36,8 @@ use crate::tp_split::TpSplit;
 /// Alignment of every tensor in the `.1cw` arena, in bytes (the writer pads each tensor to it).
 pub const ONECW_TENSOR_ALIGN: u64 = 256;
 
-/// Residual streams of the manifold-constrained hyper-connections (`hc_mult`).
-pub const GLM_HC_STREAMS: usize = 4;
-/// Columns of one hyper-connection mix (`hc_attn_fn` / `hc_ffn_fn` rows before the streams).
-pub const GLM_HC_MIX_COLS: usize = 24;
 /// Logit scales of one hyper-connection mix.
 pub const GLM_HC_SCALES: usize = 3;
-/// Width of the low-rank gate branches (`f_a`, `g_a`) of a KDA layer.
-pub const GLM_KDA_GATE_RANK: usize = 128;
 
 /// Values per NVFP4 scale (`group_size` 16).
 const NVFP4_GROUP: usize = 16;
