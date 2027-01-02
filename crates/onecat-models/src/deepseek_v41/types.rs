@@ -12,9 +12,8 @@ use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatGemmFp16Desc, OnecatQuantLayout,
     OnecatStream, PinnedBuf, Session,
 };
-use onecat_weights::WeightArena;
+use onecat_weights::{LinearWeight, WeightArena};
 
-use crate::LinearWeight;
 use crate::blocks::{BucketedGraphRunner, SlotClaim, SlotRing};
 
 use super::engram::EngramGpuWeights;
@@ -327,6 +326,7 @@ pub(super) fn router_gemm_fp16(
             beta: 0.0,
             out_fp32: true,
             accumulate_fp32: true,
+            row_invariant: false,
         },
         stream,
     )

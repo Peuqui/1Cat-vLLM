@@ -10,13 +10,13 @@ use onecat_ops::{
     OnecatRmsNormDesc, OnecatStream, Session,
 };
 
-use crate::LinearWeight;
 use crate::blocks::dflash2::DFlash2Shared;
 use crate::blocks::{
     LayerCancelPacer, OwnRows, PagedKvArena, PartSliceMeta, TwoPartDeviceMeta, TwoPartId,
     TwoPartMetaBuf, TwoPartPlan, TwoPartPolicy, TwoPartSublayer, TwoPartWsPartition,
     own_rows_serve, run_two_part_layers,
 };
+use onecat_weights::LinearWeight;
 
 use super::attention::{StepShape, write_kv_and_attend};
 use super::layers::{rms_norm_inplace_or_copy, split_qkvg};
@@ -97,6 +97,7 @@ impl StagedParts {
             query_start_loc,
             swa_slot_mapping: moved(ptrs.swa_slot_mapping, row),
             swa_block_table: moved(ptrs.swa_block_table, table),
+            row_sees: DevicePtr::null(), // Only rounds have trees.
         }
     }
 }
@@ -411,6 +412,7 @@ mod tests {
             query_start_loc: at(0x60_0000),
             swa_slot_mapping: swa,
             swa_block_table: swa,
+            row_sees: DevicePtr::null(),
         }
     }
 
