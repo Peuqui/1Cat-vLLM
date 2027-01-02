@@ -6,10 +6,14 @@ use std::sync::Mutex;
 
 use anyhow::{Result, bail};
 use onecat_ops::ssm as ops_ssm;
-use onecat_ops::{DevicePtr, OnecatGdnVerify3In1Desc, OnecatStream, PinnedBuf, Session};
+use onecat_ops::{
+    DeviceMutPtr, DevicePtr, OnecatGdnVerify3In1Desc, OnecatStream, PinnedBuf, Session,
+};
 use tracing::info;
 
-use super::{GdnReplayState, GdnReplayTracker, HybridGdnPool, verify_replay_dims_eligible};
+use super::{
+    GdnReplayState, GdnReplayTracker, HybridGdnPool, Unstored, verify_replay_dims_eligible,
+};
 
 impl HybridGdnPool {
     /// Initializes 3-in-1 fused GDN verify + deferred replay buffers when hardware & shape qualify.
@@ -122,6 +126,71 @@ impl HybridGdnPool {
             )),
         });
         Ok(())
+    }
+
+    /// The deferred replay for GDP layers: a round keeps the inputs of its tokens in `layer`
+    /// bytes a layer. None (0 bytes) leaves the pool as it is.
+    pub fn init_gdp_replay(
+        &mut self,
+        sess: &Session,
+        layer: usize,
+        seats: usize,
+        k1: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if layer == 0 {
+            return Ok(());
+        }
+        self.replay = Some(GdnReplayState {
+            enabled: true,
+            rbuf_nmax: seats,
+            rbuf_layer_bytes: layer,
+            chist_layer_bytes: 0,
+            d_rbuf: Some(sess.alloc_zeroed(self.layers.len() * layer, stream)?),
+            d_conv_hist: None,
+            d_replay_meta: sess.alloc_buffer(0)?,
+            h_replay_meta: Mutex::new(PinnedBuf::filled(0, 0i32)?),
+            tracker: Mutex::new(GdnReplayTracker::new(
+                true,
+                self.phys_total_slots,
+                seats,
+                k1,
+            )),
+        });
+        Ok(())
+    }
+
+    /// Where layer `layer` keeps the inputs of a round's tokens.
+    pub fn kept_inputs(&self, layer: usize) -> Option<DeviceMutPtr> {
+        let r = self.replay.as_ref()?;
+        let kept = r.d_rbuf.as_ref()?;
+        Some(DeviceMutPtr::from_buf_offset(
+            kept,
+            layer * r.rbuf_layer_bytes,
+        ))
+    }
+
+    /// `save_prefix_states` for the slots whose state is stored; the others, with the physical slot
+    /// each goes to, are the caller's to make.
+    pub fn save_stored_states(
+        &self,
+        copies: &[(i32, i32)],
+        stream: OnecatStream,
+    ) -> Result<Vec<(Unstored, i32)>> {
+        let mut stored = Vec::with_capacity(copies.len());
+        let mut missing = Vec::new();
+        for &(src, dst) in copies {
+            let unstored = self.replay.as_ref().and_then(|r| {
+                let mapper = self.lock_mapper_infallible();
+                Self::lock_tracker_infallible(r).unstored(&mapper, src)
+            });
+            match unstored {
+                Some(state) => missing.push((state, self.prefix_slot_phys(dst)?)),
+                None => stored.push((src, dst)),
+            }
+        }
+        self.save_prefix_states(&stored, stream)?;
+        Ok(missing)
     }
 
     /// Thread-safe upload of `(replay_len, rmap)` pairs into standalone `d_replay_meta`.

@@ -488,6 +488,18 @@ pub struct GdnReplayTracker {
     pub last_round_replay_slots: Vec<i32>,
     pub last_round_write_sides: Vec<u8>,
     pub last_round_k1: usize,
+    /// The states a round could have ended in, by the logical slot the scheduler has for each. They
+    /// can be made from what the round kept until the next one begins.
+    pub last_round_rows: Vec<(i32, Unstored)>,
+}
+
+/// A state of which only an earlier one is stored: `held` kept tokens lie between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unstored {
+    pub phys: i32,
+    pub held: i32,
+    /// `seat << 1 | side`, as for a round that would write `side` and so reads the other one.
+    pub rmap: i32,
 }
 
 impl GdnReplayTracker {
@@ -502,7 +514,25 @@ impl GdnReplayTracker {
             last_round_replay_slots: Vec::with_capacity(max_batch),
             last_round_write_sides: Vec::with_capacity(max_batch),
             last_round_k1: k1,
+            last_round_rows: Vec::with_capacity(max_batch * k1),
         }
+    }
+
+    /// What is missing in the slot of `log_slot`, whose state may be one the last round went through.
+    /// `None`: nothing, or the slot is unknown.
+    pub fn unstored(&self, mapper: &GdnSlotMapper, log_slot: i32) -> Option<Unstored> {
+        let phys = mapper.translate(log_slot);
+        if phys < 0 {
+            let row = self.last_round_rows.iter().find(|(s, _)| *s == log_slot);
+            return row.map(|&(_, state)| state);
+        }
+        let held = *self.phys_pending_len.get(phys as usize)?;
+        let side = i32::from(self.phys_replay_side[phys as usize] ^ 1);
+        (held > 0).then(|| Unstored {
+            phys,
+            held,
+            rmap: (self.phys_replay_slot[phys as usize] << 1) | side,
+        })
     }
 
     #[inline]
@@ -581,6 +611,7 @@ impl GdnReplayTracker {
         self.last_round_out_state_slots.clear();
         self.last_round_replay_slots.clear();
         self.last_round_write_sides.clear();
+        self.last_round_rows.clear();
         self.last_round_k1 = k1;
     }
 
@@ -622,6 +653,12 @@ impl GdnReplayTracker {
             self.last_round_out_state_slots.extend_from_slice(out_slots);
             self.last_round_replay_slots.push(mtp_seq_slot);
             self.last_round_write_sides.push(write_side);
+            let rmap = (mtp_seq_slot << 1) | i32::from(write_side ^ 1);
+            for (held, &slot) in (1..).zip(out_slots) {
+                let phys = phys_s;
+                self.last_round_rows
+                    .push((slot, Unstored { phys, held, rmap }));
+            }
             return (phys_s, rlen, (mtp_seq_slot << 1) | (write_side as i32));
         }
         (phys_s, 0, -1)

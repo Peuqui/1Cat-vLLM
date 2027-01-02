@@ -5,8 +5,9 @@
 use anyhow::Result;
 use onecat_sys::ffi::{
     OnecatAttnResStackDesc, OnecatGdnSplitDesc, OnecatGdnStepDesc, OnecatGdnVerify3In1Desc,
-    OnecatGdpStepDesc, OnecatKdaChunkDesc, OnecatKdaRecurrentDesc, OnecatLoopControllerDesc,
-    OnecatSconvDynamicDesc, OnecatSconvResidualDesc, OnecatSconvStepDesc, OnecatStream,
+    OnecatGdpReplayDesc, OnecatGdpStepDesc, OnecatKdaChunkDesc, OnecatKdaRecurrentDesc,
+    OnecatLoopControllerDesc, OnecatSconvDynamicDesc, OnecatSconvResidualDesc, OnecatSconvStepDesc,
+    OnecatStatus, OnecatStream,
 };
 use onecat_sys::{Session, check, ffi};
 
@@ -313,5 +314,28 @@ pub fn kda_gated_rmsnorm(
             stream,
         )
     })?;
+    Ok(())
+}
+
+/// Whether the loaded backend has the kernel of [`gdp_verify`] (written for SM70): a call for no
+/// sequences says so.
+pub fn has_gdp_verify() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| {
+        let (step, replay) = (OnecatGdpStepDesc::default(), OnecatGdpReplayDesc::default());
+        let status = unsafe { ffi::onecat_gdp_verify(&step, &replay, OnecatStream::null()) };
+        status == OnecatStatus::ONECAT_OK
+    })
+}
+
+/// `gdp_forward` for a round whose drafts may not hold: it goes over the tokens of the last round
+/// that held and keeps the inputs of its own instead of a state for each.
+#[inline]
+pub fn gdp_verify(
+    desc: &OnecatGdpStepDesc,
+    replay: &OnecatGdpReplayDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_gdp_verify(desc, replay, stream) })?;
     Ok(())
 }

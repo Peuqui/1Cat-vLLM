@@ -488,6 +488,30 @@ size_t onecat_kda_chunk_workspace_bytes(int32_t num_tokens, int32_t num_heads, i
 // than the window.
 int32_t onecat_kda_chunk_window_chunks(size_t workspace_bytes, int32_t num_heads);
 
+// What a round of drafts keeps, so that the next one can go over the tokens
+// that held (onecat_gdp_verify).
+typedef struct OnecatGdpReplayDesc {
+  void* kept;               // [2, seats, num_v_heads * (channels + 1 + R), 8] FP16, 16-byte aligned
+  const int32_t* plan;      // [num_seqs] held | side << 4 | (seat + 1) << 5: tokens of the last round
+                            // that held (0: none before this one), the side this round writes (it
+                            // reads the other), its seat (0: nothing is kept)
+  const int32_t* to_slots;  // Optional [num_seqs] slot of the state after the held tokens (NULL = state_slots)
+  int32_t seats;
+} OnecatGdpReplayDesc;
+
+// onecat_gdp_forward for a round whose drafts may not hold: 1 to 5 tokens a
+// sequence, the first of which is no draft. The state in `state_slots` is the
+// one after the first token of the last round. It goes on over the other held
+// tokens and the first new one, and is stored; of every new token the inputs are
+// kept. Without query_start_loc and tokens the states are brought up to date and
+// nothing else; without sequences nothing is read. out_state_slots and
+// qkv_conv_scratch are not read. ONECAT_ERR_UNSUPPORTED for other shapes than
+// key heads of 128, as many value heads of 64, R = 3, a convolution over 4, and
+// on the backends that lack it.
+OnecatStatus onecat_gdp_verify(const OnecatGdpStepDesc* desc,
+                               const OnecatGdpReplayDesc* replay,
+                               OnecatStream stream);
+
 #ifdef __cplusplus
 }
 #endif
