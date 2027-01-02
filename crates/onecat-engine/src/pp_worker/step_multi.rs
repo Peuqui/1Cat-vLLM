@@ -50,6 +50,16 @@ pub(super) fn plan_verify_micro_batches(
 }
 
 impl PpCoordinator {
+    /// Resolves the active verify width, allowing interactive PP online calibration only for
+    /// batch-breakpoint speculators so per-sequence throughput policies are never overridden.
+    pub(super) fn select_verify_k(&self, batch: usize, slot_ids: &[u64]) -> usize {
+        let spec = self.spec.as_ref();
+        let breakpoints = spec.is_some_and(SpecRuntime::uses_batch_breakpoints);
+        let calibrate = self.interactive_pp && self.spec_dynamic && breakpoints;
+        let fallback = self.resolve_verify_k(slot_ids);
+        self.prices.select(batch, fallback, calibrate)
+    }
+
     /// Executes one PP step and returns `PpStepResult` (`accepted_per_seq`, optional per-seq
     /// `logprobs`, and `is_spec_round`).
     /// In speculative mode (up to the speculator's concurrency limit), runs balanced micro-batches
@@ -230,11 +240,7 @@ impl PpCoordinator {
             // Checked once, before the round changes any state: a sequence without a state slot
             // is a wiring error, and every later width query reuses these ids.
             let slot_ids = SpecRuntime::slot_ids(&step.input.state_slots[..b])?;
-            let active_verify_k = self.prices.select(
-                b,
-                self.resolve_verify_k(&slot_ids),
-                self.interactive_pp && self.spec_dynamic,
-            );
+            let active_verify_k = self.select_verify_k(b, &slot_ids);
             let active_draft_k = active_verify_k.saturating_sub(1);
             let mut verify_indices = Vec::with_capacity(b);
             let mut plain_indices = Vec::new();
@@ -475,11 +481,7 @@ impl PpCoordinator {
                         .collect();
                     let finished = finished_rounds(&mb_ids, &accepted_counts, mb_vk);
                     self.observe_verify_micro_batch(b, mb_vk, &finished);
-                    let next_verify_k = self.prices.select(
-                        b,
-                        self.resolve_verify_k(&slot_ids),
-                        self.interactive_pp && self.spec_dynamic,
-                    );
+                    let next_verify_k = self.select_verify_k(b, &slot_ids);
                     let mut tok_off = 0usize;
                     let mut next_specs = Vec::with_capacity(vb);
                     let mut next_in_flight_seqs = Vec::with_capacity(vb);
