@@ -121,21 +121,6 @@ impl SM70ExecutionPlan {
         scheduler: SchedulerPolicyConfig,
         backend: &BackendInfo,
     ) -> Result<Self> {
-        let backend = onecat_ops::query_backend_info()?;
-        Self::resolve_for_backend(config, hw_infos, model_cfg, enable_dcp, scheduler, &backend)
-    }
-
-    /// Like `resolve_with_scheduler_config`, for the native backend library described by `backend`
-    /// (the loaded library's `onecat_query_backend_info`). Every card of the process's own
-    /// pipeline stage must belong to the architecture of that library.
-    pub fn resolve_for_backend(
-        config: &EngineConfig,
-        hw_infos: &[DeviceInfo],
-        model_cfg: &ModelConfig,
-        enable_dcp: bool,
-        scheduler: SchedulerPolicyConfig,
-        backend: &BackendInfo,
-    ) -> Result<Self> {
         scheduler.validate_for_stages(config.pp_size())?;
         // Fixed before any capacity decision so every KV backend gets the same positions.
         let qwen4_rope = model_cfg.resolve_qwen4_rope(config.max_context)?;
