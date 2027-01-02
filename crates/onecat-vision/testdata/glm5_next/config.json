@@ -1,0 +1,12 @@
+{
+  "model_type": "glm5_next",
+  "image_start_token_id": 154830,
+  "image_end_token_id": 154831,
+  "image_token_id": 154854,
+  "vision_config": {
+    "model_type": "glm5_next_vision",
+    "patch_size": 14,
+    "spatial_merge_size": 2,
+    "temporal_patch_size": 2
+  }
+}
