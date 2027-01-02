@@ -778,3 +778,13 @@ extern "C" OnecatStatus onecat_gdp_forward(OnecatSession sess,
   }
   return st;
 }
+
+// Not made for this architecture: a round stores the state after each token.
+extern "C" OnecatStatus onecat_gdp_verify(const OnecatGdpStepDesc* desc,
+                                          const OnecatGdpReplayDesc* replay,
+                                          OnecatStream stream) {
+  (void)desc;
+  (void)replay;
+  (void)stream;
+  return ONECAT_ERR_UNSUPPORTED;
+}

@@ -420,7 +420,7 @@ impl PpCoordinator {
         }
         raw_drafts.map(|raw| {
             let mut d = raw.to_vec();
-            let origin = self.suffix_drafter.refine_draft_slice(slot, &mut d);
+            let origin = self.suffix_drafter.refine_draft(slot, &mut d);
             (d, origin)
         })
     }

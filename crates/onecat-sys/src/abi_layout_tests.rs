@@ -11803,6 +11803,31 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatGdpStepDesc, per_channel_norm_weight),
     ),
     (
+        "OnecatGdpReplayDesc",
+        None,
+        size_of::<ffi::OnecatGdpReplayDesc>(),
+    ),
+    (
+        "OnecatGdpReplayDesc",
+        Some("kept"),
+        offset_of!(ffi::OnecatGdpReplayDesc, kept),
+    ),
+    (
+        "OnecatGdpReplayDesc",
+        Some("plan"),
+        offset_of!(ffi::OnecatGdpReplayDesc, plan),
+    ),
+    (
+        "OnecatGdpReplayDesc",
+        Some("to_slots"),
+        offset_of!(ffi::OnecatGdpReplayDesc, to_slots),
+    ),
+    (
+        "OnecatGdpReplayDesc",
+        Some("seats"),
+        offset_of!(ffi::OnecatGdpReplayDesc, seats),
+    ),
+    (
         "OnecatWideResDesc",
         None,
         size_of::<ffi::OnecatWideResDesc>(),
