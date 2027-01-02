@@ -11343,6 +11343,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatMoeMxfp4LatentDesc, trellis_tp_size),
     ),
     (
+        "OnecatMoeMxfp4LatentDesc",
+        Some("router_tickets"),
+        offset_of!(ffi::OnecatMoeMxfp4LatentDesc, router_tickets),
+    ),
+    (
         "OnecatMoeTrellisPrepackDesc",
         None,
         size_of::<ffi::OnecatMoeTrellisPrepackDesc>(),

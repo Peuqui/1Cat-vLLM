@@ -325,6 +325,7 @@ pub struct ContinuousScheduler {
     pub(super) mtp_steps: usize,
     pub(super) mtp_max_batch: usize,
     pub(super) adaptive_spec: AdaptiveSpecController,
+    pub(super) drafts_with_adapters: bool,
     pending_cost: Option<spec_cost::PendingCost>,
     policy: policy::StepBudgetController,
     pub(super) uses_physical_kv_positions: bool,
@@ -410,6 +411,7 @@ impl ContinuousScheduler {
             mtp_steps,
             mtp_max_batch,
             adaptive_spec: AdaptiveSpecController::new(mtp_steps, false),
+            drafts_with_adapters: false,
             pending_cost: None,
             policy: policy::StepBudgetController::default(),
             uses_physical_kv_positions: false,
@@ -453,6 +455,7 @@ impl ContinuousScheduler {
         let caps = family.capabilities();
         self.uses_physical_kv_positions = caps.uses_physical_kv_positions;
         self.supports_dynamic_k = caps.supports_dynamic_k;
+        self.drafts_with_adapters = caps.drafts_with_adapters;
         self
     }
 
@@ -1241,7 +1244,7 @@ impl ContinuousScheduler {
                 });
                 break;
             };
-            let mtp_slot = if self.mtp_steps > 0 && !Self::supports_spec_request(&req) {
+            let mtp_slot = if self.mtp_steps > 0 && !self.supports_spec_request(&req) {
                 -1
             } else {
                 self.alloc_mtp_slot()
