@@ -548,3 +548,41 @@ fn main_release_without_replay_frees_only_requested_slots() {
     assert_eq!(mapper.translate(1), live);
     mapper.assert_invariants().unwrap();
 }
+
+#[test]
+fn a_state_between_two_rounds_is_found_until_the_next_round_begins() {
+    let mut mapper = GdnSlotMapper::new(16, 6, 4);
+    let mut tracker = GdnReplayTracker::new(true, mapper.phys_total(), 4, 3);
+    let (first, second) = (mapper.acquire_or_reset(0), mapper.acquire_or_reset(1));
+    let missing = |t: &GdnReplayTracker, m: &GdnSlotMapper, slot| {
+        t.unstored(m, slot).map(|u| (u.phys, u.held, u.rmap))
+    };
+    // Nothing is missing in front of the first round.
+    assert_eq!(missing(&tracker, &mapper, 0), None);
+
+    // Both check three tokens; the states after them would go to 4..7 and 7..10. Seats 2 and 0.
+    tracker.begin_verify_round(3);
+    let start = tracker.prepare_verify_seq(&mut mapper, 0, 2, &[4, 5, 6], true);
+    assert_eq!(start, (first, 0, 2 << 1));
+    tracker.prepare_verify_seq(&mut mapper, 1, 0, &[7, 8, 9], true);
+    // The round writes side 0. Whoever wants the state after its tokens reads that side, so the
+    // number says side 1.
+    assert_eq!(missing(&tracker, &mapper, 4), Some((first, 1, 2 << 1 | 1)));
+    assert_eq!(missing(&tracker, &mapper, 9), Some((second, 3, 1)));
+
+    // Two tokens of the first sequence hold, and the second one ends.
+    tracker.commit_verify_accept(&mut mapper, &[1, 0], &[2, -1], 2, true);
+    assert_eq!(missing(&tracker, &mapper, 5), Some((first, 2, 2 << 1 | 1)));
+    assert_eq!(missing(&tracker, &mapper, 4), Some((first, 1, 2 << 1 | 1)));
+    assert_eq!(missing(&tracker, &mapper, 8), Some((second, 2, 1)));
+    // A slot that is given to someone else has that one's state.
+    mapper.acquire_or_reset(8);
+    assert_eq!(missing(&tracker, &mapper, 8), None);
+
+    // The next round goes over the two tokens and writes the other side.
+    tracker.begin_verify_round(3);
+    let next = tracker.prepare_verify_seq(&mut mapper, 5, 2, &[10, 11, 12], true);
+    assert_eq!(next, (first, 2, 2 << 1 | 1));
+    assert_eq!(missing(&tracker, &mapper, 9), None);
+    assert_eq!(missing(&tracker, &mapper, 10), Some((first, 1, 2 << 1)));
+}
