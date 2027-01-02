@@ -1,10 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
+// The filters, the coefficient computation and the fixed-point passes are ported from Pillow's
+// `src/libImaging/Resample.c` (MIT-CMU). The fitted weight precision is ported from PyTorch's
+// `aten/src/ATen/native/cpu/UpSampleKernel.cpp` (BSD-3-Clause). Those portions stay under these
+// licenses; NOTICE holds the copyright lines and the texts.
+
 //! Pillow's LANCZOS and BICUBIC resize, bit for bit. Muse-Glimmer's image processor resizes with
 //! `PIL.Image.LANCZOS`, and its picture features move a long way with small pixel differences
 //! (another Lanczos implementation, within 0.012 of Pillow per 8-bit channel on average, moved a
 //! 2451-token picture's features to cosine 0.98 on average, Catmull-Rom to 0.977, bicubic to 0.87),
 //! so the engine resizes exactly as Pillow does. Qwen's and Pixtral's processors use BICUBIC, whose
 //! kernel widens with the reduction: sampling two pixels a side instead loses thin strokes of text.
+//!
+//! GLM's processor uses torchvision's antialiased bicubic on uint8, which is the same resampling
+//! with weights of another precision.
+
+use std::borrow::Cow;
 
 /// Pictures and tables smaller than this many elements are not worth a thread.
 const MIN_PER_THREAD: usize = 1 << 15;
@@ -69,27 +79,54 @@ impl Filter {
     }
 }
 
-const PRECISION_BITS: u32 = 32 - 8 - 2;
-const HALF: i32 = 1 << (PRECISION_BITS - 1);
+/// How many fractional bits the fixed-point weights of an axis carry.
+#[derive(Clone, Copy)]
+enum Precision {
+    /// Pillow: always `MAX_PRECISION_BITS`.
+    Pillow,
+    /// PyTorch: as many as keep the largest weight of the axis within 16 bits.
+    Torch,
+}
+
+const MAX_PRECISION_BITS: u32 = 32 - 8 - 2;
+/// Bound of PyTorch's 16-bit weights.
+const TORCH_WEIGHT_LIMIT: i32 = 1 << 15;
+
+impl Precision {
+    fn bits(self, weights: &[f64]) -> u32 {
+        match self {
+            Self::Pillow => MAX_PRECISION_BITS,
+            Self::Torch => {
+                let largest = weights.iter().copied().fold(0.0, f64::max);
+                (0..MAX_PRECISION_BITS)
+                    .find(|&bits| {
+                        (0.5 + largest * f64::from(1u32 << (bits + 1))) as i32 >= TORCH_WEIGHT_LIMIT
+                    })
+                    .unwrap_or(MAX_PRECISION_BITS)
+            }
+        }
+    }
+}
 
 /// Fixed-point weights of one axis: `(first input, count)` per output pixel, `ksize` weights each.
 struct Coeffs {
     bounds: Vec<(usize, usize)>,
     weights: Vec<i32>,
     ksize: usize,
+    /// Fractional bits of the weights.
+    bits: u32,
 }
 
 impl Coeffs {
-    fn new(in_size: usize, out_size: usize, filter: Filter) -> Self {
+    fn new(in_size: usize, out_size: usize, filter: Filter, precision: Precision) -> Self {
         let scale = in_size as f64 / out_size as f64;
         let filterscale = scale.max(1.0);
         let support = filter.support() * filterscale;
         let ksize = support.ceil() as usize * 2 + 1;
         let mut bounds = Vec::with_capacity(out_size);
-        let mut weights = vec![0i32; out_size * ksize];
+        let mut normalized = vec![0f64; out_size * ksize];
         let ss = 1.0 / filterscale;
-        let mut k = vec![0f64; ksize];
-        for xx in 0..out_size {
+        for (xx, k) in normalized.chunks_exact_mut(ksize).enumerate() {
             let center = (xx as f64 + 0.5) * scale;
             // C casts truncate toward zero.
             let xmin = ((center - support + 0.5) as i64).max(0) as usize;
@@ -100,23 +137,38 @@ impl Coeffs {
                 *kx = w;
                 ww += w;
             }
-            for (x, kx) in k.iter_mut().enumerate() {
-                let v = if x < xmax && ww != 0.0 { *kx / ww } else { 0.0 };
-                let f = v * f64::from(1u32 << PRECISION_BITS);
-                weights[xx * ksize + x] = if v < 0.0 {
-                    (-0.5 + f) as i32
-                } else {
-                    (0.5 + f) as i32
-                };
-                *kx = 0.0;
+            for kx in k.iter_mut().take(xmax) {
+                *kx = if ww != 0.0 { *kx / ww } else { 0.0 };
             }
             bounds.push((xmin, xmax));
         }
+        let bits = precision.bits(&normalized);
+        let weights = normalized
+            .iter()
+            .map(|&v| {
+                let f = v * f64::from(1u32 << bits);
+                if v < 0.0 {
+                    (-0.5 + f) as i32
+                } else {
+                    (0.5 + f) as i32
+                }
+            })
+            .collect();
         Self {
             bounds,
             weights,
             ksize,
+            bits,
         }
+    }
+
+    /// The rounding bias a sum of weighted samples starts from.
+    fn half(&self) -> i32 {
+        1 << (self.bits - 1)
+    }
+
+    fn clip8(&self, ss: i32) -> u8 {
+        (ss >> self.bits).clamp(0, 255) as u8
     }
 
     /// First input and weights of output pixel `i`.
@@ -124,10 +176,6 @@ impl Coeffs {
         let (first, count) = self.bounds[i];
         (first, &self.weights[i * self.ksize..i * self.ksize + count])
     }
-}
-
-fn clip8(ss: i32) -> u8 {
-    (ss >> PRECISION_BITS).clamp(0, 255) as u8
 }
 
 /// Pillow's `Image.resize(..., Image.LANCZOS)` for 8-bit RGB, bit for bit.
@@ -138,7 +186,13 @@ pub fn pil_lanczos_rgb(
     out_w: usize,
     out_h: usize,
 ) -> Vec<u8> {
-    resample(src, (in_w, in_h), (out_w, out_h), Filter::Lanczos)
+    resample(
+        src,
+        (in_w, in_h),
+        (out_w, out_h),
+        Filter::Lanczos,
+        Precision::Pillow,
+    )
 }
 
 /// Pillow's `Image.resize(..., Image.BICUBIC)` for 8-bit RGB, bit for bit.
@@ -149,18 +203,42 @@ pub fn pil_bicubic_rgb(
     out_w: usize,
     out_h: usize,
 ) -> Vec<u8> {
-    resample(src, (in_w, in_h), (out_w, out_h), Filter::Bicubic)
+    resample(
+        src,
+        (in_w, in_h),
+        (out_w, out_h),
+        Filter::Bicubic,
+        Precision::Pillow,
+    )
+}
+
+/// torchvision's `resize(..., BICUBIC, antialias=True)` for 8-bit RGB, bit for bit.
+pub(crate) fn torch_bicubic_rgb(
+    src: &[u8],
+    in_w: usize,
+    in_h: usize,
+    out_w: usize,
+    out_h: usize,
+) -> Vec<u8> {
+    resample(
+        src,
+        (in_w, in_h),
+        (out_w, out_h),
+        Filter::Bicubic,
+        Precision::Torch,
+    )
 }
 
 /// `libImaging/Resample.c`: separable, horizontal pass first (only over the rows the vertical pass
-/// reads), fixed-point coefficients with 22 fractional bits, each pass rounded and clipped to 8 bits.
+/// reads), fixed-point coefficients, each pass rounded and clipped to 8 bits.
 fn resample(
     src: &[u8],
     (in_w, in_h): (usize, usize),
     (out_w, out_h): (usize, usize),
     filter: Filter,
+    precision: Precision,
 ) -> Vec<u8> {
-    let vertical = (out_h != in_h).then(|| Coeffs::new(in_h, out_h, filter));
+    let vertical = (out_h != in_h).then(|| Coeffs::new(in_h, out_h, filter, precision));
     // Rows the vertical pass reads.
     let (y0, y1) = vertical.as_ref().map_or((0, in_h), |v| {
         let (last, count) = v.bounds[out_h - 1];
@@ -168,44 +246,45 @@ fn resample(
     });
     let read = &src[y0 * in_w * 3..y1 * in_w * 3];
     let row = out_w * 3;
+    // The vertical pass reads the source itself when the width stays.
     let cur = if out_w == in_w {
-        read.to_vec()
+        Cow::Borrowed(read)
     } else {
-        let c = Coeffs::new(in_w, out_w, filter);
+        let c = Coeffs::new(in_w, out_w, filter, precision);
         let mut cur = vec![0u8; (y1 - y0) * row];
         fill_rows(&mut cur, row, |first, part| {
             for (y, dst) in part.chunks_exact_mut(row).enumerate() {
                 let line = &read[(first + y) * in_w * 3..(first + y + 1) * in_w * 3];
                 for (x, px) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                     let (xmin, k) = c.at(x);
-                    let mut ss = [HALF; 3];
+                    let mut ss = [c.half(); 3];
                     for (p, &w) in line[xmin * 3..].as_chunks::<3>().0.iter().zip(k) {
                         for (s, &v) in ss.iter_mut().zip(p) {
                             *s += i32::from(v) * w;
                         }
                     }
-                    *px = ss.map(clip8);
+                    *px = ss.map(|s| c.clip8(s));
                 }
             }
         });
-        cur
+        Cow::Owned(cur)
     };
     let Some(c) = vertical else {
-        return cur;
+        return cur.into_owned();
     };
     let mut out = vec![0u8; out_h * row];
     fill_rows(&mut out, row, |first, part| {
         let mut ss = vec![0i32; row];
         for (y, dst) in part.chunks_exact_mut(row).enumerate() {
             let (ymin, k) = c.at(first + y);
-            ss.fill(HALF);
+            ss.fill(c.half());
             for (line, &w) in cur[(ymin - y0) * row..].chunks_exact(row).zip(k) {
                 for (s, &v) in ss.iter_mut().zip(line) {
                     *s += i32::from(v) * w;
                 }
             }
             for (d, &s) in dst.iter_mut().zip(&ss) {
-                *d = clip8(s);
+                *d = c.clip8(s);
             }
         }
     });
