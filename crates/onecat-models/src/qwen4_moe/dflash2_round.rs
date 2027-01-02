@@ -226,6 +226,9 @@ impl Qwen4MoeRank {
             && round.max_kv_len <= self.shared.qsa_indexer_budget;
 
         let can_capture_greedy_lm = self.lm_head.can_capture_argmax(comm);
+        let draft_count = actual_b * k;
+        let use_override = !round.override_draft_tokens.is_empty()
+            && round.override_draft_tokens.len() == draft_count;
         let mut verify_lm_head_done = false;
         if use_split_verify {
             // Zero-Bubble Overlapped Draft -> Verify Layer-0 pipeline:
@@ -237,19 +240,32 @@ impl Qwen4MoeRank {
             let copy_stream = sess.copy_stream();
             self.dflash2_ref()?.ver_meta_safe_ev.record(stream)?;
             self.spec_timer.mark_start(sess, stream)?;
-            graph_cache.launch(draft_key, stream)?;
+            if !use_override {
+                graph_cache.launch(draft_key, stream)?;
+            }
             self.spec_timer.mark_after_draft(stream)?;
-            self.dflash2_ref()?.draft_ids_ready_ev.record(stream)?;
+            if !use_override {
+                self.dflash2_ref()?.draft_ids_ready_ev.record(stream)?;
+            }
 
             // Build `h_ver_meta_slab` on CPU while `MTP_DRAFT_GRAPH` runs on GPU.
             // Draft token slots (`j = 1..k1`) are filled directly on GPU by
             // `spec_scatter_draft_tokens` before Layer-0 embedding lookup.
             let total = eff_b * k1;
+            let eff_drafts = eff_b * k;
             let s = {
                 let df = self
                     .dflash2
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("Qwen4 DFlash2 state not initialized"))?;
+                if use_override {
+                    anyhow::ensure!(
+                        eff_drafts <= df.h_draft_ids.len(),
+                        "Qwen4 DFlash2 override draft overflow ({eff_drafts})"
+                    );
+                    df.h_draft_ids[..draft_count].copy_from_slice(&round.override_draft_tokens);
+                    df.h_draft_ids[draft_count..eff_drafts].fill(0);
+                }
                 fill_verify_meta_slab(
                     df,
                     &self.shared.gdn_pool,
@@ -270,16 +286,22 @@ impl Qwen4MoeRank {
                     &df.h_ver_meta_slab[..df.verify_slots() * s],
                     copy_stream,
                 )?;
+                if use_override {
+                    df.d_draft_out_ids
+                        .copy_from_host_slice(&df.h_draft_ids[..eff_drafts], copy_stream)?;
+                }
                 df.ver_meta_h2d_done_ev.record(copy_stream)?;
 
                 // Queue Layer-0 Verify (includes captured scatter) directly behind Draft on `stream` (ZERO host bubble!).
                 ops_mem::stream_wait_event(stream, &df.ver_meta_h2d_done_ev)?;
                 df.verify_l0_graphs.launch_bucket(sub_key, stream)?;
 
-                // Queue D2H of `actual_b * k` drafted IDs on `copy_stream` (waits for `draft_ids_ready_ev`).
-                ops_mem::stream_wait_event(copy_stream, &df.draft_ids_ready_ev)?;
-                df.d_draft_out_ids
-                    .copy_to_host_slice(&mut df.h_draft_ids[..actual_b * k], copy_stream)?;
+                if !use_override {
+                    // Queue D2H of `actual_b * k` drafted IDs on `copy_stream` (waits for `draft_ids_ready_ev`).
+                    ops_mem::stream_wait_event(copy_stream, &df.draft_ids_ready_ev)?;
+                    df.d_draft_out_ids
+                        .copy_to_host_slice(&mut df.h_draft_ids[..draft_count], copy_stream)?;
+                }
                 s
             };
 
@@ -301,11 +323,13 @@ impl Qwen4MoeRank {
                     k,
                     copy_stream,
                     || {
-                        ops_mem::stream_sync(copy_stream)?;
-                        Ok(&df.h_draft_ids[..actual_b * k])
+                        if !use_override {
+                            ops_mem::stream_sync(copy_stream)?;
+                        }
+                        Ok(&df.h_draft_ids[..draft_count])
                     },
                 )?;
-            } else {
+            } else if !use_override {
                 ops_mem::stream_sync(copy_stream)?;
             }
 
@@ -341,27 +365,39 @@ impl Qwen4MoeRank {
             }
         } else {
             self.spec_timer.mark_start(sess, stream)?;
-            if use_graph {
-                graph_cache.launch(draft_key, stream)?;
-            } else {
-                self.forward_dflash2_draft_inner(
-                    sess,
-                    comm,
-                    eff_b,
-                    k,
-                    round.max_kv_len,
-                    dst_stride as i32,
-                    stream,
-                )?;
-            }
-            self.spec_timer.mark_after_draft(stream)?;
-
-            // Read drafted tokens to host (needed for PLE ngram lookup + return value)
-            {
+            if use_override {
+                self.spec_timer.mark_after_draft(stream)?;
+                let eff_drafts = eff_b * k;
                 let df = self.dflash2_mut()?;
-                df.d_draft_out_ids
-                    .copy_to_host_slice(&mut df.h_draft_ids[..eff_b * k], stream)?;
-                ops_mem::stream_sync(stream)?;
+                anyhow::ensure!(
+                    eff_drafts <= df.h_draft_ids.len(),
+                    "Qwen4 DFlash2 override draft overflow ({eff_drafts})"
+                );
+                df.h_draft_ids[..draft_count].copy_from_slice(&round.override_draft_tokens);
+                df.h_draft_ids[draft_count..eff_drafts].fill(0);
+            } else {
+                if use_graph {
+                    graph_cache.launch(draft_key, stream)?;
+                } else {
+                    self.forward_dflash2_draft_inner(
+                        sess,
+                        comm,
+                        eff_b,
+                        k,
+                        round.max_kv_len,
+                        dst_stride as i32,
+                        stream,
+                    )?;
+                }
+                self.spec_timer.mark_after_draft(stream)?;
+
+                // Read drafted tokens to host (needed for PLE ngram lookup + return value)
+                {
+                    let df = self.dflash2_mut()?;
+                    df.d_draft_out_ids
+                        .copy_to_host_slice(&mut df.h_draft_ids[..eff_b * k], stream)?;
+                    ops_mem::stream_sync(stream)?;
+                }
             }
 
             // 3. Prepare Target Verify inputs `[last_accepted, draft_0..draft_{K-1}]` + pinned PLE DMA.
