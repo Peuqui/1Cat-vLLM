@@ -17,11 +17,11 @@ use tracing::{info, warn};
 use crate::engine::host_state_slab::HostStateSlab;
 
 use super::RankCacheEvictor;
-use super::adaptive_verify::{engram_pre_graph_key, verify_capture_shapes, verify_graph_key};
+use super::adaptive_verify::{engram_pre_graph_key, verify_graph_key};
 use super::stage_spec_access::{has_draft, max_verify_k, require_speculator};
 use super::stage_transport::StageTransport;
 use super::stage_worker::{PinnedI32Buf, StageRankInit, StageSamplerBufs};
-use super::wire::{StageReadyReport, VERIFY_BATCH_BUCKETS};
+use super::wire::StageReadyReport;
 
 /// Clears the abort flag of a stage's init for its next part. A rank that was quick to leave the
 /// last part must not take the flag back before the others have read it: they would go on with that
@@ -109,7 +109,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     tp_comm: Option<&Comm>,
     dcp_comm: Option<Comm>,
     config: &EngineConfig,
-    dspark_dir: Option<&std::path::Path>,
+    draft_dir: Option<&std::path::Path>,
     model_cfg: &ModelConfig,
     plan: &SM70ExecutionPlan,
     tp_barrier: &Barrier,
@@ -158,7 +158,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
 
         let stream = sess.compute_stream();
         // Pre-warm NVLink P2P-LL handles, preload fused LL AR+mHC module, & pin Direct-P2P MLA
-        // peer pointers in lockstep BEFORE any DSpark or stage graph capture (prevents CUDA 12
+        // peer pointers in lockstep BEFORE any drafter or stage graph capture (prevents CUDA 12
         // lazy module loading deadlock under concurrent cross-GPU spin-wait).
         runner.warmup_comm(sess, tp_comm, stream)?;
         if runner.is_last_stage() {
@@ -188,17 +188,17 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         rank, "stage transport and comm warmup ready"
     );
 
-    let enable_dspark_cfg = config.mtp_steps > 0;
+    let enable_spec_cfg = config.mtp_steps > 0;
     let draft_opts = LoadOptions {
         loader_threads: config.loader_threads,
         host_resident: plan.draft_host_resident_tensors(),
         host_shared: Arc::clone(host_shared),
         ..LoadOptions::default()
     };
-    let dspark_loaded = if let Some(dspark_dir) = dspark_dir
+    let draft_loaded = if let Some(draft_dir) = draft_dir
         && let Some(spec) = runner.speculator()
     {
-        match spec.load_draft(sess, tp_comm, dspark_dir, &draft_opts) {
+        match spec.load_draft(sess, tp_comm, draft_dir, &draft_opts) {
             Ok(loaded) => Ok(loaded),
             Err(e) => {
                 graph_abort.store(true, Ordering::Release);
@@ -216,24 +216,21 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
     // spin-wait kernel during `capture_draft_graphs`.
     tp_barrier.wait();
     if graph_abort.load(Ordering::Acquire) {
-        return Err(dspark_loaded
+        return Err(draft_loaded
             .err()
-            .unwrap_or_else(|| anyhow::anyhow!("peer TP rank failed during DSpark5 load")));
+            .unwrap_or_else(|| anyhow::anyhow!("peer TP rank failed during drafter load")));
     }
-    if let (Some(dspark_dir), true) = (dspark_dir, dspark_loaded?) {
-        let draft_buckets = require_speculator(&mut runner)?.capture_draft_graphs(
-            sess,
-            tp_comm,
-            &VERIFY_BATCH_BUCKETS,
-            Some(tp_barrier),
-            stream,
-        )?;
+    if let (Some(draft_dir), true) = (draft_dir, draft_loaded?) {
+        let spec = require_speculator(&mut runner)?;
+        let verify_buckets = spec.spec_profile().verify_batch_buckets().to_vec();
+        let draft_buckets =
+            spec.capture_draft_graphs(sess, tp_comm, &verify_buckets, Some(tp_barrier), stream)?;
         if rank == 0 {
             info!(
                 pp_stage = config.pp_stage(),
-                dir = %dspark_dir.display(),
+                dir = %draft_dir.display(),
                 draft_buckets = ?draft_buckets,
-                "DSpark5 speculative drafter ready on final PP stage"
+                "speculative drafter ready on final PP stage"
             );
         }
     }
@@ -346,16 +343,19 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         }
     }
 
-    // Capture DSpark5 verify CUDA Graphs across all Track A Fixed-K (vk=6) and Track B #1690
-    // adaptive shapes (`C=1,2,4,8,16`, micro-batch sizes `1,2,4,8`) in lockstep across all stages.
+    // Capture the verify CUDA Graphs of the speculator's profile in lockstep across all stages:
+    // the full verify length (Track A) and, with dynamic widths, the shorter ones (Track B).
     let mut captured_verify_buckets = Vec::new();
     let mut captured_verify_shapes = Vec::new();
-    if plan.enable_cudagraph && !is_pd_prefill && enable_dspark_cfg {
+    if plan.enable_cudagraph && !is_pd_prefill && enable_spec_cfg {
         // Checked once before the lockstep barriers: every rank of the stage fails the same way
         // here, none is left waiting on a barrier that another rank never reaches.
         require_speculator(&mut runner)?;
         reset_graph_abort(graph_abort, tp_barrier);
-        for &(vb, vk) in &verify_capture_shapes(config.spec_dynamic) {
+        let verify_shapes = require_speculator(&mut runner)?
+            .spec_profile()
+            .capture_shapes(config.spec_dynamic);
+        for &(vb, vk) in &verify_shapes {
             if vb > require_speculator(&mut runner)?.verify_max_batch() {
                 continue;
             }
@@ -416,7 +416,7 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
                     verify_batch = vb,
                     verify_k = vk,
                     error = %e,
-                    "DSpark5 verify CUDA Graph capture failed; using eager verify"
+                    "speculative verify CUDA Graph capture failed; using eager verify"
                 );
                 break;
             }
@@ -482,7 +482,8 @@ pub(super) fn stage_rank_init<R: PipelineStage>(
         captured_buckets,
         captured_verify_buckets,
         captured_verify_shapes,
-        has_dspark: has_draft(&runner),
+        has_draft: has_draft(&runner),
+        spec_profile: runner.speculator_ref().map(|s| s.spec_profile().clone()),
         has_vision_tower: runner.has_vision_tower(),
         usable_kv_blocks: runner.usable_kv_blocks(),
         usable_gdn_slots: runner.usable_gdn_slots(),
@@ -534,7 +535,7 @@ pub(super) fn build_stage_ready_report(
         captured_buckets: reports[0].captured_buckets.clone(),
         captured_verify_buckets: reports[0].captured_verify_buckets.clone(),
         captured_verify_shapes: reports[0].captured_verify_shapes.clone(),
-        has_dspark: reports.iter().all(|r| r.has_dspark),
+        has_draft: reports.iter().all(|r| r.has_draft),
         prefill_chunk: plan.prefill_chunk,
         max_concurrency,
         max_context: plan.max_context,

@@ -8,11 +8,11 @@ use std::sync::{Arc, Barrier};
 use std::time::Instant;
 
 use anyhow::Result;
-use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K};
+use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, dspark_spec_profile};
 use onecat_models::{
     GraphCaptureDims, LOOPED_PP_PASS_B_GRAPH_BIT, LoopedExecEnv, LoopedPpConfig, LoopedPpPass,
-    LoopedPpStage, MTP_DRAFT_GRAPH_BASE, init_looped_pp_stage, spec_graph_key,
-    visit_pipeline_stage,
+    LoopedPpStage, MTP_DRAFT_GRAPH_BASE, SpecProfile, VerifyWidths, init_looped_pp_stage,
+    spec_graph_key, visit_pipeline_stage,
 };
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, DevicePtr, GraphCache, OnecatStream, Session, stream_sync};
@@ -24,7 +24,7 @@ use tracing::{info, warn};
 use crate::engine::host_state_slab::HostStateSlab;
 
 use super::RankCacheEvictor;
-use super::adaptive_verify::{verify_capture_shapes, verify_graph_key};
+use super::adaptive_verify::verify_graph_key;
 use super::ib_gate::PpIbSendGateShared;
 use super::ib_ring::PpIbRecvShared;
 use super::looped_pp_async::LoopedRecvPlanBus;
@@ -38,6 +38,34 @@ use super::stage_worker::{
 };
 use super::stage_worker_init::reset_graph_abort;
 use super::wire::{PpStepWire, PpWireFrame, StageStepReply};
+
+/// End-of-sequence tokens of the looped GLM family: no round is verified ahead of a sequence that
+/// accepted one.
+const LOOPED_STOP_TOKEN_IDS: [i32; 3] = [154820, 154827, 154829];
+
+/// Looped-PP speculative draft-width breakpoints `(min_total_batch, draft_k)`:
+/// `C1..4: 5, C5..11: 3, C12..63: 2, C64+: 1` (`verify_k = 1 + draft_k`).
+/// Preserves `C1:5, C2:5, C4:5, C8:3, C16:2` while eliminating `C=5..7` (`M=12`) and
+/// `C=12..15` (`M=16`) ramp/tail latency spikes.
+const LOOPED_PP_SPEC_WIDTHS: [(usize, usize); 7] =
+    [(1, 5), (2, 5), (4, 5), (5, 3), (12, 2), (32, 2), (64, 1)];
+
+/// What the PP speculation machine needs to know about the drafter of a looped stage: the verify
+/// graphs are those of the DSpark speculator, the widths and stop tokens its own.
+pub(super) fn looped_spec_profile() -> Result<SpecProfile> {
+    let dspark = dspark_spec_profile()?;
+    let capture_shapes = &dspark.widths().capture_shapes;
+    SpecProfile::new(
+        dspark.verify_k(),
+        dspark.max_concurrency(),
+        dspark.verify_batch_buckets().to_vec(),
+        LOOPED_STOP_TOKEN_IDS.to_vec(),
+        VerifyWidths {
+            by_batch: LOOPED_PP_SPEC_WIDTHS.to_vec(),
+            capture_shapes: capture_shapes.clone(),
+        },
+    )
+}
 
 pub(super) enum PpStageRunner {
     Stage(Box<dyn TraitStageStep>),
@@ -56,7 +84,7 @@ pub(super) fn init_pp_stage_runner(
     pp_send_comm: &mut Option<Comm>,
     pp_loop_comm: Option<Comm>,
     config: &EngineConfig,
-    dspark_dir: Option<&std::path::Path>,
+    draft_dir: Option<&std::path::Path>,
     model_cfg: &ModelConfig,
     plan: &SM70ExecutionPlan,
     tp_barrier: &Barrier,
@@ -95,7 +123,7 @@ pub(super) fn init_pp_stage_runner(
                 tp_comm,
                 dcp_comm,
                 config,
-                dspark_dir,
+                draft_dir,
                 model_cfg,
                 plan,
                 tp_barrier,
@@ -322,6 +350,7 @@ pub(super) fn looped_stage_rank_init(
         h_out_tokens: PinnedI32Buf::new_zeroed(max_out_tokens)?,
     };
 
+    let spec_profile = looped_spec_profile()?;
     let t_graph = Instant::now();
     let mut captured_buckets = Vec::new();
     let is_pd_prefill = plan.scheduler.pd_role == onecat_plan::PdRole::Prefill;
@@ -363,7 +392,7 @@ pub(super) fn looped_stage_rank_init(
     let mut captured_verify_shapes = Vec::new();
     if plan.enable_cudagraph && !is_pd_prefill && config.mtp_steps > 0 {
         reset_graph_abort(graph_abort, tp_barrier);
-        for &(vb, vk) in &verify_capture_shapes(config.spec_dynamic) {
+        for (vb, vk) in spec_profile.capture_shapes(config.spec_dynamic) {
             if vb > runner.stage_info().max_batch_cap {
                 continue;
             }
@@ -537,7 +566,8 @@ pub(super) fn looped_stage_rank_init(
         captured_buckets,
         captured_verify_buckets,
         captured_verify_shapes,
-        has_dspark: runner.has_mtp(),
+        has_draft: runner.has_mtp(),
+        spec_profile: Some(spec_profile),
         has_vision_tower: false,
         usable_kv_blocks: runner.usable_kv_blocks(),
         usable_gdn_slots: runner.usable_gdn_slots(),
@@ -594,12 +624,12 @@ pub(super) fn finish_looped_stage3_standard(
     sb: &mut StageSamplerBufs,
     async_state: &mut StageAsyncState,
     step: &PpStepWire,
-    is_prefill_dspark: bool,
+    is_prefill_spec: bool,
     vocab_size: i32,
     stream: OnecatStream,
 ) -> Result<StageRankReply> {
     let b = step.input.num_seqs as usize;
-    let need_all = is_prefill_dspark && runner.has_mtp();
+    let need_all = is_prefill_spec && runner.has_mtp();
     let logprobs = if step.is_pure_greedy() && !step.requests_logprobs() && !step.has_penalties() {
         runner.greedy_argmax_prepared(
             tp_comm,
@@ -646,7 +676,7 @@ pub(super) fn finish_looped_stage3_standard(
         }
     }
 
-    if is_prefill_dspark && runner.has_mtp() {
+    if is_prefill_spec && runner.has_mtp() {
         let env = LoopedExecEnv {
             sess,
             tp_comm,
@@ -663,7 +693,7 @@ pub(super) fn finish_looped_stage3_standard(
             async_state.prep_pending = true;
         }
         Ok(StageRankReply::Ready(if rank == 0 {
-            StageStepReply::PrefillDspark {
+            StageStepReply::PrefillSpec {
                 tokens,
                 drafts,
                 logprobs,
@@ -683,6 +713,51 @@ pub(super) fn finish_looped_stage3_standard(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn looped_pp_verify_k_ramp_and_tail_breakpoints() {
+        let profile = looped_spec_profile().expect("valid profile");
+        let verify_k = |batch, dynamic| profile.draft_width(batch, dynamic) + 1;
+        let cases: &[(usize, usize)] = &[
+            (1, 6),
+            (2, 6),
+            (3, 6),
+            (4, 6),
+            (5, 4),
+            (6, 4),
+            (7, 4),
+            (8, 4),
+            (9, 4),
+            (11, 4),
+            (12, 3),
+            (15, 3),
+            (16, 3),
+            (32, 3),
+            (64, 2),
+        ];
+        for &(c, exp_vk) in cases {
+            assert_eq!(verify_k(c, true), exp_vk, "C={c}");
+            assert_eq!(verify_k(c, false), DSPARK_VERIFY_K, "C={c} fixed");
+        }
+    }
+
+    #[test]
+    fn looped_stages_keep_the_verify_graphs_of_dspark_and_their_own_stop_tokens() {
+        let looped = looped_spec_profile().expect("valid profile");
+        let dspark = dspark_spec_profile().expect("valid profile");
+        for dynamic in [false, true] {
+            assert_eq!(
+                looped.capture_shapes(dynamic),
+                dspark.capture_shapes(dynamic)
+            );
+        }
+        for token in [154820, 154827, 154829] {
+            assert!(looped.is_stop_token(token) && !dspark.is_stop_token(token));
+        }
+        for token in [1, 128805] {
+            assert!(dspark.is_stop_token(token) && !looped.is_stop_token(token));
+        }
+    }
 
     #[test]
     fn spec_draft_capture_order_prioritizes_small_vb_active_dk() {

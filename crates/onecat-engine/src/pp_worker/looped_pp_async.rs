@@ -16,14 +16,14 @@ use super::adaptive_verify::{resolve_step_graph_and_xfer, verify_graph_key};
 use super::ib_ring::{PpIbRecvShared, PpIbRecvWorker, PpRingSlotTracker};
 use super::wire::{
     PpWireFrame, STEP_LOOP_OP_BOTH, STEP_LOOP_OP_FLUSH_B, STEP_LOOP_OP_INTERLEAVE,
-    STEP_LOOP_OP_MASK, STEP_LOOP_OP_PASS_A_ONLY, STEP_MODE_BASE_MASK, STEP_MODE_PREFILL_DSPARK,
-    STEP_MODE_PREFILL_DSPARK_CTX_ONLY, STEP_MODE_VERIFY6_DSPARK, StageReadyReport,
+    STEP_LOOP_OP_MASK, STEP_LOOP_OP_PASS_A_ONLY, STEP_MODE_BASE_MASK, STEP_MODE_PREFILL_CTX_ONLY,
+    STEP_MODE_PREFILL_SPEC, STEP_MODE_VERIFY_SPEC, StageReadyReport,
 };
 
 pub(super) struct PreparedLoopedStep {
     pub(super) is_verify: bool,
-    pub(super) is_prefill_dspark: bool,
-    pub(super) is_prefill_dspark_ctx: bool,
+    pub(super) is_prefill_spec: bool,
+    pub(super) is_prefill_ctx_only: bool,
     pub(super) verify_k: usize,
     pub(super) use_graph_key: Option<(u64, usize)>,
     pub(super) xfer_tokens: i32,
@@ -35,7 +35,7 @@ pub(super) fn resolve_prepared_looped_step(
     graph_cache: &GraphCache,
 ) -> PreparedLoopedStep {
     let base_mode = frame.mode & STEP_MODE_BASE_MASK;
-    let is_verify = base_mode == STEP_MODE_VERIFY6_DSPARK;
+    let is_verify = base_mode == STEP_MODE_VERIFY_SPEC;
     let verify_k = if is_verify {
         (frame.step.input.max_q_len as usize).clamp(1, DSPARK_VERIFY_K)
     } else {
@@ -43,13 +43,14 @@ pub(super) fn resolve_prepared_looped_step(
     };
     let (use_graph_key, xfer_tokens, is_async) = resolve_step_graph_and_xfer(
         frame,
+        DSPARK_VERIFY_K,
         |b| graph_cache.has(b as u64),
         |vb, vk| graph_cache.has(verify_graph_key(vb, vk)),
     );
     PreparedLoopedStep {
         is_verify,
-        is_prefill_dspark: base_mode == STEP_MODE_PREFILL_DSPARK,
-        is_prefill_dspark_ctx: base_mode == STEP_MODE_PREFILL_DSPARK_CTX_ONLY,
+        is_prefill_spec: base_mode == STEP_MODE_PREFILL_SPEC,
+        is_prefill_ctx_only: base_mode == STEP_MODE_PREFILL_CTX_ONLY,
         verify_k,
         use_graph_key,
         xfer_tokens,
@@ -289,6 +290,7 @@ impl LoopedRecvPlanner {
         } else {
             let (graph_key, xfer, is_async) = resolve_step_graph_and_xfer(
                 frame,
+                DSPARK_VERIFY_K,
                 |b| report.captured_buckets.contains(&b),
                 |vb, vk| report.captured_verify_shapes.contains(&(vb, vk)),
             );
