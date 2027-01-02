@@ -5,8 +5,8 @@
 use onecat_models::{PP_ASYNC_MAX_TOKENS, SpecProfile};
 
 use super::suffix_draft::DraftOrigin;
-use crate::scheduler::VerifyWidthPolicy;
 use super::wire::{PpWireFrame, STEP_MODE_BASE_MASK, STEP_MODE_VERIFY_SPEC, VERIFY_GRAPH_KEY_BASE};
+use crate::scheduler::VerifyWidthPolicy;
 
 /// Number of reserved physical staging blocks per sequence slot (multiple of DCP=4 so each slot
 /// owns 2 staging blocks per DCP shard for zero-broadcast local copy on 16-token boundary crossings).
