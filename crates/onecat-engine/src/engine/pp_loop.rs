@@ -113,6 +113,18 @@ pub(super) fn pp_coordinator_loop(
     let mut last_pd_sweep = Instant::now();
 
     loop {
+        // Also a drain between two steps can find the cluster broken. A requested shutdown ends the
+        // stages too and is no failure.
+        if !shared.shutdown.load(Ordering::Acquire)
+            && let Some(reason) = pp_coord.failure()
+        {
+            fail_fast_pp(
+                &exit_guard,
+                &mut scheduler,
+                &mut pp_coord,
+                &format!("PP cluster failed: {reason}"),
+            );
+        }
         while let Some(cmd) = take_control_cmd(&shared) {
             handle_pp_control_cmd(cmd, &mut scheduler, &mut pp_coord, &tokenizer);
         }
@@ -193,7 +205,7 @@ pub(super) fn pp_coordinator_loop(
             );
         };
         // Release any slots freed by client cancellations or preemptions before dispatching the step
-        // so in-flight verify micro-batches, staging blocks, radix state, and Stage-3 penalty
+        // so in-flight verify micro-batches, staging blocks, radix state, and last-stage penalty
         // histories are flushed before a newly admitted sequence reuses the same slot.
         for slot in scheduled.released_gdn_slots.drain(..) {
             pp_coord.release_finished_slot(slot);
@@ -307,11 +319,11 @@ pub(super) fn pp_coordinator_loop(
             (Vec::new(), Vec::new())
         };
 
-        // Seed Stage 3's per-slot penalty history from the scheduler's ground-truth `penalty_csr`:
+        // Seed the last stage's per-slot penalty history from the scheduler's ground-truth `penalty_csr`:
         // - On prefill output steps: when cached prefix tokens were skipped (`start_pos > 0`) or
         //   preempted output counts exist (`cnt > 0`).
         // - On disaggregated PD Decode Round 1 (`meta.needs_penalty_seed`): seeds all prompt tokens
-        //   (`cnt == 0`) + first generated token (`cnt == 1`) onto Decode Stage 3!
+        //   (`cnt == 0`) + first generated token (`cnt == 1`) onto the last Decode stage!
         let mut penalty_history_seeds: Vec<(i32, Vec<(i32, i32)>)> = Vec::new();
         if let Some(ref csr) = scheduled.penalty_csr {
             for (s, meta) in scheduled.seqs.iter().enumerate() {
@@ -624,3 +636,7 @@ pub(super) fn end_pp_coordinator(
 #[cfg(test)]
 #[path = "pp_loop_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "pp_loop_failure_tests.rs"]
+mod failure_tests;

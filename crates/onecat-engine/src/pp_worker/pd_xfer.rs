@@ -431,7 +431,7 @@ fn execute_rank_transfer(
         }
     }
 
-    // 2. Transfer terminal per-slot states (144-tok Window Rings + C2 partial + Stage-3 DSpark ctx).
+    // 2. Transfer terminal per-slot states (144-tok Window Rings + C2 partial + last-stage DSpark ctx).
     let slot_bytes = kv_view.slot_state_bytes(include_dspark);
     if slot_bytes > 0 {
         if is_send {

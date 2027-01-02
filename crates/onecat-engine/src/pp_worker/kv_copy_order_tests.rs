@@ -16,7 +16,7 @@ use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, dspark_spec_profile};
 
 use super::*;
 use crate::pp_worker::wire::{
-    PrefixControlDelta, REPLY_STATUS_ERR, STEP_MODE_PREFILL_SPEC, STEP_MODE_VERIFY_SPEC,
+    PrefixControlDelta, REPLY_STATUS_ERR, STEP_MODE_PREFILL_SPEC, STEP_MODE_VERIFY_SPEC, TAG_TOKENS,
 };
 
 pub(super) const BLOCK_SIZE: usize = 16;
@@ -208,7 +208,7 @@ impl Cluster {
             staging_per_slot: STAGING_BLOCKS_PER_SLOT,
             spec_slots: vec![SpecSlotState::default(); 4],
             in_flight: VecDeque::new(),
-            in_flight_prefill_replies: 0,
+            in_flight_prefill_replies: VecDeque::new(),
             in_flight_prefill_slots: Vec::new(),
             uses_looped_pp: false,
             loop_b_pending: false,
@@ -219,6 +219,7 @@ impl Cluster {
             spec_rounds: 0,
             spec_accepted_tokens: 0,
             _dma_latency_guard: CpuDmaLatencyGuard::acquire_zero_latency(),
+            failure: ClusterFailure::default(),
             shutdown_sent: false,
         };
         Self {

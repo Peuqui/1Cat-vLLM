@@ -17,7 +17,7 @@ use crate::pp_worker::adaptive_verify::PrefetchedVerifyResult;
 use crate::pp_worker::pipeline::advance_prelaunch_seed;
 use crate::pp_worker::suffix_draft::{DraftOrigin, HybridSuffixDrafter};
 use crate::pp_worker::wire::{
-    REPLY_STATUS_ERR, STEP_MODE_PREFILL_SPEC, STEP_MODE_STANDARD, STEP_MODE_VERIFY_SPEC,
+    REPLY_STATUS_ERR, STEP_MODE_PREFILL_SPEC, STEP_MODE_STANDARD, STEP_MODE_VERIFY_SPEC, TAG_TOKENS,
 };
 use crate::request::TokenLogprobInfo;
 
@@ -178,7 +178,7 @@ impl TestCluster {
             staging_per_slot: STAGING_BLOCKS_PER_SLOT,
             spec_slots: vec![SpecSlotState::default(); 4],
             in_flight: VecDeque::new(),
-            in_flight_prefill_replies: 0,
+            in_flight_prefill_replies: VecDeque::new(),
             in_flight_prefill_slots: Vec::new(),
             maintenance: FrameMaintenance::default(),
             radix_tracker: DistributedRadixTracker::new(BLOCK_SIZE),
@@ -186,6 +186,7 @@ impl TestCluster {
             suffix_drafter: HybridSuffixDrafter::new(false, 4),
             spec_rounds: 0,
             spec_accepted_tokens: 0,
+            failure: ClusterFailure::default(),
             _dma_latency_guard: CpuDmaLatencyGuard::acquire_zero_latency(),
             shutdown_sent: false,
         };
