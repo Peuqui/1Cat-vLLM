@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Local PP Stage Worker Pool, Dedicated IB Streams & Async Recv Queue.
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Barrier, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
@@ -52,6 +53,8 @@ pub(super) struct StageRankInit {
     pub(super) usable_gdn_slots: usize,
     pub(super) num_prefix_slots: usize,
     pub(super) l2_state_slots: usize,
+    /// The decoder layers of the rank's weight arena.
+    pub(super) layers: Range<usize>,
     pub(super) graph_max_kv_len: i32,
     pub(super) recv_ring_info: Option<RecvRingInfo>,
     pub(super) pd_kv_view: Option<PdStageKvView>,

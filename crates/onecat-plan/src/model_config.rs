@@ -668,6 +668,13 @@ impl ModelConfig {
         self.num_full_attention_layers() + self.loop_extra_kv_layers
     }
 
+    pub fn num_kda_layers(&self) -> usize {
+        self.layer_types
+            .iter()
+            .filter(|&&k| k == LayerKind::KdaAttention)
+            .count()
+    }
+
     pub fn num_gdn_layers(&self) -> usize {
         self.layer_types
             .iter()

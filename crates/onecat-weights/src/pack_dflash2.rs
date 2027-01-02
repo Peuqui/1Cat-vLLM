@@ -12,7 +12,6 @@ pub use self::pack_dmtp::{
     DmtpSpec, detect_dmtp_source, pack_dmtp_replicated_phase, pack_dmtp_sharded_phase,
     pack_dmtp_sidecar,
 };
-use crate::format::ONECW_TENSOR_ALIGN;
 use crate::fp8_block128::{Fp8Block128Weight, ensure_fp16_finite};
 use crate::gguf::{GgufMetadata, GgufSource, GgufValue};
 use crate::onecw_writer::OnecwWriter;
@@ -416,41 +415,9 @@ pub(crate) fn dflash2_codebook_rows(p: &Path) -> Result<Vec<usize>> {
         .collect()
 }
 
-/// Arena bytes of all ranks together of a sidecar of `p` for `tp` cards, from the tensor headers:
-/// both phases run as in a pack, on zeros of each tensor's FP16 size, so that the cuts and the
-/// replicated tensors count as they are written. A missing tensor or a shape the width does not
-/// divide is refused as in a pack.
-pub(crate) fn planned_dflash2_arena_bytes(p: &Path, tp: usize) -> Result<u64> {
-    let mut r = DFlash2Reader::open(p)?;
-    r.headers_only = true;
-    let mut ranks: Vec<ArenaBytes> = (0..tp).map(|_| ArenaBytes(0)).collect();
-    validate_writers(&ranks, tp)?;
-    r.emit_replicated(&mut ranks)?;
-    r.emit_sharded(&mut ranks, tp)?;
-    Ok(ranks.iter().map(|rank| rank.0).sum())
-}
-
-/// Counts the arena of one rank file as the writer lays it out.
-struct ArenaBytes(u64);
-
-impl OnecwTensorSink for ArenaBytes {
-    fn omits_replicated_bytes(&self) -> bool {
-        false
-    }
-
-    fn add_row_major(
-        &mut self,
-        _name: &str,
-        _data: Option<&[u8]>,
-        _dtype: &str,
-        _shape: Vec<i64>,
-        nbytes: u64,
-        _replicated: bool,
-    ) -> Result<()> {
-        self.0 += nbytes.next_multiple_of(ONECW_TENSOR_ALIGN);
-        Ok(())
-    }
-}
+#[path = "pack_dflash2_list.rs"]
+mod list;
+pub(crate) use list::planned_dflash2_ranks;
 
 struct DFlash2Reader {
     backend: DFlash2Backend,

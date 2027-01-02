@@ -20,6 +20,13 @@ impl ModelConfig {
     }
 }
 
+/// Tokens of one speculative verify step over `sequences` sequences: each carries its anchor token
+/// and `mtp_steps` drafts. The one formula the planners and the runners size the step scratch and
+/// the logit rows with.
+pub fn verify_step_tokens(sequences: usize, mtp_steps: usize) -> usize {
+    sequences * (1 + mtp_steps)
+}
+
 /// Preserved deterministic VRAM budget for non-Qwen4 model families (`Qwen35Dense`,
 /// `DeepseekV41`, `Inkling2`, `Gemma4`, `Llama/Qwen2/Qwen3`).
 #[allow(clippy::too_many_arguments)]

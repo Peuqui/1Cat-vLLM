@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Backwards-Clean PP Wire Extensions (Logit Bias, Token Bitmasks & Logprobs).
 
+use std::ops::Range;
+
 use anyhow::{Result, bail};
 use onecat_kv::{StateL2DemoteOp, StateL2PromoteOp};
 
@@ -530,6 +532,8 @@ pub(super) struct StageReadyReport {
     pub(super) usable_gdn_slots: usize,
     pub(super) num_prefix_slots: usize,
     pub(super) l2_state_slots: usize,
+    /// The decoder layers the pack of the stage holds.
+    pub(super) layers: Range<usize>,
     pub(super) graph_max_kv_len: i32,
     pub(super) captured_buckets: Vec<usize>,
     pub(super) captured_verify_buckets: Vec<usize>,
@@ -580,6 +584,8 @@ impl StageReadyReport {
         w.u32(self.prefill_chunk as u32);
         w.u32(self.max_concurrency as u32);
         w.u64(self.max_context as u64);
+        w.u32(self.layers.start as u32);
+        w.u32(self.layers.end as u32);
         w.buf
     }
 
@@ -625,11 +631,13 @@ impl StageReadyReport {
         let prefill_chunk = r.u32()? as usize;
         let max_concurrency = r.u32()? as usize;
         let max_context = r.u64()? as usize;
+        let layers = r.u32()? as usize..r.u32()? as usize;
         Ok(Self {
             usable_kv_blocks,
             usable_gdn_slots,
             num_prefix_slots,
             l2_state_slots,
+            layers,
             graph_max_kv_len,
             captured_buckets,
             captured_verify_buckets,

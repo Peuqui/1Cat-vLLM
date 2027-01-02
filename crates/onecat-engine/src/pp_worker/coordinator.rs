@@ -19,7 +19,7 @@ use crate::engine::StartupBreakdown;
 use super::adaptive_verify::{STAGING_BLOCKS_PER_SLOT, SpecSlotState};
 use super::block_table_sync::SlotBlockTableSync;
 use super::cluster_boot::{
-    SchedulerLimits, check_peer_hello, collect_ready_reports, scheduler_limits,
+    SchedulerLimits, check_peer_hello, collect_cluster_reports, scheduler_limits,
 };
 use super::cluster_failure::ClusterFailure;
 use super::frame_maintenance::FrameMaintenance;
@@ -211,8 +211,12 @@ impl PpCoordinator {
             LocalPpStagePool::start(config, model_cfg, plan, &link_uids, stage0_gate, t_boot)?;
 
         // Collect StageReadyReport from Stages 1..PP-1.
-        let mut all_reports = vec![stage0_pool.report.clone()];
-        all_reports.extend(collect_ready_reports(&mut peer_streams)?);
+        let all_reports = collect_cluster_reports(
+            stage0_pool.report.clone(),
+            &mut peer_streams,
+            plan.pp_stages.as_ref(),
+            model_cfg.num_hidden_layers,
+        )?;
 
         let limits = scheduler_limits(&all_reports).context("no stage reported ready")?;
         let max_concurrency = limits.max_concurrency;

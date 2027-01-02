@@ -3,16 +3,17 @@
 // 1Cat-vLLM 2.3.0 — Exact pre-load VRAM budgeting, VRAM-aware default concurrency, and
 // tight-capacity startup diagnostics (pure Rust, zero FFI, zero unsafe).
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use onecat_ops::DeviceInfo;
 use tracing::info;
 
-use crate::accel::{OnecwPackProbe, SpecAccelPolicy, probe_onecw_pack};
+use crate::accel::{OnecwPackProbe, SpecAccelPolicy, probe_onecw_pack, resolve_glm_drafter};
 use crate::capacity::{
     VramBudget, blocks_for_context, native_context_tokens, requested_or_native_context,
 };
 use crate::config::{EngineConfig, KvCodecKind};
 use crate::generic_budget::compute_generic_vram_budget;
+use crate::glm_budget::{glm_max_batch, validate_glm_geometry};
 use crate::lane::PrefillLanePlan;
 use crate::lane_policy::LanePolicy;
 use crate::mistral5_config::evaluate_mistral5_single;
@@ -319,13 +320,6 @@ fn evaluate_single(
     pack_probe: Option<OnecwPackProbe>,
     stage_cards: &[StageCard],
 ) -> Result<CandidateEval> {
-    // GLM-5.3 is recognised and its tensors are listed, but none of its layers has a budget: the
-    // generic estimate below would answer with numbers that mean nothing.
-    if model_cfg.family == ModelFamily::Glm5Next {
-        bail!(
-            "GLM-5.3 has no VRAM budget yet: this build reads the model but cannot plan or run it"
-        );
-    }
     if model_cfg.family == ModelFamily::Qwen4Moe {
         return Ok(evaluate_qwen4_single(
             config,
@@ -353,12 +347,40 @@ fn evaluate_single(
             cache_policy.0,
         ));
     }
+    // GLM-5.3 has one budget, the one of its pipeline stages; the generic estimate below knows
+    // none of its layers and would answer with numbers that mean nothing.
+    if model_cfg.family == ModelFamily::Glm5Next && config.pp_size() <= 1 {
+        bail!(
+            "GLM-5.3 is planned as pipeline stages (--pp N, or --stage-tp with the cards of every \
+             stage); a plan without stages has no GLM budget"
+        );
+    }
     let (prefix_ratio, _) = cache_policy;
     let (vram, non_gdn_prefix_slots, pp_stages) = if config.plans_by_stage(model_cfg.family) {
+        // The drafter of a speculating GLM run: the planner budgets it on the stages it touches,
+        // and plans no speculation it cannot budget.
+        let drafter = (model_cfg.family == ModelFamily::Glm5Next && spec_budget.1 > 0)
+            .then(|| {
+                resolve_glm_drafter(config, model_cfg)?.with_context(|| {
+                    format!(
+                        "speculation is on ({} draft tokens) but there is no GLM-5.3 drafter pack \
+                         with a complete DFlash2 geometry to budget: a stage takes it from \
+                         --dflash2-dir, from the `dflash2` sidecar inside or beside its pack, or \
+                         from ONECAT_DSPARK_DIR. Give one of them, or pass --mtp-steps 0",
+                        spec_budget.1
+                    )
+                })
+            })
+            .transpose()?;
+        let run_drafter = drafter
+            .as_ref()
+            .map(|drafter| drafter.for_run(glm_max_batch(config.max_concurrency), spec_budget.1))
+            .transpose()?;
         let (plan, sizing, prefix_slots) = plan_pp_stages(
             config,
             model_cfg,
             spec_budget,
+            run_drafter,
             dcp_size,
             prefill_chunk,
             prefix_ratio,
@@ -455,6 +477,9 @@ fn validate_pp_inputs(
             model_cfg.num_hidden_layers,
             config.pp_size()
         );
+    }
+    if model_cfg.family == ModelFamily::Glm5Next {
+        validate_glm_geometry(model_cfg, config.block_size)?;
     }
     Ok(())
 }

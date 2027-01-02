@@ -17,7 +17,8 @@ use super::*;
 use crate::fp8_block128::Fp8Block128Weight;
 use crate::onecw_writer::OnecwFile;
 use crate::pack_dflash2::OnecwTensorSink;
-use crate::st_reader::RawSafetensorsStore;
+use crate::st_reader::{RawSafetensorsStore, RawStDtype};
+use crate::stream_writer::bytes_to_fp16_raw;
 use crate::tiny_glm_checkpoint_tests::{HIDDEN, TinyGlm, VOCAB};
 
 const LAYERS: usize = 2;
@@ -98,6 +99,8 @@ pub(super) struct TinyDrafter {
     pub(super) codebook_rows: usize,
     /// A tensor left out.
     pub(super) without: Option<&'static str>,
+    /// The tensors as FP16 instead of BF16.
+    pub(super) fp16: bool,
 }
 
 impl Default for TinyDrafter {
@@ -106,6 +109,7 @@ impl Default for TinyDrafter {
             fp8: false,
             codebook_rows: VOCAB,
             without: None,
+            fp16: false,
         }
     }
 }
@@ -143,6 +147,9 @@ pub(super) fn write_drafter(dir: &Path, variant: &TinyDrafter) {
             let scales = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
             tensors.push((format!("{name}_scale_inv"), "F32", grid, scales));
             tensors.push((name, "F8_E4M3", shape, codes));
+        } else if variant.fp16 {
+            let fp16 = bytes_to_fp16_raw(RawStDtype::Bf16, &bf16_of(tag, count)).unwrap();
+            tensors.push((name, "F16", shape, fp16));
         } else {
             tensors.push((name, "BF16", shape, bf16_of(tag, count)));
         }

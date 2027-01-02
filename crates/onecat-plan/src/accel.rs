@@ -25,7 +25,9 @@ mod pack_probe;
 
 use accel_context::AccelContext;
 pub use accel_draft_dir::locate_dspark_dir;
-pub(crate) use accel_spec::spec_dynamic_active;
+pub(crate) use accel_spec::{resolve_glm_drafter, spec_dynamic_active};
+#[cfg(test)]
+pub(crate) use pack_probe::DenseFp16Tensors;
 pub use pack_probe::pack_has_dflash2;
 pub(crate) use pack_probe::{OnecwPackProbe, probe_onecw_pack};
 
