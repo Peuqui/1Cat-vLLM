@@ -10,6 +10,7 @@
 #include "onecat/ops_moe.h"
 #include "onecat/ops_norm_quant.h"
 #include "runtime/internal.hpp"
+#include "runtime/row_invariant.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -887,6 +888,9 @@ OnecatStatus onecat_gemm_fp8(OnecatSession sess, const OnecatGemmFp8Desc* desc,
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->m == 0) return ONECAT_OK;
+  if (desc->row_invariant) {
+    return onecat::detail::row_invariant_unserved("onecat_gemm_fp8");
+  }
   if (desc->layout == ONECAT_LAYOUT_FP8_MX32) {
     onecat::detail::set_last_error(
         "onecat_gemm_fp8: ONECAT_LAYOUT_FP8_MX32 is not "
@@ -912,6 +916,10 @@ OnecatStatus onecat_gemm_fp8_grouped2_sm70(OnecatSession sess,
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->m == 0) return ONECAT_OK;
+  if (desc->row_invariant) {
+    return onecat::detail::row_invariant_unserved(
+        "onecat_gemm_fp8_grouped2_sm70");
+  }
   if (desc->layout == ONECAT_LAYOUT_FP8_MX32) {
     onecat::detail::set_last_error(
         "onecat_gemm_fp8_grouped2_sm70: ONECAT_LAYOUT_FP8_MX32 is not "
@@ -981,6 +989,9 @@ OnecatStatus onecat_dense_linear_ex(OnecatSession sess,
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->m == 0) return ONECAT_OK;
+  if (desc->row_invariant) {
+    return onecat::detail::row_invariant_unserved("onecat_dense_linear_ex");
+  }
   if (desc->weight_dtype == ONECAT_DTYPE_FP8_E4M3 &&
       desc->layout == ONECAT_LAYOUT_FP8_MX32) {
     onecat::detail::set_last_error(
@@ -1284,6 +1295,9 @@ OnecatStatus onecat_dense_linear_ex_rmsnorm(
     const void* norm_weight_fp16, float norm_eps, OnecatStream stream) {
   if (!sess || !desc || !norm_weight_fp16) return ONECAT_ERR_INVALID_ARG;
   if (desc->m == 0) return ONECAT_OK;
+  if (desc->row_invariant) {
+    return onecat::detail::row_invariant_rmsnorm_unserved();
+  }
   const size_t x_bytes = onecat::sm86::align_up_size(
       static_cast<size_t>(desc->m) * desc->k * sizeof(half), 256);
   if (!desc->workspace || desc->workspace_bytes < x_bytes) {

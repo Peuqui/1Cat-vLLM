@@ -500,6 +500,7 @@ impl DeepseekV41Rank {
                             block_n: bn,
                             block_k: bk,
                             layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
+                            row_invariant: false,
                         },
                         stream,
                     )?;

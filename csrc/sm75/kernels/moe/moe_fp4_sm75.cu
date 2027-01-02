@@ -14,7 +14,9 @@
 #include "kernels/moe/moe_fp4_s6_repack_sm75.cuh"
 #include "kernels/moe/moe_fp4_scales_sm75.cuh"
 #include "kernels/moe/moe_gated_act_sm75.cuh"
+#include "kernels/moe/moe_group_decode_sm75_grid.h"
 #include "runtime/internal.hpp"
+#include "runtime/row_invariant.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -440,6 +442,7 @@ __launch_bounds__(32 * kWarps, (kWarps <= 4) ? 4 : 3) void moe_fp4_w2_direct_sm7
 }  // namespace
 
 #include "kernels/moe/moe_fp4_group_decode_sm75.cuh"
+#include "kernels/moe/moe_fp4_kq_sm75.cuh"
 
 extern "C" size_t onecat_moe_nvfp4_grouped_workspace_bytes(int32_t num_tokens,
                                                            int32_t num_experts, int32_t top_k,
@@ -462,6 +465,11 @@ extern "C" size_t onecat_moe_nvfp4_grouped_workspace_bytes(int32_t num_tokens,
     if (!decode_takes(tokens, top_k, num_experts, hidden_size, intermediate_size)) continue;
     const GroupDecodeDims dims{tokens, top_k, tokens * top_k, hidden_size, intermediate_size};
     bytes = std::max(bytes, group_decode::workspace_layout(dims, num_experts).bytes);
+  }
+  // A row_invariant call (1 to 8 tokens) keeps the W2 rows too.
+  const int32_t rows = std::min(num_tokens, onecat::detail::kRowInvariantMaxRows);
+  if (onecat::detail::moe_row_invariant_shape(rows, top_k, hidden_size, intermediate_size)) {
+    bytes = std::max(bytes, kq_scratch(rows, top_k, hidden_size, intermediate_size).bytes);
   }
   return bytes;
 }
@@ -812,6 +820,7 @@ extern "C" OnecatStatus onecat_moe_nvfp4_grouped_forward(
     return onecat::detail::check_cuda(dg.err, "moe_nvfp4_grouped");
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  if (desc->row_invariant) return group_decode::kq::forward(*desc, cu_stream);
 
   // Expert-grouped decode path (QPN2).
   const int32_t slots = desc->num_tokens * K;
