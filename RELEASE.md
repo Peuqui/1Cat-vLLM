@@ -128,6 +128,9 @@ bash tools/v2/package_release.sh --bundle-cuda --deb crates/target/release/oneca
 
 # Thin archive + .deb (host provides CUDA 12 runtime)
 bash tools/v2/package_release.sh --thin --deb crates/target/release/onecat build/cpp/lib1cat_sm70.so dist
+
+# For a host with cards of a second architecture, add its library (repeatable option):
+bash tools/v2/package_release.sh --thin --extra-lib build/sm75/lib1cat_sm75.so crates/target/release/onecat build/cpp/lib1cat_sm70.so dist
 ```
 
 ### 3. Instant Rollback

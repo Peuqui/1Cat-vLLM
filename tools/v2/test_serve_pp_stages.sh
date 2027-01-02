@@ -97,5 +97,16 @@ wait "$script_pid" 2>/dev/null
 sleep 1
 check "a killed script leaves no stage behind" [ -z "$(alive)" ]
 
+# As in a release package: the script beside the binary, ONECAT_BIN empty.
+here_checkout=$here
+mkdir "$work/bin"
+cp "$here/serve_pp_stages.sh" "$work/onecat" "$work/bin/"
+here=$work/bin
+start packaged ONECAT_BIN=
+check "the binary beside the script is used" started
+kill -TERM "$script_pid" 2>/dev/null
+wait "$script_pid"
+here=$here_checkout
+
 echo "$failures failure(s)"
 (( failures == 0 ))

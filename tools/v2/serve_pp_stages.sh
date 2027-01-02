@@ -31,7 +31,8 @@
 #                           cache from ONECAT_PP_MODEL on first start; with that, pre-pack first, as
 #                           a worker waits only 120 s for the master (counted from the end of its own
 #                           preflight) and the master waits for all workers without limit.
-#   ONECAT_BIN              onecat binary (default: crates/target/release/onecat in this checkout)
+#   ONECAT_BIN              onecat binary (default: the one beside this script, as in a release
+#                           package, else crates/target/release/onecat in this checkout)
 #   ONECAT_PP_COMMAND       serve (default) or bench
 #   ONECAT_PP_MASTER        master address for the stages (default 127.0.0.1:29500)
 #   ONECAT_PP_HOST/_PORT    HTTP listener of the master (serve only; defaults 127.0.0.1 and 18000)
@@ -64,8 +65,9 @@ case "${1:-}" in
 esac
 common_args=("$@")
 
-root=$(cd "$(dirname "$0")/../.." && pwd)
-bin=${ONECAT_BIN:-$root/crates/target/release/onecat}
+here=$(cd "$(dirname "$0")" && pwd)
+bin=${ONECAT_BIN:-$here/onecat}
+[[ -n "${ONECAT_BIN:-}" || -e "$bin" ]] || bin=$(dirname "$(dirname "$here")")/crates/target/release/onecat
 model=${ONECAT_PP_MODEL:?set the model directory}
 devices=${ONECAT_PP_DEVICES:?set the cards of all stages, e.g. 1,3,4,0,2}
 stage_tp=${ONECAT_PP_STAGE_TP:-}

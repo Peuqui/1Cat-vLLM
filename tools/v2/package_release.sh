@@ -18,7 +18,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: package_release.sh [--thin|--no-cuda-libs|--bundle-cuda] [--deb] [BIN_SRC] [LIB_SRC] [OUT_DIR]
+Usage: package_release.sh [--thin|--no-cuda-libs|--bundle-cuda] [--deb] [--extra-lib FILE]... [BIN_SRC] [LIB_SRC] [OUT_DIR]
 
 Defaults:
   BIN_SRC = crates/target/release/onecat
@@ -28,6 +28,8 @@ Defaults:
 Options:
   --thin, --no-cuda-libs   Omit NVIDIA CUDA 12 shared libraries
   --bundle-cuda            Bundle CUDA 12 runtime shared libraries (default; subject to NVIDIA CUDA EULA)
+  --extra-lib FILE         Also bundle FILE in lib/ (repeatable): the library of a second card architecture
+                           (lib1cat_sm75.so), or libnccl.so.2 for pipeline stages
   --deb                    Also build a Debian/Ubuntu amd64 `.deb` installer package
   -h, --help               Show this help message
 EOF
@@ -36,8 +38,16 @@ EOF
 BUNDLE_CUDA=1
 BUILD_DEB=0
 POS_ARGS=()
-for arg in "$@"; do
+EXTRA_LIBS=()
+while [[ $# -gt 0 ]]; do
+  arg="$1"
+  shift
   case "$arg" in
+    --extra-lib)
+      [[ $# -ge 1 && -f "$1" ]] || { echo "ERROR: --extra-lib needs an existing file" >&2; exit 2; }
+      EXTRA_LIBS+=("$1")
+      shift
+      ;;
     --thin|--no-cuda-libs)
       BUNDLE_CUDA=0
       ;;
@@ -101,14 +111,24 @@ trap 'rm -rf "$STAGE"' EXIT
 
 mkdir -p "$STAGE/bundle/bin" "$STAGE/bundle/lib" "$OUT_DIR"
 install -m 0755 "$BIN_SRC" "$STAGE/bundle/bin/onecat"
+install -m 0755 "$ROOT/tools/v2/serve_pp_stages.sh" "$STAGE/bundle/bin/serve_pp_stages.sh"
 install -m 0755 "$LIB_SRC" "$STAGE/bundle/lib/lib1cat_sm70.so"
+for lib in "${EXTRA_LIBS[@]}"; do
+  name="$(basename "$lib")"
+  # The checksums, install.sh and the .deb take what matches *.so*.
+  [[ "$name" == *.so* ]] || { echo "ERROR: --extra-lib $lib is not a shared library" >&2; exit 2; }
+  [[ ! -e "$STAGE/bundle/lib/$name" ]] || { echo "ERROR: --extra-lib: lib/$name is in the package already" >&2; exit 2; }
+  install -m 0755 "$lib" "$STAGE/bundle/lib/$name"
+done
 install -m 0644 "$ROOT/LICENSE" "$ROOT/NOTICE" "$STAGE/bundle/"
 install -Dm 0644 "$ROOT/LICENSES/Apache-2.0.txt" "$STAGE/bundle/LICENSES/Apache-2.0.txt"
 
 # Strip any build-host absolute RPATH/RUNPATH so distributed binaries resolve strictly via $ORIGIN.
 if command -v patchelf >/dev/null 2>&1; then
   patchelf --set-rpath '$ORIGIN:$ORIGIN/../lib' "$STAGE/bundle/bin/onecat"
-  patchelf --set-rpath '$ORIGIN' "$STAGE/bundle/lib/lib1cat_sm70.so"
+  for lib in "$STAGE"/bundle/lib/lib1cat_*.so; do
+    patchelf --set-rpath '$ORIGIN' "$lib"
+  done
 fi
 
 if command -v readelf >/dev/null 2>&1; then
@@ -143,7 +163,10 @@ if [[ "$BUNDLE_CUDA" -eq 1 ]]; then
   # Bundle CUDA 12 runtime shared libraries so hosts with only the NVIDIA driver run out of the box.
   for soname in libcudart.so.12 libcublas.so.12 libcublasLt.so.12; do
     resolved="$(ldd "$LIB_SRC" | awk -v s="$soname" '$1 == s && $3 ~ /^\// {print $3}')"
-    if [[ -n "$resolved" && -f "$resolved" ]]; then
+    if [[ -e "$STAGE/$PKG_NAME/lib/$soname" ]]; then
+      echo "ERROR: $soname comes from --bundle-cuda and from --extra-lib" >&2
+      exit 2
+    elif [[ -n "$resolved" && -f "$resolved" ]]; then
       cp -L "$resolved" "$STAGE/$PKG_NAME/lib/$soname"
       chmod 0644 "$STAGE/$PKG_NAME/lib/$soname"
       echo "[package] bundled $soname <- $resolved"
@@ -195,13 +218,13 @@ install -Dm 0644 "$SCRIPT_DIR/LICENSES/Apache-2.0.txt" "$PREFIX/share/licenses/1
 if [[ -f "$SCRIPT_DIR/CUDA_EULA_NOTICE.txt" ]]; then
   install -m 0644 "$SCRIPT_DIR/CUDA_EULA_NOTICE.txt" "$PREFIX/share/licenses/1catrt/"
 fi
-install -m 0755 "$SCRIPT_DIR/bin/onecat" "$RUNTIME_DIR/bin/onecat"
+install -m 0755 "$SCRIPT_DIR/bin/onecat" "$SCRIPT_DIR/bin/serve_pp_stages.sh" "$RUNTIME_DIR/bin/"
 rm -f "$RUNTIME_DIR"/lib/*.so*
 for f in "$SCRIPT_DIR"/lib/*.so*; do
   [[ -e "$f" ]] || continue
   install -m 0644 "$f" "$RUNTIME_DIR/lib/$(basename "$f")"
 done
-chmod 0755 "$RUNTIME_DIR/lib/lib1cat_sm70.so"
+chmod 0755 "$RUNTIME_DIR"/lib/lib1cat_*.so
 ln -sfn "../lib/1catrt/bin/onecat" "$PREFIX/bin/onecat"
 echo "Installed 1CatRT to $PREFIX/bin/onecat (runtime: $RUNTIME_DIR)"
 "$PREFIX/bin/onecat" --version
@@ -213,10 +236,10 @@ chmod 0755 "$STAGE/$PKG_NAME/install.sh"
   cd "$STAGE/$PKG_NAME"
   if [[ "$BUNDLE_CUDA" -eq 1 ]]; then
     env -u LD_LIBRARY_PATH bin/onecat --version
-    sha256sum bin/onecat lib/*.so* install.sh LICENSE NOTICE LICENSES/Apache-2.0.txt CUDA_EULA_NOTICE.txt > SHA256SUMS
+    sha256sum bin/onecat bin/serve_pp_stages.sh lib/*.so* install.sh LICENSE NOTICE LICENSES/Apache-2.0.txt CUDA_EULA_NOTICE.txt > SHA256SUMS
   else
     bin/onecat --version
-    sha256sum bin/onecat lib/*.so* install.sh LICENSE NOTICE LICENSES/Apache-2.0.txt > SHA256SUMS
+    sha256sum bin/onecat bin/serve_pp_stages.sh lib/*.so* install.sh LICENSE NOTICE LICENSES/Apache-2.0.txt > SHA256SUMS
   fi
 )
 
@@ -243,12 +266,12 @@ if [[ "$BUILD_DEB" -eq 1 ]]; then
     "$DEB_ROOT/usr/lib/1catrt/lib" \
     "$DEB_ROOT/usr/share/doc/1catrt"
 
-  install -m 0755 "$STAGE/$PKG_NAME/bin/onecat" "$DEB_ROOT/usr/lib/1catrt/bin/onecat"
+  install -m 0755 "$STAGE/$PKG_NAME/bin/onecat" "$STAGE/$PKG_NAME/bin/serve_pp_stages.sh" "$DEB_ROOT/usr/lib/1catrt/bin/"
   for f in "$STAGE/$PKG_NAME"/lib/*.so*; do
     [[ -e "$f" ]] || continue
     install -m 0644 "$f" "$DEB_ROOT/usr/lib/1catrt/lib/$(basename "$f")"
   done
-  chmod 0755 "$DEB_ROOT/usr/lib/1catrt/lib/lib1cat_sm70.so"
+  chmod 0755 "$DEB_ROOT"/usr/lib/1catrt/lib/lib1cat_*.so
   ln -sfn "../lib/1catrt/bin/onecat" "$DEB_ROOT/usr/bin/onecat"
   install -m 0644 "$STAGE/$PKG_NAME/LICENSE" "$STAGE/$PKG_NAME/NOTICE" "$DEB_ROOT/usr/share/doc/1catrt/"
   install -Dm 0644 "$STAGE/$PKG_NAME/LICENSES/Apache-2.0.txt" "$DEB_ROOT/usr/share/doc/1catrt/LICENSES/Apache-2.0.txt"
