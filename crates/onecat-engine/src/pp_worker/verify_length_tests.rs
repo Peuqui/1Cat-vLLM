@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::pp_worker::adaptive_verify::PrefetchedVerifyResult;
+use crate::pp_worker::suffix_draft::DraftOrigin;
 
 /// One sequence on two stages with a verify length of its own, adapted to what it accepts.
 fn adapting_cluster(cost_ratio: f64) -> Cluster {
@@ -46,6 +47,7 @@ fn a_taken_over_round_counts_for_the_verify_length_of_its_slot() {
         expected_seed: 17,
         accepted_tokens: vec![5],
         new_drafts: None,
+        new_draft_origin: DraftOrigin::DsparkOnly,
         verify_len: DRAFT_BLOCK + 1,
     };
     let full = DRAFT_BLOCK + 1;
