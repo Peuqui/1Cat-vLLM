@@ -5,6 +5,7 @@
 pub mod blocks;
 pub mod deepseek_v41;
 mod draft_trees;
+mod factory;
 pub mod gemma4;
 pub mod glm_loop;
 pub mod inkling2;
@@ -21,27 +22,32 @@ pub use pipeline_stage::{
 };
 #[cfg(test)]
 mod pipeline_stage_tests;
+mod spec_profile;
+pub use spec_profile::{SpecProfile, VerifyWidths};
 pub mod qwen35_dense;
 pub mod qwen4_moe;
 pub mod recipe;
 mod runner_io;
+#[cfg(test)]
+mod spec_profile_tests;
 
-use std::ffi::c_void;
-use std::path::Path;
-use std::sync::Barrier;
-use std::sync::atomic::AtomicBool;
+use std::sync::{Barrier, atomic::AtomicBool};
+use std::{ffi::c_void, path::Path};
 
 use anyhow::{Result, bail};
 use onecat_ops::{Comm, Event, GraphCache, HostMutPtr, HostPtr, OnecatStream, Session};
-use onecat_plan::{AccelerationProfile, ModelConfig, ModelFamily, SM70ExecutionPlan};
-use onecat_weights::WeightArena;
+use onecat_plan::AccelerationProfile;
 
 pub use blocks::{
-    CANCEL_PACER_MIN_TOKENS, ForwardOutcome, LayerCancelPacer, PoolingStrategy, SpecGpuTiming,
-    StepCancelContext, StepCancelGate, decode_f32_base64, encode_f32_base64, pool_and_normalize,
+    CANCEL_PACER_MIN_TOKENS, DraftTicket, ForwardOutcome, LayerCancelPacer, PoolingStrategy,
+    SpecGpuTiming, StepCancelContext, StepCancelGate, decode_f32_base64, encode_f32_base64,
+    pool_and_normalize,
 };
-pub use deepseek_v41::{DeepseekV41Rank, DraftTicket};
+pub use deepseek_v41::DeepseekV41Rank;
 pub use draft_trees::DraftTrees;
+pub use factory::{
+    build_model_runner, start_rank_sidecar_prefetch, tensors_freed_after_load, tensors_kept_once,
+};
 pub use gemma4::Gemma4Rank;
 pub use glm_loop::GlmLoopRank;
 pub use inkling2::Inkling2Rank;
@@ -77,6 +83,13 @@ pub const fn spec_graph_key(base: u64, bucket_size: usize, k: usize, max_k: usiz
     } else {
         base + ((k as u64) << 8) + bucket_size as u64
     }
+}
+
+/// Per-rank costs of storing one local body and both DCP owners' indices.
+pub struct RamStripeLayout {
+    pub body_bytes: usize,
+    pub index_bytes: usize,
+    pub active_registered_bytes: usize,
 }
 
 /// Common per-rank model execution interface used by `onecat-engine`.
@@ -190,6 +203,13 @@ pub trait ModelRunner: Send {
 
     /// Cap sparse prefill splits by the common L1 budget, measured in virtual blocks.
     fn limit_tiered_prefill(&mut self, _blocks: usize) {}
+
+    fn ram_stripe_layout(&self) -> Option<RamStripeLayout> {
+        None
+    }
+
+    /// Switch copy offsets only after the engine has allocated shared segments.
+    fn enable_ram_stripes(&mut self) {}
 
     /// Pinned RAM already allocated to the active KV pool on this rank.
     fn active_kv_host_bytes(&self) -> usize {
@@ -704,85 +724,5 @@ pub trait ModelRunner: Send {
         _stream: OnecatStream,
     ) -> Result<Option<Box<dyn PrefillLaneRunner>>> {
         Ok(None)
-    }
-}
-
-/// Starts optional rank-local sidecar prefetch (e.g., PLE n-gram page-cache warm-up)
-/// prior to `WeightArena::load_rank` so host I/O overlaps with `.1cw` H2D loading.
-/// `pinned_later`: host RAM the engine pins after the weights (`HostKvPlan::total_host_ram_bytes`).
-pub fn start_rank_sidecar_prefetch(
-    model_cfg: &ModelConfig,
-    pack_dir: &Path,
-    rank: usize,
-    pinned_later: u64,
-) {
-    if rank == 0 && model_cfg.family == ModelFamily::Qwen4Moe {
-        qwen4_moe::start_ple_prefetch_for_pack_dir(pack_dir, pinned_later);
-    }
-}
-
-/// Which tensors of the weight arena the model copies while it loads and then gives back.
-pub fn tensors_freed_after_load(model_cfg: &ModelConfig) -> fn(&str) -> bool {
-    match model_cfg.family {
-        ModelFamily::Mistral5 => mistral5::is_fused_at_load,
-        _ => |_| false,
-    }
-}
-
-/// Which replicated tensors the ranks may keep one copy of together: the blocks of a picture encoder
-/// that copies each of them before it runs (`onecat_vision::VisionTower`).
-pub fn tensors_kept_once(model_cfg: &ModelConfig) -> fn(&str) -> bool {
-    match model_cfg.family {
-        ModelFamily::Qwen4Moe | ModelFamily::Qwen35Dense => onecat_vision::is_tower_block_tensor,
-        _ => |_| false,
-    }
-}
-
-/// Instantiates the right rank model runner for the resolved `SM70ExecutionPlan`.
-pub fn build_model_runner(
-    sess: &Session,
-    arena: WeightArena,
-    model_cfg: &ModelConfig,
-    plan: &SM70ExecutionPlan,
-    rank: usize,
-) -> Result<Box<dyn ModelRunner>> {
-    match model_cfg.family {
-        ModelFamily::Qwen35Dense => {
-            if model_cfg.num_gdn_layers() == 0 {
-                let runner = LlamaQwenRank::new(sess, arena, model_cfg, plan, rank)?;
-                Ok(Box::new(runner))
-            } else {
-                let runner = Qwen35DenseRank::new(sess, arena, model_cfg, plan, rank)?;
-                Ok(Box::new(runner))
-            }
-        }
-        ModelFamily::Inkling2 => {
-            let runner = Inkling2Rank::new(sess, arena, model_cfg, plan, rank)?;
-            Ok(Box::new(runner))
-        }
-        ModelFamily::Qwen4Moe => {
-            let runner = Qwen4MoeRank::new(sess, arena, model_cfg, plan, rank)?;
-            Ok(Box::new(runner))
-        }
-        ModelFamily::DeepseekV41 => {
-            let runner = DeepseekV41Rank::new(sess, arena, model_cfg, plan, rank)?;
-            Ok(Box::new(runner))
-        }
-        ModelFamily::GlmLoop => {
-            let runner = GlmLoopRank::new_with_pp(sess, arena, model_cfg, plan, rank, None)?;
-            Ok(Box::new(runner))
-        }
-        ModelFamily::Gemma4 => {
-            let runner = Gemma4Rank::new(sess, arena, model_cfg, plan, rank)?;
-            Ok(Box::new(runner))
-        }
-        ModelFamily::Mistral5 => {
-            let runner = Mistral5Rank::new(sess, arena, model_cfg, plan, rank)?;
-            Ok(Box::new(runner))
-        }
-        ModelFamily::MuseGlimmer => {
-            let runner = MuseGlimmerRank::new(sess, arena, model_cfg, plan, rank)?;
-            Ok(Box::new(runner))
-        }
     }
 }

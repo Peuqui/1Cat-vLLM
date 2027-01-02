@@ -16,7 +16,7 @@ use onecat_ops::{
     P2pLlHandle, Session,
 };
 
-use crate::blocks::require_comm;
+use crate::blocks::{DraftTicket, require_comm};
 
 use super::DeepseekV41Rank;
 use super::dspark_ctx::{dspark_greedy_tail_graph_key, dspark_trimmed_graph_key};
@@ -24,7 +24,7 @@ use super::types::{
     DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_META_OFF_ANCHORS,
     DSPARK_META_OFF_MARKOV_PREV, DSPARK_META_OFF_POSITIONS, DSPARK_META_OFF_SLOTS,
     DSPARK_META_OFF_TOKENS, DSPARK_NOISE_TOKEN_ID, DSPARK_NUM_EXPERTS, DSPARK_RING_LEN,
-    DSPARK_TOP_K, DSPARK_VERIFY_K, DSV41_RMS_EPS, DraftTicket, linear_forward_fast,
+    DSPARK_TOP_K, DSPARK_VERIFY_K, DSV41_RMS_EPS, linear_forward_fast,
 };
 
 impl DeepseekV41Rank {
@@ -487,6 +487,7 @@ impl DeepseekV41Rank {
                 slot,
                 actual_b,
                 eff_steps,
+                block_size: DSPARK_BLOCK_SIZE,
                 vtoks_len,
             }))
         } else {

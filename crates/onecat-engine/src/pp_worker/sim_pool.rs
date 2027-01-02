@@ -44,6 +44,7 @@ impl LocalPpStagePool {
             next_async_recv_gen: 0,
             threads: vec![rank],
             has_vision_tower: false,
+            spec_profile: None,
             report: StageReadyReport {
                 usable_kv_blocks: 0,
                 usable_gdn_slots: 0,
@@ -53,7 +54,7 @@ impl LocalPpStagePool {
                 captured_buckets: Vec::new(),
                 captured_verify_buckets: Vec::new(),
                 captured_verify_shapes: Vec::new(),
-                has_dspark: true,
+                has_draft: true,
                 boot_s: 0.0,
                 pread_h2d_s: 0.0,
                 broadcast_s: 0.0,

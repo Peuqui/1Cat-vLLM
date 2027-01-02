@@ -467,6 +467,13 @@ impl HybridSuffixDrafter {
         st.refine_draft(dspark_drafts)
     }
 
+    pub(crate) fn refine_draft_slice(&mut self, slot: i32, drafts: &mut [i32]) -> DraftOrigin {
+        match <&mut [i32; DSPARK_BLOCK_SIZE]>::try_from(drafts) {
+            Ok(arr) => self.refine_draft(slot, arr),
+            Err(_) => DraftOrigin::DsparkOnly,
+        }
+    }
+
     pub(crate) fn observe_round(
         &mut self,
         slot: i32,

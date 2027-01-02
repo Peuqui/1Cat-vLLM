@@ -14,7 +14,7 @@ use onecat_ops::{
 };
 use onecat_weights::{LinearWeight, WeightArena};
 
-use crate::blocks::{BucketedGraphRunner, SlotClaim, SlotRing};
+use crate::blocks::{BucketedGraphRunner, DraftD2hRing};
 
 use super::engram::EngramGpuWeights;
 
@@ -150,6 +150,9 @@ pub(super) const DSV41_ENGRAM_PREAD_THREADS: usize = 32;
 
 pub const DSPARK_BLOCK_SIZE: usize = 5;
 pub const DSPARK_VERIFY_K: usize = 6;
+const _: () = assert!(DSPARK_VERIFY_K == DSPARK_BLOCK_SIZE + 1);
+/// Largest decode batch that speculates over PP (`C=1..64`).
+pub(super) const DSPARK_MAX_PP_CONCURRENCY: usize = 64;
 pub(super) const DSPARK_NOISE_TOKEN_ID: i32 = 128799;
 pub(super) const DSPARK_RING_LEN: i32 = 256;
 pub(super) const DSPARK_NUM_LAYERS: usize = 3;
@@ -441,121 +444,6 @@ pub(super) struct DsparkLayer {
     pub(super) wo_b: LinearWeight,
     pub(super) attn_sink: DevicePtr,
     pub(super) moe: MoeWeights,
-}
-
-pub(crate) struct DraftD2hSlot {
-    pub(crate) ev_d2h_done: Event,
-    pub(crate) h_buf: PinnedBuf<i32>,
-    pub(crate) h_vtoks: PinnedBuf<i32>,
-}
-
-/// The destinations of the draft rounds whose drafts are not read yet. Such rounds carry different
-/// sequences, so a drafter holds one slot per sequence it can serve.
-pub(crate) type DraftD2hRing = SlotRing<DraftD2hSlot>;
-
-impl DraftD2hRing {
-    pub(crate) fn alloc(
-        sess: &Session,
-        slots: usize,
-        max_drafts: usize,
-        max_vtoks: usize,
-    ) -> Result<Arc<Self>> {
-        let slots = (0..slots)
-            .map(|_| {
-                Ok(DraftD2hSlot {
-                    ev_d2h_done: Event::new(sess, false)?,
-                    h_buf: PinnedBuf::filled(max_drafts, 0i32)?,
-                    h_vtoks: PinnedBuf::filled(max_vtoks, 0i32)?,
-                })
-            })
-            .collect::<Result<_>>()?;
-        Ok(Self::new(slots))
-    }
-}
-
-/// Async rank-0 handle returned by `dspark_enqueue_draft_5` / `dspark_enqueue_draft_5_gpu_greedy`
-/// and `GlmLoopRank::dflash2_commit_ctx_and_enqueue_draft` so Stage 3's reply thread waits for
-/// `copy_stream` D2H while Rank 0 immediately submits the next micro-batch onto `compute_stream`.
-pub struct DraftTicket {
-    /// The ring slot the round's copy writes, this ticket's until it is dropped.
-    pub(crate) slot: SlotClaim<DraftD2hSlot>,
-    pub(crate) actual_b: usize,
-    pub(crate) eff_steps: usize,
-    pub(crate) vtoks_len: usize,
-}
-
-impl DraftTicket {
-    /// Queues non-blocking `copy_stream` D2H of `[actual_b * eff_steps]` draft IDs into a free slot
-    /// of `ring` and returns a live `DraftTicket` (zero host `stream_sync`).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn enqueue_draft_d2h(
-        ring: &Arc<DraftD2hRing>,
-        d_draft_out: &DeviceBuffer,
-        ev_compute: &Event,
-        ev_prev_d2h: &Event,
-        actual_b: usize,
-        eff_steps: usize,
-        compute_stream: OnecatStream,
-        copy_stream: OnecatStream,
-    ) -> Result<Self> {
-        let slot = ring.claim()?;
-        let out_n = actual_b * eff_steps;
-        let use_copy = !copy_stream.is_null() && copy_stream != compute_stream;
-        let d2h_stream = if use_copy {
-            ev_compute.record(compute_stream)?;
-            copy_stream
-        } else {
-            compute_stream
-        };
-        {
-            let mut guard = slot.lock()?;
-            if use_copy {
-                ops_mem::stream_wait_event(d2h_stream, ev_compute)?;
-            }
-            if out_n > 0 {
-                let copy_n = out_n.min(guard.h_buf.len());
-                d_draft_out.copy_to_host_slice(&mut guard.h_buf[..copy_n], d2h_stream)?;
-            }
-            guard.ev_d2h_done.record(d2h_stream)?;
-            ev_prev_d2h.record(d2h_stream)?;
-        }
-        Ok(Self {
-            slot,
-            actual_b,
-            eff_steps,
-            vtoks_len: 0,
-        })
-    }
-    /// Blocks until the queued `copy_stream` D2H completes and returns `(vtoks, [actual_b * 5] drafts)`.
-    pub fn finish_with_vtoks(self) -> Result<(Vec<i32>, Vec<i32>)> {
-        if self.actual_b == 0 || self.eff_steps == 0 {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        let guard = self.slot.lock()?;
-        guard.ev_d2h_done.sync()?;
-        let vtoks = if self.vtoks_len > 0 {
-            guard.h_vtoks[..self.vtoks_len].to_vec()
-        } else {
-            Vec::new()
-        };
-        let h = &guard.h_buf;
-        let drafts = if self.eff_steps >= DSPARK_BLOCK_SIZE {
-            h[..self.actual_b * DSPARK_BLOCK_SIZE].to_vec()
-        } else {
-            let mut out = vec![0i32; self.actual_b * DSPARK_BLOCK_SIZE];
-            for s in 0..self.actual_b {
-                out[s * DSPARK_BLOCK_SIZE..s * DSPARK_BLOCK_SIZE + self.eff_steps]
-                    .copy_from_slice(&h[s * self.eff_steps..(s + 1) * self.eff_steps]);
-            }
-            out
-        };
-        Ok((vtoks, drafts))
-    }
-
-    /// Blocks until the queued `copy_stream` D2H completes and returns `[actual_b * 5]` draft IDs.
-    pub fn finish(self) -> Result<Vec<i32>> {
-        Ok(self.finish_with_vtoks()?.1)
-    }
 }
 
 pub(super) struct DsparkDrafter {
