@@ -36,8 +36,8 @@ impl ModelRunner for Mistral5Rank {
         self.shared
             .gdn_pool
             .zero_slots_shared(&input.reset_state_slots, stream)?;
-
         let num_seqs = input.num_seqs as usize;
+        self.store_states_behind(&input.state_slots[..num_seqs], stream)?;
         let phys_slots = self
             .shared
             .gdn_pool
@@ -175,6 +175,7 @@ impl ModelRunner for Mistral5Rank {
         self.shared
             .gdn_pool
             .zero_slots_shared(&input.reset_state_slots, stream)?;
+        self.store_states_behind(&input.state_slots[..actual_b], stream)?;
         let phys_slots = self
             .shared
             .gdn_pool
@@ -279,12 +280,12 @@ impl ModelRunner for Mistral5Rank {
     }
 
     fn save_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
-        self.shared.gdn_pool.save_prefix_states(copies, stream)
+        self.save_states(copies, stream)
     }
 
     #[inline]
     fn supports_decode_frontier_checkpoints(&self) -> bool {
-        !self.shared.gdn_pool.verify_replay_enabled()
+        true
     }
 
     fn plan_split_saves(&mut self, saves: &[(i32, i32, i32)], input: &StepInput) -> Result<()> {
