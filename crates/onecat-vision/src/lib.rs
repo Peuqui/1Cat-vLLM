@@ -13,8 +13,11 @@ pub mod audio_tower;
 mod audio_tower_load;
 pub mod deepseek_vit;
 pub mod gemma4_vit;
+#[cfg(test)]
+mod glm_fixture;
 pub mod inkling2_vit;
 pub mod load;
+mod load_glm;
 pub mod mrope;
 mod muse_glimmer_layout;
 pub mod muse_glimmer_vit;
@@ -23,6 +26,7 @@ mod pixtral_preprocess;
 pub mod pixtral_vit;
 pub mod preprocess;
 mod preprocess_decode;
+pub mod preprocess_pad;
 mod preprocess_video;
 pub mod tower;
 mod tower_blocks;
@@ -43,7 +47,7 @@ mod vision_linear_tests;
 /// The ViT batcher can split between items, never inside a single image or video.
 pub const MAX_VIT_SUBBATCH_MERGED_TOKENS: usize = onecat_plan::VISION_BATCH_MERGED_TOKENS;
 
-pub use arch::{VisionAdapterConfig, VisionArch};
+pub use arch::{ResizeMode, VisionAdapterConfig, VisionArch};
 pub use audio::{
     AudioFeatures, AudioMelConfig, DEFAULT_AUDIO_SAMPLE_RATE, DecodedAudio, MAX_AUDIO_BYTES,
     MAX_AUDIO_SAMPLES, MAX_AUDIO_SECS, MelScale, decode_wav_mono_f32, decode_wav_mono_f32_to_rate,
@@ -76,6 +80,7 @@ pub use preprocess::{
     prepare_media_step_batch, prepare_step_vision_batch, prepare_video_batch, prepare_vision_batch,
     resize_rgb_bilinear, smart_resize_grid,
 };
+pub use preprocess_pad::{PadResizeConfig, PadResizePlan, plan_pad_resize, render_pad_canvas};
 pub use tower::{
     VISION_ROWS_PER_CHUNK, VISION_ROWS_UNCHUNKED, VisionBlockWeights, VisionGatedMerger,
     VisionLayerNormWeights, VisionLinear, VisionMlpWeights, VisionProjector, VisionQkNormWeights,
