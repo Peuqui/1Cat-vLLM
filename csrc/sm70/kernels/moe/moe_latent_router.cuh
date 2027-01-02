@@ -373,4 +373,200 @@ __global__ __launch_bounds__(512, 1) void moe_latent_sigmoid_topk_plan_mid_kerne
   }
 }
 
+// ============================================================================
+// The start of the kernel that runs both matrices of a decode round's experts
+// in one launch: its first blocks pick the experts of a row each, and the last
+// of them to finish cuts the rows of every used expert into pieces of up to 8.
+// The rest of the launch waits for that. A launch of its own for it took as
+// long as a quarter of the experts themselves, nearly all of it to get going.
+// ============================================================================
+
+constexpr int kPieceThreads = 128;
+// The most that a launch chooses for: rows, experts, and experts of all rows.
+constexpr int kChoiceRows = 128, kChoiceExperts = 512, kChoiceSlots = 1280;
+// A piece is 16 words: [0] its expert, [1] its rows, [4..11] the slots (token *
+// top_k + choice) they belong to.
+constexpr int kPieceWords = 16;
+constexpr int kPieceSlots = 4;
+constexpr int kPieceRows = 8;
+
+// What the blocks of a launch tell each other. All of it is 0 between two
+// launches, so it is the caller's memory that nothing else writes.
+struct alignas(128) LatentTickets {
+  uint32_t routed;  // rows that have their experts
+  uint32_t line[31];
+  int32_t next;    // the next item of work + 1, or 0: there are no pieces yet
+  int32_t pieces;  // read together with `next`
+};
+static_assert(sizeof(LatentTickets) == ONECAT_LATENT_TICKETS_BYTES);
+
+struct LatentRoute {
+  const float* logits;  // [rows, experts]
+  const float* biases;  // [experts], or null
+  int32_t* ids;         // [rows, top_k]
+  float* weights;       // [rows, top_k]
+  int32_t* pieces;      // [rows * top_k, kPieceWords]
+  int32_t* first_done;  // blocks through with the first matrix of a piece
+  LatentTickets* tickets;
+  int rows, experts, top_k;
+  float scale;
+};
+
+// The sum of `own` over all threads up to and with this one; `total` over all.
+static __device__ __forceinline__ int latent_sum_to(int own, int* s_warps,
+                                                    int tid, int& total) {
+  constexpr int kWarps = kPieceThreads / 32;
+  int sum = own;
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    const int n = __shfl_up_sync(0xFFFFFFFFu, sum, off);
+    if ((tid & 31) >= off) sum += n;
+  }
+  if ((tid & 31) == 31) s_warps[tid >> 5] = sum;
+  __syncthreads();
+  total = 0;
+#pragma unroll
+  for (int w = 0; w < kWarps; ++w) {
+    const int n = s_warps[w];
+    total += n;
+    if (w < tid >> 5) sum += n;
+  }
+  return sum;
+}
+
+// The `top_k` experts with the largest keys of row `row`, largest first, and
+// their weights, by a block (experts <= 512). A bound that `top_k` lanes of one
+// warp reach leaves few keys, and a key's place is the number of those above
+// it. `s_keys` has room for all of them, `s_few` for 16.
+static __device__ __forceinline__ void latent_route_row(const LatentRoute& d,
+                                                        int row,
+                                                        uint64_t* s_keys,
+                                                        int* s_few, int tid) {
+  constexpr int kOwn = 512 / kPieceThreads;
+  const int lane = tid & 31, warp = tid >> 5;
+  const float* logits = d.logits + static_cast<size_t>(row) * d.experts;
+  uint32_t p[kOwn], top = 0u;
+#pragma unroll
+  for (int i = 0; i < kOwn; ++i) {
+    p[i] =
+        router_key_bits(logits, d.biases, tid + kPieceThreads * i, d.experts);
+    top = max(top, p[i]);
+  }
+  // The top_k-th largest of the warp's 32 maxima, down to its upper 20 bits.
+  uint32_t cut = 0u, among = 0xFFFFFFFFu;
+  int left = d.top_k;
+#pragma unroll 1
+  for (int bit = 31; bit >= 12; --bit) {
+    const uint32_t ones =
+        among & __ballot_sync(0xFFFFFFFFu, ((top >> bit) & 1u) != 0u);
+    const int n = __popc(ones);
+    if (n >= left) {
+      among = ones;
+      cut |= 1u << bit;
+    } else {
+      among &= ~ones;
+      left -= n;
+    }
+  }
+  if (lane == 0) s_few[8 + warp] = static_cast<int>(cut);
+  __syncthreads();
+  cut = 1u;
+#pragma unroll
+  for (int w = 0; w < kPieceThreads / 32; ++w) {
+    cut = max(cut, static_cast<uint32_t>(s_few[8 + w]));
+  }
+  int own = 0, passed = 0;
+#pragma unroll
+  for (int i = 0; i < kOwn; ++i) own += p[i] >= cut;
+  int at = latent_sum_to(own, s_few, tid, passed) - own;
+#pragma unroll
+  for (int i = 0; i < kOwn; ++i) {
+    if (p[i] >= cut) {
+      s_keys[at++] = (static_cast<uint64_t>(p[i]) << 32) |
+                     ~static_cast<uint32_t>(tid + kPieceThreads * i);
+    }
+  }
+  __syncthreads();
+#pragma unroll 1
+  for (int c = tid; c < passed; c += kPieceThreads) {
+    const uint64_t key = s_keys[c];
+    int above = 0;
+#pragma unroll 4
+    for (int j = 0; j < passed; ++j) above += s_keys[j] > key;
+    if (above < d.top_k) {
+      s_few[above] = static_cast<int>(~static_cast<uint32_t>(key));
+    }
+  }
+  __syncthreads();
+  if (warp == 0) {
+    const size_t to = static_cast<size_t>(row) * d.top_k;
+    router_weights_warp(logits, s_few, d.ids + to, d.weights + to, d.top_k,
+                        d.scale, lane);
+  }
+}
+
+// Cuts the rows of every used expert into pieces, expert by expert, and lets
+// the launch begin with them (rows * top_k <= 640, experts <= 512). `s_rows`
+// and `s_taken` have a place for each expert.
+static __device__ __forceinline__ void latent_cut_pieces(const LatentRoute& d,
+                                                         int* s_rows,
+                                                         int* s_taken,
+                                                         int* s_few, int tid) {
+  constexpr int kOwn = kChoiceExperts / kPieceThreads,
+                kSlots = kChoiceSlots / kPieceThreads;
+  const int slots = d.rows * d.top_k;
+  int id[kSlots];
+#pragma unroll
+  for (int i = 0; i < kSlots; ++i) {
+    const int slot = tid + kPieceThreads * i;
+    id[i] =
+        slot < slots ? *const_cast<const volatile int32_t*>(d.ids + slot) : -1;
+  }
+#pragma unroll
+  for (int i = 0; i < kOwn; ++i) {
+    s_rows[tid + kPieceThreads * i] = 0;
+    s_taken[tid + kPieceThreads * i] = 0;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int i = 0; i < kSlots; ++i) {
+    if (id[i] >= 0) atomicAdd(s_rows + id[i], 1);
+  }
+  __syncthreads();
+  int rows[kOwn], own = 0, total = 0;
+#pragma unroll
+  for (int i = 0; i < kOwn; ++i) {
+    rows[i] = s_rows[tid * kOwn + i];
+    own += (rows[i] + kPieceRows - 1) / kPieceRows;
+  }
+  int at = latent_sum_to(own, s_few, tid, total) - own;
+#pragma unroll
+  for (int i = 0; i < kOwn; ++i) {
+    s_rows[tid * kOwn + i] = at;  // from here on its first piece
+#pragma unroll 1
+    for (int left = rows[i]; left > 0; left -= kPieceRows) {
+      int32_t* p = d.pieces + at++ * kPieceWords;
+      p[0] = tid * kOwn + i;
+      p[1] = min(left, kPieceRows);
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int i = 0; i < kSlots; ++i) {
+    if (id[i] < 0) continue;
+    const int slot = tid + kPieceThreads * i;
+    const int n = atomicAdd(s_taken + id[i], 1);
+    d.pieces[(s_rows[id[i]] + n / kPieceRows) * kPieceWords + kPieceSlots +
+             n % kPieceRows] = slot;
+    d.first_done[slot] = 0;
+  }
+  if (tid == 0) d.tickets->routed = 0u;
+  __threadfence();
+  __syncthreads();
+  if (tid == 0) {
+    *reinterpret_cast<volatile uint64_t*>(&d.tickets->next) =
+        (static_cast<uint64_t>(total) << 32) | 1u;
+  }
+}
+
 }  // namespace onecat::sm70::moe_detail
