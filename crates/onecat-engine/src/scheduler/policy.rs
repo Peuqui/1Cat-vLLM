@@ -926,8 +926,9 @@ impl ContinuousScheduler {
         }
     }
 
-    pub(super) fn supports_spec_request(req: &GenerateRequest) -> bool {
-        req.lora_adapter.is_none() && req.sampling.top_logprobs <= crate::request::MAX_TOP_LOGPROBS
+    pub(super) fn supports_spec_request(&self, req: &GenerateRequest) -> bool {
+        (req.lora_adapter.is_none() || self.drafts_with_adapters)
+            && req.sampling.top_logprobs <= crate::request::MAX_TOP_LOGPROBS
     }
 
     fn can_draft(&self, seq: &ActiveSequence) -> bool {
@@ -935,7 +936,7 @@ impl ContinuousScheduler {
             || !seq.mtp_ready
             || seq.mtp_slot < 0
             || seq.mtp_slot as usize >= self.mtp_max_batch
-            || !Self::supports_spec_request(&seq.req)
+            || !self.supports_spec_request(&seq.req)
         {
             return false;
         }
