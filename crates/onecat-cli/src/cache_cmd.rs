@@ -163,6 +163,7 @@ pub(crate) fn resolve_model_and_pack(
         dedup_replicated: true,
         shard_embed_tokens: overlays.shard_embed,
         embed_on_host: overlays.embed_on_host,
+        quant_int8_qpn8: false,
     };
     let resolved_pack =
         resolve_or_prepare_pack_dir_with_options(model, explicit_pack_dir, cache_dir, &opts)?;
@@ -206,6 +207,7 @@ pub(crate) struct PackCliArgs {
     pub(crate) embed_from: Option<PathBuf>,
     pub(crate) mmproj: Option<PathBuf>,
     pub(crate) qpn2: bool,
+    pub(crate) int8_qpn8: bool,
     pub(crate) dedup_replicated: bool,
     pub(crate) shard_embed: bool,
     pub(crate) refresh_tokenizer: bool,
@@ -227,10 +229,11 @@ pub(crate) fn run_pack(args: PackCliArgs) -> Result<()> {
             || args.layer_split.is_some()
             || args.layout.num_stages() != 1
             || args.qpn2
+            || args.int8_qpn8
             || args.shard_embed
         {
             bail!(
-                "--refresh-tokenizer only refreshes tokenizer metadata in-place and cannot be combined with weight-packing options (--dflash2-dir, --dspark-dir, --embed-from, --mmproj, --layer-split, --pp, --pp-stage, --qpn2, --shard-embed)"
+                "--refresh-tokenizer only refreshes tokenizer metadata in-place and cannot be combined with weight-packing options (--dflash2-dir, --dspark-dir, --embed-from, --mmproj, --layer-split, --pp, --pp-stage, --qpn2, --int8-qpn8, --shard-embed)"
             );
         }
         let profile = refresh_gguf_tokenizer_in_pack(&args.model, &args.out)?;
@@ -258,6 +261,7 @@ pub(crate) fn run_pack(args: PackCliArgs) -> Result<()> {
                 prepack_qpn2: args.qpn2,
                 dedup_replicated: args.dedup_replicated,
                 shard_embed_tokens: args.shard_embed,
+                quant_int8_qpn8: args.int8_qpn8,
                 // An explicit pack keeps the embedding in its rank files: it loads with and
                 // without `--embed-on-host`.
                 ..HfPackOptions::default()
@@ -267,6 +271,11 @@ pub(crate) fn run_pack(args: PackCliArgs) -> Result<()> {
             if args.shard_embed {
                 bail!(
                     "--shard-embed is only supported for Mistral 5 and Qwen4-MoE Safetensors models (got gguf)"
+                );
+            }
+            if args.int8_qpn8 {
+                bail!(
+                    "--int8-qpn8 is only supported for Muse-Glimmer Safetensors models (got gguf)"
                 );
             }
             pack_gguf_to_onecw_with_sidecars(
@@ -553,6 +562,7 @@ mod tests {
             embed_from: None,
             mmproj: None,
             qpn2: false,
+            int8_qpn8: false,
             dedup_replicated: true,
             shard_embed: false,
             refresh_tokenizer: true,

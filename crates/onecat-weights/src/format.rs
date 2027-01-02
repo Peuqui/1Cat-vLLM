@@ -234,7 +234,7 @@ impl OnecwTensorMeta {
                 Ok(OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32)
             }
             "fp8_mx32" => Ok(OnecatQuantLayout::ONECAT_LAYOUT_FP8_MX32),
-            "fp8_qpn8" => Ok(OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8),
+            "fp8_qpn8" | "int8_qpn8" => Ok(OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8),
             "mxfp4_v41" => Ok(OnecatQuantLayout::ONECAT_LAYOUT_MXFP4_V41),
             "awq_qpn" => Ok(OnecatQuantLayout::ONECAT_LAYOUT_AWQ_QPN),
             "marlin" => Ok(OnecatQuantLayout::ONECAT_LAYOUT_MARLIN),

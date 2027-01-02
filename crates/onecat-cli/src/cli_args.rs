@@ -309,6 +309,10 @@ pub(crate) enum Commands {
         mmproj: Option<PathBuf>,
         #[arg(long)]
         qpn2: bool,
+        /// Quantize dense BF16/FP16 Muse-Glimmer layer projections to SM70 INT8-QPN8 (~2x smaller
+        /// VRAM/disk with Q8_0-tier fidelity; keeps embed_tokens, norms, and lm_head in FP16).
+        #[arg(long)]
+        int8_qpn8: bool,
         #[arg(long)]
         no_dedup_replicated: bool,
         /// Shard `embed_tokens.weight` across TP ranks (`[V/tp, H]`) for supported families

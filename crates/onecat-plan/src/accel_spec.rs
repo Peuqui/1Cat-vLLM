@@ -9,8 +9,8 @@ use serde_json::Value;
 use crate::config::EngineConfig;
 use crate::model_config::{ModelConfig, ModelFamily};
 
-use super::pack_probe::{DrafterPresence, probe_onecw_drafters};
-use super::{AccelDecision, SpecAccelPolicy, locate_dspark_dir};
+use super::pack_probe::{DrafterPresence, pack_has_int8_qpn8, probe_onecw_drafters};
+use super::{AccelDecision, GemmAccelPolicy, SpecAccelPolicy, locate_dspark_dir};
 
 /// Resolves whether DFlash2, native/standalone MTP, or DSpark weights are actually present
 /// for this model/pack so planning manifests match runtime routing without model-name guessing.
@@ -121,6 +121,26 @@ fn spec_mode_label(config: &EngineConfig, model_cfg: &ModelConfig, k: usize) -> 
     } else {
         format!("fixed K={k}")
     }
+}
+
+pub(super) fn spec_draft_label(spec_policy: SpecAccelPolicy) -> &'static str {
+    match spec_policy {
+        SpecAccelPolicy::DFlash2Parallel => "DFlash2",
+        SpecAccelPolicy::MtpAutoregressive => "MTP",
+        _ => "speculative",
+    }
+}
+
+pub(super) fn resolve_int8_qpn8_gemm(
+    config: &EngineConfig,
+    model_cfg: &ModelConfig,
+    is_sm70: bool,
+) -> Option<AccelDecision<GemmAccelPolicy>> {
+    if is_sm70 && pack_has_int8_qpn8(config, model_cfg) {
+        let msg = "SM70 INT8-QPN8 K=128 HMMA884 decode + <=512-row tiled prefill";
+        return Some(AccelDecision::active(GemmAccelPolicy::Int8Qpn8, msg));
+    }
+    None
 }
 
 /// Resolves Axis 5 (`SpecAccelPolicy` and effective draft steps) strictly from actual drafter

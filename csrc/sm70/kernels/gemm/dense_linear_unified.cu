@@ -17,6 +17,7 @@
 #include "dense_tiled_hmma.cuh"
 #include "fp8_rows_sm70.cuh"
 #include "nvfp4_rows_sm70.cuh"
+#include "runtime/row_invariant.hpp"
 #include "onecat/ops_gemm.h"
 
 namespace {
@@ -417,6 +418,11 @@ extern "C" OnecatStatus onecat_dense_linear_ex(
   if (m == 0) {
     return ONECAT_OK;
   }
+  if (desc->row_invariant) {
+    const OnecatStatus served = onecat::detail::check_row_invariant_dense(
+        "onecat_dense_linear_ex", *desc);
+    if (served != ONECAT_OK) return served;
+  }
 
   MultiWeightPod mw{};
   mw.num_weights = num_w;
@@ -673,6 +679,7 @@ extern "C" OnecatStatus onecat_dense_linear_ex(
       fd.block_n = bn;
       fd.block_k = bk;
       fd.layout = desc->layout;
+      fd.row_invariant = desc->row_invariant;
       OnecatStatus st = onecat_gemm_fp8(sess, &fd, stream);
       if (st != ONECAT_OK) return st;
       st = launch_direct_push_post(mo.outs[0], mb, push_world, m, total_out_n,
