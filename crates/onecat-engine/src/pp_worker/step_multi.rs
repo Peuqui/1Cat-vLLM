@@ -15,7 +15,7 @@ use super::pipeline::{
 };
 use super::prefill_pipe::prefill_step_conflicts_with_in_flight;
 use super::radix_sync::{MicroBatchSlice, plan_micro_batches};
-use super::stage_step_pack::seq_produces_output;
+use super::verify_policy::{SpecRuntime, finished_rounds};
 use super::wire::{
     PpStepResult, PpStepWire, STEP_LOOP_OP_INTERLEAVE, STEP_LOOP_OP_PASS_A_ONLY,
     STEP_MODE_PREFILL_CTX_ONLY, STEP_MODE_PREFILL_SPEC, STEP_MODE_STANDARD, STEP_MODE_VERIFY_SPEC,
@@ -50,6 +50,16 @@ pub(super) fn plan_verify_micro_batches(
 }
 
 impl PpCoordinator {
+    /// Resolves the active verify width, allowing interactive PP online calibration only for
+    /// batch-breakpoint speculators so per-sequence throughput policies are never overridden.
+    pub(super) fn select_verify_k(&self, batch: usize, slot_ids: &[u64]) -> usize {
+        let spec = self.spec.as_ref();
+        let breakpoints = spec.is_some_and(SpecRuntime::uses_batch_breakpoints);
+        let calibrate = self.interactive_pp && self.spec_dynamic && breakpoints;
+        let fallback = self.resolve_verify_k(slot_ids);
+        self.prices.select(batch, fallback, calibrate)
+    }
+
     /// Executes one PP step and returns `PpStepResult` (`accepted_per_seq`, optional per-seq
     /// `logprobs`, and `is_spec_round`).
     /// In speculative mode (up to the speculator's concurrency limit), runs balanced micro-batches
@@ -101,10 +111,7 @@ impl PpCoordinator {
                 self.drain_in_flight_prefill()?;
             }
             for &slot in &step.input.reset_state_slots {
-                self.settle_parked_round(slot, None);
-                if slot >= 0 && (slot as usize) < self.spec_slots.len() {
-                    self.spec_slots[slot as usize].clear();
-                }
+                self.reset_spec_slot(slot);
             }
             for (s, &slot) in step.input.state_slots.iter().enumerate() {
                 // A prefill (also a jump-forward) cannot continue from a parked round; rejecting
@@ -112,11 +119,10 @@ impl PpCoordinator {
                 self.settle_parked_round(slot, None);
                 if slot >= 0 && (slot as usize) < self.spec_slots.len() {
                     let known = self.known_blocks_for_seq(&step, s);
-                    let st = &mut self.spec_slots[slot as usize];
-                    self.maintenance
-                        .queue_kv_copies(st.drain_ready_copies(known));
-                    st.clear();
+                    let copies = self.spec_slots[slot as usize].drain_ready_copies(known);
+                    self.maintenance.queue_kv_copies(copies);
                 }
+                self.reset_spec_slot(slot);
             }
             let is_output_step = step.input.logit_token_indices.iter().any(|&idx| idx >= 0);
             let should_pipeline = self.pp_size >= 2
@@ -155,26 +161,7 @@ impl PpCoordinator {
                     drafts,
                     logprobs,
                 } => {
-                    let b = step.input.num_seqs as usize;
-                    for (s, &token) in tokens.iter().enumerate().take(b) {
-                        if !seq_produces_output(&step, s) {
-                            continue;
-                        }
-                        let slot = step.input.state_slots[s];
-                        if slot < 0 || (slot as usize) >= self.spec_slots.len() {
-                            continue;
-                        }
-                        let Some(block) = draft_block_of(&drafts, b, draft_block, s) else {
-                            break;
-                        };
-                        let end = step.input.query_start_loc[s + 1] as usize;
-                        let last_pos = if end > 0 {
-                            step.input.positions[end - 1]
-                        } else {
-                            0
-                        };
-                        self.stage_initial_draft(slot, last_pos, token, block);
-                    }
+                    self.keep_first_drafts(&step, &tokens, &drafts);
                     return Ok(PpStepResult {
                         accepted_per_seq: tokens.into_iter().map(|t| vec![t]).collect(),
                         logprobs: (!logprobs.is_empty()).then_some(logprobs),
@@ -195,10 +182,7 @@ impl PpCoordinator {
         }
 
         for &slot in &step.input.reset_state_slots {
-            self.settle_parked_round(slot, None);
-            if slot >= 0 && (slot as usize) < self.spec_slots.len() {
-                self.spec_slots[slot as usize].clear();
-            }
+            self.reset_spec_slot(slot);
         }
 
         let b = step.input.num_seqs as usize;
@@ -253,14 +237,17 @@ impl PpCoordinator {
         //    profile's verify widths. Sequences requesting grammar masks or logprobs are isolated
         //    per-sequence into `plain_indices` so the rest of the batch stays speculative.
         if use_spec && b <= self.spec_max_concurrency() {
-            let active_verify_k = self.prices.select(
-                b,
-                self.resolve_verify_k(b),
-                self.interactive_pp && self.spec_dynamic,
-            );
+            // Checked once, before the round changes any state: a sequence without a state slot
+            // is a wiring error, and every later width query reuses these ids.
+            let slot_ids = SpecRuntime::slot_ids(&step.input.state_slots[..b])?;
+            let active_verify_k = self.select_verify_k(b, &slot_ids);
             let active_draft_k = active_verify_k.saturating_sub(1);
             let mut verify_indices = Vec::with_capacity(b);
             let mut plain_indices = Vec::new();
+            // Sequences without usable drafts that speculate again after one decode step.
+            let mut drafting_indices = Vec::new();
+            // Drafts of a batch too large to verify would only be thrown away.
+            let may_draft = self.rounds_fit(b);
             let mut ran_spec = false;
 
             for i in 0..b {
@@ -311,6 +298,24 @@ impl PpCoordinator {
                     if slot >= 0 && (slot as usize) < self.spec_slots.len() {
                         self.spec_slots[slot as usize].pending_drafts = None;
                     }
+                    if may_draft
+                        && !seq_has_mask
+                        && !seq_wants_lp
+                        && self.can_draft_again(slot, pos)
+                    {
+                        drafting_indices.push(i);
+                    } else {
+                        plain_indices.push(i);
+                    }
+                }
+            }
+
+            // More sequences verify than one round of the drafter holds: they all decode without
+            // a verify. Rounds already in flight fitted when they were sent.
+            if !self.rounds_fit(verify_indices.len()) {
+                for i in verify_indices.drain(..) {
+                    // Every verifying sequence has a state slot with drafts.
+                    self.spec_slots[step.input.state_slots[i] as usize].pending_drafts = None;
                     plain_indices.push(i);
                 }
             }
@@ -446,11 +451,12 @@ impl PpCoordinator {
                 ran_spec = true;
                 // Keep PP stages overlapped across `1..=pp_size` micro-batches (including C=1,
                 // hiding post-step commit + SSE emit + next schedule behind Stage 0 GPU).
-                // When `plain_indices` is non-empty (e.g. a single sequence requested JSON grammar
-                // or logprobs), defer sending the next verify wave until right after
-                // `plain_indices` completes so TCP frame order stays strictly FIFO while keeping
+                // When some sequences decode without a verify (e.g. a single sequence requested JSON
+                // grammar or logprobs), defer sending the next verify wave until right after
+                // their steps complete so TCP frame order stays strictly FIFO while keeping
                 // the other speculative sequences continuously pipelined across rounds.
-                let defer_prelaunch = !plain_indices.is_empty() && !overlap;
+                let defer_prelaunch =
+                    (!plain_indices.is_empty() && !overlap) || !drafting_indices.is_empty();
                 let prelaunch_limit =
                     if self.pp_size >= 2 && (1..=self.pp_size).contains(&running_mbs.len()) {
                         running_mbs.len()
@@ -468,12 +474,14 @@ impl PpCoordinator {
                         self.read_verify_reply(mb.micro_batch_id)?;
                     let vb = mb.seqs.len();
                     let mb_vk = mb.verify_k.clamp(1, verify_k_cap);
-                    self.observe_verify_micro_batch(b, mb_vk, &accepted_counts[..vb]);
-                    let next_verify_k = self.prices.select(
-                        b,
-                        self.resolve_verify_k(b),
-                        self.interactive_pp && self.spec_dynamic,
-                    );
+                    let mb_ids: Vec<u64> = mb
+                        .seqs
+                        .iter()
+                        .map(|&(orig_i, _, _, _)| slot_ids[orig_i])
+                        .collect();
+                    let finished = finished_rounds(&mb_ids, &accepted_counts, mb_vk);
+                    self.observe_verify_micro_batch(b, mb_vk, &finished);
+                    let next_verify_k = self.select_verify_k(b, &slot_ids);
                     let mut tok_off = 0usize;
                     let mut next_specs = Vec::with_capacity(vb);
                     let mut next_in_flight_seqs = Vec::with_capacity(vb);
@@ -621,6 +629,7 @@ impl PpCoordinator {
                         other => bail!("unexpected reply {other:?} for plain decode subset"),
                     }
                 };
+                resets_consumed = true;
                 for (&orig_i, tok) in plain_indices.iter().zip(toks) {
                     self.record_suffix_decode_token(&step, orig_i, tok);
                     results[orig_i] = vec![tok];
@@ -631,6 +640,12 @@ impl PpCoordinator {
                         merged[orig_i] = lp;
                     }
                     plain_logprobs = Some(merged);
+                }
+            }
+            if !drafting_indices.is_empty() {
+                let toks = self.run_drafting_decode(&step, &drafting_indices, !resets_consumed)?;
+                for (&orig_i, tok) in drafting_indices.iter().zip(toks) {
+                    results[orig_i] = vec![tok];
                 }
             }
             for def in deferred_prelaunches {

@@ -31,14 +31,19 @@ mod prompt_keys;
 mod spec_cost;
 mod tail_checkpoint;
 mod tail_snapshot;
+mod temp_embed;
+mod throughput_controller;
+#[cfg(test)]
+mod throughput_controller_tests;
 mod turn_start;
+mod verify_policy;
 mod vision_prefix;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use onecat_kv::{
     HiCacheEvictOp, HiCacheMetrics, HiCachePrefetchOp, HybridCheckpointLevel, HybridPrefixCache,
     L2StateCache, L2StateMetrics, PagedKvPool, RadixEvictionPolicy, StateL2DemoteOp,
@@ -74,6 +79,8 @@ pub use self::policy::{
 };
 pub(crate) use self::prefix::DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS;
 use self::prefix_boundaries::SharedCheckpoints;
+pub use self::throughput_controller::ThroughputController;
+pub use self::verify_policy::VerifyWidthPolicy;
 
 /// `(temp_seq_id, gdn_slot, kv_slots, block_table, hicache_evicts)` for an isolated embed step.
 pub type TempEmbedAlloc = (u64, i32, Vec<i32>, Vec<i32>, Vec<HiCacheEvictOp>);
@@ -325,6 +332,7 @@ pub struct ContinuousScheduler {
     pub(super) mtp_steps: usize,
     pub(super) mtp_max_batch: usize,
     pub(super) adaptive_spec: AdaptiveSpecController,
+    pub(super) drafts_with_adapters: bool,
     pending_cost: Option<spec_cost::PendingCost>,
     policy: policy::StepBudgetController,
     pub(super) uses_physical_kv_positions: bool,
@@ -410,6 +418,7 @@ impl ContinuousScheduler {
             mtp_steps,
             mtp_max_batch,
             adaptive_spec: AdaptiveSpecController::new(mtp_steps, false),
+            drafts_with_adapters: false,
             pending_cost: None,
             policy: policy::StepBudgetController::default(),
             uses_physical_kv_positions: false,
@@ -453,6 +462,7 @@ impl ContinuousScheduler {
         let caps = family.capabilities();
         self.uses_physical_kv_positions = caps.uses_physical_kv_positions;
         self.supports_dynamic_k = caps.supports_dynamic_k;
+        self.drafts_with_adapters = caps.drafts_with_adapters;
         self
     }
 
@@ -982,56 +992,6 @@ impl ContinuousScheduler {
         });
     }
 
-    /// Returns whether enough free KV blocks and recurrent state slots exist right now to
-    /// execute an isolated temporary embedding forward pass of `token_len` tokens.
-    #[inline]
-    pub fn can_alloc_temp_embed(&self, token_len: usize) -> bool {
-        if token_len == 0 {
-            return true;
-        }
-        let bs = self.kv_pool.block_size().max(1);
-        !self.free_gdn_slots.is_empty() && token_len.div_ceil(bs) <= self.kv_pool.free_blocks()
-    }
-
-    /// Allocates isolated temporary KV blocks (bypassing RadixCache) and a temporary recurrent
-    /// state slot for one `/v1/embeddings` forward sequence. Caller MUST invoke
-    /// [`Self::free_temp_embed_seq`] immediately after extraction completes (even on error).
-    pub fn alloc_temp_embed_seq(&mut self, token_len: usize) -> Result<TempEmbedAlloc> {
-        if token_len == 0 {
-            bail!("alloc_temp_embed_seq requires token_len > 0");
-        }
-        let temp_id = self.next_temp_embed_id;
-        self.next_temp_embed_id = self.next_temp_embed_id.wrapping_add(1);
-        let Some(gdn_slot) = self.free_gdn_slots.pop_front() else {
-            bail!("no free recurrent state slots available for embedding request");
-        };
-        if let Err(e) = self.kv_pool.register_sequence(temp_id, &[], false) {
-            self.free_gdn_slots.push_back(gdn_slot);
-            return Err(e);
-        }
-        let slots = match self.kv_pool.append_slots(temp_id, token_len) {
-            Ok(s) => s,
-            Err(e) => {
-                self.kv_pool.free_sequence(temp_id);
-                self.free_gdn_slots.push_back(gdn_slot);
-                return Err(e);
-            }
-        };
-        self.sync_hybrid_evictions_to(false);
-        let evict_ops = self.take_hicache_evict_ops();
-        let bt = self.kv_pool.block_table(temp_id).unwrap_or(&[]).to_vec();
-        Ok((temp_id, gdn_slot, slots, bt, evict_ops))
-    }
-
-    /// Releases temporary KV blocks and recurrent state slot allocated by
-    /// [`Self::alloc_temp_embed_seq`].
-    pub fn free_temp_embed_seq(&mut self, temp_id: u64, gdn_slot: i32) {
-        self.kv_pool.free_sequence(temp_id);
-        if gdn_slot >= 0 {
-            self.release_gdn_slot(gdn_slot);
-        }
-    }
-
     /// Returns `true` when `w` is an `n > 1` sibling follower whose shared prefix `[0..replay_end)`
     /// is not yet cached and whose leader is still queued or prefilling before `replay_end`.
     pub(super) fn is_waiting_on_prefix_leader(&self, w: &WaitingRequest) -> bool {
@@ -1241,7 +1201,7 @@ impl ContinuousScheduler {
                 });
                 break;
             };
-            let mtp_slot = if self.mtp_steps > 0 && !Self::supports_spec_request(&req) {
+            let mtp_slot = if self.mtp_steps > 0 && !self.supports_spec_request(&req) {
                 -1
             } else {
                 self.alloc_mtp_slot()

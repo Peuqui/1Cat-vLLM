@@ -55,6 +55,8 @@ pub struct ModelCapabilities {
     /// Whether the rank runner only gathers rows from the token embedding (no GEMM, copy or tied
     /// LM head reads it), so the table may sit in host RAM and be read over UVA (`--embed-on-host`).
     pub supports_host_embedding: bool,
+    /// Whether requests with an adapter draft too: the rounds of the family check drafts through it.
+    pub drafts_with_adapters: bool,
 }
 
 impl ModelFamily {
@@ -76,6 +78,7 @@ impl ModelFamily {
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
                 supports_host_embedding: false,
+                drafts_with_adapters: false,
             },
             Self::Gemma4 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -91,6 +94,7 @@ impl ModelFamily {
                 supports_l2_hicache: true,
                 supports_l2_state_offload: false,
                 supports_host_embedding: false,
+                drafts_with_adapters: false,
             },
             Self::Qwen4Moe => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -106,6 +110,7 @@ impl ModelFamily {
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
                 supports_host_embedding: false,
+                drafts_with_adapters: false,
             },
             Self::DeepseekV41 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -122,6 +127,7 @@ impl ModelFamily {
                 supports_l2_hicache: false,
                 supports_l2_state_offload: true,
                 supports_host_embedding: true,
+                drafts_with_adapters: false,
             },
             Self::GlmLoop => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -138,6 +144,7 @@ impl ModelFamily {
                 supports_l2_state_offload: true,
                 // Its loader does not take host-resident tensors.
                 supports_host_embedding: false,
+                drafts_with_adapters: false,
             },
             Self::Inkling2 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -153,6 +160,7 @@ impl ModelFamily {
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
                 supports_host_embedding: false,
+                drafts_with_adapters: false,
             },
             Self::Mistral5 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -168,6 +176,7 @@ impl ModelFamily {
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
                 supports_host_embedding: false,
+                drafts_with_adapters: false,
             },
             Self::MuseGlimmer => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -185,6 +194,7 @@ impl ModelFamily {
                 supports_l2_hicache: true,
                 supports_l2_state_offload: true,
                 supports_host_embedding: false,
+                drafts_with_adapters: true,
             },
         }
     }
