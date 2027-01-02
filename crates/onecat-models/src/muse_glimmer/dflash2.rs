@@ -187,6 +187,7 @@ impl MuseGlimmerRank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.lora.clear();
         let k = self.active_capture_k();
         let df = self
             .dflash2
@@ -211,10 +212,22 @@ impl MuseGlimmerRank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
+        let k = self.active_capture_k();
+        self.forward_verify(sess, comm, bucket_size, k, stream)
+    }
+
+    /// All that a recorded check pass of `k` drafts a sequence does, the drafts put in their rows first.
+    fn forward_verify(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        bucket_size: usize,
+        k: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
         if self.lm_head.is_sharded() {
             let _ = self.lm_head.ensure_p2p_ll_ready(comm, false)?;
         }
-        let k = self.active_capture_k();
         let k1 = k + 1;
         let verify_tokens = (bucket_size * k1) as i32;
         let df = self.df_ref()?;
@@ -244,7 +257,7 @@ impl MuseGlimmerRank {
             stream,
             None,
             None,
-            None,
+            Some(&self.lora),
         )?;
         if self.lm_head.can_capture_argmax(comm) {
             self.run_verify_greedy_argmax(
@@ -344,8 +357,14 @@ impl MuseGlimmerRank {
         };
         self.has_rope_pos_delta = layout.has_rope_delta;
 
+        let rows_of = |&slot: &i32| std::iter::repeat_n(slot, layout.k1);
+        let slots: Vec<i32> = round.lora_adapter_ids.iter().flat_map(rows_of).collect();
+        self.lora.prepare_rows(&slots, stream)?;
         let verify_lm_in_graph = layout.use_graph && self.lm_head.can_capture_argmax(comm);
-        if layout.use_graph {
+        if layout.use_graph && !slots.is_empty() {
+            // The recorded passes know no adapter.
+            self.forward_verify(sess, comm, layout.eff_b, layout.active_k, stream)?;
+        } else if layout.use_graph {
             let vk = spec_graph_key(MTP_VERIFY_GRAPH_BASE, layout.eff_b, layout.active_k, max_k);
             graph_cache.launch(vk, stream)?;
         } else {
@@ -375,7 +394,7 @@ impl MuseGlimmerRank {
                 stream,
                 None,
                 None,
-                None,
+                Some(&self.lora),
             )?;
         }
 

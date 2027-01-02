@@ -1288,6 +1288,7 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, trellis_words_per_sg), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, trellis_w2_bit_offset),
     ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, trellis_inter_gathered), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, trellis_phase),
     ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, trellis_tp_rank), ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, trellis_tp_size),
+    ONECAT_ABI_FIELD(OnecatMoeMxfp4LatentDesc, router_tickets),
     ONECAT_ABI_SIZE(OnecatMoeTrellisPrepackDesc),
     ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, raw_w1_codes), ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, raw_w1_scales),
     ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, raw_w2_codes), ONECAT_ABI_FIELD(OnecatMoeTrellisPrepackDesc, raw_w2_scales),
