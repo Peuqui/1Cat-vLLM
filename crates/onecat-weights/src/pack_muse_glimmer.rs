@@ -24,13 +24,15 @@ use crate::hf_linear::{
 use crate::onecw_writer::{OnecwWriteStats, OnecwWriter};
 use crate::pack_ops::{
     bytes_to_fp16, bytes_to_fp16_scaled, concat_rows, copy_hf_aux_files, dequant_nvfp4_to_fp16,
-    qpn2_prepack_nvfp4, rescale_fp8_e4m3_inplace,
+    rescale_fp8_e4m3_inplace,
 };
 use crate::safetensors::SafetensorsSource;
 use crate::source::WeightSource;
 
 #[path = "pack_muse_glimmer_dflash2.rs"]
 mod dflash2;
+#[path = "pack_muse_glimmer_int8.rs"]
+mod int8;
 
 #[cfg(test)]
 #[path = "pack_muse_glimmer_tests.rs"]
@@ -52,6 +54,7 @@ pub struct MuseGlimmerPackOptions {
     pub dflash2_dir: Option<PathBuf>,
     pub prepack_qpn2: bool,
     pub dedup_replicated: bool,
+    pub quant_int8_qpn8: bool,
 }
 
 impl Default for MuseGlimmerPackOptions {
@@ -61,6 +64,7 @@ impl Default for MuseGlimmerPackOptions {
             dflash2_dir: None,
             prepack_qpn2: true,
             dedup_replicated: true,
+            quant_int8_qpn8: false,
         }
     }
 }
@@ -113,8 +117,6 @@ pub fn pack_muse_glimmer_to_onecw(
     let t0 = Instant::now();
     let tp = opts.tp_size;
     StageLayout::check_width(tp)?;
-    fs::create_dir_all(out_dir)
-        .with_context(|| format!("failed creating '{}'", out_dir.display()))?;
 
     let src = SafetensorsSource::open(model_dir)?;
     let cfg_path = model_dir.join("config.json");
@@ -125,6 +127,11 @@ pub fn pack_muse_glimmer_to_onecw(
     .with_context(|| format!("failed parsing '{}'", cfg_path.display()))?;
     let spec = resolve_spec(&root, &src, tp)?;
     let m = &spec.meta;
+    if opts.quant_int8_qpn8 {
+        int8::validate_muse_glimmer_int8_dims(m, tp)?;
+    }
+    fs::create_dir_all(out_dir)
+        .with_context(|| format!("failed creating '{}'", out_dir.display()))?;
 
     let skipped_vision = src
         .tensor_names()
@@ -221,8 +228,8 @@ pub fn pack_muse_glimmer_to_onecw(
         w.finish_replicated_phase()?;
     }
 
-    // Phase 2: TP-sharded layer weights (in parallel across ranks for fast NVFP4 packing).
-    let (src_ref, spec_ref) = (&src, &spec);
+    // Phase 2: TP-sharded layer weights (in parallel across ranks for fast NVFP4/INT8 packing).
+    let (src_ref, spec_ref, q_int8) = (&src, &spec, opts.quant_int8_qpn8);
     std::thread::scope(|scope| -> Result<()> {
         let handles: Vec<_> = writers
             .iter_mut()
@@ -233,7 +240,9 @@ pub fn pack_muse_glimmer_to_onecw(
                     tp_size: tp,
                     prepack_qpn2: opts.prepack_qpn2,
                 };
-                scope.spawn(move || emit_rank_layers_and_head(writer, src_ref, spec_ref, ctx))
+                scope.spawn(move || {
+                    emit_rank_layers_and_head(writer, src_ref, spec_ref, ctx, q_int8)
+                })
             })
             .collect();
         for h in handles {
@@ -284,6 +293,7 @@ pub fn pack_muse_glimmer_to_onecw(
         "prepack_qpn2": opts.prepack_qpn2,
         "lm_head_sharded": m.lm_head_sharded,
         "is_nvfp4": m.is_nvfp4,
+        "is_int8_qpn8": opts.quant_int8_qpn8,
         "has_mtp": false,
         "has_dflash2": has_dflash2,
         "skipped_vision_tensors": skipped_vision,
@@ -314,17 +324,21 @@ fn emit_rank_layers_and_head(
     src: &SafetensorsSource,
     spec: &ResolvedSpec,
     ctx: RankCtx,
+    quant_int8_qpn8: bool,
 ) -> Result<()> {
     let m = &spec.meta;
     let kvh = Some(m.num_key_value_heads);
     for i in 0..m.num_hidden_layers {
-        let lp = format!("{}.layers.{i}", spec.prefix);
-        let cp = format!("layers.{i}");
+        let (lp, cp) = (format!("{}.layers.{i}", spec.prefix), format!("layers.{i}"));
         let gate_src = if has_linear(src, &format!("{lp}.self_attn.gate_proj")) {
             format!("{lp}.self_attn.gate_proj")
         } else {
             format!("{lp}.self_attn.output_gate_proj")
         };
+        if quant_int8_qpn8 {
+            int8::emit_int8_qpn8_layer(writer, src, &lp, &cp, &gate_src, kvh, ctx)?;
+            continue;
+        }
         emit_fused_qkvg(
             writer,
             src,
@@ -337,10 +351,11 @@ fn emit_rank_layers_and_head(
             &format!("{cp}.self_attn.qkvg_proj"),
             ctx,
         )?;
+        let o_src = format!("{lp}.self_attn.o_proj");
         emit_sharded_linear(
             writer,
             src,
-            &format!("{lp}.self_attn.o_proj"),
+            &o_src,
             &format!("{cp}.self_attn.o_proj"),
             ShardMode::Row,
             ctx,
@@ -354,10 +369,11 @@ fn emit_rank_layers_and_head(
             &format!("{cp}.mlp.gate_up_proj"),
             ctx,
         )?;
+        let d_src = format!("{lp}.mlp.down_proj");
         emit_sharded_linear(
             writer,
             src,
-            &format!("{lp}.mlp.down_proj"),
+            &d_src,
             &format!("{cp}.mlp.down_proj"),
             ShardMode::Row,
             ctx,
@@ -732,65 +748,4 @@ pub(super) fn emit_rep_fp16_all(
     let fp16 = bytes_to_fp16(meta.dtype, &src.read_tensor_vec(src_key)?)?;
     let shape: Vec<i64> = meta.shape.iter().map(|&d| d as i64).collect();
     emit_rep_raw_all(writers, canon, &fp16, "fp16", "row_major", shape, 1.0)
-}
-
-pub(super) fn emit_rep_linear_all(
-    writers: &mut [OnecwWriter],
-    src: &dyn WeightSource,
-    hf_prefix: &str,
-    canon_prefix: &str,
-    prepack_qpn2: bool,
-) -> Result<()> {
-    match detect_linear_fmt(src, hf_prefix)? {
-        fmt @ (LinearFmt::Nvfp4Ct | LinearFmt::Nvfp4Modelopt) => {
-            let k = resolve_nvfp4_keys(src, hf_prefix, fmt)?;
-            let c_meta = src
-                .meta(&k.codes_key)
-                .ok_or_else(|| anyhow::anyhow!("missing '{}'", k.codes_key))?;
-            if c_meta.shape.len() != 2 {
-                bail!(
-                    "expected 2D NVFP4 '{}', got {:?}",
-                    k.codes_key,
-                    c_meta.shape
-                );
-            }
-            let (n, k_half) = (c_meta.shape[0], c_meta.shape[1]);
-            let k_full = k_half * 2;
-            let k_groups = k_full / 16;
-            let codes = src.read_tensor_vec(&k.codes_key)?;
-            let scales = src.read_tensor_vec(&k.scales_key)?;
-            let (fc, fs, layout) =
-                if prepack_qpn2 && n.is_multiple_of(32) && k_full.is_multiple_of(16) {
-                    let (qc, qs) = qpn2_prepack_nvfp4(&codes, &scales, n, k_full)?;
-                    (qc, qs, "nvfp4_qpn2")
-                } else {
-                    (codes, scales, "nvfp4_raw")
-                };
-            emit_rep_raw_all(
-                writers,
-                &format!("{canon_prefix}.weight_packed"),
-                &fc,
-                "nvfp4_e2m1",
-                layout,
-                vec![n as i64, k_half as i64],
-                k.eff_scale,
-            )?;
-            emit_rep_raw_all(
-                writers,
-                &format!("{canon_prefix}.weight_scale"),
-                &fs,
-                "fp8_e4m3",
-                layout,
-                vec![n as i64, k_groups as i64],
-                k.eff_scale,
-            )
-        }
-        LinearFmt::Dense => emit_rep_fp16_all(
-            writers,
-            src,
-            &format!("{hf_prefix}.weight"),
-            &format!("{canon_prefix}.weight"),
-        ),
-        other => bail!("unsupported replicated linear format {other:?} for '{hf_prefix}'"),
-    }
 }

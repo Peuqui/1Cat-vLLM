@@ -455,7 +455,8 @@ impl DeepseekV41Rank {
                 }
                 LinearWeight::Nvfp4 { .. }
                 | LinearWeight::Wna16 { .. }
-                | LinearWeight::GgufNative { .. } => *wo_a,
+                | LinearWeight::GgufNative { .. }
+                | LinearWeight::Int8Qpn8 { .. } => *wo_a,
             }
         };
 
@@ -499,6 +500,7 @@ impl DeepseekV41Rank {
                             block_n: bn,
                             block_k: bk,
                             layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
+                            row_invariant: false,
                         },
                         stream,
                     )?;
