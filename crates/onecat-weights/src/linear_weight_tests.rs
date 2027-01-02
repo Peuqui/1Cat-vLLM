@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
+// 1Cat-vLLM 2.0.0 — Unit tests for polymorphic `LinearWeight` resolution & dispatch helpers.
 
-use super::*;
+use std::ffi::c_void;
+
+use onecat_ops::{DevicePtr, OnecatQuantLayout};
+
+use super::{LinearWeight, fp8_layout_takes_blocks, fp8_scale_offset};
 
 #[test]
 fn the_mx32_layout_takes_1x32_blocks_only_and_fp32_scales_any_grid() {
@@ -68,4 +73,35 @@ fn a_rebased_weight_moves_every_tensor_it_has() {
         let zeros = if has_zero_point { 0x3100 } else { 0 };
         assert_eq!(qzeros.as_ptr() as usize, zeros);
     }
+
+    let int8 = LinearWeight::Int8Qpn8 {
+        codes: at(0x4000),
+        scales_f16: at(0x5000),
+        n: 32,
+        k: 128,
+    };
+    let LinearWeight::Int8Qpn8 {
+        codes, scales_f16, ..
+    } = int8.rebased(moved)
+    else {
+        panic!("another format");
+    };
+    assert_eq!(codes.as_ptr() as usize, 0x4100);
+    assert_eq!(scales_f16.as_ptr() as usize, 0x5100);
+}
+
+#[test]
+fn int8_qpn8_weight_reports_dims_zero_workspace_and_no_fused_silu() {
+    let fake_codes = DevicePtr::from_raw(0x2000usize as *const c_void);
+    let fake_scales = DevicePtr::from_raw(0x4000usize as *const c_void);
+    let w = LinearWeight::Int8Qpn8 {
+        codes: fake_codes,
+        scales_f16: fake_scales,
+        n: 4352,
+        k: 6656,
+    };
+    assert_eq!(w.out_features(), 4352);
+    assert_eq!(w.in_features(), 6656);
+    assert_eq!(w.prefill_workspace_bytes(), 0);
+    assert_eq!(w.nvfp4_fp16_bytes(), None);
 }

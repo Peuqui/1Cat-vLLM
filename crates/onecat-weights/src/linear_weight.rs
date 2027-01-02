@@ -9,10 +9,13 @@ use crate::loader::WeightArena;
 use anyhow::{Result, bail};
 use onecat_ops::linear as ops_linear;
 use onecat_ops::{
-    DevicePtr, OnecatDtype, OnecatGemmBf16Desc, OnecatGemmFp8Desc, OnecatGemmFp16Desc,
-    OnecatGemmGgufDesc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc, OnecatGgmlType,
-    OnecatQuantLayout, OnecatStream, Session,
+    DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmBf16Desc, OnecatGemmFp8Desc,
+    OnecatGemmFp16Desc, OnecatGemmGgufDesc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc,
+    OnecatGgmlType, OnecatQuantLayout, OnecatStream, Session,
 };
+
+#[path = "linear_weight_int8.rs"]
+mod int8;
 
 /// Polymorphic quantized/FP16/BF16 linear projection bound directly into the WeightArena.
 #[derive(Debug, Clone, Copy)]
@@ -62,6 +65,12 @@ pub enum LinearWeight {
         n: i32,
         k: i32,
     },
+    Int8Qpn8 {
+        codes: DevicePtr,
+        scales_f16: DevicePtr,
+        n: i32,
+        k: i32,
+    },
 }
 
 impl LinearWeight {
@@ -75,6 +84,11 @@ impl LinearWeight {
             | Self::GgufNative { weight, .. } => *weight = at(*weight),
             Self::Nvfp4 { codes, scales, .. } | Self::Fp8 { codes, scales, .. } => {
                 (*codes, *scales) = (at(*codes), at(*scales));
+            }
+            Self::Int8Qpn8 {
+                codes, scales_f16, ..
+            } => {
+                (*codes, *scales_f16) = (at(*codes), at(*scales_f16));
             }
             Self::Wna16 {
                 qweight,
@@ -215,6 +229,12 @@ impl LinearWeight {
             });
         }
 
+        if w_meta.dtype == OnecatDtype::ONECAT_DTYPE_INT8
+            && w_meta.layout == OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8
+        {
+            return int8::resolve_int8_qpn8(arena, prefix, w_ptr, n, k);
+        }
+
         let fp8_scale_name = format!("{prefix}.weight_scale_inv");
         if let Some((s_meta, s_ptr)) = arena.get_opt(&fp8_scale_name) {
             let block_n = if s_meta.shape.first().copied().unwrap_or(0) > 0 {
@@ -267,7 +287,8 @@ impl LinearWeight {
             | Self::Nvfp4 { n, .. }
             | Self::Fp8 { n, .. }
             | Self::Wna16 { n, .. }
-            | Self::GgufNative { n, .. } => n,
+            | Self::GgufNative { n, .. }
+            | Self::Int8Qpn8 { n, .. } => n,
         }
     }
 
@@ -279,7 +300,8 @@ impl LinearWeight {
             | Self::Nvfp4 { k, .. }
             | Self::Fp8 { k, .. }
             | Self::Wna16 { k, .. }
-            | Self::GgufNative { k, .. } => k,
+            | Self::GgufNative { k, .. }
+            | Self::Int8Qpn8 { k, .. } => k,
         }
     }
 
@@ -300,7 +322,7 @@ impl LinearWeight {
     #[inline]
     pub fn prefill_workspace_bytes(&self) -> usize {
         match *self {
-            Self::Fp16 { .. } => 0,
+            Self::Fp16 { .. } | Self::Int8Qpn8 { .. } => 0,
             Self::Bf16 { n, k, .. }
             | Self::Nvfp4 { n, k, .. }
             | Self::Fp8 { n, k, .. }
@@ -524,7 +546,9 @@ impl LinearWeight {
         let can_fuse = match *self {
             Self::Nvfp4 { n, .. } => n > 0 && n % 64 == 0,
             Self::Wna16 { n, .. } | Self::GgufNative { n, .. } => n > 0 && n % 2 == 0,
-            Self::Fp16 { .. } | Self::Bf16 { .. } | Self::Fp8 { .. } => false,
+            Self::Fp16 { .. } | Self::Bf16 { .. } | Self::Fp8 { .. } | Self::Int8Qpn8 { .. } => {
+                false
+            }
         };
         if can_fuse {
             self.forward_impl(
@@ -542,6 +566,39 @@ impl LinearWeight {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Runs a single or multi-output (`1..=5`) INT8-QPN8 projection directly on SM70 with `<= 512`
+    /// row chunking; returns `Ok(false)` for non-`Int8Qpn8` weights or unaligned multi-output cuts.
+    #[inline]
+    pub fn forward_int8_qpn8_multi(
+        &self,
+        input: DevicePtr,
+        outputs: &[(DeviceMutPtr, i32)],
+        m: i32,
+        stream: OnecatStream,
+    ) -> Result<bool> {
+        let Self::Int8Qpn8 {
+            codes,
+            scales_f16,
+            n,
+            k,
+        } = *self
+        else {
+            return Ok(false);
+        };
+        int8::forward_int8_qpn8_multi(
+            int8::Int8Qpn8View {
+                codes,
+                scales_f16,
+                n,
+                k,
+            },
+            input,
+            outputs,
+            m,
+            stream,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -712,6 +769,36 @@ impl LinearWeight {
                 },
                 stream,
             )?,
+            Self::Int8Qpn8 {
+                codes,
+                scales_f16,
+                n,
+                k,
+            } => {
+                if !bias.is_null() {
+                    bail!("INT8-QPN8 linear does not support fused bias");
+                }
+                if fuse_silu_mul {
+                    bail!("INT8-QPN8 linear does not support fused SiLU-mul");
+                }
+                if !int8::forward_int8_qpn8_multi(
+                    int8::Int8Qpn8View {
+                        codes,
+                        scales_f16,
+                        n,
+                        k,
+                    },
+                    DevicePtr::from_raw(input),
+                    &[(DeviceMutPtr::from_raw(output), n)],
+                    m,
+                    stream,
+                )? {
+                    bail!(
+                        "INT8-QPN8 linear forward rejected invalid output pointer or dimensions \
+                         (N={n}, K={k})"
+                    );
+                }
+            }
         }
         Ok(())
     }
