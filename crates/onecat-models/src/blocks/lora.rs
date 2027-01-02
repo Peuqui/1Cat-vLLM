@@ -391,8 +391,14 @@ impl LoraPool {
             &input.query_start_loc,
             input.num_tokens,
         )?;
+        self.prepare_rows(&slots, stream)
+    }
+
+    /// The adapter slot of every row of the next pass, -1 without one.
+    pub(crate) fn prepare_rows(&mut self, slots: &[i32], stream: OnecatStream) -> Result<()> {
+        self.clear();
         self.tokens = slots.len();
-        for &slot in &input.lora_adapter_ids {
+        for &slot in slots {
             if slot == -1 || self.active.contains(&slot) {
                 continue;
             }
@@ -400,7 +406,7 @@ impl LoraPool {
                 .adapters
                 .get_mut(&slot)
                 .ok_or_else(|| anyhow::anyhow!("invalid adapter slot {slot}"))?;
-            a.spans = spans_of(&slots, slot);
+            a.spans = spans_of(slots, slot);
             let mask: Vec<i32> = slots
                 .iter()
                 .map(|&v| if v == slot { 0 } else { -1 })

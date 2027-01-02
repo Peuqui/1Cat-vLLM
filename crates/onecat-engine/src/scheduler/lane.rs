@@ -580,7 +580,7 @@ impl ContinuousScheduler {
                 self.waiting.insert(idx, entry);
                 break;
             };
-            let mtp_slot = if self.mtp_steps > 0 && !Self::supports_spec_request(&entry.req) {
+            let mtp_slot = if self.mtp_steps > 0 && !self.supports_spec_request(&entry.req) {
                 -1
             } else {
                 self.alloc_mtp_slot()
