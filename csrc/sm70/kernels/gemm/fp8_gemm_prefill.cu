@@ -8,6 +8,7 @@
 #include "fp16_gemm_common.cuh"
 #include "fp8_dense_tc.h"
 #include "fp8_gemm_common.cuh"
+#include "runtime/row_invariant.hpp"
 
 namespace {
 
@@ -317,6 +318,13 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
       desc->layout != ONECAT_LAYOUT_ROW_MAJOR) {
     onecat::detail::set_last_error("onecat_gemm_fp8: unsupported quant layout");
     return ONECAT_ERR_UNSUPPORTED;
+  }
+
+  if (desc->row_invariant) {
+    const OnecatStatus served = onecat::detail::check_row_invariant_fp8(
+        "onecat_gemm_fp8", desc->layout, desc->input, desc->weight_codes,
+        desc->bias, desc->m, desc->n, desc->k, desc->block_n, desc->block_k);
+    if (served != ONECAT_OK) return served;
   }
 
   const int block_n = (desc->block_n > 0) ? desc->block_n : 128;
