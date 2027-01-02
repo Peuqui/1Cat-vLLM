@@ -615,7 +615,10 @@ pub(super) fn build_stage_ready_report(
             .min()
             .unwrap_or(0),
         l2_state_slots: reports.iter().map(|r| r.l2_state_slots).min().unwrap_or(0),
-        layers: reports[0].layers.clone(),
+        layers: reports
+            .first()
+            .map(|r| r.layers.clone())
+            .unwrap_or_default(),
         graph_max_kv_len: reports
             .iter()
             .map(|r| r.graph_max_kv_len)
