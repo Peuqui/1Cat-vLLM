@@ -429,7 +429,31 @@ fn supports_spec_request_accepts_top_k_gt_64_without_batch_split() {
         cancel: CancellationToken::new(),
         tx,
     };
-    assert!(ContinuousScheduler::supports_spec_request(&req));
+    let kv = PagedKvPool::new(64, 16, false);
+    let sched = ContinuousScheduler::new(kv, 8, 4, 4096, 8192, false, 0, 0, vec![63]);
+    assert!(sched.supports_spec_request(&req));
+
+    let adapted = GenerateRequest {
+        lora_adapter: Some(crate::engine::LoraAdapter::for_test(2, 77)),
+        ..req
+    };
+    assert!(!sched.supports_spec_request(&adapted));
+    let sched = sched.with_model_family(onecat_plan::ModelFamily::MuseGlimmer);
+    assert!(sched.supports_spec_request(&adapted));
+}
+
+#[test]
+fn a_round_names_the_adapters_of_its_sequences() {
+    let kv = PagedKvPool::new(64, 16, false);
+    let mut sched = ContinuousScheduler::new(kv, 8, 4, 4096, 8192, false, 0, 0, vec![63]);
+    for id in 0..3 {
+        sched.running.push(make_seq(id, 4, 4, Instant::now()));
+    }
+    assert!(sched.round_adapter_ids(&[0, 1, 2]).is_empty());
+    let adapter = crate::engine::LoraAdapter::for_test(5, 77);
+    sched.running[1].req.lora_adapter = Some(adapter);
+    assert_eq!(sched.round_adapter_ids(&[2, 1]), [-1, 5]);
+    assert!(sched.round_adapter_ids(&[0, 2]).is_empty());
 }
 
 #[test]
