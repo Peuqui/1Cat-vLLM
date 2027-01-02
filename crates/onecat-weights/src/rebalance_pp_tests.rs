@@ -187,9 +187,19 @@ fn rebalances_stage_layers_bit_exact_with_zero_hf_repack() {
     );
     write_stage_dir(&s0, 2, 0, &[0, 1], true, false, true);
     write_stage_dir(&s1, 2, 1, &[2, 3], false, true, true);
+    // The metadata files of a pack go along, the ones a server reads at start among them.
+    std::fs::write(
+        s0.join("processor_config.json"),
+        b"{\"image_processor\":{}}",
+    )
+    .unwrap();
 
     let summary = rebalance_onecw_pp4(&mk_req(vec![s0, s1], out.clone(), 1, (1, 3), None)).unwrap();
     assert_eq!(summary.ranks.len(), 2);
+    assert_eq!(
+        std::fs::read(out.join("processor_config.json")).unwrap(),
+        b"{\"image_processor\":{}}"
+    );
 
     let f0 = OnecwFile::open(&out.join("rank0.1cw")).unwrap();
     let f1 = OnecwFile::open(&out.join("rank1.1cw")).unwrap();
