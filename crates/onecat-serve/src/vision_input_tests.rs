@@ -73,7 +73,7 @@ pub(crate) fn test_vision_meta() -> VisionModelMetadata {
         vision_end_token_id: 248054,
         image_token_id: 248056,
         image_break_token_id: -1,
-        max_wh_ratio: None,
+        ..VisionModelMetadata::default()
     }
 }
 
@@ -658,7 +658,7 @@ fn test_deepseek_vl_uses_1d_rope_with_zero_mrope_delta() {
         vision_end_token_id: -1,
         image_token_id: 129_264,
         image_break_token_id: -1,
-        max_wh_ratio: None,
+        ..VisionModelMetadata::default()
     };
     let text = format!("Describe:{VISION_PLACEHOLDER}Left or right?");
     let img_wide = RgbImage::solid(840, 420, [255, 0, 0]).unwrap();
@@ -704,11 +704,12 @@ fn validate_media_support_rejects_image_and_video_when_no_vision_tower_loaded() 
         frames: vec![mk_img("https://example.com/f0.png")],
         bounds: VisionPixelBounds::default(),
     };
-    assert!(validate_media_support(&[], false, "text-only-model").is_ok());
-    assert!(validate_media_support(std::slice::from_ref(&img), true, "vlm-model").is_ok());
-    let err_img = validate_media_support(&[img], false, "text-only-model").unwrap_err();
+    let arch = onecat_vision::VisionArch::QwenVl;
+    assert!(validate_media_support(&[], false, arch, "text-only-model").is_ok());
+    assert!(validate_media_support(std::slice::from_ref(&img), true, arch, "vlm-model").is_ok());
+    let err_img = validate_media_support(&[img], false, arch, "text-only-model").unwrap_err();
     assert!(err_img.to_string().contains("vision_unsupported"));
-    let err_vid = validate_media_support(&[vid], false, "text-only-model").unwrap_err();
+    let err_vid = validate_media_support(&[vid], false, arch, "text-only-model").unwrap_err();
     assert!(err_vid.to_string().contains("vision_unsupported"));
 }
 
@@ -727,7 +728,7 @@ fn test_mistral5_pixtral_2d_grid_and_unlimited_images() {
         vision_end_token_id: 13,
         image_token_id: 10,
         image_break_token_id: 12,
-        max_wh_ratio: None,
+        ..VisionModelMetadata::default()
     };
     let bounds = VisionPixelBounds::default();
     let tok = |seg: &str| Ok(seg.bytes().map(i32::from).collect());

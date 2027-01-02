@@ -123,7 +123,7 @@ fn test_qwen_pictures_keep_the_detail_the_model_allows() {
         r#"{"size":{"longest_edge":16777216,"shortest_edge":65536},"patch_size":16,"merge_size":2}"#,
     )
     .unwrap();
-    let meta = VisionModelMetadata::from_model_dirs(&dir, &dir);
+    let meta = VisionModelMetadata::from_model_dirs(&dir, &dir, true).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!((meta.min_pixels, meta.max_pixels), (65536, 4096 * 32 * 32));
     // A 1920x1080 and a 2560x1440 screenshot are read at their own size.
@@ -231,7 +231,7 @@ fn test_gguf_mmproj_config_resolves_qwen_vl_adapter() {
     let dir = std::env::temp_dir().join(format!("onecat_vision_mmproj_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
-    let meta = VisionModelMetadata::from_model_dirs(&dir, &dir);
+    let meta = VisionModelMetadata::from_model_dirs(&dir, &dir, true).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(meta.arch, VisionArch::QwenVl);
     assert_eq!(

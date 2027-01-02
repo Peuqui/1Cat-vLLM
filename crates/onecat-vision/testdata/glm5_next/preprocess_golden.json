@@ -1,0 +1,10 @@
+{
+ "note": "Reference values written by us, no checkpoint data. Generated once on the CPU with the image processor of 1Cat-vLLM V1 (tag v1.6.1, vllm/transformers_utils/processors/glm5next.py, Glm5NextImageProcessor, built from the image_processor block of the checkpoint's processor_config.json: patch_size 14, merge_size 2, temporal_patch_size 2, patch_expand_factor 1, min_image_tokens 16, max_image_tokens 8000). Recipe per case: build the synthetic RGB image of width x height with the formula of synthetic_image in preprocess_pad_tests.rs (uint8), run the processor on it as a PIL image and record the uint8 canvas it hands to rescale_and_normalize (after smart resize, bicubic resize and zero padding), in HWC order. Regenerated on 2026-12-28 with torch 2.10.0, torchvision 0.25.0 and transformers 5.16.1. Recorded are grid_thw (image_grid_thw), the canvas size, tokens = t*h*w/4 and fnv1a64 = 64-bit FNV-1a over all canvas bytes.",
+ "cases": [
+  {"name": "client_1152x2048", "width": 1152, "height": 2048, "canvas_h": 2072, "canvas_w": 1176, "grid_thw": [1, 148, 84], "tokens": 3108, "fnv1a64": 9603252374977172642},
+  {"name": "over_budget_4000x3000", "width": 4000, "height": 3000, "canvas_h": 2156, "canvas_w": 2884, "grid_thw": [1, 154, 206], "tokens": 7931, "fnv1a64": 6471012585688742301},
+  {"name": "under_min_64x48", "width": 64, "height": 48, "canvas_h": 112, "canvas_w": 140, "grid_thw": [1, 8, 10], "tokens": 20, "fnv1a64": 5652265026953803188},
+  {"name": "aligned_1400x700", "width": 1400, "height": 700, "canvas_h": 700, "canvas_w": 1400, "grid_thw": [1, 50, 100], "tokens": 1250, "fnv1a64": 9214345039405571491},
+  {"name": "decode_cap_16384x20", "width": 16384, "height": 20, "canvas_h": 28, "canvas_w": 16408, "grid_thw": [1, 2, 1172], "tokens": 586, "fnv1a64": 6005183130880524357}
+ ]
+}
