@@ -10,7 +10,8 @@ use onecat_sys::ffi::{
     OnecatDampGateDesc, OnecatHc1HopDesc, OnecatHcCombineDesc, OnecatHcNormDesc,
     OnecatHcPack1HopDesc, OnecatHcPeerExchangeDesc, OnecatHcPeerPool, OnecatHcPeerReduceDesc,
     OnecatHcPeerUpMixDesc, OnecatMoeSigmoidTopkDesc, OnecatNgramDilatedConvDesc,
-    OnecatNgramGateDesc, OnecatRmsNormDesc, OnecatStatus, OnecatStream, OnecatWideResDesc,
+    OnecatNgramGateDesc, OnecatNgramSparseGateDesc, OnecatRmsNormDesc, OnecatStatus, OnecatStream,
+    OnecatWideResDesc,
 };
 use onecat_sys::{Comm, Session, check, ffi};
 
@@ -354,6 +355,15 @@ pub fn ngram_embed_dilated_conv_add_fp16(
 #[inline]
 pub fn ngram_embed_gate_norm_fp16(desc: &OnecatNgramGateDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_ngram_embed_gate_norm_fp16(desc, stream) })?;
+    Ok(())
+}
+
+#[inline]
+pub fn ngram_sparse_gate_add_fp16(
+    desc: &OnecatNgramSparseGateDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_ngram_sparse_gate_add_fp16(desc, stream) })?;
     Ok(())
 }
 
