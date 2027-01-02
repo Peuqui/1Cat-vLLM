@@ -17,6 +17,7 @@ fn table() -> PleTable {
     let _ = std::fs::remove_file(&path);
     PleTable {
         mmap,
+        rowcache: None,
         num_rows: 512,
         row_dim: 128,
         eos_token_id: EOS,
