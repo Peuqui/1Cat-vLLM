@@ -409,7 +409,7 @@ fn write_qwen4_layer(
         for t in &layer.attn_tensors {
             write_rank_tensor(w, t, r)?;
         }
-        write_moe_payload_for_rank(w, &layer.moe, r)?;
+        write_moe_payload_for_rank(w, &layer.moe, r, false)?;
         for t in &layer.post_moe_tensors {
             write_rank_tensor(w, t, r)?;
         }

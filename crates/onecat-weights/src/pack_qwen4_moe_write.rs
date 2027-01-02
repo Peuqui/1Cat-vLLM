@@ -13,6 +13,7 @@ pub(crate) fn write_moe_payload_for_rank(
     w: &mut StreamingOnecwWriter,
     payload: &PreparedMoePayload,
     r: usize,
+    checksum: bool,
 ) -> Result<()> {
     match payload {
         PreparedMoePayload::Fp8Block {
@@ -56,7 +57,7 @@ pub(crate) fn write_moe_payload_for_rank(
                     w_nbytes,
                     false,
                     1.0,
-                    false,
+                    checksum,
                 )?;
                 let mut scales = Vec::with_capacity(s_cap);
                 for chunk in chunks {
@@ -78,7 +79,7 @@ pub(crate) fn write_moe_payload_for_rank(
                     scales.len() as u64,
                     false,
                     1.0,
-                    false,
+                    checksum,
                 )?;
             }
             Ok(())
@@ -133,7 +134,7 @@ pub(crate) fn write_moe_payload_for_rank(
                     c_nb,
                     false,
                     1.0,
-                    false,
+                    checksum,
                 )?;
                 for chunk in chunks {
                     w.write_streamed_chunk(if is_w13 {
@@ -151,7 +152,7 @@ pub(crate) fn write_moe_payload_for_rank(
                     s_nb,
                     false,
                     1.0,
-                    false,
+                    checksum,
                 )?;
                 for chunk in chunks {
                     w.write_streamed_chunk(if is_w13 {
@@ -177,7 +178,7 @@ pub(crate) fn write_moe_payload_for_rank(
                     g_bytes.len() as u64,
                     false,
                     1.0,
-                    false,
+                    checksum,
                 )?;
             }
             Ok(())
@@ -299,7 +300,7 @@ pub(crate) fn write_moe_payload_for_rank(
                 w13.len() as u64,
                 false,
                 1.0,
-                false,
+                checksum,
             )?;
             w.add_tensor(
                 format!("{canon_prefix}.experts.w2.weight"),
@@ -314,7 +315,7 @@ pub(crate) fn write_moe_payload_for_rank(
                 w2.len() as u64,
                 false,
                 1.0,
-                false,
+                checksum,
             )
         }
         PreparedMoePayload::DenseMlp {
@@ -335,7 +336,7 @@ pub(crate) fn write_moe_payload_for_rank(
                 gu.len() as u64,
                 false,
                 1.0,
-                false,
+                checksum,
             )?;
             w.add_tensor(
                 format!("{canon_prefix}.down_proj.weight"),
@@ -346,7 +347,7 @@ pub(crate) fn write_moe_payload_for_rank(
                 dn.len() as u64,
                 false,
                 1.0,
-                false,
+                checksum,
             )
         }
     }

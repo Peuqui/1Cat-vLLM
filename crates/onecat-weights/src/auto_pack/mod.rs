@@ -12,7 +12,7 @@ use onecat_plan::StageLayout;
 use serde_json::json;
 use tracing::info;
 
-use crate::cache::{PackCache, PackCacheKey, pack_tag};
+use crate::cache::{PackCache, PackCacheKey, pack_tag, source_weight_bytes};
 use crate::format::ONECW_VERSION;
 use crate::gguf_pack::GgufPackSidecars;
 use crate::hf_linear::RankCtx;
@@ -26,9 +26,12 @@ use crate::safetensors::SafetensorsSource;
 use crate::source::{SourceFormat, WeightSource};
 
 mod detect;
+mod entry;
 mod pack;
 
 use detect::{build_hf_spec, dispatch_specialized_family, is_reusable, validate_pack_options};
+pub(crate) use entry::entry_weight_bytes;
+use entry::{base_cache_tag, config_dir, entry_options};
 use pack::{create_hf_writer, emit_hf_replicated_phase, emit_hf_sharded_phase, pack_hf_rank};
 
 #[derive(Debug, Clone)]
@@ -153,18 +156,10 @@ pub fn resolve_or_prepare_pack_dir_with_options(
     if fmt != SourceFormat::Gguf {
         key_model = fs::canonicalize(model_path).unwrap_or_else(|_| model_path.to_path_buf());
     }
-    let cfg_dir = if model_path.is_file() {
-        model_path.parent().unwrap_or_else(|| Path::new("."))
-    } else {
-        model_path
-    };
+    let cfg_dir = config_dir(model_path);
     validate_pack_options(cfg_dir, fmt, opts)?;
-    let base_tag = match fmt {
-        SourceFormat::Safetensors if detect_wna16_config(cfg_dir)?.is_some() => "auto_v21_wna16",
-        SourceFormat::Safetensors => "auto_v2_st",
-        SourceFormat::Gguf => "auto_v23_gguf",
-        SourceFormat::Onecw => unreachable!(),
-    };
+    let opts = &*entry_options(fmt, cfg_dir, opts)?;
+    let base_tag = base_cache_tag(fmt, cfg_dir)?;
     let key = PackCacheKey {
         model_path: key_model,
         tp_size: u32::try_from(tp_size)?,
@@ -181,14 +176,19 @@ pub fn resolve_or_prepare_pack_dir_with_options(
         return Ok(hit);
     }
 
-    let _lock = cache.acquire_lock(&key)?;
+    let lock = cache.acquire_lock(&key)?;
     if let Some(hit) = cache.lookup(&key)?
         && is_reusable(&hit, fmt)
     {
         info!(pack_dir = %hit.display(), format = fmt.as_str(), tp = tp_size, "cache HIT after lock: reusing pre-packed .1cw weights");
         return Ok(hit);
     }
-    cache.check_disk_space(model_path)?;
+    // Before the space check: what an aborted run of this key left is removed here.
+    let staging = cache.begin_write(&lock)?;
+    cache.check_disk_space(match fmt {
+        SourceFormat::Safetensors => entry_weight_bytes(model_path, opts)?,
+        _ => source_weight_bytes(model_path),
+    })?;
     eprintln!(
         "[onecat auto-pack] stage=packing progress=5% model={} format={} tp={} cache={}",
         model_path.display(),
@@ -196,7 +196,6 @@ pub fn resolve_or_prepare_pack_dir_with_options(
         tp_size,
         cache.root().display()
     );
-    let staging = cache.begin_write(&key)?;
     let summary = match fmt {
         SourceFormat::Safetensors => {
             pack_hf_safetensors_with_options(model_path, staging.path(), opts)?
@@ -260,11 +259,7 @@ pub fn pack_hf_safetensors_with_options(
     if opts.mmproj.is_some() {
         bail!("--mmproj only applies to GGUF models; Safetensors carry their own visual.* tensors");
     }
-    let cfg_dir = if model_path.is_file() {
-        model_path.parent().unwrap_or_else(|| Path::new("."))
-    } else {
-        model_path
-    };
+    let cfg_dir = config_dir(model_path);
     validate_pack_options(cfg_dir, SourceFormat::Safetensors, opts)?;
 
     // Route specialized MoE / MLA families (Qwen4-MoE, DeepSeek-V4.1, DSpark5) first.
