@@ -9,10 +9,13 @@ use crate::loader::WeightArena;
 use anyhow::{Result, bail};
 use onecat_ops::linear as ops_linear;
 use onecat_ops::{
-    DevicePtr, OnecatDtype, OnecatGemmBf16Desc, OnecatGemmFp8Desc, OnecatGemmFp16Desc,
-    OnecatGemmGgufDesc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc, OnecatGgmlType,
-    OnecatQuantLayout, OnecatStream, Session,
+    DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmBf16Desc, OnecatGemmFp8Desc,
+    OnecatGemmFp16Desc, OnecatGemmGgufDesc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc,
+    OnecatGgmlType, OnecatQuantLayout, OnecatStream, Session,
 };
+
+#[path = "linear_weight_int8.rs"]
+mod int8;
 
 /// Polymorphic quantized/FP16/BF16 linear projection bound directly into the WeightArena.
 #[derive(Debug, Clone, Copy)]
@@ -62,6 +65,12 @@ pub enum LinearWeight {
         n: i32,
         k: i32,
     },
+    Int8Qpn8 {
+        codes: DevicePtr,
+        scales_f16: DevicePtr,
+        n: i32,
+        k: i32,
+    },
 }
 
 impl LinearWeight {
@@ -75,6 +84,11 @@ impl LinearWeight {
             | Self::GgufNative { weight, .. } => *weight = at(*weight),
             Self::Nvfp4 { codes, scales, .. } | Self::Fp8 { codes, scales, .. } => {
                 (*codes, *scales) = (at(*codes), at(*scales));
+            }
+            Self::Int8Qpn8 {
+                codes, scales_f16, ..
+            } => {
+                (*codes, *scales_f16) = (at(*codes), at(*scales_f16));
             }
             Self::Wna16 {
                 qweight,
@@ -215,6 +229,12 @@ impl LinearWeight {
             });
         }
 
+        if w_meta.dtype == OnecatDtype::ONECAT_DTYPE_INT8
+            && w_meta.layout == OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8
+        {
+            return int8::resolve_int8_qpn8(arena, prefix, w_ptr, n, k);
+        }
+
         let fp8_scale_name = format!("{prefix}.weight_scale_inv");
         if let Some((s_meta, s_ptr)) = arena.get_opt(&fp8_scale_name) {
             let block_n = if s_meta.shape.first().copied().unwrap_or(0) > 0 {
@@ -267,7 +287,8 @@ impl LinearWeight {
             | Self::Nvfp4 { n, .. }
             | Self::Fp8 { n, .. }
             | Self::Wna16 { n, .. }
-            | Self::GgufNative { n, .. } => n,
+            | Self::GgufNative { n, .. }
+            | Self::Int8Qpn8 { n, .. } => n,
         }
     }
 
@@ -279,7 +300,8 @@ impl LinearWeight {
             | Self::Nvfp4 { k, .. }
             | Self::Fp8 { k, .. }
             | Self::Wna16 { k, .. }
-            | Self::GgufNative { k, .. } => k,
+            | Self::GgufNative { k, .. }
+            | Self::Int8Qpn8 { k, .. } => k,
         }
     }
 
@@ -300,7 +322,7 @@ impl LinearWeight {
     #[inline]
     pub fn prefill_workspace_bytes(&self) -> usize {
         match *self {
-            Self::Fp16 { .. } => 0,
+            Self::Fp16 { .. } | Self::Int8Qpn8 { .. } => 0,
             Self::Bf16 { n, k, .. }
             | Self::Nvfp4 { n, k, .. }
             | Self::Fp8 { n, k, .. }
@@ -491,7 +513,9 @@ impl LinearWeight {
         let can_fuse = match *self {
             Self::Nvfp4 { n, .. } => n > 0 && n % 64 == 0,
             Self::Wna16 { n, .. } | Self::GgufNative { n, .. } => n > 0 && n % 2 == 0,
-            Self::Fp16 { .. } | Self::Bf16 { .. } | Self::Fp8 { .. } => false,
+            Self::Fp16 { .. } | Self::Bf16 { .. } | Self::Fp8 { .. } | Self::Int8Qpn8 { .. } => {
+                false
+            }
         };
         if can_fuse {
             self.forward_impl(
@@ -508,6 +532,39 @@ impl LinearWeight {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Runs a single or multi-output (`1..=5`) INT8-QPN8 projection directly on SM70 with `<= 512`
+    /// row chunking; returns `Ok(false)` for non-`Int8Qpn8` weights or unaligned multi-output cuts.
+    #[inline]
+    pub fn forward_int8_qpn8_multi(
+        &self,
+        input: DevicePtr,
+        outputs: &[(DeviceMutPtr, i32)],
+        m: i32,
+        stream: OnecatStream,
+    ) -> Result<bool> {
+        let Self::Int8Qpn8 {
+            codes,
+            scales_f16,
+            n,
+            k,
+        } = *self
+        else {
+            return Ok(false);
+        };
+        int8::forward_int8_qpn8_multi(
+            int8::Int8Qpn8View {
+                codes,
+                scales_f16,
+                n,
+                k,
+            },
+            input,
+            outputs,
+            m,
+            stream,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -673,6 +730,36 @@ impl LinearWeight {
                 },
                 stream,
             )?,
+            Self::Int8Qpn8 {
+                codes,
+                scales_f16,
+                n,
+                k,
+            } => {
+                if !bias.is_null() {
+                    bail!("INT8-QPN8 linear does not support fused bias");
+                }
+                if fuse_silu_mul {
+                    bail!("INT8-QPN8 linear does not support fused SiLU-mul");
+                }
+                if !int8::forward_int8_qpn8_multi(
+                    int8::Int8Qpn8View {
+                        codes,
+                        scales_f16,
+                        n,
+                        k,
+                    },
+                    DevicePtr::from_raw(input),
+                    &[(DeviceMutPtr::from_raw(output), n)],
+                    m,
+                    stream,
+                )? {
+                    bail!(
+                        "INT8-QPN8 linear forward rejected invalid output pointer or dimensions \
+                         (N={n}, K={k})"
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -702,73 +789,5 @@ pub fn fp8_scale_offset(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_mx32_layout_takes_1x32_blocks_only_and_fp32_scales_any_grid() {
-        use OnecatQuantLayout::{ONECAT_LAYOUT_FP8_BLOCK32, ONECAT_LAYOUT_FP8_MX32};
-        assert!(fp8_layout_takes_blocks(ONECAT_LAYOUT_FP8_MX32, 1, 32));
-        assert!(!fp8_layout_takes_blocks(ONECAT_LAYOUT_FP8_MX32, 1, 64));
-        assert!(!fp8_layout_takes_blocks(ONECAT_LAYOUT_FP8_MX32, 128, 128));
-        for (block_n, block_k) in [(1, 32), (32, 32), (128, 128)] {
-            assert!(fp8_layout_takes_blocks(
-                ONECAT_LAYOUT_FP8_BLOCK32,
-                block_n,
-                block_k
-            ));
-        }
-    }
-
-    #[test]
-    fn the_scale_offset_of_a_row_counts_bytes_for_mx32_and_fp32_scales_otherwise() {
-        use OnecatQuantLayout::{ONECAT_LAYOUT_FP8_BLOCK32, ONECAT_LAYOUT_FP8_MX32};
-        // Row 1024 of a weight of K 4096: 1024 rows of 128 scale bytes.
-        assert_eq!(
-            fp8_scale_offset(ONECAT_LAYOUT_FP8_MX32, 1024, 4096, 1, 32),
-            1024 * 128
-        );
-        // The same row with 128 x 128 blocks: 8 rows of 32 FP32 scales.
-        assert_eq!(
-            fp8_scale_offset(ONECAT_LAYOUT_FP8_BLOCK32, 1024, 4096, 128, 128),
-            8 * 32 * 4
-        );
-    }
-
-    #[test]
-    fn a_rebased_weight_moves_every_tensor_it_has() {
-        let at = |a: usize| DevicePtr::from_raw(a as *const c_void);
-        let moved = |p: DevicePtr| p.byte_add(0x100);
-        let wna16 = |has_zero_point| LinearWeight::Wna16 {
-            qweight: at(0x1000),
-            scales: at(0x2000),
-            qzeros: if has_zero_point {
-                at(0x3000)
-            } else {
-                DevicePtr::null()
-            },
-            bits: 4,
-            group_size: 128,
-            has_zero_point,
-            zeros_are_fp16: false,
-            layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32,
-            n: 8,
-            k: 16,
-        };
-        for has_zero_point in [false, true] {
-            let LinearWeight::Wna16 {
-                qweight,
-                scales,
-                qzeros,
-                ..
-            } = wna16(has_zero_point).rebased(moved)
-            else {
-                panic!("another format");
-            };
-            assert_eq!(qweight.as_ptr() as usize, 0x1100);
-            assert_eq!(scales.as_ptr() as usize, 0x2100);
-            let zeros = if has_zero_point { 0x3100 } else { 0 };
-            assert_eq!(qzeros.as_ptr() as usize, zeros);
-        }
-    }
-}
+#[path = "linear_weight_tests.rs"]
+mod tests;

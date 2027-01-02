@@ -71,6 +71,7 @@ impl<T> AccelDecision<T> {
 pub enum GemmAccelPolicy {
     Nvfp4Qpn2DirectPush,
     Fp8Qpn8,
+    Int8Qpn8,
     Wna16QpnHmma,
     GgufDp4a,
     Fp16M8,
@@ -82,6 +83,7 @@ impl GemmAccelPolicy {
         match self {
             Self::Nvfp4Qpn2DirectPush => "nvfp4_qpn2_direct_push",
             Self::Fp8Qpn8 => "fp8_qpn8",
+            Self::Int8Qpn8 => "int8_qpn8",
             Self::Wna16QpnHmma => "wna16_qpn_hmma",
             Self::GgufDp4a => "gguf_dp4a",
             Self::Fp16M8 => "fp16_m8",
@@ -383,6 +385,9 @@ fn resolve_gemm(
             "non-SM70 GPU or unprobed hardware; falling back to cuBLASLt FP16",
         );
     }
+    if let Some(d) = accel_spec::resolve_int8_qpn8_gemm(config, model_cfg, ctx.is_sm70_hcx) {
+        return d;
+    }
     let a = ctx.arch;
     match model_cfg.quant_scheme {
         QuantScheme::Nvfp4 if config.repack_qpn2_on_load => {
@@ -510,14 +515,6 @@ fn resolve_moe(model_cfg: &ModelConfig, ctx: &AccelContext) -> AccelDecision<Moe
     }
 }
 
-fn spec_draft_label(spec_policy: SpecAccelPolicy) -> &'static str {
-    match spec_policy {
-        SpecAccelPolicy::DFlash2Parallel => "DFlash2",
-        SpecAccelPolicy::MtpAutoregressive => "MTP",
-        _ => "speculative",
-    }
-}
-
 fn resolve_lm_head(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
@@ -532,7 +529,7 @@ fn resolve_lm_head(
             "non-SM70 GPU; using standard FP16 LM head",
         );
     }
-    let draft_label = spec_draft_label(spec_policy);
+    let draft_label = accel_spec::spec_draft_label(spec_policy);
     match model_cfg.family {
         ModelFamily::Qwen35Dense if !ctx.is_llama_qwen => {
             // A DFlash2 pack with the candidate selector drafts through the full-vocabulary Top-K
