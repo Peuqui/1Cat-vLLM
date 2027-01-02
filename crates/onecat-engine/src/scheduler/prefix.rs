@@ -192,6 +192,7 @@ impl ContinuousScheduler {
         if ev.turn_end {
             l2_st.note_turn_end(ev.block_hash);
         }
+        l2_st.note_turn(ev.block_hash, ev.twin, ev.periodic, ev.rebuild_tokens);
         if ev.outdated {
             l2_st.outdate(ev.block_hash);
         }
@@ -288,6 +289,8 @@ impl ContinuousScheduler {
                 is_fork: e.is_fork,
                 turn_end: e.turn_end,
                 outdated: e.tier == CheckpointTier::Superseded,
+                twin: e.twin,
+                periodic: e.tier == CheckpointTier::Periodic,
             };
             self.demote_state(&ev, slot);
         }
@@ -956,6 +959,7 @@ impl ContinuousScheduler {
                             if l2_entry.turn_end {
                                 hc.note_turn_end(l2_hash);
                             }
+                            hc.restore_twin(l2_hash, l2_entry.twin);
                             hc.pin(l2_hash);
                         }
                         self.kv_pool.attach_state_anchor(l2_hash);
@@ -1414,26 +1418,17 @@ impl ContinuousScheduler {
             return;
         }
         for &(seq_id, token_count, slot, boundary_hash, tier) in pending {
-            let seq = self
-                .running
-                .iter()
-                .find(|s| s.req.id == seq_id && s.all_tokens.len() >= token_count);
-            let (shared, targets, parent, session) = seq.map_or_else(Default::default, |s| {
-                (
-                    s.split_checkpoints.clone(),
-                    s.checkpoint_targets.clone(),
-                    self.extended_checkpoint(&s.req, token_count, s.restored_prefix_hash),
-                    s.req.sampling.session_id,
-                )
-            });
-            // The end of a rewritten turn saves only that turn if its history is kept beside it.
-            let saves_at_most = seq
-                .filter(|s| s.periodic_checkpoints.contains(&token_count))
-                .and_then(|s| self.kept_beside_turn_start(&s.req, token_count))
-                .unwrap_or(usize::MAX);
-            let wanted = seq.is_some();
-            let state = (boundary_hash, token_count, slot, tier, saves_at_most);
-            self.commit_gdn_checkpoint(state, wanted, &shared, &targets, parent, session);
+            let save = self.pending_turn_save(seq_id, token_count);
+            let state = (boundary_hash, token_count, slot, tier, save.saves_at_most);
+            self.commit_gdn_checkpoint(
+                state,
+                save.wanted,
+                &save.shared,
+                &save.targets,
+                save.parent,
+                save.session,
+            );
+            self.outdate_turns(save.left, save.parent);
         }
         self.sync_state_unit_evictions(true);
     }

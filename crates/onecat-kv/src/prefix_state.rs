@@ -996,6 +996,7 @@ impl HybridPrefixCache {
 
 #[path = "prefix_state_successor.rs"]
 mod successor;
+pub(crate) use successor::lies_on;
 
 #[cfg(test)]
 #[path = "prefix_state_tests.rs"]
