@@ -95,6 +95,7 @@ fn round_input(anchor: Anchor, slots: Vec<i32>, blocks: &[i32], hidden: usize) -
         draft_sampling: Vec::new(),
         plain: false,
         lora_adapter_ids: Vec::new(),
+        override_draft_tokens: Vec::new(),
     }
 }
 
