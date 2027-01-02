@@ -110,12 +110,12 @@ impl VerifyLengthConfig {
             "verify length: prior_conditional_acceptance ({prior_conditional_acceptance}) must be in (0, 1)"
         );
         ensure!(
-            prior_weight > 0.0,
-            "verify length: prior_weight ({prior_weight}) must be positive"
+            prior_weight.is_finite() && prior_weight > 0.0,
+            "verify length: prior_weight ({prior_weight}) must be finite and positive"
         );
         ensure!(
-            switch_margin >= 0.0,
-            "verify length: switch_margin ({switch_margin}) must not be negative"
+            switch_margin.is_finite() && switch_margin >= 0.0,
+            "verify length: switch_margin ({switch_margin}) must be finite and not negative"
         );
         let Some(verify_cost_ratio) = self.verify_cost_ratio else {
             bail!(
@@ -124,8 +124,8 @@ impl VerifyLengthConfig {
             );
         };
         ensure!(
-            verify_cost_ratio > 0.0,
-            "verify length: verify_cost_ratio ({verify_cost_ratio}) must be positive"
+            verify_cost_ratio.is_finite() && verify_cost_ratio > 0.0,
+            "verify length: verify_cost_ratio ({verify_cost_ratio}) must be finite and positive"
         );
         Ok(VerifyLengthParams {
             min_tokens,
