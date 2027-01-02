@@ -9,6 +9,8 @@
 // or 4-gram neural+suffix token-0 consensus), with per-slot miss-streak cooldown and exact
 // attribution telemetry. Zero GPU/CUDA/wire changes; verification remains 100% lossless.
 
+use onecat_models::deepseek_v41::DSPARK_BLOCK_SIZE;
+
 /// Maximum per-sequence token history retained in the Stage-0 suffix index (512K tokens).
 const MAX_HISTORY_TOKENS: usize = 524_288;
 const ANCHOR_SHORT: usize = 4;
@@ -325,7 +327,7 @@ impl SlotSuffixIndex {
         (best_len >= ANCHOR_SHORT).then_some((best_len, best_cur, distinct_next))
     }
 
-    fn refine_draft(&self, dspark_drafts: &mut [i32]) -> DraftOrigin {
+    fn refine_draft(&self, dspark_drafts: &mut [i32; DSPARK_BLOCK_SIZE]) -> DraftOrigin {
         let Some((best_len, best_cur, distinct_next)) = self.find_best_match() else {
             return DraftOrigin::DsparkOnly;
         };
@@ -335,10 +337,9 @@ impl SlotSuffixIndex {
             return DraftOrigin::DsparkOnly;
         }
 
-        let block = dspark_drafts.len();
-        let mut cand = vec![0i32; block];
-        if avail >= block {
-            cand.copy_from_slice(&self.tokens[best_cur + 1..best_cur + 1 + block]);
+        let mut cand = [0i32; DSPARK_BLOCK_SIZE];
+        if avail >= DSPARK_BLOCK_SIZE {
+            cand.copy_from_slice(&self.tokens[best_cur + 1..best_cur + 1 + DSPARK_BLOCK_SIZE]);
         } else if best_len >= STRONG_MATCH_LEN {
             // Repeating tail pattern (e.g. separators or repeated delimiters): extend cyclically.
             for (j, dst) in cand.iter_mut().enumerate() {
@@ -348,26 +349,26 @@ impl SlotSuffixIndex {
             return DraftOrigin::DsparkOnly;
         }
 
-        if cand == dspark_drafts {
+        if cand == *dspark_drafts {
             return DraftOrigin::DsparkOnly;
         }
 
         // Tier 1: High-specificity match (>= 5 tokens).
         if best_len >= STRONG_MATCH_LEN {
-            dspark_drafts.copy_from_slice(&cand);
+            *dspark_drafts = cand;
             return DraftOrigin::SuffixOverride;
         }
 
         // Tier 2a: 4-token match with neural+suffix consensus on token 0 -> trust long-range tail.
         if cand[0] == dspark_drafts[0] && avail >= 2 {
-            let take = avail.min(block);
+            let take = avail.min(DSPARK_BLOCK_SIZE);
             dspark_drafts[1..take].copy_from_slice(&cand[1..take]);
             return DraftOrigin::SuffixOverride;
         }
 
         // Tier 2b: Unambiguous 4-token match across recent history with full continuation.
-        if distinct_next == 1 && avail >= block {
-            dspark_drafts.copy_from_slice(&cand);
+        if distinct_next == 1 && avail >= DSPARK_BLOCK_SIZE {
+            *dspark_drafts = cand;
             return DraftOrigin::SuffixOverride;
         }
 
@@ -448,7 +449,11 @@ impl HybridSuffixDrafter {
         }
     }
 
-    pub(crate) fn refine_draft(&mut self, slot: i32, dspark_drafts: &mut [i32]) -> DraftOrigin {
+    pub(crate) fn refine_draft(
+        &mut self,
+        slot: i32,
+        dspark_drafts: &mut [i32; DSPARK_BLOCK_SIZE],
+    ) -> DraftOrigin {
         if !self.enabled || slot < 0 {
             return DraftOrigin::DsparkOnly;
         }
@@ -460,6 +465,13 @@ impl HybridSuffixDrafter {
             return DraftOrigin::DsparkOnly;
         }
         st.refine_draft(dspark_drafts)
+    }
+
+    pub(crate) fn refine_draft_slice(&mut self, slot: i32, drafts: &mut [i32]) -> DraftOrigin {
+        match <&mut [i32; DSPARK_BLOCK_SIZE]>::try_from(drafts) {
+            Ok(arr) => self.refine_draft(slot, arr),
+            Err(_) => DraftOrigin::DsparkOnly,
+        }
     }
 
     pub(crate) fn observe_round(
@@ -529,20 +541,6 @@ mod tests {
         let origin = dr.refine_draft(1, &mut dspark);
         assert_eq!(origin, DraftOrigin::SuffixOverride);
         assert_eq!(dspark, [101, 102, 103, 104, 105]);
-    }
-
-    #[test]
-    fn a_suffix_match_fills_the_whole_block_of_any_width() {
-        let mut dr = HybridSuffixDrafter::new(true, 1);
-        let prompt = [
-            1, 2, 3, 4, 5, 60, 61, 62, 63, 64, 65, 66, 67, 99, 1, 2, 3, 4, 5,
-        ];
-        dr.seed_slot(0, 1, &prompt, &[]);
-        for width in [3usize, 5, 7] {
-            let mut drafts = vec![0; width];
-            assert_eq!(dr.refine_draft(0, &mut drafts), DraftOrigin::SuffixOverride);
-            assert_eq!(drafts, prompt[5..5 + width]);
-        }
     }
 
     #[test]
