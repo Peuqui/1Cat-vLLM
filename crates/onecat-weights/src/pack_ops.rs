@@ -31,6 +31,7 @@ pub const HF_AUX_FILES: &[&str] = &[
     "chat_template.jinja",
     "added_tokens.json",
     "preprocessor_config.json",
+    "processor_config.json",
     "README.md",
     "LICENSE.md",
 ];
