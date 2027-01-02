@@ -14,11 +14,12 @@ use onecat_sys::{Comm, Session, check, ffi};
 use crate::mem::{DeviceMutPtr, DevicePtr};
 
 pub use onecat_sys::ffi::{
-    OnecatMoeActivation, OnecatMoeDenseDesc, OnecatMoeDenseSoftcapDesc,
-    OnecatMoeFp8Qpn8GuRepackDesc, OnecatMoeFp8Qpn8GuSharedDesc, OnecatMoeMxfp4LatentDesc,
-    OnecatMoeMxfp4QpnGuForwardDesc, OnecatMoeMxfp4QpnGuRepackDesc, OnecatMoeNvfp4GroupedDesc,
-    OnecatMoeNvfp4PrepackDesc, OnecatMoeNvfp4SoftcapDesc, OnecatMoeRouterCoopPlanDesc,
-    OnecatMoeSkinnyNvfp4W2Desc, OnecatMoeSkinnyNvfp4W13Desc, OnecatMoeTrellisPrepackDesc,
+    ONECAT_LATENT_TICKETS_BYTES, OnecatMoeActivation, OnecatMoeDenseDesc,
+    OnecatMoeDenseSoftcapDesc, OnecatMoeFp8Qpn8GuRepackDesc, OnecatMoeFp8Qpn8GuSharedDesc,
+    OnecatMoeMxfp4LatentDesc, OnecatMoeMxfp4QpnGuForwardDesc, OnecatMoeMxfp4QpnGuRepackDesc,
+    OnecatMoeNvfp4GroupedDesc, OnecatMoeNvfp4PrepackDesc, OnecatMoeNvfp4SoftcapDesc,
+    OnecatMoeRouterCoopPlanDesc, OnecatMoeSkinnyNvfp4W2Desc, OnecatMoeSkinnyNvfp4W13Desc,
+    OnecatMoeTrellisPrepackDesc,
 };
 
 // ============================================================================
