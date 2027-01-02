@@ -28,12 +28,9 @@ use crate::source::{SourceFormat, WeightSource};
 mod detect;
 mod pack;
 
-use detect::{
-    build_hf_spec, dispatch_specialized_family, is_reusable, validate_shard_embed_support,
-};
+use detect::{build_hf_spec, dispatch_specialized_family, is_reusable, validate_pack_options};
 use pack::{create_hf_writer, emit_hf_replicated_phase, emit_hf_sharded_phase, pack_hf_rank};
 
-/// Extended options for pure-Rust HuggingFace Safetensors -> `.1cw` packing across all families.
 #[derive(Debug, Clone)]
 pub struct HfPackOptions {
     pub tp_size: usize,
@@ -43,12 +40,11 @@ pub struct HfPackOptions {
     pub dflash2_dir: Option<PathBuf>,
     pub dspark_dir: Option<PathBuf>,
     pub embed_from: Option<PathBuf>,
-    /// llama.cpp `mmproj-*.gguf` vision projector packed with a GGUF backbone.
     pub mmproj: Option<PathBuf>,
     pub prepack_qpn2: bool,
     pub dedup_replicated: bool,
-    /// Shard `embed_tokens.weight` as `[V/tp, H]` across TP ranks (Mistral 5 / Qwen4-MoE, TP>1).
     pub shard_embed_tokens: bool,
+    pub quant_int8_qpn8: bool,
 }
 
 impl Default for HfPackOptions {
@@ -65,6 +61,7 @@ impl Default for HfPackOptions {
             prepack_qpn2: false,
             dedup_replicated: true,
             shard_embed_tokens: false,
+            quant_int8_qpn8: false,
         }
     }
 }
@@ -161,7 +158,7 @@ pub fn resolve_or_prepare_pack_dir_with_options(
     } else {
         model_path
     };
-    validate_shard_embed_support(cfg_dir, fmt, opts)?;
+    validate_pack_options(cfg_dir, fmt, opts)?;
     let base_tag = match fmt {
         SourceFormat::Safetensors if detect_wna16_config(cfg_dir)?.is_some() => "auto_v21_wna16",
         SourceFormat::Safetensors => "auto_v2_st",
@@ -268,7 +265,7 @@ pub fn pack_hf_safetensors_with_options(
     } else {
         model_path
     };
-    validate_shard_embed_support(cfg_dir, SourceFormat::Safetensors, opts)?;
+    validate_pack_options(cfg_dir, SourceFormat::Safetensors, opts)?;
 
     // Route specialized MoE / MLA families (Qwen4-MoE, DeepSeek-V4.1, DSpark5) first.
     if let Some(routed) = dispatch_specialized_family(cfg_dir, out_dir, opts)? {
