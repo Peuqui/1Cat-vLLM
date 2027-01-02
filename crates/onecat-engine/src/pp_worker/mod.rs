@@ -44,6 +44,7 @@ mod stage_transport_tests;
 mod stage_worker;
 mod stage_worker_init;
 mod step_multi;
+pub(crate) mod suffix_draft;
 mod verify_policy;
 mod wire;
 mod wire_codec;
@@ -86,6 +87,7 @@ pub(crate) use self::cluster_boot::SchedulerLimits;
 pub(crate) use self::coordinator::sim_tests::cluster_failure_tests::coordinator_with_a_middle_stage;
 pub(crate) use self::coordinator::{PpClusterGeometry, PpCoordinator};
 pub use self::pd_ctrl::{PdClusterTransferReport, PdClusterTransport};
+pub use self::suffix_draft::HybridSuffixStats;
 #[allow(unused_imports)]
 pub(crate) use self::wire::{PpStepResult, PpStepWire, PrefixControlDelta, widest_draft_count};
 
