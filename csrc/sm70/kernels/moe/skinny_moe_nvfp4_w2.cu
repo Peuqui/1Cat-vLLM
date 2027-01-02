@@ -14,6 +14,7 @@
 #include "skinny_moe_nvfp4_plan.cuh"
 #include "skinny_moe_nvfp4_split.cuh"
 #include "skinny_moe_nvfp4_s6.cuh"
+#include "runtime/row_invariant.hpp"
 
 extern "C" OnecatStatus onecat_p2p_ll_get_bufs(void* handle, void* out_bufs);
 
@@ -976,6 +977,11 @@ OnecatStatus onecat_moe_nvfp4_grouped_forward(
        d->activation != ONECAT_MOE_ACT_GEGLU)) {
     onecat::detail::set_last_error("nvfp4_grouped: invalid args");
     return ONECAT_ERR_INVALID_ARG;
+  }
+  if (d->row_invariant) {
+    const OnecatStatus served =
+        onecat::detail::check_row_invariant_moe("nvfp4_grouped", *d);
+    if (served != ONECAT_OK) return served;
   }
   // Planes are read by the V100 VEC4 kernels of both
   // paths (skinny and prefill) for the sizes whose layout they have; anything else

@@ -480,6 +480,19 @@ typedef struct OnecatMoeNvfp4GroupedDesc {
   float swiglu_limit;             // <= 0 disables clamp
   OnecatQuantLayout layout;       // NVFP4_RAW or NVFP4_QPN2
   bool vec4_interleaved;          // true = VEC4 QPN2 layout for W13 & W2
+  bool row_invariant;             // A row has the same bytes at 1 to 8 tokens, so
+                                  // that a decode step and the rows of a verify
+                                  // step agree. Needs NVFP4_QPN2, 1 to 8 tokens,
+                                  // top_k <= 8, hidden_size and intermediate_size
+                                  // multiples of 256, hidden_states, codes,
+                                  // shared_out, output and workspace on 16
+                                  // bytes, scale planes on 16 and the FP8 raster
+                                  // on 4, the workspace named by
+                                  // onecat_moe_nvfp4_grouped_workspace_bytes, and
+                                  // Volta or Turing; any other call fails
+                                  // (num_tokens = 0 excepted). Without it the
+                                  // kernels, and with them the bytes, may depend
+                                  // on num_tokens.
   const float* per_expert_scale;  // Optional [num_experts] FP32 (NULL => 1.0f)
   OnecatMoeActivation activation; // 0 = SwiGLU, 1 = GeGLU (gelu_tanh)
   int32_t scale_format;           // ONECAT_NVFP4_SCALES_* of w13_scales and w2_scales
