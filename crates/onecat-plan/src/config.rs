@@ -8,6 +8,7 @@ use anyhow::Result;
 use onecat_ops::{DeviceInfo, OnecatKvCodec};
 use serde::{Deserialize, Serialize};
 
+use crate::model_config::ModelFamily;
 use crate::stage_layout::StageLayout;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,9 +308,18 @@ impl EngineConfig {
         self.stage_layout.split_cards(all).ok()
     }
 
+    /// True when the stage planner sizes this run: a pipeline of a family that is not looped (a
+    /// looped one, GLM-5.4, budgets its stages from its own config). Such a plan is computed from the
+    /// cards' total VRAM (`total * gpu_memory_util`), not from what happens to be free in the
+    /// process that plans; each stage checks before loading that its own cards have free what it
+    /// cannot run without.
+    pub(crate) fn plans_by_stage(&self, family: ModelFamily) -> bool {
+        self.pp_size() > 1 && !family.uses_looped_pp()
+    }
+
     /// The cards this process's pipeline stage runs on: its own stage's entries when the list
-    /// covers all stages, the whole list otherwise. A process plans its memory from these cards
-    /// only; the layer split depends only on the number of stages.
+    /// covers all stages, the whole list otherwise. Free memory is measured on these cards only;
+    /// the layer split depends only on the number of stages.
     pub fn stage_devices(&self) -> Vec<i32> {
         let all = self.resolved_devices();
         match self.stage_groups(&all) {

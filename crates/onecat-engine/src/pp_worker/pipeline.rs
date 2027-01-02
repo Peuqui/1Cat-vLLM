@@ -378,7 +378,7 @@ impl PpCoordinator {
     }
 
     /// Observes a completed verify round for `slot`, appends its accepted tokens to the
-    /// Stage-0 suffix index, and refines the next draft block when hybrid suffix hits.
+    /// Stage-0 suffix index, and refines the next draft when hybrid suffix hits.
     pub(super) fn finalize_verify_seq_drafts(
         &mut self,
         slot: i32,
@@ -400,10 +400,10 @@ impl PpCoordinator {
             self.suffix_drafter
                 .append_at(slot, (anchor_pos as usize) + 1, acc_slice);
         }
-        raw_drafts.map(|block| {
-            let mut drafts = block.to_vec();
-            let origin = self.suffix_drafter.refine_draft(slot, &mut drafts);
-            (drafts, origin)
+        raw_drafts.map(|raw| {
+            let mut d = raw.to_vec();
+            let origin = self.suffix_drafter.refine_draft_slice(slot, &mut d);
+            (d, origin)
         })
     }
 

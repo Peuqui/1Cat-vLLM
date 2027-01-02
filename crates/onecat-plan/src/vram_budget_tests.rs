@@ -5,13 +5,13 @@
 
 use crate::plan::{resolve_on_volta, resolve_on_volta_with};
 use std::fs;
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use onecat_ops::DeviceInfo;
 use serde_json::json;
 
 use crate::QsaIndexMode;
+use crate::test_pack::write_fake_onecw;
 use crate::{
     DEFAULT_AUTO_MAX_CONCURRENCY, EngineConfig, KvCodecKind, ModelConfig, SM70ExecutionPlan,
     format_tight_capacity_warning,
@@ -59,48 +59,6 @@ fn v100_16gb(n: usize) -> Vec<DeviceInfo> {
             name: "Tesla V100-SXM2-16GB".to_string(),
         })
         .collect()
-}
-
-fn write_fake_onecw(pack_dir: &Path, arena_bytes: u64, tensors: &[(&str, &str, &str)]) {
-    fs::create_dir_all(pack_dir).unwrap();
-    let tensor_json: Vec<_> = tensors
-        .iter()
-        .map(|(name, dtype, layout)| {
-            json!({
-                "name": name,
-                "offset": 0,
-                "nbytes": 256,
-                "dtype": dtype,
-                "layout": layout,
-                "shape": [1]
-            })
-        })
-        .collect();
-    let manifest = serde_json::to_vec(&json!({
-        "format": "1cw_v1",
-        "model_arch": "qwen4_moe",
-        "rank": 0,
-        "world_size": 4,
-        "tp_size": 4,
-        "pp_size": 1,
-        "arena_bytes": arena_bytes,
-        "data_bytes": 0,
-        "tensors": tensor_json
-    }))
-    .unwrap();
-    let mut hdr = [0u8; 80];
-    hdr[0..8].copy_from_slice(b"1CW00001");
-    hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
-    hdr[12..16].copy_from_slice(&80u32.to_le_bytes());
-    hdr[16..24].copy_from_slice(&80u64.to_le_bytes());
-    hdr[24..32].copy_from_slice(&(manifest.len() as u64).to_le_bytes());
-    let data_off = (80u64 + manifest.len() as u64).next_multiple_of(4096);
-    hdr[32..40].copy_from_slice(&data_off.to_le_bytes());
-    let mut buf = Vec::with_capacity(data_off as usize);
-    buf.extend_from_slice(&hdr);
-    buf.extend_from_slice(&manifest);
-    buf.resize(data_off as usize, 0);
-    fs::write(pack_dir.join("rank0.1cw"), buf).unwrap();
 }
 
 fn flash_next_model_cfg() -> ModelConfig {
@@ -227,6 +185,7 @@ fn rsi_0094_flash_next_auto_concurrency_matches_exact_arena_and_preserves_overri
     let arena_bytes = 23_821_057_280u64;
     write_fake_onecw(
         &tmp,
+        (4, 1, 0),
         arena_bytes,
         &[
             ("hyper_connection_mixer.hc_norm.weight", "fp16", "row_major"),
@@ -795,4 +754,26 @@ fn sharded_index_needs_a_qsa_model() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("QSA indexer"), "{err}");
+}
+
+/// Without a pipeline a requested context above the 1,048,576 tokens of the automatic ceiling gets
+/// its own RoPE table, as long as the pool holds it.
+#[test]
+fn a_requested_context_above_the_automatic_ceiling_sizes_the_table() {
+    let mut hw = v100_ecc_on_32gb(8);
+    for card in &mut hw {
+        card.total_vram_bytes = 512 * GIB;
+        card.free_vram_bytes = Some(511 * GIB);
+    }
+    let workspace = |max_context| {
+        let config = EngineConfig {
+            stage_layout: crate::StageLayout::uniform(8, 1).unwrap(),
+            max_context,
+            ..EngineConfig::default()
+        };
+        let model = crate::fixtures::deepseek_config().unwrap();
+        let plan = resolve_on_volta(&config, &hw, &model).unwrap();
+        plan.vram.activation_workspace_bytes
+    };
+    assert!(workspace(2_000_000) > workspace(1_048_576));
 }

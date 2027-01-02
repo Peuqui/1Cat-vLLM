@@ -70,6 +70,8 @@ pub(super) enum PpStageRunner {
     LoopedPp(Box<dyn LoopedPpStage>),
 }
 
+/// Loads and captures one rank's stage runner. A looped stage takes `pp_send_comm` at once; a stage
+/// driven through `PipelineStage` leaves it with the caller, who attaches it after the init.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn init_pp_stage_runner(
     rank: usize,
@@ -77,7 +79,7 @@ pub(super) fn init_pp_stage_runner(
     sess: &Session,
     tp_comm: Option<&Comm>,
     dcp_comm: Option<Comm>,
-    pp_send_comm: Option<Comm>,
+    pp_send_comm: &mut Option<Comm>,
     pp_loop_comm: Option<Comm>,
     config: &EngineConfig,
     draft_dir: Option<&std::path::Path>,
@@ -99,7 +101,7 @@ pub(super) fn init_pp_stage_runner(
             sess,
             tp_comm,
             dcp_comm,
-            pp_send_comm,
+            pp_send_comm.take(),
             pp_loop_comm,
             config,
             model_cfg,
@@ -117,7 +119,6 @@ pub(super) fn init_pp_stage_runner(
                 sess,
                 tp_comm,
                 dcp_comm,
-                pp_send_comm,
                 config,
                 draft_dir,
                 model_cfg,

@@ -78,6 +78,8 @@ use parking_lot::Mutex;
 use tracing::{error, info, warn};
 
 #[cfg(test)]
+pub(crate) use self::cluster_boot::SchedulerLimits;
+#[cfg(test)]
 pub(crate) use self::coordinator::sim_tests::cluster_failure_tests::coordinator_with_a_middle_stage;
 pub(crate) use self::coordinator::{PpClusterGeometry, PpCoordinator};
 pub use self::pd_ctrl::{PdClusterTransferReport, PdClusterTransport};
