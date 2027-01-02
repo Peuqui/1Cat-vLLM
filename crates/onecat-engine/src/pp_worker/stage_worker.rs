@@ -14,7 +14,7 @@ use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, Event, ONECAT_NCCL_ID_BYTES, PinnedBuf, Session, Stream,
     stream_sync,
 };
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, locate_dspark_sidecar};
+use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, locate_dspark_dir};
 use onecat_weights::{LoadTimings, SharedHostTensors, WeightArena};
 use tracing::{error, info};
 
@@ -210,7 +210,7 @@ impl LocalPpStagePool {
         )?;
         // All TP ranks must agree on the same sidecar before entering collectives.
         let draft_dir = if config.mtp_steps > 0 && config.pp_stage() + 1 == config.pp_size() {
-            locate_dspark_sidecar(&config.pack_dir, plan.embed_on_host)
+            locate_dspark_dir(&config.pack_dir, plan.embed_on_host)
         } else {
             None
         };
