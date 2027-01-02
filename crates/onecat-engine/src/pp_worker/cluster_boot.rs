@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::thread;
 
 use anyhow::{Context, Result, bail, ensure};
-use onecat_plan::{PpStagePlan, SM70ExecutionPlan};
+use onecat_plan::{PpStagePlan, SM70ExecutionPlan, StageLayout};
 use tracing::info;
 
 use super::wire::{StageReadyReport, TAG_STAGE_READY, read_frame};
@@ -87,6 +87,28 @@ fn check_layer_cover(
         held.get(last).cloned().unwrap_or_default(),
         plan_of(last)
     );
+    Ok(())
+}
+
+/// Checks a downstream stage's HELLO against the layout this process plans with: the stage must
+/// be one of the layout's downstream stages and report that stage's width and the same stage count.
+pub(super) fn check_peer_hello(
+    layout: &StageLayout,
+    peer_stage: usize,
+    peer_tp: usize,
+    peer_pp: usize,
+) -> Result<()> {
+    let pp_size = layout.num_stages();
+    if peer_stage == 0 || peer_stage >= pp_size || peer_pp != pp_size {
+        bail!(
+            "stage={peer_stage} pp={peer_pp} (expected 1..{} / {pp_size})",
+            pp_size - 1
+        );
+    }
+    let expected = layout.width(peer_stage)?;
+    if peer_tp != expected {
+        bail!("TP mismatch from stage {peer_stage}: got tp={peer_tp}, expected {expected}");
+    }
     Ok(())
 }
 
@@ -446,5 +468,29 @@ mod tests {
         let report =
             build_stage_ready_report(&[rank(0), rank(1)], &pp_plan(PdRole::Colocated), 0.0);
         assert_eq!(report.layers, 10..24);
+    }
+
+    #[test]
+    fn a_peer_must_report_the_width_of_its_own_stage() {
+        let layout = StageLayout::parse("1,2,2").unwrap();
+        check_peer_hello(&layout, 1, 2, 3).unwrap();
+        check_peer_hello(&layout, 2, 2, 3).unwrap();
+        let err = check_peer_hello(&layout, 2, 1, 3).unwrap_err().to_string();
+        assert!(
+            err.contains("stage 2") && err.contains("got tp=1, expected 2"),
+            "{err}"
+        );
+        // Equal stages keep the check they always had: every peer reports the one width.
+        let uniform = StageLayout::uniform(1, 3).unwrap();
+        check_peer_hello(&uniform, 2, 1, 3).unwrap();
+        assert!(check_peer_hello(&uniform, 1, 2, 3).is_err());
+    }
+
+    #[test]
+    fn a_peer_outside_the_layout_or_with_another_stage_count_is_rejected() {
+        let layout = StageLayout::parse("1,2,2").unwrap();
+        assert!(check_peer_hello(&layout, 0, 1, 3).is_err());
+        assert!(check_peer_hello(&layout, 3, 2, 3).is_err());
+        assert!(check_peer_hello(&layout, 1, 2, 4).is_err());
     }
 }
