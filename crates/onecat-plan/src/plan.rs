@@ -268,33 +268,67 @@ impl SM70ExecutionPlan {
         // 3. Validate model head & FFN sharding divisibility for the width of every stage
         check_stage_widths(config, model_cfg)?;
 
+        let pack_dir = if config.pack_dir.as_os_str().is_empty() {
+            model_cfg.sources.pack_dir.as_path()
+        } else {
+            config.pack_dir.as_path()
+        };
+        let pack_probe = crate::accel::probe_onecw_pack(pack_dir);
+        if pack_probe.is_some_and(|p| p.has_int8_qpn8) {
+            let own_all_sm70 = selected_hw
+                .iter()
+                .filter(|info| own_cards.contains(&info.device_id))
+                .all(|info| info.sm_major == 7 && info.sm_minor == 0);
+            let backend_is_sm70 = backend.min_sm == 70 && backend.max_sm == 70;
+            if target_arch != Some(crate::backend::ArchBackend::Sm70)
+                || !own_all_sm70
+                || !backend_is_sm70
+            {
+                let got_sm = if is_non_sm {
+                    "non-SM".to_string()
+                } else {
+                    format!("SM{}{}", first.sm_major, first.sm_minor)
+                };
+                bail!(
+                    "INT8-QPN8 .1cw packs use SM70 Volta layout (biased +128, swizzled, 128x \
+                     scales) and require SM70 (V100) GPUs with lib1cat_sm70.so \
+                     (got {got_sm}, backend {})",
+                    backend.backend_lib
+                );
+            }
+        }
+
         // 4. Deterministic capability-family kernel selection
-        let gemm_kernel = match model_cfg.quant_scheme {
-            QuantScheme::Nvfp4 => {
-                if config.repack_qpn2_on_load {
-                    "sm70_nvfp4_qpn2_decode + cublaslt_fp16_prefill"
-                } else {
-                    "sm70_nvfp4_raw_decode + cublaslt_fp16_prefill"
+        let gemm_kernel = if pack_probe.is_some_and(|p| p.has_int8_qpn8) {
+            "sm70_int8_qpn8_hmma"
+        } else {
+            match model_cfg.quant_scheme {
+                QuantScheme::Nvfp4 => {
+                    if config.repack_qpn2_on_load {
+                        "sm70_nvfp4_qpn2_decode + cublaslt_fp16_prefill"
+                    } else {
+                        "sm70_nvfp4_raw_decode + cublaslt_fp16_prefill"
+                    }
                 }
-            }
-            QuantScheme::Fp8Block => "sm70_fp8_qpn8_decode + cublaslt_fp16_prefill",
-            QuantScheme::Mxfp4 => "sm70_mxfp4_v41_decode + cublaslt_fp16_prefill",
-            QuantScheme::Awq | QuantScheme::Gptq | QuantScheme::W4A16 => {
-                if config.repack_qpn2_on_load {
-                    "sm70_wna16_u4_qpn_decode + cublaslt_fp16_prefill"
-                } else {
-                    "sm70_wna16_u4_rowmajor_decode + cublaslt_fp16_prefill"
+                QuantScheme::Fp8Block => "sm70_fp8_qpn8_decode + cublaslt_fp16_prefill",
+                QuantScheme::Mxfp4 => "sm70_mxfp4_v41_decode + cublaslt_fp16_prefill",
+                QuantScheme::Awq | QuantScheme::Gptq | QuantScheme::W4A16 => {
+                    if config.repack_qpn2_on_load {
+                        "sm70_wna16_u4_qpn_decode + cublaslt_fp16_prefill"
+                    } else {
+                        "sm70_wna16_u4_rowmajor_decode + cublaslt_fp16_prefill"
+                    }
                 }
-            }
-            QuantScheme::W8A16 => {
-                if config.repack_qpn2_on_load {
-                    "sm70_wna16_u8_qpn_decode + cublaslt_fp16_prefill"
-                } else {
-                    "sm70_wna16_u8_rowmajor_decode + cublaslt_fp16_prefill"
+                QuantScheme::W8A16 => {
+                    if config.repack_qpn2_on_load {
+                        "sm70_wna16_u8_qpn_decode + cublaslt_fp16_prefill"
+                    } else {
+                        "sm70_wna16_u8_rowmajor_decode + cublaslt_fp16_prefill"
+                    }
                 }
+                QuantScheme::GgufNative => "sm70_gguf_dp4a_decode + cublaslt_fp16_prefill",
+                QuantScheme::Fp16 => "cublas_fp16_fp32acc",
             }
-            QuantScheme::GgufNative => "sm70_gguf_dp4a_decode + cublaslt_fp16_prefill",
-            QuantScheme::Fp16 => "cublas_fp16_fp32acc",
         };
         if matches!(
             model_cfg.family,
@@ -337,13 +371,8 @@ impl SM70ExecutionPlan {
                  (repack without --dflash2-dir)"
             );
         }
-        let pack_dir = if config.pack_dir.as_os_str().is_empty() {
-            &model_cfg.sources.pack_dir
-        } else {
-            &config.pack_dir
-        };
         model_cfg.check_qsa_index(
-            crate::accel::probe_onecw_pack(pack_dir),
+            pack_probe,
             scheduler.qsa_index,
             config.tp_size(),
             config.block_size,
@@ -532,12 +561,6 @@ impl SM70ExecutionPlan {
         }
         let spec_dynamic =
             accel.spec.active && spec_dynamic_active(config, model_cfg, accel.spec_draft_steps);
-        let pack_dir = if !config.pack_dir.as_os_str().is_empty() {
-            config.pack_dir.as_path()
-        } else {
-            model_cfg.sources.pack_dir.as_path()
-        };
-        let pack_probe = crate::accel::probe_onecw_pack(pack_dir);
         let host_kv = resolve_host_kv_plan(
             model_cfg,
             hicache_cpu_gb,
