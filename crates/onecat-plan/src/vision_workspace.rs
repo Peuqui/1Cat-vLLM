@@ -257,6 +257,7 @@ impl VisionWorkspaceCapacity {
     pub fn glm_from_dirs(config: &Value, model_dir: &Path, pack_dir: &Path) -> Result<Self> {
         let path = [model_dir, pack_dir]
             .iter()
+            .filter(|dir| !dir.as_os_str().is_empty())
             .map(|dir| dir.join("processor_config.json"))
             .find(|path| path.is_file())
             .with_context(|| {
