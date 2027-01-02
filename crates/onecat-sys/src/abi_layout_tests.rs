@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Automated C<->Rust ABI Layout Verification.
-// Queries `onecat_abi_layout_table` from `lib1cat_sm70.so` and asserts exact
+// Queries `onecat_abi_layout_table` from the backend library and asserts exact
 // equality against Rust's `size_of::<T>()` and `offset_of!(T, field)`
 // for every `Onecat*Desc` struct and every field.
 
@@ -8475,6 +8475,81 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatHcPeerUpMixDesc",
         Some("out_rows"),
         offset_of!(ffi::OnecatHcPeerUpMixDesc, out_rows),
+    ),
+    (
+        "OnecatHcPeerExchangeDesc",
+        None,
+        size_of::<ffi::OnecatHcPeerExchangeDesc>(),
+    ),
+    (
+        "OnecatHcPeerExchangeDesc",
+        Some("partial"),
+        offset_of!(ffi::OnecatHcPeerExchangeDesc, partial),
+    ),
+    (
+        "OnecatHcPeerExchangeDesc",
+        Some("x_hyper"),
+        offset_of!(ffi::OnecatHcPeerExchangeDesc, x_hyper),
+    ),
+    (
+        "OnecatHcPeerExchangeDesc",
+        Some("inj_logits"),
+        offset_of!(ffi::OnecatHcPeerExchangeDesc, inj_logits),
+    ),
+    (
+        "OnecatHcPeerExchangeDesc",
+        Some("norm_w"),
+        offset_of!(ffi::OnecatHcPeerExchangeDesc, norm_w),
+    ),
+    (
+        "OnecatHcPeerExchangeDesc",
+        Some("w_down"),
+        offset_of!(ffi::OnecatHcPeerExchangeDesc, w_down),
+    ),
+    (
+        "OnecatHcPeerExchangeDesc",
+        Some("w_up"),
+        offset_of!(ffi::OnecatHcPeerExchangeDesc, w_up),
+    ),
+    (
+        "OnecatHcPeerExchangeDesc",
+        Some("w_inj"),
+        offset_of!(ffi::OnecatHcPeerExchangeDesc, w_inj),
+    ),
+    (
+        "OnecatHcPeerExchangeDesc",
+        Some("workspace"),
+        offset_of!(ffi::OnecatHcPeerExchangeDesc, workspace),
+    ),
+    (
+        "OnecatHcPeerExchangeDesc",
+        Some("workspace_bytes"),
+        offset_of!(ffi::OnecatHcPeerExchangeDesc, workspace_bytes),
+    ),
+    (
+        "OnecatHcPeerExchangeDesc",
+        Some("valid_rows"),
+        offset_of!(ffi::OnecatHcPeerExchangeDesc, valid_rows),
+    ),
+    (
+        "OnecatHcPeerExchangeDesc",
+        Some("stride_rows"),
+        offset_of!(ffi::OnecatHcPeerExchangeDesc, stride_rows),
+    ),
+    (
+        "OnecatHcPeerExchangeDesc",
+        Some("local_rows"),
+        offset_of!(ffi::OnecatHcPeerExchangeDesc, local_rows),
+    ),
+    (
+        "OnecatHcPeerExchangeDesc",
+        Some("eps"),
+        offset_of!(ffi::OnecatHcPeerExchangeDesc, eps),
+    ),
+    (
+        "OnecatHcPeerExchangeDesc",
+        Some("per_branch_weight"),
+        offset_of!(ffi::OnecatHcPeerExchangeDesc, per_branch_weight),
     ),
     (
         "OnecatSconvResidualDesc",
