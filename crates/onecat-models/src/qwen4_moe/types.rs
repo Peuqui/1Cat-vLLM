@@ -47,6 +47,7 @@ pub(super) struct HcWeights {
 /// `prepare_batch_embeddings` can mutably borrow `pinned_ring` while reading `table`.
 pub(super) struct PleTable {
     pub(super) mmap: Arc<MmapReadOnly>,
+    pub(super) rowcache: Option<Arc<onecat_ops::HostRowCache>>,
     pub(super) num_rows: usize,
     pub(super) row_dim: usize,
     pub(super) eos_token_id: i64,
