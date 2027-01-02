@@ -88,6 +88,11 @@ impl SpecRuntime {
         &self.profile
     }
 
+    /// Whether this speculator picks verify widths from batch breakpoints (not per sequence).
+    pub(super) fn uses_batch_breakpoints(&self) -> bool {
+        matches!(self.profile.widths(), VerifyWidths::BatchBreakpoints { .. })
+    }
+
     /// The policy ids of the sequences in the state slots `slots`. A round over a sequence without
     /// a state slot is a wiring error: it is reported here, before the round changes any state.
     pub(super) fn slot_ids(slots: &[i32]) -> Result<Vec<u64>> {
