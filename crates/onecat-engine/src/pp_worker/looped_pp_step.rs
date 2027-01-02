@@ -27,14 +27,13 @@ use super::adaptive_verify::verify_graph_key;
 use super::ib_gate::PpIbSendGateShared;
 use super::ib_ring::PpIbRecvShared;
 use super::looped_pp_async::LoopedRecvPlanBus;
+use super::reply_collector::StageRankReply;
 use super::stage_dispatch::{InitTraitStage, TraitStageStep};
 use super::stage_step_pack::filter_output_slot_tokens;
 use super::stage_step_spec::{
     preinit_sparse_state_tls, record_output_tokens_tls, run_standard_sample,
 };
-use super::stage_worker::{
-    PinnedI32Buf, StageAsyncState, StageRankInit, StageRankReply, StageSamplerBufs,
-};
+use super::stage_worker::{PinnedI32Buf, StageAsyncState, StageRankInit, StageSamplerBufs};
 use super::stage_worker_init::reset_graph_abort;
 use super::wire::{PpStepWire, PpWireFrame, StageStepReply};
 

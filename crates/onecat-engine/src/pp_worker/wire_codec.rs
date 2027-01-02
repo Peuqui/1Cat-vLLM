@@ -317,7 +317,7 @@ pub(crate) enum PrefixControlDelta {
     ReleaseSeq {
         seq_id: u64,
     },
-    /// Clears Stage-3 per-slot penalty history when a slot finishes, cancels, or is preempted.
+    /// Clears the last stage's per-slot penalty history when a slot finishes, cancels, or is preempted.
     ReleaseSlot {
         slot: i32,
     },
@@ -417,7 +417,7 @@ pub(super) struct PpWireFrame {
 }
 
 impl PpWireFrame {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn encode(&self) -> Vec<u8> {
         self.encode_with_bt_deltas(None)
     }
@@ -497,7 +497,7 @@ impl PpWireFrame {
         w.buf
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn decode(buf: &[u8]) -> Result<Self> {
         Self::decode_with_bt_deltas(buf).map(|(frame, _)| frame)
     }
@@ -684,11 +684,6 @@ impl PartialEq for StageStepReply {
 }
 
 impl StageStepReply {
-    #[allow(dead_code)]
-    pub(super) fn encode(&self) -> Vec<u8> {
-        self.encode_tagged(0)
-    }
-
     pub(super) fn encode_tagged(&self, micro_batch_id: u32) -> Vec<u8> {
         match self {
             Self::Empty => {
@@ -744,8 +739,13 @@ impl StageStepReply {
         }
     }
 
-    pub(super) fn decode(buf: &[u8]) -> Result<Self> {
-        Self::decode_tagged(buf).map(|(_, reply)| reply)
+    /// The frame of a stage that failed; it belongs to no micro-batch.
+    pub(super) fn encode_error(message: &str) -> Vec<u8> {
+        let mut w = WireWriter::with_capacity(8 + message.len());
+        w.u8(REPLY_STATUS_ERR);
+        w.u32(message.len() as u32);
+        w.buf.extend_from_slice(message.as_bytes());
+        w.buf
     }
 
     pub(super) fn decode_tagged(buf: &[u8]) -> Result<(u32, Self)> {
@@ -755,7 +755,7 @@ impl StageStepReply {
             let err_len = r.u32()? as usize;
             let err_bytes = r.take(err_len)?;
             let msg = String::from_utf8_lossy(err_bytes);
-            bail!("final PP stage step failed: {msg}");
+            bail!("PP stage step failed: {msg}");
         }
         let micro_batch_id = r.u32()?;
         let reply = match status {
