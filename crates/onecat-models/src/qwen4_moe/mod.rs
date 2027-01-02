@@ -19,6 +19,7 @@ mod dflash2_weights;
 mod embed;
 mod gdn;
 mod hc;
+mod hc_exchange;
 mod hicache;
 mod kv_budget;
 mod layers;
@@ -96,10 +97,10 @@ pub struct Qwen4MoeRank {
     // Drop `tiered_scratch` BEFORE `shared` so `write_behind_stream.sync()` always completes
     // before `TieredKvShared.host_layers` pinned buffers can be freed.
     pub(super) tiered_scratch: Option<TieredKvLaneScratch>,
+    striped_history: bool,
     shared: Arc<Qwen4Shared>,
     scratch: Qwen4Scratch,
     pub(super) accel: AccelerationProfile,
-
     pub(super) dcp: Option<DcpAttentionState>,
     pub(super) step_io: StepDeviceStaging,
     pub(super) lm_head: UnifiedLmHead,
@@ -118,7 +119,6 @@ pub struct Qwen4MoeRank {
     pub(super) d_rope_positions: DeviceBuffer,
     pub(super) h_rope_positions: Vec<i32>,
     pub(super) has_rope_pos_delta: bool,
-
     pub(super) h_seq_lens_cblocks: Vec<i32>,
     pub(super) h_pad_seq_lens_cb: Vec<i32>,
     pub(super) h_pad_gdn_state_slots: Vec<i32>,
@@ -770,6 +770,7 @@ impl Qwen4MoeRank {
         });
 
         Ok(Self {
+            striped_history: false,
             shared,
             scratch,
             tiered_scratch,

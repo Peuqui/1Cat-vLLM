@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Type-erased rank step of the pipeline stages driven through `PipelineStage`.
 
+use std::sync::Arc;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
@@ -14,15 +15,20 @@ use crate::engine::host_state_slab::HostStateSlab;
 
 use super::ib_gate::PpIbSendGateShared;
 use super::ib_ring::PpIbRecvShared;
+use super::reply_collector::StageRankReply;
 use super::stage_step::execute_pp_rank_step;
 use super::stage_transport::StageTransport;
-use super::stage_worker::{StageAsyncState, StageRankInit, StageRankReply, StageSamplerBufs};
+use super::stage_worker::{StageAsyncState, StageRankInit, StageSamplerBufs};
 use super::stage_worker_init::stage_rank_init;
 use super::wire::PpWireFrame;
+use onecat_weights::SharedHostTensors;
 
 /// One rank's step on a stage driven through [`PipelineStage`], with the model type erased so the
 /// rank worker names no family.
 pub(super) trait TraitStageStep {
+    /// Hands the stage the communicator to the next stage once its init succeeded.
+    fn attach_send_comm(&mut self, send_comm: Option<Comm>);
+
     #[allow(clippy::too_many_arguments)]
     fn execute_step(
         &mut self,
@@ -56,6 +62,10 @@ struct TraitStage<R: PipelineStage> {
 }
 
 impl<R: PipelineStage> TraitStageStep for TraitStage<R> {
+    fn attach_send_comm(&mut self, send_comm: Option<Comm>) {
+        self.transport.attach_send_comm(send_comm);
+    }
+
     fn execute_step(
         &mut self,
         rank: usize,
@@ -121,13 +131,13 @@ pub(super) struct InitTraitStage<'a> {
     pub(super) sess: &'a Session,
     pub(super) tp_comm: Option<&'a Comm>,
     pub(super) dcp_comm: Option<Comm>,
-    pub(super) pp_send_comm: Option<Comm>,
     pub(super) config: &'a EngineConfig,
-    pub(super) dspark_dir: Option<&'a std::path::Path>,
+    pub(super) draft_dir: Option<&'a std::path::Path>,
     pub(super) model_cfg: &'a ModelConfig,
     pub(super) plan: &'a SM70ExecutionPlan,
     pub(super) tp_barrier: &'a Barrier,
     pub(super) graph_abort: &'a AtomicBool,
+    pub(super) host_shared: &'a Arc<SharedHostTensors>,
 }
 
 impl PipelineStageVisitor for InitTraitStage<'_> {
@@ -140,13 +150,13 @@ impl PipelineStageVisitor for InitTraitStage<'_> {
             self.sess,
             self.tp_comm,
             self.dcp_comm,
-            self.pp_send_comm,
             self.config,
-            self.dspark_dir,
+            self.draft_dir,
             self.model_cfg,
             self.plan,
             self.tp_barrier,
             self.graph_abort,
+            self.host_shared,
             build,
         )?;
         let stage = Box::new(TraitStage { transport, runner });

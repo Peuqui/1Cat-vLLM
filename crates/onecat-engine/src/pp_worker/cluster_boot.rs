@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use tracing::info;
 
 use super::wire::{StageReadyReport, TAG_STAGE_READY, read_frame};
+use onecat_plan::SM70ExecutionPlan;
 
 /// The ready reports of the stages from 1 on, in stage order. Loading takes as long as the disk of
 /// a stage needs, so there is no time limit; a stage that ends closes its connection. The first
@@ -75,6 +76,39 @@ fn read_ready_report(peer: &mut TcpStream, stage: usize) -> Result<StageReadyRep
     Ok(report)
 }
 
+/// What the pipeline schedules with: the smallest prefill chunk and concurrency any stage has
+/// sized its step buffers for, and the shortest context any stage has built its tables for.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SchedulerLimits {
+    pub(crate) prefill_chunk: usize,
+    pub(crate) max_concurrency: usize,
+    pub(crate) max_context: usize,
+}
+
+impl SchedulerLimits {
+    /// Sets the limits in the coordinator's plan, from which the scheduler and the API take them.
+    /// A stage has no tables for a position beyond its own context, and its kernels clamp there.
+    /// The short-prompt chunk was checked against the coordinator's own prefill chunk, so it is
+    /// checked again against the agreed one.
+    pub(crate) fn apply(&self, plan: &mut SM70ExecutionPlan) -> Result<()> {
+        plan.prefill_chunk = self.prefill_chunk;
+        plan.max_concurrency = self.max_concurrency;
+        plan.max_context = self.max_context;
+        if let Some(short) = plan.scheduler.short_prompt_chunking {
+            short.validate(plan.prefill_chunk)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn scheduler_limits(reports: &[StageReadyReport]) -> Option<SchedulerLimits> {
+    Some(SchedulerLimits {
+        prefill_chunk: reports.iter().map(|r| r.prefill_chunk).min()?,
+        max_concurrency: reports.iter().map(|r| r.max_concurrency).min()?,
+        max_context: reports.iter().map(|r| r.max_context).min()?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
@@ -99,13 +133,16 @@ mod tests {
             captured_buckets: Vec::new(),
             captured_verify_buckets: Vec::new(),
             captured_verify_shapes: Vec::new(),
-            has_dspark: false,
+            has_draft: false,
             boot_s: 0.0,
             pread_h2d_s: 0.0,
             broadcast_s: 0.0,
             repack_s: 0.0,
             graph_s: 0.0,
             total_file_bytes: 0,
+            prefill_chunk: 0,
+            max_concurrency: 0,
+            max_context: 0,
         }
         .encode()
     }
@@ -145,5 +182,28 @@ mod tests {
         let error = format!("{:#}", result.unwrap_err());
         assert!(error.contains("PP stage 2"), "{error}");
         drop(loading);
+    }
+
+    #[test]
+    fn the_pipeline_schedules_with_the_smallest_step_any_stage_holds() {
+        // Each stage process plans for itself, so chunk, concurrency and context may differ.
+        let stage = |prefill_chunk, max_concurrency, max_context| StageReadyReport {
+            prefill_chunk,
+            max_concurrency,
+            max_context,
+            ..StageReadyReport::decode(&report(1)).unwrap()
+        };
+        let reports = [
+            stage(4096, 8, 1_048_576),
+            stage(2048, 16, 1_048_576),
+            stage(4096, 16, 632_800),
+        ];
+        let smallest = SchedulerLimits {
+            prefill_chunk: 2048,
+            max_concurrency: 8,
+            max_context: 632_800,
+        };
+        assert_eq!(scheduler_limits(&reports), Some(smallest));
+        assert_eq!(scheduler_limits(&[]), None);
     }
 }

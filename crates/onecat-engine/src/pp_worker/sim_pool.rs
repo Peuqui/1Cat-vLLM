@@ -5,9 +5,8 @@
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::thread;
 
-use super::{
-    LocalPpStagePool, StageRankCmd, StageRankReply, StageReadyReport, StageReplyCollector,
-};
+use super::{LocalPpStagePool, StageRankCmd, StageReadyReport};
+use crate::pp_worker::reply_collector::{StageRankReply, StageReplyCollector};
 use crate::pp_worker::stage_cmd_bus::StageCmdBus;
 use crate::pp_worker::wire::StageStepReply;
 
@@ -44,6 +43,7 @@ impl LocalPpStagePool {
             next_async_recv_gen: 0,
             threads: vec![rank],
             has_vision_tower: false,
+            spec_profile: None,
             report: StageReadyReport {
                 usable_kv_blocks: 0,
                 usable_gdn_slots: 0,
@@ -53,13 +53,16 @@ impl LocalPpStagePool {
                 captured_buckets: Vec::new(),
                 captured_verify_buckets: Vec::new(),
                 captured_verify_shapes: Vec::new(),
-                has_dspark: true,
+                has_draft: true,
                 boot_s: 0.0,
                 pread_h2d_s: 0.0,
                 broadcast_s: 0.0,
                 repack_s: 0.0,
                 graph_s: 0.0,
                 total_file_bytes: 0,
+                prefill_chunk: 0,
+                max_concurrency: 0,
+                max_context: 0,
             },
         }
     }

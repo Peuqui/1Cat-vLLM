@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use onecat_ops::DeviceInfo;
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 
+use crate::pp_worker::SchedulerLimits;
+
 use super::{
     ResidentKvSummary, SpecGpuTimingSample, SpecGpuTimingSummary, SpecRoundSample,
     SpecSteadySummary, SpecTelemetryStats, percentile_sorted,
@@ -77,7 +79,7 @@ fn mock_qwen4_plan_16gb() -> SM70ExecutionPlan {
         ..EngineConfig::default()
     };
     let hw: Vec<DeviceInfo> = (0..4).map(mock_v100_16gb).collect();
-    SM70ExecutionPlan::resolve(&cfg, &hw, &model).unwrap()
+    SM70ExecutionPlan::resolve_for_arch(onecat_plan::ArchBackend::Sm70, &cfg, &hw, &model).unwrap()
 }
 
 #[test]
@@ -388,4 +390,33 @@ fn rsi_0073_resident_kv_summary_reports_warm_prefix_streams_ceiling() {
     assert_eq!(pure_kv.warm_prefix_streams(), 64);
     assert_eq!(pure_kv.warm_prefix_limited_by(), "configured_max_conc");
     assert!(!pure_kv.summary_line().contains("prefix_gdn_slots"));
+}
+
+#[test]
+fn a_pipeline_plan_takes_the_limits_of_the_tightest_stage() {
+    let mut plan = mock_qwen4_plan_16gb();
+    let limits = SchedulerLimits {
+        prefill_chunk: 1024,
+        max_concurrency: 8,
+        max_context: 65_536,
+    };
+    limits.apply(&mut plan).unwrap();
+    assert_eq!(plan.prefill_chunk, 1024);
+    assert_eq!(plan.max_concurrency, 8);
+    // Below the 131,328 tokens the coordinator planned for itself.
+    assert_eq!(plan.max_context, 65_536);
+}
+
+#[test]
+fn a_short_prompt_chunk_above_the_agreed_prefill_chunk_is_refused() {
+    let mut plan = mock_qwen4_plan_16gb();
+    plan.scheduler.short_prompt_chunking =
+        onecat_plan::ShortPromptChunking::from_flags(Some(2048), Some(4096)).unwrap();
+    let limits = SchedulerLimits {
+        prefill_chunk: 1024,
+        max_concurrency: 8,
+        max_context: 65_536,
+    };
+    let err = limits.apply(&mut plan).unwrap_err().to_string();
+    assert!(err.contains("--short-prompt-chunk 2048"), "{err}");
 }

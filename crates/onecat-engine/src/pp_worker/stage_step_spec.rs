@@ -9,7 +9,6 @@ use std::sync::Barrier;
 
 use anyhow::Result;
 use onecat_models::ModelRunner;
-use onecat_models::deepseek_v41::DSPARK_VERIFY_K;
 use onecat_ops::comm as ops_comm;
 use onecat_ops::spec::{self as ops_spec, OnecatSpecRejectionTopkDesc, OnecatTpMergeSampleDesc};
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatSampleDesc, Session, stream_sync};
@@ -25,7 +24,7 @@ use super::stage_sparse_state::{
 };
 pub(super) use super::stage_sparse_state::{
     preinit_sparse_state_tls, record_output_tokens_tls, record_prompt_tokens_tls,
-    reset_sparse_slots_tls, seed_penalty_slots_tls,
+    reset_sparse_slots_tls, seed_penalty_slots_tls, settle_penalty_rounds_tls,
 };
 use super::stage_step_pack::{
     build_standard_logprobs, build_verify_accepted_logprobs, clamp_masked_verify_counts,
@@ -97,7 +96,8 @@ pub(super) fn run_verify6_sparse_rejection(
     stream: onecat_ops::OnecatStream,
 ) -> Result<VerifySampleOut> {
     let b = step.input.num_seqs as usize;
-    let vk = verify_k.clamp(1, DSPARK_VERIFY_K);
+    // The caller clamps `verify_k` to the verify length of the active profile.
+    let vk = verify_k.max(1);
     let sharded = runner.lm_head_is_sharded();
     let has_pen = step.has_penalties();
     let want_lp = step.requests_logprobs();

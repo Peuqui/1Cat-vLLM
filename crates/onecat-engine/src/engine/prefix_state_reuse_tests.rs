@@ -115,7 +115,13 @@ fn pp_plan(pd_role: PdRole) -> SM70ExecutionPlan {
         stage_layout: onecat_plan::StageLayout::uniform(1, 1).unwrap(),
         ..EngineConfig::default()
     };
-    let mut plan = SM70ExecutionPlan::resolve(&one_gpu, &[device], &qwen2_dense_cfg()).unwrap();
+    let mut plan = SM70ExecutionPlan::resolve_for_arch(
+        onecat_plan::ArchBackend::Sm70,
+        &one_gpu,
+        &[device],
+        &qwen2_dense_cfg(),
+    )
+    .unwrap();
     plan.enable_prefix_cache = true;
     plan.stage_layout = onecat_plan::StageLayout::uniform(plan.tp_size(), 2).unwrap();
     plan.max_concurrency = ACTIVE_STATE_SLOTS;
@@ -197,7 +203,7 @@ impl StatefulModel {
             }
         }
         for op in &step.hicache_evict_ops {
-            if op.l1_block_id < onecat_kv::HICACHE_DROP_GDN_ONLY_L1_BLOCK {
+            if !op.is_drop() && op.l1_block_id != onecat_kv::HICACHE_SKIP_KV_EVICT_L1_BLOCK {
                 self.host_blocks
                     .insert(op.l2_slot_id, (op.l1_block_id, op.block_hash));
             }

@@ -2,7 +2,9 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Single-binary Rust CLI (`onecat doctor | plan | pack | engram | rebalance-pp | audit-ptx | verify | cache | bench | serve | router`).
 
+mod audio_args;
 mod audit_ptx;
+mod backend_card;
 mod bench;
 mod bench_report;
 mod cache_cmd;
@@ -23,7 +25,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::Parser;
 use onecat_engine::OnecatEngine;
-use onecat_plan::{DEFAULT_TP_WIDTH, EngineConfig, KvCodecKind, SM70ExecutionPlan};
+use onecat_ops::query_backend_info;
+use onecat_plan::{DEFAULT_TP_WIDTH, EngineConfig, HostMemory, KvCodecKind, SM70ExecutionPlan};
 use onecat_weights::RebalanceStageRequest;
 use tracing_subscriber::EnvFilter;
 
@@ -59,6 +62,11 @@ async fn main() -> Result<()> {
         Commands::Serve { stage, .. } | Commands::Bench { stage, .. } if stage.is_single_stage()
     ) {
         onecat_ops::ensure_eager_cuda_module_loading();
+    }
+    // Before the first backend call: the first card of this process's pipeline stage selects the
+    // backend library that the ABI check loads.
+    if let Some(card) = cli.command.backend_card()? {
+        onecat_ops::select_backend_card(card)?;
     }
     onecat_ops::verify_abi_version()?;
     match cli.command {
@@ -208,6 +216,7 @@ async fn main() -> Result<()> {
             min_sm_clock,
             mtp_steps,
             hicache_gb,
+            embed_on_host,
             no_spec_dynamic,
             no_prefix_cache,
             no_strict,
@@ -245,14 +254,23 @@ async fn main() -> Result<()> {
                 gpu_memory_util,
                 strict_plan: !no_strict,
                 min_sm_clock_mhz: min_sm_clock.unwrap_or(0),
-                hicache_cpu_gb: hicache_gb,
+                host_memory: HostMemory {
+                    hicache_cpu_gb: hicache_gb,
+                    embed_on_host,
+                },
                 spec_dynamic: !no_spec_dynamic,
                 enable_prefix_cache: !no_prefix_cache,
                 ..defaults
             };
             let hw = SM70ExecutionPlan::probe_devices(&cfg)?;
-            let plan =
-                resolve_preflight_plan_with_scheduler(&pre, cfg, mtp_steps, &hw, sched_policy)?;
+            let plan = resolve_preflight_plan_with_scheduler(
+                &pre,
+                cfg,
+                mtp_steps,
+                &hw,
+                sched_policy,
+                &query_backend_info()?,
+            )?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&plan)?);
             } else {
@@ -284,6 +302,7 @@ async fn main() -> Result<()> {
             prompt,
             mtp_steps,
             hicache_gb,
+            embed_on_host,
             no_spec_dynamic,
             no_prefix_cache,
             no_cudagraph,
@@ -337,13 +356,23 @@ async fn main() -> Result<()> {
                     strict_plan: !no_strict,
                     enable_cudagraph: !no_cudagraph,
                     repack_qpn2_on_load: !no_repack_qpn2,
-                    hicache_cpu_gb: hicache_gb,
+                    host_memory: HostMemory {
+                        hicache_cpu_gb: hicache_gb,
+                        embed_on_host,
+                    },
                     spec_dynamic: !no_spec_dynamic,
                     enable_prefix_cache: !no_prefix_cache,
                     ..defaults.clone()
                 };
                 let hw = SM70ExecutionPlan::probe_devices(&pre_cfg)?;
-                resolve_preflight_plan_with_scheduler(&pre, pre_cfg, mtp_steps, &hw, sched_policy)?;
+                resolve_preflight_plan_with_scheduler(
+                    &pre,
+                    pre_cfg,
+                    mtp_steps,
+                    &hw,
+                    sched_policy,
+                    &query_backend_info()?,
+                )?;
             }
             let (effective_model_dir, resolved_pack, effective_served_name) =
                 resolve_model_and_pack(
@@ -370,7 +399,10 @@ async fn main() -> Result<()> {
                 strict_plan: !no_strict,
                 enable_cudagraph: !no_cudagraph,
                 repack_qpn2_on_load: !no_repack_qpn2,
-                hicache_cpu_gb: hicache_gb,
+                host_memory: HostMemory {
+                    hicache_cpu_gb: hicache_gb,
+                    embed_on_host,
+                },
                 spec_dynamic: !no_spec_dynamic,
                 enable_prefix_cache: !no_prefix_cache,
                 ..defaults
@@ -434,6 +466,7 @@ async fn main() -> Result<()> {
             default_chat_template_kwargs,
             mtp_steps,
             hicache_gb,
+            embed_on_host,
             no_spec_dynamic,
             no_prefix_cache,
             no_cudagraph,
@@ -449,6 +482,7 @@ async fn main() -> Result<()> {
             max_body_mb,
             max_queue_depth,
             request_timeout_s,
+            drain_timeout_s,
             lora,
             pd_prefill,
             pd_min_prompt,
@@ -503,13 +537,23 @@ async fn main() -> Result<()> {
                     enable_cudagraph: !no_cudagraph,
                     min_sm_clock_mhz: min_sm_clock.unwrap_or(0),
                     repack_qpn2_on_load: !no_repack_qpn2,
-                    hicache_cpu_gb: hicache_gb,
+                    host_memory: HostMemory {
+                        hicache_cpu_gb: hicache_gb,
+                        embed_on_host,
+                    },
                     spec_dynamic: !no_spec_dynamic,
                     enable_prefix_cache: !no_prefix_cache,
                     ..defaults.clone()
                 };
                 let hw = SM70ExecutionPlan::probe_devices(&pre_cfg)?;
-                resolve_preflight_plan_with_scheduler(&pre, pre_cfg, mtp_steps, &hw, sched_policy)?;
+                resolve_preflight_plan_with_scheduler(
+                    &pre,
+                    pre_cfg,
+                    mtp_steps,
+                    &hw,
+                    sched_policy,
+                    &query_backend_info()?,
+                )?;
             }
             let (effective_model_dir, resolved_pack, effective_served_name) =
                 resolve_model_and_pack(
@@ -540,7 +584,10 @@ async fn main() -> Result<()> {
                 host: host.clone(),
                 port,
                 repack_qpn2_on_load: !no_repack_qpn2,
-                hicache_cpu_gb: hicache_gb,
+                host_memory: HostMemory {
+                    hicache_cpu_gb: hicache_gb,
+                    embed_on_host,
+                },
                 spec_dynamic: !no_spec_dynamic,
                 enable_prefix_cache: !no_prefix_cache,
                 ..defaults
@@ -594,6 +641,7 @@ async fn main() -> Result<()> {
                 max_body_bytes: max_body_mb.max(1).saturating_mul(1024 * 1024),
                 max_queue_depth: max_queue_depth.max(1),
                 request_timeout_secs: request_timeout_s.max(1),
+                drain_timeout_secs: drain_timeout_s,
                 otel_endpoint: resolved_otel_endpoint,
                 default_max_tokens: default_max_tokens.filter(|&n| n > 0),
                 default_greedy,
@@ -604,7 +652,6 @@ async fn main() -> Result<()> {
                 pd_prefill_peers: pd_prefill,
                 pd_min_prompt_tokens: pd_min_prompt,
                 audio_bridge: audio.into_bridge_config(),
-                ..onecat_serve::ServeOpsConfig::default()
             };
             let reserved_port = reserved_port.context("only stage 0 serves HTTP")?;
             onecat_serve::serve_with_ops(engine, reserved_port, ops_cfg).await

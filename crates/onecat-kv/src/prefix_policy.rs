@@ -80,6 +80,10 @@ pub struct DetachedStateEviction {
     pub turn_end: bool,
     /// The next turn of its conversation has a state of its own.
     pub outdated: bool,
+    /// As [`HybridPrefixEntry::twin`].
+    pub twin: Option<u64>,
+    /// One of the checkpoints inside a long prompt.
+    pub periodic: bool,
 }
 
 /// Snapshot of state-checkpoint tier occupancy, policy settings, and FlashStates eviction metrics.
@@ -117,7 +121,8 @@ pub enum HybridStateKind {
 /// - `Superseded`: Obsolete linear-continuation parent turn snapshots (SGLang
 ///   `--hybrid-cache-checkpoints-level 2` / Issue #20144 semantics): still reusable on retry
 ///   while free slots exist, but reclaimed FIRST under slot pressure before evicting any
-///   `Periodic` or active `Endpoint` checkpoint.
+///   `Periodic` or active `Endpoint` checkpoint. Also the rank of a spare checkpoint, one that
+///   saves few tokens beside another one of its prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckpointTier {
     Endpoint,

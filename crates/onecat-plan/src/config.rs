@@ -8,6 +8,7 @@ use anyhow::Result;
 use onecat_ops::{DeviceInfo, OnecatKvCodec};
 use serde::{Deserialize, Serialize};
 
+use crate::model_config::ModelFamily;
 use crate::stage_layout::StageLayout;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +171,19 @@ fn default_true() -> bool {
     true
 }
 
+/// Which parts of the engine's state live in host RAM instead of VRAM.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct HostMemory {
+    /// L2 pinned CPU RAM HiCache capacity in GiB (`0.0` disables L2 offload).
+    #[serde(default)]
+    pub hicache_cpu_gb: f32,
+    /// Keep the token embedding of the pipeline stage that holds it in host RAM (mapped, read over
+    /// UVA by the gather kernel) instead of VRAM. The plan resolves whether it applies; see
+    /// `SM70ExecutionPlan::embed_on_host`.
+    #[serde(default)]
+    pub embed_on_host: bool,
+}
+
 /// Strongly-typed 1Cat 2.0 Engine Configuration (25 fields; strictly <= 25).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineConfig {
@@ -197,9 +211,9 @@ pub struct EngineConfig {
     pub repack_qpn2_on_load: bool,
     /// Speculative draft steps (0 disables; 1..=7 supports MTP4, DSpark5, DFlash2-7).
     pub mtp_steps: usize,
-    /// L2 pinned CPU RAM HiCache capacity in GiB (`0.0` disables L2 offload).
+    /// State kept in host RAM instead of VRAM (HiCache KV offload, token embedding).
     #[serde(default)]
-    pub hicache_cpu_gb: f32,
+    pub host_memory: HostMemory,
     /// Adaptive Speculative Decoding (dynamically adjusts active draft width `k` in `2..=mtp_steps`;
     /// `false` forces fixed `mtp_steps` for historical regression benchmarks).
     #[serde(default = "default_true")]
@@ -230,7 +244,7 @@ impl Default for EngineConfig {
             loader_threads: 2,
             repack_qpn2_on_load: true,
             mtp_steps: 4,
-            hicache_cpu_gb: 0.0,
+            host_memory: HostMemory::default(),
             spec_dynamic: true,
         }
     }
@@ -307,15 +321,30 @@ impl EngineConfig {
         self.stage_layout.split_cards(all).ok()
     }
 
-    /// The cards this process's pipeline stage runs on. When the list covers all stages, every
-    /// process plans from the whole list (so all arrive at the same layer split) and uses only
-    /// its own stage's entries here; without pipeline parallelism it is the whole list.
+    /// True when the stage planner sizes this run: a pipeline of a family that is not looped (a
+    /// looped one, GLM-5.4, budgets its stages from its own config). Such a plan is computed from the
+    /// cards' total VRAM (`total * gpu_memory_util`), not from what happens to be free in the
+    /// process that plans; each stage checks before loading that its own cards have free what it
+    /// cannot run without.
+    pub(crate) fn plans_by_stage(&self, family: ModelFamily) -> bool {
+        self.pp_size() > 1 && !family.uses_looped_pp()
+    }
+
+    /// The cards this process's pipeline stage runs on: its own stage's entries when the list
+    /// covers all stages, the whole list otherwise. Free memory is measured on these cards only;
+    /// the layer split depends only on the number of stages.
     pub fn stage_devices(&self) -> Vec<i32> {
         let all = self.resolved_devices();
         match self.stage_groups(&all) {
             Some(groups) => groups[self.pp_stage()].to_vec(),
             None => all,
         }
+    }
+
+    /// The card of the audio tower: the requested one, else the last card of this process's
+    /// pipeline stage.
+    pub fn audio_tower_device(&self, requested: Option<i32>) -> i32 {
+        requested.unwrap_or_else(|| self.stage_devices().last().copied().unwrap_or(0))
     }
 
     /// The card groups whose members exchange tensor-parallel collectives: one group per pipeline
@@ -458,7 +487,9 @@ mod tests {
         assert_eq!(cfg.pp_size(), 1);
         assert_eq!(cfg.prefill_chunk, 4096);
         assert!(cfg.enable_prefix_cache);
-        assert_eq!(cfg.hicache_cpu_gb, 0.0);
+        assert_eq!(cfg.host_memory, HostMemory::default());
+        assert_eq!(cfg.host_memory.hicache_cpu_gb, 0.0);
+        assert!(!cfg.host_memory.embed_on_host);
         assert!(cfg.spec_dynamic);
         assert_eq!(cfg.world_size(), 4);
         assert_eq!(cfg.resolved_devices(), vec![0, 1, 2, 3]);
@@ -511,5 +542,16 @@ mod tests {
         };
         assert_eq!(node.tp_groups(), vec![vec![6, 7]]);
         assert_eq!(node.stage_devices(), vec![6, 7]);
+    }
+
+    #[test]
+    fn audio_tower_takes_the_last_card_of_the_own_stage() {
+        let cfg = EngineConfig {
+            stage_layout: StageLayout::parse("1,2,2").unwrap().at_stage(1).unwrap(),
+            devices: vec![1, 3, 4, 0, 2],
+            ..EngineConfig::default()
+        };
+        assert_eq!(cfg.audio_tower_device(None), 4);
+        assert_eq!(cfg.audio_tower_device(Some(0)), 0);
     }
 }

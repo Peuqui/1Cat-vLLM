@@ -1,27 +1,25 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.0.0 — Local TP4 PP Stage Worker Pool, Dedicated IB Streams & Async Recv Queue.
+// 1Cat-vLLM 2.0.0 — Local PP Stage Worker Pool, Dedicated IB Streams & Async Recv Queue.
 
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Barrier, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use onecat_models::deepseek_v41::{DSPARK_VERIFY_K, PdStageKvView};
-use onecat_models::{DraftTicket, PP_RING_SLOTS};
+use onecat_models::deepseek_v41::PdStageKvView;
+use onecat_models::{PP_RING_SLOTS, SpecProfile};
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, Event, ONECAT_NCCL_ID_BYTES, PinnedBuf, Session, Stream,
     stream_sync,
 };
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
-use onecat_weights::{LoadTimings, WeightArena};
-use tracing::info;
-
-use crate::request::TokenLogprobInfo;
+use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, locate_dspark_dir};
+use onecat_weights::{LoadTimings, SharedHostTensors, WeightArena};
+use tracing::{error, info};
 
 use super::adaptive_verify::resolve_step_graph_and_xfer;
+use super::cluster_failure::ClusterFailure;
 use super::ib_gate::{
     PpGateInit, PpIbSendGateShared, PpIbSendGateWorker, establish_pp_gate_links,
     should_gate_prefill_ib,
@@ -30,11 +28,12 @@ use super::ib_ring::{
     PpIbRecvShared, PpIbRecvWorker, PpRingSlotTracker, create_pp_link_comms, create_pp_loop_comm,
 };
 use super::looped_pp_async::{LoopedPpAsyncState, LoopedRecvPlanBus, LoopedRecvPlanner};
-use super::looped_pp_step::{execute_pp_stage_runner_step, init_pp_stage_runner};
+use super::looped_pp_step::{PpStageRunner, execute_pp_stage_runner_step, init_pp_stage_runner};
 use super::pd_xfer::PdStageXferPool;
 use super::radix_sync::StageRadixReplica;
+use super::reply_collector::{RankDone, StageReplyCollector};
 use super::stage_cmd_bus::{StageCmdBus, StageRankCmd};
-use super::stage_worker_init::{build_stage_ready_report, locate_dspark_dir};
+use super::stage_worker_init::build_stage_ready_report;
 use super::wire::{PpWireFrame, StageReadyReport, StageStepReply};
 
 pub(super) type RecvRingInfo = ([DeviceMutPtr; PP_RING_SLOTS], DeviceMutPtr, usize, usize);
@@ -46,7 +45,8 @@ pub(super) struct StageRankInit {
     pub(super) captured_buckets: Vec<usize>,
     pub(super) captured_verify_buckets: Vec<usize>,
     pub(super) captured_verify_shapes: Vec<(usize, usize)>,
-    pub(super) has_dspark: bool,
+    pub(super) has_draft: bool,
+    pub(super) spec_profile: Option<SpecProfile>,
     pub(super) has_vision_tower: bool,
     pub(super) usable_kv_blocks: usize,
     pub(super) usable_gdn_slots: usize,
@@ -92,7 +92,7 @@ pub(super) struct StageSamplerBufs {
 /// - `pp_recv_stream` (owned by `PpIbRecvWorker`) overlaps IB recv of micro-batch `m+1`
 /// - `compute_stream` computes micro-batch `m`
 /// - `pp_send_stream` (owned by Rank 0) overlaps IB send of micro-batch `m-1`
-/// - Stage 3 overlaps `ctx_commit` on `compute_stream` with `copy_stream` verify-token D2H!
+/// - the last stage overlaps `ctx_commit` on `compute_stream` with `copy_stream` verify-token D2H!
 pub(super) struct StageAsyncState {
     pub(super) ev_prep_done: Event,
     pub(super) ev_verify_done: Event,
@@ -127,107 +127,6 @@ impl StageAsyncState {
     }
 }
 
-/// Per-rank execution result sent to `StageReplyCollector`; Stage 3 Rank 0 returns
-/// `PendingVerifyDspark` immediately after enqueueing `copy_stream` D2H so Rank 0 can submit the
-/// next micro-batch onto `compute_stream` with zero CPU wait while the reply thread syncs D2H.
-pub(super) enum StageRankReply {
-    Ready(StageStepReply),
-    PendingVerifyDspark {
-        accepted_counts: Vec<i32>,
-        accepted_tokens: Vec<i32>,
-        logprobs: Vec<Option<TokenLogprobInfo>>,
-        ticket: DraftTicket,
-    },
-    PendingVerifyDsparkGreedy {
-        verify_k: usize,
-        input_token_ids: Vec<i32>,
-        ticket: DraftTicket,
-    },
-}
-
-pub(super) type RankDone = (usize, Result<StageRankReply>);
-
-/// Collects per-step replies across all local TP ranks in strict submission order.
-/// On Stages `1..PP-1`, moved to a dedicated reply thread so the TCP reader NEVER stalls on GPUs!
-pub(super) struct StageReplyCollector {
-    done_rx: std_mpsc::Receiver<RankDone>,
-    queued: Vec<VecDeque<StageRankReply>>,
-    failed: Option<String>,
-}
-
-impl StageReplyCollector {
-    pub(super) fn new(done_rx: std_mpsc::Receiver<RankDone>, world_size: usize) -> Self {
-        Self {
-            done_rx,
-            queued: (0..world_size).map(|_| VecDeque::new()).collect(),
-            failed: None,
-        }
-    }
-
-    pub(super) fn collect_next(&mut self) -> Result<StageStepReply> {
-        if let Some(first) = &self.failed {
-            bail!("the PP stage failed in an earlier step: {first}");
-        }
-        while self.queued.iter().any(VecDeque::is_empty) {
-            let error = match self.done_rx.recv() {
-                Ok((rank, Ok(reply))) => {
-                    self.queued[rank].push_back(reply);
-                    continue;
-                }
-                Ok((rank, Err(error))) => anyhow::anyhow!("PP stage rank {rank}: {error:#}"),
-                Err(_) => anyhow::anyhow!("every PP stage rank worker ended"),
-            };
-            self.failed = Some(format!("{error:#}"));
-            return Err(error);
-        }
-        let rank0_reply = self.queued[0].pop_front();
-        for queue in &mut self.queued[1..] {
-            queue.pop_front();
-        }
-        match rank0_reply {
-            Some(StageRankReply::Ready(reply)) => Ok(reply),
-            Some(StageRankReply::PendingVerifyDspark {
-                accepted_counts,
-                accepted_tokens,
-                logprobs,
-                ticket,
-            }) => Ok(StageStepReply::Verify6Dspark {
-                accepted_counts,
-                accepted_tokens,
-                new_drafts: ticket.finish()?,
-                logprobs,
-            }),
-            Some(StageRankReply::PendingVerifyDsparkGreedy {
-                verify_k,
-                input_token_ids,
-                ticket,
-            }) => {
-                let (vtoks, new_drafts) = ticket.finish_with_vtoks()?;
-                let vk = verify_k.clamp(1, DSPARK_VERIFY_K);
-                let b = vtoks.len() / vk;
-                let mut accepted_counts = Vec::with_capacity(b);
-                let mut accepted_tokens = Vec::with_capacity(vtoks.len());
-                for s in 0..b {
-                    let base = s * vk;
-                    let mut acc = 1usize;
-                    while acc < vk && vtoks[base + acc - 1] == input_token_ids[base + acc] {
-                        acc += 1;
-                    }
-                    accepted_counts.push(acc as i32);
-                    accepted_tokens.extend_from_slice(&vtoks[base..base + acc]);
-                }
-                Ok(StageStepReply::Verify6Dspark {
-                    accepted_counts,
-                    accepted_tokens,
-                    new_drafts,
-                    logprobs: Vec::new(),
-                })
-            }
-            None => Ok(StageStepReply::Empty),
-        }
-    }
-}
-
 fn abort_tp_group(rank: usize, tp_comm: Option<&Comm>) {
     if let Some(comm) = tp_comm
         && let Err(error) = onecat_ops::comm::abort(comm)
@@ -250,13 +149,14 @@ struct StageRankSpawn {
     ib_send_gate: Option<Arc<PpIbSendGateShared>>,
     looped_recv_bus: Option<Arc<LoopedRecvPlanBus>>,
     config: EngineConfig,
-    dspark_dir: Option<std::path::PathBuf>,
+    draft_dir: Option<std::path::PathBuf>,
     model_cfg: ModelConfig,
     plan: SM70ExecutionPlan,
     tp_barrier: Arc<Barrier>,
     graph_abort: Arc<AtomicBool>,
     recv_ok: Arc<AtomicBool>,
     lockstep_failed_gen: Arc<AtomicU64>,
+    host_shared: Arc<SharedHostTensors>,
     init_tx: std_mpsc::Sender<Result<StageRankInit>>,
     cmd_bus: Arc<StageCmdBus>,
     done_tx: std_mpsc::Sender<RankDone>,
@@ -278,6 +178,8 @@ pub(super) struct LocalPpStagePool {
     next_async_recv_gen: u64,
     threads: Vec<JoinHandle<()>>,
     pub(super) has_vision_tower: bool,
+    /// Speculator description of this stage; `None` when its runner has no speculator.
+    pub(super) spec_profile: Option<SpecProfile>,
     pub(super) report: StageReadyReport,
 }
 
@@ -306,12 +208,12 @@ impl LocalPpStagePool {
             config.pp_size(),
             config.pp_stage(),
         )?;
-        let dspark_dir = if config.mtp_steps > 0 && config.pp_stage() + 1 == config.pp_size() {
+        let draft_dir = if config.mtp_steps > 0 && config.pp_stage() + 1 == config.pp_size() {
             locate_dspark_dir(&config.pack_dir)
         } else {
             None
         };
-        if let Some(dir) = &dspark_dir {
+        if let Some(dir) = &draft_dir {
             WeightArena::validate_pack(dir, world_size, 1, 0)?;
         }
         let mut sessions = Vec::with_capacity(world_size);
@@ -421,6 +323,9 @@ impl LocalPpStagePool {
         let graph_abort = Arc::new(AtomicBool::new(false));
         let recv_ok = Arc::new(AtomicBool::new(true));
         let lockstep_failed_gen = Arc::new(AtomicU64::new(0));
+        // The stage's ranks are threads of this process: a host tensor they all hold alike is pinned
+        // once.
+        let host_shared = Arc::new(SharedHostTensors::default());
         let (init_tx, init_rx) = std_mpsc::channel::<Result<StageRankInit>>();
         let cmd_bus = Arc::new(StageCmdBus::new(world_size));
         let (all_done_tx, done_rx) = std_mpsc::channel::<RankDone>();
@@ -445,13 +350,14 @@ impl LocalPpStagePool {
                 },
                 looped_recv_bus: looped_recv_bus.clone(),
                 config: config.clone(),
-                dspark_dir: dspark_dir.clone(),
+                draft_dir: draft_dir.clone(),
                 model_cfg: model_cfg.clone(),
                 plan: plan.clone(),
                 tp_barrier: Arc::clone(&tp_barrier),
                 graph_abort: Arc::clone(&graph_abort),
                 recv_ok: Arc::clone(&recv_ok),
                 lockstep_failed_gen: Arc::clone(&lockstep_failed_gen),
+                host_shared: Arc::clone(&host_shared),
                 init_tx: init_tx.clone(),
                 cmd_bus: Arc::clone(&cmd_bus),
                 done_tx: all_done_tx.clone(),
@@ -552,7 +458,7 @@ impl LocalPpStagePool {
             None
         };
 
-        let report = build_stage_ready_report(&reports, plan.max_concurrency, boot_s);
+        let report = build_stage_ready_report(&reports, plan, boot_s);
 
         Ok(Self {
             cmd_bus,
@@ -570,6 +476,7 @@ impl LocalPpStagePool {
             next_async_recv_gen: 0,
             threads,
             has_vision_tower: reports.iter().all(|r| r.has_vision_tower),
+            spec_profile: reports[0].spec_profile.clone(),
             report,
         })
     }
@@ -578,6 +485,13 @@ impl LocalPpStagePool {
         self.collector
             .take()
             .ok_or_else(|| anyhow::anyhow!("LocalPpStagePool reply collector already taken"))
+    }
+
+    /// Ends a step whose ranks do not reply once the cluster failed.
+    pub(super) fn end_steps_with(&mut self, cluster: ClusterFailure) {
+        if let Some(collector) = &mut self.collector {
+            collector.cluster = Some(cluster);
+        }
     }
 
     pub(super) fn ib_recv_shared(&self) -> Option<Arc<PpIbRecvShared>> {
@@ -611,8 +525,10 @@ impl LocalPpStagePool {
             planner.plan_and_post(step_seq, &frame, &self.report, recv_w, bus)?;
             None
         } else if let Some(ref recv_w) = self.ib_recv_worker {
+            let verify_k_cap = self.spec_profile.as_ref().map_or(1, SpecProfile::verify_k);
             let (_, xfer_tokens, is_async) = resolve_step_graph_and_xfer(
                 &frame,
+                verify_k_cap,
                 |b| self.report.captured_buckets.contains(&b),
                 |vb, vk| self.report.captured_verify_shapes.contains(&(vb, vk)),
             );
@@ -673,43 +589,50 @@ impl Drop for LocalPpStagePool {
     }
 }
 
-fn stage_rank_worker_main(sp: StageRankSpawn) {
+fn stage_rank_worker_main(mut sp: StageRankSpawn) {
     let init_res = init_pp_stage_runner(
         sp.rank,
         sp.world_size,
         &sp.sess,
         sp.tp_comm.as_ref(),
         sp.dcp_comm,
-        sp.pp_send_comm,
+        &mut sp.pp_send_comm,
         sp.pp_loop_comm,
         &sp.config,
-        sp.dspark_dir.as_deref(),
+        sp.draft_dir.as_deref(),
         &sp.model_cfg,
         &sp.plan,
         &sp.tp_barrier,
         &sp.graph_abort,
+        &sp.host_shared,
     );
+    // A failed init is reported before the link communicator is dropped: destroying it blocks
+    // until the peer stage destroys its end too.
+    let report_failure = |e: anyhow::Error| {
+        error!(
+            pp_stage = sp.config.pp_stage(),
+            rank = sp.rank,
+            error = format!("{e:#}"),
+            "PP stage rank init failed"
+        );
+        if let Some(ref shared) = sp.ib_recv_shared {
+            shared.abort(&e.to_string());
+        }
+        let _ = sp.init_tx.send(Err(e));
+    };
     let (mut runner, graph_cache, mut sampler_bufs, mut state_slab, report) = match init_res {
         Ok(ok) => ok,
-        Err(e) => {
-            if let Some(ref shared) = sp.ib_recv_shared {
-                shared.abort(&e.to_string());
-            }
-            let _ = sp.init_tx.send(Err(e));
-            return;
-        }
+        Err(e) => return report_failure(e),
     };
+    // The runner is bound above, so it outlives the report of this failure as well.
     let mut async_state = match StageAsyncState::new(&sp.sess, sp.model_cfg.family.uses_looped_pp())
     {
-        Ok(st) => st,
-        Err(e) => {
-            if let Some(ref shared) = sp.ib_recv_shared {
-                shared.abort(&e.to_string());
-            }
-            let _ = sp.init_tx.send(Err(e));
-            return;
-        }
+        Ok(state) => state,
+        Err(e) => return report_failure(e),
     };
+    if let PpStageRunner::Stage(ref mut stage) = runner {
+        stage.attach_send_comm(sp.pp_send_comm.take());
+    }
     if sp.init_tx.send(Ok(report)).is_err() {
         return;
     }
@@ -772,10 +695,6 @@ fn stage_rank_worker_main(sp: StageRankSpawn) {
     drop(sp.pp_send_stream);
     drop(sp.pp_loop_stream);
 }
-
-#[cfg(test)]
-#[path = "reply_collector_tests.rs"]
-mod reply_collector_tests;
 
 #[cfg(test)]
 #[path = "sim_pool.rs"]

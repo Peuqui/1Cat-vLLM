@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
 
+use super::types::{dsv41_compress_ratio, dsv41_cut_is_legal, dsv41_is_kv_source};
+use super::weights::StageKvTopology;
 use anyhow::Result;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, GraphCache, Session};
@@ -86,6 +88,8 @@ fn run_stage_verify6_and_dspark_bench(stage_name: &str, stage: usize, dspark: bo
                     repack_qpn2: false,
                     strict_plan: false,
                     releasable: |_| false,
+                    host_resident: Vec::new(),
+                    host_shared: Default::default(),
                     shareable: |_| false,
                 };
                 let arena = WeightArena::load_rank(
@@ -330,4 +334,28 @@ fn bench_stage3_dspark5_and_verify6() -> Result<()> {
 #[ignore]
 fn bench_stage0_verify6() -> Result<()> {
     run_stage_verify6_and_dspark_bench("Stage0", 0, false)
+}
+
+/// The planner sizes a stage's KV from `dsv41_stage_comp_cache_ratios`; the runner allocates the
+/// caches `StageKvTopology` (the imported one) and `bind_stage_layers` (one per KV source in range)
+/// name. Both must agree for every stage that starts at a legal cut (the runner refuses the others).
+#[test]
+fn planner_and_runner_agree_on_the_compressed_caches_of_every_stage() {
+    for first in (0..40).filter(|&layer| dsv41_cut_is_legal(layer)) {
+        for end in first + 1..=40 {
+            let mut runner = StageKvTopology::resolve(first, end, 40)
+                .unwrap()
+                .comp_cache_ratios;
+            runner.extend(
+                (first..end)
+                    .filter(|&layer| dsv41_is_kv_source(layer))
+                    .map(dsv41_compress_ratio),
+            );
+            assert_eq!(
+                runner,
+                onecat_plan::dsv41_stage_comp_cache_ratios(first, end),
+                "layers {first}..{end}"
+            );
+        }
+    }
 }

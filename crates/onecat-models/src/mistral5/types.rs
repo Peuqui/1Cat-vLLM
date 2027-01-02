@@ -12,12 +12,13 @@ use onecat_weights::WeightArena;
 use onecat_plan::ModelConfig;
 
 use super::decode_rows::DECODE_ROWS_MAX_TOKENS;
+use crate::DraftTopKDist;
 use crate::blocks::{
     HybridGdnPool, LmHeadWeight, ModelContext, SampledDraft, SpecGpuTimer, StepDeviceStaging,
     UnifiedLmHead, VocabParallelEmbed,
 };
 use crate::blocks::{RecurrentPart, SplitSavePlan};
-use crate::{DraftTopKDist, LinearWeight};
+use onecat_weights::LinearWeight;
 
 /// Resolved decoder-block topology pairing each mixer (`M`=GDP, `*`=DSA) with its optional
 /// following FFN (`-`=Dense at `i+1`, `E`=Shortcut LatentMoE folded into checkpoint `layers.{i}`).
@@ -722,6 +723,8 @@ pub struct Mistral5Rank {
     pub(super) d_gdn_state_slots: DeviceBuffer,
     pub(super) h_gdn_state_slots: PinnedBuf<i32>,
     pub(super) d_verify_out_gdn_slots: DeviceBuffer,
+    /// Slots and plans of states that are made outside a round (`kept_rounds.rs`).
+    pub(super) d_gdn_moves: DeviceBuffer,
     pub(super) split: SplitSavePlan,
     // Saved pre-KV free VRAM & post-warmup floor for TP-lockstep warmup_comm gates.
     pub(super) pre_kv_free_bytes: usize,

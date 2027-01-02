@@ -74,6 +74,7 @@ pub(super) fn start_pp_engine(
         pp_coord,
         mut startup,
         PpClusterGeometry {
+            limits,
             usable_kv_blocks,
             usable_gdn_slots,
             num_prefix_slots,
@@ -84,6 +85,7 @@ pub(super) fn start_pp_engine(
             pd_transport,
         },
     ) = PpCoordinator::start(&config, &model_cfg, &plan)?;
+    limits.apply(&mut plan)?;
     plan.reconcile_context(&config, usable_kv_blocks)?;
     startup.kv_resident = ResidentKvSummary::from_post_load(
         &plan,
@@ -283,7 +285,7 @@ pub(super) fn handle_pp_control_cmd(
             PdControlCmd::ActivateDecode { spec, reply_tx } => {
                 let res = scheduler.pd_activate_decode(spec, tokenizer).map(|inj| {
                     if let Some((slot, pos, first_tok, drafts)) = inj {
-                        pp_coord.inject_pd_initial_drafts(slot, pos, first_tok, drafts);
+                        pp_coord.inject_pd_initial_drafts(slot, pos, first_tok, &drafts);
                     }
                 });
                 let _ = reply_tx.send(res);

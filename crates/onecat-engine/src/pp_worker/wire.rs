@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use onecat_models::deepseek_v41::DSPARK_VERIFY_K;
+use onecat_models::VERIFY_REJECTED;
 
 pub(crate) use super::wire_codec::{PpStepWire, PrefixControlDelta};
 pub(super) use super::wire_codec::{PpWireFrame, StageStepReply, WireReader, WireWriter};
@@ -25,9 +25,9 @@ pub(super) const TAG_TOKENS: u8 = 6;
 pub(super) const TAG_SHUTDOWN: u8 = 7;
 
 pub(super) const STEP_MODE_STANDARD: u8 = 0;
-pub(super) const STEP_MODE_PREFILL_DSPARK: u8 = 1;
-pub(super) const STEP_MODE_VERIFY6_DSPARK: u8 = 2;
-pub(super) const STEP_MODE_PREFILL_DSPARK_CTX_ONLY: u8 = 3;
+pub(super) const STEP_MODE_PREFILL_SPEC: u8 = 1;
+pub(super) const STEP_MODE_VERIFY_SPEC: u8 = 2;
+pub(super) const STEP_MODE_PREFILL_CTX_ONLY: u8 = 3;
 pub(super) const STEP_MODE_BASE_MASK: u8 = 0x0F;
 pub(super) const STEP_LOOP_OP_MASK: u8 = 0xF0;
 pub(super) const STEP_LOOP_OP_BOTH: u8 = 0x00;
@@ -37,11 +37,10 @@ pub(super) const STEP_LOOP_OP_FLUSH_B: u8 = 0x30;
 
 pub(super) const REPLY_STATUS_OK: u8 = 0;
 pub(super) const REPLY_STATUS_ERR: u8 = 1;
-pub(super) const REPLY_STATUS_PREFILL_DSPARK: u8 = 2;
-pub(super) const REPLY_STATUS_VERIFY6_DSPARK: u8 = 3;
+pub(super) const REPLY_STATUS_PREFILL_SPEC: u8 = 2;
+pub(super) const REPLY_STATUS_VERIFY_SPEC: u8 = 3;
 
 pub(super) const VERIFY_GRAPH_KEY_BASE: u64 = 10_000;
-pub(super) const VERIFY_BATCH_BUCKETS: [usize; 8] = [1, 2, 3, 4, 5, 6, 8, 16];
 /// Hard upper bound on a single PP TCP frame payload (256 MiB) so malformed peers fail closed
 /// instead of triggering an unbounded OOM allocation.
 pub(super) const MAX_PP_FRAME_BYTES: usize = 256 * 1024 * 1024;
@@ -134,10 +133,27 @@ pub(super) fn pad_slice<T: Copy>(src: &[T], len: usize, default: T) -> Vec<T> {
         .collect()
 }
 
-/// Per-slot unique token history (`0` = prompt-only, `> 0` = output count) for GPU penalties.
+/// Penalty history of one slot.
+#[derive(Default)]
+struct SlotHistory {
+    /// Unique tokens: `0` = prompt-only, `> 0` = output count.
+    counts: HashMap<i32, i32>,
+    /// What the uncommitted verify round added: each token with the count it had before, `None`
+    /// for a token that round added. Empty once the round is committed.
+    uncommitted: Vec<(i32, Option<i32>)>,
+}
+
+impl SlotHistory {
+    fn clear(&mut self) {
+        self.counts.clear();
+        self.uncommitted.clear();
+    }
+}
+
+/// Per-slot unique token history for GPU penalties.
 #[derive(Default)]
 pub(super) struct SlotPenaltyHistory {
-    slots: Vec<HashMap<i32, i32>>,
+    slots: Vec<SlotHistory>,
 }
 
 impl SlotPenaltyHistory {
@@ -149,11 +165,15 @@ impl SlotPenaltyHistory {
         }
     }
 
-    fn slot_map(&mut self, slot: usize) -> &mut HashMap<i32, i32> {
+    fn slot_history(&mut self, slot: usize) -> &mut SlotHistory {
         if self.slots.len() <= slot {
-            self.slots.resize_with(slot + 1, HashMap::new);
+            self.slots.resize_with(slot + 1, SlotHistory::default);
         }
         &mut self.slots[slot]
+    }
+
+    fn slot_map(&mut self, slot: usize) -> &mut HashMap<i32, i32> {
+        &mut self.slot_history(slot).counts
     }
 
     pub(super) fn seed_slots(&mut self, seeds: &[(i32, Vec<(i32, i32)>)]) {
@@ -161,11 +181,11 @@ impl SlotPenaltyHistory {
             if *slot < 0 {
                 continue;
             }
-            let map = self.slot_map(*slot as usize);
-            map.clear();
+            let history = self.slot_history(*slot as usize);
+            history.clear();
             for &(tok, cnt) in entries {
                 if tok >= 0 {
-                    map.insert(tok, cnt);
+                    history.counts.insert(tok, cnt);
                 }
             }
         }
@@ -214,10 +234,37 @@ impl SlotPenaltyHistory {
         for (s, &slot) in state_slots.iter().enumerate() {
             if slot >= 0 {
                 let cnt = (counts[s] as usize).clamp(1, verify_k);
-                let map = self.slot_map(slot as usize);
+                let history = self.slot_history(slot as usize);
+                history.uncommitted.clear();
                 for &tok in &tokens[s * verify_k..s * verify_k + cnt] {
-                    *map.entry(tok).or_insert(0) += 1;
+                    let before = history.counts.get(&tok).copied();
+                    history.uncommitted.push((tok, before));
+                    history.counts.insert(tok, before.unwrap_or(0) + 1);
                 }
+            }
+        }
+    }
+
+    /// Settles the last verify round of `slots`: a rejected round
+    /// (`accept_idx == VERIFY_REJECTED`) is taken back out of the history, any other stays.
+    pub(super) fn settle_verify(&mut self, slots: &[i32], accept_idx: &[i32]) {
+        for (&slot, &accepted) in slots.iter().zip(accept_idx) {
+            let Some(history) = usize::try_from(slot)
+                .ok()
+                .and_then(|index| self.slots.get_mut(index))
+            else {
+                continue;
+            };
+            let added = std::mem::take(&mut history.uncommitted);
+            if accepted != VERIFY_REJECTED {
+                continue;
+            }
+            // Newest first: a token accepted twice ends at the count it had before the round.
+            for (tok, before) in added.into_iter().rev() {
+                match before {
+                    Some(count) => history.counts.insert(tok, count),
+                    None => history.counts.remove(&tok),
+                };
             }
         }
     }
@@ -229,7 +276,7 @@ impl SlotPenaltyHistory {
         off.push(0);
         for &slot in state_slots {
             if slot >= 0 && (slot as usize) < self.slots.len() {
-                for (&tok, &cnt) in &self.slots[slot as usize] {
+                for (&tok, &cnt) in &self.slots[slot as usize].counts {
                     ids.push(tok);
                     cnts.push(cnt);
                 }
@@ -256,7 +303,8 @@ pub(super) fn pack_verify_accepts(
     Vec<i32>,
     Vec<i32>,
 ) {
-    let vk = verify_k.clamp(1, DSPARK_VERIFY_K);
+    // `verify_k` is the verify length of the active profile (the caller clamps it); no further cap.
+    let vk = verify_k.max(1);
     let total_verify = b * vk;
     let mut acc_counts = Vec::with_capacity(b);
     let mut acc_tokens = Vec::with_capacity(total_verify);
@@ -323,6 +371,32 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_verify_round_leaves_no_penalty_entry() {
+        let mut history = SlotPenaltyHistory::default();
+        // 7 is from the prompt, 8 was generated once.
+        history.seed_slots(&[(0, vec![(7, 0), (8, 1)])]);
+        let before = history.build_csr(&[0]);
+        let sorted = |(_, ids, counts): (Vec<i32>, Vec<i32>, Vec<i32>)| {
+            let mut entries: Vec<_> = ids.into_iter().zip(counts).collect();
+            entries.sort_unstable();
+            entries
+        };
+        // A prompt token, a new one, and the new one a second time.
+        history.record_verify_accepts(&[0], &[4], &[7, 9, 9, 8, 0, 0], 6);
+        history.settle_verify(&[0], &[VERIFY_REJECTED]);
+        assert_eq!(sorted(history.build_csr(&[0])), sorted(before));
+
+        history.record_verify_accepts(&[0], &[2], &[7, 9, 0], 3);
+        history.settle_verify(&[0], &[1]);
+        // The committed round stays, also when a later commit of the slot rejects nothing new.
+        history.settle_verify(&[0], &[VERIFY_REJECTED]);
+        assert_eq!(
+            sorted(history.build_csr(&[0])),
+            vec![(7, 1), (8, 1), (9, 1)]
+        );
+    }
+
+    #[test]
     fn wire_frame_roundtrips_sampling_and_penalties() {
         let frame = PpWireFrame {
             step: PpStepWire {
@@ -346,7 +420,7 @@ mod tests {
                 seeds: vec![99],
                 step_offset: 7,
             },
-            mode: STEP_MODE_VERIFY6_DSPARK,
+            mode: STEP_MODE_VERIFY_SPEC,
             micro_batch_id: 2,
             commit_slots: Vec::new(),
             commit_accept_idx: Vec::new(),
@@ -355,7 +429,7 @@ mod tests {
             prefix_deltas: Vec::new(),
         };
         let dec = PpWireFrame::decode(&frame.encode()).unwrap();
-        assert_eq!(dec.mode, STEP_MODE_VERIFY6_DSPARK);
+        assert_eq!(dec.mode, STEP_MODE_VERIFY_SPEC);
         assert_eq!(dec.micro_batch_id, 2);
         assert!(dec.prefix_deltas.is_empty());
         assert_eq!(dec.step.temperatures, vec![0.8]);
@@ -533,7 +607,7 @@ mod tests {
             (1, std_empty)
         );
 
-        let prefill_empty = StageStepReply::PrefillDspark {
+        let prefill_empty = StageStepReply::PrefillSpec {
             tokens: vec![10],
             drafts: vec![1, 2],
             logprobs: Vec::new(),
@@ -545,7 +619,7 @@ mod tests {
             (2, prefill_empty)
         );
 
-        let verify_empty = StageStepReply::Verify6Dspark {
+        let verify_empty = StageStepReply::VerifySpec {
             accepted_counts: vec![2],
             accepted_tokens: vec![1, 2],
             new_drafts: vec![3],
@@ -579,7 +653,7 @@ mod tests {
             ),
             (
                 2u32,
-                StageStepReply::PrefillDspark {
+                StageStepReply::PrefillSpec {
                     tokens: vec![101, 202],
                     drafts: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
                     logprobs: vec![Some(lp_a.clone()), Some(lp_b.clone())],
@@ -587,7 +661,7 @@ mod tests {
             ),
             (
                 3u32,
-                StageStepReply::Verify6Dspark {
+                StageStepReply::VerifySpec {
                     accepted_counts: vec![2, 1],
                     accepted_tokens: vec![11, 12, 21],
                     new_drafts: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],

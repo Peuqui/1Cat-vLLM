@@ -25,12 +25,12 @@ const EXT_KNOWN_MASK: u8 = EXT_LOGIT_BIAS
     | EXT_BLOCK_TABLE_DELTA
     | EXT_PENALTY_SEEDS;
 
-/// Result of one coordinated PP step (standard prefill/decode, Jump-Forward, or DSpark5 verify).
+/// Result of one coordinated PP step (standard prefill/decode, Jump-Forward, or speculative verify).
 #[derive(Debug, Clone)]
 pub(crate) struct PpStepResult {
     pub accepted_per_seq: Vec<Vec<i32>>,
     pub logprobs: Option<Vec<Option<TokenLogprobInfo>>>,
-    pub is_dspark_round: bool,
+    pub is_spec_round: bool,
     /// Positions the verify round of each sequence checked (its draft tokens plus the current
     /// one); `0` for a sequence that decoded without a round. Empty when no sequence ran one.
     pub verify_len_per_seq: Vec<usize>,
@@ -534,13 +534,19 @@ pub(super) struct StageReadyReport {
     pub(super) captured_buckets: Vec<usize>,
     pub(super) captured_verify_buckets: Vec<usize>,
     pub(super) captured_verify_shapes: Vec<(usize, usize)>,
-    pub(super) has_dspark: bool,
+    pub(super) has_draft: bool,
     pub(super) boot_s: f64,
     pub(super) pread_h2d_s: f64,
     pub(super) broadcast_s: f64,
     pub(super) repack_s: f64,
     pub(super) graph_s: f64,
     pub(super) total_file_bytes: u64,
+    /// The prefill chunk and concurrency of the stage's plan, which size its step buffers, and its
+    /// context, which sizes its RoPE table and block tables. Each stage process plans for itself,
+    /// so the pipeline schedules with the smallest of each.
+    pub(super) prefill_chunk: usize,
+    pub(super) max_concurrency: usize,
+    pub(super) max_context: usize,
 }
 
 impl StageReadyReport {
@@ -562,7 +568,7 @@ impl StageReadyReport {
             w.u32(vb as u32);
             w.u32(vk as u32);
         }
-        w.u8(u8::from(self.has_dspark));
+        w.u8(u8::from(self.has_draft));
         w.f64(self.boot_s);
         w.f64(self.pread_h2d_s);
         w.f64(self.broadcast_s);
@@ -571,6 +577,9 @@ impl StageReadyReport {
         w.u64(self.total_file_bytes);
         w.u32(self.num_prefix_slots as u32);
         w.u32(self.l2_state_slots as u32);
+        w.u32(self.prefill_chunk as u32);
+        w.u32(self.max_concurrency as u32);
+        w.u64(self.max_context as u64);
         w.buf
     }
 
@@ -596,7 +605,7 @@ impl StageReadyReport {
             let vk = r.u32()? as usize;
             captured_verify_shapes.push((vb, vk));
         }
-        let has_dspark = r.u8()? != 0;
+        let has_draft = r.u8()? != 0;
         let boot_s = r.f64()?;
         let pread_h2d_s = r.f64()?;
         let broadcast_s = r.f64()?;
@@ -613,6 +622,9 @@ impl StageReadyReport {
         } else {
             0
         };
+        let prefill_chunk = r.u32()? as usize;
+        let max_concurrency = r.u32()? as usize;
+        let max_context = r.u64()? as usize;
         Ok(Self {
             usable_kv_blocks,
             usable_gdn_slots,
@@ -622,13 +634,16 @@ impl StageReadyReport {
             captured_buckets,
             captured_verify_buckets,
             captured_verify_shapes,
-            has_dspark,
+            has_draft,
             boot_s,
             pread_h2d_s,
             broadcast_s,
             repack_s,
             graph_s,
             total_file_bytes,
+            prefill_chunk,
+            max_concurrency,
+            max_context,
         })
     }
 }

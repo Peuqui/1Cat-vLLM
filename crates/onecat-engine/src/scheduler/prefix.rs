@@ -169,60 +169,51 @@ impl ContinuousScheduler {
     /// Moves the state in GPU slot `slot` to the host state tier, if there is one. The state that
     /// makes room there goes on into HiCache with its KV blocks, or both are dropped without it.
     fn demote_state(&mut self, ev: &DetachedStateEviction, slot: i32) {
-        let block_hash = ev.block_hash;
         let Some(ref mut l2_st) = self.l2_state_cache else {
             return;
         };
-        if ev.outdated && !l2_st.takes_outdated(block_hash) {
-            // Every other state may still be asked for.
-            let gone = HybridStateKind::GdnSlot(-1);
-            self.kv_pool
-                .reclaim_unit_evicted_state(block_hash, &gone, false);
+        let reads = &self.pending_state_l2_promotes;
+        let writes = &self.pending_state_l2_demotes;
+        if ev.outdated && !l2_st.takes_outdated(ev.block_hash, reads, writes) {
+            self.kv_pool.discard_superseded_state(ev.block_hash);
             return;
         }
+        self.kv_pool
+            .prepare_private_segment(l2_st, ev.block_hash, reads, writes);
         let (demote_op, truly_evicted) = l2_st.record_demote(
-            block_hash,
+            ev.block_hash,
             ev.token_count,
             ev.rebuild_tokens,
             ev.is_fork,
             slot as usize,
-            &self.pending_state_l2_promotes,
-            &self.pending_state_l2_demotes,
+            reads,
+            writes,
         );
         if ev.turn_end {
-            l2_st.note_turn_end(block_hash);
+            l2_st.note_turn_end(ev.block_hash);
         }
+        l2_st.note_turn(ev.block_hash, ev.twin, ev.periodic, ev.rebuild_tokens);
         if ev.outdated {
-            l2_st.outdate(block_hash);
+            l2_st.outdate(ev.block_hash);
         }
         self.pending_state_l2_demotes.extend(demote_op);
-        let offload = self.kv_pool.has_hicache();
-        match truly_evicted {
-            Some((evicted_l2_hash, Some(evicted_l2_slot))) => {
-                let state = if offload {
-                    HybridStateKind::HostStateSlot(evicted_l2_slot)
-                } else {
-                    HybridStateKind::GdnSlot(-1)
-                };
-                self.kv_pool
-                    .reclaim_unit_evicted_state(evicted_l2_hash, &state, offload);
-            }
-            Some((_, None)) => {
-                // Every HostStateSlab slot is pinned by in-flight ops in this step;
-                // fall back to direct GPU unit offload/reclaim of the incoming entry.
-                self.kv_pool.reclaim_unit_evicted_state(
-                    block_hash,
-                    &HybridStateKind::GdnSlot(slot),
-                    offload,
-                );
-            }
-            None => {}
+        if let Some((hash, source)) = truly_evicted {
+            let state = match source {
+                Some(s) => HybridStateKind::HostStateSlot(s),
+                // No writable host slot. Spill the incoming GPU state directly.
+                None if demote_op.is_none() => HybridStateKind::GdnSlot(slot),
+                None => return self.kv_pool.discard_superseded_state(hash),
+            };
+            self.kv_pool.reclaim_unit_evicted_state(hash, &state, true);
         }
     }
 
     /// A GPU slot for a state that comes back from the host. The state that makes room for it can push
     /// others down to HiCache and over its limit there, but never `keep`, the one to be restored.
-    fn alloc_restore_slot(&mut self, keep: Option<u64>) -> Option<i32> {
+    fn alloc_restore_slot(&mut self, keep: Option<u64>, shared: bool) -> Option<i32> {
+        if shared {
+            return self.hybrid_cache.as_mut()?.alloc_checkpoint_slot();
+        }
         if let Some(hash) = keep {
             self.kv_pool.pin_hicache(hash);
         }
@@ -254,6 +245,9 @@ impl ContinuousScheduler {
         if let Some(ref mut hc) = self.hybrid_cache {
             for &h in &evicted {
                 if let Some(removed) = hc.invalidate_hash(h) {
+                    if let Some(st) = &mut self.l2_state_cache {
+                        st.set_l1_mirror(h, false);
+                    }
                     if removed.save_pins > 0 {
                         // Defense-in-depth: never offload an unmaterialized tail-save slot into
                         // L2, and cancel any matching pending tail save + pin entry.
@@ -295,6 +289,8 @@ impl ContinuousScheduler {
                 is_fork: e.is_fork,
                 turn_end: e.turn_end,
                 outdated: e.tier == CheckpointTier::Superseded,
+                twin: e.twin,
+                periodic: e.tier == CheckpointTier::Periodic,
             };
             self.demote_state(&ev, slot);
         }
@@ -792,13 +788,15 @@ impl ContinuousScheduler {
             let l2_gdn_hit = self.host_state_boundary(&l2_peek);
             let mut l2_attempted = false;
             if let Some((l2_total_blocks, boundary_hash)) = l2_gdn_hit {
-                // Which tier holds the state: HiCache restores it with the KV blocks, the state
-                // tier promotes it beside them.
+                // HiCache restores attached state with KV. The state tier promotes it separately.
                 let with_kv = self
                     .kv_pool
                     .hicache()
                     .is_some_and(|l2| l2.has_gdn_snapshot(boundary_hash));
-                if !with_kv && let Some(ref mut st) = self.l2_state_cache {
+                let shared = self.kv_pool.has_striped_history();
+                if (shared || !with_kv)
+                    && let Some(ref mut st) = self.l2_state_cache
+                {
                     st.set_protected_hash(Some(boundary_hash));
                 }
                 let newly_pinned = self
@@ -807,7 +805,7 @@ impl ContinuousScheduler {
                 let l2_needed = l2_total_blocks.saturating_sub(l2_peek.l1_blocks);
                 if newly_pinned + l2_needed < self.kv_pool.free_blocks()
                     && let Some(dst_slot) =
-                        self.alloc_restore_slot(with_kv.then_some(boundary_hash))
+                        self.alloc_restore_slot(with_kv.then_some(boundary_hash), shared)
                 {
                     let promote_op = if !with_kv {
                         self.l2_state_cache
@@ -828,8 +826,16 @@ impl ContinuousScheduler {
                             |h| (with_kv && h == boundary_hash).then_some(dst_slot as usize),
                         )?;
                         let _ = self.kv_pool.take_prefetch_ops();
-                        self.sync_hybrid_evictions();
                         let restored = m.cached_blocks == l2_total_blocks && m.cached_tokens > 0;
+                        // Spill only after pinning the chain or releasing a failed lookup.
+                        if shared {
+                            if !restored {
+                                self.kv_pool.unpin_hicache_prefetch_ops(&prefetch_ops);
+                                self.kv_pool.free_sequence(seq_id);
+                            }
+                            self.sync_state_unit_evictions(true);
+                        }
+                        self.sync_hybrid_evictions();
                         if restored {
                             if let Some(ref mut st) = self.l2_state_cache {
                                 st.set_protected_hash(None);
@@ -852,6 +858,9 @@ impl ContinuousScheduler {
                                 );
                                 hc.pin(boundary_hash);
                             }
+                            if with_kv && let Some(st) = &mut self.l2_state_cache {
+                                st.set_l1_mirror(boundary_hash, true);
+                            }
                             self.kv_pool.attach_state_anchor(boundary_hash);
                             self.sync_state_unit_evictions(true);
                             self.prefix_cache_hits += 1;
@@ -870,10 +879,10 @@ impl ContinuousScheduler {
                         {
                             st.rollback_promote(op.block_hash);
                         }
-                        if !prefetch_ops.is_empty() {
+                        if !shared {
                             self.kv_pool.unpin_hicache_prefetch_ops(&prefetch_ops);
+                            self.kv_pool.free_sequence(seq_id);
                         }
-                        self.kv_pool.free_sequence(seq_id);
                     }
                     self.recycle_gdn_slot_safe(dst_slot);
                 }
@@ -950,6 +959,7 @@ impl ContinuousScheduler {
                             if l2_entry.turn_end {
                                 hc.note_turn_end(l2_hash);
                             }
+                            hc.restore_twin(l2_hash, l2_entry.twin);
                             hc.pin(l2_hash);
                         }
                         self.kv_pool.attach_state_anchor(l2_hash);
@@ -1282,15 +1292,10 @@ impl ContinuousScheduler {
         {
             return;
         }
-        let tier = if self.running[seq_idx]
-            .periodic_checkpoints
-            .binary_search(&end_len)
-            .is_ok()
-        {
-            CheckpointTier::Periodic
-        } else {
-            CheckpointTier::Endpoint
-        };
+        let seq = &self.running[seq_idx];
+        let tier = seq
+            .split_checkpoints
+            .tier(&seq.periodic_checkpoints, end_len);
         let seq_id = self.running[seq_idx].req.id;
         let src_gdn_slot = self.running[seq_idx].gdn_slot;
         let Some(boundary_hash) = self.checkpoint_hash(&self.running[seq_idx].req, end_len) else {
@@ -1389,7 +1394,10 @@ impl ContinuousScheduler {
         if turn_end {
             hc.note_turn_end(boundary_hash);
         }
-        if tier == CheckpointTier::Endpoint && !is_fork {
+        let ends_prompt = tier == CheckpointTier::Endpoint
+            || (tier == CheckpointTier::Superseded
+                && checkpoint_targets.last() == Some(&token_count));
+        if ends_prompt && !is_fork {
             if let Some(parent) = parent_hash {
                 hc.mark_parent_extended(parent, boundary_hash);
             }
@@ -1410,26 +1418,17 @@ impl ContinuousScheduler {
             return;
         }
         for &(seq_id, token_count, slot, boundary_hash, tier) in pending {
-            let seq = self
-                .running
-                .iter()
-                .find(|s| s.req.id == seq_id && s.all_tokens.len() >= token_count);
-            let (shared, targets, parent, session) = seq.map_or_else(Default::default, |s| {
-                (
-                    s.split_checkpoints.clone(),
-                    s.checkpoint_targets.clone(),
-                    self.extended_checkpoint(&s.req, token_count, s.restored_prefix_hash),
-                    s.req.sampling.session_id,
-                )
-            });
-            // The end of a rewritten turn saves only that turn if its history is kept beside it.
-            let saves_at_most = seq
-                .filter(|s| s.periodic_checkpoints.contains(&token_count))
-                .and_then(|s| self.kept_beside_turn_start(&s.req, token_count))
-                .unwrap_or(usize::MAX);
-            let wanted = seq.is_some();
-            let state = (boundary_hash, token_count, slot, tier, saves_at_most);
-            self.commit_gdn_checkpoint(state, wanted, &shared, &targets, parent, session);
+            let save = self.pending_turn_save(seq_id, token_count);
+            let state = (boundary_hash, token_count, slot, tier, save.saves_at_most);
+            self.commit_gdn_checkpoint(
+                state,
+                save.wanted,
+                &save.shared,
+                &save.targets,
+                save.parent,
+                save.session,
+            );
+            self.outdate_turns(save.left, save.parent);
         }
         self.sync_state_unit_evictions(true);
     }

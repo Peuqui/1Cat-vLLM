@@ -15,6 +15,7 @@ use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::capacity::VramBudget;
 use crate::compute_dynamic_prefix_gdn_slots_plan;
 use crate::config::EngineConfig;
+use crate::gdp_rounds::round_state_bytes;
 use crate::lane::{
     LANE_ACTIVATION_SCRATCH_BYTES, LANE_COMM_STAGING_BYTES, LANE_CUBLAS_HANDLE_BYTES,
 };
@@ -299,7 +300,7 @@ fn effective_latent(c: &ModelConfig) -> usize {
     }
 }
 
-fn gdp_conv_channels(c: &ModelConfig, tp: usize) -> usize {
+pub(crate) fn gdp_conv_channels(c: &ModelConfig, tp: usize) -> usize {
     let r = c.gdp_householder_rank.max(1);
     let qk = (1 + r) * c.linear_num_key_heads * c.linear_key_head_dim;
     let v = r * c.linear_num_value_heads * c.linear_value_head_dim;
@@ -419,14 +420,10 @@ pub(crate) fn evaluate_mistral5_single(
         model_cfg.num_kv_layers().div_ceil(config.pp_size().max(1)),
     );
     let gdp_slot = mistral5_gdp_slot_bytes_per_rank(model_cfg, tp);
-    // Compact GDP verify replay is not yet implemented in runtime (`replay_ok = false`);
-    // honestly budget the physical candidate GDP slots allocated by `buffers.rs`.
-    let extra_gdp = if mtp_steps > 0 && n_gdp > 0 {
-        spec_b * (mtp_steps + 1)
-    } else {
-        0
-    };
-    let base_gdp = ((max_batch + 5 + extra_gdp) as u64).saturating_mul(gdp_slot);
+    let rounds = round_state_bytes(model_cfg, first_gpu, tp, spec_b, mtp_steps);
+    let base_gdp = ((max_batch + 5) as u64)
+        .saturating_mul(gdp_slot)
+        .saturating_add(rounds);
     let scratch = estimate_mistral5_scratch_bytes(
         config,
         model_cfg,
@@ -489,6 +486,7 @@ pub(crate) fn evaluate_mistral5_single(
         prefill_lane: lane,
         effective_kv_tokens: to_toks(exact_blocks),
         prefix_gdn_slots: prefix_slots,
+        pp_stages: None,
     }
 }
 

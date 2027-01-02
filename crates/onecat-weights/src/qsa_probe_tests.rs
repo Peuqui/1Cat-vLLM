@@ -245,7 +245,10 @@ fn planned(cfg: &ModelConfig, pack: &Path, mode: QsaIndexMode) -> Result<(u64, H
         pack_dir: pack.to_owned(),
         max_context: 1024,
         max_concurrency: 1,
-        hicache_cpu_gb: 64.0,
+        host_memory: onecat_plan::HostMemory {
+            hicache_cpu_gb: 64.0,
+            ..Default::default()
+        },
         mtp_steps: 0,
         ..EngineConfig::default()
     };
@@ -253,8 +256,14 @@ fn planned(cfg: &ModelConfig, pack: &Path, mode: QsaIndexMode) -> Result<(u64, H
         qsa_index: mode,
         ..Default::default()
     };
-    let plan =
-        SM70ExecutionPlan::resolve_with_scheduler_config(&engine, &hw, cfg, true, scheduler)?;
+    let plan = SM70ExecutionPlan::resolve_for_backend(
+        &engine,
+        &hw,
+        cfg,
+        true,
+        scheduler,
+        &onecat_plan::ArchBackend::Sm70.backend_info(),
+    )?;
     Ok((plan.vram.kv_block_bytes, plan.host_kv.mode))
 }
 

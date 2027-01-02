@@ -2,20 +2,22 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Pure deterministic SM70ExecutionPlan resolver.
 
-use anyhow::{Result, bail};
-use onecat_ops::DeviceInfo;
+use anyhow::{Context, Result, bail};
+use onecat_ops::{BackendInfo, DeviceInfo};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::accel::{
     AccelerationProfile, AccelerationRegistry, SpecAccelPolicy, spec_dynamic_active,
 };
-use crate::config::{EngineConfig, KvCodecKind};
+use crate::backend::backend_mismatch;
+use crate::config::{EngineConfig, HostMemory, KvCodecKind};
 use crate::device_probe::measured_free_vram;
 use crate::host_kv_budget::{HostKvPlan, resolve_host_kv_plan};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::plan_widths::{check_stage_widths, stage_dcp_size};
+use crate::pp_stages::{PpStagePlan, stage_cards};
 use crate::qwen4_rope::Qwen4Rope;
 use crate::scheduler_config::SchedulerPolicyConfig;
 use crate::stage_layout::StageLayout;
@@ -23,11 +25,18 @@ use crate::state_pool_budget::{
     PrefixStateBudget, estimate_prefix_state_slot_bytes, probe_safe_host_ram_bytes,
     resolve_l2_state_pool_budget,
 };
-use crate::vram_budget::{format_tight_capacity_warning, resolve_budget_and_concurrency};
+use crate::vram_budget::{
+    MIN_PLANNED_KV_BLOCKS, format_tight_capacity_warning, resolve_budget_and_concurrency,
+};
 
 pub const DEFAULT_GRAPH_BUCKETS: [usize; 10] = [1, 2, 4, 6, 8, 12, 16, 32, 64, 128];
 
+use crate::capacity::native_context_tokens;
 pub use crate::capacity::{ContextCapacityBounds, VramBudget};
+pub use crate::host_resident::EMBED_TOKENS_TENSOR;
+
+#[path = "plan_entry.rs"]
+mod entry;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KernelSelection {
@@ -69,6 +78,13 @@ pub struct SM70ExecutionPlan {
     #[serde(default)]
     pub gpu_memory_util: f32,
     pub hicache_cpu_gb: f32,
+    /// Resolved: the first pipeline stage's token embedding lives in host RAM (mapped, read over
+    /// UVA), not in VRAM. The VRAM budget and the layer split already exclude it.
+    pub embed_on_host: bool,
+    /// Bytes of that embedding table (`vocab * hidden * 2`), `0` when it stays in VRAM.
+    pub embed_host_bytes: u64,
+    /// Why a requested `--embed-on-host` stays off (`None` when it is on or was not requested).
+    pub embed_on_host_note: Option<String>,
     pub spec_dynamic: bool,
     pub mtp_steps: usize,
     pub graph_buckets: Vec<usize>,
@@ -84,105 +100,21 @@ pub struct SM70ExecutionPlan {
     pub scheduler: SchedulerPolicyConfig,
     #[serde(default)]
     pub loop_blend: LoopBlendSelection,
+    /// Layer split and KV capacity of every pipeline stage; `None` without pipeline parallelism.
+    pub pp_stages: Option<PpStagePlan>,
 }
 
 impl SM70ExecutionPlan {
-    /// Tensor-parallel width of the stage this plan was resolved for.
-    pub fn tp_size(&self) -> usize {
-        self.stage_layout.own_width()
-    }
-
-    /// Number of pipeline stages.
-    pub fn pp_size(&self) -> usize {
-        self.stage_layout.num_stages()
-    }
-
-    /// Resolves default Decode Context Parallelism (`dcp_size`) for MoE/MLA models whose
-    /// `num_key_value_heads < tp_size` (e.g. Qwen4-35B with 2 KV heads on TP=4 -> `dcp_size = 2`;
-    /// DeepSeek-V4.1 MLA on TP=4 -> `dcp_size = 4`, TP=8 dual-island -> intra-island `dcp_size = 4`;
-    /// Mistral 5 MQA-1 on TP=4 -> `dcp_size = 4`).
-    pub fn resolve_default_dcp_size(model_cfg: &ModelConfig, tp_size: usize) -> usize {
-        if matches!(
-            model_cfg.family,
-            ModelFamily::DeepseekV41 | ModelFamily::GlmLoop
-        ) && tp_size > 1
-            && tp_size.is_power_of_two()
-            && tp_size <= 8
-        {
-            return tp_size.min(4);
-        }
-        if model_cfg.family == ModelFamily::Mistral5
-            && model_cfg.num_key_value_heads == 1
-            && tp_size > 1
-            && tp_size.is_power_of_two()
-            && tp_size <= 8
-        {
-            return tp_size;
-        }
-        if matches!(
-            model_cfg.family,
-            ModelFamily::Qwen4Moe | ModelFamily::Mistral5
-        ) && model_cfg.num_experts > 0
-            && model_cfg.num_key_value_heads > 0
-            && model_cfg.num_key_value_heads < tp_size
-            && tp_size.is_multiple_of(model_cfg.num_key_value_heads)
-        {
-            let ratio = tp_size / model_cfg.num_key_value_heads;
-            if ratio.is_power_of_two() && ratio <= 8 {
-                return ratio;
-            }
-        }
-        1
-    }
-
-    /// Returns this rank's DCP shard index (`rank % dcp_size`, or `0` when DCP is disabled).
-    #[inline]
-    pub fn dcp_rank(&self, rank: usize) -> usize {
-        if self.dcp_size > 1 {
-            rank % self.dcp_size
-        } else {
-            0
-        }
-    }
-
-    /// Pure deterministic planner: resolves exact SM70 kernels and VRAM budgets from
-    /// strongly-typed config, probed GPU info, and model config.
-    ///
-    /// Keeps Decode Context Parallelism (`dcp_size > 1`) enabled by default for MoE models
-    /// whose `num_key_value_heads < tp_size` (e.g., Qwen4-35B / Qwen3.5-35B-MoE with 2 KV heads
-    /// on TP=4 -> `DCP=2`): on 4×32GB V100 at C=32, `DCP=2` boosts KV/prefix-cache capacity by
-    /// +61% (1.48M–1.71M tokens vs 916K < 1M unsharded) and halves KV HBM read traffic.
-    pub fn resolve(
-        config: &EngineConfig,
-        hw_infos: &[DeviceInfo],
-        model_cfg: &ModelConfig,
-    ) -> Result<Self> {
-        Self::resolve_with_dcp(config, hw_infos, model_cfg, model_cfg.dcp_enabled)
-    }
-
-    /// Same as [`Self::resolve`], with an explicit override for Decode Context Parallelism.
-    pub fn resolve_with_dcp(
-        config: &EngineConfig,
-        hw_infos: &[DeviceInfo],
-        model_cfg: &ModelConfig,
-        enable_dcp: bool,
-    ) -> Result<Self> {
-        Self::resolve_with_scheduler_config(
-            config,
-            hw_infos,
-            model_cfg,
-            enable_dcp,
-            SchedulerPolicyConfig::default(),
-        )
-    }
-
-    /// Resolves an execution plan with explicit DCP override and SGLang-aligned scheduler/cache policy.
-    pub fn resolve_with_scheduler_config(
+    /// Like `resolve_with_scheduler_config`, for the native backend library described by `backend`
+    /// (the loaded library's `onecat_query_backend_info`). Every card of the process's own
+    /// pipeline stage must belong to the architecture of that library.
+    pub fn resolve_for_backend(
         config: &EngineConfig,
         hw_infos: &[DeviceInfo],
         model_cfg: &ModelConfig,
         enable_dcp: bool,
         scheduler: SchedulerPolicyConfig,
+        backend: &BackendInfo,
     ) -> Result<Self> {
         scheduler.validate_for_stages(config.pp_size())?;
         // Fixed before any capacity decision so every KV backend gets the same positions.
@@ -216,10 +148,12 @@ impl SM70ExecutionPlan {
         if config.mtp_steps > 7 {
             bail!("mtp_steps must be in 0..=7 (got {})", config.mtp_steps);
         }
-        if !(config.hicache_cpu_gb >= 0.0 && config.hicache_cpu_gb.is_finite()) {
+        if !(config.host_memory.hicache_cpu_gb >= 0.0
+            && config.host_memory.hicache_cpu_gb.is_finite())
+        {
             bail!(
                 "hicache_cpu_gb must be finite and >= 0.0 (got {})",
-                config.hicache_cpu_gb
+                config.host_memory.hicache_cpu_gb
             );
         }
 
@@ -238,7 +172,7 @@ impl SM70ExecutionPlan {
             selected_hw.push(info);
         }
 
-        // 1. Validate SM70 hardware & clocks & ECC
+        // 1. Validate that the own cards belong to the loaded backend library, clocks & ECC
         let strict_check = |msg: String, tag: &str| -> Result<()> {
             if config.strict_plan {
                 bail!("{msg} [{tag}]");
@@ -249,9 +183,15 @@ impl SM70ExecutionPlan {
         let mut min_clock = i32::MAX;
         let mut min_total_vram = u64::MAX;
         let mut min_free_vram = u64::MAX;
-        // The cards of the other stages belong to other processes; this one plans its own memory.
+        // Every pipeline stage is its own process with its own backend library, so only its own
+        // cards are held against that library, and it plans its own memory; clocks and ECC below still
+        // look at all listed cards.
         let own_cards = config.stage_devices();
-        let first_sm = (selected_hw[0].sm_major, selected_hw[0].sm_minor);
+        let first = *selected_hw
+            .iter()
+            .find(|info| own_cards.first() == Some(&info.device_id))
+            .context("the process's pipeline stage has no card")?;
+        let first_sm = (first.sm_major, first.sm_minor);
         let is_non_sm = first_sm == (0, 0);
         let target_arch =
             crate::backend::ArchBackend::from_compute_capability(first_sm.0, first_sm.1);
@@ -273,29 +213,12 @@ impl SM70ExecutionPlan {
                     scheduler.qsa_index.as_str()
                 );
             }
-            let supported_arch = (is_non_sm && info.sm_major == 0 && info.sm_minor == 0)
-                || gpu_arch.is_some_and(crate::backend::ArchBackend::is_native_cuda);
-            if !supported_arch {
+            if own_cards.contains(&info.device_id)
+                && let Some(reason) = backend_mismatch(backend, info)
+            {
                 strict_check(
-                    format!(
-                        "GPU {} ({}) is SM{}{}, expected SM70 (Volta), SM75 (Turing), SM80 (Ampere A100), or SM86 (Ampere RTX 30 series)",
-                        info.device_id, info.name, info.sm_major, info.sm_minor
-                    ),
-                    "strict_plan=true forbids unsupported SM fallback",
-                )?;
-            } else if (info.sm_major, info.sm_minor) != first_sm {
-                strict_check(
-                    format!(
-                        "GPU {} ({}) is SM{}{}, mismatching GPU {} SM{}{}",
-                        info.device_id,
-                        info.name,
-                        info.sm_major,
-                        info.sm_minor,
-                        selected_hw[0].device_id,
-                        first_sm.0,
-                        first_sm.1
-                    ),
-                    "strict_plan=true forbids mixed-SM device groups",
+                    reason,
+                    "strict_plan=true forbids a GPU the loaded backend library does not serve",
                 )?;
             }
             if info.sm_clock_mhz > 0 {
@@ -321,7 +244,11 @@ impl SM70ExecutionPlan {
             }
             if own_cards.contains(&info.device_id) {
                 min_total_vram = min_total_vram.min(info.total_vram_bytes);
-                min_free_vram = min_free_vram.min(measured_free_vram(info)?);
+                min_free_vram = min_free_vram.min(if config.plans_by_stage(model_cfg.family) {
+                    info.total_vram_bytes
+                } else {
+                    measured_free_vram(info)?
+                });
             }
         }
         if min_clock == i32::MAX {
@@ -437,14 +364,22 @@ impl SM70ExecutionPlan {
         // surface that here and plan with the budget that can actually be used.
         let (hicache_cpu_gb, hicache_note) = model_cfg
             .family
-            .resolve_hicache_cpu_gb(config.hicache_cpu_gb);
+            .resolve_hicache_cpu_gb(config.host_memory.hicache_cpu_gb);
         if let Some(note) = hicache_note {
+            warn!("{note}");
+        }
+        let (embed_on_host, embed_on_host_note) =
+            model_cfg.resolve_embed_on_host(config.host_memory.embed_on_host, config.pp_size())?;
+        if let Some(note) = &embed_on_host_note {
             warn!("{note}");
         }
         // VRAM sizing and the remaining diagnostics must see the effective flags, not the raw ones.
         let effective = EngineConfig {
             kv_codec,
-            hicache_cpu_gb,
+            host_memory: HostMemory {
+                hicache_cpu_gb,
+                embed_on_host,
+            },
             ..config.clone()
         };
         let attn_kernel = match model_cfg.family {
@@ -543,7 +478,6 @@ impl SM70ExecutionPlan {
         };
 
         // 5. Exact per-rank VRAM budget, Mini-PD Prefill Lane, and VRAM-aware concurrency.
-        let first = selected_hw[0];
         let spec_budget = (accel.spec.policy, mtp_steps);
         let budget = resolve_budget_and_concurrency(
             &effective,
@@ -559,6 +493,7 @@ impl SM70ExecutionPlan {
             dcp_size,
             min_total_vram,
             min_free_vram,
+            &stage_cards(&effective, &selected_hw),
         )?;
         let resolved_max_concurrency = budget.max_concurrency;
         let resolved_prefill_chunk = budget.prefill_chunk;
@@ -568,7 +503,8 @@ impl SM70ExecutionPlan {
         }
         let vram = budget.vram;
         let prefill_lane = budget.prefill_lane;
-        if vram.num_kv_blocks < 16 {
+        let pp_stages = budget.pp_stages;
+        if vram.num_kv_blocks < MIN_PLANNED_KV_BLOCKS {
             let gib = 1024.0 * 1024.0 * 1024.0;
             let total_gib = min_total_vram as f64 / gib;
             let free_gib = min_free_vram as f64 / gib;
@@ -631,14 +567,22 @@ impl SM70ExecutionPlan {
             model_cfg.family,
             ModelFamily::Qwen4Moe | ModelFamily::Gemma4
         );
-        let safe_host_ram = probe_safe_host_ram_bytes(vram.estimated_weights_bytes, has_ple_mmap);
+        let embed_host_bytes = if embed_on_host {
+            model_cfg.embedding_bytes()
+        } else {
+            0
+        };
+        // A host-resident embedding is pinned at load, after this probe: the automatic L2 state
+        // pool must not budget the same RAM.
+        let safe_host_ram = probe_safe_host_ram_bytes(vram.estimated_weights_bytes, has_ple_mmap)
+            .saturating_sub(embed_host_bytes);
         let explicit_state_host_bytes = if host_kv.prefix_hicache_bytes_per_rank > 0 {
             host_kv.private_state_bytes_per_rank()
-        } else if config.hicache_cpu_gb > 0.0
+        } else if config.host_memory.hicache_cpu_gb > 0.0
             && model_cfg.family.supports_l2_state_offload()
             && !model_cfg.family.supports_l2_hicache()
         {
-            ((f64::from(config.hicache_cpu_gb)) * (1024.0 * 1024.0 * 1024.0)
+            ((f64::from(config.host_memory.hicache_cpu_gb)) * (1024.0 * 1024.0 * 1024.0)
                 / (config.tp_size().max(1) as f64)) as u64
         } else {
             0
@@ -682,11 +626,7 @@ impl SM70ExecutionPlan {
             Vec::new()
         };
 
-        let native_ctx = if model_cfg.max_position_embeddings > 0 {
-            model_cfg.max_position_embeddings
-        } else {
-            32_768
-        };
+        let native_ctx = native_context_tokens(model_cfg);
         let effective_kv_cap_tokens = if host_kv.active_sparse_enabled() {
             host_kv.total_capacity_tokens.max(vram.kv_capacity_tokens)
         } else {
@@ -738,6 +678,9 @@ impl SM70ExecutionPlan {
             enable_prefix_cache: config.enable_prefix_cache,
             gpu_memory_util: config.gpu_memory_util,
             hicache_cpu_gb,
+            embed_on_host,
+            embed_host_bytes,
+            embed_on_host_note,
             spec_dynamic,
             mtp_steps,
             graph_buckets,
@@ -749,9 +692,16 @@ impl SM70ExecutionPlan {
             prefix_state,
             scheduler,
             loop_blend: LoopBlendSelection::Auto,
+            pp_stages,
         })
     }
 }
+
+#[cfg(test)]
+#[path = "plan_backend_tests.rs"]
+mod backend_tests;
+#[cfg(test)]
+pub(crate) use backend_tests::{resolve_on_volta, resolve_on_volta_with};
 
 #[cfg(test)]
 #[path = "plan_tests.rs"]

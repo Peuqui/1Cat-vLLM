@@ -20,6 +20,7 @@ mod rank_worker;
 mod rank_worker_init;
 pub(crate) mod sampler;
 mod submit;
+mod text_codec;
 pub use lora::LoraAdapter;
 mod single_node;
 mod single_node_control;
@@ -38,8 +39,9 @@ use onecat_models::PoolingStrategy;
 use onecat_ops::{Comm, Session, SmPartition, query_backend_info, verify_abi_version};
 use onecat_plan::{
     BackendCapabilities, EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan,
-    SchedulerPolicyConfig, SpecAccelPolicy,
+    SchedulerPolicyConfig, SpecAccelPolicy, ensure_backend_serves_stage,
 };
+use onecat_weights::SharedHostTensors;
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{info, warn};
 
@@ -144,7 +146,7 @@ impl OnecatEngine {
         plan.print_manifest();
         let backend_info = query_backend_info()?;
         let backend_caps = BackendCapabilities::from_backend_info(&backend_info);
-        compiled_loop::validate_backend_sm_range(&backend_info, &plan.devices, &hw_infos)?;
+        ensure_backend_serves_stage(&backend_info, &config, &hw_infos)?;
         info!(
             abi_version = abi,
             backend = %backend_info.backend_lib,
@@ -228,6 +230,7 @@ impl OnecatEngine {
         let mtp_graph_abort = Arc::new(AtomicBool::new(false));
         let lockstep_failed_gen = Arc::new(AtomicU64::new(0));
         let shared_host_kv = SharedHostKvRegistry::new();
+        let host_shared = Arc::new(SharedHostTensors::default());
         let (init_tx, init_rx) = std_mpsc::channel::<Result<RankInitReport>>();
         let mut starting = StartingRanks {
             pp_stage: config.pp_stage(),
@@ -260,6 +263,7 @@ impl OnecatEngine {
             let mtp_abort_clone = Arc::clone(&mtp_graph_abort);
             let lockstep_failed_gen_clone = Arc::clone(&lockstep_failed_gen);
             let shared_host_kv_clone = Arc::clone(&shared_host_kv);
+            let host_shared_clone = Arc::clone(&host_shared);
             let init_tx_clone = init_tx.clone();
 
             let handle = thread::Builder::new()
@@ -283,6 +287,7 @@ impl OnecatEngine {
                         mtp_abort_clone,
                         lockstep_failed_gen_clone,
                         shared_host_kv_clone,
+                        host_shared_clone,
                         init_tx_clone,
                         cmd_rx,
                         done_tx,
@@ -343,23 +348,21 @@ impl OnecatEngine {
         plan.reconcile_context(&config, usable_kv_blocks)?;
         let usable_gdn_slots = reports
             .iter()
-            .map(|r| r.usable_gdn_slots)
-            .min()
-            .unwrap_or(plan.max_concurrency);
+            .min_by_key(|r| r.usable_gdn_slots)
+            .map_or(plan.max_concurrency, |r| r.usable_gdn_slots);
         let min_of = |f: fn(&RankInitReport) -> usize| reports.iter().map(f).min().unwrap_or(0);
-        let prefix_hicache_bytes = min_of(|r| r.prefix_hicache_bytes_per_rank);
+        let (prefix_hicache_bytes, l2_state_slots, ram_rows) =
+            RankInitReport::prefix_budget(&reports);
         let num_gdn_prefix_slots = min_of(|r| r.num_gdn_prefix_slots);
         let gdn_prefix_slot_start = reports
             .first()
             .map_or((usable_gdn_slots + 1) as i32, |r| r.gdn_prefix_slot_start);
         let graph_max_kv_len = reports
             .iter()
-            .map(|r| r.graph_max_kv_len)
-            .min()
-            .unwrap_or(0);
+            .min_by_key(|r| r.graph_max_kv_len)
+            .map_or(0, |r| r.graph_max_kv_len);
         let kv_host_bytes_per_block = min_of(|r| r.kv_host_bytes_per_block);
         let hicache_snapshot_slots = min_of(|r| r.hicache_snapshot_slots);
-        let l2_state_slots = min_of(|r| r.l2_state_slots);
         let _supports_embeddings = reports.iter().all(|r| r.supports_embeddings);
         let has_vision_tower = reports.iter().all(|r| r.has_vision_tower);
 
@@ -384,6 +387,7 @@ impl OnecatEngine {
             limiting_rank,
             usable_gdn_slots,
             num_gdn_prefix_slots,
+            l2_state_slots,
         );
         print_ready_and_kv_banner(&startup, &config, &model_cfg, &plan);
 
@@ -449,6 +453,7 @@ impl OnecatEngine {
                 l2_state_slots,
             )
             .with_drafter(model_cfg.family, Some(&plan.accel), split_saves)
+            .with_ram_stripes(ram_rows, hicache_snapshot_slots + 2)
             .with_decode_frontier_checkpoints(decode_frontier)
             .with_captured_spec_ks(captured_spec_ks);
 
@@ -520,58 +525,6 @@ impl OnecatEngine {
             worker_txs: std::mem::take(&mut starting.txs),
             has_vision_tower,
         })
-    }
-
-    pub fn encode_raw(&self, text: &str) -> Result<Vec<i32>> {
-        let ids = self.prompt_tokens.encode_prompt(&self.tokenizer, text)?;
-        Ok(ids.into_iter().map(|id| id as i32).collect())
-    }
-
-    pub fn encode_ordinary(&self, text: &str) -> Result<Vec<i32>> {
-        let ids = self.tokenizer.encode_ordinary(text)?;
-        Ok(ids.into_iter().map(|id| id as i32).collect())
-    }
-
-    pub fn eos_token_ids(&self) -> &[i32] {
-        &self.eos_token_ids
-    }
-
-    pub fn vocab_pieces(&self) -> Vec<String> {
-        (0..self.model_cfg.vocab_size)
-            .map(|id| {
-                self.tokenizer
-                    .decode(&[id as u32], false)
-                    .unwrap_or_default()
-            })
-            .collect()
-    }
-
-    pub fn encode(&self, text: &str) -> Result<Vec<i32>> {
-        let formatted = self.model_cfg.family.format_prompt(text);
-        self.encode_raw(formatted.as_ref())
-    }
-
-    fn decode_inner(&self, token_ids: &[i32], skip_special: bool) -> Result<String> {
-        let ids: Vec<u32> = token_ids
-            .iter()
-            .filter_map(|&t| u32::try_from(t).ok())
-            .collect();
-        self.tokenizer.decode(&ids, skip_special)
-    }
-
-    pub fn decode(&self, token_ids: &[i32]) -> Result<String> {
-        self.decode_inner(token_ids, true)
-    }
-
-    pub fn decode_raw(&self, token_ids: &[i32]) -> Result<String> {
-        self.decode_inner(token_ids, false)
-    }
-
-    pub fn decode_token_with_raw_bytes(&self, token_id: i32) -> (String, Option<Vec<u8>>) {
-        if token_id < 0 {
-            return (String::new(), None);
-        }
-        crate::scheduler::decode_token_with_raw_bytes(&self.tokenizer, token_id as u32)
     }
 
     pub fn stats(&self) -> EngineStats {

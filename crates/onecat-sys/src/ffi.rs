@@ -2284,6 +2284,46 @@ impl Default for OnecatHcPeerUpMixDesc {
     }
 }
 
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatHcPeerExchangeDesc {
+    pub partial: *const c_void,
+    pub x_hyper: *mut c_void,
+    pub inj_logits: *mut c_void,
+    pub norm_w: *const c_void,
+    pub w_down: *const c_void,
+    pub w_up: *const c_void,
+    pub w_inj: *const c_void,
+    pub workspace: *mut c_void,
+    pub workspace_bytes: usize,
+    pub valid_rows: i32,
+    pub stride_rows: i32,
+    pub local_rows: i32,
+    pub eps: f32,
+    pub per_branch_weight: bool,
+}
+
+impl Default for OnecatHcPeerExchangeDesc {
+    fn default() -> Self {
+        Self {
+            partial: std::ptr::null(),
+            x_hyper: std::ptr::null_mut(),
+            inj_logits: std::ptr::null_mut(),
+            norm_w: std::ptr::null(),
+            w_down: std::ptr::null(),
+            w_up: std::ptr::null(),
+            w_inj: std::ptr::null(),
+            workspace: std::ptr::null_mut(),
+            workspace_bytes: 0,
+            valid_rows: 0,
+            stride_rows: 0,
+            local_rows: 0,
+            eps: 0.0,
+            per_branch_weight: false,
+        }
+    }
+}
+
 // ============================================================================
 // ops_attention.h structs
 // ============================================================================
@@ -6211,6 +6251,26 @@ impl Default for OnecatGdpStepDesc {
 }
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct OnecatGdpReplayDesc {
+    pub kept: *mut c_void,
+    pub plan: *const i32,
+    pub to_slots: *const i32,
+    pub seats: i32,
+}
+
+impl Default for OnecatGdpReplayDesc {
+    fn default() -> Self {
+        Self {
+            kept: std::ptr::null_mut(),
+            plan: std::ptr::null(),
+            to_slots: std::ptr::null(),
+            seats: 0,
+        }
+    }
+}
+
+#[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct OnecatWideResDesc {
     pub streams_in: *const c_void,
@@ -6872,6 +6932,13 @@ crate::onecat_ffi_dispatch! {
         dst_dev: *mut c_void,
         src_dev: *const c_void,
         nbytes: usize,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_copy_spans_async(
+        dst_dev: *const *mut c_void,
+        src_dev: *const *const c_void,
+        nbytes: *const usize,
+        count: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_memset_async(
@@ -7949,6 +8016,13 @@ crate::onecat_ffi_dispatch! {
         out_ag_ptr: *mut *mut c_void,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_hc_prefill_peer_exchange_workspace_bytes(hidden_size: i32) -> usize;
+    pub fn onecat_hc_prefill_peer_exchange(
+        pool: OnecatHcPeerPool,
+        desc: *const OnecatHcPeerExchangeDesc,
+        out_ag_ptr: *mut *mut c_void,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_hc_stream_mean_fp16(
         hyper_in: *const c_void,
         out_fp16: *mut c_void,
@@ -8421,6 +8495,11 @@ crate::onecat_ffi_dispatch! {
     pub fn onecat_gdp_forward(
         sess: OnecatSession,
         desc: *const OnecatGdpStepDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_gdp_verify(
+        desc: *const OnecatGdpStepDesc,
+        replay: *const OnecatGdpReplayDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_wide_res_init_fp16(

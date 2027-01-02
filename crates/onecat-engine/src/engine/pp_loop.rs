@@ -113,6 +113,18 @@ pub(super) fn pp_coordinator_loop(
     let mut last_pd_sweep = Instant::now();
 
     loop {
+        // Also a drain between two steps can find the cluster broken. A requested shutdown ends the
+        // stages too and is no failure.
+        if !shared.shutdown.load(Ordering::Acquire)
+            && let Some(reason) = pp_coord.failure()
+        {
+            fail_fast_pp(
+                &exit_guard,
+                &mut scheduler,
+                &mut pp_coord,
+                &format!("PP cluster failed: {reason}"),
+            );
+        }
         while let Some(cmd) = take_control_cmd(&shared) {
             handle_pp_control_cmd(cmd, &mut scheduler, &mut pp_coord, &tokenizer);
         }
@@ -193,7 +205,7 @@ pub(super) fn pp_coordinator_loop(
             );
         };
         // Release any slots freed by client cancellations or preemptions before dispatching the step
-        // so in-flight verify micro-batches, staging blocks, radix state, and Stage-3 penalty
+        // so in-flight verify micro-batches, staging blocks, radix state, and last-stage penalty
         // histories are flushed before a newly admitted sequence reuses the same slot.
         for slot in scheduled.released_gdn_slots.drain(..) {
             pp_coord.release_finished_slot(slot);
@@ -307,11 +319,11 @@ pub(super) fn pp_coordinator_loop(
             (Vec::new(), Vec::new())
         };
 
-        // Seed Stage 3's per-slot penalty history from the scheduler's ground-truth `penalty_csr`:
+        // Seed the last stage's per-slot penalty history from the scheduler's ground-truth `penalty_csr`:
         // - On prefill output steps: when cached prefix tokens were skipped (`start_pos > 0`) or
         //   preempted output counts exist (`cnt > 0`).
         // - On disaggregated PD Decode Round 1 (`meta.needs_penalty_seed`): seeds all prompt tokens
-        //   (`cnt == 0`) + first generated token (`cnt == 1`) onto Decode Stage 3!
+        //   (`cnt == 0`) + first generated token (`cnt == 1`) onto the last Decode stage!
         let mut penalty_history_seeds: Vec<(i32, Vec<(i32, i32)>)> = Vec::new();
         if let Some(ref csr) = scheduled.penalty_csr {
             for (s, meta) in scheduled.seqs.iter().enumerate() {
@@ -363,12 +375,23 @@ pub(super) fn pp_coordinator_loop(
             std::mem::take(&mut scheduled.state_l2_promote_ops),
         );
 
-        // Always allow DSpark5 at step granularity; `PpCoordinator::execute_step_multi` isolates
+        // Always allow speculation at step granularity; `PpCoordinator::execute_step_multi` isolates
         // individual masked (active or deferred) / logprobs sequences per-seq without stalling
         // other seqs. Keep `step_offset == 0` because per-seq seeds already encode sequence step.
-        let allow_dspark = true;
+        let allow_spec = true;
         let step_offset = 0u64;
         let step_tokens = scheduled.input.num_tokens.max(0) as usize;
+        if pp_coord.hybrid_suffix_enabled() {
+            for (s, meta) in scheduled.seqs.iter().enumerate() {
+                if let Some(&slot) = scheduled.input.state_slots.get(s)
+                    && slot >= 0
+                    && !pp_coord.suffix_slot_matches_seq(slot, meta.seq_id)
+                    && let Some((prompt, generated)) = scheduler.active_seq_tokens(meta.seq_id)
+                {
+                    pp_coord.seed_suffix_slot(slot, meta.seq_id, prompt, generated);
+                }
+            }
+        }
 
         // Move large `StepInput` buffers (`block_table` up to 2+ MB at 256K C=32) into `wire`
         // without cloning; post-step commit only reads `scheduled.input.is_pure_decode` and
@@ -442,12 +465,12 @@ pub(super) fn pp_coordinator_loop(
                 mtp_accepted_tokens,
                 &spec_telemetry,
             );
-            pp_coord.execute_step_multi(wire, allow_dspark, &has_mask_provider, &req_base_seeds)
+            pp_coord.execute_step_multi(wire, allow_spec, &has_mask_provider, &req_base_seeds)
         };
         let PpStepResult {
             accepted_per_seq,
             logprobs,
-            is_dspark_round,
+            is_spec_round,
             verify_len_per_seq,
         } = match step_res {
             Ok(res) => res,
@@ -463,7 +486,7 @@ pub(super) fn pp_coordinator_loop(
         };
         let step_s = t_step.elapsed().as_secs_f64();
 
-        let has_multi_token = is_dspark_round || accepted_per_seq.iter().any(|v| v.len() > 1);
+        let has_multi_token = is_spec_round || accepted_per_seq.iter().any(|v| v.len() > 1);
         let commit_stats = if scheduled.input.is_pure_decode && has_multi_token {
             let cs = scheduler.commit_pp_spec_step(
                 &scheduled,
@@ -472,7 +495,7 @@ pub(super) fn pp_coordinator_loop(
                 &verify_len_per_seq,
                 &tokenizer,
             );
-            if is_dspark_round {
+            if is_spec_round {
                 if pp_coord.interactive_pp && pp_coord.spec_dynamic {
                     pp_coord
                         .prices
@@ -553,6 +576,7 @@ pub(super) fn pp_coordinator_loop(
             }
         }
 
+        spec_telemetry.hybrid_suffix = pp_coord.hybrid_suffix_stats();
         update_stats(
             &shared,
             &scheduler,
@@ -612,3 +636,7 @@ pub(super) fn end_pp_coordinator(
 #[cfg(test)]
 #[path = "pp_loop_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "pp_loop_failure_tests.rs"]
+mod failure_tests;

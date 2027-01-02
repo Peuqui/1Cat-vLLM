@@ -9,14 +9,15 @@ use std::thread;
 
 use anyhow::Result;
 use onecat_models::StepInput;
-use onecat_models::deepseek_v41::DSPARK_BLOCK_SIZE;
+use onecat_models::deepseek_v41::{DSPARK_BLOCK_SIZE, dspark_spec_profile};
 
 use crate::engine::sampler::derive_seq_seed;
 use crate::pp_worker::PpStepResult;
 use crate::pp_worker::adaptive_verify::PrefetchedVerifyResult;
 use crate::pp_worker::pipeline::advance_prelaunch_seed;
+use crate::pp_worker::suffix_draft::{DraftOrigin, HybridSuffixDrafter};
 use crate::pp_worker::wire::{
-    REPLY_STATUS_ERR, STEP_MODE_PREFILL_DSPARK, STEP_MODE_STANDARD, STEP_MODE_VERIFY6_DSPARK,
+    REPLY_STATUS_ERR, STEP_MODE_PREFILL_SPEC, STEP_MODE_STANDARD, STEP_MODE_VERIFY_SPEC, TAG_TOKENS,
 };
 use crate::request::TokenLogprobInfo;
 
@@ -56,7 +57,7 @@ impl RecordingStage {
         for (s, &slot) in input.state_slots.iter().enumerate() {
             let from = input.query_start_loc[s] as usize;
             let to = input.query_start_loc[s + 1] as usize;
-            if frame.mode == STEP_MODE_VERIFY6_DSPARK {
+            if frame.mode == STEP_MODE_VERIFY_SPEC {
                 let take = (to - from).min(self.accept_cap).max(1);
                 counts.push(take as i32);
                 for &pos in &input.positions[from..from + take] {
@@ -91,13 +92,13 @@ impl RecordingStage {
         };
 
         match frame.mode {
-            STEP_MODE_VERIFY6_DSPARK => StageStepReply::Verify6Dspark {
+            STEP_MODE_VERIFY_SPEC => StageStepReply::VerifySpec {
                 accepted_counts: counts,
                 accepted_tokens: tokens,
                 new_drafts: drafts,
                 logprobs,
             },
-            STEP_MODE_PREFILL_DSPARK => StageStepReply::PrefillDspark {
+            STEP_MODE_PREFILL_SPEC => StageStepReply::PrefillSpec {
                 tokens,
                 drafts,
                 logprobs,
@@ -162,24 +163,30 @@ impl TestCluster {
             graph_max_kv_len: 1 << 16,
             captured_buckets: vec![1, 2, 4],
             captured_verify_shapes: Vec::new(),
-            dspark_enabled: true,
+            spec: Some(SpecRuntime::new(
+                dspark_spec_profile().unwrap(),
+                4,
+                false,
+                false,
+            )),
             spec_dynamic: false,
             uses_looped_pp: false,
             loop_b_pending: false,
             interactive_pp: true,
             prices: Default::default(),
-            adaptive_verify: AdaptiveVerifyController::default(),
             staging_base: STAGING_BASE,
             staging_per_slot: STAGING_BLOCKS_PER_SLOT,
             spec_slots: vec![SpecSlotState::default(); 4],
             in_flight: VecDeque::new(),
-            in_flight_prefill_replies: 0,
+            in_flight_prefill_replies: VecDeque::new(),
             in_flight_prefill_slots: Vec::new(),
             maintenance: FrameMaintenance::default(),
             radix_tracker: DistributedRadixTracker::new(BLOCK_SIZE),
             bt_tx_sync: SlotBlockTableSync::default(),
-            dspark_rounds: 0,
-            dspark_accepted_tokens: 0,
+            suffix_drafter: HybridSuffixDrafter::new(false, 4),
+            spec_rounds: 0,
+            spec_accepted_tokens: 0,
+            failure: ClusterFailure::default(),
             _dma_latency_guard: CpuDmaLatencyGuard::acquire_zero_latency(),
             shutdown_sent: false,
         };
@@ -258,7 +265,7 @@ impl TestCluster {
         slots: &[i32],
         base_seeds: &[u64],
         temp: f32,
-        allow_dspark: bool,
+        allow_spec: bool,
         has_mask_provider: &[bool],
         want_logprobs: Vec<bool>,
     ) -> PpStepResult {
@@ -327,7 +334,7 @@ impl TestCluster {
         };
         let res = self
             .coord
-            .execute_step_multi(Arc::new(step), allow_dspark, has_mask_provider, base_seeds)
+            .execute_step_multi(Arc::new(step), allow_spec, has_mask_provider, base_seeds)
             .unwrap();
         for (&slot, accepted) in slots.iter().zip(&res.accepted_per_seq) {
             let cnt = accepted.len();
@@ -356,7 +363,7 @@ fn latent_mask_provider_excluded_from_verify_and_prelaunch_while_sibling_verifie
     // prelaunch, while sibling slot 0 continues verifying multi-token rounds normally.
     for _ in 0..4 {
         let res = cluster.decode_step(&[0, 1], &[11, 22], 0.0, true, &[false, true], Vec::new());
-        assert!(res.is_dspark_round);
+        assert!(res.is_spec_round);
         assert_eq!(res.accepted_per_seq[0].len(), 4);
         assert_eq!(res.accepted_per_seq[1].len(), 1);
         assert_eq!(res.verify_len_per_seq[1], 0);
@@ -375,14 +382,14 @@ fn latent_mask_provider_excluded_from_verify_and_prelaunch_while_sibling_verifie
     assert!(
         frames
             .iter()
-            .any(|f| f.mode == STEP_MODE_VERIFY6_DSPARK && f.slots == [0]),
+            .any(|f| f.mode == STEP_MODE_VERIFY_SPEC && f.slots == [0]),
         "unmasked sibling slot 0 must still run DSpark5 verify"
     );
     assert!(
         !frames
             .iter()
-            .any(|f| f.mode == STEP_MODE_VERIFY6_DSPARK && f.slots.contains(&1)),
-        "latent-masked slot 1 must never appear in STEP_MODE_VERIFY6_DSPARK frames"
+            .any(|f| f.mode == STEP_MODE_VERIFY_SPEC && f.slots.contains(&1)),
+        "latent-masked slot 1 must never appear in STEP_MODE_VERIFY_SPEC frames"
     );
     assert_eq!(
         frames
@@ -420,7 +427,7 @@ fn section3_and_section4_never_consume_prefetched_result_when_masked_or_logprobs
         "Section 3 must run STEP_MODE_STANDARD rather than consuming prefetched_result"
     );
 
-    // Case B (Section 4, allow_dspark = false): seed matching `prefetched_result`, then call with
+    // Case B (Section 4, allow_spec = false): seed matching `prefetched_result`, then call with
     // `has_mask_provider = [true]`. Section 4 must reject `prefetched_result` and run standard.
     let pos_b = cluster.next_pos[&0];
     let tok_b = cluster.next_tok[&0];
@@ -431,6 +438,7 @@ fn section3_and_section4_never_consume_prefetched_result_when_masked_or_logprobs
         expected_seed: seed_b,
         accepted_tokens: vec![9999, 9998, 9997],
         new_drafts: None,
+        new_draft_origin: DraftOrigin::DsparkOnly,
         verify_len: 6,
     });
     let r3 = cluster.decode_step(&[0], &[77], 0.7, false, &[true], Vec::new());
@@ -439,7 +447,7 @@ fn section3_and_section4_never_consume_prefetched_result_when_masked_or_logprobs
     assert!(cluster.coord.spec_slots[0].prefetched_result.is_none());
     assert_eq!(cluster.take_frames().len(), 1);
 
-    // Case C (Section 4, allow_dspark = false): seed matching `prefetched_result`, then call with
+    // Case C (Section 4, allow_spec = false): seed matching `prefetched_result`, then call with
     // `want_logprobs = [true]`. Section 4 must reject `prefetched_result` and return logprobs.
     let pos_c = cluster.next_pos[&0];
     let tok_c = cluster.next_tok[&0];
@@ -450,6 +458,7 @@ fn section3_and_section4_never_consume_prefetched_result_when_masked_or_logprobs
         expected_seed: seed_c,
         accepted_tokens: vec![8888, 8887],
         new_drafts: None,
+        new_draft_origin: DraftOrigin::DsparkOnly,
         verify_len: 6,
     });
     let r4 = cluster.decode_step(&[0], &[77], 0.7, false, &[false], vec![true]);

@@ -5,6 +5,7 @@
 pub mod compiled;
 pub mod ffi;
 pub(crate) mod loader;
+pub use loader::{library_for_capability, select_backend_card};
 pub mod os;
 
 use std::ffi::{CStr, CString, c_void};
@@ -26,22 +27,22 @@ pub use ffi::{
     OnecatDcpTokenSparseMqaDesc, OnecatDecodeRingAdvanceDesc, OnecatDenseLinearExDesc,
     OnecatDequantNvfp4Desc, OnecatDequantWna16Desc, OnecatDeviceInfo, OnecatDpBatchDesc,
     OnecatDpSeqDesc, OnecatDpSeqOutput, OnecatDsaIndexerPrepDesc, OnecatDtype, OnecatGdnSplitDesc,
-    OnecatGdnStepDesc, OnecatGdnVerify3In1Desc, OnecatGdpStepDesc, OnecatGemmBf16Desc,
-    OnecatGemmFp8Desc, OnecatGemmFp8Qpn8StridedDpDesc, OnecatGemmFp16Desc,
+    OnecatGdnStepDesc, OnecatGdnVerify3In1Desc, OnecatGdpReplayDesc, OnecatGdpStepDesc,
+    OnecatGemmBf16Desc, OnecatGemmFp8Desc, OnecatGemmFp8Qpn8StridedDpDesc, OnecatGemmFp16Desc,
     OnecatGemmFp16HeadBatchedDesc, OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc,
     OnecatGemmFp16MultiDesc, OnecatGemmFp16RowsDesc, OnecatGemmFp16StackDesc,
     OnecatGemmFp16StridedBatchedDesc, OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc,
     OnecatGemmNvfp4Desc, OnecatGemmWna16Desc, OnecatGgmlType, OnecatHadamard128Desc,
     OnecatHc1HopDesc, OnecatHcCollapseExpandDesc, OnecatHcCombineDesc, OnecatHcMixesDesc,
-    OnecatHcNormDesc, OnecatHcPack1HopDesc, OnecatHcPeerReduceDesc, OnecatHcPeerUpMixDesc,
-    OnecatHcTransitionDesc, OnecatKdaChunkDesc, OnecatKdaRecurrentDesc, OnecatKvClipNormWriteDesc,
-    OnecatKvCodec, OnecatKvMoveDesc, OnecatKvMoveLayer, OnecatKvTransferKind, OnecatKvTransferOp,
-    OnecatLayerNormDesc, OnecatLmHeadQpnDesc, OnecatLocalTopkDesc, OnecatLogitSoftcapDesc,
-    OnecatLoopControllerDesc, OnecatLoraBgmvDesc, OnecatMacroBlockKind, OnecatMlaAttnDesc,
-    OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc, OnecatMlaDcpLatent576AttnDesc,
-    OnecatMlaDcpTopkCoalDesc, OnecatMlaIdxHadamardPrepDesc, OnecatMlaIdxWkWprojDesc,
-    OnecatMlaIndexInt8Desc, OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc,
-    OnecatMlaLatent576PrepDesc, OnecatMlaLatentInt8Desc, OnecatMlaPrepDesc,
+    OnecatHcNormDesc, OnecatHcPack1HopDesc, OnecatHcPeerExchangeDesc, OnecatHcPeerReduceDesc,
+    OnecatHcPeerUpMixDesc, OnecatHcTransitionDesc, OnecatKdaChunkDesc, OnecatKdaRecurrentDesc,
+    OnecatKvClipNormWriteDesc, OnecatKvCodec, OnecatKvMoveDesc, OnecatKvMoveLayer,
+    OnecatKvTransferKind, OnecatKvTransferOp, OnecatLayerNormDesc, OnecatLmHeadQpnDesc,
+    OnecatLocalTopkDesc, OnecatLogitSoftcapDesc, OnecatLoopControllerDesc, OnecatLoraBgmvDesc,
+    OnecatMacroBlockKind, OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc,
+    OnecatMlaDcpLatent576AttnDesc, OnecatMlaDcpTopkCoalDesc, OnecatMlaIdxHadamardPrepDesc,
+    OnecatMlaIdxWkWprojDesc, OnecatMlaIndexInt8Desc, OnecatMlaIndexPartialDesc,
+    OnecatMlaIndexerDesc, OnecatMlaLatent576PrepDesc, OnecatMlaLatentInt8Desc, OnecatMlaPrepDesc,
     OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc,
     OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc, OnecatMoeActivation, OnecatMoeDenseDesc,
     OnecatMoeDenseSoftcapDesc, OnecatMoeFp8Qpn8GuRepackDesc, OnecatMoeFp8Qpn8GuSharedDesc,

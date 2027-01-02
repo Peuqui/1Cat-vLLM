@@ -11,6 +11,14 @@ use std::ptr;
 use anyhow::{Context, Result, bail};
 use onecat_sys::{DeviceBuffer, Event, OnecatStream, PinnedRing, check, ffi};
 
+/// Size registered by onecat_pinned_alloc_prefault, including mmap padding.
+pub fn prefaulted_bytes(bytes: usize) -> usize {
+    // SAFETY: sysconf takes a scalar name and has no pointer arguments.
+    let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page = if raw > 0 { raw as usize } else { 4096 };
+    bytes.next_multiple_of(page)
+}
+
 pub use crate::host::{
     HostMutPtr, HostPtr, MmapReadOnly, decode_fp8_row_lut, fadvise_dontneed, fadvise_willneed,
     prefetch_t0, set_thread_numa_interleave_all,
@@ -441,6 +449,30 @@ pub fn memcpy_d2d_async(
         return Ok(());
     }
     check(unsafe { ffi::onecat_memcpy_d2d_async(dst.as_mut_ptr(), src.as_ptr(), bytes, stream) })?;
+    Ok(())
+}
+
+/// Copies every span `(to, from, bytes)`, 160 in one launch, where [`memcpy_d2d_async`] takes a command
+/// for each. No span may be written by two, or read where another writes.
+pub fn copy_spans_async(
+    spans: &[(DeviceMutPtr, DevicePtr, usize)],
+    stream: OnecatStream,
+) -> Result<()> {
+    if spans.is_empty() {
+        return Ok(());
+    }
+    let dst: Vec<_> = spans.iter().map(|s| s.0.as_mut_ptr()).collect();
+    let src: Vec<_> = spans.iter().map(|s| s.1.as_ptr()).collect();
+    let bytes: Vec<_> = spans.iter().map(|s| s.2).collect();
+    check(unsafe {
+        ffi::onecat_copy_spans_async(
+            dst.as_ptr(),
+            src.as_ptr(),
+            bytes.as_ptr(),
+            spans.len() as i32,
+            stream,
+        )
+    })?;
     Ok(())
 }
 

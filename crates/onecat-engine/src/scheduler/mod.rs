@@ -19,6 +19,7 @@ mod dp_preemption;
 mod dp_recovery;
 mod dp_step_builder;
 mod dp_tiering;
+mod gathering;
 mod lane;
 mod loop_guard;
 mod pd_handoff;
@@ -488,6 +489,7 @@ impl ContinuousScheduler {
             .set_conservativeness(cfg.schedule_conservativeness);
         self.policy
             .set_mixed_load_quanta(cfg.decode_yield_rounds, cfg.prefill_burst_chunks);
+        self.policy.gathering.set_enabled(cfg.gather_prompts);
         let evict = match cfg.radix_eviction_policy {
             RadixEvictionPolicyKind::StateCost => RadixEvictionPolicy::StateCost,
             RadixEvictionPolicyKind::Lru => RadixEvictionPolicy::Lru,
@@ -684,6 +686,15 @@ impl ContinuousScheduler {
     }
 
     #[inline]
+    pub(crate) fn with_ram_stripes(mut self, rows: usize, segments: usize) -> Self {
+        if rows > 0
+            && let Some(s) = &mut self.l2_state_cache
+            && let Some(b) = self.kv_pool.stripe_history(rows, segments)
+        {
+            s.share_segments(b);
+        }
+        self
+    }
     pub fn l2_state_metrics(&self) -> L2StateMetrics {
         self.l2_state_cache
             .as_ref()
@@ -745,6 +756,15 @@ impl ContinuousScheduler {
     }
 
     pub fn take_hicache_evict_ops(&mut self) -> Vec<HiCacheEvictOp> {
+        // Unit evictions can fill a stripe without a radix pop. Resolve pressure
+        // while this batch still owns its state sources and destinations.
+        if let Some(states) = &mut self.l2_state_cache {
+            self.kv_pool.prepare_history_segment(
+                states,
+                &self.pending_state_l2_promotes,
+                &self.pending_state_l2_demotes,
+            );
+        }
         self.kv_pool.take_evict_ops()
     }
 
@@ -789,6 +809,17 @@ impl ContinuousScheduler {
             .iter()
             .find(|s| s.req.id == seq_id)
             .map(|s| s.generated_tokens.len())
+    }
+
+    /// Borrows `(prompt_tokens, generated_tokens)` for an active sequence (`None` if absent).
+    #[inline]
+    pub fn active_seq_tokens(&self, seq_id: u64) -> Option<(&[i32], &[i32])> {
+        self.running.iter().find(|s| s.req.id == seq_id).map(|s| {
+            (
+                s.req.prompt_tokens.as_slice(),
+                s.generated_tokens.as_slice(),
+            )
+        })
     }
 
     #[inline]
@@ -987,7 +1018,7 @@ impl ContinuousScheduler {
             }
         };
         self.sync_hybrid_evictions_to(false);
-        let evict_ops = self.kv_pool.take_evict_ops();
+        let evict_ops = self.take_hicache_evict_ops();
         let bt = self.kv_pool.block_table(temp_id).unwrap_or(&[]).to_vec();
         Ok((temp_id, gdn_slot, slots, bt, evict_ops))
     }
@@ -1188,7 +1219,7 @@ impl ContinuousScheduler {
             };
             let resumed = !preempted_generated_tokens.is_empty();
             self.plan_turn_start(&req, &mut plan, resumed, self.policy.pp_stages() <= 1);
-            self.plan_tail_checkpoint(req.prompt_tokens.len(), &mut plan);
+            self.plan_tail_checkpoint(&req, &mut plan);
             if is_readmit {
                 self.rollback_prefix_lookup_stats(plan.cached_tokens, req.prompt_tokens.len());
             }
@@ -1238,6 +1269,7 @@ impl ContinuousScheduler {
                 )
                 .with_queued_at(enqueued_at)
             });
+            self.policy.gathering.arrived(enqueued_at);
             let initial_uncached_tokens =
                 req.prompt_tokens.len().saturating_sub(plan.cached_tokens);
             let restored_prefix_hash = plan.pending_gdn_restore.map(|(_, h)| h);
