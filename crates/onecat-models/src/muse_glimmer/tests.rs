@@ -44,3 +44,12 @@ fn swa_ring_geometry_for_glimmer_fp16_tp4() {
         39 * ((19 * 385 + 1) + (16 * 129 + 1)) * 8192
     );
 }
+
+#[test]
+fn engram_requires_matching_pack_and_model_widths() {
+    use super::engram_graft::validate_hidden_size;
+    assert!(validate_hidden_size(6656, 6656).is_ok());
+    assert!(validate_hidden_size(5120, 6656).is_err());
+    assert!(validate_hidden_size(0, 0).is_err());
+    assert!(validate_hidden_size(usize::MAX, usize::MAX).is_err());
+}

@@ -306,6 +306,10 @@ endif()
 onecat_add_test_if_exists(test_moe_prefill_tiles "tests/test_moe_prefill_tiles")
 onecat_add_test_if_exists(test_markov_vocab "tests/test_markov_vocab")
 onecat_add_test_if_exists(test_mla_latent576_damp_gate "tests/test_mla_latent576_damp_gate")
+onecat_add_test_if_exists(test_engram_graft_gate "tests/test_engram_graft_gate")
+if(TEST test_engram_graft_gate)
+  set_tests_properties(test_engram_graft_gate PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 onecat_add_test_if_exists(test_sm70_audit_fixes "tests/test_sm70_audit_fixes")
 
 # Benchmark (not a CTest): all-reduce of a host-mapped pair on the kernels and on the copy path.

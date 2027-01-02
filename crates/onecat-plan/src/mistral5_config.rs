@@ -57,6 +57,7 @@ pub fn load_from_mistral_params(params_path: &Path, model_dir: &Path) -> Result<
     cfg.sources = Arc::new(ModelSources {
         model_dir: model_dir.to_owned(),
         pack_dir: model_dir.to_owned(),
+        engram_graft: None,
     });
     Ok(cfg)
 }
