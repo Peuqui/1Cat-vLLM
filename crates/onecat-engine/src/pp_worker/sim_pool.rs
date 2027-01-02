@@ -60,6 +60,9 @@ impl LocalPpStagePool {
                 repack_s: 0.0,
                 graph_s: 0.0,
                 total_file_bytes: 0,
+                prefill_chunk: 0,
+                max_concurrency: 0,
+                max_context: 0,
             },
         }
     }

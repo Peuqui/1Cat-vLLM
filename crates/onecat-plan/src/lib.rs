@@ -7,9 +7,11 @@ pub mod backend;
 pub mod capabilities;
 mod capacity;
 pub mod config;
+pub mod deepseek_layout;
 mod device_probe;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixtures;
+mod generic_budget;
 mod glimmer_budget;
 pub mod glm_loop_config;
 pub mod host_kv_budget;
@@ -21,6 +23,7 @@ pub mod model_config;
 mod nvfp4_scales;
 pub mod plan;
 mod plan_widths;
+mod pp_stages;
 mod prefix_budget;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_env;
@@ -33,6 +36,9 @@ pub mod scheduler_config;
 mod short_prompt_chunking;
 mod stage_layout;
 pub mod state_pool_budget;
+#[cfg(test)]
+#[path = "test_pack_tests.rs"]
+mod test_pack;
 pub mod topology;
 mod vision_buffers;
 #[cfg(test)]
@@ -51,6 +57,10 @@ pub use backend::{
 pub use capabilities::ModelCapabilities;
 pub use capacity::VISION_WORKSPACE_HEADROOM_BYTES;
 pub use config::{EngineConfig, KvCodecKind};
+pub use deepseek_layout::{
+    dsv41_compress_ratio, dsv41_default_pp_split, dsv41_is_kv_source, dsv41_kv_source_of,
+    dsv41_pp_layout_problem, dsv41_stage_comp_cache_ratios,
+};
 pub use glm_loop_config::GlmLoopConfig;
 pub use host_kv_budget::{
     HostKvPlan, HostKvTierMode, compact_kv_page_bytes, kv_replica_group_size,
@@ -66,6 +76,7 @@ pub use nvfp4_scales::{
 pub use plan::{
     ContextCapacityBounds, DEFAULT_GRAPH_BUCKETS, KernelSelection, SM70ExecutionPlan, VramBudget,
 };
+pub use pp_stages::{PpStage, PpStagePlan, StageLayers, pipeline_layer_split};
 pub use qsa_index::{QSA_INDEX_DIM, QsaIndexLayout, QsaIndexMode, QsaIndexer, QsaSelectPlan};
 pub use qwen4_budget::dflash2_ring_pages;
 pub use qwen4_rope::{Qwen4Rope, Qwen4RopeSource};

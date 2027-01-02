@@ -74,6 +74,7 @@ pub(super) fn start_pp_engine(
         pp_coord,
         mut startup,
         PpClusterGeometry {
+            limits,
             usable_kv_blocks,
             usable_gdn_slots,
             num_prefix_slots,
@@ -84,6 +85,7 @@ pub(super) fn start_pp_engine(
             pd_transport,
         },
     ) = PpCoordinator::start(&config, &model_cfg, &plan)?;
+    limits.apply(&mut plan)?;
     plan.reconcile_context(&config, usable_kv_blocks)?;
     startup.kv_resident = ResidentKvSummary::from_post_load(
         &plan,
