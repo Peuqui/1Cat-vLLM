@@ -9,10 +9,9 @@ use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, GraphCache, OnecatStream, Ses
 use onecat_plan::{ModelConfig, ModelFamily, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
 
-use crate::deepseek_v41::DraftTicket;
 use crate::glm_loop::{GLM_LOOP_PASS_B_GRAPH_BIT, GlmLoopPass, GlmLoopRank, GlmPipelineConfig};
 use crate::pipeline_stage::unserved_family;
-use crate::{GraphCaptureDims, ModelRunner, PP_RING_SLOTS, StepInput};
+use crate::{DraftTicket, GraphCaptureDims, ModelRunner, PP_RING_SLOTS, StepInput};
 
 /// Graph-key bit distinguishing Pass B (Cycle 1 / Coda) from Pass A on looped middle stages.
 pub const LOOPED_PP_PASS_B_GRAPH_BIT: u64 = GLM_LOOP_PASS_B_GRAPH_BIT;
