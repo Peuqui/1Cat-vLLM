@@ -68,8 +68,8 @@ pub fn dspark_spec_profile() -> Result<SpecProfile> {
         DSPARK_MAX_PP_CONCURRENCY,
         DSPARK_VERIFY_BATCH_BUCKETS.to_vec(),
         DSV41_STOP_TOKEN_IDS.to_vec(),
-        VerifyWidths {
-            by_batch: DSPARK_BATCH_WIDTHS.to_vec(),
+        VerifyWidths::BatchBreakpoints {
+            widths: DSPARK_BATCH_WIDTHS.to_vec(),
             capture_shapes: DSPARK_DYNAMIC_VERIFY_SHAPES.to_vec(),
         },
     )
