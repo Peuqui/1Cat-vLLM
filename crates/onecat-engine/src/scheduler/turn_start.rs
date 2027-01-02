@@ -16,16 +16,19 @@
 
 use std::collections::VecDeque;
 
-use onecat_kv::CheckpointTier;
+use onecat_kv::{CheckpointTier, HybridCheckpointLevel};
 
 use super::ContinuousScheduler;
 use super::prefix::{AdmittedPrefixPlan, picture_boundaries};
-use super::prefix_boundaries::{MIN_PERIODIC_BOUNDARY_GAP_TOKENS, trailing_turn_boundary};
+use super::prefix_boundaries::{
+    MIN_PERIODIC_BOUNDARY_GAP_TOKENS, SharedCheckpoints, trailing_turn_boundary,
+};
 use crate::request::GenerateRequest;
 
-/// Turns remembered to recognise how a client repeats its history. A turn is two hashes, and only
-/// the latest one of a chat matters, so this covers far more chats than any state pool holds.
-const REMEMBERED_TURNS: usize = 256;
+/// Turns remembered to recognise how a client repeats its history. A turn is two hashes, and of a
+/// chat that repeats it only the latest one is kept, so this covers the chats of the largest host
+/// state tier. One that comes back unrecognised keeps two states there instead of one.
+const REMEMBERED_TURNS: usize = onecat_plan::MAX_L2_HOST_STATE_SLOTS;
 
 /// A block boundary of a prompt: its token count and the hash of everything before it.
 #[derive(Clone, Copy)]
@@ -41,6 +44,10 @@ struct SeenTurn {
     continued: bool,
     /// Whether it starts behind an answer, and not where the turns of other chats can start too.
     after_answer: bool,
+    /// Whether its prompt contains an earlier turn, which it stands for since.
+    repeats: bool,
+    /// Where the first turn of its chat started, if that one was seen: other chats can start there.
+    chat_start: Option<Boundary>,
 }
 
 /// The end and the start of the open turn of the latest prompts, one entry per turn.
@@ -70,6 +77,8 @@ struct Recognised {
     shares_start: bool,
     /// The entry of the same turn that this prompt continues.
     continues: Option<usize>,
+    /// The entries of earlier turns that this prompt contains, in their order.
+    contained: Vec<usize>,
 }
 
 impl SeenTurns {
@@ -79,8 +88,8 @@ impl SeenTurns {
     fn recognise(&self, keys: &[u64], block_size: usize, turn_start: usize) -> Recognised {
         let contains = |b: Boundary| keys.get(b.tokens / block_size - 1) == Some(&b.hash);
         let (mut left_out, mut earlier_starts) = (Vec::new(), Vec::new());
-        let (mut repeated, mut rewritten) = (false, false);
-        for t in &self.turns {
+        let (mut contained, mut rewritten) = (Vec::new(), false);
+        for (entry, t) in self.turns.iter().enumerate() {
             if t.turn_start.tokens >= turn_start {
                 continue;
             }
@@ -88,13 +97,13 @@ impl SeenTurns {
                 earlier_starts.push(t.turn_start.tokens);
             }
             if contains(t.end) {
-                repeated = true;
+                contained.push(entry);
             } else if t.after_answer && contains(t.turn_start) {
                 rewritten = true;
                 left_out.push((t.end.hash, t.end.tokens - t.turn_start.tokens));
             }
         }
-        let history = if repeated {
+        let history = if !contained.is_empty() {
             left_out.clear();
             History::Repeated
         } else if rewritten {
@@ -106,10 +115,8 @@ impl SeenTurns {
             t.turn_start.tokens == turn_start && contains(t.turn_start) && contains(t.end)
         });
         let shares_start = self.turns.iter().any(|t| {
-            !t.after_answer
-                && t.turn_start.tokens == turn_start
-                && contains(t.turn_start)
-                && !contains(t.end)
+            let start = t.chat_start.filter(|s| s.tokens == turn_start);
+            start.is_some_and(contains) && !contains(t.end)
         });
         Recognised {
             history,
@@ -117,6 +124,7 @@ impl SeenTurns {
             earlier_starts,
             shares_start,
             continues,
+            contained,
         }
     }
 
@@ -133,9 +141,24 @@ impl SeenTurns {
             let earlier = &self.turns[entry];
             earlier.continued || earlier.end.tokens < end.tokens
         });
-        if let Some(entry) = seen.continues {
+        let repeats = !seen.contained.is_empty()
+            || seen
+                .continues
+                .is_some_and(|entry| self.turns[entry].repeats);
+        // This turn says all that those before it did.
+        let mut replaced: Vec<usize> = seen.contained.clone();
+        replaced.extend(seen.continues);
+        replaced.sort_unstable();
+        let earlier = || replaced.iter().find_map(|&t| self.turns[t].chat_start);
+        let chat_start = if after_answer {
+            earlier()
+        } else {
+            Some(turn_start)
+        };
+        for entry in replaced.into_iter().rev() {
             self.turns.remove(entry);
-        } else if self.turns.len() == REMEMBERED_TURNS {
+        }
+        if self.turns.len() == REMEMBERED_TURNS {
             self.turns.pop_front();
         }
         self.turns.push_back(SeenTurn {
@@ -143,7 +166,20 @@ impl SeenTurns {
             end,
             continued,
             after_answer,
+            repeats,
+            chat_start,
         });
+    }
+
+    /// Whether the prompt with the block hashes `keys`, which has been remembered, is of a chat that
+    /// sends back what it sent.
+    fn repeats(&self, keys: &[u64], block_size: usize, turn_start: usize) -> bool {
+        let contains = |b: Boundary| keys.get(b.tokens / block_size - 1) == Some(&b.hash);
+        self.turns.iter().any(|t| {
+            contains(t.end)
+                && (t.turn_start.tokens < turn_start
+                    || (t.repeats && t.turn_start.tokens == turn_start))
+        })
     }
 
     /// Whether the prompt that ends at the block `end` continues an earlier one of its turn.
@@ -156,6 +192,28 @@ fn insert_sorted(targets: &mut Vec<usize>, at: usize) {
     if let Err(pos) = targets.binary_search(&at) {
         targets.insert(pos, at);
     }
+}
+
+/// The states of a chat when one of its prompts has been read up to a new checkpoint.
+#[derive(Default)]
+pub(super) struct LeftBehind {
+    /// The last one at or before the open turn.
+    start: Option<u64>,
+    /// The new one.
+    end: Option<u64>,
+    /// Those of the turns before it.
+    before: Vec<u64>,
+}
+
+/// Turn metadata gathered from a running sequence when committing one of its state checkpoints.
+pub(super) struct PendingTurnSave {
+    pub(super) wanted: bool,
+    pub(super) shared: SharedCheckpoints,
+    pub(super) targets: Vec<usize>,
+    pub(super) parent: Option<u64>,
+    pub(super) session: Option<u64>,
+    pub(super) left: LeftBehind,
+    pub(super) saves_at_most: usize,
 }
 
 impl ContinuousScheduler {
@@ -493,6 +551,128 @@ impl ContinuousScheduler {
         )
     }
 
+    /// What a checkpoint at `token_count` of `req` leaves behind.
+    ///
+    /// A turn keeps a checkpoint at its start, for a client that rewrites its last message, and one at
+    /// its end. The next turn needs neither, but committing its checkpoints outdates only the one it
+    /// goes on from: nothing is saved at its start if a state lies there already, and what moved to
+    /// the host tier meanwhile isn't asked at all. So a chat left a state a turn behind that looked as
+    /// alive as the newest one of any other chat. One that has sent its history back unchanged goes on
+    /// from the end and doesn't need the start of the open turn either.
+    pub(super) fn turns_left_behind(
+        &self,
+        req: &GenerateRequest,
+        token_count: usize,
+    ) -> LeftBehind {
+        let (Some(at), Some(hc)) = (self.turn_start_checkpoint(req), &self.hybrid_cache) else {
+            return LeftBehind::default();
+        };
+        let bs = self.kv_pool.block_size();
+        let end = self.checkpoint_hash(req, token_count);
+        let (mut at_start, mut before, repeated) = self.with_admission_keys(
+            &req.prompt_tokens,
+            &req.vision_images,
+            req.lora_hash(),
+            |keys| {
+                let repeated = self.seen_turns.repeats(keys, bs, at);
+                let keys = &keys[..keys.len().min(at / bs)];
+                let host = self
+                    .l2_state_cache
+                    .iter()
+                    .flat_map(|l2| l2.turns_on(keys, bs));
+                let mut turns: Vec<(usize, u64)> = hc.turns_on(keys, bs).chain(host).collect();
+                turns.sort_unstable();
+                // The last one is where a turn that rewrites the open message goes on from.
+                let last = turns.pop();
+                turns.retain(|&turn| Some(turn) != last);
+                let before: Vec<u64> = turns.into_iter().map(|(_, key)| key).collect();
+                (last.map(|l| l.1), before, repeated)
+            },
+        );
+        if repeated && token_count > at {
+            before.extend(at_start.take());
+        }
+        LeftBehind {
+            start: at_start,
+            end,
+            before,
+        }
+    }
+
+    /// Outdates the turns before the open one, on the GPU and in the host tier, with what else was
+    /// saved of them, and the twin of `parent` if the new checkpoint has outdated that one.
+    pub(super) fn outdate_turns(&mut self, left: LeftBehind, parent: Option<u64>) {
+        let Some(hc) = self.hybrid_cache.as_mut() else {
+            return;
+        };
+        if hc.checkpoint_level() == HybridCheckpointLevel::Chunked {
+            return;
+        }
+        let mut todo: Vec<(u64, bool)> = left.before.into_iter().map(|h| (h, false)).collect();
+        // The new checkpoint may have outdated the one it goes on from, which can be the start.
+        if let Some(key) = parent
+            && let Some(e) = hc.get(key)
+            && e.tier == CheckpointTier::Superseded
+        {
+            todo.extend(e.twin.map(|h| (h, true)));
+            if let Some(l2) = self.l2_state_cache.as_mut() {
+                l2.outdate(key);
+            }
+        }
+        let mut seen: Vec<u64> = left.start.into_iter().chain(left.end).collect();
+        while let Some((key, twin)) = todo.pop() {
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            let on_gpu_present = hc.contains(key);
+            let on_gpu = hc.outdate_turn(key, twin);
+            if on_gpu_present && on_gpu.is_none() {
+                continue;
+            }
+            let on_host = self
+                .l2_state_cache
+                .as_mut()
+                .and_then(|l2| l2.outdate_turn(key, twin));
+            let twins = [on_gpu, on_host].into_iter().flatten().flatten();
+            todo.extend(twins.map(|h| (h, true)));
+        }
+        if let (Some(start), Some(end)) = (left.start, left.end) {
+            hc.pair_turn_start(start, end);
+        }
+    }
+
+    /// Turn metadata of the running sequence `seq_id` for a checkpoint at `token_count`.
+    pub(super) fn pending_turn_save(&self, seq_id: u64, token_count: usize) -> PendingTurnSave {
+        let seq = self
+            .running
+            .iter()
+            .find(|s| s.req.id == seq_id && s.all_tokens.len() >= token_count);
+        let (shared, targets, parent, session, left) = seq.map_or_else(Default::default, |s| {
+            (
+                s.split_checkpoints.clone(),
+                s.checkpoint_targets.clone(),
+                self.extended_checkpoint(&s.req, token_count, s.restored_prefix_hash),
+                s.req.sampling.session_id,
+                self.turns_left_behind(&s.req, token_count),
+            )
+        });
+        // The end of a rewritten turn saves only that turn if its history is kept beside it.
+        let saves_at_most = seq
+            .filter(|s| s.periodic_checkpoints.contains(&token_count))
+            .and_then(|s| self.kept_beside_turn_start(&s.req, token_count))
+            .unwrap_or(usize::MAX);
+        PendingTurnSave {
+            wanted: seq.is_some(),
+            shared,
+            targets,
+            parent,
+            session,
+            left,
+            saves_at_most,
+        }
+    }
+
     /// The checkpoint that the one at `end_len` of this sequence will supersede when it commits, if
     /// its slot may be given to that one. Not with a host tier: an evicted state is kept there, and
     /// copying the predecessor out would run before a copy that brings it in the same step.
@@ -532,3 +712,7 @@ mod picture_tests;
 #[cfg(test)]
 #[path = "turn_start_client_tests.rs"]
 mod client_tests;
+
+#[cfg(test)]
+#[path = "turn_start_host_tests.rs"]
+mod host_tests;
