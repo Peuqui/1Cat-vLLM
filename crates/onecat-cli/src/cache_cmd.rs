@@ -16,31 +16,7 @@ use onecat_weights::{
 };
 use serde_json::Value;
 
-/// Optional drafter / embedding / vision-projector overlays for transparent auto-packing in
-/// `serve` / `bench` / `plan`.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct PackOverlayArgs {
-    pub(crate) dflash2_dir: Option<PathBuf>,
-    pub(crate) dspark_dir: Option<PathBuf>,
-    pub(crate) embed_from: Option<PathBuf>,
-    pub(crate) mmproj: Option<PathBuf>,
-    pub(crate) prepack_qpn2: bool,
-    pub(crate) shard_embed: bool,
-    /// `--embed-on-host`: the auto-pack writes an embedding its packs share as one host file.
-    pub(crate) embed_on_host: bool,
-}
-
-impl PackOverlayArgs {
-    /// The overlays for the auto-pack: `embed_on_host` resolved for the model as the plan resolves
-    /// it, so a pack shares its embedding exactly when the load reads it from the host.
-    pub(crate) fn for_pack(self, model_cfg: &onecat_plan::ModelConfig, pp: usize) -> Result<Self> {
-        let (embed_on_host, _note) = model_cfg.resolve_embed_on_host(self.embed_on_host, pp)?;
-        Ok(Self {
-            embed_on_host,
-            ..self
-        })
-    }
-}
+use crate::pack_overlays::PackOverlayArgs;
 
 /// Auto-detects tensor-parallel size when `--tp` is omitted:
 /// 1. Explicit `--devices` length if provided.
@@ -455,10 +431,6 @@ fn read_pack_meta_info(dir: &Path) -> (String, String) {
         .to_string();
     (arch, src)
 }
-
-#[cfg(test)]
-#[path = "cache_cmd_overlay_tests.rs"]
-mod overlay_tests;
 
 #[cfg(test)]
 mod tests {
