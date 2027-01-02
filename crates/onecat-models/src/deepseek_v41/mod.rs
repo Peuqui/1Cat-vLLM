@@ -15,6 +15,7 @@
 //   - Rank-0 IB NCCL PP4 boundary transfer + local NVLink P2P broadcast (supports both 8,12,12,8
 //     KV-boundary-aligned and 10,10,10,10 packs) and per-stage CUDA Graph decode/verify capture.
 
+mod c2_rounds;
 mod dspark;
 mod dspark_ctx;
 mod dspark_load;
@@ -141,11 +142,12 @@ pub struct DeepseekV41Rank {
     comp_cache_ratios: Vec<i32>,
     c2_partial_states: Vec<DeviceBuffer>, // per ratio-2 compressor: [total_slots, 2, 512] FP32
     c2_verify_hists: Vec<DeviceBuffer>, // per ratio-2 compressor: [max_verify_tokens, 2, 512] FP32
-    c2_slot_hists: Vec<DeviceBuffer>, // per ratio-2 compressor: [total_slots * DSPARK_VERIFY_K, 2, 512] FP32
-    d_kv_copy_src: DeviceBuffer,      // [max_batch * 2] i32
-    d_kv_copy_dst: DeviceBuffer,      // [max_batch * 2] i32
-    h_kv_copy_src: PinnedBuf<i32>,    // [max_batch * 2] pinned i32
-    h_kv_copy_dst: PinnedBuf<i32>,    // [max_batch * 2] pinned i32
+    c2_slot_hists: Vec<DeviceBuffer>, // per ratio-2 compressor: [total_slots * 2 * DSPARK_VERIFY_K, 2, 512] FP32
+    c2_rounds: c2_rounds::C2Rounds,
+    d_kv_copy_src: DeviceBuffer,   // [max_batch * 2] i32
+    d_kv_copy_dst: DeviceBuffer,   // [max_batch * 2] i32
+    h_kv_copy_src: PinnedBuf<i32>, // [max_batch * 2] pinned i32
+    h_kv_copy_dst: PinnedBuf<i32>, // [max_batch * 2] pinned i32
     spec_profile: SpecProfile,
     verify_save_c2: bool,
     dspark: Option<DsparkDrafter>,

@@ -126,6 +126,9 @@ pub trait PipelineStage: ModelRunner {
     }
 }
 
+/// `accept_idx` of a verify round whose result is not used: no token of it stays.
+pub const VERIFY_REJECTED: i32 = -1;
+
 /// Draft and verify calls the PP engine makes on the speculating (final) stage.
 pub trait StageSpeculator {
     /// Whether a draft model is loaded on this stage.
@@ -145,7 +148,9 @@ pub trait StageSpeculator {
         verify_k: usize,
         stream: OnecatStream,
     ) -> Result<()>;
-    /// Commits rollback state after `accept_idx[s]` drafted tokens were accepted per slot.
+    /// Commits rollback state after `accept_idx[s]` drafted tokens were accepted per slot:
+    /// `accept_idx[s] + 1` tokens of the last verify stay. `VERIFY_REJECTED` rejects the whole
+    /// round: the slot's state is the one before that verify.
     fn verify_commit_accept(
         &mut self,
         state_slots: &[i32],

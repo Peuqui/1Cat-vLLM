@@ -15,7 +15,7 @@ use onecat_ops::{
 
 use super::ib_gate::{PpIbRecvGate, PpIbRecvGateWake};
 
-/// Pure-Rust double-buffered `[2]` slot rotation tracker (unit-testable without GPU).
+/// Rotation of the double-buffered slots (unit-testable without GPU).
 #[derive(Debug, Default, Clone)]
 pub(super) struct PpRingSlotTracker {
     #[allow(dead_code)]
