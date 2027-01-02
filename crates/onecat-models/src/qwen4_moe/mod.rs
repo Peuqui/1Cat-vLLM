@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Full Production Qwen4-35B-A3B-FP8 + PLE + mHC + QSA + DFlash2 Runner (safe Rust).
-//
-// Built on shared `blocks::{PagedKvArena, HybridGdnPool, StepDeviceStaging, UnifiedLmHead, VisionBridge, BucketedGraphRunner}`:
-//   - 4-stream mHC Hyper-Connections (`hc.rs`) + 1-hop TP4 HCX NVLink P2P
-//   - PLE Ngram Embedding with memory-mapped FP8 or GGML rows (`ple.rs`)
-//   - 30 GDN linear-attention layers (`gdn.rs`) + 10 QSA sparse-attention layers (`qsa.rs`)
-//   - 256-choose-8 FP8 block-128 MoE + gated shared expert (`moe.rs`)
-//   - Vocab-parallel `UnifiedLmHead` + QPN4/QPN8 FR-Spec argmax + DFlash2 split verify (`dflash2_*.rs`)
 
 mod buffers;
 mod dflash2_capture;
@@ -38,6 +31,7 @@ mod ple_batch;
 mod ple_conv;
 mod ple_lock;
 mod ple_prefetch;
+mod ple_rowcache;
 mod prefill_lane;
 mod qsa;
 mod qsa_prefill;
@@ -601,6 +595,7 @@ impl Qwen4MoeRank {
             hyper_dim,
             max_step_tokens,
             gdn_pool.total_slots,
+            plan.ple_rowcache_mb,
             stream,
         )?
         .map_or((None, None), |(sh, sc)| (Some(sh), Some(sc)));
