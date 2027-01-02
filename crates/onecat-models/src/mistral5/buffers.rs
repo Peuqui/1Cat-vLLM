@@ -6,6 +6,7 @@
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mla as ops_mla;
+use onecat_ops::moe::ONECAT_LATENT_TICKETS_BYTES;
 use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, Event, HostMutPtr, HostPtr, OnecatKvCodec, OnecatStream,
     PinnedBuf, Session, device_free_vram, device_query,
@@ -442,6 +443,7 @@ pub(super) fn alloc_mistral5_scratch(
         d_moe_out: b(mt * lat * 2)?,
         d_moe_normed: b(moe_normed_scratch_bytes(mt, k_tok, lat))?,
         d_router_logits: b(mt * n_exp * 4)?,
+        d_router_tickets: z(ONECAT_LATENT_TICKETS_BYTES)?,
         d_topk_ids: b(mt * k_tok * 4)?,
         d_topk_weights: b(mt * k_tok * 4)?,
         d_workspace: b(ws_bytes)?,
