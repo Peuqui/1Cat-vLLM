@@ -222,6 +222,7 @@ fn mtp_charges_all_target_rows_even_when_drafts_are_rejected() {
         rope_pos_deltas: Vec::new(),
         draft_sampling: Vec::new(),
         plain: false,
+        lora_adapter_ids: Vec::new(),
     };
     // No acceptance count is passed to the estimator, even zero acceptance costs K+1 rows.
     record_mtp_round(&mfu, &round);
@@ -272,6 +273,7 @@ fn empty_and_disabled_states_accumulate_nothing() {
         rope_pos_deltas: Vec::new(),
         draft_sampling: Vec::new(),
         plain: false,
+        lora_adapter_ids: Vec::new(),
     };
     record_mtp_round(&mfu, &empty_round);
     assert_eq!(mfu.snapshot(), Some(MfuCounters::default()));
