@@ -14,8 +14,8 @@ use super::super::prefill_pipe::{
 };
 use super::super::wire::{
     STEP_LOOP_OP_BOTH, STEP_LOOP_OP_FLUSH_B, STEP_LOOP_OP_INTERLEAVE, STEP_LOOP_OP_MASK,
-    STEP_LOOP_OP_PASS_A_ONLY, STEP_MODE_BASE_MASK, STEP_MODE_PREFILL_DSPARK,
-    STEP_MODE_PREFILL_DSPARK_CTX_ONLY, STEP_MODE_STANDARD,
+    STEP_LOOP_OP_PASS_A_ONLY, STEP_MODE_BASE_MASK, STEP_MODE_PREFILL_CTX_ONLY,
+    STEP_MODE_PREFILL_SPEC, STEP_MODE_STANDARD,
 };
 use super::make_test_step;
 
@@ -109,9 +109,9 @@ fn streamed_can_stream_whole_interleave_backpressure_and_drain() {
             in_flight_replies -= 1;
         }
         let base_mode = if is_output {
-            STEP_MODE_PREFILL_DSPARK
+            STEP_MODE_PREFILL_SPEC
         } else {
-            STEP_MODE_PREFILL_DSPARK_CTX_ONLY
+            STEP_MODE_PREFILL_CTX_ONLY
         };
         let mode =
             next_prefill_frame_mode(base_mode, interleave, 4096, !is_output, &mut loop_b_pending);
@@ -154,7 +154,7 @@ fn streamed_can_stream_whole_interleave_backpressure_and_drain() {
         let mut sim = Stage3ReplySim::new();
         for i in 0..num_ctx {
             let mode = next_prefill_frame_mode(
-                STEP_MODE_PREFILL_DSPARK_CTX_ONLY,
+                STEP_MODE_PREFILL_CTX_ONLY,
                 true,
                 2048,
                 true,
@@ -186,9 +186,9 @@ fn streamed_can_stream_whole_interleave_backpressure_and_drain() {
     for is_out in [false, false, true] {
         let mode = next_prefill_frame_mode(
             if is_out {
-                STEP_MODE_PREFILL_DSPARK
+                STEP_MODE_PREFILL_SPEC
             } else {
-                STEP_MODE_PREFILL_DSPARK_CTX_ONLY
+                STEP_MODE_PREFILL_CTX_ONLY
             },
             false,
             4096,
@@ -201,7 +201,7 @@ fn streamed_can_stream_whole_interleave_backpressure_and_drain() {
 }
 
 const STEP_MODE_VERIFY6_FLUSH_DUMMY: u8 =
-    super::super::wire::STEP_MODE_VERIFY6_DSPARK | STEP_LOOP_OP_FLUSH_B;
+    super::super::wire::STEP_MODE_VERIFY_SPEC | STEP_LOOP_OP_FLUSH_B;
 
 #[test]
 fn standalone_short_single_4k_split_interleave_and_single_chunk_fast_path() {
@@ -221,9 +221,9 @@ fn standalone_short_single_4k_split_interleave_and_single_chunk_fast_path() {
         let mut ops = Vec::new();
         for (idx, item) in plan.iter().enumerate() {
             let base = if item.emits_output {
-                STEP_MODE_PREFILL_DSPARK
+                STEP_MODE_PREFILL_SPEC
             } else {
-                STEP_MODE_PREFILL_DSPARK_CTX_ONLY
+                STEP_MODE_PREFILL_CTX_ONLY
             };
             let has_more = idx + 1 < plan.len();
             let mode = next_prefill_frame_mode(
@@ -262,11 +262,8 @@ fn standalone_short_single_4k_split_interleave_and_single_chunk_fast_path() {
     // Short 17-token final tail continuing a streamed CTX_ONLY sequence still interleaves!
     let mut tail_pending = true;
     let tail_mode =
-        next_prefill_frame_mode(STEP_MODE_PREFILL_DSPARK, true, 17, false, &mut tail_pending);
-    assert_eq!(
-        tail_mode,
-        STEP_MODE_PREFILL_DSPARK | STEP_LOOP_OP_INTERLEAVE
-    );
+        next_prefill_frame_mode(STEP_MODE_PREFILL_SPEC, true, 17, false, &mut tail_pending);
+    assert_eq!(tail_mode, STEP_MODE_PREFILL_SPEC | STEP_LOOP_OP_INTERLEAVE);
     assert!(tail_pending);
 }
 
@@ -439,16 +436,13 @@ fn cold_prime_ramp_4k_plus_68_interleaves_and_drains_cleanly() {
     for item in &plan {
         assert!(pending.len() < max_in_flight);
         let mode = next_prefill_frame_mode(
-            STEP_MODE_PREFILL_DSPARK_CTX_ONLY,
+            STEP_MODE_PREFILL_CTX_ONLY,
             interleave,
             item.range.len(),
             true,
             &mut loop_b_pending,
         );
-        assert_eq!(
-            mode & STEP_MODE_BASE_MASK,
-            STEP_MODE_PREFILL_DSPARK_CTX_ONLY
-        );
+        assert_eq!(mode & STEP_MODE_BASE_MASK, STEP_MODE_PREFILL_CTX_ONLY);
         wire_ops.push(mode & STEP_LOOP_OP_MASK);
         s3.on_step(mode, next_mb);
         next_mb += 1;
@@ -479,16 +473,13 @@ fn cold_prime_ramp_4k_plus_68_interleaves_and_drains_cleanly() {
         loop_b_pending
     ));
     let tail_mode = next_prefill_frame_mode(
-        STEP_MODE_PREFILL_DSPARK,
+        STEP_MODE_PREFILL_SPEC,
         interleave,
         68,
         false,
         &mut loop_b_pending,
     );
-    assert_eq!(
-        tail_mode,
-        STEP_MODE_PREFILL_DSPARK | STEP_LOOP_OP_INTERLEAVE
-    );
+    assert_eq!(tail_mode, STEP_MODE_PREFILL_SPEC | STEP_LOOP_OP_INTERLEAVE);
     assert!(loop_b_pending);
     s3.on_step(tail_mode, next_mb);
     next_mb += 1;
@@ -529,7 +520,7 @@ fn continuation_large_final_chunk_tail_drain_seeds_pending_without_bubble() {
         // Prime `prior_in_flight` in-flight CTX_ONLY chunks (leaving `loop_b_pending == true`).
         for _ in 0..prior_in_flight {
             let mode = next_prefill_frame_mode(
-                STEP_MODE_PREFILL_DSPARK_CTX_ONLY,
+                STEP_MODE_PREFILL_CTX_ONLY,
                 interleave,
                 4096,
                 true,
@@ -574,9 +565,9 @@ fn continuation_large_final_chunk_tail_drain_seeds_pending_without_bubble() {
                 }
             }
             let base = if item.emits_output {
-                STEP_MODE_PREFILL_DSPARK
+                STEP_MODE_PREFILL_SPEC
             } else {
-                STEP_MODE_PREFILL_DSPARK_CTX_ONLY
+                STEP_MODE_PREFILL_CTX_ONLY
             };
             let has_more = c_idx + 1 < plan.len();
             let mode = next_prefill_frame_mode(
@@ -759,7 +750,7 @@ fn non_looped_pp4_standalone_balanced_and_streamed_whole() {
         let item = &plan[0];
         assert!(item.is_seq_first && item.is_seq_last && item.emits_output);
         let mode = next_prefill_frame_mode(
-            STEP_MODE_PREFILL_DSPARK,
+            STEP_MODE_PREFILL_SPEC,
             interleave,
             item.range.len(),
             false,
