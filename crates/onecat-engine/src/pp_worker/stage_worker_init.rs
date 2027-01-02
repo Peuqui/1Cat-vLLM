@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use onecat_models::{PipelineStage, PipelineStageConfig, StageBuilder};
 use onecat_ops::linear::load_gemm_code;
 use onecat_ops::{Comm, GraphCache, Session, device_free_vram, stream_sync};
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, StageLayers};
+use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, StageLayers, locate_dspark_dir};
 use onecat_weights::{LoadOptions, LoadTimings, SharedHostTensors, WeightArena};
 use tracing::{info, warn};
 
@@ -41,51 +41,6 @@ pub(super) fn validate_stage_packs(config: &EngineConfig, width: usize) -> Resul
             .with_context(|| format!("DSpark pack of pipeline stage {stage}"))?;
     }
     Ok(draft_dir)
-}
-
-/// Resolves a DSpark5 sidecar pack directory, accepting flat (`dir/rank0.1cw`) as well as
-/// nested `stage0/` (`dir/stage0/rank0.1cw`) and paired `dsv41_dspark/` layouts (#2016).
-pub(super) fn resolve_dspark_candidate(dir: &std::path::Path) -> Option<PathBuf> {
-    [
-        dir.to_path_buf(),
-        dir.join("stage0"),
-        dir.join("dsv41_dspark"),
-    ]
-    .into_iter()
-    .find(|cand| cand.join("rank0.1cw").is_file())
-}
-
-fn locate_dspark_dir(pack_dir: &std::path::Path) -> Option<PathBuf> {
-    let explicit = std::env::var_os("ONECAT_DSPARK_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    if let Some(dir) = explicit {
-        if let Some(resolved) = resolve_dspark_candidate(&dir) {
-            if resolved != dir {
-                info!(
-                    configured = %dir.display(),
-                    resolved = %resolved.display(),
-                    "auto-resolved nested DSpark5 sidecar layout"
-                );
-            }
-            return Some(resolved);
-        }
-        warn!(
-            dir = %dir.display(),
-            checked_flat = %dir.join("rank0.1cw").display(),
-            checked_stage0 = %dir.join("stage0").join("rank0.1cw").display(),
-            checked_sidecar = %dir.join("dsv41_dspark").join("rank0.1cw").display(),
-            "ONECAT_DSPARK_DIR contains no rank0.1cw (checked root, stage0/, and dsv41_dspark/); \
-             pack standalone with `onecat pack --model <dspark_src> --embed-from <main_model> --out <dspark_out> --tp <N>` \
-             or point ONECAT_DSPARK_DIR at the packed directory — falling back to relative DSpark paths"
-        );
-    }
-    let mut dirs = vec![pack_dir.join("dspark"), pack_dir.join("dsv41_dspark")];
-    if let Some(parent) = pack_dir.parent() {
-        dirs.push(parent.join("dspark"));
-        dirs.push(parent.join("dsv41_dspark"));
-    }
-    dirs.into_iter().find_map(|d| resolve_dspark_candidate(&d))
 }
 
 /// Clears the abort flag of a stage's init for its next part. A rank that was quick to leave the
@@ -619,41 +574,6 @@ pub(super) fn build_stage_ready_report(
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_dspark_candidate;
-
-    #[test]
-    fn resolve_dspark_candidate_accepts_flat_stage0_and_sidecar_layouts() {
-        let base =
-            std::env::temp_dir().join(format!("onecat_dspark_resolve_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let stage0 = base.join("nested").join("stage0");
-        std::fs::create_dir_all(&stage0).expect("mkdir stage0");
-        std::fs::write(stage0.join("rank0.1cw"), b"ok").expect("write rank0");
-        assert_eq!(
-            resolve_dspark_candidate(&base.join("nested")).as_deref(),
-            Some(stage0.as_path())
-        );
-
-        let sidecar = base.join("paired").join("dsv41_dspark");
-        std::fs::create_dir_all(&sidecar).expect("mkdir sidecar");
-        std::fs::write(sidecar.join("rank0.1cw"), b"ok").expect("write rank0");
-        assert_eq!(
-            resolve_dspark_candidate(&base.join("paired")).as_deref(),
-            Some(sidecar.as_path())
-        );
-
-        let flat = base.join("flat");
-        std::fs::create_dir_all(&flat).expect("mkdir flat");
-        std::fs::write(flat.join("rank0.1cw"), b"ok").expect("write rank0");
-        assert_eq!(
-            resolve_dspark_candidate(&flat).as_deref(),
-            Some(flat.as_path())
-        );
-
-        assert!(resolve_dspark_candidate(&base.join("missing")).is_none());
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
     #[test]
     fn a_rank_that_reads_the_abort_flag_late_still_sees_it() {
         use std::sync::atomic::{AtomicBool, Ordering};
