@@ -80,6 +80,10 @@ pub struct DetachedStateEviction {
     pub turn_end: bool,
     /// The next turn of its conversation has a state of its own.
     pub outdated: bool,
+    /// As [`HybridPrefixEntry::twin`].
+    pub twin: Option<u64>,
+    /// One of the checkpoints inside a long prompt.
+    pub periodic: bool,
 }
 
 /// Snapshot of state-checkpoint tier occupancy, policy settings, and FlashStates eviction metrics.
