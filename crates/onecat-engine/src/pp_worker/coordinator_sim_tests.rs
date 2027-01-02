@@ -115,6 +115,7 @@ impl Cluster {
             maintenance: FrameMaintenance::default(),
             radix_tracker: DistributedRadixTracker::new(BLOCK_SIZE),
             bt_tx_sync: SlotBlockTableSync::default(),
+            suffix_drafter: HybridSuffixDrafter::new(false, SLOTS),
             spec_rounds: 0,
             spec_accepted_tokens: 0,
             failure: ClusterFailure::default(),
@@ -468,6 +469,10 @@ fn a_parked_round_is_taken_over_only_by_a_step_that_can_use_it() {
         let mut seq = Seq::new(0, 1);
         cluster.prefill(&mut seq);
         cluster.run_ahead(&mut seq);
+        cluster.coord.suffix_drafter = HybridSuffixDrafter::new(true, SLOTS);
+        cluster
+            .coord
+            .seed_suffix_slot(0, 1, &seq.prompt, &seq.output);
         cluster.coord.drain_in_flight_if_any();
         let parked = cluster.coord.spec_slots[0]
             .prefetched_result
@@ -507,6 +512,11 @@ fn a_parked_round_is_taken_over_only_by_a_step_that_can_use_it() {
             cluster.coord.spec_rounds,
             rounds + u64::from(taken),
             "{continuation:?}"
+        );
+        assert_eq!(
+            cluster.coord.suffix_slot_matches_seq(0, 1),
+            taken,
+            "{continuation:?}: an index with rejected tokens is seeded again"
         );
         if taken {
             assert_eq!(result.accepted_per_seq[0], tokens, "{continuation:?}");

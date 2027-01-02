@@ -40,6 +40,7 @@ mod stage_transport;
 mod stage_worker;
 mod stage_worker_init;
 mod step_multi;
+pub(crate) mod suffix_draft;
 mod verify_policy;
 mod wire;
 mod wire_codec;
@@ -71,8 +72,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use onecat_ops::host::{CpuDmaLatencyGuard, set_tcp_busy_poll};
-use onecat_ops::{ONECAT_NCCL_ID_BYTES, verify_abi_version};
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
+use onecat_ops::{ONECAT_NCCL_ID_BYTES, query_backend_info, verify_abi_version};
+use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, ensure_backend_serves_stage};
 use parking_lot::Mutex;
 use tracing::{error, info, warn};
 
@@ -80,6 +81,7 @@ use tracing::{error, info, warn};
 pub(crate) use self::coordinator::sim_tests::cluster_failure_tests::coordinator_with_a_middle_stage;
 pub(crate) use self::coordinator::{PpClusterGeometry, PpCoordinator};
 pub use self::pd_ctrl::{PdClusterTransferReport, PdClusterTransport};
+pub use self::suffix_draft::HybridSuffixStats;
 #[allow(unused_imports)]
 pub(crate) use self::wire::{PpStepResult, PpStepWire, PrefixControlDelta, widest_draft_count};
 
@@ -134,6 +136,8 @@ pub fn run_pp_worker_with_scheduler_config(
         scheduler_policy,
     )?;
     plan.print_manifest();
+    // The same check as stage 0 (`OnecatEngine::start`): this stage's cards need this library.
+    ensure_backend_serves_stage(&query_backend_info()?, &config, &hw_infos)?;
     let _dma_latency_guard = CpuDmaLatencyGuard::acquire_zero_latency();
     info!(
         abi_version = abi,
