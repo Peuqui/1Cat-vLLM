@@ -182,6 +182,9 @@ pub struct HostMemory {
     /// `SM70ExecutionPlan::embed_on_host`.
     #[serde(default)]
     pub embed_on_host: bool,
+    /// User-space PLE row-cache budget in MiB (`0` disables `O_DIRECT` + `io_uring` row cache).
+    #[serde(default)]
+    pub ple_rowcache_mb: usize,
 }
 
 /// Strongly-typed 1Cat 2.0 Engine Configuration (25 fields; strictly <= 25).
@@ -490,6 +493,7 @@ mod tests {
         assert_eq!(cfg.host_memory, HostMemory::default());
         assert_eq!(cfg.host_memory.hicache_cpu_gb, 0.0);
         assert!(!cfg.host_memory.embed_on_host);
+        assert_eq!(cfg.host_memory.ple_rowcache_mb, 0);
         assert!(cfg.spec_dynamic);
         assert_eq!(cfg.world_size(), 4);
         assert_eq!(cfg.resolved_devices(), vec![0, 1, 2, 3]);
