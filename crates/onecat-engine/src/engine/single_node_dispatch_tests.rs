@@ -168,6 +168,7 @@ fn mtp_round_dispatch_drop_recycles_large_block_table_once_last_arc_drops() {
             draft_sampling: Vec::new(),
             plain: false,
             lora_adapter_ids: Vec::new(),
+            override_draft_tokens: Vec::new(),
         },
         bucket: Some(1),
         sampling: Vec::new(),

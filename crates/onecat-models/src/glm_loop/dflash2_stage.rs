@@ -559,6 +559,7 @@ impl GlmLoopRank {
                 draft_sampling: Vec::new(),
                 plain: false,
                 lora_adapter_ids: Vec::new(),
+                override_draft_tokens: Vec::new(),
             };
             let layout = {
                 let Some(ref mut df) = self.dflash2 else {
