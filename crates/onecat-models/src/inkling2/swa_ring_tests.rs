@@ -282,6 +282,7 @@ fn commit_mtp_sync_reconciles_partial_acceptance_seq_len_across_wrap_gpu() -> Re
                 draft_sampling: Vec::new(),
                 plain: false,
                 lora_adapter_ids: Vec::new(),
+                override_draft_tokens: Vec::new(),
             };
             let _slots = mgr.stage_mtp_verify(&round, 1, 128, stream)?;
             assert_eq!(mgr.slot_seq_len[old_slot as usize], base + k + 1);
@@ -356,6 +357,7 @@ fn release_of_uncommitted_verify_candidate_frees_the_pre_round_ring_gpu() -> Res
             draft_sampling: Vec::new(),
             plain: false,
             lora_adapter_ids: Vec::new(),
+            override_draft_tokens: Vec::new(),
         };
         let _ = mgr.stage_mtp_verify(&round, 1, 128, stream)?;
         // No commit_mtp_sync: the sequence finished in this round.
